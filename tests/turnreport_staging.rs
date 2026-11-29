@@ -1,9 +1,12 @@
 //! 结构 staging 与多树错误聚合的回归测试。
 //!
-//! 覆盖独立评审在 84f6406 上发现的缺口：factory 返回计划里的
+//! 覆盖独立评审在 84f6406 与 ebb05da 上发现的缺口：factory 返回计划里的
 //! `Children`/`Factory` 节点与嵌套组件 setup 在工厂检查点之后才运行；
 //! 非 turn 入口（`refresh`/`set_appearance`/`set_row_windows`）也必须
-//! 收集每一棵失败树与绑定 fault；handler panic 不能吞掉 flush 首错。
+//! 收集每一棵失败树与绑定 fault；handler panic 不能吞掉 flush 首错；
+//! 直接原语的提前返回必须结束自己的 turn；行集投影失败不能把 staging
+//! 写入标记遗留到下一次公开刷新；挂载/factory 错误与已拒绝写入同时出现
+//! 时按文档的拒绝优先（panic 除外）报告。
 
 #![allow(unused_braces)]
 
@@ -499,6 +502,537 @@ fn set_appearance_reports_every_failing_tree() {
         }),
         "the later tree's failure is not dropped: {:?}",
         report.errors()
+    );
+}
+
+// ---- 直接原语的提前返回不能遗留 turn 归属 ----
+
+#[component]
+fn InterleavedFailingRows(store: RowStore<Note>, message: &'static str) -> MountResult<MountPlan> {
+    let rows = store.rows(AllNotes)?;
+    view! {
+        <view aria:label="container">
+            <button aria:label="disabled" disabled={once(true)} on:click={move || {}}>"disabled"</button>
+            <For each={rows} key={|note: &Note| note.key}>
+                {move |row: RowView<Note>| -> MountResult<MountPlan> {
+                    if row.get().text == "fail" {
+                        return Err(MountError::Component(message));
+                    }
+                    view! { <text>{once(row.key().to_string())}</text> }
+                }}
+            </For>
+        </view>
+    }
+}
+
+fn snapshot_node(app: &Runtime, window: WindowCtx, label: &str) -> NodeId {
+    app.presentation_of(window)
+        .expect("snapshot")
+        .find_label(label)
+        .unwrap_or_else(|| panic!("no element labelled {label}"))
+        .id()
+}
+
+#[test]
+fn a_direct_primitive_early_return_does_not_strand_multi_tree_errors() {
+    let store_a = note_store();
+    let store_b = note_store();
+    let insert_a = store_a.clone();
+    let insert_b = store_b.clone();
+    let mut app = Runtime::new();
+    app.declare_windows(move |catalog| {
+        let first = store_a.clone();
+        catalog.window(WindowSpec::new("a").primary(), move |_| {
+            let first = first.clone();
+            view! { <InterleavedFailingRows store={first} message="a boom" /> }
+        })?;
+        let second = store_b.clone();
+        catalog.window(WindowSpec::new("b"), move |_| {
+            let second = second.clone();
+            view! { <RefreshFailingRows store={second} message="b boom" /> }
+        })?;
+        Ok(())
+    })
+    .expect("declare the windows");
+    let window_a = app.show("a").expect("show a");
+    let _b = app.show("b").expect("show b");
+    for store in [&insert_a, &insert_b] {
+        store
+            .insert(Note {
+                key: 1,
+                text: String::from("fail"),
+            })
+            .expect("insert the failing row");
+    }
+
+    let report = app
+        .refresh()
+        .expect("both tree failures are contained in the refresh report");
+    assert_eq!(
+        report.errors().len(),
+        2,
+        "the first refresh reports both trees: {:?}",
+        report.errors()
+    );
+
+    // 禁用的直接点击在进入 Event 阶段之前返回 Ok；它没有报告可写，但
+    // 不能把 turn 留成活动状态。
+    let disabled = snapshot_node(&app, window_a, "disabled");
+    let report = app
+        .click_node(disabled)
+        .expect("a disabled click is a no-op");
+    assert!(report.is_ok(), "a disabled click reports no error");
+
+    let report = app
+        .refresh()
+        .expect("the refresh after the disabled click still contains both failures");
+    assert_eq!(
+        report.errors().len(),
+        2,
+        "the disabled click did not drop the later tree's failure: {:?}",
+        report.errors()
+    );
+    assert!(
+        report.errors().iter().any(|error| matches!(
+            error,
+            MountError::FactoryFailed(inner)
+                if **inner == MountError::Component("a boom")
+        )) && report.errors().iter().any(|error| matches!(
+            error,
+            MountError::FactoryFailed(inner)
+                if **inner == MountError::Component("b boom")
+        )),
+        "both failing trees survive the disabled early return: {:?}",
+        report.errors()
+    );
+
+    // 普通容器的直接 click 返回 WrongKind；同样不能让 turn 遗留。
+    let container = snapshot_node(&app, window_a, "container");
+    let error = app
+        .click_node(container)
+        .expect_err("a plain container has no direct click handler");
+    assert!(
+        matches!(error, DispatchError::WrongKind { node, .. } if node == container),
+        "the container is rejected as a wrong kind: {error:?}"
+    );
+
+    let report = app
+        .refresh()
+        .expect("the refresh after the wrong-kind click still contains both failures");
+    assert_eq!(
+        report.errors().len(),
+        2,
+        "the wrong-kind early return did not drop the later tree's failure: {:?}",
+        report.errors()
+    );
+
+    // 窗口/App 的 Activate Intent 同样在 turn 内返回 Ok(default)；它们
+    // 不能把 turn 留成活动状态。
+    let report = app
+        .dispatch_intent(Intent::activate_window(window_a))
+        .expect("a window activation is a no-op");
+    assert!(report.is_ok());
+    let report = app
+        .refresh()
+        .expect("the refresh after the window intent still contains both failures");
+    assert_eq!(
+        report.errors().len(),
+        2,
+        "the window intent did not drop the later tree's failure: {:?}",
+        report.errors()
+    );
+
+    let report = app
+        .dispatch_intent(Intent::activate_app())
+        .expect("an app activation is a no-op");
+    assert!(report.is_ok());
+    let report = app
+        .refresh()
+        .expect("the refresh after the app intent still contains both failures");
+    assert_eq!(
+        report.errors().len(),
+        2,
+        "the app intent did not drop the later tree's failure: {:?}",
+        report.errors()
+    );
+
+    // 缺失的 input 目标在派发处理器之前返回入口错误。
+    let error = app
+        .input("missing input", "value")
+        .expect_err("there is no such input target");
+    assert!(
+        matches!(error, MountError::Component("input target not found")),
+        "the missing input target is rejected before dispatch: {error:?}"
+    );
+    let report = app
+        .refresh()
+        .expect("the refresh after the missing input target still contains both failures");
+    assert_eq!(
+        report.errors().len(),
+        2,
+        "the missing input target did not drop the later tree's failure: {:?}",
+        report.errors()
+    );
+
+    // 修好两棵树后，下一次公开刷新干净通过：没有残留的 turn 归属。
+    for store in [&insert_a, &insert_b] {
+        let id = store.id_of_key(1).expect("the failing row is live");
+        store.remove(id).expect("heal the failing row");
+    }
+    let report = app.refresh().expect("the healed trees refresh cleanly");
+    assert!(
+        report.is_ok(),
+        "no failure survives the heal: {:?}",
+        report.errors()
+    );
+}
+
+// ---- key 选择器的写入标记不能遗留到下一次公开刷新 ----
+
+#[component]
+fn DuplicateKeyWriter(store: RowStore<Note>, armed: Signal<bool>) -> MountResult<MountPlan> {
+    let rows = store.rows(AllNotes)?;
+    view! {
+        <view>
+            <button aria:label="arm" on:click={move || armed.set(true)}>"arm"</button>
+            <button aria:label="disarm" on:click={move || armed.set(false)}>"disarm"</button>
+            <For each={rows}
+                 key={move |note: &Note| {
+                     if armed.get() {
+                         // 结构阶段被写入门拒绝；拒绝不改值，选择器仍然返回
+                         // 重复 key，让投影失败先于 staging 检查返回。
+                         armed.set(true);
+                         7_u32
+                     } else {
+                         note.key
+                     }
+                 }}>
+                {move |row: RowView<Note>| view! { <text>{once(row.key().to_string())}</text> }}
+            </For>
+        </view>
+    }
+}
+
+#[component]
+fn HealthyNoteRows(store: RowStore<Note>) -> MountResult<MountPlan> {
+    let rows = store.rows(AllNotes)?;
+    view! {
+        <view>
+            <For each={rows} key={|note: &Note| note.key}>
+                {move |row: RowView<Note>| view! { <text>{once(format!("ok {}", row.key()))}</text> }}
+            </For>
+        </view>
+    }
+}
+
+#[test]
+fn a_key_selector_write_does_not_leak_a_structure_marker_between_public_refreshes() {
+    let store_a = note_store();
+    let store_b = note_store();
+    let insert_a = store_a.clone();
+    let insert_b = store_b.clone();
+    let mut app = Runtime::new();
+    let armed = app.setup(|| signal(false)).expect("application setup");
+    app.declare_windows(move |catalog| {
+        let first = store_a.clone();
+        catalog.window(WindowSpec::new("a").primary(), move |_| {
+            let first = first.clone();
+            view! { <DuplicateKeyWriter store={first} armed={armed} /> }
+        })?;
+        let second = store_b.clone();
+        catalog.window(WindowSpec::new("b"), move |_| {
+            let second = second.clone();
+            view! { <HealthyNoteRows store={second} /> }
+        })?;
+        Ok(())
+    })
+    .expect("declare the windows");
+    let window_a = app.show("a").expect("show a");
+    let _b = app.show("b").expect("show b");
+    app.click_label("arm").expect("arm the key selector");
+
+    for key in [1, 2] {
+        insert_a
+            .insert(Note {
+                key,
+                text: format!("row {key}"),
+            })
+            .expect("insert into a");
+    }
+    insert_b
+        .insert(Note {
+            key: 1,
+            text: String::from("ok"),
+        })
+        .expect("insert into b");
+
+    let report = app
+        .refresh()
+        .expect("the duplicate key is contained in the refresh report");
+    assert_eq!(
+        report.errors(),
+        [MountError::DuplicateKey],
+        "the key selector's rejected write is not a second error in the same refresh"
+    );
+    assert!(
+        report.changed_windows().contains(&"b"),
+        "the healthy tree refreshed in the same frame: {:?}",
+        report.changed_windows()
+    );
+
+    // 第二次刷新：第一次的写入标记不能被当成这次刷新的首个错误；健康的
+    // 第二棵树仍必须刷新。
+    insert_b
+        .insert(Note {
+            key: 2,
+            text: String::from("ok"),
+        })
+        .expect("insert into b");
+    let report = app.refresh().expect("the duplicate key is reported again");
+    assert_eq!(
+        report.errors(),
+        [MountError::DuplicateKey],
+        "the first refresh's staging marker leaked into the next refresh"
+    );
+    assert!(
+        report.changed_windows().contains(&"b"),
+        "the leaked marker did not skip the healthy tree's flush: {:?}",
+        report.changed_windows()
+    );
+
+    // 关闭写入后同一投影恢复：重复 key 消失，行集照常提交。
+    let report = app.click_label("disarm").expect("disarm the key selector");
+    assert!(
+        report.is_ok(),
+        "the recovery turn is clean: {:?}",
+        report.errors()
+    );
+    let report = app.refresh().expect("the recovered refresh is clean");
+    assert!(
+        report.is_ok(),
+        "no marker or duplicate key survives the recovery: {:?}",
+        report.errors()
+    );
+    let snapshot = app
+        .presentation_of(window_a)
+        .expect("the recovered snapshot");
+    assert!(
+        snapshot.elements().any(|element| element.text() == "1")
+            && snapshot.elements().any(|element| element.text() == "2"),
+        "the rows mount once the keys are unique: {:?}",
+        snapshot
+            .elements()
+            .map(|element| element.text())
+            .collect::<Vec<_>>()
+    );
+}
+
+// ---- 挂载/factory 错误与拒绝同时发生时的报告优先级 ----
+
+#[component]
+fn ForMountPlanErrorHost() -> MountResult<MountPlan> {
+    let store = Store::new();
+    let rows = memo(move || store.rows(Filter::All));
+    let armed = signal(false);
+    view! {
+        <view>
+            <button aria:label="seed" on:click={move || -> Result<(), WriteError> {
+                Transaction::new().write(store.insert("a")).finish()
+            }}>"seed"</button>
+            <button aria:label="arm" on:click={move || armed.set(true)}>"arm"</button>
+            <button aria:label="disarm" on:click={move || armed.set(false)}>"disarm"</button>
+            <button aria:label="grow" on:click={move || -> Result<(), WriteError> {
+                Transaction::new().write(store.insert("b")).finish()
+            }}>"grow"</button>
+            <For each={rows} store={store} key={|row: &TodoRow| row.id}>
+                {move |row: RowView<TodoRow>| -> MountResult<MountPlan> {
+                    if armed.get() && row.get().title == "b" {
+                        return Ok(MountPlan::new(vec![PlanNode::Children(Children::from(
+                            move || {
+                                // 行 factory 返回的计划展开时才运行：写入被拒绝，
+                                // 随后的挂载错误不能把拒绝降级成这个错误。
+                                armed.set(true);
+                                Err(MountError::Component("inner boom"))
+                            },
+                        ))]));
+                    }
+                    view! { <text>{once(row.get().title.clone())}</text> }
+                }}
+            </For>
+        </view>
+    }
+}
+
+#[test]
+fn a_mount_error_after_a_rejected_for_write_reports_the_rejection_first() {
+    let mut app = Runtime::new();
+    app.mount(|| view! { <ForMountPlanErrorHost /> })
+        .expect("mount");
+    app.click_label("seed").expect("seed");
+    app.click_label("arm").expect("arm the nested write");
+
+    let report = app
+        .click_label("grow")
+        .expect("the rejected write and the mount error share one turn");
+    assert_eq!(
+        report.errors(),
+        [TurnError::StructureWriteRejected],
+        "the rejected write wins over the later mount error"
+    );
+    assert!(
+        !app.texts().iter().any(|text| text == "b"),
+        "the proposed row is not published: {:?}",
+        app.texts()
+    );
+
+    let report = app.click_label("disarm").expect("disarm the nested write");
+    assert!(
+        report.is_ok(),
+        "the recovery turn is clean: {:?}",
+        report.errors()
+    );
+    assert!(
+        app.texts().iter().any(|text| text == "b"),
+        "the row mounts once the nested write is gone: {:?}",
+        app.texts()
+    );
+}
+
+#[component]
+fn ShowMountPlanErrorHost() -> MountResult<MountPlan> {
+    let open = signal(false);
+    let armed = signal(false);
+    let branch: ChildrenFactory = ChildrenFactory::from(move || {
+        if armed.get() {
+            Ok(MountPlan::new(vec![PlanNode::Children(Children::from(
+                move || {
+                    armed.set(true);
+                    Err(MountError::Component("show boom"))
+                },
+            ))]))
+        } else {
+            view! { <text>"branch"</text> }
+        }
+    });
+    view! {
+        <view>
+            <button aria:label="arm" on:click={move || armed.set(true)}>"arm"</button>
+            <button aria:label="disarm" on:click={move || armed.set(false)}>"disarm"</button>
+            <button aria:label="open" on:click={move || open.set(true)}>"open"</button>
+            <ShowSlot when={memo(move || open.get())} branch={branch} />
+        </view>
+    }
+}
+
+#[test]
+fn a_mount_error_after_a_rejected_show_write_reports_the_rejection_first() {
+    let mut app = Runtime::new();
+    app.mount(|| view! { <ShowMountPlanErrorHost /> })
+        .expect("mount");
+    app.click_label("arm").expect("arm the nested write");
+
+    let report = app
+        .click_label("open")
+        .expect("the rejected write and the mount error share one turn");
+    assert_eq!(
+        report.errors(),
+        [TurnError::StructureWriteRejected],
+        "the rejected write wins over the later mount error"
+    );
+    assert!(
+        !app.texts().iter().any(|text| text == "branch"),
+        "the proposed branch is not published: {:?}",
+        app.texts()
+    );
+
+    let report = app.click_label("disarm").expect("disarm the nested write");
+    assert!(
+        report.is_ok(),
+        "the recovery turn is clean: {:?}",
+        report.errors()
+    );
+    assert!(
+        app.texts().iter().any(|text| text == "branch"),
+        "the branch mounts once the nested write is gone: {:?}",
+        app.texts()
+    );
+}
+
+#[component]
+fn NestedPlanError(armed: Signal<bool>) -> MountResult<MountPlan> {
+    let children = Children::from(move || {
+        if armed.get() {
+            armed.set(true);
+            Err(MountError::Component("component boom"))
+        } else {
+            view! { <text>"nested"</text> }
+        }
+    });
+    Ok(MountPlan::new(vec![PlanNode::Children(children)]))
+}
+
+#[component]
+fn ComponentMountPlanErrorHost() -> MountResult<MountPlan> {
+    let store = Store::new();
+    let rows = memo(move || store.rows(Filter::All));
+    let armed = signal(false);
+    view! {
+        <view>
+            <button aria:label="seed" on:click={move || -> Result<(), WriteError> {
+                Transaction::new().write(store.insert("a")).finish()
+            }}>"seed"</button>
+            <button aria:label="arm" on:click={move || armed.set(true)}>"arm"</button>
+            <button aria:label="disarm" on:click={move || armed.set(false)}>"disarm"</button>
+            <button aria:label="grow" on:click={move || -> Result<(), WriteError> {
+                Transaction::new().write(store.insert("b")).finish()
+            }}>"grow"</button>
+            <For each={rows} store={store} key={|row: &TodoRow| row.id}>
+                {move |row: RowView<TodoRow>| -> MountResult<MountPlan> {
+                    if row.get().title == "b" {
+                        // 失败条件由嵌套组件自己的 Children 决定：关闭写入后
+                        // 同一行挂载正常分支。
+                        view! { <NestedPlanError armed={armed} /> }
+                    } else {
+                        view! { <text>{once(row.get().title.clone())}</text> }
+                    }
+                }}
+            </For>
+        </view>
+    }
+}
+
+#[test]
+fn a_mount_error_after_a_rejected_component_write_reports_the_rejection_first() {
+    let mut app = Runtime::new();
+    app.mount(|| view! { <ComponentMountPlanErrorHost /> })
+        .expect("mount");
+    app.click_label("seed").expect("seed");
+    app.click_label("arm").expect("arm the nested write");
+
+    let report = app
+        .click_label("grow")
+        .expect("the rejected write and the mount error share one turn");
+    assert_eq!(
+        report.errors(),
+        [TurnError::StructureWriteRejected],
+        "the rejected write wins over the later nested-component mount error"
+    );
+    assert!(
+        !app.texts().iter().any(|text| text == "nested"),
+        "the proposed row is not published: {:?}",
+        app.texts()
+    );
+
+    let report = app.click_label("disarm").expect("disarm the nested write");
+    assert!(
+        report.is_ok(),
+        "the recovery turn is clean: {:?}",
+        report.errors()
+    );
+    assert!(
+        app.texts().iter().any(|text| text == "nested"),
+        "the nested branch mounts once the write is gone: {:?}",
+        app.texts()
     );
 }
 

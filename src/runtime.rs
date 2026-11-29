@@ -3050,15 +3050,20 @@ impl State {
         extras
     }
 
-    /// 结束一个不返回 [`TurnReport`] 的 turn（例如 Delivery 批次）。
+    /// 结束一个不返回 [`TurnReport`] 的 turn（例如 Delivery 批次或直接原语
+    /// 的提前返回）。
     ///
     /// 批次报告有自己的错误通道；这里丢弃只属于 turn 报告的错误归属，
     /// 避免它们被算到下一个无关 turn。cleanup panic 仍保留在开发诊断里。
+    /// 暂存的 handler 错误与排队 Intent 同样属于这个 turn：没有收尾报告的
+    /// 路径不能让它们在同一次公开刷新里复活，或者留给下一次无关 turn 执行。
     pub(crate) fn end_turn_scope(&mut self) {
         self.turn.active = false;
+        self.turn.pending_errors.clear();
         self.turn.field_faults.clear();
         self.turn.cleanup_panics.clear();
         self.turn.extra_flush_errors.clear();
+        self.turn.queued_intents.clear();
         // 没有被任一 staging 检查或批次报告消费的标记不能留给下一个 turn。
         self.structure_write = None;
     }
@@ -5405,6 +5410,32 @@ impl StructureStagingGuard {
     }
 }
 
+/// 直接原语的 turn 作用域；提前返回时结束 turn 的错误归属。
+///
+/// 直接原语的正常路径经 `finish_turn*` 把错误并入返回的 [`TurnReport`]，
+/// 但目标被禁用、`WrongKind`、目标在排队后失效等提前返回没有报告可写。
+/// 若让 `turn.active` 留着，下一次公开 [`Runtime::refresh`] 会把多树 flush
+/// 的其余失败停进 `turn.extra_flush_errors`，而 `RefreshReport` 不读那个
+/// 缓冲，第二棵及之后的失败就此丢失。这里以 RAII 保证每个入口都结束自己
+/// 的 turn 归属，不依赖每条提前返回都记得收尾。
+struct DirectTurnGuard {
+    state: Rc<RefCell<State>>,
+}
+
+impl Drop for DirectTurnGuard {
+    fn drop(&mut self) {
+        // 正常收尾（`drain_turn_state`）已经把 `active` 置为 false；只有
+        // 没走到收尾的提前返回会命中这里。若此刻状态仍被借用（异常路径），
+        // 放弃清理好过在析构里再次 panic。
+        let Ok(mut state) = self.state.try_borrow_mut() else {
+            return;
+        };
+        if state.turn.active {
+            state.end_turn_scope();
+        }
+    }
+}
+
 impl Drop for StructureStagingGuard {
     fn drop(&mut self) {
         with_state(|state| {
@@ -5718,6 +5749,19 @@ fn invoke_change_event(
         Event::Change(handler) => handler(change),
         _ => HandlerOutcome::Ok,
     })
+}
+
+/// 拟议结构失败时的报告优先级。
+///
+/// 结构 staging 记下的写入拒绝优先于同一作用域里随后发现的 factory/挂载
+/// 错误（方案 §16.2 的“拒绝优先”）：拒绝本身就是拟议结构失败的原因，不能
+/// 因为 `mount_plan` 或预刷新后来的错误把它静默降级。用户 panic 仍按 panic
+/// 报告，标记只被消费——把 panic 换成写入拒绝会掩盖开发期错误。
+fn structure_failure(error: MountError, structure_write: Option<MountError>) -> MountError {
+    match error {
+        MountError::Panic(_) | MountError::FactoryPanicked(_) => error,
+        _ => structure_write.unwrap_or(error),
+    }
 }
 
 fn turn_error_from_mount(error: MountError) -> TurnError {
@@ -8297,8 +8341,14 @@ impl Runtime {
                 let children = match self.mount_plan(plan, owner, Some(component_node)) {
                     Ok(children) => children,
                     Err(error) => {
-                        with_state(|state| state.dispose_owner(owner));
-                        return Err(error);
+                        // setup 返回计划后才展开的 Children/Factory 节点与嵌套
+                        // setup 同样在 staging 里；它们失败的同一作用域里已记录
+                        // 的写入拒绝优先于这个错误（panic 除外）。
+                        let structure_write = with_state(|state| {
+                            state.dispose_owner(owner);
+                            state.take_structure_write()
+                        });
+                        return Err(structure_failure(error, structure_write));
                     }
                 };
                 let id = with_state(|state| {
@@ -8354,11 +8404,14 @@ impl Runtime {
                 });
                 let speculation = with_state(|state| state.mark_speculation());
                 if let Err(error) = self.mount_refresh(|state| state.refresh_show(payload)) {
-                    with_state(|state| {
+                    // 挂载期分支预刷新同样在 staging 里；同作用域已记录的
+                    // 写入拒绝优先于预刷新返回的错误（panic 除外）。
+                    let structure_write = with_state(|state| {
                         state.rollback_speculation(speculation);
                         state.dispose_owner(owner);
+                        state.take_structure_write()
                     });
-                    return Err(error);
+                    return Err(structure_failure(error, structure_write));
                 }
                 Ok(MountedNode::Show(payload))
             }
@@ -8435,11 +8488,14 @@ impl Runtime {
                 });
                 let speculation = with_state(|state| state.mark_speculation());
                 if let Err(error) = self.mount_refresh(|state| state.refresh_for(payload)) {
-                    with_state(|state| {
+                    // 与 Show 相同：挂载期投影/行挂载失败时，同作用域已记录
+                    // 的写入拒绝优先（panic 除外）。
+                    let structure_write = with_state(|state| {
                         state.rollback_speculation(speculation);
                         state.dispose_owner(owner);
+                        state.take_structure_write()
                     });
-                    return Err(error);
+                    return Err(structure_failure(error, structure_write));
                 }
                 Ok(MountedNode::For(payload))
             }
@@ -9163,14 +9219,16 @@ impl Runtime {
                 let children = match self.mount_plan(plan, owner, Some(show.node)) {
                     Ok(children) => children,
                     Err(error) => {
-                        with_state(|state| {
+                        // mount_plan 自身失败已经拒绝了拟议结构；同一作用域里
+                        // 已记录的写入拒绝仍优先报告（panic 除外），不能让
+                        // 后来的挂载错误把它降级成静默丢弃。
+                        let structure_write = with_state(|state| {
                             state.dispose_owner(owner);
-                            // mount_plan 自身失败已经拒绝了拟议结构；消费
-                            // staging 标记，不让它作为第二错误进入报告。
-                            let _ = state.take_structure_write();
                             state.rollback_speculation(speculation);
+                            state.take_structure_write()
                         });
-                        return self.reject_show_branch(show, error);
+                        return self
+                            .reject_show_branch(show, structure_failure(error, structure_write));
                     }
                 };
                 Some(MountedBranch {
@@ -9194,16 +9252,16 @@ impl Runtime {
                 Err(panic) => Some(MountError::Panic(panic)),
             };
             if let Some(error) = failure {
-                with_state(|state| {
+                // 预刷新失败已经拒绝拟议分支；同一分支展开里已记录的写入
+                // 拒绝优先于预刷新返回的错误（panic 除外）。
+                let structure_write = with_state(|state| {
                     clear_history_in_nodes(state, &branch.children);
                     state.dispose_owner(branch.owner);
-                    // 预刷新失败已经拒绝拟议分支；消费 staging 标记，
-                    // 不让它作为第二错误进入报告。
-                    let _ = state.take_structure_write();
                     state.rollback_speculation(speculation);
                     state.unmounts += 1;
+                    state.take_structure_write()
                 });
-                return self.reject_show_branch(show, error);
+                return self.reject_show_branch(show, structure_failure(error, structure_write));
             }
         }
 
@@ -9255,6 +9313,23 @@ impl Runtime {
         if let Some(branch) = &mut show.active {
             let _ = self.refresh_structure_nodes(&mut branch.children);
         }
+        Err(error)
+    }
+
+    /// 行集来源/投影被拒绝后的收尾。
+    ///
+    /// 已提交行的嵌套结构仍要在这帧继续求值；同一次求值里的用户 key
+    /// 选择器或 `FilterSpec::matches` 留下的写入拒绝随这次拒绝一起结束。
+    /// 这条提前返回发生在 `StructureStagingGuard` 之前，若不消费标记，
+    /// 它会在下一次公开刷新里冒充那一次刷新的首个错误，并让刷新在
+    /// 任何树被刷新之前中止。
+    fn reject_for_rows(
+        &mut self,
+        for_node: &mut ForData,
+        error: MountError,
+    ) -> Result<(), MountError> {
+        let _ = self.refresh_committed_for_rows(for_node);
+        let _ = with_state(State::take_structure_write);
         Err(error)
     }
 
@@ -9368,12 +9443,10 @@ impl Runtime {
                 expected: for_node.store,
                 found: rows.store(),
             };
-            let _ = self.refresh_committed_for_rows(for_node);
-            return Err(error);
+            return self.reject_for_rows(for_node, error);
         }
         if let Some(error) = source_error {
-            let _ = self.refresh_committed_for_rows(for_node);
-            return Err(error);
+            return self.reject_for_rows(for_node, error);
         }
         // 2) 投影变化时用驱动快照重建键映射：重复键在任何行挂载之前拒绝。
         // 同一份投影（含等价的独立 Arc）不重复运行用户 key 选择器。
@@ -9422,10 +9495,9 @@ impl Runtime {
         }
         if let Some(error) = projection_failure {
             // 拟议行集被拒绝：已提交的行映射、窗口与 spacer 保持原样。
-            // 保留行不是拟议结构，它们里面的 Show/For 触发仍要在这一帧
-            // 继续求值；拒绝本身的错误保持为第一个错误。
-            let _ = self.refresh_committed_for_rows(for_node);
-            return Err(error);
+            // 拒绝本身的错误保持为第一个错误；key 选择器写入的标记随本次
+            // 拒绝结束，不遗留到下一次刷新。
+            return self.reject_for_rows(for_node, error);
         }
         // total 来自行集快照本身；静态快照里已删除的行不挂载，但仍计入声明范围，
         // 窗口因此保留一个空槽而不是报错或回退。
@@ -9591,8 +9663,11 @@ impl Runtime {
                         None => children,
                     },
                     Err(error) => {
+                        // 行 factory 返回的计划此时才展开；Children/Factory
+                        // 节点与嵌套 setup 的写入拒绝记录在同一 staging 作用域，
+                        // 优先于展开时遇到的错误（panic 除外）。
                         with_state(|state| state.dispose_owner(owner));
-                        mount_failure = Some(error);
+                        mount_failure = Some(structure_failure(error, structure_write));
                         break;
                     }
                 };
@@ -9744,7 +9819,7 @@ impl Runtime {
     /// 不回溯祖先、不执行 capture/bubble、不触发表单提交；需要完整路由时用
     /// [`Self::activate_node`] 或 `dispatch_intent`。
     pub fn click_node(&mut self, node: NodeId) -> Result<TurnReport, DispatchError> {
-        self.begin_direct_turn()?;
+        let _turn = self.begin_direct_turn()?;
         let state = self.state.clone();
         context::install(&state, || {
             let element = with_state(|state| state.element_for_node(node))?;
@@ -9955,7 +10030,7 @@ impl Runtime {
                 return Ok(TurnReport::default());
             }
         }
-        self.begin_direct_turn()?;
+        let _turn = self.begin_direct_turn()?;
         self.dispatch_intent_now(intent)
     }
 
@@ -10505,7 +10580,8 @@ impl Runtime {
     /// 它仍然派发一次 `on:input`，应用模型保持值的权威；handler 错误与 panic
     /// 进入返回的 turn 报告。
     pub fn input(&mut self, label: &str, value: &str) -> Result<TurnReport, MountError> {
-        self.begin_direct_turn()
+        let _turn = self
+            .begin_direct_turn()
             .map_err(|_| MountError::Component(REENTRANT_TURN))?;
         let target = FindTarget::Label(label.to_owned());
         let state = self.state.clone();
@@ -10579,7 +10655,7 @@ impl Runtime {
         node: NodeId,
         text: &str,
     ) -> Result<TurnReport, DispatchError> {
-        self.begin_direct_turn()?;
+        let _turn = self.begin_direct_turn()?;
         let state = self.state.clone();
         context::install(&state, || {
             let element = with_state(|state| state.element_for_node(node))?;
@@ -10603,7 +10679,7 @@ impl Runtime {
         node: NodeId,
         value: &str,
     ) -> Result<TurnReport, DispatchError> {
-        self.begin_direct_turn()?;
+        let _turn = self.begin_direct_turn()?;
         let state = self.state.clone();
         context::install(&state, || {
             let element = with_state(|state| state.element_for_node(node))?;
@@ -10619,7 +10695,7 @@ impl Runtime {
 
     /// 删除 selection，或 caret 前一个字符；没有可删除内容时是不派发事件的无操作。
     pub fn backspace_node(&mut self, node: NodeId) -> Result<TurnReport, DispatchError> {
-        self.begin_direct_turn()?;
+        let _turn = self.begin_direct_turn()?;
         self.backspace_node_inner(node)
     }
 
@@ -10640,7 +10716,7 @@ impl Runtime {
 
     /// 删除 selection，或 caret 后一个字符；没有可删除内容时是不派发事件的无操作。
     pub fn delete_forward_node(&mut self, node: NodeId) -> Result<TurnReport, DispatchError> {
-        self.begin_direct_turn()?;
+        let _turn = self.begin_direct_turn()?;
         self.delete_forward_node_inner(node)
     }
 
@@ -10693,7 +10769,7 @@ impl Runtime {
         operation: NodeOperation,
         movement: Movement,
     ) -> Result<TurnReport, DispatchError> {
-        self.begin_direct_turn()?;
+        let _turn = self.begin_direct_turn()?;
         let mut state = self.state.borrow_mut();
         let element = state.element_for_node(node)?;
         state.require_editable_text_input(node, element, operation)?;
@@ -10875,7 +10951,7 @@ impl Runtime {
         operation: NodeOperation,
         direction: HistoryDirection,
     ) -> Result<TurnReport, DispatchError> {
-        self.begin_direct_turn()?;
+        let _turn = self.begin_direct_turn()?;
         let state = self.state.clone();
         context::install(&state, || {
             let element = with_state(|state| state.element_for_node(node))?;
@@ -11004,7 +11080,7 @@ impl Runtime {
     ///
     /// handler 的 `Err` 与 panic 进入返回的报告；本地组合状态已经建立。
     pub fn compose_start_node(&mut self, node: NodeId) -> Result<TurnReport, DispatchError> {
-        self.begin_direct_turn()?;
+        let _turn = self.begin_direct_turn()?;
         let state = self.state.clone();
         context::install(&state, || {
             let element = with_state(|state| state.element_for_node(node))?;
@@ -11074,7 +11150,7 @@ impl Runtime {
         node: NodeId,
         preedit: &str,
     ) -> Result<TurnReport, DispatchError> {
-        self.begin_direct_turn()?;
+        let _turn = self.begin_direct_turn()?;
         let state = self.state.clone();
         context::install(&state, || {
             let element = with_state(|state| state.element_for_node(node))?;
@@ -11142,7 +11218,7 @@ impl Runtime {
         node: NodeId,
         text: &str,
     ) -> Result<TurnReport, DispatchError> {
-        self.begin_direct_turn()?;
+        let _turn = self.begin_direct_turn()?;
         let state = self.state.clone();
         context::install(&state, || {
             let element = with_state(|state| state.element_for_node(node))?;
@@ -11195,7 +11271,7 @@ impl Runtime {
 
     /// 按 Node ID 取消组合；取消不写模型，因此组合期间被禁用的输入仍可取消。
     pub fn compose_cancel_node(&mut self, node: NodeId) -> Result<TurnReport, DispatchError> {
-        self.begin_direct_turn()?;
+        let _turn = self.begin_direct_turn()?;
         let state = self.state.clone();
         context::install(&state, || {
             // 取消组合是模态提示下的清理动作，不写入模型；挂起的父窗口也必须允许。
@@ -11347,7 +11423,7 @@ impl Runtime {
     /// 在 flush 后按 `checked` 绑定对齐，非受控的本地值由呈现层继续报告。
     /// 自身或祖先禁用时整次派发为空操作。
     pub fn change_node(&mut self, node: NodeId, value: bool) -> Result<TurnReport, DispatchError> {
-        self.begin_direct_turn()?;
+        let _turn = self.begin_direct_turn()?;
         self.change_node_inner(node, value, EventSource::Accessibility)
     }
 
@@ -11429,7 +11505,7 @@ impl Runtime {
 
     /// 按 Node ID 派发一次 submit；handler 的 `Err`/panic 进入 turn 报告。
     pub fn submit_node(&mut self, node: NodeId) -> Result<TurnReport, DispatchError> {
-        self.begin_direct_turn()?;
+        let _turn = self.begin_direct_turn()?;
         self.submit_node_inner(node, EventSource::Accessibility)
     }
 
@@ -11479,7 +11555,7 @@ impl Runtime {
     /// 按 Node ID 派发 keydown；组合中的 Enter/Escape 仍然优先被编辑器消费。
     /// 已解析目标的直接 keydown：只运行节点自己的普通 handler，不回溯祖先。
     pub fn keydown_node(&mut self, node: NodeId, key: Key) -> Result<TurnReport, DispatchError> {
-        self.begin_direct_turn()?;
+        let _turn = self.begin_direct_turn()?;
         self.keydown_node_inner(node, key)
     }
 
@@ -11550,7 +11626,7 @@ impl Runtime {
 
     /// 按 Node ID 移动焦点；不可聚焦的目标返回 `WrongKind`，焦点保持不变。
     pub fn focus_node(&mut self, node: NodeId) -> Result<TurnReport, DispatchError> {
-        self.begin_direct_turn()?;
+        let _turn = self.begin_direct_turn()?;
         let state = self.state.clone();
         context::install(&state, || {
             let element = with_state(|state| state.element_for_node(node))?;
@@ -11581,7 +11657,7 @@ impl Runtime {
     ///
     /// 已提交但未持有焦点的元素返回 `Rejected`；迟到的原生 blur 不会命中新的焦点。
     pub fn blur_node(&mut self, node: NodeId) -> Result<TurnReport, DispatchError> {
-        self.begin_direct_turn()?;
+        let _turn = self.begin_direct_turn()?;
         let state = self.state.clone();
         context::install(&state, || {
             let element = with_state(|state| state.element_for_node(node))?;
@@ -11605,7 +11681,8 @@ impl Runtime {
 
     /// 清空焦点窗口的焦点；没有当前目标时不派发事件。
     pub fn blur(&mut self) -> Result<TurnReport, MountError> {
-        self.begin_direct_turn()
+        let _turn = self
+            .begin_direct_turn()
             .map_err(|_| MountError::Component(REENTRANT_TURN))?;
         let state = self.state.clone();
         context::install(&state, || {
@@ -11645,7 +11722,8 @@ impl Runtime {
 
     /// 只清除指定窗口的焦点；其他窗口的焦点保持不变。
     pub fn blur_in(&mut self, window: WindowCtx) -> Result<TurnReport, WindowError> {
-        self.begin_direct_turn()
+        let _turn = self
+            .begin_direct_turn()
             .map_err(|_| WindowError::State(REENTRANT_TURN))?;
         let state = self.state.clone();
         if window.runtime != state.borrow().id {
@@ -11664,7 +11742,8 @@ impl Runtime {
     }
 
     fn traverse_focus(&mut self, forward: bool) -> Result<TurnReport, MountError> {
-        self.begin_direct_turn()
+        let _turn = self
+            .begin_direct_turn()
             .map_err(|_| MountError::Component(REENTRANT_TURN))?;
         let state = self.state.clone();
         context::install(&state, || {
@@ -11679,7 +11758,8 @@ impl Runtime {
         window: WindowCtx,
         forward: bool,
     ) -> Result<TurnReport, WindowError> {
-        self.begin_direct_turn()
+        let _turn = self
+            .begin_direct_turn()
             .map_err(|_| WindowError::State(REENTRANT_TURN))?;
         self.traverse_focus_in_inner(window, forward)
     }
@@ -11834,16 +11914,24 @@ impl Runtime {
 
     /// 直接原语入口：turn 内重入返回 [`DispatchError::Reentrant`]，Idle 入口
     /// 清零本 turn 的预算计数。条目错误在 turn 内由 `finish_turn*` 汇总。
-    fn begin_direct_turn(&self) -> Result<(), DispatchError> {
-        let mut state = self.state.borrow_mut();
-        if matches!(
-            state.phase,
-            Phase::Event | Phase::Delivery | Phase::Binding | Phase::Memo
-        ) {
-            return Err(DispatchError::Reentrant);
+    ///
+    /// 返回的 [`DirectTurnGuard`] 必须活到入口函数结束：没有 `finish_turn*`
+    /// 的提前返回由它结束 turn 归属，下一次公开刷新不会再看到残留的
+    /// `turn.active`。
+    fn begin_direct_turn(&self) -> Result<DirectTurnGuard, DispatchError> {
+        {
+            let mut state = self.state.borrow_mut();
+            if matches!(
+                state.phase,
+                Phase::Event | Phase::Delivery | Phase::Binding | Phase::Memo
+            ) {
+                return Err(DispatchError::Reentrant);
+            }
+            state.begin_turn();
         }
-        state.begin_turn();
-        Ok(())
+        Ok(DirectTurnGuard {
+            state: Rc::clone(&self.state),
+        })
     }
 
     /// 为一次处理器调用计数；超过 `TurnBudget::DEFAULT.handlers` 时返回 true，
@@ -12260,8 +12348,12 @@ impl Runtime {
     ///
     /// 这是宿主/应用边界上的结构 turn：外观写入会让所有树重新结算依赖
     /// 外观的 memo 与结构触发。报告收集每一条 typed 失败（包括多棵树的
-    /// flush 失败），不把第一棵树的错误变成入口错误；`Err` 只表示没有
-    /// 可用的运行时状态。
+    /// flush 失败），不把第一棵树的错误变成入口错误。
+    ///
+    /// 当前实现**总是**返回 `Ok(report)`：`Runtime` 自己持有状态，这条路径
+    /// 没有“运行时不可用”的分支；保留 `Result` 是为了与其它宿主 turn 入口
+    /// （例如带窗口校验的 `set_row_windows`）同型，并为将来的前置校验保留
+    /// 错误位。
     pub fn set_appearance(&mut self, appearance: Appearance) -> Result<TurnReport, MountError> {
         let state = self.state.clone();
         context::install(&state, || {
