@@ -1,3 +1,4 @@
+use std::any::Any;
 use std::cell::{Cell, RefCell};
 use std::collections::hash_map::DefaultHasher;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
@@ -884,7 +885,12 @@ impl NodeArena {
     }
 
     /// 释放节点身份、它的 payload、绑定槽与辅助列表；重复释放无操作。
-    fn release(&mut self, node: NodeRef) {
+    ///
+    /// 返回随 payload 一起摘除、需要调用方在 State 借用之外析构的用户值
+    /// （Show/For 的 factory 与行驱动）。文本与元素 payload 只含绑定句柄与
+    /// 静态数据，直接在这里释放。
+    fn release(&mut self, node: NodeRef) -> Vec<Box<dyn Any>> {
+        let mut deferred: Vec<Box<dyn Any>> = Vec::new();
         if let Ok(slot) = self.slots.get(node) {
             let kind = slot.kind;
             let payload = slot.payload;
@@ -908,19 +914,22 @@ impl NodeArena {
                 Some(NodeKindTag::Show) => {
                     if let Some(data) = self.shows.release(payload) {
                         self.release_binding(tree, data.when);
+                        deferred.push(Box::new(data));
                     }
                 }
                 Some(NodeKindTag::For) => {
-                    if let Some(data) = self.forces.release(payload)
-                        && let MountedForRows::Read(binding) = data.rows
-                    {
-                        self.release_binding(tree, binding);
+                    if let Some(data) = self.forces.release(payload) {
+                        if let MountedForRows::Read(binding) = &data.rows {
+                            self.release_binding(tree, *binding);
+                        }
+                        deferred.push(Box::new(data));
                     }
                 }
                 _ => {}
             }
         }
         self.slots.release(node);
+        deferred
     }
 
     fn reserve_text(&mut self, data: TextData) -> u32 {
@@ -1491,17 +1500,23 @@ pub(crate) fn observe_store_commits<R: Row>(store: &zenui_core::model::Store<R>)
     );
 }
 
-/// 在 State 借用之外执行已摘除 owner 的 cleanup 与资源释放。
+/// 在 State 借用之外执行已摘除 owner 的 cleanup、资源释放与用户值析构。
 ///
 /// `with_state`/`with_state_of` 在闭包返回、释放借用后调用；cleanup 因此
 /// 可以安全地通过公开句柄读取仍存活的 Signal/Memo。批次内先按后序执行
 /// 全部 cleanup，再释放资源，保证父/子 cleanup 都能看到本批次的存活状态。
+///
+/// 资源释放只把 Signal/Memo 值、memo 计算闭包、事件处理器与 Show/For
+/// factory 从槽位取出并放进 [`State::pending_value_drops`]；真正的用户
+/// `Drop` 在同一个借用之外逐个执行。单条 panic 收敛为
+/// [`RuntimeDiagnostic::CleanupPanicked`]，同批次其余值继续析构，槽位已经
+/// 回到 free list。
 pub(crate) fn drain_disposals(state: &Rc<RefCell<State>>) {
     loop {
         let mut batch = {
             let mut borrowed = state.borrow_mut();
             if borrowed.pending_disposals.is_empty() {
-                return;
+                break;
             }
             std::mem::take(&mut borrowed.pending_disposals)
         };
@@ -1514,9 +1529,35 @@ pub(crate) fn drain_disposals(state: &Rc<RefCell<State>>) {
                 }
             }
         }
+        {
+            let mut borrowed = state.borrow_mut();
+            for disposal in &mut batch {
+                borrowed.release_resources(std::mem::take(&mut disposal.resources));
+            }
+        }
+        drop_pending_values(state);
         state.borrow_mut().disposing -= 1;
-        for disposal in batch {
-            state.borrow_mut().release_resources(disposal.resources);
+    }
+    // 防御性收尾：析构登记不依赖释放批次的存在；登记后即使批次已经被
+    // 内层 drain 取走，也要在借用之外执行。
+    drop_pending_values(state);
+}
+
+/// 在 State 借用之外析构释放批次取出的用户值。
+///
+/// 每条 `Drop` 独立捕获 panic；panic 记为 `CleanupPanicked` 后继续析构
+/// 同批次其余值。`Drop` 里重新进入 runtime（读取存活 Signal、cleanup）
+/// 时借用已经释放，不会再触发 `RefCell` borrow panic。
+fn drop_pending_values(state: &Rc<RefCell<State>>) {
+    loop {
+        let values = std::mem::take(&mut state.borrow_mut().pending_value_drops);
+        if values.is_empty() {
+            return;
+        }
+        for value in values {
+            if let Err(panic) = catch_panic(move || drop(value)) {
+                state.borrow_mut().record_cleanup_panic(panic);
+            }
         }
     }
 }
@@ -1528,6 +1569,10 @@ pub(crate) struct State {
     pub(crate) disposing: u32,
     /// 等待在 State 借用之外执行的 owner 释放批次（cleanup 是用户代码）。
     pub(crate) pending_disposals: Vec<Disposal>,
+    /// 释放批次从槽位取出的用户值：Signal/Memo 值、memo 计算闭包、事件
+    /// 处理器，以及 Show/For 的 factory。它们在 State 借用之外逐个析构；
+    /// 单条 `Drop` panic 记为 `CleanupPanicked`，同批次其余值继续析构。
+    pending_value_drops: Vec<Box<dyn Any>>,
     /// 正在挂载或刷新的树；元素挂载时记录自己的树，查找为 O(1)。
     building_tree: Option<TreeSlot>,
     /// 统一 UI 节点身份；旧 payload 存储仍由 elements/components/trees 承担。
@@ -1781,7 +1826,8 @@ pub enum RuntimeDiagnostic {
     NonWindowedFor { total_rows: usize },
     /// 旧代际的 Signal/Memo 句柄读取了已经复用的槽位；读取已拒绝。
     StaleSource { slot: u32 },
-    /// owner cleanup 回调 panic；释放链继续，panic 被收敛。
+    /// owner cleanup 回调或释放批次中的用户值析构 panic；释放链继续，
+    /// panic 被收敛。
     CleanupPanicked(PanicInfo),
     /// `text-input` 的 `value` 绑定来自 `Memo`（显式 `memo(...)` 或无参数
     /// 闭包降级的隐式 memo），同时声明了 `on:input`。
@@ -2298,6 +2344,7 @@ impl State {
             read_only: 0,
             disposing: 0,
             pending_disposals: Vec::new(),
+            pending_value_drops: Vec::new(),
             building_tree: None,
             nodes: NodeArena::new(),
             arena_trees: BTreeMap::new(),
@@ -2698,12 +2745,16 @@ impl State {
     }
 
     /// 释放节点并丢弃它在本 turn 的补丁；日志只保留仍挂载的节点。
+    ///
+    /// Show/For payload 持有用户 factory；它们随 payload 一起登记到
+    /// `pending_value_drops`，在 State 借用之外析构。
     fn retire_node(&mut self, node: NodeRef) {
         if let Some(tree) = self.nodes.tree_of(node) {
             self.binding_patches.remove_node(tree, node);
             self.unregister_node_consumers(tree, node);
         }
-        self.nodes.release(node);
+        let deferred = self.nodes.release(node);
+        self.pending_value_drops.extend(deferred);
     }
 
     /// 应用级变化（例如 appearance）影响所有已提交树。
@@ -3505,7 +3556,8 @@ impl State {
         errors
     }
 
-    /// 记录一个被捕获的 cleanup panic；同一消息在同一窗口下只上报一次。
+    /// 记录一个被捕获的 cleanup 或释放批次析构 panic；同一消息在同一窗口
+    /// 下只上报一次。
     ///
     /// 清理链在 turn 结算内运行时，panic 同时归入该 turn 的
     /// [`TurnError::CleanupPanicked`]；`RefreshReport` 的开发诊断保留不变。
@@ -3886,6 +3938,12 @@ impl State {
     /// `deps` 与反向边两向清理），再把槽位放回 free list。这样复用槽位不会
     /// 让新值的写入沿旧订阅边失效无关 memo，旧绑定也不会读到新代际的值；
     /// 代际校验兜住残留句柄。
+    ///
+    /// 用户值不在这里析构：Signal/Memo 值、memo 计算闭包、事件处理器与
+    /// Show/For factory 只是从槽位取出并登记到
+    /// [`State::pending_value_drops`]，由 [`drop_pending_values`] 在 State
+    /// 借用之外执行。`Drop` 里的重入读取因此不会命中 `RefCell` borrow
+    /// panic；单条析构 panic 也不会中止同批次的槽位回收。
     fn release_resources(&mut self, resources: Vec<Resource>) {
         for resource in resources {
             match resource {
@@ -3898,10 +3956,14 @@ impl State {
                     }
                     cell.disposed = true;
                     // 释放值的堆分配；disposed 保证任何旧句柄都不能读它。
-                    cell.value = std::rc::Rc::new(()) as std::rc::Rc<dyn std::any::Any>;
+                    let value = std::mem::replace(
+                        &mut cell.value,
+                        std::rc::Rc::new(()) as std::rc::Rc<dyn Any>,
+                    );
                     cell.value_bytes = 0;
                     // generation 用尽的槽位 retire，不回绕复用；旧句柄永远失效。
                     let retired = cell.generation == u32::MAX;
+                    self.pending_value_drops.push(Box::new(value));
                     let key = DepKey::Signal(signal);
                     self.unlink_consumers(key);
                     self.detach_source_consumers(key);
@@ -3918,8 +3980,8 @@ impl State {
                         continue;
                     }
                     cell.disposed = true;
-                    cell.compute = None;
-                    cell.value = None;
+                    let compute = cell.compute.take();
+                    let value = cell.value.take();
                     cell.value_bytes = 0;
                     cell.dirty = true;
                     cell.poisoned = None;
@@ -3927,6 +3989,12 @@ impl State {
                     // generation 用尽的槽位同样 retire，不回绕复用。
                     let retired = cell.generation == u32::MAX;
                     let deps = std::mem::take(&mut cell.deps);
+                    if let Some(compute) = compute {
+                        self.pending_value_drops.push(Box::new(compute));
+                    }
+                    if let Some(value) = value {
+                        self.pending_value_drops.push(Box::new(value));
+                    }
                     for dep in deps {
                         let empty = self.reverse.get_mut(&dep).is_some_and(|consumers| {
                             consumers.remove(&memo);
@@ -3946,8 +4014,11 @@ impl State {
                 }
                 Resource::Event(event) => {
                     if let Some(cell) = self.events.get_mut(event) {
-                        *cell = None;
+                        let handler = cell.take();
                         self.free_events.push(event);
+                        if let Some(handler) = handler {
+                            self.pending_value_drops.push(Box::new(handler));
+                        }
                     }
                 }
                 Resource::Node(node) => self.retire_node(node),
@@ -3985,9 +4056,11 @@ impl State {
     ///
     /// 只释放本次失败的 setup/挂载**新登记**到 owner 0 的资源；attempt 之前
     /// 由应用显式创建（`Runtime::signal_in(app_owner(), …)`）的资源保留并
-    /// 继续可读，因为失败的是挂载尝试，不是应用 owner 本身。失败的根挂载
-    /// 把未提交的绑定表一并丢弃；已提交的根树保留自己的表。已释放 Store 的
-    /// 类型擦除读取器也在这里回收，反复失败的重试不会让原始映射增长。
+    /// 继续可读，因为失败的是挂载尝试，不是应用 owner 本身。本次尝试登记的
+    /// cleanup 与资源一起进入释放批次：cleanup 先在 State 借用之外按逆序
+    /// 运行，之后才释放本次尝试的资源。失败的根挂载把未提交的绑定表一并
+    /// 丢弃；已提交的根树保留自己的表。已释放 Store 的类型擦除读取器也
+    /// 在这里回收，反复失败的重试不会让原始映射增长。
     fn release_root_resources_since(&mut self, mark: usize, cleanup_mark: usize) {
         let (resources, cleanups) = self
             .owners
@@ -4001,11 +4074,16 @@ impl State {
                 )
             })
             .unwrap_or_default();
-        // 失败尝试登记的 cleanup 不属于任何已提交挂载；它们捕获的资源正在
-        // 被释放，回调不能留到应用 owner 上（应用 owner 的 cleanup 不在
-        // 窗口关闭或 quit 时运行，见 #399）。直接丢弃注册，不执行用户代码。
-        drop(cleanups);
-        self.release_resources(resources);
+        // 失败尝试登记的 cleanup 属于这次回滚：与资源一起进入释放批次，
+        // 在 State 借用之外按注册逆序运行，然后才释放本次尝试的资源。
+        // cleanup 因此仍能读取失败前创建、尚未释放的 Signal/Memo；应用
+        // owner 本身保持存活，后续 retry 不受影响。
+        if !resources.is_empty() || !cleanups.is_empty() {
+            self.pending_disposals.push(Disposal {
+                cleanups,
+                resources,
+            });
+        }
         if !self.trees.contains_key(&TreeSlot::Root)
             && let Some(tree) = self.arena_trees.get(&TreeSlot::Root).copied()
         {
@@ -4060,13 +4138,29 @@ impl State {
         false
     }
 
+    /// 把一个已经从槽位或任务记录摘除的用户值登记到延迟析构队列。
+    ///
+    /// 窗口处理器闭包、任务的 continuation 与完成值都可能捕获带 `Drop`
+    /// 的用户值。取消任务与关闭窗口发生在 `State` 借用内，不能就地析构：
+    /// 析构放在同一借用之外，与 owner 资源释放使用同一条 panic 收敛路径
+    /// （单条 panic 记为 `CleanupPanicked`，其余值继续析构）。
+    pub(crate) fn defer_value_drop<T: 'static>(&mut self, value: Option<T>) {
+        if let Some(value) = value {
+            self.pending_value_drops.push(Box::new(value));
+        }
+    }
+
     pub(crate) fn begin_window(&mut self, key: &'static str) -> (ActivationId, u32) {
         self.window_factory_ran = true;
         // 旧 activation 的处理器不能进入新 factory；正常关闭已经清理过。
-        self.drop_handlers.remove(key);
-        self.keydown_handlers.remove(key);
-        self.command_handlers.remove(key);
-        self.menu_state_handlers.remove(key);
+        let drop_handler = self.drop_handlers.remove(key);
+        self.defer_value_drop(drop_handler);
+        let keydown = self.keydown_handlers.remove(key);
+        self.defer_value_drop(keydown);
+        let commands = self.command_handlers.remove(key);
+        self.defer_value_drop(commands);
+        let menu_state = self.menu_state_handlers.remove(key);
+        self.defer_value_drop(menu_state);
         let generation = self
             .windows
             .get(key)
@@ -4091,11 +4185,18 @@ impl State {
     }
 
     pub(crate) fn mark_window_closed(&mut self, key: &'static str) {
-        self.close_handlers.remove(key);
-        self.drop_handlers.remove(key);
-        self.keydown_handlers.remove(key);
-        self.command_handlers.remove(key);
-        self.menu_state_handlers.remove(key);
+        // 处理器闭包是用户代码；摘除后在 State 借用之外析构，单条 panic
+        // 不能穿过 close_window/quit。
+        let close = self.close_handlers.remove(key);
+        self.defer_value_drop(close);
+        let drop_handler = self.drop_handlers.remove(key);
+        self.defer_value_drop(drop_handler);
+        let keydown = self.keydown_handlers.remove(key);
+        self.defer_value_drop(keydown);
+        let commands = self.command_handlers.remove(key);
+        self.defer_value_drop(commands);
+        let menu_state = self.menu_state_handlers.remove(key);
+        self.defer_value_drop(menu_state);
         let Some(record) = self.windows.get_mut(key) else {
             return;
         };
@@ -6701,7 +6802,7 @@ impl Runtime {
     }
 
     /// 应用 owner：`Runtime::setup` 创建的 Signal、Memo 与 Store 归属它，
-    /// 窗口关闭后仍存活。
+    /// 窗口关闭后仍存活；`Runtime::quit` 结束时释放它并运行它的 cleanup。
     pub fn app_owner(&self) -> Owner {
         Owner::new(self.state.borrow().id, 0)
     }
@@ -6763,7 +6864,9 @@ impl Runtime {
     /// 到应用 owner 的资源与 cleanup，可以重试。调用方在 setup 之前经
     /// `signal_in(app_owner(), …)`/`memo_in` 创建的应用级资源不属于这次尝试，
     /// 失败后仍然存活且可读（见 [`Runtime::app_owner`]）。
-    /// 应用级 setup 之后不能再调用 [`Runtime::mount`]。
+    /// 失败的回滚 cleanup 若违反契约，不替换本次失败的错误：契约违反随失败
+    /// 一起被消费，不留给之后的 turn/quit；cleanup 自身的 panic 仍记为开发
+    /// 诊断。应用级 setup 之后不能再调用 [`Runtime::mount`]。
     pub fn setup<R>(&mut self, setup: impl FnOnce() -> R) -> Result<R, MountError> {
         {
             let state = self.state.borrow();
@@ -6776,8 +6879,11 @@ impl Runtime {
                 ));
             }
         }
+        // 失败的 setup 只撤销本次操作追加的暂存记录；更早的记录不能因为
+        // 一次失败被静默丢弃（与 mount/abort_open 的收尾一致）。
+        let pending_mark = self.state.borrow().turn.pending_errors.len();
         let state = self.state.clone();
-        context::install(&state, || {
+        let result = context::install(&state, || {
             with_state(|state| {
                 state.fault = None;
                 state.write_error = None;
@@ -6821,7 +6927,24 @@ impl Runtime {
             }
             with_state(|state| state.app_setup = true);
             Ok(value)
-        })
+        });
+        if result.is_err() {
+            // 失败的 setup 没有 turn 报告可以交付旁路错误。回滚 cleanup 在
+            // `with_state` 结尾的释放批次里运行，可能新记下契约违反；这些
+            // 记录必须在这里、drain 之后取走，不能冒充之后某个干净
+            // turn/quit 的 cleanup 失败。失败操作自己的错误优先——回滚是它的
+            // 内部副作用，契约违反不在 setup 调用点额外上浮（与 mount 和
+            // abort_open 的收尾规则一致），panic 仍以开发诊断保留。
+            let mut state = self.state.borrow_mut();
+            state.fault = None;
+            state.write_error = None;
+            state.creation_error = None;
+            state.structure_write = None;
+            state.structure_write_scopes.clear();
+            state.refresh_errors.clear();
+            state.turn.pending_errors.truncate(pending_mark);
+        }
+        result
     }
 
     /// 挂载无窗口的根界面；factory 与组件 setup 在 `Phase::Setup` 中运行。
@@ -7935,6 +8058,10 @@ impl Runtime {
     /// 这是不可撤销的会话动作；应用需要确认时应在调用前完成。待决关闭 epoch
     /// 与关闭确认窗口随所属窗口一起释放，不调用新的关闭处理器。窗口请求与
     /// 尚未结算的会话动作被丢弃，模型与外观保留在 Runtime 中。
+    ///
+    /// 窗口释放后应用 owner（slot 0）也随会话释放：`Runtime::setup`、根
+    /// factory 与 `app_owner()` 上登记的 cleanup 在这里恰好运行一次，随后
+    /// 释放应用级 Signal/Memo。窗口关闭不会释放应用 owner；只有 quit 会。
     pub fn quit(&mut self) -> Result<(), SessionError> {
         let state = self.state.clone();
         context::install(&state, || {
@@ -7965,6 +8092,34 @@ impl Runtime {
                         first_error.get_or_insert(SessionError::Window(error));
                     }
                 }
+            }
+            // 无窗口根挂载没有逐窗口 close 路径；会话结束时它同样随应用
+            // owner 释放。先释放节点，再释放 owner，保持与窗口关闭相同的
+            // 子 owner 先于父 owner 的顺序。
+            let root = with_state(|state| state.trees.remove(&TreeSlot::Root));
+            if let Some(MountedTree { mut nodes, .. }) = root {
+                self.release_nodes(&mut nodes);
+                with_state(|state| state.drop_tree_binding_table(TreeSlot::Root));
+            }
+            // 应用 owner 随会话结束释放：`Runtime::setup`、根 factory 与
+            // `app_owner()` 上登记的 cleanup 在这里恰好运行一次（quit
+            // 幂等），并在 Signal/Memo 释放之前读取它们。
+            with_state(|state| state.dispose_owner(0));
+            // 应用 owner cleanup 的契约违反走会话通道；窗口错误优先。
+            // cleanup 回调自身的 panic 已被释放批次收敛为诊断。
+            let (creation, fault, write_error) = with_state(|state| {
+                (
+                    state.creation_error.take(),
+                    state.fault.take(),
+                    state.write_error.take(),
+                )
+            });
+            let cleanup_error = creation
+                .map(WindowError::Creation)
+                .or_else(|| fault.map(|fault| WindowError::Mount(State::context_error(fault))))
+                .or_else(|| write_error.map(|error| WindowError::Mount(MountError::Write(error))));
+            if let Some(error) = cleanup_error {
+                first_error.get_or_insert(SessionError::Window(error));
             }
             match first_error {
                 Some(error) => Err(error),
@@ -19739,7 +19894,7 @@ mod turn_budget_tests {
     }
 
     #[test]
-    fn a_lifecycle_action_unwind_restores_the_diagnostic_window() {
+    fn a_contained_value_drop_restores_the_diagnostic_window() {
         let slot: Rc<RefCell<Option<Signal<PanicOnDrop>>>> = Rc::new(RefCell::new(None));
         let mut app = Runtime::new();
         app.declare_windows({
@@ -19757,16 +19912,58 @@ mod turn_budget_tests {
         let window = app.show("main").expect("show the window");
         assert!(slot.borrow().is_some(), "the window owns the value");
 
-        // 关闭释放 signal 槽位；值析构 panic 穿过 close_window 的无窗口
-        // 生命周期动作。恢复失败会让 "main" 永久留在 diagnostic_window。
-        let failure = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            let _ = app.close_window(window);
-        }));
-        assert!(failure.is_err(), "the value destructor unwinds the close");
+        // 关闭释放 signal 槽位；值析构 panic 由释放批次收敛（#399），
+        // close 正常返回。无论收尾路径如何，诊断归属都不能把 "main"
+        // 永久留在 diagnostic_window。
+        app.close_window(window)
+            .expect("the value destructor panic is contained by the close");
+        assert!(
+            app.take_diagnostics().iter().any(|diagnostic| matches!(
+                diagnostic,
+                crate::RuntimeDiagnostic::CleanupPanicked(panic)
+                    if panic.message() == "signal value drop boom"
+            )),
+            "the contained destructor panic is reported as a cleanup diagnostic"
+        );
         assert_eq!(
             app.state.borrow().diagnostic_window,
             None,
-            "the failed close does not leave its window key behind"
+            "the close does not leave its window key behind"
+        );
+    }
+
+    /// 关闭的 cleanup 返回 typed `CreationError`（Err 路径，不是 panic）时，
+    /// 生命周期入口也要恢复诊断归属。
+    #[test]
+    fn a_close_cleanup_creation_error_restores_the_diagnostic_window() {
+        let mut app = Runtime::new();
+        app.declare_windows(|catalog| {
+            catalog.window(WindowSpec::new("main").primary(), |_| {
+                on_cleanup(|| {
+                    let _rejected = signal(1_u32);
+                });
+                view! { <view /> }
+            })?;
+            Ok(())
+        })
+        .expect("declare the window");
+        let window = app.show("main").expect("show the window");
+
+        let error = app
+            .close_window(window)
+            .expect_err("the cleanup creation rejection is reported");
+        assert!(
+            matches!(error, WindowError::Creation(CreationError::Cleanup)),
+            "unexpected close error: {error:?}"
+        );
+        assert!(
+            !app.window_alive(window),
+            "the window is released despite the typed cleanup error"
+        );
+        assert_eq!(
+            app.state.borrow().diagnostic_window,
+            None,
+            "the typed close error does not leave its window key behind"
         );
     }
 }
