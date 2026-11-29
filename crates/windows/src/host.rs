@@ -20340,6 +20340,8 @@ mod tests {
     }
 
     /// 窗口化行的 blur 处理器返回 `Err`。
+    ///
+    /// 使用 `&mut BlurEvent`：按值兼容适配器会丢弃 `HandlerOutcome`（#404）。
     #[component]
     fn PublicBlurFailureList() -> MountResult<MountPlan> {
         let store = Store::new();
@@ -20357,7 +20359,7 @@ mod tests {
                     {move |row: RowView<TodoRow>| view! {
                         <button
                             aria:label={once(format!("row {}", row.key().raw()))}
-                            on:blur={move |_event: BlurEvent| -> Result<(), HandlerError> {
+                            on:blur={move |_event: &mut BlurEvent| -> Result<(), HandlerError> {
                                 Err(HandlerError::new("blur refused"))
                             }}
                         >"row"</button>
@@ -20394,6 +20396,11 @@ mod tests {
             })
             .expect("a mounted row button");
         public_click(&mut host, MAIN, &row_label);
+        // 点击按钮不一定抢占键盘焦点；显式聚焦，确保滚动时该行真的离开窗口。
+        host.runtime
+            .focus(&row_label)
+            .expect("focus the row button");
+        host.render().expect("render the focused row");
         assert!(
             host.take_diagnostics().is_empty(),
             "focusing a row is not a diagnostic"
@@ -20401,7 +20408,7 @@ mod tests {
 
         // 滚出聚焦行超过一行 grace：宿主在行窗口同步前完成 blur，处理器返回 Err。
         // PageDown 的页步只取决于视口高度，不依赖系统滚轮设置。
-        for _ in 0..3 {
+        for _ in 0..6 {
             post_window_message(
                 &host,
                 MAIN,
