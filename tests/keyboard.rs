@@ -449,6 +449,141 @@ fn reopening_a_window_requires_fresh_keydown_registration() {
 }
 
 #[test]
+fn keydown_into_a_disabled_subtree_runs_no_stage_or_default() {
+    let log: Log = Rc::new(RefCell::new(Vec::new()));
+    let clicks = Rc::new(Cell::new(0));
+    let inputs = Rc::new(Cell::new(0));
+    let submits = Rc::new(Cell::new(0));
+    let mut app = Runtime::new();
+    app.mount({
+        let log = log.clone();
+        let clicks = clicks.clone();
+        let inputs = inputs.clone();
+        let submits = submits.clone();
+        move || {
+            let root_capture = log.clone();
+            let root_target = log.clone();
+            let root_bubble = log.clone();
+            let locked_capture = log.clone();
+            let locked_target = log.clone();
+            let locked_bubble = log.clone();
+            let blocked_target = log.clone();
+            let clicks = clicks.clone();
+            let inputs = inputs.clone();
+            let submits = submits.clone();
+            view! {
+                <view
+                    aria:label="root"
+                    on:keydown_capture={move |_event: &mut KeyEvent| {
+                        record(&root_capture, "root-capture")
+                    }}
+                    on:keydown={move |_event: &mut KeyEvent| {
+                        record(&root_target, "root-target")
+                    }}
+                    on:keydown_bubble={move |_event: &mut KeyEvent| {
+                        record(&root_bubble, "root-bubble")
+                    }}
+                >
+                    <view
+                        aria:label="locked"
+                        disabled={true}
+                        on:keydown_capture={move |_event: &mut KeyEvent| {
+                            record(&locked_capture, "locked-capture")
+                        }}
+                        on:keydown={move |_event: &mut KeyEvent| {
+                            record(&locked_target, "locked-target")
+                        }}
+                        on:keydown_bubble={move |_event: &mut KeyEvent| {
+                            record(&locked_bubble, "locked-bubble")
+                        }}
+                    >
+                        <button
+                            aria:label="blocked"
+                            on:keydown={move |_event: &mut KeyEvent| {
+                                record(&blocked_target, "blocked-target")
+                            }}
+                            on:click={move || clicks.set(clicks.get() + 1)}
+                        >"Blocked"</button>
+                        <form
+                            aria:label="locked-form"
+                            on:submit={move |_event: &mut SubmitEvent| {
+                                submits.set(submits.get() + 1);
+                            }}
+                        >
+                            <text-input
+                                aria:label="locked-editor"
+                                value={once("abc")}
+                                on:input={move |_value: String| {
+                                    inputs.set(inputs.get() + 1)
+                                }}
+                            />
+                        </form>
+                    </view>
+                </view>
+            }
+        }
+    })
+    .expect("mount");
+    let blocked = app
+        .presentation()
+        .expect("snapshot")
+        .find_label("blocked")
+        .expect("blocked button")
+        .id();
+    let editor = app
+        .presentation()
+        .expect("snapshot")
+        .find_label("locked-editor")
+        .expect("blocked editor")
+        .id();
+
+    for key in [Key::Enter, Key::Space] {
+        let report = app
+            .dispatch_intent(Intent::keydown(blocked, key, Modifiers::default()))
+            .expect("a disabled target is a no-op, not an error");
+        assert!(report.is_ok());
+        assert!(!report.outcome().consumed());
+        assert!(!report.outcome().prevent_default());
+    }
+    assert!(
+        log.borrow().is_empty(),
+        "capture, target and bubble stages all skip a disabled subtree: {:?}",
+        log.borrow()
+    );
+    assert_eq!(clicks.get(), 0, "the button activation default is skipped");
+
+    let report = app
+        .dispatch_intent(Intent::keydown(
+            editor,
+            Key::Backspace,
+            Modifiers::default(),
+        ))
+        .expect("the edit default is skipped without an error");
+    assert!(report.is_ok());
+    assert_eq!(inputs.get(), 0, "no edit reaches on:input");
+    assert_eq!(
+        app.presentation()
+            .expect("snapshot")
+            .find_label("locked-editor")
+            .expect("blocked editor")
+            .text_value(),
+        Some("abc"),
+        "the disabled editor keeps its value"
+    );
+
+    let report = app
+        .dispatch_intent(Intent::keydown(editor, Key::Enter, Modifiers::default()))
+        .expect("the submit default is skipped");
+    assert!(report.is_ok());
+    assert_eq!(submits.get(), 0, "Enter does not submit the disabled form");
+    assert!(
+        log.borrow().is_empty(),
+        "the later keys still run no stage handler: {:?}",
+        log.borrow()
+    );
+}
+
+#[test]
 fn keydown_exposes_modifiers_physical_code_and_repeat() {
     let control = Rc::new(Cell::new(false));
     let physical = Rc::new(Cell::new(false));
