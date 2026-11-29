@@ -133,7 +133,7 @@ _Avoid_: list data, row provider
 _Avoid_: row handle, row item
 
 **Field**:
-typed 字段句柄，身份是 `StoreId + RowId + FieldId`，由 `RowView::field`、`RowStoreField::field` 或 Todo `Store` accessor 构造。读取返回 `Result<T, FieldError>`：通用行删除后是 `MissingRow(RowId)`，Todo accessor 是 `Missing(TodoId)`，schema 未注册字段是 `UnknownField`。删除并以同一业务键重建行会分配新 `RowId`，旧句柄不会命中新行；句柄以弱引用读取，不延长 Store 的存活。
+typed 字段句柄，身份是 `StoreId + RowId + FieldId`，由 `RowView::field`、`RowStoreField::field` 或 Todo `Store` accessor 构造。读取返回 `Result<T, FieldError>`：通用行删除后是 `MissingRow(RowId)`，Todo accessor 是 `Missing(TodoId)`，schema 未注册字段是 `UnknownField`。删除并以同一业务键重建行会分配新 `RowId`，旧句柄不会命中新行；句柄以弱引用读取，不延长 Store 的存活。对行的 `update` 即使写回相等值也记一次写尝试：已挂载的文本输入 `value` 据此把本地编辑结算到已提交值；删除行的写入历史在本次刷新的值阶段之后才清除，挂载绑定先读到 `FieldMissing`。
 _Avoid_: row property, field cell
 
 **OwnerRef**:

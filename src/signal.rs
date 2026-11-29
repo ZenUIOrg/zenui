@@ -837,8 +837,10 @@ impl crate::runtime::State {
     /// 行删除后丢弃它的字段写入历史。
     ///
     /// 行身份 `RowId` 删除后不复用，因此这些代数不会再有读者；保留它们会让
-    /// 交互历史随删除行数无界增长。已经标脏的 memo/绑定在删除提交时仍保留
-    /// 脏标记，本帧照常求值并读到 `FieldMissing`。
+    /// 交互历史随删除行数无界增长。调用方必须在本次 flush 的值阶段之后才
+    /// 执行本方法（[`Self::queue_row_purge`]）：删除提交先推进代数，绑定本帧
+    /// 才能读到 `FieldMissing`；提前清除会让代数回落到 0，绑定按“没有变化”
+    /// 跳过求值。
     pub(crate) fn purge_row_history(&mut self, rows: &[zenui_core::model::RowId]) {
         if rows.is_empty() {
             return;
@@ -864,10 +866,56 @@ impl crate::runtime::State {
             None
         };
         let key = crate::node::FieldKey::new(self.id, store, Some(row), field, todo);
+        self.note_field_key_write(key);
+    }
+
+    /// 按键记录一次字段写入尝试，不看绑定表。
+    ///
+    /// Todo SDK 的写事务显式记录尝试（两个字段有界），删除提交也用它保证
+    /// 本帧读到的失效代数与已挂载编辑器一致。
+    pub(crate) fn note_field_key_write(&mut self, key: crate::node::FieldKey) {
         let epoch = self.field_writes.entry(key).or_insert(0);
         *epoch = epoch.wrapping_add(1);
         // 与 Signal 写入相同：相等写入也要让编辑器绑定重新观察。
         self.mark_editor_consumers_dirty(DepKey::Field(key));
+    }
+
+    /// 通用行 Store 的写尝试：只有已挂载的文本输入 `value` 绑定需要观察。
+    ///
+    /// 通用 Store 的字段集合由应用决定，按行记录全部字段的尝试会让
+    /// `field_writes` 随未被编辑的字段增长；相等写入也只结算消费该字段的
+    /// 编辑器。没有编辑器消费者时既不留条目也不标脏。
+    pub(crate) fn note_field_write_attempt(&mut self, key: crate::node::FieldKey) {
+        let bound = self
+            .consumer_edges
+            .get(&DepKey::Field(key))
+            .is_some_and(|edges| {
+                edges
+                    .iter()
+                    .any(|consumer| consumer.kind() == crate::node::ConsumerKind::Editor)
+            });
+        if !bound {
+            return;
+        }
+        self.note_field_key_write(key);
+    }
+
+    /// 把删除行的写入历史留到本次值阶段之后丢弃。
+    ///
+    /// 删除提交先推进字段代数，保留的绑定本帧才能读到 `FieldMissing`；历史
+    /// 不能在值阶段之前消失，否则代数回落到 0，绑定按“未变化”跳过求值。
+    pub(crate) fn queue_row_purge(&mut self, rows: &[zenui_core::model::RowId]) {
+        self.pending_row_purges.extend(rows.iter().copied());
+    }
+
+    /// 值阶段结束后丢弃本帧删除行的写入历史。
+    pub(crate) fn purge_queued_rows(&mut self) {
+        if self.pending_row_purges.is_empty() {
+            return;
+        }
+        let rows: Vec<zenui_core::model::RowId> = self.pending_row_purges.iter().copied().collect();
+        self.pending_row_purges.clear();
+        self.purge_row_history(&rows);
     }
 
     /// 绑定槽来源的写入代数；已释放、代际不符或不存在的槽按 0 处理。

@@ -1283,46 +1283,67 @@ struct SessionState {
     requests: Vec<SessionAction>,
 }
 
-/// 自上次 flush 以来所有 Store 提交的累计净变化。
+/// 自上次 flush 以来所有 Store 提交的累计净变化与更新行。
 ///
 /// 以日志形式保存每次提交：flush 开始时记下长度，成功结束后只丢弃本次
 /// flush 已经消费的前缀。结构/工厂执行中产生的新提交留给下一次 flush 的
 /// step 0（与重新执行结构遍历相比，这是不丢删除行的最小正确行为）。
+///
+/// `updated` 记录事务对存活行发起过的 `update`，包含相等写入——它们不产生
+/// 净变化，但文本输入的 `value` 绑定需要据此结算本地编辑。
+struct PendingEntry {
+    store: StoreId,
+    changes: ChangeSet,
+    updated: Vec<RowId>,
+}
+
 #[derive(Default)]
 struct PendingChanges {
-    log: Vec<(StoreId, ChangeSet)>,
+    log: Vec<PendingEntry>,
 }
 
 impl PendingChanges {
-    fn record(&mut self, store: StoreId, changes: &ChangeSet) {
-        if changes.is_empty() {
+    fn record(&mut self, store: StoreId, changes: &ChangeSet, updated: &[RowId]) {
+        if changes.is_empty() && updated.is_empty() {
             return;
         }
-        self.log.push((store, changes.clone()));
+        self.log.push(PendingEntry {
+            store,
+            changes: changes.clone(),
+            updated: updated.to_vec(),
+        });
     }
 
     fn removed(&self) -> impl Iterator<Item = RowId> + '_ {
         self.log
             .iter()
-            .flat_map(|(_, changes)| changes.removed.iter().copied())
+            .flat_map(|entry| entry.changes.removed.iter().copied())
     }
 
     /// 成员真正迁移过的 Store。
     fn changed_stores(&self) -> impl Iterator<Item = StoreId> + '_ {
         self.log
             .iter()
-            .filter(|(_, changes)| !changes.membership.is_empty())
-            .map(|(store, _)| *store)
+            .filter(|entry| !entry.changes.membership.is_empty())
+            .map(|entry| entry.store)
     }
 
-    /// 自上次 drain 以来提交过的 Store；通用投影 `For` 据此保守重跑。
+    /// 净变化非空的提交所属 Store；通用投影 `For` 据此保守重跑。
+    ///
+    /// 只有相等写入的提交不改变成员、顺序或行数据，不重跑结构触发。
     fn stores(&self) -> impl Iterator<Item = StoreId> + '_ {
-        self.log.iter().map(|(store, _)| *store)
+        self.log
+            .iter()
+            .filter(|entry| !entry.changes.is_empty())
+            .map(|entry| entry.store)
     }
 
-    /// 每次提交的 Store 归属与净变化；字段失效按精确 `(row, field)` 应用。
-    fn entries(&self) -> impl Iterator<Item = (StoreId, &ChangeSet)> + '_ {
-        self.log.iter().map(|(store, changes)| (*store, changes))
+    /// 每次提交的 Store 归属、净变化与更新行；字段失效按精确
+    /// `(row, field)` 应用，更新行按写尝试推进编辑器代数。
+    fn entries(&self) -> impl Iterator<Item = (StoreId, &ChangeSet, &[RowId])> + '_ {
+        self.log
+            .iter()
+            .map(|entry| (entry.store, &entry.changes, entry.updated.as_slice()))
     }
 
     fn mark(&self) -> usize {
@@ -1358,11 +1379,11 @@ pub(crate) fn observe_store_commits<R: Row>(store: &zenui_core::model::Store<R>)
     let pending = Rc::downgrade(&state.borrow().pending);
     store.set_commit_observer(
         key,
-        Some(Rc::new(move |store, changes| {
+        Some(Rc::new(move |store, changes, updated| {
             let Some(pending) = pending.upgrade() else {
                 return false;
             };
-            pending.borrow_mut().record(store, changes);
+            pending.borrow_mut().record(store, changes, updated);
             true
         })),
     );
@@ -1434,6 +1455,9 @@ pub(crate) struct State {
     /// 字段写入尝试代数；相等写入同样推进，文本编辑器据此判断处理器
     /// 是否处理过这次编辑。
     pub(crate) field_writes: BTreeMap<crate::node::FieldKey, u64>,
+    /// 删除提交留下的行；值阶段仍能读到本帧的失效代数，flush 成功后才
+    /// 丢弃它们的写入历史，避免事务历史随删除行数增长。
+    pub(crate) pending_row_purges: BTreeSet<RowId>,
     pub(crate) write_error: Option<WriteError>,
     /// 不属于任何拟议结构作用域（`Phase::Binding` 的普通求值）的 staging
     /// 写入；第一个被拒绝的操作。拟议结构在发布前据此整批失败。
@@ -1491,7 +1515,7 @@ pub(crate) struct State {
     /// 绑定消费者索引：来源 → 依赖它的挂载节点；`by_node` 是释放时的反向表。
     ///
     /// 与 `reverse`（memo 之间的依赖边）分开：这里只登记绑定/结构触发。
-    consumer_edges: BTreeMap<DepKey, Vec<crate::node::ConsumerRef>>,
+    pub(crate) consumer_edges: BTreeMap<DepKey, Vec<crate::node::ConsumerRef>>,
     consumer_nodes: BTreeMap<(TreeKey, NodeRef), Vec<DepKey>>,
     /// 待求值的值绑定节点与结构触发节点；来源写入/挂载时标脏。
     dirty_value_nodes: BTreeSet<(TreeKey, NodeRef)>,
@@ -2083,6 +2107,7 @@ impl State {
             refresh_round: 0,
             write_epochs: BTreeMap::new(),
             field_writes: BTreeMap::new(),
+            pending_row_purges: BTreeSet::new(),
             write_error: None,
             structure_write: None,
             structure_write_scopes: Vec::new(),
@@ -7843,7 +7868,7 @@ impl Runtime {
             let pending = pending.borrow();
             let mut state = state_rc.borrow_mut();
             let runtime = state.id;
-            for (store, changes) in pending.entries() {
+            for (store, changes, updated) in pending.entries() {
                 if store == todo_store {
                     continue;
                 }
@@ -7857,19 +7882,36 @@ impl Runtime {
                     )));
                 }
                 if let Some(fields) = state.store_field_ids(store) {
-                    for row in &changes.removed {
+                    // 更新尝试覆盖相等写入：字段值没变时净变化为空，但
+                    // 挂载的文本输入仍要把本地编辑结算到已提交值。
+                    for row in updated {
                         for field in fields.iter() {
-                            state.bump(DepKey::Field(crate::node::FieldKey::new(
+                            state.note_field_write_attempt(crate::node::FieldKey::new(
                                 runtime,
                                 store,
                                 Some(*row),
                                 *field,
                                 None,
-                            )));
+                            ));
+                        }
+                    }
+                    // 删除先把失效代数推到已挂载绑定：文本输入与普通绑定
+                    // 本帧都要读到 `FieldMissing`；历史在值阶段之后丢弃。
+                    for row in &changes.removed {
+                        for field in fields.iter() {
+                            let key = crate::node::FieldKey::new(
+                                runtime,
+                                store,
+                                Some(*row),
+                                *field,
+                                None,
+                            );
+                            state.bump(DepKey::Field(key));
+                            state.note_field_key_write(key);
                         }
                     }
                 }
-                state.purge_row_history(&changes.removed);
+                state.queue_row_purge(&changes.removed);
             }
         }
         self.settle_quarantined_memos();
@@ -7881,6 +7923,9 @@ impl Runtime {
             self.clear_invalid_focus();
             return Err(error);
         }
+        // 值阶段已经读到删除行的失效代数；现在才丢弃写入历史，否则同帧
+        // 求值会按回落的代数把删除误判为“没有变化”。
+        self.state.borrow_mut().purge_queued_rows();
         self.settle_focus()?;
         // step 6：flush 完整结束后才丢弃本次消费的提交。提前返回的错误帧
         // 保留 PendingChanges；flush 执行中（结构/工厂）产生的提交也保留到

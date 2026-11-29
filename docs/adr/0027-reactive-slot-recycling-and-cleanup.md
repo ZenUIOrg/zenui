@@ -29,7 +29,7 @@ oracle 的独立 memo 缓存同样以 `(slot, generation)` 为键；绑定读取
 
 值节点的 fault 会重新标脏以保持逐帧重试；结构触发的 fault/错误同样重新标脏。`memo_deps_unsettled` 使用 `State` 上的复用栈与 stamp 数组，不按调用分配集合。
 
-相等写入不改变值代数，但文本输入的 `value` 绑定必须重新观察写入尝试以结算本地编辑。消费者因此区分普通值绑定与编辑器绑定：相等写入只标脏编辑器绑定，避免为一次相等写入把整张共享绑定表（例如 10k 行直接绑定同一 Signal）全部拉进值阶段。真实值变化仍标脏全部消费者。
+相等写入不改变值代数，但文本输入的 `value` 绑定必须重新观察写入尝试以结算本地编辑。消费者因此区分普通值绑定与编辑器绑定：相等写入只标脏编辑器绑定，避免为一次相等写入把整张共享绑定表（例如 10k 行直接绑定同一 Signal）全部拉进值阶段。真实值变化仍标脏全部消费者。通用行 Store 的提交以 `Commit::updated` 报告更新过的行（相等写入没有净变化也算）；runtime 只为已有编辑器消费者的字段推进尝试代数，未被编辑的字段不留条目。
 
 ## cleanup 与延迟释放
 
@@ -56,5 +56,5 @@ oracle 的独立 memo 缓存同样以 `(slot, generation)` 为键；绑定读取
 
 - StorageReport 增加 free list 长度、消费者边/节点、字段写入与失效代数、owner 记录；`memory_soak` 与 `tests/memory.rs` 用这些计数约束 churn 后的高水位。
 - MemoryReport 增加 `signal_memo_bytes`（槽头、值估算与 memo 依赖容量）与 `owner_bytes`。值的堆字节是诊断估算：`String` 按容量、其他类型按 inline 大小，共享 `RowSet` 缓冲仍在 `rowset_bytes` 单列。
-- 删除行时清除该业务键的 `field_writes` 与 `write_epochs` 条目；删除提交仍先标脏消费者，使保留的绑定本帧读到 `FieldMissing`。
+- 删除行先推进该行全部已注册字段的失效代数与写入尝试代数，再在本次 flush 的值阶段之后清除该业务键的 `field_writes` 与 `write_epochs` 条目。顺序不能颠倒：若历史在值阶段之前消失，代数回落到 0，绑定会按“没有变化”跳过求值，保留的最后值永远不会报告 `FieldMissing`。
 - 结构触发仍沿保留树遍历（`Show`/`For` 的已挂载分支必须下钻）；“不再重扫全部绑定”指值绑定阶段，而不是取消结构遍历。
