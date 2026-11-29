@@ -203,12 +203,15 @@ impl Error for TaskError {}
 /// 一次 `drive_tasks` 批次的交付报告。
 ///
 /// 每个批次是一个 Delivery turn：后续 step 在首个失败处停止，已提交的写入
-/// 在批次末统一 flush。continuation 失败、上下文 fault、写入错误、批次末
-/// flush 错误，以及批次末焦点/blur 处理器的 `Err`/panic 与预算超限都保留在
-/// `errors` 中，调用方读取报告而不是把它当成会话级错误。失败停止只作用于
-/// 本批次：未运行到的 step 留在队列里，由下一次批次继续；失败不设置持久
-/// 闩锁，也不会回滚已交付的 step。`FieldFault`/`CleanupPanicked` 的批次聚合
-/// 与批次内排队 Intent 的同批次 drain 仍属于 #404。
+/// 在批次末统一 flush。continuation 失败、上下文 fault、写入错误、隐式
+/// Signal/Memo 创建拒绝、批次末 flush 错误（多树失败、结构写入拒绝与
+/// 焦点结算记录的错误），以及批次末焦点/blur 处理器的 `Err`/panic 与预算
+/// 超限都保留在 `errors` 中，调用方读取报告而不是把它当成会话级错误。
+/// 创建拒绝不停止后续 step，即使没有挂载树也会进入报告。
+/// 失败停止只作用于本批次：未运行到的 step 留在队列里，由下一次批次继续；
+/// 失败不设置持久闩锁，也不会回滚已交付的 step。`FieldFault`/
+/// `CleanupPanicked` 的批次聚合与批次内排队 Intent 的同批次 drain 仍属于
+/// #404。
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct DeliveryReport {
     pub delivered: usize,
@@ -883,8 +886,17 @@ impl Runtime {
                             phase: previous.2,
                         };
                         let outcome = zenui_core::catch_panic(|| continuation(value));
-                        let (fault, write_error) =
-                            with_state(|state| (state.fault.take(), state.write_error.take()));
+                        // 创建拒绝必须在本 step 结束时取走：没有挂载树时批次末
+                        // 不会 flush，下一个 `begin_turn` 会把它清掉，报告就再也
+                        // 看不到它。它不停止后续 step：拒绝没有改变已交付结果，
+                        // 与 turn 内创建错误一样只是 typed 报告项。
+                        let (fault, write_error, creation) = with_state(|state| {
+                            (
+                                state.fault.take(),
+                                state.write_error.take(),
+                                state.creation_error.take(),
+                            )
+                        });
                         drop(context);
                         match outcome {
                             Ok(result) => {
@@ -900,6 +912,9 @@ impl Runtime {
                                 report.push_error(MountError::Panic(panic));
                                 failed = true;
                             }
+                        }
+                        if let Some(error) = creation {
+                            report.push_error(MountError::Creation(error));
                         }
                         if let Some(fault) = fault {
                             report.push_error(MountError::Context {
@@ -930,11 +945,13 @@ impl Runtime {
                     report.push_error(error);
                 }
             }
-            // 批次末 flush 里焦点/blur 处理器的 `Err`/panic 与预算超限没有
-            // 独立的 `TurnReport`；批次报告是它们的错误通道。`FieldFault`/
-            // `CleanupPanicked` 的批次聚合与批次内排队 Intent 的同批次 drain
-            // 仍属于 #404：前者继续走 flush/诊断通道，后者留在队列里等下一次
-            // 能 drain 的 turn，不能在这里静默清除。
+            // 批次末 flush 的 typed 错误（焦点/blur 处理器结果、创建拒绝、
+            // 并发 Context/Write、预算超限）没有独立 `TurnReport`；批次报告
+            // 是它们的错误通道，且只消费本批次 epoch 的记录。没有挂载树时
+            // flush 不运行，也不产生这些记录。`FieldFault`/`CleanupPanicked`
+            // 的批次聚合与批次内排队 Intent 的同批次 drain 仍属于 #404：前者
+            // 继续走 flush/诊断通道，后者留在队列里等下一次能 drain 的 turn，
+            // 不能在这里静默清除。
             for error in with_state(State::finish_delivery_turn) {
                 report.push_error(error);
             }

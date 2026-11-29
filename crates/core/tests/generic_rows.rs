@@ -649,3 +649,15 @@ fn a_weak_reader_stops_reading_after_the_last_store_handle_is_dropped() {
         "a runtime reader must not keep the model store alive"
     );
 }
+
+#[test]
+fn a_weak_liveness_probe_follows_the_last_store_handle() {
+    let store = store();
+    let alive = store.weak_liveness();
+    assert!(alive(), "the live store reports itself");
+    let clone = store.clone();
+    drop(store);
+    assert!(alive(), "a remaining clone keeps the Store alive");
+    drop(clone);
+    assert!(!alive(), "the last handle releases the Store");
+}

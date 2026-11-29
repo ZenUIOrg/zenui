@@ -101,11 +101,15 @@ fn memo_read_installed<T: ReactiveValue>(key: MemoKey) -> Result<T, ReadFault> {
 fn memo_step(key: MemoKey) -> Step {
     let (id, generation) = key;
     let (compute, disposed) = crate::context::with_state(|state| {
-        let cell = &state.memos[id as usize];
-        (
-            cell.compute.clone(),
-            cell.disposed || cell.generation != generation,
-        )
+        // 被拒绝的隐式创建返回哨兵槽位（`u32::MAX`），它不命中 arena；
+        // 与生产读取一致，越界哨兵按 Disposed 处理，不能索引 panic。
+        match state.memos.get(id as usize) {
+            Some(cell) => (
+                cell.compute.clone(),
+                cell.disposed || cell.generation != generation,
+            ),
+            None => (None, true),
+        }
     });
     let mut oracle = ORACLE
         .with(|cell| cell.borrow_mut().take())
@@ -2058,6 +2062,25 @@ mod tests {
                 panic!("\n{detail}");
             }
         }
+    }
+
+    #[test]
+    fn a_rejected_creation_sentinel_reads_as_disposed_in_the_oracle() {
+        let app = Runtime::new();
+        let _session = OracleSession::new(&app);
+        let runtime = app.state.borrow().id;
+        let result = crate::context::install(&app.state, || {
+            memo_read::<i32>(
+                runtime,
+                crate::signal::REJECTED_SOURCE,
+                crate::signal::REJECTED_SOURCE,
+            )
+        });
+        assert_eq!(
+            result,
+            Some(Err(ReadFault::Disposed)),
+            "an out-of-arena sentinel memo slot is Disposed like the production read"
+        );
     }
 
     #[test]

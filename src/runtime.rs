@@ -24,6 +24,7 @@ use crate::node::{
     ElementData, ElementFlags, EventListId, NO_PAYLOAD, NodeKindTag, NodeRef, PartId, Pool,
     PresentationKey, ReadSlot, SemanticsId, SlotArena, StyleListId, TagId, TreeKey,
 };
+use crate::owner::{CreationError, MountCx, Owner};
 use crate::presentation::{
     Appearance, NodeId, NodeStatus, PresentationDelta, PresentationSnapshot, PresentationUpdate,
     SnapshotAction, SnapshotActions, SnapshotAttr, SnapshotElement, SnapshotNode, SnapshotRowBand,
@@ -452,7 +453,7 @@ struct TurnState {
     window_requests: u32,
     structure_rounds: u32,
     budget_exceeded: bool,
-    pending_errors: Vec<PendingHandlerError>,
+    pending_errors: Vec<PendingError>,
     /// 本 turn 绑定读取失败；收尾时按值去重并入报告。
     field_faults: Vec<ReadFault>,
     /// 本 turn 被捕获的 cleanup panic；清理链继续执行。
@@ -466,38 +467,50 @@ struct TurnState {
     draining_intents: bool,
 }
 
-/// 没有独立报告可写的处理器结果。
+/// 没有独立报告可写的 typed 错误。
 ///
-/// 焦点/blur 与组合取消等结算内部的 handler 结果先暂存在 turn 里，收尾时
-/// 按通道转换：[`TurnReport`] 用 [`TurnError`]，Delivery 批次用
-/// [`MountError`]（批次报告的错误类型）。保留 typed 结果而不是就地压成
-/// 字符串，两个通道都无需再解析文本。
+/// 两类来源共用一条暂存队列：焦点/blur、组合取消等结算内部的 handler
+/// 结果，以及 flush/结构结算里已经取走 `fault`/`write_error`/
+/// `creation_error` 的失败。收尾时按通道转换：[`TurnReport`] 用
+/// [`TurnError`]，Delivery 批次用 [`MountError`]（批次报告的错误类型）。
+/// 保留 typed 结果而不是就地压成字符串，两个通道都无需再解析文本。
 ///
 /// `epoch` 记录产生错误的活动 turn；0 表示不在任何 turn 内（例如公开
-/// [`Runtime::refresh`] 结算焦点）。Delivery 批次只收走本批次的错误，
+/// [`Runtime::refresh`] 结算焦点）。Delivery 批次只收走本批次的记录，
 /// 非 turn 刷新产生的错误留给下一次带报告的普通 turn，不能冒充批次错误。
-struct PendingHandlerError {
+///
+/// 队列不做去重：不同树/不同结算记录相同 typed 错误时，每一条都分别属于
+/// 报告（`creation_guard` 的多树用例依赖这一点）。因此连续的非 turn 刷新
+/// 若每次都产生新的 typed 失败且之后没有 turn 收尾，队列会按“每次刷新每个
+/// 失败”增长；正常驱动在每次输入/交付 turn 收尾时清空它。需要长期无 turn
+/// 地反复刷新时，调用方应读取 `RefreshReport::errors` 而不是依赖暂存项。
+struct PendingError {
     epoch: u64,
-    result: PendingHandlerResult,
+    result: PendingResult,
 }
 
-enum PendingHandlerResult {
-    Failed(HandlerError),
-    Panicked(PanicInfo),
+enum PendingResult {
+    HandlerFailed(HandlerError),
+    HandlerPanicked(PanicInfo),
+    /// flush、staging 或 owner cleanup 阶段记录的 typed 失败；两个报告
+    /// 通道各自把它转换成自己的错误类型。
+    Mount(MountError),
 }
 
-impl PendingHandlerError {
+impl PendingError {
     fn into_turn_error(self) -> TurnError {
         match self.result {
-            PendingHandlerResult::Failed(error) => TurnError::HandlerFailed(error),
-            PendingHandlerResult::Panicked(panic) => TurnError::HandlerPanicked(panic),
+            PendingResult::HandlerFailed(error) => TurnError::HandlerFailed(error),
+            PendingResult::HandlerPanicked(panic) => TurnError::HandlerPanicked(panic),
+            PendingResult::Mount(error) => turn_error_from_mount(error),
         }
     }
 
     fn into_mount_error(self) -> MountError {
         match self.result {
-            PendingHandlerResult::Failed(error) => MountError::HandlerFailed(error),
-            PendingHandlerResult::Panicked(panic) => MountError::HandlerPanicked(panic),
+            PendingResult::HandlerFailed(error) => MountError::HandlerFailed(error),
+            PendingResult::HandlerPanicked(panic) => MountError::HandlerPanicked(panic),
+            PendingResult::Mount(error) => error,
         }
     }
 }
@@ -525,6 +538,8 @@ pub enum TurnError {
     StructureWriteRejected,
     /// 绑定读取失败；最后已提交值保留。
     FieldFault(ReadFault),
+    /// Signal/Memo 创建被拒绝；已提交写入保留，turn 继续收尾。
+    Creation(crate::owner::CreationError),
     CloseConfirmationNotShown {
         window: ActivationId,
         key: String,
@@ -583,6 +598,7 @@ impl fmt::Display for TurnError {
             Self::CleanupPanicked(panic) => write!(f, "cleanup panicked: {panic}"),
             Self::StructureWriteRejected => f.write_str("a structure turn rejected a UI write"),
             Self::FieldFault(error) => write!(f, "field read failed: {error}"),
+            Self::Creation(error) => write!(f, "reactive creation rejected: {error}"),
             Self::CloseConfirmationNotShown { window, key } => write!(
                 f,
                 "window {key} kept close request {:?} without a visible confirmation window",
@@ -680,7 +696,7 @@ pub(crate) enum Resource {
 /// 窗口根 keydown 处理器；调用时从 state 克隆 Rc，避免持有 State 借用。
 type WindowKeyDownHandler = Rc<RefCell<Box<dyn FnMut(&mut KeyEvent) -> HandlerOutcome>>>;
 
-type Cleanup = Box<dyn FnOnce()>;
+pub(crate) type Cleanup = Box<dyn FnOnce()>;
 
 /// 已从 owner 摘除、等待在 State 借用之外释放的一批资源与 cleanup。
 ///
@@ -698,6 +714,7 @@ pub(crate) struct Disposal {
 #[derive(Clone)]
 pub(crate) struct StoreReader {
     read: ErasedFieldRead,
+    alive: Rc<dyn Fn() -> bool>,
     pub(crate) field_ids: Rc<[FieldId]>,
 }
 
@@ -707,8 +724,21 @@ impl StoreReader {
     pub(crate) fn of<R: Row>(store: zenui_core::model::Store<R>) -> Self {
         Self {
             read: Rc::from(store.weak_reader()),
+            alive: Rc::from(store.weak_liveness()),
             field_ids: store.field_ids().into(),
         }
+    }
+
+    /// Store 的最后一个句柄是否仍存活；释放后读取器条目可以回收。
+    pub(crate) fn is_live(&self) -> bool {
+        (self.alive)()
+    }
+
+    /// 读取器的诊断字节估算：两个类型擦除闭包 + schema 字段表。
+    fn memory_bytes(&self) -> usize {
+        std::mem::size_of::<Self>()
+            + self.field_ids.len() * std::mem::size_of::<FieldId>()
+            + 4 * std::mem::size_of::<usize>()
     }
 }
 
@@ -1477,6 +1507,8 @@ pub(crate) struct State {
     pub(crate) diagnostics: Vec<RuntimeDiagnostic>,
     pub(crate) phase: Phase,
     pub(crate) fault: Option<ContextFault>,
+    /// 本批工作里第一起被拒绝的隐式 Signal/Memo 创建；由 turn/flush 边界取走。
+    pub(crate) creation_error: Option<crate::owner::CreationError>,
     /// 当前 turn 的预算计数与暂存错误；Idle → turn 时清零。
     turn: TurnState,
     /// 下一个 turn 的单调身份；0 保留给“不在任何 turn 内”的记录。
@@ -1705,9 +1737,11 @@ impl RefreshReport {
     }
 }
 
-/// 记录一个绑定来源的 memo 槽位；其他来源没有 memo 依赖。
+/// 记录一个绑定来源的 memo 槽位；其他来源与惰性哨兵没有 memo 依赖。
 fn collect_slot_memo(slot: Option<ReadSlot>, live: &mut BTreeSet<u32>) {
-    if let Some(ReadSlot::Memo(source)) = slot {
+    if let Some(ReadSlot::Memo(source)) = slot
+        && source.id != crate::signal::REJECTED_SOURCE
+    {
         live.insert(source.id);
     }
 }
@@ -1759,7 +1793,12 @@ impl State {
         }
         let mut stack: Vec<u32> = live.iter().copied().collect();
         while let Some(memo) = stack.pop() {
-            for key in &self.memos[memo as usize].deps {
+            let Some(cell) = self.memos.get(memo as usize) else {
+                // 绑定槽可能保留已释放或被拒绝的来源；它没有可结算的依赖。
+                live.remove(&memo);
+                continue;
+            };
+            for key in &cell.deps {
                 if let DepKey::Memo(dep) = key
                     && live.insert(*dep)
                 {
@@ -1846,12 +1885,24 @@ impl State {
                     + owner.children.capacity() * size_of::<usize>()
             })
             .sum::<usize>();
+        let live_store_readers = self
+            .store_readers
+            .values()
+            .filter(|reader| reader.is_live())
+            .count();
+        let store_reader_bytes = self
+            .store_readers
+            .values()
+            .filter(|reader| reader.is_live())
+            .map(StoreReader::memory_bytes)
+            .sum::<usize>();
 
         MemoryReport {
             mounted_node_bytes,
             for_bookkeeping_bytes,
             signal_memo_bytes,
             owner_bytes,
+            store_reader_bytes,
             rowset_bytes,
             rowset_shared_count,
             rowset_count: unique.len(),
@@ -1862,6 +1913,7 @@ impl State {
                 .iter()
                 .filter(|signal| !signal.disposed)
                 .count(),
+            live_store_readers,
         }
     }
 
@@ -1902,6 +1954,12 @@ impl State {
             field_write_entries: self.field_writes.len(),
             write_epoch_entries: self.write_epochs.len(),
             cached_row_sets: self.rowset_cache.iter().flatten().count(),
+            store_readers: self
+                .store_readers
+                .values()
+                .filter(|reader| reader.is_live())
+                .count(),
+            store_reader_entries: self.store_readers.len(),
         }
     }
 
@@ -2098,6 +2156,7 @@ impl State {
             diagnostics: Vec::new(),
             phase: Phase::Idle,
             fault: None,
+            creation_error: None,
             turn: TurnState::default(),
             next_turn_epoch: 1,
             appearance: Appearance::Light,
@@ -3011,12 +3070,33 @@ impl State {
         Some(PresentationUpdate::new(snapshot, delta))
     }
 
-    pub(crate) fn attach_to_owner(&mut self, resource: Resource) {
-        if let Some(owner) = self.current_owner
-            && let Some(record) = self.owners.get_mut(&owner)
+    /// owner 槽位是否仍存活；显式 `Owner` 的存活校验入口。
+    pub(crate) fn owner_is_live(&self, owner: u32) -> bool {
+        self.owners
+            .get(&owner)
+            .is_some_and(|record| !record.disposed)
+    }
+
+    /// 把资源登记到指定 owner；显式 owner 创建路径使用它。
+    pub(crate) fn attach_to_owner_id(&mut self, owner: u32, resource: Resource) {
+        if let Some(record) = self.owners.get_mut(&owner)
+            && !record.disposed
         {
             record.resources.push(resource);
         }
+    }
+
+    /// 在显式 owner 上登记 cleanup；校验 runtime、存活与 disposing。
+    pub(crate) fn push_cleanup_in(
+        &mut self,
+        owner: crate::owner::Owner,
+        cleanup: Cleanup,
+    ) -> Result<(), crate::owner::CreationError> {
+        self.validate_owner(owner)?;
+        if let Some(record) = self.owners.get_mut(&owner.slot()) {
+            record.cleanups.push(cleanup);
+        }
+        Ok(())
     }
 
     /// 登记当前 owner 的 cleanup 回调；必须在挂载/结构阶段调用。
@@ -3160,10 +3240,12 @@ impl State {
 
     /// 结束一个 Delivery 批次，返回可并入 `DeliveryReport` 的错误。
     ///
-    /// 批次末 flush 会运行焦点/blur 处理器；它们的 `Err`/panic 与预算超限
-    /// 没有独立 [`TurnReport`] 可写，但批次报告是它们的错误通道，不能像
-    /// 直接原语的提前返回那样静默清空。只收走本批次 epoch 的记录：非 turn
-    /// 刷新暂存的 handler 错误等待下一次普通 turn，不能冒充批次错误。
+    /// 批次末 flush 会运行焦点/blur 处理器，并可能记录创建拒绝、并发
+    /// Context/Write 错误；它们的 `Err`/panic 与预算超限没有独立
+    /// [`TurnReport`] 可写，但批次报告是这些错误的通道，不能像直接原语的
+    /// 提前返回那样静默清空。只收走本批次 epoch 的记录（flush 暂存项在
+    /// 记录时带上当前 epoch）：非 turn 刷新暂存的错误等待下一次普通 turn，
+    /// 不能冒充批次错误。
     /// `FieldFault`/`CleanupPanicked` 的批次聚合与批次内排队 Intent 的
     /// 同批次 drain 仍属于 #404：前者继续走各自的 flush/诊断通道，后者留在
     /// 队列里交给下一次能 drain 的 turn，不在这里丢弃。
@@ -3342,6 +3424,48 @@ impl State {
     /// 登记一个通用行 Store 的类型擦除读取器；同一 Store 重复登记覆盖。
     pub(crate) fn register_store_reader(&mut self, store: StoreId, reader: StoreReader) {
         self.store_readers.insert(store, reader);
+    }
+
+    /// 回收已释放 Store 的读取器条目。
+    ///
+    /// `Field` 句柄按 `StoreId` 读取；Store 的最后一个句柄释放后，条目不再
+    /// 命中任何行，保留它只会让映射随 Store churn 增长。读取器只持弱引用，
+    /// 这里按存活探测剔除。
+    ///
+    /// 回收会改变已释放 Store 的读取分类：条目存在时未知字段返回
+    /// [`ModelFieldRead::UnknownField`]，回收后同一句柄返回
+    /// [`ModelFieldRead::MissingRow`]。两者都是“读不到值”的 typed fault；
+    /// 已释放 Store 的句柄不具备可观察的 schema，因此不承诺区分。
+    pub(crate) fn prune_store_readers(&mut self) {
+        self.store_readers.retain(|_, reader| reader.is_live());
+    }
+
+    /// 暂存一个已经取走 `fault`/`write_error`/`creation_error` 的 typed 失败。
+    ///
+    /// 记录带上当前 turn 的 epoch：活动 turn 收尾（普通 turn 的
+    /// [`Runtime::drain_turn_state`] 或 Delivery 批次的
+    /// [`State::finish_delivery_turn`]）消费属于自己的记录；不在 turn 内
+    /// （公开刷新）的记录 epoch 为 0，留给下一次带报告的 turn。错误已经
+    /// 从全局旁路取走，不能因为某条通道不收就留在 `fault`/`write_error`
+    /// 里，让之后无关的操作误领。
+    pub(crate) fn record_pending_mount_error(&mut self, error: MountError) {
+        let epoch = self.current_turn_epoch();
+        self.turn.pending_errors.push(PendingError {
+            epoch,
+            result: PendingResult::Mount(error),
+        });
+    }
+
+    /// 暂存一个不属于当前 turn 的 typed 失败（epoch 0）。
+    ///
+    /// 用于没有报告通道、且即将结束 turn 归属的恢复步骤：记录必须留给
+    /// 下一次带报告的 turn，不能被 [`State::end_turn_scope`] 按 epoch
+    /// 一并丢弃。`record_pending_mount_error` 会带上当前 epoch，因此不适用。
+    pub(crate) fn record_detached_mount_error(&mut self, error: MountError) {
+        self.turn.pending_errors.push(PendingError {
+            epoch: 0,
+            result: PendingResult::Mount(error),
+        });
     }
 
     /// 按 StoreId 读取字段；未登记 Store 视为行不存在，未注册字段单独报告。
@@ -3552,19 +3676,51 @@ impl State {
         }
     }
 
-    fn release_root_resources(&mut self) {
-        let resources = self
+    /// 应用 owner 当前登记的资源数；失败的 setup/挂载用它做回滚检查点。
+    pub(crate) fn owner_resource_mark(&self, owner: u32) -> usize {
+        self.owners
+            .get(&owner)
+            .map_or(0, |record| record.resources.len())
+    }
+
+    /// 该 owner 当前登记的 cleanup 数；失败尝试只回滚此后新增的回调。
+    pub(crate) fn owner_cleanup_mark(&self, owner: u32) -> usize {
+        self.owners
+            .get(&owner)
+            .map_or(0, |record| record.cleanups.len())
+    }
+
+    /// 把应用 owner 回滚到检查点。
+    ///
+    /// 只释放本次失败的 setup/挂载**新登记**到 owner 0 的资源；attempt 之前
+    /// 由应用显式创建（`Runtime::signal_in(app_owner(), …)`）的资源保留并
+    /// 继续可读，因为失败的是挂载尝试，不是应用 owner 本身。失败的根挂载
+    /// 把未提交的绑定表一并丢弃；已提交的根树保留自己的表。已释放 Store 的
+    /// 类型擦除读取器也在这里回收，反复失败的重试不会让原始映射增长。
+    fn release_root_resources_since(&mut self, mark: usize, cleanup_mark: usize) {
+        let (resources, cleanups) = self
             .owners
             .get_mut(&0)
-            .map(|record| std::mem::take(&mut record.resources))
+            .map(|record| {
+                let mark = mark.min(record.resources.len());
+                let cleanup_mark = cleanup_mark.min(record.cleanups.len());
+                (
+                    record.resources.split_off(mark),
+                    record.cleanups.split_off(cleanup_mark),
+                )
+            })
             .unwrap_or_default();
+        // 失败尝试登记的 cleanup 不属于任何已提交挂载；它们捕获的资源正在
+        // 被释放，回调不能留到应用 owner 上（应用 owner 的 cleanup 不在
+        // 窗口关闭或 quit 时运行，见 #399）。直接丢弃注册，不执行用户代码。
+        drop(cleanups);
         self.release_resources(resources);
-        // 失败的根挂载把绑定表一并丢弃；已提交的根树保留自己的表。
         if !self.trees.contains_key(&TreeSlot::Root)
             && let Some(tree) = self.arena_trees.get(&TreeSlot::Root).copied()
         {
             self.nodes.drop_binding_table(tree);
         }
+        self.prune_store_readers();
     }
 
     /// 树的所有节点释放后丢弃它的绑定表；重新打开窗口会建立新表。
@@ -3687,6 +3843,10 @@ impl State {
         // 情况下已经为空；防御性清空只针对 unwind 穿过带借用析构的路径。
         self.structure_write = None;
         self.structure_write_scopes.clear();
+        // 上一个 turn 未被消费的创建拒绝不带入新 turn。
+        self.creation_error = None;
+        // 已释放 Store 的读取器不参与新 turn 的读取与计费。
+        self.prune_store_readers();
         // 上一次 turn 的 drain 若因内部 panic 中断，下一 turn 仍必须能继续。
         self.turn.draining_intents = false;
     }
@@ -5978,6 +6138,9 @@ fn turn_error_from_mount(error: MountError) -> TurnError {
             TurnError::Reactive(ReactiveError::WrongStore { expected, found })
         }
         MountError::DuplicateKey => TurnError::Reactive(ReactiveError::DuplicateKey),
+        // 创建拒绝保留 typed 原因；它在 flush 里与 Context/Write 同时出现时
+        // 由 `take_flush_faults` 的主错误优先级决定谁经入口返回。
+        MountError::Creation(error) => TurnError::Creation(error),
         // 批次报告的错误变体只用于 `DeliveryReport`；若它们出现在 turn
         // 通道，保留 handler/budget 的 typed 语义。
         MountError::HandlerFailed(error) => TurnError::HandlerFailed(error),
@@ -6102,6 +6265,11 @@ pub struct MemoryReport {
     pub signal_memo_bytes: usize,
     /// owner 记录与它们登记的资源/元素/子 owner 列表容量。
     pub owner_bytes: usize,
+    /// 类型擦除 Store 读取器的闭包与字段表估算字节。
+    ///
+    /// 读取器只持 Store 的弱引用；Store 释放后条目在下一次 turn 开始或
+    /// flush 结束时回收，报告本身不回收。
+    pub store_reader_bytes: usize,
     /// 共享 `RowSet` 投影的堆字节；同一份投影只计一次。
     pub rowset_bytes: usize,
     /// 这些共享投影上的活跃句柄数（`Arc` strong count 之和）。
@@ -6114,6 +6282,8 @@ pub struct MemoryReport {
     pub live_memos: usize,
     /// 未释放的 signal 数。
     pub live_signals: usize,
+    /// 仍然存活的类型擦除 Store 读取器数；释放的 Store 不计数。
+    pub live_store_readers: usize,
 }
 
 /// 运行时 arena 存储报告（诊断）。
@@ -6154,6 +6324,14 @@ pub struct StorageReport {
     pub field_write_entries: usize,
     pub write_epoch_entries: usize,
     pub cached_row_sets: usize,
+    /// 仍然存活的类型擦除 Store 读取器数；Store 释放后回收，不随 churn 增长。
+    pub store_readers: usize,
+    /// 读取器映射的原始条目数（**不过滤存活**）。
+    ///
+    /// 与 [`StorageReport::store_readers`] 的差就是已释放 Store 尚未被回收的
+    /// 条目。回收发生在 turn 开始与 flush 结束；报告本身只观察，不回收，
+    /// 因此这个计数能暴露回收回归。
+    pub store_reader_entries: usize,
 }
 
 /// 应用运行时：声明窗口目录、挂载界面、驱动任务并生成呈现快照。
@@ -6172,10 +6350,69 @@ impl Runtime {
         }
     }
 
+    /// 应用 owner：`Runtime::setup` 创建的 Signal、Memo 与 Store 归属它，
+    /// 窗口关闭后仍存活。
+    pub fn app_owner(&self) -> Owner {
+        Owner::new(self.state.borrow().id, 0)
+    }
+
+    /// 以显式 owner 创建 Signal。
+    ///
+    /// 用于事件处理器、任务 continuation 与 memo 计算等不以隐式 `signal()`
+    /// 创建资源的阶段；owner 必须属于本 runtime 且尚未释放，cleanup 期间
+    /// 一律拒绝。资源随该 owner 释放。
+    pub fn signal_in<T: crate::signal::ReactiveValue>(
+        &self,
+        owner: Owner,
+        value: T,
+    ) -> Result<crate::signal::Signal<T>, CreationError> {
+        let state = self.state.clone();
+        context::install(&state, || crate::signal::signal_in(owner, value))
+    }
+
+    /// 以显式 owner 创建 Memo；规则同 [`Runtime::signal_in`]。
+    pub fn memo_in<T: crate::signal::ReactiveValue>(
+        &self,
+        owner: Owner,
+        compute: impl Fn() -> T + 'static,
+    ) -> Result<crate::signal::Memo<T>, CreationError> {
+        let state = self.state.clone();
+        context::install(&state, || crate::signal::memo_in(owner, compute))
+    }
+
+    /// 当前挂载上下文：组件 setup、窗口 factory 与结构 factory 期间
+    /// （`Phase::Setup`/`Phase::Binding`）可用。
+    ///
+    /// 把 `cx.owner()` 交给之后的事件处理器或任务 continuation，再用
+    /// [`Runtime::signal_in`]/[`Runtime::memo_in`] 显式创建资源。没有当前
+    /// owner（例如事件与空闲阶段）返回 [`CreationError::NoOwner`]；有 owner
+    /// 但阶段禁止（memo、任务交付）返回 [`CreationError::ForbiddenPhase`]；
+    /// cleanup 期间返回 [`CreationError::Cleanup`]。显式创建能力必须从挂载期
+    /// 传出去，不能在 memo/事件阶段现场取得。
+    pub fn mount_cx(&self) -> Result<MountCx<'_>, CreationError> {
+        let state = self.state.borrow();
+        if state.disposing > 0 {
+            return Err(CreationError::Cleanup);
+        }
+        let Some(slot) = state.current_owner else {
+            return Err(CreationError::NoOwner { phase: state.phase });
+        };
+        if !matches!(state.phase, Phase::Setup | Phase::Binding) {
+            return Err(CreationError::ForbiddenPhase { phase: state.phase });
+        }
+        Ok(MountCx::new(Owner::new(state.id, slot)))
+    }
+
     /// 在任何窗口 factory 运行前运行一次应用级 setup，返回值由窗口 factory 捕获。
     ///
     /// setup 中的 Signal、Memo 与 Store 归属于应用 owner；窗口关闭不会释放它们。
-    /// setup 只成功运行一次；失败时不保留本次创建的资源，可以重试。
+    /// setup 在 `Phase::Setup` 中运行，不是事件/交付写入阶段：`Transaction::finish`
+    /// 这类 Store 事务会以 `Write(Context { phase: Setup })` 拒绝（即使忽略
+    /// 返回值也会让 setup 失败）。需要写入模型时把工作放到事件处理器或任务
+    /// continuation 里。setup 只成功运行一次；失败时只回滚**本次 setup 新登记**
+    /// 到应用 owner 的资源与 cleanup，可以重试。调用方在 setup 之前经
+    /// `signal_in(app_owner(), …)`/`memo_in` 创建的应用级资源不属于这次尝试，
+    /// 失败后仍然存活且可读（见 [`Runtime::app_owner`]）。
     /// 应用级 setup 之后不能再调用 [`Runtime::mount`]。
     pub fn setup<R>(&mut self, setup: impl FnOnce() -> R) -> Result<R, MountError> {
         {
@@ -6191,7 +6428,15 @@ impl Runtime {
         }
         let state = self.state.clone();
         context::install(&state, || {
-            with_state(|state| state.fault = None);
+            with_state(|state| {
+                state.fault = None;
+                state.write_error = None;
+                state.creation_error = None;
+            });
+            // 只回滚本次 setup 新登记到应用 owner 的资源；调用方在 setup 之前
+            // 经 `signal_in(app_owner(), …)` 创建的应用级资源不属于这次尝试。
+            let resource_mark = with_state(|state| state.owner_resource_mark(0));
+            let cleanup_mark = with_state(|state| state.owner_cleanup_mark(0));
             let outcome = with_owner(0, || {
                 let _phase = PhaseGuard::enter(Phase::Setup);
                 catch_panic(setup)
@@ -6199,19 +6444,43 @@ impl Runtime {
             let value = match outcome {
                 Ok(value) => value,
                 Err(panic) => {
-                    with_state(State::release_root_resources);
+                    with_state(|state| {
+                        state.release_root_resources_since(resource_mark, cleanup_mark);
+                        // setup 的 panic 没有报告可以交付并发错误；取走并清掉，
+                        // 不能把它们留给之后无关的 turn/flush。
+                        state.fault = None;
+                        state.write_error = None;
+                        state.creation_error = None;
+                    });
                     return Err(MountError::Panic(panic));
                 }
             };
             if let Some(fault) = with_state(|state| state.fault.take()) {
-                with_state(State::release_root_resources);
+                with_state(|state| state.release_root_resources_since(resource_mark, cleanup_mark));
                 return Err(State::context_error(fault));
+            }
+            // setup 中首次读取的 memo 仍在 Memo 阶段计算；隐式创建被拒绝时
+            // 不能静默返回死哨兵：按挂载失败撤销本次 setup 的应用资源。
+            if let Some(error) = with_state(|state| state.creation_error.take()) {
+                with_state(|state| state.release_root_resources_since(resource_mark, cleanup_mark));
+                return Err(MountError::Creation(error));
+            }
+            if let Some(error) = with_state(|state| state.write_error.take()) {
+                with_state(|state| state.release_root_resources_since(resource_mark, cleanup_mark));
+                return Err(MountError::Write(error));
             }
             with_state(|state| state.app_setup = true);
             Ok(value)
         })
     }
 
+    /// 挂载无窗口的根界面；factory 与组件 setup 在 `Phase::Setup` 中运行。
+    ///
+    /// 根 factory 中隐式创建的 Signal/Memo 归属于应用 owner（slot 0）。失败
+    /// 的挂载只回滚**本次尝试**新登记的资源：调用方此前经
+    /// `signal_in(app_owner(), …)` 创建的应用级资源保留并仍可读，owner 保持
+    /// 存活，可以修正 factory 后重试。失败的根挂载还会丢弃未提交的绑定表和
+    /// 已释放 Store 的读取器条目。
     pub fn mount(
         &mut self,
         root: impl FnOnce() -> MountResult<MountPlan> + 'static,
@@ -6224,6 +6493,8 @@ impl Runtime {
         if !self.state.borrow().trees.is_empty() {
             return Err(MountError::Component("root is already mounted"));
         }
+        // 失败只丢弃本操作新建的暂存记录；更早的非 turn 刷新暂存项必须保留。
+        let pending_mark = self.state.borrow().turn.pending_errors.len();
         let state = self.state.clone();
         let result = context::install(&state, || {
             // 失败的挂载把本 turn 已经记录的结构/值补丁一并回滚，不能把
@@ -6232,20 +6503,32 @@ impl Runtime {
             with_state(|state| {
                 state.fault = None;
                 state.write_error = None;
+                state.creation_error = None;
             });
-            let plan = match with_owner(0, || catch_panic(root)) {
+            // 只回滚这次挂载新登记到 owner 0 的资源；调用方此前经
+            // `signal_in(app_owner(), …)` 创建的应用级资源必须保留。
+            let resource_mark = with_state(|state| state.owner_resource_mark(0));
+            let cleanup_mark = with_state(|state| state.owner_cleanup_mark(0));
+            let plan = match with_owner(0, || {
+                // 根挂载与组件 setup 一样是挂载期；隐式创建只在这里与结构刷新中合法。
+                let _phase = PhaseGuard::enter(Phase::Setup);
+                catch_panic(root)
+            }) {
                 Ok(Ok(plan)) => plan,
                 Ok(Err(error)) => {
                     with_state(|state| {
                         state.binding_patches.rollback(patch_mark);
-                        state.release_root_resources();
+                        state.release_root_resources_since(resource_mark, cleanup_mark);
                     });
                     return Err(error);
                 }
                 Err(panic) => {
                     with_state(|state| {
                         state.binding_patches.rollback(patch_mark);
-                        state.release_root_resources();
+                        state.release_root_resources_since(resource_mark, cleanup_mark);
+                        state.fault = None;
+                        state.write_error = None;
+                        state.creation_error = None;
                     });
                     return Err(MountError::Panic(panic));
                 }
@@ -6256,7 +6539,7 @@ impl Runtime {
                     Err(error) => {
                         with_state(|state| {
                             state.binding_patches.rollback(patch_mark);
-                            state.release_root_resources();
+                            state.release_root_resources_since(resource_mark, cleanup_mark);
                         });
                         return Err(error);
                     }
@@ -6266,8 +6549,8 @@ impl Runtime {
                 with_state(|state| {
                     state.binding_patches.rollback(patch_mark);
                     // 根 factory 的 signal/memo 挂在 owner 0 上；失败的挂载
-                    // 必须释放它们，同时丢弃未提交的根绑定表。
-                    state.release_root_resources();
+                    // 只释放本次尝试创建的部分，同时丢弃未提交的根绑定表。
+                    state.release_root_resources_since(resource_mark, cleanup_mark);
                 });
                 return Err(State::context_error(fault));
             }
@@ -6299,7 +6582,7 @@ impl Runtime {
                 }
                 with_state(|state| {
                     state.binding_patches.rollback(patch_mark);
-                    state.release_root_resources();
+                    state.release_root_resources_since(resource_mark, cleanup_mark);
                     state.dirty_trees.remove(&TreeSlot::Root);
                     state.changed_trees.remove(&TreeSlot::Root);
                     state.phase = Phase::Idle;
@@ -6313,36 +6596,52 @@ impl Runtime {
             let mut state = self.state.borrow_mut();
             state.fault = None;
             state.write_error = None;
+            state.creation_error = None;
             state.structure_write = None;
             state.structure_write_scopes.clear();
             state.refresh_errors.clear();
+            // 只撤销本次失败挂载记录的暂存错误；更早的非 turn 刷新暂存项
+            // 属于另一次操作，不能因为这次挂载失败被静默丢弃。
+            state.turn.pending_errors.truncate(pending_mark);
         }
         result
     }
 
     /// 失败的计划先撤销交付，再释放已创建的界面与 Owner。
+    ///
+    /// `pending_mark` 是打开操作开始时的暂存队列长度：收尾只撤销本次打开
+    /// 追加的记录。更早的公开刷新暂存项属于另一个操作，必须保留给下一次
+    /// 带报告的 turn，不能被一次失败的打开静默清空。
     fn abort_open(
         &mut self,
         key: &'static str,
         activation: u32,
         owner: u32,
         tree: Option<Vec<MountedNode>>,
+        pending_mark: usize,
     ) {
-        with_state(|state| {
-            state.abort_window(key, activation, owner);
-            // 被放弃的 activation 不能把 factory/memo 的错误旁路留给后续 turn。
-            state.fault = None;
-            state.write_error = None;
-            state.structure_write = None;
-            state.structure_write_scopes.clear();
-            state.refresh_errors.clear();
-        });
+        with_state(|state| state.abort_window(key, activation, owner));
         if let Some(mut nodes) = tree {
             self.release_nodes(&mut nodes);
         }
+        // `with_state` 在返回前 drain 释放批次，因此 dispose_owner 登记的
+        // cleanup 已经运行完毕，包括它们新记录的错误。
         with_state(|state| {
             state.dispose_owner(owner);
             state.drop_tree_binding_table(TreeSlot::Window(key));
+        });
+        // 被放弃的 activation 不能把 factory/memo/cleanup 的错误旁路留给
+        // 后续 turn：在收尾之后取走并清掉。失败的打开没有 turn 报告可以
+        // 交付它们；已释放 Store 的读取器也在这里一并回收。
+        with_state(|state| {
+            state.fault = None;
+            state.write_error = None;
+            state.creation_error = None;
+            state.structure_write = None;
+            state.structure_write_scopes.clear();
+            state.refresh_errors.clear();
+            state.turn.pending_errors.truncate(pending_mark);
+            state.prune_store_readers();
         });
     }
 
@@ -6430,6 +6729,12 @@ impl Runtime {
     /// Signal 写与 Store 事务被拒绝并作为 typed error 返回，模型保持已提交值；
     /// 回调 panic 被 contain。宿主在 `WM_INITMENU`/`WM_INITMENUPOPUP` 与命令
     /// 派发前调用。
+    ///
+    /// 回调可能同时记录创建拒绝、Context fault 与写入错误；本入口只有一个
+    /// typed 错误通道，按 **Creation → Context → Write** 的优先级返回，其余
+    /// 错误在本次调用内消费，不会留给之后无关的 turn/刷新。（flush 的入口
+    /// 主错误优先级是 StructureWriteRejected → Context → Write → Creation，
+    /// 并把其余错误以 typed 记录并入本轮报告；两者都不静默丢弃并发错误。）
     pub fn menu_state(
         &self,
         window: WindowCtx,
@@ -6453,6 +6758,7 @@ impl Runtime {
             let previous_phase = with_state(|state| {
                 state.fault = None;
                 state.write_error = None;
+                state.creation_error = None;
                 state.read_only += 1;
                 state.phase
             });
@@ -6468,17 +6774,32 @@ impl Runtime {
                     with_state(|state| {
                         state.fault = None;
                         state.write_error = None;
+                        state.creation_error = None;
                     });
                     return Err(MenuStateError::HandlerPanicked(panic));
                 }
             };
-            if let Some(fault) = with_state(|state| state.fault.take()) {
+            // 回调可能同时记录创建拒绝、上下文 fault 与写入错误；一次
+            // 回调只能返回一个 typed 错误，但三类都必须取走，不能把并发
+            // 错误留给后续无关的 turn/刷新。Creation 优先，因为它说明回调
+            // 违反了创建契约；其余错误已消费。
+            let (creation, fault, write_error) = with_state(|state| {
+                (
+                    state.creation_error.take(),
+                    state.fault.take(),
+                    state.write_error.take(),
+                )
+            });
+            if let Some(error) = creation {
+                return Err(MenuStateError::Creation(error));
+            }
+            if let Some(fault) = fault {
                 return Err(MenuStateError::Context {
                     operation: fault.operation,
                     phase: fault.phase,
                 });
             }
-            if let Some(error) = with_state(|state| state.write_error.take()) {
+            if let Some(error) = write_error {
                 return Err(MenuStateError::Write(error));
             }
             Ok(Some(value))
@@ -6545,24 +6866,37 @@ impl Runtime {
                 return Err(WindowError::Stale);
             }
             // 隐藏任何参与待决关闭的窗口都先按 Deny 结算，绝不隐式丢弃编辑。
+            // Deny 的 cleanup 错误不能阻止隐藏本身：错误在窗口已经按 Deny
+            // 结算后返回给调用方，原生可见性仍与运行时状态同步。
+            let mut first_error = None;
             if let Some(parent) =
                 with_state(|state| state.pending_parent_for_confirmation(window.key))
+                && let Err(error) = self.deny_close(parent)
             {
-                self.deny_close(parent)?;
-                if !with_state(|state| state.window_live_in_tree(window)) {
-                    return Ok(());
+                first_error.get_or_insert(error);
+            }
+            if !with_state(|state| state.window_live_in_tree(window)) {
+                return match first_error {
+                    Some(error) => Err(error),
+                    None => Ok(()),
+                };
+            }
+            if with_state(|state| state.close_epochs.contains_key(window.key))
+                && let Err(error) = self.deny_close(window)
+            {
+                first_error.get_or_insert(error);
+            }
+            if with_state(|state| state.window_live_in_tree(window)) {
+                let mut state = state.borrow_mut();
+                state.hide_window(window.key);
+                if state.focused_window == Some(window.key) {
+                    state.focused_window = state.first_visible_window();
                 }
             }
-            if with_state(|state| state.close_epochs.contains_key(window.key)) {
-                self.deny_close(window)?;
+            match first_error {
+                Some(error) => Err(error),
+                None => Ok(()),
             }
-            let mut state = state.borrow_mut();
-            state.hide_window(window.key);
-            if state.focused_window == Some(window.key) {
-                state.focused_window = state.first_visible_window();
-            }
-            drop(state);
-            Ok(())
         })
     }
 
@@ -6668,9 +7002,12 @@ impl Runtime {
             // 失败的窗口挂载回滚本次挂载记录的补丁，不把已释放节点的
             // 记录留给后续消费者。
             let patch_mark = with_state(|state| state.binding_patches.mark());
+            // 失败的打开只撤销本次操作追加的暂存错误。
+            let pending_mark = with_state(|state| state.turn.pending_errors.len());
             with_state(|state| {
                 state.fault = None;
                 state.write_error = None;
+                state.creation_error = None;
             });
             let (activation_id, owner) = with_state(|state| state.begin_window(key));
             let activation = activation_id.generation();
@@ -6683,18 +7020,18 @@ impl Runtime {
                 Ok(Ok(plan)) => plan,
                 Ok(Err(error)) => {
                     with_state(|state| state.binding_patches.rollback(patch_mark));
-                    self.abort_open(key, activation, owner, None);
+                    self.abort_open(key, activation, owner, None, pending_mark);
                     return Err(WindowError::Mount(error));
                 }
                 Err(panic) => {
                     with_state(|state| state.binding_patches.rollback(patch_mark));
-                    self.abort_open(key, activation, owner, None);
+                    self.abort_open(key, activation, owner, None, pending_mark);
                     return Err(WindowError::Mount(MountError::Panic(panic)));
                 }
             };
             if let Some(id) = with_state(|state| state.missing_command_handler(key)) {
                 with_state(|state| state.binding_patches.rollback(patch_mark));
-                self.abort_open(key, activation, owner, None);
+                self.abort_open(key, activation, owner, None, pending_mark);
                 return Err(WindowError::Command(CommandError::MissingHandler(id)));
             }
             let tree = match with_tree_context(TreeSlot::Window(key), || {
@@ -6703,13 +7040,13 @@ impl Runtime {
                 Ok(tree) => tree,
                 Err(error) => {
                     with_state(|state| state.binding_patches.rollback(patch_mark));
-                    self.abort_open(key, activation, owner, None);
+                    self.abort_open(key, activation, owner, None, pending_mark);
                     return Err(WindowError::Mount(error));
                 }
             };
             if let Some(fault) = with_state(|state| state.fault.take()) {
                 with_state(|state| state.binding_patches.rollback(patch_mark));
-                self.abort_open(key, activation, owner, Some(tree));
+                self.abort_open(key, activation, owner, Some(tree), pending_mark);
                 return Err(WindowError::Mount(MountError::Context {
                     operation: fault.operation,
                     phase: fault.phase,
@@ -6740,7 +7077,7 @@ impl Runtime {
                         .remove(&TreeSlot::Window(key))
                         .map(|tree| tree.nodes)
                 });
-                self.abort_open(key, activation, owner, nodes);
+                self.abort_open(key, activation, owner, nodes, pending_mark);
                 return Err(WindowError::Mount(error));
             }
             with_state(|state| state.focused_window = Some(key));
@@ -6752,6 +7089,13 @@ impl Runtime {
     ///
     /// 参数是待决关闭的确认窗口时按 Deny 结算；参数是有待决 epoch 的父窗口时，
     /// 确认窗口与父窗口作为一组释放，不留悬挂提示。
+    ///
+    /// 这条入口绕过目录关闭策略，不调用 close handler。owner cleanup 中隐式
+    /// 创建被拒绝时返回 [`WindowError::Creation`]——此时窗口**已经关闭**，
+    /// 错误只描述 cleanup 契约违反；cleanup 里并发的 Context/Write 错误以
+    /// [`WindowError::Mount`] 返回。三类错误同时出现时按 Creation →
+    /// Context → Write 的优先级返回，其余已消费。调用方必须把窗口视为
+    /// 已释放，不能重试。
     pub fn close_window(&mut self, window: WindowCtx) -> Result<(), WindowError> {
         let state = self.state.clone();
         if window.runtime != state.borrow().id {
@@ -6782,6 +7126,15 @@ impl Runtime {
     ///
     /// 隐藏的 Confirm 窗口先恢复可见，再走关闭协议，避免不可见的确认提示；
     /// 确认窗口在待决 epoch 中的关闭请求等价于 Deny。
+    ///
+    /// close handler 中隐式创建被拒绝时返回 [`WindowError::Creation`]：epoch
+    /// 被撤销，窗口**保持打开**且可继续交互，错误只描述处理器契约违反。
+    /// 这与 [`Runtime::close_window`] 的 cleanup 拒绝相反——后者发生在窗口
+    /// 已经关闭之后。处理器同时记录 Context/Write 错误时，本入口只返回一个
+    /// typed 错误，优先级 Creation → Context → Write；其余错误已消费，不会
+    /// 留给之后无关的刷新。处理器自身的创建拒绝走顶层
+    /// [`WindowError::Creation`]；[`WindowError::Mount`] 仍可能因确认窗口
+    /// 的 show/首帧刷新失败而携带内层 `MountError::Creation`（Pending 分支）。
     pub fn request_close_from(
         &mut self,
         window: WindowCtx,
@@ -7288,6 +7641,14 @@ impl Runtime {
     ) -> Result<(), WindowError> {
         let state = self.state.clone();
         context::install(&state, || {
+            // 关闭入口只报告本次调用产生的错误。其它操作（例如失败的结构
+            // 刷新）留下的 fault/write/creation 旁路必须先清掉，否则一次
+            // 干净的关闭会被陈旧拒绝误判为失败，确认窗口永远不出现。
+            with_state(|state| {
+                state.fault = None;
+                state.write_error = None;
+                state.creation_error = None;
+            });
             let handler = self
                 .state
                 .borrow()
@@ -7330,7 +7691,52 @@ impl Runtime {
                 &handler,
                 CloseEvent::new(request, source),
                 queued_before,
-            )?;
+            );
+            // 关闭处理器里的隐式创建被拒绝：窗口保持打开，错误由关闭调用方读取。
+            // 同时取走并发的 Context/Write 错误：关闭入口只有单一 typed 错误
+            // 通道，不能把其余错误留给之后无关的刷新。无论处理器正常返回还是
+            // panic，都先取走三类旁路：panic 分支同样不能把它们留在 State。
+            let (creation, fault, write_error) = with_state(|state| {
+                (
+                    state.creation_error.take(),
+                    state.fault.take(),
+                    state.write_error.take(),
+                )
+            });
+            let outcome = match outcome {
+                Ok(outcome) => outcome,
+                Err(error) => {
+                    // panic 已撤销 epoch；显式取走的创建拒绝仍留给下一次带
+                    // 报告的 turn，Context/Write 随 panic 作为主错误消费。
+                    if let Some(creation) = creation {
+                        with_state(|state| {
+                            state.record_pending_mount_error(MountError::Creation(creation));
+                        });
+                    }
+                    return Err(error);
+                }
+            };
+            if let Some(error) = creation {
+                return Err(self.reject_close_handler(
+                    window.key,
+                    queued_before,
+                    WindowError::Creation(error),
+                ));
+            }
+            if let Some(fault) = fault {
+                return Err(self.reject_close_handler(
+                    window.key,
+                    queued_before,
+                    WindowError::Mount(State::context_error(fault)),
+                ));
+            }
+            if let Some(error) = write_error {
+                return Err(self.reject_close_handler(
+                    window.key,
+                    queued_before,
+                    WindowError::Mount(MountError::Write(error)),
+                ));
+            }
 
             // 显式 `request.allow()/deny()` 优先于返回值；关闭 turn 内排队的
             // 确认窗口 show 随决定一起失效。
@@ -7367,6 +7773,22 @@ impl Runtime {
                 }
             }
         })
+    }
+
+    /// 处理器契约错误拒绝关闭时撤销 epoch，并 flush 已提交的写入。
+    ///
+    /// 关闭协议错误不改变已提交模型：处理器在拒绝前完成的 Store/Signal 写入
+    /// 仍要在同一个关闭 turn 内结算，不能因为返回值是 `Err` 就留到下一次
+    /// 无关刷新。flush 自身的失败不覆盖关闭协议的主错误。
+    fn reject_close_handler(
+        &mut self,
+        key: &'static str,
+        queued_before: usize,
+        error: WindowError,
+    ) -> WindowError {
+        self.abort_close_epoch(key, queued_before);
+        let _ = self.finish_command();
+        error
     }
 
     /// 丢弃 handler 为确认窗口排队的 show；已经显式回复时不再打开它。
@@ -7463,10 +7885,12 @@ impl Runtime {
                 first_error = Some(error);
             }
             let parent_ctx = self.state.borrow().window_ctx(parent);
-            if let Some(parent_ctx) = parent_ctx {
-                self.close_window_now(parent_ctx)?;
-            }
-            match first_error {
+            let parent_error =
+                parent_ctx.and_then(|parent_ctx| self.close_window_now(parent_ctx).err());
+            // 组合释放有两条错误通道但只有一个返回值：确认窗口的错误先发生，
+            // 父窗口随后释放（不能因为确认错误跳过）。父窗口错误只在确认
+            // 窗口干净时返回；两条都失败时不能把先发生的确认错误丢掉。
+            match first_error.or(parent_error) {
                 Some(error) => Err(error),
                 None => Ok(()),
             }
@@ -7498,8 +7922,12 @@ impl Runtime {
                         (state.element_is_mounted(element) && state.is_focusable(element))
                             .then_some(element)
                     });
-                    if let Some(target) = target {
-                        self.move_focus(TreeSlot::Window(parent.key), Some(target))?;
+                    if let Some(target) = target
+                        && let Err(error) =
+                            self.move_focus(TreeSlot::Window(parent.key), Some(target))
+                    {
+                        // 焦点恢复失败不覆盖已发生的确认窗口关闭错误。
+                        first_error.get_or_insert(WindowError::Mount(error));
                     }
                 }
             }
@@ -7517,6 +7945,14 @@ impl Runtime {
             return Err(WindowError::WrongRuntime);
         }
         context::install(&state, || {
+            // cleanup 是本次关闭唯一合法的错误来源；先清掉无关操作留下的
+            // 旁路，避免陈旧拒绝冒充 cleanup 失败（与 begin_confirm_close
+            // 及 menu_state 的清场规则一致）。
+            with_state(|state| {
+                state.fault = None;
+                state.write_error = None;
+                state.creation_error = None;
+            });
             if !with_state(|state| state.window_live_in_tree(window)) {
                 return Err(WindowError::Stale);
             }
@@ -7535,6 +7971,25 @@ impl Runtime {
                     state.focused_window = state.first_visible_window();
                 }
             });
+            // cleanup 已随 owner 释放运行；其中被拒绝的创建回到关闭调用方。
+            // 窗口此时已经关闭：并发的 Context/Write 错误也一并取走并返回，
+            // 不能把它们留给之后无关的刷新。
+            let (creation, fault, write_error) = with_state(|state| {
+                (
+                    state.creation_error.take(),
+                    state.fault.take(),
+                    state.write_error.take(),
+                )
+            });
+            if let Some(error) = creation {
+                return Err(WindowError::Creation(error));
+            }
+            if let Some(fault) = fault {
+                return Err(WindowError::Mount(State::context_error(fault)));
+            }
+            if let Some(error) = write_error {
+                return Err(WindowError::Mount(MountError::Write(error)));
+            }
             Ok(())
         })
     }
@@ -7744,8 +8199,15 @@ impl Runtime {
                             }
                         }
                         // 修复重挂的行没有已提交的绑定值；补一次值阶段，
-                        // 动态文本与属性不会在失败帧后呈现为空。
-                        let _ = self.refresh_values_once(key);
+                        // 动态文本与属性不会在失败帧后呈现为空。修复是失败
+                        // 批次的恢复步骤，读失败不重复报告；但隐式创建拒绝
+                        // 是应用契约违反，不能随恢复步骤丢弃——挂到下一次
+                        // 带报告的 turn（本批次没有 TurnReport 通道）。
+                        if let Err(MountError::Creation(error)) = self.refresh_values_once(key) {
+                            with_state(|state| {
+                                state.record_detached_mount_error(MountError::Creation(error));
+                            });
+                        }
                         with_state(|state| {
                             state.commit_tree_revision(key);
                             state.phase = previous_phase;
@@ -7789,9 +8251,22 @@ impl Runtime {
     /// 报告是累计的：命令内部的刷新不会丢弃变化，调用方可以在一个 turn
     /// 结束后读取它，看到本 turn 推进过 revision 的树。
     ///
-    /// flush 的 typed 失败不变成入口错误：每一棵失败的树都进入
-    /// [`RefreshReport::errors`]，`Err` 只表示刷新前置条件不成立（没有
-    /// 已提交界面）。turn 内的多树失败仍进入该 turn 的 `TurnReport`。
+    /// # 错误与优先级
+    ///
+    /// flush 的 typed 失败不变成入口错误：`Err` 只表示刷新前置条件不成立
+    /// （没有已提交界面）；每一棵失败的树都进入 [`RefreshReport::errors`]，
+    /// 同一棵树内同时记录的绑定 fault 仍由 [`RefreshReport::faults`] 交付。
+    /// 活动 turn 内的多树失败仍进入该 turn 的 `TurnReport.errors`。
+    ///
+    /// 同一轮 flush 里结构写入拒绝、`Context` fault、`Write` 错误与隐式
+    /// 创建拒绝可能同时出现；[`State::take_flush_faults`] 只把优先级最高的
+    /// 一类作为本轮的入口错误（**StructureWriteRejected → Context → Write
+    /// → Creation**），其余已经取走并以 typed 错误暂存到本轮记录，不会留在
+    /// `fault`/`write_error` 里阻塞下一轮。缓冲的创建拒绝保持
+    /// [`TurnError::Creation`]；多棵树同一轮失败时，第一棵树的错误是本轮
+    /// 第二个错误，后续树的错误按树顺序追加。非 turn 的公开刷新把失败树
+    /// 记入 `RefreshReport::errors`；非 turn 暂存的 flush 错误没有本次报告
+    /// 通道，由下一次带报告的 turn 收尾取走，不能冒充另一批次的结果。
     pub fn refresh(&mut self) -> Result<RefreshReport, MountError> {
         if self.tree_keys().is_empty() {
             return Err(MountError::Component("no committed interface is mounted"));
@@ -7808,6 +8283,15 @@ impl Runtime {
     }
 
     pub(crate) fn refresh_internal(&mut self) -> Result<(), MountError> {
+        let result = self.refresh_internal_once();
+        // 已释放 Store 的读取器不参与后续 turn。成功与失败都回收：失败帧
+        // 里的工厂/绑定可能登记了新的读取器，重试循环不能让
+        // `store_reader_entries` 随每次失败增长。
+        self.state.borrow_mut().prune_store_readers();
+        result
+    }
+
+    fn refresh_internal_once(&mut self) -> Result<(), MountError> {
         if self.tree_keys().is_empty() {
             return Err(MountError::Component("no committed interface is mounted"));
         }
@@ -7882,6 +8366,13 @@ impl Runtime {
             return Err(error);
         }
         self.settle_focus()?;
+        // 结构提交与 owner 释放期间记录的创建拒绝在 flush 末尾交付；它不影响
+        // 已提交的写入与结构，但必须进入本 turn 的错误通道。
+        let creation = self.state.borrow_mut().creation_error.take();
+        if let Some(error) = creation {
+            self.clear_invalid_focus();
+            return Err(MountError::Creation(error));
+        }
         // step 6：flush 完整结束后才丢弃本次消费的提交。提前返回的错误帧
         // 保留 PendingChanges；flush 执行中（结构/工厂）产生的提交也保留到
         // 下一次 flush 的 step 0，下一次 flush 仍能看到这些删除行。
@@ -7901,23 +8392,76 @@ impl Runtime {
 
     /// settle 在 Phase::Memo 中运行；非法写入要像刷新期写入一样冒泡为
     /// Context 错误，而不是被随后每棵树的 fault 重置吞掉。
+    ///
+    /// 同一个 memo 可能同时记录结构写入拒绝、上下文 fault、写入错误与隐式
+    /// 创建拒绝。入口只能返回一个 [`MountError`]，主错误按
+    /// **StructureWriteRejected → Context → Write → Creation** 的优先级
+    /// 选择；其余错误已经取走，按同一优先级以 typed [`MountError`] 暂存到
+    /// 本轮 turn/批次记录，不再留在 `fault`/`write_error` 里被后续 tree
+    /// 刷新重置吞掉。公开 `refresh` 不经过 turn 收尾时，暂存项由下一次 turn
+    /// 报告取走。
     fn take_flush_faults(&mut self) -> Result<(), MountError> {
-        let structure_write = self.state.borrow_mut().take_structure_write();
-        if let Some(error) = structure_write {
-            self.clear_invalid_focus();
-            return Err(error);
+        let (structure_write, fault, write_error, creation) = {
+            let mut state = self.state.borrow_mut();
+            (
+                state.take_structure_write(),
+                state.fault.take(),
+                state.write_error.take(),
+                state.creation_error.take(),
+            )
+        };
+        let mut deferred = Vec::new();
+        let main = if let Some(error) = structure_write {
+            if let Some(fault) = fault {
+                deferred.push(State::context_error(fault));
+            }
+            if let Some(error) = write_error {
+                deferred.push(MountError::Write(error));
+            }
+            if let Some(error) = creation {
+                deferred.push(MountError::Creation(error));
+            }
+            Some(error)
+        } else if let Some(fault) = fault {
+            if let Some(error) = write_error {
+                deferred.push(MountError::Write(error));
+            }
+            if let Some(error) = creation {
+                deferred.push(MountError::Creation(error));
+            }
+            Some(State::context_error(fault))
+        } else if let Some(error) = write_error {
+            if let Some(error) = creation {
+                deferred.push(MountError::Creation(error));
+            }
+            Some(MountError::Write(error))
+        } else {
+            creation.map(MountError::Creation)
+        };
+        self.defer_flush_errors(deferred);
+        match main {
+            Some(error) => {
+                self.clear_invalid_focus();
+                Err(error)
+            }
+            None => Ok(()),
         }
-        let fault = self.state.borrow_mut().fault.take();
-        if let Some(fault) = fault {
-            self.clear_invalid_focus();
-            return Err(State::context_error(fault));
+    }
+
+    /// 把同一轮 flush 中未作为入口错误返回的 typed 错误暂存到本轮记录。
+    ///
+    /// 错误已经取走，不能再留给后续刷新；活动 turn 的收尾把这些记录并入
+    /// `TurnReport.errors`，Delivery 批次则并入 `DeliveryReport`（见
+    /// [`State::finish_delivery_turn`]）。公开 `Runtime::refresh` 没有 turn
+    /// 报告可写，epoch 0 的记录由下一次 turn 收尾取走；再次
+    /// [`Runtime::refresh`] 不会重复报告同一项。
+    fn defer_flush_errors(&self, errors: impl IntoIterator<Item = MountError>) {
+        // 公开 `Runtime::refresh` 不安装线程上下文；这里直接借用 state，
+        // 与 take_flush_faults 的取走方式一致。
+        let mut state = self.state.borrow_mut();
+        for error in errors {
+            state.record_pending_mount_error(error);
         }
-        let write_error = self.state.borrow_mut().write_error.take();
-        if let Some(error) = write_error {
-            self.clear_invalid_focus();
-            return Err(MountError::Write(error));
-        }
-        Ok(())
     }
 
     /// 取走累计的树 revision 变化，组装公开报告。
@@ -7987,7 +8531,8 @@ impl Runtime {
         self.state.borrow_mut().bump_refresh_round();
         // 一棵树的错误只影响它自己：后续树仍然刷新，错误在最后统一报告。
         // 第一棵树的错误经返回值传播；其余树的错误留给活动 turn 的收尾，
-        // 保证一次多树 flush 的每个失败都出现在 TurnReport.errors。
+        // 保证一次多树 flush 的每个失败都出现在 TurnReport.errors。非 turn
+        // 刷新没有 turn 报告可写，后续失败树交给 `RefreshReport::errors`。
         let mut errors = Vec::new();
         for key in self.tree_keys() {
             if let Err(error) = self.refresh_tree_once(key) {
@@ -8062,7 +8607,7 @@ impl Runtime {
                 Ok(result) => result,
                 Err(panic) => Err(MountError::Panic(panic)),
             };
-            let fault = with_state(|state| {
+            let (fault, creation, write_error) = with_state(|state| {
                 state.refresh_focus = None;
                 state.refresh_focus_id = None;
                 // 焦点行被滚动窗口卸载时直接清除焦点；它不能结算到相邻行，
@@ -8078,13 +8623,44 @@ impl Runtime {
                     state.set_focused_in(key, None);
                 }
                 state.phase = previous_phase;
-                state.fault
+                (
+                    state.fault.take(),
+                    state.creation_error.take(),
+                    state.write_error.take(),
+                )
             });
             // revision 在焦点清理之后提交，聚焦行被窗口卸载也算本树变化。
             let changed = with_state(|state| state.commit_tree_revision(key));
-            result?;
+            if let Err(error) = result {
+                // 结构刷新失败时 fault/write 仍写回 State（原行为）。
+                // 创建拒绝不能写回：它是本树刷新的次要错误，留下会被之后
+                // 无关的关闭请求当成关闭处理器的拒绝，让确认窗口永不出现。
+                // 直接并入本轮 turn 报告；多树刷新里每棵失败树都这样做，
+                // 后续树的创建拒绝不会因为只保留 `first_error` 而消失。
+                self.defer_flush_errors(creation.map(MountError::Creation));
+                with_state(|state| {
+                    state.fault = fault.or(state.fault);
+                    state.write_error = write_error.or(state.write_error);
+                });
+                return Err(error);
+            }
+            // 一棵树的 refresh 可能同时记录三类错误；保留全部，主错误返回，
+            // 其余进入本轮 turn 报告。
             if let Some(fault) = fault {
+                self.defer_flush_errors(
+                    write_error
+                        .map(MountError::Write)
+                        .into_iter()
+                        .chain(creation.map(MountError::Creation)),
+                );
                 return Err(State::context_error(fault));
+            }
+            if let Some(error) = write_error {
+                self.defer_flush_errors(creation.map(MountError::Creation));
+                return Err(MountError::Write(error));
+            }
+            if let Some(error) = creation {
+                return Err(MountError::Creation(error));
             }
             Ok(changed)
         })
@@ -8096,6 +8672,12 @@ impl Runtime {
     /// 必须补一次值阶段，否则动态文本/属性会呈现为空，直到下一次完整
     /// 刷新。结构已经稳定，这里只走值阶段，并沿用与完整刷新相同的
     /// panic 边界与树保护。
+    ///
+    /// panic 分支是防御性的：值绑定求值把来源 panic 收敛为 `ReadFault`
+    /// 并保留最后已提交值，公开 API 无法让修复刷新本身 panic；`expect`
+    /// 只覆盖运行时内部不变量（例如已挂载节点缺少绑定表）。因此没有
+    /// 可构造的测试，保留分支是为了不变量被破坏时仍消费并发记录的
+    /// 创建/上下文/写入错误。
     fn refresh_values_once(&mut self, key: TreeSlot) -> Result<(), MountError> {
         let state = self.state.clone();
         context::install(&state, || {
@@ -8120,15 +8702,46 @@ impl Runtime {
                 self.refresh_value_nodes(guard.nodes())
             }));
             guard.restore();
-            with_state(|state| {
+            let (creation, fault, write_error) = with_state(|state| {
                 state.phase = previous_phase;
                 state.refresh_focus = None;
                 state.refresh_focus_id = None;
+                (
+                    state.creation_error.take(),
+                    state.fault.take(),
+                    state.write_error.take(),
+                )
             });
-            match result {
-                Ok(result) => result,
-                Err(panic) => Err(MountError::Panic(panic)),
+            if let Err(panic) = result {
+                // panic 是这次值刷新的主错误，但树已经放回；并发记录的
+                // 创建/上下文/写入错误不能随 panic 一起丢掉，暂存到本轮
+                // turn 报告。调用方（失败批次的修复刷新）会忽略返回值。
+                self.defer_flush_errors(
+                    fault
+                        .map(State::context_error)
+                        .into_iter()
+                        .chain(write_error.map(MountError::Write))
+                        .chain(creation.map(MountError::Creation)),
+                );
+                return Err(MountError::Panic(panic));
             }
+            if let Some(fault) = fault {
+                self.defer_flush_errors(
+                    write_error
+                        .map(MountError::Write)
+                        .into_iter()
+                        .chain(creation.map(MountError::Creation)),
+                );
+                return Err(State::context_error(fault));
+            }
+            if let Some(error) = write_error {
+                self.defer_flush_errors(creation.map(MountError::Creation));
+                return Err(MountError::Write(error));
+            }
+            if let Some(error) = creation {
+                return Err(MountError::Creation(error));
+            }
+            Ok(())
         })
     }
 
@@ -8215,12 +8828,33 @@ impl Runtime {
             }
             _ => with_state(|state| state.set_focused_in(key, None)),
         }
-        with_state(|state| state.phase = Phase::Idle);
-        if let Some(fault) = with_state(|state| state.fault.take()) {
+        // 焦点/blur 处理器同样可能记录创建拒绝、Context fault 与写入错误。
+        // 三类都必须在这里取走：留下 Creation 会让之后无关的刷新/关闭请求
+        // 误领这次结算的拒绝。入口只返回一个错误，其余以 typed 记录暂存到
+        // 产生本次结算的 turn/批次报告。
+        let (creation, fault, write_error) = with_state(|state| {
+            state.phase = Phase::Idle;
+            (
+                state.creation_error.take(),
+                state.fault.take(),
+                state.write_error.take(),
+            )
+        });
+        if let Some(fault) = fault {
+            self.defer_flush_errors(
+                write_error
+                    .map(MountError::Write)
+                    .into_iter()
+                    .chain(creation.map(MountError::Creation)),
+            );
             return Err(State::context_error(fault));
         }
-        if let Some(error) = with_state(|state| state.write_error.take()) {
+        if let Some(error) = write_error {
+            self.defer_flush_errors(creation.map(MountError::Creation));
             return Err(MountError::Write(error));
+        }
+        if let Some(error) = creation {
+            return Err(MountError::Creation(error));
         }
         Ok(())
     }
@@ -8231,6 +8865,11 @@ impl Runtime {
         parent: u32,
         parent_node: Option<NodeRef>,
     ) -> Result<Vec<MountedNode>, MountError> {
+        // 初始挂载在 Idle 阶段构建；Children/For/Show factory 与组件 setup 一样
+        // 以挂载期阶段运行，隐式 Signal/Memo 创建才按同一规则接受。
+        // 结构刷新已经处于 Binding，保持原阶段。
+        let ambient = with_state(|state| state.phase);
+        let _phase = (ambient == Phase::Idle).then(|| PhaseGuard::enter(Phase::Setup));
         let mut nodes = Vec::with_capacity(plan.nodes.len());
         for node in plan.nodes {
             let result = match node {
@@ -12170,16 +12809,16 @@ impl Runtime {
             match outcome {
                 Ok(HandlerOutcome::Ok) => false,
                 Ok(HandlerOutcome::Err(error)) => {
-                    state.turn.pending_errors.push(PendingHandlerError {
+                    state.turn.pending_errors.push(PendingError {
                         epoch,
-                        result: PendingHandlerResult::Failed(error),
+                        result: PendingResult::HandlerFailed(error),
                     });
                     false
                 }
                 Err(panic) => {
-                    state.turn.pending_errors.push(PendingHandlerError {
+                    state.turn.pending_errors.push(PendingError {
                         epoch,
-                        result: PendingHandlerResult::Panicked(panic),
+                        result: PendingResult::HandlerPanicked(panic),
                     });
                     true
                 }
@@ -12198,7 +12837,7 @@ impl Runtime {
         let (mut errors, exceeded, field, cleanup, extra, structure_write) = with_state(|state| {
             let errors: Vec<TurnError> = std::mem::take(&mut state.turn.pending_errors)
                 .into_iter()
-                .map(PendingHandlerError::into_turn_error)
+                .map(PendingError::into_turn_error)
                 .collect();
             let exceeded = std::mem::take(&mut state.turn.budget_exceeded);
             let field = std::mem::take(&mut state.turn.field_faults);
@@ -12326,8 +12965,14 @@ impl Runtime {
         Ok(with_state(|state| state.next_tree_revision) != before)
     }
 
-    /// 没有挂载界面时的命令收尾：只报告 handler 的 fault 与写错误。
+    /// 没有挂载界面时的命令收尾：报告 handler 的 fault、写错误与创建拒绝。
+    ///
+    /// 创建拒绝不是 flush 失败：它进入 `TurnReport.errors`，本 turn 已提交的
+    /// 写入仍会呈现。
     fn finish_command_without_ui(&mut self) -> Result<(), MountError> {
+        if let Some(error) = with_state(|state| state.creation_error.take()) {
+            with_state(|state| state.record_pending_mount_error(MountError::Creation(error)));
+        }
         let fault = with_state(|state| state.fault.take());
         if let Some(fault) = fault {
             return Err(State::context_error(fault));
@@ -12400,12 +13045,17 @@ impl Runtime {
 
     /// 当前 live 数据的内存报告；UI/For 持久内存与共享 `RowSet` 分开计。
     ///
-    /// 诊断与内存门禁使用；见 [`MemoryReport`] 的计费边界。
+    /// 诊断与内存门禁使用；见 [`MemoryReport`] 的计费边界。报告只观察，
+    /// 不触发回收：已释放 Store 的读取器条目要到下一次 turn 开始或 flush
+    /// 结束才移除。`memory_report` 的 live 计数已经过滤释放条目。
     pub fn memory_report(&self) -> MemoryReport {
         self.state.borrow().memory_report()
     }
 
     /// arena 存储与依赖图的容量报告；反复 churn 后应与高水位持平。
+    ///
+    /// [`StorageReport::store_reader_entries`] 是原始映射长度，回收滞后会
+    /// 直接出现在这里；[`StorageReport::store_readers`] 只计存活 Store。
     pub fn storage_report(&self) -> StorageReport {
         self.state.borrow().storage_report()
     }
@@ -18112,5 +18762,287 @@ mod turn_budget_tests {
             app.texts().iter().any(|text| text == "ok"),
             "the queued turn keeps the last committed text"
         );
+    }
+}
+
+#[cfg(test)]
+mod mount_cx_tests {
+    use super::*;
+
+    /// 两个入口各自的既有覆盖：本模块的
+    /// `mount_cx_requires_a_mount_phase_with_a_live_owner` 只经过
+    /// `Runtime::mount_cx`，`tests/creation_guard.rs` 的
+    /// `mount_cx_in_a_binding_factory_creates_and_releases_branch_resources`
+    /// 只经过自由函数 `mount_cx`。下面的测试同时调用两者，任一入口把
+    /// `Phase::Binding` 移出合法集合都会失败。
+    #[test]
+    fn binding_is_a_mount_phase_for_both_entry_points() {
+        let app = Runtime::new();
+        {
+            let mut state = app.state.borrow_mut();
+            state.current_owner = Some(0);
+            state.phase = Phase::Binding;
+            state.disposing = 0;
+        }
+        let state = app.state.clone();
+        let (runtime_cx, free_cx) =
+            crate::context::install(&state, || (app.mount_cx(), crate::owner::mount_cx()));
+        let runtime_owner = runtime_cx
+            .expect("Runtime::mount_cx accepts Binding with a live owner")
+            .owner();
+        let free_owner = free_cx
+            .expect("the free mount_cx accepts Binding with a live owner")
+            .owner();
+        assert_eq!(runtime_owner.slot(), 0);
+        assert_eq!(free_owner.slot(), 0);
+        assert_eq!(
+            runtime_owner, free_owner,
+            "both entry points resolve the same current owner"
+        );
+    }
+
+    #[test]
+    fn mount_cx_requires_a_mount_phase_with_a_live_owner() {
+        let app = Runtime::new();
+        assert_eq!(
+            app.mount_cx().err(),
+            Some(CreationError::NoOwner { phase: Phase::Idle }),
+            "idle outside a mount scope has no current owner"
+        );
+
+        {
+            let mut state = app.state.borrow_mut();
+            state.current_owner = Some(0);
+            state.phase = Phase::Memo;
+        }
+        assert_eq!(
+            app.mount_cx().err(),
+            Some(CreationError::ForbiddenPhase { phase: Phase::Memo }),
+            "an owner in scope does not make the Memo phase a mount phase"
+        );
+
+        {
+            let mut state = app.state.borrow_mut();
+            state.phase = Phase::Setup;
+        }
+        let cx = app
+            .mount_cx()
+            .expect("Setup with a live owner yields a mount context");
+        assert_eq!(cx.owner().slot(), 0);
+
+        {
+            let mut state = app.state.borrow_mut();
+            state.phase = Phase::Binding;
+            state.disposing = 0;
+        }
+        let cx = app
+            .mount_cx()
+            .expect("Binding with a live owner yields a mount context");
+        assert_eq!(
+            cx.owner().slot(),
+            0,
+            "a structure refresh belongs to the current owner, not a fresh slot"
+        );
+
+        {
+            let mut state = app.state.borrow_mut();
+            state.phase = Phase::Binding;
+            state.disposing = 1;
+        }
+        assert_eq!(
+            app.mount_cx().err(),
+            Some(CreationError::Cleanup),
+            "cleanup rejects the mount context even in a mount phase"
+        );
+    }
+}
+
+#[cfg(test)]
+mod close_channel_tests {
+    #![allow(unused_braces)]
+
+    use super::*;
+    use crate::prelude::*;
+
+    /// 模拟其它操作留给全局通道的陈旧错误；关闭入口必须在调用处理器或
+    /// cleanup 之前丢弃它们，否则一次干净的关闭会被误判为失败。
+    fn seed_stale_channels(app: &Runtime) {
+        let mut state = app.state.borrow_mut();
+        state.fault = Some(crate::context::ContextFault {
+            operation: "Signal::set",
+            phase: Phase::Memo,
+        });
+        state.write_error = Some(WriteError::Context {
+            operation: "Transaction::finish",
+            phase: Phase::Memo,
+        });
+        state.creation_error = Some(CreationError::NoOwner {
+            phase: Phase::Event,
+        });
+    }
+
+    fn assert_channels_empty(app: &Runtime) {
+        let state = app.state.borrow();
+        assert!(state.fault.is_none(), "the context fault is consumed");
+        assert!(state.write_error.is_none(), "the write error is consumed");
+        assert!(
+            state.creation_error.is_none(),
+            "the creation rejection is consumed"
+        );
+    }
+
+    #[test]
+    fn begin_confirm_close_discards_stale_entry_errors() {
+        let mut app = Runtime::new();
+        app.declare_windows(|catalog| {
+            catalog.window(
+                WindowSpec::new("main")
+                    .primary()
+                    .close_policy(ClosePolicy::Confirm),
+                |window| {
+                    window
+                        .on_close(move |_| {
+                            window
+                                .request_show("confirm")
+                                .expect("queue the confirmation");
+                            CloseOutcome::Pending
+                        })
+                        .expect("register the close handler");
+                    view! { <view><text>"parent"</text></view> }
+                },
+            )?;
+            catalog.window(
+                WindowSpec::new("confirm").confirmation_for("main"),
+                |_| view! { <view /> },
+            )?;
+            Ok(())
+        })
+        .expect("declare the windows");
+        let main = app.show("main").expect("show the primary window");
+        seed_stale_channels(&app);
+
+        app.request_close(main)
+            .expect("stale errors from other operations must not reject the close");
+        assert!(app.window_alive(main), "the parent stays open");
+        assert!(
+            app.windows()
+                .iter()
+                .any(|info| info.spec.key() == "confirm" && info.visible),
+            "the confirmation opens despite the stale channel entries"
+        );
+        assert_channels_empty(&app);
+    }
+
+    #[test]
+    fn close_window_now_discards_stale_entry_errors() {
+        let mut app = Runtime::new();
+        app.declare_windows(|catalog| {
+            catalog.window(WindowSpec::new("main").primary(), |_| view! { <view /> })?;
+            catalog.window(WindowSpec::new("other"), |_| view! { <view /> })?;
+            Ok(())
+        })
+        .expect("declare the windows");
+        let main = app.show("main").expect("show the main window");
+        app.show("other").expect("show the other window");
+        seed_stale_channels(&app);
+
+        app.close_window(main)
+            .expect("stale errors must not reject an unconditional close");
+        assert!(!app.window_alive(main), "the window is closed");
+        app.refresh().expect("the surviving window stays clean");
+        assert_channels_empty(&app);
+    }
+
+    #[test]
+    fn quit_reports_the_first_activation_error_and_consumes_every_channel() {
+        let mut app = Runtime::new();
+        app.declare_windows(|catalog| {
+            // 字典序 "alpha" 在前：它的 cleanup fault 是 quit 报告的错误。
+            catalog.window(WindowSpec::new("alpha").primary(), |_| {
+                let sink = signal(0_i32);
+                on_cleanup(move || sink.set(1));
+                view! { <view /> }
+            })?;
+            catalog.window(WindowSpec::new("beta"), |_| {
+                on_cleanup(|| {
+                    let _rejected = signal(1_u32);
+                });
+                view! { <view /> }
+            })?;
+            Ok(())
+        })
+        .expect("declare the windows");
+        app.show("alpha").expect("show alpha");
+        app.show("beta").expect("show beta");
+
+        let error = app.quit().expect_err("alpha's cleanup fault is reported");
+        assert_eq!(
+            error,
+            SessionError::Window(WindowError::Mount(MountError::Context {
+                operation: "Signal::set",
+                phase: Phase::Idle,
+            })),
+            "quit keeps the first activation's error and drops beta's rejection"
+        );
+        assert!(app.windows().is_empty(), "both activations are released");
+        assert!(!app.session_alive(), "quit ends the session");
+        assert_channels_empty(&app);
+    }
+
+    #[test]
+    fn confirmation_settlement_consumes_every_cleanup_channel() {
+        let mut app = Runtime::new();
+        app.declare_windows(|catalog| {
+            catalog.window(
+                WindowSpec::new("main")
+                    .primary()
+                    .close_policy(ClosePolicy::Confirm),
+                |window| {
+                    window
+                        .on_close(move |_| {
+                            window
+                                .request_show("confirm")
+                                .expect("queue the confirmation");
+                            CloseOutcome::Pending
+                        })
+                        .expect("register the close handler");
+                    view! { <view><text>"parent"</text></view> }
+                },
+            )?;
+            catalog.window(
+                WindowSpec::new("confirm").confirmation_for("main"),
+                |window| {
+                    let request = window
+                        .close_request()
+                        .expect("read the pending request")
+                        .expect("a pending epoch");
+                    let sink = signal(0_i32);
+                    on_cleanup(move || {
+                        let _rejected = signal(1_u32);
+                        sink.set(1);
+                    });
+                    view! {
+                        <view>
+                            <button
+                                aria:label="allow"
+                                on:click={move || request.allow().expect("allow")}
+                            >"Allow"</button>
+                        </view>
+                    }
+                },
+            )?;
+            Ok(())
+        })
+        .expect("declare the windows");
+        let main = app.show("main").expect("show the primary window");
+        app.request_close(main).expect("open the confirmation");
+        app.click_label("allow").expect("queue the allow reply");
+
+        let error = app
+            .apply_window_requests()
+            .expect_err("the cleanup creation rejection is reported");
+        assert_eq!(error, WindowError::Creation(CreationError::Cleanup));
+        assert!(app.windows().is_empty(), "the close group is released");
+        assert_channels_empty(&app);
     }
 }

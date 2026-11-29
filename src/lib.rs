@@ -14,6 +14,7 @@ pub mod menu;
 mod node;
 #[cfg(test)]
 mod oracle;
+pub mod owner;
 pub mod presentation;
 pub mod runtime;
 pub mod session;
@@ -36,6 +37,7 @@ pub use menu::{
     MenuShortcut, MenuSpec, MenuStateError, ShortcutError, ShortcutKey, Submenu,
 };
 pub use node::PresentationKey;
+pub use owner::{CreationError, MountCx, Owner, mount_cx};
 pub use presentation::{
     Appearance, NodeId, NodeStatus, PresentationDelta, PresentationSnapshot, PresentationUpdate,
     SnapshotAction, SnapshotActions, SnapshotAttr, SnapshotElement, SnapshotNode, SnapshotRowBand,
@@ -47,7 +49,10 @@ pub use runtime::{
     RuntimeDiagnostic, StorageReport, TurnBudget, TurnError, TurnOutcome, TurnReport,
 };
 pub use session::{SessionCtx, SessionError, SessionPolicy};
-pub use signal::{Memo, MemoCompute, Once, ReactiveValue, Signal, memo, on_cleanup, once, signal};
+pub use signal::{
+    Memo, MemoCompute, Once, ReactiveValue, Signal, memo, memo_in, on_cleanup, once, signal,
+    signal_in,
+};
 pub use store::{
     Field, FieldError, RowStoreField, Store, TodoId, TodoRow, Transaction, WriteError, WriteOp,
 };
@@ -81,25 +86,26 @@ pub mod prelude {
         ActivationId, Appearance, BlurEvent, CatalogError, ChangeEvent, Children, ChildrenFactory,
         ClickEvent, CloseError, CloseEvent, CloseOutcome, ClosePolicy, CloseRequest, CloseSource,
         Code, Color, ColorRole, CommandError, CommandEvent, CommandSource, CompositionEvent,
-        CompositionPhase, Condition, DeliveryReport, DispatchError, DropError, DropEvent,
-        EventFlow, EventSource, EventTarget, Field, FieldError, FileDialogError, FileDialogKind,
-        FileDialogOptions, FileDialogOutcome, FileDialogRequest, FileDialogRequestError,
-        FileFilter, FocusCause, FocusEvent, FocusInfo, For, ForSource, ForStore, HandlerError,
-        HandlerOutcome, InputEvent, Intent, IntentPayload, IntoForSource, IntoHandlerOutcome, Key,
-        KeyEvent, Length, LengthUnit, Memo, MemoCompute, MemoryReport, MenuCommand,
-        MenuCommandState, MenuItem, MenuShortcut, MenuSpec, MenuStateError, Modifiers, MountError,
-        MountPlan, MountResult, MouseButton, NodeId, NodeOperation, NodeStatus, Once, Opacity,
-        PanicInfo, Point, PresentationDelta, PresentationKey, PresentationSnapshot,
-        PresentationUpdate, Property, ReactiveError, ReactiveValue, Read, ReadFault, ReadValue,
-        RefreshReport, Row, RowId, RowKey, RowSet, RowStore, RowStoreField, RowView, RowWindow,
-        Runtime, SessionCtx, SessionError, SessionPolicy, ShortcutError, ShortcutKey, Signal,
-        SnapshotAction, SnapshotActions, SnapshotAttr, SnapshotElement, SnapshotNode,
-        SnapshotRowBand, SnapshotSemantics, SnapshotText, SnapshotValue, StorageReport, Store,
-        StyleDeclaration, StyleOrigin, StyleValue, Submenu, SubmitEvent, Task, TaskError,
-        TaskScope, TaskStatus, TaskToken, TextEditState, TodoId, TodoRow, Transaction, TrayError,
-        TraySpec, TurnBudget, TurnError, TurnOutcome, TurnReport, WindowCatalog, WindowCtx,
-        WindowError, WindowInfo, WindowRole, WindowSpec, WriteError, WriteOp, component, em, memo,
-        on_cleanup, once, px, signal, view,
+        CompositionPhase, Condition, CreationError, DeliveryReport, DispatchError, DropError,
+        DropEvent, EventFlow, EventSource, EventTarget, Field, FieldError, FileDialogError,
+        FileDialogKind, FileDialogOptions, FileDialogOutcome, FileDialogRequest,
+        FileDialogRequestError, FileFilter, FocusCause, FocusEvent, FocusInfo, For, ForSource,
+        ForStore, HandlerError, HandlerOutcome, InputEvent, Intent, IntentPayload, IntoForSource,
+        IntoHandlerOutcome, Key, KeyEvent, Length, LengthUnit, Memo, MemoCompute, MemoryReport,
+        MenuCommand, MenuCommandState, MenuItem, MenuShortcut, MenuSpec, MenuStateError, Modifiers,
+        MountCx, MountError, MountPlan, MountResult, MouseButton, NodeId, NodeOperation,
+        NodeStatus, Once, Opacity, Owner, PanicInfo, Phase, Point, PresentationDelta,
+        PresentationKey, PresentationSnapshot, PresentationUpdate, Property, ReactiveError,
+        ReactiveValue, Read, ReadFault, ReadValue, RefreshReport, Row, RowId, RowKey, RowSet,
+        RowStore, RowStoreField, RowView, RowWindow, Runtime, SessionCtx, SessionError,
+        SessionPolicy, ShortcutError, ShortcutKey, Signal, SnapshotAction, SnapshotActions,
+        SnapshotAttr, SnapshotElement, SnapshotNode, SnapshotRowBand, SnapshotSemantics,
+        SnapshotText, SnapshotValue, StorageReport, Store, StyleDeclaration, StyleOrigin,
+        StyleValue, Submenu, SubmitEvent, Task, TaskError, TaskScope, TaskStatus, TaskToken,
+        TextEditState, TodoId, TodoRow, Transaction, TrayError, TraySpec, TurnBudget, TurnError,
+        TurnOutcome, TurnReport, WindowCatalog, WindowCtx, WindowError, WindowInfo, WindowRole,
+        WindowSpec, WriteError, WriteOp, component, em, memo, memo_in, mount_cx, on_cleanup, once,
+        px, signal, signal_in, view,
     };
     pub use zenui_core::Filter;
 }

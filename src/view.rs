@@ -48,6 +48,8 @@ pub enum MountError {
     Write(WriteError),
     /// Store 拒绝的读取或投影。
     Store(StoreError),
+    /// Signal/Memo 隐式创建被拒绝：无 owner、禁用的阶段或 owner cleanup 中。
+    Creation(crate::owner::CreationError),
     /// 行集来自另一个 Store；`ForSource` 的 store 与它不匹配。
     WrongStore {
         expected: StoreId,
@@ -96,6 +98,7 @@ impl fmt::Display for MountError {
             Self::DuplicateHandler(kind) => write!(f, "duplicate `{kind}` handler on one element"),
             Self::Write(error) => write!(f, "{error}"),
             Self::Store(error) => write!(f, "{error}"),
+            Self::Creation(error) => write!(f, "reactive creation rejected: {error}"),
             Self::WrongStore { expected, found } => write!(
                 f,
                 "For rows belong to store {found:?}, expected {expected:?}"
@@ -142,6 +145,12 @@ impl From<WriteError> for MountError {
 impl From<StoreError> for MountError {
     fn from(error: StoreError) -> Self {
         Self::Store(error)
+    }
+}
+
+impl From<crate::owner::CreationError> for MountError {
+    fn from(error: crate::owner::CreationError) -> Self {
+        Self::Creation(error)
     }
 }
 
