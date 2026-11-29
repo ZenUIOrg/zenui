@@ -255,6 +255,15 @@ fn a_controlled_checkbox_without_a_handler_does_not_toggle() {
         Some(false),
         "the binding remains authoritative without a handler"
     );
+
+    // 同一条规则适用于 click/keydown 默认：没有处理器写入时，本地切换被
+    // 受控绑定对齐，外层路由不能把这次提交算成呈现变化。
+    let report = app.click_label("controlled").expect("user click");
+    assert!(
+        !report.changed(),
+        "the click default's re-aligned local toggle is not a presentation change"
+    );
+    assert_eq!(app.checked("controlled"), Some(false));
 }
 
 #[component]
@@ -365,6 +374,17 @@ fn a_press_blur_handler_failure_is_contained_in_the_turn_report() {
     assert!(
         report.changed(),
         "the failed blur flush still committed the moved focus before reporting the factory error"
+    );
+    // changed 不能只由 handler 写入证明：这里同时固定已提交焦点与 reveal，
+    // 让“焦点真的移动”成为 changed 的独立证据。
+    assert!(
+        report.reveal().focus_changed(),
+        "the press turn reports the committed focus reveal"
+    );
+    assert_eq!(
+        app.presentation().expect("snapshot").focus(),
+        Some(second),
+        "the committed frame carries the focus moved off the blur handler's tree"
     );
 }
 

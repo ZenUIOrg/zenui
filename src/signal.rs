@@ -1031,12 +1031,16 @@ impl crate::runtime::State {
     pub(crate) fn bump(&mut self, key: DepKey) {
         let epoch = self.write_epochs.entry(key).or_insert(0);
         *epoch = epoch.wrapping_add(1);
-        self.invalidate_dependents(key);
-        self.mark_consumers_dirty(key);
-        // 真实值失效（Signal/Memo/字段）：处理器写入证据。等值写入不推进
-        // 代数、也不经过这里，因此不计入；受控控件的本地默认/回滚只标元素，
-        // 同样不经过这里。
-        self.visible_writes = self.visible_writes.wrapping_add(1);
+        // 中间 memo 的消费者与直接消费者都要看：只被 memo 链读取的信号，
+        // 其写入经 `invalidate_dependents` 标脏 memo 后再命中已挂载绑定。
+        let propagated = self.invalidate_dependents(key);
+        let direct = self.mark_consumers_dirty(key);
+        // 只有命中已挂载消费者的真实值失效才是处理器写入证据：没有绑定
+        // 读取的写入不会进入呈现。等值写入不推进代数、也不经过这里；受控
+        // 控件的本地默认/回滚只标元素，同样不经过这里。
+        if direct || propagated {
+            self.visible_writes = self.visible_writes.wrapping_add(1);
+        }
     }
 
     /// 字段写入尝试代数：每次应用写入都推进，相等写入也算；
@@ -1203,11 +1207,13 @@ impl crate::runtime::State {
             .map_or(0, |cell| cell.revision)
     }
 
-    fn invalidate_dependents(&mut self, key: DepKey) {
+    /// 标脏直接依赖的 memo 与它们的已挂载消费者；返回是否命中挂载节点。
+    fn invalidate_dependents(&mut self, key: DepKey) -> bool {
         // 移出反向边再放回：集合本身不需要在每次源写入时克隆。
         let Some(dependents) = self.reverse.remove(&key) else {
-            return;
+            return false;
         };
+        let mut hit = false;
         for memo in &dependents {
             let index = self.memo_index(*memo);
             if self.memos[index].disposed || self.memos[index].computing {
@@ -1221,9 +1227,10 @@ impl crate::runtime::State {
             self.memos[index].dirty = true;
             // 读取该 memo 的绑定也要重新求值：即使 settle 后值相等，绑定
             // 读取本身也是 quarantined memo 的惰性结算路径。
-            self.mark_consumers_dirty(DepKey::Memo(*memo));
+            hit |= self.mark_consumers_dirty(DepKey::Memo(*memo));
         }
         self.reverse.insert(key, dependents);
+        hit
     }
 
     /// 旧代际句柄命中复用槽位；读取已被拒绝。诊断按值与记录时的窗口键

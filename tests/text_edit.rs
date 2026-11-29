@@ -561,6 +561,9 @@ fn FaultingInput() -> MountResult<MountPlan> {
 fn an_input_turn_whose_flush_commits_nothing_reports_no_change() {
     let mut app = Runtime::new();
     app.mount(|| view! { <FaultingInput /> }).expect("mount");
+    // 必须聚焦编辑器，reveal 探针才非空：失败的收尾留下未结算的本地替换与
+    // caret，若错误地请求显露，caret/组合差异会在这里暴露。
+    app.focus("faulting").expect("focus the input");
 
     let report = app
         .input("faulting", "ZZ")
@@ -610,6 +613,62 @@ fn a_text_edit_whose_flush_commits_nothing_reports_no_change() {
         !report.reveal().needs_reveal(),
         "no reveal is requested for the uncommitted edit"
     );
+}
+
+#[component]
+fn EditBranchBomb() -> MountResult<MountPlan> {
+    Err(MountError::Component("edit flush boom"))
+}
+
+/// 非 panic 的编辑收尾：handler 提交编辑并打开失败分支。刷新先提交编辑帧，
+/// 再在结构阶段报错；错误分支必须保留这次提交的 changed/reveal。
+#[component]
+fn CommittingEditFlushFailure() -> MountResult<MountPlan> {
+    let value = signal(String::from("ab"));
+    let open = signal(false);
+    let when = memo(move || open.get());
+    view! {
+        <view>
+            <text-input
+                aria:label="editor"
+                value={value}
+                on:input={move |next: String| {
+                    value.set(next);
+                    open.set(true);
+                }}
+            />
+            <Show when={when}><EditBranchBomb /></Show>
+        </view>
+    }
+}
+
+#[test]
+fn a_text_edit_whose_finalize_commits_then_errors_reports_the_committed_change() {
+    let mut app = Runtime::new();
+    app.mount(|| view! { <CommittingEditFlushFailure /> })
+        .expect("mount");
+    let editor = node(&app, "editor");
+    app.focus("editor").expect("focus the editor");
+    app.set_caret_node(editor, 2).expect("caret at the end");
+
+    let report = app
+        .type_text_node(editor, "X")
+        .expect("the factory error is contained in the report");
+    assert_eq!(
+        report.errors(),
+        [TurnError::FactoryFailed(MountError::Component(
+            "edit flush boom"
+        ))]
+    );
+    assert!(
+        report.changed(),
+        "the edit committed before the factory error"
+    );
+    assert!(
+        report.reveal().caret_changed(),
+        "the committed edit carries the moved caret"
+    );
+    assert_eq!(value(&app, "editor"), "abX");
 }
 
 #[component]
@@ -723,8 +782,139 @@ fn a_handler_panic_without_a_committed_write_reports_no_change() {
         !report.changed(),
         "the aborted edit restores the committed value; only commits count"
     );
-    assert!(!report.reveal().needs_reveal());
+    // 放弃的派发在收尾里已经结算回已提交值，收尾之后的 reveal 探针与
+    // turn 前相同；这里只能固定已提交状态，不能从探针再区分“错误地请求
+    // 显露”。可观察的 reveal 断言放在 flush 未结算的失败路径里。
     assert_eq!(value(&app, "silent-panic"), "ab");
+    assert_eq!(app.caret("silent-panic"), Some(2));
+}
+
+#[component]
+fn IgnoringControlledInput() -> MountResult<MountPlan> {
+    let value = signal(String::from("ab"));
+    view! {
+        <text-input
+            aria:label="controlled"
+            value={value}
+            on:input={move |_next: String| {}}
+        />
+    }
+}
+
+#[component]
+fn AcceptingControlledInput() -> MountResult<MountPlan> {
+    let value = signal(String::from("ab"));
+    view! {
+        <text-input
+            aria:label="accepted"
+            value={value}
+            on:input={move |next: String| value.set(next)}
+        />
+    }
+}
+
+#[component]
+fn UnboundInput() -> MountResult<MountPlan> {
+    view! {
+        <text-input aria:label="unbound" on:input={move |_next: String| {}} />
+    }
+}
+
+#[test]
+fn a_controlled_input_replacement_that_the_binding_discards_reports_no_change() {
+    let mut app = Runtime::new();
+    app.mount(|| view! { <IgnoringControlledInput /> })
+        .expect("mount");
+    app.focus("controlled").expect("focus the input");
+
+    let report = app
+        .input("controlled", "XYZ")
+        .expect("the ignoring handler accepts the turn");
+    assert!(
+        !report.changed(),
+        "the binding discards the replacement; the committed text is unchanged"
+    );
+    assert!(
+        !report.reveal().needs_reveal(),
+        "an unchanged committed frame requests no reveal even though the temporary caret moved"
+    );
+    assert_eq!(value(&app, "controlled"), "ab");
+}
+
+#[test]
+fn a_silent_panic_input_replacement_that_the_binding_discards_reports_no_change() {
+    let mut app = Runtime::new();
+    app.mount(|| view! { <SilentPanic /> }).expect("mount");
+    app.focus("silent-panic").expect("focus the input");
+
+    let report = app.input("silent-panic", "XYZ").expect("contained panic");
+    assert!(matches!(
+        report.errors(),
+        [TurnError::HandlerPanicked(panic)] if panic.message() == "silent boom"
+    ));
+    assert!(
+        !report.changed(),
+        "the panic writes nothing and the controlled binding discards the replacement"
+    );
+    assert!(
+        !report.reveal().needs_reveal(),
+        "the committed frame keeps its text and caret, so nothing is revealed"
+    );
+    assert_eq!(value(&app, "silent-panic"), "ab");
+}
+
+#[test]
+fn a_controlled_input_replacement_that_the_binding_accepts_reports_the_change() {
+    let mut app = Runtime::new();
+    app.mount(|| view! { <AcceptingControlledInput /> })
+        .expect("mount");
+    app.focus("accepted").expect("focus the input");
+
+    let report = app.input("accepted", "XYZ").expect("accepted replacement");
+    assert!(
+        report.changed(),
+        "the handler commits the replacement through the value binding"
+    );
+    assert!(
+        report.reveal().caret_changed(),
+        "the committed frame carries the replacement and its trailing caret"
+    );
+    assert_eq!(value(&app, "accepted"), "XYZ");
+}
+
+#[test]
+fn an_unbound_input_replacement_reports_the_change() {
+    let mut app = Runtime::new();
+    app.mount(|| view! { <UnboundInput /> }).expect("mount");
+    app.focus("unbound").expect("focus the input");
+
+    let report = app.input("unbound", "XYZ").expect("external replacement");
+    assert!(
+        report.changed(),
+        "without a binding the replacement itself is the committed frame"
+    );
+    assert_eq!(value(&app, "unbound"), "XYZ");
+}
+
+#[test]
+fn an_equal_value_input_replacement_reports_no_change() {
+    let mut app = Runtime::new();
+    app.mount(|| view! { <IgnoringControlledInput /> })
+        .expect("mount");
+    app.focus("controlled").expect("focus the input");
+
+    let report = app
+        .input("controlled", "ab")
+        .expect("an equal replacement is accepted");
+    assert!(
+        !report.changed(),
+        "replacing the text with the same committed value publishes no change"
+    );
+    assert!(
+        !report.reveal().needs_reveal(),
+        "an equal replacement requests no reveal"
+    );
+    assert_eq!(value(&app, "controlled"), "ab");
 }
 
 #[component]

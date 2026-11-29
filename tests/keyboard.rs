@@ -1087,6 +1087,126 @@ fn a_window_tab_move_reports_changed_and_its_focus_reveal() {
     );
 }
 
+/// 唯一的可聚焦控件已经持有焦点：Tab 的遍历默认不移动焦点，但它在自己的
+/// 收尾里提交了 keydown handler 的可见写入。外层 keydown 收尾看不到
+/// revision 差，changed 仍必须报告这次已提交的写入。
+#[component]
+fn TabWriterHost() -> MountResult<MountPlan> {
+    let count = signal(0_i32);
+    let shown = memo(move || format!("count={}", count.get()));
+    view! {
+        <view>
+            <text aria:label="count">{shown}</text>
+            <button
+                aria:label="only"
+                on:keydown={move |_event: &mut KeyEvent| count.set(count.get() + 1)}
+            >"Only"</button>
+        </view>
+    }
+}
+
+#[test]
+fn a_window_tab_that_keeps_focus_reports_the_committed_keydown_write() {
+    let mut app = Runtime::new();
+    app.declare_windows(|catalog| {
+        catalog.window(WindowSpec::new("main").primary(), |_| {
+            view! { <TabWriterHost /> }
+        })
+    })
+    .expect("declare the window");
+    let window = app.show("main").expect("show the window");
+    app.focus("only").expect("focus the only control");
+
+    let report = app
+        .dispatch_intent(Intent::keydown_window(
+            window,
+            Key::Tab,
+            Modifiers::default(),
+        ))
+        .expect("tab turn");
+    assert!(
+        report.changed(),
+        "the traversal default committed the handler's visible write even though focus stayed"
+    );
+    assert_eq!(count_text(&app), "count=1");
+    let snapshot = app.presentation_of(window).expect("snapshot");
+    assert_eq!(
+        snapshot
+            .focus()
+            .and_then(|focus| snapshot.node(focus))
+            .and_then(|element| element.label()),
+        Some("only"),
+        "the committed frame keeps the only control focused"
+    );
+}
+
+#[component]
+fn ControlledEnterWriter() -> MountResult<MountPlan> {
+    let status = signal(String::from("idle"));
+    let shown = memo(move || status.get());
+    let checked = signal(false);
+    view! {
+        <view>
+            <text aria:label="status">{shown}</text>
+            <checkbox
+                aria:label="gate"
+                checked={checked}
+                on:keydown={move |_event: &mut KeyEvent| status.set(String::from("changed"))}
+            />
+        </view>
+    }
+}
+
+#[test]
+fn an_enter_default_reports_the_keydown_handler_write_on_a_controlled_checkbox() {
+    let mut app = Runtime::new();
+    app.mount(|| view! { <ControlledEnterWriter /> })
+        .expect("mount");
+    let gate = app
+        .presentation()
+        .expect("snapshot")
+        .find_label("gate")
+        .expect("gate")
+        .id();
+
+    let report = app
+        .dispatch_intent(Intent::keydown(gate, Key::Enter, Modifiers::default()))
+        .expect("node-target Enter turn");
+    assert!(
+        report.changed(),
+        "the nested change turn committed the keydown handler's visible write"
+    );
+    assert_eq!(app.texts(), ["changed"]);
+    assert_eq!(
+        app.checked("gate"),
+        Some(false),
+        "the checked binding remains authoritative"
+    );
+
+    let mut app = Runtime::new();
+    app.declare_windows(|catalog| {
+        catalog.window(WindowSpec::new("main").primary(), |_| {
+            view! { <ControlledEnterWriter /> }
+        })
+    })
+    .expect("declare the window");
+    let window = app.show("main").expect("show the window");
+    app.focus("gate").expect("focus the checkbox");
+    let report = app
+        .dispatch_intent(Intent::keydown_window(
+            window,
+            Key::Enter,
+            Modifiers::default(),
+        ))
+        .expect("window-target Enter turn");
+    assert!(
+        report.changed(),
+        "the window-target Enter turn also reports the committed handler write"
+    );
+    assert_eq!(app.texts(), ["changed"]);
+    assert_eq!(app.checked("gate"), Some(false));
+}
+
 #[component]
 fn NodeTargetHost(target: Rc<Cell<Option<EventTarget>>>) -> MountResult<MountPlan> {
     view! {

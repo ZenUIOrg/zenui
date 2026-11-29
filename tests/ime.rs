@@ -524,6 +524,17 @@ fn compose_commit_keeps_the_composition_handler_report_when_the_flush_fails() {
         ],
         "the composition-end handler report survives the post-composition flush failure"
     );
+    // 收尾在提交组合编辑之后才报错：已提交帧不含 preedit，changed/reveal 按
+    // 这次提交报告（error 分支不能把 already-committed 帧当成没有发布）。
+    assert!(
+        report.changed(),
+        "the composition edit committed before the factory error"
+    );
+    assert!(
+        report.reveal().composition_changed(),
+        "the committed frame dropped the preedit"
+    );
+    assert_eq!(app.preedit("editor"), None);
 }
 
 #[component]
@@ -567,6 +578,15 @@ fn compose_commit_contains_a_flush_failure_without_a_handler_error() {
         ))],
         "the end-of-turn flush failure is the composition turn's typed error"
     );
+    assert!(
+        report.changed(),
+        "the composition edit committed before the factory error"
+    );
+    assert!(
+        report.reveal().composition_changed(),
+        "the committed frame dropped the preedit"
+    );
+    assert_eq!(app.preedit("editor"), None);
 }
 
 #[test]
@@ -612,5 +632,163 @@ fn composition_turns_report_the_change_they_commit() {
     assert!(
         commit.reveal().composition_changed(),
         "the commit turn reports the ended composition"
+    );
+}
+
+/// 组合确认的 `on:input` 先写入可见状态再 panic：派发被放弃，但已提交帧
+/// 仍带这次写入与 preedit 移除，changed/reveal 必须按提交报告。
+#[component]
+fn CommitPanicWriter() -> MountResult<MountPlan> {
+    let value = signal(String::from("ab"));
+    let count = signal(0_i32);
+    let shown = memo(move || format!("count={}", count.get()));
+    view! {
+        <view>
+            <text aria:label="count">{shown}</text>
+            <text-input
+                aria:label="editor"
+                value={value}
+                on:input={move |_next: String| -> () {
+                    count.set(count.get() + 1);
+                    panic!("commit boom");
+                }}
+            />
+        </view>
+    }
+}
+
+#[test]
+fn a_committing_composition_that_panics_after_a_write_reports_the_committed_frame() {
+    let mut app = Runtime::new();
+    app.mount(|| view! { <CommitPanicWriter /> })
+        .expect("mount");
+    app.focus("editor").expect("focus the editor");
+    app.compose_start("editor").expect("start composition");
+    app.compose_update("editor", "ni")
+        .expect("update the preedit");
+
+    let report = app.compose_commit("editor", "你").expect("contained panic");
+    assert!(matches!(
+        report.errors(),
+        [TurnError::HandlerPanicked(panic)] if panic.message() == "commit boom"
+    ));
+    assert!(
+        report.changed(),
+        "the frame committed the handler's write and the preedit removal before the panic"
+    );
+    assert!(
+        report.reveal().composition_changed(),
+        "the committed frame dropped the preedit"
+    );
+    assert_eq!(app.preedit("editor"), None);
+    assert_eq!(
+        app.presentation()
+            .expect("snapshot")
+            .find_label("count")
+            .expect("count")
+            .text(),
+        "count=1",
+        "the handler's visible write is committed"
+    );
+}
+
+#[component]
+fn SilentCommitPanic() -> MountResult<MountPlan> {
+    let value = signal(String::from("ab"));
+    view! {
+        <text-input
+            aria:label="editor"
+            value={value}
+            on:input={move |_next: String| -> () { panic!("commit silent") }}
+        />
+    }
+}
+
+#[test]
+fn a_committing_composition_that_panics_without_writes_still_reports_the_preedit_removal() {
+    let mut app = Runtime::new();
+    app.mount(|| view! { <SilentCommitPanic /> })
+        .expect("mount");
+    app.focus("editor").expect("focus the editor");
+    app.compose_start("editor").expect("start composition");
+    app.compose_update("editor", "ni")
+        .expect("update the preedit");
+
+    let report = app.compose_commit("editor", "你").expect("contained panic");
+    assert!(matches!(
+        report.errors(),
+        [TurnError::HandlerPanicked(panic)] if panic.message() == "commit silent"
+    ));
+    assert!(
+        report.changed(),
+        "the committed frame dropped the preedit even though the aborted edit restored the value"
+    );
+    assert!(
+        report.reveal().composition_changed(),
+        "the committed frame reports the dropped preedit"
+    );
+    assert_eq!(app.preedit("editor"), None);
+}
+
+/// 处理器在 panic 前留下 Memo 阶段的写故障：收尾在值阶段之前停住，没有
+/// 提交新帧。preedit 移除只存在于未发布的本地状态，changed/reveal 保持
+/// 沉默。
+#[component]
+fn FaultingCommitPanic() -> MountResult<MountPlan> {
+    let value = signal(String::from("ab"));
+    let sink = signal(0_i32);
+    let lazy = memo(move || {
+        sink.set(1);
+        1_i32
+    });
+    view! {
+        <text-input
+            aria:label="editor"
+            value={value}
+            on:input={move |_next: String| -> () {
+                let _ = lazy.get();
+                panic!("commit fault");
+            }}
+        />
+    }
+}
+
+#[test]
+fn a_committing_composition_whose_flush_never_commits_reports_no_change() {
+    let mut app = Runtime::new();
+    app.mount(|| view! { <FaultingCommitPanic /> })
+        .expect("mount");
+    app.focus("editor").expect("focus the editor");
+    app.compose_start("editor").expect("start composition");
+    app.compose_update("editor", "ni")
+        .expect("update the preedit");
+
+    let report = app.compose_commit("editor", "你").expect("contained panic");
+    assert!(
+        report.errors().iter().any(|error| matches!(
+            error,
+            TurnError::HandlerPanicked(panic) if panic.message() == "commit fault"
+        )),
+        "the handler panic is reported: {:?}",
+        report.errors()
+    );
+    assert!(
+        report.errors().iter().any(|error| matches!(
+            error,
+            TurnError::Reactive(ReactiveError::Context {
+                operation: "Signal::set",
+                phase: Phase::Memo,
+            })
+        )),
+        "the pre-refresh Memo fault is reported: {:?}",
+        report.errors()
+    );
+    assert!(
+        !report.changed(),
+        "a flush that stops before the value stage publishes no frame"
+    );
+    assert!(
+        !report.reveal().needs_reveal(),
+        "the unpublished preedit removal requests no reveal"
     );
 }

@@ -186,7 +186,8 @@ fn a_window_blur_reports_the_focus_it_clears() {
 
     let again = app.blur_in(window).expect("blur without focus is a no-op");
     assert!(!again.changed(), "blurring no focus changes nothing");
-    assert!(!again.reveal().needs_reveal());
+    // 焦点已经清空后探针为空；这里没有可观察的 reveal 来源，不能再断言
+    // `!needs_reveal` 来固定“未请求显露”（它与是否请求无关）。
 }
 
 #[component]
@@ -1200,6 +1201,23 @@ fn a_traversal_focus_flush_failure_is_contained_in_the_turn_report() {
         [TurnError::FactoryFailed(MountError::Component("bomb"))],
         "Tab's focus turn reports the failing branch factory"
     );
+    // 失败的刷新仍先在 `refresh_tree_once` 里提交焦点 revision；changed 与
+    // reveal 描述这份已提交帧，而不是收尾是否成功。
+    let snapshot = app.presentation_of(window).expect("snapshot");
+    let victim = snapshot.find_label("victim").expect("victim").id();
+    assert!(
+        report.changed(),
+        "the failed traversal flush committed the moved focus"
+    );
+    assert!(
+        report.reveal().focus_changed(),
+        "the traversal reports the committed focus reveal"
+    );
+    assert_eq!(
+        snapshot.focus(),
+        Some(victim),
+        "the committed frame carries the moved focus"
+    );
 }
 
 #[test]
@@ -1227,6 +1245,19 @@ fn a_window_blur_flush_failure_is_reported_once() {
         report.errors(),
         [TurnError::FactoryFailed(MountError::Component("bomb"))],
         "the failed flush is reported once, not once per flush attempt"
+    );
+    assert!(
+        report.changed(),
+        "the failed blur_in flush still committed the cleared focus"
+    );
+    assert!(
+        report.reveal().focus_changed(),
+        "the blur_in turn reports the committed focus reveal"
+    );
+    assert_eq!(
+        app.presentation_of(window).expect("snapshot").focus(),
+        None,
+        "the committed frame no longer carries focus"
     );
 }
 
@@ -1406,6 +1437,19 @@ fn a_root_blur_flush_failure_is_contained_in_the_turn_report() {
         [TurnError::FactoryFailed(MountError::Component("bomb"))],
         "the on:blur branch factory is the root blur turn's typed error"
     );
+    assert!(
+        report.changed(),
+        "the failed root blur flush still committed the cleared focus"
+    );
+    assert!(
+        report.reveal().focus_changed(),
+        "the root blur turn reports the committed focus reveal"
+    );
+    assert_eq!(
+        app.presentation().expect("snapshot").focus(),
+        None,
+        "the committed frame no longer carries focus"
+    );
 }
 
 #[component]
@@ -1441,6 +1485,21 @@ fn a_root_focus_next_flush_failure_is_contained_in_the_turn_report() {
         [TurnError::FactoryFailed(MountError::Component("bomb"))],
         "focus_next reports the failing branch factory exactly once"
     );
+    let snapshot = app.presentation().expect("snapshot");
+    let first = snapshot.find_label("first").expect("first").id();
+    assert!(
+        report.changed(),
+        "the failed traversal flush committed the moved focus"
+    );
+    assert!(
+        report.reveal().focus_changed(),
+        "the traversal reports the committed focus reveal"
+    );
+    assert_eq!(
+        snapshot.focus(),
+        Some(first),
+        "the committed frame carries the moved focus"
+    );
 }
 
 #[test]
@@ -1456,6 +1515,21 @@ fn a_root_focus_previous_flush_failure_is_contained_in_the_turn_report() {
         report.errors(),
         [TurnError::FactoryFailed(MountError::Component("bomb"))],
         "focus_previous reports the failing branch factory exactly once"
+    );
+    let snapshot = app.presentation().expect("snapshot");
+    let second = snapshot.find_label("second").expect("second").id();
+    assert!(
+        report.changed(),
+        "the failed backward traversal flush committed the moved focus"
+    );
+    assert!(
+        report.reveal().focus_changed(),
+        "the backward traversal reports the committed focus reveal"
+    );
+    assert_eq!(
+        snapshot.focus(),
+        Some(second),
+        "the committed frame carries the moved focus"
     );
 }
 

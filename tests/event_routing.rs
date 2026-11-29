@@ -308,6 +308,95 @@ fn a_click_route_change_with_a_non_consuming_handler_write_reports_changed() {
     assert_eq!(app.checked("gate"), Some(false));
 }
 
+/// 受控复选框的 `on:click` 写入可见状态，随后节点默认在自己的 change turn
+/// 里提交这次写入并把本地切换对齐回绑定值。外层 click 收尾看不到 revision
+/// 差，changed 仍必须报告这次已提交的写入。
+#[component]
+fn ClickStatusWriter() -> MountResult<MountPlan> {
+    let count = signal(0_i32);
+    let shown = memo(move || format!("count={}", count.get()));
+    let checked = signal(false);
+    view! {
+        <view>
+            <text aria:label="status">{shown}</text>
+            <checkbox
+                aria:label="gate"
+                checked={checked}
+                on:click={move || count.set(count.get() + 1)}
+            />
+        </view>
+    }
+}
+
+#[test]
+fn a_click_handler_write_committed_by_the_checkbox_default_reports_changed() {
+    let mut app = Runtime::new();
+    app.mount(|| view! { <ClickStatusWriter /> })
+        .expect("mount");
+
+    let report = app.click_label("gate").expect("click the checkbox");
+    assert!(
+        report.changed(),
+        "the nested change turn committed the click handler's visible write"
+    );
+    assert_eq!(app.texts(), [String::from("count=1")]);
+    assert_eq!(
+        app.checked("gate"),
+        Some(false),
+        "the checked binding remains authoritative"
+    );
+
+    // 直接 click 原语执行同一节点默认，也必须报告这次提交。
+    let gate = node(&app, "gate");
+    let report = app.click_node(gate).expect("direct click");
+    assert!(
+        report.changed(),
+        "the direct click primitive reports the nested commit too"
+    );
+    assert_eq!(app.texts(), [String::from("count=2")]);
+}
+
+/// 处理器写入的信号没有绑定读取：失效命中不了任何已挂载消费者，因此
+/// 不进入写入证据。受控本地默认仍推进一次 revision，changed 必须保持
+/// 沉默——否则每个“只写内部状态”的 handler 都会让宿主重建场景。
+#[component]
+fn UnobservedChangeWriter() -> MountResult<MountPlan> {
+    let checked = signal(false);
+    let unobserved = signal(0_i32);
+    view! {
+        <checkbox
+            aria:label="gate"
+            checked={checked}
+            on:change={move |_next: bool| unobserved.set(unobserved.get() + 1)}
+        />
+    }
+}
+
+#[test]
+fn a_handler_write_with_no_mounted_consumer_reports_no_change() {
+    let mut app = Runtime::new();
+    app.mount(|| view! { <UnobservedChangeWriter /> })
+        .expect("mount");
+    let gate = node(&app, "gate");
+    let revision = app.presentation_revision();
+
+    let report = app.change_node(gate, true).expect("change turn");
+    assert_ne!(
+        app.presentation_revision(),
+        revision,
+        "the controlled local default still commits a revision"
+    );
+    assert!(
+        !report.changed(),
+        "a write that no mounted binding reads is not a presentation change"
+    );
+    assert_eq!(
+        app.checked("gate"),
+        Some(false),
+        "the checked binding remains authoritative"
+    );
+}
+
 #[component]
 fn Writer() -> MountResult<MountPlan> {
     let value = signal(String::from("a"));
@@ -323,6 +412,67 @@ fn Writer() -> MountResult<MountPlan> {
             </form>
         </view>
     }
+}
+
+#[component]
+fn SubmitBranchBomb() -> MountResult<MountPlan> {
+    Err(MountError::Component("submit flush boom"))
+}
+
+/// submit handler 写入一个值绑定（值阶段提交文本补丁）并打开失败分支：
+/// 收尾在结构阶段报错，但树 revision 已经在值阶段之后提交。
+/// `FinishOutcome::into_committed` 必须把 `committed` 穿过错误留给报告。
+#[component]
+fn SubmitFlushHost() -> MountResult<MountPlan> {
+    let status = signal(String::from("idle"));
+    let shown = memo(move || status.get());
+    let open = signal(false);
+    let when = memo(move || open.get());
+    view! {
+        <view>
+            <text aria:label="status">{shown}</text>
+            <form
+                aria:label="form"
+                on:submit={move |_event: &mut SubmitEvent| {
+                    status.set(String::from("changed"));
+                    open.set(true);
+                }}
+            >
+                <text-input aria:label="draft" />
+            </form>
+            <Show when={when}><SubmitBranchBomb /></Show>
+        </view>
+    }
+}
+
+#[test]
+fn a_submit_whose_finalize_commits_then_errors_reports_changed() {
+    let mut app = Runtime::new();
+    app.mount(|| view! { <SubmitFlushHost /> }).expect("mount");
+    let form = node(&app, "form");
+
+    let report = app
+        .submit_node(form)
+        .expect("the factory error is contained in the report");
+    assert_eq!(
+        report.errors(),
+        [TurnError::FactoryFailed(MountError::Component(
+            "submit flush boom"
+        ))]
+    );
+    assert!(
+        report.changed(),
+        "the finalize committed the handler write before the factory error; the shared wrapper must keep it"
+    );
+    assert_eq!(
+        app.presentation()
+            .expect("snapshot")
+            .find_label("status")
+            .expect("status")
+            .text(),
+        "changed",
+        "the committed frame carries the value patch from before the factory error"
+    );
 }
 
 #[test]
