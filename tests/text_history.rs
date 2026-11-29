@@ -806,6 +806,10 @@ fn undo_rejects_disabled_non_text_foreign_and_stale_targets() {
     let mut disabled = {
         let mut app = Runtime::new();
         app.mount(|| view! { <ErrorKinds /> }).expect("mount");
+        assert!(
+            app.take_diagnostics().is_empty(),
+            "a Memo on disabled is not a Memo value binding"
+        );
         app
     };
     let off = node(&disabled, "off");

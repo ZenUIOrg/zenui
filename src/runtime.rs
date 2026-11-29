@@ -1829,6 +1829,35 @@ pub enum RuntimeDiagnostic {
     /// owner cleanup 回调或释放批次中的用户值析构 panic；释放链继续，
     /// panic 被收敛。
     CleanupPanicked(PanicInfo),
+    /// `text-input` 的 `value` 绑定来自 `Memo`（显式 `memo(...)` 或无参数
+    /// 闭包降级的隐式 memo），同时声明了 `on:input`。
+    ///
+    /// `value` 直接绑定 `Signal<String>` 时，写入尝试代数让编辑器能结算一次
+    /// 相等写回；memo 没有写入尝试代数，相等重算不推进值变化代数，编辑器
+    /// 因此无法确认这次编辑已被处理。把 `value` 换成 `Signal<String>` 才能
+    /// 观察相等写入；推荐写法见 [`RuntimeDiagnostic::suggestion`]。
+    ///
+    /// 每个绑定节点在挂载时只报告一次；同一窗口里的不同编辑器各自一条。
+    MemoValueBinding { node: NodeId },
+}
+
+impl RuntimeDiagnostic {
+    /// 面向开发者的可执行建议；没有固定修复写法时返回 `None`。
+    ///
+    /// [`RuntimeDiagnostic::MemoValueBinding`] 返回推荐的 Signal 绑定形式，
+    /// 宿主可以直接展示；`value` 直接绑定 `Signal<String>` 才能让相等写入
+    /// 也结算文本编辑。
+    pub const fn suggestion(&self) -> Option<&'static str> {
+        match self {
+            Self::MemoValueBinding { .. } => Some(
+                "bind `value` to a Signal<String> instead: `value={draft}` with \
+                 `on:input={move |value: String| draft.set(value)}`",
+            ),
+            Self::NonWindowedFor { .. } | Self::StaleSource { .. } | Self::CleanupPanicked(_) => {
+                None
+            }
+        }
+    }
 }
 
 /// 一条待交付的开发诊断及其产生时的窗口归属。
@@ -3543,9 +3572,11 @@ impl State {
     /// 记录一条开发诊断，归属当前生命周期动作的窗口。
     ///
     /// `CleanupPanicked` 与 `StaleSource` 按值与记录时的窗口键去重：同一
-    /// 窗口键下，同一条诊断在一次排空前只上报第一次；不同窗口键下即使
-    /// 消息或槽位相同也各保留一条。没有窗口键的诊断共享 `None` 桶，同一
-    /// 桶内同值只保留一条。
+    /// 窗口键下，同一条诊断在一次排空前只上报第一次；不同窗口键下即使消息
+    /// 或槽位相同也各保留一条。`MemoValueBinding` 只在挂载时记录，每次挂载
+    /// 都分配新的节点身份，因此它的按值去重只是防御性措施，正常路径上不会
+    /// 合并任何一次挂载；刷新从不重新记录这条诊断。没有窗口键的诊断共享
+    /// `None` 桶，同一桶内同值只保留一条。
     ///
     /// `NonWindowedFor` 不去重，因为每个 `For` 节点自己的
     /// `non_windowed_warned` 已经保证只上报一次；值去重会把总行数相同的
@@ -3553,7 +3584,9 @@ impl State {
     pub(crate) fn push_diagnostic(&mut self, diagnostic: RuntimeDiagnostic) {
         let dedupe = matches!(
             &diagnostic,
-            RuntimeDiagnostic::CleanupPanicked(_) | RuntimeDiagnostic::StaleSource { .. }
+            RuntimeDiagnostic::CleanupPanicked(_)
+                | RuntimeDiagnostic::StaleSource { .. }
+                | RuntimeDiagnostic::MemoValueBinding { .. }
         );
         if dedupe
             && self.diagnostics.iter().any(|entry| {
@@ -9780,6 +9813,25 @@ impl Runtime {
                     } else {
                         Vec::new()
                     };
+                    // 显式 memo 与闭包降级的隐式 memo 都是 `ReadSlot::Memo`；
+                    // 它们在 `on:input` 下无法用相等写入结算本地编辑，挂载时
+                    // 按节点报告一次开发诊断。Signal/Field 有写入尝试代数，
+                    // 不参与这条诊断。
+                    let value_source = if tag == "text-input" {
+                        attrs
+                            .iter()
+                            .find(|attr| attr.name == "value")
+                            .and_then(|attr| {
+                                let table = state.nodes.binding_table(tree)?;
+                                if table.is_text(attr.binding) {
+                                    table.read_slot(attr.binding)
+                                } else {
+                                    None
+                                }
+                            })
+                    } else {
+                        None
+                    };
                     let semantics = SnapshotSemantics::new(
                         inherent_focusable(state, tag, &events),
                         actions_for_events(state, &events),
@@ -9845,6 +9897,13 @@ impl Runtime {
                         },
                     );
                     state.place_element(slot, MountedElement { id, children });
+                    // 只在挂载时记录一次；每次挂载都新建节点，刷新不会重新
+                    // 发射，按值去重只是防御性措施。
+                    if event_kinds.contains(&EventKind::Input)
+                        && matches!(value_source, Some(ReadSlot::Memo(_)))
+                    {
+                        state.push_diagnostic(RuntimeDiagnostic::MemoValueBinding { node: id });
+                    }
                     slot
                 });
                 Ok(MountedNode::Element(id))
@@ -15387,6 +15446,47 @@ mod lineage_tests {
                 .iter()
                 .any(|event| matches!(event, TextTrace::Settlement { .. })),
             "an equal dependency write must not settle the edit"
+        );
+    }
+
+    /// 闭包降级的隐式 memo `value`；处理器把旧值相等地写回依赖。
+    #[component]
+    fn ImplicitMemoEqualWrite() -> MountResult<MountPlan> {
+        let draft = signal(String::from("a"));
+        view! {
+            <text-input
+                aria:label="implicit-memo-equal"
+                value={move || draft.get()}
+                on:input={move |_value: String| draft.set(draft.get())}
+            />
+        }
+    }
+
+    #[test]
+    fn an_equal_write_cannot_settle_an_implicit_memo_editor() {
+        let mut app = Runtime::new();
+        app.mount(|| view! { <ImplicitMemoEqualWrite /> })
+            .expect("mount");
+        let diagnostics = app.take_diagnostics();
+        assert!(
+            matches!(
+                diagnostics.as_slice(),
+                [RuntimeDiagnostic::MemoValueBinding { .. }]
+            ),
+            "the implicit memo binding is diagnosed: {diagnostics:?}"
+        );
+
+        let input = input_id(&app, "implicit-memo-equal");
+        app.set_caret_node(input, 1).expect("caret");
+        app.insert_text_node(input, "b").expect("edit");
+        assert_eq!(text_of(&app, "implicit-memo-equal"), "ab");
+
+        let events = trace(&app);
+        assert!(
+            !events
+                .iter()
+                .any(|event| matches!(event, TextTrace::Settlement { .. })),
+            "an equal write must not settle an implicit memo editor: {events:?}"
         );
     }
 

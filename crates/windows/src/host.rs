@@ -408,7 +408,8 @@ impl HostDiagnostic {
 pub enum HostDiagnosticKind {
     /// 宿主自身的可恢复诊断；文本自包含，窗口键另见 [`HostDiagnostic::window`]。
     Note(String),
-    /// 运行时开发诊断：`NonWindowedFor`、`StaleSource` 或 `CleanupPanicked`。
+    /// 运行时开发诊断：`NonWindowedFor`、`StaleSource`、`CleanupPanicked`
+    /// 或 `MemoValueBinding`（后者的 `suggestion()` 给出 Signal 写法）。
     Runtime(RuntimeDiagnostic),
 }
 
@@ -1692,7 +1693,8 @@ impl Host {
     ///
     /// 行工厂拒绝新的行窗口、行带失效等刷新失败记录在这里：宿主保留
     /// 已提交场景并继续运行（运行时已经把请求回滚到旧窗口）。运行时诊断
-    /// （`NonWindowedFor`、`StaleSource`、`CleanupPanicked`）在产生它的 turn
+    /// （`NonWindowedFor`、`StaleSource`、`CleanupPanicked`、`MemoValueBinding`）
+    /// 在产生它的 turn
     /// 或生命周期动作结束时追加：运行时只为生命周期动作记录归属（`show`
     /// 挂载、`hide`、关闭与确认协议）；输入/绘制、`WM_CLOSE`/`SC_CLOSE`、
     /// 托盘命令、上下文菜单命令与文件对话框结果等窗口 turn 内的刷新诊断
