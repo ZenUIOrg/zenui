@@ -968,6 +968,187 @@ fn a_failed_flush_does_not_reapply_the_update_attempt() {
     assert_eq!(text_of(&app, "trip label"), "tripped");
 }
 
+/// turn 1 做两次真实写入（最终值回到原值）后让 flush 在 memo 阶段失败，
+/// 提交留到重试。turn 2 编辑同一行并修复 fault；重试的 step 0 必须按字段
+/// 重新推进保留的 `ChangeSet.fields`（条目计数无法观察重复推进）。
+#[component]
+fn RetainedFieldReplayNotes(store: RowStore<Note>, row: RowId) -> MountResult<MountPlan> {
+    let rows = store.rows(AllNotes)?;
+    let trip = signal(false);
+    let sink = signal(0u32);
+    let trip_label = memo(move || {
+        let tripped = trip.get();
+        if tripped {
+            // Memo 阶段写 Signal 非法：本轮 flush 在值阶段之前失败。
+            sink.set(0);
+        }
+        format!("trip {tripped}")
+    });
+    let write = store.clone();
+    let heal = trip;
+    view! {
+        <view>
+            <text aria:label="field replay trip">{trip_label}</text>
+            <button aria:label="field replay" on:click={move || {
+                write
+                    .update(row, |note| note.text = String::from("beta"))
+                    .expect("the first real write");
+                write
+                    .update(row, |note| note.text = String::from("alpha"))
+                    .expect("the second real write");
+                trip.set(true);
+            }}>"Replay"</button>
+            <For each={rows} key={|note: &Note| note.key}>
+                {move |row: RowView<Note>| view! {
+                    <text-input
+                        aria:label={once(format!("replay editor {}", row.key()))}
+                        value={row.field::<String>(TEXT)}
+                        on:input={move |_value: String| heal.set(false)}
+                    />
+                }}
+            </For>
+        </view>
+    }
+}
+
+#[test]
+fn a_retry_replays_retained_real_field_changes_before_settling_the_edit() {
+    let store = note_store();
+    let row = insert(&store, note(1, "alpha"));
+    let mut app = Runtime::new();
+    app.mount({
+        let store = store.clone();
+        move || view! { <RetainedFieldReplayNotes store={store} row={row} /> }
+    })
+    .expect("mount the replay list");
+    let node = editor_node(&app, "replay editor 1");
+    app.focus_node(node).expect("focus the editor");
+    app.set_caret_node(node, 5).expect("caret at the end");
+
+    let report = app
+        .click_label("field replay")
+        .expect("the flush error is contained in the turn report");
+    assert!(
+        matches!(
+            report.errors(),
+            [TurnError::Reactive(ReactiveError::Context {
+                operation: "Signal::set",
+                ..
+            })]
+        ),
+        "the failed flush is reported before the value stage: {:?}",
+        report.errors()
+    );
+    assert_eq!(
+        editor_text(&app, "replay editor 1").as_deref(),
+        Some("alpha"),
+        "the failed flush never delivered the writes to the editor"
+    );
+
+    let report = app
+        .type_text_node(node, "X")
+        .expect("the edit retries the flush");
+    assert!(
+        report.errors().is_empty(),
+        "the healed retry completes: {:?}",
+        report.errors()
+    );
+    assert_eq!(
+        editor_text(&app, "replay editor 1").as_deref(),
+        Some("alpha"),
+        "the retried stale field attempts advance the epoch and settle the edit"
+    );
+}
+
+/// turn 1 删除被编辑的行并让 flush 在 memo 阶段失败：删除留到重试。
+/// turn 2 输入字符并修复 fault；重试必须重放删除行的尝试代数，结算编辑。
+#[component]
+fn RetainedRemovalReplayNotes(store: RowStore<Note>, row: RowId) -> MountResult<MountPlan> {
+    let trip = signal(false);
+    let sink = signal(0u32);
+    let probe = memo(move || {
+        let tripped = trip.get();
+        if tripped {
+            // Memo 阶段写 Signal 非法：本轮 flush 在值阶段之前失败。
+            sink.set(0);
+        }
+        format!("removal trip {tripped}")
+    });
+    let text = store.field::<String>(row, TEXT);
+    let write = store.clone();
+    let heal = trip;
+    view! {
+        <view>
+            <text aria:label="removal replay trip">{probe}</text>
+            <button aria:label="removal replay" on:click={move || {
+                write.remove(row).expect("delete the edited row");
+                trip.set(true);
+            }}>"Delete"</button>
+            <text-input
+                aria:label="removal replay editor"
+                value={text}
+                on:input={move |_value: String| heal.set(false)}
+            />
+        </view>
+    }
+}
+
+#[test]
+fn a_retry_replays_a_retained_removal_before_settling_the_edit() {
+    let store = note_store();
+    let row = insert(&store, note(1, "alpha"));
+    let mut app = Runtime::new();
+    app.mount({
+        let store = store.clone();
+        move || view! { <RetainedRemovalReplayNotes store={store} row={row} /> }
+    })
+    .expect("mount the removal replay host");
+    let node = editor_node(&app, "removal replay editor");
+    app.focus_node(node).expect("focus the editor");
+    app.set_caret_node(node, 5).expect("caret at the end");
+
+    let report = app
+        .click_label("removal replay")
+        .expect("the flush error is contained in the turn report");
+    assert!(
+        matches!(
+            report.errors(),
+            [TurnError::Reactive(ReactiveError::Context {
+                operation: "Signal::set",
+                ..
+            })]
+        ),
+        "the failed flush is reported before the value stage: {:?}",
+        report.errors()
+    );
+    assert_eq!(
+        editor_text(&app, "removal replay editor").as_deref(),
+        Some("alpha"),
+        "the failed flush never delivered the deletion to the editor"
+    );
+
+    let report = app
+        .type_text_node(node, "X")
+        .expect("the edit retries the flush");
+    assert!(
+        !report
+            .errors()
+            .iter()
+            .any(|error| matches!(error, TurnError::Reactive(ReactiveError::Context { .. }))),
+        "the healed retry has no handler fault: {:?}",
+        report.errors()
+    );
+    assert!(
+        store.get(row).is_none(),
+        "the deletion committed in the failed turn"
+    );
+    assert_eq!(
+        editor_text(&app, "removal replay editor").as_deref(),
+        Some("alpha"),
+        "the retried removal advances the attempt epoch and settles the edit"
+    );
+}
+
 /// turn 在 step 0 之前结束：处理器先做等值写入，再惰性求值一个在 Memo
 /// 阶段写 Signal 的 memo。收尾在 `refresh_internal` 之前返回 Context fault，
 /// 提交留在日志里；下一个 turn 的 flush 不能在派发快照之后应用这条过期尝试。
@@ -2058,6 +2239,66 @@ fn a_pre_dispatch_other_row_write_does_not_settle_the_default_edit() {
     );
 }
 
+/// `on:keydown` 在默认编辑之前删除被编辑的行。删除行不是
+/// `Commit::updated` 更新尝试：它的字段尝试由 step 0 在派发之后推进，
+/// 因此这次默认编辑仍结算到最后已提交值（同一 turn 的删除规则）。
+#[component]
+fn KeydownDeleteEditor(store: RowStore<Note>, row: RowId) -> MountResult<MountPlan> {
+    let text = store.field::<String>(row, TEXT);
+    let write = store.clone();
+    view! {
+        <view>
+            <text-input
+                aria:label="keydown delete editor"
+                value={text}
+                on:keydown={move |event: &mut KeyEvent| {
+                    if matches!(event.key(), Key::Backspace | Key::Delete) {
+                        write.remove(row).expect("delete the edited row");
+                    }
+                }}
+                on:input={move |_value: String| {}}
+            />
+        </view>
+    }
+}
+
+#[test]
+fn a_pre_dispatch_deletion_still_settles_the_default_edit() {
+    let store = note_store();
+    let row = insert(&store, note(1, "alpha"));
+    let mut app = Runtime::new();
+    app.mount({
+        let store = store.clone();
+        move || view! { <KeydownDeleteEditor store={store} row={row} /> }
+    })
+    .expect("mount the keydown delete editor");
+    let node = editor_node(&app, "keydown delete editor");
+    app.focus_node(node).expect("focus the editor");
+    app.set_caret_node(node, 5).expect("caret at the end");
+
+    let report = app
+        .dispatch_intent(Intent::keydown(node, Key::Backspace, Modifiers::default()))
+        .expect("the keydown turn");
+    assert!(
+        store.get(row).is_none(),
+        "the on:keydown handler deleted the edited row"
+    );
+    assert_eq!(
+        editor_text(&app, "keydown delete editor").as_deref(),
+        Some("alpha"),
+        "a deletion committed in the edit's own turn settles the default edit"
+    );
+    assert!(
+        report.errors().iter().any(|error| matches!(
+            error,
+            TurnError::FieldFault(ReadFault::FieldMissing(FieldError::MissingRow(missing)))
+                if *missing == row
+        )),
+        "the retained editor reports the deleted row: {:?}",
+        report.errors()
+    );
+}
+
 /// 外部 Store + 只隐藏编辑器的宿主：Store 在编辑器卸载后仍然存活。
 #[component]
 fn ExternalStoreEditor(store: RowStore<Note>, row: RowId) -> MountResult<MountPlan> {
@@ -2267,5 +2508,63 @@ fn same_key_reinsertion_never_resolves_the_old_handles() {
         editor_text(&app, "fixed editor").as_deref(),
         Some("alpha"),
         "the retained editor keeps the last committed value"
+    );
+}
+
+/// 窗口关闭释放最后一个编辑器消费者的字段尝试条目；Store 继续存活。
+#[component]
+fn WindowEditor(store: RowStore<Note>, row: RowId) -> MountResult<MountPlan> {
+    let text = store.field::<String>(row, TEXT);
+    let write = store.clone();
+    view! {
+        <view>
+            <button aria:label="window write" on:click={move || {
+                write
+                    .update(row, |note| note.text = note.text.clone())
+                    .expect("equal write");
+            }}>"Write"</button>
+            <text-input
+                aria:label="window editor"
+                value={text}
+                on:input={move |_value: String| {}}
+            />
+        </view>
+    }
+}
+
+#[test]
+fn closing_the_last_window_releases_the_editors_field_attempts() {
+    let store = note_store();
+    let row = insert(&store, note(1, "alpha"));
+    let mut app = Runtime::new();
+    let window = app
+        .open_window("main", {
+            let store = store.clone();
+            move |_| {
+                let store = store.clone();
+                view! { <WindowEditor store={store} row={row} /> }
+            }
+        })
+        .expect("open the editor window");
+    assert_eq!(app.storage_report().field_write_entries, 0);
+
+    app.click_label("window write")
+        .expect("the equal handler write");
+    assert_eq!(
+        app.storage_report().field_write_entries,
+        1,
+        "the mounted editor holds one attempt entry"
+    );
+
+    app.close_window(window).expect("close the last window");
+    assert_eq!(
+        app.storage_report().field_write_entries,
+        0,
+        "closing the window releases the last editor's attempt entry"
+    );
+    assert_eq!(
+        store.get(row).expect("the store survives the window").text,
+        "alpha",
+        "the model is untouched by the window teardown"
     );
 }

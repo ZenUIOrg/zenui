@@ -2333,8 +2333,11 @@ impl State {
     ///
     /// 每份 `Commit::updated` 等值尝试只落实一次：切片立即清空，同一 turn
     /// 后续的派发、同一次 flush 的 step 0 与失败 flush 的重试都不会再应用
-    /// 它。`!in_flush` 是防御：flush 内产生的写入不是处理器对文本编辑的
-    /// 响应，但现有公开入口不会在 flush 内再次派发编辑，测试无法单独固定。
+    /// 它。一个 turn 至多派发一次文本编辑：处理器内再次派发的编辑进入 FIFO
+    /// 队列，由 `drain_queued_intents` 在开始的新 turn 中派发，因此“派发
+    /// 之前落实”对每个 turn 只有一次。`!in_flush` 是防御：flush 内产生的
+    /// 写入不是处理器对文本编辑的响应，但现有公开入口不会在 flush 内再次
+    /// 派发编辑，测试无法单独固定。
     fn apply_dispatch_attempts(&mut self) {
         let pending = Rc::clone(&self.pending);
         let mut pending = pending.borrow_mut();
@@ -7710,13 +7713,20 @@ impl Runtime {
                 state.cancel_window(window.key, window.activation);
             });
             self.release_nodes(&mut nodes);
-            with_state(|state| {
+            let last_tree = with_state(|state| {
                 state.dispose_owner(window.owner);
                 state.drop_tree_binding_table(TreeSlot::Window(window.key));
                 if state.focused_window == Some(window.key) {
                     state.focused_window = state.first_visible_window();
                 }
+                state.trees.is_empty()
             });
+            if last_tree {
+                // 最后一棵树已释放；关闭本身不是 flush，但之后没有绑定会
+                // 再读删除帧。这里与无窗口入口一样结算延迟清理并丢弃已
+                // 消费的提交日志，否则行历史会留到下一次挂载或 runtime 结束。
+                self.settle_windowless_cleanup();
+            }
             Ok(())
         })
     }
@@ -7832,6 +7842,14 @@ impl Runtime {
             // 它同时是一个独立的 flush：fault 去重集合从空开始，并在本
             // turn 结算后取走。宿主滚动时每个帧都调用这里，沿用上一帧的
             // 集合会让同一 fault 在第二帧被当成重复而静默丢失。
+            //
+            // 本轮直接调用刷新路径而不是 `refresh_internal`，必须自己进入
+            // `FlushScope`：工厂/memo 在结构阶段发起的 Store 写入不是处理器
+            // 对文本编辑的响应。否则它们按 `in_flush = false` 记录，下一个
+            // `begin_turn` 之前（同一 turn）的 `Runtime::refresh()` 会把它
+            // 当成处理器写入推进编辑器尝试代数。
+            let flush_pending = Rc::clone(&state.borrow().pending);
+            let _flush_scope = FlushScope::enter(&flush_pending);
             with_state(|state| {
                 state.read_faults.clear();
                 state.begin_turn();
@@ -7976,6 +7994,9 @@ impl Runtime {
     /// 已提交界面）。turn 内的多树失败仍进入该 turn 的 `TurnReport`。
     pub fn refresh(&mut self) -> Result<RefreshReport, MountError> {
         if self.tree_keys().is_empty() {
+            // 没有已提交界面时刷新不会运行 step 0/值阶段；委托清理丢弃
+            // 已消费提交与删除行历史，返回的前置条件错误保持不变。
+            self.settle_windowless_cleanup();
             return Err(MountError::Component("no committed interface is mounted"));
         }
         let result = self.refresh_internal();
@@ -7991,21 +8012,10 @@ impl Runtime {
 
     pub(crate) fn refresh_internal(&mut self) -> Result<(), MountError> {
         if self.tree_keys().is_empty() {
-            // 没有已提交界面时，没有绑定需要读到删除帧；延迟清理不能只
-            // 等值阶段之后的清扫——窗口关闭后的应用命令永远走不到那里，
-            // 行历史会留到 runtime 结束。没有树也不会再运行 step 0，提交
-            // 日志同样在这里丢弃；挂载时绑定从模型当前值初始化。
-            let pending = Rc::clone(&self.state.borrow().pending);
-            {
-                let mut pending = pending.borrow_mut();
-                let mark = pending.mark();
-                pending.drain_consumed(mark);
-            }
-            {
-                let mut state = self.state.borrow_mut();
-                state.purge_queued_rows();
-                state.clear_quarantine();
-            }
+            // 没有已提交界面时没有绑定需要读到删除帧；延迟清理不能只等
+            // 值阶段之后的清扫——窗口关闭后的应用命令、任务批次与公开
+            // 刷新入口永远走不到那里，行历史与等值提交会留到 runtime 结束。
+            self.settle_windowless_cleanup();
             return Err(MountError::Component("no committed interface is mounted"));
         }
         // flush 内（memo、工厂、焦点结算）发起的 Store 写入记录 `in_flush`：
@@ -8046,6 +8056,19 @@ impl Runtime {
             let mut state = state_rc.borrow_mut();
             let runtime = state.id;
             for (store, changes, updated, entry_turn, in_flush) in pending.entries_mut() {
+                // 提交日志在本帧值阶段完成后丢弃；结构错误的重试仍要
+                // 隔离这些删除行与成员迁移 Store，否则 memo 会在卸载前重算。
+                // Todo 提交也走这里：它的删除/成员迁移在 finish_transaction
+                // 里同步标脏，但隔离集合必须与其它 Store 一样在丢弃日志前
+                // 留下，失败重试才不会再求值已删除行的 memo。
+                if !changes.removed.is_empty() {
+                    state
+                        .pending_quarantine_rows
+                        .extend(changes.removed.iter().copied());
+                }
+                if !changes.membership.is_empty() {
+                    state.pending_quarantine_stores.insert(store);
+                }
                 if store == todo_store {
                     // Todo 的别名尝试在 finish_transaction 中同步记录；
                     // 这里仍消费掉更新的行，失败重试才不会再应用一次。
@@ -8055,16 +8078,6 @@ impl Runtime {
                 // 等值尝试只在“本 turn、非 flush 产生的处理器写入”语义下
                 // 推进；真实值变化不受这条限制。
                 let handler_attempts = entry_turn == current_turn && !in_flush;
-                // 提交日志在本帧值阶段完成后丢弃；结构错误的重试仍要
-                // 隔离这些删除行与成员迁移 Store，否则 memo 会在卸载前重算。
-                if !changes.removed.is_empty() {
-                    state
-                        .pending_quarantine_rows
-                        .extend(changes.removed.iter().copied());
-                }
-                if !changes.membership.is_empty() {
-                    state.pending_quarantine_stores.insert(store);
-                }
                 for (row, field) in &changes.fields {
                     let key = crate::node::FieldKey::new(runtime, store, Some(*row), *field, None);
                     state.bump(DepKey::Field(key));
@@ -8105,6 +8118,9 @@ impl Runtime {
                     }
                     // 删除先把失效代数推到已挂载绑定：文本输入与普通绑定
                     // 本帧都要读到 `FieldMissing`；历史在值阶段之后丢弃。
+                    // 这一步在派发之后执行，删除行也不在 `Commit::updated`
+                    // 中，因此同一 turn 的删除（即使 `on:keydown` 在默认编辑
+                    // 之前删除了该行）会推进尝试代数并结算这次编辑。
                     for row in &changes.removed {
                         for field in fields.iter() {
                             let key = crate::node::FieldKey::new(
@@ -8159,6 +8175,27 @@ impl Runtime {
         // 结构已结算：隔离集合只服务未完成的结构重试，成功一帧即可释放。
         self.state.borrow_mut().clear_quarantine();
         Ok(())
+    }
+
+    /// 没有已提交界面时的延迟清理：丢弃已消费的提交日志、结算删除行的
+    /// 写入历史并释放隔离集合。
+    ///
+    /// 没有树就不会再运行 step 0 与值阶段，也没有绑定需要读到删除帧；
+    /// 挂载时绑定从模型当前值初始化，不依赖这份日志。窗口关闭后的应用
+    /// 命令、任务批次、窗口关闭本身与不开启新 turn 的公开刷新入口都经
+    /// 这里，等值提交与删除行历史不会留到 runtime 结束。
+    pub(crate) fn settle_windowless_cleanup(&mut self) {
+        let pending = Rc::clone(&self.state.borrow().pending);
+        {
+            let mut pending = pending.borrow_mut();
+            let mark = pending.mark();
+            pending.drain_consumed(mark);
+        }
+        {
+            let mut state = self.state.borrow_mut();
+            state.purge_queued_rows();
+            state.clear_quarantine();
+        }
     }
 
     /// flush step 0 + 1：按累计提交计算 quarantine，再结算可达的脏 memo。
@@ -12604,22 +12641,11 @@ impl Runtime {
     /// 没有挂载界面时的命令收尾：只报告 handler 的 fault 与写错误。
     fn finish_command_without_ui(&mut self) -> Result<(), MountError> {
         // 窗口全部关闭后没有绑定需要读取删除帧：延迟清理在 turn 收尾
-        // 立即结算，而不是留给永远不会运行的刷新值阶段。
+        // 立即结算，而不是留给永远不会运行的刷新值阶段。没有树也永远走
+        // 不到 step 0；已消费的提交（尤其是没有净变化的等值写入）必须
+        // 在这里丢弃，否则会留到 runtime 结束。
         if self.tree_keys().is_empty() {
-            // 没有树就永远走不到 step 0；已消费的提交（尤其是没有净变化
-            // 的等值写入）必须在这里丢弃，否则会留到 runtime 结束。挂载
-            // 时绑定从模型当前值初始化，不依赖这份日志。
-            let pending = Rc::clone(&self.state.borrow().pending);
-            {
-                let mut pending = pending.borrow_mut();
-                let mark = pending.mark();
-                pending.drain_consumed(mark);
-            }
-            {
-                let mut state = self.state.borrow_mut();
-                state.purge_queued_rows();
-                state.clear_quarantine();
-            }
+            self.settle_windowless_cleanup();
         }
         let fault = with_state(|state| state.fault.take());
         if let Some(fault) = fault {
@@ -12701,6 +12727,12 @@ impl Runtime {
     /// arena 存储与依赖图的容量报告；反复 churn 后应与高水位持平。
     pub fn storage_report(&self) -> StorageReport {
         self.state.borrow().storage_report()
+    }
+
+    /// 测试/差分：当前未消费的提交日志长度。
+    #[cfg(test)]
+    pub(crate) fn pending_change_count(&self) -> usize {
+        self.state.borrow().pending.borrow().len()
     }
 
     /// 当前焦点窗口的呈现 revision。
@@ -12885,6 +12917,9 @@ impl Runtime {
             let mut report = TurnReport::default();
             with_state(|state| state.set_appearance(appearance));
             if with_state(|state| state.trees.is_empty()) {
+                // 外观写入确实发生了，但没有界面进入刷新；与其它无树
+                // 入口一样在这里结算延迟清理与提交日志。
+                self.settle_windowless_cleanup();
                 return Ok(report);
             }
             let before = with_state(|state| state.next_tree_revision);
@@ -18504,11 +18539,13 @@ mod field_attempt_tests {
         }
     }
 
-    /// 同一 turn 内，flush 1 在 step 0 之后记录一条等值提交，随后 FIFO
-    /// 队列派发的 Backspace 才产生本地编辑。flush 2 的 step 0 不能把这条
-    /// 早于派发快照的等值尝试当成“本 turn 处理器写过”，否则退格被结算掉。
+    /// flush 内产生的等值提交不结算之后派发的编辑：FIFO 队列里的 Backspace
+    /// 由 `drain_queued_intents` 以新 turn 派发，因此这条提交在 flush 2 的
+    /// step 0 已经过期。`in_flush` 归属是同一规则的第二道保险：即使下一个
+    /// `begin_turn` 之前的 `Runtime::refresh()` 重试，也不能把它当成本 turn
+    /// 的处理器写入。`!in_flush` 这一半没有独立的公开路径，源码注释已说明。
     #[test]
-    fn an_in_flush_equal_write_does_not_settle_a_later_queued_edit() {
+    fn an_in_flush_equal_write_does_not_settle_a_later_turn_edit() {
         let store = attempt_store();
         let row = insert_note(&store, "alpha");
         let mut app = Runtime::new();
@@ -18540,7 +18577,7 @@ mod field_attempt_tests {
         assert_eq!(
             input_text(&app, "in-flush editor").as_deref(),
             Some("alph"),
-            "an equal write recorded in an earlier flush of the same turn must not settle the later edit"
+            "an equal write recorded during a flush must not settle the later edit"
         );
         assert_eq!(
             app.storage_report().field_write_entries,
@@ -18642,24 +18679,110 @@ mod field_attempt_tests {
         );
     }
 
+    /// 在 setup 内创建字段句柄，为 Store 安装提交观察者；返回的观察者
+    /// 在 runtime 存活期间记录等值写入。
+    fn observed_windowless_store(app: &mut Runtime) -> (RowStore<AttemptNote>, RowId) {
+        app.setup(|| {
+            let store = attempt_store();
+            let row = insert_note(&store, "alpha");
+            let _observer = store.field::<String>(row, TEXT);
+            (store, row)
+        })
+        .expect("application setup")
+    }
+
     /// 没有已提交界面时，命令收尾丢弃提交日志：只有等值写入的提交没有
-    /// 净变化，也不会进入刷新 step 0，否则会按命令次数常驻。
+    /// 净变化，也不会进入刷新 step 0，否则会按命令次数常驻。必须先安装
+    /// 观察者：没有观察者的等值写入根本不进入日志，断言会是空转。
     #[test]
     fn a_windowless_equal_command_discards_the_commit_log() {
         let mut app = Runtime::new();
-        let store = app.setup(attempt_store).expect("application setup");
-        let row = insert_note(&store, "alpha");
-        app.on_app_command("equal", move |_| {
-            store
-                .update(row, |note| note.text = note.text.clone())
-                .expect("equal write");
-        })
-        .expect("register the equal command");
-        app.dispatch_app_command("equal", CommandSource::Tray, None)
+        let (store, row) = observed_windowless_store(&mut app);
+        app.on_app_command("noop", move |_| {})
+            .expect("register the noop command");
+        store
+            .update(row, |note| note.text = note.text.clone())
+            .expect("equal write");
+        assert_eq!(
+            app.state.borrow().pending.borrow().len(),
+            1,
+            "the installed observer records the equal commit"
+        );
+
+        app.dispatch_app_command("noop", CommandSource::Tray, None)
             .expect("run the command without a tree");
         assert!(
             app.state.borrow().pending.borrow().is_empty(),
             "a windowless turn must discard the commit log"
+        );
+    }
+
+    /// 公开 `refresh()` 在无树时返回前置条件错误，但仍必须结算延迟清理并
+    /// 丢弃日志；这条入口不经过 `refresh_internal` 的 step 0。
+    #[test]
+    fn a_windowless_refresh_discards_the_commit_log() {
+        let mut app = Runtime::new();
+        let (store, row) = observed_windowless_store(&mut app);
+        store
+            .update(row, |note| note.text = note.text.clone())
+            .expect("equal write");
+        assert_eq!(app.state.borrow().pending.borrow().len(), 1);
+
+        let error = app
+            .refresh()
+            .expect_err("refresh requires a committed interface");
+        assert!(matches!(error, MountError::Component(_)));
+        assert!(
+            app.state.borrow().pending.borrow().is_empty(),
+            "the windowless refresh discards the commit log"
+        );
+    }
+
+    /// 无树的外观 turn 不进入刷新；它同样结算延迟清理并丢弃日志。
+    #[test]
+    fn a_windowless_appearance_turn_discards_the_commit_log() {
+        let mut app = Runtime::new();
+        let (store, row) = observed_windowless_store(&mut app);
+        store
+            .update(row, |note| note.text = note.text.clone())
+            .expect("equal write");
+        assert_eq!(app.state.borrow().pending.borrow().len(), 1);
+
+        app.set_appearance(Appearance::Dark)
+            .expect("appearance without a tree");
+        assert!(
+            app.state.borrow().pending.borrow().is_empty(),
+            "the windowless appearance turn discards the commit log"
+        );
+    }
+
+    /// 关闭最后一个窗口本身不是 flush；它也必须丢弃已消费的提交日志，
+    /// 否则行历史与等值提交会留到下一次挂载或 runtime 结束。
+    #[test]
+    fn closing_the_last_window_discards_the_commit_log() {
+        let store = attempt_store();
+        let row = insert_note(&store, "alpha");
+        let mut app = Runtime::new();
+        let window = app
+            .open_window("main", {
+                let store = store.clone();
+                move |_| {
+                    let store = store.clone();
+                    view! { <InFlushEqualEditor store={store} row={row} /> }
+                }
+            })
+            .expect("open the editor window");
+        // 组件里的字段句柄安装了观察者；turn 之外的等值写入进入日志。
+        store
+            .update(row, |note| note.text = note.text.clone())
+            .expect("equal write");
+        assert_eq!(app.pending_change_count(), 1);
+
+        app.close_window(window).expect("close the last window");
+        assert_eq!(
+            app.pending_change_count(),
+            0,
+            "closing the last window discards the commit log"
         );
     }
 
