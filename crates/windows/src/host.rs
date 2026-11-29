@@ -892,6 +892,9 @@ pub struct Host {
     diagnostics: Vec<String>,
     /// 关闭协议改变了焦点/启用状态，消息循环在下次同步后重定向前台。
     focus_after_sync: bool,
+    /// 输入路径同步结算了 close epoch（确认窗口的 Escape），派发结束后要重驱动
+    /// 被挂起的交付。结算不在请求队列里，`settle_requests` 看不到它。
+    redrive_after_input: bool,
     /// 重驱动正在执行；嵌套的请求结算不得再次进入。
     redriving_deliveries: bool,
     /// 测试或嵌入方注入的文件选择器；`None` 时使用原生对话框或 Unsupported。
@@ -1073,6 +1076,7 @@ impl Host {
             deferred_error: None,
             diagnostics: Vec::new(),
             focus_after_sync: false,
+            redrive_after_input: false,
             redriving_deliveries: false,
             file_dialog_presenter: None,
             file_dialog_active: false,
@@ -1582,6 +1586,13 @@ impl Host {
             self.deferred_error.get_or_insert(error);
         }
         if let Err(error) = self.settle_requests() {
+            self.deferred_error.get_or_insert(error);
+        }
+        // 确认窗口的 Escape 在 key 处理里同步结算了 Deny，不产生请求队列动作；
+        // 窗口已重新入表，这里补上输入路径的交付重驱动。
+        if std::mem::take(&mut self.redrive_after_input)
+            && let Err(error) = self.redrive_deferred_deliveries()
+        {
             self.deferred_error.get_or_insert(error);
         }
         if let Err(error) = self.repaint_changed_windows() {
@@ -4052,11 +4063,15 @@ impl Host {
             if let Err(error) = self.runtime.request_close(window.ctx) {
                 match error {
                     WindowError::Close(CloseError::HandlerPanicked(panic)) => {
+                        // panic 撤销了 epoch，被挂起的交付同样重新就绪。
                         self.note_diagnostic(format!("close handler panicked: {panic}"));
                     }
                     error => return Err(HostError::Close(error)),
                 }
             }
+            // 这里同步结算了 Deny，没有经过窗口请求队列；派发结束、窗口重新
+            // 入表后必须重驱动被挂起的窗口所有权交付。
+            self.redrive_after_input = true;
             self.focus_after_sync = true;
             window.paint_requested = true;
             return Ok(TurnReport::default());
@@ -17022,6 +17037,649 @@ mod tests {
         assert_eq!(delivered_text(&host), "delivered 7");
         assert_eq!(host.runtime.task_status(task), Some(TaskStatus::Delivered));
         assert!(!host.runtime.has_ready_delivery());
+    }
+
+    /// Confirm 主窗口 + 一个已完成、continuation 已登记的窗口所有权任务。
+    ///
+    /// 建立待决关闭并清空 worker 唤醒后，任务交付被 epoch 挂起；后续测试用
+    /// 不同的输入路径解除 epoch，验证交付只发生一次或按矩阵丢弃。
+    fn suspended_delivery_host() -> (Host, Signal<u32>, &'static AtomicUsize, Task<u32>) {
+        let (mut host, written, runs) = open_confirm_task_host();
+        let task = host
+            .runtime
+            .spawn_task(host.windows[MAIN].ctx.task_scope(), |_| 7u32)
+            .expect("spawn a window-owned task");
+        host.runtime
+            .task_done(task, move |value| {
+                runs.fetch_add(1, Ordering::SeqCst);
+                written.set(value);
+                Ok(())
+            })
+            .expect("register the continuation");
+        host.runtime.wait_for_tasks();
+        send_msg(
+            &mut host,
+            MSG {
+                message: WM_CLOSE,
+                ..Default::default()
+            },
+        );
+        assert!(
+            host.hwnd("confirm").is_some(),
+            "the close prompt is visible"
+        );
+        // 交付完成值投递的唤醒必须在这里消费，后续断言才能证明交付只来自
+        // 输入路径的重驱动。
+        host.pump().expect("drain the completion wake");
+        assert!(!host.wake.is_pending());
+        assert_eq!(host.runtime.task_status(task), Some(TaskStatus::Completed));
+        assert!(
+            !host.runtime.has_ready_delivery(),
+            "the pending epoch suspends the delivery"
+        );
+        (host, written, runs, task)
+    }
+
+    #[test]
+    fn hiding_the_pending_parent_redrives_the_suspended_delivery() {
+        let (mut host, written, runs, task) = suspended_delivery_host();
+        host.hide(MAIN).expect("hide the pending parent");
+        assert_eq!(
+            runs.load(Ordering::SeqCst),
+            1,
+            "hide settles the epoch as Deny and redrives the delivery"
+        );
+        assert_eq!(written.get(), 7, "the model write lands");
+        assert_eq!(host.runtime.task_status(task), Some(TaskStatus::Delivered));
+        assert!(!host.runtime.has_ready_delivery());
+        assert!(
+            !host.wake.is_pending(),
+            "the hide redrive neither posts nor consumes a worker wake"
+        );
+        assert!(
+            host.hwnd("confirm").is_none(),
+            "the denial closes the confirmation window"
+        );
+        let info = host
+            .runtime
+            .windows()
+            .into_iter()
+            .find(|info| info.spec.key() == MAIN)
+            .expect("the hidden window keeps its activation");
+        assert!(!info.visible, "the parent itself is hidden afterwards");
+
+        // 没有迟到的消息能再次运行 continuation。
+        host.pump().expect("pump after hide");
+        assert_eq!(runs.load(Ordering::SeqCst), 1);
+        assert_eq!(host.runtime.task_status(task), Some(TaskStatus::Delivered));
+    }
+
+    #[test]
+    fn closing_the_pending_parent_discards_the_suspended_delivery() {
+        let (mut host, written, runs, task) = suspended_delivery_host();
+        host.close(MAIN).expect("close the pending group");
+        assert_eq!(
+            runs.load(Ordering::SeqCst),
+            0,
+            "a direct close releases the window before the delivery runs"
+        );
+        assert_eq!(written.get(), 0);
+        assert_eq!(
+            host.runtime.task_status(task),
+            Some(TaskStatus::Stale),
+            "the cancelled window's suspended delivery is discarded"
+        );
+        assert!(!host.runtime.has_ready_delivery());
+        assert!(
+            !host.wake.is_pending(),
+            "discarding does not wake the worker"
+        );
+        assert!(host.hwnd(MAIN).is_none(), "the parent HWND is gone");
+        assert!(host.hwnd("confirm").is_none());
+    }
+
+    #[test]
+    fn the_confirmation_x_redrives_the_suspended_delivery() {
+        let (mut host, written, runs, task) = suspended_delivery_host();
+        send_msg_in(
+            &mut host,
+            "confirm",
+            MSG {
+                message: WM_CLOSE,
+                ..Default::default()
+            },
+        );
+        assert!(host.hwnd("confirm").is_none(), "the X closes the prompt");
+        assert!(host.windows[MAIN].enabled, "the parent is re-enabled");
+        assert_eq!(
+            runs.load(Ordering::SeqCst),
+            1,
+            "the confirmation X resolves the epoch and redrives"
+        );
+        assert_eq!(delivered_text(&host), "delivered 7");
+        assert_eq!(written.get(), 7);
+        assert_eq!(host.runtime.task_status(task), Some(TaskStatus::Delivered));
+        assert!(!host.runtime.has_ready_delivery());
+        assert!(!host.wake.is_pending());
+    }
+
+    #[test]
+    fn the_confirmation_system_close_redrives_the_suspended_delivery() {
+        let (mut host, written, runs, task) = suspended_delivery_host();
+        send_msg_in(
+            &mut host,
+            "confirm",
+            MSG {
+                message: WM_SYSCOMMAND,
+                wParam: WPARAM(SC_CLOSE as usize),
+                ..Default::default()
+            },
+        );
+        assert!(host.hwnd("confirm").is_none(), "SC_CLOSE closes the prompt");
+        assert!(host.windows[MAIN].enabled, "the parent is re-enabled");
+        assert_eq!(
+            runs.load(Ordering::SeqCst),
+            1,
+            "SC_CLOSE resolves the epoch and redrives"
+        );
+        assert_eq!(delivered_text(&host), "delivered 7");
+        assert_eq!(written.get(), 7);
+        assert_eq!(host.runtime.task_status(task), Some(TaskStatus::Delivered));
+        assert!(!host.runtime.has_ready_delivery());
+        assert!(!host.wake.is_pending());
+    }
+
+    #[test]
+    fn the_confirmation_escape_redrives_the_suspended_delivery() {
+        let (mut host, written, runs, task) = suspended_delivery_host();
+        send_msg_in(
+            &mut host,
+            "confirm",
+            MSG {
+                message: WM_KEYDOWN,
+                wParam: WPARAM(VK_ESCAPE.0 as usize),
+                ..Default::default()
+            },
+        );
+        assert!(
+            host.hwnd("confirm").is_none(),
+            "Escape denies and closes the prompt"
+        );
+        assert!(host.windows[MAIN].enabled, "the parent is re-enabled");
+        assert_eq!(
+            runs.load(Ordering::SeqCst),
+            1,
+            "the synchronously settled Deny redrives the suspended delivery"
+        );
+        assert_eq!(delivered_text(&host), "delivered 7");
+        assert_eq!(written.get(), 7);
+        assert_eq!(host.runtime.task_status(task), Some(TaskStatus::Delivered));
+        assert!(!host.runtime.has_ready_delivery());
+        assert!(
+            !host.wake.is_pending(),
+            "the Escape redrive does not consume a worker wake"
+        );
+
+        host.pump().expect("pump after escape");
+        assert_eq!(runs.load(Ordering::SeqCst), 1);
+    }
+
+    /// Confirm 主窗口加一个把文件对话框结果当作 Deny 的确认窗口。
+    ///
+    /// 确认窗口的 `Pick` 请求宿主文件对话框；结果 continuation 回复 Deny，
+    /// 因此 `finish_file_dialog -> drive_and_settle` 必须在同一次收尾里交付
+    /// 被 epoch 挂起的父窗口任务。
+    fn open_file_dialog_deny_host() -> (
+        Host,
+        Signal<u32>,
+        &'static AtomicUsize,
+        Rc<RefCell<Vec<FileDialogOutcome>>>,
+    ) {
+        const CONFIRM: &str = "confirm";
+        let runs = leak(AtomicUsize::new(0));
+        let outcomes: Rc<RefCell<Vec<FileDialogOutcome>>> = Rc::new(RefCell::new(Vec::new()));
+        let slot: Rc<Cell<Option<CloseRequest>>> = Rc::new(Cell::new(None));
+        let factory_slot = Rc::clone(&slot);
+        let factory_outcomes = Rc::clone(&outcomes);
+        let mut runtime = Runtime::new();
+        let written = runtime.setup(|| signal(0u32)).expect("application setup");
+        runtime
+            .declare_windows(move |catalog| {
+                catalog.window(
+                    WindowSpec::new(MAIN)
+                        .primary()
+                        .close_policy(ClosePolicy::Confirm),
+                    move |window| {
+                        window
+                            .on_close(move |_| {
+                                window.request_show(CONFIRM).expect("show the confirmation");
+                                CloseOutcome::Pending
+                            })
+                            .expect("register the close handler");
+                        let shown = memo(move || format!("delivered {}", written.get()));
+                        view! {
+                            <view>
+                                <text aria:label="delivered">{shown}</text>
+                            </view>
+                        }
+                    },
+                )?;
+                catalog.window(
+                    WindowSpec::new(CONFIRM).confirmation_for(MAIN),
+                    move |window| {
+                        let request = window
+                            .close_request()
+                            .expect("read the close request")
+                            .expect("a pending epoch");
+                        factory_slot.set(Some(request));
+                        let button_slot = Rc::clone(&factory_slot);
+                        let button_outcomes = Rc::clone(&factory_outcomes);
+                        view! {
+                            <view>
+                                <button
+                                    aria:label="Pick"
+                                    on:click=move || {
+                                        let request = button_slot
+                                            .take()
+                                            .expect("the pending close request");
+                                        let outcomes = Rc::clone(&button_outcomes);
+                                        let task = window
+                                            .request_file_dialog(
+                                                FileDialogOptions::open_files(),
+                                                window.task_scope(),
+                                            )
+                                            .expect("queue the file dialog");
+                                        task.on_done(move |outcome| {
+                                            outcomes.borrow_mut().push(outcome);
+                                            // 对话框结果的 continuation 在
+                                            // Delivery turn 里回复 Deny。
+                                            request.deny().expect("deny the close");
+                                            Ok(())
+                                        })
+                                        .expect("register the dialog continuation");
+                                    }
+                                >"Pick"</button>
+                            </view>
+                        }
+                    },
+                )?;
+                Ok(())
+            })
+            .expect("declare the file dialog catalog");
+        let mut host = Host::open(runtime, HostConfig::hidden()).expect("open the host");
+        host.render().expect("render the primary window");
+        (host, written, runs, outcomes)
+    }
+
+    #[test]
+    fn a_file_dialog_completion_redrives_a_suspended_delivery() {
+        let (mut host, written, runs, outcomes) = open_file_dialog_deny_host();
+        let task = host
+            .runtime
+            .spawn_task(host.windows[MAIN].ctx.task_scope(), |_| 7u32)
+            .expect("spawn a window-owned task");
+        host.runtime
+            .task_done(task, move |value| {
+                runs.fetch_add(1, Ordering::SeqCst);
+                written.set(value);
+                Ok(())
+            })
+            .expect("register the continuation");
+        host.runtime.wait_for_tasks();
+        send_msg(
+            &mut host,
+            MSG {
+                message: WM_CLOSE,
+                ..Default::default()
+            },
+        );
+        assert!(
+            host.hwnd("confirm").is_some(),
+            "the close prompt is visible"
+        );
+        host.pump().expect("drain the completion wake");
+        assert!(!host.wake.is_pending());
+        assert!(!host.runtime.has_ready_delivery());
+
+        host.set_file_dialog_presenter(|_: HWND, _: &FileDialogOptions| {
+            FileDialogOutcome::Picked(vec![std::path::PathBuf::from("picked.txt")])
+        })
+        .expect("install the presenter");
+        click_label_in(&mut host, "confirm", "Pick");
+        assert!(
+            outcomes.borrow().is_empty(),
+            "the presenter runs in the loop, not in the click"
+        );
+        assert_eq!(runs.load(Ordering::SeqCst), 0, "the epoch still suspends");
+        assert!(!host.runtime.has_ready_delivery());
+
+        // 文件对话框收尾：结果 continuation 先回复 Deny，再在同一回合交付
+        // 被挂起的父窗口任务。
+        host.pump().expect("present the dialog and settle");
+        assert_eq!(
+            outcomes.borrow().len(),
+            1,
+            "the picker result is delivered exactly once"
+        );
+        assert_eq!(
+            runs.load(Ordering::SeqCst),
+            1,
+            "the file-dialog redrive resumes the suspended delivery"
+        );
+        assert_eq!(delivered_text(&host), "delivered 7");
+        assert_eq!(written.get(), 7);
+        assert_eq!(host.runtime.task_status(task), Some(TaskStatus::Delivered));
+        assert!(
+            host.hwnd("confirm").is_none(),
+            "the denial closes the prompt"
+        );
+        assert!(host.windows[MAIN].enabled);
+        assert!(!host.runtime.has_ready_delivery());
+        assert!(!host.wake.is_pending());
+
+        host.pump().expect("pump after the dialog");
+        assert_eq!(runs.load(Ordering::SeqCst), 1);
+        assert_eq!(outcomes.borrow().len(), 1);
+    }
+
+    #[test]
+    fn a_pending_worker_wake_survives_deny_and_redrive_dispatch() {
+        let (mut host, written, runs) = open_confirm_task_host();
+        let suspended = host
+            .runtime
+            .spawn_task(host.windows[MAIN].ctx.task_scope(), |_| 7u32)
+            .expect("spawn the suspended task");
+        host.runtime
+            .task_done(suspended, move |value| {
+                runs.fetch_add(1, Ordering::SeqCst);
+                written.set(value);
+                Ok(())
+            })
+            .expect("register the suspended continuation");
+        // 应用所有权结果：完成后还没有 continuation，属于尚未交付的未来结果。
+        let future = host
+            .runtime
+            .spawn_task(host.runtime.task_scope(), |_| 9u32)
+            .expect("spawn the future result");
+        host.runtime.wait_for_tasks();
+        assert!(
+            host.wake.is_pending(),
+            "both completions coalesce into one pending wake"
+        );
+        assert_eq!(
+            host.runtime.task_status(future),
+            Some(TaskStatus::Completed),
+            "the future result waits in the queue without a continuation"
+        );
+
+        send_msg(
+            &mut host,
+            MSG {
+                message: WM_CLOSE,
+                ..Default::default()
+            },
+        );
+        assert!(host.hwnd("confirm").is_some());
+
+        // Deny 的输入路径重驱动被挂起的交付；它不能消费未来的 worker 唤醒。
+        click_label_in(&mut host, "confirm", "Deny");
+        assert_eq!(runs.load(Ordering::SeqCst), 1);
+        assert_eq!(written.get(), 7);
+        assert_eq!(
+            host.runtime.task_status(suspended),
+            Some(TaskStatus::Delivered)
+        );
+        assert_eq!(
+            host.runtime.task_status(future),
+            Some(TaskStatus::Completed),
+            "the future result is not delivered by the re-drive"
+        );
+        assert!(
+            host.wake.is_pending(),
+            "the input-path re-drive must not observe the coalesced wake"
+        );
+
+        // REDRIVE 消息同样只重驱动，不能清除合并唤醒。
+        send_msg(
+            &mut host,
+            MSG {
+                message: host_message::REDRIVE,
+                ..Default::default()
+            },
+        );
+        assert_eq!(
+            host.runtime.task_status(future),
+            Some(TaskStatus::Completed)
+        );
+        assert!(
+            host.wake.is_pending(),
+            "the redrive dispatch must not observe the coalesced wake"
+        );
+
+        // 迟到的 continuation 让未来结果就绪；真正的 WAKE 才交付它。
+        let future_runs = leak(AtomicUsize::new(0));
+        host.runtime
+            .task_done(future, move |value| {
+                assert_eq!(value, 9);
+                future_runs.fetch_add(1, Ordering::SeqCst);
+                Ok(())
+            })
+            .expect("register the late continuation");
+        assert!(host.runtime.has_ready_delivery());
+        send_msg(
+            &mut host,
+            MSG {
+                message: host_message::WAKE,
+                ..Default::default()
+            },
+        );
+        assert_eq!(future_runs.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            host.runtime.task_status(future),
+            Some(TaskStatus::Delivered)
+        );
+        assert!(!host.wake.is_pending(), "the real wake is observed");
+        assert!(!host.runtime.has_ready_delivery());
+        // 被挂起的交付没有因为真正的唤醒再运行一次。
+        assert_eq!(runs.load(Ordering::SeqCst), 1);
+    }
+
+    /// 一轮超过 `MAX_DELIVERY_ROUNDS` 的交付链：每次交付回复 Deny 解除下一个
+    /// epoch，恰好耗尽一个宿主回合的轮数上限。
+    ///
+    /// 只有主窗口同步给宿主；链上的窗口与确认窗口保持在运行时层，避免为上限
+    /// 测试创建大量原生 surface。
+    #[test]
+    fn the_delivery_round_cap_posts_a_redrive_that_delivers_the_rest() {
+        const COUNT: usize = 8;
+        let parents: Vec<&'static str> = (0..COUNT)
+            .map(|index| &*Box::leak(format!("chain-{index}").into_boxed_str()))
+            .collect();
+        let confirms: Vec<&'static str> = (0..COUNT)
+            .map(|index| &*Box::leak(format!("confirm-chain-{index}").into_boxed_str()))
+            .collect();
+        let catalog_parents = parents.clone();
+        let catalog_confirms = confirms.clone();
+        let mut runtime = Runtime::new();
+        runtime
+            .declare_windows(move |catalog| {
+                catalog.window(WindowSpec::new(MAIN).primary(), |_| {
+                    view! { <view><text>"host"</text></view> }
+                })?;
+                for (&parent, &confirm) in catalog_parents.iter().zip(catalog_confirms.iter()) {
+                    catalog.window(
+                        WindowSpec::new(parent).close_policy(ClosePolicy::Confirm),
+                        move |window| {
+                            window
+                                .on_close(move |_| {
+                                    window.request_show(confirm).expect("show the confirmation");
+                                    CloseOutcome::Pending
+                                })
+                                .expect("register the close handler");
+                            view! { <view><text>"chain"</text></view> }
+                        },
+                    )?;
+                    catalog.window(WindowSpec::new(confirm).confirmation_for(parent), |_| {
+                        view! { <view><text>"confirm"</text></view> }
+                    })?;
+                }
+                Ok(())
+            })
+            .expect("declare the chain catalog");
+        let mut host = Host::open(runtime, HostConfig::hidden()).expect("open the host");
+        host.render().expect("render the primary window");
+
+        // 每个父窗口一个待决 epoch，确认窗口记录父窗口的关闭请求。
+        let mut parent_ctxs = Vec::with_capacity(COUNT);
+        for &key in &parents {
+            parent_ctxs.push(host.runtime.show(key).expect("show the chain parent"));
+        }
+        let mut requests = Vec::with_capacity(COUNT);
+        for (index, &ctx) in parent_ctxs.iter().enumerate() {
+            host.runtime
+                .request_close(ctx)
+                .expect("begin the chain epoch");
+            let confirm_ctx = host
+                .runtime
+                .windows()
+                .into_iter()
+                .find(|info| info.spec.key() == confirms[index])
+                .expect("the confirmation window is live")
+                .window;
+            requests.push(
+                host.runtime
+                    .confirmation_request(confirm_ctx)
+                    .expect("read the pending request")
+                    .expect("a pending epoch"),
+            );
+        }
+
+        // 每个父窗口一个已完成的窗口所有权任务；continuation k 回复 Deny
+        // 解除 epoch k+1。应用所有权触发器从 epoch 0 开始整条链。
+        let runs: Rc<RefCell<Vec<u32>>> = Rc::new(RefCell::new(Vec::new()));
+        let mut tasks = Vec::with_capacity(COUNT);
+        for (index, &ctx) in parent_ctxs.iter().enumerate() {
+            let task = host
+                .runtime
+                .spawn_task(ctx.task_scope(), move |_| index as u32)
+                .expect("spawn a chain task");
+            let recorded = Rc::clone(&runs);
+            if index + 1 < COUNT {
+                let next = requests[index + 1];
+                host.runtime
+                    .task_done(task, move |value| {
+                        recorded.borrow_mut().push(value);
+                        next.deny().expect("release the next epoch");
+                        Ok(())
+                    })
+                    .expect("register the chain continuation");
+            } else {
+                host.runtime
+                    .task_done(task, move |value| {
+                        recorded.borrow_mut().push(value);
+                        Ok(())
+                    })
+                    .expect("register the last continuation");
+            }
+            tasks.push(task);
+        }
+        let trigger_runs = Rc::new(Cell::new(0usize));
+        let trigger = host
+            .runtime
+            .spawn_task(host.runtime.task_scope(), |_| ())
+            .expect("spawn the trigger");
+        {
+            let counter = Rc::clone(&trigger_runs);
+            let first = requests[0];
+            host.runtime
+                .task_done(trigger, move |_| {
+                    counter.set(counter.get() + 1);
+                    first.deny().expect("release the first epoch");
+                    Ok(())
+                })
+                .expect("register the trigger continuation");
+        }
+        host.runtime.wait_for_tasks();
+        assert!(host.wake.is_pending(), "the completions wake the host");
+        assert!(
+            runs.borrow().is_empty(),
+            "the epochs suspend every chain task"
+        );
+        for &ctx in &parent_ctxs {
+            assert!(!host.runtime.window_accepts_input(ctx));
+        }
+
+        host.deliver_tasks().expect("deliver the capped rounds");
+        assert_eq!(trigger_runs.get(), 1, "the trigger runs exactly once");
+        assert_eq!(
+            *runs.borrow(),
+            (0..(COUNT - 1) as u32).collect::<Vec<_>>(),
+            "the cap stops the chain after eight rounds"
+        );
+        assert!(
+            host.runtime.has_ready_delivery(),
+            "the rest of the chain stays queued"
+        );
+        assert_eq!(
+            host.runtime.task_status(tasks[COUNT - 1]),
+            Some(TaskStatus::Completed),
+            "the last chain step has not run yet"
+        );
+
+        // 上限投递了私有 REDRIVE；消息本身携带剩余交付。
+        let hwnd = host.hwnd(MAIN).expect("the primary HWND");
+        let mut message = MSG::default();
+        let found = unsafe {
+            PeekMessageW(
+                &mut message,
+                Some(hwnd),
+                host_message::REDRIVE,
+                host_message::REDRIVE,
+                PM_REMOVE,
+            )
+        };
+        assert!(found.as_bool(), "the cap posts a private redrive message");
+        assert_eq!(message.message, host_message::REDRIVE);
+        {
+            let _pointer = HostPointer::install(&mut host as *mut Host);
+            // 安全：消息来自本线程队列，窗口由宿主持有；派发期间不访问 host。
+            unsafe { DispatchMessageW(&message) };
+        }
+
+        assert_eq!(
+            *runs.borrow(),
+            (0..COUNT as u32).collect::<Vec<_>>(),
+            "the redrive message delivers the rest in order"
+        );
+        assert_eq!(trigger_runs.get(), 1, "the trigger is not re-run");
+        for (index, &ctx) in parent_ctxs.iter().enumerate() {
+            assert_eq!(
+                host.runtime.task_status(tasks[index]),
+                Some(TaskStatus::Delivered)
+            );
+            assert!(
+                host.runtime.window_accepts_input(ctx),
+                "every epoch resolved"
+            );
+        }
+        assert!(
+            !host.runtime.has_ready_delivery(),
+            "no ready step is stranded or idle"
+        );
+        let mut message = MSG::default();
+        assert!(
+            !unsafe {
+                PeekMessageW(
+                    &mut message,
+                    Some(hwnd),
+                    host_message::REDRIVE,
+                    host_message::REDRIVE,
+                    PM_REMOVE,
+                )
+            }
+            .as_bool(),
+            "an empty queue posts no second redrive"
+        );
     }
 
     #[test]

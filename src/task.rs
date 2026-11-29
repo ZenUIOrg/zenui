@@ -958,6 +958,33 @@ impl Runtime {
 mod tests {
     use super::*;
 
+    /// `deferred` 是批次末快照：合并后续批次时保留最后一个值，而不是累加。
+    ///
+    /// 两个 epoch 的窗口在同一批次各挂起两个 step 时报告 4；解除其中一个后
+    /// 的批次只报告剩下的 2，汇总不能变成 6。
+    #[test]
+    fn a_merged_delivery_report_keeps_the_last_deferred_snapshot() {
+        let mut merged = DeliveryReport {
+            delivered: 1,
+            discarded: 2,
+            deferred: 4,
+            errors: Vec::new(),
+        };
+        let later = DeliveryReport {
+            delivered: 3,
+            discarded: 4,
+            deferred: 2,
+            errors: Vec::new(),
+        };
+        merged.absorb(later);
+        assert_eq!(merged.delivered, 4, "deliveries still accumulate");
+        assert_eq!(merged.discarded, 6, "discards still accumulate");
+        assert_eq!(
+            merged.deferred, 2,
+            "the deferred snapshot is replaced by the last batch"
+        );
+    }
+
     #[test]
     fn a_host_task_accepts_exactly_one_completion() {
         let app = Runtime::new();
