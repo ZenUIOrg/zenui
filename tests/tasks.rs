@@ -1,5 +1,8 @@
 #![allow(unused_braces)]
 
+use std::cell::RefCell;
+use std::rc::Rc;
+
 use zenui::prelude::*;
 
 fn report(result: Result<(), TaskError>, error: Signal<String>) {
@@ -677,4 +680,672 @@ fn a_panicking_continuation_flushes_prior_writes_and_stops_the_batch() {
     );
     assert!(report.is_ok());
     assert_eq!(app.texts(), vec!["v=2"]);
+}
+
+/// 关闭确认目录：父窗口为 Confirm，确认窗口用同一 epoch 回复 Allow/Deny；
+/// 另一个普通窗口用于验证 epoch 不会阻塞无关窗口的交付。
+struct CloseTaskHarness {
+    app: Runtime,
+    main: WindowCtx,
+    side: WindowCtx,
+    runs: Rc<RefCell<Vec<u32>>>,
+    written: Signal<u32>,
+}
+
+fn open_close_tasks() -> CloseTaskHarness {
+    let mut app = Runtime::new();
+    let written = app.setup(|| signal(0u32)).expect("application setup");
+    app.declare_windows(move |catalog| {
+        catalog.window(
+            WindowSpec::new("main")
+                .primary()
+                .close_policy(ClosePolicy::Confirm),
+            move |window| {
+                window
+                    .on_close(move |_| {
+                        window
+                            .request_show("confirm")
+                            .expect("show the confirmation window");
+                        CloseOutcome::Pending
+                    })
+                    .expect("register the close handler");
+                let shown = memo(move || format!("delivered {}", written.get()));
+                view! {
+                    <view>
+                        <text aria:label="delivered">{shown}</text>
+                    </view>
+                }
+            },
+        )?;
+        catalog.window(
+            WindowSpec::new("confirm").confirmation_for("main"),
+            |window| {
+                let request = window
+                    .close_request()
+                    .expect("read the pending close request")
+                    .expect("the confirmation opens during a pending close");
+                view! {
+                    <view>
+                        <button
+                            aria:label="Allow"
+                            on:click={move || request.allow().expect("allow the close")}
+                        >"Allow"</button>
+                        <button
+                            aria:label="Deny"
+                            on:click={move || request.deny().expect("deny the close")}
+                        >"Deny"</button>
+                    </view>
+                }
+            },
+        )?;
+        catalog.window(WindowSpec::new("side"), |_| {
+            view! { <view><text aria:label="side">"side"</text></view> }
+        })?;
+        Ok(())
+    })
+    .expect("declare the close-task catalog");
+    let main = app.show("main").expect("show main");
+    let side = app.show("side").expect("show the side window");
+    CloseTaskHarness {
+        app,
+        main,
+        side,
+        runs: Rc::new(RefCell::new(Vec::new())),
+        written,
+    }
+}
+
+impl CloseTaskHarness {
+    fn spawn_in(&mut self, window: WindowCtx, value: u32) -> Task<u32> {
+        let task = self
+            .app
+            .spawn_task(window.task_scope(), move |_| value)
+            .expect("spawn a window-owned task");
+        let runs = Rc::clone(&self.runs);
+        let written = self.written;
+        self.app
+            .task_done(task, move |value| {
+                runs.borrow_mut().push(value);
+                written.set(value);
+                Ok(())
+            })
+            .expect("register the continuation");
+        task
+    }
+
+    fn spawn_recording(&mut self, value: u32) -> Task<u32> {
+        let main = self.main;
+        self.spawn_in(main, value)
+    }
+
+    /// continuation 先写入模型再返回错误；批次必须停在它之后。
+    fn spawn_failing(&mut self, value: u32) -> Task<u32> {
+        let task = self
+            .app
+            .spawn_task(self.main.task_scope(), move |_| value)
+            .expect("spawn a window-owned task");
+        let runs = Rc::clone(&self.runs);
+        let written = self.written;
+        self.app
+            .task_done(task, move |value| {
+                runs.borrow_mut().push(value);
+                written.set(value);
+                Err(MountError::Component("continuation failed"))
+            })
+            .expect("register the failing continuation");
+        task
+    }
+
+    fn delivered(&self) -> String {
+        self.app
+            .presentation_of(self.main)
+            .expect("main snapshot")
+            .find_label("delivered")
+            .expect("delivered text")
+            .text()
+    }
+
+    fn deny(&mut self) {
+        self.app.click_label("Deny").expect("deny the close");
+        self.app.apply_window_requests().expect("settle the deny");
+    }
+
+    fn allow(&mut self) {
+        self.app.click_label("Allow").expect("allow the close");
+        self.app.apply_window_requests().expect("settle the allow");
+    }
+}
+
+#[test]
+fn a_pending_close_delays_window_delivery_until_deny_resumes_it_in_order() {
+    let mut harness = open_close_tasks();
+    let first = harness.spawn_recording(1);
+    let second = harness.spawn_recording(2);
+    harness.app.wait_for_tasks();
+    assert_eq!(harness.app.task_status(first), Some(TaskStatus::Completed));
+
+    harness
+        .app
+        .request_close(harness.main)
+        .expect("begin the close epoch");
+    assert!(!harness.app.window_accepts_input(harness.main));
+    let report = harness.app.drive_tasks().expect("pending batch");
+    assert_eq!(report.delivered, 0, "the epoch delays window delivery");
+    assert_eq!(report.discarded, 0);
+    assert!(
+        harness.runs.borrow().is_empty(),
+        "no continuation runs while the confirmation is pending"
+    );
+    assert_eq!(
+        harness.delivered(),
+        "delivered 0",
+        "no delayed window write lands while the confirmation is pending"
+    );
+    assert_eq!(harness.app.task_status(first), Some(TaskStatus::Completed));
+    assert_eq!(harness.app.task_status(second), Some(TaskStatus::Completed));
+
+    harness.deny();
+    assert!(harness.app.window_alive(harness.main));
+    let report = harness.app.drive_tasks().expect("resumed batch");
+    assert_eq!(report.delivered, 2);
+    assert_eq!(
+        *harness.runs.borrow(),
+        vec![1, 2],
+        "the delayed deliveries resume in their original order"
+    );
+    assert_eq!(harness.delivered(), "delivered 2");
+    assert_eq!(harness.app.task_status(first), Some(TaskStatus::Delivered));
+    assert_eq!(harness.app.task_status(second), Some(TaskStatus::Delivered));
+}
+
+#[test]
+fn a_window_close_epoch_does_not_block_app_owned_delivery() {
+    let mut harness = open_close_tasks();
+    let window_task = harness.spawn_recording(1);
+    let app_runs: Rc<RefCell<Vec<u32>>> = Rc::new(RefCell::new(Vec::new()));
+    let app_task = harness
+        .app
+        .spawn_task(harness.app.task_scope(), |_| 9u32)
+        .expect("spawn an app-owned task");
+    let runs = Rc::clone(&app_runs);
+    harness
+        .app
+        .task_done(app_task, move |value| {
+            runs.borrow_mut().push(value);
+            Ok(())
+        })
+        .expect("register the app continuation");
+    harness.app.wait_for_tasks();
+
+    harness
+        .app
+        .request_close(harness.main)
+        .expect("begin the close epoch");
+    let report = harness.app.drive_tasks().expect("pending batch");
+    assert_eq!(
+        report.delivered, 1,
+        "an app-owned continuation is not blocked by the window epoch"
+    );
+    assert_eq!(*app_runs.borrow(), vec![9]);
+    assert!(
+        harness.runs.borrow().is_empty(),
+        "the window-owned continuation stays delayed"
+    );
+    assert_eq!(harness.delivered(), "delivered 0");
+    assert_eq!(
+        harness.app.task_status(window_task),
+        Some(TaskStatus::Completed)
+    );
+
+    harness.deny();
+    let report = harness.app.drive_tasks().expect("resumed window batch");
+    assert_eq!(report.delivered, 1);
+    assert_eq!(*harness.runs.borrow(), vec![1]);
+    assert_eq!(harness.delivered(), "delivered 1");
+    assert_eq!(
+        harness.app.task_status(window_task),
+        Some(TaskStatus::Delivered)
+    );
+}
+
+#[test]
+fn allow_discards_the_delayed_window_delivery() {
+    let mut harness = open_close_tasks();
+    let task = harness.spawn_recording(1);
+    harness.app.wait_for_tasks();
+    harness
+        .app
+        .request_close(harness.main)
+        .expect("begin the close epoch");
+    assert_eq!(
+        harness.app.drive_tasks().expect("pending batch").delivered,
+        0
+    );
+    assert_eq!(harness.delivered(), "delivered 0");
+
+    harness.allow();
+    assert!(!harness.app.window_alive(harness.main));
+    let report = harness.app.drive_tasks().expect("closed batch");
+    assert_eq!(report.delivered, 0);
+    assert_eq!(
+        report.discarded, 1,
+        "the closed window's delayed delivery is discarded"
+    );
+    assert!(harness.runs.borrow().is_empty());
+    assert_eq!(harness.app.task_status(task), Some(TaskStatus::Stale));
+}
+
+#[test]
+fn closing_the_parent_during_the_epoch_discards_the_delayed_delivery() {
+    let mut harness = open_close_tasks();
+    let task = harness.spawn_recording(1);
+    harness.app.wait_for_tasks();
+    harness
+        .app
+        .request_close(harness.main)
+        .expect("begin the close epoch");
+    assert_eq!(
+        harness.app.drive_tasks().expect("pending batch").delivered,
+        0
+    );
+    assert_eq!(harness.delivered(), "delivered 0");
+
+    harness
+        .app
+        .close_window(harness.main)
+        .expect("close the pending group");
+    assert!(!harness.app.window_alive(harness.main));
+    let report = harness.app.drive_tasks().expect("closed batch");
+    assert_eq!(report.delivered, 0);
+    assert_eq!(report.discarded, 1);
+    assert!(harness.runs.borrow().is_empty());
+    assert_eq!(harness.app.task_status(task), Some(TaskStatus::Stale));
+}
+
+#[test]
+fn another_window_delivers_while_a_close_epoch_is_pending() {
+    let mut harness = open_close_tasks();
+    let main_task = harness.spawn_recording(1);
+    let side = harness.side;
+    let side_task = harness.spawn_in(side, 2);
+    harness.app.wait_for_tasks();
+    harness
+        .app
+        .request_close(harness.main)
+        .expect("begin the close epoch");
+
+    let report = harness.app.drive_tasks().expect("pending batch");
+    assert_eq!(
+        report.delivered, 1,
+        "an unrelated window is not blocked by the main epoch"
+    );
+    assert_eq!(report.deferred, 1, "only the pending window is delayed");
+    assert_eq!(*harness.runs.borrow(), vec![2]);
+    assert_eq!(harness.delivered(), "delivered 2");
+    assert_eq!(
+        harness.app.task_status(main_task),
+        Some(TaskStatus::Completed)
+    );
+    assert_eq!(
+        harness.app.task_status(side_task),
+        Some(TaskStatus::Delivered)
+    );
+
+    harness.deny();
+    let report = harness.app.drive_tasks().expect("resumed batch");
+    assert_eq!(report.delivered, 1);
+    assert_eq!(report.deferred, 0);
+    assert_eq!(*harness.runs.borrow(), vec![2, 1]);
+    assert_eq!(harness.delivered(), "delivered 1");
+    assert_eq!(
+        harness.app.task_status(main_task),
+        Some(TaskStatus::Delivered)
+    );
+}
+
+#[test]
+fn a_failing_continuation_stops_the_resumed_batch() {
+    let mut harness = open_close_tasks();
+    let first = harness.spawn_recording(1);
+    let second = harness.spawn_failing(2);
+    let third = harness.spawn_recording(3);
+    harness.app.wait_for_tasks();
+    harness
+        .app
+        .request_close(harness.main)
+        .expect("begin the close epoch");
+    let report = harness.app.drive_tasks().expect("pending batch");
+    assert_eq!(report.delivered, 0);
+    assert_eq!(report.deferred, 3, "all three delayed steps are recorded");
+    assert_eq!(harness.delivered(), "delivered 0");
+
+    harness.deny();
+    let report = harness.app.drive_tasks().expect("resumed batch");
+    assert_eq!(
+        report.delivered, 2,
+        "the delayed steps run until the failing continuation"
+    );
+    assert_eq!(
+        report.deferred, 0,
+        "the stopped step is not suspended by an epoch"
+    );
+    assert!(matches!(
+        report.errors(),
+        [MountError::Component("continuation failed")]
+    ));
+    assert_eq!(*harness.runs.borrow(), vec![1, 2]);
+    assert_eq!(
+        harness.delivered(),
+        "delivered 2",
+        "the write before the failure still lands"
+    );
+    assert_eq!(harness.app.task_status(first), Some(TaskStatus::Delivered));
+    assert_eq!(harness.app.task_status(second), Some(TaskStatus::Delivered));
+    assert_eq!(
+        harness.app.task_status(third),
+        Some(TaskStatus::Completed),
+        "the stopped step stays queued"
+    );
+
+    let report = harness.app.drive_tasks().expect("next batch");
+    assert_eq!(report.delivered, 1);
+    assert_eq!(report.deferred, 0);
+    assert_eq!(*harness.runs.borrow(), vec![1, 2, 3]);
+    assert_eq!(harness.delivered(), "delivered 3");
+    assert_eq!(harness.app.task_status(third), Some(TaskStatus::Delivered));
+}
+
+#[test]
+fn quitting_during_the_epoch_discards_the_delayed_delivery() {
+    let mut harness = open_close_tasks();
+    let task = harness.spawn_recording(1);
+    harness.app.wait_for_tasks();
+    harness
+        .app
+        .request_close(harness.main)
+        .expect("begin the close epoch");
+    let report = harness.app.drive_tasks().expect("pending batch");
+    assert_eq!(report.delivered, 0);
+    assert_eq!(report.deferred, 1);
+    assert_eq!(harness.delivered(), "delivered 0");
+
+    harness.app.quit().expect("quit the session");
+    assert!(!harness.app.window_alive(harness.main));
+    assert!(
+        matches!(
+            harness.app.show("main"),
+            Err(WindowError::State("the application session has ended"))
+        ),
+        "the session does not reopen after quit"
+    );
+
+    let report = harness.app.drive_tasks().expect("closed batch");
+    assert_eq!(report.delivered, 0);
+    assert_eq!(
+        report.discarded, 1,
+        "quit releases the epoch and the delayed delivery with the window"
+    );
+    assert_eq!(report.deferred, 0);
+    assert!(
+        harness.runs.borrow().is_empty(),
+        "no delayed continuation runs after quit"
+    );
+    assert_eq!(harness.app.task_status(task), Some(TaskStatus::Stale));
+}
+
+#[test]
+fn a_continuation_registered_during_the_epoch_waits_for_deny() {
+    let mut harness = open_close_tasks();
+    let task = harness
+        .app
+        .spawn_task(harness.main.task_scope(), |_| 5u32)
+        .expect("spawn a window-owned task");
+    harness.app.wait_for_tasks();
+    assert_eq!(harness.app.task_status(task), Some(TaskStatus::Completed));
+
+    harness
+        .app
+        .request_close(harness.main)
+        .expect("begin the close epoch");
+    let report = harness.app.drive_tasks().expect("pending batch");
+    assert_eq!(report.delivered, 0);
+    assert_eq!(
+        report.deferred, 0,
+        "a completion without a continuation is not a delayed delivery"
+    );
+
+    let runs = Rc::clone(&harness.runs);
+    let written = harness.written;
+    harness
+        .app
+        .task_done(task, move |value| {
+            runs.borrow_mut().push(value);
+            written.set(value);
+            Ok(())
+        })
+        .expect("register the continuation during the epoch");
+    let report = harness.app.drive_tasks().expect("still suspended");
+    assert_eq!(report.delivered, 0);
+    assert_eq!(
+        report.deferred, 1,
+        "the late continuation is delayed by the pending epoch"
+    );
+    assert!(
+        !harness.app.has_ready_delivery(),
+        "a suspended continuation is not a ready delivery"
+    );
+    assert!(harness.runs.borrow().is_empty());
+    assert_eq!(harness.delivered(), "delivered 0");
+    assert_eq!(harness.app.task_status(task), Some(TaskStatus::Completed));
+
+    harness.deny();
+    assert!(
+        harness.app.has_ready_delivery(),
+        "Deny makes the delayed continuation ready without a new worker result"
+    );
+    let report = harness.app.drive_tasks().expect("resumed batch");
+    assert_eq!(report.delivered, 1);
+    assert_eq!(report.deferred, 0);
+    assert_eq!(*harness.runs.borrow(), vec![5]);
+    assert_eq!(harness.delivered(), "delivered 5");
+    assert_eq!(harness.app.task_status(task), Some(TaskStatus::Delivered));
+    assert!(!harness.app.has_ready_delivery());
+}
+
+/// 两个 Confirm 窗口同时进入关闭确认；确认窗口用不同的 Deny 标签回复。
+struct TwoEpochHarness {
+    app: Runtime,
+    main: WindowCtx,
+    other: WindowCtx,
+    runs: Rc<RefCell<Vec<u32>>>,
+}
+
+fn open_two_close_tasks() -> TwoEpochHarness {
+    let mut app = Runtime::new();
+    app.declare_windows(|catalog| {
+        catalog.window(
+            WindowSpec::new("main")
+                .primary()
+                .close_policy(ClosePolicy::Confirm),
+            |window| {
+                window
+                    .on_close(move |_| {
+                        window
+                            .request_show("confirm-main")
+                            .expect("show main's confirmation");
+                        CloseOutcome::Pending
+                    })
+                    .expect("register main's close handler");
+                view! { <view><text aria:label="main">"main"</text></view> }
+            },
+        )?;
+        catalog.window(
+            WindowSpec::new("confirm-main").confirmation_for("main"),
+            |window| {
+                let request = window
+                    .close_request()
+                    .expect("read main's close request")
+                    .expect("main's confirmation opens during a pending close");
+                view! {
+                    <view>
+                        <button
+                            aria:label="Deny main"
+                            on:click={move || request.deny().expect("deny main")}
+                        >"Deny main"</button>
+                    </view>
+                }
+            },
+        )?;
+        catalog.window(
+            WindowSpec::new("other").close_policy(ClosePolicy::Confirm),
+            |window| {
+                window
+                    .on_close(move |_| {
+                        window
+                            .request_show("confirm-other")
+                            .expect("show other's confirmation");
+                        CloseOutcome::Pending
+                    })
+                    .expect("register other's close handler");
+                view! { <view><text aria:label="other">"other"</text></view> }
+            },
+        )?;
+        catalog.window(
+            WindowSpec::new("confirm-other").confirmation_for("other"),
+            |window| {
+                let request = window
+                    .close_request()
+                    .expect("read other's close request")
+                    .expect("other's confirmation opens during a pending close");
+                view! {
+                    <view>
+                        <button
+                            aria:label="Deny other"
+                            on:click={move || request.deny().expect("deny other")}
+                        >"Deny other"</button>
+                    </view>
+                }
+            },
+        )?;
+        Ok(())
+    })
+    .expect("declare the two-epoch catalog");
+    let main = app.show("main").expect("show main");
+    let other = app.show("other").expect("show other");
+    TwoEpochHarness {
+        app,
+        main,
+        other,
+        runs: Rc::new(RefCell::new(Vec::new())),
+    }
+}
+
+impl TwoEpochHarness {
+    fn spawn_in(&mut self, window: WindowCtx, value: u32) -> Task<u32> {
+        let task = self
+            .app
+            .spawn_task(window.task_scope(), move |_| value)
+            .expect("spawn a window-owned task");
+        let runs = Rc::clone(&self.runs);
+        self.app
+            .task_done(task, move |value| {
+                runs.borrow_mut().push(value);
+                Ok(())
+            })
+            .expect("register the continuation");
+        task
+    }
+
+    fn deny(&mut self, label: &str) {
+        self.app.click_label(label).expect("deny the close");
+        self.app.apply_window_requests().expect("settle the deny");
+    }
+}
+
+#[test]
+fn simultaneous_close_epochs_resume_independently_and_report_the_last_snapshot() {
+    let mut harness = open_two_close_tasks();
+    let main_first = harness.spawn_in(harness.main, 1);
+    let main_second = harness.spawn_in(harness.main, 2);
+    let other = harness.other;
+    let other_first = harness.spawn_in(other, 11);
+    let other_second = harness.spawn_in(other, 12);
+    harness.app.wait_for_tasks();
+
+    harness
+        .app
+        .request_close(harness.main)
+        .expect("begin main's close epoch");
+    harness
+        .app
+        .request_close(other)
+        .expect("begin other's close epoch");
+    assert!(!harness.app.window_accepts_input(harness.main));
+    assert!(!harness.app.window_accepts_input(other));
+    for task in [main_first, main_second, other_first, other_second] {
+        assert_eq!(harness.app.task_status(task), Some(TaskStatus::Completed));
+    }
+
+    let report = harness
+        .app
+        .drive_tasks()
+        .expect("a batch spanning both epochs");
+    assert_eq!(report.delivered, 0);
+    assert_eq!(
+        report.deferred, 4,
+        "both windows' delayed steps are recorded in the last snapshot"
+    );
+    assert!(!harness.app.has_ready_delivery());
+    assert!(harness.runs.borrow().is_empty());
+
+    // 只解除 main：两个 step 按登记顺序恢复，other 保持挂起。
+    harness.deny("Deny main");
+    assert!(
+        harness.app.has_ready_delivery(),
+        "main's delayed steps are ready without a new worker result"
+    );
+    assert!(
+        !harness.app.window_accepts_input(other),
+        "other's epoch is still pending"
+    );
+    let report = harness.app.drive_tasks().expect("resume main");
+    assert_eq!(report.delivered, 2);
+    assert_eq!(
+        report.deferred, 2,
+        "the batch reports only the still-suspended window"
+    );
+    assert_eq!(*harness.runs.borrow(), vec![1, 2]);
+    assert_eq!(
+        harness.app.task_status(main_first),
+        Some(TaskStatus::Delivered)
+    );
+    assert_eq!(
+        harness.app.task_status(main_second),
+        Some(TaskStatus::Delivered)
+    );
+    assert_eq!(
+        harness.app.task_status(other_first),
+        Some(TaskStatus::Completed),
+        "other's first step stays queued"
+    );
+    assert_eq!(
+        harness.app.task_status(other_second),
+        Some(TaskStatus::Completed)
+    );
+    assert!(!harness.app.has_ready_delivery());
+
+    harness.deny("Deny other");
+    let report = harness.app.drive_tasks().expect("resume other");
+    assert_eq!(report.delivered, 2);
+    assert_eq!(report.deferred, 0);
+    assert_eq!(*harness.runs.borrow(), vec![1, 2, 11, 12]);
+    assert_eq!(
+        harness.app.task_status(other_first),
+        Some(TaskStatus::Delivered)
+    );
+    assert_eq!(
+        harness.app.task_status(other_second),
+        Some(TaskStatus::Delivered)
+    );
+    assert!(!harness.app.has_ready_delivery());
 }

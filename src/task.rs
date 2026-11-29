@@ -205,10 +205,19 @@ impl Error for TaskError {}
 /// 每个批次是一个 Delivery turn：后续 step 在首个失败处停止，已提交的写入
 /// 在批次末统一 flush。continuation 失败、上下文 fault、写入错误与批次末
 /// flush 错误都保留在 `errors` 中，调用方读取报告而不是把它当成会话级错误。
+/// 失败停止只作用于本批次：未运行到的 step 留在队列里，由下一次批次继续；
+/// 失败不设置持久闩锁，也不会回滚已交付的 step。
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct DeliveryReport {
     pub delivered: usize,
     pub discarded: usize,
+    /// 批次结束时仍因所属窗口的待决关闭确认而延迟的交付数。
+    ///
+    /// 完成值与 continuation 留在队列里，epoch 解除后按任务顺序交付。这是
+    /// 批次末的快照，只描述已经被挂起的 step；批次之后才登记的 continuation
+    /// 不在其中。宿主用 [`Runtime::has_ready_delivery`] 查询当前是否还有可
+    /// 交付的 step，而不是依赖这个计数。
+    pub deferred: usize,
     errors: Vec<MountError>,
 }
 
@@ -230,6 +239,8 @@ impl DeliveryReport {
     fn absorb(&mut self, mut other: Self) {
         self.delivered += other.delivered;
         self.discarded += other.discarded;
+        // 延迟数是批次末的快照，不是累计值；合并时保留最后一个批次的结果。
+        self.deferred = other.deferred;
         self.errors.append(&mut other.errors);
     }
 }
@@ -563,6 +574,53 @@ impl State {
         }
     }
 
+    /// 窗口关闭确认挂起期间，窗口所有权 continuation 不得运行，避免在
+    /// Allow/Deny 结算前修改确认状态。应用所有权任务不经过这个门。
+    fn task_delivery_suspended(&self, owner: TaskOwner) -> bool {
+        match owner {
+            TaskOwner::App => false,
+            TaskOwner::Window(window) => self.window_close_pending(window),
+        }
+    }
+
+    /// 已完成、已登记 continuation，但被所属窗口的关闭确认挂起的交付数。
+    ///
+    /// 只统计本可以立即交付的 step：目标失效或任务已取消的条目由
+    /// `next_delivery` 当作丢弃处理，不属于延迟。
+    pub(crate) fn suspended_delivery_count(&self) -> usize {
+        self.tasks
+            .values()
+            .filter(|record| {
+                record.status == TaskStatus::Completed
+                    && record.completion.is_some()
+                    && record.continuation.is_some()
+                    && self.task_target_live(record.owner)
+                    && self.task_delivery_suspended(record.owner)
+            })
+            .count()
+    }
+
+    /// 是否存在当前可以运行的交付 step（交付或丢弃）。
+    ///
+    /// 与 [`State::next_delivery`] 的可运行集合一致：完成值已就绪的已取消或
+    /// 目标失效任务可立即丢弃；已登记 continuation、所属窗口没有待决关闭的
+    /// 任务可立即交付。尚未登记 continuation 的完成值只是等待，不算就绪。
+    /// 查询不改变状态。
+    pub(crate) fn has_ready_delivery(&self) -> bool {
+        self.tasks.values().any(|record| {
+            if record.completion.is_none() || record.status == TaskStatus::Panicked {
+                return false;
+            }
+            if record.status == TaskStatus::Cancelled || !self.task_target_live(record.owner) {
+                // `next_delivery` 会在下一次驱动时把它计为丢弃。
+                return true;
+            }
+            record.status == TaskStatus::Completed
+                && record.continuation.is_some()
+                && !self.task_delivery_suspended(record.owner)
+        })
+    }
+
     /// 每次只取一个可执行的交付，避免在 State 借用内调用 continuation。
     pub(crate) fn next_delivery(&mut self) -> Option<DeliveryStep> {
         let candidates: Vec<u32> = self
@@ -587,6 +645,12 @@ impl State {
                 return Some(DeliveryStep::Discard);
             }
             if registered {
+                // 关闭确认挂起期间窗口所有权交付延迟到 epoch 解除；完成值与
+                // continuation 留在队列里，后续批次仍按任务顺序执行。应用所有权
+                // 与其他窗口不受这个 epoch 影响。
+                if self.task_delivery_suspended(owner) {
+                    continue;
+                }
                 let owner = owner.owner_id();
                 let record = self.tasks.get_mut(&id)?;
                 let value = record.completion.take()?;
@@ -755,11 +819,30 @@ impl Runtime {
         }
     }
 
+    /// 当前是否有可以立即运行的交付 step（交付或丢弃）。
+    ///
+    /// 宿主在输入路径结算窗口/会话请求后查询它，决定是否再次调用
+    /// [`Runtime::drive_tasks`]：Deny、隐藏待决窗口、直接关闭或 quit 会解除
+    /// close epoch，让被挂起的 step 重新就绪，包括上一交付批次之后才登记的
+    /// continuation。这些 step 没有新的 worker 完成，不会触发唤醒，因此宿主
+    /// 不能只依赖唤醒或上一批次的延迟计数。查询不改变任务状态，也不消费
+    /// 唤醒；所属窗口仍在关闭确认挂起的 step 不算就绪。
+    pub fn has_ready_delivery(&self) -> bool {
+        self.state.borrow().has_ready_delivery()
+    }
+
     /// 在当前线程交付已完成的结果；旧 activation 的结果在交付前被丢弃。
     ///
     /// 所有已就绪的 continuation 按 FIFO 在同一个 Delivery turn 中运行；首个
     /// 失败停止后续 step，已写入的状态仍在批次末 flush 一次。错误随报告返回，
-    /// 因此调用方可以继续运行运行时。
+    /// 因此调用方可以继续运行运行时。失败不设置持久闩锁：未运行到的 step
+    /// 留在队列里，由下一次交付批次按原顺序继续。
+    ///
+    /// 所属窗口仍在关闭确认挂起的窗口所有权交付留在队列里，并计入
+    /// [`DeliveryReport::deferred`]；宿主在 epoch 解除后调用本方法即可交付
+    /// 它们，不需要新的 worker 结果或唤醒。判定“epoch 是否解除”应使用
+    /// [`Runtime::has_ready_delivery`]，而不是上一批次的 `deferred` 计数：
+    /// 批次之后才登记的 continuation 不在那个计数里。
     pub fn drive_tasks(&mut self) -> Result<DeliveryReport, MountError> {
         let state = self.state.clone();
         crate::context::install(&state, || {
@@ -830,6 +913,9 @@ impl Runtime {
                     }
                 }
             }
+            // 被关闭确认挂起的 step 不属于本批次；记录数量，让宿主在 epoch
+            // 解除后重驱动，而不是等下一次 worker 唤醒。
+            report.deferred = with_state(|state| state.suspended_delivery_count());
             // step 之间的结构、绑定与焦点结算必须留到批次末；一次批次只 flush
             // 一次，后续 continuation 看不到中间已提交结构。
             if ran_step
@@ -871,6 +957,33 @@ impl Runtime {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `deferred` 是批次末快照：合并后续批次时保留最后一个值，而不是累加。
+    ///
+    /// 两个 epoch 的窗口在同一批次各挂起两个 step 时报告 4；解除其中一个后
+    /// 的批次只报告剩下的 2，汇总不能变成 6。
+    #[test]
+    fn a_merged_delivery_report_keeps_the_last_deferred_snapshot() {
+        let mut merged = DeliveryReport {
+            delivered: 1,
+            discarded: 2,
+            deferred: 4,
+            errors: Vec::new(),
+        };
+        let later = DeliveryReport {
+            delivered: 3,
+            discarded: 4,
+            deferred: 2,
+            errors: Vec::new(),
+        };
+        merged.absorb(later);
+        assert_eq!(merged.delivered, 4, "deliveries still accumulate");
+        assert_eq!(merged.discarded, 6, "discards still accumulate");
+        assert_eq!(
+            merged.deferred, 2,
+            "the deferred snapshot is replaced by the last batch"
+        );
+    }
 
     #[test]
     fn a_host_task_accepts_exactly_one_completion() {

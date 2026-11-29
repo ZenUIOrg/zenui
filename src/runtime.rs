@@ -3650,6 +3650,15 @@ impl State {
         self.window_is_visible(key) && !self.close_epochs.contains_key(key)
     }
 
+    /// 该 activation 是否有待决关闭；待决期间窗口所有权交付延迟到 epoch 解除。
+    ///
+    /// 只匹配同一 activation：旧 epoch 不会拦住重开后的新窗口。
+    pub(crate) fn window_close_pending(&self, window: WindowCtx) -> bool {
+        self.close_epochs
+            .get(window.key)
+            .is_some_and(|epoch| epoch.parent == window)
+    }
+
     fn element_accepts_input(&self, element: usize) -> bool {
         self.tree_for_element(element).is_some_and(|key| match key {
             TreeSlot::Root => true,
@@ -15353,6 +15362,49 @@ mod binding_tests {
         assert!(
             app.state.borrow().row_windows.is_empty(),
             "the rejected batch installs no request"
+        );
+    }
+
+    /// 防御性状态：epoch 只挂起创建它的那个 activation。
+    ///
+    /// 正常路径会在 Deny/Allow/quit 时移除 epoch，重开窗口拿到新 activation；
+    /// 这里直接注入一个遗留的旧 epoch，固定比较必须包含 activation，否则旧
+    /// 记录会错误地挂起重开后的新窗口。
+    #[test]
+    fn a_stale_close_epoch_does_not_suspend_a_reopened_window() {
+        let mut app = Runtime::new();
+        app.declare_windows(|catalog| {
+            catalog.window(WindowSpec::new("main").primary(), |_| {
+                view! { <view><text>"main"</text></view> }
+            })
+        })
+        .expect("declare the window");
+        let old = app.show("main").expect("show the window");
+        app.close_window(old).expect("close the first activation");
+        let reopened = app.show("main").expect("reopen the window");
+        assert_ne!(
+            old.activation(),
+            reopened.activation(),
+            "a reopened key gets a new activation"
+        );
+
+        app.state.borrow_mut().close_epochs.insert(
+            "main",
+            CloseEpoch {
+                id: 0,
+                parent: old,
+                confirmation: "confirm",
+                focus: None,
+                reply: None,
+            },
+        );
+        assert!(
+            app.state.borrow().window_close_pending(old),
+            "the stale epoch still names the activation it was created for"
+        );
+        assert!(
+            !app.state.borrow().window_close_pending(reopened),
+            "the old activation's epoch does not suspend the reopened window"
         );
     }
 
