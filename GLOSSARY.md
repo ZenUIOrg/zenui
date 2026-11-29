@@ -13,7 +13,7 @@ runtime 全局唯一的窗口激活令牌 `{ slot, generation }`；slot 单调�
 _Avoid_: window handle, catalog key
 
 **Application owner**:
-归属应用而不是某个窗口的 owner 0；`Runtime::setup` 创建的 Signal、Memo 与 Store 在窗口关闭后仍保留。
+归属应用而不是某个窗口的 owner 0；`Runtime::setup` 创建的 Signal、Memo 与 Store 在窗口关闭后仍保留，`Runtime::app_owner()` 返回它的公开 `Owner` 身份。owner 0 随 Runtime 存活，不在窗口关闭或 `quit` 时 dispose，因此登记在它上面的 cleanup 目前不会运行（见 #399）。
 _Avoid_: global state, app singleton
 
 **Application session**:
@@ -136,12 +136,20 @@ _Avoid_: row handle, row item
 typed 字段句柄，身份是 `StoreId + RowId + FieldId`，由 `RowView::field`、`RowStoreField::field` 或 Todo `Store` accessor 构造。读取返回 `Result<T, FieldError>`：通用行删除后是 `MissingRow(RowId)`，Todo accessor 是 `Missing(TodoId)`，schema 未注册字段是 `UnknownField`。删除并以同一业务键重建行会分配新 `RowId`，旧句柄不会命中新行；句柄以弱引用读取，不延长 Store 的存活。对行的 `update` 即使写回相等值也记一次写尝试：已挂载的文本输入 `value` 据此把本地编辑结算到已提交值。尝试属于记录它的 turn，并在该 turn 的文本编辑派发之前落实（一个 turn 至多派发一次文本编辑；处理器内再次派发的编辑排队进入新 turn）：同一 turn 内、Backspace/Delete 默认编辑派发之前完成的处理器写入进入这次编辑的派发快照（与 Signal 在处理器内同步推进写入代数一致），不会把默认编辑结算回旧值；派发之后的写入（例如 `on:input`）仍结算这次编辑。删除行不是更新尝试：它的字段/行尝试由 step 0 在派发之后推进，同一 turn 的删除因此把这次编辑结算到最后已提交值。真实值变化的尝试总会送达编辑器，过期提交与 flush 内提交也不例外；等值尝试在编辑派发之前或记录它的 turn 的 flush step 0 推进一次，且记录时不在 flush 内——turn 在 step 0 之前结束、提交来自另一个 runtime 的 turn、或写在 flush 内时，等值尝试在派发或下一个 step 0 被丢弃，不结算后续编辑；但下一个 `begin_turn` 之前、不开启新 turn 的 `Runtime::refresh()` 仍会按当前 turn 落实记录时不在 flush 内的尝试；flush 内记录的等值尝试不会被这条刷新路径结算（`!in_flush` 防御），而 `set_appearance`/`set_row_windows` 会先开始新 turn，因此按过期丢弃。删除行的写入历史在本次刷新的值阶段之后才清除，已结算的挂载绑定先读到 `FieldMissing` 并保留最后已提交值；删除发生在编辑所在的 turn 时，该次编辑结算到最后已提交值；删除在编辑的 turn 之后才到达时，只有这次编辑仍是待结算编辑且其命令无错误完成，有本地未提交编辑的编辑器才按 ADR-0019 投递滞后保留本地文本，永久 `MissingRow` 不是外部重置，本地文本随控件卸载消失；编辑命令的收尾/flush 报告错误（值阶段之前或之后，包括值阶段完成后的结构错误）或处理器 panic（普通编辑路径或组合提交路径）时，这次派发被放弃；处理器返回普通 `Err`（`HandlerFailed`）不放弃派发。放弃只作用于当前派发：投递滞后不再适用于它，更早的待结算编辑保留自己的投递滞后。之后的删除把残留文本按外部替换处理并显示最后已提交值，该帧报告 `FieldMissing`，不会保留到卸载。
 _Avoid_: row property, field cell
 
-**OwnerRef**:
-owner arena 的 8 B 身份（32-bit slot + 32-bit generation），随 Owner 释放失效。元素、资源与子 Owner 通过它归属清理链；旧 OwnerRef 不能命中复用槽位。
-_Avoid_: owner id, scope id
+**Owner**:
+owner 的公开身份（runtime + arena slot，Copy），由 `Runtime::app_owner()`、`Runtime::mount_cx()` 与 `MountCx::owner()` 取得。`signal_in`/`memo_in`（自由函数，或 `Runtime` 上的同名方法）用它在事件、交付或 memo 计算里显式创建资源；跨 runtime 返回 `CreationError::WrongRuntime`，已释放 owner 返回 `CreationError::StaleOwner`。身份不带 generation：owner 槽位由运行时单调分配（`next_owner` 只递增，已释放的槽位不复用），slot 在 Runtime 生命周期内唯一；存活校验是 owner 表中该 slot 存在且未 disposed，因此旧 `Owner` 不会命中后来创建的 owner。未来启用槽位回收时必须给本类型加 generation。
+_Avoid_: owner id, raw slot, OwnerRef
+
+**MountCx**:
+挂载期取得的上下文，携带当前 `Owner`，提供 `signal`/`memo`/`on_cleanup`。获取本身只在组件 setup、窗口 factory 与结构 factory（`Phase::Setup`/`Binding`）期间允许；有 owner 但阶段禁止的 memo 计算与任务交付返回 `CreationError::ForbiddenPhase`，没有当前 owner 的事件处理器返回 `CreationError::NoOwner`，cleanup 中返回 `CreationError::Cleanup`。取得的 `MountCx`/`Owner` 是显式能力，可以存进处理器之后创建资源；在每次重算的 memo 里经捕获的 `MountCx` 创建资源会按重算次数累积，直到 owner 释放。
+_Avoid_: mount context, scope
+
+**CreationError**:
+Signal/Memo 创建被拒绝的 typed 原因：`NoRuntime`（仅显式入口；当前线程没有安装 runtime 时，隐式 `signal()`/`memo()` 仍是调用契约 panic）、`NoOwner`（隐式创建没有当前 owner：事件处理器、`menu_state` 回调与 flush 期间的 memo 计算）、`ForbiddenPhase`（有 owner 但阶段禁止隐式创建：挂载作用域内的 memo 计算、任务交付）、`Cleanup`、`WrongRuntime` 与 `StaleOwner`。隐式 `signal()`/`memo()` 的拒绝进入 turn/flush 错误通道并返回惰性哨兵句柄：`get`/`with` 按同 owner 契约 panic（disposed owner），`set` 记入 Context fault，作为绑定来源求值报告 `ReadFault::Disposed`；`signal_in`/`memo_in` 直接返回 `Result`。
+_Avoid_: creation panic, context error (for creation)
 
 **Cleanup**:
-`on_cleanup` 在挂载期登记的 owner 收尾回调。同层按登记逆序执行，子 owner 先于父；全部 cleanup 在资源释放前运行，因此可以读取本 owner 仍存活的 Signal/Memo。创建 Signal/Memo、挂载或写入被拒绝为 Context 错误；单条 panic 收敛为 `RuntimeDiagnostic::CleanupPanicked`，后续回调继续。在某个 turn 的结算内发生的 panic 同时作为 `TurnError::CleanupPanicked` 进入该 turn 的报告。见 [ADR-0027](docs/adr/0027-reactive-slot-recycling-and-cleanup.md)。
+`on_cleanup` 在挂载期登记的 owner 收尾回调。同层按登记逆序执行，子 owner 先于父；全部 cleanup 在资源释放前运行，因此可以读取本 owner 仍存活的 Signal/Memo。创建 Signal/Memo 被拒绝为 `CreationError::Cleanup`（隐式入口经 turn/flush 错误通道，窗口关闭时经 `WindowError::Creation`；显式入口直接返回），写入按 Context 错误上报；单条 panic 收敛为 `RuntimeDiagnostic::CleanupPanicked`，后续回调继续。在某个 turn 的结算内发生的 panic 同时作为 `TurnError::CleanupPanicked` 进入该 turn 的报告。应用 owner 的 cleanup 不在窗口关闭或 `quit` 时运行（#399）；失败的 `setup`/根挂载只回滚本次尝试登记到应用 owner 的资源与 cleanup。见 [ADR-0027](docs/adr/0027-reactive-slot-recycling-and-cleanup.md)。
 _Avoid_: destructor, drop hook
 
 **Source generation**:

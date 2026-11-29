@@ -58,6 +58,9 @@ impl std::error::Error for StoreError {}
 /// 行字段的类型擦除读取器：`(RowId, FieldId)` → 克隆快照；行或字段不存在返回 `None`。
 pub type ErasedFieldRead = Box<dyn Fn(RowId, FieldId) -> Option<Box<dyn std::any::Any>>>;
 
+/// Store 的类型擦除弱存活探测；最后一个句柄释放后返回 `false`。
+pub type ErasedStoreLiveness = Box<dyn Fn() -> bool>;
+
 /// 事务闭包错误或 Store 自身拒绝（`Busy`、提交校验）。
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum TransactionError<E> {
@@ -341,6 +344,12 @@ impl<R: Row> Store<R> {
             let def = data.fields.get(&field)?;
             Some(def.read(row))
         })
+    }
+
+    /// 类型擦除的弱存活探测：登记读取器的 runtime 据此回收已释放 Store 的条目。
+    pub fn weak_liveness(&self) -> ErasedStoreLiveness {
+        let weak = Rc::downgrade(&self.inner);
+        Box::new(move || weak.upgrade().is_some())
     }
 
     /// schema 注册的字段 id；删除行时用来失效该 Store 的全部字段绑定。

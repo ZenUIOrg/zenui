@@ -7,6 +7,10 @@ use std::rc::Rc;
 use zenui_core::{PanicInfo, catch_panic};
 
 use crate::context::{DepKey, Phase, release_read_only, with_state, with_state_of};
+use crate::owner::{CreationError, Owner};
+
+/// 隐式创建被拒绝时返回的哨兵槽位；它不命中任何 Signal/Memo cell。
+pub(crate) const REJECTED_SOURCE: u32 = u32::MAX;
 
 /// 可参与响应式图的值：可克隆，并有值语义相等。
 ///
@@ -121,6 +125,11 @@ impl<T: ReactiveValue> Signal<T> {
     }
 
     /// 只读作用域：内部的 setter 与模型事务在改动前被拒绝。
+    ///
+    /// # Panics
+    ///
+    /// 与 [`Signal::get`] 相同：所属 owner 已释放时 panic；被拒绝的隐式
+    /// 创建返回的哨兵句柄也走这条读取路径，panic 消息同为 disposed owner。
     pub fn with<R>(self, f: impl FnOnce(&T) -> R) -> R {
         struct Guard {
             runtime: u32,
@@ -287,7 +296,7 @@ impl<T: ReactiveValue> Memo<T> {
     /// [`Memo::get`] 的最后值规则，本方法是这个切片的 typed 诊断出口。
     pub fn last_panic(self) -> Option<PanicInfo> {
         with_state_of(self.runtime, |state| {
-            let cell = &state.memos[state.memo_index(self.id)];
+            let cell = state.memos.get(state.memo_index(self.id))?;
             if cell.generation != self.generation {
                 return None;
             }
@@ -316,32 +325,131 @@ impl<T> Once<T> {
     }
 }
 
+/// 隐式创建 Signal，挂到当前 owner。
+///
+/// 只在挂载期（组件 setup、窗口 factory、`Show`/`For` factory）与 [`Runtime::setup`]
+/// 允许。事件处理器、任务交付与 memo 计算里调用会被拒绝：错误以
+/// [`CreationError`] 记入本次 turn/flush 的 typed 错误通道，返回的句柄是
+/// 惰性哨兵，不会创建无人持有的资源。哨兵不命中任何 Signal cell：
+/// [`Signal::get`] 与 [`Signal::with`] 按同 owner 契约 panic（消息为 disposed
+/// owner），[`Signal::set`] 被拒绝并记入 [`crate::MountError::Context`]
+/// fault，作为绑定来源求值时报告 [`crate::ReadFault::Disposed`]。需要在这些
+/// 阶段创建时用 [`signal_in`] 显式给出 [`Owner`]。
+///
+/// [`Runtime::setup`]: crate::Runtime::setup
+///
+/// # Panics
+///
+/// 当前线程没有安装任何 ZenUI runtime 时 panic；这是调用契约错误。
 pub fn signal<T: ReactiveValue>(value: T) -> Signal<T> {
-    let (runtime, id, generation) = with_state(|state| {
-        let (id, generation) = state.create_signal(Box::new(value));
-        (state.id, id, generation)
+    let (runtime, created) = with_state(|state| {
+        let runtime = state.id;
+        (runtime, state.create_signal(Box::new(value)))
     });
-    Signal {
-        runtime,
+    match created {
+        Ok((id, generation)) => Signal {
+            runtime,
+            id,
+            generation,
+            _marker: PhantomData,
+            _not_send: PhantomData,
+        },
+        Err(_) => rejected_signal(runtime),
+    }
+}
+
+/// 隐式创建 Memo，挂到当前 owner。
+///
+/// 阶段规则与 [`signal`] 相同；memo 计算内默认拒绝，避免隐式环。被拒绝时
+/// 返回惰性哨兵：[`Memo::get`] 按同 owner 契约 panic（消息为 disposed
+/// owner），作为绑定来源求值报告 [`crate::ReadFault::Disposed`]。需要在
+/// memo 计算里派生 memo 时用 [`memo_in`] 显式挂到给定 owner。
+///
+/// # Panics
+///
+/// 当前线程没有安装任何 ZenUI runtime 时 panic；这是调用契约错误。
+pub fn memo<T: ReactiveValue>(compute: impl Fn() -> T + 'static) -> Memo<T> {
+    let erased: Rc<dyn MemoCompute> = Rc::new(TypedMemoCompute {
+        compute: Box::new(compute),
+    });
+    let (runtime, created) = with_state(|state| {
+        let runtime = state.id;
+        (runtime, state.create_memo(erased))
+    });
+    match created {
+        Ok((id, generation)) => Memo {
+            runtime,
+            id,
+            generation,
+            _marker: PhantomData,
+            _not_send: PhantomData,
+        },
+        Err(_) => rejected_memo(runtime),
+    }
+}
+
+/// 以显式 owner 创建 Signal；事件处理器、任务交付与 memo 计算里的合法路径。
+///
+/// owner 必须属于当前安装的 runtime 且尚未释放；cleanup 期间一律拒绝。
+/// 资源登记在给定 owner 上，随它释放。
+pub fn signal_in<T: ReactiveValue>(owner: Owner, value: T) -> Result<Signal<T>, CreationError> {
+    let Some(state) = crate::context::current_state() else {
+        return Err(CreationError::NoRuntime);
+    };
+    let created = {
+        let mut borrowed = state.borrow_mut();
+        borrowed.create_signal_in(owner, Box::new(value))
+    };
+    crate::runtime::drain_disposals(&state);
+    created.map(|(id, generation)| Signal {
+        runtime: owner.runtime_id(),
         id,
         generation,
+        _marker: PhantomData,
+        _not_send: PhantomData,
+    })
+}
+
+/// 以显式 owner 创建 Memo；规则同 [`signal_in`]。
+pub fn memo_in<T: ReactiveValue>(
+    owner: Owner,
+    compute: impl Fn() -> T + 'static,
+) -> Result<Memo<T>, CreationError> {
+    let erased: Rc<dyn MemoCompute> = Rc::new(TypedMemoCompute {
+        compute: Box::new(compute),
+    });
+    let Some(state) = crate::context::current_state() else {
+        return Err(CreationError::NoRuntime);
+    };
+    let created = {
+        let mut borrowed = state.borrow_mut();
+        borrowed.create_memo_in(owner, erased)
+    };
+    crate::runtime::drain_disposals(&state);
+    created.map(|(id, generation)| Memo {
+        runtime: owner.runtime_id(),
+        id,
+        generation,
+        _marker: PhantomData,
+        _not_send: PhantomData,
+    })
+}
+
+fn rejected_signal<T>(runtime: u32) -> Signal<T> {
+    Signal {
+        runtime,
+        id: REJECTED_SOURCE,
+        generation: REJECTED_SOURCE,
         _marker: PhantomData,
         _not_send: PhantomData,
     }
 }
 
-pub fn memo<T: ReactiveValue>(compute: impl Fn() -> T + 'static) -> Memo<T> {
-    let erased: Rc<dyn MemoCompute> = Rc::new(TypedMemoCompute {
-        compute: Box::new(compute),
-    });
-    let (runtime, id, generation) = with_state(|state| {
-        let (id, generation) = state.create_memo(erased);
-        (state.id, id, generation)
-    });
+fn rejected_memo<T>(runtime: u32) -> Memo<T> {
     Memo {
         runtime,
-        id,
-        generation,
+        id: REJECTED_SOURCE,
+        generation: REJECTED_SOURCE,
         _marker: PhantomData,
         _not_send: PhantomData,
     }
@@ -356,7 +464,7 @@ pub fn once<T>(value: T) -> Once<T> {
 /// 在组件 setup/挂载期间调用；owner 释放时同层回调按注册逆序执行，每个
 /// 回调有独立 panic 边界（panic 记录为 [`crate::RuntimeDiagnostic::CleanupPanicked`]）。
 /// 回调可以读取仍存活的 Signal/Memo，但不能创建资源、挂载节点或写
-/// Signal/Store：这些操作按上下文错误拒绝。
+/// Signal/Store：创建以 [`CreationError`] 拒绝，写入按上下文 fault 上报。
 ///
 /// # Panics
 ///
@@ -364,6 +472,22 @@ pub fn once<T>(value: T) -> Once<T> {
 /// 把 panic 收敛为 `MountError::Panic`。
 pub fn on_cleanup(f: impl FnOnce() + 'static) {
     with_state(|state| state.push_cleanup(Box::new(f)));
+}
+
+/// 在显式 owner 上登记 cleanup；供 [`crate::MountCx::on_cleanup`] 使用。
+pub(crate) fn push_cleanup_in(
+    owner: Owner,
+    cleanup: crate::runtime::Cleanup,
+) -> Result<(), CreationError> {
+    let Some(state) = crate::context::current_state() else {
+        return Err(CreationError::NoRuntime);
+    };
+    let result = {
+        let mut borrowed = state.borrow_mut();
+        borrowed.push_cleanup_in(owner, cleanup)
+    };
+    crate::runtime::drain_disposals(&state);
+    result
 }
 
 /// 类型擦除值的诊断字节估算。
@@ -439,18 +563,70 @@ impl crate::runtime::State {
         id as usize
     }
 
-    pub(crate) fn create_signal(&mut self, value: Box<dyn Any>) -> (u32, u32) {
-        assert_eq!(
-            self.disposing, 0,
-            "signal() cannot be created during owner cleanup"
+    /// 隐式创建：owner 与阶段由当前作用域决定；拒绝时记录 typed 错误。
+    pub(crate) fn create_signal(
+        &mut self,
+        value: Box<dyn Any>,
+    ) -> Result<(u32, u32), CreationError> {
+        let owner = match self.implicit_creation_owner() {
+            Ok(owner) => owner,
+            Err(error) => {
+                self.record_creation_error(error);
+                return Err(error);
+            }
+        };
+        let (id, generation) = self.alloc_signal(value);
+        self.attach_to_owner_id(owner, crate::runtime::Resource::Signal(id, generation));
+        Ok((id, generation))
+    }
+
+    /// 显式 owner 创建：事件处理器、任务交付与 memo 计算里的合法路径。
+    pub(crate) fn create_signal_in(
+        &mut self,
+        owner: Owner,
+        value: Box<dyn Any>,
+    ) -> Result<(u32, u32), CreationError> {
+        self.validate_owner(owner)?;
+        let (id, generation) = self.alloc_signal(value);
+        self.attach_to_owner_id(
+            owner.slot(),
+            crate::runtime::Resource::Signal(id, generation),
         );
-        assert!(
-            self.current_owner.is_some(),
-            "signal() must run under an owner (phase {:?})",
-            self.phase
-        );
+        Ok((id, generation))
+    }
+
+    /// 隐式创建允许的阶段：挂载期（Setup）与结构刷新（Binding）。
+    fn implicit_creation_owner(&self) -> Result<u32, CreationError> {
+        if self.disposing > 0 {
+            return Err(CreationError::Cleanup);
+        }
+        let Some(owner) = self.current_owner else {
+            return Err(CreationError::NoOwner { phase: self.phase });
+        };
+        if !matches!(self.phase, Phase::Setup | Phase::Binding) {
+            return Err(CreationError::ForbiddenPhase { phase: self.phase });
+        }
+        Ok(owner)
+    }
+
+    /// 校验显式 owner：同一 runtime、仍存活、不在 cleanup 批次中。
+    pub(crate) fn validate_owner(&self, owner: Owner) -> Result<(), CreationError> {
+        if owner.runtime_id() != self.id {
+            return Err(CreationError::WrongRuntime);
+        }
+        if self.disposing > 0 {
+            return Err(CreationError::Cleanup);
+        }
+        if self.owner_is_live(owner.slot()) {
+            Ok(())
+        } else {
+            Err(CreationError::StaleOwner)
+        }
+    }
+
+    fn alloc_signal(&mut self, value: Box<dyn Any>) -> (u32, u32) {
         let value_bytes = erased_value_bytes(&*value);
-        let (id, generation) = if let Some(id) = self.free_signals.pop() {
+        if let Some(id) = self.free_signals.pop() {
             let cell = &mut self.signals[id as usize];
             debug_assert!(cell.generation != u32::MAX, "retired slots never return");
             let generation = cell.generation.wrapping_add(1);
@@ -472,9 +648,7 @@ impl crate::runtime::State {
                 value_bytes,
             });
             (id, 0)
-        };
-        self.attach_to_owner(crate::runtime::Resource::Signal(id, generation));
-        (id, generation)
+        }
     }
 
     pub(crate) fn read_signal<T: ReactiveValue>(
@@ -498,15 +672,20 @@ impl crate::runtime::State {
         generation: u32,
         track: bool,
     ) -> Result<T, crate::view::ReadFault> {
-        let index = self.signal_index(id);
-        if self.signals[index].disposed {
+        // 被拒绝的隐式创建返回哨兵句柄；它不命中任何 cell，读取按 Disposed 拒绝。
+        let Some(cell) = self.signals.get(self.signal_index(id)) else {
+            return Err(crate::view::ReadFault::Disposed);
+        };
+        if cell.disposed {
             return Err(crate::view::ReadFault::Disposed);
         }
-        if self.signals[index].generation != generation {
-            self.note_stale_source(id);
+        if cell.generation != generation {
+            if id != REJECTED_SOURCE {
+                self.note_stale_source(id);
+            }
             return Err(crate::view::ReadFault::Disposed);
         }
-        let cell = &self.signals[index];
+        let cell = &self.signals[self.signal_index(id)];
         let value = cell
             .value
             .clone()
@@ -531,7 +710,11 @@ impl crate::runtime::State {
             return;
         }
         let index = self.signal_index(id);
-        if self.signals[index].disposed || self.signals[index].generation != generation {
+        let Some(cell) = self.signals.get(index) else {
+            self.record_fault("Signal::set", self.phase);
+            return;
+        };
+        if cell.disposed || cell.generation != generation {
             self.record_fault("Signal::set", self.phase);
             return;
         }
@@ -553,17 +736,37 @@ impl crate::runtime::State {
         self.bump(DepKey::Signal(id));
     }
 
-    pub(crate) fn create_memo(&mut self, compute: Rc<dyn MemoCompute>) -> (u32, u32) {
-        assert_eq!(
-            self.disposing, 0,
-            "memo() cannot be created during owner cleanup"
-        );
-        assert!(
-            self.current_owner.is_some(),
-            "memo() must run under an owner (phase {:?})",
-            self.phase
-        );
-        let (id, generation) = if let Some(id) = self.free_memos.pop() {
+    /// 隐式创建 memo；规则与 [`State::create_signal`] 相同。
+    pub(crate) fn create_memo(
+        &mut self,
+        compute: Rc<dyn MemoCompute>,
+    ) -> Result<(u32, u32), CreationError> {
+        let owner = match self.implicit_creation_owner() {
+            Ok(owner) => owner,
+            Err(error) => {
+                self.record_creation_error(error);
+                return Err(error);
+            }
+        };
+        let (id, generation) = self.alloc_memo(compute);
+        self.attach_to_owner_id(owner, crate::runtime::Resource::Memo(id, generation));
+        Ok((id, generation))
+    }
+
+    /// 显式 owner 创建 memo；memo 计算内需要派生 memo 时使用。
+    pub(crate) fn create_memo_in(
+        &mut self,
+        owner: Owner,
+        compute: Rc<dyn MemoCompute>,
+    ) -> Result<(u32, u32), CreationError> {
+        self.validate_owner(owner)?;
+        let (id, generation) = self.alloc_memo(compute);
+        self.attach_to_owner_id(owner.slot(), crate::runtime::Resource::Memo(id, generation));
+        Ok((id, generation))
+    }
+
+    fn alloc_memo(&mut self, compute: Rc<dyn MemoCompute>) -> (u32, u32) {
+        if let Some(id) = self.free_memos.pop() {
             let cell = &mut self.memos[id as usize];
             let generation = cell.generation.wrapping_add(1);
             *cell = MemoCell::new(compute);
@@ -573,9 +776,7 @@ impl crate::runtime::State {
             let id = u32::try_from(self.memos.len()).expect("memo arena exhausted");
             self.memos.push(MemoCell::new(compute));
             (id, 0)
-        };
-        self.attach_to_owner(crate::runtime::Resource::Memo(id, generation));
-        (id, generation)
+        }
     }
 
     /// `memo_ready` 的可失败版本；setup 读取与绑定求值用它拿到 typed fault。
@@ -604,11 +805,17 @@ impl crate::runtime::State {
         fault_on_poison: bool,
     ) -> Result<Option<T>, crate::view::ReadFault> {
         let index = self.memo_index(id);
-        if self.memos[index].disposed {
+        // 被拒绝的隐式创建返回哨兵句柄；读取按 Disposed 拒绝。
+        let Some(cell) = self.memos.get(index) else {
+            return Err(crate::view::ReadFault::Disposed);
+        };
+        if cell.disposed {
             return Err(crate::view::ReadFault::Disposed);
         }
-        if self.memos[index].generation != generation {
-            self.note_stale_source(id);
+        if cell.generation != generation {
+            if id != REJECTED_SOURCE {
+                self.note_stale_source(id);
+            }
             return Err(crate::view::ReadFault::Disposed);
         }
         if self.memos[index].computing {
@@ -1024,6 +1231,13 @@ impl crate::runtime::State {
     pub(crate) fn record_fault(&mut self, operation: &'static str, phase: Phase) {
         if self.fault.is_none() {
             self.fault = Some(crate::context::ContextFault { operation, phase });
+        }
+    }
+
+    /// 记录一次被拒绝的隐式创建；同一批错误只保留第一条。
+    pub(crate) fn record_creation_error(&mut self, error: CreationError) {
+        if self.creation_error.is_none() {
+            self.creation_error = Some(error);
         }
     }
 }

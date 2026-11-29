@@ -161,6 +161,8 @@ pub enum MenuStateError {
     },
     /// 回调尝试提交 Store 事务。
     Write(WriteError),
+    /// 回调尝试隐式创建 Signal/Memo。
+    Creation(crate::owner::CreationError),
     /// handler panic；错误被 contain，不向调用方展开。
     HandlerPanicked(PanicInfo),
 }
@@ -179,6 +181,7 @@ impl fmt::Display for MenuStateError {
                 )
             }
             Self::Write(error) => write!(f, "{error}"),
+            Self::Creation(error) => write!(f, "reactive creation rejected: {error}"),
             Self::HandlerPanicked(panic) => write!(f, "the menu state handler panicked: {panic}"),
         }
     }
@@ -188,6 +191,7 @@ impl std::error::Error for MenuStateError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
             Self::Write(error) => Some(error),
+            Self::Creation(error) => Some(error),
             _ => None,
         }
     }

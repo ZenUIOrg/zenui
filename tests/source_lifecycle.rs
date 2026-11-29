@@ -77,17 +77,20 @@ fn Creator() -> MountResult<MountPlan> {
 }
 
 #[test]
-fn signal_creation_outside_an_owner_is_a_contained_handler_panic() {
+fn signal_creation_outside_an_owner_is_a_typed_turn_error() {
     let mut app = Runtime::new();
     app.mount(|| view! { <Creator /> }).expect("mount");
     let before = app.live_signals();
+    let slots = app.storage_report().signal_slots;
     let report = app
         .click_label("make")
-        .expect("the creation panic is contained in the turn");
+        .expect("the rejected creation is contained in the turn");
     assert!(
         matches!(
             report.errors(),
-            [TurnError::HandlerPanicked(panic)] if panic.message().contains("must run under an owner")
+            [TurnError::Creation(CreationError::NoOwner {
+                phase: Phase::Event
+            })]
         ),
         "unexpected errors: {:?}",
         report.errors()
@@ -96,6 +99,11 @@ fn signal_creation_outside_an_owner_is_a_contained_handler_panic() {
         app.live_signals(),
         before,
         "the rejected signal never becomes an unowned resource"
+    );
+    assert_eq!(
+        app.storage_report().signal_slots,
+        slots,
+        "the rejected creation allocates no slot"
     );
 }
 

@@ -939,7 +939,28 @@ pub enum WindowError {
     Close(CloseError),
     /// 命令注册或派发失败。
     Command(CommandError),
+    /// 窗口挂载、首帧刷新或确认窗口 show 失败。
+    ///
+    /// 确认关闭的 Pending 分支会立即结算确认窗口的 show；该 show 的
+    /// factory/首帧刷新失败（包括内层 [`MountError::Creation`]）经本变体
+    /// 返回，父窗口按 Deny 结算。处理器自身的创建拒绝使用
+    /// [`WindowError::Creation`]。
     Mount(MountError),
+    /// 关闭处理器或 owner cleanup 中的 Signal/Memo 创建被拒绝。
+    ///
+    /// 窗口生命周期取决于发生位置：
+    /// - [`Runtime::request_close_from`](crate::Runtime::request_close_from) 的
+    ///   Confirm close handler：错误撤销 close epoch，窗口保持打开；
+    /// - [`Runtime::close_window`](crate::Runtime::close_window) 或确认结算的
+    ///   owner cleanup：错误在窗口已经关闭之后产生，只描述 cleanup 违反，
+    ///   调用方不得把窗口视为仍然存活；
+    /// - [`Runtime::quit`](crate::Runtime::quit)：同一 cleanup 拒绝作为会话
+    ///   错误返回，原生宿主把它降级为诊断并继续收尾。
+    ///
+    /// 关闭/cleanup 同时记录 Context 或 Write 错误时，入口只有一个 typed
+    /// 错误通道，按 Creation → Context → Write 的优先级返回；其余错误已
+    /// 消费，不会留给之后无关的刷新。
+    Creation(crate::owner::CreationError),
 }
 
 impl fmt::Display for WindowError {
@@ -969,6 +990,7 @@ impl fmt::Display for WindowError {
             Self::Close(error) => write!(f, "{error}"),
             Self::Command(error) => write!(f, "{error}"),
             Self::Mount(error) => write!(f, "{error}"),
+            Self::Creation(error) => write!(f, "reactive creation rejected: {error}"),
         }
     }
 }
@@ -980,6 +1002,7 @@ impl std::error::Error for WindowError {
             Self::Close(error) => Some(error),
             Self::Command(error) => Some(error),
             Self::Mount(error) => Some(error),
+            Self::Creation(error) => Some(error),
             _ => None,
         }
     }

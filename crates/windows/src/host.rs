@@ -1285,6 +1285,13 @@ impl Host {
 
     /// 显示目录窗口：未打开时挂载并创建 HWND；已打开时聚焦或从隐藏恢复。
     ///
+    /// 这是调用方直接发起的窗口请求。窗口打开失败时错误原样以
+    /// [`HostError::Open`] 返回，包括 factory/首帧刷新记录的创建拒绝
+    /// （`WindowError::Mount(MountError::Creation(_))`）：窗口没有打开，
+    /// 调用方需要知道原因。消息循环内部没有调用方可以接收错误的路径
+    /// （排队窗口请求、会话动作、显式 close、quit、托盘恢复）改用
+    /// [`cleanup_channel_error`] 只把 cleanup 通道的契约错误降级为诊断。
+    ///
     /// 失败的挂载也可能在释放 owner 时产生诊断（例如 cleanup panic）；
     /// 排空发生在错误返回之前，诊断不会跨 turn 残留。
     pub fn show(&mut self, key: &'static str) -> Result<WindowCtx, HostError> {
@@ -1317,13 +1324,33 @@ impl Host {
     ///
     /// 直接关闭待决父窗口会连同确认窗口一起释放，被延迟的窗口所有权交付随
     /// 窗口取消而丢弃；这里立即重驱动，让任务状态在同一回合内结算。
+    ///
+    /// cleanup 里被拒绝的 Signal/Memo 创建与 Context/Write 错误记入诊断：
+    /// 窗口**已经关闭**，错误只描述 cleanup 契约违反，宿主仍需同步原生
+    /// 状态。这与消息循环里排队窗口请求、会话请求与 quit 的降级策略一致；
+    /// 显式 [`Host::show`] 是调用方的直接请求，其窗口错误仍原样返回。
     pub fn close(&mut self, key: &str) -> Result<(), HostError> {
         let ctx = self.window_ctx(key)?;
-        let result = self.runtime.close_window(ctx).map_err(HostError::Close);
+        let result = self.runtime.close_window(ctx);
         // 关闭释放 activation 的 owner；cleanup panic 属于这个窗口的 turn。
         // 失败路径也先排空，错误返回前诊断已经进入公开队列。
         self.drain_runtime_diagnostics(Some(ctx.key()));
-        result?;
+        match result {
+            Ok(()) => {}
+            Err(WindowError::Creation(error)) => {
+                self.note_window_diagnostic(
+                    ctx.key(),
+                    format!("reactive creation rejected: {error}"),
+                );
+            }
+            Err(WindowError::Mount(error)) if cleanup_channel_error(&error) => {
+                self.note_window_diagnostic(
+                    ctx.key(),
+                    format!("owner cleanup failed after close: {error}"),
+                );
+            }
+            Err(error) => return Err(HostError::Close(error)),
+        }
         self.redrive_deferred_deliveries()?;
         self.sync_windows()?;
         self.focus_native_focused_window()?;
@@ -1543,10 +1570,23 @@ impl Host {
         let Some(key) = key else {
             return Ok(());
         };
-        let result = self.runtime.show(key).map_err(HostError::Open);
+        // 托盘回调没有调用方可以接收错误；cleanup 通道的契约违反只记诊断，
+        // 与排队窗口请求和会话动作的降级策略一致。其它打开失败仍是宿主错误。
+        let result = self.runtime.show(key);
         // 恢复失败也先排空这次 show 产生的诊断，再返回错误。
         self.drain_runtime_diagnostics(Some(key));
-        result?;
+        match result {
+            Ok(_) => {}
+            Err(WindowError::Creation(error)) => {
+                self.note_window_diagnostic(key, format!("reactive creation rejected: {error}"));
+                return Ok(());
+            }
+            Err(WindowError::Mount(error)) if cleanup_channel_error(&error) => {
+                self.note_window_diagnostic(key, format!("tray restore failed: {error}"));
+                return Ok(());
+            }
+            Err(error) => return Err(HostError::Open(error)),
+        }
         // runtime 的 show 对已打开窗口只更新焦点；用户最小化的原生窗口要先
         // 恢复图标状态，否则点击托盘只会让一个仍最小化的窗口“获得焦点”。
         if self.show_windows
@@ -1768,6 +1808,20 @@ impl Host {
                 self.note_window_diagnostic(window, format!("close handler panicked: {panic}"));
                 check_ready = true;
             }
+            Err(WindowError::Creation(error)) => {
+                self.note_diagnostic(format!("reactive creation rejected: {error}"));
+                // 降级的请求仍可能关闭了确认窗口并解除 close epoch。
+                check_ready = true;
+            }
+            // 排队请求的应用契约违反不是宿主级故障：目标窗口保持关闭，
+            // 记录诊断并继续消息循环。Creation 既可能以顶层
+            // `WindowError::Creation`（handler/cleanup）出现，也可能包在
+            // `Mount` 里（排队 Show 的 factory/首帧刷新）。这与显式
+            // close/quit 的降级策略一致，避免一个应用 bug 结束整个会话。
+            Err(WindowError::Mount(error)) if cleanup_channel_error(&error) => {
+                self.note_diagnostic(format!("window request failed: {error}"));
+                check_ready = true;
+            }
             Err(error) => {
                 first_error.get_or_insert(HostError::WindowState(error));
                 check_ready = true;
@@ -1777,6 +1831,19 @@ impl Host {
             Ok(count) => {
                 applied += count;
                 check_ready = check_ready || count > 0;
+            }
+            // 会话动作（Show 或 Quit）里的窗口关闭/cleanup 契约违反不是
+            // 宿主级故障：目标窗口已经关闭或保持关闭，记录诊断并继续消息
+            // 循环。消息不点名 quit——同一条通道也承载非 quit 的 Show。
+            Err(SessionError::Window(WindowError::Creation(error))) => {
+                self.note_diagnostic(format!("session window request failed: {error}"));
+                check_ready = true;
+            }
+            Err(SessionError::Window(WindowError::Mount(error)))
+                if cleanup_channel_error(&error) =>
+            {
+                self.note_diagnostic(format!("session window request failed: {error}"));
+                check_ready = true;
             }
             Err(error) => {
                 first_error.get_or_insert(HostError::Session(error));
@@ -2117,6 +2184,14 @@ impl Host {
             }
             Err(WindowError::Close(CloseError::HandlerPanicked { window: _, panic })) => {
                 self.note_window_diagnostic(key, format!("close handler panicked: {panic}"));
+            }
+            Err(WindowError::Creation(error)) => {
+                self.note_window_diagnostic(key, format!("reactive creation rejected: {error}"));
+            }
+            // close handler 里并发的创建/Context/Write 错误已经撤销 epoch，
+            // 窗口保持打开；它不是致命的宿主失败。
+            Err(WindowError::Mount(error)) if cleanup_channel_error(&error) => {
+                self.note_window_diagnostic(key, format!("close handler failed: {error}"));
             }
             Err(error) => {
                 self.deferred_error.get_or_insert(HostError::Close(error));
@@ -3631,7 +3706,12 @@ impl Host {
         self.dispatch_menu_command(window.ctx, command.id(), source)
     }
 
-    /// 求值一次菜单状态；回调 panic 用声明默认值继续，菜单保持原状。
+    /// 求值一次菜单状态；回调 panic 或隐式创建拒绝用声明默认值继续。
+    ///
+    /// 菜单状态是只读查询：handler panic 与 `Creation` 都是应用契约违反，
+    /// 不是宿主级故障。宿主记录诊断并保持声明状态，消息循环继续；其他
+    /// 错误（例如只读作用域下的写入）仍作为 typed `HostError::MenuState`
+    /// 交给调用方。
     fn menu_state_or_default(
         &mut self,
         window: WindowCtx,
@@ -3644,6 +3724,13 @@ impl Host {
                 self.note_window_diagnostic(
                     window.key(),
                     format!("menu state handler panicked: {panic}"),
+                );
+                Ok(command.default_state())
+            }
+            Err(MenuStateError::Creation(error)) => {
+                self.note_window_diagnostic(
+                    window.key(),
+                    format!("menu state creation rejected: {error}"),
                 );
                 Ok(command.default_state())
             }
@@ -4256,6 +4343,18 @@ impl Host {
                         self.note_window_diagnostic(
                             window.ctx.key(),
                             format!("close handler panicked: {panic}"),
+                        );
+                    }
+                    WindowError::Creation(error) => {
+                        self.note_window_diagnostic(
+                            window.ctx.key(),
+                            format!("reactive creation rejected: {error}"),
+                        );
+                    }
+                    WindowError::Mount(error) if cleanup_channel_error(&error) => {
+                        self.note_window_diagnostic(
+                            window.ctx.key(),
+                            format!("close handler failed: {error}"),
                         );
                     }
                     error => return Err(HostError::Close(error)),
@@ -5981,6 +6080,10 @@ pub enum HostError {
     /// 宿主没有这个目录键的原生窗口。
     UnknownWindow(String),
     /// 打开或显示窗口失败。
+    ///
+    /// 显式 [`Host::show`] 与启动时显示 primary 会把所有窗口错误原样返回；
+    /// 消息循环内部路径只降级 cleanup 通道的契约错误为诊断（见
+    /// [`Host::show`] 的说明）。
     Open(WindowError),
     /// 关闭窗口并释放 activation 失败。
     Close(WindowError),
@@ -6068,6 +6171,24 @@ impl fmt::Display for HostError {
 }
 
 impl Error for HostError {}
+
+/// 窗口关闭、刷新或排队请求后 `cleanup`/创建通道里的契约错误。
+///
+/// `Creation` 是 cleanup/handler/factory 违反创建守卫，`Mount(Context/Write)`
+/// 是同一结算里的只读或写入拒绝。错误发生时窗口状态**未必**已经提交：
+/// 显式关闭与 cleanup 路径上窗口已经关闭，但排队请求的 `Show` 可能在
+/// factory 或首帧刷新失败时保持关闭
+/// （`a_queued_open_with_a_creation_rejection_is_a_diagnostic`）。两类都是
+/// 应用契约违反而非宿主级故障；消息循环内的驱动路径（排队窗口请求、会话
+/// 动作、显式 close、quit）把它们降级为诊断，避免一个应用 bug 结束整个
+/// 会话。调用方直接发起的 [`Host::show`] 例外：窗口没有打开时，错误原样
+/// 返回。
+fn cleanup_channel_error(error: &MountError) -> bool {
+    matches!(
+        error,
+        MountError::Creation(_) | MountError::Context { .. } | MountError::Write(_)
+    )
+}
 
 /// 从目录声明构建窗口菜单；空声明不创建原生菜单栏，也不占非客户区。
 fn build_window_menu(
@@ -17007,6 +17128,423 @@ mod tests {
     }
 
     #[test]
+    fn a_queued_open_with_a_creation_rejection_is_a_diagnostic() {
+        let mut runtime = Runtime::new();
+        runtime
+            .declare_windows(|catalog| {
+                catalog.window(WindowSpec::new(MAIN).primary(), |window| {
+                    view! {
+                        <button
+                            aria:label="later"
+                            on:click={move || {
+                                window.request_show("details").expect("queue the show");
+                            }}
+                        >"Later"</button>
+                    }
+                })?;
+                catalog.window(WindowSpec::new("details"), |_| {
+                    // factory 处于 Setup + owner：memo 创建合法；首次读取在
+                    // Memo 阶段计算，其中的隐式创建被拒绝。
+                    let probe = memo(|| {
+                        let _rejected = signal(1_u32);
+                        1_i32
+                    });
+                    let _ = probe.get();
+                    view! { <text>"details"</text> }
+                })?;
+                Ok(())
+            })
+            .expect("catalog");
+        let mut host = Host::open(runtime, HostConfig::hidden()).expect("open the host");
+        host.runtime
+            .click_label("later")
+            .expect("queue the window request");
+        host.settle_requests()
+            .expect("the queued open's creation rejection is downgraded to a diagnostic");
+        assert!(
+            host.hwnd("details").is_none(),
+            "the rejected window stays closed"
+        );
+        let diagnostics = host.take_diagnostics();
+        assert!(
+            diagnostics
+                .iter()
+                .filter_map(HostDiagnostic::note)
+                .any(|message| message.contains("reactive creation rejected")),
+            "the creation rejection is surfaced: {diagnostics:?}"
+        );
+        assert!(host.runtime.presentation().is_ok(), "the session survives");
+    }
+
+    #[test]
+    fn a_creating_cleanup_on_explicit_close_is_a_diagnostic_and_syncs_native_state() {
+        let mut runtime = Runtime::new();
+        runtime
+            .declare_windows(|catalog| {
+                catalog.window(WindowSpec::new(MAIN).primary(), |_| {
+                    on_cleanup(|| {
+                        let _rejected = signal(1_u32);
+                    });
+                    view! { <text>"closing"</text> }
+                })?;
+                Ok(())
+            })
+            .expect("declare the creating cleanup host");
+        let mut host = Host::open(runtime, HostConfig::hidden()).expect("open the host");
+        host.render().expect("render the primary window");
+        assert!(host.hwnd(MAIN).is_some(), "the window has a native handle");
+
+        host.close(MAIN)
+            .expect("the cleanup creation rejection is downgraded to a diagnostic");
+        assert!(
+            host.hwnd(MAIN).is_none(),
+            "the native window is destroyed after the downgraded close error"
+        );
+        assert!(
+            host.runtime.windows().is_empty(),
+            "the activation is released"
+        );
+        let diagnostics = host.take_diagnostics();
+        assert!(
+            diagnostics
+                .iter()
+                .filter_map(HostDiagnostic::note)
+                .any(|message| message.contains("reactive creation rejected")),
+            "the cleanup rejection is surfaced: {diagnostics:?}"
+        );
+    }
+
+    #[test]
+    fn a_deny_reply_with_a_creating_cleanup_is_a_diagnostic_and_keeps_the_parent() {
+        const CONFIRM: &str = "confirm";
+        let mut runtime = Runtime::new();
+        runtime
+            .declare_windows(|catalog| {
+                catalog.window(
+                    WindowSpec::new(MAIN)
+                        .primary()
+                        .close_policy(ClosePolicy::Confirm),
+                    |window| {
+                        window
+                            .on_close(move |_| {
+                                window.request_show(CONFIRM).expect("show the confirmation");
+                                CloseOutcome::Pending
+                            })
+                            .expect("register the close handler");
+                        view! { <text>"parent"</text> }
+                    },
+                )?;
+                catalog.window(WindowSpec::new(CONFIRM).confirmation_for(MAIN), |window| {
+                    let request = window
+                        .close_request()
+                        .expect("read the close request")
+                        .expect("a pending epoch");
+                    on_cleanup(|| {
+                        let _rejected = signal(1_u32);
+                    });
+                    view! {
+                        <view>
+                            <button
+                                aria:label="Deny"
+                                on:click=move || request.deny().expect("deny")
+                            >"Deny"</button>
+                        </view>
+                    }
+                })?;
+                Ok(())
+            })
+            .expect("declare the confirmation catalog");
+        let mut host = Host::open(runtime, HostConfig::hidden()).expect("open the host");
+        host.render().expect("render the primary window");
+        send_msg(
+            &mut host,
+            MSG {
+                message: WM_CLOSE,
+                ..Default::default()
+            },
+        );
+        assert!(host.hwnd(CONFIRM).is_some(), "the confirmation is open");
+
+        click_label_in(&mut host, CONFIRM, "Deny");
+        assert!(
+            host.hwnd(CONFIRM).is_none(),
+            "the confirmation native window is destroyed after the downgraded deny"
+        );
+        assert!(host.hwnd(MAIN).is_some(), "the parent stays open");
+        assert!(host.windows[MAIN].enabled, "deny restores parent input");
+        let diagnostics = host.take_diagnostics();
+        assert!(
+            diagnostics
+                .iter()
+                .filter_map(HostDiagnostic::note)
+                .any(|message| message.contains("reactive creation rejected")),
+            "the cleanup rejection is surfaced: {diagnostics:?}"
+        );
+    }
+
+    #[test]
+    fn a_quit_with_a_creating_cleanup_is_a_diagnostic_and_closes_native_windows() {
+        let mut runtime = Runtime::new();
+        let session = runtime.session();
+        runtime
+            .declare_windows(move |catalog| {
+                catalog.window(WindowSpec::new(MAIN).primary(), move |_| {
+                    on_cleanup(|| {
+                        let _rejected = signal(1_u32);
+                    });
+                    view! {
+                        <view>
+                            <button
+                                aria:label="quit"
+                                on:click={move || session.request_quit().expect("queue the quit")}
+                            >"Quit"</button>
+                        </view>
+                    }
+                })?;
+                Ok(())
+            })
+            .expect("declare the quit host");
+        let mut host = Host::open(runtime, HostConfig::hidden()).expect("open the host");
+        host.render().expect("render the primary window");
+        assert!(host.hwnd(MAIN).is_some(), "the window has a native handle");
+
+        click_label_in(&mut host, MAIN, "quit");
+        assert!(
+            host.hwnd(MAIN).is_none(),
+            "quit destroys the native window after the downgraded cleanup error"
+        );
+        assert!(!host.runtime.session_alive(), "the session ended");
+        assert!(
+            host.runtime.windows().is_empty(),
+            "no activation survives quit"
+        );
+        let diagnostics = host.take_diagnostics();
+        assert!(
+            diagnostics
+                .iter()
+                .filter_map(HostDiagnostic::note)
+                .any(|message| {
+                    message.contains("session window request failed")
+                        && message.contains("owner cleanup")
+                }),
+            "the quit cleanup rejection is surfaced: {diagnostics:?}"
+        );
+    }
+
+    #[test]
+    fn an_owner_cleanup_write_on_explicit_close_is_a_diagnostic_and_syncs_native_state() {
+        let mut runtime = Runtime::new();
+        runtime
+            .declare_windows(|catalog| {
+                catalog.window(WindowSpec::new(MAIN).primary(), |_| {
+                    // setup 阶段登记的合法资源；cleanup 里的写入被拒绝，
+                    // 关闭入口以 Mount(Context) 报告它。
+                    let sink = signal(0_i32);
+                    on_cleanup(move || sink.set(1));
+                    view! { <text>"closing"</text> }
+                })?;
+                Ok(())
+            })
+            .expect("declare the writing cleanup host");
+        let mut host = Host::open(runtime, HostConfig::hidden()).expect("open the host");
+        host.render().expect("render the primary window");
+        assert!(host.hwnd(MAIN).is_some(), "the window has a native handle");
+
+        host.close(MAIN)
+            .expect("the cleanup write fault is downgraded to a diagnostic");
+        assert!(
+            host.hwnd(MAIN).is_none(),
+            "the native window is destroyed after the downgraded close error"
+        );
+        assert!(
+            host.runtime.windows().is_empty(),
+            "the activation is released"
+        );
+        let diagnostics = host.take_diagnostics();
+        assert!(
+            diagnostics
+                .iter()
+                .filter_map(HostDiagnostic::note)
+                .any(|message| message.contains("owner cleanup failed after close")),
+            "the cleanup write fault is surfaced: {diagnostics:?}"
+        );
+    }
+
+    #[test]
+    fn an_owner_cleanup_write_during_quit_is_a_diagnostic_and_closes_native_windows() {
+        let mut runtime = Runtime::new();
+        let session = runtime.session();
+        runtime
+            .declare_windows(move |catalog| {
+                catalog.window(WindowSpec::new(MAIN).primary(), move |_| {
+                    let sink = signal(0_i32);
+                    on_cleanup(move || sink.set(1));
+                    view! {
+                        <view>
+                            <button
+                                aria:label="quit"
+                                on:click={move || session.request_quit().expect("queue the quit")}
+                            >"Quit"</button>
+                        </view>
+                    }
+                })?;
+                Ok(())
+            })
+            .expect("declare the writing cleanup host");
+        let mut host = Host::open(runtime, HostConfig::hidden()).expect("open the host");
+        host.render().expect("render the primary window");
+        assert!(host.hwnd(MAIN).is_some(), "the window has a native handle");
+
+        click_label_in(&mut host, MAIN, "quit");
+        assert!(
+            host.hwnd(MAIN).is_none(),
+            "quit destroys the native window after the downgraded cleanup error"
+        );
+        assert!(!host.runtime.session_alive(), "the session ended");
+        assert!(
+            host.runtime.windows().is_empty(),
+            "no activation survives quit"
+        );
+        let diagnostics = host.take_diagnostics();
+        assert!(
+            diagnostics
+                .iter()
+                .filter_map(HostDiagnostic::note)
+                .any(|message| message.contains("session window request failed")),
+            "the quit cleanup write fault is surfaced: {diagnostics:?}"
+        );
+    }
+
+    #[test]
+    fn a_close_handler_write_is_a_diagnostic_and_keeps_native_state_synced() {
+        const CONFIRM: &str = "confirm";
+        let mut runtime = Runtime::new();
+        runtime
+            .declare_windows(|catalog| {
+                catalog.window(
+                    WindowSpec::new(MAIN)
+                        .primary()
+                        .close_policy(ClosePolicy::Confirm),
+                    |window| {
+                        // 处理器首次读取 memo 时在 Memo 阶段写入；被拒绝的
+                        // fault 撤销 epoch，宿主把 Mount(Context) 降级。
+                        let sink = signal(0_i32);
+                        let lazy = memo(move || {
+                            sink.set(1_i32);
+                            1_i32
+                        });
+                        window
+                            .on_close(move |_| {
+                                let _ = lazy.get();
+                                CloseOutcome::Pending
+                            })
+                            .expect("register the close handler");
+                        view! { <view><text>"parent"</text></view> }
+                    },
+                )?;
+                catalog.window(WindowSpec::new(CONFIRM).confirmation_for(MAIN), |_| {
+                    view! { <view><text>"confirm"</text></view> }
+                })?;
+                Ok(())
+            })
+            .expect("declare the closing catalog");
+        let mut host = Host::open(runtime, HostConfig::hidden()).expect("open the host");
+        host.render().expect("render the primary window");
+
+        send_msg(
+            &mut host,
+            MSG {
+                message: WM_CLOSE,
+                ..Default::default()
+            },
+        );
+        assert!(host.hwnd(MAIN).is_some(), "the parent stays open");
+        assert!(host.hwnd(CONFIRM).is_none(), "no confirmation was shown");
+        assert!(host.windows[MAIN].enabled, "the parent stays enabled");
+        assert!(
+            host.runtime.window_accepts_input(host.windows[MAIN].ctx),
+            "the close epoch is aborted"
+        );
+        let diagnostics = host.take_diagnostics();
+        assert!(
+            diagnostics
+                .iter()
+                .filter_map(HostDiagnostic::note)
+                .any(|message| message.contains("close handler failed")),
+            "the close-handler write fault is surfaced: {diagnostics:?}"
+        );
+    }
+
+    #[test]
+    fn an_escape_deny_with_a_writing_confirmation_cleanup_is_a_close_handler_diagnostic() {
+        const CONFIRM: &str = "confirm";
+        let mut runtime = Runtime::new();
+        runtime
+            .declare_windows(|catalog| {
+                catalog.window(
+                    WindowSpec::new(MAIN)
+                        .primary()
+                        .close_policy(ClosePolicy::Confirm),
+                    |window| {
+                        window
+                            .on_close(move |_| {
+                                window.request_show(CONFIRM).expect("show the confirmation");
+                                CloseOutcome::Pending
+                            })
+                            .expect("register the close handler");
+                        view! { <view><text>"parent"</text></view> }
+                    },
+                )?;
+                catalog.window(WindowSpec::new(CONFIRM).confirmation_for(MAIN), |_| {
+                    let sink = signal(0_i32);
+                    on_cleanup(move || sink.set(1));
+                    view! { <view><text>"confirm"</text></view> }
+                })?;
+                Ok(())
+            })
+            .expect("declare the closing catalog");
+        let mut host = Host::open(runtime, HostConfig::hidden()).expect("open the host");
+        host.render().expect("render the primary window");
+        send_msg(
+            &mut host,
+            MSG {
+                message: WM_CLOSE,
+                ..Default::default()
+            },
+        );
+        assert!(host.hwnd(CONFIRM).is_some(), "the confirmation is open");
+        assert!(!host.windows[MAIN].enabled, "the parent is disabled");
+
+        send_msg_in(
+            &mut host,
+            CONFIRM,
+            MSG {
+                message: WM_KEYDOWN,
+                wParam: WPARAM(VK_ESCAPE.0 as usize),
+                ..Default::default()
+            },
+        );
+        assert!(
+            host.hwnd(CONFIRM).is_none(),
+            "the confirmation native window is destroyed after the downgraded deny"
+        );
+        assert!(host.hwnd(MAIN).is_some(), "the parent stays open");
+        assert!(host.windows[MAIN].enabled, "deny restores parent input");
+        assert!(
+            host.runtime.window_accepts_input(host.windows[MAIN].ctx),
+            "deny releases the pending epoch"
+        );
+        let diagnostics = host.take_diagnostics();
+        assert!(
+            diagnostics
+                .iter()
+                .filter_map(HostDiagnostic::note)
+                .any(|message| message.contains("close handler failed")),
+            "the confirmation cleanup write is surfaced: {diagnostics:?}"
+        );
+    }
+
+    #[test]
     fn wm_close_on_a_confirm_window_opens_a_disabled_prompt() {
         let mut host = open_confirm_host();
         send_msg(
@@ -19443,6 +19981,64 @@ mod tests {
                 .filter_map(HostDiagnostic::note)
                 .any(|message| message.contains("menu state boom")),
             "the panic is surfaced: {diagnostics:?}"
+        );
+        assert_eq!(
+            menu_state_at(file, clear),
+            MF_GRAYED.0 | MF_CHECKED.0,
+            "the declared state stays in effect"
+        );
+        assert!(host.runtime.presentation().is_ok(), "the session survives");
+    }
+
+    #[test]
+    fn a_menu_state_creation_rejection_keeps_the_declared_state_and_the_loop() {
+        let mut runtime = Runtime::new();
+        runtime
+            .declare_windows(move |catalog| {
+                catalog.window(WindowSpec::new(MAIN).primary(), move |window| {
+                    window
+                        .on_command("file.clear", |_| {})
+                        .expect("register file.clear");
+                    window
+                        .on_menu_state(|command| {
+                            let _rejected = signal(1_u32);
+                            command.default_state()
+                        })
+                        .expect("register the menu state handler");
+                    view! { <view /> }
+                })?;
+                catalog.menu(
+                    MAIN,
+                    MenuSpec::new().submenu(
+                        "File",
+                        MenuSpec::new().item(
+                            MenuCommand::new("file.clear", "Clear")
+                                .enabled(false)
+                                .checked(true),
+                        ),
+                    ),
+                )?;
+                Ok(())
+            })
+            .expect("declare the menu state creation host");
+        let mut host = Host::open(runtime, HostConfig::hidden()).expect("open the host");
+        let hwnd = host.hwnd(MAIN).expect("a live window");
+        let menu = unsafe { GetMenu(hwnd) };
+        let file = unsafe { GetSubMenu(menu, 0) };
+        let clear = unsafe { GetMenuItemID(file, 0) };
+
+        host.handle_message(hwnd, WM_INITMENUPOPUP, WPARAM(file.0 as usize), LPARAM(0));
+        assert!(
+            host.deferred_error.take().is_none(),
+            "a menu state creation rejection is a diagnostic, not a message-loop error"
+        );
+        let diagnostics = host.take_diagnostics();
+        assert!(
+            diagnostics
+                .iter()
+                .filter_map(HostDiagnostic::note)
+                .any(|message| message.contains("menu state creation rejected")),
+            "the rejection is surfaced: {diagnostics:?}"
         );
         assert_eq!(
             menu_state_at(file, clear),
@@ -22098,5 +22694,105 @@ mod tests {
             host.context_menu_presenter.is_some(),
             "an undeclared window does not consume the presenter"
         );
+    }
+
+    // ---- #407 review: one downgrade policy across host entry points ----
+
+    /// 显式 `Host::show` 是调用方的直接请求：窗口没有打开时错误原样返回，
+    /// 包括 factory/首帧刷新记录的创建拒绝；不降级为诊断。
+    #[test]
+    fn an_explicit_show_returns_a_creation_rejection_to_the_caller() {
+        let mut runtime = Runtime::new();
+        runtime
+            .declare_windows(|catalog| {
+                catalog.window(WindowSpec::new(MAIN).primary(), |_| view! { <view /> })?;
+                catalog.window(WindowSpec::new("bad"), |_| {
+                    // factory 处于 Setup + owner：memo 创建合法；首次读取在
+                    // Memo 阶段计算，其中的隐式创建被拒绝。
+                    let probe = memo(|| {
+                        let _rejected = signal(1_u32);
+                        1_i32
+                    });
+                    let _ = probe.get();
+                    view! { <text>"bad"</text> }
+                })?;
+                Ok(())
+            })
+            .expect("declare the catalog");
+        let mut host = Host::open(runtime, HostConfig::hidden()).expect("open the host");
+        let error = host
+            .show("bad")
+            .expect_err("the explicit show reports the failed open");
+        assert!(
+            matches!(
+                error,
+                HostError::Open(WindowError::Mount(MountError::Creation(_)))
+            ),
+            "the typed creation rejection reaches the caller: {error:?}"
+        );
+        assert!(
+            host.take_diagnostics().is_empty(),
+            "the explicit path does not downgrade the error to a diagnostic"
+        );
+        assert!(
+            host.hwnd("bad").is_none(),
+            "the rejected window stays closed"
+        );
+    }
+
+    /// 会话动作里的 Show 没有调用方可以接收错误：cleanup 通道的创建拒绝
+    /// 只记诊断。消息不再点名 quit，因为同一通道也承载非 quit 的 Show。
+    #[test]
+    fn a_session_show_creation_rejection_uses_a_neutral_diagnostic() {
+        let mut runtime = Runtime::new();
+        let session = runtime.session();
+        runtime
+            .declare_windows(move |catalog| {
+                catalog.window(WindowSpec::new(MAIN).primary(), move |_| {
+                    view! {
+                        <view>
+                            <button
+                                aria:label="show-bad"
+                                on:click={move || {
+                                    session.request_show("bad").expect("queue the session show");
+                                }}
+                            >"Show"</button>
+                        </view>
+                    }
+                })?;
+                catalog.window(WindowSpec::new("bad"), |_| {
+                    let probe = memo(|| {
+                        let _rejected = signal(1_u32);
+                        1_i32
+                    });
+                    let _ = probe.get();
+                    view! { <text>"bad"</text> }
+                })?;
+                Ok(())
+            })
+            .expect("declare the catalog");
+        let mut host = Host::open(runtime, HostConfig::hidden()).expect("open the host");
+        host.render().expect("render the primary window");
+        click_label_in(&mut host, MAIN, "show-bad");
+        assert!(
+            host.hwnd("bad").is_none(),
+            "the rejected window stays closed"
+        );
+        let diagnostics = host.take_diagnostics();
+        assert!(
+            diagnostics
+                .iter()
+                .filter_map(HostDiagnostic::note)
+                .any(|message| message.contains("session window request failed")),
+            "the session rejection is surfaced: {diagnostics:?}"
+        );
+        assert!(
+            diagnostics
+                .iter()
+                .filter_map(HostDiagnostic::note)
+                .all(|message| !message.contains("during quit")),
+            "a non-quit Show is not described as quit: {diagnostics:?}"
+        );
+        assert!(host.runtime.presentation().is_ok(), "the session survives");
     }
 }
