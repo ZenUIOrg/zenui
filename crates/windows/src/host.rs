@@ -2740,9 +2740,11 @@ impl Host {
     /// 把运行时自上一个 turn 以来记录的开发诊断挂到正确的窗口上。
     ///
     /// 运行时在产生诊断的生命周期动作（`show`/`hide`/关闭/确认协议）里
-    /// 记录窗口键，排空时优先使用它；窗口 turn 内的刷新、任务交付与宿主
-    /// 接管前的挂载没有运行时归属，退回调用方给出的 `window`。这样结算队列
-    /// 里的 `Show`/`Close` 诊断不会因为结算本身是应用级 turn 而丢失窗口。
+    /// 记录窗口键，排空时优先使用它；窗口 turn 内的刷新与任务交付没有
+    /// 运行时归属，退回调用方给出的 `window`。宿主接管前的目录窗口挂载
+    /// 在运行时队列里仍带自己的目录键，但 `Host::open` 的启动排空会整体
+    /// 取走它们并在公开队列里报告为无窗口，不经过这里。这样结算队列里的
+    /// `Show`/`Close` 诊断不会因为结算本身是应用级 turn 而丢失窗口。
     fn drain_runtime_diagnostics(&mut self, window: Option<&'static str>) {
         for (attributed, diagnostic) in self.runtime.take_diagnostics_with_windows() {
             self.push_diagnostic(HostDiagnostic::runtime_diagnostic(

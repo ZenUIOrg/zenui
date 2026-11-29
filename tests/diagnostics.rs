@@ -6,6 +6,9 @@
 //! Runtime 固定 `show` 挂载与 `close_window` 释放 owner 的归属，并验证显式
 //! 排空与刷新报告共享同一条恰好一次交付的队列。
 
+use std::cell::RefCell;
+use std::rc::Rc;
+
 use zenui::RuntimeDiagnostic;
 use zenui::prelude::*;
 
@@ -288,5 +291,219 @@ fn a_close_attributes_cleanup_panics_to_the_closed_window() {
     assert!(
         app.take_diagnostics().is_empty(),
         "the explicit drains share one queue"
+    );
+}
+
+/// 两个 cleanup 抛出不同消息，用于验证同窗口内不同诊断都保留。
+#[component]
+fn FirstPanickingCleanup() -> MountResult<MountPlan> {
+    on_cleanup(|| panic!("first cleanup boom"));
+    view! { <text>"first"</text> }
+}
+
+#[component]
+fn SecondPanickingCleanup() -> MountResult<MountPlan> {
+    on_cleanup(|| panic!("second cleanup boom"));
+    view! { <text>"second"</text> }
+}
+
+#[test]
+fn identical_cleanup_panics_in_one_window_are_reported_once() {
+    let mut app = Runtime::new();
+    app.declare_windows(|catalog| {
+        catalog.window(WindowSpec::new("main").primary(), |_| {
+            view! {
+                <view>
+                    <PanickingCleanup />
+                    <PanickingCleanup />
+                </view>
+            }
+        })
+    })
+    .expect("declare the window");
+    let main = app.show("main").expect("show the window");
+    assert!(app.take_diagnostics().is_empty(), "mounting is clean");
+
+    // 同一窗口的两个 cleanup 抛出同一条消息；同一窗口键下同值只保留一条。
+    app.close_window(main).expect("close the window");
+    let diagnostics = app.take_diagnostics_with_windows();
+    assert_eq!(
+        diagnostics.len(),
+        1,
+        "identical cleanup panics in one window are one entry: {diagnostics:?}"
+    );
+    assert!(
+        matches!(
+            &diagnostics[0],
+            (Some("main"), RuntimeDiagnostic::CleanupPanicked(panic))
+                if panic.message() == "headless close cleanup boom"
+        ),
+        "the surviving panic keeps the window key: {diagnostics:?}"
+    );
+    assert!(
+        app.take_diagnostics().is_empty(),
+        "the explicit drains share one queue"
+    );
+}
+
+#[test]
+fn distinct_cleanup_panics_in_one_window_all_survive() {
+    let mut app = Runtime::new();
+    app.declare_windows(|catalog| {
+        catalog.window(WindowSpec::new("main").primary(), |_| {
+            view! {
+                <view>
+                    <FirstPanickingCleanup />
+                    <SecondPanickingCleanup />
+                </view>
+            }
+        })
+    })
+    .expect("declare the window");
+    let main = app.show("main").expect("show the window");
+    assert!(app.take_diagnostics().is_empty(), "mounting is clean");
+
+    // 同一个窗口里消息不同的两条诊断不能只按窗口合并；去重键包含值。
+    app.close_window(main).expect("close the window");
+    let diagnostics = app.take_diagnostics_with_windows();
+    assert_eq!(
+        diagnostics.len(),
+        2,
+        "distinct same-window diagnostics all survive: {diagnostics:?}"
+    );
+    let messages: Vec<&str> = diagnostics
+        .iter()
+        .filter_map(|(window, diagnostic)| match diagnostic {
+            RuntimeDiagnostic::CleanupPanicked(panic) if matches!(window, Some("main")) => {
+                Some(panic.message())
+            }
+            _ => None,
+        })
+        .collect();
+    assert!(
+        messages.contains(&"first cleanup boom") && messages.contains(&"second cleanup boom"),
+        "both panic messages keep their own entry: {diagnostics:?}"
+    );
+}
+
+/// 重挂载复用 Signal 槽位；上一次挂载留下的句柄绑在两个文本槽上。
+#[component]
+fn StaleTextBindings(stale: Rc<RefCell<Option<Signal<String>>>>) -> MountResult<MountPlan> {
+    let fresh = signal(String::from("fresh"));
+    let previous = stale.borrow_mut().replace(fresh);
+    match previous {
+        None => view! { <text>"first mount"</text> },
+        Some(previous) => view! {
+            <view>
+                <text>{previous}</text>
+                <text>{previous}</text>
+            </view>
+        },
+    }
+}
+
+#[test]
+fn a_show_mount_stale_read_is_attributed_to_the_shown_window() {
+    let stale: Rc<RefCell<Option<Signal<String>>>> = Rc::new(RefCell::new(None));
+    let mut app = Runtime::new();
+    app.declare_windows({
+        let stale = Rc::clone(&stale);
+        move |catalog| {
+            catalog.window(WindowSpec::new("main").primary(), move |_| {
+                let stale = Rc::clone(&stale);
+                view! { <StaleTextBindings stale={stale} /> }
+            })
+        }
+    })
+    .expect("declare the window");
+
+    let first = app.show("main").expect("show the first mount");
+    assert!(
+        app.take_diagnostics_with_windows().is_empty(),
+        "the first mount has no previous handle"
+    );
+    app.close_window(first).expect("close the first mount");
+
+    // 第二次挂载复用被释放的槽位；两个旧句柄绑定都读到旧代际，但同一
+    // 窗口键下同值只保留一条，且归属是 show 的生命周期窗口。
+    app.show("main").expect("remount the payload");
+    let diagnostics = app.take_diagnostics_with_windows();
+    assert_eq!(
+        diagnostics.len(),
+        1,
+        "the reused slot is reported once per window: {diagnostics:?}"
+    );
+    assert!(
+        matches!(
+            &diagnostics[0],
+            (Some("main"), RuntimeDiagnostic::StaleSource { .. })
+        ),
+        "the show mount attributes the stale read to the shown window: {diagnostics:?}"
+    );
+}
+
+#[test]
+fn identical_stale_sources_keep_their_windows() {
+    let stale: Rc<RefCell<Option<Signal<String>>>> = Rc::new(RefCell::new(None));
+    let mut app = Runtime::new();
+    app.declare_windows({
+        let stale = Rc::clone(&stale);
+        move |catalog| {
+            catalog.window(WindowSpec::new("first").primary(), {
+                let stale = Rc::clone(&stale);
+                move |_| {
+                    let stale = Rc::clone(&stale);
+                    view! { <StaleTextBindings stale={stale} /> }
+                }
+            })?;
+            catalog.window(WindowSpec::new("second"), {
+                let stale = Rc::clone(&stale);
+                move |_| {
+                    let stale = Rc::clone(&stale);
+                    view! { <StaleTextBindings stale={stale} /> }
+                }
+            })?;
+            Ok(())
+        }
+    })
+    .expect("declare the windows");
+
+    let first = app.show("first").expect("show the first window");
+    assert!(
+        app.take_diagnostics_with_windows().is_empty(),
+        "the first mount has no previous handle"
+    );
+    app.close_window(first).expect("close the first window");
+
+    // second 复用 first 释放的槽位；first 再次挂载又复用同一槽位。两条
+    // 诊断的值相同，但记录时的窗口键不同，都不能被对方吞掉。
+    let second = app.show("second").expect("show the second window");
+    app.close_window(second).expect("close the second window");
+    app.show("first").expect("show the first window again");
+
+    let recorded: Vec<(&'static str, u32)> = app
+        .take_diagnostics_with_windows()
+        .iter()
+        .filter_map(|(window, diagnostic)| match diagnostic {
+            RuntimeDiagnostic::StaleSource { slot } => Some(((*window)?, *slot)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        recorded.len(),
+        2,
+        "both windows keep their stale source: {recorded:?}"
+    );
+    assert_eq!(
+        recorded[0].0, "second",
+        "the first recorded entry belongs to the second window: {recorded:?}"
+    );
+    assert_eq!(
+        recorded[1].0, "first",
+        "the second recorded entry belongs to the first window: {recorded:?}"
+    );
+    assert_eq!(
+        recorded[0].1, recorded[1].1,
+        "the two entries report the same reused slot: {recorded:?}"
     );
 }

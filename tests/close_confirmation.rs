@@ -391,6 +391,10 @@ fn allow_keeps_identical_cleanup_panics_for_both_group_windows() {
         ),
         "the parent keeps its own key: {diagnostics:?}"
     );
+    assert!(
+        app.take_diagnostics_with_windows().is_empty(),
+        "a second drain returns no cloned entries"
+    );
 }
 
 #[test]
