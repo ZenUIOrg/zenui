@@ -476,3 +476,73 @@ fn a_stalled_press_retry_publishes_and_reports_changed() {
         "the retry published the focus it moved"
     );
 }
+
+/// 焦点处理器让一个值绑定 memo 变脏；刷新在树阶段之前结算它时记录
+/// Context fault 并结束本轮刷新。没有新 revision，焦点移动不在宿主的
+/// 已提交帧里，按压不能为它请求显露。
+#[component]
+fn PressPreRefreshFault() -> MountResult<MountPlan> {
+    let open = signal(false);
+    let when = memo(move || open.get());
+    let armed = signal(false);
+    let tick = signal(0_i32);
+    let sink = signal(0_i32);
+    let poisoned = memo(move || {
+        let value = tick.get();
+        if armed.get() {
+            sink.set(value);
+        }
+        format!("tick={value}")
+    });
+    view! {
+        <view>
+            <text>{poisoned}</text>
+            <button aria:label="before">"Before"</button>
+            <view
+                aria:label="row"
+                on:focus={move |_event: FocusEvent| {
+                    armed.set(true);
+                    tick.set(1);
+                    open.set(true);
+                }}
+            >
+                <view aria:label="child"><text>"Child"</text></view>
+            </view>
+            <Show when={when}><PressFlushBomb /></Show>
+        </view>
+    }
+}
+
+#[test]
+fn a_press_pre_refresh_failure_requests_no_reveal_for_the_unpublished_frame() {
+    let mut app = Runtime::new();
+    app.mount(|| view! { <PressPreRefreshFault /> })
+        .expect("mount");
+    app.focus("before").expect("focus the before button");
+    let before = node_id(&app, "before");
+    let cached = app.presentation().expect("snapshot");
+    assert_eq!(cached.focus(), Some(before));
+    let child = node_id(&app, "child");
+
+    let report = app
+        .dispatch_intent(Intent::press(child, None))
+        .expect("the pre-refresh failure is returned as a turn report");
+    assert_eq!(
+        report.errors(),
+        [TurnError::Reactive(ReactiveError::Context {
+            operation: "Signal::set",
+            phase: Phase::Memo,
+        })],
+        "the pre-refresh Memo fault is the press turn's typed error"
+    );
+    assert!(!report.changed());
+    assert!(
+        !report.reveal().needs_reveal(),
+        "no reveal is requested for the unpublished focus"
+    );
+    assert_eq!(
+        app.presentation().expect("cached frame").focus(),
+        Some(before),
+        "the pre-refresh failure did not commit the focus move"
+    );
+}

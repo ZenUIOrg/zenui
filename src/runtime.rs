@@ -11571,6 +11571,7 @@ impl Runtime {
             let tree = with_state(|state| state.tree_for_element(element))
                 .ok_or(DispatchError::StaleNode(node))?;
             let before = with_state(|state| state.reveal_probe(tree));
+            let revision = self.tree_revision(tree);
             let mut report = TurnReport::default();
             // 焦点移动的收尾 flush 失败属于本 turn；按压入口返回报告，宿主
             // 记录诊断后继续处理后续消息，不再升级成命令派发错误。
@@ -11637,11 +11638,13 @@ impl Runtime {
             } else {
                 self.finish_turn_plain(&mut report);
             }
-            // 与 `focus_node` 相同：失败的收尾仍提交了树的 revision（焦点写入
-            // 并标脏），presentation 快照包含新的焦点；reveal 探针描述这份
-            // 已提交状态，不请求未发布的帧。caret 只在 flush 成功时落位，
-            // 失败路径没有额外的 caret 变化。
-            finish_reveal(&mut report, Some(tree), Some(&before));
+            // 只有提交了新 revision 的树才请求显露：刷新已经运行并失败时
+            // `refresh_tree_once` 仍提交焦点/caret 所在的树；刷新之前的
+            // 失败（settle/fault）没有新快照，宿主的已提交帧仍是旧的。caret
+            // 只在 flush 成功时落位，失败路径没有额外的 caret 变化。
+            if self.tree_revision(tree) != revision {
+                finish_reveal(&mut report, Some(tree), Some(&before));
+            }
             Ok(report)
         })
     }
@@ -11668,6 +11671,7 @@ impl Runtime {
                 EventTarget::App => None,
             };
             let before = tree.map(|tree| with_state(|state| state.reveal_probe(tree)));
+            let revision = tree.map(|tree| self.tree_revision(tree));
             let mut report = match target {
                 EventTarget::Node(node) => {
                     let element = with_state(|state| state.element_for_node(node))?;
@@ -11718,7 +11722,15 @@ impl Runtime {
                 }
                 EventTarget::App => TurnReport::default(),
             };
-            finish_reveal(&mut report, tree, before.as_ref());
+            // 与焦点命令相同：只有提交了新 revision 的树才请求显露；刷新
+            // 之前的失败没有新快照，宿主的已提交帧仍是旧的。
+            let committed = match (tree, revision) {
+                (Some(tree), Some(revision)) => self.tree_revision(tree) != revision,
+                _ => true,
+            };
+            if committed {
+                finish_reveal(&mut report, tree, before.as_ref());
+            }
             Ok(report)
         })
     }
@@ -13149,17 +13161,20 @@ impl Runtime {
                 });
             }
             let before = with_state(|state| state.reveal_probe(tree));
+            let revision = self.tree_revision(tree);
             let mut report = TurnReport::default();
             // 焦点移动的收尾 flush 失败属于本 turn：handler 已经运行、焦点已经
             // 写入本地状态，但拟议结构没有发布。错误留在报告里，不升级成
             // `DispatchError::Command` 结束宿主会话。
             let result = self.move_focus(tree, Some(element));
             let turn_published = self.finish_focus_turn(&mut report, result);
-            // 失败的收尾仍可能在 `refresh_tree_once` 里提交树的 revision：
-            // 焦点已经写入并标脏，presentation 快照因此包含新的焦点。reveal
-            // 探针描述这份已提交状态，不会请求一个未发布的帧；`changed` 仍按
-            // “收尾是否成功完成”报告，保持既有语义。
-            finish_reveal(&mut report, Some(tree), Some(&before));
+            // 只有提交了新 revision 的树才请求显露：刷新已经运行并失败时
+            // `refresh_tree_once` 仍提交了焦点所在的树；刷新之前的失败
+            // （settle/fault）没有新快照，宿主的已提交帧仍是旧的。`changed`
+            // 仍按“收尾是否成功完成”报告，保持既有语义。
+            if self.tree_revision(tree) != revision {
+                finish_reveal(&mut report, Some(tree), Some(&before));
+            }
             // 目标已经是焦点时 move_focus 不派发 handler、不推进 revision；
             // 只有焦点真的换了才报告 changed。Stalled 的补发刷新成功时才
             // 算发布，Refreshed 不重试，不能报告 changed。
@@ -13867,6 +13882,18 @@ impl Runtime {
         state
             .active_tree_key()
             .and_then(|key| state.tree(key))
+            .map_or(0, |tree| tree.revision)
+    }
+
+    /// 一棵已提交树的 revision；树不存在时为 0。
+    ///
+    /// 失败的 flush 只有在 `refresh_tree_once` 已经提交 revision 后才把
+    /// 焦点/caret 写进 presentation；刷新之前的失败保持旧 revision，宿主
+    /// 的已提交帧不会包含这次变化。
+    fn tree_revision(&self, tree: TreeSlot) -> u64 {
+        self.state
+            .borrow()
+            .tree(tree)
             .map_or(0, |tree| tree.revision)
     }
 

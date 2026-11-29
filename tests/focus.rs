@@ -1402,6 +1402,8 @@ fn a_failed_focus_refresh_reports_its_memo_fault_in_the_same_turn() {
     let mut app = Runtime::new();
     app.mount(|| view! { <ResidualFaultProbe /> })
         .expect("mount");
+    let baseline = app.presentation().expect("snapshot");
+    assert_eq!(baseline.focus(), None, "the baseline frame has no focus");
 
     let report = app
         .focus("victim")
@@ -1413,6 +1415,17 @@ fn a_failed_focus_refresh_reports_its_memo_fault_in_the_same_turn() {
             phase: Phase::Memo,
         })],
         "the flush fault is reported in this turn, not deferred"
+    );
+    // 这次失败发生在树刷新之前，没有提交新的 revision；宿主的已提交帧
+    // 仍是旧快照，不能为未发布的焦点请求显露。
+    assert!(
+        !report.reveal().needs_reveal(),
+        "no reveal is requested for the unpublished focus"
+    );
+    assert_eq!(
+        app.presentation().expect("cached frame").focus(),
+        None,
+        "the pre-refresh failure did not commit the focus move"
     );
 
     let refresh = app
