@@ -207,6 +207,83 @@ fn editing_keys_update_the_committed_text_input() {
     );
 }
 
+/// keydown handler 读一个在 Memo 阶段写入的 memo，留下刷新前故障；随后
+/// Arrow/Home/End 默认移动 caret。收尾在值阶段之前停住，没有提交 caret
+/// 帧，changed/reveal 必须沉默。
+#[component]
+fn ArrowFault() -> MountResult<MountPlan> {
+    let sink = signal(0_i32);
+    let lazy = memo(move || {
+        sink.set(1);
+        1_i32
+    });
+    view! {
+        <text-input
+            aria:label="arrow-fault"
+            value={once(String::from("ab"))}
+            on:keydown={move |_event: &mut KeyEvent| {
+                let _ = lazy.get();
+            }}
+        />
+    }
+}
+
+#[test]
+fn an_arrow_default_whose_flush_never_commits_reports_no_change() {
+    for key in [Key::ArrowRight, Key::End] {
+        let mut app = Runtime::new();
+        app.mount(|| view! { <ArrowFault /> }).expect("mount");
+        let input = app
+            .presentation()
+            .expect("snapshot")
+            .find_label("arrow-fault")
+            .expect("input")
+            .id();
+        app.focus("arrow-fault").expect("focus the input");
+        // 失败之前固定已提交快照；失败的刷新不推进 revision，缓存保持它。
+        let committed_caret = app
+            .presentation()
+            .expect("snapshot")
+            .find_label("arrow-fault")
+            .expect("input")
+            .edit()
+            .expect("edit state")
+            .caret();
+
+        let report = app
+            .dispatch_intent(Intent::keydown(input, key, Modifiers::default()))
+            .expect("the pre-refresh fault is contained");
+        assert_eq!(
+            report.errors(),
+            [TurnError::Reactive(ReactiveError::Context {
+                operation: "Signal::set",
+                phase: Phase::Memo,
+            })],
+            "the handler's Memo fault is the keydown turn's typed error"
+        );
+        assert!(
+            !report.changed(),
+            "{key:?} moved only the unpublished local caret"
+        );
+        assert!(
+            !report.reveal().needs_reveal(),
+            "no reveal is requested for the uncommitted caret move"
+        );
+        let snapshot = app.presentation().expect("snapshot");
+        assert_eq!(
+            snapshot
+                .find_label("arrow-fault")
+                .expect("input")
+                .edit()
+                .expect("edit state")
+                .caret(),
+            committed_caret,
+            "the cached committed frame keeps the pre-turn caret"
+        );
+        assert_eq!(committed_caret, 0);
+    }
+}
+
 #[test]
 fn a_rejected_default_edit_restores_the_idle_phase() {
     let mut app = Runtime::new();
@@ -1204,6 +1281,105 @@ fn an_enter_default_reports_the_keydown_handler_write_on_a_controlled_checkbox()
         "the window-target Enter turn also reports the committed handler write"
     );
     assert_eq!(app.texts(), ["changed"]);
+    assert_eq!(app.checked("gate"), Some(false));
+}
+
+/// 多跳 memo 链：`signal → memo → … → binding`。中间跳只有在自己重算出
+/// 不同值时传播；写入证据必须跟到收尾 flush 之后才能看见它们。
+fn chained_count(count: Signal<i32>, depth: u8) -> Memo<String> {
+    let mut text = memo(move || format!("count={}", count.get()));
+    for _ in 1..depth {
+        let previous = text;
+        text = memo(move || previous.get());
+    }
+    text
+}
+
+#[component]
+fn TabChainWriter(depth: u8) -> MountResult<MountPlan> {
+    let count = signal(0_i32);
+    let shown = chained_count(count, depth);
+    view! {
+        <view>
+            <text aria:label="count">{shown}</text>
+            <button
+                aria:label="only"
+                on:keydown={move |_event: &mut KeyEvent| count.set(count.get() + 1)}
+            >"Only"</button>
+        </view>
+    }
+}
+
+#[test]
+fn a_window_tab_write_through_two_and_three_memo_hops_reports_changed() {
+    for depth in [2_u8, 3] {
+        let mut app = Runtime::new();
+        app.declare_windows({
+            move |catalog| {
+                catalog.window(WindowSpec::new("main").primary(), move |_| {
+                    view! { <TabChainWriter depth={depth} /> }
+                })
+            }
+        })
+        .expect("declare the window");
+        let window = app.show("main").expect("show the window");
+        app.focus("only").expect("focus the only control");
+
+        let report = app
+            .dispatch_intent(Intent::keydown_window(
+                window,
+                Key::Tab,
+                Modifiers::default(),
+            ))
+            .expect("tab turn");
+        assert!(
+            report.changed(),
+            "the traversal default committed the {depth}-hop handler write"
+        );
+        assert_eq!(count_text(&app), "count=1");
+    }
+}
+
+/// 受控复选框的 Enter 默认在自己的 change turn 里提交一次 revision；keydown
+/// 处理器只写没有绑定读取的内部信号。写入证据必须保持为空，changed 沉默。
+#[component]
+fn ControlledEnterUnobservedWriter() -> MountResult<MountPlan> {
+    let checked = signal(false);
+    let unobserved = signal(0_i32);
+    view! {
+        <checkbox
+            aria:label="gate"
+            checked={checked}
+            on:keydown={move |_event: &mut KeyEvent| unobserved.set(unobserved.get() + 1)}
+        />
+    }
+}
+
+#[test]
+fn a_keydown_handler_write_with_no_mounted_consumer_reports_no_change() {
+    let mut app = Runtime::new();
+    app.mount(|| view! { <ControlledEnterUnobservedWriter /> })
+        .expect("mount");
+    let gate = app
+        .presentation()
+        .expect("snapshot")
+        .find_label("gate")
+        .expect("gate")
+        .id();
+    let revision = app.presentation_revision();
+
+    let report = app
+        .dispatch_intent(Intent::keydown(gate, Key::Enter, Modifiers::default()))
+        .expect("node-target Enter turn");
+    assert_ne!(
+        app.presentation_revision(),
+        revision,
+        "the controlled local default still commits a revision"
+    );
+    assert!(
+        !report.changed(),
+        "the keydown handler's unobserved write is not presentation evidence"
+    );
     assert_eq!(app.checked("gate"), Some(false));
 }
 

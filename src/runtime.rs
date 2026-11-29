@@ -645,21 +645,33 @@ impl TurnReport {
 
     /// 本 turn 是否改变了已提交的呈现。
     ///
-    /// 由 turn 实际提交的 revision 判定，而不是命令形状：焦点真的移动、
-    /// 处理器写入、组合、文本编辑与撤销/重做在收尾提交新 revision 后置位；
-    /// 空的 keydown、未移动的焦点遍历、无写入的处理器、等值写入与被受控
-    /// 绑定重新对齐的本地默认不置位。收尾在提交 revision **之后**才返回
-    /// 错误（例如失败的 Show/For 工厂或绑定读写）时，新帧已经进入呈现，
-    /// 仍然置位；刷新之前失败的收尾没有运行值阶段，也没有新帧，不置位。
+    /// 判定依据是本 turn 收尾实际提交的帧，而不是命令形状：提交帧在焦点、
+    /// 文本值、caret/anchor/selection、preedit 或结构上与 turn 前不同，或
+    /// 处理器写下了随收尾提交的可见状态时置位。文本输入的整体替换比较完整
+    /// 帧：绑定丢弃的替换只有连 caret/selection 都还原时才静默，等值替换
+    /// 移动到末尾的 caret 仍算变化。空的 keydown、未移动的焦点遍历、无写入
+    /// 的处理器、等值写入、没有已挂载消费者的写入与被受控绑定重新对齐的
+    /// 本地默认不置位。
     ///
-    /// 处理器写入只按“命中已挂载消费者”的真实值失效与非空 Store 提交
-    /// 记账，没有绑定读取的写入不置位。处理器 panic 会放弃尚未结算的本地
-    /// 编辑（文本编辑/组合提交的临时文本不算变化），但 panic 之前提交的
-    /// 可见写入与已提交的组合状态（例如 preedit 移除）仍按提交置位。
+    /// 收尾在提交 revision **之后**才返回错误（失败的 Show/For 工厂或绑定
+    /// 读写）时，新帧已经进入呈现，仍然按提交置位；刷新之前失败的收尾
+    /// （settle/fault/写错误）没有运行值阶段，也没有新帧，不置位。
     ///
-    /// 这是“提交了新的树 revision”的信号，不是逐像素的呈现 diff：处理器
-    /// 写入后又提交一帧等值呈现仍算变化。需要精确内容比较的宿主要读取
-    /// 已提交的快照。
+    /// 处理器写入只按真实传播到已挂载绑定的值失效（直接消费者，或 memo 链
+    /// 每一跳重算出不同值并命中绑定）与非空 Store 提交记账；memo 链的后续
+    /// 跳在收尾 flush 里结算，证据窗口覆盖到 flush 之后。撤销/重做的 handler
+    /// 返回 `Err` 或 panic 时，失败前写下的绑定值若随收尾提交仍置位，即使
+    /// 本地派发已经恢复。
+    ///
+    /// 文本编辑的 handler panic 会放弃尚未结算的本地编辑：受控输入由 `value`
+    /// 绑定还原，帧不变则不置位；没有 `value` 绑定的输入保留并提交已输入的
+    /// 文本，按帧差异置位。`input()` 的外部替换在 panic 时不会被撤销，绑定
+    /// 丢弃的替换按提交后的完整帧判定。
+    ///
+    /// 这是“提交了一个不同帧”的信号，不是逐像素的呈现 diff：处理器写入后
+    /// 又提交一帧等值呈现仍算变化。需要精确内容比较的宿主要读取已提交的
+    /// 快照。直接 caret/selection 原语（`set_caret_node`/`set_selection_node`/
+    /// `select_all_node`）仍报告 `reveal` 而 `changed` 保持 `false`，见 #433。
     pub const fn changed(&self) -> bool {
         self.changed
     }
@@ -725,9 +737,13 @@ impl FinishOutcome {
 ///
 /// 受控控件的本地默认（`update_local`）无条件标脏元素，即使随后的值阶段
 /// 又把本地值对齐回绑定值也一样；因此“revision 推进了”不能区分“处理器
-/// 写了状态”和“本地默认被受控绑定重新对齐”。这里只统计处理器执行期间
-/// 真实值失效（Signal/Memo/字段写入）与非空 Store 提交：等值写入、本地
-/// 默认与回滚的临时标脏都不进入。
+/// 写了状态”和“本地默认被受控绑定重新对齐”。这里只统计真实传播到已挂载
+/// 消费者的值失效与非空 Store 提交：Signal/字段写入在命中直接消费者时
+/// 记账，memo 链在每一跳重算出不同值并命中挂载绑定时记账；等值写入、
+/// 相等重算、没有绑定读取的写入、本地默认与回滚的临时标脏都不进入。
+///
+/// 快照在派发前取、在 turn 的收尾 flush **之后**比较：memo 链的后续跳与
+/// Store 提交的值阶段都在收尾里结算，只在 handler 窗口内取样会漏掉它们。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct WriteWitness {
     visible_writes: u64,
@@ -3839,11 +3855,13 @@ impl State {
         }
     }
 
-    /// 处理器写入证据；只在处理器执行前后各取一次并比较。
+    /// 处理器写入证据；在派发前取一次、在 turn 的收尾 flush 之后比较。
     ///
-    /// 真实值失效在写入时同步记入 `visible_writes`，真实 Store 提交进入
-    /// `PendingChanges`。本地默认只标元素，不改变这两项；等值写入同样
-    /// 不计入。
+    /// 真实值失效在传播到已挂载绑定的一刻记入 `visible_writes`（直接消
+    /// 费者，或 memo 链重算出不同值的那一跳），真实 Store 提交进入
+    /// `PendingChanges`。本地默认只标元素，不改变这两项；等值写入与相等
+    /// 重算同样不计入。收尾 flush 会继续传播 memo 链，所以证据窗口必须
+    /// 覆盖到 flush 之后，不能只看 handler 返回的时刻。
     fn write_witness(&mut self) -> WriteWitness {
         WriteWitness {
             visible_writes: self.visible_writes,
@@ -5696,6 +5714,96 @@ struct TextSnapshot {
     caret: usize,
     anchor: usize,
     selection: Option<(usize, usize)>,
+}
+
+/// 文本输入在某一刻的完整帧：值、caret/anchor/selection 与 preedit。
+///
+/// `TextSnapshot` 描述可撤销编辑并只保存折叠后的选择；这里直接读取编辑器
+/// 的组合状态，用来比较 turn 前后已提交的呈现是否真的不同。整体替换会把
+/// caret 移到末尾，等值替换也可能移动 caret，只比较文本会漏掉这些提交。
+#[derive(Clone, PartialEq, Eq, Debug)]
+struct TextFrame {
+    value: String,
+    caret: usize,
+    anchor: usize,
+    selection: Option<(usize, usize)>,
+    preedit: Option<String>,
+}
+
+impl TextFrame {
+    fn of(editor: &TextEditing) -> Self {
+        Self {
+            value: editor.value.clone(),
+            caret: editor.caret,
+            anchor: editor.anchor,
+            // 折叠选择的 `None` 与 `Some((c, c))` 是同一位置；比较前统一。
+            selection: editor.selection.filter(|(start, end)| start != end),
+            preedit: editor
+                .composition
+                .as_ref()
+                .map(|composition| composition.preedit.clone()),
+        }
+    }
+
+    /// 从编辑快照构造帧；文本编辑与整体替换都会被组合中门禁拒绝，
+    /// preedit 因此为空。
+    fn of_snapshot(snapshot: &TextSnapshot) -> Self {
+        Self {
+            value: snapshot.value.clone(),
+            caret: snapshot.caret,
+            anchor: snapshot.anchor,
+            selection: snapshot.selection.filter(|(start, end)| start != end),
+            preedit: None,
+        }
+    }
+}
+
+/// 当前仍挂载的输入帧；槽位已卸载或复用时不读取旧本地状态。
+fn text_frame(state: &State, node: NodeId, element: usize) -> Option<TextFrame> {
+    if !state.element_is_current(element, node) {
+        return None;
+    }
+    match state.element_local(element) {
+        LocalState::TextInput(editor) => Some(TextFrame::of(editor)),
+        LocalState::Checkbox { .. } | LocalState::None => None,
+    }
+}
+
+/// 收尾没有提交时，把未发布的本地编辑恢复到 turn 前的帧。
+///
+/// 失败的刷新没有运行值阶段，受控绑定也不会重新对齐；保留未结算的本地
+/// 值会让下一次 turn 的基线（值、caret）说谎。只作用于同一个仍挂载的输入。
+fn restore_text_frame(state: &mut State, node: NodeId, element: usize, snapshot: &TextSnapshot) {
+    if !state.element_is_current(element, node) {
+        return;
+    }
+    if let LocalState::TextInput(editor) = state.element_local_mut(element) {
+        editor.restore_dispatch(snapshot);
+    }
+}
+
+/// 提交后的完整帧是否不同于 turn 前快照；输入已卸载时视为不同。
+fn text_frame_differs(
+    state: &mut State,
+    node: NodeId,
+    element: usize,
+    before: &TextSnapshot,
+) -> bool {
+    text_frame(state, node, element).is_none_or(|after| TextFrame::of_snapshot(before) != after)
+}
+
+/// 文本输入是否有只读的 `value` 绑定。
+///
+/// panic 回滚时受控输入由绑定还原（本地临时文本随收尾丢弃），未绑定输入
+/// 没有模型可回滚，已提交的输入文本必须保留。
+fn text_input_has_value_binding(state: &State, element: usize) -> bool {
+    let Some(table) = state.element_binding_table(element) else {
+        return false;
+    };
+    state
+        .element_attrs(element)
+        .iter()
+        .any(|attr| attr.name == "value" && table.is_text(attr.binding))
 }
 
 #[derive(Clone, PartialEq, Eq, Debug)]
@@ -11690,14 +11798,14 @@ impl Runtime {
             );
             let _phase = self.enter_event_phase();
             // 与 route_click 相同：节点默认可能在自己的收尾里先提交处理器
-            // 写入，外层 finish_turn 只剩零 revision 差。
+            // 写入，外层 finish_turn 只剩零 revision 差。证据在收尾 flush
+            // 之后才比较，memo 链的后续传播才会计入。
             let writes_before = with_state(State::write_witness);
             let revision_before = with_state(|state| state.next_tree_revision);
             let mut report = TurnReport::default();
             let stop = self
                 .run_click_event(element, EventKind::Click, &mut click, &mut report)?
                 .unwrap_or(false);
-            let handler_wrote = with_state(State::write_witness) != writes_before;
             // 直接原语只跳过路由，不改变默认动作的门：与路由激活一样，
             // consume/prevent_default 都阻止节点默认。
             if !stop && !click.is_consumed() && !click.prevents_default() && report.is_ok() {
@@ -11706,6 +11814,7 @@ impl Runtime {
             report.extend_outcome(click.is_consumed(), click.prevents_default());
             with_state(|state| state.phase = Phase::Idle);
             self.finish_turn(&mut report);
+            let handler_wrote = with_state(State::write_witness) != writes_before;
             if with_state(|state| state.next_tree_revision) != revision_before && handler_wrote {
                 report.mark_changed();
             }
@@ -11741,10 +11850,10 @@ impl Runtime {
         context::install(&state, || {
             // 本 turn 的 click 处理器可能写状态，但节点默认（受控复选框的
             // change）会在自己的收尾里先提交这次写入；外层 finish_turn 再看
-            // 不到 revision 差。这里记录 handler 前后的写入证据与整次路由的
-            // revision 水位，收尾时把“真实处理器写入 + 本 turn 确实提交过”
-            // 补进 changed。快照在默认动作之前取，flush 内的值阶段写入不会
-            // 混进 handler 证据。
+            // 不到 revision 差。这里记录派发前的写入证据与整次路由的
+            // revision 水位，收尾后把“真实处理器写入 + 本 turn 确实提交过”
+            // 补进 changed。证据窗口覆盖到默认动作的收尾 flush 之后：
+            // memo 链的后续跳只在 flush 里重算，提前取样会漏掉它们。
             let writes_before = with_state(State::write_witness);
             let revision_before = with_state(|state| state.next_tree_revision);
             let hit_element = with_state(|state| state.element_for_node(hit))?;
@@ -11798,7 +11907,6 @@ impl Runtime {
                     stopped = true;
                 }
             }
-            let handler_wrote = with_state(State::write_witness) != writes_before;
             if !stopped
                 && !click.is_consumed()
                 && !click.prevents_default()
@@ -11811,6 +11919,7 @@ impl Runtime {
             report.extend_outcome(click.is_consumed(), click.prevents_default());
             with_state(|state| state.phase = Phase::Idle);
             self.finish_turn(&mut report);
+            let handler_wrote = with_state(State::write_witness) != writes_before;
             // 嵌套默认（change/activate）可能已经提交了整个 turn，使这里
             // 的 finish_turn 看不到 revision 差；处理器自己的可见写入仍随
             // 那次提交进入呈现，按本 turn 的 revision 水位补报。
@@ -12220,10 +12329,11 @@ impl Runtime {
         let _phase = self.enter_event_phase();
         // 节点/窗口 keydown 处理器可能写状态，而 L4 默认（Tab 遍历、Enter
         // 激活、Backspace/Delete 编辑）会在自己的收尾里先提交这次写入；外层
-        // finish_turn 随后看不到 revision 差。记录 handler 前后的写入证据与
-        // 整次路由的 revision 水位，收尾时补报“真实处理器写入 + 本 turn 确实
-        // 提交过”。证据在默认动作之前取，默认内部 handler 由各自的 turn
-        // 报告负责，flush 内的值阶段写入也不会混进来。
+        // finish_turn 随后看不到 revision 差。记录派发前的写入证据与整次
+        // 路由的 revision 水位，收尾后补报“真实处理器写入 + 本 turn 确实
+        // 提交过”。证据窗口覆盖到默认动作的收尾 flush 之后：memo 链的后续
+        // 跳只在 flush 里重算，提前取样会漏掉它们；默认内部 handler 由各自
+        // 的 turn 报告负责。
         let writes_before = with_state(State::write_witness);
         let revision_before = with_state(|state| state.next_tree_revision);
         let mut key_event = KeyEvent::with_details(key, code, modifiers, repeat, target);
@@ -12275,7 +12385,6 @@ impl Runtime {
                 }
             }
         }
-        let handler_wrote = with_state(State::write_witness) != writes_before;
         let mut turn_finalized = false;
         if !stopped
             && !key_event.is_consumed()
@@ -12292,6 +12401,7 @@ impl Runtime {
         if !turn_finalized {
             self.finish_turn(&mut report);
         }
+        let handler_wrote = with_state(State::write_witness) != writes_before;
         // 默认动作（遍历、激活嵌套的 change/click）可能已经提交了整个
         // turn；keydown 处理器自己的可见写入仍随那次提交进入呈现，按本
         // turn 的 revision 水位补报。空 handler 与本地默认/受控对齐不产生
@@ -12470,11 +12580,10 @@ impl Runtime {
                 {
                     return Ok(false);
                 }
-                let changed =
-                    with_state(|state| state.move_text_caret(element, key, modifiers.shift()));
-                if changed {
+                // 只标脏元素；`changed` 由随后的收尾提交判定。刷新之前失败的
+                // 收尾不会发布 caret 帧，不能在这里提前置位。
+                if with_state(|state| state.move_text_caret(element, key, modifiers.shift())) {
                     with_state(|state| state.mark_element_changed(element));
-                    report.mark_changed();
                 }
             }
             _ => {}
@@ -12541,7 +12650,10 @@ impl Runtime {
     /// label 助手的整体值替换；视为外部替换并清空该输入的撤销/重做历史。
     ///
     /// 它仍然派发一次 `on:input`，应用模型保持值的权威；handler 错误与 panic
-    /// 进入返回的 turn 报告。
+    /// 进入返回的 turn 报告。`changed`/`reveal` 比较收尾提交后的完整帧与
+    /// turn 前帧：绑定丢弃的替换只有连 caret/selection 都还原时才静默，
+    /// 整体替换（包括等值替换）移动的 caret 是已提交的呈现变化。收尾在
+    /// 刷新之前失败时替换从未发布，本地帧回到 turn 前值。
     pub fn input(&mut self, label: &str, value: &str) -> Result<TurnReport, MountError> {
         let _turn = self
             .begin_direct_turn()
@@ -12564,10 +12676,17 @@ impl Runtime {
             let tree = with_state(|state| state.tree_for_element(element));
             let reveal_before = tree.map(|tree| with_state(|state| state.reveal_probe(tree)));
             // 外部整体替换先写本地值；受控绑定可能在收尾里把它对齐回原值。
-            // 已提交帧是否变化要比较收尾后的本地文本，而不是收尾是否提交了
-            // 一次由临时脏标记引起的 revision。
-            let before_value = with_state(|state| match state.element_local(element) {
-                LocalState::TextInput(editor) => Some(editor.value.clone()),
+            // turn 前的本地帧就是宿主已提交的帧：成功的收尾会让本地状态与
+            // 绑定对齐，失败的收尾在下面恢复它。比较完整帧（值、caret、
+            // anchor、selection、preedit）而不是只比较文本，因为整体替换会
+            // 移动 caret，等值替换也可能移动它。
+            let before = with_state(|state| match state.element_local(element) {
+                LocalState::TextInput(editor) => Some(TextSnapshot {
+                    value: editor.value.clone(),
+                    caret: editor.caret,
+                    anchor: editor.anchor,
+                    selection: editor.selection,
+                }),
                 LocalState::Checkbox { .. } | LocalState::None => None,
             });
             let Some((event_id, event)) =
@@ -12588,47 +12707,54 @@ impl Runtime {
             let mut input = InputEvent::new(EventSource::Accessibility, node, value.to_owned());
             let writes_before = with_state(State::write_witness);
             let outcome = invoke_input_event(event_id, event, &mut input);
-            let handler_wrote = with_state(State::write_witness) != writes_before;
             let mut report = TurnReport::default();
             let panicked = record_handler_outcome(outcome, &mut report);
             report.set_outcome(input.is_consumed(), input.prevents_default());
             with_state(|state| state.phase = Phase::Idle);
-            // 已提交帧是否真的不同：被受控绑定丢弃的整体替换、等值替换都
-            // 让本地文本回到 turn 前的值，不构成呈现变化；处理器提交的可见
-            // 写入仍然算变化。必须在收尾之后比较——受控绑定在收尾的值阶段
-            // 才把本地文本对齐回已提交值。
-            let frame_changed = |state: &mut State| {
-                if !state.element_is_current(element, node) {
-                    return true;
-                }
-                match state.element_local(element) {
-                    LocalState::TextInput(editor) => {
-                        before_value.as_deref() != Some(editor.value.as_str())
-                    }
-                    LocalState::Checkbox { .. } | LocalState::None => false,
+            // 处理器写入证据在收尾 flush 之后比较：memo 链的后续跳在 flush
+            // 里重算，提前比较会漏掉它们。
+            let frame_differs = || {
+                before.as_ref().is_some_and(|before| {
+                    with_state(|state| text_frame_differs(state, node, element, before))
+                })
+            };
+            let restore_failed = |before: &Option<TextSnapshot>| {
+                if let Some(before) = before {
+                    with_state(|state| restore_text_frame(state, node, element, before));
                 }
             };
             if panicked {
                 // handler panic 不取消 flush：第一棵失败树与其余树一样进入
                 // 本 turn 的报告，不能把首错丢在 `finish_command` 的返回值里。
-                // 整体替换不会被撤销；changed/reveal 跟随实际提交，而不是
-                // 收尾是否报错。
+                // 整体替换不会被 handler panic 撤销；changed/reveal 跟随
+                // 实际提交，而不是收尾是否报错。
                 let finish = self.finish_command_changed();
                 if let Some(error) = finish.error {
                     report.push_error(turn_error_from_mount(error));
                 }
+                if !finish.committed {
+                    // 刷新之前失败：替换从未发布。恢复 turn 前的帧，下一次
+                    // turn 的基线不会被未发布的本地值污染。
+                    restore_failed(&before);
+                }
                 self.drain_turn_state(&mut report);
-                let frame_changed = handler_wrote || with_state(frame_changed);
-                if finish.committed && frame_changed {
+                let committed = finish.committed;
+                let handler_wrote = with_state(State::write_witness) != writes_before;
+                if committed && (handler_wrote || frame_differs()) {
                     report.mark_changed();
                     finish_reveal(&mut report, tree, reveal_before.as_ref());
                 }
                 return Ok(report);
             }
-            // 整体替换也会移动 caret；只有收尾提交了新 revision 且已提交
-            // 文本确实不同才是呈现变化，未发布的本地状态不请求显露。
+            // 只有收尾提交了新 revision，且完整已提交帧不同于 turn 前，
+            // 或处理器写入了已挂载的可见状态，才是呈现变化。绑定丢弃的
+            // 替换若连 caret/selection 都与 turn 前相同，就保持静默。
             let committed = self.finish_turn_committed(&mut report);
-            if committed && (handler_wrote || with_state(frame_changed)) {
+            if !committed {
+                restore_failed(&before);
+            }
+            let handler_wrote = with_state(State::write_witness) != writes_before;
+            if committed && (handler_wrote || frame_differs()) {
                 report.mark_changed();
                 finish_reveal(&mut report, tree, reveal_before.as_ref());
             }
@@ -12870,7 +12996,6 @@ impl Runtime {
         let mut input = InputEvent::new(source, node, new_value.clone());
         let writes_before = with_state(State::write_witness);
         let outcome = invoke_input_event(event_id, event, &mut input);
-        let handler_wrote = with_state(State::write_witness) != writes_before;
         let mut report = TurnReport::default();
         let panicked = record_handler_outcome(outcome, &mut report);
         report.set_outcome(input.is_consumed(), input.prevents_default());
@@ -12878,15 +13003,29 @@ impl Runtime {
         if panicked {
             with_state(|state| abort_text_dispatch_if_current(state, node, element));
             // 与 input() 相同：panic 之后仍完整 flush，首棵失败树也要进入
-            // 本 turn 的报告，而不是被收尾返回值丢弃。这次本地编辑已经
-            // 放弃：收尾会把编辑器带回最后已提交值，它的临时脏标记不是
-            // 呈现变化；只有处理器在 panic 之前写下的可见状态才置位。
+            // 本 turn 的报告，而不是被收尾返回值丢弃。受控输入由 `value`
+            // 绑定在收尾里还原；先把本地编辑恢复到 turn 前帧，回滚的 caret
+            // 才停在原处而不是被夹到半个回滚位置。未绑定输入没有模型可回
+            // 滚：已提交的输入文本保留，按提交帧的完整差异置位。
+            if with_state(|state| text_input_has_value_binding(state, element)) {
+                with_state(|state| restore_text_frame(state, node, element, &before));
+            }
             let finish = self.finish_command_changed();
             if let Some(error) = finish.error {
                 report.push_error(turn_error_from_mount(error));
             }
+            if !finish.committed {
+                // 刷新之前失败：这次编辑从未发布，恢复 turn 前帧，下一次
+                // turn 的基线不会被未发布的本地值污染。
+                with_state(|state| restore_text_frame(state, node, element, &before));
+            }
             self.drain_turn_state(&mut report);
-            if finish.committed && handler_wrote {
+            // 处理器证据在收尾 flush 之后比较：memo 链的后续跳只在 flush
+            // 里重算，提前比较会漏掉它们。
+            let handler_wrote = with_state(State::write_witness) != writes_before;
+            let frame_changed =
+                with_state(|state| text_frame_differs(state, node, element, &before));
+            if finish.committed && (handler_wrote || frame_changed) {
                 report.mark_changed();
                 finish_reveal(&mut report, tree, reveal_before.as_ref());
             }
@@ -12899,6 +13038,8 @@ impl Runtime {
             self.drain_turn_state(&mut report);
             // 刷新可能在提交这次编辑之后才失败：已提交的帧仍然呈现并按
             // 提交请求显露；未提交的本地编辑没有新帧，也不请求显露。
+            // 未提交的本地文本按既有语义保留在编辑器里（下一次外部替换
+            // 仍会把它分类成 ExternalReset），不在这里回滚。
             if finish.committed {
                 report.mark_changed();
                 finish_reveal(&mut report, tree, reveal_before.as_ref());
@@ -12978,6 +13119,12 @@ impl Runtime {
             with_state(|state| state.require_editable_text_input(node, element, operation))?;
             let tree = with_state(|state| state.tree_for_element(element));
             let reveal_before = tree.map(|tree| with_state(|state| state.reveal_probe(tree)));
+            // 派发前的已提交帧：失败的撤销/重做恢复到这里，收尾后也用它
+            // 判断提交帧是否真的不同（handler 可能先写绑定再返回 `Err`）。
+            let current = with_state(|state| {
+                text_snapshot(state.element_local(element))
+                    .expect("require_editable_text_input validated the input")
+            });
             // 撤销/重做后继续输入必须开启新的 run，不能并入更早的条目。
             with_state(|state| {
                 let LocalState::TextInput(editor) = state.element_local_mut(element) else {
@@ -13005,12 +13152,6 @@ impl Runtime {
                 HistoryDirection::Undo => entry.before.clone(),
                 HistoryDirection::Redo => entry.after.clone(),
             };
-            // 失败时必须恢复的“当前已提交”快照：undo 回到 entry.after，
-            // redo 回到 entry.before。
-            let restore = match direction {
-                HistoryDirection::Undo => entry.after.clone(),
-                HistoryDirection::Redo => entry.before.clone(),
-            };
             let (event_id, event) =
                 self.take_node_event(node, element, EventKind::Input, operation)?;
             let length = target.value.chars().count();
@@ -13031,6 +13172,10 @@ impl Runtime {
             });
             let mut input = InputEvent::new(EventSource::Keyboard, node, target.value.clone());
             let mut report = TurnReport::default();
+            // 处理器写入证据在派发前取、在收尾 flush 之后比较：memo 链的
+            // 后续跳只在 flush 里重算。失败的撤销/重做同样按这份证据判断
+            // handler 在失败前写下的绑定值是否随收尾进入呈现。
+            let writes_before = with_state(State::write_witness);
             let failed =
                 record_handler_stop(invoke_input_event(event_id, event, &mut input), &mut report)
                     || self.turn_budget_exceeded();
@@ -13041,7 +13186,7 @@ impl Runtime {
                     if state.element_is_current(element, node) {
                         abort_text_dispatch(state, element);
                         if let LocalState::TextInput(editor) = state.element_local_mut(element) {
-                            editor.restore_dispatch(&restore);
+                            editor.restore_dispatch(&current);
                         }
                     }
                 });
@@ -13052,14 +13197,24 @@ impl Runtime {
                 report.push_error(turn_error_from_mount(error));
                 if !failed {
                     with_state(|state| abort_text_dispatch_if_current(state, node, element));
+                    if !committed {
+                        // 未发布的本地目标值回到 turn 前帧，下一次 turn 的
+                        // 基线不会被这次未结算的派发污染。
+                        with_state(|state| restore_text_frame(state, node, element, &current));
+                    }
                 }
             }
             if failed {
                 // 派发已被拒绝并恢复：本地状态回到提交前的值，收尾的提交
-                // 可能只是这次恢复的临时脏标记，不是呈现变化；只有提交了
-                // 新 revision 的帧才请求显露。
+                // 可能只是这次恢复的临时脏标记，不是呈现变化。handler 在
+                // 失败前写下的可见状态若随收尾提交，仍按已提交帧置位；
+                // 只有完整帧相同且没有写入证据时才保持沉默。
+                let handler_wrote = with_state(State::write_witness) != writes_before;
+                let frame_changed =
+                    with_state(|state| text_frame_differs(state, node, element, &current));
                 self.drain_turn_state(&mut report);
-                if committed {
+                if committed && (handler_wrote || frame_changed) {
+                    report.mark_changed();
                     finish_reveal(&mut report, tree, reveal_before.as_ref());
                 }
                 return Ok(report);
@@ -13284,14 +13439,10 @@ impl Runtime {
             })?;
             let tree = with_state(|state| state.tree_for_element(element));
             let probe_before = tree.map(|tree| with_state(|state| state.reveal_probe(tree)));
-            // 组合确认会取走 preedit：即使处理器 panic 放弃这次派发，
-            // 已提交帧里的组合区间与 preedit 也已经消失。处理器写入证据与
-            // “preedit 确实被移除”一起决定放弃路径的 changed。
-            let preedit_removed = with_state(|state| match state.element_local(element) {
-                LocalState::TextInput(editor) => editor.composition.is_some(),
-                LocalState::Checkbox { .. } | LocalState::None => false,
-            });
-            let writes_before = with_state(State::write_witness);
+            // `require_composing_text_input` 保证这里一定有组合；`commit_composition`
+            // 在派发任何处理器之前就取走了 preedit。因此只要收尾提交了新帧，
+            // 这个帧必然包含 preedit 移除——放弃派发（处理器 panic）与提交
+            // 后报错都按同一条件报告，不需要额外的写入证据。
             let _phase = self.enter_event_phase();
             let (before, mut report, abandoned) = match self.commit_composition(node, element, text)
             {
@@ -13301,7 +13452,6 @@ impl Runtime {
                     return Err(error);
                 }
             };
-            let handler_wrote = with_state(State::write_witness) != writes_before;
             let finish = self.leave_event_phase_changed();
             let committed = finish.committed;
             if let Some(error) = finish.error {
@@ -13315,11 +13465,9 @@ impl Runtime {
                 }
                 report.push_error(turn_error_from_mount(error));
                 self.drain_turn_state(&mut report);
-                // 收尾在提交组合编辑之后才报错时，新帧已经进入呈现；派发
-                // 被放弃时放弃的只是尚未结算的本地文本，已提交帧仍包含
-                // preedit 移除与处理器在 panic 前写下的可见状态。没有提交
-                // 的刷新没有新帧，也不请求显露。
-                if committed && (!abandoned || preedit_removed || handler_wrote) {
+                // 收尾在提交组合编辑之后才报错时，新帧已经进入呈现并包含
+                // preedit 移除；刷新之前失败没有新帧，不请求显露。
+                if committed {
                     report.mark_changed();
                     finish_reveal(&mut report, tree, probe_before.as_ref());
                 }
@@ -13328,10 +13476,9 @@ impl Runtime {
             if abandoned {
                 // 与 `apply_text_edit` 的 panic 路径一致：派发已被放弃，收尾
                 // 刷新把编辑器带回最后已提交值；这次编辑不再夹取偏移或记入
-                // 历史。changed 仍按实际提交报告：组合区间/preedit 的移除
-                // 与处理器 panic 前的可见写入都已经进入已提交帧。
+                // 历史。已提交帧仍包含 preedit 移除，changed 按提交报告。
                 self.drain_turn_state(&mut report);
-                if committed && (preedit_removed || handler_wrote) {
+                if committed {
                     report.mark_changed();
                     finish_reveal(&mut report, tree, probe_before.as_ref());
                 }
@@ -13576,7 +13723,7 @@ impl Runtime {
             let mut change = ChangeEvent::new(source, node, value);
             let mut report = TurnReport::default();
             let mut default_applied = false;
-            let mut handler_wrote = false;
+            let mut writes_before = None;
             if let Some((event_id, event)) = event {
                 with_state(|state| {
                     state.phase = Phase::Event;
@@ -13585,11 +13732,11 @@ impl Runtime {
                 });
                 // 处理器的可见写入与本地默认都会推进 revision：受控控件的
                 // 本地切换即使被绑定重新对齐，`update_local` 也已把树标脏。
-                // 在 handler 前后各取一次写入证据，才能把“handler 写了可见
-                // 状态”从“本地默认对齐”里分出来。
-                let writes_before = with_state(State::write_witness);
+                // 在派发前取一次写入证据，收尾 flush 之后才能把“handler 写
+                // 了可见状态”从“本地默认对齐”里分出来；memo 链的后续跳在
+                // flush 里重算，只在 handler 返回时比较会漏掉它们。
+                writes_before = Some(with_state(State::write_witness));
                 let outcome = invoke_change_event(event_id, event, &mut change);
-                handler_wrote = with_state(State::write_witness) != writes_before;
                 let stop = record_handler_stop(outcome, &mut report) || self.turn_budget_exceeded();
                 with_state(|state| state.phase = Phase::Idle);
                 if !stop && !change.is_consumed() && !change.prevents_default() {
@@ -13605,6 +13752,8 @@ impl Runtime {
             }
             report.set_outcome(change.is_consumed(), change.prevents_default());
             let committed = self.finish_turn_committed(&mut report);
+            let handler_wrote =
+                writes_before.is_some_and(|before| with_state(State::write_witness) != before);
             // 结算可能把行移出当前过滤或卸载整棵子树；只有同一个 NodeId 仍
             // 挂载时才读取本地状态，否则槽位可能已被复用。
             let after = with_state(|state| {
@@ -13703,6 +13852,7 @@ impl Runtime {
             }
             let tree = with_state(|state| state.tree_for_element(element));
             let reveal_before = tree.map(|tree| with_state(|state| state.reveal_probe(tree)));
+            let revision = tree.map(|tree| self.tree_revision(tree));
             if with_state(|state| state.element_local(element).is_composing()) {
                 let mut report = TurnReport::default();
                 if key == Key::Escape {
@@ -13715,7 +13865,15 @@ impl Runtime {
                 report.set_outcome(true, false);
                 with_state(|state| state.phase = Phase::Idle);
                 self.finish_turn(&mut report);
-                finish_reveal(&mut report, tree, reveal_before.as_ref());
+                // 取消组合的本地 preedit 移除只有在收尾提交后才进入呈现；
+                // 取消 handler 留下刷新前故障时没有新帧，不能请求显露。
+                let committed = match (tree, revision) {
+                    (Some(tree), Some(revision)) => self.tree_revision(tree) != revision,
+                    _ => true,
+                };
+                if committed {
+                    finish_reveal(&mut report, tree, reveal_before.as_ref());
+                }
                 return Ok(report);
             }
             let (event_id, event) =
@@ -13751,7 +13909,15 @@ impl Runtime {
             );
             with_state(|state| state.phase = Phase::Idle);
             self.finish_turn(&mut report);
-            finish_reveal(&mut report, tree, reveal_before.as_ref());
+            // 直接 keydown 与路由 keydown 相同：只有提交了新 revision 的树
+            // 才请求显露；刷新之前失败的收尾没有新帧。
+            let committed = match (tree, revision) {
+                (Some(tree), Some(revision)) => self.tree_revision(tree) != revision,
+                _ => true,
+            };
+            if committed {
+                finish_reveal(&mut report, tree, reveal_before.as_ref());
+            }
             Ok(report)
         })
     }

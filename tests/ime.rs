@@ -753,6 +753,67 @@ fn FaultingCommitPanic() -> MountResult<MountPlan> {
     }
 }
 
+/// 组合确认的 `on:input` 先打开失败分支再 panic：派发被放弃，但收尾仍
+/// 提交组合帧并随后报 factory 错误。错误分支同时看到 abandoned 与
+/// committed，必须按已提交帧报告 changed/reveal。
+#[component]
+fn CommitPanicFlushFailure() -> MountResult<MountPlan> {
+    let value = signal(String::from("ab"));
+    let open = signal(false);
+    let when = memo(move || open.get());
+    view! {
+        <view>
+            <text-input
+                aria:label="editor"
+                value={value}
+                on:input={move |_next: String| -> () {
+                    open.set(true);
+                    panic!("commit flush boom");
+                }}
+            />
+            <Show when={when}><FailingCommitBranch /></Show>
+        </view>
+    }
+}
+
+#[test]
+fn an_abandoned_commit_that_commits_then_errors_still_reports_the_frame() {
+    let mut app = Runtime::new();
+    app.mount(|| view! { <CommitPanicFlushFailure /> })
+        .expect("mount");
+    app.focus("editor").expect("focus the editor");
+    app.compose_start("editor").expect("start composition");
+    app.compose_update("editor", "ni")
+        .expect("update the preedit");
+
+    let report = app.compose_commit("editor", "你").expect("contained panic");
+    assert!(
+        report.errors().iter().any(|error| matches!(
+            error,
+            TurnError::HandlerPanicked(panic) if panic.message() == "commit flush boom"
+        )),
+        "the handler panic is reported: {:?}",
+        report.errors()
+    );
+    assert!(
+        report.errors().iter().any(|error| matches!(
+            error,
+            TurnError::FactoryFailed(MountError::Component("flush boom"))
+        )),
+        "the flush error after the commit is reported: {:?}",
+        report.errors()
+    );
+    assert!(
+        report.changed(),
+        "the frame committed the preedit removal before the factory error"
+    );
+    assert!(
+        report.reveal().composition_changed(),
+        "the committed frame dropped the preedit"
+    );
+    assert_eq!(app.preedit("editor"), None);
+}
+
 #[test]
 fn a_committing_composition_whose_flush_never_commits_reports_no_change() {
     let mut app = Runtime::new();
@@ -762,6 +823,18 @@ fn a_committing_composition_whose_flush_never_commits_reports_no_change() {
     app.compose_start("editor").expect("start composition");
     app.compose_update("editor", "ni")
         .expect("update the preedit");
+    // 在失败的提交之前取一次已提交快照：随后 revision 不推进，缓存保持
+    // 这一帧，而不是从失败的本地状态惰性重建。
+    let committed = app
+        .presentation()
+        .expect("snapshot")
+        .find_label("editor")
+        .expect("editor")
+        .edit()
+        .expect("edit state")
+        .clone();
+    assert_eq!(committed.caret(), 2);
+    assert_eq!(committed.preedit(), Some("ni"));
 
     let report = app.compose_commit("editor", "你").expect("contained panic");
     assert!(
@@ -790,5 +863,106 @@ fn a_committing_composition_whose_flush_never_commits_reports_no_change() {
     assert!(
         !report.reveal().needs_reveal(),
         "the unpublished preedit removal requests no reveal"
+    );
+    // 未发布的组合终态只存在于本地：本地已取走 preedit，缓存快照仍带
+    // preedit 与组合 caret。
+    assert_eq!(app.preedit("editor"), None);
+    let snapshot = app.presentation().expect("snapshot");
+    let edit = snapshot
+        .find_label("editor")
+        .expect("editor")
+        .edit()
+        .expect("edit state");
+    assert_eq!(edit.caret(), 2, "the cached frame keeps the preedit caret");
+    assert_eq!(edit.preedit(), Some("ni"));
+}
+
+/// Escape 在组合中取消组合；取消 handler 留下 Memo 阶段的写故障，收尾在
+/// 刷新之前停住。preedit 移除只存在于未发布的本地状态，changed/reveal 与
+/// 缓存快照都必须停在 turn 前。
+#[component]
+fn CancelFault() -> MountResult<MountPlan> {
+    let value = signal(String::from("ab"));
+    let sink = signal(0_i32);
+    let lazy = memo(move || {
+        sink.set(1);
+        1_i32
+    });
+    view! {
+        <text-input
+            aria:label="cancel-fault"
+            value={value}
+            on:compositioncancel={move |_event: CompositionEvent| {
+                let _ = lazy.get();
+            }}
+        />
+    }
+}
+
+#[test]
+fn a_cancelling_escape_whose_flush_never_commits_reports_no_change() {
+    let mut app = Runtime::new();
+    app.mount(|| view! { <CancelFault /> }).expect("mount");
+    app.focus("cancel-fault").expect("focus the input");
+    app.compose_start("cancel-fault")
+        .expect("start composition");
+    app.compose_update("cancel-fault", "ni")
+        .expect("update the preedit");
+    // 失败之前固定已提交帧；失败的取消不会推进 revision，缓存保持它。
+    let committed = app
+        .presentation()
+        .expect("snapshot")
+        .find_label("cancel-fault")
+        .expect("editor")
+        .edit()
+        .expect("edit state")
+        .clone();
+    let editor = app
+        .presentation()
+        .expect("snapshot")
+        .find_label("cancel-fault")
+        .expect("editor")
+        .id();
+
+    let report = app
+        .keydown_node(editor, Key::Escape)
+        .expect("the pre-refresh fault is contained");
+    assert_eq!(
+        report.errors(),
+        [TurnError::Reactive(ReactiveError::Context {
+            operation: "Signal::set",
+            phase: Phase::Memo,
+        })],
+        "the cancel handler's Memo fault is the turn's typed error"
+    );
+    assert!(
+        !report.changed(),
+        "the cancel commit stopped before the value stage"
+    );
+    assert!(
+        !report.reveal().needs_reveal(),
+        "the uncommitted preedit removal requests no reveal"
+    );
+    assert_eq!(
+        app.preedit("cancel-fault"),
+        None,
+        "the local cancel removed the preedit without publishing it"
+    );
+    let snapshot = app.presentation().expect("snapshot");
+    let edit = snapshot
+        .find_label("cancel-fault")
+        .expect("editor")
+        .edit()
+        .expect("edit state");
+    assert_eq!(
+        edit, &committed,
+        "the cached committed frame still carries the preedit and its caret"
+    );
+    assert_eq!(
+        snapshot
+            .find_label("cancel-fault")
+            .expect("editor")
+            .text_value(),
+        Some("ab")
     );
 }

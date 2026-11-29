@@ -564,6 +564,7 @@ fn an_input_turn_whose_flush_commits_nothing_reports_no_change() {
     // 必须聚焦编辑器，reveal 探针才非空：失败的收尾留下未结算的本地替换与
     // caret，若错误地请求显露，caret/组合差异会在这里暴露。
     app.focus("faulting").expect("focus the input");
+    let committed_edit = edit(&app, "faulting");
 
     let report = app
         .input("faulting", "ZZ")
@@ -584,6 +585,52 @@ fn an_input_turn_whose_flush_commits_nothing_reports_no_change() {
         !report.reveal().needs_reveal(),
         "no reveal is requested for the uncommitted replacement"
     );
+    // 未发布的本地替换已经回到 turn 前的帧；缓存的已提交快照也仍是旧帧。
+    assert_eq!(value(&app, "faulting"), "ab");
+    assert_eq!(
+        edit(&app, "faulting"),
+        committed_edit,
+        "the cached committed snapshot keeps the pre-turn text frame"
+    );
+    assert_eq!(
+        app.caret("faulting"),
+        Some(0),
+        "the uncommitted replacement is not left as the next baseline"
+    );
+}
+
+#[test]
+fn a_failed_finalize_does_not_leave_a_stale_baseline_for_the_next_input() {
+    let mut app = Runtime::new();
+    app.mount(|| view! { <FaultingInput /> }).expect("mount");
+    app.focus("faulting").expect("focus the input");
+
+    let failed = app.input("faulting", "ZZ").expect("contained fault");
+    assert!(!failed.changed());
+    assert_eq!(value(&app, "faulting"), "ab");
+    assert_eq!(app.caret("faulting"), Some(0));
+
+    // 第二个替换被绑定丢弃；提交帧与 turn 前完全一致。基线若读未发布的
+    // "ZZ"，这里会谎报变化与 caret 显露。
+    let report = app
+        .input("faulting", "")
+        .expect("the cached memo no longer faults");
+    assert!(
+        report.is_ok(),
+        "the retried turn has no pending fault: {:?}",
+        report.errors()
+    );
+    assert!(
+        !report.changed(),
+        "the discarded replacement restores the identical committed frame"
+    );
+    assert!(
+        !report.reveal().needs_reveal(),
+        "an identical committed frame requests no reveal"
+    );
+    assert_eq!(value(&app, "faulting"), "ab");
+    let (caret, selection, preedit) = edit(&app, "faulting");
+    assert_eq!((caret, selection, preedit), (0, None, None));
 }
 
 #[test]
@@ -593,6 +640,12 @@ fn a_text_edit_whose_flush_commits_nothing_reports_no_change() {
     let input = node(&app, "faulting");
     app.focus("faulting").expect("focus the input");
     app.set_caret_node(input, 2).expect("caret at the end");
+    let committed_edit = edit(&app, "faulting");
+    assert_eq!(
+        committed_edit,
+        (2, Some((2, 2)), None),
+        "the set-caret turn committed the trailing caret"
+    );
 
     let report = app
         .type_text_node(input, "X")
@@ -612,6 +665,19 @@ fn a_text_edit_whose_flush_commits_nothing_reports_no_change() {
     assert!(
         !report.reveal().needs_reveal(),
         "no reveal is requested for the uncommitted edit"
+    );
+    // 未结算的本地编辑没有发布：缓存的已提交快照停在 turn 前；本地文本
+    // 按既有语义保留（下一次外部替换仍按 ExternalReset 分类）。
+    assert_eq!(value(&app, "faulting"), "ab");
+    assert_eq!(
+        edit(&app, "faulting"),
+        committed_edit,
+        "the cached committed snapshot keeps the pre-turn caret and text"
+    );
+    assert_eq!(
+        app.caret("faulting"),
+        Some(3),
+        "the uncommitted local edit stays local instead of being published"
     );
 }
 
@@ -753,6 +819,157 @@ fn a_panicking_input_handler_that_wrote_first_reports_its_committed_write_via_in
     );
 }
 
+/// 多跳 memo 链：`signal → memo → … → binding`。只有最后一跳直接服务
+/// 已挂载绑定，中间跳必须在自己重算出不同值时传播。
+fn chained_text(count: Signal<i32>, depth: u8) -> Memo<String> {
+    let mut text = memo(move || count.get().to_string());
+    for _ in 1..depth {
+        let previous = text;
+        text = memo(move || previous.get());
+    }
+    text
+}
+
+#[component]
+fn PanicChainWriter(depth: u8) -> MountResult<MountPlan> {
+    let value = signal(String::from("ab"));
+    let count = signal(0_i32);
+    let shown = chained_text(count, depth);
+    view! {
+        <view>
+            <text aria:label="count">{shown}</text>
+            <text-input
+                aria:label="panic-chain"
+                value={value}
+                on:input={move |_next: String| -> () {
+                    count.set(count.get() + 1);
+                    panic!("chain boom");
+                }}
+            />
+        </view>
+    }
+}
+
+#[test]
+fn a_panicking_text_edit_write_through_memo_hops_reports_changed() {
+    for depth in [2_u8, 3] {
+        let mut app = Runtime::new();
+        app.mount({ move || view! { <PanicChainWriter depth={depth} /> } })
+            .expect("mount");
+        let input = node(&app, "panic-chain");
+        app.focus("panic-chain").expect("focus the input");
+        app.set_caret_node(input, 2).expect("caret at the end");
+
+        let report = app.type_text_node(input, "X").expect("contained panic");
+        assert!(matches!(
+            report.errors(),
+            [TurnError::HandlerPanicked(panic)] if panic.message() == "chain boom"
+        ));
+        assert!(
+            report.changed(),
+            "the handler write propagated through {depth} memo hops"
+        );
+        assert_eq!(
+            app.presentation()
+                .expect("snapshot")
+                .find_label("count")
+                .expect("count")
+                .text(),
+            "1",
+            "the committed frame carries the {depth}-hop write"
+        );
+        assert_eq!(value(&app, "panic-chain"), "ab");
+    }
+}
+
+#[test]
+fn a_panicking_input_write_through_memo_hops_reports_changed() {
+    for depth in [2_u8, 3] {
+        let mut app = Runtime::new();
+        app.mount({ move || view! { <PanicChainWriter depth={depth} /> } })
+            .expect("mount");
+        let input = node(&app, "panic-chain");
+        app.focus("panic-chain").expect("focus the input");
+        app.set_caret_node(input, 2).expect("caret at the end");
+
+        let report = app.input("panic-chain", "XYZ").expect("contained panic");
+        assert!(matches!(
+            report.errors(),
+            [TurnError::HandlerPanicked(panic)] if panic.message() == "chain boom"
+        ));
+        assert!(
+            report.changed(),
+            "the handler write propagated through {depth} memo hops"
+        );
+        assert_eq!(
+            app.presentation()
+                .expect("snapshot")
+                .find_label("count")
+                .expect("count")
+                .text(),
+            "1"
+        );
+        assert_eq!(value(&app, "panic-chain"), "ab");
+    }
+}
+
+#[component]
+fn UnboundPanic() -> MountResult<MountPlan> {
+    view! {
+        <text-input
+            aria:label="unbound-panic"
+            on:input={move |_next: String| -> () { panic!("unbound boom") }}
+        />
+    }
+}
+
+#[test]
+fn an_unbound_text_edit_panic_publishes_the_typed_text_and_reports_it() {
+    let mut app = Runtime::new();
+    app.mount(|| view! { <UnboundPanic /> }).expect("mount");
+    let input = node(&app, "unbound-panic");
+    app.focus("unbound-panic").expect("focus the input");
+
+    let report = app.type_text_node(input, "X").expect("contained panic");
+    assert!(matches!(
+        report.errors(),
+        [TurnError::HandlerPanicked(panic)] if panic.message() == "unbound boom"
+    ));
+    assert!(
+        report.changed(),
+        "without a value binding the typed text is the committed frame"
+    );
+    assert!(
+        report.reveal().caret_changed(),
+        "the committed caret follows the typed text"
+    );
+    assert_eq!(value(&app, "unbound-panic"), "X");
+    assert_eq!(app.caret("unbound-panic"), Some(1));
+    assert_eq!(edit(&app, "unbound-panic").0, 1);
+}
+
+#[test]
+fn a_controlled_panic_edit_rolls_back_the_caret_it_never_committed() {
+    let mut app = Runtime::new();
+    app.mount(|| view! { <SilentPanic /> }).expect("mount");
+    let input = node(&app, "silent-panic");
+    app.focus("silent-panic").expect("focus the input");
+    assert_eq!(edit(&app, "silent-panic").0, 0);
+
+    let report = app.type_text_node(input, "X").expect("contained panic");
+    assert!(
+        !report.changed(),
+        "the value binding restores the committed text and the pre-edit caret"
+    );
+    assert!(
+        !report.reveal().needs_reveal(),
+        "a full rollback requests no reveal"
+    );
+    assert_eq!(value(&app, "silent-panic"), "ab");
+    assert_eq!(app.caret("silent-panic"), Some(0));
+    assert_eq!(edit(&app, "silent-panic").0, 0);
+}
+
 #[component]
 fn SilentPanic() -> MountResult<MountPlan> {
     let value = signal(String::from("ab"));
@@ -821,24 +1038,54 @@ fn UnboundInput() -> MountResult<MountPlan> {
 }
 
 #[test]
-fn a_controlled_input_replacement_that_the_binding_discards_reports_no_change() {
+fn a_controlled_input_replacement_that_the_binding_discards_reports_its_caret() {
     let mut app = Runtime::new();
     app.mount(|| view! { <IgnoringControlledInput /> })
         .expect("mount");
     app.focus("controlled").expect("focus the input");
+    assert_eq!(edit(&app, "controlled").0, 0, "the fresh caret starts at 0");
+
+    let report = app
+        .input("controlled", "XYZ")
+        .expect("the ignoring handler accepts the turn");
+    assert!(
+        report.changed(),
+        "the binding discards the text but the committed frame carries the clamped trailing caret"
+    );
+    assert!(
+        report.reveal().caret_changed(),
+        "the committed caret movement is revealed"
+    );
+    assert_eq!(value(&app, "controlled"), "ab");
+    assert_eq!(
+        edit(&app, "controlled").0,
+        2,
+        "the committed frame keeps the replacement's caret clamped to the committed text"
+    );
+}
+
+#[test]
+fn a_discarded_replacement_with_an_identical_committed_frame_reports_no_change() {
+    let mut app = Runtime::new();
+    app.mount(|| view! { <IgnoringControlledInput /> })
+        .expect("mount");
+    app.focus("controlled").expect("focus the input");
+    let input = node(&app, "controlled");
+    app.set_caret_node(input, 2).expect("caret at the end");
 
     let report = app
         .input("controlled", "XYZ")
         .expect("the ignoring handler accepts the turn");
     assert!(
         !report.changed(),
-        "the binding discards the replacement; the committed text is unchanged"
+        "the binding discards the replacement and the committed frame is identical"
     );
     assert!(
         !report.reveal().needs_reveal(),
-        "an unchanged committed frame requests no reveal even though the temporary caret moved"
+        "an identical committed frame requests no reveal"
     );
     assert_eq!(value(&app, "controlled"), "ab");
+    assert_eq!(edit(&app, "controlled").0, 2);
 }
 
 #[test]
@@ -846,6 +1093,8 @@ fn a_silent_panic_input_replacement_that_the_binding_discards_reports_no_change(
     let mut app = Runtime::new();
     app.mount(|| view! { <SilentPanic /> }).expect("mount");
     app.focus("silent-panic").expect("focus the input");
+    let input = node(&app, "silent-panic");
+    app.set_caret_node(input, 2).expect("caret at the end");
 
     let report = app.input("silent-panic", "XYZ").expect("contained panic");
     assert!(matches!(
@@ -854,13 +1103,14 @@ fn a_silent_panic_input_replacement_that_the_binding_discards_reports_no_change(
     ));
     assert!(
         !report.changed(),
-        "the panic writes nothing and the controlled binding discards the replacement"
+        "the panic writes nothing and the committed frame keeps the text and caret"
     );
     assert!(
         !report.reveal().needs_reveal(),
-        "the committed frame keeps its text and caret, so nothing is revealed"
+        "the committed frame is identical, so nothing is revealed"
     );
     assert_eq!(value(&app, "silent-panic"), "ab");
+    assert_eq!(edit(&app, "silent-panic").0, 2);
 }
 
 #[test]
@@ -897,24 +1147,50 @@ fn an_unbound_input_replacement_reports_the_change() {
 }
 
 #[test]
-fn an_equal_value_input_replacement_reports_no_change() {
+fn an_equal_value_input_replacement_moves_the_caret_and_reports_it() {
     let mut app = Runtime::new();
     app.mount(|| view! { <IgnoringControlledInput /> })
         .expect("mount");
     app.focus("controlled").expect("focus the input");
+    assert_eq!(edit(&app, "controlled").0, 0);
+
+    let report = app
+        .input("controlled", "ab")
+        .expect("an equal replacement is accepted");
+    assert!(
+        report.changed(),
+        "the equal replacement commits a new caret at the end of the text"
+    );
+    assert!(
+        report.reveal().caret_changed(),
+        "the committed caret placement is revealed"
+    );
+    assert_eq!(value(&app, "controlled"), "ab");
+    assert_eq!(edit(&app, "controlled").0, 2);
+}
+
+#[test]
+fn an_equal_value_input_replacement_at_the_end_reports_no_change() {
+    let mut app = Runtime::new();
+    app.mount(|| view! { <IgnoringControlledInput /> })
+        .expect("mount");
+    app.focus("controlled").expect("focus the input");
+    let input = node(&app, "controlled");
+    app.set_caret_node(input, 2).expect("caret at the end");
 
     let report = app
         .input("controlled", "ab")
         .expect("an equal replacement is accepted");
     assert!(
         !report.changed(),
-        "replacing the text with the same committed value publishes no change"
+        "replacing the text with the same value leaves the committed frame identical"
     );
     assert!(
         !report.reveal().needs_reveal(),
-        "an equal replacement requests no reveal"
+        "an identical committed frame requests no reveal"
     );
     assert_eq!(value(&app, "controlled"), "ab");
+    assert_eq!(edit(&app, "controlled").0, 2);
 }
 
 #[component]

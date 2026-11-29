@@ -2134,6 +2134,12 @@ impl KeyEvent {
         self.target
     }
 
+    /// 当前正在运行的处理器所对应的目标。
+    ///
+    /// 节点上的处理（捕获、目标、冒泡）以被派发的节点为当前目标；窗口根
+    /// fallback 处理器——只有没有焦点走窗口目标、或没有节点处理器接手时
+    /// 才运行——以 [`EventTarget::Window`] 为当前目标。它随路由阶段变化，
+    /// 而 [`Self::target`] 始终是最初的派发目标。
     pub const fn current_target(self) -> EventTarget {
         self.current_target
     }

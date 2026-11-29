@@ -997,7 +997,13 @@ impl crate::runtime::State {
         }
         // 值变化让绑定重新求值；毒化清除时，之前带 fault 的绑定也要重试。
         if changed || was_poisoned {
-            self.mark_consumers_dirty(DepKey::Memo(id));
+            let visible = self.mark_consumers_dirty(DepKey::Memo(id));
+            // 写入证据在值真正传播到已挂载绑定的一刻记账：memo 链的每一跳
+            // 只有在自己重算出不同值时才走到这里。相等重算与毒化重试不改
+            // 变呈现，不能冒充处理器写入。
+            if changed && visible {
+                self.visible_writes = self.visible_writes.wrapping_add(1);
+            }
         }
     }
 
@@ -1031,14 +1037,13 @@ impl crate::runtime::State {
     pub(crate) fn bump(&mut self, key: DepKey) {
         let epoch = self.write_epochs.entry(key).or_insert(0);
         *epoch = epoch.wrapping_add(1);
-        // 中间 memo 的消费者与直接消费者都要看：只被 memo 链读取的信号，
-        // 其写入经 `invalidate_dependents` 标脏 memo 后再命中已挂载绑定。
-        let propagated = self.invalidate_dependents(key);
+        // 直接命中已挂载消费者的值失效就是可见写入。只被 memo 链读取的
+        // 信号不能在这里按“存在 memo 边”乐观计数：memo 可能重算相等，
+        // 只有真正传播到绑定的一跳才由 `finish_memo` 记账。等值写入不推进
+        // 代数、也不经过这里；受控控件的本地默认/回滚只标元素，同样不经过。
         let direct = self.mark_consumers_dirty(key);
-        // 只有命中已挂载消费者的真实值失效才是处理器写入证据：没有绑定
-        // 读取的写入不会进入呈现。等值写入不推进代数、也不经过这里；受控
-        // 控件的本地默认/回滚只标元素，同样不经过这里。
-        if direct || propagated {
+        self.invalidate_dependents(key);
+        if direct {
             self.visible_writes = self.visible_writes.wrapping_add(1);
         }
     }
@@ -1207,13 +1212,12 @@ impl crate::runtime::State {
             .map_or(0, |cell| cell.revision)
     }
 
-    /// 标脏直接依赖的 memo 与它们的已挂载消费者；返回是否命中挂载节点。
-    fn invalidate_dependents(&mut self, key: DepKey) -> bool {
+    /// 标脏直接依赖的 memo 与它们的已挂载消费者。
+    fn invalidate_dependents(&mut self, key: DepKey) {
         // 移出反向边再放回：集合本身不需要在每次源写入时克隆。
         let Some(dependents) = self.reverse.remove(&key) else {
-            return false;
+            return;
         };
-        let mut hit = false;
         for memo in &dependents {
             let index = self.memo_index(*memo);
             if self.memos[index].disposed || self.memos[index].computing {
@@ -1227,10 +1231,9 @@ impl crate::runtime::State {
             self.memos[index].dirty = true;
             // 读取该 memo 的绑定也要重新求值：即使 settle 后值相等，绑定
             // 读取本身也是 quarantined memo 的惰性结算路径。
-            hit |= self.mark_consumers_dirty(DepKey::Memo(*memo));
+            self.mark_consumers_dirty(DepKey::Memo(*memo));
         }
         self.reverse.insert(key, dependents);
-        hit
     }
 
     /// 旧代际句柄命中复用槽位；读取已被拒绝。诊断按值与记录时的窗口键

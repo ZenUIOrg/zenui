@@ -1251,6 +1251,14 @@ fn rejecting_or_panicking_undo_keeps_the_history_and_the_committed_value() {
         report.errors(),
         [TurnError::HandlerFailed(error)] if error.message() == "undo refused"
     ));
+    assert!(
+        !report.changed(),
+        "a refusal that writes nothing and restores the frame reports no change"
+    );
+    assert!(
+        !report.reveal().needs_reveal(),
+        "a fully restored rejection requests no reveal"
+    );
     assert_eq!(value(&app, "guarded"), "abcd", "the undo did not commit");
     reject.set(false);
     let report = app
@@ -1269,9 +1277,150 @@ fn rejecting_or_panicking_undo_keeps_the_history_and_the_committed_value() {
         report.errors(),
         [TurnError::HandlerPanicked(panic)] if panic.message() == "undo boom"
     ));
+    assert!(
+        !report.changed(),
+        "a panicking reducer that writes nothing restores the frame"
+    );
+    assert!(!report.reveal().needs_reveal());
     assert_eq!(value(&app, "guarded"), "ab", "the redo did not commit");
     boom.set(false);
     app.redo_node(editor)
         .expect("the preserved redo still applies");
     assert_eq!(value(&app, "guarded"), "abcd");
+}
+
+/// 撤销/重做的 handler 可以先写绑定再返回 `Err`/panic；收尾把它提交进
+/// 呈现时 changed/reveal 必须报告，即使本地派发已经恢复到 turn 前。
+#[component]
+fn HistoryFailureWriter(mode: Rc<Cell<u8>>) -> MountResult<MountPlan> {
+    let draft = signal(String::from("ab"));
+    let status = signal(String::from("idle"));
+    let shown = memo(move || status.get());
+    view! {
+        <view>
+            <text aria:label="status">{shown}</text>
+            <text-input
+                aria:label="guarded-write"
+                value={draft}
+                on:input={move |value: String| -> Result<(), HandlerError> {
+                    match mode.get() {
+                        1 => {
+                            draft.set(value);
+                            panic!("write then panic");
+                        }
+                        2 => {
+                            status.set(String::from("failed"));
+                            Err(HandlerError::new("status refused"))
+                        }
+                        3 => {
+                            draft.set(value);
+                            Err(HandlerError::new("write refused"))
+                        }
+                        _ => {
+                            draft.set(value);
+                            Ok(())
+                        }
+                    }
+                }}
+            />
+        </view>
+    }
+}
+
+fn history_failure_app(mode: &Rc<Cell<u8>>) -> (Runtime, NodeId) {
+    let mut app = Runtime::new();
+    let cell = mode.clone();
+    app.mount(move || view! { <HistoryFailureWriter mode={cell} /> })
+        .expect("mount");
+    let editor = node(&app, "guarded-write");
+    mode.set(0);
+    app.focus("guarded-write").expect("focus the input");
+    app.set_caret_node(editor, 2).expect("caret at the end");
+    app.insert_text_node(editor, "c").expect("type c");
+    app.insert_text_node(editor, "d").expect("type d");
+    assert_eq!(value(&app, "guarded-write"), "abcd");
+    (app, editor)
+}
+
+#[test]
+fn an_undo_handler_write_before_its_error_reports_the_committed_frame() {
+    let mode = Rc::new(Cell::new(3_u8));
+    let (mut app, editor) = history_failure_app(&mode);
+    mode.set(3);
+
+    let report = app.undo_node(editor).expect("the refusal is contained");
+    assert!(matches!(
+        report.errors(),
+        [TurnError::HandlerFailed(error)] if error.message() == "write refused"
+    ));
+    assert!(
+        report.changed(),
+        "the binding write before the Err committed the undo target"
+    );
+    assert!(
+        report.reveal().caret_changed(),
+        "the committed frame moved the caret with the text"
+    );
+    assert_eq!(value(&app, "guarded-write"), "ab");
+}
+
+#[test]
+fn an_undo_handler_panic_after_a_write_reports_the_committed_frame() {
+    let mode = Rc::new(Cell::new(1_u8));
+    let (mut app, editor) = history_failure_app(&mode);
+    mode.set(1);
+
+    let report = app.undo_node(editor).expect("the panic is contained");
+    assert!(matches!(
+        report.errors(),
+        [TurnError::HandlerPanicked(panic)] if panic.message() == "write then panic"
+    ));
+    assert!(
+        report.changed(),
+        "the binding write before the panic committed the undo target"
+    );
+    assert_eq!(value(&app, "guarded-write"), "ab");
+}
+
+#[test]
+fn a_redo_handler_write_before_its_error_reports_the_committed_frame() {
+    let mode = Rc::new(Cell::new(0_u8));
+    let (mut app, editor) = history_failure_app(&mode);
+    app.undo_node(editor).expect("undo to abc");
+    assert_eq!(value(&app, "guarded-write"), "ab");
+
+    mode.set(3);
+    let report = app.redo_node(editor).expect("the refusal is contained");
+    assert!(matches!(
+        report.errors(),
+        [TurnError::HandlerFailed(error)] if error.message() == "write refused"
+    ));
+    assert!(
+        report.changed(),
+        "the binding write before the Err committed the redo target"
+    );
+    assert_eq!(value(&app, "guarded-write"), "abcd");
+}
+
+#[test]
+fn an_undo_handler_status_write_before_its_error_reports_the_visible_write() {
+    let mode = Rc::new(Cell::new(2_u8));
+    let (mut app, editor) = history_failure_app(&mode);
+    mode.set(2);
+
+    let report = app.undo_node(editor).expect("the refusal is contained");
+    assert!(matches!(
+        report.errors(),
+        [TurnError::HandlerFailed(error)] if error.message() == "status refused"
+    ));
+    assert!(
+        report.changed(),
+        "the status write committed visible presentation even though the undo was refused"
+    );
+    assert_eq!(app.texts(), ["failed"]);
+    assert_eq!(
+        value(&app, "guarded-write"),
+        "abcd",
+        "the refused undo keeps the committed input text"
+    );
 }

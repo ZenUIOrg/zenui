@@ -356,6 +356,87 @@ fn a_click_handler_write_committed_by_the_checkbox_default_reports_changed() {
     assert_eq!(app.texts(), [String::from("count=2")]);
 }
 
+/// 多跳 memo 链：`signal → memo → … → binding`。只有最后一跳直接服务
+/// 已挂载绑定；中间跳必须在自己重算出不同值时传播，写入证据也要跟到
+/// 收尾 flush 之后才能看见它们。
+fn chained_count_text(count: Signal<i32>, depth: u8) -> Memo<String> {
+    let mut text = memo(move || count.get().to_string());
+    for _ in 1..depth {
+        let previous = text;
+        text = memo(move || previous.get());
+    }
+    text
+}
+
+#[component]
+fn ChainedChangeWriter(depth: u8) -> MountResult<MountPlan> {
+    let count = signal(0_i32);
+    let shown = chained_count_text(count, depth);
+    let checked = signal(false);
+    view! {
+        <view>
+            <text aria:label="status">{shown}</text>
+            <checkbox
+                aria:label="gate"
+                checked={checked}
+                on:change={move |_next: bool| count.set(count.get() + 1)}
+            />
+        </view>
+    }
+}
+
+#[test]
+fn a_change_handler_write_through_two_and_three_memo_hops_reports_changed() {
+    for depth in [2_u8, 3] {
+        let mut app = Runtime::new();
+        app.mount({ move || view! { <ChainedChangeWriter depth={depth} /> } })
+            .expect("mount");
+        let gate = node(&app, "gate");
+
+        let report = app.change_node(gate, true).expect("contained change");
+        assert!(
+            report.changed(),
+            "the handler write propagated through {depth} memo hops"
+        );
+        assert_eq!(app.texts(), [String::from("1")]);
+        assert_eq!(app.checked("gate"), Some(false));
+    }
+}
+
+#[component]
+fn ChainedClickWriter(depth: u8) -> MountResult<MountPlan> {
+    let count = signal(0_i32);
+    let shown = chained_count_text(count, depth);
+    let checked = signal(false);
+    view! {
+        <view>
+            <text aria:label="status">{shown}</text>
+            <checkbox
+                aria:label="gate"
+                checked={checked}
+                on:click={move || count.set(count.get() + 1)}
+            />
+        </view>
+    }
+}
+
+#[test]
+fn a_routed_click_write_through_two_and_three_memo_hops_reports_changed() {
+    for depth in [2_u8, 3] {
+        let mut app = Runtime::new();
+        app.mount({ move || view! { <ChainedClickWriter depth={depth} /> } })
+            .expect("mount");
+
+        let report = app.click_label("gate").expect("click the checkbox");
+        assert!(
+            report.changed(),
+            "the nested change commit carried the {depth}-hop handler write"
+        );
+        assert_eq!(app.texts(), [String::from("1")]);
+        assert_eq!(app.checked("gate"), Some(false));
+    }
+}
+
 /// 处理器写入的信号没有绑定读取：失效命中不了任何已挂载消费者，因此
 /// 不进入写入证据。受控本地默认仍推进一次 revision，changed 必须保持
 /// 沉默——否则每个“只写内部状态”的 handler 都会让宿主重建场景。
@@ -395,6 +476,50 @@ fn a_handler_write_with_no_mounted_consumer_reports_no_change() {
         Some(false),
         "the checked binding remains authoritative"
     );
+}
+
+/// 处理器写入一个被 memo 读取的信号，但 memo 重算出的值与旧值相等：
+/// 绑定不会被标脏，写入没有传播到呈现。旧的“memo 边存在即计数”近似会
+/// 在这里谎报 changed；真实规则只在重算出不同值时记账。
+#[component]
+fn EqualMemoWriter() -> MountResult<MountPlan> {
+    let checked = signal(false);
+    let flag = signal(false);
+    let constant = memo(move || {
+        let _ = flag.get();
+        String::from("same")
+    });
+    view! {
+        <view>
+            <text aria:label="status">{constant}</text>
+            <checkbox
+                aria:label="gate"
+                checked={checked}
+                on:change={move |_next: bool| flag.set(!flag.get())}
+            />
+        </view>
+    }
+}
+
+#[test]
+fn a_handler_write_that_a_memo_maps_to_the_same_value_reports_no_change() {
+    let mut app = Runtime::new();
+    app.mount(|| view! { <EqualMemoWriter /> }).expect("mount");
+    let gate = node(&app, "gate");
+    let revision = app.presentation_revision();
+
+    let report = app.change_node(gate, true).expect("change turn");
+    assert_ne!(
+        app.presentation_revision(),
+        revision,
+        "the controlled local default still commits a revision"
+    );
+    assert!(
+        !report.changed(),
+        "the memo recomputed to an equal value, so no visible write propagated"
+    );
+    assert_eq!(app.texts(), [String::from("same")]);
+    assert_eq!(app.checked("gate"), Some(false));
 }
 
 #[component]
