@@ -951,6 +951,283 @@ fn a_failed_repair_reconciles_the_window_span_not_the_mounted_count() {
     );
 }
 
+/// 两个窗口化行带；第一个行带的行 factory 在 `arm` 后对窗口里的新行
+/// 立即读取一个会隐式创建 Signal 的 memo（Memo 阶段、有 owner，拒绝为
+/// `ForbiddenPhase`），第二个行带按行键拒绝新挂载。
+///
+/// 失败批次的首错来自第二个行带；第一个行带的创建拒绝是同一批 flush 的
+/// 次要错误，没有 TurnReport 通道，必须留给下一次带报告的 turn。
+#[component]
+fn EagerCreationBands(
+    store: RowStore<Note>,
+    set: RowSet,
+    armed: Rc<Cell<bool>>,
+    second_fails: Rc<RefCell<Vec<u32>>>,
+) -> MountResult<MountPlan> {
+    let other = set.clone();
+    let second_fails = Rc::clone(&second_fails);
+    view! {
+        <view class="gap-0">
+            <button aria:label="noop" on:click={move || {}}>"Noop"</button>
+            <For each={set} store={store} key={|note: &Note| note.key} row-height={px(20.0)}>
+                {move |row: RowView<Note>| {
+                    let key = row.key();
+                    let probe = memo({
+                        let armed = Rc::clone(&armed);
+                        move || {
+                            if armed.get() && key >= 20 {
+                                // factory 的首次读取让 memo 在 Memo 阶段计算：
+                                // 有 owner、阶段禁止，记录创建拒绝。
+                                let _rejected = signal(1_u32);
+                            }
+                            format!("a {key}")
+                        }
+                    });
+                    let label = probe.get();
+                    view! {
+                        <view style:height={once(px(20.0))}>
+                            <text>{once(label)}</text>
+                        </view>
+                    }
+                }}
+            </For>
+            <For each={other} store={store} key={|note: &Note| note.key} row-height={px(20.0)}>
+                {move |row: RowView<Note>| {
+                    if second_fails.borrow().contains(&row.key()) {
+                        return Err(MountError::Component("second boom"));
+                    }
+                    view! {
+                        <view style:height={once(px(20.0))}>
+                            <text>{once(format!("b {}", row.key()))}</text>
+                        </view>
+                    }
+                }}
+            </For>
+        </view>
+    }
+}
+
+/// 与 [`EagerCreationBands`] 相同的两个行带，但第一个行带的创建拒绝只在
+/// 文本绑定于值阶段读取 memo 时发生：失败批次的修复刷新重挂旧行后，值阶段
+/// 返回 `Err(Creation)`，由失败批次的恢复步骤转成 detached 记录。
+#[component]
+fn LazyCreationBands(
+    store: RowStore<Note>,
+    set: RowSet,
+    armed: Rc<Cell<bool>>,
+    second_fails: Rc<RefCell<Vec<u32>>>,
+) -> MountResult<MountPlan> {
+    let other = set.clone();
+    let second_fails = Rc::clone(&second_fails);
+    view! {
+        <view class="gap-0">
+            <button aria:label="noop" on:click={move || {}}>"Noop"</button>
+            <For each={set} store={store} key={|note: &Note| note.key} row-height={px(20.0)}>
+                {move |row: RowView<Note>| {
+                    let key = row.key();
+                    let probe = memo({
+                        let armed = Rc::clone(&armed);
+                        move || {
+                            if armed.get() && key < 10 {
+                                // 值阶段读取时才计算：flush 期间没有当前
+                                // owner，隐式创建是 `NoOwner { phase: Memo }`。
+                                let _rejected = signal(1_u32);
+                            }
+                            format!("a {key}")
+                        }
+                    });
+                    view! {
+                        <view style:height={once(px(20.0))}>
+                            <text>{probe}</text>
+                        </view>
+                    }
+                }}
+            </For>
+            <For each={other} store={store} key={|note: &Note| note.key} row-height={px(20.0)}>
+                {move |row: RowView<Note>| {
+                    if second_fails.borrow().contains(&row.key()) {
+                        return Err(MountError::Component("second boom"));
+                    }
+                    view! {
+                        <view style:height={once(px(20.0))}>
+                            <text>{once(format!("b {}", row.key()))}</text>
+                        </view>
+                    }
+                }}
+            </For>
+        </view>
+    }
+}
+
+/// 两个行带都先收敛到 0..10，然后第一个行带滚到 20..30、第二个行带在同
+/// 一批里挂载新行失败。返回 `(runtime, window, bands)` 与失败前的状态。
+fn prime_two_band_failure(
+    lazy_creation: bool,
+    armed: Rc<Cell<bool>>,
+    second_fails: Rc<RefCell<Vec<u32>>>,
+) -> (Runtime, WindowCtx, [u64; 2]) {
+    let store = note_store();
+    let ids: Vec<RowId> = (0..40)
+        .map(|index| insert(&store, note(index, &format!("n{index}"))))
+        .collect();
+    let set = store.rowset(ids.iter().copied());
+
+    let mut app = Runtime::new();
+    app.declare_windows({
+        let store = store.clone();
+        let set = set.clone();
+        move |catalog| {
+            catalog.window(WindowSpec::new("main").primary(), move |_| {
+                // 每次窗口重建都拿新的克隆；factory 是 `Fn`。
+                let store = store.clone();
+                let set = set.clone();
+                let armed = Rc::clone(&armed);
+                let second_fails = Rc::clone(&second_fails);
+                if lazy_creation {
+                    view! {
+                        <LazyCreationBands
+                            store={store}
+                            set={set}
+                            armed={armed}
+                            second_fails={second_fails}
+                        />
+                    }
+                } else {
+                    view! {
+                        <EagerCreationBands
+                            store={store}
+                            set={set}
+                            armed={armed}
+                            second_fails={second_fails}
+                        />
+                    }
+                }
+            })
+        }
+    })
+    .expect("declare the window");
+    let window = app.show("main").expect("show the window");
+    let snapshot = app.presentation_of(window).expect("snapshot");
+    assert_eq!(snapshot.row_bands().len(), 2, "two windowed bands");
+    let bands = [snapshot.row_bands()[0].key(), snapshot.row_bands()[1].key()];
+    let report = app
+        .set_row_windows(
+            window,
+            &[
+                (bands[0], RowWindow::new(0, 10)),
+                (bands[1], RowWindow::new(0, 10)),
+            ],
+        )
+        .expect("prime both bands to rows 0..10");
+    assert!(
+        report.is_ok(),
+        "the priming batch is clean: {:?}",
+        report.errors()
+    );
+    (app, window, bands)
+}
+
+#[test]
+fn a_failed_row_window_batch_keeps_its_secondary_creation_rejection() {
+    let armed = Rc::new(Cell::new(false));
+    let second_fails = Rc::new(RefCell::new(Vec::new()));
+    let (mut app, window, bands) =
+        prime_two_band_failure(false, Rc::clone(&armed), Rc::clone(&second_fails));
+
+    armed.set(true);
+    second_fails.borrow_mut().push(20);
+    let failure = app
+        .set_row_windows(
+            window,
+            &[
+                (bands[0], RowWindow::new(20, 10)),
+                (bands[1], RowWindow::new(20, 10)),
+            ],
+        )
+        .expect_err("the second band cannot mount its window");
+    assert!(
+        matches!(
+            &failure,
+            WindowError::Mount(MountError::FactoryFailed(error))
+                if **error == MountError::Component("second boom")
+        ),
+        "the second band's factory is the batch's primary error: {failure:?}"
+    );
+
+    // 失败批次没有 TurnReport；第一个行带在新窗口里 eager 读取 memo 产生的
+    // 创建拒绝是次要错误，必须留给下一次带报告的 turn，而不是随
+    // end_turn_scope 丢弃。
+    let report = app
+        .click_label("noop")
+        .expect("the next turn surfaces the detached creation");
+    assert_eq!(
+        report.errors(),
+        [TurnError::Creation(CreationError::ForbiddenPhase {
+            phase: Phase::Memo
+        })],
+        "the failed flush's secondary creation belongs to the next report"
+    );
+    let report = app.click_label("noop").expect("the runtime stays usable");
+    assert!(
+        report.errors().is_empty(),
+        "the detached record is not repeated: {:?}",
+        report.errors()
+    );
+}
+
+#[test]
+fn a_failed_repair_reports_the_remounted_creation_rejection_on_the_next_turn() {
+    let armed = Rc::new(Cell::new(false));
+    let second_fails = Rc::new(RefCell::new(Vec::new()));
+    let (mut app, window, bands) =
+        prime_two_band_failure(true, Rc::clone(&armed), Rc::clone(&second_fails));
+
+    armed.set(true);
+    second_fails.borrow_mut().push(20);
+    let failure = app
+        .set_row_windows(
+            window,
+            &[
+                (bands[0], RowWindow::new(20, 10)),
+                (bands[1], RowWindow::new(20, 10)),
+            ],
+        )
+        .expect_err("the second band cannot mount its window");
+    assert!(
+        matches!(
+            &failure,
+            WindowError::Mount(MountError::FactoryFailed(error))
+                if **error == MountError::Component("second boom")
+        ),
+        "the second band's factory is the batch's primary error: {failure:?}"
+    );
+
+    // 修复刷新把第一个行带重挂回 0..10；重挂行的值阶段读取逐行 memo，
+    // 其中的隐式创建被拒绝。失败批次没有 TurnReport，修复步骤必须以
+    // detached 记录把 Creation 留给下一次带报告的 turn。
+    let texts = app.texts();
+    assert!(
+        texts.iter().any(|text| text == "a 0"),
+        "the repair remounted the old window: {texts:?}"
+    );
+    let report = app
+        .click_label("noop")
+        .expect("the next turn is the repair's report channel");
+    assert_eq!(
+        report.errors(),
+        [TurnError::Creation(CreationError::NoOwner {
+            phase: Phase::Memo
+        })],
+        "the repair's creation rejection is detached, not dropped by the failed batch"
+    );
+    let report = app.click_label("noop").expect("the runtime stays usable");
+    assert!(
+        report.errors().is_empty(),
+        "the detached record is not repeated: {:?}",
+        report.errors()
+    );
+}
+
 #[test]
 fn todo_rows_still_mount_through_for_source_and_row_view() {
     let keys = Rc::new(RefCell::new(Vec::new()));

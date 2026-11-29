@@ -3468,6 +3468,31 @@ impl State {
         });
     }
 
+    /// 把本 turn 暂存的创建拒绝改成 detached 记录（epoch 0）。
+    ///
+    /// 失败的行窗口批次没有 `TurnReport` 通道：首错经
+    /// [`WindowError::Mount`] 返回，其余本 turn 记录随
+    /// [`State::end_turn_scope`] 结束归属。创建拒绝是应用契约违反，不能
+    /// 随恢复步骤丢弃；它留给下一次带报告的 turn。同一批次的其它本 turn
+    /// 记录（handler 错误、Context/Write 失败、排队 Intent）仍按被放弃
+    /// turn 的规则结束，不在这里改写。
+    pub(crate) fn detach_pending_creations(&mut self) {
+        if !self.turn.active {
+            return;
+        }
+        let epoch = self.turn.epoch;
+        for pending in &mut self.turn.pending_errors {
+            if pending.epoch == epoch
+                && matches!(
+                    pending.result,
+                    PendingResult::Mount(MountError::Creation(_))
+                )
+            {
+                pending.epoch = 0;
+            }
+        }
+    }
+
     /// 按 StoreId 读取字段；未登记 Store 视为行不存在，未注册字段单独报告。
     pub(crate) fn read_model_field(
         &self,
@@ -7779,7 +7804,9 @@ impl Runtime {
     ///
     /// 关闭协议错误不改变已提交模型：处理器在拒绝前完成的 Store/Signal 写入
     /// 仍要在同一个关闭 turn 内结算，不能因为返回值是 `Err` 就留到下一次
-    /// 无关刷新。flush 自身的失败不覆盖关闭协议的主错误。
+    /// 无关刷新。flush 自身的失败不覆盖关闭协议的主错误，并且**故意不再
+    /// 上报**：关闭入口只有单一 typed 错误通道，调用方已经拿到 handler 的
+    /// 拒绝；被丢弃的 flush 错误不写回全局通道，也不污染下一次刷新。
     fn reject_close_handler(
         &mut self,
         key: &'static str,
@@ -8123,6 +8150,13 @@ impl Runtime {
                     Ok(report)
                 }
                 Err(error) => {
+                    // 失败批次没有 TurnReport 通道（第一棵树的错误经
+                    // WindowError::Mount 返回）。树刷新已经取走并暂存的创建
+                    // 拒绝是应用契约违反，不能随被放弃的 turn 丢弃；先把它
+                    // 转成 detached 记录，交给下一次带报告的 turn。修复步骤
+                    // 自己产生的次要创建拒绝由 `refresh_values_once` 直接按
+                    // detached 记录，不会落进这次改写。
+                    with_state(State::detach_pending_creations);
                     // 原子回滚：恢复本批改变过的全部请求。行带已随 owner
                     // 释放时请求一并丢弃（它的 For 已不在树里），不能把
                     // 请求复活成没有归属的映射。
@@ -8201,8 +8235,10 @@ impl Runtime {
                         // 修复重挂的行没有已提交的绑定值；补一次值阶段，
                         // 动态文本与属性不会在失败帧后呈现为空。修复是失败
                         // 批次的恢复步骤，读失败不重复报告；但隐式创建拒绝
-                        // 是应用契约违反，不能随恢复步骤丢弃——挂到下一次
-                        // 带报告的 turn（本批次没有 TurnReport 通道）。
+                        // 是应用契约违反，不能随恢复步骤丢弃——主错误是
+                        // Creation 时在这里转成 detached；作为次要错误被
+                        // `refresh_values_once` 暂存的 Creation 由它自己按
+                        // detached 记录（同样留给下一次带报告的 turn）。
                         if let Err(MountError::Creation(error)) = self.refresh_values_once(key) {
                             with_state(|state| {
                                 state.record_detached_mount_error(MountError::Creation(error));
@@ -8400,6 +8436,12 @@ impl Runtime {
     /// 本轮 turn/批次记录，不再留在 `fault`/`write_error` 里被后续 tree
     /// 刷新重置吞掉。公开 `refresh` 不经过 turn 收尾时，暂存项由下一次 turn
     /// 报告取走。
+    ///
+    /// 公开 API 的受门写入发生在结构 staging 作用域内，由 factory 检查点
+    /// 消费或经 turn 收尾报告；turn 级 `structure_write` 没有稳定的公开
+    /// 入口场景（值阶段的用户代码只有 memo compute，处于 `Phase::Memo`）。
+    /// 第一优先级由 `flush_fault_tests` 直接种入 State 固定，其余三级由
+    /// `tests/creation_guard.rs` 的 memo 场景覆盖。
     fn take_flush_faults(&mut self) -> Result<(), MountError> {
         let (structure_write, fault, write_error, creation) = {
             let mut state = self.state.borrow_mut();
@@ -8714,28 +8756,25 @@ impl Runtime {
             });
             if let Err(panic) = result {
                 // panic 是这次值刷新的主错误，但树已经放回；并发记录的
-                // 创建/上下文/写入错误不能随 panic 一起丢掉，暂存到本轮
-                // turn 报告。调用方（失败批次的修复刷新）会忽略返回值。
+                // 上下文/写入错误暂存到本轮 turn 报告，创建拒绝按 detached
+                // 记录留给下一次带报告的 turn。调用方（失败批次的修复刷新）
+                // 会忽略返回值。
                 self.defer_flush_errors(
                     fault
                         .map(State::context_error)
                         .into_iter()
-                        .chain(write_error.map(MountError::Write))
-                        .chain(creation.map(MountError::Creation)),
+                        .chain(write_error.map(MountError::Write)),
                 );
+                self.detach_repair_creation(creation);
                 return Err(MountError::Panic(panic));
             }
             if let Some(fault) = fault {
-                self.defer_flush_errors(
-                    write_error
-                        .map(MountError::Write)
-                        .into_iter()
-                        .chain(creation.map(MountError::Creation)),
-                );
+                self.defer_flush_errors(write_error.map(MountError::Write));
+                self.detach_repair_creation(creation);
                 return Err(State::context_error(fault));
             }
             if let Some(error) = write_error {
-                self.defer_flush_errors(creation.map(MountError::Creation));
+                self.detach_repair_creation(creation);
                 return Err(MountError::Write(error));
             }
             if let Some(error) = creation {
@@ -8743,6 +8782,22 @@ impl Runtime {
             }
             Ok(())
         })
+    }
+
+    /// 把修复值刷新里的次要创建拒绝记成 detached（epoch 0）。
+    ///
+    /// [`Runtime::refresh_values_once`] 只被失败行窗口批次的恢复步骤调用：
+    /// 该批次没有 `TurnReport` 通道，本 turn 记录会随
+    /// [`State::end_turn_scope`] 结束归属。创建拒绝是应用契约违反，不能
+    /// 随恢复步骤丢弃；主错误仍是同一轮更高优先级的 Context/Write/panic，
+    /// 创建拒绝作为额外记录留给下一次带报告的 turn。
+    fn detach_repair_creation(&self, creation: Option<CreationError>) {
+        let Some(error) = creation else {
+            return;
+        };
+        self.state
+            .borrow_mut()
+            .record_detached_mount_error(MountError::Creation(error));
     }
 
     fn clear_invalid_focus(&mut self) {
@@ -19044,5 +19099,101 @@ mod close_channel_tests {
         assert_eq!(error, WindowError::Creation(CreationError::Cleanup));
         assert!(app.windows().is_empty(), "the close group is released");
         assert_channels_empty(&app);
+    }
+}
+
+#[cfg(test)]
+mod flush_fault_tests {
+    use super::*;
+
+    fn pending_mounts(state: &State) -> Vec<MountError> {
+        state
+            .turn
+            .pending_errors
+            .iter()
+            .map(|pending| match &pending.result {
+                PendingResult::Mount(error) => error.clone(),
+                PendingResult::HandlerFailed(error) => {
+                    panic!("unexpected handler failure: {error:?}")
+                }
+                PendingResult::HandlerPanicked(panic) => {
+                    panic!("unexpected handler panic: {panic:?}")
+                }
+            })
+            .collect()
+    }
+
+    /// `take_flush_faults` 的入口错误按 **StructureWriteRejected → Context →
+    /// Write → Creation** 选择；其余三类都已取走，并按同一优先级暂存到
+    /// 本轮记录。
+    ///
+    /// 公开 API 的受门写入发生在结构 staging 作用域内，由 factory 检查点
+    /// 消费或经 turn 收尾报告；值阶段能运行的用户代码（memo compute）处于
+    /// `Phase::Memo`，字段 accessor 又无法回调 runtime，因此 turn 级
+    /// `structure_write` 没有稳定的公开入口场景。这里直接种入 State，固定
+    /// flush 起点的阶梯行为与“取走后不阻塞下一轮”。
+    #[test]
+    fn structure_write_wins_and_the_rest_are_deferred_in_order() {
+        let mut app = Runtime::new();
+        {
+            let mut state = app.state.borrow_mut();
+            state.structure_write = Some("Signal::set");
+            state.fault = Some(crate::context::ContextFault {
+                operation: "Signal::set",
+                phase: Phase::Memo,
+            });
+            state.write_error = Some(WriteError::Context {
+                operation: "Transaction::finish",
+                phase: Phase::Memo,
+            });
+            state.creation_error = Some(CreationError::NoOwner { phase: Phase::Memo });
+        }
+        let error = app
+            .take_flush_faults()
+            .expect_err("the structure write is the entry error");
+        assert_eq!(
+            error,
+            MountError::StructureWriteRejected {
+                operation: "Signal::set"
+            }
+        );
+        {
+            let state = app.state.borrow();
+            assert!(state.structure_write.is_none(), "the entry error is taken");
+            assert!(state.fault.is_none(), "the context fault is consumed");
+            assert!(state.write_error.is_none(), "the write error is consumed");
+            assert!(
+                state.creation_error.is_none(),
+                "the creation rejection is consumed"
+            );
+            assert_eq!(
+                pending_mounts(&state),
+                [
+                    MountError::Context {
+                        operation: "Signal::set",
+                        phase: Phase::Memo,
+                    },
+                    MountError::Write(WriteError::Context {
+                        operation: "Transaction::finish",
+                        phase: Phase::Memo,
+                    }),
+                    MountError::Creation(CreationError::NoOwner { phase: Phase::Memo }),
+                ],
+                "the deferred errors keep the documented Context -> Write -> Creation order"
+            );
+            assert!(
+                state
+                    .turn
+                    .pending_errors
+                    .iter()
+                    .all(|pending| pending.epoch == 0),
+                "a flush outside a turn defers with epoch 0"
+            );
+        }
+        // 取走的四类错误都不再阻塞下一次 flush。
+        assert!(
+            app.take_flush_faults().is_ok(),
+            "the taken channels do not leak into the next flush"
+        );
     }
 }

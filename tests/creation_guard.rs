@@ -695,6 +695,128 @@ fn a_memo_that_creates_and_writes_illegally_reports_both_errors() {
     );
 }
 
+/// 同一个 memo 在 Memo 阶段提交 Todo 事务并隐式创建 Signal：写入错误是
+/// flush 的入口错误（Write），创建拒绝是同一轮已取走的暂存项。
+#[component]
+fn ConcurrentTransactionAndCreation() -> MountResult<MountPlan> {
+    let store = Store::new();
+    let trigger = signal(0_i32);
+    let derived = memo(move || {
+        let value = trigger.get();
+        if value > 0 {
+            let _ = Transaction::new().write(store.insert("ghost")).finish();
+            let _rejected = signal(value);
+        }
+        value
+    });
+    let label = memo(move || derived.get().to_string());
+    view! {
+        <view>
+            <button aria:label="advance" on:click={move || trigger.set(trigger.get() + 1)}>"Advance"</button>
+            <button aria:label="noop" on:click={move || {}}>"Noop"</button>
+            <text>{label}</text>
+        </view>
+    }
+}
+
+#[test]
+fn a_memo_transaction_and_creation_report_the_write_first_then_creation() {
+    let mut app = Runtime::new();
+    app.mount(|| view! { <ConcurrentTransactionAndCreation /> })
+        .expect("mount");
+    let report = app
+        .click_label("advance")
+        .expect("the conflicting flush is contained");
+    assert_eq!(
+        report.errors(),
+        [
+            TurnError::Reactive(ReactiveError::Write(WriteError::Context {
+                operation: "Transaction::finish",
+                phase: Phase::Memo,
+            })),
+            TurnError::Creation(CreationError::NoOwner { phase: Phase::Memo }),
+        ],
+        "Write outranks Creation and the deferred creation is not dropped"
+    );
+    assert_eq!(
+        app.counters().commits,
+        0,
+        "the rejected memo transaction commits no batch"
+    );
+    let next = app.click_label("noop").expect("the runtime stays usable");
+    assert!(
+        !next
+            .errors()
+            .iter()
+            .any(|error| matches!(error, TurnError::Reactive(ReactiveError::Write(_)))),
+        "the memo's write error is not re-reported on the next turn: {:?}",
+        next.errors()
+    );
+}
+
+/// 同一个 memo 记录 Context fault、Todo 写入错误与隐式创建拒绝：入口按
+/// Context 返回主错误，其余两类按 Context → Write → Creation 的顺序暂存，
+/// 全部进入本轮报告。
+#[component]
+fn ConcurrentContextWriteAndCreation() -> MountResult<MountPlan> {
+    let store = Store::new();
+    let trigger = signal(0_i32);
+    let sink = signal(0_i32);
+    let derived = memo(move || {
+        let value = trigger.get();
+        if value > 0 {
+            sink.set(value);
+            let _ = Transaction::new().write(store.insert("ghost")).finish();
+            let _rejected = signal(value);
+        }
+        value
+    });
+    let label = memo(move || derived.get().to_string());
+    view! {
+        <view>
+            <button aria:label="advance" on:click={move || trigger.set(trigger.get() + 1)}>"Advance"</button>
+            <button aria:label="noop" on:click={move || {}}>"Noop"</button>
+            <text>{label}</text>
+        </view>
+    }
+}
+
+#[test]
+fn a_memo_context_fault_defers_the_write_and_creation_in_order() {
+    let mut app = Runtime::new();
+    app.mount(|| view! { <ConcurrentContextWriteAndCreation /> })
+        .expect("mount");
+    let report = app
+        .click_label("advance")
+        .expect("the conflicting flush is contained");
+    assert_eq!(
+        report.errors(),
+        [
+            TurnError::Reactive(ReactiveError::Context {
+                operation: "Signal::set",
+                phase: Phase::Memo,
+            }),
+            TurnError::Reactive(ReactiveError::Write(WriteError::Context {
+                operation: "Transaction::finish",
+                phase: Phase::Memo,
+            })),
+            TurnError::Creation(CreationError::NoOwner { phase: Phase::Memo }),
+        ],
+        "Context is primary; Write and Creation follow in the documented order"
+    );
+    let next = app.click_label("noop").expect("the runtime stays usable");
+    assert!(
+        !next.errors().iter().any(|error| matches!(
+            error,
+            TurnError::Reactive(ReactiveError::Context { .. })
+                | TurnError::Reactive(ReactiveError::Write(_))
+                | TurnError::Creation(_)
+        )),
+        "the flush's taken channels do not leak into the next turn: {:?}",
+        next.errors()
+    );
+}
+
 type MountCxProbe = Rc<RefCell<Option<Result<Owner, CreationError>>>>;
 
 #[component]
@@ -2245,6 +2367,151 @@ fn a_rejected_close_flushes_the_handlers_committed_writes() {
         app.texts(),
         ["written"],
         "the committed write is flushed even though the close was rejected"
+    );
+}
+
+/// `reject_close_handler` 的收尾 flush 自身失败时，错误故意不上报：关闭
+/// 入口只有单一 typed 错误通道，调用方已经拿到 handler 的拒绝。测试用
+/// 一个在收尾 flush 的 memo 结算里再次拒绝创建的绑定制造该失败，并固定
+/// 失败不残留到下一次 turn。
+#[test]
+fn a_rejected_close_drops_its_flush_error_without_poisoning_the_next_turn() {
+    let mut app = Runtime::new();
+    app.declare_windows(|catalog| {
+        catalog.window(
+            WindowSpec::new("main")
+                .primary()
+                .close_policy(ClosePolicy::Confirm),
+            |window| {
+                let trigger = signal(0_i32);
+                let rendered = memo(move || {
+                    let value = trigger.get();
+                    if value > 0 {
+                        // 收尾 flush 的 memo 结算（flush 期间没有 owner）
+                        // 再次记录创建拒绝，让 finish_command 失败。
+                        let _rejected = signal(1_u32);
+                    }
+                    value.to_string()
+                });
+                window
+                    .on_close(move |_event| {
+                        trigger.set(1);
+                        let _rejected = signal(1_u32);
+                        CloseOutcome::Pending
+                    })
+                    .expect("register the close handler");
+                view! {
+                    <view>
+                        <button aria:label="noop" on:click={move || {}}>"Noop"</button>
+                        <text>{rendered}</text>
+                    </view>
+                }
+            },
+        )?;
+        catalog.window(
+            WindowSpec::new("confirm").confirmation_for("main"),
+            |_| view! { <view /> },
+        )?;
+        Ok(())
+    })
+    .expect("declare the windows");
+    let main = app.show("main").expect("show the primary window");
+
+    let error = app
+        .request_close(main)
+        .expect_err("the handler's creation rejection wins");
+    assert_eq!(
+        error,
+        WindowError::Creation(CreationError::NoOwner {
+            phase: Phase::Event
+        }),
+        "the close channel reports only the handler's rejection"
+    );
+    assert!(
+        app.window_alive(main),
+        "the aborted epoch keeps the window open"
+    );
+    assert_eq!(
+        app.texts(),
+        ["Noop", "0"],
+        "the failed close flush rendered nothing yet"
+    );
+
+    // 收尾 flush 的创建拒绝不写回全局通道，也不作为暂存项：下一次 turn
+    // 只结算 handler 已提交的写入，报告保持干净。
+    let report = app.click_label("noop").expect("the runtime stays usable");
+    assert!(
+        report.errors().is_empty(),
+        "the dropped close flush error is not reported later: {:?}",
+        report.errors()
+    );
+    assert_eq!(
+        app.texts(),
+        ["Noop", "1"],
+        "the handler's committed write reaches the next flush"
+    );
+}
+
+/// 关闭处理器 panic 前记录的创建拒绝：panic 已撤销 epoch，拒绝仍要留给
+/// 下一次带报告的 turn（关闭入口只返回 panic）。
+#[test]
+fn a_panicking_close_handler_keeps_its_creation_rejection_for_the_next_turn() {
+    let mut app = Runtime::new();
+    app.declare_windows(|catalog| {
+        catalog.window(
+            WindowSpec::new("main")
+                .primary()
+                .close_policy(ClosePolicy::Confirm),
+            |window| {
+                window
+                    .on_close(move |_event| {
+                        let _rejected = signal(1_u32);
+                        panic!("close handler boom");
+                    })
+                    .expect("register the close handler");
+                view! {
+                    <view>
+                        <button aria:label="noop" on:click={move || {}}>"Noop"</button>
+                    </view>
+                }
+            },
+        )?;
+        catalog.window(
+            WindowSpec::new("confirm").confirmation_for("main"),
+            |_| view! { <view /> },
+        )?;
+        Ok(())
+    })
+    .expect("declare the windows");
+    let main = app.show("main").expect("show the primary window");
+
+    let error = app
+        .request_close(main)
+        .expect_err("the close handler panics");
+    assert!(
+        matches!(error, WindowError::Close(CloseError::HandlerPanicked(_))),
+        "the panic remains the close channel's error: {error:?}"
+    );
+    assert!(
+        app.window_alive(main),
+        "the aborted epoch keeps the window open"
+    );
+
+    let report = app
+        .click_label("noop")
+        .expect("the next turn reports the detached creation");
+    assert_eq!(
+        report.errors(),
+        [TurnError::Creation(CreationError::NoOwner {
+            phase: Phase::Event
+        })],
+        "the panic branch's creation rejection is not discarded with the epoch"
+    );
+    let report = app.click_label("noop").expect("the runtime stays usable");
+    assert!(
+        report.errors().is_empty(),
+        "the detached record is not repeated: {:?}",
+        report.errors()
     );
 }
 

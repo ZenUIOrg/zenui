@@ -348,7 +348,7 @@ fn RefreshShowSlot(when: Memo<bool>, then: ChildrenFactory) -> MountResult<Mount
 }
 
 #[test]
-fn failed_public_refreshes_reclaim_their_store_readers() {
+fn failed_turns_reclaim_their_store_readers() {
     let mut app = Runtime::new();
     app.mount(|| view! { <RefreshBrokenRowsHost /> })
         .expect("mount the failing branch host");
@@ -381,6 +381,48 @@ fn failed_public_refreshes_reclaim_their_store_readers() {
         assert_eq!(
             memory.store_reader_bytes, baseline_memory.store_reader_bytes,
             "round {round}: dead reader bytes are reclaimed with the failed refresh: {memory:?}"
+        );
+    }
+}
+
+/// 直接驱动公开 `Runtime::refresh()` 的失败重试：与 turn 入口共用
+/// `refresh_internal` 的读取器回收，保证反复失败的公开刷新同样不增长
+/// 读取器映射。
+#[test]
+fn failed_public_refreshes_reclaim_their_store_readers() {
+    let mut app = Runtime::new();
+    app.mount(|| view! { <RefreshBrokenRowsHost /> })
+        .expect("mount the failing branch host");
+    app.click_label("arm")
+        .expect("arm the failing branch and settle the first failure");
+    let baseline = app.storage_report();
+    let baseline_memory = app.memory_report();
+
+    for round in 0..4 {
+        let report = app.refresh().expect("the failed refresh is contained");
+        assert!(
+            !report.errors().is_empty(),
+            "round {round}: the branch factory fails on the public refresh"
+        );
+        let storage = app.storage_report();
+        assert_eq!(
+            storage.store_readers, baseline.store_readers,
+            "round {round}: no live reader survives the failed public refresh: {storage:?}"
+        );
+        assert_eq!(
+            storage.store_reader_entries, baseline.store_reader_entries,
+            "round {round}: the failed public refresh reclaims its dead reader instead of \
+             growing the raw map: {storage:?}"
+        );
+        let memory = app.memory_report();
+        assert_eq!(
+            memory.live_store_readers, baseline_memory.live_store_readers,
+            "round {round}: live reader accounting is stable: {memory:?}"
+        );
+        assert_eq!(
+            memory.store_reader_bytes, baseline_memory.store_reader_bytes,
+            "round {round}: dead reader bytes are reclaimed with the failed public refresh: \
+             {memory:?}"
         );
     }
 }

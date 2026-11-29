@@ -5966,13 +5966,17 @@ impl fmt::Display for HostError {
 
 impl Error for HostError {}
 
-/// 窗口关闭或刷新后 `cleanup` 通道里的契约错误。
+/// 窗口关闭、刷新或排队请求后 `cleanup`/创建通道里的契约错误。
 ///
-/// 错误发生时窗口状态已经提交：`Creation` 是 cleanup/handler 违反创建
-/// 守卫，`Mount(Context/Write)` 是同一结算里的只读或写入拒绝。它们是应用
-/// 契约违反而非宿主级故障；消息循环内的驱动路径（排队窗口请求、会话动作、
-/// 显式 close、quit）把它们降级为诊断，避免一个应用 bug 结束整个会话。
-/// 调用方直接发起的 [`Host::show`] 例外：窗口没有打开，错误原样返回。
+/// `Creation` 是 cleanup/handler/factory 违反创建守卫，`Mount(Context/Write)`
+/// 是同一结算里的只读或写入拒绝。错误发生时窗口状态**未必**已经提交：
+/// 显式关闭与 cleanup 路径上窗口已经关闭，但排队请求的 `Show` 可能在
+/// factory 或首帧刷新失败时保持关闭
+/// （`a_queued_open_with_a_creation_rejection_is_a_diagnostic`）。两类都是
+/// 应用契约违反而非宿主级故障；消息循环内的驱动路径（排队窗口请求、会话
+/// 动作、显式 close、quit）把它们降级为诊断，避免一个应用 bug 结束整个
+/// 会话。调用方直接发起的 [`Host::show`] 例外：窗口没有打开时，错误原样
+/// 返回。
 fn cleanup_channel_error(error: &MountError) -> bool {
     matches!(
         error,
