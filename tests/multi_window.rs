@@ -956,3 +956,121 @@ fn window_requests_check_phase_catalog_and_source_liveness() {
         "a stale source cannot open another window"
     );
 }
+
+/// 条件分支持有的 signal；分支卸载后句柄仍在，但槽位已经释放。
+#[component]
+fn SentinelSignal(slot: Rc<RefCell<Option<Signal<i32>>>>) -> MountResult<MountPlan> {
+    *slot.borrow_mut() = Some(signal(0));
+    view! { <text>"sentinel"</text> }
+}
+
+/// blur 处理器写入已释放的 sentinel（Context fault），并返回一个 handler Err。
+#[component]
+fn FaultingBlurWindow(slot: Rc<RefCell<Option<Signal<i32>>>>) -> MountResult<MountPlan> {
+    let open = signal(true);
+    let sentinel_child = Rc::clone(&slot);
+    let sentinel_blur = Rc::clone(&slot);
+    view! {
+        <view>
+            <button aria:label="drop" on:click={move || open.set(false)}>"Drop"</button>
+            <Show when={open}>
+                {{
+                    let slot = Rc::clone(&sentinel_child);
+                    ChildrenFactory::from(move || {
+                        let slot = Rc::clone(&slot);
+                        view! { <SentinelSignal slot={slot} /> }
+                    })
+                }}
+            </Show>
+            <button
+                aria:label="target"
+                on:blur={move |_event: &mut BlurEvent| -> Result<(), HandlerError> {
+                    if let Some(sentinel) = *sentinel_blur.borrow() {
+                        sentinel.set(1);
+                    }
+                    Err(HandlerError::new("blur refused"))
+                }}
+            >"Target"</button>
+        </view>
+    }
+}
+
+/// #405：blur 的 typed flush 错误必须进入报告，而不是作为 `WindowError` 返回。
+#[test]
+fn a_blur_flush_fault_is_reported_and_the_window_stays_usable() {
+    let slot: Rc<RefCell<Option<Signal<i32>>>> = Rc::new(RefCell::new(None));
+    let mut app = Runtime::new();
+    app.declare_windows({
+        let slot = Rc::clone(&slot);
+        move |catalog| {
+            let slot = Rc::clone(&slot);
+            catalog.window(WindowSpec::new("main").primary(), move |_| {
+                let slot = Rc::clone(&slot);
+                view! { <FaultingBlurWindow slot={slot} /> }
+            })?;
+            Ok(())
+        }
+    })
+    .expect("catalog");
+    let window = app.show("main").expect("show the window");
+    let target = app
+        .presentation_of(window)
+        .expect("snapshot")
+        .find_label("target")
+        .expect("the target button")
+        .id();
+    app.focus_node(target).expect("focus the target");
+    assert!(
+        slot.borrow().is_some(),
+        "the mounted branch exposes the sentinel handle"
+    );
+
+    app.click_label("drop")
+        .expect("unmount the sentinel branch");
+    assert_eq!(
+        app.presentation_of(window).expect("snapshot").focus(),
+        Some(target),
+        "a headless click does not move focus"
+    );
+
+    let report = app
+        .blur_in(window)
+        .expect("a flush fault is a report, not a WindowError");
+    assert_eq!(
+        app.presentation_of(window).expect("snapshot").focus(),
+        None,
+        "the blur still clears focus"
+    );
+    assert!(
+        report.errors().iter().any(|error| matches!(
+            error,
+            TurnError::Reactive(ReactiveError::Context {
+                operation: "Signal::set",
+                ..
+            })
+        )),
+        "the flush fault is in the report: {:?}",
+        report.errors()
+    );
+    assert!(
+        report.errors().iter().any(|error| matches!(
+            error,
+            TurnError::HandlerFailed(handler) if handler.message() == "blur refused"
+        )),
+        "the blur handler error shares the report: {:?}",
+        report.errors()
+    );
+    assert_eq!(
+        report.errors().len(),
+        2,
+        "the flush fault is reported exactly once: {:?}",
+        report.errors()
+    );
+
+    app.focus_node(target)
+        .expect("the runtime stays usable after the reported fault");
+    assert_eq!(
+        app.presentation_of(window).expect("snapshot").focus(),
+        Some(target)
+    );
+}

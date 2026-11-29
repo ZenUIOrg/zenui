@@ -909,12 +909,10 @@ impl crate::runtime::State {
         self.reverse.insert(key, dependents);
     }
 
-    /// 旧代际句柄命中复用槽位；读取已被拒绝，只上报一次开发诊断。
+    /// 旧代际句柄命中复用槽位；读取已被拒绝。诊断按值与记录时的窗口键
+    /// 去重：同一窗口键下同一槽位只上报一次，无窗口键的读取共享 `None` 桶。
     pub(crate) fn note_stale_source(&mut self, slot: u32) {
-        let diagnostic = crate::runtime::RuntimeDiagnostic::StaleSource { slot };
-        if !self.diagnostics.contains(&diagnostic) {
-            self.diagnostics.push(diagnostic);
-        }
+        self.push_diagnostic(crate::runtime::RuntimeDiagnostic::StaleSource { slot });
     }
 
     pub(crate) fn record_fault(&mut self, operation: &'static str, phase: Phase) {

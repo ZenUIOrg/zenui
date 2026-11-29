@@ -80,6 +80,7 @@ fn a_stale_signal_handle_is_rejected_and_reported() {
         report.errors()
     );
 
+    // 旧代际读取只排队诊断；下一次公开刷新报告交付它，且恰好一次。
     let refresh = app.refresh().expect("refresh after the stale read");
     assert!(
         refresh.is_ok(),
@@ -91,8 +92,33 @@ fn a_stale_signal_handle_is_rejected_and_reported() {
             .diagnostics()
             .iter()
             .any(|diagnostic| matches!(diagnostic, RuntimeDiagnostic::StaleSource { .. })),
-        "the stale generation is a development diagnostic: {:?}",
+        "the next refresh report delivers the queued stale source: {:?}",
         refresh.diagnostics()
+    );
+    assert!(
+        app.refresh()
+            .expect("a second refresh")
+            .diagnostics()
+            .is_empty(),
+        "the refresh report delivers the stale source exactly once"
+    );
+
+    // 根挂载的读取没有生命周期窗口。带窗口挂载的 `Some(key)` 归属由
+    // tests/diagnostics.rs 的 show 挂载用例对照。
+    app.click_label("probe")
+        .expect("the stale read is contained again");
+    let diagnostics = app.take_diagnostics_with_windows();
+    assert_eq!(
+        diagnostics.len(),
+        1,
+        "one stale source per read: {diagnostics:?}"
+    );
+    assert!(
+        matches!(
+            &diagnostics[0],
+            (None, RuntimeDiagnostic::StaleSource { .. })
+        ),
+        "a root-mount stale read has no lifecycle window: {diagnostics:?}"
     );
 }
 

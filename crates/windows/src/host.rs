@@ -59,6 +59,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 
 use windows::core::{HSTRING, w};
+use zenui::RuntimeDiagnostic;
 use zenui::prelude::*;
 
 use crate::accessibility::{
@@ -350,6 +351,82 @@ fn system_color(index: SYS_COLOR_INDEX) -> [u8; 4] {
         ((value >> 16) & 0xFF) as u8,
         255,
     ]
+}
+
+/// 宿主公开的一条可恢复诊断。
+///
+/// 宿主自身的说明与运行时开发诊断共用这条队列；运行时诊断在产生它的窗口
+/// turn 或生命周期动作结束时排入，`window` 记录产生时的目录键。任务交付、
+/// 宿主接管前的挂载与没有单一窗口的宿主说明为 `None`；窗口请求结算里的
+/// `Show`/`Hide`/`Close` 由运行时带上目标或来源窗口。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HostDiagnostic {
+    window: Option<&'static str>,
+    kind: HostDiagnosticKind,
+}
+
+impl HostDiagnostic {
+    /// 记录诊断时关联的窗口目录键；诊断不属于任何单一窗口时为 `None`
+    /// （任务交付、宿主接管前的挂载等）。
+    pub const fn window(&self) -> Option<&'static str> {
+        self.window
+    }
+
+    /// 诊断类别与载荷。
+    pub const fn kind(&self) -> &HostDiagnosticKind {
+        &self.kind
+    }
+
+    /// 宿主说明文本；运行时诊断返回 `None`。
+    pub fn note(&self) -> Option<&str> {
+        self.kind.note()
+    }
+
+    /// 运行时诊断载荷；宿主说明返回 `None`。
+    pub fn runtime(&self) -> Option<&RuntimeDiagnostic> {
+        self.kind.runtime()
+    }
+
+    fn note_diagnostic(window: Option<&'static str>, message: String) -> Self {
+        Self {
+            window,
+            kind: HostDiagnosticKind::Note(message),
+        }
+    }
+
+    fn runtime_diagnostic(window: Option<&'static str>, diagnostic: RuntimeDiagnostic) -> Self {
+        Self {
+            window,
+            kind: HostDiagnosticKind::Runtime(diagnostic),
+        }
+    }
+}
+
+/// [`HostDiagnostic`] 的类别。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum HostDiagnosticKind {
+    /// 宿主自身的可恢复诊断；文本自包含，窗口键另见 [`HostDiagnostic::window`]。
+    Note(String),
+    /// 运行时开发诊断：`NonWindowedFor`、`StaleSource` 或 `CleanupPanicked`。
+    Runtime(RuntimeDiagnostic),
+}
+
+impl HostDiagnosticKind {
+    /// 宿主说明文本；运行时诊断返回 `None`。
+    pub fn note(&self) -> Option<&str> {
+        match self {
+            Self::Note(message) => Some(message),
+            Self::Runtime(_) => None,
+        }
+    }
+
+    /// 运行时诊断载荷；宿主说明返回 `None`。
+    pub fn runtime(&self) -> Option<&RuntimeDiagnostic> {
+        match self {
+            Self::Runtime(diagnostic) => Some(diagnostic),
+            Self::Note(_) => None,
+        }
+    }
 }
 
 /// 打开宿主的进程级选项；每个窗口的标题与尺寸来自窗口目录。
@@ -893,8 +970,8 @@ pub struct Host {
     injected_rebuild_failures: usize,
     /// 窗口过程不能返回错误；消息循环在派发后取走并返回。
     deferred_error: Option<HostError>,
-    /// 可恢复的宿主诊断（行工厂拒绝新窗口等）；致命错误仍走 `deferred_error`。
-    diagnostics: Vec<String>,
+    /// 可恢复的宿主诊断与运行时开发诊断；致命错误仍走 `deferred_error`。
+    diagnostics: Vec<HostDiagnostic>,
     /// 关闭协议改变了焦点/启用状态，消息循环在下次同步后重定向前台。
     focus_after_sync: bool,
     /// 输入路径同步结算了 close epoch（确认窗口的 Escape），派发结束后要重驱动
@@ -952,6 +1029,9 @@ impl Host {
         runtime
             .set_appearance(config.appearance)
             .map_err(HostError::Runtime)?;
+        // 宿主接管前的挂载与声明不属于任何宿主 turn；先排空并保留，避免
+        // 它们被错误地关联到 primary 或稍后的窗口 turn。
+        let startup_diagnostics = runtime.take_diagnostics();
         // 可见宿主在启动时采样真实偏好；隐藏宿主只接受注入值，避免测试
         // 依赖或改动运行机器的辅助功能设置。
         let system_preferences = config.system_preferences.unwrap_or_else(|| {
@@ -968,6 +1048,8 @@ impl Host {
         };
         // primary 由宿主实现首次打开；已打开时只聚焦。
         runtime.show(primary).map_err(HostError::Open)?;
+        // primary 的首次挂载属于它自己的 turn。
+        let primary_diagnostics = runtime.take_diagnostics();
         let hinstance = module_handle()?;
         register_class(hinstance)?;
         let infos = runtime.windows();
@@ -1107,6 +1189,15 @@ impl Host {
             surface_config,
             blink_timer,
         ));
+        for diagnostic in startup_diagnostics {
+            host.push_diagnostic(HostDiagnostic::runtime_diagnostic(None, diagnostic));
+        }
+        for diagnostic in primary_diagnostics {
+            host.push_diagnostic(HostDiagnostic::runtime_diagnostic(
+                Some(primary),
+                diagnostic,
+            ));
+        }
         let mut deferred = false;
         for info in &infos {
             if info.spec.key() != primary && host.add_window(info)? == WindowAdd::Deferred {
@@ -1193,8 +1284,13 @@ impl Host {
     }
 
     /// 显示目录窗口：未打开时挂载并创建 HWND；已打开时聚焦或从隐藏恢复。
+    ///
+    /// 失败的挂载也可能在释放 owner 时产生诊断（例如 cleanup panic）；
+    /// 排空发生在错误返回之前，诊断不会跨 turn 残留。
     pub fn show(&mut self, key: &'static str) -> Result<WindowCtx, HostError> {
-        let window = self.runtime.show(key).map_err(HostError::Open)?;
+        let window = self.runtime.show(key).map_err(HostError::Open);
+        self.drain_runtime_diagnostics(Some(key));
+        let window = window?;
         self.sync_windows()?;
         self.focus_native_focused_window()?;
         self.repaint_changed_windows()?;
@@ -1207,7 +1303,10 @@ impl Host {
     /// 窗口所有权交付。
     pub fn hide(&mut self, key: &str) -> Result<(), HostError> {
         let ctx = self.window_ctx(key)?;
-        self.runtime.hide(ctx).map_err(HostError::Close)?;
+        let result = self.runtime.hide(ctx).map_err(HostError::Close);
+        // 失败路径同样排空：诊断在错误交给调用方之前进入公开队列。
+        self.drain_runtime_diagnostics(Some(ctx.key()));
+        result?;
         self.redrive_deferred_deliveries()?;
         self.sync_windows()?;
         self.focus_native_focused_window()?;
@@ -1220,7 +1319,11 @@ impl Host {
     /// 窗口取消而丢弃；这里立即重驱动，让任务状态在同一回合内结算。
     pub fn close(&mut self, key: &str) -> Result<(), HostError> {
         let ctx = self.window_ctx(key)?;
-        self.runtime.close_window(ctx).map_err(HostError::Close)?;
+        let result = self.runtime.close_window(ctx).map_err(HostError::Close);
+        // 关闭释放 activation 的 owner；cleanup panic 属于这个窗口的 turn。
+        // 失败路径也先排空，错误返回前诊断已经进入公开队列。
+        self.drain_runtime_diagnostics(Some(ctx.key()));
+        result?;
         self.redrive_deferred_deliveries()?;
         self.sync_windows()?;
         self.focus_native_focused_window()?;
@@ -1440,7 +1543,10 @@ impl Host {
         let Some(key) = key else {
             return Ok(());
         };
-        self.runtime.show(key).map_err(HostError::Open)?;
+        let result = self.runtime.show(key).map_err(HostError::Open);
+        // 恢复失败也先排空这次 show 产生的诊断，再返回错误。
+        self.drain_runtime_diagnostics(Some(key));
+        result?;
         // runtime 的 show 对已打开窗口只更新焦点；用户最小化的原生窗口要先
         // 恢复图标状态，否则点击托盘只会让一个仍最小化的窗口“获得焦点”。
         if self.show_windows
@@ -1478,12 +1584,14 @@ impl Host {
         let Some(id) = result? else {
             return Ok(());
         };
-        match self
+        let result = self
             .runtime
-            .dispatch_app_command(id, CommandSource::Tray, target)
-        {
+            .dispatch_app_command(id, CommandSource::Tray, target);
+        // 托盘命令是应用级命令；目标窗口存在时诊断仍关联到它。
+        self.drain_runtime_diagnostics(target.map(|ctx| ctx.key()));
+        match result {
             Ok(report) => {
-                self.surface_report(&report);
+                self.surface_report(target.map(|ctx| ctx.key()), &report);
                 if report.reveal().needs_reveal()
                     && let Some(target) = target
                     && let Some(entry) = self.windows.get_mut(target.key())
@@ -1533,13 +1641,21 @@ impl Host {
         unsafe { pump_loop(host) }
     }
 
-    /// 取走自上次调用以来的可恢复诊断；致命错误仍通过 [`Host::run`] /
-    /// [`Host::pump`] 返回。
+    /// 取走自上次调用以来的可恢复诊断；每次调用清空队列。致命错误仍通过
+    /// [`Host::run`] / [`Host::pump`] 返回。
     ///
     /// 行工厂拒绝新的行窗口、行带失效等刷新失败记录在这里：宿主保留
-    /// 已提交场景并继续运行（运行时已经把请求回滚到旧窗口）。最多保留
-    /// 32 条，最旧的先丢弃。
-    pub fn take_diagnostics(&mut self) -> Vec<String> {
+    /// 已提交场景并继续运行（运行时已经把请求回滚到旧窗口）。运行时诊断
+    /// （`NonWindowedFor`、`StaleSource`、`CleanupPanicked`）在产生它的 turn
+    /// 或生命周期动作结束时追加：运行时只为生命周期动作记录归属（`show`
+    /// 挂载、`hide`、关闭与确认协议）；输入/绘制、`WM_CLOSE`/`SC_CLOSE`、
+    /// 托盘命令、上下文菜单命令与文件对话框结果等窗口 turn 内的刷新诊断
+    /// 没有运行时归属，由宿主在排空时用该 turn 的窗口键补齐。任务交付、
+    /// 宿主接管前的挂载与没有单一窗口的宿主说明为 `None`。失败的生命周期
+    /// 调用（`show`/`hide`/`close`、托盘恢复）也在错误返回前排空，诊断不会
+    /// 留给后续 turn。队列最多保留
+    /// 32 条，最旧的先丢弃；丢弃是静默的，不经过错误通道。
+    pub fn take_diagnostics(&mut self) -> Vec<HostDiagnostic> {
         std::mem::take(&mut self.diagnostics)
     }
 
@@ -1646,9 +1762,10 @@ impl Host {
                 applied += count;
                 check_ready = count > 0;
             }
-            Err(WindowError::Close(CloseError::HandlerPanicked(panic))) => {
+            Err(WindowError::Close(CloseError::HandlerPanicked { window, panic })) => {
                 // panic 撤销的 epoch 也会让关闭处理器里登记的 continuation 就绪。
-                self.note_diagnostic(format!("close handler panicked: {panic}"));
+                // 结算本身是应用级 turn，但错误携带关闭处理器所属的窗口。
+                self.note_window_diagnostic(window, format!("close handler panicked: {panic}"));
                 check_ready = true;
             }
             Err(error) => {
@@ -1679,6 +1796,10 @@ impl Host {
         } else {
             None
         };
+        // 窗口/会话结算本身是应用级 turn；运行时已在 `Show`/`Hide`/`Close`
+        // 与确认协议动作中记录产生诊断的窗口，这里按该归属排空。仍无归属的
+        // 说明（例如交付重驱动失败）保持 `None`。
+        self.drain_runtime_diagnostics(None);
         match first_error {
             Some(error) => {
                 if let Some(redrive_error) = redrive_error {
@@ -1771,11 +1892,16 @@ impl Host {
             self.file_dialog_presenter = Some(presenter);
         }
         self.file_dialog_active = false;
+        let anchor = request.anchor().key();
         let outcome = validated_file_dialog_outcome(request.options(), outcome);
         match self.runtime.complete_file_dialog_request(request, outcome) {
             Ok(()) | Err(FileDialogRequestError::Stale) => {}
-            Err(error) => return Err(HostError::FileDialog(error)),
+            Err(error) => {
+                self.drain_runtime_diagnostics(Some(anchor));
+                return Err(HostError::FileDialog(error));
+            }
         }
+        self.drain_runtime_diagnostics(Some(anchor));
         // 宿主任务完成后的 continuation 同样可能排队关闭/隐藏；结算解除
         // epoch 时用同一条重驱动路径。
         self.drive_and_settle()?;
@@ -1989,13 +2115,18 @@ impl Host {
                 }
                 self.focus_after_sync = true;
             }
-            Err(WindowError::Close(CloseError::HandlerPanicked(panic))) => {
-                self.note_diagnostic(format!("close handler panicked: {panic}"));
+            Err(WindowError::Close(CloseError::HandlerPanicked { window: _, panic })) => {
+                self.note_window_diagnostic(key, format!("close handler panicked: {panic}"));
             }
             Err(error) => {
                 self.deferred_error.get_or_insert(HostError::Close(error));
             }
         }
+        // 关闭 turn 的运行时诊断在这里排空：Immediate 关闭已经在
+        // `request_close_from` 内同步释放 owner，Confirm 路径可能挂载确认
+        // 窗口。最后一个窗口关闭后下一步就是退出循环，晚于这里的排空会让
+        // close-time `CleanupPanicked` 永远留在私有队列里。
+        self.drain_runtime_diagnostics(Some(key));
         // 确认窗口的 X/Escape 或直接关闭会在这里按 Deny/关闭结算 epoch；
         // 被窗口关闭挂起的交付不能等下一次 worker 唤醒。
         if let Err(error) = self.redrive_deferred_deliveries() {
@@ -2041,12 +2172,15 @@ impl Host {
             let report = match self.runtime.drive_tasks() {
                 Ok(report) => report,
                 Err(error) => {
+                    self.drain_runtime_diagnostics(None);
                     return Err(settle_error.unwrap_or(HostError::Runtime(error)));
                 }
             };
             delivered += report.delivered;
             failed |= !report.is_ok();
             self.surface_delivery_errors(&report);
+            // Delivery turn 是应用级批次，诊断不属于某一个窗口。
+            self.drain_runtime_diagnostics(None);
             // 交付期的 continuation 也可以打开、隐藏或关闭窗口；结算可能以
             // Deny 解除关闭确认，让本批次延迟或刚登记的 step 重新可交付。
             // 结算报错也不能跳过已解除 epoch 的 step：先继续交付，循环结束
@@ -2474,12 +2608,19 @@ impl Host {
         };
         let mut blurred = false;
         if focus_leaves {
-            if let Err(error) = self.runtime.blur_in(window.ctx) {
-                // 窗口在消息派发中被关闭：没有可 blur 的树，条目马上移除。
-                if matches!(error, WindowError::Stale) && !self.runtime.window_alive(window.ctx) {
-                    return Ok(scene);
+            match self.runtime.blur_in(window.ctx) {
+                // blur 的处理器与 flush/刷新错误都在报告里，转成可恢复诊断；
+                // 只有重入、WrongRuntime 与 Stale 这类调用级拒绝仍升级成
+                // 宿主错误。
+                Ok(report) => self.surface_report(Some(window.ctx.key()), &report),
+                Err(error) => {
+                    // 窗口在消息派发中被关闭：没有可 blur 的树，条目马上移除。
+                    if matches!(error, WindowError::Stale) && !self.runtime.window_alive(window.ctx)
+                    {
+                        return Ok(scene);
+                    }
+                    return Err(HostError::WindowState(error));
                 }
-                return Err(HostError::WindowState(error));
             }
             self.cancel_compositions(window)?;
             blurred = true;
@@ -2529,7 +2670,7 @@ impl Host {
         };
         // 结构 turn 的 typed fault（绑定读取失败、cleanup panic、被拒绝的
         // staging 写入）属于报告；宿主记录为可恢复诊断，不升级成会话错误。
-        self.surface_report(&report);
+        self.surface_report(Some(window.ctx.key()), &report);
         if !report.changed() && (!blurred || refreshed) {
             // 未变化的批次复用第一遍；重试路径的第一遍已经来自 blur 后的
             // 新快照，不需要再为焦点清除建一遍。
@@ -2560,10 +2701,10 @@ impl Host {
         scene: Scene,
         error: WindowError,
     ) -> Result<Scene, HostError> {
-        self.note_diagnostic(format!(
-            "row window sync failed for {}: {error}",
-            window.ctx.key()
-        ));
+        self.note_window_diagnostic(
+            window.ctx.key(),
+            format!("row window sync failed for {}: {error}", window.ctx.key()),
+        );
         let fresh = self
             .runtime
             .presentation_of(window.ctx)
@@ -2579,24 +2720,61 @@ impl Host {
         self.build_scene_with_reveal(window, snapshot, width, height, false)
     }
 
+    /// 记录宿主自身的可恢复诊断；调用方不知道窗口时 `window` 为 `None`。
     fn note_diagnostic(&mut self, message: String) {
+        self.push_diagnostic(HostDiagnostic::note_diagnostic(None, message));
+    }
+
+    /// 记录与某个窗口 turn 关联的宿主诊断。
+    fn note_window_diagnostic(&mut self, window: &'static str, message: String) {
+        self.push_diagnostic(HostDiagnostic::note_diagnostic(Some(window), message));
+    }
+
+    fn push_diagnostic(&mut self, diagnostic: HostDiagnostic) {
         if self.diagnostics.len() >= DIAGNOSTIC_LIMIT {
             self.diagnostics.remove(0);
         }
-        self.diagnostics.push(message);
+        self.diagnostics.push(diagnostic);
+    }
+
+    /// 把运行时自上一个 turn 以来记录的开发诊断挂到正确的窗口上。
+    ///
+    /// 运行时在产生诊断的生命周期动作（`show`/`hide`/关闭/确认协议）里
+    /// 记录窗口键，排空时优先使用它；窗口 turn 内的刷新与任务交付没有
+    /// 运行时归属，退回调用方给出的 `window`。宿主接管前的目录窗口挂载
+    /// 在运行时队列里仍带自己的目录键，但 `Host::open` 的启动排空会整体
+    /// 取走它们并在公开队列里报告为无窗口，不经过这里。这样结算队列里的
+    /// `Show`/`Close` 诊断不会因为结算本身是应用级 turn 而丢失窗口。
+    fn drain_runtime_diagnostics(&mut self, window: Option<&'static str>) {
+        for (attributed, diagnostic) in self.runtime.take_diagnostics_with_windows() {
+            self.push_diagnostic(HostDiagnostic::runtime_diagnostic(
+                attributed.or(window),
+                diagnostic,
+            ));
+        }
     }
 
     /// 把 turn 报告里的用户错误转成可恢复诊断；DispatchError 仍由调用方分层。
-    fn surface_turn_report(&mut self, report: &Result<TurnReport, DispatchError>) {
+    fn surface_turn_report(
+        &mut self,
+        window: Option<&'static str>,
+        report: &Result<TurnReport, DispatchError>,
+    ) {
         if let Ok(report) = report {
-            self.surface_report(report);
+            self.surface_report(window, report);
         }
     }
 
     /// 命令与拖放没有 `DispatchError` 包装，直接读取报告。
-    fn surface_report(&mut self, report: &TurnReport) {
+    ///
+    /// `window` 是产生该 turn 的窗口；应用级命令没有单一窗口时为 `None`。
+    fn surface_report(&mut self, window: Option<&'static str>, report: &TurnReport) {
         for error in report.errors() {
-            self.note_diagnostic(format!("turn error: {error}"));
+            let message = format!("turn error: {error}");
+            match window {
+                Some(window) => self.note_window_diagnostic(window, message),
+                None => self.note_diagnostic(message),
+            }
         }
     }
 
@@ -2604,9 +2782,10 @@ impl Host {
     /// 返回报告是否请求显露。
     fn dispatch_report(
         &mut self,
+        window: Option<&'static str>,
         result: Result<TurnReport, DispatchError>,
     ) -> Result<bool, HostError> {
-        self.surface_turn_report(&result);
+        self.surface_turn_report(window, &result);
         let reveal = result
             .as_ref()
             .is_ok_and(|report| report.reveal().needs_reveal());
@@ -2977,7 +3156,7 @@ impl Host {
                 .runtime
                 .blur_in(window.ctx)
                 .map_err(HostError::WindowState)?;
-            self.surface_report(&report);
+            self.surface_report(Some(window.ctx.key()), &report);
             return Ok(());
         };
 
@@ -2996,7 +3175,7 @@ impl Host {
         let reveal = press
             .as_ref()
             .is_ok_and(|report| report.reveal().needs_reveal());
-        self.surface_turn_report(&press);
+        self.surface_turn_report(Some(window.ctx.key()), &press);
         ignore_expected_dispatch(press)?;
 
         if visual == Visual::TextInput {
@@ -3271,7 +3450,7 @@ impl Host {
             window.reveal_requested |= report
                 .as_ref()
                 .is_ok_and(|report| report.reveal().needs_reveal());
-            self.surface_turn_report(&report);
+            self.surface_turn_report(Some(window.ctx.key()), &report);
             ignore_expected_dispatch(report)?;
             window.click_count = 1;
         }
@@ -3403,7 +3582,7 @@ impl Host {
     ) -> Result<(), HostError> {
         match self.runtime.dispatch_command(window, id, source) {
             Ok(report) => {
-                self.surface_report(&report);
+                self.surface_report(Some(window.key()), &report);
                 if report.reveal().needs_reveal()
                     && let Some(entry) = self.windows.get_mut(window.key())
                 {
@@ -3462,7 +3641,10 @@ impl Host {
             Ok(Some(state)) => Ok(state),
             Ok(None) => Ok(command.default_state()),
             Err(MenuStateError::HandlerPanicked(panic)) => {
-                self.note_diagnostic(format!("menu state handler panicked: {panic}"));
+                self.note_window_diagnostic(
+                    window.key(),
+                    format!("menu state handler panicked: {panic}"),
+                );
                 Ok(command.default_state())
             }
             Err(error) => Err(HostError::MenuState(error)),
@@ -3735,7 +3917,10 @@ impl Host {
                         // 同样需要显露。
                         window.reveal_requested |= report.reveal().needs_reveal();
                         for error in report.errors() {
-                            self.note_diagnostic(format!("accessibility action failed: {error}"));
+                            self.note_window_diagnostic(
+                                window.ctx.key(),
+                                format!("accessibility action failed: {error}"),
+                            );
                         }
                     }
                     Err(error) => ignore_expected_dispatch::<()>(Err(error))?,
@@ -3967,7 +4152,7 @@ impl Host {
         let reveal = report
             .as_ref()
             .is_ok_and(|report| report.reveal().needs_reveal());
-        self.surface_turn_report(&report);
+        self.surface_turn_report(Some(window.ctx.key()), &report);
         ignore_expected_dispatch(report)?;
         window.reveal_requested |= reveal;
         window.paint_requested = true;
@@ -4066,9 +4251,12 @@ impl Host {
             }
             if let Err(error) = self.runtime.request_close(window.ctx) {
                 match error {
-                    WindowError::Close(CloseError::HandlerPanicked(panic)) => {
+                    WindowError::Close(CloseError::HandlerPanicked { window: _, panic }) => {
                         // panic 撤销了 epoch，被挂起的交付同样重新就绪。
-                        self.note_diagnostic(format!("close handler panicked: {panic}"));
+                        self.note_window_diagnostic(
+                            window.ctx.key(),
+                            format!("close handler panicked: {panic}"),
+                        );
                     }
                     error => return Err(HostError::Close(error)),
                 }
@@ -4142,7 +4330,7 @@ impl Host {
                     window.reveal_requested |= report
                         .as_ref()
                         .is_ok_and(|report| report.reveal().needs_reveal());
-                    self.surface_turn_report(&report);
+                    self.surface_turn_report(Some(window.ctx.key()), &report);
                     ignore_expected_dispatch(report)?;
                     window.paint_requested = true;
                 }
@@ -4151,7 +4339,7 @@ impl Host {
                     window.reveal_requested |= report
                         .as_ref()
                         .is_ok_and(|report| report.reveal().needs_reveal());
-                    self.surface_turn_report(&report);
+                    self.surface_turn_report(Some(window.ctx.key()), &report);
                     ignore_expected_dispatch(report)?;
                     window.paint_requested = true;
                 }
@@ -4160,7 +4348,7 @@ impl Host {
                     window.reveal_requested |= report
                         .as_ref()
                         .is_ok_and(|report| report.reveal().needs_reveal());
-                    self.surface_turn_report(&report);
+                    self.surface_turn_report(Some(window.ctx.key()), &report);
                     ignore_expected_dispatch(report)?;
                     window.paint_requested = true;
                 }
@@ -4190,7 +4378,7 @@ impl Host {
             window.ctx, key, code, modifiers, repeat,
         )) {
             Ok(report) => {
-                self.surface_report(&report);
+                self.surface_report(Some(window.ctx.key()), &report);
                 Ok(report)
             }
             Err(
@@ -4259,7 +4447,7 @@ impl Host {
         window.reveal_requested |= report
             .as_ref()
             .is_ok_and(|report| report.reveal().needs_reveal());
-        self.surface_turn_report(&report);
+        self.surface_turn_report(Some(window.ctx.key()), &report);
         ignore_expected_dispatch(report)?;
         window.paint_requested = true;
         Ok(())
@@ -4288,7 +4476,7 @@ impl Host {
         let reveal = report
             .as_ref()
             .is_ok_and(|report| report.reveal().needs_reveal());
-        self.surface_turn_report(&report);
+        self.surface_turn_report(Some(window.ctx.key()), &report);
         ignore_expected_dispatch(report)?;
         window.reveal_requested |= reveal;
         window.paint_requested = true;
@@ -4306,7 +4494,7 @@ impl Host {
         };
         if !is_composing(&snapshot, node) {
             let started = self.runtime.compose_start_node(node);
-            let reveal = self.dispatch_report(started)?;
+            let reveal = self.dispatch_report(Some(window.ctx.key()), started)?;
             window.reveal_requested |= reveal;
         }
         window.reveal_requested = true;
@@ -4362,16 +4550,16 @@ impl Host {
                 Some(text) => {
                     if !composing {
                         let started = self.runtime.compose_start_node(node);
-                        let reveal = self.dispatch_report(started)?;
+                        let reveal = self.dispatch_report(Some(window.ctx.key()), started)?;
                         window.reveal_requested |= reveal;
                     }
                     let committed = self.runtime.compose_commit_node(node, &text);
-                    let reveal = self.dispatch_report(committed)?;
+                    let reveal = self.dispatch_report(Some(window.ctx.key()), committed)?;
                     window.reveal_requested |= reveal;
                 }
                 None if composing => {
                     let cancelled = self.runtime.compose_cancel_node(node);
-                    let reveal = self.dispatch_report(cancelled)?;
+                    let reveal = self.dispatch_report(Some(window.ctx.key()), cancelled)?;
                     window.reveal_requested |= reveal;
                 }
                 None => {}
@@ -4382,11 +4570,11 @@ impl Host {
             let text = update.unwrap_or_default();
             if !composing {
                 let started = self.runtime.compose_start_node(node);
-                let reveal = self.dispatch_report(started)?;
+                let reveal = self.dispatch_report(Some(window.ctx.key()), started)?;
                 window.reveal_requested |= reveal;
             }
             let updated = self.runtime.compose_update_node(node, &text);
-            let reveal = self.dispatch_report(updated)?;
+            let reveal = self.dispatch_report(Some(window.ctx.key()), updated)?;
             window.reveal_requested |= reveal;
         }
         Ok(())
@@ -4409,7 +4597,7 @@ impl Host {
         for node in composing {
             match self.runtime.compose_cancel_node(node) {
                 Ok(report) => {
-                    self.surface_report(&report);
+                    self.surface_report(Some(window.ctx.key()), &report);
                     cancelled = true;
                 }
                 Err(error) => ignore_expected_dispatch::<()>(Err(error))?,
@@ -4898,6 +5086,9 @@ impl Host {
         let hwnd = window.hwnd();
         let result = self.without_routing(Some(hwnd), |host| action(host, &mut window));
         self.windows.insert(key, window);
+        // 窗口 turn 结束：运行时在这个回合记录的开发诊断在窗口重新入表后
+        // 排进公开 sink，并关联到产生它们的窗口。
+        self.drain_runtime_diagnostics(Some(key));
         if result.is_ok() && self.loss_phase == LossPhase::Pending && !self.recovering {
             // 可重试的失败已经排入恢复消息；只有锁存的终止错误向上传播。
             if let Err(error) = self.recover_device()
@@ -5300,7 +5491,7 @@ impl Host {
         // 运行时拒绝这些已经无效的投递是正常的竞态结果，不是宿主失败。
         match self.runtime.drop_files(window.ctx, paths) {
             Ok(report) => {
-                self.surface_report(&report);
+                self.surface_report(Some(window.ctx.key()), &report);
                 window.reveal_requested |= report.reveal().needs_reveal();
             }
             Err(
@@ -6971,6 +7162,10 @@ unsafe extern "system" fn wndproc(
                 // 安全：菜单已关闭且没有其它引用；重新借出宿主结算这次打开。
                 let host = unsafe { &mut *pointer };
                 let mut error = host.finish_context_menu(presenter, window, result).err();
+                // 上下文菜单命令是普通窗口 turn：命令 handler 在 refresh 中
+                // 卸载行产生的诊断属于这个窗口。先于请求结算排空，避免下面
+                // 的应用级排空把它们记成 `None`。
+                host.drain_runtime_diagnostics(Some(window.key()));
                 if let Err(failure) = host.settle_requests() {
                     error.get_or_insert(failure);
                 }
@@ -9805,12 +10000,14 @@ mod tests {
         assert!(
             diagnostics
                 .iter()
+                .filter_map(HostDiagnostic::note)
                 .any(|message| message.contains("uia failed")),
             "a handler Err is surfaced: {diagnostics:?}"
         );
         assert!(
             diagnostics
                 .iter()
+                .filter_map(HostDiagnostic::note)
                 .any(|message| message.contains("uia panic")),
             "a handler panic is surfaced: {diagnostics:?}"
         );
@@ -10515,6 +10712,7 @@ mod tests {
         assert!(
             host.take_diagnostics()
                 .iter()
+                .filter_map(HostDiagnostic::note)
                 .any(|message| message.contains("task continuation boom")),
             "the batch error becomes a recoverable diagnostic"
         );
@@ -13492,6 +13690,7 @@ mod tests {
         assert!(
             diagnostics
                 .iter()
+                .filter_map(HostDiagnostic::note)
                 .any(|message| message.contains("show branch boom")),
             "the factory panic is surfaced: {diagnostics:?}"
         );
@@ -13566,6 +13765,7 @@ mod tests {
         assert!(
             diagnostics
                 .iter()
+                .filter_map(HostDiagnostic::note)
                 .any(|message| message.contains("field read failed")),
             "the turn's FieldFault is surfaced: {diagnostics:?}"
         );
@@ -13641,6 +13841,7 @@ mod tests {
         assert!(
             diagnostics
                 .iter()
+                .filter_map(HostDiagnostic::note)
                 .any(|message| message.contains("cleanup panicked")),
             "the turn's CleanupPanicked is surfaced: {diagnostics:?}"
         );
@@ -13706,6 +13907,7 @@ mod tests {
         assert!(
             diagnostics
                 .iter()
+                .filter_map(HostDiagnostic::note)
                 .any(|message| message.contains("structure turn rejected a UI write")),
             "the turn's StructureWriteRejected is surfaced: {diagnostics:?}"
         );
@@ -17995,6 +18197,7 @@ mod tests {
         assert!(
             diagnostics
                 .iter()
+                .filter_map(HostDiagnostic::note)
                 .any(|message| message.contains("close boom")),
             "the panic is surfaced: {diagnostics:?}"
         );
@@ -19237,6 +19440,7 @@ mod tests {
         assert!(
             diagnostics
                 .iter()
+                .filter_map(HostDiagnostic::note)
                 .any(|message| message.contains("menu state boom")),
             "the panic is surfaced: {diagnostics:?}"
         );
@@ -19553,6 +19757,7 @@ mod tests {
         assert!(
             diagnostics
                 .iter()
+                .filter_map(HostDiagnostic::note)
                 .any(|message| message.contains("command boom")),
             "the panic is surfaced: {diagnostics:?}"
         );
@@ -20028,6 +20233,1212 @@ mod tests {
         );
     }
 
+    /// 只用公开 Host API 与原生消息找到标签元素的中心。
+    fn public_label_center(host: &Host, key: &'static str, label: &str) -> LPARAM {
+        let snapshot = host.presentation(key).expect("window snapshot");
+        let node = snapshot.find_label(label).expect("labelled element").id();
+        let scene = host.scene(key).expect("a rendered scene");
+        let rect = scene.node(node).expect("element").rect();
+        let scale = scene.viewport().scale();
+        let x = ((rect.x + rect.width / 2.0) * scale).round() as isize;
+        let y = ((rect.y + rect.height / 2.0) * scale).round() as isize;
+        LPARAM((x & 0xffff) | ((y & 0xffff) << 16))
+    }
+
+    /// 向公开 HWND 投递一条原生消息；由 [`Host::pump`] 统一结算。
+    fn post_window_message(
+        host: &Host,
+        key: &'static str,
+        message: u32,
+        wparam: WPARAM,
+        lparam: LPARAM,
+    ) {
+        let hwnd = host.hwnd(key).expect("a live window");
+        // 安全：HWND 由宿主窗口条目持有；消息只排队，pump 在返回后结算。
+        unsafe { PostMessageW(Some(hwnd), message, wparam, lparam) }.expect("post the message");
+    }
+
+    /// 只用公开 Host API 点击一个有标签的元素。
+    fn public_click(host: &mut Host, key: &'static str, label: &str) {
+        let lparam = public_label_center(host, key, label);
+        post_window_message(host, key, WM_LBUTTONDOWN, WPARAM(0), lparam);
+        post_window_message(host, key, WM_LBUTTONUP, WPARAM(0), lparam);
+        host.pump().expect("pump the posted click");
+    }
+
+    /// 1001 行未声明 `row-height` 的 `For`；点击 Seed 后超过告警阈值。
+    #[component]
+    fn PublicNonWindowedList() -> MountResult<MountPlan> {
+        let store = Store::new();
+        let rows = memo(move || store.rows(Filter::All));
+        view! {
+            <view>
+                <button aria:label="Seed" on:click={move || -> Result<(), WriteError> {
+                    let mut transaction = Transaction::new();
+                    for index in 0..1_001 {
+                        transaction = transaction.write(store.insert(format!("r{index}")));
+                    }
+                    transaction.finish()
+                }}>"Seed"</button>
+                <For each={rows} store={store} key={|row: &TodoRow| row.id}>
+                    {move |row: RowView<TodoRow>| view! {
+                        <text>{once(format!("Row {}", row.key().raw()))}</text>
+                    }}
+                </For>
+            </view>
+        }
+    }
+
+    #[test]
+    fn an_over_threshold_non_windowed_for_reaches_the_public_sink() {
+        let mut runtime = Runtime::new();
+        runtime
+            .declare_windows(|catalog| {
+                catalog.window(WindowSpec::new(MAIN).primary().sized(480, 240), |_| {
+                    view! { <PublicNonWindowedList /> }
+                })
+            })
+            .expect("declare the window");
+        runtime.show(MAIN).expect("show the window");
+        let mut host = Host::open(runtime, HostConfig::hidden()).expect("open the host");
+        host.render().expect("the first frame");
+        assert!(
+            host.take_diagnostics().is_empty(),
+            "mounting an empty list is not a diagnostic"
+        );
+
+        public_click(&mut host, MAIN, "Seed");
+        let diagnostics = host.take_diagnostics();
+        assert!(
+            diagnostics.iter().any(|diagnostic| {
+                diagnostic.window() == Some(MAIN)
+                    && matches!(
+                        diagnostic.runtime(),
+                        Some(RuntimeDiagnostic::NonWindowedFor { total_rows: 1_001 })
+                    )
+            }),
+            "the over-threshold For is observable through the public sink: {diagnostics:?}"
+        );
+        assert!(
+            host.take_diagnostics().is_empty(),
+            "the sink is drained explicitly; the diagnostic does not carry over"
+        );
+    }
+
+    /// 一个卸载时 panic 的 owner cleanup。
+    #[component]
+    fn PublicCleanupBranch() -> MountResult<MountPlan> {
+        on_cleanup(|| panic!("public cleanup boom"));
+        view! { <text>"payload"</text> }
+    }
+
+    #[component]
+    fn PublicCleanupHost() -> MountResult<MountPlan> {
+        let open = signal(true);
+        view! {
+            <view>
+                <button aria:label="Unmount" on:click={move || open.set(false)}>"Unmount"</button>
+                <Show when={open}><PublicCleanupBranch /></Show>
+            </view>
+        }
+    }
+
+    #[test]
+    fn a_cleanup_panic_reaches_the_public_sink() {
+        let mut runtime = Runtime::new();
+        runtime
+            .declare_windows(|catalog| {
+                catalog.window(WindowSpec::new(MAIN).primary().sized(480, 240), |_| {
+                    view! { <PublicCleanupHost /> }
+                })
+            })
+            .expect("declare the window");
+        runtime.show(MAIN).expect("show the window");
+        let mut host = Host::open(runtime, HostConfig::hidden()).expect("open the host");
+        host.render().expect("the first frame");
+        assert!(host.take_diagnostics().is_empty());
+
+        public_click(&mut host, MAIN, "Unmount");
+        let diagnostics = host.take_diagnostics();
+        assert!(
+            diagnostics.iter().any(|diagnostic| {
+                diagnostic.window() == Some(MAIN)
+                    && matches!(
+                        diagnostic.runtime(),
+                        Some(RuntimeDiagnostic::CleanupPanicked(panic))
+                            if panic.message() == "public cleanup boom"
+                    )
+            }),
+            "the cleanup panic is observable through the public sink: {diagnostics:?}"
+        );
+        assert!(
+            !host
+                .pump()
+                .expect("the message loop survives a cleanup panic"),
+            "the window stays open"
+        );
+        assert!(host.hwnd(MAIN).is_some(), "the native window stays alive");
+    }
+
+    /// 窗口化行的 blur 处理器返回 `Err`。
+    ///
+    /// 使用 `&mut BlurEvent`：按值兼容适配器会丢弃 `HandlerOutcome`（#404）。
+    #[component]
+    fn PublicBlurFailureList() -> MountResult<MountPlan> {
+        let store = Store::new();
+        let rows = memo(move || store.rows(Filter::All));
+        view! {
+            <view>
+                <button aria:label="Seed" on:click={move || -> Result<(), WriteError> {
+                    let mut transaction = Transaction::new();
+                    for index in 0..100 {
+                        transaction = transaction.write(store.insert(format!("r{index}")));
+                    }
+                    transaction.finish()
+                }}>"Seed"</button>
+                <For each={rows} store={store} key={|row: &TodoRow| row.id} row-height={px(20.0)}>
+                    {move |row: RowView<TodoRow>| view! {
+                        <button
+                            aria:label={once(format!("row {}", row.key().raw()))}
+                            on:blur={move |_event: &mut BlurEvent| -> Result<(), HandlerError> {
+                                Err(HandlerError::new("blur refused"))
+                            }}
+                        >"row"</button>
+                    }}
+                </For>
+            </view>
+        }
+    }
+
+    #[test]
+    fn a_row_window_blur_error_reaches_the_public_sink_and_the_loop_survives() {
+        let mut runtime = Runtime::new();
+        runtime
+            .declare_windows(|catalog| {
+                catalog.window(WindowSpec::new(MAIN).primary().sized(480, 240), |_| {
+                    view! { <PublicBlurFailureList /> }
+                })
+            })
+            .expect("declare the window");
+        runtime.show(MAIN).expect("show the window");
+        let mut host = Host::open(runtime, HostConfig::hidden()).expect("open the host");
+        host.render().expect("the first frame");
+        public_click(&mut host, MAIN, "Seed");
+        host.render().expect("render the seeded rows");
+        let row_label = host
+            .presentation(MAIN)
+            .expect("snapshot")
+            .elements()
+            .find_map(|element| {
+                element
+                    .label()
+                    .filter(|label| label.starts_with("row "))
+                    .map(str::to_owned)
+            })
+            .expect("a mounted row button");
+        public_click(&mut host, MAIN, &row_label);
+        // 点击按钮不一定抢占键盘焦点；只用公开 Host API 与原生消息把焦点
+        // 走到这一行，确保滚动时它真的离开窗口。Tab 顺序从 Seed 开始。
+        let row_node = host
+            .presentation(MAIN)
+            .expect("snapshot")
+            .find_label(&row_label)
+            .expect("a mounted row button")
+            .id();
+        let mut tabs = 0;
+        while host.presentation(MAIN).expect("snapshot").focus() != Some(row_node) {
+            tabs += 1;
+            assert!(
+                tabs <= 32,
+                "native Tab reaches the mounted row button within the window"
+            );
+            post_window_message(
+                &host,
+                MAIN,
+                WM_KEYDOWN,
+                WPARAM(VK_TAB.0 as usize),
+                LPARAM(0),
+            );
+            assert!(
+                !host.pump().expect("tabbing keeps the message loop alive"),
+                "the window stays open"
+            );
+        }
+        host.render().expect("render the focused row");
+        assert!(
+            host.take_diagnostics().is_empty(),
+            "focusing a row is not a diagnostic"
+        );
+
+        // 滚出聚焦行超过一行 grace：宿主在行窗口同步前完成 blur，处理器返回 Err。
+        // PageDown 的页步只取决于视口高度，不依赖系统滚轮设置。
+        for _ in 0..6 {
+            post_window_message(
+                &host,
+                MAIN,
+                WM_KEYDOWN,
+                WPARAM(VK_NEXT.0 as usize),
+                LPARAM(0),
+            );
+        }
+        assert!(
+            !host.pump().expect("the blur error keeps the loop alive"),
+            "the window stays open"
+        );
+        let diagnostics = host.take_diagnostics();
+        assert!(
+            diagnostics.iter().any(|diagnostic| {
+                diagnostic.window() == Some(MAIN)
+                    && diagnostic
+                        .note()
+                        .is_some_and(|message| message.contains("blur refused"))
+            }),
+            "the blur handler error is visible to the host: {diagnostics:?}"
+        );
+    }
+
+    /// 条件分支持有的 signal；分支卸载后句柄仍在，槽位已经释放。
+    #[component]
+    fn PublicBlurSentinel(slot: Rc<RefCell<Option<Signal<i32>>>>) -> MountResult<MountPlan> {
+        *slot.borrow_mut() = Some(signal(0));
+        view! { <text>"sentinel"</text> }
+    }
+
+    /// 窗口化行的 blur 写入已释放的 sentinel：flush 变成 typed Context fault。
+    #[component]
+    fn PublicBlurFaultList() -> MountResult<MountPlan> {
+        let store = Store::new();
+        let rows = memo(move || store.rows(Filter::All));
+        let open = signal(true);
+        let slot: Rc<RefCell<Option<Signal<i32>>>> = Rc::new(RefCell::new(None));
+        let sentinel_child = Rc::clone(&slot);
+        let sentinel_blur = Rc::clone(&slot);
+        view! {
+            <view>
+                <button aria:label="Seed" on:click={move || -> Result<(), WriteError> {
+                    let mut transaction = Transaction::new();
+                    for index in 0..100 {
+                        transaction = transaction.write(store.insert(format!("r{index}")));
+                    }
+                    transaction.finish()
+                }}>"Seed"</button>
+                <button
+                    aria:label="Drop sentinel"
+                    on:click={move || open.set(false)}
+                >"Drop"</button>
+                <Show when={open}>
+                    {{
+                        let slot = Rc::clone(&sentinel_child);
+                        ChildrenFactory::from(move || {
+                            let slot = Rc::clone(&slot);
+                            view! { <PublicBlurSentinel slot={slot} /> }
+                        })
+                    }}
+                </Show>
+                <For each={rows} store={store} key={|row: &TodoRow| row.id} row-height={px(20.0)}>
+                    {move |row: RowView<TodoRow>| {
+                        let sentinel = Rc::clone(&sentinel_blur);
+                        view! {
+                            <button
+                                aria:label={once(format!("row {}", row.key().raw()))}
+                                on:blur={move |_event: &mut BlurEvent| {
+                                    if let Some(sentinel) = *sentinel.borrow() {
+                                        sentinel.set(1);
+                                    }
+                                }}
+                            >"row"</button>
+                        }
+                    }}
+                </For>
+            </view>
+        }
+    }
+
+    #[test]
+    fn a_row_window_blur_flush_fault_reaches_the_public_sink_and_the_loop_survives() {
+        let mut runtime = Runtime::new();
+        runtime
+            .declare_windows(|catalog| {
+                catalog.window(WindowSpec::new(MAIN).primary().sized(480, 240), |_| {
+                    view! { <PublicBlurFaultList /> }
+                })
+            })
+            .expect("declare the window");
+        runtime.show(MAIN).expect("show the window");
+        let mut host = Host::open(runtime, HostConfig::hidden()).expect("open the host");
+        host.render().expect("the first frame");
+        public_click(&mut host, MAIN, "Seed");
+        host.render().expect("render the seeded rows");
+        public_click(&mut host, MAIN, "Drop sentinel");
+        host.render().expect("render without the sentinel");
+        assert!(
+            host.take_diagnostics().is_empty(),
+            "dropping the sentinel is not a diagnostic"
+        );
+
+        let row_label = host
+            .presentation(MAIN)
+            .expect("snapshot")
+            .elements()
+            .find_map(|element| {
+                element
+                    .label()
+                    .filter(|label| label.starts_with("row "))
+                    .map(str::to_owned)
+            })
+            .expect("a mounted row button");
+        let row_node = host
+            .presentation(MAIN)
+            .expect("snapshot")
+            .find_label(&row_label)
+            .expect("a mounted row button")
+            .id();
+        let mut tabs = 0;
+        while host.presentation(MAIN).expect("snapshot").focus() != Some(row_node) {
+            tabs += 1;
+            assert!(
+                tabs <= 32,
+                "native Tab reaches the mounted row button within the window"
+            );
+            post_window_message(
+                &host,
+                MAIN,
+                WM_KEYDOWN,
+                WPARAM(VK_TAB.0 as usize),
+                LPARAM(0),
+            );
+            assert!(
+                !host.pump().expect("tabbing keeps the message loop alive"),
+                "the window stays open"
+            );
+        }
+        host.render().expect("render the focused row");
+        assert!(
+            host.take_diagnostics().is_empty(),
+            "focusing a row is not a diagnostic"
+        );
+
+        // 滚出聚焦行超过一行 grace：行窗口同步前 blur 写入已释放的 sentinel。
+        // flush 必须在报告里成为带窗口键的诊断，不能让 pump 以
+        // HostError::WindowState 结束消息循环。
+        for _ in 0..6 {
+            post_window_message(
+                &host,
+                MAIN,
+                WM_KEYDOWN,
+                WPARAM(VK_NEXT.0 as usize),
+                LPARAM(0),
+            );
+        }
+        assert!(
+            !host
+                .pump()
+                .expect("the blur flush fault keeps the loop alive"),
+            "the window stays open"
+        );
+        let diagnostics = host.take_diagnostics();
+        assert!(
+            diagnostics.iter().any(|diagnostic| {
+                diagnostic.window() == Some(MAIN)
+                    && diagnostic
+                        .note()
+                        .is_some_and(|message| message.contains("Signal::set"))
+            }),
+            "the typed blur flush error is visible to the host: {diagnostics:?}"
+        );
+        assert!(host.hwnd(MAIN).is_some(), "the native window stays alive");
+    }
+
+    /// 窗口化行的 blur 处理器 panic。
+    ///
+    /// 与失败路径一样使用 `&mut BlurEvent`：panic 也必须由 turn 报告承载，
+    /// 不能被按值兼容适配器静默丢弃。
+    #[component]
+    fn PublicBlurPanicList() -> MountResult<MountPlan> {
+        let store = Store::new();
+        let rows = memo(move || store.rows(Filter::All));
+        view! {
+            <view>
+                <button aria:label="Seed" on:click={move || -> Result<(), WriteError> {
+                    let mut transaction = Transaction::new();
+                    for index in 0..100 {
+                        transaction = transaction.write(store.insert(format!("r{index}")));
+                    }
+                    transaction.finish()
+                }}>"Seed"</button>
+                <For each={rows} store={store} key={|row: &TodoRow| row.id} row-height={px(20.0)}>
+                    {move |row: RowView<TodoRow>| view! {
+                        <button
+                            aria:label={once(format!("row {}", row.key().raw()))}
+                            on:blur={move |_event: &mut BlurEvent| -> Result<(), HandlerError> {
+                                panic!("blur panic boom")
+                            }}
+                        >"row"</button>
+                    }}
+                </For>
+            </view>
+        }
+    }
+
+    #[test]
+    fn a_row_window_blur_panic_reaches_the_public_sink_and_the_loop_survives() {
+        let mut runtime = Runtime::new();
+        runtime
+            .declare_windows(|catalog| {
+                catalog.window(WindowSpec::new(MAIN).primary().sized(480, 240), |_| {
+                    view! { <PublicBlurPanicList /> }
+                })
+            })
+            .expect("declare the window");
+        runtime.show(MAIN).expect("show the window");
+        let mut host = Host::open(runtime, HostConfig::hidden()).expect("open the host");
+        host.render().expect("the first frame");
+        public_click(&mut host, MAIN, "Seed");
+        host.render().expect("render the seeded rows");
+        let row_label = host
+            .presentation(MAIN)
+            .expect("snapshot")
+            .elements()
+            .find_map(|element| {
+                element
+                    .label()
+                    .filter(|label| label.starts_with("row "))
+                    .map(str::to_owned)
+            })
+            .expect("a mounted row button");
+        public_click(&mut host, MAIN, &row_label);
+        // 与失败路径相同：只用公开 Host API 与原生消息把焦点走到这一行。
+        let row_node = host
+            .presentation(MAIN)
+            .expect("snapshot")
+            .find_label(&row_label)
+            .expect("a mounted row button")
+            .id();
+        let mut tabs = 0;
+        while host.presentation(MAIN).expect("snapshot").focus() != Some(row_node) {
+            tabs += 1;
+            assert!(
+                tabs <= 32,
+                "native Tab reaches the mounted row button within the window"
+            );
+            post_window_message(
+                &host,
+                MAIN,
+                WM_KEYDOWN,
+                WPARAM(VK_TAB.0 as usize),
+                LPARAM(0),
+            );
+            assert!(
+                !host.pump().expect("tabbing keeps the message loop alive"),
+                "the window stays open"
+            );
+        }
+        host.render().expect("render the focused row");
+        assert!(
+            host.take_diagnostics().is_empty(),
+            "focusing a row is not a diagnostic"
+        );
+
+        // 滚出聚焦行超过一行 grace：宿主在行窗口同步前完成 blur，处理器 panic。
+        for _ in 0..6 {
+            post_window_message(
+                &host,
+                MAIN,
+                WM_KEYDOWN,
+                WPARAM(VK_NEXT.0 as usize),
+                LPARAM(0),
+            );
+        }
+        assert!(
+            !host.pump().expect("the blur panic keeps the loop alive"),
+            "the window stays open"
+        );
+        let diagnostics = host.take_diagnostics();
+        assert!(
+            diagnostics.iter().any(|diagnostic| {
+                diagnostic.window() == Some(MAIN)
+                    && diagnostic.note().is_some_and(|message| {
+                        message.contains("handler panicked") && message.contains("blur panic boom")
+                    })
+            }),
+            "the blur handler panic is visible to the host: {diagnostics:?}"
+        );
+        assert!(host.hwnd(MAIN).is_some(), "the native window stays alive");
+    }
+
+    /// 关闭时 panic 的窗口内容。
+    #[component]
+    fn PublicClosePanicWindow() -> MountResult<MountPlan> {
+        on_cleanup(|| panic!("close cleanup boom"));
+        view! { <text>"closing"</text> }
+    }
+
+    #[test]
+    fn wm_close_surfaces_a_close_time_cleanup_panic_under_the_closing_window() {
+        let mut runtime = Runtime::new();
+        runtime
+            .declare_windows(|catalog| {
+                catalog.window(WindowSpec::new(MAIN).primary().sized(480, 240), |_| {
+                    view! { <PublicClosePanicWindow /> }
+                })?;
+                catalog.window(WindowSpec::new("aux").sized(480, 240), |_| {
+                    view! { <text>"aux"</text> }
+                })?;
+                Ok(())
+            })
+            .expect("declare the windows");
+        runtime.show(MAIN).expect("show the main window");
+        runtime.show("aux").expect("show the auxiliary window");
+        let mut host = Host::open(runtime, HostConfig::hidden()).expect("open the host");
+        host.render().expect("the first frame");
+        assert!(host.take_diagnostics().is_empty(), "mounting is clean");
+
+        send_msg(
+            &mut host,
+            MSG {
+                message: WM_CLOSE,
+                ..Default::default()
+            },
+        );
+        let diagnostics = host.take_diagnostics();
+        assert!(
+            diagnostics.iter().any(|diagnostic| {
+                diagnostic.window() == Some(MAIN)
+                    && matches!(
+                        diagnostic.runtime(),
+                        Some(RuntimeDiagnostic::CleanupPanicked(panic))
+                            if panic.message() == "close cleanup boom"
+                    )
+            }),
+            "the close-time cleanup panic is keyed to the closing window: {diagnostics:?}"
+        );
+        assert!(host.hwnd(MAIN).is_none(), "the closed window is destroyed");
+        assert!(
+            !host.pump().expect("the message loop survives the close"),
+            "the auxiliary window keeps the session alive"
+        );
+    }
+
+    /// 单窗口 `WM_CLOSE`：没有存活窗口可供窗口 turn 的重绘排空，关闭 turn
+    /// 必须自己把 close-time cleanup panic 放进公开队列。
+    #[test]
+    fn a_last_window_close_drains_the_cleanup_panic_before_any_repaint() {
+        let mut runtime = Runtime::new();
+        runtime
+            .declare_windows(|catalog| {
+                catalog.window(WindowSpec::new(MAIN).primary().sized(480, 240), |_| {
+                    view! { <PublicClosePanicWindow /> }
+                })
+            })
+            .expect("declare the single window");
+        runtime.show(MAIN).expect("show the window");
+        let mut host = Host::open(runtime, HostConfig::hidden()).expect("open the host");
+        host.render().expect("the first frame");
+        assert!(host.take_diagnostics().is_empty(), "mounting is clean");
+
+        // `send_msg` 同步派发后立即同步并重绘；此时已经没有存活窗口，
+        // `with_window` 的 turn 排空无从发生。只有 `close_from_window` 的
+        // 显式排空能在任何后续重绘之前把诊断交给公开 sink。
+        send_msg(
+            &mut host,
+            MSG {
+                message: WM_CLOSE,
+                ..Default::default()
+            },
+        );
+        let diagnostics = host.take_diagnostics();
+        assert!(
+            diagnostics.iter().any(|diagnostic| {
+                diagnostic.window() == Some(MAIN)
+                    && matches!(
+                        diagnostic.runtime(),
+                        Some(RuntimeDiagnostic::CleanupPanicked(panic))
+                            if panic.message() == "close cleanup boom"
+                    )
+            }),
+            "the last-window close turn drains its cleanup panic: {diagnostics:?}"
+        );
+        assert!(host.hwnd(MAIN).is_none(), "the closed window is destroyed");
+        assert!(
+            host.pump().expect("the session ends without an error"),
+            "the last window closing ends the session"
+        );
+    }
+
+    #[test]
+    fn allowing_a_confirm_close_surfaces_cleanup_panics_under_the_parent_window() {
+        const CONFIRM: &str = "confirm";
+        let mut runtime = Runtime::new();
+        runtime
+            .declare_windows(|catalog| {
+                catalog.window(
+                    WindowSpec::new(MAIN)
+                        .primary()
+                        .close_policy(ClosePolicy::Confirm),
+                    |window| {
+                        on_cleanup(|| panic!("confirm close cleanup boom"));
+                        window
+                            .on_close(move |_| {
+                                window.request_show(CONFIRM).expect("show the confirmation");
+                                CloseOutcome::Pending
+                            })
+                            .expect("register the close handler");
+                        view! { <text>"confirm parent"</text> }
+                    },
+                )?;
+                catalog.window(WindowSpec::new(CONFIRM).confirmation_for(MAIN), |window| {
+                    let request = window
+                        .close_request()
+                        .expect("read the close request")
+                        .expect("a pending epoch");
+                    view! {
+                        <view>
+                            <button
+                                aria:label="Allow"
+                                on:click=move || request.allow().expect("allow")
+                            >"Allow"</button>
+                        </view>
+                    }
+                })?;
+                Ok(())
+            })
+            .expect("declare the confirmation catalog");
+        let mut host = Host::open(runtime, HostConfig::hidden()).expect("open the host");
+        host.render().expect("the first frame");
+
+        send_msg(
+            &mut host,
+            MSG {
+                message: WM_CLOSE,
+                ..Default::default()
+            },
+        );
+        assert!(host.hwnd(CONFIRM).is_some(), "the confirmation opens");
+        assert!(
+            host.take_diagnostics().is_empty(),
+            "a pending close is not a diagnostic"
+        );
+
+        click_label_in(&mut host, CONFIRM, "Allow");
+        let diagnostics = host.take_diagnostics();
+        assert!(
+            diagnostics.iter().any(|diagnostic| {
+                diagnostic.window() == Some(MAIN)
+                    && matches!(
+                        diagnostic.runtime(),
+                        Some(RuntimeDiagnostic::CleanupPanicked(panic))
+                            if panic.message() == "confirm close cleanup boom"
+                    )
+            }),
+            "the allowed close keys the parent cleanup panic: {diagnostics:?}"
+        );
+        assert!(host.hwnd(MAIN).is_none(), "the parent window closed");
+        assert!(host.hwnd(CONFIRM).is_none(), "the confirmation closed");
+    }
+
+    /// 点击后向目录窗口排队 `request_show`，并把共享 Store 填到告警阈值之上。
+    #[component]
+    fn PublicShowRequestButton(window: WindowCtx, rows: Store) -> MountResult<MountPlan> {
+        view! {
+            <button
+                aria:label="Open details"
+                on:click={move || -> Result<(), HandlerError> {
+                    let mut transaction = Transaction::new();
+                    for index in 0..1_001 {
+                        transaction = transaction.write(rows.insert(format!("r{index}")));
+                    }
+                    transaction.finish()?;
+                    window
+                        .request_show("details")
+                        .map_err(|error| HandlerError::new(error.to_string()))?;
+                    Ok(())
+                }}
+            >"Open details"</button>
+        }
+    }
+
+    /// 共享 Store 上的非窗口化 `For`；在 details 窗口挂载时触发告警。
+    #[component]
+    fn PublicShowingRows(rows: Store) -> MountResult<MountPlan> {
+        let set = memo(move || rows.rows(Filter::All));
+        view! {
+            <For each={set} store={rows} key={|row: &TodoRow| row.id}>
+                {move |row: RowView<TodoRow>| view! {
+                    <text>{once(format!("Row {}", row.key().raw()))}</text>
+                }}
+            </For>
+        }
+    }
+
+    #[test]
+    fn a_show_request_surfaces_mount_diagnostics_under_the_shown_window() {
+        let mut runtime = Runtime::new();
+        let rows = runtime.setup(Store::new).expect("application setup");
+        runtime
+            .declare_windows(move |catalog| {
+                catalog.window(
+                    WindowSpec::new(MAIN).primary().sized(480, 240),
+                    move |window| {
+                        view! { <PublicShowRequestButton window={window} rows={rows} /> }
+                    },
+                )?;
+                catalog.window(WindowSpec::new("details").sized(480, 240), move |_| {
+                    view! { <PublicShowingRows rows={rows} /> }
+                })?;
+                Ok(())
+            })
+            .expect("declare the windows");
+        runtime.show(MAIN).expect("show the main window");
+        let mut host = Host::open(runtime, HostConfig::hidden()).expect("open the host");
+        host.render().expect("the first frame");
+        assert!(host.hwnd("details").is_none(), "details is still closed");
+        assert!(host.take_diagnostics().is_empty(), "mounting is clean");
+
+        public_click(&mut host, MAIN, "Open details");
+        let diagnostics = host.take_diagnostics();
+        assert!(
+            diagnostics.iter().any(|diagnostic| {
+                diagnostic.window() == Some("details")
+                    && matches!(
+                        diagnostic.runtime(),
+                        Some(RuntimeDiagnostic::NonWindowedFor { total_rows: 1_001 })
+                    )
+            }),
+            "the show request mounts the For under the shown window: {diagnostics:?}"
+        );
+        assert!(
+            host.hwnd("details").is_some(),
+            "the request created the native window"
+        );
+    }
+
+    /// 点击后请求关闭自身窗口；owner cleanup 在关闭时 panic。
+    #[component]
+    fn PublicCloseRequestButton(window: WindowCtx) -> MountResult<MountPlan> {
+        on_cleanup(|| panic!("requested close cleanup boom"));
+        view! {
+            <button
+                aria:label="Request close"
+                on:click={move || {
+                    window.request_close().expect("queue the close");
+                }}
+            >"Request close"</button>
+        }
+    }
+
+    #[test]
+    fn a_close_request_surfaces_cleanup_panics_under_the_closed_window() {
+        let mut runtime = Runtime::new();
+        runtime
+            .declare_windows(|catalog| {
+                catalog.window(WindowSpec::new(MAIN).primary().sized(480, 240), |window| {
+                    view! { <PublicCloseRequestButton window={window} /> }
+                })
+            })
+            .expect("declare the window");
+        runtime.show(MAIN).expect("show the window");
+        let mut host = Host::open(runtime, HostConfig::hidden()).expect("open the host");
+        host.render().expect("the first frame");
+        assert!(host.take_diagnostics().is_empty(), "mounting is clean");
+
+        public_click(&mut host, MAIN, "Request close");
+        let diagnostics = host.take_diagnostics();
+        assert!(
+            diagnostics.iter().any(|diagnostic| {
+                diagnostic.window() == Some(MAIN)
+                    && matches!(
+                        diagnostic.runtime(),
+                        Some(RuntimeDiagnostic::CleanupPanicked(panic))
+                            if panic.message() == "requested close cleanup boom"
+                    )
+            }),
+            "the requested close keeps its window key: {diagnostics:?}"
+        );
+        assert!(
+            host.hwnd(MAIN).is_none(),
+            "the settlement closed the native window"
+        );
+    }
+
+    #[test]
+    fn a_queued_close_request_keys_the_handler_panic_diagnostic() {
+        const CONFIRM: &str = "confirm";
+        let mut runtime = Runtime::new();
+        runtime
+            .declare_windows(|catalog| {
+                catalog.window(
+                    WindowSpec::new(MAIN)
+                        .primary()
+                        .close_policy(ClosePolicy::Confirm),
+                    |window| {
+                        window
+                            .on_close(|_| -> CloseOutcome { panic!("queued close boom") })
+                            .expect("register the close handler");
+                        view! {
+                            <button
+                                aria:label="Request close"
+                                on:click={move || {
+                                    window.request_close().expect("queue the close");
+                                }}
+                            >"Request close"</button>
+                        }
+                    },
+                )?;
+                catalog.window(WindowSpec::new(CONFIRM).confirmation_for(MAIN), |_| {
+                    view! { <text>"confirm"</text> }
+                })?;
+                Ok(())
+            })
+            .expect("declare the confirmation catalog");
+        let mut host = Host::open(runtime, HostConfig::hidden()).expect("open the host");
+        host.render().expect("the first frame");
+        assert!(host.take_diagnostics().is_empty(), "mounting is clean");
+
+        public_click(&mut host, MAIN, "Request close");
+        let diagnostics = host.take_diagnostics();
+        assert!(
+            diagnostics.iter().any(|diagnostic| {
+                diagnostic.window() == Some(MAIN)
+                    && diagnostic
+                        .note()
+                        .is_some_and(|message| message.contains("queued close boom"))
+            }),
+            "the settlement keeps the handler's window key: {diagnostics:?}"
+        );
+        assert!(host.hwnd(MAIN).is_some(), "the parent stays open");
+    }
+
+    #[test]
+    fn a_context_menu_command_surfaces_cleanup_diagnostics_under_the_command_window() {
+        let mut runtime = Runtime::new();
+        runtime
+            .declare_windows(|catalog| {
+                catalog.window(WindowSpec::new(MAIN).primary().sized(480, 240), |window| {
+                    let open = signal(true);
+                    window
+                        .on_command("edit.remove", move |_| {
+                            open.set(false);
+                        })
+                        .expect("register edit.remove");
+                    view! {
+                        <view>
+                            <Show when={open}><PublicCleanupBranch /></Show>
+                        </view>
+                    }
+                })?;
+                catalog.context_menu(MAIN, MenuSpec::new().command("edit.remove", "Remove"))?;
+                Ok(())
+            })
+            .expect("declare the context menu host");
+        let mut host = Host::open(runtime, HostConfig::hidden()).expect("open the host");
+        host.render().expect("the first frame");
+        assert!(host.take_diagnostics().is_empty(), "mounting is clean");
+        host.set_context_menu_presenter(FakeContextMenuPresenter {
+            records: Rc::new(RefCell::new(Vec::new())),
+            result: Some("edit.remove"),
+            panic_first: Rc::new(Cell::new(false)),
+            during_show: None,
+        });
+
+        assert!(send_context_menu(&mut host, Some((10, 10))).is_none());
+        let diagnostics = host.take_diagnostics();
+        assert!(
+            diagnostics.iter().any(|diagnostic| {
+                diagnostic.window() == Some(MAIN)
+                    && matches!(
+                        diagnostic.runtime(),
+                        Some(RuntimeDiagnostic::CleanupPanicked(panic))
+                            if panic.message() == "public cleanup boom"
+                    )
+            }),
+            "the context-menu command keeps the window key: {diagnostics:?}"
+        );
+    }
+
+    /// 每次点击都返回一个不同文本的 handler 错误。
+    #[component]
+    fn PublicFailingClicks(failures: &'static AtomicUsize) -> MountResult<MountPlan> {
+        view! {
+            <button
+                aria:label="Fail"
+                on:click={move || -> Result<(), HandlerError> {
+                    let run = failures.fetch_add(1, Ordering::SeqCst);
+                    Err(HandlerError::new(format!("boom {run}")))
+                }}
+            >"Fail"</button>
+        }
+    }
+
+    #[test]
+    fn the_diagnostic_sink_silently_drops_the_oldest_entries_at_the_limit() {
+        let failures = leak(AtomicUsize::new(0));
+        let mut runtime = Runtime::new();
+        runtime
+            .declare_windows(move |catalog| {
+                catalog.window(WindowSpec::new(MAIN).primary().sized(480, 240), move |_| {
+                    view! { <PublicFailingClicks failures={failures} /> }
+                })
+            })
+            .expect("declare the window");
+        runtime.show(MAIN).expect("show the window");
+        let mut host = Host::open(runtime, HostConfig::hidden()).expect("open the host");
+        host.render().expect("the first frame");
+        assert!(host.take_diagnostics().is_empty(), "mounting is clean");
+
+        for _ in 0..=DIAGNOSTIC_LIMIT {
+            public_click(&mut host, MAIN, "Fail");
+        }
+        let diagnostics = host.take_diagnostics();
+        assert_eq!(
+            diagnostics.len(),
+            DIAGNOSTIC_LIMIT,
+            "the sink is bounded by DIAGNOSTIC_LIMIT"
+        );
+        let notes: Vec<&str> = diagnostics
+            .iter()
+            .filter_map(HostDiagnostic::note)
+            .collect();
+        assert_eq!(notes.len(), DIAGNOSTIC_LIMIT);
+        assert_eq!(
+            notes.first().copied(),
+            Some("turn error: handler failed: boom 1"),
+            "the oldest entry (boom 0) is dropped silently"
+        );
+        assert_eq!(
+            notes.last().copied(),
+            Some("turn error: handler failed: boom 32"),
+            "the newest entry survives"
+        );
+    }
+
+    /// 共享 Store 的 Seed 按钮；用于在宿主接管前填充行集。
+    #[component]
+    fn PublicSeedButton(rows: Store) -> MountResult<MountPlan> {
+        view! {
+            <button aria:label="Seed shared rows" on:click={move || -> Result<(), WriteError> {
+                let mut transaction = Transaction::new();
+                for index in 0..1_001 {
+                    transaction = transaction.write(rows.insert(format!("r{index}")));
+                }
+                transaction.finish()
+            }}>"Seed"</button>
+        }
+    }
+
+    #[test]
+    fn a_pre_open_diagnostic_is_reported_without_a_window() {
+        const DETAILS: &str = "details";
+        let mut runtime = Runtime::new();
+        let rows = runtime.setup(Store::new).expect("application setup");
+        runtime
+            .declare_windows(move |catalog| {
+                catalog.window(WindowSpec::new(MAIN).primary().sized(480, 240), move |_| {
+                    view! { <PublicSeedButton rows={rows} /> }
+                })?;
+                catalog.window(WindowSpec::new(DETAILS).sized(480, 240), move |_| {
+                    view! { <PublicShowingRows rows={rows} /> }
+                })?;
+                Ok(())
+            })
+            .expect("declare the windows");
+        runtime.show(MAIN).expect("show the primary window");
+        runtime
+            .click_label("Seed shared rows")
+            .expect("seed the shared rows");
+        // details 的挂载发生在宿主接管前；运行时记录了窗口键，但接管时的
+        // 整体排空不能把旧的键带进宿主的窗口 turn。
+        runtime
+            .show(DETAILS)
+            .expect("mount details before the host opens");
+
+        let mut host = Host::open(runtime, HostConfig::hidden()).expect("open the host");
+        let diagnostics = host.take_diagnostics();
+        assert!(
+            diagnostics.iter().any(|diagnostic| {
+                diagnostic.window().is_none()
+                    && matches!(
+                        diagnostic.runtime(),
+                        Some(RuntimeDiagnostic::NonWindowedFor { total_rows: 1_001 })
+                    )
+            }),
+            "a pre-open mount diagnostic has no window key: {diagnostics:?}"
+        );
+        assert!(
+            diagnostics
+                .iter()
+                .all(|diagnostic| diagnostic.window() != Some(DETAILS)),
+            "the pre-open window key is not carried into the host sink: {diagnostics:?}"
+        );
+    }
+
+    #[test]
+    fn the_primary_first_mount_diagnostic_keeps_the_primary_key() {
+        const AUX: &str = "aux";
+        let mut runtime = Runtime::new();
+        let rows = runtime.setup(Store::new).expect("application setup");
+        runtime
+            .declare_windows(move |catalog| {
+                catalog.window(WindowSpec::new(MAIN).primary().sized(480, 240), move |_| {
+                    view! { <PublicShowingRows rows={rows} /> }
+                })?;
+                catalog.window(WindowSpec::new(AUX).sized(480, 240), move |_| {
+                    view! { <PublicSeedButton rows={rows} /> }
+                })?;
+                Ok(())
+            })
+            .expect("declare the windows");
+        // primary 的首次挂载留给 `Host::open`：先在辅助窗口里把共享行集填到
+        // 告警阈值之上，让 primary 挂载本身产生诊断。
+        runtime.show(AUX).expect("show the seeding window");
+        runtime
+            .click_label("Seed shared rows")
+            .expect("seed the shared rows");
+
+        let mut host = Host::open(runtime, HostConfig::hidden()).expect("open the host");
+        let diagnostics = host.take_diagnostics();
+        let mounts: Vec<_> = diagnostics
+            .iter()
+            .filter(|diagnostic| {
+                matches!(
+                    diagnostic.runtime(),
+                    Some(RuntimeDiagnostic::NonWindowedFor { total_rows: 1_001 })
+                )
+            })
+            .collect();
+        assert_eq!(
+            mounts.len(),
+            1,
+            "one primary mount warning: {diagnostics:?}"
+        );
+        assert_eq!(
+            mounts[0].window(),
+            Some(MAIN),
+            "the primary first mount keeps the primary key"
+        );
+    }
+
+    /// 任务 continuation 在交付批次里填充共享行集。
+    #[component]
+    fn PublicDeliveryRows(window: WindowCtx, rows: Store) -> MountResult<MountPlan> {
+        let set = memo(move || rows.rows(Filter::All));
+        let scope = window.task_scope();
+        view! {
+            <view>
+                <button aria:label="Start delivery" on:click={move || {
+                    let _ = scope.spawn(|_| ()).and_then(|task| {
+                        task.on_done(move |_| {
+                            let mut transaction = Transaction::new();
+                            for index in 0..1_001 {
+                                transaction = transaction.write(rows.insert(format!("r{index}")));
+                            }
+                            transaction.finish().map_err(MountError::from)
+                        })
+                    });
+                }}>"Start delivery"</button>
+                <For each={set} store={rows} key={|row: &TodoRow| row.id}>
+                    {move |row: RowView<TodoRow>| view! {
+                        <text>{once(format!("Row {}", row.key().raw()))}</text>
+                    }}
+                </For>
+            </view>
+        }
+    }
+
+    #[test]
+    fn a_delivery_batch_diagnostic_reaches_the_public_sink_without_a_window() {
+        let mut runtime = Runtime::new();
+        let rows = runtime.setup(Store::new).expect("application setup");
+        runtime
+            .declare_windows(move |catalog| {
+                catalog.window(
+                    WindowSpec::new(MAIN).primary().sized(480, 240),
+                    move |window| {
+                        view! { <PublicDeliveryRows window={window} rows={rows} /> }
+                    },
+                )
+            })
+            .expect("declare the window");
+        runtime.show(MAIN).expect("show the window");
+        let mut host = Host::open(runtime, HostConfig::hidden()).expect("open the host");
+        host.render().expect("the first frame");
+        assert!(host.take_diagnostics().is_empty(), "mounting is clean");
+
+        // in-crate 例外：宿主没有公开的“在窗口里启动任务”入口，任务只能经
+        // 宿主私有的 runtime 驱动；本用例仍只通过公开的
+        // `Host::take_diagnostics` 观察结果。
+        host.runtime
+            .click_text("Start delivery")
+            .expect("spawn the delivery task");
+        host.runtime.wait_for_tasks();
+        assert!(
+            !host.pump().expect("the delivery keeps the loop alive"),
+            "the window stays open"
+        );
+        let diagnostics = host.take_diagnostics();
+        assert!(
+            diagnostics.iter().any(|diagnostic| {
+                diagnostic.window().is_none()
+                    && matches!(
+                        diagnostic.runtime(),
+                        Some(RuntimeDiagnostic::NonWindowedFor { total_rows: 1_001 })
+                    )
+            }),
+            "the delivery-batch diagnostic is application-level: {diagnostics:?}"
+        );
+        assert!(
+            diagnostics.iter().all(|diagnostic| {
+                !matches!(
+                    diagnostic.runtime(),
+                    Some(RuntimeDiagnostic::NonWindowedFor { .. })
+                ) || diagnostic.window().is_none()
+            }),
+            "no window claims the delivery diagnostic: {diagnostics:?}"
+        );
+    }
+
+    #[test]
+    fn a_failed_show_drains_its_cleanup_panic() {
+        const BOOM: &str = "boom";
+        let mut runtime = Runtime::new();
+        runtime
+            .declare_windows(|catalog| {
+                catalog.window(WindowSpec::new(MAIN).primary().sized(480, 240), |_| {
+                    view! { <text>"main"</text> }
+                })?;
+                catalog.window(WindowSpec::new(BOOM).sized(480, 240), |_| {
+                    on_cleanup(|| panic!("failed show cleanup boom"));
+                    Err(MountError::Component("show refused"))
+                })?;
+                Ok(())
+            })
+            .expect("declare the windows");
+        let mut host = Host::open(runtime, HostConfig::hidden()).expect("open the host");
+        host.render().expect("the first frame");
+        assert!(host.take_diagnostics().is_empty(), "opening is clean");
+
+        let error = host.show(BOOM).expect_err("the failing mount is reported");
+        assert!(
+            matches!(
+                error,
+                HostError::Open(WindowError::Mount(MountError::Component("show refused")))
+            ),
+            "unexpected show error: {error:?}"
+        );
+        let diagnostics = host.take_diagnostics();
+        assert!(
+            diagnostics.iter().any(|diagnostic| {
+                diagnostic.window() == Some(BOOM)
+                    && matches!(
+                        diagnostic.runtime(),
+                        Some(RuntimeDiagnostic::CleanupPanicked(panic))
+                            if panic.message() == "failed show cleanup boom"
+                    )
+            }),
+            "a failed show still drains the cleanup panic it produced: {diagnostics:?}"
+        );
+        assert!(host.hwnd(BOOM).is_none(), "the failed window stays closed");
+    }
+
     /// 行工厂在 armed 时拒绝任何新挂载的行。
     #[component]
     fn HostFailingRows(armed: &'static AtomicBool) -> MountResult<MountPlan> {
@@ -20079,6 +21490,7 @@ mod tests {
         assert!(
             diagnostics
                 .iter()
+                .filter_map(HostDiagnostic::note)
                 .any(|message| message.contains("row window sync failed")),
             "the failure is reported instead of killing the session: {diagnostics:?}"
         );
