@@ -460,7 +460,12 @@ pub enum CloseError {
     /// 处理器没有让声明的确认窗口变为可见。
     ConfirmationNotShown,
     /// 处理器 panic；取消本次 epoch，已提交写入仍随关闭 turn 收尾。
-    HandlerPanicked(zenui_core::PanicInfo),
+    HandlerPanicked {
+        /// 关闭处理器所属的窗口目录键。
+        window: &'static str,
+        /// panic 消息与位置。
+        panic: zenui_core::PanicInfo,
+    },
 }
 
 /// UI 处理期挂起的窗口生命周期请求；由 `Runtime::apply_window_requests` 结算。
@@ -1015,9 +1020,9 @@ impl fmt::Display for CloseError {
             Self::ConfirmationNotShown => {
                 f.write_str("the close handler did not show the declared confirmation window")
             }
-            Self::HandlerPanicked(panic) => write!(
+            Self::HandlerPanicked { window, panic } => write!(
                 f,
-                "the close handler panicked; the window stays open: {panic}"
+                "the close handler of window {window} panicked; the window stays open: {panic}"
             ),
         }
     }

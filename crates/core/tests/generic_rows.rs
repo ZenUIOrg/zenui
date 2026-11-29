@@ -631,6 +631,93 @@ fn nested_transactions_report_busy_and_do_not_poison_the_store() {
 }
 
 #[test]
+fn equal_writes_are_reported_as_update_attempts() {
+    let store = store();
+    let id = insert(&store, 1);
+    let other = insert(&store, 2);
+
+    // 一次事务里同时有相等写入与真实字段变化：两者都是更新尝试。
+    let ((), commit) = store
+        .transaction(|tx| {
+            tx.update(id, |row| row.text = String::from("note 1"))?;
+            tx.update(other, |row| row.score = 9)?;
+            Ok::<(), StoreError>(())
+        })
+        .expect("transaction");
+    assert_eq!(commit.changes().fields, vec![(other, SCORE)]);
+    assert_eq!(
+        commit.updated().to_vec(),
+        vec![id, other],
+        "equal writes are update attempts too"
+    );
+
+    // 只有相等写入的事务没有净变化，但更新的行仍然可见。
+    let ((), commit) = store
+        .transaction(|tx| {
+            tx.update(id, |row| row.text = String::from("note 1"))?;
+            Ok::<(), StoreError>(())
+        })
+        .expect("transaction");
+    assert!(
+        commit.changes().is_empty(),
+        "an equal write produces no net change"
+    );
+    assert_eq!(commit.updated().to_vec(), vec![id]);
+
+    // 同事务删除的行只留下删除，不是更新尝试。
+    let ((), commit) = store
+        .transaction(|tx| {
+            tx.update(other, |row| row.score = 9)?;
+            tx.remove(other)?;
+            Ok::<(), StoreError>(())
+        })
+        .expect("transaction");
+    assert!(
+        commit.updated().is_empty(),
+        "removed rows are not update attempts"
+    );
+    assert_eq!(commit.changes().removed, vec![other]);
+}
+
+#[test]
+fn rows_inserted_in_the_same_transaction_are_not_update_attempts() {
+    let store = store();
+    let existing = insert(&store, 1);
+
+    let ((), commit) = store
+        .transaction(|tx| -> Result<(), StoreError> {
+            let staged = tx.insert(note(2))?;
+            // 先插入后更新：行仍在草稿插入表中，净变化只表达为插入。
+            tx.update(staged, |row| row.text = String::from("staged text"))?;
+            tx.update(staged, |row| row.score = 9)?;
+            // 事务开始前已存在的行照常报告为更新尝试。
+            tx.update(existing, |row| row.pinned = true)?;
+            Ok(())
+        })
+        .expect("transaction");
+
+    assert_eq!(commit.changes().inserted.len(), 1);
+    let staged = commit.changes().inserted[0];
+    assert_eq!(commit.key_of(staged), Some(2));
+    assert_eq!(
+        commit.updated().to_vec(),
+        vec![existing],
+        "only rows that existed before the transaction are update attempts"
+    );
+    assert_eq!(
+        commit.changes().fields,
+        vec![(existing, PINNED)],
+        "a staged insert reports its data through inserted, not fields"
+    );
+    let score = store
+        .read_field(staged, SCORE)
+        .expect("the staged insert is committed")
+        .downcast::<u8>()
+        .expect("SCORE reads a u8");
+    assert_eq!(*score, 9, "the update applies to the committed row");
+}
+
+#[test]
 fn a_weak_reader_stops_reading_after_the_last_store_handle_is_dropped() {
     let store = store();
     let id = insert(&store, 1);

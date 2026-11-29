@@ -762,25 +762,17 @@ impl crate::runtime::State {
             let Some(key) = commit.key_of(*row) else {
                 continue;
             };
-            // 先标脏消费者，再丢弃已删除行的写入历史：绑定本帧仍会求值
-            // 并读到 FieldMissing，历史表不会随删除行数增长。
-            self.bump(DepKey::Field(FieldKey::new(
-                runtime,
-                store,
-                Some(*row),
-                TITLE_FIELD,
-                Some(key),
-            )));
-            self.bump(DepKey::Field(FieldKey::new(
-                runtime,
-                store,
-                Some(*row),
-                COMPLETED_FIELD,
-                Some(key),
-            )));
+            // 先标脏消费者并推进写入尝试代数：文本与文本输入绑定本帧仍会
+            // 求值并读到 FieldMissing。历史留到值阶段之后丢弃，否则代数
+            // 回落到 0，绑定会把删除误判为“没有变化”。
+            for field in [TITLE_FIELD, COMPLETED_FIELD] {
+                let field_key = FieldKey::new(runtime, store, Some(*row), field, Some(key));
+                self.bump(DepKey::Field(field_key));
+                self.note_field_key_write(field_key);
+            }
             purged.push(*row);
         }
-        self.purge_row_history(&purged);
+        self.queue_row_purge(&purged);
         for (row, field) in &changes.fields {
             if let Some(key) = self.todo_store.key_of(*row) {
                 self.bump(DepKey::Field(FieldKey::new(

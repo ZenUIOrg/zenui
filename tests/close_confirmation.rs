@@ -3,6 +3,7 @@
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
+use zenui::RuntimeDiagnostic;
 use zenui::prelude::*;
 
 type ReplyResult = Result<(), WindowError>;
@@ -301,6 +302,99 @@ fn allow_closes_the_parent_and_confirmation_as_a_group() {
         "only the app-owned draft signal survives the group release"
     );
     assert_eq!(harness.close_runs.get(), 1);
+}
+
+/// Allow 组释放时父窗口与确认窗口的 cleanup 抛出同一条消息。
+#[component]
+fn GroupCleanupBoom() -> MountResult<MountPlan> {
+    on_cleanup(|| panic!("confirmation group cleanup boom"));
+    view! { <text>"group payload"</text> }
+}
+
+/// 确认窗口：Allow 按钮，并与父窗口共用同一条 cleanup panic 消息。
+#[component]
+fn ConfirmationGroupCleanup(request: CloseRequest) -> MountResult<MountPlan> {
+    on_cleanup(|| panic!("confirmation group cleanup boom"));
+    view! {
+        <button
+            aria:label="Allow"
+            on:click={move || request.allow().expect("allow the close")}
+        >"Allow"</button>
+    }
+}
+
+#[test]
+fn allow_keeps_identical_cleanup_panics_for_both_group_windows() {
+    let mut app = Runtime::new();
+    app.declare_windows(|catalog| {
+        catalog.window(
+            WindowSpec::new("main")
+                .primary()
+                .close_policy(ClosePolicy::Confirm),
+            |window| {
+                window
+                    .on_close(move |_| {
+                        window
+                            .request_show("confirm")
+                            .expect("show the confirmation window");
+                        CloseOutcome::Pending
+                    })
+                    .expect("register the close handler");
+                view! { <GroupCleanupBoom /> }
+            },
+        )?;
+        catalog.window(
+            WindowSpec::new("confirm").confirmation_for("main"),
+            |window| {
+                let request = window
+                    .close_request()
+                    .expect("read the pending close request")
+                    .expect("the confirmation opens during a pending close");
+                view! { <ConfirmationGroupCleanup request={request} /> }
+            },
+        )?;
+        Ok(())
+    })
+    .expect("declare the confirmation catalog");
+    let main = app.show("main").expect("show main");
+    assert!(app.take_diagnostics().is_empty(), "mounting is clean");
+
+    app.request_close(main).expect("request the close");
+    assert!(
+        app.window_alive(main),
+        "the parent stays open while pending"
+    );
+    app.click_label("Allow").expect("click Allow");
+    app.apply_window_requests().expect("settle the reply");
+    assert!(app.windows().is_empty(), "the group is released");
+
+    // 父子窗口的 cleanup 消息相同；归到各自窗口的诊断都要保留。
+    let diagnostics = app.take_diagnostics_with_windows();
+    assert_eq!(
+        diagnostics.len(),
+        2,
+        "one cleanup panic per group window: {diagnostics:?}"
+    );
+    assert!(
+        matches!(
+            &diagnostics[0],
+            (Some("confirm"), RuntimeDiagnostic::CleanupPanicked(panic))
+                if panic.message() == "confirmation group cleanup boom"
+        ),
+        "the confirmation keeps its own key: {diagnostics:?}"
+    );
+    assert!(
+        matches!(
+            &diagnostics[1],
+            (Some("main"), RuntimeDiagnostic::CleanupPanicked(panic))
+                if panic.message() == "confirmation group cleanup boom"
+        ),
+        "the parent keeps its own key: {diagnostics:?}"
+    );
+    assert!(
+        app.take_diagnostics_with_windows().is_empty(),
+        "a second drain returns no cloned entries"
+    );
 }
 
 #[test]
@@ -632,9 +726,10 @@ fn a_panicking_handler_leaves_the_parent_open() {
         .app
         .request_close(harness.main)
         .expect_err("the close handler panic is a typed close failure");
-    let WindowError::Close(CloseError::HandlerPanicked(panic)) = &error else {
+    let WindowError::Close(CloseError::HandlerPanicked { window, panic }) = &error else {
         panic!("unexpected error: {error:?}");
     };
+    assert_eq!(*window, "main");
     assert_eq!(panic.message(), "the close handler failed");
     assert_eq!(harness.close_runs.get(), 1);
     assert!(harness.app.window_alive(harness.main));

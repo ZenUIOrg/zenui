@@ -1075,6 +1075,100 @@ fn LazyCreationBands(
     }
 }
 
+/// 单个窗口化行带；`armed` 后行 20 的 factory 首次读取一个隐式创建
+/// Signal 的 memo（Memo 阶段且有 owner，拒绝为 `ForbiddenPhase`），行 21
+/// 的 factory 直接返回 `Err`。批次在新窗口里失败，没有已提交行带需要
+/// 回滚或修复。
+#[component]
+fn SingleCreationBand(
+    store: RowStore<Note>,
+    set: RowSet,
+    armed: Rc<Cell<bool>>,
+) -> MountResult<MountPlan> {
+    view! {
+        <view>
+            <button aria:label="noop" on:click={move || {}}>"Noop"</button>
+            <For each={set} store={store} key={|note: &Note| note.key} row-height={px(20.0)}>
+                {move |row: RowView<Note>| {
+                    let key = row.key();
+                    if armed.get() && key == 21 {
+                        return Err(MountError::Component("row boom"));
+                    }
+                    let probe = memo({
+                        let armed = Rc::clone(&armed);
+                        move || {
+                            if armed.get() && key == 20 {
+                                // factory 的首次读取让 memo 在 Memo 阶段计算：
+                                // 有 owner、阶段禁止，记录创建拒绝。
+                                let _rejected = signal(1_u32);
+                            }
+                            format!("n {key}")
+                        }
+                    });
+                    let label = probe.get();
+                    view! {
+                        <view style:height={once(px(20.0))}>
+                            <text>{once(label)}</text>
+                        </view>
+                    }
+                }}
+            </For>
+        </view>
+    }
+}
+
+/// 两个窗口化行带；第一个行带在 `armed` 后对每个挂载行 eager 读取一个
+/// 隐式创建 Signal 的 memo（factory 首次读取，Memo 阶段且有 owner，拒绝
+/// 为 `ForbiddenPhase`），第二个行带按行键拒绝新挂载。失败批次的新窗口
+/// 挂载与修复重挂旧窗口各记录一条创建拒绝。
+#[component]
+fn BatchAndRepairCreationBands(
+    store: RowStore<Note>,
+    set: RowSet,
+    armed: Rc<Cell<bool>>,
+    second_fails: Rc<RefCell<Vec<u32>>>,
+) -> MountResult<MountPlan> {
+    let other = set.clone();
+    let second_fails = Rc::clone(&second_fails);
+    view! {
+        <view class="gap-0">
+            <button aria:label="noop" on:click={move || {}}>"Noop"</button>
+            <For each={set} store={store} key={|note: &Note| note.key} row-height={px(20.0)}>
+                {move |row: RowView<Note>| {
+                    let key = row.key();
+                    let probe = memo({
+                        let armed = Rc::clone(&armed);
+                        move || {
+                            if armed.get() {
+                                let _rejected = signal(1_u32);
+                            }
+                            format!("n {key}")
+                        }
+                    });
+                    let label = probe.get();
+                    view! {
+                        <view style:height={once(px(20.0))}>
+                            <text>{once(label)}</text>
+                        </view>
+                    }
+                }}
+            </For>
+            <For each={other} store={store} key={|note: &Note| note.key} row-height={px(20.0)}>
+                {move |row: RowView<Note>| {
+                    if second_fails.borrow().contains(&row.key()) {
+                        return Err(MountError::Component("second boom"));
+                    }
+                    view! {
+                        <view style:height={once(px(20.0))}>
+                            <text>{once(format!("b {}", row.key()))}</text>
+                        </view>
+                    }
+                }}
+            </For>
+        </view>
+    }
+}
+
 /// 两个行带都先收敛到 0..10，然后第一个行带滚到 20..30、第二个行带在同
 /// 一批里挂载新行失败。返回 `(runtime, window, bands)` 与失败前的状态。
 fn prime_two_band_failure(
@@ -1337,6 +1431,178 @@ fn a_write_primary_repair_keeps_the_creation_rejection_for_the_next_turn() {
     assert!(
         report.errors().is_empty(),
         "the detached record is not repeated: {:?}",
+        report.errors()
+    );
+}
+
+/// 失败批次没有已提交行带需要回滚或修复：创建拒绝来自失败批次自己的新
+/// 窗口挂载，必须由失败批次的收尾 sweep 转成 detached 记录；下一次普通
+/// turn 报告它，重复 turn 不再报告。
+#[test]
+fn a_failed_batch_without_a_repair_keeps_its_eager_creation_rejection() {
+    let store = note_store();
+    let ids: Vec<RowId> = (0..40)
+        .map(|index| insert(&store, note(index, &format!("n{index}"))))
+        .collect();
+    let set = store.rowset(ids.iter().copied());
+    let armed = Rc::new(Cell::new(false));
+
+    let mut app = Runtime::new();
+    app.declare_windows({
+        let store = store.clone();
+        let set = set.clone();
+        let armed = Rc::clone(&armed);
+        move |catalog| {
+            catalog.window(WindowSpec::new("main").primary(), move |_| {
+                // 每次窗口重建都拿新的克隆；factory 是 `Fn`。
+                let store = store.clone();
+                let set = set.clone();
+                let armed = Rc::clone(&armed);
+                view! {
+                    <SingleCreationBand store={store} set={set} armed={armed} />
+                }
+            })
+        }
+    })
+    .expect("declare the window");
+    let window = app.show("main").expect("show the window");
+    let snapshot = app.presentation_of(window).expect("snapshot");
+    assert_eq!(snapshot.row_bands().len(), 1, "one windowed band");
+    let band = snapshot.row_bands()[0].key();
+    let report = app
+        .set_row_windows(window, &[(band, RowWindow::new(0, 10))])
+        .expect("prime the band to rows 0..10");
+    assert!(
+        report.is_ok(),
+        "the priming batch is clean: {:?}",
+        report.errors()
+    );
+
+    armed.set(true);
+    let failure = app
+        .set_row_windows(window, &[(band, RowWindow::new(20, 10))])
+        .expect_err("row 21 rejects the new window");
+    assert!(
+        matches!(
+            &failure,
+            WindowError::Mount(MountError::FactoryFailed(error))
+                if **error == MountError::Component("row boom")
+        ),
+        "the failing row is the batch's primary error: {failure:?}"
+    );
+
+    // 没有已提交行带需要修复：唯一创建记录来自失败批次的新窗口挂载。
+    let report = app
+        .click_label("noop")
+        .expect("the next turn surfaces the detached creation");
+    assert_eq!(
+        report.errors(),
+        [TurnError::Creation(CreationError::ForbiddenPhase {
+            phase: Phase::Memo
+        })],
+        "the failed batch's eager creation belongs to the next report"
+    );
+    let report = app.click_label("noop").expect("the runtime stays usable");
+    assert!(
+        report.errors().is_empty(),
+        "the detached record is not repeated: {:?}",
+        report.errors()
+    );
+}
+
+/// 同一失败批次产生两条创建拒绝：新窗口挂载的一条由批次收尾 sweep 转成
+/// detached 记录，修复重挂旧窗口的一条由恢复步骤转成 detached 记录；两条
+/// 都按记录顺序进入下一次普通 turn 的报告。
+#[test]
+fn a_failed_batch_keeps_the_new_window_and_repair_creation_rejections() {
+    let store = note_store();
+    let ids: Vec<RowId> = (0..40)
+        .map(|index| insert(&store, note(index, &format!("n{index}"))))
+        .collect();
+    let set = store.rowset(ids.iter().copied());
+    let armed = Rc::new(Cell::new(false));
+    let second_fails = Rc::new(RefCell::new(Vec::new()));
+
+    let mut app = Runtime::new();
+    app.declare_windows({
+        let store = store.clone();
+        let set = set.clone();
+        let armed = Rc::clone(&armed);
+        let second_fails = Rc::clone(&second_fails);
+        move |catalog| {
+            catalog.window(WindowSpec::new("main").primary(), move |_| {
+                let store = store.clone();
+                let set = set.clone();
+                let armed = Rc::clone(&armed);
+                let second_fails = Rc::clone(&second_fails);
+                view! {
+                    <BatchAndRepairCreationBands
+                        store={store}
+                        set={set}
+                        armed={armed}
+                        second_fails={second_fails}
+                    />
+                }
+            })
+        }
+    })
+    .expect("declare the window");
+    let window = app.show("main").expect("show the window");
+    let snapshot = app.presentation_of(window).expect("snapshot");
+    assert_eq!(snapshot.row_bands().len(), 2, "two windowed bands");
+    let bands = [snapshot.row_bands()[0].key(), snapshot.row_bands()[1].key()];
+    let report = app
+        .set_row_windows(
+            window,
+            &[
+                (bands[0], RowWindow::new(0, 10)),
+                (bands[1], RowWindow::new(0, 10)),
+            ],
+        )
+        .expect("prime both bands to rows 0..10");
+    assert!(
+        report.is_ok(),
+        "the priming batch is clean: {:?}",
+        report.errors()
+    );
+
+    armed.set(true);
+    second_fails.borrow_mut().push(20);
+    let failure = app
+        .set_row_windows(
+            window,
+            &[
+                (bands[0], RowWindow::new(20, 10)),
+                (bands[1], RowWindow::new(20, 10)),
+            ],
+        )
+        .expect_err("the second band cannot mount its window");
+    assert!(
+        matches!(
+            &failure,
+            WindowError::Mount(MountError::FactoryFailed(error))
+                if **error == MountError::Component("second boom")
+        ),
+        "the second band's factory is the batch's primary error: {failure:?}"
+    );
+
+    // 第一条来自失败批次里第一个行带的新窗口挂载；第二条来自把该行带搬回
+    // 旧窗口的修复刷新。两条都是应用契约违反，都不能随批次收尾丢弃。
+    let report = app
+        .click_label("noop")
+        .expect("the next turn surfaces both detached creations");
+    assert_eq!(
+        report.errors(),
+        [
+            TurnError::Creation(CreationError::ForbiddenPhase { phase: Phase::Memo }),
+            TurnError::Creation(CreationError::ForbiddenPhase { phase: Phase::Memo }),
+        ],
+        "both the batch's new-window creation and the repair's creation survive"
+    );
+    let report = app.click_label("noop").expect("the runtime stays usable");
+    assert!(
+        report.errors().is_empty(),
+        "the detached records are not repeated: {:?}",
         report.errors()
     );
 }

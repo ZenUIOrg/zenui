@@ -473,3 +473,60 @@ fn hidden_and_suspended_targets_are_valid_for_app_commands() {
         .expect("a suspended target is still valid");
     assert_eq!(runs.get(), 2);
 }
+
+/// 没有已提交界面的 runtime 里，应用命令删除 Todo 行时延迟清理不会
+/// 永远滞留：删除行的 `write_epochs` / `field_writes` / 待清理集合必须
+/// 在 turn 收尾立即释放。回归自 51bf8d1 的延迟清理只在刷新路径里执行。
+///
+/// 剩下的条目是三个过滤投影的 `Rows` 代数（`All`/`Active`/`Completed`），
+/// 数量有界且不按行增长；删除行后不得留下任何字段级条目。
+#[test]
+fn a_windowless_todo_delete_releases_the_deferred_write_history() {
+    let mut app = Runtime::new();
+    let store = app.setup(Store::new).expect("application setup");
+    app.on_app_command("todos.seed", move |_| {
+        Transaction::new()
+            .write(store.insert("row"))
+            .finish()
+            .expect("seed the row");
+    })
+    .expect("register the seed command");
+    app.on_app_command("todos.clear", move |_| {
+        let ids = store.keys(Filter::All);
+        let mut transaction = Transaction::new();
+        for id in ids {
+            transaction = transaction.write(store.remove(id));
+        }
+        transaction.finish().expect("delete the rows");
+    })
+    .expect("register the clear command");
+
+    app.dispatch_app_command("todos.seed", CommandSource::Tray, None)
+        .expect("seed without a window");
+    app.dispatch_app_command("todos.clear", CommandSource::Tray, None)
+        .expect("delete without a window");
+
+    let report = app.storage_report();
+    assert_eq!(
+        report.field_write_entries, 0,
+        "a deletion with no mounted interface must not retain field attempts"
+    );
+    assert_eq!(
+        report.pending_row_purges, 0,
+        "a deletion with no mounted interface must settle the deferred purge immediately"
+    );
+    assert_eq!(
+        report.write_epoch_entries, 3,
+        "only the three bounded filter-projection epochs remain; no per-field row epoch leaks"
+    );
+
+    // 第二个 seed/delete 周期不得让任一计数增长：行历史按删除结算。
+    app.dispatch_app_command("todos.seed", CommandSource::Tray, None)
+        .expect("seed again without a window");
+    app.dispatch_app_command("todos.clear", CommandSource::Tray, None)
+        .expect("delete again without a window");
+    let report = app.storage_report();
+    assert_eq!(report.field_write_entries, 0);
+    assert_eq!(report.pending_row_purges, 0);
+    assert_eq!(report.write_epoch_entries, 3);
+}

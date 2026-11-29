@@ -326,7 +326,8 @@ fn storage_stays_bounded_across_window_and_row_churn() {
     );
     assert!(
         after.field_write_entries <= high.field_write_entries + 8
-            && after.write_epoch_entries <= high.write_epoch_entries + 8,
+            && after.write_epoch_entries <= high.write_epoch_entries + 8
+            && after.pending_row_purges <= high.pending_row_purges + 8,
         "deleted rows release their interaction history: high={high:?} after={after:?}"
     );
     assert!(

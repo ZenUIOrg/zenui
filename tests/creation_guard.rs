@@ -2452,8 +2452,96 @@ fn a_rejected_close_drops_its_flush_error_without_poisoning_the_next_turn() {
     );
 }
 
+/// 拒绝关闭的收尾 flush 入口错误是 Context、同轮另有 Creation 时，作为
+/// 入口的 Context 被关闭入口丢弃，但 Creation 已由 `take_flush_faults`
+/// 按 detached 记录暂存，下一次普通 turn 必须报告它。
+///
+/// 处理器写 trigger 并隐式创建（拒绝关闭）；收尾 flush 的 memo 结算先做
+/// 非法 `Signal::set`（Context，入口错误）再隐式创建（Creation，次要错误）。
+#[test]
+fn a_context_primary_rejected_close_flush_keeps_its_creation_for_the_next_turn() {
+    let mut app = Runtime::new();
+    app.declare_windows(|catalog| {
+        catalog.window(
+            WindowSpec::new("main")
+                .primary()
+                .close_policy(ClosePolicy::Confirm),
+            |window| {
+                let sink = signal(0_i32);
+                let trigger = signal(0_i32);
+                let rendered = memo(move || {
+                    let value = trigger.get();
+                    if value > 0 {
+                        // 收尾 flush 的 memo 结算：写入在 Memo 阶段被拒绝
+                        // （Context 入口错误），隐式创建没有 owner
+                        // （Creation 次要错误）。
+                        sink.set(1);
+                        let _rejected = signal(1_u32);
+                    }
+                    value.to_string()
+                });
+                window
+                    .on_close(move |_event| {
+                        trigger.set(1);
+                        // 处理器自己的隐式创建拒绝关闭。
+                        let _rejected = signal(1_u32);
+                        CloseOutcome::Pending
+                    })
+                    .expect("register the close handler");
+                view! {
+                    <view>
+                        <button aria:label="noop" on:click={move || {}}>"Noop"</button>
+                        <text>{rendered}</text>
+                    </view>
+                }
+            },
+        )?;
+        catalog.window(
+            WindowSpec::new("confirm").confirmation_for("main"),
+            |_| view! { <view /> },
+        )?;
+        Ok(())
+    })
+    .expect("declare the windows");
+    let main = app.show("main").expect("show the primary window");
+
+    let error = app
+        .request_close(main)
+        .expect_err("the handler's creation rejection rejects the close");
+    assert_eq!(
+        error,
+        WindowError::Creation(CreationError::NoOwner {
+            phase: Phase::Event
+        }),
+        "the close channel reports the handler's rejection"
+    );
+    assert!(
+        app.window_alive(main),
+        "the aborted epoch keeps the window open"
+    );
+
+    // 入口是 Context：它随被放弃的关闭 turn 丢弃；Creation 已取走并暂存，
+    // 下一次普通 turn 只报告这一条。
+    let report = app
+        .click_label("noop")
+        .expect("the next turn reports the detached creation");
+    assert_eq!(
+        report.errors(),
+        [TurnError::Creation(CreationError::NoOwner {
+            phase: Phase::Memo
+        })],
+        "the Context entry error is dropped but the deferred Creation is reported"
+    );
+    let report = app.click_label("noop").expect("the runtime stays usable");
+    assert!(
+        report.errors().is_empty(),
+        "the detached record is not repeated: {:?}",
+        report.errors()
+    );
+}
+
 /// 关闭处理器 panic 前记录的创建拒绝：panic 已撤销 epoch，拒绝仍要留给
-/// 下一次带报告的 turn（关闭入口只返回 panic）。
+/// 下一次普通 turn（关闭入口只返回 panic）。
 #[test]
 fn a_panicking_close_handler_keeps_its_creation_rejection_for_the_next_turn() {
     let mut app = Runtime::new();
@@ -2489,7 +2577,10 @@ fn a_panicking_close_handler_keeps_its_creation_rejection_for_the_next_turn() {
         .request_close(main)
         .expect_err("the close handler panics");
     assert!(
-        matches!(error, WindowError::Close(CloseError::HandlerPanicked(_))),
+        matches!(
+            error,
+            WindowError::Close(CloseError::HandlerPanicked { .. })
+        ),
         "the panic remains the close channel's error: {error:?}"
     );
     assert!(
