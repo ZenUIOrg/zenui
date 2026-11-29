@@ -1,8 +1,9 @@
 #![allow(unused_braces)]
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
+use zenui::model::{FieldDef, FieldId, FilterId, FilterSpec, SchemaBuilder};
 use zenui::prelude::*;
 
 fn report(result: Result<(), TaskError>, error: Signal<String>) {
@@ -1457,6 +1458,157 @@ fn a_delivery_batch_reports_a_batch_end_blur_handler_error() {
     assert!(
         report.is_ok(),
         "the aggregated error does not leak into the next batch: {:?}",
+        report.errors()
+    );
+}
+
+#[derive(Clone, Debug, PartialEq)]
+struct NonTurnProbeRow {
+    key: u32,
+    pinned: bool,
+}
+
+impl Row for NonTurnProbeRow {
+    type Key = u32;
+
+    fn key(&self) -> u32 {
+        self.key
+    }
+}
+
+const NON_TURN_PINNED: FieldId = FieldId::new(0);
+const NON_TURN_ALL: FilterId = FilterId::new(0);
+
+struct AllNonTurnProbeRows;
+
+impl FilterSpec<NonTurnProbeRow> for AllNonTurnProbeRows {
+    fn id(&self) -> FilterId {
+        NON_TURN_ALL
+    }
+
+    fn watched_fields(&self) -> &'static [FieldId] {
+        &[]
+    }
+
+    fn matches(&self, _row: &NonTurnProbeRow) -> bool {
+        true
+    }
+}
+
+fn non_turn_probe_store() -> RowStore<NonTurnProbeRow> {
+    let schema = SchemaBuilder::new()
+        .field(FieldDef::comparing(
+            NON_TURN_PINNED,
+            |row: &NonTurnProbeRow| &row.pinned,
+        ))
+        .filter(AllNonTurnProbeRows)
+        .build()
+        .expect("non-turn probe schema");
+    RowStore::new(schema)
+}
+
+#[component]
+fn NonTurnBlurProbe(
+    store: RowStore<NonTurnProbeRow>,
+    blurs: Rc<Cell<u32>>,
+) -> MountResult<MountPlan> {
+    let rows = store.rows(AllNonTurnProbeRows)?;
+    view! {
+        <view>
+            <button aria:label="other" on:click={|| {}}>"Other"</button>
+            <For each={rows} key={|row: &NonTurnProbeRow| row.key}>
+                {move |row: RowView<NonTurnProbeRow>| {
+                    let pinned = row.field::<bool>(NON_TURN_PINNED);
+                    let row_blurs = blurs.clone();
+                    view! {
+                        <button
+                            aria:label="victim"
+                            disabled={pinned}
+                            on:blur={move |_event: &mut BlurEvent| -> Result<(), HandlerError> {
+                                row_blurs.set(row_blurs.get() + 1);
+                                Err(HandlerError::new("non-turn blur refused"))
+                            }}
+                        >"Victim"</button>
+                    }
+                }}
+            </For>
+        </view>
+    }
+}
+
+#[test]
+fn a_non_turn_refresh_blur_error_is_not_claimed_by_a_later_delivery_batch() {
+    let store = non_turn_probe_store();
+    let row = store
+        .insert(NonTurnProbeRow {
+            key: 1,
+            pinned: false,
+        })
+        .expect("insert the probe row")
+        .0;
+
+    let blurs = Rc::new(Cell::new(0_u32));
+    let mut app = Runtime::new();
+    app.mount({
+        let store = store.clone();
+        let blurs = Rc::clone(&blurs);
+        move || view! { <NonTurnBlurProbe store={store} blurs={blurs} /> }
+    })
+    .expect("mount the non-turn blur probe");
+    app.focus("victim").expect("focus the victim");
+
+    // 非 turn 刷新结算焦点：被禁用的焦点目标运行 on:blur，handler 返回 Err。
+    store
+        .update(row, |row| row.pinned = true)
+        .expect("disable the focused row outside a turn");
+    let report = app
+        .refresh()
+        .expect("the refresh settles the disabled target");
+    assert!(
+        report.is_ok(),
+        "the refresh itself reports no failed tree: {:?}",
+        report.errors()
+    );
+    assert_eq!(
+        blurs.get(),
+        1,
+        "the disabled target blurs exactly once during the refresh"
+    );
+    assert_ne!(
+        app.focused().and_then(|focus| focus.label),
+        Some(String::from("victim")),
+        "the disabled target no longer holds focus"
+    );
+
+    // 该错误不属于 Delivery 批次：空批次不能把它当成批次末错误。
+    let report = app.drive_tasks().expect("an empty delivery batch");
+    assert!(
+        report.is_ok(),
+        "the non-turn blur error is not a batch-end error: {:?}",
+        report.errors()
+    );
+
+    // 错误没有静默丢弃：下一个带收尾报告的普通 turn 收走它。
+    let report = app.click_label("other").expect("the next normal turn");
+    assert_eq!(
+        report.errors(),
+        [TurnError::HandlerFailed(HandlerError::new(
+            "non-turn blur refused"
+        ))],
+        "the refresh handler error is reported by the next normal turn"
+    );
+
+    // 报错后不再遗留：后续批次与 turn 都干净。
+    let report = app.drive_tasks().expect("the next delivery batch");
+    assert!(
+        report.is_ok(),
+        "the error does not leak into later batches: {:?}",
+        report.errors()
+    );
+    let report = app.click_label("other").expect("a later normal turn");
+    assert!(
+        report.is_ok(),
+        "the error is not reported twice: {:?}",
         report.errors()
     );
 }

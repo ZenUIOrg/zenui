@@ -445,6 +445,9 @@ struct TurnState {
     /// 本 turn 是否仍在结算；只有活动 turn 才把 flush 期间的
     /// [`ReadFault`]/cleanup panic 归入它的报告。
     active: bool,
+    /// 本 turn 的单调身份；0 表示从未开始 turn。暂存的处理器错误与排队
+    /// Intent 在记录时带上它，收尾只消费属于自己的记录。
+    epoch: u64,
     handlers: u32,
     window_requests: u32,
     structure_rounds: u32,
@@ -457,7 +460,8 @@ struct TurnState {
     /// 多树 flush 中第一棵树之外的失败；第一棵仍经返回值传播。
     extra_flush_errors: Vec<MountError>,
     /// 处理器内再次派发的 Intent；外层 turn flush 后按 FIFO 执行。
-    queued_intents: std::collections::VecDeque<Intent>,
+    /// 每项记录入队 turn；提前返回的直接原语只清自己的项。
+    queued_intents: std::collections::VecDeque<QueuedIntent>,
     /// 正在 drain 队列；嵌套 turn 不再递归 drain，保证 FIFO。
     draining_intents: bool,
 }
@@ -468,25 +472,41 @@ struct TurnState {
 /// 按通道转换：[`TurnReport`] 用 [`TurnError`]，Delivery 批次用
 /// [`MountError`]（批次报告的错误类型）。保留 typed 结果而不是就地压成
 /// 字符串，两个通道都无需再解析文本。
-enum PendingHandlerError {
+///
+/// `epoch` 记录产生错误的活动 turn；0 表示不在任何 turn 内（例如公开
+/// [`Runtime::refresh`] 结算焦点）。Delivery 批次只收走本批次的错误，
+/// 非 turn 刷新产生的错误留给下一次带报告的普通 turn，不能冒充批次错误。
+struct PendingHandlerError {
+    epoch: u64,
+    result: PendingHandlerResult,
+}
+
+enum PendingHandlerResult {
     Failed(HandlerError),
     Panicked(PanicInfo),
 }
 
 impl PendingHandlerError {
     fn into_turn_error(self) -> TurnError {
-        match self {
-            Self::Failed(error) => TurnError::HandlerFailed(error),
-            Self::Panicked(panic) => TurnError::HandlerPanicked(panic),
+        match self.result {
+            PendingHandlerResult::Failed(error) => TurnError::HandlerFailed(error),
+            PendingHandlerResult::Panicked(panic) => TurnError::HandlerPanicked(panic),
         }
     }
 
     fn into_mount_error(self) -> MountError {
-        match self {
-            Self::Failed(error) => MountError::HandlerFailed(error),
-            Self::Panicked(panic) => MountError::HandlerPanicked(panic),
+        match self.result {
+            PendingHandlerResult::Failed(error) => MountError::HandlerFailed(error),
+            PendingHandlerResult::Panicked(panic) => MountError::HandlerPanicked(panic),
         }
     }
+}
+
+/// 处理器内再次派发的 Intent 及其入队 turn 的归属。
+struct QueuedIntent {
+    /// 入队时活动 turn 的 epoch；0 表示入队时不在 turn 内（阶段注入等）。
+    epoch: u64,
+    intent: Intent,
 }
 
 /// turn 内出现的用户错误；写入已保留，错误不静默丢弃。
@@ -1459,6 +1479,8 @@ pub(crate) struct State {
     pub(crate) fault: Option<ContextFault>,
     /// 当前 turn 的预算计数与暂存错误；Idle → turn 时清零。
     turn: TurnState,
+    /// 下一个 turn 的单调身份；0 保留给“不在任何 turn 内”的记录。
+    next_turn_epoch: u64,
     pub(crate) appearance: Appearance,
     pub(crate) signals: Vec<SignalCell>,
     pub(crate) memos: Vec<MemoCell>,
@@ -2077,6 +2099,7 @@ impl State {
             phase: Phase::Idle,
             fault: None,
             turn: TurnState::default(),
+            next_turn_epoch: 1,
             appearance: Appearance::Light,
             signals: Vec::new(),
             memos: Vec::new(),
@@ -3107,18 +3130,28 @@ impl State {
     /// 结束一个没有收尾报告的直接原语 turn（提前返回、`set_row_windows`
     /// 失败批次）。
     ///
-    /// 这些路径没有 [`TurnReport`] 可写；暂存的 handler 错误与排队 Intent
-    /// 属于这个被放弃的 turn，不能让它们在同一次公开刷新里复活，也不能
-    /// 留给下一次无关 turn 执行。cleanup panic 仍保留在开发诊断里。
+    /// 这些路径没有 [`TurnReport`] 可写；本 turn 暂存的 handler 错误与排队
+    /// Intent 属于这个被放弃的 turn，不能让它们在同一次公开刷新里复活，也
+    /// 不能留给下一次无关 turn 执行。更早 turn 的记录不受影响：Delivery
+    /// 批次排队、等待下一次能 drain 的 turn 的 Intent，以及非 turn 刷新
+    /// 暂存、等待下一次普通 turn 的 handler 错误都必须保留。
+    /// cleanup panic 仍保留在开发诊断里。
     /// Delivery 批次不能用这个入口：它有自己的 `DeliveryReport` 通道，
     /// 由 [`State::finish_delivery_turn`] 收走可报告的错误。
     pub(crate) fn end_turn_scope(&mut self) {
+        let abandoned = self.turn.active.then_some(self.turn.epoch);
         self.turn.active = false;
-        self.turn.pending_errors.clear();
+        if let Some(epoch) = abandoned {
+            self.turn
+                .pending_errors
+                .retain(|error| error.epoch != epoch);
+            self.turn
+                .queued_intents
+                .retain(|queued| queued.epoch != epoch);
+        }
         self.turn.field_faults.clear();
         self.turn.cleanup_panics.clear();
         self.turn.extra_flush_errors.clear();
-        self.turn.queued_intents.clear();
         self.turn.budget_exceeded = false;
         // 没有被任一 staging 检查或批次报告消费的标记不能留给下一个 turn。
         self.structure_write = None;
@@ -3129,15 +3162,23 @@ impl State {
     ///
     /// 批次末 flush 会运行焦点/blur 处理器；它们的 `Err`/panic 与预算超限
     /// 没有独立 [`TurnReport`] 可写，但批次报告是它们的错误通道，不能像
-    /// 直接原语的提前返回那样静默清空。`FieldFault`/`CleanupPanicked` 的
-    /// 批次聚合与批次内排队 Intent 的同批次 drain 仍属于 #404：前者继续
-    /// 走各自的 flush/诊断通道，后者留在队列里交给下一次能 drain 的 turn，
-    /// 不在这里丢弃。
+    /// 直接原语的提前返回那样静默清空。只收走本批次 epoch 的记录：非 turn
+    /// 刷新暂存的 handler 错误等待下一次普通 turn，不能冒充批次错误。
+    /// `FieldFault`/`CleanupPanicked` 的批次聚合与批次内排队 Intent 的
+    /// 同批次 drain 仍属于 #404：前者继续走各自的 flush/诊断通道，后者留在
+    /// 队列里交给下一次能 drain 的 turn，不在这里丢弃。
     pub(crate) fn finish_delivery_turn(&mut self) -> Vec<MountError> {
+        let epoch = self.turn.epoch;
         let mut errors = Vec::new();
+        let mut retained = Vec::new();
         for error in self.turn.pending_errors.drain(..) {
-            errors.push(error.into_mount_error());
+            if error.epoch == epoch {
+                errors.push(error.into_mount_error());
+            } else {
+                retained.push(error);
+            }
         }
+        self.turn.pending_errors = retained;
         if std::mem::take(&mut self.turn.budget_exceeded) {
             errors.push(MountError::BudgetExceeded);
         }
@@ -3625,8 +3666,13 @@ impl State {
     }
 
     /// 从 Idle 状态开始一个新 turn 的预算计数；暂存错误保留给收尾报告。
+    ///
+    /// 每个 turn 取新的单调 epoch；处理器错误与排队 Intent 据此只归属于
+    /// 记录它们的 turn，收尾不会误领更早的记录。
     pub(crate) fn begin_turn(&mut self) {
         self.turn.active = true;
+        self.turn.epoch = self.next_turn_epoch;
+        self.next_turn_epoch = self.next_turn_epoch.saturating_add(1);
         self.turn.handlers = 0;
         self.turn.window_requests = 0;
         self.turn.structure_rounds = 0;
@@ -3643,6 +3689,11 @@ impl State {
         self.structure_write_scopes.clear();
         // 上一次 turn 的 drain 若因内部 panic 中断，下一 turn 仍必须能继续。
         self.turn.draining_intents = false;
+    }
+
+    /// 记录处理器错误或排队 Intent 时使用的 turn 归属；不在 turn 内为 0。
+    fn current_turn_epoch(&self) -> u64 {
+        if self.turn.active { self.turn.epoch } else { 0 }
     }
 
     pub(crate) fn queue_window_request(
@@ -10187,7 +10238,11 @@ impl Runtime {
                 if state.turn.queued_intents.len() >= TurnBudget::DEFAULT.handlers as usize {
                     state.turn.budget_exceeded = true;
                 } else {
-                    state.turn.queued_intents.push_back(intent);
+                    let epoch = state.current_turn_epoch();
+                    state
+                        .turn
+                        .queued_intents
+                        .push_back(QueuedIntent { epoch, intent });
                 }
                 return Ok(TurnReport::default());
             }
@@ -12110,21 +12165,24 @@ impl Runtime {
 
     /// 暂存没有报告可写的处理器结果；返回是否发生 panic。
     fn record_pending_handler(&self, outcome: Result<HandlerOutcome, PanicInfo>) -> bool {
-        with_state(|state| match outcome {
-            Ok(HandlerOutcome::Ok) => false,
-            Ok(HandlerOutcome::Err(error)) => {
-                state
-                    .turn
-                    .pending_errors
-                    .push(PendingHandlerError::Failed(error));
-                false
-            }
-            Err(panic) => {
-                state
-                    .turn
-                    .pending_errors
-                    .push(PendingHandlerError::Panicked(panic));
-                true
+        with_state(|state| {
+            let epoch = state.current_turn_epoch();
+            match outcome {
+                Ok(HandlerOutcome::Ok) => false,
+                Ok(HandlerOutcome::Err(error)) => {
+                    state.turn.pending_errors.push(PendingHandlerError {
+                        epoch,
+                        result: PendingHandlerResult::Failed(error),
+                    });
+                    false
+                }
+                Err(panic) => {
+                    state.turn.pending_errors.push(PendingHandlerError {
+                        epoch,
+                        result: PendingHandlerResult::Panicked(panic),
+                    });
+                    true
+                }
             }
         })
     }
@@ -12181,6 +12239,9 @@ impl Runtime {
 
     /// 按 FIFO 执行处理器内排队的 Intent；嵌套 turn 不再递归 drain，
     /// 保证先排队的先运行。目标在排队后失效是正常竞态，不产生错误。
+    ///
+    /// 队列可以包含更早 Delivery 批次留下的 Intent（#404 不在批次内 drain）；
+    /// 它们在这里与本次 turn 排队的项一起按 FIFO 执行，只有真正执行才出队。
     fn drain_queued_intents(&mut self, report: &mut TurnReport) {
         let already = with_state(|state| {
             let was = state.turn.draining_intents;
@@ -12190,7 +12251,7 @@ impl Runtime {
         if already {
             return;
         }
-        while let Some(intent) = with_state(|state| state.turn.queued_intents.pop_front()) {
+        while let Some(queued) = with_state(|state| state.turn.queued_intents.pop_front()) {
             // 每个排队 Intent 是外层 turn 之后独立结算的 turn：它自己的
             // 绑定 fault、cleanup panic 与多树 flush 错误必须归入它自己的
             // 报告，再由外层报告合并。`draining_intents` 保持为真，后续
@@ -12199,7 +12260,7 @@ impl Runtime {
                 state.begin_turn();
                 state.turn.draining_intents = true;
             });
-            let mut nested = match self.dispatch_intent_now(intent) {
+            let mut nested = match self.dispatch_intent_now(queued.intent) {
                 Ok(nested) => nested,
                 Err(
                     DispatchError::UnknownNode(_)
@@ -17936,6 +17997,70 @@ mod turn_budget_tests {
             ["root", "a", "b"],
             "queued intents run after the outer turn in FIFO order"
         );
+    }
+
+    #[test]
+    fn an_abandoned_direct_turn_keeps_intents_queued_by_an_earlier_delivery_batch() {
+        let runs = Rc::new(Cell::new(0_u32));
+        let click_runs = runs.clone();
+
+        let mut app = Runtime::new();
+        app.mount(move || {
+            view! {
+                <view aria:label="container">
+                    <button aria:label="root" on:click={|| {}}>"Root"</button>
+                    <button
+                        aria:label="queued"
+                        on:click={move || click_runs.set(click_runs.get() + 1)}
+                    >"Queued"</button>
+                </view>
+            }
+        })
+        .expect("mount the queued-intent probe");
+
+        let snapshot = app.presentation().expect("snapshot");
+        let queued = snapshot.find_label("queued").expect("queued button").id();
+        let container = snapshot.find_label("container").expect("container").id();
+
+        // 模拟 Delivery 批次：Delivery 阶段派发的 Intent 进入 FIFO 队列，
+        // 批次收尾保留它们交给下一次能 drain 的 turn（#404）。
+        {
+            let mut state = app.state.borrow_mut();
+            state.begin_turn();
+            state.phase = Phase::Delivery;
+        }
+        app.dispatch_intent(Intent::click(queued))
+            .expect("queue the intent in the delivery batch");
+        app.state.borrow_mut().phase = Phase::Idle;
+        let errors = app.state.borrow_mut().finish_delivery_turn();
+        assert!(
+            errors.is_empty(),
+            "the simulated delivery batch has no errors: {errors:?}"
+        );
+
+        // 提前返回的直接原语只结束自己的 turn，不能连带清掉上一批的 Intent。
+        let error = app
+            .click_node(container)
+            .expect_err("a plain container has no direct click handler");
+        assert!(
+            matches!(error, DispatchError::WrongKind { node, .. } if node == container),
+            "the container is rejected as a wrong kind: {error:?}"
+        );
+        assert_eq!(
+            runs.get(),
+            0,
+            "the abandoned turn did not run the queued intent"
+        );
+
+        // 下一次带收尾报告的 turn 仍然 drain 那个 Intent，且只执行一次。
+        app.click_label("root").expect("the finishing turn");
+        assert_eq!(
+            runs.get(),
+            1,
+            "the delivery-batch intent is not silently dropped"
+        );
+        app.click_label("root").expect("a later turn");
+        assert_eq!(runs.get(), 1, "the queued intent runs exactly once");
     }
 
     #[component]
