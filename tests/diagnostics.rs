@@ -180,6 +180,91 @@ fn a_delivery_batch_diagnostic_drains_without_a_window() {
 }
 
 #[test]
+fn identical_cleanup_panics_keep_their_window_attributions() {
+    let mut app = Runtime::new();
+    app.declare_windows(|catalog| {
+        catalog.window(WindowSpec::new("main").primary(), |_| {
+            view! { <PanickingCleanup /> }
+        })?;
+        catalog.window(WindowSpec::new("second"), |_| {
+            view! { <PanickingCleanup /> }
+        })?;
+        Ok(())
+    })
+    .expect("declare the windows");
+    let main = app.show("main").expect("show the main window");
+    let second = app.show("second").expect("show the second window");
+    assert!(app.take_diagnostics().is_empty(), "mounting is clean");
+
+    // 两个窗口的 cleanup 抛出同一条消息；值去重不能把第二个窗口的
+    // 归属吞掉。
+    app.close_window(main).expect("close the main window");
+    app.close_window(second).expect("close the second window");
+    let diagnostics = app.take_diagnostics_with_windows();
+    assert_eq!(
+        diagnostics.len(),
+        2,
+        "one cleanup panic per window: {diagnostics:?}"
+    );
+    assert!(
+        matches!(
+            &diagnostics[0],
+            (Some("main"), RuntimeDiagnostic::CleanupPanicked(panic))
+                if panic.message() == "headless close cleanup boom"
+        ),
+        "the first panic keeps its window: {diagnostics:?}"
+    );
+    assert!(
+        matches!(
+            &diagnostics[1],
+            (Some("second"), RuntimeDiagnostic::CleanupPanicked(panic))
+                if panic.message() == "headless close cleanup boom"
+        ),
+        "the identical second panic keeps its window: {diagnostics:?}"
+    );
+    assert!(
+        app.take_diagnostics().is_empty(),
+        "the explicit drains share one queue"
+    );
+}
+
+#[test]
+fn take_with_windows_and_the_refresh_report_share_the_queue_exactly_once() {
+    let mut app = Runtime::new();
+    let rows = app.setup(Store::new).expect("application setup");
+    app.declare_windows(move |catalog| {
+        catalog.window(WindowSpec::new("main").primary(), move |_| {
+            view! { <Seeder rows={rows} /> }
+        })?;
+        catalog.window(WindowSpec::new("details"), move |_| {
+            view! { <FullList rows={rows} /> }
+        })?;
+        Ok(())
+    })
+    .expect("declare the windows");
+    app.show("main").expect("show the main window");
+    app.click_label("Seed").expect("seed a thousand rows");
+    assert!(app.take_diagnostics().is_empty(), "main has no For");
+
+    app.show("details").expect("show the details window");
+    assert_eq!(
+        app.take_diagnostics_with_windows(),
+        [(
+            Some("details"),
+            RuntimeDiagnostic::NonWindowedFor { total_rows: 1_001 }
+        )],
+        "the with-windows drain returns the accumulated diagnostics"
+    );
+    assert!(
+        app.refresh()
+            .expect("refresh after the drain")
+            .diagnostics()
+            .is_empty(),
+        "the refresh report and the with-windows drain share one queue"
+    );
+}
+
+#[test]
 fn a_close_attributes_cleanup_panics_to_the_closed_window() {
     let mut app = Runtime::new();
     app.declare_windows(|catalog| {

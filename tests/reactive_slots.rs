@@ -80,6 +80,13 @@ fn a_stale_signal_handle_is_rejected_and_reported() {
         report.errors()
     );
 
+    let diagnostics = app.take_diagnostics_with_windows();
+    assert!(
+        diagnostics.iter().any(|(window, diagnostic)| {
+            window.is_none() && matches!(diagnostic, RuntimeDiagnostic::StaleSource { .. })
+        }),
+        "the stale generation is a development diagnostic without a lifecycle window: {diagnostics:?}"
+    );
     let refresh = app.refresh().expect("refresh after the stale read");
     assert!(
         refresh.is_ok(),
@@ -87,11 +94,8 @@ fn a_stale_signal_handle_is_rejected_and_reported() {
         refresh.errors()
     );
     assert!(
-        refresh
-            .diagnostics()
-            .iter()
-            .any(|diagnostic| matches!(diagnostic, RuntimeDiagnostic::StaleSource { .. })),
-        "the stale generation is a development diagnostic: {:?}",
+        refresh.diagnostics().is_empty(),
+        "the explicit drain and the refresh report share one queue: {:?}",
         refresh.diagnostics()
     );
 }

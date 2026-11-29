@@ -21361,6 +21361,9 @@ mod tests {
         host.render().expect("the first frame");
         assert!(host.take_diagnostics().is_empty(), "mounting is clean");
 
+        // in-crate 例外：宿主没有公开的“在窗口里启动任务”入口，任务只能经
+        // 宿主私有的 runtime 驱动；本用例仍只通过公开的
+        // `Host::take_diagnostics` 观察结果。
         host.runtime
             .click_text("Start delivery")
             .expect("spawn the delivery task");

@@ -3209,7 +3209,7 @@ impl State {
         errors
     }
 
-    /// 记录一个被捕获的 cleanup panic；同一消息只上报一次。
+    /// 记录一个被捕获的 cleanup panic；同一消息在同一窗口下只上报一次。
     ///
     /// 清理链在 turn 结算内运行时，panic 同时归入该 turn 的
     /// [`TurnError::CleanupPanicked`]；`RefreshReport` 的开发诊断保留不变。
@@ -3223,21 +3223,21 @@ impl State {
 
     /// 记录一条开发诊断，归属当前生命周期动作的窗口。
     ///
-    /// `CleanupPanicked` 与 `StaleSource` 按值去重：同一个 cleanup panic 或
-    /// 同一槽位在一次排空前重复出现只上报第一次。`NonWindowedFor` 不去重，
-    /// 因为每个 `For` 节点自己的 `non_windowed_warned` 已经保证只上报一次；
-    /// 值去重会把总行数相同的不同 `For`（可能属于不同窗口）合并成一条，
-    /// 让后者的归属丢失。
+    /// `CleanupPanicked` 与 `StaleSource` 按值与窗口归属去重：同一个
+    /// cleanup panic 或同一槽位在同一窗口下于一次排空前重复出现只上报
+    /// 第一次；不同窗口即使消息或槽位相同也各保留一条，归属不丢失。
+    /// `NonWindowedFor` 不去重，因为每个 `For` 节点自己的
+    /// `non_windowed_warned` 已经保证只上报一次；值去重会把总行数相同的
+    /// 不同 `For`（可能属于不同窗口）合并成一条，让后者的归属丢失。
     pub(crate) fn push_diagnostic(&mut self, diagnostic: RuntimeDiagnostic) {
         let dedupe = matches!(
             &diagnostic,
             RuntimeDiagnostic::CleanupPanicked(_) | RuntimeDiagnostic::StaleSource { .. }
         );
         if dedupe
-            && self
-                .diagnostics
-                .iter()
-                .any(|entry| entry.diagnostic == diagnostic)
+            && self.diagnostics.iter().any(|entry| {
+                entry.window == self.diagnostic_window && entry.diagnostic == diagnostic
+            })
         {
             return;
         }
@@ -12615,8 +12615,9 @@ impl Runtime {
     ///
     /// 归属由运行时在产生诊断的生命周期动作中记录：`show`/`open_window`
     /// 挂载、`hide`、关闭与确认协议释放 owner 产生的诊断归到该窗口；窗口
-    /// turn 内的刷新以及任务交付、宿主接管前的挂载没有单一窗口，返回
-    /// `None`。与
+    /// turn 内的刷新、任务交付，以及没有窗口的根挂载返回 `None`。目录窗口
+    /// 在宿主接管前的挂载仍保留自己的目录键；宿主在 `Host::open` 的启动
+    /// 排空里整体取走它们，并在公开队列里报告为无窗口。与
     /// [`Runtime::take_diagnostics`] 和 [`Runtime::refresh`] 的报告共享同一
     /// 队列，每条诊断只从其中一个入口交付一次。
     pub fn take_diagnostics_with_windows(
