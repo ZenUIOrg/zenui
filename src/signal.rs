@@ -880,6 +880,33 @@ impl crate::runtime::State {
         self.mark_editor_consumers_dirty(DepKey::Field(key));
     }
 
+    /// 落实一次提交的更新行尝试：每行对该 Store 的全部已注册字段推进
+    /// 已有编辑器消费者的尝试代数。
+    ///
+    /// 相等写入没有字段差异，提交只能按行报告；字段集合由 Store schema
+    /// 决定，没有编辑器消费者的字段不留条目。调用方负责 turn/flush 归属
+    /// 与“只应用一次”的切片清空。
+    pub(crate) fn note_row_write_attempts(
+        &mut self,
+        store: zenui_core::model::StoreId,
+        rows: &[zenui_core::model::RowId],
+    ) {
+        let Some(fields) = self.store_field_ids(store) else {
+            return;
+        };
+        for row in rows {
+            for field in fields.iter() {
+                self.note_field_write_attempt(crate::node::FieldKey::new(
+                    self.id,
+                    store,
+                    Some(*row),
+                    *field,
+                    None,
+                ));
+            }
+        }
+    }
+
     /// 通用行 Store 的写尝试：只有已挂载的文本输入 `value` 绑定需要观察。
     ///
     /// 通用 Store 的字段集合由应用决定，按行记录全部字段的尝试会让

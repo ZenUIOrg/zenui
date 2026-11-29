@@ -920,14 +920,20 @@ impl Runtime {
             report.deferred = with_state(|state| state.suspended_delivery_count());
             // step 之间的结构、绑定与焦点结算必须留到批次末；一次批次只 flush
             // 一次，后续 continuation 看不到中间已提交结构。
-            if ran_step && with_state(State::has_tree) {
-                if let Err(error) = self.refresh_internal() {
-                    report.push_error(error);
-                }
-                // 一次多树 flush 的其余失败树与未消费的 staging 写入也属于
-                // 本批次；不能静默清空。
-                for error in with_state(State::take_turn_extras) {
-                    report.push_error(error);
+            if ran_step {
+                if with_state(State::has_tree) {
+                    if let Err(error) = self.refresh_internal() {
+                        report.push_error(error);
+                    }
+                    // 一次多树 flush 的其余失败树与未消费的 staging 写入也属于
+                    // 本批次；不能静默清空。
+                    for error in with_state(State::take_turn_extras) {
+                        report.push_error(error);
+                    }
+                } else {
+                    // 没有界面时没有绑定需要读取删除帧；批次末立即结算
+                    // 延迟清理，窗口关闭后的任务删除不会留下行历史。
+                    with_state(State::purge_queued_rows);
                 }
             }
             // 批次末 flush 里焦点/blur 处理器的 `Err`/panic 与预算超限没有

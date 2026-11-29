@@ -1995,6 +1995,7 @@ impl State {
             binding_consumer_nodes: self.consumer_nodes.len(),
             field_write_entries: self.field_writes.len(),
             write_epoch_entries: self.write_epochs.len(),
+            pending_row_purges: self.pending_row_purges.len(),
             cached_row_sets: self.rowset_cache.iter().flatten().count(),
         }
     }
@@ -2270,7 +2271,15 @@ impl State {
     }
 
     /// 把编辑器文本推进到派发值并记录这次本地编辑。
-    fn dispatch_text_edit(&mut self, element: usize, value: &str, epoch: Option<u64>) {
+    ///
+    /// 派发快照在这里取：先落实本 turn 尚未应用的处理器写尝试，再读
+    /// `value` 绑定的写入代数。Signal 在处理器内同步推进写入代数；通用行
+    /// 的提交原本要等 flush 的 step 0，`on:keydown` 处理器先更新同一行时，
+    /// 尝试会落在快照之后，Backspace/Delete 默认编辑会被误判为“处理器
+    /// 写过”而结算回已提交值。
+    fn dispatch_text_edit(&mut self, element: usize, value: &str) {
+        self.apply_dispatch_attempts();
+        let epoch = self.element_value_epoch(element);
         let trace = {
             let LocalState::TextInput(editor) = self.element_local_mut(element) else {
                 unreachable!("dispatch requires a mounted text input");
@@ -2280,6 +2289,34 @@ impl State {
         self.push_text_trace(trace);
         self.mark_element_changed(element);
         self.mark_element_value_dirty(element);
+    }
+
+    /// 在文本编辑派发之前落实本 turn 的处理器写尝试。
+    ///
+    /// Signal 的写入代数在处理器内同步推进，派发快照因此天然包含处理器
+    /// 已经完成的写入；通用行 Store 的提交先进入 [`PendingChanges`]，原本
+    /// 只在 flush 的 step 0 推进尝试代数。派发前按 step 0 的相同规则落实
+    /// 同一 turn、非 flush 产生的尝试，快照因此包含编辑之前完成的写入；
+    /// `on:input` 等派发之后的写入仍由 step 0 推进，继续结算这次编辑。
+    ///
+    /// 每份尝试只落实一次：切片立即清空，同一 turn 后续的派发、同一次
+    /// flush 的 step 0 与失败 flush 的重试都不会再应用它。
+    fn apply_dispatch_attempts(&mut self) {
+        let pending = Rc::clone(&self.pending);
+        let mut pending = pending.borrow_mut();
+        let current_turn = pending.turn;
+        let todo_store = self.todo_store.id();
+        for (store, _changes, updated, entry_turn, in_flush) in pending.entries_mut() {
+            if store == todo_store {
+                // Todo 的别名尝试在 `finish_transaction` 中同步记录。
+                updated.clear();
+                continue;
+            }
+            if entry_turn == current_turn && !in_flush {
+                self.note_row_write_attempts(store, updated);
+            }
+            updated.clear();
+        }
     }
 
     /// 为元素槽位分配 arena 节点；槽位复用换 generation，旧 NodeId 解析失败。
@@ -6255,6 +6292,8 @@ pub struct StorageReport {
     /// 字段写入尝试与失效代数条目；删除行后必须释放。
     pub field_write_entries: usize,
     pub write_epoch_entries: usize,
+    /// 等待值阶段结束后清理的删除行；没有已提交界面时在 turn 收尾结算。
+    pub pending_row_purges: usize,
     pub cached_row_sets: usize,
 }
 
@@ -7911,6 +7950,10 @@ impl Runtime {
 
     pub(crate) fn refresh_internal(&mut self) -> Result<(), MountError> {
         if self.tree_keys().is_empty() {
+            // 没有已提交界面时，没有绑定需要读到删除帧；延迟清理不能只
+            // 等值阶段之后的清扫——窗口关闭后的应用命令永远走不到那里，
+            // 行历史会留到 runtime 结束。
+            self.state.borrow_mut().purge_queued_rows();
             return Err(MountError::Component("no committed interface is mounted"));
         }
         // flush 内（memo、工厂、焦点结算）发起的 Store 写入记录 `in_flush`：
@@ -7985,17 +8028,10 @@ impl Runtime {
                     // 供重试，重试不再推进尝试代数，否则失败 turn 之后的
                     // 编辑会被过期尝试误判为“本 turn 处理器写过”。
                     if handler_attempts {
-                        for row in updated.iter() {
-                            for field in fields.iter() {
-                                state.note_field_write_attempt(crate::node::FieldKey::new(
-                                    runtime,
-                                    store,
-                                    Some(*row),
-                                    *field,
-                                    None,
-                                ));
-                            }
-                        }
+                        // 已由派发前的落实消费过的切片为空；这里只处理
+                        // 尚未在编辑派发时应用的尝试（例如 `on:input` 在
+                        // 派发之后才写模型，或本 turn 没有文本编辑）。
+                        state.note_row_write_attempts(store, updated);
                     }
                     // 删除先把失效代数推到已挂载绑定：文本输入与普通绑定
                     // 本帧都要读到 `FieldMissing`；历史在值阶段之后丢弃。
@@ -11201,7 +11237,6 @@ impl Runtime {
             };
             (before, editor.caret, editor.selection)
         });
-        let epoch = with_state(|state| state.element_value_epoch(element));
         let kind = match edit {
             Edit::Insert(text) => {
                 let mut scalars = text.chars();
@@ -11229,7 +11264,7 @@ impl Runtime {
                 editor.anchor = next_caret;
                 editor.selection = None;
             }
-            state.dispatch_text_edit(element, &new_value, epoch);
+            state.dispatch_text_edit(element, &new_value);
         });
         // 事件槽与 Event 阶段必须在 handler panic 时也恢复；panic 撤销这次
         // 尚未结算的本地编辑，handler `Err` 则保留已提交的编辑。
@@ -11360,7 +11395,6 @@ impl Runtime {
             };
             let (event_id, event) =
                 self.take_node_event(node, element, EventKind::Input, operation)?;
-            let epoch = with_state(|state| state.element_value_epoch(element));
             let length = target.value.chars().count();
             let (caret, anchor, selection) = (
                 target.caret.min(length),
@@ -11375,7 +11409,7 @@ impl Runtime {
                     editor.anchor = anchor;
                     editor.selection = selection;
                 }
-                state.dispatch_text_edit(element, &target.value, epoch);
+                state.dispatch_text_edit(element, &target.value);
             });
             let mut input = InputEvent::new(EventSource::Keyboard, node, target.value.clone());
             let mut report = TurnReport::default();
@@ -11681,7 +11715,6 @@ impl Runtime {
             };
             Ok::<_, DispatchError>(editor.value.clone())
         })?;
-        let epoch = with_state(|state| state.element_value_epoch(element));
         let (before, new_text, caret) = with_state(|state| {
             let LocalState::TextInput(editor) = state.element_local_mut(element) else {
                 return Err(DispatchError::WrongKind {
@@ -11710,7 +11743,7 @@ impl Runtime {
             editor.selection = None;
             Ok::<_, DispatchError>((before, new_text, next_caret))
         })?;
-        with_state(|state| state.dispatch_text_edit(element, &new_text, epoch));
+        with_state(|state| state.dispatch_text_edit(element, &new_text));
         let mut report = TurnReport::default();
         let mut end_payload =
             CompositionEvent::new(node, CompositionPhase::End, text.to_owned(), caret, None);
@@ -12478,6 +12511,11 @@ impl Runtime {
 
     /// 没有挂载界面时的命令收尾：只报告 handler 的 fault 与写错误。
     fn finish_command_without_ui(&mut self) -> Result<(), MountError> {
+        // 窗口全部关闭后没有绑定需要读取删除帧：延迟清理在 turn 收尾
+        // 立即结算，而不是留给永远不会运行的刷新值阶段。
+        if self.tree_keys().is_empty() {
+            self.state.borrow_mut().purge_queued_rows();
+        }
         let fault = with_state(|state| state.fault.take());
         if let Some(fault) = fault {
             return Err(State::context_error(fault));

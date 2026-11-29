@@ -133,7 +133,7 @@ _Avoid_: list data, row provider
 _Avoid_: row handle, row item
 
 **Field**:
-typed 字段句柄，身份是 `StoreId + RowId + FieldId`，由 `RowView::field`、`RowStoreField::field` 或 Todo `Store` accessor 构造。读取返回 `Result<T, FieldError>`：通用行删除后是 `MissingRow(RowId)`，Todo accessor 是 `Missing(TodoId)`，schema 未注册字段是 `UnknownField`。删除并以同一业务键重建行会分配新 `RowId`，旧句柄不会命中新行；句柄以弱引用读取，不延长 Store 的存活。对行的 `update` 即使写回相等值也记一次写尝试：已挂载的文本输入 `value` 据此把本地编辑结算到已提交值。真实值变化的尝试总会送达编辑器，过期提交与 flush 内提交也不例外；等值尝试只在记录它的 turn 的 flush step 0 推进一次，且记录时不在 flush 内——turn 在 step 0 之前结束、提交来自另一个 runtime 的 turn、或写在 flush 内时，等值尝试在下一个 step 0 被丢弃，不结算后续编辑；删除行的写入历史在本次刷新的值阶段之后才清除，挂载绑定先读到 `FieldMissing`。
+typed 字段句柄，身份是 `StoreId + RowId + FieldId`，由 `RowView::field`、`RowStoreField::field` 或 Todo `Store` accessor 构造。读取返回 `Result<T, FieldError>`：通用行删除后是 `MissingRow(RowId)`，Todo accessor 是 `Missing(TodoId)`，schema 未注册字段是 `UnknownField`。删除并以同一业务键重建行会分配新 `RowId`，旧句柄不会命中新行；句柄以弱引用读取，不延长 Store 的存活。对行的 `update` 即使写回相等值也记一次写尝试：已挂载的文本输入 `value` 据此把本地编辑结算到已提交值。尝试属于记录它的 turn，并在文本编辑派发之前落实：同一 turn 内、Backspace/Delete 默认编辑派发之前完成的处理器写入进入这次编辑的派发快照（与 Signal 在处理器内同步推进写入代数一致），不会把默认编辑结算回旧值；派发之后的写入（例如 `on:input`）仍结算这次编辑。真实值变化的尝试总会送达编辑器，过期提交与 flush 内提交也不例外；等值尝试在编辑派发之前或记录它的 turn 的 flush step 0 推进一次，且记录时不在 flush 内——turn 在 step 0 之前结束、提交来自另一个 runtime 的 turn、或写在 flush 内时，等值尝试在派发或下一个 step 0 被丢弃，不结算后续编辑；删除行的写入历史在本次刷新的值阶段之后才清除，挂载绑定先读到 `FieldMissing`。
 _Avoid_: row property, field cell
 
 **OwnerRef**:

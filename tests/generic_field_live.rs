@@ -3,14 +3,20 @@
 //! #398 回归：通用行 `Field` 在已挂载绑定上是活读源。
 //!
 //! 覆盖：`store.update` 到达已挂载的文本输入且不重挂载；`on:input` 的等值
-//! 写入结算编辑器；等值写尝试只在记录它的 turn 的 flush 里推进——收尾早于
-//! step 0 的 turn、另一个 runtime 的观察提交、以及 flush 内由 memo 发起的
-//! 等值写入，都不能结算后续 turn 的编辑；真实值变化不受 turn 归属限制，
-//! 过期或 flush 内产生的真实写入仍到达已挂载编辑器并把它结算到已提交值，
-//! 之后的编辑不会以过期本地文本覆盖模型；删除行后已挂载绑定报
-//! `FieldMissing` 并保留最后已提交值；卸载最后一个编辑器时回收字段写入
-//! 历史（Store 继续存活）；同键重建只得到新 `RowId`，旧句柄与未注册字段的
-//! 身份规则不变；普通文本绑定与文本输入 `value` 槽观察同一字段写入。
+//! 写入结算编辑器；同一 turn 内、Backspace/Delete 默认编辑派发之前的
+//! `on:keydown` 写入进入这次编辑的派发快照，不结算默认编辑（同行其它字段
+//! 的真实写入同样不结算，同字段真实写入仍结算，另一行的写入无关）；等值
+//! 写尝试只在记录它的 turn 的派发之前或 flush 里推进——收尾早于 step 0 的
+//! turn、另一个 runtime 的观察提交、以及 flush 内由 memo 发起的等值写入，
+//! 都不能结算后续 turn 的编辑；真实值变化不受 turn 归属限制，过期或 flush
+//! 内产生的真实写入仍到达已挂载编辑器并把它结算到已提交值，之后的编辑
+//! 不会以过期本地文本覆盖模型；turn 之外的直接等值写入经 `refresh()`
+//! 落实后也不结算上一 turn 遗留的本地文本；删除行后已挂载绑定报
+//! `FieldMissing` 并保留最后已提交值，删除帧之后丢弃行写入历史；卸载
+//! 最后一个编辑器时回收字段写入尝试（Store 继续存活），仍服务普通绑定的
+//! 失效代数保留到最后一个消费者离开；同键重建只得到新 `RowId`，旧句柄与
+//! 未注册字段的身份规则不变；普通文本绑定与文本输入 `value` 槽观察同一
+//! 字段写入。
 
 use std::cell::Cell;
 use std::rc::Rc;
@@ -210,17 +216,19 @@ fn a_remote_field_update_reaches_a_mounted_editor_and_text_binding() {
 fn an_equal_write_from_on_input_settles_the_mounted_editor() {
     let store = note_store();
     insert(&store, note(1, "alpha"));
+    let mounts = Rc::new(Cell::new(0));
 
     let mut app = Runtime::new();
     app.mount({
         let store = store.clone();
-        let mounts = Rc::new(Cell::new(0));
+        let mounts = Rc::clone(&mounts);
         move || view! { <EditableNotes store={store} mounts={mounts} /> }
     })
     .expect("mount the note list");
     let node = editor_node(&app, "editor 1");
     app.focus("editor 1").expect("focus the editor");
     app.set_caret_node(node, 5).expect("caret at the end");
+    let evaluations = app.binding_evaluations();
 
     app.type_text_node(node, "X")
         .expect("the handler writes the old value back");
@@ -235,8 +243,58 @@ fn an_equal_write_from_on_input_settles_the_mounted_editor() {
         "alpha",
         "the equal write changes no committed text"
     );
+    assert_eq!(
+        mounts.get(),
+        1,
+        "the equal write does not rerun the row factory"
+    );
+    assert_eq!(
+        app.binding_evaluations() - evaluations,
+        1,
+        "only the editor value binding re-observes; plain text and attribute bindings skip an equal write"
+    );
     app.refresh().expect("a later refresh keeps the settlement");
     assert_eq!(editor_text(&app, "editor 1").as_deref(), Some("alpha"));
+}
+
+/// 正控制：同一 turn 的 `on:input` 等值写入仍必须结算本地编辑。
+///
+/// 三条 turn 归属负向用例在没有通用行写尝试机制的 base 上会平凡通过；
+/// 它们各自调用本 helper，保证失败发生在预期的机制上，并在提交日志不再
+/// 记录 `Commit::updated` 时捕获回归。
+fn assert_on_input_equal_write_settles_the_editor() {
+    let store = note_store();
+    insert(&store, note(1, "alpha"));
+    let mounts = Rc::new(Cell::new(0));
+    let mut app = Runtime::new();
+    app.mount({
+        let store = store.clone();
+        let mounts = Rc::clone(&mounts);
+        move || view! { <EditableNotes store={store} mounts={mounts} /> }
+    })
+    .expect("mount the positive control");
+    let node = editor_node(&app, "editor 1");
+    app.focus("editor 1").expect("focus the editor");
+    app.set_caret_node(node, 5).expect("caret at the end");
+
+    app.type_text_node(node, "X")
+        .expect("the on:input handler writes the old value back");
+
+    assert_eq!(
+        editor_text(&app, "editor 1").as_deref(),
+        Some("alpha"),
+        "a same-turn handler equal write settles the local edit"
+    );
+    assert_eq!(
+        app.storage_report().field_write_entries,
+        1,
+        "the handler's equal write is recorded as one attempt"
+    );
+    assert_eq!(
+        mounts.get(),
+        1,
+        "the row factory does not rerun for an equal write"
+    );
 }
 
 /// 固定行绑定：句柄在 setup 中取得，列表删除/重建不会卸载这两个绑定。
@@ -304,6 +362,15 @@ fn deleting_a_row_faults_mounted_bindings_and_keeps_the_last_value() {
         Some("alpha"),
         "the mounted editor keeps the last committed value"
     );
+    let storage = app.storage_report();
+    assert_eq!(
+        storage.field_write_entries, 0,
+        "the deletion's write attempts are purged after the value stage"
+    );
+    assert_eq!(
+        storage.write_epoch_entries, 0,
+        "the deletion's field epochs are purged after the value stage"
+    );
 
     let report = app.refresh().expect("the faulting bindings retry");
     assert!(
@@ -312,6 +379,15 @@ fn deleting_a_row_faults_mounted_bindings_and_keeps_the_last_value() {
     );
     assert_eq!(text_of(&app, "fixed text"), "alpha");
     assert_eq!(editor_text(&app, "fixed editor").as_deref(), Some("alpha"));
+    let storage = app.storage_report();
+    assert_eq!(
+        storage.field_write_entries, 0,
+        "a retry re-queues and re-purges the deleted row without leaving entries"
+    );
+    assert_eq!(
+        storage.write_epoch_entries, 0,
+        "a retry leaves no field epoch entry for the deleted row"
+    );
 }
 
 /// 失败 flush 之后的重试不能再次推进字段尝试代数。
@@ -512,6 +588,74 @@ fn a_turn_aborted_before_step_zero_does_not_settle_the_next_edit() {
         0,
         "the stale attempt is dropped without advancing the field epoch"
     );
+
+    // 正控制：没有它，这条负向用例在 base 上会因缺少尝试机制而平凡通过。
+    assert_on_input_equal_write_settles_the_editor();
+}
+
+/// 失败的 turn 在 step 0 之前结束时提交留在日志里；只要下一个
+/// `begin_turn` 还没发生，普通 `Runtime::refresh()` 仍按当前 turn 落实
+/// 这条尝试。随后 turn 的编辑仍保留本地文本：派发快照已经包含它。
+#[test]
+fn a_refresh_before_the_next_turn_applies_a_leftover_attempt() {
+    let store = note_store();
+    let row = insert(&store, note(1, "alpha"));
+    let mut app = Runtime::new();
+    app.mount({
+        let store = store.clone();
+        move || view! { <PreStepFaultNotes store={store} row={row} /> }
+    })
+    .expect("mount the note list");
+    let node = editor_node(&app, "editor 1");
+    app.focus_node(node).expect("focus the editor");
+    app.set_caret_node(node, 5).expect("caret at the end");
+
+    let report = app
+        .click_label("pre-step fault")
+        .expect("the fault is contained in the turn report");
+    assert!(
+        matches!(
+            report.errors(),
+            [TurnError::ActionFailed(MountError::Context {
+                operation: "Signal::set",
+                ..
+            })]
+        ),
+        "the handler fault ends the turn before the flush: {:?}",
+        report.errors()
+    );
+    assert_eq!(
+        app.storage_report().field_write_entries,
+        0,
+        "no flush reached step 0, so the attempt was not applied yet"
+    );
+
+    app.refresh()
+        .expect("the refresh still belongs to the recording turn");
+    assert_eq!(
+        app.storage_report().field_write_entries,
+        1,
+        "a refresh before the next begin_turn applies the leftover attempt"
+    );
+
+    let report = app
+        .type_text_node(node, "X")
+        .expect("type into the mounted editor");
+    assert!(
+        report.errors().is_empty(),
+        "the edit turn completes: {:?}",
+        report.errors()
+    );
+    assert_eq!(
+        editor_text(&app, "editor 1").as_deref(),
+        Some("alphaX"),
+        "the edit's dispatch snapshot already contains the applied attempt"
+    );
+    assert_eq!(
+        app.storage_report().field_write_entries,
+        1,
+        "the stale entry is dropped once the next turn begins"
+    );
 }
 
 /// 安装自己的提交观察者，并在一个 turn 里等值更新共享 Store 的另一个 runtime。
@@ -611,6 +755,9 @@ fn another_runtimes_equal_write_does_not_settle_this_runtimes_edit() {
         0,
         "the cross-runtime attempt is dropped without advancing the field epoch"
     );
+
+    // 正控制：同一 turn 的处理器写入必须仍能结算本地编辑。
+    assert_on_input_equal_write_settles_the_editor();
 }
 
 /// flush 内由 memo 计算发起的等值 Store 写入：提交在 step 0 之后记录，
@@ -688,6 +835,9 @@ fn a_flush_time_equal_write_does_not_settle_the_following_edit() {
         0,
         "the stale in-flush attempt is dropped without advancing the field epoch"
     );
+
+    // 正控制：提交日志不再记录 `Commit::updated` 时这里会失败。
+    assert_on_input_equal_write_settles_the_editor();
 }
 
 /// 在另一个 runtime 里发起一次真实写入；观察者只挂载文本与编辑器。
@@ -873,6 +1023,54 @@ fn a_direct_update_before_a_turn_reaches_the_mounted_editor() {
         store.get(row).expect("the row").text,
         "betaX",
         "the edit is based on the committed value"
+    );
+}
+
+/// turn 之外的直接等值写入只落实一次写尝试：`Runtime::refresh()` 不会
+/// 把上一 turn 遗留的本地编辑结算回已提交值。“直接写模型后 refresh 结算”
+/// 只对真实值变化成立，等值写入的结算信号属于编辑所在的 turn。
+#[test]
+fn a_direct_equal_write_and_refresh_keeps_the_leftover_local_text() {
+    let store = note_store();
+    let row = insert(&store, note(1, "alpha"));
+    let mut app = Runtime::new();
+    app.mount({
+        let store = store.clone();
+        move || view! { <PassiveEditorNotes store={store} /> }
+    })
+    .expect("mount the passive editor");
+    let node = editor_node(&app, "editor 1");
+    app.focus_node(node).expect("focus the editor");
+    app.set_caret_node(node, 5).expect("caret at the end");
+
+    app.type_text_node(node, "X")
+        .expect("the edit lags behind the model");
+    assert_eq!(editor_text(&app, "editor 1").as_deref(), Some("alphaX"));
+
+    store
+        .update(row, |note| note.text = String::from("alpha"))
+        .expect("the out-of-turn equal write");
+    app.refresh().expect("the refresh applies the attempt");
+
+    assert_eq!(
+        app.storage_report().field_write_entries,
+        1,
+        "the equal write is recorded as one attempt"
+    );
+    assert_eq!(
+        editor_text(&app, "editor 1").as_deref(),
+        Some("alphaX"),
+        "an equal write outside the edit's turn does not settle the leftover local text"
+    );
+
+    store
+        .update(row, |note| note.text = String::from("beta"))
+        .expect("the out-of-turn real write");
+    app.refresh().expect("the refresh delivers the real change");
+    assert_eq!(
+        editor_text(&app, "editor 1").as_deref(),
+        Some("beta"),
+        "a real value change outside a turn still settles the editor on refresh"
     );
 }
 
@@ -1166,6 +1364,215 @@ fn a_same_turn_update_of_another_field_settles_the_editor() {
     );
 }
 
+/// `on:keydown` 写入同一行的模式；Backspace/Delete 默认编辑随后运行。
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum KeydownWrite {
+    /// 同一字段写回相等值。
+    Equal,
+    /// 同一字段的真实写入。
+    SameField,
+    /// 同一行另一字段的真实写入。
+    OtherField,
+    /// 另一行的真实写入。
+    OtherRow,
+}
+
+/// 编辑器在 `on:keydown` 中更新 Store：写入发生在 Backspace/Delete
+/// 默认编辑派发之前，必须进入这次编辑的派发快照。Signal 在处理器内
+/// 同步推进写入代数；通用行尝试也必须这样被派发快照看见。
+#[component]
+fn KeydownWriteNotes(
+    store: RowStore<Note>,
+    row: RowId,
+    other: RowId,
+    write: KeydownWrite,
+) -> MountResult<MountPlan> {
+    let text = store.field::<String>(row, TEXT);
+    let pinned = store.field::<bool>(row, PINNED);
+    let pinned_label = memo(move || match pinned.get() {
+        Ok(true) => String::from("pinned"),
+        Ok(false) => String::from("unpinned"),
+        Err(_) => String::from("missing"),
+    });
+    let write_store = store.clone();
+    view! {
+        <view>
+            <text-input
+                aria:label="keydown editor"
+                value={text}
+                on:keydown={move |event: &mut KeyEvent| {
+                    if !matches!(event.key(), Key::Backspace | Key::Delete) {
+                        return;
+                    }
+                    match write {
+                        KeydownWrite::Equal => {
+                            write_store
+                                .update(row, |note| {
+                                    let current = note.text.clone();
+                                    note.text = current;
+                                })
+                                .expect("the equal write");
+                        }
+                        KeydownWrite::SameField => {
+                            write_store
+                                .update(row, |note| note.text = String::from("beta"))
+                                .expect("the same-field write");
+                        }
+                        KeydownWrite::OtherField => {
+                            write_store
+                                .update(row, |note| note.pinned = !note.pinned)
+                                .expect("the other-field write");
+                        }
+                        KeydownWrite::OtherRow => {
+                            write_store
+                                .update(other, |note| note.text = String::from("beta"))
+                                .expect("the other-row write");
+                        }
+                    }
+                }}
+                on:input={move |_value: String| {}}
+            />
+            <text aria:label="keydown pinned">{pinned_label}</text>
+        </view>
+    }
+}
+
+fn keydown_write_app(write: KeydownWrite) -> (Runtime, RowStore<Note>, RowId, RowId) {
+    let store = note_store();
+    let row = insert(&store, note(1, "alpha"));
+    let other = insert(&store, note(2, "omega"));
+    let mut app = Runtime::new();
+    app.mount({
+        let store = store.clone();
+        move || view! { <KeydownWriteNotes store={store} row={row} other={other} write={write} /> }
+    })
+    .expect("mount the keydown editor");
+    let node = editor_node(&app, "keydown editor");
+    app.focus_node(node).expect("focus the editor");
+    (app, store, row, other)
+}
+
+#[test]
+fn a_pre_dispatch_equal_write_does_not_settle_the_backspace_default() {
+    let (mut app, store, row, _other) = keydown_write_app(KeydownWrite::Equal);
+    let node = editor_node(&app, "keydown editor");
+    app.set_caret_node(node, 5).expect("caret at the end");
+
+    let report = app
+        .dispatch_intent(Intent::keydown(node, Key::Backspace, Modifiers::default()))
+        .expect("the backspace turn");
+    assert!(
+        report.errors().is_empty(),
+        "the turn completes: {:?}",
+        report.errors()
+    );
+
+    assert_eq!(
+        editor_text(&app, "keydown editor").as_deref(),
+        Some("alph"),
+        "an equal write recorded before the edit dispatch must not be credited to it"
+    );
+    assert_eq!(
+        store.get(row).expect("the row").text,
+        "alpha",
+        "the handler wrote the committed value back"
+    );
+    assert_eq!(
+        app.storage_report().field_write_entries,
+        1,
+        "the pre-dispatch attempt is still recorded exactly once"
+    );
+}
+
+#[test]
+fn a_pre_dispatch_equal_write_does_not_settle_the_delete_default() {
+    let (mut app, _store, _row, _other) = keydown_write_app(KeydownWrite::Equal);
+    let node = editor_node(&app, "keydown editor");
+    app.set_caret_node(node, 0).expect("caret at the start");
+
+    app.dispatch_intent(Intent::keydown(node, Key::Delete, Modifiers::default()))
+        .expect("the delete turn");
+
+    assert_eq!(
+        editor_text(&app, "keydown editor").as_deref(),
+        Some("lpha"),
+        "the Delete default survives an equal write recorded before the dispatch"
+    );
+}
+
+#[test]
+fn a_pre_dispatch_same_field_real_write_still_settles_the_editor() {
+    let (mut app, store, row, _other) = keydown_write_app(KeydownWrite::SameField);
+    let node = editor_node(&app, "keydown editor");
+    app.set_caret_node(node, 5).expect("caret at the end");
+
+    app.dispatch_intent(Intent::keydown(node, Key::Backspace, Modifiers::default()))
+        .expect("the backspace turn");
+
+    assert_eq!(
+        store.get(row).expect("the row").text,
+        "beta",
+        "the handler's real write is committed"
+    );
+    assert_eq!(
+        editor_text(&app, "keydown editor").as_deref(),
+        Some("beta"),
+        "a real field change always reaches and settles the editor"
+    );
+}
+
+#[test]
+fn a_pre_dispatch_other_field_write_does_not_settle_the_default_edit() {
+    let (mut app, _store, _row, _other) = keydown_write_app(KeydownWrite::OtherField);
+    let node = editor_node(&app, "keydown editor");
+    app.set_caret_node(node, 5).expect("caret at the end");
+
+    app.dispatch_intent(Intent::keydown(node, Key::Backspace, Modifiers::default()))
+        .expect("the backspace turn");
+
+    assert_eq!(
+        text_of(&app, "keydown pinned"),
+        "pinned",
+        "the row-grained attempt still reaches the other field's binding"
+    );
+    assert_eq!(
+        editor_text(&app, "keydown editor").as_deref(),
+        Some("alph"),
+        "a same-row write recorded before the dispatch must not settle the edit"
+    );
+    assert_eq!(
+        app.storage_report().field_write_entries,
+        1,
+        "the pre-dispatch row attempt is applied once"
+    );
+}
+
+#[test]
+fn a_pre_dispatch_other_row_write_does_not_settle_the_default_edit() {
+    let (mut app, store, _row, other) = keydown_write_app(KeydownWrite::OtherRow);
+    let node = editor_node(&app, "keydown editor");
+    app.set_caret_node(node, 5).expect("caret at the end");
+
+    app.dispatch_intent(Intent::keydown(node, Key::Backspace, Modifiers::default()))
+        .expect("the backspace turn");
+
+    assert_eq!(
+        store.get(other).expect("the other row").text,
+        "beta",
+        "the handler's write to the other row is committed"
+    );
+    assert_eq!(
+        editor_text(&app, "keydown editor").as_deref(),
+        Some("alph"),
+        "a write to another row is unrelated to this editor"
+    );
+    assert_eq!(
+        app.storage_report().field_write_entries,
+        0,
+        "the other row has no mounted editor consumer"
+    );
+}
+
 /// 外部 Store + 只隐藏编辑器的宿主：Store 在编辑器卸载后仍然存活。
 #[component]
 fn ExternalStoreEditor(store: RowStore<Note>, row: RowId) -> MountResult<MountPlan> {
@@ -1241,6 +1648,85 @@ fn unmounting_the_last_editor_releases_the_attempt_entry() {
         store.keys(),
         vec![1],
         "the store outlives the unmounted editor"
+    );
+}
+
+/// 外部 Store + 常驻文本绑定 + 可卸载编辑器：编辑器离开后，字段失效
+/// 代数仍服务常驻绑定，只有写尝试条目随最后一个编辑器消费者回收。
+#[component]
+fn ExternalStoreEditorWithText(store: RowStore<Note>, row: RowId) -> MountResult<MountPlan> {
+    let visible = signal(true);
+    let text = store.field::<String>(row, TEXT);
+    let write = store.clone();
+    view! {
+        <view>
+            <button aria:label="split write" on:click={move || {
+                write
+                    .update(row, |note| note.text = String::from("beta"))
+                    .expect("real write");
+            }}>"Write"</button>
+            <button aria:label="split hide" on:click={move || visible.set(false)}>"Hide"</button>
+            <text aria:label="surviving text">{text}</text>
+            <Show when={visible}>
+                <text-input
+                    aria:label="split editor"
+                    value={text}
+                    on:input={move |_value: String| {}}
+                />
+            </Show>
+        </view>
+    }
+}
+
+#[test]
+fn unmounting_the_editor_keeps_the_surviving_bindings_field_epoch() {
+    let store = note_store();
+    let row = insert(&store, note(1, "alpha"));
+    let mut app = Runtime::new();
+    app.mount({
+        let store = store.clone();
+        move || view! { <ExternalStoreEditorWithText store={store} row={row} /> }
+    })
+    .expect("mount the split host");
+    assert_eq!(app.storage_report().field_write_entries, 0);
+    assert_eq!(app.storage_report().write_epoch_entries, 0);
+
+    app.click_label("split write")
+        .expect("the real write commits");
+    assert_eq!(editor_text(&app, "split editor").as_deref(), Some("beta"));
+    assert_eq!(text_of(&app, "surviving text"), "beta");
+    assert_eq!(
+        app.storage_report().field_write_entries,
+        1,
+        "the editor observes the write attempt"
+    );
+    assert_eq!(
+        app.storage_report().write_epoch_entries,
+        1,
+        "the real value change records the field epoch"
+    );
+
+    app.click_label("split hide")
+        .expect("unmount the editor while the text binding stays");
+    let report = app.storage_report();
+    assert_eq!(
+        report.field_write_entries, 0,
+        "the last editor consumer releases the attempt entry"
+    );
+    assert_eq!(
+        report.write_epoch_entries, 2,
+        "the surviving text binding keeps the field epoch; the hide Signal adds its own"
+    );
+
+    store
+        .update(row, |note| note.text = String::from("delta"))
+        .expect("the later real write");
+    app.refresh()
+        .expect("the later write reaches the surviving binding");
+    assert_eq!(
+        text_of(&app, "surviving text"),
+        "delta",
+        "the retained field epoch still makes the surviving binding re-evaluate"
     );
 }
 

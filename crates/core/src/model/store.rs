@@ -79,7 +79,7 @@ impl<E: fmt::Display> fmt::Display for TransactionError<E> {
 impl<E: std::error::Error + 'static> std::error::Error for TransactionError<E> {}
 
 /// 提交结果：非泛型变化集 + 受影响行身份的业务键 + 事务开始前已存活、
-/// 本次被 `update` 过的行。
+/// 本次被 `update` 过且没有在同事务内删除的行。
 ///
 /// `key_of` 在提交后仍能解析被删除行的业务键，供上层把字段依赖映射回业务键。
 pub struct Commit<R: Row> {
@@ -97,12 +97,15 @@ impl<R: Row> Commit<R> {
         self.keys.get(&id).copied()
     }
 
-    /// 事务开始前已存活、本次被 `update` 过的行身份，按 `RowId` 排序。
+    /// 事务开始前已存活、本次被 `update` 过且没有在同事务内删除的行身份，
+    /// 按 `RowId` 排序。
     ///
     /// 相等写入不产生 [`ChangeSet`] 变化，但应用确实处理过这些行：文本编辑器
     /// 用它区分“处理器写回了旧值”和“处理器没有处理这次编辑”。同一事务内
     /// 先插入后更新的行不在其中——它们由 [`ChangeSet::inserted`] 表达，且
-    /// 事务开始时没有已挂载的消费者需要结算。
+    /// 事务开始时没有已挂载的消费者需要结算。同一事务内先更新后删除的行也
+    /// 不在其中：净变化只报告删除，行身份已经消失，已挂载绑定读到
+    /// `FieldMissing`。
     pub fn updated(&self) -> &[RowId] {
         &self.updated
     }
@@ -124,9 +127,10 @@ impl<R: Row> fmt::Debug for Commit<R> {
 /// Store 提交观察者：Runtime 在挂载 `For` 时安装，用于累积 `PendingChanges`。
 ///
 /// 观察者在事务应用后同步调用，参数是本次提交的净变化与更新过的行身份。
-/// 更新行包含相等写入（它们不产生净变化），但只包含事务开始前已存活的
-/// 行：同一事务内新插入的行即使随后被更新，也只出现在净变化的 `inserted`
-/// 中。返回 `false` 表示观察者已失效，Store 会把它移除。观察者按调用方
+/// 更新行包含相等写入（它们不产生净变化），但只包含事务开始前已存活、
+/// 且没有在同事务内删除的行：同一事务内新插入的行即使随后被更新，也只
+/// 出现在净变化的 `inserted` 中；先更新后删除的行只出现在 `removed` 中。
+/// 返回 `false` 表示观察者已失效，Store 会把它移除。观察者按调用方
 /// 提供的键注册，同一个 Store 可以同时被多个 runtime 观察。普通应用代码
 /// 不应依赖这个钩子。
 pub type CommitObserver = Rc<dyn Fn(StoreId, &ChangeSet, &[RowId]) -> bool>;
