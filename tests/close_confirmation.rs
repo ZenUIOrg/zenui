@@ -602,6 +602,97 @@ fn a_missing_or_silent_handler_never_allows_the_close() {
 }
 
 #[test]
+fn a_pending_close_without_a_visible_confirmation_reports_a_typed_diagnostic() {
+    let mut harness = open(HandlerMode::DoNothing);
+    assert!(
+        harness.app.take_diagnostics().is_empty(),
+        "mounting is clean"
+    );
+
+    assert_eq!(
+        harness.app.request_close(harness.main),
+        Err(WindowError::Close(CloseError::ConfirmationNotShown))
+    );
+    assert!(harness.app.window_alive(harness.main));
+    assert!(harness.app.window_accepts_input(harness.main));
+    assert!(harness.confirmation().is_none());
+
+    let diagnostics = harness.app.take_diagnostics_with_windows();
+    assert!(
+        matches!(
+            diagnostics.as_slice(),
+            [(
+                Some("main"),
+                RuntimeDiagnostic::CloseConfirmationNotShown { window, key }
+            )] if *window == harness.main.activation_id() && key == "main"
+        ),
+        "the fail-closed close is reported once with its parent: {diagnostics:?}"
+    );
+    assert!(
+        harness.app.take_diagnostics_with_windows().is_empty(),
+        "the diagnostic is delivered exactly once"
+    );
+}
+
+#[test]
+fn a_queued_close_without_a_confirmation_reports_the_typed_failure() {
+    let mut app = Runtime::new();
+    app.declare_windows(|catalog| {
+        catalog.window(
+            WindowSpec::new("main")
+                .primary()
+                .close_policy(ClosePolicy::Confirm),
+            |window| {
+                window
+                    .on_close(|_| CloseOutcome::Pending)
+                    .expect("register the close handler");
+                view! {
+                    <view>
+                        <button
+                            aria:label="close"
+                            on:click={move || {
+                                window.request_close().expect("queue the close");
+                            }}
+                        >"Close"</button>
+                    </view>
+                }
+            },
+        )?;
+        catalog.window(
+            WindowSpec::new("confirm").confirmation_for("main"),
+            |_| view! { <view /> },
+        )?;
+        Ok(())
+    })
+    .expect("catalog");
+    let main = app.show("main").expect("show main");
+    assert!(app.take_diagnostics().is_empty(), "mounting is clean");
+
+    app.click_label("close").expect("queue the close request");
+    let error = app
+        .apply_window_requests()
+        .expect_err("Pending without a confirmation is a typed close failure");
+    assert_eq!(error, WindowError::Close(CloseError::ConfirmationNotShown));
+    assert!(app.window_alive(main), "the parent stays open");
+    assert!(
+        app.window_accepts_input(main),
+        "the fail-closed epoch is released"
+    );
+
+    let diagnostics = app.take_diagnostics_with_windows();
+    assert!(
+        matches!(
+            diagnostics.as_slice(),
+            [(
+                Some("main"),
+                RuntimeDiagnostic::CloseConfirmationNotShown { window, key }
+            )] if *window == main.activation_id() && key == "main"
+        ),
+        "the queued close reports the same typed failure: {diagnostics:?}"
+    );
+}
+
+#[test]
 fn hiding_a_pending_parent_denies_and_keeps_its_local_state() {
     let mut harness = open(HandlerMode::ShowConfirmation);
     harness.app.focus("main-draft").expect("focus the draft");
