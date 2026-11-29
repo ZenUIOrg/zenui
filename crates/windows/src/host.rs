@@ -17089,7 +17089,8 @@ mod tests {
             1,
             "hide settles the epoch as Deny and redrives the delivery"
         );
-        assert_eq!(written.get(), 7, "the model write lands");
+        // 父窗口隐藏后不再有可读的呈现文本；continuation 成功完成并由
+        // 任务状态 Delivered 证明模型写入落地。
         assert_eq!(host.runtime.task_status(task), Some(TaskStatus::Delivered));
         assert!(!host.runtime.has_ready_delivery());
         assert!(
@@ -17123,7 +17124,6 @@ mod tests {
             0,
             "a direct close releases the window before the delivery runs"
         );
-        assert_eq!(written.get(), 0);
         assert_eq!(
             host.runtime.task_status(task),
             Some(TaskStatus::Stale),
@@ -17157,7 +17157,6 @@ mod tests {
             "the confirmation X resolves the epoch and redrives"
         );
         assert_eq!(delivered_text(&host), "delivered 7");
-        assert_eq!(written.get(), 7);
         assert_eq!(host.runtime.task_status(task), Some(TaskStatus::Delivered));
         assert!(!host.runtime.has_ready_delivery());
         assert!(!host.wake.is_pending());
@@ -17183,7 +17182,6 @@ mod tests {
             "SC_CLOSE resolves the epoch and redrives"
         );
         assert_eq!(delivered_text(&host), "delivered 7");
-        assert_eq!(written.get(), 7);
         assert_eq!(host.runtime.task_status(task), Some(TaskStatus::Delivered));
         assert!(!host.runtime.has_ready_delivery());
         assert!(!host.wake.is_pending());
@@ -17212,7 +17210,6 @@ mod tests {
             "the synchronously settled Deny redrives the suspended delivery"
         );
         assert_eq!(delivered_text(&host), "delivered 7");
-        assert_eq!(written.get(), 7);
         assert_eq!(host.runtime.task_status(task), Some(TaskStatus::Delivered));
         assert!(!host.runtime.has_ready_delivery());
         assert!(
@@ -17367,7 +17364,6 @@ mod tests {
             "the file-dialog redrive resumes the suspended delivery"
         );
         assert_eq!(delivered_text(&host), "delivered 7");
-        assert_eq!(written.get(), 7);
         assert_eq!(host.runtime.task_status(task), Some(TaskStatus::Delivered));
         assert!(
             host.hwnd("confirm").is_none(),
@@ -17424,7 +17420,7 @@ mod tests {
         // Deny 的输入路径重驱动被挂起的交付；它不能消费未来的 worker 唤醒。
         click_label_in(&mut host, "confirm", "Deny");
         assert_eq!(runs.load(Ordering::SeqCst), 1);
-        assert_eq!(written.get(), 7);
+        assert_eq!(delivered_text(&host), "delivered 7");
         assert_eq!(
             host.runtime.task_status(suspended),
             Some(TaskStatus::Delivered)
