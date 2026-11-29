@@ -543,12 +543,19 @@ fn theme_switch() -> PerfResult<Measurement> {
         repeat(128, || {
             dark = !dark;
             harness.measure(|app| {
-                app.set_appearance(if dark {
-                    Appearance::Dark
-                } else {
-                    Appearance::Light
-                })
-                .map_err(|error| fail(error.to_string()))?;
+                let report = app
+                    .set_appearance(if dark {
+                        Appearance::Dark
+                    } else {
+                        Appearance::Light
+                    })
+                    .map_err(|error| fail(error.to_string()))?;
+                if !report.is_ok() {
+                    return Err(fail(format!(
+                        "appearance turn reported failed trees: {:?}",
+                        report.errors()
+                    )));
+                }
                 Ok(())
             })
         })
