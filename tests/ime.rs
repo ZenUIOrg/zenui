@@ -471,3 +471,53 @@ fn a_panicking_composition_handler_enters_the_report_and_keeps_editing() {
         .expect("the editor still cancels after a contained panic");
     assert_eq!(app.preedit("editor"), None);
 }
+
+#[component]
+fn FailingCommitBranch() -> MountResult<MountPlan> {
+    Err(MountError::Component("flush boom"))
+}
+
+#[component]
+fn CommitFlushFailure() -> MountResult<MountPlan> {
+    let draft = signal(String::new());
+    let open = signal(false);
+    let when = memo(move || open.get());
+    view! {
+        <view>
+            <text-input
+                aria:label="editor"
+                value={draft}
+                on:compositionend={move |_event: &mut CompositionEvent| -> Result<(), HandlerError> {
+                    // 处理器先写一次合法的事件期状态，再返回 Err；收尾 flush
+                    // 打开的 Show 分支挂载失败。
+                    open.set(true);
+                    Err(HandlerError::new("composition refused"))
+                }}
+            />
+            <Show when={when}><FailingCommitBranch /></Show>
+        </view>
+    }
+}
+
+#[test]
+fn compose_commit_keeps_the_composition_handler_report_when_the_flush_fails() {
+    let mut app = Runtime::new();
+    app.mount(|| view! { <CommitFlushFailure /> })
+        .expect("mount");
+    app.focus("editor").expect("focus the editor");
+    app.compose_start("editor").expect("start composition");
+    app.compose_update("editor", "ni")
+        .expect("update the preedit");
+
+    let report = app
+        .compose_commit("editor", "你")
+        .expect("the failed flush is reported in the turn instead of as an entry error");
+    assert_eq!(
+        report.errors(),
+        [
+            TurnError::HandlerFailed(HandlerError::new("composition refused")),
+            TurnError::FactoryFailed(MountError::Component("flush boom")),
+        ],
+        "the composition-end handler report survives the post-composition flush failure"
+    );
+}

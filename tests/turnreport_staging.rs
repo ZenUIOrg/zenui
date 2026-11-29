@@ -1536,3 +1536,327 @@ fn consecutive_row_window_turns_report_the_same_fault_and_recover() {
         app.texts()
     );
 }
+
+// ---- 嵌套 For 拒绝不能偷走外层作用域先前的写入标记 ----
+
+#[component]
+fn NestedForInWritingChildrenHost() -> MountResult<MountPlan> {
+    let store = note_store();
+    let open = signal(false);
+    let armed = signal(false);
+    let duplicate = signal(false);
+    let branch_store = store.clone();
+    let branch: ChildrenFactory = ChildrenFactory::from(move || {
+        // 分支 factory 可被重试多次；每次把 store 的克隆交给新的
+        // `Children` 闭包，外层保持 `Fn`。
+        let store = branch_store.clone();
+        Ok(MountPlan::new(vec![PlanNode::Children(Children::from(
+            move || {
+                if armed.get() {
+                    // 外层拟议结构（Show 分支）的受门写入；随后展开的嵌套
+                    // For 即使拒绝自己的投影，也不能把它消费掉。
+                    armed.set(true);
+                }
+                let rows = store.rows(AllNotes)?;
+                view! {
+                    <For each={rows} key={move |note: &Note| {
+                        if duplicate.get() { 7_u32 } else { note.key }
+                    }}>
+                        {move |row: RowView<Note>| view! {
+                            <text>{once(format!("nested-{}", row.get().text))}</text>
+                        }}
+                    </For>
+                }
+            },
+        ))]))
+    });
+    view! {
+        <view>
+            <button aria:label="seed" on:click={move || {
+                let _ = store.insert(Note { key: 1, text: String::from("a") });
+                let _ = store.insert(Note { key: 2, text: String::from("b") });
+            }}>"seed"</button>
+            <button aria:label="arm" on:click={move || armed.set(true)}>"arm"</button>
+            <button aria:label="disarm" on:click={move || armed.set(false)}>"disarm"</button>
+            <button aria:label="duplicate" on:click={move || duplicate.set(true)}>"duplicate"</button>
+            <button aria:label="unique" on:click={move || duplicate.set(false)}>"unique"</button>
+            <button aria:label="open" on:click={move || open.set(true)}>"open"</button>
+            <ShowSlot when={memo(move || open.get())} branch={branch} />
+        </view>
+    }
+}
+
+#[test]
+fn a_nested_for_rejection_does_not_steal_the_enclosing_write_marker() {
+    let mut app = Runtime::new();
+    app.mount(|| view! { <NestedForInWritingChildrenHost /> })
+        .expect("mount");
+    app.click_label("seed").expect("seed");
+    app.click_label("arm").expect("arm the outer staging write");
+    app.click_label("duplicate")
+        .expect("make the nested projection duplicate");
+
+    let report = app
+        .click_label("open")
+        .expect("the rejected write and the nested rejection share one turn");
+    assert_eq!(
+        report.errors(),
+        [TurnError::StructureWriteRejected],
+        "the enclosing staging write wins over the nested For's DuplicateKey"
+    );
+    assert!(
+        !app.texts().iter().any(|text| text.starts_with("nested-")),
+        "the proposed branch is not published: {:?}",
+        app.texts()
+    );
+
+    // 关掉外层写入后，同一嵌套投影错误按自己的类型报告；外层标记没有
+    // 被嵌套拒绝偷走，也没有残留到后续 turn。
+    let report = app
+        .click_label("disarm")
+        .expect("retry without the outer staging write");
+    assert_eq!(
+        report.errors(),
+        [TurnError::Reactive(ReactiveError::DuplicateKey)],
+        "the nested For rejection is reported as its own error once the write is gone"
+    );
+    assert!(
+        !app.texts().iter().any(|text| text.starts_with("nested-")),
+        "the duplicate projection still does not publish: {:?}",
+        app.texts()
+    );
+
+    let report = app
+        .click_label("unique")
+        .expect("retry with a healthy projection");
+    assert!(
+        report.is_ok(),
+        "the healthy nested For mounts cleanly: {:?}",
+        report.errors()
+    );
+    for text in ["nested-a", "nested-b"] {
+        assert!(
+            app.texts().iter().any(|value| value == text),
+            "{text} is mounted once the nested projection is healthy: {:?}",
+            app.texts()
+        );
+    }
+}
+
+#[test]
+fn a_healthy_nested_for_keeps_the_enclosing_write_rejection() {
+    let mut app = Runtime::new();
+    app.mount(|| view! { <NestedForInWritingChildrenHost /> })
+        .expect("mount");
+    app.click_label("seed").expect("seed");
+    app.click_label("arm").expect("arm the outer staging write");
+
+    let report = app
+        .click_label("open")
+        .expect("the staging write is contained in its own turn");
+    assert_eq!(
+        report.errors(),
+        [TurnError::StructureWriteRejected],
+        "a healthy nested For cannot mask the enclosing staging write"
+    );
+    assert!(
+        !app.texts().iter().any(|text| text.starts_with("nested-")),
+        "the proposed branch is not published: {:?}",
+        app.texts()
+    );
+
+    let report = app
+        .click_label("disarm")
+        .expect("disarm the outer staging write");
+    assert!(
+        report.is_ok(),
+        "the branch mounts once the write is gone: {:?}",
+        report.errors()
+    );
+    for text in ["nested-a", "nested-b"] {
+        assert!(
+            app.texts().iter().any(|value| value == text),
+            "{text} is mounted after the clean retry: {:?}",
+            app.texts()
+        );
+    }
+}
+
+// ---- 已提交行的 Show 不继承被拒绝 For 的标记 ----
+
+#[component]
+fn CommittedShowRowsHost() -> MountResult<MountPlan> {
+    let store = note_store();
+    let rows = store.rows(AllNotes)?;
+    let open = signal(false);
+    let armed = signal(false);
+    let seed_store = store.clone();
+    let go_store = store.clone();
+    view! {
+        <view>
+            <button aria:label="seed" on:click={move || {
+                let _ = seed_store.insert(Note { key: 1, text: String::from("a") });
+                let _ = seed_store.insert(Note { key: 2, text: String::from("b") });
+            }}>"seed"</button>
+            <button aria:label="arm" on:click={move || armed.set(true)}>"arm"</button>
+            <button aria:label="disarm" on:click={move || armed.set(false)}>"disarm"</button>
+            <button aria:label="go" on:click={move || {
+                open.set(true);
+                let _ = go_store.insert(Note { key: 3, text: String::from("c") });
+            }}>"go"</button>
+            <For each={rows} key={move |note: &Note| {
+                if armed.get() {
+                    // 本次 For 求值期间被拒绝的受门写入；投影随后因重复 key
+                    // 被拒绝，已提交行的 Show 不能继承这个标记。
+                    open.set(true);
+                    7_u32
+                } else {
+                    note.key
+                }
+            }}>
+                {move |row: RowView<Note>| view! {
+                    <view>
+                        <text>{once(format!("row-{}", row.key()))}</text>
+                        <Show when={open}><text>"branch"</text></Show>
+                    </view>
+                }}
+            </For>
+        </view>
+    }
+}
+
+#[test]
+fn committed_rows_open_their_show_branches_when_the_for_projection_is_rejected() {
+    let mut app = Runtime::new();
+    app.mount(|| view! { <CommittedShowRowsHost /> })
+        .expect("mount");
+    app.click_label("seed").expect("seed");
+    assert_eq!(app.for_items().len(), 2, "two committed rows");
+    app.click_label("arm").expect("arm the key selector");
+
+    let report = app
+        .click_label("go")
+        .expect("the duplicate projection and the committed branches share one turn");
+    assert_eq!(
+        report.errors(),
+        [TurnError::Reactive(ReactiveError::DuplicateKey)],
+        "the For rejection is reported; the key selector's write ends with it"
+    );
+    let texts = app.texts();
+    assert_eq!(
+        texts
+            .iter()
+            .filter(|text| text.as_str() == "branch")
+            .count(),
+        2,
+        "both committed rows open their Show branch: {texts:?}"
+    );
+    assert!(
+        !texts.iter().any(|text| text == "row-3"),
+        "the rejected projection does not publish the fresh row: {texts:?}"
+    );
+
+    let report = app
+        .click_label("disarm")
+        .expect("the pending projection mounts once the selector is clean");
+    assert!(
+        report.is_ok(),
+        "the recovery turn is clean: {:?}",
+        report.errors()
+    );
+    assert_eq!(
+        app.for_items().len(),
+        3,
+        "the fresh row mounts once the keys are unique"
+    );
+    assert!(
+        app.texts().iter().any(|text| text == "row-3"),
+        "the fresh row is presented: {:?}",
+        app.texts()
+    );
+}
+
+// ---- panic 优先于同一 staging 作用域的写入拒绝 ----
+
+#[component]
+fn PanicAfterStagingWriteHost() -> MountResult<MountPlan> {
+    let store = note_store();
+    let rows = store.rows(AllNotes)?;
+    let armed = signal(false);
+    let probe = signal(0_u32);
+    let seed_store = store.clone();
+    let grow_store = store.clone();
+    view! {
+        <view>
+            <button aria:label="seed" on:click={move || {
+                let _ = seed_store.insert(Note { key: 1, text: String::from("a") });
+            }}>"seed"</button>
+            <button aria:label="arm" on:click={move || armed.set(true)}>"arm"</button>
+            <button aria:label="disarm" on:click={move || armed.set(false)}>"disarm"</button>
+            <button aria:label="grow" on:click={move || {
+                let _ = grow_store.insert(Note { key: 2, text: String::from("boom") });
+            }}>"grow"</button>
+            <button aria:label="probe" on:click={move || probe.set(probe.get() + 1)}>"probe"</button>
+            <For each={rows} key={|note: &Note| note.key}>
+                {move |row: RowView<Note>| -> MountResult<MountPlan> {
+                    if armed.get() && row.get().text == "boom" {
+                        // 受门写入被拒绝后 panic：panic 优先，标记只被消费。
+                        armed.set(false);
+                        panic!("row factory boom");
+                    }
+                    view! { <text>{once(row.key().to_string())}</text> }
+                }}
+            </For>
+        </view>
+    }
+}
+
+#[test]
+fn a_staging_write_followed_by_a_panic_reports_only_the_panic() {
+    let mut app = Runtime::new();
+    app.mount(|| view! { <PanicAfterStagingWriteHost /> })
+        .expect("mount");
+    app.click_label("seed").expect("seed");
+    app.click_label("arm").expect("arm the staging write");
+
+    let report = app
+        .click_label("grow")
+        .expect("the factory panic is contained in the turn report");
+    assert!(
+        matches!(
+            report.errors(),
+            [TurnError::FactoryPanicked(panic)] if panic.message() == "row factory boom"
+        ),
+        "the panic wins and the consumed write marker is not a second error: {:?}",
+        report.errors()
+    );
+    assert_eq!(
+        app.texts()
+            .iter()
+            .filter(|text| text.as_str() == "2")
+            .count(),
+        0,
+        "the panicking row is not published: {:?}",
+        app.texts()
+    );
+
+    let report = app
+        .click_label("disarm")
+        .expect("the next turn ends the staging write");
+    assert!(
+        report.is_ok(),
+        "no marker or panic survives the next turn: {:?}",
+        report.errors()
+    );
+    assert!(
+        app.texts().iter().any(|text| text == "2"),
+        "the pending row mounts after the factory is healthy: {:?}",
+        app.texts()
+    );
+    let report = app.click_label("probe").expect("probe");
+    assert!(
+        report.is_ok(),
+        "later turns stay clean: {:?}",
+        report.errors()
+    );
+}

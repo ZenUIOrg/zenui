@@ -203,10 +203,12 @@ impl Error for TaskError {}
 /// 一次 `drive_tasks` 批次的交付报告。
 ///
 /// 每个批次是一个 Delivery turn：后续 step 在首个失败处停止，已提交的写入
-/// 在批次末统一 flush。continuation 失败、上下文 fault、写入错误与批次末
-/// flush 错误都保留在 `errors` 中，调用方读取报告而不是把它当成会话级错误。
-/// 失败停止只作用于本批次：未运行到的 step 留在队列里，由下一次批次继续；
-/// 失败不设置持久闩锁，也不会回滚已交付的 step。
+/// 在批次末统一 flush。continuation 失败、上下文 fault、写入错误、批次末
+/// flush 错误，以及批次末焦点/blur 处理器的 `Err`/panic 与预算超限都保留在
+/// `errors` 中，调用方读取报告而不是把它当成会话级错误。失败停止只作用于
+/// 本批次：未运行到的 step 留在队列里，由下一次批次继续；失败不设置持久
+/// 闩锁，也不会回滚已交付的 step。`FieldFault`/`CleanupPanicked` 的批次聚合
+/// 与批次内排队 Intent 的同批次 drain 仍属于 #404。
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct DeliveryReport {
     pub delivered: usize,
@@ -923,16 +925,19 @@ impl Runtime {
                     report.push_error(error);
                 }
                 // 一次多树 flush 的其余失败树与未消费的 staging 写入也属于
-                // 本批次；不能随 `end_turn_scope` 静默清空。批次报告只承载
-                // `MountError`；`FieldFault`/`CleanupPanicked` 的批次聚合
-                // 属于 Delivery 错误通道的后续工作（#404）。
+                // 本批次；不能静默清空。
                 for error in with_state(State::take_turn_extras) {
                     report.push_error(error);
                 }
             }
-            // Delivery 有自己的批次报告；结束 turn 错误归属，避免批次内的
-            // 读失败或 cleanup panic 被算到下一个无关 turn。
-            with_state(State::end_turn_scope);
+            // 批次末 flush 里焦点/blur 处理器的 `Err`/panic 与预算超限没有
+            // 独立的 `TurnReport`；批次报告是它们的错误通道。`FieldFault`/
+            // `CleanupPanicked` 的批次聚合与批次内排队 Intent 的同批次 drain
+            // 仍属于 #404：前者继续走 flush/诊断通道，后者留在队列里等下一次
+            // 能 drain 的 turn，不能在这里静默清除。
+            for error in with_state(State::finish_delivery_turn) {
+                report.push_error(error);
+            }
             Ok(report)
         })
     }

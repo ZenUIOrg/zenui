@@ -81,7 +81,7 @@ UIA provider 排入窗口动作队列的 Node 载荷：Invoke、Toggle、Replace
 _Avoid_: UIA command (when meaning the Node payload), native click
 
 **TurnReport**:
-一次 turn 的公开报告：`TurnOutcome`、错误列表、`RevealFlags` 与 `changed`。`changed` 只在呈现有效变化时为真；宿主据 outcome 决定是否执行原生默认动作，据 reveal 置位显露。`errors` 是本次 turn 的唯一错误通道：元素处理器、窗口命令、拖放、焦点/组合处理器、factory、flush 与预算失败都进入这里；入口错误只表达目标级拒绝。typed 变体包括 `HandlerFailed`/`HandlerPanicked`、`Reactive(ReactiveError)`（context/write/Store/重复 key）、`FactoryFailed`/`FactoryPanicked`、`CleanupPanicked`、`StructureWriteRejected`、`FieldFault`、`CloseConfirmationNotShown` 与 `BudgetExceeded`。一次多树 flush 的每个失败树都进入同一份报告，不只第一棵。
+一次 turn 的公开报告：`TurnOutcome`、错误列表、`RevealFlags` 与 `changed`。`changed` 只在呈现有效变化时为真；宿主据 outcome 决定是否执行原生默认动作，据 reveal 置位显露。`errors` 是本次 turn 的唯一错误通道：元素处理器、窗口命令、拖放、焦点/组合处理器、factory、flush 与预算失败都进入这里；入口错误只表达目标级拒绝。typed 变体包括 `HandlerFailed`/`HandlerPanicked`、`Reactive(ReactiveError)`（context/write/Store/重复 key）、`FactoryFailed`/`FactoryPanicked`、`CleanupPanicked`、`StructureWriteRejected`（受门 API `Signal::set`/Todo `Transaction::finish` 在结构 staging 中被拒绝；通用 `RowStore` 立即写入不在门内）、`FieldFault`、`CloseConfirmationNotShown` 与 `BudgetExceeded`。一次多树 flush 的每个失败树都进入同一份报告，不只第一棵。
 _Avoid_: event result, frame report
 
 **ReactiveError**:
@@ -105,7 +105,7 @@ turn 的 `consumed` 与 `prevent_default` 两个布尔结果；处理器、窗�
 _Avoid_: handler result, default action flag
 
 **DeliveryReport**:
-一次 `Runtime::drive_tasks` 批次的报告：`delivered`、`discarded` 与 `errors`。continuation 的 `MountError`、上下文 fault、写入错误与批次末 flush 错误都留在报告里；多树 flush 的每一棵失败树与未消费的结构写入标记都进入 `errors`，不只第一棵。批次在首个失败处停止后续 step，但已提交的写入仍按一次 flush 呈现。`FieldFault`/`CleanupPanicked` 的批次聚合属于 #404，代码注释显式记录该缺口。宿主把报告错误转成可恢复诊断，不结束会话。
+一次 `Runtime::drive_tasks` 批次的报告：`delivered`、`discarded` 与 `errors`。continuation 的 `MountError`、上下文 fault、写入错误、批次末 flush 错误，以及批次末焦点/blur 处理器的 `Err`/panic 与预算超限都留在报告里；多树 flush 的每一棵失败树与未消费的结构写入标记都进入 `errors`，不只第一棵。批次在首个失败处停止后续 step，但已提交的写入仍按一次 flush 呈现。`FieldFault`/`CleanupPanicked` 的批次聚合与批次内排队 Intent 的同批次 drain 属于 #404，代码注释显式记录该缺口。宿主把报告错误转成可恢复诊断，不结束会话。
 _Avoid_: task report, wake result
 
 **effective change**:

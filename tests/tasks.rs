@@ -1399,3 +1399,64 @@ fn simultaneous_close_epochs_resume_independently_and_report_the_last_snapshot()
     );
     assert!(!harness.app.has_ready_delivery());
 }
+
+#[component]
+fn DeliveryBlurProbe(victim_gone: Signal<bool>) -> MountResult<MountPlan> {
+    let disabled = memo(move || victim_gone.get());
+    view! {
+        <view>
+            <button
+                aria:label="victim"
+                disabled={disabled}
+                on:blur={move |_event: &mut BlurEvent| -> Result<(), HandlerError> {
+                    Err(HandlerError::new("batch blur refused"))
+                }}
+            >"Victim"</button>
+        </view>
+    }
+}
+
+#[test]
+fn a_delivery_batch_reports_a_batch_end_blur_handler_error() {
+    let mut app = Runtime::new();
+    let gone = app.setup(|| signal(false)).expect("application setup");
+    app.open_window("main", move |_| {
+        view! { <DeliveryBlurProbe victim_gone={gone} /> }
+    })
+    .expect("open the blur probe window");
+    app.focus("victim").expect("focus the victim");
+
+    let task = app
+        .spawn_task(app.task_scope(), |_| ())
+        .expect("spawn a task");
+    app.task_done(task, move |_| {
+        // 批次末 flush 会禁用仍聚焦的控件，焦点结算随即运行 on:blur。
+        gone.set(true);
+        Ok(())
+    })
+    .expect("task continuation");
+    app.wait_for_tasks();
+
+    let report = app.drive_tasks().expect("the batch report");
+    assert_eq!(report.delivered, 1);
+    assert_eq!(
+        report.errors(),
+        [MountError::HandlerFailed(HandlerError::new(
+            "batch blur refused"
+        ))],
+        "the batch-end blur handler error belongs to the delivery report"
+    );
+    assert_eq!(
+        app.focused(),
+        None,
+        "the disabled target blurs and focus settles"
+    );
+
+    // 报错后批次状态已经结束：下一批次不会继承该错误。
+    let report = app.drive_tasks().expect("the next batch is clean");
+    assert!(
+        report.is_ok(),
+        "the aggregated error does not leak into the next batch: {:?}",
+        report.errors()
+    );
+}

@@ -437,8 +437,9 @@ impl TurnBudget {
 
 /// 一个 turn 的运行时计数与暂存的处理器错误。
 ///
-/// 处理器错误在事件槽或焦点结算内部产生，最终统一并入该 turn 的
-/// [`TurnReport::errors`]；计数从 Idle 进入 turn 时清零。
+/// 处理器错误在事件槽或焦点结算内部产生；普通 turn 并入该 turn 的
+/// [`TurnReport::errors`]，Delivery 批次并入它的 `DeliveryReport`。
+/// 计数从 Idle 进入 turn 时清零。
 #[derive(Default)]
 struct TurnState {
     /// 本 turn 是否仍在结算；只有活动 turn 才把 flush 期间的
@@ -448,7 +449,7 @@ struct TurnState {
     window_requests: u32,
     structure_rounds: u32,
     budget_exceeded: bool,
-    pending_errors: Vec<TurnError>,
+    pending_errors: Vec<PendingHandlerError>,
     /// 本 turn 绑定读取失败；收尾时按值去重并入报告。
     field_faults: Vec<ReadFault>,
     /// 本 turn 被捕获的 cleanup panic；清理链继续执行。
@@ -461,6 +462,33 @@ struct TurnState {
     draining_intents: bool,
 }
 
+/// 没有独立报告可写的处理器结果。
+///
+/// 焦点/blur 与组合取消等结算内部的 handler 结果先暂存在 turn 里，收尾时
+/// 按通道转换：[`TurnReport`] 用 [`TurnError`]，Delivery 批次用
+/// [`MountError`]（批次报告的错误类型）。保留 typed 结果而不是就地压成
+/// 字符串，两个通道都无需再解析文本。
+enum PendingHandlerError {
+    Failed(HandlerError),
+    Panicked(PanicInfo),
+}
+
+impl PendingHandlerError {
+    fn into_turn_error(self) -> TurnError {
+        match self {
+            Self::Failed(error) => TurnError::HandlerFailed(error),
+            Self::Panicked(panic) => TurnError::HandlerPanicked(panic),
+        }
+    }
+
+    fn into_mount_error(self) -> MountError {
+        match self {
+            Self::Failed(error) => MountError::HandlerFailed(error),
+            Self::Panicked(panic) => MountError::HandlerPanicked(panic),
+        }
+    }
+}
+
 /// turn 内出现的用户错误；写入已保留，错误不静默丢弃。
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub enum TurnError {
@@ -471,7 +499,9 @@ pub enum TurnError {
     FactoryFailed(MountError),
     FactoryPanicked(PanicInfo),
     CleanupPanicked(PanicInfo),
-    /// 结构 turn 的 factory/staging 尝试写入；模型与已挂载树都不改变。
+    /// 结构 staging 的受门写入（`Signal::set`、Todo `Transaction::finish`）
+    /// 被拒绝；该写入不改变模型，拟议结构不发布。通用 `RowStore` 的立即
+    /// 写入不经过写入门，同一 turn 里仍可能提交。
     StructureWriteRejected,
     /// 绑定读取失败；最后已提交值保留。
     FieldFault(ReadFault),
@@ -1385,10 +1415,16 @@ pub(crate) struct State {
     /// 是否处理过这次编辑。
     pub(crate) field_writes: BTreeMap<crate::node::FieldKey, u64>,
     pub(crate) write_error: Option<WriteError>,
-    /// 结构 staging（`Phase::Binding` 或显式 staging 作用域，非 cleanup、
-    /// 非只读作用域）尝试写入；第一个被拒绝的操作。拟议结构在发布前据此
-    /// 整批失败。
+    /// 不属于任何拟议结构作用域（`Phase::Binding` 的普通求值）的 staging
+    /// 写入；第一个被拒绝的操作。拟议结构在发布前据此整批失败。
     pub(crate) structure_write: Option<&'static str>,
+    /// 拟议结构作用域的写入标记栈。
+    ///
+    /// 每一层 Show 分支、For 求值与组件 setup 在开始时压入自己的槽；写入
+    /// 拒绝记录到最内层槽。作用域退出时把未消费的标记并入父槽（或上面的
+    /// `structure_write`），由外层发布前检查或 turn 收尾报告。嵌套作用域
+    /// 因此只消费自己求值期间记录的标记，不能偷走外层作用域先前的拒绝。
+    pub(crate) structure_write_scopes: Vec<Option<&'static str>>,
     /// 显式结构 staging 作用域深度。
     ///
     /// Show/For 的拟议结构不只包含 factory 调用本身：factory 返回的
@@ -1599,9 +1635,10 @@ pub struct RefreshReport {
     faults: Vec<ReadFault>,
     /// 本次刷新遇到的失败树，按树顺序。
     ///
-    /// 每一棵失败的树都在这里，不只第一棵；失败树的结构提交仍保持
-    /// turn/刷新前的已提交状态。前置条件错误（没有已提交界面）仍由
-    /// [`Runtime::refresh`] 的 `Err` 表达。
+    /// 每一棵失败的树都在这里，不只第一棵。树内被拒绝的拟议结构不发布，
+    /// 该结构保持 turn/刷新前的已提交状态；同一棵树里已经成功的结构提交
+    /// 与值绑定仍会呈现，其它树照常刷新。前置条件错误（没有已提交界面）
+    /// 仍由 [`Runtime::refresh`] 的 `Err` 表达。
     errors: Vec<MountError>,
     /// 本次刷新增量产生的开发诊断。
     diagnostics: Vec<RuntimeDiagnostic>,
@@ -1628,8 +1665,9 @@ impl RefreshReport {
 
     /// 本次刷新失败的树，按树顺序；每一棵都在这里，不只第一棵。
     ///
-    /// 失败树自身的结构保持已提交状态（拟议结构未发布），其它树照常
-    /// 刷新。绑定读取失败单独由 [`RefreshReport::faults`] 报告。
+    /// 失败树里被拒绝的拟议结构不发布、保持其已提交状态；同一棵树中先
+    /// 完成的结构提交与值绑定仍然有效，其它树照常刷新。绑定读取失败单独
+    /// 由 [`RefreshReport::faults`] 报告。
     pub fn errors(&self) -> &[MountError] {
         &self.errors
     }
@@ -2025,6 +2063,7 @@ impl State {
             field_writes: BTreeMap::new(),
             write_error: None,
             structure_write: None,
+            structure_write_scopes: Vec::new(),
             structure_staging: 0,
             refresh_errors: Vec::new(),
             todo_store: todo_store.clone(),
@@ -3009,25 +3048,39 @@ impl State {
     /// 结构写入只记录这里，不再同时写 `fault`/`write_error`：调用方会把
     /// 它转成 [`TurnError::StructureWriteRejected`]，同一写入无需再以
     /// Context 错误重复报告。
+    ///
+    /// 标记写进当前最内层的拟议结构作用域；没有作用域时写进 turn 级的
+    /// `structure_write`。作用域归属让嵌套拒绝只消费自己求值期间的标记。
     pub(crate) fn note_rejected_write(&mut self, operation: &'static str) -> bool {
         if self.disposing > 0 {
             return false;
         }
         if self.structure_staging > 0 {
-            self.structure_write.get_or_insert(operation);
+            self.record_structure_write(operation);
             return true;
         }
         if self.read_only > 0 {
             return false;
         }
         if self.phase == Phase::Binding {
-            self.structure_write.get_or_insert(operation);
+            self.record_structure_write(operation);
             return true;
         }
         false
     }
 
-    /// 取走结构 staging 的写入标记。
+    fn record_structure_write(&mut self, operation: &'static str) {
+        match self.structure_write_scopes.last_mut() {
+            Some(frame) => {
+                frame.get_or_insert(operation);
+            }
+            None => {
+                self.structure_write.get_or_insert(operation);
+            }
+        }
+    }
+
+    /// 取走 turn 级的结构写入标记（不在任何拟议结构作用域内）。
     ///
     /// 标记由写入门单独维护；其它操作留下的 `fault`/`write_error` 保持
     /// 原样，避免把同一 staging 作用域里的另一个 typed 错误一并吞掉。
@@ -3039,9 +3092,10 @@ impl State {
     /// 取走 Delivery 批次收尾仍未消费的 flush 错误。
     ///
     /// 多树 flush 的第一棵经返回值传播，其余在 `turn.extra_flush_errors`；
-    /// 批次报告在结束 turn 归属前把它们全部收走，不能随 `end_turn_scope`
-    /// 清空。其余 typed turn 错误（`FieldFault`/`CleanupPanicked` 的批次
-    /// 汇总）属于 Delivery 错误通道的后续工作（#404）。
+    /// 批次报告在结束 turn 归属前把它们全部收走，不能静默清空。批次末
+    /// 处理器错误与预算超限由 [`State::finish_delivery_turn`] 收走；
+    /// `FieldFault`/`CleanupPanicked` 的批次聚合与批次内排队 Intent 的
+    /// 同批次 drain 属于 #404。
     pub(crate) fn take_turn_extras(&mut self) -> Vec<MountError> {
         let mut extras = std::mem::take(&mut self.turn.extra_flush_errors);
         if let Some(error) = self.take_structure_write() {
@@ -3050,13 +3104,14 @@ impl State {
         extras
     }
 
-    /// 结束一个不返回 [`TurnReport`] 的 turn（例如 Delivery 批次或直接原语
-    /// 的提前返回）。
+    /// 结束一个没有收尾报告的直接原语 turn（提前返回、`set_row_windows`
+    /// 失败批次）。
     ///
-    /// 批次报告有自己的错误通道；这里丢弃只属于 turn 报告的错误归属，
-    /// 避免它们被算到下一个无关 turn。cleanup panic 仍保留在开发诊断里。
-    /// 暂存的 handler 错误与排队 Intent 同样属于这个 turn：没有收尾报告的
-    /// 路径不能让它们在同一次公开刷新里复活，或者留给下一次无关 turn 执行。
+    /// 这些路径没有 [`TurnReport`] 可写；暂存的 handler 错误与排队 Intent
+    /// 属于这个被放弃的 turn，不能让它们在同一次公开刷新里复活，也不能
+    /// 留给下一次无关 turn 执行。cleanup panic 仍保留在开发诊断里。
+    /// Delivery 批次不能用这个入口：它有自己的 `DeliveryReport` 通道，
+    /// 由 [`State::finish_delivery_turn`] 收走可报告的错误。
     pub(crate) fn end_turn_scope(&mut self) {
         self.turn.active = false;
         self.turn.pending_errors.clear();
@@ -3064,8 +3119,35 @@ impl State {
         self.turn.cleanup_panics.clear();
         self.turn.extra_flush_errors.clear();
         self.turn.queued_intents.clear();
+        self.turn.budget_exceeded = false;
         // 没有被任一 staging 检查或批次报告消费的标记不能留给下一个 turn。
         self.structure_write = None;
+        self.structure_write_scopes.clear();
+    }
+
+    /// 结束一个 Delivery 批次，返回可并入 `DeliveryReport` 的错误。
+    ///
+    /// 批次末 flush 会运行焦点/blur 处理器；它们的 `Err`/panic 与预算超限
+    /// 没有独立 [`TurnReport`] 可写，但批次报告是它们的错误通道，不能像
+    /// 直接原语的提前返回那样静默清空。`FieldFault`/`CleanupPanicked` 的
+    /// 批次聚合与批次内排队 Intent 的同批次 drain 仍属于 #404：前者继续
+    /// 走各自的 flush/诊断通道，后者留在队列里交给下一次能 drain 的 turn，
+    /// 不在这里丢弃。
+    pub(crate) fn finish_delivery_turn(&mut self) -> Vec<MountError> {
+        let mut errors = Vec::new();
+        for error in self.turn.pending_errors.drain(..) {
+            errors.push(error.into_mount_error());
+        }
+        if std::mem::take(&mut self.turn.budget_exceeded) {
+            errors.push(MountError::BudgetExceeded);
+        }
+        self.turn.active = false;
+        self.turn.field_faults.clear();
+        self.turn.cleanup_panics.clear();
+        self.turn.extra_flush_errors.clear();
+        self.structure_write = None;
+        self.structure_write_scopes.clear();
+        errors
     }
 
     /// 记录一个被捕获的 cleanup panic；同一消息只上报一次。
@@ -3555,8 +3637,10 @@ impl State {
         self.turn.cleanup_panics.clear();
         self.turn.extra_flush_errors.clear();
         // 未被消费的 staging 写入标记同上：它属于上一个 turn 的 flush，
-        // 不能让下一次无关 turn 在开头把旧标记当成新错误。
+        // 不能让下一次无关 turn 在开头把旧标记当成新错误。作用域栈正常
+        // 情况下已经为空；防御性清空只针对 unwind 穿过带借用析构的路径。
         self.structure_write = None;
+        self.structure_write_scopes.clear();
         // 上一次 turn 的 drain 若因内部 panic 中断，下一 turn 仍必须能继续。
         self.turn.draining_intents = false;
     }
@@ -5444,6 +5528,67 @@ impl Drop for StructureStagingGuard {
     }
 }
 
+/// 一层拟议结构的写入标记作用域。
+///
+/// Show 分支、For 求值与组件 setup 在运行用户代码前 `enter()`，在发布或
+/// 失败检查点用 `take()` 只取自己这层记录的标记。退出（含 unwind）时把
+/// 未消费的标记并入父作用域或 turn 级标记；因此嵌套作用域不会把外层先前
+/// 的拒绝当成自己的，也不会让外层丢掉该拒绝。
+struct StructureWriteScope {
+    /// 压入本层之后的作用域栈深度，用于校验 LIFO 消费。
+    depth: usize,
+}
+
+impl StructureWriteScope {
+    fn enter() -> Self {
+        let depth = with_state(|state| {
+            state.structure_write_scopes.push(None);
+            state.structure_write_scopes.len()
+        });
+        Self { depth }
+    }
+
+    /// 取走本作用域记录的第一个写入拒绝；没有标记时返回 `None`。
+    fn take(&self) -> Option<MountError> {
+        with_state(|state| {
+            debug_assert_eq!(
+                state.structure_write_scopes.len(),
+                self.depth,
+                "structure-write scopes must be consumed in LIFO order"
+            );
+            let operation = state.structure_write_scopes.last_mut()?.take()?;
+            Some(MountError::StructureWriteRejected { operation })
+        })
+    }
+
+    /// 放弃本作用域的标记（例如行集投影失败已经拒绝了拟议行集）。
+    fn discard(&self) {
+        let _ = self.take();
+    }
+}
+
+impl Drop for StructureWriteScope {
+    fn drop(&mut self) {
+        with_state(|state| {
+            // 作用域栈被 turn 边界防御性清空后，析构不能再误弹别人的槽。
+            if state.structure_write_scopes.len() != self.depth {
+                return;
+            }
+            let Some(marker) = state.structure_write_scopes.pop().flatten() else {
+                return;
+            };
+            match state.structure_write_scopes.last_mut() {
+                Some(parent) => {
+                    parent.get_or_insert(marker);
+                }
+                None => {
+                    state.structure_write.get_or_insert(marker);
+                }
+            }
+        });
+    }
+}
+
 /// 挂载/刷新期间指定元素归属的树；Drop 恢复调用前的上下文。
 struct TreeContextGuard {
     previous: Option<TreeSlot>,
@@ -5782,6 +5927,11 @@ fn turn_error_from_mount(error: MountError) -> TurnError {
             TurnError::Reactive(ReactiveError::WrongStore { expected, found })
         }
         MountError::DuplicateKey => TurnError::Reactive(ReactiveError::DuplicateKey),
+        // 批次报告的错误变体只用于 `DeliveryReport`；若它们出现在 turn
+        // 通道，保留 handler/budget 的 typed 语义。
+        MountError::HandlerFailed(error) => TurnError::HandlerFailed(error),
+        MountError::HandlerPanicked(panic) => TurnError::HandlerPanicked(panic),
+        MountError::BudgetExceeded => TurnError::BudgetExceeded(TurnBudget::DEFAULT),
         // 其余 typed 失败都来自拟议结构（Show/For 分支或行）的挂载；turn
         // 边界按文档的 factory 契约归为 FactoryFailed，并保留内层错误。
         error @ (MountError::MissingProp(_)
@@ -6113,6 +6263,7 @@ impl Runtime {
             state.fault = None;
             state.write_error = None;
             state.structure_write = None;
+            state.structure_write_scopes.clear();
             state.refresh_errors.clear();
         }
         result
@@ -6132,6 +6283,7 @@ impl Runtime {
             state.fault = None;
             state.write_error = None;
             state.structure_write = None;
+            state.structure_write_scopes.clear();
             state.refresh_errors.clear();
         });
         if let Some(mut nodes) = tree {
@@ -8307,6 +8459,11 @@ impl Runtime {
                 let component_node = with_state(|state| {
                     state.register_node(NodeKindTag::Component, owner, parent_node)
                 });
+                // 组件 setup 与它返回计划的展开是一个独立的拟议结构作用域：
+                // setup 里的写入拒绝由组件自己的检查点消费，不会偷走外层
+                // Show/For proposal 先前的标记。成功挂载后未消费的标记在
+                // 作用域退出时并入父作用域，由外层发布前检查报告。
+                let write_scope = StructureWriteScope::enter();
                 let mounted = with_owner(owner, || {
                     let _phase = PhaseGuard::enter(Phase::Setup);
                     catch_panic(plan.mount)
@@ -8315,7 +8472,7 @@ impl Runtime {
                 // 拒绝必须先于 setup 返回值处理：`?` 传播会把同一个拒绝误报
                 // 为 Reactive(Write(Context))，忽略返回值则完全丢失。用户
                 // panic 仍然按 panic 报告，标记只被消费。
-                let structure_write = with_state(State::take_structure_write);
+                let structure_write = write_scope.take();
                 let fault = with_state(|state| state.fault.take());
                 let plan = match mounted {
                     Ok(Ok(plan)) => match structure_write {
@@ -8342,13 +8499,10 @@ impl Runtime {
                     Ok(children) => children,
                     Err(error) => {
                         // setup 返回计划后才展开的 Children/Factory 节点与嵌套
-                        // setup 同样在 staging 里；它们失败的同一作用域里已记录
-                        // 的写入拒绝优先于这个错误（panic 除外）。
-                        let structure_write = with_state(|state| {
-                            state.dispose_owner(owner);
-                            state.take_structure_write()
-                        });
-                        return Err(structure_failure(error, structure_write));
+                        // setup 同样在本组件作用域里；它们失败的同一作用域里
+                        // 已记录的写入拒绝优先于这个错误（panic 除外）。
+                        with_state(|state| state.dispose_owner(owner));
+                        return Err(structure_failure(error, write_scope.take()));
                     }
                 };
                 let id = with_state(|state| {
@@ -8404,14 +8558,14 @@ impl Runtime {
                 });
                 let speculation = with_state(|state| state.mark_speculation());
                 if let Err(error) = self.mount_refresh(|state| state.refresh_show(payload)) {
-                    // 挂载期分支预刷新同样在 staging 里；同作用域已记录的
-                    // 写入拒绝优先于预刷新返回的错误（panic 除外）。
-                    let structure_write = with_state(|state| {
+                    // refresh_show 自己的拟议作用域已经按拒绝优先结算；
+                    // 不能再消费外层作用域（或 turn 级）的标记，否则会把
+                    // 外层先前的拒绝算到这次挂载错误上。
+                    with_state(|state| {
                         state.rollback_speculation(speculation);
                         state.dispose_owner(owner);
-                        state.take_structure_write()
                     });
-                    return Err(structure_failure(error, structure_write));
+                    return Err(error);
                 }
                 Ok(MountedNode::Show(payload))
             }
@@ -8488,14 +8642,13 @@ impl Runtime {
                 });
                 let speculation = with_state(|state| state.mark_speculation());
                 if let Err(error) = self.mount_refresh(|state| state.refresh_for(payload)) {
-                    // 与 Show 相同：挂载期投影/行挂载失败时，同作用域已记录
-                    // 的写入拒绝优先（panic 除外）。
-                    let structure_write = with_state(|state| {
+                    // 与 Show 相同：refresh_for 自己的拟议作用域已经按拒绝
+                    // 优先结算；外层作用域先前的标记必须留给外层检查。
+                    with_state(|state| {
                         state.rollback_speculation(speculation);
                         state.dispose_owner(owner);
-                        state.take_structure_write()
                     });
-                    return Err(structure_failure(error, structure_write));
+                    return Err(error);
                 }
                 Ok(MountedNode::For(payload))
             }
@@ -9067,6 +9220,9 @@ impl Runtime {
             return Ok(());
         }
         show.structure_round = round;
+        // 本次 Show 求值的写入标记归属：从 `when` 求值到分支发布都属于同一
+        // 个拟议结构；嵌套 Show/For 与组件 setup 各有自己的作用域。
+        let write_scope = StructureWriteScope::enter();
         let node = show.node;
         let binding = show.when;
         let tree = with_state(|state| state.nodes.tree_of(node))
@@ -9189,7 +9345,7 @@ impl Runtime {
                 // 让拟议分支整批失败，旧分支保持挂载。用户 panic 优先于写入
                 // 标记（标记仍被消费，不能泄漏），返回的 Err 则让写入拒绝
                 // 胜出，避免 setup 的 `?` 把同一个拒绝误报成 Reactive(Write)。
-                let structure_write = with_state(State::take_structure_write);
+                let structure_write = write_scope.take();
                 let plan = match mounted {
                     Ok(Ok(plan)) => match structure_write {
                         Some(error) => {
@@ -9222,13 +9378,14 @@ impl Runtime {
                         // mount_plan 自身失败已经拒绝了拟议结构；同一作用域里
                         // 已记录的写入拒绝仍优先报告（panic 除外），不能让
                         // 后来的挂载错误把它降级成静默丢弃。
-                        let structure_write = with_state(|state| {
+                        with_state(|state| {
                             state.dispose_owner(owner);
                             state.rollback_speculation(speculation);
-                            state.take_structure_write()
                         });
-                        return self
-                            .reject_show_branch(show, structure_failure(error, structure_write));
+                        return self.reject_show_branch(
+                            show,
+                            structure_failure(error, write_scope.take()),
+                        );
                     }
                 };
                 Some(MountedBranch {
@@ -9254,14 +9411,13 @@ impl Runtime {
             if let Some(error) = failure {
                 // 预刷新失败已经拒绝拟议分支；同一分支展开里已记录的写入
                 // 拒绝优先于预刷新返回的错误（panic 除外）。
-                let structure_write = with_state(|state| {
+                with_state(|state| {
                     clear_history_in_nodes(state, &branch.children);
                     state.dispose_owner(branch.owner);
                     state.rollback_speculation(speculation);
                     state.unmounts += 1;
-                    state.take_structure_write()
                 });
-                return self.reject_show_branch(show, structure_failure(error, structure_write));
+                return self.reject_show_branch(show, structure_failure(error, write_scope.take()));
             }
         }
 
@@ -9269,7 +9425,7 @@ impl Runtime {
         // 发布前再检查一次。factory 之后才执行的 Children/Factory 节点、
         // 嵌套组件 setup 与预刷新里的嵌套结构都可能在早期检查之后写入。
         if replacement.is_some()
-            && let Some(error) = with_state(State::take_structure_write)
+            && let Some(error) = write_scope.take()
         {
             if let Some(branch) = &mut replacement {
                 with_state(|state| {
@@ -9320,16 +9476,18 @@ impl Runtime {
     ///
     /// 已提交行的嵌套结构仍要在这帧继续求值；同一次求值里的用户 key
     /// 选择器或 `FilterSpec::matches` 留下的写入拒绝随这次拒绝一起结束。
-    /// 这条提前返回发生在 `StructureStagingGuard` 之前，若不消费标记，
-    /// 它会在下一次公开刷新里冒充那一次刷新的首个错误，并让刷新在
-    /// 任何树被刷新之前中止。
+    /// 标记先于已提交行刷新被丢弃：已提交行的 Show/For 不是本次拟议结构，
+    /// 不能继承这次拒绝的标记。外层作用域先前的标记在更深的槽里，本层
+    /// 只消费自己求值期间的记录。这条提前返回若留下标记，它会在下一次
+    /// 公开刷新里冒充那一次刷新的首个错误，并让刷新在任何树被刷新之前中止。
     fn reject_for_rows(
         &mut self,
         for_node: &mut ForData,
+        write_scope: &StructureWriteScope,
         error: MountError,
     ) -> Result<(), MountError> {
+        write_scope.discard();
         let _ = self.refresh_committed_for_rows(for_node);
-        let _ = with_state(State::take_structure_write);
         Err(error)
     }
 
@@ -9346,6 +9504,10 @@ impl Runtime {
             return Ok(());
         }
         for_node.structure_round = round;
+        // 本次 For 求值的写入标记归属：行集来源、key 选择器、行 factory 与
+        // 行内嵌套结构都在这个作用域内。嵌套 Show/For 与组件 setup 各自
+        // 压入更深的作用域，只结算自己的标记。
+        let write_scope = StructureWriteScope::enter();
         let node = for_node.node;
         let tree = with_state(|state| state.nodes.tree_of(node))
             .expect("a mounted For node belongs to a tree");
@@ -9443,10 +9605,10 @@ impl Runtime {
                 expected: for_node.store,
                 found: rows.store(),
             };
-            return self.reject_for_rows(for_node, error);
+            return self.reject_for_rows(for_node, &write_scope, error);
         }
         if let Some(error) = source_error {
-            return self.reject_for_rows(for_node, error);
+            return self.reject_for_rows(for_node, &write_scope, error);
         }
         // 2) 投影变化时用驱动快照重建键映射：重复键在任何行挂载之前拒绝。
         // 同一份投影（含等价的独立 Arc）不重复运行用户 key 选择器。
@@ -9497,7 +9659,7 @@ impl Runtime {
             // 拟议行集被拒绝：已提交的行映射、窗口与 spacer 保持原样。
             // 拒绝本身的错误保持为第一个错误；key 选择器写入的标记随本次
             // 拒绝结束，不遗留到下一次刷新。
-            return self.reject_for_rows(for_node, error);
+            return self.reject_for_rows(for_node, &write_scope, error);
         }
         // total 来自行集快照本身；静态快照里已删除的行不挂载，但仍计入声明范围，
         // 窗口因此保留一个空槽而不是报错或回退。
@@ -9623,7 +9785,7 @@ impl Runtime {
                 // 行 factory 是结构 staging 的用户入口：返回 Ok 也不能带着
                 // 被拒绝的写入提交；返回 Err 时写入拒绝优先，避免 setup 的
                 // `?` 误报为 Reactive(Write)；用户 panic 优先于写入标记。
-                let structure_write = with_state(State::take_structure_write);
+                let structure_write = write_scope.take();
                 let plan = match mounted {
                     Ok(Ok(plan)) => match structure_write {
                         Some(error) => {
@@ -9652,7 +9814,7 @@ impl Runtime {
                 // 嵌套组件 setup 都在 factory 检查之后运行。行的拟议结构
                 // 完成后再检查一次；mount_plan 自身失败时消费标记，保留
                 // 首个错误（包括 panic）。
-                let structure_write = with_state(State::take_structure_write);
+                let structure_write = write_scope.take();
                 let children = match children {
                     Ok(children) => match structure_write {
                         Some(error) => {
@@ -9690,7 +9852,7 @@ impl Runtime {
         // 最后一道发布前检查：整批拟议行已经全部展开。任何在行检查之后
         // 才落下的 staging 写入都让本批不提交，错误留在同一个 turn。
         if rows.is_some()
-            && let Some(error) = with_state(State::take_structure_write)
+            && let Some(error) = write_scope.take()
         {
             mount_failure.get_or_insert(error);
         }
@@ -11241,8 +11403,14 @@ impl Runtime {
                 }
             };
             if let Err(error) = self.leave_event_phase() {
+                // 组合结束/`on:input` 的处理器报告已经写进 `report`；收尾
+                // flush 的错误与 `input()`/`apply_text_edit` 一样并入同一
+                // 份报告，不能把已记录的 HandlerFailed/HandlerPanicked 丢掉。
                 with_state(|state| abort_text_dispatch_if_current(state, node, element));
-                return Err(DispatchError::Command(error));
+                report.push_error(turn_error_from_mount(error));
+                self.drain_turn_state(&mut report);
+                finish_reveal(&mut report, tree, probe_before.as_ref());
+                return Ok(report);
             }
             with_state(|state| {
                 if state.element_is_current(element, node) {
@@ -11948,14 +12116,14 @@ impl Runtime {
                 state
                     .turn
                     .pending_errors
-                    .push(TurnError::HandlerFailed(error));
+                    .push(PendingHandlerError::Failed(error));
                 false
             }
             Err(panic) => {
                 state
                     .turn
                     .pending_errors
-                    .push(TurnError::HandlerPanicked(panic));
+                    .push(PendingHandlerError::Panicked(panic));
                 true
             }
         })
@@ -11970,7 +12138,10 @@ impl Runtime {
     /// 错误与预算超限并入报告，并结束这个 turn 的错误归属。
     fn drain_turn_state(&self, report: &mut TurnReport) {
         let (mut errors, exceeded, field, cleanup, extra, structure_write) = with_state(|state| {
-            let errors = std::mem::take(&mut state.turn.pending_errors);
+            let errors: Vec<TurnError> = std::mem::take(&mut state.turn.pending_errors)
+                .into_iter()
+                .map(PendingHandlerError::into_turn_error)
+                .collect();
             let exceeded = std::mem::take(&mut state.turn.budget_exceeded);
             let field = std::mem::take(&mut state.turn.field_faults);
             let cleanup = std::mem::take(&mut state.turn.cleanup_panics);

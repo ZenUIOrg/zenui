@@ -62,6 +62,13 @@ pub enum MountError {
         operation: &'static str,
     },
     Delivery(&'static str),
+    /// Delivery 批次收尾运行的焦点/blur 处理器返回 `Err`；批次报告保留
+    /// 原始 [`HandlerError`]，与 turn 报告的 `HandlerFailed` 同源。
+    HandlerFailed(HandlerError),
+    /// Delivery 批次收尾运行的焦点/blur 处理器 panic。
+    HandlerPanicked(PanicInfo),
+    /// Delivery 批次收尾的处理器/请求预算耗尽。
+    BudgetExceeded,
     Component(&'static str),
     Setup(&'static str),
     /// 用户闭包 panic 已被 contain；运行时状态已恢复，调用方可继续。
@@ -102,6 +109,9 @@ impl fmt::Display for MountError {
                 )
             }
             Self::Delivery(message) => f.write_str(message),
+            Self::HandlerFailed(error) => write!(f, "handler failed: {error}"),
+            Self::HandlerPanicked(panic) => write!(f, "handler panicked: {panic}"),
+            Self::BudgetExceeded => f.write_str("turn budget exhausted"),
             Self::Component(label) => write!(f, "component {label} rejected its mount"),
             Self::Setup(message) => f.write_str(message),
             Self::Panic(panic) => write!(f, "{panic}"),
