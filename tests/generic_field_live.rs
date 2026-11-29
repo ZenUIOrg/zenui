@@ -11,8 +11,10 @@
 //! 都不能结算后续 turn 的编辑；真实值变化不受 turn 归属限制，过期或 flush
 //! 内产生的真实写入仍到达已挂载编辑器并把它结算到已提交值，之后的编辑
 //! 不会以过期本地文本覆盖模型；turn 之外的直接等值写入经 `refresh()`
-//! 落实后也不结算上一 turn 遗留的本地文本；删除行后已挂载绑定报
-//! `FieldMissing` 并保留最后已提交值，删除帧之后丢弃行写入历史；卸载
+//! 落实后也不结算上一 turn 遗留的本地文本；删除行后已结算的挂载绑定报
+//! `FieldMissing` 并保留最后已提交值，有本地未提交编辑的编辑器按 ADR-0019
+//! 投递滞后保留本地文本直到卸载，删除帧的值阶段之后丢弃行写入历史（值阶段
+//! 未完成时保留到重试，结构错误不阻止已完成的清理）；卸载
 //! 最后一个编辑器时回收字段写入尝试（Store 继续存活），仍服务普通绑定的
 //! 失效代数保留到最后一个消费者离开；同键重建只得到新 `RowId`，旧句柄与
 //! 未注册字段的身份规则不变；普通文本绑定与文本输入 `value` 槽观察同一
@@ -371,6 +373,10 @@ fn deleting_a_row_faults_mounted_bindings_and_keeps_the_last_value() {
         storage.write_epoch_entries, 0,
         "the deletion's field epochs are purged after the value stage"
     );
+    assert_eq!(
+        storage.pending_row_purges, 0,
+        "the value stage settles the queued purge"
+    );
 
     let report = app.refresh().expect("the faulting bindings retry");
     assert!(
@@ -380,14 +386,483 @@ fn deleting_a_row_faults_mounted_bindings_and_keeps_the_last_value() {
     assert_eq!(text_of(&app, "fixed text"), "alpha");
     assert_eq!(editor_text(&app, "fixed editor").as_deref(), Some("alpha"));
     let storage = app.storage_report();
+    // 这条提交在第一次刷新已经丢弃；重试没有可重放的行，两个计数都
+    // 必须保持 0（如果重试重新排队，`pending_row_purges` 会先变 1）。
     assert_eq!(
         storage.field_write_entries, 0,
-        "a retry re-queues and re-purges the deleted row without leaving entries"
+        "a retry leaves no field attempt entry for the deleted row"
     );
     assert_eq!(
         storage.write_epoch_entries, 0,
         "a retry leaves no field epoch entry for the deleted row"
     );
+    assert_eq!(
+        storage.pending_row_purges, 0,
+        "a retry has no queued purge to settle"
+    );
+}
+
+/// 有本地未提交编辑的编辑器在行删除后按 ADR-0019 投递滞后保留本地文本。
+///
+/// `MissingRow` 是永久 fault，已提交值不变；编辑器看到的是同一次投递，
+/// 因此不是外部重置。本地文本随控件存在，卸载后消失；已结算的普通绑定
+/// 与编辑器仍保持最后已提交值。
+#[component]
+fn PendingEditDeleteNotes(store: RowStore<Note>, row: RowId) -> MountResult<MountPlan> {
+    let visible = signal(true);
+    let field = store.field::<String>(row, TEXT);
+    let text = field;
+    view! {
+        <view>
+            <Show when={visible}>
+                <text-input
+                    aria:label="pending delete editor"
+                    value={text}
+                    on:input={move |_value: String| {}}
+                />
+            </Show>
+            <text aria:label="pending delete text">{field}</text>
+            <button aria:label="unmount pending editor" on:click={move || visible.set(false)}>
+                "Unmount"
+            </button>
+        </view>
+    }
+}
+
+#[test]
+fn a_deleted_rows_pending_edit_keeps_the_local_text_until_unmount() {
+    let store = note_store();
+    let row = insert(&store, note(1, "alpha"));
+    let mut app = Runtime::new();
+    app.mount({
+        let store = store.clone();
+        move || view! { <PendingEditDeleteNotes store={store} row={row} /> }
+    })
+    .expect("mount the pending edit host");
+    let node = editor_node(&app, "pending delete editor");
+    app.focus_node(node).expect("focus the editor");
+    app.set_caret_node(node, 5).expect("caret at the end");
+
+    let report = app
+        .type_text_node(node, "X")
+        .expect("type into the mounted editor");
+    assert!(
+        report.errors().is_empty(),
+        "the edit turn completes: {:?}",
+        report.errors()
+    );
+    assert_eq!(
+        editor_text(&app, "pending delete editor").as_deref(),
+        Some("alphaX")
+    );
+    assert_eq!(
+        store.get(row).expect("the row").text,
+        "alpha",
+        "the local edit was not committed"
+    );
+
+    store.remove(row).expect("delete the row");
+    let report = app.refresh().expect("the deletion reaches the bindings");
+    let faults = field_faults(&report);
+    assert!(
+        faults.contains(&FieldError::MissingRow(row)),
+        "the deleted row is reported as MissingRow: {faults:?}"
+    );
+    assert_eq!(
+        editor_text(&app, "pending delete editor").as_deref(),
+        Some("alphaX"),
+        "ADR-0019 delivery lag keeps the pending local edit on a permanent MissingRow"
+    );
+    assert_eq!(
+        text_of(&app, "pending delete text"),
+        "alpha",
+        "settled bindings keep the last committed value"
+    );
+
+    // `MissingRow` 是永久 fault：再次刷新仍按投递滞后处理，不是外部重置。
+    let report = app.refresh().expect("the faulting binding retries");
+    assert!(
+        field_faults(&report).contains(&FieldError::MissingRow(row)),
+        "the binding keeps retrying the deleted row"
+    );
+    assert_eq!(
+        editor_text(&app, "pending delete editor").as_deref(),
+        Some("alphaX"),
+        "a retry does not turn the permanent fault into an external reset"
+    );
+
+    app.click_label("unmount pending editor")
+        .expect("the editor unmounts");
+    assert!(
+        app.presentation()
+            .expect("snapshot")
+            .find_label("pending delete editor")
+            .is_none(),
+        "the local text lives with the mounted widget"
+    );
+    assert_eq!(
+        text_of(&app, "pending delete text"),
+        "alpha",
+        "the surviving binding keeps the last committed value"
+    );
+}
+
+/// 同一个 turn 里删除行并插入一条会让 row factory 失败的新行。
+///
+/// 删除走 step 0，新行的 factory 在结构阶段失败；值阶段仍然完整执行，
+/// 用来验证「值阶段之后的错误不把删除留到重试」。
+#[component]
+fn DeleteWithStructureErrorNotes(
+    store: RowStore<Note>,
+    row: RowId,
+    armed: Rc<Cell<bool>>,
+) -> MountResult<MountPlan> {
+    let rows = store.rows(AllNotes)?;
+    let field = store.field::<String>(row, TEXT);
+    let write = store.clone();
+    let arm = Rc::clone(&armed);
+    let factory_armed = Rc::clone(&armed);
+    view! {
+        <view>
+            <button aria:label="delete with structure error" on:click={move || {
+                write.remove(row).expect("delete the row");
+                arm.set(true);
+                write.insert(note(3, "gamma")).expect("insert the failing row");
+            }}>"Delete"</button>
+            <text aria:label="structure error text">{field}</text>
+            <For each={rows} key={|note: &Note| note.key}>
+                {move |row: RowView<Note>| {
+                    if factory_armed.get() {
+                        return Err(MountError::Component("structure boom"));
+                    }
+                    view! {
+                        <text aria:label={once(format!("structure row {}", row.key()))}>
+                            {row.field::<String>(TEXT)}
+                        </text>
+                    }
+                }}
+            </For>
+        </view>
+    }
+}
+
+/// 删除与 memo 阶段 fault 同一 turn：flush 在值阶段之前结束。
+#[component]
+fn DeleteWithMemoFaultNotes(store: RowStore<Note>, row: RowId) -> MountResult<MountPlan> {
+    let trip = signal(false);
+    let sink = signal(0u32);
+    let write = store.clone();
+    let probe = memo(move || {
+        let tripped = trip.get();
+        if tripped {
+            // Memo 阶段写 Signal 非法：本轮 flush 在值阶段之前失败。
+            sink.set(0);
+        }
+        format!("memo fault {tripped}")
+    });
+    let field = store.field::<String>(row, TEXT);
+    view! {
+        <view>
+            <button aria:label="delete with memo fault" on:click={move || {
+                write.remove(row).expect("delete the row");
+                trip.set(true);
+            }}>"Delete"</button>
+            <button aria:label="heal memo fault" on:click={move || trip.set(false)}>"Heal"</button>
+            <text aria:label="memo fault probe">{probe}</text>
+            <text aria:label="memo fault field">{field}</text>
+        </view>
+    }
+}
+
+/// 结构错误在值阶段之后才返回；删除清理与已消费提交不应留到重试。
+///
+/// 修复前：结构错误让整次刷新提前返回，`pending_row_purges` 与字段条目
+/// 保留，重试再按 removed×fields 重放。
+#[test]
+fn a_structure_error_after_the_value_stage_settles_the_deletion() {
+    let store = note_store();
+    let row = insert(&store, note(1, "alpha"));
+    let armed = Rc::new(Cell::new(false));
+    let mut app = Runtime::new();
+    app.mount({
+        let store = store.clone();
+        let armed = Rc::clone(&armed);
+        move || view! { <DeleteWithStructureErrorNotes store={store} row={row} armed={armed} /> }
+    })
+    .expect("mount the structure error host");
+    assert_eq!(text_of(&app, "structure error text"), "alpha");
+
+    let report = app
+        .click_label("delete with structure error")
+        .expect("the structure error stays in the turn report");
+    assert!(
+        report
+            .errors()
+            .iter()
+            .any(|error| matches!(error, TurnError::FactoryFailed(_))),
+        "the failing branch is reported: {:?}",
+        report.errors()
+    );
+
+    let storage = app.storage_report();
+    assert_eq!(
+        storage.pending_row_purges, 0,
+        "the value stage completed before the structure error; the deletion is settled"
+    );
+    assert_eq!(
+        storage.field_write_entries, 0,
+        "the deletion attempts are purged after the value stage"
+    );
+    assert_eq!(
+        storage.write_epoch_entries, 0,
+        "the deleted row's field epochs are purged"
+    );
+
+    // 结构仍然失败时重试：日志已经丢弃，不得再次按删除行排队或推进代数。
+    let report = app
+        .refresh()
+        .expect("a structure error is reported, not fatal");
+    assert!(
+        report
+            .errors()
+            .iter()
+            .any(|error| matches!(error, MountError::FactoryFailed(_))),
+        "the failing branch is retried: {:?}",
+        report.errors()
+    );
+    let storage = app.storage_report();
+    assert_eq!(
+        storage.pending_row_purges, 0,
+        "a retry must not re-queue the already settled deletion"
+    );
+    assert_eq!(
+        storage.field_write_entries, 0,
+        "a retry must not re-apply the already settled attempts"
+    );
+    assert_eq!(storage.write_epoch_entries, 0);
+    assert_eq!(
+        text_of(&app, "structure error text"),
+        "alpha",
+        "the deleted row's surviving binding keeps its last committed value"
+    );
+}
+
+/// 值阶段之前失败时删除清理必须保留；重试完成值阶段后才结算。
+#[test]
+fn a_failed_flush_before_the_value_stage_keeps_the_deletion_for_the_retry() {
+    let store = note_store();
+    let row = insert(&store, note(1, "alpha"));
+    let mut app = Runtime::new();
+    app.mount({
+        let store = store.clone();
+        move || view! { <DeleteWithMemoFaultNotes store={store} row={row} /> }
+    })
+    .expect("mount the memo fault host");
+
+    let report = app
+        .click_label("delete with memo fault")
+        .expect("the fault is contained in the turn report");
+    assert!(
+        report.errors().iter().any(|error| matches!(
+            error,
+            TurnError::Reactive(ReactiveError::Context {
+                operation: "Signal::set",
+                ..
+            })
+        )),
+        "the memo fault ends the flush before the value stage: {:?}",
+        report.errors()
+    );
+    let storage = app.storage_report();
+    assert_eq!(
+        storage.pending_row_purges, 1,
+        "the value stage did not run; the deletion must wait for a retry"
+    );
+    assert_eq!(
+        storage.field_write_entries, 2,
+        "both registered fields keep their deletion attempts until the value stage"
+    );
+    assert_eq!(
+        storage.write_epoch_entries, 3,
+        "both field epochs plus the trip Signal write stay readable until the value stage"
+    );
+
+    let report = app
+        .click_label("heal memo fault")
+        .expect("the heal turn completes");
+    assert!(
+        !report
+            .errors()
+            .iter()
+            .any(|error| matches!(error, TurnError::Reactive(ReactiveError::Context { .. }))),
+        "the healed memo no longer faults: {:?}",
+        report.errors()
+    );
+    let storage = app.storage_report();
+    assert_eq!(
+        storage.field_write_entries, 0,
+        "the retry's completed value stage purges the deletion attempts"
+    );
+    assert_eq!(
+        storage.pending_row_purges, 0,
+        "the retry's completed value stage settles the deferred purge"
+    );
+    assert_eq!(
+        storage.write_epoch_entries, 1,
+        "only the trip Signal write epoch survives the field purge"
+    );
+}
+
+/// `on:input` 在同一 turn 里删除被编辑的行：写入发生在派发之后，仍结算编辑。
+#[component]
+fn SameTurnDeleteEditor(store: RowStore<Note>, row: RowId) -> MountResult<MountPlan> {
+    let text = store.field::<String>(row, TEXT);
+    let write = store.clone();
+    view! {
+        <view>
+            <text-input
+                aria:label="same turn delete editor"
+                value={text}
+                on:input={move |_value: String| {
+                    write.remove(row).expect("delete the edited row");
+                }}
+            />
+        </view>
+    }
+}
+
+#[test]
+fn an_on_input_deletion_settles_the_edit_to_the_last_committed_value() {
+    let store = note_store();
+    let row = insert(&store, note(1, "alpha"));
+    let mut app = Runtime::new();
+    app.mount({
+        let store = store.clone();
+        move || view! { <SameTurnDeleteEditor store={store} row={row} /> }
+    })
+    .expect("mount the same-turn delete editor");
+    let node = editor_node(&app, "same turn delete editor");
+    app.focus_node(node).expect("focus the editor");
+    app.set_caret_node(node, 5).expect("caret at the end");
+
+    let report = app
+        .type_text_node(node, "X")
+        .expect("the edit deletes its own row");
+    assert!(
+        !report
+            .errors()
+            .iter()
+            .any(|error| matches!(error, TurnError::Reactive(ReactiveError::Context { .. }))),
+        "the turn has no handler fault: {:?}",
+        report.errors()
+    );
+    assert!(
+        store.get(row).is_none(),
+        "the on:input handler deleted the row"
+    );
+    assert_eq!(
+        editor_text(&app, "same turn delete editor").as_deref(),
+        Some("alpha"),
+        "a handler write after the dispatch settles the edit to the last committed value"
+    );
+    let storage = app.storage_report();
+    assert_eq!(
+        storage.pending_row_purges, 0,
+        "the deletion in the edit turn is settled by the flush"
+    );
+    assert_eq!(
+        storage.field_write_entries, 0,
+        "the deleted row's attempts are purged after the value stage"
+    );
+}
+
+/// 两个编辑器共享同一字段：卸载一个仍保留尝试条目，全部卸载才回收。
+#[component]
+fn TwoEditorsOneField(store: RowStore<Note>, row: RowId) -> MountResult<MountPlan> {
+    let first = signal(true);
+    let second = signal(true);
+    let field = store.field::<String>(row, TEXT);
+    let first_field = field;
+    let second_field = field;
+    view! {
+        <view>
+            <Show when={first}>
+                <text-input
+                    aria:label="shared first editor"
+                    value={first_field}
+                    on:input={move |_value: String| {}}
+                />
+            </Show>
+            <Show when={second}>
+                <text-input
+                    aria:label="shared second editor"
+                    value={second_field}
+                    on:input={move |_value: String| {}}
+                />
+            </Show>
+            <text aria:label="shared field text">{field}</text>
+            <button aria:label="unmount first editor" on:click={move || first.set(false)}>
+                "First"
+            </button>
+            <button aria:label="unmount second editor" on:click={move || second.set(false)}>
+                "Second"
+            </button>
+        </view>
+    }
+}
+
+#[test]
+fn releasing_one_of_two_editors_keeps_the_shared_field_epoch() {
+    let store = note_store();
+    let row = insert(&store, note(1, "alpha"));
+    let mut app = Runtime::new();
+    app.mount({
+        let store = store.clone();
+        move || view! { <TwoEditorsOneField store={store} row={row} /> }
+    })
+    .expect("mount the shared editors");
+    assert_eq!(
+        editor_text(&app, "shared first editor").as_deref(),
+        Some("alpha")
+    );
+    assert_eq!(
+        editor_text(&app, "shared second editor").as_deref(),
+        Some("alpha")
+    );
+
+    store
+        .update(row, |note| note.text = String::from("beta"))
+        .expect("the remote update");
+    app.refresh().expect("the update reaches both editors");
+    assert_eq!(
+        editor_text(&app, "shared first editor").as_deref(),
+        Some("beta")
+    );
+    assert_eq!(
+        editor_text(&app, "shared second editor").as_deref(),
+        Some("beta")
+    );
+    assert_eq!(
+        app.storage_report().field_write_entries,
+        1,
+        "the shared field has one attempt entry"
+    );
+
+    app.click_label("unmount first editor")
+        .expect("unmount the first editor");
+    assert_eq!(
+        app.storage_report().field_write_entries,
+        1,
+        "the surviving editor keeps the attempt entry"
+    );
+    app.click_label("unmount second editor")
+        .expect("unmount the last editor");
+    assert_eq!(
+        app.storage_report().field_write_entries,
+        0,
+        "the last editor releases the attempt entry"
+    );
+    assert_eq!(text_of(&app, "shared field text"), "beta");
 }
 
 /// 失败 flush 之后的重试不能再次推进字段尝试代数。
@@ -457,7 +932,7 @@ fn a_failed_flush_does_not_reapply_the_update_attempt() {
     assert!(
         matches!(
             report.errors(),
-            [TurnError::ActionFailed(MountError::Context {
+            [TurnError::Reactive(ReactiveError::Context {
                 operation: "Signal::set",
                 ..
             })]
@@ -555,7 +1030,7 @@ fn a_turn_aborted_before_step_zero_does_not_settle_the_next_edit() {
     assert!(
         matches!(
             report.errors(),
-            [TurnError::ActionFailed(MountError::Context {
+            [TurnError::Reactive(ReactiveError::Context {
                 operation: "Signal::set",
                 ..
             })]
@@ -616,7 +1091,7 @@ fn a_refresh_before_the_next_turn_applies_a_leftover_attempt() {
     assert!(
         matches!(
             report.errors(),
-            [TurnError::ActionFailed(MountError::Context {
+            [TurnError::Reactive(ReactiveError::Context {
                 operation: "Signal::set",
                 ..
             })]
@@ -1137,7 +1612,7 @@ fn a_turn_faulting_before_step_zero_still_delivers_a_real_change() {
     assert!(
         matches!(
             report.errors(),
-            [TurnError::ActionFailed(MountError::Context {
+            [TurnError::Reactive(ReactiveError::Context {
                 operation: "Signal::set",
                 ..
             })]
@@ -1486,7 +1961,7 @@ fn a_pre_dispatch_equal_write_does_not_settle_the_backspace_default() {
 
 #[test]
 fn a_pre_dispatch_equal_write_does_not_settle_the_delete_default() {
-    let (mut app, _store, _row, _other) = keydown_write_app(KeydownWrite::Equal);
+    let (mut app, store, row, _other) = keydown_write_app(KeydownWrite::Equal);
     let node = editor_node(&app, "keydown editor");
     app.set_caret_node(node, 0).expect("caret at the start");
 
@@ -1497,6 +1972,16 @@ fn a_pre_dispatch_equal_write_does_not_settle_the_delete_default() {
         editor_text(&app, "keydown editor").as_deref(),
         Some("lpha"),
         "the Delete default survives an equal write recorded before the dispatch"
+    );
+    assert_eq!(
+        store.get(row).expect("the row").text,
+        "alpha",
+        "the handler wrote the committed value back, not the default-edited text"
+    );
+    assert_eq!(
+        app.storage_report().field_write_entries,
+        1,
+        "the pre-dispatch attempt is recorded exactly once"
     );
 }
 

@@ -1397,9 +1397,11 @@ impl PendingChanges {
     /// 每次提交的 Store 归属、净变化、更新行、记录时的 turn 与 flush 归属；
     /// 字段失效按精确 `(row, field)` 应用，更新行按写尝试推进编辑器代数。
     ///
-    /// 调用方应用完更新行后必须清空该切片。flush 失败时整条日志保留供
-    /// 重试，但写尝试不能被重试再应用一次——`changes` 与 `removed` 的重试
-    /// 只负责让绑定再次求值，不应让尝试代数越过后续 turn 的派发快照。
+    /// 调用方应用完更新行后必须清空该切片。flush 因值阶段失败而保留整条
+    /// 日志供重试时，`updated` 中的等值尝试不能重放（重试只会看到空切片），
+    /// 否则过期尝试会越过后续 turn 的派发快照；`changes.fields` 与
+    /// `removed` 则不在此限：重试会再次推进它们的字段/行尝试代数，这只让
+    /// 已送达的真实变化重新结算，不会把等值写入冒充成新的处理器处理。
     /// 只有真正代表本 turn 处理器写入的等值尝试会推进代数，其余只清空。
     fn entries_mut(
         &mut self,
@@ -1525,9 +1527,23 @@ pub(crate) struct State {
     /// 字段写入尝试代数；相等写入同样推进，文本编辑器据此判断处理器
     /// 是否处理过这次编辑。
     pub(crate) field_writes: BTreeMap<crate::node::FieldKey, u64>,
-    /// 删除提交留下的行；值阶段仍能读到本帧的失效代数，flush 成功后才
+    /// 删除提交留下的行；值阶段仍能读到本帧的失效代数，值阶段完成后才
     /// 丢弃它们的写入历史，避免事务历史随删除行数增长。
     pub(crate) pending_row_purges: BTreeSet<RowId>,
+    /// 本次 flush 的值阶段是否因失败或 panic 没有完整执行。
+    ///
+    /// 删除清理与已消费提交的丢弃只依赖值阶段，而不是整次刷新是否成功：
+    /// 值阶段完整执行后，结构错误的失败刷新若保留提交日志，下一次重试会
+    /// 按 `removed × fields` 重放失效与尝试。值阶段不完整时必须保留日志与
+    /// 待清理行，否则尚未读到删除帧的绑定会按回落的代数误判“没有变化”。
+    pub(crate) value_stage_incomplete: bool,
+    /// 已丢弃提交日志但结构尚未结算的删除行与成员迁移 Store。
+    ///
+    /// step 0 消费提交后把它们记在这里；结构错误的重试期间仍要跳过这些
+    /// 行上的 memo，否则已删除行的 memo 会在卸载前重算。结构结算成功
+    /// （或没有已提交界面）后清空，不作为长期历史保留。
+    pub(crate) pending_quarantine_rows: BTreeSet<RowId>,
+    pub(crate) pending_quarantine_stores: BTreeSet<StoreId>,
     pub(crate) write_error: Option<WriteError>,
     /// 不属于任何拟议结构作用域（`Phase::Binding` 的普通求值）的 staging
     /// 写入；第一个被拒绝的操作。拟议结构在发布前据此整批失败。
@@ -1838,6 +1854,15 @@ fn actions_for_events(state: &State, events: &[usize]) -> SnapshotActions {
 }
 
 impl State {
+    /// 结构结算完成后释放 quarantine 保留集。
+    ///
+    /// 删除行与成员迁移只需隔离到结构提交确认；成功一帧后放回正常
+    /// memo liveness，避免保留集会随失败历史增长。
+    pub(crate) fn clear_quarantine(&mut self) {
+        self.pending_quarantine_rows.clear();
+        self.pending_quarantine_stores.clear();
+    }
+
     /// 已挂载绑定与结构触发直接引用的 memo，加上它们的 memo 依赖闭包。
     ///
     /// liveness 从每棵树的绑定槽出发；被卸载分支的槽已经归还绑定表，因此不会
@@ -2039,12 +2064,16 @@ impl State {
     ///
     /// 已删除行来自累计的 `ChangeSet.removed`；成员迁移只带 filter 身份，
     /// 因此对成员变化的 Store 上的所有已挂载行做保守隔离，结构提交确认后
-    /// 保留的行自然恢复（它们的 memo 在值阶段按需求值）。
+    /// 保留的行自然恢复（它们的 memo 在值阶段按需求值）。提交日志在值阶段
+    /// 完成后就会丢弃，结构错误的重试期间由 `pending_quarantine_*` 继续
+    /// 提供同一组隔离行。
     fn quarantined_rows(&self) -> BTreeSet<RowId> {
         let pending = self.pending.borrow();
         let mut rows: BTreeSet<RowId> = pending.removed().collect();
-        let changed_stores: BTreeSet<StoreId> = pending.changed_stores().collect();
+        let mut changed_stores: BTreeSet<StoreId> = pending.changed_stores().collect();
         drop(pending);
+        rows.extend(self.pending_quarantine_rows.iter().copied());
+        changed_stores.extend(self.pending_quarantine_stores.iter().copied());
         if changed_stores.is_empty() {
             return rows;
         }
@@ -2179,6 +2208,9 @@ impl State {
             write_epochs: BTreeMap::new(),
             field_writes: BTreeMap::new(),
             pending_row_purges: BTreeSet::new(),
+            value_stage_incomplete: false,
+            pending_quarantine_rows: BTreeSet::new(),
+            pending_quarantine_stores: BTreeSet::new(),
             write_error: None,
             structure_write: None,
             structure_write_scopes: Vec::new(),
@@ -2299,8 +2331,10 @@ impl State {
     /// 同一 turn、非 flush 产生的尝试，快照因此包含编辑之前完成的写入；
     /// `on:input` 等派发之后的写入仍由 step 0 推进，继续结算这次编辑。
     ///
-    /// 每份尝试只落实一次：切片立即清空，同一 turn 后续的派发、同一次
-    /// flush 的 step 0 与失败 flush 的重试都不会再应用它。
+    /// 每份 `Commit::updated` 等值尝试只落实一次：切片立即清空，同一 turn
+    /// 后续的派发、同一次 flush 的 step 0 与失败 flush 的重试都不会再应用
+    /// 它。`!in_flush` 是防御：flush 内产生的写入不是处理器对文本编辑的
+    /// 响应，但现有公开入口不会在 flush 内再次派发编辑，测试无法单独固定。
     fn apply_dispatch_attempts(&mut self) {
         let pending = Rc::clone(&self.pending);
         let mut pending = pending.borrow_mut();
@@ -6259,6 +6293,13 @@ pub struct MemoryReport {
 ///
 /// 存储长度是复用后的容量，不是 live 数据量；内存门禁用它与高水位比较，
 /// 证明反复 churn 不会按历史累积。
+///
+/// # 源码兼容
+///
+/// 这是一个公开的字段集合：新增字段（例如 #398 的
+/// [`StorageReport::pending_row_purges`]）对按字段穷举构造或解构
+/// `StorageReport` 的下游代码是源码级破坏；使用结构体更新语法
+/// （`..Default::default()`）或按字段读取的代码不受影响。
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct StorageReport {
     pub node_slots: usize,
@@ -7952,8 +7993,19 @@ impl Runtime {
         if self.tree_keys().is_empty() {
             // 没有已提交界面时，没有绑定需要读到删除帧；延迟清理不能只
             // 等值阶段之后的清扫——窗口关闭后的应用命令永远走不到那里，
-            // 行历史会留到 runtime 结束。
-            self.state.borrow_mut().purge_queued_rows();
+            // 行历史会留到 runtime 结束。没有树也不会再运行 step 0，提交
+            // 日志同样在这里丢弃；挂载时绑定从模型当前值初始化。
+            let pending = Rc::clone(&self.state.borrow().pending);
+            {
+                let mut pending = pending.borrow_mut();
+                let mark = pending.mark();
+                pending.drain_consumed(mark);
+            }
+            {
+                let mut state = self.state.borrow_mut();
+                state.purge_queued_rows();
+                state.clear_quarantine();
+            }
             return Err(MountError::Component("no committed interface is mounted"));
         }
         // flush 内（memo、工厂、焦点结算）发起的 Store 写入记录 `in_flush`：
@@ -8003,6 +8055,16 @@ impl Runtime {
                 // 等值尝试只在“本 turn、非 flush 产生的处理器写入”语义下
                 // 推进；真实值变化不受这条限制。
                 let handler_attempts = entry_turn == current_turn && !in_flush;
+                // 提交日志在本帧值阶段完成后丢弃；结构错误的重试仍要
+                // 隔离这些删除行与成员迁移 Store，否则 memo 会在卸载前重算。
+                if !changes.removed.is_empty() {
+                    state
+                        .pending_quarantine_rows
+                        .extend(changes.removed.iter().copied());
+                }
+                if !changes.membership.is_empty() {
+                    state.pending_quarantine_stores.insert(store);
+                }
                 for (row, field) in &changes.fields {
                     let key = crate::node::FieldKey::new(runtime, store, Some(*row), *field, None);
                     state.bump(DepKey::Field(key));
@@ -8024,9 +8086,17 @@ impl Runtime {
                     // flush 遗留的等值尝试同样不能结算后续编辑。相等写入
                     // 没有值变化，丢弃安全。
                     //
-                    // 尝试还只应用一次：失败的 flush 保留这条提交的净变化
-                    // 供重试，重试不再推进尝试代数，否则失败 turn 之后的
-                    // 编辑会被过期尝试误判为“本 turn 处理器写过”。
+                    // `updated` 切片只应用一次并立即清空：失败的 flush 保留
+                    // 净变化供重试，但这个等值尝试切片不会重放，否则失败
+                    // turn 之后的编辑会被过期尝试误判为“本 turn 处理器写过”。
+                    // 上面的 `changes.fields`（过期或 flush 内真实变化）与
+                    // 下面的删除行不在此列：日志因值阶段失败而保留时，重试
+                    // 会再次推进它们的字段/行代数；真实值变化已经送达，
+                    // 重试只把同一批绑定再次结算到已提交值。
+                    //
+                    // `!in_flush` 是防御：现有公开入口不会在 flush 内再次
+                    // 派发文本编辑，测试无法单独固定这一半条件；保留它是
+                    // 防止将来嵌套 flush 把 memo/工厂写入算作处理器写入。
                     if handler_attempts {
                         // 已由派发前的落实消费过的切片为空；这里只处理
                         // 尚未在编辑派发时应用的尝试（例如 `on:input` 在
@@ -8055,27 +8125,39 @@ impl Runtime {
         }
         self.settle_quarantined_memos();
         self.take_flush_faults()?;
-        if let Err(error) = self.refresh_all_once() {
+        self.state.borrow_mut().value_stage_incomplete = false;
+        let refresh = self.refresh_all_once();
+        // 删除清理与已消费提交的丢弃在值阶段完成后立即结算，而不是等整次
+        // 刷新成功：结构错误之后值阶段仍然完整执行，保留日志只会让下一次
+        // 重试按 removed × fields 重放失效与尝试。值阶段中途失败时后面的
+        // 绑定还没读到删除帧，必须保留待清理行与日志。
+        if !self.state.borrow().value_stage_incomplete {
+            // 值阶段已经读到删除行的失效代数；现在才丢弃写入历史，否则
+            // 同帧求值会按回落的代数把删除误判为“没有变化”。
+            self.state.borrow_mut().purge_queued_rows();
+            // step 6：本次消费的提交已经送达值阶段；结构重试依靠 dirty
+            // 标记，不依赖提交日志。flush 执行中（结构/工厂）产生的提交
+            // 追加在 mark 之后，仍保留到下一次 flush 的 step 0。写尝试在
+            // step 0 已按 turn/flush 归属应用（不适用的等值尝试直接丢弃，
+            // 真实值变化总是送达）；只有 `updated` 等值切片不重放，
+            // `changes.fields` 与删除行若因值阶段失败而保留，重试会再次
+            // 推进它们的代数。
+            self.state
+                .borrow()
+                .pending
+                .borrow_mut()
+                .drain_consumed(consumed);
+        }
+        if let Err(error) = refresh {
             // 结构提交失败时旧行保留；memo worklist 只在本轮开始时运行，
             // flush 在错误处结束，因此本帧后续不会再结算这些行的 memo。
             // 已完成的窗口保留本帧结果；不能让焦点身份停留在已被移除或禁用的旧目标上。
             self.clear_invalid_focus();
             return Err(error);
         }
-        // 值阶段已经读到删除行的失效代数；现在才丢弃写入历史，否则同帧
-        // 求值会按回落的代数把删除误判为“没有变化”。
-        self.state.borrow_mut().purge_queued_rows();
         self.settle_focus()?;
-        // step 6：flush 完整结束后才丢弃本次消费的提交。提前返回的错误帧
-        // 保留 PendingChanges；flush 执行中（结构/工厂）产生的提交也保留到
-        // 下一次 flush 的 step 0，下一次 flush 仍能看到这些删除行。写尝试
-        // 在 step 0 已按 turn/flush 归属应用（不适用的等值尝试直接丢弃，
-        // 真实值变化总是送达）并清空，重试只重放净变化，不再推进尝试代数。
-        self.state
-            .borrow()
-            .pending
-            .borrow_mut()
-            .drain_consumed(consumed);
+        // 结构已结算：隔离集合只服务未完成的结构重试，成功一帧即可释放。
+        self.state.borrow_mut().clear_quarantine();
         Ok(())
     }
 
@@ -8246,7 +8328,12 @@ impl Runtime {
             // 不能穿过公开入口；树已经放回，旧结构仍可继续使用。
             let result = match result {
                 Ok(result) => result,
-                Err(panic) => Err(MountError::Panic(panic)),
+                Err(panic) => {
+                    // panic 可能发生在结构阶段（值阶段不会运行）或值阶段。
+                    // 两种情况都不能在本次 flush 结算删除历史。
+                    with_state(|state| state.value_stage_incomplete = true);
+                    Err(MountError::Panic(panic))
+                }
             };
             let fault = with_state(|state| {
                 state.refresh_focus = None;
@@ -8933,6 +9020,11 @@ impl Runtime {
         // 报告。这样同一帧里已经可提交的属性（例如 disabled）不会丢失。
         let structure = self.refresh_structure_nodes(nodes);
         let values = self.refresh_value_nodes(nodes);
+        if values.is_err() {
+            // 值阶段中途失败：后面的绑定没有读到删除帧，删除历史与本次
+            // 提交日志必须留到重试。
+            with_state(|state| state.value_stage_incomplete = true);
+        }
         structure.and(values)
     }
 
@@ -12514,7 +12606,20 @@ impl Runtime {
         // 窗口全部关闭后没有绑定需要读取删除帧：延迟清理在 turn 收尾
         // 立即结算，而不是留给永远不会运行的刷新值阶段。
         if self.tree_keys().is_empty() {
-            self.state.borrow_mut().purge_queued_rows();
+            // 没有树就永远走不到 step 0；已消费的提交（尤其是没有净变化
+            // 的等值写入）必须在这里丢弃，否则会留到 runtime 结束。挂载
+            // 时绑定从模型当前值初始化，不依赖这份日志。
+            let pending = Rc::clone(&self.state.borrow().pending);
+            {
+                let mut pending = pending.borrow_mut();
+                let mark = pending.mark();
+                pending.drain_consumed(mark);
+            }
+            {
+                let mut state = self.state.borrow_mut();
+                state.purge_queued_rows();
+                state.clear_quarantine();
+            }
         }
         let fault = with_state(|state| state.fault.take());
         if let Some(fault) = fault {
@@ -18491,6 +18596,73 @@ mod field_attempt_tests {
         }
     }
 
+    /// 没有已提交界面时，`refresh_internal` 的前置检查也必须结算删除清理
+    /// 并丢弃提交日志；否则窗口关闭后的行历史与等值提交会留到 runtime 结束。
+    #[test]
+    fn a_no_tree_refresh_internal_settles_the_deferred_deletion() {
+        let mut app = Runtime::new();
+        let store = attempt_store();
+        let row = insert_note(&store, "alpha");
+        let key = attempt_key(&app, &store, row);
+        {
+            let mut state = app.state.borrow_mut();
+            state.bump(DepKey::Field(key));
+            state.note_field_key_write(key);
+            state.queue_row_purge(&[row]);
+            state
+                .pending
+                .borrow_mut()
+                .record(store.id(), &ChangeSet::default(), &[row]);
+        }
+        let before = app.storage_report();
+        assert_eq!(before.field_write_entries, 1);
+        assert_eq!(before.write_epoch_entries, 1);
+        assert_eq!(before.pending_row_purges, 1);
+
+        let error = app
+            .refresh_internal()
+            .expect_err("a refresh without a committed interface reports the precondition");
+        assert!(matches!(error, MountError::Component(_)));
+        let after = app.storage_report();
+        assert_eq!(
+            after.field_write_entries, 0,
+            "the no-tree refresh releases the field attempts"
+        );
+        assert_eq!(
+            after.write_epoch_entries, 0,
+            "the no-tree refresh releases the field epochs"
+        );
+        assert_eq!(
+            after.pending_row_purges, 0,
+            "the no-tree refresh settles the deferred purge"
+        );
+        assert!(
+            app.state.borrow().pending.borrow().is_empty(),
+            "the no-tree refresh discards the commit log"
+        );
+    }
+
+    /// 没有已提交界面时，命令收尾丢弃提交日志：只有等值写入的提交没有
+    /// 净变化，也不会进入刷新 step 0，否则会按命令次数常驻。
+    #[test]
+    fn a_windowless_equal_command_discards_the_commit_log() {
+        let mut app = Runtime::new();
+        let store = app.setup(attempt_store).expect("application setup");
+        let row = insert_note(&store, "alpha");
+        app.on_app_command("equal", move |_| {
+            store
+                .update(row, |note| note.text = note.text.clone())
+                .expect("equal write");
+        })
+        .expect("register the equal command");
+        app.dispatch_app_command("equal", CommandSource::Tray, None)
+            .expect("run the command without a tree");
+        assert!(
+            app.state.borrow().pending.borrow().is_empty(),
+            "a windowless turn must discard the commit log"
+        );
+    }
+
     /// step 0 应用等值尝试后 flush 失败，记录保留给同一 turn 内的重试。
     /// 重试不能再推进尝试代数一次（`updated` 切片必须已被消费清空）。
     /// 条目计数无法区分重复推进（map 长度不变），这里直接比较代数。
@@ -18513,7 +18685,7 @@ mod field_attempt_tests {
         assert!(
             matches!(
                 report.errors(),
-                [TurnError::ActionFailed(MountError::Context {
+                [TurnError::Reactive(ReactiveError::Context {
                     operation: "Signal::set",
                     ..
                 })]

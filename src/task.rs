@@ -933,7 +933,10 @@ impl Runtime {
                 } else {
                     // 没有界面时没有绑定需要读取删除帧；批次末立即结算
                     // 延迟清理，窗口关闭后的任务删除不会留下行历史。
-                    with_state(State::purge_queued_rows);
+                    with_state(|state| {
+                        state.purge_queued_rows();
+                        state.clear_quarantine();
+                    });
                 }
             }
             // 批次末 flush 里焦点/blur 处理器的 `Err`/panic 与预算超限没有
@@ -977,6 +980,72 @@ impl Runtime {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::menu::CommandSource;
+    use crate::prelude::Filter;
+    use crate::store::{Store, Transaction};
+
+    /// 窗口全部关闭后的任务批次：continuation 删除行后，批次末的
+    /// `!has_tree` 分支必须结算延迟清理，计数回到已删除后的基线。
+    #[test]
+    fn a_windowless_delivery_batch_purges_deleted_rows() {
+        let mut app = Runtime::new();
+        let store = app.setup(Store::new).expect("application setup");
+        app.on_app_command("seed", move |_| {
+            Transaction::new()
+                .write(store.insert("row"))
+                .finish()
+                .expect("seed the row");
+        })
+        .expect("register the seed command");
+        app.on_app_command("clear", move |_| {
+            let ids = store.keys(Filter::All);
+            let mut transaction = Transaction::new();
+            for id in ids {
+                transaction = transaction.write(store.remove(id));
+            }
+            transaction.finish().expect("delete the rows");
+        })
+        .expect("register the clear command");
+
+        // 先建立一个已删除后的基线：三个有界过滤投影代数，没有字段条目。
+        app.dispatch_app_command("seed", CommandSource::Tray, None)
+            .expect("seed without a window");
+        app.dispatch_app_command("clear", CommandSource::Tray, None)
+            .expect("delete without a window");
+        let baseline = app.storage_report();
+        assert_eq!(baseline.field_write_entries, 0);
+        assert_eq!(baseline.pending_row_purges, 0);
+
+        // 种子行从窗口无关的命令写入，删除发生在窗口无关的交付批次里。
+        app.dispatch_app_command("seed", CommandSource::Tray, None)
+            .expect("seed again without a window");
+        let task = app.spawn_task(app.task_scope(), |_| ()).expect("spawn");
+        app.task_done(task, move |()| {
+            let ids = store.keys(Filter::All);
+            let mut transaction = Transaction::new();
+            for id in ids {
+                transaction = transaction.write(store.remove(id));
+            }
+            transaction.finish().expect("delete the rows");
+            Ok(())
+        })
+        .expect("register the delete continuation");
+        app.settle_tasks().expect("deliver the windowless batch");
+
+        let report = app.storage_report();
+        assert_eq!(
+            report.field_write_entries, baseline.field_write_entries,
+            "the batch-end purge releases the deleted rows' field attempts"
+        );
+        assert_eq!(
+            report.pending_row_purges, baseline.pending_row_purges,
+            "the batch-end purge settles the deferred rows"
+        );
+        assert_eq!(
+            report.write_epoch_entries, baseline.write_epoch_entries,
+            "the batch-end purge releases the deleted rows' field epochs"
+        );
+    }
 
     /// `deferred` 是批次末快照：合并后续批次时保留最后一个值，而不是累加。
     ///
