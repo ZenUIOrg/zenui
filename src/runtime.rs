@@ -5132,7 +5132,7 @@ impl EditLineage {
         self.turn_epoch = None;
     }
 
-    /// 派发命令在收尾前失败：这次编辑不再等待结算。
+    /// 派发命令在收尾前失败或处理器 panic：这次编辑不再等待结算。
     fn abort_dispatch(&mut self) {
         self.turn_epoch = None;
         self.in_flight.pop_back();
@@ -11769,7 +11769,8 @@ impl Runtime {
             let tree = with_state(|state| state.tree_for_element(element));
             let probe_before = tree.map(|tree| with_state(|state| state.reveal_probe(tree)));
             self.enter_event_phase();
-            let (before, mut report) = match self.commit_composition(node, element, text) {
+            let (before, mut report, abandoned) = match self.commit_composition(node, element, text)
+            {
                 Ok(done) => done,
                 Err(error) => {
                     with_state(|state| state.phase = Phase::Idle);
@@ -11780,8 +11781,20 @@ impl Runtime {
                 // 组合结束/`on:input` 的处理器报告已经写进 `report`；收尾
                 // flush 的错误与 `input()`/`apply_text_edit` 一样并入同一
                 // 份报告，不能把已记录的 HandlerFailed/HandlerPanicked 丢掉。
-                with_state(|state| abort_text_dispatch_if_current(state, node, element));
+                // 处理器 panic 已经放弃过这次派发时不能再次放弃：那会丢掉
+                // 更早的待结算编辑记录。
+                if !abandoned {
+                    with_state(|state| abort_text_dispatch_if_current(state, node, element));
+                }
                 report.push_error(turn_error_from_mount(error));
+                self.drain_turn_state(&mut report);
+                finish_reveal(&mut report, tree, probe_before.as_ref());
+                return Ok(report);
+            }
+            if abandoned {
+                // 与 `apply_text_edit` 的 panic 路径一致：派发已被放弃，收尾
+                // 刷新把编辑器带回最后已提交值；这次编辑不再夹取偏移、记入
+                // 历史或标记 changed。
                 self.drain_turn_state(&mut report);
                 finish_reveal(&mut report, tree, probe_before.as_ref());
                 return Ok(report);
@@ -11834,12 +11847,13 @@ impl Runtime {
         })
     }
 
+    /// `abandoned` 表示处理器 panic 已经放弃这次派发。
     fn commit_composition(
         &mut self,
         node: NodeId,
         element: usize,
         text: &str,
-    ) -> Result<(Option<TextSnapshot>, TurnReport), DispatchError> {
+    ) -> Result<(Option<TextSnapshot>, TurnReport, bool), DispatchError> {
         // 组合期间外部 value 可能已更新；候选插入编辑器当前文本并按长度夹取组合区间。
         let current_text = with_state(|state| {
             let LocalState::TextInput(editor) = state.element_local(element) else {
@@ -11880,32 +11894,45 @@ impl Runtime {
         })?;
         with_state(|state| state.dispatch_text_edit(element, &new_text));
         let mut report = TurnReport::default();
+        // 派发在组合结束与 `on:input` 处理器运行期间仍待结算。handler panic
+        // 与 `apply_text_edit` 一样放弃这次派发，编辑器由收尾刷新带回最后
+        // 已提交值；handler 返回普通 `Err` 只停止后续阶段，不放弃派发。
+        let mut abandoned = false;
         let mut end_payload =
             CompositionEvent::new(node, CompositionPhase::End, text.to_owned(), caret, None);
-        let end_stopped =
-            match self.invoke_element_outcome(element, EventKind::CompositionEnd, |event| {
-                match event {
-                    Event::CompositionEnd(handler) => handler(&mut end_payload),
-                    _ => HandlerOutcome::Ok,
-                }
-            }) {
-                Some(outcome) => record_handler_stop(outcome, &mut report),
-                None => false,
-            };
+        let end_outcome =
+            self.invoke_element_outcome(element, EventKind::CompositionEnd, |event| match event {
+                Event::CompositionEnd(handler) => handler(&mut end_payload),
+                _ => HandlerOutcome::Ok,
+            });
+        let end_panicked = end_outcome.as_ref().is_some_and(|outcome| outcome.is_err());
+        let end_stopped = match end_outcome {
+            Some(outcome) => record_handler_stop(outcome, &mut report),
+            None => false,
+        };
         report.extend_outcome(end_payload.is_consumed(), end_payload.prevents_default());
+        if end_panicked {
+            with_state(|state| abort_text_dispatch_if_current(state, node, element));
+            abandoned = true;
+        }
         if end_stopped {
-            return Ok((Some(before), report));
+            return Ok((Some(before), report, abandoned));
         }
         if let Some((event_id, event)) =
             with_state(|state| state.take_element_event(element, EventKind::Input))
         {
             let mut input = InputEvent::new(EventSource::Keyboard, node, new_text.clone());
-            let stop =
-                record_handler_stop(invoke_input_event(event_id, event, &mut input), &mut report);
+            let outcome = invoke_input_event(event_id, event, &mut input);
+            let panicked = outcome.is_err();
+            // 这是组合提交的最后一个处理器；停止标志不再影响后续阶段。
+            record_handler_stop(outcome, &mut report);
             report.extend_outcome(input.is_consumed(), input.prevents_default());
-            let _ = stop;
+            if panicked {
+                with_state(|state| abort_text_dispatch_if_current(state, node, element));
+                abandoned = true;
+            }
         }
-        Ok((Some(before), report))
+        Ok((Some(before), report, abandoned))
     }
 
     fn cancel_composition(&mut self, node: NodeId, element: usize) -> Result<(), DispatchError> {

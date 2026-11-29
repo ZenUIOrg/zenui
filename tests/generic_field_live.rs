@@ -13,8 +13,11 @@
 //! 不会以过期本地文本覆盖模型；turn 之外的直接等值写入经 `refresh()`
 //! 落实后也不结算上一 turn 遗留的本地文本；删除行后已结算的挂载绑定报
 //! `FieldMissing` 并保留最后已提交值；命令无错误完成的待结算编辑按
-//! ADR-0019 投递滞后保留本地文本直到卸载，编辑所在命令以错误结束（值阶段
-//! 之前或之后）或处理器 panic 时，之后的删除把残留文本按外部替换处理；
+//! ADR-0019 投递滞后保留本地文本直到卸载；编辑命令的收尾/flush 报告错误（值阶段
+//! 之前或之后）或处理器 panic（普通编辑路径或组合提交路径）时，这次派发被
+//! 放弃，之后的删除把残留文本按外部替换处理；处理器返回普通 `Err`
+//! （`HandlerFailed`）不放弃派发，放弃也只作用于当前派发，更早的待结算编辑
+//! 保留自己的投递滞后；
 //! 删除帧的值阶段之后丢弃行
 //! 写入历史（值阶段未完成时保留到重试，结构错误不阻止已完成的清理）；卸载
 //! 最后一个编辑器时回收字段写入尝试（Store 继续存活），仍服务普通绑定的
@@ -919,6 +922,111 @@ fn a_post_value_stage_command_failure_abandons_the_pending_edit() {
         editor_text(&app, "post-value editor").as_deref(),
         Some("alpha"),
         "a command that failed after the value stage is abandoned: the later deletion applies the last committed value"
+    );
+}
+
+/// 组合提交的 `on:input` panic：这次派发被放弃，编辑器回到最后已提交值。
+///
+/// 修复前：派发留在待结算状态，编辑器保留组合后的 `alpha你`（投递滞后），
+/// 之后的删除也不会把残留文本按外部替换处理。放弃后收尾刷新立即重置；
+/// 之后的删除只报告 `MissingRow`/`FieldMissing` 并保留最后已提交值。
+#[component]
+fn ComposingPanicEditor(store: RowStore<Note>, row: RowId) -> MountResult<MountPlan> {
+    let text = store.field::<String>(row, TEXT);
+    let shown = text;
+    let write = store.clone();
+    view! {
+        <view>
+            <button aria:label="delete composed row" on:click={move || {
+                write.remove(row).expect("delete the composed row");
+            }}>"Delete"</button>
+            <text aria:label="composed text">{shown}</text>
+            <text-input
+                aria:label="composed editor"
+                value={text}
+                on:input={move |_value: String| -> () {
+                    panic!("compose input boom");
+                }}
+            />
+        </view>
+    }
+}
+
+#[test]
+fn a_panicking_composition_input_abandons_the_dispatch() {
+    let store = note_store();
+    let row = insert(&store, note(1, "alpha"));
+    let mut app = Runtime::new();
+    app.mount({
+        let store = store.clone();
+        move || view! { <ComposingPanicEditor store={store} row={row} /> }
+    })
+    .expect("mount the composing panic editor");
+    assert_eq!(
+        editor_text(&app, "composed editor").as_deref(),
+        Some("alpha")
+    );
+    assert_eq!(text_of(&app, "composed text"), "alpha");
+
+    app.focus("composed editor").expect("focus the editor");
+    assert!(app.set_caret("composed editor", 5), "caret at the end");
+    app.compose_start("composed editor")
+        .expect("start the composition");
+    app.compose_update("composed editor", "ni")
+        .expect("update the preedit");
+
+    let report = app
+        .compose_commit("composed editor", "你")
+        .expect("the panic stays in the turn report");
+    assert!(
+        matches!(
+            report.errors(),
+            [TurnError::HandlerPanicked(panic)] if panic.message() == "compose input boom"
+        ),
+        "the panicking composition input is reported: {:?}",
+        report.errors()
+    );
+    assert_eq!(
+        editor_text(&app, "composed editor").as_deref(),
+        Some("alpha"),
+        "the panicking composition dispatch is abandoned and the editor returns to the last committed value"
+    );
+    assert_eq!(text_of(&app, "composed text"), "alpha");
+
+    app.refresh().expect("a later refresh keeps the settlement");
+    assert_eq!(
+        editor_text(&app, "composed editor").as_deref(),
+        Some("alpha"),
+        "the abandoned dispatch does not come back as delivery lag on a later refresh"
+    );
+
+    let report = app
+        .click_label("delete composed row")
+        .expect("the deletion turn completes");
+    assert!(
+        report.errors().iter().any(|error| matches!(
+            error,
+            TurnError::FieldFault(ReadFault::FieldMissing(FieldError::MissingRow(missing)))
+                if *missing == row
+        )),
+        "the deleted row is reported as MissingRow: {:?}",
+        report.errors()
+    );
+    assert_eq!(
+        editor_text(&app, "composed editor").as_deref(),
+        Some("alpha"),
+        "the later deletion applies the last committed value instead of keeping composition residue"
+    );
+    assert_eq!(text_of(&app, "composed text"), "alpha");
+
+    let report = app.refresh().expect("the faulting binding retries");
+    assert!(
+        field_faults(&report).contains(&FieldError::MissingRow(row)),
+        "the binding keeps retrying the deleted row"
+    );
+    assert_eq!(
+        editor_text(&app, "composed editor").as_deref(),
+        Some("alpha")
     );
 }
 
