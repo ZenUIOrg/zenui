@@ -2962,6 +2962,22 @@ impl State {
         Ok(None)
     }
 
+    /// 从命中元素沿父链找最近的 dblclick handler；交互控件无 handler 时停止。
+    ///
+    /// 与 click 的 closest-wins 相同：嵌套按钮或文本输入即使没有双击处理器
+    /// 也阻断外层行，避免一次双击同时触发控件与行两个动作。
+    fn closest_dblclick_target(&self, element: usize) -> Option<usize> {
+        for payload in self.element_path(element).into_iter().rev() {
+            if self.has_event(payload, EventKind::DblClick) {
+                return Some(payload);
+            }
+            if self.is_interactive_control(payload) {
+                return None;
+            }
+        }
+        None
+    }
+
     /// 内建可激活控件；没有 handler 时仍有默认动作。
     fn is_activation_control(&self, element: usize) -> bool {
         matches!(self.element_tag(element), "button" | "checkbox")
@@ -11371,12 +11387,14 @@ impl Runtime {
                 1,
                 Modifiers::default(),
             );
-            self.enter_event_phase();
+            let _phase = self.enter_event_phase();
             let mut report = TurnReport::default();
             let stop = self
                 .run_click_event(element, EventKind::Click, &mut click, &mut report)?
                 .unwrap_or(false);
-            if !stop && report.is_ok() {
+            // 直接原语只跳过路由，不改变默认动作的门：与路由激活一样，
+            // consume/prevent_default 都阻止节点默认。
+            if !stop && !click.is_consumed() && !click.prevents_default() && report.is_ok() {
                 self.apply_click_default(element, false, EventSource::Accessibility, &mut report)?;
             }
             report.extend_outcome(click.is_consumed(), click.prevents_default());
@@ -11421,7 +11439,7 @@ impl Runtime {
             let path = with_state(|state| state.element_path(hit_element));
             let normal = with_state(|state| state.closest_click_target(hit))?;
             let mut click = ClickEvent::new(source, hit, position, button, click_count, modifiers);
-            self.enter_event_phase();
+            let _phase = self.enter_event_phase();
             let mut report = TurnReport::default();
             let mut stopped = false;
 
@@ -11454,9 +11472,7 @@ impl Runtime {
                 }
             }
             if !stopped && click_count >= 2 {
-                let target = path.iter().rev().copied().find(|element| {
-                    with_state(|state| state.has_event(*element, EventKind::DblClick))
-                });
+                let target = with_state(|state| state.closest_dblclick_target(hit_element));
                 if let Some(element) = target
                     && self
                         .run_click_event(element, EventKind::DblClick, &mut click, &mut report)?
@@ -11635,6 +11651,22 @@ impl Runtime {
         }
     }
 
+    /// 命中节点最终会触发的 dblclick 元素；`None` 表示没有可用的双击目标。
+    ///
+    /// 宿主在按下时与 [`Self::click_target`] 分开解析并记住该目标：它只在
+    /// 松开时 `click_count >= 2` 且普通 click 目标为空时接管，因此单次点击
+    /// 的分派不变。自身或祖先禁用返回 `None`。
+    pub fn dblclick_target(&self, node: NodeId) -> Result<Option<NodeId>, DispatchError> {
+        let state = self.state.borrow();
+        let element = state.element_for_node(node)?;
+        if state.element_effectively_disabled(element) {
+            return Ok(None);
+        }
+        Ok(state
+            .closest_dblclick_target(element)
+            .map(|element| state.elements[element].id))
+    }
+
     /// 节点是否处于禁用子树；宿主据此抑制 hover/press 与激活。
     pub fn node_effectively_disabled(&self, node: NodeId) -> Result<bool, DispatchError> {
         let state = self.state.borrow();
@@ -11808,10 +11840,18 @@ impl Runtime {
         repeat: bool,
         target: EventTarget,
     ) -> Result<TurnReport, DispatchError> {
+        // 禁用子树整次不派发：capture、target、bubble 与 L4 默认都属于派发。
+        // 节点目标与窗口目标共用 `hit`（窗口目标是呈现焦点），同一规则优先于
+        // 任何 handler；没有焦点时 `hit` 为 `None`，窗口根 fallback 照常运行。
+        if let Some(element) = hit
+            && with_state(|state| state.element_effectively_disabled(element))
+        {
+            return Ok(TurnReport::default());
+        }
         let path = hit
             .map(|element| with_state(|state| state.element_path(element)))
             .unwrap_or_default();
-        self.enter_event_phase();
+        let _phase = self.enter_event_phase();
         let mut key_event = KeyEvent::with_details(key, code, modifiers, repeat, target);
         let mut report = TurnReport::default();
         let mut stopped = false;
@@ -12008,7 +12048,7 @@ impl Runtime {
                     return Ok(());
                 };
                 if with_state(|state| state.element_tag(element)) != "text-input"
-                    || with_state(|state| state.element_is_disabled(element))
+                    || with_state(|state| state.element_effectively_disabled(element))
                 {
                     return Ok(());
                 }
@@ -12031,7 +12071,7 @@ impl Runtime {
                     return Ok(());
                 };
                 if with_state(|state| state.element_tag(element)) != "text-input"
-                    || with_state(|state| state.element_is_disabled(element))
+                    || with_state(|state| state.element_effectively_disabled(element))
                 {
                     return Ok(());
                 }
@@ -12634,7 +12674,7 @@ impl Runtime {
                 Ok((editor.caret, editor.selection))
             })?;
             with_state(|state| state.mark_element_changed(element));
-            self.enter_event_phase();
+            let _phase = self.enter_event_phase();
             let mut payload = CompositionEvent::new(
                 node,
                 CompositionPhase::Start,
@@ -12702,7 +12742,7 @@ impl Runtime {
                 Ok((caret, editor.selection))
             })?;
             with_state(|state| state.mark_element_changed(element));
-            self.enter_event_phase();
+            let _phase = self.enter_event_phase();
             let mut payload = CompositionEvent::new(
                 node,
                 CompositionPhase::Update,
@@ -12758,7 +12798,7 @@ impl Runtime {
             })?;
             let tree = with_state(|state| state.tree_for_element(element));
             let probe_before = tree.map(|tree| with_state(|state| state.reveal_probe(tree)));
-            self.enter_event_phase();
+            let _phase = self.enter_event_phase();
             let (before, mut report, abandoned) = match self.commit_composition(node, element, text)
             {
                 Ok(done) => done,
@@ -12825,7 +12865,7 @@ impl Runtime {
                 state.require_text_input(node, element, NodeOperation::CompositionCancel)?;
                 state.require_composing_text_input(node, element, NodeOperation::CompositionCancel)
             })?;
-            self.enter_event_phase();
+            let _phase = self.enter_event_phase();
             if let Err(error) = self.cancel_composition(node, element) {
                 with_state(|state| state.phase = Phase::Idle);
                 return Err(error);
@@ -13130,7 +13170,7 @@ impl Runtime {
             if with_state(|state| state.element_local(element).is_composing()) {
                 let mut report = TurnReport::default();
                 if key == Key::Escape {
-                    self.enter_event_phase();
+                    let _phase = self.enter_event_phase();
                     if let Err(error) = self.cancel_composition(node, element) {
                         with_state(|state| state.phase = Phase::Idle);
                         return Err(error);
@@ -13470,12 +13510,22 @@ impl Runtime {
         Some(outcome)
     }
 
-    fn enter_event_phase(&self) {
+    /// 进入 Event 阶段；返回的 guard 在退出（含提前返回与 unwind）时恢复
+    /// 进入前的阶段。
+    ///
+    /// 事件入口在进入阶段后仍可能因内建默认被拒绝而提前返回（例如没有
+    /// `on:input` 的文本输入上的 Backspace/Delete）。阶段必须与事件槽一起
+    /// 恢复，否则后续直接原语会一直看到 [`DispatchError::Reentrant`]，排队
+    /// Intent 也永远等不到 Idle。正常路径仍在 flush 前显式回到 Idle，guard
+    /// 只兜住没有走到收尾的出口。
+    #[must_use = "the guard restores the previous phase on drop"]
+    fn enter_event_phase(&self) -> PhaseGuard {
+        let guard = PhaseGuard::enter(Phase::Event);
         with_state(|state| {
-            state.phase = Phase::Event;
             state.fault = None;
             state.write_error = None;
         });
+        guard
     }
 
     /// 直接原语入口：turn 内重入返回 [`DispatchError::Reentrant`]，Idle 入口
