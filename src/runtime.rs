@@ -11232,7 +11232,7 @@ impl Runtime {
                 1,
                 Modifiers::default(),
             );
-            self.enter_event_phase();
+            let _phase = self.enter_event_phase();
             let mut report = TurnReport::default();
             let stop = self
                 .run_click_event(element, EventKind::Click, &mut click, &mut report)?
@@ -11284,7 +11284,7 @@ impl Runtime {
             let path = with_state(|state| state.element_path(hit_element));
             let normal = with_state(|state| state.closest_click_target(hit))?;
             let mut click = ClickEvent::new(source, hit, position, button, click_count, modifiers);
-            self.enter_event_phase();
+            let _phase = self.enter_event_phase();
             let mut report = TurnReport::default();
             let mut stopped = false;
 
@@ -11696,7 +11696,7 @@ impl Runtime {
         let path = hit
             .map(|element| with_state(|state| state.element_path(element)))
             .unwrap_or_default();
-        self.enter_event_phase();
+        let _phase = self.enter_event_phase();
         let mut key_event = KeyEvent::with_details(key, code, modifiers, repeat, target);
         let mut report = TurnReport::default();
         let mut stopped = false;
@@ -12519,7 +12519,7 @@ impl Runtime {
                 Ok((editor.caret, editor.selection))
             })?;
             with_state(|state| state.mark_element_changed(element));
-            self.enter_event_phase();
+            let _phase = self.enter_event_phase();
             let mut payload = CompositionEvent::new(
                 node,
                 CompositionPhase::Start,
@@ -12587,7 +12587,7 @@ impl Runtime {
                 Ok((caret, editor.selection))
             })?;
             with_state(|state| state.mark_element_changed(element));
-            self.enter_event_phase();
+            let _phase = self.enter_event_phase();
             let mut payload = CompositionEvent::new(
                 node,
                 CompositionPhase::Update,
@@ -12643,7 +12643,7 @@ impl Runtime {
             })?;
             let tree = with_state(|state| state.tree_for_element(element));
             let probe_before = tree.map(|tree| with_state(|state| state.reveal_probe(tree)));
-            self.enter_event_phase();
+            let _phase = self.enter_event_phase();
             let (before, mut report, abandoned) = match self.commit_composition(node, element, text)
             {
                 Ok(done) => done,
@@ -12710,7 +12710,7 @@ impl Runtime {
                 state.require_text_input(node, element, NodeOperation::CompositionCancel)?;
                 state.require_composing_text_input(node, element, NodeOperation::CompositionCancel)
             })?;
-            self.enter_event_phase();
+            let _phase = self.enter_event_phase();
             if let Err(error) = self.cancel_composition(node, element) {
                 with_state(|state| state.phase = Phase::Idle);
                 return Err(error);
@@ -13015,7 +13015,7 @@ impl Runtime {
             if with_state(|state| state.element_local(element).is_composing()) {
                 let mut report = TurnReport::default();
                 if key == Key::Escape {
-                    self.enter_event_phase();
+                    let _phase = self.enter_event_phase();
                     if let Err(error) = self.cancel_composition(node, element) {
                         with_state(|state| state.phase = Phase::Idle);
                         return Err(error);
@@ -13355,12 +13355,22 @@ impl Runtime {
         Some(outcome)
     }
 
-    fn enter_event_phase(&self) {
+    /// 进入 Event 阶段；返回的 guard 在退出（含提前返回与 unwind）时恢复
+    /// 进入前的阶段。
+    ///
+    /// 事件入口在进入阶段后仍可能因内建默认被拒绝而提前返回（例如没有
+    /// `on:input` 的文本输入上的 Backspace/Delete）。阶段必须与事件槽一起
+    /// 恢复，否则后续直接原语会一直看到 [`DispatchError::Reentrant`]，排队
+    /// Intent 也永远等不到 Idle。正常路径仍在 flush 前显式回到 Idle，guard
+    /// 只兜住没有走到收尾的出口。
+    #[must_use = "the guard restores the previous phase on drop"]
+    fn enter_event_phase(&self) -> PhaseGuard {
+        let guard = PhaseGuard::enter(Phase::Event);
         with_state(|state| {
-            state.phase = Phase::Event;
             state.fault = None;
             state.write_error = None;
         });
+        guard
     }
 
     /// 直接原语入口：turn 内重入返回 [`DispatchError::Reentrant`]，Idle 入口

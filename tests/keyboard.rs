@@ -208,6 +208,60 @@ fn editing_keys_update_the_committed_text_input() {
 }
 
 #[test]
+fn a_rejected_default_edit_restores_the_idle_phase() {
+    let mut app = Runtime::new();
+    app.mount(|| {
+        view! {
+            <view>
+                <text-input aria:label="field" value="hello" />
+            </view>
+        }
+    })
+    .expect("mount");
+    let field = app
+        .presentation()
+        .expect("snapshot")
+        .find_label("field")
+        .expect("field")
+        .id();
+    app.focus("field").expect("focus the field");
+
+    app.set_caret_node(field, 5).expect("caret at the end");
+    assert_eq!(
+        app.dispatch_intent(Intent::keydown(field, Key::Backspace, Modifiers::default())),
+        Err(DispatchError::WrongKind {
+            node: field,
+            operation: NodeOperation::Backspace,
+        }),
+        "the editing default has no on:input handler to dispatch"
+    );
+    app.focus_node(field)
+        .expect("a direct primitive runs after the rejected Backspace default");
+
+    app.set_caret_node(field, 0).expect("caret at the start");
+    assert_eq!(
+        app.dispatch_intent(Intent::keydown(field, Key::Delete, Modifiers::default())),
+        Err(DispatchError::WrongKind {
+            node: field,
+            operation: NodeOperation::DeleteForward,
+        }),
+        "the editing default has no on:input handler to dispatch"
+    );
+    app.focus_node(field)
+        .expect("a direct primitive runs after the rejected Delete default");
+
+    assert_eq!(
+        app.presentation()
+            .expect("snapshot")
+            .find_label("field")
+            .expect("field")
+            .text_value(),
+        Some("hello"),
+        "the rejected defaults leave the committed value untouched"
+    );
+}
+
+#[test]
 fn tab_traverses_focus_inside_the_window() {
     let mut app = Runtime::new();
     app.declare_windows(|catalog| {
