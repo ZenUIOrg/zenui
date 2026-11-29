@@ -675,6 +675,7 @@ impl crate::runtime::State {
             || self.read_only > 0
             || self.disposing > 0
         {
+            self.note_rejected_write("Transaction::finish");
             let error = WriteError::Context {
                 operation: "Transaction::finish",
                 phase: self.phase,

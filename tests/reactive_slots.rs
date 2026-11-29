@@ -135,12 +135,22 @@ fn cleanups_run_in_reverse_order_and_contain_panics() {
     })
     .expect("mount");
 
-    app.click_label("close").expect("close the payload");
+    let report = app.click_label("close").expect("close the payload");
+    assert!(
+        matches!(
+            report.errors(),
+            [TurnError::CleanupPanicked(panic)] if panic.message() == "cleanup boom"
+        ),
+        "the cleanup panic belongs to the turn that unmounted the owner: {:?}",
+        report.errors()
+    );
     assert_eq!(
         *log.borrow(),
         ["alive", "second", "first"],
         "reverse registration order; the panic does not stop later cleanups"
     );
+    app.click_label("close")
+        .expect("the runtime stays usable after a cleanup panic");
 
     let refresh = app.refresh().expect("refresh after cleanup panic");
     assert!(
@@ -191,7 +201,7 @@ fn a_cleanup_write_is_a_typed_context_error() {
     assert!(
         matches!(
             report.errors(),
-            [TurnError::ActionFailed(MountError::Context {
+            [TurnError::Reactive(ReactiveError::Context {
                 operation: "Signal::set",
                 ..
             })]

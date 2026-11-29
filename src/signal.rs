@@ -523,6 +523,7 @@ impl crate::runtime::State {
             || self.read_only > 0
             || self.disposing > 0
         {
+            self.note_rejected_write("Signal::set");
             self.record_fault("Signal::set", self.phase);
             return;
         }
@@ -903,13 +904,6 @@ impl crate::runtime::State {
             self.mark_consumers_dirty(DepKey::Memo(*memo));
         }
         self.reverse.insert(key, dependents);
-    }
-
-    /// 记录一次绑定读取失败；同一刷新内相同 fault 只报告一次。
-    pub(crate) fn record_read_fault(&mut self, fault: crate::view::ReadFault) {
-        if !self.read_faults.contains(&fault) {
-            self.read_faults.push(fault);
-        }
     }
 
     /// 旧代际句柄命中复用槽位；读取已被拒绝，只上报一次开发诊断。

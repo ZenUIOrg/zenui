@@ -491,7 +491,7 @@ fn a_reported_context_fault_does_not_poison_the_next_refresh() {
         .expect("the illegal write is contained in the turn report");
     assert!(matches!(
         report.errors(),
-        [TurnError::ActionFailed(MountError::Context {
+        [TurnError::Reactive(ReactiveError::Context {
             operation: "Signal::set",
             ..
         })]

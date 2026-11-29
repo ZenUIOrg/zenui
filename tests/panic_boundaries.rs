@@ -118,8 +118,16 @@ fn a_panicking_memo_keeps_its_last_value_until_a_dependency_changes() {
     .expect("mount");
     assert!(app.texts().iter().any(|text| text == "value=1"));
 
-    app.click_text("Break")
+    let turn = app
+        .click_text("Break")
         .expect("the poisoned memo is not fatal");
+    assert!(
+        turn.errors()
+            .iter()
+            .any(|error| matches!(error, TurnError::FieldFault(ReadFault::ComputedPanicked))),
+        "the turn reports the poisoned binding as a typed fault: {:?}",
+        turn.errors()
+    );
     assert!(
         app.texts().iter().any(|text| text == "value=1"),
         "the last committed value stays visible"

@@ -8,7 +8,7 @@ use std::rc::Rc;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, RwLock};
 
-use zenui_core::model::{ChangeSet, FieldId, FilterId, Row, RowId, StoreId};
+use zenui_core::model::{ChangeSet, FieldId, FilterId, Row, RowId, StoreError, StoreId};
 use zenui_core::{Counters, PanicInfo, RowSet, catch_panic};
 use zenui_style::{Color, Length, Opacity, Property, StyleValue};
 
@@ -441,11 +441,20 @@ impl TurnBudget {
 /// [`TurnReport::errors`]；计数从 Idle 进入 turn 时清零。
 #[derive(Default)]
 struct TurnState {
+    /// 本 turn 是否仍在结算；只有活动 turn 才把 flush 期间的
+    /// [`ReadFault`]/cleanup panic 归入它的报告。
+    active: bool,
     handlers: u32,
     window_requests: u32,
     structure_rounds: u32,
     budget_exceeded: bool,
     pending_errors: Vec<TurnError>,
+    /// 本 turn 绑定读取失败；收尾时按值去重并入报告。
+    field_faults: Vec<ReadFault>,
+    /// 本 turn 被捕获的 cleanup panic；清理链继续执行。
+    cleanup_panics: Vec<PanicInfo>,
+    /// 多树 flush 中第一棵树之外的失败；第一棵仍经返回值传播。
+    extra_flush_errors: Vec<MountError>,
     /// 处理器内再次派发的 Intent；外层 turn flush 后按 FIFO 执行。
     queued_intents: std::collections::VecDeque<Intent>,
     /// 正在 drain 队列；嵌套 turn 不再递归 drain，保证 FIFO。
@@ -457,25 +466,68 @@ struct TurnState {
 pub enum TurnError {
     HandlerFailed(HandlerError),
     HandlerPanicked(PanicInfo),
+    /// 响应式/结构结算的 typed 失败；具体原因保留在 [`ReactiveError`]。
+    Reactive(ReactiveError),
     FactoryFailed(MountError),
     FactoryPanicked(PanicInfo),
     CleanupPanicked(PanicInfo),
+    /// 结构 turn 的 factory/staging 尝试写入；模型与已挂载树都不改变。
     StructureWriteRejected,
-    FieldFault(crate::store::FieldError),
+    /// 绑定读取失败；最后已提交值保留。
+    FieldFault(ReadFault),
     CloseConfirmationNotShown {
         window: ActivationId,
         key: String,
     },
     BudgetExceeded(TurnBudget),
-    /// flush 或 turn 收尾的其它 typed 失败；错误已从公开入口收敛到报告。
-    ActionFailed(MountError),
 }
+
+/// turn 内响应式或结构结算的 typed 失败。
+///
+/// 每个变体保留原始错误，不压成字符串；绑定读取失败单独走
+/// [`TurnError::FieldFault`]。
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub enum ReactiveError {
+    /// 只读阶段尝试创建资源或写入；操作与 phase 来自写入门。
+    Context {
+        operation: &'static str,
+        phase: Phase,
+    },
+    /// Store/Signal 写入被拒绝；具体原因保留。
+    Write(WriteError),
+    /// `For` 的 key 投影重复；不提交任何行变化。
+    DuplicateKey,
+    /// Store 拒绝的读取或投影。
+    Store(StoreError),
+    /// 行集来自另一个 Store。
+    WrongStore { expected: StoreId, found: StoreId },
+}
+
+impl fmt::Display for ReactiveError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Context { operation, phase } => {
+                write!(f, "{operation} is not allowed during {phase:?}")
+            }
+            Self::Write(error) => write!(f, "{error}"),
+            Self::DuplicateKey => f.write_str("duplicate For key before interface publication"),
+            Self::Store(error) => write!(f, "{error}"),
+            Self::WrongStore { expected, found } => write!(
+                f,
+                "For rows belong to store {found:?}, expected {expected:?}"
+            ),
+        }
+    }
+}
+
+impl std::error::Error for ReactiveError {}
 
 impl fmt::Display for TurnError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::HandlerFailed(error) => write!(f, "handler failed: {error}"),
             Self::HandlerPanicked(panic) => write!(f, "handler panicked: {panic}"),
+            Self::Reactive(error) => write!(f, "reactive failure: {error}"),
             Self::FactoryFailed(error) => write!(f, "factory failed: {error}"),
             Self::FactoryPanicked(panic) => write!(f, "factory panicked: {panic}"),
             Self::CleanupPanicked(panic) => write!(f, "cleanup panicked: {panic}"),
@@ -491,7 +543,6 @@ impl fmt::Display for TurnError {
                 "turn budget exceeded (handlers {}, window requests {}, structure rounds {})",
                 budget.handlers, budget.window_requests, budget.structure_rounds
             ),
-            Self::ActionFailed(error) => write!(f, "turn action failed: {error}"),
         }
     }
 }
@@ -1334,6 +1385,9 @@ pub(crate) struct State {
     /// 是否处理过这次编辑。
     pub(crate) field_writes: BTreeMap<crate::node::FieldKey, u64>,
     pub(crate) write_error: Option<WriteError>,
+    /// 结构 staging（`Phase::Binding`，非 cleanup、非只读作用域）尝试写入；
+    /// 第一个被拒绝的操作。factory 返回后据此让拟议结构整批失败。
+    pub(crate) structure_write: Option<&'static str>,
     /// Todo 是通用行模型的第一个实例化；行身份与业务键都由它维护。
     pub(crate) todo_store: zenui_core::model::Store<TodoRow>,
     /// 按 `StoreId` 注册的通用行读取器；`Field<T>` 读取与删除行失效都经它。
@@ -1934,6 +1988,7 @@ impl State {
             write_epochs: BTreeMap::new(),
             field_writes: BTreeMap::new(),
             write_error: None,
+            structure_write: None,
             todo_store: todo_store.clone(),
             store_readers,
             next_todo_key: 1,
@@ -2881,11 +2936,58 @@ impl State {
         }
     }
 
+    /// 记录一次绑定读取失败；同一刷新内相同 fault 只报告一次。
+    ///
+    /// turn 活动期间同时归入该 turn 的 [`TurnError::FieldFault`]；公开
+    /// [`Runtime::refresh`] 的 `RefreshReport::faults` 仍由 `read_faults`
+    /// 提供，两条通道互不替代。
+    pub(crate) fn record_read_fault(&mut self, fault: ReadFault) {
+        if !self.read_faults.contains(&fault) {
+            self.read_faults.push(fault.clone());
+            if self.turn.active && !self.turn.field_faults.contains(&fault) {
+                self.turn.field_faults.push(fault);
+            }
+        }
+    }
+
+    /// 标记一次被写入门拒绝的写入；只有结构 staging（`Phase::Binding`，
+    /// 且不在 cleanup 或只读作用域内）属于结构写入。
+    pub(crate) fn note_rejected_write(&mut self, operation: &'static str) {
+        if self.phase == Phase::Binding && self.read_only == 0 && self.disposing == 0 {
+            self.structure_write.get_or_insert(operation);
+        }
+    }
+
+    /// 取走结构 staging 的写入标记，并清除同一写入留下的通用 fault。
+    fn take_structure_write(&mut self) -> Option<MountError> {
+        let operation = self.structure_write.take()?;
+        self.fault = None;
+        self.write_error = None;
+        Some(MountError::StructureWriteRejected { operation })
+    }
+
+    /// 结束一个不返回 [`TurnReport`] 的 turn（例如 Delivery 批次）。
+    ///
+    /// 批次报告有自己的错误通道；这里丢弃只属于 turn 报告的错误归属，
+    /// 避免它们被算到下一个无关 turn。cleanup panic 仍保留在开发诊断里。
+    pub(crate) fn end_turn_scope(&mut self) {
+        self.turn.active = false;
+        self.turn.field_faults.clear();
+        self.turn.cleanup_panics.clear();
+        self.turn.extra_flush_errors.clear();
+    }
+
     /// 记录一个被捕获的 cleanup panic；同一消息只上报一次。
+    ///
+    /// 清理链在 turn 结算内运行时，panic 同时归入该 turn 的
+    /// [`TurnError::CleanupPanicked`]；`RefreshReport` 的开发诊断保留不变。
     pub(crate) fn record_cleanup_panic(&mut self, panic: PanicInfo) {
-        let diagnostic = RuntimeDiagnostic::CleanupPanicked(panic);
+        let diagnostic = RuntimeDiagnostic::CleanupPanicked(panic.clone());
         if !self.diagnostics.contains(&diagnostic) {
             self.diagnostics.push(diagnostic);
+        }
+        if self.turn.active && !self.turn.cleanup_panics.contains(&panic) {
+            self.turn.cleanup_panics.push(panic);
         }
     }
 
@@ -3351,10 +3453,16 @@ impl State {
 
     /// 从 Idle 状态开始一个新 turn 的预算计数；暂存错误保留给收尾报告。
     pub(crate) fn begin_turn(&mut self) {
+        self.turn.active = true;
         self.turn.handlers = 0;
         self.turn.window_requests = 0;
         self.turn.structure_rounds = 0;
         self.turn.budget_exceeded = false;
+        // 上一次 turn 若在收尾前失败，这些批次内的错误已随它的报告结束；
+        // 不能把它们算到下一个无关 turn。
+        self.turn.field_faults.clear();
+        self.turn.cleanup_panics.clear();
+        self.turn.extra_flush_errors.clear();
         // 上一次 turn 的 drain 若因内部 panic 中断，下一 turn 仍必须能继续。
         self.turn.draining_intents = false;
     }
@@ -5503,7 +5611,25 @@ fn turn_error_from_mount(error: MountError) -> TurnError {
         MountError::FactoryPanicked(panic) | MountError::Panic(panic) => {
             TurnError::FactoryPanicked(panic)
         }
-        error => TurnError::ActionFailed(error),
+        MountError::StructureWriteRejected { .. } => TurnError::StructureWriteRejected,
+        MountError::Context { operation, phase } => {
+            TurnError::Reactive(ReactiveError::Context { operation, phase })
+        }
+        MountError::Write(error) => TurnError::Reactive(ReactiveError::Write(error)),
+        MountError::Read(fault) => TurnError::FieldFault(fault),
+        MountError::Field(error) => TurnError::FieldFault(ReadFault::FieldMissing(error)),
+        MountError::Store(error) => TurnError::Reactive(ReactiveError::Store(error)),
+        MountError::WrongStore { expected, found } => {
+            TurnError::Reactive(ReactiveError::WrongStore { expected, found })
+        }
+        MountError::DuplicateKey => TurnError::Reactive(ReactiveError::DuplicateKey),
+        // 其余 typed 失败都来自拟议结构（Show/For 分支或行）的挂载；turn
+        // 边界按文档的 factory 契约归为 FactoryFailed，并保留内层错误。
+        error @ (MountError::MissingProp(_)
+        | MountError::DuplicateHandler(_)
+        | MountError::Component(_)
+        | MountError::Setup(_)
+        | MountError::Delivery(_)) => TurnError::FactoryFailed(error),
     }
 }
 
@@ -6605,6 +6731,7 @@ impl Runtime {
             if let Err(error) = self.finish_command_without_ui() {
                 report.push_error(turn_error_from_mount(error));
             }
+            self.drain_turn_state(&mut report);
         } else {
             self.finish_turn(&mut report);
         }
@@ -7368,6 +7495,11 @@ impl Runtime {
     /// settle 在 Phase::Memo 中运行；非法写入要像刷新期写入一样冒泡为
     /// Context 错误，而不是被随后每棵树的 fault 重置吞掉。
     fn take_flush_faults(&mut self) -> Result<(), MountError> {
+        let structure_write = self.state.borrow_mut().take_structure_write();
+        if let Some(error) = structure_write {
+            self.clear_invalid_focus();
+            return Err(error);
+        }
         let fault = self.state.borrow_mut().fault.take();
         if let Some(fault) = fault {
             self.clear_invalid_focus();
@@ -7445,18 +7577,26 @@ impl Runtime {
         // 这里不在已安装的上下文里，直接借 state。
         self.state.borrow_mut().bump_refresh_round();
         // 一棵树的错误只影响它自己：后续树仍然刷新，错误在最后统一报告。
-        let mut first_error = None;
+        // 第一棵树的错误经返回值传播；其余树的错误留给活动 turn 的收尾，
+        // 保证一次多树 flush 的每个失败都出现在 TurnReport.errors。
+        let mut errors = Vec::new();
         for key in self.tree_keys() {
-            if let Err(error) = self.refresh_tree_once(key)
-                && first_error.is_none()
-            {
-                first_error = Some(error);
+            if let Err(error) = self.refresh_tree_once(key) {
+                errors.push(error);
             }
         }
-        match first_error {
-            Some(error) => Err(error),
-            None => Ok(()),
+        let mut errors = errors.into_iter();
+        let Some(first) = errors.next() else {
+            return Ok(());
+        };
+        let rest: Vec<MountError> = errors.collect();
+        if !rest.is_empty() {
+            let mut state = self.state.borrow_mut();
+            if state.turn.active {
+                state.turn.extra_flush_errors.extend(rest);
+            }
         }
+        Err(first)
     }
 
     /// 刷新一棵树；返回本次是否推进了这棵树的 revision。
@@ -8806,7 +8946,17 @@ impl Runtime {
                 } else {
                     show.fallback.as_ref().expect("fallback is present")
                 };
-                let plan = match with_owner(owner, || catch_panic(|| factory.mount())) {
+                let mounted = with_owner(owner, || catch_panic(|| factory.mount()));
+                // Show 分支 factory 与行 factory 同属结构 staging；被拒绝的
+                // 写入让拟议分支整批失败，旧分支保持挂载。
+                if let Some(error) = with_state(State::take_structure_write) {
+                    with_state(|state| {
+                        state.dispose_owner(owner);
+                        state.rollback_speculation(speculation);
+                    });
+                    return self.reject_show_branch(show, error);
+                }
+                let plan = match mounted {
                     Ok(Ok(plan)) => plan,
                     Ok(Err(error)) => {
                         with_state(|state| {
@@ -9184,7 +9334,16 @@ impl Runtime {
                     },
                     row: snapshot,
                 };
-                let plan = match with_owner(owner, || catch_panic(|| driver.mount_row(erased))) {
+                let mounted = with_owner(owner, || catch_panic(|| driver.mount_row(erased)));
+                // 行 factory 是结构 staging 的唯一用户入口：返回 Ok 也不能
+                // 带着被拒绝的写入提交。检查在匹配返回值之前，factory 既写
+                // 又返回 Err 时仍按结构写入拒绝报告。
+                if let Some(error) = with_state(State::take_structure_write) {
+                    with_state(|state| state.dispose_owner(owner));
+                    mount_failure = Some(error);
+                    break;
+                }
+                let plan = match mounted {
                     Ok(Ok(plan)) => plan,
                     Ok(Err(error)) => {
                         with_state(|state| state.dispose_owner(owner));
@@ -11472,14 +11631,21 @@ impl Runtime {
         with_state(|state| state.turn.budget_exceeded)
     }
 
-    /// 把本 turn 暂存的处理器错误与预算超限并入报告。
+    /// 把本 turn 暂存的处理器错误、读失败、cleanup panic、其余树的 flush
+    /// 错误与预算超限并入报告，并结束这个 turn 的错误归属。
     fn drain_turn_state(&self, report: &mut TurnReport) {
-        let (errors, exceeded) = with_state(|state| {
-            (
-                std::mem::take(&mut state.turn.pending_errors),
-                std::mem::take(&mut state.turn.budget_exceeded),
-            )
+        let (mut errors, exceeded, field, cleanup, extra) = with_state(|state| {
+            let errors = std::mem::take(&mut state.turn.pending_errors);
+            let exceeded = std::mem::take(&mut state.turn.budget_exceeded);
+            let field = std::mem::take(&mut state.turn.field_faults);
+            let cleanup = std::mem::take(&mut state.turn.cleanup_panics);
+            let extra = std::mem::take(&mut state.turn.extra_flush_errors);
+            state.turn.active = false;
+            (errors, exceeded, field, cleanup, extra)
         });
+        errors.extend(field.into_iter().map(TurnError::FieldFault));
+        errors.extend(cleanup.into_iter().map(TurnError::CleanupPanicked));
+        errors.extend(extra.into_iter().map(turn_error_from_mount));
         report.errors.extend(errors);
         if exceeded {
             report.push_error(TurnError::BudgetExceeded(TurnBudget::DEFAULT));
@@ -14569,7 +14735,7 @@ mod binding_tests {
         assert!(
             matches!(
                 report.errors(),
-                [TurnError::ActionFailed(MountError::Component(
+                [TurnError::FactoryFailed(MountError::Component(
                     "branch boom"
                 ))]
             ),
@@ -14650,7 +14816,7 @@ mod binding_tests {
         assert!(
             matches!(
                 report.errors(),
-                [TurnError::ActionFailed(MountError::Component(
+                [TurnError::FactoryFailed(MountError::Component(
                     "branch boom"
                 ))]
             ),
@@ -14812,7 +14978,7 @@ mod binding_tests {
         assert!(
             matches!(
                 report.errors(),
-                [TurnError::ActionFailed(MountError::Component(
+                [TurnError::FactoryFailed(MountError::Component(
                     "branch boom"
                 ))]
             ),
@@ -14998,7 +15164,7 @@ mod binding_tests {
         assert!(
             matches!(
                 report.errors(),
-                [TurnError::ActionFailed(MountError::Component(
+                [TurnError::FactoryFailed(MountError::Component(
                     "branch boom"
                 ))]
             ),
@@ -15055,7 +15221,7 @@ mod binding_tests {
         assert!(
             matches!(
                 report.errors(),
-                [TurnError::ActionFailed(MountError::Component(
+                [TurnError::FactoryFailed(MountError::Component(
                     "fallback boom"
                 ))]
             ),
@@ -16773,7 +16939,7 @@ mod binding_tests {
             .expect("the duplicate key failure is contained");
         assert_eq!(
             report.errors(),
-            [TurnError::ActionFailed(MountError::DuplicateKey)]
+            [TurnError::Reactive(ReactiveError::DuplicateKey)]
         );
         assert_eq!(
             app.for_items().len(),

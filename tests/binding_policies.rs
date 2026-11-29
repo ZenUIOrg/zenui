@@ -107,7 +107,29 @@ fn a_later_field_failure_keeps_the_last_text_attr_and_show_branch() {
         assert!(app.texts().iter().any(|text| text == "inside"));
     }
 
-    app.click_label("delete").expect("delete the row");
+    let turn = app.click_label("delete").expect("delete the row");
+    assert!(
+        turn.errors()
+            .iter()
+            .any(|error| matches!(error, TurnError::FieldFault(ReadFault::FieldMissing(_)))),
+        "the turn that deleted the row reports the binding fault: {:?}",
+        turn.errors()
+    );
+    // 同一个 turn 内、任何后续刷新之前，绑定已经保留最后已提交值。
+    let snapshot = app.presentation().expect("snapshot");
+    assert!(
+        app.texts().iter().any(|text| text == "row"),
+        "the turn report keeps the last committed text"
+    );
+    assert!(
+        snapshot
+            .find_label("disabled")
+            .expect("the button")
+            .disabled(),
+        "the turn report keeps the last committed boolean"
+    );
+    assert!(app.texts().iter().any(|text| text == "inside"));
+
     let report = app.refresh().expect("refresh reports the fault");
     assert!(
         report
@@ -147,7 +169,16 @@ fn a_first_field_failure_leaves_text_empty_and_the_boolean_attr_absent() {
 
     app.click_label("seed").expect("seed a row");
     app.click_label("delete").expect("delete the row");
-    app.click_label("bind").expect("bind the deleted row");
+    let turn = app
+        .click_label("bind")
+        .expect("binding a deleted row stays a contained turn");
+    assert!(
+        turn.errors()
+            .iter()
+            .any(|error| matches!(error, TurnError::FieldFault(ReadFault::FieldMissing(_)))),
+        "a first field failure is reported by the turn that mounts the binding: {:?}",
+        turn.errors()
+    );
 
     let snapshot = app.presentation().expect("snapshot");
     let bound = snapshot.find_label("bound").expect("the bound element");

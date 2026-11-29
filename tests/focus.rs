@@ -794,7 +794,7 @@ fn a_failed_frame_does_not_leave_a_disabled_target_focused() {
         .expect("the branch failure is contained in the turn report");
     assert_eq!(
         report.errors(),
-        [TurnError::ActionFailed(MountError::Component("bomb"))]
+        [TurnError::FactoryFailed(MountError::Component("bomb"))]
     );
 
     assert_eq!(

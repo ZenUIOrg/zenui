@@ -924,6 +924,9 @@ impl Runtime {
             {
                 report.push_error(error);
             }
+            // Delivery 有自己的批次报告；结束 turn 错误归属，避免批次内的
+            // 读失败或 cleanup panic 被算到下一个无关 turn。
+            with_state(State::end_turn_scope);
             Ok(report)
         })
     }
