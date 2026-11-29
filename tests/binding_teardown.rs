@@ -83,18 +83,42 @@ fn closing_a_window_after_row_windows_removals_and_show_toggles_releases_every_s
     app.click_label("Seed").expect("seed");
     let band = app.presentation_of(window).expect("snapshot").row_bands()[0].key();
     for _ in 0..8 {
-        app.set_row_window(window, band, 30, 5)
+        let report = app
+            .set_row_window(window, band, 30, 5)
             .expect("shrink the window");
-        app.set_row_window(window, band, 0, 12)
+        assert!(
+            report.is_ok(),
+            "a clean shrink reports no tree failure: {:?}",
+            report.errors()
+        );
+        let report = app
+            .set_row_window(window, band, 0, 12)
             .expect("grow the window");
+        assert!(
+            report.is_ok(),
+            "a clean grow reports no tree failure: {:?}",
+            report.errors()
+        );
         app.click_label("Toggle").expect("hide inner branches");
         app.click_label("Toggle").expect("show inner branches");
     }
     app.click_label("Remove").expect("remove rows");
-    app.set_row_window(window, band, 0, 96)
+    let report = app
+        .set_row_window(window, band, 0, 96)
         .expect("mount all rows");
-    app.set_row_window(window, band, 10, 3)
+    assert!(
+        report.is_ok(),
+        "mounting all rows reports no tree failure: {:?}",
+        report.errors()
+    );
+    let report = app
+        .set_row_window(window, band, 10, 3)
         .expect("shrink again");
+    assert!(
+        report.is_ok(),
+        "the final shrink reports no tree failure: {:?}",
+        report.errors()
+    );
     app.click_label("Toggle")
         .expect("hide inner branches again");
     app.close_window(window).expect("close the window");
@@ -105,8 +129,14 @@ fn quitting_after_row_windows_and_removals_releases_every_slot() {
     let (mut app, window) = teardown_fixture();
     app.click_label("Seed").expect("seed");
     let band = app.presentation_of(window).expect("snapshot").row_bands()[0].key();
-    app.set_row_window(window, band, 20, 4)
+    let report = app
+        .set_row_window(window, band, 20, 4)
         .expect("shrink the window");
+    assert!(
+        report.is_ok(),
+        "the quit-path shrink reports no tree failure: {:?}",
+        report.errors()
+    );
     app.click_label("Remove").expect("remove rows");
     app.click_label("Toggle").expect("hide inner branches");
     app.quit().expect("quit the session");

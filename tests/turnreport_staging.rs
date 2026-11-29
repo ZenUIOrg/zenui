@@ -517,6 +517,7 @@ fn PanicInputWindow(broken: Signal<bool>) -> MountResult<MountPlan> {
                     panic!("input boom");
                 }}
             />
+            <button aria:label="reset" on:click={move || broken.set(false)}>"reset"</button>
             <Show when={broken}><FailingA /></Show>
         </view>
     }
@@ -541,7 +542,7 @@ fn an_input_handler_panic_keeps_the_first_flush_failure_and_the_other_trees() {
         Ok(())
     })
     .expect("declare the windows");
-    let _a = app.show("a").expect("show a");
+    let a = app.show("a").expect("show a");
     let _b = app.show("b").expect("show b");
 
     let report = app
@@ -575,6 +576,25 @@ fn an_input_handler_panic_keeps_the_first_flush_failure_and_the_other_trees() {
         "the later tree's error is reported too: {:?}",
         report.errors()
     );
+
+    // 触发条件移除后，两棵树都恢复干净，失败分支不会再出现。
+    let report = app.click_label("reset").expect("remove the panic trigger");
+    assert!(
+        report.is_ok(),
+        "the recovered turn is clean: {:?}",
+        report.errors()
+    );
+    let report = app.refresh().expect("the recovered trees refresh");
+    assert!(
+        report.is_ok(),
+        "no failure survives the trigger removal: {:?}",
+        report.errors()
+    );
+    let snapshot = app.presentation_of(a).expect("the recovered snapshot");
+    assert!(
+        snapshot.find_label("reset").is_some() && snapshot.find_label("draft").is_some(),
+        "the committing tree keeps its live structure after the panic"
+    );
 }
 
 // ---- 结构 turn 的绑定 fault 进入它自己的报告 ----
@@ -583,6 +603,7 @@ fn an_input_handler_panic_keeps_the_first_flush_failure_and_the_other_trees() {
 fn WindowedMemoFault() -> MountResult<MountPlan> {
     let store = Store::new();
     let rows = memo(move || store.rows(Filter::All));
+    let armed = signal(true);
     view! {
         <view>
             <button aria:label="seed" on:click={move || -> Result<(), WriteError> {
@@ -592,13 +613,14 @@ fn WindowedMemoFault() -> MountResult<MountPlan> {
                 }
                 transaction.finish()
             }}>"seed"</button>
+            <button aria:label="disarm" on:click={move || armed.set(false)}>"disarm"</button>
             <For each={rows} store={store} key={|row: &TodoRow| row.id} row-height={px(20.0)}>
                 {move |row: RowView<TodoRow>| -> MountResult<MountPlan> {
                     // 首次窗口里的行成功求值；行窗口滚到 32.. 后新挂载的行
                     // 在挂载期读到毒化 memo，产生 typed binding fault。
                     let index = row.get().title[1..].parse::<usize>().unwrap_or(0);
                     let when = memo(move || {
-                        if index >= 32 {
+                        if armed.get() && index >= 32 {
                             panic!("fresh row memo");
                         }
                         true
@@ -639,5 +661,344 @@ fn a_row_window_turn_reports_its_binding_faults() {
             .any(|error| matches!(error, TurnError::FieldFault(ReadFault::ComputedPanicked))),
         "binding faults from the structure refresh belong to this turn's report: {:?}",
         report.errors()
+    );
+    assert!(
+        !app.texts().iter().any(|text| text == "33"),
+        "a faulting fresh binding does not publish its branch: {:?}",
+        app.texts()
+    );
+
+    // 触发条件移除后，结构 turn 恢复干净并把行挂回来。
+    let report = app.click_label("disarm").expect("disarm the fault");
+    assert!(
+        report.is_ok(),
+        "the turn that removes the trigger is clean: {:?}",
+        report.errors()
+    );
+    let report = app
+        .set_row_window(window, band, 0, 8)
+        .expect("the recovered structure turn is contained");
+    assert!(
+        report.is_ok(),
+        "a structure turn with the fault removed is clean: {:?}",
+        report.errors()
+    );
+    assert_eq!(
+        app.presentation_of(window).expect("snapshot").row_bands()[0].first_row(),
+        0
+    );
+    assert!(
+        app.texts().iter().any(|text| text == "1"),
+        "the first rows mount again: {:?}",
+        app.texts()
+    );
+}
+
+// ---- 只读作用域内的 staging 写入同样拒绝拟议结构 ----
+
+#[component]
+fn ReadOnlyTransactionRowHost() -> MountResult<MountPlan> {
+    let store = Store::new();
+    let rows = memo(move || store.rows(Filter::All));
+    let armed = signal(false);
+    let gate = signal(0_u32);
+    view! {
+        <view>
+            <button aria:label="seed" on:click={move || -> Result<(), WriteError> {
+                Transaction::new()
+                    .write(store.insert("a"))
+                    .write(store.insert("b"))
+                    .finish()
+            }}>"seed"</button>
+            <button aria:label="arm" on:click={move || armed.set(true)}>"arm"</button>
+            <button aria:label="disarm" on:click={move || armed.set(false)}>"disarm"</button>
+            <button aria:label="grow" on:click={move || -> Result<(), WriteError> {
+                Transaction::new().write(store.insert("c")).finish()
+            }}>"grow"</button>
+            <button aria:label="probe" on:click={move || gate.set(gate.get() + 1)}>"probe"</button>
+            <For each={rows} store={store} key={|row: &TodoRow| row.id}>
+                {move |row: RowView<TodoRow>| -> MountResult<MountPlan> {
+                    // 新行的 factory 在 staging 作用域内；只读作用域只是
+                    // 写入时机限制，不能让被拒绝的写入以事后 Context/Write
+                    // 错误出现并放过已经构造好的新行。
+                    if armed.get() && row.get().title == "c" {
+                        let first = store.keys(Filter::All)[0];
+                        gate.with(|_| {
+                            let _ = Transaction::new().write(store.remove(first)).finish();
+                        });
+                    }
+                    view! { <text>{once(row.key().raw().to_string())}</text> }
+                }}
+            </For>
+        </view>
+    }
+}
+
+#[test]
+fn a_read_only_transaction_write_in_a_for_row_factory_is_a_structure_write() {
+    let mut app = Runtime::new();
+    app.mount(|| view! { <ReadOnlyTransactionRowHost /> })
+        .expect("mount");
+    app.click_label("seed").expect("seed");
+    let texts_before = app.texts();
+    assert_eq!(app.for_items().len(), 2);
+
+    app.click_label("arm").expect("arm");
+    let report = app
+        .click_label("grow")
+        .expect("the staging write is contained in its own turn");
+    assert_eq!(
+        report.errors(),
+        [TurnError::StructureWriteRejected],
+        "a transaction write inside a read-only scope is still a structure write"
+    );
+    assert_eq!(
+        app.for_items().len(),
+        2,
+        "the fresh row is not published: {:?}",
+        app.for_items()
+    );
+    assert_eq!(
+        app.texts(),
+        texts_before,
+        "the mounted tree equals the pre-turn state"
+    );
+
+    let report = app.click_label("disarm").expect("disarm the staging write");
+    assert!(
+        report.is_ok(),
+        "the next turn is clean: {:?}",
+        report.errors()
+    );
+    assert_eq!(
+        app.for_items().len(),
+        3,
+        "the pending row mounts once the write is gone"
+    );
+    let rows: Vec<String> = app
+        .texts()
+        .into_iter()
+        .filter(|text| text.parse::<u64>().is_ok())
+        .collect();
+    assert_eq!(
+        rows,
+        ["1", "2", "3"],
+        "the model keeps the first rows and the committed insert; the rejected remove never lands"
+    );
+    let report = app.click_label("probe").expect("probe");
+    assert!(
+        report.is_ok(),
+        "later turns stay clean: {:?}",
+        report.errors()
+    );
+}
+
+#[component]
+fn ReadOnlySignalRowHost() -> MountResult<MountPlan> {
+    let store = Store::new();
+    let rows = memo(move || store.rows(Filter::All));
+    let armed = signal(false);
+    let gate = signal(0_u32);
+    let gate_text = memo(move || format!("gate={}", gate.get()));
+    view! {
+        <view>
+            <button aria:label="seed" on:click={move || -> Result<(), WriteError> {
+                Transaction::new()
+                    .write(store.insert("a"))
+                    .write(store.insert("b"))
+                    .finish()
+            }}>"seed"</button>
+            <button aria:label="arm" on:click={move || armed.set(true)}>"arm"</button>
+            <button aria:label="disarm" on:click={move || armed.set(false)}>"disarm"</button>
+            <button aria:label="grow" on:click={move || -> Result<(), WriteError> {
+                Transaction::new().write(store.insert("c")).finish()
+            }}>"grow"</button>
+            <button aria:label="probe" on:click={move || gate.set(gate.get() + 1)}>"probe"</button>
+            <text aria:label="gate">{gate_text}</text>
+            <For each={rows} store={store} key={|row: &TodoRow| row.id}>
+                {move |row: RowView<TodoRow>| -> MountResult<MountPlan> {
+                    if armed.get() && row.get().title == "c" {
+                        // 只读作用域内的 `Signal::set` 同样让拟议结构失败。
+                        gate.with(|_| gate.set(7));
+                    }
+                    view! { <text>{once(row.key().raw().to_string())}</text> }
+                }}
+            </For>
+        </view>
+    }
+}
+
+#[test]
+fn a_read_only_signal_write_in_a_for_row_factory_is_a_structure_write() {
+    let mut app = Runtime::new();
+    app.mount(|| view! { <ReadOnlySignalRowHost /> })
+        .expect("mount");
+    app.click_label("seed").expect("seed");
+    let texts_before = app.texts();
+    assert_eq!(app.for_items().len(), 2);
+
+    app.click_label("arm").expect("arm");
+    let report = app
+        .click_label("grow")
+        .expect("the staging write is contained in its own turn");
+    assert_eq!(
+        report.errors(),
+        [TurnError::StructureWriteRejected],
+        "a signal write inside a read-only scope is still a structure write"
+    );
+    assert_eq!(
+        app.for_items().len(),
+        2,
+        "the fresh row is not published: {:?}",
+        app.for_items()
+    );
+    assert_eq!(
+        app.texts(),
+        texts_before,
+        "the mounted tree and the rejected signal equal the pre-turn state"
+    );
+
+    let report = app.click_label("disarm").expect("disarm the staging write");
+    assert!(
+        report.is_ok(),
+        "the next turn is clean: {:?}",
+        report.errors()
+    );
+    assert_eq!(
+        app.for_items().len(),
+        3,
+        "the pending row mounts once the write is gone"
+    );
+    let report = app.click_label("probe").expect("probe the gate signal");
+    assert!(
+        report.is_ok(),
+        "later turns stay clean: {:?}",
+        report.errors()
+    );
+    assert!(
+        app.texts().iter().any(|text| text == "gate=1"),
+        "the signal accepts writes again after the structure turn: {:?}",
+        app.texts()
+    );
+}
+
+// ---- 连续结构 turn 的同一 binding fault 不能被上一 turn 的去重吞掉 ----
+
+#[component]
+fn ConsecutiveWindowedMemoFault() -> MountResult<MountPlan> {
+    let store = Store::new();
+    let rows = memo(move || store.rows(Filter::All));
+    let armed = signal(false);
+    view! {
+        <view>
+            <button aria:label="seed" on:click={move || -> Result<(), WriteError> {
+                let mut transaction = Transaction::new();
+                for index in 0..40 {
+                    transaction = transaction.write(store.insert(format!("r{index}")));
+                }
+                transaction.finish()
+            }}>"seed"</button>
+            <button aria:label="arm" on:click={move || armed.set(true)}>"arm"</button>
+            <button aria:label="disarm" on:click={move || armed.set(false)}>"disarm"</button>
+            <For each={rows} store={store} key={|row: &TodoRow| row.id} row-height={px(20.0)}>
+                {move |row: RowView<TodoRow>| -> MountResult<MountPlan> {
+                    let index = row.get().title[1..].parse::<usize>().unwrap_or(0);
+                    let when = memo(move || {
+                        if armed.get() && index >= 32 {
+                            panic!("fresh row memo");
+                        }
+                        true
+                    });
+                    view! {
+                        <view>
+                            <Show when={when}>
+                                <text>{once(format!("a {}", row.key().raw()))}</text>
+                            </Show>
+                        </view>
+                    }
+                }}
+            </For>
+            <For each={rows} store={store} key={|row: &TodoRow| row.id} row-height={px(20.0)}>
+                {move |row: RowView<TodoRow>| -> MountResult<MountPlan> {
+                    let index = row.get().title[1..].parse::<usize>().unwrap_or(0);
+                    let when = memo(move || {
+                        if armed.get() && index >= 32 {
+                            panic!("fresh row memo");
+                        }
+                        true
+                    });
+                    view! {
+                        <view>
+                            <Show when={when}>
+                                <text>{once(format!("b {}", row.key().raw()))}</text>
+                            </Show>
+                        </view>
+                    }
+                }}
+            </For>
+        </view>
+    }
+}
+
+#[test]
+fn consecutive_row_window_turns_report_the_same_fault_and_recover() {
+    let mut app = Runtime::new();
+    app.declare_windows(|catalog| {
+        catalog.window(WindowSpec::new("main").primary(), |_| {
+            view! { <ConsecutiveWindowedMemoFault /> }
+        })
+    })
+    .expect("declare the window");
+    let window = app.show("main").expect("show the window");
+    app.click_label("seed").expect("seed the rows");
+    app.click_label("arm").expect("arm the fresh-row memo");
+    let bands = {
+        let snapshot = app.presentation_of(window).expect("snapshot");
+        assert_eq!(snapshot.row_bands().len(), 2, "two windowed bands");
+        [snapshot.row_bands()[0].key(), snapshot.row_bands()[1].key()]
+    };
+
+    let report = app
+        .set_row_window(window, bands[0], 32, 8)
+        .expect("the first structure turn is contained");
+    assert_eq!(
+        report.errors(),
+        [TurnError::FieldFault(ReadFault::ComputedPanicked)],
+        "the first fresh row's binding fault belongs to its own turn"
+    );
+
+    let report = app
+        .set_row_window(window, bands[1], 32, 8)
+        .expect("the second structure turn is contained");
+    assert_eq!(
+        report.errors(),
+        [TurnError::FieldFault(ReadFault::ComputedPanicked)],
+        "the next scroll frame reports the same fault again instead of deduping it away"
+    );
+
+    let report = app
+        .click_label("disarm")
+        .expect("disarm the fresh-row memo");
+    assert!(
+        report.is_ok(),
+        "the turn that removes the fault is clean: {:?}",
+        report.errors()
+    );
+    let report = app
+        .set_row_window(window, bands[0], 0, 8)
+        .expect("the recovered structure turn is contained");
+    assert!(
+        report.is_ok(),
+        "a structure turn with the fault removed is clean: {:?}",
+        report.errors()
+    );
+    assert_eq!(
+        app.presentation_of(window).expect("snapshot").row_bands()[0].first_row(),
+        0
+    );
+    assert!(
+        app.texts().iter().any(|text| text == "a 1"),
+        "the first band mounts its rows again: {:?}",
+        app.texts()
     );
 }

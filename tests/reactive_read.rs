@@ -71,7 +71,12 @@ fn type_erased_equality_suppresses_an_equal_downstream_recompute() {
     assert_eq!(root_text(&app, "value"), "bucket=1");
     assert_eq!(runs.upstream.get(), 1);
     assert_eq!(runs.downstream.get(), 1);
-    let _ = app.refresh().expect("drain the mount report");
+    let report = app.refresh().expect("drain the mount report");
+    assert!(
+        report.is_ok(),
+        "the mount drain reports no tree failure: {:?}",
+        report.errors()
+    );
 
     app.click_label("three").expect("change the source");
     assert_eq!(
@@ -85,8 +90,14 @@ fn type_erased_equality_suppresses_an_equal_downstream_recompute() {
         "a value-equal upstream recompute does not dirty downstream"
     );
     assert_eq!(root_text(&app, "value"), "bucket=1");
+    let report = app.refresh().expect("refresh");
     assert!(
-        !app.refresh().expect("refresh").changed(),
+        report.is_ok(),
+        "the equal-recompute refresh reports no tree failure: {:?}",
+        report.errors()
+    );
+    assert!(
+        !report.changed(),
         "the equal recompute produces no effective binding change"
     );
 
@@ -437,6 +448,11 @@ fn a_missing_field_keeps_the_last_value_and_reports_a_typed_fault() {
 
     app.click_label("delete").expect("delete the row");
     let report = app.refresh().expect("observe the fault");
+    assert!(
+        report.is_ok(),
+        "a typed binding fault is not a failed tree: {:?}",
+        report.errors()
+    );
     let id = seen.get().expect("the seeded id");
     assert_eq!(
         text_of(&app.presentation().expect("snapshot"), "field"),
@@ -484,7 +500,12 @@ fn a_reported_context_fault_does_not_poison_the_next_refresh() {
 
     let mut app = Runtime::new();
     app.mount(|| view! { <Probe /> }).expect("mount");
-    let _ = app.refresh().expect("drain the mount report");
+    let report = app.refresh().expect("drain the mount report");
+    assert!(
+        report.is_ok(),
+        "the mount drain reports no tree failure: {:?}",
+        report.errors()
+    );
 
     let report = app
         .click_label("fault")
@@ -501,6 +522,11 @@ fn a_reported_context_fault_does_not_poison_the_next_refresh() {
     let report = app
         .refresh()
         .expect("the stale fault does not abort the frame");
+    assert!(
+        report.is_ok(),
+        "the stale fault does not fail the tree: {:?}",
+        report.errors()
+    );
     assert!(report.changed());
     assert_eq!(
         root_text(&app, "value"),
@@ -553,13 +579,24 @@ fn a_dynamic_memo_cycle_terminates_without_spinning() {
 
     let mut app = Runtime::new();
     app.mount(|| view! { <Cycle /> }).expect("mount");
-    let _ = app.refresh().expect("drain the mount report");
+    let report = app.refresh().expect("drain the mount report");
+    assert!(
+        report.is_ok(),
+        "the mount drain reports no tree failure: {:?}",
+        report.errors()
+    );
     app.click_label("toggle-b").expect("b starts reading a");
     app.click_label("toggle-a")
         .expect("the dynamic cycle is bounded, not a hang");
     // 本轮结束后运行时仍可刷新；无限结算会让这个调用永远不返回。
-    app.refresh()
+    let report = app
+        .refresh()
         .expect("the runtime stays responsive after a cycle");
+    assert!(
+        report.is_ok(),
+        "the post-cycle refresh reports no tree failure: {:?}",
+        report.errors()
+    );
 }
 
 #[test]
@@ -667,6 +704,11 @@ fn a_disposed_signal_keeps_the_last_value_and_reports_a_typed_fault() {
 
     app.close_window(owner).expect("close the owner");
     let report = app.refresh().expect("the disposed read degrades");
+    assert!(
+        report.is_ok(),
+        "a typed binding fault is not a failed tree: {:?}",
+        report.errors()
+    );
     assert_eq!(
         text_of(
             &app.presentation_of(borrower).expect("borrower snapshot"),

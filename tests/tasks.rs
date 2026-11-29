@@ -636,6 +636,56 @@ fn one_delivery_batch_flushes_once_after_all_continuations() {
     assert_eq!(app.texts(), vec!["v=2"]);
 }
 
+#[component]
+fn TaskFailingA() -> MountResult<MountPlan> {
+    Err(MountError::Component("a boom"))
+}
+
+#[component]
+fn TaskFailingB() -> MountResult<MountPlan> {
+    Err(MountError::Component("b boom"))
+}
+
+#[test]
+fn a_delivery_batch_reports_every_failing_tree() {
+    let mut app = Runtime::new();
+    let broken = app.setup(|| signal(false)).expect("application setup");
+    app.declare_windows(move |catalog| {
+        catalog.window(WindowSpec::new("a").primary(), move |_| {
+            view! { <view><Show when={broken}><TaskFailingA /></Show></view> }
+        })?;
+        catalog.window(WindowSpec::new("b"), move |_| {
+            view! { <view><Show when={broken}><TaskFailingB /></Show></view> }
+        })?;
+        Ok(())
+    })
+    .expect("declare the windows");
+    let _a = app.show("a").expect("show a");
+    let _b = app.show("b").expect("show b");
+
+    let task = app
+        .spawn_task(app.task_scope(), |_| ())
+        .expect("spawn a task");
+    app.task_done(task, move |_| {
+        // 两棵窗口树在同一次批次末 flush 里挂载失败分支。
+        broken.set(true);
+        Ok(())
+    })
+    .expect("task continuation");
+    app.wait_for_tasks();
+
+    let report = app.drive_tasks().expect("the delivery batch is contained");
+    assert_eq!(report.delivered, 1);
+    assert_eq!(
+        report.errors(),
+        [
+            MountError::Component("a boom"),
+            MountError::Component("b boom"),
+        ],
+        "the first failing tree and the extra failing tree both reach the delivery report"
+    );
+}
+
 #[test]
 fn a_panicking_continuation_flushes_prior_writes_and_stops_the_batch() {
     let mut app = Runtime::new();

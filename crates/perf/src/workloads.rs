@@ -13,7 +13,7 @@ use zenui::prelude::*;
 use crate::baseline::Timing;
 use crate::harness::{
     Counters, MultiWindowHarness, PerfResult, SampleSet, WindowHarness, duration_ns, fail, put,
-    repeat,
+    refresh_clean, repeat, turn_clean,
 };
 
 const ROWS: usize = 10_000;
@@ -257,8 +257,7 @@ fn direct(rows: usize) -> PerfResult<(Runtime, WindowCtx)> {
     app.click_label("seed")
         .map_err(|error| fail(error.to_string()))?;
     let band = row_band(&app, window)?;
-    app.set_row_window(window, band, 0, rows)
-        .map_err(|error| fail(error.to_string()))?;
+    turn_clean(app.set_row_window(window, band, 0, rows))?;
     Ok((app, window))
 }
 
@@ -503,8 +502,7 @@ fn scroll_10k_cross_row() -> PerfResult<Measurement> {
         repeat(32, || {
             first = if first == 0 { 1 } else { 0 };
             harness.measure(|app| {
-                app.set_row_window(window, band, first, WINDOW_ROWS)
-                    .map_err(|error| fail(error.to_string()))?;
+                turn_clean(app.set_row_window(window, band, first, WINDOW_ROWS))?;
                 Ok(())
             })
         })
@@ -637,10 +635,11 @@ fn memory_soak() -> PerfResult<Measurement> {
     let window_ctx = harness.window;
     let cycle = |harness: &mut WindowHarness| -> PerfResult<()> {
         for first in [0_usize, 7_000, 0] {
-            harness
-                .app
-                .set_row_window(window_ctx, band, first, WINDOW_ROWS)
-                .map_err(|error| fail(error.to_string()))?;
+            turn_clean(
+                harness
+                    .app
+                    .set_row_window(window_ctx, band, first, WINDOW_ROWS),
+            )?;
             harness
                 .app
                 .click_label("mutate")
@@ -654,10 +653,7 @@ fn memory_soak() -> PerfResult<Measurement> {
             .app
             .click_label("filter")
             .map_err(|error| fail(error.to_string()))?;
-        let _ = harness
-            .app
-            .refresh()
-            .map_err(|error| fail(error.to_string()))?;
+        refresh_clean(&mut harness.app)?;
         Ok(())
     };
 

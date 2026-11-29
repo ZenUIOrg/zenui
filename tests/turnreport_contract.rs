@@ -72,7 +72,12 @@ fn a_for_factory_write_is_rejected_as_a_structure_write_and_keeps_the_tree() {
     // 写入。关闭 staging 写入后，普通刷新把模型里待挂载的行挂上，而 factory
     // 试图删除的第一行仍在模型与挂载树中。
     app.click_label("disarm").expect("disarm");
-    app.refresh().expect("the pending rows mount");
+    let report = app.refresh().expect("the pending rows mount");
+    assert!(
+        report.is_ok(),
+        "the pending rows mount with no tree failure: {:?}",
+        report.errors()
+    );
     assert_eq!(
         app.texts(),
         ["seed", "arm", "disarm", "grow", "1", "2", "3", "4"],

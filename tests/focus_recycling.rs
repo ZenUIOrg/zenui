@@ -296,8 +296,14 @@ fn a_windowed_drop_clears_focus_before_a_sibling_reuses_the_slot() {
     assert_eq!(bands.len(), 2, "two windowed lists");
     let active_band = bands[0].key();
     let completed_band = bands[1].key();
-    app.set_row_window(window, completed_band, 0, 0)
+    let report = app
+        .set_row_window(window, completed_band, 0, 0)
         .expect("unmount the completed list");
+    assert!(
+        report.is_ok(),
+        "unmounting the completed list reports no tree failure: {:?}",
+        report.errors()
+    );
     app.focus("active row 2")
         .expect("focus the first mounted active row");
     let old = app
@@ -308,14 +314,20 @@ fn a_windowed_drop_clears_focus_before_a_sibling_reuses_the_slot() {
         .id();
     assert_eq!(focus.get(), 1);
 
-    app.set_row_windows(
-        window,
-        &[
-            (active_band, RowWindow::new(2, 2)),
-            (completed_band, RowWindow::new(0, 2)),
-        ],
-    )
-    .expect("move the focus row out and mount the sibling list");
+    let report = app
+        .set_row_windows(
+            window,
+            &[
+                (active_band, RowWindow::new(2, 2)),
+                (completed_band, RowWindow::new(0, 2)),
+            ],
+        )
+        .expect("move the focus row out and mount the sibling list");
+    assert!(
+        report.is_ok(),
+        "moving the focus row reports no tree failure: {:?}",
+        report.errors()
+    );
 
     assert_eq!(app.node_status(old), NodeStatus::Stale);
     let snapshot = app.presentation_of(window).expect("snapshot");

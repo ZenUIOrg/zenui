@@ -82,6 +82,11 @@ fn a_stale_signal_handle_is_rejected_and_reported() {
 
     let refresh = app.refresh().expect("refresh after the stale read");
     assert!(
+        refresh.is_ok(),
+        "the stale-read refresh reports no tree failure: {:?}",
+        refresh.errors()
+    );
+    assert!(
         refresh
             .diagnostics()
             .iter()
@@ -153,6 +158,11 @@ fn cleanups_run_in_reverse_order_and_contain_panics() {
         .expect("the runtime stays usable after a cleanup panic");
 
     let refresh = app.refresh().expect("refresh after cleanup panic");
+    assert!(
+        refresh.is_ok(),
+        "the cleanup-panic refresh reports no tree failure: {:?}",
+        refresh.errors()
+    );
     assert!(
         refresh.diagnostics().iter().any(|diagnostic| matches!(
             diagnostic,

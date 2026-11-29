@@ -2983,6 +2983,11 @@ impl State {
     /// 去重按值而不是按树：`ReadFault` 不携带树/窗口身份，两个窗口读到
     /// 相同 fault 时报告一份。这是 flush 级契约，不是遗漏；需要窗口身份
     /// 的调用方从 `RefreshReport::changed_windows` 与各自的 snapshot 判断。
+    ///
+    /// 每个 flush 必须在开始时清空去重集合、结束时取走它。结构 turn
+    /// （`set_row_windows`）也自己承担这个括号：宿主每个滚动帧都调用它，
+    /// 若沿用上一个 turn 的集合，连续两帧读到同一个 fault 时第二帧会
+    /// 被当成重复而静默丢失。
     pub(crate) fn record_read_fault(&mut self, fault: ReadFault) {
         if !self.read_faults.contains(&fault) {
             self.read_faults.push(fault.clone());
@@ -2995,16 +3000,27 @@ impl State {
     /// 标记一次被写入门拒绝的写入；返回是否归类为结构写入。
     ///
     /// 结构 staging 作用域内（Show/For 的 factory、`mount_plan` 与分支预
-    /// 刷新）以及刷新期 `Phase::Binding` 中的写入属于结构写入；cleanup 与
-    /// 只读作用域的拒绝保留为普通 context fault。结构写入只记录这里，
-    /// 不再同时写 `fault`/`write_error`：调用方会把它转成
-    /// [`TurnError::StructureWriteRejected`]，同一写入无需再以 Context
-    /// 错误重复报告。
+    /// 刷新）以及刷新期 `Phase::Binding` 中的写入属于结构写入。staging
+    /// 期间只读作用域里的写入同样让拟议结构失败：`Signal::with` 只限制
+    /// 写入时机，不能把拒绝降级成事后 `Reactive(Context)`/`Write(Context)`
+    /// 错误并放过已经构造好的结构。staging 之外，只读作用域仍只是普通的
+    /// context fault；cleanup 的拒绝在任何情况下都不是结构写入。
+    ///
+    /// 结构写入只记录这里，不再同时写 `fault`/`write_error`：调用方会把
+    /// 它转成 [`TurnError::StructureWriteRejected`]，同一写入无需再以
+    /// Context 错误重复报告。
     pub(crate) fn note_rejected_write(&mut self, operation: &'static str) -> bool {
-        if self.read_only > 0 || self.disposing > 0 {
+        if self.disposing > 0 {
             return false;
         }
-        if self.structure_staging > 0 || self.phase == Phase::Binding {
+        if self.structure_staging > 0 {
+            self.structure_write.get_or_insert(operation);
+            return true;
+        }
+        if self.read_only > 0 {
+            return false;
+        }
+        if self.phase == Phase::Binding {
             self.structure_write.get_or_insert(operation);
             return true;
         }
@@ -7383,7 +7399,14 @@ impl Runtime {
             // 结构 turn 也需要 turn 作用域：绑定读取失败、cleanup panic 与
             // 多树 flush 的其余失败属于返回的报告，而不是留到下一次公开
             // 刷新才出现。
-            with_state(State::begin_turn);
+            //
+            // 它同时是一个独立的 flush：fault 去重集合从空开始，并在本
+            // turn 结算后取走。宿主滚动时每个帧都调用这里，沿用上一帧的
+            // 集合会让同一 fault 在第二帧被当成重复而静默丢失。
+            with_state(|state| {
+                state.read_faults.clear();
+                state.begin_turn();
+            });
             let result = self.refresh_tree_once(key);
             let batch = with_state(|state| state.row_window_batch.take());
             let batch = batch.unwrap_or_default();
@@ -7394,6 +7417,7 @@ impl Runtime {
                         ..TurnReport::default()
                     };
                     self.drain_turn_state(&mut report);
+                    self.drain_structure_turn_faults(&mut report);
                     Ok(report)
                 }
                 Err(error) => {
@@ -7489,8 +7513,10 @@ impl Runtime {
                     }
                     // 失败批次没有 TurnReport 通道（第一棵树的错误经
                     // WindowError::Mount 返回）；结束 turn 归属，不能把本批
-                    // 的读失败/cleanup panic 留给下一次无关刷新。
+                    // 的读失败/cleanup panic 留给下一次无关刷新。fault 集合
+                    // 同样取走：这个 flush 已经结束，下一次刷新重新收集。
                     with_state(State::end_turn_scope);
+                    with_state(|state| state.read_faults.clear());
                     Err(WindowError::Mount(error))
                 }
             }
@@ -11877,6 +11903,23 @@ impl Runtime {
         }
     }
 
+    /// 取走结构 turn 的 flush 级 fault 集合，并把缺的项并入该 turn 报告。
+    ///
+    /// [`State::record_read_fault`] 同时写入 `read_faults` 与
+    /// `turn.field_faults`；正常路径上 [`Runtime::drain_turn_state`] 已经
+    /// 覆盖全部 fault。这里按错误值去重后补入，让两条通道即使在未来分叉
+    /// 也不会漏掉本 turn 的 fault；集合本身必须取走，否则连续两个结构
+    /// turn 读到同一个 fault 时第二个会因去重而静默丢失。
+    fn drain_structure_turn_faults(&self, report: &mut TurnReport) {
+        let faults = std::mem::take(&mut self.state.borrow_mut().read_faults);
+        for fault in faults {
+            let error = TurnError::FieldFault(fault);
+            if !report.errors.contains(&error) {
+                report.errors.push(error);
+            }
+        }
+    }
+
     /// 按 FIFO 执行处理器内排队的 Intent；嵌套 turn 不再递归 drain，
     /// 保证先排队的先运行。目标在排队后失效是正常竞态，不产生错误。
     fn drain_queued_intents(&mut self, report: &mut TurnReport) {
@@ -13560,16 +13603,24 @@ mod recycling_tests {
         // 两个窗口尺寸来回切换：挂载与卸载交错，槽位只应稳定在第一个
         // 生命周期内的峰值，而不是随切换次数增长。
         for _ in 0..40 {
+            let report = app
+                .set_row_window(window, band, 40, 10)
+                .expect("shrink the row window");
             assert!(
-                app.set_row_window(window, band, 40, 10)
-                    .expect("shrink the row window")
-                    .changed()
+                report.is_ok(),
+                "a clean window tick reports no tree failure: {:?}",
+                report.errors()
             );
+            assert!(report.changed());
+            let report = app
+                .set_row_window(window, band, 0, 32)
+                .expect("restore the row window");
             assert!(
-                app.set_row_window(window, band, 0, 32)
-                    .expect("restore the row window")
-                    .changed()
+                report.is_ok(),
+                "a clean window tick reports no tree failure: {:?}",
+                report.errors()
             );
+            assert!(report.changed());
         }
         let steady = store_lengths(&app);
         assert_eq!(
@@ -13578,16 +13629,24 @@ mod recycling_tests {
             "the first row was unmounted and remounted with a new identity"
         );
         for _ in 0..40 {
+            let report = app
+                .set_row_window(window, band, 40, 10)
+                .expect("shrink the row window");
             assert!(
-                app.set_row_window(window, band, 40, 10)
-                    .expect("shrink the row window")
-                    .changed()
+                report.is_ok(),
+                "a clean window tick reports no tree failure: {:?}",
+                report.errors()
             );
+            assert!(report.changed());
+            let report = app
+                .set_row_window(window, band, 0, 32)
+                .expect("restore the row window");
             assert!(
-                app.set_row_window(window, band, 0, 32)
-                    .expect("restore the row window")
-                    .changed()
+                report.is_ok(),
+                "a clean window tick reports no tree failure: {:?}",
+                report.errors()
             );
+            assert!(report.changed());
         }
         assert_eq!(
             store_lengths(&app),
@@ -14004,7 +14063,12 @@ mod binding_tests {
     fn a_presentation_update_publishes_a_cumulative_delta_for_one_turn() {
         let mut app = Runtime::new();
         app.mount(|| view! { <TwoValueHost /> }).expect("mount");
-        let _ = app.refresh().expect("drain the mount report");
+        let report = app.refresh().expect("drain the mount report");
+        assert!(
+            report.is_ok(),
+            "the mount drain reports no tree failure: {:?}",
+            report.errors()
+        );
         let first = app.presentation_update().expect("the first publication");
         assert!(
             first.delta().is_none(),
@@ -14235,8 +14299,14 @@ mod binding_tests {
             .expect("the first publication");
         assert!(first.delta().is_none());
 
-        app.set_row_window(window, bands[0], 4, 8)
+        let report = app
+            .set_row_window(window, bands[0], 4, 8)
             .expect("scroll the first band");
+        assert!(
+            report.is_ok(),
+            "a clean scroll turn reports no tree failure: {:?}",
+            report.errors()
+        );
         let update = app
             .presentation_update_of(window)
             .expect("the changed publication");
@@ -14424,7 +14494,12 @@ mod binding_tests {
 
         // 丢弃挂载期的补丁；下一次刷新不应再为静态槽产生任何补丁。
         let _ = app.state.borrow_mut().binding_patches.take();
-        app.refresh().expect("refresh");
+        let report = app.refresh().expect("refresh");
+        assert!(
+            report.is_ok(),
+            "the static/once refresh reports no tree failure: {:?}",
+            report.errors()
+        );
         let mut state = app.state.borrow_mut();
         assert!(
             state.binding_patches.take().is_empty(),
@@ -14626,7 +14701,12 @@ mod binding_tests {
     fn a_rejected_show_branch_rolls_back_its_pre_refresh_patches() {
         let mut app = Runtime::new();
         app.mount(|| view! { <RejectHost /> }).expect("mount");
-        let _ = app.refresh().expect("drain the mount turn");
+        let report = app.refresh().expect("drain the mount turn");
+        assert!(
+            report.is_ok(),
+            "the mount drain reports no tree failure: {:?}",
+            report.errors()
+        );
         let revision = app.presentation_revision();
         let before = app.presentation().expect("snapshot");
         let report = app
@@ -14727,7 +14807,12 @@ mod binding_tests {
         })
         .expect("declare the windows");
         app.show("a").expect("show the calm window");
-        let _ = app.refresh().expect("drain the mount report");
+        let report = app.refresh().expect("drain the mount report");
+        assert!(
+            report.is_ok(),
+            "the mount drain reports no tree failure: {:?}",
+            report.errors()
+        );
         let error = app
             .show("b")
             .expect_err("the b source writes and then panics");
@@ -14735,6 +14820,11 @@ mod binding_tests {
         let report = app
             .refresh()
             .expect("the aborted activation's write error is discarded");
+        assert!(
+            report.is_ok(),
+            "the discarded activation leaves no tree failure: {:?}",
+            report.errors()
+        );
         assert!(!report.changed(), "nothing visible changed");
     }
 
@@ -14805,8 +14895,14 @@ mod binding_tests {
         let band = app.presentation_of(window).expect("snapshot").row_bands()[0].key();
         for tick in 0..6 {
             let revision = app.presentation_revision_of(window).expect("revision");
-            app.set_row_window(window, band, 4 + tick * 4, 4)
+            let report = app
+                .set_row_window(window, band, 4 + tick * 4, 4)
                 .expect("scroll down");
+            assert!(
+                report.is_ok(),
+                "tick {tick} reports no tree failure: {:?}",
+                report.errors()
+            );
             assert_ne!(
                 app.presentation_revision_of(window).expect("revision"),
                 revision,
@@ -14860,7 +14956,12 @@ mod binding_tests {
     fn a_show_mount_turn_evaluates_each_binding_once() {
         let mut app = Runtime::new();
         app.mount(|| view! { <ShowTextHost /> }).expect("mount");
-        let _ = app.refresh().expect("drain the mount turn");
+        let report = app.refresh().expect("drain the mount turn");
+        assert!(
+            report.is_ok(),
+            "the mount drain reports no tree failure: {:?}",
+            report.errors()
+        );
         let _ = crate::view::take_binding_evaluations();
         app.click_label("open").expect("open the branch");
         assert_eq!(
@@ -14893,7 +14994,12 @@ mod binding_tests {
     fn a_for_row_mount_evaluates_nested_triggers_once() {
         let mut app = Runtime::new();
         app.mount(|| view! { <ForShowHost /> }).expect("mount");
-        let _ = app.refresh().expect("drain the mount turn");
+        let report = app.refresh().expect("drain the mount turn");
+        assert!(
+            report.is_ok(),
+            "the mount drain reports no tree failure: {:?}",
+            report.errors()
+        );
         let _ = crate::view::take_binding_evaluations();
         app.click_label("seed").expect("seed a row");
         assert_eq!(
@@ -14935,7 +15041,12 @@ mod binding_tests {
     fn a_rejected_for_row_does_not_bump_the_tree_revision() {
         let mut app = Runtime::new();
         app.mount(|| view! { <ForRejectHost /> }).expect("mount");
-        let _ = app.refresh().expect("drain the mount turn");
+        let report = app.refresh().expect("drain the mount turn");
+        assert!(
+            report.is_ok(),
+            "the mount drain reports no tree failure: {:?}",
+            report.errors()
+        );
         let revision = app.presentation_revision();
         let before = app.presentation().expect("snapshot");
         let report = app
@@ -14987,7 +15098,12 @@ mod binding_tests {
     fn a_rejected_branch_does_not_freeze_later_structure() {
         let mut app = Runtime::new();
         app.mount(|| view! { <BrokenShowHost /> }).expect("mount");
-        let _ = app.refresh().expect("drain the mount turn");
+        let report = app.refresh().expect("drain the mount turn");
+        assert!(
+            report.is_ok(),
+            "the mount drain reports no tree failure: {:?}",
+            report.errors()
+        );
         let report = app
             .click_label("go")
             .expect("the first branch failure is contained");
@@ -15009,13 +15125,10 @@ mod binding_tests {
         let report = app
             .refresh()
             .expect("the broken branch is retried next turn");
-        assert!(
-            report
-                .errors()
-                .iter()
-                .any(|error| matches!(error, MountError::Component("branch boom"))),
-            "unexpected failure: {:?}",
-            report.errors()
+        assert_eq!(
+            report.errors(),
+            [MountError::Component("branch boom")],
+            "the retried refresh reports exactly the rejected branch"
         );
         assert!(
             app.texts().iter().any(|text| text == "second shown"),
@@ -15178,10 +15291,16 @@ mod binding_tests {
         );
 
         app.click_label("disarm").expect("disarm the row fault");
+        let report = app
+            .set_row_window(window, band, 32, 8)
+            .expect("the retry applies");
         assert!(
-            app.set_row_window(window, band, 32, 8)
-                .expect("the retry applies")
-                .changed(),
+            report.is_ok(),
+            "the recovered structure turn is clean: {:?}",
+            report.errors()
+        );
+        assert!(
+            report.changed(),
             "the window change is applied once the rows mount"
         );
         assert_eq!(
@@ -15229,11 +15348,15 @@ mod binding_tests {
         let window = app.show("main").expect("show the window");
         app.click_label("seed").expect("seed the rows");
         let band = app.presentation_of(window).expect("snapshot").row_bands()[0].key();
+        let report = app
+            .set_row_window(window, band, 2, 8)
+            .expect("the first window applies");
         assert!(
-            app.set_row_window(window, band, 2, 8)
-                .expect("the first window applies")
-                .changed()
+            report.is_ok(),
+            "a clean window application reports no tree failure: {:?}",
+            report.errors()
         );
+        assert!(report.changed());
         assert_eq!(row_band_first(&app, window), 2);
 
         // 后续兄弟节点失败：整个批量结构 turn 失败，已经提交的新窗口也要
@@ -15279,23 +15402,26 @@ mod binding_tests {
             revision,
             "the failed batch reports the restored window as a change"
         );
+        let report = app
+            .set_row_window(window, band, 2, 8)
+            .expect("the restored request is recorded");
         assert!(
-            !app.set_row_window(window, band, 2, 8)
-                .expect("the restored request is recorded")
-                .changed(),
+            report.is_ok(),
+            "the restored request is not a failure: {:?}",
+            report.errors()
+        );
+        assert!(
+            !report.changed(),
             "the restored request matches the committed window"
         );
 
         // 普通刷新失败也不能把窗口悄悄挪回默认值：请求映射必须描述
         // 已提交的行窗口。
         let report = app.refresh().expect("the branch still fails");
-        assert!(
-            report
-                .errors()
-                .iter()
-                .any(|error| matches!(error, MountError::Component("branch boom"))),
-            "unexpected failure: {:?}",
-            report.errors()
+        assert_eq!(
+            report.errors(),
+            [MountError::Component("branch boom")],
+            "the failing refresh reports exactly the rejected branch"
         );
         assert_eq!(
             row_band_first(&app, window),
@@ -15360,7 +15486,12 @@ mod binding_tests {
         let mut app = Runtime::new();
         app.mount(|| view! { <RetainedRowStructureHost /> })
             .expect("mount");
-        let _ = app.refresh().expect("drain the mount turn");
+        let report = app.refresh().expect("drain the mount turn");
+        assert!(
+            report.is_ok(),
+            "the mount drain reports no tree failure: {:?}",
+            report.errors()
+        );
         app.click_label("seed").expect("seed the retained rows");
 
         // 新插入的行挂载失败，但已提交行的嵌套 Show 仍要在这一帧求值。
@@ -15386,8 +15517,11 @@ mod binding_tests {
         );
 
         let report = app.refresh().expect("the fresh row still fails");
-        assert!(
-            !report.errors().is_empty(),
+        assert_eq!(
+            report.errors(),
+            [MountError::FactoryFailed(Box::new(MountError::Component(
+                "row boom"
+            )))],
             "the failing fresh row stays a typed refresh failure"
         );
         assert_eq!(
@@ -15434,7 +15568,12 @@ mod binding_tests {
         let mut app = Runtime::new();
         app.mount(|| view! { <RetainedFallbackStructureHost /> })
             .expect("mount");
-        let _ = app.refresh().expect("drain the mount turn");
+        let report = app.refresh().expect("drain the mount turn");
+        assert!(
+            report.is_ok(),
+            "the mount drain reports no tree failure: {:?}",
+            report.errors()
+        );
 
         let report = app
             .click_label("go")
@@ -15457,13 +15596,10 @@ mod binding_tests {
         let report = app
             .refresh()
             .expect("the proposed branch is retried next turn");
-        assert!(
-            report
-                .errors()
-                .iter()
-                .any(|error| matches!(error, MountError::Component("branch boom"))),
-            "unexpected failure: {:?}",
-            report.errors()
+        assert_eq!(
+            report.errors(),
+            [MountError::Component("branch boom")],
+            "the retried refresh reports exactly the rejected branch"
         );
         assert!(
             app.texts().iter().any(|text| text == "fallback-inner"),
@@ -15498,7 +15634,12 @@ mod binding_tests {
         let mut app = Runtime::new();
         app.mount(|| view! { <RetainedThenStructureHost /> })
             .expect("mount");
-        let _ = app.refresh().expect("drain the mount turn");
+        let report = app.refresh().expect("drain the mount turn");
+        assert!(
+            report.is_ok(),
+            "the mount drain reports no tree failure: {:?}",
+            report.errors()
+        );
 
         let report = app
             .click_label("go")
@@ -15568,11 +15709,15 @@ mod binding_tests {
         let band = app.presentation_of(window).expect("snapshot").row_bands()[0].key();
 
         // 成功的批量 turn 结束后同样清零，而不是把批标记留给下一轮。
+        let report = app
+            .set_row_window(window, band, 2, 4)
+            .expect("the batch applies");
         assert!(
-            app.set_row_window(window, band, 2, 4)
-                .expect("the batch applies")
-                .changed()
+            report.is_ok(),
+            "a clean batch reports no tree failure: {:?}",
+            report.errors()
         );
+        assert!(report.changed());
         assert_no_row_window_batch_state(&app);
         assert_eq!(
             app.presentation_of(window).expect("snapshot").row_bands()[0].first_row(),
@@ -15727,8 +15872,14 @@ mod binding_tests {
             "the input holds the presented focus before the window move"
         );
 
-        app.set_row_window(window, bands[0], 5, 10)
+        let report = app
+            .set_row_window(window, bands[0], 5, 10)
             .expect("the focused row is kept by one-row grace");
+        assert!(
+            report.is_ok(),
+            "the grace window turn is clean: {:?}",
+            report.errors()
+        );
         let snapshot = app.presentation_of(window).expect("snapshot");
         assert_eq!(
             snapshot.row_bands()[0].first_row(),
@@ -15897,6 +16048,11 @@ mod binding_tests {
                 ],
             )
             .expect("both bands apply");
+        assert!(
+            report.is_ok(),
+            "a clean batch reports no tree failure: {:?}",
+            report.errors()
+        );
         assert!(report.changed(), "a changed batch reports a new scene");
         let snapshot = app.presentation_of(window).expect("snapshot");
         assert_eq!(snapshot.row_bands()[0].first_row(), 40);
@@ -15928,6 +16084,11 @@ mod binding_tests {
             )
             .expect("the identical batch is a no-op");
         assert!(
+            report.is_ok(),
+            "an identical batch reports no tree failure: {:?}",
+            report.errors()
+        );
+        assert!(
             !report.changed(),
             "an identical batch reuses the committed scene"
         );
@@ -15945,6 +16106,11 @@ mod binding_tests {
         let report = app
             .set_row_windows(window, &[])
             .expect("an empty batch succeeds");
+        assert!(
+            report.is_ok(),
+            "an empty batch reports no tree failure: {:?}",
+            report.errors()
+        );
         assert!(!report.changed());
         assert_eq!(
             app.presentation_revision_of(window).expect("revision"),
@@ -16129,7 +16295,12 @@ mod binding_tests {
 
         // 失败的修复不能留下一个会在下一次普通刷新时偷偷移动的窗口。
         app.click_label("disarm").expect("disarm the shared fault");
-        app.refresh().expect("the ordinary refresh succeeds");
+        let report = app.refresh().expect("the ordinary refresh succeeds");
+        assert!(
+            report.is_ok(),
+            "the ordinary refresh after the repair is clean: {:?}",
+            report.errors()
+        );
         assert_eq!(
             app.presentation_of(window).expect("snapshot").row_bands()[0].first_row(),
             5,
@@ -16249,7 +16420,12 @@ mod binding_tests {
         assert_eq!(nested_band.first_row(), 5);
 
         // 请求与已提交窗口一致后，普通刷新不会搬动任何行带。
-        app.refresh().expect("the ordinary refresh succeeds");
+        let report = app.refresh().expect("the ordinary refresh succeeds");
+        assert!(
+            report.is_ok(),
+            "the ordinary refresh after the nested repair is clean: {:?}",
+            report.errors()
+        );
         let snapshot = app.presentation_of(window).expect("snapshot");
         assert_eq!(
             snapshot.row_bands()[0].first_row(),
@@ -16346,6 +16522,11 @@ mod binding_tests {
                 ],
             )
             .expect("the retried batch applies");
+        assert!(
+            report.is_ok(),
+            "the retried batch reports no tree failure: {:?}",
+            report.errors()
+        );
         assert!(report.changed());
         let snapshot = app.presentation_of(window).expect("snapshot");
         assert_eq!(snapshot.row_bands()[0].first_row(), 40);
@@ -16425,6 +16606,11 @@ mod binding_tests {
                 ],
             )
             .expect("nested bands apply atomically");
+        assert!(
+            report.is_ok(),
+            "the nested batch reports no tree failure: {:?}",
+            report.errors()
+        );
         assert!(report.changed());
         let snapshot = app.presentation_of(window).expect("snapshot");
         assert_eq!(snapshot.row_bands()[0].first_row(), 2);
@@ -16497,14 +16683,20 @@ mod binding_tests {
             .expect("the first band has a focusable row");
         app.focus(&focused_label).expect("focus a row");
         assert!(app.focused().is_some());
-        app.set_row_windows(
-            window,
-            &[
-                (bands[0], RowWindow::new(40, 10)),
-                (bands[1], RowWindow::new(20, 5)),
-            ],
-        )
-        .expect("the batch applies");
+        let report = app
+            .set_row_windows(
+                window,
+                &[
+                    (bands[0], RowWindow::new(40, 10)),
+                    (bands[1], RowWindow::new(20, 5)),
+                ],
+            )
+            .expect("the batch applies");
+        assert!(
+            report.is_ok(),
+            "the clean batch reports no tree failure: {:?}",
+            report.errors()
+        );
         let snapshot = app.presentation_of(window).expect("snapshot");
         assert_eq!(
             snapshot.focus(),
@@ -16899,6 +17091,11 @@ mod binding_tests {
             .expect("the source fault does not fail the mount");
         let report = app.refresh().expect("refresh reports the source fault");
         assert!(
+            report.is_ok(),
+            "a typed binding fault is not a failed tree: {:?}",
+            report.errors()
+        );
+        assert!(
             report.faults().contains(&ReadFault::ComputedPanicked),
             "the For source fault is typed: {:?}",
             report.faults()
@@ -17073,6 +17270,11 @@ mod binding_tests {
         dispose_width_source(&app, false);
         let report = app.refresh().expect("refresh reports the fault");
         assert!(
+            report.is_ok(),
+            "a typed binding fault is not a failed tree: {:?}",
+            report.errors()
+        );
+        assert!(
             report
                 .faults()
                 .iter()
@@ -17094,6 +17296,11 @@ mod binding_tests {
         dispose_width_source(&app, true);
 
         let report = app.refresh().expect("refresh reports the fault");
+        assert!(
+            report.is_ok(),
+            "a typed binding fault is not a failed tree: {:?}",
+            report.errors()
+        );
         assert!(
             report
                 .faults()
@@ -17150,6 +17357,11 @@ mod binding_tests {
 
         let report = app.refresh().expect("refresh");
         assert!(
+            report.is_ok(),
+            "a typed binding fault is not a failed tree: {:?}",
+            report.errors()
+        );
+        assert!(
             app.for_items().is_empty(),
             "a source that never produced rows mounts an empty row set"
         );
@@ -17198,6 +17410,11 @@ mod binding_tests {
         let report = app
             .refresh()
             .expect("a fault keeps the committed rows and reports the fault");
+        assert!(
+            report.is_ok(),
+            "a typed binding fault is not a failed tree: {:?}",
+            report.errors()
+        );
         assert!(
             report
                 .faults()
@@ -17264,6 +17481,11 @@ mod binding_tests {
         }
 
         let report = app.refresh().expect("a fault keeps the committed rows");
+        assert!(
+            report.is_ok(),
+            "a typed binding fault is not a failed tree: {:?}",
+            report.errors()
+        );
         assert!(
             report
                 .faults()

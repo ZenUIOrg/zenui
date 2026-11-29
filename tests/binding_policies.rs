@@ -132,6 +132,11 @@ fn a_later_field_failure_keeps_the_last_text_attr_and_show_branch() {
 
     let report = app.refresh().expect("refresh reports the fault");
     assert!(
+        report.is_ok(),
+        "a typed binding fault is not a failed tree: {:?}",
+        report.errors()
+    );
+    assert!(
         report
             .faults()
             .iter()
@@ -204,6 +209,11 @@ fn a_first_field_failure_leaves_text_empty_and_the_boolean_attr_absent() {
     );
 
     let report = app.refresh().expect("refresh reports the fault");
+    assert!(
+        report.is_ok(),
+        "a typed binding fault is not a failed tree: {:?}",
+        report.errors()
+    );
     assert!(
         report
             .faults()
