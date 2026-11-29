@@ -209,6 +209,12 @@ impl Error for TaskError {}
 pub struct DeliveryReport {
     pub delivered: usize,
     pub discarded: usize,
+    /// 批次结束时仍因所属窗口的待决关闭确认而延迟的交付数。
+    ///
+    /// 完成值与 continuation 留在队列里，epoch 解除后按任务顺序交付。宿主
+    /// 据此在 Deny 结算后重驱动交付，而不是等下一次 worker 唤醒；headless
+    /// 调用方可以只在下一次 `drive_tasks` 时读取。
+    pub deferred: usize,
     errors: Vec<MountError>,
 }
 
@@ -230,6 +236,8 @@ impl DeliveryReport {
     fn absorb(&mut self, mut other: Self) {
         self.delivered += other.delivered;
         self.discarded += other.discarded;
+        // 延迟数是批次末的快照，不是累计值；合并时保留最后一个批次的结果。
+        self.deferred = other.deferred;
         self.errors.append(&mut other.errors);
     }
 }
@@ -572,6 +580,23 @@ impl State {
         }
     }
 
+    /// 已完成、已登记 continuation，但被所属窗口的关闭确认挂起的交付数。
+    ///
+    /// 只统计本可以立即交付的 step：目标失效或任务已取消的条目由
+    /// `next_delivery` 当作丢弃处理，不属于延迟。
+    pub(crate) fn suspended_delivery_count(&self) -> usize {
+        self.tasks
+            .values()
+            .filter(|record| {
+                record.status == TaskStatus::Completed
+                    && record.completion.is_some()
+                    && record.continuation.is_some()
+                    && self.task_target_live(record.owner)
+                    && self.task_delivery_suspended(record.owner)
+            })
+            .count()
+    }
+
     /// 每次只取一个可执行的交付，避免在 State 借用内调用 continuation。
     pub(crate) fn next_delivery(&mut self) -> Option<DeliveryStep> {
         let candidates: Vec<u32> = self
@@ -775,6 +800,10 @@ impl Runtime {
     /// 所有已就绪的 continuation 按 FIFO 在同一个 Delivery turn 中运行；首个
     /// 失败停止后续 step，已写入的状态仍在批次末 flush 一次。错误随报告返回，
     /// 因此调用方可以继续运行运行时。
+    ///
+    /// 所属窗口仍在关闭确认挂起的窗口所有权交付留在队列里，并计入
+    /// [`DeliveryReport::deferred`]；宿主在 epoch 解除后重新调用本方法即可
+    /// 交付它们，不需要新的 worker 结果或唤醒。
     pub fn drive_tasks(&mut self) -> Result<DeliveryReport, MountError> {
         let state = self.state.clone();
         crate::context::install(&state, || {
@@ -845,6 +874,9 @@ impl Runtime {
                     }
                 }
             }
+            // 被关闭确认挂起的 step 不属于本批次；记录数量，让宿主在 epoch
+            // 解除后重驱动，而不是等下一次 worker 唤醒。
+            report.deferred = with_state(|state| state.suspended_delivery_count());
             // step 之间的结构、绑定与焦点结算必须留到批次末；一次批次只 flush
             // 一次，后续 continuation 看不到中间已提交结构。
             if ran_step
