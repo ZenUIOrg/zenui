@@ -735,10 +735,11 @@ struct WindowHost {
     scrollbar_drag: Option<f32>,
     /// 下一次构建前把聚焦元素或 caret 显露到视口内；显式滚动会清除它。
     reveal_requested: bool,
-    /// 环境偏好驱动的重绘跳过行窗口同步，直到滚动、尺寸或结构变化。
+    /// 环境偏好驱动的重绘跳过行窗口同步，直到滚动、尺寸或行带结构变化。
     ///
     /// 文本缩放与 DPI 改变 `em` 行高，重新计算窗口会卸载窗口外行并丢失本地
-    /// 编辑状态；ADR-0022 要求这些偏好不推进树 revision。
+    /// 编辑状态；ADR-0022 要求这些偏好不推进树 revision。绘制与输入路径都
+    /// 比较行带元数据来判断结构变化，焦点与编辑值变化不会提前重算窗口。
     defer_row_window_sync: bool,
     /// 指针、按压、模态或 caret 等瞬时状态变化需要重绘；它们不进入快照。
     ///
@@ -1145,12 +1146,7 @@ impl Host {
         }
         self.system_preferences = preferences;
         for window in self.windows.values_mut() {
-            window.paint_requested = true;
-            // 文本缩放与高对比度不进入快照；环境代际推进让场景、布局与
-            // 无障碍几何在 revision 不变时也能失效。行高变化不重算挂载窗口，
-            // 否则会卸载窗口外行并推进树 revision。
-            window.defer_row_window_sync = true;
-            bump_env_generation(window);
+            note_preference_change(window);
         }
         true
     }
@@ -1782,11 +1778,12 @@ impl Host {
             // 滚轮行数按 activation 缓存；系统广播设置变化时重新读取，
             // 值变化会丢弃未应用的 residue。
             window.wheel.set_lines(system_wheel_lines());
-            // 高对比度与文本缩放也随广播变化；当前窗口已从 map 取出，
-            // 不在批量循环内，单独标记重绘并推进环境代际。
+            // 高对比度与文本缩放也随广播变化；当前窗口已从 map 取出，批量
+            // 刷新只覆盖其余窗口。接收窗口在这里补上同一组副作用：标记重绘、
+            // 推进环境代际，并保持偏好重绘前的行窗口，否则紧随其后的重绘会
+            // 按新行高重算窗口并卸载行（ADR-0022）。
             if self.refresh_system_preferences(self.current_system_preferences()) {
-                window.paint_requested = true;
-                bump_env_generation(window);
+                note_preference_change(window);
             }
             return Ok(());
         }
@@ -1987,6 +1984,12 @@ impl Host {
 
     /// 按逻辑尺寸调整指定窗口的客户区并立即重绘；供嵌入方与测试使用。
     ///
+    /// 与 `WM_SIZE` 一样结束环境偏好留下的行窗口 defer：视口高度已经变化，
+    /// 随后的重绘按新几何重新挂载窗口化 `For` 的行。`SetWindowPos` 在禁止
+    /// 路由的作用域内执行，嵌套的 `WM_SIZE` 不会到达窗口过程，因此这里显式
+    /// 记录几何变化。客户区没有实际变化的同尺寸调用不算几何变化：defer 与
+    /// 已挂载行窗口保持，直到真正的滚动、尺寸或结构变化。
+    ///
     /// # Errors
     ///
     /// 窗口尺寸调整失败时返回 [`HostError::Window`]；随后的重绘可能返回
@@ -2003,6 +2006,8 @@ impl Host {
         let key = self
             .key_for(hwnd)
             .expect("the HWND belongs to a live window");
+        // 调整前的客户区；只有实际变化才结束偏好 defer。
+        let previous_client = client_size(hwnd)?;
         // 安全：HWND 在窗口条目析构前有效。
         let dpi = unsafe { GetDpiForWindow(hwnd) };
         let dpi = dpi.max(96);
@@ -2043,6 +2048,13 @@ impl Host {
             )
         })
         .map_err(|error| HostError::Window(error.to_string()))?;
+        // 消息路由被抑制，`SetWindowPos` 同步送出的 `WM_SIZE` 没有经过
+        // 窗口过程；与窗口过程里的尺寸处理一致，客户区确实变化时显式结束
+        // 偏好 defer，下面的重绘就会按新视口高度重算挂载窗口。同尺寸调用
+        // 保持 defer 与已挂载行，避免一次空调整卸载行并丢弃本地编辑状态。
+        if client_size(hwnd)? != previous_client {
+            self.note_window_geometry_changed(hwnd);
+        }
         self.render_key(key)
     }
 
@@ -2155,7 +2167,20 @@ impl Host {
         if fresh {
             return Ok(None);
         }
-        if window.snapshot_revision != revision || window.last_snapshot.is_none() {
+        // 偏好驱动的重绘保持已挂载行窗口（ADR-0022）：输入路径与绘制路径
+        // 使用同一判据。只有需要换快照时才记下上一份快照的行带元数据：
+        // 焦点、文本编辑与外观变化不改变它；行带身份、挂载起点、行高声明
+        // 或总行数变化才重算窗口。
+        let stale = window.snapshot_revision != revision || window.last_snapshot.is_none();
+        let deferred_bands = if stale && window.defer_row_window_sync {
+            window
+                .last_snapshot
+                .as_ref()
+                .map(|snapshot| snapshot.row_bands().to_vec())
+        } else {
+            None
+        };
+        if stale {
             match self.runtime.presentation_of(window.ctx) {
                 Ok(snapshot) => {
                     window.last_snapshot = Some(snapshot);
@@ -2176,7 +2201,16 @@ impl Host {
                 return Ok(None);
             }
             let scene = self.build_scene_with_reveal(window, &snapshot, width, height, false)?;
-            let row_windows = pending_row_windows(&scene);
+            // 快照没变时行带必然相同；显露可能已经改变滚动偏移并清除
+            // defer，此时按新几何同步窗口。
+            let deferred = window.defer_row_window_sync
+                && (!stale || deferred_bands.as_deref() == Some(snapshot.row_bands()));
+            let row_windows = if deferred {
+                PendingRowWindows::default()
+            } else {
+                window.defer_row_window_sync = false;
+                pending_row_windows(&scene)
+            };
             Ok(Some(PendingScene { scene, row_windows }))
         })();
         window.last_snapshot = Some(snapshot);
@@ -2483,9 +2517,17 @@ impl Host {
         // 行带几何来自第一遍；行窗口结构 turn 在场景构建之外应用，只有真的
         // 变化时才用运行时的新快照建第二遍。行带顶端锚定在内容起点，两遍
         // 场景的偏移一致且精确。
-        let row_windows = if window.defer_row_window_sync && !snapshot_changed {
-            // 环境偏好只改变行高与几何；保持已挂载窗口，避免卸载窗口外行
-            // 并推进树 revision。下一次滚动、尺寸或结构变化再同步。
+        //
+        // 环境偏好只改变行高与几何：只要行带元数据没有变化就保持已挂载
+        // 窗口，避免卸载窗口外行并推进树 revision。焦点、编辑值与外观变化
+        // 只改变快照内容，不进入行带元数据；行带身份、挂载起点、行高声明
+        // 或总行数变化才是需要重算窗口的结构变化（ADR-0022）。
+        let row_bands_changed = snapshot_changed
+            && window
+                .last_snapshot
+                .as_ref()
+                .is_none_or(|previous| previous.row_bands() != snapshot.row_bands());
+        let row_windows = if window.defer_row_window_sync && !row_bands_changed {
             PendingRowWindows::default()
         } else {
             window.defer_row_window_sync = false;
@@ -3656,6 +3698,16 @@ impl Host {
         }
         drop(mapped);
         buffer.unmap();
+        // 读回会提交快照、版本与缓存。若文本缩放等偏好留下的 defer 仍然
+        // 生效，这次提交不能顺带吞掉行带结构变化：先与读回前的快照比较
+        // 行带（身份、顶端 spacer、行高声明、挂载起点与总行数）。行带变化
+        // 或还没有基线时结束 defer，下一次绘制或输入按新几何重算窗口；
+        // 读回本身不挂载行。
+        let row_bands_changed = window.defer_row_window_sync
+            && window
+                .last_snapshot
+                .as_ref()
+                .is_none_or(|previous| previous.row_bands() != snapshot.row_bands());
         // 离屏读回不是呈现：不清除 damage，屏幕上仍是上一帧。场景与缓存
         // 同步供输入与后续绘制使用，避免下一次呈现把同一快照当成新快照
         // 并再次清空滚轮 residue。
@@ -3665,6 +3717,9 @@ impl Host {
             .presentation_revision_of(window.ctx)
             .unwrap_or(window.snapshot_revision);
         window.last_snapshot = Some(snapshot);
+        if row_bands_changed {
+            window.defer_row_window_sync = false;
+        }
         Ok(Frame {
             width,
             height,
@@ -5416,6 +5471,18 @@ fn scene_env(window: &WindowHost, preferences: SystemPreferences) -> SceneEnv {
 
 fn bump_env_generation(window: &mut WindowHost) {
     window.env_generation = window.env_generation.wrapping_add(1);
+}
+
+/// 环境偏好变化的窗口副作用：请求重绘、推进环境代际并保留已挂载行窗口。
+///
+/// 文本缩放与高对比度不进入快照；环境代际推进让场景、布局与无障碍几何在
+/// revision 不变时也能失效。行高变化不重算挂载窗口，否则会卸载窗口外行并
+/// 推进树 revision（ADR-0022）。`WM_SETTINGCHANGE` 的接收窗口已从映射取出，
+/// 批量刷新覆盖不到它，必须单独调用这里，两条路径才不会分叉。
+fn note_preference_change(window: &mut WindowHost) {
+    window.paint_requested = true;
+    window.defer_row_window_sync = true;
+    bump_env_generation(window);
 }
 
 /// 快照中从根到目标节点的路径；目标不在快照中时返回空。
@@ -11479,6 +11546,816 @@ mod tests {
             Some("local "),
             "the local edit survives the preference repaint"
         );
+    }
+
+    /// 未 seed 的 40 行 todo 宿主；行标题是 `Task 0..rows`。
+    fn windowed_todo_host(rows: usize) -> Host {
+        let mut runtime = Runtime::new();
+        zenui_demo::open_todo_window(&mut runtime).expect("open the todo window");
+        for index in 0..rows {
+            runtime
+                .input("What needs to be done?", &format!("Task {index}"))
+                .expect("fill the draft");
+            runtime.submit("Add task").expect("add a row");
+        }
+        Host::open(runtime, HostConfig::hidden()).expect("open a tall host")
+    }
+
+    /// 已挂载的窗口化行编辑器，按快照先序（即行窗口顺序）返回。
+    fn mounted_row_editors(host: &Host) -> Vec<NodeId> {
+        host.runtime
+            .presentation()
+            .expect("snapshot")
+            .elements()
+            .filter(|element| {
+                element
+                    .label()
+                    .is_some_and(|label| label.starts_with("Edit Task "))
+            })
+            .map(|element| element.id())
+            .collect()
+    }
+
+    #[test]
+    fn a_posted_key_after_a_text_scale_repaint_keeps_the_mounted_row_window() {
+        let mut host = windowed_todo_host(40);
+        host.render().expect("render at 100%");
+        let rows_before: Vec<RowId> = host
+            .runtime
+            .for_items()
+            .iter()
+            .map(|item| item.row)
+            .collect();
+        let owners_before: Vec<(RowId, u64, u32)> = host
+            .runtime
+            .for_items()
+            .iter()
+            .map(|item| (item.row, item.instance, item.owner))
+            .collect();
+        let editors_before = mounted_row_editors(&host);
+        assert!(rows_before.len() < 40, "the list is windowed");
+        assert_eq!(
+            editors_before.len(),
+            rows_before.len(),
+            "every mounted row has an editor"
+        );
+        assert_eq!(
+            host.scene(MAIN).expect("scene").row_bands()[0].first_row(),
+            0
+        );
+
+        // 焦点留在第一行内（缩放后仍在视口顶部），这样 Tab 不会触发显露
+        // 滚动；本地编辑落在最后一行，缩放后的短窗口不再覆盖它。
+        let first = 0;
+        let focus_label = format!("Edit Task {first}");
+        let focus_node = host
+            .runtime
+            .presentation()
+            .expect("snapshot")
+            .find_label(&focus_label)
+            .expect("the first mounted editor")
+            .id();
+        host.runtime
+            .focus(&focus_label)
+            .expect("focus the row editor");
+        let last = rows_before.len() - 1;
+        let label = format!("Edit Task {last}");
+        let node = host
+            .runtime
+            .presentation()
+            .expect("snapshot")
+            .find_label(&label)
+            .expect("the last mounted editor")
+            .id();
+        host.runtime
+            .insert_text_node(node, "local ")
+            .expect("leave a local edit");
+        host.runtime
+            .set_selection_node(node, 2, 5)
+            .expect("select inside the local edit");
+        host.render().expect("render the local edit");
+        let (caret_before, selection_before) = {
+            let snapshot = host.runtime.presentation().expect("snapshot");
+            let edit = snapshot
+                .find_label(&label)
+                .expect("editor")
+                .edit()
+                .expect("edit state");
+            (edit.caret(), edit.selection())
+        };
+        assert_eq!(selection_before, Some((2, 5)));
+
+        // 225% 重绘：场景换行高，但已挂载行窗口不变。
+        let revision = host.runtime.presentation_revision();
+        let row_height = host.scene(MAIN).expect("scene").row_bands()[0].row_height();
+        host.set_system_preferences(SystemPreferences::new(false, 225));
+        host.render().expect("render at 225%");
+        assert_eq!(
+            host.runtime.presentation_revision(),
+            revision,
+            "text scale must not resync the row window"
+        );
+        let scaled_height = host.scene(MAIN).expect("scene").row_bands()[0].row_height();
+        assert!(
+            scaled_height > row_height,
+            "the repaint adopts the scaled row height"
+        );
+        assert_eq!(
+            host.scene(MAIN).expect("scene").row_bands()[0].total_rows(),
+            40,
+            "the band still describes the full list"
+        );
+
+        // 真实投递的键盘消息（不是只重绘）也必须保持同一挂载窗口。
+        let hwnd = host.hwnd(MAIN).expect("a live window");
+        // 安全：消息目标是宿主持有的 HWND；pump 在返回后结算。
+        unsafe { PostMessageW(Some(hwnd), WM_KEYDOWN, WPARAM(VK_TAB.0 as usize), LPARAM(0)) }
+            .expect("post a Tab key");
+        host.pump().expect("pump the posted key");
+        assert!(
+            host.windows.get(MAIN).expect("window").keyboard_modality,
+            "the posted key reached the host"
+        );
+        assert_ne!(
+            host.runtime.presentation().expect("snapshot").focus(),
+            Some(focus_node),
+            "Tab moved focus and changed the snapshot"
+        );
+        assert_eq!(
+            host.scene(MAIN)
+                .expect("scene after the key")
+                .scroll_offset(),
+            0,
+            "the key did not scroll; the window stays mounted on its own"
+        );
+
+        assert_eq!(
+            host.runtime
+                .for_items()
+                .iter()
+                .map(|item| (item.row, item.instance, item.owner))
+                .collect::<Vec<_>>(),
+            owners_before,
+            "mounted rows keep their RowId, instance and owner"
+        );
+        assert_eq!(
+            mounted_row_editors(&host),
+            editors_before,
+            "mounted editors keep their Node IDs"
+        );
+        let scene = host.scene(MAIN).expect("scene after the key");
+        assert!(
+            (scene.row_bands()[0].row_height() - scaled_height).abs() < 0.01,
+            "the key scene keeps the scaled row height"
+        );
+        assert_eq!(
+            scene.row_bands()[0].total_rows(),
+            40,
+            "the band still describes the full list"
+        );
+        let snapshot = host.runtime.presentation().expect("snapshot");
+        let element = snapshot
+            .find_label(&label)
+            .expect("the edited row remains mounted");
+        assert_eq!(
+            element.text_value(),
+            Some("local "),
+            "the local edit survives the key input"
+        );
+        let edit = element.edit().expect("edit state");
+        assert_eq!(
+            edit.caret(),
+            caret_before,
+            "the caret survives the key input"
+        );
+        assert_eq!(
+            edit.selection(),
+            selection_before,
+            "the selection survives the key input"
+        );
+    }
+
+    #[test]
+    fn a_scroll_and_a_resize_after_a_text_scale_change_resync_the_row_window() {
+        let mut host = windowed_todo_host(40);
+        host.render().expect("render at 100%");
+        let mounted_at_100 = host.runtime.for_items().len();
+        assert!(mounted_at_100 < 40, "the list is windowed");
+        host.set_system_preferences(SystemPreferences::new(false, 225));
+        host.render().expect("render at 225%");
+        assert_eq!(
+            host.runtime.for_items().len(),
+            mounted_at_100,
+            "the repaint keeps the committed window"
+        );
+        let scaled_height = host.scene(MAIN).expect("scene").row_bands()[0].row_height();
+
+        // PageDown 是真实滚动：清除 defer，并按缩放后的行高重算窗口。
+        send_msg(
+            &mut host,
+            MSG {
+                message: WM_KEYDOWN,
+                wParam: WPARAM(VK_NEXT.0 as usize),
+                ..Default::default()
+            },
+        );
+        let band = *host
+            .scene(MAIN)
+            .expect("scrolled scene")
+            .row_bands()
+            .first()
+            .expect("the todo list band");
+        assert!(
+            band.first_row() > 0,
+            "the scroll resynced the mounted window"
+        );
+        assert_eq!(band.total_rows(), 40);
+        assert!(
+            (band.row_height() - scaled_height).abs() < 0.01,
+            "the resync keeps the scaled row height"
+        );
+        let scrolled = host.runtime.for_items().len();
+        assert!(scrolled < 40, "the resynced window stays bounded");
+
+        // 尺寸变化同样重新参与同步：更高的视口挂载更多行。
+        host.resize(MAIN, 900, 1400).expect("resize the window");
+        host.render().expect("render the resized frame");
+        let band = *host
+            .scene(MAIN)
+            .expect("resized scene")
+            .row_bands()
+            .first()
+            .expect("the todo list band");
+        assert_eq!(band.total_rows(), 40);
+        assert!(
+            (band.row_height() - scaled_height).abs() < 0.01,
+            "the resize keeps the scaled row height"
+        );
+        assert!(
+            host.runtime.for_items().len() > scrolled,
+            "the resize mounts the rows the taller viewport needs"
+        );
+    }
+
+    #[test]
+    fn a_row_insertion_after_a_text_scale_change_resyncs_the_row_window() {
+        let mut host = windowed_todo_host(40);
+        host.render().expect("render at 100%");
+        let mounted_at_100 = host.runtime.for_items().len();
+        assert!(mounted_at_100 < 40, "the list is windowed");
+        host.set_system_preferences(SystemPreferences::new(false, 225));
+        host.render().expect("render at 225%");
+        assert_eq!(
+            host.runtime.for_items().len(),
+            mounted_at_100,
+            "the repaint keeps the committed window"
+        );
+
+        // 结构变化（新增行）改变行带总数，是允许重算窗口的第三种输入。
+        host.runtime
+            .input("What needs to be done?", "Task 40")
+            .expect("fill the draft");
+        host.runtime.submit("Add task").expect("add a row");
+        host.render().expect("render the structural change");
+        let band = *host
+            .scene(MAIN)
+            .expect("resynced scene")
+            .row_bands()
+            .first()
+            .expect("the todo list band");
+        assert_eq!(band.total_rows(), 41, "the band reports the new row count");
+        assert_eq!(band.first_row(), 0);
+        assert!(
+            host.runtime.for_items().len() < mounted_at_100,
+            "the structural change resyncs to the scaled window"
+        );
+    }
+
+    #[test]
+    fn a_resize_after_a_text_scale_change_resyncs_without_a_prior_scroll() {
+        let mut host = windowed_todo_host(40);
+        host.render().expect("render at 100%");
+        let mounted_at_100 = host.runtime.for_items().len();
+        let height_at_100 = host.scene(MAIN).expect("scene").row_bands()[0].row_height();
+        assert!(mounted_at_100 < 40, "the list is windowed");
+
+        // 225% 再回到 100%：两次偏好重绘都保持已挂载窗口。
+        host.set_system_preferences(SystemPreferences::new(false, 225));
+        host.render().expect("render at 225%");
+        assert_eq!(
+            host.runtime.for_items().len(),
+            mounted_at_100,
+            "the 225% repaint keeps the committed window"
+        );
+        host.set_system_preferences(SystemPreferences::new(false, 100));
+        host.render().expect("render back at 100%");
+        assert_eq!(
+            host.runtime.for_items().len(),
+            mounted_at_100,
+            "the 100% repaint keeps the committed window"
+        );
+
+        // 没有滚动：公开 resize 路径自己必须结束偏好 defer。SetWindowPos 在
+        // `without_routing` 里执行，WM_SIZE 不会到达 `note_window_geometry_changed`。
+        host.resize(MAIN, 900, 1400)
+            .expect("resize the window taller");
+        let band = *host
+            .scene(MAIN)
+            .expect("resized scene")
+            .row_bands()
+            .first()
+            .expect("the todo list band");
+        assert_eq!(
+            band.total_rows(),
+            40,
+            "the band still describes the full list"
+        );
+        assert_eq!(band.first_row(), 0, "the resize did not scroll");
+        assert!(
+            (band.row_height() - height_at_100).abs() < 0.01,
+            "the resize keeps the current row height"
+        );
+        assert!(
+            host.runtime.for_items().len() > mounted_at_100,
+            "the taller viewport mounts the rows it needs"
+        );
+
+        // 下一帧仍是同一个同步后的窗口，不会再次搬动行。
+        let resynced = host.runtime.for_items().len();
+        host.render().expect("render the resized frame");
+        assert_eq!(host.runtime.for_items().len(), resynced);
+    }
+
+    #[test]
+    fn an_offscreen_readback_does_not_swallow_a_row_band_change_during_the_defer() {
+        let mut host = windowed_todo_host(40);
+        host.render().expect("render at 100%");
+        let mounted_at_100 = host.runtime.for_items().len();
+        assert!(mounted_at_100 < 40, "the list is windowed");
+        host.set_system_preferences(SystemPreferences::new(false, 225));
+        host.render().expect("render at 225%");
+        let scaled_height = host.scene(MAIN).expect("scene").row_bands()[0].row_height();
+        assert_eq!(
+            host.runtime.for_items().len(),
+            mounted_at_100,
+            "the repaint keeps the committed window"
+        );
+
+        // defer 生效期间新增行；离屏读回先提交了新快照。读回不能把这次
+        // 行带变化当作“已经见过”，否则之后的绘制看到相同快照与相同行带，
+        // 结构变化永远等不到重算。
+        host.runtime
+            .input("What needs to be done?", "Task 40")
+            .expect("fill the draft");
+        host.runtime.submit("Add task").expect("add a row");
+        host.read_frame(MAIN).expect("read the offscreen frame");
+        assert_eq!(
+            host.runtime.for_items().len(),
+            mounted_at_100,
+            "the readback itself does not mount rows"
+        );
+
+        host.render().expect("render after the readback");
+        let band = *host
+            .scene(MAIN)
+            .expect("resynced scene")
+            .row_bands()
+            .first()
+            .expect("the todo list band");
+        assert_eq!(
+            band.total_rows(),
+            41,
+            "the band reports the row appended during the defer"
+        );
+        assert_eq!(band.first_row(), 0);
+        assert!(
+            (band.row_height() - scaled_height).abs() < 0.01,
+            "the resync keeps the scaled row height"
+        );
+        assert!(
+            host.runtime.for_items().len() < mounted_at_100,
+            "the band change resyncs the window at the next render"
+        );
+    }
+
+    #[test]
+    fn a_key_after_a_scale_repaint_keeps_an_unrendered_local_edit() {
+        let mut host = windowed_todo_host(40);
+        host.render().expect("render at 100%");
+        let owners_before: Vec<(RowId, u64, u32)> = host
+            .runtime
+            .for_items()
+            .iter()
+            .map(|item| (item.row, item.instance, item.owner))
+            .collect();
+        let editors_before = mounted_row_editors(&host);
+        assert!(owners_before.len() < 40, "the list is windowed");
+        assert_eq!(
+            editors_before.len(),
+            owners_before.len(),
+            "every mounted row has an editor"
+        );
+
+        // 焦点留在第一行：缩放后的 Tab 不会把焦点带出窗口。先画一帧让
+        // 快照基线包含这次焦点变化，下面只看缩放本身。
+        host.runtime
+            .focus("Edit Task 0")
+            .expect("focus the first row editor");
+        host.render().expect("render the focus change");
+
+        // 225% 重绘：场景换行高，已挂载行窗口不变。
+        let row_height = host.scene(MAIN).expect("scene").row_bands()[0].row_height();
+        host.set_system_preferences(SystemPreferences::new(false, 225));
+        host.render().expect("render at 225%");
+        let scaled_height = host.scene(MAIN).expect("scaled scene").row_bands()[0].row_height();
+        assert!(
+            scaled_height > row_height,
+            "the repaint adopts the scaled row height"
+        );
+        assert_eq!(
+            host.runtime.for_items().len(),
+            owners_before.len(),
+            "the repaint keeps the committed window"
+        );
+
+        // 重绘之后、下一次绘制之前留下本地编辑：快照 revision 前进，输入的
+        // `ensure_scene` 走 stale 快照分支；行带没变，输入必须保留窗口，
+        // 而不是按缩放后的行高卸载窗口外行并丢掉本地编辑状态。
+        let last = owners_before.len() - 1;
+        let label = format!("Edit Task {last}");
+        let node = host
+            .runtime
+            .presentation()
+            .expect("snapshot")
+            .find_label(&label)
+            .expect("the last mounted editor")
+            .id();
+        let rendered_revision = host.runtime.presentation_revision();
+        host.runtime
+            .insert_text_node(node, "local ")
+            .expect("leave a local edit");
+        host.runtime
+            .set_selection_node(node, 2, 5)
+            .expect("select inside the local edit");
+        assert_ne!(
+            host.runtime.presentation_revision(),
+            rendered_revision,
+            "the unrendered local edit advances the snapshot revision"
+        );
+        let (caret_before, selection_before) = {
+            let snapshot = host.runtime.presentation().expect("snapshot");
+            let edit = snapshot
+                .find_label(&label)
+                .expect("editor")
+                .edit()
+                .expect("edit state");
+            (edit.caret(), edit.selection())
+        };
+        assert_eq!(selection_before, Some((2, 5)));
+
+        // 真实投递的键盘消息（不是重绘）：输入前的场景同步看到 stale 快照。
+        let hwnd = host.hwnd(MAIN).expect("a live window");
+        // 安全：消息目标是宿主持有的 HWND；pump 在返回后结算。
+        unsafe { PostMessageW(Some(hwnd), WM_KEYDOWN, WPARAM(VK_TAB.0 as usize), LPARAM(0)) }
+            .expect("post a Tab key");
+        host.pump().expect("pump the posted key");
+        assert!(
+            host.windows.get(MAIN).expect("window").keyboard_modality,
+            "the posted key reached the host"
+        );
+
+        assert_eq!(
+            host.runtime
+                .for_items()
+                .iter()
+                .map(|item| (item.row, item.instance, item.owner))
+                .collect::<Vec<_>>(),
+            owners_before,
+            "the stale-snapshot input keeps the mounted rows"
+        );
+        assert_eq!(
+            mounted_row_editors(&host),
+            editors_before,
+            "mounted editors keep their Node IDs"
+        );
+        let scene = host.scene(MAIN).expect("scene after the key");
+        assert!(
+            (scene.row_bands()[0].row_height() - scaled_height).abs() < 0.01,
+            "the key scene keeps the scaled row height"
+        );
+        assert_eq!(
+            scene.row_bands()[0].total_rows(),
+            40,
+            "the band still describes the full list"
+        );
+        let snapshot = host.runtime.presentation().expect("snapshot");
+        let element = snapshot
+            .find_label(&label)
+            .expect("the edited row remains mounted");
+        assert_eq!(
+            element.text_value(),
+            Some("local "),
+            "the unrendered local edit survives the key input"
+        );
+        let edit = element.edit().expect("edit state");
+        assert_eq!(
+            edit.caret(),
+            caret_before,
+            "the caret survives the key input"
+        );
+        assert_eq!(
+            edit.selection(),
+            selection_before,
+            "the selection survives the key input"
+        );
+    }
+
+    #[test]
+    fn a_key_after_a_row_band_change_during_the_defer_resyncs_the_row_window() {
+        let mut host = windowed_todo_host(40);
+        host.render().expect("render at 100%");
+        let mounted_at_100 = host.runtime.for_items().len();
+        assert!(mounted_at_100 < 40, "the list is windowed");
+        host.set_system_preferences(SystemPreferences::new(false, 225));
+        host.render().expect("render at 225%");
+        let scaled_height = host.scene(MAIN).expect("scene").row_bands()[0].row_height();
+        assert_eq!(
+            host.runtime.for_items().len(),
+            mounted_at_100,
+            "the repaint keeps the committed window"
+        );
+
+        // 结构变化后不重绘：下一条真实按键必须从 stale 快照比较行带，
+        // 发现总数变化并重算窗口。
+        host.runtime
+            .input("What needs to be done?", "Task 40")
+            .expect("fill the draft");
+        host.runtime.submit("Add task").expect("add a row");
+        let hwnd = host.hwnd(MAIN).expect("a live window");
+        // 安全：消息目标是宿主持有的 HWND；pump 在返回后结算。
+        unsafe { PostMessageW(Some(hwnd), WM_KEYDOWN, WPARAM(VK_TAB.0 as usize), LPARAM(0)) }
+            .expect("post a Tab key");
+        host.pump().expect("pump the posted key");
+        assert!(
+            host.windows.get(MAIN).expect("window").keyboard_modality,
+            "the posted key reached the host"
+        );
+
+        let band = *host
+            .scene(MAIN)
+            .expect("resynced scene")
+            .row_bands()
+            .first()
+            .expect("the todo list band");
+        assert_eq!(
+            band.total_rows(),
+            41,
+            "the input path sees the row appended during the defer"
+        );
+        assert_eq!(band.first_row(), 0);
+        assert!(
+            (band.row_height() - scaled_height).abs() < 0.01,
+            "the input resync keeps the scaled row height"
+        );
+        assert!(
+            host.runtime.for_items().len() < mounted_at_100,
+            "the band change resyncs the mounted window"
+        );
+    }
+
+    #[test]
+    fn a_settings_broadcast_after_a_text_scale_change_keeps_the_mounted_row_window() {
+        let mut host = windowed_todo_host(40);
+        host.render().expect("render at 100%");
+        let owners_before: Vec<(RowId, u64, u32)> = host
+            .runtime
+            .for_items()
+            .iter()
+            .map(|item| (item.row, item.instance, item.owner))
+            .collect();
+        let editors_before = mounted_row_editors(&host);
+        assert!(owners_before.len() < 40, "the list is windowed");
+        assert_eq!(
+            editors_before.len(),
+            owners_before.len(),
+            "every mounted row has an editor"
+        );
+        let row_height = host.scene(MAIN).expect("scene").row_bands()[0].row_height();
+
+        // 焦点留在第一行内（缩放后仍在视口顶部），本地编辑落在最后一行。
+        host.runtime
+            .focus("Edit Task 0")
+            .expect("focus the first row editor");
+        let last = owners_before.len() - 1;
+        let label = format!("Edit Task {last}");
+        let node = host
+            .runtime
+            .presentation()
+            .expect("snapshot")
+            .find_label(&label)
+            .expect("the last mounted editor")
+            .id();
+        host.runtime
+            .insert_text_node(node, "local ")
+            .expect("leave a local edit");
+        host.runtime
+            .set_selection_node(node, 2, 5)
+            .expect("select inside the local edit");
+        host.render().expect("render the local edit");
+        let (caret_before, selection_before) = {
+            let snapshot = host.runtime.presentation().expect("snapshot");
+            let edit = snapshot
+                .find_label(&label)
+                .expect("editor")
+                .edit()
+                .expect("edit state");
+            (edit.caret(), edit.selection())
+        };
+        assert_eq!(selection_before, Some((2, 5)));
+        let revision = host.runtime.presentation_revision();
+
+        // 真实广播：WM_SETTINGCHANGE 从窗口过程进入宿主，采样 225% 后立即
+        // 重绘接收窗口。接收窗口在刷新期间已从映射取出，偏好副作用必须
+        // 同样覆盖它，否则这次重绘会按新行高重算窗口并卸载行。
+        host.settings_sample = Some(SystemPreferences::new(false, 225));
+        let hwnd = host.hwnd(MAIN).expect("a live window");
+        host.handle_message(hwnd, WM_SETTINGCHANGE, WPARAM(0), LPARAM(0));
+
+        assert_eq!(
+            host.system_preferences(),
+            SystemPreferences::new(false, 225),
+            "the broadcast samples the injected scale"
+        );
+        assert_eq!(
+            host.runtime.presentation_revision(),
+            revision,
+            "the broadcast repaint keeps the presented tree"
+        );
+        let scene = host.scene(MAIN).expect("scene after the broadcast");
+        let scaled_height = scene.row_bands()[0].row_height();
+        assert!(
+            scaled_height > row_height,
+            "the broadcast repaint adopts the scaled row height"
+        );
+        assert_eq!(
+            scene.row_bands()[0].total_rows(),
+            40,
+            "the band still describes the full list"
+        );
+        assert_eq!(
+            host.runtime
+                .for_items()
+                .iter()
+                .map(|item| (item.row, item.instance, item.owner))
+                .collect::<Vec<_>>(),
+            owners_before,
+            "the broadcast keeps mounted rows, instances and owners"
+        );
+        assert_eq!(
+            mounted_row_editors(&host),
+            editors_before,
+            "the broadcast keeps the mounted editors"
+        );
+        let snapshot = host.runtime.presentation().expect("snapshot");
+        let element = snapshot
+            .find_label(&label)
+            .expect("the edited row remains mounted");
+        assert_eq!(
+            element.text_value(),
+            Some("local "),
+            "the local edit survives the broadcast"
+        );
+        let edit = element.edit().expect("edit state");
+        assert_eq!(
+            edit.caret(),
+            caret_before,
+            "the caret survives the broadcast"
+        );
+        assert_eq!(
+            edit.selection(),
+            selection_before,
+            "the selection survives the broadcast"
+        );
+    }
+
+    #[test]
+    fn an_idempotent_resize_after_a_text_scale_change_keeps_the_mounted_row_window() {
+        let mut host = windowed_todo_host(40);
+        host.render().expect("render at 100%");
+        let mounted_at_100 = host.runtime.for_items().len();
+        assert!(mounted_at_100 < 40, "the list is windowed");
+        host.set_system_preferences(SystemPreferences::new(false, 225));
+        host.render().expect("render at 225%");
+        assert_eq!(
+            host.runtime.for_items().len(),
+            mounted_at_100,
+            "the 225% repaint keeps the committed window"
+        );
+        let scaled_height = host.scene(MAIN).expect("scaled scene").row_bands()[0].row_height();
+
+        let owners_before: Vec<(RowId, u64, u32)> = host
+            .runtime
+            .for_items()
+            .iter()
+            .map(|item| (item.row, item.instance, item.owner))
+            .collect();
+        let editors_before = mounted_row_editors(&host);
+
+        // 本地编辑落在最后一行：同尺寸 resize 不能借机重算窗口。
+        let last = owners_before.len() - 1;
+        let label = format!("Edit Task {last}");
+        let node = host
+            .runtime
+            .presentation()
+            .expect("snapshot")
+            .find_label(&label)
+            .expect("the last mounted editor")
+            .id();
+        host.runtime
+            .insert_text_node(node, "local ")
+            .expect("leave a local edit");
+        host.runtime
+            .set_selection_node(node, 2, 5)
+            .expect("select inside the local edit");
+        host.render().expect("render the local edit");
+        let (caret_before, selection_before) = {
+            let snapshot = host.runtime.presentation().expect("snapshot");
+            let edit = snapshot
+                .find_label(&label)
+                .expect("editor")
+                .edit()
+                .expect("edit state");
+            (edit.caret(), edit.selection())
+        };
+        assert_eq!(selection_before, Some((2, 5)));
+
+        // 客户区没有变化的 resize 是空操作：defer 与已挂载行窗口保持。
+        let hwnd = host.hwnd(MAIN).expect("a live window");
+        // 安全：HWND 在窗口条目析构前有效。
+        let dpi = unsafe { GetDpiForWindow(hwnd) }.max(96);
+        let scale = dpi as f32 / 96.0;
+        let (width, height) = client_size(hwnd).expect("client size");
+        let logical_width = (width as f32 / scale).round() as u32;
+        let logical_height = (height as f32 / scale).round() as u32;
+        host.resize(MAIN, logical_width, logical_height)
+            .expect("resize to the same size");
+        assert_eq!(
+            client_size(hwnd).expect("client size after the resize"),
+            (width, height),
+            "the same-size resize leaves the client area unchanged"
+        );
+        assert_eq!(
+            host.runtime
+                .for_items()
+                .iter()
+                .map(|item| (item.row, item.instance, item.owner))
+                .collect::<Vec<_>>(),
+            owners_before,
+            "the same-size resize keeps mounted rows, instances and owners"
+        );
+        assert_eq!(
+            mounted_row_editors(&host),
+            editors_before,
+            "the same-size resize keeps the mounted editors"
+        );
+        let snapshot = host.runtime.presentation().expect("snapshot");
+        let element = snapshot
+            .find_label(&label)
+            .expect("the edited row remains mounted");
+        assert_eq!(
+            element.text_value(),
+            Some("local "),
+            "the local edit survives the same-size resize"
+        );
+        let edit = element.edit().expect("edit state");
+        assert_eq!(
+            edit.caret(),
+            caret_before,
+            "the caret survives the same-size resize"
+        );
+        assert_eq!(
+            edit.selection(),
+            selection_before,
+            "the selection survives the same-size resize"
+        );
+
+        // 真正的尺寸变化仍然同步：更小的视口按缩放后的行高减少挂载行。
+        // （不能假设“更高就挂载更多行”：225% 文本缩放下行高也变大，原 100%
+        // 窗口留下的行数可能仍多于放大后的视口能容纳的行数。）
+        let kept = host.runtime.for_items().len();
+        host.resize(MAIN, logical_width, logical_height / 2)
+            .expect("resize the window shorter");
+        assert!(
+            host.runtime.for_items().len() < kept,
+            "the real resize resyncs the mounted window"
+        );
+        let scene = host.scene(MAIN).expect("resized scene");
+        assert_eq!(
+            scene.row_bands()[0].row_height(),
+            scaled_height,
+            "the resync keeps the scaled row height"
+        );
+        assert_eq!(scene.row_bands()[0].total_rows(), 40);
     }
 
     #[test]
