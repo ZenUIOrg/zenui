@@ -42,7 +42,8 @@ pub use drag_drop::DragDropError;
 pub use file_dialog::FileDialogPresenter;
 #[cfg(windows)]
 pub use host::{
-    DeviceLostError, Frame, GpuAdapterInfo, Host, HostConfig, HostError, SystemPreferences,
+    DeviceLostError, Frame, GpuAdapterInfo, Host, HostConfig, HostDiagnostic, HostDiagnosticKind,
+    HostError, SystemPreferences,
 };
 #[cfg(windows)]
 pub use startup::show_startup_error;
