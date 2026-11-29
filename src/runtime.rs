@@ -11542,19 +11542,20 @@ impl Runtime {
             let mut report = TurnReport::default();
             // 焦点移动的收尾 flush 失败属于本 turn；按压入口返回报告，宿主
             // 记录诊断后继续处理后续消息，不再升级成命令派发错误。
-            let mut flushed = true;
-            if with_state(|state| state.focused_in(tree)) != focusable {
+            let moved = with_state(|state| state.focused_in(tree)) != focusable;
+            let mut caret_eligible = true;
+            let mut finalize = None;
+            if moved {
                 let result = self.move_focus(tree, focusable);
-                if result.is_ok() {
+                caret_eligible = result.is_ok();
+                if caret_eligible {
                     report.mark_changed();
-                } else {
-                    flushed = false;
                 }
-                self.finish_focus_turn(&mut report, result);
+                finalize = Some(result);
             }
-            if flushed {
+            if caret_eligible {
                 // focus handler 可能写入并重挂载；caret 只落在 flush 后仍然聚焦、
-                // 仍是同一个 text-input 的目标上。失败的 flush 没有发布焦点移动，
+                // 仍是同一个 text-input 的目标上。失败的 flush 没有补发刷新，
                 // caret 不能落在未发布的树上。
                 if let (Some(focus_node), Some(caret)) = (focus_node, caret)
                     && let Some(focusable) =
@@ -11591,8 +11592,23 @@ impl Runtime {
                         report.mark_changed();
                     }
                 }
+            }
+            if let Some(result) = finalize {
+                // 收尾恰好一次，且在 caret 之后：排队 Intent 在 caret 落位后
+                // 才 drain，多树的其余失败也仍归属本 turn 的报告。
+                let stalled = matches!(&result, Err(FocusFlushError::Stalled(_)));
+                let turn_published = self.finish_focus_turn(&mut report, result);
+                if stalled && turn_published {
+                    // Stalled 的补发刷新实际发布了焦点与处理器写入。
+                    report.mark_changed();
+                }
+            } else {
                 self.finish_turn_plain(&mut report);
             }
+            // 与 `focus_node` 相同：失败的收尾仍提交了树的 revision（焦点写入
+            // 并标脏），presentation 快照包含新的焦点；reveal 探针描述这份
+            // 已提交状态，不请求未发布的帧。caret 只在 flush 成功时落位，
+            // 失败路径没有额外的 caret 变化。
             finish_reveal(&mut report, Some(tree), Some(&before));
             Ok(report)
         })
@@ -13098,13 +13114,16 @@ impl Runtime {
             // 写入本地状态，但拟议结构没有发布。错误留在报告里，不升级成
             // `DispatchError::Command` 结束宿主会话。
             let result = self.move_focus(tree, Some(element));
-            let flushed = result.is_ok();
-            self.finish_focus_turn(&mut report, result);
+            let turn_published = self.finish_focus_turn(&mut report, result);
+            // 失败的收尾仍可能在 `refresh_tree_once` 里提交树的 revision：
+            // 焦点已经写入并标脏，presentation 快照因此包含新的焦点。reveal
+            // 探针描述这份已提交状态，不会请求一个未发布的帧；`changed` 仍按
+            // “收尾是否成功完成”报告，保持既有语义。
             finish_reveal(&mut report, Some(tree), Some(&before));
             // 目标已经是焦点时 move_focus 不派发 handler、不推进 revision；
-            // 只有焦点真的换了才报告 changed。失败的 flush 没有发布结构，
-            // 不能报告 changed。
-            if flushed && report.reveal().focus_changed() {
+            // 只有焦点真的换了才报告 changed。Stalled 的补发刷新成功时才
+            // 算发布，Refreshed 不重试，不能报告 changed。
+            if turn_published && report.reveal().focus_changed() {
                 report.mark_changed();
             }
             Ok(report)
@@ -13303,7 +13322,13 @@ impl Runtime {
         // 只把报告错误转成诊断，不再当成 target 失效吞掉。
         let result = self.move_focus(tree, Some(order[index]));
         let flush_failed = result.is_err();
-        self.finish_focus_turn(&mut report, result);
+        let stalled = matches!(&result, Err(FocusFlushError::Stalled(_)));
+        let turn_published = self.finish_focus_turn(&mut report, result);
+        if stalled && turn_published {
+            // Stalled 的补发刷新实际发布了焦点；route_keydown 因为
+            // `flush_failed` 跳过了自己的 finish_turn，这里补上 changed。
+            report.mark_changed();
+        }
         Ok((report, flush_failed))
     }
 
@@ -13593,28 +13618,74 @@ impl Runtime {
         self.drain_queued_intents(report);
     }
 
-    /// 用一次焦点移动的收尾结果结束本 turn。
+    /// 用一次焦点移动的收尾结果结束本 turn，并报告焦点帧是否已经发布。
     ///
-    /// - `Ok` 与 [`FocusFlushError::Stalled`] 都还要走完整的收尾 flush：前者
-    ///   是普通的 turn 收尾，后者先把刷新前取走的 fault/write 记入报告，再
-    ///   补上尚未运行的那次刷新。
+    /// - `Ok`：焦点移动自己的 flush 已经发布了树；这里只做普通收尾。返回值
+    ///   为真，因为移动本身已经提交。
+    /// - [`FocusFlushError::Stalled`]：先把刷新前取走的 fault/write 记入报告，
+    ///   再补上尚未运行的那次刷新；补发的刷新成功提交 revision 才算发布。
     /// - [`FocusFlushError::Refreshed`] 的 flush 已经失败并结束了本轮刷新；
     ///   失败的 Show/For 仍带 dirty 标记，再 flush 只会重跑用户 factory 并把
     ///   同一个错误重复记入报告。这里只结算本 turn 暂存的处理器错误、其余树
     ///   的失败与排队 Intent，保证公开入口返回 `Ok(TurnReport)` 时错误已经
     ///   就位，宿主按可恢复诊断处理。
-    fn finish_focus_turn(&mut self, report: &mut TurnReport, result: Result<(), FocusFlushError>) {
+    ///
+    /// 失败刷新写回 `State` 的次要 typed 失败不再留给下一次无关 turn：本
+    /// turn 是它们的归属，在这里并入报告（见
+    /// [`Self::report_residual_flush_errors`]）。
+    fn finish_focus_turn(
+        &mut self,
+        report: &mut TurnReport,
+        result: Result<(), FocusFlushError>,
+    ) -> bool {
         match result {
-            Ok(()) => self.finish_turn_plain(report),
+            Ok(()) => {
+                self.finish_focus_turn_plain(report);
+                true
+            }
             Err(FocusFlushError::Stalled(error)) => {
                 report.push_error(turn_error_from_mount(error));
-                self.finish_turn_plain(report);
+                self.finish_focus_turn_plain(report)
             }
             Err(FocusFlushError::Refreshed(error)) => {
                 report.push_error(turn_error_from_mount(error));
+                self.report_residual_flush_errors(report);
                 self.drain_turn_state(report);
                 self.drain_queued_intents(report);
+                false
             }
+        }
+    }
+
+    /// 失败刷新之后的普通收尾：`finish_command`、错误并入报告、结束 turn
+    /// 归属与排队 Intent。返回值表示这次收尾的刷新是否提交了 revision。
+    ///
+    /// 与 [`Self::finish_turn_plain`] 的差别只在错误路径：刷新失败时先把
+    /// 写回 `State` 的次要 typed 失败并进同一报告，再结束 turn。
+    fn finish_focus_turn_plain(&mut self, report: &mut TurnReport) -> bool {
+        let published = match self.finish_command_changed() {
+            Ok(changed) => changed,
+            Err(error) => {
+                report.push_error(turn_error_from_mount(error));
+                self.report_residual_flush_errors(report);
+                false
+            }
+        };
+        self.drain_turn_state(report);
+        self.drain_queued_intents(report);
+        published
+    }
+
+    /// 把失败刷新写回 `State` 的次要 typed 失败并入本 turn 报告。
+    ///
+    /// 普通收尾在刷新之前运行 `finish_command_without_ui`，会取走这些通道；
+    /// 刷新已经失败的路径跳过了那一步，若不在这里取走，`fault` 与
+    /// `write_error` 会留给下一次无关 turn。与收尾相同的优先级：Context
+    /// 先于 Write；创建拒绝由 `finish_command_without_ui` 转成 pending 记录，
+    /// 随后由 `drain_turn_state` 并入报告。
+    fn report_residual_flush_errors(&mut self, report: &mut TurnReport) {
+        while let Err(error) = self.finish_command_without_ui() {
+            report.push_error(turn_error_from_mount(error));
         }
     }
 
@@ -20703,6 +20774,95 @@ mod flush_fault_tests {
         assert!(
             app.take_flush_faults().is_ok(),
             "the taken channels do not leak into the next flush"
+        );
+    }
+}
+
+#[cfg(test)]
+mod focus_finalize_tests {
+    #![allow(unused_braces)]
+
+    use super::*;
+    use crate::prelude::*;
+
+    #[component]
+    fn PressFinalizeProbe() -> MountResult<MountPlan> {
+        view! {
+            <view>
+                <button aria:label="first">"First"</button>
+                <button aria:label="second">"Second"</button>
+            </view>
+        }
+    }
+
+    /// 成功的按压移动焦点时收尾恰好一次：`move_focus` 自己发布焦点移动，
+    /// `finish_focus_turn` 在 caret 决策之后再做一次收尾。多一次收尾会让
+    /// `refresh_round` 多推进一轮（重复的整树刷新）。
+    #[test]
+    fn a_successful_focus_press_finalizes_the_turn_once() {
+        let mut app = Runtime::new();
+        app.mount(|| view! { <PressFinalizeProbe /> })
+            .expect("mount the press probe");
+        app.focus("first").expect("focus the first button");
+        let second = app
+            .presentation()
+            .expect("snapshot")
+            .find_label("second")
+            .expect("second")
+            .id();
+        let rounds = app.state.borrow().refresh_round;
+
+        let report = app
+            .dispatch_intent(Intent::press(second, None))
+            .expect("press the second button");
+        assert!(report.is_ok());
+        assert!(report.changed(), "the focus move published a change");
+        assert_eq!(
+            app.state.borrow().refresh_round - rounds,
+            2,
+            "one flush publishes the focus move, one publishes the turn's single finalize"
+        );
+    }
+
+    /// `Refreshed` 跳过了 `finish_command_without_ui`；刷新失败写回 `State`
+    /// 的 fault 必须并入本 turn，而不是留给下一次无关 turn。公共 API 构造
+    /// 不出“树刷新期间记录 fault 且刷新随后失败”的场景（值阶段之前结算的
+    /// Memo fault 会成为本轮主错误），这里直接种入 `State` 固定收尾通道。
+    #[test]
+    fn a_refreshed_focus_turn_folds_residual_flush_faults() {
+        let mut app = Runtime::new();
+        app.mount(|| view! { <PressFinalizeProbe /> })
+            .expect("mount the press probe");
+        let _turn = app.begin_direct_turn().expect("begin the turn");
+        let state = app.state.clone();
+        let mut report = TurnReport::default();
+        let published = crate::context::install(&state, || {
+            app.state.borrow_mut().fault = Some(crate::context::ContextFault {
+                operation: "Signal::set",
+                phase: Phase::Memo,
+            });
+            app.finish_focus_turn(
+                &mut report,
+                Err(FocusFlushError::Refreshed(MountError::FactoryFailed(
+                    Box::new(MountError::Component("boom")),
+                ))),
+            )
+        });
+        assert!(!published, "a failed refresh publishes nothing");
+        assert_eq!(
+            report.errors(),
+            [
+                TurnError::FactoryFailed(MountError::Component("boom")),
+                TurnError::Reactive(ReactiveError::Context {
+                    operation: "Signal::set",
+                    phase: Phase::Memo,
+                }),
+            ],
+            "the residual fault is folded after the flush's primary error"
+        );
+        assert!(
+            app.state.borrow().fault.is_none(),
+            "the folded fault does not leak into the next turn"
         );
     }
 }

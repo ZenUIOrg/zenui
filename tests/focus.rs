@@ -1006,6 +1006,12 @@ fn a_focus_move_flush_failure_is_contained_in_the_turn_report() {
     let mut app = Runtime::new();
     app.mount(|| view! { <FocusFlushFailure /> })
         .expect("mount");
+    let victim = app
+        .presentation()
+        .expect("snapshot")
+        .find_label("victim")
+        .expect("victim")
+        .id();
 
     let report = app
         .focus("victim")
@@ -1018,6 +1024,18 @@ fn a_focus_move_flush_failure_is_contained_in_the_turn_report() {
     assert!(
         !report.changed(),
         "the failed flush did not publish a changed frame"
+    );
+    // 失败的结构刷新仍在 `refresh_tree_once` 里提交树的 revision，焦点状态
+    // 已随提交进入 presentation；reveal 描述的是这份已提交状态，不是未发布
+    // 的帧。这里固定该观察，避免把 reveal 误当成下一次刷新的预请求。
+    assert_eq!(
+        app.presentation().expect("snapshot").focus(),
+        Some(victim),
+        "the failed flush still commits the settled focus to the presentation"
+    );
+    assert!(
+        report.reveal().focus_changed(),
+        "reveal describes the committed focus, not an unpublished frame"
     );
 
     // 失败帧之后 runtime 仍接受下一次输入。重试由新的 turn 承担；同一 turn
@@ -1114,5 +1132,302 @@ fn a_window_blur_flush_failure_is_reported_once() {
         report.errors(),
         [TurnError::FactoryFailed(MountError::Component("bomb"))],
         "the failed flush is reported once, not once per flush attempt"
+    );
+}
+
+/// 焦点处理器先写入一个活信号，再在被拒绝的 Memo 写入上留下 Context fault。
+/// 收尾在刷新之前停住（Stalled），补发刷新必须发布这两项并报告 changed。
+#[component]
+fn StalledRetryProbe() -> MountResult<MountPlan> {
+    let ticks = signal(0_i32);
+    let sink = signal(0_i32);
+    let shown = memo(move || format!("tick={}", ticks.get()));
+    let lazy = memo(move || {
+        sink.set(1);
+        1_i32
+    });
+    view! {
+        <view>
+            <text aria:label="status">{shown}</text>
+            <button
+                aria:label="victim"
+                on:focus={move |_event: FocusEvent| {
+                    ticks.set(1);
+                    let _ = lazy.get();
+                }}
+            >"Victim"</button>
+        </view>
+    }
+}
+
+#[test]
+fn a_stalled_focus_retry_publishes_and_reports_changed() {
+    let mut app = Runtime::new();
+    app.mount(|| view! { <StalledRetryProbe /> })
+        .expect("mount");
+
+    let report = app
+        .focus("victim")
+        .expect("the stalled flush is returned as a turn report");
+    assert_eq!(
+        report.errors(),
+        [TurnError::Reactive(ReactiveError::Context {
+            operation: "Signal::set",
+            phase: Phase::Memo,
+        })],
+        "the pre-refresh Memo fault is the turn's typed error"
+    );
+    assert!(
+        report.changed(),
+        "the Stalled retry published the focus and the live signal write"
+    );
+    assert!(
+        report.reveal().focus_changed(),
+        "the retry published the focus frame it reveals"
+    );
+    assert!(
+        app.texts().iter().any(|text| text == "tick=1"),
+        "the retry published the handler's live write"
+    );
+    let snapshot = app.presentation().expect("snapshot");
+    let victim = snapshot.find_label("victim").expect("victim").id();
+    assert_eq!(
+        snapshot.focus(),
+        Some(victim),
+        "the retry published the focus it moved"
+    );
+}
+
+/// blur 处理器留下 Context fault，同时打开一个失败 factory 的 Show。Stalled
+/// 的补发刷新只运行一次：报告恰好是 Context + 一次 FactoryFailed；再收尾
+/// 一次会追加第二个 factory 错误。
+#[component]
+fn StalledBlurFactoryProbe() -> MountResult<MountPlan> {
+    let open = signal(false);
+    let when = memo(move || open.get());
+    let sink = signal(0_i32);
+    let lazy = memo(move || {
+        sink.set(1);
+        1_i32
+    });
+    view! {
+        <view>
+            <button
+                aria:label="victim"
+                on:blur={move |_event: BlurEvent| {
+                    let _ = lazy.get();
+                    open.set(true);
+                }}
+            >"Victim"</button>
+            <button aria:label="other">"Other"</button>
+            <Show when={when}><Bomb /></Show>
+        </view>
+    }
+}
+
+#[test]
+fn a_stalled_blur_turn_finalizes_exactly_once() {
+    let mut app = Runtime::new();
+    app.mount(|| view! { <StalledBlurFactoryProbe /> })
+        .expect("mount");
+    let victim = app
+        .presentation()
+        .expect("snapshot")
+        .find_label("victim")
+        .expect("victim")
+        .id();
+    app.focus_node(victim).expect("focus the victim");
+
+    let report = app
+        .blur_node(victim)
+        .expect("the stalled blur is contained in the turn report");
+    assert_eq!(
+        report.errors(),
+        [
+            TurnError::Reactive(ReactiveError::Context {
+                operation: "Signal::set",
+                phase: Phase::Memo,
+            }),
+            TurnError::FactoryFailed(MountError::Component("bomb")),
+        ],
+        "the retry flush runs once; a second finalize would repeat the factory error"
+    );
+}
+
+#[component]
+fn BlurNodeFlushFailure() -> MountResult<MountPlan> {
+    let open = signal(false);
+    let when = memo(move || open.get());
+    view! {
+        <view>
+            <button
+                aria:label="victim"
+                on:blur={move |_event: BlurEvent| open.set(true)}
+            >"Victim"</button>
+            <Show when={when}><Bomb /></Show>
+        </view>
+    }
+}
+
+#[test]
+fn a_blur_node_flush_failure_is_contained_in_the_turn_report() {
+    let mut app = Runtime::new();
+    app.mount(|| view! { <BlurNodeFlushFailure /> })
+        .expect("mount");
+    let victim = app
+        .presentation()
+        .expect("snapshot")
+        .find_label("victim")
+        .expect("victim")
+        .id();
+    app.focus_node(victim).expect("focus the victim");
+
+    let report = app
+        .blur_node(victim)
+        .expect("the blur node flush failure is returned as a turn report");
+    assert_eq!(
+        report.errors(),
+        [TurnError::FactoryFailed(MountError::Component("bomb"))],
+        "the on:blur branch factory is the turn's typed error"
+    );
+    assert!(
+        !report.changed(),
+        "the failed flush did not publish a changed frame"
+    );
+}
+
+#[test]
+fn a_root_blur_flush_failure_is_contained_in_the_turn_report() {
+    let mut app = Runtime::new();
+    app.mount(|| view! { <BlurNodeFlushFailure /> })
+        .expect("mount");
+    app.focus("victim").expect("focus the victim");
+
+    let report = app
+        .blur()
+        .expect("the root blur flush failure is returned as a turn report");
+    assert_eq!(
+        report.errors(),
+        [TurnError::FactoryFailed(MountError::Component("bomb"))],
+        "the on:blur branch factory is the root blur turn's typed error"
+    );
+}
+
+#[component]
+fn RootTraversalFlushFailure() -> MountResult<MountPlan> {
+    let open = signal(false);
+    let when = memo(move || open.get());
+    view! {
+        <view>
+            <button
+                aria:label="first"
+                on:focus={move |_event: FocusEvent| open.set(true)}
+            >"First"</button>
+            <button
+                aria:label="second"
+                on:focus={move |_event: FocusEvent| open.set(true)}
+            >"Second"</button>
+            <Show when={when}><Bomb /></Show>
+        </view>
+    }
+}
+
+#[test]
+fn a_root_focus_next_flush_failure_is_contained_in_the_turn_report() {
+    let mut app = Runtime::new();
+    app.mount(|| view! { <RootTraversalFlushFailure /> })
+        .expect("mount");
+
+    let report = app
+        .focus_next()
+        .expect("the traversal flush failure is returned as a turn report");
+    assert_eq!(
+        report.errors(),
+        [TurnError::FactoryFailed(MountError::Component("bomb"))],
+        "focus_next reports the failing branch factory exactly once"
+    );
+}
+
+#[test]
+fn a_root_focus_previous_flush_failure_is_contained_in_the_turn_report() {
+    let mut app = Runtime::new();
+    app.mount(|| view! { <RootTraversalFlushFailure /> })
+        .expect("mount");
+
+    let report = app
+        .focus_previous()
+        .expect("the traversal flush failure is returned as a turn report");
+    assert_eq!(
+        report.errors(),
+        [TurnError::FactoryFailed(MountError::Component("bomb"))],
+        "focus_previous reports the failing branch factory exactly once"
+    );
+}
+
+/// 失败的焦点收尾在值阶段之前取走了 Memo fault：Context 作为本轮的主错误
+/// 报告，不能留给下一次无关刷新。失败的 Show 分支仍带 dirty 标记，由新的
+/// 刷新重试一次。
+#[component]
+fn ResidualFaultProbe() -> MountResult<MountPlan> {
+    let open = signal(false);
+    let when = memo(move || open.get());
+    let armed = signal(false);
+    let tick = signal(0_i32);
+    let sink = signal(0_i32);
+    let poisoned = memo(move || {
+        let value = tick.get();
+        if armed.get() {
+            sink.set(value);
+        }
+        format!("tick={value}")
+    });
+    view! {
+        <view>
+            <text aria:label="poisoned">{poisoned}</text>
+            <button
+                aria:label="victim"
+                on:focus={move |_event: FocusEvent| {
+                    armed.set(true);
+                    tick.set(1);
+                    open.set(true);
+                }}
+            >"Victim"</button>
+            <Show when={when}><Bomb /></Show>
+        </view>
+    }
+}
+
+#[test]
+fn a_failed_focus_refresh_reports_its_memo_fault_in_the_same_turn() {
+    let mut app = Runtime::new();
+    app.mount(|| view! { <ResidualFaultProbe /> })
+        .expect("mount");
+
+    let report = app
+        .focus("victim")
+        .expect("the failed refresh is returned as a turn report");
+    assert_eq!(
+        report.errors(),
+        [TurnError::Reactive(ReactiveError::Context {
+            operation: "Signal::set",
+            phase: Phase::Memo,
+        })],
+        "the flush fault is reported in this turn, not deferred"
+    );
+
+    let refresh = app
+        .refresh()
+        .expect("the still-broken branch is retried by the next refresh");
+    assert!(
+        !refresh
+            .errors()
+            .iter()
+            .any(|error| matches!(error, MountError::Context { .. })),
+        "the Context fault was not deferred to the next refresh: {:?}",
+        refresh.errors()
+    );
+    assert!(
+        !refresh.errors().is_empty(),
+        "the failed Show branch is retried by the next refresh"
     );
 }

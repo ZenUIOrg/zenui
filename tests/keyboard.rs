@@ -524,3 +524,66 @@ fn tab_focus_flush_failure_is_reported_once_in_the_keydown_turn() {
         "the persistent branch failure is reported once per keydown turn"
     );
 }
+
+/// Tab 的焦点处理器写入一个活信号，再在被拒绝的 Memo 写入上留下 Context
+/// fault：收尾在刷新之前停住，补发刷新发布焦点与信号写入。route_keydown
+/// 跳过了自己的 finish_turn，changed 必须由这次补发结算。
+#[component]
+fn TabStalledRetry() -> MountResult<MountPlan> {
+    let ticks = signal(0_i32);
+    let sink = signal(0_i32);
+    let shown = memo(move || format!("tick={}", ticks.get()));
+    let lazy = memo(move || {
+        sink.set(1);
+        1_i32
+    });
+    view! {
+        <view>
+            <text>{shown}</text>
+            <button
+                aria:label="first"
+                on:focus={move |_event: FocusEvent| {
+                    ticks.set(1);
+                    let _ = lazy.get();
+                }}
+            >"First"</button>
+            <button aria:label="second">"Second"</button>
+        </view>
+    }
+}
+
+#[test]
+fn a_stalled_tab_retry_reports_its_published_change() {
+    let mut app = Runtime::new();
+    app.declare_windows(|catalog| {
+        catalog.window(WindowSpec::new("main").primary(), |_| {
+            view! { <TabStalledRetry /> }
+        })
+    })
+    .expect("declare the window");
+    let window = app.show("main").expect("show the window");
+
+    let report = app
+        .dispatch_intent(Intent::keydown_window(
+            window,
+            Key::Tab,
+            Modifiers::default(),
+        ))
+        .expect("the stalled tab turn is contained");
+    assert_eq!(
+        report.errors(),
+        [TurnError::Reactive(ReactiveError::Context {
+            operation: "Signal::set",
+            phase: Phase::Memo,
+        })],
+        "the pre-refresh Memo fault is the keydown turn's typed error"
+    );
+    assert!(
+        report.changed(),
+        "the Stalled retry published the focus and the live write"
+    );
+    assert!(
+        app.texts().iter().any(|text| text == "tick=1"),
+        "the retry published the handler's live write"
+    );
+}
