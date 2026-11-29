@@ -1290,9 +1290,10 @@ impl Host {
     /// 这是调用方直接发起的窗口请求。窗口打开失败时错误原样以
     /// [`HostError::Open`] 返回，包括 factory/首帧刷新记录的创建拒绝
     /// （`WindowError::Mount(MountError::Creation(_))`）：窗口没有打开，
-    /// 调用方需要知道原因。消息循环内部没有调用方可以接收错误的路径
-    /// （排队窗口请求、会话动作、显式 close、quit、托盘恢复）改用
-    /// [`cleanup_channel_error`] 只把 cleanup 通道的契约错误降级为诊断。
+    /// 调用方需要知道原因。排队窗口请求、会话动作与 quit 由运行时在结算时
+    /// 记录 [`RuntimeDiagnostic::WindowRequestFailed`]，不经过
+    /// [`cleanup_channel_error`]；只有显式 [`Host::close`] 与托盘恢复仍用它
+    /// 把 cleanup 通道的契约错误降级为窗口诊断。
     ///
     /// 失败的挂载也可能在释放 owner 时产生诊断（例如 cleanup panic）；
     /// 排空发生在错误返回之前，诊断不会跨 turn 残留。
@@ -6158,6 +6159,9 @@ fn cleanup_channel_error(error: &MountError) -> bool {
 /// [`RuntimeDiagnostic::CloseConfirmationNotShown`]，宿主不得再把它们升级
 /// 为 `HostError::Close`/`HostError::WindowState`，否则一个应用 bug 会结束
 /// 整个消息循环。目标级拒绝（`Stale`、`WrongRuntime`、`State` 等）不在此列。
+///
+/// 与运行时 `zenui` 的同名分类器必须保持同步：新增或移除受 containment
+/// 的变体时两边一起改。
 fn contained_request_error(error: &WindowError) -> bool {
     matches!(
         error,
@@ -17464,7 +17468,7 @@ mod tests {
     }
 
     #[test]
-    fn an_owner_cleanup_write_during_quit_is_a_diagnostic_and_closes_native_windows() {
+    fn an_owner_cleanup_signal_set_fault_during_quit_is_a_diagnostic_and_closes_native_windows() {
         let mut runtime = Runtime::new();
         let session = runtime.session();
         runtime
@@ -17512,12 +17516,12 @@ mod tests {
                         )))
                     )
             }),
-            "the quit cleanup write fault is surfaced as a typed diagnostic: {diagnostics:?}"
+            "the quit cleanup fault is surfaced as a typed diagnostic: {diagnostics:?}"
         );
     }
 
     #[test]
-    fn a_close_handler_write_is_a_diagnostic_and_keeps_native_state_synced() {
+    fn a_close_handler_signal_set_fault_is_a_diagnostic_and_keeps_native_state_synced() {
         const CONFIRM: &str = "confirm";
         let mut runtime = Runtime::new();
         runtime
@@ -17577,12 +17581,12 @@ mod tests {
                         )))
                     )
             }),
-            "the close-handler write fault is surfaced as a typed diagnostic: {diagnostics:?}"
+            "the close-handler cleanup fault is surfaced as a typed diagnostic: {diagnostics:?}"
         );
     }
 
     #[test]
-    fn an_escape_deny_with_a_writing_confirmation_cleanup_is_a_close_handler_diagnostic() {
+    fn an_escape_deny_with_a_signal_set_confirmation_cleanup_is_a_close_handler_diagnostic() {
         const CONFIRM: &str = "confirm";
         let mut runtime = Runtime::new();
         runtime
@@ -17654,7 +17658,7 @@ mod tests {
                         )))
                     )
             }),
-            "the confirmation cleanup write is surfaced as a typed diagnostic: {diagnostics:?}"
+            "the confirmation cleanup fault is surfaced as a typed diagnostic: {diagnostics:?}"
         );
     }
 
@@ -18988,10 +18992,15 @@ mod tests {
         );
         let diagnostics = host.take_diagnostics();
         assert!(
-            diagnostics
-                .iter()
-                .filter_map(HostDiagnostic::note)
-                .any(|message| message.contains("close boom")),
+            diagnostics.iter().any(|diagnostic| {
+                diagnostic.window() == Some(MAIN)
+                    && matches!(
+                        diagnostic.runtime(),
+                        Some(RuntimeDiagnostic::WindowRequestFailed(WindowError::Close(
+                            CloseError::HandlerPanicked { panic, .. }
+                        ))) if panic.message().contains("close boom")
+                    )
+            }),
             "the panic is surfaced: {diagnostics:?}"
         );
         assert!(host.hwnd(MAIN).is_some(), "the parent stays open");
@@ -21950,9 +21959,12 @@ mod tests {
         assert!(
             diagnostics.iter().any(|diagnostic| {
                 diagnostic.window() == Some(MAIN)
-                    && diagnostic
-                        .note()
-                        .is_some_and(|message| message.contains("queued close boom"))
+                    && matches!(
+                        diagnostic.runtime(),
+                        Some(RuntimeDiagnostic::WindowRequestFailed(WindowError::Close(
+                            CloseError::HandlerPanicked { panic, .. }
+                        ))) if panic.message().contains("queued close boom")
+                    )
             }),
             "the settlement keeps the handler's window key: {diagnostics:?}"
         );

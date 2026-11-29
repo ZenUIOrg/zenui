@@ -1783,13 +1783,17 @@ pub enum RuntimeDiagnostic {
     StaleSource { slot: u32 },
     /// owner cleanup 回调 panic；释放链继续，panic 被收敛。
     CleanupPanicked(PanicInfo),
-    /// 排队窗口请求或会话 `Show` 的应用契约失败：factory/首帧刷新、
-    /// hide 或关闭协议被拒绝。请求已经结算，窗口保持失败前状态；宿主继续
-    /// 消息循环。目标或来源窗口见 `take_diagnostics_with_windows` 的归属。
+    /// 排队窗口请求、会话 `Show`、hide、关闭协议或应用级 `Quit` 的应用
+    /// 契约失败：factory/首帧刷新、hide 或关闭协议被拒绝。请求已经结算，
+    /// 宿主继续消息循环。失败发生在关闭之前时窗口保持失败前状态；关闭或
+    /// quit 的 cleanup 失败是在窗口已经关闭（quit 时还会话已经结束）之后
+    /// 报告的，不保证窗口仍存活。目标或来源窗口见
+    /// `take_diagnostics_with_windows` 的归属。
     WindowRequestFailed(WindowError),
     /// `Confirm` 关闭处理器返回 `Pending`，但声明的确认窗口在关闭 turn
     /// 结束后仍不可见；父窗口按 `Deny` 失败关闭（fail closed），保持打开
-    /// 并恢复输入。与 [`TurnError::CloseConfirmationNotShown`] 同源。
+    /// 并恢复输入。运行时在关闭请求结算时直接记录这条诊断，宿主据此继续
+    /// 消息循环；它不经过 [`TurnReport`]。
     CloseConfirmationNotShown {
         /// 父窗口 activation。
         window: ActivationId,
@@ -3495,6 +3499,13 @@ impl State {
     /// `NonWindowedFor` 不去重，因为每个 `For` 节点自己的
     /// `non_windowed_warned` 已经保证只上报一次；值去重会把总行数相同的
     /// 不同 `For`（可能属于不同窗口）合并成一条，让后者的归属丢失。
+    ///
+    /// 这个运行时队列**没有**条数上限，`WindowRequestFailed` 与
+    /// `CloseConfirmationNotShown` 也不在上面按值去重的范围内。反复触发
+    /// 失败却不排空的 headless 调用方会让队列持续增长；这类调用方应在
+    /// 重试之间通过 [`Runtime::take_diagnostics`]、
+    /// [`Runtime::take_diagnostics_with_windows`] 或 [`Runtime::refresh`]
+    /// 排空诊断。
     pub(crate) fn push_diagnostic(&mut self, diagnostic: RuntimeDiagnostic) {
         let dedupe = matches!(
             &diagnostic,
@@ -6017,9 +6028,13 @@ impl Drop for DiagnosticWindowGuard {
 
 /// 排队窗口/会话请求中可由诊断承载的应用契约失败。
 ///
-/// 创建守卫、挂载/首帧刷新与关闭协议失败都只描述应用代码违反契约，窗口
-/// 保持失败前状态；目标级拒绝（`Stale`、`WrongRuntime`、`State` 等）仍由
+/// 创建守卫、挂载/首帧刷新与关闭协议失败都只描述应用代码违反契约；失败
+/// 发生在关闭之前时窗口保持失败前状态，关闭/quit 的 cleanup 失败则在窗口
+/// 已经关闭之后报告。目标级拒绝（`Stale`、`WrongRuntime`、`State` 等）仍由
 /// 入口错误表达。宿主用同一分类决定是否继续消息循环。
+///
+/// 与宿主 `zenui-windows` 的同名分类器必须保持同步：新增或移除受
+/// containment 的变体时两边一起改。
 fn contained_request_error(error: &WindowError) -> bool {
     matches!(
         error,
@@ -7137,6 +7152,10 @@ impl Runtime {
     /// `window` 是请求的目标（`Show`）或来源（`Hide`/`Close`）；应用级
     /// `Quit` 失败没有单一窗口。`Pending` 关闭没有显示确认窗口时使用专用
     /// 变体，保留父窗口 activation 与目录键。
+    ///
+    /// 记录的变体不去重，运行时队列也没有条数上限（见
+    /// [`State::push_diagnostic`]）；headless 调用方在重试之间应排空诊断，
+    /// 否则每条失败都会留在队列里。
     fn record_request_failure(&mut self, window: Option<&'static str>, error: &WindowError) {
         if !contained_request_error(error) {
             return;

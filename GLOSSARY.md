@@ -85,7 +85,7 @@ _Avoid_: UIA command (when meaning the Node payload), native click
 _Avoid_: event result, frame report
 
 **RuntimeDiagnostic**:
-`Runtime::take_diagnostics`、`Runtime::take_diagnostics_with_windows` 与 `RefreshReport::diagnostics` 共享的开发诊断队列；每条只交付一次，带窗口归属的入口保留产生诊断时的目录键。变体包括 `NonWindowedFor`、`StaleSource`、`CleanupPanicked`、`WindowRequestFailed` 与 `CloseConfirmationNotShown`。排队窗口请求或会话 `Show` 的 factory/首帧刷新、hide 与关闭协议契约失败在请求结算后记录为 `WindowRequestFailed`，窗口保持失败前状态；`Pending` 关闭没有显示声明的确认窗口时记录 `CloseConfirmationNotShown`（父窗口 activation 与目录键），父窗口按 Deny 失败关闭。宿主据此继续消息循环，不把它们升级为致命宿主错误；目标级拒绝（`Stale`、`WrongRuntime`、`State`）仍走入口错误。
+`Runtime::take_diagnostics`、`Runtime::take_diagnostics_with_windows` 与 `RefreshReport::diagnostics` 共享的开发诊断队列；每条只交付一次，带窗口归属的入口保留产生诊断时的目录键。变体包括 `NonWindowedFor`、`StaleSource`、`CleanupPanicked`、`WindowRequestFailed` 与 `CloseConfirmationNotShown`。排队窗口请求、会话 `Show`、hide、关闭协议与应用级 `Quit` 的 factory/首帧刷新、hide 或关闭协议契约失败在请求结算后记录为 `WindowRequestFailed`；失败发生在关闭之前时窗口保持失败前状态，关闭/quit 的 cleanup 失败则在窗口已经关闭（quit 时还会话已结束）之后报告。`Pending` 关闭没有显示声明的确认窗口时记录 `CloseConfirmationNotShown`（父窗口 activation 与目录键），父窗口按 Deny 失败关闭。宿主据此继续消息循环，不把它们升级为致命宿主错误；目标级拒绝（`Stale`、`WrongRuntime`、`State`）仍走入口错误。
 _Avoid_: warning, log line
 
 **ReactiveError**:
