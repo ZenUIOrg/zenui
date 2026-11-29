@@ -521,3 +521,46 @@ fn compose_commit_keeps_the_composition_handler_report_when_the_flush_fails() {
         "the composition-end handler report survives the post-composition flush failure"
     );
 }
+
+#[component]
+fn CommitFlushOnlyFailure() -> MountResult<MountPlan> {
+    let draft = signal(String::new());
+    let open = signal(false);
+    let when = memo(move || open.get());
+    view! {
+        <view>
+            <text-input
+                aria:label="editor"
+                value={draft}
+                on:compositionend={move |_event: &mut CompositionEvent| -> Result<(), HandlerError> {
+                    // 处理器本身成功；失败只来自收尾 flush 打开的 Show 分支。
+                    open.set(true);
+                    Ok(())
+                }}
+            />
+            <Show when={when}><FailingCommitBranch /></Show>
+        </view>
+    }
+}
+
+#[test]
+fn compose_commit_contains_a_flush_failure_without_a_handler_error() {
+    let mut app = Runtime::new();
+    app.mount(|| view! { <CommitFlushOnlyFailure /> })
+        .expect("mount");
+    app.focus("editor").expect("focus the editor");
+    app.compose_start("editor").expect("start composition");
+    app.compose_update("editor", "ni")
+        .expect("update the preedit");
+
+    let report = app
+        .compose_commit("editor", "你")
+        .expect("the failed flush is contained in the turn report");
+    assert_eq!(
+        report.errors(),
+        [TurnError::FactoryFailed(MountError::Component(
+            "flush boom"
+        ))],
+        "the end-of-turn flush failure is the composition turn's typed error"
+    );
+}

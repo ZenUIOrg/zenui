@@ -461,3 +461,66 @@ fn keydown_exposes_modifiers_physical_code_and_repeat() {
     assert!(repeating.get(), "key repeat is observable");
     assert_eq!(target.get(), Some(node), "target is the resolved node");
 }
+
+#[component]
+fn TabFlushBomb() -> MountResult<MountPlan> {
+    Err(MountError::Component("tab flush boom"))
+}
+
+#[component]
+fn TabFlushFailure() -> MountResult<MountPlan> {
+    let open = signal(false);
+    let when = memo(move || open.get());
+    view! {
+        <view>
+            <button
+                aria:label="first"
+                on:focus={move |_event: FocusEvent| open.set(true)}
+            >"First"</button>
+            <button aria:label="second">"Second"</button>
+            <Show when={when}><TabFlushBomb /></Show>
+        </view>
+    }
+}
+
+#[test]
+fn tab_focus_flush_failure_is_reported_once_in_the_keydown_turn() {
+    let mut app = Runtime::new();
+    app.declare_windows(|catalog| {
+        catalog.window(WindowSpec::new("main").primary(), |_| {
+            view! { <TabFlushFailure /> }
+        })
+    })
+    .expect("declare the window");
+    let window = app.show("main").expect("show the window");
+
+    let report = app
+        .dispatch_intent(Intent::keydown_window(
+            window,
+            Key::Tab,
+            Modifiers::default(),
+        ))
+        .expect("the tab flush failure is contained in the turn report");
+    assert_eq!(
+        report.errors(),
+        [TurnError::FactoryFailed(MountError::Component(
+            "tab flush boom"
+        ))],
+        "the keydown turn reports the failing branch factory exactly once"
+    );
+
+    let report = app
+        .dispatch_intent(Intent::keydown_window(
+            window,
+            Key::Tab,
+            Modifiers::default(),
+        ))
+        .expect("the next tab still dispatches");
+    assert_eq!(
+        report.errors(),
+        [TurnError::FactoryFailed(MountError::Component(
+            "tab flush boom"
+        ))],
+        "the persistent branch failure is reported once per keydown turn"
+    );
+}

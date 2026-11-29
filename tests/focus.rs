@@ -984,3 +984,135 @@ fn focus_rejects_unknown_and_non_focusable_targets() {
     );
     assert_eq!(app.focused(), None);
 }
+
+#[component]
+fn FocusFlushFailure() -> MountResult<MountPlan> {
+    let open = signal(false);
+    let when = memo(move || open.get());
+    view! {
+        <view>
+            <button
+                aria:label="victim"
+                on:focus={move |_event: FocusEvent| open.set(true)}
+            >"Victim"</button>
+            <button aria:label="other">"Other"</button>
+            <Show when={when}><Bomb /></Show>
+        </view>
+    }
+}
+
+#[test]
+fn a_focus_move_flush_failure_is_contained_in_the_turn_report() {
+    let mut app = Runtime::new();
+    app.mount(|| view! { <FocusFlushFailure /> })
+        .expect("mount");
+
+    let report = app
+        .focus("victim")
+        .expect("the focus flush failure is returned as a turn report");
+    assert_eq!(
+        report.errors(),
+        [TurnError::FactoryFailed(MountError::Component("bomb"))],
+        "the failing branch factory is the turn's typed error"
+    );
+    assert!(
+        !report.changed(),
+        "the failed flush did not publish a changed frame"
+    );
+
+    // 失败帧之后 runtime 仍接受下一次输入。重试由新的 turn 承担；同一 turn
+    // 内再 flush 一次只会把同一个 factory 错误重复写进报告。
+    let report = app
+        .focus("other")
+        .expect("the next focus turn still dispatches");
+    assert_eq!(
+        report.errors(),
+        [TurnError::FactoryFailed(MountError::Component("bomb"))],
+        "the still-broken branch is retried once by the next turn"
+    );
+}
+
+#[component]
+fn BlurFlushFailure() -> MountResult<MountPlan> {
+    let open = signal(false);
+    let when = memo(move || open.get());
+    view! {
+        <view>
+            <button
+                aria:label="victim"
+                on:blur={move |_event: BlurEvent| open.set(true)}
+            >"Victim"</button>
+            <button aria:label="other">"Other"</button>
+            <Show when={when}><Bomb /></Show>
+        </view>
+    }
+}
+
+#[test]
+fn a_blur_move_flush_failure_is_contained_in_the_turn_report() {
+    let mut app = Runtime::new();
+    app.mount(|| view! { <BlurFlushFailure /> }).expect("mount");
+    app.focus("victim").expect("focus the victim");
+
+    let report = app
+        .focus("other")
+        .expect("the blur flush failure is returned as a turn report");
+    assert_eq!(
+        report.errors(),
+        [TurnError::FactoryFailed(MountError::Component("bomb"))],
+        "the on:blur branch factory is the turn's typed error"
+    );
+    assert!(
+        !report.changed(),
+        "the failed blur flush did not publish a changed frame"
+    );
+}
+
+#[test]
+fn a_traversal_focus_flush_failure_is_contained_in_the_turn_report() {
+    let mut app = Runtime::new();
+    app.declare_windows(|catalog| {
+        catalog.window(WindowSpec::new("main").primary(), |_| {
+            view! { <FocusFlushFailure /> }
+        })
+    })
+    .expect("declare the window");
+    let window = app.show("main").expect("show the window");
+
+    let report = app
+        .focus_next_in(window)
+        .expect("the traversal flush failure is returned as a turn report");
+    assert_eq!(
+        report.errors(),
+        [TurnError::FactoryFailed(MountError::Component("bomb"))],
+        "Tab's focus turn reports the failing branch factory"
+    );
+}
+
+#[test]
+fn a_window_blur_flush_failure_is_reported_once() {
+    let mut app = Runtime::new();
+    app.declare_windows(|catalog| {
+        catalog.window(WindowSpec::new("main").primary(), |_| {
+            view! { <BlurFlushFailure /> }
+        })
+    })
+    .expect("declare the window");
+    let window = app.show("main").expect("show the window");
+    let victim = app
+        .presentation_of(window)
+        .expect("snapshot")
+        .find_label("victim")
+        .expect("victim")
+        .id();
+    app.focus_node(victim).expect("focus the victim");
+
+    let report = app
+        .blur_in(window)
+        .expect("the window blur failure is returned as a turn report");
+    assert_eq!(
+        report.errors(),
+        [TurnError::FactoryFailed(MountError::Component("bomb"))],
+        "the failed flush is reported once, not once per flush attempt"
+    );
+}

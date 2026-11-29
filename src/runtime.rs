@@ -5976,6 +5976,27 @@ impl Drop for DirectTurnGuard {
     }
 }
 
+/// 焦点移动收尾 flush 的失败阶段。
+///
+/// 这个区分决定调用方是否还能再跑一次收尾：刷新之前的 fault/write 还没有
+/// 刷新任何树，必须补一次普通收尾；刷新本身失败时拟议结构仍带 dirty 标记，
+/// 再次 flush 会重跑用户 factory 并把同一个错误重复记入报告。
+enum FocusFlushError {
+    /// `finish_command_without_ui` 失败：刷新没有运行。
+    Stalled(MountError),
+    /// 刷新已经运行并失败；失败的结构会留到下一次无关的 flush 重试。
+    Refreshed(MountError),
+}
+
+impl FocusFlushError {
+    /// 不区分阶段，仅取原始错误；供没有 `TurnReport` 通道的生命周期路径使用。
+    fn into_mount_error(self) -> MountError {
+        match self {
+            Self::Stalled(error) | Self::Refreshed(error) => error,
+        }
+    }
+}
+
 /// 在窗口生命周期动作期间记录开发诊断的窗口归属；Drop 恢复调用前的键。
 ///
 /// 不能借助 `with_state`：生命周期入口在安装运行时上下文之前就进入这里，
@@ -8272,7 +8293,7 @@ impl Runtime {
                             self.move_focus(TreeSlot::Window(parent.key), Some(target))
                     {
                         // 焦点恢复失败不覆盖已发生的确认窗口关闭错误。
-                        first_error.get_or_insert(WindowError::Mount(error));
+                        first_error.get_or_insert(WindowError::Mount(error.into_mount_error()));
                     }
                 }
             }
@@ -11519,47 +11540,59 @@ impl Runtime {
                 .ok_or(DispatchError::StaleNode(node))?;
             let before = with_state(|state| state.reveal_probe(tree));
             let mut report = TurnReport::default();
+            // 焦点移动的收尾 flush 失败属于本 turn；按压入口返回报告，宿主
+            // 记录诊断后继续处理后续消息，不再升级成命令派发错误。
+            let mut flushed = true;
             if with_state(|state| state.focused_in(tree)) != focusable {
-                self.move_focus(tree, focusable)
-                    .map_err(DispatchError::Command)?;
-                report.mark_changed();
-            }
-            // focus handler 可能写入并重挂载；caret 只落在 flush 后仍然聚焦、
-            // 仍是同一个 text-input 的目标上。
-            if let (Some(focus_node), Some(caret)) = (focus_node, caret)
-                && let Some(focusable) = with_state(|state| state.element_for_node(focus_node).ok())
-                && with_state(|state| state.focused_in(tree)) == Some(focusable)
-                && with_state(|state| state.element_tag(focusable)) == "text-input"
-            {
-                let length = with_state(|state| text_length(state.element_local(focusable)));
-                let offset = caret.min(length);
-                let changed = with_state(|state| {
-                    let LocalState::TextInput(editor) = state.element_local_mut(focusable) else {
-                        return false;
-                    };
-                    if editor.is_composing() {
-                        return false;
-                    }
-                    let changed = editor.caret != offset
-                        || editor.anchor != offset
-                        || editor.selection != Some((offset, offset));
-                    editor.caret = offset;
-                    editor.anchor = offset;
-                    editor.selection = Some((offset, offset));
-                    editor.history.break_run();
-                    if changed {
-                        state.mark_element_changed(focusable);
-                    }
-                    changed
-                });
-                if changed {
-                    if let Some(key) = with_state(|state| state.tree_for_element(focusable)) {
-                        with_state(|state| state.commit_tree_revision(key));
-                    }
+                let result = self.move_focus(tree, focusable);
+                if result.is_ok() {
                     report.mark_changed();
+                } else {
+                    flushed = false;
                 }
+                self.finish_focus_turn(&mut report, result);
             }
-            self.finish_turn_plain(&mut report);
+            if flushed {
+                // focus handler 可能写入并重挂载；caret 只落在 flush 后仍然聚焦、
+                // 仍是同一个 text-input 的目标上。失败的 flush 没有发布焦点移动，
+                // caret 不能落在未发布的树上。
+                if let (Some(focus_node), Some(caret)) = (focus_node, caret)
+                    && let Some(focusable) =
+                        with_state(|state| state.element_for_node(focus_node).ok())
+                    && with_state(|state| state.focused_in(tree)) == Some(focusable)
+                    && with_state(|state| state.element_tag(focusable)) == "text-input"
+                {
+                    let length = with_state(|state| text_length(state.element_local(focusable)));
+                    let offset = caret.min(length);
+                    let changed = with_state(|state| {
+                        let LocalState::TextInput(editor) = state.element_local_mut(focusable)
+                        else {
+                            return false;
+                        };
+                        if editor.is_composing() {
+                            return false;
+                        }
+                        let changed = editor.caret != offset
+                            || editor.anchor != offset
+                            || editor.selection != Some((offset, offset));
+                        editor.caret = offset;
+                        editor.anchor = offset;
+                        editor.selection = Some((offset, offset));
+                        editor.history.break_run();
+                        if changed {
+                            state.mark_element_changed(focusable);
+                        }
+                        changed
+                    });
+                    if changed {
+                        if let Some(key) = with_state(|state| state.tree_for_element(focusable)) {
+                            with_state(|state| state.commit_tree_revision(key));
+                        }
+                        report.mark_changed();
+                    }
+                }
+                self.finish_turn_plain(&mut report);
+            }
             finish_reveal(&mut report, Some(tree), Some(&before));
             Ok(report)
         })
@@ -11706,16 +11739,22 @@ impl Runtime {
                 }
             }
         }
+        let mut turn_finalized = false;
         if !stopped
             && !key_event.is_consumed()
             && !key_event.prevents_default()
             && !self.turn_budget_exceeded()
         {
-            self.apply_key_default(hit, window, key, modifiers, &mut report)?;
+            turn_finalized = self.apply_key_default(hit, window, key, modifiers, &mut report)?;
         }
         report.extend_outcome(key_event.is_consumed(), key_event.prevents_default());
         with_state(|state| state.phase = Phase::Idle);
-        self.finish_turn(&mut report);
+        // Tab 的焦点移动已经通过 `finish_focus_turn` 结算了失败 turn；再跑
+        // `finish_turn` 会重试失败的 Show/For，把同一个 factory 错误重复写进
+        // 报告并重跑用户 factory。
+        if !turn_finalized {
+            self.finish_turn(&mut report);
+        }
         Ok(report)
     }
 
@@ -11795,6 +11834,11 @@ impl Runtime {
     }
 
     /// L4 控件默认：只在没有 consume/prevent_default 且没有 handler 错误时运行。
+    ///
+    /// 返回值表示默认动作是否已经结束本 turn 的收尾（Tab 的焦点移动 flush
+    /// 失败时，`finish_focus_turn` 已经结算了整个 turn）。调用方不得在这时
+    /// 再调用 `finish_turn`：失败的 Show/For 仍带 dirty 标记，重试会重跑用户
+    /// factory 并把同一个错误重复记入报告。
     fn apply_key_default(
         &mut self,
         hit: Option<usize>,
@@ -11802,20 +11846,21 @@ impl Runtime {
         key: Key,
         modifiers: Modifiers,
         report: &mut TurnReport,
-    ) -> Result<(), DispatchError> {
+    ) -> Result<bool, DispatchError> {
         match key {
             Key::Tab => {
                 let Some(window) = window else {
-                    return Ok(());
+                    return Ok(false);
                 };
-                let traversed = self
-                    .traverse_focus_in_inner(window, !modifiers.shift())
+                let (traversed, flush_failed) = self
+                    .traverse_focus_in_inner_with_flush(window, !modifiers.shift())
                     .map_err(|_| DispatchError::TargetClosed)?;
                 report.absorb(traversed);
+                return Ok(flush_failed);
             }
             Key::Enter | Key::Space => {
                 let Some(element) = hit else {
-                    return Ok(());
+                    return Ok(false);
                 };
                 let tag = with_state(|state| state.element_tag(element));
                 match (key, tag) {
@@ -11850,12 +11895,12 @@ impl Runtime {
             }
             Key::Backspace | Key::Delete => {
                 let Some(element) = hit else {
-                    return Ok(());
+                    return Ok(false);
                 };
                 if with_state(|state| state.element_tag(element)) != "text-input"
                     || with_state(|state| state.element_is_disabled(element))
                 {
-                    return Ok(());
+                    return Ok(false);
                 }
                 let id = with_state(|state| state.elements[element].id);
                 let edited = if key == Key::Backspace {
@@ -11873,12 +11918,12 @@ impl Runtime {
             | Key::PageUp
             | Key::PageDown => {
                 let Some(element) = hit else {
-                    return Ok(());
+                    return Ok(false);
                 };
                 if with_state(|state| state.element_tag(element)) != "text-input"
                     || with_state(|state| state.element_is_disabled(element))
                 {
-                    return Ok(());
+                    return Ok(false);
                 }
                 let changed =
                     with_state(|state| state.move_text_caret(element, key, modifiers.shift()));
@@ -11889,7 +11934,7 @@ impl Runtime {
             }
             _ => {}
         }
-        Ok(())
+        Ok(false)
     }
 
     /// 先取事件再进入 Event 阶段：被拒绝的派发不会把运行时留在 Event 阶段。
@@ -13018,6 +13063,9 @@ impl Runtime {
     }
 
     /// headless 焦点命令：先对旧目标派发一次 blur，再对新目标派发一次 focus。
+    ///
+    /// blur/focus 处理器与焦点移动收尾 flush 的失败进入返回的报告；只有调用
+    /// 约定错误（查找失败、目标不可聚焦、重入）返回 [`MountError`]。
     pub fn focus(&mut self, label: &str) -> Result<TurnReport, MountError> {
         self.dispatch_label(
             FindTarget::Label(label.to_owned()),
@@ -13028,6 +13076,9 @@ impl Runtime {
     }
 
     /// 按 Node ID 移动焦点；不可聚焦的目标返回 `WrongKind`，焦点保持不变。
+    ///
+    /// 焦点移动收尾 flush 的失败（factory、绑定、焦点结算）进入返回的报告，
+    /// 不再变成 [`DispatchError::Command`]。
     pub fn focus_node(&mut self, node: NodeId) -> Result<TurnReport, DispatchError> {
         let _turn = self.begin_direct_turn()?;
         let state = self.state.clone();
@@ -13042,14 +13093,18 @@ impl Runtime {
                 });
             }
             let before = with_state(|state| state.reveal_probe(tree));
-            self.move_focus(tree, Some(element))
-                .map_err(DispatchError::Command)?;
             let mut report = TurnReport::default();
-            self.finish_turn_plain(&mut report);
+            // 焦点移动的收尾 flush 失败属于本 turn：handler 已经运行、焦点已经
+            // 写入本地状态，但拟议结构没有发布。错误留在报告里，不升级成
+            // `DispatchError::Command` 结束宿主会话。
+            let result = self.move_focus(tree, Some(element));
+            let flushed = result.is_ok();
+            self.finish_focus_turn(&mut report, result);
             finish_reveal(&mut report, Some(tree), Some(&before));
             // 目标已经是焦点时 move_focus 不派发 handler、不推进 revision；
-            // 只有焦点真的换了才报告 changed。
-            if report.reveal().focus_changed() {
+            // 只有焦点真的换了才报告 changed。失败的 flush 没有发布结构，
+            // 不能报告 changed。
+            if flushed && report.reveal().focus_changed() {
                 report.mark_changed();
             }
             Ok(report)
@@ -13059,6 +13114,7 @@ impl Runtime {
     /// 按 Node ID 清除焦点：只有该元素仍是当前焦点时才清空，绝不改焦到其他元素。
     ///
     /// 已提交但未持有焦点的元素返回 `Rejected`；迟到的原生 blur 不会命中新的焦点。
+    /// blur 处理器与收尾 flush 的失败进入返回的报告，而不是入口错误。
     pub fn blur_node(&mut self, node: NodeId) -> Result<TurnReport, DispatchError> {
         let _turn = self.begin_direct_turn()?;
         let state = self.state.clone();
@@ -13074,15 +13130,19 @@ impl Runtime {
                     reason: "node is not focused",
                 });
             }
-            self.move_focus(tree, None)
-                .map_err(DispatchError::Command)?;
             let mut report = TurnReport::default();
-            self.finish_turn_plain(&mut report);
+            // blur 的 handler 与收尾 flush 失败都进入报告；入口不再把它们
+            // 变成命令派发错误。
+            let result = self.move_focus(tree, None);
+            self.finish_focus_turn(&mut report, result);
             Ok(report)
         })
     }
 
     /// 清空焦点窗口的焦点；没有当前目标时不派发事件。
+    ///
+    /// blur 处理器与收尾 flush 的失败进入返回的报告；只有调用约定错误返回
+    /// [`MountError`]。
     pub fn blur(&mut self) -> Result<TurnReport, MountError> {
         let _turn = self
             .begin_direct_turn()
@@ -13093,8 +13153,8 @@ impl Runtime {
             let Some(tree) = with_state(|state| state.active_tree_key()) else {
                 return Ok(report);
             };
-            self.move_focus(tree, None)?;
-            self.finish_turn_plain(&mut report);
+            let result = self.move_focus(tree, None);
+            self.finish_focus_turn(&mut report, result);
             Ok(report)
         })
     }
@@ -13141,13 +13201,10 @@ impl Runtime {
                 return Err(WindowError::Stale);
             }
             let mut report = TurnReport::default();
-            if let Err(error) = self.move_focus(TreeSlot::Window(window.key), None) {
-                // fault/write 已被 move_focus 的 finish_command take 走，收尾
-                // 不会重复报告它；finish_turn_plain 继续完成刷新，并把
-                // fire_blur 暂存的 HandlerFailed/HandlerPanicked 排进同一报告。
-                report.push_error(turn_error_from_mount(error));
-            }
-            self.finish_turn_plain(&mut report);
+            // fire_blur 暂存的 HandlerFailed/HandlerPanicked 与收尾失败都进入
+            // 同一报告；失败的阶段决定 `finish_focus_turn` 是否补一次刷新。
+            let result = self.move_focus(TreeSlot::Window(window.key), None);
+            self.finish_focus_turn(&mut report, result);
             Ok(report)
         })
     }
@@ -13181,6 +13238,21 @@ impl Runtime {
         window: WindowCtx,
         forward: bool,
     ) -> Result<TurnReport, WindowError> {
+        self.traverse_focus_in_inner_with_flush(window, forward)
+            .map(|(report, _)| report)
+    }
+
+    /// 与 [`Self::traverse_focus_in_inner`] 相同，并报告焦点移动的收尾 flush
+    /// 是否失败。
+    ///
+    /// Tab 默认据此跳过 `route_keydown` 的最终 `finish_turn`：失败的
+    /// Show/For 仍带 dirty 标记，重试会重跑用户 factory 并把同一个 factory
+    /// 错误重复记入报告。
+    fn traverse_focus_in_inner_with_flush(
+        &mut self,
+        window: WindowCtx,
+        forward: bool,
+    ) -> Result<(TurnReport, bool), WindowError> {
         let state = self.state.clone();
         if window.runtime != state.borrow().id {
             return Err(WindowError::WrongRuntime);
@@ -13191,9 +13263,9 @@ impl Runtime {
             }
             let tree = TreeSlot::Window(window.key);
             if with_state(|state| state.focus_order(tree)).is_empty() {
-                return Ok(TurnReport::default());
+                return Ok((TurnReport::default(), false));
             }
-            self.traverse_focus_for(tree, forward)
+            self.traverse_focus_for_with_flush(tree, forward)
                 .map_err(WindowError::Mount)
         })
     }
@@ -13203,6 +13275,16 @@ impl Runtime {
         tree: TreeSlot,
         forward: bool,
     ) -> Result<TurnReport, MountError> {
+        self.traverse_focus_for_with_flush(tree, forward)
+            .map(|(report, _)| report)
+    }
+
+    /// 依次聚焦下一个目标并结束 turn；返回值同时报告收尾 flush 是否失败。
+    fn traverse_focus_for_with_flush(
+        &mut self,
+        tree: TreeSlot,
+        forward: bool,
+    ) -> Result<(TurnReport, bool), MountError> {
         let order = with_state(|state| state.focus_order(tree));
         if order.is_empty() {
             return Err(MountError::Component("no focusable target"));
@@ -13216,13 +13298,16 @@ impl Runtime {
             (false, Some(index)) => index - 1,
             (false, None) => order.len() - 1,
         };
-        self.move_focus(tree, Some(order[index]))?;
         let mut report = TurnReport::default();
-        self.finish_turn_plain(&mut report);
-        Ok(report)
+        // Tab/方向键的焦点移动同样把收尾失败留在报告里；宿主键盘入口
+        // 只把报告错误转成诊断，不再当成 target 失效吞掉。
+        let result = self.move_focus(tree, Some(order[index]));
+        let flush_failed = result.is_err();
+        self.finish_focus_turn(&mut report, result);
+        Ok((report, flush_failed))
     }
 
-    fn move_focus(&mut self, tree: TreeSlot, target: Option<usize>) -> Result<(), MountError> {
+    fn move_focus(&mut self, tree: TreeSlot, target: Option<usize>) -> Result<(), FocusFlushError> {
         if let TreeSlot::Window(key) = tree {
             with_state(|state| state.focused_window = Some(key));
         }
@@ -13249,7 +13334,12 @@ impl Runtime {
             }
         }
         with_state(|state| state.phase = Phase::Idle);
-        self.finish_command()
+        // 与 `finish_command` 相同的两段，但保留失败发生在刷新之前还是之后：
+        // 调用方据此决定是否需要补一次收尾 flush。
+        if let Err(error) = self.finish_command_without_ui() {
+            return Err(FocusFlushError::Stalled(error));
+        }
+        self.refresh_internal().map_err(FocusFlushError::Refreshed)
     }
 
     /// 运行 blur 处理器；`Err`/panic 暂存进当前 turn，返回是否 panic。
@@ -13501,6 +13591,31 @@ impl Runtime {
         }
         self.drain_turn_state(report);
         self.drain_queued_intents(report);
+    }
+
+    /// 用一次焦点移动的收尾结果结束本 turn。
+    ///
+    /// - `Ok` 与 [`FocusFlushError::Stalled`] 都还要走完整的收尾 flush：前者
+    ///   是普通的 turn 收尾，后者先把刷新前取走的 fault/write 记入报告，再
+    ///   补上尚未运行的那次刷新。
+    /// - [`FocusFlushError::Refreshed`] 的 flush 已经失败并结束了本轮刷新；
+    ///   失败的 Show/For 仍带 dirty 标记，再 flush 只会重跑用户 factory 并把
+    ///   同一个错误重复记入报告。这里只结算本 turn 暂存的处理器错误、其余树
+    ///   的失败与排队 Intent，保证公开入口返回 `Ok(TurnReport)` 时错误已经
+    ///   就位，宿主按可恢复诊断处理。
+    fn finish_focus_turn(&mut self, report: &mut TurnReport, result: Result<(), FocusFlushError>) {
+        match result {
+            Ok(()) => self.finish_turn_plain(report),
+            Err(FocusFlushError::Stalled(error)) => {
+                report.push_error(turn_error_from_mount(error));
+                self.finish_turn_plain(report);
+            }
+            Err(FocusFlushError::Refreshed(error)) => {
+                report.push_error(turn_error_from_mount(error));
+                self.drain_turn_state(report);
+                self.drain_queued_intents(report);
+            }
+        }
     }
 
     /// 收尾并报告本次 flush 是否推进了任一树的 revision。

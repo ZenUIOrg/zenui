@@ -256,3 +256,62 @@ fn a_controlled_checkbox_without_a_handler_does_not_toggle() {
         "the binding remains authoritative without a handler"
     );
 }
+
+#[component]
+fn PressFlushBomb() -> MountResult<MountPlan> {
+    Err(MountError::Component("press flush boom"))
+}
+
+#[component]
+fn PressFlushFailure() -> MountResult<MountPlan> {
+    let open = signal(false);
+    let when = memo(move || open.get());
+    view! {
+        <view>
+            <button aria:label="before">"Before"</button>
+            <view
+                aria:label="row"
+                on:focus={move |_event: FocusEvent| open.set(true)}
+            >
+                <view aria:label="child"><text>"Child"</text></view>
+            </view>
+            <Show when={when}><PressFlushBomb /></Show>
+        </view>
+    }
+}
+
+#[test]
+fn a_press_focus_flush_failure_is_contained_in_the_turn_report() {
+    let mut app = Runtime::new();
+    app.mount(|| view! { <PressFlushFailure /> })
+        .expect("mount");
+    let child = node_id(&app, "child");
+    app.focus("before").expect("focus before");
+
+    let report = app
+        .dispatch_intent(Intent::press(child, None))
+        .expect("the press flush failure is returned as a turn report");
+    assert_eq!(
+        report.errors(),
+        [TurnError::FactoryFailed(MountError::Component(
+            "press flush boom"
+        ))],
+        "the focus handler's failing branch is the press turn's typed error"
+    );
+    assert!(
+        !report.changed(),
+        "the failed flush did not publish a changed frame"
+    );
+
+    // 下一次按压仍能派发；破损分支的错误继续留在报告里，不结束调用方。
+    let report = app
+        .dispatch_intent(Intent::press(child, None))
+        .expect("the next press still dispatches");
+    assert_eq!(
+        report.errors(),
+        [TurnError::FactoryFailed(MountError::Component(
+            "press flush boom"
+        ))],
+        "the persistent branch failure is reported once per turn"
+    );
+}
