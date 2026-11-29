@@ -523,8 +523,11 @@ impl crate::runtime::State {
             || self.read_only > 0
             || self.disposing > 0
         {
-            self.note_rejected_write("Signal::set");
-            self.record_fault("Signal::set", self.phase);
+            // 结构 staging 的写入由 StructureWriteRejected 单独报告；不再
+            // 同时留下 Context fault，避免同一拒绝以两种错误重复出现。
+            if !self.note_rejected_write("Signal::set") {
+                self.record_fault("Signal::set", self.phase);
+            }
             return;
         }
         let index = self.signal_index(id);

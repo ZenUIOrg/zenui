@@ -2527,6 +2527,9 @@ impl Host {
                 return self.recover_row_window_failure(window, snapshot, scene, error);
             }
         };
+        // 结构 turn 的 typed fault（绑定读取失败、cleanup panic、被拒绝的
+        // staging 写入）属于报告；宿主记录为可恢复诊断，不升级成会话错误。
+        self.surface_report(&report);
         if !report.changed() && (!blurred || refreshed) {
             // 未变化的批次复用第一遍；重试路径的第一遍已经来自 blur 后的
             // 新快照，不需要再为焦点清除建一遍。

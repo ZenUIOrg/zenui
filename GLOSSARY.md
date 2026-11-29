@@ -105,7 +105,7 @@ turn 的 `consumed` 与 `prevent_default` 两个布尔结果；处理器、窗�
 _Avoid_: handler result, default action flag
 
 **DeliveryReport**:
-一次 `Runtime::drive_tasks` 批次的报告：`delivered`、`discarded` 与 `errors`。continuation 的 `MountError`、上下文 fault、写入错误与批次末 flush 错误都留在报告里；批次在首个失败处停止后续 step，但已提交的写入仍按一次 flush 呈现。宿主把报告错误转成可恢复诊断，不结束会话。
+一次 `Runtime::drive_tasks` 批次的报告：`delivered`、`discarded` 与 `errors`。continuation 的 `MountError`、上下文 fault、写入错误与批次末 flush 错误都留在报告里；多树 flush 的每一棵失败树与未消费的结构写入标记都进入 `errors`，不只第一棵。批次在首个失败处停止后续 step，但已提交的写入仍按一次 flush 呈现。`FieldFault`/`CleanupPanicked` 的批次聚合属于 #404，代码注释显式记录该缺口。宿主把报告错误转成可恢复诊断，不结束会话。
 _Avoid_: task report, wake result
 
 **effective change**:
@@ -161,8 +161,12 @@ Store 实例的稳定身份。`RowSetData` 记录来源 `StoreId`；`For` 拒绝
 _Avoid_: store index, model id
 
 **ReadFault**:
-typed 读取失败：Disposed、FieldMissing、ComputedPanicked 或 GraphCycle。绑定保留最后已提交值并把 fault 记在槽位上，`RefreshReport::faults()` 报告本轮遇到的失败；故障槽下一轮继续重试。turn 结算期间观察到的 fault 同时以 `TurnError::FieldFault(ReadFault)` 进入该 turn 的报告；公开 `refresh` 的 `faults()` 通道保留。
+typed 读取失败：Disposed、FieldMissing、ComputedPanicked 或 GraphCycle。绑定保留最后已提交值并把 fault 记在槽位上，`RefreshReport::faults()` 报告本轮遇到的失败；故障槽下一轮继续重试。turn 结算期间观察到的 fault 同时以 `TurnError::FieldFault(ReadFault)` 进入该 turn 的报告；公开 `refresh` 的 `faults()` 通道保留。fault 在一个 flush 内按值去重：`ReadFault` 不携带树/窗口身份，两个窗口读到相同 fault 只报告一份。
 _Avoid_: read error, missing value
+
+**RefreshReport**:
+公开 `Runtime::refresh()` 的刷新报告：`changed`/`changed_windows`、`faults`、`errors` 与开发诊断。`errors` 收集本次刷新**每一棵**失败的树，不只第一棵；`refresh` 的 `Err` 只表示刷新前置条件不成立（没有已提交界面）。turn 内的多树失败仍由该 turn 的 `TurnReport` 承担。
+_Avoid_: flush result, frame report
 
 **CloseOutcome**:
 关闭处理器对一次 `CloseRequest` 的结算：Allow 释放父窗口与确认窗口，Deny 释放确认窗口并恢复父窗口，Pending 保持 epoch 待决并要求同一 closing turn 内显示确认窗口。它不同于窗口方法返回的 typed `CloseError`。

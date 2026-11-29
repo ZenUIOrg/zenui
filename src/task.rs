@@ -918,11 +918,17 @@ impl Runtime {
             report.deferred = with_state(|state| state.suspended_delivery_count());
             // step 之间的结构、绑定与焦点结算必须留到批次末；一次批次只 flush
             // 一次，后续 continuation 看不到中间已提交结构。
-            if ran_step
-                && with_state(State::has_tree)
-                && let Err(error) = self.refresh_internal()
-            {
-                report.push_error(error);
+            if ran_step && with_state(State::has_tree) {
+                if let Err(error) = self.refresh_internal() {
+                    report.push_error(error);
+                }
+                // 一次多树 flush 的其余失败树与未消费的 staging 写入也属于
+                // 本批次；不能随 `end_turn_scope` 静默清空。批次报告只承载
+                // `MountError`；`FieldFault`/`CleanupPanicked` 的批次聚合
+                // 属于 Delivery 错误通道的后续工作（#404）。
+                for error in with_state(State::take_turn_extras) {
+                    report.push_error(error);
+                }
             }
             // Delivery 有自己的批次报告；结束 turn 错误归属，避免批次内的
             // 读失败或 cleanup panic 被算到下一个无关 turn。

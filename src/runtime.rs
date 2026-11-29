@@ -1385,9 +1385,23 @@ pub(crate) struct State {
     /// 是否处理过这次编辑。
     pub(crate) field_writes: BTreeMap<crate::node::FieldKey, u64>,
     pub(crate) write_error: Option<WriteError>,
-    /// 结构 staging（`Phase::Binding`，非 cleanup、非只读作用域）尝试写入；
-    /// 第一个被拒绝的操作。factory 返回后据此让拟议结构整批失败。
+    /// 结构 staging（`Phase::Binding` 或显式 staging 作用域，非 cleanup、
+    /// 非只读作用域）尝试写入；第一个被拒绝的操作。拟议结构在发布前据此
+    /// 整批失败。
     pub(crate) structure_write: Option<&'static str>,
+    /// 显式结构 staging 作用域深度。
+    ///
+    /// Show/For 的拟议结构不只包含 factory 调用本身：factory 返回的
+    /// [`MountPlan`] 里的 `Children`/`Factory` 节点在 `mount_plan` 中执行，
+    /// 嵌套组件在 `Phase::Setup` 中运行用户代码，Show 分支还会先预刷新。
+    /// 这些用户代码都不在 `Phase::Binding` 的检查点之后；用作用域而不是
+    /// 单个 phase 标记，写入拒绝才能覆盖整个拟议结构并在发布前检查。
+    pub(crate) structure_staging: u32,
+    /// 非 turn 的公开刷新收集的额外失败树；由 `RefreshReport::errors` 交付。
+    ///
+    /// turn 内的多树失败进入该 turn 的报告（`TurnReport::errors`），不走
+    /// 这里。每次非 turn 刷新开始时清空，避免旧的旁路错误留给下一次刷新。
+    refresh_errors: Vec<MountError>,
     /// Todo 是通用行模型的第一个实例化；行身份与业务键都由它维护。
     pub(crate) todo_store: zenui_core::model::Store<TodoRow>,
     /// 按 `StoreId` 注册的通用行读取器；`Field<T>` 读取与删除行失效都经它。
@@ -1583,6 +1597,12 @@ pub struct RefreshReport {
     pub changed_windows: Vec<&'static str>,
     /// 本次刷新遇到的 typed 读取失败；值绑定保留最后已提交值。
     faults: Vec<ReadFault>,
+    /// 本次刷新遇到的失败树，按树顺序。
+    ///
+    /// 每一棵失败的树都在这里，不只第一棵；失败树的结构提交仍保持
+    /// turn/刷新前的已提交状态。前置条件错误（没有已提交界面）仍由
+    /// [`Runtime::refresh`] 的 `Err` 表达。
+    errors: Vec<MountError>,
     /// 本次刷新增量产生的开发诊断。
     diagnostics: Vec<RuntimeDiagnostic>,
 }
@@ -1599,8 +1619,24 @@ impl RefreshReport {
     }
 
     /// 本次刷新遇到的 typed 读取失败，按值去重。
+    ///
+    /// 去重是 flush 级契约：`ReadFault` 不携带树身份，两个窗口读到相同
+    /// fault 时只报告一份。
     pub fn faults(&self) -> &[ReadFault] {
         &self.faults
+    }
+
+    /// 本次刷新失败的树，按树顺序；每一棵都在这里，不只第一棵。
+    ///
+    /// 失败树自身的结构保持已提交状态（拟议结构未发布），其它树照常
+    /// 刷新。绑定读取失败单独由 [`RefreshReport::faults`] 报告。
+    pub fn errors(&self) -> &[MountError] {
+        &self.errors
+    }
+
+    /// 本次刷新是否没有失败树。
+    pub fn is_ok(&self) -> bool {
+        self.errors.is_empty()
     }
 
     /// 本次刷新增量产生的开发诊断。
@@ -1989,6 +2025,8 @@ impl State {
             field_writes: BTreeMap::new(),
             write_error: None,
             structure_write: None,
+            structure_staging: 0,
+            refresh_errors: Vec::new(),
             todo_store: todo_store.clone(),
             store_readers,
             next_todo_key: 1,
@@ -2941,6 +2979,10 @@ impl State {
     /// turn 活动期间同时归入该 turn 的 [`TurnError::FieldFault`]；公开
     /// [`Runtime::refresh`] 的 `RefreshReport::faults` 仍由 `read_faults`
     /// 提供，两条通道互不替代。
+    ///
+    /// 去重按值而不是按树：`ReadFault` 不携带树/窗口身份，两个窗口读到
+    /// 相同 fault 时报告一份。这是 flush 级契约，不是遗漏；需要窗口身份
+    /// 的调用方从 `RefreshReport::changed_windows` 与各自的 snapshot 判断。
     pub(crate) fn record_read_fault(&mut self, fault: ReadFault) {
         if !self.read_faults.contains(&fault) {
             self.read_faults.push(fault.clone());
@@ -2950,20 +2992,46 @@ impl State {
         }
     }
 
-    /// 标记一次被写入门拒绝的写入；只有结构 staging（`Phase::Binding`，
-    /// 且不在 cleanup 或只读作用域内）属于结构写入。
-    pub(crate) fn note_rejected_write(&mut self, operation: &'static str) {
-        if self.phase == Phase::Binding && self.read_only == 0 && self.disposing == 0 {
-            self.structure_write.get_or_insert(operation);
+    /// 标记一次被写入门拒绝的写入；返回是否归类为结构写入。
+    ///
+    /// 结构 staging 作用域内（Show/For 的 factory、`mount_plan` 与分支预
+    /// 刷新）以及刷新期 `Phase::Binding` 中的写入属于结构写入；cleanup 与
+    /// 只读作用域的拒绝保留为普通 context fault。结构写入只记录这里，
+    /// 不再同时写 `fault`/`write_error`：调用方会把它转成
+    /// [`TurnError::StructureWriteRejected`]，同一写入无需再以 Context
+    /// 错误重复报告。
+    pub(crate) fn note_rejected_write(&mut self, operation: &'static str) -> bool {
+        if self.read_only > 0 || self.disposing > 0 {
+            return false;
         }
+        if self.structure_staging > 0 || self.phase == Phase::Binding {
+            self.structure_write.get_or_insert(operation);
+            return true;
+        }
+        false
     }
 
-    /// 取走结构 staging 的写入标记，并清除同一写入留下的通用 fault。
+    /// 取走结构 staging 的写入标记。
+    ///
+    /// 标记由写入门单独维护；其它操作留下的 `fault`/`write_error` 保持
+    /// 原样，避免把同一 staging 作用域里的另一个 typed 错误一并吞掉。
     fn take_structure_write(&mut self) -> Option<MountError> {
         let operation = self.structure_write.take()?;
-        self.fault = None;
-        self.write_error = None;
         Some(MountError::StructureWriteRejected { operation })
+    }
+
+    /// 取走 Delivery 批次收尾仍未消费的 flush 错误。
+    ///
+    /// 多树 flush 的第一棵经返回值传播，其余在 `turn.extra_flush_errors`；
+    /// 批次报告在结束 turn 归属前把它们全部收走，不能随 `end_turn_scope`
+    /// 清空。其余 typed turn 错误（`FieldFault`/`CleanupPanicked` 的批次
+    /// 汇总）属于 Delivery 错误通道的后续工作（#404）。
+    pub(crate) fn take_turn_extras(&mut self) -> Vec<MountError> {
+        let mut extras = std::mem::take(&mut self.turn.extra_flush_errors);
+        if let Some(error) = self.take_structure_write() {
+            extras.push(error);
+        }
+        extras
     }
 
     /// 结束一个不返回 [`TurnReport`] 的 turn（例如 Delivery 批次）。
@@ -2975,6 +3043,8 @@ impl State {
         self.turn.field_faults.clear();
         self.turn.cleanup_panics.clear();
         self.turn.extra_flush_errors.clear();
+        // 没有被任一 staging 检查或批次报告消费的标记不能留给下一个 turn。
+        self.structure_write = None;
     }
 
     /// 记录一个被捕获的 cleanup panic；同一消息只上报一次。
@@ -3463,6 +3533,9 @@ impl State {
         self.turn.field_faults.clear();
         self.turn.cleanup_panics.clear();
         self.turn.extra_flush_errors.clear();
+        // 未被消费的 staging 写入标记同上：它属于上一个 turn 的 flush，
+        // 不能让下一次无关 turn 在开头把旧标记当成新错误。
+        self.structure_write = None;
         // 上一次 turn 的 drain 若因内部 panic 中断，下一 turn 仍必须能继续。
         self.turn.draining_intents = false;
     }
@@ -5298,6 +5371,32 @@ impl Drop for PhaseGuard {
     }
 }
 
+/// 显式结构 staging 作用域：覆盖 Show/For 的 factory、完整的
+/// `mount_plan` 展开与分支预刷新。
+///
+/// 仅靠 `Phase::Binding` 不够：factory 返回的 `PlanNode::Children`/
+/// `PlanNode::Factory` 在 `mount_plan` 中执行，嵌套组件在 `Phase::Setup`
+/// 中运行用户代码，Show 分支的预刷新也可能再次执行 factory。这些用户
+/// 代码都在“factory 返回后”才运行，写入被拒绝时必须由同一作用域记录，
+/// 并在拟议结构发布前检查。嵌套 staging 累加深度，退出（含 unwind）
+/// 恢复。
+struct StructureStagingGuard;
+
+impl StructureStagingGuard {
+    fn enter() -> Self {
+        with_state(|state| state.structure_staging = state.structure_staging.saturating_add(1));
+        Self
+    }
+}
+
+impl Drop for StructureStagingGuard {
+    fn drop(&mut self) {
+        with_state(|state| {
+            state.structure_staging = state.structure_staging.saturating_sub(1);
+        });
+    }
+}
+
 /// 挂载/刷新期间指定元素归属的树；Drop 恢复调用前的上下文。
 struct TreeContextGuard {
     previous: Option<TreeSlot>,
@@ -5953,6 +6052,8 @@ impl Runtime {
             let mut state = self.state.borrow_mut();
             state.fault = None;
             state.write_error = None;
+            state.structure_write = None;
+            state.refresh_errors.clear();
         }
         result
     }
@@ -5970,6 +6071,8 @@ impl Runtime {
             // 被放弃的 activation 不能把 factory/memo 的错误旁路留给后续 turn。
             state.fault = None;
             state.write_error = None;
+            state.structure_write = None;
+            state.refresh_errors.clear();
         });
         if let Some(mut nodes) = tree {
             self.release_nodes(&mut nodes);
@@ -7277,14 +7380,22 @@ impl Runtime {
                     applied: BTreeSet::new(),
                 });
             });
+            // 结构 turn 也需要 turn 作用域：绑定读取失败、cleanup panic 与
+            // 多树 flush 的其余失败属于返回的报告，而不是留到下一次公开
+            // 刷新才出现。
+            with_state(State::begin_turn);
             let result = self.refresh_tree_once(key);
             let batch = with_state(|state| state.row_window_batch.take());
             let batch = batch.unwrap_or_default();
             match result {
-                Ok(changed) => Ok(TurnReport {
-                    changed,
-                    ..TurnReport::default()
-                }),
+                Ok(changed) => {
+                    let mut report = TurnReport {
+                        changed,
+                        ..TurnReport::default()
+                    };
+                    self.drain_turn_state(&mut report);
+                    Ok(report)
+                }
                 Err(error) => {
                     // 原子回滚：恢复本批改变过的全部请求。行带已随 owner
                     // 释放时请求一并丢弃（它的 For 已不在树里），不能把
@@ -7376,6 +7487,10 @@ impl Runtime {
                             state.window_focus_dropped = None;
                         });
                     }
+                    // 失败批次没有 TurnReport 通道（第一棵树的错误经
+                    // WindowError::Mount 返回）；结束 turn 归属，不能把本批
+                    // 的读失败/cleanup panic 留给下一次无关刷新。
+                    with_state(State::end_turn_scope);
                     Err(WindowError::Mount(error))
                 }
             }
@@ -7400,9 +7515,23 @@ impl Runtime {
     ///
     /// 报告是累计的：命令内部的刷新不会丢弃变化，调用方可以在一个 turn
     /// 结束后读取它，看到本 turn 推进过 revision 的树。
+    ///
+    /// flush 的 typed 失败不变成入口错误：每一棵失败的树都进入
+    /// [`RefreshReport::errors`]，`Err` 只表示刷新前置条件不成立（没有
+    /// 已提交界面）。turn 内的多树失败仍进入该 turn 的 `TurnReport`。
     pub fn refresh(&mut self) -> Result<RefreshReport, MountError> {
-        self.refresh_internal()?;
-        Ok(self.take_refresh_report())
+        if self.tree_keys().is_empty() {
+            return Err(MountError::Component("no committed interface is mounted"));
+        }
+        let result = self.refresh_internal();
+        let mut report = self.take_refresh_report();
+        if let Err(error) = result {
+            // `refresh_internal` 把额外失败树记入 `refresh_errors`；第一棵
+            // 仍经返回值传播。报告是刷新边界的唯一错误通道，两者在同一份
+            // 报告里交付。
+            report.errors.insert(0, error);
+        }
+        Ok(report)
     }
 
     pub(crate) fn refresh_internal(&mut self) -> Result<(), MountError> {
@@ -7412,6 +7541,11 @@ impl Runtime {
         let (consumed, stores) = {
             let mut state = self.state.borrow_mut();
             state.read_faults.clear();
+            if !state.turn.active {
+                // 非 turn 刷新每次重新收集；未被报告取走的旁路错误不能
+                // 留给下一次无关刷新。
+                state.refresh_errors.clear();
+            }
             // 上一个 turn 的补丁已经交付；新 turn 从空日志开始。
             let _ = state.binding_patches.take();
             let mut stores: Vec<StoreId> = state.pending.borrow().stores().collect();
@@ -7518,9 +7652,11 @@ impl Runtime {
         let mut state = self.state.borrow_mut();
         let keys = std::mem::take(&mut state.changed_trees);
         let faults = std::mem::take(&mut state.read_faults);
+        let errors = std::mem::take(&mut state.refresh_errors);
         let diagnostics = std::mem::take(&mut state.diagnostics);
         let mut report = RefreshReport {
             faults,
+            errors,
             diagnostics,
             ..RefreshReport::default()
         };
@@ -7593,7 +7729,12 @@ impl Runtime {
         if !rest.is_empty() {
             let mut state = self.state.borrow_mut();
             if state.turn.active {
+                // 活动 turn 收尾时把其余失败树并入它的 TurnReport。
                 state.turn.extra_flush_errors.extend(rest);
+            } else {
+                // 非 turn 刷新（`Runtime::refresh`、宿主结构入口）把其余
+                // 失败树交给 `RefreshReport::errors`，不能只保留第一棵。
+                state.refresh_errors.extend(rest);
             }
         }
         Err(first)
@@ -8100,12 +8241,23 @@ impl Runtime {
                     let _phase = PhaseGuard::enter(Phase::Setup);
                     catch_panic(plan.mount)
                 });
+                // 组件 setup 在结构 staging 中运行用户代码。setup 内的写入
+                // 拒绝必须先于 setup 返回值处理：`?` 传播会把同一个拒绝误报
+                // 为 Reactive(Write(Context))，忽略返回值则完全丢失。用户
+                // panic 仍然按 panic 报告，标记只被消费。
+                let structure_write = with_state(State::take_structure_write);
                 let fault = with_state(|state| state.fault.take());
                 let plan = match mounted {
-                    Ok(Ok(plan)) => plan,
+                    Ok(Ok(plan)) => match structure_write {
+                        Some(error) => {
+                            with_state(|state| state.dispose_owner(owner));
+                            return Err(error);
+                        }
+                        None => plan,
+                    },
                     Ok(Err(error)) => {
                         with_state(|state| state.dispose_owner(owner));
-                        return Err(error);
+                        return Err(structure_write.unwrap_or(error));
                     }
                     Err(panic) => {
                         with_state(|state| state.dispose_owner(owner));
@@ -8938,6 +9090,10 @@ impl Runtime {
         // 拟议分支的预挂载/预刷新会写补丁；被拒绝的分支必须把补丁和
         // dirty 标记回滚到拟议之前，快照与 revision 都保持原样。
         let speculation = with_state(|state| state.mark_speculation());
+        // factory 返回的 Children/Factory 节点在 mount_plan 中运行，嵌套
+        // 组件 setup 与预刷新也会执行用户代码；整个拟议结构都处于显式
+        // staging 作用域，发布前统一检查写入拒绝。
+        let _staging = StructureStagingGuard::enter();
         let replacement = match wanted {
             Some(which) => {
                 let owner = with_state(|state| state.create_owner(Some(show.owner)));
@@ -8947,23 +9103,28 @@ impl Runtime {
                     show.fallback.as_ref().expect("fallback is present")
                 };
                 let mounted = with_owner(owner, || catch_panic(|| factory.mount()));
-                // Show 分支 factory 与行 factory 同属结构 staging；被拒绝的
-                // 写入让拟议分支整批失败，旧分支保持挂载。
-                if let Some(error) = with_state(State::take_structure_write) {
-                    with_state(|state| {
-                        state.dispose_owner(owner);
-                        state.rollback_speculation(speculation);
-                    });
-                    return self.reject_show_branch(show, error);
-                }
+                // Show 分支 factory 与行 factory 同属结构 staging；写入拒绝
+                // 让拟议分支整批失败，旧分支保持挂载。用户 panic 优先于写入
+                // 标记（标记仍被消费，不能泄漏），返回的 Err 则让写入拒绝
+                // 胜出，避免 setup 的 `?` 把同一个拒绝误报成 Reactive(Write)。
+                let structure_write = with_state(State::take_structure_write);
                 let plan = match mounted {
-                    Ok(Ok(plan)) => plan,
+                    Ok(Ok(plan)) => match structure_write {
+                        Some(error) => {
+                            with_state(|state| {
+                                state.dispose_owner(owner);
+                                state.rollback_speculation(speculation);
+                            });
+                            return self.reject_show_branch(show, error);
+                        }
+                        None => plan,
+                    },
                     Ok(Err(error)) => {
                         with_state(|state| {
                             state.dispose_owner(owner);
                             state.rollback_speculation(speculation);
                         });
-                        return self.reject_show_branch(show, error);
+                        return self.reject_show_branch(show, structure_write.unwrap_or(error));
                     }
                     Err(panic) => {
                         with_state(|state| {
@@ -8978,6 +9139,9 @@ impl Runtime {
                     Err(error) => {
                         with_state(|state| {
                             state.dispose_owner(owner);
+                            // mount_plan 自身失败已经拒绝了拟议结构；消费
+                            // staging 标记，不让它作为第二错误进入报告。
+                            let _ = state.take_structure_write();
                             state.rollback_speculation(speculation);
                         });
                         return self.reject_show_branch(show, error);
@@ -9007,11 +9171,31 @@ impl Runtime {
                 with_state(|state| {
                     clear_history_in_nodes(state, &branch.children);
                     state.dispose_owner(branch.owner);
+                    // 预刷新失败已经拒绝拟议分支；消费 staging 标记，
+                    // 不让它作为第二错误进入报告。
+                    let _ = state.take_structure_write();
                     state.rollback_speculation(speculation);
                     state.unmounts += 1;
                 });
                 return self.reject_show_branch(show, error);
             }
+        }
+
+        // 整个拟议分支（factory、mount_plan 展开与预刷新）已完整展开；
+        // 发布前再检查一次。factory 之后才执行的 Children/Factory 节点、
+        // 嵌套组件 setup 与预刷新里的嵌套结构都可能在早期检查之后写入。
+        if replacement.is_some()
+            && let Some(error) = with_state(State::take_structure_write)
+        {
+            if let Some(branch) = &mut replacement {
+                with_state(|state| {
+                    clear_history_in_nodes(state, &branch.children);
+                    state.dispose_owner(branch.owner);
+                    state.rollback_speculation(speculation);
+                    state.unmounts += 1;
+                });
+            }
+            return self.reject_show_branch(show, error);
         }
 
         if let Some(branch) = &show.active {
@@ -9299,6 +9483,9 @@ impl Runtime {
         // 预挂载的 fresh 行会写入补丁和 dirty 标记；行挂载失败并释放时
         // 一起回滚，未提交的行不影响 revision。
         let speculation = with_state(|state| state.mark_speculation());
+        // 整批拟议行（行 factory、每个返回计划的 mount_plan 展开）都属于
+        // 结构 staging；写入拒绝在发布前统一检查。
+        let _staging = StructureStagingGuard::enter();
         let mut mount_failure = None;
         if let Some(rows) = &rows {
             for index in first..first + count {
@@ -9335,19 +9522,25 @@ impl Runtime {
                     row: snapshot,
                 };
                 let mounted = with_owner(owner, || catch_panic(|| driver.mount_row(erased)));
-                // 行 factory 是结构 staging 的唯一用户入口：返回 Ok 也不能
-                // 带着被拒绝的写入提交。检查在匹配返回值之前，factory 既写
-                // 又返回 Err 时仍按结构写入拒绝报告。
-                if let Some(error) = with_state(State::take_structure_write) {
-                    with_state(|state| state.dispose_owner(owner));
-                    mount_failure = Some(error);
-                    break;
-                }
+                // 行 factory 是结构 staging 的用户入口：返回 Ok 也不能带着
+                // 被拒绝的写入提交；返回 Err 时写入拒绝优先，避免 setup 的
+                // `?` 误报为 Reactive(Write)；用户 panic 优先于写入标记。
+                let structure_write = with_state(State::take_structure_write);
                 let plan = match mounted {
-                    Ok(Ok(plan)) => plan,
+                    Ok(Ok(plan)) => match structure_write {
+                        Some(error) => {
+                            with_state(|state| state.dispose_owner(owner));
+                            mount_failure = Some(error);
+                            break;
+                        }
+                        None => plan,
+                    },
                     Ok(Err(error)) => {
                         with_state(|state| state.dispose_owner(owner));
-                        mount_failure = Some(MountError::FactoryFailed(Box::new(error)));
+                        mount_failure = Some(
+                            structure_write
+                                .unwrap_or_else(|| MountError::FactoryFailed(Box::new(error))),
+                        );
                         break;
                     }
                     Err(panic) => {
@@ -9356,8 +9549,21 @@ impl Runtime {
                         break;
                     }
                 };
-                let children = match self.mount_plan(plan, owner, Some(for_node.node)) {
-                    Ok(children) => children,
+                let children = self.mount_plan(plan, owner, Some(for_node.node));
+                // 行 factory 返回的计划此时才展开：Children/Factory 节点与
+                // 嵌套组件 setup 都在 factory 检查之后运行。行的拟议结构
+                // 完成后再检查一次；mount_plan 自身失败时消费标记，保留
+                // 首个错误（包括 panic）。
+                let structure_write = with_state(State::take_structure_write);
+                let children = match children {
+                    Ok(children) => match structure_write {
+                        Some(error) => {
+                            with_state(|state| state.dispose_owner(owner));
+                            mount_failure = Some(error);
+                            break;
+                        }
+                        None => children,
+                    },
                     Err(error) => {
                         with_state(|state| state.dispose_owner(owner));
                         mount_failure = Some(error);
@@ -9379,6 +9585,13 @@ impl Runtime {
                     },
                 ));
             }
+        }
+        // 最后一道发布前检查：整批拟议行已经全部展开。任何在行检查之后
+        // 才落下的 staging 写入都让本批不提交，错误留在同一个 turn。
+        if rows.is_some()
+            && let Some(error) = with_state(State::take_structure_write)
+        {
+            mount_failure.get_or_insert(error);
         }
         if let Some(error) = mount_failure {
             // 拟议窗口没有提交：丢弃预挂载行和它们的补丁/dirty 标记。
@@ -10305,7 +10518,11 @@ impl Runtime {
             report.set_outcome(input.is_consumed(), input.prevents_default());
             with_state(|state| state.phase = Phase::Idle);
             if panicked {
-                let _ = self.finish_command();
+                // handler panic 不取消 flush：第一棵失败树与其余树一样进入
+                // 本 turn 的报告，不能把首错丢在 `finish_command` 的返回值里。
+                if let Err(error) = self.finish_command() {
+                    report.push_error(turn_error_from_mount(error));
+                }
                 self.drain_turn_state(&mut report);
                 return Ok(report);
             }
@@ -10555,7 +10772,11 @@ impl Runtime {
         with_state(|state| state.phase = Phase::Idle);
         if panicked {
             with_state(|state| abort_text_dispatch_if_current(state, node, element));
-            let _ = self.finish_command();
+            // 与 input() 相同：panic 之后仍完整 flush，首棵失败树也要进入
+            // 本 turn 的报告，而不是被收尾返回值丢弃。
+            if let Err(error) = self.finish_command() {
+                report.push_error(turn_error_from_mount(error));
+            }
             self.drain_turn_state(&mut report);
             finish_reveal(&mut report, tree, reveal_before.as_ref());
             return Ok(report);
@@ -11634,15 +11855,19 @@ impl Runtime {
     /// 把本 turn 暂存的处理器错误、读失败、cleanup panic、其余树的 flush
     /// 错误与预算超限并入报告，并结束这个 turn 的错误归属。
     fn drain_turn_state(&self, report: &mut TurnReport) {
-        let (mut errors, exceeded, field, cleanup, extra) = with_state(|state| {
+        let (mut errors, exceeded, field, cleanup, extra, structure_write) = with_state(|state| {
             let errors = std::mem::take(&mut state.turn.pending_errors);
             let exceeded = std::mem::take(&mut state.turn.budget_exceeded);
             let field = std::mem::take(&mut state.turn.field_faults);
             let cleanup = std::mem::take(&mut state.turn.cleanup_panics);
             let extra = std::mem::take(&mut state.turn.extra_flush_errors);
+            // 没有被任何 staging 检查消费的写入标记仍属于本 turn；
+            // 在结束归属前报告，不能留给下一次无关 turn。
+            let structure_write = state.take_structure_write();
             state.turn.active = false;
-            (errors, exceeded, field, cleanup, extra)
+            (errors, exceeded, field, cleanup, extra, structure_write)
         });
+        errors.extend(structure_write.into_iter().map(turn_error_from_mount));
         errors.extend(field.into_iter().map(TurnError::FieldFault));
         errors.extend(cleanup.into_iter().map(TurnError::CleanupPanicked));
         errors.extend(extra.into_iter().map(turn_error_from_mount));
@@ -11664,19 +11889,35 @@ impl Runtime {
             return;
         }
         while let Some(intent) = with_state(|state| state.turn.queued_intents.pop_front()) {
-            match self.dispatch_intent_now(intent) {
-                Ok(nested) => report.absorb(nested),
+            // 每个排队 Intent 是外层 turn 之后独立结算的 turn：它自己的
+            // 绑定 fault、cleanup panic 与多树 flush 错误必须归入它自己的
+            // 报告，再由外层报告合并。`draining_intents` 保持为真，后续
+            // 再排队的 Intent 仍按 FIFO 留给本轮。
+            with_state(|state| {
+                state.begin_turn();
+                state.turn.draining_intents = true;
+            });
+            let mut nested = match self.dispatch_intent_now(intent) {
+                Ok(nested) => nested,
                 Err(
                     DispatchError::UnknownNode(_)
                     | DispatchError::StaleNode(_)
                     | DispatchError::Hidden(_)
                     | DispatchError::Suspended(_)
                     | DispatchError::TargetClosed,
-                ) => {}
-                Err(error) => report.push_error(TurnError::HandlerFailed(HandlerError::new(
-                    format!("queued intent rejected: {error}"),
-                ))),
-            }
+                ) => TurnReport::default(),
+                Err(error) => {
+                    let mut nested = TurnReport::default();
+                    nested.push_error(TurnError::HandlerFailed(HandlerError::new(format!(
+                        "queued intent rejected: {error}"
+                    ))));
+                    nested
+                }
+            };
+            // 提前返回的路径（目标在排队后失效等）没有经过 finish_turn；
+            // 立即结算本次 Intent 的 turn 状态，避免归属到下一条 Intent。
+            self.drain_turn_state(&mut nested);
+            report.absorb(nested);
         }
         with_state(|state| state.turn.draining_intents = false);
     }
@@ -11973,12 +12214,30 @@ impl Runtime {
     }
 
     /// 设置应用外观；只失效依赖外观的 memo，并在已挂载时刷新一帧。
-    pub fn set_appearance(&mut self, appearance: Appearance) -> Result<(), MountError> {
-        self.state.borrow_mut().set_appearance(appearance);
-        if !self.state.borrow().trees.is_empty() {
-            self.refresh_internal()?;
-        }
-        Ok(())
+    ///
+    /// 这是宿主/应用边界上的结构 turn：外观写入会让所有树重新结算依赖
+    /// 外观的 memo 与结构触发。报告收集每一条 typed 失败（包括多棵树的
+    /// flush 失败），不把第一棵树的错误变成入口错误；`Err` 只表示没有
+    /// 可用的运行时状态。
+    pub fn set_appearance(&mut self, appearance: Appearance) -> Result<TurnReport, MountError> {
+        let state = self.state.clone();
+        context::install(&state, || {
+            let mut report = TurnReport::default();
+            with_state(|state| state.set_appearance(appearance));
+            if with_state(|state| state.trees.is_empty()) {
+                return Ok(report);
+            }
+            let before = with_state(|state| state.next_tree_revision);
+            with_state(State::begin_turn);
+            if let Err(error) = self.refresh_internal() {
+                report.push_error(turn_error_from_mount(error));
+            }
+            if with_state(|state| state.next_tree_revision) != before {
+                report.mark_changed();
+            }
+            self.drain_turn_state(&mut report);
+            Ok(report)
+        })
     }
 
     /// 对照当前已提交界面判定一个 Node ID：存活、已卸载或从未分配。
@@ -14747,10 +15006,17 @@ mod binding_tests {
             "the sibling Show still evaluates and mounts"
         );
 
-        let failure = app
+        let report = app
             .refresh()
-            .expect_err("the broken branch is retried next turn");
-        assert!(matches!(failure, MountError::Component("branch boom")));
+            .expect("the broken branch is retried next turn");
+        assert!(
+            report
+                .errors()
+                .iter()
+                .any(|error| matches!(error, MountError::Component("branch boom"))),
+            "unexpected failure: {:?}",
+            report.errors()
+        );
         assert!(
             app.texts().iter().any(|text| text == "second shown"),
             "the sibling stays mounted while the failure persists"
@@ -15022,7 +15288,15 @@ mod binding_tests {
 
         // 普通刷新失败也不能把窗口悄悄挪回默认值：请求映射必须描述
         // 已提交的行窗口。
-        let _ = app.refresh().expect_err("the branch still fails");
+        let report = app.refresh().expect("the branch still fails");
+        assert!(
+            report
+                .errors()
+                .iter()
+                .any(|error| matches!(error, MountError::Component("branch boom"))),
+            "unexpected failure: {:?}",
+            report.errors()
+        );
         assert_eq!(
             row_band_first(&app, window),
             2,
@@ -15111,7 +15385,11 @@ mod binding_tests {
             "both retained rows mount their nested branch in the failing turn"
         );
 
-        let _ = app.refresh().expect_err("the fresh row still fails");
+        let report = app.refresh().expect("the fresh row still fails");
+        assert!(
+            !report.errors().is_empty(),
+            "the failing fresh row stays a typed refresh failure"
+        );
         assert_eq!(
             app.texts()
                 .iter()
@@ -15176,10 +15454,17 @@ mod binding_tests {
             "the retained fallback still evaluates its nested Show"
         );
 
-        let failure = app
+        let report = app
             .refresh()
-            .expect_err("the proposed branch is retried next turn");
-        assert!(matches!(failure, MountError::Component("branch boom")));
+            .expect("the proposed branch is retried next turn");
+        assert!(
+            report
+                .errors()
+                .iter()
+                .any(|error| matches!(error, MountError::Component("branch boom"))),
+            "unexpected failure: {:?}",
+            report.errors()
+        );
         assert!(
             app.texts().iter().any(|text| text == "fallback-inner"),
             "the retained fallback stays mounted while the failure persists"
@@ -17165,6 +17450,57 @@ mod turn_budget_tests {
             *log.borrow(),
             ["root", "a", "b"],
             "queued intents run after the outer turn in FIFO order"
+        );
+    }
+
+    #[component]
+    fn QueuedBombHost() -> MountResult<MountPlan> {
+        let armed = signal(false);
+        let bomb = memo(move || {
+            if armed.get() {
+                panic!("queued boom");
+            }
+            String::from("ok")
+        });
+        view! {
+            <view>
+                <button aria:label="root" on:click={|| {}}>"Root"</button>
+                <button aria:label="arm" on:click={move || armed.set(true)}>"Arm"</button>
+                <text>{bomb}</text>
+            </view>
+        }
+    }
+
+    #[test]
+    fn a_queued_intent_reports_its_binding_faults_in_the_outer_turn() {
+        let mut app = Runtime::new();
+        app.mount(|| view! { <QueuedBombHost /> }).expect("mount");
+        assert!(app.texts().iter().any(|text| text == "ok"));
+        let arm = app
+            .presentation()
+            .expect("snapshot")
+            .find_label("arm")
+            .expect("arm button")
+            .id();
+
+        // 模拟处理器内再次派发：turn 不是 Idle 时 Intent 进入 FIFO 队列。
+        app.state.borrow_mut().phase = Phase::Event;
+        app.dispatch_intent(Intent::click(arm))
+            .expect("queue the intent");
+        app.state.borrow_mut().phase = Phase::Idle;
+
+        let report = app.click_label("root").expect("the outer click turn");
+        assert!(
+            report
+                .errors()
+                .iter()
+                .any(|error| matches!(error, TurnError::FieldFault(ReadFault::ComputedPanicked))),
+            "a queued intent owns its own turn's binding fault: {:?}",
+            report.errors()
+        );
+        assert!(
+            app.texts().iter().any(|text| text == "ok"),
+            "the queued turn keeps the last committed text"
         );
     }
 }

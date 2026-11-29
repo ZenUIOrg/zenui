@@ -505,10 +505,17 @@ fn a_duplicate_key_in_a_new_projection_keeps_the_old_mapping() {
     seen.borrow_mut().clear();
 
     let colliding = insert(&store, note(3, "c"));
-    let failure = app
+    let report = app
         .refresh()
-        .expect_err("the third note collides with the first by text length");
-    assert_eq!(failure, MountError::DuplicateKey);
+        .expect("the third note collides with the first by text length");
+    assert!(
+        report
+            .errors()
+            .iter()
+            .any(|error| matches!(error, MountError::DuplicateKey)),
+        "unexpected failure: {:?}",
+        report.errors()
+    );
     assert!(
         seen.borrow().contains(&(3, 1)),
         "the colliding row was resolved before key mapping: {:?}",
@@ -548,10 +555,13 @@ fn a_factory_error_keeps_the_old_mapping_until_the_row_heals() {
 
     armed.set(true);
     insert(&store, note(3, "gamma"));
-    let failure = app.refresh().expect_err("the fresh row factory fails");
+    let report = app.refresh().expect("the fresh row factory fails");
     assert!(
-        matches!(&failure, MountError::FactoryFailed(error) if **error == MountError::Component("note boom")),
-        "unexpected failure: {failure:?}"
+        report.errors().iter().any(|error| {
+            matches!(error, MountError::FactoryFailed(error) if **error == MountError::Component("note boom"))
+        }),
+        "unexpected failure: {:?}",
+        report.errors()
     );
     assert_eq!(app.texts(), before, "the committed interface is untouched");
     assert_eq!(rows_of(&app), vec![alpha, beta]);
@@ -583,10 +593,14 @@ fn a_factory_panic_keeps_the_old_mapping() {
 
     armed.set(true);
     insert(&store, note(2, "beta"));
-    let failure = app.refresh().expect_err("the fresh row factory panics");
+    let report = app.refresh().expect("the fresh row factory panics");
     assert!(
-        matches!(&failure, MountError::FactoryPanicked(_)),
-        "unexpected failure: {failure:?}"
+        report
+            .errors()
+            .iter()
+            .any(|error| matches!(error, MountError::FactoryPanicked(_))),
+        "unexpected failure: {:?}",
+        report.errors()
     );
     assert_eq!(app.texts(), before);
     assert_eq!(rows_of(&app), vec![alpha]);
@@ -610,10 +624,14 @@ fn a_key_selector_panic_keeps_the_old_mapping() {
     let before = app.texts();
 
     let boom = insert(&store, note(2, "boom"));
-    let failure = app.refresh().expect_err("the key selector panics");
+    let report = app.refresh().expect("the key selector panics");
     assert!(
-        matches!(&failure, MountError::Panic(_)),
-        "unexpected failure: {failure:?}"
+        report
+            .errors()
+            .iter()
+            .any(|error| matches!(error, MountError::Panic(_))),
+        "unexpected failure: {:?}",
+        report.errors()
     );
     assert_eq!(
         app.texts(),
