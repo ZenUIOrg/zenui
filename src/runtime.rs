@@ -1473,8 +1473,10 @@ pub(crate) struct State {
     pub(crate) binding_evaluations: u64,
     /// 成功完成的 memo compute 次数；只统计生产 memo 路径。
     pub(crate) memo_recomputes: u64,
-    /// 开发诊断；由下一次公开刷新报告取走。
-    pub(crate) diagnostics: Vec<RuntimeDiagnostic>,
+    /// 开发诊断及其窗口归属；由下一次公开刷新报告或显式排空取走。
+    pub(crate) diagnostics: Vec<DiagnosticEntry>,
+    /// 当前生命周期动作的窗口归属；诊断在产生时记录它。
+    pub(crate) diagnostic_window: Option<&'static str>,
     pub(crate) phase: Phase,
     pub(crate) fault: Option<ContextFault>,
     /// 当前 turn 的预算计数与暂存错误；Idle → turn 时清零。
@@ -1629,7 +1631,7 @@ pub struct FocusInfo {
     pub label: Option<String>,
 }
 
-/// Runtime 开发诊断；由下一次公开刷新报告交付。
+/// Runtime 开发诊断；由下一次公开刷新报告或显式排空交付。
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum RuntimeDiagnostic {
     /// 未声明 `row-height` 的 `For` 超过 [`NON_WINDOWED_FOR_WARN_ROWS`]；
@@ -1639,6 +1641,18 @@ pub enum RuntimeDiagnostic {
     StaleSource { slot: u32 },
     /// owner cleanup 回调 panic；释放链继续，panic 被收敛。
     CleanupPanicked(PanicInfo),
+}
+
+/// 一条待交付的开发诊断及其产生时的窗口归属。
+///
+/// 归属在诊断产生时由当前生命周期动作决定，宿主排空时不需要再按 turn
+/// 猜测窗口；同一队列仍由 `Runtime::take_diagnostics`、
+/// `Runtime::take_diagnostics_with_windows` 与 `RefreshReport::diagnostics`
+/// 共享，每条诊断只交付一次。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct DiagnosticEntry {
+    pub(crate) window: Option<&'static str>,
+    pub(crate) diagnostic: RuntimeDiagnostic,
 }
 
 /// 自上次公开 [`Runtime::refresh`] 报告以来的有效呈现变化。
@@ -1662,7 +1676,10 @@ pub struct RefreshReport {
     /// 与值绑定仍会呈现，其它树照常刷新。前置条件错误（没有已提交界面）
     /// 仍由 [`Runtime::refresh`] 的 `Err` 表达。
     errors: Vec<MountError>,
-    /// 本次刷新增量产生的开发诊断。
+    /// 自上次刷新报告或显式排空以来累积的开发诊断。
+    ///
+    /// 报告与 [`Runtime::take_diagnostics`] 等入口共享同一队列，因此这里
+    /// 也可能包含报告之前几次 turn 产生、尚未被取走的诊断。
     diagnostics: Vec<RuntimeDiagnostic>,
 }
 
@@ -1699,7 +1716,7 @@ impl RefreshReport {
         self.errors.is_empty()
     }
 
-    /// 本次刷新增量产生的开发诊断。
+    /// 自上次刷新报告或显式排空以来累积的开发诊断。
     pub fn diagnostics(&self) -> &[RuntimeDiagnostic] {
         &self.diagnostics
     }
@@ -2096,6 +2113,7 @@ impl State {
             binding_evaluations: 0,
             memo_recomputes: 0,
             diagnostics: Vec::new(),
+            diagnostic_window: None,
             phase: Phase::Idle,
             fault: None,
             turn: TurnState::default(),
@@ -3197,12 +3215,28 @@ impl State {
     /// [`TurnError::CleanupPanicked`]；`RefreshReport` 的开发诊断保留不变。
     pub(crate) fn record_cleanup_panic(&mut self, panic: PanicInfo) {
         let diagnostic = RuntimeDiagnostic::CleanupPanicked(panic.clone());
-        if !self.diagnostics.contains(&diagnostic) {
-            self.diagnostics.push(diagnostic);
-        }
+        self.push_diagnostic(diagnostic);
         if self.turn.active && !self.turn.cleanup_panics.contains(&panic) {
             self.turn.cleanup_panics.push(panic);
         }
+    }
+
+    /// 记录一条开发诊断，归属当前生命周期动作的窗口。
+    ///
+    /// 相同诊断只保留第一次出现，避免同一 For/cleanup 在后续刷新中重复
+    /// 上报；不同窗口的同文本 panic 按诊断值去重，归属沿用第一次。
+    pub(crate) fn push_diagnostic(&mut self, diagnostic: RuntimeDiagnostic) {
+        if self
+            .diagnostics
+            .iter()
+            .any(|entry| entry.diagnostic == diagnostic)
+        {
+            return;
+        }
+        self.diagnostics.push(DiagnosticEntry {
+            window: self.diagnostic_window,
+            diagnostic,
+        });
     }
 
     /// 登记一个绑定来源的消费者，并把节点标脏以完成首次求值。
@@ -6485,6 +6519,22 @@ impl Runtime {
         })
     }
 
+    /// 在 `window` 的诊断归属下运行一个窗口生命周期动作。
+    ///
+    /// 期间记录的开发诊断（包括 `with_state` 末尾 disposals 里的 cleanup
+    /// panic）带上该窗口键，宿主排空时不再按 turn 猜测归属。嵌套调用恢复
+    /// 外层归属；用户处理器 panic 已在各自的边界内收敛，不会穿过这里。
+    fn with_diagnostic_window<R>(
+        &mut self,
+        window: &'static str,
+        action: impl FnOnce(&mut Self) -> R,
+    ) -> R {
+        let previous = self.state.borrow_mut().diagnostic_window.replace(window);
+        let result = action(self);
+        self.state.borrow_mut().diagnostic_window = previous;
+        result
+    }
+
     /// 显示目录中的窗口：未打开时运行 factory 产生新 activation；已打开时只聚焦，
     /// 隐藏的窗口恢复可见且不重跑 factory。
     ///
@@ -6492,7 +6542,13 @@ impl Runtime {
     /// 挂载或首帧刷新失败会释放新窗口并让它保持关闭。
     /// primary 窗口由 Host 首次显示；headless 调用方按目录键选择。
     /// 显式退出之后返回 [`WindowError::State`]，不再打开窗口。
+    /// 挂载与首帧刷新产生的开发诊断归到这个窗口；确认窗口由内部 `show`
+    /// 覆盖为它自己的键。
     pub fn show(&mut self, key: &'static str) -> Result<WindowCtx, WindowError> {
+        self.with_diagnostic_window(key, |runtime| runtime.show_inner(key))
+    }
+
+    fn show_inner(&mut self, key: &'static str) -> Result<WindowCtx, WindowError> {
         if self.state.borrow().session.quitting {
             return Err(WindowError::State("the application session has ended"));
         }
@@ -6534,8 +6590,13 @@ impl Runtime {
     /// 隐藏窗口：保留 activation、树、焦点与本地编辑状态，只停止输入与呈现。
     ///
     /// 参与待决关闭的窗口先按 Deny 结算：隐藏父窗口会恢复其输入与焦点后再隐藏；
-    /// 隐藏确认窗口等于关闭确认窗口，父窗口回到可编辑状态。
+    /// 隐藏确认窗口等于关闭确认窗口，父窗口回到可编辑状态。Deny 释放确认
+    /// 窗口产生的诊断归到被释放的确认窗口，其余归到这个窗口。
     pub fn hide(&mut self, window: WindowCtx) -> Result<(), WindowError> {
+        self.with_diagnostic_window(window.key(), |runtime| runtime.hide_inner(window))
+    }
+
+    fn hide_inner(&mut self, window: WindowCtx) -> Result<(), WindowError> {
         let state = self.state.clone();
         if window.runtime != state.borrow().id {
             return Err(WindowError::WrongRuntime);
@@ -6655,7 +6716,7 @@ impl Runtime {
                 ));
             }
         }
-        self.open_window_at(key, factory)
+        self.with_diagnostic_window(key, |runtime| runtime.open_window_at(key, factory))
     }
 
     fn open_window_at(
@@ -6751,8 +6812,13 @@ impl Runtime {
     /// 关闭 activation：释放窗口 UI、取消窗口所有权交付；应用级模型保留。
     ///
     /// 参数是待决关闭的确认窗口时按 Deny 结算；参数是有待决 epoch 的父窗口时，
-    /// 确认窗口与父窗口作为一组释放，不留悬挂提示。
+    /// 确认窗口与父窗口作为一组释放，不留悬挂提示。释放 owner 的 cleanup
+    /// panic 等诊断归到实际被释放的那个窗口。
     pub fn close_window(&mut self, window: WindowCtx) -> Result<(), WindowError> {
+        self.with_diagnostic_window(window.key(), |runtime| runtime.close_window_inner(window))
+    }
+
+    fn close_window_inner(&mut self, window: WindowCtx) -> Result<(), WindowError> {
         let state = self.state.clone();
         if window.runtime != state.borrow().id {
             return Err(WindowError::WrongRuntime);
@@ -6781,8 +6847,19 @@ impl Runtime {
     /// 走目录声明的关闭策略：Immediate 直接释放；Confirm 建立或复用 epoch。
     ///
     /// 隐藏的 Confirm 窗口先恢复可见，再走关闭协议，避免不可见的确认提示；
-    /// 确认窗口在待决 epoch 中的关闭请求等价于 Deny。
+    /// 确认窗口在待决 epoch 中的关闭请求等价于 Deny。关闭 turn 产生的诊断
+    /// 归到请求关闭的窗口；挂载确认窗口的诊断归到确认窗口。
     pub fn request_close_from(
+        &mut self,
+        window: WindowCtx,
+        source: CloseSource,
+    ) -> Result<(), WindowError> {
+        self.with_diagnostic_window(window.key(), |runtime| {
+            runtime.request_close_from_inner(window, source)
+        })
+    }
+
+    fn request_close_from_inner(
         &mut self,
         window: WindowCtx,
         source: CloseSource,
@@ -7400,7 +7477,10 @@ impl Runtime {
                 // panic 前已提交的写入仍要在关闭 turn 内 flush；错误只表达
                 // 关闭协议失败，窗口保持打开。
                 let _ = self.finish_command();
-                Err(WindowError::Close(CloseError::HandlerPanicked(panic)))
+                Err(WindowError::Close(CloseError::HandlerPanicked {
+                    window: window.key(),
+                    panic,
+                }))
             }
         }
     }
@@ -7447,7 +7527,13 @@ impl Runtime {
     }
 
     /// Allow：确认窗口与父窗口作为一组释放。
+    ///
+    /// 两个窗口依次释放，cleanup panic 分别归到实际被释放的窗口。
     fn release_close_group(&mut self, parent: &'static str) -> Result<(), WindowError> {
+        self.with_diagnostic_window(parent, |runtime| runtime.release_close_group_inner(parent))
+    }
+
+    fn release_close_group_inner(&mut self, parent: &'static str) -> Result<(), WindowError> {
         let state = self.state.clone();
         context::install(&state, || {
             let epoch = { self.state.borrow_mut().close_epochs.remove(parent) };
@@ -7474,7 +7560,13 @@ impl Runtime {
     }
 
     /// Deny：释放确认窗口、恢复父窗口输入，并尽量恢复挂起前的焦点。
+    ///
+    /// 释放确认窗口的诊断仍归确认窗口；其余诊断归到父窗口。
     fn deny_close(&mut self, parent: WindowCtx) -> Result<(), WindowError> {
+        self.with_diagnostic_window(parent.key(), |runtime| runtime.deny_close_inner(parent))
+    }
+
+    fn deny_close_inner(&mut self, parent: WindowCtx) -> Result<(), WindowError> {
         let state = self.state.clone();
         context::install(&state, || {
             let epoch = { self.state.borrow_mut().close_epochs.remove(parent.key) };
@@ -7511,7 +7603,15 @@ impl Runtime {
     }
 
     /// 无条件释放一个 activation；调用方负责先结算 close epoch。
+    ///
+    /// 释放树与 owner 产生的 cleanup panic 归到这个窗口。
     fn close_window_now(&mut self, window: WindowCtx) -> Result<(), WindowError> {
+        self.with_diagnostic_window(window.key(), |runtime| {
+            runtime.close_window_now_inner(window)
+        })
+    }
+
+    fn close_window_now_inner(&mut self, window: WindowCtx) -> Result<(), WindowError> {
         let state = self.state.clone();
         if window.runtime != state.borrow().id {
             return Err(WindowError::WrongRuntime);
@@ -7926,7 +8026,12 @@ impl Runtime {
         let keys = std::mem::take(&mut state.changed_trees);
         let faults = std::mem::take(&mut state.read_faults);
         let errors = std::mem::take(&mut state.refresh_errors);
-        let diagnostics = std::mem::take(&mut state.diagnostics);
+        // 刷新报告不区分窗口；同一队列可能包含窗口 turn 产生、尚未被显式
+        // 排空的诊断，因此这里取走整条队列，而不只是本次刷新新增的条目。
+        let diagnostics = std::mem::take(&mut state.diagnostics)
+            .into_iter()
+            .map(|entry| entry.diagnostic)
+            .collect();
         let mut report = RefreshReport {
             faults,
             errors,
@@ -9721,9 +9826,7 @@ impl Runtime {
         {
             for_node.non_windowed_warned = true;
             with_state(|state| {
-                state
-                    .diagnostics
-                    .push(RuntimeDiagnostic::NonWindowedFor { total_rows: total });
+                state.push_diagnostic(RuntimeDiagnostic::NonWindowedFor { total_rows: total });
             });
         }
         let previous_order = for_node.order.clone();
@@ -12457,12 +12560,30 @@ impl Runtime {
 
     /// 取走自上次 [`Runtime::refresh`] 或本方法调用以来累积的开发诊断。
     ///
-    /// 宿主在每个窗口 turn 结束后调用它，把 [`RuntimeDiagnostic`] 搬进自己的
-    /// 公开诊断 sink；headless 调用方通常改用 [`Runtime::refresh`]，同一次
-    /// 刷新报告会携带这些诊断。两个入口共享同一条队列，每条诊断只会被其中
-    /// 一次取走。
+    /// headless 调用方通常改用 [`Runtime::refresh`]，同一次刷新报告会携带
+    /// 这些诊断。各入口共享同一条队列，每条诊断只会被其中一次取走；原生
+    /// 宿主需要窗口归属时改用 [`Runtime::take_diagnostics_with_windows`]。
     pub fn take_diagnostics(&mut self) -> Vec<RuntimeDiagnostic> {
         std::mem::take(&mut self.state.borrow_mut().diagnostics)
+            .into_iter()
+            .map(|entry| entry.diagnostic)
+            .collect()
+    }
+
+    /// 取走累积的开发诊断，并附上产生时的窗口目录键。
+    ///
+    /// 归属由运行时在产生诊断的生命周期动作中记录：`show` 挂载、`hide`、
+    /// 关闭与确认协议释放 owner 产生的诊断归到该窗口；窗口 turn 内的刷新以
+    /// 及任务交付、宿主接管前的挂载没有单一窗口，返回 `None`。与
+    /// [`Runtime::take_diagnostics`] 和 [`Runtime::refresh`] 的报告共享同一
+    /// 队列，每条诊断只从其中一个入口交付一次。
+    pub fn take_diagnostics_with_windows(
+        &mut self,
+    ) -> Vec<(Option<&'static str>, RuntimeDiagnostic)> {
+        std::mem::take(&mut self.state.borrow_mut().diagnostics)
+            .into_iter()
+            .map(|entry| (entry.window, entry.diagnostic))
+            .collect()
     }
 
     pub fn caret(&self, label: &str) -> Option<usize> {

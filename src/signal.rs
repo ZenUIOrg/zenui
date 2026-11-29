@@ -911,10 +911,7 @@ impl crate::runtime::State {
 
     /// 旧代际句柄命中复用槽位；读取已被拒绝，只上报一次开发诊断。
     pub(crate) fn note_stale_source(&mut self, slot: u32) {
-        let diagnostic = crate::runtime::RuntimeDiagnostic::StaleSource { slot };
-        if !self.diagnostics.contains(&diagnostic) {
-            self.diagnostics.push(diagnostic);
-        }
+        self.push_diagnostic(crate::runtime::RuntimeDiagnostic::StaleSource { slot });
     }
 
     pub(crate) fn record_fault(&mut self, operation: &'static str, phase: Phase) {

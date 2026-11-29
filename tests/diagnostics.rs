@@ -1,0 +1,110 @@
+#![allow(unused_braces)]
+
+//! #405：运行时开发诊断在产生时记录窗口归属。
+//!
+//! 原生宿主的真实 turn 由 `crates/windows/src/host.rs` 覆盖；这里用 headless
+//! Runtime 固定 `show` 挂载与 `close_window` 释放 owner 的归属，并验证显式
+//! 排空与刷新报告共享同一条恰好一次交付的队列。
+
+use zenui::RuntimeDiagnostic;
+use zenui::prelude::*;
+
+/// 共享 Store 的 Seed 按钮。
+#[component]
+fn Seeder(rows: Store) -> MountResult<MountPlan> {
+    view! {
+        <button
+            aria:label="Seed"
+            on:click={move || -> Result<(), WriteError> {
+                let mut transaction = Transaction::new();
+                for index in 0..1_001 {
+                    transaction = transaction.write(rows.insert(format!("r{index}")));
+                }
+                transaction.finish()
+            }}
+        >"Seed"</button>
+    }
+}
+
+/// 共享 Store 上的非窗口化 `For`；挂载 1001 行时超过告警阈值。
+#[component]
+fn FullList(rows: Store) -> MountResult<MountPlan> {
+    let set = memo(move || rows.rows(Filter::All));
+    view! {
+        <For each={set} store={rows} key={|row: &TodoRow| row.id}>
+            {move |row: RowView<TodoRow>| view! {
+                <text>{once(format!("Row {}", row.key().raw()))}</text>
+            }}
+        </For>
+    }
+}
+
+/// 关闭窗口时 owner cleanup panic。
+#[component]
+fn PanickingCleanup() -> MountResult<MountPlan> {
+    on_cleanup(|| panic!("headless close cleanup boom"));
+    view! { <text>"payload"</text> }
+}
+
+#[test]
+fn a_show_mounts_diagnostics_under_the_shown_window() {
+    let mut app = Runtime::new();
+    let rows = app.setup(Store::new).expect("application setup");
+    app.declare_windows(move |catalog| {
+        catalog.window(WindowSpec::new("main").primary(), move |_| {
+            view! { <Seeder rows={rows} /> }
+        })?;
+        catalog.window(WindowSpec::new("details"), move |_| {
+            view! { <FullList rows={rows} /> }
+        })?;
+        Ok(())
+    })
+    .expect("declare the windows");
+    app.show("main").expect("show the main window");
+    app.click_label("Seed").expect("seed a thousand rows");
+    assert!(
+        app.take_diagnostics().is_empty(),
+        "the main window has no For"
+    );
+
+    app.show("details").expect("show the details window");
+    assert_eq!(
+        app.take_diagnostics_with_windows(),
+        [(
+            Some("details"),
+            RuntimeDiagnostic::NonWindowedFor { total_rows: 1_001 }
+        )],
+        "the show mount attributes the warning to the shown window"
+    );
+    assert!(
+        app.take_diagnostics().is_empty(),
+        "the explicit drains share one queue"
+    );
+}
+
+#[test]
+fn a_close_attributes_cleanup_panics_to_the_closed_window() {
+    let mut app = Runtime::new();
+    app.declare_windows(|catalog| {
+        catalog.window(WindowSpec::new("main").primary(), |_| {
+            view! { <PanickingCleanup /> }
+        })
+    })
+    .expect("declare the window");
+    let window = app.show("main").expect("show the window");
+    assert!(app.take_diagnostics().is_empty(), "mounting is clean");
+
+    app.close_window(window).expect("close the window");
+    let diagnostics = app.take_diagnostics_with_windows();
+    assert_eq!(diagnostics.len(), 1, "one cleanup panic: {diagnostics:?}");
+    match &diagnostics[0] {
+        (Some("main"), RuntimeDiagnostic::CleanupPanicked(panic)) => {
+            assert_eq!(panic.message(), "headless close cleanup boom");
+        }
+        other => panic!("unexpected diagnostic: {other:?}"),
+    }
+    assert!(
+        app.take_diagnostics().is_empty(),
+        "the explicit drains share one queue"
+    );
+}

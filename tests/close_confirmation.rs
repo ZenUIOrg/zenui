@@ -632,9 +632,10 @@ fn a_panicking_handler_leaves_the_parent_open() {
         .app
         .request_close(harness.main)
         .expect_err("the close handler panic is a typed close failure");
-    let WindowError::Close(CloseError::HandlerPanicked(panic)) = &error else {
+    let WindowError::Close(CloseError::HandlerPanicked { window, panic }) = &error else {
         panic!("unexpected error: {error:?}");
     };
+    assert_eq!(*window, "main");
     assert_eq!(panic.message(), "the close handler failed");
     assert_eq!(harness.close_runs.get(), 1);
     assert!(harness.app.window_alive(harness.main));
