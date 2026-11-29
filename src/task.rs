@@ -920,14 +920,21 @@ impl Runtime {
             report.deferred = with_state(|state| state.suspended_delivery_count());
             // step 之间的结构、绑定与焦点结算必须留到批次末；一次批次只 flush
             // 一次，后续 continuation 看不到中间已提交结构。
-            if ran_step && with_state(State::has_tree) {
-                if let Err(error) = self.refresh_internal() {
-                    report.push_error(error);
-                }
-                // 一次多树 flush 的其余失败树与未消费的 staging 写入也属于
-                // 本批次；不能静默清空。
-                for error in with_state(State::take_turn_extras) {
-                    report.push_error(error);
+            if ran_step {
+                if with_state(State::has_tree) {
+                    if let Err(error) = self.refresh_internal() {
+                        report.push_error(error);
+                    }
+                    // 一次多树 flush 的其余失败树与未消费的 staging 写入也属于
+                    // 本批次；不能静默清空。
+                    for error in with_state(State::take_turn_extras) {
+                        report.push_error(error);
+                    }
+                } else {
+                    // 没有界面时没有绑定需要读取删除帧；批次末立即结算
+                    // 延迟清理并丢弃已消费的提交日志，窗口关闭后的任务
+                    // 删除与等值写入都不会留下行历史或日志条目。
+                    self.settle_windowless_cleanup();
                 }
             }
             // 批次末 flush 里焦点/blur 处理器的 `Err`/panic 与预算超限没有
@@ -971,6 +978,144 @@ impl Runtime {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::menu::CommandSource;
+    use crate::model::{FieldDef, FieldId, Row, SchemaBuilder};
+    use crate::prelude::Filter;
+    use crate::store::{Store, Transaction};
+    use crate::{RowStore, RowStoreField};
+
+    const TASK_TEXT: FieldId = FieldId::new(0);
+
+    #[derive(Clone, Debug, PartialEq)]
+    struct TaskNote {
+        key: u32,
+        text: String,
+    }
+
+    impl Row for TaskNote {
+        type Key = u32;
+
+        fn key(&self) -> u32 {
+            self.key
+        }
+    }
+
+    fn task_note_store() -> RowStore<TaskNote> {
+        RowStore::new(
+            SchemaBuilder::new()
+                .field(FieldDef::comparing(TASK_TEXT, |note: &TaskNote| &note.text))
+                .build()
+                .expect("task note schema"),
+        )
+    }
+
+    /// 窗口全部关闭后的任务批次：continuation 删除行后，批次末的
+    /// `!has_tree` 分支必须结算延迟清理，计数回到已删除后的基线。
+    #[test]
+    fn a_windowless_delivery_batch_purges_deleted_rows() {
+        let mut app = Runtime::new();
+        let store = app.setup(Store::new).expect("application setup");
+        app.on_app_command("seed", move |_| {
+            Transaction::new()
+                .write(store.insert("row"))
+                .finish()
+                .expect("seed the row");
+        })
+        .expect("register the seed command");
+        app.on_app_command("clear", move |_| {
+            let ids = store.keys(Filter::All);
+            let mut transaction = Transaction::new();
+            for id in ids {
+                transaction = transaction.write(store.remove(id));
+            }
+            transaction.finish().expect("delete the rows");
+        })
+        .expect("register the clear command");
+
+        // 先建立一个已删除后的基线：三个有界过滤投影代数，没有字段条目。
+        app.dispatch_app_command("seed", CommandSource::Tray, None)
+            .expect("seed without a window");
+        app.dispatch_app_command("clear", CommandSource::Tray, None)
+            .expect("delete without a window");
+        let baseline = app.storage_report();
+        assert_eq!(baseline.field_write_entries, 0);
+        assert_eq!(baseline.pending_row_purges, 0);
+
+        // 种子行从窗口无关的命令写入，删除发生在窗口无关的交付批次里。
+        app.dispatch_app_command("seed", CommandSource::Tray, None)
+            .expect("seed again without a window");
+        let task = app.spawn_task(app.task_scope(), |_| ()).expect("spawn");
+        app.task_done(task, move |()| {
+            let ids = store.keys(Filter::All);
+            let mut transaction = Transaction::new();
+            for id in ids {
+                transaction = transaction.write(store.remove(id));
+            }
+            transaction.finish().expect("delete the rows");
+            Ok(())
+        })
+        .expect("register the delete continuation");
+        app.settle_tasks().expect("deliver the windowless batch");
+
+        let report = app.storage_report();
+        assert_eq!(
+            report.field_write_entries, baseline.field_write_entries,
+            "the batch-end purge releases the deleted rows' field attempts"
+        );
+        assert_eq!(
+            report.pending_row_purges, baseline.pending_row_purges,
+            "the batch-end purge settles the deferred rows"
+        );
+        assert_eq!(
+            report.write_epoch_entries, baseline.write_epoch_entries,
+            "the batch-end purge releases the deleted rows' field epochs"
+        );
+    }
+
+    /// 窗口全部关闭后的任务批次：continuation 的等值写入经观察者进入提交
+    /// 日志，批次末的 `!has_tree` 分支必须丢弃它。观察者由 setup 里的字段
+    /// 句柄安装；没有观察者时这条日志根本不会产生，断言会退化成空转。
+    #[test]
+    fn a_windowless_delivery_batch_discards_the_observed_commit_log() {
+        let mut app = Runtime::new();
+        let (store, row) = app
+            .setup(|| {
+                let store = task_note_store();
+                let row = store
+                    .insert(TaskNote {
+                        key: 1,
+                        text: String::from("alpha"),
+                    })
+                    .expect("insert the note")
+                    .0;
+                let _observer = store.field::<String>(row, TASK_TEXT);
+                (store, row)
+            })
+            .expect("application setup");
+        store
+            .update(row, |note| note.text = note.text.clone())
+            .expect("equal write");
+        assert_eq!(
+            app.pending_change_count(),
+            1,
+            "the installed observer records the equal commit"
+        );
+
+        let task = app.spawn_task(app.task_scope(), |_| ()).expect("spawn");
+        app.task_done(task, move |()| {
+            store
+                .update(row, |note| note.text = note.text.clone())
+                .expect("the delivery equal write");
+            Ok(())
+        })
+        .expect("register the equal continuation");
+        app.settle_tasks().expect("deliver the windowless batch");
+        assert_eq!(
+            app.pending_change_count(),
+            0,
+            "the windowless delivery batch discards the commit log"
+        );
+    }
 
     /// `deferred` 是批次末快照：合并后续批次时保留最后一个值，而不是累加。
     ///

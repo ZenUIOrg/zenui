@@ -78,12 +78,14 @@ impl<E: fmt::Display> fmt::Display for TransactionError<E> {
 
 impl<E: std::error::Error + 'static> std::error::Error for TransactionError<E> {}
 
-/// 提交结果：非泛型变化集 + 受影响行身份的业务键。
+/// 提交结果：非泛型变化集 + 受影响行身份的业务键 + 事务开始前已存活、
+/// 本次被 `update` 过且没有在同事务内删除的行。
 ///
 /// `key_of` 在提交后仍能解析被删除行的业务键，供上层把字段依赖映射回业务键。
 pub struct Commit<R: Row> {
     changes: ChangeSet,
     keys: BTreeMap<RowId, R::Key>,
+    updated: Vec<RowId>,
 }
 
 impl<R: Row> Commit<R> {
@@ -95,6 +97,19 @@ impl<R: Row> Commit<R> {
         self.keys.get(&id).copied()
     }
 
+    /// 事务开始前已存活、本次被 `update` 过且没有在同事务内删除的行身份，
+    /// 按 `RowId` 排序。
+    ///
+    /// 相等写入不产生 [`ChangeSet`] 变化，但应用确实处理过这些行：文本编辑器
+    /// 用它区分“处理器写回了旧值”和“处理器没有处理这次编辑”。同一事务内
+    /// 先插入后更新的行不在其中——它们由 [`ChangeSet::inserted`] 表达，且
+    /// 事务开始时没有已挂载的消费者需要结算。同一事务内先更新后删除的行也
+    /// 不在其中：净变化只报告删除，行身份已经消失，已挂载绑定读到
+    /// `FieldMissing`。
+    pub fn updated(&self) -> &[RowId] {
+        &self.updated
+    }
+
     pub fn into_changes(self) -> ChangeSet {
         self.changes
     }
@@ -104,16 +119,21 @@ impl<R: Row> fmt::Debug for Commit<R> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Commit")
             .field("changes", &self.changes)
+            .field("updated", &self.updated)
             .finish()
     }
 }
 
 /// Store 提交观察者：Runtime 在挂载 `For` 时安装，用于累积 `PendingChanges`。
 ///
-/// 观察者在事务应用后同步调用，参数是本次提交的净变化；返回 `false` 表示
-/// 观察者已失效，Store 会把它移除。观察者按调用方提供的键注册，同一个
-/// Store 可以同时被多个 runtime 观察。普通应用代码不应依赖这个钩子。
-pub type CommitObserver = Rc<dyn Fn(StoreId, &ChangeSet) -> bool>;
+/// 观察者在事务应用后同步调用，参数是本次提交的净变化与更新过的行身份。
+/// 更新行包含相等写入（它们不产生净变化），但只包含事务开始前已存活、
+/// 且没有在同事务内删除的行：同一事务内新插入的行即使随后被更新，也只
+/// 出现在净变化的 `inserted` 中；先更新后删除的行只出现在 `removed` 中。
+/// 返回 `false` 表示观察者已失效，Store 会把它移除。观察者按调用方
+/// 提供的键注册，同一个 Store 可以同时被多个 runtime 观察。普通应用代码
+/// 不应依赖这个钩子。
+pub type CommitObserver = Rc<dyn Fn(StoreId, &ChangeSet, &[RowId]) -> bool>;
 
 /// 通用行 Store：共享句柄，数据由同一 runtime 的消费者共同持有。
 ///
@@ -250,6 +270,7 @@ impl<R: Row> Store<R> {
             plan_order_moved: false,
             plan_membership: BTreeMap::new(),
             plan_updates: BTreeMap::new(),
+            plan_updated: Vec::new(),
         };
         match f(&mut tx) {
             Ok(value) => match tx.finish() {
@@ -266,6 +287,10 @@ impl<R: Row> Store<R> {
             .map_err(TransactionError::into_store_error)
     }
 
+    /// 以一次事务更新一行。
+    ///
+    /// 相等写入返回空 [`ChangeSet`]，但提交观察者仍会在 [`Commit::updated`]
+    /// 中看到这行：应用确实处理过它。
     pub fn update(&self, id: RowId, change: impl FnOnce(&mut R)) -> Result<ChangeSet, StoreError> {
         self.transaction(|tx| tx.update(id, change))
             .map(|((), commit)| commit.into_changes())
@@ -596,6 +621,9 @@ pub struct Tx<'a, R: Row> {
     plan_order_moved: bool,
     plan_membership: BTreeMap<FilterId, Vec<(RowId, bool)>>,
     plan_updates: BTreeMap<RowId, R>,
+    /// 事务开始前已存活、被更新且没有在同事务内删除的行身份，按 `RowId`
+    /// 排序。先插入后更新的行留在 `draft.inserts` 中，因而不在此列。
+    plan_updated: Vec<RowId>,
 }
 
 impl<R: Row> Tx<'_, R> {
@@ -789,7 +817,8 @@ impl<R: Row> Tx<'_, R> {
         self.draft.reserved.clear();
         self.apply();
         let changes = std::mem::take(&mut self.plan_changes);
-        // 观察者只能看到已应用的净变化，不能借用 Store 的写事务。
+        let updated = std::mem::take(&mut self.plan_updated);
+        // 观察者只能看到已应用的净变化与更新行，不能借用 Store 的写事务。
         let observers: Vec<(u32, CommitObserver)> = self
             .store
             .inner
@@ -801,7 +830,7 @@ impl<R: Row> Tx<'_, R> {
         if !observers.is_empty() {
             let alive: Vec<u32> = observers
                 .into_iter()
-                .filter(|(_, observer)| observer(self.store.id(), &changes))
+                .filter(|(_, observer)| observer(self.store.id(), &changes, &updated))
                 .map(|(key, _)| key)
                 .collect();
             self.store
@@ -813,6 +842,7 @@ impl<R: Row> Tx<'_, R> {
         Ok(Commit {
             changes,
             keys: std::mem::take(&mut self.plan_keys),
+            updated,
         })
     }
 
@@ -967,6 +997,10 @@ impl<R: Row> Tx<'_, R> {
             .filter(|(id, _)| !self.draft.removed.contains(id))
             .map(|(id, row)| (*id, row.clone()))
             .collect();
+        // 更新尝试按行记录：相等写入没有字段差异，但应用确实处理过这行。
+        // 只统计事务开始前已存活的行；先用 `Tx::insert` 暂存的行留在
+        // `draft.inserts` 中，由 `changes.inserted` 表达其身份。
+        self.plan_updated = self.plan_updates.keys().copied().collect();
         self.plan_order = final_order;
         Ok(())
     }

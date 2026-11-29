@@ -1,6 +1,7 @@
 #![allow(unused_braces)]
 
 use zenui::RuntimeDiagnostic;
+use zenui::model::{FieldDef, FieldId, SchemaBuilder};
 use zenui::prelude::*;
 
 /// 一个窗口化列表夹具：固定 20 点行高的 `For`，每行一个带标签按钮。
@@ -420,5 +421,110 @@ fn reorder_keeps_an_in_window_focused_row_and_drops_one_that_leaves() {
     assert!(
         snapshot.find_label("Row r99").is_some(),
         "the window rewinds to the new head"
+    );
+}
+
+#[derive(Clone, Debug, PartialEq)]
+struct FactoryNote {
+    key: u32,
+    text: String,
+}
+
+impl Row for FactoryNote {
+    type Key = u32;
+
+    fn key(&self) -> u32 {
+        self.key
+    }
+}
+
+const FACTORY_TEXT: FieldId = FieldId::new(0);
+
+fn factory_note_store() -> RowStore<FactoryNote> {
+    RowStore::new(
+        SchemaBuilder::new()
+            .field(FieldDef::comparing(FACTORY_TEXT, |note: &FactoryNote| {
+                &note.text
+            }))
+            .build()
+            .expect("factory note schema"),
+    )
+}
+
+/// 窗口化 `For`：每个 fresh 行的 factory 对同一行做一次等值写入。结构阶段
+/// 的工厂写入不是处理器写入，宿主滚动后的 `Runtime::refresh()` 不能把它
+/// 当成编辑尝试。
+#[component]
+fn FactoryWriteList(store: RowStore<FactoryNote>, rows: Signal<RowSet>) -> MountResult<MountPlan> {
+    let factory_store = store.clone();
+    view! {
+        <view>
+            <view class="gap-0">
+                <For each={rows} store={store} key={|note: &FactoryNote| note.key} row-height={px(20.0)}>
+                    {move |row: RowView<FactoryNote>| {
+                        let id = row.id();
+                        factory_store
+                            .update(id, |note| note.text = note.text.clone())
+                            .expect("the factory equal write");
+                        let text = row.field::<String>(FACTORY_TEXT);
+                        view! {
+                            <view style:height={once(px(20.0))}>
+                                <text-input
+                                    aria:label={once(format!("factory editor {}", row.key()))}
+                                    value={text}
+                                    on:input={move |_value: String| {}}
+                                />
+                            </view>
+                        }
+                    }}
+                </For>
+            </view>
+        </view>
+    }
+}
+
+#[test]
+fn factory_equal_writes_in_a_row_window_turn_are_not_handler_attempts() {
+    let store = factory_note_store();
+    for index in 0..80u32 {
+        store
+            .insert(FactoryNote {
+                key: index,
+                text: format!("n{index}"),
+            })
+            .expect("seed the factory row");
+    }
+    let mut app = Runtime::new();
+    let window = app
+        .open_window("main", {
+            let store = store.clone();
+            move |_| {
+                let store = store.clone();
+                let rows = signal(store.rowset(store.ids()));
+                view! { <FactoryWriteList store={store} rows={rows} /> }
+            }
+        })
+        .expect("open the factory writer window");
+    let baseline = app.storage_report().field_write_entries;
+    assert!(
+        baseline > 0,
+        "the mount-time factory writes created attempts"
+    );
+
+    let band = band(&app, window);
+    app.set_row_window(window, band.key(), 60, 20)
+        .expect("move the row window");
+    // 结构 turn 直接调用刷新路径；工厂的等值写入带 `in_flush` 记录，后续
+    // `refresh()` 的 step 0 只清空尝试切片，不推进编辑器代数。
+    app.refresh().expect("the follow-up refresh");
+    assert_eq!(
+        app.storage_report().field_write_entries,
+        0,
+        "factory equal writes are not handler attempts: baseline {baseline}"
+    );
+    assert_eq!(
+        store.len(),
+        80,
+        "the factory writes were equal and changed no row"
     );
 }

@@ -1034,3 +1034,364 @@ fn a_commit_from_inside_the_structural_pass_waits_for_the_next_flush() {
     );
     assert!(!text_present(&app, "memo A"));
 }
+
+/// Todo 删除与失败 factory 同一 turn：值阶段完成后提交日志被丢弃，修复帧的
+/// step 0 没有提交可读。删除行必须已经进入持久隔离集合，否则行 memo 会在
+/// 重试帧卸载前重算一次。
+///
+/// 同一 turn 还插入了 `boom`，Todo Store 的 `membership` 非空；本用例因此
+/// 只证明“删除行或成员迁移”任一持久隔离路径有效，不单独固定删除行记录。
+/// 空 membership 的 Todo 删除无法经公开 API 构造，删除行路径由
+/// `src/runtime.rs` 的 `field_attempt_tests` 直接注入提交日志的单元用例固定。
+#[component]
+fn TodoRetryQuarantineHost(armed: Rc<Cell<bool>>) -> MountResult<MountPlan> {
+    let store = Store::new();
+    let rows = memo(move || store.rows(Filter::All));
+    let key = signal(None::<TodoId>);
+    let tick = signal(0u32);
+    let runs = Rc::new(Cell::new(0u32));
+    let report = signal(String::from("runs 0"));
+    let report_runs = Rc::clone(&runs);
+    let row_runs = Rc::clone(&runs);
+    let factory_armed = Rc::clone(&armed);
+
+    view! {
+        <view>
+            <button aria:label="seed" on:click={move || -> Result<(), WriteError> {
+                Transaction::new().write(store.insert("A")).finish()?;
+                key.set(store.keys(Filter::All).first().copied());
+                Ok(())
+            }}>"Seed"</button>
+            <button aria:label="break" on:click={move || -> Result<(), WriteError> {
+                if let Some(id) = key.get() {
+                    Transaction::new().write(store.remove(id)).finish()?;
+                }
+                // fresh 行的 factory 只在结构阶段运行：插入与删除必须同 turn。
+                armed.set(true);
+                Transaction::new().write(store.insert("boom")).finish()
+            }}>"Break"</button>
+            <button aria:label="retry" on:click={move || tick.set(tick.get() + 1)}>"Retry"</button>
+            <button aria:label="report" on:click={move || {
+                report.set(format!("runs {}", report_runs.get()));
+            }}>"Report"</button>
+            <text>{report}</text>
+            <For each={rows} store={store} key={|row: &TodoRow| row.id}>
+                {move |row: RowView<TodoRow>| {
+                    if row.get().title == "boom" {
+                        if factory_armed.get() {
+                            return Err(MountError::Component("row boom"));
+                        }
+                        // 修复帧挂载的新行不带 memo：计数只观察被删除行。
+                        return view! { <text>"fresh"</text> };
+                    }
+                    let counter = Rc::clone(&row_runs);
+                    let label = memo(move || {
+                        counter.set(counter.get() + 1);
+                        format!("memo {}", tick.get())
+                    });
+                    view! { <text>{label}</text> }
+                }}
+            </For>
+        </view>
+    }
+}
+
+#[test]
+fn a_todo_deletion_stays_quarantined_across_a_failed_structure_retry() {
+    let armed = Rc::new(Cell::new(false));
+    let mut app = mount({
+        let armed = Rc::clone(&armed);
+        move || view! { <TodoRetryQuarantineHost armed={armed} /> }
+    });
+    app.click_label("seed").expect("seed A");
+    assert_eq!(report_runs(&mut app), "runs 1");
+
+    armed.set(true);
+    let report = app
+        .click_label("break")
+        .expect("the boom row failure is contained");
+    assert!(
+        matches!(
+            report.errors(),
+            [TurnError::FactoryFailed(MountError::Component("row boom"))]
+        ),
+        "unexpected failure: {:?}",
+        report.errors()
+    );
+    let after_failure = report_runs(&mut app);
+
+    armed.set(false);
+    app.click_label("retry")
+        .expect("the retried structure commits");
+    assert!(text_present(&app, "fresh"), "the fresh row mounts");
+    assert!(!text_present(&app, "memo 0"), "the deleted row unmounts");
+    assert_eq!(
+        report_runs(&mut app),
+        after_failure,
+        "the deleted Todo row's memo is quarantined across the failed retry"
+    );
+}
+
+const VISIBLE: FilterId = FilterId::new(1);
+
+/// 过滤 `text != "hide"`：更新文本可以把存活行移出投影。
+struct VisibleNotes;
+
+impl FilterSpec<Note> for VisibleNotes {
+    fn id(&self) -> FilterId {
+        VISIBLE
+    }
+
+    fn watched_fields(&self) -> &'static [FieldId] {
+        &[NOTE_TEXT]
+    }
+
+    fn matches(&self, row: &Note) -> bool {
+        row.text != "hide"
+    }
+}
+
+fn visible_note_store() -> RowStore<Note> {
+    RowStore::new(
+        SchemaBuilder::new()
+            .field(FieldDef::comparing(NOTE_TEXT, |row: &Note| &row.text))
+            .filter(VisibleNotes)
+            .build()
+            .expect("visible note schema"),
+    )
+}
+
+/// 通用 Store 的成员迁移在失败的修复帧之后仍要隔离离开投影的行；修复帧
+/// 的提交日志已经丢弃，隔离集合是唯一来源。
+#[component]
+fn MembershipRetryQuarantineHost(
+    store: RowStore<Note>,
+    target: RowId,
+    armed: Rc<Cell<bool>>,
+) -> MountResult<MountPlan> {
+    let rows = store.rows(VisibleNotes)?;
+    let tick = signal(0u32);
+    let runs = Rc::new(Cell::new(0u32));
+    let report = signal(String::from("runs 0"));
+    let report_runs = Rc::clone(&runs);
+    let row_runs = Rc::clone(&runs);
+    let write = store.clone();
+    let leave_armed = Rc::clone(&armed);
+    let factory_armed = Rc::clone(&armed);
+
+    view! {
+        <view>
+            <button aria:label="leave" on:click={move || {
+                write
+                    .update(target, |note| note.text = String::from("hide"))
+                    .expect("move the row out of the projection");
+                leave_armed.set(true);
+                write
+                    .insert(Note {
+                        key: 9,
+                        text: String::from("boom"),
+                    })
+                    .expect("insert the failing row");
+            }}>"Leave"</button>
+            <button aria:label="retry" on:click={move || tick.set(tick.get() + 1)}>"Retry"</button>
+            <button aria:label="report" on:click={move || {
+                report.set(format!("runs {}", report_runs.get()));
+            }}>"Report"</button>
+            <text>{report}</text>
+            <For each={rows} key={|note: &Note| note.key}>
+                {move |row: RowView<Note>| {
+                    if row.get().text == "boom" {
+                        if factory_armed.get() {
+                            return Err(MountError::Component("row boom"));
+                        }
+                        return view! { <text>"fresh"</text> };
+                    }
+                    let counter = Rc::clone(&row_runs);
+                    let label = memo(move || {
+                        counter.set(counter.get() + 1);
+                        format!("memo {}", tick.get())
+                    });
+                    view! { <text>{label}</text> }
+                }}
+            </For>
+        </view>
+    }
+}
+
+#[test]
+fn a_membership_change_stays_quarantined_across_a_failed_structure_retry() {
+    let store = visible_note_store();
+    let target = store
+        .insert(Note {
+            key: 1,
+            text: String::from("A"),
+        })
+        .expect("insert the row")
+        .0;
+    let armed = Rc::new(Cell::new(false));
+    let mut app = Runtime::new();
+    app.mount({
+        let store = store.clone();
+        let armed = Rc::clone(&armed);
+        move || view! { <MembershipRetryQuarantineHost store={store} target={target} armed={armed} /> }
+    })
+    .expect("mount the visible list");
+    assert_eq!(report_runs(&mut app), "runs 1");
+
+    armed.set(true);
+    let report = app
+        .click_label("leave")
+        .expect("the boom row failure is contained");
+    assert!(
+        matches!(
+            report.errors(),
+            [TurnError::FactoryFailed(MountError::Component("row boom"))]
+        ),
+        "unexpected failure: {:?}",
+        report.errors()
+    );
+    let after_failure = report_runs(&mut app);
+
+    armed.set(false);
+    app.click_label("retry")
+        .expect("the retried structure commits");
+    assert!(text_present(&app, "fresh"), "the fresh row mounts");
+    assert!(!text_present(&app, "memo 0"), "the leaving row unmounts");
+    assert_eq!(
+        report_runs(&mut app),
+        after_failure,
+        "the leaving row's memo is quarantined across the failed retry"
+    );
+}
+
+/// 行卸载时用户值 `Drop` panic：树刷新在值阶段之前被 panic 结束，
+/// `value_stage_incomplete` 必须让删除清理与提交日志保留到重试。
+///
+/// 宿主在 `For` 外保留一个绑定同一行的编辑器；行卸载后删除尝试仍有编辑器
+/// 消费者，断言因此能直接固定 step 0 已记录删除尝试，而不依赖行内绑定
+/// （它随卸载释放历史）。
+struct DropBomb {
+    armed: Rc<Cell<bool>>,
+}
+
+impl Clone for DropBomb {
+    fn clone(&self) -> Self {
+        Self {
+            armed: Rc::clone(&self.armed),
+        }
+    }
+}
+
+impl Drop for DropBomb {
+    fn drop(&mut self) {
+        if self.armed.get() {
+            panic!("drop bomb");
+        }
+    }
+}
+
+impl ReactiveValue for DropBomb {
+    fn equivalent(&self, _other: &Self) -> bool {
+        true
+    }
+}
+
+#[component]
+fn DropPanicRetryHost(
+    store: RowStore<Note>,
+    target: RowId,
+    armed: Rc<Cell<bool>>,
+) -> MountResult<MountPlan> {
+    let rows = store.rows(AllNotes)?;
+    let write = store.clone();
+    // 外部编辑器保留被删除行的编辑器消费者：行卸载后删除尝试仍有读者，
+    // 值阶段之前失败的帧因此能直接观察到 step 0 已记录尝试。
+    let target_text = store.field::<String>(target, NOTE_TEXT);
+    let factory_armed = Rc::clone(&armed);
+    view! {
+        <view>
+            <button aria:label="break" on:click={move || {
+                write.remove(target).expect("remove the row");
+            }}>"Break"</button>
+            <text-input
+                aria:label="retry editor"
+                value={target_text}
+                on:input={move |_value: String| {}}
+            />
+            <For each={rows} key={|note: &Note| note.key}>
+                {move |row: RowView<Note>| {
+                    // 行 owner 的 Signal 值随卸载释放；armed 时 Drop panic
+                    // 穿过行卸载，由树刷新边界捕获。
+                    let _bomb = signal(DropBomb {
+                        armed: Rc::clone(&factory_armed),
+                    });
+                    let text = row.field::<String>(NOTE_TEXT);
+                    view! { <text>{text}</text> }
+                }}
+            </For>
+        </view>
+    }
+}
+
+#[test]
+fn a_value_stage_panic_keeps_the_deletion_for_the_retry() {
+    let store = filtered_note_store();
+    let target = store
+        .insert(Note {
+            key: 1,
+            text: String::from("A"),
+        })
+        .expect("insert the row")
+        .0;
+    let armed = Rc::new(Cell::new(false));
+    let mut app = Runtime::new();
+    app.mount({
+        let store = store.clone();
+        let armed = Rc::clone(&armed);
+        move || view! { <DropPanicRetryHost store={store} target={target} armed={armed} /> }
+    })
+    .expect("mount the drop panic host");
+    assert!(text_present(&app, "A"));
+
+    armed.set(true);
+    let report = app
+        .click_label("break")
+        .expect("the drop panic is contained in the turn report");
+    assert!(
+        report
+            .errors()
+            .iter()
+            .any(|error| matches!(error, TurnError::FactoryPanicked(_))),
+        "the refresh panic ends the frame before the value stage: {:?}",
+        report.errors()
+    );
+    let storage = app.storage_report();
+    assert_eq!(
+        storage.pending_row_purges, 1,
+        "the value stage did not run; the deletion must wait for the retry"
+    );
+    assert_eq!(
+        storage.field_write_entries, 1,
+        "step 0 recorded the deleted row's field attempt before the panic"
+    );
+
+    armed.set(false);
+    let report = app.refresh().expect("the retried structure commits");
+    assert!(
+        !report
+            .errors()
+            .iter()
+            .any(|error| matches!(error, MountError::Panic(_))),
+        "the healed retry is clean: {:?}",
+        report.errors()
+    );
+    let storage = app.storage_report();
+    assert_eq!(
+        storage.pending_row_purges, 0,
+        "the completed value stage settles the deferred purge"
+    );
+    assert_eq!(
+        storage.field_write_entries, 0,
+        "the retried value stage releases the deleted row's attempts"
+    );
+}
