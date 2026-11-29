@@ -256,3 +256,293 @@ fn a_controlled_checkbox_without_a_handler_does_not_toggle() {
         "the binding remains authoritative without a handler"
     );
 }
+
+#[component]
+fn PressFlushBomb() -> MountResult<MountPlan> {
+    Err(MountError::Component("press flush boom"))
+}
+
+#[component]
+fn PressFlushFailure() -> MountResult<MountPlan> {
+    let open = signal(false);
+    let when = memo(move || open.get());
+    view! {
+        <view>
+            <button aria:label="before">"Before"</button>
+            <view
+                aria:label="row"
+                on:focus={move |_event: FocusEvent| open.set(true)}
+            >
+                <view aria:label="child"><text>"Child"</text></view>
+            </view>
+            <Show when={when}><PressFlushBomb /></Show>
+        </view>
+    }
+}
+
+#[test]
+fn a_press_focus_flush_failure_is_contained_in_the_turn_report() {
+    let mut app = Runtime::new();
+    app.mount(|| view! { <PressFlushFailure /> })
+        .expect("mount");
+    let child = node_id(&app, "child");
+    let row = node_id(&app, "row");
+    app.focus("before").expect("focus before");
+
+    let report = app
+        .dispatch_intent(Intent::press(child, None))
+        .expect("the press flush failure is returned as a turn report");
+    assert_eq!(
+        report.errors(),
+        [TurnError::FactoryFailed(MountError::Component(
+            "press flush boom"
+        ))],
+        "the focus handler's failing branch is the press turn's typed error"
+    );
+    assert!(
+        !report.changed(),
+        "the failed flush did not publish a changed frame"
+    );
+    // 失败的结构刷新仍提交了树的 revision，焦点随提交进入 presentation；
+    // reveal 描述这份已提交状态，不是未发布的帧。
+    assert_eq!(
+        app.presentation().expect("snapshot").focus(),
+        Some(row),
+        "the failed flush still commits the settled focus to the presentation"
+    );
+    assert!(
+        report.reveal().focus_changed(),
+        "reveal describes the committed focus, not an unpublished frame"
+    );
+
+    // 下一次按压仍能派发；破损分支的错误继续留在报告里，不结束调用方。
+    let report = app
+        .dispatch_intent(Intent::press(child, None))
+        .expect("the next press still dispatches");
+    assert_eq!(
+        report.errors(),
+        [TurnError::FactoryFailed(MountError::Component(
+            "press flush boom"
+        ))],
+        "the persistent branch failure is reported once per turn"
+    );
+}
+
+#[component]
+fn PressBlurFlushFailure() -> MountResult<MountPlan> {
+    let open = signal(false);
+    let when = memo(move || open.get());
+    view! {
+        <view>
+            <button
+                aria:label="first"
+                on:blur={move |_event: BlurEvent| open.set(true)}
+            >"First"</button>
+            <button aria:label="second">"Second"</button>
+            <Show when={when}><PressFlushBomb /></Show>
+        </view>
+    }
+}
+
+#[test]
+fn a_press_blur_handler_failure_is_contained_in_the_turn_report() {
+    let mut app = Runtime::new();
+    app.mount(|| view! { <PressBlurFlushFailure /> })
+        .expect("mount");
+    app.focus("first").expect("focus the first button");
+    let second = node_id(&app, "second");
+
+    let report = app
+        .dispatch_intent(Intent::press(second, None))
+        .expect("the blur flush failure is returned as a turn report");
+    assert_eq!(
+        report.errors(),
+        [TurnError::FactoryFailed(MountError::Component(
+            "press flush boom"
+        ))],
+        "the blur handler's failing branch is the press turn's typed error"
+    );
+    assert!(
+        !report.changed(),
+        "the failed blur flush did not publish a changed frame"
+    );
+}
+
+#[component]
+fn PressCaretFlushFailure() -> MountResult<MountPlan> {
+    let open = signal(false);
+    let when = memo(move || open.get());
+    let draft = signal(String::from("hello"));
+    view! {
+        <view>
+            <button aria:label="before">"Before"</button>
+            <text-input
+                aria:label="editor"
+                value={draft}
+                on:focus={move |_event: FocusEvent| open.set(true)}
+            />
+            <Show when={when}><PressFlushBomb /></Show>
+        </view>
+    }
+}
+
+#[test]
+fn a_press_flush_failure_does_not_write_the_caret_into_the_unpublished_tree() {
+    let mut app = Runtime::new();
+    app.mount(|| view! { <PressCaretFlushFailure /> })
+        .expect("mount");
+    app.focus("before").expect("focus the before button");
+    let editor = node_id(&app, "editor");
+    assert!(app.set_caret("editor", 1), "place a committed caret");
+
+    let report = app
+        .dispatch_intent(Intent::press(editor, Some(3)))
+        .expect("the press flush failure is returned as a turn report");
+    assert_eq!(
+        report.errors(),
+        [TurnError::FactoryFailed(MountError::Component(
+            "press flush boom"
+        ))],
+        "the focus handler's failing branch is the press turn's typed error"
+    );
+    assert!(!report.changed());
+    assert_eq!(
+        app.caret("editor"),
+        Some(1),
+        "the failed flush did not publish the tree; the caret keeps its committed position"
+    );
+}
+
+/// 焦点处理器写入一个活信号，再在被拒绝的 Memo 写入上留下 Context fault：
+/// 收尾在刷新之前停住，补发刷新发布焦点与信号写入。
+#[component]
+fn PressStalledRetry() -> MountResult<MountPlan> {
+    let ticks = signal(0_i32);
+    let sink = signal(0_i32);
+    let shown = memo(move || format!("tick={}", ticks.get()));
+    let lazy = memo(move || {
+        sink.set(1);
+        1_i32
+    });
+    view! {
+        <view>
+            <text>{shown}</text>
+            <button aria:label="before">"Before"</button>
+            <view
+                aria:label="row"
+                on:focus={move |_event: FocusEvent| {
+                    ticks.set(1);
+                    let _ = lazy.get();
+                }}
+            >
+                <view aria:label="child"><text>"Child"</text></view>
+            </view>
+        </view>
+    }
+}
+
+#[test]
+fn a_stalled_press_retry_publishes_and_reports_changed() {
+    let mut app = Runtime::new();
+    app.mount(|| view! { <PressStalledRetry /> })
+        .expect("mount");
+    app.focus("before").expect("focus before");
+    let child = node_id(&app, "child");
+
+    let report = app
+        .dispatch_intent(Intent::press(child, None))
+        .expect("the stalled press is returned as a turn report");
+    assert_eq!(
+        report.errors(),
+        [TurnError::Reactive(ReactiveError::Context {
+            operation: "Signal::set",
+            phase: Phase::Memo,
+        })],
+        "the pre-refresh Memo fault is the press turn's typed error"
+    );
+    assert!(
+        report.changed(),
+        "the Stalled retry published the focus and the live signal write"
+    );
+    assert!(
+        app.texts().iter().any(|text| text == "tick=1"),
+        "the retry published the handler's live write"
+    );
+    let snapshot = app.presentation().expect("snapshot");
+    let row = snapshot.find_label("row").expect("row").id();
+    assert_eq!(
+        snapshot.focus(),
+        Some(row),
+        "the retry published the focus it moved"
+    );
+}
+
+/// 焦点处理器让一个值绑定 memo 变脏；刷新在树阶段之前结算它时记录
+/// Context fault 并结束本轮刷新。没有新 revision，焦点移动不在宿主的
+/// 已提交帧里，按压不能为它请求显露。
+#[component]
+fn PressPreRefreshFault() -> MountResult<MountPlan> {
+    let open = signal(false);
+    let when = memo(move || open.get());
+    let armed = signal(false);
+    let tick = signal(0_i32);
+    let sink = signal(0_i32);
+    let poisoned = memo(move || {
+        let value = tick.get();
+        if armed.get() {
+            sink.set(value);
+        }
+        format!("tick={value}")
+    });
+    view! {
+        <view>
+            <text>{poisoned}</text>
+            <button aria:label="before">"Before"</button>
+            <view
+                aria:label="row"
+                on:focus={move |_event: FocusEvent| {
+                    armed.set(true);
+                    tick.set(1);
+                    open.set(true);
+                }}
+            >
+                <view aria:label="child"><text>"Child"</text></view>
+            </view>
+            <Show when={when}><PressFlushBomb /></Show>
+        </view>
+    }
+}
+
+#[test]
+fn a_press_pre_refresh_failure_requests_no_reveal_for_the_unpublished_frame() {
+    let mut app = Runtime::new();
+    app.mount(|| view! { <PressPreRefreshFault /> })
+        .expect("mount");
+    app.focus("before").expect("focus the before button");
+    let before = node_id(&app, "before");
+    let cached = app.presentation().expect("snapshot");
+    assert_eq!(cached.focus(), Some(before));
+    let child = node_id(&app, "child");
+
+    let report = app
+        .dispatch_intent(Intent::press(child, None))
+        .expect("the pre-refresh failure is returned as a turn report");
+    assert_eq!(
+        report.errors(),
+        [TurnError::Reactive(ReactiveError::Context {
+            operation: "Signal::set",
+            phase: Phase::Memo,
+        })],
+        "the pre-refresh Memo fault is the press turn's typed error"
+    );
+    assert!(!report.changed());
+    assert!(
+        !report.reveal().needs_reveal(),
+        "no reveal is requested for the unpublished focus"
+    );
+    assert_eq!(
+        app.presentation().expect("cached frame").focus(),
+        Some(before),
+        "the pre-refresh failure did not commit the focus move"
+    );
+}
