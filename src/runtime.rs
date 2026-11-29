@@ -6058,6 +6058,23 @@ fn contained_request_error(error: &WindowError) -> bool {
     )
 }
 
+/// 一次排队窗口请求结算的结果。
+///
+/// `Close` 请求的失败由 [`Runtime::request_close_from`] 在自己的入口记录到
+/// 实际关闭失败的窗口。结算侧因此必须按动作区分：关闭动作的失败不再记录，
+/// 非关闭动作的失败才归结算调用方。只按错误变体判断会把确认窗口的挂载
+/// 失败（`Mount`）记两遍，也会让父窗口把嵌套关闭的失败认成自己的。
+struct SettledWindowRequests {
+    applied: usize,
+    /// 队列中的第一个失败；调用方用它返回 typed 错误。
+    first_error: Option<WindowError>,
+    /// 第一个非 `Close` 动作的失败。
+    ///
+    /// `Pending` 关闭分支用它区分父窗口自己的结算失败与已由嵌套关闭入口
+    /// 记录的失败；后者不能解释父窗口失败关闭。
+    first_non_close_error: Option<WindowError>,
+}
+
 impl Drop for StructureStagingGuard {
     fn drop(&mut self) {
         with_state(|state| {
@@ -7906,11 +7923,10 @@ impl Runtime {
                 }
             }
         }
-        match self.settle_show_requests(true) {
-            Ok(requests) => applied += requests,
-            Err(error) => {
-                first_error.get_or_insert(error);
-            }
+        let settled = self.settle_show_requests(true);
+        applied += settled.applied;
+        if let Some(error) = settled.first_error {
+            first_error.get_or_insert(error);
         }
         match first_error {
             Some(error) => Err(error),
@@ -8030,13 +8046,21 @@ impl Runtime {
         }
     }
 
-    /// 结算排队窗口请求；`record_failures` 为假时由调用方的关闭入口统一记录。
-    fn settle_show_requests(&mut self, record_failures: bool) -> Result<usize, WindowError> {
+    /// 结算排队窗口请求；`record_failures` 为假时，非 `Close` 失败由调用方的
+    /// 关闭入口统一记录。
+    ///
+    /// `Close` 动作的失败一律不在这里记录：`request_close_from` 已经把它记到
+    /// 实际关闭失败的窗口（可能是关闭处理器里嵌套的另一扇窗口）。判断依据
+    /// 是动作而不是错误变体——确认窗口的挂载失败是 `Mount`，但仍是那次关闭
+    /// 请求的失败。
+    fn settle_show_requests(&mut self, record_failures: bool) -> SettledWindowRequests {
         let requests = std::mem::take(&mut self.state.borrow_mut().window_requests);
         let mut applied = 0;
         let mut first_error = None;
+        let mut first_non_close_error = None;
         for request in requests {
-            let window = match request.action {
+            let action = request.action;
+            let window = match action {
                 WindowAction::Show(key) => key,
                 WindowAction::Hide | WindowAction::Close => request.from.key(),
             };
@@ -8046,16 +8070,20 @@ impl Runtime {
                 Err(error) => {
                     // 关闭协议的失败由 `request_close_from` 的入口统一记录；
                     // 在这里再记一次会让同一次失败出现两条诊断。
-                    if record_failures && !matches!(error, WindowError::Close(_)) {
-                        self.record_request_failure(Some(window), &error);
+                    if !matches!(action, WindowAction::Close) {
+                        first_non_close_error.get_or_insert_with(|| error.clone());
+                        if record_failures {
+                            self.record_request_failure(Some(window), &error);
+                        }
                     }
                     first_error.get_or_insert(error);
                 }
             }
         }
-        match first_error {
-            Some(error) => Err(error),
-            None => Ok(applied),
+        SettledWindowRequests {
+            applied,
+            first_error,
+            first_non_close_error,
         }
     }
 
@@ -8201,16 +8229,20 @@ impl Runtime {
                     self.deny_close(window)
                 }
                 CloseOutcome::Pending => {
-                    // 失败由外层 `request_close_from` 统一记录，避免重复诊断。
+                    // 结算关闭 turn 内排队的请求。`Close` 动作的失败已经由
+                    // 自己的 `request_close_from` 入口记录；只有非关闭动作的
+                    // 失败还需要父窗口承担，并由外层入口再记录一次。
                     let settled = self.settle_show_requests(false);
                     let shown = with_state(|state| state.window_is_visible(confirmation));
-                    if let Err(error) = settled {
+                    if let Some(error) = settled.first_non_close_error {
                         self.abort_close_epoch(window.key, queued_before);
                         self.close_visible_confirmation(confirmation);
                         return Err(error);
                     }
                     if !shown {
                         // Pending 但没有可见确认窗口：fail closed，按 Deny 结算。
+                        // 嵌套关闭的失败不能解释父窗口为什么失败关闭；父窗口
+                        // 自己的失败是声明的确认窗口没有出现。
                         self.deny_close(window)?;
                         return Err(WindowError::Close(CloseError::ConfirmationNotShown));
                     }
