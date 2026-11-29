@@ -366,7 +366,8 @@ pub struct HostDiagnostic {
 }
 
 impl HostDiagnostic {
-    /// 产生诊断的窗口目录键；应用级回合为 `None`。
+    /// 记录诊断时关联的窗口目录键；诊断不属于任何单一窗口时为 `None`
+    /// （任务交付、宿主接管前的挂载等）。
     pub const fn window(&self) -> Option<&'static str> {
         self.window
     }
@@ -1635,13 +1636,13 @@ impl Host {
     ///
     /// 行工厂拒绝新的行窗口、行带失效等刷新失败记录在这里：宿主保留
     /// 已提交场景并继续运行（运行时已经把请求回滚到旧窗口）。运行时诊断
-    /// （`NonWindowedFor`、`StaleSource`、`CleanupPanicked`）在产生它的窗口
-    /// turn 或生命周期动作结束时追加，并带上产生时的目录键：输入/绘制、
-    /// 显式 `show`/`hide`/`close`、`WM_CLOSE`/`SC_CLOSE`、托盘命令、
-    /// 上下文菜单命令、文件对话框结果，以及窗口请求结算中的 `Show`/`Hide`/
-    /// `Close`。任务交付、宿主接管前的挂载与没有单一窗口的宿主说明为
-    /// `None`。队列最多保留 32 条，最旧的先丢弃；丢弃是静默的，不经过
-    /// 错误通道。
+    /// （`NonWindowedFor`、`StaleSource`、`CleanupPanicked`）在产生它的 turn
+    /// 或生命周期动作结束时追加：运行时只为生命周期动作记录归属（`show`
+    /// 挂载、`hide`、关闭与确认协议）；输入/绘制、`WM_CLOSE`/`SC_CLOSE`、
+    /// 托盘命令、上下文菜单命令与文件对话框结果等窗口 turn 内的刷新诊断
+    /// 没有运行时归属，由宿主在排空时用该 turn 的窗口键补齐。任务交付、
+    /// 宿主接管前的挂载与没有单一窗口的宿主说明为 `None`。队列最多保留
+    /// 32 条，最旧的先丢弃；丢弃是静默的，不经过错误通道。
     pub fn take_diagnostics(&mut self) -> Vec<HostDiagnostic> {
         std::mem::take(&mut self.diagnostics)
     }
@@ -2596,8 +2597,9 @@ impl Host {
         let mut blurred = false;
         if focus_leaves {
             match self.runtime.blur_in(window.ctx) {
-                // blur 处理器是用户代码：HandlerFailed/HandlerPanicked 与
-                // flush 错误留在报告里，转成可恢复诊断，不升级成宿主错误。
+                // blur 的处理器与 flush/刷新错误都在报告里，转成可恢复诊断；
+                // 只有重入、WrongRuntime 与 Stale 这类调用级拒绝仍升级成
+                // 宿主错误。
                 Ok(report) => self.surface_report(Some(window.ctx.key()), &report),
                 Err(error) => {
                     // 窗口在消息派发中被关闭：没有可 blur 的树，条目马上移除。
@@ -2656,7 +2658,7 @@ impl Host {
         };
         // 结构 turn 的 typed fault（绑定读取失败、cleanup panic、被拒绝的
         // staging 写入）属于报告；宿主记录为可恢复诊断，不升级成会话错误。
-        self.surface_report(&report);
+        self.surface_report(Some(window.ctx.key()), &report);
         if !report.changed() && (!blurred || refreshed) {
             // 未变化的批次复用第一遍；重试路径的第一遍已经来自 blur 后的
             // 新快照，不需要再为焦点清除建一遍。
@@ -13749,6 +13751,7 @@ mod tests {
         assert!(
             diagnostics
                 .iter()
+                .filter_map(HostDiagnostic::note)
                 .any(|message| message.contains("field read failed")),
             "the turn's FieldFault is surfaced: {diagnostics:?}"
         );
@@ -13824,6 +13827,7 @@ mod tests {
         assert!(
             diagnostics
                 .iter()
+                .filter_map(HostDiagnostic::note)
                 .any(|message| message.contains("cleanup panicked")),
             "the turn's CleanupPanicked is surfaced: {diagnostics:?}"
         );
@@ -13889,6 +13893,7 @@ mod tests {
         assert!(
             diagnostics
                 .iter()
+                .filter_map(HostDiagnostic::note)
                 .any(|message| message.contains("structure turn rejected a UI write")),
             "the turn's StructureWriteRejected is surfaced: {diagnostics:?}"
         );
@@ -20476,6 +20481,158 @@ mod tests {
             }),
             "the blur handler error is visible to the host: {diagnostics:?}"
         );
+    }
+
+    /// 条件分支持有的 signal；分支卸载后句柄仍在，槽位已经释放。
+    #[component]
+    fn PublicBlurSentinel(slot: Rc<RefCell<Option<Signal<i32>>>>) -> MountResult<MountPlan> {
+        *slot.borrow_mut() = Some(signal(0));
+        view! { <text>"sentinel"</text> }
+    }
+
+    /// 窗口化行的 blur 写入已释放的 sentinel：flush 变成 typed Context fault。
+    #[component]
+    fn PublicBlurFaultList() -> MountResult<MountPlan> {
+        let store = Store::new();
+        let rows = memo(move || store.rows(Filter::All));
+        let open = signal(true);
+        let slot: Rc<RefCell<Option<Signal<i32>>>> = Rc::new(RefCell::new(None));
+        let sentinel_child = Rc::clone(&slot);
+        let sentinel_blur = Rc::clone(&slot);
+        view! {
+            <view>
+                <button aria:label="Seed" on:click={move || -> Result<(), WriteError> {
+                    let mut transaction = Transaction::new();
+                    for index in 0..100 {
+                        transaction = transaction.write(store.insert(format!("r{index}")));
+                    }
+                    transaction.finish()
+                }}>"Seed"</button>
+                <button
+                    aria:label="Drop sentinel"
+                    on:click={move || open.set(false)}
+                >"Drop"</button>
+                <Show when={open}>
+                    {{
+                        let slot = Rc::clone(&sentinel_child);
+                        ChildrenFactory::from(move || {
+                            let slot = Rc::clone(&slot);
+                            view! { <PublicBlurSentinel slot={slot} /> }
+                        })
+                    }}
+                </Show>
+                <For each={rows} store={store} key={|row: &TodoRow| row.id} row-height={px(20.0)}>
+                    {move |row: RowView<TodoRow>| {
+                        let sentinel = Rc::clone(&sentinel_blur);
+                        view! {
+                            <button
+                                aria:label={once(format!("row {}", row.key().raw()))}
+                                on:blur={move |_event: &mut BlurEvent| {
+                                    if let Some(sentinel) = *sentinel.borrow() {
+                                        sentinel.set(1);
+                                    }
+                                }}
+                            >"row"</button>
+                        }
+                    }}
+                </For>
+            </view>
+        }
+    }
+
+    #[test]
+    fn a_row_window_blur_flush_fault_reaches_the_public_sink_and_the_loop_survives() {
+        let mut runtime = Runtime::new();
+        runtime
+            .declare_windows(|catalog| {
+                catalog.window(WindowSpec::new(MAIN).primary().sized(480, 240), |_| {
+                    view! { <PublicBlurFaultList /> }
+                })
+            })
+            .expect("declare the window");
+        runtime.show(MAIN).expect("show the window");
+        let mut host = Host::open(runtime, HostConfig::hidden()).expect("open the host");
+        host.render().expect("the first frame");
+        public_click(&mut host, MAIN, "Seed");
+        host.render().expect("render the seeded rows");
+        public_click(&mut host, MAIN, "Drop sentinel");
+        host.render().expect("render without the sentinel");
+        assert!(
+            host.take_diagnostics().is_empty(),
+            "dropping the sentinel is not a diagnostic"
+        );
+
+        let row_label = host
+            .presentation(MAIN)
+            .expect("snapshot")
+            .elements()
+            .find_map(|element| {
+                element
+                    .label()
+                    .filter(|label| label.starts_with("row "))
+                    .map(str::to_owned)
+            })
+            .expect("a mounted row button");
+        let row_node = host
+            .presentation(MAIN)
+            .expect("snapshot")
+            .find_label(&row_label)
+            .expect("a mounted row button")
+            .id();
+        let mut tabs = 0;
+        while host.presentation(MAIN).expect("snapshot").focus() != Some(row_node) {
+            tabs += 1;
+            assert!(
+                tabs <= 32,
+                "native Tab reaches the mounted row button within the window"
+            );
+            post_window_message(
+                &host,
+                MAIN,
+                WM_KEYDOWN,
+                WPARAM(VK_TAB.0 as usize),
+                LPARAM(0),
+            );
+            assert!(
+                !host.pump().expect("tabbing keeps the message loop alive"),
+                "the window stays open"
+            );
+        }
+        host.render().expect("render the focused row");
+        assert!(
+            host.take_diagnostics().is_empty(),
+            "focusing a row is not a diagnostic"
+        );
+
+        // 滚出聚焦行超过一行 grace：行窗口同步前 blur 写入已释放的 sentinel。
+        // flush 必须在报告里成为带窗口键的诊断，不能让 pump 以
+        // HostError::WindowState 结束消息循环。
+        for _ in 0..6 {
+            post_window_message(
+                &host,
+                MAIN,
+                WM_KEYDOWN,
+                WPARAM(VK_NEXT.0 as usize),
+                LPARAM(0),
+            );
+        }
+        assert!(
+            !host
+                .pump()
+                .expect("the blur flush fault keeps the loop alive"),
+            "the window stays open"
+        );
+        let diagnostics = host.take_diagnostics();
+        assert!(
+            diagnostics.iter().any(|diagnostic| {
+                diagnostic.window() == Some(MAIN)
+                    && diagnostic
+                        .note()
+                        .is_some_and(|message| message.contains("Signal::set"))
+            }),
+            "the typed blur flush error is visible to the host: {diagnostics:?}"
+        );
+        assert!(host.hwnd(MAIN).is_some(), "the native window stays alive");
     }
 
     /// 关闭时 panic 的窗口内容。

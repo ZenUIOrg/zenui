@@ -3223,13 +3223,21 @@ impl State {
 
     /// 记录一条开发诊断，归属当前生命周期动作的窗口。
     ///
-    /// 相同诊断只保留第一次出现，避免同一 For/cleanup 在后续刷新中重复
-    /// 上报；不同窗口的同文本 panic 按诊断值去重，归属沿用第一次。
+    /// `CleanupPanicked` 与 `StaleSource` 按值去重：同一个 cleanup panic 或
+    /// 同一槽位在一次排空前重复出现只上报第一次。`NonWindowedFor` 不去重，
+    /// 因为每个 `For` 节点自己的 `non_windowed_warned` 已经保证只上报一次；
+    /// 值去重会把总行数相同的不同 `For`（可能属于不同窗口）合并成一条，
+    /// 让后者的归属丢失。
     pub(crate) fn push_diagnostic(&mut self, diagnostic: RuntimeDiagnostic) {
-        if self
-            .diagnostics
-            .iter()
-            .any(|entry| entry.diagnostic == diagnostic)
+        let dedupe = matches!(
+            &diagnostic,
+            RuntimeDiagnostic::CleanupPanicked(_) | RuntimeDiagnostic::StaleSource { .. }
+        );
+        if dedupe
+            && self
+                .diagnostics
+                .iter()
+                .any(|entry| entry.diagnostic == diagnostic)
         {
             return;
         }
@@ -5605,6 +5613,32 @@ impl Drop for DirectTurnGuard {
     }
 }
 
+/// 在窗口生命周期动作期间记录开发诊断的窗口归属；Drop 恢复调用前的键。
+///
+/// 不能借助 `with_state`：生命周期入口在安装运行时上下文之前就进入这里，
+/// 而 unwind（例如用户值的析构 panic）时也必须能恢复归属。恢复失败会把
+/// 窗口键永久留在状态里，后续没有窗口归属的诊断都会被错误地挂到这个窗口。
+struct DiagnosticWindowGuard {
+    state: Rc<RefCell<State>>,
+    previous: Option<&'static str>,
+}
+
+impl DiagnosticWindowGuard {
+    fn enter(state: &Rc<RefCell<State>>, window: &'static str) -> Self {
+        let previous = state.borrow_mut().diagnostic_window.replace(window);
+        Self {
+            state: Rc::clone(state),
+            previous,
+        }
+    }
+}
+
+impl Drop for DiagnosticWindowGuard {
+    fn drop(&mut self) {
+        self.state.borrow_mut().diagnostic_window = self.previous;
+    }
+}
+
 impl Drop for StructureStagingGuard {
     fn drop(&mut self) {
         with_state(|state| {
@@ -6523,16 +6557,15 @@ impl Runtime {
     ///
     /// 期间记录的开发诊断（包括 `with_state` 末尾 disposals 里的 cleanup
     /// panic）带上该窗口键，宿主排空时不再按 turn 猜测归属。嵌套调用恢复
-    /// 外层归属；用户处理器 panic 已在各自的边界内收敛，不会穿过这里。
+    /// 外层归属；guard 在 unwind 时同样恢复。处理器 panic 已在各自的边界
+    /// 内收敛，但用户值的析构 panic 仍可能穿过生命周期入口。
     fn with_diagnostic_window<R>(
         &mut self,
         window: &'static str,
         action: impl FnOnce(&mut Self) -> R,
     ) -> R {
-        let previous = self.state.borrow_mut().diagnostic_window.replace(window);
-        let result = action(self);
-        self.state.borrow_mut().diagnostic_window = previous;
-        result
+        let _guard = DiagnosticWindowGuard::enter(&self.state, window);
+        action(self)
     }
 
     /// 显示目录中的窗口：未打开时运行 factory 产生新 activation；已打开时只聚焦，
@@ -12047,6 +12080,10 @@ impl Runtime {
     }
 
     /// 只清除指定窗口的焦点；其他窗口的焦点保持不变。
+    ///
+    /// blur 处理器与 flush/刷新产生的错误都进入返回的 [`TurnReport::errors`]，
+    /// 宿主按可恢复诊断处理；只有调用约定失败（重入、其他 Runtime、已关闭的
+    /// 窗口）返回 [`WindowError`]。
     pub fn blur_in(&mut self, window: WindowCtx) -> Result<TurnReport, WindowError> {
         let _turn = self
             .begin_direct_turn()
@@ -12059,9 +12096,13 @@ impl Runtime {
             if !with_state(|state| state.window_live_in_tree(window)) {
                 return Err(WindowError::Stale);
             }
-            self.move_focus(TreeSlot::Window(window.key), None)
-                .map_err(WindowError::Mount)?;
             let mut report = TurnReport::default();
+            if let Err(error) = self.move_focus(TreeSlot::Window(window.key), None) {
+                // fault/write 已被 move_focus 的 finish_command take 走，收尾
+                // 不会重复报告它；finish_turn_plain 继续完成刷新，并把
+                // fire_blur 暂存的 HandlerFailed/HandlerPanicked 排进同一报告。
+                report.push_error(turn_error_from_mount(error));
+            }
             self.finish_turn_plain(&mut report);
             Ok(report)
         })
@@ -12572,9 +12613,10 @@ impl Runtime {
 
     /// 取走累积的开发诊断，并附上产生时的窗口目录键。
     ///
-    /// 归属由运行时在产生诊断的生命周期动作中记录：`show` 挂载、`hide`、
-    /// 关闭与确认协议释放 owner 产生的诊断归到该窗口；窗口 turn 内的刷新以
-    /// 及任务交付、宿主接管前的挂载没有单一窗口，返回 `None`。与
+    /// 归属由运行时在产生诊断的生命周期动作中记录：`show`/`open_window`
+    /// 挂载、`hide`、关闭与确认协议释放 owner 产生的诊断归到该窗口；窗口
+    /// turn 内的刷新以及任务交付、宿主接管前的挂载没有单一窗口，返回
+    /// `None`。与
     /// [`Runtime::take_diagnostics`] 和 [`Runtime::refresh`] 的报告共享同一
     /// 队列，每条诊断只从其中一个入口交付一次。
     pub fn take_diagnostics_with_windows(
@@ -17969,8 +18011,24 @@ mod turn_budget_tests {
 
     use super::*;
     use crate::prelude::*;
-    use std::cell::Cell;
+    use std::cell::{Cell, RefCell};
     use std::rc::Rc;
+
+    /// 值析构 panic：信号槽释放时会穿过生命周期入口。
+    #[derive(Clone, PartialEq)]
+    struct PanicOnDrop;
+
+    impl Drop for PanicOnDrop {
+        fn drop(&mut self) {
+            panic!("signal value drop boom");
+        }
+    }
+
+    #[component]
+    fn PanicDropWindow(slot: Rc<RefCell<Option<Signal<PanicOnDrop>>>>) -> MountResult<MountPlan> {
+        *slot.borrow_mut() = Some(signal(PanicOnDrop));
+        view! { <text>"panic drop"</text> }
+    }
 
     #[test]
     fn direct_primitives_reject_reentry_during_an_event_turn() {
@@ -18242,6 +18300,38 @@ mod turn_budget_tests {
         assert!(
             app.texts().iter().any(|text| text == "ok"),
             "the queued turn keeps the last committed text"
+        );
+    }
+
+    #[test]
+    fn a_lifecycle_action_unwind_restores_the_diagnostic_window() {
+        let slot: Rc<RefCell<Option<Signal<PanicOnDrop>>>> = Rc::new(RefCell::new(None));
+        let mut app = Runtime::new();
+        app.declare_windows({
+            let slot = Rc::clone(&slot);
+            move |catalog| {
+                let slot = Rc::clone(&slot);
+                catalog.window(WindowSpec::new("main").primary(), move |_| {
+                    let slot = Rc::clone(&slot);
+                    view! { <PanicDropWindow slot={slot} /> }
+                })?;
+                Ok(())
+            }
+        })
+        .expect("declare the window");
+        let window = app.show("main").expect("show the window");
+        assert!(slot.borrow().is_some(), "the window owns the value");
+
+        // 关闭释放 signal 槽位；值析构 panic 穿过 close_window 的无窗口
+        // 生命周期动作。恢复失败会让 "main" 永久留在 diagnostic_window。
+        let failure = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _ = app.close_window(window);
+        }));
+        assert!(failure.is_err(), "the value destructor unwinds the close");
+        assert_eq!(
+            app.state.borrow().diagnostic_window,
+            None,
+            "the failed close does not leave its window key behind"
         );
     }
 }

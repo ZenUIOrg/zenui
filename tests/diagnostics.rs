@@ -83,6 +83,47 @@ fn a_show_mounts_diagnostics_under_the_shown_window() {
 }
 
 #[test]
+fn distinct_for_nodes_keep_distinct_non_windowed_diagnostics() {
+    let mut app = Runtime::new();
+    let rows = app.setup(Store::new).expect("application setup");
+    app.declare_windows(move |catalog| {
+        catalog.window(WindowSpec::new("main").primary(), move |_| {
+            view! { <Seeder rows={rows} /> }
+        })?;
+        catalog.window(WindowSpec::new("first"), move |_| {
+            view! { <FullList rows={rows} /> }
+        })?;
+        catalog.window(WindowSpec::new("second"), move |_| {
+            view! { <FullList rows={rows} /> }
+        })?;
+        Ok(())
+    })
+    .expect("declare the windows");
+    app.show("main").expect("show the main window");
+    app.click_label("Seed").expect("seed a thousand rows");
+    assert!(app.take_diagnostics().is_empty(), "main has no For");
+
+    // 两个不同的 For 节点总行数相同；值去重会在一次排空前合并它们，
+    // 让第二个窗口的归属丢失。
+    app.show("first").expect("show the first list");
+    app.show("second").expect("show the second list");
+    assert_eq!(
+        app.take_diagnostics_with_windows(),
+        [
+            (
+                Some("first"),
+                RuntimeDiagnostic::NonWindowedFor { total_rows: 1_001 }
+            ),
+            (
+                Some("second"),
+                RuntimeDiagnostic::NonWindowedFor { total_rows: 1_001 }
+            ),
+        ],
+        "每一条诊断保留自己的窗口归属"
+    );
+}
+
+#[test]
 fn a_close_attributes_cleanup_panics_to_the_closed_window() {
     let mut app = Runtime::new();
     app.declare_windows(|catalog| {
