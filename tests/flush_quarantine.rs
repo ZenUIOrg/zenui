@@ -1264,12 +1264,12 @@ fn a_membership_change_stays_quarantined_across_a_failed_structure_retry() {
     );
 }
 
-/// 行卸载时用户值 `Drop` panic：树刷新在值阶段之前被 panic 结束，
-/// `value_stage_incomplete` 必须让删除清理与提交日志保留到重试。
+/// 行卸载时用户值 `Drop` panic：释放批次收敛 panic（#399），刷新继续完成
+/// 值阶段，删除清理与字段写入历史在同一个 turn 结算。
 ///
-/// 宿主在 `For` 外保留一个绑定同一行的编辑器；行卸载后删除尝试仍有编辑器
-/// 消费者，断言因此能直接固定 step 0 已记录删除尝试，而不依赖行内绑定
-/// （它随卸载释放历史）。
+/// 宿主在 `For` 外保留一个绑定同一行的编辑器；行卸载后该编辑器在值阶段
+/// 读到 `FieldMissing`，断言因此同时固定“panic 没有结束这一帧”和删除已
+/// 结算，而不依赖行内绑定（它随卸载释放历史）。
 struct DropBomb {
     armed: Rc<Cell<bool>>,
 }
@@ -1297,22 +1297,22 @@ impl ReactiveValue for DropBomb {
 }
 
 #[component]
-fn DropPanicRetryHost(
+fn DropPanicHost(
     store: RowStore<Note>,
     target: RowId,
     armed: Rc<Cell<bool>>,
 ) -> MountResult<MountPlan> {
     let rows = store.rows(AllNotes)?;
     let write = store.clone();
-    // 外部编辑器保留被删除行的编辑器消费者：行卸载后删除尝试仍有读者，
-    // 值阶段之前失败的帧因此能直接观察到 step 0 已记录尝试。
+    // 外部编辑器保留被删除行的编辑器消费者：行卸载后该编辑器在值阶段读到
+    // `FieldMissing`，断言因此同时固定 panic 没有结束这一帧。
     let target_text = store.field::<String>(target, NOTE_TEXT);
     let factory_armed = Rc::clone(&armed);
     view! {
         <view>
-            <button aria:label="break" on:click={move || {
+            <button aria:label="unmount" on:click={move || {
                 write.remove(target).expect("remove the row");
-            }}>"Break"</button>
+            }}>"Unmount"</button>
             <text-input
                 aria:label="retry editor"
                 value={target_text}
@@ -1320,8 +1320,8 @@ fn DropPanicRetryHost(
             />
             <For each={rows} key={|note: &Note| note.key}>
                 {move |row: RowView<Note>| {
-                    // 行 owner 的 Signal 值随卸载释放；armed 时 Drop panic
-                    // 穿过行卸载，由树刷新边界捕获。
+                    // 行 owner 的 Signal 值随卸载释放；armed 时释放批次捕获
+                    // 这条 Drop panic 并记为 CleanupPanicked，刷新继续值阶段。
                     let _bomb = signal(DropBomb {
                         armed: Rc::clone(&factory_armed),
                     });
@@ -1334,7 +1334,7 @@ fn DropPanicRetryHost(
 }
 
 #[test]
-fn a_value_stage_panic_keeps_the_deletion_for_the_retry() {
+fn a_contained_row_value_drop_still_settles_the_deletion() {
     let store = filtered_note_store();
     let target = store
         .insert(Note {
@@ -1348,50 +1348,40 @@ fn a_value_stage_panic_keeps_the_deletion_for_the_retry() {
     app.mount({
         let store = store.clone();
         let armed = Rc::clone(&armed);
-        move || view! { <DropPanicRetryHost store={store} target={target} armed={armed} /> }
+        move || view! { <DropPanicHost store={store} target={target} armed={armed} /> }
     })
     .expect("mount the drop panic host");
     assert!(text_present(&app, "A"));
 
     armed.set(true);
     let report = app
-        .click_label("break")
+        .click_label("unmount")
         .expect("the drop panic is contained in the turn report");
+    assert!(
+        report.errors().iter().any(|error| matches!(
+            error,
+            TurnError::CleanupPanicked(panic) if panic.message() == "drop bomb"
+        )),
+        "the destructor panic is a contained cleanup diagnostic: {:?}",
+        report.errors()
+    );
     assert!(
         report
             .errors()
             .iter()
-            .any(|error| matches!(error, TurnError::FactoryPanicked(_))),
-        "the refresh panic ends the frame before the value stage: {:?}",
-        report.errors()
-    );
-    let storage = app.storage_report();
-    assert_eq!(
-        storage.pending_row_purges, 1,
-        "the value stage did not run; the deletion must wait for the retry"
-    );
-    assert_eq!(
-        storage.field_write_entries, 1,
-        "step 0 recorded the deleted row's field attempt before the panic"
-    );
-
-    armed.set(false);
-    let report = app.refresh().expect("the retried structure commits");
-    assert!(
-        !report
-            .errors()
-            .iter()
-            .any(|error| matches!(error, MountError::Panic(_))),
-        "the healed retry is clean: {:?}",
+            .any(|error| matches!(error, TurnError::FieldFault(ReadFault::FieldMissing(_)))),
+        "the external editor observes the deleted row in the value stage: {:?}",
         report.errors()
     );
     let storage = app.storage_report();
     assert_eq!(
         storage.pending_row_purges, 0,
-        "the completed value stage settles the deferred purge"
+        "the value stage ran; the deletion settles in the same turn"
     );
     assert_eq!(
         storage.field_write_entries, 0,
-        "the retried value stage releases the deleted row's attempts"
+        "the completed value stage releases the deleted row's attempts"
     );
+    assert!(!text_present(&app, "A"), "the deleted row is unmounted");
+    armed.set(false);
 }
