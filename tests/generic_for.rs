@@ -1016,9 +1016,12 @@ fn LazyCreationBands(
     set: RowSet,
     armed: Rc<Cell<bool>>,
     second_fails: Rc<RefCell<Vec<u32>>>,
+    primary: Rc<Cell<u8>>,
 ) -> MountResult<MountPlan> {
     let other = set.clone();
     let second_fails = Rc::clone(&second_fails);
+    let sink = signal(0_i32);
+    let todo = Store::new();
     view! {
         <view class="gap-0">
             <button aria:label="noop" on:click={move || {}}>"Noop"</button>
@@ -1027,8 +1030,21 @@ fn LazyCreationBands(
                     let key = row.key();
                     let probe = memo({
                         let armed = Rc::clone(&armed);
+                        let primary = Rc::clone(&primary);
                         move || {
                             if armed.get() && key < 10 {
+                                // `primary` 选择修复值刷新的主错误：
+                                // 0 只有创建拒绝；1 = Context fault；
+                                // 2 = Todo 事务写入错误。
+                                match primary.get() {
+                                    1 => sink.set(1_i32),
+                                    2 => {
+                                        let _ = Transaction::new()
+                                            .write(todo.insert("ghost"))
+                                            .finish();
+                                    }
+                                    _ => {}
+                                }
                                 // 值阶段读取时才计算：flush 期间没有当前
                                 // owner，隐式创建是 `NoOwner { phase: Memo }`。
                                 let _rejected = signal(1_u32);
@@ -1065,6 +1081,7 @@ fn prime_two_band_failure(
     lazy_creation: bool,
     armed: Rc<Cell<bool>>,
     second_fails: Rc<RefCell<Vec<u32>>>,
+    primary: Rc<Cell<u8>>,
 ) -> (Runtime, WindowCtx, [u64; 2]) {
     let store = note_store();
     let ids: Vec<RowId> = (0..40)
@@ -1083,6 +1100,7 @@ fn prime_two_band_failure(
                 let set = set.clone();
                 let armed = Rc::clone(&armed);
                 let second_fails = Rc::clone(&second_fails);
+                let primary = Rc::clone(&primary);
                 if lazy_creation {
                     view! {
                         <LazyCreationBands
@@ -1090,6 +1108,7 @@ fn prime_two_band_failure(
                             set={set}
                             armed={armed}
                             second_fails={second_fails}
+                            primary={primary}
                         />
                     }
                 } else {
@@ -1131,8 +1150,12 @@ fn prime_two_band_failure(
 fn a_failed_row_window_batch_keeps_its_secondary_creation_rejection() {
     let armed = Rc::new(Cell::new(false));
     let second_fails = Rc::new(RefCell::new(Vec::new()));
-    let (mut app, window, bands) =
-        prime_two_band_failure(false, Rc::clone(&armed), Rc::clone(&second_fails));
+    let (mut app, window, bands) = prime_two_band_failure(
+        false,
+        Rc::clone(&armed),
+        Rc::clone(&second_fails),
+        Rc::new(Cell::new(0)),
+    );
 
     armed.set(true);
     second_fails.borrow_mut().push(20);
@@ -1179,8 +1202,12 @@ fn a_failed_row_window_batch_keeps_its_secondary_creation_rejection() {
 fn a_failed_repair_reports_the_remounted_creation_rejection_on_the_next_turn() {
     let armed = Rc::new(Cell::new(false));
     let second_fails = Rc::new(RefCell::new(Vec::new()));
-    let (mut app, window, bands) =
-        prime_two_band_failure(true, Rc::clone(&armed), Rc::clone(&second_fails));
+    let (mut app, window, bands) = prime_two_band_failure(
+        true,
+        Rc::clone(&armed),
+        Rc::clone(&second_fails),
+        Rc::new(Cell::new(0)),
+    );
 
     armed.set(true);
     second_fails.borrow_mut().push(20);
@@ -1219,6 +1246,92 @@ fn a_failed_repair_reports_the_remounted_creation_rejection_on_the_next_turn() {
             phase: Phase::Memo
         })],
         "the repair's creation rejection is detached, not dropped by the failed batch"
+    );
+    let report = app.click_label("noop").expect("the runtime stays usable");
+    assert!(
+        report.errors().is_empty(),
+        "the detached record is not repeated: {:?}",
+        report.errors()
+    );
+}
+
+/// 与 [`a_failed_repair_reports_the_remounted_creation_rejection_on_the_next_turn`]
+/// 相同的失败批次；`primary` 选择修复值刷新里 memo 记录的更高优先级错误。
+fn failed_repair_with_memo_primary(primary: u8) -> Runtime {
+    let armed = Rc::new(Cell::new(false));
+    let second_fails = Rc::new(RefCell::new(Vec::new()));
+    let (mut app, window, bands) = prime_two_band_failure(
+        true,
+        Rc::clone(&armed),
+        Rc::clone(&second_fails),
+        Rc::new(Cell::new(primary)),
+    );
+
+    armed.set(true);
+    second_fails.borrow_mut().push(20);
+    let failure = app
+        .set_row_windows(
+            window,
+            &[
+                (bands[0], RowWindow::new(20, 10)),
+                (bands[1], RowWindow::new(20, 10)),
+            ],
+        )
+        .expect_err("the second band cannot mount its window");
+    assert!(
+        matches!(
+            &failure,
+            WindowError::Mount(MountError::FactoryFailed(error))
+                if **error == MountError::Component("second boom")
+        ),
+        "the second band's factory stays the batch's immediate error: {failure:?}"
+    );
+    assert!(
+        app.texts().iter().any(|text| text == "a 0"),
+        "the repair remounted the old window: {:?}",
+        app.texts()
+    );
+    app
+}
+
+/// 修复值刷新的主错误是 Context（重挂行的 memo 在 Memo 阶段写入 Signal
+/// 被拒绝）时，主错误仍作为 `refresh_values_once` 的立即返回值被恢复步骤
+/// 忽略；并发记录的创建拒绝不能一起丢掉，以 detached 记录留给下一 turn。
+#[test]
+fn a_context_primary_repair_keeps_the_creation_rejection_for_the_next_turn() {
+    let mut app = failed_repair_with_memo_primary(1);
+    let report = app
+        .click_label("noop")
+        .expect("the next turn reports the detached creation");
+    assert_eq!(
+        report.errors(),
+        [TurnError::Creation(CreationError::NoOwner {
+            phase: Phase::Memo
+        })],
+        "only the creation is extra; the Context primary stays the repair's return"
+    );
+    let report = app.click_label("noop").expect("the runtime stays usable");
+    assert!(
+        report.errors().is_empty(),
+        "the detached record is not repeated: {:?}",
+        report.errors()
+    );
+}
+
+/// 修复值刷新的主错误是 Write（重挂行的 memo 提交 Todo 事务被拒绝）时，
+/// 创建拒绝同样作为 detached 额外记录保留，且不重复报告。
+#[test]
+fn a_write_primary_repair_keeps_the_creation_rejection_for_the_next_turn() {
+    let mut app = failed_repair_with_memo_primary(2);
+    let report = app
+        .click_label("noop")
+        .expect("the next turn reports the detached creation");
+    assert_eq!(
+        report.errors(),
+        [TurnError::Creation(CreationError::NoOwner {
+            phase: Phase::Memo
+        })],
+        "only the creation is extra; the Write primary stays the repair's return"
     );
     let report = app.click_label("noop").expect("the runtime stays usable");
     assert!(
