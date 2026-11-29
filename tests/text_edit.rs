@@ -1266,3 +1266,51 @@ fn undo_and_redo_follow_the_committed_revision_when_the_flush_fails() {
     );
     assert_eq!(value(&app, "editor"), "aX");
 }
+
+/// 受控输入的 handler 把编辑写回旧值：收尾提交一次 revision，但完整帧
+/// （值、caret、selection）与 turn 前相同。
+#[component]
+fn WriteBackInput() -> MountResult<MountPlan> {
+    let value = signal(String::from("ab"));
+    view! {
+        <text-input
+            aria:label="write-back"
+            value={value}
+            on:input={move |_next: String| value.set(String::from("ab"))}
+        />
+    }
+}
+
+#[test]
+fn a_write_back_edit_with_an_identical_committed_frame_reports_no_change() {
+    let mut app = Runtime::new();
+    app.mount(|| view! { <WriteBackInput /> }).expect("mount");
+    let input = node(&app, "write-back");
+    app.focus("write-back").expect("focus the input");
+    app.set_caret_node(input, 2).expect("caret at the end");
+    let committed = edit(&app, "write-back");
+    assert_eq!(committed, (2, Some((2, 2)), None));
+
+    let report = app
+        .type_text_node(input, "X")
+        .expect("the write-back edit is accepted");
+    assert!(
+        report.is_ok(),
+        "the handler accepts the turn: {:?}",
+        report.errors()
+    );
+    assert!(
+        !report.changed(),
+        "the binding writes the old value back and the committed frame is identical"
+    );
+    assert!(
+        !report.reveal().needs_reveal(),
+        "an identical committed frame requests no reveal"
+    );
+    assert_eq!(value(&app, "write-back"), "ab");
+    let (caret, selection, preedit) = edit(&app, "write-back");
+    assert_eq!((caret, preedit), (2, None));
+    // 折叠选择的 `Some((c, c))` 与 `None` 是同一呈现位置。
+    assert!(selection.is_none() || selection == Some((2, 2)));
+    assert_eq!(app.caret("write-back"), Some(2));
+}

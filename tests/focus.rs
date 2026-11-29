@@ -1618,3 +1618,103 @@ fn a_failed_focus_refresh_reports_its_memo_fault_in_the_same_turn() {
         "the failed Show branch is retried by the next refresh"
     );
 }
+
+/// 一次性的 Memo 阶段写故障：焦点处理器只写一个 live memo 的源信号，
+/// 故障在收尾的错误阶段出现，刷新在提交任何树之前停住。`Rc<Cell<bool>>`
+/// 保证只有第一次结算故障。
+#[component]
+fn FocusOnceFault(armed: Rc<Cell<bool>>) -> MountResult<MountPlan> {
+    let trigger = signal(0_i32);
+    let sink = signal(0_i32);
+    let shown = memo(move || {
+        let value = trigger.get();
+        // 挂载时 value 为 0，不触发故障；焦点处理器写 1 后才在结算里故障。
+        if value == 1 && armed.get() {
+            armed.set(false);
+            sink.set(value);
+        }
+        format!("tick={value}")
+    });
+    view! {
+        <view>
+            <text aria:label="tick">{shown}</text>
+            <button aria:label="first">"First"</button>
+            <button
+                aria:label="second"
+                on:focus={move |_event: FocusEvent| trigger.set(1)}
+            >"Second"</button>
+        </view>
+    }
+}
+
+#[test]
+fn a_failed_focus_move_restores_the_baseline_for_the_next_focus_turn() {
+    let armed = Rc::new(Cell::new(true));
+    let mut app = Runtime::new();
+    app.mount({
+        let armed = armed.clone();
+        move || view! { <FocusOnceFault armed={armed} /> }
+    })
+    .expect("mount");
+    app.focus("first").expect("focus the first button");
+    assert_eq!(
+        app.focused().and_then(|focus| focus.label),
+        Some(String::from("first"))
+    );
+
+    let report = app
+        .focus("second")
+        .expect("the pre-refresh fault is contained");
+    assert_eq!(
+        report.errors(),
+        [TurnError::Reactive(ReactiveError::Context {
+            operation: "Signal::set",
+            phase: Phase::Memo,
+        })],
+        "the live memo's Memo-phase write is the turn's typed error"
+    );
+    assert!(
+        !report.changed(),
+        "a focus move that never commits publishes no change"
+    );
+    assert!(
+        !report.reveal().needs_reveal(),
+        "the unpublished focus move requests no reveal"
+    );
+    assert_eq!(
+        app.focused().and_then(|focus| focus.label),
+        Some(String::from("first")),
+        "the unpublished focus move is rolled back locally"
+    );
+    let snapshot = app.presentation().expect("snapshot");
+    assert_eq!(
+        snapshot
+            .focus()
+            .and_then(|focus| snapshot.node(focus))
+            .and_then(|element| element.label()),
+        Some("first"),
+        "the cached committed frame still carries the old focus"
+    );
+
+    // 第二次移动必须从已提交的基线出发：本地焦点若停在未发布的 second，
+    // move_focus 会 early-return，随后提交的那一帧既没有 changed 也没有
+    // reveal。
+    let report = app.focus("second").expect("the retried focus move commits");
+    assert!(
+        report.changed(),
+        "the retried focus move reports the committed change"
+    );
+    assert!(
+        report.reveal().focus_changed(),
+        "the retried focus move reveals the committed focus"
+    );
+    let snapshot = app.presentation().expect("snapshot");
+    assert_eq!(
+        snapshot
+            .focus()
+            .and_then(|focus| snapshot.node(focus))
+            .and_then(|element| element.label()),
+        Some("second"),
+        "the committed frame carries the moved focus"
+    );
+}

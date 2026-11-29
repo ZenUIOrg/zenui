@@ -864,9 +864,13 @@ fn a_committing_composition_whose_flush_never_commits_reports_no_change() {
         !report.reveal().needs_reveal(),
         "the unpublished preedit removal requests no reveal"
     );
-    // 未发布的组合终态只存在于本地：本地已取走 preedit，缓存快照仍带
-    // preedit 与组合 caret。
-    assert_eq!(app.preedit("editor"), None);
+    // 未发布的组合终态从未发布：本地 preedit 恢复到 turn 前，缓存快照
+    // 也仍带 preedit 与组合 caret。下一次提交才能看到正确的基线。
+    assert_eq!(
+        app.preedit("editor"),
+        Some(String::from("ni")),
+        "the failed commit restores the unpublished preedit"
+    );
     let snapshot = app.presentation().expect("snapshot");
     let edit = snapshot
         .find_label("editor")
@@ -965,4 +969,146 @@ fn a_cancelling_escape_whose_flush_never_commits_reports_no_change() {
             .text_value(),
         Some("ab")
     );
+}
+
+/// 一次性的组合提交故障：`on:input` 先留下 Memo 阶段写故障再 panic，
+/// 收尾在值阶段之前停住；`Rc<Cell<bool>>` 让重试的那次提交干净通过。
+#[component]
+fn RetryableCommitPanic(armed: Rc<Cell<bool>>) -> MountResult<MountPlan> {
+    let value = signal(String::from("ab"));
+    let sink = signal(0_i32);
+    let lazy = memo(move || {
+        sink.set(1);
+        1_i32
+    });
+    view! {
+        <text-input
+            aria:label="retry"
+            value={value}
+            on:input={move |next: String| -> () {
+                if armed.get() {
+                    let _ = lazy.get();
+                    panic!("retry boom");
+                }
+                value.set(next);
+            }}
+        />
+    }
+}
+
+#[test]
+fn a_failed_composition_commit_restores_the_preedit_for_the_retry() {
+    let armed = Rc::new(Cell::new(true));
+    let mut app = Runtime::new();
+    app.mount({
+        let armed = armed.clone();
+        move || view! { <RetryableCommitPanic armed={armed} /> }
+    })
+    .expect("mount");
+    app.focus("retry").expect("focus the editor");
+    app.compose_start("retry").expect("start composition");
+    app.compose_update("retry", "ni")
+        .expect("update the preedit");
+    assert_eq!(app.preedit("retry"), Some(String::from("ni")));
+
+    let report = app.compose_commit("retry", "你").expect("contained panic");
+    assert!(
+        report.errors().iter().any(|error| matches!(
+            error,
+            TurnError::HandlerPanicked(panic) if panic.message() == "retry boom"
+        )),
+        "the handler panic is reported: {:?}",
+        report.errors()
+    );
+    assert!(
+        report.errors().iter().any(|error| matches!(
+            error,
+            TurnError::Reactive(ReactiveError::Context {
+                operation: "Signal::set",
+                phase: Phase::Memo,
+            })
+        )),
+        "the pre-refresh Memo fault is reported: {:?}",
+        report.errors()
+    );
+    assert!(
+        !report.changed(),
+        "a commit that stops before the value stage publishes no frame"
+    );
+    assert!(
+        !report.reveal().needs_reveal(),
+        "the unpublished commit requests no reveal"
+    );
+    assert_eq!(
+        app.preedit("retry"),
+        Some(String::from("ni")),
+        "the failed commit restores the unpublished preedit"
+    );
+    let snapshot = app.presentation().expect("snapshot");
+    let edit = snapshot
+        .find_label("retry")
+        .expect("editor")
+        .edit()
+        .expect("edit state")
+        .clone();
+    assert_eq!(edit.preedit(), Some("ni"));
+    assert_eq!(edit.caret(), 2);
+
+    // 恢复后的组合参与之后的提交：无关键收尾发布同一份帧，不能把
+    // preedit 移除悄悄写进呈现。
+    let input = snapshot.find_label("retry").expect("editor").id();
+    let report = app
+        .keydown_node(input, Key::Function(5))
+        .expect("an unrelated key commits the dirty tree");
+    assert!(
+        !report.reveal().composition_changed(),
+        "the committed frame still carries the restored preedit"
+    );
+    assert_eq!(app.preedit("retry"), Some(String::from("ni")));
+
+    armed.set(false);
+    let report = app
+        .compose_commit("retry", "你")
+        .expect("the retried commit applies");
+    assert!(
+        report.changed(),
+        "the retried commit writes the candidate text"
+    );
+    assert!(
+        report.reveal().composition_changed(),
+        "the retried commit reports the preedit removal against the restored baseline"
+    );
+    assert_eq!(app.preedit("retry"), None);
+    assert_eq!(
+        app.presentation()
+            .expect("snapshot")
+            .find_label("retry")
+            .expect("editor")
+            .text_value(),
+        Some("你ab"),
+        "the candidate is inserted at the composition's base caret"
+    );
+}
+
+#[test]
+fn a_repeated_identical_preedit_update_reports_no_change() {
+    let (mut app, _events) = editor();
+    app.focus("editor").expect("focus the editor");
+    app.compose_start("editor").expect("start composition");
+    let first = app.compose_update("editor", "ni").expect("first preedit");
+    assert!(first.changed(), "the first preedit update commits a change");
+
+    let repeat = app
+        .compose_update("editor", "ni")
+        .expect("an identical preedit update");
+    assert!(
+        !repeat.changed(),
+        "an identical preedit update commits no new frame"
+    );
+    assert!(
+        !repeat.reveal().needs_reveal(),
+        "an identical preedit update requests no reveal"
+    );
+    assert_eq!(app.preedit("editor"), Some(String::from("ni")));
+    assert_eq!(app.caret("editor"), Some(2));
 }

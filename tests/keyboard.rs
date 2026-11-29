@@ -280,6 +280,11 @@ fn an_arrow_default_whose_flush_never_commits_reports_no_change() {
             committed_caret,
             "the cached committed frame keeps the pre-turn caret"
         );
+        assert_eq!(
+            app.caret("arrow-fault"),
+            Some(committed_caret),
+            "the uncommitted local caret move is not left as the next baseline"
+        );
         assert_eq!(committed_caret, 0);
     }
 }
@@ -1496,5 +1501,103 @@ fn a_routed_no_op_backspace_and_delete_report_no_change() {
     assert!(
         report.reveal().caret_changed(),
         "the real edit reports the moved caret"
+    );
+}
+
+/// 一次性的 Memo 阶段写故障：第一次 keydown 读到故障 memo，随后被清除；
+/// Arrow 默认只移动本地 caret，收尾在值阶段之前停住。
+#[component]
+fn ArrowFaultOnce(armed: Rc<Cell<bool>>) -> MountResult<MountPlan> {
+    let sink = signal(0_i32);
+    let lazy = memo(move || {
+        sink.set(1);
+        1_i32
+    });
+    view! {
+        <text-input
+            aria:label="arrow-once"
+            value={once(String::from("ab"))}
+            on:keydown={move |_event: &mut KeyEvent| {
+                if armed.get() {
+                    let _ = lazy.get();
+                }
+            }}
+        />
+    }
+}
+
+#[test]
+fn a_failed_arrow_move_does_not_turn_the_caret_round_trip_into_a_change() {
+    let armed = Rc::new(Cell::new(true));
+    let mut app = Runtime::new();
+    app.mount({
+        let armed = armed.clone();
+        move || view! { <ArrowFaultOnce armed={armed} /> }
+    })
+    .expect("mount");
+    let input = app
+        .presentation()
+        .expect("snapshot")
+        .find_label("arrow-once")
+        .expect("input")
+        .id();
+    app.focus("arrow-once").expect("focus the input");
+    app.set_caret_node(input, 2).expect("caret at the end");
+    assert_eq!(app.caret("arrow-once"), Some(2));
+
+    let report = app
+        .dispatch_intent(Intent::keydown(input, Key::ArrowLeft, Modifiers::default()))
+        .expect("the pre-refresh fault is contained");
+    assert_eq!(
+        report.errors(),
+        [TurnError::Reactive(ReactiveError::Context {
+            operation: "Signal::set",
+            phase: Phase::Memo,
+        })],
+        "the handler's Memo fault is the keydown turn's typed error"
+    );
+    assert!(
+        !report.changed(),
+        "the unpublished caret move publishes no change"
+    );
+    assert!(
+        !report.reveal().needs_reveal(),
+        "the unpublished caret move requests no reveal"
+    );
+    assert_eq!(
+        app.caret("arrow-once"),
+        Some(2),
+        "the local caret returns to the committed position"
+    );
+
+    // 回到已提交位置的第二次移动：若基线停在未发布的 caret 1，这一 turn
+    // 会提交一个与已提交帧相同的帧并谎报 changed + caret 显露。
+    armed.set(false);
+    let report = app
+        .dispatch_intent(Intent::keydown(
+            input,
+            Key::ArrowRight,
+            Modifiers::default(),
+        ))
+        .expect("the retried keydown turn");
+    assert!(
+        !report.changed(),
+        "moving back to the committed caret is not a presentation change"
+    );
+    assert!(
+        !report.reveal().needs_reveal(),
+        "an identical committed frame requests no reveal"
+    );
+    assert_eq!(app.caret("arrow-once"), Some(2));
+    assert_eq!(
+        app.presentation()
+            .expect("snapshot")
+            .find_label("arrow-once")
+            .expect("input")
+            .edit()
+            .expect("edit state")
+            .caret(),
+        2,
+        "the committed frame keeps the pre-turn caret"
     );
 }

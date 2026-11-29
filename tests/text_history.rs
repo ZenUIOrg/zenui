@@ -1240,6 +1240,7 @@ fn rejecting_or_panicking_undo_keeps_the_history_and_the_committed_value() {
     })
     .expect("mount");
     let editor = node(&app, "guarded");
+    app.focus("guarded").expect("focus the editor");
     app.set_caret_node(editor, 2).expect("caret at the end");
     app.insert_text_node(editor, "c").expect("type c");
     app.insert_text_node(editor, "d").expect("type d");
@@ -1423,4 +1424,129 @@ fn an_undo_handler_status_write_before_its_error_reports_the_visible_write() {
         "abcd",
         "the refused undo keeps the committed input text"
     );
+}
+
+/// 一次性的 Memo 阶段写故障：撤销/重做的 handler 先写绑定，再读取一个在
+/// 计算里写信号的 memo。收尾在值阶段之前停住，什么都不提交。
+#[component]
+fn HistoryFault(mode: Rc<Cell<u8>>) -> MountResult<MountPlan> {
+    let draft = signal(String::from("ab"));
+    let sink = signal(0_i32);
+    let lazy = memo(move || {
+        sink.set(1);
+        1_i32
+    });
+    view! {
+        <text-input
+            aria:label="history-fault"
+            value={draft}
+            on:input={move |value: String| {
+                draft.set(value);
+                if mode.get() == 1 {
+                    let _ = lazy.get();
+                }
+            }}
+        />
+    }
+}
+
+fn history_fault_app(mode: &Rc<Cell<u8>>) -> (Runtime, NodeId) {
+    let mut app = Runtime::new();
+    let cell = mode.clone();
+    app.mount(move || view! { <HistoryFault mode={cell} /> })
+        .expect("mount");
+    let editor = node(&app, "history-fault");
+    app.focus("history-fault").expect("focus the editor");
+    app.set_caret_node(editor, 2).expect("caret at the end");
+    app.insert_text_node(editor, "X").expect("type X");
+    app.insert_text_node(editor, "YY")
+        .expect("insert YY as its own step");
+    assert_eq!(value(&app, "history-fault"), "abXYY");
+    (app, editor)
+}
+
+#[test]
+fn a_failed_undo_keeps_the_entry_for_the_next_undo() {
+    let mode = Rc::new(Cell::new(0_u8));
+    let (mut app, editor) = history_fault_app(&mode);
+    let committed = edit_state(&app, "history-fault");
+    assert_eq!(committed, (5, 5, None, None));
+
+    mode.set(1);
+    let report = app.undo_node(editor).expect("the fault is contained");
+    assert_eq!(
+        report.errors(),
+        [TurnError::Reactive(ReactiveError::Context {
+            operation: "Signal::set",
+            phase: Phase::Memo,
+        })],
+        "the handler's Memo fault is the turn's typed error"
+    );
+    assert!(
+        !report.changed(),
+        "an undo whose finalize never commits publishes no change"
+    );
+    assert!(
+        !report.reveal().needs_reveal(),
+        "the unpublished undo requests no reveal"
+    );
+    assert_eq!(
+        value(&app, "history-fault"),
+        "abXYY",
+        "the failed undo leaves the committed text in place"
+    );
+    assert_eq!(
+        edit_state(&app, "history-fault"),
+        committed,
+        "the local frame returns to the turn start"
+    );
+
+    // 失败的一步仍留在撤销栈顶：下一次撤销必须落在仍已提交的 "abX"，
+    // 不能跳过它直接回到 "ab"。
+    mode.set(0);
+    app.undo_node(editor)
+        .expect("the preserved undo entry applies");
+    assert_eq!(value(&app, "history-fault"), "abX");
+    app.undo_node(editor)
+        .expect("the older entry still applies");
+    assert_eq!(value(&app, "history-fault"), "ab");
+}
+
+#[test]
+fn a_failed_redo_keeps_the_entry_for_the_next_redo() {
+    let mode = Rc::new(Cell::new(0_u8));
+    let (mut app, editor) = history_fault_app(&mode);
+    app.undo_node(editor).expect("undo YY");
+    app.undo_node(editor).expect("undo X");
+    assert_eq!(value(&app, "history-fault"), "ab");
+
+    mode.set(1);
+    let report = app.redo_node(editor).expect("the fault is contained");
+    assert_eq!(
+        report.errors(),
+        [TurnError::Reactive(ReactiveError::Context {
+            operation: "Signal::set",
+            phase: Phase::Memo,
+        })],
+        "the handler's Memo fault is the turn's typed error"
+    );
+    assert!(
+        !report.changed(),
+        "a redo whose finalize never commits publishes no change"
+    );
+    assert!(
+        !report.reveal().needs_reveal(),
+        "the unpublished redo requests no reveal"
+    );
+    assert_eq!(value(&app, "history-fault"), "ab");
+
+    // 失败的一步仍留在重做栈顶：下一次重做必须恢复 "abX"，而不是跳过
+    // 它直接恢复更新的一步。
+    mode.set(0);
+    app.redo_node(editor)
+        .expect("the preserved redo entry applies");
+    assert_eq!(value(&app, "history-fault"), "abX");
+    app.redo_node(editor)
+        .expect("the newer entry still applies");
+    assert_eq!(value(&app, "history-fault"), "abXYY");
 }
