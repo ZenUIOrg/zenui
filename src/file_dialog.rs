@@ -363,25 +363,35 @@ impl Runtime {
     /// 请求的锚点已失效时任务被取消，应用所有权请求以 `AnchorClosed` 完成，
     /// 因此不会留下永远 Running 的任务。
     pub fn take_file_dialog_requests(&mut self) -> Vec<FileDialogRequest> {
-        let mut state = self.state.borrow_mut();
-        let runtime = state.id;
-        let pending = std::mem::take(&mut state.pending_file_dialogs);
-        let mut requests = Vec::with_capacity(pending.len());
-        for request in pending {
-            let anchor = request.anchor;
-            let live = state.window_is_live(anchor.key, anchor.activation, anchor.owner)
-                && state.window_is_visible(anchor.key)
-                && state.window_accepts_input(anchor.key);
-            if live {
-                requests.push(FileDialogRequest {
-                    runtime,
-                    task: request.task,
-                    anchor,
-                    options: request.options,
-                });
-            } else {
-                state.settle_orphaned_file_dialog(request);
+        let mut deferred = false;
+        let requests = {
+            let mut state = self.state.borrow_mut();
+            let runtime = state.id;
+            let pending = std::mem::take(&mut state.pending_file_dialogs);
+            let mut requests = Vec::with_capacity(pending.len());
+            for request in pending {
+                let anchor = request.anchor;
+                let live = state.window_is_live(anchor.key, anchor.activation, anchor.owner)
+                    && state.window_is_visible(anchor.key)
+                    && state.window_accepts_input(anchor.key);
+                if live {
+                    requests.push(FileDialogRequest {
+                        runtime,
+                        task: request.task,
+                        anchor,
+                        options: request.options,
+                    });
+                } else {
+                    deferred |= state.settle_orphaned_file_dialog(request);
+                }
             }
+            requests
+        };
+        if deferred {
+            // 本入口直接借用 State，不经过 `with_state`：被取消任务的
+            // continuation/完成值必须在同一次借用之外析构，不能留到之后的
+            // turn 或 runtime 结束。
+            crate::runtime::drain_disposals(&self.state);
         }
         requests
     }

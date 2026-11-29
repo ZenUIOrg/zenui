@@ -335,24 +335,42 @@ pub(crate) struct TaskRecord {
 }
 
 impl TaskRecord {
-    fn accept(&mut self, message: WorkerMessage) {
+    /// 接收 worker 消息；返回本次接收退役的用户值。
+    ///
+    /// 完成值与 continuation 都可能捕获用户 `Drop`。调用方在 `State` 借用
+    /// 内接收结果，不能就地把它们析构：panic 会穿过借用并中止整批交付。
+    fn accept(&mut self, message: WorkerMessage) -> Vec<Box<dyn Any>> {
         match message {
             WorkerMessage::Value(value) => match self.status {
                 TaskStatus::Running => {
                     self.completion = Some(value);
                     self.status = TaskStatus::Completed;
+                    Vec::new()
                 }
                 TaskStatus::Cancelled => {
                     self.completion = Some(value);
+                    Vec::new()
                 }
-                _ => {}
+                // 重复或过期的结果同样是用户数据；交回调用方在借用外析构。
+                _ => vec![value],
             },
-            WorkerMessage::Panicked => {
-                self.status = TaskStatus::Panicked;
-                self.completion = None;
-                self.continuation = None;
-            }
+            WorkerMessage::Panicked => self.reject(),
         }
+    }
+
+    /// 结果不可交付：标记 panic 并退役 completion/continuation。
+    ///
+    /// 返回值同样必须由调用方在 `State` 借用之外析构。
+    fn reject(&mut self) -> Vec<Box<dyn Any>> {
+        self.status = TaskStatus::Panicked;
+        let mut deferred: Vec<Box<dyn Any>> = Vec::new();
+        if let Some(completion) = self.completion.take() {
+            deferred.push(completion);
+        }
+        if let Some(continuation) = self.continuation.take() {
+            deferred.push(Box::new(continuation) as Box<dyn Any>);
+        }
+        deferred
     }
 }
 
@@ -460,27 +478,42 @@ impl State {
 
     /// 锚点已经不可用时结算一个排队请求：窗口所有权取消，应用所有权把
     /// `AnchorClosed` 作为正常结果交付，避免 continuation 永远等待。
-    pub(crate) fn settle_orphaned_file_dialog(&mut self, pending: PendingFileDialog) {
-        let Some(record) = self.tasks.get_mut(&pending.task) else {
-            return;
+    ///
+    /// 返回是否把用户值登记到了延迟析构队列。`with_state` 调用方会在借用
+    /// 释放后自行 drain；直接借用 State 的调用方必须安排同一次借用之外的
+    /// 析构。
+    pub(crate) fn settle_orphaned_file_dialog(&mut self, pending: PendingFileDialog) -> bool {
+        let deferred = {
+            let Some(record) = self.tasks.get_mut(&pending.task) else {
+                return false;
+            };
+            match record.owner {
+                TaskOwner::App => {
+                    if record.status == TaskStatus::Running && record.completion.is_none() {
+                        record.completion = Some(Box::new(FileDialogOutcome::Failed(
+                            FileDialogError::AnchorClosed,
+                        )));
+                        record.status = TaskStatus::Completed;
+                    }
+                    None
+                }
+                TaskOwner::Window(_) => {
+                    if record.status == TaskStatus::Running {
+                        record.status = TaskStatus::Cancelled;
+                        record.token.store(true, Ordering::SeqCst);
+                        Some((record.completion.take(), record.continuation.take()))
+                    } else {
+                        None
+                    }
+                }
+            }
         };
-        match record.owner {
-            TaskOwner::App => {
-                if record.status == TaskStatus::Running && record.completion.is_none() {
-                    record.completion = Some(Box::new(FileDialogOutcome::Failed(
-                        FileDialogError::AnchorClosed,
-                    )));
-                    record.status = TaskStatus::Completed;
-                }
-            }
-            TaskOwner::Window(_) => {
-                if record.status == TaskStatus::Running {
-                    record.status = TaskStatus::Cancelled;
-                    record.token.store(true, Ordering::SeqCst);
-                    record.continuation = None;
-                    record.completion = None;
-                }
-            }
+        if let Some((completion, continuation)) = deferred {
+            self.defer_value_drop(completion);
+            self.defer_value_drop(continuation);
+            true
+        } else {
+            false
         }
     }
 
@@ -518,6 +551,7 @@ impl State {
     /// 失败的窗口计划会取消在它 setup 子树中启动的所有任务，包括 app 所有权任务。
     pub(crate) fn cancel_tasks_started_under(&mut self, ancestor: u32) {
         let ids: Vec<u32> = self.tasks.keys().copied().collect();
+        let mut continuations: Vec<Option<Continuation>> = Vec::new();
         for id in ids {
             let cancel = self.tasks.get(&id).is_some_and(|record| {
                 matches!(record.status, TaskStatus::Running | TaskStatus::Completed)
@@ -529,8 +563,11 @@ impl State {
                 let record = self.tasks.get_mut(&id).expect("task is registered");
                 record.status = TaskStatus::Cancelled;
                 record.token.store(true, Ordering::SeqCst);
-                record.continuation = None;
+                continuations.push(record.continuation.take());
             }
+        }
+        for continuation in continuations {
+            self.defer_value_drop(continuation);
         }
         let pending = std::mem::take(&mut self.pending_file_dialogs);
         let tasks = &self.tasks;
@@ -545,6 +582,7 @@ impl State {
     }
 
     pub(crate) fn cancel_window_tasks(&mut self, key: &'static str, activation: u32) {
+        let mut continuations: Vec<Option<Continuation>> = Vec::new();
         for record in self.tasks.values_mut() {
             if !matches!(record.status, TaskStatus::Running | TaskStatus::Completed) {
                 continue;
@@ -555,14 +593,20 @@ impl State {
             {
                 record.status = TaskStatus::Cancelled;
                 record.token.store(true, Ordering::SeqCst);
-                record.continuation = None;
+                continuations.push(record.continuation.take());
             }
+        }
+        // continuation 捕获用户值；析构必须发生在 State 借用之外，单条
+        // panic 不能穿过 close_window/quit。
+        for continuation in continuations {
+            self.defer_value_drop(continuation);
         }
         let pending = std::mem::take(&mut self.pending_file_dialogs);
         let mut kept = Vec::with_capacity(pending.len());
         for request in pending {
             if request.anchor.key == key && request.anchor.activation == activation {
-                self.settle_orphaned_file_dialog(request);
+                // 外层的 `with_state` 在借用释放后 drain 延迟析构队列。
+                let _ = self.settle_orphaned_file_dialog(request);
             } else {
                 kept.push(request);
             }
@@ -643,10 +687,14 @@ impl State {
                 continue;
             }
             if status == TaskStatus::Cancelled || !self.task_target_live(owner) {
-                let record = self.tasks.get_mut(&id)?;
-                record.completion = None;
-                record.continuation = None;
-                record.status = TaskStatus::Stale;
+                let (completion, continuation) = {
+                    let record = self.tasks.get_mut(&id)?;
+                    record.status = TaskStatus::Stale;
+                    (record.completion.take(), record.continuation.take())
+                };
+                // 丢弃的完成值与 continuation 仍是用户数据；在借用之外析构。
+                self.defer_value_drop(completion);
+                self.defer_value_drop(continuation);
                 return Some(DeliveryStep::Discard);
             }
             if registered {
@@ -672,25 +720,32 @@ impl State {
     }
 
     pub(crate) fn mark_delivered(&mut self, id: u32) {
-        if let Some(record) = self.tasks.get_mut(&id) {
+        let deferred = self.tasks.get_mut(&id).map(|record| {
             record.status = TaskStatus::Delivered;
-            record.completion = None;
-            record.continuation = None;
             record.receiver = None;
+            (record.completion.take(), record.continuation.take())
+        });
+        if let Some((completion, continuation)) = deferred {
+            self.defer_value_drop(completion);
+            self.defer_value_drop(continuation);
         }
     }
 
     pub(crate) fn mark_panicked(&mut self, id: u32) {
-        if let Some(record) = self.tasks.get_mut(&id) {
+        let deferred = self.tasks.get_mut(&id).map(|record| {
             record.status = TaskStatus::Panicked;
-            record.completion = None;
-            record.continuation = None;
             record.receiver = None;
+            (record.completion.take(), record.continuation.take())
+        });
+        if let Some((completion, continuation)) = deferred {
+            self.defer_value_drop(completion);
+            self.defer_value_drop(continuation);
         }
     }
 
     /// 非阻塞地接收已经返回的 worker 结果，供真实事件循环轮询。
     pub(crate) fn accept_ready_tasks(&mut self) {
+        let mut deferred: Vec<Box<dyn Any>> = Vec::new();
         for record in self.tasks.values_mut() {
             if record.completion.is_some() || record.receiver.is_none() {
                 continue;
@@ -699,14 +754,18 @@ impl State {
             match outcome {
                 Ok(message) => {
                     record.receiver = None;
-                    record.accept(message);
+                    deferred.extend(record.accept(message));
                 }
                 Err(TryRecvError::Empty) => {}
                 Err(TryRecvError::Disconnected) => {
                     record.receiver = None;
-                    record.status = TaskStatus::Panicked;
+                    deferred.extend(record.reject());
                 }
             }
+        }
+        // `with_state` 在借用释放后析构这些值；单条 panic 收敛为诊断。
+        for value in deferred {
+            self.defer_value_drop(Some(value));
         }
     }
 }
@@ -807,17 +866,28 @@ impl Runtime {
                 }
             };
             let message = next.1.recv();
-            let worker = {
+            let (worker, deferred) = {
                 let mut state = self.state.borrow_mut();
                 let Some(record) = state.tasks.get_mut(&next.0) else {
                     continue;
                 };
-                match message {
+                let deferred = match message {
                     Ok(message) => record.accept(message),
-                    Err(_) => record.status = TaskStatus::Panicked,
-                }
-                record.worker.take()
+                    Err(_) => record.reject(),
+                };
+                (record.worker.take(), deferred)
             };
+            if !deferred.is_empty() {
+                {
+                    let mut state = self.state.borrow_mut();
+                    for value in deferred {
+                        state.defer_value_drop(Some(value));
+                    }
+                }
+                // 本入口直接借用 State，不经过 `with_state`；退役值必须在这里
+                // 立即于借用之外析构，不能留到下一次交付或 runtime 结束。
+                crate::runtime::drain_disposals(&self.state);
+            }
             if let Some(worker) = worker {
                 let _ = worker.join();
             }
