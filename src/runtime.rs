@@ -1786,10 +1786,10 @@ pub enum RuntimeDiagnostic {
     /// `text-input` 的 `value` 绑定来自 `Memo`（显式 `memo(...)` 或无参数
     /// 闭包降级的隐式 memo），同时声明了 `on:input`。
     ///
-    /// Memo 没有写入尝试代数：处理器把旧值相等地写回依赖 Signal 时编辑器
-    /// 仍能结算这次编辑，而 memo 的相等重算不推进值变化代数，编辑器无法
-    /// 确认这次编辑已被处理。把 `value` 换成 `Signal<String>` 才能观察相等
-    /// 写入；推荐写法见 [`RuntimeDiagnostic::suggestion`]。
+    /// `value` 直接绑定 `Signal<String>` 时，写入尝试代数让编辑器能结算一次
+    /// 相等写回；memo 没有写入尝试代数，相等重算不推进值变化代数，编辑器
+    /// 因此无法确认这次编辑已被处理。把 `value` 换成 `Signal<String>` 才能
+    /// 观察相等写入；推荐写法见 [`RuntimeDiagnostic::suggestion`]。
     ///
     /// 每个绑定节点在挂载时只报告一次；同一窗口里的不同编辑器各自一条。
     MemoValueBinding { node: NodeId },
@@ -3503,12 +3503,12 @@ impl State {
 
     /// 记录一条开发诊断，归属当前生命周期动作的窗口。
     ///
-    /// `CleanupPanicked`、`StaleSource` 与 `MemoValueBinding` 按值与记录时的
-    /// 窗口键去重：同一窗口键下，同一条诊断在一次排空前只上报第一次；不同
-    /// 窗口键下即使消息或槽位相同也各保留一条。`MemoValueBinding` 携带节点
-    /// 身份，因此同一窗口里的不同编辑器各自保留一条，而同一个节点不会在
-    /// 每次刷新重复上报。没有窗口键的诊断共享 `None` 桶，同一桶内同值只
-    /// 保留一条。
+    /// `CleanupPanicked` 与 `StaleSource` 按值与记录时的窗口键去重：同一
+    /// 窗口键下，同一条诊断在一次排空前只上报第一次；不同窗口键下即使消息
+    /// 或槽位相同也各保留一条。`MemoValueBinding` 只在挂载时记录，每次挂载
+    /// 都分配新的节点身份，因此它的按值去重只是防御性措施，正常路径上不会
+    /// 合并任何一次挂载；刷新从不重新记录这条诊断。没有窗口键的诊断共享
+    /// `None` 桶，同一桶内同值只保留一条。
     ///
     /// `NonWindowedFor` 不去重，因为每个 `For` 节点自己的
     /// `non_windowed_warned` 已经保证只上报一次；值去重会把总行数相同的
@@ -9705,6 +9705,8 @@ impl Runtime {
                         },
                     );
                     state.place_element(slot, MountedElement { id, children });
+                    // 只在挂载时记录一次；每次挂载都新建节点，刷新不会重新
+                    // 发射，按值去重只是防御性措施。
                     if event_kinds.contains(&EventKind::Input)
                         && matches!(value_source, Some(ReadSlot::Memo(_)))
                     {

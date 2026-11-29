@@ -372,6 +372,10 @@ fn a_composition_can_always_be_cancelled_even_if_the_input_becomes_disabled() {
     let mut app = Runtime::new();
     app.mount(|| view! { <DisabledDuringComposition /> })
         .expect("mount");
+    assert!(
+        app.take_diagnostics().is_empty(),
+        "a Memo on disabled is not a Memo value binding"
+    );
     let victim = node(&app, "victim");
 
     app.set_caret_node(victim, 1).expect("caret");

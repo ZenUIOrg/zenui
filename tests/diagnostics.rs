@@ -10,6 +10,7 @@ use std::cell::RefCell;
 use std::rc::Rc;
 
 use zenui::RuntimeDiagnostic;
+use zenui::model::{FieldDef, FieldId, FilterId, FilterSpec, SchemaBuilder};
 use zenui::prelude::*;
 
 /// 共享 Store 的 Seed 按钮。
@@ -561,7 +562,7 @@ fn MemoValueWithoutInput() -> MountResult<MountPlan> {
     }
 }
 
-/// 两条不同的 Memo 值绑定，用于验证诊断按节点去重。
+/// 两条不同的 Memo 值绑定，用于验证每个挂载的编辑器各记录一次、刷新不重发。
 #[component]
 fn TwoMemoEditors() -> MountResult<MountPlan> {
     let draft = signal(String::from("a"));
@@ -653,7 +654,7 @@ fn a_memo_value_binding_without_input_emits_no_diagnostic() {
 }
 
 #[test]
-fn memo_value_diagnostics_are_per_node_and_not_reemitted_per_refresh() {
+fn memo_value_diagnostics_are_emitted_once_at_mount_and_not_per_refresh() {
     let mut app = Runtime::new();
     app.mount(|| view! { <TwoMemoEditors /> }).expect("mount");
     let snapshot = app.presentation().expect("snapshot");
@@ -671,7 +672,7 @@ fn memo_value_diagnostics_are_per_node_and_not_reemitted_per_refresh() {
             RuntimeDiagnostic::MemoValueBinding { node: first },
             RuntimeDiagnostic::MemoValueBinding { node: second },
         ],
-        "each binding node reports once, in mount order"
+        "each mounted editor emits once at mount, in mount order"
     );
 
     for _ in 0..3 {
@@ -782,4 +783,153 @@ fn an_equal_write_settles_a_signal_backed_editor_without_a_diagnostic() {
         "a Signal equal write still settles the edit to the committed value"
     );
     assert_eq!(app.texts(), ["a"], "the Signal value never changed");
+}
+
+/// 通用行 `Field<String>` 直接绑定 `value`：Field 有写入尝试代数，不是 memo。
+#[component]
+fn FieldValueEditor(field: Field<String>) -> MountResult<MountPlan> {
+    view! {
+        <text-input
+            aria:label="field-value"
+            value={field}
+            on:input={move |_value: String| {}}
+        />
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+struct DiagnosticNote {
+    key: u32,
+    text: String,
+}
+
+impl Row for DiagnosticNote {
+    type Key = u32;
+
+    fn key(&self) -> u32 {
+        self.key
+    }
+}
+
+const DIAGNOSTIC_TEXT: FieldId = FieldId::new(0);
+const DIAGNOSTIC_ALL: FilterId = FilterId::new(0);
+
+struct AllDiagnosticNotes;
+
+impl FilterSpec<DiagnosticNote> for AllDiagnosticNotes {
+    fn id(&self) -> FilterId {
+        DIAGNOSTIC_ALL
+    }
+
+    fn watched_fields(&self) -> &'static [FieldId] {
+        &[]
+    }
+
+    fn matches(&self, _row: &DiagnosticNote) -> bool {
+        true
+    }
+}
+
+#[test]
+fn a_field_value_binding_emits_no_memo_diagnostic() {
+    let schema = SchemaBuilder::new()
+        .field(FieldDef::comparing(
+            DIAGNOSTIC_TEXT,
+            |row: &DiagnosticNote| &row.text,
+        ))
+        .filter(AllDiagnosticNotes)
+        .build()
+        .expect("note schema");
+    let store = RowStore::new(schema);
+    let row = store
+        .insert(DiagnosticNote {
+            key: 1,
+            text: String::from("a"),
+        })
+        .expect("insert the note")
+        .0;
+
+    let mut app = Runtime::new();
+    app.mount(move || {
+        let field = store.field::<String>(row, DIAGNOSTIC_TEXT);
+        view! { <FieldValueEditor field={field} /> }
+    })
+    .expect("mount");
+    assert!(
+        app.take_diagnostics().is_empty(),
+        "a Field value binding has a write epoch and needs no warning"
+    );
+}
+
+/// `Show` 分支里的 Memo 值绑定，用于验证每次挂载各记录一次。
+#[component]
+fn ShowRemountedMemoEditor() -> MountResult<MountPlan> {
+    let visible = signal(true);
+    let draft = signal(String::from("a"));
+    view! {
+        <view>
+            <button aria:label="toggle" on:click={move || visible.set(!visible.get())}>
+                "Toggle"
+            </button>
+            <Show when={visible}>
+                <text-input
+                    aria:label="remounted-memo"
+                    value={move || draft.get()}
+                    on:input={move |value: String| draft.set(value)}
+                />
+            </Show>
+        </view>
+    }
+}
+
+#[test]
+fn a_show_remount_reports_one_memo_value_diagnostic_per_mount() {
+    let mut app = Runtime::new();
+    app.mount(|| view! { <ShowRemountedMemoEditor /> })
+        .expect("mount");
+    let first = app
+        .presentation()
+        .expect("snapshot")
+        .find_label("remounted-memo")
+        .expect("the input")
+        .id();
+    assert_eq!(
+        app.take_diagnostics(),
+        [RuntimeDiagnostic::MemoValueBinding { node: first }],
+        "the first mount emits one diagnostic"
+    );
+    assert!(
+        app.refresh()
+            .expect("refresh the mounted tree")
+            .diagnostics()
+            .is_empty(),
+        "a refresh does not re-emit the mount-time diagnostic"
+    );
+
+    app.click_label("toggle").expect("hide the branch");
+    assert!(
+        app.presentation()
+            .expect("snapshot")
+            .find_label("remounted-memo")
+            .is_none(),
+        "the branch is unmounted"
+    );
+    assert!(
+        app.take_diagnostics().is_empty(),
+        "unmounting the branch emits no diagnostic"
+    );
+
+    app.click_label("toggle").expect("show the branch again");
+    let second = app
+        .presentation()
+        .expect("snapshot")
+        .find_label("remounted-memo")
+        .expect("the remounted input")
+        .id();
+    assert_ne!(second, first, "the remount gets a fresh NodeId");
+    assert_eq!(
+        app.take_diagnostics(),
+        [RuntimeDiagnostic::MemoValueBinding { node: second }],
+        "the remount emits its own diagnostic once"
+    );
 }
