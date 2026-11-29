@@ -6529,6 +6529,12 @@ impl Runtime {
             state.dispose_owner(owner);
             state.drop_tree_binding_table(TreeSlot::Window(key));
         });
+        // 被放弃的挂载是最后一棵树时，之后没有绑定会再运行刷新 step 0 与
+        // 值阶段：与其它无窗口入口一样立即结算延迟清理并丢弃已消费的提交
+        // 日志。仍存活的树还要在下一步值阶段消费这份日志，不能提前丢弃。
+        if with_state(|state| state.trees.is_empty()) {
+            self.settle_windowless_cleanup();
+        }
     }
 
     /// 声明静态窗口目录；声明本身不运行 factory，也不挂载界面。
@@ -18756,6 +18762,102 @@ mod field_attempt_tests {
         );
     }
 
+    /// 一个只在按下后于 Memo 阶段非法写 Signal 的探针；flush 在值阶段之前
+    /// 以 Context fault 结束，提交日志与持久隔离集合因此保留下来。
+    #[component]
+    fn MemoFaultProbe() -> MountResult<MountPlan> {
+        let trip = signal(false);
+        let sink = signal(0u32);
+        let probe = memo(move || {
+            if trip.get() {
+                sink.set(0);
+            }
+            String::from("probe")
+        });
+        view! {
+            <view>
+                <text aria:label="memo fault probe">{probe}</text>
+                <button aria:label="memo fault trip" on:click={move || trip.set(true)}>"Trip"</button>
+            </view>
+        }
+    }
+
+    /// Todo 删除只有 `removed`、没有 filter 成员迁移时，step 0 仍要把删除行
+    /// 记入持久隔离集合。公开 API 的 Todo 删除必然带成员迁移（存活行至少
+    /// 属于 `All`），构造不出空 membership；这里直接向提交日志记录一条只有
+    /// `removed` 的 Todo 提交，单独固定删除行记录路径。
+    #[test]
+    fn a_todo_removal_without_membership_is_recorded_in_the_persistent_quarantine() {
+        let store = attempt_store();
+        let row = insert_note(&store, "alpha");
+        let mut app = Runtime::new();
+        app.mount(|| view! { <MemoFaultProbe /> })
+            .expect("mount the memo fault probe");
+        let todo = app.state.borrow().todo_store.id();
+        app.state.borrow().pending.borrow_mut().record(
+            todo,
+            &ChangeSet {
+                removed: vec![row],
+                ..ChangeSet::default()
+            },
+            &[],
+        );
+        assert_eq!(app.pending_change_count(), 1);
+
+        let report = app
+            .click_label("memo fault trip")
+            .expect("the memo fault is contained in the turn report");
+        assert!(
+            report.errors().iter().any(|error| matches!(
+                error,
+                TurnError::Reactive(ReactiveError::Context {
+                    operation: "Signal::set",
+                    ..
+                })
+            )),
+            "the flush ends before the value stage: {:?}",
+            report.errors()
+        );
+        let state = app.state.borrow();
+        assert!(
+            state.pending_quarantine_rows.contains(&row),
+            "the Todo removed row is quarantined without a membership change"
+        );
+        assert!(
+            state.pending_quarantine_stores.is_empty(),
+            "no store-level membership quarantine is involved"
+        );
+        assert!(
+            state.quarantined_rows().contains(&row),
+            "the removed row stays quarantined after the failed flush"
+        );
+    }
+
+    /// 失败的窗口挂载是“最后一棵树”上的失败：abort 之后没有绑定会再运行
+    /// 刷新 step 0/值阶段，等值提交必须在入口立即结算，否则会留到 runtime
+    /// 结束。仍存活的其它树需要这份日志，测试见下一个用例。
+    #[test]
+    fn a_failed_open_as_the_last_tree_settles_the_commit_log() {
+        let mut app = Runtime::new();
+        let (store, row) = observed_windowless_store(&mut app);
+        let error = app
+            .open_window("bad", move |_| {
+                store
+                    .update(row, |note| note.text = note.text.clone())
+                    .expect("equal write during the failed open");
+                Err(MountError::Component("open boom"))
+            })
+            .expect_err("the window factory fails");
+        assert!(matches!(
+            error,
+            WindowError::Mount(MountError::Component("open boom"))
+        ));
+        assert!(
+            app.state.borrow().pending.borrow().is_empty(),
+            "a failed open as the last tree settles the commit log"
+        );
+    }
+
     /// 关闭最后一个窗口本身不是 flush；它也必须丢弃已消费的提交日志，
     /// 否则行历史与等值提交会留到下一次挂载或 runtime 结束。
     #[test]
@@ -18783,6 +18885,66 @@ mod field_attempt_tests {
             app.pending_change_count(),
             0,
             "closing the last window discards the commit log"
+        );
+    }
+
+    #[component]
+    fn WindowFieldNote(store: RowStore<AttemptNote>, row: RowId) -> MountResult<MountPlan> {
+        let text = store.field::<String>(row, TEXT);
+        view! { <text aria:label="window field">{text}</text> }
+    }
+
+    /// 关闭两个窗口中的一个不是“没有已提交界面”：存活树的下一次 flush 仍要
+    /// 消费提交日志。`close_window_now` 只在释放最后一棵树时结算延迟清理；
+    /// 无条件调用会把日志与待清理行提前丢弃，存活树的绑定再也看不到更新。
+    #[test]
+    fn closing_one_of_two_windows_keeps_the_commit_log_for_the_remaining_tree() {
+        let store = attempt_store();
+        let row = insert_note(&store, "alpha");
+        let mut app = Runtime::new();
+        app.declare_windows({
+            let store = store.clone();
+            move |catalog| {
+                let main_store = store.clone();
+                catalog.window(WindowSpec::new("main").primary(), move |_| {
+                    let store = main_store.clone();
+                    view! { <WindowFieldNote store={store} row={row} /> }
+                })?;
+                catalog.window(WindowSpec::new("details"), move |_| {
+                    let store = store.clone();
+                    view! { <WindowFieldNote store={store} row={row} /> }
+                })?;
+                Ok(())
+            }
+        })
+        .expect("declare the two windows");
+        app.show("main").expect("show the main window");
+        let details = app.show("details").expect("show the details window");
+        assert_eq!(app.windows().len(), 2);
+
+        store
+            .update(row, |note| note.text = String::from("changed"))
+            .expect("the remote update");
+        assert_eq!(
+            app.pending_change_count(),
+            1,
+            "the mounted field's observer records the update"
+        );
+
+        app.close_window(details)
+            .expect("close the non-last window");
+        assert_eq!(
+            app.pending_change_count(),
+            1,
+            "closing one of two windows must not settle the windowless cleanup"
+        );
+
+        app.refresh()
+            .expect("the remaining tree consumes the retained log");
+        assert!(
+            app.texts().iter().any(|text| text == "changed"),
+            "the remaining window's binding sees the update: {:?}",
+            app.texts()
         );
     }
 

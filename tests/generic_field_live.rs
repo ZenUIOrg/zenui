@@ -12,9 +12,10 @@
 //! 内产生的真实写入仍到达已挂载编辑器并把它结算到已提交值，之后的编辑
 //! 不会以过期本地文本覆盖模型；turn 之外的直接等值写入经 `refresh()`
 //! 落实后也不结算上一 turn 遗留的本地文本；删除行后已结算的挂载绑定报
-//! `FieldMissing` 并保留最后已提交值，有本地未提交编辑的编辑器按 ADR-0019
-//! 投递滞后保留本地文本直到卸载，删除帧的值阶段之后丢弃行写入历史（值阶段
-//! 未完成时保留到重试，结构错误不阻止已完成的清理）；卸载
+//! `FieldMissing` 并保留最后已提交值，待结算编辑（其 turn 已运行到值阶段）
+//! 按 ADR-0019 投递滞后保留本地文本直到卸载；编辑所在 turn 在值阶段之前
+//! 失败时，之后的删除把残留文本按外部替换处理；删除帧的值阶段之后丢弃行
+//! 写入历史（值阶段未完成时保留到重试，结构错误不阻止已完成的清理）；卸载
 //! 最后一个编辑器时回收字段写入尝试（Store 继续存活），仍服务普通绑定的
 //! 失效代数保留到最后一个消费者离开；同键重建只得到新 `RowId`，旧句柄与
 //! 未注册字段的身份规则不变；普通文本绑定与文本输入 `value` 槽观察同一
@@ -710,6 +711,98 @@ fn a_failed_flush_before_the_value_stage_keeps_the_deletion_for_the_retry() {
     assert_eq!(
         storage.write_epoch_entries, 1,
         "only the trip Signal write epoch survives the field purge"
+    );
+}
+
+/// 编辑所在 turn 在值阶段之前失败（`on:input` 让 memo 在 Memo 阶段非法写
+/// Signal）：这次派发被放弃，屏幕上的残留本地文本不再处于待结算状态。
+/// 之后 turn 的删除把它按外部替换处理，显示最后已提交值并报告
+/// `MissingRow`——不会按投递滞后保留到卸载。
+#[component]
+fn PreValueStageFaultThenDelete(store: RowStore<Note>, row: RowId) -> MountResult<MountPlan> {
+    let text = store.field::<String>(row, TEXT);
+    let trip = signal(false);
+    let sink = signal(0u32);
+    let probe = memo(move || {
+        if trip.get() {
+            // Memo 阶段写 Signal 非法：本轮 flush 在值阶段之前失败。
+            sink.set(0);
+        }
+        String::from("probe")
+    });
+    let write = store.clone();
+    view! {
+        <view>
+            <text aria:label="pre-value probe">{probe}</text>
+            <button aria:label="delete after pre-value fault" on:click={move || {
+                // 先停止故障，让删除 turn 的 flush 完成值阶段。
+                trip.set(false);
+                write.remove(row).expect("delete the edited row");
+            }}>"Delete"</button>
+            <text-input
+                aria:label="pre-value editor"
+                value={text}
+                on:input={move |_value: String| trip.set(true)}
+            />
+        </view>
+    }
+}
+
+#[test]
+fn a_later_turn_deletion_after_a_pre_value_stage_failure_does_not_keep_the_local_text() {
+    let store = note_store();
+    let row = insert(&store, note(1, "alpha"));
+    let mut app = Runtime::new();
+    app.mount({
+        let store = store.clone();
+        move || view! { <PreValueStageFaultThenDelete store={store} row={row} /> }
+    })
+    .expect("mount the pre-value fault host");
+    let node = editor_node(&app, "pre-value editor");
+    app.focus_node(node).expect("focus the editor");
+    app.set_caret_node(node, 5).expect("caret at the end");
+
+    let report = app
+        .type_text_node(node, "X")
+        .expect("type into the mounted editor");
+    assert!(
+        report.errors().iter().any(|error| matches!(
+            error,
+            TurnError::Reactive(ReactiveError::Context {
+                operation: "Signal::set",
+                ..
+            })
+        )),
+        "the memo fault ends the edit's flush before the value stage: {:?}",
+        report.errors()
+    );
+    assert_eq!(
+        editor_text(&app, "pre-value editor").as_deref(),
+        Some("alphaX"),
+        "the failed turn leaves the residual local text on screen"
+    );
+    assert_eq!(
+        store.get(row).expect("the row").text,
+        "alpha",
+        "the local edit was never committed"
+    );
+
+    let report = app
+        .click_label("delete after pre-value fault")
+        .expect("the deletion turn completes");
+    assert!(
+        report.errors().iter().any(|error| matches!(
+            error,
+            TurnError::FieldFault(ReadFault::FieldMissing(FieldError::MissingRow(missing)))
+                if *missing == row
+        )),
+        "the deleted row is reported as MissingRow: {:?}",
+        report.errors()
+    );
+    assert_eq!(
+        editor_text(&app, "pre-value editor").as_deref(),
+        Some("alpha"),
+        "an edit whose turn failed before the value stage is not delivery lag: the later deletion applies the last committed value"
     );
 }
 

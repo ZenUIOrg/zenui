@@ -1038,6 +1038,11 @@ fn a_commit_from_inside_the_structural_pass_waits_for_the_next_flush() {
 /// Todo 删除与失败 factory 同一 turn：值阶段完成后提交日志被丢弃，修复帧的
 /// step 0 没有提交可读。删除行必须已经进入持久隔离集合，否则行 memo 会在
 /// 重试帧卸载前重算一次。
+///
+/// 同一 turn 还插入了 `boom`，Todo Store 的 `membership` 非空；本用例因此
+/// 只证明“删除行或成员迁移”任一持久隔离路径有效，不单独固定删除行记录。
+/// 空 membership 的 Todo 删除无法经公开 API 构造，删除行路径由
+/// `src/runtime.rs` 的 `field_attempt_tests` 直接注入提交日志的单元用例固定。
 #[component]
 fn TodoRetryQuarantineHost(armed: Rc<Cell<bool>>) -> MountResult<MountPlan> {
     let store = Store::new();
@@ -1261,6 +1266,10 @@ fn a_membership_change_stays_quarantined_across_a_failed_structure_retry() {
 
 /// 行卸载时用户值 `Drop` panic：树刷新在值阶段之前被 panic 结束，
 /// `value_stage_incomplete` 必须让删除清理与提交日志保留到重试。
+///
+/// 宿主在 `For` 外保留一个绑定同一行的编辑器；行卸载后删除尝试仍有编辑器
+/// 消费者，断言因此能直接固定 step 0 已记录删除尝试，而不依赖行内绑定
+/// （它随卸载释放历史）。
 struct DropBomb {
     armed: Rc<Cell<bool>>,
 }
@@ -1295,12 +1304,20 @@ fn DropPanicRetryHost(
 ) -> MountResult<MountPlan> {
     let rows = store.rows(AllNotes)?;
     let write = store.clone();
+    // 外部编辑器保留被删除行的编辑器消费者：行卸载后删除尝试仍有读者，
+    // 值阶段之前失败的帧因此能直接观察到 step 0 已记录尝试。
+    let target_text = store.field::<String>(target, NOTE_TEXT);
     let factory_armed = Rc::clone(&armed);
     view! {
         <view>
             <button aria:label="break" on:click={move || {
                 write.remove(target).expect("remove the row");
             }}>"Break"</button>
+            <text-input
+                aria:label="retry editor"
+                value={target_text}
+                on:input={move |_value: String| {}}
+            />
             <For each={rows} key={|note: &Note| note.key}>
                 {move |row: RowView<Note>| {
                     // 行 owner 的 Signal 值随卸载释放；armed 时 Drop panic
@@ -1352,6 +1369,10 @@ fn a_value_stage_panic_keeps_the_deletion_for_the_retry() {
     assert_eq!(
         storage.pending_row_purges, 1,
         "the value stage did not run; the deletion must wait for the retry"
+    );
+    assert_eq!(
+        storage.field_write_entries, 1,
+        "step 0 recorded the deleted row's field attempt before the panic"
     );
 
     armed.set(false);
