@@ -95,10 +95,12 @@ mod host_message {
     pub(super) const TRAY_CALLBACK: u32 = WM_APP + 4;
     /// OLE drop target 已把文件路径排入窗口队列。
     pub(super) const DROP: u32 = WM_APP + 5;
+    /// 交付重驱动；一轮交付达到上限后把剩余就绪 step 交回消息循环。
+    pub(super) const REDRIVE: u32 = WM_APP + 6;
 
     /// 注册表全集；窗口过程与 `handle_message` 显式认领它们，保留值不会落入
     /// 窗口输入路由。
-    pub(super) const ALL: [u32; 5] = [WAKE, DEVICE_LOSS, UIA_ACTION, TRAY_CALLBACK, DROP];
+    pub(super) const ALL: [u32; 6] = [WAKE, DEVICE_LOSS, UIA_ACTION, TRAY_CALLBACK, DROP, REDRIVE];
 }
 
 /// `NIN_KEYSELECT`；windows crate 只生成了相邻的 `NIN_SELECT`。
@@ -890,8 +892,6 @@ pub struct Host {
     diagnostics: Vec<String>,
     /// 关闭协议改变了焦点/启用状态，消息循环在下次同步后重定向前台。
     focus_after_sync: bool,
-    /// 上一次交付批次留下的、被关闭确认挂起的交付数；epoch 解除后重驱动。
-    deferred_deliveries: usize,
     /// 重驱动正在执行；嵌套的请求结算不得再次进入。
     redriving_deliveries: bool,
     /// 测试或嵌入方注入的文件选择器；`None` 时使用原生对话框或 Unsupported。
@@ -1073,7 +1073,6 @@ impl Host {
             deferred_error: None,
             diagnostics: Vec::new(),
             focus_after_sync: false,
-            deferred_deliveries: 0,
             redriving_deliveries: false,
             file_dialog_presenter: None,
             file_dialog_active: false,
@@ -1565,6 +1564,11 @@ impl Host {
                 && let Err(error) = self.deliver_tasks()
             {
                 self.deferred_error.get_or_insert(error);
+            } else if message == host_message::REDRIVE
+                && let Err(error) = self.drive_and_settle()
+            {
+                // 重驱动不消费 worker 唤醒；剩余就绪 step 在这里继续交付。
+                self.deferred_error.get_or_insert(error);
             }
             return;
         }
@@ -1618,34 +1622,58 @@ impl Host {
     fn settle_requests(&mut self) -> Result<(), HostError> {
         let mut applied = 0;
         let mut first_error = None;
+        // 没有请求的普通输入不会改变 close epoch，不必为每次鼠标移动扫描
+        // 任务表。应用了请求或结算报错时才检查是否有 step 重新就绪。
+        let mut check_ready;
         match self.runtime.apply_window_requests() {
-            Ok(count) => applied += count,
+            Ok(count) => {
+                applied += count;
+                check_ready = count > 0;
+            }
             Err(WindowError::Close(CloseError::HandlerPanicked(panic))) => {
+                // panic 撤销的 epoch 也会让关闭处理器里登记的 continuation 就绪。
                 self.note_diagnostic(format!("close handler panicked: {panic}"));
+                check_ready = true;
             }
             Err(error) => {
                 first_error.get_or_insert(HostError::WindowState(error));
+                check_ready = true;
             }
         }
         match self.runtime.apply_session_requests() {
-            Ok(count) => applied += count,
+            Ok(count) => {
+                applied += count;
+                check_ready = check_ready || count > 0;
+            }
             Err(error) => {
                 first_error.get_or_insert(HostError::Session(error));
+                check_ready = true;
             }
         }
         if applied > 0 {
             // 启用/禁用与焦点恢复要等消息循环同步 HWND 之后再执行。
             self.focus_after_sync = true;
         }
+        // 结算可能以 Deny（或隐藏确认窗口）解除了 close epoch；被窗口关闭
+        // 挂起而延迟的交付必须在同一 UI 回合内重驱动，不能等下一次 worker
+        // 唤醒。同批次后面的请求报错时也要执行：解除 epoch 与错误可以发生在
+        // 同一次结算里，错误在重驱动之后再交给调用方。
+        let redrive_error = if check_ready {
+            self.redrive_deferred_deliveries().err()
+        } else {
+            None
+        };
         match first_error {
-            Some(error) => Err(error),
-            None => {
-                // 结算可能以 Deny（或隐藏确认窗口）解除了 close epoch；被窗口
-                // 关闭挂起而延迟的交付必须在同一 UI 回合内重驱动，不能等下一次
-                // worker 唤醒。
-                self.redrive_deferred_deliveries()?;
-                Ok(())
+            Some(error) => {
+                if let Some(redrive_error) = redrive_error {
+                    self.note_diagnostic(format!("delivery redrive failed: {redrive_error}"));
+                }
+                Err(error)
             }
+            None => match redrive_error {
+                Some(error) => Err(error),
+                None => Ok(()),
+            },
         }
     }
 
@@ -1973,8 +2001,13 @@ impl Host {
     /// 交付已就绪的结果，并在请求结算解除关闭确认后重驱动被延迟的交付。
     ///
     /// 一次 Deny 可能让本批次没有机会运行的 step 重新可交付；它们已经有完成
-    /// 值，不需要新的 worker 结果。循环只在有进展时继续，epoch 仍未解除时留给
-    /// 下一次输入或唤醒，避免无界重驱动。
+    /// 值，不需要新的 worker 结果。刚登记的 continuation 也可能要等结算解除
+    /// epoch 才能运行。结算后的就绪状态才是下一轮的依据：批次报告描述的是
+    /// 结算前的队列，最后一轮解除 epoch 的 step 不在其中。
+    ///
+    /// 循环只在仍有就绪交付时继续。每个继续的轮次都会消费至少一个 step，
+    /// 因此轮数受任务数约束；epoch 仍未解除时没有就绪 step，循环自然停在
+    /// 这里，把剩余的延迟留给下一次输入或唤醒。
     fn drive_and_settle(&mut self) -> Result<(), HostError> {
         let previous = self.redriving_deliveries;
         self.redriving_deliveries = true;
@@ -1984,40 +2017,94 @@ impl Host {
     }
 
     fn drive_and_settle_inner(&mut self) -> Result<(), HostError> {
-        const MAX_REDRIVES: usize = 8;
+        /// 一个宿主回合里最多交付的轮数。轮与轮之间结算请求；就绪状态由
+        /// 结算或 continuation 新登记产生。达到上限时剩余 step 走私有重驱动
+        /// 消息，消息循环先处理输入与唤醒，不会被无界的任务链饿死。
+        const MAX_DELIVERY_ROUNDS: usize = 8;
         let mut delivered = 0;
         let mut failed = false;
-        let mut previous_deferred = usize::MAX;
-        for _ in 0..MAX_REDRIVES {
-            let report = self.runtime.drive_tasks().map_err(HostError::Runtime)?;
+        let mut settle_error = None;
+        let mut rounds = 0;
+        loop {
+            let report = match self.runtime.drive_tasks() {
+                Ok(report) => report,
+                Err(error) => {
+                    return Err(settle_error.unwrap_or(HostError::Runtime(error)));
+                }
+            };
             delivered += report.delivered;
             failed |= !report.is_ok();
             self.surface_delivery_errors(&report);
             // 交付期的 continuation 也可以打开、隐藏或关闭窗口；结算可能以
-            // Deny 解除关闭确认，让本批次延迟的 step 重新可交付。
-            self.deferred_deliveries = report.deferred;
-            self.settle_requests()?;
-            if report.deferred == 0 || failed {
+            // Deny 解除关闭确认，让本批次延迟或刚登记的 step 重新可交付。
+            // 结算报错也不能跳过已解除 epoch 的 step：先继续交付，循环结束
+            // 后再把错误交给调用方。
+            if let Err(error) = self.settle_requests() {
+                settle_error.get_or_insert(error);
+            }
+            if failed {
+                // 失败已停住本批次；未运行的 step 留给下一次交付批次，不在
+                // 本轮重试，避免同一失败连续阻塞重驱动循环。
                 break;
             }
-            // 没有新交付且延迟数没有下降说明 epoch 仍在，等下一次输入或唤醒。
-            if report.delivered == 0 && report.deferred >= previous_deferred {
+            if !self.runtime.has_ready_delivery() {
                 break;
             }
-            previous_deferred = report.deferred;
+            rounds += 1;
+            if rounds >= MAX_DELIVERY_ROUNDS {
+                // 批次之后仍在产生就绪 step（例如 continuation 连续启动并
+                // 已完成的 worker）。把剩余交付交回消息循环；重驱动消息
+                // 不消费 worker 唤醒，交付不会丢失。
+                self.post_delivery_redrive();
+                break;
+            }
         }
         if delivered == 0 && !failed {
-            return Ok(());
+            return match settle_error {
+                Some(error) => Err(error),
+                None => Ok(()),
+            };
         }
-        self.repaint_changed_windows()
+        if let Err(error) = self.repaint_changed_windows() {
+            settle_error.get_or_insert(error);
+        }
+        match settle_error {
+            Some(error) => Err(error),
+            None => Ok(()),
+        }
     }
 
-    /// close epoch 解除后重驱动被延迟的交付；不消费 worker 唤醒。
+    /// 投递一条私有交付重驱动消息；没有存活窗口时记录诊断。
     ///
-    /// 只有 [`Host::deliver_tasks`] 处理唤醒消息；输入路径的结算调用这里，
-    /// 因此合并唤醒仍属于尚未交付的 worker 结果，不会被提前吞掉。
+    /// 消息只触发 [`Host::drive_and_settle`]，不经过 [`Host::deliver_tasks`]，
+    /// 因此不会清除合并唤醒标志。
+    fn post_delivery_redrive(&mut self) {
+        let posted = self.wake.target().is_some_and(|target| {
+            // 安全：PostMessageW 线程安全；目标 HWND 由宿主持有。
+            unsafe {
+                PostMessageW(Some(target), host_message::REDRIVE, WPARAM(0), LPARAM(0)).is_ok()
+            }
+        });
+        if !posted {
+            // 没有可投递的 HWND；剩余 step 留在队列里，等下一次宿主消息。
+            self.note_diagnostic(String::from(
+                "ready task deliveries remain queued until the next host message",
+            ));
+        }
+    }
+
+    /// 有就绪交付时驱动它们；不消费 worker 唤醒。
+    ///
+    /// close epoch 解除后（Deny、隐藏待决窗口、直接关闭或 quit），被挂起的
+    /// step 会重新就绪，包括上一交付批次之后才登记的 continuation；它们没有
+    /// 新的 worker 完成，不会产生唤醒，所以输入路径的结算必须主动驱动。判定
+    /// 使用运行时的当前就绪状态，而不是上一批次的延迟计数，避免漏掉批次之后
+    /// 的登记或取消。
+    ///
+    /// 只有 [`Host::deliver_tasks`] 处理唤醒消息；这里不经过唤醒路径，因此
+    /// 合并唤醒仍属于尚未交付的 worker 结果，不会被提前吞掉。
     fn redrive_deferred_deliveries(&mut self) -> Result<(), HostError> {
-        if self.redriving_deliveries || self.deferred_deliveries == 0 {
+        if self.redriving_deliveries || !self.runtime.has_ready_delivery() {
             return Ok(());
         }
         self.drive_and_settle()
@@ -14078,6 +14165,43 @@ mod tests {
     }
 
     fn click_label_in(host: &mut Host, key: &'static str, label: &str) {
+        for message in [WM_LBUTTONDOWN, WM_LBUTTONUP] {
+            send_msg_in(
+                host,
+                key,
+                MSG {
+                    message,
+                    wParam: WPARAM(0),
+                    lParam: label_center_lparam(host, key, label),
+                    ..Default::default()
+                },
+            );
+        }
+    }
+
+    /// [`click_label_in`] 的错误容忍版本：返回窗口过程留下的错误而不是 panic。
+    fn click_label_in_result(host: &mut Host, key: &'static str, label: &str) -> Option<HostError> {
+        let lparam = label_center_lparam(host, key, label);
+        let mut error = None;
+        for message in [WM_LBUTTONDOWN, WM_LBUTTONUP] {
+            if let Some(failure) = dispatch_msg_in(
+                host,
+                key,
+                MSG {
+                    message,
+                    wParam: WPARAM(0),
+                    lParam: lparam,
+                    ..Default::default()
+                },
+            ) {
+                error = Some(failure);
+            }
+        }
+        error
+    }
+
+    /// 标签元素中心的客户区坐标。
+    fn label_center_lparam(host: &Host, key: &'static str, label: &str) -> LPARAM {
         let ctx = host.windows[key].ctx;
         let node = host
             .runtime
@@ -14091,19 +14215,7 @@ mod tests {
         let scale = scene.viewport().scale();
         let x = ((rect.x + rect.width / 2.0) * scale).round() as isize;
         let y = ((rect.y + rect.height / 2.0) * scale).round() as isize;
-        let lparam = LPARAM((x & 0xffff) | ((y & 0xffff) << 16));
-        for message in [WM_LBUTTONDOWN, WM_LBUTTONUP] {
-            send_msg_in(
-                host,
-                key,
-                MSG {
-                    message,
-                    wParam: WPARAM(0),
-                    lParam: lparam,
-                    ..Default::default()
-                },
-            );
-        }
+        LPARAM((x & 0xffff) | ((y & 0xffff) << 16))
     }
 
     /// 在 primary 窗口上执行需要窗口与宿主共享资源的动作。
@@ -14120,6 +14232,14 @@ mod tests {
     }
 
     fn send_msg_in(host: &mut Host, key: &'static str, message: MSG) {
+        if let Some(error) = dispatch_msg_in(host, key, message) {
+            panic!("the window procedure failed: {error}");
+        }
+    }
+
+    /// 同步派发一条消息并返回窗口过程留下的错误，而不是 panic；用于验证
+    /// 错误路径上的宿主行为。
+    fn dispatch_msg_in(host: &mut Host, key: &'static str, message: MSG) -> Option<HostError> {
         let hwnd = host.hwnd(key).expect("a live window");
         {
             let _pointer = HostPointer::install(host as *mut Host);
@@ -14139,9 +14259,7 @@ mod tests {
                 .expect("focus the active window");
         }
         host.repaint_changed_windows().expect("repaint");
-        if let Some(error) = host.deferred_error.take() {
-            panic!("the window procedure failed: {error}");
-        }
+        host.deferred_error.take()
     }
 
     /// 一次 fake 上下文菜单打开收到的请求快照。
@@ -16611,9 +16729,9 @@ mod tests {
         );
         assert_eq!(delivered_text(&host), "delivered 0");
         assert_eq!(host.runtime.task_status(task), Some(TaskStatus::Completed));
-        assert_eq!(
-            host.deferred_deliveries, 1,
-            "the host records the delayed step"
+        assert!(
+            !host.runtime.has_ready_delivery(),
+            "the epoch suspends the only delayed step"
         );
 
         // 清空 worker 投递的唤醒消息，确保后面的断言不能借助它交付。
@@ -16634,13 +16752,276 @@ mod tests {
             "the model write lands"
         );
         assert_eq!(host.runtime.task_status(task), Some(TaskStatus::Delivered));
-        assert_eq!(host.deferred_deliveries, 0);
+        assert!(!host.runtime.has_ready_delivery());
+        assert!(
+            !host.wake.is_pending(),
+            "the input-path redrive neither posts nor consumes a wake"
+        );
 
         // 再泵一次仍无 worker 活动：交付不会重复运行。
         host.pump().expect("pump after deny");
         assert_eq!(runs.load(Ordering::SeqCst), 1);
         assert_eq!(delivered_text(&host), "delivered 7");
         assert_eq!(host.runtime.task_status(task), Some(TaskStatus::Delivered));
+    }
+
+    /// 关闭处理器可以在关闭确认建立时取走的任务槽。
+    type LateContinuationSlot = Rc<Cell<Option<Task<u32>>>>;
+
+    /// 与 [`open_confirm_task_host`] 相同，但关闭处理器从任务槽里取任务并
+    /// 登记 continuation；模拟上一交付批次结束后才登记的窗口所有权交付。
+    fn open_late_continuation_host() -> (
+        Host,
+        Signal<u32>,
+        &'static AtomicUsize,
+        LateContinuationSlot,
+    ) {
+        const CONFIRM: &str = "confirm";
+        let runs = leak(AtomicUsize::new(0));
+        let slot: LateContinuationSlot = Rc::new(Cell::new(None));
+        let close_slot = Rc::clone(&slot);
+        let mut runtime = Runtime::new();
+        let written = runtime.setup(|| signal(0u32)).expect("application setup");
+        runtime
+            .declare_windows(move |catalog| {
+                catalog.window(
+                    WindowSpec::new(MAIN)
+                        .primary()
+                        .close_policy(ClosePolicy::Confirm),
+                    move |window| {
+                        let slot = Rc::clone(&close_slot);
+                        window
+                            .on_close(move |_| {
+                                // 关闭确认建立后才登记 continuation：上一交付
+                                // 批次已经结束，宿主的批次报告看不到它。
+                                if let Some(task) = slot.take() {
+                                    task.on_done(move |value| {
+                                        runs.fetch_add(1, Ordering::SeqCst);
+                                        written.set(value);
+                                        Ok(())
+                                    })
+                                    .expect("register the continuation during the close");
+                                }
+                                window.request_show(CONFIRM).expect("show the confirmation");
+                                CloseOutcome::Pending
+                            })
+                            .expect("register the close handler");
+                        let shown = memo(move || format!("delivered {}", written.get()));
+                        view! {
+                            <view>
+                                <text aria:label="delivered">{shown}</text>
+                            </view>
+                        }
+                    },
+                )?;
+                catalog.window(WindowSpec::new(CONFIRM).confirmation_for(MAIN), |window| {
+                    let request = window
+                        .close_request()
+                        .expect("read the close request")
+                        .expect("a pending epoch");
+                    view! {
+                        <view>
+                            <button
+                                aria:label="Allow"
+                                on:click=move || request.allow().expect("allow")
+                            >"Allow"</button>
+                            <button
+                                aria:label="Deny"
+                                on:click=move || request.deny().expect("deny")
+                            >"Deny"</button>
+                        </view>
+                    }
+                })?;
+                Ok(())
+            })
+            .expect("declare the confirmation task catalog");
+        let mut host = Host::open(runtime, HostConfig::hidden()).expect("open the host");
+        host.render().expect("render the primary window");
+        (host, written, runs, slot)
+    }
+
+    #[test]
+    fn deny_redrives_a_continuation_registered_after_the_last_batch() {
+        let (mut host, _written, runs, slot) = open_late_continuation_host();
+        let task = host
+            .runtime
+            .spawn_task(host.windows[MAIN].ctx.task_scope(), |_| 7u32)
+            .expect("spawn a window-owned task");
+        slot.set(Some(task));
+        host.runtime.wait_for_tasks();
+        // 任务完成时还没有 continuation：这条唤醒交付空批次并释放合并标志。
+        host.pump().expect("drain the completion wake");
+        assert!(
+            !host.wake.is_pending(),
+            "no worker wake is pending before the close"
+        );
+        assert_eq!(host.runtime.task_status(task), Some(TaskStatus::Completed));
+
+        send_msg(
+            &mut host,
+            MSG {
+                message: WM_CLOSE,
+                ..Default::default()
+            },
+        );
+        assert!(
+            host.hwnd("confirm").is_some(),
+            "the close prompt is visible"
+        );
+        // on_close 已登记 continuation；epoch 挂起它，当前没有就绪交付。
+        assert_eq!(host.runtime.task_status(task), Some(TaskStatus::Completed));
+        assert!(
+            !host.runtime.has_ready_delivery(),
+            "the pending epoch suspends the late continuation"
+        );
+        assert!(!host.wake.is_pending());
+
+        click_label_in(&mut host, "confirm", "Deny");
+        assert_eq!(
+            runs.load(Ordering::SeqCst),
+            1,
+            "Deny redrives the continuation registered after the last batch"
+        );
+        assert_eq!(delivered_text(&host), "delivered 7");
+        assert_eq!(host.runtime.task_status(task), Some(TaskStatus::Delivered));
+        assert!(!host.runtime.has_ready_delivery());
+        assert!(
+            !host.wake.is_pending(),
+            "the redrive does not post or consume a worker wake"
+        );
+
+        // 队列里没有迟到的消息能再运行它一次。
+        host.pump().expect("pump after deny");
+        assert_eq!(runs.load(Ordering::SeqCst), 1);
+        assert_eq!(host.runtime.task_status(task), Some(TaskStatus::Delivered));
+    }
+
+    /// Confirm 父窗口加一个挂载失败的 `boom` 窗口：Deny 处理器在同一次结算
+    /// 里先回复 Deny，再从父窗口排队一个必然失败的 show 请求。
+    fn open_redrive_error_host() -> (Host, Signal<u32>, &'static AtomicUsize) {
+        const CONFIRM: &str = "confirm";
+        const BOOM: &str = "boom";
+        let runs = leak(AtomicUsize::new(0));
+        let parent: Rc<Cell<Option<WindowCtx>>> = Rc::new(Cell::new(None));
+        let main_parent = Rc::clone(&parent);
+        let confirm_parent = Rc::clone(&parent);
+        let mut runtime = Runtime::new();
+        let written = runtime.setup(|| signal(0u32)).expect("application setup");
+        runtime
+            .declare_windows(move |catalog| {
+                catalog.window(
+                    WindowSpec::new(MAIN)
+                        .primary()
+                        .close_policy(ClosePolicy::Confirm),
+                    move |window| {
+                        main_parent.set(Some(window));
+                        window
+                            .on_close(move |_| {
+                                window.request_show(CONFIRM).expect("show the confirmation");
+                                CloseOutcome::Pending
+                            })
+                            .expect("register the close handler");
+                        let shown = memo(move || format!("delivered {}", written.get()));
+                        view! {
+                            <view>
+                                <text aria:label="delivered">{shown}</text>
+                            </view>
+                        }
+                    },
+                )?;
+                catalog.window(
+                    WindowSpec::new(CONFIRM).confirmation_for(MAIN),
+                    move |window| {
+                        let request = window
+                            .close_request()
+                            .expect("read the close request")
+                            .expect("a pending epoch");
+                        let parent = Rc::clone(&confirm_parent);
+                        view! {
+                            <view>
+                                <button
+                                    aria:label="Allow"
+                                    on:click=move || request.allow().expect("allow")
+                                >"Allow"</button>
+                                <button
+                                    aria:label="Deny"
+                                    on:click=move || {
+                                        // 先回复 Deny 解除 epoch，再排队一个必然
+                                        // 失败的 show；结算先应用 reply，再应用
+                                        // 请求并报错。
+                                        request.deny().expect("deny");
+                                        parent
+                                            .get()
+                                            .expect("the parent window mounted")
+                                            .request_show(BOOM)
+                                            .expect("queue the failing show");
+                                    }
+                                >"Deny"</button>
+                            </view>
+                        }
+                    },
+                )?;
+                catalog.window(WindowSpec::new(BOOM), |_| {
+                    Err(MountError::Component("boom"))
+                })?;
+                Ok(())
+            })
+            .expect("declare the redrive-error task catalog");
+        let mut host = Host::open(runtime, HostConfig::hidden()).expect("open the host");
+        host.render().expect("render the primary window");
+        (host, written, runs)
+    }
+
+    #[test]
+    fn a_settle_error_after_deny_still_redrives_the_delayed_delivery() {
+        let (mut host, written, runs) = open_redrive_error_host();
+        let task = host
+            .runtime
+            .spawn_task(host.windows[MAIN].ctx.task_scope(), |_| 7u32)
+            .expect("spawn a window-owned task");
+        host.runtime
+            .task_done(task, move |value| {
+                runs.fetch_add(1, Ordering::SeqCst);
+                written.set(value);
+                Ok(())
+            })
+            .expect("register the continuation");
+        host.runtime.wait_for_tasks();
+        send_msg(
+            &mut host,
+            MSG {
+                message: WM_CLOSE,
+                ..Default::default()
+            },
+        );
+        assert!(
+            host.hwnd("confirm").is_some(),
+            "the close prompt is visible"
+        );
+        // 消费 worker 唤醒，确保后面的交付只能来自 Deny 结算的重驱动。
+        host.pump().expect("drain the completion wake");
+        assert!(!host.wake.is_pending());
+        assert!(
+            !host.runtime.has_ready_delivery(),
+            "the epoch suspends the delayed delivery"
+        );
+
+        // Deny 与失败的 show 在同一个结算里：回复先应用并解除 epoch，后面的
+        // show 报错；错误不能吞掉已经就绪的交付。
+        let error = click_label_in_result(&mut host, "confirm", "Deny")
+            .expect("the failing show is reported");
+        assert!(matches!(
+            error,
+            HostError::WindowState(WindowError::Mount(MountError::Component("boom")))
+        ));
+        assert_eq!(
+            runs.load(Ordering::SeqCst),
+            1,
+            "the resolved epoch still delivers despite the later error"
+        );
+        assert_eq!(delivered_text(&host), "delivered 7");
+        assert_eq!(host.runtime.task_status(task), Some(TaskStatus::Delivered));
+        assert!(!host.runtime.has_ready_delivery());
     }
 
     #[test]

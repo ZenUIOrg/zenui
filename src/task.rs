@@ -205,15 +205,18 @@ impl Error for TaskError {}
 /// 每个批次是一个 Delivery turn：后续 step 在首个失败处停止，已提交的写入
 /// 在批次末统一 flush。continuation 失败、上下文 fault、写入错误与批次末
 /// flush 错误都保留在 `errors` 中，调用方读取报告而不是把它当成会话级错误。
+/// 失败停止只作用于本批次：未运行到的 step 留在队列里，由下一次批次继续；
+/// 失败不设置持久闩锁，也不会回滚已交付的 step。
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct DeliveryReport {
     pub delivered: usize,
     pub discarded: usize,
     /// 批次结束时仍因所属窗口的待决关闭确认而延迟的交付数。
     ///
-    /// 完成值与 continuation 留在队列里，epoch 解除后按任务顺序交付。宿主
-    /// 据此在 Deny 结算后重驱动交付，而不是等下一次 worker 唤醒；headless
-    /// 调用方可以只在下一次 `drive_tasks` 时读取。
+    /// 完成值与 continuation 留在队列里，epoch 解除后按任务顺序交付。这是
+    /// 批次末的快照，只描述已经被挂起的 step；批次之后才登记的 continuation
+    /// 不在其中。宿主用 [`Runtime::has_ready_delivery`] 查询当前是否还有可
+    /// 交付的 step，而不是依赖这个计数。
     pub deferred: usize,
     errors: Vec<MountError>,
 }
@@ -597,6 +600,27 @@ impl State {
             .count()
     }
 
+    /// 是否存在当前可以运行的交付 step（交付或丢弃）。
+    ///
+    /// 与 [`State::next_delivery`] 的可运行集合一致：完成值已就绪的已取消或
+    /// 目标失效任务可立即丢弃；已登记 continuation、所属窗口没有待决关闭的
+    /// 任务可立即交付。尚未登记 continuation 的完成值只是等待，不算就绪。
+    /// 查询不改变状态。
+    pub(crate) fn has_ready_delivery(&self) -> bool {
+        self.tasks.values().any(|record| {
+            if record.completion.is_none() || record.status == TaskStatus::Panicked {
+                return false;
+            }
+            if record.status == TaskStatus::Cancelled || !self.task_target_live(record.owner) {
+                // `next_delivery` 会在下一次驱动时把它计为丢弃。
+                return true;
+            }
+            record.status == TaskStatus::Completed
+                && record.continuation.is_some()
+                && !self.task_delivery_suspended(record.owner)
+        })
+    }
+
     /// 每次只取一个可执行的交付，避免在 State 借用内调用 continuation。
     pub(crate) fn next_delivery(&mut self) -> Option<DeliveryStep> {
         let candidates: Vec<u32> = self
@@ -795,15 +819,30 @@ impl Runtime {
         }
     }
 
+    /// 当前是否有可以立即运行的交付 step（交付或丢弃）。
+    ///
+    /// 宿主在输入路径结算窗口/会话请求后查询它，决定是否再次调用
+    /// [`Runtime::drive_tasks`]：Deny、隐藏待决窗口、直接关闭或 quit 会解除
+    /// close epoch，让被挂起的 step 重新就绪，包括上一交付批次之后才登记的
+    /// continuation。这些 step 没有新的 worker 完成，不会触发唤醒，因此宿主
+    /// 不能只依赖唤醒或上一批次的延迟计数。查询不改变任务状态，也不消费
+    /// 唤醒；所属窗口仍在关闭确认挂起的 step 不算就绪。
+    pub fn has_ready_delivery(&self) -> bool {
+        self.state.borrow().has_ready_delivery()
+    }
+
     /// 在当前线程交付已完成的结果；旧 activation 的结果在交付前被丢弃。
     ///
     /// 所有已就绪的 continuation 按 FIFO 在同一个 Delivery turn 中运行；首个
     /// 失败停止后续 step，已写入的状态仍在批次末 flush 一次。错误随报告返回，
-    /// 因此调用方可以继续运行运行时。
+    /// 因此调用方可以继续运行运行时。失败不设置持久闩锁：未运行到的 step
+    /// 留在队列里，由下一次交付批次按原顺序继续。
     ///
     /// 所属窗口仍在关闭确认挂起的窗口所有权交付留在队列里，并计入
-    /// [`DeliveryReport::deferred`]；宿主在 epoch 解除后重新调用本方法即可
-    /// 交付它们，不需要新的 worker 结果或唤醒。
+    /// [`DeliveryReport::deferred`]；宿主在 epoch 解除后调用本方法即可交付
+    /// 它们，不需要新的 worker 结果或唤醒。判定“epoch 是否解除”应使用
+    /// [`Runtime::has_ready_delivery`]，而不是上一批次的 `deferred` 计数：
+    /// 批次之后才登记的 continuation 不在那个计数里。
     pub fn drive_tasks(&mut self) -> Result<DeliveryReport, MountError> {
         let state = self.state.clone();
         crate::context::install(&state, || {

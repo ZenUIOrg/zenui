@@ -1130,15 +1130,24 @@ fn a_continuation_registered_during_the_epoch_waits_for_deny() {
         report.deferred, 1,
         "the late continuation is delayed by the pending epoch"
     );
+    assert!(
+        !harness.app.has_ready_delivery(),
+        "a suspended continuation is not a ready delivery"
+    );
     assert!(harness.runs.borrow().is_empty());
     assert_eq!(harness.delivered(), "delivered 0");
     assert_eq!(harness.app.task_status(task), Some(TaskStatus::Completed));
 
     harness.deny();
+    assert!(
+        harness.app.has_ready_delivery(),
+        "Deny makes the delayed continuation ready without a new worker result"
+    );
     let report = harness.app.drive_tasks().expect("resumed batch");
     assert_eq!(report.delivered, 1);
     assert_eq!(report.deferred, 0);
     assert_eq!(*harness.runs.borrow(), vec![5]);
     assert_eq!(harness.delivered(), "delivered 5");
     assert_eq!(harness.app.task_status(task), Some(TaskStatus::Delivered));
+    assert!(!harness.app.has_ready_delivery());
 }
