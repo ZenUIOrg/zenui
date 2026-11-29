@@ -149,6 +149,26 @@ fn a_non_windowed_for_over_the_threshold_reports_one_diagnostic_and_mounts_all()
 }
 
 #[test]
+fn take_diagnostics_drains_the_shared_queue_exactly_once() {
+    let mut app = Runtime::new();
+    app.mount(|| view! { <NonWindowedList /> }).expect("mount");
+    app.click_label("Seed").expect("seed the full list");
+
+    assert_eq!(
+        app.take_diagnostics(),
+        [RuntimeDiagnostic::NonWindowedFor { total_rows: 1_001 }],
+        "the explicit drain returns the accumulated runtime diagnostics"
+    );
+    assert!(
+        app.refresh()
+            .expect("refresh after the drain")
+            .diagnostics()
+            .is_empty(),
+        "the refresh report and the explicit drain share one queue"
+    );
+}
+
+#[test]
 fn a_windowed_for_mounts_only_the_requested_rows_and_remounts_fresh() {
     let (mut app, window) = fixture();
     let snapshot = app.presentation_of(window).expect("snapshot");

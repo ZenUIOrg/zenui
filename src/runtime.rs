@@ -12455,6 +12455,16 @@ impl Runtime {
         self.state.borrow().presentation_builds.get()
     }
 
+    /// 取走自上次 [`Runtime::refresh`] 或本方法调用以来累积的开发诊断。
+    ///
+    /// 宿主在每个窗口 turn 结束后调用它，把 [`RuntimeDiagnostic`] 搬进自己的
+    /// 公开诊断 sink；headless 调用方通常改用 [`Runtime::refresh`]，同一次
+    /// 刷新报告会携带这些诊断。两个入口共享同一条队列，每条诊断只会被其中
+    /// 一次取走。
+    pub fn take_diagnostics(&mut self) -> Vec<RuntimeDiagnostic> {
+        std::mem::take(&mut self.state.borrow_mut().diagnostics)
+    }
+
     pub fn caret(&self, label: &str) -> Option<usize> {
         self.state
             .borrow()
