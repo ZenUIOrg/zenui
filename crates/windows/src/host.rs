@@ -12251,6 +12251,7 @@ mod tests {
             mounted_at_100,
             "the 225% repaint keeps the committed window"
         );
+        let scaled_height = host.scene(MAIN).expect("scaled scene").row_bands()[0].row_height();
 
         let owners_before: Vec<(RowId, u64, u32)> = host
             .runtime
@@ -12338,14 +12339,23 @@ mod tests {
             "the selection survives the same-size resize"
         );
 
-        // 真正的尺寸变化仍然同步：更高的视口挂载更多行。
+        // 真正的尺寸变化仍然同步：更小的视口按缩放后的行高减少挂载行。
+        // （不能假设“更高就挂载更多行”：225% 文本缩放下行高也变大，原 100%
+        // 窗口留下的行数可能仍多于放大后的视口能容纳的行数。）
         let kept = host.runtime.for_items().len();
-        host.resize(MAIN, logical_width, logical_height + 700)
-            .expect("resize the window taller");
+        host.resize(MAIN, logical_width, logical_height / 2)
+            .expect("resize the window shorter");
         assert!(
-            host.runtime.for_items().len() > kept,
+            host.runtime.for_items().len() < kept,
             "the real resize resyncs the mounted window"
         );
+        let scene = host.scene(MAIN).expect("resized scene");
+        assert_eq!(
+            scene.row_bands()[0].row_height(),
+            scaled_height,
+            "the resync keeps the scaled row height"
+        );
+        assert_eq!(scene.row_bands()[0].total_rows(), 40);
     }
 
     #[test]
