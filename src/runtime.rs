@@ -2911,6 +2911,22 @@ impl State {
         Ok(None)
     }
 
+    /// 从命中元素沿父链找最近的 dblclick handler；交互控件无 handler 时停止。
+    ///
+    /// 与 click 的 closest-wins 相同：嵌套按钮或文本输入即使没有双击处理器
+    /// 也阻断外层行，避免一次双击同时触发控件与行两个动作。
+    fn closest_dblclick_target(&self, element: usize) -> Option<usize> {
+        for payload in self.element_path(element).into_iter().rev() {
+            if self.has_event(payload, EventKind::DblClick) {
+                return Some(payload);
+            }
+            if self.is_interactive_control(payload) {
+                return None;
+            }
+        }
+        None
+    }
+
     /// 内建可激活控件；没有 handler 时仍有默认动作。
     fn is_activation_control(&self, element: usize) -> bool {
         matches!(self.element_tag(element), "button" | "checkbox")
@@ -11221,7 +11237,9 @@ impl Runtime {
             let stop = self
                 .run_click_event(element, EventKind::Click, &mut click, &mut report)?
                 .unwrap_or(false);
-            if !stop && report.is_ok() {
+            // 直接原语只跳过路由，不改变默认动作的门：与路由激活一样，
+            // consume/prevent_default 都阻止节点默认。
+            if !stop && !click.is_consumed() && !click.prevents_default() && report.is_ok() {
                 self.apply_click_default(element, false, EventSource::Accessibility, &mut report)?;
             }
             report.extend_outcome(click.is_consumed(), click.prevents_default());
@@ -11299,9 +11317,7 @@ impl Runtime {
                 }
             }
             if !stopped && click_count >= 2 {
-                let target = path.iter().rev().copied().find(|element| {
-                    with_state(|state| state.has_event(*element, EventKind::DblClick))
-                });
+                let target = with_state(|state| state.closest_dblclick_target(hit_element));
                 if let Some(element) = target
                     && self
                         .run_click_event(element, EventKind::DblClick, &mut click, &mut report)?
@@ -11653,6 +11669,14 @@ impl Runtime {
         repeat: bool,
         target: EventTarget,
     ) -> Result<TurnReport, DispatchError> {
+        // 禁用子树整次不派发：capture、target、bubble 与 L4 默认都属于派发。
+        // 节点目标与窗口目标共用 `hit`（窗口目标是呈现焦点），同一规则优先于
+        // 任何 handler；没有焦点时 `hit` 为 `None`，窗口根 fallback 照常运行。
+        if let Some(element) = hit
+            && with_state(|state| state.element_effectively_disabled(element))
+        {
+            return Ok(TurnReport::default());
+        }
         let path = hit
             .map(|element| with_state(|state| state.element_path(element)))
             .unwrap_or_default();
@@ -11853,7 +11877,7 @@ impl Runtime {
                     return Ok(());
                 };
                 if with_state(|state| state.element_tag(element)) != "text-input"
-                    || with_state(|state| state.element_is_disabled(element))
+                    || with_state(|state| state.element_effectively_disabled(element))
                 {
                     return Ok(());
                 }
@@ -11876,7 +11900,7 @@ impl Runtime {
                     return Ok(());
                 };
                 if with_state(|state| state.element_tag(element)) != "text-input"
-                    || with_state(|state| state.element_is_disabled(element))
+                    || with_state(|state| state.element_effectively_disabled(element))
                 {
                     return Ok(());
                 }

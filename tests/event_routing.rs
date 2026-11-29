@@ -455,6 +455,174 @@ fn label_clicks_route_to_the_closest_handler_while_node_clicks_run_only_the_targ
 }
 
 #[test]
+fn a_direct_click_honors_prevent_default_before_the_checkbox_toggle() {
+    #[component]
+    fn GuardedToggle(clicks: Rc<Cell<u32>>, changes: Rc<Cell<u32>>) -> MountResult<MountPlan> {
+        let clicked = clicks.clone();
+        let changed = changes.clone();
+        view! {
+            <checkbox
+                aria:label="guarded"
+                on:click={move |event: &mut ClickEvent| {
+                    clicked.set(clicked.get() + 1);
+                    event.prevent_default();
+                }}
+                on:change={move |_event: &mut ChangeEvent| {
+                    changed.set(changed.get() + 1);
+                }}
+            />
+        }
+    }
+
+    let clicks = Rc::new(Cell::new(0));
+    let changes = Rc::new(Cell::new(0));
+    let mut app = Runtime::new();
+    app.mount({
+        let clicks = clicks.clone();
+        let changes = changes.clone();
+        move || view! { <GuardedToggle clicks={clicks} changes={changes} /> }
+    })
+    .expect("mount");
+    let guarded = node(&app, "guarded");
+
+    let report = app.click_node(guarded).expect("the direct click");
+    assert_eq!(
+        clicks.get(),
+        1,
+        "the direct primitive runs the target handler"
+    );
+    assert!(report.outcome().prevent_default());
+    assert_eq!(
+        app.checked("guarded"),
+        Some(false),
+        "click_node skips the toggle when the handler prevents the default"
+    );
+    assert_eq!(changes.get(), 0, "no change is dispatched");
+
+    let report = app.activate_node(guarded).expect("the routed activation");
+    assert_eq!(clicks.get(), 2);
+    assert!(report.outcome().prevent_default());
+    assert_eq!(
+        app.checked("guarded"),
+        Some(false),
+        "routed activation applies the same gate"
+    );
+    assert_eq!(changes.get(), 0);
+}
+
+#[test]
+fn a_double_click_does_not_cross_a_nested_interactive_control() {
+    #[component]
+    fn Row(
+        row_clicks: Rc<Cell<u32>>,
+        row_doubles: Rc<Cell<u32>>,
+        nested_clicks: Rc<Cell<u32>>,
+        inner_doubles: Rc<Cell<u32>>,
+    ) -> MountResult<MountPlan> {
+        let row_click = row_clicks;
+        let row_double = row_doubles;
+        let nested_click = nested_clicks;
+        let inner_double = inner_doubles;
+        view! {
+            <view
+                aria:label="row"
+                on:click={move |_event: &mut ClickEvent| {
+                    row_click.set(row_click.get() + 1);
+                }}
+                on:dblclick={move |_event: &mut ClickEvent| {
+                    row_double.set(row_double.get() + 1);
+                }}
+            >
+                <button
+                    aria:label="nested"
+                    on:click={move |_event: &mut ClickEvent| {
+                        nested_click.set(nested_click.get() + 1);
+                    }}
+                >"Nested"</button>
+                <button
+                    aria:label="inner"
+                    on:dblclick={move |_event: &mut ClickEvent| {
+                        inner_double.set(inner_double.get() + 1);
+                    }}
+                >"Inner"</button>
+                <text-input aria:label="field" value={once("abc")} />
+            </view>
+        }
+    }
+
+    let row_clicks = Rc::new(Cell::new(0));
+    let row_doubles = Rc::new(Cell::new(0));
+    let nested_clicks = Rc::new(Cell::new(0));
+    let inner_doubles = Rc::new(Cell::new(0));
+    let mut app = Runtime::new();
+    app.mount({
+        let row_clicks = row_clicks.clone();
+        let row_doubles = row_doubles.clone();
+        let nested_clicks = nested_clicks.clone();
+        let inner_doubles = inner_doubles.clone();
+        move || {
+            view! {
+                <Row
+                    row_clicks={row_clicks.clone()}
+                    row_doubles={row_doubles.clone()}
+                    nested_clicks={nested_clicks.clone()}
+                    inner_doubles={inner_doubles.clone()}
+                />
+            }
+        }
+    })
+    .expect("mount");
+    let nested = node(&app, "nested");
+    let inner = node(&app, "inner");
+    let field = node(&app, "field");
+
+    app.dispatch_intent(Intent::click_detailed(
+        nested,
+        None,
+        None,
+        2,
+        Modifiers::default(),
+    ))
+    .expect("double-click the nested button");
+    assert_eq!(
+        nested_clicks.get(),
+        1,
+        "the nested click handler still runs"
+    );
+    assert_eq!(
+        row_doubles.get(),
+        0,
+        "the button without a dblclick handler stops closest-wins"
+    );
+
+    app.dispatch_intent(Intent::click_detailed(
+        field,
+        None,
+        None,
+        2,
+        Modifiers::default(),
+    ))
+    .expect("double-click the text input");
+    assert_eq!(
+        row_doubles.get(),
+        0,
+        "the text input is interactive even without a handler"
+    );
+
+    app.dispatch_intent(Intent::click_detailed(
+        inner,
+        None,
+        None,
+        2,
+        Modifiers::default(),
+    ))
+    .expect("double-click the inner button");
+    assert_eq!(inner_doubles.get(), 1, "the nearest dblclick handler wins");
+    assert_eq!(row_doubles.get(), 0, "the row handler is not crossed");
+    assert_eq!(row_clicks.get(), 0, "no click handler was crossed either");
+}
+
+#[test]
 fn click_and_change_sources_distinguish_pointer_keyboard_and_uia() {
     #[component]
     fn Sources(seen: Rc<RefCell<Vec<EventSource>>>) -> MountResult<MountPlan> {

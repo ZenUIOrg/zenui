@@ -41,18 +41,19 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 };
 use windows::Win32::UI::Shell::NIN_SELECT;
 use windows::Win32::UI::WindowsAndMessaging::{
-    CS_HREDRAW, CS_VREDRAW, CW_USEDEFAULT, CheckMenuItem, CreateWindowExW, DefWindowProcW,
-    DestroyWindow, DispatchMessageW, EnableMenuItem, GWLP_USERDATA, GetClientRect, GetCursorPos,
-    GetForegroundWindow, GetMenu, GetMenuItemCount, GetMenuItemID, GetMessageW, GetWindowLongPtrW,
-    HACCEL, HICON, HMENU, IDC_ARROW, IDI_APPLICATION, IsIconic, IsZoomed, KillTimer, LoadCursorW,
-    LoadIconW, MF_BYCOMMAND, MF_CHECKED, MF_ENABLED, MF_GRAYED, MF_UNCHECKED, MSG, PM_REMOVE,
-    PeekMessageW, PostMessageW, RegisterClassExW, RegisterWindowMessageW, SC_CLOSE,
-    SPI_GETHIGHCONTRAST, SPI_GETWHEELSCROLLLINES, SW_HIDE, SW_RESTORE, SW_SHOW, SWP_NOACTIVATE,
-    SWP_NOMOVE, SWP_NOZORDER, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, SetForegroundWindow, SetTimer,
-    SetWindowLongPtrW, SetWindowPos, ShowWindow, SystemParametersInfoW, TranslateAcceleratorW,
-    TranslateMessage, WINDOW_EX_STYLE, WM_CAPTURECHANGED, WM_CHAR, WM_CLOSE, WM_COMMAND,
-    WM_CONTEXTMENU, WM_DESTROY, WM_DPICHANGED, WM_ENTERMENULOOP, WM_GETDPISCALEDSIZE, WM_GETOBJECT,
-    WM_IME_CHAR, WM_IME_COMPOSITION, WM_IME_ENDCOMPOSITION, WM_IME_STARTCOMPOSITION, WM_INITMENU,
+    CS_DBLCLKS, CS_HREDRAW, CS_VREDRAW, CW_USEDEFAULT, CheckMenuItem, CreateWindowExW,
+    DefWindowProcW, DestroyWindow, DispatchMessageW, EnableMenuItem, GWLP_USERDATA, GetClientRect,
+    GetCursorPos, GetForegroundWindow, GetMenu, GetMenuItemCount, GetMenuItemID, GetMessageW,
+    GetWindowLongPtrW, HACCEL, HICON, HMENU, IDC_ARROW, IDI_APPLICATION, IsIconic, IsZoomed,
+    KillTimer, LoadCursorW, LoadIconW, MF_BYCOMMAND, MF_CHECKED, MF_ENABLED, MF_GRAYED,
+    MF_UNCHECKED, MSG, PM_REMOVE, PeekMessageW, PostMessageW, RegisterClassExW,
+    RegisterWindowMessageW, SC_CLOSE, SPI_GETHIGHCONTRAST, SPI_GETWHEELSCROLLLINES, SW_HIDE,
+    SW_RESTORE, SW_SHOW, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOZORDER,
+    SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, SetForegroundWindow, SetTimer, SetWindowLongPtrW,
+    SetWindowPos, ShowWindow, SystemParametersInfoW, TranslateAcceleratorW, TranslateMessage,
+    WINDOW_EX_STYLE, WM_CAPTURECHANGED, WM_CHAR, WM_CLOSE, WM_COMMAND, WM_CONTEXTMENU, WM_DESTROY,
+    WM_DPICHANGED, WM_ENTERMENULOOP, WM_GETDPISCALEDSIZE, WM_GETOBJECT, WM_IME_CHAR,
+    WM_IME_COMPOSITION, WM_IME_ENDCOMPOSITION, WM_IME_STARTCOMPOSITION, WM_INITMENU,
     WM_INITMENUPOPUP, WM_KEYDOWN, WM_KILLFOCUS, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP,
     WM_MOUSEHWHEEL, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NULL, WM_PAINT, WM_SETTINGCHANGE, WM_SIZE,
     WM_SYSCOMMAND, WM_SYSKEYDOWN, WM_TIMER, WNDCLASSEXW, WS_OVERLAPPEDWINDOW, WS_POPUP,
@@ -6343,7 +6344,9 @@ fn register_class(hinstance: HINSTANCE) -> Result<(), HostError> {
     let cursor = unsafe { LoadCursorW(None, IDC_ARROW) }.unwrap_or_default();
     let class = WNDCLASSEXW {
         cbSize: size_of::<WNDCLASSEXW>() as u32,
-        style: CS_HREDRAW | CS_VREDRAW,
+        // CS_DBLCLKS 让系统把同一位置的第二次按下送成 WM_LBUTTONDBLCLK；
+        // 缺少它时双击只会得到两条 WM_LBUTTONDOWN，click_count 永远是 1。
+        style: CS_HREDRAW | CS_VREDRAW | CS_DBLCLKS,
         lpfnWndProc: Some(wndproc),
         hInstance: hinstance,
         hCursor: cursor,
@@ -7470,9 +7473,9 @@ mod tests {
         VK_V, VK_X, VK_Y, VK_Z,
     };
     use windows::Win32::UI::WindowsAndMessaging::{
-        CopyAcceleratorTableW, FindWindowW, GetMenuItemCount, GetMenuItemID, GetMenuState,
-        GetMenuStringW, GetSubMenu, HMENU, IsMenu, MENU_ITEM_FLAGS, MF_BYCOMMAND, MF_BYPOSITION,
-        MF_CHECKED, MF_GRAYED, SendMessageW,
+        CopyAcceleratorTableW, FindWindowW, GCL_STYLE, GetClassLongPtrW, GetMenuItemCount,
+        GetMenuItemID, GetMenuState, GetMenuStringW, GetSubMenu, HMENU, IsMenu, MENU_ITEM_FLAGS,
+        MF_BYCOMMAND, MF_BYPOSITION, MF_CHECKED, MF_GRAYED, SendMessageW,
     };
     use windows::core::{BSTR, HRESULT, Interface, w};
     use zenui_render::{DecorationKind, FontAsset};
@@ -14039,34 +14042,34 @@ mod tests {
     }
 
     #[test]
-    fn a_double_click_message_carries_click_count_two_and_runs_dblclick() {
-        let clicks = Rc::new(Cell::new(0));
+    fn a_posted_double_click_message_carries_click_count_two_and_runs_dblclick() {
+        let counts: Rc<RefCell<Vec<u8>>> = Rc::new(RefCell::new(Vec::new()));
+        let double_counts: Rc<RefCell<Vec<u8>>> = Rc::new(RefCell::new(Vec::new()));
         let doubles = Rc::new(Cell::new(0));
-        let observed = Rc::new(Cell::new(0_u8));
         let mut runtime = Runtime::new();
         runtime
             .declare_windows({
-                let clicks = clicks.clone();
+                let counts = counts.clone();
+                let double_counts = double_counts.clone();
                 let doubles = doubles.clone();
-                let observed = observed.clone();
                 move |catalog| {
-                    let clicks = clicks.clone();
+                    let counts = counts.clone();
+                    let double_counts = double_counts.clone();
                     let doubles = doubles.clone();
-                    let observed = observed.clone();
                     catalog.window(WindowSpec::new(MAIN).primary().sized(320, 240), move |_| {
-                        let clicks = clicks.clone();
+                        let counts = counts.clone();
+                        let double_counts = double_counts.clone();
                         let doubles = doubles.clone();
-                        let observed = observed.clone();
                         view! {
                             <view>
                                 <button
                                     aria:label="twice"
                                     on:click={move |event: &mut ClickEvent| {
-                                        clicks.set(clicks.get() + 1);
-                                        observed.set(event.click_count());
+                                        counts.borrow_mut().push(event.click_count());
                                     }}
-                                    on:dblclick={move |_event: &mut ClickEvent| {
+                                    on:dblclick={move |event: &mut ClickEvent| {
                                         doubles.set(doubles.get() + 1);
+                                        double_counts.borrow_mut().push(event.click_count());
                                     }}
                                 >"Twice"</button>
                             </view>
@@ -14078,28 +14081,32 @@ mod tests {
             .expect("declare the double-click window");
         let mut host = Host::open(runtime, HostConfig::hidden()).expect("open the hidden host");
         host.render().expect("first frame");
-        let (point, scale) = {
-            let snapshot = host.runtime.presentation().expect("snapshot");
-            let scene = host.scene(MAIN).expect("scene");
-            let id = snapshot.find_label("twice").expect("the button").id();
-            let rect = scene.node(id).expect("scene node").rect();
-            (
-                Point::new(rect.x + rect.width / 2.0, rect.y + rect.height / 2.0),
-                scene.viewport().scale(),
-            )
-        };
-        let lparam = pointer_lparam(point, scale);
-        with_main(&mut host, |host, window| {
-            host.pointer_pressed_count(window, lparam, 2)
-        });
-        with_main(&mut host, |host, window| {
-            host.pointer_released(window, lparam)
-        });
-        assert_eq!(clicks.get(), 1);
+
+        let hwnd = host.hwnd(MAIN).expect("a live window");
+        // 安全：查询本宿主窗口已注册的类样式。
+        let class_style = unsafe { GetClassLongPtrW(hwnd, GCL_STYLE) } as u32;
+        assert_ne!(
+            class_style & CS_DBLCLKS.0,
+            0,
+            "the window class opts into WM_LBUTTONDBLCLK delivery"
+        );
+
+        let lparam = public_label_center(&host, MAIN, "twice");
+        post_window_message(&host, MAIN, WM_LBUTTONDOWN, WPARAM(0), lparam);
+        post_window_message(&host, MAIN, WM_LBUTTONUP, WPARAM(0), lparam);
+        post_window_message(&host, MAIN, WM_LBUTTONDBLCLK, WPARAM(0), lparam);
+        post_window_message(&host, MAIN, WM_LBUTTONUP, WPARAM(0), lparam);
+        host.pump().expect("pump the posted double click");
+
         assert_eq!(
-            observed.get(),
-            2,
-            "the click payload carries the message count"
+            counts.borrow().as_slice(),
+            [1, 2],
+            "the posted messages produce one single and one double click"
+        );
+        assert_eq!(
+            double_counts.borrow().as_slice(),
+            [2],
+            "the dblclick payload carries the double-click count"
         );
         assert_eq!(doubles.get(), 1, "the nearest dblclick handler runs once");
     }
