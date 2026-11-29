@@ -408,8 +408,10 @@ impl HostDiagnostic {
 pub enum HostDiagnosticKind {
     /// 宿主自身的可恢复诊断；文本自包含，窗口键另见 [`HostDiagnostic::window`]。
     Note(String),
-    /// 运行时开发诊断：`NonWindowedFor`、`StaleSource`、`CleanupPanicked`
-    /// 或 `MemoValueBinding`（后者的 `suggestion()` 给出 Signal 写法）。
+    /// 运行时开发诊断：`NonWindowedFor`、`StaleSource`、`CleanupPanicked`、
+    /// `MemoValueBinding`（后者的 `suggestion()` 给出 Signal 写法），以及
+    /// 排队窗口/会话请求的 `WindowRequestFailed` 与
+    /// `CloseConfirmationNotShown`。
     Runtime(RuntimeDiagnostic),
 }
 
@@ -1295,9 +1297,10 @@ impl Host {
     /// 这是调用方直接发起的窗口请求。窗口打开失败时错误原样以
     /// [`HostError::Open`] 返回，包括 factory/首帧刷新记录的创建拒绝
     /// （`WindowError::Mount(MountError::Creation(_))`）：窗口没有打开，
-    /// 调用方需要知道原因。消息循环内部没有调用方可以接收错误的路径
-    /// （排队窗口请求、会话动作、显式 close、quit、托盘恢复）改用
-    /// [`cleanup_channel_error`] 只把 cleanup 通道的契约错误降级为诊断。
+    /// 调用方需要知道原因。排队窗口请求、会话动作与 quit 由运行时在结算时
+    /// 记录 [`RuntimeDiagnostic::WindowRequestFailed`]，不经过
+    /// [`cleanup_channel_error`]；只有显式 [`Host::close`] 与托盘恢复仍用它
+    /// 把 cleanup 通道的契约错误降级为窗口诊断。
     ///
     /// 失败的挂载也可能在释放 owner 时产生诊断（例如 cleanup panic）；
     /// 排空发生在错误返回之前，诊断不会跨 turn 残留。
@@ -1693,8 +1696,9 @@ impl Host {
     ///
     /// 行工厂拒绝新的行窗口、行带失效等刷新失败记录在这里：宿主保留
     /// 已提交场景并继续运行（运行时已经把请求回滚到旧窗口）。运行时诊断
-    /// （`NonWindowedFor`、`StaleSource`、`CleanupPanicked`、`MemoValueBinding`）
-    /// 在产生它的 turn
+    /// （`NonWindowedFor`、`StaleSource`、`CleanupPanicked`、`MemoValueBinding`，
+    /// 以及排队窗口/会话请求的 `WindowRequestFailed` 与
+    /// `CloseConfirmationNotShown`）在产生它的 turn
     /// 或生命周期动作结束时追加：运行时只为生命周期动作记录归属（`show`
     /// 挂载、`hide`、关闭与确认协议）；输入/绘制、`WM_CLOSE`/`SC_CLOSE`、
     /// 托盘命令、上下文菜单命令与文件对话框结果等窗口 turn 内的刷新诊断
@@ -1810,24 +1814,12 @@ impl Host {
                 applied += count;
                 check_ready = count > 0;
             }
-            Err(WindowError::Close(CloseError::HandlerPanicked { window, panic })) => {
-                // panic 撤销的 epoch 也会让关闭处理器里登记的 continuation 就绪。
-                // 结算本身是应用级 turn，但错误携带关闭处理器所属的窗口。
-                self.note_window_diagnostic(window, format!("close handler panicked: {panic}"));
-                check_ready = true;
-            }
-            Err(WindowError::Creation(error)) => {
-                self.note_diagnostic(format!("reactive creation rejected: {error}"));
-                // 降级的请求仍可能关闭了确认窗口并解除 close epoch。
-                check_ready = true;
-            }
-            // 排队请求的应用契约违反不是宿主级故障：目标窗口保持关闭，
-            // 记录诊断并继续消息循环。Creation 既可能以顶层
-            // `WindowError::Creation`（handler/cleanup）出现，也可能包在
-            // `Mount` 里（排队 Show 的 factory/首帧刷新）。这与显式
-            // close/quit 的降级策略一致，避免一个应用 bug 结束整个会话。
-            Err(WindowError::Mount(error)) if cleanup_channel_error(&error) => {
-                self.note_diagnostic(format!("window request failed: {error}"));
+            // 排队请求的应用契约违反不是宿主级故障：运行时已经把失败写成
+            // 带窗口归属的诊断，窗口保持失败前状态，消息循环继续。降级的
+            // 请求仍可能关闭了确认窗口并解除 close epoch，因此仍要重驱动
+            // 被挂起的交付。目标级拒绝（`Stale`、`WrongRuntime`、`State`）
+            // 没有诊断承载，仍是宿主级错误。
+            Err(error) if contained_request_error(&error) => {
                 check_ready = true;
             }
             Err(error) => {
@@ -1840,17 +1832,9 @@ impl Host {
                 applied += count;
                 check_ready = check_ready || count > 0;
             }
-            // 会话动作（Show 或 Quit）里的窗口关闭/cleanup 契约违反不是
-            // 宿主级故障：目标窗口已经关闭或保持关闭，记录诊断并继续消息
-            // 循环。消息不点名 quit——同一条通道也承载非 quit 的 Show。
-            Err(SessionError::Window(WindowError::Creation(error))) => {
-                self.note_diagnostic(format!("session window request failed: {error}"));
-                check_ready = true;
-            }
-            Err(SessionError::Window(WindowError::Mount(error)))
-                if cleanup_channel_error(&error) =>
-            {
-                self.note_diagnostic(format!("session window request failed: {error}"));
+            // 会话动作（Show 或 Quit）里的窗口契约违反与排队窗口请求走
+            // 同一条包含路径：运行时记录诊断，宿主继续消息循环。
+            Err(SessionError::Window(error)) if contained_request_error(&error) => {
                 check_ready = true;
             }
             Err(error) => {
@@ -2191,17 +2175,10 @@ impl Host {
                 }
                 self.focus_after_sync = true;
             }
-            Err(WindowError::Close(CloseError::HandlerPanicked { window: _, panic })) => {
-                self.note_window_diagnostic(key, format!("close handler panicked: {panic}"));
-            }
-            Err(WindowError::Creation(error)) => {
-                self.note_window_diagnostic(key, format!("reactive creation rejected: {error}"));
-            }
-            // close handler 里并发的创建/Context/Write 错误已经撤销 epoch，
-            // 窗口保持打开；它不是致命的宿主失败。
-            Err(WindowError::Mount(error)) if cleanup_channel_error(&error) => {
-                self.note_window_diagnostic(key, format!("close handler failed: {error}"));
-            }
+            // 关闭协议、handler/cleanup 与确认窗口 factory 的契约失败都由
+            // `request_close_from` 记录为带窗口归属的诊断；父窗口保持打开
+            // 且可交互。这里不再升级成 `HostError::Close`，消息循环继续。
+            Err(error) if contained_request_error(&error) => {}
             Err(error) => {
                 self.deferred_error.get_or_insert(HostError::Close(error));
             }
@@ -4395,27 +4372,10 @@ impl Host {
                 return Ok(TurnReport::default());
             }
             if let Err(error) = self.runtime.request_close(window.ctx) {
-                match error {
-                    WindowError::Close(CloseError::HandlerPanicked { window: _, panic }) => {
-                        // panic 撤销了 epoch，被挂起的交付同样重新就绪。
-                        self.note_window_diagnostic(
-                            window.ctx.key(),
-                            format!("close handler panicked: {panic}"),
-                        );
-                    }
-                    WindowError::Creation(error) => {
-                        self.note_window_diagnostic(
-                            window.ctx.key(),
-                            format!("reactive creation rejected: {error}"),
-                        );
-                    }
-                    WindowError::Mount(error) if cleanup_channel_error(&error) => {
-                        self.note_window_diagnostic(
-                            window.ctx.key(),
-                            format!("close handler failed: {error}"),
-                        );
-                    }
-                    error => return Err(HostError::Close(error)),
+                // 与 WM_CLOSE 相同：契约失败已经由运行时记录为诊断，父窗口
+                // 保持打开；只有目标级失败才结束消息循环。
+                if !contained_request_error(&error) {
+                    return Err(HostError::Close(error));
                 }
             }
             // 这里同步结算了 Deny，没有经过窗口请求队列；派发结束、窗口重新
@@ -6264,6 +6224,24 @@ fn cleanup_channel_error(error: &MountError) -> bool {
     matches!(
         error,
         MountError::Creation(_) | MountError::Context { .. } | MountError::Write(_)
+    )
+}
+
+/// 排队窗口/会话请求与关闭确认失败是否由运行时诊断承载。
+///
+/// 这些错误只描述应用代码违反窗口契约（factory/首帧刷新失败、关闭协议
+/// 失败、cleanup 通道拒绝），失败后的窗口保持关闭或保持打开；运行时在
+/// 结算时已经写入 [`RuntimeDiagnostic::WindowRequestFailed`] 或
+/// [`RuntimeDiagnostic::CloseConfirmationNotShown`]，宿主不得再把它们升级
+/// 为 `HostError::Close`/`HostError::WindowState`，否则一个应用 bug 会结束
+/// 整个消息循环。目标级拒绝（`Stale`、`WrongRuntime`、`State` 等）不在此列。
+///
+/// 与运行时 `zenui` 的同名分类器必须保持同步：新增或移除受 containment
+/// 的变体时两边一起改。
+fn contained_request_error(error: &WindowError) -> bool {
+    matches!(
+        error,
+        WindowError::Creation(_) | WindowError::Mount(_) | WindowError::Close(_)
     )
 }
 
@@ -17358,13 +17336,124 @@ mod tests {
         );
         let diagnostics = host.take_diagnostics();
         assert!(
-            diagnostics
-                .iter()
-                .filter_map(HostDiagnostic::note)
-                .any(|message| message.contains("reactive creation rejected")),
-            "the creation rejection is surfaced: {diagnostics:?}"
+            diagnostics.iter().any(|diagnostic| {
+                diagnostic.window() == Some("details")
+                    && matches!(
+                        diagnostic.runtime(),
+                        Some(RuntimeDiagnostic::WindowRequestFailed(WindowError::Mount(
+                            MountError::Creation(_)
+                        )))
+                    )
+            }),
+            "the creation rejection is surfaced as a typed diagnostic: {diagnostics:?}"
         );
         assert!(host.runtime.presentation().is_ok(), "the session survives");
+    }
+
+    #[test]
+    fn a_queued_open_with_a_failing_factory_is_a_contained_typed_diagnostic() {
+        let mut runtime = Runtime::new();
+        runtime
+            .declare_windows(|catalog| {
+                catalog.window(WindowSpec::new(MAIN).primary(), |window| {
+                    view! {
+                        <view>
+                            <button
+                                aria:label="open"
+                                on:click={move || {
+                                    window
+                                        .request_show("broken")
+                                        .expect("queue the failing window");
+                                }}
+                            >"Open"</button>
+                        </view>
+                    }
+                })?;
+                catalog.window(WindowSpec::new("broken"), |_| {
+                    Err(MountError::Component("broken factory"))
+                })?;
+                Ok(())
+            })
+            .expect("declare the failing catalog");
+        let mut host = Host::open(runtime, HostConfig::hidden()).expect("open the host");
+        host.render().expect("render the primary window");
+        assert!(host.take_diagnostics().is_empty(), "mounting is clean");
+
+        assert!(
+            click_label_in_result(&mut host, MAIN, "open").is_none(),
+            "a failing queued factory does not end the message loop"
+        );
+        assert!(host.hwnd("broken").is_none(), "the target stays closed");
+        assert!(host.hwnd(MAIN).is_some(), "the source stays open");
+        let diagnostics = host.take_diagnostics();
+        assert!(
+            diagnostics.iter().any(|diagnostic| {
+                diagnostic.window() == Some("broken")
+                    && matches!(
+                        diagnostic.runtime(),
+                        Some(RuntimeDiagnostic::WindowRequestFailed(WindowError::Mount(
+                            MountError::Component("broken factory")
+                        )))
+                    )
+            }),
+            "the queued factory failure is a typed diagnostic: {diagnostics:?}"
+        );
+        host.pump().expect("the message loop continues");
+    }
+
+    #[test]
+    fn a_session_show_with_a_failing_factory_is_a_contained_typed_diagnostic() {
+        let mut runtime = Runtime::new();
+        let session = runtime.session();
+        runtime
+            .declare_windows(move |catalog| {
+                catalog.window(WindowSpec::new(MAIN).primary(), move |_| {
+                    view! {
+                        <view>
+                            <button
+                                aria:label="show"
+                                on:click={move || {
+                                    session
+                                        .request_show("broken")
+                                        .expect("queue the failing session show");
+                                }}
+                            >"Show"</button>
+                        </view>
+                    }
+                })?;
+                catalog.window(WindowSpec::new("broken"), |_| {
+                    Err(MountError::Component("broken factory"))
+                })?;
+                Ok(())
+            })
+            .expect("declare the failing catalog");
+        let mut host = Host::open(runtime, HostConfig::hidden()).expect("open the host");
+        host.render().expect("render the primary window");
+        assert!(host.take_diagnostics().is_empty(), "mounting is clean");
+
+        assert!(
+            click_label_in_result(&mut host, MAIN, "show").is_none(),
+            "a failing session show does not end the message loop"
+        );
+        assert!(host.hwnd("broken").is_none(), "the target stays closed");
+        assert!(
+            host.runtime.session_alive(),
+            "the failing session request does not end the session"
+        );
+        let diagnostics = host.take_diagnostics();
+        assert!(
+            diagnostics.iter().any(|diagnostic| {
+                diagnostic.window() == Some("broken")
+                    && matches!(
+                        diagnostic.runtime(),
+                        Some(RuntimeDiagnostic::WindowRequestFailed(WindowError::Mount(
+                            MountError::Component("broken factory")
+                        )))
+                    )
+            }),
+            "the session show failure is a typed diagnostic: {diagnostics:?}"
+        );
+        host.pump().expect("the message loop continues");
     }
 
     #[test]
@@ -17465,11 +17554,16 @@ mod tests {
         assert!(host.windows[MAIN].enabled, "deny restores parent input");
         let diagnostics = host.take_diagnostics();
         assert!(
-            diagnostics
-                .iter()
-                .filter_map(HostDiagnostic::note)
-                .any(|message| message.contains("reactive creation rejected")),
-            "the cleanup rejection is surfaced: {diagnostics:?}"
+            diagnostics.iter().any(|diagnostic| {
+                diagnostic.window() == Some(MAIN)
+                    && matches!(
+                        diagnostic.runtime(),
+                        Some(RuntimeDiagnostic::WindowRequestFailed(
+                            WindowError::Creation(_)
+                        ))
+                    )
+            }),
+            "the cleanup rejection is surfaced as a typed diagnostic: {diagnostics:?}"
         );
     }
 
@@ -17511,14 +17605,16 @@ mod tests {
         );
         let diagnostics = host.take_diagnostics();
         assert!(
-            diagnostics
-                .iter()
-                .filter_map(HostDiagnostic::note)
-                .any(|message| {
-                    message.contains("session window request failed")
-                        && message.contains("owner cleanup")
-                }),
-            "the quit cleanup rejection is surfaced: {diagnostics:?}"
+            diagnostics.iter().any(|diagnostic| {
+                diagnostic.window().is_none()
+                    && matches!(
+                        diagnostic.runtime(),
+                        Some(RuntimeDiagnostic::WindowRequestFailed(
+                            WindowError::Creation(_)
+                        ))
+                    )
+            }),
+            "the quit cleanup rejection is surfaced as a typed diagnostic: {diagnostics:?}"
         );
     }
 
@@ -17562,7 +17658,7 @@ mod tests {
     }
 
     #[test]
-    fn an_owner_cleanup_write_during_quit_is_a_diagnostic_and_closes_native_windows() {
+    fn an_owner_cleanup_signal_set_fault_during_quit_is_a_diagnostic_and_closes_native_windows() {
         let mut runtime = Runtime::new();
         let session = runtime.session();
         runtime
@@ -17598,16 +17694,24 @@ mod tests {
         );
         let diagnostics = host.take_diagnostics();
         assert!(
-            diagnostics
-                .iter()
-                .filter_map(HostDiagnostic::note)
-                .any(|message| message.contains("session window request failed")),
-            "the quit cleanup write fault is surfaced: {diagnostics:?}"
+            diagnostics.iter().any(|diagnostic| {
+                diagnostic.window().is_none()
+                    && matches!(
+                        diagnostic.runtime(),
+                        Some(RuntimeDiagnostic::WindowRequestFailed(WindowError::Mount(
+                            MountError::Context {
+                                operation: "Signal::set",
+                                ..
+                            }
+                        )))
+                    )
+            }),
+            "the quit cleanup fault is surfaced as a typed diagnostic: {diagnostics:?}"
         );
     }
 
     #[test]
-    fn a_close_handler_write_is_a_diagnostic_and_keeps_native_state_synced() {
+    fn a_close_handler_signal_set_fault_is_a_diagnostic_and_keeps_native_state_synced() {
         const CONFIRM: &str = "confirm";
         let mut runtime = Runtime::new();
         runtime
@@ -17658,16 +17762,21 @@ mod tests {
         );
         let diagnostics = host.take_diagnostics();
         assert!(
-            diagnostics
-                .iter()
-                .filter_map(HostDiagnostic::note)
-                .any(|message| message.contains("close handler failed")),
-            "the close-handler write fault is surfaced: {diagnostics:?}"
+            diagnostics.iter().any(|diagnostic| {
+                diagnostic.window() == Some(MAIN)
+                    && matches!(
+                        diagnostic.runtime(),
+                        Some(RuntimeDiagnostic::WindowRequestFailed(WindowError::Mount(
+                            MountError::Context { .. }
+                        )))
+                    )
+            }),
+            "the close-handler cleanup fault is surfaced as a typed diagnostic: {diagnostics:?}"
         );
     }
 
     #[test]
-    fn an_escape_deny_with_a_writing_confirmation_cleanup_is_a_close_handler_diagnostic() {
+    fn an_escape_deny_with_a_signal_set_confirmation_cleanup_is_a_close_handler_diagnostic() {
         const CONFIRM: &str = "confirm";
         let mut runtime = Runtime::new();
         runtime
@@ -17727,12 +17836,150 @@ mod tests {
         );
         let diagnostics = host.take_diagnostics();
         assert!(
-            diagnostics
-                .iter()
-                .filter_map(HostDiagnostic::note)
-                .any(|message| message.contains("close handler failed")),
-            "the confirmation cleanup write is surfaced: {diagnostics:?}"
+            diagnostics.iter().any(|diagnostic| {
+                diagnostic.window() == Some(CONFIRM)
+                    && matches!(
+                        diagnostic.runtime(),
+                        Some(RuntimeDiagnostic::WindowRequestFailed(WindowError::Mount(
+                            MountError::Context {
+                                operation: "Signal::set",
+                                ..
+                            }
+                        )))
+                    )
+            }),
+            "the confirmation cleanup fault is surfaced as a typed diagnostic: {diagnostics:?}"
         );
+    }
+
+    #[test]
+    fn a_pending_close_without_a_confirmation_keeps_the_parent_open_and_enabled() {
+        const CONFIRM: &str = "confirm";
+        let mut runtime = Runtime::new();
+        runtime
+            .declare_windows(|catalog| {
+                catalog.window(
+                    WindowSpec::new(MAIN)
+                        .primary()
+                        .close_policy(ClosePolicy::Confirm),
+                    |window| {
+                        window
+                            .on_close(|_| CloseOutcome::Pending)
+                            .expect("register the silent close handler");
+                        view! { <view><text>"parent"</text></view> }
+                    },
+                )?;
+                catalog.window(WindowSpec::new(CONFIRM).confirmation_for(MAIN), |_| {
+                    view! { <view><text>"confirm"</text></view> }
+                })?;
+                Ok(())
+            })
+            .expect("declare the confirmation catalog");
+        let mut host = Host::open(runtime, HostConfig::hidden()).expect("open the host");
+        host.render().expect("render the primary window");
+        let parent = host.windows[MAIN].ctx;
+        assert!(host.take_diagnostics().is_empty(), "mounting is clean");
+
+        assert!(
+            dispatch_msg_in(
+                &mut host,
+                MAIN,
+                MSG {
+                    message: WM_CLOSE,
+                    ..Default::default()
+                },
+            )
+            .is_none(),
+            "a Pending close without a confirmation does not end the message loop"
+        );
+        assert!(host.hwnd(MAIN).is_some(), "the parent stays open");
+        assert!(host.hwnd(CONFIRM).is_none(), "no confirmation was shown");
+        assert!(host.windows[MAIN].enabled, "the parent is re-enabled");
+        assert!(
+            host.runtime.window_accepts_input(parent),
+            "the fail-closed close releases the epoch"
+        );
+        let diagnostics = host.take_diagnostics();
+        assert!(
+            diagnostics.iter().any(|diagnostic| {
+                matches!(
+                    diagnostic.runtime(),
+                    Some(RuntimeDiagnostic::CloseConfirmationNotShown { window, key })
+                        if *window == parent.activation_id() && key == MAIN
+                )
+            }),
+            "the fail-closed close reports CloseConfirmationNotShown: {diagnostics:?}"
+        );
+        host.pump().expect("the message loop continues");
+    }
+
+    #[test]
+    fn a_confirmation_factory_failure_keeps_the_parent_open_and_enabled() {
+        const CONFIRM: &str = "confirm";
+        let mut runtime = Runtime::new();
+        runtime
+            .declare_windows(|catalog| {
+                catalog.window(
+                    WindowSpec::new(MAIN)
+                        .primary()
+                        .close_policy(ClosePolicy::Confirm),
+                    |window| {
+                        window
+                            .on_close(move |_| {
+                                window.request_show(CONFIRM).expect("show the confirmation");
+                                CloseOutcome::Pending
+                            })
+                            .expect("register the close handler");
+                        view! { <view><text>"parent"</text></view> }
+                    },
+                )?;
+                catalog.window(WindowSpec::new(CONFIRM).confirmation_for(MAIN), |_| {
+                    Err(MountError::Component("confirm factory"))
+                })?;
+                Ok(())
+            })
+            .expect("declare the confirmation catalog");
+        let mut host = Host::open(runtime, HostConfig::hidden()).expect("open the host");
+        host.render().expect("render the primary window");
+        let parent = host.windows[MAIN].ctx;
+        assert!(host.take_diagnostics().is_empty(), "mounting is clean");
+
+        assert!(
+            dispatch_msg_in(
+                &mut host,
+                MAIN,
+                MSG {
+                    message: WM_CLOSE,
+                    ..Default::default()
+                },
+            )
+            .is_none(),
+            "a failing confirmation factory does not end the message loop"
+        );
+        assert!(host.hwnd(MAIN).is_some(), "the parent stays open");
+        assert!(
+            host.hwnd(CONFIRM).is_none(),
+            "the confirmation stays closed"
+        );
+        assert!(host.windows[MAIN].enabled, "the parent is re-enabled");
+        assert!(
+            host.runtime.window_accepts_input(parent),
+            "the aborted epoch accepts input again"
+        );
+        let diagnostics = host.take_diagnostics();
+        assert!(
+            diagnostics.iter().any(|diagnostic| {
+                diagnostic.window() == Some(MAIN)
+                    && matches!(
+                        diagnostic.runtime(),
+                        Some(RuntimeDiagnostic::WindowRequestFailed(WindowError::Mount(
+                            MountError::Component("confirm factory")
+                        )))
+                    )
+            }),
+            "the confirmation factory failure is a typed diagnostic: {diagnostics:?}"
+        );
+        host.pump().expect("the message loop continues");
     }
 
     #[test]
@@ -18136,7 +18383,7 @@ mod tests {
     }
 
     #[test]
-    fn a_settle_error_after_deny_still_redrives_the_delayed_delivery() {
+    fn a_contained_settle_failure_after_deny_still_redrives_the_delayed_delivery() {
         let (mut host, written, runs) = open_redrive_error_host();
         let task = host
             .runtime
@@ -18170,17 +18417,28 @@ mod tests {
         );
 
         // Deny 与失败的 show 在同一个结算里：回复先应用并解除 epoch，后面的
-        // show 报错；错误不能吞掉已经就绪的交付。
-        let error = click_label_in_result(&mut host, "confirm", "Deny")
-            .expect("the failing show is reported");
-        assert!(matches!(
-            error,
-            HostError::WindowState(WindowError::Mount(MountError::Component("boom")))
-        ));
+        // show 失败成为诊断；失败不能吞掉已经就绪的交付，也不能结束循环。
+        assert!(
+            click_label_in_result(&mut host, "confirm", "Deny").is_none(),
+            "the failing show is downgraded to a diagnostic"
+        );
+        let diagnostics = host.take_diagnostics();
+        assert!(
+            diagnostics.iter().any(|diagnostic| {
+                diagnostic.window() == Some("boom")
+                    && matches!(
+                        diagnostic.runtime(),
+                        Some(RuntimeDiagnostic::WindowRequestFailed(WindowError::Mount(
+                            MountError::Component("boom")
+                        )))
+                    )
+            }),
+            "the failed show is a typed diagnostic: {diagnostics:?}"
+        );
         assert_eq!(
             runs.load(Ordering::SeqCst),
             1,
-            "the resolved epoch still delivers despite the later error"
+            "the resolved epoch still delivers despite the later failure"
         );
         assert_eq!(delivered_text(&host), "delivered 7");
         assert_eq!(host.runtime.task_status(task), Some(TaskStatus::Delivered));
@@ -18924,10 +19182,15 @@ mod tests {
         );
         let diagnostics = host.take_diagnostics();
         assert!(
-            diagnostics
-                .iter()
-                .filter_map(HostDiagnostic::note)
-                .any(|message| message.contains("close boom")),
+            diagnostics.iter().any(|diagnostic| {
+                diagnostic.window() == Some(MAIN)
+                    && matches!(
+                        diagnostic.runtime(),
+                        Some(RuntimeDiagnostic::WindowRequestFailed(WindowError::Close(
+                            CloseError::HandlerPanicked { panic, .. }
+                        ))) if panic.message().contains("close boom")
+                    )
+            }),
             "the panic is surfaced: {diagnostics:?}"
         );
         assert!(host.hwnd(MAIN).is_some(), "the parent stays open");
@@ -21886,9 +22149,12 @@ mod tests {
         assert!(
             diagnostics.iter().any(|diagnostic| {
                 diagnostic.window() == Some(MAIN)
-                    && diagnostic
-                        .note()
-                        .is_some_and(|message| message.contains("queued close boom"))
+                    && matches!(
+                        diagnostic.runtime(),
+                        Some(RuntimeDiagnostic::WindowRequestFailed(WindowError::Close(
+                            CloseError::HandlerPanicked { panic, .. }
+                        ))) if panic.message().contains("queued close boom")
+                    )
             }),
             "the settlement keeps the handler's window key: {diagnostics:?}"
         );
@@ -22971,11 +23237,16 @@ mod tests {
         );
         let diagnostics = host.take_diagnostics();
         assert!(
-            diagnostics
-                .iter()
-                .filter_map(HostDiagnostic::note)
-                .any(|message| message.contains("session window request failed")),
-            "the session rejection is surfaced: {diagnostics:?}"
+            diagnostics.iter().any(|diagnostic| {
+                diagnostic.window() == Some("bad")
+                    && matches!(
+                        diagnostic.runtime(),
+                        Some(RuntimeDiagnostic::WindowRequestFailed(WindowError::Mount(
+                            MountError::Creation(_)
+                        )))
+                    )
+            }),
+            "the session rejection is surfaced as a typed diagnostic: {diagnostics:?}"
         );
         assert!(
             diagnostics

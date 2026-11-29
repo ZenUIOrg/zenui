@@ -3,6 +3,7 @@
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
+use zenui::RuntimeDiagnostic;
 use zenui::prelude::*;
 use zenui_demo::{TodoApp, TodoState};
 
@@ -132,6 +133,82 @@ fn show_retries_after_a_factory_failure() {
             .elements()
             .any(|element| element.text() == "recovered")
     );
+}
+
+#[test]
+fn a_queued_show_factory_failure_is_a_typed_diagnostic_and_does_not_block_later_requests() {
+    let opened = Rc::new(Cell::new(0));
+    let opened_details = opened.clone();
+    let mut app = Runtime::new();
+    app.declare_windows(move |catalog| {
+        catalog.window(WindowSpec::new("main").primary(), |window| {
+            view! {
+                <view>
+                    <button
+                        aria:label="open-broken"
+                        on:click={move || {
+                            window
+                                .request_show("broken")
+                                .expect("queue the failing window");
+                        }}
+                    >"Broken"</button>
+                    <button
+                        aria:label="open-details"
+                        on:click={move || {
+                            window
+                                .request_show("details")
+                                .expect("queue the details window");
+                        }}
+                    >"Details"</button>
+                </view>
+            }
+        })?;
+        catalog.window(WindowSpec::new("broken"), |_| {
+            Err(MountError::Component("broken factory"))
+        })?;
+        catalog.window(WindowSpec::new("details"), move |_| {
+            opened_details.set(opened_details.get() + 1);
+            view! { <text>"details"</text> }
+        })?;
+        Ok(())
+    })
+    .expect("catalog");
+    let main = app.show("main").expect("show main");
+    assert!(app.take_diagnostics().is_empty(), "mounting is clean");
+
+    app.click_label("open-broken")
+        .expect("queue the failing show");
+    app.click_label("open-details")
+        .expect("queue the details show");
+    let error = app
+        .apply_window_requests()
+        .expect_err("the failed factory remains an entry-level typed error");
+    assert_eq!(
+        error,
+        WindowError::Mount(MountError::Component("broken factory"))
+    );
+    assert!(app.window_alive(main), "the source window is unaffected");
+    assert_eq!(
+        opened.get(),
+        1,
+        "settlement continues with the later queued request"
+    );
+    assert_eq!(app.windows().len(), 2);
+
+    let diagnostics = app.take_diagnostics_with_windows();
+    assert!(
+        diagnostics.iter().any(|(window, diagnostic)| {
+            *window == Some("broken")
+                && matches!(
+                    diagnostic,
+                    RuntimeDiagnostic::WindowRequestFailed(WindowError::Mount(
+                        MountError::Component(message)
+                    )) if *message == "broken factory"
+                )
+        }),
+        "the queued factory failure is a typed, window-attributed diagnostic: {diagnostics:?}"
+    );
+    assert!(app.presentation().is_ok(), "the runtime remains usable");
 }
 
 #[test]
