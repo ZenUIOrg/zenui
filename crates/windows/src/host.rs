@@ -129,6 +129,11 @@ const WHEEL_NOTCH_UNITS: i64 = 120;
 /// ADR-0010 的一行逻辑像素高度。
 const WHEEL_LINE_HEIGHT: i64 = 24;
 
+/// 一个宿主回合里最多交付的轮数。轮与轮之间结算请求；就绪状态由结算或
+/// continuation 新登记产生。达到上限时剩余 step 走私有重驱动消息，消息循环
+/// 先处理输入与唤醒，不会被无界的任务链饿死。
+const MAX_DELIVERY_ROUNDS: usize = 8;
+
 /// 当前系统设置的滚轮行数。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum WheelLines {
@@ -2028,10 +2033,6 @@ impl Host {
     }
 
     fn drive_and_settle_inner(&mut self) -> Result<(), HostError> {
-        /// 一个宿主回合里最多交付的轮数。轮与轮之间结算请求；就绪状态由
-        /// 结算或 continuation 新登记产生。达到上限时剩余 step 走私有重驱动
-        /// 消息，消息循环先处理输入与唤醒，不会被无界的任务链饿死。
-        const MAX_DELIVERY_ROUNDS: usize = 8;
         let mut delivered = 0;
         let mut failed = false;
         let mut settle_error = None;
@@ -7125,7 +7126,7 @@ mod tests {
     use std::cell::{Cell, RefCell};
     use std::rc::Rc;
     use std::sync::Mutex;
-    use std::sync::atomic::AtomicUsize;
+    use std::sync::atomic::{AtomicU32, AtomicUsize};
     use std::time::{Duration, Instant};
     use windows::Win32::Graphics::Gdi::ClientToScreen;
     use windows::Win32::System::Com::SAFEARRAY;
@@ -17043,8 +17044,15 @@ mod tests {
     ///
     /// 建立待决关闭并清空 worker 唤醒后，任务交付被 epoch 挂起；后续测试用
     /// 不同的输入路径解除 epoch，验证交付只发生一次或按矩阵丢弃。
-    fn suspended_delivery_host() -> (Host, Signal<u32>, &'static AtomicUsize, Task<u32>) {
+    fn suspended_delivery_host() -> (
+        Host,
+        Signal<u32>,
+        &'static AtomicU32,
+        &'static AtomicUsize,
+        Task<u32>,
+    ) {
         let (mut host, written, runs) = open_confirm_task_host();
+        let landed = leak(AtomicU32::new(0));
         let task = host
             .runtime
             .spawn_task(host.windows[MAIN].ctx.task_scope(), |_| 7u32)
@@ -17053,6 +17061,9 @@ mod tests {
             .task_done(task, move |value| {
                 runs.fetch_add(1, Ordering::SeqCst);
                 written.set(value);
+                // continuation 正常返回不代表写入成功（Signal::set 只记录
+                // fault）；在交付回合读回已提交值，供隐藏父窗口的测试断言。
+                landed.store(written.get(), Ordering::SeqCst);
                 Ok(())
             })
             .expect("register the continuation");
@@ -17077,20 +17088,23 @@ mod tests {
             !host.runtime.has_ready_delivery(),
             "the pending epoch suspends the delivery"
         );
-        (host, written, runs, task)
+        (host, written, landed, runs, task)
     }
 
     #[test]
     fn hiding_the_pending_parent_redrives_the_suspended_delivery() {
-        let (mut host, _written, runs, task) = suspended_delivery_host();
+        let (mut host, _written, landed, runs, task) = suspended_delivery_host();
         host.hide(MAIN).expect("hide the pending parent");
         assert_eq!(
             runs.load(Ordering::SeqCst),
             1,
             "hide settles the epoch as Deny and redrives the delivery"
         );
-        // 父窗口隐藏后不再有可读的呈现文本；continuation 成功完成并由
-        // 任务状态 Delivered 证明模型写入落地。
+        assert_eq!(
+            landed.load(Ordering::SeqCst),
+            7,
+            "the continuation read the committed model write back"
+        );
         assert_eq!(host.runtime.task_status(task), Some(TaskStatus::Delivered));
         assert!(!host.runtime.has_ready_delivery());
         assert!(
@@ -17117,12 +17131,17 @@ mod tests {
 
     #[test]
     fn closing_the_pending_parent_discards_the_suspended_delivery() {
-        let (mut host, _written, runs, task) = suspended_delivery_host();
+        let (mut host, _written, landed, runs, task) = suspended_delivery_host();
         host.close(MAIN).expect("close the pending group");
         assert_eq!(
             runs.load(Ordering::SeqCst),
             0,
             "a direct close releases the window before the delivery runs"
+        );
+        assert_eq!(
+            landed.load(Ordering::SeqCst),
+            0,
+            "discarding never writes the model"
         );
         assert_eq!(
             host.runtime.task_status(task),
@@ -17140,7 +17159,7 @@ mod tests {
 
     #[test]
     fn the_confirmation_x_redrives_the_suspended_delivery() {
-        let (mut host, _written, runs, task) = suspended_delivery_host();
+        let (mut host, _written, landed, runs, task) = suspended_delivery_host();
         send_msg_in(
             &mut host,
             "confirm",
@@ -17157,6 +17176,7 @@ mod tests {
             "the confirmation X resolves the epoch and redrives"
         );
         assert_eq!(delivered_text(&host), "delivered 7");
+        assert_eq!(landed.load(Ordering::SeqCst), 7);
         assert_eq!(host.runtime.task_status(task), Some(TaskStatus::Delivered));
         assert!(!host.runtime.has_ready_delivery());
         assert!(!host.wake.is_pending());
@@ -17164,7 +17184,7 @@ mod tests {
 
     #[test]
     fn the_confirmation_system_close_redrives_the_suspended_delivery() {
-        let (mut host, _written, runs, task) = suspended_delivery_host();
+        let (mut host, _written, landed, runs, task) = suspended_delivery_host();
         send_msg_in(
             &mut host,
             "confirm",
@@ -17182,6 +17202,7 @@ mod tests {
             "SC_CLOSE resolves the epoch and redrives"
         );
         assert_eq!(delivered_text(&host), "delivered 7");
+        assert_eq!(landed.load(Ordering::SeqCst), 7);
         assert_eq!(host.runtime.task_status(task), Some(TaskStatus::Delivered));
         assert!(!host.runtime.has_ready_delivery());
         assert!(!host.wake.is_pending());
@@ -17189,7 +17210,7 @@ mod tests {
 
     #[test]
     fn the_confirmation_escape_redrives_the_suspended_delivery() {
-        let (mut host, _written, runs, task) = suspended_delivery_host();
+        let (mut host, _written, landed, runs, task) = suspended_delivery_host();
         send_msg_in(
             &mut host,
             "confirm",
@@ -17210,6 +17231,7 @@ mod tests {
             "the synchronously settled Deny redrives the suspended delivery"
         );
         assert_eq!(delivered_text(&host), "delivered 7");
+        assert_eq!(landed.load(Ordering::SeqCst), 7);
         assert_eq!(host.runtime.task_status(task), Some(TaskStatus::Delivered));
         assert!(!host.runtime.has_ready_delivery());
         assert!(
@@ -17487,7 +17509,7 @@ mod tests {
     /// 测试创建大量原生 surface。
     #[test]
     fn the_delivery_round_cap_posts_a_redrive_that_delivers_the_rest() {
-        const COUNT: usize = 8;
+        const COUNT: usize = MAX_DELIVERY_ROUNDS;
         let parents: Vec<&'static str> = (0..COUNT)
             .map(|index| &*Box::leak(format!("chain-{index}").into_boxed_str()))
             .collect();
@@ -17610,7 +17632,7 @@ mod tests {
         assert_eq!(
             *runs.borrow(),
             (0..(COUNT - 1) as u32).collect::<Vec<_>>(),
-            "the cap stops the chain after eight rounds"
+            "the cap stops the chain after MAX_DELIVERY_ROUNDS rounds"
         );
         assert!(
             host.runtime.has_ready_delivery(),
