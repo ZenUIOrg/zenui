@@ -12,9 +12,10 @@
 //! 内产生的真实写入仍到达已挂载编辑器并把它结算到已提交值，之后的编辑
 //! 不会以过期本地文本覆盖模型；turn 之外的直接等值写入经 `refresh()`
 //! 落实后也不结算上一 turn 遗留的本地文本；删除行后已结算的挂载绑定报
-//! `FieldMissing` 并保留最后已提交值，待结算编辑（其 turn 已运行到值阶段）
-//! 按 ADR-0019 投递滞后保留本地文本直到卸载；编辑所在 turn 在值阶段之前
-//! 失败时，之后的删除把残留文本按外部替换处理；删除帧的值阶段之后丢弃行
+//! `FieldMissing` 并保留最后已提交值；命令无错误完成的待结算编辑按
+//! ADR-0019 投递滞后保留本地文本直到卸载，编辑所在命令以错误结束（值阶段
+//! 之前或之后）或处理器 panic 时，之后的删除把残留文本按外部替换处理；
+//! 删除帧的值阶段之后丢弃行
 //! 写入历史（值阶段未完成时保留到重试，结构错误不阻止已完成的清理）；卸载
 //! 最后一个编辑器时回收字段写入尝试（Store 继续存活），仍服务普通绑定的
 //! 失效代数保留到最后一个消费者离开；同键重建只得到新 `RowId`，旧句柄与
@@ -803,6 +804,121 @@ fn a_later_turn_deletion_after_a_pre_value_stage_failure_does_not_keep_the_local
         editor_text(&app, "pre-value editor").as_deref(),
         Some("alpha"),
         "an edit whose turn failed before the value stage is not delivery lag: the later deletion applies the last committed value"
+    );
+}
+
+/// 编辑所在的命令在值阶段之后失败（`on:input` 插入一条 factory 会失败的
+/// 新行）：值阶段先按投递滞后保留 `alphaX`，随后结构阶段让整条命令以
+/// 错误结束。放弃边界是命令是否以错误结束，而不是值阶段是否运行；之后
+/// turn 的删除因此把残留文本按外部替换处理，显示最后已提交值并报告
+/// `MissingRow`——不会按投递滞后保留到卸载。
+#[component]
+fn PostValueStageStructureFailureThenDelete(
+    store: RowStore<Note>,
+    row: RowId,
+    armed: Rc<Cell<bool>>,
+) -> MountResult<MountPlan> {
+    let rows = store.rows(AllNotes)?;
+    let text = store.field::<String>(row, TEXT);
+    let write = store.clone();
+    let arm = Rc::clone(&armed);
+    let factory_armed = Rc::clone(&armed);
+    let delete = store.clone();
+    view! {
+        <view>
+            <button aria:label="delete after post-value fault" on:click={move || {
+                delete.remove(row).expect("delete the edited row");
+            }}>"Delete"</button>
+            <text-input
+                aria:label="post-value editor"
+                value={text}
+                on:input={move |_value: String| {
+                    arm.set(true);
+                    write
+                        .insert(note(3, "gamma"))
+                        .expect("insert the failing row");
+                }}
+            />
+            <For each={rows} key={|note: &Note| note.key}>
+                {move |row: RowView<Note>| {
+                    if factory_armed.get() {
+                        return Err(MountError::Component("post-value structure boom"));
+                    }
+                    view! {
+                        <text aria:label={once(format!("post-value row {}", row.key()))}>
+                            {row.field::<String>(TEXT)}
+                        </text>
+                    }
+                }}
+            </For>
+        </view>
+    }
+}
+
+#[test]
+fn a_post_value_stage_command_failure_abandons_the_pending_edit() {
+    let store = note_store();
+    let row = insert(&store, note(1, "alpha"));
+    let armed = Rc::new(Cell::new(false));
+    let mut app = Runtime::new();
+    app.mount({
+        let store = store.clone();
+        let armed = Rc::clone(&armed);
+        move || {
+            view! {
+                <PostValueStageStructureFailureThenDelete
+                    store={store}
+                    row={row}
+                    armed={armed}
+                />
+            }
+        }
+    })
+    .expect("mount the post-value structure failure host");
+    let node = editor_node(&app, "post-value editor");
+    app.focus_node(node).expect("focus the editor");
+    app.set_caret_node(node, 5).expect("caret at the end");
+
+    let report = app
+        .type_text_node(node, "X")
+        .expect("the structure error stays in the turn report");
+    assert!(
+        report
+            .errors()
+            .iter()
+            .any(|error| matches!(error, TurnError::FactoryFailed(_))),
+        "the structure pass fails after the value stage: {:?}",
+        report.errors()
+    );
+    assert_eq!(
+        editor_text(&app, "post-value editor").as_deref(),
+        Some("alphaX"),
+        "the value stage completed first and kept the local text as delivery lag"
+    );
+    assert_eq!(
+        store.get(row).expect("the row").text,
+        "alpha",
+        "the local edit was never committed"
+    );
+
+    // 停止结构故障，让删除 turn 的 flush 正常完成。
+    armed.set(false);
+    let report = app
+        .click_label("delete after post-value fault")
+        .expect("the deletion turn completes");
+    assert!(
+        report.errors().iter().any(|error| matches!(
+            error,
+            TurnError::FieldFault(ReadFault::FieldMissing(FieldError::MissingRow(missing)))
+                if *missing == row
+        )),
+        "the deleted row is reported as MissingRow: {:?}",
+        report.errors()
+    );
+    assert_eq!(
+        editor_text(&app, "post-value editor").as_deref(),
+        Some("alpha"),
+        "a command that failed after the value stage is abandoned: the later deletion applies the last committed value"
     );
 }
 

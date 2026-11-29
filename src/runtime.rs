@@ -18786,6 +18786,11 @@ mod field_attempt_tests {
     /// 记入持久隔离集合。公开 API 的 Todo 删除必然带成员迁移（存活行至少
     /// 属于 `All`），构造不出空 membership；这里直接向提交日志记录一条只有
     /// `removed` 的 Todo 提交，单独固定删除行记录路径。
+    ///
+    /// 只有 `pending_quarantine_rows` 含该行是独立 pin：失败的 flush 仍保留
+    /// 提交日志，`quarantined_rows()` 只是同一集合的派生视图，
+    /// `pending_quarantine_stores` 为空说明本提交没有成员迁移；后两条是
+    /// 一致性观察，不是互相独立的回归证据。
     #[test]
     fn a_todo_removal_without_membership_is_recorded_in_the_persistent_quarantine() {
         let store = attempt_store();
@@ -18825,27 +18830,162 @@ mod field_attempt_tests {
         );
         assert!(
             state.pending_quarantine_stores.is_empty(),
-            "no store-level membership quarantine is involved"
+            "consistency: the commit carries no membership change"
         );
         assert!(
             state.quarantined_rows().contains(&row),
-            "the removed row stays quarantined after the failed flush"
+            "consistency: the derived quarantine view contains the same row"
+        );
+    }
+
+    /// 编辑所在命令在值阶段之前失败时，`finish_command` 的错误必须清掉
+    /// 派发的 turn epoch 与在途记录：之后 turn 的删除按外部替换分类
+    /// （trace 为 `ExternalReset`），而不是残留 turn epoch 造成的
+    /// `Settlement`。删掉 abort 调用时本用例失败。
+    #[component]
+    fn PreValueStageAbortEditor(
+        store: RowStore<AttemptNote>,
+        row: RowId,
+    ) -> MountResult<MountPlan> {
+        let text = store.field::<String>(row, TEXT);
+        let trip = signal(false);
+        let sink = signal(0u32);
+        let probe = memo(move || {
+            if trip.get() {
+                // Memo 阶段写 Signal 非法：本轮 flush 在值阶段之前失败。
+                sink.set(0);
+            }
+            String::from("probe")
+        });
+        let write = store.clone();
+        view! {
+            <view>
+                <text aria:label="abort probe">{probe}</text>
+                <button aria:label="abort delete" on:click={move || {
+                    // 先停止故障，让删除 turn 的 flush 完成值阶段。
+                    trip.set(false);
+                    write.remove(row).expect("delete the edited row");
+                }}>"Delete"</button>
+                <text-input
+                    aria:label="abort editor"
+                    value={text}
+                    on:input={move |_value: String| trip.set(true)}
+                />
+            </view>
+        }
+    }
+
+    #[test]
+    fn a_pre_value_stage_command_failure_aborts_the_dispatch_trace() {
+        let store = attempt_store();
+        let row = insert_note(&store, "alpha");
+        let mut app = Runtime::new();
+        app.mount({
+            let store = store.clone();
+            move || view! { <PreValueStageAbortEditor store={store} row={row} /> }
+        })
+        .expect("mount the pre-value abort host");
+        let input = input_node(&app, "abort editor");
+        app.focus_node(input).expect("focus the editor");
+        app.set_caret_node(input, 5).expect("caret at the end");
+
+        let report = app
+            .type_text_node(input, "X")
+            .expect("the memo fault stays in the turn report");
+        assert!(
+            report.errors().iter().any(|error| matches!(
+                error,
+                TurnError::Reactive(ReactiveError::Context {
+                    operation: "Signal::set",
+                    ..
+                })
+            )),
+            "the edit's flush ends before the value stage: {:?}",
+            report.errors()
+        );
+        assert_eq!(
+            input_text(&app, "abort editor").as_deref(),
+            Some("alphaX"),
+            "the failed turn leaves the residual local text on screen"
+        );
+
+        let report = app
+            .click_label("abort delete")
+            .expect("the deletion turn completes");
+        assert!(
+            report.errors().iter().any(|error| matches!(
+                error,
+                TurnError::FieldFault(ReadFault::FieldMissing(FieldError::MissingRow(missing)))
+                    if *missing == row
+            )),
+            "the deleted row is reported as MissingRow: {:?}",
+            report.errors()
+        );
+        assert_eq!(
+            input_text(&app, "abort editor").as_deref(),
+            Some("alpha"),
+            "the abandoned dispatch is an external reset, not delivery lag"
+        );
+
+        let events: Vec<TextTrace> = app.state.borrow().text_trace.iter().copied().collect();
+        let origin = match events.first().copied() {
+            Some(TextTrace::Remount { origin }) => origin,
+            other => panic!("the first event is the mount: {other:?}"),
+        };
+        assert_eq!(
+            events,
+            [
+                TextTrace::Remount { origin },
+                TextTrace::LocalEdit {
+                    origin,
+                    revision: 1,
+                },
+                TextTrace::ExternalReset {
+                    origin,
+                    revision: 1,
+                },
+            ],
+            "the deletion resets externally instead of settling a stale turn epoch"
         );
     }
 
     /// 失败的窗口挂载是“最后一棵树”上的失败：abort 之后没有绑定会再运行
-    /// 刷新 step 0/值阶段，等值提交必须在入口立即结算，否则会留到 runtime
-    /// 结束。仍存活的其它树需要这份日志，测试见下一个用例。
+    /// 刷新 step 0/值阶段，等值提交、排队删除与隔离集合必须在入口立即
+    /// 结算，否则会留到 runtime 结束；反复失败的打开不得累积这些状态。
+    /// 仍存活的其它树需要这份日志，测试见
+    /// `a_failed_open_keeps_the_commit_log_for_the_surviving_tree`。
     #[test]
     fn a_failed_open_as_the_last_tree_settles_the_commit_log() {
         let mut app = Runtime::new();
         let (store, row) = observed_windowless_store(&mut app);
+        // 失败的 flush 会留下这些延迟清理状态；无树入口必须立即结算。
+        let key = attempt_key(&app, &store, row);
+        {
+            let mut state = app.state.borrow_mut();
+            state.bump(DepKey::Field(key));
+            state.note_field_key_write(key);
+            state.queue_row_purge(&[row]);
+            state.pending_quarantine_rows.insert(row);
+        }
+        let before = app.storage_report();
+        assert_eq!(before.field_write_entries, 1);
+        assert_eq!(before.write_epoch_entries, 1);
+        assert_eq!(before.pending_row_purges, 1);
+        assert_eq!(
+            app.state.borrow().quarantined_rows().len(),
+            1,
+            "the queued deletion is quarantined before the failed open"
+        );
+
         let error = app
-            .open_window("bad", move |_| {
-                store
-                    .update(row, |note| note.text = note.text.clone())
-                    .expect("equal write during the failed open");
-                Err(MountError::Component("open boom"))
+            .open_window("bad", {
+                let store = store.clone();
+                move |_| {
+                    store
+                        .update(row, |note| note.text = note.text.clone())
+                        .expect("equal write during the failed open");
+                    Err(MountError::Component("open boom"))
+                }
             })
             .expect_err("the window factory fails");
         assert!(matches!(
@@ -18856,6 +18996,60 @@ mod field_attempt_tests {
             app.state.borrow().pending.borrow().is_empty(),
             "a failed open as the last tree settles the commit log"
         );
+        let after = app.storage_report();
+        assert_eq!(
+            after.field_write_entries, 0,
+            "the failed-open cleanup releases the queued row's write attempts"
+        );
+        assert_eq!(
+            after.write_epoch_entries, 0,
+            "the failed-open cleanup releases the queued row's field epochs"
+        );
+        assert_eq!(
+            after.pending_row_purges, 0,
+            "the failed-open cleanup purges the queued row"
+        );
+        assert!(
+            app.state.borrow().quarantined_rows().is_empty(),
+            "the failed-open cleanup clears the quarantine"
+        );
+
+        // 反复失败的打开每次都会让 factory 记录一条等值提交；结算必须逐次
+        // 发生，不能累积到下一次打开或 runtime 结束。
+        for round in 0..3 {
+            let error = app
+                .open_window("bad", {
+                    let store = store.clone();
+                    move |_| {
+                        store
+                            .update(row, |note| note.text = note.text.clone())
+                            .expect("equal write during the repeated failed open");
+                        Err(MountError::Component("open boom"))
+                    }
+                })
+                .expect_err("the repeated window factory fails");
+            assert!(matches!(
+                error,
+                WindowError::Mount(MountError::Component("open boom"))
+            ));
+            assert!(
+                app.state.borrow().pending.borrow().is_empty(),
+                "failed open {round} leaves no commit log behind"
+            );
+            let storage = app.storage_report();
+            assert_eq!(
+                storage.pending_row_purges, 0,
+                "failed open {round} leaves no queued purge behind"
+            );
+            assert_eq!(
+                storage.field_write_entries, 0,
+                "failed open {round} leaves no field attempt entry behind"
+            );
+            assert_eq!(
+                storage.write_epoch_entries, 0,
+                "failed open {round} leaves no field epoch behind"
+            );
+        }
     }
 
     /// 关闭最后一个窗口本身不是 flush；它也必须丢弃已消费的提交日志，
@@ -18945,6 +19139,70 @@ mod field_attempt_tests {
             app.texts().iter().any(|text| text == "changed"),
             "the remaining window's binding sees the update: {:?}",
             app.texts()
+        );
+    }
+
+    /// `abort_open` 只在被放弃的挂载是最后一棵树时立即结算延迟清理。
+    /// 仍存活的树还要在后续值阶段消费提交日志：把守卫改成无条件结算会让
+    /// 存活窗口的绑定再也看不到 turn 之外的更新。
+    #[test]
+    fn a_failed_open_keeps_the_commit_log_for_the_surviving_tree() {
+        let store = attempt_store();
+        let row = insert_note(&store, "alpha");
+        let mut app = Runtime::new();
+        app.declare_windows({
+            let store = store.clone();
+            move |catalog| {
+                let main_store = store.clone();
+                catalog.window(WindowSpec::new("main").primary(), move |_| {
+                    let store = main_store.clone();
+                    view! { <WindowFieldNote store={store} row={row} /> }
+                })?;
+                let details_store = store.clone();
+                catalog.window(WindowSpec::new("details"), move |_| {
+                    let store = details_store.clone();
+                    view! { <WindowFieldNote store={store} row={row} /> }
+                })?;
+                catalog.window(WindowSpec::new("bad"), move |_| {
+                    Err(MountError::Component("bad open boom"))
+                })?;
+                Ok(())
+            }
+        })
+        .expect("declare the windows");
+        let main = app.show("main").expect("show the main window");
+        app.show("details").expect("show the details window");
+
+        store
+            .update(row, |note| note.text = String::from("changed"))
+            .expect("the remote update");
+        assert_eq!(
+            app.pending_change_count(),
+            1,
+            "the mounted field's observer records the update"
+        );
+
+        let error = app.show("bad").expect_err("the bad window factory fails");
+        assert!(matches!(
+            error,
+            WindowError::Mount(MountError::Component("bad open boom"))
+        ));
+        assert_eq!(
+            app.pending_change_count(),
+            1,
+            "a surviving tree still needs the commit log: the failed open must not settle it"
+        );
+
+        app.refresh()
+            .expect("the surviving windows consume the retained log");
+        let snapshot = app.presentation_of(main).expect("the main window snapshot");
+        assert_eq!(
+            snapshot
+                .find_label("window field")
+                .expect("the main field text")
+                .text(),
+            "changed",
+            "the surviving tree's binding sees the pending update"
         );
     }
 
