@@ -1151,3 +1151,105 @@ fn a_blur_flush_fault_is_reported_and_the_window_stays_usable() {
         Some(target)
     );
 }
+
+/// 两个窗口各自持有自己的树：窗口 b 的输入保留了一次未发布的文本编辑，
+/// 窗口 a 的受控复选框在自己的收尾里被绑定对齐回原值。刷新会结算所有
+/// 脏树，同一个提交因此在 b 的树里发布保留帧；a 的 change 报告必须置位，
+/// 即使被处理的元素与变化都不在 a 的树里。
+#[test]
+fn a_change_in_one_window_reports_a_kept_frame_published_in_another() {
+    let armed = Rc::new(Cell::new(false));
+    let mut app = Runtime::new();
+    {
+        let armed = armed.clone();
+        app.declare_windows(move |catalog| {
+            catalog.window(WindowSpec::new("a").primary(), |_| {
+                let checked = signal(false);
+                view! {
+                    <view>
+                        <checkbox aria:label="cross-box" checked={checked} />
+                    </view>
+                }
+            })?;
+            let armed = armed.clone();
+            catalog.window(WindowSpec::new("b"), move |_| {
+                let armed = armed.clone();
+                let sink = signal(0_i32);
+                let lazy = memo(move || {
+                    sink.set(1);
+                    1_i32
+                });
+                view! {
+                    <view>
+                        <text-input
+                            aria:label="cross-kept"
+                            on:input={move |_next: String| {
+                                if armed.get() {
+                                    let _ = lazy.get();
+                                }
+                            }}
+                        />
+                    </view>
+                }
+            })?;
+            Ok(())
+        })
+        .expect("catalog");
+    }
+    let a = app.show("a").expect("show a");
+    let b = app.show("b").expect("show b");
+    let checkbox = app
+        .presentation_of(a)
+        .expect("a snapshot")
+        .find_label("cross-box")
+        .expect("checkbox")
+        .id();
+    let kept = app
+        .presentation_of(b)
+        .expect("b snapshot")
+        .find_label("cross-kept")
+        .expect("input")
+        .id();
+    app.focus_node(kept).expect("focus the kept input");
+    app.type_text_node(kept, "ab").expect("type the base text");
+    assert_eq!(app.caret("cross-kept"), Some(2));
+
+    armed.set(true);
+    let failed = app
+        .type_text_node(kept, "X")
+        .expect("the pre-refresh fault is contained");
+    assert!(!failed.changed(), "the failed edit publishes no frame");
+    assert_eq!(app.caret("cross-kept"), Some(3));
+
+    armed.set(false);
+    let report = app
+        .change_node(checkbox, true)
+        .expect("the controlled change in window a");
+    assert!(
+        report.is_ok(),
+        "the change turn reports no error: {:?}",
+        report.errors()
+    );
+    assert!(
+        report.changed(),
+        "the same flush publishes window b's kept text frame"
+    );
+    assert!(
+        !report.reveal().needs_reveal(),
+        "window b's committed caret is not window a's reveal target"
+    );
+    assert_eq!(
+        app.presentation_of(b)
+            .expect("b snapshot")
+            .find_label("cross-kept")
+            .expect("input")
+            .text_value(),
+        Some("abX"),
+        "the committed frame carries the kept edit"
+    );
+    assert_eq!(
+        app.checked("cross-box"),
+        Some(false),
+        "the checked binding remains authoritative"
+    );
+}

@@ -219,3 +219,73 @@ fn submit_reports_the_triggering_source() {
         ]
     );
 }
+
+/// 空 submit handler 不写任何状态；它的收尾 flush 仍会发布同树输入保留的
+/// 文本编辑。changed 必须报告这份已提交帧。
+#[component]
+fn KeptSubmitSibling(armed: Rc<Cell<bool>>) -> MountResult<MountPlan> {
+    let sink = signal(0_i32);
+    let lazy = memo(move || {
+        sink.set(1);
+        1_i32
+    });
+    view! {
+        <view>
+            <form
+                aria:label="kept-form"
+                on:submit={move |_event: &mut SubmitEvent| {}}
+            >
+                <button aria:label="kept-submit" type="submit">"Save"</button>
+            </form>
+            <text-input
+                aria:label="submit-kept"
+                on:input={move |_next: String| {
+                    if armed.get() {
+                        let _ = lazy.get();
+                    }
+                }}
+            />
+        </view>
+    }
+}
+
+#[test]
+fn a_submit_reports_the_kept_text_frame_its_flush_publishes() {
+    let armed = Rc::new(Cell::new(false));
+    let mut app = Runtime::new();
+    app.mount({
+        let armed = armed.clone();
+        move || view! { <KeptSubmitSibling armed={armed.clone()} /> }
+    })
+    .expect("mount");
+    let snapshot = app.presentation().expect("snapshot");
+    let form = snapshot.find_label("kept-form").expect("form").id();
+    let kept = snapshot.find_label("submit-kept").expect("input").id();
+    app.type_text_node(kept, "ab").expect("type the base text");
+    assert_eq!(app.caret("submit-kept"), Some(2));
+
+    armed.set(true);
+    let failed = app
+        .type_text_node(kept, "X")
+        .expect("the pre-refresh fault is contained");
+    assert!(!failed.changed());
+    assert_eq!(app.caret("submit-kept"), Some(3));
+
+    armed.set(false);
+    let report = app
+        .submit_node(form)
+        .expect("the empty submit is contained");
+    assert!(
+        report.changed(),
+        "the submit's flush publishes the kept text edit"
+    );
+    assert_eq!(
+        app.presentation()
+            .expect("snapshot")
+            .find_label("submit-kept")
+            .expect("input")
+            .text_value(),
+        Some("abX"),
+        "the committed frame carries the kept edit"
+    );
+}

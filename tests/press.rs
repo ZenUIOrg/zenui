@@ -636,3 +636,75 @@ fn a_press_after_a_failed_focus_move_reports_no_change() {
         "the committed frame keeps the restored focus"
     );
 }
+
+/// 已聚焦的按压目标不移动焦点、没有 handler；它的收尾 flush 仍会发布
+/// 同树输入保留的文本编辑。changed 必须报告这份已提交帧。
+#[component]
+fn PressPublishesKeptEdit(armed: Rc<Cell<bool>>) -> MountResult<MountPlan> {
+    let sink = signal(0_i32);
+    let lazy = memo(move || {
+        sink.set(1);
+        1_i32
+    });
+    view! {
+        <view>
+            <button aria:label="press-keep-target">"Press"</button>
+            <text-input
+                aria:label="press-kept"
+                on:input={move |_next: String| {
+                    if armed.get() {
+                        let _ = lazy.get();
+                    }
+                }}
+            />
+        </view>
+    }
+}
+
+#[test]
+fn a_press_reports_the_kept_text_frame_its_flush_publishes() {
+    let armed = Rc::new(Cell::new(false));
+    let mut app = Runtime::new();
+    app.mount({
+        let armed = armed.clone();
+        move || view! { <PressPublishesKeptEdit armed={armed.clone()} /> }
+    })
+    .expect("mount");
+    let target = node_id(&app, "press-keep-target");
+    let kept = node_id(&app, "press-kept");
+    app.focus("press-keep-target")
+        .expect("focus the press target");
+    app.type_text_node(kept, "ab").expect("type the base text");
+    assert_eq!(app.caret("press-kept"), Some(2));
+
+    armed.set(true);
+    let failed = app
+        .type_text_node(kept, "X")
+        .expect("the pre-refresh fault is contained");
+    assert!(!failed.changed());
+    assert_eq!(app.caret("press-kept"), Some(3));
+
+    // 目标已经是焦点：这次按压不派发焦点事件、不移动 caret，只是让收尾
+    // flush 发布保留的文本编辑。
+    armed.set(false);
+    let report = app
+        .dispatch_intent(Intent::press(target, None))
+        .expect("the empty press is contained");
+    assert!(
+        report.changed(),
+        "the press's flush publishes the kept text edit"
+    );
+    assert!(
+        !report.reveal().needs_reveal(),
+        "the press moves no focus, caret or preedit"
+    );
+    assert_eq!(
+        app.presentation()
+            .expect("snapshot")
+            .find_label("press-kept")
+            .expect("input")
+            .text_value(),
+        Some("abX"),
+        "the committed frame carries the kept edit"
+    );
+}

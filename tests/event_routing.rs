@@ -1235,3 +1235,180 @@ fn an_enter_default_after_a_failed_focus_move_reports_no_change() {
         "the Enter default requests no reveal"
     );
 }
+
+/// 未绑定输入的文本编辑在 `on:input` 读到 Memo 阶段故障后保留在本地：
+/// 收尾在值阶段之前停住，已提交快照仍是旧文本，本地帧却是新文本。
+/// 之后一次受控（无 handler）的复选框切换在自己的收尾里发布这份保留帧；
+/// 切换本身被绑定对齐回原值，但同一 flush 提交的文本帧已经是呈现变化。
+#[component]
+fn KeptEditThenControlledChange(armed: Rc<Cell<bool>>) -> MountResult<MountPlan> {
+    let sink = signal(0_i32);
+    let lazy = memo(move || {
+        sink.set(1);
+        1_i32
+    });
+    let checked = signal(false);
+    view! {
+        <view>
+            <text-input
+                aria:label="kept-change"
+                on:input={move |_next: String| {
+                    if armed.get() {
+                        let _ = lazy.get();
+                    }
+                }}
+            />
+            <checkbox aria:label="kept-change-box" checked={checked} />
+        </view>
+    }
+}
+
+#[test]
+fn a_controlled_change_reports_the_kept_text_frame_it_publishes() {
+    let armed = Rc::new(Cell::new(false));
+    let mut app = Runtime::new();
+    app.mount({
+        let armed = armed.clone();
+        move || view! { <KeptEditThenControlledChange armed={armed.clone()} /> }
+    })
+    .expect("mount");
+    let input = node(&app, "kept-change");
+    app.focus("kept-change").expect("focus the input");
+    app.type_text_node(input, "ab").expect("type the base text");
+    assert_eq!(app.caret("kept-change"), Some(2));
+    // 在失败的编辑之前固定已提交快照：失败的 turn 不推进 revision，
+    // 缓存保持这一帧。
+    assert_eq!(
+        app.presentation()
+            .expect("snapshot")
+            .find_label("kept-change")
+            .expect("input")
+            .text_value(),
+        Some("ab"),
+        "pin the committed frame before the failed edit"
+    );
+
+    armed.set(true);
+    let failed = app
+        .type_text_node(input, "X")
+        .expect("the pre-refresh fault is contained");
+    assert!(!failed.changed(), "the failed finalize publishes no edit");
+    assert!(
+        !failed.reveal().needs_reveal(),
+        "the unpublished edit requests no reveal"
+    );
+    assert_eq!(
+        app.presentation()
+            .expect("snapshot")
+            .find_label("kept-change")
+            .expect("input")
+            .text_value(),
+        Some("ab"),
+        "the committed frame keeps the pre-turn text"
+    );
+    assert_eq!(
+        app.caret("kept-change"),
+        Some(3),
+        "the unbound input keeps the unpublished local edit"
+    );
+
+    // 受控复选框没有 handler：本地切换被 `checked` 绑定对齐回原值。
+    // 同一收尾 flush 发布保留的文本编辑，changed 与已提交的 caret 显露
+    // 都必须报告这份帧，即使变化不在被切换的复选元素上。
+    armed.set(false);
+    let checkbox = node(&app, "kept-change-box");
+    let report = app
+        .change_node(checkbox, true)
+        .expect("the controlled change is contained");
+    assert!(
+        report.is_ok(),
+        "the change turn reports no error: {:?}",
+        report.errors()
+    );
+    assert!(
+        report.changed(),
+        "the same flush publishes the kept text edit"
+    );
+    assert!(
+        report.reveal().caret_changed(),
+        "the committed caret moved from 2 to 3 even though the local frame moved earlier"
+    );
+    assert_eq!(
+        app.presentation()
+            .expect("snapshot")
+            .find_label("kept-change")
+            .expect("input")
+            .text_value(),
+        Some("abX"),
+        "the committed frame carries the kept edit"
+    );
+    assert_eq!(
+        app.checked("kept-change-box"),
+        Some(false),
+        "the checked binding remains authoritative"
+    );
+}
+
+/// 空 click 没有处理器与节点默认，但它的收尾 flush 会发布同树输入保留的
+/// 文本编辑；已提交影子的差异必须进入这次 click 的报告。
+#[component]
+fn KeptEditThenPlainButton(armed: Rc<Cell<bool>>) -> MountResult<MountPlan> {
+    let sink = signal(0_i32);
+    let lazy = memo(move || {
+        sink.set(1);
+        1_i32
+    });
+    view! {
+        <view>
+            <text-input
+                aria:label="kept-click"
+                on:input={move |_next: String| {
+                    if armed.get() {
+                        let _ = lazy.get();
+                    }
+                }}
+            />
+            <button aria:label="kept-click-idle">"Idle"</button>
+        </view>
+    }
+}
+
+#[test]
+fn a_plain_click_reports_the_kept_text_frame_its_flush_publishes() {
+    let armed = Rc::new(Cell::new(false));
+    let mut app = Runtime::new();
+    app.mount({
+        let armed = armed.clone();
+        move || view! { <KeptEditThenPlainButton armed={armed.clone()} /> }
+    })
+    .expect("mount");
+    let input = node(&app, "kept-click");
+    let idle = node(&app, "kept-click-idle");
+    app.focus("kept-click").expect("focus the input");
+    app.type_text_node(input, "ab").expect("type the base text");
+
+    armed.set(true);
+    let failed = app
+        .type_text_node(input, "X")
+        .expect("the pre-refresh fault is contained");
+    assert!(!failed.changed());
+    assert_eq!(app.caret("kept-click"), Some(3));
+
+    armed.set(false);
+    let report = app
+        .dispatch_intent(Intent::click(idle))
+        .expect("the plain click is contained");
+    assert!(
+        report.changed(),
+        "the click's finalize publishes the kept text edit"
+    );
+    assert_eq!(
+        app.presentation()
+            .expect("snapshot")
+            .find_label("kept-click")
+            .expect("input")
+            .text_value(),
+        Some("abX"),
+        "the committed frame carries the kept edit"
+    );
+}

@@ -1391,3 +1391,85 @@ fn a_sibling_keydown_reports_a_kept_preedit_without_focus() {
     assert_eq!(app.preedit("cancel-sibling"), None);
     assert_eq!(app.caret("cancel-sibling"), Some(0));
 }
+
+/// 同树的兄弟输入保留了一次未发布的文本编辑；组合更新只改变自己的
+/// preedit，本地元素帧之外的变化由收尾 flush 提交。changed 与已提交
+/// caret 显露必须报告保留帧，即使组合更新本身没有触碰它。
+#[component]
+fn KeptComposeSibling(armed: Rc<Cell<bool>>) -> MountResult<MountPlan> {
+    let sink = signal(0_i32);
+    let lazy = memo(move || {
+        sink.set(1);
+        1_i32
+    });
+    view! {
+        <view>
+            <text-input aria:label="compose-update" />
+            <text-input
+                aria:label="compose-kept"
+                on:input={move |_next: String| {
+                    if armed.get() {
+                        let _ = lazy.get();
+                    }
+                }}
+            />
+        </view>
+    }
+}
+
+#[test]
+fn a_compose_update_reports_a_kept_sibling_text_frame() {
+    let armed = Rc::new(Cell::new(false));
+    let mut app = Runtime::new();
+    app.mount({
+        let armed = armed.clone();
+        move || view! { <KeptComposeSibling armed={armed.clone()} /> }
+    })
+    .expect("mount");
+    let kept = app
+        .presentation()
+        .expect("snapshot")
+        .find_label("compose-kept")
+        .expect("kept input")
+        .id();
+    app.compose_start("compose-update")
+        .expect("start composition on the sibling");
+    app.focus("compose-kept").expect("focus the kept input");
+    app.type_text_node(kept, "ab").expect("type the base text");
+    assert_eq!(app.caret("compose-kept"), Some(2));
+
+    armed.set(true);
+    let failed = app
+        .type_text_node(kept, "X")
+        .expect("the pre-refresh fault is contained");
+    assert!(!failed.changed(), "the failed edit publishes no frame");
+    assert_eq!(app.caret("compose-kept"), Some(3));
+
+    armed.set(false);
+    let report = app
+        .compose_update("compose-update", "ni")
+        .expect("the preedit update applies");
+    assert!(
+        report.is_ok(),
+        "the update turn reports no error: {:?}",
+        report.errors()
+    );
+    assert!(
+        report.changed(),
+        "the update's flush publishes the kept sibling frame"
+    );
+    assert!(
+        report.reveal().caret_changed(),
+        "the focused sibling's committed caret moved from 2 to 3"
+    );
+    assert_eq!(app.preedit("compose-update"), Some(String::from("ni")));
+    assert_eq!(
+        app.presentation()
+            .expect("snapshot")
+            .find_label("compose-kept")
+            .expect("kept input")
+            .text_value(),
+        Some("abX"),
+        "the committed frame carries the kept edit"
+    );
+}

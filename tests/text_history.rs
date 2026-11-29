@@ -1618,3 +1618,107 @@ fn an_empty_click_after_a_failed_undo_reports_no_change() {
     );
     assert_eq!(value(&app, "history-idle"), "abX");
 }
+
+/// 同一棵树里两个文本输入：`history-b` 的编辑在 handler 读到 Memo 阶段
+/// 故障后保留在本地，已提交帧停在旧文本。撤销/重做落在兄弟输入上，收尾
+/// flush 在同一个提交里发布保留帧；changed 与已提交 caret 显露必须报告
+/// 被处理元素之外的变化。
+///
+/// `mode` 选择两个各自只故障一次的 memo：每次失败的编辑都必须读到新的
+/// memo，否则第二次读取会命中已计算的值而不留下故障。
+#[component]
+fn KeptHistorySibling(mode: Rc<Cell<u8>>) -> MountResult<MountPlan> {
+    let sink = signal(0_i32);
+    let lazy_one = memo(move || {
+        sink.set(1);
+        1_i32
+    });
+    let lazy_two = memo(move || {
+        sink.set(1);
+        2_i32
+    });
+    view! {
+        <view>
+            <text-input
+                aria:label="history-a"
+                on:input={move |_next: String| {}}
+            />
+            <text-input
+                aria:label="history-b"
+                on:input={move |_next: String| match mode.get() {
+                    1 => {
+                        let _ = lazy_one.get();
+                    }
+                    2 => {
+                        let _ = lazy_two.get();
+                    }
+                    _ => {}
+                }}
+            />
+        </view>
+    }
+}
+
+#[test]
+fn undo_and_redo_report_kept_sibling_frames_their_flush_publishes() {
+    let mode = Rc::new(Cell::new(0_u8));
+    let mut app = Runtime::new();
+    app.mount({
+        let mode = mode.clone();
+        move || view! { <KeptHistorySibling mode={mode.clone()} /> }
+    })
+    .expect("mount");
+    let history = node(&app, "history-a");
+    let kept = node(&app, "history-b");
+    app.type_text_node(history, "cd")
+        .expect("type the undo step");
+    app.focus("history-b").expect("focus the kept input");
+    app.type_text_node(kept, "ab").expect("type the base text");
+    assert_eq!(app.caret("history-b"), Some(2));
+    // 在失败的编辑之前固定已提交快照；失败的 turn 不推进 revision。
+    assert_eq!(value(&app, "history-b"), "ab");
+
+    mode.set(1);
+    let failed = app
+        .type_text_node(kept, "X")
+        .expect("the pre-refresh fault is contained");
+    assert!(!failed.changed(), "the failed edit publishes no frame");
+    assert_eq!(value(&app, "history-b"), "ab");
+    assert_eq!(app.caret("history-b"), Some(3));
+
+    mode.set(0);
+    let undo = app.undo_node(history).expect("the undo applies");
+    assert!(
+        undo.changed(),
+        "the undo's flush publishes the kept sibling frame"
+    );
+    assert!(
+        undo.reveal().caret_changed(),
+        "the focused sibling's committed caret moved from 2 to 3"
+    );
+    assert_eq!(value(&app, "history-a"), "");
+    assert_eq!(value(&app, "history-b"), "abX");
+
+    // 再制造一次未发布的编辑，让重做成为发布它的那次提交；第二次故障
+    // 必须来自新的 memo，已计算的 memo 不会再写信号。
+    mode.set(2);
+    let failed = app
+        .type_text_node(kept, "Y")
+        .expect("the pre-refresh fault is contained");
+    assert!(!failed.changed());
+    assert_eq!(value(&app, "history-b"), "abX");
+    assert_eq!(app.caret("history-b"), Some(4));
+
+    mode.set(0);
+    let redo = app.redo_node(history).expect("the redo applies");
+    assert!(
+        redo.changed(),
+        "the redo's flush publishes the newly kept sibling frame"
+    );
+    assert!(
+        redo.reveal().caret_changed(),
+        "the committed caret moved from 3 to 4"
+    );
+    assert_eq!(value(&app, "history-a"), "cd");
+    assert_eq!(value(&app, "history-b"), "abXY");
+}

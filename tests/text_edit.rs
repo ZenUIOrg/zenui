@@ -1410,3 +1410,91 @@ fn an_empty_click_after_a_failed_panicking_edit_reports_no_change() {
         "the empty click requests no reveal"
     );
 }
+
+/// 同树的兄弟输入保留了一次未发布的文本编辑；受控输入的 handler 把本次
+/// 编辑写回旧值，本元素的完整帧与 turn 前相同。收尾 flush 在同一个提交
+/// 里发布兄弟输入的保留帧：changed 与已提交的 caret 显露都必须报告它，
+/// 而不是只比较被编辑元素的本地帧。
+#[component]
+fn KeptSiblingEdit(armed: Rc<Cell<bool>>) -> MountResult<MountPlan> {
+    let sink = signal(0_i32);
+    let lazy = memo(move || {
+        sink.set(1);
+        1_i32
+    });
+    let controlled = signal(String::from("ab"));
+    view! {
+        <view>
+            <text-input
+                aria:label="kept-sibling"
+                on:input={move |_next: String| {
+                    if armed.get() {
+                        let _ = lazy.get();
+                    }
+                }}
+            />
+            <text-input
+                aria:label="write-back-sibling"
+                value={controlled}
+                on:input={move |_next: String| controlled.set(String::from("ab"))}
+            />
+        </view>
+    }
+}
+
+#[test]
+fn a_write_back_edit_reports_a_kept_sibling_text_frame() {
+    let armed = Rc::new(Cell::new(false));
+    let mut app = Runtime::new();
+    app.mount({
+        let armed = armed.clone();
+        move || view! { <KeptSiblingEdit armed={armed.clone()} /> }
+    })
+    .expect("mount");
+    let kept = node(&app, "kept-sibling");
+    let write_back = node(&app, "write-back-sibling");
+    app.focus("kept-sibling").expect("focus the kept input");
+    app.type_text_node(kept, "ab").expect("type the base text");
+    assert_eq!(app.caret("kept-sibling"), Some(2));
+    // 把受控输入的 caret 放到末尾：写回时值、caret 与 selection 都回到
+    // turn 前，本元素的已提交帧完全相同。
+    app.set_caret_node(write_back, 2).expect("caret at the end");
+    // 在失败的编辑之前固定已提交快照；失败的 turn 不推进 revision。
+    assert_eq!(value(&app, "kept-sibling"), "ab");
+    assert_eq!(value(&app, "write-back-sibling"), "ab");
+
+    armed.set(true);
+    let failed = app
+        .type_text_node(kept, "X")
+        .expect("the pre-refresh fault is contained");
+    assert!(!failed.changed(), "the failed edit publishes no frame");
+    assert_eq!(
+        value(&app, "kept-sibling"),
+        "ab",
+        "the committed frame keeps the pre-turn text"
+    );
+    assert_eq!(app.caret("kept-sibling"), Some(3));
+
+    // 宿主在受控输入上键入：本地 abX 被 handler 写回 ab，绑定在收尾里
+    // 把编辑器对齐回 turn 前帧；同一 flush 发布 kept-sibling 的保留帧。
+    armed.set(false);
+    let report = app
+        .type_text_node(write_back, "X")
+        .expect("the write-back edit is accepted");
+    assert!(
+        report.is_ok(),
+        "the write-back turn reports no error: {:?}",
+        report.errors()
+    );
+    assert!(
+        report.changed(),
+        "the flush publishes the kept sibling frame even though this element's frame is identical"
+    );
+    assert!(
+        report.reveal().caret_changed(),
+        "the focused sibling's committed caret moved from 2 to 3"
+    );
+    assert_eq!(value(&app, "write-back-sibling"), "ab");
+    assert_eq!(edit(&app, "write-back-sibling").0, 2);
+    assert_eq!(value(&app, "kept-sibling"), "abX");
+}
