@@ -645,10 +645,12 @@ impl TurnReport {
 
     /// 本 turn 是否改变了已提交的呈现。
     ///
-    /// 由 turn 的实际结果判定，而不是命令形状：焦点真的移动、处理器写入、
-    /// 组合、文本编辑与撤销/重做在收尾提交新 revision 后置位；空的
-    /// keydown、未移动的焦点遍历、无写入的处理器与等值写入不置位。失败的
-    /// 收尾没有发布新的帧，也不置位。
+    /// 由 turn 实际提交的 revision 判定，而不是命令形状：焦点真的移动、
+    /// 处理器写入、组合、文本编辑与撤销/重做在收尾提交新 revision 后置位；
+    /// 空的 keydown、未移动的焦点遍历、无写入的处理器、等值写入与被受控
+    /// 绑定重新对齐的本地默认不置位。收尾在提交 revision **之后**才返回
+    /// 错误（例如失败的 Show/For 工厂或绑定读写）时，新帧已经进入呈现，
+    /// 仍然置位；刷新之前失败的收尾没有运行值阶段，也没有新帧，不置位。
     pub const fn changed(&self) -> bool {
         self.changed
     }
@@ -686,6 +688,41 @@ impl TurnReport {
         self.outcome.consumed |= other.outcome.consumed;
         self.outcome.prevent_default |= other.outcome.prevent_default;
     }
+}
+
+/// 一次收尾的提交结果。
+///
+/// `committed` 表示这次收尾是否推进了任一树的 revision。刷新可能在提交
+/// revision **之后**才报错：失败的 Show/For 工厂、绑定读写失败与焦点结算
+/// 错误都不会撤销已经提交的帧。`changed` 必须按这份提交判定，而不能把
+/// “收尾返回 `Err`”当成“没有发布新帧”。刷新之前失败的收尾（settle、fault、
+/// 写错误）没有运行值阶段，`committed` 为假。
+struct FinishOutcome {
+    error: Option<MountError>,
+    committed: bool,
+}
+
+impl FinishOutcome {
+    /// 把收尾错误并入报告，返回是否提交了新 revision。
+    fn into_committed(self, report: &mut TurnReport) -> bool {
+        if let Some(error) = self.error {
+            report.push_error(turn_error_from_mount(error));
+        }
+        self.committed
+    }
+}
+
+/// 用户处理器在本次 turn 中写下应用状态的证据。
+///
+/// 受控控件的本地默认（`update_local`）无条件标脏元素，即使随后的值阶段
+/// 又把本地值对齐回绑定值也一样；因此“revision 推进了”不能区分“处理器
+/// 写了状态”和“本地默认被受控绑定重新对齐”。这里只统计处理器执行期间
+/// 真实值失效（Signal/Memo/字段写入）与非空 Store 提交：等值写入、本地
+/// 默认与回滚的临时标脏都不进入。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct WriteWitness {
+    visible_writes: u64,
+    net_commits: u64,
 }
 
 const HIDDEN_TARGET: &str = "target window is hidden";
@@ -1371,6 +1408,9 @@ struct PendingChanges {
     /// `State::phase`，因此用这个计数判断提交是否由 flush 内的值阶段发起。
     /// 独立 `Cell` 让 guard 的 Drop 不依赖 `PendingChanges` 是否被借用。
     flushing: Rc<Cell<u32>>,
+    /// 净变化非空的提交总数（单调）。等值写入只有 `updated` 行，不计数；
+    /// change turn 用它区分处理器的真实 Store 写入与本地默认。
+    net_commits: u64,
 }
 
 /// flush 期间的提交归属：memo/工厂在刷新内发起的写入不是处理器对某次
@@ -1398,6 +1438,9 @@ impl PendingChanges {
         if changes.is_empty() && updated.is_empty() {
             return;
         }
+        if !changes.is_empty() {
+            self.net_commits = self.net_commits.wrapping_add(1);
+        }
         self.log.push(PendingEntry {
             store,
             changes: changes.clone(),
@@ -1405,6 +1448,11 @@ impl PendingChanges {
             turn: self.turn,
             in_flush: self.flushing.get() > 0,
         });
+    }
+
+    /// 净变化非空的提交总数；与日志长度不同，等值写入不计入。
+    fn net_commits(&self) -> u64 {
+        self.net_commits
     }
 
     /// 新 turn 开始：之后记录的提交归属这个 turn。
@@ -1605,6 +1653,10 @@ pub(crate) struct State {
     refresh_round: u64,
     /// 脏依赖代数；值绑定不直接读它，相等写入不推进。
     pub(crate) write_epochs: BTreeMap<DepKey, u64>,
+    /// 命中已挂载消费者的真实值失效总数（单调）。change 与文本 panic 的
+    /// 收尾据此区分“处理器写了可见状态”和控件本地默认/回滚的临时脏标记；
+    /// 等值写入不推进。
+    pub(crate) visible_writes: u64,
     /// 字段写入尝试代数；相等写入同样推进，文本编辑器据此判断处理器
     /// 是否处理过这次编辑。
     pub(crate) field_writes: BTreeMap<crate::node::FieldKey, u64>,
@@ -2382,6 +2434,7 @@ impl State {
             pending: Rc::new(RefCell::new(PendingChanges::default())),
             refresh_round: 0,
             write_epochs: BTreeMap::new(),
+            visible_writes: 0,
             field_writes: BTreeMap::new(),
             pending_row_purges: BTreeSet::new(),
             value_stage_incomplete: false,
@@ -3768,6 +3821,18 @@ impl State {
             crate::node::ConsumerKind::Structural => {
                 self.dirty_structure_nodes.insert((tree, node));
             }
+        }
+    }
+
+    /// 处理器写入证据；只在处理器执行前后各取一次并比较。
+    ///
+    /// 真实值失效在写入时同步记入 `visible_writes`，真实 Store 提交进入
+    /// `PendingChanges`。本地默认只标元素，不改变这两项；等值写入同样
+    /// 不计入。
+    fn write_witness(&mut self) -> WriteWitness {
+        WriteWitness {
+            visible_writes: self.visible_writes,
+            net_commits: self.pending.borrow().net_commits(),
         }
     }
 
@@ -11936,9 +12001,6 @@ impl Runtime {
             if moved {
                 let result = self.move_focus(tree, focusable);
                 caret_eligible = result.is_ok();
-                if caret_eligible {
-                    report.mark_changed();
-                }
                 finalize = Some(result);
             }
             if caret_eligible {
@@ -11984,20 +12046,17 @@ impl Runtime {
             if let Some(result) = finalize {
                 // 收尾恰好一次，且在 caret 之后：排队 Intent 在 caret 落位后
                 // 才 drain，多树的其余失败也仍归属本 turn 的报告。
-                let stalled = matches!(&result, Err(FocusFlushError::Stalled(_)));
-                let turn_published = self.finish_focus_turn(&mut report, result);
-                if stalled && turn_published {
-                    // Stalled 的补发刷新实际发布了焦点与处理器写入。
-                    report.mark_changed();
-                }
+                self.finish_focus_turn(&mut report, result);
             } else {
                 self.finish_turn_plain(&mut report);
             }
-            // 只有提交了新 revision 的树才请求显露：刷新已经运行并失败时
-            // `refresh_tree_once` 仍提交焦点/caret 所在的树；刷新之前的
-            // 失败（settle/fault）没有新快照，宿主的已提交帧仍是旧的。caret
-            // 只在 flush 成功时落位，失败路径没有额外的 caret 变化。
+            // 只有提交了新 revision 的树才请求显露与呈现变化：刷新已经运行
+            // 并失败时 `refresh_tree_once` 仍提交焦点/caret 所在的树；刷新
+            // 之前的失败（settle/fault）没有新快照，宿主的已提交帧仍是旧的。
+            // 提交之后才报错的收尾同样算这次提交。caret 只在 flush 成功时
+            // 落位，失败路径没有额外的 caret 变化。
             if self.tree_revision(tree) != revision {
+                report.mark_changed();
                 finish_reveal(&mut report, Some(tree), Some(&before));
             }
             Ok(report)
@@ -12339,8 +12398,9 @@ impl Runtime {
                 } else {
                     self.delete_forward_node_inner(id)?
                 };
+                // 归约器没有可删除内容时不派发、也不提交；`changed` 只来自
+                // 这次编辑实际提交的 revision（`absorb` 会合并它）。
                 report.absorb(edited);
-                report.mark_changed();
             }
             Key::ArrowLeft
             | Key::ArrowRight
@@ -12473,10 +12533,17 @@ impl Runtime {
             if panicked {
                 // handler panic 不取消 flush：第一棵失败树与其余树一样进入
                 // 本 turn 的报告，不能把首错丢在 `finish_command` 的返回值里。
-                if let Err(error) = self.finish_command() {
+                // 整体替换不会被撤销；changed/reveal 跟随实际提交，而不是
+                // 收尾是否报错。
+                let finish = self.finish_command_changed();
+                if let Some(error) = finish.error {
                     report.push_error(turn_error_from_mount(error));
                 }
                 self.drain_turn_state(&mut report);
+                if finish.committed {
+                    report.mark_changed();
+                    finish_reveal(&mut report, tree, reveal_before.as_ref());
+                }
                 return Ok(report);
             }
             // 整体替换也会移动 caret；只有收尾提交了新 revision 才是呈现
@@ -12721,7 +12788,9 @@ impl Runtime {
         // 事件槽与 Event 阶段必须在 handler panic 时也恢复；panic 撤销这次
         // 尚未结算的本地编辑，handler `Err` 则保留已提交的编辑。
         let mut input = InputEvent::new(source, node, new_value.clone());
+        let writes_before = with_state(State::write_witness);
         let outcome = invoke_input_event(event_id, event, &mut input);
+        let handler_wrote = with_state(State::write_witness) != writes_before;
         let mut report = TurnReport::default();
         let panicked = record_handler_outcome(outcome, &mut report);
         report.set_outcome(input.is_consumed(), input.prevents_default());
@@ -12729,24 +12798,34 @@ impl Runtime {
         if panicked {
             with_state(|state| abort_text_dispatch_if_current(state, node, element));
             // 与 input() 相同：panic 之后仍完整 flush，首棵失败树也要进入
-            // 本 turn 的报告，而不是被收尾返回值丢弃。
-            if let Err(error) = self.finish_command() {
+            // 本 turn 的报告，而不是被收尾返回值丢弃。这次本地编辑已经
+            // 放弃：收尾会把编辑器带回最后已提交值，它的临时脏标记不是
+            // 呈现变化；只有处理器在 panic 之前写下的可见状态才置位。
+            let finish = self.finish_command_changed();
+            if let Some(error) = finish.error {
                 report.push_error(turn_error_from_mount(error));
             }
             self.drain_turn_state(&mut report);
-            finish_reveal(&mut report, tree, reveal_before.as_ref());
+            if finish.committed && handler_wrote {
+                report.mark_changed();
+                finish_reveal(&mut report, tree, reveal_before.as_ref());
+            }
             return Ok(report);
         }
-        let committed = match self.finish_command_changed() {
-            Ok(committed) => committed,
-            Err(error) => {
-                with_state(|state| abort_text_dispatch_if_current(state, node, element));
-                report.push_error(turn_error_from_mount(error));
-                self.drain_turn_state(&mut report);
+        let finish = self.finish_command_changed();
+        if let Some(error) = finish.error {
+            with_state(|state| abort_text_dispatch_if_current(state, node, element));
+            report.push_error(turn_error_from_mount(error));
+            self.drain_turn_state(&mut report);
+            // 刷新可能在提交这次编辑之后才失败：已提交的帧仍然呈现并按
+            // 提交请求显露；未提交的本地编辑没有新帧，也不请求显露。
+            if finish.committed {
+                report.mark_changed();
                 finish_reveal(&mut report, tree, reveal_before.as_ref());
-                return Ok(report);
             }
-        };
+            return Ok(report);
+        }
+        let committed = finish.committed;
         // 结算可能卸载这个输入；只有同一个 NodeId 仍是占用者时才夹取偏移。
         with_state(|state| {
             if state.element_is_current(element, node) {
@@ -12755,12 +12834,12 @@ impl Runtime {
         });
         self.record_text_edit(node, element, before, kind);
         // 编辑的本地状态已经标脏；只有收尾真的提交了新 revision 才是呈现
-        // 变化。
+        // 变化与显露。
         if committed {
             report.mark_changed();
+            finish_reveal(&mut report, tree, reveal_before.as_ref());
         }
         self.drain_turn_state(&mut report);
-        finish_reveal(&mut report, tree, reveal_before.as_ref());
         Ok(report)
     }
 
@@ -12887,19 +12966,22 @@ impl Runtime {
                     }
                 });
             }
-            let committed = match self.finish_command_changed() {
-                Ok(committed) => committed,
-                Err(error) => {
-                    report.push_error(turn_error_from_mount(error));
-                    if !failed {
-                        with_state(|state| abort_text_dispatch_if_current(state, node, element));
-                    }
-                    false
+            let finish = self.finish_command_changed();
+            let committed = finish.committed;
+            if let Some(error) = finish.error {
+                report.push_error(turn_error_from_mount(error));
+                if !failed {
+                    with_state(|state| abort_text_dispatch_if_current(state, node, element));
                 }
-            };
+            }
             if failed {
+                // 派发已被拒绝并恢复：本地状态回到提交前的值，收尾的提交
+                // 可能只是这次恢复的临时脏标记，不是呈现变化；只有提交了
+                // 新 revision 的帧才请求显露。
                 self.drain_turn_state(&mut report);
-                finish_reveal(&mut report, tree, reveal_before.as_ref());
+                if committed {
+                    finish_reveal(&mut report, tree, reveal_before.as_ref());
+                }
                 return Ok(report);
             }
             with_state(|state| {
@@ -12924,12 +13006,12 @@ impl Runtime {
                 }
             });
             // 撤销/重做通过一次派发写回目标状态；只有收尾提交了新 revision
-            // 才是呈现变化。
+            // 才是呈现变化与显露。
             if committed {
                 report.mark_changed();
+                finish_reveal(&mut report, tree, reveal_before.as_ref());
             }
             self.drain_turn_state(&mut report);
-            finish_reveal(&mut report, tree, reveal_before.as_ref());
             Ok(report)
         })
     }
@@ -13131,29 +13213,38 @@ impl Runtime {
                     return Err(error);
                 }
             };
-            let committed = match self.leave_event_phase_changed() {
-                Ok(committed) => committed,
-                Err(error) => {
-                    // 组合结束/`on:input` 的处理器报告已经写进 `report`；
-                    // 收尾 flush 的错误与 `input()`/`apply_text_edit` 一样
-                    // 并入同一份报告，不能把已记录的 HandlerFailed/
-                    // HandlerPanicked 丢掉。处理器 panic 已经放弃过这次派发
-                    // 时不能再次放弃：那会丢掉更早的待结算编辑记录。
-                    if !abandoned {
-                        with_state(|state| abort_text_dispatch_if_current(state, node, element));
-                    }
-                    report.push_error(turn_error_from_mount(error));
-                    self.drain_turn_state(&mut report);
-                    finish_reveal(&mut report, tree, probe_before.as_ref());
-                    return Ok(report);
+            let finish = self.leave_event_phase_changed();
+            let committed = finish.committed;
+            if let Some(error) = finish.error {
+                // 组合结束/`on:input` 的处理器报告已经写进 `report`；
+                // 收尾 flush 的错误与 `input()`/`apply_text_edit` 一样
+                // 并入同一份报告，不能把已记录的 HandlerFailed/
+                // HandlerPanicked 丢掉。处理器 panic 已经放弃过这次派发
+                // 时不能再次放弃：那会丢掉更早的待结算编辑记录。
+                if !abandoned {
+                    with_state(|state| abort_text_dispatch_if_current(state, node, element));
                 }
-            };
+                report.push_error(turn_error_from_mount(error));
+                self.drain_turn_state(&mut report);
+                // 收尾在提交组合编辑之后才报错时，新帧已经进入呈现；派发
+                // 被放弃时提交只包含回滚的临时脏标记。没有提交的刷新没有
+                // 新帧，也不请求显露。
+                if committed {
+                    finish_reveal(&mut report, tree, probe_before.as_ref());
+                    if !abandoned {
+                        report.mark_changed();
+                    }
+                }
+                return Ok(report);
+            }
             if abandoned {
                 // 与 `apply_text_edit` 的 panic 路径一致：派发已被放弃，收尾
                 // 刷新把编辑器带回最后已提交值；这次编辑不再夹取偏移、记入
                 // 历史或标记 changed。
                 self.drain_turn_state(&mut report);
-                finish_reveal(&mut report, tree, probe_before.as_ref());
+                if committed {
+                    finish_reveal(&mut report, tree, probe_before.as_ref());
+                }
                 return Ok(report);
             }
             with_state(|state| {
@@ -13164,12 +13255,12 @@ impl Runtime {
             if let Some(before) = before {
                 self.record_text_edit(node, element, before, EditKind::Boundary);
             }
-            // 与文本编辑相同：只有收尾提交了新 revision 才是呈现变化。
+            // 与文本编辑相同：只有收尾提交了新 revision 才是呈现变化与显露。
             if committed {
                 report.mark_changed();
+                finish_reveal(&mut report, tree, probe_before.as_ref());
             }
             self.drain_turn_state(&mut report);
-            finish_reveal(&mut report, tree, probe_before.as_ref());
             Ok(report)
         })
     }
@@ -13395,13 +13486,20 @@ impl Runtime {
             let mut change = ChangeEvent::new(source, node, value);
             let mut report = TurnReport::default();
             let mut default_applied = false;
+            let mut handler_wrote = false;
             if let Some((event_id, event)) = event {
                 with_state(|state| {
                     state.phase = Phase::Event;
                     state.fault = None;
                     state.write_error = None;
                 });
+                // 处理器的可见写入与本地默认都会推进 revision：受控控件的
+                // 本地切换即使被绑定重新对齐，`update_local` 也已把树标脏。
+                // 在 handler 前后各取一次写入证据，才能把“handler 写了可见
+                // 状态”从“本地默认对齐”里分出来。
+                let writes_before = with_state(State::write_witness);
                 let outcome = invoke_change_event(event_id, event, &mut change);
+                handler_wrote = with_state(State::write_witness) != writes_before;
                 let stop = record_handler_stop(outcome, &mut report) || self.turn_budget_exceeded();
                 with_state(|state| state.phase = Phase::Idle);
                 if !stop && !change.is_consumed() && !change.prevents_default() {
@@ -13430,8 +13528,9 @@ impl Runtime {
             });
             let local_changed = after != Some(before);
             // 本 turn 的提交要区分来源：本地默认切换被受控绑定重新对齐时，
-            // 已提交呈现没有变化；其余提交（处理器的可见写入）必须报告。
-            if committed && (local_changed || !default_applied) {
+            // 已提交呈现没有变化；处理器的可见写入即使没有消费事件、默认
+            // 切换也被对齐回去，仍然是呈现变化。
+            if committed && (local_changed || !default_applied || handler_wrote) {
                 report.mark_changed();
             }
             finish_reveal(&mut report, tree, reveal_before.as_ref());
@@ -13600,22 +13699,23 @@ impl Runtime {
             let before = with_state(|state| state.reveal_probe(tree));
             let revision = self.tree_revision(tree);
             let mut report = TurnReport::default();
-            // 焦点移动的收尾 flush 失败属于本 turn：handler 已经运行、焦点已经
-            // 写入本地状态，但拟议结构没有发布。错误留在报告里，不升级成
-            // `DispatchError::Command` 结束宿主会话。
+            // 焦点移动的收尾 flush 失败属于本 turn：handler 已经运行；失败的
+            // 刷新仍可能先提交焦点所在的树、再报错。错误留在报告里，不升级
+            // 成 `DispatchError::Command` 结束宿主会话。
             let result = self.move_focus(tree, Some(element));
-            let turn_published = self.finish_focus_turn(&mut report, result);
-            // 只有提交了新 revision 的树才请求显露：刷新已经运行并失败时
-            // `refresh_tree_once` 仍提交了焦点所在的树；刷新之前的失败
-            // （settle/fault）没有新快照，宿主的已提交帧仍是旧的。`changed`
-            // 仍按“收尾是否成功完成”报告，保持既有语义。
-            if self.tree_revision(tree) != revision {
+            self.finish_focus_turn(&mut report, result);
+            // 只有提交了新 revision 的树才请求显露与呈现变化：刷新已经运行
+            // 并失败时 `refresh_tree_once` 仍提交了焦点所在的树，提交之后才
+            // 报错也算这次提交；刷新之前的失败（settle/fault）没有新快照，
+            // 宿主的已提交帧仍是旧的。
+            let committed = self.tree_revision(tree) != revision;
+            if committed {
                 finish_reveal(&mut report, Some(tree), Some(&before));
             }
             // 目标已经是焦点时 move_focus 不派发 handler、不推进 revision；
-            // 只有焦点真的换了才报告 changed。Stalled 的补发刷新成功时才
-            // 算发布，Refreshed 不重试，不能报告 changed。
-            if turn_published && report.reveal().focus_changed() {
+            // 只有焦点真的换了才报告 changed。Stalled 的补发刷新与提交后
+            // 报错的刷新都由 revision 差覆盖。
+            if committed && report.reveal().focus_changed() {
                 report.mark_changed();
             }
             Ok(report)
@@ -13647,14 +13747,14 @@ impl Runtime {
             // blur 的 handler 与收尾 flush 失败都进入报告；入口不再把它们
             // 变成命令派发错误。
             let result = self.move_focus(tree, None);
-            let turn_published = self.finish_focus_turn(&mut report, result);
-            // 与 `focus_node` 相同：只有提交了新 revision 的树才请求显露。
-            if self.tree_revision(tree) != revision {
+            self.finish_focus_turn(&mut report, result);
+            // 与 `focus_node` 相同：只有提交了新 revision 的树才请求显露与
+            // 呈现变化，提交之后才报错的收尾同样已经发布了焦点。
+            let committed = self.tree_revision(tree) != revision;
+            if committed {
                 finish_reveal(&mut report, Some(tree), Some(&before));
             }
-            // 焦点真的清除了且收尾完成发布才算呈现变化；失败的收尾没有
-            // 可用的新帧。
-            if turn_published && report.reveal().focus_changed() {
+            if committed && report.reveal().focus_changed() {
                 report.mark_changed();
             }
             Ok(report)
@@ -13678,11 +13778,13 @@ impl Runtime {
             let before = with_state(|state| state.reveal_probe(tree));
             let revision = self.tree_revision(tree);
             let result = self.move_focus(tree, None);
-            let turn_published = self.finish_focus_turn(&mut report, result);
-            if self.tree_revision(tree) != revision {
+            self.finish_focus_turn(&mut report, result);
+            // 与 `focus_node` 相同：提交之后才报错的刷新同样发布了焦点。
+            let committed = self.tree_revision(tree) != revision;
+            if committed {
                 finish_reveal(&mut report, Some(tree), Some(&before));
             }
-            if turn_published && report.reveal().focus_changed() {
+            if committed && report.reveal().focus_changed() {
                 report.mark_changed();
             }
             Ok(report)
@@ -13737,11 +13839,13 @@ impl Runtime {
             // fire_blur 暂存的 HandlerFailed/HandlerPanicked 与收尾失败都进入
             // 同一报告；失败的阶段决定 `finish_focus_turn` 是否补一次刷新。
             let result = self.move_focus(tree, None);
-            let turn_published = self.finish_focus_turn(&mut report, result);
-            if self.tree_revision(tree) != revision {
+            self.finish_focus_turn(&mut report, result);
+            // 与 `blur` 相同：revision 已经提交的失败刷新仍然发布了焦点。
+            let committed = self.tree_revision(tree) != revision;
+            if committed {
                 finish_reveal(&mut report, Some(tree), Some(&before));
             }
-            if turn_published && report.reveal().focus_changed() {
+            if committed && report.reveal().focus_changed() {
                 report.mark_changed();
             }
             Ok(report)
@@ -13844,16 +13948,18 @@ impl Runtime {
         // 只把报告错误转成诊断，不再当成 target 失效吞掉。
         let result = self.move_focus(tree, Some(order[index]));
         let flush_failed = result.is_err();
-        let turn_published = self.finish_focus_turn(&mut report, result);
+        self.finish_focus_turn(&mut report, result);
         // 与 `focus_node` 相同：失败刷新在 `refresh_tree_once` 里提交的
         // 焦点仍进入已提交快照；刷新之前的失败没有新帧，不请求显露。
-        if self.tree_revision(tree) != revision {
+        // 提交之后才报错的收尾也算这次提交。
+        let committed = self.tree_revision(tree) != revision;
+        if committed {
             finish_reveal(&mut report, Some(tree), Some(&before));
         }
-        // 只有真的换了焦点且收尾完成发布才算呈现变化；只有一个可聚焦
-        // 控件时目标就是当前焦点，不推进 revision，也不报告 changed。
-        // Stalled 的补发刷新成功时同样由这次提交置位。
-        if turn_published && report.reveal().focus_changed() {
+        // 只有真的换了焦点才报告呈现变化；只有一个可聚焦控件时目标就是
+        // 当前焦点，不推进 revision，也不报告 changed。Stalled 的补发刷新
+        // 成功时同样由这次提交置位。
+        if committed && report.reveal().focus_changed() {
             report.mark_changed();
         }
         Ok((report, flush_failed))
@@ -14125,8 +14231,8 @@ impl Runtime {
         with_state(|state| state.turn.draining_intents = false);
     }
 
-    /// 回到 Idle 并收尾，报告本次收尾是否提交了新的树 revision。
-    fn leave_event_phase_changed(&mut self) -> Result<bool, MountError> {
+    /// 回到 Idle 并收尾，报告本次收尾的错误与提交结果。
+    fn leave_event_phase_changed(&mut self) -> FinishOutcome {
         with_state(|state| state.phase = Phase::Idle);
         self.finish_command_changed()
     }
@@ -14146,16 +14252,13 @@ impl Runtime {
 
     /// 普通收尾并报告本次收尾是否提交了新的树 revision；不直接改 `changed`。
     ///
+    /// 刷新在提交 revision 之后报错时仍然算提交：已经提交的帧进入呈现，
+    /// 错误只是附在同一个 turn 报告里。刷新之前的失败没有新帧。
+    ///
     /// 供需要把自己的可见性判断与提交合并的入口使用：change 的本地默认
     /// 可能被受控绑定重新对齐，这类提交不改变已提交的呈现。
     fn finish_turn_committed(&mut self, report: &mut TurnReport) -> bool {
-        let committed = match self.finish_command_changed() {
-            Ok(committed) => committed,
-            Err(error) => {
-                report.push_error(turn_error_from_mount(error));
-                false
-            }
-        };
+        let committed = self.finish_command_changed().into_committed(report);
         self.drain_turn_state(report);
         self.drain_queued_intents(report);
         committed
@@ -14169,10 +14272,9 @@ impl Runtime {
         self.drain_queued_intents(report);
     }
 
-    /// 用一次焦点移动的收尾结果结束本 turn，并报告焦点帧是否已经发布。
+    /// 用一次焦点移动的收尾结果结束本 turn。
     ///
-    /// - `Ok`：焦点移动自己的 flush 已经发布了树；这里只做普通收尾。返回值
-    ///   为真，因为移动本身已经提交。
+    /// - `Ok`：焦点移动自己的 flush 已经发布了树；这里只做普通收尾。
     /// - [`FocusFlushError::Stalled`]：先把刷新前取走的 fault/write 记入报告，
     ///   再补上尚未运行的那次刷新；补发的刷新成功提交 revision 才算发布。
     /// - [`FocusFlushError::Refreshed`] 的 flush 已经失败并结束了本轮刷新；
@@ -14181,50 +14283,47 @@ impl Runtime {
     ///   的失败与排队 Intent，保证公开入口返回 `Ok(TurnReport)` 时错误已经
     ///   就位，宿主按可恢复诊断处理。
     ///
+    /// 调用方不能从这个结果推断“有没有新帧”：失败的刷新同样可能先在
+    /// [`Self::refresh_tree_once`] 里提交 revision、后报错。`changed` 与
+    /// `reveal` 按调用方在移动前后取到的树 revision 差判定。
+    ///
     /// 失败刷新写回 `State` 的次要 typed 失败不再留给下一次无关 turn：本
     /// turn 是它们的归属，在这里并入报告（见
     /// [`Self::report_residual_flush_errors`]）。
-    fn finish_focus_turn(
-        &mut self,
-        report: &mut TurnReport,
-        result: Result<(), FocusFlushError>,
-    ) -> bool {
+    fn finish_focus_turn(&mut self, report: &mut TurnReport, result: Result<(), FocusFlushError>) {
         match result {
             Ok(()) => {
                 self.finish_focus_turn_plain(report);
-                true
             }
             Err(FocusFlushError::Stalled(error)) => {
                 report.push_error(turn_error_from_mount(error));
-                self.finish_focus_turn_plain(report)
+                self.finish_focus_turn_plain(report);
             }
             Err(FocusFlushError::Refreshed(error)) => {
                 report.push_error(turn_error_from_mount(error));
                 self.report_residual_flush_errors(report);
                 self.drain_turn_state(report);
                 self.drain_queued_intents(report);
-                false
             }
         }
     }
 
     /// 失败刷新之后的普通收尾：`finish_command`、错误并入报告、结束 turn
-    /// 归属与排队 Intent。返回值表示这次收尾的刷新是否提交了 revision。
+    /// 归属与排队 Intent。返回值表示这次收尾的刷新是否提交了 revision
+    /// （提交后才报错也算）。
     ///
     /// 与 [`Self::finish_turn_plain`] 的差别只在错误路径：刷新失败时先把
     /// 写回 `State` 的次要 typed 失败并进同一报告，再结束 turn。
     fn finish_focus_turn_plain(&mut self, report: &mut TurnReport) -> bool {
-        let published = match self.finish_command_changed() {
-            Ok(changed) => changed,
-            Err(error) => {
-                report.push_error(turn_error_from_mount(error));
-                self.report_residual_flush_errors(report);
-                false
-            }
-        };
+        let finish = self.finish_command_changed();
+        let committed = finish.committed;
+        if let Some(error) = finish.error {
+            report.push_error(turn_error_from_mount(error));
+            self.report_residual_flush_errors(report);
+        }
         self.drain_turn_state(report);
         self.drain_queued_intents(report);
-        published
+        committed
     }
 
     /// 把失败刷新写回 `State` 的次要 typed 失败并入本 turn 报告。
@@ -14240,15 +14339,26 @@ impl Runtime {
         }
     }
 
-    /// 收尾并报告本次 flush 是否推进了任一树的 revision。
+    /// 收尾并报告本次 flush 的错误与是否推进了任一树的 revision。
     ///
     /// `changed` 必须来自实际提交，而不是命令类型：空 click、无移动的 Tab
-    /// 与无写入的 submit 都不能让宿主做第二次场景构建。
-    fn finish_command_changed(&mut self) -> Result<bool, MountError> {
-        self.finish_command_without_ui()?;
+    /// 与无写入的 submit 都不能让宿主做第二次场景构建。刷新可能在提交
+    /// revision 之后才返回错误（失败的工厂不撤销该帧），所以提交结果不能
+    /// 从 `Result` 推导；刷新之前的失败没有提交，`committed` 为假。
+    fn finish_command_changed(&mut self) -> FinishOutcome {
+        if let Err(error) = self.finish_command_without_ui() {
+            return FinishOutcome {
+                error: Some(error),
+                committed: false,
+            };
+        }
         let before = with_state(|state| state.next_tree_revision);
-        self.refresh_internal()?;
-        Ok(with_state(|state| state.next_tree_revision) != before)
+        let result = self.refresh_internal();
+        let committed = with_state(|state| state.next_tree_revision) != before;
+        FinishOutcome {
+            error: result.err(),
+            committed,
+        }
     }
 
     /// 没有挂载界面时的命令收尾：报告 handler 的 fault、写错误与创建拒绝。
@@ -21482,7 +21592,8 @@ mod focus_finalize_tests {
         let _turn = app.begin_direct_turn().expect("begin the turn");
         let state = app.state.clone();
         let mut report = TurnReport::default();
-        let published = crate::context::install(&state, || {
+        let revision = app.tree_revision(TreeSlot::Root);
+        crate::context::install(&state, || {
             app.state.borrow_mut().fault = Some(crate::context::ContextFault {
                 operation: "Signal::set",
                 phase: Phase::Memo,
@@ -21492,9 +21603,13 @@ mod focus_finalize_tests {
                 Err(FocusFlushError::Refreshed(MountError::FactoryFailed(
                     Box::new(MountError::Component("boom")),
                 ))),
-            )
+            );
         });
-        assert!(!published, "a failed refresh publishes nothing");
+        assert_eq!(
+            app.tree_revision(TreeSlot::Root),
+            revision,
+            "a failed refresh without a commit publishes nothing"
+        );
         assert_eq!(
             report.errors(),
             [

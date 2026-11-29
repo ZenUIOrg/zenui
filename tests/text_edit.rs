@@ -514,7 +514,289 @@ fn undo_and_redo_report_the_change_they_publish() {
 fn a_no_op_edit_reports_no_change() {
     let (mut app, _inputs, editor) = editor();
     app.set_caret_node(editor, 0).expect("caret at the start");
+    // 归约器无操作会在派发前返回；这条测试固定“被拒绝的归约不报告变化”，
+    // 收尾提交的守卫由下面的 fault / panic / flush 用例覆盖。
     let report = app.backspace_node(editor).expect("start is a no-op");
     assert!(!report.changed(), "a rejected reducer is not a change");
     assert!(!report.reveal().needs_reveal());
+}
+
+#[test]
+fn a_whole_value_replacement_reports_the_change_it_commits() {
+    let (mut app, _inputs, _editor) = editor();
+    app.focus("editor").expect("focus the editor");
+
+    let report = app.input("editor", "replaced").expect("replace the value");
+    assert!(
+        report.changed(),
+        "the replacement commits a new presentation revision"
+    );
+    assert_eq!(value(&app, "editor"), "replaced");
+    assert!(
+        report.reveal().caret_changed(),
+        "the replacement moves the caret to the end"
+    );
+}
+
+#[component]
+fn FaultingInput() -> MountResult<MountPlan> {
+    let draft = signal(String::from("ab"));
+    let sink = signal(0_i32);
+    let lazy = memo(move || {
+        sink.set(1);
+        1_i32
+    });
+    view! {
+        <text-input
+            aria:label="faulting"
+            value={draft}
+            on:input={move |_next: String| {
+                let _ = lazy.get();
+            }}
+        />
+    }
+}
+
+#[test]
+fn an_input_turn_whose_flush_commits_nothing_reports_no_change() {
+    let mut app = Runtime::new();
+    app.mount(|| view! { <FaultingInput /> }).expect("mount");
+
+    let report = app
+        .input("faulting", "ZZ")
+        .expect("the pre-refresh fault is contained in the turn report");
+    assert_eq!(
+        report.errors(),
+        [TurnError::Reactive(ReactiveError::Context {
+            operation: "Signal::set",
+            phase: Phase::Memo,
+        })],
+        "the handler's Memo fault is the turn's typed error"
+    );
+    assert!(
+        !report.changed(),
+        "a flush that stops before committing publishes no change"
+    );
+    assert!(
+        !report.reveal().needs_reveal(),
+        "no reveal is requested for the uncommitted replacement"
+    );
+}
+
+#[test]
+fn a_text_edit_whose_flush_commits_nothing_reports_no_change() {
+    let mut app = Runtime::new();
+    app.mount(|| view! { <FaultingInput /> }).expect("mount");
+    let input = node(&app, "faulting");
+    app.focus("faulting").expect("focus the input");
+    app.set_caret_node(input, 2).expect("caret at the end");
+
+    let report = app
+        .type_text_node(input, "X")
+        .expect("the pre-refresh fault is contained in the turn report");
+    assert_eq!(
+        report.errors(),
+        [TurnError::Reactive(ReactiveError::Context {
+            operation: "Signal::set",
+            phase: Phase::Memo,
+        })],
+        "the handler's Memo fault is the turn's typed error"
+    );
+    assert!(
+        !report.changed(),
+        "a flush that stops before committing publishes no change"
+    );
+    assert!(
+        !report.reveal().needs_reveal(),
+        "no reveal is requested for the uncommitted edit"
+    );
+}
+
+#[component]
+fn PanicWriter() -> MountResult<MountPlan> {
+    let value = signal(String::from("ab"));
+    let count = signal(0_i32);
+    let shown = memo(move || format!("count={}", count.get()));
+    view! {
+        <view>
+            <text aria:label="count">{shown}</text>
+            <text-input
+                aria:label="panic-write"
+                value={value}
+                on:input={move |_next: String| -> () {
+                    count.set(count.get() + 1);
+                    panic!("input boom");
+                }}
+            />
+        </view>
+    }
+}
+
+#[test]
+fn a_panicking_input_handler_that_wrote_first_reports_its_committed_write_via_type_text() {
+    let mut app = Runtime::new();
+    app.mount(|| view! { <PanicWriter /> }).expect("mount");
+    let input = node(&app, "panic-write");
+    app.focus("panic-write").expect("focus the input");
+    app.set_caret_node(input, 2).expect("caret at the end");
+
+    let report = app.type_text_node(input, "X").expect("contained panic");
+    assert!(matches!(
+        report.errors(),
+        [TurnError::HandlerPanicked(panic)] if panic.message() == "input boom"
+    ));
+    assert!(
+        report.changed(),
+        "the counter write committed before the panic is a presentation change"
+    );
+    assert_eq!(
+        app.presentation()
+            .expect("snapshot")
+            .find_label("count")
+            .expect("count text")
+            .text(),
+        "count=1",
+        "the committed frame carries the handler's visible write"
+    );
+    assert_eq!(
+        value(&app, "panic-write"),
+        "ab",
+        "the aborted local edit leaves the editor at the committed value"
+    );
+}
+
+#[test]
+fn a_panicking_input_handler_that_wrote_first_reports_its_committed_write_via_input() {
+    let mut app = Runtime::new();
+    app.mount(|| view! { <PanicWriter /> }).expect("mount");
+
+    let report = app.input("panic-write", "XYZ").expect("contained panic");
+    assert!(matches!(
+        report.errors(),
+        [TurnError::HandlerPanicked(panic)] if panic.message() == "input boom"
+    ));
+    assert!(
+        report.changed(),
+        "the counter write committed before the panic is a presentation change"
+    );
+    assert_eq!(
+        app.presentation()
+            .expect("snapshot")
+            .find_label("count")
+            .expect("count text")
+            .text(),
+        "count=1"
+    );
+    assert_eq!(
+        value(&app, "panic-write"),
+        "ab",
+        "the binding re-aligns the discarded replacement"
+    );
+}
+
+#[component]
+fn SilentPanic() -> MountResult<MountPlan> {
+    let value = signal(String::from("ab"));
+    view! {
+        <text-input
+            aria:label="silent-panic"
+            value={value}
+            on:input={move |_next: String| -> () { panic!("silent boom") }}
+        />
+    }
+}
+
+#[test]
+fn a_handler_panic_without_a_committed_write_reports_no_change() {
+    let mut app = Runtime::new();
+    app.mount(|| view! { <SilentPanic /> }).expect("mount");
+    let input = node(&app, "silent-panic");
+    app.focus("silent-panic").expect("focus the input");
+    app.set_caret_node(input, 2).expect("caret at the end");
+
+    let report = app.type_text_node(input, "X").expect("contained panic");
+    assert!(matches!(
+        report.errors(),
+        [TurnError::HandlerPanicked(panic)] if panic.message() == "silent boom"
+    ));
+    assert!(
+        !report.changed(),
+        "the aborted edit restores the committed value; only commits count"
+    );
+    assert!(!report.reveal().needs_reveal());
+    assert_eq!(value(&app, "silent-panic"), "ab");
+}
+
+#[component]
+fn ExplodingBranch() -> MountResult<MountPlan> {
+    Err(MountError::Component("undo flush boom"))
+}
+
+#[component]
+fn UndoFlushFailure() -> MountResult<MountPlan> {
+    let value = signal(String::from("a"));
+    let open = signal(false);
+    let when = memo(move || open.get());
+    let shown = memo(move || value.get());
+    view! {
+        <view>
+            <text aria:label="draft">{shown}</text>
+            <text-input
+                aria:label="editor"
+                value={value}
+                on:input={move |next: String| {
+                    let undo_target = next == "a";
+                    value.set(next);
+                    if undo_target {
+                        open.set(true);
+                    }
+                }}
+            />
+            <Show when={when}><ExplodingBranch /></Show>
+        </view>
+    }
+}
+
+#[test]
+fn undo_and_redo_follow_the_committed_revision_when_the_flush_fails() {
+    let mut app = Runtime::new();
+    app.mount(|| view! { <UndoFlushFailure /> }).expect("mount");
+    let editor = node(&app, "editor");
+    app.focus("editor").expect("focus the editor");
+    app.set_caret_node(editor, 1).expect("caret at the end");
+    app.type_text_node(editor, "X")
+        .expect("type the accepted edit");
+    assert_eq!(value(&app, "editor"), "aX");
+
+    let undo = app
+        .undo_node(editor)
+        .expect("the failing flush is contained in the undo report");
+    assert_eq!(
+        undo.errors(),
+        [TurnError::FactoryFailed(MountError::Component(
+            "undo flush boom"
+        ))],
+        "the opened Show branch is the undo turn's typed error"
+    );
+    assert!(
+        undo.changed(),
+        "the undo value was committed before the flush reported the factory error"
+    );
+    assert_eq!(value(&app, "editor"), "a");
+
+    let redo = app
+        .redo_node(editor)
+        .expect("the still-broken flush is contained in the redo report");
+    assert_eq!(
+        redo.errors(),
+        [TurnError::FactoryFailed(MountError::Component(
+            "undo flush boom"
+        ))],
+        "the retried branch stays the redo turn's typed error"
+    );
+    assert!(
+        redo.changed(),
+        "the redo commit is reported even though the retried flush fails again"
+    );
+    assert_eq!(value(&app, "editor"), "aX");
 }

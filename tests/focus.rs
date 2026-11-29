@@ -155,6 +155,40 @@ fn a_blur_reports_the_focus_it_clears() {
     assert!(report.reveal().focus_changed());
 }
 
+#[test]
+fn a_window_blur_reports_the_focus_it_clears() {
+    let mut app = Runtime::new();
+    app.declare_windows(|catalog| {
+        catalog.window(WindowSpec::new("main").primary(), |_| {
+            view! {
+                <view>
+                    <button aria:label="first">"First"</button>
+                    <button aria:label="second">"Second"</button>
+                </view>
+            }
+        })
+    })
+    .expect("declare the window");
+    let window = app.show("main").expect("show the window");
+    app.focus("first").expect("focus first");
+
+    let report = app.blur_in(window).expect("blur the window");
+    assert!(report.changed(), "blur_in commits the focus it clears");
+    assert!(
+        report.reveal().focus_changed(),
+        "blur_in reports the focus reveal"
+    );
+    assert_eq!(
+        app.presentation_of(window).expect("snapshot").focus(),
+        None,
+        "the committed frame no longer carries focus"
+    );
+
+    let again = app.blur_in(window).expect("blur without focus is a no-op");
+    assert!(!again.changed(), "blurring no focus changes nothing");
+    assert!(!again.reveal().needs_reveal());
+}
+
 #[component]
 fn Writer() -> MountResult<MountPlan> {
     let status = signal(String::from("idle"));
@@ -1082,12 +1116,13 @@ fn a_focus_move_flush_failure_is_contained_in_the_turn_report() {
         "the failing branch factory is the turn's typed error"
     );
     assert!(
-        !report.changed(),
-        "the failed flush did not publish a changed frame"
+        report.changed(),
+        "the failed flush committed the focus revision before reporting the factory error"
     );
     // 失败的结构刷新仍在 `refresh_tree_once` 里提交树的 revision，焦点状态
-    // 已随提交进入 presentation；reveal 描述的是这份已提交状态，不是未发布
-    // 的帧。这里固定该观察，避免把 reveal 误当成下一次刷新的预请求。
+    // 已随提交进入 presentation；`changed` 与 reveal 描述的都是这份已提交
+    // 状态，而不是未发布的帧。这里固定该观察，避免把收尾错误误当成“没有
+    // 发布新帧”。
     assert_eq!(
         app.presentation().expect("snapshot").focus(),
         Some(victim),
@@ -1141,8 +1176,8 @@ fn a_blur_move_flush_failure_is_contained_in_the_turn_report() {
         "the on:blur branch factory is the turn's typed error"
     );
     assert!(
-        !report.changed(),
-        "the failed blur flush did not publish a changed frame"
+        report.changed(),
+        "the failed blur flush still committed the cleared focus before reporting the factory error"
     );
 }
 
@@ -1351,8 +1386,8 @@ fn a_blur_node_flush_failure_is_contained_in_the_turn_report() {
         "the on:blur branch factory is the turn's typed error"
     );
     assert!(
-        !report.changed(),
-        "the failed flush did not publish a changed frame"
+        report.changed(),
+        "the failed blur_node flush still committed the cleared focus before reporting the factory error"
     );
 }
 
@@ -1477,7 +1512,11 @@ fn a_failed_focus_refresh_reports_its_memo_fault_in_the_same_turn() {
         "the flush fault is reported in this turn, not deferred"
     );
     // 这次失败发生在树刷新之前，没有提交新的 revision；宿主的已提交帧
-    // 仍是旧快照，不能为未发布的焦点请求显露。
+    // 仍是旧快照，不能为未发布的焦点请求显露，也不能报告 changed。
+    assert!(
+        !report.changed(),
+        "a flush that stops before committing reports no change"
+    );
     assert!(
         !report.reveal().needs_reveal(),
         "no reveal is requested for the unpublished focus"

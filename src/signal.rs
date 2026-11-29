@@ -1033,6 +1033,10 @@ impl crate::runtime::State {
         *epoch = epoch.wrapping_add(1);
         self.invalidate_dependents(key);
         self.mark_consumers_dirty(key);
+        // 真实值失效（Signal/Memo/字段）：处理器写入证据。等值写入不推进
+        // 代数、也不经过这里，因此不计入；受控控件的本地默认/回滚只标元素，
+        // 同样不经过这里。
+        self.visible_writes = self.visible_writes.wrapping_add(1);
     }
 
     /// 字段写入尝试代数：每次应用写入都推进，相等写入也算；

@@ -300,11 +300,11 @@ fn a_press_focus_flush_failure_is_contained_in_the_turn_report() {
         "the focus handler's failing branch is the press turn's typed error"
     );
     assert!(
-        !report.changed(),
-        "the failed flush did not publish a changed frame"
+        report.changed(),
+        "the failed flush committed the focus revision before reporting the factory error"
     );
     // 失败的结构刷新仍提交了树的 revision，焦点随提交进入 presentation；
-    // reveal 描述这份已提交状态，不是未发布的帧。
+    // changed 与 reveal 描述的都是这份已提交状态，而不是未发布的帧。
     assert_eq!(
         app.presentation().expect("snapshot").focus(),
         Some(row),
@@ -363,8 +363,8 @@ fn a_press_blur_handler_failure_is_contained_in_the_turn_report() {
         "the blur handler's failing branch is the press turn's typed error"
     );
     assert!(
-        !report.changed(),
-        "the failed blur flush did not publish a changed frame"
+        report.changed(),
+        "the failed blur flush still committed the moved focus before reporting the factory error"
     );
 }
 
@@ -387,7 +387,7 @@ fn PressCaretFlushFailure() -> MountResult<MountPlan> {
 }
 
 #[test]
-fn a_press_flush_failure_does_not_write_the_caret_into_the_unpublished_tree() {
+fn a_press_flush_failure_does_not_place_the_caret() {
     let mut app = Runtime::new();
     app.mount(|| view! { <PressCaretFlushFailure /> })
         .expect("mount");
@@ -405,11 +405,14 @@ fn a_press_flush_failure_does_not_write_the_caret_into_the_unpublished_tree() {
         ))],
         "the focus handler's failing branch is the press turn's typed error"
     );
-    assert!(!report.changed());
+    assert!(
+        report.changed(),
+        "the failed flush still committed the moved focus"
+    );
     assert_eq!(
         app.caret("editor"),
         Some(1),
-        "the failed flush did not publish the tree; the caret keeps its committed position"
+        "the failed flush skipped the caret write; the caret keeps its committed position"
     );
 }
 

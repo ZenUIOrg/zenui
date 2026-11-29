@@ -1086,3 +1086,119 @@ fn a_window_tab_move_reports_changed_and_its_focus_reveal() {
         "the committed frame carries the moved focus"
     );
 }
+
+#[component]
+fn NodeTargetHost(target: Rc<Cell<Option<EventTarget>>>) -> MountResult<MountPlan> {
+    view! {
+        <view>
+            <button aria:label="focused">"Focused"</button>
+            <button
+                aria:label="routed"
+                on:keydown={move |event: &mut KeyEvent| {
+                    target.set(Some(event.target()));
+                }}
+            >"Routed"</button>
+        </view>
+    }
+}
+
+#[test]
+fn a_node_target_keydown_keeps_the_dispatched_node_when_another_node_has_focus() {
+    let target = Rc::new(Cell::new(None));
+    let mut app = Runtime::new();
+    app.mount({
+        let target = target.clone();
+        move || view! { <NodeTargetHost target={target.clone()} /> }
+    })
+    .expect("mount");
+    let focused = app
+        .presentation()
+        .expect("snapshot")
+        .find_label("focused")
+        .expect("focused")
+        .id();
+    let routed = app
+        .presentation()
+        .expect("snapshot")
+        .find_label("routed")
+        .expect("routed")
+        .id();
+    app.focus_node(focused).expect("focus the other node");
+
+    let report = app
+        .dispatch_intent(Intent::keydown(
+            routed,
+            Key::Character('k'),
+            Modifiers::default(),
+        ))
+        .expect("node-target keydown turn");
+    assert_eq!(
+        target.get(),
+        Some(EventTarget::Node(routed)),
+        "a node-target routed keydown targets the dispatched node, not the focused node"
+    );
+    assert!(
+        !report.changed(),
+        "recording a target changes no presentation"
+    );
+}
+
+#[component]
+fn RoutedDraft() -> MountResult<MountPlan> {
+    let value = signal(String::from("abc"));
+    view! {
+        <text-input
+            aria:label="draft"
+            value={value}
+            on:input={move |next: String| value.set(next)}
+        />
+    }
+}
+
+#[test]
+fn a_routed_no_op_backspace_and_delete_report_no_change() {
+    let mut app = Runtime::new();
+    app.mount(|| view! { <RoutedDraft /> }).expect("mount");
+    let input = app
+        .presentation()
+        .expect("snapshot")
+        .find_label("draft")
+        .expect("draft")
+        .id();
+    app.focus("draft").expect("focus the input");
+    app.set_caret_node(input, 0).expect("caret at the start");
+
+    let report = app
+        .dispatch_intent(Intent::keydown(input, Key::Backspace, Modifiers::default()))
+        .expect("backspace at the start is a no-op");
+    assert!(
+        !report.changed(),
+        "a reducer no-op does not commit a presentation revision"
+    );
+    assert!(
+        !report.reveal().needs_reveal(),
+        "a rejected reducer moves no caret"
+    );
+
+    app.set_caret_node(input, 3).expect("caret at the end");
+    let report = app
+        .dispatch_intent(Intent::keydown(input, Key::Delete, Modifiers::default()))
+        .expect("delete at the end is a no-op");
+    assert!(
+        !report.changed(),
+        "a reducer no-op does not commit a presentation revision"
+    );
+    assert!(!report.reveal().needs_reveal());
+
+    let report = app
+        .dispatch_intent(Intent::keydown(input, Key::Backspace, Modifiers::default()))
+        .expect("a real backspace");
+    assert!(
+        report.changed(),
+        "a real edit commits the presentation revision"
+    );
+    assert!(
+        report.reveal().caret_changed(),
+        "the real edit reports the moved caret"
+    );
+}

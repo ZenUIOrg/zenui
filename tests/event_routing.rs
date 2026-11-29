@@ -250,6 +250,64 @@ fn a_change_to_the_current_value_reports_no_change() {
     assert_eq!(app.checked("bare"), Some(false));
 }
 
+/// 受控复选框的 on:change 只写一个可见状态，既不消费事件也不接受切换：
+/// 默认切换随后被 `checked` 绑定对齐回原值。本地默认的临时脏标记不能
+/// 掩盖处理器的可见写入。
+#[component]
+fn NonConsumingChangeWriter() -> MountResult<MountPlan> {
+    let status = signal(String::from("idle"));
+    let shown = memo(move || status.get());
+    let checked = signal(false);
+    view! {
+        <view>
+            <text aria:label="status">{shown}</text>
+            <checkbox
+                aria:label="gate"
+                checked={checked}
+                on:change={move |_next: bool| {
+                    status.set(String::from("changed"));
+                }}
+            />
+        </view>
+    }
+}
+
+#[test]
+fn a_non_consuming_handler_write_on_a_controlled_checkbox_reports_changed() {
+    let mut app = Runtime::new();
+    app.mount(|| view! { <NonConsumingChangeWriter /> })
+        .expect("mount");
+    let gate = node(&app, "gate");
+
+    let report = app.change_node(gate, true).expect("contained change");
+    assert!(!report.outcome().consumed(), "the handler keeps the event");
+    assert!(
+        report.changed(),
+        "the handler's visible write is a presentation change even though the controlled binding re-aligns the toggle"
+    );
+    assert_eq!(app.texts(), [String::from("changed")]);
+    assert_eq!(
+        app.checked("gate"),
+        Some(false),
+        "the checked binding remains authoritative"
+    );
+}
+
+#[test]
+fn a_click_route_change_with_a_non_consuming_handler_write_reports_changed() {
+    let mut app = Runtime::new();
+    app.mount(|| view! { <NonConsumingChangeWriter /> })
+        .expect("mount");
+
+    let report = app.click_label("gate").expect("click the checkbox");
+    assert!(
+        report.changed(),
+        "the click route reports the handler's visible write even though the toggle re-aligns"
+    );
+    assert_eq!(app.texts(), [String::from("changed")]);
+    assert_eq!(app.checked("gate"), Some(false));
+}
+
 #[component]
 fn Writer() -> MountResult<MountPlan> {
     let value = signal(String::from("a"));
