@@ -123,6 +123,62 @@ fn distinct_for_nodes_keep_distinct_non_windowed_diagnostics() {
     );
 }
 
+/// 点击后启动任务；continuation 在交付批次里向共享 Store 插入 1001 行。
+#[component]
+fn DeliveringRows(window: WindowCtx, rows: Store) -> MountResult<MountPlan> {
+    let set = memo(move || rows.rows(Filter::All));
+    let scope = window.task_scope();
+    view! {
+        <view>
+            <button aria:label="Seed later" on:click={move || {
+                let _ = scope.spawn(|_| ()).and_then(|task| {
+                    task.on_done(move |_| {
+                        let mut transaction = Transaction::new();
+                        for index in 0..1_001 {
+                            transaction = transaction.write(rows.insert(format!("r{index}")));
+                        }
+                        transaction.finish().map_err(MountError::from)
+                    })
+                });
+            }}>"Seed later"</button>
+            <For each={set} store={rows} key={|row: &TodoRow| row.id}>
+                {move |row: RowView<TodoRow>| view! {
+                    <text>{once(format!("Row {}", row.key().raw()))}</text>
+                }}
+            </For>
+        </view>
+    }
+}
+
+#[test]
+fn a_delivery_batch_diagnostic_drains_without_a_window() {
+    let mut app = Runtime::new();
+    let rows = app.setup(Store::new).expect("application setup");
+    app.declare_windows(move |catalog| {
+        catalog.window(WindowSpec::new("main").primary(), move |window| {
+            view! { <DeliveringRows window={window} rows={rows} /> }
+        })
+    })
+    .expect("declare the window");
+    app.show("main").expect("show the window");
+    assert!(
+        app.take_diagnostics().is_empty(),
+        "an empty list mounts cleanly"
+    );
+
+    app.click_label("Seed later")
+        .expect("start the delivery task");
+    app.settle_tasks().expect("deliver the rows");
+    assert_eq!(
+        app.take_diagnostics_with_windows(),
+        [(
+            None,
+            RuntimeDiagnostic::NonWindowedFor { total_rows: 1_001 }
+        )],
+        "the delivery refresh has no single window"
+    );
+}
+
 #[test]
 fn a_close_attributes_cleanup_panics_to_the_closed_window() {
     let mut app = Runtime::new();
