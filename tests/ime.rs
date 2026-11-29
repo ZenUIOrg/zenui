@@ -1154,3 +1154,240 @@ fn a_compose_update_after_a_failed_commit_reports_no_change() {
     assert_eq!(app.preedit("retry"), Some(String::from("ni")));
     assert_eq!(app.caret("retry"), Some(2));
 }
+
+/// 组合取消的 handler 留下 Memo 故障：取消已经移除本地 preedit，收尾在
+/// 值阶段之前停住。下一次同树的兄弟按钮上的路由 keydown 才提交这份帧；
+/// 已提交 preedit 的移除必须由真正提交它的 turn 报告。
+#[component]
+fn CancelFaultWithSibling() -> MountResult<MountPlan> {
+    let value = signal(String::from("ab"));
+    let sink = signal(0_i32);
+    let lazy = memo(move || {
+        sink.set(1);
+        1_i32
+    });
+    view! {
+        <view>
+            <text-input
+                aria:label="cancel-sibling"
+                value={value}
+                on:compositioncancel={move |_event: CompositionEvent| {
+                    let _ = lazy.get();
+                }}
+            />
+            <button aria:label="cancel-idle">"Idle"</button>
+        </view>
+    }
+}
+
+/// 让一次失败的 Escape 取消把 preedit 留在本地：返回仍挂载的输入与按钮。
+fn failed_cancel_with_sibling() -> (Runtime, NodeId, NodeId) {
+    let mut app = Runtime::new();
+    app.mount(|| view! { <CancelFaultWithSibling /> })
+        .expect("mount");
+    app.focus("cancel-sibling").expect("focus the input");
+    app.compose_start("cancel-sibling")
+        .expect("start the composition");
+    app.compose_update("cancel-sibling", "ni")
+        .expect("update the preedit");
+    let committed = app
+        .presentation()
+        .expect("snapshot")
+        .find_label("cancel-sibling")
+        .expect("editor")
+        .edit()
+        .expect("edit state")
+        .clone();
+    assert_eq!(committed.caret(), 2);
+    assert_eq!(committed.preedit(), Some("ni"));
+
+    let snapshot = app.presentation().expect("snapshot");
+    let input = snapshot.find_label("cancel-sibling").expect("editor").id();
+    let idle = snapshot.find_label("cancel-idle").expect("idle").id();
+
+    let failed = app
+        .keydown_node(input, Key::Escape)
+        .expect("the pre-refresh fault is contained");
+    assert_eq!(
+        failed.errors(),
+        [TurnError::Reactive(ReactiveError::Context {
+            operation: "Signal::set",
+            phase: Phase::Memo,
+        })],
+        "the cancel handler's Memo fault is the turn's typed error"
+    );
+    assert!(
+        !failed.changed(),
+        "the cancel commit stopped before the value stage"
+    );
+    assert!(
+        !failed.reveal().needs_reveal(),
+        "the uncommitted preedit removal requests no reveal"
+    );
+    assert_eq!(
+        app.preedit("cancel-sibling"),
+        None,
+        "the local cancel removed the preedit without publishing it"
+    );
+    let snapshot = app.presentation().expect("snapshot");
+    let edit = snapshot
+        .find_label("cancel-sibling")
+        .expect("editor")
+        .edit()
+        .expect("edit state");
+    assert_eq!(
+        edit.preedit(),
+        Some("ni"),
+        "the cached committed frame still carries the preedit"
+    );
+    assert_eq!(edit.caret(), 2);
+    (app, input, idle)
+}
+
+#[test]
+fn a_sibling_routed_keydown_reports_a_kept_preedit_removal() {
+    let (mut app, _input, idle) = failed_cancel_with_sibling();
+
+    // 被路由的是同树兄弟按钮：命中元素自己不是文本帧，整棵树的已提交帧
+    // 比较才能看到 preedit Some("ni") → None。
+    let report = app
+        .dispatch_intent(Intent::keydown(
+            idle,
+            Key::Character('j'),
+            Modifiers::default(),
+        ))
+        .expect("the kept frame commits");
+    assert!(
+        report.is_ok(),
+        "the committing turn reports no error: {:?}",
+        report.errors()
+    );
+    assert!(
+        report.changed(),
+        "the kept preedit removal is a committed presentation change"
+    );
+    assert!(
+        report.reveal().composition_changed(),
+        "the committing turn reports the preedit removal"
+    );
+    assert!(
+        report.reveal().caret_changed(),
+        "the cancel restored the composition's base caret"
+    );
+    assert!(
+        !report.reveal().focus_changed(),
+        "the routed sibling does not move focus"
+    );
+    assert_eq!(app.preedit("cancel-sibling"), None);
+    let snapshot = app.presentation().expect("snapshot");
+    let edit = snapshot
+        .find_label("cancel-sibling")
+        .expect("editor")
+        .edit()
+        .expect("edit state");
+    assert_eq!(edit.preedit(), None);
+    assert_eq!(
+        edit.caret(),
+        0,
+        "the committed frame carries the composition's base caret"
+    );
+    assert_eq!(
+        snapshot
+            .find_label("cancel-sibling")
+            .expect("editor")
+            .text_value(),
+        Some("ab")
+    );
+}
+
+#[test]
+fn a_routed_keydown_on_the_input_reports_a_kept_preedit_removal() {
+    let (mut app, input, _idle) = failed_cancel_with_sibling();
+
+    // 被路由的输入自己仍挂载但不处于组合中：收尾提交本地移除的 preedit。
+    let report = app
+        .dispatch_intent(Intent::keydown(
+            input,
+            Key::Character('j'),
+            Modifiers::default(),
+        ))
+        .expect("the kept frame commits");
+    assert!(
+        report.changed(),
+        "the routed input's committed preedit removal is a presentation change"
+    );
+    assert!(
+        report.reveal().composition_changed(),
+        "the routed input reports its committed preedit removal"
+    );
+    assert!(
+        report.reveal().caret_changed(),
+        "the routed input's committed caret returns to the composition base"
+    );
+    assert_eq!(app.preedit("cancel-sibling"), None);
+    assert_eq!(
+        app.presentation()
+            .expect("snapshot")
+            .find_label("cancel-sibling")
+            .expect("editor")
+            .edit()
+            .expect("edit state")
+            .preedit(),
+        None
+    );
+    assert_eq!(app.caret("cancel-sibling"), Some(0));
+}
+
+#[test]
+fn a_sibling_keydown_reports_a_kept_preedit_without_focus() {
+    let mut app = Runtime::new();
+    app.mount(|| view! { <CancelFaultWithSibling /> })
+        .expect("mount");
+    // 组合不需要焦点：被路由的兄弟按钮与未聚焦输入都没有可比较的焦点帧，
+    // preedit 变化只能靠整棵树的已提交帧比较报告。
+    app.compose_start("cancel-sibling")
+        .expect("start the composition");
+    app.compose_update("cancel-sibling", "ni")
+        .expect("update the preedit");
+    let committed = app
+        .presentation()
+        .expect("snapshot")
+        .find_label("cancel-sibling")
+        .expect("editor")
+        .edit()
+        .expect("edit state")
+        .clone();
+    assert_eq!(committed.caret(), 2);
+    assert_eq!(committed.preedit(), Some("ni"));
+
+    let snapshot = app.presentation().expect("snapshot");
+    let input = snapshot.find_label("cancel-sibling").expect("editor").id();
+    let idle = snapshot.find_label("cancel-idle").expect("idle").id();
+    let failed = app
+        .keydown_node(input, Key::Escape)
+        .expect("the pre-refresh fault is contained");
+    assert!(!failed.changed(), "the failed cancel publishes no frame");
+    assert_eq!(app.preedit("cancel-sibling"), None);
+
+    let report = app
+        .dispatch_intent(Intent::keydown(
+            idle,
+            Key::Character('j'),
+            Modifiers::default(),
+        ))
+        .expect("the kept frame commits");
+    assert!(
+        report.changed(),
+        "the tree-wide committed frame diff sees the kept preedit removal"
+    );
+    assert!(
+        report.reveal().composition_changed(),
+        "an unfocused input's committed preedit removal is still a composition change"
+    );
+    assert!(
+        !report.reveal().focus_changed(),
+        "the routed sibling moves no focus"
+    );
+    assert_eq!(app.preedit("cancel-sibling"), None);
+    assert_eq!(app.caret("cancel-sibling"), Some(0));
+}
