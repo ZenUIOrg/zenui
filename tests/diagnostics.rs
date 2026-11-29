@@ -507,3 +507,279 @@ fn identical_stale_sources_keep_their_windows() {
         "the two entries report the same reused slot: {recorded:?}"
     );
 }
+
+/// 隐式 memo：`value` 的无参数闭包在挂载时降级为 `memo`。
+#[component]
+fn ImplicitMemoEditor() -> MountResult<MountPlan> {
+    let draft = signal(String::from("a"));
+    view! {
+        <text-input
+            aria:label="implicit-memo"
+            value={move || draft.get()}
+            on:input={move |value: String| draft.set(value)}
+        />
+    }
+}
+
+/// 显式 `memo(...)` 句柄。
+#[component]
+fn ExplicitMemoEditor() -> MountResult<MountPlan> {
+    let draft = signal(String::from("a"));
+    let shown = memo(move || draft.get());
+    view! {
+        <text-input
+            aria:label="explicit-memo"
+            value={shown}
+            on:input={move |value: String| draft.set(value)}
+        />
+    }
+}
+
+/// 普通 Signal 值绑定。
+#[component]
+fn SignalEditor() -> MountResult<MountPlan> {
+    let draft = signal(String::from("a"));
+    view! {
+        <text-input
+            aria:label="signal-value"
+            value={draft}
+            on:input={move |value: String| draft.set(value)}
+        />
+    }
+}
+
+/// 只读展示的 Memo 值绑定没有 `on:input`，不涉及本地编辑结算。
+#[component]
+fn MemoValueWithoutInput() -> MountResult<MountPlan> {
+    let draft = signal(String::from("a"));
+    let shown = memo(move || draft.get());
+    view! {
+        <text-input
+            aria:label="memo-readonly"
+            value={shown}
+        />
+    }
+}
+
+/// 两条不同的 Memo 值绑定，用于验证诊断按节点去重。
+#[component]
+fn TwoMemoEditors() -> MountResult<MountPlan> {
+    let draft = signal(String::from("a"));
+    view! {
+        <view>
+            <text-input
+                aria:label="first-memo"
+                value={move || draft.get()}
+                on:input={move |value: String| draft.set(value)}
+            />
+            <text-input
+                aria:label="second-memo"
+                value={move || draft.get()}
+                on:input={move |value: String| draft.set(value)}
+            />
+        </view>
+    }
+}
+
+#[test]
+fn an_implicit_memo_value_binding_emits_the_signal_diagnostic() {
+    let mut app = Runtime::new();
+    app.mount(|| view! { <ImplicitMemoEditor /> })
+        .expect("mount");
+    let input = app
+        .presentation()
+        .expect("snapshot")
+        .find_label("implicit-memo")
+        .expect("the input")
+        .id();
+
+    let diagnostics = app.take_diagnostics();
+    assert_eq!(
+        diagnostics,
+        [RuntimeDiagnostic::MemoValueBinding { node: input }],
+        "the implicit memo value binding is diagnosed at mount"
+    );
+    let suggestion = diagnostics[0]
+        .suggestion()
+        .expect("the memo diagnostic names a fix");
+    assert!(
+        suggestion.contains("Signal<String>"),
+        "the diagnostic names the Signal alternative: {suggestion}"
+    );
+    assert!(
+        suggestion.contains("value={draft}") && suggestion.contains("draft.set(value)"),
+        "the diagnostic shows the Signal form: {suggestion}"
+    );
+}
+
+#[test]
+fn an_explicit_memo_value_binding_emits_the_signal_diagnostic() {
+    let mut app = Runtime::new();
+    app.mount(|| view! { <ExplicitMemoEditor /> })
+        .expect("mount");
+    let input = app
+        .presentation()
+        .expect("snapshot")
+        .find_label("explicit-memo")
+        .expect("the input")
+        .id();
+
+    assert_eq!(
+        app.take_diagnostics(),
+        [RuntimeDiagnostic::MemoValueBinding { node: input }],
+        "an explicit Memo<String> value binding gets the same diagnostic"
+    );
+}
+
+#[test]
+fn a_signal_value_binding_emits_no_diagnostic() {
+    let mut app = Runtime::new();
+    app.mount(|| view! { <SignalEditor /> }).expect("mount");
+    assert!(
+        app.take_diagnostics().is_empty(),
+        "a plain Signal value binding has a write epoch and needs no warning"
+    );
+}
+
+#[test]
+fn a_memo_value_binding_without_input_emits_no_diagnostic() {
+    let mut app = Runtime::new();
+    app.mount(|| view! { <MemoValueWithoutInput /> })
+        .expect("mount");
+    assert!(
+        app.take_diagnostics().is_empty(),
+        "a Memo value without on:input has no local edit to settle"
+    );
+}
+
+#[test]
+fn memo_value_diagnostics_are_per_node_and_not_reemitted_per_refresh() {
+    let mut app = Runtime::new();
+    app.mount(|| view! { <TwoMemoEditors /> }).expect("mount");
+    let snapshot = app.presentation().expect("snapshot");
+    let first = snapshot
+        .find_label("first-memo")
+        .expect("the first input")
+        .id();
+    let second = snapshot
+        .find_label("second-memo")
+        .expect("the second input")
+        .id();
+    assert_eq!(
+        app.take_diagnostics(),
+        [
+            RuntimeDiagnostic::MemoValueBinding { node: first },
+            RuntimeDiagnostic::MemoValueBinding { node: second },
+        ],
+        "each binding node reports once, in mount order"
+    );
+
+    for _ in 0..3 {
+        assert!(
+            app.refresh()
+                .expect("refresh the mounted tree")
+                .diagnostics()
+                .is_empty(),
+            "the mount-time diagnostic is not re-emitted per flush"
+        );
+    }
+}
+
+/// Memo 依赖上的相等写入不会推进值变化代数。
+#[component]
+fn MemoEqualWriteEditor() -> MountResult<MountPlan> {
+    let draft = signal(String::from("a"));
+    let shown = memo(move || draft.get());
+    view! {
+        <view>
+            <text>{shown}</text>
+            <text-input
+                aria:label="memo-equal"
+                value={shown}
+                on:input={move |_value: String| draft.set(draft.get())}
+            />
+        </view>
+    }
+}
+
+#[test]
+fn an_equal_write_cannot_settle_a_memo_backed_editor() {
+    let mut app = Runtime::new();
+    app.mount(|| view! { <MemoEqualWriteEditor /> })
+        .expect("mount");
+    let input = app
+        .presentation()
+        .expect("snapshot")
+        .find_label("memo-equal")
+        .expect("the input")
+        .id();
+    assert_eq!(
+        app.refresh().expect("refresh the mount").diagnostics(),
+        [RuntimeDiagnostic::MemoValueBinding { node: input }],
+        "the diagnostic is observable through the refresh report"
+    );
+    assert_eq!(app.texts(), ["a"], "the memo starts at the old value");
+
+    app.set_caret_node(input, 1).expect("caret");
+    app.insert_text_node(input, "b").expect("edit");
+    let snapshot = app.presentation().expect("snapshot");
+    let editor = snapshot.find_label("memo-equal").expect("the input");
+    assert_eq!(
+        editor.text_value(),
+        Some("ab"),
+        "the equal write to the memo dependency cannot settle the editor"
+    );
+    assert_eq!(
+        app.texts(),
+        ["a"],
+        "the memo dependency stayed unchanged, so the binding never settled"
+    );
+    assert!(
+        app.take_diagnostics().is_empty(),
+        "the binding is diagnosed once at mount, not on each edit"
+    );
+}
+
+/// 与 [`MemoEqualWriteEditor`] 相同的相等写入，但 `value` 直接绑定 Signal。
+#[component]
+fn SignalEqualWriteEditor() -> MountResult<MountPlan> {
+    let draft = signal(String::from("a"));
+    view! {
+        <view>
+            <text>{draft}</text>
+            <text-input
+                aria:label="signal-equal"
+                value={draft}
+                on:input={move |_value: String| draft.set(draft.get())}
+            />
+        </view>
+    }
+}
+
+#[test]
+fn an_equal_write_settles_a_signal_backed_editor_without_a_diagnostic() {
+    let mut app = Runtime::new();
+    app.mount(|| view! { <SignalEqualWriteEditor /> })
+        .expect("mount");
+    assert!(
+        app.take_diagnostics().is_empty(),
+        "a Signal needs no warning"
+    );
+    let input = app
+        .presentation()
+        .expect("snapshot")
+        .find_label("signal-equal")
+        .expect("the input")
+        .id();
+
+    app.set_caret_node(input, 1).expect("caret");
+    app.insert_text_node(input, "b").expect("edit");
+    let snapshot = app.presentation().expect("snapshot");
+    let editor = snapshot.find_label("signal-equal").expect("the input");
+    assert_eq!(
+        editor.text_value(),
+        Some("a"),
+        "a Signal equal write still settles the edit to the committed value"
+    );
+    assert_eq!(app.texts(), ["a"], "the Signal value never changed");
+}
