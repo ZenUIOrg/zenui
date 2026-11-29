@@ -366,7 +366,12 @@ fn a_second_model_mounts_rows_through_row_view() {
 
     // 直接写入普通模型 Store 后，投影在下一次 refresh 取到新行。
     let gamma = insert(&store, note(3, "gamma"));
-    app.refresh().expect("refresh the live projection");
+    let report = app.refresh().expect("refresh the live projection");
+    assert!(
+        report.is_ok(),
+        "the live projection refresh is clean: {:?}",
+        report.errors()
+    );
     assert_eq!(
         app.texts(),
         vec!["note 1:alpha", "note 2:beta", "note 3:gamma"]
@@ -404,7 +409,12 @@ fn reordering_the_model_reorders_rows_without_remounting() {
         .reorder(&[three, two, one])
         .expect("reorder the note store");
     assert_eq!(store.ids(), vec![three, two, one]);
-    app.refresh().expect("the model order is visible");
+    let report = app.refresh().expect("the model order is visible");
+    assert!(
+        report.is_ok(),
+        "the reordered projection refresh is clean: {:?}",
+        report.errors()
+    );
 
     assert_eq!(
         app.texts(),
@@ -440,14 +450,24 @@ fn a_live_projection_tracks_field_updates() {
     store
         .update(later, |row| row.pinned = true)
         .expect("pin the second note");
-    app.refresh().expect("membership follows the field write");
+    let report = app.refresh().expect("membership follows the field write");
+    assert!(
+        report.is_ok(),
+        "the pinned projection refresh is clean: {:?}",
+        report.errors()
+    );
     assert_eq!(app.texts(), vec!["note 1:anchor", "note 2:later"]);
     assert_eq!(rows_of(&app), vec![anchor, later]);
 
     store
         .update(anchor, |row| row.pinned = false)
         .expect("unpin the first note");
-    app.refresh().expect("the row leaves the projection");
+    let report = app.refresh().expect("the row leaves the projection");
+    assert!(
+        report.is_ok(),
+        "the unpinned projection refresh is clean: {:?}",
+        report.errors()
+    );
     assert_eq!(app.texts(), vec!["note 2:later"]);
     assert_eq!(rows_of(&app), vec![later]);
 }
@@ -505,10 +525,14 @@ fn a_duplicate_key_in_a_new_projection_keeps_the_old_mapping() {
     seen.borrow_mut().clear();
 
     let colliding = insert(&store, note(3, "c"));
-    let failure = app
+    let report = app
         .refresh()
-        .expect_err("the third note collides with the first by text length");
-    assert_eq!(failure, MountError::DuplicateKey);
+        .expect("the third note collides with the first by text length");
+    assert_eq!(
+        report.errors(),
+        [MountError::DuplicateKey],
+        "the rejected frame reports exactly the duplicate key"
+    );
     assert!(
         seen.borrow().contains(&(3, 1)),
         "the colliding row was resolved before key mapping: {:?}",
@@ -523,8 +547,14 @@ fn a_duplicate_key_in_a_new_projection_keeps_the_old_mapping() {
     );
 
     store.remove(colliding).expect("remove the collision");
-    app.refresh()
+    let report = app
+        .refresh()
         .expect("the previous mapping refreshes cleanly");
+    assert!(
+        report.is_ok(),
+        "the healed projection refresh is clean: {:?}",
+        report.errors()
+    );
     assert_eq!(app.texts(), before);
     assert_eq!(rows_of(&app), vec![one, two]);
 }
@@ -548,17 +578,25 @@ fn a_factory_error_keeps_the_old_mapping_until_the_row_heals() {
 
     armed.set(true);
     insert(&store, note(3, "gamma"));
-    let failure = app.refresh().expect_err("the fresh row factory fails");
-    assert!(
-        matches!(&failure, MountError::FactoryFailed(error) if **error == MountError::Component("note boom")),
-        "unexpected failure: {failure:?}"
+    let report = app.refresh().expect("the fresh row factory fails");
+    assert_eq!(
+        report.errors(),
+        [MountError::FactoryFailed(Box::new(MountError::Component(
+            "note boom"
+        )))],
+        "the rejected frame reports exactly the fresh row failure"
     );
     assert_eq!(app.texts(), before, "the committed interface is untouched");
     assert_eq!(rows_of(&app), vec![alpha, beta]);
     assert_eq!(instances_by_row(&app), before_instances);
 
     armed.set(false);
-    app.refresh().expect("the healed row mounts");
+    let report = app.refresh().expect("the healed row mounts");
+    assert!(
+        report.is_ok(),
+        "the healed row refresh is clean: {:?}",
+        report.errors()
+    );
     assert_eq!(
         app.texts(),
         vec!["note 1:alpha", "note 2:beta", "note 3:gamma"]
@@ -583,16 +621,22 @@ fn a_factory_panic_keeps_the_old_mapping() {
 
     armed.set(true);
     insert(&store, note(2, "beta"));
-    let failure = app.refresh().expect_err("the fresh row factory panics");
+    let report = app.refresh().expect("the fresh row factory panics");
     assert!(
-        matches!(&failure, MountError::FactoryPanicked(_)),
-        "unexpected failure: {failure:?}"
+        matches!(report.errors(), [MountError::FactoryPanicked(_)]),
+        "the rejected frame reports exactly one factory panic: {:?}",
+        report.errors()
     );
     assert_eq!(app.texts(), before);
     assert_eq!(rows_of(&app), vec![alpha]);
 
     armed.set(false);
-    app.refresh().expect("the next frame mounts the row");
+    let report = app.refresh().expect("the next frame mounts the row");
+    assert!(
+        report.is_ok(),
+        "the healed panic refresh is clean: {:?}",
+        report.errors()
+    );
     assert_eq!(app.texts(), vec!["note 1:alpha", "note 2:beta"]);
 }
 
@@ -610,10 +654,11 @@ fn a_key_selector_panic_keeps_the_old_mapping() {
     let before = app.texts();
 
     let boom = insert(&store, note(2, "boom"));
-    let failure = app.refresh().expect_err("the key selector panics");
+    let report = app.refresh().expect("the key selector panics");
     assert!(
-        matches!(&failure, MountError::Panic(_)),
-        "unexpected failure: {failure:?}"
+        matches!(report.errors(), [MountError::Panic(_)]),
+        "the rejected frame reports exactly one panic: {:?}",
+        report.errors()
     );
     assert_eq!(
         app.texts(),
@@ -625,7 +670,12 @@ fn a_key_selector_panic_keeps_the_old_mapping() {
     store
         .update(boom, |row| row.text = String::from("fixed"))
         .expect("heal the row");
-    app.refresh().expect("the healed row mounts");
+    let report = app.refresh().expect("the healed row mounts");
+    assert!(
+        report.is_ok(),
+        "the healed key refresh is clean: {:?}",
+        report.errors()
+    );
     assert_eq!(app.texts(), vec!["note 1:safe", "note 2:fixed"]);
 }
 
@@ -670,8 +720,14 @@ fn a_static_rowset_is_a_snapshot_of_the_store_order() {
     assert_eq!(rows_of(&app), vec![one, two]);
 
     store.reorder(&[two, one]).expect("reorder the store");
-    app.refresh()
+    let report = app
+        .refresh()
         .expect("a static set keeps refreshing its rows");
+    assert!(
+        report.is_ok(),
+        "the static set refresh is clean: {:?}",
+        report.errors()
+    );
     assert_eq!(
         app.texts(),
         vec!["note 1:one", "note 2:two", "count:2"],
@@ -702,7 +758,12 @@ fn a_stale_static_rowset_mounts_and_drops_deleted_rows() {
     assert_eq!(rows_of(&app), vec![one, three]);
 
     store.remove(three).expect("delete a mounted row");
-    app.refresh().expect("the live rows keep refreshing");
+    let report = app.refresh().expect("the live rows keep refreshing");
+    assert!(
+        report.is_ok(),
+        "the stale snapshot refresh is clean: {:?}",
+        report.errors()
+    );
     assert_eq!(app.texts(), vec!["note 1:one", "count:2"]);
     assert_eq!(rows_of(&app), vec![one]);
 }
@@ -741,24 +802,36 @@ fn a_windowed_static_rowset_crosses_a_deleted_row_without_failing() {
     );
 
     store.remove(ids[5]).expect("delete a mounted row");
-    app.refresh().expect("the stale snapshot keeps refreshing");
+    let report = app.refresh().expect("the stale snapshot keeps refreshing");
+    assert!(
+        report.is_ok(),
+        "the deleted-row refresh is clean: {:?}",
+        report.errors()
+    );
     assert_eq!(app.for_items().len(), 31);
     assert!(
         !rows_of(&app).contains(&ids[5]),
         "the deleted row is unmounted instead of staying a ghost"
     );
 
+    let report = app
+        .set_row_window(window, band_key, 40, 10)
+        .expect("scroll past the deleted row");
     assert!(
-        app.set_row_window(window, band_key, 40, 10)
-            .expect("scroll past the deleted row")
-            .changed()
+        report.is_ok(),
+        "scrolling past the deleted row reports no tree failure: {:?}",
+        report.errors()
     );
+    assert!(report.changed());
+    let report = app
+        .set_row_window(window, band_key, 0, 10)
+        .expect("a range crossing the deleted row still applies");
     assert!(
-        app.set_row_window(window, band_key, 0, 10)
-            .expect("a range crossing the deleted row still applies")
-            .changed(),
-        "the requested window differs"
+        report.is_ok(),
+        "crossing the deleted row reports no tree failure: {:?}",
+        report.errors()
     );
+    assert!(report.changed(), "the requested window differs");
     assert_eq!(
         app.presentation_of(window).expect("snapshot").row_bands()[0].first_row(),
         0,
@@ -822,6 +895,11 @@ fn a_failed_repair_reconciles_the_window_span_not_the_mounted_count() {
             &[(head, RowWindow::new(3, 5)), (tail, RowWindow::new(3, 5))],
         )
         .expect("both empty batches apply");
+    assert!(
+        moved.is_ok(),
+        "the empty batches report no tree failure: {:?}",
+        moved.errors()
+    );
     assert!(moved.changed());
 
     // 首个行带的提交窗口 (0,7) 不需要 ids[7]，失败的是修复回旧窗口；
@@ -853,8 +931,14 @@ fn a_failed_repair_reconciles_the_window_span_not_the_mounted_count() {
     // 仍存活的 ids[6]。
     first_fails.borrow_mut().clear();
     second_fails.borrow_mut().clear();
-    app.refresh()
+    let report = app
+        .refresh()
         .expect("the reconciled windows keep refreshing");
+    assert!(
+        report.is_ok(),
+        "the reconciled window refresh is clean: {:?}",
+        report.errors()
+    );
     let texts = app.texts();
     assert!(
         texts.iter().any(|text| text == "row 6"),
@@ -1193,7 +1277,12 @@ fn row_view_field_updates_the_mounted_binding_without_a_remount() {
     store
         .update(alpha, |note| note.text = String::from("changed"))
         .expect("update the bound field");
-    app.refresh().expect("the field write reaches the binding");
+    let report = app.refresh().expect("the field write reaches the binding");
+    assert!(
+        report.is_ok(),
+        "the field-write refresh is clean: {:?}",
+        report.errors()
+    );
 
     assert!(
         app.texts().iter().any(|text| text == "changed"),
@@ -1213,7 +1302,12 @@ fn row_view_field_updates_the_mounted_binding_without_a_remount() {
     store
         .update(beta, |note| note.text = String::from("direct"))
         .expect("update the second field");
-    app.refresh().expect("the second write reaches the binding");
+    let report = app.refresh().expect("the second write reaches the binding");
+    assert!(
+        report.is_ok(),
+        "the second field-write refresh is clean: {:?}",
+        report.errors()
+    );
     assert!(app.texts().iter().any(|text| text == "direct"));
     assert_eq!(mounts.get(), 2, "the second row does not remount");
 }
@@ -1247,7 +1341,12 @@ fn a_deleted_rows_field_keeps_its_identity_across_reinsertion() {
     );
 
     store.remove(old_row).expect("delete the row");
-    app.refresh().expect("the deletion reaches the tree");
+    let report = app.refresh().expect("the deletion reaches the tree");
+    assert!(
+        report.is_ok(),
+        "the deletion refresh is clean: {:?}",
+        report.errors()
+    );
     assert_eq!(rows_of(&app), vec![other]);
     app.click_label("probe").expect("probe the deleted row");
     assert!(
@@ -1262,7 +1361,12 @@ fn a_deleted_rows_field_keeps_its_identity_across_reinsertion() {
     );
 
     let new_row = insert(&store, note(1, "omega"));
-    app.refresh().expect("the reinsertion reaches the tree");
+    let report = app.refresh().expect("the reinsertion reaches the tree");
+    assert!(
+        report.is_ok(),
+        "the reinsertion refresh is clean: {:?}",
+        report.errors()
+    );
     assert_ne!(new_row, old_row, "the same key gets a new RowId");
     assert_eq!(rows_of(&app), vec![other, new_row]);
     assert!(

@@ -679,7 +679,11 @@ impl crate::runtime::State {
                 operation: "Transaction::finish",
                 phase: self.phase,
             };
-            self.write_error = Some(error);
+            // 结构 staging 的拒绝由 StructureWriteRejected 单独报告；否则
+            // 即使调用方忽略返回值，turn 边界也要看到这个写入错误。
+            if !self.note_rejected_write("Transaction::finish") {
+                self.write_error = Some(error);
+            }
             return Err(error);
         }
 

@@ -21,6 +21,34 @@ pub fn fail(message: impl Into<String>) -> PerfError {
     Box::new(io::Error::other(message.into()))
 }
 
+/// 执行一次公开刷新，并要求报告里没有任何失败树。
+///
+/// `Runtime::refresh` 的 `Err` 只表示刷新前置条件不成立；失败树保存在
+/// 报告里。性能门禁必须在这里失败，否则一次带 flush 错误的测量仍会
+/// 产生“成功”的计时与计数。
+pub fn refresh_clean(app: &mut Runtime) -> PerfResult<RefreshReport> {
+    let report = app.refresh().map_err(|error| fail(error.to_string()))?;
+    if !report.is_ok() {
+        return Err(fail(format!(
+            "refresh reported failed trees: {:?}",
+            report.errors()
+        )));
+    }
+    Ok(report)
+}
+
+/// 结算一次结构 turn，并要求返回报告里没有任何 typed 错误。
+pub fn turn_clean(result: Result<TurnReport, WindowError>) -> PerfResult<TurnReport> {
+    let report = result.map_err(|error| fail(error.to_string()))?;
+    if !report.is_ok() {
+        return Err(fail(format!(
+            "structure turn reported errors: {:?}",
+            report.errors()
+        )));
+    }
+    Ok(report)
+}
+
 /// 一次测量里的计数器；键名与基线文件、文档一致。
 pub type Counters = BTreeMap<String, u64>;
 
@@ -159,7 +187,7 @@ impl WindowHarness {
     /// 打开窗口并完成首次发布与（可选）首帧场景构建。
     pub fn new(mut app: Runtime, window: WindowCtx, scene_enabled: bool) -> PerfResult<Self> {
         let viewport = Viewport::new(900.0, 700.0, 1.0).map_err(|error| fail(error.to_string()))?;
-        let _ = app.refresh().map_err(|error| fail(error.to_string()))?;
+        refresh_clean(&mut app)?;
         let update = app
             .presentation_update_of(window)
             .map_err(|error| fail(error.to_string()))?;
@@ -203,10 +231,7 @@ impl WindowHarness {
     /// 用于在样本之间撤销计时 turn 的状态（例如退格清空输入），使每次
     /// 测量从同一条件开始；恢复本身不计入时间与计数。
     pub fn resync(&mut self) -> PerfResult<()> {
-        let _ = self
-            .app
-            .refresh()
-            .map_err(|error| fail(error.to_string()))?;
+        refresh_clean(&mut self.app)?;
         let update = self
             .app
             .presentation_update_of(self.window)
@@ -355,7 +380,7 @@ impl MultiWindowHarness {
     /// 打开全部窗口并完成首次发布与（可选）首帧场景构建。
     pub fn new(mut app: Runtime, windows: Vec<WindowCtx>, scene_enabled: bool) -> PerfResult<Self> {
         let viewport = Viewport::new(900.0, 700.0, 1.0).map_err(|error| fail(error.to_string()))?;
-        let _ = app.refresh().map_err(|error| fail(error.to_string()))?;
+        refresh_clean(&mut app)?;
         let mut states = Vec::with_capacity(windows.len());
         for window in windows {
             let update = app

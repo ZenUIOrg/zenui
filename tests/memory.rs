@@ -267,8 +267,14 @@ fn storage_stays_bounded_across_window_and_row_churn() {
     let cycle = |app: &mut Runtime| {
         for first in [0usize, 900, 0] {
             let band = band(app, window);
-            app.set_row_window(window, band, first, 32)
+            let report = app
+                .set_row_window(window, band, first, 32)
                 .expect("move the row window");
+            assert!(
+                report.is_ok(),
+                "a clean window move reports no tree failure: {:?}",
+                report.errors()
+            );
             app.click_label("mutate").expect("remove and add a row");
         }
         app.click_label("filter").expect("hide completed");

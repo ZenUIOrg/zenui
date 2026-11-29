@@ -511,7 +511,12 @@ fn factory_and_memo_phases_are_rejected() {
         view! { <PhaseProbe window={window} errors={errors} /> }
     })
     .expect("open the phase probe");
-    app.refresh().expect("compute the memo");
+    let report = app.refresh().expect("compute the memo");
+    assert!(
+        report.is_ok(),
+        "the memo refresh reports no tree failure: {:?}",
+        report.errors()
+    );
 
     let errors = errors.borrow();
     assert_eq!(errors.len(), 1, "the factory attempt is rejected");

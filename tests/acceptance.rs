@@ -116,7 +116,7 @@ fn a_failing_component_keeps_committed_siblings_and_releases_setup_state() {
         .expect("the branch failure is contained in the turn report");
     assert_eq!(
         report.errors(),
-        [TurnError::ActionFailed(MountError::Component("bomb"))]
+        [TurnError::FactoryFailed(MountError::Component("bomb"))]
     );
     assert_eq!(
         app.live_signals(),
@@ -181,7 +181,7 @@ fn illegal_context_writes_fail_before_state_changes_and_recover() {
         .expect("the rejected memo write is contained in the turn report");
     assert!(matches!(
         report.errors(),
-        [TurnError::ActionFailed(MountError::Context {
+        [TurnError::Reactive(ReactiveError::Context {
             operation: "Signal::set",
             ..
         })]
@@ -199,7 +199,7 @@ fn illegal_context_writes_fail_before_state_changes_and_recover() {
         .expect("the rejected model write is contained in the turn report");
     assert!(matches!(
         report.errors(),
-        [TurnError::ActionFailed(MountError::Write(
+        [TurnError::Reactive(ReactiveError::Write(
             WriteError::Context {
                 operation: "Transaction::finish",
                 ..
@@ -255,7 +255,7 @@ fn duplicate_for_keys_fail_before_publication() {
         .expect("duplicate keys are contained in the turn report");
     assert_eq!(
         report.errors(),
-        [TurnError::ActionFailed(MountError::DuplicateKey)]
+        [TurnError::Reactive(ReactiveError::DuplicateKey)]
     );
     assert_eq!(app.texts(), before, "the committed interface is untouched");
     assert!(app.for_items().is_empty(), "no duplicate row was mounted");
@@ -414,7 +414,7 @@ fn signal_with_rejects_writes_without_changing_state() {
         .expect("a write inside with is contained in the turn report");
     assert!(matches!(
         report.errors(),
-        [TurnError::ActionFailed(MountError::Context {
+        [TurnError::Reactive(ReactiveError::Context {
             operation: "Signal::set",
             ..
         })]
@@ -688,7 +688,7 @@ fn stale_field_and_write_errors_are_reported() {
         .expect("a stale write is contained in the turn report");
     assert!(matches!(
         report.errors(),
-        [TurnError::ActionFailed(MountError::Write(
+        [TurnError::Reactive(ReactiveError::Write(
             WriteError::Missing(_)
         ))]
     ));

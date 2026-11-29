@@ -118,13 +118,26 @@ fn a_panicking_memo_keeps_its_last_value_until_a_dependency_changes() {
     .expect("mount");
     assert!(app.texts().iter().any(|text| text == "value=1"));
 
-    app.click_text("Break")
+    let turn = app
+        .click_text("Break")
         .expect("the poisoned memo is not fatal");
+    assert!(
+        turn.errors()
+            .iter()
+            .any(|error| matches!(error, TurnError::FieldFault(ReadFault::ComputedPanicked))),
+        "the turn reports the poisoned binding as a typed fault: {:?}",
+        turn.errors()
+    );
     assert!(
         app.texts().iter().any(|text| text == "value=1"),
         "the last committed value stays visible"
     );
     let report = app.refresh().expect("refresh reports the poison fault");
+    assert!(
+        report.is_ok(),
+        "a typed binding fault is not a failed tree: {:?}",
+        report.errors()
+    );
     assert!(
         report.faults().contains(&ReadFault::ComputedPanicked),
         "a poisoned memo with a last value is still a typed binding fault: {:?}",
@@ -318,6 +331,11 @@ fn a_memo_cycle_becomes_a_graph_cycle_binding_fault() {
     app.mount(|| view! { <Cycle /> }).expect("mount");
     let report = app.refresh().expect("the cycle is a binding fault");
     assert!(
+        report.is_ok(),
+        "a typed binding fault is not a failed tree: {:?}",
+        report.errors()
+    );
+    assert!(
         report.faults().contains(&ReadFault::GraphCycle),
         "the cycle is reported as GraphCycle, not a panic: {:?}",
         report.faults()
@@ -355,6 +373,11 @@ fn a_virgin_memo_panic_becomes_a_binding_fault_instead_of_a_mount_panic() {
     app.click_text("Toggle")
         .expect("the memo fault stays inside the binding");
     let report = app.refresh().expect("refresh reports the fault");
+    assert!(
+        report.is_ok(),
+        "a typed binding fault is not a failed tree: {:?}",
+        report.errors()
+    );
     assert!(
         report.faults().contains(&ReadFault::ComputedPanicked),
         "the poisoned virgin memo is a typed binding fault: {:?}",

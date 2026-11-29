@@ -43,8 +43,8 @@ pub use presentation::{
 };
 pub use runtime::{
     EventSource, EventTarget, FocusInfo, Intent, IntentPayload, MemoryReport, Modifiers,
-    NON_WINDOWED_FOR_WARN_ROWS, RefreshReport, RowWindow, Runtime, RuntimeDiagnostic,
-    StorageReport, TurnBudget, TurnError, TurnOutcome, TurnReport,
+    NON_WINDOWED_FOR_WARN_ROWS, ReactiveError, RefreshReport, RowWindow, Runtime,
+    RuntimeDiagnostic, StorageReport, TurnBudget, TurnError, TurnOutcome, TurnReport,
 };
 pub use session::{SessionCtx, SessionError, SessionPolicy};
 pub use signal::{Memo, MemoCompute, Once, ReactiveValue, Signal, memo, on_cleanup, once, signal};
@@ -90,9 +90,9 @@ pub mod prelude {
         MenuCommandState, MenuItem, MenuShortcut, MenuSpec, MenuStateError, Modifiers, MountError,
         MountPlan, MountResult, MouseButton, NodeId, NodeOperation, NodeStatus, Once, Opacity,
         PanicInfo, Point, PresentationDelta, PresentationKey, PresentationSnapshot,
-        PresentationUpdate, Property, ReactiveValue, Read, ReadFault, ReadValue, RefreshReport,
-        Row, RowId, RowKey, RowSet, RowStore, RowStoreField, RowView, RowWindow, Runtime,
-        SessionCtx, SessionError, SessionPolicy, ShortcutError, ShortcutKey, Signal,
+        PresentationUpdate, Property, ReactiveError, ReactiveValue, Read, ReadFault, ReadValue,
+        RefreshReport, Row, RowId, RowKey, RowSet, RowStore, RowStoreField, RowView, RowWindow,
+        Runtime, SessionCtx, SessionError, SessionPolicy, ShortcutError, ShortcutKey, Signal,
         SnapshotAction, SnapshotActions, SnapshotAttr, SnapshotElement, SnapshotNode,
         SnapshotRowBand, SnapshotSemantics, SnapshotText, SnapshotValue, StorageReport, Store,
         StyleDeclaration, StyleOrigin, StyleValue, Submenu, SubmitEvent, Task, TaskError,

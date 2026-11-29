@@ -25,7 +25,12 @@ fn an_empty_click_does_not_bump_the_tree_revision() {
         move || view! { <Panel clicks={clicks} /> }
     })
     .expect("mount");
-    let _ = app.refresh().expect("drain the mount report");
+    let report = app.refresh().expect("drain the mount report");
+    assert!(
+        report.is_ok(),
+        "the mount drain reports no tree failure: {:?}",
+        report.errors()
+    );
     let revision = app.presentation_revision();
     let builds = app.presentation_builds();
     let before = app.presentation().expect("snapshot");
@@ -38,6 +43,11 @@ fn an_empty_click_does_not_bump_the_tree_revision() {
         "an empty click does not advance the tree revision"
     );
     let report = app.refresh().expect("report the empty turn");
+    assert!(
+        report.is_ok(),
+        "the empty turn reports no tree failure: {:?}",
+        report.errors()
+    );
     assert!(!report.changed, "no tree changed");
     assert!(report.changed_windows().is_empty());
     assert_eq!(
@@ -69,7 +79,12 @@ fn an_equal_signal_write_does_not_bump_the_tree_revision() {
 
     let mut app = Runtime::new();
     app.mount(|| view! { <EqualWrite /> }).expect("mount");
-    let _ = app.refresh().expect("drain the mount report");
+    let report = app.refresh().expect("drain the mount report");
+    assert!(
+        report.is_ok(),
+        "the mount drain reports no tree failure: {:?}",
+        report.errors()
+    );
     let revision = app.presentation_revision();
     assert!(app.texts().iter().any(|text| text == "v=1"));
 
@@ -79,7 +94,13 @@ fn an_equal_signal_write_does_not_bump_the_tree_revision() {
         revision,
         "an equal write does not advance the tree revision"
     );
-    assert!(!app.refresh().expect("report the equal turn").changed);
+    let report = app.refresh().expect("report the equal turn");
+    assert!(
+        report.is_ok(),
+        "the equal turn reports no tree failure: {:?}",
+        report.errors()
+    );
+    assert!(!report.changed);
 
     app.click_text("Change").expect("visible write");
     assert_ne!(
@@ -89,6 +110,11 @@ fn an_equal_signal_write_does_not_bump_the_tree_revision() {
     );
     assert!(app.texts().iter().any(|text| text == "v=2"));
     let report = app.refresh().expect("report the visible turn");
+    assert!(
+        report.is_ok(),
+        "the visible turn reports no tree failure: {:?}",
+        report.errors()
+    );
     assert!(report.changed);
     assert!(report.root_changed);
 }
@@ -122,7 +148,12 @@ fn a_visible_change_bumps_only_the_owning_window_tree() {
     .expect("declare windows");
     let a = app.show("a").expect("show a");
     let b = app.show("b").expect("show b");
-    let _ = app.refresh().expect("drain the open report");
+    let report = app.refresh().expect("drain the open report");
+    assert!(
+        report.is_ok(),
+        "the open drain reports no tree failure: {:?}",
+        report.errors()
+    );
     let revision_a = app.presentation_revision_of(a).expect("a revision");
     let revision_b = app.presentation_revision_of(b).expect("b revision");
     let active = app.presentation_revision();
@@ -151,6 +182,11 @@ fn a_visible_change_bumps_only_the_owning_window_tree() {
         "the active window revision is not polluted by another tree"
     );
     let report = app.refresh().expect("report the a change");
+    assert!(
+        report.is_ok(),
+        "the a-change report has no tree failure: {:?}",
+        report.errors()
+    );
     assert!(report.changed);
     assert_eq!(report.changed_windows(), ["a"]);
     let revision_a_after = app.presentation_revision_of(a).expect("a revision");
@@ -173,6 +209,11 @@ fn a_visible_change_bumps_only_the_owning_window_tree() {
         "b's change leaves a's revision untouched"
     );
     let report = app.refresh().expect("report the b change");
+    assert!(
+        report.is_ok(),
+        "the b-change report has no tree failure: {:?}",
+        report.errors()
+    );
     assert_eq!(report.changed_windows(), ["b"]);
 }
 
@@ -191,7 +232,12 @@ fn appearance_bumps_every_window_tree() {
     .expect("declare windows");
     let a = app.show("a").expect("show a");
     let b = app.show("b").expect("show b");
-    let _ = app.refresh().expect("drain the open report");
+    let report = app.refresh().expect("drain the open report");
+    assert!(
+        report.is_ok(),
+        "the open drain reports no tree failure: {:?}",
+        report.errors()
+    );
     let revision_a = app.presentation_revision_of(a).expect("a revision");
     let revision_b = app.presentation_revision_of(b).expect("b revision");
 
@@ -206,5 +252,10 @@ fn appearance_bumps_every_window_tree() {
         revision_b
     );
     let report = app.refresh().expect("report the appearance change");
+    assert!(
+        report.is_ok(),
+        "the appearance report has no tree failure: {:?}",
+        report.errors()
+    );
     assert_eq!(report.changed_windows(), ["a", "b"]);
 }

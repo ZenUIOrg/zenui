@@ -1,0 +1,391 @@
+//! turn 报告的错误契约：typed FieldFault、结构写入拒绝与多树 flush 的完整错误。
+//!
+//! 这些场景在 turn 边界可观察，不依赖公开 `refresh` 的累积报告。
+
+#![allow(unused_braces)]
+
+use std::cell::RefCell;
+use std::rc::Rc;
+
+use zenui::prelude::*;
+
+#[component]
+fn StagingWriteHost() -> MountResult<MountPlan> {
+    let store = Store::new();
+    let rows = memo(move || store.rows(Filter::All));
+    let armed = signal(false);
+    view! {
+        <view>
+            <button aria:label="seed" on:click={move || -> Result<(), WriteError> {
+                Transaction::new()
+                    .write(store.insert("a"))
+                    .write(store.insert("b"))
+                    .finish()
+            }}>"seed"</button>
+            <button aria:label="arm" on:click={move || armed.set(true)}>"arm"</button>
+            <button aria:label="disarm" on:click={move || armed.set(false)}>"disarm"</button>
+            <button aria:label="grow" on:click={move || -> Result<(), WriteError> {
+                Transaction::new().write(store.insert("c")).finish()
+            }}>"grow"</button>
+            <For each={rows} store={store} key={|row: &TodoRow| row.id}>
+                {move |row: RowView<TodoRow>| -> MountResult<MountPlan> {
+                    if armed.get() {
+                        // 结构 staging 的 factory 只能读；写入被写入门拒绝，且
+                        // 被忽略的返回值不能在 turn 收尾时悄悄补报。
+                        let first = store.keys(Filter::All)[0];
+                        let _ = Transaction::new().write(store.remove(first)).finish();
+                    }
+                    view! { <text>{once(row.key().raw().to_string())}</text> }
+                }}
+            </For>
+        </view>
+    }
+}
+
+#[test]
+fn a_for_factory_write_is_rejected_as_a_structure_write_and_keeps_the_tree() {
+    let mut app = Runtime::new();
+    app.mount(|| view! { <StagingWriteHost /> }).expect("mount");
+    app.click_label("seed").expect("seed");
+    app.click_label("arm").expect("arm the staging write");
+
+    let report = app
+        .click_label("grow")
+        .expect("the structure write is contained in the turn report");
+    assert_eq!(
+        report.errors(),
+        [TurnError::StructureWriteRejected],
+        "the factory write is the turn's typed failure"
+    );
+    assert_eq!(
+        app.texts(),
+        ["seed", "arm", "disarm", "grow", "1", "2"],
+        "the rejected structure write neither deletes a row nor mounts the fresh row"
+    );
+
+    // 故障持续存在时，同一拒绝仍是可重试的 typed 失败；不会把错误挪到
+    // 下一次普通刷新才补报。
+    let report = app.click_label("grow").expect("retry is contained");
+    assert_eq!(report.errors(), [TurnError::StructureWriteRejected]);
+
+    // 事件处理器插入的行属于已提交模型；被拒绝的是结构提交，不是处理器
+    // 写入。关闭 staging 写入后，普通刷新把模型里待挂载的行挂上，而 factory
+    // 试图删除的第一行仍在模型与挂载树中。
+    app.click_label("disarm").expect("disarm");
+    let report = app.refresh().expect("the pending rows mount");
+    assert!(
+        report.is_ok(),
+        "the pending rows mount with no tree failure: {:?}",
+        report.errors()
+    );
+    assert_eq!(
+        app.texts(),
+        ["seed", "arm", "disarm", "grow", "1", "2", "3", "4"],
+        "both retained rows survive and the pending rows mount once the write is gone"
+    );
+}
+
+#[component]
+fn ShowWriteHost() -> MountResult<MountPlan> {
+    let store = Store::new();
+    let open = signal(false);
+    let branch: ChildrenFactory = ChildrenFactory::from(move || {
+        // Show 分支 factory 与行 factory 同属结构 staging：写入被拒绝，
+        // 拟议分支不提交。
+        let _ = Transaction::new().write(store.insert("ghost")).finish();
+        view! { <text>"branch"</text> }
+    });
+    view! {
+        <view>
+            <button aria:label="open" on:click={move || open.set(true)}>"open"</button>
+            <ShowSlot when={memo(move || open.get())} branch={branch} />
+        </view>
+    }
+}
+
+#[component]
+fn ShowSlot(when: Memo<bool>, branch: ChildrenFactory) -> MountResult<MountPlan> {
+    Ok(MountPlan::new(vec![zenui::view::show(when, branch, None)]))
+}
+
+#[test]
+fn a_show_factory_write_is_rejected_as_a_structure_write() {
+    let mut app = Runtime::new();
+    app.mount(|| view! { <ShowWriteHost /> }).expect("mount");
+    let report = app.click_label("open").expect("the write is contained");
+    assert_eq!(report.errors(), [TurnError::StructureWriteRejected]);
+    assert_eq!(
+        app.texts(),
+        ["open"],
+        "the proposed branch is not published from a staging write"
+    );
+}
+
+#[component]
+fn FailingA() -> MountResult<MountPlan> {
+    Err(MountError::Component("a boom"))
+}
+
+#[component]
+fn FailingB() -> MountResult<MountPlan> {
+    Err(MountError::Component("b boom"))
+}
+
+#[component]
+fn WindowA(broken: Signal<bool>) -> MountResult<MountPlan> {
+    view! {
+        <view>
+            <button aria:label="break" on:click={move || broken.set(true)}>"break"</button>
+            <Show when={broken}><FailingA /></Show>
+        </view>
+    }
+}
+
+#[component]
+fn WindowB(broken: Signal<bool>) -> MountResult<MountPlan> {
+    view! {
+        <view>
+            <Show when={broken}><FailingB /></Show>
+        </view>
+    }
+}
+
+#[test]
+fn every_failing_tree_in_one_flush_is_reported() {
+    let mut app = Runtime::new();
+    let broken = app.setup(|| signal(false)).expect("application setup");
+    app.declare_windows(move |catalog| {
+        catalog.window(WindowSpec::new("a").primary(), move |_| {
+            view! { <WindowA broken={broken} /> }
+        })?;
+        catalog.window(WindowSpec::new("b"), move |_| {
+            view! { <WindowB broken={broken} /> }
+        })?;
+        Ok(())
+    })
+    .expect("declare the windows");
+    let a = app.show("a").expect("show a");
+    let _b = app.show("b").expect("show b");
+
+    let node = app
+        .presentation_of(a)
+        .expect("snapshot")
+        .find_label("break")
+        .expect("break button")
+        .id();
+    let report = app
+        .click_node(node)
+        .expect("both branch failures are contained");
+
+    assert!(
+        report
+            .errors()
+            .contains(&TurnError::FactoryFailed(MountError::Component("a boom"))),
+        "the first tree's failure is reported: {:?}",
+        report.errors()
+    );
+    assert!(
+        report
+            .errors()
+            .contains(&TurnError::FactoryFailed(MountError::Component("b boom"))),
+        "the later tree's failure is not dropped: {:?}",
+        report.errors()
+    );
+}
+
+#[component]
+fn FieldBinding(store: Store, id: TodoId) -> MountResult<MountPlan> {
+    view! {
+        <view aria:label="bound"><text>{store.title(id)}</text></view>
+    }
+}
+
+#[component]
+fn KeydownDeleteHost() -> MountResult<MountPlan> {
+    let store = Store::new();
+    let target: Signal<Option<TodoId>> = signal(None);
+    let ready = signal(false);
+    view! {
+        <view>
+            <button aria:label="seed" on:click={move || -> Result<(), WriteError> {
+                Transaction::new().write(store.insert("row")).finish()?;
+                let id = store
+                    .keys(Filter::All)
+                    .into_iter()
+                    .next()
+                    .expect("the inserted row");
+                target.set(Some(id));
+                Ok(())
+            }}>"seed"</button>
+            <button aria:label="bind" on:click={move || ready.set(true)}>"bind"</button>
+            <button aria:label="delete" on:click={move || -> Result<(), WriteError> {
+                let id = target.get().expect("seeded");
+                Transaction::new().write(store.remove(id)).finish()
+            }}>"delete"</button>
+            <Show when={ready}>
+                <FieldBinding store={store} id={target.get().expect("seeded")} />
+            </Show>
+        </view>
+    }
+}
+
+#[test]
+fn a_keydown_read_of_a_deleted_rows_field_reports_field_fault() {
+    let mut app = Runtime::new();
+    app.mount(|| view! { <KeydownDeleteHost /> })
+        .expect("mount");
+    app.click_label("seed").expect("seed");
+    app.click_label("bind").expect("bind the live row");
+    assert!(app.texts().iter().any(|text| text == "row"));
+
+    app.focus("delete").expect("focus the delete button");
+    let node = app
+        .presentation()
+        .expect("snapshot")
+        .find_label("delete")
+        .expect("delete button")
+        .id();
+    let report = app
+        .dispatch_intent(Intent::keydown(node, Key::Enter, Modifiers::default()))
+        .expect("the keydown turn is contained");
+
+    assert!(
+        report
+            .errors()
+            .iter()
+            .any(|error| matches!(error, TurnError::FieldFault(ReadFault::FieldMissing(_)))),
+        "the keydown turn reports the field fault: {:?}",
+        report.errors()
+    );
+    assert!(
+        app.texts().iter().any(|text| text == "row"),
+        "the previous committed text stays visible in the same turn"
+    );
+}
+
+#[component]
+fn CycleTurnHost() -> MountResult<MountPlan> {
+    let armed = signal(false);
+    let a_slot: Rc<RefCell<Option<Memo<String>>>> = Rc::new(RefCell::new(None));
+    let b_slot: Rc<RefCell<Option<Memo<String>>>> = Rc::new(RefCell::new(None));
+    let a = {
+        let b_slot = b_slot.clone();
+        memo(move || {
+            if armed.get() {
+                b_slot.borrow().expect("b").get()
+            } else {
+                String::from("a")
+            }
+        })
+    };
+    let b = {
+        let a_slot = a_slot.clone();
+        memo(move || {
+            if armed.get() {
+                a_slot.borrow().expect("a").get()
+            } else {
+                String::from("b")
+            }
+        })
+    };
+    *a_slot.borrow_mut() = Some(a);
+    *b_slot.borrow_mut() = Some(b);
+    view! {
+        <view>
+            <text aria:label="bound">{a}</text>
+            <button aria:label="arm" on:click={move || armed.set(true)}>"arm"</button>
+        </view>
+    }
+}
+
+#[test]
+fn a_click_that_creates_a_memo_cycle_reports_field_fault() {
+    let mut app = Runtime::new();
+    app.mount(|| view! { <CycleTurnHost /> }).expect("mount");
+    assert_eq!(app.texts(), ["a", "arm"]);
+
+    let report = app.click_label("arm").expect("the cycle is contained");
+    assert!(
+        report
+            .errors()
+            .iter()
+            .any(|error| matches!(error, TurnError::FieldFault(ReadFault::GraphCycle))),
+        "the turn reports the memo cycle as a binding fault: {:?}",
+        report.errors()
+    );
+    assert_eq!(
+        app.texts(),
+        ["a", "arm"],
+        "the cycle keeps the last committed text"
+    );
+}
+
+type Shared = Rc<RefCell<Option<Signal<String>>>>;
+
+#[component]
+fn DisposedOwner(shared: Shared) -> MountResult<MountPlan> {
+    let value = signal(String::from("owned"));
+    *shared.borrow_mut() = Some(value);
+    view! { <text aria:label="owner">{value}</text> }
+}
+
+#[component]
+fn DisposedBorrower(shared: Shared) -> MountResult<MountPlan> {
+    let value = shared.borrow().expect("the owner mounted first");
+    let bump = signal(0);
+    view! {
+        <view>
+            <text aria:label="borrower">{value}</text>
+            <button aria:label="bump" on:click={move || bump.set(bump.get() + 1)}>"bump"</button>
+        </view>
+    }
+}
+
+#[test]
+fn a_click_after_owner_teardown_reports_field_fault_disposed() {
+    let shared: Shared = Rc::new(RefCell::new(None));
+    let mut app = Runtime::new();
+    app.declare_windows({
+        let owner = shared.clone();
+        let borrower = shared.clone();
+        move |catalog| {
+            catalog.window(WindowSpec::new("owner").primary(), {
+                let owner = owner.clone();
+                move |_| {
+                    let owner = owner.clone();
+                    view! { <DisposedOwner shared={owner} /> }
+                }
+            })?;
+            catalog.window(WindowSpec::new("borrower"), {
+                let borrower = borrower.clone();
+                move |_| {
+                    let borrower = borrower.clone();
+                    view! { <DisposedBorrower shared={borrower} /> }
+                }
+            })?;
+            Ok(())
+        }
+    })
+    .expect("declare the windows");
+    let owner = app.show("owner").expect("show owner");
+    let borrower = app.show("borrower").expect("show borrower");
+    app.close_window(owner).expect("close the owner");
+
+    let node = app
+        .presentation_of(borrower)
+        .expect("borrower snapshot")
+        .find_label("bump")
+        .expect("bump button")
+        .id();
+    let report = app
+        .click_node(node)
+        .expect("the disposed read stays contained");
+    assert!(
+        report
+            .errors()
+            .iter()
+            .any(|error| matches!(error, TurnError::FieldFault(ReadFault::Disposed))),
+        "the turn reports the disposed binding: {:?}",
+        report.errors()
+    );
+}

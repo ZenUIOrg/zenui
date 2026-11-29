@@ -1,8 +1,9 @@
 #![allow(unused_braces)]
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
+use zenui::model::{FieldDef, FieldId, FilterId, FilterSpec, SchemaBuilder};
 use zenui::prelude::*;
 
 fn report(result: Result<(), TaskError>, error: Signal<String>) {
@@ -634,6 +635,56 @@ fn one_delivery_batch_flushes_once_after_all_continuations() {
         "the label binding settles once after both writes"
     );
     assert_eq!(app.texts(), vec!["v=2"]);
+}
+
+#[component]
+fn TaskFailingA() -> MountResult<MountPlan> {
+    Err(MountError::Component("a boom"))
+}
+
+#[component]
+fn TaskFailingB() -> MountResult<MountPlan> {
+    Err(MountError::Component("b boom"))
+}
+
+#[test]
+fn a_delivery_batch_reports_every_failing_tree() {
+    let mut app = Runtime::new();
+    let broken = app.setup(|| signal(false)).expect("application setup");
+    app.declare_windows(move |catalog| {
+        catalog.window(WindowSpec::new("a").primary(), move |_| {
+            view! { <view><Show when={broken}><TaskFailingA /></Show></view> }
+        })?;
+        catalog.window(WindowSpec::new("b"), move |_| {
+            view! { <view><Show when={broken}><TaskFailingB /></Show></view> }
+        })?;
+        Ok(())
+    })
+    .expect("declare the windows");
+    let _a = app.show("a").expect("show a");
+    let _b = app.show("b").expect("show b");
+
+    let task = app
+        .spawn_task(app.task_scope(), |_| ())
+        .expect("spawn a task");
+    app.task_done(task, move |_| {
+        // 两棵窗口树在同一次批次末 flush 里挂载失败分支。
+        broken.set(true);
+        Ok(())
+    })
+    .expect("task continuation");
+    app.wait_for_tasks();
+
+    let report = app.drive_tasks().expect("the delivery batch is contained");
+    assert_eq!(report.delivered, 1);
+    assert_eq!(
+        report.errors(),
+        [
+            MountError::Component("a boom"),
+            MountError::Component("b boom"),
+        ],
+        "the first failing tree and the extra failing tree both reach the delivery report"
+    );
 }
 
 #[test]
@@ -1348,4 +1399,324 @@ fn simultaneous_close_epochs_resume_independently_and_report_the_last_snapshot()
         Some(TaskStatus::Delivered)
     );
     assert!(!harness.app.has_ready_delivery());
+}
+
+#[component]
+fn DeliveryBlurProbe(victim_gone: Signal<bool>) -> MountResult<MountPlan> {
+    let disabled = memo(move || victim_gone.get());
+    view! {
+        <view>
+            <button
+                aria:label="victim"
+                disabled={disabled}
+                on:blur={move |_event: &mut BlurEvent| -> Result<(), HandlerError> {
+                    Err(HandlerError::new("batch blur refused"))
+                }}
+            >"Victim"</button>
+        </view>
+    }
+}
+
+#[test]
+fn a_delivery_batch_reports_a_batch_end_blur_handler_error() {
+    let mut app = Runtime::new();
+    let gone = app.setup(|| signal(false)).expect("application setup");
+    app.open_window("main", move |_| {
+        view! { <DeliveryBlurProbe victim_gone={gone} /> }
+    })
+    .expect("open the blur probe window");
+    app.focus("victim").expect("focus the victim");
+
+    let task = app
+        .spawn_task(app.task_scope(), |_| ())
+        .expect("spawn a task");
+    app.task_done(task, move |_| {
+        // 批次末 flush 会禁用仍聚焦的控件，焦点结算随即运行 on:blur。
+        gone.set(true);
+        Ok(())
+    })
+    .expect("task continuation");
+    app.wait_for_tasks();
+
+    let report = app.drive_tasks().expect("the batch report");
+    assert_eq!(report.delivered, 1);
+    assert_eq!(
+        report.errors(),
+        [MountError::HandlerFailed(HandlerError::new(
+            "batch blur refused"
+        ))],
+        "the batch-end blur handler error belongs to the delivery report"
+    );
+    assert_eq!(
+        app.focused(),
+        None,
+        "the disabled target blurs and focus settles"
+    );
+
+    // 报错后批次状态已经结束：下一批次不会继承该错误。
+    let report = app.drive_tasks().expect("the next batch is clean");
+    assert!(
+        report.is_ok(),
+        "the aggregated error does not leak into the next batch: {:?}",
+        report.errors()
+    );
+}
+
+#[component]
+fn PanickingDeliveryBlurProbe(victim_gone: Signal<bool>) -> MountResult<MountPlan> {
+    let disabled = memo(move || victim_gone.get());
+    view! {
+        <view>
+            <button
+                aria:label="victim"
+                disabled={disabled}
+                on:blur={move |_event: &mut BlurEvent| -> Result<(), HandlerError> {
+                    panic!("batch blur boom")
+                }}
+            >"Victim"</button>
+        </view>
+    }
+}
+
+#[test]
+fn a_delivery_batch_reports_a_panicking_batch_end_blur_handler() {
+    let mut app = Runtime::new();
+    let gone = app.setup(|| signal(false)).expect("application setup");
+    app.open_window("main", move |_| {
+        view! { <PanickingDeliveryBlurProbe victim_gone={gone} /> }
+    })
+    .expect("open the blur probe window");
+    app.focus("victim").expect("focus the victim");
+
+    let task = app
+        .spawn_task(app.task_scope(), |_| ())
+        .expect("spawn a task");
+    app.task_done(task, move |_| {
+        // 批次末 flush 会禁用仍聚焦的控件，焦点结算随即运行 on:blur。
+        gone.set(true);
+        Ok(())
+    })
+    .expect("task continuation");
+    app.wait_for_tasks();
+
+    let report = app.drive_tasks().expect("the batch report");
+    assert_eq!(report.delivered, 1);
+    assert!(
+        matches!(
+            report.errors(),
+            [MountError::HandlerPanicked(panic)] if panic.message() == "batch blur boom"
+        ),
+        "the panicking batch-end blur handler belongs to the delivery report: {:?}",
+        report.errors()
+    );
+    assert_eq!(
+        app.focused(),
+        None,
+        "the disabled target blurs and focus settles"
+    );
+
+    // panic 后批次状态已经结束：下一批次不会继承该错误。
+    let report = app.drive_tasks().expect("the next batch is clean");
+    assert!(
+        report.is_ok(),
+        "the panicking handler does not leak into the next batch: {:?}",
+        report.errors()
+    );
+}
+
+#[test]
+fn a_delivery_batch_reports_request_budget_exhaustion_from_a_continuation() {
+    let mut app = Runtime::new();
+    app.declare_windows(|catalog| {
+        catalog.window(WindowSpec::new("main").primary(), |_| {
+            view! { <view><text aria:label="main">"main"</text></view> }
+        })?;
+        catalog.window(WindowSpec::new("other"), |_| {
+            view! { <view><text aria:label="other">"other"</text></view> }
+        })?;
+        Ok(())
+    })
+    .expect("declare the request catalog");
+    let main = app.show("main").expect("show main");
+
+    let task = app
+        .spawn_task(main.task_scope(), |_| ())
+        .expect("spawn a window-owned task");
+    app.task_done(task, move |_| {
+        // 一个 Delivery turn 的窗口请求上限是 64；超出的调用立即返回
+        // BudgetExceeded，并由批次报告收走。
+        for _ in 0..80 {
+            let _ = main.request_show("other");
+        }
+        Ok(())
+    })
+    .expect("task continuation");
+    app.wait_for_tasks();
+
+    let report = app.drive_tasks().expect("the batch report");
+    assert_eq!(report.delivered, 1);
+    assert!(
+        matches!(report.errors(), [MountError::BudgetExceeded]),
+        "the exhausted request budget belongs to the delivery report: {:?}",
+        report.errors()
+    );
+
+    // 预算计数按 turn 重置：下一批次干净，成功排队的请求不构成错误。
+    let report = app.drive_tasks().expect("the next batch is clean");
+    assert!(
+        report.is_ok(),
+        "the budget error does not leak into the next batch: {:?}",
+        report.errors()
+    );
+}
+
+#[derive(Clone, Debug, PartialEq)]
+struct NonTurnProbeRow {
+    key: u32,
+    pinned: bool,
+}
+
+impl Row for NonTurnProbeRow {
+    type Key = u32;
+
+    fn key(&self) -> u32 {
+        self.key
+    }
+}
+
+const NON_TURN_PINNED: FieldId = FieldId::new(0);
+const NON_TURN_ALL: FilterId = FilterId::new(0);
+
+struct AllNonTurnProbeRows;
+
+impl FilterSpec<NonTurnProbeRow> for AllNonTurnProbeRows {
+    fn id(&self) -> FilterId {
+        NON_TURN_ALL
+    }
+
+    fn watched_fields(&self) -> &'static [FieldId] {
+        &[]
+    }
+
+    fn matches(&self, _row: &NonTurnProbeRow) -> bool {
+        true
+    }
+}
+
+fn non_turn_probe_store() -> RowStore<NonTurnProbeRow> {
+    let schema = SchemaBuilder::new()
+        .field(FieldDef::comparing(
+            NON_TURN_PINNED,
+            |row: &NonTurnProbeRow| &row.pinned,
+        ))
+        .filter(AllNonTurnProbeRows)
+        .build()
+        .expect("non-turn probe schema");
+    RowStore::new(schema)
+}
+
+#[component]
+fn NonTurnBlurProbe(
+    store: RowStore<NonTurnProbeRow>,
+    blurs: Rc<Cell<u32>>,
+) -> MountResult<MountPlan> {
+    let rows = store.rows(AllNonTurnProbeRows)?;
+    view! {
+        <view>
+            <button aria:label="other" on:click={|| {}}>"Other"</button>
+            <For each={rows} key={|row: &NonTurnProbeRow| row.key}>
+                {move |row: RowView<NonTurnProbeRow>| {
+                    let pinned = row.field::<bool>(NON_TURN_PINNED);
+                    let row_blurs = blurs.clone();
+                    view! {
+                        <button
+                            aria:label="victim"
+                            disabled={pinned}
+                            on:blur={move |_event: &mut BlurEvent| -> Result<(), HandlerError> {
+                                row_blurs.set(row_blurs.get() + 1);
+                                Err(HandlerError::new("non-turn blur refused"))
+                            }}
+                        >"Victim"</button>
+                    }
+                }}
+            </For>
+        </view>
+    }
+}
+
+#[test]
+fn a_non_turn_refresh_blur_error_is_not_claimed_by_a_later_delivery_batch() {
+    let store = non_turn_probe_store();
+    let row = store
+        .insert(NonTurnProbeRow {
+            key: 1,
+            pinned: false,
+        })
+        .expect("insert the probe row")
+        .0;
+
+    let blurs = Rc::new(Cell::new(0_u32));
+    let mut app = Runtime::new();
+    app.mount({
+        let store = store.clone();
+        let blurs = Rc::clone(&blurs);
+        move || view! { <NonTurnBlurProbe store={store} blurs={blurs} /> }
+    })
+    .expect("mount the non-turn blur probe");
+    app.focus("victim").expect("focus the victim");
+
+    // 非 turn 刷新结算焦点：被禁用的焦点目标运行 on:blur，handler 返回 Err。
+    store
+        .update(row, |row| row.pinned = true)
+        .expect("disable the focused row outside a turn");
+    let report = app
+        .refresh()
+        .expect("the refresh settles the disabled target");
+    assert!(
+        report.is_ok(),
+        "the refresh itself reports no failed tree: {:?}",
+        report.errors()
+    );
+    assert_eq!(
+        blurs.get(),
+        1,
+        "the disabled target blurs exactly once during the refresh"
+    );
+    assert_ne!(
+        app.focused().and_then(|focus| focus.label),
+        Some(String::from("victim")),
+        "the disabled target no longer holds focus"
+    );
+
+    // 该错误不属于 Delivery 批次：空批次不能把它当成批次末错误。
+    let report = app.drive_tasks().expect("an empty delivery batch");
+    assert!(
+        report.is_ok(),
+        "the non-turn blur error is not a batch-end error: {:?}",
+        report.errors()
+    );
+
+    // 错误没有静默丢弃：下一个带收尾报告的普通 turn 收走它。
+    let report = app.click_label("other").expect("the next normal turn");
+    assert_eq!(
+        report.errors(),
+        [TurnError::HandlerFailed(HandlerError::new(
+            "non-turn blur refused"
+        ))],
+        "the refresh handler error is reported by the next normal turn"
+    );
+
+    // 报错后不再遗留：后续批次与 turn 都干净。
+    let report = app.drive_tasks().expect("the next delivery batch");
+    assert!(
+        report.is_ok(),
+        "the error does not leak into later batches: {:?}",
+        report.errors()
+    );
+    let report = app.click_label("other").expect("a later normal turn");
+    assert!(
+        report.is_ok(),
+        "the error is not reported twice: {:?}",
+        report.errors()
+    );
 }

@@ -69,7 +69,7 @@ _Avoid_: host worker, UI task, dialog task, file drop
 _Avoid_: platform backend, shell
 
 **turn**:
-一次派发（用户输入、命令、拖放、UIA 动作或任务交付批次）从 handler、模型/UI 写入、flush、快照发布到宿主动作结算的同步边界。一个 turn 可以包含多次提交，发布会累计这些变化；空 click、相等写入与纯 runtime 计数变化仍构成 turn，但不产生 effective change。任务交付批次内的 continuation 只写状态，首个失败停止后续 step，批次末统一 flush 一次。每个 turn 有处理器、窗口/会话请求与结构结算预算；超限记入 `TurnBudget` 报告并停止继续执行，已提交写入保留。处理器内再次派发的 `Intent` 在外层 turn 结束后按 FIFO 执行；直接原语在 turn 内调用返回 `DispatchError::Reentrant`。
+一次派发（用户输入、命令、拖放、UIA 动作或任务交付批次）从 handler、模型/UI 写入、flush、快照发布到宿主动作结算的同步边界。一个 turn 可以包含多次提交，发布会累计这些变化；空 click、相等写入与纯 runtime 计数变化仍构成 turn，但不产生 effective change。任务交付批次内的 continuation 只写状态，首个失败停止后续 step，批次末统一 flush 一次。每个 turn 有处理器、窗口/会话请求与结构结算预算；超限记入 `TurnBudget` 报告并停止继续执行，已提交写入保留。处理器内再次派发的 `Intent` 在外层 turn 结束后按 FIFO 执行（Delivery 批次不 drain，留给下一次能收尾的普通 turn，见 #404）；直接原语在 turn 内调用返回 `DispatchError::Reentrant`，其提前返回只结束自己的 turn，不丢弃更早批次排队的 `Intent`。
 _Avoid_: frame, event loop iteration
 
 **Intent**:
@@ -81,8 +81,12 @@ UIA provider 排入窗口动作队列的 Node 载荷：Invoke、Toggle、Replace
 _Avoid_: UIA command (when meaning the Node payload), native click
 
 **TurnReport**:
-一次 turn 的公开报告：`TurnOutcome`、错误列表、`RevealFlags` 与 `changed`。`changed` 只在呈现有效变化时为真；宿主据 outcome 决定是否执行原生默认动作，据 reveal 置位显露。`errors` 是本次 turn 的唯一错误通道：元素处理器、窗口命令、拖放、焦点/组合处理器、factory、flush 与预算失败都进入这里；入口错误只表达目标级拒绝。
+一次 turn 的公开报告：`TurnOutcome`、错误列表、`RevealFlags` 与 `changed`。`changed` 只在呈现有效变化时为真；宿主据 outcome 决定是否执行原生默认动作，据 reveal 置位显露。`errors` 是本次 turn 的唯一错误通道：元素处理器、窗口命令、拖放、焦点/组合处理器、factory、flush 与预算失败都进入这里；入口错误只表达目标级拒绝。typed 变体包括 `HandlerFailed`/`HandlerPanicked`、`Reactive(ReactiveError)`（context/write/Store/重复 key）、`FactoryFailed`/`FactoryPanicked`、`CleanupPanicked`、`StructureWriteRejected`（受门 API `Signal::set`/Todo `Transaction::finish` 在结构 staging 中被拒绝；通用 `RowStore` 立即写入不在门内）、`FieldFault`、`CloseConfirmationNotShown` 与 `BudgetExceeded`。一次多树 flush 的每个失败树都进入同一份报告，不只第一棵。
 _Avoid_: event result, frame report
+
+**ReactiveError**:
+`TurnError::Reactive` 的载荷：turn 内响应式或结构结算的 typed 失败，保留原始错误而不是压成字符串——`Context { operation, phase }`（只读阶段写入/创建）、`Write(WriteError)`、`Store(StoreError)`、`WrongStore` 与 `DuplicateKey`。绑定读取失败不走这里，而是 `TurnError::FieldFault(ReadFault)`。
+_Avoid_: action error, command error
 
 **HandlerOutcome**:
 事件槽的返回值：`Ok` 或 `Err(HandlerError)`。`Err` 与 panic 停止本事件剩余处理器、传播阶段与默认动作，但已提交写入保留并继续 flush；两者作为 `TurnError::HandlerFailed`/`TurnError::HandlerPanicked` 进入 `TurnReport.errors`。处理器尾值 `()`、`Result<(), E>` 与 `WriteOp<T>` 经适配器归一为它。
@@ -101,7 +105,7 @@ turn 的 `consumed` 与 `prevent_default` 两个布尔结果；处理器、窗�
 _Avoid_: handler result, default action flag
 
 **DeliveryReport**:
-一次 `Runtime::drive_tasks` 批次的报告：`delivered`、`discarded` 与 `errors`。continuation 的 `MountError`、上下文 fault、写入错误与批次末 flush 错误都留在报告里；批次在首个失败处停止后续 step，但已提交的写入仍按一次 flush 呈现。宿主把报告错误转成可恢复诊断，不结束会话。
+一次 `Runtime::drive_tasks` 批次的报告：`delivered`、`discarded` 与 `errors`。continuation 的 `MountError`、上下文 fault、写入错误、批次末 flush 错误，以及批次末焦点/blur 处理器的 `Err`/panic 与预算超限都留在报告里——只限本批次 turn 记录的项；非 turn 刷新结算焦点产生的处理器错误没有批次通道，留给下一次带报告的普通 turn，不冒充批次错误。多树 flush 的每一棵失败树与未消费的结构写入标记都进入 `errors`，不只第一棵。批次在首个失败处停止后续 step，但已提交的写入仍按一次 flush 呈现。`FieldFault`/`CleanupPanicked` 的批次聚合与批次内排队 Intent 的同批次 drain 属于 #404，代码注释显式记录该缺口。宿主把报告错误转成可恢复诊断，不结束会话。
 _Avoid_: task report, wake result
 
 **effective change**:
@@ -137,7 +141,7 @@ owner arena 的 8 B 身份（32-bit slot + 32-bit generation），随 Owner 释�
 _Avoid_: owner id, scope id
 
 **Cleanup**:
-`on_cleanup` 在挂载期登记的 owner 收尾回调。同层按登记逆序执行，子 owner 先于父；全部 cleanup 在资源释放前运行，因此可以读取本 owner 仍存活的 Signal/Memo。创建 Signal/Memo、挂载或写入被拒绝为 Context 错误；单条 panic 收敛为 `RuntimeDiagnostic::CleanupPanicked`，后续回调继续。见 [ADR-0027](docs/adr/0027-reactive-slot-recycling-and-cleanup.md)。
+`on_cleanup` 在挂载期登记的 owner 收尾回调。同层按登记逆序执行，子 owner 先于父；全部 cleanup 在资源释放前运行，因此可以读取本 owner 仍存活的 Signal/Memo。创建 Signal/Memo、挂载或写入被拒绝为 Context 错误；单条 panic 收敛为 `RuntimeDiagnostic::CleanupPanicked`，后续回调继续。在某个 turn 的结算内发生的 panic 同时作为 `TurnError::CleanupPanicked` 进入该 turn 的报告。见 [ADR-0027](docs/adr/0027-reactive-slot-recycling-and-cleanup.md)。
 _Avoid_: destructor, drop hook
 
 **Source generation**:
@@ -157,8 +161,12 @@ Store 实例的稳定身份。`RowSetData` 记录来源 `StoreId`；`For` 拒绝
 _Avoid_: store index, model id
 
 **ReadFault**:
-typed 读取失败：Disposed、FieldMissing、ComputedPanicked 或 GraphCycle。绑定保留最后已提交值并把 fault 记在槽位上，`RefreshReport::faults()` 报告本轮遇到的失败；故障槽下一轮继续重试。
+typed 读取失败：Disposed、FieldMissing、ComputedPanicked 或 GraphCycle。绑定保留最后已提交值并把 fault 记在槽位上，`RefreshReport::faults()` 报告本轮遇到的失败；故障槽下一轮继续重试。turn 结算期间观察到的 fault 同时以 `TurnError::FieldFault(ReadFault)` 进入该 turn 的报告；公开 `refresh` 的 `faults()` 通道保留。fault 在一个 flush 内按值去重：`ReadFault` 不携带树/窗口身份，两个窗口读到相同 fault 只报告一份。
 _Avoid_: read error, missing value
+
+**RefreshReport**:
+公开 `Runtime::refresh()` 的刷新报告：`changed`/`changed_windows`、`faults`、`errors` 与开发诊断。`errors` 收集本次刷新**每一棵**失败的树，不只第一棵；`refresh` 的 `Err` 只表示刷新前置条件不成立（没有已提交界面）。turn 内的多树失败仍由该 turn 的 `TurnReport` 承担。
+_Avoid_: flush result, frame report
 
 **CloseOutcome**:
 关闭处理器对一次 `CloseRequest` 的结算：Allow 释放父窗口与确认窗口，Deny 释放确认窗口并恢复父窗口，Pending 保持 epoch 待决并要求同一 closing turn 内显示确认窗口。它不同于窗口方法返回的 typed `CloseError`。

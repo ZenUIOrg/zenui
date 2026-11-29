@@ -2482,12 +2482,15 @@ fn a_windowed_list_keeps_its_declared_extent_and_band_geometry() {
     );
     assert!(snapshot.find_label("Edit row-99").is_none());
 
+    let report = app
+        .set_row_window(window, snapshot.row_bands()[0].key(), 40, 10)
+        .expect("apply the row window");
     assert!(
-        app.set_row_window(window, snapshot.row_bands()[0].key(), 40, 10)
-            .expect("apply the row window")
-            .changed(),
-        "the requested window differs"
+        report.is_ok(),
+        "applying the row window reports no tree failure: {:?}",
+        report.errors()
     );
+    assert!(report.changed(), "the requested window differs");
     let snapshot = app.presentation().expect("window snapshot");
     let scene = build_scene(&snapshot, 800.0);
     let band = scene.row_bands()[0];
@@ -2542,10 +2545,16 @@ fn offscreen_rows_keep_geometry_but_skip_glyphs() {
     }
     // 默认窗口只挂载前 32 行；显式请求完整窗口后再比较离屏几何。
     let band = app.presentation().expect("snapshot").row_bands()[0].key();
+    let report = app
+        .set_row_window(window, band, 0, 60)
+        .expect("mount every row");
     assert!(
-        app.set_row_window(window, band, 0, 60)
-            .expect("mount every row")
-            .changed(),
+        report.is_ok(),
+        "mounting every row reports no tree failure: {:?}",
+        report.errors()
+    );
+    assert!(
+        report.changed(),
         "the requested window differs from the default"
     );
     let snapshot = app.presentation().expect("snapshot");

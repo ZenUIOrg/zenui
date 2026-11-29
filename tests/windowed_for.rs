@@ -117,6 +117,11 @@ fn a_non_windowed_for_over_the_threshold_reports_one_diagnostic_and_mounts_all()
 
     let report = app.refresh().expect("refresh");
     assert!(
+        report.is_ok(),
+        "the full-mount refresh reports no tree failure: {:?}",
+        report.errors()
+    );
+    assert!(
         report
             .diagnostics()
             .contains(&RuntimeDiagnostic::NonWindowedFor { total_rows: 1_001 }),
@@ -131,11 +136,14 @@ fn a_non_windowed_for_over_the_threshold_reports_one_diagnostic_and_mounts_all()
         1_001,
         "the diagnostic does not change the full-mount behavior"
     );
+    let report = app.refresh().expect("second refresh");
     assert!(
-        app.refresh()
-            .expect("second refresh")
-            .diagnostics()
-            .is_empty(),
+        report.is_ok(),
+        "the second refresh reports no tree failure: {:?}",
+        report.errors()
+    );
+    assert!(
+        report.diagnostics().is_empty(),
         "the diagnostic is reported once per For"
     );
 }
@@ -159,12 +167,15 @@ fn a_windowed_for_mounts_only_the_requested_rows_and_remounts_fresh() {
     let first = snapshot.find_label("Row r0").expect("row zero").id();
     let first_instance = app.for_items()[0].instance;
 
+    let report = app
+        .set_row_window(window, band.key(), 40, 10)
+        .expect("apply the window");
     assert!(
-        app.set_row_window(window, band.key(), 40, 10)
-            .expect("apply the window")
-            .changed(),
-        "the requested window differs"
+        report.is_ok(),
+        "a clean scroll reports no tree failure: {:?}",
+        report.errors()
     );
+    assert!(report.changed(), "the requested window differs");
     let snapshot = app.presentation_of(window).expect("snapshot");
     assert_eq!(snapshot.row_bands()[0].first_row(), 40);
     assert_eq!(snapshot.row_bands()[0].total_rows(), 100);
@@ -179,11 +190,15 @@ fn a_windowed_for_mounts_only_the_requested_rows_and_remounts_fresh() {
         "a row outside the window is unmounted"
     );
 
+    let report = app
+        .set_row_window(window, band.key(), 0, 10)
+        .expect("return to the top");
     assert!(
-        app.set_row_window(window, band.key(), 0, 10)
-            .expect("return to the top")
-            .changed()
+        report.is_ok(),
+        "returning to the top reports no tree failure: {:?}",
+        report.errors()
     );
+    assert!(report.changed());
     let snapshot = app.presentation_of(window).expect("snapshot");
     assert_eq!(snapshot.row_bands()[0].first_row(), 0);
     let remounted = snapshot
@@ -205,11 +220,15 @@ fn focus_keeps_a_row_one_outside_the_window_but_drops_it_further() {
     app.focus("Row r0").expect("focus the first row");
     let band = band(&app, window);
 
+    let report = app
+        .set_row_window(window, band.key(), 1, 10)
+        .expect("scroll one row down");
     assert!(
-        app.set_row_window(window, band.key(), 1, 10)
-            .expect("scroll one row down")
-            .changed()
+        report.is_ok(),
+        "the grace scroll reports no tree failure: {:?}",
+        report.errors()
     );
+    assert!(report.changed());
     let snapshot = app.presentation_of(window).expect("snapshot");
     assert_eq!(
         snapshot.row_bands()[0].first_row(),
@@ -223,11 +242,15 @@ fn focus_keeps_a_row_one_outside_the_window_but_drops_it_further() {
         Some(String::from("Row r0"))
     );
 
+    let report = app
+        .set_row_window(window, band.key(), 5, 10)
+        .expect("scroll far down");
     assert!(
-        app.set_row_window(window, band.key(), 5, 10)
-            .expect("scroll far down")
-            .changed()
+        report.is_ok(),
+        "the far scroll reports no tree failure: {:?}",
+        report.errors()
     );
+    assert!(report.changed());
     let snapshot = app.presentation_of(window).expect("snapshot");
     assert_eq!(snapshot.row_bands()[0].first_row(), 5);
     assert!(
@@ -246,8 +269,14 @@ fn focus_keeps_a_row_one_outside_the_window_but_drops_it_further() {
 fn tab_traverses_only_the_mounted_window_and_leaves_at_its_boundary() {
     let (mut app, window) = fixture();
     let band = band(&app, window);
-    app.set_row_window(window, band.key(), 20, 5)
+    let report = app
+        .set_row_window(window, band.key(), 20, 5)
         .expect("mount rows 20..24");
+    assert!(
+        report.is_ok(),
+        "mounting the tab rows reports no tree failure: {:?}",
+        report.errors()
+    );
 
     app.focus("Row r20").expect("focus the first mounted row");
     for expected in ["Row r21", "Row r22", "Row r23", "Row r24"] {
@@ -285,8 +314,14 @@ fn a_band_outside_the_tree_is_rejected_as_stale() {
 fn reordering_rows_rewindows_without_duplicating_keys() {
     let (mut app, window) = fixture();
     let band = band(&app, window);
-    app.set_row_window(window, band.key(), 0, 10)
+    let report = app
+        .set_row_window(window, band.key(), 0, 10)
         .expect("keep the first window");
+    assert!(
+        report.is_ok(),
+        "keeping the first window reports no tree failure: {:?}",
+        report.errors()
+    );
 
     app.click_label("Reverse").expect("reverse the model");
     let snapshot = app.presentation_of(window).expect("snapshot");
@@ -313,8 +348,14 @@ fn reordering_rows_rewindows_without_duplicating_keys() {
 fn reorder_keeps_an_in_window_focused_row_and_drops_one_that_leaves() {
     let (mut app, window) = fixture();
     let band = band(&app, window);
-    app.set_row_window(window, band.key(), 0, 10)
+    let report = app
+        .set_row_window(window, band.key(), 0, 10)
         .expect("keep the first window");
+    assert!(
+        report.is_ok(),
+        "keeping the first window reports no tree failure: {:?}",
+        report.errors()
+    );
 
     let snapshot = app.presentation_of(window).expect("snapshot");
     let first = snapshot.find_label("Row r0").expect("row zero").id();

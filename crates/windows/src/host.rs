@@ -2527,6 +2527,9 @@ impl Host {
                 return self.recover_row_window_failure(window, snapshot, scene, error);
             }
         };
+        // 结构 turn 的 typed fault（绑定读取失败、cleanup panic、被拒绝的
+        // staging 写入）属于报告；宿主记录为可恢复诊断，不升级成会话错误。
+        self.surface_report(&report);
         if !report.changed() && (!blurred || refreshed) {
             // 未变化的批次复用第一遍；重试路径的第一遍已经来自 blur 后的
             // 新快照，不需要再为焦点清除建一遍。
@@ -13497,6 +13500,219 @@ mod tests {
             .click_label("ok")
             .expect("the runtime still dispatches");
         assert_eq!(runs.get(), 1);
+    }
+
+    #[component]
+    fn HostFieldBinding(store: Store, id: TodoId) -> MountResult<MountPlan> {
+        view! { <view aria:label="bound"><text>{store.title(id)}</text></view> }
+    }
+
+    #[component]
+    fn HostFieldFaultWindow() -> MountResult<MountPlan> {
+        let store = Store::new();
+        let target: Signal<Option<TodoId>> = signal(None);
+        let ready = signal(false);
+        view! {
+            <view>
+                <button aria:label="seed" on:click={move || -> Result<(), WriteError> {
+                    Transaction::new().write(store.insert("row")).finish()?;
+                    let id = store
+                        .keys(Filter::All)
+                        .into_iter()
+                        .next()
+                        .expect("the inserted row");
+                    target.set(Some(id));
+                    Ok(())
+                }}>"Seed"</button>
+                <button aria:label="bind" on:click={move || ready.set(true)}>"Bind"</button>
+                <button aria:label="delete" on:click={move || -> Result<(), WriteError> {
+                    let id = target.get().expect("seeded");
+                    Transaction::new().write(store.remove(id)).finish()
+                }}>"Delete"</button>
+                <Show when={ready}>
+                    <HostFieldBinding store={store} id={target.get().expect("seeded")} />
+                </Show>
+            </view>
+        }
+    }
+
+    #[test]
+    fn turn_field_faults_surface_as_diagnostics_and_the_loop_continues() {
+        let mut runtime = Runtime::new();
+        runtime
+            .declare_windows(|catalog| {
+                catalog.window(WindowSpec::new(MAIN).primary().sized(320, 200), |_| {
+                    view! { <HostFieldFaultWindow /> }
+                })?;
+                Ok(())
+            })
+            .expect("declare the field fault window");
+        let mut host = Host::open(runtime, HostConfig::hidden()).expect("open the host");
+        host.render().expect("render the first frame");
+        host.runtime.click_label("seed").expect("seed");
+        host.runtime.click_label("bind").expect("bind");
+        host.runtime
+            .focus("delete")
+            .expect("focus the delete button");
+
+        let result = host.with_window(MAIN, |host, window| {
+            host.key_down(window, WPARAM(VK_RETURN.0 as usize), LPARAM(0x1C << 16))
+        });
+        assert!(
+            result.is_ok(),
+            "a field fault cannot end the message loop: {result:?}"
+        );
+        let diagnostics = host.take_diagnostics();
+        assert!(
+            diagnostics
+                .iter()
+                .any(|message| message.contains("field read failed")),
+            "the turn's FieldFault is surfaced: {diagnostics:?}"
+        );
+        assert!(host.hwnd(MAIN).is_some(), "the window stays alive");
+        host.runtime
+            .click_label("bind")
+            .expect("the runtime still dispatches");
+    }
+
+    #[component]
+    fn HostCleanupBranch(survivor: Rc<Cell<bool>>) -> MountResult<MountPlan> {
+        on_cleanup({
+            let survivor = survivor.clone();
+            // 先登记的回调后执行；panic 之后的 cleanup 仍然运行。
+            move || survivor.set(true)
+        });
+        on_cleanup(move || panic!("host cleanup boom"));
+        view! { <text>"branch"</text> }
+    }
+
+    #[component]
+    fn HostShow(when: Memo<bool>, then: ChildrenFactory) -> MountResult<MountPlan> {
+        Ok(MountPlan::new(vec![zenui::view::show(when, then, None)]))
+    }
+
+    #[component]
+    fn HostCleanupPanicWindow(survivor: Rc<Cell<bool>>) -> MountResult<MountPlan> {
+        let open = signal(true);
+        let branch: ChildrenFactory = {
+            let survivor = survivor.clone();
+            ChildrenFactory::from(move || {
+                let survivor = survivor.clone();
+                view! { <HostCleanupBranch survivor={survivor} /> }
+            })
+        };
+        view! {
+            <view>
+                <button aria:label="close" on:click={move || open.set(false)}>"Close"</button>
+                <HostShow when={memo(move || open.get())} then={branch} />
+            </view>
+        }
+    }
+
+    #[test]
+    fn turn_cleanup_panics_surface_as_diagnostics_and_later_cleanups_run() {
+        let survivor = Rc::new(Cell::new(false));
+        let mut runtime = Runtime::new();
+        runtime
+            .declare_windows({
+                let survivor = survivor.clone();
+                move |catalog| {
+                    let survivor = survivor.clone();
+                    catalog.window(WindowSpec::new(MAIN).primary().sized(320, 200), move |_| {
+                        let survivor = survivor.clone();
+                        view! { <HostCleanupPanicWindow survivor={survivor} /> }
+                    })?;
+                    Ok(())
+                }
+            })
+            .expect("declare the cleanup window");
+        let mut host = Host::open(runtime, HostConfig::hidden()).expect("open the host");
+        host.render().expect("render the first frame");
+        host.runtime.focus("close").expect("focus the close button");
+
+        let result = host.with_window(MAIN, |host, window| {
+            host.key_down(window, WPARAM(VK_RETURN.0 as usize), LPARAM(0x1C << 16))
+        });
+        assert!(
+            result.is_ok(),
+            "a cleanup panic cannot end the message loop: {result:?}"
+        );
+        let diagnostics = host.take_diagnostics();
+        assert!(
+            diagnostics
+                .iter()
+                .any(|message| message.contains("cleanup panicked")),
+            "the turn's CleanupPanicked is surfaced: {diagnostics:?}"
+        );
+        assert!(survivor.get(), "the later cleanup still ran");
+        assert!(host.hwnd(MAIN).is_some(), "the window stays alive");
+    }
+
+    #[component]
+    fn HostStagingWriteWindow() -> MountResult<MountPlan> {
+        let store = Store::new();
+        let rows = memo(move || store.rows(Filter::All));
+        let armed = signal(false);
+        view! {
+            <view>
+                <button aria:label="seed" on:click={move || -> Result<(), WriteError> {
+                    Transaction::new()
+                        .write(store.insert("a"))
+                        .write(store.insert("b"))
+                        .finish()
+                }}>"Seed"</button>
+                <button aria:label="arm" on:click={move || armed.set(true)}>"Arm"</button>
+                <button aria:label="grow" on:click={move || -> Result<(), WriteError> {
+                    Transaction::new().write(store.insert("c")).finish()
+                }}>"Grow"</button>
+                <For each={rows} store={store} key={|row: &TodoRow| row.id}>
+                    {move |row: RowView<TodoRow>| -> MountResult<MountPlan> {
+                        if armed.get() {
+                            let first = store.keys(Filter::All)[0];
+                            let _ = Transaction::new().write(store.remove(first)).finish();
+                        }
+                        view! { <text>{once(row.key().raw().to_string())}</text> }
+                    }}
+                </For>
+            </view>
+        }
+    }
+
+    #[test]
+    fn turn_structure_write_rejections_surface_as_diagnostics_and_the_loop_continues() {
+        let mut runtime = Runtime::new();
+        runtime
+            .declare_windows(|catalog| {
+                catalog.window(WindowSpec::new(MAIN).primary().sized(320, 200), |_| {
+                    view! { <HostStagingWriteWindow /> }
+                })?;
+                Ok(())
+            })
+            .expect("declare the staging write window");
+        let mut host = Host::open(runtime, HostConfig::hidden()).expect("open the host");
+        host.render().expect("render the first frame");
+        host.runtime.click_label("seed").expect("seed");
+        host.runtime.click_label("arm").expect("arm");
+        host.runtime.focus("grow").expect("focus the grow button");
+
+        let result = host.with_window(MAIN, |host, window| {
+            host.key_down(window, WPARAM(VK_RETURN.0 as usize), LPARAM(0x1C << 16))
+        });
+        assert!(
+            result.is_ok(),
+            "a structure write rejection cannot end the message loop: {result:?}"
+        );
+        let diagnostics = host.take_diagnostics();
+        assert!(
+            diagnostics
+                .iter()
+                .any(|message| message.contains("structure turn rejected a UI write")),
+            "the turn's StructureWriteRejected is surfaced: {diagnostics:?}"
+        );
+        assert!(host.hwnd(MAIN).is_some(), "the window stays alive");
+        host.runtime
+            .click_label("arm")
+            .expect("the runtime still dispatches");
     }
 
     #[test]
