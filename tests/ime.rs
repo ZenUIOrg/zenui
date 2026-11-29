@@ -81,6 +81,10 @@ fn window_keydown_during_composition_is_consumed_without_defaults() {
         report.outcome().consumed(),
         "the composing editor consumes Enter"
     );
+    assert!(
+        !report.changed(),
+        "an Enter consumed by the composing editor changes nothing"
+    );
     assert_eq!(app.texts(), vec![String::from("ab")]);
     assert_eq!(app.preedit("editor"), Some(String::from("ni")));
 
@@ -562,5 +566,51 @@ fn compose_commit_contains_a_flush_failure_without_a_handler_error() {
             "flush boom"
         ))],
         "the end-of-turn flush failure is the composition turn's typed error"
+    );
+}
+
+#[test]
+fn composition_turns_report_the_change_they_commit() {
+    let (mut app, _events) = editor();
+    app.focus("editor").expect("focus the editor");
+
+    let start = app.compose_start("editor").expect("start composition");
+    assert!(
+        start.changed(),
+        "starting a composition commits the composition range"
+    );
+    assert!(
+        start.reveal().composition_changed(),
+        "the start turn reports its composition change"
+    );
+
+    let update = app.compose_update("editor", "ni").expect("update preedit");
+    assert!(update.changed(), "the preedit update is a committed change");
+    assert!(
+        update.reveal().composition_changed(),
+        "the update turn reports the preedit change"
+    );
+    assert!(
+        update.reveal().caret_changed(),
+        "the preedit moves the caret to its end"
+    );
+
+    let cancel = app.compose_cancel("editor").expect("cancel composition");
+    assert!(
+        cancel.changed(),
+        "cancelling restores the pre-composition presentation"
+    );
+    assert!(
+        cancel.reveal().composition_changed(),
+        "the cancel turn reports the dropped preedit"
+    );
+
+    app.compose_start("editor").expect("start again");
+    app.compose_update("editor", "ni").expect("preedit again");
+    let commit = app.compose_commit("editor", "你").expect("commit");
+    assert!(commit.changed(), "the commit writes the candidate text");
+    assert!(
+        commit.reveal().composition_changed(),
+        "the commit turn reports the ended composition"
     );
 }

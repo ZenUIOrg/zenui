@@ -2123,6 +2123,12 @@ impl KeyEvent {
         self.repeat
     }
 
+    /// 事件的路由目标。
+    ///
+    /// 路由 keydown 在树中存在焦点时是焦点节点；[`EventTarget::Window`] 只在
+    /// 没有焦点时作为窗口根 fallback 的目标。直接 [`crate::Runtime::keydown_node`]
+    /// 以被派发的节点为目标。处理过程中 [`Self::current_target`] 是正在运行
+    /// 处理器的节点，`target` 始终是最初的派发目标。
     pub const fn target(self) -> EventTarget {
         self.target
     }

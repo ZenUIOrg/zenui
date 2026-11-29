@@ -776,3 +776,313 @@ fn a_stalled_tab_retry_reports_its_published_change() {
         "the retry published the handler's live write"
     );
 }
+
+#[component]
+fn KeyWriteHost() -> MountResult<MountPlan> {
+    let count = signal(0_i32);
+    let shown = memo(move || format!("count={}", count.get()));
+    view! {
+        <view>
+            <text aria:label="count">{shown}</text>
+            <button
+                aria:label="writer"
+                on:keydown={move |_event: &mut KeyEvent| count.set(count.get() + 1)}
+            >"Writer"</button>
+        </view>
+    }
+}
+
+fn count_text(app: &Runtime) -> String {
+    app.presentation()
+        .expect("snapshot")
+        .find_label("count")
+        .expect("count text")
+        .text()
+}
+
+#[test]
+fn a_keydown_handler_that_writes_visible_presentation_reports_changed() {
+    let mut app = Runtime::new();
+    app.mount(|| view! { <KeyWriteHost /> }).expect("mount");
+    let writer = app
+        .presentation()
+        .expect("snapshot")
+        .find_label("writer")
+        .expect("writer")
+        .id();
+
+    let report = app
+        .dispatch_intent(Intent::keydown(
+            writer,
+            Key::Character('k'),
+            Modifiers::default(),
+        ))
+        .expect("keydown turn");
+    assert!(
+        report.changed(),
+        "a handler write that advances the revision is a presentation change"
+    );
+    assert_eq!(count_text(&app), "count=1");
+
+    let report = app
+        .dispatch_intent(Intent::keydown(
+            writer,
+            Key::Character('k'),
+            Modifiers::default(),
+        ))
+        .expect("second keydown turn");
+    assert!(report.changed(), "the second visible write changes again");
+    assert_eq!(count_text(&app), "count=2");
+}
+
+#[test]
+fn a_direct_keydown_reports_the_same_target_and_change_as_the_routed_path() {
+    let target = Rc::new(Cell::new(None));
+    let mut app = Runtime::new();
+    app.mount({
+        let target = target.clone();
+        move || view! { <KeyWriter target={target.clone()} /> }
+    })
+    .expect("mount");
+    let writer = app
+        .presentation()
+        .expect("snapshot")
+        .find_label("writer")
+        .expect("writer")
+        .id();
+    app.focus_node(writer).expect("focus the writer");
+
+    let direct = app
+        .keydown_node(writer, Key::Character('k'))
+        .expect("direct keydown turn");
+    assert_eq!(
+        target.get(),
+        Some(EventTarget::Node(writer)),
+        "the direct primitive targets the dispatched node"
+    );
+    assert!(
+        direct.changed(),
+        "the direct primitive reports the handler's visible write"
+    );
+    assert_eq!(count_text(&app), "count=1");
+
+    let routed = app
+        .dispatch_intent(Intent::keydown(
+            writer,
+            Key::Character('k'),
+            Modifiers::default(),
+        ))
+        .expect("routed keydown turn");
+    assert_eq!(
+        target.get(),
+        Some(EventTarget::Node(writer)),
+        "the routed path targets the routed node"
+    );
+    assert!(
+        routed.changed(),
+        "the routed path reports the same visible write"
+    );
+    assert_eq!(count_text(&app), "count=2");
+}
+
+#[component]
+fn KeyWriter(target: Rc<Cell<Option<EventTarget>>>) -> MountResult<MountPlan> {
+    let count = signal(0_i32);
+    let shown = memo(move || format!("count={}", count.get()));
+    let seen = target;
+    view! {
+        <view>
+            <text aria:label="count">{shown}</text>
+            <button
+                aria:label="writer"
+                on:keydown={move |event: &mut KeyEvent| {
+                    seen.set(Some(event.target()));
+                    count.set(count.get() + 1);
+                }}
+            >"Writer"</button>
+        </view>
+    }
+}
+
+#[test]
+fn a_direct_keydown_without_writes_reports_no_change() {
+    let mut app = Runtime::new();
+    app.mount(|| {
+        view! {
+            <view>
+                <button
+                    aria:label="idle"
+                    on:keydown={move |_event: &mut KeyEvent| {}}
+                >"Idle"</button>
+            </view>
+        }
+    })
+    .expect("mount");
+    let idle = app
+        .presentation()
+        .expect("snapshot")
+        .find_label("idle")
+        .expect("idle")
+        .id();
+
+    let report = app
+        .keydown_node(idle, Key::Character('k'))
+        .expect("direct keydown turn");
+    assert!(
+        !report.changed(),
+        "a handler with no writes commits no presentation change"
+    );
+    assert!(!report.reveal().needs_reveal());
+}
+
+#[test]
+fn an_unhandled_keydown_reports_no_change() {
+    let mut app = Runtime::new();
+    app.mount(|| view! { <view><button aria:label="plain">"Plain"</button></view> })
+        .expect("mount");
+    let plain = app
+        .presentation()
+        .expect("snapshot")
+        .find_label("plain")
+        .expect("plain")
+        .id();
+
+    let report = app
+        .dispatch_intent(Intent::keydown(plain, Key::Escape, Modifiers::default()))
+        .expect("keydown turn");
+    assert!(!report.changed(), "an unhandled key commits no revision");
+    assert!(!report.reveal().needs_reveal());
+}
+
+#[test]
+fn a_window_keydown_with_focus_targets_the_focused_node() {
+    let target = Rc::new(Cell::new(None));
+    let mut app = Runtime::new();
+    app.declare_windows({
+        let target = target.clone();
+        move |catalog| {
+            let target = target.clone();
+            catalog.window(WindowSpec::new("main").primary(), move |_| {
+                let target = target.clone();
+                view! {
+                    <view>
+                        <button
+                            aria:label="focused"
+                            on:keydown={move |event: &mut KeyEvent| {
+                                target.set(Some(event.target()));
+                            }}
+                        >"Focused"</button>
+                        <button aria:label="second">"Second"</button>
+                    </view>
+                }
+            })
+        }
+    })
+    .expect("declare the window");
+    let window = app.show("main").expect("show the window");
+    let focused = app
+        .presentation_of(window)
+        .expect("snapshot")
+        .find_label("focused")
+        .expect("focused")
+        .id();
+    app.focus_node(focused).expect("focus the button");
+
+    let report = app
+        .dispatch_intent(Intent::keydown_window(
+            window,
+            Key::Character('k'),
+            Modifiers::default(),
+        ))
+        .expect("window keydown turn");
+    assert_eq!(
+        target.get(),
+        Some(EventTarget::Node(focused)),
+        "a window-target keydown exposes the focused node as the target"
+    );
+    assert!(
+        !report.changed(),
+        "recording a target changes no presentation"
+    );
+}
+
+#[test]
+fn a_window_keydown_without_focus_targets_the_window() {
+    let target = Rc::new(Cell::new(None));
+    let mut app = Runtime::new();
+    app.declare_windows({
+        let target = target.clone();
+        move |catalog| {
+            let target = target.clone();
+            catalog.window(WindowSpec::new("main").primary(), move |window| {
+                let target = target.clone();
+                window
+                    .on_keydown(move |event: &mut KeyEvent| {
+                        target.set(Some(event.target()));
+                        HandlerOutcome::Ok
+                    })
+                    .expect("register the window keydown");
+                view! { <view><button aria:label="only">"Only"</button></view> }
+            })
+        }
+    })
+    .expect("declare the window");
+    let window = app.show("main").expect("show the window");
+
+    let report = app
+        .dispatch_intent(Intent::keydown_window(
+            window,
+            Key::Enter,
+            Modifiers::default(),
+        ))
+        .expect("window keydown turn");
+    assert_eq!(
+        target.get(),
+        Some(EventTarget::Window(window)),
+        "Window is the fallback target only when no node has focus"
+    );
+    assert!(!report.changed());
+}
+
+#[test]
+fn a_window_tab_move_reports_changed_and_its_focus_reveal() {
+    let mut app = Runtime::new();
+    app.declare_windows(|catalog| {
+        catalog.window(WindowSpec::new("main").primary(), |_| {
+            view! {
+                <view>
+                    <button aria:label="first">"First"</button>
+                    <button aria:label="second">"Second"</button>
+                </view>
+            }
+        })
+    })
+    .expect("declare the window");
+    let window = app.show("main").expect("show the window");
+    app.focus("first").expect("focus first");
+
+    let report = app
+        .dispatch_intent(Intent::keydown_window(
+            window,
+            Key::Tab,
+            Modifiers::default(),
+        ))
+        .expect("tab turn");
+    assert!(
+        report.changed(),
+        "a Tab that moves focus commits a presentation change"
+    );
+    assert!(
+        report.reveal().focus_changed(),
+        "the same Tab reports the focus reveal"
+    );
+    let snapshot = app.presentation_of(window).expect("snapshot");
+    assert_eq!(
+        snapshot
+            .focus()
+            .and_then(|focus| snapshot.node(focus))
+            .and_then(|element| element.label()),
+        Some("second"),
+        "the committed frame carries the moved focus"
+    );
+}

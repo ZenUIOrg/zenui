@@ -95,6 +95,66 @@ fn moving_focus_dispatches_blur_and_focus_exactly_once() {
     assert_eq!(blurs.get(), 2);
 }
 
+#[test]
+fn a_direct_traversal_reports_the_focus_it_moves() {
+    let (mut app, _focuses, _blurs) = buttons();
+    app.focus("A").expect("focus A");
+
+    let forward = app.focus_next().expect("focus next");
+    assert!(
+        forward.changed(),
+        "moving focus to a different node commits a presentation change"
+    );
+    assert!(
+        forward.reveal().focus_changed(),
+        "the traversal reports the focus reveal"
+    );
+    assert_eq!(
+        app.focused().and_then(|focus| focus.label),
+        Some(String::from("B"))
+    );
+
+    let backward = app.focus_previous().expect("focus previous");
+    assert!(backward.changed(), "moving focus back changes again");
+    assert!(backward.reveal().focus_changed());
+    assert_eq!(
+        app.focused().and_then(|focus| focus.label),
+        Some(String::from("A"))
+    );
+}
+
+#[test]
+fn a_blur_reports_the_focus_it_clears() {
+    let (mut app, _focuses, _blurs) = buttons();
+    app.focus("A").expect("focus A");
+
+    let report = app.blur().expect("blur the focused window");
+    assert!(
+        report.changed(),
+        "clearing focus commits a presentation change"
+    );
+    assert!(
+        report.reveal().focus_changed(),
+        "clearing focus reports the focus reveal"
+    );
+    assert_eq!(app.focused(), None);
+
+    let again = app.blur().expect("blur without focus is a no-op");
+    assert!(!again.changed(), "blurring no focus changes nothing");
+    assert!(!again.reveal().needs_reveal());
+
+    app.focus("A").expect("focus A again");
+    let a = app
+        .presentation()
+        .expect("snapshot")
+        .find_label("A")
+        .expect("A")
+        .id();
+    let report = app.blur_node(a).expect("blur the node");
+    assert!(report.changed(), "blur_node reports the cleared focus");
+    assert!(report.reveal().focus_changed());
+}
+
 #[component]
 fn Writer() -> MountResult<MountPlan> {
     let status = signal(String::from("idle"));

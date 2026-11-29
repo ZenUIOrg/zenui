@@ -195,6 +195,62 @@ fn a_rejected_change_handler_leaves_the_checkbox_unchecked() {
 }
 
 #[component]
+fn ChangeOnlyWriter() -> MountResult<MountPlan> {
+    let status = signal(String::from("idle"));
+    let shown = memo(move || status.get());
+    view! {
+        <view>
+            <text aria:label="status">{shown}</text>
+            <checkbox
+                aria:label="gate"
+                on:change={move |event: &mut ChangeEvent| {
+                    status.set(String::from("changed"));
+                    event.consume();
+                }}
+            />
+        </view>
+    }
+}
+
+#[test]
+fn a_change_handler_write_without_the_default_reports_changed() {
+    let mut app = Runtime::new();
+    app.mount(|| view! { <ChangeOnlyWriter /> }).expect("mount");
+    let gate = node(&app, "gate");
+
+    let report = app.change_node(gate, true).expect("contained change");
+    assert!(report.outcome().consumed());
+    assert!(
+        report.changed(),
+        "a visible handler write is a presentation change even without the toggle"
+    );
+    assert_eq!(app.texts(), [String::from("changed")]);
+    assert_eq!(
+        app.checked("gate"),
+        Some(false),
+        "consume skips the local toggle"
+    );
+}
+
+#[test]
+fn a_change_to_the_current_value_reports_no_change() {
+    let mut app = Runtime::new();
+    app.mount(|| view! { <checkbox aria:label="bare" /> })
+        .expect("mount");
+    let bare = node(&app, "bare");
+
+    let report = app
+        .change_node(bare, false)
+        .expect("propose the current value");
+    assert!(
+        !report.changed(),
+        "a default that proposes the current value changes nothing"
+    );
+    assert!(!report.reveal().needs_reveal());
+    assert_eq!(app.checked("bare"), Some(false));
+}
+
+#[component]
 fn Writer() -> MountResult<MountPlan> {
     let value = signal(String::from("a"));
     let shown = memo(move || value.get());

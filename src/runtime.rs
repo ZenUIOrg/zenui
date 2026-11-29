@@ -642,6 +642,12 @@ impl TurnReport {
         self.reveal
     }
 
+    /// 本 turn 是否改变了已提交的呈现。
+    ///
+    /// 由 turn 的实际结果判定，而不是命令形状：焦点真的移动、处理器写入、
+    /// 组合、文本编辑与撤销/重做在收尾提交新 revision 后置位；空的
+    /// keydown、未移动的焦点遍历、无写入的处理器与等值写入不置位。失败的
+    /// 收尾没有发布新的帧，也不置位。
     pub const fn changed(&self) -> bool {
         self.changed
     }
@@ -11709,6 +11715,14 @@ impl Runtime {
                         let node = with_state(|state| state.elements[element].id);
                         self.keydown_node_inner(node, key)?
                     } else {
+                        // 事件 target 是路由节点：窗口目标有焦点时是焦点
+                        // Node，Window 只在没有焦点时作为窗口根 fallback。
+                        let event_target = match focused {
+                            Some(element) => {
+                                EventTarget::Node(with_state(|state| state.elements[element].id))
+                            }
+                            None => target,
+                        };
                         self.route_keydown(
                             focused,
                             Some(window),
@@ -11716,7 +11730,7 @@ impl Runtime {
                             code,
                             modifiers,
                             repeat,
-                            target,
+                            event_target,
                         )?
                     }
                 }
@@ -12084,6 +12098,8 @@ impl Runtime {
             if with_state(|state| state.element_local(element).is_composing()) {
                 return Err(MountError::Component("text input is composing"));
             }
+            let tree = with_state(|state| state.tree_for_element(element));
+            let reveal_before = tree.map(|tree| with_state(|state| state.reveal_probe(tree)));
             let Some((event_id, event)) =
                 with_state(|state| state.take_element_event(element, EventKind::Input))
             else {
@@ -12114,8 +12130,12 @@ impl Runtime {
                 self.drain_turn_state(&mut report);
                 return Ok(report);
             }
-            report.mark_changed();
-            self.finish_turn_plain(&mut report);
+            // 整体替换也会移动 caret；只有收尾提交了新 revision 才是呈现
+            // 变化，未发布的本地状态不请求显露。
+            if self.finish_turn_committed(&mut report) {
+                report.mark_changed();
+                finish_reveal(&mut report, tree, reveal_before.as_ref());
+            }
             Ok(report)
         })
     }
@@ -12368,13 +12388,16 @@ impl Runtime {
             finish_reveal(&mut report, tree, reveal_before.as_ref());
             return Ok(report);
         }
-        if let Err(error) = self.finish_command() {
-            with_state(|state| abort_text_dispatch_if_current(state, node, element));
-            report.push_error(turn_error_from_mount(error));
-            self.drain_turn_state(&mut report);
-            finish_reveal(&mut report, tree, reveal_before.as_ref());
-            return Ok(report);
-        }
+        let committed = match self.finish_command_changed() {
+            Ok(committed) => committed,
+            Err(error) => {
+                with_state(|state| abort_text_dispatch_if_current(state, node, element));
+                report.push_error(turn_error_from_mount(error));
+                self.drain_turn_state(&mut report);
+                finish_reveal(&mut report, tree, reveal_before.as_ref());
+                return Ok(report);
+            }
+        };
         // 结算可能卸载这个输入；只有同一个 NodeId 仍是占用者时才夹取偏移。
         with_state(|state| {
             if state.element_is_current(element, node) {
@@ -12382,7 +12405,11 @@ impl Runtime {
             }
         });
         self.record_text_edit(node, element, before, kind);
-        report.mark_changed();
+        // 编辑的本地状态已经标脏；只有收尾真的提交了新 revision 才是呈现
+        // 变化。
+        if committed {
+            report.mark_changed();
+        }
         self.drain_turn_state(&mut report);
         finish_reveal(&mut report, tree, reveal_before.as_ref());
         Ok(report)
@@ -12511,12 +12538,16 @@ impl Runtime {
                     }
                 });
             }
-            if let Err(error) = self.finish_command() {
-                report.push_error(turn_error_from_mount(error));
-                if !failed {
-                    with_state(|state| abort_text_dispatch_if_current(state, node, element));
+            let committed = match self.finish_command_changed() {
+                Ok(committed) => committed,
+                Err(error) => {
+                    report.push_error(turn_error_from_mount(error));
+                    if !failed {
+                        with_state(|state| abort_text_dispatch_if_current(state, node, element));
+                    }
+                    false
                 }
-            }
+            };
             if failed {
                 self.drain_turn_state(&mut report);
                 finish_reveal(&mut report, tree, reveal_before.as_ref());
@@ -12543,7 +12574,11 @@ impl Runtime {
                     }
                 }
             });
-            report.mark_changed();
+            // 撤销/重做通过一次派发写回目标状态；只有收尾提交了新 revision
+            // 才是呈现变化。
+            if committed {
+                report.mark_changed();
+            }
             self.drain_turn_state(&mut report);
             finish_reveal(&mut report, tree, reveal_before.as_ref());
             Ok(report)
@@ -12571,6 +12606,9 @@ impl Runtime {
             with_state(|state| {
                 state.require_enabled_text_input(node, element, NodeOperation::CompositionStart)
             })?;
+            let tree = with_state(|state| state.tree_for_element(element));
+            let reveal_before = tree.map(|tree| with_state(|state| state.reveal_probe(tree)));
+            let revision = tree.map(|tree| self.tree_revision(tree));
             let (caret, selection) = with_state(|state| {
                 let LocalState::TextInput(editor) = state.element_local_mut(element) else {
                     unreachable!("require_enabled_text_input validated the input");
@@ -12613,7 +12651,15 @@ impl Runtime {
             }
             report.set_outcome(payload.is_consumed(), payload.prevents_default());
             with_state(|state| state.phase = Phase::Idle);
-            self.finish_turn_plain(&mut report);
+            self.finish_turn(&mut report);
+            // 与 keydown/焦点命令相同：只有提交了新 revision 的树才请求显露。
+            let committed = match (tree, revision) {
+                (Some(tree), Some(revision)) => self.tree_revision(tree) != revision,
+                _ => true,
+            };
+            if committed {
+                finish_reveal(&mut report, tree, reveal_before.as_ref());
+            }
             Ok(report)
         })
     }
@@ -12641,6 +12687,9 @@ impl Runtime {
             with_state(|state| {
                 state.require_enabled_text_input(node, element, NodeOperation::CompositionUpdate)
             })?;
+            let tree = with_state(|state| state.tree_for_element(element));
+            let reveal_before = tree.map(|tree| with_state(|state| state.reveal_probe(tree)));
+            let revision = tree.map(|tree| self.tree_revision(tree));
             let (caret, selection) = with_state(|state| {
                 let LocalState::TextInput(editor) = state.element_local_mut(element) else {
                     unreachable!("require_enabled_text_input validated the input");
@@ -12681,7 +12730,15 @@ impl Runtime {
             }
             report.set_outcome(payload.is_consumed(), payload.prevents_default());
             with_state(|state| state.phase = Phase::Idle);
-            self.finish_turn_plain(&mut report);
+            self.finish_turn(&mut report);
+            // 与 keydown/焦点命令相同：只有提交了新 revision 的树才请求显露。
+            let committed = match (tree, revision) {
+                (Some(tree), Some(revision)) => self.tree_revision(tree) != revision,
+                _ => true,
+            };
+            if committed {
+                finish_reveal(&mut report, tree, reveal_before.as_ref());
+            }
             Ok(report)
         })
     }
@@ -12725,20 +12782,23 @@ impl Runtime {
                     return Err(error);
                 }
             };
-            if let Err(error) = self.leave_event_phase() {
-                // 组合结束/`on:input` 的处理器报告已经写进 `report`；收尾
-                // flush 的错误与 `input()`/`apply_text_edit` 一样并入同一
-                // 份报告，不能把已记录的 HandlerFailed/HandlerPanicked 丢掉。
-                // 处理器 panic 已经放弃过这次派发时不能再次放弃：那会丢掉
-                // 更早的待结算编辑记录。
-                if !abandoned {
-                    with_state(|state| abort_text_dispatch_if_current(state, node, element));
+            let committed = match self.leave_event_phase_changed() {
+                Ok(committed) => committed,
+                Err(error) => {
+                    // 组合结束/`on:input` 的处理器报告已经写进 `report`；
+                    // 收尾 flush 的错误与 `input()`/`apply_text_edit` 一样
+                    // 并入同一份报告，不能把已记录的 HandlerFailed/
+                    // HandlerPanicked 丢掉。处理器 panic 已经放弃过这次派发
+                    // 时不能再次放弃：那会丢掉更早的待结算编辑记录。
+                    if !abandoned {
+                        with_state(|state| abort_text_dispatch_if_current(state, node, element));
+                    }
+                    report.push_error(turn_error_from_mount(error));
+                    self.drain_turn_state(&mut report);
+                    finish_reveal(&mut report, tree, probe_before.as_ref());
+                    return Ok(report);
                 }
-                report.push_error(turn_error_from_mount(error));
-                self.drain_turn_state(&mut report);
-                finish_reveal(&mut report, tree, probe_before.as_ref());
-                return Ok(report);
-            }
+            };
             if abandoned {
                 // 与 `apply_text_edit` 的 panic 路径一致：派发已被放弃，收尾
                 // 刷新把编辑器带回最后已提交值；这次编辑不再夹取偏移、记入
@@ -12755,7 +12815,10 @@ impl Runtime {
             if let Some(before) = before {
                 self.record_text_edit(node, element, before, EditKind::Boundary);
             }
-            report.mark_changed();
+            // 与文本编辑相同：只有收尾提交了新 revision 才是呈现变化。
+            if committed {
+                report.mark_changed();
+            }
             self.drain_turn_state(&mut report);
             finish_reveal(&mut report, tree, probe_before.as_ref());
             Ok(report)
@@ -12783,6 +12846,9 @@ impl Runtime {
                 state.require_text_input(node, element, NodeOperation::CompositionCancel)?;
                 state.require_composing_text_input(node, element, NodeOperation::CompositionCancel)
             })?;
+            let tree = with_state(|state| state.tree_for_element(element));
+            let reveal_before = tree.map(|tree| with_state(|state| state.reveal_probe(tree)));
+            let revision = tree.map(|tree| self.tree_revision(tree));
             let _phase = self.enter_event_phase();
             if let Err(error) = self.cancel_composition(node, element) {
                 with_state(|state| state.phase = Phase::Idle);
@@ -12790,7 +12856,15 @@ impl Runtime {
             }
             let mut report = TurnReport::default();
             with_state(|state| state.phase = Phase::Idle);
-            self.finish_turn_plain(&mut report);
+            self.finish_turn(&mut report);
+            // 与 keydown/焦点命令相同：只有提交了新 revision 的树才请求显露。
+            let committed = match (tree, revision) {
+                (Some(tree), Some(revision)) => self.tree_revision(tree) != revision,
+                _ => true,
+            };
+            if committed {
+                finish_reveal(&mut report, tree, reveal_before.as_ref());
+            }
             Ok(report)
         })
     }
@@ -12971,6 +13045,7 @@ impl Runtime {
             let event = with_state(|state| state.take_element_event(element, EventKind::Change));
             let mut change = ChangeEvent::new(source, node, value);
             let mut report = TurnReport::default();
+            let mut default_applied = false;
             if let Some((event_id, event)) = event {
                 with_state(|state| {
                     state.phase = Phase::Event;
@@ -12982,15 +13057,17 @@ impl Runtime {
                 with_state(|state| state.phase = Phase::Idle);
                 if !stop && !change.is_consumed() && !change.prevents_default() {
                     with_state(|state| state.update_local(element, LocalUpdate::Change(value)));
+                    default_applied = true;
                 }
             } else if !change.is_consumed()
                 && !change.prevents_default()
                 && !self.turn_budget_exceeded()
             {
                 with_state(|state| state.update_local(element, LocalUpdate::Change(value)));
+                default_applied = true;
             }
             report.set_outcome(change.is_consumed(), change.prevents_default());
-            self.finish_turn_plain(&mut report);
+            let committed = self.finish_turn_committed(&mut report);
             // 结算可能把行移出当前过滤或卸载整棵子树；只有同一个 NodeId 仍
             // 挂载时才读取本地状态，否则槽位可能已被复用。
             let after = with_state(|state| {
@@ -13002,7 +13079,10 @@ impl Runtime {
                     _ => None,
                 }
             });
-            if after != Some(before) {
+            let local_changed = after != Some(before);
+            // 本 turn 的提交要区分来源：本地默认切换被受控绑定重新对齐时，
+            // 已提交呈现没有变化；其余提交（处理器的可见写入）必须报告。
+            if committed && (local_changed || !default_applied) {
                 report.mark_changed();
             }
             finish_reveal(&mut report, tree, reveal_before.as_ref());
@@ -13096,13 +13176,21 @@ impl Runtime {
                 }
                 report.set_outcome(true, false);
                 with_state(|state| state.phase = Phase::Idle);
-                self.finish_turn_plain(&mut report);
+                self.finish_turn(&mut report);
                 finish_reveal(&mut report, tree, reveal_before.as_ref());
                 return Ok(report);
             }
             let (event_id, event) =
                 self.take_node_event(node, element, EventKind::KeyDown, NodeOperation::KeyDown)?;
-            let mut key_event = KeyEvent::new(key);
+            // 直接原语的路由节点就是 handler 的 target；它与路由 keydown
+            // 的节点目标一致，不能沿用 `KeyEvent::new` 的 App 初始目标。
+            let mut key_event = KeyEvent::with_details(
+                key,
+                Code::Other(0),
+                Modifiers::new(false, false, false, false),
+                false,
+                EventTarget::Node(node),
+            );
             let outcome = invoke_event(event_id, event, |event| match event {
                 Event::KeyDown(handler) => handler(&mut key_event),
                 _ => HandlerOutcome::Ok,
@@ -13124,7 +13212,7 @@ impl Runtime {
                 key_event.prevents_default(),
             );
             with_state(|state| state.phase = Phase::Idle);
-            self.finish_turn_plain(&mut report);
+            self.finish_turn(&mut report);
             finish_reveal(&mut report, tree, reveal_before.as_ref());
             Ok(report)
         })
@@ -13204,11 +13292,22 @@ impl Runtime {
                     reason: "node is not focused",
                 });
             }
+            let before = with_state(|state| state.reveal_probe(tree));
+            let revision = self.tree_revision(tree);
             let mut report = TurnReport::default();
             // blur 的 handler 与收尾 flush 失败都进入报告；入口不再把它们
             // 变成命令派发错误。
             let result = self.move_focus(tree, None);
-            self.finish_focus_turn(&mut report, result);
+            let turn_published = self.finish_focus_turn(&mut report, result);
+            // 与 `focus_node` 相同：只有提交了新 revision 的树才请求显露。
+            if self.tree_revision(tree) != revision {
+                finish_reveal(&mut report, Some(tree), Some(&before));
+            }
+            // 焦点真的清除了且收尾完成发布才算呈现变化；失败的收尾没有
+            // 可用的新帧。
+            if turn_published && report.reveal().focus_changed() {
+                report.mark_changed();
+            }
             Ok(report)
         })
     }
@@ -13227,8 +13326,16 @@ impl Runtime {
             let Some(tree) = with_state(|state| state.active_tree_key()) else {
                 return Ok(report);
             };
+            let before = with_state(|state| state.reveal_probe(tree));
+            let revision = self.tree_revision(tree);
             let result = self.move_focus(tree, None);
-            self.finish_focus_turn(&mut report, result);
+            let turn_published = self.finish_focus_turn(&mut report, result);
+            if self.tree_revision(tree) != revision {
+                finish_reveal(&mut report, Some(tree), Some(&before));
+            }
+            if turn_published && report.reveal().focus_changed() {
+                report.mark_changed();
+            }
             Ok(report)
         })
     }
@@ -13274,11 +13381,20 @@ impl Runtime {
             if !with_state(|state| state.window_live_in_tree(window)) {
                 return Err(WindowError::Stale);
             }
+            let tree = TreeSlot::Window(window.key);
+            let before = with_state(|state| state.reveal_probe(tree));
+            let revision = self.tree_revision(tree);
             let mut report = TurnReport::default();
             // fire_blur 暂存的 HandlerFailed/HandlerPanicked 与收尾失败都进入
             // 同一报告；失败的阶段决定 `finish_focus_turn` 是否补一次刷新。
-            let result = self.move_focus(TreeSlot::Window(window.key), None);
-            self.finish_focus_turn(&mut report, result);
+            let result = self.move_focus(tree, None);
+            let turn_published = self.finish_focus_turn(&mut report, result);
+            if self.tree_revision(tree) != revision {
+                finish_reveal(&mut report, Some(tree), Some(&before));
+            }
+            if turn_published && report.reveal().focus_changed() {
+                report.mark_changed();
+            }
             Ok(report)
         })
     }
@@ -13372,16 +13488,23 @@ impl Runtime {
             (false, Some(index)) => index - 1,
             (false, None) => order.len() - 1,
         };
+        let before = with_state(|state| state.reveal_probe(tree));
+        let revision = self.tree_revision(tree);
         let mut report = TurnReport::default();
         // Tab/方向键的焦点移动同样把收尾失败留在报告里；宿主键盘入口
         // 只把报告错误转成诊断，不再当成 target 失效吞掉。
         let result = self.move_focus(tree, Some(order[index]));
         let flush_failed = result.is_err();
-        let stalled = matches!(&result, Err(FocusFlushError::Stalled(_)));
         let turn_published = self.finish_focus_turn(&mut report, result);
-        if stalled && turn_published {
-            // Stalled 的补发刷新实际发布了焦点；route_keydown 因为
-            // `flush_failed` 跳过了自己的 finish_turn，这里补上 changed。
+        // 与 `focus_node` 相同：失败刷新在 `refresh_tree_once` 里提交的
+        // 焦点仍进入已提交快照；刷新之前的失败没有新帧，不请求显露。
+        if self.tree_revision(tree) != revision {
+            finish_reveal(&mut report, Some(tree), Some(&before));
+        }
+        // 只有真的换了焦点且收尾完成发布才算呈现变化；只有一个可聚焦
+        // 控件时目标就是当前焦点，不推进 revision，也不报告 changed。
+        // Stalled 的补发刷新成功时同样由这次提交置位。
+        if turn_published && report.reveal().focus_changed() {
             report.mark_changed();
         }
         Ok((report, flush_failed))
@@ -13653,9 +13776,10 @@ impl Runtime {
         with_state(|state| state.turn.draining_intents = false);
     }
 
-    fn leave_event_phase(&mut self) -> Result<(), MountError> {
+    /// 回到 Idle 并收尾，报告本次收尾是否提交了新的树 revision。
+    fn leave_event_phase_changed(&mut self) -> Result<bool, MountError> {
         with_state(|state| state.phase = Phase::Idle);
-        self.finish_command()
+        self.finish_command_changed()
     }
 
     fn finish_command(&mut self) -> Result<(), MountError> {
@@ -13666,13 +13790,26 @@ impl Runtime {
     /// 批次 flush 后把错误收进同一个 turn 报告；公开原语不再把它变成
     /// 会话级 `DispatchError::Command`。
     fn finish_turn(&mut self, report: &mut TurnReport) {
-        match self.finish_command_changed() {
-            Ok(true) => report.mark_changed(),
-            Ok(false) => {}
-            Err(error) => report.push_error(turn_error_from_mount(error)),
+        if self.finish_turn_committed(report) {
+            report.mark_changed();
         }
+    }
+
+    /// 普通收尾并报告本次收尾是否提交了新的树 revision；不直接改 `changed`。
+    ///
+    /// 供需要把自己的可见性判断与提交合并的入口使用：change 的本地默认
+    /// 可能被受控绑定重新对齐，这类提交不改变已提交的呈现。
+    fn finish_turn_committed(&mut self, report: &mut TurnReport) -> bool {
+        let committed = match self.finish_command_changed() {
+            Ok(committed) => committed,
+            Err(error) => {
+                report.push_error(turn_error_from_mount(error));
+                false
+            }
+        };
         self.drain_turn_state(report);
         self.drain_queued_intents(report);
+        committed
     }
 
     fn finish_turn_plain(&mut self, report: &mut TurnReport) {

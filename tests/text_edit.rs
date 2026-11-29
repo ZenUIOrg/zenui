@@ -479,3 +479,38 @@ fn label_helpers_keep_their_whole_value_replacement() {
     assert_eq!(inputs.get(), 1, "set_caret dispatches no input");
     assert!(!app.set_caret("missing", 2));
 }
+
+#[test]
+fn undo_and_redo_report_the_change_they_publish() {
+    let (mut app, _inputs, editor) = editor();
+    app.focus("editor").expect("focus the editor");
+    app.set_caret_node(editor, 4).expect("caret at the end");
+    app.type_text_node(editor, "X").expect("type");
+
+    let undo = app.undo_node(editor).expect("undo the insertion");
+    assert!(
+        undo.changed(),
+        "undo writes the previous value through one on:input"
+    );
+    assert!(
+        undo.reveal().caret_changed(),
+        "undo restores the pre-edit caret"
+    );
+
+    let empty = app.undo_node(editor).expect("undo without entries");
+    assert!(!empty.changed(), "an empty undo stack is a silent no-op");
+    assert!(!empty.reveal().needs_reveal());
+
+    let redo = app.redo_node(editor).expect("redo the insertion");
+    assert!(redo.changed(), "redo writes the committed value again");
+    assert!(redo.reveal().caret_changed());
+}
+
+#[test]
+fn a_no_op_edit_reports_no_change() {
+    let (mut app, _inputs, editor) = editor();
+    app.set_caret_node(editor, 0).expect("caret at the start");
+    let report = app.backspace_node(editor).expect("start is a no-op");
+    assert!(!report.changed(), "a rejected reducer is not a change");
+    assert!(!report.reveal().needs_reveal());
+}
