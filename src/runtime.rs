@@ -1289,8 +1289,14 @@ struct SessionState {
 /// flush 已经消费的前缀。结构/工厂执行中产生的新提交留给下一次 flush 的
 /// step 0（与重新执行结构遍历相比，这是不丢删除行的最小正确行为）。
 ///
-/// `updated` 记录事务对存活行发起过的 `update`，包含相等写入——它们不产生
-/// 净变化，但文本输入的 `value` 绑定需要据此结算本地编辑。
+/// `updated` 记录事务对开始前已存活的行发起过的 `update`，包含相等写入——
+/// 它们不产生净变化，但文本输入的 `value` 绑定需要据此结算本地编辑。同一
+/// 事务内先插入后更新的行由 `changes.inserted` 表达，不在 `updated` 中。
+///
+/// 写尝试每份记录只应用一次：flush step 0 推进尝试代数后立即清空该切片，
+/// 失败的 flush 只保留 `changes`/`removed` 供重试（[`PendingChanges::entries_mut`]）。
+/// 否则重试会把过期尝试再推进一次，让失败 turn 之后的编辑误判为“本 turn
+/// 的处理器写过”。
 struct PendingEntry {
     store: StoreId,
     changes: ChangeSet,
@@ -1340,10 +1346,19 @@ impl PendingChanges {
 
     /// 每次提交的 Store 归属、净变化与更新行；字段失效按精确
     /// `(row, field)` 应用，更新行按写尝试推进编辑器代数。
-    fn entries(&self) -> impl Iterator<Item = (StoreId, &ChangeSet, &[RowId])> + '_ {
-        self.log
-            .iter()
-            .map(|entry| (entry.store, &entry.changes, entry.updated.as_slice()))
+    ///
+    /// 调用方应用完更新行后必须清空该切片。flush 失败时整条日志保留供
+    /// 重试，但写尝试不能被重试再应用一次——`changes` 与 `removed` 的重试
+    /// 只负责让绑定再次求值，不应让尝试代数越过后续 turn 的派发快照。
+    fn entries_mut(&mut self) -> impl Iterator<Item = (StoreId, &ChangeSet, &mut Vec<RowId>)> + '_ {
+        self.log.iter_mut().map(|entry| {
+            let PendingEntry {
+                store,
+                changes,
+                updated,
+            } = entry;
+            (*store, &*changes, updated)
+        })
     }
 
     fn mark(&self) -> usize {
@@ -3280,6 +3295,9 @@ impl State {
     }
 
     /// 节点卸载时移除它登记的全部消费者边与脏标记。
+    ///
+    /// 最后一条编辑器边随节点一起离开时，该字段的写尝试不再有读者，立即
+    /// 回收；Store 可能在卸载后继续存活，不能只依赖行删除清理。
     pub(crate) fn unregister_node_consumers(&mut self, tree: TreeKey, node: NodeRef) {
         if let Some(keys) = self.consumer_nodes.remove(&(tree, node)) {
             for key in keys {
@@ -3289,6 +3307,7 @@ impl State {
                         self.consumer_edges.remove(&key);
                     }
                 }
+                self.release_unobserved_field_history(key);
             }
         }
         self.dirty_value_nodes.remove(&(tree, node));
@@ -7865,11 +7884,14 @@ impl Runtime {
         let todo_store = state_rc.borrow().todo_store.id();
         let pending = Rc::clone(&state_rc.borrow().pending);
         {
-            let pending = pending.borrow();
+            let mut pending = pending.borrow_mut();
             let mut state = state_rc.borrow_mut();
             let runtime = state.id;
-            for (store, changes, updated) in pending.entries() {
+            for (store, changes, updated) in pending.entries_mut() {
                 if store == todo_store {
+                    // Todo 的别名尝试在 finish_transaction 中同步记录；
+                    // 这里仍消费掉更新的行，失败重试才不会再应用一次。
+                    updated.clear();
                     continue;
                 }
                 for (row, field) in &changes.fields {
@@ -7883,8 +7905,11 @@ impl Runtime {
                 }
                 if let Some(fields) = state.store_field_ids(store) {
                     // 更新尝试覆盖相等写入：字段值没变时净变化为空，但
-                    // 挂载的文本输入仍要把本地编辑结算到已提交值。
-                    for row in updated {
+                    // 挂载的文本输入仍要把本地编辑结算到已提交值。尝试只
+                    // 推进一次：失败的 flush 保留这条提交的净变化供重试，
+                    // 重试却不能再次推进尝试代数，否则失败 turn 之后的
+                    // 编辑会被过期尝试误判为“本 turn 处理器写过”。
+                    for row in updated.iter() {
                         for field in fields.iter() {
                             state.note_field_write_attempt(crate::node::FieldKey::new(
                                 runtime,
@@ -7911,6 +7936,7 @@ impl Runtime {
                         }
                     }
                 }
+                updated.clear();
                 state.queue_row_purge(&changes.removed);
             }
         }
@@ -7929,7 +7955,8 @@ impl Runtime {
         self.settle_focus()?;
         // step 6：flush 完整结束后才丢弃本次消费的提交。提前返回的错误帧
         // 保留 PendingChanges；flush 执行中（结构/工厂）产生的提交也保留到
-        // 下一次 flush 的 step 0，下一次 flush 仍能看到这些删除行。
+        // 下一次 flush 的 step 0，下一次 flush 仍能看到这些删除行。写尝试
+        // 在 step 0 已应用并清空，重试只重放净变化，不再推进尝试代数。
         self.state
             .borrow()
             .pending

@@ -309,6 +309,267 @@ fn deleting_a_row_faults_mounted_bindings_and_keeps_the_last_value() {
     assert_eq!(editor_text(&app, "fixed editor").as_deref(), Some("alpha"));
 }
 
+/// 失败 flush 之后的重试不能再次推进字段尝试代数。
+///
+/// turn 1 处理器做一次等值 `store.update`，随后 flush 在 memo 结算阶段因
+/// 非法 `Signal::set` 以 Context 错误结束：值阶段没有运行，`PendingChanges`
+/// 保留这条提交。turn 2 用户输入一个字符，`on:input` 不写模型。过期尝试
+/// 若在重试时再推进一次，派发时记录的代数就会显得“处理器写过”，编辑器
+/// 会被结算回旧值；投递滞后规则要求保留刚输入的文字。
+#[component]
+fn FailedFlushNotes(store: RowStore<Note>, row: RowId) -> MountResult<MountPlan> {
+    let rows = store.rows(AllNotes)?;
+    let trip = signal(false);
+    let sink = signal(0u32);
+    let trip_label = memo(move || {
+        let tripped = trip.get();
+        if tripped {
+            // Memo 阶段写 Signal 是非法写入：本轮 flush 在值阶段之前失败。
+            sink.set(0);
+        }
+        if tripped {
+            String::from("tripped")
+        } else {
+            String::from("idle")
+        }
+    });
+    let write = store.clone();
+    view! {
+        <view>
+            <text aria:label="trip label">{trip_label}</text>
+            <button aria:label="trip" on:click={move || {
+                write
+                    .update(row, |note| note.text = String::from("alpha"))
+                    .expect("equal write");
+                trip.set(true);
+            }}>"Trip"</button>
+            <For each={rows} key={|note: &Note| note.key}>
+                {move |row: RowView<Note>| view! {
+                    <text-input
+                        aria:label={once(format!("editor {}", row.key()))}
+                        value={row.field::<String>(TEXT)}
+                        on:input={move |_value: String| {}}
+                    />
+                }}
+            </For>
+        </view>
+    }
+}
+
+#[test]
+fn a_failed_flush_does_not_reapply_the_update_attempt() {
+    let store = note_store();
+    let row = insert(&store, note(1, "alpha"));
+    let mut app = Runtime::new();
+    app.mount({
+        let store = store.clone();
+        move || view! { <FailedFlushNotes store={store} row={row} /> }
+    })
+    .expect("mount the note list");
+    let node = editor_node(&app, "editor 1");
+    app.focus_node(node).expect("focus the editor");
+    app.set_caret_node(node, 5).expect("caret at the end");
+
+    let report = app
+        .click_label("trip")
+        .expect("the flush error is contained in the turn report");
+    assert!(
+        matches!(
+            report.errors(),
+            [TurnError::ActionFailed(MountError::Context {
+                operation: "Signal::set",
+                ..
+            })]
+        ),
+        "the failed flush is reported before the value stage: {:?}",
+        report.errors()
+    );
+    assert_eq!(editor_text(&app, "editor 1").as_deref(), Some("alpha"));
+
+    let report = app
+        .type_text_node(node, "X")
+        .expect("type into the mounted editor");
+    assert!(
+        report.errors().is_empty(),
+        "the retry flush completes: {:?}",
+        report.errors()
+    );
+    assert_eq!(
+        editor_text(&app, "editor 1").as_deref(),
+        Some("alphaX"),
+        "the stale attempt must not settle the edit: delivery lag keeps the typed text"
+    );
+    assert_eq!(text_of(&app, "trip label"), "tripped");
+}
+
+/// 只有编辑器绑定的组件：删除行后 `MissingRow` 只能来自编辑器本身。
+#[component]
+fn LoneNoteEditor(field: Field<String>) -> MountResult<MountPlan> {
+    view! {
+        <view>
+            <text-input
+                aria:label="lone editor"
+                value={field}
+                on:input={move |_value: String| {}}
+            />
+        </view>
+    }
+}
+
+#[test]
+fn a_lone_mounted_editor_reports_a_deleted_row_and_keeps_its_value() {
+    let store = note_store();
+    let row = insert(&store, note(1, "alpha"));
+    let mut app = Runtime::new();
+    {
+        let store = store.clone();
+        app.mount(move || {
+            let field = store.field::<String>(row, TEXT);
+            view! { <LoneNoteEditor field={field} /> }
+        })
+        .expect("mount the lone editor");
+    }
+    assert_eq!(editor_text(&app, "lone editor").as_deref(), Some("alpha"));
+
+    store.remove(row).expect("delete the row");
+    let report = app.refresh().expect("the deletion reaches the lone editor");
+    let faults = field_faults(&report);
+    assert!(
+        faults.contains(&FieldError::MissingRow(row)),
+        "the editor alone must report the missing row: {faults:?}"
+    );
+    assert_eq!(
+        editor_text(&app, "lone editor").as_deref(),
+        Some("alpha"),
+        "the mounted editor keeps the last committed value"
+    );
+
+    let report = app.refresh().expect("the faulting editor retries");
+    assert!(
+        field_faults(&report).contains(&FieldError::MissingRow(row)),
+        "the lone editor keeps retrying the deleted row"
+    );
+    assert_eq!(editor_text(&app, "lone editor").as_deref(), Some("alpha"));
+}
+
+/// 同一行的两个字段：编辑器的 `on:input` 只写另一个字段。
+#[component]
+fn CrossFieldEditor(store: RowStore<Note>, row: RowId) -> MountResult<MountPlan> {
+    let text = store.field::<String>(row, TEXT);
+    let pinned = store.field::<bool>(row, PINNED);
+    let pinned_label = memo(move || {
+        if pinned.get().unwrap_or(false) {
+            String::from("pinned")
+        } else {
+            String::from("unpinned")
+        }
+    });
+    let write = store.clone();
+    view! {
+        <view>
+            <text-input
+                aria:label="cross editor"
+                value={text}
+                on:input={move |_value: String| {
+                    write
+                        .update(row, |note| note.pinned = !note.pinned)
+                        .expect("write the other field");
+                }}
+            />
+            <text aria:label="pinned label">{pinned_label}</text>
+        </view>
+    }
+}
+
+#[test]
+fn a_same_turn_update_of_another_field_settles_the_editor() {
+    let store = note_store();
+    let row = insert(&store, note(1, "alpha"));
+    let mut app = Runtime::new();
+    app.mount({
+        let store = store.clone();
+        move || view! { <CrossFieldEditor store={store} row={row} /> }
+    })
+    .expect("mount the cross-field editor");
+    assert_eq!(editor_text(&app, "cross editor").as_deref(), Some("alpha"));
+    assert_eq!(text_of(&app, "pinned label"), "unpinned");
+    let node = editor_node(&app, "cross editor");
+    app.focus_node(node).expect("focus the editor");
+    app.set_caret_node(node, 5).expect("caret at the end");
+
+    app.type_text_node(node, "X")
+        .expect("the handler updates the other field");
+
+    assert_eq!(
+        text_of(&app, "pinned label"),
+        "pinned",
+        "the other field's binding observes the update"
+    );
+    assert_eq!(
+        editor_text(&app, "cross editor").as_deref(),
+        Some("alpha"),
+        "row-grained attempts settle an editor whose own field did not change"
+    );
+}
+
+/// 组件自己的 Store 与编辑器；隐藏分支会先卸载编辑器，再释放 Store。
+#[component]
+fn OwnedStoreEditor() -> MountResult<MountPlan> {
+    let store = note_store();
+    let row = insert(&store, note(1, "alpha"));
+    let text = store.field::<String>(row, TEXT);
+    let write = store.clone();
+    view! {
+        <view>
+            <button aria:label="equal write" on:click={move || {
+                write
+                    .update(row, |note| note.text = String::from("alpha"))
+                    .expect("equal write");
+            }}>"Write"</button>
+            <text-input
+                aria:label="owned editor"
+                value={text}
+                on:input={move |_value: String| {}}
+            />
+        </view>
+    }
+}
+
+#[component]
+fn OwnedStoreHost() -> MountResult<MountPlan> {
+    let visible = signal(true);
+    view! {
+        <view>
+            <button aria:label="hide owned" on:click={move || visible.set(false)}>"Hide"</button>
+            <Show when={visible}><OwnedStoreEditor /></Show>
+        </view>
+    }
+}
+
+#[test]
+fn unmounting_the_last_editor_releases_the_attempt_entry() {
+    let mut app = Runtime::new();
+    app.mount(|| view! { <OwnedStoreHost /> })
+        .expect("mount the owned store");
+    assert_eq!(app.storage_report().field_write_entries, 0);
+
+    app.click_label("equal write")
+        .expect("the equal write commits");
+    assert_eq!(
+        app.storage_report().field_write_entries,
+        1,
+        "the mounted editor observes the write attempt"
+    );
+
+    app.click_label("hide owned")
+        .expect("unmount the editor and its store");
+    assert_eq!(
+        app.storage_report().field_write_entries,
+        0,
+        "the last editor consumer releases the attempt entry"
+    );
+}
+
 #[test]
 fn same_key_reinsertion_never_resolves_the_old_handles() {
     let store = note_store();

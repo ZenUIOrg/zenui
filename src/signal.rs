@@ -900,6 +900,37 @@ impl crate::runtime::State {
         self.note_field_key_write(key);
     }
 
+    /// 最后一个编辑器消费者离开后释放该字段的写尝试代数。
+    ///
+    /// 通用行字段的尝试条目按 `StoreId + RowId + FieldId` 记录，只在有编辑器
+    /// 消费者时创建；行删除由 [`Self::purge_row_history`] 在值阶段之后清理。
+    /// 控件卸载、分支移除与窗口关闭是另一条结束路径：Store 可能仍然存活，
+    /// 条目却不再有读者。节点卸载时在最后一条编辑器边消失后同步回收，
+    /// `field_writes` 因此不会随已释放 Store 的字段历史常驻到 runtime 结束。
+    ///
+    /// 失效代数还服务普通值绑定，只有该键不再有任何消费者边时才一并回收：
+    /// 仍有绑定在求值时，删除会让绑定槽记录的代数与新分配的值产生歧义。
+    pub(crate) fn release_unobserved_field_history(&mut self, key: DepKey) {
+        let DepKey::Field(field) = key else {
+            return;
+        };
+        let has_editor = self.consumer_edges.get(&key).is_some_and(|edges| {
+            edges
+                .iter()
+                .any(|consumer| consumer.kind() == crate::node::ConsumerKind::Editor)
+        });
+        if !has_editor {
+            self.field_writes.remove(&field);
+        }
+        if self
+            .consumer_edges
+            .get(&key)
+            .is_none_or(|edges| edges.is_empty())
+        {
+            self.write_epochs.remove(&key);
+        }
+    }
+
     /// 把删除行的写入历史留到本次值阶段之后丢弃。
     ///
     /// 删除提交先推进字段代数，保留的绑定本帧才能读到 `FieldMissing`；历史
