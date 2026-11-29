@@ -13,7 +13,7 @@ runtime 全局唯一的窗口激活令牌 `{ slot, generation }`；slot 单调�
 _Avoid_: window handle, catalog key
 
 **Application owner**:
-归属应用而不是某个窗口的 owner 0；`Runtime::setup` 创建的 Signal、Memo 与 Store 在窗口关闭后仍保留，`Runtime::app_owner()` 返回它的公开 `Owner` 身份。owner 0 随 Runtime 存活，不在窗口关闭或 `quit` 时 dispose，因此登记在它上面的 cleanup 目前不会运行（见 #399）。
+归属应用而不是某个窗口的 owner 0；`Runtime::setup` 创建的 Signal、Memo 与 Store 在窗口关闭后仍保留，`Runtime::app_owner()` 返回它的公开 `Owner` 身份。owner 0 随 Runtime 存活，窗口关闭不释放它；`Runtime::quit` 结束会话时释放它并恰好运行一次登记在它上面的 cleanup。
 _Avoid_: global state, app singleton
 
 **Application session**:
@@ -153,7 +153,7 @@ Signal/Memo 创建被拒绝的 typed 原因：`NoRuntime`（仅显式入口；�
 _Avoid_: creation panic, context error (for creation)
 
 **Cleanup**:
-`on_cleanup` 在挂载期登记的 owner 收尾回调。同层按登记逆序执行，子 owner 先于父；全部 cleanup 在资源释放前运行，因此可以读取本 owner 仍存活的 Signal/Memo。创建 Signal/Memo 被拒绝为 `CreationError::Cleanup`（隐式入口经 turn/flush 错误通道，窗口关闭时经 `WindowError::Creation`；显式入口直接返回），写入按 Context 错误上报；单条 panic 收敛为 `RuntimeDiagnostic::CleanupPanicked`，后续回调继续。在某个 turn 的结算内发生的 panic 同时作为 `TurnError::CleanupPanicked` 进入该 turn 的报告。应用 owner 的 cleanup 不在窗口关闭或 `quit` 时运行（#399）；失败的 `setup`/根挂载只回滚本次尝试登记到应用 owner 的资源与 cleanup。见 [ADR-0027](docs/adr/0027-reactive-slot-recycling-and-cleanup.md)。
+`on_cleanup` 在挂载期登记的 owner 收尾回调。同层按登记逆序执行，子 owner 先于父；全部 cleanup 在资源释放前运行，因此可以读取本 owner 仍存活的 Signal/Memo。创建 Signal/Memo 被拒绝为 `CreationError::Cleanup`（隐式入口经 turn/flush 错误通道，窗口关闭时经 `WindowError::Creation`；显式入口直接返回），写入按 Context 错误上报；单条 panic 收敛为 `RuntimeDiagnostic::CleanupPanicked`，后续回调继续。在某个 turn 的结算内发生的 panic 同时作为 `TurnError::CleanupPanicked` 进入该 turn 的报告。释放批次在 State 借用之外析构 Signal/Memo 值与 memo 计算闭包，单条用户 `Drop` panic 同样收敛为该诊断。应用 owner 的 cleanup 在窗口关闭时不运行、在 `quit` 时运行；失败的 `setup`/根挂载会运行本次尝试登记过的 cleanup，然后才释放本次尝试的资源。见 [ADR-0027](docs/adr/0027-reactive-slot-recycling-and-cleanup.md)。
 _Avoid_: destructor, drop hook
 
 **Source generation**:

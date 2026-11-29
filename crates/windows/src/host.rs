@@ -408,8 +408,9 @@ impl HostDiagnostic {
 pub enum HostDiagnosticKind {
     /// 宿主自身的可恢复诊断；文本自包含，窗口键另见 [`HostDiagnostic::window`]。
     Note(String),
-    /// 运行时诊断：`NonWindowedFor`、`StaleSource`、`CleanupPanicked`，
-    /// 以及排队窗口/会话请求的 `WindowRequestFailed` 与
+    /// 运行时开发诊断：`NonWindowedFor`、`StaleSource`、`CleanupPanicked`、
+    /// `MemoValueBinding`（后者的 `suggestion()` 给出 Signal 写法），以及
+    /// 排队窗口/会话请求的 `WindowRequestFailed` 与
     /// `CloseConfirmationNotShown`。
     Runtime(RuntimeDiagnostic),
 }
@@ -1695,11 +1696,11 @@ impl Host {
     ///
     /// 行工厂拒绝新的行窗口、行带失效等刷新失败记录在这里：宿主保留
     /// 已提交场景并继续运行（运行时已经把请求回滚到旧窗口）。运行时诊断
-    /// （`NonWindowedFor`、`StaleSource`、`CleanupPanicked`，以及排队窗口/
-    /// 会话请求的 `WindowRequestFailed` 与 `CloseConfirmationNotShown`）在
-    /// 产生它的 turn 或生命周期动作结束时追加：运行时只为生命周期动作记录
-    /// 归属（`show` 挂载、`hide`、关闭与确认协议）；输入/绘制、
-    /// `WM_CLOSE`/`SC_CLOSE`、
+    /// （`NonWindowedFor`、`StaleSource`、`CleanupPanicked`、`MemoValueBinding`，
+    /// 以及排队窗口/会话请求的 `WindowRequestFailed` 与
+    /// `CloseConfirmationNotShown`）在产生它的 turn
+    /// 或生命周期动作结束时追加：运行时只为生命周期动作记录归属（`show`
+    /// 挂载、`hide`、关闭与确认协议）；输入/绘制、`WM_CLOSE`/`SC_CLOSE`、
     /// 托盘命令、上下文菜单命令与文件对话框结果等窗口 turn 内的刷新诊断
     /// 没有运行时归属，由宿主在排空时用该 turn 的窗口键补齐。任务交付、
     /// 宿主接管前的挂载与没有单一窗口的宿主说明为 `None`。失败的生命周期
@@ -23255,5 +23256,305 @@ mod tests {
             "a non-quit Show is not described as quit: {diagnostics:?}"
         );
         assert!(host.runtime.presentation().is_ok(), "the session survives");
+    }
+
+    #[component]
+    fn HostFlushBomb() -> MountResult<MountPlan> {
+        Err(MountError::Component("focus flush boom"))
+    }
+
+    #[component]
+    fn HostFocusFlushWindow(runs: Rc<Cell<u32>>) -> MountResult<MountPlan> {
+        let open = signal(false);
+        let when = memo(move || open.get());
+        view! {
+            <view>
+                <button
+                    aria:label="victim"
+                    on:focus={move |_event: FocusEvent| open.set(true)}
+                >"Victim"</button>
+                <button aria:label="ok" on:click={move || runs.set(runs.get() + 1)}>"OK"</button>
+                <Show when={when}><HostFlushBomb /></Show>
+            </view>
+        }
+    }
+
+    fn focus_flush_host(runs: &Rc<Cell<u32>>) -> Host {
+        let mut runtime = Runtime::new();
+        let runs = Rc::clone(runs);
+        runtime
+            .declare_windows(move |catalog| {
+                let runs = Rc::clone(&runs);
+                catalog.window(WindowSpec::new(MAIN).primary().sized(320, 200), move |_| {
+                    let runs = Rc::clone(&runs);
+                    view! { <HostFocusFlushWindow runs={runs} /> }
+                })?;
+                catalog.window(WindowSpec::new("second"), |_| {
+                    view! { <text>"second"</text> }
+                })?;
+                Ok(())
+            })
+            .expect("declare the focus flush windows");
+        let mut host = Host::open(runtime, HostConfig::hidden()).expect("open the host");
+        host.show("second").expect("show the second window");
+        host.render().expect("render the first frame");
+        host
+    }
+
+    fn flush_failure_diagnostic(host: &mut Host, wanted: &str) -> bool {
+        host.take_diagnostics()
+            .iter()
+            .filter_map(HostDiagnostic::note)
+            .any(|message| message.contains("factory failed") && message.contains(wanted))
+    }
+
+    #[test]
+    fn a_focus_turn_flush_failure_is_a_diagnostic_and_the_loop_continues() {
+        let runs = Rc::new(Cell::new(0));
+        let mut host = focus_flush_host(&runs);
+
+        let failure = dispatch_msg_in(
+            &mut host,
+            MAIN,
+            MSG {
+                message: WM_KEYDOWN,
+                wParam: WPARAM(VK_TAB.0 as usize),
+                lParam: LPARAM(0),
+                ..Default::default()
+            },
+        );
+        assert!(
+            failure.is_none(),
+            "the focus flush failure cannot end the message loop: {failure:?}"
+        );
+        assert!(
+            flush_failure_diagnostic(&mut host, "focus flush boom"),
+            "the focus turn failure is surfaced as a diagnostic"
+        );
+
+        // 同一循环继续处理下一条消息：焦点移到 OK 并按 Enter 激活它。
+        host.runtime.focus("ok").expect("focus the next target");
+        let failure = dispatch_msg_in(
+            &mut host,
+            MAIN,
+            MSG {
+                message: WM_KEYDOWN,
+                wParam: WPARAM(VK_RETURN.0 as usize),
+                lParam: LPARAM(0x1C << 16),
+                ..Default::default()
+            },
+        );
+        assert!(
+            failure.is_none(),
+            "the next keydown is processed: {failure:?}"
+        );
+        assert_eq!(runs.get(), 1, "the next message reaches its handler");
+        assert!(host.hwnd(MAIN).is_some(), "the window stays alive");
+        assert!(
+            host.hwnd("second").is_some(),
+            "the other window stays alive"
+        );
+    }
+
+    #[component]
+    fn HostBlurFlushWindow(runs: Rc<Cell<u32>>) -> MountResult<MountPlan> {
+        let open = signal(false);
+        let when = memo(move || open.get());
+        view! {
+            <view>
+                <button
+                    aria:label="victim"
+                    on:blur={move |_event: BlurEvent| open.set(true)}
+                >"Victim"</button>
+                <button
+                    aria:label="other"
+                    on:click={move || runs.set(runs.get() + 1)}
+                >"Other"</button>
+                <Show when={when}><HostFlushBomb /></Show>
+            </view>
+        }
+    }
+
+    #[test]
+    fn a_blur_turn_flush_failure_is_a_diagnostic_and_the_loop_continues() {
+        let runs = Rc::new(Cell::new(0));
+        let mut runtime = Runtime::new();
+        let run_count = Rc::clone(&runs);
+        runtime
+            .declare_windows(move |catalog| {
+                let runs = Rc::clone(&run_count);
+                catalog.window(WindowSpec::new(MAIN).primary().sized(320, 200), move |_| {
+                    let runs = Rc::clone(&runs);
+                    view! { <HostBlurFlushWindow runs={runs} /> }
+                })?;
+                Ok(())
+            })
+            .expect("declare the blur flush window");
+        let mut host = Host::open(runtime, HostConfig::hidden()).expect("open the host");
+        host.render().expect("render the first frame");
+        host.runtime.focus("victim").expect("focus the victim");
+
+        let failure = click_label_in_result(&mut host, MAIN, "other");
+        assert!(
+            failure.is_none(),
+            "the blur flush failure cannot end the message loop: {failure:?}"
+        );
+        assert!(
+            flush_failure_diagnostic(&mut host, "focus flush boom"),
+            "the blur turn failure is surfaced as a diagnostic"
+        );
+        assert_eq!(
+            runs.get(),
+            1,
+            "the press continues to its click after the contained blur failure"
+        );
+        assert!(host.hwnd(MAIN).is_some(), "the window stays alive");
+    }
+
+    #[component]
+    fn HostPressFlushWindow(runs: Rc<Cell<u32>>) -> MountResult<MountPlan> {
+        let open = signal(false);
+        let when = memo(move || open.get());
+        view! {
+            <view>
+                <view
+                    aria:label="row"
+                    on:focus={move |_event: FocusEvent| open.set(true)}
+                >
+                    <view aria:label="child"><text>"Child"</text></view>
+                </view>
+                <button aria:label="ok" on:click={move || runs.set(runs.get() + 1)}>"OK"</button>
+                <Show when={when}><HostFlushBomb /></Show>
+            </view>
+        }
+    }
+
+    #[test]
+    fn a_pointer_press_focus_flush_failure_is_a_diagnostic_and_the_loop_continues() {
+        let runs = Rc::new(Cell::new(0));
+        let mut runtime = Runtime::new();
+        let run_count = Rc::clone(&runs);
+        runtime
+            .declare_windows(move |catalog| {
+                let runs = Rc::clone(&run_count);
+                catalog.window(WindowSpec::new(MAIN).primary().sized(320, 200), move |_| {
+                    let runs = Rc::clone(&runs);
+                    view! { <HostPressFlushWindow runs={runs} /> }
+                })?;
+                Ok(())
+            })
+            .expect("declare the press flush window");
+        let mut host = Host::open(runtime, HostConfig::hidden()).expect("open the host");
+        host.render().expect("render the first frame");
+
+        let failure = click_label_in_result(&mut host, MAIN, "child");
+        assert!(
+            failure.is_none(),
+            "the press focus failure cannot end the message loop: {failure:?}"
+        );
+        assert!(
+            flush_failure_diagnostic(&mut host, "focus flush boom"),
+            "the press turn failure is surfaced as a diagnostic"
+        );
+
+        let failure = click_label_in_result(&mut host, MAIN, "ok");
+        assert!(
+            failure.is_none(),
+            "the next click is processed: {failure:?}"
+        );
+        assert_eq!(runs.get(), 1, "the next message reaches its handler");
+        assert!(host.hwnd(MAIN).is_some(), "the window stays alive");
+    }
+
+    #[component]
+    fn HostCompositionFlushWindow(runs: Rc<Cell<u32>>) -> MountResult<MountPlan> {
+        let open = signal(false);
+        let when = memo(move || open.get());
+        let draft = signal(String::new());
+        view! {
+            <view>
+                <text-input
+                    aria:label="editor"
+                    value={draft}
+                    on:compositionend={move |_event: &mut CompositionEvent| -> Result<(), HandlerError> {
+                        open.set(true);
+                        Err(HandlerError::new("composition refused"))
+                    }}
+                />
+                <button aria:label="ok" on:click={move || runs.set(runs.get() + 1)}>"OK"</button>
+                <Show when={when}><HostFlushBomb /></Show>
+            </view>
+        }
+    }
+
+    #[test]
+    fn a_composition_commit_flush_failure_is_a_diagnostic_and_the_loop_continues() {
+        let runs = Rc::new(Cell::new(0));
+        let mut runtime = Runtime::new();
+        let run_count = Rc::clone(&runs);
+        runtime
+            .declare_windows(move |catalog| {
+                let runs = Rc::clone(&run_count);
+                catalog.window(WindowSpec::new(MAIN).primary().sized(320, 200), move |_| {
+                    let runs = Rc::clone(&runs);
+                    view! { <HostCompositionFlushWindow runs={runs} /> }
+                })?;
+                Ok(())
+            })
+            .expect("declare the composition flush window");
+        let mut host = Host::open(runtime, HostConfig::hidden()).expect("open the host");
+        host.render().expect("render the first frame");
+        host.runtime.focus("editor").expect("focus the editor");
+        let editor = host
+            .runtime
+            .presentation()
+            .expect("snapshot")
+            .find_label("editor")
+            .expect("editor")
+            .id();
+        host.runtime
+            .compose_start_node(editor)
+            .expect("start the composition");
+        host.runtime
+            .compose_update_node(editor, "ni")
+            .expect("update the preedit");
+
+        let failure = dispatch_msg_in(
+            &mut host,
+            MAIN,
+            MSG {
+                message: WM_CHAR,
+                wParam: WPARAM('你' as u32 as usize),
+                lParam: LPARAM(0),
+                ..Default::default()
+            },
+        );
+        assert!(
+            failure.is_none(),
+            "the composition flush failure cannot end the message loop: {failure:?}"
+        );
+        let diagnostics = host.take_diagnostics();
+        assert!(
+            diagnostics
+                .iter()
+                .filter_map(HostDiagnostic::note)
+                .any(|message| message.contains("composition refused")),
+            "the composition handler failure is surfaced: {diagnostics:?}"
+        );
+        assert!(
+            diagnostics
+                .iter()
+                .filter_map(HostDiagnostic::note)
+                .any(|message| message.contains("focus flush boom")),
+            "the end-of-turn flush failure is surfaced: {diagnostics:?}"
+        );
+
+        let failure = click_label_in_result(&mut host, MAIN, "ok");
+        assert!(
+            failure.is_none(),
+            "the next click is processed: {failure:?}"
+        );
+        assert_eq!(runs.get(), 1, "the next message reaches its handler");
+        assert!(host.hwnd(MAIN).is_some(), "the window stays alive");
     }
 }

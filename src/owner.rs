@@ -74,8 +74,9 @@ impl std::error::Error for CreationError {}
 /// 否则旧身份会命中新 owner。句柄不携带值或生命周期，可以存进处理器
 /// 闭包，在之后的事件或交付里显式创建资源。
 ///
-/// owner 0 是随 Runtime 存活的[应用 owner](crate::Runtime::app_owner)：它的
-/// cleanup 不在窗口关闭或 `quit` 时运行（见 #399）。
+/// owner 0 是随 Runtime 存活的[应用 owner](crate::Runtime::app_owner)：窗口
+/// 关闭不会释放它；[`crate::Runtime::quit`] 结束会话时释放它，并恰好运行
+/// 一次登记在它上面的 cleanup。
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 pub struct Owner {
     runtime: u32,
@@ -161,9 +162,9 @@ impl<'a> MountCx<'a> {
 
     /// 在 owner 上登记 cleanup；显式 owner 路径不要求当前阶段。
     ///
-    /// 应用 owner（slot 0）随 Runtime 存活，不在窗口关闭或 `quit` 时释放，
-    /// 因此登记在它上面的 cleanup 目前不会运行（见 #399）；需要随窗口收尾
-    /// 的资源应登记在窗口/组件 owner 上。
+    /// 应用 owner（slot 0）在窗口关闭时保持存活；[`crate::Runtime::quit`]
+    /// 结束会话时释放它并运行这些 cleanup。需要随单个窗口收尾的资源应
+    /// 登记在窗口/组件 owner 上。
     pub fn on_cleanup(&mut self, cleanup: impl FnOnce() + 'static) -> Result<(), CreationError> {
         crate::signal::push_cleanup_in(self.owner, Box::new(cleanup))
     }

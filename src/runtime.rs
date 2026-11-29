@@ -1,3 +1,4 @@
+use std::any::Any;
 use std::cell::{Cell, RefCell};
 use std::collections::hash_map::DefaultHasher;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
@@ -884,7 +885,12 @@ impl NodeArena {
     }
 
     /// 释放节点身份、它的 payload、绑定槽与辅助列表；重复释放无操作。
-    fn release(&mut self, node: NodeRef) {
+    ///
+    /// 返回随 payload 一起摘除、需要调用方在 State 借用之外析构的用户值
+    /// （Show/For 的 factory 与行驱动）。文本与元素 payload 只含绑定句柄与
+    /// 静态数据，直接在这里释放。
+    fn release(&mut self, node: NodeRef) -> Vec<Box<dyn Any>> {
+        let mut deferred: Vec<Box<dyn Any>> = Vec::new();
         if let Ok(slot) = self.slots.get(node) {
             let kind = slot.kind;
             let payload = slot.payload;
@@ -908,19 +914,22 @@ impl NodeArena {
                 Some(NodeKindTag::Show) => {
                     if let Some(data) = self.shows.release(payload) {
                         self.release_binding(tree, data.when);
+                        deferred.push(Box::new(data));
                     }
                 }
                 Some(NodeKindTag::For) => {
-                    if let Some(data) = self.forces.release(payload)
-                        && let MountedForRows::Read(binding) = data.rows
-                    {
-                        self.release_binding(tree, binding);
+                    if let Some(data) = self.forces.release(payload) {
+                        if let MountedForRows::Read(binding) = &data.rows {
+                            self.release_binding(tree, *binding);
+                        }
+                        deferred.push(Box::new(data));
                     }
                 }
                 _ => {}
             }
         }
         self.slots.release(node);
+        deferred
     }
 
     fn reserve_text(&mut self, data: TextData) -> u32 {
@@ -1491,17 +1500,23 @@ pub(crate) fn observe_store_commits<R: Row>(store: &zenui_core::model::Store<R>)
     );
 }
 
-/// 在 State 借用之外执行已摘除 owner 的 cleanup 与资源释放。
+/// 在 State 借用之外执行已摘除 owner 的 cleanup、资源释放与用户值析构。
 ///
 /// `with_state`/`with_state_of` 在闭包返回、释放借用后调用；cleanup 因此
 /// 可以安全地通过公开句柄读取仍存活的 Signal/Memo。批次内先按后序执行
 /// 全部 cleanup，再释放资源，保证父/子 cleanup 都能看到本批次的存活状态。
+///
+/// 资源释放只把 Signal/Memo 值、memo 计算闭包、事件处理器与 Show/For
+/// factory 从槽位取出并放进 [`State::pending_value_drops`]；真正的用户
+/// `Drop` 在同一个借用之外逐个执行。单条 panic 收敛为
+/// [`RuntimeDiagnostic::CleanupPanicked`]，同批次其余值继续析构，槽位已经
+/// 回到 free list。
 pub(crate) fn drain_disposals(state: &Rc<RefCell<State>>) {
     loop {
         let mut batch = {
             let mut borrowed = state.borrow_mut();
             if borrowed.pending_disposals.is_empty() {
-                return;
+                break;
             }
             std::mem::take(&mut borrowed.pending_disposals)
         };
@@ -1514,9 +1529,35 @@ pub(crate) fn drain_disposals(state: &Rc<RefCell<State>>) {
                 }
             }
         }
+        {
+            let mut borrowed = state.borrow_mut();
+            for disposal in &mut batch {
+                borrowed.release_resources(std::mem::take(&mut disposal.resources));
+            }
+        }
+        drop_pending_values(state);
         state.borrow_mut().disposing -= 1;
-        for disposal in batch {
-            state.borrow_mut().release_resources(disposal.resources);
+    }
+    // 防御性收尾：析构登记不依赖释放批次的存在；登记后即使批次已经被
+    // 内层 drain 取走，也要在借用之外执行。
+    drop_pending_values(state);
+}
+
+/// 在 State 借用之外析构释放批次取出的用户值。
+///
+/// 每条 `Drop` 独立捕获 panic；panic 记为 `CleanupPanicked` 后继续析构
+/// 同批次其余值。`Drop` 里重新进入 runtime（读取存活 Signal、cleanup）
+/// 时借用已经释放，不会再触发 `RefCell` borrow panic。
+fn drop_pending_values(state: &Rc<RefCell<State>>) {
+    loop {
+        let values = std::mem::take(&mut state.borrow_mut().pending_value_drops);
+        if values.is_empty() {
+            return;
+        }
+        for value in values {
+            if let Err(panic) = catch_panic(move || drop(value)) {
+                state.borrow_mut().record_cleanup_panic(panic);
+            }
         }
     }
 }
@@ -1528,6 +1569,10 @@ pub(crate) struct State {
     pub(crate) disposing: u32,
     /// 等待在 State 借用之外执行的 owner 释放批次（cleanup 是用户代码）。
     pub(crate) pending_disposals: Vec<Disposal>,
+    /// 释放批次从槽位取出的用户值：Signal/Memo 值、memo 计算闭包、事件
+    /// 处理器，以及 Show/For 的 factory。它们在 State 借用之外逐个析构；
+    /// 单条 `Drop` panic 记为 `CleanupPanicked`，同批次其余值继续析构。
+    pending_value_drops: Vec<Box<dyn Any>>,
     /// 正在挂载或刷新的树；元素挂载时记录自己的树，查找为 O(1)。
     building_tree: Option<TreeSlot>,
     /// 统一 UI 节点身份；旧 payload 存储仍由 elements/components/trees 承担。
@@ -1781,7 +1826,8 @@ pub enum RuntimeDiagnostic {
     NonWindowedFor { total_rows: usize },
     /// 旧代际的 Signal/Memo 句柄读取了已经复用的槽位；读取已拒绝。
     StaleSource { slot: u32 },
-    /// owner cleanup 回调 panic；释放链继续，panic 被收敛。
+    /// owner cleanup 回调或释放批次中的用户值析构 panic；释放链继续，
+    /// panic 被收敛。
     CleanupPanicked(PanicInfo),
     /// 排队窗口请求、会话 `Show`、hide、关闭协议或应用级 `Quit` 的应用
     /// 契约失败：factory/首帧刷新、hide 或关闭协议被拒绝。请求已经结算，
@@ -1800,6 +1846,37 @@ pub enum RuntimeDiagnostic {
         /// 父窗口目录键。
         key: String,
     },
+    /// `text-input` 的 `value` 绑定来自 `Memo`（显式 `memo(...)` 或无参数
+    /// 闭包降级的隐式 memo），同时声明了 `on:input`。
+    ///
+    /// `value` 直接绑定 `Signal<String>` 时，写入尝试代数让编辑器能结算一次
+    /// 相等写回；memo 没有写入尝试代数，相等重算不推进值变化代数，编辑器
+    /// 因此无法确认这次编辑已被处理。把 `value` 换成 `Signal<String>` 才能
+    /// 观察相等写入；推荐写法见 [`RuntimeDiagnostic::suggestion`]。
+    ///
+    /// 每个绑定节点在挂载时只报告一次；同一窗口里的不同编辑器各自一条。
+    MemoValueBinding { node: NodeId },
+}
+
+impl RuntimeDiagnostic {
+    /// 面向开发者的可执行建议；没有固定修复写法时返回 `None`。
+    ///
+    /// [`RuntimeDiagnostic::MemoValueBinding`] 返回推荐的 Signal 绑定形式，
+    /// 宿主可以直接展示；`value` 直接绑定 `Signal<String>` 才能让相等写入
+    /// 也结算文本编辑。
+    pub const fn suggestion(&self) -> Option<&'static str> {
+        match self {
+            Self::MemoValueBinding { .. } => Some(
+                "bind `value` to a Signal<String> instead: `value={draft}` with \
+                 `on:input={move |value: String| draft.set(value)}`",
+            ),
+            Self::NonWindowedFor { .. }
+            | Self::StaleSource { .. }
+            | Self::CleanupPanicked(_)
+            | Self::WindowRequestFailed(_)
+            | Self::CloseConfirmationNotShown { .. } => None,
+        }
+    }
 }
 
 /// 一条待交付的开发诊断及其产生时的窗口归属。
@@ -2286,6 +2363,7 @@ impl State {
             read_only: 0,
             disposing: 0,
             pending_disposals: Vec::new(),
+            pending_value_drops: Vec::new(),
             building_tree: None,
             nodes: NodeArena::new(),
             arena_trees: BTreeMap::new(),
@@ -2686,12 +2764,16 @@ impl State {
     }
 
     /// 释放节点并丢弃它在本 turn 的补丁；日志只保留仍挂载的节点。
+    ///
+    /// Show/For payload 持有用户 factory；它们随 payload 一起登记到
+    /// `pending_value_drops`，在 State 借用之外析构。
     fn retire_node(&mut self, node: NodeRef) {
         if let Some(tree) = self.nodes.tree_of(node) {
             self.binding_patches.remove_node(tree, node);
             self.unregister_node_consumers(tree, node);
         }
-        self.nodes.release(node);
+        let deferred = self.nodes.release(node);
+        self.pending_value_drops.extend(deferred);
     }
 
     /// 应用级变化（例如 appearance）影响所有已提交树。
@@ -3493,7 +3575,8 @@ impl State {
         errors
     }
 
-    /// 记录一个被捕获的 cleanup panic；同一消息在同一窗口下只上报一次。
+    /// 记录一个被捕获的 cleanup 或释放批次析构 panic；同一消息在同一窗口
+    /// 下只上报一次。
     ///
     /// 清理链在 turn 结算内运行时，panic 同时归入该 turn 的
     /// [`TurnError::CleanupPanicked`]；`RefreshReport` 的开发诊断保留不变。
@@ -3508,9 +3591,11 @@ impl State {
     /// 记录一条开发诊断，归属当前生命周期动作的窗口。
     ///
     /// `CleanupPanicked` 与 `StaleSource` 按值与记录时的窗口键去重：同一
-    /// 窗口键下，同一条诊断在一次排空前只上报第一次；不同窗口键下即使
-    /// 消息或槽位相同也各保留一条。没有窗口键的诊断共享 `None` 桶，同一
-    /// 桶内同值只保留一条。
+    /// 窗口键下，同一条诊断在一次排空前只上报第一次；不同窗口键下即使消息
+    /// 或槽位相同也各保留一条。`MemoValueBinding` 只在挂载时记录，每次挂载
+    /// 都分配新的节点身份，因此它的按值去重只是防御性措施，正常路径上不会
+    /// 合并任何一次挂载；刷新从不重新记录这条诊断。没有窗口键的诊断共享
+    /// `None` 桶，同一桶内同值只保留一条。
     ///
     /// `NonWindowedFor` 不去重，因为每个 `For` 节点自己的
     /// `non_windowed_warned` 已经保证只上报一次；值去重会把总行数相同的
@@ -3525,7 +3610,9 @@ impl State {
     pub(crate) fn push_diagnostic(&mut self, diagnostic: RuntimeDiagnostic) {
         let dedupe = matches!(
             &diagnostic,
-            RuntimeDiagnostic::CleanupPanicked(_) | RuntimeDiagnostic::StaleSource { .. }
+            RuntimeDiagnostic::CleanupPanicked(_)
+                | RuntimeDiagnostic::StaleSource { .. }
+                | RuntimeDiagnostic::MemoValueBinding { .. }
         );
         if dedupe
             && self.diagnostics.iter().any(|entry| {
@@ -3877,6 +3964,12 @@ impl State {
     /// `deps` 与反向边两向清理），再把槽位放回 free list。这样复用槽位不会
     /// 让新值的写入沿旧订阅边失效无关 memo，旧绑定也不会读到新代际的值；
     /// 代际校验兜住残留句柄。
+    ///
+    /// 用户值不在这里析构：Signal/Memo 值、memo 计算闭包、事件处理器与
+    /// Show/For factory 只是从槽位取出并登记到
+    /// [`State::pending_value_drops`]，由 [`drop_pending_values`] 在 State
+    /// 借用之外执行。`Drop` 里的重入读取因此不会命中 `RefCell` borrow
+    /// panic；单条析构 panic 也不会中止同批次的槽位回收。
     fn release_resources(&mut self, resources: Vec<Resource>) {
         for resource in resources {
             match resource {
@@ -3889,10 +3982,14 @@ impl State {
                     }
                     cell.disposed = true;
                     // 释放值的堆分配；disposed 保证任何旧句柄都不能读它。
-                    cell.value = std::rc::Rc::new(()) as std::rc::Rc<dyn std::any::Any>;
+                    let value = std::mem::replace(
+                        &mut cell.value,
+                        std::rc::Rc::new(()) as std::rc::Rc<dyn Any>,
+                    );
                     cell.value_bytes = 0;
                     // generation 用尽的槽位 retire，不回绕复用；旧句柄永远失效。
                     let retired = cell.generation == u32::MAX;
+                    self.pending_value_drops.push(Box::new(value));
                     let key = DepKey::Signal(signal);
                     self.unlink_consumers(key);
                     self.detach_source_consumers(key);
@@ -3909,8 +4006,8 @@ impl State {
                         continue;
                     }
                     cell.disposed = true;
-                    cell.compute = None;
-                    cell.value = None;
+                    let compute = cell.compute.take();
+                    let value = cell.value.take();
                     cell.value_bytes = 0;
                     cell.dirty = true;
                     cell.poisoned = None;
@@ -3918,6 +4015,12 @@ impl State {
                     // generation 用尽的槽位同样 retire，不回绕复用。
                     let retired = cell.generation == u32::MAX;
                     let deps = std::mem::take(&mut cell.deps);
+                    if let Some(compute) = compute {
+                        self.pending_value_drops.push(Box::new(compute));
+                    }
+                    if let Some(value) = value {
+                        self.pending_value_drops.push(Box::new(value));
+                    }
                     for dep in deps {
                         let empty = self.reverse.get_mut(&dep).is_some_and(|consumers| {
                             consumers.remove(&memo);
@@ -3937,8 +4040,11 @@ impl State {
                 }
                 Resource::Event(event) => {
                     if let Some(cell) = self.events.get_mut(event) {
-                        *cell = None;
+                        let handler = cell.take();
                         self.free_events.push(event);
+                        if let Some(handler) = handler {
+                            self.pending_value_drops.push(Box::new(handler));
+                        }
                     }
                 }
                 Resource::Node(node) => self.retire_node(node),
@@ -3976,9 +4082,11 @@ impl State {
     ///
     /// 只释放本次失败的 setup/挂载**新登记**到 owner 0 的资源；attempt 之前
     /// 由应用显式创建（`Runtime::signal_in(app_owner(), …)`）的资源保留并
-    /// 继续可读，因为失败的是挂载尝试，不是应用 owner 本身。失败的根挂载
-    /// 把未提交的绑定表一并丢弃；已提交的根树保留自己的表。已释放 Store 的
-    /// 类型擦除读取器也在这里回收，反复失败的重试不会让原始映射增长。
+    /// 继续可读，因为失败的是挂载尝试，不是应用 owner 本身。本次尝试登记的
+    /// cleanup 与资源一起进入释放批次：cleanup 先在 State 借用之外按逆序
+    /// 运行，之后才释放本次尝试的资源。失败的根挂载把未提交的绑定表一并
+    /// 丢弃；已提交的根树保留自己的表。已释放 Store 的类型擦除读取器也
+    /// 在这里回收，反复失败的重试不会让原始映射增长。
     fn release_root_resources_since(&mut self, mark: usize, cleanup_mark: usize) {
         let (resources, cleanups) = self
             .owners
@@ -3992,11 +4100,16 @@ impl State {
                 )
             })
             .unwrap_or_default();
-        // 失败尝试登记的 cleanup 不属于任何已提交挂载；它们捕获的资源正在
-        // 被释放，回调不能留到应用 owner 上（应用 owner 的 cleanup 不在
-        // 窗口关闭或 quit 时运行，见 #399）。直接丢弃注册，不执行用户代码。
-        drop(cleanups);
-        self.release_resources(resources);
+        // 失败尝试登记的 cleanup 属于这次回滚：与资源一起进入释放批次，
+        // 在 State 借用之外按注册逆序运行，然后才释放本次尝试的资源。
+        // cleanup 因此仍能读取失败前创建、尚未释放的 Signal/Memo；应用
+        // owner 本身保持存活，后续 retry 不受影响。
+        if !resources.is_empty() || !cleanups.is_empty() {
+            self.pending_disposals.push(Disposal {
+                cleanups,
+                resources,
+            });
+        }
         if !self.trees.contains_key(&TreeSlot::Root)
             && let Some(tree) = self.arena_trees.get(&TreeSlot::Root).copied()
         {
@@ -4051,13 +4164,29 @@ impl State {
         false
     }
 
+    /// 把一个已经从槽位或任务记录摘除的用户值登记到延迟析构队列。
+    ///
+    /// 窗口处理器闭包、任务的 continuation 与完成值都可能捕获带 `Drop`
+    /// 的用户值。取消任务与关闭窗口发生在 `State` 借用内，不能就地析构：
+    /// 析构放在同一借用之外，与 owner 资源释放使用同一条 panic 收敛路径
+    /// （单条 panic 记为 `CleanupPanicked`，其余值继续析构）。
+    pub(crate) fn defer_value_drop<T: 'static>(&mut self, value: Option<T>) {
+        if let Some(value) = value {
+            self.pending_value_drops.push(Box::new(value));
+        }
+    }
+
     pub(crate) fn begin_window(&mut self, key: &'static str) -> (ActivationId, u32) {
         self.window_factory_ran = true;
         // 旧 activation 的处理器不能进入新 factory；正常关闭已经清理过。
-        self.drop_handlers.remove(key);
-        self.keydown_handlers.remove(key);
-        self.command_handlers.remove(key);
-        self.menu_state_handlers.remove(key);
+        let drop_handler = self.drop_handlers.remove(key);
+        self.defer_value_drop(drop_handler);
+        let keydown = self.keydown_handlers.remove(key);
+        self.defer_value_drop(keydown);
+        let commands = self.command_handlers.remove(key);
+        self.defer_value_drop(commands);
+        let menu_state = self.menu_state_handlers.remove(key);
+        self.defer_value_drop(menu_state);
         let generation = self
             .windows
             .get(key)
@@ -4082,11 +4211,18 @@ impl State {
     }
 
     pub(crate) fn mark_window_closed(&mut self, key: &'static str) {
-        self.close_handlers.remove(key);
-        self.drop_handlers.remove(key);
-        self.keydown_handlers.remove(key);
-        self.command_handlers.remove(key);
-        self.menu_state_handlers.remove(key);
+        // 处理器闭包是用户代码；摘除后在 State 借用之外析构，单条 panic
+        // 不能穿过 close_window/quit。
+        let close = self.close_handlers.remove(key);
+        self.defer_value_drop(close);
+        let drop_handler = self.drop_handlers.remove(key);
+        self.defer_value_drop(drop_handler);
+        let keydown = self.keydown_handlers.remove(key);
+        self.defer_value_drop(keydown);
+        let commands = self.command_handlers.remove(key);
+        self.defer_value_drop(commands);
+        let menu_state = self.menu_state_handlers.remove(key);
+        self.defer_value_drop(menu_state);
         let Some(record) = self.windows.get_mut(key) else {
             return;
         };
@@ -6016,6 +6152,27 @@ impl Drop for DirectTurnGuard {
     }
 }
 
+/// 焦点移动收尾 flush 的失败阶段。
+///
+/// 这个区分决定调用方是否还能再跑一次收尾：刷新之前的 fault/write 还没有
+/// 刷新任何树，必须补一次普通收尾；刷新本身失败时拟议结构仍带 dirty 标记，
+/// 再次 flush 会重跑用户 factory 并把同一个错误重复记入报告。
+enum FocusFlushError {
+    /// `finish_command_without_ui` 失败：刷新没有运行。
+    Stalled(MountError),
+    /// 刷新已经运行并失败；失败的结构会留到下一次无关的 flush 重试。
+    Refreshed(MountError),
+}
+
+impl FocusFlushError {
+    /// 不区分阶段，仅取原始错误；供没有 `TurnReport` 通道的生命周期路径使用。
+    fn into_mount_error(self) -> MountError {
+        match self {
+            Self::Stalled(error) | Self::Refreshed(error) => error,
+        }
+    }
+}
+
 /// 在窗口生命周期动作期间记录开发诊断的窗口归属；Drop 恢复调用前的键。
 ///
 /// 不能借助 `with_state`：生命周期入口在安装运行时上下文之前就进入这里，
@@ -6704,7 +6861,7 @@ impl Runtime {
     }
 
     /// 应用 owner：`Runtime::setup` 创建的 Signal、Memo 与 Store 归属它，
-    /// 窗口关闭后仍存活。
+    /// 窗口关闭后仍存活；`Runtime::quit` 结束时释放它并运行它的 cleanup。
     pub fn app_owner(&self) -> Owner {
         Owner::new(self.state.borrow().id, 0)
     }
@@ -6766,7 +6923,9 @@ impl Runtime {
     /// 到应用 owner 的资源与 cleanup，可以重试。调用方在 setup 之前经
     /// `signal_in(app_owner(), …)`/`memo_in` 创建的应用级资源不属于这次尝试，
     /// 失败后仍然存活且可读（见 [`Runtime::app_owner`]）。
-    /// 应用级 setup 之后不能再调用 [`Runtime::mount`]。
+    /// 失败的回滚 cleanup 若违反契约，不替换本次失败的错误：契约违反随失败
+    /// 一起被消费，不留给之后的 turn/quit；cleanup 自身的 panic 仍记为开发
+    /// 诊断。应用级 setup 之后不能再调用 [`Runtime::mount`]。
     pub fn setup<R>(&mut self, setup: impl FnOnce() -> R) -> Result<R, MountError> {
         {
             let state = self.state.borrow();
@@ -6779,8 +6938,11 @@ impl Runtime {
                 ));
             }
         }
+        // 失败的 setup 只撤销本次操作追加的暂存记录；更早的记录不能因为
+        // 一次失败被静默丢弃（与 mount/abort_open 的收尾一致）。
+        let pending_mark = self.state.borrow().turn.pending_errors.len();
         let state = self.state.clone();
-        context::install(&state, || {
+        let result = context::install(&state, || {
             with_state(|state| {
                 state.fault = None;
                 state.write_error = None;
@@ -6824,7 +6986,24 @@ impl Runtime {
             }
             with_state(|state| state.app_setup = true);
             Ok(value)
-        })
+        });
+        if result.is_err() {
+            // 失败的 setup 没有 turn 报告可以交付旁路错误。回滚 cleanup 在
+            // `with_state` 结尾的释放批次里运行，可能新记下契约违反；这些
+            // 记录必须在这里、drain 之后取走，不能冒充之后某个干净
+            // turn/quit 的 cleanup 失败。失败操作自己的错误优先——回滚是它的
+            // 内部副作用，契约违反不在 setup 调用点额外上浮（与 mount 和
+            // abort_open 的收尾规则一致），panic 仍以开发诊断保留。
+            let mut state = self.state.borrow_mut();
+            state.fault = None;
+            state.write_error = None;
+            state.creation_error = None;
+            state.structure_write = None;
+            state.structure_write_scopes.clear();
+            state.refresh_errors.clear();
+            state.turn.pending_errors.truncate(pending_mark);
+        }
+        result
     }
 
     /// 挂载无窗口的根界面；factory 与组件 setup 在 `Phase::Setup` 中运行。
@@ -7987,6 +8166,10 @@ impl Runtime {
     /// 这是不可撤销的会话动作；应用需要确认时应在调用前完成。待决关闭 epoch
     /// 与关闭确认窗口随所属窗口一起释放，不调用新的关闭处理器。窗口请求与
     /// 尚未结算的会话动作被丢弃，模型与外观保留在 Runtime 中。
+    ///
+    /// 窗口释放后应用 owner（slot 0）也随会话释放：`Runtime::setup`、根
+    /// factory 与 `app_owner()` 上登记的 cleanup 在这里恰好运行一次，随后
+    /// 释放应用级 Signal/Memo。窗口关闭不会释放应用 owner；只有 quit 会。
     pub fn quit(&mut self) -> Result<(), SessionError> {
         let state = self.state.clone();
         context::install(&state, || {
@@ -8017,6 +8200,34 @@ impl Runtime {
                         first_error.get_or_insert(SessionError::Window(error));
                     }
                 }
+            }
+            // 无窗口根挂载没有逐窗口 close 路径；会话结束时它同样随应用
+            // owner 释放。先释放节点，再释放 owner，保持与窗口关闭相同的
+            // 子 owner 先于父 owner 的顺序。
+            let root = with_state(|state| state.trees.remove(&TreeSlot::Root));
+            if let Some(MountedTree { mut nodes, .. }) = root {
+                self.release_nodes(&mut nodes);
+                with_state(|state| state.drop_tree_binding_table(TreeSlot::Root));
+            }
+            // 应用 owner 随会话结束释放：`Runtime::setup`、根 factory 与
+            // `app_owner()` 上登记的 cleanup 在这里恰好运行一次（quit
+            // 幂等），并在 Signal/Memo 释放之前读取它们。
+            with_state(|state| state.dispose_owner(0));
+            // 应用 owner cleanup 的契约违反走会话通道；窗口错误优先。
+            // cleanup 回调自身的 panic 已被释放批次收敛为诊断。
+            let (creation, fault, write_error) = with_state(|state| {
+                (
+                    state.creation_error.take(),
+                    state.fault.take(),
+                    state.write_error.take(),
+                )
+            });
+            let cleanup_error = creation
+                .map(WindowError::Creation)
+                .or_else(|| fault.map(|fault| WindowError::Mount(State::context_error(fault))))
+                .or_else(|| write_error.map(|error| WindowError::Mount(MountError::Write(error))));
+            if let Some(error) = cleanup_error {
+                first_error.get_or_insert(SessionError::Window(error));
             }
             match first_error {
                 Some(error) => Err(error),
@@ -8421,7 +8632,7 @@ impl Runtime {
                             self.move_focus(TreeSlot::Window(parent.key), Some(target))
                     {
                         // 焦点恢复失败不覆盖已发生的确认窗口关闭错误。
-                        first_error.get_or_insert(WindowError::Mount(error));
+                        first_error.get_or_insert(WindowError::Mount(error.into_mount_error()));
                     }
                 }
             }
@@ -9737,6 +9948,25 @@ impl Runtime {
                     } else {
                         Vec::new()
                     };
+                    // 显式 memo 与闭包降级的隐式 memo 都是 `ReadSlot::Memo`；
+                    // 它们在 `on:input` 下无法用相等写入结算本地编辑，挂载时
+                    // 按节点报告一次开发诊断。Signal/Field 有写入尝试代数，
+                    // 不参与这条诊断。
+                    let value_source = if tag == "text-input" {
+                        attrs
+                            .iter()
+                            .find(|attr| attr.name == "value")
+                            .and_then(|attr| {
+                                let table = state.nodes.binding_table(tree)?;
+                                if table.is_text(attr.binding) {
+                                    table.read_slot(attr.binding)
+                                } else {
+                                    None
+                                }
+                            })
+                    } else {
+                        None
+                    };
                     let semantics = SnapshotSemantics::new(
                         inherent_focusable(state, tag, &events),
                         actions_for_events(state, &events),
@@ -9802,6 +10032,13 @@ impl Runtime {
                         },
                     );
                     state.place_element(slot, MountedElement { id, children });
+                    // 只在挂载时记录一次；每次挂载都新建节点，刷新不会重新
+                    // 发射，按值去重只是防御性措施。
+                    if event_kinds.contains(&EventKind::Input)
+                        && matches!(value_source, Some(ReadSlot::Memo(_)))
+                    {
+                        state.push_diagnostic(RuntimeDiagnostic::MemoValueBinding { node: id });
+                    }
                     slot
                 });
                 Ok(MountedNode::Element(id))
@@ -11683,49 +11920,80 @@ impl Runtime {
             let tree = with_state(|state| state.tree_for_element(element))
                 .ok_or(DispatchError::StaleNode(node))?;
             let before = with_state(|state| state.reveal_probe(tree));
+            let revision = self.tree_revision(tree);
             let mut report = TurnReport::default();
-            if with_state(|state| state.focused_in(tree)) != focusable {
-                self.move_focus(tree, focusable)
-                    .map_err(DispatchError::Command)?;
-                report.mark_changed();
-            }
-            // focus handler 可能写入并重挂载；caret 只落在 flush 后仍然聚焦、
-            // 仍是同一个 text-input 的目标上。
-            if let (Some(focus_node), Some(caret)) = (focus_node, caret)
-                && let Some(focusable) = with_state(|state| state.element_for_node(focus_node).ok())
-                && with_state(|state| state.focused_in(tree)) == Some(focusable)
-                && with_state(|state| state.element_tag(focusable)) == "text-input"
-            {
-                let length = with_state(|state| text_length(state.element_local(focusable)));
-                let offset = caret.min(length);
-                let changed = with_state(|state| {
-                    let LocalState::TextInput(editor) = state.element_local_mut(focusable) else {
-                        return false;
-                    };
-                    if editor.is_composing() {
-                        return false;
-                    }
-                    let changed = editor.caret != offset
-                        || editor.anchor != offset
-                        || editor.selection != Some((offset, offset));
-                    editor.caret = offset;
-                    editor.anchor = offset;
-                    editor.selection = Some((offset, offset));
-                    editor.history.break_run();
-                    if changed {
-                        state.mark_element_changed(focusable);
-                    }
-                    changed
-                });
-                if changed {
-                    if let Some(key) = with_state(|state| state.tree_for_element(focusable)) {
-                        with_state(|state| state.commit_tree_revision(key));
-                    }
+            // 焦点移动的收尾 flush 失败属于本 turn；按压入口返回报告，宿主
+            // 记录诊断后继续处理后续消息，不再升级成命令派发错误。
+            let moved = with_state(|state| state.focused_in(tree)) != focusable;
+            let mut caret_eligible = true;
+            let mut finalize = None;
+            if moved {
+                let result = self.move_focus(tree, focusable);
+                caret_eligible = result.is_ok();
+                if caret_eligible {
                     report.mark_changed();
                 }
+                finalize = Some(result);
             }
-            self.finish_turn_plain(&mut report);
-            finish_reveal(&mut report, Some(tree), Some(&before));
+            if caret_eligible {
+                // focus handler 可能写入并重挂载；caret 只落在 flush 后仍然聚焦、
+                // 仍是同一个 text-input 的目标上。失败的 flush 没有补发刷新，
+                // caret 不能落在未发布的树上。
+                if let (Some(focus_node), Some(caret)) = (focus_node, caret)
+                    && let Some(focusable) =
+                        with_state(|state| state.element_for_node(focus_node).ok())
+                    && with_state(|state| state.focused_in(tree)) == Some(focusable)
+                    && with_state(|state| state.element_tag(focusable)) == "text-input"
+                {
+                    let length = with_state(|state| text_length(state.element_local(focusable)));
+                    let offset = caret.min(length);
+                    let changed = with_state(|state| {
+                        let LocalState::TextInput(editor) = state.element_local_mut(focusable)
+                        else {
+                            return false;
+                        };
+                        if editor.is_composing() {
+                            return false;
+                        }
+                        let changed = editor.caret != offset
+                            || editor.anchor != offset
+                            || editor.selection != Some((offset, offset));
+                        editor.caret = offset;
+                        editor.anchor = offset;
+                        editor.selection = Some((offset, offset));
+                        editor.history.break_run();
+                        if changed {
+                            state.mark_element_changed(focusable);
+                        }
+                        changed
+                    });
+                    if changed {
+                        if let Some(key) = with_state(|state| state.tree_for_element(focusable)) {
+                            with_state(|state| state.commit_tree_revision(key));
+                        }
+                        report.mark_changed();
+                    }
+                }
+            }
+            if let Some(result) = finalize {
+                // 收尾恰好一次，且在 caret 之后：排队 Intent 在 caret 落位后
+                // 才 drain，多树的其余失败也仍归属本 turn 的报告。
+                let stalled = matches!(&result, Err(FocusFlushError::Stalled(_)));
+                let turn_published = self.finish_focus_turn(&mut report, result);
+                if stalled && turn_published {
+                    // Stalled 的补发刷新实际发布了焦点与处理器写入。
+                    report.mark_changed();
+                }
+            } else {
+                self.finish_turn_plain(&mut report);
+            }
+            // 只有提交了新 revision 的树才请求显露：刷新已经运行并失败时
+            // `refresh_tree_once` 仍提交焦点/caret 所在的树；刷新之前的
+            // 失败（settle/fault）没有新快照，宿主的已提交帧仍是旧的。caret
+            // 只在 flush 成功时落位，失败路径没有额外的 caret 变化。
+            if self.tree_revision(tree) != revision {
+                finish_reveal(&mut report, Some(tree), Some(&before));
+            }
             Ok(report)
         })
     }
@@ -11752,6 +12020,7 @@ impl Runtime {
                 EventTarget::App => None,
             };
             let before = tree.map(|tree| with_state(|state| state.reveal_probe(tree)));
+            let revision = tree.map(|tree| self.tree_revision(tree));
             let mut report = match target {
                 EventTarget::Node(node) => {
                     let element = with_state(|state| state.element_for_node(node))?;
@@ -11802,7 +12071,15 @@ impl Runtime {
                 }
                 EventTarget::App => TurnReport::default(),
             };
-            finish_reveal(&mut report, tree, before.as_ref());
+            // 与焦点命令相同：只有提交了新 revision 的树才请求显露；刷新
+            // 之前的失败没有新快照，宿主的已提交帧仍是旧的。
+            let committed = match (tree, revision) {
+                (Some(tree), Some(revision)) => self.tree_revision(tree) != revision,
+                _ => true,
+            };
+            if committed {
+                finish_reveal(&mut report, tree, before.as_ref());
+            }
             Ok(report)
         })
     }
@@ -11879,16 +12156,22 @@ impl Runtime {
                 }
             }
         }
+        let mut turn_finalized = false;
         if !stopped
             && !key_event.is_consumed()
             && !key_event.prevents_default()
             && !self.turn_budget_exceeded()
         {
-            self.apply_key_default(hit, window, key, modifiers, &mut report)?;
+            turn_finalized = self.apply_key_default(hit, window, key, modifiers, &mut report)?;
         }
         report.extend_outcome(key_event.is_consumed(), key_event.prevents_default());
         with_state(|state| state.phase = Phase::Idle);
-        self.finish_turn(&mut report);
+        // Tab 的焦点移动已经通过 `finish_focus_turn` 结算了失败 turn；再跑
+        // `finish_turn` 会重试失败的 Show/For，把同一个 factory 错误重复写进
+        // 报告并重跑用户 factory。
+        if !turn_finalized {
+            self.finish_turn(&mut report);
+        }
         Ok(report)
     }
 
@@ -11968,6 +12251,11 @@ impl Runtime {
     }
 
     /// L4 控件默认：只在没有 consume/prevent_default 且没有 handler 错误时运行。
+    ///
+    /// 返回值表示默认动作是否已经结束本 turn 的收尾（Tab 的焦点移动 flush
+    /// 失败时，`finish_focus_turn` 已经结算了整个 turn）。调用方不得在这时
+    /// 再调用 `finish_turn`：失败的 Show/For 仍带 dirty 标记，重试会重跑用户
+    /// factory 并把同一个错误重复记入报告。
     fn apply_key_default(
         &mut self,
         hit: Option<usize>,
@@ -11975,20 +12263,21 @@ impl Runtime {
         key: Key,
         modifiers: Modifiers,
         report: &mut TurnReport,
-    ) -> Result<(), DispatchError> {
+    ) -> Result<bool, DispatchError> {
         match key {
             Key::Tab => {
                 let Some(window) = window else {
-                    return Ok(());
+                    return Ok(false);
                 };
-                let traversed = self
-                    .traverse_focus_in_inner(window, !modifiers.shift())
+                let (traversed, flush_failed) = self
+                    .traverse_focus_in_inner_with_flush(window, !modifiers.shift())
                     .map_err(|_| DispatchError::TargetClosed)?;
                 report.absorb(traversed);
+                return Ok(flush_failed);
             }
             Key::Enter | Key::Space => {
                 let Some(element) = hit else {
-                    return Ok(());
+                    return Ok(false);
                 };
                 let tag = with_state(|state| state.element_tag(element));
                 match (key, tag) {
@@ -12023,12 +12312,12 @@ impl Runtime {
             }
             Key::Backspace | Key::Delete => {
                 let Some(element) = hit else {
-                    return Ok(());
+                    return Ok(false);
                 };
                 if with_state(|state| state.element_tag(element)) != "text-input"
                     || with_state(|state| state.element_effectively_disabled(element))
                 {
-                    return Ok(());
+                    return Ok(false);
                 }
                 let id = with_state(|state| state.elements[element].id);
                 let edited = if key == Key::Backspace {
@@ -12046,12 +12335,12 @@ impl Runtime {
             | Key::PageUp
             | Key::PageDown => {
                 let Some(element) = hit else {
-                    return Ok(());
+                    return Ok(false);
                 };
                 if with_state(|state| state.element_tag(element)) != "text-input"
                     || with_state(|state| state.element_effectively_disabled(element))
                 {
-                    return Ok(());
+                    return Ok(false);
                 }
                 let changed =
                     with_state(|state| state.move_text_caret(element, key, modifiers.shift()));
@@ -12062,7 +12351,7 @@ impl Runtime {
             }
             _ => {}
         }
-        Ok(())
+        Ok(false)
     }
 
     /// 先取事件再进入 Event 阶段：被拒绝的派发不会把运行时留在 Event 阶段。
@@ -13191,6 +13480,9 @@ impl Runtime {
     }
 
     /// headless 焦点命令：先对旧目标派发一次 blur，再对新目标派发一次 focus。
+    ///
+    /// blur/focus 处理器与焦点移动收尾 flush 的失败进入返回的报告；只有调用
+    /// 约定错误（查找失败、目标不可聚焦、重入）返回 [`MountError`]。
     pub fn focus(&mut self, label: &str) -> Result<TurnReport, MountError> {
         self.dispatch_label(
             FindTarget::Label(label.to_owned()),
@@ -13201,6 +13493,9 @@ impl Runtime {
     }
 
     /// 按 Node ID 移动焦点；不可聚焦的目标返回 `WrongKind`，焦点保持不变。
+    ///
+    /// 焦点移动收尾 flush 的失败（factory、绑定、焦点结算）进入返回的报告，
+    /// 不再变成 [`DispatchError::Command`]。
     pub fn focus_node(&mut self, node: NodeId) -> Result<TurnReport, DispatchError> {
         let _turn = self.begin_direct_turn()?;
         let state = self.state.clone();
@@ -13215,14 +13510,24 @@ impl Runtime {
                 });
             }
             let before = with_state(|state| state.reveal_probe(tree));
-            self.move_focus(tree, Some(element))
-                .map_err(DispatchError::Command)?;
+            let revision = self.tree_revision(tree);
             let mut report = TurnReport::default();
-            self.finish_turn_plain(&mut report);
-            finish_reveal(&mut report, Some(tree), Some(&before));
+            // 焦点移动的收尾 flush 失败属于本 turn：handler 已经运行、焦点已经
+            // 写入本地状态，但拟议结构没有发布。错误留在报告里，不升级成
+            // `DispatchError::Command` 结束宿主会话。
+            let result = self.move_focus(tree, Some(element));
+            let turn_published = self.finish_focus_turn(&mut report, result);
+            // 只有提交了新 revision 的树才请求显露：刷新已经运行并失败时
+            // `refresh_tree_once` 仍提交了焦点所在的树；刷新之前的失败
+            // （settle/fault）没有新快照，宿主的已提交帧仍是旧的。`changed`
+            // 仍按“收尾是否成功完成”报告，保持既有语义。
+            if self.tree_revision(tree) != revision {
+                finish_reveal(&mut report, Some(tree), Some(&before));
+            }
             // 目标已经是焦点时 move_focus 不派发 handler、不推进 revision；
-            // 只有焦点真的换了才报告 changed。
-            if report.reveal().focus_changed() {
+            // 只有焦点真的换了才报告 changed。Stalled 的补发刷新成功时才
+            // 算发布，Refreshed 不重试，不能报告 changed。
+            if turn_published && report.reveal().focus_changed() {
                 report.mark_changed();
             }
             Ok(report)
@@ -13232,6 +13537,7 @@ impl Runtime {
     /// 按 Node ID 清除焦点：只有该元素仍是当前焦点时才清空，绝不改焦到其他元素。
     ///
     /// 已提交但未持有焦点的元素返回 `Rejected`；迟到的原生 blur 不会命中新的焦点。
+    /// blur 处理器与收尾 flush 的失败进入返回的报告，而不是入口错误。
     pub fn blur_node(&mut self, node: NodeId) -> Result<TurnReport, DispatchError> {
         let _turn = self.begin_direct_turn()?;
         let state = self.state.clone();
@@ -13247,15 +13553,19 @@ impl Runtime {
                     reason: "node is not focused",
                 });
             }
-            self.move_focus(tree, None)
-                .map_err(DispatchError::Command)?;
             let mut report = TurnReport::default();
-            self.finish_turn_plain(&mut report);
+            // blur 的 handler 与收尾 flush 失败都进入报告；入口不再把它们
+            // 变成命令派发错误。
+            let result = self.move_focus(tree, None);
+            self.finish_focus_turn(&mut report, result);
             Ok(report)
         })
     }
 
     /// 清空焦点窗口的焦点；没有当前目标时不派发事件。
+    ///
+    /// blur 处理器与收尾 flush 的失败进入返回的报告；只有调用约定错误返回
+    /// [`MountError`]。
     pub fn blur(&mut self) -> Result<TurnReport, MountError> {
         let _turn = self
             .begin_direct_turn()
@@ -13266,8 +13576,8 @@ impl Runtime {
             let Some(tree) = with_state(|state| state.active_tree_key()) else {
                 return Ok(report);
             };
-            self.move_focus(tree, None)?;
-            self.finish_turn_plain(&mut report);
+            let result = self.move_focus(tree, None);
+            self.finish_focus_turn(&mut report, result);
             Ok(report)
         })
     }
@@ -13314,13 +13624,10 @@ impl Runtime {
                 return Err(WindowError::Stale);
             }
             let mut report = TurnReport::default();
-            if let Err(error) = self.move_focus(TreeSlot::Window(window.key), None) {
-                // fault/write 已被 move_focus 的 finish_command take 走，收尾
-                // 不会重复报告它；finish_turn_plain 继续完成刷新，并把
-                // fire_blur 暂存的 HandlerFailed/HandlerPanicked 排进同一报告。
-                report.push_error(turn_error_from_mount(error));
-            }
-            self.finish_turn_plain(&mut report);
+            // fire_blur 暂存的 HandlerFailed/HandlerPanicked 与收尾失败都进入
+            // 同一报告；失败的阶段决定 `finish_focus_turn` 是否补一次刷新。
+            let result = self.move_focus(TreeSlot::Window(window.key), None);
+            self.finish_focus_turn(&mut report, result);
             Ok(report)
         })
     }
@@ -13354,6 +13661,21 @@ impl Runtime {
         window: WindowCtx,
         forward: bool,
     ) -> Result<TurnReport, WindowError> {
+        self.traverse_focus_in_inner_with_flush(window, forward)
+            .map(|(report, _)| report)
+    }
+
+    /// 与 [`Self::traverse_focus_in_inner`] 相同，并报告焦点移动的收尾 flush
+    /// 是否失败。
+    ///
+    /// Tab 默认据此跳过 `route_keydown` 的最终 `finish_turn`：失败的
+    /// Show/For 仍带 dirty 标记，重试会重跑用户 factory 并把同一个 factory
+    /// 错误重复记入报告。
+    fn traverse_focus_in_inner_with_flush(
+        &mut self,
+        window: WindowCtx,
+        forward: bool,
+    ) -> Result<(TurnReport, bool), WindowError> {
         let state = self.state.clone();
         if window.runtime != state.borrow().id {
             return Err(WindowError::WrongRuntime);
@@ -13364,9 +13686,9 @@ impl Runtime {
             }
             let tree = TreeSlot::Window(window.key);
             if with_state(|state| state.focus_order(tree)).is_empty() {
-                return Ok(TurnReport::default());
+                return Ok((TurnReport::default(), false));
             }
-            self.traverse_focus_for(tree, forward)
+            self.traverse_focus_for_with_flush(tree, forward)
                 .map_err(WindowError::Mount)
         })
     }
@@ -13376,6 +13698,16 @@ impl Runtime {
         tree: TreeSlot,
         forward: bool,
     ) -> Result<TurnReport, MountError> {
+        self.traverse_focus_for_with_flush(tree, forward)
+            .map(|(report, _)| report)
+    }
+
+    /// 依次聚焦下一个目标并结束 turn；返回值同时报告收尾 flush 是否失败。
+    fn traverse_focus_for_with_flush(
+        &mut self,
+        tree: TreeSlot,
+        forward: bool,
+    ) -> Result<(TurnReport, bool), MountError> {
         let order = with_state(|state| state.focus_order(tree));
         if order.is_empty() {
             return Err(MountError::Component("no focusable target"));
@@ -13389,13 +13721,22 @@ impl Runtime {
             (false, Some(index)) => index - 1,
             (false, None) => order.len() - 1,
         };
-        self.move_focus(tree, Some(order[index]))?;
         let mut report = TurnReport::default();
-        self.finish_turn_plain(&mut report);
-        Ok(report)
+        // Tab/方向键的焦点移动同样把收尾失败留在报告里；宿主键盘入口
+        // 只把报告错误转成诊断，不再当成 target 失效吞掉。
+        let result = self.move_focus(tree, Some(order[index]));
+        let flush_failed = result.is_err();
+        let stalled = matches!(&result, Err(FocusFlushError::Stalled(_)));
+        let turn_published = self.finish_focus_turn(&mut report, result);
+        if stalled && turn_published {
+            // Stalled 的补发刷新实际发布了焦点；route_keydown 因为
+            // `flush_failed` 跳过了自己的 finish_turn，这里补上 changed。
+            report.mark_changed();
+        }
+        Ok((report, flush_failed))
     }
 
-    fn move_focus(&mut self, tree: TreeSlot, target: Option<usize>) -> Result<(), MountError> {
+    fn move_focus(&mut self, tree: TreeSlot, target: Option<usize>) -> Result<(), FocusFlushError> {
         if let TreeSlot::Window(key) = tree {
             with_state(|state| state.focused_window = Some(key));
         }
@@ -13422,7 +13763,12 @@ impl Runtime {
             }
         }
         with_state(|state| state.phase = Phase::Idle);
-        self.finish_command()
+        // 与 `finish_command` 相同的两段，但保留失败发生在刷新之前还是之后：
+        // 调用方据此决定是否需要补一次收尾 flush。
+        if let Err(error) = self.finish_command_without_ui() {
+            return Err(FocusFlushError::Stalled(error));
+        }
+        self.refresh_internal().map_err(FocusFlushError::Refreshed)
     }
 
     /// 运行 blur 处理器；`Err`/panic 暂存进当前 turn，返回是否 panic。
@@ -13686,6 +14032,77 @@ impl Runtime {
         self.drain_queued_intents(report);
     }
 
+    /// 用一次焦点移动的收尾结果结束本 turn，并报告焦点帧是否已经发布。
+    ///
+    /// - `Ok`：焦点移动自己的 flush 已经发布了树；这里只做普通收尾。返回值
+    ///   为真，因为移动本身已经提交。
+    /// - [`FocusFlushError::Stalled`]：先把刷新前取走的 fault/write 记入报告，
+    ///   再补上尚未运行的那次刷新；补发的刷新成功提交 revision 才算发布。
+    /// - [`FocusFlushError::Refreshed`] 的 flush 已经失败并结束了本轮刷新；
+    ///   失败的 Show/For 仍带 dirty 标记，再 flush 只会重跑用户 factory 并把
+    ///   同一个错误重复记入报告。这里只结算本 turn 暂存的处理器错误、其余树
+    ///   的失败与排队 Intent，保证公开入口返回 `Ok(TurnReport)` 时错误已经
+    ///   就位，宿主按可恢复诊断处理。
+    ///
+    /// 失败刷新写回 `State` 的次要 typed 失败不再留给下一次无关 turn：本
+    /// turn 是它们的归属，在这里并入报告（见
+    /// [`Self::report_residual_flush_errors`]）。
+    fn finish_focus_turn(
+        &mut self,
+        report: &mut TurnReport,
+        result: Result<(), FocusFlushError>,
+    ) -> bool {
+        match result {
+            Ok(()) => {
+                self.finish_focus_turn_plain(report);
+                true
+            }
+            Err(FocusFlushError::Stalled(error)) => {
+                report.push_error(turn_error_from_mount(error));
+                self.finish_focus_turn_plain(report)
+            }
+            Err(FocusFlushError::Refreshed(error)) => {
+                report.push_error(turn_error_from_mount(error));
+                self.report_residual_flush_errors(report);
+                self.drain_turn_state(report);
+                self.drain_queued_intents(report);
+                false
+            }
+        }
+    }
+
+    /// 失败刷新之后的普通收尾：`finish_command`、错误并入报告、结束 turn
+    /// 归属与排队 Intent。返回值表示这次收尾的刷新是否提交了 revision。
+    ///
+    /// 与 [`Self::finish_turn_plain`] 的差别只在错误路径：刷新失败时先把
+    /// 写回 `State` 的次要 typed 失败并进同一报告，再结束 turn。
+    fn finish_focus_turn_plain(&mut self, report: &mut TurnReport) -> bool {
+        let published = match self.finish_command_changed() {
+            Ok(changed) => changed,
+            Err(error) => {
+                report.push_error(turn_error_from_mount(error));
+                self.report_residual_flush_errors(report);
+                false
+            }
+        };
+        self.drain_turn_state(report);
+        self.drain_queued_intents(report);
+        published
+    }
+
+    /// 把失败刷新写回 `State` 的次要 typed 失败并入本 turn 报告。
+    ///
+    /// 普通收尾在刷新之前运行 `finish_command_without_ui`，会取走这些通道；
+    /// 刷新已经失败的路径跳过了那一步，若不在这里取走，`fault` 与
+    /// `write_error` 会留给下一次无关 turn。与收尾相同的优先级：Context
+    /// 先于 Write；创建拒绝由 `finish_command_without_ui` 转成 pending 记录，
+    /// 随后由 `drain_turn_state` 并入报告。
+    fn report_residual_flush_errors(&mut self, report: &mut TurnReport) {
+        while let Err(error) = self.finish_command_without_ui() {
+            report.push_error(turn_error_from_mount(error));
+        }
+    }
+
     /// 收尾并报告本次 flush 是否推进了任一树的 revision。
     ///
     /// `changed` 必须来自实际提交，而不是命令类型：空 click、无移动的 Tab
@@ -13814,6 +14231,18 @@ impl Runtime {
         state
             .active_tree_key()
             .and_then(|key| state.tree(key))
+            .map_or(0, |tree| tree.revision)
+    }
+
+    /// 一棵已提交树的 revision；树不存在时为 0。
+    ///
+    /// 失败的 flush 只有在 `refresh_tree_once` 已经提交 revision 后才把
+    /// 焦点/caret 写进 presentation；刷新之前的失败保持旧 revision，宿主
+    /// 的已提交帧不会包含这次变化。
+    fn tree_revision(&self, tree: TreeSlot) -> u64 {
+        self.state
+            .borrow()
+            .tree(tree)
             .map_or(0, |tree| tree.revision)
     }
 
@@ -15152,6 +15581,47 @@ mod lineage_tests {
                 .iter()
                 .any(|event| matches!(event, TextTrace::Settlement { .. })),
             "an equal dependency write must not settle the edit"
+        );
+    }
+
+    /// 闭包降级的隐式 memo `value`；处理器把旧值相等地写回依赖。
+    #[component]
+    fn ImplicitMemoEqualWrite() -> MountResult<MountPlan> {
+        let draft = signal(String::from("a"));
+        view! {
+            <text-input
+                aria:label="implicit-memo-equal"
+                value={move || draft.get()}
+                on:input={move |_value: String| draft.set(draft.get())}
+            />
+        }
+    }
+
+    #[test]
+    fn an_equal_write_cannot_settle_an_implicit_memo_editor() {
+        let mut app = Runtime::new();
+        app.mount(|| view! { <ImplicitMemoEqualWrite /> })
+            .expect("mount");
+        let diagnostics = app.take_diagnostics();
+        assert!(
+            matches!(
+                diagnostics.as_slice(),
+                [RuntimeDiagnostic::MemoValueBinding { .. }]
+            ),
+            "the implicit memo binding is diagnosed: {diagnostics:?}"
+        );
+
+        let input = input_id(&app, "implicit-memo-equal");
+        app.set_caret_node(input, 1).expect("caret");
+        app.insert_text_node(input, "b").expect("edit");
+        assert_eq!(text_of(&app, "implicit-memo-equal"), "ab");
+
+        let events = trace(&app);
+        assert!(
+            !events
+                .iter()
+                .any(|event| matches!(event, TextTrace::Settlement { .. })),
+            "an equal write must not settle an implicit memo editor: {events:?}"
         );
     }
 
@@ -19559,7 +20029,7 @@ mod turn_budget_tests {
     }
 
     #[test]
-    fn a_lifecycle_action_unwind_restores_the_diagnostic_window() {
+    fn a_contained_value_drop_restores_the_diagnostic_window() {
         let slot: Rc<RefCell<Option<Signal<PanicOnDrop>>>> = Rc::new(RefCell::new(None));
         let mut app = Runtime::new();
         app.declare_windows({
@@ -19577,16 +20047,58 @@ mod turn_budget_tests {
         let window = app.show("main").expect("show the window");
         assert!(slot.borrow().is_some(), "the window owns the value");
 
-        // 关闭释放 signal 槽位；值析构 panic 穿过 close_window 的无窗口
-        // 生命周期动作。恢复失败会让 "main" 永久留在 diagnostic_window。
-        let failure = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            let _ = app.close_window(window);
-        }));
-        assert!(failure.is_err(), "the value destructor unwinds the close");
+        // 关闭释放 signal 槽位；值析构 panic 由释放批次收敛（#399），
+        // close 正常返回。无论收尾路径如何，诊断归属都不能把 "main"
+        // 永久留在 diagnostic_window。
+        app.close_window(window)
+            .expect("the value destructor panic is contained by the close");
+        assert!(
+            app.take_diagnostics().iter().any(|diagnostic| matches!(
+                diagnostic,
+                crate::RuntimeDiagnostic::CleanupPanicked(panic)
+                    if panic.message() == "signal value drop boom"
+            )),
+            "the contained destructor panic is reported as a cleanup diagnostic"
+        );
         assert_eq!(
             app.state.borrow().diagnostic_window,
             None,
-            "the failed close does not leave its window key behind"
+            "the close does not leave its window key behind"
+        );
+    }
+
+    /// 关闭的 cleanup 返回 typed `CreationError`（Err 路径，不是 panic）时，
+    /// 生命周期入口也要恢复诊断归属。
+    #[test]
+    fn a_close_cleanup_creation_error_restores_the_diagnostic_window() {
+        let mut app = Runtime::new();
+        app.declare_windows(|catalog| {
+            catalog.window(WindowSpec::new("main").primary(), |_| {
+                on_cleanup(|| {
+                    let _rejected = signal(1_u32);
+                });
+                view! { <view /> }
+            })?;
+            Ok(())
+        })
+        .expect("declare the window");
+        let window = app.show("main").expect("show the window");
+
+        let error = app
+            .close_window(window)
+            .expect_err("the cleanup creation rejection is reported");
+        assert!(
+            matches!(error, WindowError::Creation(CreationError::Cleanup)),
+            "unexpected close error: {error:?}"
+        );
+        assert!(
+            !app.window_alive(window),
+            "the window is released despite the typed cleanup error"
+        );
+        assert_eq!(
+            app.state.borrow().diagnostic_window,
+            None,
+            "the typed close error does not leave its window key behind"
         );
     }
 }
@@ -20771,6 +21283,95 @@ mod flush_fault_tests {
         assert!(
             app.take_flush_faults().is_ok(),
             "the taken channels do not leak into the next flush"
+        );
+    }
+}
+
+#[cfg(test)]
+mod focus_finalize_tests {
+    #![allow(unused_braces)]
+
+    use super::*;
+    use crate::prelude::*;
+
+    #[component]
+    fn PressFinalizeProbe() -> MountResult<MountPlan> {
+        view! {
+            <view>
+                <button aria:label="first">"First"</button>
+                <button aria:label="second">"Second"</button>
+            </view>
+        }
+    }
+
+    /// 成功的按压移动焦点时收尾恰好一次：`move_focus` 自己发布焦点移动，
+    /// `finish_focus_turn` 在 caret 决策之后再做一次收尾。多一次收尾会让
+    /// `refresh_round` 多推进一轮（重复的整树刷新）。
+    #[test]
+    fn a_successful_focus_press_finalizes_the_turn_once() {
+        let mut app = Runtime::new();
+        app.mount(|| view! { <PressFinalizeProbe /> })
+            .expect("mount the press probe");
+        app.focus("first").expect("focus the first button");
+        let second = app
+            .presentation()
+            .expect("snapshot")
+            .find_label("second")
+            .expect("second")
+            .id();
+        let rounds = app.state.borrow().refresh_round;
+
+        let report = app
+            .dispatch_intent(Intent::press(second, None))
+            .expect("press the second button");
+        assert!(report.is_ok());
+        assert!(report.changed(), "the focus move published a change");
+        assert_eq!(
+            app.state.borrow().refresh_round - rounds,
+            2,
+            "one flush publishes the focus move, one publishes the turn's single finalize"
+        );
+    }
+
+    /// `Refreshed` 跳过了 `finish_command_without_ui`；刷新失败写回 `State`
+    /// 的 fault 必须并入本 turn，而不是留给下一次无关 turn。公共 API 构造
+    /// 不出“树刷新期间记录 fault 且刷新随后失败”的场景（值阶段之前结算的
+    /// Memo fault 会成为本轮主错误），这里直接种入 `State` 固定收尾通道。
+    #[test]
+    fn a_refreshed_focus_turn_folds_residual_flush_faults() {
+        let mut app = Runtime::new();
+        app.mount(|| view! { <PressFinalizeProbe /> })
+            .expect("mount the press probe");
+        let _turn = app.begin_direct_turn().expect("begin the turn");
+        let state = app.state.clone();
+        let mut report = TurnReport::default();
+        let published = crate::context::install(&state, || {
+            app.state.borrow_mut().fault = Some(crate::context::ContextFault {
+                operation: "Signal::set",
+                phase: Phase::Memo,
+            });
+            app.finish_focus_turn(
+                &mut report,
+                Err(FocusFlushError::Refreshed(MountError::FactoryFailed(
+                    Box::new(MountError::Component("boom")),
+                ))),
+            )
+        });
+        assert!(!published, "a failed refresh publishes nothing");
+        assert_eq!(
+            report.errors(),
+            [
+                TurnError::FactoryFailed(MountError::Component("boom")),
+                TurnError::Reactive(ReactiveError::Context {
+                    operation: "Signal::set",
+                    phase: Phase::Memo,
+                }),
+            ],
+            "the residual fault is folded after the flush's primary error"
+        );
+        assert!(
+            app.state.borrow().fault.is_none(),
+            "the folded fault does not leak into the next turn"
         );
     }
 }

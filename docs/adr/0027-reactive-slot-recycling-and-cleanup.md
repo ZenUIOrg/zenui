@@ -42,7 +42,9 @@ oracle 的独立 memo 缓存同样以 `(slot, generation)` 为键；绑定读取
 3. 每个 owner 的回调按登记逆序执行，单条 panic 收敛为 `RuntimeDiagnostic::CleanupPanicked`，后续回调继续；
 4. 全部 cleanup 结束后才释放资源（含 Signal/Memo 值与事件槽），因此回调仍能读取本 owner 与父 owner 的存活 Signal/Memo。
 
-这一顺序也把用户 `Drop` 与 cleanup 移出了 State 借用窗口。释放批次本身可以再触发新的 disposed owner（cleanup 不能写，但运行时收尾可能），drain 循环到队列为空。
+这一顺序也把用户 `Drop` 与 cleanup 移出了 State 借用窗口。资源释放只把用户值（Signal/Memo 值、memo 计算闭包、事件处理器、Show/For factory）从槽位取出，真正的析构在 `drain_disposals` 的同一借用之外逐个执行；单条 `Drop` panic 收敛为 `CleanupPanicked`，同批次其余值继续析构，槽位已经回到 free list。释放批次本身可以再触发新的 disposed owner（cleanup 不能写，但运行时收尾可能），drain 循环到队列为空。
+
+应用 owner（slot 0）不在窗口关闭时释放；`Runtime::quit` 结束会话时释放它，它的 cleanup 恰好运行一次。失败的 `setup`/根挂载把本次尝试登记的资源与 cleanup 一起交给释放批次，因此失败前登记的 cleanup 会运行并仍能读取本次尝试创建的状态。
 
 ## 备选方案
 
