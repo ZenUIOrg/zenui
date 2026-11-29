@@ -3650,6 +3650,15 @@ impl State {
         self.window_is_visible(key) && !self.close_epochs.contains_key(key)
     }
 
+    /// 该 activation 是否有待决关闭；待决期间窗口所有权交付延迟到 epoch 解除。
+    ///
+    /// 只匹配同一 activation：旧 epoch 不会拦住重开后的新窗口。
+    pub(crate) fn window_close_pending(&self, window: WindowCtx) -> bool {
+        self.close_epochs
+            .get(window.key)
+            .is_some_and(|epoch| epoch.parent == window)
+    }
+
     fn element_accepts_input(&self, element: usize) -> bool {
         self.tree_for_element(element).is_some_and(|key| match key {
             TreeSlot::Root => true,

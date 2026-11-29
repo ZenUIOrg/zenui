@@ -563,6 +563,15 @@ impl State {
         }
     }
 
+    /// 窗口关闭确认挂起期间，窗口所有权 continuation 不得运行，避免在
+    /// Allow/Deny 结算前修改确认状态。应用所有权任务不经过这个门。
+    fn task_delivery_suspended(&self, owner: TaskOwner) -> bool {
+        match owner {
+            TaskOwner::App => false,
+            TaskOwner::Window(window) => self.window_close_pending(window),
+        }
+    }
+
     /// 每次只取一个可执行的交付，避免在 State 借用内调用 continuation。
     pub(crate) fn next_delivery(&mut self) -> Option<DeliveryStep> {
         let candidates: Vec<u32> = self
@@ -587,6 +596,12 @@ impl State {
                 return Some(DeliveryStep::Discard);
             }
             if registered {
+                // 关闭确认挂起期间窗口所有权交付延迟到 epoch 解除；完成值与
+                // continuation 留在队列里，后续批次仍按任务顺序执行。应用所有权
+                // 与其他窗口不受这个 epoch 影响。
+                if self.task_delivery_suspended(owner) {
+                    continue;
+                }
                 let owner = owner.owner_id();
                 let record = self.tasks.get_mut(&id)?;
                 let value = record.completion.take()?;

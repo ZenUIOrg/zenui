@@ -68,6 +68,7 @@ tasks: delivered=2 | 2 remaining | Add | All | Active | Done | Reverse | Clear d
 | --- | --- |
 | 窗口 activation 内交付 | `tests/tasks.rs::a_window_owned_task_delivers_inside_its_activation` |
 | 窗口关闭取消窗口所有权交付 | `tests/tasks.rs::closing_a_window_cancels_window_owned_delivery`、`a_closed_window_cancels_status_and_rejects_late_registration` |
+| 关闭确认挂起延迟窗口所有权交付 | `tests/tasks.rs::a_pending_close_delays_window_delivery_until_deny_resumes_it_in_order`、`a_window_close_epoch_does_not_block_app_owned_delivery`、`allow_discards_the_delayed_window_delivery`、`closing_the_parent_during_the_epoch_discards_the_delayed_delivery` |
 | 重开使用新代际，旧交付不命中新界面 | `tests/tasks.rs::reopening_uses_a_new_activation_and_discards_the_old_delivery` |
 | app 所有权任务跨窗口提交共享模型 | `tests/tasks.rs::an_app_owned_task_commits_the_shared_model_after_the_window_closes` |
 | worker 完成、continuation 与 UI 交付是不同事实 | `tests/tasks.rs::completion_is_distinct_from_delivery_and_a_late_continuation_runs`、`task_status_tracks_completion_and_delivery` |

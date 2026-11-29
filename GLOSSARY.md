@@ -41,7 +41,7 @@ _Avoid_: window command, deferred window event
 _Avoid_: close mode, quit policy
 
 **Close epoch**:
-一个父窗口 activation 的一次待决关闭请求；绑定父窗口、声明的确认窗口和挂起前的焦点，只有第一个有效 Allow/Deny 生效。待决期间父窗口输入挂起。
+一个父窗口 activation 的一次待决关闭请求；绑定父窗口、声明的确认窗口和挂起前的焦点，只有第一个有效 Allow/Deny 生效。待决期间父窗口输入挂起，其窗口所有权任务交付延迟到 epoch 解除。
 _Avoid_: close transaction, close session
 
 **Window role**:
