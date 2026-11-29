@@ -1297,22 +1297,22 @@ impl ReactiveValue for DropBomb {
 }
 
 #[component]
-fn DropPanicRetryHost(
+fn DropPanicHost(
     store: RowStore<Note>,
     target: RowId,
     armed: Rc<Cell<bool>>,
 ) -> MountResult<MountPlan> {
     let rows = store.rows(AllNotes)?;
     let write = store.clone();
-    // 外部编辑器保留被删除行的编辑器消费者：行卸载后删除尝试仍有读者，
-    // 值阶段之前失败的帧因此能直接观察到 step 0 已记录尝试。
+    // 外部编辑器保留被删除行的编辑器消费者：行卸载后该编辑器在值阶段读到
+    // `FieldMissing`，断言因此同时固定 panic 没有结束这一帧。
     let target_text = store.field::<String>(target, NOTE_TEXT);
     let factory_armed = Rc::clone(&armed);
     view! {
         <view>
-            <button aria:label="break" on:click={move || {
+            <button aria:label="unmount" on:click={move || {
                 write.remove(target).expect("remove the row");
-            }}>"Break"</button>
+            }}>"Unmount"</button>
             <text-input
                 aria:label="retry editor"
                 value={target_text}
@@ -1320,8 +1320,8 @@ fn DropPanicRetryHost(
             />
             <For each={rows} key={|note: &Note| note.key}>
                 {move |row: RowView<Note>| {
-                    // 行 owner 的 Signal 值随卸载释放；armed 时 Drop panic
-                    // 穿过行卸载，由树刷新边界捕获。
+                    // 行 owner 的 Signal 值随卸载释放；armed 时释放批次捕获
+                    // 这条 Drop panic 并记为 CleanupPanicked，刷新继续值阶段。
                     let _bomb = signal(DropBomb {
                         armed: Rc::clone(&factory_armed),
                     });
@@ -1348,14 +1348,14 @@ fn a_contained_row_value_drop_still_settles_the_deletion() {
     app.mount({
         let store = store.clone();
         let armed = Rc::clone(&armed);
-        move || view! { <DropPanicRetryHost store={store} target={target} armed={armed} /> }
+        move || view! { <DropPanicHost store={store} target={target} armed={armed} /> }
     })
     .expect("mount the drop panic host");
     assert!(text_present(&app, "A"));
 
     armed.set(true);
     let report = app
-        .click_label("break")
+        .click_label("unmount")
         .expect("the drop panic is contained in the turn report");
     assert!(
         report.errors().iter().any(|error| matches!(

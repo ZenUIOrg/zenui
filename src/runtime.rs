@@ -4089,11 +4089,13 @@ impl State {
         false
     }
 
-    /// 把一个已经从窗口槽位摘除的用户闭包登记到延迟析构队列。
+    /// 把一个已经从槽位或任务记录摘除的用户值登记到延迟析构队列。
     ///
-    /// 处理器闭包可能捕获带 `Drop` 的用户值；析构放在 State 借用之外，
-    /// 与 owner 资源释放使用同一条 panic 收敛路径。
-    fn defer_user_drop<T: 'static>(&mut self, value: Option<T>) {
+    /// 窗口处理器闭包、任务的 continuation 与完成值都可能捕获带 `Drop`
+    /// 的用户值。取消任务与关闭窗口发生在 `State` 借用内，不能就地析构：
+    /// 析构放在同一借用之外，与 owner 资源释放使用同一条 panic 收敛路径
+    /// （单条 panic 记为 `CleanupPanicked`，其余值继续析构）。
+    pub(crate) fn defer_value_drop<T: 'static>(&mut self, value: Option<T>) {
         if let Some(value) = value {
             self.pending_value_drops.push(Box::new(value));
         }
@@ -4103,13 +4105,13 @@ impl State {
         self.window_factory_ran = true;
         // 旧 activation 的处理器不能进入新 factory；正常关闭已经清理过。
         let drop_handler = self.drop_handlers.remove(key);
-        self.defer_user_drop(drop_handler);
+        self.defer_value_drop(drop_handler);
         let keydown = self.keydown_handlers.remove(key);
-        self.defer_user_drop(keydown);
+        self.defer_value_drop(keydown);
         let commands = self.command_handlers.remove(key);
-        self.defer_user_drop(commands);
+        self.defer_value_drop(commands);
         let menu_state = self.menu_state_handlers.remove(key);
-        self.defer_user_drop(menu_state);
+        self.defer_value_drop(menu_state);
         let generation = self
             .windows
             .get(key)
@@ -4137,15 +4139,15 @@ impl State {
         // 处理器闭包是用户代码；摘除后在 State 借用之外析构，单条 panic
         // 不能穿过 close_window/quit。
         let close = self.close_handlers.remove(key);
-        self.defer_user_drop(close);
+        self.defer_value_drop(close);
         let drop_handler = self.drop_handlers.remove(key);
-        self.defer_user_drop(drop_handler);
+        self.defer_value_drop(drop_handler);
         let keydown = self.keydown_handlers.remove(key);
-        self.defer_user_drop(keydown);
+        self.defer_value_drop(keydown);
         let commands = self.command_handlers.remove(key);
-        self.defer_user_drop(commands);
+        self.defer_value_drop(commands);
         let menu_state = self.menu_state_handlers.remove(key);
-        self.defer_user_drop(menu_state);
+        self.defer_value_drop(menu_state);
         let Some(record) = self.windows.get_mut(key) else {
             return;
         };
@@ -6792,7 +6794,9 @@ impl Runtime {
     /// 到应用 owner 的资源与 cleanup，可以重试。调用方在 setup 之前经
     /// `signal_in(app_owner(), …)`/`memo_in` 创建的应用级资源不属于这次尝试，
     /// 失败后仍然存活且可读（见 [`Runtime::app_owner`]）。
-    /// 应用级 setup 之后不能再调用 [`Runtime::mount`]。
+    /// 失败的回滚 cleanup 若违反契约，不替换本次失败的错误：契约违反随失败
+    /// 一起被消费，不留给之后的 turn/quit；cleanup 自身的 panic 仍记为开发
+    /// 诊断。应用级 setup 之后不能再调用 [`Runtime::mount`]。
     pub fn setup<R>(&mut self, setup: impl FnOnce() -> R) -> Result<R, MountError> {
         {
             let state = self.state.borrow();
@@ -6805,8 +6809,11 @@ impl Runtime {
                 ));
             }
         }
+        // 失败的 setup 只撤销本次操作追加的暂存记录；更早的记录不能因为
+        // 一次失败被静默丢弃（与 mount/abort_open 的收尾一致）。
+        let pending_mark = self.state.borrow().turn.pending_errors.len();
         let state = self.state.clone();
-        context::install(&state, || {
+        let result = context::install(&state, || {
             with_state(|state| {
                 state.fault = None;
                 state.write_error = None;
@@ -6850,7 +6857,24 @@ impl Runtime {
             }
             with_state(|state| state.app_setup = true);
             Ok(value)
-        })
+        });
+        if result.is_err() {
+            // 失败的 setup 没有 turn 报告可以交付旁路错误。回滚 cleanup 在
+            // `with_state` 结尾的释放批次里运行，可能新记下契约违反；这些
+            // 记录必须在这里、drain 之后取走，不能冒充之后某个干净
+            // turn/quit 的 cleanup 失败。失败操作自己的错误优先——回滚是它的
+            // 内部副作用，契约违反不在 setup 调用点额外上浮（与 mount 和
+            // abort_open 的收尾规则一致），panic 仍以开发诊断保留。
+            let mut state = self.state.borrow_mut();
+            state.fault = None;
+            state.write_error = None;
+            state.creation_error = None;
+            state.structure_write = None;
+            state.structure_write_scopes.clear();
+            state.refresh_errors.clear();
+            state.turn.pending_errors.truncate(pending_mark);
+        }
+        result
     }
 
     /// 挂载无窗口的根界面；factory 与组件 setup 在 `Phase::Setup` 中运行。
@@ -19542,6 +19566,41 @@ mod turn_budget_tests {
             app.state.borrow().diagnostic_window,
             None,
             "the close does not leave its window key behind"
+        );
+    }
+
+    /// 关闭的 cleanup 返回 typed `CreationError`（Err 路径，不是 panic）时，
+    /// 生命周期入口也要恢复诊断归属。
+    #[test]
+    fn a_close_cleanup_creation_error_restores_the_diagnostic_window() {
+        let mut app = Runtime::new();
+        app.declare_windows(|catalog| {
+            catalog.window(WindowSpec::new("main").primary(), |_| {
+                on_cleanup(|| {
+                    let _rejected = signal(1_u32);
+                });
+                view! { <view /> }
+            })?;
+            Ok(())
+        })
+        .expect("declare the window");
+        let window = app.show("main").expect("show the window");
+
+        let error = app
+            .close_window(window)
+            .expect_err("the cleanup creation rejection is reported");
+        assert!(
+            matches!(error, WindowError::Creation(CreationError::Cleanup)),
+            "unexpected close error: {error:?}"
+        );
+        assert!(
+            !app.window_alive(window),
+            "the window is released despite the typed cleanup error"
+        );
+        assert_eq!(
+            app.state.borrow().diagnostic_window,
+            None,
+            "the typed close error does not leave its window key behind"
         );
     }
 }

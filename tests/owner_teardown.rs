@@ -508,3 +508,358 @@ fn a_panicking_application_value_drop_is_contained_during_quit() {
         "the quit release batch reports the contained drop: {messages:?}"
     );
 }
+
+#[test]
+fn a_panicking_continuation_capture_is_contained_during_close_window() {
+    let armed = Rc::new(Cell::new(false));
+    let mut app = Runtime::new();
+    let window = app
+        .open_window("main", |_| view! { <view /> })
+        .expect("open the window");
+    let task = app
+        .spawn_task(window.task_scope(), |_| 5_i32)
+        .expect("spawn the window task");
+    app.task_done(task, {
+        let bomb = PanicOnDrop::new(&armed, "continuation capture boom");
+        move |_| {
+            let _keep = &bomb;
+            Ok(())
+        }
+    })
+    .expect("register the continuation");
+
+    armed.set(true);
+    let contained = catch_unwind(AssertUnwindSafe(|| app.close_window(window)));
+    armed.set(false);
+    let close = contained
+        .unwrap_or_else(|_| panic!("a continuation capture destructor panic escaped close_window"));
+    close.expect("the continuation capture destructor panic is contained by the close");
+
+    assert!(
+        !app.window_alive(window),
+        "the close still releases the window after the contained panic"
+    );
+    let messages = cleanup_messages(&mut app);
+    assert!(
+        messages
+            .iter()
+            .any(|message| message == "continuation capture boom"),
+        "the cancelled continuation is dropped in the release batch: {messages:?}"
+    );
+
+    // 取消仍然完整：worker 结果进入交付队列后作为丢弃结算，任务记录不残留
+    // continuation。
+    app.wait_for_tasks();
+    let report = app
+        .drive_tasks()
+        .expect("the cancelled delivery is discarded");
+    assert_eq!(report.discarded, 1, "the cancelled result is discarded");
+    assert_eq!(
+        app.task_status(task),
+        Some(TaskStatus::Stale),
+        "the task record settles as stale"
+    );
+}
+
+#[test]
+fn a_panicking_continuation_capture_is_contained_during_quit() {
+    let armed = Rc::new(Cell::new(false));
+    let runs = Rc::new(Cell::new(0));
+    let mut app = Runtime::new();
+    app.setup({
+        let runs = Rc::clone(&runs);
+        move || {
+            on_cleanup({
+                let runs = Rc::clone(&runs);
+                move || runs.set(runs.get() + 1)
+            });
+        }
+    })
+    .expect("application setup");
+    let window = app
+        .open_window("main", |_| view! { <view /> })
+        .expect("open the window");
+    let task = app
+        .spawn_task(window.task_scope(), |_| 5_i32)
+        .expect("spawn the window task");
+    app.task_done(task, {
+        let bomb = PanicOnDrop::new(&armed, "continuation capture boom");
+        move |_| {
+            let _keep = &bomb;
+            Ok(())
+        }
+    })
+    .expect("register the continuation");
+
+    armed.set(true);
+    let contained = catch_unwind(AssertUnwindSafe(|| app.quit()));
+    armed.set(false);
+    let quit = contained
+        .unwrap_or_else(|_| panic!("a continuation capture destructor panic escaped quit"));
+    quit.expect("quit contains the continuation capture destructor panic");
+
+    assert_eq!(
+        runs.get(),
+        1,
+        "the application-owner cleanup still runs after the contained panic"
+    );
+    assert!(!app.session_alive(), "the session still ends");
+    assert!(app.windows().is_empty(), "every activation is released");
+    let messages = cleanup_messages(&mut app);
+    assert!(
+        messages
+            .iter()
+            .any(|message| message == "continuation capture boom"),
+        "the cancelled continuation is dropped in the release batch: {messages:?}"
+    );
+}
+
+#[test]
+fn a_reentrant_signal_read_from_a_continuation_drop_is_contained() {
+    let seen = Rc::new(Cell::new(0));
+    let mut app = Runtime::new();
+    let owner = app.app_owner();
+    let live = app.signal_in(owner, 41_i32).expect("app-owned signal");
+    let window = app
+        .open_window("main", |_| view! { <view /> })
+        .expect("open the window");
+    let task = app
+        .spawn_task(window.task_scope(), |_| ())
+        .expect("spawn the window task");
+    app.task_done(task, {
+        let guard = ReadOnDrop {
+            source: live,
+            seen: Rc::clone(&seen),
+        };
+        move |_| {
+            let _keep = &guard;
+            Ok(())
+        }
+    })
+    .expect("register the continuation");
+
+    let contained = catch_unwind(AssertUnwindSafe(|| app.close_window(window)));
+    let close =
+        contained.unwrap_or_else(|_| panic!("the continuation drop panicked through close_window"));
+    close.expect("the continuation drop reads a live signal outside the state borrow");
+
+    assert_eq!(
+        seen.get(),
+        41,
+        "a live app-owned signal is readable from a cancelled continuation's Drop"
+    );
+    let messages = cleanup_messages(&mut app);
+    assert!(
+        !messages.iter().any(|message| message.contains("borrow")),
+        "the read never observes the state RefCell borrow: {messages:?}"
+    );
+    app.quit().expect("quit after the contained reentrant read");
+}
+
+#[test]
+fn a_panicking_show_factory_capture_is_contained_on_close() {
+    let armed = Rc::new(Cell::new(false));
+    let mut app = Runtime::new();
+    let window = app
+        .open_window("main", {
+            let armed = Rc::clone(&armed);
+            move |_| {
+                let show = signal(true);
+                let bomb = PanicOnDrop::new(&armed, "show factory boom");
+                // `then` 工厂归 Show payload 所有；关闭时随 payload 在释放
+                // 批次里析构，而不是在 State 借用内。
+                let then = move || -> MountResult<MountPlan> {
+                    let _keep = &bomb;
+                    Ok(MountPlan::new(vec![zenui::view::text_static("shown")]))
+                };
+                Ok(MountPlan::new(vec![zenui::view::element(
+                    "view",
+                    Vec::new(),
+                    vec![zenui::view::show(show, then, None)],
+                )]))
+            }
+        })
+        .expect("open the window");
+    assert!(
+        app.texts().iter().any(|text| text == "shown"),
+        "the Show branch mounts"
+    );
+
+    armed.set(true);
+    let contained = catch_unwind(AssertUnwindSafe(|| app.close_window(window)));
+    armed.set(false);
+    let close =
+        contained.unwrap_or_else(|_| panic!("the Show factory capture panic escaped close_window"));
+    close.expect("the Show factory capture panic is contained by the close");
+
+    let messages = cleanup_messages(&mut app);
+    assert!(
+        messages
+            .iter()
+            .any(|message| message == "show factory boom"),
+        "the Show payload factory is dropped in the release batch: {messages:?}"
+    );
+}
+
+#[test]
+fn a_panicking_for_factory_capture_is_contained_on_close() {
+    let armed = Rc::new(Cell::new(false));
+    let mut app = Runtime::new();
+    let window = app
+        .open_window("main", {
+            let armed = Rc::clone(&armed);
+            move |_| {
+                let store = Store::new();
+                let rows = store.rows(Filter::All);
+                let bomb = PanicOnDrop::new(&armed, "for factory boom");
+                view! {
+                    <view>
+                        <For each={rows} store={store} key={|row: &TodoRow| row.id}>
+                            {move |_item: RowView<TodoRow>| {
+                                let _keep = &bomb;
+                                view! { <text>"row"</text> }
+                            }}
+                        </For>
+                    </view>
+                }
+            }
+        })
+        .expect("open the window");
+
+    armed.set(true);
+    let contained = catch_unwind(AssertUnwindSafe(|| app.close_window(window)));
+    armed.set(false);
+    let close =
+        contained.unwrap_or_else(|_| panic!("the For factory capture panic escaped close_window"));
+    close.expect("the For factory capture panic is contained by the close");
+
+    let messages = cleanup_messages(&mut app);
+    assert!(
+        messages.iter().any(|message| message == "for factory boom"),
+        "the For payload driver drops its row factory in the release batch: {messages:?}"
+    );
+}
+
+#[test]
+fn window_handler_captures_with_panicking_drops_are_contained_on_close() {
+    let armed = Rc::new(Cell::new(false));
+    let mut app = Runtime::new();
+    app.declare_windows({
+        let armed = Rc::clone(&armed);
+        move |catalog| {
+            catalog.menu("main", MenuSpec::new().command("main.capture", "Capture"))?;
+            catalog.window(
+                WindowSpec::new("main")
+                    .primary()
+                    .close_policy(ClosePolicy::Confirm),
+                {
+                    let armed = Rc::clone(&armed);
+                    move |window| {
+                        let close_bomb = PanicOnDrop::new(&armed, "close handler drop boom");
+                        window
+                            .on_close(move |_| {
+                                let _keep = &close_bomb;
+                                CloseOutcome::Deny
+                            })
+                            .expect("register the close handler");
+                        let keydown_bomb = PanicOnDrop::new(&armed, "keydown handler drop boom");
+                        window
+                            .on_keydown(move |_| {
+                                let _keep = &keydown_bomb;
+                                HandlerOutcome::Ok
+                            })
+                            .expect("register the keydown handler");
+                        let drop_bomb = PanicOnDrop::new(&armed, "file drop handler drop boom");
+                        window
+                            .on_drop(move |_| {
+                                let _keep = &drop_bomb;
+                            })
+                            .expect("register the file drop handler");
+                        let command_bomb = PanicOnDrop::new(&armed, "command handler drop boom");
+                        window
+                            .on_command("main.capture", move |_| {
+                                let _keep = &command_bomb;
+                                HandlerOutcome::Ok
+                            })
+                            .expect("register the command handler");
+                        let menu_bomb = PanicOnDrop::new(&armed, "menu state handler drop boom");
+                        window
+                            .on_menu_state(move |_| {
+                                let _keep = &menu_bomb;
+                                MenuCommandState::new(true, false)
+                            })
+                            .expect("register the menu state handler");
+                        view! { <view /> }
+                    }
+                },
+            )?;
+            Ok(())
+        }
+    })
+    .expect("declare the windows");
+    let window = app.show("main").expect("show the window");
+
+    armed.set(true);
+    let contained = catch_unwind(AssertUnwindSafe(|| app.close_window(window)));
+    armed.set(false);
+    let close =
+        contained.unwrap_or_else(|_| panic!("a window handler capture panic escaped close_window"));
+    close.expect("the window handler capture panics are contained by the close");
+
+    let messages = cleanup_messages(&mut app);
+    for expected in [
+        "close handler drop boom",
+        "keydown handler drop boom",
+        "file drop handler drop boom",
+        "command handler drop boom",
+        "menu state handler drop boom",
+    ] {
+        assert!(
+            messages.iter().any(|message| message == expected),
+            "missing contained handler capture drop {expected:?}: {messages:?}"
+        );
+    }
+}
+
+#[test]
+fn an_application_cleanup_contract_violation_is_a_single_session_error_on_quit() {
+    let mut app = Runtime::new();
+    app.setup(|| {
+        on_cleanup(|| {
+            let _rejected = signal(1_i32);
+        });
+    })
+    .expect("application setup");
+
+    let error = app
+        .quit()
+        .expect_err("the application cleanup contract violation is reported");
+    assert_eq!(
+        error,
+        SessionError::Window(WindowError::Creation(CreationError::Cleanup)),
+        "quit surfaces the application cleanup rejection through the session channel"
+    );
+    app.quit()
+        .expect("the consumed fault does not resurface on the idempotent quit");
+}
+
+#[test]
+fn a_failed_setup_consumes_rollback_cleanup_contract_violations() {
+    let mut app = Runtime::new();
+    let error = app
+        .setup(|| {
+            on_cleanup(|| {
+                let _rejected = signal(1_i32);
+            });
+            panic!("setup boom");
+        })
+        .expect_err("the setup panics");
+    assert!(
+        matches!(&error, MountError::Panic(panic) if panic.message() == "setup boom"),
+        "the original setup failure is reported: {error:?}"
+    );
+
+    app.quit().expect(
+        "a cleanup contract violation during the failed setup's rollback is consumed, not a later session error",
+    );
+}
