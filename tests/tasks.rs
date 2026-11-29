@@ -1462,6 +1462,114 @@ fn a_delivery_batch_reports_a_batch_end_blur_handler_error() {
     );
 }
 
+#[component]
+fn PanickingDeliveryBlurProbe(victim_gone: Signal<bool>) -> MountResult<MountPlan> {
+    let disabled = memo(move || victim_gone.get());
+    view! {
+        <view>
+            <button
+                aria:label="victim"
+                disabled={disabled}
+                on:blur={move |_event: &mut BlurEvent| -> Result<(), HandlerError> {
+                    panic!("batch blur boom")
+                }}
+            >"Victim"</button>
+        </view>
+    }
+}
+
+#[test]
+fn a_delivery_batch_reports_a_panicking_batch_end_blur_handler() {
+    let mut app = Runtime::new();
+    let gone = app.setup(|| signal(false)).expect("application setup");
+    app.open_window("main", move |_| {
+        view! { <PanickingDeliveryBlurProbe victim_gone={gone} /> }
+    })
+    .expect("open the blur probe window");
+    app.focus("victim").expect("focus the victim");
+
+    let task = app
+        .spawn_task(app.task_scope(), |_| ())
+        .expect("spawn a task");
+    app.task_done(task, move |_| {
+        // 批次末 flush 会禁用仍聚焦的控件，焦点结算随即运行 on:blur。
+        gone.set(true);
+        Ok(())
+    })
+    .expect("task continuation");
+    app.wait_for_tasks();
+
+    let report = app.drive_tasks().expect("the batch report");
+    assert_eq!(report.delivered, 1);
+    assert!(
+        matches!(
+            report.errors(),
+            [MountError::HandlerPanicked(panic)] if panic.message() == "batch blur boom"
+        ),
+        "the panicking batch-end blur handler belongs to the delivery report: {:?}",
+        report.errors()
+    );
+    assert_eq!(
+        app.focused(),
+        None,
+        "the disabled target blurs and focus settles"
+    );
+
+    // panic 后批次状态已经结束：下一批次不会继承该错误。
+    let report = app.drive_tasks().expect("the next batch is clean");
+    assert!(
+        report.is_ok(),
+        "the panicking handler does not leak into the next batch: {:?}",
+        report.errors()
+    );
+}
+
+#[test]
+fn a_delivery_batch_reports_request_budget_exhaustion_from_a_continuation() {
+    let mut app = Runtime::new();
+    app.declare_windows(|catalog| {
+        catalog.window(WindowSpec::new("main").primary(), |_| {
+            view! { <view><text aria:label="main">"main"</text></view> }
+        })?;
+        catalog.window(WindowSpec::new("other"), |_| {
+            view! { <view><text aria:label="other">"other"</text></view> }
+        })?;
+        Ok(())
+    })
+    .expect("declare the request catalog");
+    let main = app.show("main").expect("show main");
+
+    let task = app
+        .spawn_task(main.task_scope(), |_| ())
+        .expect("spawn a window-owned task");
+    app.task_done(task, move |_| {
+        // 一个 Delivery turn 的窗口请求上限是 64；超出的调用立即返回
+        // BudgetExceeded，并由批次报告收走。
+        for _ in 0..80 {
+            let _ = main.request_show("other");
+        }
+        Ok(())
+    })
+    .expect("task continuation");
+    app.wait_for_tasks();
+
+    let report = app.drive_tasks().expect("the batch report");
+    assert_eq!(report.delivered, 1);
+    assert!(
+        matches!(report.errors(), [MountError::BudgetExceeded]),
+        "the exhausted request budget belongs to the delivery report: {:?}",
+        report.errors()
+    );
+
+    // 预算计数按 turn 重置：下一批次干净，成功排队的请求不构成错误。
+    let report = app.drive_tasks().expect("the next batch is clean");
+    assert!(
+        report.is_ok(),
+        "the budget error does not leak into the next batch: {:?}",
+        report.errors()
+    );
+}
+
 #[derive(Clone, Debug, PartialEq)]
 struct NonTurnProbeRow {
     key: u32,
