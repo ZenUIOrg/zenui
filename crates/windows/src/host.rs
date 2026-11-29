@@ -17082,7 +17082,7 @@ mod tests {
 
     #[test]
     fn hiding_the_pending_parent_redrives_the_suspended_delivery() {
-        let (mut host, written, runs, task) = suspended_delivery_host();
+        let (mut host, _written, runs, task) = suspended_delivery_host();
         host.hide(MAIN).expect("hide the pending parent");
         assert_eq!(
             runs.load(Ordering::SeqCst),
@@ -17117,7 +17117,7 @@ mod tests {
 
     #[test]
     fn closing_the_pending_parent_discards_the_suspended_delivery() {
-        let (mut host, written, runs, task) = suspended_delivery_host();
+        let (mut host, _written, runs, task) = suspended_delivery_host();
         host.close(MAIN).expect("close the pending group");
         assert_eq!(
             runs.load(Ordering::SeqCst),
@@ -17140,7 +17140,7 @@ mod tests {
 
     #[test]
     fn the_confirmation_x_redrives_the_suspended_delivery() {
-        let (mut host, written, runs, task) = suspended_delivery_host();
+        let (mut host, _written, runs, task) = suspended_delivery_host();
         send_msg_in(
             &mut host,
             "confirm",
@@ -17164,7 +17164,7 @@ mod tests {
 
     #[test]
     fn the_confirmation_system_close_redrives_the_suspended_delivery() {
-        let (mut host, written, runs, task) = suspended_delivery_host();
+        let (mut host, _written, runs, task) = suspended_delivery_host();
         send_msg_in(
             &mut host,
             "confirm",
@@ -17189,7 +17189,7 @@ mod tests {
 
     #[test]
     fn the_confirmation_escape_redrives_the_suspended_delivery() {
-        let (mut host, written, runs, task) = suspended_delivery_host();
+        let (mut host, _written, runs, task) = suspended_delivery_host();
         send_msg_in(
             &mut host,
             "confirm",
