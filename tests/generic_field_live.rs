@@ -3,9 +3,11 @@
 //! #398 回归：通用行 `Field` 在已挂载绑定上是活读源。
 //!
 //! 覆盖：`store.update` 到达已挂载的文本输入且不重挂载；`on:input` 的等值
-//! 写入结算编辑器；写尝试只在记录它的 turn 的 flush 里推进——收尾早于
+//! 写入结算编辑器；等值写尝试只在记录它的 turn 的 flush 里推进——收尾早于
 //! step 0 的 turn、另一个 runtime 的观察提交、以及 flush 内由 memo 发起的
-//! 等值写入，都不能结算后续 turn 的编辑；删除行后已挂载绑定报
+//! 等值写入，都不能结算后续 turn 的编辑；真实值变化不受 turn 归属限制，
+//! 过期或 flush 内产生的真实写入仍到达已挂载编辑器并把它结算到已提交值，
+//! 之后的编辑不会以过期本地文本覆盖模型；删除行后已挂载绑定报
 //! `FieldMissing` 并保留最后已提交值；卸载最后一个编辑器时回收字段写入
 //! 历史（Store 继续存活）；同键重建只得到新 `RowId`，旧句柄与未注册字段的
 //! 身份规则不变；普通文本绑定与文本输入 `value` 槽观察同一字段写入。
@@ -391,7 +393,7 @@ fn a_failed_flush_does_not_reapply_the_update_attempt() {
     assert_eq!(
         app.storage_report().field_write_entries,
         1,
-        "the flush applied the write attempt once before failing: the raw entry exists"
+        "the handler's attempt was applied at step 0 before the flush failed"
     );
 
     let report = app
@@ -405,7 +407,7 @@ fn a_failed_flush_does_not_reapply_the_update_attempt() {
     assert_eq!(
         app.storage_report().field_write_entries,
         1,
-        "the retry does not apply the attempt a second time"
+        "the next turn introduces no additional attempt key (map length cannot show a re-advance)"
     );
     assert_eq!(
         editor_text(&app, "editor 1").as_deref(),
@@ -685,6 +687,372 @@ fn a_flush_time_equal_write_does_not_settle_the_following_edit() {
         app.storage_report().field_write_entries,
         0,
         "the stale in-flush attempt is dropped without advancing the field epoch"
+    );
+}
+
+/// 在另一个 runtime 里发起一次真实写入；观察者只挂载文本与编辑器。
+#[component]
+fn RemoteRealWriter(store: RowStore<Note>, row: RowId) -> MountResult<MountPlan> {
+    let rows = store.rows(AllNotes)?;
+    let write = store.clone();
+    view! {
+        <view>
+            <button aria:label="remote real" on:click={move || {
+                write
+                    .update(row, |note| note.text = String::from("beta"))
+                    .expect("real write");
+            }}>"Write"</button>
+            <For each={rows} key={|note: &Note| note.key}>
+                {move |row: RowView<Note>| view! {
+                    <text aria:label={once(format!("remote text {}", row.key()))}>
+                        {row.field::<String>(TEXT)}
+                    </text>
+                }}
+            </For>
+        </view>
+    }
+}
+
+/// 观察共享 Store 的文本与编辑器；`on:input` 把输入的完整值写回，便于
+/// 发现一次基于过期本地文本的丢失更新。`For` 同时为这个 runtime 安装
+/// 提交观察者，直接字段绑定不会安装。
+#[component]
+fn SharedEditorHost(store: RowStore<Note>) -> MountResult<MountPlan> {
+    let rows = store.rows(AllNotes)?;
+    let write = store.clone();
+    view! {
+        <view>
+            <button aria:label="noop" on:click={move || {}}>"Noop"</button>
+            <For each={rows} key={|note: &Note| note.key}>
+                {move |row: RowView<Note>| {
+                    let text = row.field::<String>(TEXT);
+                    let write = write.clone();
+                    let id = row.id();
+                    view! {
+                        <text aria:label="shared text">{text}</text>
+                        <text-input
+                            aria:label="shared editor"
+                            value={text}
+                            on:input={move |value: String| {
+                                write
+                                    .update(id, |note| note.text = value.clone())
+                                    .expect("write the edit");
+                            }}
+                        />
+                    }
+                }}
+            </For>
+        </view>
+    }
+}
+
+/// 另一个 runtime 的真实写入落在观察者上一个 turn 之后：观察者的下一个
+/// turn 只能看到一条过期提交。真实值变化必须越过 turn 归属到达编辑器，
+/// 否则编辑器保留过期本地文本，用户的下一次输入会覆盖对方的真实写入。
+#[test]
+fn a_cross_runtime_real_write_reaches_the_mounted_editor() {
+    let store = note_store();
+    let row = insert(&store, note(1, "alpha"));
+
+    let mut writer = Runtime::new();
+    writer
+        .mount({
+            let store = store.clone();
+            move || view! { <RemoteRealWriter store={store} row={row} /> }
+        })
+        .expect("mount the writer runtime");
+    assert_eq!(text_of(&writer, "remote text 1"), "alpha");
+
+    let mut editor = Runtime::new();
+    editor
+        .mount({
+            let store = store.clone();
+            move || view! { <SharedEditorHost store={store} /> }
+        })
+        .expect("mount the observing runtime");
+    let node = editor_node(&editor, "shared editor");
+    editor.focus_node(node).expect("focus the editor");
+    editor.set_caret_node(node, 5).expect("caret at the end");
+
+    // 观察者先走一个 turn：写入者的提交因此归属观察者的更早 turn。
+    editor
+        .click_label("noop")
+        .expect("the observer's first turn");
+    writer
+        .click_label("remote real")
+        .expect("the real write commits in the writer's turn");
+    assert_eq!(
+        editor_text(&editor, "shared editor").as_deref(),
+        Some("alpha"),
+        "the observing runtime has not flushed the foreign commit yet"
+    );
+
+    editor
+        .click_label("noop")
+        .expect("the observing turn delivers the real change");
+    assert_eq!(
+        text_of(&editor, "shared text"),
+        "beta",
+        "the value binding observes the stale real change"
+    );
+    assert_eq!(
+        editor_text(&editor, "shared editor").as_deref(),
+        Some("beta"),
+        "the stale real change reaches the editor and settles it to the committed value"
+    );
+    assert_eq!(
+        editor.storage_report().field_write_entries,
+        1,
+        "the stale real change advances the editor attempt"
+    );
+
+    // 下一次编辑基于已结算的提交值；过期本地文本不再覆盖模型。
+    let report = editor
+        .type_text_node(node, "X")
+        .expect("edit the settled editor");
+    assert!(
+        report.errors().is_empty(),
+        "the edit turn completes: {:?}",
+        report.errors()
+    );
+    assert_eq!(
+        editor_text(&editor, "shared editor").as_deref(),
+        Some("betaX"),
+        "the edit extends the committed value, not the stale local text"
+    );
+    assert_eq!(
+        store.get(row).expect("the row").text,
+        "betaX",
+        "the handler writes the settled text, so the foreign change is not lost"
+    );
+}
+
+/// 直接写入发生在任何 turn 之外：观察者在一个 turn 的 flush 里才结算它。
+/// turn 归属让这条提交显得过期，但真实值变化仍必须到达已挂载编辑器。
+#[test]
+fn a_direct_update_before_a_turn_reaches_the_mounted_editor() {
+    let store = note_store();
+    let row = insert(&store, note(1, "alpha"));
+    let mut app = Runtime::new();
+    app.mount({
+        let store = store.clone();
+        move || view! { <SharedEditorHost store={store} /> }
+    })
+    .expect("mount the observing runtime");
+    let node = editor_node(&app, "shared editor");
+    app.focus_node(node).expect("focus the editor");
+    app.set_caret_node(node, 5).expect("caret at the end");
+
+    store
+        .update(row, |note| note.text = String::from("beta"))
+        .expect("the out-of-turn update");
+    assert_eq!(
+        editor_text(&app, "shared editor").as_deref(),
+        Some("alpha"),
+        "the direct update stays pending until a flush"
+    );
+
+    app.click_label("noop")
+        .expect("the first turn delivers the out-of-turn update");
+    assert_eq!(text_of(&app, "shared text"), "beta");
+    assert_eq!(
+        editor_text(&app, "shared editor").as_deref(),
+        Some("beta"),
+        "the stale real commit reaches the editor on the first turn"
+    );
+
+    let report = app
+        .type_text_node(node, "X")
+        .expect("edit the settled editor");
+    assert!(
+        report.errors().is_empty(),
+        "the edit turn completes: {:?}",
+        report.errors()
+    );
+    assert_eq!(
+        store.get(row).expect("the row").text,
+        "betaX",
+        "the edit is based on the committed value"
+    );
+}
+
+/// turn 在 step 0 之前结束：处理器先做一次真实写入，再惰性求值一个在
+/// Memo 阶段写 Signal 的 memo。收尾在 `refresh_internal` 之前返回 fault，
+/// 提交留在日志里；下一个 turn 的 flush 仍必须把真实值变化送到编辑器。
+#[component]
+fn PreStepRealFaultNotes(store: RowStore<Note>, row: RowId) -> MountResult<MountPlan> {
+    let rows = store.rows(AllNotes)?;
+    let trip = signal(false);
+    let sink = signal(0u32);
+    let lazy = memo(move || {
+        if trip.get() {
+            // 处理器内首次惰性求值运行在 Memo 阶段：这次写入非法，turn
+            // 在刷新开始前结束。
+            sink.set(0);
+        }
+        String::from("idle")
+    });
+    let write = store.clone();
+    view! {
+        <view>
+            <text aria:label="pre-step lazy label">{lazy}</text>
+            <button aria:label="pre-step real fault" on:click={move || {
+                write
+                    .update(row, |note| note.text = String::from("beta"))
+                    .expect("real write");
+                trip.set(true);
+                let _ = lazy.get();
+            }}>"Fault"</button>
+            <For each={rows} key={|note: &Note| note.key}>
+                {move |row: RowView<Note>| view! {
+                    <text aria:label={once(format!("pre-step text {}", row.key()))}>
+                        {row.field::<String>(TEXT)}
+                    </text>
+                    <text-input
+                        aria:label={once(format!("pre-step editor {}", row.key()))}
+                        value={row.field::<String>(TEXT)}
+                        on:input={move |_value: String| {}}
+                    />
+                }}
+            </For>
+        </view>
+    }
+}
+
+#[test]
+fn a_turn_faulting_before_step_zero_still_delivers_a_real_change() {
+    let store = note_store();
+    let row = insert(&store, note(1, "alpha"));
+    let mut app = Runtime::new();
+    app.mount({
+        let store = store.clone();
+        move || view! { <PreStepRealFaultNotes store={store} row={row} /> }
+    })
+    .expect("mount the note list");
+    let node = editor_node(&app, "pre-step editor 1");
+    app.focus_node(node).expect("focus the editor");
+    app.set_caret_node(node, 5).expect("caret at the end");
+
+    let report = app
+        .click_label("pre-step real fault")
+        .expect("the fault is contained in the turn report");
+    assert!(
+        matches!(
+            report.errors(),
+            [TurnError::ActionFailed(MountError::Context {
+                operation: "Signal::set",
+                ..
+            })]
+        ),
+        "the handler fault ends the turn before the flush: {:?}",
+        report.errors()
+    );
+    assert_eq!(
+        app.storage_report().field_write_entries,
+        0,
+        "no flush reached step 0, so the attempt was not applied yet"
+    );
+
+    let report = app
+        .type_text_node(node, "X")
+        .expect("type into the mounted editor");
+    assert!(
+        report.errors().is_empty(),
+        "the next edit's flush completes: {:?}",
+        report.errors()
+    );
+    assert_eq!(
+        text_of(&app, "pre-step text 1"),
+        "beta",
+        "the text binding observes the stale real change"
+    );
+    assert_eq!(
+        editor_text(&app, "pre-step editor 1").as_deref(),
+        Some("beta"),
+        "the stale real change settles the edit to the committed value instead of keeping alphaX"
+    );
+    assert_eq!(
+        store.get(row).expect("the row").text,
+        "beta",
+        "the handler wrote nothing, so the model keeps the real change"
+    );
+}
+
+/// flush 内由 memo 计算发起的真实写入：提交在 step 0 之后记录，本次 flush
+/// 不再处理它；下一个 turn 的 flush 仍必须把真实值变化送到编辑器。
+#[component]
+fn FlushRealWriteNotes(store: RowStore<Note>, row: RowId) -> MountResult<MountPlan> {
+    let rows = store.rows(AllNotes)?;
+    let trip = signal(false);
+    let write = store.clone();
+    let probe = memo(move || {
+        if trip.get() {
+            // 值阶段的 memo 计算运行在 flush 内；通用 `RowStore::update`
+            // 没有阶段门，这条提交因此落在本次 flush 的 step 0 之后。
+            write
+                .update(row, |note| note.text = String::from("beta"))
+                .expect("real write during the flush");
+        }
+        String::from("probe")
+    });
+    view! {
+        <view>
+            <text aria:label="flush real probe">{probe}</text>
+            <button aria:label="flush real write" on:click={move || trip.set(true)}>"Trip"</button>
+            <For each={rows} key={|note: &Note| note.key}>
+                {move |row: RowView<Note>| view! {
+                    <text-input
+                        aria:label={once(format!("flush real editor {}", row.key()))}
+                        value={row.field::<String>(TEXT)}
+                        on:input={move |_value: String| {}}
+                    />
+                }}
+            </For>
+        </view>
+    }
+}
+
+#[test]
+fn a_flush_time_real_write_reaches_the_editor_on_the_next_turn() {
+    let store = note_store();
+    let row = insert(&store, note(1, "alpha"));
+    let mut app = Runtime::new();
+    app.mount({
+        let store = store.clone();
+        move || view! { <FlushRealWriteNotes store={store} row={row} /> }
+    })
+    .expect("mount the note list");
+    let node = editor_node(&app, "flush real editor 1");
+    app.focus_node(node).expect("focus the editor");
+
+    app.click_label("flush real write")
+        .expect("the memo writes the store during the flush");
+    assert_eq!(
+        app.storage_report().field_write_entries,
+        0,
+        "the in-flush commit is recorded after step 0 and is not applied yet"
+    );
+    assert_eq!(
+        editor_text(&app, "flush real editor 1").as_deref(),
+        Some("alpha")
+    );
+
+    app.click_label("flush real write")
+        .expect("the second turn settles the pending real write");
+    assert_eq!(
+        editor_text(&app, "flush real editor 1").as_deref(),
+        Some("beta"),
+        "the in-flush real change reaches the editor on the next turn"
+    );
+    assert_eq!(
+        app.storage_report().field_write_entries,
+        1,
+        "the real in-flush change advances the editor attempt"
+    );
+    assert_eq!(
+        store.get(row).expect("the row").text,
+        "beta",
+        "the model keeps the memo's real write"
     );
 }
 

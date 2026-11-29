@@ -1293,17 +1293,27 @@ struct SessionState {
 /// 它们不产生净变化，但文本输入的 `value` 绑定需要据此结算本地编辑。同一
 /// 事务内先插入后更新的行由 `changes.inserted` 表达，不在 `updated` 中。
 ///
-/// 写尝试按记录它的 turn 归属：flush step 0 只推进当前 turn 记录的尝试。
-/// 在 turn 开始前记录、但该 turn 没有走到 step 0（例如处理器收尾在刷新前
-/// 返回 fault）的尝试，会在下一个 turn 的 step 0 被丢弃而不推进代数——
-/// 否则过期尝试会越过下一次编辑的派发快照，把本地文本结算回旧值。
-/// 记录被消费一次后同样清空该切片，失败的 flush 重试不会重放它。
+/// 写尝试分为两类：
+///
+/// - 真实值变化（`changes.fields`）不受 turn 归属限制：它总是推进对应字段
+///   的尝试代数，让已挂载编辑器重新观察并结算到已提交值。否则一条过期或
+///   flush 内产生的真实写入只会更新普通绑定，编辑器保留过期本地文本，
+///   用户的下一次编辑会以旧值覆盖它。
+/// - 相等写入（`updated` 中没有字段差异的行）是“处理器处理过这次编辑”的
+///   信号，只在记录它的 turn 的 flush 里推进，且记录时不在 flush 中：在
+///   turn 开始前记录、但该 turn 没有走到 step 0（例如处理器收尾在刷新前
+///   返回 fault）的尝试，会在下一个 turn 的 step 0 被丢弃；flush 内部由
+///   memo/工厂发起、或从更早一次同 turn flush 遗留下来的等值尝试，也不能
+///   越过后续编辑的派发快照。记录被消费一次后同样清空 `updated`，失败的
+///   flush 重试不会重放它。
 struct PendingEntry {
     store: StoreId,
     changes: ChangeSet,
     updated: Vec<RowId>,
     /// 记录这条提交时 [`PendingChanges::turn`] 的值。
     turn: u64,
+    /// 记录这条提交时是否有 flush 正在进行。
+    in_flush: bool,
 }
 
 #[derive(Default)]
@@ -1312,6 +1322,30 @@ struct PendingChanges {
     /// 当前 turn 序号；每个 turn 开始时推进。观察者在 turn 之外收到提交时
     /// 记录最近一次 turn 的序号，因此这类尝试不会被下一个 turn 误用。
     turn: u64,
+    /// 正在执行的 flush 深度；观察者回调只借用 `PendingChanges`，不能读
+    /// `State::phase`，因此用这个计数判断提交是否由 flush 内的值阶段发起。
+    /// 独立 `Cell` 让 guard 的 Drop 不依赖 `PendingChanges` 是否被借用。
+    flushing: Rc<Cell<u32>>,
+}
+
+/// flush 期间的提交归属：memo/工厂在刷新内发起的写入不是处理器对某次
+/// 编辑的响应。guard 在提前返回与 panic 展开时都会退避。
+struct FlushScope {
+    flushing: Rc<Cell<u32>>,
+}
+
+impl FlushScope {
+    fn enter(pending: &Rc<RefCell<PendingChanges>>) -> Self {
+        let flushing = Rc::clone(&pending.borrow().flushing);
+        flushing.set(flushing.get().saturating_add(1));
+        Self { flushing }
+    }
+}
+
+impl Drop for FlushScope {
+    fn drop(&mut self) {
+        self.flushing.set(self.flushing.get().saturating_sub(1));
+    }
 }
 
 impl PendingChanges {
@@ -1324,13 +1358,14 @@ impl PendingChanges {
             changes: changes.clone(),
             updated: updated.to_vec(),
             turn: self.turn,
+            in_flush: self.flushing.get() > 0,
         });
     }
 
     /// 新 turn 开始：之后记录的提交归属这个 turn。
     ///
-    /// 之前仍留在日志里的提交不会在新 turn 的 step 0 推进写尝试代数，
-    /// 但它们记录的净变化与删除行照常结算。
+    /// 之前仍留在日志里的提交的等值尝试不会在新 turn 的 step 0 推进写尝试
+    /// 代数，真实值变化仍会送达编辑器；它们记录的净变化与删除行照常结算。
     fn begin_turn(&mut self) {
         self.turn = self.turn.wrapping_add(1);
     }
@@ -1359,24 +1394,25 @@ impl PendingChanges {
             .map(|entry| entry.store)
     }
 
-    /// 每次提交的 Store 归属、净变化、更新行与记录时的 turn；字段失效按
-    /// 精确 `(row, field)` 应用，更新行按写尝试推进编辑器代数。
+    /// 每次提交的 Store 归属、净变化、更新行、记录时的 turn 与 flush 归属；
+    /// 字段失效按精确 `(row, field)` 应用，更新行按写尝试推进编辑器代数。
     ///
     /// 调用方应用完更新行后必须清空该切片。flush 失败时整条日志保留供
     /// 重试，但写尝试不能被重试再应用一次——`changes` 与 `removed` 的重试
     /// 只负责让绑定再次求值，不应让尝试代数越过后续 turn 的派发快照。
-    /// 只有 `turn` 等于当前 turn 的更新行会推进代数，其余只清空。
+    /// 只有真正代表本 turn 处理器写入的等值尝试会推进代数，其余只清空。
     fn entries_mut(
         &mut self,
-    ) -> impl Iterator<Item = (StoreId, &ChangeSet, &mut Vec<RowId>, u64)> + '_ {
+    ) -> impl Iterator<Item = (StoreId, &ChangeSet, &mut Vec<RowId>, u64, bool)> + '_ {
         self.log.iter_mut().map(|entry| {
             let PendingEntry {
                 store,
                 changes,
                 updated,
                 turn,
+                in_flush,
             } = entry;
-            (*store, &*changes, updated, *turn)
+            (*store, &*changes, updated, *turn, *in_flush)
         })
     }
 
@@ -7877,6 +7913,10 @@ impl Runtime {
         if self.tree_keys().is_empty() {
             return Err(MountError::Component("no committed interface is mounted"));
         }
+        // flush 内（memo、工厂、焦点结算）发起的 Store 写入记录 `in_flush`：
+        // 它们不是某个文本编辑的处理器写入，等值尝试不能结算后来的编辑。
+        let flush_pending = Rc::clone(&self.state.borrow().pending);
+        let _flush_scope = FlushScope::enter(&flush_pending);
         let (consumed, stores) = {
             let mut state = self.state.borrow_mut();
             state.read_faults.clear();
@@ -7910,34 +7950,41 @@ impl Runtime {
             let current_turn = pending.turn;
             let mut state = state_rc.borrow_mut();
             let runtime = state.id;
-            for (store, changes, updated, entry_turn) in pending.entries_mut() {
+            for (store, changes, updated, entry_turn, in_flush) in pending.entries_mut() {
                 if store == todo_store {
                     // Todo 的别名尝试在 finish_transaction 中同步记录；
                     // 这里仍消费掉更新的行，失败重试才不会再应用一次。
                     updated.clear();
                     continue;
                 }
+                // 等值尝试只在“本 turn、非 flush 产生的处理器写入”语义下
+                // 推进；真实值变化不受这条限制。
+                let handler_attempts = entry_turn == current_turn && !in_flush;
                 for (row, field) in &changes.fields {
-                    state.bump(DepKey::Field(crate::node::FieldKey::new(
-                        runtime,
-                        store,
-                        Some(*row),
-                        *field,
-                        None,
-                    )));
+                    let key = crate::node::FieldKey::new(runtime, store, Some(*row), *field, None);
+                    state.bump(DepKey::Field(key));
+                    if !handler_attempts {
+                        // 真实值变化必须送达编辑器：过期提交或 flush 内提交
+                        // 若只推进失效代数，编辑器不会重新观察，会保留过期
+                        // 本地文本并在下一次编辑时覆盖已提交的真实写入。
+                        // 字段级尝试只结算真正变了的字段。
+                        state.note_field_write_attempt(key);
+                    }
                 }
                 if let Some(fields) = state.store_field_ids(store) {
                     // 更新尝试覆盖相等写入：字段值没变时净变化为空，但
-                    // 挂载的文本输入仍要把本地编辑结算到已提交值。尝试只
-                    // 在记录它的 turn 的 flush 里推进：在 turn 开始前记录、
-                    // 但该 turn 没走到 step 0（收尾在刷新前返回 fault）的
-                    // 尝试在这里丢弃，否则会越过下一次编辑的派发快照，把
-                    // 本地文本结算回旧值。相等写入没有值变化，丢弃安全。
+                    // 挂载的文本输入仍要把本地编辑结算到已提交值。等值尝试
+                    // 只在记录它的 turn、且不在 flush 内产生时推进：在 turn
+                    // 开始前记录、但该 turn 没走到 step 0（收尾在刷新前返回
+                    // fault）的尝试在这里丢弃，否则会越过下一次编辑的派发
+                    // 快照；flush 内由 memo/工厂发起、或同 turn 更早一次
+                    // flush 遗留的等值尝试同样不能结算后续编辑。相等写入
+                    // 没有值变化，丢弃安全。
                     //
                     // 尝试还只应用一次：失败的 flush 保留这条提交的净变化
                     // 供重试，重试不再推进尝试代数，否则失败 turn 之后的
                     // 编辑会被过期尝试误判为“本 turn 处理器写过”。
-                    if entry_turn == current_turn {
+                    if handler_attempts {
                         for row in updated.iter() {
                             for field in fields.iter() {
                                 state.note_field_write_attempt(crate::node::FieldKey::new(
@@ -7986,8 +8033,8 @@ impl Runtime {
         // step 6：flush 完整结束后才丢弃本次消费的提交。提前返回的错误帧
         // 保留 PendingChanges；flush 执行中（结构/工厂）产生的提交也保留到
         // 下一次 flush 的 step 0，下一次 flush 仍能看到这些删除行。写尝试
-        // 在 step 0 已按记录它的 turn 应用（过期记录直接丢弃）并清空，
-        // 重试只重放净变化，不再推进尝试代数。
+        // 在 step 0 已按 turn/flush 归属应用（不适用的等值尝试直接丢弃，
+        // 真实值变化总是送达）并清空，重试只重放净变化，不再推进尝试代数。
         self.state
             .borrow()
             .pending
@@ -18214,6 +18261,243 @@ mod turn_budget_tests {
         assert!(
             app.texts().iter().any(|text| text == "ok"),
             "the queued turn keeps the last committed text"
+        );
+    }
+}
+
+#[cfg(test)]
+mod field_attempt_tests {
+    #![allow(unused_braces)]
+
+    use super::*;
+    use crate::model::{FieldDef, SchemaBuilder};
+    use crate::prelude::*;
+    use crate::{component, memo, signal, view};
+
+    const TEXT: FieldId = FieldId::new(0);
+
+    #[derive(Clone, Debug, PartialEq)]
+    struct AttemptNote {
+        key: u32,
+        text: String,
+    }
+
+    impl Row for AttemptNote {
+        type Key = u32;
+
+        fn key(&self) -> u32 {
+            self.key
+        }
+    }
+
+    fn attempt_store() -> RowStore<AttemptNote> {
+        let schema = SchemaBuilder::new()
+            .field(FieldDef::comparing(TEXT, |note: &AttemptNote| &note.text))
+            .build()
+            .expect("attempt schema");
+        RowStore::new(schema)
+    }
+
+    fn insert_note(store: &RowStore<AttemptNote>, text: &str) -> RowId {
+        store
+            .insert(AttemptNote {
+                key: 1,
+                text: text.to_owned(),
+            })
+            .expect("insert the row")
+            .0
+    }
+
+    fn input_node(app: &Runtime, label: &str) -> NodeId {
+        app.presentation()
+            .expect("snapshot")
+            .find_label(label)
+            .expect("the text input")
+            .id()
+    }
+
+    fn input_text(app: &Runtime, label: &str) -> Option<String> {
+        app.presentation()
+            .expect("snapshot")
+            .find_label(label)
+            .expect("the text input")
+            .text_value()
+            .map(str::to_owned)
+    }
+
+    fn attempt_key(
+        app: &Runtime,
+        store: &RowStore<AttemptNote>,
+        row: RowId,
+    ) -> crate::node::FieldKey {
+        let state = app.state.borrow();
+        crate::node::FieldKey::new(state.id, store.id(), Some(row), TEXT, None)
+    }
+
+    /// 值阶段的 memo 在 flush 内发起一次等值写入；提交记录在 step 0 之后。
+    #[component]
+    fn InFlushEqualEditor(store: RowStore<AttemptNote>, row: RowId) -> MountResult<MountPlan> {
+        let text = store.field::<String>(row, TEXT);
+        let trip = signal(false);
+        let write = store.clone();
+        let probe = memo(move || {
+            if trip.get() {
+                write
+                    .update(row, |note| note.text = String::from("alpha"))
+                    .expect("equal write during the flush");
+            }
+            String::from("probe")
+        });
+        view! {
+            <view>
+                <text aria:label="in-flush probe">{probe}</text>
+                <button aria:label="in-flush trip" on:click={move || trip.set(true)}>"Trip"</button>
+                <text-input
+                    aria:label="in-flush editor"
+                    value={text}
+                    on:input={move |_value: String| {}}
+                />
+            </view>
+        }
+    }
+
+    /// 同一 turn 内，flush 1 在 step 0 之后记录一条等值提交，随后 FIFO
+    /// 队列派发的 Backspace 才产生本地编辑。flush 2 的 step 0 不能把这条
+    /// 早于派发快照的等值尝试当成“本 turn 处理器写过”，否则退格被结算掉。
+    #[test]
+    fn an_in_flush_equal_write_does_not_settle_a_later_queued_edit() {
+        let store = attempt_store();
+        let row = insert_note(&store, "alpha");
+        let mut app = Runtime::new();
+        app.mount({
+            let store = store.clone();
+            move || view! { <InFlushEqualEditor store={store} row={row} /> }
+        })
+        .expect("mount the editor host");
+        let input = input_node(&app, "in-flush editor");
+        app.focus_node(input).expect("focus the editor");
+        app.set_caret_node(input, 5).expect("caret at the end");
+
+        // 模拟宿主在 turn 内再次派发：phase 不是 Idle 时 Intent 进入 FIFO
+        // 队列。与既有 `nested_intents_run_after_the_outer_turn_in_fifo_order`
+        // 一样直接设置 phase；公共 API 不暴露 turn 内重入。
+        app.state.borrow_mut().phase = Phase::Event;
+        app.dispatch_intent(Intent::keydown(
+            input,
+            Key::Backspace,
+            Modifiers::new(false, false, false, false),
+        ))
+        .expect("queue the backspace");
+        app.state.borrow_mut().phase = Phase::Idle;
+
+        // 外层 turn：flush 1 结算 memo 并记录等值提交；同一 turn 的
+        // FIFO drain 随后派发 Backspace，flush 2 在同一个 turn 内运行。
+        app.click_label("in-flush trip").expect("the outer turn");
+
+        assert_eq!(
+            input_text(&app, "in-flush editor").as_deref(),
+            Some("alph"),
+            "an equal write recorded in an earlier flush of the same turn must not settle the later edit"
+        );
+        assert_eq!(
+            app.storage_report().field_write_entries,
+            0,
+            "the dropped equal attempt leaves no field attempt entry"
+        );
+
+        // 下一个真实 turn 仍然干净：没有遗留尝试结算新编辑。直接派发
+        // 走 Backspace 内建默认，编辑器不需要 `on:keydown`。
+        app.dispatch_intent(Intent::keydown(
+            input,
+            Key::Backspace,
+            Modifiers::new(false, false, false, false),
+        ))
+        .expect("a real next turn");
+        assert_eq!(
+            input_text(&app, "in-flush editor").as_deref(),
+            Some("alp"),
+            "the next real turn keeps the local text"
+        );
+    }
+
+    /// 处理器先做等值写入，再让 memo 在 Memo 阶段写 Signal；flush 在 step 0
+    /// 之后、值阶段之前以 Context fault 结束，提交留在日志里。
+    #[component]
+    fn FailedFlushEditor(store: RowStore<AttemptNote>, row: RowId) -> MountResult<MountPlan> {
+        let text = store.field::<String>(row, TEXT);
+        let trip = signal(false);
+        let sink = signal(0u32);
+        let probe = memo(move || {
+            if trip.get() {
+                // Memo 阶段写 Signal 非法：本轮 flush 在值阶段之前失败。
+                sink.set(0);
+            }
+            String::from("probe")
+        });
+        let write = store.clone();
+        view! {
+            <view>
+                <text aria:label="failed probe">{probe}</text>
+                <button aria:label="failed trip" on:click={move || {
+                    write
+                        .update(row, |note| note.text = String::from("alpha"))
+                        .expect("equal write");
+                    trip.set(true);
+                }}>"Trip"</button>
+                <text-input
+                    aria:label="failed editor"
+                    value={text}
+                    on:input={move |_value: String| {}}
+                />
+            </view>
+        }
+    }
+
+    /// step 0 应用等值尝试后 flush 失败，记录保留给同一 turn 内的重试。
+    /// 重试不能再推进尝试代数一次（`updated` 切片必须已被消费清空）。
+    /// 条目计数无法区分重复推进（map 长度不变），这里直接比较代数。
+    #[test]
+    fn a_same_turn_flush_retry_does_not_advance_the_attempt_epoch_again() {
+        let store = attempt_store();
+        let row = insert_note(&store, "alpha");
+        let mut app = Runtime::new();
+        app.mount({
+            let store = store.clone();
+            move || view! { <FailedFlushEditor store={store} row={row} /> }
+        })
+        .expect("mount the editor host");
+        let key = attempt_key(&app, &store, row);
+        let before = app.state.borrow().field_write_epoch(key);
+
+        let report = app
+            .click_label("failed trip")
+            .expect("the fault is contained in the turn report");
+        assert!(
+            matches!(
+                report.errors(),
+                [TurnError::ActionFailed(MountError::Context {
+                    operation: "Signal::set",
+                    ..
+                })]
+            ),
+            "the failed flush is reported after step 0: {:?}",
+            report.errors()
+        );
+        let applied = app.state.borrow().field_write_epoch(key);
+        assert_eq!(
+            applied,
+            before + 1,
+            "step 0 applies the handler's equal attempt once before the flush fails"
+        );
+        assert_eq!(app.storage_report().field_write_entries, 1);
+
+        // 同一 turn 内再 flush 一次：`Runtime::refresh` 在下一个
+        // `begin_turn` 之前仍看到同一条记录（turn 归属不变）。
+        let _ = app.refresh();
+        assert_eq!(
+            app.state.borrow().field_write_epoch(key),
+            applied,
+            "the retry must not advance the consumed attempt again"
         );
     }
 }
