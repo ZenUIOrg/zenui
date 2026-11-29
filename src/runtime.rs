@@ -1293,19 +1293,25 @@ struct SessionState {
 /// 它们不产生净变化，但文本输入的 `value` 绑定需要据此结算本地编辑。同一
 /// 事务内先插入后更新的行由 `changes.inserted` 表达，不在 `updated` 中。
 ///
-/// 写尝试每份记录只应用一次：flush step 0 推进尝试代数后立即清空该切片，
-/// 失败的 flush 只保留 `changes`/`removed` 供重试（[`PendingChanges::entries_mut`]）。
-/// 否则重试会把过期尝试再推进一次，让失败 turn 之后的编辑误判为“本 turn
-/// 的处理器写过”。
+/// 写尝试按记录它的 turn 归属：flush step 0 只推进当前 turn 记录的尝试。
+/// 在 turn 开始前记录、但该 turn 没有走到 step 0（例如处理器收尾在刷新前
+/// 返回 fault）的尝试，会在下一个 turn 的 step 0 被丢弃而不推进代数——
+/// 否则过期尝试会越过下一次编辑的派发快照，把本地文本结算回旧值。
+/// 记录被消费一次后同样清空该切片，失败的 flush 重试不会重放它。
 struct PendingEntry {
     store: StoreId,
     changes: ChangeSet,
     updated: Vec<RowId>,
+    /// 记录这条提交时 [`PendingChanges::turn`] 的值。
+    turn: u64,
 }
 
 #[derive(Default)]
 struct PendingChanges {
     log: Vec<PendingEntry>,
+    /// 当前 turn 序号；每个 turn 开始时推进。观察者在 turn 之外收到提交时
+    /// 记录最近一次 turn 的序号，因此这类尝试不会被下一个 turn 误用。
+    turn: u64,
 }
 
 impl PendingChanges {
@@ -1317,7 +1323,16 @@ impl PendingChanges {
             store,
             changes: changes.clone(),
             updated: updated.to_vec(),
+            turn: self.turn,
         });
+    }
+
+    /// 新 turn 开始：之后记录的提交归属这个 turn。
+    ///
+    /// 之前仍留在日志里的提交不会在新 turn 的 step 0 推进写尝试代数，
+    /// 但它们记录的净变化与删除行照常结算。
+    fn begin_turn(&mut self) {
+        self.turn = self.turn.wrapping_add(1);
     }
 
     fn removed(&self) -> impl Iterator<Item = RowId> + '_ {
@@ -1344,20 +1359,24 @@ impl PendingChanges {
             .map(|entry| entry.store)
     }
 
-    /// 每次提交的 Store 归属、净变化与更新行；字段失效按精确
-    /// `(row, field)` 应用，更新行按写尝试推进编辑器代数。
+    /// 每次提交的 Store 归属、净变化、更新行与记录时的 turn；字段失效按
+    /// 精确 `(row, field)` 应用，更新行按写尝试推进编辑器代数。
     ///
     /// 调用方应用完更新行后必须清空该切片。flush 失败时整条日志保留供
     /// 重试，但写尝试不能被重试再应用一次——`changes` 与 `removed` 的重试
     /// 只负责让绑定再次求值，不应让尝试代数越过后续 turn 的派发快照。
-    fn entries_mut(&mut self) -> impl Iterator<Item = (StoreId, &ChangeSet, &mut Vec<RowId>)> + '_ {
+    /// 只有 `turn` 等于当前 turn 的更新行会推进代数，其余只清空。
+    fn entries_mut(
+        &mut self,
+    ) -> impl Iterator<Item = (StoreId, &ChangeSet, &mut Vec<RowId>, u64)> + '_ {
         self.log.iter_mut().map(|entry| {
             let PendingEntry {
                 store,
                 changes,
                 updated,
+                turn,
             } = entry;
-            (*store, &*changes, updated)
+            (*store, &*changes, updated, *turn)
         })
     }
 
@@ -3712,7 +3731,9 @@ impl State {
     /// 从 Idle 状态开始一个新 turn 的预算计数；暂存错误保留给收尾报告。
     ///
     /// 每个 turn 取新的单调 epoch；处理器错误与排队 Intent 据此只归属于
-    /// 记录它们的 turn，收尾不会误领更早的记录。
+    /// 记录它们的 turn，收尾不会误领更早的记录。同时推进提交日志的 turn
+    /// 序号：上一次 turn 没有走到 step 0 就结束时，它留下的写尝试不能在
+    /// 本次 turn 的 flush 里推进编辑器代数。
     pub(crate) fn begin_turn(&mut self) {
         self.turn.active = true;
         self.turn.epoch = self.next_turn_epoch;
@@ -3733,6 +3754,7 @@ impl State {
         self.structure_write_scopes.clear();
         // 上一次 turn 的 drain 若因内部 panic 中断，下一 turn 仍必须能继续。
         self.turn.draining_intents = false;
+        self.pending.borrow_mut().begin_turn();
     }
 
     /// 记录处理器错误或排队 Intent 时使用的 turn 归属；不在 turn 内为 0。
@@ -7885,9 +7907,10 @@ impl Runtime {
         let pending = Rc::clone(&state_rc.borrow().pending);
         {
             let mut pending = pending.borrow_mut();
+            let current_turn = pending.turn;
             let mut state = state_rc.borrow_mut();
             let runtime = state.id;
-            for (store, changes, updated) in pending.entries_mut() {
+            for (store, changes, updated, entry_turn) in pending.entries_mut() {
                 if store == todo_store {
                     // Todo 的别名尝试在 finish_transaction 中同步记录；
                     // 这里仍消费掉更新的行，失败重试才不会再应用一次。
@@ -7906,18 +7929,25 @@ impl Runtime {
                 if let Some(fields) = state.store_field_ids(store) {
                     // 更新尝试覆盖相等写入：字段值没变时净变化为空，但
                     // 挂载的文本输入仍要把本地编辑结算到已提交值。尝试只
-                    // 推进一次：失败的 flush 保留这条提交的净变化供重试，
-                    // 重试却不能再次推进尝试代数，否则失败 turn 之后的
+                    // 在记录它的 turn 的 flush 里推进：在 turn 开始前记录、
+                    // 但该 turn 没走到 step 0（收尾在刷新前返回 fault）的
+                    // 尝试在这里丢弃，否则会越过下一次编辑的派发快照，把
+                    // 本地文本结算回旧值。相等写入没有值变化，丢弃安全。
+                    //
+                    // 尝试还只应用一次：失败的 flush 保留这条提交的净变化
+                    // 供重试，重试不再推进尝试代数，否则失败 turn 之后的
                     // 编辑会被过期尝试误判为“本 turn 处理器写过”。
-                    for row in updated.iter() {
-                        for field in fields.iter() {
-                            state.note_field_write_attempt(crate::node::FieldKey::new(
-                                runtime,
-                                store,
-                                Some(*row),
-                                *field,
-                                None,
-                            ));
+                    if entry_turn == current_turn {
+                        for row in updated.iter() {
+                            for field in fields.iter() {
+                                state.note_field_write_attempt(crate::node::FieldKey::new(
+                                    runtime,
+                                    store,
+                                    Some(*row),
+                                    *field,
+                                    None,
+                                ));
+                            }
                         }
                     }
                     // 删除先把失效代数推到已挂载绑定：文本输入与普通绑定
@@ -7956,7 +7986,8 @@ impl Runtime {
         // step 6：flush 完整结束后才丢弃本次消费的提交。提前返回的错误帧
         // 保留 PendingChanges；flush 执行中（结构/工厂）产生的提交也保留到
         // 下一次 flush 的 step 0，下一次 flush 仍能看到这些删除行。写尝试
-        // 在 step 0 已应用并清空，重试只重放净变化，不再推进尝试代数。
+        // 在 step 0 已按记录它的 turn 应用（过期记录直接丢弃）并清空，
+        // 重试只重放净变化，不再推进尝试代数。
         self.state
             .borrow()
             .pending

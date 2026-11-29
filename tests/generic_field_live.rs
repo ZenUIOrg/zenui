@@ -3,9 +3,12 @@
 //! #398 回归：通用行 `Field` 在已挂载绑定上是活读源。
 //!
 //! 覆盖：`store.update` 到达已挂载的文本输入且不重挂载；`on:input` 的等值
-//! 写入结算编辑器；删除行后已挂载绑定报 `FieldMissing` 并保留最后已提交值；
-//! 同键重建只得到新 `RowId`，旧句柄与未注册字段的身份规则不变；普通文本
-//! 绑定与文本输入 `value` 槽观察同一字段写入。
+//! 写入结算编辑器；写尝试只在记录它的 turn 的 flush 里推进——收尾早于
+//! step 0 的 turn、另一个 runtime 的观察提交、以及 flush 内由 memo 发起的
+//! 等值写入，都不能结算后续 turn 的编辑；删除行后已挂载绑定报
+//! `FieldMissing` 并保留最后已提交值；卸载最后一个编辑器时回收字段写入
+//! 历史（Store 继续存活）；同键重建只得到新 `RowId`，旧句柄与未注册字段的
+//! 身份规则不变；普通文本绑定与文本输入 `value` 槽观察同一字段写入。
 
 use std::cell::Cell;
 use std::rc::Rc;
@@ -385,6 +388,11 @@ fn a_failed_flush_does_not_reapply_the_update_attempt() {
         report.errors()
     );
     assert_eq!(editor_text(&app, "editor 1").as_deref(), Some("alpha"));
+    assert_eq!(
+        app.storage_report().field_write_entries,
+        1,
+        "the flush applied the write attempt once before failing: the raw entry exists"
+    );
 
     let report = app
         .type_text_node(node, "X")
@@ -395,11 +403,289 @@ fn a_failed_flush_does_not_reapply_the_update_attempt() {
         report.errors()
     );
     assert_eq!(
+        app.storage_report().field_write_entries,
+        1,
+        "the retry does not apply the attempt a second time"
+    );
+    assert_eq!(
         editor_text(&app, "editor 1").as_deref(),
         Some("alphaX"),
         "the stale attempt must not settle the edit: delivery lag keeps the typed text"
     );
     assert_eq!(text_of(&app, "trip label"), "tripped");
+}
+
+/// turn 在 step 0 之前结束：处理器先做等值写入，再惰性求值一个在 Memo
+/// 阶段写 Signal 的 memo。收尾在 `refresh_internal` 之前返回 Context fault，
+/// 提交留在日志里；下一个 turn 的 flush 不能在派发快照之后应用这条过期尝试。
+#[component]
+fn PreStepFaultNotes(store: RowStore<Note>, row: RowId) -> MountResult<MountPlan> {
+    let rows = store.rows(AllNotes)?;
+    let trip = signal(false);
+    let sink = signal(0u32);
+    let lazy = memo(move || {
+        if trip.get() {
+            // 处理器内首次惰性求值运行在 Memo 阶段：这次写入非法，turn
+            // 在刷新开始前结束。
+            sink.set(0);
+        }
+        String::from("idle")
+    });
+    let write = store.clone();
+    view! {
+        <view>
+            <text aria:label="lazy label">{lazy}</text>
+            <button aria:label="pre-step fault" on:click={move || {
+                write
+                    .update(row, |note| note.text = String::from("alpha"))
+                    .expect("equal write");
+                trip.set(true);
+                // 在处理器内触发惰性求值：memo 的 `Signal::set` 让本 turn
+                // 没有到达任何 flush 的 step 0。
+                let _ = lazy.get();
+            }}>"Fault"</button>
+            <For each={rows} key={|note: &Note| note.key}>
+                {move |row: RowView<Note>| view! {
+                    <text-input
+                        aria:label={once(format!("editor {}", row.key()))}
+                        value={row.field::<String>(TEXT)}
+                        on:input={move |_value: String| {}}
+                    />
+                }}
+            </For>
+        </view>
+    }
+}
+
+#[test]
+fn a_turn_aborted_before_step_zero_does_not_settle_the_next_edit() {
+    let store = note_store();
+    let row = insert(&store, note(1, "alpha"));
+    let mut app = Runtime::new();
+    app.mount({
+        let store = store.clone();
+        move || view! { <PreStepFaultNotes store={store} row={row} /> }
+    })
+    .expect("mount the note list");
+    let node = editor_node(&app, "editor 1");
+    app.focus_node(node).expect("focus the editor");
+    app.set_caret_node(node, 5).expect("caret at the end");
+
+    let report = app
+        .click_label("pre-step fault")
+        .expect("the fault is contained in the turn report");
+    assert!(
+        matches!(
+            report.errors(),
+            [TurnError::ActionFailed(MountError::Context {
+                operation: "Signal::set",
+                ..
+            })]
+        ),
+        "the handler fault ends the turn before the flush: {:?}",
+        report.errors()
+    );
+    assert_eq!(editor_text(&app, "editor 1").as_deref(), Some("alpha"));
+    assert_eq!(
+        app.storage_report().field_write_entries,
+        0,
+        "no flush reached step 0, so the attempt was not applied yet"
+    );
+
+    let report = app
+        .type_text_node(node, "X")
+        .expect("type into the mounted editor");
+    assert!(
+        report.errors().is_empty(),
+        "the next edit's flush completes: {:?}",
+        report.errors()
+    );
+    assert_eq!(
+        editor_text(&app, "editor 1").as_deref(),
+        Some("alphaX"),
+        "an attempt whose turn ended before step 0 must not settle the next edit"
+    );
+    assert_eq!(
+        app.storage_report().field_write_entries,
+        0,
+        "the stale attempt is dropped without advancing the field epoch"
+    );
+}
+
+/// 安装自己的提交观察者，并在一个 turn 里等值更新共享 Store 的另一个 runtime。
+#[component]
+fn RemoteEqualWriter(store: RowStore<Note>, row: RowId) -> MountResult<MountPlan> {
+    let rows = store.rows(AllNotes)?;
+    let write = store.clone();
+    view! {
+        <view>
+            <button aria:label="remote equal" on:click={move || {
+                write
+                    .update(row, |note| note.text = String::from("alpha"))
+                    .expect("equal write");
+            }}>"Write"</button>
+            <For each={rows} key={|note: &Note| note.key}>
+                {move |row: RowView<Note>| view! {
+                    <text aria:label={once(format!("remote text {}", row.key()))}>
+                        {row.field::<String>(TEXT)}
+                    </text>
+                }}
+            </For>
+        </view>
+    }
+}
+
+/// 只观察共享 Store；`on:input` 不写模型，等值写入只能来自另一个 runtime。
+#[component]
+fn PassiveEditorNotes(store: RowStore<Note>) -> MountResult<MountPlan> {
+    let rows = store.rows(AllNotes)?;
+    view! {
+        <view>
+            <For each={rows} key={|note: &Note| note.key}>
+                {move |row: RowView<Note>| view! {
+                    <text-input
+                        aria:label={once(format!("editor {}", row.key()))}
+                        value={row.field::<String>(TEXT)}
+                        on:input={move |_value: String| {}}
+                    />
+                }}
+            </For>
+        </view>
+    }
+}
+
+#[test]
+fn another_runtimes_equal_write_does_not_settle_this_runtimes_edit() {
+    let store = note_store();
+    let row = insert(&store, note(1, "alpha"));
+
+    let mut writer = Runtime::new();
+    writer
+        .mount({
+            let store = store.clone();
+            move || view! { <RemoteEqualWriter store={store} row={row} /> }
+        })
+        .expect("mount the writer runtime");
+    assert_eq!(text_of(&writer, "remote text 1"), "alpha");
+
+    // 两个 runtime 同时观察同一个 RowStore：写入者的提交也会进入被观察者
+    // 的 PendingChanges，但它不是被观察者当前 turn 的处理器写入。
+    let mut editor = Runtime::new();
+    editor
+        .mount({
+            let store = store.clone();
+            move || view! { <PassiveEditorNotes store={store} /> }
+        })
+        .expect("mount the observing runtime");
+    let node = editor_node(&editor, "editor 1");
+    editor.focus_node(node).expect("focus the editor");
+    editor.set_caret_node(node, 5).expect("caret at the end");
+
+    writer
+        .click_label("remote equal")
+        .expect("the equal write commits in the writer's turn");
+    assert_eq!(
+        editor.storage_report().field_write_entries,
+        0,
+        "the observing runtime has not applied the other runtime's attempt"
+    );
+    assert_eq!(editor_text(&editor, "editor 1").as_deref(), Some("alpha"));
+
+    let report = editor
+        .type_text_node(node, "X")
+        .expect("type into the observing runtime");
+    assert!(
+        report.errors().is_empty(),
+        "the edit turn completes: {:?}",
+        report.errors()
+    );
+    assert_eq!(
+        editor_text(&editor, "editor 1").as_deref(),
+        Some("alphaX"),
+        "another runtime's attempt is not this turn's handler write"
+    );
+    assert_eq!(
+        editor.storage_report().field_write_entries,
+        0,
+        "the cross-runtime attempt is dropped without advancing the field epoch"
+    );
+}
+
+/// flush 内由 memo 计算发起的等值 Store 写入：提交在 step 0 之后记录，
+/// 不能结算下一个 turn 的编辑。
+#[component]
+fn FlushWriteNotes(store: RowStore<Note>, row: RowId) -> MountResult<MountPlan> {
+    let rows = store.rows(AllNotes)?;
+    let trip = signal(false);
+    let write = store.clone();
+    let probe = memo(move || {
+        if trip.get() {
+            // 值阶段的 memo 计算运行在 flush 内；通用 `RowStore::update`
+            // 没有阶段门，这条提交因此落在本次 flush 的 step 0 之后。
+            write
+                .update(row, |note| note.text = String::from("alpha"))
+                .expect("equal write during the flush");
+        }
+        String::from("probe")
+    });
+    view! {
+        <view>
+            <text aria:label="probe">{probe}</text>
+            <button aria:label="flush write" on:click={move || trip.set(true)}>"Trip"</button>
+            <For each={rows} key={|note: &Note| note.key}>
+                {move |row: RowView<Note>| view! {
+                    <text-input
+                        aria:label={once(format!("editor {}", row.key()))}
+                        value={row.field::<String>(TEXT)}
+                        on:input={move |_value: String| {}}
+                    />
+                }}
+            </For>
+        </view>
+    }
+}
+
+#[test]
+fn a_flush_time_equal_write_does_not_settle_the_following_edit() {
+    let store = note_store();
+    let row = insert(&store, note(1, "alpha"));
+    let mut app = Runtime::new();
+    app.mount({
+        let store = store.clone();
+        move || view! { <FlushWriteNotes store={store} row={row} /> }
+    })
+    .expect("mount the note list");
+    let node = editor_node(&app, "editor 1");
+    app.focus_node(node).expect("focus the editor");
+    app.set_caret_node(node, 5).expect("caret at the end");
+
+    app.click_label("flush write")
+        .expect("the memo writes the store during the flush");
+    assert_eq!(
+        app.storage_report().field_write_entries,
+        0,
+        "the in-flush commit is recorded after step 0 and is not applied yet"
+    );
+    assert_eq!(editor_text(&app, "editor 1").as_deref(), Some("alpha"));
+
+    let report = app
+        .type_text_node(node, "X")
+        .expect("type into the mounted editor");
+    assert!(
+        report.errors().is_empty(),
+        "the edit turn completes: {:?}",
+        report.errors()
+    );
+    assert_eq!(
+        editor_text(&app, "editor 1").as_deref(),
+        Some("alphaX"),
+        "an in-flush equal write from an earlier turn must not settle this edit"
+    );
+    assert_eq!(
+        app.storage_report().field_write_entries,
+        0,
+        "the stale in-flush attempt is dropped without advancing the field epoch"
+    );
 }
 
 /// 只有编辑器绑定的组件：删除行后 `MissingRow` 只能来自编辑器本身。
@@ -512,61 +798,81 @@ fn a_same_turn_update_of_another_field_settles_the_editor() {
     );
 }
 
-/// 组件自己的 Store 与编辑器；隐藏分支会先卸载编辑器，再释放 Store。
+/// 外部 Store + 只隐藏编辑器的宿主：Store 在编辑器卸载后仍然存活。
 #[component]
-fn OwnedStoreEditor() -> MountResult<MountPlan> {
-    let store = note_store();
-    let row = insert(&store, note(1, "alpha"));
+fn ExternalStoreEditor(store: RowStore<Note>, row: RowId) -> MountResult<MountPlan> {
+    let visible = signal(true);
     let text = store.field::<String>(row, TEXT);
     let write = store.clone();
     view! {
         <view>
-            <button aria:label="equal write" on:click={move || {
+            <button aria:label="real write" on:click={move || {
                 write
-                    .update(row, |note| note.text = String::from("alpha"))
-                    .expect("equal write");
+                    .update(row, |note| note.text = String::from("beta"))
+                    .expect("real write");
             }}>"Write"</button>
-            <text-input
-                aria:label="owned editor"
-                value={text}
-                on:input={move |_value: String| {}}
-            />
-        </view>
-    }
-}
-
-#[component]
-fn OwnedStoreHost() -> MountResult<MountPlan> {
-    let visible = signal(true);
-    view! {
-        <view>
-            <button aria:label="hide owned" on:click={move || visible.set(false)}>"Hide"</button>
-            <Show when={visible}><OwnedStoreEditor /></Show>
+            <button aria:label="hide editor" on:click={move || visible.set(false)}>"Hide"</button>
+            <Show when={visible}>
+                <text-input
+                    aria:label="external editor"
+                    value={text}
+                    on:input={move |_value: String| {}}
+                />
+            </Show>
         </view>
     }
 }
 
 #[test]
 fn unmounting_the_last_editor_releases_the_attempt_entry() {
+    let store = note_store();
+    let row = insert(&store, note(1, "alpha"));
     let mut app = Runtime::new();
-    app.mount(|| view! { <OwnedStoreHost /> })
-        .expect("mount the owned store");
+    app.mount({
+        // 测试持有 Store 句柄：编辑器卸载后 Store 仍然存活，回收只能来自
+        // 最后一个消费者边消失，而不是 Store 析构。
+        let store = store.clone();
+        move || view! { <ExternalStoreEditor store={store} row={row} /> }
+    })
+    .expect("mount the external store editor");
     assert_eq!(app.storage_report().field_write_entries, 0);
+    assert_eq!(app.storage_report().write_epoch_entries, 0);
 
-    app.click_label("equal write")
-        .expect("the equal write commits");
+    app.click_label("real write")
+        .expect("the real write commits");
+    assert_eq!(
+        editor_text(&app, "external editor").as_deref(),
+        Some("beta"),
+        "the mounted editor observes the real write"
+    );
     assert_eq!(
         app.storage_report().field_write_entries,
         1,
         "the mounted editor observes the write attempt"
     );
-
-    app.click_label("hide owned")
-        .expect("unmount the editor and its store");
     assert_eq!(
-        app.storage_report().field_write_entries,
-        0,
-        "the last editor consumer releases the attempt entry"
+        app.storage_report().write_epoch_entries,
+        1,
+        "the real value change records the field epoch"
+    );
+
+    app.click_label("hide editor")
+        .expect("unmount the editor while the store stays alive");
+    let report = app.storage_report();
+    assert_eq!(
+        report.field_write_entries, 0,
+        "the last editor consumer releases the attempt entry while the store is alive"
+    );
+    assert_eq!(
+        report.write_epoch_entries, 1,
+        "the field epoch entry is released with the last consumer; only the hide toggle's own Signal entry remains"
+    );
+
+    // Store 句柄仍然可读：上面的回收不是因为 Store 被丢弃。
+    assert_eq!(
+        store.keys(),
+        vec![1],
+        "the store outlives the unmounted editor"
     );
 }
 
