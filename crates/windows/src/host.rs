@@ -1146,12 +1146,7 @@ impl Host {
         }
         self.system_preferences = preferences;
         for window in self.windows.values_mut() {
-            window.paint_requested = true;
-            // 文本缩放与高对比度不进入快照；环境代际推进让场景、布局与
-            // 无障碍几何在 revision 不变时也能失效。行高变化不重算挂载窗口，
-            // 否则会卸载窗口外行并推进树 revision。
-            window.defer_row_window_sync = true;
-            bump_env_generation(window);
+            note_preference_change(window);
         }
         true
     }
@@ -1783,11 +1778,12 @@ impl Host {
             // 滚轮行数按 activation 缓存；系统广播设置变化时重新读取，
             // 值变化会丢弃未应用的 residue。
             window.wheel.set_lines(system_wheel_lines());
-            // 高对比度与文本缩放也随广播变化；当前窗口已从 map 取出，
-            // 不在批量循环内，单独标记重绘并推进环境代际。
+            // 高对比度与文本缩放也随广播变化；当前窗口已从 map 取出，批量
+            // 刷新只覆盖其余窗口。接收窗口在这里补上同一组副作用：标记重绘、
+            // 推进环境代际，并保持偏好重绘前的行窗口，否则紧随其后的重绘会
+            // 按新行高重算窗口并卸载行（ADR-0022）。
             if self.refresh_system_preferences(self.current_system_preferences()) {
-                window.paint_requested = true;
-                bump_env_generation(window);
+                note_preference_change(window);
             }
             return Ok(());
         }
@@ -1991,7 +1987,8 @@ impl Host {
     /// 与 `WM_SIZE` 一样结束环境偏好留下的行窗口 defer：视口高度已经变化，
     /// 随后的重绘按新几何重新挂载窗口化 `For` 的行。`SetWindowPos` 在禁止
     /// 路由的作用域内执行，嵌套的 `WM_SIZE` 不会到达窗口过程，因此这里显式
-    /// 记录几何变化。
+    /// 记录几何变化。客户区没有实际变化的同尺寸调用不算几何变化：defer 与
+    /// 已挂载行窗口保持，直到真正的滚动、尺寸或结构变化。
     ///
     /// # Errors
     ///
@@ -2009,6 +2006,8 @@ impl Host {
         let key = self
             .key_for(hwnd)
             .expect("the HWND belongs to a live window");
+        // 调整前的客户区；只有实际变化才结束偏好 defer。
+        let previous_client = client_size(hwnd)?;
         // 安全：HWND 在窗口条目析构前有效。
         let dpi = unsafe { GetDpiForWindow(hwnd) };
         let dpi = dpi.max(96);
@@ -2050,9 +2049,12 @@ impl Host {
         })
         .map_err(|error| HostError::Window(error.to_string()))?;
         // 消息路由被抑制，`SetWindowPos` 同步送出的 `WM_SIZE` 没有经过
-        // 窗口过程；与窗口过程里的尺寸处理一致，显式结束偏好 defer，下面
-        // 的重绘就会按新视口高度重算挂载窗口。
-        self.note_window_geometry_changed(hwnd);
+        // 窗口过程；与窗口过程里的尺寸处理一致，客户区确实变化时显式结束
+        // 偏好 defer，下面的重绘就会按新视口高度重算挂载窗口。同尺寸调用
+        // 保持 defer 与已挂载行，避免一次空调整卸载行并丢弃本地编辑状态。
+        if client_size(hwnd)? != previous_client {
+            self.note_window_geometry_changed(hwnd);
+        }
         self.render_key(key)
     }
 
@@ -5469,6 +5471,18 @@ fn scene_env(window: &WindowHost, preferences: SystemPreferences) -> SceneEnv {
 
 fn bump_env_generation(window: &mut WindowHost) {
     window.env_generation = window.env_generation.wrapping_add(1);
+}
+
+/// 环境偏好变化的窗口副作用：请求重绘、推进环境代际并保留已挂载行窗口。
+///
+/// 文本缩放与高对比度不进入快照；环境代际推进让场景、布局与无障碍几何在
+/// revision 不变时也能失效。行高变化不重算挂载窗口，否则会卸载窗口外行并
+/// 推进树 revision（ADR-0022）。`WM_SETTINGCHANGE` 的接收窗口已从映射取出，
+/// 批量刷新覆盖不到它，必须单独调用这里，两条路径才不会分叉。
+fn note_preference_change(window: &mut WindowHost) {
+    window.paint_requested = true;
+    window.defer_row_window_sync = true;
+    bump_env_generation(window);
 }
 
 /// 快照中从根到目标节点的路径；目标不在快照中时返回空。
@@ -12106,6 +12120,231 @@ mod tests {
         assert!(
             host.runtime.for_items().len() < mounted_at_100,
             "the band change resyncs the mounted window"
+        );
+    }
+
+    #[test]
+    fn a_settings_broadcast_after_a_text_scale_change_keeps_the_mounted_row_window() {
+        let mut host = windowed_todo_host(40);
+        host.render().expect("render at 100%");
+        let owners_before: Vec<(RowId, u64, u32)> = host
+            .runtime
+            .for_items()
+            .iter()
+            .map(|item| (item.row, item.instance, item.owner))
+            .collect();
+        let editors_before = mounted_row_editors(&host);
+        assert!(owners_before.len() < 40, "the list is windowed");
+        assert_eq!(
+            editors_before.len(),
+            owners_before.len(),
+            "every mounted row has an editor"
+        );
+        let row_height = host.scene(MAIN).expect("scene").row_bands()[0].row_height();
+
+        // 焦点留在第一行内（缩放后仍在视口顶部），本地编辑落在最后一行。
+        host.runtime
+            .focus("Edit Task 0")
+            .expect("focus the first row editor");
+        let last = owners_before.len() - 1;
+        let label = format!("Edit Task {last}");
+        let node = host
+            .runtime
+            .presentation()
+            .expect("snapshot")
+            .find_label(&label)
+            .expect("the last mounted editor")
+            .id();
+        host.runtime
+            .insert_text_node(node, "local ")
+            .expect("leave a local edit");
+        host.runtime
+            .set_selection_node(node, 2, 5)
+            .expect("select inside the local edit");
+        host.render().expect("render the local edit");
+        let (caret_before, selection_before) = {
+            let snapshot = host.runtime.presentation().expect("snapshot");
+            let edit = snapshot
+                .find_label(&label)
+                .expect("editor")
+                .edit()
+                .expect("edit state");
+            (edit.caret(), edit.selection())
+        };
+        assert_eq!(selection_before, Some((2, 5)));
+        let revision = host.runtime.presentation_revision();
+
+        // 真实广播：WM_SETTINGCHANGE 从窗口过程进入宿主，采样 225% 后立即
+        // 重绘接收窗口。接收窗口在刷新期间已从映射取出，偏好副作用必须
+        // 同样覆盖它，否则这次重绘会按新行高重算窗口并卸载行。
+        host.settings_sample = Some(SystemPreferences::new(false, 225));
+        let hwnd = host.hwnd(MAIN).expect("a live window");
+        host.handle_message(hwnd, WM_SETTINGCHANGE, WPARAM(0), LPARAM(0));
+
+        assert_eq!(
+            host.system_preferences(),
+            SystemPreferences::new(false, 225),
+            "the broadcast samples the injected scale"
+        );
+        assert_eq!(
+            host.runtime.presentation_revision(),
+            revision,
+            "the broadcast repaint keeps the presented tree"
+        );
+        let scene = host.scene(MAIN).expect("scene after the broadcast");
+        let scaled_height = scene.row_bands()[0].row_height();
+        assert!(
+            scaled_height > row_height,
+            "the broadcast repaint adopts the scaled row height"
+        );
+        assert_eq!(
+            scene.row_bands()[0].total_rows(),
+            40,
+            "the band still describes the full list"
+        );
+        assert_eq!(
+            host.runtime
+                .for_items()
+                .iter()
+                .map(|item| (item.row, item.instance, item.owner))
+                .collect::<Vec<_>>(),
+            owners_before,
+            "the broadcast keeps mounted rows, instances and owners"
+        );
+        assert_eq!(
+            mounted_row_editors(&host),
+            editors_before,
+            "the broadcast keeps the mounted editors"
+        );
+        let snapshot = host.runtime.presentation().expect("snapshot");
+        let element = snapshot
+            .find_label(&label)
+            .expect("the edited row remains mounted");
+        assert_eq!(
+            element.text_value(),
+            Some("local "),
+            "the local edit survives the broadcast"
+        );
+        let edit = element.edit().expect("edit state");
+        assert_eq!(
+            edit.caret(),
+            caret_before,
+            "the caret survives the broadcast"
+        );
+        assert_eq!(
+            edit.selection(),
+            selection_before,
+            "the selection survives the broadcast"
+        );
+    }
+
+    #[test]
+    fn an_idempotent_resize_after_a_text_scale_change_keeps_the_mounted_row_window() {
+        let mut host = windowed_todo_host(40);
+        host.render().expect("render at 100%");
+        let mounted_at_100 = host.runtime.for_items().len();
+        assert!(mounted_at_100 < 40, "the list is windowed");
+        host.set_system_preferences(SystemPreferences::new(false, 225));
+        host.render().expect("render at 225%");
+        assert_eq!(
+            host.runtime.for_items().len(),
+            mounted_at_100,
+            "the 225% repaint keeps the committed window"
+        );
+
+        let owners_before: Vec<(RowId, u64, u32)> = host
+            .runtime
+            .for_items()
+            .iter()
+            .map(|item| (item.row, item.instance, item.owner))
+            .collect();
+        let editors_before = mounted_row_editors(&host);
+
+        // 本地编辑落在最后一行：同尺寸 resize 不能借机重算窗口。
+        let last = owners_before.len() - 1;
+        let label = format!("Edit Task {last}");
+        let node = host
+            .runtime
+            .presentation()
+            .expect("snapshot")
+            .find_label(&label)
+            .expect("the last mounted editor")
+            .id();
+        host.runtime
+            .insert_text_node(node, "local ")
+            .expect("leave a local edit");
+        host.runtime
+            .set_selection_node(node, 2, 5)
+            .expect("select inside the local edit");
+        host.render().expect("render the local edit");
+        let (caret_before, selection_before) = {
+            let snapshot = host.runtime.presentation().expect("snapshot");
+            let edit = snapshot
+                .find_label(&label)
+                .expect("editor")
+                .edit()
+                .expect("edit state");
+            (edit.caret(), edit.selection())
+        };
+        assert_eq!(selection_before, Some((2, 5)));
+
+        // 客户区没有变化的 resize 是空操作：defer 与已挂载行窗口保持。
+        let hwnd = host.hwnd(MAIN).expect("a live window");
+        // 安全：HWND 在窗口条目析构前有效。
+        let dpi = unsafe { GetDpiForWindow(hwnd) }.max(96);
+        let scale = dpi as f32 / 96.0;
+        let (width, height) = client_size(hwnd).expect("client size");
+        let logical_width = (width as f32 / scale).round() as u32;
+        let logical_height = (height as f32 / scale).round() as u32;
+        host.resize(MAIN, logical_width, logical_height)
+            .expect("resize to the same size");
+        assert_eq!(
+            client_size(hwnd).expect("client size after the resize"),
+            (width, height),
+            "the same-size resize leaves the client area unchanged"
+        );
+        assert_eq!(
+            host.runtime
+                .for_items()
+                .iter()
+                .map(|item| (item.row, item.instance, item.owner))
+                .collect::<Vec<_>>(),
+            owners_before,
+            "the same-size resize keeps mounted rows, instances and owners"
+        );
+        assert_eq!(
+            mounted_row_editors(&host),
+            editors_before,
+            "the same-size resize keeps the mounted editors"
+        );
+        let snapshot = host.runtime.presentation().expect("snapshot");
+        let element = snapshot
+            .find_label(&label)
+            .expect("the edited row remains mounted");
+        assert_eq!(
+            element.text_value(),
+            Some("local "),
+            "the local edit survives the same-size resize"
+        );
+        let edit = element.edit().expect("edit state");
+        assert_eq!(
+            edit.caret(),
+            caret_before,
+            "the caret survives the same-size resize"
+        );
+        assert_eq!(
+            edit.selection(),
+            selection_before,
+            "the selection survives the same-size resize"
+        );
+
+        // 真正的尺寸变化仍然同步：更高的视口挂载更多行。
+        let kept = host.runtime.for_items().len();
+        host.resize(MAIN, logical_width, logical_height + 700)
+            .expect("resize the window taller");
+        assert!(
+            host.runtime.for_items().len() > kept,
+            "the real resize resyncs the mounted window"
         );
     }
 
