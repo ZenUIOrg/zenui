@@ -1718,3 +1718,114 @@ fn a_failed_focus_move_restores_the_baseline_for_the_next_focus_turn() {
         "the committed frame carries the moved focus"
     );
 }
+
+#[test]
+fn a_failed_focus_move_in_a_window_restores_the_baseline_for_plain_turns() {
+    let armed = Rc::new(Cell::new(true));
+    let mut app = Runtime::new();
+    app.declare_windows({
+        let armed = armed.clone();
+        move |catalog| {
+            let armed = armed.clone();
+            catalog.window(WindowSpec::new("main").primary(), move |_| {
+                // factory 是可重入的 `Fn`：每次挂载都取一份新的故障开关。
+                let armed = armed.clone();
+                let trigger = signal(0_i32);
+                let sink = signal(0_i32);
+                let shown = memo(move || {
+                    let value = trigger.get();
+                    // 挂载时 value 为 0，不触发故障；焦点处理器写 1 后才在
+                    // 结算里故障。文本是常量：这次写入不是可见变化，之后
+                    // 的普通收尾没有值得提交的真实帧变化。
+                    if value == 1 && armed.get() {
+                        armed.set(false);
+                        sink.set(value);
+                    }
+                    String::from("tick")
+                });
+                view! {
+                    <view>
+                        <text aria:label="window-tick">{shown}</text>
+                        <button aria:label="window-first">"First"</button>
+                        <button
+                            aria:label="window-second"
+                            on:focus={move |_event: FocusEvent| trigger.set(1)}
+                        >"Second"</button>
+                        <button aria:label="window-idle">"Idle"</button>
+                    </view>
+                }
+            })?;
+            Ok(())
+        }
+    })
+    .expect("declare the window");
+    let window = app.show("main").expect("show the window");
+    app.focus("window-first").expect("focus the first button");
+
+    let failed = app
+        .focus("window-second")
+        .expect("the pre-refresh fault is contained");
+    assert!(
+        !failed.changed(),
+        "a focus move that never commits publishes no change"
+    );
+    assert!(
+        !failed.reveal().needs_reveal(),
+        "the unpublished focus move requests no reveal"
+    );
+    assert_eq!(
+        app.focused().and_then(|focus| focus.label),
+        Some(String::from("window-first")),
+        "the unpublished focus move is rolled back locally"
+    );
+    let snapshot = app.presentation_of(window).expect("snapshot");
+    assert_eq!(
+        snapshot
+            .focus()
+            .and_then(|focus| snapshot.node(focus))
+            .and_then(|element| element.label()),
+        Some("window-first"),
+        "the cached committed frame still carries the old focus"
+    );
+
+    // 恢复只改了本地状态：树的脏标记也必须回到 turn 前，否则下一次普通
+    // 收尾会提交一棵与已提交帧相同的树并谎报 changed。
+    let idle = app
+        .presentation_of(window)
+        .expect("snapshot")
+        .find_label("window-idle")
+        .expect("idle button")
+        .id();
+    let report = app
+        .dispatch_intent(Intent::click(idle))
+        .expect("an empty click in the window");
+    assert!(
+        !report.changed(),
+        "an empty click after a failed focus move commits no identical frame"
+    );
+    assert!(
+        !report.reveal().needs_reveal(),
+        "the empty click requests no reveal"
+    );
+
+    let retried = app
+        .focus("window-second")
+        .expect("the retried focus move commits");
+    assert!(
+        retried.changed(),
+        "the retried focus move reports the committed change"
+    );
+    assert!(
+        retried.reveal().focus_changed(),
+        "the retried focus move reveals the committed focus"
+    );
+    let snapshot = app.presentation_of(window).expect("snapshot");
+    assert_eq!(
+        snapshot
+            .focus()
+            .and_then(|focus| snapshot.node(focus))
+            .and_then(|element| element.label()),
+        Some("window-second"),
+        "the committed frame carries the moved focus"
+    );
+}

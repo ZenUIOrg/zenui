@@ -1059,7 +1059,15 @@ fn a_failed_composition_commit_restores_the_preedit_for_the_retry() {
     let input = snapshot.find_label("retry").expect("editor").id();
     let report = app
         .keydown_node(input, Key::Function(5))
-        .expect("an unrelated key commits the dirty tree");
+        .expect("an unrelated composing key");
+    assert!(
+        !report.changed(),
+        "the restored frame is the committed frame: the composing key must not report a change"
+    );
+    assert!(
+        !report.reveal().needs_reveal(),
+        "the committed frame still carries the restored preedit"
+    );
     assert!(
         !report.reveal().composition_changed(),
         "the committed frame still carries the restored preedit"
@@ -1111,4 +1119,38 @@ fn a_repeated_identical_preedit_update_reports_no_change() {
     );
     assert_eq!(app.preedit("editor"), Some(String::from("ni")));
     assert_eq!(app.caret("editor"), Some(2));
+}
+
+#[test]
+fn a_compose_update_after_a_failed_commit_reports_no_change() {
+    let armed = Rc::new(Cell::new(true));
+    let mut app = Runtime::new();
+    app.mount({
+        let armed = armed.clone();
+        move || view! { <RetryableCommitPanic armed={armed.clone()} /> }
+    })
+    .expect("mount");
+    app.focus("retry").expect("focus the editor");
+    app.compose_start("retry").expect("start composition");
+    app.compose_update("retry", "ni")
+        .expect("update the preedit");
+    let failed = app.compose_commit("retry", "你").expect("contained panic");
+    assert!(!failed.changed(), "the failed commit publishes no frame");
+    assert_eq!(app.preedit("retry"), Some(String::from("ni")));
+
+    // 恢复后的 preedit 就是已提交帧：重复同样的 update 不改变帧，收尾
+    // 不能因为失败的提交留下了脏标记而再提交一次。
+    let report = app
+        .compose_update("retry", "ni")
+        .expect("repeat the restored preedit");
+    assert!(
+        !report.changed(),
+        "an identical preedit update after a failed commit commits no frame"
+    );
+    assert!(
+        !report.reveal().needs_reveal(),
+        "an identical preedit update requests no reveal"
+    );
+    assert_eq!(app.preedit("retry"), Some(String::from("ni")));
+    assert_eq!(app.caret("retry"), Some(2));
 }

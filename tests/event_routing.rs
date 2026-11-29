@@ -1131,3 +1131,107 @@ fn click_and_change_sources_distinguish_pointer_keyboard_and_uia() {
         ]
     );
 }
+
+/// 一次性的 Memo 阶段写故障，外加一个静默表单：用于验证失败的焦点移动
+/// 只回滚本地帧，不会让之后的 submit/Enter 默认提交同一棵树。
+#[component]
+fn FocusFaultThenForm(armed: Rc<Cell<bool>>, submits: Rc<Cell<u32>>) -> MountResult<MountPlan> {
+    let trigger = signal(0_i32);
+    let sink = signal(0_i32);
+    let shown = memo(move || {
+        let value = trigger.get();
+        // 挂载时 value 为 0，不触发故障；焦点处理器写 1 后才在结算里故障。
+        // 文本是常量：这次写入不是可见变化，之后的空 submit 没有真实帧变化。
+        if value == 1 && armed.get() {
+            armed.set(false);
+            sink.set(value);
+        }
+        String::from("tick")
+    });
+    view! {
+        <view>
+            <text aria:label="form-tick">{shown}</text>
+            <button aria:label="form-first">"First"</button>
+            <button
+                aria:label="form-second"
+                on:focus={move |_event: FocusEvent| trigger.set(1)}
+            >"Second"</button>
+            <form
+                aria:label="silent-form"
+                on:submit={move |_event: &mut SubmitEvent| {
+                    submits.set(submits.get() + 1);
+                }}
+            >
+                <text-input aria:label="form-draft" />
+            </form>
+        </view>
+    }
+}
+
+fn focus_fault_form() -> (Runtime, Rc<Cell<u32>>, NodeId) {
+    let armed = Rc::new(Cell::new(true));
+    let submits = Rc::new(Cell::new(0));
+    let mut app = Runtime::new();
+    app.mount({
+        let armed = armed.clone();
+        let submits = submits.clone();
+        move || view! { <FocusFaultThenForm armed={armed.clone()} submits={submits.clone()} /> }
+    })
+    .expect("mount");
+    app.focus("form-first").expect("focus the first button");
+    let failed = app
+        .focus("form-second")
+        .expect("the pre-refresh fault is contained");
+    assert!(
+        !failed.changed(),
+        "the unpublished focus move publishes no change"
+    );
+    let form = node(&app, "silent-form");
+    (app, submits, form)
+}
+
+#[test]
+fn a_silent_submit_after_a_failed_focus_move_reports_no_change() {
+    let (mut app, submits, form) = focus_fault_form();
+
+    let report = app.submit_node(form).expect("silent submit");
+    assert_eq!(submits.get(), 1, "the submit handler ran once");
+    assert!(
+        !report.changed(),
+        "a submit that commits the restored frame is not a presentation change"
+    );
+    assert!(
+        !report.reveal().needs_reveal(),
+        "the silent submit requests no reveal"
+    );
+}
+
+#[test]
+fn an_enter_default_after_a_failed_focus_move_reports_no_change() {
+    let (mut app, submits, _form) = focus_fault_form();
+    let draft = app
+        .presentation()
+        .expect("snapshot")
+        .find_label("form-draft")
+        .expect("draft")
+        .id();
+
+    // 节点目标的 Enter 默认会嵌套一次 submit；嵌套 turn 的收尾不能把失败
+    // 焦点 turn 遗留的脏树提交进外层报告。
+    let report = app
+        .dispatch_intent(Intent::keydown(draft, Key::Enter, Modifiers::default()))
+        .expect("the Enter default submits the form");
+    assert_eq!(
+        submits.get(),
+        1,
+        "the Enter default reached the submit handler"
+    );
+    assert!(
+        !report.changed(),
+        "the Enter default absorbed a no-op submit and committed no identical frame"
+    );
+    assert!(
+        !report.reveal().needs_reveal(),
+        "the Enter default requests no reveal"
+    );
+}

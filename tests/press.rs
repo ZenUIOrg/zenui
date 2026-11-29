@@ -569,3 +569,70 @@ fn a_press_pre_refresh_failure_requests_no_reveal_for_the_unpublished_frame() {
         "the pre-refresh failure did not commit the focus move"
     );
 }
+
+/// 一次性的 Memo 阶段写故障：焦点处理器只写一个 live memo 的源信号，
+/// 故障在收尾的错误阶段出现，刷新在提交任何树之前停住。
+#[component]
+fn PressFocusFault(armed: Rc<Cell<bool>>) -> MountResult<MountPlan> {
+    let trigger = signal(0_i32);
+    let sink = signal(0_i32);
+    let shown = memo(move || {
+        let value = trigger.get();
+        // 挂载时 value 为 0，不触发故障；焦点处理器写 1 后才在结算里故障。
+        // 文本是常量：这次写入不是可见变化，之后的空按压没有真实帧变化。
+        if value == 1 && armed.get() {
+            armed.set(false);
+            sink.set(value);
+        }
+        String::from("tick")
+    });
+    view! {
+        <view>
+            <text aria:label="press-tick">{shown}</text>
+            <button aria:label="press-first">"First"</button>
+            <button
+                aria:label="press-second"
+                on:focus={move |_event: FocusEvent| trigger.set(1)}
+            >"Second"</button>
+        </view>
+    }
+}
+
+#[test]
+fn a_press_after_a_failed_focus_move_reports_no_change() {
+    let armed = Rc::new(Cell::new(true));
+    let mut app = Runtime::new();
+    app.mount({
+        let armed = armed.clone();
+        move || view! { <PressFocusFault armed={armed.clone()} /> }
+    })
+    .expect("mount");
+    app.focus("press-first").expect("focus the first button");
+    let failed = app
+        .focus("press-second")
+        .expect("the pre-refresh fault is contained");
+    assert!(
+        !failed.changed(),
+        "the unpublished focus move publishes no change"
+    );
+
+    // 恢复后的本地焦点就是已提交焦点：按压它不移动焦点，也不改变 caret。
+    // 收尾若因失败的 turn 留下的脏标记提交同一棵树，就会谎报 changed。
+    let first = node_id(&app, "press-first");
+    let report = app
+        .dispatch_intent(Intent::press(first, None))
+        .expect("press the already focused button");
+    assert!(
+        !report.changed(),
+        "an empty press after a failed focus move commits no identical frame"
+    );
+    assert!(
+        !report.reveal().needs_reveal(),
+        "the empty press requests no reveal"
+    );
+    assert_eq!(
+        app.presentation().expect("snapshot").focus(),
+        Some(first),
+        "the committed frame keeps the restored focus"
+    );
+}

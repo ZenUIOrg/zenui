@@ -1314,3 +1314,99 @@ fn a_write_back_edit_with_an_identical_committed_frame_reports_no_change() {
     assert!(selection.is_none() || selection == Some((2, 2)));
     assert_eq!(app.caret("write-back"), Some(2));
 }
+
+#[test]
+fn an_empty_click_after_a_failed_input_replacement_reports_no_change() {
+    let mut app = Runtime::new();
+    app.mount(|| view! { <FaultingInput /> }).expect("mount");
+    app.focus("faulting").expect("focus the input");
+    let input = node(&app, "faulting");
+
+    let failed = app.input("faulting", "ZZ").expect("contained fault");
+    assert!(!failed.changed());
+    assert_eq!(value(&app, "faulting"), "ab");
+
+    // 失败的替换已经回到已提交帧：树级脏标记也必须回滚，否则这次普通
+    // click 的收尾会提交同一棵树并谎报 changed。
+    let report = app
+        .dispatch_intent(Intent::click(input))
+        .expect("an empty click");
+    assert!(
+        !report.changed(),
+        "an empty click after a failed replacement commits no identical frame"
+    );
+    assert!(
+        !report.reveal().needs_reveal(),
+        "the empty click requests no reveal"
+    );
+    assert_eq!(value(&app, "faulting"), "ab");
+    assert_eq!(app.caret("faulting"), Some(0));
+}
+
+/// 受控输入的 `on:input` 先读取一个在 Memo 阶段写信号的故障 memo，再
+/// panic：派发被放弃、本地编辑恢复到 turn 前帧，收尾在刷新之前停住。
+#[component]
+fn PanicFaultInput(armed: Rc<Cell<bool>>) -> MountResult<MountPlan> {
+    let draft = signal(String::from("ab"));
+    let sink = signal(0_i32);
+    let lazy = memo(move || {
+        sink.set(1);
+        1_i32
+    });
+    view! {
+        <text-input
+            aria:label="panic-fault"
+            value={draft}
+            on:input={move |_next: String| {
+                if armed.get() {
+                    let _ = lazy.get();
+                    panic!("edit boom");
+                }
+                draft.set(String::from("ab"));
+            }}
+        />
+    }
+}
+
+#[test]
+fn an_empty_click_after_a_failed_panicking_edit_reports_no_change() {
+    let armed = Rc::new(Cell::new(true));
+    let mut app = Runtime::new();
+    app.mount({
+        let armed = armed.clone();
+        move || view! { <PanicFaultInput armed={armed.clone()} /> }
+    })
+    .expect("mount");
+    app.focus("panic-fault").expect("focus the input");
+    let input = node(&app, "panic-fault");
+
+    let report = app
+        .type_text_node(input, "X")
+        .expect("the panic and fault are contained");
+    assert!(
+        report
+            .errors()
+            .iter()
+            .any(|error| matches!(error, TurnError::HandlerPanicked(_))),
+        "the handler panic is reported: {:?}",
+        report.errors()
+    );
+    assert!(
+        !report.changed(),
+        "the aborted edit never published a frame"
+    );
+    assert_eq!(value(&app, "panic-fault"), "ab");
+
+    armed.set(false);
+    let report = app
+        .dispatch_intent(Intent::click(input))
+        .expect("an empty click");
+    assert!(
+        !report.changed(),
+        "an empty click after a failed panicking edit commits no identical frame"
+    );
+    assert!(
+        !report.reveal().needs_reveal(),
+        "the empty click requests no reveal"
+    );
+}

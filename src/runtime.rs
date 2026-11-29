@@ -325,7 +325,8 @@ impl RevealFlags {
         self.focus_changed
     }
 
-    /// 聚焦输入的 caret 或 selection 发生了变化。
+    /// 聚焦输入的 caret 或 selection 发生了变化；节点目标 keydown 的
+    /// caret 默认作用在不持有焦点的输入上时，也报告该输入的已提交变化。
     pub const fn caret_changed(self) -> bool {
         self.caret_changed
     }
@@ -372,6 +373,21 @@ impl RevealProbe {
             composition_changed: before.preedit != after.preedit,
         }
     }
+}
+
+/// 路由 keydown 收尾后的已提交帧结果；外层把它并入 reveal。
+///
+/// `changed` 的门禁在 `Runtime::route_keydown` 内使用；caret 与组合标志由
+/// 外层合并进 `TurnReport.reveal`，节点目标移动未持有焦点的输入时宿主也
+/// 能看到这次已提交的位置变化。
+#[derive(Clone, Copy, Default)]
+struct RoutedKeyFrame {
+    /// 路由节点的完整文本帧（值/caret/anchor/selection/preedit）变了。
+    moved: bool,
+    /// 已提交的 caret/anchor/selection 变化。
+    caret_changed: bool,
+    /// 已提交的 preedit 变化。
+    composition_changed: bool,
 }
 
 /// turn 结束时把初始指纹与当前树的差异写进报告。
@@ -675,8 +691,11 @@ impl TurnReport {
     ///
     /// 这是“提交了一个不同帧”的信号，不是逐像素的呈现 diff：处理器写入后
     /// 又提交一帧等值呈现仍算变化。需要精确内容比较的宿主要读取已提交的
-    /// 快照。直接 caret/selection 原语（`set_caret_node`/`set_selection_node`/
-    /// `select_all_node`）仍报告 `reveal` 而 `changed` 保持 `false`，见 #433。
+    /// 快照。节点目标的 keydown 比较被路由输入的完整文本帧：值阶段在这个
+    /// 收尾里发布的模型写入与被路由输入的 caret 默认都会置位，即使焦点在
+    /// 别的节点上。直接 caret/selection 原语（`set_caret_node`/
+    /// `set_selection_node`/`select_all_node`）仍报告 `reveal` 而 `changed`
+    /// 保持 `false`，见 #433。
     pub const fn changed(&self) -> bool {
         self.changed
     }
@@ -5778,6 +5797,50 @@ fn text_frame(state: &State, node: NodeId, element: usize) -> Option<TextFrame> 
     }
 }
 
+/// 一次本地改动之前的树级脏标记；与本地帧一起回滚。
+///
+/// 恢复本地帧（焦点、caret、文本、组合）表示这次改动从未发布：留下的脏
+/// 标记会让下一次 `finish_turn` 提交一棵与 turn 前相同的树，并按 revision
+/// 推进谎报 `changed`。只记录树级标记；`dispatch_text_edit` 同时标脏的值
+/// 节点保留——同一 turn 的 handler 写入也落在那里，必须留给值阶段对账，
+/// 而等值对账本身不会提交。
+#[derive(Clone, Copy)]
+struct TreeDirtyBaseline {
+    tree: Option<TreeSlot>,
+    was_dirty: bool,
+}
+
+impl State {
+    /// 记录元素所属树当前的脏标记；元素没有树时为空基线。
+    fn tree_dirty_baseline(&self, element: usize) -> TreeDirtyBaseline {
+        let tree = self.tree_for_element(element);
+        TreeDirtyBaseline {
+            tree,
+            was_dirty: tree.is_some_and(|tree| self.dirty_trees.contains(&tree)),
+        }
+    }
+
+    /// 按树槽位记录脏标记；焦点移动的基线在 set_focused_in 之前取。
+    fn tree_dirty_baseline_for(&self, tree: TreeSlot) -> TreeDirtyBaseline {
+        TreeDirtyBaseline {
+            tree: Some(tree),
+            was_dirty: self.dirty_trees.contains(&tree),
+        }
+    }
+
+    /// 把树级脏标记恢复到本地改动之前；调用方必须已经恢复了本地帧。
+    fn restore_tree_dirty(&mut self, baseline: TreeDirtyBaseline) {
+        let Some(tree) = baseline.tree else {
+            return;
+        };
+        if baseline.was_dirty {
+            self.dirty_trees.insert(tree);
+        } else {
+            self.dirty_trees.remove(&tree);
+        }
+    }
+}
+
 /// 组合终态派发前的本地帧：值、caret/anchor/selection 与整个组合状态。
 ///
 /// `TextFrame` 只保存 preedit 文本；恢复未发布的组合还需要 `base_*`，取消
@@ -5788,6 +5851,7 @@ struct CompositionBaseline {
     anchor: usize,
     selection: Option<(usize, usize)>,
     composition: Composition,
+    dirty: TreeDirtyBaseline,
 }
 
 /// 读取仍挂载输入的组合帧；目标已卸载或没有组合时返回 `None`。
@@ -5808,6 +5872,9 @@ fn composition_baseline(
         anchor: editor.anchor,
         selection: editor.selection,
         composition: editor.composition.clone()?,
+        // 基线在 commit_composition 派发任何编辑之前取：恢复时把
+        // `dispatch_text_edit` 标脏的树一起还原。
+        dirty: state.tree_dirty_baseline(element),
     })
 }
 
@@ -5834,41 +5901,59 @@ fn restore_composition_baseline(
         });
         editor.composition = Some(baseline.composition.clone());
     }
+    state.restore_tree_dirty(baseline.dirty);
 }
 
 /// 收尾没有提交时，把未发布的本地编辑恢复到 turn 前的帧。
 ///
 /// 失败的刷新没有运行值阶段，受控绑定也不会重新对齐；保留未结算的本地
 /// 值会让下一次 turn 的基线（值、caret）说谎。只作用于同一个仍挂载的输入。
-fn restore_text_frame(state: &mut State, node: NodeId, element: usize, snapshot: &TextSnapshot) {
+/// 本地帧恢复后树与 turn 前相同，`dirty` 一并回滚，下一次 `finish_turn`
+/// 不会提交这棵等值的树。
+fn restore_text_frame(
+    state: &mut State,
+    node: NodeId,
+    element: usize,
+    snapshot: &TextSnapshot,
+    dirty: TreeDirtyBaseline,
+) {
     if !state.element_is_current(element, node) {
         return;
     }
     if let LocalState::TextInput(editor) = state.element_local_mut(element) {
         editor.restore_dispatch(snapshot);
     }
+    state.restore_tree_dirty(dirty);
 }
 
 /// caret/selection 默认之前的本地位置。
 #[derive(Clone, Copy)]
 struct CaretBaseline {
+    node: NodeId,
     element: usize,
     caret: usize,
     anchor: usize,
     selection: Option<(usize, usize)>,
+    dirty: TreeDirtyBaseline,
 }
 
 /// 收尾没有提交时把 caret 默认的本地移动恢复到默认之前。
 ///
 /// 未发布的 caret 移动只存在于本地状态；留在那里会让下一次 turn 的
 /// 基线说谎，回到已提交位置的往返会被当成一次新的呈现变化与显露。
+/// 与文本/组合恢复一样先按 NodeId 校验槽位仍属于原元素，再把默认动作
+/// 标脏的树恢复到默认之前。
 fn restore_caret_frame(state: &mut State, baseline: &CaretBaseline) {
+    if !state.element_is_current(baseline.element, baseline.node) {
+        return;
+    }
     if let LocalState::TextInput(editor) = state.element_local_mut(baseline.element) {
         editor.caret = baseline.caret;
         editor.anchor = baseline.anchor;
         editor.selection = baseline.selection;
         editor.clamp_offsets();
     }
+    state.restore_tree_dirty(baseline.dirty);
 }
 
 /// 提交后的完整帧是否不同于 turn 前快照；输入已卸载时视为不同。
@@ -6471,6 +6556,9 @@ struct FocusBaseline {
     /// 这次移动是否真的改变了树内焦点。未改变时命令只切换活动窗口（不提交
     /// revision），不能因为“没有新帧”而回滚窗口激活。
     moved: bool,
+    /// 移动前的树级脏标记；恢复焦点时一并回滚，回调产生的 handler 写入
+    /// 只标脏值节点，不受影响。
+    dirty: TreeDirtyBaseline,
 }
 
 /// 在窗口生命周期动作期间记录开发诊断的窗口归属；Drop 恢复调用前的键。
@@ -8927,12 +9015,17 @@ impl Runtime {
                         (state.element_is_mounted(element) && state.is_focusable(element))
                             .then_some(element)
                     });
-                    if let Some(target) = target
-                        && let Err(error) =
-                            self.move_focus(TreeSlot::Window(parent.key), Some(target))
-                    {
-                        // 焦点恢复失败不覆盖已发生的确认窗口关闭错误。
-                        first_error.get_or_insert(WindowError::Mount(error.into_mount_error()));
+                    if let Some(target) = target {
+                        let tree = TreeSlot::Window(parent.key);
+                        // 与 focus/blur/遍历入口相同的基线：恢复焦点同样会
+                        // 派发 handler，刷新之前的失败不能把未发布的焦点留
+                        // 在本地。
+                        let baseline = self.focus_baseline(tree, Some(target));
+                        if let Err(error) = self.move_focus(tree, Some(target)) {
+                            // 焦点恢复失败不覆盖已发生的确认窗口关闭错误。
+                            first_error.get_or_insert(WindowError::Mount(error.into_mount_error()));
+                            self.restore_unpublished_focus(baseline);
+                        }
                     }
                 }
             }
@@ -12340,11 +12433,14 @@ impl Runtime {
             };
             let before = tree.map(|tree| with_state(|state| state.reveal_probe(tree)));
             let revision = tree.map(|tree| self.tree_revision(tree));
-            let mut report = match target {
+            let (mut report, frame) = match target {
                 EventTarget::Node(node) => {
                     let element = with_state(|state| state.element_for_node(node))?;
                     if with_state(|state| state.element_local(element).is_composing()) {
-                        self.keydown_node_inner(node, key)?
+                        (
+                            self.keydown_node_inner(node, key)?,
+                            RoutedKeyFrame::default(),
+                        )
                     } else {
                         let window = with_state(|state| {
                             state.tree_for_element(element).and_then(|tree| match tree {
@@ -12375,7 +12471,10 @@ impl Runtime {
                         && with_state(|state| state.element_local(element).is_composing())
                     {
                         let node = with_state(|state| state.elements[element].id);
-                        self.keydown_node_inner(node, key)?
+                        (
+                            self.keydown_node_inner(node, key)?,
+                            RoutedKeyFrame::default(),
+                        )
                     } else {
                         // 事件 target 是路由节点：窗口目标有焦点时是焦点
                         // Node，Window 只在没有焦点时作为窗口根 fallback。
@@ -12396,7 +12495,7 @@ impl Runtime {
                         )?
                     }
                 }
-                EventTarget::App => TurnReport::default(),
+                EventTarget::App => (TurnReport::default(), RoutedKeyFrame::default()),
             };
             // 与焦点命令相同：只有提交了新 revision 的树才请求显露；刷新
             // 之前的失败没有新快照，宿主的已提交帧仍是旧的。
@@ -12406,6 +12505,18 @@ impl Runtime {
             };
             if committed {
                 finish_reveal(&mut report, tree, before.as_ref());
+                // 节点目标的 caret 默认可以移动未持有焦点的输入：树的
+                // RevealProbe 只读焦点元素，这里合并路由节点自己的已提交
+                // caret/组合变化，位置变化才不会在报告里丢失。
+                if frame.caret_changed || frame.composition_changed {
+                    let mut reveal = report.reveal();
+                    reveal.merge(RevealFlags {
+                        focus_changed: false,
+                        caret_changed: frame.caret_changed,
+                        composition_changed: frame.composition_changed,
+                    });
+                    report.set_reveal(reveal);
+                }
             }
             Ok(report)
         })
@@ -12421,14 +12532,14 @@ impl Runtime {
         modifiers: Modifiers,
         repeat: bool,
         target: EventTarget,
-    ) -> Result<TurnReport, DispatchError> {
+    ) -> Result<(TurnReport, RoutedKeyFrame), DispatchError> {
         // 禁用子树整次不派发：capture、target、bubble 与 L4 默认都属于派发。
         // 节点目标与窗口目标共用 `hit`（窗口目标是呈现焦点），同一规则优先于
         // 任何 handler；没有焦点时 `hit` 为 `None`，窗口根 fallback 照常运行。
         if let Some(element) = hit
             && with_state(|state| state.element_effectively_disabled(element))
         {
-            return Ok(TurnReport::default());
+            return Ok((TurnReport::default(), RoutedKeyFrame::default()));
         }
         let path = hit
             .map(|element| with_state(|state| state.element_path(element)))
@@ -12442,6 +12553,19 @@ impl Runtime {
                     .map(|tree| (tree, state.reveal_probe(tree)))
             })
         });
+        // 路由节点自己的完整文本帧。RevealProbe 只有焦点元素的 caret 与
+        // preedit，没有文本值：节点目标的 caret 默认作用在不持有焦点的
+        // 输入上，值阶段又可能在收尾里发布上一 turn 的模型写入。两者都
+        // 是已提交帧的变化，必须按路由节点比较。窗口目标有焦点时 `hit`
+        // 就是焦点节点；没有焦点时不存在可比较的元素帧。
+        let hit_frame_before = hit.and_then(|element| {
+            with_state(|state| {
+                let node = state.elements.get(element)?.id;
+                text_frame(state, node, element).map(|frame| (element, node, frame))
+            })
+        });
+        let hit_tree = hit.and_then(|element| with_state(|state| state.tree_for_element(element)));
+        let hit_tree_revision = hit_tree.map(|tree| self.tree_revision(tree));
         // caret/selection 默认只改本地位置；收尾没有提交时恢复（见下）。
         let caret_baseline = matches!(
             key,
@@ -12452,10 +12576,12 @@ impl Runtime {
         .and_then(|element| {
             with_state(|state| match state.element_local(element) {
                 LocalState::TextInput(editor) => Some(CaretBaseline {
+                    node: state.elements[element].id,
                     element,
                     caret: editor.caret,
                     anchor: editor.anchor,
                     selection: editor.selection,
+                    dirty: state.tree_dirty_baseline(element),
                 }),
                 LocalState::Checkbox { .. } | LocalState::None => None,
             })
@@ -12538,29 +12664,54 @@ impl Runtime {
             self.finish_turn_plain(&mut report);
         }
         let committed = with_state(|state| state.next_tree_revision) != revision_before;
+        // 路由节点自己的树是否提交了这次 turn。caret 默认的本地恢复与
+        // 帧差判定都按这棵树：另一棵树（例如 handler 写入的另一个窗口）
+        // 提交不能让未发布的本地位置留下，也不能把它算成本节点的变化。
+        let hit_committed = match (hit_tree, hit_tree_revision) {
+            (Some(tree), Some(revision)) => self.tree_revision(tree) != revision,
+            _ => false,
+        };
         // 未提交的 caret 默认从未发布：把本地位置恢复到默认之前，下一次
         // turn 的基线（caret/anchor/selection）才与已提交帧一致。
         if let Some(baseline) = caret_baseline.as_ref()
-            && !committed
+            && !hit_committed
         {
             with_state(|state| restore_caret_frame(state, baseline));
         }
         let handler_wrote = with_state(State::write_witness) != writes_before;
-        let frame_moved = frame_before.is_some_and(|(tree, before)| {
-            with_state(|state| {
-                let after = state.reveal_probe(tree);
-                RevealProbe::diff(&before, &after).needs_reveal()
-            })
-        });
+        let frame_moved = hit_committed
+            && frame_before.is_some_and(|(tree, before)| {
+                with_state(|state| {
+                    let after = state.reveal_probe(tree);
+                    RevealProbe::diff(&before, &after).needs_reveal()
+                })
+            });
+        let hit_frame =
+            hit_frame_before.map_or_else(RoutedKeyFrame::default, |(element, node, before)| {
+                with_state(|state| {
+                    let after = text_frame(state, node, element);
+                    RoutedKeyFrame {
+                        moved: after.as_ref() != Some(&before),
+                        caret_changed: hit_committed
+                            && after.as_ref().is_some_and(|after| {
+                                after.caret != before.caret || after.anchor != before.anchor
+                            }),
+                        composition_changed: hit_committed
+                            && after
+                                .as_ref()
+                                .is_some_and(|after| after.preedit != before.preedit),
+                    }
+                })
+            });
         // 默认动作（遍历、激活嵌套的 change/click）可能已经提交了整个
         // turn；keydown 处理器自己的可见写入仍随那次提交进入呈现，提交后
-        // 的焦点/caret/preedit 帧差同样计入。空 handler 与本地默认/受控
-        // 对齐不产生写入证据或帧差，保持 silent；遗留脏帧的等值提交也
-        // 不报告。
-        if committed && (handler_wrote || frame_moved) {
+        // 的焦点/caret/preedit 帧差与被路由输入的值帧差同样计入。空 handler
+        // 与本地默认/受控对齐不产生写入证据或帧差，保持 silent；遗留脏帧
+        // 的等值提交也不报告。
+        if committed && (handler_wrote || (hit_committed && (frame_moved || hit_frame.moved))) {
             report.mark_changed();
         }
-        Ok(report)
+        Ok((report, hit_frame))
     }
 
     /// 运行一个 keydown 槽；None 表示该阶段没有处理器。
@@ -12840,6 +12991,8 @@ impl Runtime {
                 }),
                 LocalState::Checkbox { .. } | LocalState::None => None,
             });
+            // `update_local` 会标脏树；失败的收尾恢复本地帧时一并回滚。
+            let dirty = with_state(|state| state.tree_dirty_baseline(element));
             let Some((event_id, event)) =
                 with_state(|state| state.take_element_event(element, EventKind::Input))
             else {
@@ -12871,7 +13024,7 @@ impl Runtime {
             };
             let restore_failed = |before: &Option<TextSnapshot>| {
                 if let Some(before) = before {
-                    with_state(|state| restore_text_frame(state, node, element, before));
+                    with_state(|state| restore_text_frame(state, node, element, before, dirty));
                 }
             };
             if panicked {
@@ -13113,6 +13266,9 @@ impl Runtime {
             };
             (before, editor.caret, editor.selection)
         });
+        // `dispatch_text_edit` 会标脏树与值节点；恢复本地帧的路径把树级
+        // 标记一并回滚，值节点留给值阶段对账。
+        let dirty = with_state(|state| state.tree_dirty_baseline(element));
         let kind = match edit {
             Edit::Insert(text) => {
                 let mut scalars = text.chars();
@@ -13159,7 +13315,7 @@ impl Runtime {
             // 才停在原处而不是被夹到半个回滚位置。未绑定输入没有模型可回
             // 滚：已提交的输入文本保留，按提交帧的完整差异置位。
             if with_state(|state| text_input_has_value_binding(state, element)) {
-                with_state(|state| restore_text_frame(state, node, element, &before));
+                with_state(|state| restore_text_frame(state, node, element, &before, dirty));
             }
             let finish = self.finish_command_changed();
             if let Some(error) = finish.error {
@@ -13168,7 +13324,7 @@ impl Runtime {
             if !finish.committed {
                 // 刷新之前失败：这次编辑从未发布，恢复 turn 前帧，下一次
                 // turn 的基线不会被未发布的本地值污染。
-                with_state(|state| restore_text_frame(state, node, element, &before));
+                with_state(|state| restore_text_frame(state, node, element, &before, dirty));
             }
             self.drain_turn_state(&mut report);
             // 处理器证据在收尾 flush 之后比较：memo 链的后续跳只在 flush
@@ -13314,6 +13470,9 @@ impl Runtime {
             };
             let (event_id, event) =
                 self.take_node_event(node, element, EventKind::Input, operation)?;
+            // 派发会标脏树；被拒绝的撤销/重做把本地帧恢复后，树级标记也要
+            // 回到 turn 前，否则下一次普通收尾会提交一棵等值的树。
+            let dirty = with_state(|state| state.tree_dirty_baseline(element));
             let length = target.value.chars().count();
             let (caret, anchor, selection) = (
                 target.caret.min(length),
@@ -13348,6 +13507,7 @@ impl Runtime {
                         if let LocalState::TextInput(editor) = state.element_local_mut(element) {
                             editor.restore_dispatch(&current);
                         }
+                        state.restore_tree_dirty(dirty);
                     }
                 });
             }
@@ -13360,7 +13520,9 @@ impl Runtime {
                     if !committed {
                         // 未发布的本地目标值回到 turn 前帧，下一次 turn 的
                         // 基线不会被这次未结算的派发污染。
-                        with_state(|state| restore_text_frame(state, node, element, &current));
+                        with_state(|state| {
+                            restore_text_frame(state, node, element, &current, dirty)
+                        });
                     }
                 }
             }
@@ -14772,6 +14934,7 @@ impl Runtime {
             window: with_state(|state| state.focused_window),
             revision: self.tree_revision(tree),
             moved: focused != target,
+            dirty: with_state(|state| state.tree_dirty_baseline_for(tree)),
         }
     }
 
@@ -14790,6 +14953,9 @@ impl Runtime {
         with_state(|state| {
             state.set_focused_in(baseline.tree, baseline.focused);
             state.focused_window = baseline.window;
+            // set_focused_in 会重新标脏；本地焦点已经回到已提交帧，树级
+            // 标记也回到移动之前，下一次普通收尾不会再提交这棵等值的树。
+            state.restore_tree_dirty(baseline.dirty);
         });
     }
 

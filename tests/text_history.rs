@@ -1550,3 +1550,71 @@ fn a_failed_redo_keeps_the_entry_for_the_next_redo() {
         .expect("the newer entry still applies");
     assert_eq!(value(&app, "history-fault"), "abXYY");
 }
+
+/// 撤销/重做的 handler 在故障模式下只读故障 memo、不写模型：收尾在刷新
+/// 之前停住，本地目标值恢复到 turn 前，模型保持已提交值。
+#[component]
+fn HistoryFaultNoWrite(mode: Rc<Cell<u8>>) -> MountResult<MountPlan> {
+    let draft = signal(String::from("ab"));
+    let sink = signal(0_i32);
+    let lazy = memo(move || {
+        sink.set(1);
+        1_i32
+    });
+    view! {
+        <text-input
+            aria:label="history-idle"
+            value={draft}
+            on:input={move |value: String| match mode.get() {
+                0 => draft.set(value),
+                1 => {
+                    let _ = lazy.get();
+                }
+                _ => {}
+            }}
+        />
+    }
+}
+
+#[test]
+fn an_empty_click_after_a_failed_undo_reports_no_change() {
+    let mode = Rc::new(Cell::new(0_u8));
+    let mut app = Runtime::new();
+    app.mount({
+        let mode = mode.clone();
+        move || view! { <HistoryFaultNoWrite mode={mode.clone()} /> }
+    })
+    .expect("mount");
+    let editor = node(&app, "history-idle");
+    app.focus("history-idle").expect("focus the editor");
+    app.set_caret_node(editor, 2).expect("caret at the end");
+    app.insert_text_node(editor, "X").expect("type X");
+    assert_eq!(value(&app, "history-idle"), "abX");
+
+    mode.set(1);
+    let failed = app.undo_node(editor).expect("the fault is contained");
+    assert!(
+        !failed.changed(),
+        "the unpublished undo publishes no change"
+    );
+    assert_eq!(
+        value(&app, "history-idle"),
+        "abX",
+        "the failed undo restores the committed frame"
+    );
+
+    // 失败的撤销已经回到已提交帧：树级脏标记也必须回滚，否则这次普通
+    // click 的收尾会提交同一棵树并谎报 changed。
+    let report = app
+        .dispatch_intent(Intent::click(editor))
+        .expect("an empty click");
+    assert!(
+        !report.changed(),
+        "an empty click after a failed undo commits no identical frame"
+    );
+    assert!(
+        !report.reveal().needs_reveal(),
+        "the empty click requests no reveal"
+    );
+    assert_eq!(value(&app, "history-idle"), "abX");
+}

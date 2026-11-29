@@ -1601,3 +1601,212 @@ fn a_failed_arrow_move_does_not_turn_the_caret_round_trip_into_a_change() {
         "the committed frame keeps the pre-turn caret"
     );
 }
+
+#[test]
+fn a_direct_keydown_after_a_failed_arrow_move_reports_no_change() {
+    let armed = Rc::new(Cell::new(true));
+    let mut app = Runtime::new();
+    app.mount({
+        let armed = armed.clone();
+        move || view! { <ArrowFaultOnce armed={armed.clone()} /> }
+    })
+    .expect("mount");
+    let input = app
+        .presentation()
+        .expect("snapshot")
+        .find_label("arrow-once")
+        .expect("input")
+        .id();
+    app.focus("arrow-once").expect("focus the input");
+    app.set_caret_node(input, 2).expect("caret at the end");
+
+    let failed = app
+        .dispatch_intent(Intent::keydown(input, Key::ArrowLeft, Modifiers::default()))
+        .expect("the pre-refresh fault is contained");
+    assert!(
+        !failed.changed(),
+        "the unpublished caret move publishes nothing"
+    );
+    assert_eq!(app.caret("arrow-once"), Some(2));
+
+    // 失败的默认只把本地 caret 恢复到已提交位置；树的脏标记也必须一并
+    // 回滚，否则下一次直接 keydown 的收尾会提交一棵与 turn 前相同的树。
+    armed.set(false);
+    let report = app
+        .keydown_node(input, Key::Function(5))
+        .expect("an unrelated direct key");
+    assert!(
+        !report.changed(),
+        "a direct keydown on the restored frame commits no change"
+    );
+    assert!(
+        !report.reveal().needs_reveal(),
+        "a restored frame requests no reveal"
+    );
+    assert_eq!(app.caret("arrow-once"), Some(2));
+    assert_eq!(
+        app.presentation()
+            .expect("snapshot")
+            .find_label("arrow-once")
+            .expect("input")
+            .edit()
+            .expect("edit state")
+            .caret(),
+        2,
+        "the committed frame keeps the pre-turn caret"
+    );
+}
+
+/// 路由 keydown 的 handler 先写入模型值，再读一个在 Memo 阶段写入的
+/// 故障 memo：收尾在值阶段之前停住，模型写入了新值但呈现仍是旧帧。
+#[component]
+fn DeferredModelWrite(armed: Rc<Cell<bool>>) -> MountResult<MountPlan> {
+    let value = signal(String::from("ab"));
+    let sink = signal(0_i32);
+    let lazy = memo(move || {
+        sink.set(1);
+        1_i32
+    });
+    view! {
+        <text-input
+            aria:label="deferred"
+            value={value}
+            on:input={move |next: String| value.set(next)}
+            on:keydown={move |_event: &mut KeyEvent| {
+                if armed.get() {
+                    value.set(String::from("xy"));
+                    let _ = lazy.get();
+                }
+            }}
+        />
+    }
+}
+
+#[test]
+fn a_routed_keydown_publishes_a_deferred_model_write_as_a_change() {
+    let armed = Rc::new(Cell::new(true));
+    let mut app = Runtime::new();
+    app.mount({
+        let armed = armed.clone();
+        move || view! { <DeferredModelWrite armed={armed.clone()} /> }
+    })
+    .expect("mount");
+    let input = app
+        .presentation()
+        .expect("snapshot")
+        .find_label("deferred")
+        .expect("input")
+        .id();
+    app.focus("deferred").expect("focus the input");
+
+    let first = app
+        .dispatch_intent(Intent::keydown(
+            input,
+            Key::Character('k'),
+            Modifiers::default(),
+        ))
+        .expect("the pre-refresh Memo fault is contained");
+    assert!(!first.changed(), "the pre-refresh fault publishes no frame");
+    assert_eq!(
+        app.presentation()
+            .expect("snapshot")
+            .find_label("deferred")
+            .expect("input")
+            .text_value(),
+        Some("ab"),
+        "the failed turn keeps the committed editor text"
+    );
+
+    // 下一 turn 的值阶段才发布上一 turn 的模型写入（ab → xy）。提交的是
+    // 编辑器的文本值，而 RevealProbe 里没有值，帧探针必须包含它。
+    armed.set(false);
+    let report = app
+        .dispatch_intent(Intent::keydown(
+            input,
+            Key::Character('j'),
+            Modifiers::default(),
+        ))
+        .expect("the deferred write settles");
+    assert!(
+        report.changed(),
+        "a value-stage commit that changes the editor text is a presentation change"
+    );
+    assert_eq!(
+        app.presentation()
+            .expect("snapshot")
+            .find_label("deferred")
+            .expect("input")
+            .text_value(),
+        Some("xy"),
+        "the committed frame carries the deferred model write"
+    );
+    assert_eq!(
+        app.caret("deferred"),
+        Some(0),
+        "the external replacement clamps the local caret, it does not move it to the end"
+    );
+    assert!(
+        !report.reveal().needs_reveal(),
+        "a value-only publish moves no focus, caret or preedit"
+    );
+}
+
+/// 焦点停在按钮上，keydown 却按节点目标路由到文本输入：End 默认移动并
+/// 提交的是被路由输入的 caret，不是焦点元素的探针。
+#[component]
+fn FocusedButtonAndRoutedInput() -> MountResult<MountPlan> {
+    let value = signal(String::from("ab"));
+    view! {
+        <view>
+            <button aria:label="holder">"Holder"</button>
+            <text-input
+                aria:label="routed-end"
+                value={value}
+                on:input={move |next: String| value.set(next)}
+            />
+        </view>
+    }
+}
+
+#[test]
+fn a_node_target_end_default_reports_the_routed_input_caret() {
+    let mut app = Runtime::new();
+    app.mount(|| view! { <FocusedButtonAndRoutedInput /> })
+        .expect("mount");
+    let input = app
+        .presentation()
+        .expect("snapshot")
+        .find_label("routed-end")
+        .expect("input")
+        .id();
+    app.focus("holder").expect("focus the button");
+    assert_eq!(app.caret("routed-end"), Some(0));
+
+    let report = app
+        .dispatch_intent(Intent::keydown(input, Key::End, Modifiers::default()))
+        .expect("the node-target End default");
+    assert!(
+        report.changed(),
+        "the routed input's committed caret move is a presentation change"
+    );
+    assert!(
+        report.reveal().caret_changed(),
+        "the routed input reports its committed caret move"
+    );
+    assert!(
+        !report.reveal().focus_changed(),
+        "the node-target default does not move focus"
+    );
+    assert_eq!(app.caret("routed-end"), Some(2));
+    assert_eq!(
+        app.presentation()
+            .expect("snapshot")
+            .find_label("routed-end")
+            .expect("input")
+            .edit()
+            .expect("edit state")
+            .caret(),
+        2,
+        "the committed frame carries the routed caret"
+    );
+}
