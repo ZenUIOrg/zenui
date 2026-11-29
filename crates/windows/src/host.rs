@@ -791,6 +791,11 @@ struct WindowHost {
     pressed_hit: Option<NodeId>,
     hovered: Option<NodeId>,
     pressed: Option<NodeId>,
+    /// 本次按压解析到的 dblclick 目标；与 `pressed` 分开保存，单击路径不受影响。
+    ///
+    /// 只有 `on:dblclick` 的元素没有普通 click 目标，松开时由它兜底；它不参与
+    /// hover/按压视觉与交互路径，避免改变普通元素的单击外观。
+    pressed_dblclick: Option<NodeId>,
     release_capture: bool,
     tracking_leave: bool,
     keyboard_modality: bool,
@@ -2109,6 +2114,7 @@ impl Host {
             self.ime_composition(window, lparam)
         } else if message == WM_IME_ENDCOMPOSITION {
             window.pressed = None;
+            window.pressed_dblclick = None;
             self.ime_cancel(window)
         } else if message == WM_KILLFOCUS {
             self.focus_lost(window)
@@ -3198,6 +3204,9 @@ impl Host {
     ) -> Result<(), HostError> {
         window.click_count = click_count;
         window.pressed_hit = None;
+        // 一次按下只保留本次解析的目标；提前返回的分支也需要清掉上一次
+        // 双击目标，否则松开时会把它当作本次按压的目标。
+        window.pressed_dblclick = None;
         // 一次指针按下只属于一个窗口；其它窗口的按压瞬态立即结束。
         self.clear_pressed_except(window.ctx.key());
         window.char_suppression = None;
@@ -3260,9 +3269,11 @@ impl Host {
             window.reveal_requested |= reveal;
         }
         // 按压目标是路由后的最近 click 元素，而不是命中的内层子节点；
-        // 松开时在同一目标上才激活。
+        // 松开时在同一目标上才激活。双击目标单独解析：只有 on:dblclick
+        // 的普通元素没有 click 目标，但仍需要在松开时接收双击意图。
         window.pressed = self.runtime.click_target(node).ok().flatten();
-        if window.pressed.is_some() {
+        window.pressed_dblclick = self.runtime.dblclick_target(node).ok().flatten();
+        if window.pressed.is_some() || window.pressed_dblclick.is_some() {
             // 捕获转移会同步向旧捕获窗口送出 WM_CAPTURECHANGED；
             // 在禁止重入的窗口里调用 SetCapture。
             // 安全：捕获指针，拖动离开后的松开仍回到本窗口，但不再激活。
@@ -3392,6 +3403,14 @@ impl Host {
             window.pressed = None;
             changed = true;
         }
+        // 双击目标按同一规则结束：拖离后松开不能跨目标触发 on:dblclick。
+        if window.pressed_dblclick.is_some()
+            && hovered.and_then(|hit| self.runtime.dblclick_target(hit).ok().flatten())
+                != window.pressed_dblclick
+        {
+            window.pressed_dblclick = None;
+            changed = true;
+        }
         if changed {
             window.paint_requested = true;
         }
@@ -3496,6 +3515,7 @@ impl Host {
         // 先取走目标：松开后的捕获释放会同步送出 WM_CAPTURECHANGED，
         // 那条消息不能把这次松开要激活的目标一起清掉。
         let target = window.pressed.take();
+        let dblclick_target = window.pressed_dblclick.take();
         let hit = window.pressed_hit.take();
         // 捕获释放在窗口过程借出宿主之后进行：`ReleaseCapture` 会同步送达
         // `WM_CAPTURECHANGED`，嵌套的 `with_host` 不能与外层 `&mut Host` 重叠。
@@ -3514,21 +3534,24 @@ impl Host {
         });
         if activated && let Some(node) = target {
             let hit = hit.unwrap_or(node);
-            let report = self.runtime.dispatch_intent(Intent::click_detailed(
-                hit,
-                Some(zenui::Point::new(point.x, point.y)),
-                Some(MouseButton::Primary),
-                window.click_count,
-                pointer_modifiers(),
-            ));
-            // 激活处理器可能卸载当前焦点并结算到新的可见目标；runtime 在
-            // 这个 turn 里报告了焦点变化，宿主必须像其它输入一样申请显露。
-            window.reveal_requested |= report
-                .as_ref()
-                .is_ok_and(|report| report.reveal().needs_reveal());
-            self.surface_turn_report(Some(window.ctx.key()), &report);
-            ignore_expected_dispatch(report)?;
-            window.click_count = 1;
+            self.dispatch_click_release(window, hit, point)?;
+        } else if target.is_none()
+            && window.click_count >= 2
+            && let Some(pressed) = dblclick_target
+            && !self
+                .runtime
+                .node_effectively_disabled(pressed)
+                .unwrap_or(true)
+            && window.scene.as_ref().is_some_and(|scene| {
+                scene.hit_test(point).is_some_and(|hit| {
+                    self.runtime.dblclick_target(hit).ok().flatten() == Some(pressed)
+                })
+            })
+        {
+            // 只有 on:dblclick 的元素没有普通 click 目标：第二次按下的
+            // 双击目标在这里接管同一条 count-2 意图，单击仍不派发。
+            let hit = hit.unwrap_or(pressed);
+            self.dispatch_click_release(window, hit, point)?;
         }
 
         window.hovered = window
@@ -3544,10 +3567,40 @@ impl Host {
         Ok(())
     }
 
+    /// 松开后的 click 派发：普通目标与双击兜底共用一条 count 意图。
+    ///
+    /// `hit` 保留原始命中节点，capture/bubble 仍沿完整路径运行；runtime 在
+    /// turn 内按 `click_count` 决定是否追加 `on:dblclick`。
+    fn dispatch_click_release(
+        &mut self,
+        window: &mut WindowHost,
+        hit: NodeId,
+        point: Point,
+    ) -> Result<(), HostError> {
+        let report = self.runtime.dispatch_intent(Intent::click_detailed(
+            hit,
+            Some(zenui::Point::new(point.x, point.y)),
+            Some(MouseButton::Primary),
+            window.click_count,
+            pointer_modifiers(),
+        ));
+        // 激活处理器可能卸载当前焦点并结算到新的可见目标；runtime 在
+        // 这个 turn 里报告了焦点变化，宿主必须像其它输入一样申请显露。
+        window.reveal_requested |= report
+            .as_ref()
+            .is_ok_and(|report| report.reveal().needs_reveal());
+        self.surface_turn_report(Some(window.ctx.key()), &report);
+        ignore_expected_dispatch(report)?;
+        window.click_count = 1;
+        Ok(())
+    }
+
     /// 捕获丢失（例如系统抢走指针）：按住状态与 thumb 拖动都不能残留。
     fn capture_lost(&mut self, window: &mut WindowHost) -> Result<(), HostError> {
         let drag = window.scrollbar_drag.take().is_some();
-        if window.pressed.take().is_some() || drag {
+        let pressed = window.pressed.take().is_some();
+        window.pressed_dblclick = None;
+        if pressed || drag {
             window.paint_requested = true;
         }
         Ok(())
@@ -3558,7 +3611,8 @@ impl Host {
         window.char_suppression = None;
         let was_dragging = window.scrollbar_drag.take().is_some();
         let was_pressed = window.pressed.take().is_some();
-        if was_pressed || was_dragging {
+        let was_dblclick = window.pressed_dblclick.take().is_some();
+        if was_pressed || was_dblclick || was_dragging {
             window.release_capture = true;
         }
         let cancelled = self.cancel_compositions(window)?;
@@ -3802,11 +3856,12 @@ impl Host {
     /// 指针移动重新建立 hover。
     fn menu_loop_entered(&mut self, window: &mut WindowHost) -> Result<(), HostError> {
         let pressed = window.pressed.take().is_some();
+        let dblclick = window.pressed_dblclick.take().is_some();
         let dragging = window.scrollbar_drag.take().is_some();
         let hovered = window.hovered.take().is_some();
         window.pointer = None;
         window.tracking_leave = false;
-        if pressed || dragging {
+        if pressed || dblclick || dragging {
             window.release_capture = true;
         }
         let composing = self.cancel_compositions(window)?;
@@ -5153,18 +5208,34 @@ impl Host {
                     .node_effectively_disabled(pressed)
                     .unwrap_or(true)
         });
+        let dblclick_stale = window.pressed_dblclick.is_some_and(|pressed| {
+            scene.node(pressed).is_none_or(|element| element.disabled())
+                || self
+                    .runtime
+                    .node_effectively_disabled(pressed)
+                    .unwrap_or(true)
+        });
         let press_cleared = press_stale
             || (clear_press
                 && window.pressed.is_some_and(|pressed| {
                     hit.and_then(|hit| self.runtime.click_target(hit).ok().flatten())
                         != Some(pressed)
                 }));
-        if !hover_changed && !press_cleared {
+        let dblclick_cleared = dblclick_stale
+            || (clear_press
+                && window.pressed_dblclick.is_some_and(|pressed| {
+                    hit.and_then(|hit| self.runtime.dblclick_target(hit).ok().flatten())
+                        != Some(pressed)
+                }));
+        if !hover_changed && !press_cleared && !dblclick_cleared {
             return false;
         }
         window.hovered = enabled;
         if press_cleared {
             window.pressed = None;
+        }
+        if dblclick_cleared {
+            window.pressed_dblclick = None;
         }
         true
     }
@@ -5259,8 +5330,9 @@ impl Host {
                 continue;
             }
             let pressed = other.pressed.take().is_some();
+            let dblclick = other.pressed_dblclick.take().is_some();
             let drag = other.scrollbar_drag.take().is_some();
-            if pressed || drag {
+            if pressed || dblclick || drag {
                 other.paint_requested = true;
             }
         }
@@ -5745,6 +5817,7 @@ impl WindowHost {
             pressed_hit: None,
             hovered: None,
             pressed: None,
+            pressed_dblclick: None,
             release_capture: false,
             tracking_leave: false,
             keyboard_modality: false,
@@ -5794,6 +5867,7 @@ impl WindowHost {
         self.pressed_hit = None;
         self.hovered = None;
         self.pressed = None;
+        self.pressed_dblclick = None;
         self.scrollbar_drag = None;
         self.release_capture = false;
         self.tracking_leave = false;
@@ -14109,6 +14183,114 @@ mod tests {
             "the dblclick payload carries the double-click count"
         );
         assert_eq!(doubles.get(), 1, "the nearest dblclick handler runs once");
+    }
+
+    #[test]
+    fn a_posted_double_click_reaches_a_plain_view_with_only_a_dblclick_handler() {
+        let doubles = Rc::new(Cell::new(0));
+        let counts: Rc<RefCell<Vec<u8>>> = Rc::new(RefCell::new(Vec::new()));
+        let mut runtime = Runtime::new();
+        runtime
+            .declare_windows({
+                let doubles = doubles.clone();
+                let counts = counts.clone();
+                move |catalog| {
+                    let doubles = doubles.clone();
+                    let counts = counts.clone();
+                    catalog.window(WindowSpec::new(MAIN).primary().sized(320, 240), move |_| {
+                        let doubles = doubles.clone();
+                        let counts = counts.clone();
+                        view! {
+                            <view>
+                                <view
+                                    aria:label="plain-target"
+                                    style:height={once(px(80.0))}
+                                    on:dblclick={move |event: &mut ClickEvent| {
+                                        doubles.set(doubles.get() + 1);
+                                        counts.borrow_mut().push(event.click_count());
+                                    }}
+                                >
+                                    <text>"Plain"</text>
+                                </view>
+                            </view>
+                        }
+                    })?;
+                    Ok(())
+                }
+            })
+            .expect("declare the plain dblclick window");
+        let mut host = Host::open(runtime, HostConfig::hidden()).expect("open the hidden host");
+        host.render().expect("first frame");
+
+        let lparam = public_label_center(&host, MAIN, "plain-target");
+        post_window_message(&host, MAIN, WM_LBUTTONDOWN, WPARAM(0), lparam);
+        post_window_message(&host, MAIN, WM_LBUTTONUP, WPARAM(0), lparam);
+        post_window_message(&host, MAIN, WM_LBUTTONDBLCLK, WPARAM(0), lparam);
+        post_window_message(&host, MAIN, WM_LBUTTONUP, WPARAM(0), lparam);
+        host.pump().expect("pump the posted double click");
+
+        assert_eq!(
+            doubles.get(),
+            1,
+            "a plain view with only on:dblclick receives the posted double click once"
+        );
+        assert_eq!(
+            counts.borrow().as_slice(),
+            [2],
+            "only the second release dispatches, and it carries click_count 2"
+        );
+    }
+
+    #[test]
+    fn a_posted_double_click_on_interactive_controls_does_not_cross_to_a_plain_view() {
+        let row_doubles = Rc::new(Cell::new(0));
+        let mut runtime = Runtime::new();
+        runtime
+            .declare_windows({
+                let row_doubles = row_doubles.clone();
+                move |catalog| {
+                    let row_doubles = row_doubles.clone();
+                    catalog.window(WindowSpec::new(MAIN).primary().sized(320, 240), move |_| {
+                        let row_doubles = row_doubles.clone();
+                        view! {
+                            <view>
+                                <view
+                                    aria:label="plain-row"
+                                    style:height={once(px(160.0))}
+                                    on:dblclick={move |_event: &mut ClickEvent| {
+                                        row_doubles.set(row_doubles.get() + 1);
+                                    }}
+                                >
+                                    <button aria:label="plain-button">"Button"</button>
+                                    <text-input
+                                        aria:label="plain-field"
+                                        value={once("abc")}
+                                    />
+                                </view>
+                            </view>
+                        }
+                    })?;
+                    Ok(())
+                }
+            })
+            .expect("declare the nested-control window");
+        let mut host = Host::open(runtime, HostConfig::hidden()).expect("open the hidden host");
+        host.render().expect("first frame");
+
+        for label in ["plain-button", "plain-field"] {
+            let lparam = public_label_center(&host, MAIN, label);
+            post_window_message(&host, MAIN, WM_LBUTTONDOWN, WPARAM(0), lparam);
+            post_window_message(&host, MAIN, WM_LBUTTONUP, WPARAM(0), lparam);
+            post_window_message(&host, MAIN, WM_LBUTTONDBLCLK, WPARAM(0), lparam);
+            post_window_message(&host, MAIN, WM_LBUTTONUP, WPARAM(0), lparam);
+            host.pump().expect("pump the posted double click");
+        }
+
+        assert_eq!(
+            row_doubles.get(),
+            0,
+            "a button or text input without its own dblclick stops closest-wins"
+        );
     }
 
     #[test]

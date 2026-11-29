@@ -623,6 +623,73 @@ fn a_double_click_does_not_cross_a_nested_interactive_control() {
 }
 
 #[test]
+fn the_press_target_helpers_separate_click_and_dblclick_resolution() {
+    let mut app = Runtime::new();
+    app.mount(|| {
+        view! {
+            <view
+                aria:label="row"
+                on:dblclick={move |_event: &mut ClickEvent| {}}
+            >
+                <text aria:label="caption">"Row text"</text>
+                <button aria:label="nested">"Nested"</button>
+                <button
+                    aria:label="inner"
+                    on:dblclick={move |_event: &mut ClickEvent| {}}
+                >"Inner"</button>
+                <text-input
+                    aria:label="field"
+                    value={once("abc")}
+                    on:dblclick={move |_event: &mut ClickEvent| {}}
+                />
+            </view>
+        }
+    })
+    .expect("mount");
+
+    let row = node(&app, "row");
+    let caption = node(&app, "caption");
+    let nested = node(&app, "nested");
+    let inner = node(&app, "inner");
+    let field = node(&app, "field");
+
+    assert_eq!(
+        app.click_target(caption).expect("resolve the click target"),
+        None,
+        "a plain view with only on:dblclick is not a click target"
+    );
+    assert_eq!(
+        app.dblclick_target(caption)
+            .expect("resolve the dblclick target"),
+        Some(row),
+        "the press helper finds the plain view's dblclick target"
+    );
+    assert_eq!(
+        app.dblclick_target(nested)
+            .expect("resolve the dblclick target"),
+        None,
+        "a button without a dblclick handler stops closest-wins"
+    );
+    assert_eq!(
+        app.dblclick_target(inner)
+            .expect("resolve the dblclick target"),
+        Some(inner),
+        "the nearest dblclick handler wins"
+    );
+    assert_eq!(
+        app.click_target(field).expect("resolve the click target"),
+        None,
+        "a text input with only on:dblclick has no click target"
+    );
+    assert_eq!(
+        app.dblclick_target(field)
+            .expect("resolve the dblclick target"),
+        Some(field),
+        "the text input's own dblclick is its target"
+    );
+}
+
+#[test]
 fn click_and_change_sources_distinguish_pointer_keyboard_and_uia() {
     #[component]
     fn Sources(seen: Rc<RefCell<Vec<EventSource>>>) -> MountResult<MountPlan> {

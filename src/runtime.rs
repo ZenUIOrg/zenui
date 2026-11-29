@@ -11496,6 +11496,22 @@ impl Runtime {
         }
     }
 
+    /// 命中节点最终会触发的 dblclick 元素；`None` 表示没有可用的双击目标。
+    ///
+    /// 宿主在按下时与 [`Self::click_target`] 分开解析并记住该目标：它只在
+    /// 松开时 `click_count >= 2` 且普通 click 目标为空时接管，因此单次点击
+    /// 的分派不变。自身或祖先禁用返回 `None`。
+    pub fn dblclick_target(&self, node: NodeId) -> Result<Option<NodeId>, DispatchError> {
+        let state = self.state.borrow();
+        let element = state.element_for_node(node)?;
+        if state.element_effectively_disabled(element) {
+            return Ok(None);
+        }
+        Ok(state
+            .closest_dblclick_target(element)
+            .map(|element| state.elements[element].id))
+    }
+
     /// 节点是否处于禁用子树；宿主据此抑制 hover/press 与激活。
     pub fn node_effectively_disabled(&self, node: NodeId) -> Result<bool, DispatchError> {
         let state = self.state.borrow();
