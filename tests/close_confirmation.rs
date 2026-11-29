@@ -602,6 +602,97 @@ fn a_missing_or_silent_handler_never_allows_the_close() {
 }
 
 #[test]
+fn a_pending_close_without_a_visible_confirmation_reports_a_typed_diagnostic() {
+    let mut harness = open(HandlerMode::DoNothing);
+    assert!(
+        harness.app.take_diagnostics().is_empty(),
+        "mounting is clean"
+    );
+
+    assert_eq!(
+        harness.app.request_close(harness.main),
+        Err(WindowError::Close(CloseError::ConfirmationNotShown))
+    );
+    assert!(harness.app.window_alive(harness.main));
+    assert!(harness.app.window_accepts_input(harness.main));
+    assert!(harness.confirmation().is_none());
+
+    let diagnostics = harness.app.take_diagnostics_with_windows();
+    assert!(
+        matches!(
+            diagnostics.as_slice(),
+            [(
+                Some("main"),
+                RuntimeDiagnostic::CloseConfirmationNotShown { window, key }
+            )] if *window == harness.main.activation_id() && key == "main"
+        ),
+        "the fail-closed close is reported once with its parent: {diagnostics:?}"
+    );
+    assert!(
+        harness.app.take_diagnostics_with_windows().is_empty(),
+        "the diagnostic is delivered exactly once"
+    );
+}
+
+#[test]
+fn a_queued_close_without_a_confirmation_reports_the_typed_failure() {
+    let mut app = Runtime::new();
+    app.declare_windows(|catalog| {
+        catalog.window(
+            WindowSpec::new("main")
+                .primary()
+                .close_policy(ClosePolicy::Confirm),
+            |window| {
+                window
+                    .on_close(|_| CloseOutcome::Pending)
+                    .expect("register the close handler");
+                view! {
+                    <view>
+                        <button
+                            aria:label="close"
+                            on:click={move || {
+                                window.request_close().expect("queue the close");
+                            }}
+                        >"Close"</button>
+                    </view>
+                }
+            },
+        )?;
+        catalog.window(
+            WindowSpec::new("confirm").confirmation_for("main"),
+            |_| view! { <view /> },
+        )?;
+        Ok(())
+    })
+    .expect("catalog");
+    let main = app.show("main").expect("show main");
+    assert!(app.take_diagnostics().is_empty(), "mounting is clean");
+
+    app.click_label("close").expect("queue the close request");
+    let error = app
+        .apply_window_requests()
+        .expect_err("Pending without a confirmation is a typed close failure");
+    assert_eq!(error, WindowError::Close(CloseError::ConfirmationNotShown));
+    assert!(app.window_alive(main), "the parent stays open");
+    assert!(
+        app.window_accepts_input(main),
+        "the fail-closed epoch is released"
+    );
+
+    let diagnostics = app.take_diagnostics_with_windows();
+    assert!(
+        matches!(
+            diagnostics.as_slice(),
+            [(
+                Some("main"),
+                RuntimeDiagnostic::CloseConfirmationNotShown { window, key }
+            )] if *window == main.activation_id() && key == "main"
+        ),
+        "the queued close reports the same typed failure: {diagnostics:?}"
+    );
+}
+
+#[test]
 fn hiding_a_pending_parent_denies_and_keeps_its_local_state() {
     let mut harness = open(HandlerMode::ShowConfirmation);
     harness.app.focus("main-draft").expect("focus the draft");
@@ -903,6 +994,338 @@ fn close_source_reflects_the_entry_point() {
             .expect("settle the deny");
         assert!(harness.app.window_alive(harness.main));
     }
+}
+
+#[test]
+fn a_queued_close_with_a_failing_confirmation_factory_reports_once() {
+    let mut app = Runtime::new();
+    app.declare_windows(|catalog| {
+        catalog.window(
+            WindowSpec::new("main")
+                .primary()
+                .close_policy(ClosePolicy::Confirm),
+            |window| {
+                window
+                    .on_close(move |_| {
+                        window
+                            .request_show("confirm")
+                            .expect("queue the confirmation window");
+                        CloseOutcome::Pending
+                    })
+                    .expect("register the close handler");
+                view! {
+                    <view>
+                        <button
+                            aria:label="close"
+                            on:click={move || {
+                                window.request_close().expect("queue the close");
+                            }}
+                        >"Close"</button>
+                    </view>
+                }
+            },
+        )?;
+        catalog.window(WindowSpec::new("confirm").confirmation_for("main"), |_| {
+            Err(MountError::Component("confirmation factory failed"))
+        })?;
+        Ok(())
+    })
+    .expect("catalog");
+    let main = app.show("main").expect("show main");
+    assert!(app.take_diagnostics().is_empty(), "mounting is clean");
+
+    app.click_label("close").expect("queue the close");
+    let error = app
+        .apply_window_requests()
+        .expect_err("the failed confirmation stays a typed close failure");
+    assert_eq!(
+        error,
+        WindowError::Mount(MountError::Component("confirmation factory failed"))
+    );
+    assert!(app.window_alive(main), "the parent stays open");
+    assert!(
+        app.window_accepts_input(main),
+        "the fail-closed epoch is released"
+    );
+
+    let diagnostics = app.take_diagnostics_with_windows();
+    assert!(
+        matches!(
+            diagnostics.as_slice(),
+            [(
+                Some("main"),
+                RuntimeDiagnostic::WindowRequestFailed(WindowError::Mount(
+                    MountError::Component(message)
+                ))
+            )] if *message == "confirmation factory failed"
+        ),
+        "the queued close failure is recorded exactly once on the parent: {diagnostics:?}"
+    );
+    assert!(
+        app.take_diagnostics_with_windows().is_empty(),
+        "the diagnostic is delivered exactly once"
+    );
+}
+
+#[test]
+fn a_nested_close_failure_is_attributed_only_to_the_nested_window() {
+    let nested: Rc<RefCell<Option<WindowCtx>>> = Rc::new(RefCell::new(None));
+    let main_nested = nested.clone();
+    let mut app = Runtime::new();
+    app.declare_windows(move |catalog| {
+        catalog.window(
+            WindowSpec::new("main")
+                .primary()
+                .close_policy(ClosePolicy::Confirm),
+            move |window| {
+                let nested = main_nested.clone();
+                window
+                    .on_close(move |_| {
+                        window
+                            .request_show("confirm-main")
+                            .expect("show the parent confirmation");
+                        if let Some(target) = *nested.borrow() {
+                            target.request_close().expect("queue the nested close");
+                        }
+                        CloseOutcome::Pending
+                    })
+                    .expect("register the main close handler");
+                view! { <view /> }
+            },
+        )?;
+        catalog.window(
+            WindowSpec::new("confirm-main").confirmation_for("main"),
+            |window| {
+                window
+                    .close_request()
+                    .expect("read the pending close request")
+                    .expect("the parent confirmation opens during its close");
+                view! { <view /> }
+            },
+        )?;
+        catalog.window(
+            WindowSpec::new("nested").close_policy(ClosePolicy::Confirm),
+            |window| {
+                window
+                    .on_close(|_| CloseOutcome::Pending)
+                    .expect("register the silent nested close handler");
+                view! { <view /> }
+            },
+        )?;
+        catalog.window(
+            WindowSpec::new("confirm-nested").confirmation_for("nested"),
+            |_| view! { <view /> },
+        )?;
+        Ok(())
+    })
+    .expect("catalog");
+    let main = app.show("main").expect("show main");
+    let nested_window = app.show("nested").expect("show the nested window");
+    *nested.borrow_mut() = Some(nested_window);
+    assert!(app.take_diagnostics().is_empty(), "mounting is clean");
+
+    app.request_close(main)
+        .expect("the parent close keeps its visible confirmation");
+    assert!(app.window_alive(main));
+    assert!(
+        !app.window_accepts_input(main),
+        "the parent is suspended by its pending close"
+    );
+    let confirmation = app
+        .windows()
+        .into_iter()
+        .find(|info| info.spec.key() == "confirm-main")
+        .map(|info| info.window)
+        .expect("the parent confirmation is open");
+    assert!(
+        app.window_visible(confirmation),
+        "the parent's own confirmation was shown"
+    );
+    assert!(app.window_alive(nested_window));
+    assert!(
+        app.window_accepts_input(nested_window),
+        "the failed nested close releases its epoch"
+    );
+
+    let diagnostics = app.take_diagnostics_with_windows();
+    assert!(
+        matches!(
+            diagnostics.as_slice(),
+            [(
+                Some("nested"),
+                RuntimeDiagnostic::CloseConfirmationNotShown { window, key }
+            )] if *window == nested_window.activation_id() && key == "nested"
+        ),
+        "only the nested close failure is recorded: {diagnostics:?}"
+    );
+    assert!(
+        app.take_diagnostics_with_windows().is_empty(),
+        "the diagnostic is delivered exactly once"
+    );
+}
+
+#[test]
+fn a_nested_close_failure_does_not_suppress_the_parent_fail_closed_report() {
+    let nested: Rc<RefCell<Option<WindowCtx>>> = Rc::new(RefCell::new(None));
+    let main_nested = nested.clone();
+    let mut app = Runtime::new();
+    app.declare_windows(move |catalog| {
+        catalog.window(
+            WindowSpec::new("main")
+                .primary()
+                .close_policy(ClosePolicy::Confirm),
+            move |window| {
+                let nested = main_nested.clone();
+                window
+                    .on_close(move |_| {
+                        if let Some(target) = *nested.borrow() {
+                            target.request_close().expect("queue the nested close");
+                        }
+                        CloseOutcome::Pending
+                    })
+                    .expect("register the main close handler");
+                view! { <view /> }
+            },
+        )?;
+        catalog.window(
+            WindowSpec::new("confirm-main").confirmation_for("main"),
+            |_| view! { <view /> },
+        )?;
+        catalog.window(
+            WindowSpec::new("nested").close_policy(ClosePolicy::Confirm),
+            |window| {
+                window
+                    .on_close(|_| CloseOutcome::Pending)
+                    .expect("register the silent nested close handler");
+                view! { <view /> }
+            },
+        )?;
+        catalog.window(
+            WindowSpec::new("confirm-nested").confirmation_for("nested"),
+            |_| view! { <view /> },
+        )?;
+        Ok(())
+    })
+    .expect("catalog");
+    let main = app.show("main").expect("show main");
+    let nested_window = app.show("nested").expect("show the nested window");
+    *nested.borrow_mut() = Some(nested_window);
+    assert!(app.take_diagnostics().is_empty(), "mounting is clean");
+
+    assert_eq!(
+        app.request_close(main),
+        Err(WindowError::Close(CloseError::ConfirmationNotShown)),
+        "the parent's own confirmation never appeared"
+    );
+    assert!(app.window_alive(main));
+    assert!(
+        app.window_accepts_input(main),
+        "the fail-closed epoch is released"
+    );
+
+    let diagnostics = app.take_diagnostics_with_windows();
+    assert!(
+        matches!(
+            diagnostics.as_slice(),
+            [
+                (
+                    Some("nested"),
+                    RuntimeDiagnostic::CloseConfirmationNotShown {
+                        window: nested_activation,
+                        key: nested_key
+                    }
+                ),
+                (
+                    Some("main"),
+                    RuntimeDiagnostic::CloseConfirmationNotShown {
+                        window: main_activation,
+                        key: main_key
+                    }
+                )
+            ] if *nested_activation == nested_window.activation_id()
+                && nested_key == "nested"
+                && *main_activation == main.activation_id()
+                && main_key == "main"
+        ),
+        "each close failure is recorded by its own path: {diagnostics:?}"
+    );
+    assert!(app.take_diagnostics_with_windows().is_empty());
+}
+
+#[test]
+fn a_queue_with_a_failing_show_and_close_reports_one_diagnostic_each() {
+    let mut app = Runtime::new();
+    app.declare_windows(|catalog| {
+        catalog.window(
+            WindowSpec::new("main")
+                .primary()
+                .close_policy(ClosePolicy::Confirm),
+            |window| {
+                window
+                    .on_close(|_| CloseOutcome::Pending)
+                    .expect("register the silent close handler");
+                view! {
+                    <view>
+                        <button
+                            aria:label="show-then-close"
+                            on:click={move || {
+                                window
+                                    .request_show("broken")
+                                    .expect("queue the failing show");
+                                window.request_close().expect("queue the close");
+                            }}
+                        >"Go"</button>
+                    </view>
+                }
+            },
+        )?;
+        catalog.window(WindowSpec::new("confirm").confirmation_for("main"), |_| {
+            view! { <view /> }
+        })?;
+        catalog.window(WindowSpec::new("broken"), |_| {
+            Err(MountError::Component("broken factory"))
+        })?;
+        Ok(())
+    })
+    .expect("catalog");
+    let main = app.show("main").expect("show main");
+    assert!(app.take_diagnostics().is_empty(), "mounting is clean");
+
+    app.click_label("show-then-close")
+        .expect("queue both requests");
+    let error = app
+        .apply_window_requests()
+        .expect_err("the first queued failure remains a typed entry error");
+    assert_eq!(
+        error,
+        WindowError::Mount(MountError::Component("broken factory"))
+    );
+
+    let diagnostics = app.take_diagnostics_with_windows();
+    assert!(
+        matches!(
+            diagnostics.as_slice(),
+            [
+                (
+                    Some("broken"),
+                    RuntimeDiagnostic::WindowRequestFailed(WindowError::Mount(
+                        MountError::Component(broken)
+                    ))
+                ),
+                (
+                    Some("main"),
+                    RuntimeDiagnostic::CloseConfirmationNotShown { window, key }
+                )
+            ] if *broken == "broken factory"
+                && *window == main.activation_id()
+                && key == "main"
+        ),
+        "each failed request is recorded once on its own window: {diagnostics:?}"
+    );
+    assert!(
+        app.take_diagnostics_with_windows().is_empty(),
+        "both diagnostics are delivered exactly once"
+    );
 }
 
 #[test]

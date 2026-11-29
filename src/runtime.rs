@@ -1835,6 +1835,23 @@ pub enum RuntimeDiagnostic {
     /// owner cleanup 回调或释放批次中的用户值析构 panic；释放链继续，
     /// panic 被收敛。
     CleanupPanicked(PanicInfo),
+    /// 排队窗口请求、会话 `Show`、hide、关闭协议或应用级 `Quit` 的应用
+    /// 契约失败：factory/首帧刷新、hide 或关闭协议被拒绝。请求已经结算，
+    /// 宿主继续消息循环。失败发生在关闭之前时窗口保持失败前状态；关闭或
+    /// quit 的 cleanup 失败是在窗口已经关闭（quit 时还会话已经结束）之后
+    /// 报告的，不保证窗口仍存活。目标或来源窗口见
+    /// `take_diagnostics_with_windows` 的归属。
+    WindowRequestFailed(WindowError),
+    /// `Confirm` 关闭处理器返回 `Pending`，但声明的确认窗口在关闭 turn
+    /// 结束后仍不可见；父窗口按 `Deny` 失败关闭（fail closed），保持打开
+    /// 并恢复输入。运行时在关闭请求结算时直接记录这条诊断，宿主据此继续
+    /// 消息循环；它不经过 [`TurnReport`]。
+    CloseConfirmationNotShown {
+        /// 父窗口 activation。
+        window: ActivationId,
+        /// 父窗口目录键。
+        key: String,
+    },
     /// `text-input` 的 `value` 绑定来自 `Memo`（显式 `memo(...)` 或无参数
     /// 闭包降级的隐式 memo），同时声明了 `on:input`。
     ///
@@ -1859,9 +1876,11 @@ impl RuntimeDiagnostic {
                 "bind `value` to a Signal<String> instead: `value={draft}` with \
                  `on:input={move |value: String| draft.set(value)}`",
             ),
-            Self::NonWindowedFor { .. } | Self::StaleSource { .. } | Self::CleanupPanicked(_) => {
-                None
-            }
+            Self::NonWindowedFor { .. }
+            | Self::StaleSource { .. }
+            | Self::CleanupPanicked(_)
+            | Self::WindowRequestFailed(_)
+            | Self::CloseConfirmationNotShown { .. } => None,
         }
     }
 }
@@ -3587,6 +3606,13 @@ impl State {
     /// `NonWindowedFor` 不去重，因为每个 `For` 节点自己的
     /// `non_windowed_warned` 已经保证只上报一次；值去重会把总行数相同的
     /// 不同 `For`（可能属于不同窗口）合并成一条，让后者的归属丢失。
+    ///
+    /// 这个运行时队列**没有**条数上限，`WindowRequestFailed` 与
+    /// `CloseConfirmationNotShown` 也不在上面按值去重的范围内。反复触发
+    /// 失败却不排空的 headless 调用方会让队列持续增长；这类调用方应在
+    /// 重试之间通过 [`Runtime::take_diagnostics`]、
+    /// [`Runtime::take_diagnostics_with_windows`] 或 [`Runtime::refresh`]
+    /// 排空诊断。
     pub(crate) fn push_diagnostic(&mut self, diagnostic: RuntimeDiagnostic) {
         let dedupe = matches!(
             &diagnostic,
@@ -6179,6 +6205,39 @@ impl Drop for DiagnosticWindowGuard {
     }
 }
 
+/// 排队窗口/会话请求中可由诊断承载的应用契约失败。
+///
+/// 创建守卫、挂载/首帧刷新与关闭协议失败都只描述应用代码违反契约；失败
+/// 发生在关闭之前时窗口保持失败前状态，关闭/quit 的 cleanup 失败则在窗口
+/// 已经关闭之后报告。目标级拒绝（`Stale`、`WrongRuntime`、`State` 等）仍由
+/// 入口错误表达。宿主用同一分类决定是否继续消息循环。
+///
+/// 与宿主 `zenui-windows` 的同名分类器必须保持同步：新增或移除受
+/// containment 的变体时两边一起改。
+fn contained_request_error(error: &WindowError) -> bool {
+    matches!(
+        error,
+        WindowError::Creation(_) | WindowError::Mount(_) | WindowError::Close(_)
+    )
+}
+
+/// 一次排队窗口请求结算的结果。
+///
+/// `Close` 请求的失败由 [`Runtime::request_close_from`] 在自己的入口记录到
+/// 实际关闭失败的窗口。结算侧因此必须按动作区分：关闭动作的失败不再记录，
+/// 非关闭动作的失败才归结算调用方。只按错误变体判断会把确认窗口的挂载
+/// 失败（`Mount`）记两遍，也会让父窗口把嵌套关闭的失败认成自己的。
+struct SettledWindowRequests {
+    applied: usize,
+    /// 队列中的第一个失败；调用方用它返回 typed 错误。
+    first_error: Option<WindowError>,
+    /// 第一个非 `Close` 动作的失败。
+    ///
+    /// `Pending` 关闭分支用它区分父窗口自己的结算失败与已由嵌套关闭入口
+    /// 记录的失败；后者不能解释父窗口失败关闭。
+    first_non_close_error: Option<WindowError>,
+}
+
 impl Drop for StructureStagingGuard {
     fn drop(&mut self) {
         with_state(|state| {
@@ -7306,6 +7365,37 @@ impl Runtime {
         action(self)
     }
 
+    /// 把一条已结算的请求失败记录为诊断，而不是留给宿主级错误通道。
+    ///
+    /// `window` 是请求的目标（`Show`）或来源（`Hide`/`Close`）；应用级
+    /// `Quit` 失败没有单一窗口。`Pending` 关闭没有显示确认窗口时使用专用
+    /// 变体，保留父窗口 activation 与目录键。
+    ///
+    /// 记录的变体不去重，运行时队列也没有条数上限（见
+    /// [`State::push_diagnostic`]）；headless 调用方在重试之间应排空诊断，
+    /// 否则每条失败都会留在队列里。
+    fn record_request_failure(&mut self, window: Option<&'static str>, error: &WindowError) {
+        if !contained_request_error(error) {
+            return;
+        }
+        let state = self.state.clone();
+        let diagnostic = match (error, window) {
+            (WindowError::Close(CloseError::ConfirmationNotShown), Some(key)) => {
+                let activation = state.borrow().window_ctx(key).map(WindowCtx::activation_id);
+                match activation {
+                    Some(window) => RuntimeDiagnostic::CloseConfirmationNotShown {
+                        window,
+                        key: key.to_owned(),
+                    },
+                    None => RuntimeDiagnostic::WindowRequestFailed(error.clone()),
+                }
+            }
+            _ => RuntimeDiagnostic::WindowRequestFailed(error.clone()),
+        };
+        let _guard = window.map(|key| DiagnosticWindowGuard::enter(&state, key));
+        state.borrow_mut().push_diagnostic(diagnostic);
+    }
+
     /// 显示目录中的窗口：未打开时运行 factory 产生新 activation；已打开时只聚焦，
     /// 隐藏的窗口恢复可见且不重跑 factory。
     ///
@@ -7652,14 +7742,23 @@ impl Runtime {
     /// 留给之后无关的刷新。处理器自身的创建拒绝走顶层
     /// [`WindowError::Creation`]；[`WindowError::Mount`] 仍可能因确认窗口
     /// 的 show/首帧刷新失败而携带内层 `MountError::Creation`（Pending 分支）。
+    ///
+    /// 可由诊断承载的失败（`Creation`、`Mount`、`Close`）同时记录为
+    /// [`RuntimeDiagnostic::WindowRequestFailed`]；`Pending` 关闭没有显示
+    /// 确认窗口时改用 [`RuntimeDiagnostic::CloseConfirmationNotShown`]。
+    /// 原生宿主据此继续消息循环，headless 调用方仍从返回值读取 typed 错误。
     pub fn request_close_from(
         &mut self,
         window: WindowCtx,
         source: CloseSource,
     ) -> Result<(), WindowError> {
-        self.with_diagnostic_window(window.key(), |runtime| {
+        let result = self.with_diagnostic_window(window.key(), |runtime| {
             runtime.request_close_from_inner(window, source)
-        })
+        });
+        if let Err(error) = &result {
+            self.record_request_failure(Some(window.key()), error);
+        }
+        result
     }
 
     fn request_close_from_inner(
@@ -7989,26 +8088,30 @@ impl Runtime {
     ///
     /// 原生宿主在每条输入消息与每次任务交付后自动调用；headless 驱动在
     /// 派发事件后调用。来源窗口在结算前关闭时请求被静默丢弃；其余错误
-    /// 继续应用后续动作，再返回第一个错误。关闭处理器可能在结算中要求
-    /// 显示确认窗口，因此 Confirm 的 request_close 内部也会结算这些 show 请求。
+    /// 继续应用后续动作，再返回第一个错误。可由诊断承载的契约失败同时写入
+    /// [`RuntimeDiagnostic::WindowRequestFailed`]（确认窗口缺失时为
+    /// [`RuntimeDiagnostic::CloseConfirmationNotShown`]），宿主据此继续
+    /// 消息循环而不是结束会话。关闭处理器可能在结算中要求显示确认窗口，
+    /// 因此 Confirm 的 request_close 内部也会结算这些 show 请求。
     pub fn apply_window_requests(&mut self) -> Result<usize, WindowError> {
         let replies = std::mem::take(&mut self.state.borrow_mut().close_replies);
         let mut applied = 0;
         let mut first_error = None;
         for reply in replies {
+            let parent = reply.request.parent.key();
             match self.apply_close_reply(reply) {
                 Ok(()) => applied += 1,
                 Err(WindowError::Stale) => {}
                 Err(error) => {
+                    self.record_request_failure(Some(parent), &error);
                     first_error.get_or_insert(error);
                 }
             }
         }
-        match self.settle_show_requests() {
-            Ok(requests) => applied += requests,
-            Err(error) => {
-                first_error.get_or_insert(error);
-            }
+        let settled = self.settle_show_requests(true);
+        applied += settled.applied;
+        if let Some(error) = settled.first_error {
+            first_error.get_or_insert(error);
         }
         match first_error {
             Some(error) => Err(error),
@@ -8024,7 +8127,8 @@ impl Runtime {
     /// 一批次 `Quit` 之后的动作随之丢弃。显式退出不运行逐窗口的关闭确认。
     ///
     /// `Quit` 之前的动作按排队顺序应用；单个动作失败时继续应用后续动作，
-    /// 再返回第一个错误。
+    /// 再返回第一个错误。窗口契约失败同时记录为诊断，宿主继续消息循环；
+    /// `Quit` 仍按其显式语义结束会话。
     pub fn apply_session_requests(&mut self) -> Result<usize, SessionError> {
         let requests = std::mem::take(&mut self.state.borrow_mut().session.requests);
         let mut applied = 0;
@@ -8037,6 +8141,7 @@ impl Runtime {
             match action {
                 SessionAction::Show(key) => {
                     if let Err(error) = self.show(key) {
+                        self.record_request_failure(Some(key), &error);
                         first_error.get_or_insert(SessionError::Window(error));
                     } else {
                         applied += 1;
@@ -8046,6 +8151,9 @@ impl Runtime {
                     match self.quit() {
                         Ok(()) => applied += 1,
                         Err(error) => {
+                            if let SessionError::Window(error) = &error {
+                                self.record_request_failure(None, error);
+                            }
                             first_error.get_or_insert(error);
                         }
                     }
@@ -8155,22 +8263,44 @@ impl Runtime {
         }
     }
 
-    fn settle_show_requests(&mut self) -> Result<usize, WindowError> {
+    /// 结算排队窗口请求；`record_failures` 为假时，非 `Close` 失败由调用方的
+    /// 关闭入口统一记录。
+    ///
+    /// `Close` 动作的失败一律不在这里记录：`request_close_from` 已经把它记到
+    /// 实际关闭失败的窗口（可能是关闭处理器里嵌套的另一扇窗口）。判断依据
+    /// 是动作而不是错误变体——确认窗口的挂载失败是 `Mount`，但仍是那次关闭
+    /// 请求的失败。
+    fn settle_show_requests(&mut self, record_failures: bool) -> SettledWindowRequests {
         let requests = std::mem::take(&mut self.state.borrow_mut().window_requests);
         let mut applied = 0;
         let mut first_error = None;
+        let mut first_non_close_error = None;
         for request in requests {
+            let action = request.action;
+            let window = match action {
+                WindowAction::Show(key) => key,
+                WindowAction::Hide | WindowAction::Close => request.from.key(),
+            };
             match self.apply_window_request(request) {
                 Ok(()) => applied += 1,
                 Err(WindowError::Stale) => {}
                 Err(error) => {
+                    // 关闭协议的失败由 `request_close_from` 的入口统一记录；
+                    // 在这里再记一次会让同一次失败出现两条诊断。
+                    if !matches!(action, WindowAction::Close) {
+                        first_non_close_error.get_or_insert_with(|| error.clone());
+                        if record_failures {
+                            self.record_request_failure(Some(window), &error);
+                        }
+                    }
                     first_error.get_or_insert(error);
                 }
             }
         }
-        match first_error {
-            Some(error) => Err(error),
-            None => Ok(applied),
+        SettledWindowRequests {
+            applied,
+            first_error,
+            first_non_close_error,
         }
     }
 
@@ -8316,15 +8446,20 @@ impl Runtime {
                     self.deny_close(window)
                 }
                 CloseOutcome::Pending => {
-                    let settled = self.settle_show_requests();
+                    // 结算关闭 turn 内排队的请求。`Close` 动作的失败已经由
+                    // 自己的 `request_close_from` 入口记录；只有非关闭动作的
+                    // 失败还需要父窗口承担，并由外层入口再记录一次。
+                    let settled = self.settle_show_requests(false);
                     let shown = with_state(|state| state.window_is_visible(confirmation));
-                    if let Err(error) = settled {
+                    if let Some(error) = settled.first_non_close_error {
                         self.abort_close_epoch(window.key, queued_before);
                         self.close_visible_confirmation(confirmation);
                         return Err(error);
                     }
                     if !shown {
                         // Pending 但没有可见确认窗口：fail closed，按 Deny 结算。
+                        // 嵌套关闭的失败不能解释父窗口为什么失败关闭；父窗口
+                        // 自己的失败是声明的确认窗口没有出现。
                         self.deny_close(window)?;
                         return Err(WindowError::Close(CloseError::ConfirmationNotShown));
                     }

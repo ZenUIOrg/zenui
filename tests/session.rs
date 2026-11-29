@@ -5,6 +5,7 @@
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
+use zenui::RuntimeDiagnostic;
 use zenui::prelude::*;
 
 #[test]
@@ -140,6 +141,101 @@ fn a_session_show_rejects_an_unknown_key_at_queue_time() {
         Some(SessionError::UnknownWindow("missing"))
     );
     assert_eq!(app.apply_session_requests().expect("nothing to settle"), 0);
+}
+
+#[test]
+fn a_session_show_factory_failure_is_a_typed_diagnostic_and_keeps_the_session_alive() {
+    let mut app = Runtime::new();
+    let session = app.session();
+    app.on_app_command("app.show_bad", move |_| {
+        session.request_show("bad").expect("queue the session show");
+    })
+    .expect("register the show command");
+    app.declare_windows(|catalog| {
+        catalog.window(WindowSpec::new("main").primary(), |_| view! { <view /> })?;
+        catalog.window(WindowSpec::new("bad"), |_| {
+            Err(MountError::Component("bad factory"))
+        })?;
+        Ok(())
+    })
+    .expect("declare the windows");
+    app.show("main").expect("open main");
+    assert!(app.take_diagnostics().is_empty(), "mounting is clean");
+
+    app.dispatch_app_command("app.show_bad", CommandSource::Tray, None)
+        .expect("run the failing show");
+    let error = app
+        .apply_session_requests()
+        .expect_err("the failed factory is surfaced to the settlement caller");
+    assert_eq!(
+        error,
+        SessionError::Window(WindowError::Mount(MountError::Component("bad factory")))
+    );
+    assert!(app.session_alive(), "the session continues");
+    assert_eq!(app.windows().len(), 1, "the failing window stays closed");
+
+    let diagnostics = app.take_diagnostics_with_windows();
+    assert!(
+        matches!(
+            diagnostics.as_slice(),
+            [(
+                Some("bad"),
+                RuntimeDiagnostic::WindowRequestFailed(WindowError::Mount(
+                    MountError::Component(message)
+                ))
+            )] if *message == "bad factory"
+        ),
+        "the session show failure is a typed, window-attributed diagnostic: {diagnostics:?}"
+    );
+}
+
+#[test]
+fn a_quit_cleanup_failure_is_a_typed_diagnostic() {
+    let mut app = Runtime::new();
+    let session = app.session();
+    app.on_app_command("app.quit", move |_| {
+        session.request_quit().expect("queue the quit");
+    })
+    .expect("register the quit command");
+    app.declare_windows(|catalog| {
+        catalog.window(WindowSpec::new("main").primary(), |_| {
+            on_cleanup(|| {
+                let _rejected = signal(1_u32);
+            });
+            view! { <view /> }
+        })?;
+        Ok(())
+    })
+    .expect("declare the window");
+    app.show("main").expect("open main");
+    assert!(app.take_diagnostics().is_empty(), "mounting is clean");
+
+    app.dispatch_app_command("app.quit", CommandSource::Tray, None)
+        .expect("run the quit");
+    let error = app
+        .apply_session_requests()
+        .expect_err("the cleanup rejection is surfaced to the settlement caller");
+    assert!(matches!(
+        error,
+        SessionError::Window(WindowError::Creation(_))
+    ));
+    assert!(
+        !app.session_alive(),
+        "an explicit quit still ends the session"
+    );
+    assert!(app.windows().is_empty(), "quit closes every activation");
+
+    let diagnostics = app.take_diagnostics_with_windows();
+    assert!(
+        matches!(
+            diagnostics.as_slice(),
+            [(
+                None,
+                RuntimeDiagnostic::WindowRequestFailed(WindowError::Creation(_))
+            )]
+        ),
+        "the quit cleanup rejection is a typed diagnostic: {diagnostics:?}"
+    );
 }
 
 #[test]
