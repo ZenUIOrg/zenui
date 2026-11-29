@@ -1719,7 +1719,7 @@ impl Host {
             Err(SessionError::Window(WindowError::Mount(error)))
                 if cleanup_channel_error(&error) =>
             {
-                self.note_diagnostic(format!("session window request cleanup failed: {error}"));
+                self.note_diagnostic(format!("session window request failed: {error}"));
                 check_ready = true;
             }
             Err(error) => {
@@ -17096,9 +17096,10 @@ mod tests {
         );
         let diagnostics = host.take_diagnostics();
         assert!(
-            diagnostics
-                .iter()
-                .any(|message| message.contains("reactive creation rejected")),
+            diagnostics.iter().any(|message| {
+                message.contains("session window request failed")
+                    && message.contains("owner cleanup")
+            }),
             "the quit cleanup rejection is surfaced: {diagnostics:?}"
         );
     }
@@ -17180,7 +17181,7 @@ mod tests {
         assert!(
             diagnostics
                 .iter()
-                .any(|message| message.contains("session window request cleanup failed")),
+                .any(|message| message.contains("session window request failed")),
             "the quit cleanup write fault is surfaced: {diagnostics:?}"
         );
     }
