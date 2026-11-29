@@ -17505,7 +17505,10 @@ mod tests {
                     && matches!(
                         diagnostic.runtime(),
                         Some(RuntimeDiagnostic::WindowRequestFailed(WindowError::Mount(
-                            MountError::Write(_)
+                            MountError::Context {
+                                operation: "Signal::set",
+                                ..
+                            }
                         )))
                     )
             }),
@@ -17644,7 +17647,10 @@ mod tests {
                     && matches!(
                         diagnostic.runtime(),
                         Some(RuntimeDiagnostic::WindowRequestFailed(WindowError::Mount(
-                            MountError::Write(_)
+                            MountError::Context {
+                                operation: "Signal::set",
+                                ..
+                            }
                         )))
                     )
             }),
