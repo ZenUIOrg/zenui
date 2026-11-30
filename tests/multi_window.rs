@@ -1579,3 +1579,70 @@ fn a_single_control_focus_previous_in_reports_the_kept_frame_its_finalize_publis
         "the committed frame carries the kept caret"
     );
 }
+
+/// 处理器排队的窗口请求是公开的“turn 后按 FIFO 结算”通道：请求在 turn
+/// 内不运行 factory，`apply_window_requests` 按入队顺序依次显示。#408 用
+/// 它替代直接设置 `state.phase` 的 fake-FIFO 用例。
+#[component]
+fn WindowQueueHost(window: WindowCtx) -> MountResult<MountPlan> {
+    view! {
+        <view>
+            <button
+                aria:label="queue windows"
+                on:click={move || {
+                    window
+                        .request_show("first")
+                        .expect("queue the first show");
+                    window
+                        .request_show("second")
+                        .expect("queue the second show");
+                }}
+            >"Queue"</button>
+        </view>
+    }
+}
+
+#[test]
+fn handler_queued_window_requests_apply_in_fifo_order_after_the_turn() {
+    let created = Rc::new(RefCell::new(Vec::new()));
+    let mut app = Runtime::new();
+    app.declare_windows({
+        let created = created.clone();
+        move |catalog| {
+            catalog.window(WindowSpec::new("main").primary(), move |window| {
+                view! { <WindowQueueHost window={window} /> }
+            })?;
+            for key in ["first", "second"] {
+                let created = created.clone();
+                catalog.window(WindowSpec::new(key), move |_| {
+                    created.borrow_mut().push(key);
+                    view! { <view><text>{once(key)}</text></view> }
+                })?;
+            }
+            Ok(())
+        }
+    })
+    .expect("declare the queued windows");
+    let _main = app.show("main").expect("show main");
+
+    let report = app.click_label("queue windows").expect("the queueing turn");
+    assert!(
+        report.is_ok(),
+        "queueing window requests reports no turn failure: {:?}",
+        report.errors()
+    );
+    assert!(
+        created.borrow().is_empty(),
+        "a queued show does not run its factory inside the turn"
+    );
+
+    let applied = app.apply_window_requests().expect("settle the queue");
+    assert_eq!(applied, 2, "both queued requests are applied");
+    assert_eq!(
+        *created.borrow(),
+        ["first", "second"],
+        "the public window-request queue applies in FIFO order"
+    );
+    let windows: Vec<&'static str> = app.windows().iter().map(|info| info.spec.key()).collect();
+    assert_eq!(windows, ["first", "main", "second"]);
+}

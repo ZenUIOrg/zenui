@@ -673,3 +673,91 @@ fn equal_or_unrendered_deferred_writes_report_no_change() {
         );
     }
 }
+
+// ---- handler panic vs factory panic 的分类（#408）----
+
+#[component]
+fn PanicFactory() -> MountResult<MountPlan> {
+    panic!("factory boom")
+}
+
+#[component]
+fn PanicClassificationHost() -> MountResult<MountPlan> {
+    let broken = signal(false);
+    let when = memo(move || broken.get());
+    view! {
+        <view>
+            <button
+                aria:label="handler panic"
+                on:click={|| -> () { panic!("handler boom") }}
+            >"Handler"</button>
+            <button
+                aria:label="both panic"
+                on:click={move || -> () {
+                    broken.set(true);
+                    panic!("handler boom");
+                }}
+            >"Both"</button>
+            <button aria:label="arm factory" on:click={move || broken.set(true)}>"Arm"</button>
+            <button aria:label="disarm factory" on:click={move || broken.set(false)}>"Disarm"</button>
+            <button aria:label="clean" on:click={|| {}}>"Clean"</button>
+            <Show when={when}>
+                <PanicFactory />
+            </Show>
+        </view>
+    }
+}
+
+#[test]
+fn factory_and_handler_panics_keep_distinct_exact_turn_error_vectors() {
+    let mut app = Runtime::new();
+    app.mount(|| view! { <PanicClassificationHost /> })
+        .expect("mount the panic classification host");
+
+    // 事件处理器 panic：HandlerPanicked，且不伪装成 factory 失败。
+    let report = app
+        .click_label("handler panic")
+        .expect("the handler panic is contained");
+    assert_eq!(
+        report.errors(),
+        [TurnError::HandlerPanicked(PanicInfo::new("handler boom"))],
+        "a handler panic is classified as HandlerPanicked"
+    );
+
+    // 结构 factory panic：arm turn 的 flush 挂载 Show 分支，分类为
+    // FactoryPanicked。
+    let report = app
+        .click_label("arm factory")
+        .expect("the factory panic is contained");
+    assert_eq!(
+        report.errors(),
+        [TurnError::FactoryPanicked(PanicInfo::new("factory boom"))],
+        "a factory panic is classified as FactoryPanicked"
+    );
+    app.click_label("disarm factory")
+        .expect("disarm the failing factory");
+
+    // 同一 turn 里处理器先 panic、随后 flush 挂载失败：两条都按各自类别
+    // 进入报告，处理器错误在前。
+    let report = app
+        .click_label("both panic")
+        .expect("both panics are contained");
+    assert_eq!(
+        report.errors(),
+        [
+            TurnError::HandlerPanicked(PanicInfo::new("handler boom")),
+            TurnError::FactoryPanicked(PanicInfo::new("factory boom")),
+        ],
+        "each panic keeps its own classification in one report"
+    );
+
+    // 退出故障后运行时仍然可用。
+    app.click_label("disarm factory")
+        .expect("disarm after the combined turn");
+    let report = app.click_label("clean").expect("the recovered turn");
+    assert!(
+        report.is_ok(),
+        "the recovered turn reports no failure: {:?}",
+        report.errors()
+    );
+}

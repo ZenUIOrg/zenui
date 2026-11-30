@@ -6,6 +6,7 @@
 
 #![allow(unused_braces)]
 
+use zenui::model::{FieldDef, FieldId, FilterId, FilterSpec, SchemaBuilder};
 use zenui::prelude::*;
 
 #[component]
@@ -13,9 +14,73 @@ fn Broken() -> MountResult<MountPlan> {
     Err(MountError::Component("broken sibling"))
 }
 
+#[derive(Clone, Debug, PartialEq)]
+struct PanicNote {
+    key: u32,
+    text: String,
+}
+
+impl Row for PanicNote {
+    type Key = u32;
+
+    fn key(&self) -> u32 {
+        self.key
+    }
+}
+
+const PANIC_TEXT: FieldId = FieldId::new(0);
+const PANIC_ALL: FilterId = FilterId::new(0);
+
+struct AllPanicNotes;
+
+impl FilterSpec<PanicNote> for AllPanicNotes {
+    fn id(&self) -> FilterId {
+        PANIC_ALL
+    }
+
+    fn watched_fields(&self) -> &'static [FieldId] {
+        &[]
+    }
+
+    fn matches(&self, _row: &PanicNote) -> bool {
+        true
+    }
+}
+
+fn panic_store() -> RowStore<PanicNote> {
+    let schema = SchemaBuilder::new()
+        .field(FieldDef::comparing(PANIC_TEXT, |row: &PanicNote| &row.text))
+        .filter(AllPanicNotes)
+        .build()
+        .expect("panic note schema");
+    RowStore::new(schema)
+}
+
+/// 首帧 panic 前先创建真实资源：依赖 Store 的 `For` 读取器、两个 Signal、
+/// 一个绑定到文本的 Memo 和一棵 `Show` 分支；panic 来自行 factory。
 #[component]
-fn PanicText() -> MountResult<MountPlan> {
-    panic!("window setup boom")
+fn PanickingRows(store: RowStore<PanicNote>) -> MountResult<MountPlan> {
+    let rows = store.rows(AllPanicNotes)?;
+    let visible = signal(true);
+    let draft = signal(String::from("draft"));
+    let derived = memo(move || format!("draft={}", draft.get()));
+    view! {
+        <view role="main">
+            <text aria:label="stable">{once("stable")}</text>
+            <text aria:label="draft">{draft}</text>
+            <Show when={visible}>
+                <view aria:label="branch">
+                    <text>{once("branch")}</text>
+                </view>
+            </Show>
+            <text aria:label="derived">{derived}</text>
+            <For each={rows} key={|note: &PanicNote| note.key}>
+                {move |_row: RowView<PanicNote>| -> MountResult<MountPlan> {
+                    panic!("first refresh boom")
+                }}
+            </For>
+        </view>
+    }
 }
 
 #[component]
@@ -144,6 +209,10 @@ fn quitting_after_row_windows_and_removals_releases_every_slot() {
 
 #[test]
 fn a_window_whose_first_refresh_panics_releases_its_bindings() {
+    let fresh = Runtime::new();
+    let fresh_memory = fresh.memory_report();
+    let fresh_storage = fresh.storage_report();
+
     let mut app = Runtime::new();
     let armed = std::rc::Rc::new(std::cell::Cell::new(true));
     {
@@ -151,7 +220,14 @@ fn a_window_whose_first_refresh_panics_releases_its_bindings() {
         app.declare_windows(move |catalog| {
             catalog.window(WindowSpec::new("main").primary(), move |_| {
                 if armed.replace(false) {
-                    view! { <PanicText /> }
+                    let store = panic_store();
+                    store
+                        .insert(PanicNote {
+                            key: 1,
+                            text: String::from("one"),
+                        })
+                        .expect("seed the panicking row");
+                    view! { <PanickingRows store={store} /> }
                 } else {
                     view! { <text>"calm"</text> }
                 }
@@ -163,16 +239,113 @@ fn a_window_whose_first_refresh_panics_releases_its_bindings() {
         .show("main")
         .expect_err("the refresh panic fails the open");
     match error {
-        WindowError::Mount(MountError::Panic(panic)) => {
-            assert!(panic.message().contains("window setup boom"));
+        WindowError::Mount(MountError::FactoryPanicked(panic)) => {
+            assert_eq!(
+                panic.message(),
+                "first refresh boom",
+                "the panic comes from the first refresh's structure pass"
+            );
         }
-        other => panic!("expected a contained panic, got {other:?}"),
+        other => panic!("expected a contained factory panic, got {other:?}"),
     }
+
+    // 挂载确实分配了资源（否则下面的回收断言没有意义）：两个 Signal 与
+    // 一个 Memo 的槽数组已经存在，且都被放回 free list。
+    let storage = app.storage_report();
+    assert_eq!(
+        storage.signal_slots, 2,
+        "the failed mount created its two signals first: {storage:?}"
+    );
+    assert_eq!(
+        storage.memo_slots, 1,
+        "the failed mount created its bound memo first: {storage:?}"
+    );
+    assert_eq!(
+        storage.free_signal_slots, storage.signal_slots,
+        "every Signal slot is released: {storage:?}"
+    );
+    assert_eq!(
+        storage.free_memo_slots, storage.memo_slots,
+        "every Memo slot is released: {storage:?}"
+    );
+    assert_eq!(
+        storage.owner_records, 1,
+        "only the application owner remains"
+    );
+    assert_eq!(
+        storage.binding_slots, 0,
+        "the window binding table is dropped: {storage:?}"
+    );
+    assert_eq!(storage.memo_deps_live, 0, "no memo dependency survives");
+    assert_eq!(storage.dep_entries, 0, "the reverse graph is empty");
+    assert_eq!(storage.consumer_edges, 0, "no consumer edge survives");
+    assert_eq!(storage.binding_consumer_edges, 0);
+    assert_eq!(storage.binding_consumer_nodes, 0);
+    assert_eq!(storage.field_write_entries, 0);
+    assert_eq!(storage.write_epoch_entries, 0);
+    assert_eq!(storage.pending_row_purges, 0);
+    assert_eq!(
+        storage.store_readers, fresh_storage.store_readers,
+        "the failed mount's generic Store reader is gone: {storage:?}"
+    );
+    assert_eq!(
+        storage.store_reader_entries, fresh_storage.store_reader_entries,
+        "the raw reader map holds no entry for the released Store: {storage:?}"
+    );
+
+    let memory = app.memory_report();
+    assert_eq!(memory.live_signals, 0, "no Signal stays live: {memory:?}");
+    assert_eq!(memory.live_memos, 0, "no Memo stays live: {memory:?}");
+    assert_eq!(
+        memory.live_nodes, 0,
+        "no mounted node stays live: {memory:?}"
+    );
+    assert_eq!(
+        memory.signal_memo_bytes, 0,
+        "released Signal/Memo values leave no bytes: {memory:?}"
+    );
+    assert_eq!(
+        memory.mounted_node_bytes, 0,
+        "the failed tree leaves no mounted bytes: {memory:?}"
+    );
+    assert_eq!(
+        memory.for_bookkeeping_bytes, 0,
+        "the failed For leaves no bookkeeping bytes: {memory:?}"
+    );
+    assert_eq!(
+        memory.rowset_count, 0,
+        "the released Store's projection is not cached: {memory:?}"
+    );
+    assert_eq!(
+        memory.live_store_readers, fresh_memory.live_store_readers,
+        "only the runtime's own reader is live: {memory:?}"
+    );
+    assert_eq!(
+        memory.store_reader_bytes, fresh_memory.store_reader_bytes,
+        "the released reader contributes no bytes: {memory:?}"
+    );
+    let released_memory = memory;
+
     let window = app
         .show("main")
         .expect("the aborted activation can be retried");
     assert!(app.texts().iter().any(|text| text == "calm"));
     app.close_window(window).expect("close the calm window");
+    // 失败的打开只在应用 owner 上留下可复用的 Vec 容量，不留下任何 live
+    // 记录；重开/关闭后整份报告逐字段回到同一形状，不随打开历史增长。
+    assert_eq!(
+        app.memory_report(),
+        released_memory,
+        "the retried open/close returns to the post-failure report exactly"
+    );
+    let storage = app.storage_report();
+    assert_eq!(storage.free_signal_slots, storage.signal_slots);
+    assert_eq!(storage.free_memo_slots, storage.memo_slots);
+    assert_eq!(storage.owner_records, 1);
+    assert_eq!(
+        storage.store_reader_entries,
+        fresh_storage.store_reader_entries
+    );
 }
 
 #[component]
