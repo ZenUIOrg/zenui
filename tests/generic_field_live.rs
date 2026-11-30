@@ -1080,6 +1080,245 @@ fn a_panicking_composition_input_abandons_the_dispatch() {
     );
 }
 
+/// `on:compositionend` panic 与 `on:input` panic 一样放弃组合提交：收尾
+/// 刷新把编辑器带回最后已提交值，之后的删除只报告 `MissingRow`/
+/// `FieldMissing` 并保留该值，不会把组合残留留到卸载。
+#[component]
+fn CompositionEndPanicEditor(store: RowStore<Note>, row: RowId) -> MountResult<MountPlan> {
+    let text = store.field::<String>(row, TEXT);
+    let shown = text;
+    let write = store.clone();
+    view! {
+        <view>
+            <button aria:label="delete composition end row" on:click={move || {
+                write.remove(row).expect("delete the composition end row");
+            }}>"Delete"</button>
+            <text aria:label="composition end text">{shown}</text>
+            <text-input
+                aria:label="composition end editor"
+                value={text}
+                on:compositionend={move |_event: CompositionEvent| -> () {
+                    panic!("composition end boom");
+                }}
+            />
+        </view>
+    }
+}
+
+#[test]
+fn a_panicking_composition_end_abandons_the_dispatch() {
+    let store = note_store();
+    let row = insert(&store, note(1, "alpha"));
+    let mut app = Runtime::new();
+    app.mount({
+        let store = store.clone();
+        move || view! { <CompositionEndPanicEditor store={store} row={row} /> }
+    })
+    .expect("mount the composition end panic editor");
+    assert_eq!(
+        editor_text(&app, "composition end editor").as_deref(),
+        Some("alpha")
+    );
+    assert_eq!(text_of(&app, "composition end text"), "alpha");
+
+    app.focus("composition end editor")
+        .expect("focus the editor");
+    assert!(
+        app.set_caret("composition end editor", 5),
+        "caret at the end"
+    );
+    app.compose_start("composition end editor")
+        .expect("start the composition");
+    app.compose_update("composition end editor", "ni")
+        .expect("update the preedit");
+
+    let report = app
+        .compose_commit("composition end editor", "你")
+        .expect("the panic stays in the turn report");
+    assert!(
+        matches!(
+            report.errors(),
+            [TurnError::HandlerPanicked(panic)] if panic.message() == "composition end boom"
+        ),
+        "the panicking composition-end handler is reported: {:?}",
+        report.errors()
+    );
+    assert_eq!(
+        editor_text(&app, "composition end editor").as_deref(),
+        Some("alpha"),
+        "the panicking composition-end dispatch is abandoned and the editor returns to the last committed value"
+    );
+    assert_eq!(text_of(&app, "composition end text"), "alpha");
+
+    app.refresh().expect("a later refresh keeps the settlement");
+    assert_eq!(
+        editor_text(&app, "composition end editor").as_deref(),
+        Some("alpha"),
+        "the abandoned dispatch does not come back as delivery lag on a later refresh"
+    );
+
+    let report = app
+        .click_label("delete composition end row")
+        .expect("the deletion turn completes");
+    assert!(
+        report.errors().iter().any(|error| matches!(
+            error,
+            TurnError::FieldFault(ReadFault::FieldMissing(FieldError::MissingRow(missing)))
+                if *missing == row
+        )),
+        "the deleted row is reported as MissingRow: {:?}",
+        report.errors()
+    );
+    assert_eq!(
+        editor_text(&app, "composition end editor").as_deref(),
+        Some("alpha"),
+        "the later deletion applies the last committed value instead of keeping the abandoned composition text"
+    );
+    assert_eq!(text_of(&app, "composition end text"), "alpha");
+
+    let report = app.refresh().expect("the faulting binding retries");
+    assert!(
+        field_faults(&report).contains(&FieldError::MissingRow(row)),
+        "the binding keeps retrying the deleted row"
+    );
+    assert_eq!(
+        editor_text(&app, "composition end editor").as_deref(),
+        Some("alpha")
+    );
+}
+
+/// 更早的待结算编辑（`on:input` 不写模型）+ 组合结束 panic + 收尾 flush
+/// 在值阶段之前失败：放弃只作用于这次组合派发，不能弹掉更早的在途记录。
+/// 之后的删除仍是更早编辑的投递滞后，编辑器保留它的本地文本。
+#[component]
+fn OlderPendingEditThenCompositionPanic(
+    store: RowStore<Note>,
+    row: RowId,
+) -> MountResult<MountPlan> {
+    let text = store.field::<String>(row, TEXT);
+    let shown = text;
+    let trip = signal(false);
+    let sink = signal(0u32);
+    let probe = memo(move || {
+        if trip.get() {
+            // Memo 阶段写 Signal 非法：本轮 flush 在值阶段之前失败。
+            sink.set(0);
+        }
+        String::from("probe")
+    });
+    let write = store.clone();
+    view! {
+        <view>
+            <button aria:label="delete pending edit row" on:click={move || {
+                // 先停止故障，让删除 turn 的 flush 完成值阶段。
+                trip.set(false);
+                write.remove(row).expect("delete the edited row");
+            }}>"Delete"</button>
+            <text aria:label="pending edit probe">{probe}</text>
+            <text aria:label="pending edit text">{shown}</text>
+            <text-input
+                aria:label="pending edit editor"
+                value={text}
+                on:input={move |_value: String| -> () {}}
+                on:compositionend={move |_event: CompositionEvent| -> () {
+                    trip.set(true);
+                    panic!("composition end boom");
+                }}
+            />
+        </view>
+    }
+}
+
+#[test]
+fn a_panicking_composition_end_keeps_an_older_pending_edit() {
+    let store = note_store();
+    let row = insert(&store, note(1, "alpha"));
+    let mut app = Runtime::new();
+    app.mount({
+        let store = store.clone();
+        move || view! { <OlderPendingEditThenCompositionPanic store={store} row={row} /> }
+    })
+    .expect("mount the older pending edit host");
+    let node = editor_node(&app, "pending edit editor");
+    app.focus_node(node).expect("focus the editor");
+    app.set_caret_node(node, 5).expect("caret at the end");
+
+    let report = app
+        .type_text_node(node, "X")
+        .expect("the silent handler keeps the edit pending");
+    assert!(
+        report.errors().is_empty(),
+        "the silent handler reports nothing: {:?}",
+        report.errors()
+    );
+    assert_eq!(
+        editor_text(&app, "pending edit editor").as_deref(),
+        Some("alphaX"),
+        "the uncommitted edit is pending delivery lag"
+    );
+    assert_eq!(
+        store.get(row).expect("the row").text,
+        "alpha",
+        "the older edit never wrote the model"
+    );
+
+    app.compose_start("pending edit editor")
+        .expect("start the composition");
+    app.compose_update("pending edit editor", "ni")
+        .expect("update the preedit");
+
+    let report = app
+        .compose_commit("pending edit editor", "你")
+        .expect("the panic and the failed flush stay in the turn report");
+    assert!(
+        report.errors().iter().any(|error| matches!(
+            error,
+            TurnError::HandlerPanicked(panic) if panic.message() == "composition end boom"
+        )),
+        "the composition-end panic is reported: {:?}",
+        report.errors()
+    );
+    assert!(
+        report.errors().iter().any(|error| matches!(
+            error,
+            TurnError::Reactive(ReactiveError::Context {
+                operation: "Signal::set",
+                ..
+            })
+        )),
+        "the flush fails before the value stage: {:?}",
+        report.errors()
+    );
+    assert_eq!(
+        editor_text(&app, "pending edit editor").as_deref(),
+        Some("alphaX"),
+        "the unpublished composition commit restores the frame before the attempted commit"
+    );
+
+    let report = app
+        .click_label("delete pending edit row")
+        .expect("the deletion turn completes");
+    assert!(
+        report.errors().iter().any(|error| matches!(
+            error,
+            TurnError::FieldFault(ReadFault::FieldMissing(FieldError::MissingRow(missing)))
+                if *missing == row
+        )),
+        "the deleted row is reported as MissingRow: {:?}",
+        report.errors()
+    );
+    assert_eq!(
+        text_of(&app, "pending edit text"),
+        "alpha",
+        "the model keeps the last committed value"
+    );
+    assert_eq!(
+        editor_text(&app, "pending edit editor").as_deref(),
+        Some("alphaX"),
+        "the abandoned composition dispatch does not pop the older pending edit; it keeps its own delivery lag"
+    );
+}
+
 /// `on:input` 在同一 turn 里删除被编辑的行：写入发生在派发之后，仍结算编辑。
 #[component]
 fn SameTurnDeleteEditor(store: RowStore<Note>, row: RowId) -> MountResult<MountPlan> {
