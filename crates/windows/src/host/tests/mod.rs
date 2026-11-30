@@ -1,7 +1,12 @@
 //! 宿主的单元与行为测试；生产实现位于父模块 `host`。
 //!
 //! 测试仍是 `host` 的后代模块，因此可以访问宿主的私有项；共享 helper 在
-//! `support`，其余用例按 lifecycle/window、input、IME 与待拆分集合组织。
+//! `support`，用例按 lifecycle/window、input、IME、GPU、菜单/托盘/对话框、
+//! accessibility、preferences 与 soak 组织。
+//!
+//! GPU 与 UIA 用例共享显示和合成资源：用 `--test-threads=1` 串行运行；先清理
+//! 残留的 `zenui-windows` 测试进程；每个 worktree 使用独立的 `CARGO_TARGET_DIR`，
+//! 避免跨 ref 复用陈旧二进制。
 
 #![allow(unused_braces)]
 
@@ -44,8 +49,12 @@ use windows::Win32::UI::WindowsAndMessaging::{
 use windows::core::{BSTR, HRESULT, Interface, w};
 use zenui_render::{DecorationKind, FontAsset};
 
+mod accessibility;
+mod gpu;
 mod ime;
 mod input;
 mod lifecycle_window;
-mod rest;
+mod menu_tray_dialog;
+mod preferences;
+mod soak;
 mod support;

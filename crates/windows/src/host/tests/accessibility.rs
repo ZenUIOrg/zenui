@@ -1,0 +1,2223 @@
+//! UIA 派生树、provider 身份、模式动作与滚动；写动作经窗口唯一的队列结算（ADR-0012）。
+
+use super::support::*;
+use super::*;
+
+#[test]
+fn uia_scroll_percent_rounds_to_the_nearest_pixel_and_clamps() {
+    assert_eq!(percent_offset(0.0, 101), 0);
+    assert_eq!(percent_offset(50.0, 101), 51);
+    assert_eq!(percent_offset(100.0, 101), 101);
+    assert_eq!(
+        scroll_target(0, 100, ScrollCommand::Percent(50.0), 40, 72),
+        Some(50)
+    );
+    assert_eq!(
+        scroll_target(100, 100, ScrollCommand::Percent(100.0), 40, 72),
+        None,
+        "the maximum is a no-op"
+    );
+    assert_eq!(
+        scroll_target(0, 100, ScrollCommand::Percent(-1.0), 40, 72),
+        None,
+        "NoScroll is not a domain percent"
+    );
+    assert_eq!(
+        scroll_target(0, 100, ScrollCommand::Percent(f64::NAN), 40, 72),
+        None
+    );
+}
+
+#[test]
+fn uia_scroll_amounts_use_page_and_line_steps_and_clamp() {
+    assert_eq!(
+        scroll_target(0, 100, ScrollCommand::PageDown, 40, 72),
+        Some(40)
+    );
+    assert_eq!(
+        scroll_target(80, 100, ScrollCommand::PageDown, 40, 72),
+        Some(100),
+        "large increments clamp at the bottom"
+    );
+    assert_eq!(
+        scroll_target(0, 100, ScrollCommand::PageUp, 40, 72),
+        None,
+        "page up at the top is a no-op"
+    );
+    assert_eq!(
+        scroll_target(0, 100, ScrollCommand::LineDown, 40, 72),
+        Some(72)
+    );
+    assert_eq!(
+        scroll_target(72, 100, ScrollCommand::LineDown, 40, 72),
+        Some(100)
+    );
+    assert_eq!(
+        scroll_target(100, 100, ScrollCommand::LineDown, 40, 72),
+        None
+    );
+    assert_eq!(
+        scroll_target(0, 100, ScrollCommand::LineDown, 40, 0),
+        None,
+        "a disabled wheel line setting maps to no line movement"
+    );
+}
+
+#[test]
+fn every_scene_commit_replaces_the_publication_atomically() {
+    let mut host = open_host();
+    host.resize(MAIN, 320, 100).expect("shrink the window");
+    host.render().expect("render the small window");
+    let first = host.accessibility_tree(MAIN).expect("tree");
+    with_main(&mut host, |host, window| {
+        host.explicit_scroll(window, 40);
+        Ok(())
+    });
+    host.render().expect("scroll frame");
+    let second = host.accessibility_tree(MAIN).expect("tree");
+    assert!(
+        !Arc::ptr_eq(&first, &second),
+        "a scroll commit publishes a new immutable tree instead of mutating the old one"
+    );
+    let old_draft = first
+        .find_name("What needs to be done?")
+        .expect("the draft in the old tree");
+    let new_draft = second
+        .find_name("What needs to be done?")
+        .expect("the draft in the new tree");
+    assert_ne!(
+        first.logical_rect(old_draft).y,
+        second.logical_rect(new_draft).y,
+        "the old publication keeps its pre-scroll geometry"
+    );
+}
+
+#[test]
+fn a_close_pending_window_never_publishes_or_keeps_actions() {
+    let mut host = open_host();
+    host.render().expect("render the window");
+    let (snapshot, scene) = {
+        let window = host.windows.get_mut(MAIN).expect("window");
+        (
+            window.last_snapshot.take().expect("the cached snapshot"),
+            window.scene.take().expect("the committed scene"),
+        )
+    };
+    let node = snapshot
+        .find_label("What needs to be done?")
+        .expect("the draft")
+        .id();
+    assert!(
+        host.windows[MAIN]
+            .accessibility
+            .enqueue_node(UiAction::Invoke { node })
+    );
+    host.windows.get_mut(MAIN).expect("window").close_requested = true;
+    host.sync_accessibility();
+    assert!(
+        host.accessibility_tree(MAIN).is_none(),
+        "a closing window clears its publication"
+    );
+    with_main(&mut host, |host, window| {
+        commit_scene(host, window, &snapshot, scene);
+        Ok(())
+    });
+    assert!(
+        host.accessibility_tree(MAIN).is_none(),
+        "a closing window never republishes a tree"
+    );
+    assert!(
+        host.windows[MAIN].accessibility.take_actions().is_empty(),
+        "closing clears pending provider actions"
+    );
+}
+
+#[test]
+fn a_zero_client_area_clears_the_publication() {
+    let mut host = open_host();
+    host.render().expect("render the window");
+    assert!(host.accessibility_tree(MAIN).is_some());
+    host.resize(MAIN, 0, 0).expect("zero resize");
+    host.render().expect("zero frame");
+    assert!(
+        host.accessibility_tree(MAIN).is_none(),
+        "a zero client area publishes no tree"
+    );
+}
+
+#[test]
+fn a_hidden_window_never_republishes_a_tree() {
+    let mut host = open_host();
+    host.render().expect("render the window");
+    assert!(
+        host.accessibility_tree(MAIN).is_some(),
+        "a visible window publishes"
+    );
+    let snapshot = host
+        .windows
+        .get_mut(MAIN)
+        .expect("window")
+        .last_snapshot
+        .take()
+        .expect("the cached snapshot");
+    let scene = host
+        .windows
+        .get_mut(MAIN)
+        .expect("window")
+        .scene
+        .take()
+        .expect("the committed scene");
+    host.hide(MAIN).expect("hide the window");
+    assert!(
+        host.accessibility_tree(MAIN).is_none(),
+        "hiding clears the publication"
+    );
+    // 任何提交路径（包括缓存重绘）都不能把隐藏窗口的树重新发布。
+    with_main(&mut host, |host, window| {
+        commit_scene(host, window, &snapshot, scene);
+        Ok(())
+    });
+    assert!(
+        host.accessibility_tree(MAIN).is_none(),
+        "a hidden window never republishes a tree"
+    );
+}
+
+#[test]
+fn accessibility_records_the_published_snapshot_revision() {
+    let mut host = open_host();
+    host.render().expect("render");
+    let window = host.windows.get(MAIN).expect("window");
+    let published = window
+        .accessibility
+        .last_published_revision()
+        .expect("a published revision");
+    assert_eq!(
+        published,
+        host.runtime
+            .presentation_revision_of(window.ctx)
+            .expect("revision"),
+        "UIA records the revision of the snapshot it published"
+    );
+    assert!(
+        window.accessibility.tree().is_some(),
+        "the published tree and its revision travel together"
+    );
+
+    host.runtime
+        .input("What needs to be done?", "revision row")
+        .expect("input");
+    host.runtime.submit("Add task").expect("add a row");
+    host.render().expect("republish");
+    let window = host.windows.get(MAIN).expect("window");
+    let next = window
+        .accessibility
+        .last_published_revision()
+        .expect("the republished revision");
+    assert!(next > published, "a scene commit advances the publication");
+    assert_eq!(
+        next,
+        host.runtime
+            .presentation_revision_of(window.ctx)
+            .expect("revision")
+    );
+}
+
+#[test]
+fn accessibility_tree_maps_roles_names_and_states() {
+    let mut host = open_host();
+    host.render().expect("render");
+
+    let tree = host.accessibility_tree(MAIN).expect("published tree");
+    assert_eq!(tree.root().control_type(), ControlType::Window);
+    assert_eq!(tree.root().name(), "ZenUI Todo");
+    assert!(tree.root().node_id().is_none());
+
+    let form = tree.find_name("Add task").expect("the add form");
+    assert_eq!(form.control_type(), ControlType::Group);
+    let input = tree
+        .find_name("What needs to be done?")
+        .expect("the draft input");
+    assert_eq!(input.control_type(), ControlType::Edit);
+    assert!(input.focusable(), "a mounted text input is focusable");
+
+    let toolbar = tree
+        .iter()
+        .find(|node| node.control_type() == ControlType::ToolBar)
+        .expect("a toolbar");
+    assert!(
+        tree.children(toolbar)
+            .any(|node| node.name() == "Reverse" && node.control_type() == ControlType::Button),
+        "toolbar children expose their text as names"
+    );
+
+    assert_eq!(
+        tree.find_name("All").and_then(|node| node.toggle_state()),
+        Some(true),
+        "aria:pressed maps to the toggle state"
+    );
+    assert_eq!(
+        tree.find_name("Active")
+            .and_then(|node| node.toggle_state()),
+        Some(false)
+    );
+    let checkbox = tree
+        .find_name("Complete Write tests")
+        .expect("the completed task checkbox");
+    assert_eq!(checkbox.control_type(), ControlType::CheckBox);
+    assert_eq!(checkbox.toggle_state(), Some(true));
+    assert!(tree.find_name("Delete Write tests").is_some());
+    assert_eq!(
+        tree.find_name("Write tests")
+            .map(|node| node.control_type()),
+        Some(ControlType::Text),
+        "text elements keep their own accessible node"
+    );
+    assert!(tree.find_name("Nothing here yet").is_none());
+
+    let bounds = tree.bounds(form, (0, 0));
+    let logical = tree.logical_rect(form);
+    assert!((bounds.width - f64::from(logical.width) * f64::from(tree.scale())).abs() < 0.01);
+}
+
+#[test]
+fn scrolling_updates_accessibility_bounds_and_keeps_runtime_ids() {
+    let mut host = open_host();
+    host.resize(MAIN, 320, 100).expect("shrink the window");
+    host.render().expect("render");
+    let max = host.scene(MAIN).expect("scene").max_scroll_offset();
+    assert!(
+        max >= 100,
+        "the demo content is taller than the small viewport: {max}"
+    );
+
+    let before = host.accessibility_tree(MAIN).expect("published tree");
+    let form = before.find_name("Add task").expect("the add form");
+    let node = form.node_id().expect("a node id");
+    let runtime_id = form.runtime_id().expect("a runtime id");
+    let top = before.logical_rect(form).y;
+
+    host.windows
+        .get_mut(MAIN)
+        .expect("a live window")
+        .scroll_offset = 100;
+    host.render().expect("render after scrolling");
+
+    let after = host.accessibility_tree(MAIN).expect("republished tree");
+    let moved = after.node(node).expect("the form stays mounted");
+    assert_eq!(
+        moved.runtime_id(),
+        Some(runtime_id),
+        "runtime ids are stable"
+    );
+    assert!(
+        (after.logical_rect(moved).y - (top - 100.0)).abs() < 0.5,
+        "bounds follow the applied scroll offset"
+    );
+    assert!(moved.offscreen(), "the scrolled form leaves the viewport");
+}
+
+#[test]
+fn scroll_pattern_reports_vertical_geometry_and_horizontal_no_scroll() {
+    let mut host = open_host();
+    host.resize(MAIN, 320, 100).expect("shrink the window");
+    host.render().expect("render the small window");
+    let scene = host.scene(MAIN).expect("scene");
+    let max = scene.max_scroll_offset();
+    let viewport = scene.viewport().height();
+    let content = scene.content_extent().height;
+    assert!(max >= 100, "the demo content is taller than the viewport");
+
+    let tree = host.accessibility_tree(MAIN).expect("published tree");
+    let geometry = tree.scroll_geometry();
+    assert_eq!(geometry.max_offset(), max);
+    assert!(geometry.vertically_scrollable());
+    assert_close(
+        geometry.vertical_view_size(),
+        f64::from(viewport) / f64::from(content) * 100.0,
+    );
+    assert_eq!(geometry.vertical_scroll_percent(), Some(0.0));
+
+    let scroll = scroll_pattern(&mut host);
+    assert!(
+        unsafe { scroll.VerticallyScrollable() }
+            .expect("vertical")
+            .as_bool()
+    );
+    assert!(
+        !unsafe { scroll.HorizontallyScrollable() }
+            .expect("horizontal")
+            .as_bool()
+    );
+    assert_eq!(
+        unsafe { scroll.HorizontalScrollPercent() }.expect("horizontal percent"),
+        UIA_ScrollPatternNoScroll
+    );
+    assert_eq!(
+        unsafe { scroll.HorizontalViewSize() }.expect("horizontal view size"),
+        UIA_ScrollPatternNoScroll
+    );
+    assert_close(
+        unsafe { scroll.VerticalViewSize() }.expect("vertical view size"),
+        f64::from(viewport) / f64::from(content) * 100.0,
+    );
+    assert_eq!(
+        unsafe { scroll.VerticalScrollPercent() }.expect("vertical percent"),
+        0.0
+    );
+}
+
+#[test]
+fn scroll_pattern_set_percent_rounds_and_clamps() {
+    let mut host = open_host();
+    host.resize(MAIN, 320, 100).expect("shrink the window");
+    host.render().expect("render the small window");
+    let max = host.scene(MAIN).expect("scene").max_scroll_offset();
+    assert!(max >= 2, "the percent mapping needs a real range");
+    let scroll = scroll_pattern(&mut host);
+
+    unsafe { scroll.SetScrollPercent(UIA_ScrollPatternNoScroll, 50.0) }.expect("queue half");
+    host.pump().expect("drain the half scroll");
+    assert_eq!(
+        host.scene(MAIN).expect("scene").scroll_offset(),
+        percent_offset(50.0, max)
+    );
+    let percent = unsafe { scroll.VerticalScrollPercent() }.expect("vertical percent");
+    assert_close(
+        percent,
+        f64::from(percent_offset(50.0, max)) / f64::from(max) * 100.0,
+    );
+
+    unsafe { scroll.SetScrollPercent(UIA_ScrollPatternNoScroll, 100.0) }.expect("queue end");
+    host.pump().expect("drain the end scroll");
+    assert_eq!(host.scene(MAIN).expect("scene").scroll_offset(), max);
+    let end = unsafe { scroll.VerticalScrollPercent() }.expect("vertical percent");
+    assert_close(end, 100.0);
+    assert!(
+        host.accessibility_tree(MAIN)
+            .expect("tree")
+            .find_name("Add task")
+            .expect("the add form")
+            .offscreen(),
+        "UIA bounds/IsOffscreen follow the translated scene at the end offset"
+    );
+
+    let before = host.scene(MAIN).expect("scene").scroll_offset();
+    let error = unsafe { scroll.SetScrollPercent(UIA_ScrollPatternNoScroll, 100.1) }
+        .expect_err("out-of-range percent");
+    assert_invalid_operation(error);
+    let error = unsafe { scroll.SetScrollPercent(0.0, 50.0) }.expect_err("horizontal percent");
+    assert_invalid_operation(error);
+    let error = unsafe { scroll.SetScrollPercent(UIA_ScrollPatternNoScroll, f64::NAN) }
+        .expect_err("NaN percent");
+    assert_invalid_operation(error);
+    assert_eq!(
+        host.scene(MAIN).expect("scene").scroll_offset(),
+        before,
+        "rejected percents leave the offset untouched"
+    );
+
+    unsafe { scroll.SetScrollPercent(UIA_ScrollPatternNoScroll, UIA_ScrollPatternNoScroll) }
+        .expect("NoScroll is a no-op");
+    host.pump().expect("drain the no-op");
+    assert_eq!(host.scene(MAIN).expect("scene").scroll_offset(), max);
+}
+
+#[test]
+fn scroll_pattern_revalidates_a_queued_percent_against_the_current_scene() {
+    let mut host = open_host();
+    host.resize(MAIN, 320, 100).expect("shrink the window");
+    let first_max = host.scene(MAIN).expect("scene").max_scroll_offset();
+    assert!(first_max > 0);
+    let scroll = scroll_pattern(&mut host);
+    unsafe { scroll.SetScrollPercent(UIA_ScrollPatternNoScroll, 100.0) }
+        .expect("queue the end scroll");
+
+    host.resize(MAIN, 320, 160).expect("grow the window");
+    let second_max = host.scene(MAIN).expect("scene").max_scroll_offset();
+    assert!(
+        second_max > 0 && second_max < first_max,
+        "the scene changed before the queued action drained"
+    );
+    host.pump().expect("drain the queued scroll");
+    assert_eq!(
+        host.scene(MAIN).expect("scene").scroll_offset(),
+        second_max,
+        "the UI thread remaps the percent against the current scene"
+    );
+}
+
+#[test]
+fn scroll_pattern_amounts_match_page_and_line_steps_and_clamp() {
+    let mut host = open_host();
+    host.resize(MAIN, 320, 100).expect("shrink the window");
+    host.render().expect("render the small window");
+    host.windows.get_mut(MAIN).expect("the window").wheel = wheel(WheelLines::Lines(3));
+    let scene = host.scene(MAIN).expect("scene");
+    let max = scene.max_scroll_offset();
+    let page = page_step(Some(scene));
+    assert!(max >= page + 72, "the test needs room for both steps");
+    let scroll = scroll_pattern(&mut host);
+
+    unsafe { scroll.Scroll(ScrollAmount_NoAmount, ScrollAmount_LargeIncrement) }
+        .expect("page down");
+    host.pump().expect("drain page down");
+    assert_eq!(host.scene(MAIN).expect("scene").scroll_offset(), page);
+
+    unsafe { scroll.Scroll(ScrollAmount_NoAmount, ScrollAmount_SmallIncrement) }
+        .expect("line down");
+    host.pump().expect("drain line down");
+    assert_eq!(
+        host.scene(MAIN).expect("scene").scroll_offset(),
+        page + 72,
+        "the small increment uses the wheel line step"
+    );
+
+    unsafe { scroll.Scroll(ScrollAmount_NoAmount, ScrollAmount_SmallDecrement) }.expect("line up");
+    host.pump().expect("drain line up");
+    assert_eq!(
+        host.scene(MAIN).expect("scene").scroll_offset(),
+        page,
+        "the small decrement uses the wheel line step"
+    );
+
+    unsafe { scroll.Scroll(ScrollAmount_NoAmount, ScrollAmount_LargeDecrement) }.expect("page up");
+    host.pump().expect("drain page up");
+    assert_eq!(host.scene(MAIN).expect("scene").scroll_offset(), 0);
+
+    let before = host.scene(MAIN).expect("scene").scroll_offset();
+    unsafe { scroll.Scroll(ScrollAmount_NoAmount, ScrollAmount_NoAmount) }.expect("no amount");
+    host.pump().expect("drain no amount");
+    assert_eq!(host.scene(MAIN).expect("scene").scroll_offset(), before);
+
+    let error = unsafe { scroll.Scroll(ScrollAmount_LargeIncrement, ScrollAmount_NoAmount) }
+        .expect_err("horizontal scrolling is not exposed");
+    assert_invalid_operation(error);
+    let error = unsafe { scroll.Scroll(ScrollAmount_NoAmount, ScrollAmount(99)) }
+        .expect_err("unknown vertical amount");
+    assert_invalid_operation(error);
+
+    unsafe { scroll.SetScrollPercent(UIA_ScrollPatternNoScroll, 100.0) }.expect("go to end");
+    host.pump().expect("drain end scroll");
+    unsafe { scroll.Scroll(ScrollAmount_NoAmount, ScrollAmount_LargeIncrement) }
+        .expect("page down at the end");
+    host.pump().expect("drain clamped page down");
+    assert_eq!(
+        host.scene(MAIN).expect("scene").scroll_offset(),
+        max,
+        "large increments never overscroll"
+    );
+}
+
+#[test]
+fn scroll_pattern_changes_only_the_presentation_offset() {
+    let (mut host, _probe) = open_uia_probe();
+    host.resize(MAIN, 320, 100).expect("shrink the probe");
+    host.render().expect("render the probe");
+    assert!(
+        host.scene(MAIN).expect("scene").max_scroll_offset() > 0,
+        "the probe has scrollable content"
+    );
+    let node = host
+        .runtime
+        .presentation()
+        .expect("snapshot")
+        .find_label("Field")
+        .expect("the field")
+        .id();
+    host.runtime.focus_node(node).expect("focus the field");
+    host.runtime
+        .set_selection_node(node, 1, 2)
+        .expect("place the selection");
+    host.render().expect("render the focused field");
+    with_main(&mut host, |host, window| {
+        host.ime_start(window).expect("start the composition");
+        host.apply_ime_composition(window, node, request(false, true), None, Some("ni".into()))
+            .expect("preedit");
+        window.reveal_requested = false;
+        Ok(())
+    });
+    host.render().expect("render the composition");
+    host.pump().expect("settle the composition");
+    host.render().expect("render the settled composition");
+
+    let before_snapshot = host.presentation(MAIN).expect("snapshot").clone();
+    let builds = host.runtime.presentation_builds();
+    let counters = host.runtime.counters();
+    let revision = host.runtime.presentation_revision();
+    let before_tree = host.accessibility_tree(MAIN).expect("tree");
+    let before_node = before_tree.node(node).expect("field node");
+    let runtime_id = before_node.runtime_id().expect("runtime id");
+    let top = before_tree.logical_rect(before_node).y;
+    let scroll = scroll_pattern(&mut host);
+
+    unsafe { scroll.SetScrollPercent(UIA_ScrollPatternNoScroll, 25.0) }
+        .expect("queue a small scroll");
+    host.pump().expect("drain the scroll");
+
+    assert_eq!(
+        host.runtime.presentation_builds(),
+        builds,
+        "UIA scrolling reuses the committed snapshot"
+    );
+    assert_eq!(
+        host.runtime.counters(),
+        counters,
+        "UIA scrolling leaves runtime counters flat"
+    );
+    assert_eq!(
+        host.runtime.presentation_revision(),
+        revision,
+        "UIA scrolling does not advance the presentation revision"
+    );
+    assert_eq!(
+        host.presentation(MAIN).expect("snapshot"),
+        before_snapshot,
+        "focus, selection, draft and composition are unchanged"
+    );
+    assert!(
+        !host.windows[MAIN].reveal_requested,
+        "UIA scrolling does not request reveal"
+    );
+    let offset = host.scene(MAIN).expect("scene").scroll_offset();
+    assert!(offset > 0, "the scroll was applied");
+    let after_tree = host.accessibility_tree(MAIN).expect("tree");
+    let after_node = after_tree.node(node).expect("field node stays mounted");
+    assert_eq!(after_node.runtime_id(), Some(runtime_id));
+    assert!(
+        (after_tree.logical_rect(after_node).y - (top - offset as f32)).abs() < 0.5,
+        "UIA bounds follow the applied offset"
+    );
+}
+
+#[test]
+fn scroll_pattern_rejects_zero_maximum_hidden_and_disabled_targets() {
+    let mut zero = open_two_input_host();
+    zero.render().expect("render the short window");
+    assert_eq!(zero.scene(MAIN).expect("scene").max_scroll_offset(), 0);
+    let scroll = scroll_pattern(&mut zero);
+    let error = unsafe { scroll.SetScrollPercent(UIA_ScrollPatternNoScroll, 50.0) }
+        .expect_err("zero maximum");
+    assert_invalid_operation(error);
+    let error = unsafe { scroll.Scroll(ScrollAmount_NoAmount, ScrollAmount_LargeIncrement) }
+        .expect_err("zero maximum");
+    assert_invalid_operation(error);
+
+    let mut hidden = open_host();
+    hidden.resize(MAIN, 320, 100).expect("shrink the window");
+    hidden.render().expect("render the small window");
+    let scroll = scroll_pattern(&mut hidden);
+    hidden.hide(MAIN).expect("hide the window");
+    let error = unsafe { scroll.VerticallyScrollable() }.expect_err("hidden tree");
+    assert_eq!(error.code(), HRESULT(UIA_E_ELEMENTNOTAVAILABLE as i32));
+    let error = unsafe { scroll.SetScrollPercent(UIA_ScrollPatternNoScroll, 50.0) }
+        .expect_err("hidden window");
+    assert_eq!(error.code(), HRESULT(UIA_E_ELEMENTNOTAVAILABLE as i32));
+
+    let mut disabled = open_host();
+    disabled.resize(MAIN, 320, 100).expect("shrink the window");
+    disabled.render().expect("render the small window");
+    let scroll = scroll_pattern(&mut disabled);
+    disabled
+        .set_native_enabled(MAIN, false)
+        .expect("disable the window");
+    disabled.render().expect("render the disabled window");
+    let error = unsafe { scroll.SetScrollPercent(UIA_ScrollPatternNoScroll, 50.0) }
+        .expect_err("disabled window");
+    assert_eq!(error.code(), HRESULT(UIA_E_ELEMENTNOTAVAILABLE as i32));
+
+    let mut closing = open_host();
+    closing.resize(MAIN, 320, 100).expect("shrink the window");
+    closing.render().expect("render the small window");
+    let builds = closing.runtime.presentation_builds();
+    let counters = closing.runtime.counters();
+    let revision = closing.runtime.presentation_revision();
+    with_main(&mut closing, |host, window| {
+        window.close_requested = true;
+        host.apply_accessibility_scroll(window, ScrollCommand::Percent(50.0));
+        Ok(())
+    });
+    assert_eq!(closing.scene(MAIN).expect("scene").scroll_offset(), 0);
+    assert_eq!(closing.runtime.presentation_builds(), builds);
+    assert_eq!(closing.runtime.counters(), counters);
+    assert_eq!(closing.runtime.presentation_revision(), revision);
+}
+
+#[test]
+fn scroll_pattern_is_only_exposed_on_the_window_root() {
+    let mut host = open_host();
+    host.render().expect("render");
+    let root = root_fragment(&mut host);
+    let simple: IRawElementProviderSimple = root.cast().expect("simple root");
+    let _: IScrollProvider = pattern(&simple, UIA_ScrollPatternId);
+    let node = provider_named(&root, "What needs to be done?");
+    assert!(
+        unsafe { node.GetPatternProvider(UIA_ScrollPatternId) }.is_err(),
+        "nodes do not expose ScrollPattern"
+    );
+    assert!(
+        unsafe { simple.GetPatternProvider(UIA_ScrollItemPatternId) }.is_err(),
+        "ScrollItemPattern is deferred"
+    );
+    assert!(
+        unsafe { node.GetPatternProvider(UIA_ScrollItemPatternId) }.is_err(),
+        "ScrollItemPattern is deferred for nodes too"
+    );
+}
+
+#[test]
+fn spacer_views_are_transparent_for_accessibility() {
+    let mut runtime = Runtime::new();
+    runtime
+        .declare_windows(|catalog| {
+            catalog.window(WindowSpec::new(MAIN).primary(), |_| {
+                view! {
+                    <view role="spacer">
+                        <button id="inner-button" aria:label="Inner">"Go"</button>
+                    </view>
+                }
+            })?;
+            Ok(())
+        })
+        .expect("declare the window");
+    let mut host = Host::open(runtime, HostConfig::hidden()).expect("open the host");
+    host.render().expect("render");
+
+    let tree = host.accessibility_tree(MAIN).expect("published tree");
+    assert!(
+        tree.iter().all(|node| node.tag() != "view"),
+        "spacer layout views do not become accessibility nodes"
+    );
+    let inner = tree.find_name("Inner").expect("the inner button");
+    assert_eq!(inner.control_type(), ControlType::Button);
+    assert_eq!(inner.automation_id(), "inner-button");
+    assert!(
+        tree.children(tree.root())
+            .any(|node| node.node_id() == inner.node_id()),
+        "the inner button is re-parented to the root"
+    );
+}
+
+#[test]
+fn details_is_an_independent_accessibility_root() {
+    let mut host = open_host();
+    host.render().expect("render");
+    host.show(zenui_demo::DETAILS_WINDOW)
+        .expect("show the details window");
+    host.render().expect("render details");
+
+    let details = host
+        .accessibility_tree(zenui_demo::DETAILS_WINDOW)
+        .expect("a details tree");
+    assert_eq!(details.root().name(), "ZenUI Details");
+    assert!(details.find_name("Details rows").is_some());
+    assert_eq!(
+        host.accessibility_tree(MAIN)
+            .expect("a main tree")
+            .root()
+            .name(),
+        "ZenUI Todo",
+        "each window publishes its own root"
+    );
+}
+
+#[test]
+fn the_root_provider_reports_identity_and_rejects_stale_publications() {
+    let mut host = open_host();
+    host.render().expect("render");
+    let hwnd = host.hwnd(MAIN).expect("a live window");
+    let provider = host.accessibility_provider(hwnd).expect("a root provider");
+
+    let options = unsafe { provider.ProviderOptions() }.expect("provider options");
+    assert_eq!(options, ProviderOptions_ServerSideProvider);
+    let name = unsafe { provider.GetPropertyValue(UIA_NamePropertyId) }.expect("name");
+    // 安全：provider 返回的 VT_BSTR 由这个 VARIANT 持有。
+    let name = unsafe { &name.Anonymous.Anonymous.Anonymous.bstrVal }.to_string();
+    assert_eq!(name, "ZenUI Todo");
+
+    let fragment: IRawElementProviderFragment = provider.cast().expect("fragment");
+    let child =
+        unsafe { fragment.Navigate(NavigateDirection_FirstChild) }.expect("the root has children");
+    let runtime = unsafe { child.GetRuntimeId() }.expect("a runtime id");
+    let mut first = 0i32;
+    // 安全：runtime 是 UIA 返回的两元素 SAFEARRAY。
+    unsafe {
+        SafeArrayGetElement(runtime, &0, (&mut first as *mut i32).cast()).expect("element");
+        let _ = SafeArrayDestroy(runtime);
+    }
+    assert_eq!(first, UiaAppendRuntimeId as i32);
+
+    host.hide(MAIN).expect("hide");
+    let error = unsafe { provider.GetPropertyValue(UIA_NamePropertyId) }
+        .expect_err("a hidden window has no published tree");
+    assert_eq!(error.code(), HRESULT(UIA_E_ELEMENTNOTAVAILABLE as i32));
+}
+
+#[test]
+fn invoke_and_toggle_patterns_enqueue_one_command_each_in_order() {
+    let (mut host, probe) = open_uia_probe();
+    let root = root_fragment(&mut host);
+    let act = provider_named(&root, "Act");
+    let flag = provider_named(&root, "Flag");
+    let caption = provider_named(&root, "Caption");
+    let invoke: IInvokeProvider = pattern(&act, UIA_InvokePatternId);
+    let toggle: IToggleProvider = pattern(&flag, UIA_TogglePatternId);
+    assert!(
+        unsafe { caption.GetPatternProvider(UIA_InvokePatternId) }.is_err(),
+        "pattern presence comes from mounted actions, not the tag"
+    );
+    assert!(
+        unsafe { act.GetPatternProvider(UIA_TogglePatternId) }.is_err(),
+        "a button without a change handler has no toggle pattern"
+    );
+    assert_eq!(
+        unsafe { toggle.ToggleState() }.expect("initial state"),
+        ToggleState_Off
+    );
+
+    unsafe { invoke.Invoke() }.expect("queue invoke");
+    unsafe { toggle.Toggle() }.expect("queue toggle");
+    assert_eq!(
+        probe.clicks.load(Ordering::SeqCst),
+        0,
+        "provider calls only enqueue"
+    );
+    assert!(probe.changes.lock().expect("changes").is_empty());
+
+    host.pump().expect("drain the queued actions");
+    assert_eq!(
+        probe.clicks.load(Ordering::SeqCst),
+        1,
+        "Invoke runs the click handler once"
+    );
+    assert_eq!(
+        *probe.changes.lock().expect("changes"),
+        [true],
+        "Toggle runs one change"
+    );
+    assert_eq!(
+        *probe.events.lock().expect("events"),
+        ["click", "change"],
+        "actions drain in queue order"
+    );
+    assert_eq!(
+        host.accessibility_tree(MAIN)
+            .expect("published tree")
+            .find_name("Flag")
+            .and_then(|node| node.toggle_state()),
+        Some(true)
+    );
+    assert_eq!(
+        unsafe { toggle.ToggleState() }.expect("state after toggling"),
+        ToggleState_On
+    );
+
+    unsafe { toggle.Toggle() }.expect("queue the reverse toggle");
+    host.pump().expect("drain");
+    assert_eq!(*probe.changes.lock().expect("changes"), [true, false]);
+    assert_eq!(
+        unsafe { toggle.ToggleState() }.expect("state after the reverse toggle"),
+        ToggleState_Off
+    );
+}
+
+#[test]
+fn actions_report_unavailable_for_disabled_stale_and_hidden_targets() {
+    // 静态禁用的控件：provider 在调用线程上直接报告不可用。
+    let mut disabled_host = open_disabled_probe();
+    let root = root_fragment(&mut disabled_host);
+    let dead = provider_named(&root, "Dead");
+    let invoke: IInvokeProvider = pattern(&dead, UIA_InvokePatternId);
+    let error = unsafe { invoke.Invoke() }.expect_err("disabled targets are unavailable");
+    assert_eq!(error.code(), HRESULT(UIA_E_ELEMENTNOTAVAILABLE as i32));
+    let locked = provider_named(&root, "Locked");
+    let value: IValueProvider = pattern(&locked, UIA_ValuePatternId);
+    assert_eq!(unsafe { value.IsReadOnly() }.expect("read-only").0, 1);
+    let error =
+        unsafe { value.SetValue(w!("blocked")) }.expect_err("disabled inputs are read-only");
+    assert_eq!(error.code(), HRESULT(UIA_E_ELEMENTNOTAVAILABLE as i32));
+    disabled_host.pump().expect("drain the rejected actions");
+
+    // 先取到 provider，再让目标卸载：旧 provider 必须报告不可用。
+    let (mut host, probe) = open_uia_probe();
+    let root = root_fragment(&mut host);
+    let ephemeral = provider_named(&root, "Ephemeral");
+    let ephemeral_invoke: IInvokeProvider = pattern(&ephemeral, UIA_InvokePatternId);
+    let hide = provider_named(&root, "Hide");
+    let hide_invoke: IInvokeProvider = pattern(&hide, UIA_InvokePatternId);
+    unsafe { hide_invoke.Invoke() }.expect("queue hiding the ephemeral button");
+    host.pump().expect("drain the hide");
+    assert!(
+        host.accessibility_tree(MAIN)
+            .expect("published tree")
+            .find_name("Ephemeral")
+            .is_none(),
+        "the gated button is unmounted"
+    );
+    let error = unsafe { ephemeral_invoke.Invoke() }.expect_err("stale targets are unavailable");
+    assert_eq!(error.code(), HRESULT(UIA_E_ELEMENTNOTAVAILABLE as i32));
+
+    let act = provider_named(&root, "Act");
+    let act_invoke: IInvokeProvider = pattern(&act, UIA_InvokePatternId);
+    host.pump().expect("drain the rejected actions");
+    assert_eq!(
+        probe.clicks.load(Ordering::SeqCst),
+        0,
+        "rejected actions run no handler"
+    );
+
+    host.hide(MAIN).expect("hide the window");
+    let error = unsafe { act_invoke.Invoke() }.expect_err("hidden windows have no tree");
+    assert_eq!(error.code(), HRESULT(UIA_E_ELEMENTNOTAVAILABLE as i32));
+    host.pump().expect("drain after hiding");
+    assert_eq!(probe.clicks.load(Ordering::SeqCst), 0);
+}
+
+#[test]
+fn queued_actions_are_revalidated_against_the_latest_snapshot() {
+    let (mut host, probe) = open_uia_probe();
+    let root = root_fragment(&mut host);
+    let act = provider_named(&root, "Act");
+    let disable = provider_named(&root, "Disable");
+    let act_invoke: IInvokeProvider = pattern(&act, UIA_InvokePatternId);
+    let disable_invoke: IInvokeProvider = pattern(&disable, UIA_InvokePatternId);
+
+    // provider 在入队时看到的目标仍然启用；中间的动作会禁用它。
+    unsafe { act_invoke.Invoke() }.expect("queue the first click");
+    unsafe { disable_invoke.Invoke() }.expect("queue disabling the button");
+    unsafe { act_invoke.Invoke() }.expect("queue a click that becomes invalid");
+    assert_eq!(probe.clicks.load(Ordering::SeqCst), 0);
+
+    host.pump().expect("drain in order");
+    assert_eq!(
+        probe.clicks.load(Ordering::SeqCst),
+        1,
+        "the UI thread drops the click queued before the disable"
+    );
+    assert_eq!(
+        *probe.events.lock().expect("events"),
+        ["click", "disable"],
+        "the disabled target runs no handler"
+    );
+    assert!(
+        !host
+            .accessibility_tree(MAIN)
+            .expect("published tree")
+            .find_name("Act")
+            .expect("the button")
+            .enabled(),
+        "the republished tree reports the disabled button"
+    );
+}
+
+#[test]
+fn value_pattern_replaces_the_draft_once_and_records_one_undo() {
+    let (mut host, probe) = open_uia_probe();
+    let root = root_fragment(&mut host);
+    let field = provider_named(&root, "Field");
+    let value: IValueProvider = pattern(&field, UIA_ValuePatternId);
+    assert_eq!(unsafe { value.Value() }.expect("value").to_string(), "old");
+    assert_eq!(unsafe { value.IsReadOnly() }.expect("writable").0, 0);
+
+    unsafe { value.SetValue(w!("new value")) }.expect("queue the replacement");
+    assert!(probe.inputs.lock().expect("inputs").is_empty());
+    host.pump().expect("drain the replacement");
+    assert_eq!(
+        *probe.inputs.lock().expect("inputs"),
+        [String::from("new value")],
+        "SetValue dispatches exactly one input"
+    );
+
+    let snapshot = host.presentation(MAIN).expect("snapshot");
+    let input = snapshot.find_label("Field").expect("the draft input");
+    assert_eq!(input.text_value(), Some("new value"));
+    assert_eq!(input.edit().expect("text input").caret(), 9);
+    let node = input.id();
+
+    host.runtime.undo_node(node).expect("undo the replacement");
+    assert_eq!(
+        host.presentation(MAIN)
+            .expect("snapshot")
+            .node(node)
+            .expect("input")
+            .text_value(),
+        Some("old"),
+        "one undo restores the value before the replacement"
+    );
+    host.runtime
+        .undo_node(node)
+        .expect("a second undo is a no-op");
+    assert_eq!(
+        host.presentation(MAIN)
+            .expect("snapshot")
+            .node(node)
+            .expect("input")
+            .text_value(),
+        Some("old"),
+        "the replacement recorded exactly one undo entry"
+    );
+    assert_eq!(
+        *probe.inputs.lock().expect("inputs"),
+        [String::from("new value"), String::from("old")],
+        "the replacement and the undo each dispatch one input"
+    );
+
+    // 组合期间：provider 仍按旧树入队，UI 线程按最新快照拒绝。
+    host.runtime
+        .compose_start_node(node)
+        .expect("start composition");
+    host.runtime
+        .compose_update_node(node, "ka")
+        .expect("update the preedit");
+    unsafe { value.SetValue(w!("blocked")) }.expect("the stale tree looks writable");
+    host.pump().expect("drain the composing action");
+    assert_eq!(
+        probe.inputs.lock().expect("inputs").len(),
+        2,
+        "no input is dispatched while composing"
+    );
+
+    host.render().expect("republish the composition");
+    assert_eq!(unsafe { value.IsReadOnly() }.expect("read-only").0, 1);
+    let error =
+        unsafe { value.SetValue(w!("blocked")) }.expect_err("a composing input is read-only");
+    assert_eq!(error.code(), HRESULT(UIA_E_ELEMENTNOTAVAILABLE as i32));
+}
+
+#[test]
+fn set_focus_only_queues_a_focusable_target_and_never_steals_foreground() {
+    let (mut host, _probe) = open_uia_probe();
+    let root = root_fragment(&mut host);
+    let field = provider_named(&root, "Field");
+    let fragment: IRawElementProviderFragment = field.cast().expect("fragment");
+    assert!(host.presentation(MAIN).expect("snapshot").focus().is_none());
+
+    unsafe { fragment.SetFocus() }.expect("queue focus for the focusable input");
+    host.pump().expect("drain");
+    assert!(
+        host.presentation(MAIN).expect("snapshot").focus().is_none(),
+        "a background window does not move runtime focus"
+    );
+
+    let caption = provider_named(&root, "Caption");
+    let caption: IRawElementProviderFragment = caption.cast().expect("fragment");
+    let error = unsafe { caption.SetFocus() }.expect_err("text is not focusable");
+    assert_eq!(error.code(), HRESULT(UIA_E_NOTSUPPORTED as i32));
+}
+
+#[test]
+fn text_pattern_reads_the_document_and_selection_in_utf16_offsets() {
+    let (mut host, _probe) = open_uia_probe();
+    let root = root_fragment(&mut host);
+    let field = provider_named(&root, "Field");
+    let text: ITextProvider = pattern(&field, UIA_TextPatternId);
+    assert_eq!(
+        unsafe { text.SupportedTextSelection() }.expect("supported selection"),
+        SupportedTextSelection_Single
+    );
+    let document = unsafe { text.DocumentRange() }.expect("document range");
+    assert_eq!(range_text(&document), "old");
+    let tree = host.accessibility_tree(MAIN).expect("tree");
+    let field_node = tree.find_name("Field").expect("the field");
+    assert_range_rectangles(&host, &document, &[tree.logical_rect(field_node)]);
+    assert_eq!(
+        unsafe { document.GetText(2) }.expect("prefix").to_string(),
+        "ol"
+    );
+    assert_eq!(
+        unsafe { document.GetText(0) }
+            .expect("empty prefix")
+            .to_string(),
+        ""
+    );
+    let visible = unsafe { text.GetVisibleRanges() }.expect("visible ranges");
+    assert_eq!(range_text(&text_range_at(visible, 0)), "old");
+    let ranges = unsafe { text.GetSelection() }.expect("selection");
+    let selection = text_range_at(ranges, 0);
+    assert_eq!(range_text(&selection), "");
+    assert!(
+        rect_values(&selection).is_empty(),
+        "an unfocused input has no caret geometry"
+    );
+
+    let value: IValueProvider = pattern(&field, UIA_ValuePatternId);
+    unsafe { value.SetValue(w!("a中🙂e\u{301}z")) }.expect("replace the value");
+    host.pump().expect("drain the replacement");
+    let document = unsafe { text.DocumentRange() }.expect("new document range");
+    assert_eq!(range_text(&document), "a中🙂e\u{301}z");
+    let node = host
+        .presentation(MAIN)
+        .expect("snapshot")
+        .find_label("Field")
+        .expect("the field")
+        .id();
+
+    host.runtime.focus_node(node).expect("focus the field");
+    host.render().expect("render the focus");
+    for (range, expected) in [
+        ((0usize, 1usize), "a"),
+        ((1, 2), "中"),
+        ((2, 3), "🙂"),
+        ((3, 5), "e\u{301}"),
+    ] {
+        host.runtime
+            .set_selection_node(node, range.0, range.1)
+            .expect("select a range");
+        host.render().expect("render the selection");
+        let snapshot = host.presentation(MAIN).expect("snapshot");
+        let edit = snapshot
+            .find_label("Field")
+            .expect("the field")
+            .edit()
+            .expect("edit state");
+        assert_eq!(edit.caret(), range.1);
+        assert_eq!(edit.selection(), Some(range));
+        let ranges = unsafe { text.GetSelection() }.expect("selection");
+        let selected = text_range_at(ranges, 0);
+        assert_eq!(
+            range_text(&selected),
+            expected,
+            "GetSelection matches TextEditState for {range:?}"
+        );
+        let selections: Vec<Rect> = host
+            .scene(MAIN)
+            .expect("scene")
+            .decorations()
+            .iter()
+            .filter(|decoration| {
+                decoration.node() == node && decoration.kind() == DecorationKind::Selection
+            })
+            .map(|decoration| decoration.rect())
+            .collect();
+        assert!(
+            !selections.is_empty(),
+            "the selection has visible geometry for {range:?}"
+        );
+        assert_range_rectangles(&host, &selected, &selections);
+    }
+
+    host.runtime
+        .set_caret_node(node, 4)
+        .expect("place the caret");
+    host.render().expect("render the caret");
+    let snapshot = host.presentation(MAIN).expect("snapshot");
+    let edit = snapshot
+        .find_label("Field")
+        .expect("the field")
+        .edit()
+        .expect("edit state");
+    assert_eq!(edit.caret(), 4);
+    assert_eq!(
+        edit.selection(),
+        Some((4, 4)),
+        "set_caret stores a collapsed selection"
+    );
+    let ranges = unsafe { text.GetSelection() }.expect("selection");
+    let caret = text_range_at(ranges, 0);
+    assert_eq!(range_text(&caret), "");
+    let caret_rect = host
+        .scene(MAIN)
+        .expect("scene")
+        .caret(node)
+        .expect("caret geometry");
+    assert_range_rectangles(&host, &caret, &[caret_rect]);
+}
+
+#[test]
+fn text_pattern_reports_no_visible_text_when_the_input_is_scrolled_out() {
+    let mut host = open_long_text_host();
+    let mut pages = 0;
+    while host.scene(MAIN).expect("scene").scroll_offset()
+        < host.scene(MAIN).expect("scene").max_scroll_offset()
+        && pages < 40
+    {
+        send_msg(
+            &mut host,
+            MSG {
+                message: WM_KEYDOWN,
+                wParam: WPARAM(VK_NEXT.0 as usize),
+                ..Default::default()
+            },
+        );
+        pages += 1;
+    }
+    assert!(pages > 0, "the long host scrolls");
+    let tree = host.accessibility_tree(MAIN).expect("tree");
+    assert!(
+        tree.find_name("What needs to be done?")
+            .expect("the draft input")
+            .offscreen(),
+        "the draft is scrolled out of view"
+    );
+
+    let root = root_fragment(&mut host);
+    let field = provider_named(&root, "What needs to be done?");
+    let text: ITextProvider = pattern(&field, UIA_TextPatternId);
+    let visible = unsafe { text.GetVisibleRanges() }.expect("visible ranges");
+    let visible = text_range_at(visible, 0);
+    assert_eq!(
+        range_text(&visible),
+        "",
+        "no visible text returns a degenerate range"
+    );
+    assert!(
+        rect_values(&visible).is_empty(),
+        "a fully offscreen range has no rectangles"
+    );
+    let document = unsafe { text.DocumentRange() }.expect("document range");
+    assert!(
+        rect_values(&document).is_empty(),
+        "a fully offscreen document returns an empty array, not NULL"
+    );
+}
+
+#[test]
+fn text_pattern_rejects_every_unsupported_range_operation() {
+    let (mut host, _probe) = open_uia_probe();
+    let root = root_fragment(&mut host);
+    let field = provider_named(&root, "Field");
+    let text: ITextProvider = pattern(&field, UIA_TextPatternId);
+    let document = unsafe { text.DocumentRange() }.expect("document range");
+    let other = unsafe { document.Clone() }.expect("cloned range");
+    assert_eq!(range_text(&other), "old");
+
+    let error = unsafe { text.RangeFromPoint(UiaPoint { x: 0.0, y: 0.0 }) }
+        .expect_err("RangeFromPoint is not part of this surface");
+    assert_not_supported(error);
+    let error = unsafe { text.RangeFromChild(None) }
+        .expect_err("RangeFromChild is not part of this surface");
+    assert_not_supported(error);
+    let error = unsafe { document.Move(TextUnit_Character, 1) }
+        .expect_err("Move is not part of this surface");
+    assert_not_supported(error);
+    let error = unsafe { document.ExpandToEnclosingUnit(TextUnit_Character) }
+        .expect_err("ExpandToEnclosingUnit is not part of this surface");
+    assert_not_supported(error);
+    let error =
+        unsafe { document.Compare(&other) }.expect_err("Compare is not part of this surface");
+    assert_not_supported(error);
+    let error = unsafe {
+        document.CompareEndpoints(
+            TextPatternRangeEndpoint_Start,
+            &other,
+            TextPatternRangeEndpoint_End,
+        )
+    }
+    .expect_err("CompareEndpoints is not part of this surface");
+    assert_not_supported(error);
+    let error = unsafe {
+        document.MoveEndpointByUnit(TextPatternRangeEndpoint_Start, TextUnit_Character, 1)
+    }
+    .expect_err("MoveEndpointByUnit is not part of this surface");
+    assert_not_supported(error);
+    let error = unsafe {
+        document.MoveEndpointByRange(
+            TextPatternRangeEndpoint_Start,
+            &other,
+            TextPatternRangeEndpoint_End,
+        )
+    }
+    .expect_err("MoveEndpointByRange is not part of this surface");
+    assert_not_supported(error);
+    let error =
+        unsafe { document.FindAttribute(UIA_FontNameAttributeId, &VARIANT::default(), false) }
+            .expect_err("FindAttribute is not part of this surface");
+    assert_not_supported(error);
+    let error = unsafe { document.FindText(&BSTR::from("old"), false, false) }
+        .expect_err("FindText is not part of this surface");
+    assert_not_supported(error);
+    let error = unsafe { document.GetAttributeValue(UIA_FontNameAttributeId) }
+        .expect_err("GetAttributeValue is not part of this surface");
+    assert_not_supported(error);
+    let error = unsafe { document.ScrollIntoView(false) }
+        .expect_err("ScrollIntoView is not part of this surface");
+    assert_not_supported(error);
+    let error = unsafe { document.AddToSelection() }
+        .expect_err("AddToSelection is not part of this surface");
+    assert_not_supported(error);
+    let error = unsafe { document.RemoveFromSelection() }
+        .expect_err("RemoveFromSelection is not part of this surface");
+    assert_not_supported(error);
+    let error =
+        unsafe { document.GetChildren() }.expect_err("GetChildren is not part of this surface");
+    assert_not_supported(error);
+
+    let enclosing = unsafe { document.GetEnclosingElement() }.expect("enclosing element");
+    assert_eq!(provider_name(&enclosing), "Field");
+}
+
+#[test]
+fn text_pattern_select_moves_the_selection_without_dispatching_input() {
+    let (mut host, probe) = open_uia_probe();
+    let root = root_fragment(&mut host);
+    let field = provider_named(&root, "Field");
+    let text: ITextProvider = pattern(&field, UIA_TextPatternId);
+    let node = host
+        .presentation(MAIN)
+        .expect("snapshot")
+        .find_label("Field")
+        .expect("the field")
+        .id();
+    host.runtime.focus_node(node).expect("focus the field");
+    host.runtime
+        .set_selection_node(node, 1, 3)
+        .expect("select a range");
+    host.render().expect("render the selection");
+
+    let ranges = unsafe { text.GetSelection() }.expect("selection");
+    let selected = text_range_at(ranges, 0);
+    assert_eq!(range_text(&selected), "ld");
+    host.runtime
+        .set_caret_node(node, 0)
+        .expect("move the caret");
+    host.render().expect("render the caret");
+    unsafe { selected.Select() }.expect("queue the selection");
+    assert!(
+        probe.inputs.lock().expect("inputs").is_empty(),
+        "Select only queues a selection change"
+    );
+    host.pump().expect("drain the selection");
+    assert!(
+        probe.inputs.lock().expect("inputs").is_empty(),
+        "Select dispatches no on:input"
+    );
+    let snapshot = host.presentation(MAIN).expect("snapshot");
+    let edit = snapshot
+        .find_label("Field")
+        .expect("the field")
+        .edit()
+        .expect("edit state");
+    assert_eq!(edit.caret(), 3, "the caret moves to the range focus");
+    assert_eq!(edit.anchor(), 1);
+    assert_eq!(edit.selection(), Some((1, 3)));
+
+    let document = unsafe { text.DocumentRange() }.expect("document range");
+    unsafe { document.Select() }.expect("queue selecting the document");
+    host.pump().expect("drain the selection");
+    let snapshot = host.presentation(MAIN).expect("snapshot");
+    let edit = snapshot
+        .find_label("Field")
+        .expect("the field")
+        .edit()
+        .expect("edit state");
+    assert_eq!(edit.selection(), Some((0, 3)));
+    assert_eq!(edit.caret(), 3);
+    assert!(
+        probe.inputs.lock().expect("inputs").is_empty(),
+        "selecting the document keeps on:input silent"
+    );
+}
+
+#[test]
+fn text_pattern_keeps_composing_disabled_and_static_inputs_read_only() {
+    let (mut host, probe) = open_uia_probe();
+    let node = host
+        .presentation(MAIN)
+        .expect("snapshot")
+        .find_label("Field")
+        .expect("the field")
+        .id();
+    host.runtime.focus_node(node).expect("focus the field");
+    host.runtime
+        .set_selection_node(node, 1, 3)
+        .expect("select before composing");
+    host.runtime
+        .compose_start_node(node)
+        .expect("start the composition");
+    host.runtime
+        .compose_update_node(node, "X")
+        .expect("update the preedit");
+    host.render().expect("render the composition");
+    let snapshot = host.presentation(MAIN).expect("snapshot");
+    let edit = snapshot
+        .find_label("Field")
+        .expect("the field")
+        .edit()
+        .expect("edit state");
+    assert_eq!(edit.caret(), 2, "the display caret follows the preedit");
+    assert_eq!(edit.composition(), Some((1, 3)));
+    assert_eq!(edit.selection(), None);
+    let tree = host.accessibility_tree(MAIN).expect("tree");
+    let geometry = tree
+        .find_name("Field")
+        .expect("the field")
+        .text_geometry()
+        .expect("text geometry");
+    assert_eq!(
+        geometry.caret(),
+        3,
+        "the document caret is the end of the replaced range, not the display offset"
+    );
+    assert_eq!(geometry.selection(), None);
+    let root = root_fragment(&mut host);
+    let field = provider_named(&root, "Field");
+    let text: ITextProvider = pattern(&field, UIA_TextPatternId);
+    let document = unsafe { text.DocumentRange() }.expect("document range");
+    assert_eq!(
+        range_text(&document),
+        "old",
+        "the document excludes the preedit"
+    );
+    let ranges = unsafe { text.GetSelection() }.expect("selection is readable");
+    let selection = text_range_at(ranges, 0);
+    assert_eq!(range_text(&selection), "");
+    let error = unsafe { document.Select() }.expect_err("a composing input is read-only");
+    assert_eq!(error.code(), HRESULT(UIA_E_ELEMENTNOTAVAILABLE as i32));
+    host.pump().expect("drain the rejected selection");
+    assert!(
+        probe.inputs.lock().expect("inputs").is_empty(),
+        "a rejected Select dispatches no on:input"
+    );
+
+    let mut disabled = open_disabled_probe();
+    let root = root_fragment(&mut disabled);
+    let locked = provider_named(&root, "Locked");
+    let text: ITextProvider = pattern(&locked, UIA_TextPatternId);
+    let document = unsafe { text.DocumentRange() }.expect("a disabled document is readable");
+    assert_eq!(range_text(&document), "frozen");
+    let error = unsafe { document.Select() }.expect_err("a disabled input is read-only");
+    assert_eq!(error.code(), HRESULT(UIA_E_ELEMENTNOTAVAILABLE as i32));
+    disabled.pump().expect("drain the rejected selection");
+
+    let mut read_only = open_read_only_probe();
+    let root = root_fragment(&mut read_only);
+    let field = provider_named(&root, "Static");
+    let text: ITextProvider = pattern(&field, UIA_TextPatternId);
+    let document = unsafe { text.DocumentRange() }.expect("a static document is readable");
+    assert_eq!(range_text(&document), "static text");
+    let error = unsafe { document.Select() }.expect_err("an input without on:input is read-only");
+    assert_eq!(error.code(), HRESULT(UIA_E_ELEMENTNOTAVAILABLE as i32));
+    read_only.pump().expect("drain the rejected selection");
+}
+
+#[test]
+fn suspended_parent_targets_report_unavailable_and_keep_their_value() {
+    let mut host = open_confirm_host();
+    send_msg(
+        &mut host,
+        MSG {
+            message: WM_CLOSE,
+            ..Default::default()
+        },
+    );
+    assert!(!host.windows[MAIN].enabled, "the parent is close-suspended");
+
+    let root = root_fragment(&mut host);
+    let draft = provider_named(&root, "draft");
+    let value: IValueProvider = pattern(&draft, UIA_ValuePatternId);
+    let error =
+        unsafe { value.SetValue(w!("blocked")) }.expect_err("a suspended parent rejects writes");
+    assert_eq!(error.code(), HRESULT(UIA_E_ELEMENTNOTAVAILABLE as i32));
+
+    let fragment: IRawElementProviderFragment = draft.cast().expect("fragment");
+    let error = unsafe { fragment.SetFocus() }.expect_err("a suspended parent rejects focus");
+    assert_eq!(error.code(), HRESULT(UIA_E_ELEMENTNOTAVAILABLE as i32));
+
+    host.pump().expect("drain the rejected actions");
+    assert_eq!(
+        host.presentation(MAIN)
+            .expect("snapshot")
+            .find_label("draft")
+            .expect("the draft input")
+            .text_value(),
+        Some("")
+    );
+}
+
+#[test]
+fn an_action_enqueued_from_another_thread_runs_only_after_pump() {
+    let (mut host, probe) = open_uia_probe();
+    let node = host
+        .accessibility_tree(MAIN)
+        .expect("published tree")
+        .find_name("Act")
+        .and_then(|node| node.node_id())
+        .expect("the action node");
+    let accessibility = Arc::clone(&host.windows[MAIN].accessibility);
+    std::thread::spawn(move || {
+        assert!(accessibility.enqueue_node(UiAction::Invoke { node }));
+    })
+    .join()
+    .expect("the provider thread enqueues");
+
+    assert_eq!(
+        probe.clicks.load(Ordering::SeqCst),
+        0,
+        "off-thread calls only change the queue"
+    );
+    host.pump().expect("the wake message drains the queue");
+    assert_eq!(probe.clicks.load(Ordering::SeqCst), 1);
+}
+
+#[component]
+fn UiaRequestHost(window: WindowCtx, clicks: &'static AtomicUsize) -> MountResult<MountPlan> {
+    view! {
+        <view>
+            <button aria:label="Hide" on:click={move || {
+                let _ = window.request_hide();
+            }}>"Hide"</button>
+            <button aria:label="Act" on:click={move || {
+                clicks.fetch_add(1, Ordering::SeqCst);
+            }}>"Act"</button>
+            <button aria:label="Fail" on:click={move || -> Result<(), HandlerError> {
+                Err(HandlerError::new("uia failed"))
+            }}>"Fail"</button>
+            <button aria:label="UiaPanic" on:click={move || -> () {
+                panic!("uia panic");
+            }}>"Panic"</button>
+        </view>
+    }
+}
+
+fn open_uia_request_host() -> (Host, &'static AtomicUsize) {
+    let clicks = leak(AtomicUsize::new(0));
+    let mut runtime = Runtime::new();
+    runtime
+        .declare_windows(move |catalog| {
+            catalog.window(
+                WindowSpec::new(MAIN).primary().sized(320, 200),
+                move |window| {
+                    view! { <UiaRequestHost window={window} clicks={clicks} /> }
+                },
+            )
+        })
+        .expect("declare the request window");
+    runtime.show(MAIN).expect("show the request window");
+    let mut host = Host::open(runtime, HostConfig::hidden()).expect("open the request host");
+    host.render().expect("render the request window");
+    (host, clicks)
+}
+
+fn enqueue_named_invoke(host: &mut Host, name: &str) {
+    let node = host
+        .accessibility_tree(MAIN)
+        .expect("published tree")
+        .find_name(name)
+        .and_then(|node| node.node_id())
+        .expect("the action node");
+    assert!(
+        host.windows[MAIN]
+            .accessibility
+            .enqueue_node(UiAction::Invoke { node })
+    );
+}
+
+#[test]
+fn each_accessibility_action_settles_its_window_requests_first() {
+    let (mut host, clicks) = open_uia_request_host();
+    enqueue_named_invoke(&mut host, "Hide");
+    enqueue_named_invoke(&mut host, "Act");
+    let hwnd = host.hwnd(MAIN).expect("window handle");
+    host.run_queued_accessibility_actions(hwnd);
+
+    assert!(
+        host.presentation(MAIN).is_err(),
+        "the hide request is settled before the next action"
+    );
+    assert_eq!(
+        clicks.load(Ordering::SeqCst),
+        0,
+        "the action queued after Hide runs on a hidden window"
+    );
+}
+
+#[test]
+fn accessibility_action_turn_errors_surface_as_diagnostics() {
+    let (mut host, _clicks) = open_uia_request_host();
+    enqueue_named_invoke(&mut host, "Fail");
+    enqueue_named_invoke(&mut host, "UiaPanic");
+    let hwnd = host.hwnd(MAIN).expect("window handle");
+    host.run_queued_accessibility_actions(hwnd);
+
+    let diagnostics = host.take_diagnostics();
+    assert!(
+        diagnostics
+            .iter()
+            .filter_map(HostDiagnostic::note)
+            .any(|message| message.contains("uia failed")),
+        "a handler Err is surfaced: {diagnostics:?}"
+    );
+    assert!(
+        diagnostics
+            .iter()
+            .filter_map(HostDiagnostic::note)
+            .any(|message| message.contains("uia panic")),
+        "a handler panic is surfaced: {diagnostics:?}"
+    );
+    assert!(
+        host.runtime.presentation().is_ok(),
+        "the session survives action errors"
+    );
+}
+
+#[component]
+fn UiaScrollHost() -> MountResult<MountPlan> {
+    let store = Store::new();
+    let rows = memo(move || store.rows(Filter::All));
+    view! {
+        <view role="main">
+            <button aria:label="Seed" on:click={move || {
+                let mut transaction = Transaction::new();
+                for index in 0..10 {
+                    transaction = transaction.write(store.insert(format!("seed {index}")));
+                }
+                let _ = transaction.finish();
+            }}>"Seed"</button>
+            <button aria:label="Grow" on:click={move || {
+                let mut transaction = Transaction::new();
+                for index in 0..40 {
+                    transaction = transaction.write(store.insert(format!("grown {index}")));
+                }
+                let _ = transaction.finish();
+            }}>"Grow"</button>
+            <view class="gap-0">
+                <For each={rows} store={store} key={|row: &TodoRow| row.id} row-height={px(20.0)}>
+                    {move |row: RowView<TodoRow>| view! {
+                        <view style:height={once(px(20.0))}>
+                            <text>{once(format!("row {}", row.key().raw()))}</text>
+                        </view>
+                    }}
+                </For>
+            </view>
+        </view>
+    }
+}
+
+#[test]
+fn an_accessibility_scroll_uses_the_scene_after_prior_actions() {
+    let mut runtime = Runtime::new();
+    runtime
+        .declare_windows(|catalog| {
+            catalog.window(WindowSpec::new(MAIN).primary().sized(320, 200), |_| {
+                view! { <UiaScrollHost /> }
+            })
+        })
+        .expect("declare the scroll window");
+    runtime.show(MAIN).expect("show the scroll window");
+    let mut host = Host::open(runtime, HostConfig::hidden()).expect("open the scroll host");
+    host.runtime.click_text("Seed").expect("seed rows");
+    host.render().expect("render the seeded list");
+    let old_max = host.scene(MAIN).expect("scene").max_scroll_offset();
+    assert!(old_max > 0, "the seeded list is scrollable");
+
+    enqueue_named_invoke(&mut host, "Grow");
+    let (runtime, activation) = host.windows[MAIN].accessibility.identity();
+    assert!(
+        host.windows[MAIN]
+            .accessibility
+            .enqueue(ProviderAction::Scroll(ScrollRequest {
+                runtime,
+                activation,
+                command: ScrollCommand::Percent(100.0),
+            }))
+    );
+    let hwnd = host.hwnd(MAIN).expect("window handle");
+    host.run_queued_accessibility_actions(hwnd);
+
+    let scene = host.scene(MAIN).expect("grown scene");
+    assert!(
+        scene.max_scroll_offset() > old_max,
+        "the invoke grew the scrollable content"
+    );
+    assert_eq!(
+        host.windows[MAIN].scroll_offset,
+        scene.max_scroll_offset(),
+        "the scroll clamps to the new content extent, not the stale maximum"
+    );
+}
+
+#[component]
+fn LooseInputHost() -> MountResult<MountPlan> {
+    view! {
+        <view>
+            <text-input aria:label="Loose" on:input={move |_text: String| {}} />
+        </view>
+    }
+}
+
+#[test]
+fn a_text_input_without_a_value_binding_reaches_scene_and_uia() {
+    let mut runtime = Runtime::new();
+    runtime
+        .declare_windows(|catalog| {
+            catalog.window(WindowSpec::new(MAIN).primary().sized(320, 200), |_| {
+                view! { <LooseInputHost /> }
+            })
+        })
+        .expect("declare the loose input window");
+    runtime.show(MAIN).expect("show the loose input window");
+    let mut host = Host::open(runtime, HostConfig::hidden()).expect("open the loose host");
+    host.render().expect("render the empty input");
+    host.runtime.focus("Loose").expect("focus the input");
+    let node = host
+        .runtime
+        .presentation()
+        .expect("snapshot")
+        .find_label("Loose")
+        .expect("the input")
+        .id();
+    host.runtime
+        .set_caret_node(node, 0)
+        .expect("place the caret");
+    host.runtime
+        .type_text_node(node, "a")
+        .expect("type into the input");
+    host.render().expect("render the typed input");
+
+    assert_eq!(
+        host.presentation(MAIN)
+            .expect("snapshot")
+            .find_label("Loose")
+            .expect("the input")
+            .text_value(),
+        Some("a"),
+        "the snapshot carries the local edit"
+    );
+    let tree = host.accessibility_tree(MAIN).expect("published tree");
+    let edit = tree.find_name("Loose").expect("the edit node");
+    assert_eq!(
+        edit.value(),
+        Some("a"),
+        "UIA reads the committed input value"
+    );
+    let scene = host.scene(MAIN).expect("scene");
+    let glyphs = scene
+        .node(node)
+        .expect("the input in the scene")
+        .text()
+        .iter()
+        .map(|run| run.glyphs().len())
+        .sum::<usize>();
+    assert!(glyphs > 0, "the scene paints the typed glyph");
+}
+
+#[test]
+fn an_accessibility_invoke_that_settles_focus_requests_reveal() {
+    let (mut host, _probe) = open_uia_probe();
+    host.runtime
+        .focus("Ephemeral")
+        .expect("focus the ephemeral button");
+    host.render().expect("focused frame");
+    with_main(&mut host, |_host, window| {
+        window.reveal_requested = false;
+        Ok(())
+    });
+    let node = host
+        .accessibility_tree(MAIN)
+        .expect("published tree")
+        .find_name("Hide")
+        .and_then(|node| node.node_id())
+        .expect("the hide node");
+    assert!(
+        host.windows[MAIN]
+            .accessibility
+            .enqueue_node(UiAction::Invoke { node })
+    );
+    with_main(&mut host, |host, window| {
+        host.run_accessibility_actions(window)
+    });
+    assert!(
+        host.runtime
+            .presentation()
+            .expect("snapshot")
+            .find_label("Ephemeral")
+            .is_none(),
+        "the invoke unmounted the focused control"
+    );
+    assert!(
+        host.windows[MAIN].reveal_requested,
+        "the settled focus from an accessibility invoke requests reveal"
+    );
+}
+
+#[test]
+fn provider_actions_carry_the_injected_window_identity() {
+    let mut host = open_host();
+    host.resize(MAIN, 320, 100).expect("shrink the window");
+    host.render().expect("render the small window");
+    let (runtime, activation) = host.windows[MAIN].accessibility.identity();
+    assert_eq!(runtime, host.windows[MAIN].ctx.runtime_id());
+    assert_eq!(activation, host.windows[MAIN].ctx.activation_id());
+
+    let root = root_fragment(&mut host);
+    let checkbox = provider_named(&root, "Complete Write tests");
+    let toggle: IToggleProvider = pattern(&checkbox, UIA_TogglePatternId);
+    unsafe { toggle.Toggle() }.expect("queue the toggle");
+    let scroll = scroll_pattern(&mut host);
+    unsafe { scroll.Scroll(ScrollAmount_NoAmount, ScrollAmount_SmallIncrement) }
+        .expect("queue the line scroll");
+
+    let mut actions = host.windows[MAIN].accessibility.take_actions();
+    assert_eq!(actions.len(), 2, "node and scroll share one FIFO");
+    match actions.remove(0) {
+        ProviderAction::Node(request) => {
+            assert_eq!(request.runtime, runtime);
+            assert_eq!(request.activation, activation);
+            assert!(matches!(request.action, UiAction::Toggle { .. }));
+        }
+        ProviderAction::Scroll(_) => panic!("the toggle is queued first"),
+    }
+    match actions.remove(0) {
+        ProviderAction::Scroll(request) => {
+            assert_eq!(request.runtime, runtime);
+            assert_eq!(request.activation, activation);
+            assert_eq!(request.command, ScrollCommand::LineDown);
+        }
+        ProviderAction::Node(_) => panic!("the scroll is queued second"),
+    }
+}
+
+#[test]
+fn foreign_or_stale_action_identity_is_dropped() {
+    let (mut host, probe) = open_uia_probe();
+    // 让窗口真的可滚动；否则 Scroll 会被 max == 0 提前拒绝，identity 检查
+    // 就没有被测试到。
+    host.resize(MAIN, 320, 100).expect("shrink the window");
+    host.render().expect("render the scrollable window");
+    assert!(
+        host.scene(MAIN).expect("scene").max_scroll_offset() > 0,
+        "the probe must be scrollable for this test to discriminate"
+    );
+    let node = host
+        .accessibility_tree(MAIN)
+        .expect("published tree")
+        .find_name("Act")
+        .and_then(|node| node.node_id())
+        .expect("the action node");
+    let (runtime, activation) = host.windows[MAIN].accessibility.identity();
+    let stale = ActivationId::from_bits(activation.to_bits().wrapping_add(1));
+    let accessibility = Arc::clone(&host.windows[MAIN].accessibility);
+    assert!(accessibility.enqueue(ProviderAction::Node(UiActionRequest {
+        runtime: runtime + 1,
+        activation,
+        action: UiAction::Invoke { node },
+    })));
+    assert!(accessibility.enqueue(ProviderAction::Node(UiActionRequest {
+        runtime,
+        activation: stale,
+        action: UiAction::Invoke { node },
+    })));
+    assert!(accessibility.enqueue(ProviderAction::Scroll(ScrollRequest {
+        runtime: runtime + 1,
+        activation,
+        command: ScrollCommand::LineDown,
+    })));
+    assert!(accessibility.enqueue(ProviderAction::Scroll(ScrollRequest {
+        runtime,
+        activation: stale,
+        command: ScrollCommand::LineDown,
+    })));
+    with_main(&mut host, |host, window| {
+        host.run_accessibility_actions(window)
+    });
+    assert_eq!(
+        probe.clicks.load(Ordering::SeqCst),
+        0,
+        "a foreign runtime or stale activation never runs a node action"
+    );
+    assert_eq!(
+        host.windows[MAIN].scroll_offset, 0,
+        "a foreign runtime or stale activation never moves the scroll offset"
+    );
+
+    // 同一份场景上，身份正确的同类请求必须生效：证明上一条断言不是因为
+    // 窗口不可滚动或队列失效而恒真。
+    assert!(accessibility.enqueue_scroll(ScrollCommand::LineDown));
+    with_main(&mut host, |host, window| {
+        host.run_accessibility_actions(window)
+    });
+    assert!(
+        host.windows[MAIN].scroll_offset > 0,
+        "a request with the injected identity moves the offset"
+    );
+}
+
+#[test]
+fn hiding_closing_and_zero_area_clear_the_shared_queue() {
+    let (mut host, _probe) = open_uia_probe();
+    let node = host
+        .accessibility_tree(MAIN)
+        .expect("published tree")
+        .find_name("Act")
+        .and_then(|node| node.node_id())
+        .expect("the action node");
+    let accessibility = Arc::clone(&host.windows[MAIN].accessibility);
+    assert!(accessibility.enqueue_node(UiAction::Invoke { node }));
+    assert!(accessibility.enqueue_scroll(ScrollCommand::LineDown));
+    host.hide(MAIN).expect("hide the window");
+    assert!(
+        accessibility.take_actions().is_empty(),
+        "hiding clears node and scroll actions"
+    );
+
+    let (mut host, _probe) = open_uia_probe();
+    let node = host
+        .accessibility_tree(MAIN)
+        .expect("published tree")
+        .find_name("Act")
+        .and_then(|node| node.node_id())
+        .expect("the action node");
+    let accessibility = Arc::clone(&host.windows[MAIN].accessibility);
+    assert!(accessibility.enqueue_node(UiAction::Invoke { node }));
+    host.close(MAIN).expect("close the window");
+    assert!(
+        accessibility.take_actions().is_empty(),
+        "closing clears the shared queue"
+    );
+
+    let (mut host, _probe) = open_uia_probe();
+    let node = host
+        .accessibility_tree(MAIN)
+        .expect("published tree")
+        .find_name("Act")
+        .and_then(|node| node.node_id())
+        .expect("the action node");
+    let accessibility = Arc::clone(&host.windows[MAIN].accessibility);
+    assert!(accessibility.enqueue_scroll(ScrollCommand::LineDown));
+    assert!(accessibility.enqueue_node(UiAction::Invoke { node }));
+    host.resize(MAIN, 0, 0).expect("zero resize");
+    host.render().expect("zero frame");
+    assert!(
+        accessibility.take_actions().is_empty(),
+        "a zero client area clears the shared queue"
+    );
+}
+
+#[test]
+fn a_stale_accessibility_target_is_dropped() {
+    let (mut host, probe) = open_uia_probe();
+    let tree = host.accessibility_tree(MAIN).expect("published tree");
+    let ephemeral = tree
+        .find_name("Ephemeral")
+        .and_then(|node| node.node_id())
+        .expect("the ephemeral button");
+    let hide = tree
+        .find_name("Hide")
+        .and_then(|node| node.node_id())
+        .expect("the hide button");
+    assert!(
+        host.windows[MAIN]
+            .accessibility
+            .enqueue_node(UiAction::Invoke { node: ephemeral })
+    );
+    host.runtime
+        .click_node(hide)
+        .expect("hide the ephemeral button");
+    assert!(
+        host.runtime
+            .presentation()
+            .expect("snapshot")
+            .find_label("Ephemeral")
+            .is_none(),
+        "the target unmounted while its action waited"
+    );
+    with_main(&mut host, |host, window| {
+        host.run_accessibility_actions(window)
+    });
+    assert_eq!(
+        probe.clicks.load(Ordering::SeqCst),
+        0,
+        "a stale NodeId is dropped during revalidation"
+    );
+}
+
+#[test]
+fn the_accessibility_action_queue_rejects_overflow() {
+    let (host, _probe) = open_uia_probe();
+    let node = host
+        .accessibility_tree(MAIN)
+        .expect("published tree")
+        .find_name("Act")
+        .and_then(|node| node.node_id())
+        .expect("the action node");
+    let accessibility = Arc::clone(&host.windows[MAIN].accessibility);
+    let limit = crate::accessibility::MAX_PENDING_ACTIONS;
+    for index in 0..limit {
+        let accepted = if index % 2 == 0 {
+            accessibility.enqueue_node(UiAction::Invoke { node })
+        } else {
+            accessibility.enqueue_scroll(ScrollCommand::LineDown)
+        };
+        assert!(
+            accepted,
+            "the shared queue accepts both kinds up to the limit"
+        );
+    }
+    assert!(
+        !accessibility.enqueue_node(UiAction::Invoke { node }),
+        "a full queue rejects the next node action instead of growing"
+    );
+    assert!(
+        !accessibility.enqueue_scroll(ScrollCommand::LineDown),
+        "the shared limit rejects scroll actions too"
+    );
+    assert_eq!(accessibility.take_actions().len(), limit);
+}
+
+/// UIA 动作探针：每个 handler 记录自己的调用，便于断言恰好一次与顺序。
+struct UiaProbe {
+    clicks: &'static AtomicUsize,
+    events: &'static Mutex<Vec<&'static str>>,
+    changes: &'static Mutex<Vec<bool>>,
+    inputs: &'static Mutex<Vec<String>>,
+}
+
+fn open_uia_probe() -> (Host, UiaProbe) {
+    let clicks = leak(AtomicUsize::new(0));
+    let events = leak(Mutex::new(Vec::new()));
+    let changes = leak(Mutex::new(Vec::new()));
+    let inputs = leak(Mutex::new(Vec::new()));
+
+    let mut runtime = Runtime::new();
+    runtime
+        .declare_windows(move |catalog| {
+            catalog.window(WindowSpec::new(MAIN).primary().sized(480, 360), move |_| {
+                // 信号在挂载上下文中创建；测试通过快照与事件日志观察结果。
+                let mounted = signal(true);
+                let locked = signal(false);
+                let checked = signal(false);
+                let value = signal(String::from("old"));
+                view! {
+                    <view>
+                        <button
+                            aria:label="Act"
+                            disabled={locked}
+                            on:click={move || {
+                                clicks.fetch_add(1, Ordering::SeqCst);
+                                events.lock().expect("events").push("click");
+                            }}
+                        >"Act"</button>
+                        <button
+                            aria:label="Disable"
+                            on:click={move || {
+                                events.lock().expect("events").push("disable");
+                                locked.set(true);
+                            }}
+                        >"Disable"</button>
+                        <button
+                            aria:label="Hide"
+                            on:click={move || mounted.set(false)}
+                        >"Hide"</button>
+                        <Show when={memo(move || mounted.get())}>
+                            <button
+                                aria:label="Ephemeral"
+                                on:click={move || {
+                                    clicks.fetch_add(1, Ordering::SeqCst);
+                                }}
+                            >"Ephemeral"</button>
+                        </Show>
+                        <text aria:label="Caption">"Caption"</text>
+                        <checkbox
+                            aria:label="Flag"
+                            checked={checked}
+                            on:change={move |next: bool| {
+                                events.lock().expect("events").push("change");
+                                changes.lock().expect("changes").push(next);
+                                checked.set(next);
+                            }}
+                        />
+                        <text-input
+                            aria:label="Field"
+                            value={value}
+                            on:input={move |next: String| {
+                                events.lock().expect("events").push("input");
+                                inputs.lock().expect("inputs").push(next.clone());
+                                value.set(next);
+                            }}
+                        />
+                    </view>
+                }
+            })?;
+            Ok(())
+        })
+        .expect("declare the probe window");
+    runtime.show(MAIN).expect("show the probe window");
+    let mut host = Host::open(runtime, HostConfig::hidden()).expect("open the probe host");
+    host.render().expect("render the probe window");
+    (
+        host,
+        UiaProbe {
+            clicks,
+            events,
+            changes,
+            inputs,
+        },
+    )
+}
+
+/// 静态禁用的按钮与输入：任何误派发的 handler 都会让测试失败。
+fn open_disabled_probe() -> Host {
+    let mut runtime = Runtime::new();
+    runtime
+        .declare_windows(|catalog| {
+            catalog.window(WindowSpec::new(MAIN).primary().sized(320, 240), |_| {
+                view! {
+                    <view>
+                        <button
+                            aria:label="Dead"
+                            disabled={true}
+                            on:click={move || -> () {
+                                panic!("a disabled Invoke ran its handler")
+                            }}
+                        >"Dead"</button>
+                        <text-input
+                            aria:label="Locked"
+                            value="frozen"
+                            disabled={true}
+                            on:input={move |_value: String| -> () {
+                                panic!("a disabled SetValue ran its handler")
+                            }}
+                        />
+                    </view>
+                }
+            })?;
+            Ok(())
+        })
+        .expect("declare the disabled probe window");
+    runtime.show(MAIN).expect("show the disabled probe window");
+    let mut host = Host::open(runtime, HostConfig::hidden()).expect("open the disabled host");
+    host.render().expect("render the disabled probe window");
+    host
+}
+
+/// 足够长的 Todo 列表：滚动到底部后草稿输入完全离开视口。
+fn open_long_text_host() -> Host {
+    let mut runtime = Runtime::new();
+    zenui_demo::open_todo_window(&mut runtime).expect("open the todo window");
+    for index in 0..80 {
+        runtime
+            .input("What needs to be done?", &format!("Task {index}"))
+            .expect("fill the draft");
+        runtime.submit("Add task").expect("add a row");
+    }
+    let mut host = Host::open(runtime, HostConfig::hidden()).expect("open a long host");
+    host.render().expect("render the long host");
+    host
+}
+
+/// 没有 on:input 的静态文本输入：可读但不可选择。
+fn open_read_only_probe() -> Host {
+    let mut runtime = Runtime::new();
+    runtime
+        .declare_windows(|catalog| {
+            catalog.window(WindowSpec::new(MAIN).primary().sized(320, 240), |_| {
+                view! {
+                    <view>
+                        <text-input aria:label="Static" value="static text" />
+                    </view>
+                }
+            })?;
+            Ok(())
+        })
+        .expect("declare the read-only probe window");
+    runtime.show(MAIN).expect("show the read-only probe window");
+    let mut host =
+        Host::open(runtime, HostConfig::hidden()).expect("open the read-only probe host");
+    host.render().expect("render the read-only probe window");
+    host
+}
+
+fn provider_name(simple: &IRawElementProviderSimple) -> String {
+    let variant = unsafe { simple.GetPropertyValue(UIA_NamePropertyId) }.expect("element name");
+    // 安全：provider 返回的 VT_BSTR 由这个 VARIANT 持有。
+    unsafe { &variant.Anonymous.Anonymous.Anonymous.bstrVal }.to_string()
+}
+
+/// 从根开始按 UIA 导航查找名称匹配的元素 provider。
+fn provider_named(root: &IRawElementProviderFragment, name: &str) -> IRawElementProviderSimple {
+    fn walk(
+        fragment: &IRawElementProviderFragment,
+        name: &str,
+    ) -> Option<IRawElementProviderSimple> {
+        let mut child = unsafe { fragment.Navigate(NavigateDirection_FirstChild) }.ok();
+        while let Some(child_fragment) = child {
+            let simple: IRawElementProviderSimple = child_fragment.cast().expect("simple provider");
+            if provider_name(&simple) == name {
+                return Some(simple);
+            }
+            if let Some(found) = walk(&child_fragment, name) {
+                return Some(found);
+            }
+            child = unsafe { child_fragment.Navigate(NavigateDirection_NextSibling) }.ok();
+        }
+        None
+    }
+    walk(root, name).expect("a provider with the requested name")
+}
+
+/// 取出 VT_UNKNOWN SAFEARRAY 的一个元素并销毁数组。
+///
+/// `SafeArrayGetElement` 对接口元素调用 AddRef，取出的范围持有自己的引用。
+fn text_range_at(array: *mut SAFEARRAY, index: i32) -> ITextRangeProvider {
+    let mut raw: *mut c_void = std::ptr::null_mut();
+    // 安全：raw 是本地输出缓冲；数组由本次调用方的 provider 创建。
+    unsafe {
+        SafeArrayGetElement(array, &index, (&mut raw as *mut *mut c_void).cast())
+            .expect("a range element");
+        let range = ITextRangeProvider::from_raw(raw);
+        let _ = SafeArrayDestroy(array);
+        range
+    }
+}
+
+fn range_text(range: &ITextRangeProvider) -> String {
+    unsafe { range.GetText(-1) }
+        .expect("range text")
+        .to_string()
+}
+
+/// 复制 VT_R8 SAFEARRAY 的矩形值并销毁数组。
+fn rect_values(range: &ITextRangeProvider) -> Vec<f64> {
+    let array = unsafe { range.GetBoundingRectangles() }.expect("rectangle array");
+    assert!(
+        !array.is_null(),
+        "GetBoundingRectangles returns an empty array, not NULL"
+    );
+    let lower = unsafe { SafeArrayGetLBound(array, 1) }.expect("lower bound");
+    let upper = unsafe { SafeArrayGetUBound(array, 1) }.expect("upper bound");
+    let mut values = Vec::with_capacity((upper - lower + 1).max(0) as usize);
+    for index in lower..=upper {
+        let mut value = 0.0f64;
+        // 安全：value 是本地输出缓冲；索引已由数组边界确定。
+        unsafe { SafeArrayGetElement(array, &index, (&mut value as *mut f64).cast()) }
+            .expect("a rectangle value");
+        values.push(value);
+    }
+    let _ = unsafe { SafeArrayDestroy(array) };
+    values
+}
+
+/// 范围矩形等于场景矩形按客户端原点和窗口 scale 翻译后的物理值。
+fn assert_range_rectangles(host: &Host, range: &ITextRangeProvider, expected: &[Rect]) {
+    let values = rect_values(range);
+    assert_eq!(values.len(), expected.len() * 4, "one quad per rectangle");
+    let hwnd = host.hwnd(MAIN).expect("a live window");
+    let mut origin = POINT { x: 0, y: 0 };
+    // 安全：origin 是本地输出缓冲；句柄由测试宿主持有。
+    assert!(
+        unsafe { ClientToScreen(hwnd, &mut origin) }.as_bool(),
+        "client origin"
+    );
+    let scale = f64::from(host.accessibility_tree(MAIN).expect("tree").scale());
+    for (actual, rect) in values.chunks(4).zip(expected) {
+        assert_close(actual[0], f64::from(origin.x) + f64::from(rect.x) * scale);
+        assert_close(actual[1], f64::from(origin.y) + f64::from(rect.y) * scale);
+        assert_close(actual[2], f64::from(rect.width) * scale);
+        assert_close(actual[3], f64::from(rect.height) * scale);
+    }
+}
+
+fn assert_close(actual: f64, expected: f64) {
+    assert!(
+        (actual - expected).abs() < 1e-6,
+        "expected {expected}, got {actual}"
+    );
+}
+
+fn assert_not_supported(error: windows::core::Error) {
+    assert_eq!(error.code(), HRESULT(UIA_E_NOTSUPPORTED as i32));
+}
+
+fn assert_invalid_operation(error: windows::core::Error) {
+    assert_eq!(error.code(), HRESULT(UIA_E_INVALIDOPERATION as i32));
+}
