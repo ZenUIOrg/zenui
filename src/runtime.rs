@@ -57,9 +57,12 @@ pub use zenui_view::{EventSource, EventTarget, Modifiers};
 use zenui_view::WindowTarget;
 
 // 引擎核心按职责拆分；类型定义与共享常量保留在本模块。
+mod focus;
+mod input;
 mod mount;
 mod observe;
 mod state;
+mod text;
 mod turn;
 
 pub(crate) use state::{drain_disposals, observe_store_commits};

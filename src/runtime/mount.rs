@@ -3,6 +3,7 @@
 //! 挂载与结构刷新：mount plan/node、组件/Show/For 挂载、值/文本/属性刷新、
 //! 释放节点与行。
 
+use super::input::*;
 use super::observe::*;
 use super::state::*;
 use super::turn::*;
