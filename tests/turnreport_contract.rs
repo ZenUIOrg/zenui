@@ -4,7 +4,7 @@
 
 #![allow(unused_braces)]
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
 use zenui::prelude::*;
@@ -388,4 +388,288 @@ fn a_click_after_owner_teardown_reports_field_fault_disposed() {
         "the turn reports the disposed binding: {:?}",
         report.errors()
     );
+}
+
+/// 失败的 turn 只改模型、不提交：收尾在值阶段之前停住，绑定槽仍是旧值，
+/// 宿主看到的已提交快照不变。发布要等之后一次 handler-less 的路由 keydown。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DeferredContent {
+    Text,
+    TextAttribute,
+    BoolAttribute,
+    Style,
+    /// 写入没有任何已挂载绑定读取的 Signal：快照不渲染，不进入内容指纹。
+    Unrendered,
+    /// 写入与已提交值相同的文本：等值提交不改变呈现。
+    EqualText,
+}
+
+#[component]
+fn DeferredContentHost(kind: DeferredContent, armed: Rc<Cell<bool>>) -> MountResult<MountPlan> {
+    let text = signal(String::from("idle"));
+    let description = signal(String::from("before"));
+    let pressed = signal(false);
+    let width = signal(px(100.0));
+    let unrendered = signal(0_i32);
+    let sink = signal(0_i32);
+    let lazy = memo(move || {
+        // Memo 阶段写 Signal 非法：本 turn 的收尾在值阶段之前停住。
+        sink.set(1);
+        1_i32
+    });
+    view! {
+        <view>
+            <text aria:label="deferred-text">{text}</text>
+            <view
+                aria:label="deferred-attrs"
+                aria:description={description}
+                aria:pressed={pressed}
+                style:width={width}
+            />
+            <button
+                aria:label="deferred-write"
+                on:click={move || {
+                    if !armed.get() {
+                        return;
+                    }
+                    match kind {
+                        DeferredContent::Text => text.set(String::from("live")),
+                        DeferredContent::TextAttribute => description.set(String::from("after")),
+                        DeferredContent::BoolAttribute => pressed.set(true),
+                        DeferredContent::Style => width.set(px(160.0)),
+                        DeferredContent::Unrendered => unrendered.set(1),
+                        DeferredContent::EqualText => text.set(String::from("idle")),
+                    }
+                    let _ = lazy.get();
+                }}
+            >"Write"</button>
+            <button aria:label="deferred-idle">"Idle"</button>
+        </view>
+    }
+}
+
+fn deferred_content_runtime(kind: DeferredContent) -> (Runtime, Rc<Cell<bool>>, NodeId) {
+    let armed = Rc::new(Cell::new(false));
+    let mut app = Runtime::new();
+    app.mount({
+        let armed = armed.clone();
+        move || view! { <DeferredContentHost kind={kind} armed={armed.clone()} /> }
+    })
+    .expect("mount the deferred content host");
+    // 先构建与当前 revision 匹配的快照：失败的 turn 不推进 revision，
+    // 之后的读取保持 turn 前的已提交帧。
+    let idle = app
+        .presentation()
+        .expect("snapshot")
+        .find_label("deferred-idle")
+        .expect("idle button")
+        .id();
+    (app, armed, idle)
+}
+
+fn fail_deferred_write(app: &mut Runtime, armed: &Rc<Cell<bool>>) {
+    armed.set(true);
+    let failed = app
+        .click_label("deferred-write")
+        .expect("the pre-refresh fault is contained");
+    assert_eq!(
+        failed.errors(),
+        [TurnError::Reactive(ReactiveError::Context {
+            operation: "Signal::set",
+            phase: Phase::Memo,
+        })],
+        "the handler's Memo-phase write is the turn's typed failure"
+    );
+    assert!(
+        !failed.changed(),
+        "the failed turn publishes no content change"
+    );
+    armed.set(false);
+}
+
+fn committing_keydown(app: &mut Runtime, idle: NodeId) -> TurnReport {
+    app.dispatch_intent(Intent::keydown(
+        idle,
+        Key::Character('j'),
+        Modifiers::default(),
+    ))
+    .expect("the handler-less keydown commits the deferred publish")
+}
+
+fn plain_text(app: &Runtime) -> String {
+    app.presentation()
+        .expect("snapshot")
+        .find_label("deferred-text")
+        .expect("plain text")
+        .text()
+}
+
+#[test]
+fn a_later_turn_reports_a_deferred_plain_text_publish() {
+    let (mut app, armed, idle) = deferred_content_runtime(DeferredContent::Text);
+    assert_eq!(plain_text(&app), "idle");
+
+    fail_deferred_write(&mut app, &armed);
+    assert_eq!(
+        plain_text(&app),
+        "idle",
+        "the failed turn keeps the committed plain text"
+    );
+
+    // 被路由的按钮没有任何处理器：这次 turn 的 changed 只能来自它收尾时
+    // 真正发布的已提交内容。
+    let report = committing_keydown(&mut app, idle);
+    assert!(
+        report.is_ok(),
+        "the handler-less turn reports no error: {:?}",
+        report.errors()
+    );
+    assert!(
+        report.changed(),
+        "the handler-less turn reports the deferred plain text publish"
+    );
+    assert_eq!(
+        plain_text(&app),
+        "live",
+        "the committed snapshot carries the deferred plain text"
+    );
+
+    let repeat = committing_keydown(&mut app, idle);
+    assert!(
+        !repeat.changed(),
+        "an equal follow-up commit reports no change"
+    );
+}
+
+#[test]
+fn a_later_turn_reports_a_deferred_text_attribute_publish() {
+    let (mut app, armed, idle) = deferred_content_runtime(DeferredContent::TextAttribute);
+    let witness = |app: &Runtime| {
+        app.presentation()
+            .expect("snapshot")
+            .find_label("deferred-attrs")
+            .expect("bound attributes")
+            .attr("aria:description")
+            .and_then(SnapshotAttr::as_text)
+            .map(str::to_owned)
+    };
+    assert_eq!(witness(&app), Some(String::from("before")));
+
+    fail_deferred_write(&mut app, &armed);
+    assert_eq!(
+        witness(&app),
+        Some(String::from("before")),
+        "the failed turn keeps the committed text attribute"
+    );
+
+    let report = committing_keydown(&mut app, idle);
+    assert!(
+        report.is_ok(),
+        "the handler-less turn reports no error: {:?}",
+        report.errors()
+    );
+    assert!(
+        report.changed(),
+        "the handler-less turn reports the deferred text attribute publish"
+    );
+    assert_eq!(
+        witness(&app),
+        Some(String::from("after")),
+        "the committed snapshot carries the deferred text attribute"
+    );
+}
+
+#[test]
+fn a_later_turn_reports_a_deferred_bool_attribute_publish() {
+    let (mut app, armed, idle) = deferred_content_runtime(DeferredContent::BoolAttribute);
+    let witness = |app: &Runtime| {
+        app.presentation()
+            .expect("snapshot")
+            .find_label("deferred-attrs")
+            .expect("bound attributes")
+            .attr("aria:pressed")
+            .and_then(SnapshotAttr::as_bool)
+    };
+    assert_eq!(witness(&app), Some(false));
+
+    fail_deferred_write(&mut app, &armed);
+    assert_eq!(
+        witness(&app),
+        Some(false),
+        "the failed turn keeps the committed bool attribute"
+    );
+
+    let report = committing_keydown(&mut app, idle);
+    assert!(
+        report.is_ok(),
+        "the handler-less turn reports no error: {:?}",
+        report.errors()
+    );
+    assert!(
+        report.changed(),
+        "the handler-less turn reports the deferred bool attribute publish"
+    );
+    assert_eq!(
+        witness(&app),
+        Some(true),
+        "the committed snapshot carries the deferred bool attribute"
+    );
+}
+
+#[test]
+fn a_later_turn_reports_a_deferred_inline_style_publish() {
+    let (mut app, armed, idle) = deferred_content_runtime(DeferredContent::Style);
+    let witness = |app: &Runtime| {
+        app.presentation()
+            .expect("snapshot")
+            .find_label("deferred-attrs")
+            .expect("bound attributes")
+            .styles()
+            .iter()
+            .find(|style| style.property() == Property::Width)
+            .map(|style| style.value())
+    };
+    assert_eq!(witness(&app), Some(StyleValue::Length(px(100.0))));
+
+    fail_deferred_write(&mut app, &armed);
+    assert_eq!(
+        witness(&app),
+        Some(StyleValue::Length(px(100.0))),
+        "the failed turn keeps the committed inline style"
+    );
+
+    let report = committing_keydown(&mut app, idle);
+    assert!(
+        report.is_ok(),
+        "the handler-less turn reports no error: {:?}",
+        report.errors()
+    );
+    assert!(
+        report.changed(),
+        "the handler-less turn reports the deferred inline style publish"
+    );
+    assert_eq!(
+        witness(&app),
+        Some(StyleValue::Length(px(160.0))),
+        "the committed snapshot carries the deferred inline style"
+    );
+}
+
+#[test]
+fn equal_or_unrendered_deferred_writes_report_no_change() {
+    for kind in [DeferredContent::EqualText, DeferredContent::Unrendered] {
+        let (mut app, armed, idle) = deferred_content_runtime(kind);
+        fail_deferred_write(&mut app, &armed);
+
+        let report = committing_keydown(&mut app, idle);
+        assert!(
+            !report.changed(),
+            "{kind:?}: state the snapshot does not render is not a content change"
+        );
+        assert_eq!(
+            plain_text(&app),
+            "idle",
+            "{kind:?}: the committed text is unchanged"
+        );
+    }
 }
