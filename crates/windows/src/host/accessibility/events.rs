@@ -348,7 +348,7 @@ fn toggle_variant(value: bool) -> VARIANT {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::accessibility::{ControlType, ScrollGeometry};
+    use crate::host::accessibility::{ControlType, ScrollGeometry};
     use zenui_presentation::SnapshotActions;
     use zenui_render::Rect;
 

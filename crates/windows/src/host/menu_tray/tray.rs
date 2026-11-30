@@ -17,8 +17,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 use zenui_host::ProviderError;
 
+use super::menus::NativeMenu;
 use crate::host_id::to_hwnd;
-use crate::menus::NativeMenu;
 
 // 能力契约由 `zenui-host` 定义；这里保留同名 re-export，既有
 // `zenui_windows::TrayPresenter` 等路径保持有效。

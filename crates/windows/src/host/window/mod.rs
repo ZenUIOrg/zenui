@@ -7,11 +7,14 @@
 
 use super::*;
 
+use crate::host::clipboard::NativeClipboard;
 use crate::host::gpu::{
     DeviceLossSignal, LossPhase, create_surface, install_loss_callback, request_backend,
     surface_configuration, target_config,
 };
-use crate::host::input::{focused_composition, focused_input};
+use crate::host::ime::{focused_composition, focused_input};
+use crate::host::menu_tray::context_menu::NativeContextMenuPresenter;
+use crate::host::menu_tray::{build_window_menu, complete_window_menu};
 use crate::host::preferences::{
     NativeSystemPreferencesProvider, note_preference_change, sample_system_preferences,
     system_wheel_lines,

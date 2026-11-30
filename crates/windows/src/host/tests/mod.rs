@@ -11,9 +11,11 @@
 #![allow(unused_braces)]
 
 use super::*;
-use crate::accessibility::ControlType;
-use crate::accessibility::ScrollRequest;
-use crate::clipboard::ClipboardError;
+use crate::host::accessibility::{
+    ControlType, ProviderAction, ScrollCommand, ScrollRequest, UiAction, UiActionRequest,
+};
+use crate::host::clipboard::ClipboardError;
+use crate::host::menu_tray::menus::{NativeAccelerator, NativeMenu};
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 use std::sync::Mutex;
@@ -26,16 +28,17 @@ use windows::Win32::System::Ole::{
 };
 use windows::Win32::System::Variant::VARIANT;
 use windows::Win32::UI::Accessibility::{
-    IInvokeProvider, IRawElementProviderFragment, IScrollProvider, ITextProvider,
-    ITextRangeProvider, IToggleProvider, IValueProvider, NavigateDirection_FirstChild,
-    NavigateDirection_NextSibling, ProviderOptions_ServerSideProvider, ScrollAmount,
-    ScrollAmount_LargeDecrement, ScrollAmount_LargeIncrement, ScrollAmount_NoAmount,
-    ScrollAmount_SmallDecrement, ScrollAmount_SmallIncrement, SupportedTextSelection_Single,
-    TextPatternRangeEndpoint_End, TextPatternRangeEndpoint_Start, TextUnit_Character,
-    ToggleState_Off, ToggleState_On, UIA_E_ELEMENTNOTAVAILABLE, UIA_E_INVALIDOPERATION,
-    UIA_E_NOTSUPPORTED, UIA_FontNameAttributeId, UIA_InvokePatternId, UIA_NamePropertyId,
-    UIA_ScrollItemPatternId, UIA_ScrollPatternId, UIA_ScrollPatternNoScroll, UIA_TextPatternId,
-    UIA_TogglePatternId, UIA_ValuePatternId, UiaAppendRuntimeId, UiaPoint,
+    IInvokeProvider, IRawElementProviderFragment, IRawElementProviderSimple, IScrollProvider,
+    ITextProvider, ITextRangeProvider, IToggleProvider, IValueProvider,
+    NavigateDirection_FirstChild, NavigateDirection_NextSibling,
+    ProviderOptions_ServerSideProvider, ScrollAmount, ScrollAmount_LargeDecrement,
+    ScrollAmount_LargeIncrement, ScrollAmount_NoAmount, ScrollAmount_SmallDecrement,
+    ScrollAmount_SmallIncrement, SupportedTextSelection_Single, TextPatternRangeEndpoint_End,
+    TextPatternRangeEndpoint_Start, TextUnit_Character, ToggleState_Off, ToggleState_On,
+    UIA_E_ELEMENTNOTAVAILABLE, UIA_E_INVALIDOPERATION, UIA_E_NOTSUPPORTED, UIA_FontNameAttributeId,
+    UIA_InvokePatternId, UIA_NamePropertyId, UIA_ScrollItemPatternId, UIA_ScrollPatternId,
+    UIA_ScrollPatternNoScroll, UIA_TextPatternId, UIA_TogglePatternId, UIA_ValuePatternId,
+    UiaAppendRuntimeId, UiaPoint,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetKeyboardState, IsWindowEnabled, SetKeyboardState, VK_A, VK_C, VK_MENU, VK_NEXT, VK_S, VK_V,

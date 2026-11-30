@@ -1,0 +1,256 @@
+//! 宿主侧的 UIA 集成：派生树发布、provider 交付与动作队列执行。
+//!
+//! 每次提交场景都用同一份快照整体替换发布树（ADR-0012）；provider 线程
+//! 只把写动作入队并唤醒 UI 线程，UI 线程在每条动作之后重新验证当前树与
+//! 窗口状态，并结算动作产生的窗口请求。COM provider 实现与树类型在父
+//! 模块。
+
+use windows::Win32::Foundation::{LPARAM, WPARAM};
+use windows::Win32::UI::WindowsAndMessaging::PostMessageW;
+
+use super::*;
+
+use crate::host::accessibility;
+use crate::host::host_message;
+use crate::host::input::ignore_expected_dispatch;
+use crate::host::{Host, HostError, WindowHost};
+
+/// 唤醒窗口的 UI 线程以执行排队的辅助技术动作。
+///
+/// provider 线程只入队；投递失败时入队方撤回动作并向 UIA 报告不可用。
+pub(crate) fn post_uia_action(hwnd: HWND) -> bool {
+    // 安全：HWND 由窗口条目持有；消息只排队，不跨线程解引用。
+    unsafe { PostMessageW(Some(hwnd), host_message::UIA_ACTION, WPARAM(0), LPARAM(0)).is_ok() }
+}
+
+/// 提交场景并整体替换窗口的可访问性树。
+///
+/// 树与场景来自同一份快照，因此名称、状态和边界始终对应屏幕上这一帧。
+/// 所有呈现路径都经这里提交，避免新增路径只更新其中一个发布物。
+pub(in crate::host) fn commit_scene(
+    host: &Host,
+    window: &mut WindowHost,
+    snapshot: &PresentationSnapshot,
+    scene: Scene,
+) {
+    // 隐藏或已请求关闭的窗口不发布可访问性树。守卫放在所有提交路径共用的
+    // 这里，缓存重绘等路径不会在清除之后重新发布。
+    if window.close_requested || !host.runtime.window_visible(window.ctx) {
+        window.accessibility.clear();
+    } else {
+        let tree = accessibility::build_tree(
+            snapshot,
+            &scene,
+            &window.title,
+            window.enabled,
+            &mut window.accessibility_ids,
+        );
+        window.accessibility.publish(tree, snapshot.revision());
+    }
+    window.scene = Some(scene);
+}
+
+impl Host {
+    /// 返回窗口当前发布的只读辅助功能树。
+    ///
+    /// 隐藏窗口、关闭中的窗口以及尚未提交场景的窗口没有发布树，返回
+    /// `None`。该入口供隐藏 smoke 与测试检查树形状；可见窗口的 UIA 结果以
+    /// Inspect 为准。
+    pub fn accessibility_tree(&self, key: &str) -> Option<Arc<AccessibilityTree>> {
+        self.windows
+            .get(key)
+            .and_then(|window| window.accessibility.tree())
+    }
+
+    /// `WM_GETOBJECT` 的 provider 交付；只有已发布树的窗口应答根对象。
+    pub(in crate::host) fn accessibility_provider(
+        &mut self,
+        hwnd: HWND,
+    ) -> Option<IRawElementProviderSimple> {
+        self.ensure_ole().ok()?;
+        let key = self.key_for(hwnd)?;
+        let window = self.windows.get(key)?;
+        window.accessibility.tree()?;
+        Some(accessibility::fragment_root(&window.accessibility))
+    }
+
+    /// 隐藏与关闭中的窗口不发布可访问性树；缓存的 provider 解析失败。
+    pub(in crate::host) fn sync_accessibility(&mut self) {
+        let states: Vec<(&'static str, bool)> = self
+            .windows
+            .iter()
+            .map(|(key, window)| {
+                (
+                    *key,
+                    !window.close_requested && self.runtime.window_visible(window.ctx),
+                )
+            })
+            .collect();
+        for (key, live) in states {
+            if !live && let Some(window) = self.windows.get_mut(key) {
+                window.accessibility.clear();
+            }
+        }
+    }
+
+    /// 在窗口对应的 UI 线程上逐条执行 provider 排队的动作，并在每条之后结算请求。
+    ///
+    /// 每个动作都是独立 turn：处理器排队的窗口/会话请求先结算，下一条动作
+    /// 才能看到隐藏、关闭或新内容。动作失败保留为宿主错误，但已应答的动作
+    /// 不会被丢弃；报告内的 turn 错误转成可恢复诊断。
+    pub(in crate::host) fn run_queued_accessibility_actions(&mut self, hwnd: HWND) {
+        let Some(key) = self.key_for(hwnd) else {
+            return;
+        };
+        while let Some(action) = self
+            .windows
+            .get_mut(key)
+            .and_then(|window| window.accessibility.take_next_action())
+        {
+            let result = self.with_window(key, |host, window| {
+                host.run_accessibility_action(window, action)
+            });
+            if let Err(error) = result {
+                self.deferred_error.get_or_insert(error);
+                break;
+            }
+            if let Err(error) = self.settle_requests() {
+                self.deferred_error.get_or_insert(error);
+                break;
+            }
+        }
+        if let Err(error) = self.repaint_changed_windows() {
+            self.deferred_error.get_or_insert(error);
+        }
+    }
+
+    /// 测试入口：按 FIFO 执行窗口队列，不结算窗口请求。
+    #[cfg(test)]
+    pub(in crate::host) fn run_accessibility_actions(
+        &mut self,
+        window: &mut WindowHost,
+    ) -> Result<(), HostError> {
+        while let Some(action) = window.accessibility.take_next_action() {
+            self.run_accessibility_action(window, action)?;
+        }
+        Ok(())
+    }
+
+    /// 执行一条辅助技术动作；Node 动作重验最新树，Scroll 先刷新输入场景。
+    ///
+    /// provider 已按调用时的树过滤过一次；这里重新读取运行时快照，覆盖排队期间
+    /// 的卸载、禁用、隐藏与组合状态变化。被拒绝的动作是正常的竞态结果，不产生
+    /// 宿主错误；Runtime 的命令路径还会再验证 Node ID 与窗口状态。
+    pub(in crate::host) fn run_accessibility_action(
+        &mut self,
+        window: &mut WindowHost,
+        action: ProviderAction,
+    ) -> Result<(), HostError> {
+        match action {
+            ProviderAction::Scroll(request) => {
+                if request.runtime != window.ctx.runtime_id()
+                    || request.activation != window.ctx.activation_id()
+                {
+                    return Ok(());
+                }
+                // 前一条动作可能已经提交了行或尺寸变化；先按最新快照与
+                // 行窗口重建输入场景，滚动才会使用新的内容范围。
+                self.refresh_input_scene(window)?;
+                self.apply_accessibility_scroll(window, request.command);
+            }
+            ProviderAction::Node(request) => {
+                if !Self::action_is_current(window, &request) {
+                    return Ok(());
+                }
+                // 隐藏、等待关闭确认或原生禁用的窗口拒绝所有写动作。
+                if !self.window_accepts_host_input(window) {
+                    return Ok(());
+                }
+                let node = request.action.node();
+                // NodeId 必须来自本 runtime；旧窗口或其它 runtime 的目标按竞态丢弃。
+                if node.runtime_id() != window.ctx.runtime_id() {
+                    return Ok(());
+                }
+                let Ok(snapshot) = self.runtime.presentation_of(window.ctx) else {
+                    return Ok(());
+                };
+                let Some(element) = snapshot.node(node) else {
+                    return Ok(());
+                };
+                if element.disabled() {
+                    return Ok(());
+                }
+                let dispatched = match request.action {
+                    UiAction::Invoke { .. } => {
+                        if !element.semantics().has_action(SnapshotAction::Click) {
+                            return Ok(());
+                        }
+                        self.runtime.click_node(node)
+                    }
+                    UiAction::Toggle { .. } => {
+                        let Some(checked) = element.toggle_state() else {
+                            return Ok(());
+                        };
+                        if !element.semantics().has_action(SnapshotAction::Change) {
+                            return Ok(());
+                        }
+                        self.runtime.change_node(node, !checked)
+                    }
+                    UiAction::ReplaceValue { text, .. } => {
+                        // 组合中的输入可读但拒绝整体替换，也不取消组合。
+                        let editable = element.semantics().has_action(SnapshotAction::Input)
+                            && element
+                                .edit()
+                                .is_some_and(|edit| edit.composition().is_none());
+                        if !editable {
+                            return Ok(());
+                        }
+                        self.runtime.replace_text_node(node, &text)
+                    }
+                    UiAction::SetSelection { anchor, focus, .. } => {
+                        let editable = element.semantics().has_action(SnapshotAction::Input)
+                            && element
+                                .edit()
+                                .is_some_and(|edit| edit.composition().is_none());
+                        if !editable {
+                            return Ok(());
+                        }
+                        self.runtime.set_selection_node(node, anchor, focus)
+                    }
+                    UiAction::SetFocus { .. } => {
+                        if !element.semantics().focusable()
+                            || !accessibility::window_is_foreground(window.hwnd())
+                        {
+                            return Ok(());
+                        }
+                        self.runtime.focus_node(node)
+                    }
+                };
+                match dispatched {
+                    Ok(report) => {
+                        // 无障碍动作也是用户输入：处理器结算的焦点或 caret 与服务端点击
+                        // 同样需要显露。
+                        window.reveal_requested |= report.reveal().needs_reveal();
+                        for error in report.errors() {
+                            self.note_window_diagnostic(
+                                window.ctx.key(),
+                                format!("accessibility action failed: {error}"),
+                            );
+                        }
+                    }
+                    Err(error) => ignore_expected_dispatch::<()>(Err(error))?,
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// 队列动作必须属于当前窗口 activation；旧窗口遗留的请求直接丢弃。
+    pub(in crate::host) fn action_is_current(
+        window: &WindowHost,
+        request: &UiActionRequest,
+    ) -> bool {
+        let (runtime, activation) = window.accessibility.identity();
+        request.runtime == runtime && request.activation == activation
+    }
+}
