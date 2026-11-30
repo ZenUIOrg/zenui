@@ -5,7 +5,7 @@
 //! 接口是 `zenui-presentation` 的 doc-hidden 项，不在这里重新导出。
 
 pub use zenui_presentation::{
-    Appearance, NodeId, NodeStatus, PresentationDelta, PresentationSnapshot, PresentationUpdate,
-    SnapshotAction, SnapshotActions, SnapshotAttr, SnapshotElement, SnapshotNode, SnapshotRowBand,
-    SnapshotSemantics, SnapshotText, SnapshotValue, TextEditState,
+    Appearance, NodeId, NodeStatus, PresentationDelta, PresentationKey, PresentationSnapshot,
+    PresentationUpdate, SnapshotAction, SnapshotActions, SnapshotAttr, SnapshotElement,
+    SnapshotNode, SnapshotRowBand, SnapshotSemantics, SnapshotText, SnapshotValue, TextEditState,
 };

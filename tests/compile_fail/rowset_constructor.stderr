@@ -1,14 +1,14 @@
-error[E0599]: no associated function or constant named `default` found for struct `zenui::RowSet` in the current scope
+error[E0599]: no associated function or constant named `default` found for struct `zenui::prelude::RowSet` in the current scope
  --> tests/compile_fail/rowset_constructor.rs:4:21
   |
 4 |     let _ = RowSet::default();
-  |                     ^^^^^^^ associated function or constant not found in `zenui::RowSet`
+  |                     ^^^^^^^ associated function or constant not found in `zenui::prelude::RowSet`
 
-error[E0599]: no associated function or constant named `empty` found for struct `zenui::RowSet` in the current scope
+error[E0599]: no associated function or constant named `empty` found for struct `zenui::prelude::RowSet` in the current scope
  --> tests/compile_fail/rowset_constructor.rs:5:21
   |
 5 |     let _ = RowSet::empty();
-  |                     ^^^^^ associated function or constant not found in `zenui::RowSet`
+  |                     ^^^^^ associated function or constant not found in `zenui::prelude::RowSet`
   |
 help: there is a method `is_empty` with a similar name
   |

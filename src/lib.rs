@@ -1,18 +1,35 @@
-//! ZenUI 的公开入口：转发 `zenui-runtime` 的运行时实现，以及 `zenui-view`、
-//! `zenui-presentation` 的输入与呈现契约。
+//! ZenUI 的公开入口：只包含 re-export、prelude 与规范路径模块。
 //!
-//! 运行时类型在这里以既有根路径导出。`zenui-runtime` 的模块属于 Tier 3
-//! 实现面：路径保留，但不作为独立文档入口，直接依赖它不承诺路径稳定。
+//! 规范路径只有六类入口：
+//!
+//! - 根：runtime 发布的常用类型（[`Runtime`]、[`Signal`]、[`WindowSpec`] 等），
+//!   以及它与契约共享的词汇（[`MountCx`]、[`CreationError`]、[`EventTarget`]）。
+//! - [`model`]：行模型、行身份与事务词汇，定义于 `zenui-core`。
+//! - [`style`]：编译期样式词表，定义于 `zenui-style`。
+//! - [`mod@view`]：输入契约（挂载计划、事件、`Read` 与挂载错误），定义于
+//!   `zenui-view`；它同时是宏展开的契约路径。
+//! - [`presentation`]：呈现输出契约，定义于 `zenui-presentation`。
+//! - [`prelude`]：高频类型与宏的稳定子集，不承诺完整导出。
+//!
+//! 一个类型只有一个规范路径；实现 crate 的内部模块不在这里重新导出。
+//! 完整路径表与 crate Tier 见 `docs/实现/facade-规范路径.md`。
 
 #![forbid(unsafe_code)]
 
-// `zenui::runtime`、`zenui::signal` 等既有模块路径保留为转发；文档入口是
-// 本 crate 的根类型与 `view`/`presentation` 契约模块。
-#[doc(hidden)]
-pub use zenui_runtime::{
-    dispatch, file_dialog, menu, owner, runtime, session, signal, store, task, tray, window,
-};
+pub mod presentation;
+pub mod view;
 
+// 行模型与样式词表以模块入口转发；`#[doc(inline)]` 只影响文档显示。
+#[doc(inline)]
+pub use zenui_core::model;
+#[doc(inline)]
+pub use zenui_style as style;
+
+pub use zenui_core::{Filter, PanicInfo};
+pub use zenui_macro::{component, view};
+
+// 根路径只承载 runtime 发布的类型和它与输入/呈现契约共享的词汇。契约模块
+// 自身的类型（挂载计划、事件、快照、样式、行模型）只经规范路径模块导出。
 pub use zenui_runtime::{
     ActivationId, CatalogError, CloseError, CloseEvent, CloseOutcome, ClosePolicy, CloseRequest,
     CloseSource, CommandError, CommandEvent, CommandSource, CreationError, DeliveryReport,
@@ -25,61 +42,54 @@ pub use zenui_runtime::{
     RuntimeDiagnostic, SessionCtx, SessionError, SessionPolicy, ShortcutError, ShortcutKey, Signal,
     StorageReport, Store, Submenu, Task, TaskError, TaskScope, TaskStatus, TaskToken, TodoId,
     TodoRow, Transaction, TrayError, TraySpec, TurnBudget, TurnError, TurnOutcome, TurnReport,
-    WindowCatalog, WindowCtx, WindowError, WindowInfo, WindowRole, WindowSpec, WriteError, WriteOp,
-    memo, memo_in, mount_cx, on_cleanup, once, signal_in,
+    WindowCatalog, WindowCtx, WindowError, WindowInfo, WindowRole, WindowSpec, WindowTarget,
+    WriteError, WriteOp, memo, memo_in, mount_cx, on_cleanup, once, signal_in,
 };
-pub mod presentation;
-pub mod view;
-pub use presentation::{
-    Appearance, NodeId, NodeStatus, PresentationDelta, PresentationSnapshot, PresentationUpdate,
-    SnapshotAction, SnapshotActions, SnapshotAttr, SnapshotElement, SnapshotNode, SnapshotRowBand,
-    SnapshotSemantics, SnapshotText, SnapshotValue, TextEditState,
-};
-pub use view::{
-    BlurEvent, ChangeEvent, Children, ChildrenFactory, ClickEvent, Code, CompositionEvent,
-    CompositionPhase, EventFlow, FocusCause, FocusEvent, For, ForSource, ForStore, HandlerError,
-    HandlerOutcome, InputEvent, IntoForSource, IntoHandlerOutcome, Key, KeyEvent, MountError,
-    MountPlan, MountResult, MouseButton, Point, Read, ReadFault, ReadValue, RowView, SubmitEvent,
-};
-pub use zenui_core::PanicInfo;
-pub use zenui_core::model;
-pub use zenui_core::model::{
-    FieldId, FilterId, Row, RowId, RowKey, RowSet, Store as RowStore, StoreId,
-};
-pub use zenui_macro::{component, view};
-pub use zenui_presentation::PresentationKey;
-pub use zenui_style as style;
-pub use zenui_style::{
-    Color, ColorRole, Condition, Length, LengthUnit, Opacity, Property, StyleDeclaration,
-    StyleOrigin, StyleValue, em, px,
-};
-pub use zenui_view::WindowTarget;
+// `zenui_runtime::signal` 同时命名模块与函数；只取函数，模块不进入 facade。
+pub use zenui_runtime::signal::signal;
+
+// 宏契约：`component` 的展开直接引用 `::zenui::MountError`、`::zenui::MountResult`
+// 与 `::zenui::MountPlan`。这三个类型的规范路径在 `view`，根别名由宏输出冻结。
+pub use view::{MountError, MountPlan, MountResult};
 
 pub mod prelude {
-    pub use crate::{
-        ActivationId, Appearance, BlurEvent, CatalogError, ChangeEvent, Children, ChildrenFactory,
-        ClickEvent, CloseError, CloseEvent, CloseOutcome, ClosePolicy, CloseRequest, CloseSource,
-        Code, Color, ColorRole, CommandError, CommandEvent, CommandSource, CompositionEvent,
-        CompositionPhase, Condition, CreationError, DeliveryReport, DispatchError, DropError,
-        DropEvent, EventFlow, EventSource, EventTarget, Field, FieldError, FileDialogError,
-        FileDialogKind, FileDialogOptions, FileDialogOutcome, FileDialogRequest,
-        FileDialogRequestError, FileFilter, FocusCause, FocusEvent, FocusInfo, For, ForSource,
-        ForStore, HandlerError, HandlerOutcome, InputEvent, Intent, IntentPayload, IntoForSource,
-        IntoHandlerOutcome, Key, KeyEvent, Length, LengthUnit, Memo, MemoCompute, MemoryReport,
-        MenuCommand, MenuCommandState, MenuItem, MenuShortcut, MenuSpec, MenuStateError, Modifiers,
-        MountCx, MountError, MountPlan, MountResult, MouseButton, NodeId, NodeOperation,
-        NodeStatus, Once, Opacity, Owner, PanicInfo, Phase, Point, PresentationDelta,
-        PresentationKey, PresentationSnapshot, PresentationUpdate, Property, ReactiveError,
-        ReactiveValue, Read, ReadFault, ReadValue, RefreshReport, Row, RowField, RowId, RowKey,
-        RowSet, RowStore, RowStoreField, RowView, RowWindow, Runtime, SessionCtx, SessionError,
-        SessionPolicy, ShortcutError, ShortcutKey, Signal, SnapshotAction, SnapshotActions,
-        SnapshotAttr, SnapshotElement, SnapshotNode, SnapshotRowBand, SnapshotSemantics,
-        SnapshotText, SnapshotValue, StorageReport, Store, StyleDeclaration, StyleOrigin,
-        StyleValue, Submenu, SubmitEvent, Task, TaskError, TaskScope, TaskStatus, TaskToken,
-        TextEditState, TodoId, TodoRow, Transaction, TrayError, TraySpec, TurnBudget, TurnError,
-        TurnOutcome, TurnReport, WindowCatalog, WindowCtx, WindowError, WindowInfo, WindowRole,
-        WindowSpec, WindowTarget, WriteError, WriteOp, component, em, memo, memo_in, mount_cx,
-        on_cleanup, once, px, signal, signal_in, view,
+    //! 高频稳定类型的便利入口；不是完整导出，也不定义规范路径。
+    //!
+    //! 每个类型的规范路径见 crate 根文档；这里的 `RowStore` 是
+    //! [`crate::model::Store`] 的 prelude 别名。
+
+    pub use crate::model::{Row, RowId, RowKey, RowSet, Store as RowStore};
+    pub use crate::presentation::{
+        Appearance, NodeId, NodeStatus, PresentationDelta, PresentationKey, PresentationSnapshot,
+        PresentationUpdate, SnapshotAction, SnapshotActions, SnapshotAttr, SnapshotElement,
+        SnapshotNode, SnapshotRowBand, SnapshotSemantics, SnapshotText, SnapshotValue,
+        TextEditState,
     };
-    pub use zenui_core::Filter;
+    pub use crate::style::{
+        Color, ColorRole, Condition, Length, LengthUnit, Opacity, Property, StyleDeclaration,
+        StyleOrigin, StyleValue, em, px,
+    };
+    pub use crate::view::{
+        BlurEvent, ChangeEvent, Children, ChildrenFactory, ClickEvent, Code, CompositionEvent,
+        CompositionPhase, EventFlow, FocusCause, FocusEvent, For, ForSource, ForStore,
+        HandlerError, HandlerOutcome, InputEvent, IntoForSource, IntoHandlerOutcome, Key, KeyEvent,
+        MountError, MountPlan, MountResult, MouseButton, Point, Read, ReadFault, ReadValue,
+        RowView, SubmitEvent,
+    };
+    pub use crate::{
+        ActivationId, CatalogError, CloseError, CloseEvent, CloseOutcome, ClosePolicy,
+        CloseRequest, CloseSource, CommandError, CommandEvent, CommandSource, CreationError,
+        DeliveryReport, DispatchError, DropError, DropEvent, EventSource, EventTarget, Field,
+        FieldError, FileDialogError, FileDialogKind, FileDialogOptions, FileDialogOutcome,
+        FileDialogRequest, FileDialogRequestError, FileFilter, Filter, FocusInfo, Intent,
+        IntentPayload, Memo, MemoCompute, MemoryReport, MenuCommand, MenuCommandState, MenuItem,
+        MenuShortcut, MenuSpec, MenuStateError, Modifiers, MountCx, NodeOperation, Once, Owner,
+        PanicInfo, Phase, ReactiveError, ReactiveValue, RefreshReport, RowField, RowStoreField,
+        RowWindow, Runtime, SessionCtx, SessionError, SessionPolicy, ShortcutError, ShortcutKey,
+        Signal, StorageReport, Store, Submenu, Task, TaskError, TaskScope, TaskStatus, TaskToken,
+        TodoId, TodoRow, Transaction, TrayError, TraySpec, TurnBudget, TurnError, TurnOutcome,
+        TurnReport, WindowCatalog, WindowCtx, WindowError, WindowInfo, WindowRole, WindowSpec,
+        WindowTarget, WriteError, WriteOp, component, memo, memo_in, mount_cx, on_cleanup, once,
+        signal, signal_in, view,
+    };
 }
