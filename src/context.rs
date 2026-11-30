@@ -45,6 +45,25 @@ thread_local! {
     static CURRENT: RefCell<Vec<Rc<RefCell<State>>>> = const { RefCell::new(Vec::new()) };
 }
 
+/// 通用行 Store 的模型写入门：结构 staging 与刷新期绑定阶段拒绝提交。
+///
+/// 判定与 `Signal::set` 共用 [`State::note_rejected_write`]，因此两个写入口
+/// 的规则、只读例外与 cleanup 例外完全一致；拒绝记录进入当前最内层的拟议
+/// 结构作用域。门只在最外层线程上下文安装一次，闭包读取 `CURRENT` 而不是
+/// 捕获 State，避免与 State 形成循环引用。
+fn model_write_gate() -> zenui_core::model::WriteGate {
+    Rc::new(|operation| {
+        let state = CURRENT.with(|current| current.borrow().last().cloned());
+        let Some(state) = state else {
+            return false;
+        };
+        let Ok(mut state) = state.try_borrow_mut() else {
+            return false;
+        };
+        state.note_rejected_write(operation)
+    })
+}
+
 pub(crate) fn install<R>(state: &Rc<RefCell<State>>, f: impl FnOnce() -> R) -> R {
     struct Guard;
     impl Drop for Guard {
@@ -55,6 +74,8 @@ pub(crate) fn install<R>(state: &Rc<RefCell<State>>, f: impl FnOnce() -> R) -> R
         }
     }
 
+    let outermost = CURRENT.with(|current| current.borrow().is_empty());
+    let _gate = outermost.then(|| zenui_core::model::install_write_gate(model_write_gate()));
     CURRENT.with(|current| current.borrow_mut().push(Rc::clone(state)));
     let guard = Guard;
     let result = f();

@@ -937,7 +937,8 @@ fn filtered_note_store() -> RowStore<Note> {
     )
 }
 
-/// flush 执行中（结构阶段挂载新行）产生的提交必须保留到下一次 flush。
+/// 结构阶段（新行 factory）尝试提交通用 Store：写入门拒绝，模型与挂载树
+/// 都不改变。quarantine 只服务仍可达的非 staging 提交路径。
 #[component]
 fn MidFlushForHost(store: RowStore<Note>, target: RowId) -> MountResult<MountPlan> {
     let rows = store.rows(AllNotes)?;
@@ -967,11 +968,10 @@ fn MidFlushForHost(store: RowStore<Note>, target: RowId) -> MountResult<MountPla
                 {move |row: RowView<Note>| {
                     let text = row.get().text.clone();
                     if text == "C" {
-                        // 新行的 factory 在结构阶段执行；泛型 Store 允许在
-                        // 任何阶段提交，这个删除发生在 step 0 之后。
-                        factory_store
-                            .remove(target)
-                            .expect("remove the first row mid-flush");
+                        // 新行的 factory 在结构阶段执行；写入门在提交前拒绝
+                        // 这次删除。factory 忽略返回值时，staging 作用域仍
+                        // 记下拒绝并让整个拟议结构失败。
+                        let _ = factory_store.remove(target);
                     }
                     let counter = Rc::clone(&row_runs);
                     let label = memo(move || {
@@ -987,7 +987,7 @@ fn MidFlushForHost(store: RowStore<Note>, target: RowId) -> MountResult<MountPla
 }
 
 #[test]
-fn a_commit_from_inside_the_structural_pass_waits_for_the_next_flush() {
+fn a_commit_from_inside_the_structural_pass_is_rejected() {
     let store = filtered_note_store();
     let first = store
         .insert(Note {
@@ -1012,27 +1012,45 @@ fn a_commit_from_inside_the_structural_pass_waits_for_the_next_flush() {
     assert!(text_present(&app, "memo A"));
     assert!(text_present(&app, "memo B"));
 
-    // grow 帧：新行 C 的 factory 删除 A。提交发生在 step 0 之后，行的卸载
-    // 要等到下一次结构刷新；删除本身必须保留到下一次 flush 的 step 0。
-    app.click_label("grow").expect("mount the third row");
+    // grow 帧：Event handler 插入 C 成功；结构阶段 C 的 factory 尝试删除
+    // A，被写入门在提交前拒绝。整个拟议结构失败：C 不挂载，A 仍是模型里
+    // 的存活行，也没有“推迟到下一次 flush 的删除”。
+    let report = app
+        .click_label("grow")
+        .expect("the rejected staging write is contained");
+    assert_eq!(
+        report.errors(),
+        [TurnError::StructureWriteRejected],
+        "the staging write is the turn's structure failure"
+    );
     assert!(
-        store.get(first).is_none(),
-        "the factory committed the removal"
+        !report.changed(),
+        "a rejected structure publishes no new frame"
+    );
+    assert!(
+        store.get(first).is_some(),
+        "the rejected remove leaves the model at the pre-write state"
     );
     assert!(
         text_present(&app, "memo A"),
-        "the stale row stays mounted until the next structural pass"
+        "the retained row stays mounted"
     );
-    assert!(text_present(&app, "memo C"));
-
-    app.click_label("tick").expect("dirty the row memos");
-    app.click_label("report").expect("report the runs");
     assert!(
-        text_present(&app, "runs 5"),
-        "A's memo is quarantined from the retained mid-flush commit: {:?}",
-        app.texts()
+        !text_present(&app, "memo C"),
+        "the rejected proposal is not published"
     );
-    assert!(!text_present(&app, "memo A"));
+
+    // 下一次独立 turn 重试同一个失败结构（失败的 Show/For 保留 dirty）：
+    // 写门仍然在应用前拒绝，模型与挂载树保持一致。
+    let retry = app
+        .click_label("tick")
+        .expect("the structure retry is contained");
+    assert_eq!(retry.errors(), [TurnError::StructureWriteRejected]);
+    assert!(
+        store.get(first).is_some(),
+        "the retry never commits the rejected remove"
+    );
+    assert!(!text_present(&app, "memo C"));
 }
 
 /// Todo 删除与失败 factory 同一 turn：值阶段完成后提交日志被丢弃，修复帧的
