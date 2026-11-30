@@ -398,6 +398,254 @@ fn allow_keeps_identical_cleanup_panics_for_both_group_windows() {
     );
 }
 
+/// 关闭组 cleanup 故障探针：故障窗口同时拒绝一次隐式创建并抛出一条
+/// cleanup panic；健康窗口的 cleanup 保持干净。
+#[component]
+fn CloseGroupCleanupFault(fault: bool) -> MountResult<MountPlan> {
+    on_cleanup(move || {
+        if fault {
+            let _rejected = signal(1_u32);
+        }
+    });
+    on_cleanup(move || {
+        if fault {
+            panic!("confirmation group cleanup fault");
+        }
+    });
+    view! { <view /> }
+}
+
+/// 带 cleanup 故障的关闭组目录；`fault` 是故障窗口的目录键（`"main"` 或
+/// `"confirm"`）。确认窗口提供 Allow、Deny 与 Escape 三个入口。
+fn open_group_cleanup_fault(fault: &'static str) -> (Runtime, WindowCtx) {
+    assert!(matches!(fault, "main" | "confirm"), "unknown fault window");
+    let mut app = Runtime::new();
+    let main_fault = fault == "main";
+    let confirmation_fault = fault == "confirm";
+    app.declare_windows(move |catalog| {
+        catalog.window(
+            WindowSpec::new("main")
+                .primary()
+                .close_policy(ClosePolicy::Confirm),
+            move |window| {
+                window
+                    .on_close(move |_| {
+                        window
+                            .request_show("confirm")
+                            .expect("show the confirmation window");
+                        CloseOutcome::Pending
+                    })
+                    .expect("register the close handler");
+                view! {
+                    <view>
+                        <CloseGroupCleanupFault fault={main_fault} />
+                    </view>
+                }
+            },
+        )?;
+        catalog.window(
+            WindowSpec::new("confirm").confirmation_for("main"),
+            move |window| {
+                let request = window
+                    .close_request()
+                    .expect("read the pending close request")
+                    .expect("the confirmation opens during a pending close");
+                view! {
+                    <view>
+                        <CloseGroupCleanupFault fault={confirmation_fault} />
+                        <button
+                            aria:label="Allow"
+                            on:click={move || request.allow().expect("allow the close")}
+                        >"Allow"</button>
+                        <button
+                            aria:label="Deny"
+                            on:click={move || request.deny().expect("deny the close")}
+                        >"Deny"</button>
+                        <button
+                            aria:label="Escape"
+                            on:click={move || {
+                                window
+                                    .request_close()
+                                    .expect("the confirmation close request denies");
+                            }}
+                        >"Escape"</button>
+                    </view>
+                }
+            },
+        )?;
+        Ok(())
+    })
+    .expect("declare the confirmation catalog");
+    let main = app.show("main").expect("show main");
+    assert!(app.take_diagnostics().is_empty(), "mounting is clean");
+    (app, main)
+}
+
+/// Allow 回复结算关闭组时，确认窗口 cleanup 的 typed 拒绝归到确认窗口
+/// （故障位置），而不是发起回复的父窗口；cleanup panic 与 typed 拒绝各
+/// 恰好记录一次。
+#[test]
+fn a_queued_allow_reply_attributes_a_confirmation_cleanup_fault_to_the_confirmation() {
+    let (mut app, main) = open_group_cleanup_fault("confirm");
+    app.request_close(main).expect("request the close");
+    app.click_label("Allow").expect("queue the allow reply");
+    let error = app
+        .apply_window_requests()
+        .expect_err("the confirmation cleanup rejection is reported");
+    assert_eq!(error, WindowError::Creation(CreationError::Cleanup));
+    assert!(app.windows().is_empty(), "the group is released");
+
+    let diagnostics = app.take_diagnostics_with_windows();
+    assert_eq!(
+        diagnostics,
+        [
+            (
+                Some("confirm"),
+                RuntimeDiagnostic::CleanupPanicked(PanicInfo::new(
+                    "confirmation group cleanup fault"
+                ))
+            ),
+            (
+                Some("confirm"),
+                RuntimeDiagnostic::WindowRequestFailed(WindowError::Creation(
+                    CreationError::Cleanup
+                ))
+            ),
+        ],
+        "both faults stay keyed to the confirmation exactly once: {diagnostics:?}"
+    );
+    assert!(
+        app.take_diagnostics_with_windows().is_empty(),
+        "each diagnostic is delivered exactly once"
+    );
+}
+
+/// 排队 Deny 回复与 Allow 回复走同一映射：确认窗口 cleanup 的故障仍归到
+/// 确认窗口，而不是回复归属的父窗口。
+#[test]
+fn a_queued_deny_reply_attributes_a_confirmation_cleanup_fault_to_the_confirmation() {
+    let (mut app, main) = open_group_cleanup_fault("confirm");
+    app.request_close(main).expect("request the close");
+    app.click_label("Deny").expect("queue the deny reply");
+    let error = app
+        .apply_window_requests()
+        .expect_err("the confirmation cleanup rejection is reported");
+    assert_eq!(error, WindowError::Creation(CreationError::Cleanup));
+    assert!(app.window_alive(main), "deny keeps the parent open");
+    assert!(
+        app.window_accepts_input(main),
+        "deny restores the parent input"
+    );
+
+    let diagnostics = app.take_diagnostics_with_windows();
+    assert_eq!(
+        diagnostics,
+        [
+            (
+                Some("confirm"),
+                RuntimeDiagnostic::CleanupPanicked(PanicInfo::new(
+                    "confirmation group cleanup fault"
+                ))
+            ),
+            (
+                Some("confirm"),
+                RuntimeDiagnostic::WindowRequestFailed(WindowError::Creation(
+                    CreationError::Cleanup
+                ))
+            ),
+        ],
+        "both faults stay keyed to the confirmation exactly once: {diagnostics:?}"
+    );
+    assert!(
+        app.take_diagnostics_with_windows().is_empty(),
+        "each diagnostic is delivered exactly once"
+    );
+}
+
+/// Escape 在确认窗口上走 `request_close_from` 的 Deny 入口；确认窗口
+/// cleanup 的故障归到确认窗口（与 Allow/Deny 回复一致）。
+#[test]
+fn escape_deny_attributes_a_confirmation_cleanup_fault_to_the_confirmation() {
+    let (mut app, main) = open_group_cleanup_fault("confirm");
+    app.request_close(main).expect("request the close");
+    app.click_label("Escape")
+        .expect("the confirmation close request denies");
+    let error = app
+        .apply_window_requests()
+        .expect_err("the confirmation cleanup rejection is reported");
+    assert_eq!(error, WindowError::Creation(CreationError::Cleanup));
+    assert!(app.window_alive(main), "deny keeps the parent open");
+    assert!(
+        app.window_accepts_input(main),
+        "deny restores the parent input"
+    );
+
+    let diagnostics = app.take_diagnostics_with_windows();
+    assert_eq!(
+        diagnostics,
+        [
+            (
+                Some("confirm"),
+                RuntimeDiagnostic::CleanupPanicked(PanicInfo::new(
+                    "confirmation group cleanup fault"
+                ))
+            ),
+            (
+                Some("confirm"),
+                RuntimeDiagnostic::WindowRequestFailed(WindowError::Creation(
+                    CreationError::Cleanup
+                ))
+            ),
+        ],
+        "both faults stay keyed to the confirmation exactly once: {diagnostics:?}"
+    );
+    assert!(
+        app.take_diagnostics_with_windows().is_empty(),
+        "each diagnostic is delivered exactly once"
+    );
+}
+
+/// 父窗口自己的 cleanup 故障仍归到父窗口：确认窗口干净时，Allow 组合
+/// 释放返回父窗口的错误，并只在父窗口下记录一次。
+#[test]
+fn a_queued_allow_reply_keeps_a_parent_cleanup_fault_on_the_parent() {
+    let (mut app, main) = open_group_cleanup_fault("main");
+    app.request_close(main).expect("request the close");
+    app.click_label("Allow").expect("queue the allow reply");
+    let error = app
+        .apply_window_requests()
+        .expect_err("the parent cleanup rejection is reported");
+    assert_eq!(error, WindowError::Creation(CreationError::Cleanup));
+    assert!(
+        app.windows().is_empty(),
+        "the group is released despite the parent fault"
+    );
+
+    let diagnostics = app.take_diagnostics_with_windows();
+    assert_eq!(
+        diagnostics,
+        [
+            (
+                Some("main"),
+                RuntimeDiagnostic::CleanupPanicked(PanicInfo::new(
+                    "confirmation group cleanup fault"
+                ))
+            ),
+            (
+                Some("main"),
+                RuntimeDiagnostic::WindowRequestFailed(WindowError::Creation(
+                    CreationError::Cleanup
+                ))
+            ),
+        ],
+        "the parent fault stays keyed to the parent exactly once: {diagnostics:?}"
+    );
+    assert!(
+        app.take_diagnostics_with_windows().is_empty(),
+        "each diagnostic is delivered exactly once"
+    );
+}
+
 #[test]
 fn deny_restores_parent_input_focus_and_caret() {
     let mut harness = open(HandlerMode::ShowConfirmation);
