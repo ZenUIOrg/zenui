@@ -41,7 +41,7 @@ _Avoid_: window command, deferred window event
 _Avoid_: close mode, quit policy
 
 **Close epoch**:
-一个父窗口 activation 的一次待决关闭请求；绑定父窗口、声明的确认窗口和挂起前的焦点，只有第一个有效 Allow/Deny 生效。待决期间父窗口输入挂起，其窗口所有权任务交付延迟到 epoch 解除。
+一个父窗口 activation 的一次待决关闭请求；绑定父窗口、声明的确认窗口和挂起前的焦点，只有第一个有效 Allow/Deny 生效。待决期间父窗口输入挂起，其窗口所有权任务交付延迟到 epoch 解除。Deny 恢复焦点的收尾 flush 失败是父窗口归属的诊断，不结束父窗口或宿主消息循环。
 _Avoid_: close transaction, close session
 
 **Window role**:
@@ -85,7 +85,7 @@ _Avoid_: UIA command (when meaning the Node payload), native click
 _Avoid_: event result, frame report
 
 **RuntimeDiagnostic**:
-`Runtime::take_diagnostics`、`Runtime::take_diagnostics_with_windows` 与 `RefreshReport::diagnostics` 共享的开发诊断队列；每条只交付一次，带窗口归属的入口保留产生诊断时的目录键。变体包括 `NonWindowedFor`、`StaleSource`、`CleanupPanicked`、`WindowRequestFailed`、`CloseConfirmationNotShown` 与 `MemoValueBinding`。枚举标 `#[non_exhaustive]`，下游匹配必须保留通配分支；实现 `Display` 输出自包含的英文开发者消息，没有固定修复写法的变体不附加建议。`MemoValueBinding` 的修复建议由 `suggestion()` 作为结构化数据提供，`Display` 在消息末尾附加同一文本。排队窗口请求、会话 `Show`、hide、关闭协议与应用级 `Quit` 的 factory/首帧刷新、hide 或关闭协议契约失败在请求结算后记录为 `WindowRequestFailed`；关闭协议失败按故障位置归属：Allow 回复、Deny 回复与 Escape/直接关闭释放的确认窗口或父窗口中，哪扇窗口的 cleanup 失败就记到哪扇窗口，同一次失败只记录一次；失败发生在关闭之前时窗口保持失败前状态，关闭/quit 的 cleanup 失败则在窗口已经关闭（quit 时还会话已结束）之后报告。`Pending` 关闭没有显示声明的确认窗口时记录 `CloseConfirmationNotShown`（父窗口 activation 与目录键），父窗口按 Deny 失败关闭。宿主据此继续消息循环，不把它们升级为致命宿主错误；目标级拒绝（`Stale`、`WrongRuntime`、`State`）仍走入口错误。
+`Runtime::take_diagnostics`、`Runtime::take_diagnostics_with_windows` 与 `RefreshReport::diagnostics` 共享的开发诊断队列；每条只交付一次，带窗口归属的入口保留产生诊断时的目录键。变体包括 `NonWindowedFor`、`StaleSource`、`CleanupPanicked`、`WindowRequestFailed`、`CloseConfirmationNotShown` 与 `MemoValueBinding`。枚举标 `#[non_exhaustive]`，下游匹配必须保留通配分支；实现 `Display` 输出自包含的英文开发者消息，没有固定修复写法的变体不附加建议。`MemoValueBinding` 的修复建议由 `suggestion()` 作为结构化数据提供，`Display` 在消息末尾附加同一文本。排队窗口请求、会话 `Show`、hide、关闭协议与应用级 `Quit` 的 factory/首帧刷新、hide 或关闭协议契约失败在请求结算后记录为 `WindowRequestFailed`；关闭协议失败按故障位置归属：Allow 回复、Deny 回复与 Escape/直接关闭释放的确认窗口或父窗口中，哪扇窗口的 cleanup 失败就记到哪扇窗口，同一次失败只记录一次；Deny 的焦点恢复失败归到父窗口，确认窗口 cleanup 同时失败时确认错误保持返回优先级、焦点失败仍记录一次；失败发生在关闭之前时窗口保持失败前状态，关闭/quit 的 cleanup 失败则在窗口已经关闭（quit 时还会话已结束）之后报告。`Pending` 关闭没有显示声明的确认窗口时记录 `CloseConfirmationNotShown`（父窗口 activation 与目录键），父窗口按 Deny 失败关闭。宿主据此继续消息循环，不把它们升级为致命宿主错误；目标级拒绝（`Stale`、`WrongRuntime`、`State`）仍走入口错误。
 _Avoid_: warning, log line
 
 **ReactiveError**:
@@ -181,7 +181,7 @@ _Avoid_: read error, missing value
 _Avoid_: flush result, frame report
 
 **CloseOutcome**:
-关闭处理器对一次 `CloseRequest` 的结算：Allow 释放父窗口与确认窗口，Deny 释放确认窗口并恢复父窗口，Pending 保持 epoch 待决并要求同一 closing turn 内显示确认窗口。它不同于窗口方法返回的 typed `CloseError`；`CloseError::HandlerPanicked` 携带这次关闭 turn 的 `TurnReport`（panic 与收尾错误）。
+关闭处理器对一次 `CloseRequest` 的结算：Allow 释放父窗口与确认窗口，Deny 释放确认窗口并恢复父窗口，Pending 保持 epoch 待决并要求同一 closing turn 内显示确认窗口。Deny 的焦点恢复若在收尾 flush 中失败，父窗口保持打开与可交互，失败以父窗口归属记录为 `WindowRequestFailed`，宿主继续消息循环。它不同于窗口方法返回的 typed `CloseError`；`CloseError::HandlerPanicked` 携带这次关闭 turn 的 `TurnReport`（panic 与收尾错误）。
 _Avoid_: close result, confirm result
 
 **PresentationSnapshot**（presentation snapshot）:

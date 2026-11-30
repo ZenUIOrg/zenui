@@ -8628,7 +8628,10 @@ impl Runtime {
     /// 可由诊断承载的失败（`Creation`、`Mount`、`Close`）同时记录为
     /// [`RuntimeDiagnostic::WindowRequestFailed`]；`Pending` 关闭没有显示
     /// 确认窗口时改用 [`RuntimeDiagnostic::CloseConfirmationNotShown`]。
-    /// 原生宿主据此继续消息循环，headless 调用方仍从返回值读取 typed 错误。
+    /// Deny 的焦点恢复失败与确认窗口 cleanup 失败可以同时发生：确认窗口的
+    /// 错误保持返回并记录的优先级，焦点失败在发生处记录为父窗口的诊断，
+    /// 两条失败各自恰好记录一次。原生宿主据此继续消息循环，headless
+    /// 调用方仍从返回值读取 typed 错误。
     pub fn request_close_from(
         &mut self,
         window: WindowCtx,
@@ -8980,7 +8983,8 @@ impl Runtime {
     /// 继续应用后续动作，再返回第一个错误。可由诊断承载的契约失败同时写入
     /// [`RuntimeDiagnostic::WindowRequestFailed`]（确认窗口缺失时为
     /// [`RuntimeDiagnostic::CloseConfirmationNotShown`]）；关闭回复按实际
-    /// 发生故障的窗口归属，组内确认窗口的 cleanup 失败记到确认窗口。
+    /// 发生故障的窗口归属，组内确认窗口的 cleanup 失败记到确认窗口，
+    /// Deny 回复的焦点恢复失败记到父窗口（两条同时失败时各自记录一次）。
     /// 宿主据此继续消息循环而不是结束会话。关闭处理器可能在结算中要求
     /// 显示确认窗口，因此 Confirm 的 request_close 内部也会结算这些 show
     /// 请求。
@@ -9600,6 +9604,10 @@ impl Runtime {
     /// 释放确认窗口的诊断仍归确认窗口；其余诊断归到父窗口。返回的错误
     /// 携带发生故障的窗口键：确认窗口 cleanup 失败记到确认窗口，焦点恢复
     /// 失败记到父窗口。
+    ///
+    /// 两类故障可以同时发生：确认窗口的错误保持返回优先级，焦点恢复失败
+    /// 不能因此消失——它在发生处直接记录为父窗口的诊断（入口只记录返回值
+    /// 的故障窗口，不会重复记录）。
     fn deny_close(&mut self, parent: WindowCtx) -> Result<(), CloseFailure> {
         self.with_diagnostic_window(parent.key(), |runtime| runtime.deny_close_inner(parent))
     }
@@ -9635,11 +9643,19 @@ impl Runtime {
                         // 在本地。
                         let baseline = self.focus_baseline(tree, Some(target));
                         if let Err(error) = self.move_focus(tree, Some(target)) {
-                            // 焦点恢复失败不覆盖已发生的确认窗口关闭错误。
-                            first_error.get_or_insert(CloseFailure::at(
+                            // 焦点恢复失败不覆盖已发生的确认窗口关闭错误；确认
+                            // 窗口错误优先返回时，焦点失败在这里直接记录为父
+                            // 窗口诊断，不随被覆盖的返回值丢弃。入口只记录返回
+                            // 值的故障窗口，两条失败各自恰好记录一次。
+                            let failure = CloseFailure::at(
                                 parent.key(),
                                 WindowError::Mount(error.into_mount_error()),
-                            ));
+                            );
+                            if first_error.is_some() {
+                                self.record_request_failure(Some(failure.window), &failure.error);
+                            } else {
+                                first_error = Some(failure);
+                            }
                             self.restore_unpublished_focus(baseline);
                         }
                     }
