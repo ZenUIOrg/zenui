@@ -1,0 +1,418 @@
+//! 窗口过程与消息循环的派发骨架。
+//!
+//! 宿主指针由父模块的 [`HostPointer`] 安装在 `GWLP_USERDATA`；派发期间不持有
+//! `&mut Host`，窗口过程通过裸指针重入。`WM_PAINT`、DPI 与关闭消息在这里同步
+//! 窗口状态，其余消息交给 [`Host::handle_message`]。
+
+use super::*;
+
+use super::super::dialog::service_file_dialogs;
+
+/// 在窗口过程里取回宿主并执行一次动作；未安装指针时什么也不做。
+///
+/// # Safety
+///
+/// 动作执行期间不得通过其他引用访问宿主。`run`/`pump` 满足这一点：它们在
+/// 派发消息时只持有裸指针，派发返回后才重新借出宿主。
+pub(super) unsafe fn with_host(hwnd: HWND, action: impl FnOnce(&mut Host)) {
+    // 安全：指针有效；调用方不在动作执行期间访问宿主。
+    if let Some(pointer) = unsafe { host_pointer(hwnd) } {
+        let host = unsafe { &mut *pointer };
+        action(host);
+    }
+}
+
+/// 取走窗口过程的延迟捕获释放请求；调用时不得持有宿主引用。
+///
+/// # Safety
+///
+/// 调用方必须在窗口过程借出宿主结束后调用，期间不得有其它引用指向宿主。
+pub(super) unsafe fn take_capture_release(hwnd: HWND) -> bool {
+    // 安全：指针有效；调用方不持有宿主引用。
+    match unsafe { host_pointer(hwnd) } {
+        Some(pointer) => unsafe { (&mut *pointer).take_release_capture(hwnd) },
+        None => false,
+    }
+}
+
+/// 翻译并派发一条消息；快捷键先于字符翻译与窗口过程。
+///
+/// # Safety
+///
+/// `host` 指向在消息循环期间不会移动的 `Host`；调用时不持有它的引用。
+pub(super) unsafe fn dispatch_message(host: *mut Host, message: &MSG) {
+    if unsafe { translate_accelerator(host, message) } {
+        return;
+    }
+    // 安全：消息来自本线程队列，窗口由 Host 持有。
+    unsafe {
+        let _ = TranslateMessage(message);
+        DispatchMessageW(message);
+    }
+}
+
+/// 把一条键盘消息交给窗口的 `HACCEL`；匹配时 `TranslateAcceleratorW` 已经同步
+/// 派发过 `WM_COMMAND`，调用方不得再翻译或派发这条消息。
+///
+/// 组合中的聚焦输入与编辑保留键先于快捷键：这些键继续走正常输入路径。
+///
+/// # Safety
+///
+/// `host` 指向在消息循环期间不会移动的 `Host`；调用时不持有它的引用。
+pub(super) unsafe fn translate_accelerator(host: *mut Host, message: &MSG) -> bool {
+    let Some((haccel, shadowed)) = unsafe { &*host }.accelerator_for(message) else {
+        return false;
+    };
+    if shadowed {
+        return false;
+    }
+    // 安全：haccel 属于这条消息的目标窗口；TranslateAcceleratorW 同步派发
+    // WM_COMMAND，窗口过程可以安全地重入宿主。
+    unsafe { TranslateAcceleratorW(message.hwnd, haccel, message) != 0 }
+}
+
+/// 派发一条消息后的统一结算；返回宿主会话是否已结束。
+///
+/// 同步窗口、恢复前台焦点、重绘变化窗口、取出延迟错误、结算文件对话框；
+/// `run_loop` 与 `pump_loop` 共用这一条路径。
+///
+/// # Safety
+///
+/// `host` 指向在循环期间不会移动的 `Host`；派发已返回，不持有它的引用。
+pub(super) unsafe fn after_dispatch(host: *mut Host) -> Result<bool, HostError> {
+    {
+        // 安全：派发已返回，重新借出宿主同步窗口并读取处理结果。
+        let host = unsafe { &mut *host };
+        host.sync_windows()?;
+        if std::mem::take(&mut host.focus_after_sync) {
+            host.focus_native_focused_window()?;
+        }
+        host.repaint_changed_windows()?;
+        if let Some(error) = host.deferred_error.take() {
+            return Err(error);
+        }
+        if !host.session_running() {
+            return Ok(true);
+        }
+    }
+    unsafe { service_file_dialogs(host)? };
+    Ok(!unsafe { &*host }.session_running())
+}
+
+/// 没有消息可派发时的结算；返回宿主会话是否已结束。
+///
+/// # Safety
+///
+/// 与 [`run_loop`] 相同。
+pub(super) unsafe fn settle_idle(host: *mut Host) -> Result<bool, HostError> {
+    if !unsafe { &*host }.session_running() {
+        // 确保关闭时排队的请求不会留下 Running 任务。
+        let _ = unsafe { &mut *host }.runtime.take_file_dialog_requests();
+        return Ok(true);
+    }
+    unsafe { service_file_dialogs(host)? };
+    Ok(!unsafe { &*host }.session_running())
+}
+
+/// `run` 的消息循环；返回关闭或处理错误。
+///
+/// # Safety
+///
+/// `host` 指向在循环期间不会移动的 `Host`；循环在派发消息时不持有它的引用。
+pub(super) unsafe fn run_loop(host: *mut Host) -> Result<(), HostError> {
+    loop {
+        let mut message = MSG::default();
+        // 安全：标准 Win32 消息循环；窗口由 Host 持有。
+        let result = unsafe { GetMessageW(&mut message, None, 0, 0).0 };
+        if result == -1 {
+            return Err(HostError::MessageLoop);
+        }
+        if result == 0 {
+            return Ok(());
+        }
+        unsafe { dispatch_message(host, &message) };
+        if unsafe { after_dispatch(host)? } {
+            return Ok(());
+        }
+    }
+}
+
+/// `pump` 的消息循环；返回宿主会话是否已结束。
+///
+/// # Safety
+///
+/// 与 [`run_loop`] 相同。
+pub(super) unsafe fn pump_loop(host: *mut Host) -> Result<bool, HostError> {
+    loop {
+        if unsafe { settle_idle(host)? } {
+            return Ok(true);
+        }
+        let mut message = MSG::default();
+        // 安全：只取本线程队列里的消息；窗口由 Host 持有。
+        let result = unsafe { PeekMessageW(&mut message, None, 0, 0, PM_REMOVE) };
+        if result.0 == 0 {
+            return Ok(false);
+        }
+        unsafe { dispatch_message(host, &message) };
+        if unsafe { after_dispatch(host)? } {
+            return Ok(true);
+        }
+    }
+}
+
+pub(super) unsafe extern "system" fn wndproc(
+    hwnd: HWND,
+    message: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    if message == host_message::TRAY_CALLBACK {
+        // 托盘菜单自己的模态循环在窗口过程内运行；展示期间不持有宿主引用，
+        // 与上下文菜单走同一条重入安全路径。
+        unsafe { handle_tray_callback(hwnd, wparam, lparam) };
+        // shell 可能用 SendMessage 投递托盘回调，外层消息循环因此收不到一次
+        // 可结算的消息。排队的空消息保证恢复/退出后的窗口同步与重绘发生。
+        // 安全：hwnd 是宿主自己的托盘窗口，消息只排队。
+        unsafe {
+            let _ = PostMessageW(Some(hwnd), WM_NULL, WPARAM(0), LPARAM(0));
+        }
+        return LRESULT(0);
+    }
+    match message {
+        // 提交已经由 WM_IME_COMPOSITION 的 GCS_RESULTSTR 或 WM_CHAR 处理；
+        // WM_IME_CHAR 若再交给默认窗口过程会产生重复字符。
+        WM_IME_CHAR => LRESULT(0),
+        WM_IME_STARTCOMPOSITION => {
+            // 应用自己在输入框里绘制 preedit；把开始消息交给默认过程会让微软
+            // 拼音再画一份组合窗口，与 preedit 叠成两层。这里只通知运行时。
+            // 安全：派发期间不持有宿主引用，窗口过程借出一次。
+            unsafe {
+                with_host(hwnd, |host| {
+                    host.handle_message(hwnd, message, wparam, lparam)
+                })
+            };
+            LRESULT(0)
+        }
+        WM_PAINT => {
+            let mut paint = PAINTSTRUCT::default();
+            // 安全：hwnd 来自系统回调；paint 是有效的输出缓冲。
+            unsafe {
+                let _ = BeginPaint(hwnd, &mut paint);
+            }
+            // 尺寸变化已同步呈现并清除区域；空的更新区域不再重复绘制。
+            let region = paint.rcPaint;
+            if region.right > region.left && region.bottom > region.top {
+                // 安全：派发期间不持有宿主引用，窗口过程可以借出一次。
+                unsafe { with_host(hwnd, |host| host.paint(hwnd)) };
+            }
+            // 安全：与 BeginPaint 配对。
+            unsafe {
+                let _ = EndPaint(hwnd, &paint);
+            }
+            LRESULT(0)
+        }
+        WM_SIZE => {
+            // 拖动边框时系统进入自己的模态循环，只派发消息不返回消息循环。
+            // 先让默认过程完成尺寸变化与类样式失效，再同步按新客户区重排并呈现；
+            // 这样 DWM 在窗口缩放后拿到的是新帧，而不是被拉伸的上一帧。
+            let result = unsafe { DefWindowProcW(hwnd, message, wparam, lparam) };
+            // 安全：派发期间不持有宿主引用，窗口过程可以借出一次。
+            unsafe {
+                with_host(hwnd, |host| {
+                    host.note_window_geometry_changed(hwnd);
+                    host.paint(hwnd);
+                })
+            };
+            // 帧已按当前尺寸呈现；清除同一尺寸的重复重绘区域。
+            // 安全：只清除本窗口的更新区域。
+            unsafe {
+                let _ = ValidateRect(Some(hwnd), None);
+            }
+            result
+        }
+        WM_SYSCOMMAND if (wparam.0 & 0xFFF0) == SC_CLOSE as usize => {
+            // Alt+F4 与系统菜单都走 SC_CLOSE；Alt 仍按下时归类为 Alt+F4。
+            // 安全：GetKeyState 只查询本线程最近一条输入消息的修饰键状态。
+            let source = if unsafe { GetKeyState(i32::from(VK_MENU.0)) } < 0 {
+                CloseSource::AltF4
+            } else {
+                CloseSource::SystemMenu
+            };
+            unsafe { with_host(hwnd, |host| host.close_from_window(hwnd, source)) };
+            LRESULT(0)
+        }
+        WM_CLOSE => {
+            // 安全：派发期间不持有宿主引用；结束该窗口的 activation。
+            // HWND 由消息循环在派发返回后同步销毁，最后一个窗口关闭时循环退出。
+            unsafe {
+                with_host(hwnd, |host| {
+                    host.close_from_window(hwnd, CloseSource::Programmatic);
+                })
+            };
+            LRESULT(0)
+        }
+        WM_CONTEXTMENU => {
+            // 菜单自己的模态循环在窗口过程内运行，不会再回到消息循环。presenter
+            // 打开菜单期间不持有宿主借用，因此到达的唤醒和其它窗口消息照常重入。
+            let Some(pointer) = (unsafe { host_pointer(hwnd) }) else {
+                return unsafe { DefWindowProcW(hwnd, message, wparam, lparam) };
+            };
+            // 安全：派发期间不持有宿主引用，窗口过程借出一次。
+            let work = unsafe { (&mut *pointer).begin_context_menu(hwnd, lparam) };
+            if let Some((mut presenter, request)) = work {
+                let window = request.window();
+                // 安全：菜单打开期间不持有宿主引用，presenter 可以重入窗口过程。
+                let result = context_menu_presenter_call(|| presenter.show(request));
+                // 安全：菜单已关闭且没有其它引用；重新借出宿主结算这次打开。
+                let host = unsafe { &mut *pointer };
+                let mut error = host.finish_context_menu(presenter, window, result).err();
+                // 上下文菜单命令是普通窗口 turn：命令 handler 在 refresh 中
+                // 卸载行产生的诊断属于这个窗口。先于请求结算排空，避免下面
+                // 的应用级排空把它们记成 `None`。
+                host.drain_runtime_diagnostics(Some(window.key()));
+                if let Err(failure) = host.settle_requests() {
+                    error.get_or_insert(failure);
+                }
+                if let Err(failure) = host.repaint_changed_windows() {
+                    error.get_or_insert(failure);
+                }
+                if let Some(failure) = error {
+                    host.deferred_error.get_or_insert(failure);
+                }
+            }
+            LRESULT(0)
+        }
+        WM_DESTROY => {
+            // 销毁由宿主在同步阶段发起；循环以“没有存活窗口”判断退出，
+            // 这里不投递 WM_QUIT，避免关闭一个附属窗口时结束其他窗口的消息循环。
+            LRESULT(0)
+        }
+        WM_GETOBJECT => {
+            // UIA 把根对象标识放在 lParam；其它对象标识仍由默认过程决定。
+            // Provider 在宿主借用结束后才交回 UIA，回调期间不再持有 Host 引用。
+            if lparam.0 as i32 != UiaRootObjectId {
+                return unsafe { DefWindowProcW(hwnd, message, wparam, lparam) };
+            }
+            let mut provider = None;
+            // 安全：派发期间不持有宿主引用，窗口过程借出一次。
+            unsafe {
+                with_host(hwnd, |host| provider = host.accessibility_provider(hwnd));
+            }
+            match provider {
+                // 安全：窗口仍由宿主持有；provider 的生命周期转交 UIA。
+                Some(provider) => unsafe {
+                    UiaReturnRawElementProvider(hwnd, wparam, lparam, &provider)
+                },
+                None => unsafe { DefWindowProcW(hwnd, message, wparam, lparam) },
+            }
+        }
+        WM_GETDPISCALEDSIZE => {
+            // 系统默认按 DPI 比例线性缩放外框，非客户区取整会让客户区的逻辑
+            // 尺寸漂移一两像素。这里按当前物理客户区的比例算出目标客户区，
+            // 再按新 DPI 加上非客户区，把外框作为候选尺寸交给 WM_DPICHANGED。
+            let size = lparam.0 as *mut SIZE;
+            let new_dpi = (wparam.0 & 0xFFFF) as u32;
+            // 最大化/最小化时由系统按工作区调整；无效参数同样交回默认过程。
+            // 安全：hwnd 来自系统回调。
+            let special = unsafe { IsIconic(hwnd).as_bool() || IsZoomed(hwnd).as_bool() };
+            if size.is_null() || new_dpi == 0 || special {
+                return unsafe { DefWindowProcW(hwnd, message, wparam, lparam) };
+            }
+            let mut client = RECT::default();
+            // 安全：client 是有效的输出缓冲；hwnd 来自系统回调。
+            let current_dpi = unsafe { GetDpiForWindow(hwnd) }.max(96);
+            // 安全：client 是有效的输出缓冲。
+            if unsafe { GetClientRect(hwnd, &mut client) }.is_err() {
+                return unsafe { DefWindowProcW(hwnd, message, wparam, lparam) };
+            }
+            let (width, height) = scaled_client_size(
+                client.right - client.left,
+                client.bottom - client.top,
+                current_dpi,
+                new_dpi,
+            );
+            let mut outer = RECT {
+                left: 0,
+                top: 0,
+                right: width,
+                bottom: height,
+            };
+            // 菜单栏属于非客户区；直接查询 HWND 的菜单，避免在 DPI 计算里借出宿主。
+            // 安全：hwnd 来自系统回调。
+            let has_menu = !unsafe { GetMenu(hwnd) }.is_invalid();
+            // 安全：outer 是本地值；样式与窗口创建时一致。
+            if unsafe {
+                AdjustWindowRectExForDpi(
+                    &mut outer,
+                    WS_OVERLAPPEDWINDOW,
+                    has_menu,
+                    WINDOW_EX_STYLE::default(),
+                    new_dpi,
+                )
+            }
+            .is_err()
+            {
+                return unsafe { DefWindowProcW(hwnd, message, wparam, lparam) };
+            }
+            // 安全：lParam 是系统的 in/out SIZE；上面已检查非空。
+            unsafe {
+                (*size).cx = outer.right - outer.left;
+                (*size).cy = outer.bottom - outer.top;
+            }
+            LRESULT(1)
+        }
+        WM_DPICHANGED => {
+            let suggested = lparam.0 as *const RECT;
+            if !suggested.is_null() {
+                // 安全：WM_DPICHANGED 的 lParam 指向系统提供的 RECT。
+                let suggested = unsafe { *suggested };
+                // 安全：按系统建议调整窗口位置与大小。
+                unsafe {
+                    let _ = SetWindowPos(
+                        hwnd,
+                        None,
+                        suggested.left,
+                        suggested.top,
+                        suggested.right - suggested.left,
+                        suggested.bottom - suggested.top,
+                        SWP_NOZORDER | SWP_NOACTIVATE,
+                    );
+                }
+            }
+            // WM_GETDPISCALEDSIZE 不保证送达（常见于交互拖动），所以这里仍以
+            // 系统建议矩形为准。DPI 改变可能不改变窗口尺寸，因而没有 WM_SIZE；
+            // 这里同步按新 scale 重绘。
+            // 安全：派发期间不持有宿主引用，窗口过程可以借出一次。
+            unsafe {
+                with_host(hwnd, |host| {
+                    host.note_window_geometry_changed(hwnd);
+                    host.paint(hwnd);
+                })
+            };
+            // 安全：只清除本窗口的更新区域。
+            unsafe {
+                let _ = ValidateRect(Some(hwnd), None);
+            }
+            LRESULT(0)
+        }
+        _ => {
+            // 安全：默认窗口过程。
+            let result = unsafe { DefWindowProcW(hwnd, message, wparam, lparam) };
+            // 安全：默认过程已返回；窗口过程借出宿主处理这条消息。
+            unsafe {
+                with_host(hwnd, |host| {
+                    host.handle_message(hwnd, message, wparam, lparam)
+                })
+            };
+            // 捕获释放在借出结束后进行；`ReleaseCapture` 同步送出
+            // `WM_CAPTURECHANGED`，嵌套的 `with_host` 不能与外层引用重叠。
+            if unsafe { take_capture_release(hwnd) } {
+                // 安全：释放本窗口的指针捕获；没有捕获时同样安全。
+                unsafe {
+                    let _ = ReleaseCapture();
+                }
+            }
+            result
+        }
+    }
+}

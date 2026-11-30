@@ -1,0 +1,1321 @@
+//! 窗口生命周期、消息循环与原生 HWND 同步。
+//!
+//! 负责窗口创建、显示/隐藏/关闭转换、消息派发与窗口目录同步。运行时拥有
+//! close epoch（ADR-0007）：窗口过程、托盘恢复与排队请求都交回运行时结算，
+//! epoch 解除后由这里重驱动被挂起的交付。共享类型与 GPU/输入/无障碍实现仍在
+//! 父模块。
+
+use super::*;
+
+use crate::host::preferences::{
+    NativeSystemPreferencesProvider, note_preference_change, sample_system_preferences,
+    system_wheel_lines,
+};
+
+mod class;
+mod proc;
+
+use class::{module_handle, register_class};
+use proc::{pump_loop, run_loop};
+
+impl Host {
+    /// 从一个已声明窗口目录的 Runtime 创建宿主；primary 未打开时由宿主首次显示。
+    ///
+    /// 每个存活窗口创建一个 HWND 与 DX12 surface；device、queue 与 renderer
+    /// 在窗口之间共享。优先硬件适配器，失败时回退 WARP。
+    ///
+    /// `StayResident` 会话必须同时声明托盘，否则返回
+    /// [`HostError::Session`] 的 [`SessionError::TrayRequired`]；托盘命令缺少
+    /// 应用级处理器时返回 [`HostError::Tray`]。
+    pub fn open(mut runtime: Runtime, config: HostConfig) -> Result<Self, HostError> {
+        // 安全：进程级 DPI 设置；重复设置失败时保持已有策略。
+        unsafe {
+            let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+        }
+        let primary = runtime
+            .primary_key()
+            .ok_or_else(|| HostError::Window(String::from("the window catalog is not declared")))?;
+        if runtime.session_policy() == SessionPolicy::StayResident && runtime.tray().is_none() {
+            return Err(HostError::Session(SessionError::TrayRequired));
+        }
+        if let Some(id) = runtime.missing_tray_handler() {
+            return Err(HostError::Tray(format!(
+                "tray command {id} has no application-level handler"
+            )));
+        }
+        runtime
+            .set_appearance(config.appearance)
+            .map_err(HostError::Runtime)?;
+        // 宿主接管前的挂载与声明不属于任何宿主 turn；先排空并保留，避免
+        // 它们被错误地关联到 primary 或稍后的窗口 turn。
+        let startup_diagnostics = runtime.take_diagnostics();
+        // 可见宿主在启动时采样真实偏好；隐藏宿主只接受注入值，避免测试
+        // 依赖或改动运行机器的辅助功能设置。
+        let system_preferences = config.system_preferences.unwrap_or_else(|| {
+            if config.visible {
+                sample_system_preferences()
+            } else {
+                SystemPreferences::default()
+            }
+        });
+        // 资产在创建任何原生窗口之前注册并校验；坏资产是启动错误，不是绘制错误。
+        let scene_cache = match config.text_assets {
+            Some(assets) => SceneCache::with_text_assets(assets).map_err(HostError::TextAssets)?,
+            None => SceneCache::new(),
+        };
+        // primary 由宿主实现首次打开；已打开时只聚焦。
+        runtime.show(primary).map_err(HostError::Open)?;
+        // primary 的首次挂载属于它自己的 turn。
+        let primary_diagnostics = runtime.take_diagnostics();
+        let hinstance = module_handle()?;
+        register_class(hinstance)?;
+        let infos = runtime.windows();
+        let primary_info = infos
+            .iter()
+            .find(|info| info.spec.key() == primary)
+            .copied()
+            .ok_or_else(|| {
+                HostError::Window(String::from("the primary window is not live after show"))
+            })?;
+
+        let menu = build_window_menu(&runtime, primary_info.window)?;
+        let (window, menu) = NativeWindow::new(primary_info.spec, hinstance, menu)?;
+        let menu = complete_window_menu(menu)?;
+        let hwnd = window.hwnd;
+        // 安全：HWND 在窗口条目析构前有效；定时器随窗口销毁。
+        let blink_timer = unsafe { SetTimer(Some(hwnd), CARET_BLINK_TIMER, CARET_BLINK_MS, None) };
+        let blink_timer = (blink_timer != 0).then_some(blink_timer);
+
+        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
+            backends: wgpu::Backends::DX12,
+            // DirectComposition 视觉承载交换链：DWM 合成视觉内容而不是缩放
+            // 上一帧，窗口缩放（尤其快速拖动）时文字不会先拉伸再回弹。
+            // 代价是 RenderDoc 无法抓取这类交换链。
+            backend_options: wgpu::BackendOptions {
+                dx12: wgpu::Dx12BackendOptions {
+                    presentation_system: wgpu::Dx12SwapchainKind::DxgiFromVisual,
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+            ..wgpu::InstanceDescriptor::new_without_display_handle()
+        });
+        let surface = create_surface(&instance, hwnd, hinstance)?;
+        let (adapter, device, queue) = request_backend(&instance, &surface)?;
+        // 回调在配置与渲染器创建之前安装：staging 期间的丢失也必须进入信号，
+        // 而不是在第一次取纹理时被当成 API misuse。
+        let loss = Arc::new(DeviceLossSignal::new());
+        install_loss_callback(&device, &loss, 1);
+        let surface_config = surface_configuration(&adapter, &surface, hwnd)?;
+        surface.configure(&device, &surface_config);
+        let format = surface_config.format;
+        let target = target_config(format, surface_config.width, surface_config.height)?;
+        let renderer = GpuRenderer::from_parts(&device, &queue, target, RenderPalette::default());
+
+        // worker 只向当前存在的一个 HWND 投递一条合并后的消息；runtime 访问留在
+        // UI 线程，关闭标志阻止宿主析构后的迟到投递。
+        let wake = Arc::new(WakeState::new());
+        // 宿主的第一个窗口已经创建；先给出投递目标，setup 期间完成的 worker
+        // 也不会因为 target 为空而丢掉唯一一次唤醒。
+        wake.set_target(Some(hwnd));
+        {
+            let wake = Arc::clone(&wake);
+            runtime.set_wake_callback(move || {
+                if wake.is_closed() || !wake.claim() {
+                    return;
+                }
+                let Some(target) = wake.target() else {
+                    wake.observed();
+                    return;
+                };
+                // 安全：PostMessageW 是线程安全的；关闭标志尽量阻止窗口销毁后
+                // 的新投递，竞态下已销毁窗口的句柄值只让调用返回错误，不会解引用。
+                if unsafe { PostMessageW(Some(target), host_message::WAKE, WPARAM(0), LPARAM(0)) }
+                    .is_err()
+                {
+                    // 投递失败说明窗口已不能接收唤醒；释放合并标志，
+                    // 避免之后的唤醒被永久吞掉。
+                    wake.observed();
+                }
+            });
+        }
+
+        let mut host = Self {
+            runtime,
+            _instance: instance,
+            adapter,
+            device,
+            queue,
+            renderer,
+            renderer_target: target,
+            scene_cache,
+            format,
+            hinstance,
+            wake,
+            windows: BTreeMap::new(),
+            hwnds: BTreeMap::new(),
+            revision: 0,
+            show_windows: config.visible,
+            system_preferences,
+            preferences_provider: Box::new(NativeSystemPreferencesProvider),
+            #[cfg(test)]
+            settings_sample: None,
+            dispatching: None,
+            routing_suppressed: false,
+            recovering: false,
+            loss,
+            loss_phase: LossPhase::Clear,
+            device_generation: 1,
+            next_device_generation: 1,
+            loss_epoch: 0,
+            presented_since_rebuild: false,
+            recovery_attempts: 0,
+            attempt_adapter: None,
+            latched_loss: None,
+            #[cfg(test)]
+            forced_surface_statuses: std::collections::VecDeque::new(),
+            #[cfg(test)]
+            counters: RenderCounters::default(),
+            #[cfg(test)]
+            injected_rebuild_failures: 0,
+            deferred_error: None,
+            diagnostics: Vec::new(),
+            focus_after_sync: false,
+            redrive_after_input: false,
+            redriving_deliveries: false,
+            file_dialog_presenter: None,
+            file_dialog_active: false,
+            context_menu_presenter: config
+                .visible
+                .then(|| Box::new(NativeContextMenuPresenter) as Box<dyn ContextMenuPresenter>),
+            context_menu_active: false,
+            tray: None,
+            tray_presenter: None,
+            taskbar_created: 0,
+            clipboard: config
+                .visible
+                .then(|| Box::new(NativeClipboard) as Box<dyn ClipboardProvider>),
+            ole_error: None,
+            ole: None,
+        };
+        host.insert_window(WindowHost::new(
+            window,
+            menu,
+            primary_info.window,
+            primary_info.spec.title().to_owned(),
+            surface,
+            surface_config,
+            blink_timer,
+        ));
+        for diagnostic in startup_diagnostics {
+            host.push_diagnostic(HostDiagnostic::runtime_diagnostic(None, diagnostic));
+        }
+        for diagnostic in primary_diagnostics {
+            host.push_diagnostic(HostDiagnostic::runtime_diagnostic(
+                Some(primary),
+                diagnostic,
+            ));
+        }
+        let mut deferred = false;
+        for info in &infos {
+            if info.spec.key() != primary && host.add_window(info)? == WindowAdd::Deferred {
+                deferred = true;
+                break;
+            }
+        }
+        if !deferred {
+            host.revision = host.runtime.window_revision();
+        }
+        host.update_wake_target();
+        host.install_tray()?;
+        Ok(host)
+    }
+
+    /// 指定窗口的 HWND；窗口当前没有原生实例时返回 `None`。
+    pub fn hwnd(&self, key: &str) -> Option<HWND> {
+        self.windows.get(key).map(WindowHost::hwnd)
+    }
+
+    /// 指定窗口最近一次呈现的场景；指针命中与几何查询使用。
+    pub fn scene(&self, key: &str) -> Option<&Scene> {
+        self.windows.get(key)?.scene.as_ref()
+    }
+
+    pub(super) fn window_ctx(&self, key: &str) -> Result<WindowCtx, HostError> {
+        self.windows
+            .get(key)
+            .map(|window| window.ctx)
+            .ok_or_else(|| HostError::UnknownWindow(key.to_owned()))
+    }
+
+    /// 显示目录窗口：未打开时挂载并创建 HWND；已打开时聚焦或从隐藏恢复。
+    ///
+    /// 这是调用方直接发起的窗口请求。窗口打开失败时错误原样以
+    /// [`HostError::Open`] 返回，包括 factory/首帧刷新记录的创建拒绝
+    /// （`WindowError::Mount(MountError::Creation(_))`）：窗口没有打开，
+    /// 调用方需要知道原因。排队窗口请求、会话动作与 quit 由运行时在结算时
+    /// 记录 [`RuntimeDiagnostic::WindowRequestFailed`]，不经过
+    /// `cleanup_channel_error`；只有显式 [`Host::close`] 与托盘恢复仍用它
+    /// 把 cleanup 通道的契约错误降级为窗口诊断。
+    ///
+    /// 失败的挂载也可能在释放 owner 时产生诊断（例如 cleanup panic）；
+    /// 排空发生在错误返回之前，诊断不会跨 turn 残留。
+    pub fn show(&mut self, key: &'static str) -> Result<WindowCtx, HostError> {
+        let window = self.runtime.show(key).map_err(HostError::Open);
+        self.drain_runtime_diagnostics(Some(key));
+        let window = window?;
+        self.sync_windows()?;
+        self.focus_native_focused_window()?;
+        self.repaint_changed_windows()?;
+        Ok(window)
+    }
+
+    /// 隐藏窗口：保留 activation 与本地状态，只隐藏原生窗口并停止输入/呈现。
+    ///
+    /// 隐藏待决关闭的父窗口或其确认窗口按 Deny 结算，因此随后重驱动被延迟的
+    /// 窗口所有权交付。
+    pub fn hide(&mut self, key: &str) -> Result<(), HostError> {
+        let ctx = self.window_ctx(key)?;
+        let result = self.runtime.hide(ctx).map_err(HostError::Close);
+        // 失败路径同样排空：诊断在错误交给调用方之前进入公开队列。
+        self.drain_runtime_diagnostics(Some(ctx.key()));
+        result?;
+        self.redrive_deferred_deliveries()?;
+        self.sync_windows()?;
+        self.focus_native_focused_window()?;
+        self.repaint_changed_windows()
+    }
+
+    /// 关闭窗口并释放它的 activation；其他窗口不受影响。
+    ///
+    /// 直接关闭待决父窗口会连同确认窗口一起释放，被延迟的窗口所有权交付随
+    /// 窗口取消而丢弃；这里立即重驱动，让任务状态在同一回合内结算。
+    ///
+    /// cleanup 里被拒绝的 Signal/Memo 创建与 Context/Write 错误记入诊断：
+    /// 窗口**已经关闭**，错误只描述 cleanup 契约违反，宿主仍需同步原生
+    /// 状态。这与消息循环里排队窗口请求、会话请求与 quit 的降级策略一致；
+    /// 显式 [`Host::show`] 是调用方的直接请求，其窗口错误仍原样返回。
+    pub fn close(&mut self, key: &str) -> Result<(), HostError> {
+        let ctx = self.window_ctx(key)?;
+        let result = self.runtime.close_window(ctx);
+        // 关闭释放 activation 的 owner；cleanup panic 属于这个窗口的 turn。
+        // 失败路径也先排空，错误返回前诊断已经进入公开队列。
+        self.drain_runtime_diagnostics(Some(ctx.key()));
+        match result {
+            Ok(()) => {}
+            Err(WindowError::Creation(error)) => {
+                self.note_window_diagnostic(
+                    ctx.key(),
+                    format!("reactive creation rejected: {error}"),
+                );
+            }
+            Err(WindowError::Mount(error)) if cleanup_channel_error(&error) => {
+                self.note_window_diagnostic(
+                    ctx.key(),
+                    format!("owner cleanup failed after close: {error}"),
+                );
+            }
+            Err(error) => return Err(HostError::Close(error)),
+        }
+        self.redrive_deferred_deliveries()?;
+        self.sync_windows()?;
+        self.focus_native_focused_window()?;
+        self.repaint_changed_windows()
+    }
+
+    /// 投递一条 `WM_CLOSE`；消息循环在派发后同步原生窗口。
+    pub fn request_close(&self, key: &str) -> Result<(), HostError> {
+        let hwnd = self
+            .hwnd(key)
+            .ok_or_else(|| HostError::UnknownWindow(key.to_owned()))?;
+        // 安全：HWND 由窗口条目持有；消息只排队，不跨线程解引用。
+        unsafe { PostMessageW(Some(hwnd), WM_CLOSE, WPARAM(0), LPARAM(0)) }
+            .map_err(|error| HostError::Window(error.to_string()))
+    }
+
+    /// 显示所有打开的窗口（若配置为可见）并进入消息循环。
+    ///
+    /// 默认策略在最后一个窗口关闭后返回；`StayResident` 在零窗口时继续接收
+    /// 托盘与 worker 消息，直到应用显式退出。没有声明托盘的常驻会话在
+    /// [`Host::open`] 被拒绝。
+    pub fn run(&mut self) -> Result<(), HostError> {
+        self.reject_latched_loss()?;
+        self.sync_windows()?;
+        if !self.session_running() {
+            return Ok(());
+        }
+        if !self.runtime.windows().is_empty() {
+            self.render()?;
+        }
+        // 窗口过程要能在系统自己的拖动/缩放循环里重绘；指针只在循环期间安装。
+        let host = self as *mut Self;
+        let _pointer = HostPointer::install(host);
+        // 安全：`host` 指向 `self`，地址在借用的 `run` 期间稳定；循环只通过
+        // 裸指针访问宿主，派发消息时不持有引用。
+        unsafe { run_loop(host) }
+    }
+
+    /// 处理所有已排队的窗口消息后立即返回；返回宿主会话是否已结束。
+    ///
+    /// 默认策略下会话在最后一个窗口关闭后结束；`StayResident` 的零窗口会话
+    /// 返回 `false`，直到显式退出。把宿主嵌进别的消息循环，或在测试里驱动
+    /// 一次输入而不阻塞时使用。
+    pub fn pump(&mut self) -> Result<bool, HostError> {
+        self.reject_latched_loss()?;
+        self.sync_windows()?;
+        let host = self as *mut Self;
+        let _pointer = HostPointer::install(host);
+        // 安全：与 `run` 相同。
+        unsafe { pump_loop(host) }
+    }
+
+    /// 处理一条已经派发到窗口过程的消息。
+    ///
+    /// 输入处理放在窗口过程而不是消息循环里，因为系统的模态拖动/缩放循环会
+    /// 直接调用窗口过程，消息循环在此期间收不到任何消息。注册表消息是宿主级
+    /// 的：任一 HWND 收到唤醒都交付全部 worker 结果，再逐窗口比较快照重绘；
+    /// 尚未实现的保留消息被显式忽略，不会落入窗口输入路由。
+    pub(super) fn handle_message(
+        &mut self,
+        hwnd: HWND,
+        message: u32,
+        wparam: WPARAM,
+        lparam: LPARAM,
+    ) {
+        if self.taskbar_created != 0 && message == self.taskbar_created {
+            // Explorer 向所有顶层窗口广播；只有托盘 HWND 重新添加，避免每个
+            // 窗口各添加一次。其它窗口直接认领，不落入普通输入路由。
+            if self.is_tray_window(hwnd)
+                && let Err(error) = self.re_add_tray()
+            {
+                self.deferred_error.get_or_insert(error);
+            }
+            return;
+        }
+        if message == host_message::UIA_ACTION {
+            self.run_queued_accessibility_actions(hwnd);
+            return;
+        }
+        if host_message::ALL.contains(&message) {
+            if message == host_message::DROP {
+                self.drain_drop_message(hwnd);
+            } else if message == host_message::DEVICE_LOSS {
+                self.handle_device_loss(wparam);
+            } else if message == host_message::WAKE
+                && let Err(error) = self.deliver_tasks()
+            {
+                self.deferred_error.get_or_insert(error);
+            } else if message == host_message::REDRIVE
+                && let Err(error) = self.drive_and_settle()
+            {
+                // 重驱动不消费 worker 唤醒；剩余就绪 step 在这里继续交付。
+                self.deferred_error.get_or_insert(error);
+            }
+            return;
+        }
+        let Some(key) = self.key_for(hwnd) else {
+            return;
+        };
+        let result = self.with_window(key, |host, window| {
+            host.handle_window_message(window, message, wparam, lparam)
+        });
+        if let Err(error) = result {
+            self.deferred_error.get_or_insert(error);
+        }
+        if let Err(error) = self.settle_requests() {
+            self.deferred_error.get_or_insert(error);
+        }
+        // 确认窗口的 Escape 在 key 处理里同步结算了 Deny，不产生请求队列动作；
+        // 窗口已重新入表，这里补上输入路径的交付重驱动。
+        if std::mem::take(&mut self.redrive_after_input)
+            && let Err(error) = self.redrive_deferred_deliveries()
+        {
+            self.deferred_error.get_or_insert(error);
+        }
+        if let Err(error) = self.repaint_changed_windows() {
+            self.deferred_error.get_or_insert(error);
+        }
+    }
+
+    /// 结算运行时队列里的窗口与会话请求；有动作生效时重定向前台。
+    ///
+    /// 窗口请求先于会话动作结算；`StayResident` 的零窗口会话可以继续接收
+    /// 托盘与 worker 消息。隐藏模式从不显示原生窗口，不抢前台；系统前台策略
+    /// 拒绝时忽略错误，运行时焦点与输入路由不受影响。
+    pub(super) fn settle_requests(&mut self) -> Result<(), HostError> {
+        let mut applied = 0;
+        let mut first_error = None;
+        // 没有请求的普通输入不会改变 close epoch，不必为每次鼠标移动扫描
+        // 任务表。应用了请求或结算报错时才检查是否有 step 重新就绪。
+        let mut check_ready;
+        match self.runtime.apply_window_requests() {
+            Ok(count) => {
+                applied += count;
+                check_ready = count > 0;
+            }
+            // 排队请求的应用契约违反不是宿主级故障：运行时已经把失败写成
+            // 带窗口归属的诊断，窗口保持失败前状态，消息循环继续。降级的
+            // 请求仍可能关闭了确认窗口并解除 close epoch，因此仍要重驱动
+            // 被挂起的交付。目标级拒绝（`Stale`、`WrongRuntime`、`State`）
+            // 没有诊断承载，仍是宿主级错误。
+            Err(error) if contained_request_error(&error) => {
+                check_ready = true;
+            }
+            Err(error) => {
+                first_error.get_or_insert(HostError::WindowState(error));
+                check_ready = true;
+            }
+        }
+        match self.runtime.apply_session_requests() {
+            Ok(count) => {
+                applied += count;
+                check_ready = check_ready || count > 0;
+            }
+            // 会话动作（Show 或 Quit）里的窗口契约违反与排队窗口请求走
+            // 同一条包含路径：运行时记录诊断，宿主继续消息循环。
+            Err(SessionError::Window(error)) if contained_request_error(&error) => {
+                check_ready = true;
+            }
+            Err(error) => {
+                first_error.get_or_insert(HostError::Session(error));
+                check_ready = true;
+            }
+        }
+        if applied > 0 {
+            // 启用/禁用与焦点恢复要等消息循环同步 HWND 之后再执行。
+            self.focus_after_sync = true;
+        }
+        // 结算可能以 Deny（或隐藏确认窗口）解除了 close epoch；被窗口关闭
+        // 挂起而延迟的交付必须在同一 UI 回合内重驱动，不能等下一次 worker
+        // 唤醒。同批次后面的请求报错时也要执行：解除 epoch 与错误可以发生在
+        // 同一次结算里，错误在重驱动之后再交给调用方。
+        let redrive_error = if check_ready {
+            self.redrive_deferred_deliveries().err()
+        } else {
+            None
+        };
+        // 窗口/会话结算本身是应用级 turn；运行时已在 `Show`/`Hide`/`Close`
+        // 与确认协议动作中记录产生诊断的窗口，这里按该归属排空。仍无归属的
+        // 说明（例如交付重驱动失败）保持 `None`。
+        self.drain_runtime_diagnostics(None);
+        match first_error {
+            Some(error) => {
+                if let Some(redrive_error) = redrive_error {
+                    self.note_diagnostic(format!("delivery redrive failed: {redrive_error}"));
+                }
+                Err(error)
+            }
+            None => match redrive_error {
+                Some(error) => Err(error),
+                None => Ok(()),
+            },
+        }
+    }
+
+    /// 宿主是否继续消息循环。
+    ///
+    /// 默认策略在最后一个窗口关闭后结束；`StayResident` 在零窗口时继续运行，
+    /// 由显式退出或 [`Host::drop`] 结束。
+    pub(super) fn session_running(&self) -> bool {
+        self.runtime.session_alive()
+            && (self.runtime.session_policy() == SessionPolicy::StayResident
+                || !self.runtime.windows().is_empty())
+    }
+
+    /// 把运行时焦点窗口置前；只在应用已经持有前台时重定向，绝不从其它进程抢焦点。
+    ///
+    /// 隐藏模式或目标窗口已关闭时什么也不做。`SetForegroundWindow` 会同步派发
+    /// 焦点消息；调用期间禁止路由，避免重入正被借出的宿主。被抑制的
+    /// `WM_KILLFOCUS` 由这里显式结算，否则旧窗口的按下瞬态与 IME 组合会残留。
+    pub(super) fn focus_native_focused_window(&mut self) -> Result<(), HostError> {
+        // 安全：只读取前台窗口句柄用于比较。
+        let previous = unsafe { GetForegroundWindow() };
+        if self.key_for(previous).is_none() {
+            return Ok(());
+        }
+        let Some(key) = self.runtime.focused_window().map(|window| window.key()) else {
+            return Ok(());
+        };
+        let Some(window) = self.windows.get(key) else {
+            return Ok(());
+        };
+        if !window.native.shown || window.close_requested || !window.enabled {
+            return Ok(());
+        }
+        let hwnd = window.hwnd();
+        self.without_routing(None, |_| unsafe {
+            let _ = SetForegroundWindow(hwnd);
+        });
+        if previous == hwnd {
+            return Ok(());
+        }
+        let Some(previous_key) = self.key_for(previous) else {
+            return Ok(());
+        };
+        let losing = self
+            .windows
+            .get(previous_key)
+            .map(|window| (window.ctx, window.close_requested));
+        if losing.is_none_or(|(ctx, closing)| closing || !self.runtime.window_visible(ctx)) {
+            return Ok(());
+        }
+        self.with_window(previous_key, |host, window| host.focus_lost(window))
+    }
+
+    /// 一条指向某个窗口的消息；调用方已按 HWND 路由。
+    pub(super) fn handle_window_message(
+        &mut self,
+        window: &mut WindowHost,
+        message: u32,
+        wparam: WPARAM,
+        lparam: LPARAM,
+    ) -> Result<(), HostError> {
+        if message == WM_SETTINGCHANGE {
+            // 滚轮行数按 activation 缓存；系统广播设置变化时重新读取，
+            // 值变化会丢弃未应用的 residue。
+            window.wheel.set_lines(system_wheel_lines());
+            // 高对比度与文本缩放也随广播变化；当前窗口已从 map 取出，批量
+            // 刷新只覆盖其余窗口。接收窗口在这里补上同一组副作用：标记重绘、
+            // 推进环境代际，并保持偏好重绘前的行窗口，否则紧随其后的重绘会
+            // 按新行高重算窗口并卸载行（ADR-0022）。
+            let preferences = self.current_system_preferences();
+            if self.refresh_system_preferences(preferences) {
+                note_preference_change(window);
+            }
+            return Ok(());
+        }
+        if window.close_requested || !self.runtime.window_accepts_input(window.ctx) {
+            // 关闭、隐藏或等待关闭确认的窗口不接受输入；迟到的唤醒由宿主的
+            // 窗口级路径丢弃结果。
+            return Ok(());
+        }
+        // 任何输入都让 caret 立即可见，之后由闪烁定时器继续。
+        if matches!(
+            message,
+            WM_LBUTTONDOWN | WM_LBUTTONDBLCLK | WM_LBUTTONUP | WM_MOUSEMOVE | WM_CHAR | WM_KEYDOWN
+        ) && !window.caret_visible
+        {
+            window.caret_visible = true;
+            window.paint_requested = true;
+        }
+        if matches!(message, WM_CHAR | WM_KEYDOWN) {
+            if !window.keyboard_modality {
+                window.keyboard_modality = true;
+                window.paint_requested = true;
+                bump_env_generation(window);
+            }
+        } else if matches!(message, WM_LBUTTONDOWN | WM_LBUTTONDBLCLK) && window.keyboard_modality {
+            window.keyboard_modality = false;
+            window.paint_requested = true;
+            bump_env_generation(window);
+        }
+        if matches!(
+            message,
+            WM_LBUTTONDOWN
+                | WM_LBUTTONDBLCLK
+                | WM_LBUTTONUP
+                | WM_MOUSEMOVE
+                | WM_MOUSEWHEEL
+                | WM_KEYDOWN
+        ) {
+            // 输入必须命中当前滚动偏移的场景；surface 被遮挡时渲染可能没有
+            // 更新 `window.scene`，这里先补一次只重建、不呈现的同步。
+            self.refresh_input_scene(window)?;
+        }
+        if message == WM_LBUTTONDOWN {
+            self.pointer_pressed(window, lparam)
+        } else if message == WM_LBUTTONDBLCLK {
+            self.pointer_pressed_count(window, lparam, 2)
+        } else if message == WM_LBUTTONUP {
+            self.pointer_released(window, lparam)
+        } else if message == WM_MOUSEMOVE {
+            self.pointer_moved(window, lparam)
+        } else if message == WM_MOUSEWHEEL {
+            self.wheel_scrolled(window, wparam)
+        } else if message == WM_MOUSEHWHEEL {
+            Ok(())
+        } else if message == WM_MOUSELEAVE {
+            self.pointer_left(window)
+        } else if message == WM_CAPTURECHANGED {
+            self.capture_lost(window)
+        } else if message == WM_CHAR {
+            self.char_typed(window, wparam, lparam)
+        } else if message == WM_KEYDOWN {
+            self.key_down(window, wparam, lparam)
+        } else if message == WM_IME_STARTCOMPOSITION {
+            self.ime_start(window)
+        } else if message == WM_IME_COMPOSITION {
+            self.ime_composition(window, lparam)
+        } else if message == WM_IME_ENDCOMPOSITION {
+            window.pressed = None;
+            window.pressed_dblclick = None;
+            self.ime_cancel(window)
+        } else if message == WM_KILLFOCUS {
+            self.focus_lost(window)
+        } else if message == WM_INITMENU || message == WM_INITMENUPOPUP {
+            // 上下文菜单弹窗拥有自己的 HMENU 与命令编号；窗口菜单栏的状态回调
+            // 不能按数字 id 命中它，否则两个菜单的同号命令会互相改写状态。
+            if self.context_menu_active {
+                return Ok(());
+            }
+            if message == WM_INITMENU {
+                self.apply_menu_state(window, HMENU(wparam.0 as *mut c_void), false)
+            } else {
+                let system_menu = (lparam.0 >> 16) & 0xFFFF != 0;
+                self.apply_menu_state(window, HMENU(wparam.0 as *mut c_void), system_menu)
+            }
+        } else if message == WM_COMMAND {
+            self.menu_command(window, wparam, lparam)
+        } else if message == WM_ENTERMENULOOP {
+            self.menu_loop_entered(window)
+        } else if message == WM_TIMER && Some(wparam.0) == window.blink_timer {
+            self.blink_caret(window)
+        } else {
+            Ok(())
+        }
+    }
+
+    /// `WM_PAINT` 的宿主处理；错误留给消息循环返回。
+    pub(super) fn paint(&mut self, hwnd: HWND) {
+        let Some(key) = self.key_for(hwnd) else {
+            return;
+        };
+        let result = self.with_window(key, |host, window| {
+            if window.close_requested {
+                return Ok(());
+            }
+            host.render_current(window)
+        });
+        if let Err(error) = result {
+            self.deferred_error.get_or_insert(error);
+        }
+    }
+
+    /// `WM_CLOSE` 的宿主处理：走目录关闭策略。
+    ///
+    /// Immediate 结束 activation，消息循环随后销毁 HWND；Confirm 建立 epoch
+    /// 并显示确认窗口，父窗口保持存活但在下一轮同步中禁用。确认窗口自己的
+    /// X 由运行时解释为 Deny。
+    pub(super) fn close_from_window(&mut self, hwnd: HWND, source: CloseSource) {
+        let Some(key) = self.key_for(hwnd) else {
+            return;
+        };
+        let Some(ctx) = self.windows.get(key).map(|window| window.ctx) else {
+            return;
+        };
+        // 确认窗口自己的关闭/回复使用独立来源；父窗口 handler 的来源保持不变。
+        let source = if self
+            .runtime
+            .confirmation_request(ctx)
+            .is_ok_and(|request| request.is_some())
+        {
+            CloseSource::ConfirmationWindow
+        } else {
+            source
+        };
+        match self.runtime.request_close_from(ctx, source) {
+            Ok(()) => {
+                if !self.runtime.window_alive(ctx)
+                    && let Some(window) = self.windows.get_mut(key)
+                {
+                    window.close_requested = true;
+                    window.clear_pointer_transients();
+                }
+                self.focus_after_sync = true;
+            }
+            // 关闭协议、handler/cleanup 与确认窗口 factory 的契约失败都由
+            // `request_close_from` 记录为带窗口归属的诊断；父窗口保持打开
+            // 且可交互。这里不再升级成 `HostError::Close`，消息循环继续。
+            Err(error) if contained_request_error(&error) => {}
+            Err(error) => {
+                self.deferred_error.get_or_insert(HostError::Close(error));
+            }
+        }
+        // 关闭 turn 的运行时诊断在这里排空：Immediate 关闭已经在
+        // `request_close_from` 内同步释放 owner，Confirm 路径可能挂载确认
+        // 窗口。最后一个窗口关闭后下一步就是退出循环，晚于这里的排空会让
+        // close-time `CleanupPanicked` 永远留在私有队列里。
+        self.drain_runtime_diagnostics(Some(key));
+        // 确认窗口的 X/Escape 或直接关闭会在这里按 Deny/关闭结算 epoch；
+        // 被窗口关闭挂起的交付不能等下一次 worker 唤醒。
+        if let Err(error) = self.redrive_deferred_deliveries() {
+            self.deferred_error.get_or_insert(error);
+        }
+    }
+
+    /// 闪烁 caret；只有聚焦输入、非组合且窗口在前台时才翻转。
+    pub(super) fn blink_caret(&mut self, window: &mut WindowHost) -> Result<(), HostError> {
+        let (focused, composing) = self.with_presentation(window, |snapshot| {
+            (
+                focused_input(snapshot).is_some(),
+                focused_composition(snapshot),
+            )
+        })?;
+        // 隐藏窗口无法成为前台窗口；测试可以注入前台状态覆盖真实查询。
+        #[cfg(test)]
+        let foreground = window
+            .foreground
+            .unwrap_or_else(|| unsafe { GetForegroundWindow() } == window.hwnd());
+        // 安全：只读取前台窗口句柄用于比较。
+        #[cfg(not(test))]
+        let foreground = unsafe { GetForegroundWindow() } == window.hwnd();
+        let visible = blinked(window.caret_visible, focused, composing, foreground);
+        if visible == window.caret_visible {
+            return Ok(());
+        }
+        window.caret_visible = visible;
+        window.paint_requested = true;
+        Ok(())
+    }
+
+    /// 窗口尺寸或 DPI 改变后行窗口重新参与同步；与偏好驱动的重绘不同，
+    /// 视口高度已经变化，必须按新几何重新挂载。
+    pub(super) fn note_window_geometry_changed(&mut self, hwnd: HWND) {
+        let Some(key) = self.key_for(hwnd) else {
+            return;
+        };
+        if let Some(window) = self.windows.get_mut(key) {
+            window.defer_row_window_sync = false;
+        }
+    }
+
+    /// 把一个窗口从映射中取出执行动作，再放回；设备丢失在放回后统一恢复。
+    ///
+    /// 动作同时需要该窗口与宿主的共享资源（runtime、device、renderer）。取出
+    /// 条目让借用检查器看到两者互不重叠。动作期间的窗口过程一律不路由：
+    /// IMM 等 Win32 调用可能在动作内同步派发消息，再次借出宿主会在动作仍
+    /// 持有 `&mut Host` 时产生第二个可变引用，并把取出的窗口当成已关闭。
+    pub(super) fn with_window<R>(
+        &mut self,
+        key: &'static str,
+        action: impl FnOnce(&mut Host, &mut WindowHost) -> Result<R, HostError>,
+    ) -> Result<R, HostError> {
+        let Some(mut window) = self.windows.remove(key) else {
+            return Err(HostError::UnknownWindow(key.to_owned()));
+        };
+        let hwnd = window.hwnd();
+        let result = self.without_routing(Some(hwnd), |host| action(host, &mut window));
+        self.windows.insert(key, window);
+        // 窗口 turn 结束：运行时在这个回合记录的开发诊断在窗口重新入表后
+        // 排进公开 sink，并关联到产生它们的窗口。
+        self.drain_runtime_diagnostics(Some(key));
+        if result.is_ok() && self.loss_phase == LossPhase::Pending && !self.recovering {
+            // 可重试的失败已经排入恢复消息；只有锁存的终止错误向上传播。
+            if let Err(error) = self.recover_device()
+                && self.latched_loss.is_some()
+            {
+                return Err(error);
+            }
+        }
+        result
+    }
+
+    /// 在会同步派发窗口消息的 Win32 调用期间清除所有窗口过程的宿主地址。
+    ///
+    /// `extra` 用于 `with_window` 已从映射取出的当前窗口。`remove_window`
+    /// 销毁窗口时使用自己的清除/恢复路径，不经过这里。可以嵌套：内层动作
+    /// 不提前恢复路由，否则外层动作仍持有 `&mut Host` 时会重新开放重入。
+    pub(super) fn without_routing<R>(
+        &mut self,
+        extra: Option<HWND>,
+        action: impl FnOnce(&mut Self) -> R,
+    ) -> R {
+        let pointer = self.dispatching.filter(|_| !self.routing_suppressed);
+        let Some(pointer) = pointer else {
+            return action(self);
+        };
+        self.routing_suppressed = true;
+        for hwnd in self.routing_hwnds(extra) {
+            // 安全：只清除窗口过程的宿主地址槽。
+            unsafe {
+                SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
+            }
+        }
+        let result = action(self);
+        // `extra` 是已从映射取出的当前窗口；调用方保证它在动作后仍存活
+        // （销毁窗口走 `remove_window` 的专用路径）。
+        for hwnd in self.routing_hwnds(extra) {
+            // 安全：恢复派发期间的宿主地址。
+            unsafe {
+                SetWindowLongPtrW(hwnd, GWLP_USERDATA, pointer as isize);
+            }
+        }
+        self.routing_suppressed = false;
+        result
+    }
+
+    pub(super) fn routing_hwnds(&self, extra: Option<HWND>) -> Vec<HWND> {
+        let mut hwnds: Vec<HWND> = self.windows.values().map(WindowHost::hwnd).collect();
+        if let Some(tray) = &self.tray {
+            hwnds.push(tray.window.hwnd);
+        }
+        if let Some(extra) = extra
+            && !hwnds.contains(&extra)
+        {
+            hwnds.push(extra);
+        }
+        hwnds
+    }
+
+    pub(super) fn mark_all_windows_dirty(&mut self) {
+        for window in self.windows.values_mut() {
+            window.paint_requested = true;
+        }
+    }
+
+    pub(super) fn clear_pressed_except(&mut self, key: &'static str) {
+        for (other_key, other) in &mut self.windows {
+            if *other_key == key {
+                continue;
+            }
+            let pressed = other.pressed.take().is_some();
+            let dblclick = other.pressed_dblclick.take().is_some();
+            let drag = other.scrollbar_drag.take().is_some();
+            if pressed || dblclick || drag {
+                other.paint_requested = true;
+            }
+        }
+    }
+
+    pub(super) fn key_for(&self, hwnd: HWND) -> Option<&'static str> {
+        self.hwnds.get(&(hwnd.0 as isize)).copied()
+    }
+
+    pub(super) fn take_release_capture(&mut self, hwnd: HWND) -> bool {
+        let Some(key) = self.key_for(hwnd) else {
+            return false;
+        };
+        self.windows
+            .get_mut(key)
+            .is_some_and(|window| std::mem::take(&mut window.release_capture))
+    }
+
+    pub(super) fn insert_window(&mut self, window: WindowHost) {
+        let key = window.ctx.key();
+        let hwnd = window.hwnd();
+        if let Some(pointer) = self.dispatching.filter(|_| !self.routing_suppressed) {
+            // 安全：窗口过程只在派发期间读取这个槽。
+            unsafe {
+                SetWindowLongPtrW(hwnd, GWLP_USERDATA, pointer as isize);
+            }
+        }
+        self.hwnds.insert(hwnd.0 as isize, key);
+        self.windows.insert(key, window);
+    }
+
+    pub(super) fn add_window(&mut self, info: &WindowInfo) -> Result<WindowAdd, HostError> {
+        self.reject_latched_loss()?;
+        if !self.can_create_surface() {
+            // 丢失信号可能先于 `DEVICE_LOSS` 消息置位，消息也可能随旧目标
+            // 丢弃；`AwaitingPresent` 后重建设备再次丢失时同样没有消息推动。
+            // 新窗口必须在有效设备上创建 surface，先补一次重建。
+            self.loss_phase = LossPhase::Pending;
+            if let Err(error) = self.recover_device() {
+                if self.latched_loss.is_some() {
+                    return Err(error);
+                }
+                // 重建失败已排入恢复消息；请求留到下一次同步重试。
+                return Ok(WindowAdd::Deferred);
+            }
+            if !self.can_create_surface() {
+                // 重建期间又发生丢失：信号保持置位，请求留到下一次同步重试。
+                return Ok(WindowAdd::Deferred);
+            }
+        }
+        let menu = build_window_menu(&self.runtime, info.window)?;
+        let (window, menu) = NativeWindow::new(info.spec, self.hinstance, menu)?;
+        let menu = complete_window_menu(menu)?;
+        let hwnd = window.hwnd;
+        // 安全：HWND 在窗口条目析构前有效；定时器随窗口销毁。
+        let blink_timer = unsafe { SetTimer(Some(hwnd), CARET_BLINK_TIMER, CARET_BLINK_MS, None) };
+        let blink_timer = (blink_timer != 0).then_some(blink_timer);
+        let surface = create_surface(&self._instance, hwnd, self.hinstance)?;
+        let config = surface_configuration(&self.adapter, &surface, hwnd)?;
+        if config.format != self.format {
+            // 零窗口恢复时用旧格式建了过渡 renderer；窗口的 surface 格式可能
+            // 不同，必须在第一次绘制前换到新格式。
+            self.format = config.format;
+            let target = target_config(self.format, config.width, config.height)?;
+            self.renderer = GpuRenderer::from_parts(
+                &self.device,
+                &self.queue,
+                target,
+                RenderPalette::default(),
+            );
+            self.renderer_target = target;
+        }
+        surface.configure(&self.device, &config);
+        self.insert_window(WindowHost::new(
+            window,
+            menu,
+            info.window,
+            info.spec.title().to_owned(),
+            surface,
+            config,
+            blink_timer,
+        ));
+        Ok(WindowAdd::Added)
+    }
+
+    pub(super) fn remove_window(&mut self, key: &'static str) {
+        let Some(window) = self.windows.remove(key) else {
+            return;
+        };
+        self.hwnds.remove(&(window.hwnd().0 as isize));
+        // DestroyWindow 会同步派发 WM_DESTROY 并可能激活其它窗口；整个销毁
+        // 期间清除所有窗口过程的宿主地址。外层已抑制路由时不要提前恢复。
+        let pointer = self.dispatching.filter(|_| !self.routing_suppressed);
+        if pointer.is_some() {
+            for hwnd in self.routing_hwnds(Some(window.hwnd())) {
+                unsafe {
+                    SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
+                }
+            }
+        }
+        // 关闭窗口即清空它的 action 队列；已经克隆发布单元的 provider 也
+        // 不能看到关闭前排队、关闭后执行的动作。
+        window.accessibility.clear();
+        window.kill_timer();
+        self.update_wake_target();
+        drop(window);
+        if let Some(pointer) = pointer {
+            for hwnd in self.routing_hwnds(None) {
+                unsafe {
+                    SetWindowLongPtrW(hwnd, GWLP_USERDATA, pointer as isize);
+                }
+            }
+        }
+        // 销毁期间的激活/重绘消息被跳过；让存活窗口在下一帧重绘。
+        self.mark_all_windows_dirty();
+    }
+
+    /// 按 runtime 的窗口修订号增删窗口条目，并同步原生可见性。
+    pub(super) fn sync_windows(&mut self) -> Result<(), HostError> {
+        let revision = self.runtime.window_revision();
+        if revision != self.revision {
+            let infos = self.runtime.windows();
+            let live: BTreeMap<&'static str, WindowInfo> =
+                infos.iter().map(|info| (info.spec.key(), *info)).collect();
+            for key in self.windows.keys().copied().collect::<Vec<_>>() {
+                let current = live
+                    .get(key)
+                    .is_some_and(|info| self.windows[key].ctx == info.window);
+                if !current {
+                    self.remove_window(key);
+                }
+            }
+            let mut deferred = false;
+            for info in &infos {
+                if !self.windows.contains_key(info.spec.key())
+                    && self.add_window(info)? == WindowAdd::Deferred
+                {
+                    deferred = true;
+                    break;
+                }
+            }
+            // 只有全部窗口都就绪才提交修订号；失败或推迟时下一次同步会重试。
+            if !deferred {
+                self.revision = revision;
+            }
+        }
+        self.sync_visibility();
+        self.sync_enabled()?;
+        self.sync_drop_targets()?;
+        self.sync_accessibility();
+        self.update_wake_target();
+        self.sync_tray()?;
+        Ok(())
+    }
+
+    /// 运行时可见性与 native `ShowWindow` 状态对齐；隐藏模式从不显示窗口。
+    pub(super) fn sync_visibility(&mut self) {
+        for (key, show) in self.desired_visibility() {
+            self.set_native_visible(key, show);
+        }
+    }
+
+    /// 每个原生窗口应有的可见性；隐藏的运行时窗口与 CI 隐藏模式都是 false。
+    pub(super) fn desired_visibility(&self) -> Vec<(&'static str, bool)> {
+        let visible: BTreeMap<&'static str, bool> = self
+            .runtime
+            .windows()
+            .into_iter()
+            .map(|info| (info.spec.key(), info.visible))
+            .collect();
+        self.windows
+            .keys()
+            .map(|key| {
+                (
+                    *key,
+                    self.show_windows && visible.get(key).copied().unwrap_or(false),
+                )
+            })
+            .collect()
+    }
+
+    /// 切换一个窗口的原生可见性；刷新期间清空 USERDATA，避免 ShowWindow
+    /// 同步派发的焦点/尺寸消息重入正被借出的宿主。
+    pub(super) fn set_native_visible(&mut self, key: &'static str, show: bool) {
+        let Some(window) = self.windows.get(key) else {
+            return;
+        };
+        if window.native.shown == show {
+            return;
+        }
+        let hwnd = window.hwnd();
+        // ShowWindow 会同步派发激活/焦点消息给同进程的其它窗口；整个调用期间
+        // 清除所有窗口过程的宿主地址，避免重入正在借出的 Host。
+        self.without_routing(None, |_| {
+            // 安全：HWND 由窗口条目持有。
+            unsafe {
+                let _ = ShowWindow(hwnd, if show { SW_SHOW } else { SW_HIDE });
+                if !show && GetCapture() == hwnd {
+                    let _ = ReleaseCapture();
+                }
+            }
+        });
+        let Some(window) = self.windows.get_mut(key) else {
+            return;
+        };
+        window.native.shown = show;
+        window.wheel.reset();
+        // 隐藏保留焦点与偏移；显示按 ADR 不触发显露，因此丢弃待处理请求。
+        window.reveal_requested = false;
+        window.paint_requested = true;
+        if !show {
+            window.clear_pointer_transients();
+        }
+        // 路由关闭期间其它窗口可能收到但跳过了重绘消息；统一标记后重绘。
+        self.mark_all_windows_dirty();
+    }
+
+    /// 把原生启用状态对齐到运行时输入仲裁；待决关闭的父窗口被禁用。
+    pub(super) fn sync_enabled(&mut self) -> Result<(), HostError> {
+        let states: Vec<(&'static str, bool)> = self
+            .windows
+            .iter()
+            .map(|(key, window)| (*key, self.runtime.window_accepts_input(window.ctx)))
+            .collect();
+        for (key, enabled) in states {
+            self.set_native_enabled(key, enabled)?;
+        }
+        Ok(())
+    }
+
+    /// 切换一个窗口的原生启用状态；禁用前取消 IME 组合并清除指针瞬态。
+    pub(super) fn set_native_enabled(
+        &mut self,
+        key: &'static str,
+        enabled: bool,
+    ) -> Result<(), HostError> {
+        let Some(window) = self.windows.get(key) else {
+            return Ok(());
+        };
+        if window.enabled == enabled {
+            return Ok(());
+        }
+        if !enabled && self.runtime.window_visible(window.ctx) {
+            self.with_window(key, |host, window| host.cancel_compositions(window))?;
+        }
+        let Some(hwnd) = self.windows.get(key).map(WindowHost::hwnd) else {
+            return Ok(());
+        };
+        // EnableWindow 可能同步派发焦点/启用消息；调用期间禁止路由。
+        self.without_routing(None, |_| unsafe {
+            let _ = EnableWindow(hwnd, enabled);
+        });
+        let Some(window) = self.windows.get_mut(key) else {
+            return Ok(());
+        };
+        window.enabled = enabled;
+        if !enabled {
+            window.clear_pointer_transients();
+        }
+        self.mark_all_windows_dirty();
+        Ok(())
+    }
+
+    pub(super) fn update_wake_target(&self) {
+        let target = self
+            .windows
+            .values()
+            .next()
+            .map(WindowHost::hwnd)
+            // 常驻会话在零窗口时仍要交付应用任务；托盘 HWND 是唯一的消息入口。
+            .or_else(|| self.tray.as_ref().map(|tray| tray.window.hwnd));
+        let changed = self.wake.set_target(target);
+        // 有唤醒在途而目标被销毁时，把那条唤醒转投到仍存活的窗口；
+        // 否则 pending 会永远为 true，后续完成不再投递。
+        if changed
+            && self.wake.is_pending()
+            && let Some(target) = target
+            && unsafe { PostMessageW(Some(target), host_message::WAKE, WPARAM(0), LPARAM(0)) }
+                .is_err()
+        {
+            self.wake.observed();
+        }
+        // 丢失消息也跟随当前目标；旧目标上的在途消息可能随窗口销毁而丢失，
+        // 因此换目标时释放合并标志，只在等待重建时向新目标重发。
+        let loss_target_changed = self.loss.set_target(target);
+        if loss_target_changed {
+            self.loss.observed();
+            // `AwaitingPresent` 若仍是同一丢失序号，只需要等首次呈现；
+            // 新序号才代表重建后的设备又丢了。
+            let needs_rebuild = self.loss_phase != LossPhase::AwaitingPresent
+                || self.loss.epoch() != self.loss_epoch;
+            if self.loss.is_lost() && needs_rebuild {
+                self.loss.post_from_host(self.device_generation);
+            }
+        }
+    }
+
+    /// 逐窗口比较最新快照与瞬时重绘请求；只重绘确有变化的窗口。
+    ///
+    /// 运行时呈现版本没有变化时复用缓存快照：滚动、hover、pressed 与 caret
+    /// 闪烁都是宿主瞬态，不重建运行时快照，也不复制它。
+    pub(super) fn repaint_changed_windows(&mut self) -> Result<(), HostError> {
+        for key in self.windows.keys().copied().collect::<Vec<_>>() {
+            let Some(window) = self.windows.get(&key) else {
+                continue;
+            };
+            let revision = self
+                .runtime
+                .presentation_revision_of(window.ctx)
+                .unwrap_or(window.snapshot_revision);
+            if window.last_snapshot.is_some() && window.snapshot_revision == revision {
+                if window.paint_requested {
+                    self.with_window(key, |host, window| host.render_cached(window))?;
+                }
+                continue;
+            }
+            let ctx = window.ctx;
+            let requested = window.paint_requested;
+            let snapshot = match self.runtime.presentation_of(ctx) {
+                Ok(snapshot) => snapshot,
+                // 隐藏窗口不呈现；保留 paint_requested，显示后再绘制。
+                Err(_) => continue,
+            };
+            let unchanged = !requested
+                && self
+                    .windows
+                    .get(&key)
+                    .and_then(|window| window.last_snapshot.as_ref())
+                    == Some(&snapshot);
+            if unchanged {
+                continue;
+            }
+            let composing = focused_composition(&snapshot);
+            self.with_window(key, |host, window| {
+                // 快照已在上面提交外部 reset；先让 OS IME 与运行时组合状态一致，
+                // 再呈现这一帧。
+                host.reconcile_ime_composition(window, composing);
+                host.render_window(window, snapshot)
+            })?;
+        }
+        Ok(())
+    }
+}
+
+impl WindowHost {
+    pub(super) fn new(
+        native: NativeWindow,
+        menu: Option<WindowMenu>,
+        ctx: WindowCtx,
+        title: String,
+        surface: wgpu::Surface<'static>,
+        surface_config: wgpu::SurfaceConfiguration,
+        blink_timer: Option<usize>,
+    ) -> Self {
+        let accessibility = Arc::new(WindowAccessibility::new(
+            native.hwnd,
+            ctx.runtime_id(),
+            ctx.activation_id(),
+        ));
+        Self {
+            surface: Some(surface),
+            surface_config,
+            drop_target: None,
+            native,
+            menu,
+            ctx,
+            scene: None,
+            pointer: None,
+            click_count: 1,
+            pressed_hit: None,
+            hovered: None,
+            pressed: None,
+            pressed_dblclick: None,
+            release_capture: false,
+            tracking_leave: false,
+            keyboard_modality: false,
+            pending_high_surrogate: None,
+            char_suppression: None,
+            caret_visible: true,
+            blink_timer,
+            close_requested: false,
+            enabled: true,
+            scroll_offset: 0,
+            wheel: WheelScroll::from_system(),
+            last_viewport: None,
+            env_generation: 0,
+            interaction: InteractionPaths::default(),
+            preserve_press_on_next_rebuild: false,
+            scrollbar_drag: None,
+            reveal_requested: false,
+            defer_row_window_sync: false,
+            paint_requested: true,
+            last_snapshot: None,
+            snapshot_revision: 0,
+            title,
+            accessibility,
+            accessibility_ids: AccessibilityIds::new(),
+            #[cfg(test)]
+            os_composition: None,
+            #[cfg(test)]
+            ime_cancel_notifications: 0,
+            #[cfg(test)]
+            foreground: None,
+        }
+    }
+
+    pub(super) fn kill_timer(&self) {
+        if let Some(timer) = self.blink_timer {
+            // 安全：定时器属于本窗口；重复销毁安全。
+            unsafe {
+                let _ = KillTimer(Some(self.hwnd()), timer);
+            }
+        }
+    }
+
+    /// 指针瞬态在隐藏、禁用或销毁后不能残留。
+    pub(super) fn clear_pointer_transients(&mut self) {
+        self.pointer = None;
+        self.click_count = 1;
+        self.pressed_hit = None;
+        self.hovered = None;
+        self.pressed = None;
+        self.pressed_dblclick = None;
+        self.scrollbar_drag = None;
+        self.release_capture = false;
+        self.tracking_leave = false;
+    }
+}
+
+/// caret 闪烁定时器；OS 原生编辑控件的缺省周期约为 530ms。
+pub(super) const CARET_BLINK_TIMER: usize = 1;
+pub(super) const CARET_BLINK_MS: u32 = 530;
+
+/// 一次闪烁后的 caret 可见性：只有聚焦输入、非组合且窗口在前台时才翻转；
+/// 其他情况保持可见，避免 caret 停在该隐藏的状态。
+pub(super) const fn blinked(
+    current: bool,
+    focused: bool,
+    composing: bool,
+    foreground: bool,
+) -> bool {
+    if focused && !composing && foreground {
+        !current
+    } else {
+        true
+    }
+}
