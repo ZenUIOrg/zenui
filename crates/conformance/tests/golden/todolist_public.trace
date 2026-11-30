@@ -1,0 +1,41 @@
+zenui conformance golden v1
+scenario=todolist-public-api
+
+[step 01 empty]
+  texts=0 remaining|Seed|Toggle B|Filter Active|Filter All|Reorder|Delete A|Clear Done|Insert D
+  rows=0 nodes=19 revision=1 live_signals=1 live_memos=2 unmounts=0
+
+[step 02 seed]
+  texts=3 remaining|Seed|Toggle B|Filter Active|Filter All|Reorder|Delete A|Clear Done|Insert D|A:open|B:open|C:open
+  rows=3 nodes=25 revision=2 live_signals=1 live_memos=2 unmounts=0
+
+[step 03 toggle-b]
+  texts=2 remaining|Seed|Toggle B|Filter Active|Filter All|Reorder|Delete A|Clear Done|Insert D|A:open|B:open|C:open
+  rows=3 nodes=25 revision=3 live_signals=1 live_memos=2 unmounts=0
+
+[step 04 filter-active]
+  texts=2 remaining|Seed|Toggle B|Filter Active|Filter All|Reorder|Delete A|Clear Done|Insert D|A:open|C:open
+  rows=2 nodes=23 revision=4 live_signals=1 live_memos=2 unmounts=1
+
+[step 05 reorder]
+  texts=2 remaining|Seed|Toggle B|Filter Active|Filter All|Reorder|Delete A|Clear Done|Insert D|C:open|A:open
+  rows=2 nodes=23 revision=5 live_signals=1 live_memos=2 unmounts=1
+
+[step 06 delete-a]
+  texts=1 remaining|Seed|Toggle B|Filter Active|Filter All|Reorder|Delete A|Clear Done|Insert D|C:open
+  rows=1 nodes=21 revision=6 live_signals=1 live_memos=2 unmounts=2
+
+[step 07 clear-done]
+  texts=1 remaining|Seed|Toggle B|Filter Active|Filter All|Reorder|Delete A|Clear Done|Insert D|C:open
+  rows=1 nodes=21 revision=6 live_signals=1 live_memos=2 unmounts=2
+
+[step 08 insert-d]
+  texts=2 remaining|Seed|Toggle B|Filter Active|Filter All|Reorder|Delete A|Clear Done|Insert D|C:open|D:open
+  rows=2 nodes=23 revision=7 live_signals=1 live_memos=2 unmounts=2
+
+[step 09 filter-all]
+  texts=2 remaining|Seed|Toggle B|Filter Active|Filter All|Reorder|Delete A|Clear Done|Insert D|C:open|D:open
+  rows=2 nodes=23 revision=7 live_signals=1 live_memos=2 unmounts=2
+
+[summary]
+  steps=9 rows=2 nodes=23 revision=7 unmounts=2
