@@ -555,11 +555,6 @@ impl CommittedFrameBaseline {
             diff
         })
     }
-
-    /// 任一树在收尾里提交了不同的已提交呈现。
-    fn changed_since(&self) -> bool {
-        self.diff_since(None).moved
-    }
 }
 
 /// 两次已提交影子之间与 turn 报告有关的差异。
@@ -630,14 +625,6 @@ fn live_routed_frame(
     let moved =
         frame.moved || frame.focus_changed || frame.caret_changed || frame.composition_changed;
     (frame, moved)
-}
-
-/// turn 结束时把初始指纹与当前树的差异写进报告。
-fn finish_reveal(report: &mut TurnReport, tree: Option<TreeSlot>, before: Option<&RevealProbe>) {
-    if let (Some(tree), Some(before)) = (tree, before) {
-        let after = with_state(|state| state.reveal_probe(tree));
-        report.set_reveal(RevealProbe::diff(before, &after));
-    }
 }
 
 /// 窗口命令与拖放没有单一目标树；flush 可能结算任一树的焦点，因此取全部
@@ -920,7 +907,8 @@ impl TurnReport {
     /// 失败的 turn 会保留未发布的组合移除、文本编辑或复选切换，值阶段的
     /// 模型写入也可能等到之后的收尾才发布；真正提交这些帧的 turn 按提交
     /// 置位，即使变化在被处理或编辑的元素之外（包括另一个窗口的树）。
-    /// `reveal` 也只来自这些已提交帧。
+    /// `reveal` 也只来自同一份已提交影子：普通 turn 与焦点命令都不再用
+    /// 派发前后的本地探针补充或覆盖位置标志。
     ///
     /// 处理器写入只按真实传播到已挂载绑定的值失效（直接消费者，或 memo 链
     /// 每一跳重算出不同值并命中绑定）与本 runtime 观察到的 Store 非空提交
@@ -932,10 +920,10 @@ impl TurnReport {
     ///
     /// 文本编辑的 handler panic 会放弃尚未结算的本地编辑：受控输入由 `value`
     /// 绑定还原，帧不变则不置位；没有 `value` 绑定的输入保留并提交已输入的
-    /// 文本，按帧差异置位。`input()` 的外部替换在 panic 时不会被撤销，绑定
-    /// 丢弃的替换按提交后的完整帧判定。`value={once(...)}` 同样是文本值绑定：
-    /// panic 回滚恢复 turn 前帧，随后的收尾把编辑器对齐到字面值，已输入但
-    /// 未提交的文本因此被替换。
+    /// 文本，按已提交帧差异置位。`input()` 的外部替换在 panic 时不会被撤销，
+    /// 绑定丢弃或对齐回已提交帧的替换/编辑按已提交影子判定，帧相同则保持
+    /// 静默。`value={once(...)}` 同样是文本值绑定：panic 回滚恢复 turn 前帧，
+    /// 随后的收尾把编辑器对齐到字面值，已输入但未提交的文本因此被替换。
     ///
     /// 这是“提交了一个不同帧”的信号，不是逐像素的呈现 diff：处理器写入后
     /// 又提交一帧等值呈现仍算变化。需要精确内容比较的宿主要读取已提交的
@@ -956,7 +944,7 @@ impl TurnReport {
         self.reveal = reveal;
     }
 
-    /// 并入额外的显露标志；已提交影子给出的位置变化不覆盖本地探针的结果。
+    /// 并入已提交影子给出的显露标志；与报告里已有的标志取并集。
     fn merge_reveal(&mut self, reveal: RevealFlags) {
         self.reveal.merge(reveal);
     }
@@ -6058,18 +6046,6 @@ impl TextFrame {
                 .map(|composition| composition.preedit.clone()),
         }
     }
-
-    /// 从编辑快照构造帧；文本编辑与整体替换都会被组合中门禁拒绝，
-    /// preedit 因此为空。
-    fn of_snapshot(snapshot: &TextSnapshot) -> Self {
-        Self {
-            value: snapshot.value.clone(),
-            caret: snapshot.caret,
-            anchor: snapshot.anchor,
-            selection: snapshot.selection.filter(|(start, end)| start != end),
-            preedit: None,
-        }
-    }
 }
 
 /// 当前仍挂载的输入帧；槽位已卸载或复用时不读取旧本地状态。
@@ -6240,16 +6216,6 @@ fn restore_caret_frame(state: &mut State, baseline: &CaretBaseline) {
         editor.clamp_offsets();
     }
     state.restore_tree_dirty(baseline.dirty);
-}
-
-/// 提交后的完整帧是否不同于 turn 前快照；输入已卸载时视为不同。
-fn text_frame_differs(
-    state: &mut State,
-    node: NodeId,
-    element: usize,
-    before: &TextSnapshot,
-) -> bool {
-    text_frame(state, node, element).is_none_or(|after| TextFrame::of_snapshot(before) != after)
 }
 
 /// 文本输入是否有只读的 `value` 绑定。
@@ -12263,7 +12229,6 @@ impl Runtime {
                 return Ok(TurnReport::default());
             }
             let tree = with_state(|state| state.tree_for_element(element));
-            let reveal_before = tree.map(|tree| with_state(|state| state.reveal_probe(tree)));
             // 收尾 flush 可能发布早先失败 turn 保留的帧；turn 开始时的已提交
             // 影子才是宿主看到的上一次提交。
             let frames = CommittedFrameBaseline::capture();
@@ -12308,11 +12273,12 @@ impl Runtime {
             let handler_wrote = with_state(State::write_witness) != writes_before;
             // 嵌套默认可能已经提交了整个 turn，使收尾只剩零 revision 差；
             // 处理器自己的可见写入仍随那次提交进入呈现。等值对齐与恢复的
-            // 相同帧没有影子差异，保持沉默。
-            if frames.changed_since() || (turn_committed && handler_wrote) {
+            // 相同帧没有影子差异，保持沉默。reveal 同样只取已提交帧。
+            let diff = frames.diff_since(tree);
+            if diff.moved || (turn_committed && handler_wrote) {
                 report.mark_changed();
             }
-            finish_reveal(&mut report, tree, reveal_before.as_ref());
+            report.merge_reveal(diff.reveal);
             Ok(report)
         })
     }
@@ -12355,7 +12321,6 @@ impl Runtime {
                 return Ok(TurnReport::default());
             }
             let tree = with_state(|state| state.tree_for_element(hit_element));
-            let reveal_before = tree.map(|tree| with_state(|state| state.reveal_probe(tree)));
             // 收尾 flush 可能发布早先失败 turn 保留的帧；turn 开始时的已提交
             // 影子才是宿主看到的上一次提交。
             let frames = CommittedFrameBaseline::capture();
@@ -12421,11 +12386,13 @@ impl Runtime {
             // 的收尾看不到 revision 差；处理器自己的可见写入仍随那次提交
             // 进入呈现，按本 turn 的 revision 水位补报。同一收尾发布的保留
             // 帧按已提交影子差异置位；等值对齐与恢复的相同帧保持沉默。
+            // reveal 同样只取已提交帧。
             let turn_committed = with_state(|state| state.next_tree_revision) != revision_before;
-            if frames.changed_since() || (turn_committed && handler_wrote) {
+            let diff = frames.diff_since(tree);
+            if diff.moved || (turn_committed && handler_wrote) {
                 report.mark_changed();
             }
-            finish_reveal(&mut report, tree, reveal_before.as_ref());
+            report.merge_reveal(diff.reveal);
             Ok(report)
         })
     }
@@ -12636,11 +12603,12 @@ impl Runtime {
                 focusable.map(|element| with_state(|state| state.elements[element].id));
             let tree = with_state(|state| state.tree_for_element(element))
                 .ok_or(DispatchError::StaleNode(node))?;
-            let before = with_state(|state| state.reveal_probe(tree));
-            let revision = self.tree_revision(tree);
             // 收尾 flush 可能发布早先失败 turn 保留的帧；turn 开始时的已提交
             // 影子才是宿主看到的上一次提交。
             let frames = CommittedFrameBaseline::capture();
+            // 焦点/blur 处理器的可见写入可能落在别的树；写入证据只在本次
+            // turn 确实提交过任何树时计入，不能只看被按压树的 revision。
+            let revision_before = with_state(|state| state.next_tree_revision);
             let writes_before = with_state(State::write_witness);
             let baseline = self.focus_baseline(tree, focusable);
             let mut report = TurnReport::default();
@@ -12687,10 +12655,12 @@ impl Runtime {
                         changed
                     });
                     if changed {
+                        // caret 落位先提交，让收尾的对账以它为基线；这次
+                        // 提交是否构成呈现变化由 turn 开始时的已提交影子
+                        // 判定，本地 caret 的移动本身不是证据。
                         if let Some(key) = with_state(|state| state.tree_for_element(focusable)) {
                             with_state(|state| state.commit_tree_revision(key));
                         }
-                        report.mark_changed();
                     }
                 }
             }
@@ -12701,21 +12671,21 @@ impl Runtime {
             } else {
                 self.finish_turn_plain(&mut report);
             }
-            // 只有提交了新 revision 的树才请求显露：刷新已经运行并失败时
-            // `refresh_tree_once` 仍提交焦点/caret 所在的树；刷新之前的失败
-            // （settle/fault）没有新快照，宿主的已提交帧仍是旧的。提交之后
-            // 才报错的收尾同样算这次提交。caret 只在 flush 成功时落位，
-            // 失败路径没有额外的 caret 变化。
-            let committed = self.tree_revision(tree) != revision;
+            // 刷新已经运行并失败时 `refresh_tree_once` 仍提交焦点/caret
+            // 所在的树；刷新之前的失败（settle/fault）没有新快照，宿主的
+            // 已提交帧仍是旧的。提交之后才报错的收尾同样算这次提交。
+            // caret 只在 flush 成功时落位，失败路径没有额外的 caret 变化。
+            let turn_committed = with_state(|state| state.next_tree_revision) != revision_before;
             let handler_wrote = with_state(State::write_witness) != writes_before;
             // 同一收尾在任一树里发布的保留帧也是呈现变化；处理器写入仍是
-            // 纯文本等影子之外内容的呈现变化证据。
-            if frames.changed_since() || (committed && handler_wrote) {
+            // 纯文本等影子之外内容的呈现变化证据，只在本次 turn 确实提交过
+            // 时计入。reveal 只取已提交帧：caret 落位已由上面的提交进入
+            // 影子，本地 caret 的移动不另置位。
+            let diff = frames.diff_since(Some(tree));
+            if diff.moved || (turn_committed && handler_wrote) {
                 report.mark_changed();
             }
-            if committed {
-                finish_reveal(&mut report, Some(tree), Some(&before));
-            }
+            report.merge_reveal(diff.reveal);
             Ok(report)
         })
     }
@@ -12731,20 +12701,8 @@ impl Runtime {
     ) -> Result<TurnReport, DispatchError> {
         let state = self.state.clone();
         context::install(&state, || {
-            let tree = match target {
-                EventTarget::Node(node) => with_state(|state| {
-                    state
-                        .element_for_node(node)
-                        .ok()
-                        .and_then(|element| state.tree_for_element(element))
-                }),
-                EventTarget::Window(window) => Some(TreeSlot::Window(window.key)),
-                EventTarget::App => None,
-            };
-            let before = tree.map(|tree| with_state(|state| state.reveal_probe(tree)));
-            let revision = tree.map(|tree| self.tree_revision(tree));
             // `Some` 表示这次 keydown 走了普通路由：reveal 由已提交影子
-            // 判定；`None` 是组合中的直接处理，沿用派发前后的本地探针。
+            // 判定；`None` 是组合中的直接处理，已经在内层按同一影子合并。
             let (mut report, frame) = match target {
                 EventTarget::Node(node) => {
                     let element = with_state(|state| state.element_for_node(node))?;
@@ -12807,33 +12765,16 @@ impl Runtime {
                 }
                 EventTarget::App => (TurnReport::default(), None),
             };
-            // 与焦点命令相同：只有提交了新 revision 的树才请求显露；刷新
-            // 之前的失败没有新快照，宿主的已提交帧仍是旧的。
-            let committed = match (tree, revision) {
-                (Some(tree), Some(revision)) => self.tree_revision(tree) != revision,
-                _ => true,
-            };
-            if committed {
-                match frame {
-                    // 路由 keydown 的显露只看两次提交之间的差异：派发前的
-                    // 本地帧可能带着失败的 turn 留下的未发布位置（失败的
-                    // 组合取消、保留的文本编辑），不能作为比较基线。节点
-                    // 目标的 caret 默认还可以移动未持有焦点的输入，已提交
-                    // 的 caret/组合变化一并并入报告。
-                    Some(frame) => {
-                        let mut reveal = report.reveal();
-                        reveal.merge(frame.reveal());
-                        report.set_reveal(reveal);
-                    }
-                    // 组合中的直接处理与 App 目标仍按派发前后的本地探针；
-                    // 直接处理已经按已提交帧写进报告的显露标志合并回结果，
-                    // 不在本地探针的覆盖里丢失。
-                    None => {
-                        let settled = report.reveal();
-                        finish_reveal(&mut report, tree, before.as_ref());
-                        report.merge_reveal(settled);
-                    }
-                }
+            // 路由 keydown 的显露只看两次提交之间的差异：派发前的本地帧
+            // 可能带着失败的 turn 留下的未发布位置（失败的组合取消、保留
+            // 的文本编辑），不能作为比较基线。节点目标的 caret 默认还可以
+            // 移动未持有焦点的输入，已提交的 caret/组合变化一并并入报告。
+            // 组合中的直接处理已在 `keydown_node_inner` 里按已提交影子合并，
+            // App 目标没有树；两者都不再补充本地探针。
+            if let Some(frame) = frame {
+                let mut reveal = report.reveal();
+                reveal.merge(frame.reveal());
+                report.set_reveal(reveal);
             }
             Ok(report)
         })
@@ -13329,10 +13270,10 @@ impl Runtime {
     /// label 助手的整体值替换；视为外部替换并清空该输入的撤销/重做历史。
     ///
     /// 它仍然派发一次 `on:input`，应用模型保持值的权威；handler 错误与 panic
-    /// 进入返回的 turn 报告。`changed`/`reveal` 比较收尾提交后的完整帧与
-    /// turn 前帧：绑定丢弃的替换只有连 caret/selection 都还原时才静默，
-    /// 整体替换（包括等值替换）移动的 caret 是已提交的呈现变化。收尾在
-    /// 刷新之前失败时替换从未发布，本地帧回到 turn 前值。
+    /// 进入返回的 turn 报告。`changed`/`reveal` 只与 turn 开始时的已提交
+    /// 影子比较：绑定丢弃的替换、被对齐回已提交帧的保留本地状态与整体
+    /// 替换（包括等值替换）移动的已提交 caret 都由这次提交的帧差判定。
+    /// 收尾在刷新之前失败时替换从未发布，本地帧回到 turn 前值。
     pub fn input(&mut self, label: &str, value: &str) -> Result<TurnReport, MountError> {
         let _turn = self
             .begin_direct_turn()
@@ -13353,15 +13294,12 @@ impl Runtime {
                 return Err(MountError::Component("text input is composing"));
             }
             let tree = with_state(|state| state.tree_for_element(element));
-            let reveal_before = tree.map(|tree| with_state(|state| state.reveal_probe(tree)));
             // 收尾 flush 可能发布别的输入早先失败的 turn 保留的帧；turn 开始
             // 时的已提交影子才是宿主看到的上一次提交。
             let frames = CommittedFrameBaseline::capture();
             // 外部整体替换先写本地值；受控绑定可能在收尾里把它对齐回原值。
-            // turn 前的本地帧就是宿主已提交的帧：成功的收尾会让本地状态与
-            // 绑定对齐，失败的收尾在下面恢复它。比较完整帧（值、caret、
-            // anchor、selection、preedit）而不是只比较文本，因为整体替换会
-            // 移动 caret，等值替换也可能移动它。
+            // turn 前的本地帧只用于未提交收尾的恢复（值、caret、anchor 与
+            // selection），不是 changed/reveal 的比较基线。
             let before = with_state(|state| match state.element_local(element) {
                 LocalState::TextInput(editor) => Some(TextSnapshot {
                     value: editor.value.clone(),
@@ -13397,11 +13335,6 @@ impl Runtime {
             with_state(|state| state.phase = Phase::Idle);
             // 处理器写入证据在收尾 flush 之后比较：memo 链的后续跳在 flush
             // 里重算，提前比较会漏掉它们。
-            let frame_differs = || {
-                before.as_ref().is_some_and(|before| {
-                    with_state(|state| text_frame_differs(state, node, element, before))
-                })
-            };
             let restore_failed = |before: &Option<TextSnapshot>| {
                 if let Some(before) = before {
                     with_state(|state| restore_text_frame(state, node, element, before, dirty));
@@ -13425,27 +13358,27 @@ impl Runtime {
                 let committed = finish.committed;
                 let handler_wrote = with_state(State::write_witness) != writes_before;
                 let diff = frames.diff_since(tree);
-                if diff.moved || (committed && (handler_wrote || frame_differs())) {
+                // 已提交影子是唯一的变化证据；处理器写入是影子之外的
+                // 纯文本/属性内容的证据。reveal 只取已提交帧。
+                if diff.moved || (committed && handler_wrote) {
                     report.mark_changed();
-                    finish_reveal(&mut report, tree, reveal_before.as_ref());
-                    report.merge_reveal(diff.reveal);
                 }
+                report.merge_reveal(diff.reveal);
                 return Ok(report);
             }
-            // 只有收尾提交了新 revision，且完整已提交帧不同于 turn 前，
+            // 只有收尾提交了新 revision，且已提交影子不同于 turn 开始，
             // 或处理器写入了已挂载的可见状态，才是呈现变化。绑定丢弃的
-            // 替换若连 caret/selection 都与 turn 前相同，就保持静默。
+            // 替换与对齐回已提交帧的保留本地状态都保持静默。
             let committed = self.finish_turn_committed(&mut report);
             if !committed {
                 restore_failed(&before);
             }
             let handler_wrote = with_state(State::write_witness) != writes_before;
             let diff = frames.diff_since(tree);
-            if diff.moved || (committed && (handler_wrote || frame_differs())) {
+            if diff.moved || (committed && handler_wrote) {
                 report.mark_changed();
-                finish_reveal(&mut report, tree, reveal_before.as_ref());
-                report.merge_reveal(diff.reveal);
             }
+            report.merge_reveal(diff.reveal);
             Ok(report)
         })
     }
@@ -13637,11 +13570,11 @@ impl Runtime {
     ) -> Result<TurnReport, DispatchError> {
         with_state(|state| state.require_editable_text_input(node, element, operation))?;
         let tree = with_state(|state| state.tree_for_element(element));
-        let reveal_before = tree.map(|tree| with_state(|state| state.reveal_probe(tree)));
         // 收尾 flush 可能发布早先失败 turn 保留的帧：受控输入把编辑写回
         // 原值、等值替换丢弃时，本元素的完整帧可能不变，但同一棵树（或
         // 另一棵树）的保留帧会在这份 flush 里进入呈现。turn 开始时的已
-        // 提交影子才是宿主看到的上一次提交。
+        // 提交影子才是宿主看到的上一次提交，也是 changed/reveal 的唯一
+        // 比较基线；本地 turn 前帧只用于未提交收尾的恢复。
         let frames = CommittedFrameBaseline::capture();
         let (before, caret, selection) = with_state(|state| {
             let LocalState::TextInput(editor) = state.element_local(element) else {
@@ -13669,9 +13602,9 @@ impl Runtime {
             Edit::Replace(_) | Edit::Backspace | Edit::DeleteForward => EditKind::Boundary,
         };
         let Some(outcome) = text_edit::apply(&before.value, caret, selection, edit) else {
+            // 归约器判定为无操作：本地帧与已提交帧都不动，不请求显露。
             let mut report = TurnReport::default();
             self.drain_turn_state(&mut report);
-            finish_reveal(&mut report, tree, reveal_before.as_ref());
             return Ok(report);
         };
         let text_edit::EditOutcome {
@@ -13717,16 +13650,13 @@ impl Runtime {
             }
             self.drain_turn_state(&mut report);
             // 处理器证据在收尾 flush 之后比较：memo 链的后续跳只在 flush
-            // 里重算，提前比较会漏掉它们。
+            // 里重算，提前比较会漏掉它们。已提交影子是唯一的变化证据。
             let handler_wrote = with_state(State::write_witness) != writes_before;
-            let frame_changed =
-                with_state(|state| text_frame_differs(state, node, element, &before));
             let diff = frames.diff_since(tree);
-            if diff.moved || (finish.committed && (handler_wrote || frame_changed)) {
+            if diff.moved || (finish.committed && handler_wrote) {
                 report.mark_changed();
-                finish_reveal(&mut report, tree, reveal_before.as_ref());
-                report.merge_reveal(diff.reveal);
             }
+            report.merge_reveal(diff.reveal);
             return Ok(report);
         }
         let finish = self.finish_command_changed();
@@ -13740,16 +13670,13 @@ impl Runtime {
             // 仍会把它分类成 ExternalReset），不在这里回滚。
             let diff = frames.diff_since(tree);
             if finish.committed {
-                // 提交帧与 turn 前相同（受控绑定把编辑写回原值、caret 也
-                // 没有移动）时，提交本身不是呈现变化。
+                // 提交帧与 turn 开始时的已提交帧相同（受控绑定把编辑写回
+                // 原值、caret 也没有移动）时，提交本身不是呈现变化。
                 let handler_wrote = with_state(State::write_witness) != writes_before;
-                let frame_changed =
-                    with_state(|state| text_frame_differs(state, node, element, &before));
-                if diff.moved || handler_wrote || frame_changed {
+                if diff.moved || handler_wrote {
                     report.mark_changed();
-                    finish_reveal(&mut report, tree, reveal_before.as_ref());
-                    report.merge_reveal(diff.reveal);
                 }
+                report.merge_reveal(diff.reveal);
             }
             return Ok(report);
         }
@@ -13760,17 +13687,15 @@ impl Runtime {
                 clamp_local_edit(state, element);
             }
         });
-        // 编辑的本地状态已经标脏；提交后还要比较完整帧：受控绑定把编辑
-        // 写回原值且 caret 未移动时，已提交帧与 turn 前相同，不能报告变化。
+        // 编辑的本地状态已经标脏；变化证据只看 turn 开始时的已提交影子。
+        // 受控绑定把编辑写回原值且 caret 未移动时，已提交帧不变，保持静默。
         let handler_wrote = with_state(State::write_witness) != writes_before;
-        let frame_changed = with_state(|state| text_frame_differs(state, node, element, &before));
         self.record_text_edit(node, element, before, kind);
         let diff = frames.diff_since(tree);
-        if diff.moved || (committed && (handler_wrote || frame_changed)) {
+        if diff.moved || (committed && handler_wrote) {
             report.mark_changed();
-            finish_reveal(&mut report, tree, reveal_before.as_ref());
-            report.merge_reveal(diff.reveal);
         }
+        report.merge_reveal(diff.reveal);
         self.drain_turn_state(&mut report);
         Ok(report)
     }
@@ -13829,12 +13754,11 @@ impl Runtime {
             let element = with_state(|state| state.element_for_node(node))?;
             with_state(|state| state.require_editable_text_input(node, element, operation))?;
             let tree = with_state(|state| state.tree_for_element(element));
-            let reveal_before = tree.map(|tree| with_state(|state| state.reveal_probe(tree)));
             // 收尾 flush 可能发布早先失败 turn 保留的帧；turn 开始时的已提交
-            // 影子才是宿主看到的上一次提交。
+            // 影子才是宿主看到的上一次提交，也是 changed/reveal 的比较基线。
             let frames = CommittedFrameBaseline::capture();
-            // 派发前的已提交帧：失败的撤销/重做恢复到这里，收尾后也用它
-            // 判断提交帧是否真的不同（handler 可能先写绑定再返回 `Err`）。
+            // 派发的 turn 前本地帧：失败的撤销/重做恢复到这里，下一次派发
+            // 才从与本地状态一致的基线开始；它不是已提交帧的比较基线。
             let current = with_state(|state| {
                 text_snapshot(state.element_local(element))
                     .expect("require_editable_text_input validated the input")
@@ -13857,9 +13781,9 @@ impl Runtime {
                 .cloned()
             });
             let Some(entry) = entry else {
+                // 空历史栈是静默无操作：没有本地变化可提交，不请求显露。
                 let mut report = TurnReport::default();
                 self.drain_turn_state(&mut report);
-                finish_reveal(&mut report, tree, reveal_before.as_ref());
                 return Ok(report);
             };
             let target = match direction {
@@ -13927,17 +13851,14 @@ impl Runtime {
             let handler_wrote = with_state(State::write_witness) != writes_before;
             let diff = frames.diff_since(tree);
             if failed {
-                // 派发已被拒绝并恢复：本地状态回到提交前的值，收尾的提交
+                // 派发已被拒绝并恢复：本地状态回到派发前的值，收尾的提交
                 // 可能只是这次恢复的临时脏标记，不是呈现变化。handler 在
-                // 失败前写下的可见状态若随收尾提交，仍按已提交帧置位；
-                // 只有完整帧相同且没有写入证据时才保持沉默。收尾在同一
-                // flush 里发布的保留帧同样是呈现变化。
-                let frame_changed =
-                    with_state(|state| text_frame_differs(state, node, element, &current));
+                // 失败前写下的可见状态若随收尾提交，仍按写入证据置位；
+                // 只有已提交影子相同且没有写入证据时才保持沉默。收尾在
+                // 同一 flush 里发布的保留帧同样是呈现变化。
                 self.drain_turn_state(&mut report);
-                if diff.moved || (committed && (handler_wrote || frame_changed)) {
+                if diff.moved || (committed && handler_wrote) {
                     report.mark_changed();
-                    finish_reveal(&mut report, tree, reveal_before.as_ref());
                     report.merge_reveal(diff.reveal);
                 }
                 return Ok(report);
@@ -13969,10 +13890,10 @@ impl Runtime {
                 });
                 // 撤销/重做通过一次派发写回目标状态；收尾提交了不同的已
                 // 提交帧（本元素或同一 flush 里的保留帧）才是呈现变化。
+                // reveal 只取已提交帧。
                 if diff.moved || handler_wrote {
                     report.mark_changed();
                 }
-                finish_reveal(&mut report, tree, reveal_before.as_ref());
                 report.merge_reveal(diff.reveal);
             }
             self.drain_turn_state(&mut report);
@@ -14002,10 +13923,8 @@ impl Runtime {
                 state.require_enabled_text_input(node, element, NodeOperation::CompositionStart)
             })?;
             let tree = with_state(|state| state.tree_for_element(element));
-            let reveal_before = tree.map(|tree| with_state(|state| state.reveal_probe(tree)));
-            let revision = tree.map(|tree| self.tree_revision(tree));
             // 收尾 flush 可能发布早先失败 turn 保留的帧；turn 开始时的已提交
-            // 影子才是宿主看到的上一次提交。
+            // 影子才是宿主看到的上一次提交，也是 changed/reveal 的基线。
             let frames = CommittedFrameBaseline::capture();
             let (caret, selection) = with_state(|state| {
                 let LocalState::TextInput(editor) = state.element_local_mut(element) else {
@@ -14051,20 +13970,12 @@ impl Runtime {
             report.set_outcome(payload.is_consumed(), payload.prevents_default());
             with_state(|state| state.phase = Phase::Idle);
             let any_committed = self.finish_turn_committed(&mut report);
-            // 与 keydown/焦点命令相同：只有提交了新 revision 的树才请求显露。
-            let committed = match (tree, revision) {
-                (Some(tree), Some(revision)) => self.tree_revision(tree) != revision,
-                _ => true,
-            };
             let handler_wrote = with_state(State::write_witness) != writes_before;
             let diff = frames.diff_since(tree);
             if diff.moved || (any_committed && handler_wrote) {
                 report.mark_changed();
             }
-            if committed {
-                finish_reveal(&mut report, tree, reveal_before.as_ref());
-                report.merge_reveal(diff.reveal);
-            }
+            report.merge_reveal(diff.reveal);
             Ok(report)
         })
     }
@@ -14093,8 +14004,6 @@ impl Runtime {
                 state.require_enabled_text_input(node, element, NodeOperation::CompositionUpdate)
             })?;
             let tree = with_state(|state| state.tree_for_element(element));
-            let reveal_before = tree.map(|tree| with_state(|state| state.reveal_probe(tree)));
-            let revision = tree.map(|tree| self.tree_revision(tree));
             // 相同的 preedit 不标脏本元素；但收尾 flush 仍可能发布早先失败
             // turn 保留的帧，changed 必须与 turn 开始时的已提交影子比较。
             let frames = CommittedFrameBaseline::capture();
@@ -14152,20 +14061,12 @@ impl Runtime {
             report.set_outcome(payload.is_consumed(), payload.prevents_default());
             with_state(|state| state.phase = Phase::Idle);
             let any_committed = self.finish_turn_committed(&mut report);
-            // 与 keydown/焦点命令相同：只有提交了新 revision 的树才请求显露。
-            let committed = match (tree, revision) {
-                (Some(tree), Some(revision)) => self.tree_revision(tree) != revision,
-                _ => true,
-            };
             let handler_wrote = with_state(State::write_witness) != writes_before;
             let diff = frames.diff_since(tree);
             if diff.moved || (any_committed && handler_wrote) {
                 report.mark_changed();
             }
-            if committed {
-                finish_reveal(&mut report, tree, reveal_before.as_ref());
-                report.merge_reveal(diff.reveal);
-            }
+            report.merge_reveal(diff.reveal);
             Ok(report)
         })
     }
@@ -14199,7 +14100,6 @@ impl Runtime {
                 state.require_composing_text_input(node, element, NodeOperation::CompositionCommit)
             })?;
             let tree = with_state(|state| state.tree_for_element(element));
-            let probe_before = tree.map(|tree| with_state(|state| state.reveal_probe(tree)));
             // `require_composing_text_input` 保证这里一定有组合；`commit_composition`
             // 在派发任何处理器之前就取走了 preedit。因此只要收尾提交了新帧，
             // 这个帧必然包含 preedit 移除——放弃派发（处理器 panic）与提交
@@ -14239,7 +14139,6 @@ impl Runtime {
                     if diff.moved || handler_wrote {
                         report.mark_changed();
                     }
-                    finish_reveal(&mut report, tree, probe_before.as_ref());
                     report.merge_reveal(diff.reveal);
                 } else {
                     self.restore_unpublished_composition(node, element, baseline.as_ref());
@@ -14256,7 +14155,6 @@ impl Runtime {
                     if diff.moved || handler_wrote {
                         report.mark_changed();
                     }
-                    finish_reveal(&mut report, tree, probe_before.as_ref());
                     report.merge_reveal(diff.reveal);
                 } else {
                     self.restore_unpublished_composition(node, element, baseline.as_ref());
@@ -14277,7 +14175,6 @@ impl Runtime {
                 if diff.moved || handler_wrote {
                     report.mark_changed();
                 }
-                finish_reveal(&mut report, tree, probe_before.as_ref());
                 report.merge_reveal(diff.reveal);
             } else {
                 self.restore_unpublished_composition(node, element, baseline.as_ref());
@@ -14309,10 +14206,8 @@ impl Runtime {
                 state.require_composing_text_input(node, element, NodeOperation::CompositionCancel)
             })?;
             let tree = with_state(|state| state.tree_for_element(element));
-            let reveal_before = tree.map(|tree| with_state(|state| state.reveal_probe(tree)));
-            let revision = tree.map(|tree| self.tree_revision(tree));
             // 收尾 flush 可能发布早先失败 turn 保留的帧；turn 开始时的已提交
-            // 影子才是宿主看到的上一次提交。
+            // 影子才是宿主看到的上一次提交，也是 changed/reveal 的基线。
             let frames = CommittedFrameBaseline::capture();
             let writes_before = with_state(State::write_witness);
             let _phase = self.enter_event_phase();
@@ -14323,20 +14218,12 @@ impl Runtime {
             let mut report = TurnReport::default();
             with_state(|state| state.phase = Phase::Idle);
             let any_committed = self.finish_turn_committed(&mut report);
-            // 与 keydown/焦点命令相同：只有提交了新 revision 的树才请求显露。
-            let committed = match (tree, revision) {
-                (Some(tree), Some(revision)) => self.tree_revision(tree) != revision,
-                _ => true,
-            };
             let handler_wrote = with_state(State::write_witness) != writes_before;
             let diff = frames.diff_since(tree);
             if diff.moved || (any_committed && handler_wrote) {
                 report.mark_changed();
             }
-            if committed {
-                finish_reveal(&mut report, tree, reveal_before.as_ref());
-                report.merge_reveal(diff.reveal);
-            }
+            report.merge_reveal(diff.reveal);
             Ok(report)
         })
     }
@@ -14503,25 +14390,21 @@ impl Runtime {
                 return Ok(TurnReport::default());
             }
             let tree = with_state(|state| state.tree_for_element(element));
-            let reveal_before = tree.map(|tree| with_state(|state| state.reveal_probe(tree)));
             // 收尾 flush 可能发布早先失败 turn 保留的帧（例如同一棵树里
             // 未绑定输入的文本编辑）；派发前的本地帧不是宿主看到的上一次
             // 提交，changed/reveal 都与 turn 开始时的已提交影子比较。
             let frames = CommittedFrameBaseline::capture();
-            let before = with_state(|state| match state.element_local(element) {
-                LocalState::Checkbox { checked } => Some(*checked),
-                _ => None,
-            });
-            let Some(before) = before else {
+            if with_state(|state| {
+                !matches!(state.element_local(element), LocalState::Checkbox { .. })
+            }) {
                 return Err(DispatchError::WrongKind {
                     node,
                     operation: NodeOperation::Change,
                 });
-            };
+            }
             let event = with_state(|state| state.take_element_event(element, EventKind::Change));
             let mut change = ChangeEvent::new(source, node, value);
             let mut report = TurnReport::default();
-            let mut default_applied = false;
             let mut writes_before = None;
             if let Some((event_id, event)) = event {
                 with_state(|state| {
@@ -14540,41 +14423,26 @@ impl Runtime {
                 with_state(|state| state.phase = Phase::Idle);
                 if !stop && !change.is_consumed() && !change.prevents_default() {
                     with_state(|state| state.update_local(element, LocalUpdate::Change(value)));
-                    default_applied = true;
                 }
             } else if !change.is_consumed()
                 && !change.prevents_default()
                 && !self.turn_budget_exceeded()
             {
                 with_state(|state| state.update_local(element, LocalUpdate::Change(value)));
-                default_applied = true;
             }
             report.set_outcome(change.is_consumed(), change.prevents_default());
             let committed = self.finish_turn_committed(&mut report);
             let handler_wrote =
                 writes_before.is_some_and(|before| with_state(State::write_witness) != before);
-            // 结算可能把行移出当前过滤或卸载整棵子树；只有同一个 NodeId 仍
-            // 挂载时才读取本地状态，否则槽位可能已被复用。
-            let after = with_state(|state| {
-                if !state.element_is_current(element, node) {
-                    return None;
-                }
-                match state.element_local(element) {
-                    LocalState::Checkbox { checked } => Some(*checked),
-                    _ => None,
-                }
-            });
-            let local_changed = after != Some(before);
-            // 本 turn 的提交要区分来源：本地默认切换被受控绑定重新对齐时，
-            // 已提交呈现没有变化；处理器的可见写入即使没有消费事件、默认
+            // 已提交影子是唯一的变化证据：本地默认切换被受控绑定重新对齐
+            // 时已提交呈现没有变化；处理器的可见写入即使没有消费事件、默认
             // 切换也被对齐回去，仍然是呈现变化。收尾在同一 flush 里发布
             // 的保留帧（包括别的树里的延迟模型写入）同样是呈现变化，即使
-            // 它不在被切换的复选元素上。
+            // 它不在被切换的复选元素上。reveal 只取已提交帧。
             let diff = frames.diff_since(tree);
-            if diff.moved || (committed && (local_changed || !default_applied || handler_wrote)) {
+            if diff.moved || (committed && handler_wrote) {
                 report.mark_changed();
             }
-            finish_reveal(&mut report, tree, reveal_before.as_ref());
             report.merge_reveal(diff.reveal);
             Ok(report)
         })
@@ -14608,10 +14476,9 @@ impl Runtime {
                 return Ok(TurnReport::default());
             }
             let tree = with_state(|state| state.tree_for_element(element));
-            let reveal_before = tree.map(|tree| with_state(|state| state.reveal_probe(tree)));
             // 收尾 flush 可能发布早先失败 turn 保留的帧；turn 开始时的已提交
-            // 影子才是宿主看到的上一次提交。处理器写入仍是纯文本等影子之外
-            // 内容的呈现变化证据。
+            // 影子才是宿主看到的上一次提交，也是 changed/reveal 的基线。
+            // 处理器写入仍是纯文本等影子之外内容的呈现变化证据。
             let frames = CommittedFrameBaseline::capture();
             let (event_id, event) =
                 self.take_node_event(node, element, EventKind::Submit, NodeOperation::Submit)?;
@@ -14626,11 +14493,12 @@ impl Runtime {
             with_state(|state| state.phase = Phase::Idle);
             let committed = self.finish_turn_committed(&mut report);
             let handler_wrote = with_state(State::write_witness) != writes_before;
-            if frames.changed_since() || (committed && handler_wrote) {
+            let diff = frames.diff_since(tree);
+            if diff.moved || (committed && handler_wrote) {
                 report.mark_changed();
             }
             report.extend_outcome(submit_event.is_consumed(), submit_event.is_prevented());
-            finish_reveal(&mut report, tree, reveal_before.as_ref());
+            report.merge_reveal(diff.reveal);
             Ok(report)
         })
     }
@@ -14663,10 +14531,8 @@ impl Runtime {
                 return Ok(TurnReport::default());
             }
             let tree = with_state(|state| state.tree_for_element(element));
-            let reveal_before = tree.map(|tree| with_state(|state| state.reveal_probe(tree)));
-            let revision = tree.map(|tree| self.tree_revision(tree));
             // 收尾 flush 可能发布早先失败 turn 保留的帧；turn 开始时的已提交
-            // 影子才是宿主看到的上一次提交。
+            // 影子才是宿主看到的上一次提交，也是 changed/reveal 的基线。
             let frames = CommittedFrameBaseline::capture();
             let writes_before = with_state(State::write_witness);
             if with_state(|state| state.element_local(element).is_composing()) {
@@ -14683,19 +14549,12 @@ impl Runtime {
                 let any_committed = self.finish_turn_committed(&mut report);
                 // 取消组合的本地 preedit 移除只有在收尾提交后才进入呈现；
                 // 取消 handler 留下刷新前故障时没有新帧，不能请求显露。
-                let committed = match (tree, revision) {
-                    (Some(tree), Some(revision)) => self.tree_revision(tree) != revision,
-                    _ => true,
-                };
                 let handler_wrote = with_state(State::write_witness) != writes_before;
                 let diff = frames.diff_since(tree);
                 if diff.moved || (any_committed && handler_wrote) {
                     report.mark_changed();
                 }
-                if committed {
-                    finish_reveal(&mut report, tree, reveal_before.as_ref());
-                    report.merge_reveal(diff.reveal);
-                }
+                report.merge_reveal(diff.reveal);
                 return Ok(report);
             }
             let (event_id, event) =
@@ -14731,23 +14590,16 @@ impl Runtime {
             );
             with_state(|state| state.phase = Phase::Idle);
             let any_committed = self.finish_turn_committed(&mut report);
-            // 直接 keydown 与路由 keydown 相同：只有提交了新 revision 的树
-            // 才请求显露；刷新之前失败的收尾没有新帧。空 handler 与恢复的
-            // 相同帧不推进已提交呈现，保持沉默；同一收尾发布的保留帧是
-            // 呈现变化，即使它在被路由元素之外。
-            let committed = match (tree, revision) {
-                (Some(tree), Some(revision)) => self.tree_revision(tree) != revision,
-                _ => true,
-            };
+            // 直接 keydown 与路由 keydown 相同：变化与显露都只取已提交
+            // 影子；刷新之前失败的收尾没有新帧。空 handler 与恢复的相同
+            // 帧不推进已提交呈现，保持沉默；同一收尾发布的保留帧是呈现
+            // 变化，即使它在被路由元素之外。
             let handler_wrote = with_state(State::write_witness) != writes_before;
             let diff = frames.diff_since(tree);
             if diff.moved || (any_committed && handler_wrote) {
                 report.mark_changed();
             }
-            if committed {
-                finish_reveal(&mut report, tree, reveal_before.as_ref());
-                report.merge_reveal(diff.reveal);
-            }
+            report.merge_reveal(diff.reveal);
             Ok(report)
         })
     }
@@ -14782,8 +14634,10 @@ impl Runtime {
                     operation: NodeOperation::Focus,
                 });
             }
-            let before = with_state(|state| state.reveal_probe(tree));
-            let revision = self.tree_revision(tree);
+            // 焦点移动前的已提交影子：变化的唯一比较基线。刷新已经运行并
+            // 失败时 `refresh_tree_once` 仍提交了焦点所在的树，提交之后才
+            // 报错也算这次提交；刷新之前的失败（settle/fault）没有新快照。
+            let frames = CommittedFrameBaseline::capture();
             let baseline = self.focus_baseline(tree, Some(element));
             let mut report = TurnReport::default();
             // 焦点移动的收尾 flush 失败属于本 turn：handler 已经运行；失败的
@@ -14791,20 +14645,14 @@ impl Runtime {
             // 成 `DispatchError::Command` 结束宿主会话。
             let result = self.move_focus(tree, Some(element));
             self.finish_focus_turn(&mut report, result, baseline);
-            // 只有提交了新 revision 的树才请求显露与呈现变化：刷新已经运行
-            // 并失败时 `refresh_tree_once` 仍提交了焦点所在的树，提交之后才
-            // 报错也算这次提交；刷新之前的失败（settle/fault）没有新快照，
-            // 宿主的已提交帧仍是旧的。
-            let committed = self.tree_revision(tree) != revision;
-            if committed {
-                finish_reveal(&mut report, Some(tree), Some(&before));
-            }
             // 目标已经是焦点时 move_focus 不派发 handler、不推进 revision；
-            // 只有焦点真的换了才报告 changed。Stalled 的补发刷新与提交后
-            // 报错的刷新都由 revision 差覆盖。
-            if committed && report.reveal().focus_changed() {
+            // 只有已提交的焦点真的换了才报告 changed。Stalled 的补发刷新与
+            // 提交后报错的刷新都由已提交影子覆盖。
+            let diff = frames.diff_since(Some(tree));
+            if diff.reveal.focus_changed() {
                 report.mark_changed();
             }
+            report.merge_reveal(diff.reveal);
             Ok(report)
         })
     }
@@ -14828,23 +14676,20 @@ impl Runtime {
                     reason: "node is not focused",
                 });
             }
-            let before = with_state(|state| state.reveal_probe(tree));
-            let revision = self.tree_revision(tree);
+            // 与 `focus_node` 相同：变化与显露都只取焦点移动前后的已提交
+            // 影子；提交之后才报错的收尾同样已经发布了焦点。
+            let frames = CommittedFrameBaseline::capture();
             let baseline = self.focus_baseline(tree, None);
             let mut report = TurnReport::default();
             // blur 的 handler 与收尾 flush 失败都进入报告；入口不再把它们
             // 变成命令派发错误。
             let result = self.move_focus(tree, None);
             self.finish_focus_turn(&mut report, result, baseline);
-            // 与 `focus_node` 相同：只有提交了新 revision 的树才请求显露与
-            // 呈现变化，提交之后才报错的收尾同样已经发布了焦点。
-            let committed = self.tree_revision(tree) != revision;
-            if committed {
-                finish_reveal(&mut report, Some(tree), Some(&before));
-            }
-            if committed && report.reveal().focus_changed() {
+            let diff = frames.diff_since(Some(tree));
+            if diff.reveal.focus_changed() {
                 report.mark_changed();
             }
+            report.merge_reveal(diff.reveal);
             Ok(report)
         })
     }
@@ -14863,19 +14708,17 @@ impl Runtime {
             let Some(tree) = with_state(|state| state.active_tree_key()) else {
                 return Ok(report);
             };
-            let before = with_state(|state| state.reveal_probe(tree));
-            let revision = self.tree_revision(tree);
+            // 与 `focus_node` 相同：提交之后才报错的刷新同样发布了焦点，
+            // 变化与显露都只取已提交影子。
+            let frames = CommittedFrameBaseline::capture();
             let baseline = self.focus_baseline(tree, None);
             let result = self.move_focus(tree, None);
             self.finish_focus_turn(&mut report, result, baseline);
-            // 与 `focus_node` 相同：提交之后才报错的刷新同样发布了焦点。
-            let committed = self.tree_revision(tree) != revision;
-            if committed {
-                finish_reveal(&mut report, Some(tree), Some(&before));
-            }
-            if committed && report.reveal().focus_changed() {
+            let diff = frames.diff_since(Some(tree));
+            if diff.reveal.focus_changed() {
                 report.mark_changed();
             }
+            report.merge_reveal(diff.reveal);
             Ok(report)
         })
     }
@@ -14922,22 +14765,20 @@ impl Runtime {
                 return Err(WindowError::Stale);
             }
             let tree = TreeSlot::Window(window.key);
-            let before = with_state(|state| state.reveal_probe(tree));
-            let revision = self.tree_revision(tree);
+            // 与 `blur` 相同：revision 已经提交的失败刷新仍然发布了焦点，
+            // 变化与显露都只取已提交影子。
+            let frames = CommittedFrameBaseline::capture();
             let baseline = self.focus_baseline(tree, None);
             let mut report = TurnReport::default();
             // fire_blur 暂存的 HandlerFailed/HandlerPanicked 与收尾失败都进入
             // 同一报告；失败的阶段决定 `finish_focus_turn` 是否补一次刷新。
             let result = self.move_focus(tree, None);
             self.finish_focus_turn(&mut report, result, baseline);
-            // 与 `blur` 相同：revision 已经提交的失败刷新仍然发布了焦点。
-            let committed = self.tree_revision(tree) != revision;
-            if committed {
-                finish_reveal(&mut report, Some(tree), Some(&before));
-            }
-            if committed && report.reveal().focus_changed() {
+            let diff = frames.diff_since(Some(tree));
+            if diff.reveal.focus_changed() {
                 report.mark_changed();
             }
+            report.merge_reveal(diff.reveal);
             Ok(report)
         })
     }
@@ -15031,8 +14872,10 @@ impl Runtime {
             (false, Some(index)) => index - 1,
             (false, None) => order.len() - 1,
         };
-        let before = with_state(|state| state.reveal_probe(tree));
-        let revision = self.tree_revision(tree);
+        // 与 `focus_node` 相同：失败刷新在 `refresh_tree_once` 里提交的
+        // 焦点仍进入已提交快照；刷新之前的失败没有新帧，不请求显露。
+        // 变化与显露都只取焦点移动前后的已提交影子。
+        let frames = CommittedFrameBaseline::capture();
         let baseline = self.focus_baseline(tree, Some(order[index]));
         let mut report = TurnReport::default();
         // Tab/方向键的焦点移动同样把收尾失败留在报告里；宿主键盘入口
@@ -15040,19 +14883,14 @@ impl Runtime {
         let result = self.move_focus(tree, Some(order[index]));
         let flush_failed = result.is_err();
         self.finish_focus_turn(&mut report, result, baseline);
-        // 与 `focus_node` 相同：失败刷新在 `refresh_tree_once` 里提交的
-        // 焦点仍进入已提交快照；刷新之前的失败没有新帧，不请求显露。
-        // 提交之后才报错的收尾也算这次提交。
-        let committed = self.tree_revision(tree) != revision;
-        if committed {
-            finish_reveal(&mut report, Some(tree), Some(&before));
-        }
+        let diff = frames.diff_since(Some(tree));
         // 只有真的换了焦点才报告呈现变化；只有一个可聚焦控件时目标就是
         // 当前焦点，不推进 revision，也不报告 changed。Stalled 的补发刷新
         // 成功时同样由这次提交置位。
-        if committed && report.reveal().focus_changed() {
+        if diff.reveal.focus_changed() {
             report.mark_changed();
         }
+        report.merge_reveal(diff.reveal);
         Ok((report, flush_failed))
     }
 

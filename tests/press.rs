@@ -708,3 +708,94 @@ fn a_press_reports_the_kept_text_frame_its_flush_publishes() {
         "the committed frame carries the kept edit"
     );
 }
+
+/// 受控输入保留了一次未发布的 `abX`/caret 3（已提交仍是 `ab`/2）。宿主在
+/// 同一输入上按压到 caret 2：本地 caret 的移动只是把保留状态对齐回已提交
+/// 帧，按压提交的已提交位置没有变化。
+#[component]
+fn KeptCaretPress(mode: Rc<Cell<u8>>) -> MountResult<MountPlan> {
+    let sink = signal(0_i32);
+    let lazy = memo(move || {
+        sink.set(1);
+        1_i32
+    });
+    let controlled = signal(String::from("ab"));
+    view! {
+        <view>
+            <text-input
+                aria:label="press-kept-editor"
+                value={controlled}
+                on:input={move |next: String| match mode.get() {
+                    1 => {
+                        let _ = lazy.get();
+                    }
+                    2 => {}
+                    _ => controlled.set(next),
+                }}
+            />
+        </view>
+    }
+}
+
+#[test]
+fn a_press_that_discards_a_kept_frame_reports_no_change() {
+    let mode = Rc::new(Cell::new(0_u8));
+    let mut app = Runtime::new();
+    app.mount({
+        let mode = mode.clone();
+        move || view! { <KeptCaretPress mode={mode.clone()} /> }
+    })
+    .expect("mount");
+    let input = node_id(&app, "press-kept-editor");
+    app.focus("press-kept-editor").expect("focus the editor");
+    app.set_caret_node(input, 2).expect("caret at the end");
+    assert_eq!(
+        app.presentation()
+            .expect("snapshot")
+            .find_label("press-kept-editor")
+            .expect("editor")
+            .text_value(),
+        Some("ab")
+    );
+
+    mode.set(1);
+    let failed = app
+        .type_text_node(input, "X")
+        .expect("the pre-refresh fault is contained");
+    assert!(!failed.changed(), "the failed edit publishes no frame");
+    assert!(
+        !failed.reveal().needs_reveal(),
+        "the unpublished edit requests no reveal"
+    );
+    assert_eq!(
+        app.caret("press-kept-editor"),
+        Some(3),
+        "the failed edit keeps the local caret"
+    );
+
+    // 目标已经是焦点：这次按压不移动焦点，只把本地 caret 放到 2；收尾
+    // 把保留的文本对齐回绑定，已提交帧没有变化。
+    mode.set(2);
+    let revision = app.presentation_revision();
+    let report = app
+        .dispatch_intent(Intent::press(input, Some(2)))
+        .expect("the press is contained");
+    assert_ne!(
+        app.presentation_revision(),
+        revision,
+        "the caret placement commits the tree"
+    );
+    assert!(
+        !report.changed(),
+        "a caret placement onto the committed frame is not a change"
+    );
+    assert!(
+        !report.reveal().needs_reveal(),
+        "the press requests no caret reveal"
+    );
+    assert_eq!(app.caret("press-kept-editor"), Some(2));
+    let snapshot = app.presentation().expect("snapshot");
+    let editor = snapshot.find_label("press-kept-editor").expect("editor");
+    assert_eq!(editor.text_value(), Some("ab"));
+    assert_eq!(editor.edit().expect("edit state").caret(), 2);
+}

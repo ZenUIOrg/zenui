@@ -1498,3 +1498,131 @@ fn a_write_back_edit_reports_a_kept_sibling_text_frame() {
     assert_eq!(edit(&app, "write-back-sibling").0, 2);
     assert_eq!(value(&app, "kept-sibling"), "abX");
 }
+
+/// 受控输入让绑定丢弃编辑；上一次失败的编辑留下了未发布的本地文本与
+/// caret。下一次编辑的收尾把本地帧对齐回绑定，已提交帧与 turn 前相同：
+/// 不能用派发前的本地快照比较。
+#[component]
+fn KeptDiscardEditor(mode: Rc<Cell<u8>>) -> MountResult<MountPlan> {
+    let sink = signal(0_i32);
+    let lazy = memo(move || {
+        sink.set(1);
+        1_i32
+    });
+    let controlled = signal(String::from("ab"));
+    view! {
+        <view>
+            <text-input
+                aria:label="discard-editor"
+                value={controlled}
+                on:input={move |next: String| match mode.get() {
+                    1 => {
+                        let _ = lazy.get();
+                    }
+                    // 写回旧值：等值写入让收尾把这次编辑结算回已提交帧。
+                    2 => controlled.set(String::from("ab")),
+                    _ => controlled.set(next),
+                }}
+            />
+        </view>
+    }
+}
+
+/// 建立已提交的 `ab`/caret 2，再制造一次保留在本地、从未发布的 `abX`/
+/// caret 3（收尾在值阶段之前读到 Memo 故障）。
+fn kept_discard_editor() -> (Runtime, Rc<Cell<u8>>, NodeId) {
+    let mode = Rc::new(Cell::new(0_u8));
+    let mut app = Runtime::new();
+    app.mount({
+        let mode = mode.clone();
+        move || view! { <KeptDiscardEditor mode={mode.clone()} /> }
+    })
+    .expect("mount");
+    let input = node(&app, "discard-editor");
+    app.focus("discard-editor").expect("focus the editor");
+    app.set_caret_node(input, 2).expect("caret at the end");
+    assert_eq!(value(&app, "discard-editor"), "ab");
+    assert_eq!(edit(&app, "discard-editor").0, 2);
+
+    mode.set(1);
+    let failed = app
+        .type_text_node(input, "X")
+        .expect("the pre-refresh fault is contained");
+    assert!(!failed.changed(), "the failed edit publishes no frame");
+    assert!(
+        !failed.reveal().needs_reveal(),
+        "the unpublished edit requests no reveal"
+    );
+    assert_eq!(
+        app.caret("discard-editor"),
+        Some(3),
+        "the failed edit keeps the local caret"
+    );
+    assert_eq!(
+        value(&app, "discard-editor"),
+        "ab",
+        "the committed frame keeps the pre-turn text"
+    );
+    assert_eq!(edit(&app, "discard-editor").0, 2);
+    (app, mode, input)
+}
+
+#[test]
+fn a_text_edit_that_discards_a_kept_frame_reports_no_change() {
+    let (mut app, mode, input) = kept_discard_editor();
+
+    // 绑定丢弃这次编辑：本地文本与 caret 在收尾里对齐回已提交帧。
+    mode.set(2);
+    let revision = app.presentation_revision();
+    let report = app
+        .type_text_node(input, "Y")
+        .expect("the discarded edit is accepted");
+    assert_ne!(
+        app.presentation_revision(),
+        revision,
+        "the finalize commits the realigned tree"
+    );
+    assert!(
+        !report.changed(),
+        "the discarded edit commits an identical frame"
+    );
+    assert!(
+        !report.reveal().needs_reveal(),
+        "the discarded edit requests no caret reveal"
+    );
+    assert_eq!(
+        app.caret("discard-editor"),
+        Some(2),
+        "the binding clamps the local caret"
+    );
+    assert_eq!(value(&app, "discard-editor"), "ab");
+    assert_eq!(edit(&app, "discard-editor"), (2, None, None));
+}
+
+#[test]
+fn an_input_replacement_that_discards_a_kept_frame_reports_no_change() {
+    let (mut app, mode, _input) = kept_discard_editor();
+
+    // 整体替换同样被绑定丢弃：已提交帧与 turn 前相同。
+    mode.set(2);
+    let revision = app.presentation_revision();
+    let report = app
+        .input("discard-editor", "ZZ")
+        .expect("the discarded replacement is accepted");
+    assert_ne!(
+        app.presentation_revision(),
+        revision,
+        "the finalize commits the realigned tree"
+    );
+    assert!(
+        !report.changed(),
+        "the discarded replacement commits an identical frame"
+    );
+    assert!(
+        !report.reveal().needs_reveal(),
+        "the discarded replacement requests no reveal"
+    );
+    assert_eq!(app.caret("discard-editor"), Some(2));
+    assert_eq!(value(&app, "discard-editor"), "ab");
+    assert_eq!(edit(&app, "discard-editor"), (2, None, None));
+}

@@ -261,6 +261,7 @@ fn a_submit_reports_the_kept_text_frame_its_flush_publishes() {
     let snapshot = app.presentation().expect("snapshot");
     let form = snapshot.find_label("kept-form").expect("form").id();
     let kept = snapshot.find_label("submit-kept").expect("input").id();
+    app.focus("submit-kept").expect("focus the kept input");
     app.type_text_node(kept, "ab").expect("type the base text");
     assert_eq!(app.caret("submit-kept"), Some(2));
 
@@ -278,6 +279,10 @@ fn a_submit_reports_the_kept_text_frame_its_flush_publishes() {
     assert!(
         report.changed(),
         "the submit's flush publishes the kept text edit"
+    );
+    assert!(
+        report.reveal().caret_changed(),
+        "the committed caret moved from 2 to 3 even though the local probe moved earlier"
     );
     assert_eq!(
         app.presentation()

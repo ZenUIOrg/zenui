@@ -1349,6 +1349,103 @@ fn a_controlled_change_reports_the_kept_text_frame_it_publishes() {
     );
 }
 
+/// 受控复选框在一次失败的 change 里保留了未发布的本地复选值（已提交帧仍
+/// 是 false）。下一次 change 的收尾把本地值对齐回绑定或直接消费事件，已
+/// 提交帧没有变化：本地的临时切换与 `!default_applied` 都不是呈现变化证据。
+#[component]
+fn KeptControlledToggle(mode: Rc<Cell<u8>>) -> MountResult<MountPlan> {
+    let sink = signal(0_i32);
+    let lazy = memo(move || {
+        sink.set(1);
+        1_i32
+    });
+    let checked = signal(false);
+    view! {
+        <view>
+            <checkbox
+                aria:label="realign-box"
+                checked={checked}
+                on:change={move |event: &mut ChangeEvent| match mode.get() {
+                    1 => {
+                        let _ = lazy.get();
+                    }
+                    2 => event.consume(),
+                    _ => {}
+                }}
+            />
+        </view>
+    }
+}
+
+#[test]
+fn a_change_that_realigns_a_kept_toggle_reports_no_change() {
+    for mode in [0_u8, 2] {
+        let armed = Rc::new(Cell::new(1_u8));
+        let mut app = Runtime::new();
+        app.mount({
+            let armed = armed.clone();
+            move || view! { <KeptControlledToggle mode={armed.clone()} /> }
+        })
+        .expect("mount");
+        let box_id = node(&app, "realign-box");
+        let failed = app
+            .change_node(box_id, true)
+            .expect("the pre-refresh fault is contained");
+        assert!(!failed.changed(), "the failed finalize publishes no toggle");
+        assert!(
+            !failed.reveal().needs_reveal(),
+            "the unpublished toggle requests no reveal"
+        );
+        assert_eq!(
+            app.checked("realign-box"),
+            Some(true),
+            "the failed change keeps the local toggle"
+        );
+        assert_eq!(
+            app.presentation()
+                .expect("snapshot")
+                .find_label("realign-box")
+                .expect("box")
+                .checked(),
+            Some(false),
+            "the cached committed frame stays unchecked"
+        );
+
+        armed.set(mode);
+        let revision = app.presentation_revision();
+        let report = app
+            .change_node(box_id, true)
+            .expect("the re-aligning change is contained");
+        assert_ne!(
+            app.presentation_revision(),
+            revision,
+            "mode {mode}: the finalize commits the tree"
+        );
+        assert!(
+            !report.changed(),
+            "mode {mode}: a re-aligned kept toggle is not a committed change"
+        );
+        assert!(
+            !report.reveal().needs_reveal(),
+            "mode {mode}: a checkbox re-align moves no focus, caret or preedit"
+        );
+        assert_eq!(
+            app.checked("realign-box"),
+            Some(false),
+            "mode {mode}: the checked binding remains authoritative"
+        );
+        assert_eq!(
+            app.presentation()
+                .expect("snapshot")
+                .find_label("realign-box")
+                .expect("box")
+                .checked(),
+            Some(false),
+            "mode {mode}: the committed frame is unchanged"
+        );
+    }
+}
+
 /// 空 click 没有处理器与节点默认，但它的收尾 flush 会发布同树输入保留的
 /// 文本编辑；已提交影子的差异必须进入这次 click 的报告。
 #[component]
@@ -1401,6 +1498,10 @@ fn a_plain_click_reports_the_kept_text_frame_its_flush_publishes() {
     assert!(
         report.changed(),
         "the click's finalize publishes the kept text edit"
+    );
+    assert!(
+        report.reveal().caret_changed(),
+        "the committed caret moved from 2 to 3 even though the local probe moved earlier"
     );
     assert_eq!(
         app.presentation()
