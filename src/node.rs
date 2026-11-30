@@ -1,17 +1,18 @@
 //! UI 节点身份与固定布局原语。
 //!
-//! [`NodeRef`] 是内部节点身份，公开元素身份 [`crate::NodeId`] 与呈现身份
-//! [`PresentationKey`] 都由它派生。`SlotArena` 维护节点槽位、generation 与
-//! 父子兄弟链；payload 与辅助列表由 runtime 的 `NodeArena`/`AuxArenas`
-//! 按 [`NodeSlot::payload`] 和 [`AuxHandles`] 存放。
+//! 公开元素身份 [`crate::NodeId`] 与呈现身份 [`PresentationKey`] 由
+//! `zenui-presentation` 定义；本模块的 arena 与快照契约共用同一个
+//! [`NodeRef`] 编码。`SlotArena` 维护节点槽位、generation 与父子兄弟链；
+//! payload 与辅助列表由 runtime 的 `NodeArena`/`AuxArenas` 按
+//! [`NodeSlot::payload`] 和 [`AuxHandles`] 存放。
 
 use std::any::Any;
 use std::collections::BTreeMap;
 use std::fmt;
-use std::num::NonZeroU64;
 use std::sync::Arc;
 
 use zenui_core::model::RowSet;
+use zenui_presentation::NodeRef;
 use zenui_style::{Color, Length, Opacity, Property, StyleValue};
 
 use crate::presentation::SnapshotNode;
@@ -30,76 +31,6 @@ impl TreeKey {
         Self(raw)
     }
 }
-
-/// 内部节点身份：32-bit slot + 32-bit generation，0 保留给 `Option`。
-///
-/// generation 从 1 开始；槽位复用会推进 generation，旧引用解析失败。
-#[repr(transparent)]
-#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub(crate) struct NodeRef(NonZeroU64);
-
-impl NodeRef {
-    pub(crate) fn new(slot: u32, generation: u32) -> Option<Self> {
-        if generation == 0 {
-            return None;
-        }
-        NonZeroU64::new((u64::from(slot) << 32) | u64::from(generation)).map(Self)
-    }
-
-    pub(crate) const fn slot(self) -> u32 {
-        (self.0.get() >> 32) as u32
-    }
-
-    pub(crate) const fn generation(self) -> u32 {
-        self.0.get() as u32
-    }
-
-    /// 只用于验证编码的往返测试；公开的 `PresentationKey` 保持不透明。
-    #[cfg(test)]
-    pub(crate) const fn from_raw(raw: u64) -> Option<Self> {
-        match NonZeroU64::new(raw) {
-            Some(value) if value.get() as u32 != 0 => Some(Self(value)),
-            _ => None,
-        }
-    }
-
-    pub(crate) const fn raw(self) -> u64 {
-        self.0.get()
-    }
-}
-
-impl fmt::Debug for NodeRef {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "NodeRef({}:{})", self.slot(), self.generation())
-    }
-}
-
-/// 公开、opaque 的呈现节点身份；所有快照节点（包括文本）都将携带它。
-///
-/// 由 `NodeRef` 编码；槽位复用会换 generation，因此 renderer 的缓存键
-/// 不会命中旧节点。
-#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct PresentationKey(u64);
-
-impl PresentationKey {
-    pub(crate) const fn from_node(node: NodeRef) -> Self {
-        Self(node.raw())
-    }
-
-    /// 用于诊断的稳定数值；不承诺对应内部槽位布局。
-    pub const fn raw(self) -> u64 {
-        self.0
-    }
-}
-
-impl fmt::Debug for PresentationKey {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_tuple("PresentationKey").field(&self.0).finish()
-    }
-}
-
-const _: () = assert!(std::mem::size_of::<Option<NodeRef>>() == 8);
-const _: () = assert!(std::mem::size_of::<PresentationKey>() == 8);
 
 /// 节点种类；结构节点在快照中透明，但保留自己的身份与子链。
 #[repr(u8)]
@@ -1509,6 +1440,7 @@ const _: () = assert!(std::mem::size_of::<ConsumerRef>() == 16);
 #[cfg(test)]
 mod tests {
     use super::*;
+    use zenui_presentation::PresentationKey;
 
     #[test]
     fn fixed_layouts_match_the_arena_contract() {
@@ -1722,21 +1654,6 @@ mod tests {
             None,
         );
         assert_eq!(log.len(), 2);
-    }
-
-    #[test]
-    fn node_ref_and_presentation_key_round_trip() {
-        let node = NodeRef::new(7, 3).expect("nonzero generation");
-        assert_eq!(node.slot(), 7);
-        assert_eq!(node.generation(), 3);
-        #[cfg(test)]
-        {
-            assert_eq!(NodeRef::from_raw(node.raw()), Some(node));
-        }
-        assert_eq!(NodeRef::new(0, 0), None);
-
-        let key = PresentationKey::from_node(node);
-        assert_eq!(key.raw(), node.raw());
     }
 
     #[test]

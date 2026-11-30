@@ -11,6 +11,7 @@ use std::sync::{Arc, RwLock};
 
 use zenui_core::model::{ChangeSet, FieldId, FilterId, Row, RowId, StoreError, StoreId};
 use zenui_core::{Counters, PanicInfo, RowSet, catch_panic};
+use zenui_presentation::{NodeRef, PresentationKey};
 use zenui_style::{Color, Length, Opacity, Property, StyleValue};
 
 use crate::context::{self, ContextFault, DepKey, Phase, with_state};
@@ -22,8 +23,8 @@ use crate::menu::{
 use crate::node::{
     AttrListId, AuxHandles, BindingList, BindingListId, BindingPart, BindingPatchLog,
     BindingPatchMark, BindingRef, BindingTable, BindingType, BindingValue, EditStateId,
-    ElementData, ElementFlags, EventListId, NO_PAYLOAD, NodeKindTag, NodeRef, PartId, Pool,
-    PresentationKey, ReadSlot, SemanticsId, SlotArena, StyleListId, TagId, TreeKey,
+    ElementData, ElementFlags, EventListId, NO_PAYLOAD, NodeKindTag, PartId, Pool, ReadSlot,
+    SemanticsId, SlotArena, StyleListId, TagId, TreeKey,
 };
 use crate::owner::{CreationError, MountCx, Owner};
 use crate::presentation::{
@@ -16890,10 +16891,10 @@ fn collect_snapshot(state: &State, nodes: &[MountedNode], out: &mut Vec<Snapshot
         match node {
             MountedNode::Text(payload) => {
                 let key = PresentationKey::from_node(state.nodes.text(*payload).node);
-                out.push(SnapshotNode::Text(SnapshotText {
+                out.push(SnapshotNode::Text(SnapshotText::new(
                     key,
-                    text: state.text_value(*payload),
-                }));
+                    state.text_value(*payload),
+                )));
             }
             MountedNode::Element(id) => collect_element(state, *id, out),
             MountedNode::Component(id) => {
@@ -16927,15 +16928,15 @@ fn collect_element(state: &State, id: usize, out: &mut Vec<SnapshotNode>) {
     let element = &state.elements[id];
     let mut children = Vec::new();
     collect_snapshot(state, &element.children, &mut children);
-    out.push(SnapshotNode::Element(SnapshotElement {
-        id: element.id,
-        tag: state.element_tag(id),
-        attrs: snapshot_attrs(state, id),
-        styles: snapshot_styles(state, id),
-        edit: snapshot_edit(state.element_local(id)),
-        semantics: state.element_semantics(id),
+    out.push(SnapshotNode::Element(SnapshotElement::new(
+        element.id,
+        state.element_tag(id),
+        snapshot_attrs(state, id),
+        snapshot_styles(state, id),
+        snapshot_edit(state.element_local(id)),
+        state.element_semantics(id),
         children,
-    }));
+    )));
 }
 
 /// 收集窗口化 For 的行带元数据；窗口外行没有节点，几何全靠这条记录定位。
@@ -16958,13 +16959,13 @@ fn collect_row_bands(state: &State, nodes: &[MountedNode], out: &mut Vec<Snapsho
             MountedNode::For(payload) => {
                 let for_node = state.nodes.for_node(*payload);
                 if let Some((row_height, top)) = for_node.host_row_band() {
-                    out.push(SnapshotRowBand {
-                        key: for_node.band,
-                        top: state.elements[top].id,
+                    out.push(SnapshotRowBand::new(
+                        for_node.band,
+                        state.elements[top].id,
                         row_height,
-                        first_row: for_node.first_row,
-                        total_rows: for_node.total_rows,
-                    });
+                        for_node.first_row,
+                        for_node.total_rows,
+                    ));
                 }
                 for key in &for_node.order {
                     if let Some(item) = for_node.items.get(key) {
@@ -16980,19 +16981,19 @@ fn snapshot_edit(local: &LocalState) -> Option<TextEditState> {
     let LocalState::TextInput(editor) = local else {
         return None;
     };
-    Some(TextEditState {
-        caret: editor.caret,
-        anchor: editor.anchor,
-        selection: editor.selection,
-        preedit: editor
+    Some(TextEditState::new(
+        editor.caret,
+        editor.anchor,
+        editor.selection,
+        editor
             .composition
             .as_ref()
             .map(|composition| composition.preedit.clone()),
-        composition: editor
+        editor
             .composition
             .as_ref()
             .map(|composition| composition.base_range()),
-    })
+    ))
 }
 
 /// 只复制已提交的声明；inline 槽的当前值在刷新时已经算好。
@@ -17023,15 +17024,13 @@ fn snapshot_attrs(state: &State, element: usize) -> Vec<SnapshotAttr> {
         .filter_map(|attr| {
             let table = table?;
             if table.is_text(attr.binding) {
-                table.text_current(attr.binding).map(|text| SnapshotAttr {
-                    name: attr.name,
-                    value: SnapshotValue::Text(text.to_owned()),
-                })
+                table
+                    .text_current(attr.binding)
+                    .map(|text| SnapshotAttr::new(attr.name, SnapshotValue::Text(text.to_owned())))
             } else if table.is_bool(attr.binding) {
-                table.bool_current(attr.binding).map(|value| SnapshotAttr {
-                    name: attr.name,
-                    value: SnapshotValue::Bool(value),
-                })
+                table
+                    .bool_current(attr.binding)
+                    .map(|value| SnapshotAttr::new(attr.name, SnapshotValue::Bool(value)))
             } else {
                 None
             }
@@ -17039,23 +17038,20 @@ fn snapshot_attrs(state: &State, element: usize) -> Vec<SnapshotAttr> {
         .collect();
     // 无 `checked` 绑定的 checkbox 由本地编辑状态决定呈现；有绑定时两者在已提交帧一致。
     if let LocalState::Checkbox { checked } = state.element_local(element) {
-        match attrs.iter_mut().find(|attr| attr.name == "checked") {
-            Some(attr) => attr.value = SnapshotValue::Bool(*checked),
-            None => attrs.push(SnapshotAttr {
-                name: "checked",
-                value: SnapshotValue::Bool(*checked),
-            }),
+        match attrs.iter_mut().find(|attr| attr.name() == "checked") {
+            Some(attr) => attr.set_value(SnapshotValue::Bool(*checked)),
+            None => attrs.push(SnapshotAttr::new("checked", SnapshotValue::Bool(*checked))),
         }
     }
     // 文本输入无条件发布编辑器文本：没有 `value` 绑定的输入同样要呈现
     // 已提交的本地编辑，Scene 与 UIA 都读取这个属性。
     if let LocalState::TextInput(editor) = state.element_local(element) {
-        match attrs.iter_mut().find(|attr| attr.name == "value") {
-            Some(attr) => attr.value = SnapshotValue::Text(editor.value.clone()),
-            None => attrs.push(SnapshotAttr {
-                name: "value",
-                value: SnapshotValue::Text(editor.value.clone()),
-            }),
+        match attrs.iter_mut().find(|attr| attr.name() == "value") {
+            Some(attr) => attr.set_value(SnapshotValue::Text(editor.value.clone())),
+            None => attrs.push(SnapshotAttr::new(
+                "value",
+                SnapshotValue::Text(editor.value.clone()),
+            )),
         }
     }
     attrs

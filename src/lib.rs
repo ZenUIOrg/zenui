@@ -36,7 +36,6 @@ pub use menu::{
     CommandError, CommandEvent, CommandSource, MenuCommand, MenuCommandState, MenuItem,
     MenuShortcut, MenuSpec, MenuStateError, ShortcutError, ShortcutKey, Submenu,
 };
-pub use node::PresentationKey;
 pub use owner::{CreationError, MountCx, Owner, mount_cx};
 pub use presentation::{
     Appearance, NodeId, NodeStatus, PresentationDelta, PresentationSnapshot, PresentationUpdate,
@@ -75,6 +74,7 @@ pub use zenui_core::model::{
     FieldId, FilterId, Row, RowId, RowKey, RowSet, Store as RowStore, StoreId,
 };
 pub use zenui_macro::{component, view};
+pub use zenui_presentation::PresentationKey;
 pub use zenui_style as style;
 pub use zenui_style::{
     Color, ColorRole, Condition, Length, LengthUnit, Opacity, Property, StyleDeclaration,

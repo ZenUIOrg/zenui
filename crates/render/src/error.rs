@@ -3,7 +3,7 @@
 use std::error::Error;
 use std::fmt;
 
-use zenui::NodeId;
+use zenui_presentation::NodeId;
 use zenui_style::{Property, StyleValue};
 
 /// 从 presentation snapshot 构建场景时的显式失败。
