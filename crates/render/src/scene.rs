@@ -11,7 +11,7 @@ use taffy::{
     Baselines, LayoutInput, LayoutOutput, NodeId as TaffyNodeId, Rect as TaffyRect, ResolveOrZero,
     Size as TaffySize, compute_leaf_layout,
 };
-use zenui::{Appearance, NodeId, PresentationSnapshot, SnapshotElement, SnapshotNode};
+use zenui_presentation::{Appearance, NodeId, PresentationSnapshot, SnapshotElement, SnapshotNode};
 use zenui_style::{Color, Condition, Property, StyleDeclaration, StyleOrigin, StyleValue};
 
 use crate::SceneError;

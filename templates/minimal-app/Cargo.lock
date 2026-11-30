@@ -2321,6 +2321,7 @@ version = "0.1.0"
 dependencies = [
  "zenui-core",
  "zenui-macro",
+ "zenui-presentation",
  "zenui-style",
 ]
 
@@ -2340,6 +2341,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "zenui-presentation"
+version = "0.1.0"
+dependencies = [
+ "zenui-style",
+]
+
+[[package]]
 name = "zenui-render"
 version = "0.1.0"
 dependencies = [
@@ -2349,7 +2357,7 @@ dependencies = [
  "taffy",
  "vello_gpu",
  "wgpu",
- "zenui",
+ "zenui-presentation",
  "zenui-style",
 ]
 

@@ -5,7 +5,7 @@
 //! 丢弃 delta，按最新根全量重建——这是合法回退，不是错误。UIA 不消费
 //! delta，也不维护 `applied_revision`。
 
-use zenui::{PresentationSnapshot, PresentationUpdate};
+use zenui_presentation::{PresentationSnapshot, PresentationUpdate};
 
 /// 一次 [`PresentationView::apply`] 的结果。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

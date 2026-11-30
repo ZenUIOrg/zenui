@@ -16,12 +16,13 @@ pollster.workspace = true
 taffy.workspace = true
 vello_gpu.workspace = true
 wgpu.workspace = true
-zenui.workspace = true
+zenui-presentation.workspace = true
 zenui-style.workspace = true
 
 [dev-dependencies]
 icu_provider.workspace = true
 icu_segmenter.workspace = true
+zenui.workspace = true
 zenui-demo.workspace = true
 
 [lints]
