@@ -1603,8 +1603,10 @@ fn an_empty_click_after_a_failed_undo_reports_no_change() {
         "the failed undo restores the committed frame"
     );
 
-    // 失败的撤销已经回到已提交帧：树级脏标记也必须回滚，否则这次普通
-    // click 的收尾会提交同一棵树并谎报 changed。
+    // 失败的撤销已经回到已提交帧：树级脏标记也必须回滚。已提交影子相同
+    // 使等值提交不谎报 changed，但会推进 revision；空的 click 必须连
+    // revision 都不推进。
+    let revision = app.presentation_revision();
     let report = app
         .dispatch_intent(Intent::click(editor))
         .expect("an empty click");
@@ -1615,6 +1617,11 @@ fn an_empty_click_after_a_failed_undo_reports_no_change() {
     assert!(
         !report.reveal().needs_reveal(),
         "the empty click requests no reveal"
+    );
+    assert_eq!(
+        app.presentation_revision(),
+        revision,
+        "an empty click after a failed undo commits no identical revision"
     );
     assert_eq!(value(&app, "history-idle"), "abX");
 }

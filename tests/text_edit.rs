@@ -1326,8 +1326,10 @@ fn an_empty_click_after_a_failed_input_replacement_reports_no_change() {
     assert!(!failed.changed());
     assert_eq!(value(&app, "faulting"), "ab");
 
-    // 失败的替换已经回到已提交帧：树级脏标记也必须回滚，否则这次普通
-    // click 的收尾会提交同一棵树并谎报 changed。
+    // 失败的替换已经回到已提交帧：树级脏标记也必须回滚。已提交影子相同
+    // 使等值提交不谎报 changed，但会推进 revision；空的 click 必须连
+    // revision 都不推进。
+    let revision = app.presentation_revision();
     let report = app
         .dispatch_intent(Intent::click(input))
         .expect("an empty click");
@@ -1339,12 +1341,21 @@ fn an_empty_click_after_a_failed_input_replacement_reports_no_change() {
         !report.reveal().needs_reveal(),
         "the empty click requests no reveal"
     );
+    assert_eq!(
+        app.presentation_revision(),
+        revision,
+        "an empty click after a failed replacement commits no identical revision"
+    );
     assert_eq!(value(&app, "faulting"), "ab");
     assert_eq!(app.caret("faulting"), Some(0));
 }
 
 /// 受控输入的 `on:input` 先读取一个在 Memo 阶段写信号的故障 memo，再
 /// panic：派发被放弃、本地编辑恢复到 turn 前帧，收尾在刷新之前停住。
+///
+/// 后续的空 click 用 `presentation_revision` 固定“失败的 turn 没有提交脏
+/// 树”。这依赖 Memo 故障让收尾停在刷新之前；若只保留 panic，收尾仍会
+/// 跑完值阶段并提交这棵树，revision 断言就不再固定恢复路径。
 #[component]
 fn PanicFaultInput(armed: Rc<Cell<bool>>) -> MountResult<MountPlan> {
     let draft = signal(String::from("ab"));
@@ -1398,6 +1409,7 @@ fn an_empty_click_after_a_failed_panicking_edit_reports_no_change() {
     assert_eq!(value(&app, "panic-fault"), "ab");
 
     armed.set(false);
+    let revision = app.presentation_revision();
     let report = app
         .dispatch_intent(Intent::click(input))
         .expect("an empty click");
@@ -1408,6 +1420,11 @@ fn an_empty_click_after_a_failed_panicking_edit_reports_no_change() {
     assert!(
         !report.reveal().needs_reveal(),
         "the empty click requests no reveal"
+    );
+    assert_eq!(
+        app.presentation_revision(),
+        revision,
+        "an empty click after a failed panicking edit commits no identical revision"
     );
 }
 

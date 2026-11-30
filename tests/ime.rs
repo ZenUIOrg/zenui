@@ -1055,7 +1055,8 @@ fn a_failed_composition_commit_restores_the_preedit_for_the_retry() {
     assert_eq!(edit.caret(), 2);
 
     // 恢复后的组合参与之后的提交：无关键收尾发布同一份帧，不能把
-    // preedit 移除悄悄写进呈现。
+    // preedit 移除悄悄写进呈现，也不能因遗留的脏标记推进 revision。
+    let revision = app.presentation_revision();
     let input = snapshot.find_label("retry").expect("editor").id();
     let report = app
         .keydown_node(input, Key::Function(5))
@@ -1073,6 +1074,11 @@ fn a_failed_composition_commit_restores_the_preedit_for_the_retry() {
         "the committed frame still carries the restored preedit"
     );
     assert_eq!(app.preedit("retry"), Some(String::from("ni")));
+    assert_eq!(
+        app.presentation_revision(),
+        revision,
+        "the unrelated composing key commits no identical revision"
+    );
 
     armed.set(false);
     let report = app
@@ -1140,6 +1146,7 @@ fn a_compose_update_after_a_failed_commit_reports_no_change() {
 
     // 恢复后的 preedit 就是已提交帧：重复同样的 update 不改变帧，收尾
     // 不能因为失败的提交留下了脏标记而再提交一次。
+    let revision = app.presentation_revision();
     let report = app
         .compose_update("retry", "ni")
         .expect("repeat the restored preedit");
@@ -1150,6 +1157,11 @@ fn a_compose_update_after_a_failed_commit_reports_no_change() {
     assert!(
         !report.reveal().needs_reveal(),
         "an identical preedit update requests no reveal"
+    );
+    assert_eq!(
+        app.presentation_revision(),
+        revision,
+        "an identical preedit update commits no identical revision"
     );
     assert_eq!(app.preedit("retry"), Some(String::from("ni")));
     assert_eq!(app.caret("retry"), Some(2));
@@ -1472,4 +1484,102 @@ fn a_compose_update_reports_a_kept_sibling_text_frame() {
         Some("abX"),
         "the committed frame carries the kept edit"
     );
+}
+
+/// 一次性的 Memo 阶段写故障：`compose_start` 的 handler 读到故障后收尾停在
+/// 值阶段之前。失败的开始没有可恢复的提交前基线，空组合留在本地、从未发布。
+#[component]
+fn ComposeStartFault(armed: Rc<Cell<bool>>) -> MountResult<MountPlan> {
+    let sink = signal(0_i32);
+    let lazy = memo(move || {
+        sink.set(1);
+        1_i32
+    });
+    view! {
+        <text-input
+            aria:label="start-fault"
+            on:compositionstart={move |_event: CompositionEvent| {
+                if armed.get() {
+                    let _ = lazy.get();
+                }
+            }}
+        />
+    }
+}
+
+#[test]
+fn a_failed_compose_start_does_not_leave_a_phantom_preedit_reveal() {
+    let armed = Rc::new(Cell::new(true));
+    let mut app = Runtime::new();
+    app.mount({
+        let armed = armed.clone();
+        move || view! { <ComposeStartFault armed={armed.clone()} /> }
+    })
+    .expect("mount");
+    app.focus("start-fault").expect("focus the editor");
+    let revision = app.presentation_revision();
+
+    let failed = app
+        .compose_start("start-fault")
+        .expect("the pre-refresh fault is contained");
+    assert_eq!(
+        failed.errors(),
+        [TurnError::Reactive(ReactiveError::Context {
+            operation: "Signal::set",
+            phase: Phase::Memo,
+        })],
+        "the handler's Memo fault is the start turn's typed error"
+    );
+    assert!(
+        !failed.changed(),
+        "a start that never commits publishes no frame"
+    );
+    assert!(
+        !failed.reveal().needs_reveal(),
+        "the unpublished empty composition requests no reveal"
+    );
+    assert_eq!(
+        app.presentation_revision(),
+        revision,
+        "the failed start commits no revision"
+    );
+    assert_eq!(
+        app.preedit("start-fault"),
+        Some(String::from("")),
+        "the failed start keeps its local empty composition"
+    );
+
+    // 本地 Some("") 从未发布：取消在同一棵树上提交的已提交帧没有 preedit，
+    // 与 turn 开始的影子相同。旧的 live-probe finish_reveal 会把
+    // Some("") → None 当成组合变化并谎报 composition_changed。
+    let revision = app.presentation_revision();
+    let report = app
+        .compose_cancel("start-fault")
+        .expect("the healthy cancel commits the tree");
+    assert_ne!(
+        app.presentation_revision(),
+        revision,
+        "the cancel commits the retained dirty tree"
+    );
+    assert!(
+        !report.changed(),
+        "the committed shadow is identical to the turn-start frame"
+    );
+    assert!(
+        !report.reveal().composition_changed(),
+        "dropping an unpublished empty preedit is not a committed composition change"
+    );
+    assert!(
+        !report.reveal().needs_reveal(),
+        "the commit re-aligns an unpublished local frame, so no reveal is requested"
+    );
+    assert_eq!(app.preedit("start-fault"), None);
+    let snapshot = app.presentation().expect("snapshot");
+    let edit = snapshot
+        .find_label("start-fault")
+        .expect("editor")
+        .edit()
+        .expect("edit state");
+    assert_eq!(edit.preedit(), None, "the committed frame has no preedit");
+    assert_eq!(edit.caret(), 0, "the committed caret stays at the base");
 }

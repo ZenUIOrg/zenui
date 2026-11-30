@@ -617,7 +617,9 @@ fn a_press_after_a_failed_focus_move_reports_no_change() {
     );
 
     // 恢复后的本地焦点就是已提交焦点：按压它不移动焦点，也不改变 caret。
-    // 收尾若因失败的 turn 留下的脏标记提交同一棵树，就会谎报 changed。
+    // 收尾若因失败的 turn 留下的脏标记提交同一棵树，已提交影子相同使
+    // changed 仍然沉默，但会推进 revision；空的按压必须连 revision 都不推进。
+    let revision = app.presentation_revision();
     let first = node_id(&app, "press-first");
     let report = app
         .dispatch_intent(Intent::press(first, None))
@@ -629,6 +631,11 @@ fn a_press_after_a_failed_focus_move_reports_no_change() {
     assert!(
         !report.reveal().needs_reveal(),
         "the empty press requests no reveal"
+    );
+    assert_eq!(
+        app.presentation_revision(),
+        revision,
+        "the empty press commits no identical revision"
     );
     assert_eq!(
         app.presentation().expect("snapshot").focus(),

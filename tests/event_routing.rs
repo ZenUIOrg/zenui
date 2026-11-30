@@ -1193,6 +1193,7 @@ fn focus_fault_form() -> (Runtime, Rc<Cell<u32>>, NodeId) {
 #[test]
 fn a_silent_submit_after_a_failed_focus_move_reports_no_change() {
     let (mut app, submits, form) = focus_fault_form();
+    let revision = app.presentation_revision();
 
     let report = app.submit_node(form).expect("silent submit");
     assert_eq!(submits.get(), 1, "the submit handler ran once");
@@ -1203,6 +1204,11 @@ fn a_silent_submit_after_a_failed_focus_move_reports_no_change() {
     assert!(
         !report.reveal().needs_reveal(),
         "the silent submit requests no reveal"
+    );
+    assert_eq!(
+        app.presentation_revision(),
+        revision,
+        "the silent submit commits no identical revision"
     );
 }
 
@@ -1218,6 +1224,7 @@ fn an_enter_default_after_a_failed_focus_move_reports_no_change() {
 
     // 节点目标的 Enter 默认会嵌套一次 submit；嵌套 turn 的收尾不能把失败
     // 焦点 turn 遗留的脏树提交进外层报告。
+    let revision = app.presentation_revision();
     let report = app
         .dispatch_intent(Intent::keydown(draft, Key::Enter, Modifiers::default()))
         .expect("the Enter default submits the form");
@@ -1233,6 +1240,11 @@ fn an_enter_default_after_a_failed_focus_move_reports_no_change() {
     assert!(
         !report.reveal().needs_reveal(),
         "the Enter default requests no reveal"
+    );
+    assert_eq!(
+        app.presentation_revision(),
+        revision,
+        "the Enter default commits no identical revision"
     );
 }
 
@@ -1352,22 +1364,43 @@ fn a_controlled_change_reports_the_kept_text_frame_it_publishes() {
 /// 受控复选框在一次失败的 change 里保留了未发布的本地复选值（已提交帧仍
 /// 是 false）。下一次 change 的收尾把本地值对齐回绑定或直接消费事件，已
 /// 提交帧没有变化：本地的临时切换与 `!default_applied` 都不是呈现变化证据。
+///
+/// 同树的受控输入保存一次未发布的 caret（已提交帧仍是 2，本地是 3）；这次
+/// change 的收尾把输入对齐回绑定值、caret 夹回 2。已提交影子的焦点帧前后
+/// 相同，不请求 caret 显露；旧的派发前后本地探针会看到 3 → 2 并谎报
+/// `caret_changed`。
 #[component]
 fn KeptControlledToggle(mode: Rc<Cell<u8>>) -> MountResult<MountPlan> {
-    let sink = signal(0_i32);
-    let lazy = memo(move || {
-        sink.set(1);
+    let box_sink = signal(0_i32);
+    let box_lazy = memo(move || {
+        box_sink.set(1);
+        1_i32
+    });
+    let input_sink = signal(0_i32);
+    let input_lazy = memo(move || {
+        input_sink.set(1);
         1_i32
     });
     let checked = signal(false);
+    let draft = signal(String::from("ab"));
+    let input_mode = mode.clone();
     view! {
         <view>
+            <text-input
+                aria:label="realign-input"
+                value={draft}
+                on:input={move |_next: String| {
+                    if input_mode.get() == 1 {
+                        let _ = input_lazy.get();
+                    }
+                }}
+            />
             <checkbox
                 aria:label="realign-box"
                 checked={checked}
                 on:change={move |event: &mut ChangeEvent| match mode.get() {
                     1 => {
-                        let _ = lazy.get();
+                        let _ = box_lazy.get();
                     }
                     2 => event.consume(),
                     _ => {}
@@ -1388,6 +1421,14 @@ fn a_change_that_realigns_a_kept_toggle_reports_no_change() {
         })
         .expect("mount");
         let box_id = node(&app, "realign-box");
+        let input_id = node(&app, "realign-input");
+        app.focus("realign-input")
+            .expect("focus the controlled input");
+        app.set_caret_node(input_id, 2)
+            .expect("commit the caret at the end");
+        // 先构建一次与当前 revision 匹配的快照；失败 turn 不推进 revision，
+        // 缓存因此保持 turn 前的已提交帧，而不是从失败的本地状态惰性重建。
+        app.presentation().expect("snapshot");
         let failed = app
             .change_node(box_id, true)
             .expect("the pre-refresh fault is contained");
@@ -1411,6 +1452,25 @@ fn a_change_that_realigns_a_kept_toggle_reports_no_change() {
             "the cached committed frame stays unchecked"
         );
 
+        // 未发布的本地编辑：本地 `abX`/caret 3，已提交帧仍是 `ab`/caret 2。
+        // 下一次 change 的收尾让 `value` 绑定把输入对齐回已提交帧。
+        let failed = app
+            .type_text_node(input_id, "X")
+            .expect("the pre-refresh edit fault is contained");
+        assert!(!failed.changed(), "the failed edit publishes no frame");
+        assert_eq!(app.caret("realign-input"), Some(3));
+        assert_eq!(
+            app.presentation()
+                .expect("snapshot")
+                .find_label("realign-input")
+                .expect("input")
+                .edit()
+                .expect("edit state")
+                .caret(),
+            2,
+            "the cached committed frame keeps the pre-turn caret"
+        );
+
         armed.set(mode);
         let revision = app.presentation_revision();
         let report = app
@@ -1427,12 +1487,18 @@ fn a_change_that_realigns_a_kept_toggle_reports_no_change() {
         );
         assert!(
             !report.reveal().needs_reveal(),
-            "mode {mode}: a checkbox re-align moves no focus, caret or preedit"
+            "mode {mode}: the committed focus frame re-aligns the kept caret 3 back to 2; \
+             a live probe would report a phantom caret reveal"
         );
         assert_eq!(
             app.checked("realign-box"),
             Some(false),
             "mode {mode}: the checked binding remains authoritative"
+        );
+        assert_eq!(
+            app.caret("realign-input"),
+            Some(2),
+            "mode {mode}: the value binding clamps the kept caret back to the committed position"
         );
         assert_eq!(
             app.presentation()
@@ -1442,6 +1508,15 @@ fn a_change_that_realigns_a_kept_toggle_reports_no_change() {
                 .checked(),
             Some(false),
             "mode {mode}: the committed frame is unchanged"
+        );
+        assert_eq!(
+            app.presentation()
+                .expect("snapshot")
+                .find_label("realign-input")
+                .expect("input")
+                .text_value(),
+            Some("ab"),
+            "mode {mode}: the committed frame keeps the bound text"
         );
     }
 }

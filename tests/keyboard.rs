@@ -1570,8 +1570,9 @@ fn a_failed_arrow_move_does_not_turn_the_caret_round_trip_into_a_change() {
         "the local caret returns to the committed position"
     );
 
-    // 回到已提交位置的第二次移动：若基线停在未发布的 caret 1，这一 turn
-    // 会提交一个与已提交帧相同的帧并谎报 changed + caret 显露。
+    // 回到已提交位置的第二次移动：v5 的本地 caret 恢复让这一 turn 不再提交
+    // 未发布的 caret；已提交影子相同使 changed/reveal 保持静默。若基线停在
+    // 未发布的 caret 1，收尾会提交一份等值帧，旧 live probe 会谎报 caret 显露。
     armed.set(false);
     let report = app
         .dispatch_intent(Intent::keydown(
@@ -1631,7 +1632,10 @@ fn a_direct_keydown_after_a_failed_arrow_move_reports_no_change() {
 
     // 失败的默认只把本地 caret 恢复到已提交位置；树的脏标记也必须一并
     // 回滚，否则下一次直接 keydown 的收尾会提交一棵与 turn 前相同的树。
+    // 已提交影子相同使那次提交不谎报 changed，但会推进 revision；这里固定
+    // 无关 keydown 连 revision 都不推进。
     armed.set(false);
+    let revision = app.presentation_revision();
     let report = app
         .keydown_node(input, Key::Function(5))
         .expect("an unrelated direct key");
@@ -1642,6 +1646,11 @@ fn a_direct_keydown_after_a_failed_arrow_move_reports_no_change() {
     assert!(
         !report.reveal().needs_reveal(),
         "a restored frame requests no reveal"
+    );
+    assert_eq!(
+        app.presentation_revision(),
+        revision,
+        "a direct keydown on the restored frame commits no identical revision"
     );
     assert_eq!(app.caret("arrow-once"), Some(2));
     assert_eq!(

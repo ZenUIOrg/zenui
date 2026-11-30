@@ -895,12 +895,17 @@ impl TurnReport {
     /// 处理器写下了随收尾提交的可见状态时置位。文本输入的整体替换与文本
     /// 编辑都比较完整帧：绑定丢弃的替换/编辑只有连 caret/selection 都还原
     /// 时才静默，等值替换移动到末尾的 caret 仍算变化；重复提交相同的
-    /// preedit 不改变帧，也不置位。空的 keydown、未移动的焦点遍历、无写入
-    /// 的处理器、等值写入、没有已挂载消费者的写入与被受控绑定重新对齐的
-    /// 本地默认不置位。
+    /// preedit 本身不改变帧；其收尾 flush 若发布了别处保留的帧，仍按已
+    /// 提交帧差置位。空的 keydown、未移动的焦点遍历本身、
+    /// 无写入的处理器、等值写入、没有已挂载消费者的写入与被受控绑定重新
+    /// 对齐的本地默认不置位；但这些 turn 的收尾 flush 若发布了早先失败
+    /// turn 保留的帧，仍按已提交帧差置位。焦点/失焦/遍历命令同样只看提交
+    /// 后的呈现：重复聚焦当前控件本身不移动焦点，收尾提交的保留帧仍会
+    /// 置位，提交帧相同的等值对齐保持静默。
     ///
     /// 收尾在提交 revision **之后**才返回错误（失败的 Show/For 工厂或绑定
-    /// 读写）时，新帧已经进入呈现，仍然按提交置位；刷新之前失败的收尾
+    /// 读写）时，新帧已经进入呈现，仍然按提交的帧差置位；已提交帧与 turn
+    /// 开始相同（等值对齐）且没有写入证据时保持静默。刷新之前失败的收尾
     /// （settle/fault/写错误）没有运行值阶段，也没有新帧，不置位。
     ///
     /// 比较基线是宿主看到的上一次提交，而不是派发前的本地帧。刷新之前
@@ -919,8 +924,9 @@ impl TurnReport {
     /// 恢复。
     ///
     /// 文本编辑的 handler panic 会放弃尚未结算的本地编辑：受控输入由 `value`
-    /// 绑定还原，帧不变则不置位；没有 `value` 绑定的输入保留并提交已输入的
-    /// 文本，按已提交帧差异置位。`input()` 的外部替换在 panic 时不会被撤销，
+    /// 绑定还原，帧不变则不置位；没有 `value` 绑定的输入在收尾提交时保留并
+    /// 发布已输入的文本，按已提交帧差异置位。收尾在刷新之前失败（未提交）
+    /// 时，两类输入都恢复到 turn 前帧。`input()` 的外部替换在 panic 时不会被撤销，
     /// 绑定丢弃或对齐回已提交帧的替换/编辑按已提交影子判定，帧相同则保持
     /// 静默。`value={once(...)}` 同样是文本值绑定：panic 回滚恢复 turn 前帧，
     /// 随后的收尾把编辑器对齐到字面值，已输入但未提交的文本因此被替换。
@@ -933,7 +939,10 @@ impl TurnReport {
     /// 算）、被处理输入的 caret 默认、已提交的复选/文本帧变化与提交的挂载
     /// 结构都会置位，即使焦点在别的节点上。帧比较覆盖仍挂载的文本输入、
     /// 复选值与焦点；纯文本节点的内容与属性/样式值不在其中，仍按处理器
-    /// 写入证据报告。直接 caret/selection 原语（`set_caret_node`/
+    /// 写入证据报告（只在之后的提交里才发布的纯内容变化由 #434 跟踪）。
+    /// 焦点/失焦/遍历命令不采样写入证据，只按已提交帧差异报告；其 handler
+    /// 对纯文本/属性内容的写入因此不在报告范围内，见 #434。
+    /// 直接 caret/selection 原语（`set_caret_node`/
     /// `set_selection_node`/`select_all_node`）仍报告 `reveal` 而 `changed`
     /// 保持 `false`，见 #433。
     pub const fn changed(&self) -> bool {
@@ -6062,10 +6071,11 @@ fn text_frame(state: &State, node: NodeId, element: usize) -> Option<TextFrame> 
 /// 一次本地改动之前的树级脏标记；与本地帧一起回滚。
 ///
 /// 恢复本地帧（焦点、caret、文本、组合）表示这次改动从未发布：留下的脏
-/// 标记会让下一次 `finish_turn` 提交一棵与 turn 前相同的树，并按 revision
-/// 推进谎报 `changed`。只记录树级标记；`dispatch_text_edit` 同时标脏的值
-/// 节点保留——同一 turn 的 handler 写入也落在那里，必须留给值阶段对账，
-/// 而等值对账本身不会提交。
+/// 标记会让下一次 `finish_turn` 提交一棵与 turn 前相同的树。已提交影子
+/// 相同使这次提交不再谎报 `changed`，但 revision 仍会推进、影子仍会重建，
+/// 宿主会被要求做一次多余的场景构建；等值提交同样必须避免。只记录树级
+/// 标记；`dispatch_text_edit` 同时标脏的值节点保留——同一 turn 的 handler
+/// 写入也落在那里，必须留给值阶段对账，而等值对账本身不会提交。
 #[derive(Clone, Copy)]
 struct TreeDirtyBaseline {
     tree: Option<TreeSlot>,
@@ -14645,11 +14655,13 @@ impl Runtime {
             // 成 `DispatchError::Command` 结束宿主会话。
             let result = self.move_focus(tree, Some(element));
             self.finish_focus_turn(&mut report, result, baseline);
-            // 目标已经是焦点时 move_focus 不派发 handler、不推进 revision；
-            // 只有已提交的焦点真的换了才报告 changed。Stalled 的补发刷新与
-            // 提交后报错的刷新都由已提交影子覆盖。
+            // 目标已经是焦点时 move_focus 不派发 handler、不移动焦点，但收尾
+            // flush 仍可能发布早先失败 turn 保留的帧。changed 取已提交影子
+            // 的差异：焦点真的换了，或这次 flush 提交了任何与 turn 开始不同
+            // 的已发布呈现。等值对齐（已提交呈现没有变化）保持静默；
+            // Stalled 的补发刷新与提交后报错的刷新都由同一份影子覆盖。
             let diff = frames.diff_since(Some(tree));
-            if diff.reveal.focus_changed() {
+            if diff.moved {
                 report.mark_changed();
             }
             report.merge_reveal(diff.reveal);
@@ -14677,7 +14689,8 @@ impl Runtime {
                 });
             }
             // 与 `focus_node` 相同：变化与显露都只取焦点移动前后的已提交
-            // 影子；提交之后才报错的收尾同样已经发布了焦点。
+            // 影子；提交之后才报错的收尾同样已经发布了焦点。没有移动焦点
+            // 的 blur 也可能由收尾 flush 提交早先失败 turn 保留的帧。
             let frames = CommittedFrameBaseline::capture();
             let baseline = self.focus_baseline(tree, None);
             let mut report = TurnReport::default();
@@ -14686,7 +14699,7 @@ impl Runtime {
             let result = self.move_focus(tree, None);
             self.finish_focus_turn(&mut report, result, baseline);
             let diff = frames.diff_since(Some(tree));
-            if diff.reveal.focus_changed() {
+            if diff.moved {
                 report.mark_changed();
             }
             report.merge_reveal(diff.reveal);
@@ -14709,13 +14722,14 @@ impl Runtime {
                 return Ok(report);
             };
             // 与 `focus_node` 相同：提交之后才报错的刷新同样发布了焦点，
-            // 变化与显露都只取已提交影子。
+            // 变化与显露都只取已提交影子；没有焦点时收尾 flush 提交的保留
+            // 帧同样是呈现变化。
             let frames = CommittedFrameBaseline::capture();
             let baseline = self.focus_baseline(tree, None);
             let result = self.move_focus(tree, None);
             self.finish_focus_turn(&mut report, result, baseline);
             let diff = frames.diff_since(Some(tree));
-            if diff.reveal.focus_changed() {
+            if diff.moved {
                 report.mark_changed();
             }
             report.merge_reveal(diff.reveal);
@@ -14766,7 +14780,8 @@ impl Runtime {
             }
             let tree = TreeSlot::Window(window.key);
             // 与 `blur` 相同：revision 已经提交的失败刷新仍然发布了焦点，
-            // 变化与显露都只取已提交影子。
+            // 变化与显露都只取已提交影子；没有焦点时收尾 flush 提交的保留
+            // 帧同样是呈现变化。
             let frames = CommittedFrameBaseline::capture();
             let baseline = self.focus_baseline(tree, None);
             let mut report = TurnReport::default();
@@ -14775,7 +14790,7 @@ impl Runtime {
             let result = self.move_focus(tree, None);
             self.finish_focus_turn(&mut report, result, baseline);
             let diff = frames.diff_since(Some(tree));
-            if diff.reveal.focus_changed() {
+            if diff.moved {
                 report.mark_changed();
             }
             report.merge_reveal(diff.reveal);
@@ -14884,10 +14899,11 @@ impl Runtime {
         let flush_failed = result.is_err();
         self.finish_focus_turn(&mut report, result, baseline);
         let diff = frames.diff_since(Some(tree));
-        // 只有真的换了焦点才报告呈现变化；只有一个可聚焦控件时目标就是
-        // 当前焦点，不推进 revision，也不报告 changed。Stalled 的补发刷新
-        // 成功时同样由这次提交置位。
-        if diff.reveal.focus_changed() {
+        // changed 取已提交影子的差异：焦点真的换了，或收尾 flush 发布了
+        // 早先失败 turn 保留的帧。只有一个可聚焦控件时目标就是当前焦点，
+        // 本身不移动焦点，但等值提交必须保持静默；Stalled 的补发刷新成功
+        // 时同样由这次提交置位。
+        if diff.moved {
             report.mark_changed();
         }
         report.merge_reveal(diff.reveal);
@@ -15214,7 +15230,9 @@ impl Runtime {
     ///
     /// 调用方不能从这个结果推断“有没有新帧”：失败的刷新同样可能先在
     /// [`Self::refresh_tree_once`] 里提交 revision、后报错。`changed` 与
-    /// `reveal` 按调用方在移动前后取到的树 revision 差判定。
+    /// `reveal` 按调用方在移动前后取到的已提交影子
+    /// （[`CommittedFrameBaseline`]）判定，不只看焦点身份：收尾 flush 发布
+    /// 早先失败 turn 保留的帧同样是呈现变化。
     ///
     /// 失败刷新写回 `State` 的次要 typed 失败不再留给下一次无关 turn：本
     /// turn 是它们的归属，在这里并入报告（见
@@ -15302,8 +15320,9 @@ impl Runtime {
     ///
     /// 与 [`Self::finish_turn_plain`] 的差别只在错误路径：刷新失败时先把
     /// 写回 `State` 的次要 typed 失败并进同一报告，再结束 turn。这里不返回
-    /// 提交结果：调用方（焦点/blur/遍历入口）一律用移动前后的树 revision
-    /// 差判定 changed，提交后才报错的刷新也算提交。
+    /// 提交结果：调用方（焦点/blur/遍历入口）用移动前后的已提交影子判定
+    /// changed，提交后才报错的刷新也算提交，收尾 flush 发布的保留帧同样
+    /// 计入。
     fn finish_focus_turn_plain(&mut self, report: &mut TurnReport) {
         let finish = self.finish_command_changed();
         if let Some(error) = finish.error {

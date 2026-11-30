@@ -73,10 +73,19 @@ fn moving_focus_dispatches_blur_and_focus_exactly_once() {
     assert_eq!(focuses.get(), 1);
     assert_eq!(blurs.get(), 0, "the first focus has no previous target");
 
-    app.focus("A")
+    let again = app
+        .focus("A")
         .expect("focusing the current target is a no-op");
     assert_eq!(focuses.get(), 1);
     assert_eq!(blurs.get(), 0);
+    assert!(
+        !again.changed(),
+        "re-focusing the current target commits no change"
+    );
+    assert!(
+        !again.reveal().needs_reveal(),
+        "re-focusing the current target requests no reveal"
+    );
 
     app.focus("B").expect("focus B");
     assert_eq!(focuses.get(), 2);
@@ -1788,8 +1797,12 @@ fn a_failed_focus_move_in_a_window_restores_the_baseline_for_plain_turns() {
         "the cached committed frame still carries the old focus"
     );
 
-    // 恢复只改了本地状态：树的脏标记也必须回到 turn 前，否则下一次普通
-    // 收尾会提交一棵与已提交帧相同的树并谎报 changed。
+    // 恢复只改了本地状态：树的脏标记也必须回到 turn 前。已提交影子相同
+    // 使等值提交不再谎报 changed，但它仍会推进 revision、重建影子并让宿主
+    // 多做一次场景构建；空的 click 必须连 revision 都不推进。
+    let revision = app
+        .presentation_revision_of(window)
+        .expect("window revision");
     let idle = app
         .presentation_of(window)
         .expect("snapshot")
@@ -1806,6 +1819,12 @@ fn a_failed_focus_move_in_a_window_restores_the_baseline_for_plain_turns() {
     assert!(
         !report.reveal().needs_reveal(),
         "the empty click requests no reveal"
+    );
+    assert_eq!(
+        app.presentation_revision_of(window)
+            .expect("window revision"),
+        revision,
+        "the empty click commits no identical revision"
     );
 
     let retried = app
@@ -1827,5 +1846,338 @@ fn a_failed_focus_move_in_a_window_restores_the_baseline_for_plain_turns() {
             .and_then(|element| element.label()),
         Some("window-second"),
         "the committed frame carries the moved focus"
+    );
+}
+
+/// 一次性的 Memo 阶段写故障：未绑定输入的失败编辑保留本地 `abX`/caret 3，
+/// 已提交帧仍是 `ab`/caret 2；之后的收尾 flush 才发布这份帧。
+#[component]
+fn KeptEditFocusHost(armed: Rc<Cell<bool>>) -> MountResult<MountPlan> {
+    let sink = signal(0_i32);
+    let lazy = memo(move || {
+        sink.set(1);
+        1_i32
+    });
+    view! {
+        <text-input
+            aria:label="kept-focus"
+            on:input={move |_next: String| {
+                if armed.get() {
+                    let _ = lazy.get();
+                }
+            }}
+        />
+    }
+}
+
+/// 挂载 host 并留下一次未发布的编辑；`focused` 决定输入是否持有焦点。
+fn kept_focus_host(focused: bool) -> (Runtime, NodeId) {
+    let armed = Rc::new(Cell::new(false));
+    let mut app = Runtime::new();
+    app.mount({
+        let armed = armed.clone();
+        move || view! { <KeptEditFocusHost armed={armed.clone()} /> }
+    })
+    .expect("mount");
+    if focused {
+        app.focus("kept-focus").expect("focus the input");
+    }
+    let input = app
+        .presentation()
+        .expect("snapshot")
+        .find_label("kept-focus")
+        .expect("input")
+        .id();
+    app.type_text_node(input, "ab").expect("type the base text");
+    assert_eq!(app.caret("kept-focus"), Some(2));
+
+    armed.set(true);
+    let failed = app
+        .type_text_node(input, "X")
+        .expect("the pre-refresh fault is contained");
+    assert!(!failed.changed(), "the failed edit publishes no frame");
+    assert_eq!(app.caret("kept-focus"), Some(3));
+    (app, input)
+}
+
+#[test]
+fn re_focusing_the_current_target_reports_the_kept_frame_its_finalize_publishes() {
+    let (mut app, input) = kept_focus_host(true);
+    let revision = app.presentation_revision();
+
+    let report = app
+        .focus_node(input)
+        .expect("re-focusing the current target is contained");
+    assert!(
+        report.changed(),
+        "the finalize publishes the kept text frame even though focus did not move"
+    );
+    assert!(
+        report.reveal().caret_changed(),
+        "the committed caret moved from 2 to 3"
+    );
+    assert!(
+        !report.reveal().focus_changed(),
+        "focus stayed on the same input"
+    );
+    assert_ne!(
+        app.presentation_revision(),
+        revision,
+        "the finalize commits the dirty tree"
+    );
+    let snapshot = app.presentation().expect("snapshot");
+    let element = snapshot.find_label("kept-focus").expect("input");
+    assert_eq!(
+        element.text_value(),
+        Some("abX"),
+        "the committed frame carries the kept edit"
+    );
+    assert_eq!(
+        element.edit().expect("edit state").caret(),
+        3,
+        "the committed frame carries the kept caret"
+    );
+}
+
+#[test]
+fn blurring_without_focus_reports_the_kept_frame_its_finalize_publishes() {
+    let (mut app, _input) = kept_focus_host(false);
+    let revision = app.presentation_revision();
+
+    let report = app.blur().expect("blur without focus is contained");
+    assert!(
+        report.changed(),
+        "the finalize publishes the kept text frame even though no focus moved"
+    );
+    assert!(
+        !report.reveal().needs_reveal(),
+        "nothing is focused, so no committed focus/caret/preedit target moved"
+    );
+    assert_ne!(
+        app.presentation_revision(),
+        revision,
+        "the finalize commits the dirty tree"
+    );
+    let snapshot = app.presentation().expect("snapshot");
+    let element = snapshot.find_label("kept-focus").expect("input");
+    assert_eq!(
+        element.text_value(),
+        Some("abX"),
+        "the committed frame carries the kept edit"
+    );
+    assert_eq!(
+        element.edit().expect("edit state").caret(),
+        3,
+        "the committed frame carries the kept caret"
+    );
+}
+
+#[test]
+fn a_single_control_traversal_reports_the_kept_frame_its_finalize_publishes() {
+    let (mut app, _input) = kept_focus_host(true);
+    let revision = app.presentation_revision();
+
+    let report = app
+        .focus_next()
+        .expect("traverse the single focusable control");
+    assert!(
+        report.changed(),
+        "the finalize publishes the kept text frame even though the traversal kept focus"
+    );
+    assert!(
+        report.reveal().caret_changed(),
+        "the committed caret moved from 2 to 3"
+    );
+    assert!(
+        !report.reveal().focus_changed(),
+        "the only focusable control was already focused"
+    );
+    assert_ne!(
+        app.presentation_revision(),
+        revision,
+        "the finalize commits the dirty tree"
+    );
+    let snapshot = app.presentation().expect("snapshot");
+    let element = snapshot.find_label("kept-focus").expect("input");
+    assert_eq!(
+        element.text_value(),
+        Some("abX"),
+        "the committed frame carries the kept edit"
+    );
+    assert_eq!(
+        element.edit().expect("edit state").caret(),
+        3,
+        "the committed frame carries the kept caret"
+    );
+}
+
+/// 受控输入保存一次未发布的编辑（本地 `abX`/caret 3，已提交 `ab`/2）；下一次
+/// 收尾由 `value` 绑定把本地帧对齐回已提交位置。焦点命令本身不移动焦点。
+#[component]
+fn RealignKeptFocusHost(armed: Rc<Cell<bool>>) -> MountResult<MountPlan> {
+    let sink = signal(0_i32);
+    let lazy = memo(move || {
+        sink.set(1);
+        1_i32
+    });
+    let draft = signal(String::from("ab"));
+    view! {
+        <text-input
+            aria:label="realign-focus"
+            value={draft}
+            on:input={move |_next: String| {
+                if armed.get() {
+                    let _ = lazy.get();
+                }
+            }}
+        />
+    }
+}
+
+fn realign_kept_focus_host(focused: bool) -> (Runtime, Rc<Cell<bool>>, NodeId) {
+    let armed = Rc::new(Cell::new(false));
+    let mut app = Runtime::new();
+    app.mount({
+        let armed = armed.clone();
+        move || view! { <RealignKeptFocusHost armed={armed.clone()} /> }
+    })
+    .expect("mount");
+    if focused {
+        app.focus("realign-focus").expect("focus the input");
+    }
+    let input = app
+        .presentation()
+        .expect("snapshot")
+        .find_label("realign-focus")
+        .expect("input")
+        .id();
+    app.set_caret_node(input, 2)
+        .expect("commit the caret at the end");
+    // 先固定一份与当前 revision 匹配的已提交快照；失败的编辑不推进
+    // revision，缓存保持 turn 前帧。
+    app.presentation().expect("snapshot");
+
+    armed.set(true);
+    let failed = app
+        .type_text_node(input, "X")
+        .expect("the pre-refresh fault is contained");
+    assert!(!failed.changed(), "the failed edit publishes no frame");
+    assert_eq!(app.caret("realign-focus"), Some(3));
+    armed.set(false);
+    (app, armed, input)
+}
+
+#[test]
+fn re_focusing_a_kept_caret_that_realigns_reports_no_change() {
+    let (mut app, _armed, input) = realign_kept_focus_host(true);
+    let revision = app.presentation_revision();
+
+    let report = app
+        .focus_node(input)
+        .expect("re-focusing the current target is contained");
+    assert_ne!(
+        app.presentation_revision(),
+        revision,
+        "the finalize commits the dirty tree"
+    );
+    assert!(
+        !report.changed(),
+        "the finalize re-aligns the kept caret back to the committed frame"
+    );
+    assert!(
+        !report.reveal().needs_reveal(),
+        "the committed focus frame is unchanged"
+    );
+    assert_eq!(app.caret("realign-focus"), Some(2));
+    let snapshot = app.presentation().expect("snapshot");
+    let element = snapshot.find_label("realign-focus").expect("input");
+    assert_eq!(element.text_value(), Some("ab"));
+    assert_eq!(element.edit().expect("edit state").caret(), 2);
+}
+
+#[test]
+fn blurring_without_focus_that_realigns_a_kept_caret_reports_no_change() {
+    let (mut app, _armed, _input) = realign_kept_focus_host(false);
+    let revision = app.presentation_revision();
+
+    let report = app.blur().expect("blur without focus is contained");
+    assert_ne!(
+        app.presentation_revision(),
+        revision,
+        "the finalize commits the dirty tree"
+    );
+    assert!(
+        !report.changed(),
+        "the finalize re-aligns the kept caret back to the committed frame"
+    );
+    assert!(
+        !report.reveal().needs_reveal(),
+        "nothing is focused and the committed frame is unchanged"
+    );
+    assert_eq!(app.caret("realign-focus"), Some(2));
+    let snapshot = app.presentation().expect("snapshot");
+    let element = snapshot.find_label("realign-focus").expect("input");
+    assert_eq!(element.text_value(), Some("ab"));
+    assert_eq!(element.edit().expect("edit state").caret(), 2);
+}
+
+#[test]
+fn a_single_control_traversal_that_realigns_a_kept_caret_reports_no_change() {
+    let (mut app, _armed, _input) = realign_kept_focus_host(true);
+    let revision = app.presentation_revision();
+
+    let report = app
+        .focus_next()
+        .expect("traverse the single focusable control");
+    assert_ne!(
+        app.presentation_revision(),
+        revision,
+        "the finalize commits the dirty tree"
+    );
+    assert!(
+        !report.changed(),
+        "the finalize re-aligns the kept caret back to the committed frame"
+    );
+    assert!(
+        !report.reveal().needs_reveal(),
+        "the only control is already focused and the committed frame is unchanged"
+    );
+    assert_eq!(app.caret("realign-focus"), Some(2));
+    let snapshot = app.presentation().expect("snapshot");
+    let element = snapshot.find_label("realign-focus").expect("input");
+    assert_eq!(element.text_value(), Some("ab"));
+    assert_eq!(element.edit().expect("edit state").caret(), 2);
+}
+
+#[test]
+fn blur_node_reports_the_kept_frame_the_cleared_focus_publishes() {
+    let (mut app, input) = kept_focus_host(true);
+    let revision = app.presentation_revision();
+
+    let report = app.blur_node(input).expect("blur the focused input");
+    assert!(
+        report.changed(),
+        "the finalize publishes the kept text frame together with the cleared focus"
+    );
+    assert!(
+        report.reveal().focus_changed(),
+        "the committed focus moved from the input to none"
+    );
+    assert_ne!(
+        app.presentation_revision(),
+        revision,
+        "the finalize commits the dirty tree"
+    );
+    let snapshot = app.presentation().expect("snapshot");
+    let element = snapshot.find_label("kept-focus").expect("input");
+    assert_eq!(
+        element.text_value(),
+        Some("abX"),
+        "the committed frame carries the kept edit"
+    );
+    assert_eq!(
+        element.edit().expect("edit state").caret(),
+        3,
+        "the committed frame carries the kept caret"
     );
 }
