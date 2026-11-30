@@ -96,6 +96,10 @@ fn tab_reports_a_focus_reveal() {
         report.reveal().focus_changed(),
         "Tab moves focus and reports a reveal"
     );
+    assert!(
+        report.changed(),
+        "a successful Tab commits the focus it moves (#429)"
+    );
     assert!(report.reveal().needs_reveal());
     let after = app.presentation_of(window).expect("snapshot");
     assert!(after.focus().is_some(), "the snapshot has a focus target");

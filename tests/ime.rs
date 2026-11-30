@@ -971,6 +971,64 @@ fn a_cancelling_escape_whose_flush_never_commits_reports_no_change() {
     );
 }
 
+/// 同一次 pre-refresh 故障经路由 keydown 到达组合分支（`dispatch_intent`
+/// 在组合中的输入上直接进入 `keydown_node_inner`）：未提交的 preedit 移除
+/// 不得从本地探针复活成 reveal，changed 也必须沉默。公开宿主的窗口目标
+/// 与节点目标共用这条路径。
+#[test]
+fn a_routed_composing_escape_whose_flush_never_commits_reports_no_reveal() {
+    let mut app = Runtime::new();
+    app.mount(|| view! { <CancelFault /> }).expect("mount");
+    app.focus("cancel-fault").expect("focus the input");
+    app.compose_start("cancel-fault")
+        .expect("start composition");
+    app.compose_update("cancel-fault", "ni")
+        .expect("update the preedit");
+    let editor = app
+        .presentation()
+        .expect("snapshot")
+        .find_label("cancel-fault")
+        .expect("editor")
+        .id();
+    assert_eq!(app.preedit("cancel-fault"), Some(String::from("ni")));
+
+    let report = app
+        .dispatch_intent(Intent::keydown(editor, Key::Escape, Modifiers::default()))
+        .expect("the pre-refresh fault is contained");
+    assert_eq!(
+        report.errors(),
+        [TurnError::Reactive(ReactiveError::Context {
+            operation: "Signal::set",
+            phase: Phase::Memo,
+        })],
+        "the cancel handler's Memo fault is the turn's typed error"
+    );
+    assert!(
+        !report.changed(),
+        "the cancel commit stopped before the value stage"
+    );
+    assert!(
+        !report.reveal().needs_reveal(),
+        "the unpublished preedit removal must not reveal through the composing branch"
+    );
+    assert_eq!(
+        app.preedit("cancel-fault"),
+        None,
+        "the local cancel removed the preedit without publishing it"
+    );
+    assert_eq!(
+        app.presentation()
+            .expect("snapshot")
+            .find_label("cancel-fault")
+            .expect("editor")
+            .edit()
+            .expect("edit state")
+            .preedit(),
+        Some("ni"),
+        "the committed frame still carries the preedit"
+    );
+}
+
 /// 一次性的组合提交故障：`on:input` 先留下 Memo 阶段写故障再 panic，
 /// 收尾在值阶段之前停住；`Rc<Cell<bool>>` 让重试的那次提交干净通过。
 #[component]

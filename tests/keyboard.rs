@@ -2492,3 +2492,197 @@ fn a_sibling_routed_keydown_reports_a_windowed_for_band_change() {
     );
     assert_eq!(committed.row_bands()[0].first_row(), 0);
 }
+
+thread_local! {
+    /// 失败 factory 的执行次数。工厂体里写 Signal 本身是结构写入
+    /// （`StructureWriteRejected`），计数因此用线程本地值；每个测试线程
+    /// 各自递增，循环的每个 key 前重置。
+    static ACTIVATION_BOMB_RUNS: Cell<u32> = const { Cell::new(0) };
+}
+
+/// 每次挂载执行一次、总是失败的 factory：用来数同一次 keydown turn 里
+/// 结构失败被重跑了几次。
+#[component]
+fn CountedActivationBomb() -> MountResult<MountPlan> {
+    ACTIVATION_BOMB_RUNS.with(|runs| runs.set(runs.get() + 1));
+    Err(MountError::Component("activation boom"))
+}
+
+/// 普通按钮的激活默认：click handler 打开一个失败分支。
+#[component]
+fn ActivationBombHost(activations: Rc<Cell<u32>>) -> MountResult<MountPlan> {
+    let open = signal(false);
+    let when = memo(move || open.get());
+    let clicked = Rc::clone(&activations);
+    view! {
+        <view>
+            <button
+                aria:label="gate"
+                on:click={move || {
+                    clicked.set(clicked.get() + 1);
+                    open.set(true);
+                }}
+            >"Gate"</button>
+            <Show when={when}><CountedActivationBomb /></Show>
+        </view>
+    }
+}
+
+/// 提交按钮的激活默认：`on:submit` 打开一个失败分支。
+#[component]
+fn SubmitBombHost(submits: Rc<Cell<u32>>) -> MountResult<MountPlan> {
+    let open = signal(false);
+    let when = memo(move || open.get());
+    let submitted = Rc::clone(&submits);
+    view! {
+        <view>
+            <form
+                aria:label="form"
+                on:submit={move |_event: &mut SubmitEvent| {
+                    submitted.set(submitted.get() + 1);
+                    open.set(true);
+                }}
+            >
+                <button aria:label="send" type="submit">"Send"</button>
+            </form>
+            <Show when={when}><CountedActivationBomb /></Show>
+        </view>
+    }
+}
+
+/// 复选框的激活默认：`on:change` 打开一个失败分支。
+#[component]
+fn ChangeBombHost(changes: Rc<Cell<u32>>) -> MountResult<MountPlan> {
+    let open = signal(false);
+    let when = memo(move || open.get());
+    let changed = Rc::clone(&changes);
+    let checked = signal(false);
+    view! {
+        <view>
+            <checkbox
+                aria:label="gate"
+                checked={checked}
+                on:change={move |next: bool| {
+                    changed.set(changed.get() + 1);
+                    checked.set(next);
+                    open.set(true);
+                }}
+            />
+            <Show when={when}><CountedActivationBomb /></Show>
+        </view>
+    }
+}
+
+/// Enter/Space 的激活默认在自己的 click turn 里收尾；route_keydown 不得再
+/// 跑一次收尾。修复前失败的 Show 分支仍带 dirty 标记，第二次收尾会重跑
+/// factory 并追加一条相同的 FactoryFailed（按钮 2 次、提交 3 次、复选 3 次）。
+#[test]
+fn enter_and_space_activation_defaults_finalize_the_turn_exactly_once() {
+    for key in [Key::Enter, Key::Space] {
+        ACTIVATION_BOMB_RUNS.with(|runs| runs.set(0));
+        let activations = Rc::new(Cell::new(0));
+        let mut app = Runtime::new();
+        app.mount({
+            let activations = Rc::clone(&activations);
+            move || view! { <ActivationBombHost activations={activations.clone()} /> }
+        })
+        .expect("mount the activation host");
+        let gate = app
+            .presentation()
+            .expect("snapshot")
+            .find_label("gate")
+            .expect("gate")
+            .id();
+
+        let report = app
+            .dispatch_intent(Intent::keydown(gate, key, Modifiers::default()))
+            .expect("the activation failure is contained");
+        assert_eq!(
+            report.errors(),
+            [TurnError::FactoryFailed(MountError::Component(
+                "activation boom"
+            ))],
+            "{key:?}: one nested finalize reports the failing factory once"
+        );
+        assert_eq!(activations.get(), 1, "{key:?}: the click runs once");
+        assert_eq!(
+            ACTIVATION_BOMB_RUNS.with(Cell::get),
+            1,
+            "{key:?}: the failed factory is not retried by a second finalize"
+        );
+    }
+}
+
+#[test]
+fn enter_and_space_submit_defaults_finalize_the_turn_exactly_once() {
+    for key in [Key::Enter, Key::Space] {
+        ACTIVATION_BOMB_RUNS.with(|runs| runs.set(0));
+        let submits = Rc::new(Cell::new(0));
+        let mut app = Runtime::new();
+        app.mount({
+            let submits = Rc::clone(&submits);
+            move || view! { <SubmitBombHost submits={submits.clone()} /> }
+        })
+        .expect("mount the submit host");
+        let send = app
+            .presentation()
+            .expect("snapshot")
+            .find_label("send")
+            .expect("send")
+            .id();
+
+        let report = app
+            .dispatch_intent(Intent::keydown(send, key, Modifiers::default()))
+            .expect("the submit failure is contained");
+        assert_eq!(
+            report.errors(),
+            [TurnError::FactoryFailed(MountError::Component(
+                "activation boom"
+            ))],
+            "{key:?}: the submit turn reports the failing factory once"
+        );
+        assert_eq!(submits.get(), 1, "{key:?}: the form submits once");
+        assert_eq!(
+            ACTIVATION_BOMB_RUNS.with(Cell::get),
+            1,
+            "{key:?}: the failed factory is not retried by a second finalize"
+        );
+    }
+}
+
+#[test]
+fn enter_and_space_change_defaults_finalize_the_turn_exactly_once() {
+    for key in [Key::Enter, Key::Space] {
+        ACTIVATION_BOMB_RUNS.with(|runs| runs.set(0));
+        let changes = Rc::new(Cell::new(0));
+        let mut app = Runtime::new();
+        app.mount({
+            let changes = Rc::clone(&changes);
+            move || view! { <ChangeBombHost changes={changes.clone()} /> }
+        })
+        .expect("mount the change host");
+        let gate = app
+            .presentation()
+            .expect("snapshot")
+            .find_label("gate")
+            .expect("gate")
+            .id();
+
+        let report = app
+            .dispatch_intent(Intent::keydown(gate, key, Modifiers::default()))
+            .expect("the change failure is contained");
+        assert_eq!(
+            report.errors(),
+            [TurnError::FactoryFailed(MountError::Component(
+                "activation boom"
+            ))],
+            "{key:?}: the nested change turn reports the failing factory once"
+        );
+        assert_eq!(changes.get(), 1, "{key:?}: the change handler runs once");
+        assert_eq!(
+            ACTIVATION_BOMB_RUNS.with(Cell::get),
+            1,
+            "{key:?}: the failed factory is not retried by a second finalize"
+        );
+    }
+}

@@ -1630,6 +1630,105 @@ fn a_failed_focus_refresh_reports_its_memo_fault_in_the_same_turn() {
     );
 }
 
+/// 结构阶段（`For` 装配新行）创建、值阶段第一次读取的 memo：焦点处理器
+/// 插入一行并打开失败分支，两件事在同一次刷新里发生。`For` 新挂载行不
+/// 运行分支预刷新，compute 因此在树的值阶段以 `Phase::Memo` 运行。`mode`
+/// 选择它留下的 typed 失败：1 = Context fault + 创建拒绝，2 = Todo 事务
+/// Write 错误，3 = 仅创建拒绝。
+#[component]
+fn RefreshedLazyRowResiduals(mode: u8) -> MountResult<MountPlan> {
+    let store = Store::new();
+    let rows = memo(move || store.rows(Filter::All));
+    let open = signal(false);
+    let when = memo(move || open.get());
+    let sink = signal(0_i32);
+    view! {
+        <view>
+            <button
+                aria:label="victim"
+                on:focus={move |_event: FocusEvent| {
+                    open.set(true);
+                    let _ = Transaction::new().write(store.insert("lazy")).finish();
+                }}
+            >"Victim"</button>
+            <For each={rows} store={store} key={|row: &TodoRow| row.id}>
+                {move |_row: RowView<TodoRow>| -> MountResult<MountPlan> {
+                    let probe = memo(move || {
+                        match mode {
+                            1 => {
+                                sink.set(1);
+                                let _rejected = signal(1_u32);
+                            }
+                            2 => {
+                                let _ = Transaction::new()
+                                    .write(store.insert("ghost"))
+                                    .finish();
+                            }
+                            _ => {
+                                let _rejected = signal(1_u32);
+                            }
+                        }
+                        String::from("lazy")
+                    });
+                    view! { <view><text>{probe}</text></view> }
+                }}
+            </For>
+            <Show when={when}><Bomb /></Show>
+        </view>
+    }
+}
+
+/// 公开路径的 OBS7 残留折叠：memo 在结构阶段创建（刷新前不在 live 集合
+/// 里）、在同一次失败刷新的值阶段第一次计算，`Refreshed` 焦点 turn 把它的
+/// Context/Write/创建拒绝并入同一报告。修复前源码注释称“公共 API 构造
+/// 不出该场景”，这是错的；这些用例固定公开构造路径。
+#[test]
+fn a_refreshed_focus_turn_folds_a_lazy_memos_residual_channels() {
+    let cases: [(u8, Vec<TurnError>); 3] = [
+        (
+            1,
+            vec![
+                TurnError::Reactive(ReactiveError::Context {
+                    operation: "Signal::set",
+                    phase: Phase::Memo,
+                }),
+                TurnError::Creation(CreationError::NoOwner { phase: Phase::Memo }),
+            ],
+        ),
+        (
+            2,
+            vec![TurnError::Reactive(ReactiveError::Write(
+                WriteError::Context {
+                    operation: "Transaction::finish",
+                    phase: Phase::Memo,
+                },
+            ))],
+        ),
+        (
+            3,
+            vec![TurnError::Creation(CreationError::NoOwner {
+                phase: Phase::Memo,
+            })],
+        ),
+    ];
+    for (mode, residuals) in cases {
+        let mut app = Runtime::new();
+        app.mount(move || view! { <RefreshedLazyRowResiduals mode={mode} /> })
+            .expect("mount the lazy residual host");
+
+        let mut expected = vec![TurnError::FactoryFailed(MountError::Component("bomb"))];
+        expected.extend(residuals);
+        let report = app
+            .focus("victim")
+            .expect("the refreshed focus turn is contained");
+        assert_eq!(
+            report.errors(),
+            expected,
+            "mode {mode}: the lazy memo's residual channels are folded into the same turn"
+        );
+    }
+}
+
 /// 一次性的 Memo 阶段写故障：焦点处理器只写一个 live memo 的源信号，
 /// 故障在收尾的错误阶段出现，刷新在提交任何树之前停住。`Rc<Cell<bool>>`
 /// 保证只有第一次结算故障。
