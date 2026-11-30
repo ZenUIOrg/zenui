@@ -2183,6 +2183,23 @@ struct CloseReplyRequest {
     reply: CloseReply,
 }
 
+/// 关闭协议结算失败：错误连同故障位置一起返回。
+///
+/// 关闭组可能因为组内另一扇窗口的 cleanup 失败（确认窗口先释放，父窗口
+/// 随后释放）；入口按这个键记录 `WindowRequestFailed`，而不是一概记到
+/// 发起请求或回复的窗口。`Stale` 等目标级拒绝没有单一故障窗口，键只用于
+/// 记录路径，记录函数会忽略不可由诊断承载的变体。
+struct CloseFailure {
+    window: &'static str,
+    error: WindowError,
+}
+
+impl CloseFailure {
+    fn at(window: &'static str, error: WindowError) -> Self {
+        Self { window, error }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ItemInfo {
     /// 行数据来源 Store。
@@ -8218,9 +8235,11 @@ impl Runtime {
 
     /// 把一条已结算的请求失败记录为诊断，而不是留给宿主级错误通道。
     ///
-    /// `window` 是请求的目标（`Show`）或来源（`Hide`/`Close`）；应用级
-    /// `Quit` 失败没有单一窗口。`Pending` 关闭没有显示确认窗口时使用专用
-    /// 变体，保留父窗口 activation 与目录键。
+    /// `window` 是请求的目标（`Show`）、来源（`Hide`）或实际发生故障的
+    /// 窗口：关闭协议按故障位置归属，组内另一扇窗口的 cleanup 失败记到
+    /// 那扇窗口，而不是发起关闭或回复的窗口。应用级 `Quit` 失败没有单一
+    /// 窗口。`Pending` 关闭没有显示确认窗口时使用专用变体，保留父窗口
+    /// activation 与目录键。
     ///
     /// 记录的变体不去重，运行时队列也没有条数上限（见
     /// [`State::push_diagnostic`]）；headless 调用方在重试之间应排空诊断，
@@ -8323,9 +8342,9 @@ impl Runtime {
             let mut first_error = None;
             if let Some(parent) =
                 with_state(|state| state.pending_parent_for_confirmation(window.key))
-                && let Err(error) = self.deny_close(parent)
+                && let Err(failure) = self.deny_close(parent)
             {
-                first_error.get_or_insert(error);
+                first_error.get_or_insert(failure.error);
             }
             if !with_state(|state| state.window_live_in_tree(window)) {
                 return match first_error {
@@ -8334,9 +8353,9 @@ impl Runtime {
                 };
             }
             if with_state(|state| state.close_epochs.contains_key(window.key))
-                && let Err(error) = self.deny_close(window)
+                && let Err(failure) = self.deny_close(window)
             {
-                first_error.get_or_insert(error);
+                first_error.get_or_insert(failure.error);
             }
             if with_state(|state| state.window_live_in_tree(window)) {
                 let mut state = state.borrow_mut();
@@ -8563,10 +8582,12 @@ impl Runtime {
             if let Some(parent) =
                 with_state(|state| state.pending_parent_for_confirmation(window.key))
             {
-                return self.deny_close(parent);
+                return self.deny_close(parent).map_err(|failure| failure.error);
             }
             if with_state(|state| state.close_epochs.contains_key(window.key)) {
-                return self.release_close_group(window.key);
+                return self
+                    .release_close_group(window.key)
+                    .map_err(|failure| failure.error);
             }
             self.close_window_now(window)
         })
@@ -8581,7 +8602,8 @@ impl Runtime {
     ///
     /// 隐藏的 Confirm 窗口先恢复可见，再走关闭协议，避免不可见的确认提示；
     /// 确认窗口在待决 epoch 中的关闭请求等价于 Deny。关闭 turn 产生的诊断
-    /// 归到请求关闭的窗口；挂载确认窗口的诊断归到确认窗口。
+    /// 按故障位置归属：请求窗口自己的失败归到请求窗口，Deny/Allow 释放的
+    /// 确认窗口 cleanup 失败归到确认窗口；挂载确认窗口的诊断归到确认窗口。
     ///
     /// close handler 中隐式创建被拒绝时返回 [`WindowError::Creation`]：epoch
     /// 被撤销，窗口**保持打开**且可继续交互，错误只描述处理器契约违反。
@@ -8615,24 +8637,28 @@ impl Runtime {
         let result = self.with_diagnostic_window(window.key(), |runtime| {
             runtime.request_close_from_inner(window, source)
         });
-        if let Err(error) = &result {
-            self.record_request_failure(Some(window.key()), error);
+        match result {
+            Ok(()) => Ok(()),
+            Err(failure) => {
+                self.record_request_failure(Some(failure.window), &failure.error);
+                Err(failure.error)
+            }
         }
-        result
     }
 
     fn request_close_from_inner(
         &mut self,
         window: WindowCtx,
         source: CloseSource,
-    ) -> Result<(), WindowError> {
+    ) -> Result<(), CloseFailure> {
         let state = self.state.clone();
+        let at_source = |error| CloseFailure::at(window.key(), error);
         if window.runtime != state.borrow().id {
-            return Err(WindowError::WrongRuntime);
+            return Err(at_source(WindowError::WrongRuntime));
         }
         context::install(&state, || {
             if !with_state(|state| state.window_live_in_tree(window)) {
-                return Err(WindowError::Stale);
+                return Err(at_source(WindowError::Stale));
             }
             if let Some(parent) =
                 with_state(|state| state.pending_parent_for_confirmation(window.key))
@@ -8645,11 +8671,11 @@ impl Runtime {
                     .get(window.key)
                     .map(|entry| entry.spec.policy())
             }) else {
-                return Err(WindowError::UnknownWindow(window.key));
+                return Err(at_source(WindowError::UnknownWindow(window.key)));
             };
             if policy == ClosePolicy::Confirm {
                 if !with_state(|state| state.window_is_visible(window.key)) {
-                    self.show(window.key)?;
+                    self.show(window.key).map_err(at_source)?;
                 }
                 if let Some(confirmation) = with_state(|state| {
                     state
@@ -8657,12 +8683,14 @@ impl Runtime {
                         .get(window.key)
                         .map(|epoch| epoch.confirmation)
                 }) {
-                    self.show(confirmation)?;
+                    // 确认窗口的 factory/首帧失败仍归到发起关闭的窗口：
+                    // 它描述的是这次关闭请求，而不是确认窗口自己的 cleanup。
+                    self.show(confirmation).map_err(at_source)?;
                     return Ok(());
                 }
                 return self.begin_confirm_close(window, source);
             }
-            self.close_window_now(window)
+            self.close_window_now(window).map_err(at_source)
         })
     }
 
@@ -8951,21 +8979,24 @@ impl Runtime {
     /// 派发事件后调用。来源窗口在结算前关闭时请求被静默丢弃；其余错误
     /// 继续应用后续动作，再返回第一个错误。可由诊断承载的契约失败同时写入
     /// [`RuntimeDiagnostic::WindowRequestFailed`]（确认窗口缺失时为
-    /// [`RuntimeDiagnostic::CloseConfirmationNotShown`]），宿主据此继续
-    /// 消息循环而不是结束会话。关闭处理器可能在结算中要求显示确认窗口，
-    /// 因此 Confirm 的 request_close 内部也会结算这些 show 请求。
+    /// [`RuntimeDiagnostic::CloseConfirmationNotShown`]）；关闭回复按实际
+    /// 发生故障的窗口归属，组内确认窗口的 cleanup 失败记到确认窗口。
+    /// 宿主据此继续消息循环而不是结束会话。关闭处理器可能在结算中要求
+    /// 显示确认窗口，因此 Confirm 的 request_close 内部也会结算这些 show
+    /// 请求。
     pub fn apply_window_requests(&mut self) -> Result<usize, WindowError> {
         let replies = std::mem::take(&mut self.state.borrow_mut().close_replies);
         let mut applied = 0;
         let mut first_error = None;
         for reply in replies {
-            let parent = reply.request.parent.key();
             match self.apply_close_reply(reply) {
                 Ok(()) => applied += 1,
-                Err(WindowError::Stale) => {}
-                Err(error) => {
-                    self.record_request_failure(Some(parent), &error);
-                    first_error.get_or_insert(error);
+                Err(failure) => {
+                    if matches!(failure.error, WindowError::Stale) {
+                        continue;
+                    }
+                    self.record_request_failure(Some(failure.window), &failure.error);
+                    first_error.get_or_insert(failure.error);
                 }
             }
         }
@@ -9103,7 +9134,8 @@ impl Runtime {
         })
     }
 
-    fn apply_close_reply(&mut self, reply: CloseReplyRequest) -> Result<(), WindowError> {
+    fn apply_close_reply(&mut self, reply: CloseReplyRequest) -> Result<(), CloseFailure> {
+        let parent = reply.request.parent.key();
         let valid = {
             let state = self.state.borrow();
             state
@@ -9116,10 +9148,10 @@ impl Runtime {
                 })
         };
         if !valid {
-            return Err(WindowError::Stale);
+            return Err(CloseFailure::at(parent, WindowError::Stale));
         }
         match reply.reply {
-            CloseReply::Allow => self.release_close_group(reply.request.parent.key),
+            CloseReply::Allow => self.release_close_group(parent),
             CloseReply::Deny => self.deny_close(reply.request.parent),
         }
     }
@@ -9188,8 +9220,9 @@ impl Runtime {
         &mut self,
         window: WindowCtx,
         source: CloseSource,
-    ) -> Result<(), WindowError> {
+    ) -> Result<(), CloseFailure> {
         let state = self.state.clone();
+        let at_window = |error| CloseFailure::at(window.key(), error);
         context::install(&state, || {
             // 关闭入口只报告本次调用产生的错误。其它操作（例如失败的结构
             // 刷新）留下的 fault/write/creation 旁路必须先清掉，否则一次
@@ -9205,15 +9238,20 @@ impl Runtime {
                 .close_handlers
                 .get(window.key)
                 .cloned()
-                .ok_or(WindowError::Close(CloseError::MissingHandler))?;
+                .ok_or_else(|| at_window(WindowError::Close(CloseError::MissingHandler)))?;
             let confirmation = self
                 .state
                 .borrow()
                 .confirmation_window(window.key)
-                .ok_or(WindowError::Close(CloseError::ConfirmationNotDeclared))?;
+                .ok_or_else(|| {
+                    at_window(WindowError::Close(CloseError::ConfirmationNotDeclared))
+                })?;
             let stale = self.state.borrow().window_ctx(confirmation);
             if let Some(stale) = stale {
-                self.close_window(stale)?;
+                // 陈旧确认窗口的 cleanup 故障属于那扇窗口；其余关闭协议
+                // 失败描述的是这次关闭请求，归到发起关闭的窗口。
+                self.close_window(stale)
+                    .map_err(|error| CloseFailure::at(confirmation, error))?;
             }
 
             let request = {
@@ -9278,29 +9316,32 @@ impl Runtime {
                             state.record_pending_mount_error(MountError::Write(error));
                         });
                     }
-                    return Err(error);
+                    return Err(at_window(error));
                 }
             };
             if let Some(error) = creation {
-                return Err(self.reject_close_handler(
+                let error = self.reject_close_handler(
                     window.key,
                     queued_before,
                     WindowError::Creation(error),
-                ));
+                );
+                return Err(at_window(error));
             }
             if let Some(fault) = fault {
-                return Err(self.reject_close_handler(
+                let error = self.reject_close_handler(
                     window.key,
                     queued_before,
                     WindowError::Mount(State::context_error(fault)),
-                ));
+                );
+                return Err(at_window(error));
             }
             if let Some(error) = write_error {
-                return Err(self.reject_close_handler(
+                let error = self.reject_close_handler(
                     window.key,
                     queued_before,
                     WindowError::Mount(MountError::Write(error)),
-                ));
+                );
+                return Err(at_window(error));
             }
 
             // 显式 `request.allow()/deny()` 优先于返回值；关闭 turn 内排队的
@@ -9330,14 +9371,16 @@ impl Runtime {
                     if let Some(error) = settled.first_non_close_error {
                         self.abort_close_epoch(window.key, queued_before);
                         self.close_visible_confirmation(confirmation);
-                        return Err(error);
+                        return Err(at_window(error));
                     }
                     if !shown {
                         // Pending 但没有可见确认窗口：fail closed，按 Deny 结算。
                         // 嵌套关闭的失败不能解释父窗口为什么失败关闭；父窗口
                         // 自己的失败是声明的确认窗口没有出现。
                         self.deny_close(window)?;
-                        return Err(WindowError::Close(CloseError::ConfirmationNotShown));
+                        return Err(at_window(WindowError::Close(
+                            CloseError::ConfirmationNotShown,
+                        )));
                     }
                     Ok(())
                 }
@@ -9517,17 +9560,18 @@ impl Runtime {
 
     /// Allow：确认窗口与父窗口作为一组释放。
     ///
-    /// 两个窗口依次释放，cleanup panic 分别归到实际被释放的窗口。
-    fn release_close_group(&mut self, parent: &'static str) -> Result<(), WindowError> {
+    /// 两个窗口依次释放，cleanup panic 分别归到实际被释放的窗口；返回的
+    /// 错误携带发生故障的窗口键，供入口按故障位置记录诊断。
+    fn release_close_group(&mut self, parent: &'static str) -> Result<(), CloseFailure> {
         self.with_diagnostic_window(parent, |runtime| runtime.release_close_group_inner(parent))
     }
 
-    fn release_close_group_inner(&mut self, parent: &'static str) -> Result<(), WindowError> {
+    fn release_close_group_inner(&mut self, parent: &'static str) -> Result<(), CloseFailure> {
         let state = self.state.clone();
         context::install(&state, || {
             let epoch = { self.state.borrow_mut().close_epochs.remove(parent) };
             let Some(epoch) = epoch else {
-                return Err(WindowError::Stale);
+                return Err(CloseFailure::at(parent, WindowError::Stale));
             };
             let mut first_error = None;
             let confirmation = self.state.borrow().window_ctx(epoch.confirmation);
@@ -9535,16 +9579,17 @@ impl Runtime {
                 && let Err(error) = self.close_window_now(confirmation)
                 && error != WindowError::Stale
             {
-                first_error = Some(error);
+                first_error = Some(CloseFailure::at(epoch.confirmation, error));
             }
             let parent_ctx = self.state.borrow().window_ctx(parent);
-            let parent_error =
-                parent_ctx.and_then(|parent_ctx| self.close_window_now(parent_ctx).err());
+            let parent_error = parent_ctx
+                .and_then(|parent_ctx| self.close_window_now(parent_ctx).err())
+                .map(|error| CloseFailure::at(parent, error));
             // 组合释放有两条错误通道但只有一个返回值：确认窗口的错误先发生，
             // 父窗口随后释放（不能因为确认错误跳过）。父窗口错误只在确认
             // 窗口干净时返回；两条都失败时不能把先发生的确认错误丢掉。
             match first_error.or(parent_error) {
-                Some(error) => Err(error),
+                Some(failure) => Err(failure),
                 None => Ok(()),
             }
         })
@@ -9552,17 +9597,19 @@ impl Runtime {
 
     /// Deny：释放确认窗口、恢复父窗口输入，并尽量恢复挂起前的焦点。
     ///
-    /// 释放确认窗口的诊断仍归确认窗口；其余诊断归到父窗口。
-    fn deny_close(&mut self, parent: WindowCtx) -> Result<(), WindowError> {
+    /// 释放确认窗口的诊断仍归确认窗口；其余诊断归到父窗口。返回的错误
+    /// 携带发生故障的窗口键：确认窗口 cleanup 失败记到确认窗口，焦点恢复
+    /// 失败记到父窗口。
+    fn deny_close(&mut self, parent: WindowCtx) -> Result<(), CloseFailure> {
         self.with_diagnostic_window(parent.key(), |runtime| runtime.deny_close_inner(parent))
     }
 
-    fn deny_close_inner(&mut self, parent: WindowCtx) -> Result<(), WindowError> {
+    fn deny_close_inner(&mut self, parent: WindowCtx) -> Result<(), CloseFailure> {
         let state = self.state.clone();
         context::install(&state, || {
             let epoch = { self.state.borrow_mut().close_epochs.remove(parent.key) };
             let Some(epoch) = epoch else {
-                return Err(WindowError::Stale);
+                return Err(CloseFailure::at(parent.key(), WindowError::Stale));
             };
             let mut first_error = None;
             let confirmation = self.state.borrow().window_ctx(epoch.confirmation);
@@ -9570,7 +9617,7 @@ impl Runtime {
                 && let Err(error) = self.close_window_now(confirmation)
                 && error != WindowError::Stale
             {
-                first_error = Some(error);
+                first_error = Some(CloseFailure::at(epoch.confirmation, error));
             }
             let still_live = self.state.borrow().window_ctx(parent.key).is_some();
             if still_live {
@@ -9589,14 +9636,17 @@ impl Runtime {
                         let baseline = self.focus_baseline(tree, Some(target));
                         if let Err(error) = self.move_focus(tree, Some(target)) {
                             // 焦点恢复失败不覆盖已发生的确认窗口关闭错误。
-                            first_error.get_or_insert(WindowError::Mount(error.into_mount_error()));
+                            first_error.get_or_insert(CloseFailure::at(
+                                parent.key(),
+                                WindowError::Mount(error.into_mount_error()),
+                            ));
                             self.restore_unpublished_focus(baseline);
                         }
                     }
                 }
             }
             match first_error {
-                Some(error) => Err(error),
+                Some(failure) => Err(failure),
                 None => Ok(()),
             }
         })

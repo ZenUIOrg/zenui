@@ -17558,7 +17558,9 @@ mod tests {
         let diagnostics = host.take_diagnostics();
         assert!(
             diagnostics.iter().any(|diagnostic| {
-                diagnostic.window() == Some(MAIN)
+                // 故障发生在确认窗口的 cleanup 里，诊断按故障位置归到
+                // 确认窗口；父窗口保持打开与启用。
+                diagnostic.window() == Some(CONFIRM)
                     && matches!(
                         diagnostic.runtime(),
                         Some(RuntimeDiagnostic::WindowRequestFailed(
