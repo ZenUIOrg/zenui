@@ -7,6 +7,7 @@ members = [
     "crates/style",
     "crates/view",
     "crates/render",
+    "crates/runtime",
     "crates/windows",
     "crates/demo",
     "crates/perf",
@@ -38,6 +39,7 @@ zenui-demo = { path = "crates/demo" }
 zenui-macro = { path = "crates/macro" }
 zenui-presentation = { path = "crates/presentation" }
 zenui-render = { path = "crates/render" }
+zenui-runtime = { path = "crates/runtime" }
 zenui-style = { path = "crates/style" }
 zenui-view = { path = "crates/view" }
 zenui-windows = { path = "crates/windows" }
@@ -117,6 +119,7 @@ zenui-core.workspace = true
 zenui-view.workspace = true
 zenui-macro.workspace = true
 zenui-presentation.workspace = true
+zenui-runtime.workspace = true
 zenui-style.workspace = true
 
 [dev-dependencies]

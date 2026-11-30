@@ -5,7 +5,7 @@ error[E0004]: non-exhaustive patterns: `_` not covered
    |           ^^^^^^^^^^ pattern `_` not covered
    |
 note: `RuntimeDiagnostic` defined here
-  --> $WORKSPACE/src/runtime.rs
+  --> $WORKSPACE/crates/runtime/src/runtime.rs
    |
    | pub enum RuntimeDiagnostic {
    | ^^^^^^^^^^^^^^^^^^^^^^^^^^

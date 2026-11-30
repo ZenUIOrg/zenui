@@ -61,8 +61,8 @@ impl Intent {
     /// 带指针细节的点击；宿主在松开时构造，UIA 与测试使用默认细节。
     pub const fn click_detailed(
         target: NodeId,
-        position: Option<crate::view::Point>,
-        button: Option<crate::view::MouseButton>,
+        position: Option<zenui_view::Point>,
+        button: Option<zenui_view::MouseButton>,
         click_count: u8,
         modifiers: Modifiers,
     ) -> Self {
@@ -413,8 +413,8 @@ impl Runtime {
         &mut self,
         hit: NodeId,
         source: EventSource,
-        position: Option<crate::view::Point>,
-        button: Option<crate::view::MouseButton>,
+        position: Option<zenui_view::Point>,
+        button: Option<zenui_view::MouseButton>,
         click_count: u8,
         modifiers: Modifiers,
     ) -> Result<(TurnReport, bool), DispatchError> {

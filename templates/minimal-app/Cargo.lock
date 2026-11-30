@@ -2322,6 +2322,7 @@ dependencies = [
  "zenui-core",
  "zenui-macro",
  "zenui-presentation",
+ "zenui-runtime",
  "zenui-style",
  "zenui-view",
 ]
@@ -2360,6 +2361,16 @@ dependencies = [
  "wgpu",
  "zenui-presentation",
  "zenui-style",
+]
+
+[[package]]
+name = "zenui-runtime"
+version = "0.1.0"
+dependencies = [
+ "zenui-core",
+ "zenui-presentation",
+ "zenui-style",
+ "zenui-view",
 ]
 
 [[package]]

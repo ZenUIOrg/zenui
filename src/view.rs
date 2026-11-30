@@ -1,8 +1,7 @@
 //! 输入契约的公开入口；类型定义位于 `zenui-view`。
 //!
 //! 这里只转发拆分前 `zenui::view` 已有的公开类型、构造函数与错误词汇，保持
-//! 宏契约路径。runtime 专用 seam（`ForPlan` 之外的计划擦除、读源身份与
-//! Store 读取器）只在本 crate 内可见，不扩大 facade 的公开面。
+//! 宏契约路径；`zenui-view` 的计划求值 seam 不在 facade 重新导出。
 
 pub use zenui_view::{
     Attr, AttrValue, BlurEvent, ChangeEvent, Children, ChildrenFactory, ClickEvent, Code,
@@ -22,9 +21,4 @@ pub use zenui_view::{
     on_composition_end_value, on_composition_start, on_composition_start_value,
     on_composition_update, on_composition_update_value, on_dblclick, on_focus, on_focus_value,
     on_input, on_input_string, on_keydown, on_keydown_bubble, on_keydown_capture, on_submit,
-};
-
-// runtime 计划求值使用的 seam；它们不是 `zenui::view` 的公开面。
-pub(crate) use zenui_view::{
-    ErasedRowView, ErasedStore, ForDriver, ForRows, OnceRead, ReadIdentity,
 };

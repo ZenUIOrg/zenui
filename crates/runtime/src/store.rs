@@ -318,14 +318,14 @@ impl Default for Store {
 
 /// Todo 的 `For` 入口：`each` 读源与应用 Store 组合成 `ForSource<TodoRow>`，
 /// 模型 Store 句柄不经公开 API 泄漏。
-impl crate::view::ForStore for Store {
+impl zenui_view::ForStore for Store {
     type Row = TodoRow;
 
     fn for_source(
         &self,
-        rows: impl Into<crate::view::Read<RowSet>>,
-    ) -> crate::view::ForSource<TodoRow> {
-        crate::view::ForSource::new(self.model_store(), rows)
+        rows: impl Into<zenui_view::Read<RowSet>>,
+    ) -> zenui_view::ForSource<TodoRow> {
+        zenui_view::ForSource::new(self.model_store(), rows)
     }
 }
 

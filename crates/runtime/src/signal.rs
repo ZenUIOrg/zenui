@@ -104,7 +104,7 @@ impl<T: ReactiveValue> Signal<T> {
             state.try_read_signal(self.id, self.generation, true)
         }) {
             Ok(value) => value,
-            Err(crate::view::ReadFault::Disposed) => {
+            Err(zenui_view::ReadFault::Disposed) => {
                 panic!("signal belongs to a disposed owner")
             }
             Err(fault) => panic!("signal read failed: {fault}"),
@@ -112,7 +112,7 @@ impl<T: ReactiveValue> Signal<T> {
     }
 
     /// setup 阶段的一次性读取：不注册依赖，读取失败返回 typed fault。
-    pub(crate) fn try_get_once(self) -> Result<T, crate::view::ReadFault> {
+    pub(crate) fn try_get_once(self) -> Result<T, zenui_view::ReadFault> {
         with_state_of(self.runtime, |state| {
             state.try_read_signal(self.id, self.generation, false)
         })
@@ -204,17 +204,17 @@ impl<T: ReactiveValue> Memo<T> {
     ///
     /// 所属 owner 已释放、计算闭包 panic 且没有最后值、或读到计算中的自身
     /// （memo 环）时 panic。绑定求值不走这条路径：它把同一情况转成
-    /// [`crate::view::ReadFault`] 并保留最后已提交值。
+    /// [`zenui_view::ReadFault`] 并保留最后已提交值。
     pub fn get(self) -> T {
         match self.read_result(true, false) {
             Ok(value) => value,
-            Err(crate::view::ReadFault::Disposed) => {
+            Err(zenui_view::ReadFault::Disposed) => {
                 panic!("memo belongs to a disposed owner")
             }
-            Err(crate::view::ReadFault::GraphCycle) => {
+            Err(zenui_view::ReadFault::GraphCycle) => {
                 panic!("memo {} was read while computing (cycle)", self.id)
             }
-            Err(crate::view::ReadFault::ComputedPanicked) => {
+            Err(zenui_view::ReadFault::ComputedPanicked) => {
                 // 没有最后值时保留 compute panic 的诊断文本，调用方仍能看到
                 // 用户闭包失败的原因；可失败读取则返回 typed ComputedPanicked。
                 if let Some(panic) = self.last_panic() {
@@ -222,25 +222,25 @@ impl<T: ReactiveValue> Memo<T> {
                 }
                 panic!("memo {} is poisoned and has no committed value", self.id)
             }
-            Err(crate::view::ReadFault::FieldMissing(error)) => {
+            Err(zenui_view::ReadFault::FieldMissing(error)) => {
                 unreachable!("a memo read cannot produce a field fault: {error}")
             }
         }
     }
 
     /// setup 阶段的一次性读取：不向上游 memo 注册依赖，失败返回 typed fault。
-    pub(crate) fn try_get_once(self) -> Result<T, crate::view::ReadFault> {
+    pub(crate) fn try_get_once(self) -> Result<T, zenui_view::ReadFault> {
         self.read_result(false, false)
     }
 
     /// 绑定求值读取：毒化 memo 即使保留最后值也返回 typed fault。
-    pub(crate) fn try_read_binding(self) -> Result<T, crate::view::ReadFault> {
+    pub(crate) fn try_read_binding(self) -> Result<T, zenui_view::ReadFault> {
         self.read_result(false, true)
     }
 
     /// memo 读取的唯一实现；`track` 决定是否向正在计算的父 memo 注册依赖，
     /// `fault_on_poison` 决定毒化且仍有最后值时返回旧值还是 `ComputedPanicked`。
-    fn read_result(self, track: bool, fault_on_poison: bool) -> Result<T, crate::view::ReadFault> {
+    fn read_result(self, track: bool, fault_on_poison: bool) -> Result<T, zenui_view::ReadFault> {
         // 差分 oracle：绕过生产 memo 缓存与 dirty 标记，按 oracle 自己的
         // 拓扑重算值；生产缓存必须保持原样，否则比较的两个结果会互相污染。
         #[cfg(test)]
@@ -278,13 +278,13 @@ impl<T: ReactiveValue> Memo<T> {
                     state.abort_memo(self.id, panic, previous);
                 });
                 if fault_on_poison {
-                    return Err(crate::view::ReadFault::ComputedPanicked);
+                    return Err(zenui_view::ReadFault::ComputedPanicked);
                 }
                 match with_state_of(self.runtime, |state| {
                     state.memo_try_ready::<T>(self.id, self.generation)
                 })? {
                     Some(value) => Ok(value),
-                    None => Err(crate::view::ReadFault::ComputedPanicked),
+                    None => Err(zenui_view::ReadFault::ComputedPanicked),
                 }
             }
         }
@@ -672,7 +672,7 @@ impl crate::runtime::State {
     ) -> T {
         match self.try_read_signal(id, generation, track) {
             Ok(value) => value,
-            Err(crate::view::ReadFault::Disposed) => {
+            Err(zenui_view::ReadFault::Disposed) => {
                 panic!("signal belongs to a disposed owner")
             }
             Err(fault) => panic!("signal read failed: {fault}"),
@@ -684,19 +684,19 @@ impl crate::runtime::State {
         id: u32,
         generation: u32,
         track: bool,
-    ) -> Result<T, crate::view::ReadFault> {
+    ) -> Result<T, zenui_view::ReadFault> {
         // 被拒绝的隐式创建返回哨兵句柄；它不命中任何 cell，读取按 Disposed 拒绝。
         let Some(cell) = self.signals.get(self.signal_index(id)) else {
-            return Err(crate::view::ReadFault::Disposed);
+            return Err(zenui_view::ReadFault::Disposed);
         };
         if cell.disposed {
-            return Err(crate::view::ReadFault::Disposed);
+            return Err(zenui_view::ReadFault::Disposed);
         }
         if cell.generation != generation {
             if id != REJECTED_SOURCE {
                 self.note_stale_source(id);
             }
-            return Err(crate::view::ReadFault::Disposed);
+            return Err(zenui_view::ReadFault::Disposed);
         }
         let cell = &self.signals[self.signal_index(id)];
         let value = cell
@@ -818,7 +818,7 @@ impl crate::runtime::State {
         &mut self,
         id: u32,
         generation: u32,
-    ) -> Result<Option<T>, crate::view::ReadFault> {
+    ) -> Result<Option<T>, zenui_view::ReadFault> {
         self.memo_try_ready_mode::<T>(id, generation, false)
     }
 
@@ -828,7 +828,7 @@ impl crate::runtime::State {
         &mut self,
         id: u32,
         generation: u32,
-    ) -> Result<Option<T>, crate::view::ReadFault> {
+    ) -> Result<Option<T>, zenui_view::ReadFault> {
         self.memo_try_ready_mode::<T>(id, generation, true)
     }
 
@@ -837,20 +837,20 @@ impl crate::runtime::State {
         id: u32,
         generation: u32,
         fault_on_poison: bool,
-    ) -> Result<Option<T>, crate::view::ReadFault> {
+    ) -> Result<Option<T>, zenui_view::ReadFault> {
         let index = self.memo_index(id);
         // 被拒绝的隐式创建返回哨兵句柄；读取按 Disposed 拒绝。
         let Some(cell) = self.memos.get(index) else {
-            return Err(crate::view::ReadFault::Disposed);
+            return Err(zenui_view::ReadFault::Disposed);
         };
         if cell.disposed {
-            return Err(crate::view::ReadFault::Disposed);
+            return Err(zenui_view::ReadFault::Disposed);
         }
         if cell.generation != generation {
             if id != REJECTED_SOURCE {
                 self.note_stale_source(id);
             }
-            return Err(crate::view::ReadFault::Disposed);
+            return Err(zenui_view::ReadFault::Disposed);
         }
         if self.memos[index].computing {
             // 环上的每个参与者都做标记：最终哪个 memo 的 compute 先中止，
@@ -859,7 +859,7 @@ impl crate::runtime::State {
             for memo in cycle {
                 self.memos[memo as usize].cycle = true;
             }
-            return Err(crate::view::ReadFault::GraphCycle);
+            return Err(zenui_view::ReadFault::GraphCycle);
         }
         let cell = &self.memos[index];
         if cell.poisoned.is_some() {
@@ -868,9 +868,9 @@ impl crate::runtime::State {
             // 本次求值成功。
             if fault_on_poison {
                 return Err(if cell.cycle {
-                    crate::view::ReadFault::GraphCycle
+                    zenui_view::ReadFault::GraphCycle
                 } else {
-                    crate::view::ReadFault::ComputedPanicked
+                    zenui_view::ReadFault::ComputedPanicked
                 });
             }
             if let Some(value) = &cell.value {
@@ -878,7 +878,7 @@ impl crate::runtime::State {
                     (*value.clone().downcast::<T>().expect("memo value type")).clone(),
                 ));
             }
-            return Err(crate::view::ReadFault::ComputedPanicked);
+            return Err(zenui_view::ReadFault::ComputedPanicked);
         }
         if cell.dirty {
             return Ok(None);
@@ -1291,7 +1291,7 @@ impl crate::runtime::State {
 }
 
 impl<T: ReactiveValue> zenui_view::ReadSource<T> for Signal<T> {
-    fn read_once(&self) -> Result<T, crate::view::ReadFault> {
+    fn read_once(&self) -> Result<T, zenui_view::ReadFault> {
         (*self).try_get_once()
     }
 
@@ -1301,7 +1301,7 @@ impl<T: ReactiveValue> zenui_view::ReadSource<T> for Signal<T> {
 }
 
 impl<T: ReactiveValue> zenui_view::ReadSource<T> for Memo<T> {
-    fn read_once(&self) -> Result<T, crate::view::ReadFault> {
+    fn read_once(&self) -> Result<T, zenui_view::ReadFault> {
         (*self).try_get_once()
     }
 
@@ -1310,119 +1310,119 @@ impl<T: ReactiveValue> zenui_view::ReadSource<T> for Memo<T> {
     }
 }
 
-impl<T: ReactiveValue> From<Signal<T>> for crate::view::Read<T> {
+impl<T: ReactiveValue> From<Signal<T>> for zenui_view::Read<T> {
     fn from(value: Signal<T>) -> Self {
-        crate::view::Read::dynamic(Rc::new(value))
+        zenui_view::Read::dynamic(Rc::new(value))
     }
 }
 
-impl<T: ReactiveValue> From<Memo<T>> for crate::view::Read<T> {
+impl<T: ReactiveValue> From<Memo<T>> for zenui_view::Read<T> {
     fn from(value: Memo<T>) -> Self {
-        crate::view::Read::dynamic(Rc::new(value))
+        zenui_view::Read::dynamic(Rc::new(value))
     }
 }
 
-impl<T: ReactiveValue> From<Once<T>> for crate::view::Read<T> {
+impl<T: ReactiveValue> From<Once<T>> for zenui_view::Read<T> {
     fn from(value: Once<T>) -> Self {
-        crate::view::Read::Once(crate::view::OnceRead::new(value.into_inner()))
+        zenui_view::Read::Once(zenui_view::OnceRead::new(value.into_inner()))
     }
 }
 
-impl From<Once<&'static str>> for crate::view::Read<String> {
+impl From<Once<&'static str>> for zenui_view::Read<String> {
     fn from(value: Once<&'static str>) -> Self {
-        crate::view::Read::Once(crate::view::OnceRead::new(value.into_inner().to_owned()))
+        zenui_view::Read::Once(zenui_view::OnceRead::new(value.into_inner().to_owned()))
     }
 }
 
 impl zenui_view::IntoText for Once<String> {
-    fn into_text(self) -> crate::view::Read<String> {
-        crate::view::Read::Once(crate::view::OnceRead::new(self.into_inner()))
+    fn into_text(self) -> zenui_view::Read<String> {
+        zenui_view::Read::Once(zenui_view::OnceRead::new(self.into_inner()))
     }
 }
 
 impl zenui_view::IntoText for Once<&'static str> {
-    fn into_text(self) -> crate::view::Read<String> {
-        crate::view::Read::from(self)
+    fn into_text(self) -> zenui_view::Read<String> {
+        zenui_view::Read::from(self)
     }
 }
 
 impl zenui_view::IntoText for Signal<String> {
-    fn into_text(self) -> crate::view::Read<String> {
-        crate::view::Read::from(self)
+    fn into_text(self) -> zenui_view::Read<String> {
+        zenui_view::Read::from(self)
     }
 }
 
 impl zenui_view::IntoText for Memo<String> {
-    fn into_text(self) -> crate::view::Read<String> {
-        crate::view::Read::from(self)
+    fn into_text(self) -> zenui_view::Read<String> {
+        zenui_view::Read::from(self)
     }
 }
 
 impl zenui_view::IntoAttr for Once<String> {
-    fn into_attr(self) -> crate::view::AttrValue {
-        crate::view::AttrValue::Text(zenui_view::IntoText::into_text(self))
+    fn into_attr(self) -> zenui_view::AttrValue {
+        zenui_view::AttrValue::Text(zenui_view::IntoText::into_text(self))
     }
 }
 
 impl zenui_view::IntoAttr for Once<&'static str> {
-    fn into_attr(self) -> crate::view::AttrValue {
-        crate::view::AttrValue::Text(crate::view::Read::from(self))
+    fn into_attr(self) -> zenui_view::AttrValue {
+        zenui_view::AttrValue::Text(zenui_view::Read::from(self))
     }
 }
 
 impl zenui_view::IntoAttr for Once<bool> {
-    fn into_attr(self) -> crate::view::AttrValue {
-        crate::view::AttrValue::Bool(crate::view::Read::Once(crate::view::OnceRead::new(
+    fn into_attr(self) -> zenui_view::AttrValue {
+        zenui_view::AttrValue::Bool(zenui_view::Read::Once(zenui_view::OnceRead::new(
             self.into_inner(),
         )))
     }
 }
 
 impl zenui_view::IntoAttr for Signal<String> {
-    fn into_attr(self) -> crate::view::AttrValue {
-        crate::view::AttrValue::Text(crate::view::Read::from(self))
+    fn into_attr(self) -> zenui_view::AttrValue {
+        zenui_view::AttrValue::Text(zenui_view::Read::from(self))
     }
 }
 
 impl zenui_view::IntoAttr for Memo<String> {
-    fn into_attr(self) -> crate::view::AttrValue {
-        crate::view::AttrValue::Text(crate::view::Read::from(self))
+    fn into_attr(self) -> zenui_view::AttrValue {
+        zenui_view::AttrValue::Text(zenui_view::Read::from(self))
     }
 }
 
 impl zenui_view::IntoAttr for Signal<bool> {
-    fn into_attr(self) -> crate::view::AttrValue {
-        crate::view::AttrValue::Bool(crate::view::Read::from(self))
+    fn into_attr(self) -> zenui_view::AttrValue {
+        zenui_view::AttrValue::Bool(zenui_view::Read::from(self))
     }
 }
 
 impl zenui_view::IntoAttr for Memo<bool> {
-    fn into_attr(self) -> crate::view::AttrValue {
-        crate::view::AttrValue::Bool(crate::view::Read::from(self))
+    fn into_attr(self) -> zenui_view::AttrValue {
+        zenui_view::AttrValue::Bool(zenui_view::Read::from(self))
     }
 }
 
 impl zenui_view::IntoNode for Once<String> {
-    fn into_node(self) -> crate::view::PlanNode {
-        crate::view::PlanNode::Text(zenui_view::IntoText::into_text(self))
+    fn into_node(self) -> zenui_view::PlanNode {
+        zenui_view::PlanNode::Text(zenui_view::IntoText::into_text(self))
     }
 }
 
 impl zenui_view::IntoNode for Once<&'static str> {
-    fn into_node(self) -> crate::view::PlanNode {
-        crate::view::PlanNode::Text(zenui_view::IntoText::into_text(self))
+    fn into_node(self) -> zenui_view::PlanNode {
+        zenui_view::PlanNode::Text(zenui_view::IntoText::into_text(self))
     }
 }
 
 impl zenui_view::IntoNode for Signal<String> {
-    fn into_node(self) -> crate::view::PlanNode {
-        crate::view::PlanNode::Text(zenui_view::IntoText::into_text(self))
+    fn into_node(self) -> zenui_view::PlanNode {
+        zenui_view::PlanNode::Text(zenui_view::IntoText::into_text(self))
     }
 }
 
 impl zenui_view::IntoNode for Memo<String> {
-    fn into_node(self) -> crate::view::PlanNode {
-        crate::view::PlanNode::Text(zenui_view::IntoText::into_text(self))
+    fn into_node(self) -> zenui_view::PlanNode {
+        zenui_view::PlanNode::Text(zenui_view::IntoText::into_text(self))
     }
 }
 

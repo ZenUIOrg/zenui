@@ -1,9 +1,9 @@
 #![allow(unused_braces)]
 
-use crate::model::{FieldDef, SchemaBuilder};
 use crate::prelude::*;
 use crate::runtime::*;
 use crate::{component, memo, signal, view};
+use zenui_core::model::{FieldDef, SchemaBuilder};
 
 const TEXT: FieldId = FieldId::new(0);
 

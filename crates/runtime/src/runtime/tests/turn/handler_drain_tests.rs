@@ -912,7 +912,7 @@ impl Row for MappingRow {
 
 fn mapping_store_id() -> StoreId {
     RowStore::<MappingRow>::new(
-        crate::model::SchemaBuilder::new()
+        zenui_core::model::SchemaBuilder::new()
             .build()
             .expect("empty mapping schema"),
     )
