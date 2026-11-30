@@ -414,8 +414,8 @@ impl RoutedKeyFrame {
 /// 重建沿已提交的挂载树线性遍历一次，只克隆文本帧与复选值。
 #[derive(Clone, Default)]
 struct CommittedPresentation {
-    /// 挂载节点身份与顺序的指纹：值刷新不改变它，Show 分支、For 行集与
-    /// 挂载/卸载会改变它。
+    /// 挂载节点身份与顺序的指纹：值刷新不改变它，Show 分支、For 已挂载
+    /// 行集、窗口化 For 的行带字段与挂载/卸载会改变它。
     structure: u64,
     /// 提交时仍挂载的文本输入帧。
     frames: BTreeMap<usize, (NodeId, TextFrame)>,
@@ -6514,6 +6514,18 @@ pub struct MountedItem {
 }
 
 impl ForData {
+    /// 宿主可见行带的几何参数：声明的行高与顶部 spacer 元素槽位。
+    ///
+    /// 只有窗口化 For 才发布行带（[`SnapshotRowBand`]）：行高与 spacer
+    /// 同时存在时，快照才携带 `first_row`/`total_rows`，这两个字段也才
+    /// 是已提交呈现的一部分。未窗口化 For 的 `total_rows` 会随静态行集
+    /// 里从未挂载的已删除行变化，宿主看不到，不构成呈现变化。
+    fn host_row_band(&self) -> Option<(Length, usize)> {
+        let row_height = self.row_height?;
+        let (top, _) = self.spacers?;
+        Some((row_height, top))
+    }
+
     /// For 持久簿记：驱动、已挂载行身份与窗口元数据。
     ///
     /// 行元素本身按挂载节点计；`committed_rows` 只持有共享投影的句柄，
@@ -12261,9 +12273,12 @@ impl Runtime {
         for_node.order = order;
         // 投影只在窗口挂载成功后提交：失败帧不会留下新顺序与旧行下标的分叉。
         for_node.committed_rows = rows;
+        // 行带字段只在窗口化 For 上构成结构变化：未窗口化 For 的
+        // `first_row`/`total_rows` 不在快照里（见 `collect_row_bands`），
+        // 静态行集里从未挂载的已删除行消失不能提交新 revision。
+        let row_band = for_node.host_row_band().is_some();
         let structural_changed = previous_order != for_node.order
-            || previous_first != first
-            || previous_total != total
+            || (row_band && (previous_first != first || previous_total != total))
             || (!had_spacers && for_node.spacers.is_some());
         if structural_changed {
             with_state(State::mark_building_tree_changed);
@@ -16170,8 +16185,10 @@ fn set_local_selection(local: &mut LocalState, anchor: usize, focus: usize) {
 /// 收集一棵树的已发布帧：文本/复选本地值、树内焦点与挂载结构指纹。
 ///
 /// 指纹按遍历顺序写入每个挂载节点的身份；值刷新不会改变挂载节点身份，
-/// Show 分支切换、For 行集变化与挂载/卸载会。指纹在提交时从**已提交的
-/// 挂载树**计算，拟议结构回滚后的临时挂载不会留在基线里。
+/// Show 分支切换、For 已挂载行集变化与挂载/卸载会。窗口化 For 的行带
+/// 字段（`first_row`/`total_rows`）也属于指纹：它们经快照的 `row_bands`
+/// 发布。未窗口化 For 不发布行带，这两个字段不参与。指纹在提交时从
+/// **已提交的挂载树**计算，拟议结构回滚后的临时挂载不会留在基线里。
 fn collect_committed_presentation(
     state: &State,
     nodes: &[MountedNode],
@@ -16217,11 +16234,16 @@ fn collect_committed_presentation(
                 4u8.hash(hasher);
                 payload.hash(hasher);
                 let for_node = state.nodes.for_node(*payload);
-                // 行带元数据也属于已提交呈现：已挂载行不变而总行数/窗口
-                // 起点移动时，滚动几何与 spacer 高度已经变化。`window_count`
-                // 只是宿主请求的跨度，快照不暴露、也不标脏，不能进入指纹。
-                for_node.first_row.hash(hasher);
-                for_node.total_rows.hash(hasher);
+                // 只有窗口化 For 的行带属于已提交呈现：快照仅在行高与
+                // spacer 同时存在时发布 `row_bands`，此时已挂载行不变而
+                // 总行数/窗口起点移动也已经改变滚动几何与 spacer 高度。
+                // 未窗口化 For 的这两个字段不在快照里；静态行集里从未挂载
+                // 的已删除行消失只改变 `total_rows`。`window_count` 只是
+                // 宿主请求的跨度，快照不暴露、也不标脏，同样不能进入指纹。
+                if for_node.host_row_band().is_some() {
+                    for_node.first_row.hash(hasher);
+                    for_node.total_rows.hash(hasher);
+                }
                 if let Some((top, _)) = for_node.spacers {
                     5u8.hash(hasher);
                     top.hash(hasher);
@@ -16383,8 +16405,7 @@ fn collect_row_bands(state: &State, nodes: &[MountedNode], out: &mut Vec<Snapsho
             }
             MountedNode::For(payload) => {
                 let for_node = state.nodes.for_node(*payload);
-                if let (Some(row_height), Some((top, _))) = (for_node.row_height, for_node.spacers)
-                {
+                if let Some((row_height, top)) = for_node.host_row_band() {
                     out.push(SnapshotRowBand {
                         key: for_node.band,
                         top: state.elements[top].id,
