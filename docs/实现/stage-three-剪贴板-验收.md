@@ -96,7 +96,7 @@ Notepad 活动标签页放入 `Notepad to ZenUI 你好 🙂`（22 个 UTF-16 码
 ## 隐藏测试
 
 - `crates/windows/src/clipboard.rs`：`single_line_text` 去掉全部控制字符并保留 CJK/emoji；非法 UTF-16 用替换字符解码。
-- `crates/windows/src/host.rs` 新增 13 个宿主测试。复制/粘贴 9 个：精确复制选区且零 `on:input`；折叠/禁用/无焦点不写；代理对；caret 插入、一次 `on:input` 与一步撤销；替换选区、过滤控制字符、空/非文本/读取失败保留选区；组合 no-op；隐藏宿主无 provider 无 I/O；AltGr；跨窗口复制/粘贴。剪切 4 个：写入后删除、失败与缺少 provider 保留文本/选区/caret、折叠/禁用/组合 no-op、主窗口↔Details 焦点保持。
+- `crates/windows/src/host/tests/input.rs` 新增 13 个宿主测试。复制/粘贴 9 个：精确复制选区且零 `on:input`；折叠/禁用/无焦点不写；代理对；caret 插入、一次 `on:input` 与一步撤销；替换选区、过滤控制字符、空/非文本/读取失败保留选区；组合 no-op；隐藏宿主无 provider 无 I/O；AltGr；跨窗口复制/粘贴。剪切 4 个：写入后删除、失败与缺少 provider 保留文本/选区/caret、折叠/禁用/组合 no-op、主窗口↔Details 焦点保持。
 - 删除复用 `Runtime::backspace_node`，选择删除语义由 `crates/runtime/tests/text/text_edit.rs` 的 `backspace_and_delete_forward_respect_caret_and_selection` 固定。
 - 内存 provider 不读写系统剪贴板；原生 `OpenClipboard` 重试、`EmptyClipboard`/`GlobalAlloc`/`GlobalLock`/`SetClipboardData` 与每条路径的 `CloseClipboard` 由实现结构与本页可见互操作共同覆盖。193 个 `zenui-windows` 库测试与 workspace 825 个测试通过。
 

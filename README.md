@@ -52,7 +52,7 @@ cargo run -p zenui-windows --example todo_host --locked
 
 原生示例的主窗口工具栏可以打开共享模型的详情窗口；隐藏会保留详情窗口的本地编辑状态，关闭后可以重新打开。`Import file` 打开锚定到主窗口的原生打开文件对话框，把每个选中 UTF-8 文本文件的非空行提交为任务，并在主窗口关闭后仍由应用所有权任务完成导入；把文本文件拖入主窗口或 Details 会走同一条应用所有权导入。主窗口有非空草稿时，关闭按钮会显示 Continue editing / Discard draft 确认窗口。
 
-target API 的公开行为测试按行为所有者组织：runtime 的领域 harness 在 `crates/runtime/tests/{events,text,models,windows,turns,owners}/`，其中 `turns/tasks.rs` 覆盖窗口关闭、重开代际、过期交付与 app 所有权模型提交，`text/ime.rs` 覆盖 headless composition 的 preedit、候选确认与取消；facade 的 canonical path、prelude 与 compile-fail 用例位于 `crates/zenui/tests/`。这些测试不代替原生窗口或真实 IME 验收，原生路径由 `crates/windows` 的隐藏 smoke 与可见窗口验收覆盖。
+target API 的公开行为测试按行为所有者组织：runtime 的领域 harness 在 `crates/runtime/tests/{events,text,models,windows,turns,owners}/`，其中 `turns/tasks.rs` 覆盖窗口关闭、重开代际、过期交付与 app 所有权模型提交，`text/ime.rs` 覆盖 headless composition 的 preedit、候选确认与取消；facade 的 canonical path、prelude 与 compile-fail 用例位于 `crates/zenui/tests/{app_flow,sdk,compile_fail}`，全工作区只有 `crates/zenui/tests/compile_fail.rs` 一个 trybuild harness；公共 SDK 场景在 `crates/conformance/tests/public_sdk/`。这些测试不代替原生窗口或真实 IME 验收，原生路径由 `crates/windows` 的隐藏 smoke 与可见窗口验收覆盖。
 
 `zenui` facade 是只包含 target API 的库，没有二进制入口，也不是新应用的起点；`zenui-windows` 的 `todo_host` 是仓库内示例，用于演示已实现的原生能力。目标语法的预览文件不参与默认 workspace 构建，因为只有部分所需 API 已经存在。
 
@@ -74,6 +74,7 @@ target API 的公开行为测试按行为所有者组织：runtime 的领域 har
 
 ### 实现
 
+- [架构](ARCHITECTURE.md)：虚拟 workspace、crate 依赖图、模块归属、不变量与公共 API 分层。
 - [技术架构](docs/实现/技术架构.md)：目标技术模型、研究借鉴与架构边界。
 - [工作区治理](docs/实现/工作区治理.md)：成员继承、实测 MSRV、release profile 与尺寸基线。
 - [渲染与平台](docs/实现/渲染与平台.md)：布局、文本、绘制、内容接入和宿主能力。
@@ -89,6 +90,7 @@ target API 的公开行为测试按行为所有者组织：runtime 的领域 har
 - [ADR-0011](docs/adr/0011-windowed-for-mounting.md)：窗口化 `For` 只挂载可见行窗口，spacer 保持完整行范围，宿主是窗口换算方。
 - [ADR-0012](docs/adr/0012-uia-derived-tree-and-action-queue.md)：UIA 树按 HWND 派生，provider 只读发布，写操作经每窗口动作队列。
 - [ADR-0013](docs/adr/0013-menu-and-tray-host-services.md)：菜单、快捷键、上下文菜单与托盘是运行时命令路径上的宿主服务；原生 `HMENU`/`HACCEL`/`HICON`/`NOTIFYICONDATAW` 生命周期归宿主。
+- [ADR-0028](docs/adr/0028-virtual-workspace-and-facade.md)–[ADR-0032](docs/adr/0032-public-api-tiers.md)：虚拟 workspace、呈现/输入/宿主契约与公共 API 分层；总览见[架构](ARCHITECTURE.md)。
 - [Stage-one 验收](docs/实现/stage-one-验收.md)：headless Todo 的可执行完成判据、边界证据与原生缺口。
 - [Stage-two 验收](docs/实现/stage-two-验收.md)：Windows 原生切片、IME、样式与 150% 实机证据。
 - [Stage-three 多窗口验收](docs/实现/stage-three-多窗口-验收.md)：主窗口与详情窗口、hide/show、close/reopen 与关闭确认在 100%/150% 下的可见证据。

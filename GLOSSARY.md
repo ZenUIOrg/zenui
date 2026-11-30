@@ -1,8 +1,44 @@
 # ZenUI
 
-ZenUI 是一个 Rust 原生桌面界面框架；这个上下文覆盖 target SDK、headless runtime 与 Windows 宿主之间的共享语言。
+ZenUI 是一个 Rust 原生桌面界面框架；这个上下文覆盖 target SDK、headless runtime 与 Windows 宿主之间的共享语言。crate 分层、依赖方向与稳定性分层见 [ARCHITECTURE.md](ARCHITECTURE.md)。
 
 ## Language
+
+**SDK facade**:
+`zenui` 是只做 re-export 的公共入口，位于 `crates/zenui`，包含规范路径模块与 `prelude`，不含实现逻辑，也不依赖 `zenui-render`、`zenui-host` 或 `zenui-windows`（[ADR-0028](docs/adr/0028-virtual-workspace-and-facade.md)、[ADR-0032](docs/adr/0032-public-api-tiers.md)）。
+_Avoid_: root crate, wrapper crate
+
+**Presentation contract**:
+runtime 发布、renderer 与宿主消费的纯数据类型，定义于 `zenui-presentation`，包含节点身份、快照、增量/更新、文本编辑状态、外观、语义与行带，不含几何、闭包或运行时状态（[ADR-0029](docs/adr/0029-presentation-contract.md)）。
+_Avoid_: snapshot structs, render types
+
+**View contract**:
+宏与应用交给 runtime 的输入描述，定义于 `zenui-view`，包含挂载计划、属性、事件、`For`/`Show`、读源与挂载错误，不持有 `Signal`/`Memo`/`Field` 句柄（[ADR-0030](docs/adr/0030-view-contract.md)）。
+_Avoid_: mount tree, component protocol
+
+**Host contract**:
+平台中立的宿主能力 trait 与数据，定义于 `zenui-host`，覆盖剪贴板、文件对话框、托盘、上下文菜单与系统偏好，不含 Win32 类型或 OS 调用（[ADR-0031](docs/adr/0031-host-contract.md)）。
+_Avoid_: platform backend, shell API
+
+**Tier 1**:
+稳定公共面：`zenui`、`zenui-windows`、`zenui-macro`、`zenui-style`，提供 semver、文档、prelude 与规范路径（[ADR-0032](docs/adr/0032-public-api-tiers.md)）。
+_Avoid_: public crates, stable crates
+
+**Tier 2**:
+进阶契约：`zenui-render`、`zenui-host`、`zenui-presentation`，供自定义渲染器与宿主使用，semver 但演进快于 Tier 1（[ADR-0032](docs/adr/0032-public-api-tiers.md)）。
+_Avoid_: extension crates, plugin tier
+
+**Tier 3**:
+实现细节：`zenui-core`、`zenui-view`、`zenui-runtime`，通过 facade 使用，不承诺直接路径或模块稳定（[ADR-0032](docs/adr/0032-public-api-tiers.md)）。
+_Avoid_: internal crates, hidden crates
+
+**Canonical path**:
+每个公共类型唯一的文档与导入路径；`zenui` 根、`zenui::model`、`zenui::style`、`zenui::view`、`zenui::presentation` 与 `zenui::prelude` 是全部入口（[facade 规范路径](docs/实现/facade-规范路径.md)、[ADR-0032](docs/adr/0032-public-api-tiers.md)）。
+_Avoid_: public path, re-export path
+
+**Prelude**:
+`zenui::prelude` 汇总高频稳定类型与宏的便利入口，不定义规范路径，也不承诺完整导出（[ADR-0032](docs/adr/0032-public-api-tiers.md)）。
+_Avoid_: glob import, root exports
 
 **Activation**:
 一个窗口实例的身份；关闭后旧 activation 的交付被丢弃，重开产生新 activation。目录键上的打开代际由 `ActivationId` 的 runtime 全局令牌承载。

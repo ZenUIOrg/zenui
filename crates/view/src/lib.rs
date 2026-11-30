@@ -1,8 +1,8 @@
-//! 宏与应用交给 runtime 的输入契约。
+//! 宏与应用交给 runtime 的输入契约（Tier 3）。
 //!
 //! 本 crate 只描述“要挂载什么”：挂载计划、属性与事件载荷、`Show`/`For` 的
 //! 结构、读源与挂载错误。它不执行挂载、不保存挂载树，也不持有 runtime 的
-//! `Signal`/`Memo`/`Field` 句柄。
+//! `Signal`/`Memo`/`Field` 句柄；公开路径由 `zenui::view` 定义。
 //!
 //! 读源分两类：[`Read::Static`]/[`Read::Once`] 只携带值；动态读源经
 //! [`ReadSource`] 类型擦除，view 只保留来源身份 [`ReadIdentity`]，由 runtime

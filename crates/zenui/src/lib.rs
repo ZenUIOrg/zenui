@@ -1,4 +1,8 @@
-//! ZenUI 的公开入口：只包含 re-export、prelude 与规范路径模块。
+//! ZenUI 的公共入口（Tier 1）：只包含 re-export、prelude 与规范路径模块。
+//!
+//! normal dependencies 只有 `zenui-core`、`zenui-style`、`zenui-presentation`、
+//! `zenui-view`、`zenui-runtime` 与 `zenui-macro`；本 crate 不链接
+//! `zenui-render`、`zenui-host` 或 `zenui-windows`，也不包含实现逻辑。
 //!
 //! 规范路径只有六类入口：
 //!

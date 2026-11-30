@@ -1,3 +1,11 @@
+//! `view!` 与 `component` 的过程宏实现（Tier 1）。
+//!
+//! 宏只依赖 `zenui-style` 的编译期词表，生成 `::zenui::view::*`、
+//! `::zenui::style::*` 与 facade 根类型/函数（`MountPlan`、`MountError`、
+//! `MountResult`、`memo`、`once`）的绝对路径。它不依赖 runtime、view、render、
+//! host 或 facade，也不在展开期执行用户代码；语法错误经 `syn::Error` 变成
+//! 编译错误，不产生运行时常量或全局状态。
+
 use proc_macro::TokenStream as TokenStream1;
 use proc_macro2::{Span, TokenStream};
 use quote::{format_ident, quote, quote_spanned};

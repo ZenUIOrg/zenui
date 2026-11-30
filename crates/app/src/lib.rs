@@ -1,3 +1,9 @@
+//! 确定性的 headless Todo 场景（验证 crate，不属于公共 SDK）。
+//!
+//! `TodoApp` 只依赖 `zenui-core` 的模型、事务与运行时原语，用于 headless
+//! 验收与 reconcile 基准；不依赖 facade、runtime、renderer 或平台宿主。
+//! 公开面只服务仓库内测试与示例，`publish = false`。
+
 #![forbid(unsafe_code)]
 
 use std::collections::{BTreeMap, BTreeSet};

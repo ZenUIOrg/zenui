@@ -70,7 +70,7 @@ GPU 型号与后端由一次性的 `adapter.get_info()` 探针确认，探针未
 的 max-content 宽度断行，测量宽度比最终布局少不足一个像素时就会拆行。修复让
 `TextShaper::measure` 把 intrinsic 宽度向上取整到像素网格，并恢复 `shape` 只按
 分配宽度断行；回归测试为
-`crates/render/src/text.rs::measured_widths_land_on_the_pixel_grid` 与
+`crates/render/src/text/mod.rs::measured_widths_land_on_the_pixel_grid` 与
 `crates/render/tests/scene/scene.rs::long_toolbar_labels_stay_inside_their_buttons`。
 
 **带 padding 的文本测量宽度。** 同一轮评审发现 `measure_leaf` 把 Taffy 的
@@ -115,7 +115,7 @@ GPU 全部绘制。修复让 caret 只属于聚焦输入，并由 `SetTimer`（5
 DWM 拉伸的最后一帧。修复把消息处理移进窗口过程：`run`/`pump` 只负责取消息与派发，
 期间不持有宿主引用；窗口过程通过 `GWLP_USERDATA` 取回宿主，处理输入并在 `WM_SIZE`
 到达时同步按新客户区重排并呈现，`WM_PAINT` 只处理有实际更新区域的失效。
-回归测试 `crates/windows/src/host.rs::a_paint_message_repaints_after_an_external_resize`
+回归测试 `crates/windows/src/host/tests/gpu.rs::a_paint_message_repaints_after_an_external_resize`
 在消息循环之外改窗口尺寸并派发 `WM_PAINT`，断言场景按新的客户区重排；证据
 [12](证据/stage-two/12-live-resize-during-drag.png) 是拖动过程中（松开鼠标之前）
 截取的画面，布局已按新尺寸重排且文字未缩放。
