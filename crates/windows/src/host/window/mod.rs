@@ -7,10 +7,16 @@
 
 use super::*;
 
+use crate::host::gpu::{
+    DeviceLossSignal, LossPhase, create_surface, install_loss_callback, request_backend,
+    surface_configuration, target_config,
+};
+use crate::host::input::{focused_composition, focused_input};
 use crate::host::preferences::{
     NativeSystemPreferencesProvider, note_preference_change, sample_system_preferences,
     system_wheel_lines,
 };
+use crate::host::scroll::WheelScroll;
 
 mod class;
 mod proc;
