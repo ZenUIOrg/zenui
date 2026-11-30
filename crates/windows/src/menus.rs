@@ -16,7 +16,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     MF_CHECKED, MF_GRAYED, MF_POPUP, MF_SEPARATOR, MF_STRING,
 };
 use windows::core::{HSTRING, PCWSTR};
-use zenui::{MenuCommand, MenuItem, MenuShortcut, MenuSpec, ShortcutKey, Submenu};
+use zenui_runtime::{MenuCommand, MenuItem, MenuShortcut, MenuSpec, ShortcutKey, Submenu};
 
 /// 构建窗口菜单或快捷键表时保留的 Win32 失败。
 #[derive(Debug)]

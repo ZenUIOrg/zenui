@@ -1,0 +1,53 @@
+//! 中立契约的单元测试：只覆盖数据与消息，不调用操作系统。
+
+use crate::{HostWindowId, ProviderError, SystemPreferences, TrayIcon};
+
+#[test]
+fn host_window_id_round_trips_the_raw_handle() {
+    let anchor = HostWindowId::from_raw(0x1234_5678);
+    assert_eq!(anchor.raw(), 0x1234_5678);
+    assert_eq!(anchor, HostWindowId::from_raw(0x1234_5678));
+    assert_ne!(anchor, HostWindowId::from_raw(0));
+}
+
+#[test]
+fn tray_icon_downcasts_the_platform_payload() {
+    let icon = TrayIcon::new(7u32);
+    assert_eq!(icon.downcast_ref::<u32>(), Some(&7));
+    assert!(icon.downcast_ref::<u64>().is_none());
+    let cloned = icon.clone();
+    assert_eq!(cloned.downcast_ref::<u32>(), Some(&7));
+    assert_eq!(format!("{icon:?}"), "TrayIcon(..)");
+}
+
+#[test]
+fn tray_icon_accepts_a_neutral_fake_payload() {
+    let icon = TrayIcon::new(());
+    assert!(icon.downcast_ref::<()>().is_some());
+}
+
+#[test]
+fn provider_error_exposes_its_message() {
+    let error = ProviderError::new("the shell refused");
+    assert_eq!(error.message(), "the shell refused");
+    assert_eq!(error.to_string(), "the shell refused");
+}
+
+#[test]
+fn preferences_clamp_out_of_range_scale() {
+    assert_eq!(
+        SystemPreferences::new(true, 99),
+        SystemPreferences::new(true, 100)
+    );
+    assert_eq!(
+        SystemPreferences::new(true, 226),
+        SystemPreferences::new(true, 100)
+    );
+    let preferences = SystemPreferences::new(true, 225);
+    assert!(preferences.high_contrast());
+    assert_eq!(preferences.text_scale_percent(), 225);
+    assert_eq!(
+        SystemPreferences::default(),
+        SystemPreferences::new(false, 100)
+    );
+}

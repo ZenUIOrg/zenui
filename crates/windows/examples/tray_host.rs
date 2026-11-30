@@ -4,9 +4,14 @@
 //! 关闭按钮只释放 activation；tray 的 Show window 或左键点击重新运行 factory。
 //! 托盘图标在会话结束后移除。
 
+// `zenui-macro` 展开使用 `::zenui::…` 绝对路径；把 runtime 暴露为 `zenui`。
+#[cfg(windows)]
+extern crate zenui_runtime as zenui;
+
 #[cfg(windows)]
 fn main() -> Result<(), Box<dyn std::error::Error>> {
-    use zenui::prelude::*;
+    use zenui_macro::view;
+    use zenui_runtime::prelude::*;
 
     let mut runtime = Runtime::new();
     runtime.declare_session(SessionPolicy::StayResident)?;

@@ -60,23 +60,27 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 
 use windows::core::{HSTRING, w};
-use zenui::RuntimeDiagnostic;
-use zenui::prelude::*;
+use zenui_host::{
+    ClipboardProvider, ContextMenuPresenter, ContextMenuRequest, FileDialogPresenter, HostWindowId,
+    ProviderError, SystemPreferences, SystemPreferencesProvider, TrayIcon, TrayIconRequest,
+    TrayMenuRequest, TrayPresenter, TrayTooltipRequest,
+};
+use zenui_runtime::RuntimeDiagnostic;
+use zenui_runtime::prelude::*;
 
 use crate::accessibility::{
     self, AccessibilityIds, AccessibilityTree, ProviderAction, ScrollCommand, UiAction,
     UiActionRequest, WindowAccessibility,
 };
-use crate::clipboard::{ClipboardProvider, NativeClipboard, single_line_text};
-use crate::context_menu::{ContextMenuPresenter, ContextMenuRequest, NativeContextMenuPresenter};
+use crate::clipboard::{NativeClipboard, single_line_text};
+use crate::context_menu::NativeContextMenuPresenter;
 use crate::drag_drop::{DragDropError, DropRegistration, should_register};
-use crate::file_dialog::{FileDialogPresenter, NativeFileDialog};
+use crate::file_dialog::NativeFileDialog;
+use crate::host_id::to_anchor;
 use crate::menus::{MenuError, NativeAccelerator, NativeMenu};
 use crate::ole::{OleApartment, OleError};
 use crate::shortcuts::{EditorAction, accelerator_is_shadowed, editor_shortcut};
-use crate::tray::{
-    NativeTrayPresenter, TrayIconRequest, TrayMenuRequest, TrayPresenter, TrayTooltipRequest,
-};
+use crate::tray::NativeTrayPresenter;
 use zenui_render::{
     GpuRenderer, HighContrastColors, InteractionPaths, Point, Rect, RenderPalette,
     RenderTargetConfig, Scene, SceneCache, SceneEnv, SceneRowBand, Scrollbar, TextAssets, Viewport,
@@ -244,50 +248,18 @@ fn wheel_lines_from(lines: u32) -> WheelLines {
 const CARET_BLINK_TIMER: usize = 1;
 const CARET_BLINK_MS: u32 = 530;
 
-/// Windows 系统外观偏好：高对比度与辅助功能文本缩放。
-///
-/// 这是宿主输入，不是应用状态，也不进入呈现快照或应用事务。文本缩放的有效
-/// 范围是 100–225；越界值在构造时回退到 100。文本缩放不是显示 DPI：显示器
-/// 缩放仍由窗口 viewport 的 scale 承担。
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct SystemPreferences {
-    high_contrast: bool,
-    text_scale_percent: u16,
-}
-
-impl SystemPreferences {
-    /// 构造偏好；`text_scale_percent` 不在 100–225 时使用 100。
-    pub const fn new(high_contrast: bool, text_scale_percent: u16) -> Self {
-        Self {
-            high_contrast,
-            text_scale_percent: match text_scale_percent {
-                100..=225 => text_scale_percent,
-                _ => 100,
-            },
-        }
-    }
-
-    /// 系统是否启用高对比度。
-    pub const fn high_contrast(self) -> bool {
-        self.high_contrast
-    }
-
-    /// 文本缩放百分比，始终在 100–225 之间。
-    pub const fn text_scale_percent(self) -> u16 {
-        self.text_scale_percent
-    }
-}
-
-impl Default for SystemPreferences {
-    /// 高对比度关闭、文本缩放 100%；隐藏宿主与缺失系统值时使用。
-    fn default() -> Self {
-        Self::new(false, 100)
-    }
-}
-
 /// 采样当前 Windows 偏好；读取失败或值缺失时使用默认值。
 fn sample_system_preferences() -> SystemPreferences {
     SystemPreferences::new(high_contrast_enabled(), text_scale_percent())
+}
+
+/// Windows 原生的系统偏好采样；宿主默认安装它。
+pub(crate) struct NativeSystemPreferencesProvider;
+
+impl SystemPreferencesProvider for NativeSystemPreferencesProvider {
+    fn sample(&mut self) -> SystemPreferences {
+        sample_system_preferences()
+    }
 }
 
 fn high_contrast_enabled() -> bool {
@@ -904,7 +876,7 @@ struct FileDialogWork {
     presenter: Box<dyn FileDialogPresenter>,
     /// presenter 来自 Host 的注入槽，调用后需要放回。
     restore: bool,
-    hwnd: HWND,
+    anchor: HostWindowId,
     options: FileDialogOptions,
 }
 
@@ -943,6 +915,8 @@ pub struct Host {
     show_windows: bool,
     /// 宿主当前采用的 Windows 系统偏好；可见宿主在启动与设置变化时采样。
     system_preferences: SystemPreferences,
+    /// 系统偏好采样 seam；默认是原生实现，测试与嵌入方可以替换。
+    preferences_provider: Box<dyn SystemPreferencesProvider>,
     /// 测试注入的设置变化采样；真实宿主直接读取系统。
     #[cfg(test)]
     settings_sample: Option<SystemPreferences>,
@@ -1152,6 +1126,7 @@ impl Host {
             revision: 0,
             show_windows: config.visible,
             system_preferences,
+            preferences_provider: Box::new(NativeSystemPreferencesProvider),
             #[cfg(test)]
             settings_sample: None,
             dispatching: None,
@@ -1257,6 +1232,17 @@ impl Host {
         self.refresh_system_preferences(preferences);
     }
 
+    /// 替换系统偏好采样 provider；下一次系统设置广播时生效。
+    ///
+    /// 隐藏宿主与测试可以注入自己的实现，避免读取真实系统设置；默认实现读取
+    /// Windows 无障碍设置。
+    pub fn set_system_preferences_provider(
+        &mut self,
+        provider: impl SystemPreferencesProvider + 'static,
+    ) {
+        self.preferences_provider = Box::new(provider);
+    }
+
     fn refresh_system_preferences(&mut self, preferences: SystemPreferences) -> bool {
         if self.system_preferences == preferences {
             return false;
@@ -1268,14 +1254,14 @@ impl Host {
         true
     }
 
-    fn current_system_preferences(&self) -> SystemPreferences {
+    fn current_system_preferences(&mut self) -> SystemPreferences {
         #[cfg(test)]
         {
             if let Some(preferences) = self.settings_sample {
                 return preferences;
             }
         }
-        sample_system_preferences()
+        self.preferences_provider.sample()
     }
 
     /// 指定窗口当前已提交的呈现描述；嵌入方与测试可据此按 Node ID 或标签定位。
@@ -1430,9 +1416,9 @@ impl Host {
     ///
     /// # Errors
     ///
-    /// presenter 的添加或 tooltip 失败时返回 [`HostError::Tray`]；旧 presenter
-    /// 的移除失败按尽力而为忽略，新 presenter 仍会添加一次。presenter panic
-    /// 时返回 [`HostError::TrayPresenter`]。
+    /// presenter 的添加、tooltip 或移除失败都映射为 [`HostError::TrayPresenter`]；
+    /// 旧 presenter 的移除失败按尽力而为忽略，新 presenter 仍会添加一次。
+    /// presenter panic 也映射为 [`HostError::TrayPresenter`]。
     pub fn set_tray_presenter(
         &mut self,
         presenter: impl TrayPresenter + 'static,
@@ -1445,7 +1431,7 @@ impl Host {
             .and_then(|tray| std::mem::take(&mut tray.added).then_some(tray.window.hwnd));
         if let (Some(previous), Some(hwnd)) = (previous.as_mut(), added_hwnd) {
             // 旧 presenter 的移除是尽力而为；新 presenter 仍要添加一次。
-            let _ = tray_presenter_call(|| previous.remove(hwnd));
+            let _ = tray_presenter_call(|| previous.remove(to_anchor(hwnd)));
         }
         self.sync_tray()
     }
@@ -1487,15 +1473,15 @@ impl Host {
         };
         tray_presenter_call(|| {
             presenter.add(TrayIconRequest::new(
-                tray.window.hwnd,
-                tray.icon,
+                to_anchor(tray.window.hwnd),
+                TrayIcon::new(tray.icon),
                 host_message::TRAY_CALLBACK,
             ))
         })?;
         tray.added = true;
         tray_presenter_call(|| {
             presenter.update(TrayTooltipRequest::new(
-                tray.window.hwnd,
+                to_anchor(tray.window.hwnd),
                 tray.spec.tooltip(),
             ))
         })
@@ -1509,11 +1495,11 @@ impl Host {
         if !tray.added {
             return;
         }
-        let hwnd = tray.window.hwnd;
+        let anchor = to_anchor(tray.window.hwnd);
         let removed = self
             .tray_presenter
             .as_mut()
-            .is_none_or(|presenter| tray_presenter_call(|| presenter.remove(hwnd)).is_ok());
+            .is_none_or(|presenter| tray_presenter_call(|| presenter.remove(anchor)).is_ok());
         if removed && let Some(tray) = self.tray.as_mut() {
             tray.added = false;
         }
@@ -1921,7 +1907,7 @@ impl Host {
         if window.ctx != anchor || !self.runtime.window_accepts_input(anchor) {
             return Err(FileDialogError::AnchorClosed);
         }
-        let hwnd = window.hwnd();
+        let anchor = to_anchor(window.hwnd());
         let options = request.options().clone();
         let (presenter, restore) = match self.file_dialog_presenter.take() {
             Some(presenter) => (presenter, true),
@@ -1938,7 +1924,7 @@ impl Host {
         Ok(FileDialogWork {
             presenter,
             restore,
-            hwnd,
+            anchor,
             options,
         })
     }
@@ -2034,7 +2020,8 @@ impl Host {
             // 刷新只覆盖其余窗口。接收窗口在这里补上同一组副作用：标记重绘、
             // 推进环境代际，并保持偏好重绘前的行窗口，否则紧随其后的重绘会
             // 按新行高重算窗口并卸载行（ADR-0022）。
-            if self.refresh_system_preferences(self.current_system_preferences()) {
+            let preferences = self.current_system_preferences();
+            if self.refresh_system_preferences(preferences) {
                 note_preference_change(window);
             }
             return Ok(());
@@ -3561,7 +3548,7 @@ impl Host {
     ) -> Result<(), HostError> {
         let report = self.runtime.dispatch_intent(Intent::click_detailed(
             hit,
-            Some(zenui::Point::new(point.x, point.y)),
+            Some(zenui_runtime::Point::new(point.x, point.y)),
             Some(MouseButton::Primary),
             window.click_count,
             pointer_modifiers(),
@@ -3659,7 +3646,7 @@ impl Host {
         self.context_menu_active = true;
         Some((
             presenter,
-            ContextMenuRequest::new(ctx, hwnd, context_menu_point(hwnd, lparam), menu),
+            ContextMenuRequest::new(ctx, to_anchor(hwnd), context_menu_point(hwnd, lparam), menu),
         ))
     }
 
@@ -5632,11 +5619,11 @@ impl Host {
                 window.reveal_requested |= report.reveal().needs_reveal();
             }
             Err(
-                zenui::DropError::Stale
-                | zenui::DropError::Hidden
-                | zenui::DropError::Suspended
-                | zenui::DropError::Empty
-                | zenui::DropError::NoHandler,
+                DropError::Stale
+                | DropError::Hidden
+                | DropError::Suspended
+                | DropError::Empty
+                | DropError::NoHandler,
             ) => {}
             Err(error) => return Err(HostError::Drop(error)),
         }
@@ -6138,12 +6125,16 @@ pub enum HostError {
     /// 原生快捷键表构建失败。
     Accelerator(MenuError),
     /// 窗口级上下文菜单构建失败。
+    ///
+    /// presenter 路径的原生菜单错误统一映射为 [`HostError::ContextMenuPresenter`]。
     ContextMenu(MenuError),
     /// 上下文菜单 presenter 失败；panic 不能穿过窗口过程的系统边界。
     ContextMenuPresenter(String),
     /// 托盘窗口、广播注册或通知区域操作失败。
     Tray(String),
     /// 托盘右键菜单构建失败。
+    ///
+    /// presenter 路径的原生菜单错误统一映射为 [`HostError::TrayPresenter`]。
     TrayMenu(MenuError),
     /// 托盘 presenter 失败；panic 不能穿过窗口过程的系统边界。
     TrayPresenter(String),
@@ -6164,7 +6155,7 @@ pub enum HostError {
     /// OLE drop target 注册失败。
     DragDrop(DragDropError),
     /// 拖放已交给运行时但处理器或刷新失败。
-    Drop(zenui::DropError),
+    Drop(DropError),
     /// 消息循环失败。
     MessageLoop,
 }
@@ -7001,13 +6992,25 @@ fn tray_menu_point(wparam: WPARAM) -> (i32, i32) {
     (0, 0)
 }
 
-/// 执行一次托盘 presenter 调用；panic 转为宿主错误，不穿过消息循环或 Drop。
-fn tray_presenter_call<T>(action: impl FnOnce() -> Result<T, HostError>) -> Result<T, HostError> {
-    std::panic::catch_unwind(std::panic::AssertUnwindSafe(action)).unwrap_or_else(|_| {
-        Err(HostError::TrayPresenter(String::from(
-            "the presenter panicked",
-        )))
-    })
+/// 执行一次宿主能力调用；panic 转为提供者错误，不穿过消息循环或 Drop。
+fn provider_call<T>(action: impl FnOnce() -> Result<T, ProviderError>) -> Result<T, ProviderError> {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(action))
+        .unwrap_or_else(|_| Err(ProviderError::new("the presenter panicked")))
+}
+
+/// 托盘 presenter 调用；失败映射到 [`HostError::TrayPresenter`]。
+fn tray_presenter_call<T>(
+    action: impl FnOnce() -> Result<T, ProviderError>,
+) -> Result<T, HostError> {
+    provider_call(action).map_err(|error| HostError::TrayPresenter(error.message().to_owned()))
+}
+
+/// 上下文菜单 presenter 调用；失败映射到 [`HostError::ContextMenuPresenter`]。
+fn context_menu_presenter_call<T>(
+    action: impl FnOnce() -> Result<T, ProviderError>,
+) -> Result<T, HostError> {
+    provider_call(action)
+        .map_err(|error| HostError::ContextMenuPresenter(error.message().to_owned()))
 }
 
 /// 托盘回调：左键/键盘恢复窗口，右键在宿主借用之外展示声明菜单。
@@ -7041,7 +7044,7 @@ unsafe fn handle_tray_callback(hwnd: HWND, wparam: WPARAM, lparam: LPARAM) {
             };
             // 安全：菜单打开期间不持有宿主引用，presenter 可以重入窗口过程。
             let result = tray_presenter_call(|| {
-                presenter.show_menu(TrayMenuRequest::new(hwnd, point, &menu))
+                presenter.show_menu(TrayMenuRequest::new(to_anchor(hwnd), point, &menu))
             });
             // 安全：菜单已关闭且没有其它引用；重新借出宿主结算这次打开。
             let host = unsafe { &mut *pointer };
@@ -7120,12 +7123,12 @@ unsafe fn service_file_dialogs(host: *mut Host) -> Result<bool, HostError> {
                     let FileDialogWork {
                         mut presenter,
                         restore,
-                        hwnd,
+                        anchor,
                         options,
                     } = work;
                     let outcome =
                         match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                            presenter.present(hwnd, &options)
+                            presenter.present(anchor, &options)
                         })) {
                             Ok(outcome) => outcome,
                             Err(_) => FileDialogOutcome::Failed(FileDialogError::DialogFailed(
@@ -7332,14 +7335,7 @@ unsafe extern "system" fn wndproc(
             if let Some((mut presenter, request)) = work {
                 let window = request.window();
                 // 安全：菜单打开期间不持有宿主引用，presenter 可以重入窗口过程。
-                let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    presenter.show(request)
-                }))
-                .unwrap_or_else(|_| {
-                    Err(HostError::ContextMenuPresenter(String::from(
-                        "the presenter panicked",
-                    )))
-                });
+                let result = context_menu_presenter_call(|| presenter.show(request));
                 // 安全：菜单已关闭且没有其它引用；重新借出宿主结算这次打开。
                 let host = unsafe { &mut *pointer };
                 let mut error = host.finish_context_menu(presenter, window, result).err();

@@ -1,6 +1,9 @@
 #![cfg(windows)]
 #![allow(unused_braces)]
 
+// `zenui-macro` 展开使用 `::zenui::…` 绝对路径；把 runtime 暴露为 `zenui`。
+extern crate zenui_runtime as zenui;
+
 use std::collections::BTreeSet;
 use std::ffi::c_void;
 
@@ -15,8 +18,9 @@ use windows::Win32::UI::WindowsAndMessaging::{
     SystemParametersInfoW, WM_CHAR, WM_CLOSE, WM_KEYDOWN, WM_KILLFOCUS, WM_LBUTTONDOWN,
     WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL,
 };
-use zenui::prelude::*;
-use zenui::{Appearance, Color, ColorRole, NodeId};
+use zenui_macro::{component, view};
+use zenui_runtime::prelude::*;
+
 use zenui_render::{Point, SceneElement, Visual};
 use zenui_windows::accessibility::ControlType;
 use zenui_windows::{Host, HostConfig, HostError, SystemPreferences};
@@ -82,7 +86,7 @@ fn open_empty_host() -> Host {
         .declare_windows(|catalog| {
             catalog.window(
                 zenui::WindowSpec::new("main").primary().sized(0, 0),
-                |_| zenui::view! { <text>"empty"</text> },
+                |_| view! { <text>"empty"</text> },
             )?;
             Ok(())
         })
@@ -1474,7 +1478,7 @@ fn open_shared_host() -> Host {
                     .sized(640, 480),
                 move |window| {
                     let draft = zenui::signal(String::from("main-draft"));
-                    zenui::view! {
+                    view! {
                         <view>
                             <text-input
                                 class="focus-visible:border-accent"
@@ -1508,7 +1512,7 @@ fn open_shared_host() -> Host {
                     .sized(480, 360),
                 move |_window| {
                     let draft = zenui::signal(String::from("second-draft"));
-                    zenui::view! {
+                    view! {
                         <view>
                             <text-input
                                 class="focus-visible:border-accent"

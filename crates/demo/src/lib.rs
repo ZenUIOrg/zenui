@@ -6,9 +6,14 @@
     reason = "{} is the intentionally supported event-expression syntax"
 )]
 
+// `zenui-macro` 的展开使用 `::zenui::…` 绝对路径；把 runtime 暴露为 `zenui`，
+// 与 facade 导出的类型是同一份实现。
+extern crate zenui_runtime as zenui;
+
 use std::path::{Path, PathBuf};
 
 use zenui::prelude::*;
+use zenui_macro::{component, view};
 
 fn report(result: Result<(), impl std::fmt::Display>, error: Signal<String>) {
     if let Err(failure) = result {
@@ -788,6 +793,7 @@ mod tests {
         DETAILS_WINDOW, TodoState, import_titles, open_todo_window, read_titles, save_titles,
     };
     use zenui::prelude::*;
+    use zenui_macro::{component, view};
 
     type StaleRead = Rc<RefCell<Option<Result<Vec<String>, String>>>>;
 

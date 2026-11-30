@@ -19,37 +19,41 @@ struct FakeTrayPresenter {
 }
 
 impl TrayPresenter for FakeTrayPresenter {
-    fn add(&mut self, request: TrayIconRequest) -> Result<(), HostError> {
+    fn add(&mut self, request: TrayIconRequest) -> Result<(), ProviderError> {
+        let icon = *request
+            .icon()
+            .downcast_ref::<HICON>()
+            .expect("the host passes the shared system icon");
         self.calls.borrow_mut().adds.push((
-            request.hwnd(),
-            request.icon(),
+            to_hwnd(request.anchor()),
+            icon,
             request.callback_message(),
         ));
         Ok(())
     }
 
-    fn update(&mut self, request: TrayTooltipRequest<'_>) -> Result<(), HostError> {
+    fn update(&mut self, request: TrayTooltipRequest<'_>) -> Result<(), ProviderError> {
         self.calls
             .borrow_mut()
             .updates
-            .push((request.hwnd(), request.tooltip().to_owned()));
+            .push((to_hwnd(request.anchor()), request.tooltip().to_owned()));
         Ok(())
     }
 
-    fn remove(&mut self, hwnd: HWND) -> Result<(), HostError> {
-        self.calls.borrow_mut().removes.push(hwnd);
+    fn remove(&mut self, anchor: HostWindowId) -> Result<(), ProviderError> {
+        self.calls.borrow_mut().removes.push(to_hwnd(anchor));
         Ok(())
     }
 
     fn show_menu(
         &mut self,
         request: TrayMenuRequest<'_>,
-    ) -> Result<Option<&'static str>, HostError> {
+    ) -> Result<Option<&'static str>, ProviderError> {
         if self.panic_first.replace(false) {
             panic!("the fake tray presenter failed");
         }
         self.calls.borrow_mut().menus.push((
-            request.hwnd(),
+            to_hwnd(request.anchor()),
             request.point(),
             request.menu().clone(),
         ));
@@ -616,18 +620,19 @@ struct FakeContextMenuPresenter {
 }
 
 impl ContextMenuPresenter for FakeContextMenuPresenter {
-    fn show(&mut self, request: ContextMenuRequest) -> Result<Option<&'static str>, HostError> {
+    fn show(&mut self, request: ContextMenuRequest) -> Result<Option<&'static str>, ProviderError> {
         if self.panic_first.replace(false) {
             panic!("the fake context menu presenter failed");
         }
+        let anchor = to_hwnd(request.anchor());
         self.records.borrow_mut().push(ContextMenuRecord {
             window: request.window(),
-            hwnd: request.hwnd(),
+            hwnd: anchor,
             point: request.point(),
             menu: request.menu().clone(),
         });
         if let Some(action) = self.during_show.as_mut() {
-            action(request.hwnd(), request.menu());
+            action(anchor, request.menu());
         }
         Ok(self.result)
     }

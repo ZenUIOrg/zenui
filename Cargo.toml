@@ -8,6 +8,7 @@ members = [
     "crates/view",
     "crates/render",
     "crates/runtime",
+    "crates/host",
     "crates/test-support",
     "crates/windows",
     "crates/demo",
@@ -38,6 +39,7 @@ zenui = { path = "." }
 zenui-core = { path = "crates/core" }
 zenui-demo = { path = "crates/demo" }
 zenui-macro = { path = "crates/macro" }
+zenui-host = { path = "crates/host" }
 zenui-presentation = { path = "crates/presentation" }
 zenui-render = { path = "crates/render" }
 zenui-runtime = { path = "crates/runtime" }

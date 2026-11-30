@@ -1,9 +1,14 @@
 //! 可见的原生菜单栏、快捷键与上下文菜单示例：命令修改共享状态，菜单再按状态
 //! 显示勾选与禁用；窗口级上下文菜单与菜单栏共享命令处理器。
 
+// `zenui-macro` 展开使用 `::zenui::…` 绝对路径；把 runtime 暴露为 `zenui`。
+#[cfg(windows)]
+extern crate zenui_runtime as zenui;
+
 #[cfg(windows)]
 fn main() -> Result<(), Box<dyn std::error::Error>> {
-    use zenui::prelude::*;
+    use zenui_macro::view;
+    use zenui_runtime::prelude::*;
 
     let mut runtime = Runtime::new();
     let (status, shown, has_content, draft) = runtime.setup(|| {

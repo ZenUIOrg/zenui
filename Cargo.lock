@@ -2452,7 +2452,15 @@ version = "0.1.0"
 name = "zenui-demo"
 version = "0.1.0"
 dependencies = [
- "zenui",
+ "zenui-macro",
+ "zenui-runtime",
+]
+
+[[package]]
+name = "zenui-host"
+version = "0.1.0"
+dependencies = [
+ "zenui-runtime",
 ]
 
 [[package]]
@@ -2543,9 +2551,12 @@ dependencies = [
  "wgpu",
  "windows",
  "windows-core",
- "zenui",
  "zenui-demo",
+ "zenui-host",
+ "zenui-macro",
+ "zenui-presentation",
  "zenui-render",
+ "zenui-runtime",
 ]
 
 [[package]]

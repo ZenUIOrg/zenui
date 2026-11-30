@@ -19,10 +19,15 @@ wgpu.workspace = true
 # `#[implement]` 展开为 `::windows_core::*` 绝对路径，必须直接依赖且版本一致。
 windows-core.workspace = true
 windows.workspace = true
-zenui.workspace = true
+# 宿主实现 runtime 的窗口/菜单契约与平台的宿主能力 seam；不再依赖 `zenui`
+# facade，避免宿主经公开 SDK 反向依赖自己的上层。
+zenui-host.workspace = true
+zenui-presentation.workspace = true
+zenui-runtime.workspace = true
 
 [dev-dependencies]
 zenui-demo.workspace = true
+zenui-macro.workspace = true
 
 [lints]
 workspace = true

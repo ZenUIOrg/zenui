@@ -881,7 +881,9 @@ fn HostCleanupBranch(survivor: Rc<Cell<bool>>) -> MountResult<MountPlan> {
 
 #[component]
 fn HostShow(when: Memo<bool>, then: ChildrenFactory) -> MountResult<MountPlan> {
-    Ok(MountPlan::new(vec![zenui::view::show(when, then, None)]))
+    Ok(MountPlan::new(vec![zenui_runtime::view::show(
+        when, then, None,
+    )]))
 }
 
 #[component]
@@ -2812,7 +2814,7 @@ fn wheel_and_pointer_ticks_reuse_the_runtime_snapshot() {
         .presentation()
         .expect("snapshot")
         .elements()
-        .map(zenui::SnapshotElement::id)
+        .map(SnapshotElement::id)
         .collect();
     let builds = host.runtime.presentation_builds();
     let counters = host.runtime.counters();
@@ -2904,7 +2906,7 @@ fn wheel_and_pointer_ticks_reuse_the_runtime_snapshot() {
         .presentation()
         .expect("snapshot")
         .elements()
-        .map(zenui::SnapshotElement::id)
+        .map(SnapshotElement::id)
         .collect();
     assert_ne!(
         before, after,
