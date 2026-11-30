@@ -507,21 +507,29 @@ fn apply_model(model: &mut Model, op: &Op) {
         }
         Op::SetCaret(window, offset) => {
             let offset = (*offset).min(text_len(&model.draft));
-            model.windows[*window].edit = Edit {
-                caret: offset,
-                anchor: offset,
-                selection: Some((offset, offset)),
-            };
+            let edit = &mut model.windows[*window].edit;
+            // 原位重复不是编辑状态变化：runtime 不提交 revision，也不改写
+            // 本地 selection 编码。
+            if edit.caret != offset || edit.anchor != offset {
+                *edit = Edit {
+                    caret: offset,
+                    anchor: offset,
+                    selection: Some((offset, offset)),
+                };
+            }
         }
         Op::SetSelection(window, anchor, focus) => {
             let length = text_len(&model.draft);
             let anchor = (*anchor).min(length);
             let focus = (*focus).min(length);
-            model.windows[*window].edit = Edit {
-                caret: focus,
-                anchor,
-                selection: Some((anchor.min(focus), anchor.max(focus))),
-            };
+            let edit = &mut model.windows[*window].edit;
+            if edit.caret != focus || edit.anchor != anchor {
+                *edit = Edit {
+                    caret: focus,
+                    anchor,
+                    selection: Some((anchor.min(focus), anchor.max(focus))),
+                };
+            }
         }
         Op::Hide(window) => {
             model.windows[*window].visible = false;
@@ -2311,9 +2319,17 @@ mod tests {
     fn the_oracle_detects_a_caret_mismatch() {
         let (mut app, windows) = mount_incremental();
         let draft = node_by_label(&app, windows[0], "draft").expect("the draft input");
-        app.set_caret_node(draft, 0).expect("place the caret");
+        // 原位 caret 写入不是变化；参考文本相同、编辑位置停在默认值 0，
+        // 才能单独比较真实的 caret 移动。
+        app.replace_text_node(draft, "ab")
+            .expect("seed the draft text");
+        app.set_caret_node(draft, 1).expect("place the caret");
         let trees = observe(&app);
-        let error = verify_window_state(&trees[0].snapshot, &Model::default(), 0)
+        let model = Model {
+            draft: String::from("ab"),
+            ..Model::default()
+        };
+        let error = verify_window_state(&trees[0].snapshot, &model, 0)
             .expect_err("the oracle must compare caret/selection");
         assert!(
             error.contains("draft edit"),

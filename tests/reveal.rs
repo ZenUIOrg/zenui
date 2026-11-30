@@ -45,6 +45,38 @@ fn input_fixture() -> (Runtime, NodeId) {
     (app, input)
 }
 
+/// 两个都未持有焦点的文本输入：已提交的文本帧包含它们的位置。
+fn unfocused_input_fixture() -> (Runtime, NodeId, NodeId) {
+    let mut app = Runtime::new();
+    app.mount(|| {
+        let draft = signal(String::from("ab"));
+        let empty = signal(String::new());
+        view! {
+            <view>
+                <text-input aria:label="probe" value={draft} />
+                <text-input aria:label="empty" value={empty} />
+            </view>
+        }
+    })
+    .expect("mount");
+    let snapshot = app.presentation().expect("snapshot");
+    assert_eq!(snapshot.focus(), None, "the fixture starts without focus");
+    let probe = snapshot.find_label("probe").expect("probe").id();
+    let empty = snapshot.find_label("empty").expect("empty input").id();
+    (app, probe, empty)
+}
+
+/// 已提交快照里的 `(caret, anchor, selection)`。
+fn edit_state(app: &Runtime, label: &str) -> (usize, usize, Option<(usize, usize)>) {
+    let snapshot = app.presentation().expect("snapshot");
+    let edit = snapshot
+        .find_label(label)
+        .unwrap_or_else(|| panic!("no element labelled {label}"))
+        .edit()
+        .expect("a text input carries edit state");
+    (edit.caret(), edit.anchor(), edit.selection())
+}
+
 #[test]
 fn tab_reports_a_focus_reveal() {
     let (mut app, window) = window_fixture();
@@ -183,6 +215,134 @@ fn a_collapsed_selection_at_the_caret_reports_no_reveal() {
         "a selection that moves the caret or its anchor requests reveal"
     );
     assert!(!selected.reveal().focus_changed());
+}
+
+#[test]
+fn a_committed_caret_move_reports_changed_and_reveals() {
+    let (mut app, input) = input_fixture();
+    let revision = app.presentation_revision();
+
+    let report = app.set_caret_node(input, 2).expect("move the caret");
+
+    assert!(
+        report.changed(),
+        "a committed caret move is a presentation change"
+    );
+    assert!(
+        report.reveal().caret_changed(),
+        "the focused caret moved and requests reveal"
+    );
+    assert!(!report.reveal().focus_changed());
+    assert!(
+        app.presentation_revision() > revision,
+        "the caret commit advances the tree revision"
+    );
+    assert_eq!(edit_state(&app, "probe"), (2, 2, Some((2, 2))));
+}
+
+#[test]
+fn selection_primitives_on_an_unfocused_input_report_changed() {
+    let (mut app, probe, _empty) = unfocused_input_fixture();
+
+    let revision = app.presentation_revision();
+    let caret = app.set_caret_node(probe, 2).expect("move the caret");
+    assert!(
+        caret.changed(),
+        "the committed caret of an unfocused input is host-visible"
+    );
+    assert!(
+        !caret.reveal().needs_reveal(),
+        "an unfocused input requests no reveal"
+    );
+    assert!(app.presentation_revision() > revision);
+    assert_eq!(edit_state(&app, "probe"), (2, 2, Some((2, 2))));
+
+    let revision = app.presentation_revision();
+    let all = app.select_all_node(probe).expect("select all");
+    assert!(
+        all.changed(),
+        "selecting all changes the committed selection"
+    );
+    assert!(!all.reveal().needs_reveal());
+    assert!(app.presentation_revision() > revision);
+    assert_eq!(edit_state(&app, "probe"), (2, 0, Some((0, 2))));
+
+    let revision = app.presentation_revision();
+    let range = app.set_selection_node(probe, 1, 2).expect("select 1..2");
+    assert!(range.changed());
+    assert!(!range.reveal().needs_reveal());
+    assert!(app.presentation_revision() > revision);
+    assert_eq!(edit_state(&app, "probe"), (2, 1, Some((1, 2))));
+}
+
+#[test]
+fn equal_position_selection_writes_report_no_change() {
+    let (mut app, input) = input_fixture();
+    app.set_caret_node(input, 1).expect("place the caret");
+    let revision = app.presentation_revision();
+
+    let repeated = app.set_caret_node(input, 1).expect("repeat the caret");
+    assert!(
+        !repeated.changed(),
+        "writing the current caret commits nothing"
+    );
+    assert!(!repeated.reveal().needs_reveal());
+    assert_eq!(
+        app.presentation_revision(),
+        revision,
+        "a no-op caret write does not commit"
+    );
+
+    let collapsed = app
+        .set_selection_node(input, 1, 1)
+        .expect("collapse the selection onto the caret");
+    assert!(
+        !collapsed.changed(),
+        "a collapsed range at the caret is the current position"
+    );
+    assert!(!collapsed.reveal().needs_reveal());
+    assert_eq!(app.presentation_revision(), revision);
+
+    app.select_all_node(input).expect("select all");
+    let revision = app.presentation_revision();
+    let again = app.select_all_node(input).expect("repeat select all");
+    assert!(
+        !again.changed(),
+        "selecting the same range again commits nothing"
+    );
+    assert!(!again.reveal().needs_reveal());
+    assert_eq!(app.presentation_revision(), revision);
+}
+
+#[test]
+fn a_caret_clamped_to_the_current_end_reports_no_change() {
+    let (mut app, input) = input_fixture();
+    app.set_caret_node(input, 2).expect("caret at the end");
+    let revision = app.presentation_revision();
+
+    let clamped = app.set_caret_node(input, 99).expect("clamped caret");
+
+    assert!(
+        !clamped.changed(),
+        "an offset beyond the value clamps onto the current caret"
+    );
+    assert!(!clamped.reveal().needs_reveal());
+    assert_eq!(app.presentation_revision(), revision);
+    assert_eq!(edit_state(&app, "probe"), (2, 2, Some((2, 2))));
+}
+
+#[test]
+fn select_all_on_an_empty_input_reports_no_change() {
+    let (mut app, _probe, empty) = unfocused_input_fixture();
+    let revision = app.presentation_revision();
+
+    let report = app
+        .select_all_node(empty)
+        .expect("select all in an empty input");
+
+    assert!(!report.changed(), "an empty range is the current position");
+    assert!(!report.reveal().needs_reveal());
+    assert_eq!(app.presentation_revision(), revision);
 }
 
 #[test]

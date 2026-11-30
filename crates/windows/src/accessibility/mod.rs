@@ -10,7 +10,7 @@
 //! `UIA_E_ELEMENTNOTAVAILABLE`。隐藏窗口与关闭中的窗口不发布树。
 //!
 //! 写操作只经排队通道：Invoke、Toggle、Value、SetSelection、SetFocus 与 Scroll
-//! 在 provider 线程上检查当前树与启用状态后把 [`ProviderAction`] 入队并
+//! 在 provider 线程上检查当前树与启用状态后把 `ProviderAction` 入队并
 //! 唤醒窗口；UI 线程再按最新快照或当前场景重验。前五者走 Runtime 命令路径，
 //! Scroll 只改宿主呈现偏移，不进入 Runtime。provider 线程从不直接修改 Runtime；
 //! `UIA_ACTION` 消息只负责唤醒，具体动作以队列顺序为准。

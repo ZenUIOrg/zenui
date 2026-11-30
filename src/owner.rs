@@ -1,6 +1,6 @@
 //! Owner 身份与显式创建路径。
 //!
-//! Signal/Memo 的隐式构造（[`crate::signal`]、[`crate::memo`]）只在挂载期
+//! Signal/Memo 的隐式构造（[`mod@crate::signal`]、[`crate::memo`]）只在挂载期
 //! 允许；事件处理器、memo 计算与 owner cleanup 里需要资源时必须显式给出
 //! [`Owner`]，走 [`signal_in`]/[`memo_in`] 或 [`MountCx`]。失败返回
 //! [`CreationError`]，而不是 assert panic。

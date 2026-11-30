@@ -769,6 +769,10 @@ struct QueuedIntent {
 }
 
 /// turn 内出现的用户错误；写入已保留，错误不静默丢弃。
+///
+/// 非穷尽：turn 的结算阶段与错误通道随运行时能力增加；下游匹配必须保留
+/// 通配分支。
+#[non_exhaustive]
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub enum TurnError {
     HandlerFailed(HandlerError),
@@ -943,8 +947,11 @@ impl TurnReport {
     /// 焦点/失焦/遍历命令不采样写入证据，只按已提交帧差异报告；其 handler
     /// 对纯文本/属性内容的写入因此不在报告范围内，见 #434。
     /// 直接 caret/selection 原语（`set_caret_node`/
-    /// `set_selection_node`/`select_all_node`）仍报告 `reveal` 而 `changed`
-    /// 保持 `false`，见 #433。
+    /// `set_selection_node`/`select_all_node`）同样按提交判定：编辑位置真的
+    /// 变化并推进了树 revision 时置位——已提交的文本帧包含未聚焦输入的
+    /// caret/anchor/selection，因此不持焦点的输入也按同一提交规则报告；
+    /// 等位重复写入、夹取到当前位置与空输入的 select_all 不提交也不置位。
+    /// `reveal` 仍只来自焦点元素的本地探针。
     pub const fn changed(&self) -> bool {
         self.changed
     }
@@ -2194,6 +2201,11 @@ pub struct FocusInfo {
 }
 
 /// Runtime 开发诊断；由下一次公开刷新报告或显式排空交付。
+///
+/// 非穷尽：诊断随运行时检查项增加；下游匹配必须保留通配分支。`Display`
+/// 给出自包含的英文开发者消息，`MemoValueBinding` 的修复建议附在消息末尾，
+/// 内容与 [`RuntimeDiagnostic::suggestion`] 共用同一来源。
+#[non_exhaustive]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum RuntimeDiagnostic {
     /// 未声明 `row-height` 的 `For` 超过 [`NON_WINDOWED_FOR_WARN_ROWS`]；
@@ -2251,6 +2263,38 @@ impl RuntimeDiagnostic {
             | Self::WindowRequestFailed(_)
             | Self::CloseConfirmationNotShown { .. } => None,
         }
+    }
+}
+
+impl fmt::Display for RuntimeDiagnostic {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::NonWindowedFor { total_rows } => write!(
+                f,
+                "For mounted {total_rows} rows without a declared row-height; every row is mounted \
+                 eagerly (the warning threshold is {NON_WINDOWED_FOR_WARN_ROWS})"
+            ),
+            Self::StaleSource { slot } => write!(
+                f,
+                "a stale Signal/Memo handle read reused slot {slot}; the read was rejected"
+            ),
+            Self::CleanupPanicked(panic) => write!(f, "cleanup panicked: {panic}"),
+            Self::WindowRequestFailed(error) => write!(f, "window request failed: {error}"),
+            Self::CloseConfirmationNotShown { window, key } => write!(
+                f,
+                "window {key} kept close request {window:?} without a visible confirmation window"
+            ),
+            Self::MemoValueBinding { node } => write!(
+                f,
+                "text-input `value` binding for {node:?} is a Memo while the element also declares \
+                 `on:input`"
+            ),
+        }?;
+        // 建议只有一份来源：Display 附加 suggestion() 的文本，不另写一份。
+        if let Some(suggestion) = self.suggestion() {
+            write!(f, "; {suggestion}")?;
+        }
+        Ok(())
     }
 }
 
@@ -9911,7 +9955,7 @@ impl Runtime {
     /// 活动 turn 内的多树失败仍进入该 turn 的 `TurnReport.errors`。
     ///
     /// 同一轮 flush 里结构写入拒绝、`Context` fault、`Write` 错误与隐式
-    /// 创建拒绝可能同时出现；[`State::take_flush_faults`] 只把优先级最高的
+    /// 创建拒绝可能同时出现；`State::take_flush_faults` 只把优先级最高的
     /// 一类作为本轮的入口错误（**StructureWriteRejected → Context → Write
     /// → Creation**），其余已经取走并以 typed 错误暂存到本轮记录，不会留在
     /// `fault`/`write_error` 里阻塞下一轮。缓冲的创建拒绝保持
@@ -13830,21 +13874,30 @@ impl Runtime {
             let LocalState::TextInput(editor) = state.element_local(element) else {
                 unreachable!("require_editable_text_input validated the input");
             };
-            editor.caret != focus || editor.anchor != anchor || editor.selection != selection
+            // 折叠选择的 `None` 与 `Some((c, c))` 是同一位置：已提交文本帧
+            // （`TextFrame`）也这样归一化，按位置比较才不会把编码差异当成变化。
+            let stored = editor.selection.filter(|(start, end)| start != end);
+            let placed = selection.filter(|(start, end)| start != end);
+            editor.caret != focus || editor.anchor != anchor || stored != placed
         };
-        set_local_selection(state.element_local_mut(element), anchor, focus);
+        // 等位重复写入不改本地帧：否则未提交的 selection 编码会在之后任何
+        // 一次同树提交重建快照时随它发布，成为本 turn 没有报告过的变化。
+        if changed {
+            set_local_selection(state.element_local_mut(element), anchor, focus);
+        }
         if let LocalState::TextInput(editor) = state.element_local_mut(element) {
             editor.history.break_run();
         }
-        // 直接 selection 原语不经过 refresh；只有编辑状态真的变化时才提交
-        // revision，原位重复的选择通知不是有效变化。
+        // 直接 selection 原语不经过 refresh；只有编辑位置真的变化、且这次
+        // 提交推进了 revision，宿主可见的文本帧才变了。等位重复写入不提交，
+        // 也不报告变化。
+        let mut report = TurnReport::default();
         if changed {
             state.mark_element_changed(element);
-            if let Some(key) = key {
-                state.commit_tree_revision(key);
+            if key.is_some_and(|key| state.commit_tree_revision(key)) {
+                report.mark_changed();
             }
         }
-        let mut report = TurnReport::default();
         if let (Some(key), Some(before)) = (key, reveal_before) {
             let after = state.reveal_probe(key);
             report.set_reveal(RevealProbe::diff(&before, &after));
