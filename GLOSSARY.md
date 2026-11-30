@@ -81,11 +81,11 @@ UIA provider 排入窗口动作队列的 Node 载荷：Invoke、Toggle、Replace
 _Avoid_: UIA command (when meaning the Node payload), native click
 
 **TurnReport**:
-一次 turn 的公开报告：`TurnOutcome`、错误列表、`RevealFlags` 与 `changed`。`changed` 只在呈现有效变化时为真；宿主据 outcome 决定是否执行原生默认动作，据 reveal 置位显露。`errors` 是本次 turn 的唯一错误通道：元素处理器、窗口命令、拖放、焦点/组合处理器、factory、flush 与预算失败都进入这里；入口错误只表达目标级拒绝。typed 变体包括 `HandlerFailed`/`HandlerPanicked`、`Reactive(ReactiveError)`（context/write/Store/重复 key）、`FactoryFailed`/`FactoryPanicked`、`CleanupPanicked`、`StructureWriteRejected`（受门 API `Signal::set`/Todo `Transaction::finish` 在结构 staging 中被拒绝；通用 `RowStore` 立即写入不在门内）、`FieldFault`、`CloseConfirmationNotShown` 与 `BudgetExceeded`。一次多树 flush 的每个失败树都进入同一份报告，不只第一棵。
+一次 turn 的公开报告：`TurnOutcome`、错误列表、`RevealFlags` 与 `changed`。`changed` 只在呈现有效变化时为真；宿主据 outcome 决定是否执行原生默认动作，据 reveal 置位显露。`errors` 是本次 turn 的唯一错误通道：元素处理器、窗口命令、拖放、焦点/组合处理器、factory、flush 与预算失败都进入这里；入口错误只表达目标级拒绝。typed 变体包括 `HandlerFailed`/`HandlerPanicked`、`Reactive(ReactiveError)`（context/write/Store/重复 key）、`FactoryFailed`/`FactoryPanicked`、`CleanupPanicked`、`StructureWriteRejected`（受门 API `Signal::set`/Todo `Transaction::finish` 在结构 staging 中被拒绝；通用 `RowStore` 立即写入不在门内）、`FieldFault`、`CloseConfirmationNotShown` 与 `BudgetExceeded`。`TurnError` 标 `#[non_exhaustive]`，下游匹配必须保留通配分支。一次多树 flush 的每个失败树都进入同一份报告，不只第一棵。
 _Avoid_: event result, frame report
 
 **RuntimeDiagnostic**:
-`Runtime::take_diagnostics`、`Runtime::take_diagnostics_with_windows` 与 `RefreshReport::diagnostics` 共享的开发诊断队列；每条只交付一次，带窗口归属的入口保留产生诊断时的目录键。变体包括 `NonWindowedFor`、`StaleSource`、`CleanupPanicked`、`WindowRequestFailed` 与 `CloseConfirmationNotShown`。排队窗口请求、会话 `Show`、hide、关闭协议与应用级 `Quit` 的 factory/首帧刷新、hide 或关闭协议契约失败在请求结算后记录为 `WindowRequestFailed`；失败发生在关闭之前时窗口保持失败前状态，关闭/quit 的 cleanup 失败则在窗口已经关闭（quit 时还会话已结束）之后报告。`Pending` 关闭没有显示声明的确认窗口时记录 `CloseConfirmationNotShown`（父窗口 activation 与目录键），父窗口按 Deny 失败关闭。宿主据此继续消息循环，不把它们升级为致命宿主错误；目标级拒绝（`Stale`、`WrongRuntime`、`State`）仍走入口错误。
+`Runtime::take_diagnostics`、`Runtime::take_diagnostics_with_windows` 与 `RefreshReport::diagnostics` 共享的开发诊断队列；每条只交付一次，带窗口归属的入口保留产生诊断时的目录键。变体包括 `NonWindowedFor`、`StaleSource`、`CleanupPanicked`、`WindowRequestFailed`、`CloseConfirmationNotShown` 与 `MemoValueBinding`。枚举标 `#[non_exhaustive]`，下游匹配必须保留通配分支；实现 `Display` 输出自包含的英文开发者消息，没有固定修复写法的变体不附加建议。`MemoValueBinding` 的修复建议由 `suggestion()` 作为结构化数据提供，`Display` 在消息末尾附加同一文本。排队窗口请求、会话 `Show`、hide、关闭协议与应用级 `Quit` 的 factory/首帧刷新、hide 或关闭协议契约失败在请求结算后记录为 `WindowRequestFailed`；失败发生在关闭之前时窗口保持失败前状态，关闭/quit 的 cleanup 失败则在窗口已经关闭（quit 时还会话已结束）之后报告。`Pending` 关闭没有显示声明的确认窗口时记录 `CloseConfirmationNotShown`（父窗口 activation 与目录键），父窗口按 Deny 失败关闭。宿主据此继续消息循环，不把它们升级为致命宿主错误；目标级拒绝（`Stale`、`WrongRuntime`、`State`）仍走入口错误。
 _Avoid_: warning, log line
 
 **ReactiveError**:

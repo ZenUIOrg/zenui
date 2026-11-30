@@ -933,3 +933,93 @@ fn a_show_remount_reports_one_memo_value_diagnostic_per_mount() {
         "the remount emits its own diagnostic once"
     );
 }
+
+/// `Display` 是面向宿主的稳定英文消息：每个变体自包含，`MemoValueBinding`
+/// 的修复建议与 `suggestion()` 共用同一来源。
+#[test]
+fn every_variant_displays_a_self_contained_developer_message() {
+    let mut app = Runtime::new();
+    app.declare_windows(|catalog| {
+        catalog.window(WindowSpec::new("main").primary(), |_| {
+            view! { <button aria:label="display-anchor">"display"</button> }
+        })?;
+        Ok(())
+    })
+    .expect("declare the window");
+    let window = app.show("main").expect("show the window");
+    let activation = window.activation_id();
+    let node = app
+        .presentation()
+        .expect("snapshot")
+        .find_label("display-anchor")
+        .expect("the labeled button")
+        .id();
+    let memo = RuntimeDiagnostic::MemoValueBinding { node };
+
+    let cases = [
+        (
+            RuntimeDiagnostic::NonWindowedFor { total_rows: 1_001 },
+            String::from(
+                "For mounted 1001 rows without a declared row-height; every row is mounted \
+                 eagerly (the warning threshold is 1000)",
+            ),
+        ),
+        (
+            RuntimeDiagnostic::StaleSource { slot: 7 },
+            String::from("a stale Signal/Memo handle read reused slot 7; the read was rejected"),
+        ),
+        (
+            RuntimeDiagnostic::CleanupPanicked(PanicInfo::new("cleanup boom")),
+            String::from("cleanup panicked: user code panicked: cleanup boom"),
+        ),
+        (
+            RuntimeDiagnostic::WindowRequestFailed(WindowError::Hidden),
+            String::from("window request failed: the window is hidden"),
+        ),
+        (
+            RuntimeDiagnostic::CloseConfirmationNotShown {
+                window: activation,
+                key: String::from("main"),
+            },
+            format!(
+                "window main kept close request {activation:?} without a visible confirmation \
+                 window"
+            ),
+        ),
+        (
+            memo.clone(),
+            format!(
+                "text-input `value` binding for {node:?} is a Memo while the element also declares \
+                 `on:input`; {}",
+                memo.suggestion().expect("the memo diagnostic names a fix")
+            ),
+        ),
+    ];
+
+    for (diagnostic, expected) in cases {
+        assert_eq!(
+            diagnostic.to_string(),
+            expected,
+            "the display text is stable and self-contained: {diagnostic:?}"
+        );
+    }
+    assert_eq!(
+        memo.suggestion(),
+        Some(
+            "bind `value` to a Signal<String> instead: `value={draft}` with \
+             `on:input={move |value: String| draft.set(value)}`"
+        ),
+        "the structured suggestion keeps its exact text"
+    );
+    assert_eq!(
+        RuntimeDiagnostic::StaleSource { slot: 7 }.suggestion(),
+        None,
+        "diagnostics without a fixed fix have no suggestion"
+    );
+    assert!(
+        !RuntimeDiagnostic::StaleSource { slot: 7 }
+            .to_string()
+            .contains("instead"),
+        "Display does not invent a suggestion"
+    );
+}

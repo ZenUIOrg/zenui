@@ -769,6 +769,10 @@ struct QueuedIntent {
 }
 
 /// turn 内出现的用户错误；写入已保留，错误不静默丢弃。
+///
+/// 非穷尽：turn 的结算阶段与错误通道随运行时能力增加；下游匹配必须保留
+/// 通配分支。
+#[non_exhaustive]
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub enum TurnError {
     HandlerFailed(HandlerError),
@@ -2197,6 +2201,11 @@ pub struct FocusInfo {
 }
 
 /// Runtime 开发诊断；由下一次公开刷新报告或显式排空交付。
+///
+/// 非穷尽：诊断随运行时检查项增加；下游匹配必须保留通配分支。`Display`
+/// 给出自包含的英文开发者消息，`MemoValueBinding` 的修复建议附在消息末尾，
+/// 内容与 [`RuntimeDiagnostic::suggestion`] 共用同一来源。
+#[non_exhaustive]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum RuntimeDiagnostic {
     /// 未声明 `row-height` 的 `For` 超过 [`NON_WINDOWED_FOR_WARN_ROWS`]；
@@ -2254,6 +2263,38 @@ impl RuntimeDiagnostic {
             | Self::WindowRequestFailed(_)
             | Self::CloseConfirmationNotShown { .. } => None,
         }
+    }
+}
+
+impl fmt::Display for RuntimeDiagnostic {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::NonWindowedFor { total_rows } => write!(
+                f,
+                "For mounted {total_rows} rows without a declared row-height; every row is mounted \
+                 eagerly (the warning threshold is {NON_WINDOWED_FOR_WARN_ROWS})"
+            ),
+            Self::StaleSource { slot } => write!(
+                f,
+                "a stale Signal/Memo handle read reused slot {slot}; the read was rejected"
+            ),
+            Self::CleanupPanicked(panic) => write!(f, "cleanup panicked: {panic}"),
+            Self::WindowRequestFailed(error) => write!(f, "window request failed: {error}"),
+            Self::CloseConfirmationNotShown { window, key } => write!(
+                f,
+                "window {key} kept close request {window:?} without a visible confirmation window"
+            ),
+            Self::MemoValueBinding { node } => write!(
+                f,
+                "text-input `value` binding for {node:?} is a Memo while the element also declares \
+                 `on:input`"
+            ),
+        }?;
+        // 建议只有一份来源：Display 附加 suggestion() 的文本，不另写一份。
+        if let Some(suggestion) = self.suggestion() {
+            write!(f, "; {suggestion}")?;
+        }
+        Ok(())
     }
 }
 
@@ -9882,7 +9923,7 @@ impl Runtime {
     /// 活动 turn 内的多树失败仍进入该 turn 的 `TurnReport.errors`。
     ///
     /// 同一轮 flush 里结构写入拒绝、`Context` fault、`Write` 错误与隐式
-    /// 创建拒绝可能同时出现；[`State::take_flush_faults`] 只把优先级最高的
+    /// 创建拒绝可能同时出现；`State::take_flush_faults` 只把优先级最高的
     /// 一类作为本轮的入口错误（**StructureWriteRejected → Context → Write
     /// → Creation**），其余已经取走并以 typed 错误暂存到本轮记录，不会留在
     /// `fault`/`write_error` 里阻塞下一轮。缓冲的创建拒绝保持
