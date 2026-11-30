@@ -1365,10 +1365,10 @@ fn a_controlled_change_reports_the_kept_text_frame_it_publishes() {
 /// 是 false）。下一次 change 的收尾把本地值对齐回绑定或直接消费事件，已
 /// 提交帧没有变化：本地的临时切换与 `!default_applied` 都不是呈现变化证据。
 ///
-/// 同树的受控输入保存一次未发布的 caret（已提交帧仍是 2，本地是 3）；这次
-/// change 的收尾把输入对齐回绑定值、caret 夹回 2。已提交影子的焦点帧前后
-/// 相同，不请求 caret 显露；旧的派发前后本地探针会看到 3 → 2 并谎报
-/// `caret_changed`。
+/// 同树的受控输入在一次失败的编辑 turn 里留下待结算的本地文本与 caret。
+/// 失败的命令不放弃派发：之后的 change 收尾按投递滞后保留 `abX`/caret 3，
+/// 并把这份本地帧发布为已提交帧，changed 与 caret 显露按这次真实的帧差
+/// 报告。再下一次 change 只把临时切换对齐回绑定，已提交帧相同，保持静默。
 #[component]
 fn KeptControlledToggle(mode: Rc<Cell<u8>>) -> MountResult<MountPlan> {
     let box_sink = signal(0_i32);
@@ -1482,13 +1482,12 @@ fn a_change_that_realigns_a_kept_toggle_reports_no_change() {
             "mode {mode}: the finalize commits the tree"
         );
         assert!(
-            !report.changed(),
-            "mode {mode}: a re-aligned kept toggle is not a committed change"
+            report.changed(),
+            "mode {mode}: the finalize publishes the kept local text frame"
         );
         assert!(
-            !report.reveal().needs_reveal(),
-            "mode {mode}: the committed focus frame re-aligns the kept caret 3 back to 2; \
-             a live probe would report a phantom caret reveal"
+            report.reveal().caret_changed(),
+            "mode {mode}: the committed caret moves from 2 to 3 with the kept text"
         );
         assert_eq!(
             app.checked("realign-box"),
@@ -1497,8 +1496,8 @@ fn a_change_that_realigns_a_kept_toggle_reports_no_change() {
         );
         assert_eq!(
             app.caret("realign-input"),
-            Some(2),
-            "mode {mode}: the value binding clamps the kept caret back to the committed position"
+            Some(3),
+            "mode {mode}: the failed edit's pending text keeps its caret (delivery lag)"
         );
         assert_eq!(
             app.presentation()
@@ -1507,7 +1506,7 @@ fn a_change_that_realigns_a_kept_toggle_reports_no_change() {
                 .expect("box")
                 .checked(),
             Some(false),
-            "mode {mode}: the committed frame is unchanged"
+            "mode {mode}: the committed frame realigns the toggle"
         );
         assert_eq!(
             app.presentation()
@@ -1515,8 +1514,36 @@ fn a_change_that_realigns_a_kept_toggle_reports_no_change() {
                 .find_label("realign-input")
                 .expect("input")
                 .text_value(),
-            Some("ab"),
-            "mode {mode}: the committed frame keeps the bound text"
+            Some("abX"),
+            "mode {mode}: the committed frame carries the kept edit"
+        );
+
+        // 再对齐一次：本地临时切换与已提交帧相同，不报告变化。
+        let report = app
+            .change_node(box_id, true)
+            .expect("the second re-aligning change is contained");
+        assert!(
+            !report.changed(),
+            "mode {mode}: a re-aligned kept toggle is not a committed change"
+        );
+        assert!(
+            !report.reveal().needs_reveal(),
+            "mode {mode}: the committed focus frame keeps the caret at 3; \
+             a live probe would report a phantom caret reveal"
+        );
+        assert_eq!(
+            app.caret("realign-input"),
+            Some(3),
+            "mode {mode}: the pending text still keeps its caret"
+        );
+        assert_eq!(
+            app.presentation()
+                .expect("snapshot")
+                .find_label("realign-input")
+                .expect("input")
+                .text_value(),
+            Some("abX"),
+            "mode {mode}: the committed frame is unchanged"
         );
     }
 }

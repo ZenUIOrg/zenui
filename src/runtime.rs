@@ -2921,11 +2921,12 @@ impl State {
     fn dispatch_text_edit(&mut self, element: usize, value: &str) {
         self.apply_dispatch_attempts();
         let epoch = self.element_value_epoch(element);
+        let turn = self.current_turn_epoch();
         let trace = {
             let LocalState::TextInput(editor) = self.element_local_mut(element) else {
                 unreachable!("dispatch requires a mounted text input");
             };
-            editor.dispatch(value, epoch)
+            editor.dispatch(value, epoch, turn)
         };
         self.push_text_trace(trace);
         self.mark_element_changed(element);
@@ -5842,7 +5843,11 @@ impl TextEditing {
     }
 
     /// 记一次本地派发并把编辑器文本推进到派发值；处理器随后运行。
-    fn dispatch(&mut self, value: &str, epoch: Option<u64>) -> TextTrace {
+    ///
+    /// `attempt` 是派发快照里的值绑定写入代数，`turn` 是派发所在 turn 的
+    /// epoch。两者一起界定结算窗口：只有同一 turn 的值阶段可以把代数差异
+    /// 当作处理器写入。
+    fn dispatch(&mut self, value: &str, attempt: Option<u64>, turn: u64) -> TextTrace {
         self.adopt(value);
         let lineage = &mut self.lineage;
         lineage.revision = lineage.revision.wrapping_add(1);
@@ -5853,7 +5858,7 @@ impl TextEditing {
         while lineage.in_flight.len() > TEXT_IN_FLIGHT {
             lineage.in_flight.pop_front();
         }
-        lineage.turn_epoch = Some(epoch);
+        lineage.pending_turn = Some(PendingTurn { turn, attempt });
         TextTrace::LocalEdit {
             origin: lineage.origin,
             revision: lineage.revision,
@@ -5863,9 +5868,11 @@ impl TextEditing {
     /// 归约刷新看到的已提交值；返回需要写入 trace 的分类事件。
     ///
     /// 模型是值的权威，但模型可能滞后于本地编辑。分类依据是编辑谱系而不是
-    /// 单纯的“值变了”：同一命令内处理器写过的绑定按结算处理（包括归一化、
+    /// 单纯的“值变了”：同一 turn 内处理器写过的绑定按结算处理（包括归一化、
     /// 截断或写回原值）；晚到的旧 revision 结算被忽略；其余变化是外部替换。
-    fn observe(&mut self, committed: &str, epoch: Option<u64>) -> Option<TextTrace> {
+    /// 命令失败后保留的 turn 身份不能跨 turn 结算：之后 turn 的删除是投递
+    /// 滞后，本地文本保留到卸载。
+    fn observe(&mut self, committed: &str, epoch: Option<u64>, turn: u64) -> Option<TextTrace> {
         let origin = self.lineage.origin;
         if self.lineage.observed.is_none() {
             // 挂载后的第一次刷新：以绑定值初始化编辑器，没有可分类的编辑。
@@ -5874,7 +5881,15 @@ impl TextEditing {
             return None;
         }
         let observed_changed = self.lineage.observed.as_deref() != Some(committed);
-        let turn = self.lineage.turn_epoch.take();
+        // 只有派发所在 turn 的值阶段消费 turn 身份；其它 turn 的刷新保留它，
+        // 因而代数差异不会把之后 turn 的删除误判成同一命令内的处理器写入。
+        let same_turn = self
+            .lineage
+            .pending_turn
+            .filter(|pending| pending.turn == turn);
+        if same_turn.is_some() {
+            self.lineage.pending_turn = None;
+        }
         // 只有高于结算水位的派发才是当前编辑；更早的记录只用于辨认晚到值。
         let pending = self
             .lineage
@@ -5925,12 +5940,12 @@ impl TextEditing {
                         current: revision,
                         stale,
                     })
-                } else if let Some(base) = turn {
-                    let written = match (base, epoch) {
+                } else if let Some(pending) = same_turn {
+                    let written = match (pending.attempt, epoch) {
                         (None, _) | (Some(_), None) => true,
                         (Some(base), Some(current)) => base != current,
                     };
-                    // 同一命令内的刷新：处理器已经处理过这次编辑，写入值
+                    // 同一 turn 的刷新：处理器已经处理过这次编辑，写入值
                     // 即使等于旧值或被归一化，也仍是这次编辑的结算。
                     if written || observed_changed {
                         let normalized = self.settle_committed(committed, revision);
@@ -5960,6 +5975,7 @@ impl TextEditing {
         self.settle_value(committed);
         self.lineage.settled = self.lineage.settled.max(revision);
         self.lineage.in_flight.pop_back();
+        self.lineage.pending_turn = None;
         normalized
     }
 
@@ -5973,6 +5989,7 @@ impl TextEditing {
         let revision = self.lineage.revision;
         self.history.clear();
         self.lineage.in_flight.clear();
+        self.lineage.pending_turn = None;
         self.lineage.settled = self.lineage.revision;
         self.adopt(committed);
         let length = self.value.chars().count();
@@ -6061,9 +6078,21 @@ struct EditLineage {
     in_flight: VecDeque<DispatchedEdit>,
     /// 最近一次刷新看到的已提交值；`None` 表示还未绑定初值。
     observed: Option<String>,
-    /// 本次命令的收尾刷新尚未发生。外层 `None` 表示不在命令内；内层 `None`
-    /// 表示值绑定不可写（静态值或缺失），此时任何提交值都按已结算处理。
-    turn_epoch: Option<Option<u64>>,
+    /// 待结算派发所属的 turn 与派发快照里的值绑定写入代数；派发被结算、
+    /// 放弃或整体替换时清空。命令失败本身不清空它，之后 turn 的删除因此
+    /// 按投递滞后处理，而不是结算掉本地文本。
+    pending_turn: Option<PendingTurn>,
+}
+
+/// 一次待结算派发的结算窗口：turn 身份与派发时的值绑定写入代数。
+///
+/// `attempt` 为 `None` 表示值绑定不可写（静态值或缺失），此时任何提交值
+/// 都按已结算处理。只有派发所在 turn 的值阶段能消费这个窗口：跨 turn 的
+/// 代数差异不是处理器对这次编辑的写入。
+#[derive(Clone, Copy)]
+struct PendingTurn {
+    turn: u64,
+    attempt: Option<u64>,
 }
 
 impl EditLineage {
@@ -6074,19 +6103,22 @@ impl EditLineage {
             settled: 0,
             in_flight: VecDeque::new(),
             observed: None,
-            turn_epoch: None,
+            pending_turn: None,
         }
     }
 
-    /// 丢弃在途派发与本次命令的结算窗口；外部整体替换或卸载使用。
+    /// 丢弃在途派发与结算窗口；外部整体替换或卸载使用。
     fn discard_pending(&mut self) {
         self.in_flight.clear();
-        self.turn_epoch = None;
+        self.pending_turn = None;
     }
 
-    /// 派发命令在收尾前失败或处理器 panic：这次编辑不再等待结算。
+    /// 处理器 panic：这次编辑不再等待结算。
+    ///
+    /// 命令错误不放弃派发；只有本地帧已经回滚的入口（组合提交在发布之前
+    /// 失败）在回滚时一并放弃。
     fn abort_dispatch(&mut self) {
-        self.turn_epoch = None;
+        self.pending_turn = None;
         self.in_flight.pop_back();
     }
 }
@@ -11752,11 +11784,12 @@ impl Runtime {
                 }
                 *state.element_attrs_mut(id) = attrs;
                 *state.element_inline_styles_mut(id) = styles;
+                let turn = state.current_turn_epoch();
                 match state.element_local_mut(id) {
                     // 没有 `value` 源的输入是非受控控件：本地文本是唯一权威，
                     // 不能按空绑定把它重置为空串。
                     LocalState::TextInput(editor) if has_value_binding => {
-                        editor.observe(&committed, epoch)
+                        editor.observe(&committed, epoch, turn)
                     }
                     _ => None,
                 }
@@ -14034,13 +14067,15 @@ impl Runtime {
         }
         let finish = self.finish_command_changed();
         if let Some(error) = finish.error {
-            with_state(|state| abort_text_dispatch_if_current(state, node, element));
+            // 命令失败不放弃派发：本地编辑仍待结算，之后 turn 的删除是
+            // 投递滞后，本地文本保留到卸载。只有处理器 panic 与组合提交
+            // 发布前的回滚放弃派发。
             report.push_error(turn_error_from_mount(error));
             self.drain_turn_state(&mut report);
             // 刷新可能在提交这次编辑之后才失败：已提交的帧仍然呈现并按
             // 提交请求显露；未提交的本地编辑没有新帧，也不请求显露。
-            // 未提交的本地文本按既有语义保留在编辑器里（下一次外部替换
-            // 仍会把它分类成 ExternalReset），不在这里回滚。
+            // 未提交的本地文本按既有语义保留在编辑器里（之后的值变化
+            // 仍按外部替换处理），不在这里回滚。
             let diff = frames.diff_since(tree);
             if finish.committed {
                 // 提交帧与 turn 开始时的已提交帧相同（受控绑定把编辑写回
@@ -14218,15 +14253,11 @@ impl Runtime {
             let committed = finish.committed;
             if let Some(error) = finish.error {
                 report.push_error(turn_error_from_mount(error));
-                if !failed {
-                    with_state(|state| abort_text_dispatch_if_current(state, node, element));
-                    if !committed {
-                        // 未发布的本地目标值回到 turn 前帧，下一次 turn 的
-                        // 基线不会被这次未结算的派发污染。
-                        with_state(|state| {
-                            restore_text_frame(state, node, element, &current, dirty)
-                        });
-                    }
+                // 命令失败不放弃派发：处理器已经接受的目标值在之后的
+                // turn 里仍可结算。未发布的本地目标值回到 turn 前帧，
+                // 下一次 turn 的基线不会被未发布的本地值污染。
+                if !failed && !committed {
+                    with_state(|state| restore_text_frame(state, node, element, &current, dirty));
                 }
             }
             let handler_wrote = with_state(State::write_witness) != writes_before;
@@ -14510,9 +14541,12 @@ impl Runtime {
                 // 组合结束/`on:input` 的处理器报告已经写进 `report`；
                 // 收尾 flush 的错误与 `input()`/`apply_text_edit` 一样
                 // 并入同一份报告，不能把已记录的 HandlerFailed/
-                // HandlerPanicked 丢掉。处理器 panic 已经放弃过这次派发
-                // 时不能再次放弃：那会丢掉更早的待结算编辑记录。
-                if !abandoned {
+                // HandlerPanicked 丢掉。已发布的提交保留派发：命令失败
+                // 不放弃尚未结算的本地编辑。未发布的提交已经把本地帧
+                // 回滚到提交前，派发文本不在编辑器里，随回滚一起放弃，
+                // 避免之后的值阶段结算一个用户看不到的编辑；处理器
+                // panic 已在 `commit_composition` 里放弃过，不能重复。
+                if !abandoned && !committed {
                     with_state(|state| abort_text_dispatch_if_current(state, node, element));
                 }
                 report.push_error(turn_error_from_mount(error));
@@ -23291,12 +23325,11 @@ mod field_attempt_tests {
         );
     }
 
-    /// 编辑所在命令在值阶段之前失败时，`finish_command` 的错误必须清掉
-    /// 派发的 turn epoch 与在途记录：之后 turn 的删除按外部替换分类
-    /// （trace 为 `ExternalReset`），而不是残留 turn epoch 造成的
-    /// `Settlement`。删掉 abort 调用时本用例失败。
+    /// 编辑所在命令在值阶段之前失败：派发与 turn 身份保留，之后 turn 的
+    /// 删除是投递滞后（trace 不出现 `Settlement`/`ExternalReset`），本地
+    /// 文本保留到卸载。删掉 turn 身份闸门时本用例按 `Settlement` 丢字。
     #[component]
-    fn PreValueStageAbortEditor(
+    fn PreValueStageFaultEditor(
         store: RowStore<AttemptNote>,
         row: RowId,
     ) -> MountResult<MountPlan> {
@@ -23313,14 +23346,14 @@ mod field_attempt_tests {
         let write = store.clone();
         view! {
             <view>
-                <text aria:label="abort probe">{probe}</text>
-                <button aria:label="abort delete" on:click={move || {
+                <text aria:label="pre-value probe">{probe}</text>
+                <button aria:label="pre-value delete" on:click={move || {
                     // 先停止故障，让删除 turn 的 flush 完成值阶段。
                     trip.set(false);
                     write.remove(row).expect("delete the edited row");
                 }}>"Delete"</button>
                 <text-input
-                    aria:label="abort editor"
+                    aria:label="pre-value editor"
                     value={text}
                     on:input={move |_value: String| trip.set(true)}
                 />
@@ -23329,16 +23362,16 @@ mod field_attempt_tests {
     }
 
     #[test]
-    fn a_pre_value_stage_command_failure_aborts_the_dispatch_trace() {
+    fn a_pre_value_stage_command_failure_keeps_the_dispatch_as_delivery_lag() {
         let store = attempt_store();
         let row = insert_note(&store, "alpha");
         let mut app = Runtime::new();
         app.mount({
             let store = store.clone();
-            move || view! { <PreValueStageAbortEditor store={store} row={row} /> }
+            move || view! { <PreValueStageFaultEditor store={store} row={row} /> }
         })
-        .expect("mount the pre-value abort host");
-        let input = input_node(&app, "abort editor");
+        .expect("mount the pre-value fault host");
+        let input = input_node(&app, "pre-value editor");
         app.focus_node(input).expect("focus the editor");
         app.set_caret_node(input, 5).expect("caret at the end");
 
@@ -23357,13 +23390,13 @@ mod field_attempt_tests {
             report.errors()
         );
         assert_eq!(
-            input_text(&app, "abort editor").as_deref(),
+            input_text(&app, "pre-value editor").as_deref(),
             Some("alphaX"),
             "the failed turn leaves the residual local text on screen"
         );
 
         let report = app
-            .click_label("abort delete")
+            .click_label("pre-value delete")
             .expect("the deletion turn completes");
         assert!(
             report.errors().iter().any(|error| matches!(
@@ -23375,9 +23408,9 @@ mod field_attempt_tests {
             report.errors()
         );
         assert_eq!(
-            input_text(&app, "abort editor").as_deref(),
-            Some("alpha"),
-            "the abandoned dispatch is an external reset, not delivery lag"
+            input_text(&app, "pre-value editor").as_deref(),
+            Some("alphaX"),
+            "the later deletion is delivery lag; the pending edit keeps its text"
         );
 
         let events: Vec<TextTrace> = app.state.borrow().text_trace.iter().copied().collect();
@@ -23393,12 +23426,8 @@ mod field_attempt_tests {
                     origin,
                     revision: 1,
                 },
-                TextTrace::ExternalReset {
-                    origin,
-                    revision: 1,
-                },
             ],
-            "the deletion resets externally instead of settling a stale turn epoch"
+            "the deletion neither settles nor resets the pending edit"
         );
     }
 
