@@ -1,6 +1,6 @@
 //! 公共 facade 的验收场景子集：只经由 `zenui::prelude::*` 观察行为。
 //!
-//! 用例来自根 `tests/acceptance.rs` 的代表性场景。它们固定 factory 时机、
+//! 用例来自 `crates/runtime/tests/turns/acceptance.rs` 的代表性场景。它们固定 factory 时机、
 //! 非法上下文的拒绝、结构失败的回滚、跨 runtime 句柄与失效字段的 typed
 //! 错误；需要私有状态或内部计数的用例仍留在拥有行为的 crate。
 

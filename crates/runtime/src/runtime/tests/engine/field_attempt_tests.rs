@@ -110,7 +110,7 @@ fn an_in_flush_equal_write_does_not_settle_a_later_turn_edit() {
     // 内部状态机用例：公开 API 没有 handler 内再次派发的入口，这里与
     // `nested_intents_run_after_the_outer_turn_in_fifo_order` 一样直接
     // 设置 phase 来填充队列，只固定 drain 实现本身；公开队列证据见
-    // `tests/multi_window.rs::handler_queued_window_requests_apply_in_fifo_order_after_the_turn`。
+    // `crates/runtime/tests/windows/multi_window.rs::handler_queued_window_requests_apply_in_fifo_order_after_the_turn`。
     app.state.borrow_mut().phase = Phase::Event;
     app.dispatch_intent(Intent::keydown(
         input,

@@ -8,6 +8,7 @@ members = [
     "crates/view",
     "crates/render",
     "crates/runtime",
+    "crates/test-support",
     "crates/windows",
     "crates/demo",
     "crates/perf",

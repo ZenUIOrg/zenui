@@ -18,5 +18,10 @@ zenui-view.workspace = true
 [dev-dependencies]
 zenui-macro.workspace = true
 
+[features]
+# 仅供 zenui-test-support 驱动差分 oracle：暴露绑定表、memo 槽与树快照的
+# 只读钩子。生产依赖图不启用，也不反向依赖测试 crate。
+test-support = []
+
 [lints]
 workspace = true

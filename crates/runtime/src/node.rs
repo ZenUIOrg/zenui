@@ -27,7 +27,7 @@ pub(crate) use zenui_view::{FieldKey, SourceRef};
 /// 一棵已提交树的稳定键；单调分配、不复用。
 #[repr(transparent)]
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
-pub(crate) struct TreeKey(u32);
+pub struct TreeKey(u32);
 
 impl TreeKey {
     pub(crate) const fn from_raw(raw: u32) -> Self {
@@ -548,7 +548,7 @@ impl PartId {
 /// once 来源的诊断 id；不携带值。
 #[repr(transparent)]
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub(crate) struct OnceOrigin(u32);
+pub struct OnceOrigin(u32);
 
 impl OnceOrigin {
     pub(crate) const fn from_raw(raw: u32) -> Self {
@@ -558,7 +558,7 @@ impl OnceOrigin {
 
 /// 来源描述；最后已提交值只在 `BindingSlot::current`。
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub(crate) enum ReadSlot {
+pub enum ReadSlot {
     Static,
     Once(OnceOrigin),
     Signal(SourceRef),
@@ -568,7 +568,7 @@ pub(crate) enum ReadSlot {
 
 impl ReadSlot {
     /// 静态/once 值在挂载时写入 current，永不重算。
-    pub(crate) const fn is_static(self) -> bool {
+    pub const fn is_static(self) -> bool {
         matches!(self, Self::Static | Self::Once(_))
     }
 
@@ -599,7 +599,7 @@ impl ReadSlot {
     ///
     /// `Field` 缺失、已释放的源、memo 毒化与 memo 环都返回 typed fault；
     /// 绑定槽保留最后已提交值，刷新边界把 fault 记入 `RefreshReport`。
-    pub(crate) fn evaluate<T>(self) -> zenui_view::ReadValue<T>
+    pub fn evaluate<T>(self) -> zenui_view::ReadValue<T>
     where
         T: BindingValue,
     {
@@ -706,9 +706,9 @@ impl ReadSlot {
 
 /// 一个绑定槽；`current` 是最后已提交值的唯一权威。
 #[derive(Clone, Debug, PartialEq)]
-pub(crate) struct BindingSlot<T> {
+pub struct BindingSlot<T> {
     pub(crate) source: ReadSlot,
-    pub(crate) current: Option<T>,
+    pub current: Option<T>,
     /// 本次求值失败；可与 `current` 同时存在。
     pub(crate) fault: Option<ReadFault>,
     pub(crate) generation: u32,
@@ -749,7 +749,7 @@ impl<T> BindingSlot<T> {
 /// 8 B 打包引用：table u8 + slot u24 + generation u32。
 #[repr(transparent)]
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
-pub(crate) struct BindingRef(u64);
+pub struct BindingRef(u64);
 
 impl BindingRef {
     const SLOT_BITS: u32 = 24;
@@ -803,7 +803,7 @@ enum BindingCell<T> {
 }
 
 /// 单一值类型的绑定槽表；释放推进 generation，旧 `BindingRef` 失效。
-pub(crate) struct BindingArena<T> {
+pub struct BindingArena<T> {
     cells: Vec<BindingCell<T>>,
     free: Vec<u32>,
     live: usize,
@@ -915,7 +915,7 @@ impl<T> BindingArena<T> {
     }
 
     /// 测试/差分 oracle：按槽位顺序枚举 live 值；generation 来自槽位本身。
-    #[cfg(test)]
+    #[cfg(feature = "test-support")]
     pub(crate) fn live_slots(&self) -> impl Iterator<Item = (u32, u32, &BindingSlot<T>)> + '_ {
         self.cells
             .iter()
@@ -933,7 +933,7 @@ impl<T> BindingArena<T> {
 /// 让 `BindingTable` 按值类型分表；`PartId` 决定类型，`BindingRef.table` 必须匹配。
 ///
 /// `ReactiveValue` 是超 trait：绑定源与 memo 使用同一套值语义相等。
-pub(crate) trait BindingValue: ReactiveValue + PartialEq + 'static {
+pub trait BindingValue: ReactiveValue + PartialEq + 'static {
     const TABLE: u8;
 
     fn arena(table: &BindingTable) -> &BindingArena<Self>;
@@ -1004,7 +1004,7 @@ pub(crate) enum BindingType {
 }
 
 /// 每棵树一份的绑定表；元素只存 `BindingListId`，Show/For 存直接 ref。
-pub(crate) struct BindingTable {
+pub struct BindingTable {
     text: BindingArena<String>,
     bools: BindingArena<bool>,
     colors: BindingArena<Color>,
@@ -1071,7 +1071,7 @@ impl BindingTable {
         T::arena(self).get(reference)
     }
 
-    pub(crate) fn slot_mut<T: BindingValue>(
+    pub fn slot_mut<T: BindingValue>(
         &mut self,
         reference: BindingRef,
     ) -> Option<&mut BindingSlot<T>> {
@@ -1282,8 +1282,8 @@ impl BindingTable {
     ///
     /// 返回已提交值、来源与 fault。静态/once 槽没有可重算的来源，调用方跳过
     /// 它们的重新求值；它们渲染出的快照仍由参考挂载比较覆盖。
-    #[cfg(test)]
-    pub(crate) fn oracle_entries<T: BindingValue>(
+    #[cfg(feature = "test-support")]
+    pub fn oracle_entries<T: BindingValue>(
         &self,
     ) -> Vec<(BindingRef, ReadSlot, Option<T>, Option<ReadFault>)> {
         T::arena(self)

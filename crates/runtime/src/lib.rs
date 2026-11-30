@@ -14,14 +14,15 @@ pub mod dispatch;
 pub mod file_dialog;
 pub mod menu;
 mod node;
-#[cfg(test)]
-mod oracle;
 pub mod owner;
 pub mod runtime;
 pub mod session;
 pub mod signal;
 pub mod store;
 pub mod task;
+#[cfg(feature = "test-support")]
+#[doc(hidden)]
+pub mod test_support;
 mod text_edit;
 pub mod tray;
 pub mod window;

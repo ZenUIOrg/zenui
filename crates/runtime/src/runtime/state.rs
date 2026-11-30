@@ -867,19 +867,19 @@ impl State {
     }
 
     /// 测试/差分 oracle：全部已挂载树。
-    #[cfg(test)]
+    #[cfg(feature = "test-support")]
     pub(crate) fn oracle_trees(&self) -> Vec<TreeKey> {
         self.arena_trees.values().copied().collect()
     }
 
     /// 测试/差分 oracle：读取一棵树的绑定表。
-    #[cfg(test)]
+    #[cfg(feature = "test-support")]
     pub(crate) fn oracle_binding_table(&self, tree: TreeKey) -> Option<&BindingTable> {
         self.nodes.binding_table(tree)
     }
 
     /// 测试/差分 oracle：在测试里篡改绑定槽以验证 oracle 的检测能力。
-    #[cfg(test)]
+    #[cfg(feature = "test-support")]
     pub(crate) fn oracle_binding_table_mut(&mut self, tree: TreeKey) -> Option<&mut BindingTable> {
         Some(self.nodes.binding_table_mut(tree))
     }
@@ -888,7 +888,7 @@ impl State {
     ///
     /// 隐藏窗口拒绝公开的 `presentation_of`，但它的树仍在结算后被推进；
     /// oracle 必须比较这些树，才能覆盖“隐藏期间共享写入仍同步刷新”的路径。
-    #[cfg(test)]
+    #[cfg(feature = "test-support")]
     pub(crate) fn oracle_tree_snapshots(&self) -> Vec<(TreeSlot, bool, PresentationSnapshot)> {
         let mut slots: Vec<TreeSlot> = self.trees.keys().copied().collect();
         slots.sort();
