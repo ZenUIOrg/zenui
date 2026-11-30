@@ -12,12 +12,12 @@
 //! 内产生的真实写入仍到达已挂载编辑器并把它结算到已提交值，之后的编辑
 //! 不会以过期本地文本覆盖模型；turn 之外的直接等值写入经 `refresh()`
 //! 落实后也不结算上一 turn 遗留的本地文本；删除行后已结算的挂载绑定报
-//! `FieldMissing` 并保留最后已提交值；命令无错误完成的待结算编辑按
-//! ADR-0019 投递滞后保留本地文本直到卸载；编辑命令的收尾/flush 报告错误（值阶段
-//! 之前或之后）或处理器 panic（普通编辑路径或组合提交路径）时，这次派发被
-//! 放弃，之后的删除把残留文本按外部替换处理；处理器返回普通 `Err`
-//! （`HandlerFailed`）不放弃派发，放弃也只作用于当前派发，更早的待结算编辑
-//! 保留自己的投递滞后；
+//! `FieldMissing` 并保留最后已提交值；待结算编辑按 ADR-0019 投递滞后保留
+//! 本地文本直到卸载，编辑命令的收尾/flush 报告错误（值阶段之前或之后）
+//! 不放弃派发，之后的删除仍按投递滞后保留文本；处理器 panic（普通编辑
+//! 路径或组合提交路径）或未发布的组合提交回滚放弃派发，之后的删除把残留
+//! 文本按外部替换处理；处理器返回普通 `Err`（`HandlerFailed`）不放弃派发，
+//! 放弃也只作用于当前派发，更早的待结算编辑保留自己的投递滞后；
 //! 删除帧的值阶段之后丢弃行
 //! 写入历史（值阶段未完成时保留到重试，结构错误不阻止已完成的清理）；卸载
 //! 最后一个编辑器时回收字段写入尝试（Store 继续存活），仍服务普通绑定的
@@ -719,14 +719,16 @@ fn a_failed_flush_before_the_value_stage_keeps_the_deletion_for_the_retry() {
 }
 
 /// 编辑所在 turn 在值阶段之前失败（`on:input` 让 memo 在 Memo 阶段非法写
-/// Signal）：这次派发被放弃，屏幕上的残留本地文本不再处于待结算状态。
-/// 之后 turn 的删除把它按外部替换处理，显示最后已提交值并报告
-/// `MissingRow`——不会按投递滞后保留到卸载。
+/// Signal）：派发与 turn 身份保留，屏幕上的本地文本仍处于待结算状态。
+/// 之后 turn 的删除是投递滞后：编辑器保留本地文本直到卸载，删除仍报告
+/// `MissingRow`。
 #[component]
 fn PreValueStageFaultThenDelete(store: RowStore<Note>, row: RowId) -> MountResult<MountPlan> {
     let text = store.field::<String>(row, TEXT);
+    let shown = text;
     let trip = signal(false);
     let sink = signal(0u32);
+    let visible = signal(true);
     let probe = memo(move || {
         if trip.get() {
             // Memo 阶段写 Signal 非法：本轮 flush 在值阶段之前失败。
@@ -743,17 +745,23 @@ fn PreValueStageFaultThenDelete(store: RowStore<Note>, row: RowId) -> MountResul
                 trip.set(false);
                 write.remove(row).expect("delete the edited row");
             }}>"Delete"</button>
-            <text-input
-                aria:label="pre-value editor"
-                value={text}
-                on:input={move |_value: String| trip.set(true)}
-            />
+            <Show when={visible}>
+                <text-input
+                    aria:label="pre-value editor"
+                    value={text}
+                    on:input={move |_value: String| trip.set(true)}
+                />
+            </Show>
+            <text aria:label="pre-value text">{shown}</text>
+            <button aria:label="unmount pre-value editor" on:click={move || visible.set(false)}>
+                "Unmount"
+            </button>
         </view>
     }
 }
 
 #[test]
-fn a_later_turn_deletion_after_a_pre_value_stage_failure_does_not_keep_the_local_text() {
+fn a_later_turn_deletion_after_a_pre_value_stage_failure_keeps_the_local_text_until_unmount() {
     let store = note_store();
     let row = insert(&store, note(1, "alpha"));
     let mut app = Runtime::new();
@@ -805,16 +813,42 @@ fn a_later_turn_deletion_after_a_pre_value_stage_failure_does_not_keep_the_local
     );
     assert_eq!(
         editor_text(&app, "pre-value editor").as_deref(),
-        Some("alpha"),
-        "an edit whose turn failed before the value stage is not delivery lag: the later deletion applies the last committed value"
+        Some("alphaX"),
+        "a deletion after the failed edit turn is delivery lag; the pending edit keeps its text"
+    );
+
+    let report = app.refresh().expect("the permanent fault is retried");
+    assert!(
+        field_faults(&report).contains(&FieldError::MissingRow(row)),
+        "the deletion keeps reporting MissingRow: {:?}",
+        field_faults(&report)
+    );
+    assert_eq!(
+        editor_text(&app, "pre-value editor").as_deref(),
+        Some("alphaX"),
+        "the retried deletion does not reset the local text either"
+    );
+
+    app.click_label("unmount pre-value editor")
+        .expect("the editor unmounts");
+    assert!(
+        app.presentation()
+            .expect("snapshot")
+            .find_label("pre-value editor")
+            .is_none(),
+        "the local text lives with the mounted widget"
+    );
+    assert_eq!(
+        text_of(&app, "pre-value text"),
+        "alpha",
+        "the surviving binding keeps the last committed value"
     );
 }
 
 /// 编辑所在的命令在值阶段之后失败（`on:input` 插入一条 factory 会失败的
 /// 新行）：值阶段先按投递滞后保留 `alphaX`，随后结构阶段让整条命令以
-/// 错误结束。放弃边界是命令是否以错误结束，而不是值阶段是否运行；之后
-/// turn 的删除因此把残留文本按外部替换处理，显示最后已提交值并报告
-/// `MissingRow`——不会按投递滞后保留到卸载。
+/// 错误结束。命令错误不放弃派发；之后 turn 的删除仍是投递滞后，编辑器
+/// 保留本地文本直到卸载，并继续报告 `MissingRow`。
 #[component]
 fn PostValueStageStructureFailureThenDelete(
     store: RowStore<Note>,
@@ -859,7 +893,7 @@ fn PostValueStageStructureFailureThenDelete(
 }
 
 #[test]
-fn a_post_value_stage_command_failure_abandons_the_pending_edit() {
+fn a_post_value_stage_command_failure_keeps_the_pending_edit() {
     let store = note_store();
     let row = insert(&store, note(1, "alpha"));
     let armed = Rc::new(Cell::new(false));
@@ -920,8 +954,24 @@ fn a_post_value_stage_command_failure_abandons_the_pending_edit() {
     );
     assert_eq!(
         editor_text(&app, "post-value editor").as_deref(),
-        Some("alpha"),
-        "a command that failed after the value stage is abandoned: the later deletion applies the last committed value"
+        Some("alphaX"),
+        "a command that failed after the value stage keeps the pending edit: the later deletion is delivery lag"
+    );
+
+    let report = app.refresh().expect("the permanent fault is retried");
+    assert!(
+        field_faults(&report).contains(&FieldError::MissingRow(row)),
+        "the deletion keeps reporting MissingRow: {:?}",
+        field_faults(&report)
+    );
+    assert_eq!(
+        editor_text(&app, "post-value editor").as_deref(),
+        Some("alphaX"),
+        "the retried deletion does not reset the local text either"
+    );
+    assert!(
+        store.get(row).is_none(),
+        "the deletion committed even though the edit's command failed"
     );
 }
 

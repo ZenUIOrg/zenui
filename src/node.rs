@@ -76,7 +76,7 @@ impl fmt::Debug for NodeRef {
 
 /// 公开、opaque 的呈现节点身份；所有快照节点（包括文本）都将携带它。
 ///
-/// 由 [`NodeRef`] 编码；槽位复用会换 generation，因此 renderer 的缓存键
+/// 由 `NodeRef` 编码；槽位复用会换 generation，因此 renderer 的缓存键
 /// 不会命中旧节点。
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct PresentationKey(u64);
