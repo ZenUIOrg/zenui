@@ -542,6 +542,20 @@ impl CommittedFrameBaseline {
     /// 显露标志返回；changed 覆盖所有推进了 revision 的树，即使变化发生在
     /// 被处理元素之外。
     fn diff_since(&self, reveal_tree: Option<TreeSlot>) -> CommittedFrameDiff {
+        self.diff_matching(|key| Some(key) == reveal_tree)
+    }
+
+    /// 收尾之后与 turn 开始时的影子比较，并入每棵受影响树的显露差异。
+    ///
+    /// 窗口命令与拖放没有单一目标树：收尾 flush、排队 Intent 与跨窗口
+    /// 写入都可能结算任意树的焦点或编辑位置，因此这里合并所有推进了
+    /// revision 且帧有差异的树的显露标志。
+    fn diff_since_all(&self) -> CommittedFrameDiff {
+        self.diff_matching(|_| true)
+    }
+
+    /// 逐树比较影子；`reveal` 选中的树才并入显露差异。
+    fn diff_matching(&self, reveal: impl Fn(TreeSlot) -> bool) -> CommittedFrameDiff {
         with_state(|state| {
             let mut diff = CommittedFrameDiff::default();
             for (key, revision, before) in &self.trees {
@@ -561,7 +575,7 @@ impl CommittedFrameBaseline {
                     continue;
                 }
                 diff.moved = true;
-                if Some(*key) == reveal_tree {
+                if reveal(*key) {
                     diff.reveal.merge(committed_reveal(before, after));
                 }
             }
@@ -638,25 +652,6 @@ fn live_routed_frame(
     let moved =
         frame.moved || frame.focus_changed || frame.caret_changed || frame.composition_changed;
     (frame, moved)
-}
-
-/// 窗口命令与拖放没有单一目标树；flush 可能结算任一树的焦点，因此取全部
-/// 树的指纹，结束时合并差异。
-fn all_reveal_probes(runtime: &Runtime) -> Vec<(TreeSlot, RevealProbe)> {
-    runtime
-        .tree_keys()
-        .into_iter()
-        .map(|key| (key, with_state(|state| state.reveal_probe(key))))
-        .collect()
-}
-
-fn finish_reveal_all(report: &mut TurnReport, before: &[(TreeSlot, RevealProbe)]) {
-    let mut reveal = RevealFlags::default();
-    for (key, probe) in before {
-        let after = with_state(|state| state.reveal_probe(*key));
-        reveal.merge(RevealProbe::diff(probe, &after));
-    }
-    report.set_reveal(reveal);
 }
 
 /// 一次 turn 的 flow 结果。
@@ -951,11 +946,13 @@ impl TurnReport {
     /// 这是“提交了一个不同帧”的信号，不是逐像素的呈现 diff：处理器写入后
     /// 又提交一帧等值呈现仍算变化。需要精确内容比较的宿主要读取已提交的
     /// 快照。普通 turn（复选 `change`、文本编辑与 `input()`、撤销/重做、
-    /// 组合、click/press/submit、直接与路由 keydown）都按整棵树的已提交
-    /// 呈现比较：值阶段在这些收尾里发布的文本帧模型写入（被处理元素之外也
-    /// 算）、被处理输入的 caret 默认、已提交的复选/文本帧变化、纯文本节点
-    /// 文本与属性/样式值的变化与提交的挂载结构都会置位，即使焦点在别的
-    /// 节点上。比较覆盖仍挂载的文本输入帧、复选值、焦点、挂载结构，以及
+    /// 组合、click/press/submit、直接与路由 keydown、文件拖放与窗口/应用
+    /// 命令）都按整棵树的已提交呈现比较：值阶段在这些收尾里发布的文本帧
+    /// 模型写入（被处理元素之外也算）、被处理输入的 caret 默认、已提交的
+    /// 复选/文本帧变化、纯文本节点文本与属性/样式值的变化与提交的挂载
+    /// 结构都会置位，即使焦点在别的节点上。拖放与命令没有单一目标树，
+    /// 比较与显露标志覆盖所有树。比较覆盖仍挂载的文本输入帧、复选值、
+    /// 焦点、挂载结构，以及
     /// 快照在它们之外渲染的已提交内容（文本节点文本、属性值与样式值，含
     /// 文本输入的 `value` 与复选框的 `checked` 本地覆盖）；快照不渲染的
     /// 状态不参与。焦点/失焦/遍历命令不采样写入证据，只按已提交呈现差异
@@ -966,7 +963,8 @@ impl TurnReport {
     /// 变化并推进了树 revision 时置位——已提交的文本帧包含未聚焦输入的
     /// caret/anchor/selection，因此不持焦点的输入也按同一提交规则报告；
     /// 等位重复写入、夹取到当前位置与空输入的 select_all 不提交也不置位。
-    /// `reveal` 仍只来自焦点元素的本地探针。
+    /// 这些直接原语的 `reveal` 仍只来自焦点元素的本地探针；拖放与命令的
+    /// `reveal` 与普通 turn 一样来自已提交影子。
     pub const fn changed(&self) -> bool {
         self.changed
     }
@@ -8404,6 +8402,10 @@ impl Runtime {
     /// 窗口、空路径与没有处理器的窗口都在进入事件阶段前拒绝。处理器返回的
     /// `Err` 或 panic 不成为入口错误：它们和 flush 失败一起进入返回的
     /// [`TurnReport::errors`]，已提交写入保留。
+    ///
+    /// `changed` 与 `reveal` 按 turn 开始时的已提交影子与收尾之后比较全部树：
+    /// 收尾 flush 发布早先失败 turn 保留的帧同样置位，等值提交与快照不可见
+    /// 的状态不置位。拖放没有单一目标树，显露标志合并所有受影响的树。
     pub fn drop_files(
         &mut self,
         window: WindowCtx,
@@ -8436,7 +8438,12 @@ impl Runtime {
             with_state(State::begin_turn);
             let _turn = TurnScopeGuard::adopt(Rc::clone(&state));
             let _phase = self.enter_event_phase();
-            let before = all_reveal_probes(self);
+            // 拖放没有单一目标树：收尾与排队 Intent 可能发布任一树的保留
+            // 帧并结算焦点，changed 与 reveal 都按 turn 开始时的已提交影子
+            // 比较全部树。
+            let frames = CommittedFrameBaseline::capture();
+            let writes_before = with_state(State::write_witness);
+            let revision_before = with_state(|state| state.next_tree_revision);
             let outcome = if self.charge_handler() {
                 Ok(HandlerOutcome::Ok)
             } else {
@@ -8448,8 +8455,14 @@ impl Runtime {
             with_state(|state| state.phase = Phase::Idle);
             let mut report = TurnReport::default();
             record_handler_outcome(outcome, &mut report);
-            self.finish_turn(&mut report);
-            finish_reveal_all(&mut report, &before);
+            self.finish_turn_committed(&mut report);
+            let turn_committed = with_state(|state| state.next_tree_revision) != revision_before;
+            let handler_wrote = with_state(State::write_witness) != writes_before;
+            let diff = frames.diff_since_all();
+            if diff.moved || (turn_committed && handler_wrote) {
+                report.mark_changed();
+            }
+            report.merge_reveal(diff.reveal);
             Ok(report)
         })
     }
@@ -8852,6 +8865,10 @@ impl Runtime {
     ///
     /// 窗口没有为 `id` 注册处理器时回退到应用级处理器，事件暴露目标窗口。
     /// `CommandSource::Tray` 从不运行窗口处理器，只查找应用级处理器。
+    ///
+    /// `changed` 与 `reveal` 按 turn 开始时的已提交影子与收尾之后比较全部树：
+    /// 收尾或排队 Intent 发布早先失败 turn 保留的帧同样置位，等值提交与快照
+    /// 不可见的状态不置位。命令没有单一目标树，显露标志合并所有受影响的树。
     pub fn dispatch_command(
         &mut self,
         window: WindowCtx,
@@ -8934,6 +8951,9 @@ impl Runtime {
     ///
     /// 目标窗口通过 [`CommandEvent::window`] 暴露；处理器可以排队
     /// show/hide/close 请求，由 [`Runtime::apply_window_requests`] 结算。
+    ///
+    /// `changed` 与 `reveal` 与 [`Runtime::dispatch_command`] 相同，按已提交
+    /// 影子比较全部树；没有挂载界面时的写入不产生帧，报告保持未改变。
     pub fn dispatch_app_command(
         &mut self,
         id: &'static str,
@@ -8968,7 +8988,12 @@ impl Runtime {
         let _turn = TurnScopeGuard::adopt(Rc::clone(&self.state));
         let mut close_source = CloseSourceGuard::enter(CloseSource::Command);
         let _phase = self.enter_event_phase();
-        let before = all_reveal_probes(self);
+        // 窗口命令没有单一目标树：收尾与排队 Intent 可能发布任一树的保留
+        // 帧并结算焦点，changed 与 reveal 都按 turn 开始时的已提交影子比较
+        // 全部树。
+        let frames = CommittedFrameBaseline::capture();
+        let writes_before = with_state(State::write_witness);
+        let revision_before = with_state(|state| state.next_tree_revision);
         let outcome = if self.charge_handler() {
             Ok(HandlerOutcome::Ok)
         } else {
@@ -8993,9 +9018,15 @@ impl Runtime {
             // 公开命令入口结束前按 FIFO 执行，目标失效按正常竞态忽略。
             self.drain_queued_intents(&mut report);
         } else {
-            self.finish_turn(&mut report);
+            self.finish_turn_committed(&mut report);
         }
-        finish_reveal_all(&mut report, &before);
+        let turn_committed = with_state(|state| state.next_tree_revision) != revision_before;
+        let handler_wrote = with_state(State::write_witness) != writes_before;
+        let diff = frames.diff_since_all();
+        if diff.moved || (turn_committed && handler_wrote) {
+            report.mark_changed();
+        }
+        report.merge_reveal(diff.reveal);
         Ok(report)
     }
 
@@ -15684,14 +15715,6 @@ impl Runtime {
     fn finish_command(&mut self) -> Result<(), MountError> {
         self.finish_command_without_ui()?;
         self.refresh_internal()
-    }
-
-    /// 批次 flush 后把错误收进同一个 turn 报告；公开原语不再把它变成
-    /// 会话级 `DispatchError::Command`。
-    fn finish_turn(&mut self, report: &mut TurnReport) {
-        if self.finish_turn_committed(report) {
-            report.mark_changed();
-        }
     }
 
     /// 普通收尾并报告本次收尾是否提交了新的树 revision；不直接改 `changed`。
