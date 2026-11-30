@@ -6787,22 +6787,30 @@ impl StructureStagingGuard {
     }
 }
 
-/// 直接原语的 turn 作用域；提前返回时结束 turn 的错误归属。
+/// 公开入口的 turn 作用域；提前返回或 unwind 时结束 turn 的错误归属。
 ///
-/// 直接原语的正常路径经 `finish_turn*` 把错误并入返回的 [`TurnReport`]，
-/// 但目标被禁用、`WrongKind`、目标在排队后失效等提前返回没有报告可写。
-/// 若让 `turn.active` 留着，下一次公开 [`Runtime::refresh`] 会把多树 flush
-/// 的其余失败停进 `turn.extra_flush_errors`，而 `RefreshReport` 不读那个
-/// 缓冲，第二棵及之后的失败就此丢失。这里以 RAII 保证每个入口都结束自己
-/// 的 turn 归属，不依赖每条提前返回都记得收尾。
-struct DirectTurnGuard {
+/// 正常路径经 `finish_turn*`/`drain_turn_state` 把错误并入返回的报告，
+/// 但目标被禁用、`WrongKind`、目标在排队后失效等提前返回没有报告可写；
+/// 拖放与命令入口的处理器调用也可能在收尾之前 unwind。若让 `turn.active`
+/// 留着，下一次公开 [`Runtime::refresh`] 会把多树 flush 的其余失败停进
+/// `turn.extra_flush_errors`，而 `RefreshReport` 不读那个缓冲，第二棵及
+/// 之后的失败就此丢失。这里以 RAII 保证每个入口都结束自己的 turn 归属，
+/// 不依赖每条出口都记得收尾。
+struct TurnScopeGuard {
     state: Rc<RefCell<State>>,
 }
 
-impl Drop for DirectTurnGuard {
+impl TurnScopeGuard {
+    /// 接管一个已经 [`State::begin_turn`] 的 turn。
+    fn adopt(state: Rc<RefCell<State>>) -> Self {
+        Self { state }
+    }
+}
+
+impl Drop for TurnScopeGuard {
     fn drop(&mut self) {
         // 正常收尾（`drain_turn_state`）已经把 `active` 置为 false；只有
-        // 没走到收尾的提前返回会命中这里。若此刻状态仍被借用（异常路径），
+        // 没走到收尾的出口会命中这里。若此刻状态仍被借用（异常路径），
         // 放弃清理好过在析构里再次 panic。
         let Ok(mut state) = self.state.try_borrow_mut() else {
             return;
@@ -6810,6 +6818,43 @@ impl Drop for DirectTurnGuard {
         if state.turn.active {
             state.end_turn_scope();
         }
+    }
+}
+
+/// 命令 handler 的关闭来源作用域；退出（包括 unwind）时恢复进入前的来源。
+///
+/// 正常路径在收尾 drain 之前显式 [`CloseSourceGuard::restore`]：排队的
+/// Intent 在独立 turn 里运行，不能继承命令 handler 的关闭来源。`Drop`
+/// 只兜住 unwind；显式恢复之后它不再覆盖收尾期间设置的来源。
+struct CloseSourceGuard {
+    previous: Option<CloseSource>,
+    restored: bool,
+}
+
+impl CloseSourceGuard {
+    fn enter(source: CloseSource) -> Self {
+        let previous = with_state(|state| {
+            let previous = state.active_close_source;
+            state.active_close_source = Some(source);
+            previous
+        });
+        Self {
+            previous,
+            restored: false,
+        }
+    }
+
+    fn restore(&mut self) {
+        if !self.restored {
+            with_state(|state| state.active_close_source = self.previous);
+            self.restored = true;
+        }
+    }
+}
+
+impl Drop for CloseSourceGuard {
+    fn drop(&mut self) {
+        self.restore();
     }
 }
 
@@ -8216,13 +8261,8 @@ impl Runtime {
                 return Err(DropError::NoHandler);
             };
             with_state(State::begin_turn);
-            let previous = with_state(|state| {
-                let previous = state.phase;
-                state.phase = Phase::Event;
-                state.fault = None;
-                state.write_error = None;
-                previous
-            });
+            let _turn = TurnScopeGuard::adopt(Rc::clone(&state));
+            let _phase = self.enter_event_phase();
             let before = all_reveal_probes(self);
             let outcome = if self.charge_handler() {
                 Ok(HandlerOutcome::Ok)
@@ -8230,7 +8270,9 @@ impl Runtime {
                 let mut handler = handler.borrow_mut();
                 catch_panic(|| handler(DropEvent::new(window, paths)))
             };
-            with_state(|state| state.phase = previous);
+            // 回到 Idle 再收尾：本 turn 排队的 Intent 在收尾里按 FIFO
+            // 执行，turn 内重入会被拒绝。guard 在出口恢复进入前的阶段。
+            with_state(|state| state.phase = Phase::Idle);
             let mut report = TurnReport::default();
             record_handler_outcome(outcome, &mut report);
             self.finish_turn(&mut report);
@@ -8738,14 +8780,9 @@ impl Runtime {
         mut event: CommandEvent,
     ) -> Result<TurnReport, CommandError> {
         with_state(State::begin_turn);
-        let previous = with_state(|state| {
-            let previous = (state.phase, state.active_close_source);
-            state.phase = Phase::Event;
-            state.active_close_source = Some(CloseSource::Command);
-            state.fault = None;
-            state.write_error = None;
-            previous
-        });
+        let _turn = TurnScopeGuard::adopt(Rc::clone(&self.state));
+        let mut close_source = CloseSourceGuard::enter(CloseSource::Command);
+        let _phase = self.enter_event_phase();
         let before = all_reveal_probes(self);
         let outcome = if self.charge_handler() {
             Ok(HandlerOutcome::Ok)
@@ -8753,10 +8790,13 @@ impl Runtime {
             let mut handler = handler.borrow_mut();
             catch_panic(|| handler(&mut event))
         };
-        with_state(|state| {
-            state.phase = previous.0;
-            state.active_close_source = previous.1;
-        });
+        // 收尾 drain 的排队 Intent 是独立 turn：关闭来源与阶段一样先恢复，
+        // 不能把命令 handler 的来源继承给嵌套关闭请求。guard 在出口兜住
+        // unwind；显式恢复后它不再覆盖收尾期间的设置。
+        close_source.restore();
+        // 回到 Idle 再收尾：本 turn 排队的 Intent 在收尾里按 FIFO 执行，
+        // turn 内重入会被拒绝。
+        with_state(|state| state.phase = Phase::Idle);
         let mut report = TurnReport::default();
         record_handler_outcome(outcome, &mut report);
         if self.tree_keys().is_empty() {
@@ -9223,13 +9263,13 @@ impl Runtime {
         let frames = CommittedFrameBaseline::capture();
         let writes_before = with_state(State::write_witness);
         let budget_before = with_state(|state| state.turn.budget_exceeded);
-        let previous_phase = with_state(|state| {
-            let previous = state.phase;
-            state.phase = Phase::Event;
-            previous
-        });
-        let outcome = catch_panic(|| handler(event));
-        with_state(|state| state.phase = previous_phase);
+        // 关闭处理器运行在 Event 阶段；guard 在 panic 展开时也恢复进入前的
+        // 阶段。这里不经过 `enter_event_phase`：那个入口还会清掉已记录的
+        // fault/write 旁路，而本入口要保留处理器之前可能已经写入的通道。
+        let outcome = {
+            let _phase = PhaseGuard::enter(Phase::Event);
+            catch_panic(|| handler(event))
+        };
         match outcome {
             Ok(outcome) => Ok(outcome),
             Err(panic) => {
@@ -13460,10 +13500,10 @@ impl Runtime {
             else {
                 return Err(MountError::Component("input target not found"));
             };
+            // 事件槽与 Event 阶段必须在 handler panic 时也恢复；guard 只
+            // 兜住没有走到 Idle 收尾的出口。
+            let _phase = self.enter_event_phase();
             with_state(|state| {
-                state.phase = Phase::Event;
-                state.fault = None;
-                state.write_error = None;
                 if let LocalState::TextInput(editor) = state.element_local_mut(element) {
                     editor.history.clear();
                 }
@@ -14598,18 +14638,18 @@ impl Runtime {
             let mut report = TurnReport::default();
             let mut writes_before = None;
             if let Some((event_id, event)) = event {
-                with_state(|state| {
-                    state.phase = Phase::Event;
-                    state.fault = None;
-                    state.write_error = None;
-                });
-                // 处理器的可见写入与本地默认都会推进 revision：受控控件的
-                // 本地切换即使被绑定重新对齐，`update_local` 也已把树标脏。
-                // 在派发前取一次写入证据，收尾 flush 之后才能把“handler 写
-                // 了可见状态”从“本地默认对齐”里分出来；memo 链的后续跳在
-                // flush 里重算，只在 handler 返回时比较会漏掉它们。
-                writes_before = Some(with_state(State::write_witness));
-                let outcome = invoke_change_event(event_id, event, &mut change);
+                // 事件槽与 Event 阶段必须在 handler panic 时也恢复；guard
+                // 只覆盖处理器调用，本地默认仍在回到 Idle 后按原顺序应用。
+                let outcome = {
+                    let _phase = self.enter_event_phase();
+                    // 处理器的可见写入与本地默认都会推进 revision：受控控件的
+                    // 本地切换即使被绑定重新对齐，`update_local` 也已把树标脏。
+                    // 在派发前取一次写入证据，收尾 flush 之后才能把“handler 写
+                    // 了可见状态”从“本地默认对齐”里分出来；memo 链的后续跳在
+                    // flush 里重算，只在 handler 返回时比较会漏掉它们。
+                    writes_before = Some(with_state(State::write_witness));
+                    invoke_change_event(event_id, event, &mut change)
+                };
                 let stop = record_handler_stop(outcome, &mut report) || self.turn_budget_exceeded();
                 with_state(|state| state.phase = Phase::Idle);
                 if !stop && !change.is_consumed() && !change.prevents_default() {
@@ -15210,10 +15250,10 @@ impl Runtime {
     /// 直接原语入口：turn 内重入返回 [`DispatchError::Reentrant`]，Idle 入口
     /// 清零本 turn 的预算计数。条目错误在 turn 内由 `finish_turn*` 汇总。
     ///
-    /// 返回的 [`DirectTurnGuard`] 必须活到入口函数结束：没有 `finish_turn*`
+    /// 返回的 [`TurnScopeGuard`] 必须活到入口函数结束：没有 `finish_turn*`
     /// 的提前返回由它结束 turn 归属，下一次公开刷新不会再看到残留的
     /// `turn.active`。
-    fn begin_direct_turn(&self) -> Result<DirectTurnGuard, DispatchError> {
+    fn begin_direct_turn(&self) -> Result<TurnScopeGuard, DispatchError> {
         {
             let mut state = self.state.borrow_mut();
             if matches!(
@@ -15224,9 +15264,7 @@ impl Runtime {
             }
             state.begin_turn();
         }
-        Ok(DirectTurnGuard {
-            state: Rc::clone(&self.state),
-        })
+        Ok(TurnScopeGuard::adopt(Rc::clone(&self.state)))
     }
 
     /// 为一次处理器调用计数；超过 `TurnBudget::DEFAULT.handlers` 时返回 true，
