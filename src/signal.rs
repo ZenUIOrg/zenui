@@ -564,6 +564,12 @@ impl crate::runtime::State {
     }
 
     /// 隐式创建：owner 与阶段由当前作用域决定；拒绝时记录 typed 错误。
+    ///
+    /// 被拒绝的 `value` 不在借用内析构：它登记到
+    /// [`crate::runtime::State::pending_value_drops`]，由公开入口在借用之外
+    /// 的 [`crate::runtime::drain_disposals`] 析构。用户 `Drop` 里的重入读取
+    /// 因此不会命中 `RefCell` borrow panic，单条 panic 收敛为
+    /// `CleanupPanicked`。
     pub(crate) fn create_signal(
         &mut self,
         value: Box<dyn Any>,
@@ -572,6 +578,7 @@ impl crate::runtime::State {
             Ok(owner) => owner,
             Err(error) => {
                 self.record_creation_error(error);
+                self.defer_rejected_value(value);
                 return Err(error);
             }
         };
@@ -581,12 +588,18 @@ impl crate::runtime::State {
     }
 
     /// 显式 owner 创建：事件处理器、任务交付与 memo 计算里的合法路径。
+    ///
+    /// 拒绝时 `value` 的析构规则同 [`State::create_signal`]：登记到延迟析构
+    /// 队列，在 State 借用之外执行。
     pub(crate) fn create_signal_in(
         &mut self,
         owner: Owner,
         value: Box<dyn Any>,
     ) -> Result<(u32, u32), CreationError> {
-        self.validate_owner(owner)?;
+        if let Err(error) = self.validate_owner(owner) {
+            self.defer_rejected_value(value);
+            return Err(error);
+        }
         let (id, generation) = self.alloc_signal(value);
         self.attach_to_owner_id(
             owner.slot(),
@@ -697,6 +710,13 @@ impl crate::runtime::State {
         Ok((*value).clone())
     }
 
+    /// 写入 Signal；每次拒绝与等值写入都先把值登记到延迟析构队列。
+    ///
+    /// `value`（等值分支还有克隆出的当前值）不在 State 借用内析构：公开入口
+    /// `Signal::set` 在借用之外调用
+    /// [`crate::runtime::drain_disposals`]。用户 `Drop` 里的重入读取因此不会
+    /// 命中 `RefCell` borrow panic，单条 panic 收敛为 `CleanupPanicked`。
+    /// 被接受的写入语义不变。
     pub(crate) fn write_signal<T: ReactiveValue>(&mut self, id: u32, generation: u32, value: T) {
         if !matches!(self.phase, Phase::Event | Phase::Delivery)
             || self.read_only > 0
@@ -707,15 +727,18 @@ impl crate::runtime::State {
             if !self.note_rejected_write("Signal::set") {
                 self.record_fault("Signal::set", self.phase);
             }
+            self.defer_value_drop(Some(value));
             return;
         }
         let index = self.signal_index(id);
         let Some(cell) = self.signals.get(index) else {
             self.record_fault("Signal::set", self.phase);
+            self.defer_value_drop(Some(value));
             return;
         };
         if cell.disposed || cell.generation != generation {
             self.record_fault("Signal::set", self.phase);
+            self.defer_value_drop(Some(value));
             return;
         }
         let cell = &self.signals[index];
@@ -729,6 +752,9 @@ impl crate::runtime::State {
         if current.equivalent(&value) {
             // 只有文本输入的 value 绑定需要重新观察一次写入尝试。
             self.mark_editor_consumers_dirty(DepKey::Signal(id));
+            // 传入值与克隆出的当前值都不在借用内析构；Drop 可能重入 runtime。
+            self.defer_value_drop(Some(value));
+            self.defer_value_drop(Some(current));
             return;
         }
         self.signals[index].value_bytes = erased_value_bytes(&value);
@@ -737,6 +763,8 @@ impl crate::runtime::State {
     }
 
     /// 隐式创建 memo；规则与 [`State::create_signal`] 相同。
+    ///
+    /// 被拒绝的 `compute` 与被拒绝的 Signal 值走同一条延迟析构队列。
     pub(crate) fn create_memo(
         &mut self,
         compute: Rc<dyn MemoCompute>,
@@ -745,6 +773,7 @@ impl crate::runtime::State {
             Ok(owner) => owner,
             Err(error) => {
                 self.record_creation_error(error);
+                self.defer_value_drop(Some(compute));
                 return Err(error);
             }
         };
@@ -754,12 +783,17 @@ impl crate::runtime::State {
     }
 
     /// 显式 owner 创建 memo；memo 计算内需要派生 memo 时使用。
+    ///
+    /// 拒绝时 `compute` 的析构规则同 [`State::create_signal_in`]。
     pub(crate) fn create_memo_in(
         &mut self,
         owner: Owner,
         compute: Rc<dyn MemoCompute>,
     ) -> Result<(u32, u32), CreationError> {
-        self.validate_owner(owner)?;
+        if let Err(error) = self.validate_owner(owner) {
+            self.defer_value_drop(Some(compute));
+            return Err(error);
+        }
         let (id, generation) = self.alloc_memo(compute);
         self.attach_to_owner_id(owner.slot(), crate::runtime::Resource::Memo(id, generation));
         Ok((id, generation))

@@ -44,6 +44,8 @@ oracle 的独立 memo 缓存同样以 `(slot, generation)` 为键；绑定读取
 
 这一顺序也把用户 `Drop` 与 cleanup 移出了 State 借用窗口。资源释放只把用户值（Signal/Memo 值、memo 计算闭包、事件处理器、Show/For factory）从槽位取出，真正的析构在 `drain_disposals` 的同一借用之外逐个执行；单条 `Drop` panic 收敛为 `CleanupPanicked`，同批次其余值继续析构，槽位已经回到 free list。释放批次本身可以再触发新的 disposed owner（cleanup 不能写，但运行时收尾可能），drain 循环到队列为空。
 
+可失败 API 的拒绝路径遵循同一规则：隐式/显式创建被拒绝的 Signal 值与 memo 计算闭包、`Signal::set` 被拒绝或等值写入时的传入值（等值分支还包括克隆出的当前值）、窗口处理器注册被拒绝的处理器闭包、以及 cleanup 登记被拒绝的回调，都只登记到 `pending_value_drops`；公开入口在借用结束后统一经 `drain_disposals` 的收尾析构它们。被拒绝的值因此不会在借用内运行用户 `Drop`，也不会因为 `Drop` 重入读取存活 Signal/Memo 而得到 `BorrowMutError`。
+
 应用 owner（slot 0）不在窗口关闭时释放；`Runtime::quit` 结束会话时释放它，它的 cleanup 恰好运行一次。失败的 `setup`/根挂载把本次尝试登记的资源与 cleanup 一起交给释放批次，因此失败前登记的 cleanup 会运行并仍能读取本次尝试创建的状态。
 
 ## 备选方案
