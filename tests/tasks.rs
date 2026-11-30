@@ -1720,3 +1720,119 @@ fn a_non_turn_refresh_blur_error_is_not_claimed_by_a_later_delivery_batch() {
         report.errors()
     );
 }
+
+#[derive(Clone, Debug, PartialEq)]
+struct BatchFieldRow {
+    key: u32,
+    text: String,
+}
+
+impl Row for BatchFieldRow {
+    type Key = u32;
+
+    fn key(&self) -> u32 {
+        self.key
+    }
+}
+
+const BATCH_TEXT: FieldId = FieldId::new(0);
+
+fn batch_field_store() -> RowStore<BatchFieldRow> {
+    RowStore::new(
+        SchemaBuilder::new()
+            .field(FieldDef::comparing(BATCH_TEXT, |row: &BatchFieldRow| {
+                &row.text
+            }))
+            .build()
+            .expect("batch field schema"),
+    )
+}
+
+#[component]
+fn FieldTailProbe(text: Field<String>) -> MountResult<MountPlan> {
+    view! { <view><text>{text}</text></view> }
+}
+
+/// 批次末 flush 读到已删除行的字段：fault 必须进入批次报告，不能只留给
+/// 之后的公开刷新或静默清空。
+#[test]
+fn a_delivery_batch_reports_a_batch_end_field_fault() {
+    let store = batch_field_store();
+    let row = store
+        .insert(BatchFieldRow {
+            key: 1,
+            text: String::from("alpha"),
+        })
+        .expect("insert the row")
+        .0;
+    let mut app = Runtime::new();
+    let field_store = store.clone();
+    let field = app
+        .setup(move || field_store.field::<String>(row, BATCH_TEXT))
+        .expect("field setup");
+    app.open_window("main", move |_| view! { <FieldTailProbe text={field} /> })
+        .expect("open the field probe window");
+
+    let task = app
+        .spawn_task(app.task_scope(), |_| ())
+        .expect("spawn a task");
+    app.task_done(task, move |_| {
+        store.remove(row).expect("remove the bound row");
+        Ok(())
+    })
+    .expect("task continuation");
+    app.wait_for_tasks();
+
+    let report = app.drive_tasks().expect("the batch report");
+    assert_eq!(
+        report.errors(),
+        [MountError::Read(ReadFault::FieldMissing(
+            FieldError::MissingRow(row)
+        ))],
+        "the batch-end field fault is the delivery report's only error"
+    );
+}
+
+#[component]
+fn CleanupBomb() -> MountResult<MountPlan> {
+    on_cleanup(|| panic!("batch cleanup boom"));
+    view! { <text>"bomb"</text> }
+}
+
+#[component]
+fn CleanupTailProbe(gone: Signal<bool>) -> MountResult<MountPlan> {
+    let shown = memo(move || gone.get());
+    view! {
+        <view>
+            <Show when={shown}><CleanupBomb /></Show>
+        </view>
+    }
+}
+
+/// 批次末结构 flush 卸载分支时运行的 cleanup panic 属于本批次报告。
+#[test]
+fn a_delivery_batch_reports_a_batch_end_cleanup_panic() {
+    let mut app = Runtime::new();
+    let gone = app.setup(|| signal(true)).expect("application setup");
+    app.open_window("main", move |_| view! { <CleanupTailProbe gone={gone} /> })
+        .expect("open the cleanup probe window");
+
+    let task = app
+        .spawn_task(app.task_scope(), |_| ())
+        .expect("spawn a task");
+    app.task_done(task, move |_| {
+        gone.set(false);
+        Ok(())
+    })
+    .expect("task continuation");
+    app.wait_for_tasks();
+
+    let report = app.drive_tasks().expect("the batch report");
+    assert_eq!(
+        report.errors(),
+        [MountError::CleanupPanicked(PanicInfo::new(
+            "batch cleanup boom"
+        ))],
+        "the batch-end cleanup panic is the delivery report's only error"
+    );
+}

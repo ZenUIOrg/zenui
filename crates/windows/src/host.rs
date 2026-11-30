@@ -21432,7 +21432,7 @@ mod tests {
 
     /// 窗口化行的 blur 处理器返回 `Err`。
     ///
-    /// 使用 `&mut BlurEvent`：按值兼容适配器会丢弃 `HandlerOutcome`（#404）。
+    /// 使用 `&mut BlurEvent`：按值兼容适配器会执行 `HandlerOutcome`，但 payload 副本无法控制完整事件。
     #[component]
     fn PublicBlurFailureList() -> MountResult<MountPlan> {
         let store = Store::new();
@@ -21701,8 +21701,9 @@ mod tests {
 
     /// 窗口化行的 blur 处理器 panic。
     ///
-    /// 与失败路径一样使用 `&mut BlurEvent`：panic 也必须由 turn 报告承载，
-    /// 不能被按值兼容适配器静默丢弃。
+    /// 与失败路径一样使用 `&mut BlurEvent`：panic 与 `Err` 都由 turn 报告
+    /// 承载；按值兼容适配器同样执行返回结果并报告 panic，`&mut` 只是当前
+    /// 推荐的拼写。
     #[component]
     fn PublicBlurPanicList() -> MountResult<MountPlan> {
         let store = Store::new();
