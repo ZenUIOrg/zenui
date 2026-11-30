@@ -113,6 +113,12 @@ jobs:
         if: needs.changes.outputs.code_count != '0'
         run: cargo test --workspace --locked
 
+      # 顶层集成测试目标数是本 campaign 的预算（≤20）；这里在 Linux leg 输出
+      # 当次计数与生产文件分级，预算的强制检查由 #473 的 architecture job 承担。
+      - name: Test target inventory
+        if: runner.os == 'Linux' && needs.changes.outputs.code_count != '0'
+        run: cargo run --locked -p xtask -- size-report
+
       # LICENSE 文件使用规范全文；根 workspace 的包与模板声明同一 SPDX 表达式，
       # 包文档链接两份许可。
       - name: License files (Linux)

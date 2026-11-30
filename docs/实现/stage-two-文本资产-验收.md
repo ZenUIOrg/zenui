@@ -39,8 +39,8 @@
 
 ## 隐藏测试
 
-- `crates/render/tests/text_assets.rs`：固定字体注册并覆盖文本、系统回退关闭、未注册家族与各类资产错误的 typed 诊断、同一缓存下 rect/caret/hit-test 稳定；Windows 上另测系统回退开启与主家族优先。
-- `crates/render/tests/segmentation.rs`：应用 dictionary provider 被 Parley 查询，未配置时走编译数据。
+- `crates/render/tests/scene/text_assets.rs`：固定字体注册并覆盖文本、系统回退关闭、未注册家族与各类资产错误的 typed 诊断、同一缓存下 rect/caret/hit-test 稳定；Windows 上另测系统回退开启与主家族优先。
+- `crates/render/tests/scene/segmentation.rs`：应用 dictionary provider 被 Parley 查询，未配置时走编译数据。
 - `crates/windows` 隐藏测试：无效资产在创建 HWND 前返回 `HostError::TextAssets`，唯一标题的窗口不存在；配置 Tuffy 的隐藏宿主所有 run 都使用该字体。
 - 模板 `tests/assets.rs`：从模板目录找到字体；缺失路径的诊断含被检查路径。`tests/hidden_host.rs`：隐藏宿主用随附字体渲染 `Count: 0` 与中文样例；空字体在启动期返回 `MissingFont`。`tests/starter.rs`：headless 文本列表包含中文样例。
 - CI `windows-template-release` 把 `templates/minimal-app/assets/` 复制到 release 目录，并断言字体 SHA-256 与 `OFL.txt` 存在。

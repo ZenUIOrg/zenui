@@ -15,8 +15,5 @@ zenui.workspace = true
 [target.'cfg(windows)'.dependencies]
 zenui-windows.workspace = true
 
-[dev-dependencies]
-trybuild.workspace = true
-
 [lints]
 workspace = true

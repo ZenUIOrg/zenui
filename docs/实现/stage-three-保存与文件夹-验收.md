@@ -71,9 +71,9 @@
 - **可见自动驱动（本页）：** 真实可见 HWND、真实 shell `IFileSaveDialog` 和文件夹选择器、宿主默认 presenter、真实窗口过程、UIAutomation/Win32 按钮操作与 `PrintWindow` 像素。不是人工操作；不证明用户注视下的 DWM 合成、z-order 或被其它窗口遮挡时的表现。
 - **两过滤器探针：** 临时可见探针，验证 filter order 与扩展名优先级；验收后删除，不进入提交。两次运行分别在 filter 顺序和默认扩展名上相反，结果都跟随初始选中的类型，因此本页宣称“初始选中类型覆盖显式默认扩展名”。类型切换本身没有通过 UIAutomation 可靠驱动（控件以 Pane 暴露、不支持 ExpandCollapse，投递的键盘/鼠标消息也没有打开 shell 下拉），因此本页不宣称“用户切换到第二项”的交互。
 - **默认扩展名探针：** 同一临时探针的无过滤器分支，建议名不带扩展名、默认扩展名 `dat`；对话框直接显示 `probe-ext.dat`，返回路径也带 `.dat`。这条与两过滤器运行相互独立。
-- **写入失败：** 两种不可写目标都被 shell 的创建测试在返回路径之前拒绝，因此应用级 worker 写入错误没有被原生触发。`crates/demo/tests/save.rs` 的 unwritable 用例覆盖应用错误面，是 headless 部分证据；本页的原生证据是 shell 拒绝。
+- **写入失败：** 两种不可写目标都被 shell 的创建测试在返回路径之前拒绝，因此应用级 worker 写入错误没有被原生触发。`crates/demo/tests/demo/save.rs` 的 unwritable 用例覆盖应用错误面，是 headless 部分证据；本页的原生证据是 shell 拒绝。
 - **对话框期间 worker：** 本次未观测。宿主任务/worker 交付路径不属于本里程碑的改动；[stage-three 文件对话框验收](stage-three-文件对话框-验收.md) 的步骤 3（提交 `5f2cd54`，#152/#153）记录了慢 worker 在打开对话框期间完成（`changed_pixels=2952`）。本页不把该旧记录当作本次运行的结果。
-- **隐藏 smoke 与 CI：** `crates/windows/tests/file_dialog.rs` 用注入 presenter 覆盖 save/folder options、arity、取消/失败与 FIFO；`crates/demo/tests/save.rs` 覆盖 headless 保存/文件夹行为；`crates/render/tests/scene.rs` 覆盖工具栏几何 containment，`tests/presentation.rs` 只覆盖元素存在与顺序。它们是路由、协议与布局证据，不是原生验收。
+- **隐藏 smoke 与 CI：** `crates/windows/tests/file_dialog.rs` 用注入 presenter 覆盖 save/folder options、arity、取消/失败与 FIFO；`crates/demo/tests/demo/save.rs` 覆盖 headless 保存/文件夹行为；`crates/render/tests/scene/scene.rs` 覆盖工具栏几何 containment，`crates/zenui/tests/app_flow/presentation.rs` 只覆盖元素存在与顺序。它们是路由、协议与布局证据，不是原生验收。
 - **未覆盖：** 真实鼠标键盘与人工视觉确认；100% 缩放；程序化取消已打开的 shell 对话框；初始目录/MRU 策略；多个同时打开的对话框；跨显示器 DPI 与实机 device loss（仍属 #63）。
 
 ## 判据对照

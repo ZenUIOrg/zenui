@@ -19,7 +19,7 @@
 
 - 样式层新增 `flex-wrap` 工具类，映射到 `Property::FlexWrap` / `StyleValue::Wrap`；渲染器把它应用到 Taffy 的 `FlexWrap::Wrap`。
 - demo 的两个工具栏视图（主窗口与 Details 窗口各两处）改为 `gap-3 flex-wrap`。
-- 隐藏回归测试 `crates/render/tests/scene.rs::a_narrow_toolbar_wraps_instead_of_clipping`：420 逻辑像素宽下断言六个工具栏按钮都落在视口内，并且至少出现两个不同的行 y。
+- 隐藏回归测试 `crates/render/tests/scene/scene.rs::a_narrow_toolbar_wraps_instead_of_clipping`：420 逻辑像素宽下断言六个工具栏按钮都落在视口内，并且至少出现两个不同的行 y。
 - 样式单元测试 `layout_utilities_map_to_their_properties` 覆盖 `flex-wrap` 的 token 解析。
 - 可见运行：分别在 150% 与 100% 下把客户区设为 900×700 与 420×700，截图客户区。
 

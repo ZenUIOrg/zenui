@@ -1,8 +1,5 @@
 #![allow(unused_braces)]
 
-// 测试沿用 `zenui::` 路径；runtime 与 facade 导出同一份实现。
-extern crate zenui_runtime as zenui;
-
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU32, Ordering};
 

@@ -11,7 +11,7 @@ use zenui_render::{
 };
 
 /// 与原生原型共用的公有领域测试字体；不走系统字体集合。
-const TUFFY: &[u8] = include_bytes!("../../../examples/native_poc/assets/Tuffy.ttf");
+const TUFFY: &[u8] = include_bytes!("../../../../examples/native_poc/assets/Tuffy.ttf");
 
 fn fixed_assets() -> TextAssets {
     TextAssets::new("Tuffy").with_font(FontAsset::new(TUFFY))

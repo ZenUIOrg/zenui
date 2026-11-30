@@ -71,13 +71,13 @@ GPU 型号与后端由一次性的 `adapter.get_info()` 探针确认，探针未
 `TextShaper::measure` 把 intrinsic 宽度向上取整到像素网格，并恢复 `shape` 只按
 分配宽度断行；回归测试为
 `crates/render/src/text.rs::measured_widths_land_on_the_pixel_grid` 与
-`crates/render/tests/scene.rs::long_toolbar_labels_stay_inside_their_buttons`。
+`crates/render/tests/scene/scene.rs::long_toolbar_labels_stay_inside_their_buttons`。
 
 **带 padding 的文本测量宽度。** 同一轮评审发现 `measure_leaf` 把 Taffy 的
 border-box known dimension 直接交给文本测量，而最终绘制按 content-box 宽度断行；
 带 padding/border 的 text-input 因此少算行数，长值会把文本和 caret 画到输入框
 下方。修复在测量前减去 padding 与 border，由 `compute_leaf_layout` 再加回边框盒。
-回归测试 `crates/render/tests/scene.rs::a_long_value_stays_inside_its_input`
+回归测试 `crates/render/tests/scene/scene.rs::a_long_value_stays_inside_its_input`
 在窄视口下断言所有行与 caret 都在输入框内。
 
 这两个缺陷都没有被既有测试覆盖：隐藏窗口 smoke 与离屏像素测试没有断言标签是否

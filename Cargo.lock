@@ -2439,7 +2439,6 @@ dependencies = [
 name = "zenui-conformance"
 version = "0.1.0"
 dependencies = [
- "trybuild",
  "zenui",
  "zenui-windows",
 ]
