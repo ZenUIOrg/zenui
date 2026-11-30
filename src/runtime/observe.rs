@@ -2,6 +2,7 @@
 //!
 //! 观察面：presentation/snapshot 收集、诊断与计数、节点与呈现访问器。
 
+use super::input::*;
 use super::state::*;
 use super::turn::*;
 use super::*;
