@@ -2013,8 +2013,10 @@ fn a_single_control_traversal_reports_the_kept_frame_its_finalize_publishes() {
     );
 }
 
-/// 受控输入保存一次未发布的编辑（本地 `abX`/caret 3，已提交 `ab`/2）；下一次
-/// 收尾由 `value` 绑定把本地帧对齐回已提交位置。焦点命令本身不移动焦点。
+/// 受控输入在一次失败的编辑 turn 里留下待结算的本地帧（本地 `abX`/caret 3，
+/// 已提交 `ab`/2）。失败的命令不放弃派发：下一次焦点命令的收尾按投递滞后
+/// 保留本地帧并把它发布为已提交帧；重复同样的焦点命令时已提交帧不变，
+/// 报告保持静默。焦点命令本身不移动焦点。
 #[component]
 fn RealignKeptFocusHost(armed: Rc<Cell<bool>>) -> MountResult<MountPlan> {
     let sink = signal(0_i32);
@@ -2070,7 +2072,7 @@ fn realign_kept_focus_host(focused: bool) -> (Runtime, Rc<Cell<bool>>, NodeId) {
 }
 
 #[test]
-fn re_focusing_a_kept_caret_that_realigns_reports_no_change() {
+fn re_focusing_a_kept_caret_publishes_the_kept_frame_then_reports_no_change() {
     let (mut app, _armed, input) = realign_kept_focus_host(true);
     let revision = app.presentation_revision();
 
@@ -2083,22 +2085,39 @@ fn re_focusing_a_kept_caret_that_realigns_reports_no_change() {
         "the finalize commits the dirty tree"
     );
     assert!(
+        report.changed(),
+        "the finalize publishes the kept local text frame"
+    );
+    assert!(
+        report.reveal().caret_changed(),
+        "the committed caret moved from 2 to 3 with the kept text"
+    );
+    assert!(
+        !report.reveal().focus_changed(),
+        "re-focusing the current target moves no focus"
+    );
+    assert_eq!(app.caret("realign-focus"), Some(3));
+    let snapshot = app.presentation().expect("snapshot");
+    let element = snapshot.find_label("realign-focus").expect("input");
+    assert_eq!(element.text_value(), Some("abX"));
+    assert_eq!(element.edit().expect("edit state").caret(), 3);
+
+    let report = app
+        .focus_node(input)
+        .expect("re-focusing again is contained");
+    assert!(
         !report.changed(),
-        "the finalize re-aligns the kept caret back to the committed frame"
+        "the committed frame is unchanged by the repeating focus command"
     );
     assert!(
         !report.reveal().needs_reveal(),
-        "the committed focus frame is unchanged"
+        "nothing moved after the kept frame was published"
     );
-    assert_eq!(app.caret("realign-focus"), Some(2));
-    let snapshot = app.presentation().expect("snapshot");
-    let element = snapshot.find_label("realign-focus").expect("input");
-    assert_eq!(element.text_value(), Some("ab"));
-    assert_eq!(element.edit().expect("edit state").caret(), 2);
+    assert_eq!(app.caret("realign-focus"), Some(3));
 }
 
 #[test]
-fn blurring_without_focus_that_realigns_a_kept_caret_reports_no_change() {
+fn blurring_without_focus_publishes_the_kept_frame_then_reports_no_change() {
     let (mut app, _armed, _input) = realign_kept_focus_host(false);
     let revision = app.presentation_revision();
 
@@ -2109,22 +2128,37 @@ fn blurring_without_focus_that_realigns_a_kept_caret_reports_no_change() {
         "the finalize commits the dirty tree"
     );
     assert!(
+        report.changed(),
+        "the finalize publishes the kept local text frame"
+    );
+    assert!(
+        !report.reveal().caret_changed(),
+        "the input is not focused, so the committed caret move requests no reveal"
+    );
+    assert!(
+        !report.reveal().focus_changed(),
+        "blurring without focus moves no focus"
+    );
+    assert_eq!(app.caret("realign-focus"), Some(3));
+    let snapshot = app.presentation().expect("snapshot");
+    let element = snapshot.find_label("realign-focus").expect("input");
+    assert_eq!(element.text_value(), Some("abX"));
+    assert_eq!(element.edit().expect("edit state").caret(), 3);
+
+    let report = app.blur().expect("blur without focus again is contained");
+    assert!(
         !report.changed(),
-        "the finalize re-aligns the kept caret back to the committed frame"
+        "the committed frame is unchanged by the repeating blur"
     );
     assert!(
         !report.reveal().needs_reveal(),
-        "nothing is focused and the committed frame is unchanged"
+        "nothing is focused and nothing moved"
     );
-    assert_eq!(app.caret("realign-focus"), Some(2));
-    let snapshot = app.presentation().expect("snapshot");
-    let element = snapshot.find_label("realign-focus").expect("input");
-    assert_eq!(element.text_value(), Some("ab"));
-    assert_eq!(element.edit().expect("edit state").caret(), 2);
+    assert_eq!(app.caret("realign-focus"), Some(3));
 }
 
 #[test]
-fn a_single_control_traversal_that_realigns_a_kept_caret_reports_no_change() {
+fn a_single_control_traversal_publishes_the_kept_frame_then_reports_no_change() {
     let (mut app, _armed, _input) = realign_kept_focus_host(true);
     let revision = app.presentation_revision();
 
@@ -2137,18 +2171,35 @@ fn a_single_control_traversal_that_realigns_a_kept_caret_reports_no_change() {
         "the finalize commits the dirty tree"
     );
     assert!(
+        report.changed(),
+        "the finalize publishes the kept local text frame"
+    );
+    assert!(
+        report.reveal().caret_changed(),
+        "the committed caret moved from 2 to 3 with the kept text"
+    );
+    assert!(
+        !report.reveal().focus_changed(),
+        "the only focusable control was already focused"
+    );
+    assert_eq!(app.caret("realign-focus"), Some(3));
+    let snapshot = app.presentation().expect("snapshot");
+    let element = snapshot.find_label("realign-focus").expect("input");
+    assert_eq!(element.text_value(), Some("abX"));
+    assert_eq!(element.edit().expect("edit state").caret(), 3);
+
+    let report = app
+        .focus_next()
+        .expect("the repeating traversal is contained");
+    assert!(
         !report.changed(),
-        "the finalize re-aligns the kept caret back to the committed frame"
+        "the committed frame is unchanged by the repeating traversal"
     );
     assert!(
         !report.reveal().needs_reveal(),
-        "the only control is already focused and the committed frame is unchanged"
+        "the only control is already focused and nothing moved"
     );
-    assert_eq!(app.caret("realign-focus"), Some(2));
-    let snapshot = app.presentation().expect("snapshot");
-    let element = snapshot.find_label("realign-focus").expect("input");
-    assert_eq!(element.text_value(), Some("ab"));
-    assert_eq!(element.edit().expect("edit state").caret(), 2);
+    assert_eq!(app.caret("realign-focus"), Some(3));
 }
 
 #[test]
