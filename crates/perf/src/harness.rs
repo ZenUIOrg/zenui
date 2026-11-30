@@ -7,7 +7,7 @@ use std::collections::BTreeMap;
 use std::io;
 use std::time::{Duration, Instant};
 
-use zenui::prelude::*;
+use crate::zenui::prelude::*;
 use zenui_render::{InteractionPaths, Scene, SceneCache, SceneEnv, Viewport};
 
 use crate::alloc;

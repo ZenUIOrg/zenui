@@ -6,6 +6,11 @@
 
 #![deny(unsafe_op_in_unsafe_fn)]
 
+// 门禁直接使用 runtime 与宏，不经 facade；`view!`/`component` 的展开使用
+// `::zenui::…` 绝对路径，因此把 runtime 暴露为 `zenui`（与 demo、宿主测试
+// 相同的别名方式）。
+extern crate zenui_runtime as zenui;
+
 mod alloc;
 mod baseline;
 mod fingerprint;

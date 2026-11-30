@@ -12,8 +12,9 @@ description = "Fixed-workload performance gates for the ZenUI runtime and render
 [dependencies]
 serde.workspace = true
 serde_json.workspace = true
-zenui.workspace = true
+zenui-macro.workspace = true
 zenui-render.workspace = true
+zenui-runtime.workspace = true
 
 [lints]
 workspace = true

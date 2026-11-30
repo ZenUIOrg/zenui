@@ -1,5 +1,6 @@
 [workspace]
 members = [
+    "crates/zenui",
     "crates/core",
     "crates/app",
     "crates/macro",
@@ -35,7 +36,7 @@ rust-version = "1.90.0"
 # 依赖图的一部分：升级必须显式改这里的版本并更新 Cargo.lock，不会因为
 # 成员改写依赖范围而静默漂移。
 [workspace.dependencies]
-zenui = { path = "." }
+zenui = { path = "crates/zenui" }
 zenui-core = { path = "crates/core" }
 zenui-demo = { path = "crates/demo" }
 zenui-macro = { path = "crates/macro" }
@@ -106,32 +107,6 @@ dbg_macro = "warn"
 todo = "warn"
 unimplemented = "warn"
 
-[package]
-name = "zenui"
-version.workspace = true
-edition.workspace = true
-license.workspace = true
-publish.workspace = true
-repository.workspace = true
-readme.workspace = true
-rust-version.workspace = true
-autoexamples = false
-
-[dependencies]
-zenui-core.workspace = true
-zenui-view.workspace = true
-zenui-macro.workspace = true
-zenui-presentation.workspace = true
-zenui-runtime.workspace = true
-zenui-style.workspace = true
-
-[dev-dependencies]
-zenui-demo.workspace = true
-trybuild.workspace = true
-
-[lints]
-workspace = true
-
 # 开发构建只优化依赖：布局、文本整形与 GPU 栈在未优化时慢一个数量级，
 # 拖拽 resize 会明显卡顿；本地 crate 仍保持快速增量编译。
 [profile.dev.package."*"]
@@ -149,11 +124,3 @@ opt-level = 3
 lto = "thin"
 codegen-units = 1
 strip = "debuginfo"
-
-[[example]]
-name = "minimal_todo"
-path = "examples/minimal_todo.rs"
-
-[[example]]
-name = "presentation_snapshot"
-path = "examples/presentation_snapshot.rs"

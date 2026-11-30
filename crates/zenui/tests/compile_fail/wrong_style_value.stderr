@@ -1,10 +1,10 @@
-error[E0277]: the trait bound `zenui::view::Read<zenui::prelude::Length>: From<zenui::prelude::Length>` is not satisfied
- --> tests/compile_fail/bare_typed_constant.rs:6:64
+error[E0277]: the trait bound `zenui::view::Read<zenui::prelude::Length>: From<zenui::prelude::Color>` is not satisfied
+ --> tests/compile_fail/wrong_style_value.rs:5:64
   |
-6 |     let _: MountResult<MountPlan> = view! { <view style:width={WIDTH}>"Width"</view> };
-  |                                     ---------------------------^^^^^------------------
+5 |     let _: MountResult<MountPlan> = view! { <view style:width={color}>"Add"</view> };
+  |                                     ---------------------------^^^^^----------------
   |                                     |                          |
-  |                                     |                          the trait `From<zenui::prelude::Length>` is not implemented for `zenui::view::Read<zenui::prelude::Length>`
+  |                                     |                          the trait `From<zenui::prelude::Color>` is not implemented for `zenui::view::Read<zenui::prelude::Length>`
   |                                     required by a bound introduced by this call
   |
   = help: the following other types implement trait `From<T>`:
@@ -15,9 +15,9 @@ error[E0277]: the trait bound `zenui::view::Read<zenui::prelude::Length>: From<z
             `zenui::view::Read<T>` implements `From<zenui::Field<T>>`
             `zenui::view::Read<T>` implements `From<zenui::Memo<T>>`
             `zenui::view::Read<T>` implements `From<zenui::Once<T>>`
-  = note: required for `zenui::prelude::Length` to implement `Into<zenui::view::Read<zenui::prelude::Length>>`
+  = note: required for `zenui::prelude::Color` to implement `Into<zenui::view::Read<zenui::prelude::Length>>`
 note: required by a bound in `style_width`
- --> crates/view/src/plan.rs
+ --> $WORKSPACE/crates/view/src/plan.rs
   |
   | pub fn style_width(value: impl Into<Read<Length>>) -> InlineStyle {
   |                                ^^^^^^^^^^^^^^^^^^ required by this bound in `style_width`

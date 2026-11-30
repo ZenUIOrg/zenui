@@ -8,12 +8,12 @@ error[E0277]: the trait bound `String: IntoNode` is not satisfied
   |                                                    required by a bound introduced by this call
   |
 help: the trait `IntoNode` is implemented for `&str`
- --> crates/view/src/plan.rs
+ --> $WORKSPACE/crates/view/src/plan.rs
   |
   | impl IntoNode for &'static str {
   | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
 note: required by a bound in `child`
- --> crates/view/src/plan.rs
+ --> $WORKSPACE/crates/view/src/plan.rs
   |
   | pub fn child(value: impl IntoNode) -> PlanNode {
   |                          ^^^^^^^^ required by this bound in `child`

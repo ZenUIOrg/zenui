@@ -10,7 +10,7 @@ license = "MIT OR Apache-2.0"
 rust-version = "1.90.0"
 
 [dependencies]
-zenui = { path = "../.." }
+zenui = { path = "../../crates/zenui" }
 zenui-windows = { path = "../../crates/windows" }
 
 # 与根 workspace 保持一致：开发构建只优化依赖，本地 crate 保留增量编译速度。
