@@ -1,0 +1,1325 @@
+//! 设备、交换链与呈现。
+//!
+//! 负责 wgpu instance/adapter/device/queue 的创建与设备丢失后的重建、每个窗口
+//! 的 surface 配置与 resize、命令编码与呈现、离屏读回，以及场景构建入口。
+//! 丢失回调只置位信号并投递合并消息，恢复在 UI 线程按代际与丢失序号推进。
+
+use super::*;
+
+use crate::host::input::{focused_composition, refresh_interaction_paths};
+use crate::host::scroll::{
+    PendingRowWindows, adopt_scroll_offset, pending_row_windows, reveal_target, set_scroll_offset,
+};
+
+impl Host {
+    /// 当前 device 使用的适配器；用于日志、验收记录与设备丢失诊断。
+    ///
+    /// `fallback` 表示软件回退（WARP），由 `device_type` 为 `Cpu` 判定。该信息
+    /// 不参与渲染能力协商。
+    pub fn adapter_info(&self) -> GpuAdapterInfo {
+        adapter_info_of(&self.adapter)
+    }
+
+    /// 处理设备丢失消息；代际不匹配或信号已被呈现清除时忽略该消息，
+    /// 但仍在等待重建时补发一条已发布代际的恢复消息。
+    pub(super) fn handle_device_loss(&mut self, wparam: WPARAM) {
+        self.loss.observed();
+        let generation = wparam.0 as u64;
+        if generation != self.device_generation {
+            // 丢弃的 staging 设备或旧设备的迟到消息可能先占住合并标志，把失败
+            // 尝试的重试挡掉；仍在等待重建时补发一条已发布代际的消息。
+            if self.loss_phase == LossPhase::Pending && self.loss.is_lost() {
+                self.loss.post_from_host(self.device_generation);
+            }
+            return;
+        }
+        if !self.loss.is_lost() {
+            return;
+        }
+        self.loss_phase = LossPhase::Pending;
+        // 可重试的失败已经排入恢复消息；只有锁存的终止错误进入消息循环。
+        if let Err(error) = self.recover_device()
+            && self.latched_loss.is_some()
+        {
+            self.deferred_error.get_or_insert(error);
+        }
+    }
+
+    /// 按逻辑尺寸调整指定窗口的客户区并立即重绘；供嵌入方与测试使用。
+    ///
+    /// 与 `WM_SIZE` 一样结束环境偏好留下的行窗口 defer：视口高度已经变化，
+    /// 随后的重绘按新几何重新挂载窗口化 `For` 的行。`SetWindowPos` 在禁止
+    /// 路由的作用域内执行，嵌套的 `WM_SIZE` 不会到达窗口过程，因此这里显式
+    /// 记录几何变化。客户区没有实际变化的同尺寸调用不算几何变化：defer 与
+    /// 已挂载行窗口保持，直到真正的滚动、尺寸或结构变化。
+    ///
+    /// # Errors
+    ///
+    /// 窗口尺寸调整失败时返回 [`HostError::Window`]；随后的重绘可能返回
+    /// surface 或渲染错误。
+    pub fn resize(
+        &mut self,
+        key: &str,
+        logical_width: u32,
+        logical_height: u32,
+    ) -> Result<(), HostError> {
+        let hwnd = self
+            .hwnd(key)
+            .ok_or_else(|| HostError::UnknownWindow(key.to_owned()))?;
+        let key = self
+            .key_for(hwnd)
+            .expect("the HWND belongs to a live window");
+        // 调整前的客户区；只有实际变化才结束偏好 defer。
+        let previous_client = client_size(hwnd)?;
+        // 安全：HWND 在窗口条目析构前有效。
+        let dpi = unsafe { GetDpiForWindow(hwnd) };
+        let dpi = dpi.max(96);
+        let scale = dpi as f32 / 96.0;
+        let mut rect = RECT {
+            left: 0,
+            top: 0,
+            right: (logical_width as f32 * scale) as i32,
+            bottom: (logical_height as f32 * scale) as i32,
+        };
+        // 菜单栏属于非客户区；与 WM_GETDPISCALEDSIZE 使用同一个原生查询。
+        // 安全：hwnd 属于本窗口条目。
+        let has_menu = !unsafe { GetMenu(hwnd) }.is_invalid();
+        // 安全：rect 由本地值初始化；按窗口 DPI 计算含菜单栏的非客户区。
+        unsafe {
+            AdjustWindowRectExForDpi(
+                &mut rect,
+                WS_OVERLAPPEDWINDOW,
+                has_menu,
+                WINDOW_EX_STYLE::default(),
+                dpi,
+            )
+        }
+        .map_err(|error| HostError::Window(error.to_string()))?;
+        let physical_width = rect.right - rect.left;
+        let physical_height = rect.bottom - rect.top;
+        // 只调整窗口尺寸，位置与 Z 序不变。WM_SIZE 会同步进入窗口过程；
+        // 调整期间禁止路由，避免重入正在借出的宿主。
+        self.without_routing(None, |_| unsafe {
+            SetWindowPos(
+                hwnd,
+                None,
+                0,
+                0,
+                physical_width,
+                physical_height,
+                SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE,
+            )
+        })
+        .map_err(|error| HostError::Window(error.to_string()))?;
+        // 消息路由被抑制，`SetWindowPos` 同步送出的 `WM_SIZE` 没有经过
+        // 窗口过程；与窗口过程里的尺寸处理一致，客户区确实变化时显式结束
+        // 偏好 defer，下面的重绘就会按新视口高度重算挂载窗口。同尺寸调用
+        // 保持 defer 与已挂载行，避免一次空调整卸载行并丢弃本地编辑状态。
+        if client_size(hwnd)? != previous_client {
+            self.note_window_geometry_changed(hwnd);
+        }
+        self.render_key(key)
+    }
+
+    /// 呈现所有可见窗口；每个窗口构建自己的场景，共享 device/queue/renderer。
+    ///
+    /// # Errors
+    ///
+    /// 任一窗口的 surface、场景或绘制失败时返回对应错误。
+    pub fn render(&mut self) -> Result<(), HostError> {
+        self.reject_latched_loss()?;
+        for key in self.windows.keys().copied().collect::<Vec<_>>() {
+            self.render_key(key)?;
+        }
+        Ok(())
+    }
+
+    pub(super) fn render_key(&mut self, key: &'static str) -> Result<(), HostError> {
+        self.with_window(key, |host, window| {
+            if window.close_requested {
+                return Ok(());
+            }
+            host.render_fresh(window)
+        })
+    }
+
+    /// 用该窗口最新的呈现快照重绘；隐藏或已关闭的窗口什么也不做。
+    pub(super) fn render_fresh(&mut self, window: &mut WindowHost) -> Result<(), HostError> {
+        let snapshot = match self.runtime.presentation_of(window.ctx) {
+            Ok(snapshot) => snapshot,
+            Err(WindowError::Hidden) => return Ok(()),
+            Err(error) => return Err(HostError::Snapshot(error)),
+        };
+        self.render_window(window, snapshot)
+    }
+
+    /// 重绘当前窗口：运行时呈现未变时复用缓存快照，否则重建快照。
+    pub(super) fn render_current(&mut self, window: &mut WindowHost) -> Result<(), HostError> {
+        let revision = self
+            .runtime
+            .presentation_revision_of(window.ctx)
+            .unwrap_or(window.snapshot_revision);
+        if window.last_snapshot.is_some() && window.snapshot_revision == revision {
+            return self.render_cached(window);
+        }
+        self.render_fresh(window)
+    }
+
+    /// 读取当前呈现快照：版本未变时借用缓存（取出再放回），否则重建一次。
+    pub(super) fn with_presentation<T>(
+        &mut self,
+        window: &mut WindowHost,
+        read: impl FnOnce(&PresentationSnapshot) -> T,
+    ) -> Result<T, HostError> {
+        let revision = self
+            .runtime
+            .presentation_revision_of(window.ctx)
+            .unwrap_or(window.snapshot_revision);
+        if window.last_snapshot.is_some() && window.snapshot_revision == revision {
+            let Some(snapshot) = window.last_snapshot.take() else {
+                unreachable!("the cache check guarantees a snapshot");
+            };
+            let value = read(&snapshot);
+            window.last_snapshot = Some(snapshot);
+            return Ok(value);
+        }
+        let snapshot = self
+            .runtime
+            .presentation_of(window.ctx)
+            .map_err(HostError::Snapshot)?;
+        Ok(read(&snapshot))
+    }
+
+    /// 输入前确保内存场景使用当前快照、环境与滚动偏移。
+    ///
+    /// `render_window` 在 surface `Timeout`/`Occluded` 时不会更新 `window.scene`；
+    /// 指针与键盘输入必须命中最新偏移的场景，因此这里只重建，不呈现。
+    ///
+    /// 这是纯构建：不运行行 factory，也不调用 `set_row_windows`。第一遍
+    /// 场景连同行窗口目标一起返回，由 [`Host::refresh_input_scene`] 在场景
+    /// 构建的调用栈之外完成结构 turn（ADR：结构变化不能藏在构建里）。
+    pub(super) fn ensure_scene(
+        &mut self,
+        window: &mut WindowHost,
+    ) -> Result<Option<PendingScene>, HostError> {
+        // 运行时版本已经前进时缓存快照不再可信；行窗口更新、输入 turn 与
+        // 环境代际也会改变版本。
+        let revision = self
+            .runtime
+            .presentation_revision_of(window.ctx)
+            .unwrap_or(window.snapshot_revision);
+        // 输入前用最近一次构建的场景重命中指针；悬停变了说明这份场景已经
+        // 不能表达当前瞬态，必须重建。
+        let hover_changed = self.rehit_hover(window);
+        let fresh = !hover_changed
+            && window.scene.as_ref().is_some_and(|scene| {
+                let key = scene.cache_key();
+                scene.scroll_offset() == window.scroll_offset
+                    && key.snapshot_revision() == revision
+                    && key.env_generation() == window.env_generation
+                    && !window.reveal_requested
+            });
+        if fresh {
+            return Ok(None);
+        }
+        // 偏好驱动的重绘保持已挂载行窗口（ADR-0022）：输入路径与绘制路径
+        // 使用同一判据。只有需要换快照时才记下上一份快照的行带元数据：
+        // 焦点、文本编辑与外观变化不改变它；行带身份、挂载起点、行高声明
+        // 或总行数变化才重算窗口。
+        let stale = window.snapshot_revision != revision || window.last_snapshot.is_none();
+        let deferred_bands = if stale && window.defer_row_window_sync {
+            window
+                .last_snapshot
+                .as_ref()
+                .map(|snapshot| snapshot.row_bands().to_vec())
+        } else {
+            None
+        };
+        if stale {
+            match self.runtime.presentation_of(window.ctx) {
+                Ok(snapshot) => {
+                    window.last_snapshot = Some(snapshot);
+                    window.snapshot_revision = revision;
+                }
+                Err(WindowError::Hidden) => return Ok(None),
+                Err(error) => return Err(HostError::Snapshot(error)),
+            }
+        }
+        // 快照先取出再放回：输入前同步场景不复制 snapshot。
+        let Some(snapshot) = window.last_snapshot.take() else {
+            return Ok(None);
+        };
+        let result = (|| {
+            let (width, height) = client_size(window.hwnd())?;
+            if width == 0 || height == 0 {
+                window.accessibility.clear();
+                return Ok(None);
+            }
+            let scene = self.build_scene_with_reveal(window, &snapshot, width, height, false)?;
+            // 快照没变时行带必然相同；显露可能已经改变滚动偏移并清除
+            // defer，此时按新几何同步窗口。
+            let deferred = window.defer_row_window_sync
+                && (!stale || deferred_bands.as_deref() == Some(snapshot.row_bands()));
+            let row_windows = if deferred {
+                PendingRowWindows::default()
+            } else {
+                window.defer_row_window_sync = false;
+                pending_row_windows(&scene)
+            };
+            Ok(Some(PendingScene { scene, row_windows }))
+        })();
+        window.last_snapshot = Some(snapshot);
+        window.snapshot_revision = self
+            .runtime
+            .presentation_revision_of(window.ctx)
+            .unwrap_or(window.snapshot_revision);
+        result
+    }
+
+    /// 把一个窗口的新快照渲染到它自己的 surface；共享 renderer 按目标尺寸切换。
+    pub(super) fn render_window(
+        &mut self,
+        window: &mut WindowHost,
+        mut snapshot: PresentationSnapshot,
+    ) -> Result<(), HostError> {
+        let snapshot_changed = window.last_snapshot.as_ref() != Some(&snapshot);
+        if self.render_snapshot(window, &mut snapshot, snapshot_changed)? {
+            window.last_snapshot = Some(snapshot);
+            window.snapshot_revision = self
+                .runtime
+                .presentation_revision_of(window.ctx)
+                .unwrap_or(window.snapshot_revision);
+        }
+        Ok(())
+    }
+
+    /// 用缓存的快照重绘；滚动、悬停与 pressed 都是宿主瞬态，不需要重建运行时快照。
+    ///
+    /// 快照先取出再放回，整个路径不复制 snapshot。窗口化 `For` 在此发现需要
+    /// 更换挂载窗口时，会用运行时的新快照替换缓存并更新版本。
+    pub(super) fn render_cached(&mut self, window: &mut WindowHost) -> Result<(), HostError> {
+        let Some(mut snapshot) = window.last_snapshot.take() else {
+            return Ok(());
+        };
+        let result = self.render_snapshot(window, &mut snapshot, false);
+        window.last_snapshot = Some(snapshot);
+        if result? {
+            window.snapshot_revision = self
+                .runtime
+                .presentation_revision_of(window.ctx)
+                .unwrap_or(window.snapshot_revision);
+        }
+        Ok(())
+    }
+
+    /// 构建场景并呈现；返回本次是否成功呈现。
+    ///
+    /// 只有成功呈现才提交场景并返回 `Ok(true)`；`Timeout` / `Occluded` /
+    /// `Lost` 与零尺寸保留 `paint_requested` 并返回 `Ok(false)`，下一次
+    /// 绘制重试同一份 damage，屏幕上继续显示上一帧。
+    ///
+    /// 窗口化 `For` 的第一遍场景提供行带几何；需要更换挂载窗口时，宿主先按
+    /// 焦点策略结束焦点，再应用窗口并用新快照重建一次。一帧最多两遍场景。
+    pub(super) fn render_snapshot(
+        &mut self,
+        window: &mut WindowHost,
+        snapshot: &mut PresentationSnapshot,
+        snapshot_changed: bool,
+    ) -> Result<bool, HostError> {
+        self.reject_latched_loss()?;
+        // 丢失回调先置位信号、再投递消息；消息处理前阶段仍是 `Clear`，
+        // `AwaitingPresent` 也可能因重建设备再次丢失而落后于丢失序号。
+        // 两种情况下这一帧都不能创建 surface，也不能呈现。
+        let stale_proving =
+            self.loss_phase == LossPhase::AwaitingPresent && self.loss.epoch() != self.loss_epoch;
+        if (self.loss_phase == LossPhase::Clear && self.loss.is_lost()) || stale_proving {
+            self.loss_phase = LossPhase::Pending;
+            return Ok(false);
+        }
+        if self.loss_phase == LossPhase::Pending && !self.recovering {
+            // 上一次尝试已失败并排入重试，surface 为空；这一帧留给重试之后。
+            window.paint_requested = true;
+            return Ok(false);
+        }
+        self.ensure_surface(window)?;
+        let (width, height) = client_size(window.hwnd())?;
+        if width == 0 || height == 0 {
+            // 零尺寸没有可呈现的帧；保留 damage，尺寸恢复后再画。
+            window.paint_requested = true;
+            window.accessibility.clear();
+            return Ok(false);
+        }
+        let scene =
+            self.build_scene_with_reveal(window, snapshot, width, height, snapshot_changed)?;
+        // 行带几何来自第一遍；行窗口结构 turn 在场景构建之外应用，只有真的
+        // 变化时才用运行时的新快照建第二遍。行带顶端锚定在内容起点，两遍
+        // 场景的偏移一致且精确。
+        //
+        // 环境偏好只改变行高与几何：只要行带元数据没有变化就保持已挂载
+        // 窗口，避免卸载窗口外行并推进树 revision。焦点、编辑值与外观变化
+        // 只改变快照内容，不进入行带元数据；行带身份、挂载起点、行高声明
+        // 或总行数变化才是需要重算窗口的结构变化（ADR-0022）。
+        let row_bands_changed = snapshot_changed
+            && window
+                .last_snapshot
+                .as_ref()
+                .is_none_or(|previous| previous.row_bands() != snapshot.row_bands());
+        let row_windows = if window.defer_row_window_sync && !row_bands_changed {
+            PendingRowWindows::default()
+        } else {
+            window.defer_row_window_sync = false;
+            pending_row_windows(&scene)
+        };
+        let scene =
+            self.apply_row_windows(window, snapshot, PendingScene { scene, row_windows })?;
+        let target = target_config(self.format, width, height)?;
+        if self.renderer_target != target {
+            self.renderer.resize(target);
+            self.renderer_target = target;
+        }
+        self.renderer.set_palette(palette_for(
+            snapshot.appearance(),
+            self.system_preferences,
+            high_contrast_colors,
+        ));
+        let mut reconfigured = false;
+        loop {
+            let status = self.next_surface_status(window)?;
+            let frame = match status {
+                wgpu::CurrentSurfaceTexture::Success(frame)
+                | wgpu::CurrentSurfaceTexture::Suboptimal(frame) => frame,
+                wgpu::CurrentSurfaceTexture::Timeout | wgpu::CurrentSurfaceTexture::Occluded => {
+                    // 没有拿到可呈现的帧：保留 damage，下一次绘制重试。
+                    window.paint_requested = true;
+                    return Ok(false);
+                }
+                wgpu::CurrentSurfaceTexture::Outdated => {
+                    if reconfigured {
+                        return Err(HostError::Surface(String::from(
+                            "the surface stayed outdated after reconfiguration",
+                        )));
+                    }
+                    self.current_surface(window)?
+                        .configure(&self.device, &window.surface_config);
+                    reconfigured = true;
+                    continue;
+                }
+                wgpu::CurrentSurfaceTexture::Lost => {
+                    window.paint_requested = true;
+                    self.surface_lost()?;
+                    return Ok(false);
+                }
+                wgpu::CurrentSurfaceTexture::Validation => {
+                    window.paint_requested = true;
+                    self.validation_status()?;
+                    return Ok(false);
+                }
+            };
+            let view = frame.texture.create_view(&Default::default());
+            let mut encoder = self.device.create_command_encoder(&Default::default());
+            if let Err(error) = self.renderer.render(&scene, &view, &mut encoder) {
+                if reconfigured {
+                    return Err(HostError::Render(error));
+                }
+                self.surface_lost()?;
+                return Ok(false);
+            }
+            self.queue.submit([encoder.finish()]);
+            self.queue.present(frame);
+            #[cfg(test)]
+            {
+                self.counters.presents += 1;
+            }
+            self.presented_since_rebuild = true;
+            if self.loss_phase == LossPhase::AwaitingPresent && self.loss.clear_if(self.loss_epoch)
+            {
+                self.loss_phase = LossPhase::Clear;
+                self.loss_epoch = 0;
+                // 第一次成功呈现补上了缺失的证明性呈现，本轮尝试到此结束。
+                self.recovery_attempts = 0;
+                self.attempt_adapter = None;
+            }
+            commit_scene(self, window, snapshot, scene);
+            // 本帧的全部场景构建（首遍与行窗口第二遍）都已完成；按压保留
+            // 只覆盖这一次滚动帧，不延续到之后的无关重建。
+            window.preserve_press_on_next_rebuild = false;
+            window.paint_requested = false;
+            self.position_ime(window, snapshot);
+            return Ok(true);
+        }
+    }
+
+    /// 取下一帧的 surface 状态；测试可注入一次状态而不经过真实交换链。
+    pub(super) fn next_surface_status(
+        &mut self,
+        window: &WindowHost,
+    ) -> Result<wgpu::CurrentSurfaceTexture, HostError> {
+        #[cfg(test)]
+        if let Some(status) = self.forced_surface_statuses.pop_front() {
+            return Ok(status);
+        }
+        Ok(self.current_surface(window)?.get_current_texture())
+    }
+
+    /// 信号已置位时，`Validation` 是设备移除的级联错误；否则是 API misuse。
+    pub(super) fn validation_status(&mut self) -> Result<(), HostError> {
+        if self.loss.is_lost() {
+            self.surface_lost()?;
+            return Ok(());
+        }
+        Err(HostError::Surface(String::from(
+            "the surface failed validation; rebuilding would mask an API misuse",
+        )))
+    }
+
+    /// 标记设备丢失；消息处理结束后由 [`Host::recover_device`] 统一重建。
+    pub(super) fn surface_lost(&mut self) -> Result<(), HostError> {
+        if self.recovering {
+            return Err(HostError::Surface(String::from(
+                "the surface stayed lost after rebuilding",
+            )));
+        }
+        self.loss.mark_lost();
+        self.loss_phase = LossPhase::Pending;
+        Ok(())
+    }
+
+    /// 在尝试上限内重建 device/queue/renderer 与全部 surface，然后重绘。
+    ///
+    /// 丢失信号跨重建保留；只有新设备成功呈现至少一帧且恢复期间没有新的
+    /// 丢失/渲染失败时才清除。没有可见窗口时停在 `AwaitingPresent`，不会
+    /// 因为重复消息反复创建设备。失败的尝试排入一条恢复消息并回到消息循环；
+    /// 达到上限后锁存一个 [`HostError::DeviceLost`]，之后的调用不再创建设备。
+    pub(super) fn recover_device(&mut self) -> Result<(), HostError> {
+        if self.recovering {
+            return Ok(());
+        }
+        if let Some(error) = &self.latched_loss {
+            return Err(HostError::DeviceLost(Box::new(error.clone())));
+        }
+        if self.loss_phase != LossPhase::Pending {
+            return Ok(());
+        }
+        if self.recovery_attempts >= MAX_RECOVERY_ATTEMPTS {
+            // 重建成功的设备在证明性呈现之前又丢了：本轮尝试已经用尽。
+            return Err(self.latch_device_lost(String::from(
+                "the device was lost again before a proving present",
+            )));
+        }
+        self.recovery_attempts += 1;
+        self.attempt_adapter = None;
+        let epoch = self.loss.epoch();
+        self.recovering = true;
+        self.presented_since_rebuild = false;
+        let result = self.rebuild_presentations().and_then(|()| self.render());
+        self.recovering = false;
+        match result {
+            Ok(()) => {
+                if self.loss.epoch() != epoch {
+                    self.loss_phase = LossPhase::Pending;
+                } else if self.presented_since_rebuild {
+                    if self.loss.clear_if(epoch) {
+                        self.loss_phase = LossPhase::Clear;
+                        self.loss_epoch = 0;
+                        self.recovery_attempts = 0;
+                        self.attempt_adapter = None;
+                    } else {
+                        self.loss_phase = LossPhase::AwaitingPresent;
+                        self.loss_epoch = epoch;
+                    }
+                } else {
+                    self.loss_phase = LossPhase::AwaitingPresent;
+                    self.loss_epoch = epoch;
+                }
+                Ok(())
+            }
+            Err(error) => {
+                let message = error.to_string();
+                if self.recovery_attempts >= MAX_RECOVERY_ATTEMPTS {
+                    Err(self.latch_device_lost(message))
+                } else {
+                    // 信号保持置位；下一条消息在上限内重试，不阻塞 UI 线程。
+                    self.loss.post_from_host(self.device_generation);
+                    Err(error)
+                }
+            }
+        }
+    }
+
+    /// 本轮丢失事件达到上限后的终止错误；之后的调用直接返回它。
+    pub(super) fn reject_latched_loss(&self) -> Result<(), HostError> {
+        match &self.latched_loss {
+            Some(error) => Err(HostError::DeviceLost(Box::new(error.clone()))),
+            None => Ok(()),
+        }
+    }
+
+    /// 锁存终止错误；之后不再创建设备，也不清除丢失信号。
+    pub(super) fn latch_device_lost(&mut self, message: String) -> HostError {
+        let error = DeviceLostError {
+            attempts: self.recovery_attempts,
+            adapter: self
+                .attempt_adapter
+                .clone()
+                .unwrap_or_else(|| self.adapter_info()),
+            message,
+        };
+        self.latched_loss = Some(error.clone());
+        HostError::DeviceLost(Box::new(error))
+    }
+
+    /// 当前 device 代是否可以创建 surface。
+    ///
+    /// 丢失回调先置位信号、再投递消息；消息处理前阶段仍是 `Clear`，但那时
+    /// 的 device 已经失效。`AwaitingPresent` 只欠一次呈现，新窗口可以在已
+    /// 重建的 device 上建 surface；丢失序号前进后（重建后的设备又丢了）
+    /// 才再次禁止。
+    pub(super) fn can_create_surface(&self) -> bool {
+        if self.latched_loss.is_some() {
+            return false;
+        }
+        match self.loss_phase {
+            LossPhase::Clear => !self.loss.is_lost(),
+            LossPhase::Pending => false,
+            LossPhase::AwaitingPresent => self.loss.epoch() == self.loss_epoch,
+        }
+    }
+
+    /// 用指定窗口自己的场景渲染到离屏纹理并读回 BGRA 像素；隐藏 CI smoke 使用。
+    ///
+    /// 设备丢失期间返回 [`HostError::Surface`]；读回不会在旧设备上继续。
+    pub fn read_frame(&mut self, key: &str) -> Result<Frame, HostError> {
+        self.reject_latched_loss()?;
+        let stale_proving =
+            self.loss_phase == LossPhase::AwaitingPresent && self.loss.epoch() != self.loss_epoch;
+        if self.loss_phase == LossPhase::Pending
+            || (self.loss_phase == LossPhase::Clear && self.loss.is_lost())
+            || stale_proving
+        {
+            return Err(HostError::Surface(String::from(
+                "the device is lost; readback needs the rebuilt device",
+            )));
+        }
+        let hwnd = self
+            .hwnd(key)
+            .ok_or_else(|| HostError::UnknownWindow(key.to_owned()))?;
+        let key = self
+            .key_for(hwnd)
+            .expect("the HWND belongs to a live window");
+        self.with_window(key, |host, window| host.read_frame_inner(window))
+    }
+
+    pub(super) fn read_frame_inner(&mut self, window: &mut WindowHost) -> Result<Frame, HostError> {
+        let snapshot = self
+            .runtime
+            .presentation_of(window.ctx)
+            .map_err(HostError::Snapshot)?;
+        self.ensure_surface(window)?;
+        let (width, height) = client_size(window.hwnd())?;
+        if width == 0 || height == 0 {
+            return Err(HostError::Readback(String::from(
+                "cannot read a frame from an empty client area",
+            )));
+        }
+        let snapshot_changed = window.last_snapshot.as_ref() != Some(&snapshot);
+        let scene = self.build_scene(window, &snapshot, width, height, snapshot_changed)?;
+        let target = target_config(self.format, width, height)?;
+        if self.renderer_target != target {
+            self.renderer.resize(target);
+            self.renderer_target = target;
+        }
+        self.renderer.set_palette(palette_for(
+            snapshot.appearance(),
+            self.system_preferences,
+            high_contrast_colors,
+        ));
+        let format = self.format;
+        let texture = self.device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("zenui host readback"),
+            size: wgpu::Extent3d {
+                width,
+                height,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+            view_formats: &[],
+        });
+        let view = texture.create_view(&Default::default());
+        let mut encoder = self.device.create_command_encoder(&Default::default());
+        self.renderer
+            .render(&scene, &view, &mut encoder)
+            .map_err(HostError::Render)?;
+
+        let row = (width * 4).div_ceil(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT)
+            * wgpu::COPY_BYTES_PER_ROW_ALIGNMENT;
+        let buffer = self.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("zenui host readback buffer"),
+            size: u64::from(row) * u64::from(height),
+            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+            mapped_at_creation: false,
+        });
+        encoder.copy_texture_to_buffer(
+            texture.as_image_copy(),
+            wgpu::TexelCopyBufferInfo {
+                buffer: &buffer,
+                layout: wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(row),
+                    rows_per_image: Some(height),
+                },
+            },
+            wgpu::Extent3d {
+                width,
+                height,
+                depth_or_array_layers: 1,
+            },
+        );
+        self.queue.submit([encoder.finish()]);
+        buffer
+            .slice(..)
+            .map_async(wgpu::MapMode::Read, |_result| {});
+        self.device
+            .poll(wgpu::PollType::wait_indefinitely())
+            .map_err(|error| HostError::Readback(error.to_string()))?;
+        let mapped = buffer
+            .slice(..)
+            .get_mapped_range()
+            .map_err(|error| HostError::Readback(error.to_string()))?;
+        let width_px = width as usize;
+        let row = row as usize;
+        let mut pixels = Vec::with_capacity(width_px * height as usize * 4);
+        for y in 0..height as usize {
+            let start = y * row;
+            let end = start + width_px * 4;
+            pixels.extend_from_slice(&mapped[start..end]);
+        }
+        drop(mapped);
+        buffer.unmap();
+        // 读回会提交快照、版本与缓存。若文本缩放等偏好留下的 defer 仍然
+        // 生效，这次提交不能顺带吞掉行带结构变化：先与读回前的快照比较
+        // 行带（身份、顶端 spacer、行高声明、挂载起点与总行数）。行带变化
+        // 或还没有基线时结束 defer，下一次绘制或输入按新几何重算窗口；
+        // 读回本身不挂载行。
+        let row_bands_changed = window.defer_row_window_sync
+            && window
+                .last_snapshot
+                .as_ref()
+                .is_none_or(|previous| previous.row_bands() != snapshot.row_bands());
+        // 离屏读回不是呈现：不清除 damage，屏幕上仍是上一帧。场景与缓存
+        // 同步供输入与后续绘制使用，避免下一次呈现把同一快照当成新快照
+        // 并再次清空滚轮 residue。
+        commit_scene(self, window, &snapshot, scene);
+        window.snapshot_revision = self
+            .runtime
+            .presentation_revision_of(window.ctx)
+            .unwrap_or(window.snapshot_revision);
+        window.last_snapshot = Some(snapshot);
+        if row_bands_changed {
+            window.defer_row_window_sync = false;
+        }
+        Ok(Frame {
+            width,
+            height,
+            pixels,
+        })
+    }
+
+    pub(super) fn current_surface<'a>(
+        &self,
+        window: &'a WindowHost,
+    ) -> Result<&'a wgpu::Surface<'static>, HostError> {
+        window
+            .surface
+            .as_ref()
+            .ok_or_else(|| HostError::Surface(String::from("the surface is not available")))
+    }
+
+    /// 为新 device 分配代际并安装丢失回调；每次尝试都消耗一个代际。
+    pub(super) fn install_device_callback(&mut self, device: &wgpu::Device) -> u64 {
+        let generation = self.next_device_generation.wrapping_add(1).max(1);
+        self.next_device_generation = generation;
+        install_loss_callback(device, &self.loss, generation);
+        generation
+    }
+
+    /// 测试注入一次重建失败；只存在于测试构建。
+    #[cfg(test)]
+    pub(super) fn inject_rebuild_failure(&mut self) -> Result<(), HostError> {
+        if self.injected_rebuild_failures == 0 {
+            return Ok(());
+        }
+        self.injected_rebuild_failures -= 1;
+        Err(HostError::Device(String::from("injected rebuild failure")))
+    }
+
+    /// 设备丢失后重建 device/queue/renderer 与每个窗口的 surface。
+    ///
+    /// 先释放所有旧交换链；用第一个窗口的 surface 请求新 device，再让其余
+    /// 窗口共享同一 adapter/device/format。失败时保持 surface 为空，由
+    /// [`Host::recover_device`] 在尝试上限内重试；达到上限后锁存终止错误。
+    pub(super) fn rebuild_presentations(&mut self) -> Result<(), HostError> {
+        let Some(first_key) = self.windows.keys().next().copied() else {
+            // 零窗口的常驻宿主没有 surface 可绑定；仍换掉丢失的 device，
+            // 保持旧格式与 1×1 目标，窗口重开时再建 surface。
+            #[cfg(test)]
+            self.inject_rebuild_failure()?;
+            let (adapter, device, queue) = request_backend_without_surface(&self._instance)?;
+            self.attempt_adapter = Some(adapter_info_of(&adapter));
+            let generation = self.install_device_callback(&device);
+            let format = self.format;
+            let target = target_config(format, 1, 1)?;
+            let renderer =
+                GpuRenderer::from_parts(&device, &queue, target, RenderPalette::default());
+            self.adapter = adapter;
+            self.device = device;
+            self.queue = queue;
+            self.renderer = renderer;
+            self.renderer_target = target;
+            self.device_generation = generation;
+            return Ok(());
+        };
+        // 旧 surface 属于丢失的 device；先释放，允许同一 HWND 重建交换链。
+        for window in self.windows.values_mut() {
+            window.surface = None;
+        }
+        // 注入点在释放之后：测试覆盖的是真实失败留下的空 surface，而不是早退。
+        #[cfg(test)]
+        self.inject_rebuild_failure()?;
+        let first_hwnd = self.windows[&first_key].hwnd();
+        let first_surface = create_surface(&self._instance, first_hwnd, self.hinstance)?;
+        let (adapter, device, queue) = request_backend(&self._instance, &first_surface)?;
+        self.attempt_adapter = Some(adapter_info_of(&adapter));
+        let generation = self.install_device_callback(&device);
+        let first_config = surface_configuration(&adapter, &first_surface, first_hwnd)?;
+        first_surface.configure(&device, &first_config);
+        let format = first_config.format;
+        let target = target_config(format, first_config.width, first_config.height)?;
+        let renderer = GpuRenderer::from_parts(&device, &queue, target, RenderPalette::default());
+        let mut staged = Vec::with_capacity(self.windows.len());
+        staged.push((first_key, first_surface, first_config));
+        for key in self.windows.keys().copied().collect::<Vec<_>>() {
+            if key == first_key {
+                continue;
+            }
+            let hwnd = self.windows[&key].hwnd();
+            let surface = create_surface(&self._instance, hwnd, self.hinstance)?;
+            let config = surface_configuration(&adapter, &surface, hwnd)?;
+            surface.configure(&device, &config);
+            staged.push((key, surface, config));
+        }
+        // 全部窗口的 surface 都建好后才替换字段；失败时旧 device 仍在，但
+        // 丢失信号会阻止任何旧 surface 的创建或呈现。
+        self.adapter = adapter;
+        self.device = device;
+        self.queue = queue;
+        self.format = format;
+        self.renderer = renderer;
+        self.renderer_target = target;
+        for (key, surface, config) in staged {
+            let window = self.windows.get_mut(key).expect("the window stays live");
+            window.surface = Some(surface);
+            window.surface_config = config;
+        }
+        self.device_generation = generation;
+        Ok(())
+    }
+
+    pub(super) fn ensure_surface(&mut self, window: &mut WindowHost) -> Result<(), HostError> {
+        let (width, height) = client_size(window.hwnd())?;
+        if width == 0 || height == 0 {
+            return Ok(());
+        }
+        if window.surface.is_none() {
+            self.reject_latched_loss()?;
+            if !self.can_create_surface() {
+                return Err(HostError::Surface(String::from(
+                    "the device is lost; a surface cannot be created on it",
+                )));
+            }
+            let surface = create_surface(&self._instance, window.hwnd(), self.hinstance)?;
+            let config = surface_configuration(&self.adapter, &surface, window.hwnd())?;
+            surface.configure(&self.device, &config);
+            window.surface = Some(surface);
+            window.surface_config = config;
+            return Ok(());
+        }
+        if window.surface_config.width == width && window.surface_config.height == height {
+            return Ok(());
+        }
+        window.surface_config.width = width;
+        window.surface_config.height = height;
+        self.current_surface(window)?
+            .configure(&self.device, &window.surface_config);
+        Ok(())
+    }
+
+    pub(super) fn build_scene(
+        &mut self,
+        window: &mut WindowHost,
+        snapshot: &PresentationSnapshot,
+        width: u32,
+        height: u32,
+        snapshot_changed: bool,
+    ) -> Result<Scene, HostError> {
+        #[cfg(test)]
+        {
+            self.counters.scene_builds += 1;
+        }
+        // 安全：HWND 在窗口条目析构前有效。
+        let dpi = unsafe { GetDpiForWindow(window.hwnd()) };
+        let scale = if dpi == 0 { 1.0 } else { dpi as f32 / 96.0 };
+        let viewport = Viewport::new(width as f32 / scale, height as f32 / scale, scale)
+            .map_err(HostError::Scene)?;
+        if window.last_viewport != Some(viewport) {
+            let scale_changed = viewport_scale_changed(window.last_viewport, viewport);
+            window.last_viewport = Some(viewport);
+            window.wheel.reset();
+            if scale_changed {
+                bump_env_generation(window);
+            }
+        }
+        // 快照变化（增删、过滤、重排）也丢弃未应用的滚轮 residue。
+        if snapshot_changed {
+            window.wheel.reset();
+        }
+        // 构建前用上一份场景重命中最后指针位置：场景变化后，悬停路径必须
+        // 从当前可命中的节点重新开始，而不是沿用旧目标。
+        self.rehit_hover(window);
+        refresh_interaction_paths(snapshot, window);
+        let requested = window.scroll_offset;
+        let preserve_press = window.preserve_press_on_next_rebuild;
+        let mut scene = Scene::build_cached(
+            snapshot,
+            viewport,
+            &scene_env(window, self.system_preferences),
+            &window.interaction,
+            &mut self.scene_cache,
+        )
+        .map_err(HostError::Scene)?;
+        adopt_scroll_offset(window, &scene, requested);
+        // 新场景可能已经移走或卸载了指针下的节点；失效目标不能继续高亮。
+        // 滚动触发的重建保留 capture-based 的按压目标。
+        if self.revalidate_pointer(window, &scene, !preserve_press) {
+            #[cfg(test)]
+            {
+                self.counters.scene_builds += 1;
+            }
+            refresh_interaction_paths(snapshot, window);
+            scene = Scene::build_cached(
+                snapshot,
+                viewport,
+                &scene_env(window, self.system_preferences),
+                &window.interaction,
+                &mut self.scene_cache,
+            )
+            .map_err(HostError::Scene)?;
+            let requested = window.scroll_offset;
+            adopt_scroll_offset(window, &scene, requested);
+        }
+        // 组合期间不绘制 caret，草稿由 preedit 下划线标识；闪烁只在非组合状态生效。
+        let composing = focused_composition(snapshot);
+        scene.set_caret_visible(window.caret_visible && !composing);
+        Ok(scene)
+    }
+
+    /// 构建场景，并在需要时按 ADR-0010 把聚焦元素或 caret 显露到视口内。
+    ///
+    /// 先在当前偏移构建一次；需要移动时重建一次，只有第一遍用了元素边框且
+    /// 重建后出现 caret 几何时才做第二遍。显露本身最多两次重建。
+    pub(super) fn build_scene_with_reveal(
+        &mut self,
+        window: &mut WindowHost,
+        snapshot: &PresentationSnapshot,
+        width: u32,
+        height: u32,
+        snapshot_changed: bool,
+    ) -> Result<Scene, HostError> {
+        let mut scene = self.build_scene(window, snapshot, width, height, snapshot_changed)?;
+        if !window.reveal_requested {
+            return Ok(scene);
+        }
+        window.reveal_requested = false;
+        let Some(focused) = snapshot.focus() else {
+            return Ok(scene);
+        };
+        let before = window.scroll_offset;
+        let used_caret = scene.caret(focused).is_some();
+        if let Some(target) = reveal_target(&scene, focused) {
+            set_scroll_offset(window, target);
+            scene = self.build_scene(window, snapshot, width, height, false)?;
+            if !used_caret
+                && scene.caret(focused).is_some()
+                && let Some(target) = reveal_target(&scene, focused)
+            {
+                set_scroll_offset(window, target);
+                scene = self.build_scene(window, snapshot, width, height, false)?;
+            }
+        }
+        // 显露不是滚轮输入：它改变偏移时丢弃尚未应用的滚轮距离，
+        // 与键盘滚动和内容重新夹取遵循同一条 ADR-0010 规则。
+        if window.scroll_offset != before {
+            window.wheel.reset();
+        }
+        Ok(scene)
+    }
+}
+
+/// 当前设备代的丢失状态；代际、丢失位与丢失序号必须一起读写。
+pub(super) struct DeviceLossState {
+    generation: u64,
+    lost: bool,
+    /// 每次新的丢失递增；恢复只在序号未变时清除信号。
+    epoch: u64,
+}
+
+/// 当前设备代的丢失信号。
+///
+/// wgpu 的设备丢失回调在任意线程运行，只允许置位并投递一条合并消息；
+/// 回调不接触 Host、Runtime、surface 或 scene。代际号让旧设备的迟到回调
+/// 无法触发新设备的恢复。
+pub(super) struct DeviceLossSignal {
+    state: Mutex<DeviceLossState>,
+    pending: AtomicBool,
+    /// 当前接收 `DEVICE_LOSS` 的 HWND 值；零表示没有可投递的窗口。
+    target: AtomicIsize,
+}
+
+impl DeviceLossSignal {
+    pub(super) fn new() -> Self {
+        Self {
+            state: Mutex::new(DeviceLossState {
+                generation: 0,
+                lost: false,
+                epoch: 0,
+            }),
+            pending: AtomicBool::new(false),
+            target: AtomicIsize::new(0),
+        }
+    }
+
+    pub(super) fn lock(&self) -> std::sync::MutexGuard<'_, DeviceLossState> {
+        self.state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    pub(super) fn set_generation(&self, generation: u64) {
+        self.lock().generation = generation;
+        // 上一代的在途消息不再代表新设备；新回调会重新投递。
+        self.pending.store(false, Ordering::SeqCst);
+    }
+
+    pub(super) fn raise(&self, generation: u64) {
+        let accepted = {
+            let mut state = self.lock();
+            if state.generation != generation {
+                false
+            } else {
+                state.lost = true;
+                state.epoch = state.epoch.wrapping_add(1);
+                true
+            }
+        };
+        if accepted {
+            self.post(generation);
+        }
+    }
+
+    pub(super) fn mark_lost(&self) {
+        let mut state = self.lock();
+        state.lost = true;
+        state.epoch = state.epoch.wrapping_add(1);
+    }
+
+    pub(super) fn epoch(&self) -> u64 {
+        self.lock().epoch
+    }
+
+    /// 回调驱动的投递；旧代设备的迟到回调被信号代际淘汰。
+    pub(super) fn post(&self, generation: u64) {
+        if self.lock().generation != generation {
+            return;
+        }
+        self.post_from_host(generation);
+    }
+
+    /// 宿主驱动的投递；没有存活目标时保留信号，等目标出现。
+    ///
+    /// 失败的 staging 会先把信号代际推进到未发布的设备，因此这里不按信号
+    /// 代际过滤；`generation` 是宿主已发布的代际，派发端用它淘汰重建完成后
+    /// 的迟到消息。
+    pub(super) fn post_from_host(&self, generation: u64) {
+        if self.pending.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        let Some(target) = self.target() else {
+            self.pending.store(false, Ordering::SeqCst);
+            return;
+        };
+        // 安全：PostMessageW 是线程安全的；失败只释放合并标志，信号仍在。
+        if unsafe {
+            PostMessageW(
+                Some(target),
+                host_message::DEVICE_LOSS,
+                WPARAM(generation as usize),
+                LPARAM(0),
+            )
+        }
+        .is_err()
+        {
+            self.pending.store(false, Ordering::SeqCst);
+        }
+    }
+
+    pub(super) fn observed(&self) {
+        self.pending.store(false, Ordering::SeqCst);
+    }
+
+    /// 只有丢失序号仍等于 `epoch` 时清除；恢复期间的新丢失不会被吞掉。
+    pub(super) fn clear_if(&self, epoch: u64) -> bool {
+        let mut state = self.lock();
+        if state.epoch != epoch {
+            return false;
+        }
+        state.lost = false;
+        self.observed();
+        true
+    }
+
+    pub(super) fn is_lost(&self) -> bool {
+        self.lock().lost
+    }
+
+    pub(super) fn set_target(&self, hwnd: Option<HWND>) -> bool {
+        let previous = self
+            .target
+            .swap(hwnd.map_or(0, |hwnd| hwnd.0 as isize), Ordering::SeqCst);
+        previous != self.target.load(Ordering::SeqCst)
+    }
+
+    pub(super) fn target(&self) -> Option<HWND> {
+        let value = self.target.load(Ordering::SeqCst);
+        (value != 0).then_some(HWND(value as *mut core::ffi::c_void))
+    }
+}
+
+/// 为新 device 安装丢失回调，并让信号接受这一代。
+///
+/// 调用发生在 surface 配置与渲染器创建之前：staging 期间的丢失也必须进入
+/// 信号。每次尝试安装自己的代际；staging 失败时丢弃设备的迟到回调不会与
+/// 之后发布的设备代际重合。
+pub(super) fn install_loss_callback(
+    device: &wgpu::Device,
+    loss: &Arc<DeviceLossSignal>,
+    generation: u64,
+) {
+    loss.set_generation(generation);
+    let loss = Arc::clone(loss);
+    device.set_device_lost_callback(move |_reason, _message| loss.raise(generation));
+}
+
+/// 设备丢失后的宿主阶段；丢失信号跨重建保留，阶段决定是否还欠一次呈现。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum LossPhase {
+    /// 没有未处理的丢失。
+    Clear,
+    /// 信号已置位，等待下一次重建。
+    Pending,
+    /// 已重建但还没有成功呈现；此时不重复创建设备。
+    AwaitingPresent,
+}
+
+/// 新 viewport 是否改变了 Window scale。
+///
+/// 纯尺寸变化（resize）只重建逻辑视口；只有 scale 变化才推进环境代际，
+/// 因为那意味着同一逻辑尺寸对应了不同的物理像素。
+pub(super) fn viewport_scale_changed(previous: Option<Viewport>, next: Viewport) -> bool {
+    previous.is_none_or(|last| last.scale() != next.scale())
+}
+
+/// 当前 device 使用的适配器诊断信息。
+///
+/// 用于日志、验收记录与 [`DeviceLostError`]；不参与渲染能力协商。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct GpuAdapterInfo {
+    /// 适配器名称。
+    pub name: String,
+    /// 后端（`Dx12`、`Vulkan` 等）。
+    pub backend: String,
+    /// 设备类型（`DiscreteGpu`、`IntegratedGpu`、`Cpu` 等）。
+    pub device_type: String,
+    /// 驱动名称。
+    pub driver: String,
+    /// 驱动版本或附加信息。
+    pub driver_info: String,
+    /// 是否是软件回退适配器（WARP）；`device_type` 为 `Cpu`。
+    pub fallback: bool,
+}
+
+/// 三次恢复尝试后设备仍不可用时的终止错误。
+#[derive(Clone, Debug)]
+pub struct DeviceLostError {
+    /// 本轮丢失事件消耗的恢复尝试次数。
+    pub attempts: u32,
+    /// 最后一次尝试使用的适配器；没有拿到适配器时是当前 device 的适配器。
+    pub adapter: GpuAdapterInfo,
+    /// 最后一次尝试的错误描述。
+    pub message: String,
+}
+
+impl fmt::Display for DeviceLostError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "device lost after {} attempts on {} ({}): {}",
+            self.attempts, self.adapter.name, self.adapter.backend, self.message
+        )
+    }
+}
+
+impl Error for DeviceLostError {}
+
+/// 一次丢失事件允许的恢复尝试次数。
+pub(super) const MAX_RECOVERY_ATTEMPTS: u32 = 3;
+
+pub(super) fn raw_window_handle(
+    hwnd: HWND,
+    hinstance: HINSTANCE,
+) -> Result<wgpu::rwh::RawWindowHandle, HostError> {
+    let hwnd = NonZeroIsize::new(hwnd.0 as isize)
+        .ok_or_else(|| HostError::Window(String::from("the window handle is null")))?;
+    let mut handle = wgpu::rwh::Win32WindowHandle::new(hwnd);
+    handle.hinstance = NonZeroIsize::new(hinstance.0 as isize);
+    Ok(wgpu::rwh::RawWindowHandle::Win32(handle))
+}
+
+pub(super) fn raw_display_handle() -> wgpu::rwh::RawDisplayHandle {
+    wgpu::rwh::RawDisplayHandle::Windows(wgpu::rwh::WindowsDisplayHandle::new())
+}
+
+/// 先请求硬件适配器；适配器或设备创建失败时整体回退 WARP。
+pub(super) fn request_backend(
+    instance: &wgpu::Instance,
+    surface: &wgpu::Surface<'_>,
+) -> Result<(wgpu::Adapter, wgpu::Device, wgpu::Queue), HostError> {
+    request_backend_inner(instance, Some(surface))
+}
+
+/// 零窗口恢复没有 surface 可兼容；仍要换掉已丢失的 device，等窗口重开再建
+/// surface。适配器选择与有 surface 时相同。
+pub(super) fn request_backend_without_surface(
+    instance: &wgpu::Instance,
+) -> Result<(wgpu::Adapter, wgpu::Device, wgpu::Queue), HostError> {
+    request_backend_inner(instance, None)
+}
+
+pub(super) fn request_backend_inner(
+    instance: &wgpu::Instance,
+    surface: Option<&wgpu::Surface<'_>>,
+) -> Result<(wgpu::Adapter, wgpu::Device, wgpu::Queue), HostError> {
+    let mut options = wgpu::RequestAdapterOptions {
+        power_preference: wgpu::PowerPreference::HighPerformance,
+        compatible_surface: surface,
+        force_fallback_adapter: false,
+        ..Default::default()
+    };
+    let mut device_error = None;
+    for force_fallback_adapter in [false, true] {
+        options.force_fallback_adapter = force_fallback_adapter;
+        let Ok(adapter) = pollster::block_on(instance.request_adapter(&options)) else {
+            continue;
+        };
+        match pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor::default())) {
+            Ok((device, queue)) => return Ok((adapter, device, queue)),
+            Err(error) => device_error = Some(error.to_string()),
+        }
+    }
+    Err(match device_error {
+        Some(message) => HostError::Device(message),
+        None => HostError::NoAdapter,
+    })
+}
+
+/// 读取适配器的诊断信息；`Cpu` 设备类型表示软件回退（WARP）。
+pub(super) fn adapter_info_of(adapter: &wgpu::Adapter) -> GpuAdapterInfo {
+    let info = adapter.get_info();
+    GpuAdapterInfo {
+        name: info.name,
+        backend: format!("{:?}", info.backend),
+        device_type: format!("{:?}", info.device_type),
+        driver: info.driver,
+        driver_info: info.driver_info,
+        fallback: info.device_type == wgpu::DeviceType::Cpu,
+    }
+}
+
+/// 第一遍场景与需要随后结算的行窗口目标。
+pub(super) struct PendingScene {
+    pub(super) scene: Scene,
+    pub(super) row_windows: PendingRowWindows,
+}
+
+/// 从 HWND 创建 DX12 surface；重建时先换掉旧 surface 再配置。
+pub(super) fn create_surface(
+    instance: &wgpu::Instance,
+    hwnd: HWND,
+    hinstance: HINSTANCE,
+) -> Result<wgpu::Surface<'static>, HostError> {
+    let raw_window = raw_window_handle(hwnd, hinstance)?;
+    // 安全：HWND 由 WindowHost 的 NativeWindow 持有，销毁推迟到
+    // NativeWindow::drop；WindowHost 的 surface 字段先于 native 声明，
+    // 因此 surface 先于 HWND 释放。
+    unsafe {
+        instance.create_surface_unsafe(wgpu::SurfaceTargetUnsafe::RawHandle {
+            raw_display_handle: Some(raw_display_handle()),
+            raw_window_handle: raw_window,
+        })
+    }
+    .map_err(|error| HostError::Surface(error.to_string()))
+}
+
+/// 一次 surface 配置产生的 GPU 资源；首次打开与丢失恢复共用。
+/// 为一个已存在的 surface 选择非 sRGB BGRA 交换链配置。
+///
+/// RenderPalette 的字节是 sRGB 编码值；只有非 sRGB 视图能原样保存它们。
+/// sRGB 视图会再做一次编码，因此这里明确拒绝而不是静默产出错误颜色。
+pub(super) fn surface_configuration(
+    adapter: &wgpu::Adapter,
+    surface: &wgpu::Surface<'_>,
+    hwnd: HWND,
+) -> Result<wgpu::SurfaceConfiguration, HostError> {
+    let (width, height) = client_size(hwnd)?;
+    let capabilities = surface.get_capabilities(adapter);
+    if !capabilities
+        .formats
+        .contains(&wgpu::TextureFormat::Bgra8Unorm)
+    {
+        return Err(HostError::Surface(String::from(
+            "the DX12 surface offers no non-sRGB BGRA format; an sRGB-only surface needs an explicit conversion",
+        )));
+    }
+    let mut config = surface
+        .get_default_config(adapter, width.max(1), height.max(1))
+        .ok_or_else(|| {
+            HostError::Surface(String::from("the surface has no default configuration"))
+        })?;
+    config.format = wgpu::TextureFormat::Bgra8Unorm;
+    config.present_mode = wgpu::PresentMode::Fifo;
+    Ok(config)
+}
+
+pub(super) fn target_config(
+    format: wgpu::TextureFormat,
+    width: u32,
+    height: u32,
+) -> Result<RenderTargetConfig, HostError> {
+    let width = u16::try_from(width)
+        .map_err(|_| HostError::Surface(String::from("the surface is wider than 65535 pixels")))?;
+    let height = u16::try_from(height)
+        .map_err(|_| HostError::Surface(String::from("the surface is taller than 65535 pixels")))?;
+    RenderTargetConfig::new(format, width, height).map_err(HostError::Render)
+}
