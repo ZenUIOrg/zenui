@@ -19,6 +19,7 @@
 //! 增删/重排各产生一条事件。事件在发布线程上、发布锁释放后投递；后台窗口的
 //! 焦点变化不投递聚焦事件，指针 hover/press 等呈现瞬态不改变树，因此不产生事件。
 
+mod bridge;
 mod events;
 mod scroll;
 mod text;
@@ -69,7 +70,8 @@ use zenui_presentation::{
 use zenui_render::{DecorationKind, Rect, Scene, Viewport};
 use zenui_runtime::ActivationId;
 
-use crate::host::post_uia_action;
+pub(in crate::host) use self::bridge::commit_scene;
+use self::bridge::post_uia_action;
 
 /// 一个已提交窗口的只读辅助功能树。
 ///

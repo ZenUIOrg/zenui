@@ -16,13 +16,7 @@
 #[cfg(all(test, windows))]
 extern crate zenui_runtime as zenui;
 
-// 平台能力的模块归属一次固定：后续工单只增加实现，不再改动 crate 结构。
-#[cfg(windows)]
-pub mod accessibility;
-#[cfg(windows)]
-pub mod clipboard;
-#[cfg(windows)]
-mod context_menu;
+// 平台能力按系统拆分；宿主的子模块放在 `host` 下，根级 re-export 保持公开路径不变。
 #[cfg(windows)]
 pub mod drag_drop;
 #[cfg(windows)]
@@ -32,24 +26,28 @@ mod host;
 #[cfg(windows)]
 mod host_id;
 #[cfg(windows)]
-pub mod menus;
-#[cfg(windows)]
 mod ole;
 #[cfg(windows)]
 mod shortcuts;
 #[cfg(windows)]
 mod startup;
-#[cfg(windows)]
-mod tray;
 
-#[cfg(windows)]
-pub use clipboard::{ClipboardError, ClipboardProvider};
-#[cfg(windows)]
-pub use context_menu::{ContextMenuPresenter, ContextMenuRequest};
 #[cfg(windows)]
 pub use drag_drop::DragDropError;
 #[cfg(windows)]
 pub use file_dialog::FileDialogPresenter;
+#[cfg(windows)]
+pub use host::accessibility;
+#[cfg(windows)]
+pub use host::clipboard::{self, ClipboardError, ClipboardProvider};
+#[cfg(windows)]
+pub use host::menu_tray::context_menu::{ContextMenuPresenter, ContextMenuRequest};
+#[cfg(windows)]
+pub use host::menu_tray::menus;
+#[cfg(windows)]
+pub use host::menu_tray::tray::{
+    TrayIconRequest, TrayMenuRequest, TrayPresenter, TrayTooltipRequest,
+};
 #[cfg(windows)]
 pub use host::{
     DeviceLostError, Frame, GpuAdapterInfo, Host, HostConfig, HostDiagnostic, HostDiagnosticKind,
@@ -57,8 +55,6 @@ pub use host::{
 };
 #[cfg(windows)]
 pub use startup::show_startup_error;
-#[cfg(windows)]
-pub use tray::{TrayIconRequest, TrayMenuRequest, TrayPresenter, TrayTooltipRequest};
 // 平台中立的宿主能力契约；宿主实现这些 trait，嵌入方与测试也可以注入。
 #[cfg(windows)]
 pub use zenui_host::{

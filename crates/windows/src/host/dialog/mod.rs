@@ -6,6 +6,8 @@
 
 use super::*;
 
+use crate::host_id::to_anchor;
+
 impl Host {
     /// 安装测试或嵌入方的文件选择器；未安装时可见宿主使用原生对话框。
     ///

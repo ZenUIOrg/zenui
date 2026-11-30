@@ -2,6 +2,7 @@
 
 use super::support::*;
 use super::*;
+use crate::host::accessibility::commit_scene;
 
 #[test]
 fn uia_scroll_percent_rounds_to_the_nearest_pixel_and_clamps() {
@@ -1931,7 +1932,7 @@ fn the_accessibility_action_queue_rejects_overflow() {
         .and_then(|node| node.node_id())
         .expect("the action node");
     let accessibility = Arc::clone(&host.windows[MAIN].accessibility);
-    let limit = crate::accessibility::MAX_PENDING_ACTIONS;
+    let limit = crate::host::accessibility::MAX_PENDING_ACTIONS;
     for index in 0..limit {
         let accepted = if index % 2 == 0 {
             accessibility.enqueue_node(UiAction::Invoke { node })

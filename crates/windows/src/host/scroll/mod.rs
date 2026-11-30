@@ -6,6 +6,7 @@
 
 use super::*;
 
+use crate::host::accessibility::ScrollCommand;
 use crate::host::gpu::PendingScene;
 
 impl Host {

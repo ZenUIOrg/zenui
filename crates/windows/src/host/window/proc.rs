@@ -7,6 +7,7 @@
 use super::*;
 
 use super::super::dialog::service_file_dialogs;
+use crate::host::menu_tray::{context_menu_presenter_call, handle_tray_callback};
 
 /// 在窗口过程里取回宿主并执行一次动作；未安装指针时什么也不做。
 ///

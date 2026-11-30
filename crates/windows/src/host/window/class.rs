@@ -7,6 +7,8 @@ use super::*;
 
 use super::proc::wndproc;
 
+use crate::host::menu_tray::menus::NativeMenu;
+
 impl NativeWindow {
     pub(super) fn new(
         spec: WindowSpec,

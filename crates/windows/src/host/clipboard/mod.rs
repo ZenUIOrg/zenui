@@ -1,8 +1,9 @@
-//! Windows 剪贴板提供者。
+//! Windows 剪贴板提供者与宿主编辑桥。
 //!
 //! 宿主通过 [`ClipboardProvider`] 这个 seam 读写剪贴板；可见宿主安装
 //! `CF_UNICODETEXT` 原生实现，隐藏宿主默认没有 provider，CI 不触碰系统
-//! 剪贴板。剪贴板失败对用户是静默无操作，不产生 `HostError`，也不改写文本。
+//! 剪贴板。剪贴板失败对用户是静默无操作，不产生 `HostError`，也不改写
+//! 文本。复制、剪切与粘贴只把 provider 的结果送进运行时文本编辑路径。
 
 use std::time::Duration;
 
@@ -14,13 +15,17 @@ use windows::Win32::System::Memory::{
     GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalSize, GlobalUnlock,
 };
 use windows::Win32::System::Ole::CF_UNICODETEXT;
+use zenui_runtime::prelude::*;
+
+use crate::host::input::ignore_expected_dispatch;
+use crate::host::{Host, HostError, WindowHost};
 
 const OPEN_ATTEMPTS: usize = 5;
 const OPEN_RETRY: Duration = Duration::from_millis(10);
 
 // 能力契约由 `zenui-host` 定义；这里保留同名 re-export，既有
-// `zenui_windows::ClipboardProvider` 与 crate 内 `crate::clipboard::*` 路径
-// 保持有效，原生实现实现的是同一组 trait。
+// `zenui_windows::ClipboardProvider` 与 crate 内 `crate::host::clipboard::*`
+// 路径保持有效，原生实现实现的是同一组 trait。
 pub use zenui_host::{ClipboardError, ClipboardProvider};
 
 /// 单行输入接受的剪贴板文本：去掉 NUL、换行与其它控制字符，保留 Unicode。
@@ -134,6 +139,116 @@ fn write_windows_clipboard(text: &str) -> Result<(), ClipboardError> {
             let _ = unsafe { GlobalFree(Some(memory)) };
             Err(ClipboardError::new(error.to_string()))
         }
+    }
+}
+
+impl Host {
+    /// 安装或替换剪贴板 provider。
+    ///
+    /// 可见宿主默认安装原生 `CF_UNICODETEXT` provider；隐藏宿主默认没有，
+    /// 因此 CI 不触碰系统剪贴板。读失败、写失败与 provider panic 都被宿主
+    /// 当作静默无操作，不产生 [`HostError`]。
+    pub fn set_clipboard_provider(&mut self, provider: impl ClipboardProvider + 'static) {
+        self.clipboard = Some(Box::new(provider));
+    }
+
+    /// 把聚焦输入的已提交选区写入剪贴板；不派发 `on:input`。
+    pub(super) fn copy_selection(&mut self, snapshot: &PresentationSnapshot, focused: NodeId) {
+        let _ = self.write_selection(snapshot, focused);
+    }
+
+    /// 写入聚焦输入的已提交选区；provider 确认成功时返回 `true`。
+    ///
+    /// 折叠 selection、没有 provider、provider 失败或 panic 都返回 `false`，
+    /// 且不派发 `on:input`。
+    pub(super) fn write_selection(
+        &mut self,
+        snapshot: &PresentationSnapshot,
+        focused: NodeId,
+    ) -> bool {
+        let Some(element) = snapshot.node(focused) else {
+            return false;
+        };
+        let Some((start, end)) = element.edit().and_then(|edit| edit.selection()) else {
+            return false;
+        };
+        if start >= end {
+            return false;
+        }
+        let Some(value) = element.text_value() else {
+            return false;
+        };
+        let selected: String = value.chars().skip(start).take(end - start).collect();
+        if selected.is_empty() {
+            return false;
+        }
+        let Some(provider) = self.clipboard.as_mut() else {
+            return false;
+        };
+        // provider 属于嵌入方；panic 与失败一样按无操作处理。
+        matches!(
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                provider.write_text(&selected)
+            })),
+            Ok(Ok(()))
+        )
+    }
+
+    /// 先写入选区，成功后再用 Backspace 语义删除它；写入失败不改模型。
+    ///
+    /// 删除只在 provider 确认后发生，因此剪贴板失败不会丢失文本。成功时
+    /// 恰好一次 `on:input`，caret 落在原选区的起点。
+    pub(super) fn cut_selection(
+        &mut self,
+        window: &mut WindowHost,
+        snapshot: &PresentationSnapshot,
+        focused: NodeId,
+    ) -> Result<(), HostError> {
+        if !self.write_selection(snapshot, focused) {
+            return Ok(());
+        }
+        let report = self.runtime.backspace_node(focused);
+        window.reveal_requested |= report
+            .as_ref()
+            .is_ok_and(|report| report.reveal().needs_reveal());
+        self.surface_turn_report(Some(window.ctx.key()), &report);
+        ignore_expected_dispatch(report)?;
+        window.paint_requested = true;
+        Ok(())
+    }
+
+    /// 读取剪贴板文本，过滤单行输入不接受的控制字符后插入聚焦输入。
+    ///
+    /// 空文本、非文本、读取失败或 provider panic 都不改模型；成功时只调用一次
+    /// `type_text_node`，因此恰好一次 `on:input`。
+    pub(super) fn paste_text(
+        &mut self,
+        window: &mut WindowHost,
+        focused: NodeId,
+    ) -> Result<(), HostError> {
+        let Some(provider) = self.clipboard.as_mut() else {
+            return Ok(());
+        };
+        let text = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| provider.read_text()))
+            .ok()
+            .and_then(Result::ok)
+            .flatten();
+        let Some(text) = text else {
+            return Ok(());
+        };
+        let filtered = single_line_text(&text);
+        if filtered.is_empty() {
+            return Ok(());
+        }
+        let report = self.runtime.type_text_node(focused, &filtered);
+        let reveal = report
+            .as_ref()
+            .is_ok_and(|report| report.reveal().needs_reveal());
+        self.surface_turn_report(Some(window.ctx.key()), &report);
+        ignore_expected_dispatch(report)?;
+        window.reveal_requested |= reveal;
+        window.paint_requested = true;
+        Ok(())
     }
 }
 

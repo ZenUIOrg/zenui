@@ -6,7 +6,9 @@
 
 use super::*;
 
-use crate::host::input::{focused_composition, refresh_interaction_paths};
+use crate::host::accessibility::commit_scene;
+use crate::host::ime::focused_composition;
+use crate::host::input::refresh_interaction_paths;
 use crate::host::scroll::{
     PendingRowWindows, adopt_scroll_offset, pending_row_windows, reveal_target, set_scroll_offset,
 };
