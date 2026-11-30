@@ -1,10 +1,13 @@
-//! Win32 宿主：一个 HWND 对应一个 activation，DX12 surface 呈现 `zenui-render`
-//! 从 presentation snapshot 生成的场景。
+//! Win32 宿主（Tier 1）：一个 HWND 对应一个 activation，DX12 surface 呈现
+//! `zenui-render` 从 presentation snapshot 生成的场景。
 //!
 //! 宿主 API 只在 Windows 上提供；其他平台只转发 `zenui-render` 的文本资产类型，
 //! 因此根 workspace 的 format、Clippy 与测试不需要 Windows SDK。
 //!
-//! unsafe 只出现在这个宿主 crate；根 crate 仍保持 unsafe-free。
+//! 本 crate 依赖 `zenui-runtime`、`zenui-render`、`zenui-host` 与
+//! `zenui-presentation`，不依赖 `zenui` facade；`zenui-render` 依赖跨平台存在，
+//! 用于转发文本资产类型。unsafe 只出现在这个宿主 crate；其余 SDK crate 的
+//! 源码保持 unsafe-free。
 
 #![deny(missing_docs)]
 

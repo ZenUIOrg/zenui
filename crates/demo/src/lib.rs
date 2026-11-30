@@ -1,6 +1,9 @@
 //! 共享的最小 Todo demo：headless 示例与 Windows 宿主挂载同一棵组件树。
 //!
 //! `seed` 提供一致的初始任务；组件只使用 SDK 的公开 API，不包含平台代码。
+//! 依赖只有 `zenui-macro` 与 `zenui-runtime`；宏的 `::zenui::…` 绝对路径由
+//! `extern crate zenui_runtime as zenui` 满足，不引入 facade。本 crate 是
+//! 验证/示例 crate，不属于公共 SDK 的 Tier 1–3，`publish = false`。
 #![allow(
     unused_braces,
     reason = "{} is the intentionally supported event-expression syntax"

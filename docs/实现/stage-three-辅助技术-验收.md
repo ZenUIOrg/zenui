@@ -86,7 +86,7 @@ UIA 客户端看到的 runtime ID 形如 `[42, hwnd, 4, 8]`；`42` 与窗口句�
 - **独立根：** Details 窗口发布标题为 “ZenUI Details” 的独立根，与主窗口的 “ZenUI Todo” 根并存；每个 HWND 只应答自己的 `UiaRootObjectId`。
 - **窗口化 `For`：** 行窗口内的行产生节点；卸载行不产生 Node ID。滚动导致行窗口推进时，新挂载行获得新 Node ID 与新的 provider 本地 ID。
 
-以上生命周期由 `crates/windows/src/host.rs` 与 `crates/windows/tests/hidden_smoke.rs` 的隐藏 smoke 覆盖：树映射与状态、焦点、滚动边界与 runtime ID 稳定、隐藏/显示、确认父窗口禁用、Details 独立根、spacer 透明与 stale provider。
+以上生命周期由 `crates/windows/src/host/tests/accessibility.rs` 与 `crates/windows/tests/hidden_smoke.rs` 的隐藏 smoke 覆盖：树映射与状态、焦点、滚动边界与 runtime ID 稳定、隐藏/显示、确认父窗口禁用、Details 独立根、spacer 透明与 stale provider。
 
 ## 判据对照
 

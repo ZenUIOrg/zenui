@@ -1,10 +1,13 @@
-//! runtime 与 renderer 之间的呈现契约。
+//! runtime 与 renderer 之间的呈现输出契约（Tier 2）。
 //!
-//! 这里定义 runtime 发布、renderer 消费的全部数据类型：快照、增量、更新、
-//! 节点身份、语义投影与行带元数据。本 crate 只依赖 `zenui-style` 的类型化
-//! 声明，不依赖 runtime、view、render 或 facade，也不携带几何、闭包与运行时
-//! 状态。`zenui` facade 与 `zenui-render` 共享同一份定义，快照→场景→表面的
-//! 单向管线因此只有一个权威数据结构。
+//! 这里定义 runtime 发布、renderer 与宿主消费的全部数据类型：快照、增量、
+//! 更新、节点身份、语义投影与行带元数据。本 crate 只依赖 `zenui-style` 的
+//! 类型化声明，不依赖 runtime、view、render 或 facade，也不携带几何、闭包与
+//! 运行时状态。`zenui` facade 与 `zenui-render` 共享同一份定义，快照→场景→
+//! 表面的单向管线因此只有一个权威数据结构。
+//!
+//! 不变量：`NodeRef` 是唯一身份编码，`PresentationKey` 是它的公开投影；字段
+//! 私有，构造与读取只经本 crate 的窄接口，doc-hidden 构造面不经 facade 导出。
 
 #![forbid(unsafe_code)]
 

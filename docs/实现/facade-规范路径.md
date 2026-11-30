@@ -1,6 +1,6 @@
 # facade 规范路径
 
-`zenui`（`crates/zenui`）是只做 re-export 的薄 facade：没有实现逻辑，不链接 render、host 或 windows，保持 `#![forbid(unsafe_code)]`。应用依赖 `zenui` 时，公开路径由本页的规范路径定义；实现 crate 的模块布局变化不影响这些路径。
+`zenui`（`crates/zenui`）是只做 re-export 的薄 facade：没有实现逻辑，不链接 render、host 或 windows，保持 `#![forbid(unsafe_code)]`。应用依赖 `zenui` 时，公开路径由本页的规范路径定义；实现 crate 的模块布局变化不影响这些路径。crate 依赖图、模块归属与不变量见 [ARCHITECTURE.md](../../ARCHITECTURE.md)。
 
 ## 模块入口
 

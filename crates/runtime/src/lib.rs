@@ -4,6 +4,9 @@
 //! 本 crate 是 `zenui` facade 的实现层（Tier 3），公开路径由 facade 定义，
 //! 直接依赖它不承诺路径稳定。它只依赖 `zenui-core`、`zenui-style`、
 //! `zenui-presentation` 与 `zenui-view`，不链接 renderer 或平台 host。
+//!
+//! 不变量：runtime 是挂载树、turn、焦点与 close epoch 的唯一所有者；host 只
+//! 驱动原生消息与 surface，不保留第二份关闭决定或编辑状态（`ADR-0007`）。
 
 #![forbid(unsafe_code)]
 

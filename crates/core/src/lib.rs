@@ -1,4 +1,11 @@
-//! 无窗口的模型、响应式图、释放作用域、行集查询和事务原语。
+//! ZenUI 的词汇层：行模型、响应式图、owner、事务、行集查询与 panic containment。
+//!
+//! 本 crate 不依赖任何其它 workspace crate，也不链接 renderer 或平台代码；
+//! `zenui-presentation`、`zenui-view`、`zenui-runtime` 与 `zenui` facade 在
+//! 此之上构造契约与引擎。公开面供实现层使用，直接依赖不承诺路径稳定（Tier 3）。
+//!
+//! 不变量：槽位代际、owner cleanup 顺序与事务提交边界见 `ADR-0027` 与
+//! `ADR-0002`；本 crate 保持 `#![forbid(unsafe_code)]`。
 
 #![forbid(unsafe_code)]
 

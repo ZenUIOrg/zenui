@@ -82,7 +82,7 @@ Deny 前后的客户区像素可以完全相同：草稿、焦点与 caret 本�
 
 - 多窗口生命周期与共享模型：`crates/runtime/tests/windows/multi_window.rs`、`crates/runtime/tests/windows/details_window.rs`、`crates/runtime/tests/windows/close_prompt.rs`、`crates/runtime/tests/windows/close_confirmation.rs`。
 - 原生消息路径：`crates/windows/tests/hidden_smoke.rs` 的 `two_windows_have_catalog_titles_sizes_and_independent_frames`、`a_shared_model_change_repaints_both_windows`、`focus_and_drafts_stay_per_window_and_hide_stops_input`、`the_details_action_opens_the_shared_second_window`、`closing_with_a_draft_prompts_and_deny_restores_the_parent`、`discarding_the_draft_closes_the_group_and_ends_the_loop`、`an_empty_draft_closes_without_a_prompt`。
-- 宿主关闭与焦点同步：`crates/windows/src/host.rs` 的 `wm_close_on_a_confirm_window_opens_a_disabled_prompt`、`closing_the_confirmation_window_denies_the_parent`、`escape_on_the_confirmation_denies_and_reenables_the_parent`、`allow_from_the_confirmation_closes_the_group`。
+- 宿主关闭与焦点同步：`crates/windows/src/host/tests/lifecycle_window.rs` 的 `wm_close_on_a_confirm_window_opens_a_disabled_prompt`、`closing_the_confirmation_window_denies_the_parent`、`escape_on_the_confirmation_denies_and_reenables_the_parent`、`allow_from_the_confirmation_closes_the_group`。
 
 这些测试与 CI 的隐藏窗口运行只提供路由、协议和像素逻辑的证据；本页的可见结果与它们分开记录。
 

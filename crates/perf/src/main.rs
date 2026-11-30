@@ -1,8 +1,13 @@
-//! ZenUI 性能/内存门禁入口。
+//! ZenUI 性能/内存门禁入口（验证工具，不属于公共 SDK）。
 //!
 //! 工作负载、计数语义与噪声预算见 `docs/实现/性能门禁.md`。固定 runner
 //! 通过 `--runner`（或 `ZENUI_PERF_RUNNER`）标识；基线文件在
 //! `bench/baselines/<bench>.json`。
+//!
+//! 依赖只有 `zenui-macro`、`zenui-render`、`zenui-runtime` 与 serde，不依赖
+//! facade；宏的 `::zenui::…` 绝对路径由 `extern crate zenui_runtime as zenui`
+//! 满足。计数分配器需要 `GlobalAlloc` 的 unsafe 实现，是本仓库除
+//! `zenui-windows` 外的唯一 unsafe 例外，只服务固定负载门禁。
 
 #![deny(unsafe_op_in_unsafe_fn)]
 

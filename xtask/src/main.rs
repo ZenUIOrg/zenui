@@ -3,6 +3,9 @@
 //! `cargo run -p xtask -- size-report` 读取 `cargo metadata` 与成员目录，
 //! 报告生产文件（成员 `src/` 下的 `.rs` 文件）的行数热点和顶层集成测试
 //! 目标数量。命令只读仓库，不修改文件，也不参与构建产物。
+//!
+//! 本 crate 只依赖 `serde_json`，不依赖任何 SDK crate；`check-architecture`
+//! 由 #473 添加。
 
 use std::fs;
 use std::path::{Path, PathBuf};
