@@ -1151,3 +1151,431 @@ fn a_blur_flush_fault_is_reported_and_the_window_stays_usable() {
         Some(target)
     );
 }
+
+/// 两个窗口各自持有自己的树：窗口 b 的输入保留了一次未发布的文本编辑，
+/// 窗口 a 的受控复选框在自己的收尾里被绑定对齐回原值。刷新会结算所有
+/// 脏树，同一个提交因此在 b 的树里发布保留帧；a 的 change 报告必须置位，
+/// 即使被处理的元素与变化都不在 a 的树里。
+#[test]
+fn a_change_in_one_window_reports_a_kept_frame_published_in_another() {
+    let armed = Rc::new(Cell::new(false));
+    let mut app = Runtime::new();
+    {
+        let armed = armed.clone();
+        app.declare_windows(move |catalog| {
+            catalog.window(WindowSpec::new("a").primary(), |_| {
+                let checked = signal(false);
+                view! {
+                    <view>
+                        <checkbox aria:label="cross-box" checked={checked} />
+                    </view>
+                }
+            })?;
+            let armed = armed.clone();
+            catalog.window(WindowSpec::new("b"), move |_| {
+                let armed = armed.clone();
+                let sink = signal(0_i32);
+                let lazy = memo(move || {
+                    sink.set(1);
+                    1_i32
+                });
+                view! {
+                    <view>
+                        <text-input
+                            aria:label="cross-kept"
+                            on:input={move |_next: String| {
+                                if armed.get() {
+                                    let _ = lazy.get();
+                                }
+                            }}
+                        />
+                    </view>
+                }
+            })?;
+            Ok(())
+        })
+        .expect("catalog");
+    }
+    let a = app.show("a").expect("show a");
+    let b = app.show("b").expect("show b");
+    let checkbox = app
+        .presentation_of(a)
+        .expect("a snapshot")
+        .find_label("cross-box")
+        .expect("checkbox")
+        .id();
+    let kept = app
+        .presentation_of(b)
+        .expect("b snapshot")
+        .find_label("cross-kept")
+        .expect("input")
+        .id();
+    app.focus_node(kept).expect("focus the kept input");
+    app.type_text_node(kept, "ab").expect("type the base text");
+    assert_eq!(app.caret("cross-kept"), Some(2));
+
+    armed.set(true);
+    let failed = app
+        .type_text_node(kept, "X")
+        .expect("the pre-refresh fault is contained");
+    assert!(!failed.changed(), "the failed edit publishes no frame");
+    assert_eq!(app.caret("cross-kept"), Some(3));
+
+    armed.set(false);
+    let report = app
+        .change_node(checkbox, true)
+        .expect("the controlled change in window a");
+    assert!(
+        report.is_ok(),
+        "the change turn reports no error: {:?}",
+        report.errors()
+    );
+    assert!(
+        report.changed(),
+        "the same flush publishes window b's kept text frame"
+    );
+    assert!(
+        !report.reveal().needs_reveal(),
+        "window b's committed caret is not window a's reveal target"
+    );
+    assert_eq!(
+        app.presentation_of(b)
+            .expect("b snapshot")
+            .find_label("cross-kept")
+            .expect("input")
+            .text_value(),
+        Some("abX"),
+        "the committed frame carries the kept edit"
+    );
+    assert_eq!(
+        app.checked("cross-box"),
+        Some(false),
+        "the checked binding remains authoritative"
+    );
+}
+
+/// 窗口 b 的未绑定输入反复留下未发布的编辑；窗口 a 里不移动焦点的
+/// `focus_node` / `focus_next` / `blur()` 收尾 flush 每次都发布 b 的保留帧。
+/// changed 必须报告这份跨窗口的已提交帧，reveal 仍只描述 a 的焦点树。
+#[test]
+fn focus_traversal_and_blur_report_kept_frames_published_in_another_window() {
+    // 每一轮用独立的惰性 memo：第一次读取在 Memo 阶段写信号并留下故障，
+    // 之后的轮次不能复用已缓存的 memo。
+    let armed = Rc::new(Cell::new(0_u8));
+    let mut app = Runtime::new();
+    {
+        let armed = armed.clone();
+        app.declare_windows(move |catalog| {
+            catalog.window(WindowSpec::new("a").primary(), |_| {
+                view! {
+                    <view>
+                        <button aria:label="cross-focus">"Focus"</button>
+                    </view>
+                }
+            })?;
+            let armed = armed.clone();
+            catalog.window(WindowSpec::new("b"), move |_| {
+                // factory 是可重入的 `Fn`：每次挂载都取一份新的故障开关。
+                let armed = armed.clone();
+                let sink_x = signal(0_i32);
+                let lazy_x = memo(move || {
+                    sink_x.set(1);
+                    1_i32
+                });
+                let sink_y = signal(0_i32);
+                let lazy_y = memo(move || {
+                    sink_y.set(1);
+                    1_i32
+                });
+                let sink_z = signal(0_i32);
+                let lazy_z = memo(move || {
+                    sink_z.set(1);
+                    1_i32
+                });
+                view! {
+                    <view>
+                        <text-input
+                            aria:label="cross-kept"
+                            on:input={move |_next: String| match armed.get() {
+                                1 => {
+                                    let _ = lazy_x.get();
+                                }
+                                2 => {
+                                    let _ = lazy_y.get();
+                                }
+                                3 => {
+                                    let _ = lazy_z.get();
+                                }
+                                _ => {}
+                            }}
+                        />
+                    </view>
+                }
+            })?;
+            Ok(())
+        })
+        .expect("catalog");
+    }
+    let a = app.show("a").expect("show a");
+    let b = app.show("b").expect("show b");
+    let focus = app
+        .presentation_of(a)
+        .expect("a snapshot")
+        .find_label("cross-focus")
+        .expect("button")
+        .id();
+    let kept = app
+        .presentation_of(b)
+        .expect("b snapshot")
+        .find_label("cross-kept")
+        .expect("input")
+        .id();
+    app.focus_node(focus).expect("focus the only control in a");
+    app.type_text_node(kept, "ab").expect("type the base text");
+    assert_eq!(app.caret("cross-kept"), Some(2));
+
+    let commit_kept = |app: &mut Runtime, mode: u8, next: &str, caret: usize| {
+        armed.set(mode);
+        let failed = app
+            .type_text_node(kept, next)
+            .expect("the pre-refresh fault is contained");
+        assert!(
+            !failed.changed(),
+            "the failed edit publishes no frame: errors={:?}",
+            failed.errors()
+        );
+        assert_eq!(app.caret("cross-kept"), Some(caret));
+        armed.set(0);
+    };
+
+    // 同一目标的 focus_node：a 的焦点不变，finalize 发布 b 的 abX/3。
+    commit_kept(&mut app, 1, "X", 3);
+    let report = app
+        .focus_node(focus)
+        .expect("re-focus the only control in a");
+    assert!(
+        report.changed(),
+        "the focus finalize publishes window b's kept text frame"
+    );
+    assert!(
+        !report.reveal().needs_reveal(),
+        "window b's committed caret is not window a's reveal target"
+    );
+    assert_eq!(
+        app.presentation_of(b)
+            .expect("b snapshot")
+            .find_label("cross-kept")
+            .expect("input")
+            .text_value(),
+        Some("abX")
+    );
+
+    // 单一控件的遍历：目标不变，finalize 发布 b 的 abXY/4。
+    commit_kept(&mut app, 2, "Y", 4);
+    let report = app.focus_next().expect("traverse the single control in a");
+    assert!(
+        report.changed(),
+        "the traversal finalize publishes window b's kept text frame"
+    );
+    assert!(
+        !report.reveal().needs_reveal(),
+        "the traversal keeps a's focus, so no reveal target moved"
+    );
+    assert_eq!(
+        app.presentation_of(b)
+            .expect("b snapshot")
+            .find_label("cross-kept")
+            .expect("input")
+            .text_value(),
+        Some("abXY")
+    );
+
+    // 先清空 a 的焦点（真实变化），再让无焦点的 blur() 发布 b 的 abXYZ/5。
+    let cleared = app.blur().expect("clear a's focus");
+    assert!(cleared.changed());
+    assert!(cleared.reveal().focus_changed());
+    commit_kept(&mut app, 3, "Z", 5);
+    let report = app.blur().expect("blur without focus is contained");
+    assert!(
+        report.changed(),
+        "the blur finalize publishes window b's kept text frame"
+    );
+    assert!(
+        !report.reveal().needs_reveal(),
+        "no focus moved and b's caret is not window a's reveal target"
+    );
+    assert_eq!(app.focused(), None);
+    assert_eq!(
+        app.presentation_of(b)
+            .expect("b snapshot")
+            .find_label("cross-kept")
+            .expect("input")
+            .text_value(),
+        Some("abXYZ")
+    );
+}
+
+/// 窗口内没有焦点：`blur_in` 不移动焦点，但它的收尾 flush 发布同一窗口里
+/// 未绑定输入保留的编辑。changed 必须报告这份已提交帧，reveal 为空。
+#[test]
+fn a_blur_in_without_focus_reports_the_kept_frame_its_finalize_publishes() {
+    let armed = Rc::new(Cell::new(false));
+    let mut app = Runtime::new();
+    {
+        let armed = armed.clone();
+        app.declare_windows(move |catalog| {
+            catalog.window(WindowSpec::new("main").primary(), move |_| {
+                // factory 是可重入的 `Fn`：每次挂载都取一份新的故障开关。
+                let armed = armed.clone();
+                let sink = signal(0_i32);
+                let lazy = memo(move || {
+                    sink.set(1);
+                    1_i32
+                });
+                view! {
+                    <text-input
+                        aria:label="blur-kept"
+                        on:input={move |_next: String| {
+                            if armed.get() {
+                                let _ = lazy.get();
+                            }
+                        }}
+                    />
+                }
+            })?;
+            Ok(())
+        })
+        .expect("catalog");
+    }
+    let window = app.show("main").expect("show the window");
+    let kept = app
+        .presentation_of(window)
+        .expect("snapshot")
+        .find_label("blur-kept")
+        .expect("input")
+        .id();
+    app.type_text_node(kept, "ab").expect("type the base text");
+    assert_eq!(app.caret("blur-kept"), Some(2));
+
+    armed.set(true);
+    let failed = app
+        .type_text_node(kept, "X")
+        .expect("the pre-refresh fault is contained");
+    assert!(!failed.changed(), "the failed edit publishes no frame");
+    assert_eq!(app.caret("blur-kept"), Some(3));
+    armed.set(false);
+
+    let revision = app
+        .presentation_revision_of(window)
+        .expect("window revision");
+    let report = app.blur_in(window).expect("blur the window without focus");
+    assert!(
+        report.changed(),
+        "the finalize publishes the kept text frame even though no focus moved"
+    );
+    assert!(
+        !report.reveal().needs_reveal(),
+        "nothing is focused, so no committed focus/caret/preedit target moved"
+    );
+    assert_ne!(
+        app.presentation_revision_of(window)
+            .expect("window revision"),
+        revision,
+        "the finalize commits the dirty tree"
+    );
+    assert_eq!(
+        app.presentation_of(window)
+            .expect("snapshot")
+            .find_label("blur-kept")
+            .expect("input")
+            .text_value(),
+        Some("abX"),
+        "the committed frame carries the kept edit"
+    );
+}
+
+/// 窗口里唯一的可聚焦输入已经持有焦点：`focus_previous_in` 目标不变，但
+/// 收尾 flush 发布同窗口保留的编辑；changed 与已提交 caret 显露必须报告它。
+#[test]
+fn a_single_control_focus_previous_in_reports_the_kept_frame_its_finalize_publishes() {
+    let armed = Rc::new(Cell::new(false));
+    let mut app = Runtime::new();
+    {
+        let armed = armed.clone();
+        app.declare_windows(move |catalog| {
+            catalog.window(WindowSpec::new("main").primary(), move |_| {
+                // factory 是可重入的 `Fn`：每次挂载都取一份新的故障开关。
+                let armed = armed.clone();
+                let sink = signal(0_i32);
+                let lazy = memo(move || {
+                    sink.set(1);
+                    1_i32
+                });
+                view! {
+                    <text-input
+                        aria:label="prev-kept"
+                        on:input={move |_next: String| {
+                            if armed.get() {
+                                let _ = lazy.get();
+                            }
+                        }}
+                    />
+                }
+            })?;
+            Ok(())
+        })
+        .expect("catalog");
+    }
+    let window = app.show("main").expect("show the window");
+    let kept = app
+        .presentation_of(window)
+        .expect("snapshot")
+        .find_label("prev-kept")
+        .expect("input")
+        .id();
+    app.focus("prev-kept").expect("focus the only control");
+    app.type_text_node(kept, "ab").expect("type the base text");
+    assert_eq!(app.caret("prev-kept"), Some(2));
+
+    armed.set(true);
+    let failed = app
+        .type_text_node(kept, "X")
+        .expect("the pre-refresh fault is contained");
+    assert!(!failed.changed(), "the failed edit publishes no frame");
+    assert_eq!(app.caret("prev-kept"), Some(3));
+    armed.set(false);
+
+    let revision = app.presentation_revision_of(window).expect("revision");
+    let report = app
+        .focus_previous_in(window)
+        .expect("traverse the single control backwards");
+    assert!(
+        report.changed(),
+        "the traversal finalize publishes the kept text frame"
+    );
+    assert!(
+        report.reveal().caret_changed(),
+        "the committed caret moved from 2 to 3"
+    );
+    assert!(
+        !report.reveal().focus_changed(),
+        "the only control was already focused"
+    );
+    assert_ne!(
+        app.presentation_revision_of(window).expect("revision"),
+        revision,
+        "the finalize commits the dirty tree"
+    );
+    let snapshot = app.presentation_of(window).expect("snapshot");
+    let element = snapshot.find_label("prev-kept").expect("input");
+    assert_eq!(
+        element.text_value(),
+        Some("abX"),
+        "the committed frame carries the kept edit"
+    );
+    assert_eq!(
+        element.edit().expect("edit state").caret(),
+        3,
+        "the committed frame carries the kept caret"
+    );
+}

@@ -255,6 +255,15 @@ fn a_controlled_checkbox_without_a_handler_does_not_toggle() {
         Some(false),
         "the binding remains authoritative without a handler"
     );
+
+    // 同一条规则适用于 click/keydown 默认：没有处理器写入时，本地切换被
+    // 受控绑定对齐，外层路由不能把这次提交算成呈现变化。
+    let report = app.click_label("controlled").expect("user click");
+    assert!(
+        !report.changed(),
+        "the click default's re-aligned local toggle is not a presentation change"
+    );
+    assert_eq!(app.checked("controlled"), Some(false));
 }
 
 #[component]
@@ -300,11 +309,11 @@ fn a_press_focus_flush_failure_is_contained_in_the_turn_report() {
         "the focus handler's failing branch is the press turn's typed error"
     );
     assert!(
-        !report.changed(),
-        "the failed flush did not publish a changed frame"
+        report.changed(),
+        "the failed flush committed the focus revision before reporting the factory error"
     );
     // 失败的结构刷新仍提交了树的 revision，焦点随提交进入 presentation；
-    // reveal 描述这份已提交状态，不是未发布的帧。
+    // changed 与 reveal 描述的都是这份已提交状态，而不是未发布的帧。
     assert_eq!(
         app.presentation().expect("snapshot").focus(),
         Some(row),
@@ -363,8 +372,19 @@ fn a_press_blur_handler_failure_is_contained_in_the_turn_report() {
         "the blur handler's failing branch is the press turn's typed error"
     );
     assert!(
-        !report.changed(),
-        "the failed blur flush did not publish a changed frame"
+        report.changed(),
+        "the failed blur flush still committed the moved focus before reporting the factory error"
+    );
+    // changed 不能只由 handler 写入证明：这里同时固定已提交焦点与 reveal，
+    // 让“焦点真的移动”成为 changed 的独立证据。
+    assert!(
+        report.reveal().focus_changed(),
+        "the press turn reports the committed focus reveal"
+    );
+    assert_eq!(
+        app.presentation().expect("snapshot").focus(),
+        Some(second),
+        "the committed frame carries the focus moved off the blur handler's tree"
     );
 }
 
@@ -387,7 +407,7 @@ fn PressCaretFlushFailure() -> MountResult<MountPlan> {
 }
 
 #[test]
-fn a_press_flush_failure_does_not_write_the_caret_into_the_unpublished_tree() {
+fn a_press_flush_failure_does_not_place_the_caret() {
     let mut app = Runtime::new();
     app.mount(|| view! { <PressCaretFlushFailure /> })
         .expect("mount");
@@ -405,11 +425,14 @@ fn a_press_flush_failure_does_not_write_the_caret_into_the_unpublished_tree() {
         ))],
         "the focus handler's failing branch is the press turn's typed error"
     );
-    assert!(!report.changed());
+    assert!(
+        report.changed(),
+        "the failed flush still committed the moved focus"
+    );
     assert_eq!(
         app.caret("editor"),
         Some(1),
-        "the failed flush did not publish the tree; the caret keeps its committed position"
+        "the failed flush skipped the caret write; the caret keeps its committed position"
     );
 }
 
@@ -545,4 +568,241 @@ fn a_press_pre_refresh_failure_requests_no_reveal_for_the_unpublished_frame() {
         Some(before),
         "the pre-refresh failure did not commit the focus move"
     );
+}
+
+/// 一次性的 Memo 阶段写故障：焦点处理器只写一个 live memo 的源信号，
+/// 故障在收尾的错误阶段出现，刷新在提交任何树之前停住。
+#[component]
+fn PressFocusFault(armed: Rc<Cell<bool>>) -> MountResult<MountPlan> {
+    let trigger = signal(0_i32);
+    let sink = signal(0_i32);
+    let shown = memo(move || {
+        let value = trigger.get();
+        // 挂载时 value 为 0，不触发故障；焦点处理器写 1 后才在结算里故障。
+        // 文本是常量：这次写入不是可见变化，之后的空按压没有真实帧变化。
+        if value == 1 && armed.get() {
+            armed.set(false);
+            sink.set(value);
+        }
+        String::from("tick")
+    });
+    view! {
+        <view>
+            <text aria:label="press-tick">{shown}</text>
+            <button aria:label="press-first">"First"</button>
+            <button
+                aria:label="press-second"
+                on:focus={move |_event: FocusEvent| trigger.set(1)}
+            >"Second"</button>
+        </view>
+    }
+}
+
+#[test]
+fn a_press_after_a_failed_focus_move_reports_no_change() {
+    let armed = Rc::new(Cell::new(true));
+    let mut app = Runtime::new();
+    app.mount({
+        let armed = armed.clone();
+        move || view! { <PressFocusFault armed={armed.clone()} /> }
+    })
+    .expect("mount");
+    app.focus("press-first").expect("focus the first button");
+    let failed = app
+        .focus("press-second")
+        .expect("the pre-refresh fault is contained");
+    assert!(
+        !failed.changed(),
+        "the unpublished focus move publishes no change"
+    );
+
+    // 恢复后的本地焦点就是已提交焦点：按压它不移动焦点，也不改变 caret。
+    // 收尾若因失败的 turn 留下的脏标记提交同一棵树，已提交影子相同使
+    // changed 仍然沉默，但会推进 revision；空的按压必须连 revision 都不推进。
+    let revision = app.presentation_revision();
+    let first = node_id(&app, "press-first");
+    let report = app
+        .dispatch_intent(Intent::press(first, None))
+        .expect("press the already focused button");
+    assert!(
+        !report.changed(),
+        "an empty press after a failed focus move commits no identical frame"
+    );
+    assert!(
+        !report.reveal().needs_reveal(),
+        "the empty press requests no reveal"
+    );
+    assert_eq!(
+        app.presentation_revision(),
+        revision,
+        "the empty press commits no identical revision"
+    );
+    assert_eq!(
+        app.presentation().expect("snapshot").focus(),
+        Some(first),
+        "the committed frame keeps the restored focus"
+    );
+}
+
+/// 已聚焦的按压目标不移动焦点、没有 handler；它的收尾 flush 仍会发布
+/// 同树输入保留的文本编辑。changed 必须报告这份已提交帧。
+#[component]
+fn PressPublishesKeptEdit(armed: Rc<Cell<bool>>) -> MountResult<MountPlan> {
+    let sink = signal(0_i32);
+    let lazy = memo(move || {
+        sink.set(1);
+        1_i32
+    });
+    view! {
+        <view>
+            <button aria:label="press-keep-target">"Press"</button>
+            <text-input
+                aria:label="press-kept"
+                on:input={move |_next: String| {
+                    if armed.get() {
+                        let _ = lazy.get();
+                    }
+                }}
+            />
+        </view>
+    }
+}
+
+#[test]
+fn a_press_reports_the_kept_text_frame_its_flush_publishes() {
+    let armed = Rc::new(Cell::new(false));
+    let mut app = Runtime::new();
+    app.mount({
+        let armed = armed.clone();
+        move || view! { <PressPublishesKeptEdit armed={armed.clone()} /> }
+    })
+    .expect("mount");
+    let target = node_id(&app, "press-keep-target");
+    let kept = node_id(&app, "press-kept");
+    app.focus("press-keep-target")
+        .expect("focus the press target");
+    app.type_text_node(kept, "ab").expect("type the base text");
+    assert_eq!(app.caret("press-kept"), Some(2));
+
+    armed.set(true);
+    let failed = app
+        .type_text_node(kept, "X")
+        .expect("the pre-refresh fault is contained");
+    assert!(!failed.changed());
+    assert_eq!(app.caret("press-kept"), Some(3));
+
+    // 目标已经是焦点：这次按压不派发焦点事件、不移动 caret，只是让收尾
+    // flush 发布保留的文本编辑。
+    armed.set(false);
+    let report = app
+        .dispatch_intent(Intent::press(target, None))
+        .expect("the empty press is contained");
+    assert!(
+        report.changed(),
+        "the press's flush publishes the kept text edit"
+    );
+    assert!(
+        !report.reveal().needs_reveal(),
+        "the press moves no focus, caret or preedit"
+    );
+    assert_eq!(
+        app.presentation()
+            .expect("snapshot")
+            .find_label("press-kept")
+            .expect("input")
+            .text_value(),
+        Some("abX"),
+        "the committed frame carries the kept edit"
+    );
+}
+
+/// 受控输入保留了一次未发布的 `abX`/caret 3（已提交仍是 `ab`/2）。宿主在
+/// 同一输入上按压到 caret 2：本地 caret 的移动只是把保留状态对齐回已提交
+/// 帧，按压提交的已提交位置没有变化。
+#[component]
+fn KeptCaretPress(mode: Rc<Cell<u8>>) -> MountResult<MountPlan> {
+    let sink = signal(0_i32);
+    let lazy = memo(move || {
+        sink.set(1);
+        1_i32
+    });
+    let controlled = signal(String::from("ab"));
+    view! {
+        <view>
+            <text-input
+                aria:label="press-kept-editor"
+                value={controlled}
+                on:input={move |next: String| match mode.get() {
+                    1 => {
+                        let _ = lazy.get();
+                    }
+                    2 => {}
+                    _ => controlled.set(next),
+                }}
+            />
+        </view>
+    }
+}
+
+#[test]
+fn a_press_that_discards_a_kept_frame_reports_no_change() {
+    let mode = Rc::new(Cell::new(0_u8));
+    let mut app = Runtime::new();
+    app.mount({
+        let mode = mode.clone();
+        move || view! { <KeptCaretPress mode={mode.clone()} /> }
+    })
+    .expect("mount");
+    let input = node_id(&app, "press-kept-editor");
+    app.focus("press-kept-editor").expect("focus the editor");
+    app.set_caret_node(input, 2).expect("caret at the end");
+    assert_eq!(
+        app.presentation()
+            .expect("snapshot")
+            .find_label("press-kept-editor")
+            .expect("editor")
+            .text_value(),
+        Some("ab")
+    );
+
+    mode.set(1);
+    let failed = app
+        .type_text_node(input, "X")
+        .expect("the pre-refresh fault is contained");
+    assert!(!failed.changed(), "the failed edit publishes no frame");
+    assert!(
+        !failed.reveal().needs_reveal(),
+        "the unpublished edit requests no reveal"
+    );
+    assert_eq!(
+        app.caret("press-kept-editor"),
+        Some(3),
+        "the failed edit keeps the local caret"
+    );
+
+    // 目标已经是焦点：这次按压不移动焦点，只把本地 caret 放到 2；收尾
+    // 把保留的文本对齐回绑定，已提交帧没有变化。
+    mode.set(2);
+    let revision = app.presentation_revision();
+    let report = app
+        .dispatch_intent(Intent::press(input, Some(2)))
+        .expect("the press is contained");
+    assert_ne!(
+        app.presentation_revision(),
+        revision,
+        "the caret placement commits the tree"
+    );
+    assert!(
+        !report.changed(),
+        "a caret placement onto the committed frame is not a change"
+    );
+    assert!(
+        !report.reveal().needs_reveal(),
+        "the press requests no caret reveal"
+    );
+    assert_eq!(app.caret("press-kept-editor"), Some(2));
+    let snapshot = app.presentation().expect("snapshot");
+    let editor = snapshot.find_label("press-kept-editor").expect("editor");
+    assert_eq!(editor.text_value(), Some("ab"));
+    assert_eq!(editor.edit().expect("edit state").caret(), 2);
 }

@@ -2123,10 +2123,24 @@ impl KeyEvent {
         self.repeat
     }
 
+    /// 事件的路由目标。
+    ///
+    /// 以节点为目标的路由 keydown 与直接 [`crate::Runtime::keydown_node`]
+    /// 以被派发的节点为目标，即使此刻另一个节点持有焦点；以窗口为目标派发
+    /// 时，有焦点则是焦点节点，[`EventTarget::Window`] 只在没有焦点时作为
+    /// 窗口根 fallback 的目标。处理过程中 [`Self::current_target`] 是正在
+    /// 运行处理器的节点，`target` 始终是最初的派发目标。
     pub const fn target(self) -> EventTarget {
         self.target
     }
 
+    /// 当前正在运行处理器的路由目标。
+    ///
+    /// 捕获、目标与冒泡各阶段在调用某个节点的处理器之前把当前目标设为
+    /// 该节点；祖先上的捕获/冒泡处理器因此看到自己的节点，而不是最初
+    /// 派发的节点。窗口根 fallback 处理器——只有没有焦点走窗口目标、或
+    /// 没有节点处理器接手时才运行——以 [`EventTarget::Window`] 为当前
+    /// 目标。它随路由阶段变化，而 [`Self::target`] 始终是最初的派发目标。
     pub const fn current_target(self) -> EventTarget {
         self.current_target
     }

@@ -2885,3 +2885,115 @@ fn closing_the_last_window_releases_the_editors_field_attempts() {
         "the model is untouched by the window teardown"
     );
 }
+
+/// 受控复选框的 `on:change` 直接提交通用 Store 的字段：提交在 handler 期间
+/// 进入 `PendingChanges`（net_commits），字段失效与树提交发生在收尾值阶段。
+/// witness 的 Store 腿必须把这次写入算作处理器的可见写入。
+#[component]
+fn StoreChangeWitness(store: RowStore<Note>, row: RowId) -> MountResult<MountPlan> {
+    let text = store.field::<String>(row, TEXT);
+    let checked = signal(false);
+    let write = store.clone();
+    view! {
+        <view>
+            <text aria:label="field">{text}</text>
+            <checkbox
+                aria:label="box"
+                checked={checked}
+                on:change={move |_next: bool| {
+                    write
+                        .update(row, |note| note.text = String::from("committed"))
+                        .expect("commit the field");
+                }}
+            />
+        </view>
+    }
+}
+
+/// 同一组件的等值写入：提交只带 `updated` 行，净变化为空，不进入 witness。
+#[component]
+fn StoreEqualChangeWitness(store: RowStore<Note>, row: RowId) -> MountResult<MountPlan> {
+    let text = store.field::<String>(row, TEXT);
+    let checked = signal(false);
+    let write = store.clone();
+    view! {
+        <view>
+            <text aria:label="field">{text}</text>
+            <checkbox
+                aria:label="box"
+                checked={checked}
+                on:change={move |_next: bool| {
+                    write.update(row, |_note| {}).expect("equal commit");
+                }}
+            />
+        </view>
+    }
+}
+
+#[test]
+fn a_store_commit_from_a_change_handler_is_a_committed_visible_write() {
+    let store = note_store();
+    let row = insert(&store, note(1, "alpha"));
+    let mut app = Runtime::new();
+    app.mount({
+        let store = store.clone();
+        move || view! { <StoreChangeWitness store={store} row={row} /> }
+    })
+    .expect("mount the change witness");
+    let checkbox = app
+        .presentation()
+        .expect("snapshot")
+        .find_label("box")
+        .expect("box")
+        .id();
+    let revision = app.presentation_revision();
+
+    let report = app.change_node(checkbox, true).expect("change turn");
+    assert!(
+        report.changed(),
+        "a non-empty Store commit is a visible handler write even though the controlled toggle re-aligns"
+    );
+    assert_eq!(text_of(&app, "field"), "committed");
+    assert_eq!(
+        app.checked("box"),
+        Some(false),
+        "the checked binding remains authoritative"
+    );
+    assert_ne!(
+        app.presentation_revision(),
+        revision,
+        "the committed field change advances the tree revision"
+    );
+}
+
+#[test]
+fn an_equal_store_write_does_not_enter_the_handler_witness() {
+    let store = note_store();
+    let row = insert(&store, note(1, "alpha"));
+    let mut app = Runtime::new();
+    app.mount({
+        let store = store.clone();
+        move || view! { <StoreEqualChangeWitness store={store} row={row} /> }
+    })
+    .expect("mount the equal change witness");
+    let checkbox = app
+        .presentation()
+        .expect("snapshot")
+        .find_label("box")
+        .expect("box")
+        .id();
+    let revision = app.presentation_revision();
+
+    let report = app.change_node(checkbox, true).expect("change turn");
+    assert_ne!(
+        app.presentation_revision(),
+        revision,
+        "the local default still commits a revision; the gate must come from the witness"
+    );
+    assert!(
+        !report.changed(),
+        "an equal Store write has no net change and is not a visible handler write"
+    );
+    assert_eq!(text_of(&app, "field"), "alpha");
+    assert_eq!(app.checked("box"), Some(false));
+}

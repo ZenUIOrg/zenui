@@ -195,6 +195,334 @@ fn a_rejected_change_handler_leaves_the_checkbox_unchecked() {
 }
 
 #[component]
+fn ChangeOnlyWriter() -> MountResult<MountPlan> {
+    let status = signal(String::from("idle"));
+    let shown = memo(move || status.get());
+    view! {
+        <view>
+            <text aria:label="status">{shown}</text>
+            <checkbox
+                aria:label="gate"
+                on:change={move |event: &mut ChangeEvent| {
+                    status.set(String::from("changed"));
+                    event.consume();
+                }}
+            />
+        </view>
+    }
+}
+
+#[test]
+fn a_change_handler_write_without_the_default_reports_changed() {
+    let mut app = Runtime::new();
+    app.mount(|| view! { <ChangeOnlyWriter /> }).expect("mount");
+    let gate = node(&app, "gate");
+
+    let report = app.change_node(gate, true).expect("contained change");
+    assert!(report.outcome().consumed());
+    assert!(
+        report.changed(),
+        "a visible handler write is a presentation change even without the toggle"
+    );
+    assert_eq!(app.texts(), [String::from("changed")]);
+    assert_eq!(
+        app.checked("gate"),
+        Some(false),
+        "consume skips the local toggle"
+    );
+}
+
+#[test]
+fn a_change_to_the_current_value_reports_no_change() {
+    let mut app = Runtime::new();
+    app.mount(|| view! { <checkbox aria:label="bare" /> })
+        .expect("mount");
+    let bare = node(&app, "bare");
+
+    let report = app
+        .change_node(bare, false)
+        .expect("propose the current value");
+    assert!(
+        !report.changed(),
+        "a default that proposes the current value changes nothing"
+    );
+    assert!(!report.reveal().needs_reveal());
+    assert_eq!(app.checked("bare"), Some(false));
+}
+
+/// 受控复选框的 on:change 只写一个可见状态，既不消费事件也不接受切换：
+/// 默认切换随后被 `checked` 绑定对齐回原值。本地默认的临时脏标记不能
+/// 掩盖处理器的可见写入。
+#[component]
+fn NonConsumingChangeWriter() -> MountResult<MountPlan> {
+    let status = signal(String::from("idle"));
+    let shown = memo(move || status.get());
+    let checked = signal(false);
+    view! {
+        <view>
+            <text aria:label="status">{shown}</text>
+            <checkbox
+                aria:label="gate"
+                checked={checked}
+                on:change={move |_next: bool| {
+                    status.set(String::from("changed"));
+                }}
+            />
+        </view>
+    }
+}
+
+#[test]
+fn a_non_consuming_handler_write_on_a_controlled_checkbox_reports_changed() {
+    let mut app = Runtime::new();
+    app.mount(|| view! { <NonConsumingChangeWriter /> })
+        .expect("mount");
+    let gate = node(&app, "gate");
+
+    let report = app.change_node(gate, true).expect("contained change");
+    assert!(!report.outcome().consumed(), "the handler keeps the event");
+    assert!(
+        report.changed(),
+        "the handler's visible write is a presentation change even though the controlled binding re-aligns the toggle"
+    );
+    assert_eq!(app.texts(), [String::from("changed")]);
+    assert_eq!(
+        app.checked("gate"),
+        Some(false),
+        "the checked binding remains authoritative"
+    );
+}
+
+#[test]
+fn a_click_route_change_with_a_non_consuming_handler_write_reports_changed() {
+    let mut app = Runtime::new();
+    app.mount(|| view! { <NonConsumingChangeWriter /> })
+        .expect("mount");
+
+    let report = app.click_label("gate").expect("click the checkbox");
+    assert!(
+        report.changed(),
+        "the click route reports the handler's visible write even though the toggle re-aligns"
+    );
+    assert_eq!(app.texts(), [String::from("changed")]);
+    assert_eq!(app.checked("gate"), Some(false));
+}
+
+/// 受控复选框的 `on:click` 写入可见状态，随后节点默认在自己的 change turn
+/// 里提交这次写入并把本地切换对齐回绑定值。外层 click 收尾看不到 revision
+/// 差，changed 仍必须报告这次已提交的写入。
+#[component]
+fn ClickStatusWriter() -> MountResult<MountPlan> {
+    let count = signal(0_i32);
+    let shown = memo(move || format!("count={}", count.get()));
+    let checked = signal(false);
+    view! {
+        <view>
+            <text aria:label="status">{shown}</text>
+            <checkbox
+                aria:label="gate"
+                checked={checked}
+                on:click={move || count.set(count.get() + 1)}
+            />
+        </view>
+    }
+}
+
+#[test]
+fn a_click_handler_write_committed_by_the_checkbox_default_reports_changed() {
+    let mut app = Runtime::new();
+    app.mount(|| view! { <ClickStatusWriter /> })
+        .expect("mount");
+
+    let report = app.click_label("gate").expect("click the checkbox");
+    assert!(
+        report.changed(),
+        "the nested change turn committed the click handler's visible write"
+    );
+    assert_eq!(app.texts(), [String::from("count=1")]);
+    assert_eq!(
+        app.checked("gate"),
+        Some(false),
+        "the checked binding remains authoritative"
+    );
+
+    // 直接 click 原语执行同一节点默认，也必须报告这次提交。
+    let gate = node(&app, "gate");
+    let report = app.click_node(gate).expect("direct click");
+    assert!(
+        report.changed(),
+        "the direct click primitive reports the nested commit too"
+    );
+    assert_eq!(app.texts(), [String::from("count=2")]);
+}
+
+/// 多跳 memo 链：`signal → memo → … → binding`。只有最后一跳直接服务
+/// 已挂载绑定；中间跳必须在自己重算出不同值时传播，写入证据也要跟到
+/// 收尾 flush 之后才能看见它们。
+fn chained_count_text(count: Signal<i32>, depth: u8) -> Memo<String> {
+    let mut text = memo(move || count.get().to_string());
+    for _ in 1..depth {
+        let previous = text;
+        text = memo(move || previous.get());
+    }
+    text
+}
+
+#[component]
+fn ChainedChangeWriter(depth: u8) -> MountResult<MountPlan> {
+    let count = signal(0_i32);
+    let shown = chained_count_text(count, depth);
+    let checked = signal(false);
+    view! {
+        <view>
+            <text aria:label="status">{shown}</text>
+            <checkbox
+                aria:label="gate"
+                checked={checked}
+                on:change={move |_next: bool| count.set(count.get() + 1)}
+            />
+        </view>
+    }
+}
+
+#[test]
+fn a_change_handler_write_through_two_and_three_memo_hops_reports_changed() {
+    for depth in [2_u8, 3] {
+        let mut app = Runtime::new();
+        app.mount({ move || view! { <ChainedChangeWriter depth={depth} /> } })
+            .expect("mount");
+        let gate = node(&app, "gate");
+
+        let report = app.change_node(gate, true).expect("contained change");
+        assert!(
+            report.changed(),
+            "the handler write propagated through {depth} memo hops"
+        );
+        assert_eq!(app.texts(), [String::from("1")]);
+        assert_eq!(app.checked("gate"), Some(false));
+    }
+}
+
+#[component]
+fn ChainedClickWriter(depth: u8) -> MountResult<MountPlan> {
+    let count = signal(0_i32);
+    let shown = chained_count_text(count, depth);
+    let checked = signal(false);
+    view! {
+        <view>
+            <text aria:label="status">{shown}</text>
+            <checkbox
+                aria:label="gate"
+                checked={checked}
+                on:click={move || count.set(count.get() + 1)}
+            />
+        </view>
+    }
+}
+
+#[test]
+fn a_routed_click_write_through_two_and_three_memo_hops_reports_changed() {
+    for depth in [2_u8, 3] {
+        let mut app = Runtime::new();
+        app.mount({ move || view! { <ChainedClickWriter depth={depth} /> } })
+            .expect("mount");
+
+        let report = app.click_label("gate").expect("click the checkbox");
+        assert!(
+            report.changed(),
+            "the nested change commit carried the {depth}-hop handler write"
+        );
+        assert_eq!(app.texts(), [String::from("1")]);
+        assert_eq!(app.checked("gate"), Some(false));
+    }
+}
+
+/// 处理器写入的信号没有绑定读取：失效命中不了任何已挂载消费者，因此
+/// 不进入写入证据。受控本地默认仍推进一次 revision，changed 必须保持
+/// 沉默——否则每个“只写内部状态”的 handler 都会让宿主重建场景。
+#[component]
+fn UnobservedChangeWriter() -> MountResult<MountPlan> {
+    let checked = signal(false);
+    let unobserved = signal(0_i32);
+    view! {
+        <checkbox
+            aria:label="gate"
+            checked={checked}
+            on:change={move |_next: bool| unobserved.set(unobserved.get() + 1)}
+        />
+    }
+}
+
+#[test]
+fn a_handler_write_with_no_mounted_consumer_reports_no_change() {
+    let mut app = Runtime::new();
+    app.mount(|| view! { <UnobservedChangeWriter /> })
+        .expect("mount");
+    let gate = node(&app, "gate");
+    let revision = app.presentation_revision();
+
+    let report = app.change_node(gate, true).expect("change turn");
+    assert_ne!(
+        app.presentation_revision(),
+        revision,
+        "the controlled local default still commits a revision"
+    );
+    assert!(
+        !report.changed(),
+        "a write that no mounted binding reads is not a presentation change"
+    );
+    assert_eq!(
+        app.checked("gate"),
+        Some(false),
+        "the checked binding remains authoritative"
+    );
+}
+
+/// 处理器写入一个被 memo 读取的信号，但 memo 重算出的值与旧值相等：
+/// 绑定不会被标脏，写入没有传播到呈现。旧的“memo 边存在即计数”近似会
+/// 在这里谎报 changed；真实规则只在重算出不同值时记账。
+#[component]
+fn EqualMemoWriter() -> MountResult<MountPlan> {
+    let checked = signal(false);
+    let flag = signal(false);
+    let constant = memo(move || {
+        let _ = flag.get();
+        String::from("same")
+    });
+    view! {
+        <view>
+            <text aria:label="status">{constant}</text>
+            <checkbox
+                aria:label="gate"
+                checked={checked}
+                on:change={move |_next: bool| flag.set(!flag.get())}
+            />
+        </view>
+    }
+}
+
+#[test]
+fn a_handler_write_that_a_memo_maps_to_the_same_value_reports_no_change() {
+    let mut app = Runtime::new();
+    app.mount(|| view! { <EqualMemoWriter /> }).expect("mount");
+    let gate = node(&app, "gate");
+    let revision = app.presentation_revision();
+
+    let report = app.change_node(gate, true).expect("change turn");
+    assert_ne!(
+        app.presentation_revision(),
+        revision,
+        "the controlled local default still commits a revision"
+    );
+    assert!(
+        !report.changed(),
+        "the memo recomputed to an equal value, so no visible write propagated"
+    );
+    assert_eq!(app.texts(), [String::from("same")]);
+    assert_eq!(app.checked("gate"), Some(false));
+}
+
+#[component]
 fn Writer() -> MountResult<MountPlan> {
     let value = signal(String::from("a"));
     let shown = memo(move || value.get());
@@ -209,6 +537,67 @@ fn Writer() -> MountResult<MountPlan> {
             </form>
         </view>
     }
+}
+
+#[component]
+fn SubmitBranchBomb() -> MountResult<MountPlan> {
+    Err(MountError::Component("submit flush boom"))
+}
+
+/// submit handler 写入一个值绑定（值阶段提交文本补丁）并打开失败分支：
+/// 收尾在结构阶段报错，但树 revision 已经在值阶段之后提交。
+/// `FinishOutcome::into_committed` 必须把 `committed` 穿过错误留给报告。
+#[component]
+fn SubmitFlushHost() -> MountResult<MountPlan> {
+    let status = signal(String::from("idle"));
+    let shown = memo(move || status.get());
+    let open = signal(false);
+    let when = memo(move || open.get());
+    view! {
+        <view>
+            <text aria:label="status">{shown}</text>
+            <form
+                aria:label="form"
+                on:submit={move |_event: &mut SubmitEvent| {
+                    status.set(String::from("changed"));
+                    open.set(true);
+                }}
+            >
+                <text-input aria:label="draft" />
+            </form>
+            <Show when={when}><SubmitBranchBomb /></Show>
+        </view>
+    }
+}
+
+#[test]
+fn a_submit_whose_finalize_commits_then_errors_reports_changed() {
+    let mut app = Runtime::new();
+    app.mount(|| view! { <SubmitFlushHost /> }).expect("mount");
+    let form = node(&app, "form");
+
+    let report = app
+        .submit_node(form)
+        .expect("the factory error is contained in the report");
+    assert_eq!(
+        report.errors(),
+        [TurnError::FactoryFailed(MountError::Component(
+            "submit flush boom"
+        ))]
+    );
+    assert!(
+        report.changed(),
+        "the finalize committed the handler write before the factory error; the shared wrapper must keep it"
+    );
+    assert_eq!(
+        app.presentation()
+            .expect("snapshot")
+            .find_label("status")
+            .expect("status")
+            .text(),
+        "changed",
+        "the committed frame carries the value patch from before the factory error"
+    );
 }
 
 #[test]
@@ -740,5 +1129,462 @@ fn click_and_change_sources_distinguish_pointer_keyboard_and_uia() {
             EventSource::Accessibility,
             EventSource::Keyboard
         ]
+    );
+}
+
+/// 一次性的 Memo 阶段写故障，外加一个静默表单：用于验证失败的焦点移动
+/// 只回滚本地帧，不会让之后的 submit/Enter 默认提交同一棵树。
+#[component]
+fn FocusFaultThenForm(armed: Rc<Cell<bool>>, submits: Rc<Cell<u32>>) -> MountResult<MountPlan> {
+    let trigger = signal(0_i32);
+    let sink = signal(0_i32);
+    let shown = memo(move || {
+        let value = trigger.get();
+        // 挂载时 value 为 0，不触发故障；焦点处理器写 1 后才在结算里故障。
+        // 文本是常量：这次写入不是可见变化，之后的空 submit 没有真实帧变化。
+        if value == 1 && armed.get() {
+            armed.set(false);
+            sink.set(value);
+        }
+        String::from("tick")
+    });
+    view! {
+        <view>
+            <text aria:label="form-tick">{shown}</text>
+            <button aria:label="form-first">"First"</button>
+            <button
+                aria:label="form-second"
+                on:focus={move |_event: FocusEvent| trigger.set(1)}
+            >"Second"</button>
+            <form
+                aria:label="silent-form"
+                on:submit={move |_event: &mut SubmitEvent| {
+                    submits.set(submits.get() + 1);
+                }}
+            >
+                <text-input aria:label="form-draft" />
+            </form>
+        </view>
+    }
+}
+
+fn focus_fault_form() -> (Runtime, Rc<Cell<u32>>, NodeId) {
+    let armed = Rc::new(Cell::new(true));
+    let submits = Rc::new(Cell::new(0));
+    let mut app = Runtime::new();
+    app.mount({
+        let armed = armed.clone();
+        let submits = submits.clone();
+        move || view! { <FocusFaultThenForm armed={armed.clone()} submits={submits.clone()} /> }
+    })
+    .expect("mount");
+    app.focus("form-first").expect("focus the first button");
+    let failed = app
+        .focus("form-second")
+        .expect("the pre-refresh fault is contained");
+    assert!(
+        !failed.changed(),
+        "the unpublished focus move publishes no change"
+    );
+    let form = node(&app, "silent-form");
+    (app, submits, form)
+}
+
+#[test]
+fn a_silent_submit_after_a_failed_focus_move_reports_no_change() {
+    let (mut app, submits, form) = focus_fault_form();
+    let revision = app.presentation_revision();
+
+    let report = app.submit_node(form).expect("silent submit");
+    assert_eq!(submits.get(), 1, "the submit handler ran once");
+    assert!(
+        !report.changed(),
+        "a submit that commits the restored frame is not a presentation change"
+    );
+    assert!(
+        !report.reveal().needs_reveal(),
+        "the silent submit requests no reveal"
+    );
+    assert_eq!(
+        app.presentation_revision(),
+        revision,
+        "the silent submit commits no identical revision"
+    );
+}
+
+#[test]
+fn an_enter_default_after_a_failed_focus_move_reports_no_change() {
+    let (mut app, submits, _form) = focus_fault_form();
+    let draft = app
+        .presentation()
+        .expect("snapshot")
+        .find_label("form-draft")
+        .expect("draft")
+        .id();
+
+    // 节点目标的 Enter 默认会嵌套一次 submit；嵌套 turn 的收尾不能把失败
+    // 焦点 turn 遗留的脏树提交进外层报告。
+    let revision = app.presentation_revision();
+    let report = app
+        .dispatch_intent(Intent::keydown(draft, Key::Enter, Modifiers::default()))
+        .expect("the Enter default submits the form");
+    assert_eq!(
+        submits.get(),
+        1,
+        "the Enter default reached the submit handler"
+    );
+    assert!(
+        !report.changed(),
+        "the Enter default absorbed a no-op submit and committed no identical frame"
+    );
+    assert!(
+        !report.reveal().needs_reveal(),
+        "the Enter default requests no reveal"
+    );
+    assert_eq!(
+        app.presentation_revision(),
+        revision,
+        "the Enter default commits no identical revision"
+    );
+}
+
+/// 未绑定输入的文本编辑在 `on:input` 读到 Memo 阶段故障后保留在本地：
+/// 收尾在值阶段之前停住，已提交快照仍是旧文本，本地帧却是新文本。
+/// 之后一次受控（无 handler）的复选框切换在自己的收尾里发布这份保留帧；
+/// 切换本身被绑定对齐回原值，但同一 flush 提交的文本帧已经是呈现变化。
+#[component]
+fn KeptEditThenControlledChange(armed: Rc<Cell<bool>>) -> MountResult<MountPlan> {
+    let sink = signal(0_i32);
+    let lazy = memo(move || {
+        sink.set(1);
+        1_i32
+    });
+    let checked = signal(false);
+    view! {
+        <view>
+            <text-input
+                aria:label="kept-change"
+                on:input={move |_next: String| {
+                    if armed.get() {
+                        let _ = lazy.get();
+                    }
+                }}
+            />
+            <checkbox aria:label="kept-change-box" checked={checked} />
+        </view>
+    }
+}
+
+#[test]
+fn a_controlled_change_reports_the_kept_text_frame_it_publishes() {
+    let armed = Rc::new(Cell::new(false));
+    let mut app = Runtime::new();
+    app.mount({
+        let armed = armed.clone();
+        move || view! { <KeptEditThenControlledChange armed={armed.clone()} /> }
+    })
+    .expect("mount");
+    let input = node(&app, "kept-change");
+    app.focus("kept-change").expect("focus the input");
+    app.type_text_node(input, "ab").expect("type the base text");
+    assert_eq!(app.caret("kept-change"), Some(2));
+    // 在失败的编辑之前固定已提交快照：失败的 turn 不推进 revision，
+    // 缓存保持这一帧。
+    assert_eq!(
+        app.presentation()
+            .expect("snapshot")
+            .find_label("kept-change")
+            .expect("input")
+            .text_value(),
+        Some("ab"),
+        "pin the committed frame before the failed edit"
+    );
+
+    armed.set(true);
+    let failed = app
+        .type_text_node(input, "X")
+        .expect("the pre-refresh fault is contained");
+    assert!(!failed.changed(), "the failed finalize publishes no edit");
+    assert!(
+        !failed.reveal().needs_reveal(),
+        "the unpublished edit requests no reveal"
+    );
+    assert_eq!(
+        app.presentation()
+            .expect("snapshot")
+            .find_label("kept-change")
+            .expect("input")
+            .text_value(),
+        Some("ab"),
+        "the committed frame keeps the pre-turn text"
+    );
+    assert_eq!(
+        app.caret("kept-change"),
+        Some(3),
+        "the unbound input keeps the unpublished local edit"
+    );
+
+    // 受控复选框没有 handler：本地切换被 `checked` 绑定对齐回原值。
+    // 同一收尾 flush 发布保留的文本编辑，changed 与已提交的 caret 显露
+    // 都必须报告这份帧，即使变化不在被切换的复选元素上。
+    armed.set(false);
+    let checkbox = node(&app, "kept-change-box");
+    let report = app
+        .change_node(checkbox, true)
+        .expect("the controlled change is contained");
+    assert!(
+        report.is_ok(),
+        "the change turn reports no error: {:?}",
+        report.errors()
+    );
+    assert!(
+        report.changed(),
+        "the same flush publishes the kept text edit"
+    );
+    assert!(
+        report.reveal().caret_changed(),
+        "the committed caret moved from 2 to 3 even though the local frame moved earlier"
+    );
+    assert_eq!(
+        app.presentation()
+            .expect("snapshot")
+            .find_label("kept-change")
+            .expect("input")
+            .text_value(),
+        Some("abX"),
+        "the committed frame carries the kept edit"
+    );
+    assert_eq!(
+        app.checked("kept-change-box"),
+        Some(false),
+        "the checked binding remains authoritative"
+    );
+}
+
+/// 受控复选框在一次失败的 change 里保留了未发布的本地复选值（已提交帧仍
+/// 是 false）。下一次 change 的收尾把本地值对齐回绑定或直接消费事件，已
+/// 提交帧没有变化：本地的临时切换与 `!default_applied` 都不是呈现变化证据。
+///
+/// 同树的受控输入保存一次未发布的 caret（已提交帧仍是 2，本地是 3）；这次
+/// change 的收尾把输入对齐回绑定值、caret 夹回 2。已提交影子的焦点帧前后
+/// 相同，不请求 caret 显露；旧的派发前后本地探针会看到 3 → 2 并谎报
+/// `caret_changed`。
+#[component]
+fn KeptControlledToggle(mode: Rc<Cell<u8>>) -> MountResult<MountPlan> {
+    let box_sink = signal(0_i32);
+    let box_lazy = memo(move || {
+        box_sink.set(1);
+        1_i32
+    });
+    let input_sink = signal(0_i32);
+    let input_lazy = memo(move || {
+        input_sink.set(1);
+        1_i32
+    });
+    let checked = signal(false);
+    let draft = signal(String::from("ab"));
+    let input_mode = mode.clone();
+    view! {
+        <view>
+            <text-input
+                aria:label="realign-input"
+                value={draft}
+                on:input={move |_next: String| {
+                    if input_mode.get() == 1 {
+                        let _ = input_lazy.get();
+                    }
+                }}
+            />
+            <checkbox
+                aria:label="realign-box"
+                checked={checked}
+                on:change={move |event: &mut ChangeEvent| match mode.get() {
+                    1 => {
+                        let _ = box_lazy.get();
+                    }
+                    2 => event.consume(),
+                    _ => {}
+                }}
+            />
+        </view>
+    }
+}
+
+#[test]
+fn a_change_that_realigns_a_kept_toggle_reports_no_change() {
+    for mode in [0_u8, 2] {
+        let armed = Rc::new(Cell::new(1_u8));
+        let mut app = Runtime::new();
+        app.mount({
+            let armed = armed.clone();
+            move || view! { <KeptControlledToggle mode={armed.clone()} /> }
+        })
+        .expect("mount");
+        let box_id = node(&app, "realign-box");
+        let input_id = node(&app, "realign-input");
+        app.focus("realign-input")
+            .expect("focus the controlled input");
+        app.set_caret_node(input_id, 2)
+            .expect("commit the caret at the end");
+        // 先构建一次与当前 revision 匹配的快照；失败 turn 不推进 revision，
+        // 缓存因此保持 turn 前的已提交帧，而不是从失败的本地状态惰性重建。
+        app.presentation().expect("snapshot");
+        let failed = app
+            .change_node(box_id, true)
+            .expect("the pre-refresh fault is contained");
+        assert!(!failed.changed(), "the failed finalize publishes no toggle");
+        assert!(
+            !failed.reveal().needs_reveal(),
+            "the unpublished toggle requests no reveal"
+        );
+        assert_eq!(
+            app.checked("realign-box"),
+            Some(true),
+            "the failed change keeps the local toggle"
+        );
+        assert_eq!(
+            app.presentation()
+                .expect("snapshot")
+                .find_label("realign-box")
+                .expect("box")
+                .checked(),
+            Some(false),
+            "the cached committed frame stays unchecked"
+        );
+
+        // 未发布的本地编辑：本地 `abX`/caret 3，已提交帧仍是 `ab`/caret 2。
+        // 下一次 change 的收尾让 `value` 绑定把输入对齐回已提交帧。
+        let failed = app
+            .type_text_node(input_id, "X")
+            .expect("the pre-refresh edit fault is contained");
+        assert!(!failed.changed(), "the failed edit publishes no frame");
+        assert_eq!(app.caret("realign-input"), Some(3));
+        assert_eq!(
+            app.presentation()
+                .expect("snapshot")
+                .find_label("realign-input")
+                .expect("input")
+                .edit()
+                .expect("edit state")
+                .caret(),
+            2,
+            "the cached committed frame keeps the pre-turn caret"
+        );
+
+        armed.set(mode);
+        let revision = app.presentation_revision();
+        let report = app
+            .change_node(box_id, true)
+            .expect("the re-aligning change is contained");
+        assert_ne!(
+            app.presentation_revision(),
+            revision,
+            "mode {mode}: the finalize commits the tree"
+        );
+        assert!(
+            !report.changed(),
+            "mode {mode}: a re-aligned kept toggle is not a committed change"
+        );
+        assert!(
+            !report.reveal().needs_reveal(),
+            "mode {mode}: the committed focus frame re-aligns the kept caret 3 back to 2; \
+             a live probe would report a phantom caret reveal"
+        );
+        assert_eq!(
+            app.checked("realign-box"),
+            Some(false),
+            "mode {mode}: the checked binding remains authoritative"
+        );
+        assert_eq!(
+            app.caret("realign-input"),
+            Some(2),
+            "mode {mode}: the value binding clamps the kept caret back to the committed position"
+        );
+        assert_eq!(
+            app.presentation()
+                .expect("snapshot")
+                .find_label("realign-box")
+                .expect("box")
+                .checked(),
+            Some(false),
+            "mode {mode}: the committed frame is unchanged"
+        );
+        assert_eq!(
+            app.presentation()
+                .expect("snapshot")
+                .find_label("realign-input")
+                .expect("input")
+                .text_value(),
+            Some("ab"),
+            "mode {mode}: the committed frame keeps the bound text"
+        );
+    }
+}
+
+/// 空 click 没有处理器与节点默认，但它的收尾 flush 会发布同树输入保留的
+/// 文本编辑；已提交影子的差异必须进入这次 click 的报告。
+#[component]
+fn KeptEditThenPlainButton(armed: Rc<Cell<bool>>) -> MountResult<MountPlan> {
+    let sink = signal(0_i32);
+    let lazy = memo(move || {
+        sink.set(1);
+        1_i32
+    });
+    view! {
+        <view>
+            <text-input
+                aria:label="kept-click"
+                on:input={move |_next: String| {
+                    if armed.get() {
+                        let _ = lazy.get();
+                    }
+                }}
+            />
+            <button aria:label="kept-click-idle">"Idle"</button>
+        </view>
+    }
+}
+
+#[test]
+fn a_plain_click_reports_the_kept_text_frame_its_flush_publishes() {
+    let armed = Rc::new(Cell::new(false));
+    let mut app = Runtime::new();
+    app.mount({
+        let armed = armed.clone();
+        move || view! { <KeptEditThenPlainButton armed={armed.clone()} /> }
+    })
+    .expect("mount");
+    let input = node(&app, "kept-click");
+    let idle = node(&app, "kept-click-idle");
+    app.focus("kept-click").expect("focus the input");
+    app.type_text_node(input, "ab").expect("type the base text");
+
+    armed.set(true);
+    let failed = app
+        .type_text_node(input, "X")
+        .expect("the pre-refresh fault is contained");
+    assert!(!failed.changed());
+    assert_eq!(app.caret("kept-click"), Some(3));
+
+    armed.set(false);
+    let report = app
+        .dispatch_intent(Intent::click(idle))
+        .expect("the plain click is contained");
+    assert!(
+        report.changed(),
+        "the click's finalize publishes the kept text edit"
+    );
+    assert!(
+        report.reveal().caret_changed(),
+        "the committed caret moved from 2 to 3 even though the local probe moved earlier"
+    );
+    assert_eq!(
+        app.presentation()
+            .expect("snapshot")
+            .find_label("kept-click")
+            .expect("input")
+            .text_value(),
+        Some("abX"),
+        "the committed frame carries the kept edit"
     );
 }

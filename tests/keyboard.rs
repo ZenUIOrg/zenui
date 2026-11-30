@@ -207,6 +207,88 @@ fn editing_keys_update_the_committed_text_input() {
     );
 }
 
+/// keydown handler 读一个在 Memo 阶段写入的 memo，留下刷新前故障；随后
+/// Arrow/Home/End 默认移动 caret。收尾在值阶段之前停住，没有提交 caret
+/// 帧，changed/reveal 必须沉默。
+#[component]
+fn ArrowFault() -> MountResult<MountPlan> {
+    let sink = signal(0_i32);
+    let lazy = memo(move || {
+        sink.set(1);
+        1_i32
+    });
+    view! {
+        <text-input
+            aria:label="arrow-fault"
+            value={once(String::from("ab"))}
+            on:keydown={move |_event: &mut KeyEvent| {
+                let _ = lazy.get();
+            }}
+        />
+    }
+}
+
+#[test]
+fn an_arrow_default_whose_flush_never_commits_reports_no_change() {
+    for key in [Key::ArrowRight, Key::End] {
+        let mut app = Runtime::new();
+        app.mount(|| view! { <ArrowFault /> }).expect("mount");
+        let input = app
+            .presentation()
+            .expect("snapshot")
+            .find_label("arrow-fault")
+            .expect("input")
+            .id();
+        app.focus("arrow-fault").expect("focus the input");
+        // 失败之前固定已提交快照；失败的刷新不推进 revision，缓存保持它。
+        let committed_caret = app
+            .presentation()
+            .expect("snapshot")
+            .find_label("arrow-fault")
+            .expect("input")
+            .edit()
+            .expect("edit state")
+            .caret();
+
+        let report = app
+            .dispatch_intent(Intent::keydown(input, key, Modifiers::default()))
+            .expect("the pre-refresh fault is contained");
+        assert_eq!(
+            report.errors(),
+            [TurnError::Reactive(ReactiveError::Context {
+                operation: "Signal::set",
+                phase: Phase::Memo,
+            })],
+            "the handler's Memo fault is the keydown turn's typed error"
+        );
+        assert!(
+            !report.changed(),
+            "{key:?} moved only the unpublished local caret"
+        );
+        assert!(
+            !report.reveal().needs_reveal(),
+            "no reveal is requested for the uncommitted caret move"
+        );
+        let snapshot = app.presentation().expect("snapshot");
+        assert_eq!(
+            snapshot
+                .find_label("arrow-fault")
+                .expect("input")
+                .edit()
+                .expect("edit state")
+                .caret(),
+            committed_caret,
+            "the cached committed frame keeps the pre-turn caret"
+        );
+        assert_eq!(
+            app.caret("arrow-fault"),
+            Some(committed_caret),
+            "the uncommitted local caret move is not left as the next baseline"
+        );
+        assert_eq!(committed_caret, 0);
+    }
+}
+
 #[test]
 fn a_rejected_default_edit_restores_the_idle_phase() {
     let mut app = Runtime::new();
@@ -775,4 +857,1638 @@ fn a_stalled_tab_retry_reports_its_published_change() {
         app.texts().iter().any(|text| text == "tick=1"),
         "the retry published the handler's live write"
     );
+}
+
+#[component]
+fn KeyWriteHost() -> MountResult<MountPlan> {
+    let count = signal(0_i32);
+    let shown = memo(move || format!("count={}", count.get()));
+    view! {
+        <view>
+            <text aria:label="count">{shown}</text>
+            <button
+                aria:label="writer"
+                on:keydown={move |_event: &mut KeyEvent| count.set(count.get() + 1)}
+            >"Writer"</button>
+        </view>
+    }
+}
+
+fn count_text(app: &Runtime) -> String {
+    app.presentation()
+        .expect("snapshot")
+        .find_label("count")
+        .expect("count text")
+        .text()
+}
+
+#[test]
+fn a_keydown_handler_that_writes_visible_presentation_reports_changed() {
+    let mut app = Runtime::new();
+    app.mount(|| view! { <KeyWriteHost /> }).expect("mount");
+    let writer = app
+        .presentation()
+        .expect("snapshot")
+        .find_label("writer")
+        .expect("writer")
+        .id();
+
+    let report = app
+        .dispatch_intent(Intent::keydown(
+            writer,
+            Key::Character('k'),
+            Modifiers::default(),
+        ))
+        .expect("keydown turn");
+    assert!(
+        report.changed(),
+        "a handler write that advances the revision is a presentation change"
+    );
+    assert_eq!(count_text(&app), "count=1");
+
+    let report = app
+        .dispatch_intent(Intent::keydown(
+            writer,
+            Key::Character('k'),
+            Modifiers::default(),
+        ))
+        .expect("second keydown turn");
+    assert!(report.changed(), "the second visible write changes again");
+    assert_eq!(count_text(&app), "count=2");
+}
+
+#[test]
+fn a_direct_keydown_reports_the_same_target_and_change_as_the_routed_path() {
+    let target = Rc::new(Cell::new(None));
+    let mut app = Runtime::new();
+    app.mount({
+        let target = target.clone();
+        move || view! { <KeyWriter target={target.clone()} /> }
+    })
+    .expect("mount");
+    let writer = app
+        .presentation()
+        .expect("snapshot")
+        .find_label("writer")
+        .expect("writer")
+        .id();
+    app.focus_node(writer).expect("focus the writer");
+
+    let direct = app
+        .keydown_node(writer, Key::Character('k'))
+        .expect("direct keydown turn");
+    assert_eq!(
+        target.get(),
+        Some(EventTarget::Node(writer)),
+        "the direct primitive targets the dispatched node"
+    );
+    assert!(
+        direct.changed(),
+        "the direct primitive reports the handler's visible write"
+    );
+    assert_eq!(count_text(&app), "count=1");
+
+    let routed = app
+        .dispatch_intent(Intent::keydown(
+            writer,
+            Key::Character('k'),
+            Modifiers::default(),
+        ))
+        .expect("routed keydown turn");
+    assert_eq!(
+        target.get(),
+        Some(EventTarget::Node(writer)),
+        "the routed path targets the routed node"
+    );
+    assert!(
+        routed.changed(),
+        "the routed path reports the same visible write"
+    );
+    assert_eq!(count_text(&app), "count=2");
+}
+
+#[component]
+fn KeyWriter(target: Rc<Cell<Option<EventTarget>>>) -> MountResult<MountPlan> {
+    let count = signal(0_i32);
+    let shown = memo(move || format!("count={}", count.get()));
+    let seen = target;
+    view! {
+        <view>
+            <text aria:label="count">{shown}</text>
+            <button
+                aria:label="writer"
+                on:keydown={move |event: &mut KeyEvent| {
+                    seen.set(Some(event.target()));
+                    count.set(count.get() + 1);
+                }}
+            >"Writer"</button>
+        </view>
+    }
+}
+
+#[test]
+fn a_direct_keydown_without_writes_reports_no_change() {
+    let mut app = Runtime::new();
+    app.mount(|| {
+        view! {
+            <view>
+                <button
+                    aria:label="idle"
+                    on:keydown={move |_event: &mut KeyEvent| {}}
+                >"Idle"</button>
+            </view>
+        }
+    })
+    .expect("mount");
+    let idle = app
+        .presentation()
+        .expect("snapshot")
+        .find_label("idle")
+        .expect("idle")
+        .id();
+
+    let report = app
+        .keydown_node(idle, Key::Character('k'))
+        .expect("direct keydown turn");
+    assert!(
+        !report.changed(),
+        "a handler with no writes commits no presentation change"
+    );
+    assert!(!report.reveal().needs_reveal());
+}
+
+#[test]
+fn an_unhandled_keydown_reports_no_change() {
+    let mut app = Runtime::new();
+    app.mount(|| view! { <view><button aria:label="plain">"Plain"</button></view> })
+        .expect("mount");
+    let plain = app
+        .presentation()
+        .expect("snapshot")
+        .find_label("plain")
+        .expect("plain")
+        .id();
+
+    let report = app
+        .dispatch_intent(Intent::keydown(plain, Key::Escape, Modifiers::default()))
+        .expect("keydown turn");
+    assert!(!report.changed(), "an unhandled key commits no revision");
+    assert!(!report.reveal().needs_reveal());
+}
+
+#[test]
+fn a_window_keydown_with_focus_targets_the_focused_node() {
+    let target = Rc::new(Cell::new(None));
+    let mut app = Runtime::new();
+    app.declare_windows({
+        let target = target.clone();
+        move |catalog| {
+            let target = target.clone();
+            catalog.window(WindowSpec::new("main").primary(), move |_| {
+                let target = target.clone();
+                view! {
+                    <view>
+                        <button
+                            aria:label="focused"
+                            on:keydown={move |event: &mut KeyEvent| {
+                                target.set(Some(event.target()));
+                            }}
+                        >"Focused"</button>
+                        <button aria:label="second">"Second"</button>
+                    </view>
+                }
+            })
+        }
+    })
+    .expect("declare the window");
+    let window = app.show("main").expect("show the window");
+    let focused = app
+        .presentation_of(window)
+        .expect("snapshot")
+        .find_label("focused")
+        .expect("focused")
+        .id();
+    app.focus_node(focused).expect("focus the button");
+
+    let report = app
+        .dispatch_intent(Intent::keydown_window(
+            window,
+            Key::Character('k'),
+            Modifiers::default(),
+        ))
+        .expect("window keydown turn");
+    assert_eq!(
+        target.get(),
+        Some(EventTarget::Node(focused)),
+        "a window-target keydown exposes the focused node as the target"
+    );
+    assert!(
+        !report.changed(),
+        "recording a target changes no presentation"
+    );
+}
+
+#[test]
+fn a_window_keydown_without_focus_targets_the_window() {
+    let target = Rc::new(Cell::new(None));
+    let mut app = Runtime::new();
+    app.declare_windows({
+        let target = target.clone();
+        move |catalog| {
+            let target = target.clone();
+            catalog.window(WindowSpec::new("main").primary(), move |window| {
+                let target = target.clone();
+                window
+                    .on_keydown(move |event: &mut KeyEvent| {
+                        target.set(Some(event.target()));
+                        HandlerOutcome::Ok
+                    })
+                    .expect("register the window keydown");
+                view! { <view><button aria:label="only">"Only"</button></view> }
+            })
+        }
+    })
+    .expect("declare the window");
+    let window = app.show("main").expect("show the window");
+
+    let report = app
+        .dispatch_intent(Intent::keydown_window(
+            window,
+            Key::Enter,
+            Modifiers::default(),
+        ))
+        .expect("window keydown turn");
+    assert_eq!(
+        target.get(),
+        Some(EventTarget::Window(window)),
+        "Window is the fallback target only when no node has focus"
+    );
+    assert!(!report.changed());
+}
+
+#[test]
+fn a_window_tab_move_reports_changed_and_its_focus_reveal() {
+    let mut app = Runtime::new();
+    app.declare_windows(|catalog| {
+        catalog.window(WindowSpec::new("main").primary(), |_| {
+            view! {
+                <view>
+                    <button aria:label="first">"First"</button>
+                    <button aria:label="second">"Second"</button>
+                </view>
+            }
+        })
+    })
+    .expect("declare the window");
+    let window = app.show("main").expect("show the window");
+    app.focus("first").expect("focus first");
+
+    let report = app
+        .dispatch_intent(Intent::keydown_window(
+            window,
+            Key::Tab,
+            Modifiers::default(),
+        ))
+        .expect("tab turn");
+    assert!(
+        report.changed(),
+        "a Tab that moves focus commits a presentation change"
+    );
+    assert!(
+        report.reveal().focus_changed(),
+        "the same Tab reports the focus reveal"
+    );
+    let snapshot = app.presentation_of(window).expect("snapshot");
+    assert_eq!(
+        snapshot
+            .focus()
+            .and_then(|focus| snapshot.node(focus))
+            .and_then(|element| element.label()),
+        Some("second"),
+        "the committed frame carries the moved focus"
+    );
+}
+
+/// 唯一的可聚焦控件已经持有焦点：Tab 的遍历默认不移动焦点，但它在自己的
+/// 收尾里提交了 keydown handler 的可见写入。外层 keydown 收尾看不到
+/// revision 差，changed 仍必须报告这次已提交的写入。
+#[component]
+fn TabWriterHost() -> MountResult<MountPlan> {
+    let count = signal(0_i32);
+    let shown = memo(move || format!("count={}", count.get()));
+    view! {
+        <view>
+            <text aria:label="count">{shown}</text>
+            <button
+                aria:label="only"
+                on:keydown={move |_event: &mut KeyEvent| count.set(count.get() + 1)}
+            >"Only"</button>
+        </view>
+    }
+}
+
+#[test]
+fn a_window_tab_that_keeps_focus_reports_the_committed_keydown_write() {
+    let mut app = Runtime::new();
+    app.declare_windows(|catalog| {
+        catalog.window(WindowSpec::new("main").primary(), |_| {
+            view! { <TabWriterHost /> }
+        })
+    })
+    .expect("declare the window");
+    let window = app.show("main").expect("show the window");
+    app.focus("only").expect("focus the only control");
+
+    let report = app
+        .dispatch_intent(Intent::keydown_window(
+            window,
+            Key::Tab,
+            Modifiers::default(),
+        ))
+        .expect("tab turn");
+    assert!(
+        report.changed(),
+        "the traversal default committed the handler's visible write even though focus stayed"
+    );
+    assert_eq!(count_text(&app), "count=1");
+    let snapshot = app.presentation_of(window).expect("snapshot");
+    assert_eq!(
+        snapshot
+            .focus()
+            .and_then(|focus| snapshot.node(focus))
+            .and_then(|element| element.label()),
+        Some("only"),
+        "the committed frame keeps the only control focused"
+    );
+}
+
+#[component]
+fn ControlledEnterWriter() -> MountResult<MountPlan> {
+    let status = signal(String::from("idle"));
+    let shown = memo(move || status.get());
+    let checked = signal(false);
+    view! {
+        <view>
+            <text aria:label="status">{shown}</text>
+            <checkbox
+                aria:label="gate"
+                checked={checked}
+                on:keydown={move |_event: &mut KeyEvent| status.set(String::from("changed"))}
+            />
+        </view>
+    }
+}
+
+#[test]
+fn an_enter_default_reports_the_keydown_handler_write_on_a_controlled_checkbox() {
+    let mut app = Runtime::new();
+    app.mount(|| view! { <ControlledEnterWriter /> })
+        .expect("mount");
+    let gate = app
+        .presentation()
+        .expect("snapshot")
+        .find_label("gate")
+        .expect("gate")
+        .id();
+
+    let report = app
+        .dispatch_intent(Intent::keydown(gate, Key::Enter, Modifiers::default()))
+        .expect("node-target Enter turn");
+    assert!(
+        report.changed(),
+        "the nested change turn committed the keydown handler's visible write"
+    );
+    assert_eq!(app.texts(), ["changed"]);
+    assert_eq!(
+        app.checked("gate"),
+        Some(false),
+        "the checked binding remains authoritative"
+    );
+
+    let mut app = Runtime::new();
+    app.declare_windows(|catalog| {
+        catalog.window(WindowSpec::new("main").primary(), |_| {
+            view! { <ControlledEnterWriter /> }
+        })
+    })
+    .expect("declare the window");
+    let window = app.show("main").expect("show the window");
+    app.focus("gate").expect("focus the checkbox");
+    let report = app
+        .dispatch_intent(Intent::keydown_window(
+            window,
+            Key::Enter,
+            Modifiers::default(),
+        ))
+        .expect("window-target Enter turn");
+    assert!(
+        report.changed(),
+        "the window-target Enter turn also reports the committed handler write"
+    );
+    assert_eq!(app.texts(), ["changed"]);
+    assert_eq!(app.checked("gate"), Some(false));
+}
+
+/// 多跳 memo 链：`signal → memo → … → binding`。中间跳只有在自己重算出
+/// 不同值时传播；写入证据必须跟到收尾 flush 之后才能看见它们。
+fn chained_count(count: Signal<i32>, depth: u8) -> Memo<String> {
+    let mut text = memo(move || format!("count={}", count.get()));
+    for _ in 1..depth {
+        let previous = text;
+        text = memo(move || previous.get());
+    }
+    text
+}
+
+#[component]
+fn TabChainWriter(depth: u8) -> MountResult<MountPlan> {
+    let count = signal(0_i32);
+    let shown = chained_count(count, depth);
+    view! {
+        <view>
+            <text aria:label="count">{shown}</text>
+            <button
+                aria:label="only"
+                on:keydown={move |_event: &mut KeyEvent| count.set(count.get() + 1)}
+            >"Only"</button>
+        </view>
+    }
+}
+
+#[test]
+fn a_window_tab_write_through_two_and_three_memo_hops_reports_changed() {
+    for depth in [2_u8, 3] {
+        let mut app = Runtime::new();
+        app.declare_windows({
+            move |catalog| {
+                catalog.window(WindowSpec::new("main").primary(), move |_| {
+                    view! { <TabChainWriter depth={depth} /> }
+                })
+            }
+        })
+        .expect("declare the window");
+        let window = app.show("main").expect("show the window");
+        app.focus("only").expect("focus the only control");
+
+        let report = app
+            .dispatch_intent(Intent::keydown_window(
+                window,
+                Key::Tab,
+                Modifiers::default(),
+            ))
+            .expect("tab turn");
+        assert!(
+            report.changed(),
+            "the traversal default committed the {depth}-hop handler write"
+        );
+        assert_eq!(count_text(&app), "count=1");
+    }
+}
+
+/// 受控复选框的 Enter 默认在自己的 change turn 里提交一次 revision；keydown
+/// 处理器只写没有绑定读取的内部信号。写入证据必须保持为空，changed 沉默。
+#[component]
+fn ControlledEnterUnobservedWriter() -> MountResult<MountPlan> {
+    let checked = signal(false);
+    let unobserved = signal(0_i32);
+    view! {
+        <checkbox
+            aria:label="gate"
+            checked={checked}
+            on:keydown={move |_event: &mut KeyEvent| unobserved.set(unobserved.get() + 1)}
+        />
+    }
+}
+
+#[test]
+fn a_keydown_handler_write_with_no_mounted_consumer_reports_no_change() {
+    let mut app = Runtime::new();
+    app.mount(|| view! { <ControlledEnterUnobservedWriter /> })
+        .expect("mount");
+    let gate = app
+        .presentation()
+        .expect("snapshot")
+        .find_label("gate")
+        .expect("gate")
+        .id();
+    let revision = app.presentation_revision();
+
+    let report = app
+        .dispatch_intent(Intent::keydown(gate, Key::Enter, Modifiers::default()))
+        .expect("node-target Enter turn");
+    assert_ne!(
+        app.presentation_revision(),
+        revision,
+        "the controlled local default still commits a revision"
+    );
+    assert!(
+        !report.changed(),
+        "the keydown handler's unobserved write is not presentation evidence"
+    );
+    assert_eq!(app.checked("gate"), Some(false));
+}
+
+#[component]
+fn NodeTargetHost(target: Rc<Cell<Option<EventTarget>>>) -> MountResult<MountPlan> {
+    view! {
+        <view>
+            <button aria:label="focused">"Focused"</button>
+            <button
+                aria:label="routed"
+                on:keydown={move |event: &mut KeyEvent| {
+                    target.set(Some(event.target()));
+                }}
+            >"Routed"</button>
+        </view>
+    }
+}
+
+#[test]
+fn a_node_target_keydown_keeps_the_dispatched_node_when_another_node_has_focus() {
+    let target = Rc::new(Cell::new(None));
+    let mut app = Runtime::new();
+    app.mount({
+        let target = target.clone();
+        move || view! { <NodeTargetHost target={target.clone()} /> }
+    })
+    .expect("mount");
+    let focused = app
+        .presentation()
+        .expect("snapshot")
+        .find_label("focused")
+        .expect("focused")
+        .id();
+    let routed = app
+        .presentation()
+        .expect("snapshot")
+        .find_label("routed")
+        .expect("routed")
+        .id();
+    app.focus_node(focused).expect("focus the other node");
+
+    let report = app
+        .dispatch_intent(Intent::keydown(
+            routed,
+            Key::Character('k'),
+            Modifiers::default(),
+        ))
+        .expect("node-target keydown turn");
+    assert_eq!(
+        target.get(),
+        Some(EventTarget::Node(routed)),
+        "a node-target routed keydown targets the dispatched node, not the focused node"
+    );
+    assert!(
+        !report.changed(),
+        "recording a target changes no presentation"
+    );
+}
+
+#[component]
+fn RoutedDraft() -> MountResult<MountPlan> {
+    let value = signal(String::from("abc"));
+    view! {
+        <text-input
+            aria:label="draft"
+            value={value}
+            on:input={move |next: String| value.set(next)}
+        />
+    }
+}
+
+#[test]
+fn a_routed_no_op_backspace_and_delete_report_no_change() {
+    let mut app = Runtime::new();
+    app.mount(|| view! { <RoutedDraft /> }).expect("mount");
+    let input = app
+        .presentation()
+        .expect("snapshot")
+        .find_label("draft")
+        .expect("draft")
+        .id();
+    app.focus("draft").expect("focus the input");
+    app.set_caret_node(input, 0).expect("caret at the start");
+
+    let report = app
+        .dispatch_intent(Intent::keydown(input, Key::Backspace, Modifiers::default()))
+        .expect("backspace at the start is a no-op");
+    assert!(
+        !report.changed(),
+        "a reducer no-op does not commit a presentation revision"
+    );
+    assert!(
+        !report.reveal().needs_reveal(),
+        "a rejected reducer moves no caret"
+    );
+
+    app.set_caret_node(input, 3).expect("caret at the end");
+    let report = app
+        .dispatch_intent(Intent::keydown(input, Key::Delete, Modifiers::default()))
+        .expect("delete at the end is a no-op");
+    assert!(
+        !report.changed(),
+        "a reducer no-op does not commit a presentation revision"
+    );
+    assert!(!report.reveal().needs_reveal());
+
+    let report = app
+        .dispatch_intent(Intent::keydown(input, Key::Backspace, Modifiers::default()))
+        .expect("a real backspace");
+    assert!(
+        report.changed(),
+        "a real edit commits the presentation revision"
+    );
+    assert!(
+        report.reveal().caret_changed(),
+        "the real edit reports the moved caret"
+    );
+}
+
+/// 一次性的 Memo 阶段写故障：第一次 keydown 读到故障 memo，随后被清除；
+/// Arrow 默认只移动本地 caret，收尾在值阶段之前停住。
+#[component]
+fn ArrowFaultOnce(armed: Rc<Cell<bool>>) -> MountResult<MountPlan> {
+    let sink = signal(0_i32);
+    let lazy = memo(move || {
+        sink.set(1);
+        1_i32
+    });
+    view! {
+        <text-input
+            aria:label="arrow-once"
+            value={once(String::from("ab"))}
+            on:keydown={move |_event: &mut KeyEvent| {
+                if armed.get() {
+                    let _ = lazy.get();
+                }
+            }}
+        />
+    }
+}
+
+#[test]
+fn a_failed_arrow_move_does_not_turn_the_caret_round_trip_into_a_change() {
+    let armed = Rc::new(Cell::new(true));
+    let mut app = Runtime::new();
+    app.mount({
+        let armed = armed.clone();
+        move || view! { <ArrowFaultOnce armed={armed} /> }
+    })
+    .expect("mount");
+    let input = app
+        .presentation()
+        .expect("snapshot")
+        .find_label("arrow-once")
+        .expect("input")
+        .id();
+    app.focus("arrow-once").expect("focus the input");
+    app.set_caret_node(input, 2).expect("caret at the end");
+    assert_eq!(app.caret("arrow-once"), Some(2));
+
+    let report = app
+        .dispatch_intent(Intent::keydown(input, Key::ArrowLeft, Modifiers::default()))
+        .expect("the pre-refresh fault is contained");
+    assert_eq!(
+        report.errors(),
+        [TurnError::Reactive(ReactiveError::Context {
+            operation: "Signal::set",
+            phase: Phase::Memo,
+        })],
+        "the handler's Memo fault is the keydown turn's typed error"
+    );
+    assert!(
+        !report.changed(),
+        "the unpublished caret move publishes no change"
+    );
+    assert!(
+        !report.reveal().needs_reveal(),
+        "the unpublished caret move requests no reveal"
+    );
+    assert_eq!(
+        app.caret("arrow-once"),
+        Some(2),
+        "the local caret returns to the committed position"
+    );
+
+    // 回到已提交位置的第二次移动：v5 的本地 caret 恢复让这一 turn 不再提交
+    // 未发布的 caret；已提交影子相同使 changed/reveal 保持静默。若基线停在
+    // 未发布的 caret 1，收尾会提交一份等值帧，旧 live probe 会谎报 caret 显露。
+    armed.set(false);
+    let report = app
+        .dispatch_intent(Intent::keydown(
+            input,
+            Key::ArrowRight,
+            Modifiers::default(),
+        ))
+        .expect("the retried keydown turn");
+    assert!(
+        !report.changed(),
+        "moving back to the committed caret is not a presentation change"
+    );
+    assert!(
+        !report.reveal().needs_reveal(),
+        "an identical committed frame requests no reveal"
+    );
+    assert_eq!(app.caret("arrow-once"), Some(2));
+    assert_eq!(
+        app.presentation()
+            .expect("snapshot")
+            .find_label("arrow-once")
+            .expect("input")
+            .edit()
+            .expect("edit state")
+            .caret(),
+        2,
+        "the committed frame keeps the pre-turn caret"
+    );
+}
+
+#[test]
+fn a_direct_keydown_after_a_failed_arrow_move_reports_no_change() {
+    let armed = Rc::new(Cell::new(true));
+    let mut app = Runtime::new();
+    app.mount({
+        let armed = armed.clone();
+        move || view! { <ArrowFaultOnce armed={armed.clone()} /> }
+    })
+    .expect("mount");
+    let input = app
+        .presentation()
+        .expect("snapshot")
+        .find_label("arrow-once")
+        .expect("input")
+        .id();
+    app.focus("arrow-once").expect("focus the input");
+    app.set_caret_node(input, 2).expect("caret at the end");
+
+    let failed = app
+        .dispatch_intent(Intent::keydown(input, Key::ArrowLeft, Modifiers::default()))
+        .expect("the pre-refresh fault is contained");
+    assert!(
+        !failed.changed(),
+        "the unpublished caret move publishes nothing"
+    );
+    assert_eq!(app.caret("arrow-once"), Some(2));
+
+    // 失败的默认只把本地 caret 恢复到已提交位置；树的脏标记也必须一并
+    // 回滚，否则下一次直接 keydown 的收尾会提交一棵与 turn 前相同的树。
+    // 已提交影子相同使那次提交不谎报 changed，但会推进 revision；这里固定
+    // 无关 keydown 连 revision 都不推进。
+    armed.set(false);
+    let revision = app.presentation_revision();
+    let report = app
+        .keydown_node(input, Key::Function(5))
+        .expect("an unrelated direct key");
+    assert!(
+        !report.changed(),
+        "a direct keydown on the restored frame commits no change"
+    );
+    assert!(
+        !report.reveal().needs_reveal(),
+        "a restored frame requests no reveal"
+    );
+    assert_eq!(
+        app.presentation_revision(),
+        revision,
+        "a direct keydown on the restored frame commits no identical revision"
+    );
+    assert_eq!(app.caret("arrow-once"), Some(2));
+    assert_eq!(
+        app.presentation()
+            .expect("snapshot")
+            .find_label("arrow-once")
+            .expect("input")
+            .edit()
+            .expect("edit state")
+            .caret(),
+        2,
+        "the committed frame keeps the pre-turn caret"
+    );
+}
+
+/// 路由 keydown 的 handler 先写入模型值，再读一个在 Memo 阶段写入的
+/// 故障 memo：收尾在值阶段之前停住，模型写入了新值但呈现仍是旧帧。
+#[component]
+fn DeferredModelWrite(armed: Rc<Cell<bool>>) -> MountResult<MountPlan> {
+    let value = signal(String::from("ab"));
+    let sink = signal(0_i32);
+    let lazy = memo(move || {
+        sink.set(1);
+        1_i32
+    });
+    view! {
+        <text-input
+            aria:label="deferred"
+            value={value}
+            on:input={move |next: String| value.set(next)}
+            on:keydown={move |_event: &mut KeyEvent| {
+                if armed.get() {
+                    value.set(String::from("xy"));
+                    let _ = lazy.get();
+                }
+            }}
+        />
+    }
+}
+
+#[test]
+fn a_routed_keydown_publishes_a_deferred_model_write_as_a_change() {
+    let armed = Rc::new(Cell::new(true));
+    let mut app = Runtime::new();
+    app.mount({
+        let armed = armed.clone();
+        move || view! { <DeferredModelWrite armed={armed.clone()} /> }
+    })
+    .expect("mount");
+    let input = app
+        .presentation()
+        .expect("snapshot")
+        .find_label("deferred")
+        .expect("input")
+        .id();
+    app.focus("deferred").expect("focus the input");
+
+    let first = app
+        .dispatch_intent(Intent::keydown(
+            input,
+            Key::Character('k'),
+            Modifiers::default(),
+        ))
+        .expect("the pre-refresh Memo fault is contained");
+    assert!(!first.changed(), "the pre-refresh fault publishes no frame");
+    assert_eq!(
+        app.presentation()
+            .expect("snapshot")
+            .find_label("deferred")
+            .expect("input")
+            .text_value(),
+        Some("ab"),
+        "the failed turn keeps the committed editor text"
+    );
+
+    // 下一 turn 的值阶段才发布上一 turn 的模型写入（ab → xy）。提交的是
+    // 编辑器的文本值，而 RevealProbe 里没有值，帧探针必须包含它。
+    armed.set(false);
+    let report = app
+        .dispatch_intent(Intent::keydown(
+            input,
+            Key::Character('j'),
+            Modifiers::default(),
+        ))
+        .expect("the deferred write settles");
+    assert!(
+        report.changed(),
+        "a value-stage commit that changes the editor text is a presentation change"
+    );
+    assert_eq!(
+        app.presentation()
+            .expect("snapshot")
+            .find_label("deferred")
+            .expect("input")
+            .text_value(),
+        Some("xy"),
+        "the committed frame carries the deferred model write"
+    );
+    assert_eq!(
+        app.caret("deferred"),
+        Some(0),
+        "the external replacement clamps the local caret, it does not move it to the end"
+    );
+    assert!(
+        !report.reveal().needs_reveal(),
+        "a value-only publish moves no focus, caret or preedit"
+    );
+}
+
+/// 焦点停在按钮上，keydown 却按节点目标路由到文本输入：End 默认移动并
+/// 提交的是被路由输入的 caret，不是焦点元素的探针。
+#[component]
+fn FocusedButtonAndRoutedInput() -> MountResult<MountPlan> {
+    let value = signal(String::from("ab"));
+    view! {
+        <view>
+            <button aria:label="holder">"Holder"</button>
+            <text-input
+                aria:label="routed-end"
+                value={value}
+                on:input={move |next: String| value.set(next)}
+            />
+        </view>
+    }
+}
+
+#[test]
+fn a_node_target_end_default_reports_the_routed_input_caret() {
+    let mut app = Runtime::new();
+    app.mount(|| view! { <FocusedButtonAndRoutedInput /> })
+        .expect("mount");
+    let input = app
+        .presentation()
+        .expect("snapshot")
+        .find_label("routed-end")
+        .expect("input")
+        .id();
+    app.focus("holder").expect("focus the button");
+    assert_eq!(app.caret("routed-end"), Some(0));
+
+    let report = app
+        .dispatch_intent(Intent::keydown(input, Key::End, Modifiers::default()))
+        .expect("the node-target End default");
+    assert!(
+        report.changed(),
+        "the routed input's committed caret move is a presentation change"
+    );
+    assert!(
+        report.reveal().caret_changed(),
+        "the routed input reports its committed caret move"
+    );
+    assert!(
+        !report.reveal().focus_changed(),
+        "the node-target default does not move focus"
+    );
+    assert_eq!(app.caret("routed-end"), Some(2));
+    assert_eq!(
+        app.presentation()
+            .expect("snapshot")
+            .find_label("routed-end")
+            .expect("input")
+            .edit()
+            .expect("edit state")
+            .caret(),
+        2,
+        "the committed frame carries the routed caret"
+    );
+}
+
+/// 焦点输入在 keydown 里写入模型值，随后读到故障 memo：收尾在值阶段
+/// 之前停住。下一 turn 的路由 keydown 落在同树的兄弟按钮上，值阶段才
+/// 发布这次写入；已提交帧在命中元素之外变化，报告必须置位。
+#[component]
+fn DeferredModelWriteSibling(armed: Rc<Cell<bool>>) -> MountResult<MountPlan> {
+    let value = signal(String::from("ab"));
+    let sink = signal(0_i32);
+    let lazy = memo(move || {
+        sink.set(1);
+        1_i32
+    });
+    view! {
+        <view>
+            <text-input
+                aria:label="deferred-sibling"
+                value={value}
+                on:input={move |next: String| value.set(next)}
+                on:keydown={move |_event: &mut KeyEvent| {
+                    if armed.get() {
+                        value.set(String::from("xy"));
+                        let _ = lazy.get();
+                    }
+                }}
+            />
+            <button aria:label="deferred-idle">"Idle"</button>
+        </view>
+    }
+}
+
+#[test]
+fn a_sibling_routed_keydown_reports_the_deferred_value_publish() {
+    let armed = Rc::new(Cell::new(true));
+    let mut app = Runtime::new();
+    app.mount({
+        let armed = armed.clone();
+        move || view! { <DeferredModelWriteSibling armed={armed.clone()} /> }
+    })
+    .expect("mount");
+    let snapshot = app.presentation().expect("snapshot");
+    let input = snapshot.find_label("deferred-sibling").expect("input").id();
+    let idle = snapshot.find_label("deferred-idle").expect("idle").id();
+    app.focus("deferred-sibling").expect("focus the input");
+
+    let first = app
+        .dispatch_intent(Intent::keydown(
+            input,
+            Key::Character('k'),
+            Modifiers::default(),
+        ))
+        .expect("the pre-refresh Memo fault is contained");
+    assert!(!first.changed(), "the pre-refresh fault publishes no frame");
+    assert_eq!(
+        app.presentation()
+            .expect("snapshot")
+            .find_label("deferred-sibling")
+            .expect("input")
+            .text_value(),
+        Some("ab"),
+        "the failed turn keeps the committed editor text"
+    );
+
+    // 值阶段在下一 turn 的收尾里才发布上一 turn 的模型写入（ab → xy）。
+    // 被路由的是同树的兄弟按钮：命中元素自己的帧没有变化，比较必须覆盖
+    // 整棵树的已提交帧。
+    armed.set(false);
+    let report = app
+        .dispatch_intent(Intent::keydown(
+            idle,
+            Key::Character('j'),
+            Modifiers::default(),
+        ))
+        .expect("the deferred write settles");
+    assert!(
+        report.is_ok(),
+        "the settling turn reports no error: {:?}",
+        report.errors()
+    );
+    assert!(
+        report.changed(),
+        "a value-stage publish outside the routed element is a presentation change"
+    );
+    assert!(
+        !report.reveal().needs_reveal(),
+        "a value-only publish moves no focus, caret or preedit"
+    );
+    assert_eq!(
+        app.presentation()
+            .expect("snapshot")
+            .find_label("deferred-sibling")
+            .expect("input")
+            .text_value(),
+        Some("xy"),
+        "the committed frame carries the deferred model write"
+    );
+    assert_eq!(
+        app.caret("deferred-sibling"),
+        Some(0),
+        "the external replacement clamps the local caret, it does not move it to the end"
+    );
+}
+
+/// 非 panic 的文本编辑在 handler 留下 Memo 故障时保留本地文本：收尾在
+/// 值阶段之前失败，输入没有 value 绑定，本地帧就是未发布的编辑。下一次
+/// 同树兄弟按钮上的路由 keydown 才提交它；已提交的值与 caret 必须报告。
+#[component]
+fn KeptEditFault(armed: Rc<Cell<bool>>) -> MountResult<MountPlan> {
+    let sink = signal(0_i32);
+    let lazy = memo(move || {
+        sink.set(1);
+        1_i32
+    });
+    view! {
+        <view>
+            <text-input
+                aria:label="kept-edit"
+                on:input={move |_next: String| {
+                    if armed.get() {
+                        let _ = lazy.get();
+                    }
+                }}
+            />
+            <button aria:label="kept-idle">"Idle"</button>
+        </view>
+    }
+}
+
+#[test]
+fn a_sibling_routed_keydown_reports_a_kept_text_edit() {
+    let armed = Rc::new(Cell::new(false));
+    let mut app = Runtime::new();
+    app.mount({
+        let armed = armed.clone();
+        move || view! { <KeptEditFault armed={armed.clone()} /> }
+    })
+    .expect("mount");
+    let snapshot = app.presentation().expect("snapshot");
+    let input = snapshot.find_label("kept-edit").expect("input").id();
+    let idle = snapshot.find_label("kept-idle").expect("idle").id();
+    app.focus("kept-edit").expect("focus the input");
+    app.type_text_node(input, "ab").expect("type the base text");
+    assert_eq!(app.caret("kept-edit"), Some(2));
+    // 固定已提交快照：失败的编辑不推进 revision，缓存保持这一帧。
+    assert_eq!(
+        app.presentation()
+            .expect("snapshot")
+            .find_label("kept-edit")
+            .expect("input")
+            .text_value(),
+        Some("ab")
+    );
+
+    armed.set(true);
+    let failed = app
+        .type_text_node(input, "X")
+        .expect("the pre-refresh fault is contained");
+    assert!(!failed.changed(), "the failed finalize publishes no edit");
+    assert!(
+        !failed.reveal().needs_reveal(),
+        "the unpublished edit requests no reveal"
+    );
+    assert_eq!(
+        app.presentation()
+            .expect("snapshot")
+            .find_label("kept-edit")
+            .expect("input")
+            .text_value(),
+        Some("ab"),
+        "the committed frame keeps the pre-turn text"
+    );
+    assert_eq!(
+        app.caret("kept-edit"),
+        Some(3),
+        "the unbound input keeps the unpublished local edit"
+    );
+
+    // 未发布的编辑留在本地：下一次落在兄弟按钮上的无 handler keydown
+    // 才提交它。
+    armed.set(false);
+    let report = app
+        .dispatch_intent(Intent::keydown(
+            idle,
+            Key::Character('j'),
+            Modifiers::default(),
+        ))
+        .expect("the kept edit settles");
+    assert!(
+        report.changed(),
+        "the committing turn reports the kept text edit"
+    );
+    assert!(
+        report.reveal().caret_changed(),
+        "the kept edit moved the committed caret"
+    );
+    assert!(
+        !report.reveal().composition_changed(),
+        "a text edit is not a composition change"
+    );
+    assert_eq!(
+        app.presentation()
+            .expect("snapshot")
+            .find_label("kept-edit")
+            .expect("input")
+            .text_value(),
+        Some("abX"),
+        "the committed frame carries the kept edit"
+    );
+    assert_eq!(app.caret("kept-edit"), Some(3));
+    assert_eq!(
+        app.presentation()
+            .expect("snapshot")
+            .find_label("kept-edit")
+            .expect("input")
+            .edit()
+            .expect("edit state")
+            .caret(),
+        3,
+        "the committed frame carries the kept caret"
+    );
+}
+
+thread_local! {
+    /// 一次性 Show 工厂故障开关；分支工厂在运行时的结构阶段读取。
+    static RETRY_BRANCH_FAILS: Cell<bool> = const { Cell::new(false) };
+}
+
+/// 一次即失败的 Show 分支工厂；开关由测试清除。
+#[component]
+fn RetryBranch() -> MountResult<MountPlan> {
+    if RETRY_BRANCH_FAILS.with(Cell::get) {
+        return Err(MountError::Component("retry boom"));
+    }
+    view! { <text aria:label="retry-branch">"Branch"</text> }
+}
+
+/// keydown 处理器打开 Show 触发；收尾的结构阶段真正运行到分支工厂。工厂
+/// 第一次失败时旧分支保持挂载，结构节点留给之后的收尾重试。
+#[component]
+fn FaultedShowRetry(armed: Rc<Cell<bool>>) -> MountResult<MountPlan> {
+    let open = signal(false);
+    view! {
+        <view>
+            <button
+                aria:label="show-toggle"
+                on:keydown={move |_event: &mut KeyEvent| {
+                    if armed.get() {
+                        open.set(true);
+                    }
+                }}
+            >"Toggle"</button>
+            <button aria:label="show-idle">"Idle"</button>
+            <Show when={open}><RetryBranch /></Show>
+        </view>
+    }
+}
+
+#[test]
+fn a_sibling_routed_keydown_reports_a_retried_show_branch() {
+    let armed = Rc::new(Cell::new(true));
+    let mut app = Runtime::new();
+    app.mount({
+        let armed = armed.clone();
+        move || view! { <FaultedShowRetry armed={armed.clone()} /> }
+    })
+    .expect("mount");
+    let snapshot = app.presentation().expect("snapshot");
+    let toggle = snapshot.find_label("show-toggle").expect("toggle").id();
+    let idle = snapshot.find_label("show-idle").expect("idle").id();
+    assert!(
+        snapshot.find_label("retry-branch").is_none(),
+        "the branch starts hidden"
+    );
+
+    // 第一次打开：结构阶段运行工厂并失败，旧分支保持挂载，没有新帧。
+    RETRY_BRANCH_FAILS.with(|fail| fail.set(true));
+    let failed = app
+        .dispatch_intent(Intent::keydown(
+            toggle,
+            Key::Character('k'),
+            Modifiers::default(),
+        ))
+        .expect("the failed factory is contained");
+    assert!(
+        failed.errors().iter().any(|error| matches!(
+            error,
+            TurnError::FactoryFailed(MountError::Component("retry boom"))
+        )),
+        "the failed factory is reported: {:?}",
+        failed.errors()
+    );
+    assert!(
+        !failed.changed(),
+        "the rejected branch publishes no new frame"
+    );
+    assert!(
+        !failed.reveal().needs_reveal(),
+        "the rejected branch requests no reveal"
+    );
+    assert!(
+        app.presentation()
+            .expect("snapshot")
+            .find_label("retry-branch")
+            .is_none(),
+        "the committed frame keeps the old structure"
+    );
+
+    // 清掉工厂故障：无 handler 的兄弟 keydown 的收尾重试同一个结构节点，
+    // 挂载分支。结构指纹变化必须报告 changed，即使没有文本帧或焦点移动。
+    RETRY_BRANCH_FAILS.with(|fail| fail.set(false));
+    let report = app
+        .dispatch_intent(Intent::keydown(
+            idle,
+            Key::Character('j'),
+            Modifiers::default(),
+        ))
+        .expect("the retried Show commits");
+    assert!(
+        report.is_ok(),
+        "the retried branch reports no error: {:?}",
+        report.errors()
+    );
+    assert!(
+        report.changed(),
+        "the mounted Show branch is a committed presentation change"
+    );
+    assert!(
+        !report.reveal().needs_reveal(),
+        "mounting a branch moves no focus, caret or preedit"
+    );
+    let snapshot = app.presentation().expect("snapshot");
+    assert!(
+        snapshot.find_label("retry-branch").is_some(),
+        "the committed frame carries the retried branch"
+    );
+}
+
+/// 失败的 change turn 保留未提交的本地复选值（没有 `checked` 绑定可对齐）；
+/// 下一次同树兄弟按钮上的路由 keydown 才提交它。已提交复选值的变化必须
+/// 由真正提交它的 turn 报告。
+#[component]
+fn KeptToggleFault(armed: Rc<Cell<bool>>) -> MountResult<MountPlan> {
+    let sink = signal(0_i32);
+    let lazy = memo(move || {
+        sink.set(1);
+        1_i32
+    });
+    view! {
+        <view>
+            <checkbox
+                aria:label="kept-box"
+                on:change={move |_next: bool| {
+                    if armed.get() {
+                        let _ = lazy.get();
+                    }
+                }}
+            />
+            <button aria:label="kept-box-idle">"Idle"</button>
+        </view>
+    }
+}
+
+#[test]
+fn a_sibling_routed_keydown_reports_a_kept_checkbox_toggle() {
+    let armed = Rc::new(Cell::new(true));
+    let mut app = Runtime::new();
+    app.mount({
+        let armed = armed.clone();
+        move || view! { <KeptToggleFault armed={armed.clone()} /> }
+    })
+    .expect("mount");
+    let snapshot = app.presentation().expect("snapshot");
+    let checkbox = snapshot.find_label("kept-box").expect("box").id();
+    let idle = snapshot.find_label("kept-box-idle").expect("idle").id();
+    assert_eq!(
+        snapshot.find_label("kept-box").expect("box").checked(),
+        Some(false),
+        "the committed frame starts unchecked"
+    );
+
+    let failed = app
+        .change_node(checkbox, true)
+        .expect("the pre-refresh fault is contained");
+    assert!(!failed.changed(), "the failed finalize publishes no toggle");
+    assert!(
+        !failed.reveal().needs_reveal(),
+        "the unpublished toggle requests no reveal"
+    );
+    assert_eq!(
+        app.checked("kept-box"),
+        Some(true),
+        "the failed change keeps the local toggle"
+    );
+    assert_eq!(
+        app.presentation()
+            .expect("snapshot")
+            .find_label("kept-box")
+            .expect("box")
+            .checked(),
+        Some(false),
+        "the cached committed frame stays unchecked"
+    );
+
+    armed.set(false);
+    let report = app
+        .dispatch_intent(Intent::keydown(
+            idle,
+            Key::Character('j'),
+            Modifiers::default(),
+        ))
+        .expect("the kept toggle settles");
+    assert!(
+        report.is_ok(),
+        "the committing turn reports no error: {:?}",
+        report.errors()
+    );
+    assert!(
+        report.changed(),
+        "the committing turn reports the kept checkbox toggle"
+    );
+    assert!(
+        !report.reveal().needs_reveal(),
+        "a checkbox toggle moves no focus, caret or preedit"
+    );
+    let snapshot = app.presentation().expect("snapshot");
+    assert_eq!(
+        snapshot.find_label("kept-box").expect("box").checked(),
+        Some(true),
+        "the committed frame carries the kept toggle"
+    );
+}
+
+/// 跨窗口的未结算模型写入：焦点输入在 keydown 里写入新值后读到故障 memo，
+/// 收尾在值阶段之前停住。之后另一个窗口的 keydown 收尾会刷新所有树并发布
+/// 这次写入；`changed` 描述整次 turn 已提交的呈现，必须报告它。
+#[component]
+fn CrossWindowDeferredInput(
+    value: Signal<String>,
+    armed: Rc<Cell<bool>>,
+) -> MountResult<MountPlan> {
+    let sink = signal(0_i32);
+    let lazy = memo(move || {
+        sink.set(1);
+        1_i32
+    });
+    view! {
+        <text-input
+            aria:label="cross-input"
+            value={value}
+            on:input={move |next: String| value.set(next)}
+            on:keydown={move |_event: &mut KeyEvent| {
+                if armed.get() {
+                    value.set(String::from("xy"));
+                    let _ = lazy.get();
+                }
+            }}
+        />
+    }
+}
+
+#[test]
+fn a_keydown_in_one_window_reports_a_deferred_publish_in_another() {
+    let armed = Rc::new(Cell::new(true));
+    let mut app = Runtime::new();
+    let value = app
+        .setup(|| signal(String::from("ab")))
+        .expect("application setup");
+    app.declare_windows({
+        let armed = armed.clone();
+        move |catalog| {
+            catalog.window(WindowSpec::new("alpha").primary(), |_| {
+                view! { <view><button aria:label="alpha-idle">"Idle"</button></view> }
+            })?;
+            catalog.window(WindowSpec::new("beta"), {
+                let armed = armed.clone();
+                move |_| {
+                    let armed = armed.clone();
+                    view! { <CrossWindowDeferredInput value={value} armed={armed} /> }
+                }
+            })?;
+            Ok(())
+        }
+    })
+    .expect("declare the windows");
+    let alpha = app.show("alpha").expect("show alpha");
+    let beta = app.show("beta").expect("show beta");
+    let input = app
+        .presentation_of(beta)
+        .expect("beta snapshot")
+        .find_label("cross-input")
+        .expect("input")
+        .id();
+    let idle = app
+        .presentation_of(alpha)
+        .expect("alpha snapshot")
+        .find_label("alpha-idle")
+        .expect("idle")
+        .id();
+    app.focus_node(input).expect("focus the beta input");
+
+    let failed = app
+        .dispatch_intent(Intent::keydown(
+            input,
+            Key::Character('k'),
+            Modifiers::default(),
+        ))
+        .expect("the pre-refresh Memo fault is contained");
+    assert!(!failed.changed(), "the failed turn publishes no frame");
+    assert_eq!(
+        app.presentation_of(beta)
+            .expect("beta snapshot")
+            .find_label("cross-input")
+            .expect("input")
+            .text_value(),
+        Some("ab"),
+        "the failed turn keeps beta's committed text"
+    );
+
+    // alpha 的 keydown 收尾刷新所有树，beta 的值阶段才发布 ab → xy。
+    armed.set(false);
+    let report = app
+        .dispatch_intent(Intent::keydown(
+            idle,
+            Key::Character('j'),
+            Modifiers::default(),
+        ))
+        .expect("the deferred write settles");
+    assert!(
+        report.changed(),
+        "a committed frame in another window is part of this turn's presentation"
+    );
+    assert!(
+        !report.reveal().needs_reveal(),
+        "a value-only publish in another window requests no reveal"
+    );
+    assert_eq!(
+        app.presentation_of(beta)
+            .expect("beta snapshot")
+            .find_label("cross-input")
+            .expect("input")
+            .text_value(),
+        Some("xy"),
+        "beta's committed frame carries the deferred write"
+    );
+}
+
+/// 窗口化 `For` 的行带元数据：keydown 处理器插入新行后留下 Memo 故障，
+/// 失败 turn 不运行结构阶段。下一次兄弟 keydown 的收尾重算行集：已挂载
+/// 窗口不变，但总行数与底部 spacer 高度变化，行带是已提交呈现的一部分。
+#[component]
+fn WindowedGrowFault(store: Store, armed: Rc<Cell<bool>>) -> MountResult<MountPlan> {
+    // 直接以 Signal<RowSet> 为行集来源：写入命中 For 的结构消费者（本 turn
+    // 记入写入证据），收尾重试本身不经过 memo 跳，只由结构指纹报告。
+    let rows = signal(store.rows(Filter::All));
+    let sink = signal(0_i32);
+    let lazy = memo(move || {
+        sink.set(1);
+        1_i32
+    });
+    let seed = move || {
+        let mut transaction = Transaction::new();
+        for index in 0..30 {
+            transaction = transaction.write(store.insert(format!("r{index}")));
+        }
+        let _ = transaction.finish();
+        rows.set(store.rows(Filter::All));
+    };
+    view! {
+        <view>
+            <button aria:label="grow-seed" on:click={move || seed()}>"Seed"</button>
+            <button
+                aria:label="grow-fault"
+                on:keydown={move |_event: &mut KeyEvent| {
+                    if armed.get() {
+                        let mut transaction = Transaction::new();
+                        for index in 0..5 {
+                            transaction = transaction.write(store.insert(format!("n{index}")));
+                        }
+                        let _ = transaction.finish();
+                        rows.set(store.rows(Filter::All));
+                        let _ = lazy.get();
+                    }
+                }}
+            >"Grow"</button>
+            <button aria:label="grow-idle">"Idle"</button>
+            <For
+                each={rows}
+                store={store}
+                key={|row: &TodoRow| row.id}
+                row-height={px(20.0)}
+            >
+                {move |row: RowView<TodoRow>| {
+                    let title = row.get().title.clone();
+                    view! { <text aria:label={once(format!("row {title}"))}>{once(title)}</text> }
+                }}
+            </For>
+        </view>
+    }
+}
+
+#[test]
+fn a_sibling_routed_keydown_reports_a_windowed_for_band_change() {
+    let armed = Rc::new(Cell::new(true));
+    let mut app = Runtime::new();
+    let store = app.setup(Store::new).expect("application setup");
+    app.declare_windows({
+        let armed = armed.clone();
+        move |catalog| {
+            catalog.window(WindowSpec::new("main").primary(), {
+                let armed = armed.clone();
+                move |_| {
+                    let armed = armed.clone();
+                    view! { <WindowedGrowFault store={store} armed={armed} /> }
+                }
+            })?;
+            Ok(())
+        }
+    })
+    .expect("declare the window");
+    let window = app.show("main").expect("show the window");
+    app.click_label("grow-seed").expect("seed the rows");
+    let band = app.presentation_of(window).expect("snapshot").row_bands()[0].key();
+    app.set_row_window(window, band, 0, 5)
+        .expect("mount the first five rows");
+    let committed = app.presentation_of(window).expect("snapshot");
+    assert_eq!(committed.row_bands()[0].total_rows(), 30);
+    assert_eq!(committed.row_bands()[0].first_row(), 0);
+    let fault = committed
+        .find_label("grow-fault")
+        .expect("fault button")
+        .id();
+    let idle = committed.find_label("grow-idle").expect("idle button").id();
+
+    let failed = app
+        .dispatch_intent(Intent::keydown(
+            fault,
+            Key::Character('k'),
+            Modifiers::default(),
+        ))
+        .expect("the pre-refresh Memo fault is contained");
+    assert!(
+        !failed.changed(),
+        "the failed turn runs no structure stage and publishes no band"
+    );
+    assert_eq!(
+        app.presentation_of(window).expect("snapshot").row_bands()[0].total_rows(),
+        30,
+        "the committed band keeps the pre-turn row count"
+    );
+
+    armed.set(false);
+    let report = app
+        .dispatch_intent(Intent::keydown(
+            idle,
+            Key::Character('j'),
+            Modifiers::default(),
+        ))
+        .expect("the retried structure commits");
+    assert!(
+        report.changed(),
+        "the committed row band total is a presentation change even though the mounted window is unchanged"
+    );
+    assert!(
+        !report.reveal().needs_reveal(),
+        "a row-band change moves no focus, caret or preedit"
+    );
+    let committed = app.presentation_of(window).expect("snapshot");
+    assert_eq!(
+        committed.row_bands()[0].total_rows(),
+        35,
+        "the committed band carries the inserted rows"
+    );
+    assert_eq!(committed.row_bands()[0].first_row(), 0);
 }
