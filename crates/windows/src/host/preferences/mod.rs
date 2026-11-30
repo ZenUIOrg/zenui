@@ -1,0 +1,204 @@
+//! Windows 系统偏好采样与场景环境。
+//!
+//! 高对比度与文本缩放来自系统设置，滚轮行数来自 `SPI_GETWHEELSCROLLLINES`；
+//! 读取失败时使用固定缺省。偏好不进入呈现快照：变化只推进窗口的环境代际并
+//! 请求重绘（ADR-0022），因此 revision 不变时场景、布局与无障碍几何也能失效。
+
+use super::*;
+
+impl Host {
+    /// 宿主当前采用的系统偏好。
+    ///
+    /// 可见宿主在启动与 `WM_SETTINGCHANGE` 时采样；隐藏宿主默认不读取系统设置。
+    pub const fn system_preferences(&self) -> SystemPreferences {
+        self.system_preferences
+    }
+
+    /// 替换宿主的系统偏好；变化让所有存活窗口在下一帧重绘。
+    ///
+    /// 偏好属于宿主输入，不修改应用模型、不触发 `on:input`，也不改变呈现版本。
+    pub fn set_system_preferences(&mut self, preferences: SystemPreferences) {
+        self.refresh_system_preferences(preferences);
+    }
+
+    /// 替换系统偏好采样 provider；下一次系统设置广播时生效。
+    ///
+    /// 隐藏宿主与测试可以注入自己的实现，避免读取真实系统设置；默认实现读取
+    /// Windows 无障碍设置。
+    pub fn set_system_preferences_provider(
+        &mut self,
+        provider: impl SystemPreferencesProvider + 'static,
+    ) {
+        self.preferences_provider = Box::new(provider);
+    }
+
+    pub(super) fn refresh_system_preferences(&mut self, preferences: SystemPreferences) -> bool {
+        if self.system_preferences == preferences {
+            return false;
+        }
+        self.system_preferences = preferences;
+        for window in self.windows.values_mut() {
+            note_preference_change(window);
+        }
+        true
+    }
+
+    pub(super) fn current_system_preferences(&mut self) -> SystemPreferences {
+        #[cfg(test)]
+        {
+            if let Some(preferences) = self.settings_sample {
+                return preferences;
+            }
+        }
+        self.preferences_provider.sample()
+    }
+}
+
+/// `SPI_GETWHEELSCROLLLINES` 的哨兵值：一个 notch 滚动一页。
+pub(super) const WHEEL_PAGESCROLL: u32 = u32::MAX;
+/// 查询失败时的缺省行数；与 Windows 的常用缺省一致。
+pub(super) const DEFAULT_WHEEL_LINES: u32 = 3;
+pub(super) fn system_wheel_lines() -> WheelLines {
+    let mut lines = DEFAULT_WHEEL_LINES;
+    // 安全：pvParam 指向本地 u32；SPI_GETWHEELSCROLLLINES 只写入该值。
+    let result = unsafe {
+        SystemParametersInfoW(
+            SPI_GETWHEELSCROLLLINES,
+            0,
+            Some((&raw mut lines).cast::<c_void>()),
+            SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0),
+        )
+    };
+    if result.is_err() {
+        return WheelLines::Lines(DEFAULT_WHEEL_LINES);
+    }
+    wheel_lines_from(lines)
+}
+
+/// 把 `SPI_GETWHEELSCROLLLINES` 的原始值映射为滚动单位。
+pub(super) fn wheel_lines_from(lines: u32) -> WheelLines {
+    match lines {
+        0 => WheelLines::Disabled,
+        WHEEL_PAGESCROLL => WheelLines::Page,
+        lines => WheelLines::Lines(lines),
+    }
+}
+
+/// 采样当前 Windows 偏好；读取失败或值缺失时使用默认值。
+pub(super) fn sample_system_preferences() -> SystemPreferences {
+    SystemPreferences::new(high_contrast_enabled(), text_scale_percent())
+}
+
+/// Windows 原生的系统偏好采样；宿主默认安装它。
+pub(crate) struct NativeSystemPreferencesProvider;
+
+impl SystemPreferencesProvider for NativeSystemPreferencesProvider {
+    fn sample(&mut self) -> SystemPreferences {
+        sample_system_preferences()
+    }
+}
+
+pub(super) fn high_contrast_enabled() -> bool {
+    let mut high_contrast = HIGHCONTRASTW {
+        cbSize: size_of::<HIGHCONTRASTW>() as u32,
+        ..Default::default()
+    };
+    // 安全：cbSize 与缓冲区一致，API 只写入这个结构。
+    let result = unsafe {
+        SystemParametersInfoW(
+            SPI_GETHIGHCONTRAST,
+            high_contrast.cbSize,
+            Some((&mut high_contrast as *mut HIGHCONTRASTW).cast()),
+            SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS::default(),
+        )
+    };
+    result.is_ok() && high_contrast.dwFlags.contains(HCF_HIGHCONTRASTON)
+}
+
+pub(super) fn text_scale_percent() -> u16 {
+    let mut value = 0u32;
+    let mut size = size_of::<u32>() as u32;
+    // 安全：键名与值名是静态字符串，输出缓冲区与长度匹配。
+    let status = unsafe {
+        RegGetValueW(
+            HKEY_CURRENT_USER,
+            w!(r"Software\Microsoft\Accessibility"),
+            w!("TextScaleFactor"),
+            RRF_RT_REG_DWORD,
+            None,
+            Some((&mut value as *mut u32).cast()),
+            Some(&mut size),
+        )
+    };
+    if status == ERROR_SUCCESS && size == size_of::<u32>() as u32 {
+        u16::try_from(value).unwrap_or(100)
+    } else {
+        100
+    }
+}
+
+pub(super) fn high_contrast_colors() -> HighContrastColors {
+    HighContrastColors {
+        window: system_color(COLOR_WINDOW),
+        window_text: system_color(COLOR_WINDOWTEXT),
+        button_face: system_color(COLOR_BTNFACE),
+        button_highlight: system_color(COLOR_BTNHIGHLIGHT),
+        button_shadow: system_color(COLOR_BTNSHADOW),
+        gray_text: system_color(COLOR_GRAYTEXT),
+        highlight: system_color(COLOR_HIGHLIGHT),
+        highlight_text: system_color(COLOR_HIGHLIGHTTEXT),
+        window_frame: system_color(COLOR_WINDOWFRAME),
+    }
+}
+
+pub(super) fn system_color(index: SYS_COLOR_INDEX) -> [u8; 4] {
+    // 安全：GetSysColor 只读取当前主题的缓存颜色，没有指针参数。
+    let value = unsafe { GetSysColor(index) };
+    [
+        (value & 0xFF) as u8,
+        ((value >> 8) & 0xFF) as u8,
+        ((value >> 16) & 0xFF) as u8,
+        255,
+    ]
+}
+
+pub(super) fn scene_env(window: &WindowHost, preferences: SystemPreferences) -> SceneEnv {
+    SceneEnv::default()
+        .with_hovered(window.hovered)
+        .with_pressed(window.pressed)
+        .with_focus_visible(window.keyboard_modality)
+        .with_scroll_offset(window.scroll_offset)
+        .with_text_scale_percent(preferences.text_scale_percent())
+        .with_high_contrast(preferences.high_contrast())
+        .with_env_generation(window.env_generation)
+}
+
+pub(super) fn bump_env_generation(window: &mut WindowHost) {
+    window.env_generation = window.env_generation.wrapping_add(1);
+}
+
+/// 环境偏好变化的窗口副作用：请求重绘、推进环境代际并保留已挂载行窗口。
+///
+/// 文本缩放与高对比度不进入快照；环境代际推进让场景、布局与无障碍几何在
+/// revision 不变时也能失效。行高变化不重算挂载窗口，否则会卸载窗口外行并
+/// 推进树 revision（ADR-0022）。`WM_SETTINGCHANGE` 的接收窗口已从映射取出，
+/// 批量刷新覆盖不到它，必须单独调用这里，两条路径才不会分叉。
+pub(super) fn note_preference_change(window: &mut WindowHost) {
+    window.paint_requested = true;
+    window.defer_row_window_sync = true;
+    bump_env_generation(window);
+}
+
+pub(super) fn palette_for(
+    appearance: Appearance,
+    preferences: SystemPreferences,
+    colors: impl FnOnce() -> HighContrastColors,
+) -> RenderPalette {
+    if preferences.high_contrast() {
+        return RenderPalette::high_contrast(colors());
+    }
+    match appearance {
+        Appearance::Light => RenderPalette::light(),
+        Appearance::Dark => RenderPalette::dark(),
+    }
+}
