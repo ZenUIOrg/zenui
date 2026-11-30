@@ -153,7 +153,7 @@ Signal/Memo 创建被拒绝的 typed 原因：`NoRuntime`（仅显式入口；�
 _Avoid_: creation panic, context error (for creation)
 
 **Cleanup**:
-`on_cleanup` 在挂载期登记的 owner 收尾回调。同层按登记逆序执行，子 owner 先于父；全部 cleanup 在资源释放前运行，因此可以读取本 owner 仍存活的 Signal/Memo。创建 Signal/Memo 被拒绝为 `CreationError::Cleanup`（隐式入口经 turn/flush 错误通道，窗口关闭时经 `WindowError::Creation`；显式入口直接返回），写入按 Context 错误上报；单条 panic 收敛为 `RuntimeDiagnostic::CleanupPanicked`，后续回调继续。在某个 turn 的结算内发生的 panic 同时作为 `TurnError::CleanupPanicked` 进入该 turn 的报告。释放批次在 State 借用之外析构 Signal/Memo 值与 memo 计算闭包，单条用户 `Drop` panic 同样收敛为该诊断。应用 owner 的 cleanup 在窗口关闭时不运行、在 `quit` 时运行；失败的 `setup`/根挂载会运行本次尝试登记过的 cleanup，然后才释放本次尝试的资源。见 [ADR-0027](docs/adr/0027-reactive-slot-recycling-and-cleanup.md)。
+`on_cleanup` 在挂载期登记的 owner 收尾回调。同层按登记逆序执行，子 owner 先于父；全部 cleanup 在资源释放前运行，因此可以读取本 owner 仍存活的 Signal/Memo。创建 Signal/Memo 被拒绝为 `CreationError::Cleanup`（隐式入口经 turn/flush 错误通道，窗口关闭时经 `WindowError::Creation`；显式入口直接返回），写入按 Context 错误上报；单条 panic 收敛为 `RuntimeDiagnostic::CleanupPanicked`，后续回调继续。在某个 turn 的结算内发生的 panic 同时作为 `TurnError::CleanupPanicked` 进入该 turn 的报告。释放批次在 State 借用之外析构 Signal/Memo 值与 memo 计算闭包；被拒绝的创建值、写入值、窗口处理器与 cleanup 同样经这条延迟析构队列，单条用户 `Drop` panic 同样收敛为该诊断。应用 owner 的 cleanup 在窗口关闭时不运行、在 `quit` 时运行；失败的 `setup`/根挂载会运行本次尝试登记过的 cleanup，然后才释放本次尝试的资源。见 [ADR-0027](docs/adr/0027-reactive-slot-recycling-and-cleanup.md)。
 _Avoid_: destructor, drop hook
 
 **Source generation**:

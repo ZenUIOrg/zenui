@@ -414,8 +414,8 @@ impl RoutedKeyFrame {
 /// 重建沿已提交的挂载树线性遍历一次，只克隆文本帧与复选值。
 #[derive(Clone, Default)]
 struct CommittedPresentation {
-    /// 挂载节点身份与顺序的指纹：值刷新不改变它，Show 分支、For 行集与
-    /// 挂载/卸载会改变它。
+    /// 挂载节点身份与顺序的指纹：值刷新不改变它，Show 分支、For 已挂载
+    /// 行集、窗口化 For 的行带字段与挂载/卸载会改变它。
     structure: u64,
     /// 提交时仍挂载的文本输入帧。
     frames: BTreeMap<usize, (NodeId, TextFrame)>,
@@ -1878,8 +1878,9 @@ pub(crate) fn observe_store_commits<R: Row>(store: &zenui_core::model::Store<R>)
 /// 全部 cleanup，再释放资源，保证父/子 cleanup 都能看到本批次的存活状态。
 ///
 /// 资源释放只把 Signal/Memo 值、memo 计算闭包、事件处理器与 Show/For
-/// factory 从槽位取出并放进 [`State::pending_value_drops`]；真正的用户
-/// `Drop` 在同一个借用之外逐个执行。单条 panic 收敛为
+/// factory 从槽位取出并放进 [`State::pending_value_drops`]；被拒绝的 API
+/// 参数（创建值、memo 计算闭包、写入值、窗口处理器与 cleanup）同样在那里
+/// 排队。真正的用户 `Drop` 在同一个借用之外逐个执行。单条 panic 收敛为
 /// [`RuntimeDiagnostic::CleanupPanicked`]，同批次其余值继续析构，槽位已经
 /// 回到 free list。
 pub(crate) fn drain_disposals(state: &Rc<RefCell<State>>) {
@@ -1940,9 +1941,11 @@ pub(crate) struct State {
     pub(crate) disposing: u32,
     /// 等待在 State 借用之外执行的 owner 释放批次（cleanup 是用户代码）。
     pub(crate) pending_disposals: Vec<Disposal>,
-    /// 释放批次从槽位取出的用户值：Signal/Memo 值、memo 计算闭包、事件
-    /// 处理器，以及 Show/For 的 factory。它们在 State 借用之外逐个析构；
-    /// 单条 `Drop` panic 记为 `CleanupPanicked`，同批次其余值继续析构。
+    /// 在 State 借用之外析构的用户值：释放批次从槽位取出的 Signal/Memo
+    /// 值、memo 计算闭包、事件处理器与 Show/For factory，以及被拒绝的 API
+    /// 参数（创建值、写入值、窗口处理器、cleanup）。它们在 State 借用之外
+    /// 逐个析构；单条 `Drop` panic 记为 `CleanupPanicked`，同批次其余值继续
+    /// 析构。
     pending_value_drops: Vec<Box<dyn Any>>,
     /// 正在挂载或刷新的树；元素挂载时记录自己的树，查找为 O(1)。
     building_tree: Option<TreeSlot>,
@@ -3791,12 +3794,20 @@ impl State {
     }
 
     /// 在显式 owner 上登记 cleanup；校验 runtime、存活与 disposing。
+    ///
+    /// 被拒绝的 `cleanup` 不在借用内析构：它登记到
+    /// [`State::pending_value_drops`]，由公开入口在借用之外析构。cleanup
+    /// 闭包捕获的用户 `Drop` 可能重入 runtime，单条 panic 收敛为
+    /// `CleanupPanicked` 而不是穿过登记入口。
     pub(crate) fn push_cleanup_in(
         &mut self,
         owner: crate::owner::Owner,
         cleanup: Cleanup,
     ) -> Result<(), crate::owner::CreationError> {
-        self.validate_owner(owner)?;
+        if let Err(error) = self.validate_owner(owner) {
+            self.defer_value_drop(Some(cleanup));
+            return Err(error);
+        }
         if let Some(record) = self.owners.get_mut(&owner.slot()) {
             record.cleanups.push(cleanup);
         }
@@ -4601,13 +4612,24 @@ impl State {
     /// 把一个已经从槽位或任务记录摘除的用户值登记到延迟析构队列。
     ///
     /// 窗口处理器闭包、任务的 continuation 与完成值都可能捕获带 `Drop`
-    /// 的用户值。取消任务与关闭窗口发生在 `State` 借用内，不能就地析构：
-    /// 析构放在同一借用之外，与 owner 资源释放使用同一条 panic 收敛路径
-    /// （单条 panic 记为 `CleanupPanicked`，其余值继续析构）。
+    /// 的用户值；被拒绝的窗口处理器、cleanup 与 Signal 写入值同样经由这里
+    /// 入队。取消任务、注册处理器与公开 API 的拒绝都发生在 `State` 借用内，
+    /// 不能就地析构：析构放在同一借用之外，与 owner 资源释放使用同一条
+    /// panic 收敛路径（单条 panic 记为 `CleanupPanicked`，其余值继续析构）。
     pub(crate) fn defer_value_drop<T: 'static>(&mut self, value: Option<T>) {
         if let Some(value) = value {
             self.pending_value_drops.push(Box::new(value));
         }
+    }
+
+    /// 登记一个在 State 借用内被拒绝的、已类型擦除的调用参数。
+    ///
+    /// 创建入口的 `Box<dyn Any>` 参数不能在被拒绝时就地析构：用户 `Drop`
+    /// 可能重入 runtime（读取仍存活的 Signal/Memo），在借用内会得到
+    /// `BorrowMutError`。这里只入队，[`drop_pending_values`] 在同一借用之外
+    /// 析构并收敛单条 panic。
+    pub(crate) fn defer_rejected_value(&mut self, value: Box<dyn Any>) {
+        self.pending_value_drops.push(value);
     }
 
     pub(crate) fn begin_window(&mut self, key: &'static str) -> (ActivationId, u32) {
@@ -4780,16 +4802,24 @@ impl State {
     }
 
     /// 在窗口 factory 中登记关闭处理器；必须是该 activation 自己的 Setup。
+    ///
+    /// 被拒绝的 `handler` 登记到 [`State::pending_value_drops`]，由公开入口
+    /// `WindowCtx::on_close` 在借用之外析构；处理器闭包捕获的用户 `Drop`
+    /// 因此不会在 State 借用内重入 runtime。
     pub(crate) fn register_close_handler(
         &mut self,
         window: WindowCtx,
         handler: CloseHandler,
     ) -> Result<(), WindowError> {
-        self.ensure_factory_registration(
+        if let Err(error) = self.ensure_factory_registration(
             window,
             "close handlers must be registered during the window factory",
-        )?;
+        ) {
+            self.defer_value_drop(Some(handler));
+            return Err(error);
+        }
         if self.close_handlers.contains_key(window.key) {
+            self.defer_value_drop(Some(handler));
             return Err(WindowError::State(
                 "a close handler is already registered for this activation",
             ));
@@ -4799,16 +4829,22 @@ impl State {
     }
 
     /// 在窗口 factory 中登记文件拖放处理器；必须是该 activation 自己的 Setup。
+    ///
+    /// 拒绝路径的处理器析构规则同 [`State::register_close_handler`]。
     pub(crate) fn register_drop_handler(
         &mut self,
         window: WindowCtx,
         handler: DropHandler,
     ) -> Result<(), WindowError> {
-        self.ensure_factory_registration(
+        if let Err(error) = self.ensure_factory_registration(
             window,
             "drop handlers must be registered during the window factory",
-        )?;
+        ) {
+            self.defer_value_drop(Some(handler));
+            return Err(error);
+        }
         if self.drop_handlers.contains_key(window.key) {
+            self.defer_value_drop(Some(handler));
             return Err(WindowError::State(
                 "a drop handler is already registered for this activation",
             ));
@@ -4818,16 +4854,22 @@ impl State {
     }
 
     /// 在窗口 factory 中登记窗口根 keydown fallback；每个 activation 一次。
+    ///
+    /// 拒绝路径的处理器析构规则同 [`State::register_close_handler`]。
     pub(crate) fn register_keydown_handler(
         &mut self,
         window: WindowCtx,
         handler: WindowKeyDownHandler,
     ) -> Result<(), WindowError> {
-        self.ensure_factory_registration(
+        if let Err(error) = self.ensure_factory_registration(
             window,
             "keydown handlers must be registered during the window factory",
-        )?;
+        ) {
+            self.defer_value_drop(Some(handler));
+            return Err(error);
+        }
         if self.keydown_handlers.contains_key(window.key) {
+            self.defer_value_drop(Some(handler));
             return Err(WindowError::State(
                 "a keydown handler is already registered for this activation",
             ));
@@ -4837,21 +4879,28 @@ impl State {
     }
 
     /// 在窗口 factory 中登记命令处理器；只接受该 activation 自己的 Setup。
+    ///
+    /// 拒绝路径的处理器析构规则同 [`State::register_close_handler`]。
     pub(crate) fn register_command_handler(
         &mut self,
         window: WindowCtx,
         id: &'static str,
         handler: CommandHandler,
     ) -> Result<(), WindowError> {
-        self.ensure_factory_registration(
+        if let Err(error) = self.ensure_factory_registration(
             window,
             "command handlers must be registered during the window factory",
-        )?;
+        ) {
+            self.defer_value_drop(Some(handler));
+            return Err(error);
+        }
         if !self.menu_declares(window.key, id) {
+            self.defer_value_drop(Some(handler));
             return Err(WindowError::Command(CommandError::UnknownCommand(id)));
         }
         let handlers = self.command_handlers.entry(window.key).or_default();
         if handlers.contains_key(id) {
+            self.defer_value_drop(Some(handler));
             return Err(WindowError::Command(CommandError::AlreadyRegistered(id)));
         }
         handlers.insert(id, handler);
@@ -4859,16 +4908,22 @@ impl State {
     }
 
     /// 在窗口 factory 中登记只读菜单状态回调；每个 activation 一次。
+    ///
+    /// 拒绝路径的处理器析构规则同 [`State::register_close_handler`]。
     pub(crate) fn register_menu_state_handler(
         &mut self,
         window: WindowCtx,
         handler: MenuStateHandler,
     ) -> Result<(), WindowError> {
-        self.ensure_factory_registration(
+        if let Err(error) = self.ensure_factory_registration(
             window,
             "menu state handlers must be registered during the window factory",
-        )?;
+        ) {
+            self.defer_value_drop(Some(handler));
+            return Err(error);
+        }
         if self.menu_state_handlers.contains_key(window.key) {
+            self.defer_value_drop(Some(handler));
             return Err(WindowError::State(
                 "a menu state handler is already registered for this activation",
             ));
@@ -6517,6 +6572,18 @@ pub struct MountedItem {
 }
 
 impl ForData {
+    /// 宿主可见行带的几何参数：声明的行高与顶部 spacer 元素槽位。
+    ///
+    /// 只有窗口化 For 才发布行带（[`SnapshotRowBand`]）：行高与 spacer
+    /// 同时存在时，快照才携带 `first_row`/`total_rows`，这两个字段也才
+    /// 是已提交呈现的一部分。未窗口化 For 的 `total_rows` 会随静态行集
+    /// 里从未挂载的已删除行变化，宿主看不到，不构成呈现变化。
+    fn host_row_band(&self) -> Option<(Length, usize)> {
+        let row_height = self.row_height?;
+        let (top, _) = self.spacers?;
+        Some((row_height, top))
+    }
+
     /// For 持久簿记：驱动、已挂载行身份与窗口元数据。
     ///
     /// 行元素本身按挂载节点计；`committed_rows` 只持有共享投影的句柄，
@@ -6778,22 +6845,30 @@ impl StructureStagingGuard {
     }
 }
 
-/// 直接原语的 turn 作用域；提前返回时结束 turn 的错误归属。
+/// 公开入口的 turn 作用域；提前返回或 unwind 时结束 turn 的错误归属。
 ///
-/// 直接原语的正常路径经 `finish_turn*` 把错误并入返回的 [`TurnReport`]，
-/// 但目标被禁用、`WrongKind`、目标在排队后失效等提前返回没有报告可写。
-/// 若让 `turn.active` 留着，下一次公开 [`Runtime::refresh`] 会把多树 flush
-/// 的其余失败停进 `turn.extra_flush_errors`，而 `RefreshReport` 不读那个
-/// 缓冲，第二棵及之后的失败就此丢失。这里以 RAII 保证每个入口都结束自己
-/// 的 turn 归属，不依赖每条提前返回都记得收尾。
-struct DirectTurnGuard {
+/// 正常路径经 `finish_turn*`/`drain_turn_state` 把错误并入返回的报告，
+/// 但目标被禁用、`WrongKind`、目标在排队后失效等提前返回没有报告可写；
+/// 拖放与命令入口的处理器调用也可能在收尾之前 unwind。若让 `turn.active`
+/// 留着，下一次公开 [`Runtime::refresh`] 会把多树 flush 的其余失败停进
+/// `turn.extra_flush_errors`，而 `RefreshReport` 不读那个缓冲，第二棵及
+/// 之后的失败就此丢失。这里以 RAII 保证每个入口都结束自己的 turn 归属，
+/// 不依赖每条出口都记得收尾。
+struct TurnScopeGuard {
     state: Rc<RefCell<State>>,
 }
 
-impl Drop for DirectTurnGuard {
+impl TurnScopeGuard {
+    /// 接管一个已经 [`State::begin_turn`] 的 turn。
+    fn adopt(state: Rc<RefCell<State>>) -> Self {
+        Self { state }
+    }
+}
+
+impl Drop for TurnScopeGuard {
     fn drop(&mut self) {
         // 正常收尾（`drain_turn_state`）已经把 `active` 置为 false；只有
-        // 没走到收尾的提前返回会命中这里。若此刻状态仍被借用（异常路径），
+        // 没走到收尾的出口会命中这里。若此刻状态仍被借用（异常路径），
         // 放弃清理好过在析构里再次 panic。
         let Ok(mut state) = self.state.try_borrow_mut() else {
             return;
@@ -6801,6 +6876,43 @@ impl Drop for DirectTurnGuard {
         if state.turn.active {
             state.end_turn_scope();
         }
+    }
+}
+
+/// 命令 handler 的关闭来源作用域；退出（包括 unwind）时恢复进入前的来源。
+///
+/// 正常路径在收尾 drain 之前显式 [`CloseSourceGuard::restore`]：排队的
+/// Intent 在独立 turn 里运行，不能继承命令 handler 的关闭来源。`Drop`
+/// 只兜住 unwind；显式恢复之后它不再覆盖收尾期间设置的来源。
+struct CloseSourceGuard {
+    previous: Option<CloseSource>,
+    restored: bool,
+}
+
+impl CloseSourceGuard {
+    fn enter(source: CloseSource) -> Self {
+        let previous = with_state(|state| {
+            let previous = state.active_close_source;
+            state.active_close_source = Some(source);
+            previous
+        });
+        Self {
+            previous,
+            restored: false,
+        }
+    }
+
+    fn restore(&mut self) {
+        if !self.restored {
+            with_state(|state| state.active_close_source = self.previous);
+            self.restored = true;
+        }
+    }
+}
+
+impl Drop for CloseSourceGuard {
+    fn drop(&mut self) {
+        self.restore();
     }
 }
 
@@ -8207,13 +8319,8 @@ impl Runtime {
                 return Err(DropError::NoHandler);
             };
             with_state(State::begin_turn);
-            let previous = with_state(|state| {
-                let previous = state.phase;
-                state.phase = Phase::Event;
-                state.fault = None;
-                state.write_error = None;
-                previous
-            });
+            let _turn = TurnScopeGuard::adopt(Rc::clone(&state));
+            let _phase = self.enter_event_phase();
             let before = all_reveal_probes(self);
             let outcome = if self.charge_handler() {
                 Ok(HandlerOutcome::Ok)
@@ -8221,7 +8328,9 @@ impl Runtime {
                 let mut handler = handler.borrow_mut();
                 catch_panic(|| handler(DropEvent::new(window, paths)))
             };
-            with_state(|state| state.phase = previous);
+            // 回到 Idle 再收尾：本 turn 排队的 Intent 在收尾里按 FIFO
+            // 执行，turn 内重入会被拒绝。guard 在出口恢复进入前的阶段。
+            with_state(|state| state.phase = Phase::Idle);
             let mut report = TurnReport::default();
             record_handler_outcome(outcome, &mut report);
             self.finish_turn(&mut report);
@@ -8729,14 +8838,9 @@ impl Runtime {
         mut event: CommandEvent,
     ) -> Result<TurnReport, CommandError> {
         with_state(State::begin_turn);
-        let previous = with_state(|state| {
-            let previous = (state.phase, state.active_close_source);
-            state.phase = Phase::Event;
-            state.active_close_source = Some(CloseSource::Command);
-            state.fault = None;
-            state.write_error = None;
-            previous
-        });
+        let _turn = TurnScopeGuard::adopt(Rc::clone(&self.state));
+        let mut close_source = CloseSourceGuard::enter(CloseSource::Command);
+        let _phase = self.enter_event_phase();
         let before = all_reveal_probes(self);
         let outcome = if self.charge_handler() {
             Ok(HandlerOutcome::Ok)
@@ -8744,10 +8848,13 @@ impl Runtime {
             let mut handler = handler.borrow_mut();
             catch_panic(|| handler(&mut event))
         };
-        with_state(|state| {
-            state.phase = previous.0;
-            state.active_close_source = previous.1;
-        });
+        // 收尾 drain 的排队 Intent 是独立 turn：关闭来源与阶段一样先恢复，
+        // 不能把命令 handler 的来源继承给嵌套关闭请求。guard 在出口兜住
+        // unwind；显式恢复后它不再覆盖收尾期间的设置。
+        close_source.restore();
+        // 回到 Idle 再收尾：本 turn 排队的 Intent 在收尾里按 FIFO 执行，
+        // turn 内重入会被拒绝。
+        with_state(|state| state.phase = Phase::Idle);
         let mut report = TurnReport::default();
         record_handler_outcome(outcome, &mut report);
         if self.tree_keys().is_empty() {
@@ -9214,13 +9321,13 @@ impl Runtime {
         let frames = CommittedFrameBaseline::capture();
         let writes_before = with_state(State::write_witness);
         let budget_before = with_state(|state| state.turn.budget_exceeded);
-        let previous_phase = with_state(|state| {
-            let previous = state.phase;
-            state.phase = Phase::Event;
-            previous
-        });
-        let outcome = catch_panic(|| handler(event));
-        with_state(|state| state.phase = previous_phase);
+        // 关闭处理器运行在 Event 阶段；guard 在 panic 展开时也恢复进入前的
+        // 阶段。这里不经过 `enter_event_phase`：那个入口还会清掉已记录的
+        // fault/write 旁路，而本入口要保留处理器之前可能已经写入的通道。
+        let outcome = {
+            let _phase = PhaseGuard::enter(Phase::Event);
+            catch_panic(|| handler(event))
+        };
         match outcome {
             Ok(outcome) => Ok(outcome),
             Err(panic) => {
@@ -12264,9 +12371,12 @@ impl Runtime {
         for_node.order = order;
         // 投影只在窗口挂载成功后提交：失败帧不会留下新顺序与旧行下标的分叉。
         for_node.committed_rows = rows;
+        // 行带字段只在窗口化 For 上构成结构变化：未窗口化 For 的
+        // `first_row`/`total_rows` 不在快照里（见 `collect_row_bands`），
+        // 静态行集里从未挂载的已删除行消失不能提交新 revision。
+        let row_band = for_node.host_row_band().is_some();
         let structural_changed = previous_order != for_node.order
-            || previous_first != first
-            || previous_total != total
+            || (row_band && (previous_first != first || previous_total != total))
             || (!had_spacers && for_node.spacers.is_some());
         if structural_changed {
             with_state(State::mark_building_tree_changed);
@@ -13448,10 +13558,10 @@ impl Runtime {
             else {
                 return Err(MountError::Component("input target not found"));
             };
+            // 事件槽与 Event 阶段必须在 handler panic 时也恢复；guard 只
+            // 兜住没有走到 Idle 收尾的出口。
+            let _phase = self.enter_event_phase();
             with_state(|state| {
-                state.phase = Phase::Event;
-                state.fault = None;
-                state.write_error = None;
                 if let LocalState::TextInput(editor) = state.element_local_mut(element) {
                     editor.history.clear();
                 }
@@ -14595,18 +14705,18 @@ impl Runtime {
             let mut report = TurnReport::default();
             let mut writes_before = None;
             if let Some((event_id, event)) = event {
-                with_state(|state| {
-                    state.phase = Phase::Event;
-                    state.fault = None;
-                    state.write_error = None;
-                });
-                // 处理器的可见写入与本地默认都会推进 revision：受控控件的
-                // 本地切换即使被绑定重新对齐，`update_local` 也已把树标脏。
-                // 在派发前取一次写入证据，收尾 flush 之后才能把“handler 写
-                // 了可见状态”从“本地默认对齐”里分出来；memo 链的后续跳在
-                // flush 里重算，只在 handler 返回时比较会漏掉它们。
-                writes_before = Some(with_state(State::write_witness));
-                let outcome = invoke_change_event(event_id, event, &mut change);
+                // 事件槽与 Event 阶段必须在 handler panic 时也恢复；guard
+                // 只覆盖处理器调用，本地默认仍在回到 Idle 后按原顺序应用。
+                let outcome = {
+                    let _phase = self.enter_event_phase();
+                    // 处理器的可见写入与本地默认都会推进 revision：受控控件的
+                    // 本地切换即使被绑定重新对齐，`update_local` 也已把树标脏。
+                    // 在派发前取一次写入证据，收尾 flush 之后才能把“handler 写
+                    // 了可见状态”从“本地默认对齐”里分出来；memo 链的后续跳在
+                    // flush 里重算，只在 handler 返回时比较会漏掉它们。
+                    writes_before = Some(with_state(State::write_witness));
+                    invoke_change_event(event_id, event, &mut change)
+                };
                 let stop = record_handler_stop(outcome, &mut report) || self.turn_budget_exceeded();
                 with_state(|state| state.phase = Phase::Idle);
                 if !stop && !change.is_consumed() && !change.prevents_default() {
@@ -15207,10 +15317,10 @@ impl Runtime {
     /// 直接原语入口：turn 内重入返回 [`DispatchError::Reentrant`]，Idle 入口
     /// 清零本 turn 的预算计数。条目错误在 turn 内由 `finish_turn*` 汇总。
     ///
-    /// 返回的 [`DirectTurnGuard`] 必须活到入口函数结束：没有 `finish_turn*`
+    /// 返回的 [`TurnScopeGuard`] 必须活到入口函数结束：没有 `finish_turn*`
     /// 的提前返回由它结束 turn 归属，下一次公开刷新不会再看到残留的
     /// `turn.active`。
-    fn begin_direct_turn(&self) -> Result<DirectTurnGuard, DispatchError> {
+    fn begin_direct_turn(&self) -> Result<TurnScopeGuard, DispatchError> {
         {
             let mut state = self.state.borrow_mut();
             if matches!(
@@ -15221,9 +15331,7 @@ impl Runtime {
             }
             state.begin_turn();
         }
-        Ok(DirectTurnGuard {
-            state: Rc::clone(&self.state),
-        })
+        Ok(TurnScopeGuard::adopt(Rc::clone(&self.state)))
     }
 
     /// 为一次处理器调用计数；超过 `TurnBudget::DEFAULT.handlers` 时返回 true，
@@ -16182,8 +16290,10 @@ fn set_local_selection(local: &mut LocalState, anchor: usize, focus: usize) {
 /// 收集一棵树的已发布帧：文本/复选本地值、树内焦点与挂载结构指纹。
 ///
 /// 指纹按遍历顺序写入每个挂载节点的身份；值刷新不会改变挂载节点身份，
-/// Show 分支切换、For 行集变化与挂载/卸载会。指纹在提交时从**已提交的
-/// 挂载树**计算，拟议结构回滚后的临时挂载不会留在基线里。
+/// Show 分支切换、For 已挂载行集变化与挂载/卸载会。窗口化 For 的行带
+/// 字段（`first_row`/`total_rows`）也属于指纹：它们经快照的 `row_bands`
+/// 发布。未窗口化 For 不发布行带，这两个字段不参与。指纹在提交时从
+/// **已提交的挂载树**计算，拟议结构回滚后的临时挂载不会留在基线里。
 fn collect_committed_presentation(
     state: &State,
     nodes: &[MountedNode],
@@ -16229,11 +16339,16 @@ fn collect_committed_presentation(
                 4u8.hash(hasher);
                 payload.hash(hasher);
                 let for_node = state.nodes.for_node(*payload);
-                // 行带元数据也属于已提交呈现：已挂载行不变而总行数/窗口
-                // 起点移动时，滚动几何与 spacer 高度已经变化。`window_count`
-                // 只是宿主请求的跨度，快照不暴露、也不标脏，不能进入指纹。
-                for_node.first_row.hash(hasher);
-                for_node.total_rows.hash(hasher);
+                // 只有窗口化 For 的行带属于已提交呈现：快照仅在行高与
+                // spacer 同时存在时发布 `row_bands`，此时已挂载行不变而
+                // 总行数/窗口起点移动也已经改变滚动几何与 spacer 高度。
+                // 未窗口化 For 的这两个字段不在快照里；静态行集里从未挂载
+                // 的已删除行消失只改变 `total_rows`。`window_count` 只是
+                // 宿主请求的跨度，快照不暴露、也不标脏，同样不能进入指纹。
+                if for_node.host_row_band().is_some() {
+                    for_node.first_row.hash(hasher);
+                    for_node.total_rows.hash(hasher);
+                }
                 if let Some((top, _)) = for_node.spacers {
                     5u8.hash(hasher);
                     top.hash(hasher);
@@ -16395,8 +16510,7 @@ fn collect_row_bands(state: &State, nodes: &[MountedNode], out: &mut Vec<Snapsho
             }
             MountedNode::For(payload) => {
                 let for_node = state.nodes.for_node(*payload);
-                if let (Some(row_height), Some((top, _))) = (for_node.row_height, for_node.spacers)
-                {
+                if let Some((row_height, top)) = for_node.host_row_band() {
                     out.push(SnapshotRowBand {
                         key: for_node.band,
                         top: state.elements[top].id,
