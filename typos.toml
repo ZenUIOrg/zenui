@@ -1,0 +1,16 @@
+# typos 配置：CI 的 supply-chain (typos) leg 使用。
+#
+# 只登记 Win32 常量与宿主代码里的既有标识符；它们不是英文单词，也不是拼写
+# 错误。新增拼写错误应在源码或文档处修正，而不是扩大这里的列表。
+
+[default.extend-identifiers]
+FALT = "FALT"
+ptd = "ptd"
+
+# `NIN_SELECT` / `TME_LEAVE` 等标识符按 `_` 拆词后，单词层同样需要豁免。
+[default.extend-words]
+NIN = "NIN"
+TME = "TME"
+PN = "PN"
+alph = "alph"
+ede = "ede"

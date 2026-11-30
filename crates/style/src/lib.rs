@@ -7,6 +7,8 @@
 //! facade 都转发它的类型与构造函数。公开面只包含属性、条件、长度与值，
 //! 不含布局、绘制或运行时状态。
 
+#![forbid(unsafe_code)]
+
 /// class 声明影响的属性。简写在解析时展开到这些长手属性。
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Property {
