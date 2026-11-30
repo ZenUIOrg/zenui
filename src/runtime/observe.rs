@@ -1,9 +1,9 @@
 //! runtime `observe` 子模块。
 //!
-//! 观察面：presentation/snapshot 收集、诊断与计数、节点与呈现访问器。
+//! 观察面：presentation/snapshot 收集、计数与节点/呈现访问器。
 
 use super::input::*;
-use super::state::*;
+use super::text::*;
 use super::turn::*;
 use super::*;
 
@@ -258,59 +258,6 @@ pub(super) fn live_routed_frame(
     (frame, moved)
 }
 
-impl RuntimeDiagnostic {
-    /// 面向开发者的可执行建议；没有固定修复写法时返回 `None`。
-    ///
-    /// [`RuntimeDiagnostic::MemoValueBinding`] 返回推荐的 Signal 绑定形式，
-    /// 宿主可以直接展示；`value` 直接绑定 `Signal<String>` 才能让相等写入
-    /// 也结算文本编辑。
-    pub const fn suggestion(&self) -> Option<&'static str> {
-        match self {
-            Self::MemoValueBinding { .. } => Some(
-                "bind `value` to a Signal<String> instead: `value={draft}` with \
-                 `on:input={move |value: String| draft.set(value)}`",
-            ),
-            Self::NonWindowedFor { .. }
-            | Self::StaleSource { .. }
-            | Self::CleanupPanicked(_)
-            | Self::WindowRequestFailed(_)
-            | Self::CloseConfirmationNotShown { .. } => None,
-        }
-    }
-}
-
-impl fmt::Display for RuntimeDiagnostic {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::NonWindowedFor { total_rows } => write!(
-                f,
-                "For mounted {total_rows} rows without a declared row-height; every row is mounted \
-                 eagerly (the warning threshold is {NON_WINDOWED_FOR_WARN_ROWS})"
-            ),
-            Self::StaleSource { slot } => write!(
-                f,
-                "a stale Signal/Memo handle read reused slot {slot}; the read was rejected"
-            ),
-            Self::CleanupPanicked(panic) => write!(f, "cleanup panicked: {panic}"),
-            Self::WindowRequestFailed(error) => write!(f, "window request failed: {error}"),
-            Self::CloseConfirmationNotShown { window, key } => write!(
-                f,
-                "window {key} kept close request {window:?} without a visible confirmation window"
-            ),
-            Self::MemoValueBinding { node } => write!(
-                f,
-                "text-input `value` binding for {node:?} is a Memo while the element also declares \
-                 `on:input`"
-            ),
-        }?;
-        // 建议只有一份来源：Display 附加 suggestion() 的文本，不另写一份。
-        if let Some(suggestion) = self.suggestion() {
-            write!(f, "; {suggestion}")?;
-        }
-        Ok(())
-    }
-}
-
 /// 已挂载的用户动作集合；焦点/组合等运行时事件不在此投影里。
 pub(super) fn actions_for_events(state: &State, events: &[usize]) -> SnapshotActions {
     let mut actions = SnapshotActions::default();
@@ -435,45 +382,6 @@ impl State {
         Some(PresentationUpdate::new(snapshot, delta))
     }
 
-    /// 记录一条开发诊断，归属当前生命周期动作的窗口。
-    ///
-    /// `CleanupPanicked` 与 `StaleSource` 按值与记录时的窗口键去重：同一
-    /// 窗口键下，同一条诊断在一次排空前只上报第一次；不同窗口键下即使消息
-    /// 或槽位相同也各保留一条。`MemoValueBinding` 只在挂载时记录，每次挂载
-    /// 都分配新的节点身份，因此它的按值去重只是防御性措施，正常路径上不会
-    /// 合并任何一次挂载；刷新从不重新记录这条诊断。没有窗口键的诊断共享
-    /// `None` 桶，同一桶内同值只保留一条。
-    ///
-    /// `NonWindowedFor` 不去重，因为每个 `For` 节点自己的
-    /// `non_windowed_warned` 已经保证只上报一次；值去重会把总行数相同的
-    /// 不同 `For`（可能属于不同窗口）合并成一条，让后者的归属丢失。
-    ///
-    /// 这个运行时队列**没有**条数上限，`WindowRequestFailed` 与
-    /// `CloseConfirmationNotShown` 也不在上面按值去重的范围内。反复触发
-    /// 失败却不排空的 headless 调用方会让队列持续增长；这类调用方应在
-    /// 重试之间通过 [`Runtime::take_diagnostics`]、
-    /// [`Runtime::take_diagnostics_with_windows`] 或 [`Runtime::refresh`]
-    /// 排空诊断。
-    pub(crate) fn push_diagnostic(&mut self, diagnostic: RuntimeDiagnostic) {
-        let dedupe = matches!(
-            &diagnostic,
-            RuntimeDiagnostic::CleanupPanicked(_)
-                | RuntimeDiagnostic::StaleSource { .. }
-                | RuntimeDiagnostic::MemoValueBinding { .. }
-        );
-        if dedupe
-            && self.diagnostics.iter().any(|entry| {
-                entry.window == self.diagnostic_window && entry.diagnostic == diagnostic
-            })
-        {
-            return;
-        }
-        self.diagnostics.push(DiagnosticEntry {
-            window: self.diagnostic_window,
-            diagnostic,
-        });
-    }
-
     /// 判定一个 Node ID 相对已提交界面的状态。
     pub(super) fn node_status(&self, node: NodeId) -> NodeStatus {
         if node.runtime_id() != self.id || !self.nodes.slot_exists(node.node()) {
@@ -487,22 +395,6 @@ impl State {
         } else {
             NodeStatus::Stale
         }
-    }
-}
-
-impl DiagnosticWindowGuard {
-    pub(super) fn enter(state: &Rc<RefCell<State>>, window: &'static str) -> Self {
-        let previous = state.borrow_mut().diagnostic_window.replace(window);
-        Self {
-            state: Rc::clone(state),
-            previous,
-        }
-    }
-}
-
-impl Drop for DiagnosticWindowGuard {
-    fn drop(&mut self) {
-        self.state.borrow_mut().diagnostic_window = self.previous;
     }
 }
 
@@ -679,36 +571,6 @@ impl Runtime {
     /// 共享根、不计数。用于验证滚动与指针输入不重建快照。
     pub fn presentation_builds(&self) -> u64 {
         self.state.borrow().presentation_builds.get()
-    }
-
-    /// 取走自上次 [`Runtime::refresh`] 或本方法调用以来累积的开发诊断。
-    ///
-    /// headless 调用方通常改用 [`Runtime::refresh`]，同一次刷新报告会携带
-    /// 这些诊断。各入口共享同一条队列，每条诊断只会被其中一次取走；原生
-    /// 宿主需要窗口归属时改用 [`Runtime::take_diagnostics_with_windows`]。
-    pub fn take_diagnostics(&mut self) -> Vec<RuntimeDiagnostic> {
-        std::mem::take(&mut self.state.borrow_mut().diagnostics)
-            .into_iter()
-            .map(|entry| entry.diagnostic)
-            .collect()
-    }
-
-    /// 取走累积的开发诊断，并附上产生时的窗口目录键。
-    ///
-    /// 归属由运行时在产生诊断的生命周期动作中记录：`show`/`open_window`
-    /// 挂载、`hide`、关闭与确认协议释放 owner 产生的诊断归到该窗口；窗口
-    /// turn 内的刷新、任务交付，以及没有窗口的根挂载返回 `None`。目录窗口
-    /// 在宿主接管前的挂载仍保留自己的目录键；宿主在 `Host::open` 的启动
-    /// 排空里整体取走它们，并在公开队列里报告为无窗口。与
-    /// [`Runtime::take_diagnostics`] 和 [`Runtime::refresh`] 的报告共享同一
-    /// 队列，每条诊断只从其中一个入口交付一次。
-    pub fn take_diagnostics_with_windows(
-        &mut self,
-    ) -> Vec<(Option<&'static str>, RuntimeDiagnostic)> {
-        std::mem::take(&mut self.state.borrow_mut().diagnostics)
-            .into_iter()
-            .map(|entry| (entry.window, entry.diagnostic))
-            .collect()
     }
 
     pub fn caret(&self, label: &str) -> Option<usize> {

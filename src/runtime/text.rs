@@ -3,7 +3,6 @@
 //! 文本层：文本编辑状态、选择/组合/IME 状态、文本输入应用与编辑模型变更。
 
 use super::input::*;
-use super::state::*;
 use super::turn::*;
 use super::*;
 
@@ -1481,4 +1480,451 @@ pub(super) fn set_local_selection(local: &mut LocalState, anchor: usize, focus: 
         editor.anchor = anchor;
         editor.selection = Some((anchor.min(focus), anchor.max(focus)));
     }
+}
+
+impl LocalState {
+    pub(super) fn is_composing(&self) -> bool {
+        matches!(self, Self::TextInput(editor) if editor.is_composing())
+    }
+}
+
+impl TextEditing {
+    pub(super) fn new(origin: u64) -> Self {
+        Self {
+            value: String::new(),
+            caret: 0,
+            anchor: 0,
+            selection: None,
+            composition: None,
+            history: TextHistory::default(),
+            lineage: EditLineage::new(origin),
+        }
+    }
+
+    pub(super) fn is_composing(&self) -> bool {
+        self.composition.is_some()
+    }
+
+    /// 记一次本地派发并把编辑器文本推进到派发值；处理器随后运行。
+    ///
+    /// `attempt` 是派发快照里的值绑定写入代数，`turn` 是派发所在 turn 的
+    /// epoch。两者一起界定结算窗口：只有同一 turn 的值阶段可以把代数差异
+    /// 当作处理器写入。
+    pub(super) fn dispatch(&mut self, value: &str, attempt: Option<u64>, turn: u64) -> TextTrace {
+        self.adopt(value);
+        let lineage = &mut self.lineage;
+        lineage.revision = lineage.revision.wrapping_add(1);
+        lineage.in_flight.push_back(DispatchedEdit {
+            revision: lineage.revision,
+            digest: text_digest(value),
+        });
+        while lineage.in_flight.len() > TEXT_IN_FLIGHT {
+            lineage.in_flight.pop_front();
+        }
+        lineage.pending_turn = Some(PendingTurn { turn, attempt });
+        TextTrace::LocalEdit {
+            origin: lineage.origin,
+            revision: lineage.revision,
+        }
+    }
+
+    /// 归约刷新看到的已提交值；返回需要写入 trace 的分类事件。
+    ///
+    /// 模型是值的权威，但模型可能滞后于本地编辑。分类依据是编辑谱系而不是
+    /// 单纯的“值变了”：同一 turn 内处理器写过的绑定按结算处理（包括归一化、
+    /// 截断或写回原值）；晚到的旧 revision 结算被忽略；其余变化是外部替换。
+    /// 命令失败后保留的 turn 身份不能跨 turn 结算：之后 turn 的删除是投递
+    /// 滞后，本地文本保留到卸载。
+    pub(super) fn observe(
+        &mut self,
+        committed: &str,
+        epoch: Option<u64>,
+        turn: u64,
+    ) -> Option<TextTrace> {
+        let origin = self.lineage.origin;
+        if self.lineage.observed.is_none() {
+            // 挂载后的第一次刷新：以绑定值初始化编辑器，没有可分类的编辑。
+            self.adopt(committed);
+            self.lineage.observed = Some(committed.to_owned());
+            return None;
+        }
+        let observed_changed = self.lineage.observed.as_deref() != Some(committed);
+        // 只有派发所在 turn 的值阶段消费 turn 身份；其它 turn 的刷新保留它，
+        // 因而代数差异不会把之后 turn 的删除误判成同一命令内的处理器写入。
+        let same_turn = self
+            .lineage
+            .pending_turn
+            .filter(|pending| pending.turn == turn);
+        if same_turn.is_some() {
+            self.lineage.pending_turn = None;
+        }
+        // 只有高于结算水位的派发才是当前编辑；更早的记录只用于辨认晚到值。
+        let pending = self
+            .lineage
+            .in_flight
+            .back()
+            .filter(|edit| edit.revision > self.lineage.settled)
+            .map(|edit| edit.revision);
+        let digest = text_digest(committed);
+        let stale = self
+            .lineage
+            .in_flight
+            .iter()
+            .rev()
+            .find(|edit| Some(edit.revision) != pending && edit.digest == digest)
+            .map(|edit| edit.revision);
+        let event = match pending {
+            None => {
+                if self.value == committed {
+                    None
+                } else if let Some(stale) = stale {
+                    // 已结算 revision 的晚到或重复值：本地文本与历史保持不变。
+                    Some(TextTrace::StaleSettlement {
+                        origin,
+                        current: self.lineage.revision,
+                        stale,
+                    })
+                } else {
+                    Some(self.external_reset(committed))
+                }
+            }
+            Some(revision) => {
+                let matched = self
+                    .lineage
+                    .in_flight
+                    .back()
+                    .is_some_and(|edit| edit.revision == revision && edit.digest == digest);
+                if matched {
+                    let normalized = self.settle_committed(committed, revision);
+                    Some(TextTrace::Settlement {
+                        origin,
+                        revision,
+                        normalized,
+                    })
+                } else if let Some(stale) = stale {
+                    // 旧 revision 的结算晚到：保留最新本地文本与历史。
+                    Some(TextTrace::StaleSettlement {
+                        origin,
+                        current: revision,
+                        stale,
+                    })
+                } else if let Some(pending) = same_turn {
+                    let written = match (pending.attempt, epoch) {
+                        (None, _) | (Some(_), None) => true,
+                        (Some(base), Some(current)) => base != current,
+                    };
+                    // 同一 turn 的刷新：处理器已经处理过这次编辑，写入值
+                    // 即使等于旧值或被归一化，也仍是这次编辑的结算。
+                    if written || observed_changed {
+                        let normalized = self.settle_committed(committed, revision);
+                        Some(TextTrace::Settlement {
+                            origin,
+                            revision,
+                            normalized,
+                        })
+                    } else {
+                        None
+                    }
+                } else if !observed_changed {
+                    // 模型仍停在编辑前的值：处理器把写入推迟到了之后的命令。
+                    None
+                } else {
+                    Some(self.external_reset(committed))
+                }
+            }
+        };
+        self.note_observed(committed);
+        event
+    }
+
+    /// 结算当前派发：采用提交值、夹取偏移并推进结算水位。
+    pub(super) fn settle_committed(&mut self, committed: &str, revision: u64) -> bool {
+        let normalized = self.value != committed;
+        self.settle_value(committed);
+        self.lineage.settled = self.lineage.settled.max(revision);
+        self.lineage.in_flight.pop_back();
+        self.lineage.pending_turn = None;
+        normalized
+    }
+
+    /// 外部替换：丢弃在途派发、清空历史、采用模型值并确定 selection 结果。
+    ///
+    /// 组合中到达的替换取消组合：preedit 被丢弃且不派发 `on:input`，caret
+    /// 落到新值末尾。非组合替换按下述规则夹取：空值归零并清空选择；非空值
+    /// 夹取 caret/anchor，完整落在新值内的 selection 保留，越界的收拢到末尾。
+    pub(super) fn external_reset(&mut self, committed: &str) -> TextTrace {
+        let origin = self.lineage.origin;
+        let revision = self.lineage.revision;
+        self.history.clear();
+        self.lineage.in_flight.clear();
+        self.lineage.pending_turn = None;
+        self.lineage.settled = self.lineage.revision;
+        self.adopt(committed);
+        let length = self.value.chars().count();
+        if self.composition.take().is_some() {
+            self.caret = length;
+            self.anchor = length;
+            self.selection = None;
+            return TextTrace::CompositionCancelledByReset { origin, revision };
+        }
+        if length == 0 {
+            self.caret = 0;
+            self.anchor = 0;
+            self.selection = None;
+        } else if self.selection.is_some_and(|(_, end)| end > length) {
+            self.caret = length;
+            self.anchor = length;
+            self.selection = None;
+        } else {
+            self.caret = self.caret.min(length);
+            self.anchor = self.anchor.min(length);
+        }
+        TextTrace::ExternalReset { origin, revision }
+    }
+
+    /// handler 拒绝一次 undo/redo 后恢复派发前的本地快照。
+    ///
+    /// 不能只丢弃谱系记录：本地文本若停在拒绝的目标值，flush 会把它当成
+    /// 外部替换并清空历史；恢复后模型值与本地值一致，历史与 caret 保留。
+    pub(super) fn restore_dispatch(&mut self, snapshot: &TextSnapshot) {
+        self.adopt(&snapshot.value);
+        self.caret = snapshot.caret;
+        self.anchor = snapshot.anchor;
+        self.selection = snapshot.selection;
+        self.clamp_offsets();
+    }
+
+    /// 采用模型值并把 caret/anchor/selection 夹回文本范围。
+    pub(super) fn settle_value(&mut self, value: &str) {
+        self.adopt(value);
+        self.clamp_offsets();
+    }
+
+    pub(super) fn adopt(&mut self, value: &str) {
+        if self.value != value {
+            self.value.clear();
+            self.value.push_str(value);
+        }
+    }
+
+    pub(super) fn note_observed(&mut self, committed: &str) {
+        if self.lineage.observed.as_deref() != Some(committed) {
+            self.lineage.observed = Some(committed.to_owned());
+        }
+    }
+
+    pub(super) fn clamp_offsets(&mut self) {
+        let length = self.value.chars().count();
+        self.caret = self.caret.min(length);
+        self.anchor = self.anchor.min(length);
+        if let Some((start, end)) = self.selection {
+            self.selection = Some(text_edit::normalized_range(start, end, length));
+        }
+    }
+
+    /// 元素卸载时释放编辑器文本、历史与谱系观察值。
+    pub(super) fn reset(&mut self) {
+        self.value = String::new();
+        self.history.clear();
+        self.lineage.discard_pending();
+        self.lineage.observed = None;
+    }
+}
+
+impl EditLineage {
+    pub(super) fn new(origin: u64) -> Self {
+        Self {
+            origin,
+            revision: 0,
+            settled: 0,
+            in_flight: VecDeque::new(),
+            observed: None,
+            pending_turn: None,
+        }
+    }
+
+    /// 丢弃在途派发与结算窗口；外部整体替换或卸载使用。
+    pub(super) fn discard_pending(&mut self) {
+        self.in_flight.clear();
+        self.pending_turn = None;
+    }
+
+    /// 处理器 panic：这次编辑不再等待结算。
+    ///
+    /// 命令错误不放弃派发；只有本地帧已经回滚的入口（组合提交在发布之前
+    /// 失败）在回滚时一并放弃。
+    pub(super) fn abort_dispatch(&mut self) {
+        self.pending_turn = None;
+        self.in_flight.pop_back();
+    }
+}
+
+/// 编辑值的稳定摘要；同一进程内的相等比较足够，不用于持久化或跨进程。
+pub(super) fn text_digest(value: &str) -> u64 {
+    let mut hasher = DefaultHasher::new();
+    value.hash(&mut hasher);
+    hasher.finish()
+}
+
+impl Composition {
+    /// 组合替换的字符区间；没有范围选择时折叠在组合开始的 caret。
+    pub(super) fn base_range(&self) -> (usize, usize) {
+        match self.base_selection {
+            Some((start, end)) => (start.min(end), start.max(end)),
+            None => (self.base_caret, self.base_caret),
+        }
+    }
+}
+
+impl TextFrame {
+    pub(super) fn of(editor: &TextEditing) -> Self {
+        Self {
+            value: editor.value.clone(),
+            caret: editor.caret,
+            anchor: editor.anchor,
+            // 折叠选择的 `None` 与 `Some((c, c))` 是同一位置；比较前统一。
+            selection: editor.selection.filter(|(start, end)| start != end),
+            preedit: editor
+                .composition
+                .as_ref()
+                .map(|composition| composition.preedit.clone()),
+        }
+    }
+}
+
+/// 当前仍挂载的输入帧；槽位已卸载或复用时不读取旧本地状态。
+pub(super) fn text_frame(state: &State, node: NodeId, element: usize) -> Option<TextFrame> {
+    if !state.element_is_current(element, node) {
+        return None;
+    }
+    match state.element_local(element) {
+        LocalState::TextInput(editor) => Some(TextFrame::of(editor)),
+        LocalState::Checkbox { .. } | LocalState::None => None,
+    }
+}
+
+impl TextEntry {
+    pub(super) fn bytes(&self) -> usize {
+        self.before.value.len() + self.after.value.len()
+    }
+}
+
+impl TextHistory {
+    pub(super) fn clear(&mut self) {
+        self.undo.clear();
+        self.redo.clear();
+        self.undo_bytes = 0;
+        self.redo_bytes = 0;
+        self.run = None;
+    }
+
+    /// 结束当前连续输入；下一次单字符插入开启新的撤销步。
+    pub(super) fn break_run(&mut self) {
+        self.run = None;
+    }
+
+    /// 记录一次已提交编辑；提交前后值相同则不记录，也不清空 redo。
+    ///
+    /// 相邻单字符插入在同一个 run 内合并：保留最早的 `before`，只推进
+    /// `after`。空白并入前一个 run，下一个非空白字符、其它编辑种类、
+    /// 移动、焦点变化或撤销/重做都会结束 run。
+    pub(super) fn record(&mut self, before: TextSnapshot, after: TextSnapshot, kind: EditKind) {
+        if before.value == after.value {
+            return;
+        }
+        self.redo.clear();
+        self.redo_bytes = 0;
+        let EditKind::Typing(scalar) = kind else {
+            self.run = None;
+            self.push_undo(TextEntry { before, after });
+            return;
+        };
+        if self.can_extend_run(scalar, &before) {
+            let entry = self.undo.back_mut().expect("an open run has an entry");
+            self.undo_bytes = self.undo_bytes.saturating_sub(entry.bytes());
+            entry.after = after;
+            self.undo_bytes += entry.bytes();
+            let run = self.run.as_mut().expect("an open run has state");
+            run.scalars += 1;
+            run.last = scalar;
+            trim_history(&mut self.undo, &mut self.undo_bytes);
+            if self.undo.is_empty() {
+                self.run = None;
+            }
+            return;
+        }
+        self.run = Some(InsertRun {
+            scalars: 1,
+            last: scalar,
+        });
+        self.push_undo(TextEntry { before, after });
+    }
+
+    pub(super) fn can_extend_run(&self, scalar: char, before: &TextSnapshot) -> bool {
+        let Some(run) = self.run else {
+            return false;
+        };
+        if run.scalars >= INSERT_RUN_SCALARS {
+            return false;
+        }
+        // 空白附在前一个词上；下一个词的首字符开启新步。
+        if run.last.is_whitespace() && !scalar.is_whitespace() {
+            return false;
+        }
+        // run 必须仍指向栈顶，且这次插入紧接在它记录的状态之后。
+        self.undo.back().is_some_and(|entry| entry.after == *before)
+    }
+
+    pub(super) fn push_undo(&mut self, entry: TextEntry) {
+        self.undo_bytes += entry.bytes();
+        self.undo.push_back(entry);
+        trim_history(&mut self.undo, &mut self.undo_bytes);
+    }
+
+    pub(super) fn push_redo(&mut self, entry: TextEntry) {
+        self.redo_bytes += entry.bytes();
+        self.redo.push_back(entry);
+        trim_history(&mut self.redo, &mut self.redo_bytes);
+    }
+
+    /// 取走 undo 栈顶，并同步扣减它占用的字节预算。
+    pub(super) fn pop_undo(&mut self) -> Option<TextEntry> {
+        let entry = self.undo.pop_back()?;
+        self.undo_bytes = self.undo_bytes.saturating_sub(entry.bytes());
+        if self.undo.is_empty() {
+            self.undo_bytes = 0;
+        }
+        Some(entry)
+    }
+
+    /// 取走 redo 栈顶，并同步扣减它占用的字节预算。
+    pub(super) fn pop_redo(&mut self) -> Option<TextEntry> {
+        let entry = self.redo.pop_back()?;
+        self.redo_bytes = self.redo_bytes.saturating_sub(entry.bytes());
+        if self.redo.is_empty() {
+            self.redo_bytes = 0;
+        }
+        Some(entry)
+    }
+}
+
+/// 淘汰最旧条目，直到条目数与快照文本字节数都回到上限内。
+pub(super) fn trim_history(stack: &mut VecDeque<TextEntry>, bytes: &mut usize) {
+    while stack.len() > HISTORY_ENTRIES || (*bytes > HISTORY_BYTES && !stack.is_empty()) {
+        if let Some(entry) = stack.pop_front() {
+            *bytes -= entry.bytes();
+        }
+    }
+}
+
+pub(super) fn text_snapshot(local: &LocalState) -> Option<TextSnapshot> {
+    let LocalState::TextInput(editor) = local else {
+        return None;
+    };
+    Some(TextSnapshot {
+        value: editor.value.clone(),
+        caret: editor.caret,
+        anchor: editor.anchor,
+        selection: editor.selection,
+    })
 }
