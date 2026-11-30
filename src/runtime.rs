@@ -385,7 +385,8 @@ impl RevealProbe {
 /// 都由真正提交它们的 turn 报告。
 #[derive(Clone, Copy, Default)]
 struct RoutedKeyFrame {
-    /// 这棵树的已提交呈现变了：文本帧、复选值、焦点或挂载结构。
+    /// 这棵树的已提交呈现变了：文本帧、复选值、焦点、挂载结构，或快照
+    /// 渲染的纯文本/属性/样式内容。
     moved: bool,
     /// 已提交的焦点变化。
     focus_changed: bool,
@@ -411,12 +412,23 @@ impl RoutedKeyFrame {
 /// 值阶段的模型写入也可能等到之后的 turn 才发布。turn 报告必须与宿主看到
 /// 的上一次提交比较，而不是与派发前的本地帧比较；每次提交时按仍挂载的
 /// 元素重建这份影子，`route_keydown` 在派发前取、收尾后与新的影子比较。
-/// 重建沿已提交的挂载树线性遍历一次，只克隆文本帧与复选值。
+/// 重建沿已提交的挂载树线性遍历一次：克隆文本帧与复选值，并把快照渲染的
+/// 其余内容（纯文本节点文本、属性与样式值）哈希成 [`Self::content`]。
 #[derive(Clone, Default)]
 struct CommittedPresentation {
     /// 挂载节点身份与顺序的指纹：值刷新不改变它，Show 分支、For 已挂载
     /// 行集、窗口化 For 的行带字段与挂载/卸载会改变它。
     structure: u64,
+    /// `structure`/`frames`/`checkboxes`/焦点之外，快照渲染的已提交内容
+    /// 指纹：纯文本节点文本、属性值与样式值（class 声明、inline 已提交值，
+    /// 以及文本输入的 `value` 与复选框的 `checked` 本地覆盖）。
+    ///
+    /// 与 `structure` 一样是 64 位指纹：相同内容总有相同指纹，不同内容以
+    /// 约 2 的 64 次方分之一的概率碰撞，碰撞只会漏报变化、不会让相同内容
+    /// 报出变化。
+    /// 提交时直接哈希绑定表里的已提交字符串，不克隆；代价与快照构建同一
+    /// 量级，随仍挂载的渲染字节数线性增长。
+    content: u64,
     /// 提交时仍挂载的文本输入帧。
     frames: BTreeMap<usize, (NodeId, TextFrame)>,
     /// 提交时的复选本地值。
@@ -431,6 +443,7 @@ impl CommittedPresentation {
     /// 两次提交之间的呈现是否不同。
     fn differs(&self, after: &Self) -> bool {
         self.structure != after.structure
+            || self.content != after.content
             || self.focused != after.focused
             || self.frames != after.frames
             || self.checkboxes != after.checkboxes
@@ -939,13 +952,15 @@ impl TurnReport {
     /// 又提交一帧等值呈现仍算变化。需要精确内容比较的宿主要读取已提交的
     /// 快照。普通 turn（复选 `change`、文本编辑与 `input()`、撤销/重做、
     /// 组合、click/press/submit、直接与路由 keydown）都按整棵树的已提交
-    /// 帧比较：值阶段在这些收尾里发布的文本帧模型写入（被处理元素之外也
-    /// 算）、被处理输入的 caret 默认、已提交的复选/文本帧变化与提交的挂载
-    /// 结构都会置位，即使焦点在别的节点上。帧比较覆盖仍挂载的文本输入、
-    /// 复选值与焦点；纯文本节点的内容与属性/样式值不在其中，仍按处理器
-    /// 写入证据报告（只在之后的提交里才发布的纯内容变化由 #434 跟踪）。
-    /// 焦点/失焦/遍历命令不采样写入证据，只按已提交帧差异报告；其 handler
-    /// 对纯文本/属性内容的写入因此不在报告范围内，见 #434。
+    /// 呈现比较：值阶段在这些收尾里发布的文本帧模型写入（被处理元素之外也
+    /// 算）、被处理输入的 caret 默认、已提交的复选/文本帧变化、纯文本节点
+    /// 文本与属性/样式值的变化与提交的挂载结构都会置位，即使焦点在别的
+    /// 节点上。比较覆盖仍挂载的文本输入帧、复选值、焦点、挂载结构，以及
+    /// 快照在它们之外渲染的已提交内容（文本节点文本、属性值与样式值，含
+    /// 文本输入的 `value` 与复选框的 `checked` 本地覆盖）；快照不渲染的
+    /// 状态不参与。焦点/失焦/遍历命令不采样写入证据，只按已提交呈现差异
+    /// 报告；随它们的收尾一并发布的 handler 写入同样按快照可见的内容变化
+    /// 置位。
     /// 直接 caret/selection 原语（`set_caret_node`/
     /// `set_selection_node`/`select_all_node`）同样按提交判定：编辑位置真的
     /// 变化并推进了树 revision 时置位——已提交的文本帧包含未聚焦输入的
@@ -3263,9 +3278,17 @@ impl State {
             focused_element,
             ..CommittedPresentation::default()
         };
-        let mut hasher = DefaultHasher::new();
-        collect_committed_presentation(self, &tree.nodes, &mut presentation, &mut hasher);
-        presentation.structure = hasher.finish();
+        let mut structure = DefaultHasher::new();
+        let mut content = DefaultHasher::new();
+        collect_committed_presentation(
+            self,
+            &tree.nodes,
+            &mut presentation,
+            &mut structure,
+            &mut content,
+        );
+        presentation.structure = structure.finish();
+        presentation.content = content.finish();
         if let Some(tree) = self.trees.get_mut(&key) {
             tree.committed = Some(Rc::new(presentation));
         }
@@ -13059,10 +13082,10 @@ impl Runtime {
             // caret 只在 flush 成功时落位，失败路径没有额外的 caret 变化。
             let turn_committed = with_state(|state| state.next_tree_revision) != revision_before;
             let handler_wrote = with_state(State::write_witness) != writes_before;
-            // 同一收尾在任一树里发布的保留帧也是呈现变化；处理器写入仍是
-            // 纯文本等影子之外内容的呈现变化证据，只在本次 turn 确实提交过
-            // 时计入。reveal 只取已提交帧：caret 落位已由上面的提交进入
-            // 影子，本地 caret 的移动不另置位。
+            // 同一收尾在任一树里发布的保留帧也是呈现变化；处理器写入是
+            // 等值提交的补充证据，只在本次 turn 确实提交过时计入。reveal
+            // 只取已提交帧：caret 落位已由上面的提交进入影子，本地 caret
+            // 的移动不另置位。
             let diff = frames.diff_since(Some(tree));
             if diff.moved || (turn_committed && handler_wrote) {
                 report.mark_changed();
@@ -13352,9 +13375,10 @@ impl Runtime {
         }
         let handler_wrote = with_state(State::write_witness) != writes_before;
         // 提交后的差异按两次已提交影子计算：树里任一文本帧/复选值/焦点/
-        // 结构的移动都计入 changed，caret/组合显露只来自已提交帧。影子
-        // 总在首次提交时建立；缺失时回退到派发前后的本地探针（内部不变量
-        // 的防御路径，正常入口走不到）。
+        // 结构或快照渲染内容（纯文本、属性、样式）的移动都计入
+        // changed，caret/组合显露只来自已提交帧。影子总在首次提交时建立；
+        // 缺失时回退到派发前后的本地探针（内部不变量的防御路径，正常入口
+        // 走不到）。
         let (frame, frame_moved) = match (routed_committed, committed_before.as_deref()) {
             (true, Some(before)) => {
                 let after = routed_tree.and_then(|tree| {
@@ -13740,8 +13764,8 @@ impl Runtime {
                 let committed = finish.committed;
                 let handler_wrote = with_state(State::write_witness) != writes_before;
                 let diff = frames.diff_since(tree);
-                // 已提交影子是唯一的变化证据；处理器写入是影子之外的
-                // 纯文本/属性内容的证据。reveal 只取已提交帧。
+                // 已提交影子是唯一的变化证据；处理器写入只是等值提交的
+                // 补充证据。reveal 只取已提交帧。
                 if diff.moved || (committed && handler_wrote) {
                     report.mark_changed();
                 }
@@ -14560,8 +14584,10 @@ impl Runtime {
                 // HandlerPanicked 丢掉。已发布的提交保留派发：命令失败
                 // 不放弃尚未结算的本地编辑。未发布的提交已经把本地帧
                 // 回滚到提交前，派发文本不在编辑器里，随回滚一起放弃，
-                // 避免之后的值阶段结算一个用户看不到的编辑；处理器
-                // panic 已在 `commit_composition` 里放弃过，不能重复。
+                // 避免之后的值阶段结算一个用户看不到的编辑。处理器
+                // panic 已在 `commit_composition` 里放弃过，不能重复：
+                // 再次放弃会弹掉更早的待结算编辑；放弃只作用于当前
+                // 派发，更早的编辑保留自己的投递滞后。
                 if !abandoned && !committed {
                     with_state(|state| abort_text_dispatch_if_current(state, node, element));
                 }
@@ -14717,6 +14743,8 @@ impl Runtime {
         // 派发在组合结束与 `on:input` 处理器运行期间仍待结算。handler panic
         // 与 `apply_text_edit` 一样放弃这次派发，编辑器由收尾刷新带回最后
         // 已提交值；handler 返回普通 `Err` 只停止后续阶段，不放弃派发。
+        // 放弃只作用于当前派发：投递滞后不再适用于它，更早的待结算编辑
+        // 保留自己的投递滞后。
         let mut abandoned = false;
         let mut end_payload =
             CompositionEvent::new(node, CompositionPhase::End, text.to_owned(), caret, None);
@@ -14917,7 +14945,7 @@ impl Runtime {
             let tree = with_state(|state| state.tree_for_element(element));
             // 收尾 flush 可能发布早先失败 turn 保留的帧；turn 开始时的已提交
             // 影子才是宿主看到的上一次提交，也是 changed/reveal 的基线。
-            // 处理器写入仍是纯文本等影子之外内容的呈现变化证据。
+            // 处理器写入仍是等值提交的呈现变化证据。
             let frames = CommittedFrameBaseline::capture();
             let (event_id, event) =
                 self.take_node_event(node, element, EventKind::Submit, NodeOperation::Submit)?;
@@ -16428,28 +16456,35 @@ fn set_local_selection(local: &mut LocalState, anchor: usize, focus: usize) {
     }
 }
 
-/// 收集一棵树的已发布帧：文本/复选本地值、树内焦点与挂载结构指纹。
+/// 收集一棵树的已发布帧：文本/复选本地值、树内焦点、挂载结构指纹与快照
+/// 渲染的其余内容指纹。
 ///
-/// 指纹按遍历顺序写入每个挂载节点的身份；值刷新不会改变挂载节点身份，
+/// 结构指纹按遍历顺序写入每个挂载节点的身份；值刷新不会改变挂载节点身份，
 /// Show 分支切换、For 已挂载行集变化与挂载/卸载会。窗口化 For 的行带
 /// 字段（`first_row`/`total_rows`）也属于指纹：它们经快照的 `row_bands`
 /// 发布。未窗口化 For 不发布行带，这两个字段不参与。指纹在提交时从
 /// **已提交的挂载树**计算，拟议结构回滚后的临时挂载不会留在基线里。
+///
+/// 内容指纹只覆盖快照渲染、但不在 `frames`/`checkboxes`/结构里的已提交
+/// 状态：纯文本节点文本、属性值与样式值。绑定槽仍是值权威，这里读取已
+/// 提交值而不重新求值。
 fn collect_committed_presentation(
     state: &State,
     nodes: &[MountedNode],
     out: &mut CommittedPresentation,
-    hasher: &mut DefaultHasher,
+    structure: &mut DefaultHasher,
+    content: &mut DefaultHasher,
 ) {
     for node in nodes {
         match node {
             MountedNode::Text(id) => {
-                0u8.hash(hasher);
-                id.hash(hasher);
+                0u8.hash(structure);
+                id.hash(structure);
+                hash_committed_text(state, *id, content);
             }
             MountedNode::Element(id) => {
-                1u8.hash(hasher);
-                id.hash(hasher);
+                1u8.hash(structure);
+                id.hash(structure);
                 match state.element_local(*id) {
                     LocalState::TextInput(editor) => {
                         out.frames
@@ -16461,24 +16496,43 @@ fn collect_committed_presentation(
                     }
                     LocalState::None => {}
                 }
-                collect_committed_presentation(state, &state.elements[*id].children, out, hasher);
+                hash_committed_element_content(state, *id, content);
+                collect_committed_presentation(
+                    state,
+                    &state.elements[*id].children,
+                    out,
+                    structure,
+                    content,
+                );
             }
             MountedNode::Component(id) => {
-                2u8.hash(hasher);
-                id.hash(hasher);
-                collect_committed_presentation(state, &state.components[*id].children, out, hasher);
+                2u8.hash(structure);
+                id.hash(structure);
+                collect_committed_presentation(
+                    state,
+                    &state.components[*id].children,
+                    out,
+                    structure,
+                    content,
+                );
             }
             MountedNode::Show(payload) => {
-                3u8.hash(hasher);
-                payload.hash(hasher);
+                3u8.hash(structure);
+                payload.hash(structure);
                 let show = state.nodes.show(*payload);
                 if let Some(branch) = &show.active {
-                    collect_committed_presentation(state, &branch.children, out, hasher);
+                    collect_committed_presentation(
+                        state,
+                        &branch.children,
+                        out,
+                        structure,
+                        content,
+                    );
                 }
             }
             MountedNode::For(payload) => {
-                4u8.hash(hasher);
-                payload.hash(hasher);
+                4u8.hash(structure);
+                payload.hash(structure);
                 let for_node = state.nodes.for_node(*payload);
                 // 只有窗口化 For 的行带属于已提交呈现：快照仅在行高与
                 // spacer 同时存在时发布 `row_bands`，此时已挂载行不变而
@@ -16487,24 +16541,146 @@ fn collect_committed_presentation(
                 // 的已删除行消失只改变 `total_rows`。`window_count` 只是
                 // 宿主请求的跨度，快照不暴露、也不标脏，同样不能进入指纹。
                 if for_node.host_row_band().is_some() {
-                    for_node.first_row.hash(hasher);
-                    for_node.total_rows.hash(hasher);
+                    for_node.first_row.hash(structure);
+                    for_node.total_rows.hash(structure);
                 }
                 if let Some((top, _)) = for_node.spacers {
-                    5u8.hash(hasher);
-                    top.hash(hasher);
+                    5u8.hash(structure);
+                    top.hash(structure);
+                    // spacer 与普通元素一样经 `collect_element` 进入快照：
+                    // 它的 role 与高度样式属于渲染内容。
+                    hash_committed_element_content(state, top, content);
                 }
                 for key in &for_node.order {
-                    key.hash(hasher);
+                    key.hash(structure);
                     if let Some(item) = for_node.items.get(key) {
-                        collect_committed_presentation(state, &item.children, out, hasher);
+                        collect_committed_presentation(
+                            state,
+                            &item.children,
+                            out,
+                            structure,
+                            content,
+                        );
                     }
                 }
                 if let Some((_, bottom)) = for_node.spacers {
-                    6u8.hash(hasher);
-                    bottom.hash(hasher);
+                    6u8.hash(structure);
+                    bottom.hash(structure);
+                    hash_committed_element_content(state, bottom, content);
                 }
             }
+        }
+    }
+}
+
+/// 快照渲染的一个属性值：文本或布尔。
+#[derive(Clone, Copy)]
+enum RenderedValue<'a> {
+    Text(&'a str),
+    Bool(bool),
+}
+
+/// 哈希纯文本节点在已提交快照里渲染的文本。
+///
+/// 与 [`State::text_value`] 的渲染一致：没有绑定表或首次求值尚未成功时
+/// 呈现为空串，因此指纹也按空串计。
+fn hash_committed_text(state: &State, payload: u32, hasher: &mut DefaultHasher) {
+    let text = state.nodes.text(payload);
+    let committed = state
+        .nodes
+        .binding_table(text.tree)
+        .and_then(|table| table.text_current(text.binding))
+        .unwrap_or_default();
+    7u8.hash(hasher);
+    committed.hash(hasher);
+}
+
+/// 哈希元素在已提交快照里渲染的属性与样式值。
+///
+/// 逐项复现 [`snapshot_attrs`] 与 [`snapshot_styles`] 的渲染：没有绑定表、
+/// 没有已提交值或类型不是 text/bool/样式值的条目都不进入指纹；文本输入与
+/// 复选框的本地 `value`/`checked` 覆盖与快照一致（这些本地值也已在
+/// `frames`/`checkboxes` 里比较，这里保持指纹与快照同形）。class 声明虽由
+/// 挂载计划静态给出，也按快照顺序廉价哈希，指纹才与 `snapshot_styles` 的
+/// 输出一一对应。
+fn hash_committed_element_content(state: &State, element: usize, hasher: &mut DefaultHasher) {
+    let table = state.element_binding_table(element);
+    let local = state.element_local(element);
+    let mut rendered_value = false;
+    let mut rendered_checked = false;
+    for attr in state.element_attrs(element) {
+        let Some(table) = table else {
+            break;
+        };
+        let rendered = if table.is_text(attr.binding) {
+            table.text_current(attr.binding).map(RenderedValue::Text)
+        } else if table.is_bool(attr.binding) {
+            table.bool_current(attr.binding).map(RenderedValue::Bool)
+        } else {
+            None
+        };
+        let Some(rendered) = rendered else {
+            continue;
+        };
+        // 快照在绑定值之后用本地状态覆盖同名属性，位置保持不变。
+        match (attr.name, local) {
+            ("value", LocalState::TextInput(editor)) => {
+                rendered_value = true;
+                hash_rendered_attr(hasher, attr.name, RenderedValue::Text(&editor.value));
+            }
+            ("checked", LocalState::Checkbox { checked }) => {
+                rendered_checked = true;
+                hash_rendered_attr(hasher, attr.name, RenderedValue::Bool(*checked));
+            }
+            _ => {
+                rendered_value |= attr.name == "value";
+                rendered_checked |= attr.name == "checked";
+                hash_rendered_attr(hasher, attr.name, rendered);
+            }
+        }
+    }
+    // 快照为没有同名已渲染属性的本地状态补一条；顺序在绑定属性之后。
+    if let LocalState::Checkbox { checked } = local
+        && !rendered_checked
+    {
+        hash_rendered_attr(hasher, "checked", RenderedValue::Bool(*checked));
+    }
+    if let LocalState::TextInput(editor) = local
+        && !rendered_value
+    {
+        hash_rendered_attr(hasher, "value", RenderedValue::Text(&editor.value));
+    }
+    for style in state.element_class_styles(element) {
+        8u8.hash(hasher);
+        style.property().hash(hasher);
+        style.value().hash(hasher);
+        style.condition().hash(hasher);
+    }
+    let Some(table) = table else {
+        return;
+    };
+    for style in state.element_inline_styles(element) {
+        let Some(value) = table.inline_style(style.binding) else {
+            continue;
+        };
+        9u8.hash(hasher);
+        style.property.hash(hasher);
+        value.hash(hasher);
+    }
+}
+
+/// 哈希一个已渲染属性；组件类型标签区分同名但不同值类型的属性。
+fn hash_rendered_attr(hasher: &mut DefaultHasher, name: &'static str, value: RenderedValue<'_>) {
+    10u8.hash(hasher);
+    name.hash(hasher);
+    match value {
+        RenderedValue::Text(text) => {
+            0u8.hash(hasher);
+            text.hash(hasher);
+        }
+        RenderedValue::Bool(value) => {
+            1u8.hash(hasher);
+            value.hash(hasher);
         }
     }
 }
