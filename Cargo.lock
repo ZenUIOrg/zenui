@@ -2433,6 +2433,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "zenui-conformance"
+version = "0.1.0"
+dependencies = [
+ "trybuild",
+ "zenui",
+ "zenui-windows",
+]
+
+[[package]]
 name = "zenui-core"
 version = "0.1.0"
 
