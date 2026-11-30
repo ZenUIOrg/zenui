@@ -21432,7 +21432,7 @@ mod tests {
 
     /// 窗口化行的 blur 处理器返回 `Err`。
     ///
-    /// 使用 `&mut BlurEvent`：按值兼容适配器会丢弃 `HandlerOutcome`（#404）。
+    /// 使用 `&mut BlurEvent`：按值兼容适配器会执行 `HandlerOutcome`，但 payload 副本无法控制完整事件。
     #[component]
     fn PublicBlurFailureList() -> MountResult<MountPlan> {
         let store = Store::new();

@@ -10,7 +10,7 @@ use crate::menu::{
     MenuSpec, ShortcutError,
 };
 use crate::presentation::Appearance;
-use crate::runtime::EventTarget;
+use crate::runtime::{EventTarget, TurnReport};
 use crate::task::TaskScope;
 use crate::view::{
     HandlerOutcome, IntoHandlerOutcome, KeyEvent, MountError, MountPlan, MountResult,
@@ -460,11 +460,19 @@ pub enum CloseError {
     /// 处理器没有让声明的确认窗口变为可见。
     ConfirmationNotShown,
     /// 处理器 panic；取消本次 epoch，已提交写入仍随关闭 turn 收尾。
+    ///
+    /// `report` 是这次关闭 turn 的 [`TurnReport`]：首项是同一个
+    /// `HandlerPanicked`，其后是 panic 前写入收尾产生的 typed 错误（首个
+    /// flush 失败、多树其余失败、绑定 fault、焦点/blur 处理器结果、cleanup
+    /// panic、创建拒绝与预算超限）。`changed` 按已提交帧与处理器写入证据
+    /// 判定；关闭没有原生默认动作，`outcome`/`reveal` 保持默认。
     HandlerPanicked {
         /// 关闭处理器所属的窗口目录键。
         window: &'static str,
         /// panic 消息与位置。
         panic: zenui_core::PanicInfo,
+        /// 关闭 turn 的完整报告；panic 与收尾错误都在其中。
+        report: TurnReport,
     },
 }
 
@@ -1020,7 +1028,7 @@ impl fmt::Display for CloseError {
             Self::ConfirmationNotShown => {
                 f.write_str("the close handler did not show the declared confirmation window")
             }
-            Self::HandlerPanicked { window, panic } => write!(
+            Self::HandlerPanicked { window, panic, .. } => write!(
                 f,
                 "the close handler of window {window} panicked; the window stays open: {panic}"
             ),

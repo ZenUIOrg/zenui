@@ -1,0 +1,48 @@
+warning: unnecessary braces around function argument
+ --> tests/compile_fail/focus_value_not_an_outcome.rs:5:45
+  |
+5 |         <button aria:label="probe" on:focus={|_event: FocusEvent| 1_u8}>"Probe"</button>
+  |                                             ^                         ^
+  |
+  = note: `#[warn(unused_braces)]` (part of `#[warn(unused)]`) on by default
+help: remove these braces
+  |
+5 -         <button aria:label="probe" on:focus={|_event: FocusEvent| 1_u8}>"Probe"</button>
+5 +         <button aria:label="probe" on:focus=|_event: FocusEvent| 1_u8>"Probe"</button>
+  |
+
+error[E0277]: the trait bound `u8: IntoHandlerOutcome` is not satisfied
+ --> tests/compile_fail/focus_value_not_an_outcome.rs:4:13
+  |
+4 |       let _ = view! {
+  |  _____________^
+5 | |         <button aria:label="probe" on:focus={|_event: FocusEvent| 1_u8}>"Probe"</button>
+6 | |     };
+  | |_____^ the trait `IntoHandlerOutcome` is not implemented for `u8`
+  |
+help: the following other types implement trait `IntoHandlerOutcome`
+ --> src/view.rs
+  |
+  |   impl IntoHandlerOutcome for HandlerOutcome {
+  |   ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ `HandlerOutcome`
+...
+  |   impl IntoHandlerOutcome for () {
+  |   ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ `()`
+...
+  |   impl<T: 'static> IntoHandlerOutcome for WriteOp<T> {
+  |   ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ `WriteOp<T>`
+...
+  | / impl<T, E> IntoHandlerOutcome for Result<T, E>
+  | | where
+  | |     T: IntoHandlerPayload,
+  | |     E: Into<HandlerError>,
+  | |__________________________^ `Result<T, E>`
+note: required by a bound in `on_focus_value`
+ --> src/view.rs
+  |
+  | pub fn on_focus_value<R>(mut handler: impl FnMut(FocusEvent) -> R + 'static) -> Attr
+  |        -------------- required by a bound in this function
+  | where
+  |     R: IntoHandlerOutcome,
+  |        ^^^^^^^^^^^^^^^^^^ required by this bound in `on_focus_value`
+  = note: this error originates in the macro `view` (in Nightly builds, run with -Z macro-backtrace for more info)

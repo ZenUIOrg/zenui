@@ -1026,7 +1026,9 @@ fn a_panicking_focus_handler_restores_the_event_slot() {
         view! {
             <view
                 aria:label="panel"
-                on:focus={move |_event: FocusEvent| panic!("boom")}
+                on:focus={move |_event: FocusEvent| -> () {
+                    panic!("boom");
+                }}
             >
                 <text>"panel"</text>
             </view>
@@ -2179,5 +2181,111 @@ fn blur_node_reports_the_kept_frame_the_cleared_focus_publishes() {
         element.edit().expect("edit state").caret(),
         3,
         "the committed frame carries the kept caret"
+    );
+}
+
+#[component]
+fn ValueAdapterProbe() -> MountResult<MountPlan> {
+    let store = Store::new();
+    let rows = memo(move || store.rows(Filter::All).len().to_string());
+    view! {
+        <view>
+            <text aria:label="rows">{rows}</text>
+            <button
+                aria:label="write"
+                on:focus={move |_event: FocusEvent| store.insert("row")}
+            >"Write"</button>
+            <button
+                aria:label="refuse"
+                on:focus={move |_event: FocusEvent| -> Result<(), HandlerError> {
+                    Err(HandlerError::new("focus refused"))
+                }}
+            >"Refuse"</button>
+            <button
+                aria:label="blur-write"
+                on:blur={move |_event: BlurEvent| store.insert("row")}
+            >"Blur Write"</button>
+            <button
+                aria:label="blur-refuse"
+                on:blur={move |_event: BlurEvent| -> Result<(), HandlerError> {
+                    Err(HandlerError::new("blur refused"))
+                }}
+            >"Blur"</button>
+        </view>
+    }
+}
+
+fn value_adapter_probe() -> Runtime {
+    let mut app = Runtime::new();
+    app.mount(|| view! { <ValueAdapterProbe /> })
+        .expect("mount the value-adapter probe");
+    app
+}
+
+fn row_count(app: &Runtime) -> String {
+    app.presentation()
+        .expect("snapshot")
+        .find_label("rows")
+        .expect("the row count")
+        .text()
+}
+
+#[test]
+fn a_by_value_focus_handler_executes_its_write_op() {
+    let mut app = value_adapter_probe();
+    let report = app.focus("write").expect("the focus turn");
+    assert_eq!(
+        row_count(&app),
+        "1",
+        "the WriteOp returned by the by-value handler runs exactly once"
+    );
+    assert!(
+        report.changed(),
+        "the committed write is a presentation change"
+    );
+}
+
+#[test]
+fn a_by_value_focus_handler_reports_its_err() {
+    let mut app = value_adapter_probe();
+    let report = app.focus("refuse").expect("the focus turn");
+    assert!(
+        matches!(
+            report.errors(),
+            [TurnError::HandlerFailed(error)] if error.message() == "focus refused"
+        ),
+        "the by-value focus handler's Err enters the turn report: {:?}",
+        report.errors()
+    );
+}
+
+#[test]
+fn a_by_value_blur_handler_reports_its_err() {
+    let mut app = value_adapter_probe();
+    app.focus("blur-refuse").expect("focus the blur handler");
+    let report = app.blur().expect("the blur turn");
+    assert!(
+        matches!(
+            report.errors(),
+            [TurnError::HandlerFailed(error)] if error.message() == "blur refused"
+        ),
+        "the by-value blur handler's Err enters the turn report: {:?}",
+        report.errors()
+    );
+}
+
+#[test]
+fn a_by_value_blur_handler_executes_its_write_op() {
+    let mut app = value_adapter_probe();
+    app.focus("blur-write").expect("focus the blur writer");
+    let report = app.blur().expect("the blur turn");
+    assert_eq!(
+        row_count(&app),
+        "1",
+        "the WriteOp returned by the by-value blur handler runs exactly once"
+    );
+    assert!(
+        report.changed(),
+        "the committed write is a presentation change"
     );
 }

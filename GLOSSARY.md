@@ -69,7 +69,7 @@ _Avoid_: host worker, UI task, dialog task, file drop
 _Avoid_: platform backend, shell
 
 **turn**:
-一次派发（用户输入、命令、拖放、UIA 动作或任务交付批次）从 handler、模型/UI 写入、flush、快照发布到宿主动作结算的同步边界。一个 turn 可以包含多次提交，发布会累计这些变化；空 click、相等写入与纯 runtime 计数变化仍构成 turn，但不产生 effective change。任务交付批次内的 continuation 只写状态，首个失败停止后续 step，批次末统一 flush 一次。每个 turn 有处理器、窗口/会话请求与结构结算预算；超限记入 `TurnBudget` 报告并停止继续执行，已提交写入保留。处理器内再次派发的 `Intent` 在外层 turn 结束后按 FIFO 执行（Delivery 批次不 drain，留给下一次能收尾的普通 turn，见 #404）；直接原语在 turn 内调用返回 `DispatchError::Reentrant`，其提前返回只结束自己的 turn，不丢弃更早批次排队的 `Intent`。
+一次派发（用户输入、命令、拖放、UIA 动作或任务交付批次）从 handler、模型/UI 写入、flush、快照发布到宿主动作结算的同步边界。一个 turn 可以包含多次提交，发布会累计这些变化；空 click、相等写入与纯 runtime 计数变化仍构成 turn，但不产生 effective change。任务交付批次内的 continuation 只写状态，首个失败停止后续 step，批次末统一 flush 一次。每个 turn 有处理器、窗口/会话请求与结构结算预算；超限记入 `TurnBudget` 报告并停止继续执行，已提交写入保留。处理器内再次派发的 `Intent` 在外层 turn 结束后按 FIFO 执行（Delivery 批次也在本批次内 drain）；直接原语在 turn 内调用返回 `DispatchError::Reentrant`，其提前返回只结束自己的 turn，不丢弃更早批次排队的 `Intent`。
 _Avoid_: frame, event loop iteration
 
 **Intent**:
@@ -109,7 +109,7 @@ turn 的 `consumed` 与 `prevent_default` 两个布尔结果；处理器、窗�
 _Avoid_: handler result, default action flag
 
 **DeliveryReport**:
-一次 `Runtime::drive_tasks` 批次的报告：`delivered`、`discarded` 与 `errors`。continuation 的 `MountError`、上下文 fault、写入错误、批次末 flush 错误，以及批次末焦点/blur 处理器的 `Err`/panic 与预算超限都留在报告里——只限本批次 turn 记录的项；非 turn 刷新结算焦点产生的处理器错误没有批次通道，留给下一次带报告的普通 turn，不冒充批次错误。多树 flush 的每一棵失败树与未消费的结构写入标记都进入 `errors`，不只第一棵。批次在首个失败处停止后续 step，但已提交的写入仍按一次 flush 呈现。`FieldFault`/`CleanupPanicked` 的批次聚合与批次内排队 Intent 的同批次 drain 属于 #404，代码注释显式记录该缺口。宿主把报告错误转成可恢复诊断，不结束会话。
+一次 `Runtime::drive_tasks` 批次的报告：`delivered`、`discarded` 与 `errors`。continuation 的 `MountError`、上下文 fault、写入错误、批次末 flush 错误，以及批次末焦点/blur 处理器的 `Err`/panic 与预算超限都留在报告里——只限本批次 turn 记录的项；非 turn 刷新结算焦点产生的处理器错误没有批次通道，留给下一次带报告的普通 turn，不冒充批次错误。多树 flush 的每一棵失败树与未消费的结构写入标记都进入 `errors`，不只第一棵。批次在首个失败处停止后续 step，但已提交的写入仍按一次 flush 呈现。批次末绑定读取失败以 `MountError::Read`、cleanup panic 以 `MountError::CleanupPanicked` 进入报告；批次内排队的 Intent 在同一公开入口内 drain，嵌套 turn 的错误转换成 `MountError` 并入同一报告，批次外暂存的 pending 记录不被嵌套 turn 认领。宿主把报告错误转成可恢复诊断，不结束会话。
 _Avoid_: task report, wake result
 
 **effective change**:
@@ -181,7 +181,7 @@ _Avoid_: read error, missing value
 _Avoid_: flush result, frame report
 
 **CloseOutcome**:
-关闭处理器对一次 `CloseRequest` 的结算：Allow 释放父窗口与确认窗口，Deny 释放确认窗口并恢复父窗口，Pending 保持 epoch 待决并要求同一 closing turn 内显示确认窗口。它不同于窗口方法返回的 typed `CloseError`。
+关闭处理器对一次 `CloseRequest` 的结算：Allow 释放父窗口与确认窗口，Deny 释放确认窗口并恢复父窗口，Pending 保持 epoch 待决并要求同一 closing turn 内显示确认窗口。它不同于窗口方法返回的 typed `CloseError`；`CloseError::HandlerPanicked` 携带这次关闭 turn 的 `TurnReport`（panic 与收尾错误）。
 _Avoid_: close result, confirm result
 
 **PresentationSnapshot**（presentation snapshot）:

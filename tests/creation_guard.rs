@@ -2540,10 +2540,11 @@ fn a_context_primary_rejected_close_flush_keeps_its_creation_for_the_next_turn()
     );
 }
 
-/// 关闭处理器 panic 前记录的创建拒绝：panic 已撤销 epoch，拒绝仍要留给
-/// 下一次普通 turn（关闭入口只返回 panic）。
+/// 关闭处理器 panic 前记录的创建拒绝：panic 撤销 epoch，但拒绝必须随关闭
+/// turn 的报告一起交付，不能因为 `begin_turn` 清空 `creation_error` 或入口
+/// 只返回 panic 而丢失。
 #[test]
-fn a_panicking_close_handler_keeps_its_creation_rejection_for_the_next_turn() {
+fn a_panicking_close_handler_reports_its_creation_rejection_in_the_close_turn() {
     let mut app = Runtime::new();
     app.declare_windows(|catalog| {
         catalog.window(
@@ -2576,32 +2577,29 @@ fn a_panicking_close_handler_keeps_its_creation_rejection_for_the_next_turn() {
     let error = app
         .request_close(main)
         .expect_err("the close handler panics");
+    let WindowError::Close(CloseError::HandlerPanicked { report, .. }) = &error else {
+        panic!("the panic remains the close channel's error: {error:?}");
+    };
     assert!(
         matches!(
-            error,
-            WindowError::Close(CloseError::HandlerPanicked { .. })
+            report.errors(),
+            [TurnError::HandlerPanicked(panic), TurnError::Creation(CreationError::NoOwner {
+                phase: Phase::Event
+            })] if panic.message() == "close handler boom"
         ),
-        "the panic remains the close channel's error: {error:?}"
+        "the close turn reports the panic and its creation rejection: {:?}",
+        report.errors()
     );
     assert!(
         app.window_alive(main),
         "the aborted epoch keeps the window open"
     );
 
-    let report = app
-        .click_label("noop")
-        .expect("the next turn reports the detached creation");
-    assert_eq!(
-        report.errors(),
-        [TurnError::Creation(CreationError::NoOwner {
-            phase: Phase::Event
-        })],
-        "the panic branch's creation rejection is not discarded with the epoch"
-    );
+    // 拒绝已随关闭 turn 交付，不会重复出现在之后的普通 turn。
     let report = app.click_label("noop").expect("the runtime stays usable");
     assert!(
         report.errors().is_empty(),
-        "the detached record is not repeated: {:?}",
+        "the close-turn creation rejection is not repeated: {:?}",
         report.errors()
     );
 }

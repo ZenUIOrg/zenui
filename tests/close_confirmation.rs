@@ -4,6 +4,7 @@ use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
 use zenui::RuntimeDiagnostic;
+use zenui::model::{FieldDef, FieldId, Row, SchemaBuilder};
 use zenui::prelude::*;
 
 type ReplyResult = Result<(), WindowError>;
@@ -817,11 +818,25 @@ fn a_panicking_handler_leaves_the_parent_open() {
         .app
         .request_close(harness.main)
         .expect_err("the close handler panic is a typed close failure");
-    let WindowError::Close(CloseError::HandlerPanicked { window, panic }) = &error else {
+    let WindowError::Close(CloseError::HandlerPanicked {
+        window,
+        panic,
+        report,
+    }) = &error
+    else {
         panic!("unexpected error: {error:?}");
     };
     assert_eq!(*window, "main");
     assert_eq!(panic.message(), "the close handler failed");
+    assert!(
+        matches!(
+            report.errors(),
+            [TurnError::HandlerPanicked(report_panic)]
+                if report_panic.message() == "the close handler failed"
+        ),
+        "the close turn report carries the same panic: {:?}",
+        report.errors()
+    );
     assert_eq!(harness.close_runs.get(), 1);
     assert!(harness.app.window_alive(harness.main));
     assert!(harness.app.window_accepts_input(harness.main));
@@ -1388,4 +1403,196 @@ fn a_close_queued_from_a_command_handler_reports_the_command_source() {
         .expect("the confirmation is open");
     app.close_window(confirmation).expect("deny the close");
     assert!(app.window_accepts_input(main));
+}
+
+#[derive(Clone, Debug, PartialEq)]
+struct CloseTailRow {
+    key: u32,
+    text: String,
+}
+
+impl Row for CloseTailRow {
+    type Key = u32;
+
+    fn key(&self) -> u32 {
+        self.key
+    }
+}
+
+const CLOSE_TEXT: FieldId = FieldId::new(0);
+
+fn close_tail_store() -> RowStore<CloseTailRow> {
+    RowStore::new(
+        SchemaBuilder::new()
+            .field(FieldDef::comparing(CLOSE_TEXT, |row: &CloseTailRow| {
+                &row.text
+            }))
+            .build()
+            .expect("close tail schema"),
+    )
+}
+
+#[component]
+fn CloseTailProbe(text: Field<String>, status: Signal<String>) -> MountResult<MountPlan> {
+    let shown = memo(move || status.get());
+    view! {
+        <view>
+            <text aria:label="close-status">{shown}</text>
+            <text>{text}</text>
+        </view>
+    }
+}
+
+/// 关闭处理器 panic 前的写入必须随关闭 turn flush；同一 flush 里两棵树的
+/// 绑定 fault 都必须进入携带的报告，不能只留第一棵或静默丢弃。
+#[test]
+fn a_panicking_close_handler_reports_writes_and_every_failing_tree() {
+    let store = close_tail_store();
+    let first = store
+        .insert(CloseTailRow {
+            key: 1,
+            text: String::from("first"),
+        })
+        .expect("insert the first row")
+        .0;
+    let second = store
+        .insert(CloseTailRow {
+            key: 2,
+            text: String::from("second"),
+        })
+        .expect("insert the second row")
+        .0;
+
+    let mut app = Runtime::new();
+    let status = app
+        .setup(|| signal(String::from("idle")))
+        .expect("application setup");
+    let main_store = store.clone();
+    let other_store = store.clone();
+    app.declare_windows(move |catalog| {
+        catalog.window(
+            WindowSpec::new("main")
+                .primary()
+                .close_policy(ClosePolicy::Confirm),
+            move |window| {
+                let first_field = main_store.field::<String>(first, CLOSE_TEXT);
+                let close_store = main_store.clone();
+                window
+                    .on_close(move |_| {
+                        status.set(String::from("written before panic"));
+                        close_store.remove(first).expect("remove the first row");
+                        close_store.remove(second).expect("remove the second row");
+                        panic!("close tail boom")
+                    })
+                    .expect("register the close handler");
+                view! { <CloseTailProbe text={first_field} status={status} /> }
+            },
+        )?;
+        catalog.window(WindowSpec::new("other"), move |_| {
+            let second_field = other_store.field::<String>(second, CLOSE_TEXT);
+            view! { <CloseTailProbe text={second_field} status={status} /> }
+        })?;
+        catalog.window(
+            WindowSpec::new("confirm").confirmation_for("main"),
+            |_| view! { <view /> },
+        )?;
+        Ok(())
+    })
+    .expect("declare the windows");
+    let main = app.show("main").expect("show the primary window");
+    app.show("other").expect("show the other window");
+
+    let error = app
+        .request_close(main)
+        .expect_err("the close handler panics");
+    let WindowError::Close(CloseError::HandlerPanicked { report, .. }) = &error else {
+        panic!("unexpected close error: {error:?}");
+    };
+    assert!(
+        matches!(
+            report.errors().first(),
+            Some(TurnError::HandlerPanicked(panic)) if panic.message() == "close tail boom"
+        ),
+        "the panic leads the close turn report: {:?}",
+        report.errors()
+    );
+    assert!(
+        report.changed(),
+        "the signal written before the panic is committed presentation"
+    );
+    let faults: Vec<_> = report
+        .errors()
+        .iter()
+        .filter_map(|error| match error {
+            TurnError::FieldFault(ReadFault::FieldMissing(FieldError::MissingRow(row))) => {
+                Some(*row)
+            }
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        faults,
+        [first, second],
+        "both failing trees' field faults reach the close report: {:?}",
+        report.errors()
+    );
+    assert!(
+        app.window_alive(main),
+        "the aborted epoch keeps the window open"
+    );
+    assert!(
+        app.texts()
+            .iter()
+            .any(|text| text == "written before panic"),
+        "the pre-panic write is published: {:?}",
+        app.texts()
+    );
+}
+
+/// 关闭处理器在 panic 前触发窗口请求预算溢出：溢出标记必须随关闭 turn
+/// 的报告交付，不能被 `begin_turn` 清零后静默丢弃。
+#[test]
+fn a_panicking_close_handler_reports_a_request_budget_overflow() {
+    let mut app = Runtime::new();
+    app.declare_windows(|catalog| {
+        catalog.window(
+            WindowSpec::new("main")
+                .primary()
+                .close_policy(ClosePolicy::Confirm),
+            |window| {
+                window
+                    .on_close(move |_| {
+                        for _ in 0..80 {
+                            let _ = window.request_show("confirm");
+                        }
+                        panic!("close budget boom")
+                    })
+                    .expect("register the close handler");
+                view! { <view /> }
+            },
+        )?;
+        catalog.window(
+            WindowSpec::new("confirm").confirmation_for("main"),
+            |_| view! { <view /> },
+        )?;
+        Ok(())
+    })
+    .expect("declare the windows");
+    let main = app.show("main").expect("show the primary window");
+
+    let error = app
+        .request_close(main)
+        .expect_err("the close handler panics");
+    let WindowError::Close(CloseError::HandlerPanicked { report, .. }) = &error else {
+        panic!("unexpected close error: {error:?}");
+    };
+    assert!(
+        matches!(
+            report.errors(),
+            [TurnError::HandlerPanicked(panic), TurnError::BudgetExceeded(_)]
+                if panic.message() == "close budget boom"
+        ),
+        "the request-budget overflow belongs to the close report: {:?}",
+        report.errors()
+    );
 }

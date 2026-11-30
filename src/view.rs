@@ -40,7 +40,10 @@ pub enum MountError {
         phase: Phase,
     },
     Field(FieldError),
-    /// 组件 setup 的 `Read::read_once()?` 读取失败。
+    /// 绑定读取失败；turn 报告里写作 [`TurnError::FieldFault`]，Delivery 批次
+    /// 报告里保留同一 typed [`ReadFault`]。
+    ///
+    /// [`TurnError::FieldFault`]: crate::TurnError::FieldFault
     Read(ReadFault),
     DuplicateKey,
     /// 同一个元素声明了同一种事件处理器；第二个槽永远不会运行。
@@ -64,13 +67,19 @@ pub enum MountError {
         operation: &'static str,
     },
     Delivery(&'static str),
-    /// Delivery 批次收尾运行的焦点/blur 处理器返回 `Err`；批次报告保留
-    /// 原始 [`HandlerError`]，与 turn 报告的 `HandlerFailed` 同源。
+    /// Delivery 批次收尾运行的焦点/blur 处理器返回 `Err`，或批次内排队
+    /// Intent 的嵌套 turn 报告 `HandlerFailed`；批次报告保留原始
+    /// [`HandlerError`]，与 turn 报告的 `HandlerFailed` 同源。
     HandlerFailed(HandlerError),
-    /// Delivery 批次收尾运行的焦点/blur 处理器 panic。
+    /// Delivery 批次收尾运行的焦点/blur 处理器 panic，或批次内排队 Intent
+    /// 的嵌套 turn 报告 `HandlerPanicked`。
     HandlerPanicked(PanicInfo),
-    /// Delivery 批次收尾的处理器/请求预算耗尽。
+    /// Delivery 批次收尾的处理器/请求预算耗尽，或批次内排队 Intent 的
+    /// 嵌套 turn 预算超限。
     BudgetExceeded,
+    /// Delivery 批次收尾的 cleanup 回调 panic；释放链已经继续，报告保留
+    /// panic 消息与位置。turn 报告里写作 `CleanupPanicked`。
+    CleanupPanicked(PanicInfo),
     Component(&'static str),
     Setup(&'static str),
     /// 用户闭包 panic 已被 contain；运行时状态已恢复，调用方可继续。
@@ -115,6 +124,7 @@ impl fmt::Display for MountError {
             Self::HandlerFailed(error) => write!(f, "handler failed: {error}"),
             Self::HandlerPanicked(panic) => write!(f, "handler panicked: {panic}"),
             Self::BudgetExceeded => f.write_str("turn budget exhausted"),
+            Self::CleanupPanicked(panic) => write!(f, "cleanup panicked: {panic}"),
             Self::Component(label) => write!(f, "component {label} rejected its mount"),
             Self::Setup(message) => f.write_str(message),
             Self::Panic(panic) => write!(f, "{panic}"),
@@ -1628,54 +1638,110 @@ where
 }
 
 /// 兼容按值接收 payload 的 focus 处理器；新代码应使用 `&mut FocusEvent`。
-pub fn on_focus_value<R>(mut handler: impl FnMut(FocusEvent) -> R + 'static) -> Attr {
+///
+/// 返回值的 [`HandlerOutcome`] 会进入 turn 报告；payload 是按值副本，
+/// `consume`/`prevent_default` 的修改无法回到真实事件，因此本适配器已废弃。
+/// 需要传播 flow 时使用 [`on_focus`] 的 `&mut FocusEvent`。
+#[deprecated(
+    note = "use on_focus with `&mut FocusEvent`; a by-value payload cannot propagate consume/prevent_default"
+)]
+pub fn on_focus_value<R>(mut handler: impl FnMut(FocusEvent) -> R + 'static) -> Attr
+where
+    R: IntoHandlerOutcome,
+{
     Attr::Event(Event::Focus(Box::new(move |event| {
-        let _ = handler(*event);
-        HandlerOutcome::Ok
+        handler(*event).into_handler_outcome()
     })))
 }
 
 /// 兼容按值接收 payload 的 blur 处理器；新代码应使用 `&mut BlurEvent`。
-pub fn on_blur_value<R>(mut handler: impl FnMut(BlurEvent) -> R + 'static) -> Attr {
+///
+/// 返回值的 [`HandlerOutcome`] 会进入 turn 报告；payload 是按值副本，
+/// `consume`/`prevent_default` 的修改无法回到真实事件，因此本适配器已废弃。
+/// 需要传播 flow 时使用 [`on_blur`] 的 `&mut BlurEvent`。
+#[deprecated(
+    note = "use on_blur with `&mut BlurEvent`; a by-value payload cannot propagate consume/prevent_default"
+)]
+pub fn on_blur_value<R>(mut handler: impl FnMut(BlurEvent) -> R + 'static) -> Attr
+where
+    R: IntoHandlerOutcome,
+{
     Attr::Event(Event::Blur(Box::new(move |event| {
-        let _ = handler(*event);
-        HandlerOutcome::Ok
+        handler(*event).into_handler_outcome()
     })))
 }
 
+/// 兼容按值接收 payload 的 composition start 处理器。
+///
+/// 返回值的 [`HandlerOutcome`] 会进入 turn 报告；`CompositionEvent` 不是
+/// Copy，按值副本上的 `consume`/`prevent_default` 无法同步回真实事件。
+/// 需要传播 flow 时使用 [`on_composition_start`] 的 `&mut CompositionEvent`。
+#[deprecated(
+    note = "use on_composition_start with `&mut CompositionEvent`; a by-value payload cannot propagate consume/prevent_default"
+)]
 pub fn on_composition_start_value<R>(
     mut handler: impl FnMut(CompositionEvent) -> R + 'static,
-) -> Attr {
+) -> Attr
+where
+    R: IntoHandlerOutcome,
+{
     Attr::Event(Event::CompositionStart(Box::new(move |event| {
-        let _ = handler(event.clone());
-        HandlerOutcome::Ok
+        handler(event.clone()).into_handler_outcome()
     })))
 }
 
+/// 兼容按值接收 payload 的 composition update 处理器。
+///
+/// 返回值的 [`HandlerOutcome`] 会进入 turn 报告；`CompositionEvent` 不是
+/// Copy，按值副本上的 `consume`/`prevent_default` 无法同步回真实事件。
+/// 需要传播 flow 时使用 [`on_composition_update`] 的 `&mut CompositionEvent`。
+#[deprecated(
+    note = "use on_composition_update with `&mut CompositionEvent`; a by-value payload cannot propagate consume/prevent_default"
+)]
 pub fn on_composition_update_value<R>(
     mut handler: impl FnMut(CompositionEvent) -> R + 'static,
-) -> Attr {
+) -> Attr
+where
+    R: IntoHandlerOutcome,
+{
     Attr::Event(Event::CompositionUpdate(Box::new(move |event| {
-        let _ = handler(event.clone());
-        HandlerOutcome::Ok
+        handler(event.clone()).into_handler_outcome()
     })))
 }
 
-pub fn on_composition_end_value<R>(
-    mut handler: impl FnMut(CompositionEvent) -> R + 'static,
-) -> Attr {
+/// 兼容按值接收 payload 的 composition end 处理器。
+///
+/// 返回值的 [`HandlerOutcome`] 会进入 turn 报告；`CompositionEvent` 不是
+/// Copy，按值副本上的 `consume`/`prevent_default` 无法同步回真实事件。
+/// 需要传播 flow 时使用 [`on_composition_end`] 的 `&mut CompositionEvent`。
+#[deprecated(
+    note = "use on_composition_end with `&mut CompositionEvent`; a by-value payload cannot propagate consume/prevent_default"
+)]
+pub fn on_composition_end_value<R>(mut handler: impl FnMut(CompositionEvent) -> R + 'static) -> Attr
+where
+    R: IntoHandlerOutcome,
+{
     Attr::Event(Event::CompositionEnd(Box::new(move |event| {
-        let _ = handler(event.clone());
-        HandlerOutcome::Ok
+        handler(event.clone()).into_handler_outcome()
     })))
 }
 
+/// 兼容按值接收 payload 的 composition cancel 处理器。
+///
+/// 返回值的 [`HandlerOutcome`] 会进入 turn 报告；`CompositionEvent` 不是
+/// Copy，按值副本上的 `consume`/`prevent_default` 无法同步回真实事件。
+/// 需要传播 flow 时使用 [`on_composition_cancel`] 的 `&mut CompositionEvent`。
+#[deprecated(
+    note = "use on_composition_cancel with `&mut CompositionEvent`; a by-value payload cannot propagate consume/prevent_default"
+)]
 pub fn on_composition_cancel_value<R>(
     mut handler: impl FnMut(CompositionEvent) -> R + 'static,
-) -> Attr {
+) -> Attr
+where
+    R: IntoHandlerOutcome,
+{
     Attr::Event(Event::CompositionCancel(Box::new(move |event| {
-        let _ = handler(event.clone());
-        HandlerOutcome::Ok
+        handler(event.clone()).into_handler_outcome()
     })))
 }
 

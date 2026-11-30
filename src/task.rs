@@ -14,7 +14,7 @@ use crate::context::{Phase, with_state, with_state_of};
 use crate::file_dialog::{
     FileDialogError, FileDialogOutcome, FileDialogRequestError, PendingFileDialog,
 };
-use crate::runtime::{Runtime, State};
+use crate::runtime::{ReactiveError, Runtime, State, TurnError, TurnReport};
 use crate::view::MountError;
 use crate::window::WindowCtx;
 
@@ -205,13 +205,15 @@ impl Error for TaskError {}
 /// 每个批次是一个 Delivery turn：后续 step 在首个失败处停止，已提交的写入
 /// 在批次末统一 flush。continuation 失败、上下文 fault、写入错误、隐式
 /// Signal/Memo 创建拒绝、批次末 flush 错误（多树失败、结构写入拒绝与
-/// 焦点结算记录的错误），以及批次末焦点/blur 处理器的 `Err`/panic 与预算
-/// 超限都保留在 `errors` 中，调用方读取报告而不是把它当成会话级错误。
+/// 焦点结算记录的错误）、批次末焦点/blur 处理器的 `Err`/panic、预算超限、
+/// 批次末绑定读取失败（`MountError::Read`）、cleanup panic
+/// （`MountError::CleanupPanicked`），以及批次内排队 Intent 的嵌套 turn
+/// 报告都保留在 `errors` 中，调用方读取报告而不是把它当成会话级错误。
 /// 创建拒绝不停止后续 step，即使没有挂载树也会进入报告。
 /// 失败停止只作用于本批次：未运行到的 step 留在队列里，由下一次批次继续；
-/// 失败不设置持久闩锁，也不会回滚已交付的 step。`FieldFault`/
-/// `CleanupPanicked` 的批次聚合与批次内排队 Intent 的同批次 drain 仍属于
-/// #404。
+/// 失败不设置持久闩锁，也不会回滚已交付的 step。批次外的 pending 记录
+/// （例如公开刷新留给下一次普通 turn 的 handler 错误）不会被批次或它的
+/// 嵌套 Intent turn 认领。
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct DeliveryReport {
     pub delivered: usize,
@@ -247,6 +249,56 @@ impl DeliveryReport {
         // 延迟数是批次末的快照，不是累计值；合并时保留最后一个批次的结果。
         self.deferred = other.deferred;
         self.errors.append(&mut other.errors);
+    }
+
+    /// 合并批次内排队 Intent 的嵌套 turn 报告。
+    ///
+    /// `turn_errors` 是嵌套 turn 的 typed 错误；批次通道只有
+    /// [`MountError`]，因此逐项转换（见 [`delivery_error`]）。delivered/
+    /// discarded/deferred 不受影响：Intent 不是交付 step。
+    pub(crate) fn absorb_turn(&mut self, report: TurnReport) {
+        for error in report.into_errors() {
+            self.push_error(delivery_error(error));
+        }
+    }
+}
+
+/// 把排队 Intent 的 turn 错误映射到批次通道。
+///
+/// 绝大多数变体有一一对应的 `MountError`。两处有意保留的压缩：
+/// - `TurnError::FactoryPanicked` 无法区分原 `MountError::Panic` 与
+///   `FactoryPanicked`（turn 通道已经把两者合并），统一映射为
+///   `FactoryPanicked`；
+/// - `TurnError::StructureWriteRejected` 不携带 operation，只能使用通用
+///   占位串。
+///
+/// `TurnError::CloseConfirmationNotShown` 在当前 runtime 中从不构造（关闭
+/// 协议使用 `WindowError`/`RuntimeDiagnostic`），保留防御性映射。
+fn delivery_error(error: TurnError) -> MountError {
+    match error {
+        TurnError::HandlerFailed(error) => MountError::HandlerFailed(error),
+        TurnError::HandlerPanicked(panic) => MountError::HandlerPanicked(panic),
+        TurnError::Reactive(ReactiveError::Context { operation, phase }) => {
+            MountError::Context { operation, phase }
+        }
+        TurnError::Reactive(ReactiveError::Write(error)) => MountError::Write(error),
+        TurnError::Reactive(ReactiveError::Store(error)) => MountError::Store(error),
+        TurnError::Reactive(ReactiveError::WrongStore { expected, found }) => {
+            MountError::WrongStore { expected, found }
+        }
+        TurnError::Reactive(ReactiveError::DuplicateKey) => MountError::DuplicateKey,
+        TurnError::FactoryFailed(error) => MountError::FactoryFailed(Box::new(error)),
+        TurnError::FactoryPanicked(panic) => MountError::FactoryPanicked(panic),
+        TurnError::CleanupPanicked(panic) => MountError::CleanupPanicked(panic),
+        TurnError::StructureWriteRejected => MountError::StructureWriteRejected {
+            operation: "a UI write",
+        },
+        TurnError::FieldFault(fault) => MountError::Read(fault),
+        TurnError::Creation(error) => MountError::Creation(error),
+        TurnError::CloseConfirmationNotShown { .. } => {
+            MountError::Delivery("a close confirmation was not shown")
+        }
+        TurnError::BudgetExceeded(_) => MountError::BudgetExceeded,
     }
 }
 
@@ -918,6 +970,11 @@ impl Runtime {
     /// 它们，不需要新的 worker 结果或唤醒。判定“epoch 是否解除”应使用
     /// [`Runtime::has_ready_delivery`]，而不是上一批次的 `deferred` 计数：
     /// 批次之后才登记的 continuation 不在那个计数里。
+    ///
+    /// 批次末 flush 与错误收集完成后，处理器内排队的 Intent 在同一个公开
+    /// 入口内按 FIFO drain；每个 Intent 拥有自己的嵌套 turn，它的 typed
+    /// 错误转换成批次通道的错误并入本报告。批次之外暂存的 pending 记录
+    /// 不会被这些嵌套 turn 认领。
     pub fn drive_tasks(&mut self) -> Result<DeliveryReport, MountError> {
         let state = self.state.clone();
         crate::context::install(&state, || {
@@ -1000,9 +1057,6 @@ impl Runtime {
                     }
                 }
             }
-            // 被关闭确认挂起的 step 不属于本批次；记录数量，让宿主在 epoch
-            // 解除后重驱动，而不是等下一次 worker 唤醒。
-            report.deferred = with_state(|state| state.suspended_delivery_count());
             // step 之间的结构、绑定与焦点结算必须留到批次末；一次批次只 flush
             // 一次，后续 continuation 看不到中间已提交结构。
             if ran_step {
@@ -1023,15 +1077,19 @@ impl Runtime {
                 }
             }
             // 批次末 flush 的 typed 错误（焦点/blur 处理器结果、创建拒绝、
-            // 并发 Context/Write、预算超限）没有独立 `TurnReport`；批次报告
-            // 是它们的错误通道，且只消费本批次 epoch 的记录。没有挂载树时
-            // flush 不运行，也不产生这些记录。`FieldFault`/`CleanupPanicked`
-            // 的批次聚合与批次内排队 Intent 的同批次 drain 仍属于 #404：前者
-            // 继续走 flush/诊断通道，后者留在队列里等下一次能 drain 的 turn，
-            // 不能在这里静默清除。
+            // 并发 Context/Write、预算超限、绑定 fault 与 cleanup panic）
+            // 没有独立 `TurnReport`；批次报告是它们的错误通道，且只消费
+            // 本批次 epoch 的记录。没有挂载树时 flush 不运行，但
+            // `accept_ready_tasks` 等批次内步骤仍可能记录 cleanup panic，
+            // 因此 `finish_delivery_turn` 总是调用。
             for error in with_state(State::finish_delivery_turn) {
                 report.push_error(error);
             }
+            // 批次内排队的 Intent 在公开入口返回前按 FIFO 执行；每个嵌套
+            // turn 的错误并入本批次报告。`deferred` 是批次末快照，在 drain
+            // 之后重新取样。
+            self.drain_delivery_intents(&mut report);
+            report.deferred = with_state(|state| state.suspended_delivery_count());
             Ok(report)
         })
     }

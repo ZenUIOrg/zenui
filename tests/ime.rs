@@ -1583,3 +1583,113 @@ fn a_failed_compose_start_does_not_leave_a_phantom_preedit_reveal() {
     assert_eq!(edit.preedit(), None, "the committed frame has no preedit");
     assert_eq!(edit.caret(), 0, "the committed caret stays at the base");
 }
+
+#[component]
+fn CompositionValueProbe() -> MountResult<MountPlan> {
+    let store = Store::new();
+    let rows = memo(move || store.rows(Filter::All).len().to_string());
+    let draft = signal(String::new());
+    let end_draft = signal(String::new());
+    let cancel_draft = signal(String::new());
+    view! {
+        <view>
+            <text aria:label="value-rows">{rows}</text>
+            <text-input
+                aria:label="value-editor"
+                value={draft}
+                on:input={move |value: String| draft.set(value)}
+                on:compositionstart={move |_event: CompositionEvent| -> Result<(), HandlerError> {
+                    Err(HandlerError::new("composition start refused"))
+                }}
+                on:compositionupdate={move |_event: CompositionEvent| store.insert("row")}
+            />
+            <text-input
+                aria:label="value-end"
+                value={end_draft}
+                on:input={move |value: String| end_draft.set(value)}
+                on:compositionend={move |_event: CompositionEvent| -> Result<(), HandlerError> {
+                    Err(HandlerError::new("composition end refused"))
+                }}
+            />
+            <text-input
+                aria:label="value-cancel"
+                value={cancel_draft}
+                on:input={move |value: String| cancel_draft.set(value)}
+                on:compositioncancel={move |_event: CompositionEvent| -> Result<(), HandlerError> {
+                    Err(HandlerError::new("composition cancel refused"))
+                }}
+            />
+        </view>
+    }
+}
+
+#[test]
+fn by_value_composition_handlers_report_outcomes_and_execute_write_ops() {
+    let mut app = Runtime::new();
+    app.mount(|| view! { <CompositionValueProbe /> })
+        .expect("mount the composition value probe");
+
+    let report = app.compose_start("value-editor").expect("the start turn");
+    assert!(
+        matches!(
+            report.errors(),
+            [TurnError::HandlerFailed(error)] if error.message() == "composition start refused"
+        ),
+        "the by-value start handler's Err enters the turn report: {:?}",
+        report.errors()
+    );
+
+    let report = app
+        .compose_update("value-editor", "に")
+        .expect("the update turn");
+    assert!(
+        report.is_ok(),
+        "the WriteOp is not a handler error: {:?}",
+        report.errors()
+    );
+    let rows = app
+        .presentation()
+        .expect("snapshot")
+        .find_label("value-rows")
+        .expect("the row count")
+        .text();
+    assert_eq!(
+        rows, "1",
+        "the WriteOp returned by the by-value update handler runs exactly once"
+    );
+}
+
+#[test]
+fn by_value_composition_end_and_cancel_handlers_report_their_err() {
+    let mut app = Runtime::new();
+    app.mount(|| view! { <CompositionValueProbe /> })
+        .expect("mount the composition value probe");
+
+    app.compose_start("value-end")
+        .expect("start the end editor");
+    app.compose_update("value-end", "に")
+        .expect("update preedit");
+    let report = app
+        .compose_commit("value-end", "日本")
+        .expect("the commit turn");
+    assert!(
+        report.errors().iter().any(|error| matches!(
+            error,
+            TurnError::HandlerFailed(error) if error.message() == "composition end refused"
+        )),
+        "the by-value end handler's Err enters the turn report: {:?}",
+        report.errors()
+    );
+
+    app.compose_start("value-cancel")
+        .expect("start the cancel editor");
+    let report = app.compose_cancel("value-cancel").expect("the cancel turn");
+    assert!(
+        matches!(
+            report.errors(),
+            [TurnError::HandlerFailed(error)] if error.message() == "composition cancel refused"
+        ),
+        "the by-value cancel handler's Err enters the turn report: {:?}",
+        report.errors()
+    );
+}

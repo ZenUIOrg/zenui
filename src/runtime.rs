@@ -987,6 +987,12 @@ impl TurnReport {
         self.outcome.consumed |= other.outcome.consumed;
         self.outcome.prevent_default |= other.outcome.prevent_default;
     }
+
+    /// 取走错误列表；Delivery 批次把嵌套 Intent turn 的 typed 错误转换成
+    /// 批次通道的 [`MountError`]。
+    pub(crate) fn into_errors(self) -> Vec<TurnError> {
+        self.errors
+    }
 }
 
 /// 一次收尾的提交结果。
@@ -3891,9 +3897,9 @@ impl State {
     ///
     /// 多树 flush 的第一棵经返回值传播，其余在 `turn.extra_flush_errors`；
     /// 批次报告在结束 turn 归属前把它们全部收走，不能静默清空。批次末
-    /// 处理器错误与预算超限由 [`State::finish_delivery_turn`] 收走；
-    /// `FieldFault`/`CleanupPanicked` 的批次聚合与批次内排队 Intent 的
-    /// 同批次 drain 属于 #404。
+    /// 处理器错误、预算超限、`FieldFault`/`CleanupPanicked` 与尚未消费的
+    /// 其余失败由 [`State::finish_delivery_turn`] 一并收走；批次内排队的
+    /// Intent 由 [`Runtime::drive_tasks`] 在同一批次内 drain。
     pub(crate) fn take_turn_extras(&mut self) -> Vec<MountError> {
         let mut extras = std::mem::take(&mut self.turn.extra_flush_errors);
         if let Some(error) = self.take_structure_write() {
@@ -3907,12 +3913,12 @@ impl State {
     ///
     /// 这些路径没有 [`TurnReport`] 可写；本 turn 暂存的 handler 错误与排队
     /// Intent 属于这个被放弃的 turn，不能让它们在同一次公开刷新里复活，也
-    /// 不能留给下一次无关 turn 执行。更早 turn 的记录不受影响：Delivery
-    /// 批次排队、等待下一次能 drain 的 turn 的 Intent，以及非 turn 刷新
-    /// 暂存、等待下一次普通 turn 的 handler 错误都必须保留。
-    /// cleanup panic 仍保留在开发诊断里。
+    /// 不能留给下一次无关 turn 执行。更早 turn 的记录不受影响：被中断的
+    /// Delivery 批次留下的 Intent，以及非 turn 刷新暂存、等待下一次普通
+    /// turn 的 handler 错误都必须保留。cleanup panic 仍保留在开发诊断里。
     /// Delivery 批次不能用这个入口：它有自己的 `DeliveryReport` 通道，
-    /// 由 [`State::finish_delivery_turn`] 收走可报告的错误。
+    /// 由 [`State::finish_delivery_turn`] 收走可报告的错误，并由
+    /// [`Runtime::drain_delivery_intents`] 在同批次内 drain 排队 Intent。
     pub(crate) fn end_turn_scope(&mut self) {
         let abandoned = self.turn.active.then_some(self.turn.epoch);
         self.turn.active = false;
@@ -3936,14 +3942,13 @@ impl State {
     /// 结束一个 Delivery 批次，返回可并入 `DeliveryReport` 的错误。
     ///
     /// 批次末 flush 会运行焦点/blur 处理器，并可能记录创建拒绝、并发
-    /// Context/Write 错误；它们的 `Err`/panic 与预算超限没有独立
-    /// [`TurnReport`] 可写，但批次报告是这些错误的通道，不能像直接原语的
-    /// 提前返回那样静默清空。只收走本批次 epoch 的记录（flush 暂存项在
-    /// 记录时带上当前 epoch）：非 turn 刷新暂存的错误等待下一次普通 turn，
-    /// 不能冒充批次错误。
-    /// `FieldFault`/`CleanupPanicked` 的批次聚合与批次内排队 Intent 的
-    /// 同批次 drain 仍属于 #404：前者继续走各自的 flush/诊断通道，后者留在
-    /// 队列里交给下一次能 drain 的 turn，不在这里丢弃。
+    /// Context/Write 错误、绑定 fault 与 cleanup panic；它们的 `Err`/panic
+    /// 与预算超限没有独立 [`TurnReport`] 可写，但批次报告是这些错误的
+    /// 通道，不能像直接原语的提前返回那样静默清空。只收走本批次 epoch 的
+    /// pending 记录（flush 暂存项在记录时带上当前 epoch）：非 turn 刷新
+    /// 暂存的错误等待下一次普通 turn，不能冒充批次错误。turn 级集合
+    /// （field fault、cleanup panic、多树其余失败与结构写入标记）属于本
+    /// 批次，一并转成批次通道的错误。
     pub(crate) fn finish_delivery_turn(&mut self) -> Vec<MountError> {
         let epoch = self.turn.epoch;
         let mut errors = Vec::new();
@@ -3959,11 +3964,23 @@ impl State {
         if std::mem::take(&mut self.turn.budget_exceeded) {
             errors.push(MountError::BudgetExceeded);
         }
+        errors.extend(
+            std::mem::take(&mut self.turn.field_faults)
+                .into_iter()
+                .map(MountError::Read),
+        );
+        errors.extend(
+            std::mem::take(&mut self.turn.cleanup_panics)
+                .into_iter()
+                .map(MountError::CleanupPanicked),
+        );
+        // `drive_tasks` 通常在批次 flush 后已经用 `take_turn_extras` 取走
+        // 多树其余失败与结构写入标记；这里收走尚未消费的项，避免静默清空。
+        errors.append(&mut std::mem::take(&mut self.turn.extra_flush_errors));
+        if let Some(error) = self.take_structure_write() {
+            errors.push(error);
+        }
         self.turn.active = false;
-        self.turn.field_faults.clear();
-        self.turn.cleanup_panics.clear();
-        self.turn.extra_flush_errors.clear();
-        self.structure_write = None;
         self.structure_write_scopes.clear();
         errors
     }
@@ -7297,6 +7314,7 @@ fn turn_error_from_mount(error: MountError) -> TurnError {
         MountError::HandlerFailed(error) => TurnError::HandlerFailed(error),
         MountError::HandlerPanicked(panic) => TurnError::HandlerPanicked(panic),
         MountError::BudgetExceeded => TurnError::BudgetExceeded(TurnBudget::DEFAULT),
+        MountError::CleanupPanicked(panic) => TurnError::CleanupPanicked(panic),
         // 其余 typed 失败都来自拟议结构（Show/For 分支或行）的挂载；turn
         // 边界按文档的 factory 契约归为 FactoryFailed，并保留内层错误。
         error @ (MountError::MissingProp(_)
@@ -8389,6 +8407,14 @@ impl Runtime {
     /// [`WindowError::Creation`]；[`WindowError::Mount`] 仍可能因确认窗口
     /// 的 show/首帧刷新失败而携带内层 `MountError::Creation`（Pending 分支）。
     ///
+    /// close handler panic 被 contain 为
+    /// [`CloseError::HandlerPanicked`]：epoch 撤销、窗口保持打开，panic 前
+    /// 已提交的写入仍在这个关闭 turn 内 flush。该错误携带的 [`TurnReport`]
+    /// 首项是同一个 `HandlerPanicked`，其后是本次收尾的 typed 错误（首个
+    /// flush 失败、多树其余失败、绑定 fault、焦点/blur 处理器结果、cleanup
+    /// panic、创建拒绝与预算超限）。非 panic 的关闭结果仍只走
+    /// `WindowError` 通道。
+    ///
     /// 可由诊断承载的失败（`Creation`、`Mount`、`Close`）同时记录为
     /// [`RuntimeDiagnostic::WindowRequestFailed`]；`Pending` 关闭没有显示
     /// 确认窗口时改用 [`RuntimeDiagnostic::CloseConfirmationNotShown`]。
@@ -8723,6 +8749,9 @@ impl Runtime {
                 report.push_error(turn_error_from_mount(error));
             }
             self.drain_turn_state(&mut report);
+            // 没有树时处理器同样可能排队 Intent（例如测试或宿主注入）；
+            // 公开命令入口结束前按 FIFO 执行，目标失效按正常竞态忽略。
+            self.drain_queued_intents(&mut report);
         } else {
             self.finish_turn(&mut report);
         }
@@ -9041,8 +9070,10 @@ impl Runtime {
             let outcome = match outcome {
                 Ok(outcome) => outcome,
                 Err(error) => {
-                    // panic 已撤销 epoch；显式取走的创建拒绝仍留给下一次带
-                    // 报告的 turn，Context/Write 随 panic 作为主错误消费。
+                    // 关闭 turn 已把处理器的创建拒绝与 Context/Write 旁路
+                    // 并入 `HandlerPanicked.report`；这里通常已经是空。只有
+                    // 关闭入口运行在既有 turn 内（无可写的独立报告）时，
+                    // 创建拒绝留给外层 turn，不能被丢弃。
                     if let Some(creation) = creation {
                         with_state(|state| {
                             state.record_pending_mount_error(MountError::Creation(creation));
@@ -9143,6 +9174,13 @@ impl Runtime {
     }
 
     /// 在 Event 阶段调用 close handler；panic 时撤销 epoch 并报告失败。
+    ///
+    /// panic 前的已提交写入仍在这个关闭 turn 内 flush。关闭处理器没有
+    /// `HandlerOutcome` 通道，panic 仍以 [`CloseError::HandlerPanicked`]
+    /// 作为入口错误；该错误的 `report` 携带同一个 panic 与本次收尾的
+    /// typed 错误（首个 flush 失败、多树其余失败、绑定 fault、焦点/blur
+    /// 处理器结果、cleanup panic、创建拒绝与预算超限）。`changed` 与普通
+    /// turn 一样按已提交帧与处理器写入证据判定。
     fn invoke_close_handler(
         &mut self,
         window: WindowCtx,
@@ -9150,6 +9188,9 @@ impl Runtime {
         event: CloseEvent,
         queued_before: usize,
     ) -> Result<CloseOutcome, WindowError> {
+        let frames = CommittedFrameBaseline::capture();
+        let writes_before = with_state(State::write_witness);
+        let budget_before = with_state(|state| state.turn.budget_exceeded);
         let previous_phase = with_state(|state| {
             let previous = state.phase;
             state.phase = Phase::Event;
@@ -9161,12 +9202,65 @@ impl Runtime {
             Ok(outcome) => Ok(outcome),
             Err(panic) => {
                 self.abort_close_epoch(window.key, queued_before);
-                // panic 前已提交的写入仍要在关闭 turn 内 flush；错误只表达
-                // 关闭协议失败，窗口保持打开。
-                let _ = self.finish_command();
+                // 处理器在 turn 作用域之外运行：`begin_turn` 会清空
+                // `creation_error` 与预算标记，必须先取走处理器产生的
+                // typed 旁路，否则隐式创建拒绝会被静默丢弃。fault/write
+                // 先取走也能让收尾 flush 不被 `finish_command_without_ui`
+                // 提前短路，保证 panic 前的写入照常提交。
+                let owned = with_state(|state| !state.turn.active);
+                let (creation, fault, write_error, exceeded) = if owned {
+                    with_state(|state| {
+                        (
+                            state.creation_error.take(),
+                            state.fault.take(),
+                            state.write_error.take(),
+                            // `begin_turn` 会清零预算标记，必须在这里取走；
+                            // 只认本次处理器新设置的溢出。
+                            !budget_before && std::mem::take(&mut state.turn.budget_exceeded),
+                        )
+                    })
+                } else {
+                    (None, None, None, false)
+                };
+                if owned {
+                    with_state(State::begin_turn);
+                }
+                let mut report = TurnReport::default();
+                report.push_error(TurnError::HandlerPanicked(panic.clone()));
+                if owned {
+                    if let Some(error) = creation {
+                        report.push_error(TurnError::Creation(error));
+                    }
+                    if let Some(fault) = fault {
+                        report.push_error(turn_error_from_mount(State::context_error(fault)));
+                    }
+                    if let Some(error) = write_error {
+                        report.push_error(turn_error_from_mount(MountError::Write(error)));
+                    }
+                    if exceeded {
+                        report.push_error(TurnError::BudgetExceeded(TurnBudget::DEFAULT));
+                    }
+                }
+                let finish = self.finish_command_changed();
+                let committed = finish.committed;
+                if let Some(error) = finish.error {
+                    report.push_error(turn_error_from_mount(error));
+                }
+                if owned {
+                    // 只收走这个关闭 turn 的记录；公开刷新为下一次普通
+                    // turn 暂存的 handler 错误不能被关闭错误认领。
+                    let epoch = with_state(|state| state.turn.epoch);
+                    self.drain_turn_state_for_epoch(&mut report, epoch);
+                }
+                let handler_wrote = with_state(State::write_witness) != writes_before;
+                let diff = frames.diff_since(None);
+                if diff.moved || (committed && handler_wrote) {
+                    report.mark_changed();
+                }
                 Err(WindowError::Close(CloseError::HandlerPanicked {
                     window: window.key(),
                     panic,
+                    report,
                 }))
             }
         }
@@ -13188,9 +13282,9 @@ impl Runtime {
                 }
                 let id = with_state(|state| state.elements[element].id);
                 let edited = if key == Key::Backspace {
-                    self.backspace_node_inner(id)?
+                    self.backspace_node_inner(id, false)?
                 } else {
-                    self.delete_forward_node_inner(id)?
+                    self.delete_forward_node_inner(id, false)?
                 };
                 // 归约器没有可删除内容时不派发、也不提交；`changed` 只来自
                 // 这次编辑实际提交的 revision（`absorb` 会合并它）。
@@ -13374,6 +13468,10 @@ impl Runtime {
                     report.mark_changed();
                 }
                 report.merge_reveal(diff.reveal);
+                // 处理器内排队的 Intent 在 changed/reveal 证据取样之后按
+                // FIFO 执行：嵌套 turn 自己的写入与提交不冒充本次替换的
+                // 变化证据。
+                self.drain_queued_intents(&mut report);
                 return Ok(report);
             }
             // 只有收尾提交了新 revision，且已提交影子不同于 turn 开始，
@@ -13424,6 +13522,7 @@ impl Runtime {
                 NodeOperation::InsertText,
                 Edit::Insert(text),
                 EventSource::Keyboard,
+                true,
             )
         })
     }
@@ -13448,6 +13547,7 @@ impl Runtime {
                 NodeOperation::SetValue,
                 Edit::Replace(value),
                 EventSource::Accessibility,
+                true,
             )
         })
     }
@@ -13455,11 +13555,17 @@ impl Runtime {
     /// 删除 selection，或 caret 前一个字符；没有可删除内容时是不派发事件的无操作。
     pub fn backspace_node(&mut self, node: NodeId) -> Result<TurnReport, DispatchError> {
         let _turn = self.begin_direct_turn()?;
-        self.backspace_node_inner(node)
+        self.backspace_node_inner(node, true)
     }
 
-    /// Backspace 默认在 Event 阶段复用；重入门禁由外层原语负责。
-    fn backspace_node_inner(&mut self, node: NodeId) -> Result<TurnReport, DispatchError> {
+    /// Backspace 默认在 Event 阶段复用；重入门禁由外层原语负责。只有公开
+    /// 原语在收尾后 drain 排队 Intent，routed keydown 的默认把 drain 留给
+    /// 外层 keydown turn。
+    fn backspace_node_inner(
+        &mut self,
+        node: NodeId,
+        drain_intents: bool,
+    ) -> Result<TurnReport, DispatchError> {
         let state = self.state.clone();
         context::install(&state, || {
             let element = with_state(|state| state.element_for_node(node))?;
@@ -13469,6 +13575,7 @@ impl Runtime {
                 NodeOperation::Backspace,
                 Edit::Backspace,
                 EventSource::Keyboard,
+                drain_intents,
             )
         })
     }
@@ -13476,11 +13583,17 @@ impl Runtime {
     /// 删除 selection，或 caret 后一个字符；没有可删除内容时是不派发事件的无操作。
     pub fn delete_forward_node(&mut self, node: NodeId) -> Result<TurnReport, DispatchError> {
         let _turn = self.begin_direct_turn()?;
-        self.delete_forward_node_inner(node)
+        self.delete_forward_node_inner(node, true)
     }
 
-    /// Delete 默认在 Event 阶段复用；重入门禁由外层原语负责。
-    fn delete_forward_node_inner(&mut self, node: NodeId) -> Result<TurnReport, DispatchError> {
+    /// Delete 默认在 Event 阶段复用；重入门禁由外层原语负责。只有公开
+    /// 原语在收尾后 drain 排队 Intent，routed keydown 的默认把 drain 留给
+    /// 外层 keydown turn。
+    fn delete_forward_node_inner(
+        &mut self,
+        node: NodeId,
+        drain_intents: bool,
+    ) -> Result<TurnReport, DispatchError> {
         let state = self.state.clone();
         context::install(&state, || {
             let element = with_state(|state| state.element_for_node(node))?;
@@ -13490,6 +13603,7 @@ impl Runtime {
                 NodeOperation::DeleteForward,
                 Edit::DeleteForward,
                 EventSource::Keyboard,
+                drain_intents,
             )
         })
     }
@@ -13570,6 +13684,9 @@ impl Runtime {
         Ok(report)
     }
 
+    /// `drain_intents` 由公开编辑入口设置：routed keydown 的 Backspace/
+    /// Delete 默认复用本函数，但外层 keydown turn 会在自己的收尾里 drain，
+    /// 这里不能提前执行排队 Intent。
     fn apply_text_edit(
         &mut self,
         node: NodeId,
@@ -13577,6 +13694,7 @@ impl Runtime {
         operation: NodeOperation,
         edit: Edit<'_>,
         source: EventSource,
+        drain_intents: bool,
     ) -> Result<TurnReport, DispatchError> {
         with_state(|state| state.require_editable_text_input(node, element, operation))?;
         let tree = with_state(|state| state.tree_for_element(element));
@@ -13615,6 +13733,9 @@ impl Runtime {
             // 归约器判定为无操作：本地帧与已提交帧都不动，不请求显露。
             let mut report = TurnReport::default();
             self.drain_turn_state(&mut report);
+            if drain_intents {
+                self.drain_queued_intents(&mut report);
+            }
             return Ok(report);
         };
         let text_edit::EditOutcome {
@@ -13667,6 +13788,10 @@ impl Runtime {
                 report.mark_changed();
             }
             report.merge_reveal(diff.reveal);
+            if drain_intents {
+                // 排队 Intent 在 changed/reveal 证据取样之后执行。
+                self.drain_queued_intents(&mut report);
+            }
             return Ok(report);
         }
         let finish = self.finish_command_changed();
@@ -13688,6 +13813,10 @@ impl Runtime {
                 }
                 report.merge_reveal(diff.reveal);
             }
+            if drain_intents {
+                // 排队 Intent 在 changed/reveal 证据取样之后执行。
+                self.drain_queued_intents(&mut report);
+            }
             return Ok(report);
         }
         let committed = finish.committed;
@@ -13707,6 +13836,9 @@ impl Runtime {
         }
         report.merge_reveal(diff.reveal);
         self.drain_turn_state(&mut report);
+        if drain_intents {
+            self.drain_queued_intents(&mut report);
+        }
         Ok(report)
     }
 
@@ -13794,6 +13926,7 @@ impl Runtime {
                 // 空历史栈是静默无操作：没有本地变化可提交，不请求显露。
                 let mut report = TurnReport::default();
                 self.drain_turn_state(&mut report);
+                self.drain_queued_intents(&mut report);
                 return Ok(report);
             };
             let target = match direction {
@@ -13871,6 +14004,8 @@ impl Runtime {
                     report.mark_changed();
                     report.merge_reveal(diff.reveal);
                 }
+                // 证据取样之后再执行处理器内排队的 Intent。
+                self.drain_queued_intents(&mut report);
                 return Ok(report);
             }
             // 撤销/重做只有在收尾真的提交了目标帧之后才算应用：未提交的
@@ -13907,6 +14042,8 @@ impl Runtime {
                 report.merge_reveal(diff.reveal);
             }
             self.drain_turn_state(&mut report);
+            // 证据取样之后再执行处理器内排队的 Intent。
+            self.drain_queued_intents(&mut report);
             Ok(report)
         })
     }
@@ -14153,6 +14290,7 @@ impl Runtime {
                 } else {
                     self.restore_unpublished_composition(node, element, baseline.as_ref());
                 }
+                self.drain_queued_intents(&mut report);
                 return Ok(report);
             }
             if abandoned {
@@ -14169,6 +14307,7 @@ impl Runtime {
                 } else {
                     self.restore_unpublished_composition(node, element, baseline.as_ref());
                 }
+                self.drain_queued_intents(&mut report);
                 return Ok(report);
             }
             with_state(|state| {
@@ -14190,6 +14329,8 @@ impl Runtime {
                 self.restore_unpublished_composition(node, element, baseline.as_ref());
             }
             self.drain_turn_state(&mut report);
+            // 组合结束与 `on:input` 处理器内排队的 Intent 在证据取样之后执行。
+            self.drain_queued_intents(&mut report);
             Ok(report)
         })
     }
@@ -15086,11 +15227,37 @@ impl Runtime {
     /// 把本 turn 暂存的处理器错误、读失败、cleanup panic、其余树的 flush
     /// 错误与预算超限并入报告，并结束这个 turn 的错误归属。
     fn drain_turn_state(&self, report: &mut TurnReport) {
+        self.drain_turn_state_inner(report, None);
+    }
+
+    /// 只收走属于 `epoch` 的 pending 处理器错误。
+    ///
+    /// 关闭 panic turn 在公开入口之外运行：没有归属的记录（例如公开
+    /// `refresh` 为下一次普通 turn 暂存的 handler 错误）不能被关闭错误
+    /// 认领。其余 turn 级记录（field fault、cleanup panic、多树失败、
+    /// 预算）仍按本 turn 取走。
+    fn drain_turn_state_for_epoch(&self, report: &mut TurnReport, epoch: u64) {
+        self.drain_turn_state_inner(report, Some(epoch));
+    }
+
+    fn drain_turn_state_inner(&self, report: &mut TurnReport, only_epoch: Option<u64>) {
         let (mut errors, exceeded, field, cleanup, extra, structure_write) = with_state(|state| {
-            let errors: Vec<TurnError> = std::mem::take(&mut state.turn.pending_errors)
-                .into_iter()
-                .map(PendingError::into_turn_error)
-                .collect();
+            let pending = std::mem::take(&mut state.turn.pending_errors);
+            let errors: Vec<TurnError> = match only_epoch {
+                Some(epoch) => {
+                    let (mine, others): (Vec<_>, Vec<_>) = pending
+                        .into_iter()
+                        .partition(|pending| pending.epoch == epoch);
+                    state.turn.pending_errors = others;
+                    mine.into_iter()
+                        .map(PendingError::into_turn_error)
+                        .collect()
+                }
+                None => pending
+                    .into_iter()
+                    .map(PendingError::into_turn_error)
+                    .collect(),
+            };
             let exceeded = std::mem::take(&mut state.turn.budget_exceeded);
             let field = std::mem::take(&mut state.turn.field_faults);
             let cleanup = std::mem::take(&mut state.turn.cleanup_panics);
@@ -15131,9 +15298,27 @@ impl Runtime {
     /// 按 FIFO 执行处理器内排队的 Intent；嵌套 turn 不再递归 drain，
     /// 保证先排队的先运行。目标在排队后失效是正常竞态，不产生错误。
     ///
-    /// 队列可以包含更早 Delivery 批次留下的 Intent（#404 不在批次内 drain）；
-    /// 它们在这里与本次 turn 排队的项一起按 FIFO 执行，只有真正执行才出队。
+    /// 队列可能包含更早被放弃的批次留下的 Intent；它们在这里与本次 turn
+    /// 排队的项一起按 FIFO 执行，只有真正执行才出队。
     fn drain_queued_intents(&mut self, report: &mut TurnReport) {
+        self.drain_queued_intents_with(|nested| report.absorb(nested));
+    }
+
+    /// Delivery 批次末 drain：每个嵌套 turn 的报告转换成批次通道的错误。
+    ///
+    /// 批次外暂存的 pending 记录（例如公开刷新留给下一次普通 turn 的
+    /// handler 错误）先移出：嵌套 turn 的 `drain_turn_state` 会收走全部
+    /// pending 记录，不能让它把非批次错误带进 `DeliveryReport`。drain 结束
+    /// 后原样放回，保持“批次只认领本批次 epoch”的契约。
+    pub(crate) fn drain_delivery_intents(&mut self, report: &mut crate::task::DeliveryReport) {
+        let foreign = with_state(|state| std::mem::take(&mut state.turn.pending_errors));
+        self.drain_queued_intents_with(|nested| report.absorb_turn(nested));
+        with_state(|state| {
+            state.turn.pending_errors.splice(0..0, foreign);
+        });
+    }
+
+    fn drain_queued_intents_with(&mut self, mut absorb: impl FnMut(TurnReport)) {
         let already = with_state(|state| {
             let was = state.turn.draining_intents;
             state.turn.draining_intents = true;
@@ -15171,7 +15356,7 @@ impl Runtime {
             // 提前返回的路径（目标在排队后失效等）没有经过 finish_turn；
             // 立即结算本次 Intent 的 turn 状态，避免归属到下一条 Intent。
             self.drain_turn_state(&mut nested);
-            report.absorb(nested);
+            absorb(nested);
         }
         with_state(|state| state.turn.draining_intents = false);
     }
@@ -21264,8 +21449,10 @@ mod turn_budget_tests {
         let queued = snapshot.find_label("queued").expect("queued button").id();
         let container = snapshot.find_label("container").expect("container").id();
 
-        // 模拟 Delivery 批次：Delivery 阶段派发的 Intent 进入 FIFO 队列，
-        // 批次收尾保留它们交给下一次能 drain 的 turn（#404）。
+        // 模拟一个在批次末 drain 之前中止的 Delivery 批次：`drive_tasks`
+        // 会在 `finish_delivery_turn` 之后 drain，但进程级中断或测试注入
+        // 可以留下队列项。被放弃的直接原语只能结束自己的 turn，不能连带
+        // 清掉这些 Intent。
         {
             let mut state = app.state.borrow_mut();
             state.begin_turn();
@@ -21427,6 +21614,580 @@ mod turn_budget_tests {
             app.state.borrow().diagnostic_window,
             None,
             "the typed close error does not leave its window key behind"
+        );
+    }
+}
+
+#[cfg(test)]
+mod handler_drain_tests {
+    #![allow(unused_braces)]
+
+    use super::*;
+    use crate::prelude::*;
+    use std::cell::Cell;
+    use std::rc::Rc;
+
+    /// 排队 Intent 的探针：run 计一次，input 可配置 panic。
+    #[component]
+    fn DrainProbe(runs: Rc<Cell<u32>>, panic_input: Rc<Cell<bool>>) -> MountResult<MountPlan> {
+        let draft = signal(String::from("abc"));
+        let shown = memo(move || draft.get());
+        let run_runs = runs.clone();
+        let input_panic = panic_input.clone();
+        view! {
+            <view>
+                <text>{shown}</text>
+                <text-input
+                    aria:label="editor"
+                    value={draft}
+                    on:input={move |next: String| {
+                        if input_panic.get() {
+                            panic!("input boom");
+                        }
+                        draft.set(next);
+                    }}
+                />
+                <button aria:label="run" on:click={move || {
+                    run_runs.set(run_runs.get() + 1);
+                }}>"Run"</button>
+                <button aria:label="fail" on:click={move || -> Result<(), HandlerError> {
+                    Err(HandlerError::new("queued fail"))
+                }}>"Fail"</button>
+            </view>
+        }
+    }
+
+    fn mounted_probe() -> (Runtime, Rc<Cell<u32>>, Rc<Cell<bool>>) {
+        let runs = Rc::new(Cell::new(0));
+        let panic_input = Rc::new(Cell::new(false));
+        let mut app = Runtime::new();
+        app.mount({
+            let runs = runs.clone();
+            let panic_input = panic_input.clone();
+            move || view! { <DrainProbe runs={runs} panic_input={panic_input} /> }
+        })
+        .expect("mount the drain probe");
+        (app, runs, panic_input)
+    }
+
+    fn node_id(app: &Runtime, label: &str) -> NodeId {
+        app.presentation()
+            .expect("snapshot")
+            .find_label(label)
+            .unwrap_or_else(|| panic!("label {label}"))
+            .id()
+    }
+
+    /// 公共 API 不暴露 turn 内重入；与既有 FIFO 测试一样直接设置 phase。
+    fn queue_intent(app: &mut Runtime, intent: Intent) {
+        app.state.borrow_mut().phase = Phase::Event;
+        app.dispatch_intent(intent).expect("queue the intent");
+        app.state.borrow_mut().phase = Phase::Idle;
+    }
+
+    #[test]
+    fn a_text_edit_entry_drains_its_queued_intent_before_returning() {
+        let (mut app, runs, _) = mounted_probe();
+        let editor = node_id(&app, "editor");
+        let run = node_id(&app, "run");
+        queue_intent(&mut app, Intent::click(run));
+
+        let report = app.type_text_node(editor, "X").expect("the edit turn");
+        assert_eq!(
+            runs.get(),
+            1,
+            "the intent queued before the text edit runs inside the same entry"
+        );
+        assert!(report.is_ok(), "the queued intent is clean: {report:?}");
+    }
+
+    #[test]
+    fn the_insert_compatibility_entry_also_drains_queued_intents() {
+        let (mut app, runs, _) = mounted_probe();
+        let editor = node_id(&app, "editor");
+        let run = node_id(&app, "run");
+        queue_intent(&mut app, Intent::click(run));
+
+        app.insert_text_node(editor, "X").expect("the edit turn");
+        assert_eq!(
+            runs.get(),
+            1,
+            "insert_text_node delegates to a draining entry"
+        );
+    }
+
+    #[test]
+    fn replace_text_node_drains_queued_intents() {
+        let (mut app, runs, _) = mounted_probe();
+        let editor = node_id(&app, "editor");
+        let run = node_id(&app, "run");
+        queue_intent(&mut app, Intent::click(run));
+
+        app.replace_text_node(editor, "new").expect("the edit turn");
+        assert_eq!(runs.get(), 1);
+    }
+
+    #[test]
+    fn backspace_and_delete_entries_drain_queued_intents() {
+        let (mut app, runs, _) = mounted_probe();
+        let editor = node_id(&app, "editor");
+        let run = node_id(&app, "run");
+        app.set_caret_node(editor, 3).expect("caret at the end");
+        queue_intent(&mut app, Intent::click(run));
+        app.backspace_node(editor).expect("the backspace turn");
+        assert_eq!(runs.get(), 1, "backspace drains after the edit");
+
+        app.set_caret_node(editor, 0).expect("caret at the start");
+        queue_intent(&mut app, Intent::click(run));
+        app.delete_forward_node(editor).expect("the delete turn");
+        assert_eq!(runs.get(), 2, "delete drains after the edit");
+    }
+
+    #[test]
+    fn the_input_panic_entry_drains_queued_intents() {
+        let (mut app, runs, panic_input) = mounted_probe();
+        let run = node_id(&app, "run");
+        panic_input.set(true);
+        queue_intent(&mut app, Intent::click(run));
+
+        let report = app.input("editor", "boom").expect("the input turn");
+        assert_eq!(
+            runs.get(),
+            1,
+            "the still-flushing panic path drains queued work"
+        );
+        assert!(
+            report
+                .errors()
+                .iter()
+                .any(|error| matches!(error, TurnError::HandlerPanicked(panic) if panic.message() == "input boom")),
+            "the input panic stays in the report: {:?}",
+            report.errors()
+        );
+    }
+
+    #[test]
+    fn undo_and_redo_drain_queued_intents() {
+        let (mut app, runs, _) = mounted_probe();
+        let editor = node_id(&app, "editor");
+        let run = node_id(&app, "run");
+        app.type_text_node(editor, "X")
+            .expect("record an undo step");
+
+        queue_intent(&mut app, Intent::click(run));
+        app.undo_node(editor).expect("the undo turn");
+        assert_eq!(runs.get(), 1, "undo drains after the history dispatch");
+
+        queue_intent(&mut app, Intent::click(run));
+        app.redo_node(editor).expect("the redo turn");
+        assert_eq!(runs.get(), 2, "redo drains after the history dispatch");
+    }
+
+    #[test]
+    fn compose_commit_drains_queued_intents() {
+        let (mut app, runs, _) = mounted_probe();
+        let editor = node_id(&app, "editor");
+        let run = node_id(&app, "run");
+        app.compose_start_node(editor)
+            .expect("start the composition");
+        app.compose_update_node(editor, "に")
+            .expect("update preedit");
+        queue_intent(&mut app, Intent::click(run));
+
+        app.compose_commit_node(editor, "日本")
+            .expect("the composition commit turn");
+        assert_eq!(
+            runs.get(),
+            1,
+            "the composition end/input handlers' queued intent runs in the same turn"
+        );
+    }
+
+    #[test]
+    fn a_windowless_command_entry_drains_queued_intents() {
+        let mut app = Runtime::new();
+        app.on_app_command("noop", move |_| {})
+            .expect("register the app command");
+        let mut state = app.state.borrow_mut();
+        state.phase = Phase::Event;
+        drop(state);
+        app.dispatch_intent(Intent::activate_app())
+            .expect("queue the intent");
+        app.state.borrow_mut().phase = Phase::Idle;
+
+        app.dispatch_app_command("noop", CommandSource::Tray, None)
+            .expect("the windowless command turn");
+        assert!(
+            app.state.borrow().turn.queued_intents.is_empty(),
+            "the command entry drains queued intents even without a tree"
+        );
+    }
+
+    #[test]
+    fn an_empty_delivery_batch_drains_queued_intents() {
+        let (mut app, runs, _) = mounted_probe();
+        let run = node_id(&app, "run");
+        queue_intent(&mut app, Intent::click(run));
+
+        let report = app.drive_tasks().expect("the empty delivery batch");
+        assert_eq!(
+            runs.get(),
+            1,
+            "the batch drains queued work before returning"
+        );
+        assert!(report.is_ok(), "the intent is clean: {report:?}");
+        assert_eq!(report.delivered, 0);
+    }
+
+    #[test]
+    fn a_delivery_batch_drains_intents_and_merges_their_errors() {
+        let (mut app, _, _) = mounted_probe();
+        let fail = node_id(&app, "fail");
+        let task = app
+            .spawn_task(app.task_scope(), |_| ())
+            .expect("spawn the delivery task");
+        app.task_done(task, move |_| Ok(()))
+            .expect("register the continuation");
+        app.wait_for_tasks();
+        queue_intent(&mut app, Intent::click(fail));
+
+        let report = app.drive_tasks().expect("the delivery batch");
+        assert_eq!(report.delivered, 1, "the continuation still runs once");
+        assert!(
+            matches!(
+                report.errors(),
+                [MountError::HandlerFailed(error)] if error.to_string() == "queued fail"
+            ),
+            "the queued intent's handler error belongs to the batch report: {:?}",
+            report.errors()
+        );
+
+        // 嵌套 turn 只执行一次；后续批次不会重复。
+        let report = app.drive_tasks().expect("the next batch");
+        assert!(report.is_ok(), "the intent is not replayed: {report:?}");
+    }
+
+    #[test]
+    fn a_delivery_intent_does_not_claim_a_non_turn_pending_error() {
+        let (mut app, runs, _) = mounted_probe();
+        let run = node_id(&app, "run");
+        // 模拟公开 refresh 结算焦点时暂存、等待下一次普通 turn 的 handler
+        // 错误（epoch 0）。
+        app.state
+            .borrow_mut()
+            .turn
+            .pending_errors
+            .push(PendingError {
+                epoch: 0,
+                result: PendingResult::HandlerFailed(HandlerError::new("non-turn refused")),
+            });
+        queue_intent(&mut app, Intent::click(run));
+
+        let report = app.drive_tasks().expect("the delivery batch");
+        assert_eq!(runs.get(), 1, "the queued intent still runs");
+        assert!(
+            report.is_ok(),
+            "the non-turn error is not claimed by the batch: {:?}",
+            report.errors()
+        );
+
+        let report = app.click_label("run").expect("the next ordinary turn");
+        assert!(
+            matches!(
+                report.errors(),
+                [TurnError::HandlerFailed(error)] if error.to_string() == "non-turn refused"
+            ),
+            "the non-turn error keeps waiting for an ordinary turn: {:?}",
+            report.errors()
+        );
+    }
+
+    #[test]
+    fn a_close_panic_report_does_not_claim_a_non_turn_pending_error() {
+        let mut app = Runtime::new();
+        app.declare_windows(|catalog| {
+            catalog.window(
+                WindowSpec::new("main")
+                    .primary()
+                    .close_policy(ClosePolicy::Confirm),
+                |window| {
+                    window
+                        .on_close(|_| -> CloseOutcome { panic!("close drain boom") })
+                        .expect("register the close handler");
+                    view! {
+                        <view>
+                            <button aria:label="noop" on:click={|| {}}>"Noop"</button>
+                        </view>
+                    }
+                },
+            )?;
+            catalog.window(
+                WindowSpec::new("confirm").confirmation_for("main"),
+                |_| view! { <view /> },
+            )?;
+            Ok(())
+        })
+        .expect("declare the windows");
+        let main = app.show("main").expect("show the primary window");
+        app.state
+            .borrow_mut()
+            .turn
+            .pending_errors
+            .push(PendingError {
+                epoch: 0,
+                result: PendingResult::HandlerFailed(HandlerError::new("non-turn refused")),
+            });
+
+        let error = app
+            .request_close(main)
+            .expect_err("the close handler panics");
+        let WindowError::Close(CloseError::HandlerPanicked { report, .. }) = &error else {
+            panic!("unexpected close error: {error:?}");
+        };
+        assert!(
+            matches!(
+                report.errors(),
+                [TurnError::HandlerPanicked(panic)] if panic.message() == "close drain boom"
+            ),
+            "the close report only claims its own turn's records: {:?}",
+            report.errors()
+        );
+
+        let report = app.click_label("noop").expect("the next ordinary turn");
+        assert!(
+            matches!(
+                report.errors(),
+                [TurnError::HandlerFailed(error)] if error.message() == "non-turn refused"
+            ),
+            "the non-turn error keeps waiting for an ordinary turn: {:?}",
+            report.errors()
+        );
+    }
+
+    /// 收尾 flush 失败探针：`on:input` 写入同时打开一个失败分支。
+    #[component]
+    fn FlushFaultProbe(runs: Rc<Cell<u32>>) -> MountResult<MountPlan> {
+        let draft = signal(String::from("abc"));
+        let broken = signal(false);
+        let when = memo(move || broken.get());
+        view! {
+            <view>
+                <text-input
+                    aria:label="fault-editor"
+                    value={draft}
+                    on:input={move |next: String| {
+                        draft.set(next);
+                        broken.set(true);
+                    }}
+                />
+                <Show when={when}>
+                    <Boom />
+                </Show>
+                <button aria:label="fault-run" on:click={move || {
+                    runs.set(runs.get() + 1);
+                }}>"Run"</button>
+            </view>
+        }
+    }
+
+    #[component]
+    fn Boom() -> MountResult<MountPlan> {
+        Err(MountError::Component("flush boom"))
+    }
+
+    fn mounted_flush_fault_probe() -> (Runtime, Rc<Cell<u32>>) {
+        let runs = Rc::new(Cell::new(0));
+        let mut app = Runtime::new();
+        app.mount({
+            let runs = runs.clone();
+            move || view! { <FlushFaultProbe runs={runs} /> }
+        })
+        .expect("mount the flush fault probe");
+        (app, runs)
+    }
+
+    fn has_flush_boom(report: &TurnReport) -> bool {
+        report.errors().iter().any(|error| {
+            matches!(
+                error,
+                TurnError::FactoryFailed(MountError::Component("flush boom"))
+            )
+        })
+    }
+
+    #[test]
+    fn a_noop_text_edit_entry_drains_queued_intents() {
+        let (mut app, runs, _) = mounted_probe();
+        let editor = node_id(&app, "editor");
+        let run = node_id(&app, "run");
+        app.set_caret_node(editor, 0).expect("caret at the start");
+        queue_intent(&mut app, Intent::click(run));
+
+        let report = app.backspace_node(editor).expect("the no-op edit");
+        assert_eq!(runs.get(), 1, "the reducer no-op exit still drains");
+        assert!(report.is_ok(), "the no-op edit is clean: {report:?}");
+    }
+
+    #[test]
+    fn a_panicking_text_edit_entry_drains_queued_intents() {
+        let (mut app, runs, panic_input) = mounted_probe();
+        let editor = node_id(&app, "editor");
+        let run = node_id(&app, "run");
+        panic_input.set(true);
+        queue_intent(&mut app, Intent::click(run));
+
+        let report = app.type_text_node(editor, "X").expect("the edit turn");
+        assert_eq!(runs.get(), 1, "the edit panic path drains queued work");
+        assert!(
+            report.errors().iter().any(
+                |error| matches!(error, TurnError::HandlerPanicked(panic) if panic.message() == "input boom")
+            ),
+            "the edit panic stays in the report: {:?}",
+            report.errors()
+        );
+    }
+
+    #[test]
+    fn a_text_edit_flush_error_entry_drains_queued_intents() {
+        let (mut app, runs) = mounted_flush_fault_probe();
+        let editor = node_id(&app, "fault-editor");
+        let run = node_id(&app, "fault-run");
+        queue_intent(&mut app, Intent::click(run));
+
+        let report = app.type_text_node(editor, "X").expect("the edit turn");
+        assert_eq!(runs.get(), 1, "the flush-error exit drains queued work");
+        assert!(
+            has_flush_boom(&report),
+            "the flush failure is reported: {:?}",
+            report.errors()
+        );
+    }
+
+    #[test]
+    fn an_empty_history_entry_drains_queued_intents() {
+        let (mut app, runs, _) = mounted_probe();
+        let editor = node_id(&app, "editor");
+        let run = node_id(&app, "run");
+        queue_intent(&mut app, Intent::click(run));
+
+        let report = app.undo_node(editor).expect("the empty undo");
+        assert_eq!(runs.get(), 1, "the empty-history exit drains");
+        assert!(report.is_ok(), "the empty undo is clean: {report:?}");
+    }
+
+    #[test]
+    fn a_panicking_compose_commit_drains_queued_intents() {
+        let (mut app, runs, panic_input) = mounted_probe();
+        let editor = node_id(&app, "editor");
+        let run = node_id(&app, "run");
+        app.compose_start_node(editor)
+            .expect("start the composition");
+        app.compose_update_node(editor, "に")
+            .expect("update preedit");
+        panic_input.set(true);
+        queue_intent(&mut app, Intent::click(run));
+
+        let report = app
+            .compose_commit_node(editor, "日本")
+            .expect("the commit turn");
+        assert_eq!(
+            runs.get(),
+            1,
+            "the abandoned commit exit drains queued work"
+        );
+        assert!(
+            report.errors().iter().any(
+                |error| matches!(error, TurnError::HandlerPanicked(panic) if panic.message() == "input boom")
+            ),
+            "the commit panic stays in the report: {:?}",
+            report.errors()
+        );
+    }
+
+    #[test]
+    fn a_compose_commit_flush_error_drains_queued_intents() {
+        let (mut app, runs) = mounted_flush_fault_probe();
+        let editor = node_id(&app, "fault-editor");
+        let run = node_id(&app, "fault-run");
+        app.compose_start_node(editor)
+            .expect("start the composition");
+        app.compose_update_node(editor, "に")
+            .expect("update preedit");
+        queue_intent(&mut app, Intent::click(run));
+
+        let report = app
+            .compose_commit_node(editor, "日本")
+            .expect("the commit turn");
+        assert_eq!(
+            runs.get(),
+            1,
+            "the finish-error commit exit drains queued work"
+        );
+        assert!(
+            has_flush_boom(&report),
+            "the commit flush failure is reported: {:?}",
+            report.errors()
+        );
+    }
+
+    #[test]
+    fn delivery_error_preserves_every_nested_turn_variant() {
+        use crate::task::DeliveryReport;
+
+        let mut report = TurnReport::default();
+        report.push_error(TurnError::FieldFault(ReadFault::Disposed));
+        report.push_error(TurnError::CleanupPanicked(PanicInfo::new("cleanup boom")));
+        report.push_error(TurnError::FactoryPanicked(PanicInfo::new("factory boom")));
+        report.push_error(TurnError::Creation(CreationError::NoRuntime));
+        report.push_error(TurnError::BudgetExceeded(TurnBudget::DEFAULT));
+        report.push_error(TurnError::StructureWriteRejected);
+        report.push_error(TurnError::Reactive(ReactiveError::Context {
+            operation: "probe",
+            phase: Phase::Event,
+        }));
+
+        let mut delivery = DeliveryReport::default();
+        delivery.absorb_turn(report);
+        assert_eq!(
+            delivery.errors(),
+            [
+                MountError::Read(ReadFault::Disposed),
+                MountError::CleanupPanicked(PanicInfo::new("cleanup boom")),
+                MountError::FactoryPanicked(PanicInfo::new("factory boom")),
+                MountError::Creation(CreationError::NoRuntime),
+                MountError::BudgetExceeded,
+                MountError::StructureWriteRejected {
+                    operation: "a UI write",
+                },
+                MountError::Context {
+                    operation: "probe",
+                    phase: Phase::Event,
+                },
+            ],
+            "each nested turn error keeps its typed batch counterpart"
+        );
+    }
+
+    #[test]
+    fn the_delivery_finish_tail_reports_residual_flush_records() {
+        let app = Runtime::new();
+        let mut state = app.state.borrow_mut();
+        state
+            .turn
+            .extra_flush_errors
+            .push(MountError::Component("extra boom"));
+        state.structure_write = Some("probe structure write");
+
+        let errors = state.finish_delivery_turn();
+        assert_eq!(
+            errors,
+            [
+                MountError::Component("extra boom"),
+                MountError::StructureWriteRejected {
+                    operation: "probe structure write",
+                },
+            ],
+            "the batch tail must not silently drop unconsumed flush records"
         );
     }
 }

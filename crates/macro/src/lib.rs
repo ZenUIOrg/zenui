@@ -416,8 +416,29 @@ fn lower_attribute(attribute: &NodeAttribute) -> syn::Result<TokenStream> {
                 ));
             }
         };
-        return Ok(quote_spanned! {expression.span()=>
-            ::zenui::view::#constructor(#expression)
+        // 按值 payload 的兼容适配器已废弃（按值副本无法传播 flow）；
+        // `view!` 的兼容写法继续可用，因此只在它们上面局部压制废弃警告。
+        let value_adapter = match (&event, &param) {
+            (&"focus", Some(Param::Value(name))) => name == "FocusEvent",
+            (&"blur", Some(Param::Value(name))) => name == "BlurEvent",
+            (
+                &"compositionstart" | &"compositionupdate" | &"compositionend"
+                | &"compositioncancel",
+                Some(Param::Value(name)),
+            ) => name == "CompositionEvent",
+            _ => false,
+        };
+        let call = quote! { ::zenui::view::#constructor(#expression) };
+        return Ok(if value_adapter {
+            quote_spanned! {expression.span()=>
+                {
+                    #[allow(deprecated)]
+                    let zenui_event_attr = #call;
+                    zenui_event_attr
+                }
+            }
+        } else {
+            quote_spanned! {expression.span()=> #call }
         });
     }
     match literal_string(attribute) {
