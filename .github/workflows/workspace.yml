@@ -163,7 +163,7 @@ jobs:
           root = sys.argv[2]
           text = manifest.read_text()
           replacements = {
-              'zenui = { path = "../.." }': f'zenui = {{ path = "{root}" }}',
+              'zenui = { path = "../../crates/zenui" }': f'zenui = {{ path = "{root}/crates/zenui" }}',
               'zenui-windows = { path = "../../crates/windows" }': (
                   f'zenui-windows = {{ path = "{root}/crates/windows" }}'
               ),
@@ -174,7 +174,7 @@ jobs:
               text = text.replace(old, new, 1)
           manifest.write_text(text)
           PY
-          grep -F "path = \"$GITHUB_WORKSPACE\"" "$copy/Cargo.toml"
+          grep -F "path = \"$GITHUB_WORKSPACE/crates/zenui\"" "$copy/Cargo.toml"
           grep -F "path = \"$GITHUB_WORKSPACE/crates/windows\"" "$copy/Cargo.toml"
           cd "$copy"
           cargo test --workspace --locked

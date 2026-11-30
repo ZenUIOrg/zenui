@@ -14,7 +14,7 @@ cargo run --manifest-path templates/minimal-app/Cargo.toml --locked
 
 窗口标题为 `ZenUI Starter`，`Increment` 按钮增加 `Count`，关闭窗口退出。模板是独立 workspace，拥有自己的 `Cargo.lock` 与 `rust-toolchain.toml`。[从空目录开始](docs/SDK/从空目录开始.md)说明如何把模板复制到仓库外、改用 git 依赖、准备 Windows 构建环境并生成可双击运行的 release exe；[快速开始](docs/SDK/快速开始.md)说明仓库结构、内部示例与开发检查。
 
-ZenUI 仍在 1.0 之前，根包与模板都设置 `publish = false`，没有发布到 crates.io；依赖只能来自仓库路径或 git，API 与模板会随仓库变化。
+ZenUI 仍在 1.0 之前，facade 与模板都设置 `publish = false`，没有发布到 crates.io；依赖只能来自仓库路径或 git，API 与模板会随仓库变化。
 
 ## 当前能力
 
@@ -52,9 +52,9 @@ cargo run -p zenui-windows --example todo_host --locked
 
 原生示例的主窗口工具栏可以打开共享模型的详情窗口；隐藏会保留详情窗口的本地编辑状态，关闭后可以重新打开。`Import file` 打开锚定到主窗口的原生打开文件对话框，把每个选中 UTF-8 文本文件的非空行提交为任务，并在主窗口关闭后仍由应用所有权任务完成导入；把文本文件拖入主窗口或 Details 会走同一条应用所有权导入。主窗口有非空草稿时，关闭按钮会显示 Continue editing / Discard draft 确认窗口。
 
-target API 的公开行为测试按行为所有者组织：runtime 的领域 harness 在 `crates/runtime/tests/{events,text,models,windows,turns,owners}/`，其中 `turns/tasks.rs` 覆盖窗口关闭、重开代际、过期交付与 app 所有权模型提交，`text/ime.rs` 覆盖 headless composition 的 preedit、候选确认与取消；facade 的 canonical path、prelude 与 compile-fail 用例仍在根 `tests/`。这些测试不代替原生窗口或真实 IME 验收，原生路径由 `crates/windows` 的隐藏 smoke 与可见窗口验收覆盖。
+target API 的公开行为测试按行为所有者组织：runtime 的领域 harness 在 `crates/runtime/tests/{events,text,models,windows,turns,owners}/`，其中 `turns/tasks.rs` 覆盖窗口关闭、重开代际、过期交付与 app 所有权模型提交，`text/ime.rs` 覆盖 headless composition 的 preedit、候选确认与取消；facade 的 canonical path、prelude 与 compile-fail 用例位于 `crates/zenui/tests/`。这些测试不代替原生窗口或真实 IME 验收，原生路径由 `crates/windows` 的隐藏 smoke 与可见窗口验收覆盖。
 
-根包是只包含 target API 的库，没有二进制入口，也不是新应用的起点；`zenui-windows` 的 `todo_host` 是仓库内示例，用于演示已实现的原生能力。目标语法的预览文件不参与默认 workspace 构建，因为只有部分所需 API 已经存在。
+`zenui` facade 是只包含 target API 的库，没有二进制入口，也不是新应用的起点；`zenui-windows` 的 `todo_host` 是仓库内示例，用于演示已实现的原生能力。目标语法的预览文件不参与默认 workspace 构建，因为只有部分所需 API 已经存在。
 
 ## 阅读路径
 
@@ -138,7 +138,7 @@ cargo test --workspace --locked
 cargo run --release -p zenui-app --example reconcile_bench --locked
 ```
 
-根包的 `rust-version` 是真实依赖图实测的 MSRV（1.90.0），release profile 使用 thin LTO 与单 codegen unit；成员继承、测量方法与 release 参数见[工作区治理](docs/实现/工作区治理.md)。`cargo run -p xtask -- size-report` 输出生产文件行数热点与顶层测试目标数量。
+工作区的 `rust-version` 是真实依赖图实测的 MSRV（1.90.0），release profile 使用 thin LTO 与单 codegen unit；成员继承、测量方法与 release 参数见[工作区治理](docs/实现/工作区治理.md)。`cargo run -p xtask -- size-report` 输出生产文件行数热点与顶层测试目标数量。
 
 `reconcile_bench` 是固定负载的时间探针：扫描 500/1000/2000/4000 行，分别测量未变化列表 reconciliation 与空提交，并打印发布窗口和 Owner 存储规模。它只提供测量，不作为 wall-clock 断言。
 

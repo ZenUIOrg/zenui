@@ -9,11 +9,14 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 /// 仓库根；`templates/minimal-app` 的测试工作目录是包根。
+///
+/// 根清单是虚拟 workspace：facade 包位于 `crates/zenui`。两个文件都在
+/// 才视为仓库内；复制到仓库外时根清单缺失，检查跳过。
 fn repo_root() -> Option<PathBuf> {
     let root = Path::new("../..");
     let manifest = fs::read_to_string(root.join("Cargo.toml")).ok()?;
-    manifest
-        .contains("name = \"zenui\"")
+    let facade = fs::read_to_string(root.join("crates/zenui/Cargo.toml")).ok()?;
+    (manifest.contains("[workspace]") && facade.contains("name = \"zenui\""))
         .then(|| root.to_path_buf())
 }
 

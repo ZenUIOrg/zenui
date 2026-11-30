@@ -8,13 +8,14 @@
 use std::collections::BTreeMap;
 use std::time::Instant;
 
-use zenui::prelude::*;
+use zenui_macro::{component, view};
 
 use crate::baseline::Timing;
 use crate::harness::{
     Counters, MultiWindowHarness, PerfResult, SampleSet, WindowHarness, duration_ns, fail, put,
     refresh_clean, repeat, turn_clean,
 };
+use crate::zenui::prelude::*;
 
 const ROWS: usize = 10_000;
 const WINDOW_ROWS: usize = 32;

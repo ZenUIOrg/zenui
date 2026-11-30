@@ -1,0 +1,33 @@
+[package]
+name = "zenui"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+repository.workspace = true
+readme.workspace = true
+rust-version.workspace = true
+autoexamples = false
+
+[dependencies]
+zenui-core.workspace = true
+zenui-view.workspace = true
+zenui-macro.workspace = true
+zenui-presentation.workspace = true
+zenui-runtime.workspace = true
+zenui-style.workspace = true
+
+[dev-dependencies]
+zenui-demo.workspace = true
+trybuild.workspace = true
+
+[lints]
+workspace = true
+
+[[example]]
+name = "minimal_todo"
+path = "examples/minimal_todo.rs"
+
+[[example]]
+name = "presentation_snapshot"
+path = "examples/presentation_snapshot.rs"
