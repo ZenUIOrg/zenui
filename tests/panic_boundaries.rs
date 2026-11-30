@@ -1,6 +1,8 @@
 #![allow(unused_braces)]
 
 use std::cell::{Cell, RefCell};
+use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::path::PathBuf;
 use std::rc::Rc;
 
 use zenui::prelude::*;
@@ -18,6 +20,32 @@ fn report_panic_message(report: &TurnReport) -> String {
             panic.message().to_owned()
         }
         other => panic!("expected a contained panic, got {other:?}"),
+    }
+}
+
+/// 析构即 panic 的 panic payload。
+///
+/// payload 的 `Drop` 是用户代码；它若能从收敛边界逃逸，运行时的阶段与 turn
+/// 归属就再也回不到可用状态。这里的类型只通过 `panic_any` 进入用户处理器。
+struct PanickingPayload(&'static str);
+
+impl Drop for PanickingPayload {
+    fn drop(&mut self) {
+        panic!("{}", self.0);
+    }
+}
+
+/// 断言公开入口没有 unwind 逃逸，并让失败证据保持可读。
+///
+/// 逃逸的 payload 若在这里再析构一次，会在断言展开期间触发第二个 panic，
+/// 把测试进程直接 abort；先遗忘它，失败才表现为一条稳定的断言消息。
+fn contained<T>(what: &str, result: std::thread::Result<T>) -> T {
+    match result {
+        Ok(value) => value,
+        Err(payload) => {
+            std::mem::forget(payload);
+            panic!("{what}");
+        }
     }
 }
 
@@ -431,4 +459,348 @@ fn a_panicking_window_factory_is_typed_and_the_activation_can_retry() {
     app.show("main")
         .expect("the next activation retries the factory");
     assert!(app.texts().iter().any(|text| text == "main"));
+}
+
+#[test]
+fn a_panicking_input_payload_drop_is_contained_and_the_runtime_stays_usable() {
+    let armed = Rc::new(Cell::new(true));
+    let inputs = Rc::new(Cell::new(0_u32));
+    let mut app = Runtime::new();
+    {
+        let armed = Rc::clone(&armed);
+        let inputs = Rc::clone(&inputs);
+        app.mount(move || {
+            view! {
+                <view>
+                    <text-input
+                        aria:label="note"
+                        on:input={move |_value: String| {
+                            inputs.set(inputs.get() + 1);
+                            if armed.replace(false) {
+                                std::panic::panic_any(PanickingPayload(
+                                    "input payload drop boom",
+                                ));
+                            }
+                        }}
+                    />
+                    <button aria:label="probe" on:click={|| {}}>"Probe"</button>
+                </view>
+            }
+        })
+        .expect("mount");
+    }
+
+    let report = contained(
+        "the input handler payload drop escaped containment",
+        catch_unwind(AssertUnwindSafe(|| app.input("note", "boom"))),
+    )
+    .expect("the handler panic is contained in the report");
+    assert_eq!(report_panic_message(&report), "non-string panic payload");
+    assert_eq!(inputs.get(), 1, "the handler ran once before panicking");
+
+    // 事件槽与阶段都回到了可用状态：同一条 input 再次派发并重新运行
+    // handler，而不是 `input target not found` 或重入 turn 错误。
+    let report = app
+        .input("note", "after")
+        .expect("the event slot is reusable after the payload drop panic");
+    assert!(
+        report.errors().is_empty(),
+        "the second turn is clean: {:?}",
+        report.errors()
+    );
+    assert_eq!(inputs.get(), 2);
+    app.click_label("probe")
+        .expect("a direct primitive runs outside the Event phase");
+}
+
+#[test]
+fn a_panicking_change_payload_drop_is_contained_and_the_runtime_stays_usable() {
+    let armed = Rc::new(Cell::new(true));
+    let changes = Rc::new(Cell::new(0_u32));
+    let mut app = Runtime::new();
+    {
+        let armed = Rc::clone(&armed);
+        let changes = Rc::clone(&changes);
+        app.mount(move || {
+            view! {
+                <view>
+                    <checkbox
+                        aria:label="done"
+                        on:change={move |_next: bool| {
+                            changes.set(changes.get() + 1);
+                            if armed.replace(false) {
+                                std::panic::panic_any(PanickingPayload(
+                                    "change payload drop boom",
+                                ));
+                            }
+                        }}
+                    />
+                    <button aria:label="probe" on:click={|| {}}>"Probe"</button>
+                </view>
+            }
+        })
+        .expect("mount");
+    }
+
+    let report = contained(
+        "the change handler payload drop escaped containment",
+        catch_unwind(AssertUnwindSafe(|| app.change("done", true))),
+    )
+    .expect("the handler panic is contained in the report");
+    assert_eq!(report_panic_message(&report), "non-string panic payload");
+    assert_eq!(changes.get(), 1, "the handler ran once before panicking");
+    assert_eq!(
+        app.checked("done"),
+        Some(false),
+        "the panic stops the local default toggle"
+    );
+
+    let report = app
+        .change("done", true)
+        .expect("the event slot is reusable after the payload drop panic");
+    assert!(
+        report.errors().is_empty(),
+        "the second turn is clean: {:?}",
+        report.errors()
+    );
+    assert_eq!(changes.get(), 2);
+    assert_eq!(app.checked("done"), Some(true));
+    app.click_label("probe")
+        .expect("a direct primitive runs outside the Event phase");
+}
+
+#[test]
+fn a_panicking_command_payload_drop_is_contained_and_the_runtime_stays_usable() {
+    let armed = Rc::new(Cell::new(true));
+    let runs = Rc::new(Cell::new(0_u32));
+    let mut app = Runtime::new();
+    let status = app
+        .setup(|| signal(String::from("idle")))
+        .expect("application setup");
+    {
+        let armed = Rc::clone(&armed);
+        let runs = Rc::clone(&runs);
+        app.declare_windows(move |catalog| {
+            catalog.window(WindowSpec::new("main").primary(), move |window| {
+                let handler_armed = Rc::clone(&armed);
+                let handler_runs = Rc::clone(&runs);
+                window
+                    .on_command("boom", move |_| {
+                        handler_runs.set(handler_runs.get() + 1);
+                        if handler_armed.replace(false) {
+                            std::panic::panic_any(PanickingPayload("command payload drop boom"));
+                        }
+                    })
+                    .expect("register boom");
+                window
+                    .on_command("ok", move |_| status.set(String::from("ok")))
+                    .expect("register ok");
+                view! { <view><text aria:label="status">{status}</text></view> }
+            })?;
+            catalog.menu(
+                "main",
+                MenuSpec::new().command("boom", "Boom").command("ok", "OK"),
+            )?;
+            Ok(())
+        })
+        .expect("catalog");
+    }
+    let main = app.show("main").expect("show main");
+
+    let report = contained(
+        "the command handler payload drop escaped containment",
+        catch_unwind(AssertUnwindSafe(|| {
+            app.dispatch_command(main, "boom", CommandSource::MenuBar)
+        })),
+    )
+    .expect("the handler panic is contained in the report");
+    assert_eq!(report_panic_message(&report), "non-string panic payload");
+    assert_eq!(runs.get(), 1, "the handler ran once before panicking");
+
+    let report = app
+        .dispatch_command(main, "ok", CommandSource::MenuBar)
+        .expect("the command handler is reusable after the payload drop panic");
+    assert!(
+        report.errors().is_empty(),
+        "the second command turn is clean: {:?}",
+        report.errors()
+    );
+    assert_eq!(runs.get(), 1, "only the panicking command ran");
+    assert!(
+        app.texts().iter().any(|text| text == "ok"),
+        "the follow-up command committed its write"
+    );
+}
+
+#[test]
+fn a_panicking_app_command_payload_drop_is_contained_without_a_tree() {
+    let armed = Rc::new(Cell::new(true));
+    let runs = Rc::new(Cell::new(0_u32));
+    let mut app = Runtime::new();
+    {
+        let armed = Rc::clone(&armed);
+        let runs = Rc::clone(&runs);
+        app.on_app_command("boom", move |_| {
+            runs.set(runs.get() + 1);
+            if armed.replace(false) {
+                std::panic::panic_any(PanickingPayload("app command payload drop boom"));
+            }
+        })
+        .expect("register boom");
+    }
+    {
+        let runs = Rc::clone(&runs);
+        app.on_app_command("ok", move |_| runs.set(runs.get() + 1))
+            .expect("register ok");
+    }
+
+    let report = contained(
+        "the app command payload drop escaped containment",
+        catch_unwind(AssertUnwindSafe(|| {
+            app.dispatch_app_command("boom", CommandSource::Tray, None)
+        })),
+    )
+    .expect("the handler panic is contained in the report");
+    assert_eq!(report_panic_message(&report), "non-string panic payload");
+    assert_eq!(runs.get(), 1, "the handler ran once before panicking");
+
+    let report = app
+        .dispatch_app_command("ok", CommandSource::Tray, None)
+        .expect("the app command path is usable after the payload drop panic");
+    assert!(
+        report.errors().is_empty(),
+        "the second app command turn is clean: {:?}",
+        report.errors()
+    );
+    assert_eq!(runs.get(), 2);
+}
+
+#[test]
+fn a_panicking_drop_payload_drop_is_contained_and_the_window_stays_usable() {
+    let armed = Rc::new(Cell::new(true));
+    let drops = Rc::new(Cell::new(0_u32));
+    let mut app = Runtime::new();
+    {
+        let armed = Rc::clone(&armed);
+        let drops = Rc::clone(&drops);
+        app.declare_windows(move |catalog| {
+            catalog.window(WindowSpec::new("main").primary(), move |window| {
+                let handler_armed = Rc::clone(&armed);
+                let handler_drops = Rc::clone(&drops);
+                window
+                    .on_drop(move |_| {
+                        handler_drops.set(handler_drops.get() + 1);
+                        if handler_armed.replace(false) {
+                            std::panic::panic_any(PanickingPayload("file drop payload drop boom"));
+                        }
+                    })
+                    .expect("register the drop handler");
+                view! { <view><button aria:label="probe" on:click={|| {}}>"Probe"</button></view> }
+            })?;
+            Ok(())
+        })
+        .expect("declare windows");
+    }
+    let main = app.show("main").expect("show main");
+
+    let report = contained(
+        "the drop handler payload drop escaped containment",
+        catch_unwind(AssertUnwindSafe(|| {
+            app.drop_files(main, vec![PathBuf::from("first.txt")])
+        })),
+    )
+    .expect("the handler panic is contained in the report");
+    assert_eq!(report_panic_message(&report), "non-string panic payload");
+    assert_eq!(drops.get(), 1, "the handler ran once before panicking");
+
+    let report = app
+        .drop_files(main, vec![PathBuf::from("second.txt")])
+        .expect("the drop handler is reusable after the payload drop panic");
+    assert!(
+        report.errors().is_empty(),
+        "the second drop turn is clean: {:?}",
+        report.errors()
+    );
+    assert_eq!(drops.get(), 2);
+    app.click_label("probe")
+        .expect("a direct primitive runs outside the Event phase");
+}
+
+#[test]
+fn a_panicking_close_payload_drop_is_contained_and_the_window_stays_open() {
+    let armed = Rc::new(Cell::new(true));
+    let runs = Rc::new(Cell::new(0_u32));
+    let mut app = Runtime::new();
+    {
+        let armed = Rc::clone(&armed);
+        let runs = Rc::clone(&runs);
+        app.declare_windows(move |catalog| {
+            catalog.window(
+                WindowSpec::new("main")
+                    .primary()
+                    .close_policy(ClosePolicy::Confirm),
+                move |window| {
+                    let handler_armed = Rc::clone(&armed);
+                    let handler_runs = Rc::clone(&runs);
+                    window
+                        .on_close(move |_| {
+                            handler_runs.set(handler_runs.get() + 1);
+                            if handler_armed.replace(false) {
+                                std::panic::panic_any(PanickingPayload("close payload drop boom"));
+                            }
+                            CloseOutcome::Allow
+                        })
+                        .expect("register the close handler");
+                    view! {
+                        <view>
+                            <button aria:label="probe" on:click={|| {}}>"Probe"</button>
+                        </view>
+                    }
+                },
+            )?;
+            catalog.window(
+                WindowSpec::new("confirm").confirmation_for("main"),
+                |_| view! { <view>"Confirm"</view> },
+            )?;
+            Ok(())
+        })
+        .expect("declare windows");
+    }
+    let main = app.show("main").expect("show main");
+
+    let error = contained(
+        "the close handler payload drop escaped containment",
+        catch_unwind(AssertUnwindSafe(|| app.request_close(main))),
+    )
+    .expect_err("the close handler panic is a typed close failure");
+    let WindowError::Close(CloseError::HandlerPanicked {
+        window,
+        panic,
+        report,
+    }) = &error
+    else {
+        panic!("unexpected error: {error:?}");
+    };
+    assert_eq!(*window, "main");
+    assert_eq!(panic.message(), "non-string panic payload");
+    assert_eq!(report_panic_message(report), "non-string panic payload");
+    assert_eq!(runs.get(), 1, "the close handler ran once before panicking");
+    assert!(
+        app.window_alive(main),
+        "the aborted epoch keeps the window open"
+    );
+    assert!(
+        app.window_accepts_input(main),
+        "the close epoch was aborted"
+    );
+
+    app.click_label("probe")
+        .expect("a direct primitive runs outside the Event phase");
+    app.request_close(main)
+        .expect("the aborted epoch can run the close handler again");
+    assert_eq!(runs.get(), 2);
+    assert!(
+        !app.window_alive(main),
+        "the retried close handler closes the window"
+    );
 }
