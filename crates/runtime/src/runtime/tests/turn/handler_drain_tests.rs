@@ -66,8 +66,8 @@ fn node_id(app: &Runtime, label: &str) -> NodeId {
 /// 内部状态机用例：公开 API 当前没有“处理器内再次派发 Intent”的入口，
 /// 因此这里直接设置 phase 来填充队列。它固定 `drain_queued_intents` 的
 /// 实现契约，不冒充公开路径证据；公开可达的排队通道（窗口请求 FIFO、
-/// 关闭回复、Delivery 批次）由 `tests/multi_window.rs`、
-/// `tests/close_confirmation.rs` 与 `tests/tasks.rs` 覆盖。
+/// 关闭回复、Delivery 批次）由 `crates/runtime/tests/windows/multi_window.rs`、
+/// `crates/runtime/tests/windows/close_confirmation.rs` 与 `crates/runtime/tests/turns/tasks.rs` 覆盖。
 fn queue_intent(app: &mut Runtime, intent: Intent) {
     app.state.borrow_mut().phase = Phase::Event;
     app.dispatch_intent(intent).expect("queue the intent");

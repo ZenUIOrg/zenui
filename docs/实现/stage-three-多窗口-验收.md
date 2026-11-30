@@ -80,7 +80,7 @@ Deny 前后的客户区像素可以完全相同：草稿、焦点与 caret 本�
 
 ## 自动覆盖（不能代替本页）
 
-- 多窗口生命周期与共享模型：`tests/multi_window.rs`、`tests/details_window.rs`、`tests/close_prompt.rs`、`tests/close_confirmation.rs`。
+- 多窗口生命周期与共享模型：`crates/runtime/tests/windows/multi_window.rs`、`crates/runtime/tests/windows/details_window.rs`、`crates/runtime/tests/windows/close_prompt.rs`、`crates/runtime/tests/windows/close_confirmation.rs`。
 - 原生消息路径：`crates/windows/tests/hidden_smoke.rs` 的 `two_windows_have_catalog_titles_sizes_and_independent_frames`、`a_shared_model_change_repaints_both_windows`、`focus_and_drafts_stay_per_window_and_hide_stops_input`、`the_details_action_opens_the_shared_second_window`、`closing_with_a_draft_prompts_and_deny_restores_the_parent`、`discarding_the_draft_closes_the_group_and_ends_the_loop`、`an_empty_draft_closes_without_a_prompt`。
 - 宿主关闭与焦点同步：`crates/windows/src/host.rs` 的 `wm_close_on_a_confirm_window_opens_a_disabled_prompt`、`closing_the_confirmation_window_denies_the_parent`、`escape_on_the_confirmation_denies_and_reenables_the_parent`、`allow_from_the_confirmation_closes_the_group`。
 
@@ -90,9 +90,9 @@ Deny 前后的客户区像素可以完全相同：草稿、焦点与 caret 本�
 
 | 要求 | 状态 | 证据 |
 | --- | --- | --- |
-| 静态目录、多窗口、共享模型、独立焦点/呈现 | 通过 | 可见步骤 1–8；`tests/multi_window.rs`、`tests/details_window.rs` |
-| show 复用、hide 保留 activation 与本地状态、close 释放、reopen 新 activation | 通过 | 可见步骤 2–7；`states.txt`；`tests/multi_window.rs` |
-| `Confirm` 关闭建立 epoch、父窗口挂起、确认窗口绑定 | 通过 | 可见步骤 9–13；`tests/close_confirmation.rs`、`tests/close_prompt.rs` |
+| 静态目录、多窗口、共享模型、独立焦点/呈现 | 通过 | 可见步骤 1–8；`crates/runtime/tests/windows/multi_window.rs`、`crates/runtime/tests/windows/details_window.rs` |
+| show 复用、hide 保留 activation 与本地状态、close 释放、reopen 新 activation | 通过 | 可见步骤 2–7；`states.txt`；`crates/runtime/tests/windows/multi_window.rs` |
+| `Confirm` 关闭建立 epoch、父窗口挂起、确认窗口绑定 | 通过 | 可见步骤 9–13；`crates/runtime/tests/windows/close_confirmation.rs`、`crates/runtime/tests/windows/close_prompt.rs` |
 | Continue editing / Deny 恢复焦点与 caret；X/Escape 等于 Deny | 通过 | 可见步骤 10–12；日志中的 focus Node ID 与 caret rect |
 | Discard / Allow 释放父窗口与确认窗口，最后一窗关闭后循环退出 | 通过 | 可见步骤 13；`states.txt` |
 | 父窗口在待决期间原生禁用 | 通过 | 可见步骤 9；`IsWindowEnabled=false` |

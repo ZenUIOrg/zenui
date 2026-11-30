@@ -1,0 +1,21 @@
+[package]
+name = "zenui-test-support"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+repository.workspace = true
+readme.workspace = true
+rust-version.workspace = true
+description = "Dev-only differential oracle, trace replay and fixtures for the ZenUI runtime"
+
+[dependencies]
+zenui-core.workspace = true
+zenui-macro.workspace = true
+zenui-presentation.workspace = true
+# 测试 feature 只在这里启用：oracle 需要读取 runtime 的绑定表、memo 槽与
+# 已提交树快照，生产依赖图不包含本 crate。
+zenui-runtime = { workspace = true, features = ["test-support"] }
+
+[lints]
+workspace = true

@@ -243,8 +243,10 @@ impl<T: ReactiveValue> Memo<T> {
     fn read_result(self, track: bool, fault_on_poison: bool) -> Result<T, zenui_view::ReadFault> {
         // 差分 oracle：绕过生产 memo 缓存与 dirty 标记，按 oracle 自己的
         // 拓扑重算值；生产缓存必须保持原样，否则比较的两个结果会互相污染。
-        #[cfg(test)]
-        if let Some(result) = crate::oracle::memo_read(self.runtime, self.id, self.generation) {
+        #[cfg(feature = "test-support")]
+        if let Some(result) =
+            crate::test_support::memo_read::<T>(self.runtime, self.id, self.generation)
+        {
             return result;
         }
         let ready = with_state_of(self.runtime, |state| {

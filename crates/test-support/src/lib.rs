@@ -1,0 +1,18 @@
+//! ZenUI 的测试支持：差分 oracle、随机 trace 重放与共享夹具（仅开发使用）。
+//!
+//! 本 crate 是验证 crate，不属于生产依赖图：生产 crate 只能把它放进
+//! `[dev-dependencies]`，`zenui-runtime --edges normal` 不包含它。
+//!
+//! oracle 绕过生产的 binding、属性与 memo 缓存，每步之后独立重算并以参考
+//! 状态机比较已提交的可观察状态；失败信息包含确定性的种子与完整操作序列，
+//! 可以原样重放。实现依赖 `zenui-runtime` 的 `test-support` feature 暴露的
+//! 只读/篡改钩子，而不是把私有测试移进 runtime 的公开 API。
+//!
+//! 宏展开使用 `::zenui::` 绝对路径；本别名让夹具在 runtime crate 外部也能
+//! 编译，不引入 facade 依赖。
+
+#![forbid(unsafe_code)]
+
+extern crate zenui_runtime as zenui;
+
+pub mod oracle;
