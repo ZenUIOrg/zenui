@@ -1097,3 +1097,52 @@ fn closing_and_reopening_requires_fresh_command_handlers() {
     );
     assert_eq!(attempts_probe.get(), 3);
 }
+
+/// 菜单命令的 changed 来自已提交影子；等值重复命令保持沉默。
+#[test]
+fn a_menu_command_reports_the_committed_change_of_its_write() {
+    let mut app = Runtime::new();
+    let status = app
+        .setup(|| signal(String::from("idle")))
+        .expect("create the status signal");
+    app.declare_windows(move |catalog| {
+        catalog.window(WindowSpec::new("main").primary(), move |window| {
+            window
+                .on_command("state.write", move |_| status.set(String::from("live")))
+                .expect("register the menu command");
+            view! { <view><text aria:label="menu-status">{status}</text></view> }
+        })?;
+        catalog.menu("main", MenuSpec::new().command("state.write", "Write"))?;
+        Ok(())
+    })
+    .expect("declare the window");
+    let main = app.show("main").expect("show main");
+
+    let report = app
+        .dispatch_command(main, "state.write", CommandSource::MenuBar)
+        .expect("the menu command runs");
+    assert!(
+        report.changed(),
+        "the command's rendered write is a committed change"
+    );
+    assert!(
+        !report.reveal().needs_reveal(),
+        "a plain text publish moves no focus, caret or composition"
+    );
+    assert_eq!(
+        app.presentation_of(main)
+            .expect("snapshot")
+            .find_label("menu-status")
+            .expect("status")
+            .text(),
+        "live"
+    );
+
+    let equal = app
+        .dispatch_command(main, "state.write", CommandSource::MenuBar)
+        .expect("the equal command runs");
+    assert!(
+        !equal.changed(),
+        "an equal committed frame is not a presentation change"
+    );
+}

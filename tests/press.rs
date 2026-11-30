@@ -133,8 +133,20 @@ fn press_places_the_caret_at_the_host_offset_including_non_bmp_text() {
     app.mount(|| view! { <Editor /> }).expect("mount");
     let input = node_id(&app, "emoji");
 
-    app.dispatch_intent(Intent::press(input, Some(2)))
+    // 第一次按压移动焦点并放置 caret：显露来自这次提交的已提交帧，
+    // 换了焦点时 caret 数值没有可比性，只报告焦点变化。
+    let report = app
+        .dispatch_intent(Intent::press(input, Some(2)))
         .expect("press after the emoji");
+    assert!(
+        report.changed(),
+        "the press commits the focus and the caret"
+    );
+    assert!(report.reveal().focus_changed(), "the press moves focus");
+    assert!(
+        !report.reveal().caret_changed(),
+        "a focus change suppresses the caret flag"
+    );
     let snapshot = app.presentation().expect("snapshot");
     let edit = snapshot.node(input).expect("input").edit().expect("edit");
     assert_eq!(snapshot.focus(), Some(input));
@@ -142,8 +154,20 @@ fn press_places_the_caret_at_the_host_offset_including_non_bmp_text() {
     assert_eq!(edit.anchor(), 2);
     assert_eq!(edit.selection(), Some((2, 2)));
 
-    app.dispatch_intent(Intent::press(input, Some(99)))
+    // 焦点已经在输入上：第二次按压只移动已提交的 caret，`caret_changed`
+    // 必须来自两次已提交帧的差异。
+    let report = app
+        .dispatch_intent(Intent::press(input, Some(99)))
         .expect("press past the end");
+    assert!(report.changed(), "the press commits the moved caret");
+    assert!(
+        !report.reveal().focus_changed(),
+        "the press keeps the focused input"
+    );
+    assert!(
+        report.reveal().caret_changed(),
+        "the committed caret moved from 2 to 4"
+    );
     let snapshot = app.presentation().expect("snapshot");
     let edit = snapshot.node(input).expect("input").edit().expect("edit");
     assert_eq!(edit.caret(), 4, "the host offset is clamped to the value");

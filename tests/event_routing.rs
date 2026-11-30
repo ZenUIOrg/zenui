@@ -618,6 +618,95 @@ fn click_and_submit_report_changed_only_when_a_revision_advanced() {
     );
 }
 
+/// 已聚焦输入保留一次未发布的文本编辑；空 handler 的 submit 收尾 flush
+/// 发布它。changed 与已提交 caret 显露都必须来自这份已提交帧。
+#[component]
+fn SubmitPublishesKeptEdit(armed: Rc<Cell<bool>>) -> MountResult<MountPlan> {
+    let sink = signal(0_i32);
+    let lazy = memo(move || {
+        sink.set(1);
+        1_i32
+    });
+    view! {
+        <view>
+            <text-input
+                aria:label="submit-kept"
+                on:input={move |_next: String| {
+                    if armed.get() {
+                        let _ = lazy.get();
+                    }
+                }}
+            />
+            <form
+                aria:label="submit-idle"
+                on:submit={move |_event: &mut SubmitEvent| {}}
+            >
+                <text>"Idle"</text>
+            </form>
+        </view>
+    }
+}
+
+#[test]
+fn a_submit_reports_the_kept_text_frame_its_flush_publishes() {
+    let armed = Rc::new(Cell::new(false));
+    let mut app = Runtime::new();
+    app.mount({
+        let armed = armed.clone();
+        move || view! { <SubmitPublishesKeptEdit armed={armed.clone()} /> }
+    })
+    .expect("mount");
+    let input = node(&app, "submit-kept");
+    let form = node(&app, "submit-idle");
+    app.focus("submit-kept").expect("focus the input");
+    app.type_text_node(input, "ab").expect("type the base text");
+    assert_eq!(app.caret("submit-kept"), Some(2));
+
+    armed.set(true);
+    let failed = app
+        .type_text_node(input, "X")
+        .expect("the pre-refresh fault is contained");
+    assert!(!failed.changed(), "the failed edit publishes no frame");
+    assert_eq!(
+        app.caret("submit-kept"),
+        Some(3),
+        "the unbound input keeps the unpublished local edit"
+    );
+
+    // 空 handler 的 submit 不写任何状态；它的收尾 flush 发布保留的文本
+    // 编辑并提交已移动的 caret，报告必须按这份已提交帧置位。
+    armed.set(false);
+    let report = app
+        .submit_node(form)
+        .expect("the silent submit is contained");
+    assert!(
+        report.is_ok(),
+        "the submit turn reports no error: {:?}",
+        report.errors()
+    );
+    assert!(
+        report.changed(),
+        "the submit's flush publishes the kept text edit"
+    );
+    assert!(
+        report.reveal().caret_changed(),
+        "the committed caret moved from 2 to 3"
+    );
+    assert!(
+        !report.reveal().focus_changed(),
+        "the submit keeps the focused input"
+    );
+    assert_eq!(
+        app.presentation()
+            .expect("snapshot")
+            .find_label("submit-kept")
+            .expect("input")
+            .text_value(),
+        Some("abX"),
+        "the committed frame carries the kept edit"
+    );
+}
+
 #[test]
 fn tab_with_no_other_focusable_control_does_not_report_a_change() {
     let mut app = Runtime::new();
