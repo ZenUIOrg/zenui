@@ -85,8 +85,13 @@ fn size_report() -> Result<(), String> {
 }
 
 fn cargo_metadata() -> Result<serde_json::Value, String> {
+    // 绑定到构建本 xtask 的 workspace，而不是调用者的当前目录；否则从
+    // 另一个 worktree 或主检出运行时，报告会统计错的 workspace。
+    let manifest = Path::new(env!("CARGO_MANIFEST_DIR")).join("Cargo.toml");
     let output = Command::new(env!("CARGO"))
         .args(["metadata", "--locked", "--format-version", "1", "--no-deps"])
+        .arg("--manifest-path")
+        .arg(&manifest)
         .output()
         .map_err(|error| format!("无法运行 cargo metadata：{error}"))?;
     if !output.status.success() {
@@ -170,6 +175,11 @@ fn walk(dir: &Path, files: &mut Vec<ProductionFile>) -> Result<(), String> {
             .file_type()
             .map_err(|error| format!("无法读取 {} 的类型：{error}", path.display()))?;
         if file_type.is_dir() {
+            // `src/**/tests/` 是测试模块，不是生产文件；文件大小预算只约束
+            // 生产实现，测试模块由测试组织规则单独约束。
+            if entry.file_name() == std::ffi::OsStr::new("tests") {
+                continue;
+            }
             walk(&path, files)?;
         } else if file_type.is_file() && path.extension().is_some_and(|ext| ext == "rs") {
             files.push(ProductionFile {
