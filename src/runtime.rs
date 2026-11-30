@@ -14568,8 +14568,10 @@ impl Runtime {
                 // HandlerPanicked 丢掉。已发布的提交保留派发：命令失败
                 // 不放弃尚未结算的本地编辑。未发布的提交已经把本地帧
                 // 回滚到提交前，派发文本不在编辑器里，随回滚一起放弃，
-                // 避免之后的值阶段结算一个用户看不到的编辑；处理器
-                // panic 已在 `commit_composition` 里放弃过，不能重复。
+                // 避免之后的值阶段结算一个用户看不到的编辑。处理器
+                // panic 已在 `commit_composition` 里放弃过，不能重复：
+                // 再次放弃会弹掉更早的待结算编辑；放弃只作用于当前
+                // 派发，更早的编辑保留自己的投递滞后。
                 if !abandoned && !committed {
                     with_state(|state| abort_text_dispatch_if_current(state, node, element));
                 }
@@ -14725,6 +14727,8 @@ impl Runtime {
         // 派发在组合结束与 `on:input` 处理器运行期间仍待结算。handler panic
         // 与 `apply_text_edit` 一样放弃这次派发，编辑器由收尾刷新带回最后
         // 已提交值；handler 返回普通 `Err` 只停止后续阶段，不放弃派发。
+        // 放弃只作用于当前派发：投递滞后不再适用于它，更早的待结算编辑
+        // 保留自己的投递滞后。
         let mut abandoned = false;
         let mut end_payload =
             CompositionEvent::new(node, CompositionPhase::End, text.to_owned(), caret, None);
