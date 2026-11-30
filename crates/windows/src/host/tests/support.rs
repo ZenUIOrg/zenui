@@ -287,3 +287,34 @@ pub(super) fn public_click(host: &mut Host, key: &'static str, label: &str) {
 pub(super) fn HostFlushBomb() -> MountResult<MountPlan> {
     Err(MountError::Component("focus flush boom"))
 }
+
+pub(super) fn root_fragment(host: &mut Host) -> IRawElementProviderFragment {
+    let hwnd = host.hwnd(MAIN).expect("a live window");
+    host.accessibility_provider(hwnd)
+        .expect("a root provider")
+        .cast()
+        .expect("fragment root")
+}
+
+pub(super) fn scroll_pattern(host: &mut Host) -> IScrollProvider {
+    let root = root_fragment(host);
+    let simple: IRawElementProviderSimple = root.cast().expect("simple root provider");
+    pattern(&simple, UIA_ScrollPatternId)
+}
+
+pub(super) fn pattern<T: Interface>(
+    simple: &IRawElementProviderSimple,
+    id: windows::Win32::UI::Accessibility::UIA_PATTERN_ID,
+) -> T {
+    unsafe { simple.GetPatternProvider(id) }
+        .expect("a pattern provider")
+        .cast()
+        .expect("the requested pattern interface")
+}
+
+/// 一个卸载时 panic 的 owner cleanup。
+#[component]
+pub(super) fn PublicCleanupBranch() -> MountResult<MountPlan> {
+    on_cleanup(|| panic!("public cleanup boom"));
+    view! { <text>"payload"</text> }
+}

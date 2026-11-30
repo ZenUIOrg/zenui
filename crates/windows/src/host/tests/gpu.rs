@@ -1,0 +1,1543 @@
+//! GPU 与呈现：device-loss 恢复、surface/resize/readback/present、场景构建、字体资产与 DPI 几何。
+
+use super::support::*;
+use super::*;
+
+#[test]
+fn resizing_relayouts_the_scene_and_surface() {
+    let mut host = open_host();
+    host.render().expect("render");
+    let before = host.scene(MAIN).expect("scene").viewport().width();
+
+    host.resize(MAIN, 640, 480).expect("resize");
+    let scene = host.scene(MAIN).expect("scene");
+    let scale = scene.viewport().scale();
+    assert!(
+        (scene.viewport().width() - 640.0).abs() < 2.0,
+        "the viewport follows the new logical width"
+    );
+    assert!(
+        (scene.viewport().width() * scale - 640.0 * scale).abs() < 2.0,
+        "logical width times scale stays the physical width"
+    );
+    assert_eq!(
+        scene.elements()[0].rect().width,
+        scene.viewport().width(),
+        "the root fills the resized viewport"
+    );
+    assert!(before > 0.0);
+
+    let (width, height) = client_size(host.windows[MAIN].hwnd()).expect("client size");
+    let frame = host.read_frame(MAIN).expect("frame after resize");
+    assert_eq!((frame.width(), frame.height()), (width, height));
+}
+
+#[test]
+fn get_dpi_scaled_size_preserves_the_logical_client_size() {
+    let mut host = open_host();
+    host.resize(MAIN, 640, 480).expect("resize");
+    let hwnd = host.hwnd(MAIN).expect("a live window");
+    let new_dpi = 192;
+    let mut size = SIZE::default();
+    // 安全：hwnd 属于本线程；WM_GETDPISCALEDSIZE 的 lParam 是 SIZE 的 in/out 指针。
+    let result = unsafe {
+        SendMessageW(
+            hwnd,
+            WM_GETDPISCALEDSIZE,
+            Some(WPARAM(new_dpi as usize)),
+            Some(LPARAM(&mut size as *mut SIZE as isize)),
+        )
+    };
+    assert_eq!(result.0, 1, "the host computes the DPI-scaled size");
+
+    // 640×480 逻辑客户区在 192 DPI 下是 1280×960 物理像素；
+    // 目标外框由系统按新 DPI 的窗口样式加出。
+    let mut outer = RECT {
+        left: 0,
+        top: 0,
+        right: 1280,
+        bottom: 960,
+    };
+    // 安全：outer 是本地值；样式与窗口创建时一致。
+    unsafe {
+        AdjustWindowRectExForDpi(
+            &mut outer,
+            WS_OVERLAPPEDWINDOW,
+            false,
+            WINDOW_EX_STYLE::default(),
+            new_dpi,
+        )
+    }
+    .expect("frame metrics");
+    assert_eq!(
+        (size.cx, size.cy),
+        (outer.right - outer.left, outer.bottom - outer.top),
+        "the candidate outer size keeps the logical client size"
+    );
+}
+
+#[test]
+fn resizing_to_zero_renders_nothing_and_refuses_readback() {
+    let mut host = open_host();
+    host.resize(MAIN, 0, 0).expect("zero resize");
+    assert!(
+        matches!(host.read_frame(MAIN), Err(HostError::Readback(_))),
+        "a zero client area cannot be read back"
+    );
+    host.resize(MAIN, 320, 240).expect("restore size");
+    let frame = host.read_frame(MAIN).expect("frame after restore");
+    assert!(frame.width() > 0 && frame.height() > 0);
+}
+
+/// 已提交场景的粗略签名：元素几何与字形数量。
+fn scene_signature(host: &Host) -> Vec<(f32, f32, f32, f32, usize)> {
+    host.scene(MAIN)
+        .expect("scene")
+        .elements()
+        .iter()
+        .map(|element| {
+            let rect = element.rect();
+            (
+                rect.x,
+                rect.y,
+                rect.width,
+                rect.height,
+                element.text().iter().map(|run| run.glyphs().len()).sum(),
+            )
+        })
+        .collect()
+}
+
+fn assert_skipped_present_keeps_damage(status: wgpu::CurrentSurfaceTexture) {
+    let mut host = open_host();
+    host.runtime
+        .focus("What needs to be done?")
+        .expect("focus the draft");
+    host.render().expect("present the initial frame");
+    let before = scene_signature(&host);
+    let presented = host.windows.get(MAIN).expect("window").snapshot_revision;
+
+    host.runtime
+        .input("What needs to be done?", "A")
+        .expect("change the snapshot");
+    assert_ne!(
+        host.runtime.presentation_revision(),
+        presented,
+        "the runtime snapshot changed"
+    );
+
+    host.forced_surface_statuses.push_back(status);
+    host.render().expect("a skipped present is not an error");
+
+    let window = host.windows.get(MAIN).expect("window");
+    assert_eq!(
+        window.snapshot_revision, presented,
+        "the skipped render does not advance the cache revision"
+    );
+    assert!(window.paint_requested, "the skipped frame stays pending");
+    assert_eq!(
+        scene_signature(&host),
+        before,
+        "the presented scene stays on screen"
+    );
+
+    host.repaint_changed_windows()
+        .expect("the pending paint presents the new frame");
+    let window = host.windows.get(MAIN).expect("window");
+    assert_eq!(
+        window.snapshot_revision,
+        host.runtime.presentation_revision(),
+        "a successful present advances the revision"
+    );
+    assert!(!window.paint_requested, "a present clears the damage");
+    assert_ne!(scene_signature(&host), before, "the new frame is presented");
+}
+
+#[test]
+fn a_timeout_present_keeps_the_scene_and_paint_pending() {
+    assert_skipped_present_keeps_damage(wgpu::CurrentSurfaceTexture::Timeout);
+}
+
+#[test]
+fn an_occluded_present_keeps_the_scene_and_paint_pending() {
+    assert_skipped_present_keeps_damage(wgpu::CurrentSurfaceTexture::Occluded);
+}
+
+#[test]
+fn a_lost_present_rebuilds_and_presents_the_pending_frame() {
+    let mut host = open_host();
+    host.runtime
+        .focus("What needs to be done?")
+        .expect("focus the draft");
+    host.render().expect("present the initial frame");
+    let before = scene_signature(&host);
+    let generation = host.device_generation;
+
+    host.runtime
+        .input("What needs to be done?", "A")
+        .expect("change the snapshot");
+    host.forced_surface_statuses
+        .push_back(wgpu::CurrentSurfaceTexture::Lost);
+    host.render()
+        .expect("the lost surface recovers and presents");
+
+    assert_eq!(host.device_generation, generation + 1);
+    assert!(!host.windows.get(MAIN).expect("window").paint_requested);
+    assert_ne!(
+        scene_signature(&host),
+        before,
+        "the rebuild presents the pending frame"
+    );
+}
+
+#[test]
+fn a_zero_size_window_keeps_paint_pending() {
+    let mut host = open_host();
+    host.runtime
+        .focus("What needs to be done?")
+        .expect("focus the draft");
+    host.render().expect("present the initial frame");
+    let presented = host.windows.get(MAIN).expect("window").snapshot_revision;
+
+    host.runtime
+        .input("What needs to be done?", "A")
+        .expect("change the snapshot");
+    host.resize(MAIN, 0, 0).expect("zero resize");
+
+    let window = host.windows.get(MAIN).expect("window");
+    assert_eq!(
+        window.snapshot_revision, presented,
+        "no frame is presented at zero size"
+    );
+    assert!(window.paint_requested, "the zero-size frame stays pending");
+
+    host.resize(MAIN, 320, 240).expect("restore the size");
+    let window = host.windows.get(MAIN).expect("window");
+    assert_eq!(
+        window.snapshot_revision,
+        host.runtime.presentation_revision(),
+        "the restored window presents the pending frame"
+    );
+    assert!(
+        !window.paint_requested,
+        "the restore present clears the damage"
+    );
+}
+
+#[test]
+fn a_readback_does_not_consume_the_skipped_damage() {
+    let mut host = open_host();
+    host.runtime
+        .focus("What needs to be done?")
+        .expect("focus the draft");
+    host.render().expect("present the initial frame");
+    let presented = host.windows.get(MAIN).expect("window").snapshot_revision;
+    host.runtime
+        .input("What needs to be done?", "A")
+        .expect("change the snapshot");
+
+    host.forced_surface_statuses
+        .push_back(wgpu::CurrentSurfaceTexture::Timeout);
+    host.render().expect("a skipped present is not an error");
+    assert_eq!(
+        host.windows.get(MAIN).expect("window").snapshot_revision,
+        presented
+    );
+    assert!(host.windows.get(MAIN).expect("window").paint_requested);
+
+    host.read_frame(MAIN)
+        .expect("read the pending frame offscreen");
+    let window = host.windows.get(MAIN).expect("window");
+    assert!(
+        window.paint_requested,
+        "an offscreen readback does not consume the damage"
+    );
+    assert_eq!(
+        window.snapshot_revision,
+        host.runtime.presentation_revision(),
+        "the readback syncs the build cache"
+    );
+
+    host.repaint_changed_windows()
+        .expect("the pending paint presents after the readback");
+    assert!(!host.windows.get(MAIN).expect("window").paint_requested);
+}
+
+#[test]
+fn a_transient_paint_survives_a_skipped_present() {
+    let mut host = open_host();
+    host.render().expect("present the initial frame");
+    let (center, scale) = {
+        let scene = host.scene(MAIN).expect("scene");
+        let viewport = scene.viewport();
+        (
+            Point::new(viewport.width() / 2.0, viewport.height() / 2.0),
+            viewport.scale(),
+        )
+    };
+    let x = (center.x * scale) as i32;
+    let y = (center.y * scale) as i32;
+    let lparam = LPARAM((x as isize & 0xffff) | ((y as isize & 0xffff) << 16));
+
+    // 消息触发的重绘正好遇到遮挡：hover 请求保留到下一次绘制。
+    host.forced_surface_statuses
+        .push_back(wgpu::CurrentSurfaceTexture::Occluded);
+    // `send_msg` 会跑两遍重绘：窗口过程内一次，返回后再一次。
+    host.forced_surface_statuses
+        .push_back(wgpu::CurrentSurfaceTexture::Occluded);
+    send_msg(
+        &mut host,
+        MSG {
+            message: WM_MOUSEMOVE,
+            lParam: lparam,
+            ..Default::default()
+        },
+    );
+    assert!(
+        host.windows.get(MAIN).expect("window").paint_requested,
+        "the skipped hover stays pending"
+    );
+    assert!(
+        !host
+            .scene(MAIN)
+            .expect("scene")
+            .elements()
+            .iter()
+            .any(|element| element.hovered()),
+        "the hover is not committed before a present"
+    );
+
+    host.repaint_changed_windows()
+        .expect("the transient paint presents on the next pass");
+    assert!(!host.windows.get(MAIN).expect("window").paint_requested);
+    assert!(
+        host.scene(MAIN)
+            .expect("scene")
+            .elements()
+            .iter()
+            .any(|element| element.hovered()),
+        "the hover visual is presented"
+    );
+}
+
+#[test]
+fn a_paint_message_repaints_after_an_external_resize() {
+    let mut host = open_host();
+    host.render().expect("initial render");
+    let before = host.scene(MAIN).expect("scene").viewport().width();
+
+    // 系统的拖动/缩放循环会直接调用窗口过程；这里用 SetWindowPos + WM_PAINT
+    // 复现同一路径，确认重排发生在窗口过程里而不是消息循环里。
+    let hwnd = host.hwnd(MAIN).expect("a live window");
+    {
+        let _pointer = HostPointer::install(&mut host as *mut Host);
+        // 安全：hwnd 有效；只改大小，不移动也不改变 Z 序。
+        unsafe {
+            SetWindowPos(
+                hwnd,
+                None,
+                0,
+                0,
+                640,
+                480,
+                SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE,
+            )
+            .expect("resize the window");
+            SendMessageW(hwnd, WM_PAINT, Some(WPARAM(0)), Some(LPARAM(0)));
+        }
+    }
+
+    // 窗口尺寸不是客户区尺寸；重排的目标是新的客户区。
+    let (width, _) = client_size(hwnd).expect("client size after resize");
+    let scene = host.scene(MAIN).expect("scene after paint");
+    let scale = scene.viewport().scale();
+    assert!(
+        (scene.viewport().width() - width as f32 / scale).abs() < 2.0,
+        "WM_PAINT relayouts at the new physical client size"
+    );
+    assert_ne!(scene.viewport().width(), before);
+}
+
+#[test]
+fn caret_blinking_requires_focus_composition_and_foreground() {
+    assert!(!blinked(true, true, false, true), "a blink hides the caret");
+    assert!(blinked(false, true, false, true), "the next tick shows it");
+    assert!(
+        blinked(false, false, false, true),
+        "no focused input keeps the caret visible"
+    );
+    assert!(
+        blinked(false, true, true, true),
+        "composition keeps the caret visible"
+    );
+    assert!(
+        blinked(false, true, false, false),
+        "a background window keeps the caret visible"
+    );
+}
+
+#[test]
+fn a_new_loss_prevents_clearing_the_previous_epoch() {
+    let loss = DeviceLossSignal::new();
+    loss.set_generation(1);
+    loss.raise(1);
+    let epoch = loss.epoch();
+    assert!(loss.is_lost());
+
+    loss.mark_lost();
+    assert!(
+        !loss.clear_if(epoch),
+        "a newer loss is not cleared by the older recovery"
+    );
+    assert!(loss.is_lost());
+    assert!(loss.clear_if(loss.epoch()));
+    assert!(!loss.is_lost());
+}
+
+fn open_delivering_task_host() -> (Host, &'static AtomicUsize) {
+    let completed = leak(AtomicUsize::new(0));
+    let mut runtime = Runtime::new();
+    runtime
+        .declare_windows(move |catalog| {
+            catalog.window(
+                WindowSpec::new(MAIN).primary().sized(320, 240),
+                move |window| {
+                    let start = move || {
+                        let _ = window
+                            .task_scope()
+                            .spawn(|_| String::from("done"))
+                            .and_then(|task| {
+                                task.on_done(move |_: String| {
+                                    completed.fetch_add(1, Ordering::SeqCst);
+                                    Ok(())
+                                })
+                            });
+                    };
+                    view! {
+                        <view role="main">
+                            <button on:click={move || start()}>"Start task"</button>
+                        </view>
+                    }
+                },
+            )?;
+            Ok(())
+        })
+        .expect("declare the delivering task window");
+    runtime.show(MAIN).expect("show the delivering task window");
+    let mut host =
+        Host::open(runtime, HostConfig::hidden()).expect("open the delivering task host");
+    host.render().expect("render the delivering task window");
+    (host, completed)
+}
+
+#[test]
+fn a_surface_rebuild_preserves_focus_and_caret() {
+    let mut host = open_host();
+    host.runtime.focus("Edit Write tests").expect("focus");
+    let node = editor_node(&host);
+    host.runtime
+        .set_selection_node(node, 1, 3)
+        .expect("selection");
+    host.render().expect("render");
+    let ids: Vec<_> = host
+        .scene(MAIN)
+        .expect("scene")
+        .elements()
+        .iter()
+        .map(|element| element.id())
+        .collect();
+    let before = host.read_frame(MAIN).expect("frame");
+    let caret_before = host
+        .scene(MAIN)
+        .expect("scene")
+        .caret(node)
+        .expect("caret")
+        .x;
+
+    host.rebuild_presentations().expect("rebuild");
+    host.render().expect("render after rebuild");
+
+    let scene = host.scene(MAIN).expect("scene after rebuild");
+    assert_eq!(
+        scene
+            .elements()
+            .iter()
+            .map(|element| element.id())
+            .collect::<Vec<_>>(),
+        ids,
+        "Node IDs survive the rebuild"
+    );
+    let snapshot = host.runtime.presentation().expect("snapshot");
+    assert_eq!(snapshot.focus(), Some(node));
+    let edit = snapshot.node(node).expect("editor").edit().expect("edit");
+    assert_eq!(edit.selection(), Some((1, 3)));
+    assert_eq!(edit.anchor(), 1);
+    assert_eq!(edit.caret(), 3);
+    let caret_after = scene.caret(node).expect("caret").x;
+    assert_eq!(caret_before, caret_after);
+    let after = host.read_frame(MAIN).expect("frame after rebuild");
+    assert_eq!(before.pixels(), after.pixels());
+}
+
+#[test]
+fn device_loss_rebuilds_every_window_surface() {
+    let mut host = open_two_window_host();
+    let before_main = host.read_frame("main").expect("main frame");
+    let before_second = host.read_frame("second").expect("second frame");
+
+    host.surface_lost().expect("mark loss");
+    host.recover_device().expect("rebuild every surface");
+
+    let main = host.read_frame("main").expect("main frame after");
+    let second = host.read_frame("second").expect("second frame after");
+    assert_eq!(main.width(), before_main.width());
+    assert_eq!(second.width(), before_second.width());
+    assert_eq!(main.pixels(), before_main.pixels());
+    assert_eq!(second.pixels(), before_second.pixels());
+    assert!(host.scene("main").is_some());
+    assert!(host.scene("second").is_some());
+
+    host.request_close("second").expect("close second");
+    host.request_close("main").expect("close main");
+    host.run().expect("the loop exits after the last window");
+}
+
+#[test]
+fn device_loss_preserves_the_applied_scroll_offset() {
+    let mut host = open_host();
+    for index in 0..100 {
+        host.runtime
+            .input("What needs to be done?", &format!("Task {index}"))
+            .expect("fill the draft");
+        host.runtime.submit("Add task").expect("add a row");
+    }
+    host.render().expect("render the tall window");
+    let max = host.scene(MAIN).expect("scene").max_scroll_offset();
+    assert!(max > 0, "the seeded rows overflow the viewport");
+
+    host.windows.get_mut(MAIN).expect("main").scroll_offset = 72;
+    host.render().expect("render at the scrolled offset");
+    assert_eq!(host.scene(MAIN).expect("scene").scroll_offset(), 72);
+
+    host.surface_lost().expect("mark loss");
+    host.recover_device().expect("rebuild every surface");
+
+    assert_eq!(
+        host.scene(MAIN)
+            .expect("scene after recovery")
+            .scroll_offset(),
+        72,
+        "a recreated surface keeps the applied offset"
+    );
+}
+
+#[test]
+fn destroyed_device_recovers_once_and_preserves_ui_state() {
+    let mut host = open_host();
+    host.runtime
+        .focus("What needs to be done?")
+        .expect("focus the draft");
+    host.runtime
+        .input("What needs to be done?", "Recovery draft")
+        .expect("type the draft");
+    let node = host
+        .runtime
+        .presentation()
+        .expect("snapshot")
+        .focus()
+        .expect("the focused draft");
+    host.runtime
+        .set_selection_node(node, 1, 3)
+        .expect("selection");
+    host.runtime
+        .set_appearance(Appearance::Dark)
+        .expect("dark appearance");
+    host.render().expect("render before the loss");
+    let ids: Vec<_> = host
+        .scene(MAIN)
+        .expect("scene")
+        .elements()
+        .iter()
+        .map(|element| element.id())
+        .collect();
+    let before = host.read_frame(MAIN).expect("frame before the loss");
+    let generation = host.device_generation;
+
+    host.device.destroy();
+    let _ = host.device.poll(wgpu::PollType::wait_indefinitely());
+    host.render().expect("render after the device is destroyed");
+
+    assert_eq!(
+        host.device_generation,
+        generation + 1,
+        "one device generation is created"
+    );
+    assert_eq!(
+        host.loss_phase,
+        LossPhase::Clear,
+        "a successful present clears the loss"
+    );
+    assert!(!host.loss.is_lost(), "the loss signal is cleared");
+    assert!(
+        host.windows.values().all(|window| window.surface.is_some()),
+        "every live window gets a surface from the new device"
+    );
+    let snapshot = host.runtime.presentation().expect("snapshot after");
+    assert_eq!(snapshot.focus(), Some(node), "focus survives");
+    let draft = snapshot.node(node).expect("draft");
+    assert_eq!(draft.text_value(), Some("Recovery draft"), "draft survives");
+    let edit = draft.edit().expect("edit state");
+    assert_eq!(edit.selection(), Some((1, 3)), "selection survives");
+    assert_eq!(edit.caret(), 3, "caret survives");
+    assert_eq!(
+        snapshot.appearance(),
+        Appearance::Dark,
+        "appearance survives"
+    );
+    assert_eq!(
+        host.scene(MAIN)
+            .expect("scene after")
+            .elements()
+            .iter()
+            .map(|element| element.id())
+            .collect::<Vec<_>>(),
+        ids,
+        "Node IDs survive"
+    );
+    let after = host.read_frame(MAIN).expect("frame after the recovery");
+    assert_eq!(before.pixels(), after.pixels());
+
+    host.render().expect("render again");
+    assert_eq!(
+        host.device_generation,
+        generation + 1,
+        "recovery is not re-entered"
+    );
+
+    let before_char = host.read_frame(MAIN).expect("frame before typing");
+    send_msg(
+        &mut host,
+        MSG {
+            message: WM_CHAR,
+            wParam: WPARAM('X' as usize),
+            ..Default::default()
+        },
+    );
+    let after_char = host.read_frame(MAIN).expect("frame after typing");
+    assert_ne!(
+        before_char.pixels(),
+        after_char.pixels(),
+        "the rebuilt device renders a typed character"
+    );
+}
+
+#[test]
+fn device_destroy_posts_the_loss_message_and_recovers_on_pump() {
+    let mut host = open_host();
+    host.render().expect("render before the loss");
+    let generation = host.device_generation;
+
+    host.device.destroy();
+    let _ = host.device.poll(wgpu::PollType::wait_indefinitely());
+    host.pump().expect("pump the pending loss message");
+
+    assert_eq!(
+        host.device_generation,
+        generation + 1,
+        "the callback message rebuilds the device"
+    );
+    assert!(
+        host.windows.values().all(|window| window.surface.is_some()),
+        "every live window gets a surface"
+    );
+    let frame = host.read_frame(MAIN).expect("frame after recovery");
+    assert!(!frame.pixels().is_empty());
+}
+
+#[test]
+fn a_one_shot_rebuild_failure_recovers_on_the_second_attempt() {
+    let mut host = open_host();
+    host.render().expect("render before the loss");
+    let generation = host.device_generation;
+
+    host.injected_rebuild_failures = 1;
+    host.device.destroy();
+    let _ = host.device.poll(wgpu::PollType::wait_indefinitely());
+    host.pump()
+        .expect("the failure is retried from the message loop");
+
+    assert!(
+        host.latched_loss.is_none(),
+        "one failure stays inside the bound"
+    );
+    assert_eq!(
+        host.recovery_attempts, 0,
+        "a proving present resets the attempt counter"
+    );
+    assert_eq!(host.device_generation, generation + 1);
+    assert_eq!(host.loss_phase, LossPhase::Clear);
+    assert!(!host.loss.is_lost());
+    assert!(host.windows.values().all(|window| window.surface.is_some()));
+}
+
+#[test]
+fn a_permanent_failure_latches_after_three_attempts() {
+    let mut host = open_host();
+    host.render().expect("render before the loss");
+    let generation = host.device_generation;
+    let current_adapter = host.adapter_info();
+
+    host.injected_rebuild_failures = 99;
+    host.device.destroy();
+    let _ = host.device.poll(wgpu::PollType::wait_indefinitely());
+    let error = host.pump().expect_err("the bounded recovery gives up");
+    let HostError::DeviceLost(lost) = error else {
+        panic!("the terminal error is typed: {error}");
+    };
+    assert_eq!(lost.attempts, 3, "exactly the bounded attempts run");
+    assert_eq!(
+        lost.adapter, current_adapter,
+        "without an attempt adapter the terminal error falls back to the current device"
+    );
+    assert!(
+        !lost.message.is_empty(),
+        "the terminal error keeps the last failure"
+    );
+    assert_eq!(host.injected_rebuild_failures, 96);
+    assert_eq!(
+        host.device_generation, generation,
+        "no failed device is published"
+    );
+
+    let error = host
+        .pump()
+        .expect_err("later pumps return the latched error");
+    let HostError::DeviceLost(lost) = error else {
+        panic!("the latched error stays typed: {error}");
+    };
+    assert_eq!(lost.attempts, 3);
+    assert_eq!(
+        host.injected_rebuild_failures, 96,
+        "a latched host never attempts another rebuild"
+    );
+    assert!(
+        matches!(host.read_frame(MAIN), Err(HostError::DeviceLost(_))),
+        "readback returns the latched error"
+    );
+}
+
+#[test]
+fn a_failed_staging_attempt_still_posts_the_retry() {
+    let mut host = open_host();
+    host.render().expect("render before the loss");
+    let generation = host.device_generation;
+
+    // 安装新回调之后失败的重建：信号代际已推进到未发布的设备，
+    // 宿主已发布的代际仍是旧值。
+    host.loss.mark_lost();
+    host.loss.set_generation(generation + 1);
+    host.loss_phase = LossPhase::Pending;
+    host.injected_rebuild_failures = 1;
+    host.recover_device()
+        .expect_err("the injected attempt fails before publishing");
+    assert_eq!(
+        host.device_generation, generation,
+        "the failed attempt does not publish a generation"
+    );
+    assert!(
+        matches!(host.read_frame(MAIN), Err(HostError::Surface(_))),
+        "readback during a pending recovery reports the lost device"
+    );
+
+    host.pump().expect("the queued retry recovers");
+
+    assert_eq!(host.device_generation, generation + 1);
+    assert_eq!(host.loss_phase, LossPhase::Clear);
+    assert!(!host.loss.is_lost());
+}
+
+#[test]
+fn a_rejected_staging_message_reschedules_the_pending_recovery() {
+    let mut host = open_host();
+    host.render().expect("render before the loss");
+    let generation = host.device_generation;
+
+    // 安装回调后失败的重建：丢弃设备的回调抢占了合并标志，失败尝试自己
+    // 的重试被合并掉；派发时它又因代际超前而被拒绝。
+    host.loss.mark_lost();
+    host.loss.set_generation(generation + 1);
+    host.next_device_generation = generation + 1;
+    host.loss.raise(generation + 1);
+    host.loss_phase = LossPhase::Pending;
+    host.recovery_attempts = 1;
+
+    host.pump()
+        .expect("the rejected message reschedules the recovery");
+
+    assert_eq!(
+        host.device_generation,
+        generation + 2,
+        "the retry publishes a fresh generation, not the discarded one"
+    );
+    assert_eq!(host.loss_phase, LossPhase::Clear);
+    assert!(!host.loss.is_lost());
+    assert_eq!(host.recovery_attempts, 0);
+}
+
+#[test]
+fn readback_refuses_only_the_lost_states() {
+    let mut host = open_host();
+    host.render().expect("render before the loss");
+
+    host.loss.mark_lost();
+    assert!(
+        matches!(host.read_frame(MAIN), Err(HostError::Surface(_))),
+        "a signalled loss refuses readback before the message is dispatched"
+    );
+
+    host.loss_phase = LossPhase::AwaitingPresent;
+    host.loss_epoch = 0;
+    assert!(
+        matches!(host.read_frame(MAIN), Err(HostError::Surface(_))),
+        "a stale proving pass refuses readback"
+    );
+
+    host.loss_epoch = host.loss.epoch();
+    assert!(
+        host.read_frame(MAIN).is_ok(),
+        "the rebuilt device still reads back while its first present is pending"
+    );
+}
+
+#[test]
+fn the_terminal_error_prefers_the_final_attempt_adapter() {
+    let mut host = open_host();
+    let final_attempt = GpuAdapterInfo {
+        name: String::from("final attempt"),
+        backend: String::from("Dx12"),
+        device_type: String::from("Cpu"),
+        driver: String::from("warp"),
+        driver_info: String::new(),
+        fallback: true,
+    };
+    host.attempt_adapter = Some(final_attempt.clone());
+    host.recovery_attempts = MAX_RECOVERY_ATTEMPTS;
+    let error = host.latch_device_lost(String::from("the fallback device stayed lost"));
+    let HostError::DeviceLost(lost) = error else {
+        panic!("the terminal error is typed: {error}");
+    };
+    assert_eq!(lost.attempts, MAX_RECOVERY_ATTEMPTS);
+    assert_eq!(
+        lost.adapter, final_attempt,
+        "the terminal error reports the adapter of the final attempt"
+    );
+    assert!(
+        lost.adapter.fallback,
+        "a WARP final attempt stays observable"
+    );
+}
+
+#[test]
+fn a_failed_attempt_keeps_the_episode_open_for_the_next_window_action() {
+    let mut host = open_two_window_host();
+    host.render().expect("render both windows");
+    let generation = host.device_generation;
+
+    host.injected_rebuild_failures = 1;
+    host.surface_lost().expect("mark the synthetic loss");
+    host.render()
+        .expect("the next window action retries the failed attempt");
+
+    assert!(host.latched_loss.is_none());
+    assert_eq!(host.recovery_attempts, 0);
+    assert_eq!(host.device_generation, generation + 1);
+    assert_eq!(host.loss_phase, LossPhase::Clear);
+    assert!(host.windows.values().all(|window| window.surface.is_some()));
+}
+
+#[test]
+fn adapter_info_reports_the_active_adapter() {
+    let host = open_host();
+    let info = host.adapter_info();
+    let raw = host.adapter.get_info();
+    assert!(!info.name.is_empty(), "the adapter has a name");
+    assert_eq!(info.name, raw.name);
+    assert_eq!(info.backend, format!("{:?}", raw.backend));
+    assert_eq!(info.device_type, format!("{:?}", raw.device_type));
+    assert_eq!(info.driver, raw.driver);
+    assert_eq!(info.driver_info, raw.driver_info);
+    assert_eq!(
+        info.fallback,
+        raw.device_type == wgpu::DeviceType::Cpu,
+        "software fallback is observable"
+    );
+}
+
+#[test]
+fn synthetic_lost_rebuilds_once_and_keeps_hidden_windows_hidden() {
+    let mut host = open_two_window_host();
+    let second = host.windows.get("second").expect("second").ctx;
+    assert!(host.runtime.window_visible(second));
+    let generation = host.device_generation;
+    assert!(
+        host.windows.values().all(|window| !window.native.shown),
+        "the hidden host starts with no shown native window"
+    );
+
+    host.surface_lost().expect("synthetic Lost status");
+    assert_eq!(host.loss_phase, LossPhase::Pending);
+    host.recover_device().expect("rebuild every surface");
+
+    assert_eq!(host.device_generation, generation + 1);
+    assert!(!host.show_windows, "hidden mode stays hidden");
+    assert!(
+        host.windows.values().all(|window| !window.native.shown),
+        "recovery does not show a hidden native window"
+    );
+    assert!(host.runtime.window_visible(second), "visibility survives");
+    assert!(
+        host.windows.values().all(|window| window.surface.is_some()),
+        "every live window has a new surface"
+    );
+
+    host.recover_device().expect("a second call is a no-op");
+    assert_eq!(host.device_generation, generation + 1);
+}
+
+#[test]
+fn a_zero_window_loss_rebuilds_the_device_before_reopening() {
+    let mut host = open_host();
+    host.close(MAIN).expect("close the last window");
+    assert!(host.windows.is_empty());
+    let generation = host.device_generation;
+
+    host.surface_lost().expect("mark loss");
+    host.recover_device()
+        .expect("replace the device without a window");
+    assert_eq!(host.device_generation, generation + 1);
+    assert_eq!(host.loss_phase, LossPhase::AwaitingPresent);
+    assert!(host.loss.is_lost(), "no present has proved the device yet");
+
+    host.show(MAIN)
+        .expect("reopen the window on the new device");
+    assert!(
+        host.windows.values().all(|window| window.surface.is_some()),
+        "the reopened window gets a surface"
+    );
+    assert_eq!(
+        host.loss_phase,
+        LossPhase::Clear,
+        "the first present clears the loss"
+    );
+    assert!(!host.loss.is_lost());
+}
+
+#[test]
+fn a_callback_loss_without_a_target_rebuilds_before_reopening() {
+    let mut host = open_host();
+    host.close(MAIN).expect("close the only window");
+    assert!(host.windows.is_empty());
+    let generation = host.device_generation;
+
+    host.device.destroy();
+    let _ = host.device.poll(wgpu::PollType::wait_indefinitely());
+    assert!(host.loss.is_lost(), "the callback sets the loss signal");
+    assert_eq!(
+        host.loss_phase,
+        LossPhase::Clear,
+        "no target can dispatch the pending message yet"
+    );
+
+    host.show(MAIN).expect("reopen the window");
+    assert_eq!(
+        host.device_generation,
+        generation + 1,
+        "the reopen replaces the lost device before creating a surface"
+    );
+    assert_eq!(host.loss_phase, LossPhase::Clear);
+    assert!(!host.loss.is_lost());
+    assert!(host.windows.values().all(|window| window.surface.is_some()));
+}
+
+#[test]
+fn a_second_loss_after_recovery_rebuilds_before_reopening() {
+    let mut host = open_host();
+    host.close(MAIN).expect("close the only window");
+    host.surface_lost().expect("mark loss");
+    host.recover_device()
+        .expect("replace the device without a window");
+    assert_eq!(host.loss_phase, LossPhase::AwaitingPresent);
+    let generation = host.device_generation;
+
+    host.device.destroy();
+    let _ = host.device.poll(wgpu::PollType::wait_indefinitely());
+    assert!(host.loss.is_lost(), "the rebuilt device reports a loss");
+    assert_eq!(
+        host.loss_phase,
+        LossPhase::AwaitingPresent,
+        "no target promotes the phase before a show"
+    );
+
+    host.show(MAIN).expect("reopen the window");
+    assert_eq!(
+        host.device_generation,
+        generation + 1,
+        "the second loss is repaired before the surface is created"
+    );
+    assert_eq!(host.loss_phase, LossPhase::Clear);
+    assert!(!host.loss.is_lost());
+    assert!(host.windows.values().all(|window| window.surface.is_some()));
+}
+
+#[test]
+fn validation_is_loss_only_with_the_current_signal() {
+    let mut host = open_host();
+    let error = host
+        .validation_status()
+        .expect_err("validation without a loss signal is fatal");
+    assert!(matches!(error, HostError::Surface(_)));
+
+    host.loss.mark_lost();
+    host.validation_status()
+        .expect("signal-set validation is treated as loss");
+    assert_eq!(host.loss_phase, LossPhase::Pending);
+    assert!(host.loss.is_lost());
+    let generation = host.device_generation;
+    host.recover_device()
+        .expect("rebuild after the validation loss");
+    assert_eq!(host.device_generation, generation + 1);
+}
+
+#[test]
+fn an_old_device_callback_cannot_trigger_a_second_rebuild() {
+    let mut host = open_host();
+    let old_generation = host.device_generation;
+
+    host.surface_lost().expect("mark loss");
+    host.recover_device().expect("recover");
+    let new_generation = host.device_generation;
+    assert_eq!(new_generation, old_generation + 1);
+    assert_eq!(host.loss_phase, LossPhase::Clear);
+    assert!(!host.loss.is_lost());
+    let phase = host.loss_phase;
+
+    host.loss.raise(old_generation);
+    assert!(
+        !host.loss.is_lost(),
+        "a stale callback does not set the signal"
+    );
+    let hwnd = host.hwnd(MAIN).expect("a live window");
+    host.handle_message(
+        hwnd,
+        host_message::DEVICE_LOSS,
+        WPARAM(old_generation as usize),
+        LPARAM(0),
+    );
+    assert_eq!(host.device_generation, new_generation);
+    assert_eq!(host.loss_phase, phase, "a stale message changes nothing");
+    assert!(!host.loss.is_lost());
+}
+
+#[test]
+fn recovery_keeps_worker_delivery_alive() {
+    let (mut host, completed) = open_delivering_task_host();
+    host.runtime
+        .click_text("Start task")
+        .expect("spawn a window-owned task");
+    host.runtime.wait_for_tasks();
+
+    host.surface_lost().expect("mark loss");
+    host.recover_device().expect("recover");
+    assert_eq!(
+        completed.load(Ordering::SeqCst),
+        0,
+        "the result waits for the host to deliver it"
+    );
+
+    let hwnd = host.hwnd(MAIN).expect("a live window");
+    host.handle_message(hwnd, host_message::WAKE, WPARAM(0), LPARAM(0));
+
+    assert_eq!(
+        completed.load(Ordering::SeqCst),
+        1,
+        "the host delivers the worker result after recovery"
+    );
+    assert!(!host.wake.is_pending(), "delivery observes the wake");
+    assert!(!host.show_windows, "the hidden window stays hidden");
+    assert!(
+        host.windows.values().all(|window| !window.native.shown),
+        "recovery does not show the hidden native window"
+    );
+}
+
+/// 与原生原型共用的公有领域测试字体。
+const TUFFY: &[u8] = include_bytes!("../../../../../examples/native_poc/assets/Tuffy.ttf");
+
+#[test]
+fn invalid_text_assets_fail_before_a_window_is_created() {
+    let mut runtime = Runtime::new();
+    runtime
+        .declare_windows(|catalog| {
+            catalog.window(
+                WindowSpec::new(MAIN)
+                    .primary()
+                    .titled("ZenUI Bad Assets")
+                    .sized(320, 240),
+                |_| view! { <text>"assets"</text> },
+            )?;
+            Ok(())
+        })
+        .expect("declare the catalog");
+    let error = Host::open(
+        runtime,
+        HostConfig::hidden()
+            .with_text_assets(TextAssets::new("Missing").with_font(FontAsset::new(b"not a font"))),
+    )
+    .err()
+    .expect("invalid assets are a startup error");
+    assert!(matches!(error, HostError::TextAssets(_)), "{error}");
+    // 安全：只按标题查询本进程窗口；标题只属于这个测试。
+    let found = unsafe { FindWindowW(w!("ZenUI Bad Assets"), None) };
+    assert!(found.is_err(), "the failed host created no native window");
+}
+
+#[test]
+fn the_configured_font_shapes_the_rendered_window() {
+    let mut runtime = Runtime::new();
+    zenui_demo::open_todo_window(&mut runtime).expect("open the todo window");
+    let mut host = Host::open(
+        runtime,
+        HostConfig::hidden()
+            .with_text_assets(TextAssets::new("Tuffy").with_font(FontAsset::new(TUFFY))),
+    )
+    .expect("open the host with fixed font assets");
+    host.render().expect("render the window");
+
+    let scene = host
+        .windows
+        .get(&MAIN)
+        .and_then(|window| window.scene.as_ref())
+        .expect("the rendered scene");
+    let mut runs = 0;
+    for element in scene.elements() {
+        for run in element.text() {
+            runs += 1;
+            assert_eq!(
+                run.font().data.as_ref(),
+                TUFFY,
+                "the configured font shaped the window text"
+            );
+        }
+    }
+    assert!(runs > 0, "the demo window has text runs");
+}
+
+#[test]
+fn an_idle_unfocused_window_neither_rebuilds_nor_presents() {
+    let mut host = open_host();
+    host.render().expect("the first frame");
+    let before = host.counters;
+    std::thread::sleep(Duration::from_millis(1200));
+    host.pump().expect("pump idle messages");
+    assert_eq!(host.counters, before, "an idle window schedules no work");
+}
+
+#[test]
+fn an_idle_focused_window_presents_only_caret_blinks() {
+    let mut host = open_host();
+    host.runtime.focus("What needs to be done?").expect("focus");
+    with_main(&mut host, |_, window| {
+        window.foreground = Some(true);
+        Ok(())
+    });
+    host.render().expect("the first frame");
+    let before = host.counters;
+    std::thread::sleep(Duration::from_millis(1200));
+    host.pump().expect("pump idle messages");
+    let presents = host.counters.presents - before.presents;
+    assert!(
+        presents <= 3,
+        "only caret blinks present while idle, got {presents} presents"
+    );
+    assert_eq!(
+        host.counters.scene_builds - before.scene_builds,
+        presents,
+        "each caret blink builds from the cached snapshot and presents once"
+    );
+}
+
+#[test]
+fn a_rendered_change_rebuilds_and_presents() {
+    let mut host = open_host();
+    host.render().expect("the first frame");
+    let before = host.counters;
+    host.runtime
+        .input("What needs to be done?", "idle probe")
+        .expect("type into the draft");
+    host.render().expect("the changed frame");
+    assert!(
+        host.counters.scene_builds > before.scene_builds,
+        "a changed snapshot rebuilds the scene"
+    );
+    assert!(
+        host.counters.presents > before.presents,
+        "a changed snapshot presents"
+    );
+}
+
+/// 一个带行工厂计数器的窗口化列表；测试据此区分纯场景构建与结构 turn。
+#[component]
+fn HostScrollingRows(runs: &'static AtomicUsize) -> MountResult<MountPlan> {
+    let store = Store::new();
+    let rows = memo(move || store.rows(Filter::All));
+    view! {
+        <view>
+            <button aria:label="Seed" on:click={move || -> Result<(), WriteError> {
+                let mut transaction = Transaction::new();
+                for index in 0..100 {
+                    transaction = transaction.write(store.insert(format!("r{index}")));
+                }
+                transaction.finish()
+            }}>"Seed"</button>
+            <For each={rows} store={store} key={|row: &TodoRow| row.id} row-height={px(20.0)}>
+                {move |_row: RowView<TodoRow>| {
+                    runs.fetch_add(1, Ordering::SeqCst);
+                    view! { <text>"row"</text> }
+                }}
+            </For>
+        </view>
+    }
+}
+
+/// 行的 blur 处理器关闭包住整个列表的 Show：blur 后第一遍场景的
+/// 行带已经失效，宿主必须重建并重试，而不是把滚动变成错误。
+#[component]
+fn BlurClosesList() -> MountResult<MountPlan> {
+    let store = Store::new();
+    let rows = memo(move || store.rows(Filter::All));
+    let visible = signal(true);
+    view! {
+        <view>
+            <button aria:label="Seed" on:click={move || -> Result<(), WriteError> {
+                let mut transaction = Transaction::new();
+                for index in 0..100 {
+                    transaction = transaction.write(store.insert(format!("r{index}")));
+                }
+                transaction.finish()
+            }}>"Seed"</button>
+            <Show when={visible}>
+                <For each={rows} store={store} key={|row: &TodoRow| row.id} row-height={px(20.0)}>
+                    {move |row: RowView<TodoRow>| view! {
+                        <button
+                            aria:label={once(format!("row {}", row.key().raw()))}
+                            on:blur={move |_event: BlurEvent| { visible.set(false); }}
+                        >"row"</button>
+                    }}
+                </For>
+            </Show>
+        </view>
+    }
+}
+
+#[test]
+fn a_blur_that_unmounts_the_list_retries_the_stale_row_window_batch() {
+    let mut runtime = Runtime::new();
+    runtime
+        .declare_windows(|catalog| {
+            catalog.window(WindowSpec::new(MAIN).primary().sized(480, 240), |_| {
+                view! { <BlurClosesList /> }
+            })
+        })
+        .expect("declare the window");
+    runtime.show(MAIN).expect("show the window");
+    runtime.click_label("Seed").expect("seed one hundred rows");
+    let mut host = Host::open(runtime, HostConfig::hidden()).expect("open the host");
+    host.render().expect("the first frame");
+    let label = host
+        .runtime
+        .presentation_of(host.windows[MAIN].ctx)
+        .expect("snapshot")
+        .elements()
+        .find_map(|element| {
+            element
+                .label()
+                .filter(|label| label.starts_with("row "))
+                .map(str::to_owned)
+        })
+        .expect("a mounted row button");
+    host.runtime.focus(&label).expect("focus the row");
+
+    host.windows.get_mut(MAIN).expect("window").scroll_offset = 400;
+    host.render()
+        .expect("the blur-rewritten batch is retried instead of failing the frame");
+    let snapshot = host
+        .runtime
+        .presentation_of(host.windows[MAIN].ctx)
+        .expect("snapshot");
+    assert!(
+        snapshot.row_bands().is_empty(),
+        "the blur handler closed the Show around the windowed list"
+    );
+    assert!(
+        snapshot.elements().all(|element| element
+            .label()
+            .is_none_or(|label| !label.starts_with("row "))),
+        "the list rows are unmounted after the blur"
+    );
+}
+
+/// 两个窗口化列表：第一个在 Show 里，行的 blur 关闭它；第二个继续存在。
+#[component]
+fn BlurHidesFirstList() -> MountResult<MountPlan> {
+    let store = Store::new();
+    let rows = memo(move || store.rows(Filter::All));
+    let first_visible = signal(true);
+    view! {
+        <view>
+            <button aria:label="Seed" on:click={move || -> Result<(), WriteError> {
+                let mut transaction = Transaction::new();
+                for index in 0..100 {
+                    transaction = transaction.write(store.insert(format!("r{index}")));
+                }
+                transaction.finish()
+            }}>"Seed"</button>
+            <Show when={first_visible}>
+                <For each={rows} store={store} key={|row: &TodoRow| row.id} row-height={px(20.0)}>
+                    {move |row: RowView<TodoRow>| view! {
+                        <button
+                            aria:label={once(format!("first {}", row.key().raw()))}
+                            on:blur={move |_event: BlurEvent| { first_visible.set(false); }}
+                        >"first"</button>
+                    }}
+                </For>
+            </Show>
+            <For each={rows} store={store} key={|row: &TodoRow| row.id} row-height={px(20.0)}>
+                {move |row: RowView<TodoRow>| view! {
+                    <text>{once(format!("second {}", row.key().raw()))}</text>
+                }}
+            </For>
+        </view>
+    }
+}
+
+#[test]
+fn a_blur_that_removes_one_band_retries_the_surviving_band() {
+    let mut runtime = Runtime::new();
+    runtime
+        .declare_windows(|catalog| {
+            catalog.window(WindowSpec::new(MAIN).primary().sized(480, 240), |_| {
+                view! { <BlurHidesFirstList /> }
+            })
+        })
+        .expect("declare the window");
+    runtime.show(MAIN).expect("show the window");
+    runtime.click_label("Seed").expect("seed one hundred rows");
+    let mut host = Host::open(runtime, HostConfig::hidden()).expect("open the host");
+    host.render().expect("the first frame");
+    let label = host
+        .runtime
+        .presentation_of(host.windows[MAIN].ctx)
+        .expect("snapshot")
+        .elements()
+        .find_map(|element| {
+            element
+                .label()
+                .filter(|label| label.starts_with("first "))
+                .map(str::to_owned)
+        })
+        .expect("a mounted first-list row");
+    host.runtime.focus(&label).expect("focus the row");
+
+    let before = host.counters;
+    host.windows.get_mut(MAIN).expect("window").scroll_offset = 400;
+    host.render()
+        .expect("the surviving band applies after the stale batch is retried");
+    assert_eq!(
+        host.counters.scene_builds - before.scene_builds,
+        3,
+        "a blur rewrite rebuilds pass 1 once and then the changed pass 2"
+    );
+    let snapshot = host
+        .runtime
+        .presentation_of(host.windows[MAIN].ctx)
+        .expect("snapshot");
+    assert_eq!(
+        snapshot.row_bands().len(),
+        1,
+        "the blur handler closed the first list"
+    );
+    assert!(
+        snapshot.row_bands()[0].first_row() > 0,
+        "the retried batch applied to the surviving list"
+    );
+    assert!(
+        snapshot.elements().all(|element| element
+            .label()
+            .is_none_or(|label| !label.starts_with("first "))),
+        "the first list's rows are unmounted"
+    );
+}
+
+/// 行工厂在 armed 时拒绝任何新挂载的行。
+#[component]
+fn HostFailingRows(armed: &'static AtomicBool) -> MountResult<MountPlan> {
+    let store = Store::new();
+    let rows = memo(move || store.rows(Filter::All));
+    view! {
+        <view>
+            <button aria:label="Seed" on:click={move || -> Result<(), WriteError> {
+                let mut transaction = Transaction::new();
+                for index in 0..100 {
+                    transaction = transaction.write(store.insert(format!("r{index}")));
+                }
+                transaction.finish()
+            }}>"Seed"</button>
+            <For each={rows} store={store} key={|row: &TodoRow| row.id} row-height={px(20.0)}>
+                {move |_row: RowView<TodoRow>| {
+                    if armed.load(Ordering::SeqCst) {
+                        return Err(MountError::Component("row boom"));
+                    }
+                    view! { <text>"row"</text> }
+                }}
+            </For>
+        </view>
+    }
+}
+
+#[test]
+fn a_row_factory_failure_during_scroll_keeps_the_host_alive() {
+    let armed = leak(AtomicBool::new(false));
+    let mut runtime = Runtime::new();
+    runtime
+        .declare_windows(move |catalog| {
+            catalog.window(WindowSpec::new(MAIN).primary().sized(480, 240), move |_| {
+                view! { <HostFailingRows armed={armed} /> }
+            })
+        })
+        .expect("declare the window");
+    runtime.show(MAIN).expect("show the window");
+    runtime.click_label("Seed").expect("seed one hundred rows");
+    let mut host = Host::open(runtime, HostConfig::hidden()).expect("open the host");
+    host.render().expect("the first frame");
+    assert!(host.take_diagnostics().is_empty());
+
+    armed.store(true, Ordering::SeqCst);
+    host.windows.get_mut(MAIN).expect("window").scroll_offset = 400;
+    host.render()
+        .expect("a row factory failure stays a recoverable diagnostic");
+    let diagnostics = host.take_diagnostics();
+    assert!(
+        diagnostics
+            .iter()
+            .filter_map(HostDiagnostic::note)
+            .any(|message| message.contains("row window sync failed")),
+        "the failure is reported instead of killing the session: {diagnostics:?}"
+    );
+    let snapshot = host
+        .runtime
+        .presentation_of(host.windows[MAIN].ctx)
+        .expect("snapshot");
+    assert_eq!(
+        snapshot.row_bands()[0].first_row(),
+        0,
+        "the runtime rolled back to the committed window"
+    );
+    assert_eq!(
+        host.scene(MAIN).expect("scene").scroll_offset(),
+        400,
+        "the host keeps rendering at the scrolled offset"
+    );
+
+    armed.store(false, Ordering::SeqCst);
+    host.render().expect("the healed factory applies");
+    assert!(
+        host.runtime
+            .presentation_of(host.windows[MAIN].ctx)
+            .expect("snapshot")
+            .row_bands()[0]
+            .first_row()
+            > 0,
+        "the next frame applies the requested window once the factory heals"
+    );
+}
+
+#[test]
+fn scene_building_defers_row_window_factories_to_the_structure_turn() {
+    let runs = leak(AtomicUsize::new(0));
+    let mut runtime = Runtime::new();
+    runtime
+        .declare_windows(move |catalog| {
+            catalog.window(WindowSpec::new(MAIN).primary().sized(480, 240), move |_| {
+                view! { <HostScrollingRows runs={runs} /> }
+            })
+        })
+        .expect("declare the window");
+    runtime.show(MAIN).expect("show the window");
+    runtime.click_label("Seed").expect("seed one hundred rows");
+    let mut host = Host::open(runtime, HostConfig::hidden()).expect("open the host");
+    host.render().expect("the first frame");
+    let mounted = runs.load(Ordering::SeqCst);
+    assert!(mounted > 0, "the initial window mounts rows");
+
+    // 第一遍场景只计算目标窗口：不运行任何行 factory，也不应用请求。
+    let before = host.counters;
+    let (targets, first_row, pending) = host
+        .with_window(MAIN, |host, window| {
+            window.scroll_offset = 400;
+            let pending = host.ensure_scene(window)?;
+            let targets = pending
+                .as_ref()
+                .map(|pending| pending.row_windows.bands.len())
+                .unwrap_or(0);
+            let snapshot = host
+                .runtime
+                .presentation_of(window.ctx)
+                .map_err(HostError::Snapshot)?;
+            Ok((targets, snapshot.row_bands()[0].first_row(), pending))
+        })
+        .expect("the pure first pass");
+    assert_eq!(targets, 1, "the first pass reports one pending band");
+    assert_eq!(
+        host.counters.scene_builds - before.scene_builds,
+        1,
+        "the pure first pass builds exactly one scene"
+    );
+    assert_eq!(
+        runs.load(Ordering::SeqCst),
+        mounted,
+        "scene building never runs a row factory"
+    );
+    assert_eq!(
+        first_row, 0,
+        "the first pass does not apply the pending window"
+    );
+
+    // 结构 turn 在构建调用栈之外挂载进入窗口的行，并推进 revision。
+    let pending = pending.expect("the first pass produced a pending scene");
+    host.with_window(MAIN, |host, window| {
+        host.settle_input_scene(window, pending)
+    })
+    .expect("the input boundary applies the batch");
+    assert_eq!(
+        host.counters.scene_builds - before.scene_builds,
+        2,
+        "a changed batch rebuilds exactly one second pass"
+    );
+    assert!(
+        runs.load(Ordering::SeqCst) > mounted,
+        "the structure turn mounts the entering rows outside scene building"
+    );
+    let snapshot = host
+        .runtime
+        .presentation_of(host.windows[MAIN].ctx)
+        .expect("the committed snapshot");
+    assert!(
+        snapshot.row_bands()[0].first_row() > 0,
+        "the batch applied at the input boundary"
+    );
+    assert_eq!(
+        host.scene(MAIN).expect("the input scene").scroll_offset(),
+        400,
+        "the input scene follows the requested offset"
+    );
+}
