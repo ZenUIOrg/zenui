@@ -787,7 +787,9 @@ impl TextEditState {
         self.anchor
     }
 
-    /// 归一化的选择区间，未选择时为 `None`；`set_caret` 折叠为 `(offset, offset)`。
+    /// 归一化的选择区间，未选择时为 `None`。折叠的 `None` 与
+    /// `Some((c, c))` 表示同一位置：`set_caret` 只在实际移动时写入
+    /// `(offset, offset)`，等位写入保持已有编码。
     pub const fn selection(&self) -> Option<(usize, usize)> {
         self.selection
     }

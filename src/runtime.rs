@@ -947,8 +947,11 @@ impl TurnReport {
     /// 焦点/失焦/遍历命令不采样写入证据，只按已提交帧差异报告；其 handler
     /// 对纯文本/属性内容的写入因此不在报告范围内，见 #434。
     /// 直接 caret/selection 原语（`set_caret_node`/
-    /// `set_selection_node`/`select_all_node`）仍报告 `reveal` 而 `changed`
-    /// 保持 `false`，见 #433。
+    /// `set_selection_node`/`select_all_node`）同样按提交判定：编辑位置真的
+    /// 变化并推进了树 revision 时置位——已提交的文本帧包含未聚焦输入的
+    /// caret/anchor/selection，因此不持焦点的输入也按同一提交规则报告；
+    /// 等位重复写入、夹取到当前位置与空输入的 select_all 不提交也不置位。
+    /// `reveal` 仍只来自焦点元素的本地探针。
     pub const fn changed(&self) -> bool {
         self.changed
     }
@@ -1879,8 +1882,9 @@ pub(crate) fn observe_store_commits<R: Row>(store: &zenui_core::model::Store<R>)
 /// 全部 cleanup，再释放资源，保证父/子 cleanup 都能看到本批次的存活状态。
 ///
 /// 资源释放只把 Signal/Memo 值、memo 计算闭包、事件处理器与 Show/For
-/// factory 从槽位取出并放进 [`State::pending_value_drops`]；真正的用户
-/// `Drop` 在同一个借用之外逐个执行。单条 panic 收敛为
+/// factory 从槽位取出并放进 [`State::pending_value_drops`]；被拒绝的 API
+/// 参数（创建值、memo 计算闭包、写入值、窗口处理器与 cleanup）同样在那里
+/// 排队。真正的用户 `Drop` 在同一个借用之外逐个执行。单条 panic 收敛为
 /// [`RuntimeDiagnostic::CleanupPanicked`]，同批次其余值继续析构，槽位已经
 /// 回到 free list。
 pub(crate) fn drain_disposals(state: &Rc<RefCell<State>>) {
@@ -1941,9 +1945,11 @@ pub(crate) struct State {
     pub(crate) disposing: u32,
     /// 等待在 State 借用之外执行的 owner 释放批次（cleanup 是用户代码）。
     pub(crate) pending_disposals: Vec<Disposal>,
-    /// 释放批次从槽位取出的用户值：Signal/Memo 值、memo 计算闭包、事件
-    /// 处理器，以及 Show/For 的 factory。它们在 State 借用之外逐个析构；
-    /// 单条 `Drop` panic 记为 `CleanupPanicked`，同批次其余值继续析构。
+    /// 在 State 借用之外析构的用户值：释放批次从槽位取出的 Signal/Memo
+    /// 值、memo 计算闭包、事件处理器与 Show/For factory，以及被拒绝的 API
+    /// 参数（创建值、写入值、窗口处理器、cleanup）。它们在 State 借用之外
+    /// 逐个析构；单条 `Drop` panic 记为 `CleanupPanicked`，同批次其余值继续
+    /// 析构。
     pending_value_drops: Vec<Box<dyn Any>>,
     /// 正在挂载或刷新的树；元素挂载时记录自己的树，查找为 O(1)。
     building_tree: Option<TreeSlot>,
@@ -3829,12 +3835,20 @@ impl State {
     }
 
     /// 在显式 owner 上登记 cleanup；校验 runtime、存活与 disposing。
+    ///
+    /// 被拒绝的 `cleanup` 不在借用内析构：它登记到
+    /// [`State::pending_value_drops`]，由公开入口在借用之外析构。cleanup
+    /// 闭包捕获的用户 `Drop` 可能重入 runtime，单条 panic 收敛为
+    /// `CleanupPanicked` 而不是穿过登记入口。
     pub(crate) fn push_cleanup_in(
         &mut self,
         owner: crate::owner::Owner,
         cleanup: Cleanup,
     ) -> Result<(), crate::owner::CreationError> {
-        self.validate_owner(owner)?;
+        if let Err(error) = self.validate_owner(owner) {
+            self.defer_value_drop(Some(cleanup));
+            return Err(error);
+        }
         if let Some(record) = self.owners.get_mut(&owner.slot()) {
             record.cleanups.push(cleanup);
         }
@@ -4639,13 +4653,24 @@ impl State {
     /// 把一个已经从槽位或任务记录摘除的用户值登记到延迟析构队列。
     ///
     /// 窗口处理器闭包、任务的 continuation 与完成值都可能捕获带 `Drop`
-    /// 的用户值。取消任务与关闭窗口发生在 `State` 借用内，不能就地析构：
-    /// 析构放在同一借用之外，与 owner 资源释放使用同一条 panic 收敛路径
-    /// （单条 panic 记为 `CleanupPanicked`，其余值继续析构）。
+    /// 的用户值；被拒绝的窗口处理器、cleanup 与 Signal 写入值同样经由这里
+    /// 入队。取消任务、注册处理器与公开 API 的拒绝都发生在 `State` 借用内，
+    /// 不能就地析构：析构放在同一借用之外，与 owner 资源释放使用同一条
+    /// panic 收敛路径（单条 panic 记为 `CleanupPanicked`，其余值继续析构）。
     pub(crate) fn defer_value_drop<T: 'static>(&mut self, value: Option<T>) {
         if let Some(value) = value {
             self.pending_value_drops.push(Box::new(value));
         }
+    }
+
+    /// 登记一个在 State 借用内被拒绝的、已类型擦除的调用参数。
+    ///
+    /// 创建入口的 `Box<dyn Any>` 参数不能在被拒绝时就地析构：用户 `Drop`
+    /// 可能重入 runtime（读取仍存活的 Signal/Memo），在借用内会得到
+    /// `BorrowMutError`。这里只入队，[`drop_pending_values`] 在同一借用之外
+    /// 析构并收敛单条 panic。
+    pub(crate) fn defer_rejected_value(&mut self, value: Box<dyn Any>) {
+        self.pending_value_drops.push(value);
     }
 
     pub(crate) fn begin_window(&mut self, key: &'static str) -> (ActivationId, u32) {
@@ -4818,16 +4843,24 @@ impl State {
     }
 
     /// 在窗口 factory 中登记关闭处理器；必须是该 activation 自己的 Setup。
+    ///
+    /// 被拒绝的 `handler` 登记到 [`State::pending_value_drops`]，由公开入口
+    /// `WindowCtx::on_close` 在借用之外析构；处理器闭包捕获的用户 `Drop`
+    /// 因此不会在 State 借用内重入 runtime。
     pub(crate) fn register_close_handler(
         &mut self,
         window: WindowCtx,
         handler: CloseHandler,
     ) -> Result<(), WindowError> {
-        self.ensure_factory_registration(
+        if let Err(error) = self.ensure_factory_registration(
             window,
             "close handlers must be registered during the window factory",
-        )?;
+        ) {
+            self.defer_value_drop(Some(handler));
+            return Err(error);
+        }
         if self.close_handlers.contains_key(window.key) {
+            self.defer_value_drop(Some(handler));
             return Err(WindowError::State(
                 "a close handler is already registered for this activation",
             ));
@@ -4837,16 +4870,22 @@ impl State {
     }
 
     /// 在窗口 factory 中登记文件拖放处理器；必须是该 activation 自己的 Setup。
+    ///
+    /// 拒绝路径的处理器析构规则同 [`State::register_close_handler`]。
     pub(crate) fn register_drop_handler(
         &mut self,
         window: WindowCtx,
         handler: DropHandler,
     ) -> Result<(), WindowError> {
-        self.ensure_factory_registration(
+        if let Err(error) = self.ensure_factory_registration(
             window,
             "drop handlers must be registered during the window factory",
-        )?;
+        ) {
+            self.defer_value_drop(Some(handler));
+            return Err(error);
+        }
         if self.drop_handlers.contains_key(window.key) {
+            self.defer_value_drop(Some(handler));
             return Err(WindowError::State(
                 "a drop handler is already registered for this activation",
             ));
@@ -4856,16 +4895,22 @@ impl State {
     }
 
     /// 在窗口 factory 中登记窗口根 keydown fallback；每个 activation 一次。
+    ///
+    /// 拒绝路径的处理器析构规则同 [`State::register_close_handler`]。
     pub(crate) fn register_keydown_handler(
         &mut self,
         window: WindowCtx,
         handler: WindowKeyDownHandler,
     ) -> Result<(), WindowError> {
-        self.ensure_factory_registration(
+        if let Err(error) = self.ensure_factory_registration(
             window,
             "keydown handlers must be registered during the window factory",
-        )?;
+        ) {
+            self.defer_value_drop(Some(handler));
+            return Err(error);
+        }
         if self.keydown_handlers.contains_key(window.key) {
+            self.defer_value_drop(Some(handler));
             return Err(WindowError::State(
                 "a keydown handler is already registered for this activation",
             ));
@@ -4875,21 +4920,28 @@ impl State {
     }
 
     /// 在窗口 factory 中登记命令处理器；只接受该 activation 自己的 Setup。
+    ///
+    /// 拒绝路径的处理器析构规则同 [`State::register_close_handler`]。
     pub(crate) fn register_command_handler(
         &mut self,
         window: WindowCtx,
         id: &'static str,
         handler: CommandHandler,
     ) -> Result<(), WindowError> {
-        self.ensure_factory_registration(
+        if let Err(error) = self.ensure_factory_registration(
             window,
             "command handlers must be registered during the window factory",
-        )?;
+        ) {
+            self.defer_value_drop(Some(handler));
+            return Err(error);
+        }
         if !self.menu_declares(window.key, id) {
+            self.defer_value_drop(Some(handler));
             return Err(WindowError::Command(CommandError::UnknownCommand(id)));
         }
         let handlers = self.command_handlers.entry(window.key).or_default();
         if handlers.contains_key(id) {
+            self.defer_value_drop(Some(handler));
             return Err(WindowError::Command(CommandError::AlreadyRegistered(id)));
         }
         handlers.insert(id, handler);
@@ -4897,16 +4949,22 @@ impl State {
     }
 
     /// 在窗口 factory 中登记只读菜单状态回调；每个 activation 一次。
+    ///
+    /// 拒绝路径的处理器析构规则同 [`State::register_close_handler`]。
     pub(crate) fn register_menu_state_handler(
         &mut self,
         window: WindowCtx,
         handler: MenuStateHandler,
     ) -> Result<(), WindowError> {
-        self.ensure_factory_registration(
+        if let Err(error) = self.ensure_factory_registration(
             window,
             "menu state handlers must be registered during the window factory",
-        )?;
+        ) {
+            self.defer_value_drop(Some(handler));
+            return Err(error);
+        }
         if self.menu_state_handlers.contains_key(window.key) {
+            self.defer_value_drop(Some(handler));
             return Err(WindowError::State(
                 "a menu state handler is already registered for this activation",
             ));
@@ -13783,21 +13841,30 @@ impl Runtime {
             let LocalState::TextInput(editor) = state.element_local(element) else {
                 unreachable!("require_editable_text_input validated the input");
             };
-            editor.caret != focus || editor.anchor != anchor || editor.selection != selection
+            // 折叠选择的 `None` 与 `Some((c, c))` 是同一位置：已提交文本帧
+            // （`TextFrame`）也这样归一化，按位置比较才不会把编码差异当成变化。
+            let stored = editor.selection.filter(|(start, end)| start != end);
+            let placed = selection.filter(|(start, end)| start != end);
+            editor.caret != focus || editor.anchor != anchor || stored != placed
         };
-        set_local_selection(state.element_local_mut(element), anchor, focus);
+        // 等位重复写入不改本地帧：否则未提交的 selection 编码会在之后任何
+        // 一次同树提交重建快照时随它发布，成为本 turn 没有报告过的变化。
+        if changed {
+            set_local_selection(state.element_local_mut(element), anchor, focus);
+        }
         if let LocalState::TextInput(editor) = state.element_local_mut(element) {
             editor.history.break_run();
         }
-        // 直接 selection 原语不经过 refresh；只有编辑状态真的变化时才提交
-        // revision，原位重复的选择通知不是有效变化。
+        // 直接 selection 原语不经过 refresh；只有编辑位置真的变化、且这次
+        // 提交推进了 revision，宿主可见的文本帧才变了。等位重复写入不提交，
+        // 也不报告变化。
+        let mut report = TurnReport::default();
         if changed {
             state.mark_element_changed(element);
-            if let Some(key) = key {
-                state.commit_tree_revision(key);
+            if key.is_some_and(|key| state.commit_tree_revision(key)) {
+                report.mark_changed();
             }
         }
-        let mut report = TurnReport::default();
         if let (Some(key), Some(before)) = (key, reveal_before) {
             let after = state.reveal_probe(key);
             report.set_reveal(RevealProbe::diff(&before, &after));
