@@ -1,0 +1,45 @@
+//! 宏与应用交给 runtime 的输入契约。
+//!
+//! 本 crate 只描述“要挂载什么”：挂载计划、属性与事件载荷、`Show`/`For` 的
+//! 结构、读源与挂载错误。它不执行挂载、不保存挂载树，也不持有 runtime 的
+//! `Signal`/`Memo`/`Field` 句柄。
+//!
+//! 读源分两类：[`Read::Static`]/[`Read::Once`] 只携带值；动态读源经
+//! [`ReadSource`] 类型擦除，view 只保留来源身份 [`ReadIdentity`]，由 runtime
+//! 在挂载时建立绑定槽并维持求值、故障与刷新代数语义。依赖仅为
+//! `zenui-core`、`zenui-style` 与 `zenui-presentation`。
+#![forbid(unsafe_code)]
+
+mod error;
+mod event;
+mod handler;
+mod plan;
+mod read;
+
+pub use error::{CreationError, FieldError, MountError, MountResult, Phase, WriteError};
+// 兼容按值 payload 的旧适配器仍在公开路径上，展开它们的 re-export 不计为本
+// crate 内部使用；弃用提示只在调用点出现。
+#[allow(deprecated)]
+pub use event::{
+    ActivationId, BlurEvent, ChangeEvent, ClickEvent, Code, CompositionEvent, CompositionPhase,
+    Event, EventFlow, EventSource, EventTarget, FocusCause, FocusEvent, InputEvent, Key, KeyEvent,
+    Modifiers, MouseButton, Point, SubmitEvent, WindowTarget, on_blur, on_blur_value, on_change,
+    on_change_bool, on_click, on_click_bubble, on_click_capture, on_click0, on_composition_cancel,
+    on_composition_cancel_value, on_composition_end, on_composition_end_value,
+    on_composition_start, on_composition_start_value, on_composition_update,
+    on_composition_update_value, on_dblclick, on_focus, on_focus_value, on_input, on_input_string,
+    on_keydown, on_keydown_bubble, on_keydown_capture, on_submit,
+};
+pub use handler::{HandlerError, HandlerOutcome, IntoHandlerOutcome, IntoHandlerPayload};
+pub use plan::{
+    Attr, AttrValue, Children, ChildrenFactory, ComponentPlan, ElementPlan, ErasedRowView,
+    ErasedStore, For, ForDriver, ForPlan, ForRows, ForSource, ForStore, InlineStyle, IntoForSource,
+    IntoNode, MountPlan, PlanNode, RowView, ShowPlan, StoreCommitHook, StoreReader, StyleSlot,
+    attr, child, component, element, for_each, for_each_windowed, for_source, show,
+    style_background, style_border_color, style_color, style_height, style_opacity, style_width,
+    styled_element, text_static,
+};
+pub use read::{
+    FieldKey, IntoAttr, IntoText, OnceRead, Read, ReadFault, ReadIdentity, ReadSource, ReadValue,
+    SourceRef,
+};

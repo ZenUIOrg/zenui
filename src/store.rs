@@ -3,10 +3,9 @@ use std::marker::PhantomData;
 
 use zenui_core::model::{
     ChangeSet, Commit, FieldDef, FieldId, FilterId, FilterSpec, Row as ModelRow, RowId, RowSet,
-    SchemaBuilder, Store as ModelStore, StoreError as ModelError, StoreId, TransactionError,
-    Tx as ModelTx,
+    SchemaBuilder, Store as ModelStore, TransactionError, Tx as ModelTx,
 };
-use zenui_core::{Fatal, Filter, RowKey, ValueError};
+use zenui_core::{Filter, RowKey};
 
 use crate::context::{DepKey, Phase, filter_slot, with_state, with_state_of};
 use crate::node::FieldKey;
@@ -22,6 +21,11 @@ impl TodoId {
 
     pub const fn from_key(key: RowKey) -> Self {
         Self(key)
+    }
+
+    /// 业务键的 `RowKey` 身份；`FieldError::Missing` 与依赖键按它记录。
+    pub(crate) const fn key(self) -> RowKey {
+        self.0
     }
 }
 
@@ -185,7 +189,7 @@ impl Store {
             store,
             row,
             TITLE_FIELD,
-            Some(id),
+            Some(id.0),
         ))
     }
 
@@ -198,7 +202,7 @@ impl Store {
             store,
             row,
             COMPLETED_FIELD,
-            Some(id),
+            Some(id.0),
         ))
     }
 
@@ -222,9 +226,9 @@ impl Store {
 
     pub fn set_completed(self, id: TodoId, done: bool) -> WriteOp<()> {
         WriteOp::new(self.runtime, move |tx, _next_key, log| {
-            let row = tx.id_of_key(id).ok_or(WriteError::Missing(id))?;
+            let row = tx.id_of_key(id).ok_or(WriteError::Missing(id.0))?;
             log.wrote_field(id, COMPLETED_FIELD);
-            let current = tx.get(row).ok_or(WriteError::Missing(id))?;
+            let current = tx.get(row).ok_or(WriteError::Missing(id.0))?;
             if current.completed == done {
                 return Ok(());
             }
@@ -237,9 +241,9 @@ impl Store {
     pub fn set_title(self, id: TodoId, title: impl Into<String>) -> WriteOp<()> {
         let title = title.into();
         WriteOp::new(self.runtime, move |tx, _next_key, log| {
-            let row = tx.id_of_key(id).ok_or(WriteError::Missing(id))?;
+            let row = tx.id_of_key(id).ok_or(WriteError::Missing(id.0))?;
             log.wrote_field(id, TITLE_FIELD);
-            let current = tx.get(row).ok_or(WriteError::Missing(id))?;
+            let current = tx.get(row).ok_or(WriteError::Missing(id.0))?;
             if current.title == title {
                 return Ok(());
             }
@@ -251,7 +255,7 @@ impl Store {
 
     pub fn remove(self, id: TodoId) -> WriteOp<()> {
         WriteOp::new(self.runtime, move |tx, _next_key, log| {
-            let row = tx.id_of_key(id).ok_or(WriteError::Missing(id))?;
+            let row = tx.id_of_key(id).ok_or(WriteError::Missing(id.0))?;
             log.wrote_field(id, TITLE_FIELD);
             log.wrote_field(id, COMPLETED_FIELD);
             if tx.contains(row) {
@@ -294,7 +298,7 @@ impl Store {
         WriteOp::new(self.runtime, move |tx, _next_key, log| {
             let mut rows = Vec::with_capacity(ids.len());
             for id in &ids {
-                rows.push(tx.id_of_key(*id).ok_or(WriteError::Missing(*id))?);
+                rows.push(tx.id_of_key(*id).ok_or(WriteError::Missing(id.0))?);
             }
             let before = tx.ids();
             tx.reorder(&rows).map_err(WriteError::Model)?;
@@ -409,7 +413,7 @@ impl<R: ModelRow> RowStoreField<R> for ModelStore<R> {
             // Todo 行经 `RowView::field` 与 `Store::title` 必须得到同一个键，
             // 否则两条 accessor 路径的写入失效互不相通。
             let todo = if store == state.todo_store.id() {
-                state.todo_store.key_of(row)
+                state.todo_store.key_of(row).map(|todo| todo.0)
             } else {
                 None
             };
@@ -422,70 +426,8 @@ impl<R: ModelRow> RowStoreField<R> for ModelStore<R> {
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum FieldError {
-    /// Todo accessor 的业务键已不存在。
-    Missing(TodoId),
-    /// 通用行身份已删除或代际失效。
-    MissingRow(RowId),
-    /// 该 Store 的 schema 未注册这个字段。
-    UnknownField { store: StoreId, field: FieldId },
-}
-
-impl fmt::Display for FieldError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Missing(id) => write!(f, "row {} is no longer live", id.raw()),
-            Self::MissingRow(row) => write!(f, "row {row:?} is no longer live"),
-            Self::UnknownField { store, field } => {
-                write!(f, "store {store:?} has no field {}", field.index())
-            }
-        }
-    }
-}
-
-impl std::error::Error for FieldError {}
-
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum WriteError {
-    Fatal(Fatal),
-    Rejected(ValueError),
-    Missing(TodoId),
-    /// 通用行 Store 拒绝的写事务（重复键、键变更、非法顺序等）。
-    Model(ModelError),
-    Context {
-        operation: &'static str,
-        phase: Phase,
-    },
-}
-
-impl fmt::Display for WriteError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Fatal(error) => write!(f, "{error}"),
-            Self::Rejected(error) => write!(f, "{error}"),
-            Self::Missing(id) => write!(f, "row {} is no longer live", id.raw()),
-            Self::Model(error) => write!(f, "{error}"),
-            Self::Context { operation, phase } => {
-                write!(f, "{operation} is not allowed during {phase:?}")
-            }
-        }
-    }
-}
-
-impl std::error::Error for WriteError {}
-
-impl From<Fatal> for WriteError {
-    fn from(error: Fatal) -> Self {
-        Self::Fatal(error)
-    }
-}
-
-impl From<ValueError> for WriteError {
-    fn from(error: ValueError) -> Self {
-        Self::Rejected(error)
-    }
-}
+/// 字段与写入错误的词汇定义位于 `zenui-view`；这里保持 `crate::store::*` 路径。
+pub use zenui_view::{FieldError, WriteError};
 
 /// 写事务里 SDK 层记录的写尝试。
 ///
@@ -634,7 +576,8 @@ impl crate::runtime::State {
     /// 一次字段读取的唯一实现；返回类型擦除值，由 `Field<T>` 还原。
     ///
     /// 读取通过 StoreId 对应的已注册读取器完成；Todo accessor 的旧句柄
-    /// 仍返回 `FieldError::Missing(TodoId)`，通用行返回 `MissingRow(RowId)`。
+    /// 仍返回 `FieldError::Missing(RowKey)`（Todo 业务键的 `raw()` 值），
+    /// 通用行返回 `MissingRow(RowId)`。
     pub(crate) fn read_field(
         &mut self,
         key: FieldKey,
@@ -746,14 +689,14 @@ impl crate::runtime::State {
                 store,
                 Some(*row),
                 TITLE_FIELD,
-                Some(key),
+                Some(key.0),
             )));
             self.bump(DepKey::Field(FieldKey::new(
                 runtime,
                 store,
                 Some(*row),
                 COMPLETED_FIELD,
-                Some(key),
+                Some(key.0),
             )));
         }
         let mut purged = Vec::new();
@@ -766,7 +709,7 @@ impl crate::runtime::State {
             // 求值并读到 FieldMissing。历史留到值阶段之后丢弃，否则代数
             // 回落到 0，绑定会把删除误判为“没有变化”。
             for field in [TITLE_FIELD, COMPLETED_FIELD] {
-                let field_key = FieldKey::new(runtime, store, Some(*row), field, Some(key));
+                let field_key = FieldKey::new(runtime, store, Some(*row), field, Some(key.0));
                 self.bump(DepKey::Field(field_key));
                 self.note_field_key_write(field_key);
             }
@@ -780,7 +723,7 @@ impl crate::runtime::State {
                     store,
                     Some(*row),
                     *field,
-                    Some(key),
+                    Some(key.0),
                 )));
             }
         }
@@ -792,6 +735,86 @@ impl crate::runtime::State {
             for filter in &changes.membership {
                 self.bump(DepKey::Rows(filter_slot(filter_kind(*filter))));
             }
+        }
+    }
+}
+
+/// 行视图的响应式字段入口。
+///
+/// view 的行视图只携带行快照与 Store 句柄；字段句柄需要 runtime 的读取器
+/// 登记与写入代数，因此以扩展 trait 提供。`row.field::<T>(id)` 在导入
+/// `zenui::prelude` 后保持原拼写；trait 与 `Field<T>` 都留在 runtime，
+/// view 不命名它们。
+pub trait RowField<R: ModelRow> {
+    /// 按已注册 `FieldId` 读取该行的响应式字段。
+    ///
+    /// 句柄携带 `RowId`：行删除后即使同一业务键重建，旧句柄仍读到
+    /// `FieldError::MissingRow`。字段未在 schema 注册时读到 `UnknownField`。
+    fn field<T: crate::signal::ReactiveValue>(&self, field: FieldId) -> Field<T>;
+}
+
+impl<R: ModelRow> RowField<R> for zenui_view::RowView<R> {
+    fn field<T: crate::signal::ReactiveValue>(&self, field: FieldId) -> Field<T> {
+        RowStoreField::field(&self.row_store(), self.id(), field)
+    }
+}
+
+impl<T: crate::signal::ReactiveValue> zenui_view::ReadSource<T> for Field<T> {
+    fn read_once(&self) -> Result<T, zenui_view::ReadFault> {
+        (*self)
+            .read_once()
+            .map_err(zenui_view::ReadFault::FieldMissing)
+    }
+
+    fn identity(&self) -> zenui_view::ReadIdentity {
+        zenui_view::ReadIdentity::Field(self.field_key())
+    }
+}
+
+impl<T: crate::signal::ReactiveValue> From<Field<T>> for zenui_view::Read<T> {
+    fn from(value: Field<T>) -> Self {
+        zenui_view::Read::dynamic(std::rc::Rc::new(value))
+    }
+}
+
+impl zenui_view::IntoText for Field<String> {
+    fn into_text(self) -> zenui_view::Read<String> {
+        zenui_view::Read::from(self)
+    }
+}
+
+impl zenui_view::IntoAttr for Field<String> {
+    fn into_attr(self) -> zenui_view::AttrValue {
+        zenui_view::AttrValue::Text(zenui_view::Read::from(self))
+    }
+}
+
+impl zenui_view::IntoAttr for Field<bool> {
+    fn into_attr(self) -> zenui_view::AttrValue {
+        zenui_view::AttrValue::Bool(zenui_view::Read::from(self))
+    }
+}
+
+impl zenui_view::IntoNode for Field<String> {
+    fn into_node(self) -> zenui_view::PlanNode {
+        zenui_view::PlanNode::Text(zenui_view::IntoText::into_text(self))
+    }
+}
+
+impl<T: 'static> zenui_view::IntoHandlerOutcome for WriteOp<T> {
+    fn into_handler_outcome(self) -> zenui_view::HandlerOutcome {
+        match Transaction::new().write(self).finish() {
+            Ok(()) => zenui_view::HandlerOutcome::Ok,
+            Err(error) => zenui_view::HandlerOutcome::Err(error.into()),
+        }
+    }
+}
+
+impl<T: 'static> zenui_view::IntoHandlerPayload for WriteOp<T> {
+    fn into_handler_outcome(self) -> zenui_view::HandlerOutcome {
+        match Transaction::new().write(self).finish() {
+            Ok(()) => zenui_view::HandlerOutcome::Ok,
+            Err(error) => zenui_view::HandlerOutcome::Err(error.into()),
         }
     }
 }

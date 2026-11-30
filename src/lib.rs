@@ -53,7 +53,8 @@ pub use signal::{
     signal_in,
 };
 pub use store::{
-    Field, FieldError, RowStoreField, Store, TodoId, TodoRow, Transaction, WriteError, WriteOp,
+    Field, FieldError, RowField, RowStoreField, Store, TodoId, TodoRow, Transaction, WriteError,
+    WriteOp,
 };
 pub use task::{DeliveryReport, Task, TaskError, TaskScope, TaskStatus, TaskToken};
 pub use tray::{TrayError, TraySpec};
@@ -80,6 +81,7 @@ pub use zenui_style::{
     Color, ColorRole, Condition, Length, LengthUnit, Opacity, Property, StyleDeclaration,
     StyleOrigin, StyleValue, em, px,
 };
+pub use zenui_view::WindowTarget;
 
 pub mod prelude {
     pub use crate::{
@@ -96,16 +98,16 @@ pub mod prelude {
         MountCx, MountError, MountPlan, MountResult, MouseButton, NodeId, NodeOperation,
         NodeStatus, Once, Opacity, Owner, PanicInfo, Phase, Point, PresentationDelta,
         PresentationKey, PresentationSnapshot, PresentationUpdate, Property, ReactiveError,
-        ReactiveValue, Read, ReadFault, ReadValue, RefreshReport, Row, RowId, RowKey, RowSet,
-        RowStore, RowStoreField, RowView, RowWindow, Runtime, SessionCtx, SessionError,
+        ReactiveValue, Read, ReadFault, ReadValue, RefreshReport, Row, RowField, RowId, RowKey,
+        RowSet, RowStore, RowStoreField, RowView, RowWindow, Runtime, SessionCtx, SessionError,
         SessionPolicy, ShortcutError, ShortcutKey, Signal, SnapshotAction, SnapshotActions,
         SnapshotAttr, SnapshotElement, SnapshotNode, SnapshotRowBand, SnapshotSemantics,
         SnapshotText, SnapshotValue, StorageReport, Store, StyleDeclaration, StyleOrigin,
         StyleValue, Submenu, SubmitEvent, Task, TaskError, TaskScope, TaskStatus, TaskToken,
         TextEditState, TodoId, TodoRow, Transaction, TrayError, TraySpec, TurnBudget, TurnError,
         TurnOutcome, TurnReport, WindowCatalog, WindowCtx, WindowError, WindowInfo, WindowRole,
-        WindowSpec, WriteError, WriteOp, component, em, memo, memo_in, mount_cx, on_cleanup, once,
-        px, signal, signal_in, view,
+        WindowSpec, WindowTarget, WriteError, WriteOp, component, em, memo, memo_in, mount_cx,
+        on_cleanup, once, px, signal, signal_in, view,
     };
     pub use zenui_core::Filter;
 }

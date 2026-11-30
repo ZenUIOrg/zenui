@@ -1,0 +1,278 @@
+use std::fmt;
+
+use zenui_core::model::{FieldId, RowId, StoreError, StoreId};
+use zenui_core::{Fatal, PanicInfo, RowKey, ValueError};
+
+use crate::{HandlerError, ReadFault};
+
+pub type MountResult<T> = Result<T, MountError>;
+
+/// 挂载、factory 与结构结算的 typed 失败。
+///
+/// 非穷尽：新增运行时阶段会带来新的失败模式；下游匹配必须保留通配分支。
+#[non_exhaustive]
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub enum MountError {
+    MissingProp(&'static str),
+    Context {
+        operation: &'static str,
+        phase: Phase,
+    },
+    Field(FieldError),
+    /// 绑定读取失败；turn 报告里写作 `TurnError::FieldFault`，Delivery 批次
+    /// 报告里保留同一 typed [`ReadFault`]。
+    Read(ReadFault),
+    DuplicateKey,
+    /// 同一个元素声明了同一种事件处理器；第二个槽永远不会运行。
+    DuplicateHandler(&'static str),
+    Write(WriteError),
+    /// Store 拒绝的读取或投影。
+    Store(StoreError),
+    /// Signal/Memo 隐式创建被拒绝：无 owner、禁用的阶段或 owner cleanup 中。
+    Creation(CreationError),
+    /// 行集来自另一个 Store；`ForSource` 的 store 与它不匹配。
+    WrongStore {
+        expected: StoreId,
+        found: StoreId,
+    },
+    /// 行 factory 返回 `Err`；拟议行已释放，旧行映射保留。
+    FactoryFailed(Box<MountError>),
+    /// 行 factory panic；拟议行已释放，旧行映射保留。
+    FactoryPanicked(PanicInfo),
+    /// 结构 staging 的 factory 尝试写入；写入门已拒绝，拟议结构不提交。
+    StructureWriteRejected {
+        operation: &'static str,
+    },
+    Delivery(&'static str),
+    /// Delivery 批次收尾运行的焦点/blur 处理器返回 `Err`，或批次内排队
+    /// Intent 的嵌套 turn 报告 `HandlerFailed`；批次报告保留原始
+    /// [`HandlerError`]，与 turn 报告的 `HandlerFailed` 同源。
+    HandlerFailed(HandlerError),
+    /// Delivery 批次收尾运行的焦点/blur 处理器 panic，或批次内排队 Intent
+    /// 的嵌套 turn 报告 `HandlerPanicked`。
+    HandlerPanicked(PanicInfo),
+    /// Delivery 批次收尾的处理器/请求预算耗尽，或批次内排队 Intent 的
+    /// 嵌套 turn 预算超限。
+    BudgetExceeded,
+    /// Delivery 批次收尾的 cleanup 回调 panic；释放链已经继续，报告保留
+    /// panic 消息与位置。turn 报告里写作 `CleanupPanicked`。
+    CleanupPanicked(PanicInfo),
+    Component(&'static str),
+    Setup(&'static str),
+    /// 用户闭包 panic 已被 contain；运行时状态已恢复，调用方可继续。
+    ///
+    /// containment 依赖 `panic = "unwind"` 构建。
+    Panic(PanicInfo),
+}
+
+impl MountError {
+    pub const fn missing_prop(name: &'static str) -> Self {
+        Self::MissingProp(name)
+    }
+}
+
+impl fmt::Display for MountError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::MissingProp(name) => write!(f, "missing component prop `{name}`"),
+            Self::Context { operation, phase } => {
+                write!(f, "{operation} is not allowed during {phase:?}")
+            }
+            Self::Field(error) => write!(f, "{error}"),
+            Self::Read(fault) => write!(f, "{fault}"),
+            Self::DuplicateKey => f.write_str("duplicate For key before interface publication"),
+            Self::DuplicateHandler(kind) => write!(f, "duplicate `{kind}` handler on one element"),
+            Self::Write(error) => write!(f, "{error}"),
+            Self::Store(error) => write!(f, "{error}"),
+            Self::Creation(error) => write!(f, "reactive creation rejected: {error}"),
+            Self::WrongStore { expected, found } => write!(
+                f,
+                "For rows belong to store {found:?}, expected {expected:?}"
+            ),
+            Self::FactoryFailed(error) => write!(f, "For row factory failed: {error}"),
+            Self::FactoryPanicked(panic) => write!(f, "For row factory panicked: {panic}"),
+            Self::StructureWriteRejected { operation } => {
+                write!(
+                    f,
+                    "structure staging rejected {operation} during a structure turn"
+                )
+            }
+            Self::Delivery(message) => f.write_str(message),
+            Self::HandlerFailed(error) => write!(f, "handler failed: {error}"),
+            Self::HandlerPanicked(panic) => write!(f, "handler panicked: {panic}"),
+            Self::BudgetExceeded => f.write_str("turn budget exhausted"),
+            Self::CleanupPanicked(panic) => write!(f, "cleanup panicked: {panic}"),
+            Self::Component(label) => write!(f, "component {label} rejected its mount"),
+            Self::Setup(message) => f.write_str(message),
+            Self::Panic(panic) => write!(f, "{panic}"),
+        }
+    }
+}
+
+impl std::error::Error for MountError {}
+
+impl From<FieldError> for MountError {
+    fn from(error: FieldError) -> Self {
+        Self::Field(error)
+    }
+}
+
+impl From<ReadFault> for MountError {
+    fn from(fault: ReadFault) -> Self {
+        Self::Read(fault)
+    }
+}
+
+impl From<WriteError> for MountError {
+    fn from(error: WriteError) -> Self {
+        Self::Write(error)
+    }
+}
+
+impl From<StoreError> for MountError {
+    fn from(error: StoreError) -> Self {
+        Self::Store(error)
+    }
+}
+
+impl From<CreationError> for MountError {
+    fn from(error: CreationError) -> Self {
+        Self::Creation(error)
+    }
+}
+
+/// 运行时阶段；挂载期、绑定期、memo 计算、事件派发与任务交付各有独立规则。
+///
+/// 这是 runtime 的执行阶段，不是 [`zenui_core::Phase`] 的事务阶段：后者描述
+/// 模型事务的开始与提交，不能与本类型互换。
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Phase {
+    Idle,
+    Setup,
+    Binding,
+    Memo,
+    Event,
+    Delivery,
+}
+
+/// Signal/Memo 创建被拒绝的 typed 原因。
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum CreationError {
+    /// 当前线程没有安装 ZenUI runtime；显式 owner 的创建入口返回它，
+    /// 隐式入口在同样情形下仍是调用契约 panic。
+    NoRuntime,
+    /// 隐式创建需要当前 owner；事件处理器与 `menu_state` 回调没有当前
+    /// owner。任务交付把任务 owner 设为当前 owner，因此走
+    /// [`CreationError::ForbiddenPhase`] 而不是本变体。memo 计算按发生位置
+    /// 区分：flush 期间的计算没有 owner，返回本变体；挂载作用域内（例如
+    /// 结构 factory 读取 memo）的计算仍有 owner，返回 `ForbiddenPhase`。
+    NoOwner { phase: Phase },
+    /// 当前 owner 存在，但该阶段不允许隐式创建：memo 计算（挂载作用域内
+    /// 仍有当前 owner，例如结构 factory 读取 memo）与任务交付（任务 owner
+    /// 被设为当前 owner）。事件处理器没有当前 owner，走
+    /// [`CreationError::NoOwner`] 而不是本变体。需要资源时用
+    /// `signal_in`/`memo_in` 显式给出 owner。
+    ForbiddenPhase { phase: Phase },
+    /// owner cleanup 正在运行；创建被拒绝（写入另按 Context 错误上报）。
+    Cleanup,
+    /// 显式 `Owner` 属于另一个 runtime。
+    WrongRuntime,
+    /// 显式 `Owner` 已释放；旧 owner 身份不能把资源挂到新 owner 上。
+    StaleOwner,
+}
+
+impl fmt::Display for CreationError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::NoRuntime => {
+                f.write_str("Signal/Memo creation requires an installed ZenUI runtime")
+            }
+            Self::NoOwner { phase } => {
+                write!(
+                    f,
+                    "Signal/Memo creation requires an owner (phase {phase:?})"
+                )
+            }
+            Self::ForbiddenPhase { phase } => write!(
+                f,
+                "Signal/Memo creation is not allowed during {phase:?}; use signal_in/memo_in with an explicit Owner"
+            ),
+            Self::Cleanup => {
+                f.write_str("Signal/Memo creation is not allowed during owner cleanup")
+            }
+            Self::WrongRuntime => f.write_str("the owner belongs to another ZenUI Runtime"),
+            Self::StaleOwner => f.write_str("the owner has already been released"),
+        }
+    }
+}
+
+impl std::error::Error for CreationError {}
+
+/// 行字段读取失败的 typed 原因。
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum FieldError {
+    /// Todo accessor 记录的业务键已不存在；键以 [`RowKey`] 保留，
+    /// 与旧 `TodoId` 的 `raw()` 值相同。
+    Missing(RowKey),
+    /// 通用行身份已删除或代际失效。
+    MissingRow(RowId),
+    /// 该 Store 的 schema 未注册这个字段。
+    UnknownField { store: StoreId, field: FieldId },
+}
+
+impl fmt::Display for FieldError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Missing(id) => write!(f, "row {} is no longer live", id.raw()),
+            Self::MissingRow(row) => write!(f, "row {row:?} is no longer live"),
+            Self::UnknownField { store, field } => {
+                write!(f, "store {store:?} has no field {}", field.index())
+            }
+        }
+    }
+}
+
+impl std::error::Error for FieldError {}
+
+/// 写事务、字段写入与上下文门拒绝的 typed 原因。
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum WriteError {
+    Fatal(Fatal),
+    Rejected(ValueError),
+    /// Todo accessor 记录的业务键已不存在；键以 [`RowKey`] 保留。
+    Missing(RowKey),
+    /// 通用行 Store 拒绝的写事务（重复键、键变更、非法顺序等）。
+    Model(StoreError),
+    Context {
+        operation: &'static str,
+        phase: Phase,
+    },
+}
+
+impl fmt::Display for WriteError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Fatal(error) => write!(f, "{error}"),
+            Self::Rejected(error) => write!(f, "{error}"),
+            Self::Missing(id) => write!(f, "row {} is no longer live", id.raw()),
+            Self::Model(error) => write!(f, "{error}"),
+            Self::Context { operation, phase } => {
+                write!(f, "{operation} is not allowed during {phase:?}")
+            }
+        }
+    }
+}
+
+impl std::error::Error for WriteError {}
+
+impl From<Fatal> for WriteError {
+    fn from(error: Fatal) -> Self {
+        Self::Fatal(error)
+    }
+}
+
+impl From<ValueError> for WriteError {
+    fn from(error: ValueError) -> Self {
+        Self::Rejected(error)
+    }
+}

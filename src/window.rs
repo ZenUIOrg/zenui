@@ -15,46 +15,10 @@ use crate::task::TaskScope;
 use crate::view::{
     HandlerOutcome, IntoHandlerOutcome, KeyEvent, MountError, MountPlan, MountResult,
 };
+use zenui_view::WindowTarget;
 
-/// runtime 全局唯一的窗口激活令牌；可跨线程传递。
-///
-/// `slot` 由 runtime 单调分配且不复用，`generation` 是目录键上的打开代际。
-/// provider 把 `(runtime, activation)` 注入动作请求，UI 线程据此拒绝旧
-/// activation 或其它窗口的竞态动作。
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub struct ActivationId {
-    slot: u32,
-    generation: u32,
-}
-
-impl ActivationId {
-    pub(crate) const fn new(slot: u32, generation: u32) -> Self {
-        Self { slot, generation }
-    }
-
-    /// 打包为 provider 可保存的普通整数。
-    pub const fn to_bits(self) -> u64 {
-        ((self.slot as u64) << 32) | self.generation as u64
-    }
-
-    /// 从 [`ActivationId::to_bits`] 的打包值恢复。
-    pub const fn from_bits(bits: u64) -> Self {
-        Self {
-            slot: (bits >> 32) as u32,
-            generation: bits as u32,
-        }
-    }
-
-    /// runtime 内全局唯一的窗口槽；关闭后永不复用。
-    pub const fn slot(self) -> u32 {
-        self.slot
-    }
-
-    /// 目录键上的打开代际；重新打开递增。
-    pub const fn generation(self) -> u32 {
-        self.generation
-    }
-}
+/// 窗口激活令牌定义位于 `zenui-view`；这里保持 `crate::window::ActivationId` 路径。
+pub use zenui_view::ActivationId;
 
 /// 一次窗口打开的 identity；它不等于目录键，也不保证窗口仍然存活。
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -276,6 +240,15 @@ impl WindowCtx {
     }
 }
 
+impl From<WindowCtx> for EventTarget {
+    fn from(window: WindowCtx) -> Self {
+        Self::Window(WindowTarget::new(
+            window.runtime_id(),
+            window.activation_id(),
+        ))
+    }
+}
+
 /// 一个待决关闭 epoch 的一次性句柄；`Copy` 不能延长期限。
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub struct CloseRequest {
@@ -397,7 +370,10 @@ impl DropEvent {
 
     /// 这次拖放的目标；Drop 只属于窗口 activation，不做 closest-wins。
     pub const fn target(&self) -> EventTarget {
-        EventTarget::Window(self.window)
+        EventTarget::Window(WindowTarget::new(
+            self.window.runtime_id(),
+            self.window.activation_id(),
+        ))
     }
 
     /// 按源顺序读取路径；处理器可以检查后克隆需要保留的部分。

@@ -8,16 +8,16 @@ error[E0277]: the trait bound `String: IntoNode` is not satisfied
   |                                                    required by a bound introduced by this call
   |
 help: the trait `IntoNode` is implemented for `&str`
- --> src/view.rs
+ --> crates/view/src/plan.rs
   |
   | impl IntoNode for &'static str {
   | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
 note: required by a bound in `child`
- --> src/view.rs
+ --> crates/view/src/plan.rs
   |
   | pub fn child(value: impl IntoNode) -> PlanNode {
   |                          ^^^^^^^^ required by this bound in `child`
-help: consider removing this method call, as the receiver has type `zenui::Signal<String>` and `zenui::Signal<String>: IntoNode` trivially holds
+help: consider removing this method call, as the receiver has type `Signal<String>` and `Signal<String>: IntoNode` trivially holds
   |
 5 -     let _: MountResult<MountPlan> = view! { <text>{title.get()}</text> };
 5 +     let _: MountResult<MountPlan> = view! { <text>{title}</text> };

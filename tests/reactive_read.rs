@@ -465,9 +465,10 @@ fn a_missing_field_keeps_the_last_value_and_reports_a_typed_fault() {
         "the last committed boolean stays after the field disappears"
     );
     assert!(
-        report
-            .faults()
-            .contains(&ReadFault::FieldMissing(FieldError::Missing(id))),
+        report.faults().iter().any(|fault| matches!(
+            fault,
+            ReadFault::FieldMissing(FieldError::Missing(missing)) if missing.raw() == id.raw()
+        )),
         "the failed read is reported as a typed fault: {:?}",
         report.faults()
     );
