@@ -81,7 +81,7 @@ UIA provider 排入窗口动作队列的 Node 载荷：Invoke、Toggle、Replace
 _Avoid_: UIA command (when meaning the Node payload), native click
 
 **TurnReport**:
-一次 turn 的公开报告：`TurnOutcome`、错误列表、`RevealFlags` 与 `changed`。`changed` 只在呈现有效变化时为真；宿主据 outcome 决定是否执行原生默认动作，据 reveal 置位显露。`errors` 是本次 turn 的唯一错误通道：元素处理器、窗口命令、拖放、焦点/组合处理器、factory、flush 与预算失败都进入这里；入口错误只表达目标级拒绝。typed 变体包括 `HandlerFailed`/`HandlerPanicked`、`Reactive(ReactiveError)`（context/write/Store/重复 key）、`FactoryFailed`/`FactoryPanicked`、`CleanupPanicked`、`StructureWriteRejected`（受门 API `Signal::set`/Todo `Transaction::finish` 在结构 staging 中被拒绝；通用 `RowStore` 立即写入不在门内）、`FieldFault`、`CloseConfirmationNotShown` 与 `BudgetExceeded`。`TurnError` 标 `#[non_exhaustive]`，下游匹配必须保留通配分支。一次多树 flush 的每个失败树都进入同一份报告，不只第一棵。
+一次 turn 的公开报告：`TurnOutcome`、错误列表、`RevealFlags` 与 `changed`。`changed` 只在呈现有效变化时为真；宿主据 outcome 决定是否执行原生默认动作，据 reveal 置位显露。`errors` 是本次 turn 的唯一错误通道：元素处理器、窗口命令、拖放、焦点/组合处理器、factory、flush 与预算失败都进入这里；入口错误只表达目标级拒绝。typed 变体包括 `HandlerFailed`/`HandlerPanicked`、`Reactive(ReactiveError)`（context/write/Store/重复 key）、`FactoryFailed`/`FactoryPanicked`、`CleanupPanicked`、`StructureWriteRejected`（受门 API `Signal::set`/Todo `Transaction::finish`/通用 `RowStore` 事务在结构 staging 中被拒绝；通用 Store 返回 `StoreError::WriteRejected`，模型保持 pre-write 状态）、`FieldFault`、`CloseConfirmationNotShown` 与 `BudgetExceeded`。`TurnError` 标 `#[non_exhaustive]`，下游匹配必须保留通配分支。一次多树 flush 的每个失败树都进入同一份报告，不只第一棵。
 _Avoid_: event result, frame report
 
 **RuntimeDiagnostic**:

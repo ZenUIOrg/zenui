@@ -799,9 +799,8 @@ pub enum TurnError {
     FactoryFailed(MountError),
     FactoryPanicked(PanicInfo),
     CleanupPanicked(PanicInfo),
-    /// 结构 staging 的受门写入（`Signal::set`、Todo `Transaction::finish`）
-    /// 被拒绝；该写入不改变模型，拟议结构不发布。通用 `RowStore` 的立即
-    /// 写入不经过写入门，同一 turn 里仍可能提交。
+    /// 结构 staging 的受门写入（`Signal::set`、Todo `Transaction::finish`
+    /// 与通用 `RowStore` 事务）被拒绝；该写入不改变模型，拟议结构不发布。
     StructureWriteRejected,
     /// 绑定读取失败；最后已提交值保留。
     FieldFault(ReadFault),

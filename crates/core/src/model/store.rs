@@ -30,6 +30,13 @@ pub enum StoreError {
     Busy,
     /// arena 无法再分配行身份。
     Exhausted,
+    /// 当前线程安装了模型写入门，并且这次提交发生在结构 staging 或刷新期
+    /// 绑定阶段。事务在应用任何操作之前被拒绝：Store 保持提交前状态，提交
+    /// 观察者不运行。核心模型不认识运行时，门由 [`install_write_gate`] 安装。
+    WriteRejected {
+        /// 被拒绝的写入入口，例如 `RowStore::insert`。
+        operation: &'static str,
+    },
 }
 
 impl fmt::Display for StoreError {
@@ -49,11 +56,54 @@ impl fmt::Display for StoreError {
             Self::KeyChanged(id) => write!(f, "update changed the business key of {id:?}"),
             Self::Busy => f.write_str("the store already has an active transaction"),
             Self::Exhausted => f.write_str("the row arena is exhausted"),
+            Self::WriteRejected { operation } => {
+                write!(f, "{operation} is not allowed during structure staging")
+            }
         }
     }
 }
 
 impl std::error::Error for StoreError {}
+
+/// 模型写入门：在事务应用之前询问当前线程是否允许写入。
+///
+/// 参数是写入入口的名字（`RowStore::insert` 等）；返回 `true` 表示这次写入
+/// 必须被拒绝。运行时在结构 staging 与刷新期绑定阶段安装门，通用模型本身
+/// 不认识 UI 阶段；没有安装门时写入总是允许。
+pub type WriteGate = Rc<dyn Fn(&'static str) -> bool>;
+
+thread_local! {
+    static WRITE_GATE: RefCell<Option<WriteGate>> = const { RefCell::new(None) };
+}
+
+/// 安装模型写入门；返回的 guard 在 drop 时恢复之前安装的门。
+///
+/// 嵌套安装按 LIFO 恢复，与运行时线程上下文的嵌套一致。门只在安装它的
+/// 线程上生效。
+#[must_use = "the guard restores the previous write gate when dropped"]
+pub struct WriteGateGuard {
+    previous: Option<WriteGate>,
+}
+
+impl Drop for WriteGateGuard {
+    fn drop(&mut self) {
+        let previous = self.previous.take();
+        WRITE_GATE.with(|cell| {
+            cell.replace(previous);
+        });
+    }
+}
+
+/// 为当前线程安装模型写入门；返回的 guard 恢复之前的门。
+pub fn install_write_gate(gate: WriteGate) -> WriteGateGuard {
+    let previous = WRITE_GATE.with(|cell| cell.replace(Some(gate)));
+    WriteGateGuard { previous }
+}
+
+/// 当前线程的写门是否拒绝这次写入；记录由门自己完成。
+fn write_rejected(operation: &'static str) -> bool {
+    WRITE_GATE.with(|cell| cell.borrow().as_ref().is_some_and(|gate| gate(operation)))
+}
 
 /// 行字段的类型擦除读取器：`(RowId, FieldId)` → 克隆快照；行或字段不存在返回 `None`。
 pub type ErasedFieldRead = Box<dyn Fn(RowId, FieldId) -> Option<Box<dyn std::any::Any>>>;
@@ -256,10 +306,28 @@ impl<R: Row> Store<R> {
     }
 
     /// 一次原子事务：闭包返回 `Ok` 时提交，返回 `Err` 或 panic 时回滚。
+    ///
+    /// 写入门在当前线程拒绝写入时（结构 staging 或刷新期绑定阶段），事务在
+    /// 运行闭包之前返回 [`StoreError::WriteRejected`]；Store 不进入活动事务，
+    /// 草稿与 arena 预留都不发生。
     pub fn transaction<T, E>(
         &self,
         f: impl FnOnce(&mut Tx<'_, R>) -> Result<T, E>,
     ) -> Result<(T, Commit<R>), TransactionError<E>> {
+        self.transaction_named("RowStore::transaction", f)
+    }
+
+    /// 具名事务：入口名字进入 [`StoreError::WriteRejected`]，供诊断区分。
+    fn transaction_named<T, E>(
+        &self,
+        operation: &'static str,
+        f: impl FnOnce(&mut Tx<'_, R>) -> Result<T, E>,
+    ) -> Result<(T, Commit<R>), TransactionError<E>> {
+        if write_rejected(operation) {
+            return Err(TransactionError::Store(StoreError::WriteRejected {
+                operation,
+            }));
+        }
         if self.inner.active.replace(true) {
             return Err(TransactionError::Store(StoreError::Busy));
         }
@@ -285,7 +353,7 @@ impl<R: Row> Store<R> {
     }
 
     pub fn insert(&self, row: R) -> Result<(RowId, ChangeSet), StoreError> {
-        self.transaction(|tx| tx.insert(row))
+        self.transaction_named("RowStore::insert", |tx| tx.insert(row))
             .map(|(id, commit)| (id, commit.into_changes()))
             .map_err(TransactionError::into_store_error)
     }
@@ -295,19 +363,19 @@ impl<R: Row> Store<R> {
     /// 相等写入返回空 [`ChangeSet`]，但提交观察者仍会在 [`Commit::updated`]
     /// 中看到这行：应用确实处理过它。
     pub fn update(&self, id: RowId, change: impl FnOnce(&mut R)) -> Result<ChangeSet, StoreError> {
-        self.transaction(|tx| tx.update(id, change))
+        self.transaction_named("RowStore::update", |tx| tx.update(id, change))
             .map(|((), commit)| commit.into_changes())
             .map_err(TransactionError::into_store_error)
     }
 
     pub fn remove(&self, id: RowId) -> Result<ChangeSet, StoreError> {
-        self.transaction(|tx| tx.remove(id))
+        self.transaction_named("RowStore::remove", |tx| tx.remove(id))
             .map(|((), commit)| commit.into_changes())
             .map_err(TransactionError::into_store_error)
     }
 
     pub fn reorder(&self, order: &[RowId]) -> Result<ChangeSet, StoreError> {
-        self.transaction(|tx| tx.reorder(order))
+        self.transaction_named("RowStore::reorder", |tx| tx.reorder(order))
             .map(|((), commit)| commit.into_changes())
             .map_err(TransactionError::into_store_error)
     }

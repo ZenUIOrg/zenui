@@ -24,5 +24,5 @@ pub use row::{FieldDef, FilterSpec, Row, RowKey, Schema, SchemaBuilder, SchemaEr
 pub use rows::{RowSet, RowSetData, Rows};
 pub use store::{
     Commit, CommitObserver, ErasedFieldRead, ErasedStoreLiveness, Store, StoreError,
-    TransactionError, Tx,
+    TransactionError, Tx, WriteGate, WriteGateGuard, install_write_gate,
 };
