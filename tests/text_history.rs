@@ -225,7 +225,7 @@ fn a_typed_word_undoes_as_one_step_and_the_next_word_is_separate() {
     assert_eq!(value(&app, "editor"), "");
     assert_eq!(
         edit_state(&app, "editor"),
-        (0, 0, Some((0, 0)), None),
+        (0, 0, None, None),
         "the run restores the state before typing started"
     );
     assert_eq!(inputs.get(), 13, "each undo dispatches exactly once");
@@ -349,7 +349,7 @@ fn cjk_and_emoji_typing_coalesce_by_scalar() {
     assert_eq!(value(&app, "editor"), "");
     assert_eq!(
         edit_state(&app, "editor"),
-        (0, 0, Some((0, 0)), None),
+        (0, 0, None, None),
         "a non-BMP emoji is one scalar"
     );
     app.redo_node(editor).expect("redo the whole run");

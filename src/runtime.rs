@@ -943,8 +943,11 @@ impl TurnReport {
     /// 焦点/失焦/遍历命令不采样写入证据，只按已提交帧差异报告；其 handler
     /// 对纯文本/属性内容的写入因此不在报告范围内，见 #434。
     /// 直接 caret/selection 原语（`set_caret_node`/
-    /// `set_selection_node`/`select_all_node`）仍报告 `reveal` 而 `changed`
-    /// 保持 `false`，见 #433。
+    /// `set_selection_node`/`select_all_node`）同样按提交判定：编辑位置真的
+    /// 变化并推进了树 revision 时置位——已提交的文本帧包含未聚焦输入的
+    /// caret/anchor/selection，因此不持焦点的输入也按同一提交规则报告；
+    /// 等位重复写入、夹取到当前位置与空输入的 select_all 不提交也不置位。
+    /// `reveal` 仍只来自焦点元素的本地探针。
     pub const fn changed(&self) -> bool {
         self.changed
     }
@@ -13797,21 +13800,30 @@ impl Runtime {
             let LocalState::TextInput(editor) = state.element_local(element) else {
                 unreachable!("require_editable_text_input validated the input");
             };
-            editor.caret != focus || editor.anchor != anchor || editor.selection != selection
+            // 折叠选择的 `None` 与 `Some((c, c))` 是同一位置：已提交文本帧
+            // （`TextFrame`）也这样归一化，按位置比较才不会把编码差异当成变化。
+            let stored = editor.selection.filter(|(start, end)| start != end);
+            let placed = selection.filter(|(start, end)| start != end);
+            editor.caret != focus || editor.anchor != anchor || stored != placed
         };
-        set_local_selection(state.element_local_mut(element), anchor, focus);
+        // 等位重复写入不改本地帧：否则未提交的 selection 编码会在之后任何
+        // 一次同树提交重建快照时随它发布，成为本 turn 没有报告过的变化。
+        if changed {
+            set_local_selection(state.element_local_mut(element), anchor, focus);
+        }
         if let LocalState::TextInput(editor) = state.element_local_mut(element) {
             editor.history.break_run();
         }
-        // 直接 selection 原语不经过 refresh；只有编辑状态真的变化时才提交
-        // revision，原位重复的选择通知不是有效变化。
+        // 直接 selection 原语不经过 refresh；只有编辑位置真的变化、且这次
+        // 提交推进了 revision，宿主可见的文本帧才变了。等位重复写入不提交，
+        // 也不报告变化。
+        let mut report = TurnReport::default();
         if changed {
             state.mark_element_changed(element);
-            if let Some(key) = key {
-                state.commit_tree_revision(key);
+            if key.is_some_and(|key| state.commit_tree_revision(key)) {
+                report.mark_changed();
             }
         }
-        let mut report = TurnReport::default();
         if let (Some(key), Some(before)) = (key, reveal_before) {
             let after = state.reveal_probe(key);
             report.set_reveal(RevealProbe::diff(&before, &after));
