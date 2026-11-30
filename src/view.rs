@@ -32,6 +32,10 @@ pub(crate) fn take_binding_evaluations() -> u64 {
     BINDING_EVALUATIONS.with(|count| count.replace(0))
 }
 
+/// 挂载、factory 与结构结算的 typed 失败。
+///
+/// 非穷尽：新增运行时阶段会带来新的失败模式；下游匹配必须保留通配分支。
+#[non_exhaustive]
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub enum MountError {
     MissingProp(&'static str),

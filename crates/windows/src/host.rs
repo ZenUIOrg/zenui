@@ -412,6 +412,9 @@ pub enum HostDiagnosticKind {
     /// `MemoValueBinding`（后者的 `suggestion()` 给出 Signal 写法），以及
     /// 排队窗口/会话请求的 `WindowRequestFailed` 与
     /// `CloseConfirmationNotShown`。
+    ///
+    /// `RuntimeDiagnostic` 实现 `Display`，输出自包含的英文开发者消息；
+    /// `MemoValueBinding` 的修复建议附在消息末尾，与 `suggestion()` 同源。
     Runtime(RuntimeDiagnostic),
 }
 
@@ -1299,7 +1302,7 @@ impl Host {
     /// （`WindowError::Mount(MountError::Creation(_))`）：窗口没有打开，
     /// 调用方需要知道原因。排队窗口请求、会话动作与 quit 由运行时在结算时
     /// 记录 [`RuntimeDiagnostic::WindowRequestFailed`]，不经过
-    /// [`cleanup_channel_error`]；只有显式 [`Host::close`] 与托盘恢复仍用它
+    /// `cleanup_channel_error`；只有显式 [`Host::close`] 与托盘恢复仍用它
     /// 把 cleanup 通道的契约错误降级为窗口诊断。
     ///
     /// 失败的挂载也可能在释放 owner 时产生诊断（例如 cleanup panic）；
@@ -21368,6 +21371,16 @@ mod tests {
                     )
             }),
             "the over-threshold For is observable through the public sink: {diagnostics:?}"
+        );
+        let runtime_diagnostic = diagnostics
+            .iter()
+            .find_map(|diagnostic| diagnostic.runtime())
+            .expect("the runtime diagnostic is present");
+        assert_eq!(
+            runtime_diagnostic.to_string(),
+            "For mounted 1001 rows without a declared row-height; every row is mounted eagerly \
+             (the warning threshold is 1000)",
+            "the public sink exposes a displayed, self-contained developer message"
         );
         assert!(
             host.take_diagnostics().is_empty(),

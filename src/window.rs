@@ -926,6 +926,11 @@ impl fmt::Display for CatalogError {
 
 impl std::error::Error for CatalogError {}
 
+/// 窗口生命周期入口的 typed 失败。
+///
+/// 非穷尽：窗口能力与 containment 策略继续增加失败模式；下游匹配必须保留
+/// 通配分支。
+#[non_exhaustive]
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub enum WindowError {
     /// headless 边界不执行该能力；返回错误而不是空成功。
