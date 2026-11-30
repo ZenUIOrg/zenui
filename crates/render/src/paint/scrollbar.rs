@@ -3,7 +3,7 @@
 //! 滚动条不是呈现快照元素，也没有 Node ID：它只由 viewport、内容范围、已应用
 //! 偏移与最大偏移推导。GPU 绘制与宿主命中测试消费同一份几何（ADR-0010）。
 
-use crate::geometry::{Point, Rect, Viewport};
+use crate::layout::geometry::{Point, Rect, Viewport};
 
 /// 覆盖在滚动根右侧的滚动条：固定宽度的轨道与按比例缩放的 thumb。
 #[derive(Clone, Copy, Debug, PartialEq)]

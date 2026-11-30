@@ -1,0 +1,613 @@
+//! 从 presentation snapshot 构建平台无关的场景。
+//!
+//! 子模块按职责拆分：`build` 构建 Taffy 树与样式输入，`layout` 完成重排并发射
+//! 元素几何，`style` 解析 intrinsic 与声明，`interaction` 携带宿主交互环境，
+//! `view` 跟踪每个树的呈现视图。
+
+mod build;
+mod error;
+mod interaction;
+mod layout;
+mod style;
+mod view;
+
+pub use error::SceneError;
+pub use interaction::{InteractionPaths, SceneEnv};
+pub use style::ResolvedStyle;
+pub use view::{PresentationApply, PresentationView};
+
+use zenui_presentation::{NodeId, PresentationSnapshot, SnapshotElement};
+
+use crate::assets::{TextAssetError, TextAssets};
+use crate::layout::geometry::{Point, Rect, Viewport};
+use crate::paint::Scrollbar;
+use crate::text::{CharRange, TextShaper};
+
+/// 场景缓存键：快照 revision、宿主环境代际与交互路径代际。
+///
+/// 三者独立：外观走快照 revision，系统偏好/DPI/滚动/焦点 modality 走环境
+/// 代际，hover/press/focus 路径走交互代际。快照未变时环境变化仍必须重建
+/// 场景与无障碍几何。
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct SceneKey {
+    snapshot_revision: u64,
+    env_generation: u64,
+    interaction_generation: u64,
+}
+
+impl SceneKey {
+    /// 由构建本次场景的三个代际组成。
+    pub const fn new(
+        snapshot_revision: u64,
+        env_generation: u64,
+        interaction_generation: u64,
+    ) -> Self {
+        Self {
+            snapshot_revision,
+            env_generation,
+            interaction_generation,
+        }
+    }
+
+    /// 构建本次场景的已发布快照 revision。
+    pub const fn snapshot_revision(self) -> u64 {
+        self.snapshot_revision
+    }
+
+    /// 构建本次场景时的宿主环境代际。
+    pub const fn env_generation(self) -> u64 {
+        self.env_generation
+    }
+
+    /// 构建本次场景时的交互路径代际。
+    pub const fn interaction_generation(self) -> u64 {
+        self.interaction_generation
+    }
+}
+
+/// 一个已提交元素的绝对逻辑几何与内建视觉。
+#[derive(Clone, Debug)]
+pub struct SceneElement {
+    id: NodeId,
+    tag: &'static str,
+    rect: Rect,
+    visual: Visual,
+    resolved: ResolvedStyle,
+    disabled: bool,
+    hovered: bool,
+    pointer_pressed: bool,
+    focused: bool,
+    text: Vec<TextRun>,
+    caret_stops: Option<Vec<CaretStop>>,
+}
+
+/// 显示文本的一个字符边界；`value_index` 已换算回编辑器的字符偏移。
+#[derive(Clone, Copy, Debug)]
+struct CaretStop {
+    value_index: usize,
+    caret: Rect,
+}
+
+impl SceneElement {
+    /// 稳定的 Node ID；重新挂载才产生新身份。
+    pub const fn id(&self) -> NodeId {
+        self.id
+    }
+
+    /// 已提交的 intrinsic 名称。
+    pub const fn tag(&self) -> &'static str {
+        self.tag
+    }
+
+    /// 绝对逻辑矩形，包含边框盒。
+    pub const fn rect(&self) -> Rect {
+        self.rect
+    }
+
+    /// 后端应绘制的内建视觉。
+    pub const fn visual(&self) -> Visual {
+        self.visual
+    }
+
+    /// class 声明解析后的绘制值。
+    pub const fn resolved_style(&self) -> ResolvedStyle {
+        self.resolved
+    }
+
+    /// 该元素在快照中是否 disabled。
+    pub const fn disabled(&self) -> bool {
+        self.disabled
+    }
+
+    /// 该元素是否持有快照焦点。
+    pub const fn focused(&self) -> bool {
+        self.focused
+    }
+
+    /// 该元素是否是 `SceneEnv` 里当前悬停的节点。
+    pub const fn hovered(&self) -> bool {
+        self.hovered
+    }
+
+    /// 该元素是否是 `SceneEnv` 里当前按住的节点。
+    pub const fn pointer_pressed(&self) -> bool {
+        self.pointer_pressed
+    }
+
+    /// 绘制在该元素盒内的文本 run，包含按钮标题等裸文本子节点。
+    ///
+    /// 元素完全在 viewport 外时为空；几何和样式仍可查询。
+    pub fn text(&self) -> &[TextRun] {
+        &self.text
+    }
+
+    /// 文本输入内离 `point` 最近的字符边界；其他元素返回 `None`。
+    ///
+    /// 组合中的 preedit 不属于 value，落在 preedit 内的点击夹到组合起点。
+    pub fn caret_index(&self, point: Point) -> Option<usize> {
+        let stops = self.caret_stops.as_ref()?;
+        stops
+            .iter()
+            .min_by(|left, right| {
+                caret_distance(left.caret, point).total_cmp(&caret_distance(right.caret, point))
+            })
+            .map(|stop| stop.value_index)
+    }
+
+    /// 值偏移处的 caret 几何；组合窗口用它对齐 preedit 起点。
+    pub fn caret_at_value(&self, value_index: usize) -> Option<Rect> {
+        self.caret_stops
+            .as_ref()?
+            .iter()
+            .filter(|stop| stop.value_index == value_index)
+            .map(|stop| stop.caret)
+            .min_by(|left, right| left.x.total_cmp(&right.x))
+    }
+}
+
+fn caret_distance(caret: Rect, point: Point) -> f32 {
+    let dx = point.x - caret.x;
+    let dy = if point.y < caret.y {
+        caret.y - point.y
+    } else if point.y > caret.bottom() {
+        point.y - caret.bottom()
+    } else {
+        0.0
+    };
+    dx * dx + dy * dy
+}
+
+/// 后端为该元素绘制哪一种内建视觉。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Visual {
+    /// `view` 与 `form` 容器。
+    Container,
+    /// `text` 元素；内容在 [`SceneElement::text`]。
+    Text,
+    /// `button`；`pressed` 来自 `aria:pressed`。
+    Button {
+        /// 该按钮当前是否处于按下/选中状态。
+        pressed: bool,
+    },
+    /// `checkbox`；盒是绝对逻辑几何中的 16×16 方块。
+    Checkbox {
+        /// 已提交的勾选状态。
+        checked: bool,
+    },
+    /// `text-input`；文本、caret 与 selection 反映本地编辑状态。
+    TextInput,
+}
+
+/// 一个已整形的绝对坐标 glyph run。
+#[derive(Clone, Debug)]
+pub struct TextRun {
+    font: parley::FontData,
+    font_size: f32,
+    normalized_coords: Vec<i16>,
+    baseline: f32,
+    glyphs: Vec<PositionedGlyph>,
+}
+
+impl TextRun {
+    pub(crate) fn new(
+        font: parley::FontData,
+        font_size: f32,
+        normalized_coords: Vec<i16>,
+        baseline: f32,
+        glyphs: Vec<PositionedGlyph>,
+    ) -> Self {
+        Self {
+            font,
+            font_size,
+            normalized_coords,
+            baseline,
+            glyphs,
+        }
+    }
+
+    /// 该 run 使用的字体句柄。
+    pub const fn font(&self) -> &parley::FontData {
+        &self.font
+    }
+
+    /// 该 run 的字号（逻辑像素）。
+    pub const fn font_size(&self) -> f32 {
+        self.font_size
+    }
+
+    /// 可变字体的 normalized coords。
+    pub fn normalized_coords(&self) -> &[i16] {
+        &self.normalized_coords
+    }
+
+    /// run 的基线绝对 y 坐标。
+    pub const fn baseline(&self) -> f32 {
+        self.baseline
+    }
+
+    /// 绝对坐标下的已定位字形。
+    pub fn glyphs(&self) -> &[PositionedGlyph] {
+        &self.glyphs
+    }
+}
+
+/// 绝对逻辑坐标下的一个字形。
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct PositionedGlyph {
+    /// 字体内的 glyph ID。
+    pub id: u32,
+    /// 字形原点的绝对 x 坐标。
+    pub x: f32,
+    /// 字形原点的绝对 y 坐标。
+    pub y: f32,
+    /// 该字形的前进宽度。
+    pub advance: f32,
+}
+
+/// 本地文本编辑状态的几何装饰。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DecorationKind {
+    /// 输入获得焦点时的 caret。
+    Caret,
+    /// 非折叠 selection 的高亮。
+    Selection,
+    /// 组合中 preedit 的下划线。
+    PreeditUnderline,
+}
+
+/// caret、selection 或 preedit 下划线的一角。
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Decoration {
+    node: NodeId,
+    kind: DecorationKind,
+    rect: Rect,
+}
+
+impl Decoration {
+    /// 装饰所属的文本输入。
+    pub const fn node(self) -> NodeId {
+        self.node
+    }
+
+    /// 装饰类别。
+    pub const fn kind(self) -> DecorationKind {
+        self.kind
+    }
+
+    /// 装饰的绝对逻辑矩形。
+    pub const fn rect(self) -> Rect {
+        self.rect
+    }
+}
+
+/// 跨多次场景构建复用的文本布局缓存。
+///
+/// 一个 UI 线程持有一个实例即可。缓存按文本、字号、字重与断行宽度存储
+/// Parley layout；快照或指针瞬态变化时只重新整形真正变化的文本。
+pub struct SceneCache {
+    shaper: TextShaper,
+}
+
+impl SceneCache {
+    /// 创建一个空的文本布局缓存。
+    #[must_use]
+    pub fn new() -> Self {
+        Self {
+            shaper: TextShaper::new(),
+        }
+    }
+
+    /// 用应用提供的字体与分词语料创建文本布局缓存。
+    ///
+    /// 字体在构造期注册并校验；空字节、非字体容器、没有可用家族、未注册的主家族
+    /// 或回退家族都返回 typed error，不会推迟到绘制。默认不启用系统回退：已配置
+    /// 字体覆盖的文本不会改用系统字体。
+    ///
+    /// # Errors
+    ///
+    /// 资产不满足 [`TextAssets`] 的约定时返回 [`TextAssetError`]。
+    pub fn with_text_assets(assets: TextAssets) -> Result<Self, TextAssetError> {
+        Ok(Self {
+            shaper: TextShaper::with_assets(assets)?,
+        })
+    }
+}
+
+impl Default for SceneCache {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// 一个窗口化 `For` 的行带几何；宿主据此把滚动偏移换算成挂载窗口（ADR-0011）。
+///
+/// `top` 是行带内容顶端的场景布局坐标（不含滚动偏移），`row_height` 是
+/// 已解析的逻辑点行高。行带总高度恒为 `total_rows × row_height`，与当前
+/// 挂载了哪些行无关。
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SceneRowBand {
+    key: u64,
+    top: f32,
+    row_height: f32,
+    first_row: usize,
+    total_rows: usize,
+}
+
+impl SceneRowBand {
+    /// 跨快照稳定的行带键；用于 [`crate::Scene::row_bands`] 与运行时窗口更新。
+    pub const fn key(self) -> u64 {
+        self.key
+    }
+
+    /// 行带内容顶端的场景布局坐标；不随滚动偏移改变。
+    pub const fn top(self) -> f32 {
+        self.top
+    }
+
+    /// 已解析的统一行槽高度（逻辑点）。
+    pub const fn row_height(self) -> f32 {
+        self.row_height
+    }
+
+    /// 当前已挂载的起始行。
+    pub const fn first_row(self) -> usize {
+        self.first_row
+    }
+
+    /// 完整行数。
+    pub const fn total_rows(self) -> usize {
+        self.total_rows
+    }
+}
+
+/// 一次完整重排的结果；几何都是逻辑像素与绝对坐标。
+#[derive(Clone, Debug)]
+pub struct Scene {
+    /// 构建这份场景的缓存键；快照 revision、环境代际与交互路径代际。
+    key: SceneKey,
+    viewport: Viewport,
+    content_extent: Rect,
+    scroll_offset: i32,
+    max_scroll_offset: i32,
+    elements: Vec<SceneElement>,
+    /// 与视口相交的元素在 `elements` 中的下标，按绘制顺序。
+    ///
+    /// 绘制与命中只遍历这份索引；`elements` 仍保留全部已提交元素，供
+    /// Node 查询与未来的辅助功能树使用。
+    visible: Vec<u32>,
+    /// 窗口化 `For` 的行带几何，保持挂载顺序。
+    row_bands: Vec<SceneRowBand>,
+    decorations: Vec<Decoration>,
+    caret_visible: bool,
+}
+
+impl Scene {
+    /// 用默认环境完整重排一次快照；没有指针瞬态与交互路径。
+    pub fn build(snapshot: &PresentationSnapshot, viewport: Viewport) -> Result<Self, SceneError> {
+        Self::build_with(
+            snapshot,
+            viewport,
+            &SceneEnv::default(),
+            &InteractionPaths::default(),
+        )
+    }
+
+    /// 用宿主提供的呈现环境与交互路径完整重排一次快照。
+    ///
+    /// 每次调用都重新构建 Taffy 树，Node ID 原样保留；请求的偏移会夹到内容
+    /// 范围，实际值见 [`Scene::scroll_offset`]。`env.hovered/pressed` 是内建
+    /// 视觉的派生值；路径为空时按单个节点处理，非空时 `hover:`/`active:`
+    /// 条件对路径内任意元素成立。
+    pub fn build_with(
+        snapshot: &PresentationSnapshot,
+        viewport: Viewport,
+        env: &SceneEnv,
+        paths: &InteractionPaths,
+    ) -> Result<Self, SceneError> {
+        let mut cache = SceneCache::new();
+        Self::build_cached(snapshot, viewport, env, paths, &mut cache)
+    }
+
+    /// 与 [`Scene::build_with`] 相同，但复用调用方持有的文本布局缓存。
+    ///
+    /// 适合消息循环中的重复构建：未变化的文本不需要重新整形。缓存只影响
+    /// 构建耗时，不改变场景几何、字形或快照语义。
+    pub fn build_cached(
+        snapshot: &PresentationSnapshot,
+        viewport: Viewport,
+        env: &SceneEnv,
+        paths: &InteractionPaths,
+        cache: &mut SceneCache,
+    ) -> Result<Self, SceneError> {
+        build::Builder::new(snapshot, *env, paths).build(viewport, cache)
+    }
+
+    /// 构建这份场景的缓存键：快照 revision、环境代际与交互路径代际。
+    pub const fn cache_key(&self) -> SceneKey {
+        self.key
+    }
+
+    /// 构建该场景的 viewport；scale 未参与布局。
+    pub const fn viewport(&self) -> Viewport {
+        self.viewport
+    }
+
+    /// 滚动前的内容范围：原点是 `(0, 0)`，宽度等于 viewport 宽度，高度是
+    /// 合成根按像素对齐后的高度且不小于 viewport 高度。
+    pub const fn content_extent(&self) -> Rect {
+        self.content_extent
+    }
+
+    /// 场景实际采用的滚动偏移；请求值已夹到内容范围。
+    pub const fn scroll_offset(&self) -> i32 {
+        self.scroll_offset
+    }
+
+    /// 最大可用滚动偏移：内容高度减 viewport 高度，向下取整且不小于 0。
+    pub const fn max_scroll_offset(&self) -> i32 {
+        self.max_scroll_offset
+    }
+
+    /// 覆盖在视口右缘的滚动条几何；内容能够滚动且 thumb 短于轨道时才存在。
+    ///
+    /// 由 viewport、内容范围、已应用偏移与最大偏移推导，不新增元素或快照
+    /// 属性，也不改变布局与 Node ID。thumb 高度按 viewport/content 比例缩放
+    /// 且最小 24 逻辑像素；轨道短于最小 thumb 或 thumb 会填满轨道的退化视口
+    /// 不绘制。GPU 绘制与宿主命中测试使用同一份几何。
+    pub fn scrollbar(&self) -> Option<Scrollbar> {
+        Scrollbar::from_metrics(
+            self.viewport,
+            self.content_extent,
+            self.scroll_offset,
+            self.max_scroll_offset,
+        )
+    }
+
+    /// 是否绘制 caret；几何在 `decorations` 中保留，供 IME 定位使用。
+    pub const fn caret_visible(&self) -> bool {
+        self.caret_visible
+    }
+
+    /// caret 闪烁或组合期间隐藏绘制，但不影响 caret 几何查询。
+    pub const fn set_caret_visible(&mut self, visible: bool) {
+        self.caret_visible = visible;
+    }
+
+    /// 已提交元素，按绘制顺序（先序），几何已按滚动偏移平移。
+    ///
+    /// viewport 外的元素仍在列表中并保留几何，但不生成 glyph run 与 caret
+    /// stops；窗口变大、滚动或内容移动后按新 viewport 重新生成。
+    pub fn elements(&self) -> &[SceneElement] {
+        &self.elements
+    }
+
+    /// 按 Node ID 查找场景元素；离屏元素同样可查询。
+    pub fn node(&self, id: NodeId) -> Option<&SceneElement> {
+        self.elements.iter().find(|element| element.id == id)
+    }
+
+    /// 与视口相交的元素，按绘制顺序；离屏元素只存在于 [`Scene::elements`]。
+    ///
+    /// 索引在场景构建时一次算好，绘制与命中都不再扫描全部已提交元素。
+    pub fn visible_elements(&self) -> impl Iterator<Item = &SceneElement> {
+        self.visible
+            .iter()
+            .map(|index| &self.elements[*index as usize])
+    }
+
+    /// 窗口化 `For` 的行带几何，保持呈现顺序；没有窗口化 `For` 时为空。
+    pub fn row_bands(&self) -> &[SceneRowBand] {
+        &self.row_bands
+    }
+
+    /// 最上层命中：后绘制的元素优先，半开区间。
+    ///
+    /// `point` 是场景坐标；视口外的点始终返回 `None`，即使平移后的内容
+    /// 几何覆盖该点。视口内的点只可能落在与视口相交的元素上，因此只扫描
+    /// 可见索引，结果与全量反向扫描一致。
+    pub fn hit_test(&self, point: Point) -> Option<NodeId> {
+        let viewport = Rect::new(0.0, 0.0, self.viewport.width(), self.viewport.height());
+        if !viewport.contains(point) {
+            return None;
+        }
+        self.visible
+            .iter()
+            .rev()
+            .map(|index| &self.elements[*index as usize])
+            .find(|element| element.rect.contains(point))
+            .map(SceneElement::id)
+    }
+
+    /// 按绘制顺序排列的文本编辑装饰。
+    pub fn decorations(&self) -> &[Decoration] {
+        &self.decorations
+    }
+
+    /// 某个文本输入当前的 caret 矩形（只有聚焦时才存在）。
+    pub fn caret(&self, node: NodeId) -> Option<Rect> {
+        self.decorations
+            .iter()
+            .find(|decoration| decoration.node == node && decoration.kind == DecorationKind::Caret)
+            .map(|decoration| decoration.rect)
+    }
+}
+
+/// 把显示文本的字符偏移换算回编辑器 value 的字符偏移。
+///
+/// preedit 的长度与被替换的组合区间无关：显示文本是
+/// `value[..start] + preedit + value[end..]`。preedit 之前的偏移不变，
+/// 之后按 `end + (display - preedit.end)` 平移；preedit 内部（含空
+/// preedit 的插入点）的点击夹到组合起点，preedit 末尾映射到 `end`。
+fn value_index(
+    display_index: usize,
+    preedit: Option<CharRange>,
+    composition: Option<(usize, usize)>,
+) -> usize {
+    let (Some(preedit), Some((start, end))) = (preedit, composition) else {
+        return display_index;
+    };
+    if display_index < preedit.start() {
+        display_index
+    } else if display_index > preedit.end() {
+        end + (display_index - preedit.end())
+    } else if display_index == preedit.end() && preedit.end() > preedit.start() {
+        end
+    } else {
+        start
+    }
+}
+
+/// 组合中的显示文本在 value 的 base range 插入 preedit；运行时让 caret
+/// 落在 preedit 末尾，因此起点由 caret 反推。
+fn display_text(element: &SnapshotElement) -> (String, Option<CharRange>, Option<(usize, usize)>) {
+    let value = element.text_value().unwrap_or("");
+    let Some(edit) = element.edit() else {
+        return (value.to_owned(), None, None);
+    };
+    let Some(preedit) = edit.preedit() else {
+        return (value.to_owned(), None, None);
+    };
+    let chars = value.chars().count();
+    let preedit_chars = preedit.chars().count();
+    let (start, end) = edit
+        .composition()
+        .unwrap_or((edit.caret().saturating_sub(preedit_chars), edit.caret()));
+    let start = start.min(chars);
+    let end = end.max(start).min(chars);
+    let mut display = String::with_capacity(value.len() + preedit.len());
+    display.push_str(&value[..byte_at(value, start)]);
+    display.push_str(preedit);
+    display.push_str(&value[byte_at(value, end)..]);
+    (
+        display,
+        Some(CharRange::new(start, start + preedit_chars)),
+        Some((start, end)),
+    )
+}
+
+fn byte_at(value: &str, char_offset: usize) -> usize {
+    value
+        .char_indices()
+        .nth(char_offset)
+        .map_or(value.len(), |(byte, _)| byte)
+}

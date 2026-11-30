@@ -12,9 +12,9 @@ use parley::{
 };
 use taffy::prelude::{AvailableSpace, Size as TaffySize};
 
-use crate::geometry::{Point, Rect};
+use crate::assets::{TextAssetError, TextAssets};
+use crate::layout::geometry::{Point, Rect};
 use crate::scene::{PositionedGlyph, TextRun};
-use crate::text_assets::{TextAssetError, TextAssets};
 
 /// 正文与控件的默认字号；所有几何使用逻辑像素。
 pub(crate) const FONT_SIZE: f32 = 14.0;
@@ -34,6 +34,18 @@ impl TextStyle {
         size: FONT_SIZE,
         weight: FONT_WEIGHT,
     };
+}
+
+/// Taffy 文本 leaf 的测量上下文：文本内容与整形样式。
+pub(crate) struct TextContext {
+    pub(crate) text: String,
+    pub(crate) style: TextStyle,
+}
+
+impl TextContext {
+    pub(crate) fn new(text: String, style: TextStyle) -> Self {
+        Self { text, style }
+    }
 }
 
 /// 显示文本中的字符范围；构造时规范化顺序。
