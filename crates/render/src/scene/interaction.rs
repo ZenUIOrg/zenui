@@ -1,0 +1,234 @@
+//! 场景的交互环境与逐帧命中路径。
+//!
+//! [`SceneEnv`] 是宿主拥有的呈现环境（指针瞬态、滚动偏移、文本缩放与高对比度）；
+//! [`InteractionPaths`] 把最深命中节点到根的路径带进样式条件。两者都不进入快照。
+
+use std::sync::Arc;
+
+use zenui_presentation::NodeId;
+
+/// 宿主拥有的呈现环境；不属于 presentation snapshot。
+///
+/// `Default` 表示没有指针、指针输入方式，滚动偏移为 0，文本缩放 100%：
+/// hover 与 active 都不命中。滚动偏移是每个窗口 activation 持续的呈现状态，
+/// 不随指针瞬态清除。文本缩放只影响文本与由字号派生的几何，不改变显示 DPI。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SceneEnv {
+    hovered: Option<NodeId>,
+    pressed: Option<NodeId>,
+    focus_visible: bool,
+    scroll_offset: i32,
+    text_scale_percent: u16,
+    high_contrast: bool,
+    env_generation: u64,
+}
+
+impl Default for SceneEnv {
+    fn default() -> Self {
+        Self {
+            hovered: None,
+            pressed: None,
+            focus_visible: false,
+            scroll_offset: 0,
+            text_scale_percent: 100,
+            high_contrast: false,
+            env_generation: 0,
+        }
+    }
+}
+
+impl SceneEnv {
+    /// 命中测试的最上层元素；容器也可以被命中，只有控件会使用它。
+    pub const fn with_hovered(mut self, node: Option<NodeId>) -> Self {
+        self.hovered = node;
+        self
+    }
+
+    /// 指针当前按住的节点。
+    pub const fn with_pressed(mut self, node: Option<NodeId>) -> Self {
+        self.pressed = node;
+        self
+    }
+
+    /// 焦点是否来自键盘输入。
+    pub const fn with_focus_visible(mut self, focus_visible: bool) -> Self {
+        self.focus_visible = focus_visible;
+        self
+    }
+
+    /// 宿主请求的逻辑像素滚动偏移；正值让内容向上移动。
+    ///
+    /// 场景构建时把它夹到 `[0, max_scroll_offset]`，并通过
+    /// [`super::Scene::scroll_offset`] 报告实际采用的值。
+    pub const fn with_scroll_offset(mut self, offset: i32) -> Self {
+        self.scroll_offset = offset;
+        self
+    }
+
+    /// 辅助功能文本缩放百分比；有效范围 100–225，越界值回退到 100。
+    ///
+    /// 缩放改变字号、行高与 `em` 解析，进而改变测量、caret/selection 几何、
+    /// 命中与滚动范围；固定 `px` 长度仍是逻辑像素。
+    pub const fn with_text_scale_percent(mut self, percent: u16) -> Self {
+        self.text_scale_percent = match percent {
+            100..=225 => percent,
+            _ => 100,
+        };
+        self
+    }
+
+    /// 当前悬停的节点。
+    pub const fn hovered(self) -> Option<NodeId> {
+        self.hovered
+    }
+
+    /// 当前按住的节点。
+    pub const fn pressed(self) -> Option<NodeId> {
+        self.pressed
+    }
+
+    /// 焦点是否来自键盘输入。
+    pub const fn focus_visible(self) -> bool {
+        self.focus_visible
+    }
+
+    /// 宿主请求的滚动偏移；场景构建前可能超出内容范围。
+    pub const fn scroll_offset(self) -> i32 {
+        self.scroll_offset
+    }
+
+    /// 辅助功能文本缩放百分比。
+    pub const fn text_scale_percent(self) -> u16 {
+        self.text_scale_percent
+    }
+
+    /// 系统高对比度开关；不进入快照，宿主据此选择覆盖调色板。
+    pub const fn with_high_contrast(mut self, high_contrast: bool) -> Self {
+        self.high_contrast = high_contrast;
+        self
+    }
+
+    /// 本窗口的系统高对比度状态。
+    pub const fn high_contrast(self) -> bool {
+        self.high_contrast
+    }
+
+    /// 每个窗口独立的环境代际；系统偏好、DPI、滚动或焦点 modality 变化时
+    /// 由宿主递增。它不是树 revision，也不进入快照。
+    pub const fn with_env_generation(mut self, generation: u64) -> Self {
+        self.env_generation = generation;
+        self
+    }
+
+    /// 本窗口的环境代际。
+    pub const fn env_generation(self) -> u64 {
+        self.env_generation
+    }
+}
+
+/// 逐帧交互路径：最深命中节点 → 根。
+///
+/// `hover:`/`active:` 条件对路径内任意元素成立，因此整行 hover 不需要给
+/// 每个子节点声明样式。路径不进入快照或响应式图；`generation` 在路径变化时
+/// 由宿主递增，与快照 revision 和环境代际一起构成场景缓存键。
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct InteractionPaths {
+    hover_path: Arc<[NodeId]>,
+    press_path: Arc<[NodeId]>,
+    focus_path: Arc<[NodeId]>,
+    generation: u64,
+}
+
+impl InteractionPaths {
+    /// 由三条“最深节点 → 根”的路径构造；`generation` 由宿主维护。
+    pub fn new(
+        hover_path: impl Into<Arc<[NodeId]>>,
+        press_path: impl Into<Arc<[NodeId]>>,
+        focus_path: impl Into<Arc<[NodeId]>>,
+        generation: u64,
+    ) -> Self {
+        Self {
+            hover_path: hover_path.into(),
+            press_path: press_path.into(),
+            focus_path: focus_path.into(),
+            generation,
+        }
+    }
+
+    /// 推进路径代际；路径内容不变时用于让缓存键失效。
+    pub const fn with_generation(mut self, generation: u64) -> Self {
+        self.generation = generation;
+        self
+    }
+
+    /// 最深命中节点到根的路径；空表示没有 hover。
+    pub fn hover_path(&self) -> &[NodeId] {
+        &self.hover_path
+    }
+
+    /// press 目标到根的路径；空表示没有 press。
+    pub fn press_path(&self) -> &[NodeId] {
+        &self.press_path
+    }
+
+    /// 焦点节点到根的路径；空表示没有焦点。
+    pub fn focus_path(&self) -> &[NodeId] {
+        &self.focus_path
+    }
+
+    /// 最深命中节点，驱动内建 hover 视觉。
+    pub fn hovered(&self) -> Option<NodeId> {
+        self.hover_path.first().copied()
+    }
+
+    /// press 目标，驱动内建按下视觉。
+    pub fn pressed(&self) -> Option<NodeId> {
+        self.press_path.first().copied()
+    }
+
+    /// 焦点节点。
+    pub fn focused(&self) -> Option<NodeId> {
+        self.focus_path.first().copied()
+    }
+
+    /// 路径代际；路径内容变化时由宿主递增。
+    pub const fn generation(&self) -> u64 {
+        self.generation
+    }
+}
+
+/// hover 条件是否命中该元素：路径非空时对路径内任意元素成立。
+pub(super) fn hovered_path_contains(env: &SceneEnv, paths: &InteractionPaths, id: NodeId) -> bool {
+    if paths.hover_path().is_empty() {
+        env.hovered() == Some(id)
+    } else {
+        paths.hover_path().contains(&id)
+    }
+}
+
+/// active 条件是否命中该元素：路径非空时对路径内任意元素成立。
+pub(super) fn press_path_contains(env: &SceneEnv, paths: &InteractionPaths, id: NodeId) -> bool {
+    if paths.press_path().is_empty() {
+        env.pressed() == Some(id)
+    } else {
+        paths.press_path().contains(&id)
+    }
+}
+
+/// 内建 hover 视觉只落在最深命中节点。
+pub(super) fn hovered_self(env: &SceneEnv, paths: &InteractionPaths, id: NodeId) -> bool {
+    if paths.hover_path().is_empty() {
+        env.hovered() == Some(id)
+    } else {
+        paths.hovered() == Some(id)
+    }
+}
+
+/// 内建按下视觉只落在 press 目标本身。
+pub(super) fn pressed_self(env: &SceneEnv, paths: &InteractionPaths, id: NodeId) -> bool {
+    if paths.press_path().is_empty() {
+        env.pressed() == Some(id)
+    } else {
+        paths.pressed() == Some(id)
+    }
+}
