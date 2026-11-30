@@ -1,0 +1,11 @@
+//! render 场景 harness：场景构建、presentation delta 追赶、文本资产与分词。
+//!
+//! 子模块保留原顶层集成目标的用例与断言。GPU 用例共享显示与合成资源，
+//! 仍单独留在 `tests/gpu.rs`，在 `E:/zenui-test.lock` 下串行运行。
+
+#![allow(dead_code, unused_braces)]
+
+mod presentation_view;
+mod scene;
+mod segmentation;
+mod text_assets;

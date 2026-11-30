@@ -8,7 +8,7 @@ An application supplies segmentation data through Parley's own `DictionaryProvid
 
 The public seam is `RangedBuilder::set_dictionary_provider(Option<&dyn parley::DictionaryProvider>)`, available on the ranged, tree and style-run builders. `parley::DictionaryProvider` is a blanket trait over `icu_provider::DataProvider<SegmenterDictionaryAutoV1> + DataProvider<SegmenterDictionaryExtendedV1>`, so an application implements no ZenUI trait and depends directly on `icu_segmenter` and `icu_provider`. Parley consumes the provider when it builds its word and line segmenters during analysis, before shaping.
 
-`crates/render/tests/segmentation.rs` proves the seam: a counting provider forwards both dictionary markers to `icu_segmenter::provider::Baked`, the layout builder receives it, and constructing a CJK layout observes at least one provider load. The test also pins the version contract: the crate's `icu_segmenter` requirement must stay compatible with Parley's, or the trait implementations no longer match.
+`crates/render/tests/scene/segmentation.rs` proves the seam: a counting provider forwards both dictionary markers to `icu_segmenter::provider::Baked`, the layout builder receives it, and constructing a CJK layout observes at least one provider load. The test also pins the version contract: the crate's `icu_segmenter` requirement must stay compatible with Parley's, or the trait implementations no longer match.
 
 ## Considered options
 

@@ -58,8 +58,8 @@
 ## 证据等级与边界
 
 - **可见自动驱动（本页）：** 真实可见 HWND、真实 shell 文件对话框、宿主默认原生 presenter、真实窗口过程、UIAutomation 操作与 `PrintWindow` 像素。不是人工操作；不证明用户注视下的 DWM 合成、z-order 或被其它窗口遮挡时的表现。
-- **隐藏 smoke 与 CI WARP：** `crates/windows/tests/file_dialog.rs` 用注入 presenter 覆盖 anchor/options、嵌套消息、worker 唤醒、FIFO、隐藏宿主 `Unsupported` 与失效锚点；`crates/windows/tests/hidden_smoke.rs` 覆盖宿主关闭；`tests/file_picker.rs` 覆盖运行时请求/所有权/恰好一次完成。它们是路由与协议证据，不是原生验收。
-- **headless 导入：** `crates/demo/tests/import.rs` 用 fake host 完成与临时文件覆盖行解析、计数、取消、读取/UTF-8 错误、以及主窗口关闭后的应用所有权导入；这不是原生窗口证据。
+- **隐藏 smoke 与 CI WARP：** `crates/windows/tests/file_dialog.rs` 用注入 presenter 覆盖 anchor/options、嵌套消息、worker 唤醒、FIFO、隐藏宿主 `Unsupported` 与失效锚点；`crates/windows/tests/hidden_smoke.rs` 覆盖宿主关闭；`crates/zenui/tests/app_flow/file_picker.rs` 覆盖运行时请求/所有权/恰好一次完成。它们是路由与协议证据，不是原生验收。
+- **headless 导入：** `crates/demo/tests/demo/import.rs` 用 fake host 完成与临时文件覆盖行解析、计数、取消、读取/UTF-8 错误、以及主窗口关闭后的应用所有权导入；这不是原生窗口证据。
 - **未覆盖：** 真实鼠标键盘与人工视觉确认；100% 缩放；程序化取消已打开的 shell 对话框；拖放与菜单/托盘；初始目录/MRU 策略；多个同时打开的对话框；跨显示器 DPI 与实机 device loss（仍属 #63）。保存与文件夹对话框见 [stage-three 保存与文件夹验收](stage-three-保存与文件夹-验收.md)。
 
 ## 判据对照
@@ -76,7 +76,7 @@
 | 长/Unicode/非 BMP 路径 | 通过 | 步骤 9；`states.txt` 中的完整路径 |
 | 关闭后焦点与输入 | 通过 | 步骤 5；focus/caret 与截图 |
 | 对话框期间 worker 完成 | 通过 | 步骤 3；两次截图与 `changed_pixels=2952` |
-| 应用所有权导入可在 anchor 关闭后完成 | 由 headless 测试覆盖，本页不宣称原生证据 | `crates/demo/tests/import.rs::an_import_can_finish_after_the_main_window_closes` |
+| 应用所有权导入可在 anchor 关闭后完成 | 由 headless 测试覆盖，本页不宣称原生证据 | `crates/demo/tests/demo/import.rs::an_import_can_finish_after_the_main_window_closes` |
 | 隐藏/注入证据不冒充原生验收 | 通过 | 本页「证据等级与边界」；ADR-0005、ADR-0008 |
 
 ## 结论

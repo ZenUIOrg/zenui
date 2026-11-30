@@ -28,7 +28,7 @@ fn trace_matches_golden() {
     let actual = zenui_app::todolist_trace();
     assert_eq!(
         actual, GOLDEN,
-        "headless trace drifted from crates/app/tests/golden/todolist_headless.trace"
+        "headless trace drifted from crates/app/tests/app/golden/todolist_headless.trace"
     );
 }
 

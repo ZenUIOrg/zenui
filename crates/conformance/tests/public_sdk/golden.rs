@@ -1,6 +1,6 @@
 //! 公共 API 的确定性 headless golden trace。
 //!
-//! `crates/app/tests/golden/todolist_headless.trace` 由 `zenui-app` 直接驱动
+//! `crates/app/tests/app/golden/todolist_headless.trace` 由 `zenui-app` 直接驱动
 //! `zenui-core` 的模型运行时生成，包含 `zenui-app` 内部的 `ViewId` 与计数器
 //! 投影；它无法在不依赖 `zenui-app` 内部实现的情况下复现。本 fixture 因此
 //! 用 `zenui` 的公开 Runtime 重写同一 Todo 场景，只记录公开可观察量：已提交
@@ -8,7 +8,7 @@
 //! trace 对齐（增删、完成、过滤、重排），格式与统计口径不同。
 //!
 //! 更新 fixture：以 `UPDATE_GOLDEN=1` 运行本测试会重写
-//! `tests/golden/todolist_public.trace`，随后不带该变量重跑以验证。
+//! `tests/public_sdk/golden/todolist_public.trace`，随后不带该变量重跑以验证。
 
 #![allow(unused_braces)]
 
@@ -144,14 +144,14 @@ fn golden_trace_matches_the_fixture() {
     if std::env::var_os("UPDATE_GOLDEN").is_some() {
         let path = concat!(
             env!("CARGO_MANIFEST_DIR"),
-            "/tests/golden/todolist_public.trace"
+            "/tests/public_sdk/golden/todolist_public.trace"
         );
         std::fs::write(path, &actual).expect("write the golden fixture");
         return;
     }
     assert_eq!(
         actual, GOLDEN,
-        "the public-API golden trace drifted from tests/golden/todolist_public.trace"
+        "the public-API golden trace drifted from tests/public_sdk/golden/todolist_public.trace"
     );
 }
 
