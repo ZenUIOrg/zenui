@@ -5,15 +5,8 @@ use zenui_core::Filter;
 
 use crate::runtime::State;
 
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum Phase {
-    Idle,
-    Setup,
-    Binding,
-    Memo,
-    Event,
-    Delivery,
-}
+/// 运行时阶段定义位于 `zenui-view`；这里只保持 `crate::context::Phase` 路径。
+pub use zenui_view::Phase;
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
 pub(crate) enum DepKey {

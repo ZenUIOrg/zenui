@@ -22,16 +22,16 @@ error[E0277]: the trait bound `bool: IntoAttr` is not satisfied
   |
   = help: the following other types implement trait `IntoAttr`:
             &'static str
+            Signal<String>
+            Signal<bool>
             zenui::Field<String>
             zenui::Field<bool>
             zenui::Memo<String>
             zenui::Memo<bool>
             zenui::Once<&'static str>
-            zenui::Once<String>
-            zenui::Once<bool>
           and $N others
 note: required by a bound in `attr`
- --> src/view.rs
+ --> crates/view/src/plan.rs
   |
   | pub fn attr(name: &'static str, value: impl IntoAttr) -> Attr {
   |                                             ^^^^^^^^ required by this bound in `attr`

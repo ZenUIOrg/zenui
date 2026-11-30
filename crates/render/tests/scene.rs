@@ -1671,7 +1671,7 @@ fn row(index: usize) -> zenui::view::PlanNode {
                 "aria:label",
                 zenui::once(format!("row-{index:03}")),
             )],
-            vec![zenui::view::PlanNode::Text(zenui::view::Read::Once(
+            vec![zenui::view::PlanNode::Text(zenui::view::Read::from(
                 zenui::once(format!("row {index:03}")),
             ))],
         )],

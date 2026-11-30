@@ -16,10 +16,13 @@ use zenui_presentation::NodeRef;
 use zenui_style::{Color, Length, Opacity, Property, StyleValue};
 
 use crate::presentation::SnapshotNode;
-use crate::signal::ReactiveValue;
-use crate::store::TodoId;
+use crate::signal::{Memo, ReactiveValue, Signal};
+use crate::store::Field;
 
-use crate::view::ReadFault;
+use crate::view::{Read, ReadFault, ReadIdentity};
+
+/// 来源与字段身份定义位于 `zenui-view`；这里保持 `crate::node::*` 内部路径。
+pub(crate) use zenui_view::{FieldKey, SourceRef};
 
 /// 一棵已提交树的稳定键；单调分配、不复用。
 #[repr(transparent)]
@@ -542,49 +545,6 @@ impl PartId {
     }
 }
 
-/// 源句柄；runtime 身份 + arena 槽位 + 槽位代际。
-///
-/// 槽位释放后会被新资源复用，代际让旧绑定句柄读不到新占用者。
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub(crate) struct SourceRef {
-    pub(crate) runtime: u32,
-    pub(crate) id: u32,
-    pub(crate) generation: u32,
-}
-
-/// 字段源；值类型由持有它的 `BindingSlot<T>` 决定。
-///
-/// 身份是 `StoreId + RowId + FieldId`，RowId 自带代际：删除后以同一业务键
-/// 重建行会产生新的 RowId，旧句柄读不到新行。`todo` 由 Todo Store 的行身份
-/// 推导，只用于行删除后保留 `FieldError::Missing(TodoId)` 诊断；非 Todo
-/// Store 恒为 `None`，同一存活行经 `Store` 或 `RowView` 得到的键因此相同。
-#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
-pub(crate) struct FieldKey {
-    pub(crate) runtime: u32,
-    pub(crate) store: zenui_core::model::StoreId,
-    pub(crate) row: Option<zenui_core::model::RowId>,
-    pub(crate) field: zenui_core::model::FieldId,
-    pub(crate) todo: Option<TodoId>,
-}
-
-impl FieldKey {
-    pub(crate) const fn new(
-        runtime: u32,
-        store: zenui_core::model::StoreId,
-        row: Option<zenui_core::model::RowId>,
-        field: zenui_core::model::FieldId,
-        todo: Option<TodoId>,
-    ) -> Self {
-        Self {
-            runtime,
-            store,
-            row,
-            field,
-            todo,
-        }
-    }
-}
-
 /// once 来源的诊断 id；不携带值。
 #[repr(transparent)]
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -619,6 +579,127 @@ impl ReadSlot {
             Self::Signal(source) => Some(crate::context::DepKey::Signal(source.id)),
             Self::Memo(source) => Some(crate::context::DepKey::Memo(source.id)),
             Self::Field(key) => Some(crate::context::DepKey::Field(key)),
+        }
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// 测试用：本轮动态绑定求值次数；用于证明同一 binding 每轮最多求值一次。
+    static BINDING_EVALUATIONS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+pub(crate) fn take_binding_evaluations() -> u64 {
+    BINDING_EVALUATIONS.with(|count| count.replace(0))
+}
+
+impl ReadSlot {
+    /// 求值一个动态绑定源；`Static`/`Once` 的值只在挂载时写入，调用方跳过。
+    ///
+    /// `Field` 缺失、已释放的源、memo 毒化与 memo 环都返回 typed fault；
+    /// 绑定槽保留最后已提交值，刷新边界把 fault 记入 `RefreshReport`。
+    pub(crate) fn evaluate<T>(self) -> crate::view::ReadValue<T>
+    where
+        T: BindingValue,
+    {
+        #[cfg(test)]
+        BINDING_EVALUATIONS.with(|count| count.set(count.get() + 1));
+        match self {
+            Self::Static | Self::Once(_) => {
+                unreachable!("a static binding slot is written once at mount")
+            }
+            Self::Signal(source) => match Signal::<T>::from_source(source).try_get_once() {
+                Ok(value) => crate::view::ReadValue::Value(value),
+                Err(fault) => crate::view::ReadValue::Fault(fault),
+            },
+            Self::Memo(source) => match Memo::<T>::from_source(source).try_read_binding() {
+                Ok(value) => crate::view::ReadValue::Value(value),
+                Err(fault) => crate::view::ReadValue::Fault(fault),
+            },
+            Self::Field(key) => match Field::<T>::from_key(key).read_value(false) {
+                Ok(value) => crate::view::ReadValue::Value(value),
+                Err(error) => crate::view::ReadValue::Fault(ReadFault::FieldMissing(error)),
+            },
+        }
+    }
+
+    /// 值绑定的写入尝试代数；静态来源没有写入路径。
+    ///
+    /// Signal/Field 的相等写入也推进它，文本编辑器据此辨认“处理器处理过
+    /// 这次编辑”；普通绑定用 [`ReadSlot::change_epoch`] 跳过相等写入。
+    pub(crate) fn epoch(self, state: &crate::runtime::State) -> Option<u64> {
+        match self {
+            Self::Static | Self::Once(_) => None,
+            Self::Signal(source) => Some(state.source_write_epoch(source)),
+            Self::Memo(source) => Some(state.source_memo_revision(source)),
+            Self::Field(key) => Some(state.field_write_epoch(key)),
+        }
+    }
+
+    /// 来源 memo 是否仍有未结算的脏状态。
+    ///
+    /// 值变化代数只在 memo 完成计算后推进；dirty 但尚未结算的 memo 必须
+    /// 通过绑定求值触发的读取路径补救，不能按代数相等跳过。
+    pub(crate) fn is_dirty(self, state: &crate::runtime::State) -> bool {
+        let Self::Memo(source) = self else {
+            return false;
+        };
+        state.memos.get(source.id as usize).is_none_or(|cell| {
+            cell.disposed || cell.generation != source.generation || cell.dirty || cell.computing
+        }) || state.memo_deps_unsettled(source.id)
+    }
+
+    /// 来源是否已经释放；释放不推进值变化代数，跳过求值前必须单独检查。
+    ///
+    /// 槽位复用后旧来源描述与新槽位代际不一致，同样按已释放处理。
+    pub(crate) fn is_disposed(self, state: &crate::runtime::State) -> bool {
+        match self {
+            Self::Static | Self::Once(_) => false,
+            Self::Signal(source) => state
+                .signals
+                .get(source.id as usize)
+                .is_none_or(|cell| cell.disposed || cell.generation != source.generation),
+            Self::Memo(source) => state
+                .memos
+                .get(source.id as usize)
+                .is_none_or(|cell| cell.disposed || cell.generation != source.generation),
+            Self::Field(_) => false,
+        }
+    }
+
+    /// 值变化代数：只有值真的改变才推进。
+    ///
+    /// 绑定刷新用它判断能否跳过求值；memo 的相等重算不推进 revision，
+    /// 因此下游绑定也不需要重算。
+    pub(crate) fn change_epoch(self, state: &crate::runtime::State) -> Option<u64> {
+        match self {
+            Self::Static | Self::Once(_) => None,
+            Self::Signal(source) => Some(
+                // 槽位复用后旧来源不再对应任何写入代数；按 0 处理，实际
+                // 拦截由 is_disposed 的代际校验完成。
+                if state
+                    .signals
+                    .get(source.id as usize)
+                    .is_none_or(|cell| cell.disposed || cell.generation != source.generation)
+                {
+                    0
+                } else {
+                    state
+                        .write_epochs
+                        .get(&crate::context::DepKey::Signal(source.id))
+                        .copied()
+                        .unwrap_or(0)
+                },
+            ),
+            Self::Memo(source) => Some(state.source_memo_revision(source)),
+            Self::Field(key) => Some(
+                state
+                    .write_epochs
+                    .get(&crate::context::DepKey::Field(key))
+                    .copied()
+                    .unwrap_or(0),
+            ),
         }
     }
 }
@@ -1436,6 +1517,28 @@ pub(crate) enum ConsumerKind {
 }
 
 const _: () = assert!(std::mem::size_of::<ConsumerRef>() == 16);
+
+/// 挂载期把公开读源转成绑定槽。
+///
+/// `Static`/`Once` 的值在这里写入绑定槽的当前值，之后不再求值；动态源只
+/// 保存带 generation 的来源描述。静态值没有依赖，也不注册 `DepKey`。
+pub(crate) fn read_into_binding<T: BindingValue>(
+    read: Read<T>,
+    table: &mut BindingTable,
+) -> BindingRef {
+    match read {
+        Read::Static(value) => table.insert::<T>(ReadSlot::Static, Some(value), None),
+        Read::Once(value) => {
+            let origin = table.once_origin();
+            table.insert::<T>(ReadSlot::Once(origin), Some(value.into_inner()), None)
+        }
+        Read::Dynamic(source) => match source.identity() {
+            ReadIdentity::Signal(source) => table.insert::<T>(ReadSlot::Signal(source), None, None),
+            ReadIdentity::Memo(source) => table.insert::<T>(ReadSlot::Memo(source), None, None),
+            ReadIdentity::Field(key) => table.insert::<T>(ReadSlot::Field(key), None, None),
+        },
+    }
+}
 
 #[cfg(test)]
 mod tests {

@@ -11,13 +11,13 @@ error[E0277]: the trait bound `zenui::Read<zenui::Length>: From<zenui::Color>` i
             `zenui::Read<RowSet>` implements `From<RowSet>`
             `zenui::Read<String>` implements `From<&str>`
             `zenui::Read<String>` implements `From<zenui::Once<&str>>`
+            `zenui::Read<T>` implements `From<Signal<T>>`
             `zenui::Read<T>` implements `From<zenui::Field<T>>`
             `zenui::Read<T>` implements `From<zenui::Memo<T>>`
             `zenui::Read<T>` implements `From<zenui::Once<T>>`
-            `zenui::Read<T>` implements `From<zenui::Signal<T>>`
   = note: required for `zenui::Color` to implement `Into<zenui::Read<zenui::Length>>`
 note: required by a bound in `style_width`
- --> src/view.rs
+ --> crates/view/src/plan.rs
   |
   | pub fn style_width(value: impl Into<Read<Length>>) -> InlineStyle {
   |                                ^^^^^^^^^^^^^^^^^^ required by this bound in `style_width`

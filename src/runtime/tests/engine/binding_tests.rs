@@ -1013,10 +1013,10 @@ fn a_show_mount_turn_evaluates_each_binding_once() {
         "the mount drain reports no tree failure: {:?}",
         report.errors()
     );
-    let _ = crate::view::take_binding_evaluations();
+    let _ = crate::node::take_binding_evaluations();
     app.click_label("open").expect("open the branch");
     assert_eq!(
-        crate::view::take_binding_evaluations(),
+        crate::node::take_binding_evaluations(),
         2,
         "one when evaluation and one text evaluation in the turn"
     );
@@ -1051,10 +1051,10 @@ fn a_for_row_mount_evaluates_nested_triggers_once() {
         "the mount drain reports no tree failure: {:?}",
         report.errors()
     );
-    let _ = crate::view::take_binding_evaluations();
+    let _ = crate::node::take_binding_evaluations();
     app.click_label("seed").expect("seed a row");
     assert_eq!(
-        crate::view::take_binding_evaluations(),
+        crate::node::take_binding_evaluations(),
         2,
         "one ForEach evaluation and one nested when evaluation in the turn"
     );
@@ -2919,14 +2919,14 @@ fn equal_store_writes_do_not_bump_field_or_row_dependencies() {
         store,
         Some(row),
         crate::store::TITLE_FIELD,
-        Some(id),
+        Some(id.key()),
     );
     let completed = crate::node::FieldKey::new(
         runtime,
         store,
         Some(row),
         crate::store::COMPLETED_FIELD,
-        Some(id),
+        Some(id.key()),
     );
     let fields = [DepKey::Field(title), DepKey::Field(completed)];
     let rows = [

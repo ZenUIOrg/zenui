@@ -1120,7 +1120,7 @@ fn a_window_keydown_without_focus_targets_the_window() {
         .expect("window keydown turn");
     assert_eq!(
         target.get(),
-        Some(EventTarget::Window(window)),
+        Some(EventTarget::from(window)),
         "Window is the fallback target only when no node has focus"
     );
     assert!(!report.changed());

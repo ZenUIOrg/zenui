@@ -1,0 +1,18 @@
+[package]
+name = "zenui-view"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+repository.workspace = true
+readme.workspace = true
+rust-version.workspace = true
+description = "Application/macro input contract: mount plans, events and read sources for ZenUI"
+
+[dependencies]
+zenui-core.workspace = true
+zenui-presentation.workspace = true
+zenui-style.workspace = true
+
+[lints]
+workspace = true

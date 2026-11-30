@@ -51,50 +51,10 @@ use crate::window::{
     WindowRole,
 };
 
-/// 路由型输入的来源；指针、键盘、菜单等共享同一套目标校验与错误通道。
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub enum EventSource {
-    Pointer,
-    Keyboard,
-    Menu,
-    Tray,
-    Accessibility,
-    Window,
-}
+/// 事件来源、目标与修饰键定义位于 `zenui-view`；这里保持 `crate::runtime::*` 路径。
+pub use zenui_view::{EventSource, EventTarget, Modifiers};
 
-/// 一次 Intent 的目标；窗口目标携带打开时的 activation。
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub enum EventTarget {
-    Node(NodeId),
-    Window(WindowCtx),
-    App,
-}
-
-impl EventTarget {
-    pub const fn node(self) -> Option<NodeId> {
-        match self {
-            Self::Node(node) => Some(node),
-            Self::Window(_) | Self::App => None,
-        }
-    }
-
-    pub const fn window(self) -> Option<WindowCtx> {
-        match self {
-            Self::Window(window) => Some(window),
-            Self::Node(_) | Self::App => None,
-        }
-    }
-}
-
-impl fmt::Debug for EventTarget {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Node(node) => write!(f, "Node({node:?})"),
-            Self::Window(window) => write!(f, "Window({:?})", window.key),
-            Self::App => f.write_str("App"),
-        }
-    }
-}
+use zenui_view::WindowTarget;
 
 /// 类型化载荷；后续切片的键盘、菜单等 intent 在此扩展。
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -115,42 +75,6 @@ pub enum IntentPayload {
         modifiers: Modifiers,
         repeat: bool,
     },
-}
-
-/// 键盘修饰键快照；指针点击当前只带默认值。
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct Modifiers {
-    shift: bool,
-    control: bool,
-    alt: bool,
-    meta: bool,
-}
-
-impl Modifiers {
-    pub const fn new(shift: bool, control: bool, alt: bool, meta: bool) -> Self {
-        Self {
-            shift,
-            control,
-            alt,
-            meta,
-        }
-    }
-
-    pub const fn shift(self) -> bool {
-        self.shift
-    }
-
-    pub const fn control(self) -> bool {
-        self.control
-    }
-
-    pub const fn alt(self) -> bool {
-        self.alt
-    }
-
-    pub const fn meta(self) -> bool {
-        self.meta
-    }
 }
 
 /// 一个路由型用户意图。
@@ -195,7 +119,10 @@ impl Intent {
     pub const fn activate_window(window: WindowCtx) -> Self {
         Self::new(
             EventSource::Window,
-            EventTarget::Window(window),
+            EventTarget::Window(WindowTarget::new(
+                window.runtime_id(),
+                window.activation_id(),
+            )),
             IntentPayload::Activate,
             Modifiers::new(false, false, false, false),
         )
@@ -281,7 +208,10 @@ impl Intent {
     ) -> Self {
         Self::new(
             EventSource::Keyboard,
-            EventTarget::Window(window),
+            EventTarget::Window(WindowTarget::new(
+                window.runtime_id(),
+                window.activation_id(),
+            )),
             IntentPayload::KeyDown {
                 key,
                 code,
@@ -1091,40 +1021,11 @@ pub(crate) struct Disposal {
     resources: Vec<Resource>,
 }
 
-/// 通用行 Store 的类型擦除读取入口；按 `StoreId` 注册到 runtime。
+/// 通用行 Store 的类型擦除读取入口；定义位于 `zenui-view`。
 ///
 /// `Field<T>` 只保存 `StoreId + RowId + FieldId`，读取都经这里分派回
 /// typed Store，避免运行时依赖具体的 `R`。
-#[derive(Clone)]
-pub(crate) struct StoreReader {
-    read: ErasedFieldRead,
-    alive: Rc<dyn Fn() -> bool>,
-    pub(crate) field_ids: Rc<[FieldId]>,
-}
-
-type ErasedFieldRead = Rc<dyn Fn(RowId, FieldId) -> Option<Box<dyn std::any::Any>>>;
-
-impl StoreReader {
-    pub(crate) fn of<R: Row>(store: zenui_core::model::Store<R>) -> Self {
-        Self {
-            read: Rc::from(store.weak_reader()),
-            alive: Rc::from(store.weak_liveness()),
-            field_ids: store.field_ids().into(),
-        }
-    }
-
-    /// Store 的最后一个句柄是否仍存活；释放后读取器条目可以回收。
-    pub(crate) fn is_live(&self) -> bool {
-        (self.alive)()
-    }
-
-    /// 读取器的诊断字节估算：两个类型擦除闭包 + schema 字段表。
-    fn memory_bytes(&self) -> usize {
-        std::mem::size_of::<Self>()
-            + self.field_ids.len() * std::mem::size_of::<FieldId>()
-            + 4 * std::mem::size_of::<usize>()
-    }
-}
+pub(crate) use zenui_view::StoreReader;
 
 /// 一次字段读取的 typed 结果；区分已删除行与未注册字段。
 pub(crate) enum ModelFieldRead {
@@ -1874,27 +1775,34 @@ impl PendingChanges {
     }
 }
 
-/// 把 Store 的提交累计到当前 runtime 的 `PendingChanges`。
+/// 当前 runtime 的 Store 提交观察者：观察键与记录 `PendingChanges` 的回调。
 ///
-/// 在 `For` 计划挂载时安装（`ForPlan::attach`）。观察者按 runtime 身份
-/// 注册，多个 runtime 可以同时观察同一个 Store；观察者只持弱引用，runtime
-/// 释放后返回 `false`，Store 会把它移除。
-pub(crate) fn observe_store_commits<R: Row>(store: &zenui_core::model::Store<R>) {
-    let Some(state) = context::current_state() else {
-        return;
-    };
+/// 观察者按 runtime 身份注册，多个 runtime 可以同时观察同一个 Store；观察者
+/// 只持弱引用，runtime 释放后返回 `false`，Store 会把它移除。
+fn current_commit_observer() -> Option<(u32, zenui_core::model::CommitObserver)> {
+    let state = context::current_state()?;
     let key = state.borrow().id;
     let pending = Rc::downgrade(&state.borrow().pending);
-    store.set_commit_observer(
+    Some((
         key,
-        Some(Rc::new(move |store, changes, updated| {
+        Rc::new(move |store, changes, updated| {
             let Some(pending) = pending.upgrade() else {
                 return false;
             };
             pending.borrow_mut().record(store, changes, updated);
             true
-        })),
-    );
+        }),
+    ))
+}
+
+/// 把 Store 的提交累计到当前 runtime 的 `PendingChanges`。
+///
+/// 直接持有 Store 的字段句柄在构造时安装；`For` 的挂载路径经
+/// [`crate::view::ForDriver::commit_hook`] 安装同一回调。
+pub(crate) fn observe_store_commits<R: Row>(store: &zenui_core::model::Store<R>) {
+    if let Some((key, observer)) = current_commit_observer() {
+        store.set_commit_observer(key, Some(observer));
+    }
 }
 
 /// 在 State 借用之外执行已摘除 owner 的 cleanup、资源释放与用户值析构。
@@ -3624,10 +3532,34 @@ impl State {
         changed
     }
 
+    /// 按事件目标解析当前 activation 的窗口句柄。
+    ///
+    /// 目标属于另一个 runtime、窗口已关闭或同一目录键已重新打开（activation
+    /// 换新）时返回 `None`；不回退到 nearest-target。
+    fn window_ctx_for_target(&self, target: WindowTarget) -> Option<WindowCtx> {
+        if target.runtime_id() != self.id {
+            return None;
+        }
+        let activation = target.activation_id();
+        let (key, record) = self.windows.iter().find(|(_, record)| {
+            record.id.slot() == activation.slot()
+                && record.id.generation() == activation.generation()
+        })?;
+        Some(WindowCtx::new(
+            self.id,
+            key,
+            record.activation,
+            record.owner,
+            record.id,
+        ))
+    }
+
     /// 窗口/activation 目标仍可接收输入；不做 nearest-target 回退。
-    fn intent_window_usable(&self, window: WindowCtx) -> bool {
-        window.runtime == self.id
-            && self.window_live_in_tree(window)
+    fn intent_window_usable(&self, target: WindowTarget) -> bool {
+        let Some(window) = self.window_ctx_for_target(target) else {
+            return false;
+        };
+        self.window_live_in_tree(window)
             && self.window_is_visible(window.key)
             && !self.close_epochs.contains_key(window.key)
     }
@@ -4385,7 +4317,7 @@ impl State {
         if !reader.field_ids.contains(&field) {
             return ModelFieldRead::UnknownField;
         }
-        match (reader.read)(row, field) {
+        match reader.read(row, field) {
             Some(value) => ModelFieldRead::Value(value),
             None => ModelFieldRead::MissingRow,
         }
@@ -7556,11 +7488,8 @@ fn turn_error_from_mount(error: MountError) -> TurnError {
         MountError::CleanupPanicked(panic) => TurnError::CleanupPanicked(panic),
         // 其余 typed 失败都来自拟议结构（Show/For 分支或行）的挂载；turn
         // 边界按文档的 factory 契约归为 FactoryFailed，并保留内层错误。
-        error @ (MountError::MissingProp(_)
-        | MountError::DuplicateHandler(_)
-        | MountError::Component(_)
-        | MountError::Setup(_)
-        | MountError::Delivery(_)) => TurnError::FactoryFailed(error),
+        // `MountError` 非穷尽，后续阶段新增的变体也走这条兜底。
+        error => TurnError::FactoryFailed(error),
     }
 }
 
@@ -10859,8 +10788,9 @@ impl Runtime {
         // 结构刷新已经处于 Binding，保持原阶段。
         let ambient = with_state(|state| state.phase);
         let _phase = (ambient == Phase::Idle).then(|| PhaseGuard::enter(Phase::Setup));
-        let mut nodes = Vec::with_capacity(plan.nodes.len());
-        for node in plan.nodes {
+        let plan_nodes = plan.into_nodes();
+        let mut nodes = Vec::with_capacity(plan_nodes.len());
+        for node in plan_nodes {
             let result = match node {
                 PlanNode::Children(children) => {
                     match with_owner(parent, || catch_panic(|| children.mount())) {
@@ -10916,7 +10846,7 @@ impl Runtime {
                     let node = state.register_node(NodeKindTag::Text, parent, parent_node);
                     let (binding, source) = {
                         let table = state.nodes.binding_table_mut(tree);
-                        let binding = slot.into_binding(table);
+                        let binding = crate::node::read_into_binding(slot, table);
                         (binding, table.read_slot(binding))
                     };
                     let payload = state.nodes.reserve_text(TextData {
@@ -10983,8 +10913,12 @@ impl Runtime {
                                     let table = state.nodes.binding_table_mut(tree);
                                     let part = table.part_id(BindingPart::Attr(name));
                                     let binding = match value {
-                                        AttrValue::Text(read) => read.into_binding(table),
-                                        AttrValue::Bool(read) => read.into_binding(table),
+                                        AttrValue::Text(read) => {
+                                            crate::node::read_into_binding(read, table)
+                                        }
+                                        AttrValue::Bool(read) => {
+                                            crate::node::read_into_binding(read, table)
+                                        }
                                     };
                                     (part, binding)
                                 };
@@ -11035,9 +10969,15 @@ impl Runtime {
                             let table = state.nodes.binding_table_mut(tree);
                             let part = table.part_id(BindingPart::Style(property));
                             let binding = match slot {
-                                StyleSlot::Color(read) => read.into_binding(table),
-                                StyleSlot::Length(read) => read.into_binding(table),
-                                StyleSlot::Opacity(read) => read.into_binding(table),
+                                StyleSlot::Color(read) => {
+                                    crate::node::read_into_binding(read, table)
+                                }
+                                StyleSlot::Length(read) => {
+                                    crate::node::read_into_binding(read, table)
+                                }
+                                StyleSlot::Opacity(read) => {
+                                    crate::node::read_into_binding(read, table)
+                                }
                             };
                             (part, binding)
                         };
@@ -11233,7 +11173,7 @@ impl Runtime {
                     let tree = state.building_tree_key();
                     let (when, source) = {
                         let table = state.nodes.binding_table_mut(tree);
-                        let when = plan.when.into_binding(table);
+                        let when = crate::node::read_into_binding(plan.when, table);
                         (when, table.read_slot(when))
                     };
                     if let Some(source) = source {
@@ -11289,10 +11229,14 @@ impl Runtime {
                     rows,
                     driver,
                     row_height,
-                    attach,
                 } = plan;
-                // 挂载期安装提交观察者：构造 `ForSource` 可以早于 runtime。
-                attach();
+                // 挂载期安装提交观察者：构造 `ForSource` 可以早于 runtime，
+                // 只有真正挂载的行才需要进入 `PendingChanges`。
+                if let Some((key, observer)) = current_commit_observer() {
+                    driver
+                        .commit_hook()
+                        .set_commit_observer(key, Some(observer));
+                }
                 // 字段句柄按 StoreId 读取；行 factory 运行前完成注册。
                 let reader = driver.store_reader();
                 with_state(|state| state.register_store_reader(store, reader));
@@ -11302,7 +11246,7 @@ impl Runtime {
                         ForRows::Read(read) => {
                             let (binding, source) = {
                                 let table = state.nodes.binding_table_mut(tree);
-                                let binding = read.into_binding(table);
+                                let binding = crate::node::read_into_binding(read, table);
                                 (binding, table.read_slot(binding))
                             };
                             if let Some(source) = source {
@@ -13232,10 +13176,15 @@ impl Runtime {
                         (report, Some(frame))
                     }
                 }
-                EventTarget::Window(window) => {
-                    if !with_state(|state| state.intent_window_usable(window)) {
+                EventTarget::Window(window_target) => {
+                    let window = with_state(|state| {
+                        state
+                            .window_ctx_for_target(window_target)
+                            .filter(|_| state.intent_window_usable(window_target))
+                    });
+                    let Some(window) = window else {
                         return Err(DispatchError::TargetClosed);
-                    }
+                    };
                     let focused =
                         with_state(|state| state.presented_focus_in(TreeSlot::Window(window.key)));
                     // 组合中的按键不进入普通路由与 L4 默认；窗口目标与节点
@@ -13596,7 +13545,7 @@ impl Runtime {
         if self.charge_handler() {
             return Ok(Some(true));
         }
-        key_event.set_current_target(EventTarget::Window(window));
+        key_event.set_current_target(window.into());
         let outcome = catch_panic(|| {
             let mut handler = handler.borrow_mut();
             handler(key_event)

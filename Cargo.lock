@@ -2424,6 +2424,7 @@ dependencies = [
  "zenui-macro",
  "zenui-presentation",
  "zenui-style",
+ "zenui-view",
 ]
 
 [[package]]
@@ -2502,6 +2503,15 @@ dependencies = [
 [[package]]
 name = "zenui-style"
 version = "0.1.0"
+
+[[package]]
+name = "zenui-view"
+version = "0.1.0"
+dependencies = [
+ "zenui-core",
+ "zenui-presentation",
+ "zenui-style",
+]
 
 [[package]]
 name = "zenui-windows"

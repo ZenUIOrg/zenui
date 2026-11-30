@@ -11,58 +11,8 @@ use std::marker::PhantomData;
 use crate::context::Phase;
 use crate::signal::{Memo, ReactiveValue, Signal, memo_in, signal_in};
 
-/// Signal/Memo 创建被拒绝的 typed 原因。
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum CreationError {
-    /// 当前线程没有安装 ZenUI runtime；显式 owner 的创建入口返回它，
-    /// 隐式入口在同样情形下仍是调用契约 panic。
-    NoRuntime,
-    /// 隐式创建需要当前 owner；事件处理器与 `menu_state` 回调没有当前
-    /// owner。任务交付把任务 owner 设为当前 owner，因此走
-    /// [`CreationError::ForbiddenPhase`] 而不是本变体。memo 计算按发生位置
-    /// 区分：flush 期间的计算没有 owner，返回本变体；挂载作用域内（例如
-    /// 结构 factory 读取 memo）的计算仍有 owner，返回 `ForbiddenPhase`。
-    NoOwner { phase: Phase },
-    /// 当前 owner 存在，但该阶段不允许隐式创建：memo 计算（挂载作用域内
-    /// 仍有当前 owner，例如结构 factory 读取 memo）与任务交付（任务 owner
-    /// 被设为当前 owner）。事件处理器没有当前 owner，走
-    /// [`CreationError::NoOwner`] 而不是本变体。需要资源时用
-    /// [`signal_in`]/[`memo_in`] 显式给出 owner。
-    ForbiddenPhase { phase: Phase },
-    /// owner cleanup 正在运行；创建被拒绝（写入另按 Context 错误上报）。
-    Cleanup,
-    /// 显式 `Owner` 属于另一个 runtime。
-    WrongRuntime,
-    /// 显式 `Owner` 已释放；旧 owner 身份不能把资源挂到新 owner 上。
-    StaleOwner,
-}
-
-impl fmt::Display for CreationError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::NoRuntime => {
-                f.write_str("Signal/Memo creation requires an installed ZenUI runtime")
-            }
-            Self::NoOwner { phase } => {
-                write!(
-                    f,
-                    "Signal/Memo creation requires an owner (phase {phase:?})"
-                )
-            }
-            Self::ForbiddenPhase { phase } => write!(
-                f,
-                "Signal/Memo creation is not allowed during {phase:?}; use signal_in/memo_in with an explicit Owner"
-            ),
-            Self::Cleanup => {
-                f.write_str("Signal/Memo creation is not allowed during owner cleanup")
-            }
-            Self::WrongRuntime => f.write_str("the owner belongs to another ZenUI Runtime"),
-            Self::StaleOwner => f.write_str("the owner has already been released"),
-        }
-    }
-}
-
-impl std::error::Error for CreationError {}
+/// 创建拒绝词汇定义位于 `zenui-view`；这里保持 `crate::owner::CreationError` 路径。
+pub use zenui_view::CreationError;
 
 /// owner arena 的公开身份：runtime + slot。
 ///

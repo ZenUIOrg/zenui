@@ -21,7 +21,7 @@ error[E0277]: the trait bound `u8: IntoHandlerOutcome` is not satisfied
   | |_____^ the trait `IntoHandlerOutcome` is not implemented for `u8`
   |
 help: the following other types implement trait `IntoHandlerOutcome`
- --> src/view.rs
+ --> crates/view/src/handler.rs
   |
   |   impl IntoHandlerOutcome for HandlerOutcome {
   |   ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ `HandlerOutcome`
@@ -29,16 +29,18 @@ help: the following other types implement trait `IntoHandlerOutcome`
   |   impl IntoHandlerOutcome for () {
   |   ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ `()`
 ...
-  |   impl<T: 'static> IntoHandlerOutcome for WriteOp<T> {
-  |   ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ `WriteOp<T>`
-...
   | / impl<T, E> IntoHandlerOutcome for Result<T, E>
   | | where
   | |     T: IntoHandlerPayload,
   | |     E: Into<HandlerError>,
   | |__________________________^ `Result<T, E>`
+  |
+ ::: src/store.rs
+  |
+  |   impl<T: 'static> zenui_view::IntoHandlerOutcome for WriteOp<T> {
+  |   ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ `WriteOp<T>`
 note: required by a bound in `on_focus_value`
- --> src/view.rs
+ --> crates/view/src/event.rs
   |
   | pub fn on_focus_value<R>(mut handler: impl FnMut(FocusEvent) -> R + 'static) -> Attr
   |        -------------- required by a bound in this function

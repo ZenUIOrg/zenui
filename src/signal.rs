@@ -1115,7 +1115,7 @@ impl crate::runtime::State {
         field: zenui_core::model::FieldId,
     ) {
         let todo = if store == self.todo_store.id() {
-            self.todo_store.key_of(row)
+            self.todo_store.key_of(row).map(|todo| todo.key())
         } else {
             None
         };
@@ -1287,5 +1287,147 @@ impl crate::runtime::State {
         if self.creation_error.is_none() {
             self.creation_error = Some(error);
         }
+    }
+}
+
+impl<T: ReactiveValue> zenui_view::ReadSource<T> for Signal<T> {
+    fn read_once(&self) -> Result<T, crate::view::ReadFault> {
+        (*self).try_get_once()
+    }
+
+    fn identity(&self) -> zenui_view::ReadIdentity {
+        zenui_view::ReadIdentity::Signal(self.source())
+    }
+}
+
+impl<T: ReactiveValue> zenui_view::ReadSource<T> for Memo<T> {
+    fn read_once(&self) -> Result<T, crate::view::ReadFault> {
+        (*self).try_get_once()
+    }
+
+    fn identity(&self) -> zenui_view::ReadIdentity {
+        zenui_view::ReadIdentity::Memo(self.source())
+    }
+}
+
+impl<T: ReactiveValue> From<Signal<T>> for crate::view::Read<T> {
+    fn from(value: Signal<T>) -> Self {
+        crate::view::Read::dynamic(Rc::new(value))
+    }
+}
+
+impl<T: ReactiveValue> From<Memo<T>> for crate::view::Read<T> {
+    fn from(value: Memo<T>) -> Self {
+        crate::view::Read::dynamic(Rc::new(value))
+    }
+}
+
+impl<T: ReactiveValue> From<Once<T>> for crate::view::Read<T> {
+    fn from(value: Once<T>) -> Self {
+        crate::view::Read::Once(crate::view::OnceRead::new(value.into_inner()))
+    }
+}
+
+impl From<Once<&'static str>> for crate::view::Read<String> {
+    fn from(value: Once<&'static str>) -> Self {
+        crate::view::Read::Once(crate::view::OnceRead::new(value.into_inner().to_owned()))
+    }
+}
+
+impl zenui_view::IntoText for Once<String> {
+    fn into_text(self) -> crate::view::Read<String> {
+        crate::view::Read::Once(crate::view::OnceRead::new(self.into_inner()))
+    }
+}
+
+impl zenui_view::IntoText for Once<&'static str> {
+    fn into_text(self) -> crate::view::Read<String> {
+        crate::view::Read::from(self)
+    }
+}
+
+impl zenui_view::IntoText for Signal<String> {
+    fn into_text(self) -> crate::view::Read<String> {
+        crate::view::Read::from(self)
+    }
+}
+
+impl zenui_view::IntoText for Memo<String> {
+    fn into_text(self) -> crate::view::Read<String> {
+        crate::view::Read::from(self)
+    }
+}
+
+impl zenui_view::IntoAttr for Once<String> {
+    fn into_attr(self) -> crate::view::AttrValue {
+        crate::view::AttrValue::Text(zenui_view::IntoText::into_text(self))
+    }
+}
+
+impl zenui_view::IntoAttr for Once<&'static str> {
+    fn into_attr(self) -> crate::view::AttrValue {
+        crate::view::AttrValue::Text(crate::view::Read::from(self))
+    }
+}
+
+impl zenui_view::IntoAttr for Once<bool> {
+    fn into_attr(self) -> crate::view::AttrValue {
+        crate::view::AttrValue::Bool(crate::view::Read::Once(crate::view::OnceRead::new(
+            self.into_inner(),
+        )))
+    }
+}
+
+impl zenui_view::IntoAttr for Signal<String> {
+    fn into_attr(self) -> crate::view::AttrValue {
+        crate::view::AttrValue::Text(crate::view::Read::from(self))
+    }
+}
+
+impl zenui_view::IntoAttr for Memo<String> {
+    fn into_attr(self) -> crate::view::AttrValue {
+        crate::view::AttrValue::Text(crate::view::Read::from(self))
+    }
+}
+
+impl zenui_view::IntoAttr for Signal<bool> {
+    fn into_attr(self) -> crate::view::AttrValue {
+        crate::view::AttrValue::Bool(crate::view::Read::from(self))
+    }
+}
+
+impl zenui_view::IntoAttr for Memo<bool> {
+    fn into_attr(self) -> crate::view::AttrValue {
+        crate::view::AttrValue::Bool(crate::view::Read::from(self))
+    }
+}
+
+impl zenui_view::IntoNode for Once<String> {
+    fn into_node(self) -> crate::view::PlanNode {
+        crate::view::PlanNode::Text(zenui_view::IntoText::into_text(self))
+    }
+}
+
+impl zenui_view::IntoNode for Once<&'static str> {
+    fn into_node(self) -> crate::view::PlanNode {
+        crate::view::PlanNode::Text(zenui_view::IntoText::into_text(self))
+    }
+}
+
+impl zenui_view::IntoNode for Signal<String> {
+    fn into_node(self) -> crate::view::PlanNode {
+        crate::view::PlanNode::Text(zenui_view::IntoText::into_text(self))
+    }
+}
+
+impl zenui_view::IntoNode for Memo<String> {
+    fn into_node(self) -> crate::view::PlanNode {
+        crate::view::PlanNode::Text(zenui_view::IntoText::into_text(self))
+    }
+}
+
+impl From<crate::runtime::ReactiveError> for zenui_view::HandlerError {
+    fn from(error: crate::runtime::ReactiveError) -> Self {
+        Self::new(error.to_string())
     }
 }
