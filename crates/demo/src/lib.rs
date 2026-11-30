@@ -4,6 +4,8 @@
 //! 依赖只有 `zenui-macro` 与 `zenui-runtime`；宏的 `::zenui::…` 绝对路径由
 //! `extern crate zenui_runtime as zenui` 满足，不引入 facade。本 crate 是
 //! 验证/示例 crate，不属于公共 SDK 的 Tier 1–3，`publish = false`。
+
+#![forbid(unsafe_code)]
 #![allow(
     unused_braces,
     reason = "{} is the intentionally supported event-expression syntax"

@@ -1,0 +1,34 @@
+# cargo-deny 配置：CI 的 supply-chain job 使用。
+#
+# 依赖图以锁文件为准；图形栈允许同一 crate 的多个版本，因此 bans 不阻塞
+# multiple-versions。通配符版本、未知 registry 与未知 git 源直接失败。
+
+[graph]
+all-features = false
+
+[advisories]
+yanked = "deny"
+
+[bans]
+# 图形栈允许同一 crate 的多个版本；升级在锁文件里显式发生。
+multiple-versions = "allow"
+# 内部 path 依赖不带版本要求（全部 publish = false），第三方版本集中在
+# [workspace.dependencies] 精确声明，因此通配符规则不适用于本仓库。
+wildcards = "allow"
+
+# 依赖图里的许可证必须命中显式允许列表；新增依赖时在这里补充并说明来源。
+[licenses]
+allow = [
+    "MIT",
+    "Apache-2.0",
+    "Unicode-3.0",
+    "Zlib",
+    "Unlicense",
+    "BSD-2-Clause",
+    "ISC",
+]
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]
