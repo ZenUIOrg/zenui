@@ -1,13 +1,19 @@
 [package]
 name = "zenui-app"
-version = "0.1.0"
-edition = "2024"
-publish = false
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+repository.workspace = true
+readme.workspace = true
+rust-version.workspace = true
 description = "Deterministic Todo scenarios built on the ZenUI headless Runtime"
-license = "MIT OR Apache-2.0"
 
 [dependencies]
-zenui-core = { path = "../core" }
+zenui-core.workspace = true
+
+[lints]
+workspace = true
 
 [[example]]
 name = "todolist_headless"

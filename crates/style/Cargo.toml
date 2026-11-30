@@ -1,9 +1,13 @@
 [package]
 name = "zenui-style"
-version = "0.1.0"
-edition = "2024"
-publish = false
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+repository.workspace = true
+readme.workspace = true
+rust-version.workspace = true
 description = "Compile-time class vocabulary and typed style declarations for ZenUI"
-license = "MIT OR Apache-2.0"
 
-[dependencies]
+[lints]
+workspace = true

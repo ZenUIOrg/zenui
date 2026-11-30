@@ -7,15 +7,22 @@ version = "0.1.0"
 edition = "2024"
 publish = false
 license = "MIT OR Apache-2.0"
+rust-version = "1.90.0"
 
 [dependencies]
 zenui = { path = "../.." }
 zenui-windows = { path = "../../crates/windows" }
 
 # 与根 workspace 保持一致：开发构建只优化依赖，本地 crate 保留增量编译速度。
-# `tests/workspace_drift.rs` 会在任何 dev-profile 设置或工具链分叉时报错。
+# `tests/workspace_drift.rs` 会在任何 dev/release-profile 设置或工具链分叉时报错。
 [profile.dev.package."*"]
 opt-level = 3
 
 [profile.dev.package.zenui-render]
 opt-level = 2
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+strip = "debuginfo"

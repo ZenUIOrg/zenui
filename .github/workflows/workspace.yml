@@ -122,8 +122,13 @@ jobs:
           test -s LICENSE-APACHE
           echo "cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30  LICENSE-APACHE" | sha256sum -c -
           echo "6dcb1b91cbdf1a59b1762178774951ffb6c59f75761623429c5f0d3f5dca0937  LICENSE-MIT" | sha256sum -c -
-          for manifest in Cargo.toml crates/*/Cargo.toml templates/minimal-app/Cargo.toml; do
+          # 根与模板是独立 workspace，保留字面许可声明；成员统一继承
+          # `[workspace.package]` 的许可，只在清单里写 `license.workspace = true`。
+          for manifest in Cargo.toml templates/minimal-app/Cargo.toml; do
             grep -q '^license = "MIT OR Apache-2.0"$' "$manifest"
+          done
+          for manifest in crates/*/Cargo.toml xtask/Cargo.toml; do
+            grep -q '^license.workspace = true$' "$manifest"
           done
           for doc in README.md templates/minimal-app/README.md docs/SDK/从空目录开始.md docs/SDK/快速开始.md; do
             grep -q 'LICENSE-MIT' "$doc"
