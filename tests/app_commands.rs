@@ -530,3 +530,151 @@ fn a_windowless_todo_delete_releases_the_deferred_write_history() {
     assert_eq!(report.pending_row_purges, 0);
     assert_eq!(report.write_epoch_entries, 3);
 }
+
+/// 有挂载界面时，应用命令的 changed 来自已提交影子；等值重复命令保持沉默。
+#[test]
+fn a_windowed_app_command_reports_the_committed_change_and_no_reveal() {
+    let mut app = Runtime::new();
+    let status = app
+        .setup(|| signal(String::from("idle")))
+        .expect("create the status signal");
+    app.on_app_command("app.write", move |_| status.set(String::from("live")))
+        .expect("register the write command");
+    app.declare_windows(move |catalog| {
+        catalog.window(WindowSpec::new("main").primary(), move |_| {
+            view! { <view><text aria:label="app-status">{status}</text></view> }
+        })?;
+        Ok(())
+    })
+    .expect("declare the window");
+    let main = app.show("main").expect("show main");
+
+    let report = app
+        .dispatch_app_command("app.write", CommandSource::Tray, Some(main))
+        .expect("the command runs");
+    assert!(
+        report.changed(),
+        "the command's rendered write is a committed change"
+    );
+    assert!(
+        !report.reveal().needs_reveal(),
+        "a plain text publish moves no focus, caret or composition"
+    );
+    assert_eq!(text_of(&app, main, "app-status"), "live");
+
+    let equal = app
+        .dispatch_app_command("app.write", CommandSource::Tray, Some(main))
+        .expect("the equal command runs");
+    assert!(
+        !equal.changed(),
+        "an equal committed frame is not a presentation change"
+    );
+}
+
+/// 没有挂载界面时命令写入不产生帧：报告保持未改变，但状态已提交，随后
+/// 打开窗口即可看到。
+#[test]
+fn a_windowless_app_command_reports_no_change_although_it_commits_state() {
+    let mut app = Runtime::new();
+    let status = app
+        .setup(|| signal(String::from("idle")))
+        .expect("create the status signal");
+    app.on_app_command("app.write", move |_| status.set(String::from("live")))
+        .expect("register the write command");
+
+    let report = app
+        .dispatch_app_command("app.write", CommandSource::Tray, None)
+        .expect("the windowless command runs");
+    assert!(
+        !report.changed(),
+        "a write without a mounted tree publishes no frame"
+    );
+    assert!(
+        !report.reveal().needs_reveal(),
+        "a windowless command reveals nothing"
+    );
+
+    app.declare_windows(move |catalog| {
+        catalog.window(WindowSpec::new("main").primary(), move |_| {
+            view! { <view><text aria:label="app-status">{status}</text></view> }
+        })?;
+        Ok(())
+    })
+    .expect("declare the window");
+    let main = app.show("main").expect("show main");
+    assert_eq!(
+        text_of(&app, main, "app-status"),
+        "live",
+        "the windowless command committed the state"
+    );
+
+    let windowed = app
+        .dispatch_app_command("app.write", CommandSource::Tray, Some(main))
+        .expect("the windowed repeat runs");
+    assert!(
+        !windowed.changed(),
+        "the equal follow-up write stays silent"
+    );
+}
+
+/// 应用命令的收尾把焦点从被禁用的输入移走：changed 与 focus reveal 都
+/// 来自已提交影子。
+#[test]
+fn a_windowed_app_command_that_moves_focus_reports_the_committed_focus_reveal() {
+    let mut app = Runtime::new();
+    let (disabled, is_disabled) = app
+        .setup(|| {
+            let disabled = signal(false);
+            let is_disabled = memo(move || disabled.get());
+            (disabled, is_disabled)
+        })
+        .expect("create the disabled signal");
+    app.on_app_command("app.disable", move |_| disabled.set(true))
+        .expect("register the disable command");
+    app.declare_windows(move |catalog| {
+        catalog.window(WindowSpec::new("main").primary(), move |_| {
+            view! {
+                <view>
+                    <text-input aria:label="app-editor" disabled={is_disabled} />
+                    <button aria:label="app-other">"Other"</button>
+                </view>
+            }
+        })?;
+        Ok(())
+    })
+    .expect("declare the window");
+    let main = app.show("main").expect("show main");
+    let editor = app
+        .presentation()
+        .expect("snapshot")
+        .find_label("app-editor")
+        .expect("editor")
+        .id();
+    app.focus_node(editor).expect("focus the editor");
+
+    let report = app
+        .dispatch_app_command("app.disable", CommandSource::Tray, Some(main))
+        .expect("the command runs");
+    assert!(
+        report.changed(),
+        "disabling the focused input commits a new frame"
+    );
+    let reveal = report.reveal();
+    assert!(
+        reveal.focus_changed(),
+        "the committed focus settlement is a focus reveal"
+    );
+    assert!(
+        !reveal.caret_changed(),
+        "focus moved to another element; caret values are not comparable"
+    );
+    assert!(
+        !reveal.composition_changed(),
+        "the command composes nothing"
+    );
+    assert_ne!(
+        app.presentation().expect("snapshot").focus(),
+        Some(editor),
+        "the committed focus left the disabled editor"
+    );
+}
