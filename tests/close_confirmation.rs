@@ -605,6 +605,383 @@ fn escape_deny_attributes_a_confirmation_cleanup_fault_to_the_confirmation() {
     );
 }
 
+/// Deny 焦点恢复故障探针：挂起期间 `disabled` 迫使父窗口焦点结算到相邻
+/// 控件；`armed` 后 `on:focus` 读取一个在 `Phase::Memo` 写入 Signal 的
+/// memo，让恢复焦点的收尾 flush 以 Context fault 失败。初始焦点在 `armed`
+/// 之前，保持干净。
+#[component]
+fn DenyFocusRestoreProbe(
+    armed: Signal<bool>,
+    disabled: Signal<bool>,
+    draft: Signal<String>,
+    focuses: Rc<Cell<u32>>,
+) -> MountResult<MountPlan> {
+    let sink = signal(0_i32);
+    let lazy = memo(move || {
+        sink.set(1);
+        1_i32
+    });
+    let is_disabled = memo(move || disabled.get());
+    view! {
+        <view>
+            <text-input
+                aria:label="main-draft"
+                value={draft}
+                disabled={is_disabled}
+                on:focus={move |_event: FocusEvent| {
+                    focuses.set(focuses.get() + 1);
+                    if armed.get() {
+                        let _ = lazy.get();
+                    }
+                }}
+                on:input={move |value: String| draft.set(value)}
+            />
+            <button aria:label="main-action">"Act"</button>
+            <button aria:label="Disarm" on:click={move || armed.set(false)}>"Disarm"</button>
+        </view>
+    }
+}
+
+/// Deny 焦点恢复故障场景；确认窗口的按钮在挂起期间驱动父窗口的焦点
+/// 结算并武装故障。`confirmation_fault` 让确认窗口 cleanup 同时拒绝一次
+/// 隐式创建并 panic。
+struct DenyFocusRestoreHarness {
+    app: Runtime,
+    main: WindowCtx,
+    /// 最近一次关闭处理器收到的 epoch。
+    epochs: Rc<Cell<u64>>,
+    /// 父窗口 `on:focus` 处理器的运行次数。
+    focuses: Rc<Cell<u32>>,
+}
+
+fn open_deny_focus_restore_fault(confirmation_fault: bool) -> DenyFocusRestoreHarness {
+    let mut app = Runtime::new();
+    let (armed, disabled, draft) = app
+        .setup(|| (signal(false), signal(false), signal(String::new())))
+        .expect("app setup");
+    let epochs = Rc::new(Cell::new(0));
+    let focuses = Rc::new(Cell::new(0));
+    let observed_epochs = epochs.clone();
+    let probe_focuses = focuses.clone();
+    app.declare_windows(move |catalog| {
+        catalog.window(
+            WindowSpec::new("main")
+                .primary()
+                .close_policy(ClosePolicy::Confirm),
+            move |window| {
+                let observed = observed_epochs.clone();
+                let probe_focuses = probe_focuses.clone();
+                window
+                    .on_close(move |event| {
+                        observed.set(event.request().epoch());
+                        window
+                            .request_show("confirm")
+                            .expect("show the confirmation window");
+                        CloseOutcome::Pending
+                    })
+                    .expect("register the close handler");
+                view! {
+                    <DenyFocusRestoreProbe
+                        armed={armed}
+                        disabled={disabled}
+                        draft={draft}
+                        focuses={probe_focuses}
+                    />
+                }
+            },
+        )?;
+        catalog.window(
+            WindowSpec::new("confirm").confirmation_for("main"),
+            move |window| {
+                view! {
+                    <view>
+                        <CloseGroupCleanupFault fault={confirmation_fault} />
+                        <button
+                            aria:label="Suspend edit"
+                            on:click={move || disabled.set(true)}
+                        >"Suspend"</button>
+                        <button
+                            aria:label="Resume edit"
+                            on:click={move || {
+                                disabled.set(false);
+                                armed.set(true);
+                            }}
+                        >"Resume"</button>
+                        <button
+                            aria:label="Escape"
+                            on:click={move || {
+                                window
+                                    .request_close()
+                                    .expect("the confirmation close request denies");
+                            }}
+                        >"Escape"</button>
+                    </view>
+                }
+            },
+        )?;
+        Ok(())
+    })
+    .expect("declare the confirmation catalog");
+    let main = app.show("main").expect("show main");
+    assert!(app.take_diagnostics().is_empty(), "mounting is clean");
+    DenyFocusRestoreHarness {
+        app,
+        main,
+        epochs,
+        focuses,
+    }
+}
+
+impl DenyFocusRestoreHarness {
+    fn open_confirmation(&mut self) -> WindowCtx {
+        self.app
+            .request_close(self.main)
+            .expect("request the close");
+        self.app
+            .windows()
+            .into_iter()
+            .find(|info| info.spec.key() == "confirm")
+            .map(|info| info.window)
+            .expect("the confirmation is open")
+    }
+
+    /// 打开确认窗口，挂起期间禁用再恢复 draft，并武装焦点恢复故障。
+    fn arm_faulty_restore(&mut self) -> WindowCtx {
+        let confirmation = self.open_confirmation();
+        self.app
+            .click_label("Suspend edit")
+            .expect("the suspended refresh settles the parent focus on the neighbour");
+        self.app
+            .click_label("Resume edit")
+            .expect("the draft is re-enabled and the fault armed");
+        confirmation
+    }
+
+    fn deny(&mut self) -> Result<usize, WindowError> {
+        self.app
+            .click_label("Escape")
+            .expect("the confirmation close request denies");
+        self.app.apply_window_requests()
+    }
+
+    fn label_id(&self, label: &str) -> NodeId {
+        self.app
+            .presentation_of(self.main)
+            .expect("snapshot")
+            .find_label(label)
+            .expect("element")
+            .id()
+    }
+}
+
+/// Deny 的焦点恢复在挂起期间被打乱后失败：失败以父窗口归属恰好记录一次，
+/// 不重复也不记到确认窗口；父窗口保持打开、可见且可交互，确认窗口被释放，
+/// 未发布的焦点移动由 [`Runtime::restore_unpublished_focus`] 回滚到移动前的
+/// 控件。
+#[test]
+fn deny_focus_restore_flush_failure_is_a_parent_keyed_diagnostic() {
+    let mut harness = open_deny_focus_restore_fault(false);
+    harness.app.focus("main-draft").expect("focus the draft");
+    let draft = harness.label_id("main-draft");
+    let action = harness.label_id("main-action");
+    let confirmation = harness.arm_faulty_restore();
+    let epoch = harness.epochs.get();
+    assert_eq!(harness.focuses.get(), 1, "the initial focus is clean");
+    let snapshot = harness.app.presentation_of(harness.main).expect("snapshot");
+    assert_eq!(
+        snapshot.focus(),
+        Some(action),
+        "the suspended refresh settled the focus on the neighbour"
+    );
+
+    let error = harness
+        .deny()
+        .expect_err("the failed focus restore is reported");
+    assert_eq!(
+        error,
+        WindowError::Mount(MountError::Context {
+            operation: "Signal::set",
+            phase: Phase::Memo,
+        }),
+        "the denial reports the focus-restore flush failure"
+    );
+    assert_eq!(
+        harness.focuses.get(),
+        2,
+        "the deny attempted the focus restore before it failed"
+    );
+
+    assert!(
+        !harness.app.window_alive(confirmation),
+        "the confirmation is released"
+    );
+    assert!(
+        harness.app.window_alive(harness.main),
+        "deny keeps the parent open"
+    );
+    assert!(
+        harness.app.window_visible(harness.main),
+        "the parent stays visible"
+    );
+    assert!(
+        harness.app.window_accepts_input(harness.main),
+        "deny restores parent input"
+    );
+
+    let diagnostics = harness.app.take_diagnostics_with_windows();
+    assert_eq!(
+        diagnostics,
+        [(
+            Some("main"),
+            RuntimeDiagnostic::WindowRequestFailed(WindowError::Mount(MountError::Context {
+                operation: "Signal::set",
+                phase: Phase::Memo,
+            })),
+        )],
+        "the typed failure is a parent-keyed diagnostic exactly once: {diagnostics:?}"
+    );
+    assert!(
+        harness.app.take_diagnostics_with_windows().is_empty(),
+        "the failure is neither duplicated nor keyed to the confirmation"
+    );
+    assert_eq!(
+        harness.epochs.get(),
+        epoch,
+        "the failed deny settled this epoch"
+    );
+
+    // 失败的 flush 没有发布焦点：restore_unpublished_focus 把本地焦点放回
+    // 移动前的控件，本地状态与已提交帧一致。
+    assert_eq!(
+        harness.app.focused().and_then(|focus| focus.label),
+        Some(String::from("main-action")),
+        "the local focus returns to the pre-move control"
+    );
+    let snapshot = harness
+        .app
+        .presentation_of(harness.main)
+        .expect("snapshot after deny");
+    assert_eq!(
+        snapshot.focus(),
+        Some(action),
+        "the unpublished restore is rolled back"
+    );
+    assert_ne!(
+        snapshot.focus(),
+        Some(draft),
+        "the failed restore leaves no local focus behind"
+    );
+}
+
+/// 确认窗口 cleanup 与父窗口焦点恢复同时失败：确认窗口的错误保持返回
+/// 优先级并留在确认窗口下，焦点恢复失败仍恰好记录一次、归到父窗口。
+/// 诊断按发生顺序交付：cleanup panic → 焦点恢复失败 → 入口返回的确认错误。
+#[test]
+fn deny_focus_restore_failure_and_confirmation_cleanup_fault_keep_their_windows() {
+    let mut harness = open_deny_focus_restore_fault(true);
+    harness.app.focus("main-draft").expect("focus the draft");
+    let confirmation = harness.arm_faulty_restore();
+
+    let error = harness
+        .deny()
+        .expect_err("the confirmation cleanup rejection is reported");
+    assert_eq!(
+        error,
+        WindowError::Creation(CreationError::Cleanup),
+        "the confirmation error keeps return precedence"
+    );
+    assert_eq!(
+        harness.focuses.get(),
+        2,
+        "the deny still attempted the focus restore"
+    );
+    assert!(!harness.app.window_alive(confirmation));
+    assert!(harness.app.window_alive(harness.main));
+    assert!(harness.app.window_accepts_input(harness.main));
+
+    let diagnostics = harness.app.take_diagnostics_with_windows();
+    assert_eq!(
+        diagnostics,
+        [
+            (
+                Some("confirm"),
+                RuntimeDiagnostic::CleanupPanicked(PanicInfo::new(
+                    "confirmation group cleanup fault"
+                ))
+            ),
+            (
+                Some("main"),
+                RuntimeDiagnostic::WindowRequestFailed(WindowError::Mount(MountError::Context {
+                    operation: "Signal::set",
+                    phase: Phase::Memo,
+                }))
+            ),
+            (
+                Some("confirm"),
+                RuntimeDiagnostic::WindowRequestFailed(WindowError::Creation(
+                    CreationError::Cleanup
+                ))
+            ),
+        ],
+        "each fault keeps its own window and is recorded once: {diagnostics:?}"
+    );
+    assert!(
+        harness.app.take_diagnostics_with_windows().is_empty(),
+        "no diagnostic is delivered twice"
+    );
+}
+
+/// 失败的 Deny 之后父窗口仍可继续使用：下一次 request_close 建立新 epoch，
+/// 干净的 Deny 正常结算，之后的输入原语在同一父窗口上照常运行。
+#[test]
+fn a_denied_focus_restore_fault_leaves_the_parent_reusable_for_a_new_epoch() {
+    let mut harness = open_deny_focus_restore_fault(false);
+    harness.app.focus("main-draft").expect("focus the draft");
+    harness.arm_faulty_restore();
+    let first_epoch = harness.epochs.get();
+    let _ = harness.deny();
+    let _ = harness.app.take_diagnostics_with_windows();
+
+    harness
+        .app
+        .click_label("Disarm")
+        .expect("the parent still runs turns");
+    let confirmation = harness.open_confirmation();
+    assert_ne!(
+        harness.epochs.get(),
+        first_epoch,
+        "a later close request starts a new epoch"
+    );
+    assert!(
+        harness.app.window_visible(confirmation),
+        "the new confirmation is visible"
+    );
+    harness.deny().expect("the clean deny settles");
+    assert!(!harness.app.window_alive(confirmation));
+    assert!(harness.app.window_alive(harness.main));
+    assert!(harness.app.window_accepts_input(harness.main));
+    assert!(
+        harness.app.take_diagnostics_with_windows().is_empty(),
+        "the clean deny records nothing"
+    );
+
+    harness
+        .app
+        .input("main-draft", "resumed")
+        .expect("the following primitive runs");
+    let snapshot = harness
+        .app
+        .presentation_of(harness.main)
+        .expect("snapshot after input");
+    assert_eq!(
+        snapshot
+            .find_label("main-draft")
+            .expect("draft")
+            .text_value(),
+        Some("resumed")
+    );
+}
+
 /// 父窗口自己的 cleanup 故障仍归到父窗口：确认窗口干净时，Allow 组合
 /// 释放返回父窗口的错误，并只在父窗口下记录一次。
 #[test]
