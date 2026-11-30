@@ -1,17 +1,23 @@
 [package]
 name = "zenui-macro"
-version = "0.1.0"
-edition = "2024"
-publish = false
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+repository.workspace = true
+readme.workspace = true
+rust-version.workspace = true
 description = "Target syntax lowering for the ZenUI minimum SDK"
-license = "MIT OR Apache-2.0"
 
 [lib]
 proc-macro = true
 
 [dependencies]
-proc-macro2 = "1"
-quote = "1"
-rstml = "=0.13.1"
-syn = { version = "3", features = ["full"] }
-zenui-style = { path = "../style" }
+proc-macro2.workspace = true
+quote.workspace = true
+rstml.workspace = true
+syn.workspace = true
+zenui-style.workspace = true
+
+[lints]
+workspace = true

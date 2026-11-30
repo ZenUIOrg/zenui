@@ -8,8 +8,115 @@ members = [
     "crates/windows",
     "crates/demo",
     "crates/perf",
+    "xtask",
 ]
 resolver = "3"
+
+# 包元数据只在根声明一次；成员用 `<字段>.workspace = true` 继承，成员之间
+# 的版本、edition、许可、发布状态、仓库与读我文件不会各自漂移。
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+publish = false
+repository = "https://github.com/ZenUIOrg/zenui"
+readme = "README.md"
+# 由真实依赖图实测的 MSRV（方法见 docs/实现/工作区治理.md），不是
+# rust-toolchain.toml 固定工具链的拷贝。
+rust-version = "1.90.0"
+
+# 内部 path 依赖与第三方版本集中在根声明。图形栈的 `=x.y.z` 精确 pin 是
+# 依赖图的一部分：升级必须显式改这里的版本并更新 Cargo.lock，不会因为
+# 成员改写依赖范围而静默漂移。
+[workspace.dependencies]
+zenui = { path = "." }
+zenui-core = { path = "crates/core" }
+zenui-demo = { path = "crates/demo" }
+zenui-macro = { path = "crates/macro" }
+zenui-render = { path = "crates/render" }
+zenui-style = { path = "crates/style" }
+
+glifo = "=0.5.0"
+parley = { version = "=0.13.0", features = ["complex-scripts"] }
+pollster = "=0.4.0"
+taffy = "=0.15.1"
+vello_gpu = "=0.4.0"
+wgpu = "=30.0.2"
+windows-core = "=0.62.2"
+# 一次声明后续平台工单需要的 API 面：OLE/拖放（含 IDataObject/STGMEDIUM）、
+# UIA（含 Variant）、剪贴板、菜单与托盘。只加 feature，不改变当前行为。
+windows = { version = "=0.62.2", features = [
+    "Win32_Foundation",
+    "Win32_Graphics_Gdi",
+    "Win32_System_Com",
+    "Win32_System_Com_StructuredStorage",
+    "Win32_System_DataExchange",
+    "Win32_System_LibraryLoader",
+    "Win32_System_Memory",
+    "Win32_System_Ole",
+    "Win32_System_Power",
+    "Win32_System_ProcessStatus",
+    "Win32_System_Registry",
+    "Win32_System_SystemServices",
+    "Win32_System_Threading",
+    "Win32_System_Variant",
+    "Win32_UI_Accessibility",
+    "Win32_UI_Controls",
+    "Win32_UI_HiDpi",
+    "Win32_UI_Input_Ime",
+    "Win32_UI_Input_KeyboardAndMouse",
+    "Win32_UI_Shell",
+    "Win32_UI_Shell_Common",
+    "Win32_UI_WindowsAndMessaging",
+] }
+
+proc-macro2 = "1"
+quote = "1"
+rstml = "=0.13.1"
+syn = { version = "3", features = ["full"] }
+
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+trybuild = "1.0"
+
+# 分词 spike：版本必须与 parley 的 `icu_segmenter ~2.3.0` / `icu_provider 2.3.0`
+# 要求兼容，否则 `DictionaryProvider` 的 blanket 实现不再匹配。
+icu_provider = { version = "2.3.0", default-features = false }
+icu_segmenter = { version = "~2.3.0", default-features = false, features = ["compiled_data"] }
+
+# 共享 lint 只放所有成员都适用的规则。`unsafe_code` 与 unsafe 块相关规则
+# 不在这里：`zenui-windows` 是唯一允许 unsafe 的 crate，其安全策略由 crate
+# 自身属性声明，避免 workspace 继承覆盖本地策略或产生冲突。
+[workspace.lints.rust]
+unsafe_op_in_unsafe_fn = "deny"
+
+[workspace.lints.clippy]
+dbg_macro = "warn"
+todo = "warn"
+unimplemented = "warn"
+
+[package]
+name = "zenui"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+repository.workspace = true
+readme.workspace = true
+rust-version.workspace = true
+autoexamples = false
+
+[dependencies]
+zenui-core.workspace = true
+zenui-macro.workspace = true
+zenui-style.workspace = true
+
+[dev-dependencies]
+zenui-demo.workspace = true
+trybuild.workspace = true
+
+[lints]
+workspace = true
 
 # 开发构建只优化依赖：布局、文本整形与 GPU 栈在未优化时慢一个数量级，
 # 拖拽 resize 会明显卡顿；本地 crate 仍保持快速增量编译。
@@ -21,22 +128,13 @@ opt-level = 3
 [profile.dev.package.zenui-render]
 opt-level = 2
 
-[package]
-name = "zenui"
-version = "0.1.0"
-edition = "2024"
-autoexamples = false
-publish = false
-license = "MIT OR Apache-2.0"
-
-[dependencies]
-zenui-core = { path = "crates/core" }
-zenui-macro = { path = "crates/macro" }
-zenui-style = { path = "crates/style" }
-
-[dev-dependencies]
-zenui-demo = { path = "crates/demo" }
-trybuild = "1.0"
+# release 产物统一优化：thin LTO 兼顾链接时间，单 codegen unit 换取更快的
+# 运行时代码，strip 去掉调试信息但保留符号，崩溃栈仍可解析。
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+strip = "debuginfo"
 
 [[example]]
 name = "minimal_todo"

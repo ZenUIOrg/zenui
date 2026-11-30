@@ -1,6 +1,6 @@
 //! 模板与根 workspace 的 drift 检查。
 //!
-//! 模板是独立 workspace；工具链与 dev-profile 若静默分叉，CI 的模板
+//! 模板是独立 workspace；工具链、包元数据与 profile 若静默分叉，CI 的模板
 //! 构建就会和根 workspace 验证不同的编译条件。模板被复制到仓库外时
 //! 找不到根清单，检查直接跳过。
 
@@ -27,15 +27,16 @@ fn normalized(path: &Path) -> String {
         .join("\n")
 }
 
-/// `[profile.dev]` 及其所有子表的非注释行。
-fn dev_profiles(manifest: &str) -> BTreeMap<String, Vec<String>> {
+/// `[profile.<family>]` 及其所有子表的非注释行。
+fn profiles(manifest: &str, family: &str) -> BTreeMap<String, Vec<String>> {
+    let prefix = format!("profile.{family}");
     let mut profiles = BTreeMap::new();
     let mut current: Option<String> = None;
     for line in manifest.lines().map(str::trim) {
         if line.starts_with('[') && line.ends_with(']') {
             let name = line.trim_matches(['[', ']']).to_owned();
-            let is_dev = name == "profile.dev" || name.starts_with("profile.dev.");
-            current = is_dev.then(|| {
+            let matches = name == prefix || name.starts_with(&format!("{prefix}."));
+            current = matches.then(|| {
                 profiles.entry(name.clone()).or_insert_with(Vec::new);
                 name
             });
@@ -52,6 +53,23 @@ fn dev_profiles(manifest: &str) -> BTreeMap<String, Vec<String>> {
     profiles
 }
 
+/// `[<table>]` 中指定键的原始值。
+fn table_fields(manifest: &str, table: &str, keys: &[&str]) -> BTreeMap<String, String> {
+    let mut fields = BTreeMap::new();
+    let mut current = false;
+    for line in manifest.lines().map(str::trim) {
+        if line.starts_with('[') && line.ends_with(']') {
+            current = line.trim_matches(['[', ']']) == table;
+        } else if current && let Some((key, value)) = line.split_once('=') {
+            let key = key.trim();
+            if keys.contains(&key) {
+                fields.insert(key.to_owned(), value.trim().to_owned());
+            }
+        }
+    }
+    fields
+}
+
 #[test]
 fn toolchain_matches_the_root_workspace() {
     let Some(root) = repo_root() else {
@@ -65,6 +83,23 @@ fn toolchain_matches_the_root_workspace() {
 }
 
 #[test]
+fn package_fields_match_the_root_workspace() {
+    let Some(root) = repo_root() else {
+        return;
+    };
+    let keys = ["version", "edition", "license", "publish", "rust-version"];
+    assert_eq!(
+        table_fields(&normalized(Path::new("Cargo.toml")), "package", &keys),
+        table_fields(
+            &normalized(&root.join("Cargo.toml")),
+            "workspace.package",
+            &keys
+        ),
+        "templates/minimal-app package fields drifted from the root workspace"
+    );
+}
+
+#[test]
 fn dev_profiles_match_the_root_workspace() {
     let Some(root) = repo_root() else {
         return;
@@ -72,14 +107,28 @@ fn dev_profiles_match_the_root_workspace() {
     let template = normalized(Path::new("Cargo.toml"));
     let root_manifest = normalized(&root.join("Cargo.toml"));
     assert_eq!(
-        dev_profiles(&template),
-        dev_profiles(&root_manifest),
+        profiles(&template, "dev"),
+        profiles(&root_manifest, "dev"),
         "templates/minimal-app dev profiles drifted from the root workspace"
     );
 }
 
 #[test]
-fn dev_profile_parser_covers_every_dev_table() {
+fn release_profile_matches_the_root_workspace() {
+    let Some(root) = repo_root() else {
+        return;
+    };
+    let template = normalized(Path::new("Cargo.toml"));
+    let root_manifest = normalized(&root.join("Cargo.toml"));
+    assert_eq!(
+        profiles(&template, "release"),
+        profiles(&root_manifest, "release"),
+        "templates/minimal-app release profile drifted from the root workspace"
+    );
+}
+
+#[test]
+fn profile_parser_covers_every_profile_table() {
     let manifest = "\
 [profile.dev]
 opt-level = 1
@@ -92,13 +141,39 @@ opt-level = 3
 
 [profile.release]
 opt-level = 3
+lto = \"thin\"
 ";
-    let profiles = dev_profiles(manifest);
-    assert_eq!(profiles["profile.dev"], vec!["opt-level = 1"]);
+    let dev = profiles(manifest, "dev");
+    assert_eq!(dev["profile.dev"], vec!["opt-level = 1"]);
+    assert_eq!(dev["profile.dev.build-override"], vec!["opt-level = 2"]);
+    assert_eq!(dev["profile.dev.package.\"*\""], vec!["opt-level = 3"]);
+    assert!(!dev.contains_key("profile.release"));
+
+    let release = profiles(manifest, "release");
     assert_eq!(
-        profiles["profile.dev.build-override"],
-        vec!["opt-level = 2"]
+        release["profile.release"],
+        vec!["opt-level = 3", "lto = \"thin\""]
     );
-    assert_eq!(profiles["profile.dev.package.\"*\""], vec!["opt-level = 3"]);
-    assert!(!profiles.contains_key("profile.release"));
+    assert!(!release.contains_key("profile.dev"));
+}
+
+#[test]
+fn table_field_parser_reads_the_requested_table_only() {
+    let manifest = "\
+[workspace.package]
+version = \"0.1.0\"
+edition = \"2024\"
+
+[package]
+name = \"minimal-app\"
+version = \"9.9.9\"
+";
+    let fields = table_fields(
+        manifest,
+        "workspace.package",
+        &["version", "edition", "name"],
+    );
+    assert_eq!(fields["version"], "\"0.1.0\"");
+    assert_eq!(fields["edition"], "\"2024\"");
+    assert!(!fields.contains_key("name"));
 }

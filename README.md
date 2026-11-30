@@ -54,7 +54,7 @@ cargo run -p zenui-windows --example todo_host --locked
 
 target API 的公开行为测试位于根包 `tests/`，其中 `tests/tasks.rs` 覆盖窗口关闭、重开代际、过期交付与 app 所有权模型提交，`tests/ime.rs` 覆盖 headless composition 的 preedit、候选确认与取消；这些测试不代替原生窗口或真实 IME 验收，原生路径由 `crates/windows` 的隐藏 smoke 与可见窗口验收覆盖。
 
-根包的 `src/main.rs` 只是占位入口（打印 `Hello, world!`），不是新应用的起点；`zenui-windows` 的 `todo_host` 是仓库内示例，用于演示已实现的原生能力。目标语法的预览文件不参与默认 workspace 构建，因为只有部分所需 API 已经存在。
+根包是只包含 target API 的库，没有二进制入口，也不是新应用的起点；`zenui-windows` 的 `todo_host` 是仓库内示例，用于演示已实现的原生能力。目标语法的预览文件不参与默认 workspace 构建，因为只有部分所需 API 已经存在。
 
 ## 阅读路径
 
@@ -75,6 +75,7 @@ target API 的公开行为测试位于根包 `tests/`，其中 `tests/tasks.rs` 
 ### 实现
 
 - [技术架构](docs/实现/技术架构.md)：目标技术模型、研究借鉴与架构边界。
+- [工作区治理](docs/实现/工作区治理.md)：成员继承、实测 MSRV、release profile 与尺寸基线。
 - [渲染与平台](docs/实现/渲染与平台.md)：布局、文本、绘制、内容接入和宿主能力。
 - [验证重点](docs/实现/验证重点.md)：目标模型落地时需要验证的关键语义。
 - [性能门禁](docs/实现/性能门禁.md)：固定负载、基线文件、计数硬上限、时间噪声预算与固定 runner 运行方式。
@@ -136,6 +137,8 @@ cargo clippy --workspace --all-targets --locked -- -D warnings
 cargo test --workspace --locked
 cargo run --release -p zenui-app --example reconcile_bench --locked
 ```
+
+根包的 `rust-version` 是真实依赖图实测的 MSRV（1.90.0），release profile 使用 thin LTO 与单 codegen unit；成员继承、测量方法与 release 参数见[工作区治理](docs/实现/工作区治理.md)。`cargo run -p xtask -- size-report` 输出生产文件行数热点与顶层测试目标数量。
 
 `reconcile_bench` 是固定负载的时间探针：扫描 500/1000/2000/4000 行，分别测量未变化列表 reconciliation 与空提交，并打印发布窗口和 Owner 存储规模。它只提供测量，不作为 wall-clock 断言。
 
