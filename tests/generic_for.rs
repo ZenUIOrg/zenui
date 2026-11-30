@@ -269,6 +269,53 @@ fn WindowedStaticList(store: RowStore<Note>, set: RowSet) -> MountResult<MountPl
     }
 }
 
+/// 非窗口化 `For` 的行源是一个可写信号；快照里保留一个已删除、从未挂载
+/// 的行，`next` 只去掉这个幽灵行。受控复选框用于提交一次与已提交帧等值
+/// 的结构 turn。
+#[component]
+fn StaticGhostRows(store: RowStore<Note>, stale: RowSet, next: RowSet) -> MountResult<MountPlan> {
+    let rows = signal(stale);
+    let checked = signal(false);
+    view! {
+        <view>
+            <button aria:label="drop-ghost" on:click={move || rows.set(next.clone())}>
+                "Drop ghost"
+            </button>
+            <checkbox
+                aria:label="aligned"
+                checked={checked}
+                on:change={move |_event: &mut ChangeEvent| {}}
+            />
+            <For each={rows} store={store} key={|note: &Note| note.key}>
+                {move |row: RowView<Note>| view! {
+                    <text>{once(format!("note {}:{}", row.key(), row.get().text))}</text>
+                }}
+            </For>
+        </view>
+    }
+}
+
+/// 同上的窗口化形态：窗口化 `For` 才会发布行带，`total_rows` 因此属于
+/// 宿主可见的呈现。
+#[component]
+fn WindowedGhostRows(store: RowStore<Note>, stale: RowSet, next: RowSet) -> MountResult<MountPlan> {
+    let rows = signal(stale);
+    view! {
+        <view class="gap-0">
+            <button aria:label="drop-ghost" on:click={move || rows.set(next.clone())}>
+                "Drop ghost"
+            </button>
+            <For each={rows} store={store} key={|note: &Note| note.key} row-height={px(20.0)}>
+                {move |row: RowView<Note>| view! {
+                    <view style:height={once(px(20.0))}>
+                        <text>{once(format!("row {}", row.key()))}</text>
+                    </view>
+                }}
+            </For>
+        </view>
+    }
+}
+
 /// 两个窗口化静态列表，各自按行键拒绝新挂载；用于批量回滚失败后的窗口对账。
 #[component]
 fn FaultedStaticBands(
@@ -766,6 +813,163 @@ fn a_stale_static_rowset_mounts_and_drops_deleted_rows() {
     );
     assert_eq!(app.texts(), vec!["note 1:one", "count:2"]);
     assert_eq!(rows_of(&app), vec![one]);
+}
+
+/// 非窗口化 `For` 的静态快照保留一个已删除、从未挂载的行；之后行集只
+/// 去掉这个幽灵行。未窗口化行带不在快照里，`total_rows` 的变化不是呈现
+/// 变化：turn 保持静默、不请求显露、不推进 revision，已提交快照的公开
+/// 内容（根、行带、焦点、外观）相同。与已提交帧等值的一次结构 turn 也
+/// 不能因为这次静默变化而谎报 `changed`——已提交影子只包含宿主可见的
+/// 状态。
+#[test]
+fn a_non_windowed_ghost_row_drop_leaves_the_committed_presentation_unchanged() {
+    let store = note_store();
+    let one = insert(&store, note(1, "one"));
+    let ghost = insert(&store, note(2, "ghost"));
+    let stale = store.rowset([one, ghost]);
+    store.remove(ghost).expect("delete the never-mounted row");
+    let next = store.rowset([one]);
+
+    let mut app = Runtime::new();
+    app.mount({
+        let store = store.clone();
+        move || view! { <StaticGhostRows store={store} stale={stale.clone()} next={next.clone()} /> }
+    })
+    .expect("mount the stale snapshot");
+    assert_eq!(app.for_items().len(), 1, "the deleted row never mounts");
+    assert_eq!(rows_of(&app), vec![one]);
+    let before = app.presentation().expect("the committed snapshot");
+    assert!(
+        before.row_bands().is_empty(),
+        "a non-windowed For publishes no row band"
+    );
+
+    let report = app
+        .click_label("drop-ghost")
+        .expect("drop the never-mounted row");
+    assert!(
+        report.is_ok(),
+        "the ghost drop reports no error: {:?}",
+        report.errors()
+    );
+    assert!(
+        !report.changed(),
+        "a non-windowed band field change is not a presentation change"
+    );
+    assert!(
+        !report.reveal().needs_reveal(),
+        "the ghost drop moves no focus, caret or preedit"
+    );
+    let after = app.presentation().expect("the committed snapshot");
+    assert_eq!(
+        after.revision(),
+        before.revision(),
+        "the silent drop commits no revision"
+    );
+    assert_eq!(after.roots(), before.roots(), "no committed node changed");
+    assert_eq!(
+        after.focus(),
+        before.focus(),
+        "the committed focus is unchanged"
+    );
+    assert_eq!(
+        after.appearance(),
+        before.appearance(),
+        "the committed appearance is unchanged"
+    );
+    assert_eq!(rows_of(&app), vec![one]);
+
+    // 受控复选框的本地切换被 `checked` 绑定对齐回原值：这次收尾推进
+    // revision 却提交一个与已提交帧等值的结构 turn。上一次静默的
+    // `total_rows` 变化不在已提交影子里，不能在这里冒充呈现变化。
+    let aligned = after
+        .find_label("aligned")
+        .expect("the controlled checkbox")
+        .id();
+    let revision = app.presentation_revision();
+    let report = app.change_node(aligned, true).expect("the equal commit");
+    assert_ne!(
+        app.presentation_revision(),
+        revision,
+        "the controlled toggle commits an equal frame"
+    );
+    assert!(
+        !report.changed(),
+        "an equal commit after the silent band change still reports no change"
+    );
+    assert!(!report.reveal().needs_reveal());
+    let equal = app.presentation().expect("the committed snapshot");
+    assert_eq!(
+        equal.roots(),
+        before.roots(),
+        "the equal commit changes no node"
+    );
+    assert!(equal.row_bands().is_empty());
+}
+
+/// 正对照：同样只去掉幽灵行，窗口化 `For` 的行带 `total_rows` 属于快照，
+/// 这次 turn 必须提交、报告 `changed` 并在发布 delta 里标记行带变化。
+#[test]
+fn a_windowed_ghost_row_drop_reports_changed_and_a_band_delta() {
+    let store = note_store();
+    let one = insert(&store, note(1, "one"));
+    let ghost = insert(&store, note(2, "ghost"));
+    let stale = store.rowset([one, ghost]);
+    store.remove(ghost).expect("delete the never-mounted row");
+    let next = store.rowset([one]);
+
+    let mut app = Runtime::new();
+    app.declare_windows({
+        let store = store.clone();
+        move |catalog| {
+            catalog.window(WindowSpec::new("main").primary(), move |_| {
+                let store = store.clone();
+                let stale = stale.clone();
+                let next = next.clone();
+                view! { <WindowedGhostRows store={store} stale={stale} next={next} /> }
+            })
+        }
+    })
+    .expect("declare the window");
+    let window = app.show("main").expect("show the window");
+    let band = app.presentation_of(window).expect("snapshot").row_bands()[0];
+    assert_eq!(
+        band.total_rows(),
+        2,
+        "the deleted row still counts toward the declared row set"
+    );
+    assert_eq!(band.first_row(), 0);
+    assert_eq!(app.for_items().len(), 1, "the deleted row never mounts");
+    let first = app
+        .presentation_update_of(window)
+        .expect("the first publication");
+    assert!(first.delta().is_none());
+
+    let report = app
+        .click_label("drop-ghost")
+        .expect("drop the never-mounted row");
+    assert!(
+        report.is_ok(),
+        "the windowed ghost drop reports no error: {:?}",
+        report.errors()
+    );
+    assert!(
+        report.changed(),
+        "a windowed band change is a committed presentation change"
+    );
+    let update = app
+        .presentation_update_of(window)
+        .expect("the band publication");
+    let delta = update.delta().expect("a band delta");
+    assert!(delta.row_bands_changed(), "the row band metadata changed");
+    let band = update.snapshot().row_bands()[0];
+    assert_eq!(band.first_row(), 0, "the mounted window start is unchanged");
+    assert_eq!(
+        band.total_rows(),
+        1,
+        "the declared row set shrank by the ghost"
+    );
+    assert_eq!(app.for_items().len(), 1, "the ghost row never mounted");
 }
 
 #[test]
