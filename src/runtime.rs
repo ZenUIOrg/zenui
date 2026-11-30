@@ -711,6 +711,15 @@ struct TurnState {
     queued_intents: std::collections::VecDeque<QueuedIntent>,
     /// 正在 drain 队列；嵌套 turn 不再递归 drain，保证 FIFO。
     draining_intents: bool,
+    /// 本 settlement 的刷新是否已经运行并失败。
+    ///
+    /// 失败的 Show/For 仍带 dirty 标记，下一次独立 turn 会重试一次；但在
+    /// 同一个公开入口内（剩余排队 Intent 的嵌套 turn、同 turn 的后续收尾）
+    /// 重跑刷新只会再次执行用户 factory 并把同一个错误重复写进报告。置位
+    /// 后 `refresh_internal` 在活动 turn 内直接返回 `Ok`，`changed` 仍按
+    /// 已提交帧差判定。`begin_turn` 为独立 turn 清零；drain 排队 Intent 时
+    /// 由 [`Runtime::drain_queued_intents_with`] 为嵌套 turn 保留。
+    flush_failed: bool,
 }
 
 /// 没有独立报告可写的 typed 错误。
@@ -4007,6 +4016,7 @@ impl State {
         self.turn.cleanup_panics.clear();
         self.turn.extra_flush_errors.clear();
         self.turn.budget_exceeded = false;
+        self.turn.flush_failed = false;
         // 没有被任一 staging 检查或批次报告消费的标记不能留给下一个 turn。
         self.structure_write = None;
         self.structure_write_scopes.clear();
@@ -4784,6 +4794,9 @@ impl State {
         self.prune_store_readers();
         // 上一次 turn 的 drain 若因内部 panic 中断，下一 turn 仍必须能继续。
         self.turn.draining_intents = false;
+        // 独立的公开 turn 从干净的刷新记录开始；同一入口内的嵌套 turn 由
+        // drain 在 `begin_turn` 之后恢复这个标记。
+        self.turn.flush_failed = false;
         self.pending.borrow_mut().begin_turn();
     }
 
@@ -10032,11 +10045,29 @@ impl Runtime {
     }
 
     pub(crate) fn refresh_internal(&mut self) -> Result<(), MountError> {
+        // 同一个 settlement 内的刷新已经运行并失败：失败的 Show/For 仍带
+        // dirty 标记，下一次独立 turn 会重试一次。这里不再重跑，避免剩余
+        // 排队 Intent 的嵌套 turn 或同 turn 的后续收尾重复执行用户 factory、
+        // 重复报告同一个错误。非 turn 刷新（`turn.active` 为假）不受影响。
+        // 公开 `Runtime::refresh` 不安装线程上下文，这里直接借用 state。
+        let settlement_failed = {
+            let state = self.state.borrow();
+            state.turn.active && state.turn.flush_failed
+        };
+        if settlement_failed {
+            return Ok(());
+        }
         let result = self.refresh_internal_once();
         // 已释放 Store 的读取器不参与后续 turn。成功与失败都回收：失败帧
         // 里的工厂/绑定可能登记了新的读取器，重试循环不能让
         // `store_reader_entries` 随每次失败增长。
         self.state.borrow_mut().prune_store_readers();
+        if result.is_err() {
+            let mut state = self.state.borrow_mut();
+            if state.turn.active {
+                state.turn.flush_failed = true;
+            }
+        }
         result
     }
 
@@ -10500,16 +10531,21 @@ impl Runtime {
             // revision 在焦点清理之后提交，聚焦行被窗口卸载也算本树变化。
             let changed = with_state(|state| state.commit_tree_revision(key));
             if let Err(error) = result {
-                // 结构刷新失败时 fault/write 仍写回 State（原行为）。
-                // 创建拒绝不能写回：它是本树刷新的次要错误，留下会被之后
-                // 无关的关闭请求当成关闭处理器的拒绝，让确认窗口永不出现。
-                // 直接并入本轮 turn 报告；多树刷新里每棵失败树都这样做，
-                // 后续树的创建拒绝不会因为只保留 `first_error` 而消失。
-                self.defer_flush_errors(creation.map(MountError::Creation));
-                with_state(|state| {
-                    state.fault = fault.or(state.fault);
-                    state.write_error = write_error.or(state.write_error);
-                });
+                // 失败树的次要与并发 typed 失败不再写回 `state.fault`/
+                // `state.write_error`：下一棵树的刷新会在入口清空 fault，
+                // 后一棵树也会把上一棵的 write 当成自己的主错误，失效的
+                // 通道最终还会被无关的关闭请求误领。这里按本树记录，与
+                // 成功路径相同的 Context → Write → Creation 顺序暂存到本轮
+                // 报告（活动 turn 的 drain、Delivery 批次，或非 turn 刷新
+                // 留给下一次普通 turn）；多树刷新里每棵失败树各一次、按
+                // 树序进入报告，不会因为只保留 `first_error` 而消失。
+                self.defer_flush_errors(
+                    fault
+                        .map(State::context_error)
+                        .into_iter()
+                        .chain(write_error.map(MountError::Write))
+                        .chain(creation.map(MountError::Creation)),
+                );
                 return Err(error);
             }
             // 一棵树的 refresh 可能同时记录三类错误；保留全部，主错误返回，
@@ -12629,12 +12665,25 @@ impl Runtime {
                 .unwrap_or(false);
             // 直接原语只跳过路由，不改变默认动作的门：与路由激活一样，
             // consume/prevent_default 都阻止节点默认。
+            let mut nested_finalized = false;
             if !stop && !click.is_consumed() && !click.prevents_default() && report.is_ok() {
-                self.apply_click_default(element, false, EventSource::Accessibility, &mut report)?;
+                nested_finalized = self.apply_click_default(
+                    element,
+                    false,
+                    EventSource::Accessibility,
+                    &mut report,
+                )?;
             }
             report.extend_outcome(click.is_consumed(), click.prevents_default());
             with_state(|state| state.phase = Phase::Idle);
-            self.finish_turn_committed(&mut report);
+            if nested_finalized {
+                // 复选默认的 change turn 已经刷新并结算了本 turn；直接
+                // click 只补一次幂等的 record drain，不再重跑刷新。
+                self.drain_turn_state(&mut report);
+                self.drain_queued_intents(&mut report);
+            } else {
+                self.finish_turn_committed(&mut report);
+            }
             let turn_committed = with_state(|state| state.next_tree_revision) != revision_before;
             let handler_wrote = with_state(State::write_witness) != writes_before;
             // 嵌套默认可能已经提交了整个 turn，使收尾只剩零 revision 差；
@@ -12654,15 +12703,19 @@ impl Runtime {
         &mut self,
         element: usize,
         source: EventSource,
-    ) -> Result<TurnReport, DispatchError> {
+    ) -> Result<(TurnReport, bool), DispatchError> {
         if with_state(|state| state.element_effectively_disabled(element)) {
-            return Ok(TurnReport::default());
+            return Ok((TurnReport::default(), false));
         }
         let node = with_state(|state| state.elements[element].id);
         self.route_click(node, source, None, None, 1, Modifiers::default())
     }
 
     /// 完整 click 路由；`hit` 是原始命中节点，普通处理器按 closest-wins 选择。
+    ///
+    /// 返回的报告附带本 turn 是否已经收尾：嵌套的 change/submit 默认在
+    /// 自己的 turn 里运行刷新，route_click 因而跳过第二次收尾（失败 factory
+    /// 不会被重跑）；没有嵌套默认时由 route_click 自己收尾。
     fn route_click(
         &mut self,
         hit: NodeId,
@@ -12671,7 +12724,7 @@ impl Runtime {
         button: Option<crate::view::MouseButton>,
         click_count: u8,
         modifiers: Modifiers,
-    ) -> Result<TurnReport, DispatchError> {
+    ) -> Result<(TurnReport, bool), DispatchError> {
         let state = self.state.clone();
         context::install(&state, || {
             // 本 turn 的 click 处理器可能写状态，但节点默认（受控复选框的
@@ -12684,7 +12737,7 @@ impl Runtime {
             let revision_before = with_state(|state| state.next_tree_revision);
             let hit_element = with_state(|state| state.element_for_node(hit))?;
             if with_state(|state| state.element_effectively_disabled(hit_element)) {
-                return Ok(TurnReport::default());
+                return Ok((TurnReport::default(), false));
             }
             let tree = with_state(|state| state.tree_for_element(hit_element));
             // 收尾 flush 可能发布早先失败 turn 保留的帧；turn 开始时的已提交
@@ -12735,6 +12788,7 @@ impl Runtime {
                     stopped = true;
                 }
             }
+            let mut nested_finalized = false;
             if !stopped
                 && !click.is_consumed()
                 && !click.prevents_default()
@@ -12742,11 +12796,19 @@ impl Runtime {
                 && !self.turn_budget_exceeded()
                 && let Some(element) = normal
             {
-                self.apply_click_default(element, true, source, &mut report)?;
+                nested_finalized = self.apply_click_default(element, true, source, &mut report)?;
             }
             report.extend_outcome(click.is_consumed(), click.prevents_default());
             with_state(|state| state.phase = Phase::Idle);
-            self.finish_turn_committed(&mut report);
+            if nested_finalized {
+                // 嵌套 change/submit 已经运行了本 turn 的刷新并结算了 turn
+                // 状态与排队 Intent；外层只补一次 record drain（幂等），不再
+                // 重跑刷新。
+                self.drain_turn_state(&mut report);
+                self.drain_queued_intents(&mut report);
+            } else {
+                self.finish_turn_committed(&mut report);
+            }
             let handler_wrote = with_state(State::write_witness) != writes_before;
             // 嵌套默认（change/activate）可能已经提交了整个 turn，使这里
             // 的收尾看不到 revision 差；处理器自己的可见写入仍随那次提交
@@ -12759,7 +12821,7 @@ impl Runtime {
                 report.mark_changed();
             }
             report.merge_reveal(diff.reveal);
-            Ok(report)
+            Ok((report, true))
         })
     }
 
@@ -12785,38 +12847,43 @@ impl Runtime {
     }
 
     /// 内建 click 默认：复选框切换；`allow_submit` 为 false 时不触发表单提交。
+    ///
+    /// 返回值表示嵌套的 change/submit 是否已经结束本 turn 的收尾（刷新是否
+    /// 已经运行）；外层 route_click/keydown 据此跳过自己的收尾，避免失败
+    /// 的 factory 被同一个 turn 重跑。
     fn apply_click_default(
         &mut self,
         element: usize,
         allow_submit: bool,
         source: EventSource,
         report: &mut TurnReport,
-    ) -> Result<(), DispatchError> {
+    ) -> Result<bool, DispatchError> {
         if with_state(|state| state.element_tag(element) == "checkbox") {
             let next = with_state(|state| match state.element_local(element) {
                 LocalState::Checkbox { checked } => Some(!checked),
                 _ => None,
             });
-            if let Some(next) = next {
-                let id = with_state(|state| state.elements[element].id);
-                let changed = self.change_node_inner(id, next, source)?;
-                report.absorb(changed);
-            }
-            return Ok(());
+            let Some(next) = next else {
+                return Ok(false);
+            };
+            let id = with_state(|state| state.elements[element].id);
+            let (changed, finalized) = self.change_node_inner(id, next, source)?;
+            report.absorb(changed);
+            return Ok(finalized);
         }
         if !allow_submit || !with_state(|state| state.is_submit_button(element)) {
-            return Ok(());
+            return Ok(false);
         }
         let Some(form) = with_state(|state| state.ancestor_form(element)) else {
-            return Ok(());
+            return Ok(false);
         };
         if !with_state(|state| state.has_event(form, EventKind::Submit)) {
-            return Ok(());
+            return Ok(false);
         }
         let form = with_state(|state| state.elements[form].id);
-        let submitted = self.submit_node_inner(form, source)?;
+        let (submitted, finalized) = self.submit_node_inner(form, source)?;
         report.absorb(submitted);
-        Ok(())
+        Ok(finalized)
     }
 
     /// 路由一个 typed Intent；窗口/activation 目标先校验再询问处理器。
@@ -12874,6 +12941,7 @@ impl Runtime {
                                 click_count,
                                 intent.modifiers(),
                             )
+                            .map(|(report, _)| report)
                         })
                     }
                     EventTarget::Window(window) => {
@@ -13311,12 +13379,16 @@ impl Runtime {
         }
         report.extend_outcome(key_event.is_consumed(), key_event.prevents_default());
         with_state(|state| state.phase = Phase::Idle);
-        // Tab 的焦点移动已经通过 `finish_focus_turn` 结算了失败 turn；再跑
-        // 收尾会重试失败的 Show/For，把同一个 factory 错误重复写进报告并
-        // 重跑用户 factory。普通收尾不用 `finish_turn`：它把“推进了
-        // revision”直接当成 changed，早先失败 turn 遗留的脏帧会让一次
-        // 等值提交谎报变化。
-        if !turn_finalized {
+        // 嵌套默认（Tab 的焦点移动、Enter/Space 的 change/submit/激活、
+        // Backspace/Delete 的编辑）已经在自己的收尾里刷新并结算了 turn。
+        // 再跑收尾会重试失败的 Show/For，把同一个 factory 错误重复写进
+        // 报告并重跑用户 factory；这里只补结算本 turn 的其余记录与排队
+        // Intent。普通收尾不用 `finish_turn`：它把“推进了 revision”直接
+        // 当成 changed，早先失败 turn 遗留的脏帧会让一次等值提交谎报变化。
+        if turn_finalized {
+            self.drain_turn_state(&mut report);
+            self.drain_queued_intents(&mut report);
+        } else {
             self.finish_turn_plain(&mut report);
         }
         let committed = with_state(|state| state.next_tree_revision) != revision_before;
@@ -13475,10 +13547,11 @@ impl Runtime {
 
     /// L4 控件默认：只在没有 consume/prevent_default 且没有 handler 错误时运行。
     ///
-    /// 返回值表示默认动作是否已经结束本 turn 的收尾（Tab 的焦点移动 flush
-    /// 失败时，`finish_focus_turn` 已经结算了整个 turn）。调用方不得在这时
-    /// 再调用 `finish_turn`：失败的 Show/For 仍带 dirty 标记，重试会重跑用户
-    /// factory 并把同一个错误重复记入报告。
+    /// 返回值表示默认动作是否已经结束本 turn 的收尾（刷新已经运行）：
+    /// Tab 的焦点移动、Enter/Space 的 change/submit/激活与 Backspace/Delete
+    /// 的编辑都在自己的收尾里提交。调用方这时只结算本 turn 的其余记录与
+    /// 排队 Intent，不得再调用 `finish_turn`：失败的 Show/For 仍带 dirty
+    /// 标记，重试会重跑用户 factory 并把同一个错误重复记入报告。
     fn apply_key_default(
         &mut self,
         hit: Option<usize>,
@@ -13492,30 +13565,34 @@ impl Runtime {
                 let Some(window) = window else {
                     return Ok(false);
                 };
-                let (traversed, flush_failed) = self
+                let (traversed, finalized) = self
                     .traverse_focus_in_inner_with_flush(window, !modifiers.shift())
                     .map_err(|_| DispatchError::TargetClosed)?;
                 report.absorb(traversed);
-                return Ok(flush_failed);
+                return Ok(finalized);
             }
             Key::Enter | Key::Space => {
                 let Some(element) = hit else {
                     return Ok(false);
                 };
                 let tag = with_state(|state| state.element_tag(element));
+                let mut finalized = false;
                 match (key, tag) {
                     (Key::Enter | Key::Space, "button") => {
                         if with_state(|state| {
                             state.has_click_handler(element) || state.is_submit_button(element)
                         }) {
-                            let activated =
+                            let (activated, done) =
                                 self.activate_element(element, EventSource::Keyboard)?;
                             report.absorb(activated);
+                            finalized = done;
                         }
                     }
                     (Key::Enter | Key::Space, "checkbox") => {
-                        let activated = self.activate_element(element, EventSource::Keyboard)?;
+                        let (activated, done) =
+                            self.activate_element(element, EventSource::Keyboard)?;
                         report.absorb(activated);
+                        finalized = done;
                     }
                     (Key::Enter, "text-input") => {
                         let form = with_state(|state| state.ancestor_form(element));
@@ -13524,14 +13601,16 @@ impl Runtime {
                             let has_submit =
                                 with_state(|state| state.has_event(form, EventKind::Submit));
                             if has_submit {
-                                let submitted =
+                                let (submitted, done) =
                                     self.submit_node_inner(form_id, EventSource::Keyboard)?;
                                 report.absorb(submitted);
+                                finalized = done;
                             }
                         }
                     }
                     _ => {}
                 }
+                return Ok(finalized);
             }
             Key::Backspace | Key::Delete => {
                 let Some(element) = hit else {
@@ -13543,7 +13622,7 @@ impl Runtime {
                     return Ok(false);
                 }
                 let id = with_state(|state| state.elements[element].id);
-                let edited = if key == Key::Backspace {
+                let (edited, finalized) = if key == Key::Backspace {
                     self.backspace_node_inner(id, false)?
                 } else {
                     self.delete_forward_node_inner(id, false)?
@@ -13551,6 +13630,7 @@ impl Runtime {
                 // 归约器没有可删除内容时不派发、也不提交；`changed` 只来自
                 // 这次编辑实际提交的 revision（`absorb` 会合并它）。
                 report.absorb(edited);
+                return Ok(finalized);
             }
             Key::ArrowLeft
             | Key::ArrowRight
@@ -13786,6 +13866,7 @@ impl Runtime {
                 EventSource::Keyboard,
                 true,
             )
+            .map(|(report, _)| report)
         })
     }
 
@@ -13811,6 +13892,7 @@ impl Runtime {
                 EventSource::Accessibility,
                 true,
             )
+            .map(|(report, _)| report)
         })
     }
 
@@ -13818,16 +13900,17 @@ impl Runtime {
     pub fn backspace_node(&mut self, node: NodeId) -> Result<TurnReport, DispatchError> {
         let _turn = self.begin_direct_turn()?;
         self.backspace_node_inner(node, true)
+            .map(|(report, _)| report)
     }
 
     /// Backspace 默认在 Event 阶段复用；重入门禁由外层原语负责。只有公开
     /// 原语在收尾后 drain 排队 Intent，routed keydown 的默认把 drain 留给
-    /// 外层 keydown turn。
+    /// 外层 keydown turn。返回值附带本次编辑是否已经运行 turn 收尾。
     fn backspace_node_inner(
         &mut self,
         node: NodeId,
         drain_intents: bool,
-    ) -> Result<TurnReport, DispatchError> {
+    ) -> Result<(TurnReport, bool), DispatchError> {
         let state = self.state.clone();
         context::install(&state, || {
             let element = with_state(|state| state.element_for_node(node))?;
@@ -13846,16 +13929,17 @@ impl Runtime {
     pub fn delete_forward_node(&mut self, node: NodeId) -> Result<TurnReport, DispatchError> {
         let _turn = self.begin_direct_turn()?;
         self.delete_forward_node_inner(node, true)
+            .map(|(report, _)| report)
     }
 
     /// Delete 默认在 Event 阶段复用；重入门禁由外层原语负责。只有公开
     /// 原语在收尾后 drain 排队 Intent，routed keydown 的默认把 drain 留给
-    /// 外层 keydown turn。
+    /// 外层 keydown turn。返回值附带本次编辑是否已经运行 turn 收尾。
     fn delete_forward_node_inner(
         &mut self,
         node: NodeId,
         drain_intents: bool,
-    ) -> Result<TurnReport, DispatchError> {
+    ) -> Result<(TurnReport, bool), DispatchError> {
         let state = self.state.clone();
         context::install(&state, || {
             let element = with_state(|state| state.element_for_node(node))?;
@@ -13958,6 +14042,10 @@ impl Runtime {
     /// `drain_intents` 由公开编辑入口设置：routed keydown 的 Backspace/
     /// Delete 默认复用本函数，但外层 keydown turn 会在自己的收尾里 drain，
     /// 这里不能提前执行排队 Intent。
+    ///
+    /// 返回值附带本次调用是否已经运行了 turn 收尾（刷新）：无操作归约只
+    /// 结算 turn 状态、不刷新；其余路径都在这里恰好收尾一次。routed keydown
+    /// 的默认据此跳过自己的收尾，避免对失败的 factory 再跑一遍。
     fn apply_text_edit(
         &mut self,
         node: NodeId,
@@ -13966,7 +14054,7 @@ impl Runtime {
         edit: Edit<'_>,
         source: EventSource,
         drain_intents: bool,
-    ) -> Result<TurnReport, DispatchError> {
+    ) -> Result<(TurnReport, bool), DispatchError> {
         with_state(|state| state.require_editable_text_input(node, element, operation))?;
         let tree = with_state(|state| state.tree_for_element(element));
         // 收尾 flush 可能发布早先失败 turn 保留的帧：受控输入把编辑写回
@@ -14007,7 +14095,8 @@ impl Runtime {
             if drain_intents {
                 self.drain_queued_intents(&mut report);
             }
-            return Ok(report);
+            // 归约器没有可编辑内容：没有运行刷新，外层 turn 仍要收尾。
+            return Ok((report, false));
         };
         let text_edit::EditOutcome {
             value: new_value,
@@ -14063,7 +14152,7 @@ impl Runtime {
                 // 排队 Intent 在 changed/reveal 证据取样之后执行。
                 self.drain_queued_intents(&mut report);
             }
-            return Ok(report);
+            return Ok((report, true));
         }
         let finish = self.finish_command_changed();
         if let Some(error) = finish.error {
@@ -14090,7 +14179,7 @@ impl Runtime {
                 // 排队 Intent 在 changed/reveal 证据取样之后执行。
                 self.drain_queued_intents(&mut report);
             }
-            return Ok(report);
+            return Ok((report, true));
         }
         let committed = finish.committed;
         // 结算可能卸载这个输入；只有同一个 NodeId 仍是占用者时才夹取偏移。
@@ -14112,7 +14201,7 @@ impl Runtime {
         if drain_intents {
             self.drain_queued_intents(&mut report);
         }
-        Ok(report)
+        Ok((report, true))
     }
 
     /// 把一次编辑前后的编辑器状态记入该输入自己的历史。
@@ -14801,20 +14890,25 @@ impl Runtime {
     pub fn change_node(&mut self, node: NodeId, value: bool) -> Result<TurnReport, DispatchError> {
         let _turn = self.begin_direct_turn()?;
         self.change_node_inner(node, value, EventSource::Accessibility)
+            .map(|(report, _)| report)
     }
 
     /// 直接 change 的内部实现；click 默认在 Event 阶段复用，不再做重入门禁。
+    ///
+    /// 返回值附带本次 change 是否已经运行 turn 收尾（刷新）：禁用的目标
+    /// 提前返回、没有刷新；其余路径恰好收尾一次。外层 click/keydown 默认
+    /// 据此跳过自己的收尾。
     fn change_node_inner(
         &mut self,
         node: NodeId,
         value: bool,
         source: EventSource,
-    ) -> Result<TurnReport, DispatchError> {
+    ) -> Result<(TurnReport, bool), DispatchError> {
         let state = self.state.clone();
         context::install(&state, || {
             let element = with_state(|state| state.element_for_node(node))?;
             if with_state(|state| state.element_effectively_disabled(element)) {
-                return Ok(TurnReport::default());
+                return Ok((TurnReport::default(), false));
             }
             let tree = with_state(|state| state.tree_for_element(element));
             // 收尾 flush 可能发布早先失败 turn 保留的帧（例如同一棵树里
@@ -14871,7 +14965,7 @@ impl Runtime {
                 report.mark_changed();
             }
             report.merge_reveal(diff.reveal);
-            Ok(report)
+            Ok((report, true))
         })
     }
 
@@ -14888,19 +14982,24 @@ impl Runtime {
     pub fn submit_node(&mut self, node: NodeId) -> Result<TurnReport, DispatchError> {
         let _turn = self.begin_direct_turn()?;
         self.submit_node_inner(node, EventSource::Accessibility)
+            .map(|(report, _)| report)
     }
 
     /// 直接 submit 的内部实现；click/keydown 默认在 Event 阶段复用。
+    ///
+    /// 返回值附带本次 submit 是否已经运行 turn 收尾（刷新）：禁用的目标
+    /// 提前返回、没有刷新；其余路径恰好收尾一次。外层 click/keydown 默认
+    /// 据此跳过自己的收尾。
     fn submit_node_inner(
         &mut self,
         node: NodeId,
         source: EventSource,
-    ) -> Result<TurnReport, DispatchError> {
+    ) -> Result<(TurnReport, bool), DispatchError> {
         let state = self.state.clone();
         context::install(&state, || {
             let element = with_state(|state| state.element_for_node(node))?;
             if with_state(|state| state.element_effectively_disabled(element)) {
-                return Ok(TurnReport::default());
+                return Ok((TurnReport::default(), false));
             }
             let tree = with_state(|state| state.tree_for_element(element));
             // 收尾 flush 可能发布早先失败 turn 保留的帧；turn 开始时的已提交
@@ -14926,7 +15025,7 @@ impl Runtime {
             }
             report.extend_outcome(submit_event.is_consumed(), submit_event.is_prevented());
             report.merge_reveal(diff.reveal);
-            Ok(report)
+            Ok((report, true))
         })
     }
 
@@ -15248,12 +15347,12 @@ impl Runtime {
             .map(|(report, _)| report)
     }
 
-    /// 与 [`Self::traverse_focus_in_inner`] 相同，并报告焦点移动的收尾 flush
-    /// 是否失败。
+    /// 与 [`Self::traverse_focus_in_inner`] 相同，并报告焦点移动是否已经
+    /// 结束本 turn 的收尾（`finish_focus_turn` 运行了刷新）。
     ///
-    /// Tab 默认据此跳过 `route_keydown` 的最终 `finish_turn`：失败的
-    /// Show/For 仍带 dirty 标记，重试会重跑用户 factory 并把同一个 factory
-    /// 错误重复记入报告。
+    /// Tab 默认据此跳过 `route_keydown` 的最终 `finish_turn`：无论收尾成功
+    /// 还是失败，刷新已经恰好运行一次；失败的 Show/For 仍带 dirty 标记，
+    /// 再收尾只会重跑用户 factory 并把同一个 factory 错误重复记入报告。
     fn traverse_focus_in_inner_with_flush(
         &mut self,
         window: WindowCtx,
@@ -15269,6 +15368,7 @@ impl Runtime {
             }
             let tree = TreeSlot::Window(window.key);
             if with_state(|state| state.focus_order(tree)).is_empty() {
+                // 没有可聚焦控件：默认没有派发焦点事件，也没有运行收尾。
                 return Ok((TurnReport::default(), false));
             }
             self.traverse_focus_for_with_flush(tree, forward)
@@ -15285,7 +15385,8 @@ impl Runtime {
             .map(|(report, _)| report)
     }
 
-    /// 依次聚焦下一个目标并结束 turn；返回值同时报告收尾 flush 是否失败。
+    /// 依次聚焦下一个目标并结束 turn；返回值同时报告这次收尾是否运行
+    /// （移动焦点总是运行 `finish_focus_turn`）。
     fn traverse_focus_for_with_flush(
         &mut self,
         tree: TreeSlot,
@@ -15313,7 +15414,6 @@ impl Runtime {
         // Tab/方向键的焦点移动同样把收尾失败留在报告里；宿主键盘入口
         // 只把报告错误转成诊断，不再当成 target 失效吞掉。
         let result = self.move_focus(tree, Some(order[index]));
-        let flush_failed = result.is_err();
         self.finish_focus_turn(&mut report, result, baseline);
         let diff = frames.diff_since(Some(tree));
         // changed 取已提交影子的差异：焦点真的换了，或收尾 flush 发布了
@@ -15324,7 +15424,7 @@ impl Runtime {
             report.mark_changed();
         }
         report.merge_reveal(diff.reveal);
-        Ok((report, flush_failed))
+        Ok((report, true))
     }
 
     fn move_focus(&mut self, tree: TreeSlot, target: Option<usize>) -> Result<(), FocusFlushError> {
@@ -15601,6 +15701,12 @@ impl Runtime {
         if already {
             return;
         }
+        // 外层 settlement 的刷新已经失败时，嵌套 turn 不再重跑刷新：dirty
+        // 的失败结构留给下一次独立 turn 重试一次。`begin_turn` 为独立 turn
+        // 清零该标记，这里在每次 begin 之后恢复；某个嵌套 turn 自己失败后
+        // 同一 drain 里的后续兄弟也不重试，保证一次 settlement 至多一次
+        // 失败刷新。
+        let mut flush_failed = with_state(|state| state.turn.flush_failed);
         while let Some(queued) = with_state(|state| state.turn.queued_intents.pop_front()) {
             // 每个排队 Intent 是外层 turn 之后独立结算的 turn：它自己的
             // 绑定 fault、cleanup panic 与多树 flush 错误必须归入它自己的
@@ -15609,6 +15715,7 @@ impl Runtime {
             with_state(|state| {
                 state.begin_turn();
                 state.turn.draining_intents = true;
+                state.turn.flush_failed = flush_failed;
             });
             let mut nested = match self.dispatch_intent_now(queued.intent) {
                 Ok(nested) => nested,
@@ -15630,6 +15737,7 @@ impl Runtime {
             // 提前返回的路径（目标在排队后失效等）没有经过 finish_turn；
             // 立即结算本次 Intent 的 turn 状态，避免归属到下一条 Intent。
             self.drain_turn_state(&mut nested);
+            flush_failed |= with_state(|state| state.turn.flush_failed);
             absorb(nested);
         }
         with_state(|state| state.turn.draining_intents = false);
@@ -22938,6 +23046,104 @@ mod handler_drain_tests {
             "the batch tail must not silently drop unconsumed flush records"
         );
     }
+
+    thread_local! {
+        /// 失败 factory 的执行次数。工厂体里写 Signal 本身是结构写入
+        /// （`StructureWriteRejected`），测试因此用线程本地计数。
+        static REFRESHED_DRAIN_FACTORY_RUNS: Cell<u32> = const { Cell::new(0) };
+    }
+
+    #[component]
+    fn RefreshedDrainBomb() -> MountResult<MountPlan> {
+        REFRESHED_DRAIN_FACTORY_RUNS.with(|runs| runs.set(runs.get() + 1));
+        Err(MountError::Component("refreshed boom"))
+    }
+
+    #[component]
+    fn RefreshedDrainHost(changes: Rc<Cell<u32>>) -> MountResult<MountPlan> {
+        let open = signal(false);
+        let when = memo(move || open.get());
+        let changed = Rc::clone(&changes);
+        view! {
+            <view>
+                <button
+                    aria:label="victim"
+                    on:focus={move |_event: FocusEvent| open.set(true)}
+                >"Victim"</button>
+                <button aria:label="noop" on:click={|| {}}>"Noop"</button>
+                <checkbox
+                    aria:label="gate"
+                    on:change={move |_next: bool| changed.set(changed.get() + 1)}
+                />
+                <Show when={when}><RefreshedDrainBomb /></Show>
+            </view>
+        }
+    }
+
+    /// 焦点 turn 的刷新在提交之后失败（`Refreshed`）时，drain 的排队 click
+    /// 属于同一个 settlement：它的 change 默认仍然执行 handler 与本地切换，
+    /// 但不得再跑一次刷新。修复前嵌套 change 的收尾会重试带 dirty 标记的
+    /// Show factory，在同一个报告里追加第二条相同的 FactoryFailed 并第二次
+    /// 执行用户 factory。下一次独立 turn 才重试一次。
+    #[test]
+    fn a_refreshed_focus_drain_does_not_retry_the_dirty_factory() {
+        REFRESHED_DRAIN_FACTORY_RUNS.with(|runs| runs.set(0));
+        let changes = Rc::new(Cell::new(0_u32));
+        let mut app = Runtime::new();
+        app.declare_windows({
+            let changes = Rc::clone(&changes);
+            move |catalog| {
+                let changes = Rc::clone(&changes);
+                catalog.window(WindowSpec::new("main").primary(), move |_| {
+                    let changes = Rc::clone(&changes);
+                    view! { <RefreshedDrainHost changes={changes} /> }
+                })?;
+                Ok(())
+            }
+        })
+        .expect("declare the window");
+        let _window = app.show("main").expect("show the window");
+        let gate = node_id(&app, "gate");
+        queue_intent(&mut app, Intent::click(gate));
+
+        let report = app
+            .focus("victim")
+            .expect("the refreshed focus turn is contained");
+        assert_eq!(
+            report.errors(),
+            [TurnError::FactoryFailed(MountError::Component(
+                "refreshed boom"
+            ))],
+            "the settlement reports the failing factory exactly once"
+        );
+        assert_eq!(changes.get(), 1, "the queued click still runs");
+        assert_eq!(
+            REFRESHED_DRAIN_FACTORY_RUNS.with(Cell::get),
+            1,
+            "the drained click's finalize does not retry the dirty factory"
+        );
+
+        // 下一次独立 turn 才带着新的 settlement 重试一次；排队 click 的本地
+        // 复选框切换也随这次提交发布。
+        let report = app.click_label("noop").expect("the next independent turn");
+        assert_eq!(
+            report.errors(),
+            [TurnError::FactoryFailed(MountError::Component(
+                "refreshed boom"
+            ))],
+            "the next turn retries the still-broken branch once"
+        );
+        assert_eq!(
+            REFRESHED_DRAIN_FACTORY_RUNS.with(Cell::get),
+            2,
+            "the retry happens on the next turn, not inside the failed settlement"
+        );
+        assert_eq!(
+            app.checked("gate"),
+            Some(true),
+            "the queued click's local change is published by the next turn"
+        );
+    }
 }
 
 #[cfg(test)]
@@ -24156,9 +24362,11 @@ mod close_report_tests {
     }
 
     /// 残留在同一关闭报告里的位置固定：首个 flush 失败之后、drain 组
-    /// （多树其余失败）之前。种入残留的失败树必须是最后一棵刷新的树：
-    /// 下一棵 `refresh_tree_once` 会在入口把 `state.fault` 重置为 `None`。
-    /// 把折叠移到 `drain_turn_state_for_epoch` 之后，精确向量就会变成
+    /// （多树其余失败）之前。失败树的次级 typed 失败由 `refresh_tree_once`
+    /// 按树序暂存为 pending 记录（#429），而 `drain_turn_state_for_epoch`
+    /// 先于 `extra_flush_errors` 报告 pending；种入残留的失败树因此可以是
+    /// 任意一棵，不再依赖“最后一棵树”的旧写回顺序。把折叠移到
+    /// `drain_turn_state_for_epoch` 之后，精确向量就会变成
     /// [panic, first, extra, Context, Write]。
     #[test]
     fn close_panic_residual_channels_precede_the_drain_group() {
@@ -24413,12 +24621,15 @@ mod focus_finalize_tests {
         );
     }
 
-    /// `Refreshed` 跳过了 `finish_command_without_ui`；刷新失败写回 `State`
-    /// 的 fault 必须并入本 turn，而不是留给下一次无关 turn。公共 API 构造
-    /// 不出“树刷新期间记录 fault 且刷新随后失败”的场景（值阶段之前结算的
-    /// Memo fault 会成为本轮主错误），这里直接种入 `State` 固定收尾通道。
+    /// `Refreshed` 跳过了 `finish_command_without_ui`；刷新期间写进 `State`
+    /// 的 fault/write 与暂存的创建拒绝都必须并入本 turn，而不是留给下一次
+    /// 无关 turn。公开路径（结构阶段创建、值阶段第一次计算的 memo 加同树的
+    /// 失败 factory）由 `tests/focus.rs` 的
+    /// `a_refreshed_focus_turn_folds_a_lazy_memos_residual_channels` 固定，
+    /// 这里直接种入三个通道，固定折叠顺序与“不泄漏到下一轮”。#429 删除了
+    /// 旧注释里“公共 API 构造不出该场景”的错误前提。
     #[test]
-    fn a_refreshed_focus_turn_folds_residual_flush_faults() {
+    fn a_refreshed_focus_turn_folds_every_residual_channel() {
         let mut app = Runtime::new();
         app.mount(|| view! { <PressFinalizeProbe /> })
             .expect("mount the press probe");
@@ -24428,10 +24639,18 @@ mod focus_finalize_tests {
         let revision = app.tree_revision(TreeSlot::Root);
         crate::context::install(&state, || {
             let baseline = app.focus_baseline(TreeSlot::Root, None);
-            app.state.borrow_mut().fault = Some(crate::context::ContextFault {
-                operation: "Signal::set",
-                phase: Phase::Memo,
-            });
+            {
+                let mut state = app.state.borrow_mut();
+                state.fault = Some(crate::context::ContextFault {
+                    operation: "Signal::set",
+                    phase: Phase::Memo,
+                });
+                state.write_error = Some(WriteError::Context {
+                    operation: "Transaction::finish",
+                    phase: Phase::Memo,
+                });
+                state.creation_error = Some(CreationError::NoOwner { phase: Phase::Memo });
+            }
             app.finish_focus_turn(
                 &mut report,
                 Err(FocusFlushError::Refreshed(MountError::FactoryFailed(
@@ -24453,12 +24672,25 @@ mod focus_finalize_tests {
                     operation: "Signal::set",
                     phase: Phase::Memo,
                 }),
+                TurnError::Reactive(ReactiveError::Write(WriteError::Context {
+                    operation: "Transaction::finish",
+                    phase: Phase::Memo,
+                })),
+                TurnError::Creation(CreationError::NoOwner { phase: Phase::Memo }),
             ],
-            "the residual fault is folded after the flush's primary error"
+            "the residuals are folded after the flush's primary error in Context -> Write -> Creation order"
         );
-        assert!(
-            app.state.borrow().fault.is_none(),
-            "the folded fault does not leak into the next turn"
-        );
+        {
+            let state = app.state.borrow();
+            assert!(state.fault.is_none(), "the folded fault does not leak");
+            assert!(
+                state.write_error.is_none(),
+                "the folded write does not leak"
+            );
+            assert!(
+                state.creation_error.is_none(),
+                "the folded creation does not leak"
+            );
+        }
     }
 }

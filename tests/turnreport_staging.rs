@@ -443,6 +443,113 @@ fn every_failing_tree_in_one_refresh_is_reported() {
 }
 
 #[component]
+fn ResidualWindowBomb(message: &'static str) -> MountResult<MountPlan> {
+    Err(MountError::Component(message))
+}
+
+/// 结构阶段（`For` 装配新行）创建、值阶段第一次读取的 memo：`For` 新挂载
+/// 行不运行分支预刷新，所以 compute 在树的值阶段以 `Phase::Memo` 运行，
+/// 拒绝写入按 `mode` 记录 Context fault + 创建拒绝（1）或 Todo 事务 Write
+/// 错误（2）。同树的 Show factory 在同一次刷新里失败。
+#[component]
+fn ResidualRowTree(
+    store: Store,
+    mode: u8,
+    open: Signal<bool>,
+    message: &'static str,
+) -> MountResult<MountPlan> {
+    let rows = memo(move || store.rows(Filter::All));
+    let when = memo(move || open.get());
+    let sink = signal(0_i32);
+    view! {
+        <view>
+            <button
+                aria:label="open"
+                on:click={move || {
+                    open.set(true);
+                    let _ = Transaction::new().write(store.insert("lazy")).finish();
+                }}
+            >"Open"</button>
+            <For each={rows} store={store} key={|row: &TodoRow| row.id}>
+                {move |_row: RowView<TodoRow>| -> MountResult<MountPlan> {
+                    let probe = memo(move || {
+                        match mode {
+                            1 => {
+                                // Memo 阶段的 Signal 写入被拒绝，记录 Context
+                                // fault；同一 compute 里的隐式创建没有 owner。
+                                sink.set(1);
+                                let _rejected = signal(1_u32);
+                            }
+                            _ => {
+                                // Memo 阶段的 Todo 事务被拒绝，记录 Write 错误。
+                                let _ = Transaction::new()
+                                    .write(store.insert("ghost"))
+                                    .finish();
+                            }
+                        }
+                        String::from("lazy")
+                    });
+                    view! { <view><text>{probe}</text></view> }
+                }}
+            </For>
+            <Show when={when}>
+                <ResidualWindowBomb message={message} />
+            </Show>
+        </view>
+    }
+}
+
+/// 两棵失败树各自的残留通道（Context / 创建 / Write）在本 turn 的公开
+/// 报告里各出现一次、按树序，首个 flush 失败在前。修复前：第一棵树的
+/// fault 被下一棵树的刷新入口清空，第二棵树的 write 被前者冒领后又写回
+/// `State` 留给无关 turn；click 报告只剩首错、创建拒绝与另一棵树的
+/// factory 错误。
+#[test]
+fn a_public_turn_reports_every_failing_trees_residual_channels_in_tree_order() {
+    let mut app = Runtime::new();
+    let (store, open) = app
+        .setup(|| (Store::new(), signal(false)))
+        .expect("application setup");
+    app.declare_windows(move |catalog| {
+        catalog.window(WindowSpec::new("left").primary(), move |_| {
+            view! {
+                <ResidualRowTree store={store} mode={1_u8} open={open} message="left boom" />
+            }
+        })?;
+        catalog.window(WindowSpec::new("right"), move |_| {
+            view! {
+                <ResidualRowTree store={store} mode={2_u8} open={open} message="right boom" />
+            }
+        })?;
+        Ok(())
+    })
+    .expect("declare the windows");
+    let _left = app.show("left").expect("show the left window");
+    let _right = app.show("right").expect("show the right window");
+
+    let report = app
+        .click_label("open")
+        .expect("the multi-tree flush is contained in the click turn");
+    assert_eq!(
+        report.errors(),
+        [
+            TurnError::FactoryFailed(MountError::Component("left boom")),
+            TurnError::Reactive(ReactiveError::Context {
+                operation: "Signal::set",
+                phase: Phase::Memo,
+            }),
+            TurnError::Creation(CreationError::NoOwner { phase: Phase::Memo }),
+            TurnError::Reactive(ReactiveError::Write(WriteError::Context {
+                operation: "Transaction::finish",
+                phase: Phase::Memo,
+            })),
+            TurnError::FactoryFailed(MountError::Component("right boom")),
+        ],
+        "the first flush error leads; each failing tree's residuals follow in tree order"
+    );
+}
+
+#[component]
 fn FailingA() -> MountResult<MountPlan> {
     Err(MountError::Component("a boom"))
 }
