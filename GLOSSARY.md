@@ -93,7 +93,7 @@ _Avoid_: warning, log line
 _Avoid_: action error, command error
 
 **HandlerOutcome**:
-事件槽的返回值：`Ok` 或 `Err(HandlerError)`。`Err` 与 panic 停止本事件剩余处理器、传播阶段与默认动作，但已提交写入保留并继续 flush；两者作为 `TurnError::HandlerFailed`/`TurnError::HandlerPanicked` 进入 `TurnReport.errors`。处理器尾值 `()`、`Result<(), E>` 与 `WriteOp<T>` 经适配器归一为它。
+事件槽的返回值：`Ok` 或 `Err(HandlerError)`。`Err` 与 panic 停止本事件剩余处理器、传播阶段与默认动作，但已提交写入保留并继续 flush；两者作为 `TurnError::HandlerFailed`/`TurnError::HandlerPanicked` 进入 `TurnReport.errors`。处理器尾值 `()`、`Result<(), E>` 与 `WriteOp<T>` 经适配器归一为它。每个事件槽接受零参数或一参数闭包：零参数形式由 `view!` 按槽位的 payload 类型包装成 `&mut Payload` 处理器，不接收 payload，也不能 `consume`/`prevent_default`；需要控制 flow 时写一参数。零参数事件处理器不是数据位置的隐式 memo。
 _Avoid_: handler result, callback status
 
 **EventFlow**:

@@ -2566,6 +2566,90 @@ fn a_lone_mounted_editor_reports_a_deleted_row_and_keeps_its_value() {
     assert_eq!(editor_text(&app, "lone editor").as_deref(), Some("alpha"));
 }
 
+/// 同一行同时挂载文本绑定与编辑器；删除后两处 binding 读到同一个
+/// `MissingRow`，flush 级去重让 turn 报告恰好一条 typed `FieldFault`。
+#[component]
+fn MountedDeleteFault(store: RowStore<Note>, row: RowId) -> MountResult<MountPlan> {
+    let field = store.field::<String>(row, TEXT);
+    view! {
+        <view>
+            <text aria:label="deleted field">{field}</text>
+            <text-input
+                aria:label="deleted editor"
+                value={field}
+                on:input={move |_value: String| {}}
+            />
+            <button aria:label="deleted noop" on:click={|| {}}>"Noop"</button>
+        </view>
+    }
+}
+
+#[test]
+fn a_mounted_generic_field_reports_one_exact_deletion_fault_and_stays_mounted() {
+    let store = note_store();
+    let row = insert(&store, note(1, "alpha"));
+    let mut app = Runtime::new();
+    app.mount({
+        let store = store.clone();
+        move || view! { <MountedDeleteFault store={store} row={row} /> }
+    })
+    .expect("mount the fixed bindings");
+    let snapshot = app.presentation().expect("snapshot");
+    let text = snapshot
+        .find_label("deleted field")
+        .expect("the text binding")
+        .id();
+    let editor = snapshot
+        .find_label("deleted editor")
+        .expect("the editor")
+        .id();
+
+    store.remove(row).expect("delete the row");
+    for round in 0..2 {
+        let report = app
+            .click_label("deleted noop")
+            .expect("the deletion turn completes");
+        assert_eq!(
+            report.errors(),
+            [TurnError::FieldFault(ReadFault::FieldMissing(
+                FieldError::MissingRow(row)
+            ))],
+            "round {round}: the two bindings share one typed deletion fault"
+        );
+
+        let snapshot = app.presentation().expect("snapshot");
+        assert_eq!(
+            snapshot
+                .find_label("deleted field")
+                .expect("the text binding")
+                .text(),
+            "alpha",
+            "round {round}: the text binding keeps the last committed value"
+        );
+        let editor_element = snapshot.find_label("deleted editor").expect("the editor");
+        assert_eq!(
+            editor_element.text_value(),
+            Some("alpha"),
+            "round {round}: the committed snapshot keeps the editor value"
+        );
+        assert_eq!(
+            editor_element.id(),
+            editor,
+            "round {round}: the editor keeps its NodeId"
+        );
+        assert_eq!(
+            app.node_status(editor),
+            NodeStatus::Live,
+            "round {round}: the editor is still mounted"
+        );
+        assert_eq!(
+            app.node_status(text),
+            NodeStatus::Live,
+            "round {round}: the text binding is still mounted"
+        );
+    }
+}
+
 /// 同一行的两个字段：编辑器的 `on:input` 只写另一个字段。
 #[component]
 fn CrossFieldEditor(store: RowStore<Note>, row: RowId) -> MountResult<MountPlan> {

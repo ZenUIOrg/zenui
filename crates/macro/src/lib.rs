@@ -416,6 +416,10 @@ fn lower_attribute(attribute: &NodeAttribute) -> syn::Result<TokenStream> {
                 ));
             }
         };
+        // 零参数处理器按实际事件类型包装；包装后的闭包仍只在事件派发时调用
+        // 用户闭包，且不能 consume/prevent_default。`on:click` 使用专门的
+        // `on_click0`，其余事件槽在这里包一层 `&mut Payload`。
+        let zero_argument = closure_arity(expression) == Some(0) && event != "click";
         // 按值 payload 的兼容适配器已废弃（按值副本无法传播 flow）；
         // `view!` 的兼容写法继续可用，因此只在它们上面局部压制废弃警告。
         let value_adapter = match (&event, &param) {
@@ -428,7 +432,15 @@ fn lower_attribute(attribute: &NodeAttribute) -> syn::Result<TokenStream> {
             ) => name == "CompositionEvent",
             _ => false,
         };
-        let call = quote! { ::zenui::view::#constructor(#expression) };
+        let call = if zero_argument {
+            let payload = event_payload(event);
+            quote! {{
+                let mut zenui_zero_argument = #expression;
+                ::zenui::view::#constructor(move |_event: &mut #payload| zenui_zero_argument())
+            }}
+        } else {
+            quote! { ::zenui::view::#constructor(#expression) }
+        };
         return Ok(if value_adapter {
             quote_spanned! {expression.span()=>
                 {
@@ -498,6 +510,25 @@ fn closure_param(expression: &Expr) -> Option<Param> {
 /// 闭包字面量的参数个数；命名函数与其它表达式返回 `None`。
 fn closure_arity(expression: &Expr) -> Option<usize> {
     closure_expression(expression).map(|closure| closure.inputs.len())
+}
+
+/// 事件槽的 `&mut` payload 类型；零参数闭包按它包装成 typed handler。
+fn event_payload(event: &str) -> TokenStream {
+    match event {
+        "click" | "click_capture" | "click_bubble" | "dblclick" => {
+            quote! { ::zenui::view::ClickEvent }
+        }
+        "input" => quote! { ::zenui::view::InputEvent },
+        "change" => quote! { ::zenui::view::ChangeEvent },
+        "submit" => quote! { ::zenui::view::SubmitEvent },
+        "keydown" | "keydown_capture" | "keydown_bubble" => quote! { ::zenui::view::KeyEvent },
+        "focus" => quote! { ::zenui::view::FocusEvent },
+        "blur" => quote! { ::zenui::view::BlurEvent },
+        "compositionstart" | "compositionupdate" | "compositionend" | "compositioncancel" => {
+            quote! { ::zenui::view::CompositionEvent }
+        }
+        other => unreachable!("every supported event has a payload: {other}"),
+    }
 }
 
 fn closure_expression(expression: &Expr) -> Option<&syn::ExprClosure> {
@@ -960,6 +991,40 @@ mod tests {
         assert!(
             !expanded.to_string().contains("memo"),
             "For key and the row factory are not data positions"
+        );
+    }
+
+    #[test]
+    fn zero_argument_event_closures_wrap_every_payload_slot() {
+        let expanded = expand(quote! {
+            <view>
+                <button
+                    on:dblclick={|| save()}
+                    on:click_capture={|| save()}
+                    on:click_bubble={|| save()}
+                >"Click"</button>
+                <checkbox on:change={|| save()} />
+                <text-input
+                    on:input={|| save()}
+                    on:keydown={|| save()}
+                    on:keydown_capture={|| save()}
+                    on:focus={|| save()}
+                    on:blur={|| save()}
+                    on:compositionstart={|| save()}
+                />
+                <form on:submit={|| save()} />
+            </view>
+        })
+        .expect("zero-argument event closures lower to typed handlers");
+        let tokens = expanded.to_string();
+        assert_eq!(
+            tokens.matches("move | _event : & mut").count(),
+            11,
+            "each non-click event slot wraps the zero-argument closure: {tokens}"
+        );
+        assert!(
+            !tokens.contains("on_input_string"),
+            "a zero-argument input handler takes the typed payload path: {tokens}"
         );
     }
 

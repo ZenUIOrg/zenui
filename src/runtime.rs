@@ -20172,19 +20172,51 @@ mod binding_tests {
         );
     }
 
+    /// Confirm 策略的双 band 列表；close handler 显示声明的确认窗口并
+    /// 返回 `Pending`。epoch 完全由公开 `request_close` 建立，测试不注入
+    /// `state.close_epochs`。
+    fn two_band_confirm_fixture() -> (Runtime, WindowCtx, [u64; 2]) {
+        let mut app = Runtime::new();
+        app.declare_windows(|catalog| {
+            catalog.window(
+                WindowSpec::new("main")
+                    .primary()
+                    .close_policy(ClosePolicy::Confirm),
+                |window| {
+                    window
+                        .on_close(move |_event| {
+                            window
+                                .request_show("confirm")
+                                .expect("the close handler shows the confirmation window");
+                            CloseOutcome::Pending
+                        })
+                        .expect("register the close handler");
+                    view! { <TwoBandRows /> }
+                },
+            )?;
+            catalog.window(WindowSpec::new("confirm").confirmation_for("main"), |_| {
+                view! { <view><text>"confirm"</text></view> }
+            })
+        })
+        .expect("declare the confirm windows");
+        let window = app.show("main").expect("show the main window");
+        app.click_label("seed").expect("seed the rows");
+        let snapshot = app.presentation_of(window).expect("snapshot");
+        assert_eq!(snapshot.row_bands().len(), 2, "two windowed fors");
+        let bands = [snapshot.row_bands()[0].key(), snapshot.row_bands()[1].key()];
+        (app, window, bands)
+    }
+
     #[test]
     fn a_close_suspended_window_rejects_row_window_batches_before_any_factory() {
-        let (mut app, window, bands) = two_band_fixture();
-        app.state.borrow_mut().close_epochs.insert(
-            window.key,
-            CloseEpoch {
-                id: 0,
-                parent: window,
-                confirmation: "confirm",
-                focus: None,
-                reply: None,
-            },
+        let (mut app, window, bands) = two_band_confirm_fixture();
+        app.request_close(window)
+            .expect("the public close request creates the pending epoch");
+        assert!(
+            !app.window_accepts_input(window),
+            "the pending epoch suspends the parent window"
         );
+
         let failure = app
             .set_row_windows(window, &[(bands[0], RowWindow::new(5, 10))])
             .expect_err("a close-suspended window rejects the batch");
@@ -20193,48 +20225,65 @@ mod binding_tests {
             app.state.borrow().row_windows.is_empty(),
             "the rejected batch installs no request"
         );
+        let snapshot = app.presentation_of(window).expect("snapshot");
+        assert_eq!(
+            snapshot.row_bands()[0].first_row(),
+            0,
+            "the rejected batch does not move the mounted band"
+        );
     }
 
-    /// 防御性状态：epoch 只挂起创建它的那个 activation。
-    ///
-    /// 正常路径会在 Deny/Allow/quit 时移除 epoch，重开窗口拿到新 activation；
-    /// 这里直接注入一个遗留的旧 epoch，固定比较必须包含 activation，否则旧
-    /// 记录会错误地挂起重开后的新窗口。
+    /// 公开关闭协议：Deny 解除 epoch 后父窗口恢复输入；随后关闭并重开的
+    /// 新 activation 不受任何遗留挂起影响，窗口化批次正常应用。
     #[test]
-    fn a_stale_close_epoch_does_not_suspend_a_reopened_window() {
-        let mut app = Runtime::new();
-        app.declare_windows(|catalog| {
-            catalog.window(WindowSpec::new("main").primary(), |_| {
-                view! { <view><text>"main"</text></view> }
-            })
-        })
-        .expect("declare the window");
-        let old = app.show("main").expect("show the window");
-        app.close_window(old).expect("close the first activation");
+    fn a_denied_close_epoch_does_not_suspend_the_reopened_window() {
+        let (mut app, window, _) = two_band_confirm_fixture();
+        app.request_close(window)
+            .expect("the public close request creates the pending epoch");
+        assert!(!app.window_accepts_input(window));
+
+        let confirmation = app
+            .windows()
+            .iter()
+            .find(|info| info.spec.key() == "confirm")
+            .expect("the close handler showed the confirmation window")
+            .window;
+        app.request_close(confirmation)
+            .expect("the confirmation close denies the pending epoch");
+        assert!(
+            app.window_accepts_input(window),
+            "Deny restores the parent's input"
+        );
+        assert!(app.window_alive(window), "the parent stays open");
+
+        app.close_window(window).expect("close the parent");
         let reopened = app.show("main").expect("reopen the window");
         assert_ne!(
-            old.activation(),
+            window.activation(),
             reopened.activation(),
             "a reopened key gets a new activation"
         );
-
-        app.state.borrow_mut().close_epochs.insert(
-            "main",
-            CloseEpoch {
-                id: 0,
-                parent: old,
-                confirmation: "confirm",
-                focus: None,
-                reply: None,
-            },
-        );
         assert!(
-            app.state.borrow().window_close_pending(old),
-            "the stale epoch still names the activation it was created for"
-        );
-        assert!(
-            !app.state.borrow().window_close_pending(reopened),
+            app.window_accepts_input(reopened),
             "the old activation's epoch does not suspend the reopened window"
+        );
+        app.click_label("seed").expect("seed the reopened rows");
+        let snapshot = app.presentation_of(reopened).expect("snapshot");
+        assert_eq!(snapshot.row_bands().len(), 2, "two windowed fors");
+        let bands = [snapshot.row_bands()[0].key(), snapshot.row_bands()[1].key()];
+        let report = app
+            .set_row_windows(reopened, &[(bands[0], RowWindow::new(5, 10))])
+            .expect("the reopened window accepts row-window batches");
+        assert!(
+            report.is_ok(),
+            "the reopened batch reports no tree failure: {:?}",
+            report.errors()
+        );
+        let snapshot = app.presentation_of(reopened).expect("snapshot");
+        assert_eq!(
+            snapshot.row_bands()[0].first_row(),
+            5,
+            "the batch applies to the new activation"
         );
     }
 
@@ -22178,7 +22227,11 @@ mod handler_drain_tests {
             .id()
     }
 
-    /// 公共 API 不暴露 turn 内重入；与既有 FIFO 测试一样直接设置 phase。
+    /// 内部状态机用例：公开 API 当前没有“处理器内再次派发 Intent”的入口，
+    /// 因此这里直接设置 phase 来填充队列。它固定 `drain_queued_intents` 的
+    /// 实现契约，不冒充公开路径证据；公开可达的排队通道（窗口请求 FIFO、
+    /// 关闭回复、Delivery 批次）由 `tests/multi_window.rs`、
+    /// `tests/close_confirmation.rs` 与 `tests/tasks.rs` 覆盖。
     fn queue_intent(app: &mut Runtime, intent: Intent) {
         app.state.borrow_mut().phase = Phase::Event;
         app.dispatch_intent(intent).expect("queue the intent");
@@ -23266,9 +23319,10 @@ mod field_attempt_tests {
         app.focus_node(input).expect("focus the editor");
         app.set_caret_node(input, 5).expect("caret at the end");
 
-        // 模拟宿主在 turn 内再次派发：phase 不是 Idle 时 Intent 进入 FIFO
-        // 队列。与既有 `nested_intents_run_after_the_outer_turn_in_fifo_order`
-        // 一样直接设置 phase；公共 API 不暴露 turn 内重入。
+        // 内部状态机用例：公开 API 没有 handler 内再次派发的入口，这里与
+        // `nested_intents_run_after_the_outer_turn_in_fifo_order` 一样直接
+        // 设置 phase 来填充队列，只固定 drain 实现本身；公开队列证据见
+        // `tests/multi_window.rs::handler_queued_window_requests_apply_in_fifo_order_after_the_turn`。
         app.state.borrow_mut().phase = Phase::Event;
         app.dispatch_intent(Intent::keydown(
             input,

@@ -340,3 +340,295 @@ fn storage_stays_bounded_across_window_and_row_churn() {
         app.memory_report()
     );
 }
+
+// ---- 每行 Signal/Memo churn（#408）----
+//
+// 行 factory 在挂载期创建真实的每行资源（不是全局 Signal）：一个本地
+// Signal 供文本输入编辑，一个绑定到它的 Memo。测试固定：
+// - `set_title` 与行窗口滚动不重跑行 factory，保留仍挂载行的 NodeId；
+// - 滚出窗口的行释放自己的 Signal/Memo，滚入的行创建新的；
+// - 卸载整个列表后每行资源全部回到 free list；
+// - 反复 churn 不增长 Signal/Memo 槽数组。
+
+#[component]
+fn PerRowResources(store: Store) -> MountResult<MountPlan> {
+    let open = signal(true);
+    let rows = memo(move || store.rows(Filter::All));
+    view! {
+        <view>
+            <button aria:label="seed per-row" on:click={move || -> Result<(), WriteError> {
+                let mut transaction = Transaction::new();
+                for index in 0..100u32 {
+                    transaction = transaction.write(store.insert(format!("note {index}")));
+                }
+                transaction.finish()
+            }}>"Seed"</button>
+            <button aria:label="update per-row" on:click={move || -> Result<(), WriteError> {
+                let ids = store.keys(Filter::All);
+                Transaction::new()
+                    .write(store.set_title(ids[10], "updated"))
+                    .finish()
+            }}>"Update"</button>
+            <button aria:label="unmount per-row" on:click={move || open.set(false)}>"Unmount"</button>
+            <button aria:label="remount per-row" on:click={move || open.set(true)}>"Remount"</button>
+            <Show when={open}>
+                <view class="gap-0">
+                    <For
+                        each={rows}
+                        store={store}
+                        key={|row: &TodoRow| row.id}
+                        row-height={px(20.0)}
+                    >
+                        {move |row: RowView<TodoRow>| {
+                            let id = row.key();
+                            let title = store.title(id);
+                            let local = signal(row.get().title.clone());
+                            let derived = memo(move || format!("[{}]", local.get()));
+                            view! {
+                                <view style:height={once(px(20.0))}>
+                                    <text aria:label={once(format!("row {}", id.raw()))}>{derived}</text>
+                                    <text aria:label={once(format!("field {}", id.raw()))}>{title}</text>
+                                    <text-input
+                                        aria:label={once(format!("edit {}", id.raw()))}
+                                        value={local}
+                                        on:input={move |value: String| local.set(value)}
+                                    />
+                                </view>
+                            }
+                        }}
+                    </For>
+                </view>
+            </Show>
+        </view>
+    }
+}
+
+#[test]
+fn per_row_signals_and_memos_follow_the_mounted_row_window() {
+    let mut app = Runtime::new();
+    let store = app.setup(Store::new).expect("application setup");
+    app.declare_windows(move |catalog| {
+        catalog.window(WindowSpec::new("main").primary(), move |_| {
+            view! { <PerRowResources store={store} /> }
+        })
+    })
+    .expect("declare the per-row window");
+    let window = app.show("main").expect("show the per-row window");
+
+    let baseline = app.memory_report();
+    assert_eq!(
+        baseline.live_signals, 1,
+        "only the open-toggle Signal before seeding"
+    );
+    assert_eq!(
+        baseline.live_memos, 1,
+        "only the rows projection Memo before seeding"
+    );
+
+    app.click_label("seed per-row").expect("seed the notes");
+    let mounted = app.memory_report();
+    assert_eq!(
+        mounted.live_signals, 33,
+        "the toggle plus one Signal per mounted row (32-row window): {mounted:?}"
+    );
+    assert_eq!(
+        mounted.live_memos, 33,
+        "the rows Memo plus one Memo per mounted row: {mounted:?}"
+    );
+    let first_storage = app.storage_report();
+    assert_eq!(first_storage.signal_slots, 33);
+    assert_eq!(first_storage.memo_slots, 33);
+
+    let snapshot = app.presentation_of(window).expect("snapshot");
+    let labels: Vec<String> = snapshot
+        .elements()
+        .filter_map(|element| element.label().map(str::to_owned))
+        .filter(|label| label.starts_with("row "))
+        .collect();
+    assert_eq!(labels.len(), 32, "only the mounted window has row labels");
+    let row_label = labels[10].clone();
+    let raw = row_label.trim_start_matches("row ");
+    let field_label = format!("field {raw}");
+    let edit_label = format!("edit {raw}");
+    let label_node = snapshot
+        .find_label(&row_label)
+        .expect("the tracked row")
+        .id();
+    let edit_node = snapshot
+        .find_label(&edit_label)
+        .expect("the tracked editor")
+        .id();
+    assert_eq!(
+        snapshot
+            .find_label(&field_label)
+            .expect("the tracked field")
+            .text(),
+        "note 10",
+        "the field binding starts from the model"
+    );
+
+    // 行数据更新：绑定更新，行 factory 不重跑，NodeId 与每行资源不变。
+    app.click_label("update per-row")
+        .expect("update the tracked row");
+    let updated_snapshot = app.presentation_of(window).expect("snapshot");
+    assert_eq!(
+        updated_snapshot
+            .find_label(&field_label)
+            .expect("the tracked field")
+            .text(),
+        "updated",
+        "the Field binding follows set_title"
+    );
+    assert_eq!(
+        updated_snapshot
+            .find_label(&row_label)
+            .expect("the tracked row")
+            .id(),
+        label_node,
+        "a field update does not remount the row"
+    );
+    assert_eq!(
+        updated_snapshot
+            .find_label(&edit_label)
+            .expect("the tracked editor")
+            .id(),
+        edit_node,
+        "the local editor keeps its identity"
+    );
+    let updated = app.memory_report();
+    assert_eq!(updated.live_signals, 33);
+    assert_eq!(updated.live_memos, 33);
+
+    // 行窗口滚动：重叠行保留 NodeId；滚出窗口的行释放每行资源。
+    let band = app.presentation_of(window).expect("snapshot").row_bands()[0].key();
+    let report = app
+        .set_row_window(window, band, 10, 32)
+        .expect("scroll the row window");
+    assert!(
+        report.is_ok(),
+        "a clean row-window change reports no tree failure: {:?}",
+        report.errors()
+    );
+    let scrolled_snapshot = app.presentation_of(window).expect("snapshot");
+    assert_eq!(
+        scrolled_snapshot
+            .find_label(&row_label)
+            .expect("the overlapping row stays mounted")
+            .id(),
+        label_node,
+        "a row inside both windows keeps its NodeId"
+    );
+    assert_eq!(app.node_status(label_node), NodeStatus::Live);
+    let scrolled = app.memory_report();
+    assert_eq!(
+        scrolled.live_signals, 33,
+        "the mounted window still owns exactly 32 row Signals: {scrolled:?}"
+    );
+    assert_eq!(
+        scrolled.live_memos, 33,
+        "the mounted window still owns exactly 32 row Memos: {scrolled:?}"
+    );
+
+    // 更远的窗口完全移出被跟踪行：该行卸载，旧 NodeId 变 Stale。
+    let report = app
+        .set_row_window(window, band, 20, 32)
+        .expect("scroll past the tracked row");
+    assert!(
+        report.is_ok(),
+        "the second scroll reports no tree failure: {:?}",
+        report.errors()
+    );
+    assert_eq!(
+        app.node_status(label_node),
+        NodeStatus::Stale,
+        "a row outside the window is unmounted"
+    );
+    assert_eq!(
+        app.memory_report().live_signals,
+        33,
+        "the window still owns exactly 32 row Signals"
+    );
+
+    // 滚回第一窗口：被跟踪行重新挂载，得到新的 NodeId。
+    let report = app
+        .set_row_window(window, band, 0, 32)
+        .expect("scroll back");
+    assert!(
+        report.is_ok(),
+        "the scroll back reports no tree failure: {:?}",
+        report.errors()
+    );
+    let remounted_snapshot = app.presentation_of(window).expect("snapshot");
+    let remounted = remounted_snapshot
+        .find_label(&row_label)
+        .expect("the tracked row is mounted again")
+        .id();
+    assert_ne!(
+        remounted, label_node,
+        "a row that left and re-entered the window gets a fresh identity"
+    );
+    assert_eq!(app.node_status(remounted), NodeStatus::Live);
+
+    // 卸载整个列表：每行资源释放。
+    app.click_label("unmount per-row")
+        .expect("unmount the rows");
+    let unmounted = app.memory_report();
+    assert_eq!(
+        unmounted.live_signals, 1,
+        "only the unmount toggle's Signal survives: {unmounted:?}"
+    );
+    assert_eq!(
+        unmounted.live_memos, 1,
+        "only the rows projection Memo survives: {unmounted:?}"
+    );
+    let empty_storage = app.storage_report();
+    assert_eq!(
+        empty_storage.free_signal_slots,
+        empty_storage.signal_slots - 1,
+        "every row Signal slot is back in the free list: {empty_storage:?}"
+    );
+    assert_eq!(
+        empty_storage.free_memo_slots,
+        empty_storage.memo_slots - 1,
+        "every row Memo slot is back in the free list: {empty_storage:?}"
+    );
+    let unmounted_bytes = unmounted.signal_memo_bytes;
+    // 行窗口滚动可能在同一次结构 turn 里先挂新行、后释放旧行，槽数组
+    // 因此有一次性的高水位。churn 基线取第一次卸载之后：之后的每次
+    // 挂载必须只复用 free list，不再追加槽位。
+    let churn_baseline = app.storage_report();
+
+    // 重复 churn：槽数组不按挂载历史增长，卸载后的内存报告回到同一形状。
+    for round in 0..5 {
+        app.click_label("remount per-row")
+            .expect("remount the rows");
+        let mounted = app.memory_report();
+        assert_eq!(
+            mounted.live_signals, 33,
+            "round {round}: the remount owns the same per-row resources: {mounted:?}"
+        );
+        assert_eq!(mounted.live_memos, 33);
+        app.click_label("unmount per-row")
+            .expect("unmount the rows again");
+        let storage = app.storage_report();
+        assert_eq!(
+            storage.signal_slots, churn_baseline.signal_slots,
+            "round {round}: Signal slots are reused, not appended: {storage:?}"
+        );
+        assert_eq!(
+            storage.memo_slots, churn_baseline.memo_slots,
+            "round {round}: Memo slots are reused, not appended: {storage:?}"
+        );
+        let memory = app.memory_report();
+        assert_eq!(memory.live_memos, 1);
+        assert_eq!(
+            memory.signal_memo_bytes, unmounted_bytes,
+            "round {round}: row value bytes do not accumulate: {memory:?}"
+        );
+    }
+
+    app.close_window(window).expect("close the per-row window");
+    let closed = app.memory_report();
+    assert_eq!(closed.live_signals, 0, "the toggle Signal is released");
+    assert_eq!(closed.live_memos, 0, "the rows Memo is released");
+}

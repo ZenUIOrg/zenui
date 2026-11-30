@@ -1704,3 +1704,100 @@ fn a_plain_click_reports_the_kept_text_frame_its_flush_publishes() {
         "the committed frame carries the kept edit"
     );
 }
+
+/// 方案 §16.3/§16.5：事件处理器支持零参数或一参数。零参数形式在宏展开期
+/// 按槽位的 payload 类型包装，运行时派发时不传递 payload，也不能控制 flow。
+/// 本用例只走公开入口，逐一运行每个非 click 事件槽。
+#[test]
+fn zero_argument_event_handlers_run_on_every_public_slot() {
+    #[component]
+    fn ZeroArguments(events: Rc<RefCell<Vec<&'static str>>>) -> MountResult<MountPlan> {
+        let draft = signal(String::from("abc"));
+        let click = events.clone();
+        let double = events.clone();
+        let change = events.clone();
+        let input = events.clone();
+        let key = events.clone();
+        let focus = events.clone();
+        let blur = events.clone();
+        let submit = events.clone();
+        view! {
+            <view>
+                <button
+                    aria:label="zero-click"
+                    on:click={move || click.borrow_mut().push("click")}
+                    on:dblclick={move || double.borrow_mut().push("dblclick")}
+                >"Click"</button>
+                <checkbox
+                    aria:label="zero-check"
+                    on:change={move || change.borrow_mut().push("change")}
+                />
+                <form aria:label="zero-form" on:submit={move || submit.borrow_mut().push("submit")}>
+                    <text-input
+                        aria:label="zero-editor"
+                        value={draft}
+                        on:input={move || input.borrow_mut().push("input")}
+                        on:keydown={move || key.borrow_mut().push("keydown")}
+                        on:focus={move || focus.borrow_mut().push("focus")}
+                        on:blur={move || blur.borrow_mut().push("blur")}
+                    />
+                    <button aria:label="zero-submit" type="submit">"Save"</button>
+                </form>
+            </view>
+        }
+    }
+
+    let events = Rc::new(RefCell::new(Vec::new()));
+    let mut app = Runtime::new();
+    app.mount({
+        let events = events.clone();
+        move || view! { <ZeroArguments events={events} /> }
+    })
+    .expect("mount the zero-argument handlers");
+    let count = |name: &str| {
+        events
+            .borrow()
+            .iter()
+            .filter(|entry| **entry == name)
+            .count()
+    };
+
+    let button = node(&app, "zero-click");
+    let check = node(&app, "zero-check");
+    let editor = node(&app, "zero-editor");
+
+    app.click_node(button).expect("the zero-argument click");
+    assert_eq!(count("click"), 1, "the zero-argument click ran");
+
+    app.dispatch_intent(Intent::click_detailed(
+        button,
+        None,
+        None,
+        2,
+        Modifiers::default(),
+    ))
+    .expect("the zero-argument double-click");
+    assert_eq!(count("dblclick"), 1, "the zero-argument dblclick ran");
+
+    app.change_node(check, true)
+        .expect("the zero-argument change");
+    assert_eq!(count("change"), 1, "the zero-argument change ran");
+
+    app.focus_node(editor).expect("the zero-argument focus");
+    assert_eq!(count("focus"), 1, "the zero-argument focus ran");
+
+    app.type_text_node(editor, "X")
+        .expect("the zero-argument input");
+    assert_eq!(count("input"), 1, "the zero-argument input ran");
+
+    app.keydown_node(editor, Key::ArrowLeft)
+        .expect("the zero-argument keydown");
+    assert_eq!(count("keydown"), 1, "the zero-argument keydown ran");
+
+    app.blur_node(editor).expect("the zero-argument blur");
+    assert_eq!(count("blur"), 1, "the zero-argument blur ran");
+
+    app.click_label("zero-submit")
+        .expect("the zero-argument submit");
+    assert_eq!(count("submit"), 1, "the form submits exactly once");
+}
