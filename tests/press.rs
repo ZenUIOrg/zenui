@@ -716,9 +716,10 @@ fn a_press_reports_the_kept_text_frame_its_flush_publishes() {
     );
 }
 
-/// 受控输入保留了一次未发布的 `abX`/caret 3（已提交仍是 `ab`/2）。宿主在
-/// 同一输入上按压到 caret 2：本地 caret 的移动只是把保留状态对齐回已提交
-/// 帧，按压提交的已提交位置没有变化。
+/// 受控输入在一次失败的编辑 turn 里留下待结算的 `abX`/caret 3（已提交仍是
+/// `ab`/2）。失败的命令不放弃派发：宿主在同一输入上按压到 caret 2 时，收尾
+/// 按投递滞后保留 `abX` 并把它发布为已提交帧，changed 按这次文本帧差报告，
+/// caret 落在已提交位置所以不请求显露。再按压一次时帧不再变化。
 #[component]
 fn KeptCaretPress(mode: Rc<Cell<u8>>) -> MountResult<MountPlan> {
     let sink = signal(0_i32);
@@ -745,7 +746,7 @@ fn KeptCaretPress(mode: Rc<Cell<u8>>) -> MountResult<MountPlan> {
 }
 
 #[test]
-fn a_press_that_discards_a_kept_frame_reports_no_change() {
+fn a_press_publishes_a_kept_frame_then_a_repeat_reports_no_change() {
     let mode = Rc::new(Cell::new(0_u8));
     let mut app = Runtime::new();
     app.mount({
@@ -780,8 +781,8 @@ fn a_press_that_discards_a_kept_frame_reports_no_change() {
         "the failed edit keeps the local caret"
     );
 
-    // 目标已经是焦点：这次按压不移动焦点，只把本地 caret 放到 2；收尾
-    // 把保留的文本对齐回绑定，已提交帧没有变化。
+    // 目标已经是焦点：这次按压不移动焦点，只把本地 caret 放到 2；收尾把
+    // 待结算的本地文本发布为已提交帧。
     mode.set(2);
     let revision = app.presentation_revision();
     let report = app
@@ -793,16 +794,29 @@ fn a_press_that_discards_a_kept_frame_reports_no_change() {
         "the caret placement commits the tree"
     );
     assert!(
-        !report.changed(),
-        "a caret placement onto the committed frame is not a change"
+        report.changed(),
+        "the press publishes the kept local text frame"
     );
     assert!(
         !report.reveal().needs_reveal(),
-        "the press requests no caret reveal"
+        "the committed caret did not move, so the press requests no caret reveal"
     );
     assert_eq!(app.caret("press-kept-editor"), Some(2));
     let snapshot = app.presentation().expect("snapshot");
     let editor = snapshot.find_label("press-kept-editor").expect("editor");
-    assert_eq!(editor.text_value(), Some("ab"));
+    assert_eq!(editor.text_value(), Some("abX"));
     assert_eq!(editor.edit().expect("edit state").caret(), 2);
+
+    // 已提交帧与前一次相同：重复按压保持静默。
+    let report = app
+        .dispatch_intent(Intent::press(input, Some(2)))
+        .expect("the repeating press is contained");
+    assert!(
+        !report.changed(),
+        "a repeated press onto the committed frame is not a change"
+    );
+    assert!(
+        !report.reveal().needs_reveal(),
+        "the repeated press requests no reveal"
+    );
 }
