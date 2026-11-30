@@ -8,6 +8,11 @@
 
 #![deny(missing_docs)]
 
+// `zenui-macro` 的展开使用 `::zenui::…` 绝对路径；测试构建把 runtime 暴露为
+// `zenui`。runtime 的公开面与 facade 是同一份实现，测试不需要 facade 依赖。
+#[cfg(all(test, windows))]
+extern crate zenui_runtime as zenui;
+
 // 平台能力的模块归属一次固定：后续工单只增加实现，不再改动 crate 结构。
 #[cfg(windows)]
 pub mod accessibility;
@@ -21,6 +26,8 @@ pub mod drag_drop;
 mod file_dialog;
 #[cfg(windows)]
 mod host;
+#[cfg(windows)]
+mod host_id;
 #[cfg(windows)]
 pub mod menus;
 #[cfg(windows)]
@@ -43,11 +50,16 @@ pub use file_dialog::FileDialogPresenter;
 #[cfg(windows)]
 pub use host::{
     DeviceLostError, Frame, GpuAdapterInfo, Host, HostConfig, HostDiagnostic, HostDiagnosticKind,
-    HostError, SystemPreferences,
+    HostError,
 };
 #[cfg(windows)]
 pub use startup::show_startup_error;
 #[cfg(windows)]
 pub use tray::{TrayIconRequest, TrayMenuRequest, TrayPresenter, TrayTooltipRequest};
+// 平台中立的宿主能力契约；宿主实现这些 trait，嵌入方与测试也可以注入。
+#[cfg(windows)]
+pub use zenui_host::{
+    HostWindowId, ProviderError, SystemPreferences, SystemPreferencesProvider, TrayIcon,
+};
 // 文本资产类型属于渲染器，跨平台可用；模板的资产加载不依赖宿主。
 pub use zenui_render::{FontAsset, TextAssetError, TextAssets};

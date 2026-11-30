@@ -1,9 +1,13 @@
 #![allow(unused_braces)]
 
+// 测试沿用 `zenui::` 路径；runtime 与 facade 导出同一份实现。
+extern crate zenui_runtime as zenui;
+
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU32, Ordering};
 
-use zenui::prelude::*;
+use zenui_runtime::prelude::*;
+
 use zenui_demo::{DETAILS_WINDOW, open_todo_window, seed};
 
 fn open_seeded() -> (Runtime, WindowCtx) {

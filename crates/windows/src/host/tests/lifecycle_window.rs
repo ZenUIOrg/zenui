@@ -1828,7 +1828,7 @@ fn a_file_dialog_completion_redrives_a_suspended_delivery() {
     assert!(!host.wake.is_pending());
     assert!(!host.runtime.has_ready_delivery());
 
-    host.set_file_dialog_presenter(|_: HWND, _: &FileDialogOptions| {
+    host.set_file_dialog_presenter(|_: HostWindowId, _: &FileDialogOptions| {
         FileDialogOutcome::Picked(vec![std::path::PathBuf::from("picked.txt")])
     })
     .expect("install the presenter");

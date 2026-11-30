@@ -1,19 +1,24 @@
 #![cfg(windows)]
 #![allow(unused_braces)]
 
+// `zenui-macro` 展开使用 `::zenui::…` 绝对路径；把 runtime 暴露为 `zenui`。
+extern crate zenui_runtime as zenui;
+
 use std::cell::{Cell, RefCell};
 use std::path::PathBuf;
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 
-use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
+use windows::Win32::Foundation::{LPARAM, WPARAM};
 use windows::Win32::UI::Input::KeyboardAndMouse::VK_TAB;
 use windows::Win32::UI::WindowsAndMessaging::{
     DispatchMessageW, MSG, PM_REMOVE, PeekMessageW, PostMessageW, TranslateMessage, WM_CHAR,
     WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP,
 };
-use zenui::prelude::*;
-use zenui_windows::{Host, HostConfig};
+use zenui_macro::{component, view};
+use zenui_runtime::prelude::*;
+
+use zenui_windows::{Host, HostConfig, HostWindowId};
 
 const MAIN: &str = "main";
 
@@ -255,8 +260,9 @@ fn install_recording(harness: &mut Harness, calls: &Calls, outcome: FileDialogOu
     let slot = calls.clone();
     harness
         .host
-        .set_file_dialog_presenter(move |anchor: HWND, options: &FileDialogOptions| {
-            slot.borrow_mut().push((anchor.0 as isize, options.clone()));
+        .set_file_dialog_presenter(move |anchor: HostWindowId, options: &FileDialogOptions| {
+            slot.borrow_mut()
+                .push((anchor.raw() as isize, options.clone()));
             outcome.clone()
         })
         .expect("install the presenter");
@@ -316,16 +322,18 @@ fn a_presenter_can_pump_nested_messages_without_holding_the_host() {
 
     let calls: Calls = Rc::new(RefCell::new(Vec::new()));
     let slot = calls.clone();
+    let anchor_hwnd = harness.host.hwnd(MAIN).expect("the main HWND");
     harness
         .host
-        .set_file_dialog_presenter(move |anchor: HWND, options: &FileDialogOptions| {
-            slot.borrow_mut().push((anchor.0 as isize, options.clone()));
+        .set_file_dialog_presenter(move |anchor: HostWindowId, options: &FileDialogOptions| {
+            slot.borrow_mut()
+                .push((anchor.raw() as isize, options.clone()));
             // 安全：post 只排队；嵌套循环在当前 UI 线程派发回窗口过程。
             // 按下 Pick 已把焦点移到按钮，用两次 Tab 证明嵌套消息确实到达 host。
             unsafe {
                 for _ in 0..2 {
                     PostMessageW(
-                        Some(anchor),
+                        Some(anchor_hwnd),
                         WM_KEYDOWN,
                         WPARAM(VK_TAB.0 as usize),
                         LPARAM(0),
@@ -382,8 +390,9 @@ fn a_worker_wake_is_delivered_while_the_dialog_is_open() {
     let delivered = Rc::clone(&harness.delivered);
     harness
         .host
-        .set_file_dialog_presenter(move |anchor: HWND, options: &FileDialogOptions| {
-            slot.borrow_mut().push((anchor.0 as isize, options.clone()));
+        .set_file_dialog_presenter(move |anchor: HostWindowId, options: &FileDialogOptions| {
+            slot.borrow_mut()
+                .push((anchor.raw() as isize, options.clone()));
             // 等待 worker 结果真正交付，而不是固定的 50 ms；阻塞期间仍泵送
             // 本线程消息，嵌套循环才能把任务唤醒送达。
             let deadline = Instant::now() + Duration::from_secs(5);
@@ -435,11 +444,12 @@ fn mixed_requests_are_served_fifo_and_never_nested() {
     let slot_index = index.clone();
     harness
         .host
-        .set_file_dialog_presenter(move |anchor: HWND, options: &FileDialogOptions| {
+        .set_file_dialog_presenter(move |anchor: HostWindowId, options: &FileDialogOptions| {
             if slot_active.replace(true) {
                 slot_nested.set(true);
             }
-            slot.borrow_mut().push((anchor.0 as isize, options.clone()));
+            slot.borrow_mut()
+                .push((anchor.raw() as isize, options.clone()));
             let current = slot_index.get();
             slot_index.set(current + 1);
             slot_active.set(false);

@@ -62,11 +62,12 @@ use windows::Win32::UI::Accessibility::{
 use windows::Win32::UI::Input::KeyboardAndMouse::IsWindowEnabled;
 use windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow;
 use windows::core::{BOOL, BSTR, Error, HRESULT, PCWSTR, Result as WinResult, implement};
-use zenui::{
-    ActivationId, NodeId, PresentationSnapshot, SnapshotAction, SnapshotActions, SnapshotAttr,
-    SnapshotElement, SnapshotNode,
+use zenui_presentation::{
+    NodeId, PresentationSnapshot, SnapshotAction, SnapshotActions, SnapshotAttr, SnapshotElement,
+    SnapshotNode,
 };
 use zenui_render::{DecorationKind, Rect, Scene, Viewport};
+use zenui_runtime::ActivationId;
 
 use crate::host::post_uia_action;
 

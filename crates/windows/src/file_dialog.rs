@@ -18,27 +18,14 @@ use windows::Win32::UI::Shell::{
     IFileDialog, IFileOpenDialog, IFileSaveDialog, IShellItem, IShellItemArray, SIGDN_FILESYSPATH,
 };
 use windows::core::{HRESULT, Interface, PCWSTR};
-use zenui::prelude::*;
+use zenui_host::HostWindowId;
+use zenui_runtime::prelude::*;
 
-/// The host presents one request at a time on the UI thread.
-///
-/// The default presenter is the native shell dialog selected by
-/// [`FileDialogOptions::kind`]; tests install a closure with
-/// [`crate::Host::set_file_dialog_presenter`]. A presenter must return an
-/// outcome and must not retain the anchor after it returns.
-pub trait FileDialogPresenter {
-    /// Present the requested picker for `anchor` and return the user's choice.
-    fn present(&mut self, anchor: HWND, options: &FileDialogOptions) -> FileDialogOutcome;
-}
+use crate::host_id::to_hwnd;
 
-impl<F> FileDialogPresenter for F
-where
-    F: FnMut(HWND, &FileDialogOptions) -> FileDialogOutcome,
-{
-    fn present(&mut self, anchor: HWND, options: &FileDialogOptions) -> FileDialogOutcome {
-        self(anchor, options)
-    }
-}
+// 展示契约由 `zenui-host` 定义；既有 `zenui_windows::FileDialogPresenter`
+// 路径经这个 re-export 保持有效。
+pub use zenui_host::FileDialogPresenter;
 
 /// `IFileOpenDialog::Show` reports user cancellation as `ERROR_CANCELLED`.
 const ERROR_CANCELLED_HRESULT: HRESULT = HRESULT(0x8007_04C7_u32 as i32);
@@ -47,8 +34,8 @@ const ERROR_CANCELLED_HRESULT: HRESULT = HRESULT(0x8007_04C7_u32 as i32);
 pub(crate) struct NativeFileDialog;
 
 impl FileDialogPresenter for NativeFileDialog {
-    fn present(&mut self, anchor: HWND, options: &FileDialogOptions) -> FileDialogOutcome {
-        present_native(anchor, options)
+    fn present(&mut self, anchor: HostWindowId, options: &FileDialogOptions) -> FileDialogOutcome {
+        present_native(to_hwnd(anchor), options)
     }
 }
 

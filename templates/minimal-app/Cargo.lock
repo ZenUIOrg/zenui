@@ -2332,6 +2332,13 @@ name = "zenui-core"
 version = "0.1.0"
 
 [[package]]
+name = "zenui-host"
+version = "0.1.0"
+dependencies = [
+ "zenui-runtime",
+]
+
+[[package]]
 name = "zenui-macro"
 version = "0.1.0"
 dependencies = [
@@ -2394,8 +2401,10 @@ dependencies = [
  "wgpu",
  "windows",
  "windows-core",
- "zenui",
+ "zenui-host",
+ "zenui-presentation",
  "zenui-render",
+ "zenui-runtime",
 ]
 
 [[package]]

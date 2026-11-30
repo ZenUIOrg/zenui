@@ -19,7 +19,7 @@ use windows::Win32::UI::Accessibility::{
     TextPatternRangeEndpoint, TextUnit, UIA_TEXTATTRIBUTE_ID, UiaPoint,
 };
 use windows::core::{BOOL, BSTR, Error, Interface, Ref, Result as WinResult, implement};
-use zenui::{NodeId, SnapshotAction};
+use zenui_presentation::{NodeId, SnapshotAction};
 
 use super::{
     AccessibilityTree, AccessibleNode, ControlType, ProviderKey, UiAction, WindowAccessibility,

@@ -10,7 +10,10 @@ rust-version.workspace = true
 description = "Shared minimal Todo demo mounted by the examples and the Windows host"
 
 [dependencies]
-zenui.workspace = true
+# demo 只使用 SDK 的公开类型与宏；它们分别由 runtime 与 macro 提供，
+# 不需要 `zenui` facade 聚合层。
+zenui-macro.workspace = true
+zenui-runtime.workspace = true
 
 [lints]
 workspace = true

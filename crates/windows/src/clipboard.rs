@@ -4,7 +4,6 @@
 //! `CF_UNICODETEXT` 原生实现，隐藏宿主默认没有 provider，CI 不触碰系统
 //! 剪贴板。剪贴板失败对用户是静默无操作，不产生 `HostError`，也不改写文本。
 
-use std::fmt;
 use std::time::Duration;
 
 use windows::Win32::Foundation::{GlobalFree, HANDLE, HGLOBAL};
@@ -19,49 +18,10 @@ use windows::Win32::System::Ole::CF_UNICODETEXT;
 const OPEN_ATTEMPTS: usize = 5;
 const OPEN_RETRY: Duration = Duration::from_millis(10);
 
-/// 剪贴板读写失败。
-///
-/// 宿主把读写失败当作静默无操作；类型保留失败原因供嵌入方诊断，不进入
-/// 用户可见错误路径。
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct ClipboardError {
-    message: String,
-}
-
-impl ClipboardError {
-    /// 用诊断消息构造错误。
-    pub fn new(message: impl Into<String>) -> Self {
-        Self {
-            message: message.into(),
-        }
-    }
-
-    /// 失败的诊断消息。
-    pub fn message(&self) -> &str {
-        &self.message
-    }
-}
-
-impl fmt::Display for ClipboardError {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter.write_str(&self.message)
-    }
-}
-
-impl std::error::Error for ClipboardError {}
-
-/// 宿主剪贴板读写 seam。
-///
-/// 可见宿主默认安装 `CF_UNICODETEXT` 原生实现；隐藏宿主没有 provider，
-/// 因此 `Ctrl+C`/`Ctrl+V` 不产生任何系统剪贴板 I/O。测试与嵌入方可以注入
-/// 自己的实现。方法在 UI 线程调用，panic 会被宿主 contain 为无操作。
-pub trait ClipboardProvider {
-    /// 读取 Unicode 文本；剪贴板没有文本时返回 `Ok(None)`。
-    fn read_text(&mut self) -> Result<Option<String>, ClipboardError>;
-
-    /// 用 `text` 替换剪贴板 Unicode 文本；失败返回错误。
-    fn write_text(&mut self, text: &str) -> Result<(), ClipboardError>;
-}
+// 能力契约由 `zenui-host` 定义；这里保留同名 re-export，既有
+// `zenui_windows::ClipboardProvider` 与 crate 内 `crate::clipboard::*` 路径
+// 保持有效，原生实现实现的是同一组 trait。
+pub use zenui_host::{ClipboardError, ClipboardProvider};
 
 /// 单行输入接受的剪贴板文本：去掉 NUL、换行与其它控制字符，保留 Unicode。
 pub(crate) fn single_line_text(text: &str) -> String {
