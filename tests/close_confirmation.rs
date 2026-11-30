@@ -837,6 +837,10 @@ fn a_panicking_handler_leaves_the_parent_open() {
         "the close turn report carries the same panic: {:?}",
         report.errors()
     );
+    assert!(
+        !report.changed(),
+        "a panic with no writes and no committed frame change stays silent"
+    );
     assert_eq!(harness.close_runs.get(), 1);
     assert!(harness.app.window_alive(harness.main));
     assert!(harness.app.window_accepts_input(harness.main));
@@ -1508,33 +1512,18 @@ fn a_panicking_close_handler_reports_writes_and_every_failing_tree() {
     let WindowError::Close(CloseError::HandlerPanicked { report, .. }) = &error else {
         panic!("unexpected close error: {error:?}");
     };
-    assert!(
-        matches!(
-            report.errors().first(),
-            Some(TurnError::HandlerPanicked(panic)) if panic.message() == "close tail boom"
-        ),
-        "the panic leads the close turn report: {:?}",
-        report.errors()
+    assert_eq!(
+        report.errors(),
+        [
+            TurnError::HandlerPanicked(PanicInfo::new("close tail boom")),
+            TurnError::FieldFault(ReadFault::FieldMissing(FieldError::MissingRow(first))),
+            TurnError::FieldFault(ReadFault::FieldMissing(FieldError::MissingRow(second))),
+        ],
+        "the panic leads, then both failing trees' field faults in tree order"
     );
     assert!(
         report.changed(),
         "the signal written before the panic is committed presentation"
-    );
-    let faults: Vec<_> = report
-        .errors()
-        .iter()
-        .filter_map(|error| match error {
-            TurnError::FieldFault(ReadFault::FieldMissing(FieldError::MissingRow(row))) => {
-                Some(*row)
-            }
-            _ => None,
-        })
-        .collect();
-    assert_eq!(
-        faults,
-        [first, second],
-        "both failing trees' field faults reach the close report: {:?}",
-        report.errors()
     );
     assert!(
         app.window_alive(main),
@@ -1586,13 +1575,457 @@ fn a_panicking_close_handler_reports_a_request_budget_overflow() {
     let WindowError::Close(CloseError::HandlerPanicked { report, .. }) = &error else {
         panic!("unexpected close error: {error:?}");
     };
+    assert_eq!(
+        report.errors(),
+        [
+            TurnError::HandlerPanicked(PanicInfo::new("close budget boom")),
+            TurnError::BudgetExceeded(TurnBudget::DEFAULT),
+        ],
+        "the request-budget overflow belongs to the close report"
+    );
+
+    // abort_close_epoch 把队列截断到调用前的长度；panic 前 64 条已接受的
+    // show 请求不能留在队列里，在关闭错误返回后被宿主结算出一扇幽灵确认窗。
+    app.apply_window_requests()
+        .expect("the aborted close leaves no queued requests");
     assert!(
-        matches!(
-            report.errors(),
-            [TurnError::HandlerPanicked(panic), TurnError::BudgetExceeded(_)]
-                if panic.message() == "close budget boom"
-        ),
-        "the request-budget overflow belongs to the close report: {:?}",
-        report.errors()
+        app.windows()
+            .iter()
+            .all(|info| info.spec.key() != "confirm"),
+        "the aborted epoch truncates the handler's queued show requests"
+    );
+}
+
+// ---- #404 fix round v2: close-panic report tail channels ----
+
+/// 嵌套关闭处理器 panic：错误与报告归属嵌套窗口，父窗口的关闭仍按自己的
+/// 确认流程结算，不会把嵌套 panic 认成自己的失败。
+#[test]
+fn a_nested_close_panic_is_attributed_to_the_nested_window() {
+    let nested: Rc<RefCell<Option<WindowCtx>>> = Rc::new(RefCell::new(None));
+    let main_nested = nested.clone();
+    let mut app = Runtime::new();
+    app.declare_windows(move |catalog| {
+        catalog.window(
+            WindowSpec::new("main")
+                .primary()
+                .close_policy(ClosePolicy::Confirm),
+            move |window| {
+                let nested = main_nested.clone();
+                window
+                    .on_close(move |_| {
+                        window
+                            .request_show("confirm-main")
+                            .expect("show the parent confirmation");
+                        if let Some(target) = *nested.borrow() {
+                            target.request_close().expect("queue the nested close");
+                        }
+                        CloseOutcome::Pending
+                    })
+                    .expect("register the main close handler");
+                view! { <view /> }
+            },
+        )?;
+        catalog.window(
+            WindowSpec::new("confirm-main").confirmation_for("main"),
+            |_| view! { <view /> },
+        )?;
+        catalog.window(
+            WindowSpec::new("nested").close_policy(ClosePolicy::Confirm),
+            |window| {
+                window
+                    .on_close(|_| -> CloseOutcome { panic!("nested close boom") })
+                    .expect("register the panicking nested close handler");
+                view! { <view /> }
+            },
+        )?;
+        catalog.window(
+            WindowSpec::new("confirm-nested").confirmation_for("nested"),
+            |_| view! { <view /> },
+        )?;
+        Ok(())
+    })
+    .expect("catalog");
+    let main = app.show("main").expect("show main");
+    let nested_window = app.show("nested").expect("show the nested window");
+    *nested.borrow_mut() = Some(nested_window);
+
+    app.request_close(main)
+        .expect("the parent close keeps its own pending confirmation");
+    assert!(app.window_alive(main), "the parent stays open");
+    assert!(
+        app.window_alive(nested_window),
+        "the nested window stays open"
+    );
+    assert!(
+        app.window_accepts_input(nested_window),
+        "the nested abort restores its input"
+    );
+
+    let diagnostics = app.take_diagnostics_with_windows();
+    assert_eq!(diagnostics.len(), 1, "one nested failure is recorded");
+    let (window, diagnostic) = &diagnostics[0];
+    assert_eq!(
+        *window,
+        Some("nested"),
+        "attribution follows the nested window"
+    );
+    let RuntimeDiagnostic::WindowRequestFailed(WindowError::Close(CloseError::HandlerPanicked {
+        window: nested_key,
+        panic,
+        report,
+    })) = diagnostic
+    else {
+        panic!("unexpected nested diagnostic: {diagnostic:?}");
+    };
+    assert_eq!(*nested_key, "nested");
+    assert_eq!(panic.message(), "nested close boom");
+    assert_eq!(
+        report.errors(),
+        [TurnError::HandlerPanicked(PanicInfo::new(
+            "nested close boom"
+        ))],
+        "the nested report belongs to the nested close turn"
+    );
+}
+
+#[component]
+fn CloseFlushBoom() -> MountResult<MountPlan> {
+    Err(MountError::Component("close factory boom"))
+}
+
+#[component]
+fn CloseFlushResidualProbe(broken: Signal<bool>) -> MountResult<MountPlan> {
+    let show_broken = memo(move || broken.get());
+    view! {
+        <view>
+            <Show when={show_broken}><CloseFlushBoom /></Show>
+        </view>
+    }
+}
+
+/// 首个 flush 失败（失败的 Show 工厂）必须进入关闭报告。这里固定入口错误
+/// 本身不能被静默丢弃；收尾把次要 fault/write 写回 State 的残留折叠由
+/// `src/runtime.rs` 的 `close_report_tests` 固定。
+#[test]
+fn a_panicking_close_handler_reports_the_first_flush_failure() {
+    let mut app = Runtime::new();
+    let broken = app.setup(|| signal(false)).expect("setup the branch");
+    app.declare_windows(move |catalog| {
+        catalog.window(
+            WindowSpec::new("main")
+                .primary()
+                .close_policy(ClosePolicy::Confirm),
+            move |window| {
+                window
+                    .on_close(move |_| {
+                        broken.set(true);
+                        panic!("close flush boom")
+                    })
+                    .expect("register the close handler");
+                view! { <CloseFlushResidualProbe broken={broken} /> }
+            },
+        )?;
+        catalog.window(
+            WindowSpec::new("confirm").confirmation_for("main"),
+            |_| view! { <view /> },
+        )?;
+        Ok(())
+    })
+    .expect("declare the windows");
+    let main = app.show("main").expect("show the primary window");
+
+    let error = app
+        .request_close(main)
+        .expect_err("the close handler panics");
+    let WindowError::Close(CloseError::HandlerPanicked { report, .. }) = &error else {
+        panic!("unexpected close error: {error:?}");
+    };
+    assert_eq!(
+        report.errors(),
+        [
+            TurnError::HandlerPanicked(PanicInfo::new("close flush boom")),
+            TurnError::FactoryFailed(MountError::Component("close factory boom")),
+        ],
+        "the first flush error follows the panic in the close report"
+    );
+    assert!(
+        app.window_alive(main),
+        "the aborted epoch keeps the window open"
+    );
+}
+
+/// 公开关闭处理器可以通过 `Signal::with` 的只读作用域写入 Context/Write
+/// 旁路：panic 分支在 `begin_turn` 之前取走 Creation/Context/Write 与预算，
+/// 按固定顺序进入报告。
+#[test]
+fn a_panicking_close_handler_reports_handler_channels_and_budget() {
+    let mut app = Runtime::new();
+    let (draft, other, store) = app
+        .setup(|| (signal(0_u32), signal(0_u32), Store::new()))
+        .expect("setup the channel signals and store");
+    app.declare_windows(move |catalog| {
+        catalog.window(
+            WindowSpec::new("main")
+                .primary()
+                .close_policy(ClosePolicy::Confirm),
+            move |window| {
+                window
+                    .on_close(move |_| {
+                        let _rejected = signal(1_u32);
+                        draft.with(|_value| {
+                            other.set(2_u32);
+                            let _ = Transaction::new().write(store.insert("row")).finish();
+                        });
+                        for _ in 0..80 {
+                            let _ = window.request_show("confirm");
+                        }
+                        panic!("close handler channels")
+                    })
+                    .expect("register the close handler");
+                view! { <view /> }
+            },
+        )?;
+        catalog.window(
+            WindowSpec::new("confirm").confirmation_for("main"),
+            |_| view! { <view /> },
+        )?;
+        Ok(())
+    })
+    .expect("declare the windows");
+    let main = app.show("main").expect("show the primary window");
+
+    let error = app
+        .request_close(main)
+        .expect_err("the close handler panics");
+    let WindowError::Close(CloseError::HandlerPanicked { report, .. }) = &error else {
+        panic!("unexpected close error: {error:?}");
+    };
+    assert_eq!(
+        report.errors(),
+        [
+            TurnError::HandlerPanicked(PanicInfo::new("close handler channels")),
+            TurnError::Creation(CreationError::NoOwner {
+                phase: Phase::Event
+            }),
+            TurnError::Reactive(ReactiveError::Context {
+                operation: "Signal::set",
+                phase: Phase::Event,
+            }),
+            TurnError::Reactive(ReactiveError::Write(WriteError::Context {
+                operation: "Transaction::finish",
+                phase: Phase::Event,
+            })),
+            TurnError::BudgetExceeded(TurnBudget::DEFAULT),
+        ],
+        "handler-time Creation → Context → Write → Budget order"
+    );
+    assert!(
+        !report.changed(),
+        "rejected writes and a request overflow are not presentation evidence"
+    );
+    assert!(
+        app.window_alive(main),
+        "the aborted epoch keeps the window open"
+    );
+}
+
+#[component]
+fn CloseBlurProbe(disabled: Signal<bool>) -> MountResult<MountPlan> {
+    let is_disabled = memo(move || disabled.get());
+    view! {
+        <view>
+            <button
+                aria:label="close-blur-victim"
+                disabled={is_disabled}
+                on:blur={move |_event: BlurEvent| -> Result<(), HandlerError> {
+                    Err(HandlerError::new("close blur refused"))
+                }}
+            >"Victim"</button>
+            <button aria:label="close-blur-survivor">"Survivor"</button>
+        </view>
+    }
+}
+
+/// panic 前的禁用写入让收尾结算焦点：blur 处理器的 Err 随关闭报告的
+/// pending 组交付，不能遗失在只能当作下一次普通 turn 的队列里。
+#[test]
+fn a_panicking_close_handler_reports_a_settlement_handler_result() {
+    let mut app = Runtime::new();
+    let disabled = app.setup(|| signal(false)).expect("setup the flag");
+    app.declare_windows(move |catalog| {
+        catalog.window(
+            WindowSpec::new("main")
+                .primary()
+                .close_policy(ClosePolicy::Confirm),
+            move |window| {
+                window
+                    .on_close(move |_| {
+                        disabled.set(true);
+                        panic!("close blur boom")
+                    })
+                    .expect("register the close handler");
+                view! { <CloseBlurProbe disabled={disabled} /> }
+            },
+        )?;
+        catalog.window(
+            WindowSpec::new("confirm").confirmation_for("main"),
+            |_| view! { <view /> },
+        )?;
+        Ok(())
+    })
+    .expect("declare the windows");
+    let main = app.show("main").expect("show the primary window");
+    app.focus("close-blur-victim").expect("focus the victim");
+
+    let error = app
+        .request_close(main)
+        .expect_err("the close handler panics");
+    let WindowError::Close(CloseError::HandlerPanicked { report, .. }) = &error else {
+        panic!("unexpected close error: {error:?}");
+    };
+    assert_eq!(
+        report.errors(),
+        [
+            TurnError::HandlerPanicked(PanicInfo::new("close blur boom")),
+            TurnError::HandlerFailed(HandlerError::new("close blur refused")),
+        ],
+        "the settlement handler result follows the panic in the pending group"
+    );
+}
+
+#[component]
+fn CloseCleanupBomb() -> MountResult<MountPlan> {
+    on_cleanup(|| panic!("close cleanup boom"));
+    view! { <text>"cleanup"</text> }
+}
+
+#[component]
+fn CloseCleanupProbe(gone: Signal<bool>) -> MountResult<MountPlan> {
+    let shown = memo(move || gone.get());
+    view! {
+        <view>
+            <Show when={shown}><CloseCleanupBomb /></Show>
+        </view>
+    }
+}
+
+/// panic 前的分支卸载让收尾运行 cleanup：panic 属于关闭 turn 的
+/// `CleanupPanicked` 组。
+#[test]
+fn a_panicking_close_handler_reports_a_cleanup_panic() {
+    let mut app = Runtime::new();
+    let gone = app.setup(|| signal(true)).expect("setup the branch");
+    app.declare_windows(move |catalog| {
+        catalog.window(
+            WindowSpec::new("main")
+                .primary()
+                .close_policy(ClosePolicy::Confirm),
+            move |window| {
+                window
+                    .on_close(move |_| {
+                        gone.set(false);
+                        panic!("close cleanup handler boom")
+                    })
+                    .expect("register the close handler");
+                view! { <CloseCleanupProbe gone={gone} /> }
+            },
+        )?;
+        catalog.window(
+            WindowSpec::new("confirm").confirmation_for("main"),
+            |_| view! { <view /> },
+        )?;
+        Ok(())
+    })
+    .expect("declare the windows");
+    let main = app.show("main").expect("show the primary window");
+
+    let error = app
+        .request_close(main)
+        .expect_err("the close handler panics");
+    let WindowError::Close(CloseError::HandlerPanicked { report, .. }) = &error else {
+        panic!("unexpected close error: {error:?}");
+    };
+    assert_eq!(
+        report.errors(),
+        [
+            TurnError::HandlerPanicked(PanicInfo::new("close cleanup handler boom")),
+            TurnError::CleanupPanicked(PanicInfo::new("close cleanup boom")),
+        ],
+        "the cleanup panic follows the panic in the close report"
+    );
+}
+
+#[component]
+fn CloseMainBoom() -> MountResult<MountPlan> {
+    Err(MountError::Component("main close boom"))
+}
+
+#[component]
+fn CloseOtherBoom() -> MountResult<MountPlan> {
+    Err(MountError::Component("other close boom"))
+}
+
+/// 多树 flush：主窗口的首个失败经入口错误交付，其余失败树经
+/// `extra_flush_errors` 并入同一个关闭报告，顺序按树槽位。
+#[test]
+fn a_panicking_close_handler_reports_multi_tree_flush_extras() {
+    let mut app = Runtime::new();
+    let (main_boom, other_boom) = app
+        .setup(|| (signal(false), signal(false)))
+        .expect("setup both boom signals");
+    app.declare_windows(move |catalog| {
+        catalog.window(
+            WindowSpec::new("main")
+                .primary()
+                .close_policy(ClosePolicy::Confirm),
+            move |window| {
+                let main_when = memo(move || main_boom.get());
+                window
+                    .on_close(move |_| {
+                        main_boom.set(true);
+                        other_boom.set(true);
+                        panic!("close extras boom")
+                    })
+                    .expect("register the close handler");
+                view! {
+                    <view>
+                        <Show when={main_when}><CloseMainBoom /></Show>
+                    </view>
+                }
+            },
+        )?;
+        catalog.window(WindowSpec::new("other"), move |_| {
+            let other_when = memo(move || other_boom.get());
+            view! {
+                <view>
+                    <Show when={other_when}><CloseOtherBoom /></Show>
+                </view>
+            }
+        })?;
+        catalog.window(
+            WindowSpec::new("confirm").confirmation_for("main"),
+            |_| view! { <view /> },
+        )?;
+        Ok(())
+    })
+    .expect("declare the windows");
+    let main = app.show("main").expect("show the primary window");
+    app.show("other").expect("show the other window");
+
+    let error = app
+        .request_close(main)
+        .expect_err("the close handler panics");
+    let WindowError::Close(CloseError::HandlerPanicked { report, .. }) = &error else {
+        panic!("unexpected close error: {error:?}");
+    };
+    assert_eq!(
+        report.errors(),
+        [
+            TurnError::HandlerPanicked(PanicInfo::new("close extras boom")),
+            TurnError::FactoryFailed(MountError::Component("main close boom")),
+            TurnError::FactoryFailed(MountError::Component("other close boom")),
+        ],
+        "the first failing tree is the entry error; the rest are close-report extras"
     );
 }

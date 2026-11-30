@@ -1640,10 +1640,11 @@ where
 /// 兼容按值接收 payload 的 focus 处理器；新代码应使用 `&mut FocusEvent`。
 ///
 /// 返回值的 [`HandlerOutcome`] 会进入 turn 报告；payload 是按值副本，
-/// `consume`/`prevent_default` 的修改无法回到真实事件，因此本适配器已废弃。
-/// 需要传播 flow 时使用 [`on_focus`] 的 `&mut FocusEvent`。
+/// `consume`/`prevent_default` 的修改无法回到真实事件。焦点结算从不读取
+/// flow（`fire_focus` 只看 handler 结果），`&mut FocusEvent` 写法同样不会
+/// 让 flow 生效；本适配器保留为兼容拼写并已废弃。
 #[deprecated(
-    note = "use on_focus with `&mut FocusEvent`; a by-value payload cannot propagate consume/prevent_default"
+    note = "use on_focus with `&mut FocusEvent`; focus settlement reports errors only and never reads flow"
 )]
 pub fn on_focus_value<R>(mut handler: impl FnMut(FocusEvent) -> R + 'static) -> Attr
 where
@@ -1657,10 +1658,11 @@ where
 /// 兼容按值接收 payload 的 blur 处理器；新代码应使用 `&mut BlurEvent`。
 ///
 /// 返回值的 [`HandlerOutcome`] 会进入 turn 报告；payload 是按值副本，
-/// `consume`/`prevent_default` 的修改无法回到真实事件，因此本适配器已废弃。
-/// 需要传播 flow 时使用 [`on_blur`] 的 `&mut BlurEvent`。
+/// `consume`/`prevent_default` 的修改无法回到真实事件。blur 结算从不读取
+/// flow（`fire_blur` 只看 handler 结果），`&mut BlurEvent` 写法同样不会
+/// 让 flow 生效；本适配器保留为兼容拼写并已废弃。
 #[deprecated(
-    note = "use on_blur with `&mut BlurEvent`; a by-value payload cannot propagate consume/prevent_default"
+    note = "use on_blur with `&mut BlurEvent`; blur settlement reports errors only and never reads flow"
 )]
 pub fn on_blur_value<R>(mut handler: impl FnMut(BlurEvent) -> R + 'static) -> Attr
 where

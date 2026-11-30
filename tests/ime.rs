@@ -1619,6 +1619,24 @@ fn CompositionValueProbe() -> MountResult<MountPlan> {
                     Err(HandlerError::new("composition cancel refused"))
                 }}
             />
+            <text-input
+                aria:label="value-start-write"
+                on:compositionstart={move |_event: CompositionEvent| store.insert("start-row")}
+            />
+            <text-input
+                aria:label="value-end-write"
+                on:compositionend={move |_event: CompositionEvent| store.insert("end-row")}
+            />
+            <text-input
+                aria:label="value-cancel-write"
+                on:compositioncancel={move |_event: CompositionEvent| store.insert("cancel-row")}
+            />
+            <text-input
+                aria:label="value-update-refuse"
+                on:compositionupdate={move |_event: CompositionEvent| -> Result<(), HandlerError> {
+                    Err(HandlerError::new("composition update refused"))
+                }}
+            />
         </view>
     }
 }
@@ -1672,13 +1690,12 @@ fn by_value_composition_end_and_cancel_handlers_report_their_err() {
     let report = app
         .compose_commit("value-end", "日本")
         .expect("the commit turn");
-    assert!(
-        report.errors().iter().any(|error| matches!(
-            error,
-            TurnError::HandlerFailed(error) if error.message() == "composition end refused"
-        )),
-        "the by-value end handler's Err enters the turn report: {:?}",
-        report.errors()
+    assert_eq!(
+        report.errors(),
+        [TurnError::HandlerFailed(HandlerError::new(
+            "composition end refused"
+        ))],
+        "the by-value end handler's Err is the commit turn's only error"
     );
 
     app.compose_start("value-cancel")
@@ -1691,5 +1708,94 @@ fn by_value_composition_end_and_cancel_handlers_report_their_err() {
         ),
         "the by-value cancel handler's Err enters the turn report: {:?}",
         report.errors()
+    );
+}
+
+fn value_rows(app: &Runtime) -> String {
+    app.presentation()
+        .expect("snapshot")
+        .find_label("value-rows")
+        .expect("the row count")
+        .text()
+}
+
+/// 按值组合适配器的 WriteOp 在 start/end/cancel 三个 phase 都立即执行一次。
+#[test]
+fn by_value_composition_write_ops_run_on_every_phase() {
+    let mut start = Runtime::new();
+    start
+        .mount(|| view! { <CompositionValueProbe /> })
+        .expect("mount the composition value probe");
+    let report = start
+        .compose_start("value-start-write")
+        .expect("the start turn");
+    assert!(
+        report.is_ok(),
+        "the start WriteOp is not an error: {report:?}"
+    );
+    assert_eq!(
+        value_rows(&start),
+        "1",
+        "the start handler's WriteOp runs exactly once"
+    );
+
+    let mut end = Runtime::new();
+    end.mount(|| view! { <CompositionValueProbe /> })
+        .expect("mount the composition value probe");
+    end.compose_start("value-end-write")
+        .expect("start the end editor");
+    end.compose_update("value-end-write", "に")
+        .expect("update preedit");
+    let report = end
+        .compose_commit("value-end-write", "日本")
+        .expect("the commit turn");
+    assert!(
+        report.is_ok(),
+        "the end WriteOp is not an error: {report:?}"
+    );
+    assert_eq!(
+        value_rows(&end),
+        "1",
+        "the end handler's WriteOp runs exactly once"
+    );
+
+    let mut cancel = Runtime::new();
+    cancel
+        .mount(|| view! { <CompositionValueProbe /> })
+        .expect("mount the composition value probe");
+    cancel
+        .compose_start("value-cancel-write")
+        .expect("start the cancel editor");
+    let report = cancel
+        .compose_cancel("value-cancel-write")
+        .expect("the cancel turn");
+    assert!(
+        report.is_ok(),
+        "the cancel WriteOp is not an error: {report:?}"
+    );
+    assert_eq!(
+        value_rows(&cancel),
+        "1",
+        "the cancel handler's WriteOp runs exactly once"
+    );
+}
+
+/// 按值 update 适配器返回 Err：错误进入更新 turn 的报告，组合本地状态保留。
+#[test]
+fn a_by_value_composition_update_handler_reports_its_err() {
+    let mut app = Runtime::new();
+    app.mount(|| view! { <CompositionValueProbe /> })
+        .expect("mount the composition value probe");
+    app.compose_start("value-update-refuse")
+        .expect("start the update editor");
+    let report = app
+        .compose_update("value-update-refuse", "に")
+        .expect("the update turn");
+    assert_eq!(
+        report.errors(),
+        [TurnError::HandlerFailed(HandlerError::new(
+            "composition update refused"
+        ))],
+        "the by-value update handler's Err is the update turn's only error"
     );
 }

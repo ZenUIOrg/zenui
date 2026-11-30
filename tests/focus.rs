@@ -2239,9 +2239,12 @@ fn a_by_value_focus_handler_executes_its_write_op() {
         "1",
         "the WriteOp returned by the by-value handler runs exactly once"
     );
+    assert!(report.is_ok(), "the focus turn is clean: {report:?}");
+    // `changed` 只反映焦点移动本身（聚焦新按钮必然提交一帧），无法单独
+    // 证明 WriteOp；写执行由行计数固定，这里固定已提交的焦点证据。
     assert!(
-        report.changed(),
-        "the committed write is a presentation change"
+        report.reveal().focus_changed(),
+        "the committed focus move is the reveal evidence"
     );
 }
 
@@ -2284,8 +2287,9 @@ fn a_by_value_blur_handler_executes_its_write_op() {
         "1",
         "the WriteOp returned by the by-value blur handler runs exactly once"
     );
+    assert!(report.is_ok(), "the blur turn is clean: {report:?}");
     assert!(
-        report.changed(),
-        "the committed write is a presentation change"
+        report.reveal().focus_changed(),
+        "the committed blur is the reveal evidence; `changed` is focus move only"
     );
 }

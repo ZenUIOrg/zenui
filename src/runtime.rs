@@ -8410,10 +8410,13 @@ impl Runtime {
     /// close handler panic 被 contain 为
     /// [`CloseError::HandlerPanicked`]：epoch 撤销、窗口保持打开，panic 前
     /// 已提交的写入仍在这个关闭 turn 内 flush。该错误携带的 [`TurnReport`]
-    /// 首项是同一个 `HandlerPanicked`，其后是本次收尾的 typed 错误（首个
-    /// flush 失败、多树其余失败、绑定 fault、焦点/blur 处理器结果、cleanup
-    /// panic、创建拒绝与预算超限）。非 panic 的关闭结果仍只走
-    /// `WindowError` 通道。
+    /// 首项是同一个 `HandlerPanicked`，其后按固定顺序是：处理器创建拒绝、
+    /// 处理器 Context/Write、处理器预算、首个 flush 失败、收尾残留
+    /// Context/Write、收尾暂存的焦点/blur 处理器结果与创建拒绝、结构写入
+    /// 标记、绑定 fault、cleanup panic、多树其余失败与收尾预算。关闭入口
+    /// 运行在既有 turn 内（内部路径）时，处理器创建拒绝与处理器预算留给
+    /// 外层 turn，Context/Write 经收尾通道进入本报告。非 panic 的关闭结果
+    /// 仍只走 `WindowError` 通道。
     ///
     /// 可由诊断承载的失败（`Creation`、`Mount`、`Close`）同时记录为
     /// [`RuntimeDiagnostic::WindowRequestFailed`]；`Pending` 关闭没有显示
@@ -9071,12 +9074,25 @@ impl Runtime {
                 Ok(outcome) => outcome,
                 Err(error) => {
                     // 关闭 turn 已把处理器的创建拒绝与 Context/Write 旁路
-                    // 并入 `HandlerPanicked.report`；这里通常已经是空。只有
-                    // 关闭入口运行在既有 turn 内（无可写的独立报告）时，
-                    // 创建拒绝留给外层 turn，不能被丢弃。
+                    // 并入 `HandlerPanicked.report`（panic 分支连收尾残留也
+                    // 会折叠），这里在现有路径上必然为空。防御性地逐条暂存
+                    // 而不是丢弃：关闭入口运行在既有 turn 内（owned=false）
+                    // 时记录会带外层 turn 的 epoch；关闭 turn 已结束时记录为
+                    // epoch 0，由下一次普通 turn 报告。两种结果都比一次关闭
+                    // 错误静默吞掉同轮 typed 失败更可诊断。
                     if let Some(creation) = creation {
                         with_state(|state| {
                             state.record_pending_mount_error(MountError::Creation(creation));
+                        });
+                    }
+                    if let Some(fault) = fault {
+                        with_state(|state| {
+                            state.record_pending_mount_error(State::context_error(fault));
+                        });
+                    }
+                    if let Some(error) = write_error {
+                        with_state(|state| {
+                            state.record_pending_mount_error(MountError::Write(error));
                         });
                     }
                     return Err(error);
@@ -9178,9 +9194,13 @@ impl Runtime {
     /// panic 前的已提交写入仍在这个关闭 turn 内 flush。关闭处理器没有
     /// `HandlerOutcome` 通道，panic 仍以 [`CloseError::HandlerPanicked`]
     /// 作为入口错误；该错误的 `report` 携带同一个 panic 与本次收尾的
-    /// typed 错误（首个 flush 失败、多树其余失败、绑定 fault、焦点/blur
-    /// 处理器结果、cleanup panic、创建拒绝与预算超限）。`changed` 与普通
-    /// turn 一样按已提交帧与处理器写入证据判定。
+    /// typed 错误，顺序固定为：panic → 处理器创建拒绝 → 处理器 Context →
+    /// 处理器 Write → 处理器预算 → 首个 flush 失败 → 收尾残留 Context →
+    /// 收尾残留 Write → 收尾暂存的焦点/blur 处理器结果与创建拒绝 →
+    /// 结构写入标记 → 绑定 fault → cleanup panic → 多树其余失败 → 收尾
+    /// 预算。`changed` 与普通 turn 一样按已提交帧与处理器写入证据判定。
+    /// 关闭入口运行在既有 turn 内时，处理器创建拒绝与处理器预算留给外层
+    /// turn，Context/Write 经收尾通道进入本报告。
     fn invoke_close_handler(
         &mut self,
         window: WindowCtx,
@@ -9245,6 +9265,11 @@ impl Runtime {
                 let committed = finish.committed;
                 if let Some(error) = finish.error {
                     report.push_error(turn_error_from_mount(error));
+                    // 收尾的入口错误只取走 fault/write 中的一条（Context 优先），
+                    // 失败的树刷新还会把次要 fault/write 写回 State。与普通焦点
+                    // turn 相同，在同一报告里、且在 drain 组之前结算残留通道；
+                    // 留给后续入口只会把同轮 typed 失败归到无关刷新/下一 turn。
+                    self.report_residual_flush_errors(&mut report);
                 }
                 if owned {
                     // 只收走这个关闭 turn 的记录；公开刷新为下一次普通
@@ -15522,9 +15547,11 @@ impl Runtime {
     ///
     /// 普通收尾在刷新之前运行 `finish_command_without_ui`，会取走这些通道；
     /// 刷新已经失败的路径跳过了那一步，若不在这里取走，`fault` 与
-    /// `write_error` 会留给下一次无关 turn。与收尾相同的优先级：Context
-    /// 先于 Write；创建拒绝由 `finish_command_without_ui` 转成 pending 记录，
-    /// 随后由 `drain_turn_state` 并入报告。
+    /// `write_error` 会留给下一次无关 turn。关闭 panic 的收尾同样复用本
+    /// 路径：入口错误的优先级只允许一条旁路随 `finish.error` 交付，其余
+    /// 必须折叠进同一个关闭报告。与收尾相同的优先级：Context 先于 Write；
+    /// 创建拒绝由 `finish_command_without_ui` 转成 pending 记录，随后由
+    /// `drain_turn_state` 并入报告。
     fn report_residual_flush_errors(&mut self, report: &mut TurnReport) {
         while let Err(error) = self.finish_command_without_ui() {
             report.push_error(turn_error_from_mount(error));
@@ -21627,13 +21654,14 @@ mod handler_drain_tests {
     use std::cell::Cell;
     use std::rc::Rc;
 
-    /// 排队 Intent 的探针：run 计一次，input 可配置 panic。
+    /// 排队 Intent 的探针：run 计一次，write 可见地改值，input 可配置 panic。
     #[component]
     fn DrainProbe(runs: Rc<Cell<u32>>, panic_input: Rc<Cell<bool>>) -> MountResult<MountPlan> {
         let draft = signal(String::from("abc"));
         let shown = memo(move || draft.get());
         let run_runs = runs.clone();
         let input_panic = panic_input.clone();
+        let write_draft = draft;
         view! {
             <view>
                 <text>{shown}</text>
@@ -21650,9 +21678,15 @@ mod handler_drain_tests {
                 <button aria:label="run" on:click={move || {
                     run_runs.set(run_runs.get() + 1);
                 }}>"Run"</button>
+                <button aria:label="write" on:click={move || {
+                    write_draft.set(String::from("xyz"));
+                }}>"Write"</button>
                 <button aria:label="fail" on:click={move || -> Result<(), HandlerError> {
                     Err(HandlerError::new("queued fail"))
                 }}>"Fail"</button>
+                <button aria:label="panic" on:click={move || -> () {
+                    panic!("queued panic");
+                }}>"Panic"</button>
             </view>
         }
     }
@@ -21814,13 +21848,25 @@ mod handler_drain_tests {
         app.dispatch_intent(Intent::activate_app())
             .expect("queue the intent");
         app.state.borrow_mut().phase = Phase::Idle;
+        let epoch_before = app.state.borrow().next_turn_epoch;
 
         app.dispatch_app_command("noop", CommandSource::Tray, None)
             .expect("the windowless command turn");
+        let state = app.state.borrow();
         assert!(
-            app.state.borrow().turn.queued_intents.is_empty(),
+            state.turn.queued_intents.is_empty(),
             "the command entry drains queued intents even without a tree"
         );
+        // 没有树的窗口/应用目标派发在执行后仍返回空报告，队列清空也可能
+        // 来自错误清理；每个 Intent 都以 `begin_turn` 开始自己的 turn，
+        // 因此 epoch 推进数与 drain 次数一一对应（命令 turn 本身 + 一次
+        // drain = +2）。这条断言证明队列是被执行掉的，而不是被清空的。
+        assert_eq!(
+            state.next_turn_epoch,
+            epoch_before + 2,
+            "the queued intent ran as its own turn inside the command entry"
+        );
+        assert!(!state.turn.draining_intents, "the drain flag is restored");
     }
 
     #[test]
@@ -22130,41 +22176,488 @@ mod handler_drain_tests {
         );
     }
 
+    /// 路由 keydown 的无操作默认编辑：队列必须留给外层 keydown turn。
+    #[component]
+    fn RoutedDrainProbe() -> MountResult<MountPlan> {
+        let draft = signal(String::from("abc"));
+        let broken = signal(false);
+        let when = memo(move || broken.get());
+        view! {
+            <view>
+                <text-input aria:label="routed-editor" value={draft} />
+                <button aria:label="routed-break" on:click={move || broken.set(true)}>"Break"</button>
+                <Show when={when}><RoutedBoom /></Show>
+            </view>
+        }
+    }
+
+    #[component]
+    fn RoutedBoom() -> MountResult<MountPlan> {
+        Err(MountError::Component("routed boom"))
+    }
+
+    /// 路由 keydown 的 Backspace/Delete 默认把 `drain_intents=false` 传给
+    /// `apply_text_edit`：无操作编辑不在默认动作里执行队列，外层 keydown
+    /// turn 的收尾才 drain 且只执行一次。若默认动作提前 drain，嵌套 turn
+    /// 的失败工厂会留下 dirty，外层收尾重试同一个错误，报告出现两条。
+    #[test]
+    fn routed_backspace_and_delete_noop_defaults_leave_draining_to_the_outer_turn() {
+        for (key, caret) in [(Key::Backspace, 0), (Key::Delete, 3)] {
+            let mut app = Runtime::new();
+            app.mount(|| view! { <RoutedDrainProbe /> })
+                .expect("mount the routed drain probe");
+            let editor = node_id(&app, "routed-editor");
+            let break_button = node_id(&app, "routed-break");
+            app.set_caret_node(editor, caret)
+                .expect("position the caret at the no-op boundary");
+            queue_intent(&mut app, Intent::click(break_button));
+
+            let report = app
+                .dispatch_intent(Intent::keydown(
+                    editor,
+                    key,
+                    Modifiers::new(false, false, false, false),
+                ))
+                .expect("the routed keydown turn");
+            assert_eq!(
+                report.errors(),
+                [TurnError::FactoryFailed(MountError::Component(
+                    "routed boom"
+                ))],
+                "the outer keydown turn drains the queued intent exactly once for {key:?}"
+            );
+            assert!(
+                app.state.borrow().turn.queued_intents.is_empty(),
+                "the routed default does not leave the queue behind for {key:?}"
+            );
+        }
+    }
+
+    /// 排队链探针：处理器直接向队列追加下一项（模拟 turn 内再次派发），
+    /// 并记录每个 handler 运行时的 turn epoch。
+    #[component]
+    fn EpochChainProbe(
+        state: Rc<RefCell<State>>,
+        nodes: Rc<RefCell<Vec<NodeId>>>,
+        log: Rc<RefCell<Vec<(&'static str, u64)>>>,
+    ) -> MountResult<MountPlan> {
+        let a_state = state.clone();
+        let a_nodes = nodes.clone();
+        let a_log = log.clone();
+        let b_state = state.clone();
+        let b_nodes = nodes.clone();
+        let b_log = log.clone();
+        let c_state = state.clone();
+        let c_log = log.clone();
+        view! {
+            <view>
+                <button aria:label="epoch-root" on:click={move || {
+                    let epoch = state.borrow().turn.epoch;
+                    log.borrow_mut().push(("root", epoch));
+                }}>"Root"</button>
+                <button aria:label="epoch-a" on:click={move || {
+                    let epoch = a_state.borrow().turn.epoch;
+                    a_log.borrow_mut().push(("a", epoch));
+                    let next = a_nodes.borrow()[2];
+                    a_state.borrow_mut().turn.queued_intents.push_back(QueuedIntent {
+                        epoch,
+                        intent: Intent::click(next),
+                    });
+                }}>"A"</button>
+                <button aria:label="epoch-b" on:click={move || {
+                    let epoch = b_state.borrow().turn.epoch;
+                    b_log.borrow_mut().push(("b", epoch));
+                    let next = b_nodes.borrow()[3];
+                    b_state.borrow_mut().turn.queued_intents.push_back(QueuedIntent {
+                        epoch,
+                        intent: Intent::click(next),
+                    });
+                }}>"B"</button>
+                <button aria:label="epoch-c" on:click={move || {
+                    let epoch = c_state.borrow().turn.epoch;
+                    c_log.borrow_mut().push(("c", epoch));
+                }}>"C"</button>
+            </view>
+        }
+    }
+
+    /// 每个排队 Intent 由 drain 循环以 `begin_turn` 开始自己的 turn：A 排 B、
+    /// B 排 C 时三者按 FIFO 各执行一次，且 epoch 严格递增。删除循环里的
+    /// `begin_turn` 会让三者共享外层 turn 的 epoch。
+    #[test]
+    fn each_drained_intent_owns_its_own_turn_epoch() {
+        let log = Rc::new(std::cell::RefCell::new(Vec::new()));
+        let nodes = Rc::new(std::cell::RefCell::new(Vec::new()));
+        let mut app = Runtime::new();
+        let state = app.state.clone();
+        app.mount({
+            let state = state.clone();
+            let nodes = nodes.clone();
+            let log = log.clone();
+            move || view! { <EpochChainProbe state={state} nodes={nodes} log={log} /> }
+        })
+        .expect("mount the epoch chain probe");
+        {
+            let snapshot = app.presentation().expect("snapshot");
+            *nodes.borrow_mut() = ["epoch-root", "epoch-a", "epoch-b", "epoch-c"]
+                .into_iter()
+                .map(|label| {
+                    snapshot
+                        .find_label(label)
+                        .unwrap_or_else(|| panic!("label {label}"))
+                        .id()
+                })
+                .collect();
+        }
+        let a = nodes.borrow()[1];
+        queue_intent(&mut app, Intent::click(a));
+
+        app.click_label("epoch-root").expect("the outer turn");
+
+        let log = log.borrow();
+        let labels: Vec<_> = log.iter().map(|(label, _)| *label).collect();
+        assert_eq!(
+            labels,
+            ["root", "a", "b", "c"],
+            "each queued intent runs exactly once in FIFO order: {log:?}"
+        );
+        let epochs: Vec<_> = log.iter().map(|(_, epoch)| *epoch).collect();
+        assert!(
+            epochs.windows(2).all(|pair| pair[0] < pair[1]),
+            "every drained intent begins a fresh turn: {log:?}"
+        );
+    }
+
+    /// 外层 panic 收尾在取样 changed/reveal 之后 drain：队列里先移动 caret、
+    /// 再可见地写入值的两个 Intent 都并入同一报告。
+    #[test]
+    fn drained_intents_merge_their_changed_and_reveal_evidence() {
+        let (mut app, _, panic_input) = mounted_probe();
+        let editor = node_id(&app, "editor");
+        let write = node_id(&app, "write");
+        panic_input.set(true);
+        app.set_caret_node(editor, 0).expect("caret at the start");
+        queue_intent(
+            &mut app,
+            Intent::keydown(
+                editor,
+                Key::ArrowRight,
+                Modifiers::new(false, false, false, false),
+            ),
+        );
+        queue_intent(&mut app, Intent::click(write));
+
+        let report = app
+            .type_text_node(editor, "X")
+            .expect("the panicking edit turn");
+        assert!(
+            report
+                .errors()
+                .iter()
+                .any(|error| matches!(error, TurnError::HandlerPanicked(panic) if panic.message() == "input boom")),
+            "the outer panic stays in the report: {:?}",
+            report.errors()
+        );
+        assert!(
+            app.texts().iter().any(|text| text == "xyz"),
+            "the second queued intent (the visible write) actually ran"
+        );
+        assert!(
+            report.changed(),
+            "the queued intent's committed write is merged into the outer report"
+        );
+        assert!(
+            report.reveal().caret_changed(),
+            "the queued keydown's committed caret move is merged into reveal"
+        );
+    }
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum HistoryFailure {
+        Ok,
+        Err,
+        Panic,
+        Budget,
+    }
+
+    /// 失败的历史入口探针：handler 返回 Err、panic 或设置预算标记。
+    #[component]
+    fn HistoryFailureProbe(
+        state: Rc<RefCell<State>>,
+        mode: Rc<Cell<HistoryFailure>>,
+    ) -> MountResult<MountPlan> {
+        let draft = signal(String::from("abc"));
+        view! {
+            <view>
+                <text-input
+                    aria:label="history-editor"
+                    value={draft}
+                    on:input={move |next: String| -> Result<(), HandlerError> {
+                        match mode.get() {
+                            HistoryFailure::Ok => {}
+                            HistoryFailure::Err => {
+                                return Err(HandlerError::new("history refused"));
+                            }
+                            HistoryFailure::Panic => panic!("history boom"),
+                            HistoryFailure::Budget => {
+                                state.borrow_mut().turn.budget_exceeded = true;
+                            }
+                        }
+                        draft.set(next);
+                        Ok(())
+                    }}
+                />
+                <button aria:label="history-run" on:click={|| {}}>"Run"</button>
+            </view>
+        }
+    }
+
+    /// 失败的历史派发（handler Err/panic/预算）同样在 `Ok(report)` 返回前
+    /// drain 排队 Intent。
+    #[test]
+    fn failed_history_entries_drain_queued_intents() {
+        for (failure, expected) in [
+            (
+                HistoryFailure::Err,
+                TurnError::HandlerFailed(HandlerError::new("history refused")),
+            ),
+            (
+                HistoryFailure::Panic,
+                TurnError::HandlerPanicked(PanicInfo::new("history boom")),
+            ),
+            (
+                HistoryFailure::Budget,
+                TurnError::BudgetExceeded(TurnBudget::DEFAULT),
+            ),
+        ] {
+            let mode = Rc::new(Cell::new(HistoryFailure::Ok));
+            let mut app = Runtime::new();
+            let state = app.state.clone();
+            app.mount({
+                let state = state.clone();
+                let mode = mode.clone();
+                move || view! { <HistoryFailureProbe state={state} mode={mode} /> }
+            })
+            .expect("mount the history failure probe");
+            let editor = node_id(&app, "history-editor");
+            let run = node_id(&app, "history-run");
+            app.type_text_node(editor, "X")
+                .expect("record an undo step");
+
+            mode.set(failure);
+            queue_intent(&mut app, Intent::click(run));
+            let report = app.undo_node(editor).expect("the failing undo turn");
+            assert_eq!(
+                report.errors(),
+                [expected],
+                "the failing history exit drains its queue for {failure:?}"
+            );
+            assert!(
+                app.state.borrow().turn.queued_intents.is_empty(),
+                "the failed history exit does not leave the queue behind for {failure:?}"
+            );
+        }
+    }
+
+    /// 侧窗口探针：处理器直接撤销主窗口的关闭 epoch（模拟 drain 期间解除
+    /// 挂起；生产入口由确认回复在宿主侧完成）。
+    #[component]
+    fn SuspensionReleaseProbe(state: Rc<RefCell<State>>) -> MountResult<MountPlan> {
+        view! {
+            <view>
+                <button aria:label="release" on:click={move || {
+                    state.borrow_mut().close_epochs.remove("main");
+                }}>"Release"</button>
+            </view>
+        }
+    }
+
+    /// `DeliveryReport::deferred` 在批次内 Intent drain 之后重新取样：drain
+    /// 解除主窗口挂起后，同一批次不能再报告旧快照。
+    #[test]
+    fn a_delivery_batch_re_snapshots_deferred_after_the_intent_drain() {
+        let mut app = Runtime::new();
+        let state = app.state.clone();
+        app.declare_windows(move |catalog| {
+            catalog.window(
+                WindowSpec::new("main")
+                    .primary()
+                    .close_policy(ClosePolicy::Confirm),
+                |window| {
+                    window
+                        .on_close(move |_| {
+                            window
+                                .request_show("confirm")
+                                .expect("queue the confirmation");
+                            CloseOutcome::Pending
+                        })
+                        .expect("register the close handler");
+                    view! { <view /> }
+                },
+            )?;
+            catalog.window(
+                WindowSpec::new("confirm").confirmation_for("main"),
+                |_| view! { <view /> },
+            )?;
+            catalog.window(WindowSpec::new("side"), move |_| {
+                let state = state.clone();
+                view! { <SuspensionReleaseProbe state={state} /> }
+            })?;
+            Ok(())
+        })
+        .expect("declare the windows");
+        let main = app.show("main").expect("show main");
+        let side = app.show("side").expect("show side");
+        let task = app
+            .spawn_task(main.task_scope(), |_| 1u32)
+            .expect("spawn the suspended task");
+        app.task_done(task, |_| Ok(()))
+            .expect("register the continuation");
+        app.wait_for_tasks();
+        app.request_close(main).expect("begin the close epoch");
+        assert_eq!(
+            app.state.borrow().suspended_delivery_count(),
+            1,
+            "the completed window task is suspended by the close epoch"
+        );
+        let release = app
+            .presentation_of(side)
+            .expect("side snapshot")
+            .find_label("release")
+            .expect("release button")
+            .id();
+        queue_intent(&mut app, Intent::click(release));
+
+        let report = app.drive_tasks().expect("the pending batch");
+        assert_eq!(report.delivered, 0, "the suspended task is not delivered");
+        assert_eq!(
+            report.deferred, 0,
+            "deferred is re-snapshotted after the queued intent releases the epoch"
+        );
+        assert_eq!(app.state.borrow().suspended_delivery_count(), 0);
+
+        let report = app.drive_tasks().expect("the resumed batch");
+        assert_eq!(
+            report.delivered, 1,
+            "the released task is ready immediately"
+        );
+    }
+
+    /// `absorb_turn` 的探针行；只为取得两个可比较的 `StoreId`。
+    #[derive(Clone)]
+    struct MappingRow;
+
+    impl Row for MappingRow {
+        type Key = u32;
+
+        fn key(&self) -> u32 {
+            0
+        }
+    }
+
+    fn mapping_store_id() -> StoreId {
+        RowStore::<MappingRow>::new(
+            crate::model::SchemaBuilder::new()
+                .build()
+                .expect("empty mapping schema"),
+        )
+        .id()
+    }
+
     #[test]
     fn delivery_error_preserves_every_nested_turn_variant() {
         use crate::task::DeliveryReport;
 
+        let expected_store = mapping_store_id();
+        let found_store = mapping_store_id();
+
+        // 15 个 `TurnError` 叶子全部逐一固定映射；任何一个被重定向到别的
+        // `MountError`（例如 HandlerPanicked → HandlerFailed）都会让本测试
+        // 的精确向量失败。
         let mut report = TurnReport::default();
-        report.push_error(TurnError::FieldFault(ReadFault::Disposed));
-        report.push_error(TurnError::CleanupPanicked(PanicInfo::new("cleanup boom")));
-        report.push_error(TurnError::FactoryPanicked(PanicInfo::new("factory boom")));
-        report.push_error(TurnError::Creation(CreationError::NoRuntime));
-        report.push_error(TurnError::BudgetExceeded(TurnBudget::DEFAULT));
-        report.push_error(TurnError::StructureWriteRejected);
+        report.push_error(TurnError::HandlerFailed(HandlerError::new(
+            "handler failed",
+        )));
+        report.push_error(TurnError::HandlerPanicked(PanicInfo::new("handler boom")));
         report.push_error(TurnError::Reactive(ReactiveError::Context {
             operation: "probe",
             phase: Phase::Event,
         }));
+        report.push_error(TurnError::Reactive(ReactiveError::Write(
+            WriteError::Context {
+                operation: "probe write",
+                phase: Phase::Event,
+            },
+        )));
+        report.push_error(TurnError::Reactive(ReactiveError::Store(
+            StoreError::IncompleteOrder,
+        )));
+        report.push_error(TurnError::Reactive(ReactiveError::WrongStore {
+            expected: expected_store,
+            found: found_store,
+        }));
+        report.push_error(TurnError::Reactive(ReactiveError::DuplicateKey));
+        report.push_error(TurnError::FactoryFailed(MountError::Component(
+            "factory failed",
+        )));
+        report.push_error(TurnError::FactoryPanicked(PanicInfo::new("factory boom")));
+        report.push_error(TurnError::CleanupPanicked(PanicInfo::new("cleanup boom")));
+        report.push_error(TurnError::StructureWriteRejected);
+        report.push_error(TurnError::FieldFault(ReadFault::Disposed));
+        report.push_error(TurnError::Creation(CreationError::NoRuntime));
+        report.push_error(TurnError::CloseConfirmationNotShown {
+            window: ActivationId::from_bits(7),
+            key: String::from("main"),
+        });
+        report.push_error(TurnError::BudgetExceeded(TurnBudget::DEFAULT));
 
         let mut delivery = DeliveryReport::default();
         delivery.absorb_turn(report);
         assert_eq!(
             delivery.errors(),
             [
-                MountError::Read(ReadFault::Disposed),
-                MountError::CleanupPanicked(PanicInfo::new("cleanup boom")),
-                MountError::FactoryPanicked(PanicInfo::new("factory boom")),
-                MountError::Creation(CreationError::NoRuntime),
-                MountError::BudgetExceeded,
-                MountError::StructureWriteRejected {
-                    operation: "a UI write",
-                },
+                MountError::HandlerFailed(HandlerError::new("handler failed")),
+                MountError::HandlerPanicked(PanicInfo::new("handler boom")),
                 MountError::Context {
                     operation: "probe",
                     phase: Phase::Event,
                 },
+                MountError::Write(WriteError::Context {
+                    operation: "probe write",
+                    phase: Phase::Event,
+                }),
+                MountError::Store(StoreError::IncompleteOrder),
+                MountError::WrongStore {
+                    expected: expected_store,
+                    found: found_store,
+                },
+                MountError::DuplicateKey,
+                MountError::FactoryFailed(Box::new(MountError::Component("factory failed"))),
+                MountError::FactoryPanicked(PanicInfo::new("factory boom")),
+                MountError::CleanupPanicked(PanicInfo::new("cleanup boom")),
+                MountError::StructureWriteRejected {
+                    operation: "a UI write",
+                },
+                MountError::Read(ReadFault::Disposed),
+                MountError::Creation(CreationError::NoRuntime),
+                MountError::Delivery("a close confirmation was not shown"),
+                MountError::BudgetExceeded,
             ],
-            "each nested turn error keeps its typed batch counterpart"
+            "every nested TurnError leaf keeps its typed batch counterpart"
+        );
+    }
+
+    #[test]
+    fn a_delivery_batch_maps_a_panicking_intent_to_handler_panicked() {
+        let (mut app, _, _) = mounted_probe();
+        let panic = node_id(&app, "panic");
+        queue_intent(&mut app, Intent::click(panic));
+
+        let report = app.drive_tasks().expect("the empty delivery batch");
+        assert_eq!(
+            report.errors(),
+            [MountError::HandlerPanicked(PanicInfo::new("queued panic"))],
+            "a nested Intent panic keeps the HandlerPanicked batch mapping"
         );
     }
 
@@ -23277,6 +23770,254 @@ mod close_channel_tests {
         assert_eq!(error, WindowError::Creation(CreationError::Cleanup));
         assert!(app.windows().is_empty(), "the close group is released");
         assert_channels_empty(&app);
+    }
+}
+
+#[cfg(test)]
+mod close_report_tests {
+    #![allow(unused_braces)]
+
+    use super::*;
+    use crate::prelude::*;
+
+    /// 关闭 panic 报告的处理器 typed 旁路。公开处理器可以通过 `Signal::with`
+    /// 写这两类通道（`tests/close_confirmation.rs` 的
+    /// `a_panicking_close_handler_reports_handler_channels_and_budget` 固定
+    /// 该路径）；这里的内部探针直接种入三个通道，用来固定 `owned=true`
+    /// 的预取顺序与 `owned=false`（关闭入口在既有 turn 内）的折叠路径。
+    fn declare_channel_windows(app: &mut Runtime, state: Rc<RefCell<State>>) {
+        app.declare_windows(move |catalog| {
+            catalog.window(
+                WindowSpec::new("main")
+                    .primary()
+                    .close_policy(ClosePolicy::Confirm),
+                move |window| {
+                    let state = state.clone();
+                    window
+                        .on_close(move |_| {
+                            {
+                                let mut state = state.borrow_mut();
+                                state.creation_error = Some(CreationError::NoOwner {
+                                    phase: Phase::Event,
+                                });
+                                state.fault = Some(ContextFault {
+                                    operation: "Signal::set",
+                                    phase: Phase::Event,
+                                });
+                                state.write_error = Some(WriteError::Context {
+                                    operation: "Transaction::finish",
+                                    phase: Phase::Event,
+                                });
+                            }
+                            panic!("close channel boom");
+                        })
+                        .expect("register the close handler");
+                    view! { <view /> }
+                },
+            )?;
+            catalog.window(
+                WindowSpec::new("confirm").confirmation_for("main"),
+                |_| view! { <view /> },
+            )?;
+            Ok(())
+        })
+        .expect("declare the windows");
+    }
+
+    /// 关闭入口拥有独立 turn 时，panic 分支在 `begin_turn` 之前取走处理器
+    /// 的 Creation/Context/Write，并按同一优先级进入报告。
+    #[test]
+    fn a_panicking_close_handler_reports_pre_taken_channels_in_order() {
+        let mut app = Runtime::new();
+        let state = app.state.clone();
+        declare_channel_windows(&mut app, state);
+        let main = app.show("main").expect("show the primary window");
+
+        let error = app
+            .request_close(main)
+            .expect_err("the close handler panics");
+        let WindowError::Close(CloseError::HandlerPanicked { report, .. }) = &error else {
+            panic!("unexpected close error: {error:?}");
+        };
+        assert_eq!(
+            report.errors(),
+            [
+                TurnError::HandlerPanicked(PanicInfo::new("close channel boom")),
+                TurnError::Creation(CreationError::NoOwner {
+                    phase: Phase::Event
+                }),
+                TurnError::Reactive(ReactiveError::Context {
+                    operation: "Signal::set",
+                    phase: Phase::Event,
+                }),
+                TurnError::Reactive(ReactiveError::Write(WriteError::Context {
+                    operation: "Transaction::finish",
+                    phase: Phase::Event,
+                })),
+            ],
+            "handler-time typed channels keep the creation → Context → Write order"
+        );
+        assert!(
+            !report.changed(),
+            "typed channels alone are not presentation evidence"
+        );
+        assert!(
+            app.window_alive(main),
+            "the aborted epoch keeps the window open"
+        );
+    }
+
+    thread_local! {
+        /// 种入残留通道的工厂状态；测试串行运行。
+        static RESIDUAL_SEED: RefCell<Option<Rc<RefCell<State>>>> = const { RefCell::new(None) };
+    }
+
+    /// 失败分支工厂直接种入 fault/write 旁路：`refresh_tree_once` 的失败
+    /// 路径把它们写回 `State`，形成关闭收尾的残留通道。工厂体（而非组件
+    /// setup）不会被结构挂载提前取走 fault，因此两个通道都会留到失败树
+    /// 刷新之后。公开 factory 不能直接写 `State`，这是内部探针。
+    #[component]
+    fn CloseResidualSeedHost(seed: Signal<bool>) -> MountResult<MountPlan> {
+        let then = crate::view::ChildrenFactory::from(|| {
+            let state = RESIDUAL_SEED
+                .with(|slot| slot.borrow().clone())
+                .expect("the residual seeder is installed");
+            {
+                let mut state = state.borrow_mut();
+                state.fault = Some(ContextFault {
+                    operation: "Signal::set",
+                    phase: Phase::Memo,
+                });
+                state.write_error = Some(WriteError::Context {
+                    operation: "Transaction::finish",
+                    phase: Phase::Memo,
+                });
+            }
+            Err(MountError::Component("seed boom"))
+        });
+        Ok(crate::view::MountPlan::new(vec![crate::view::show(
+            seed, then, None,
+        )]))
+    }
+
+    #[component]
+    fn CloseMainBoom() -> MountResult<MountPlan> {
+        Err(MountError::Component("main boom"))
+    }
+
+    /// 残留在同一关闭报告里的位置固定：首个 flush 失败之后、drain 组
+    /// （多树其余失败）之前。种入残留的失败树必须是最后一棵刷新的树：
+    /// 下一棵 `refresh_tree_once` 会在入口把 `state.fault` 重置为 `None`。
+    /// 把折叠移到 `drain_turn_state_for_epoch` 之后，精确向量就会变成
+    /// [panic, first, extra, Context, Write]。
+    #[test]
+    fn close_panic_residual_channels_precede_the_drain_group() {
+        let mut app = Runtime::new();
+        let state = app.state.clone();
+        let (main_broken, seed) = app
+            .setup(|| (signal(false), signal(false)))
+            .expect("setup the failing branches");
+        app.declare_windows(move |catalog| {
+            catalog.window(
+                WindowSpec::new("main")
+                    .primary()
+                    .close_policy(ClosePolicy::Confirm),
+                move |window| {
+                    window
+                        .on_close(move |_| {
+                            main_broken.set(true);
+                            seed.set(true);
+                            panic!("close residual order boom");
+                        })
+                        .expect("register the close handler");
+                    let when = memo(move || main_broken.get());
+                    view! {
+                        <view>
+                            <Show when={when}><CloseMainBoom /></Show>
+                        </view>
+                    }
+                },
+            )?;
+            catalog.window(WindowSpec::new("other"), move |_| {
+                view! {
+                    <view>
+                        <CloseResidualSeedHost seed={seed} />
+                    </view>
+                }
+            })?;
+            catalog.window(
+                WindowSpec::new("confirm").confirmation_for("main"),
+                |_| view! { <view /> },
+            )?;
+            Ok(())
+        })
+        .expect("declare the windows");
+        let main = app.show("main").expect("show the primary window");
+        app.show("other").expect("show the other window");
+        RESIDUAL_SEED.with(|slot| *slot.borrow_mut() = Some(state));
+
+        let error = app
+            .request_close(main)
+            .expect_err("the close handler panics");
+        let WindowError::Close(CloseError::HandlerPanicked { report, .. }) = &error else {
+            panic!("unexpected close error: {error:?}");
+        };
+        assert_eq!(
+            report.errors(),
+            [
+                TurnError::HandlerPanicked(PanicInfo::new("close residual order boom")),
+                TurnError::FactoryFailed(MountError::Component("main boom")),
+                TurnError::Reactive(ReactiveError::Context {
+                    operation: "Signal::set",
+                    phase: Phase::Memo,
+                }),
+                TurnError::Reactive(ReactiveError::Write(WriteError::Context {
+                    operation: "Transaction::finish",
+                    phase: Phase::Memo,
+                })),
+                TurnError::FactoryFailed(MountError::Component("seed boom")),
+            ],
+            "residual Context/Write sit between the first flush error and the drain group"
+        );
+    }
+
+    /// 关闭入口运行在既有 turn 内时 panic 分支不预取；收尾的入口错误只
+    /// 取走 Context，残留 Write 必须由 `report_residual_flush_errors` 折叠
+    /// 进关闭报告，而不是留给下一次无关刷新或外层 turn。
+    ///
+    /// 该模式下处理器创建拒绝由 `finish_command_without_ui` 暂存给外层
+    /// turn，处理器预算也不进入关闭报告；文档只对公开入口（`owned=true`）
+    /// 承诺完整的预取顺序。
+    #[test]
+    fn a_close_panic_inside_an_outer_turn_folds_the_residual_write() {
+        let mut app = Runtime::new();
+        let state = app.state.clone();
+        declare_channel_windows(&mut app, state);
+        let main = app.show("main").expect("show the primary window");
+        // 模拟处理器内发起关闭：外层 turn 仍活动，关闭入口没有独立报告。
+        app.state.borrow_mut().begin_turn();
+
+        let error = app
+            .request_close(main)
+            .expect_err("the close handler panics");
+        let WindowError::Close(CloseError::HandlerPanicked { report, .. }) = &error else {
+            panic!("unexpected close error: {error:?}");
+        };
+        assert_eq!(
+            report.errors(),
+            [
+                TurnError::HandlerPanicked(PanicInfo::new("close channel boom")),
+                TurnError::Reactive(ReactiveError::Context {
+                    operation: "Signal::set",
+                    phase: Phase::Event,
+                }),
+                TurnError::Reactive(ReactiveError::Write(WriteError::Context {
+                    operation: "Transaction::finish",
+                    phase: Phase::Event,
+                })),
+            ],
+            "the first flush error is followed by the residual write channel"
+        );
     }
 }
 

@@ -1784,14 +1784,12 @@ fn a_delivery_batch_reports_a_batch_end_field_fault() {
     app.wait_for_tasks();
 
     let report = app.drive_tasks().expect("the batch report");
-    assert!(
-        report.errors().iter().any(|error| matches!(
-            error,
-            MountError::Read(ReadFault::FieldMissing(FieldError::MissingRow(missing)))
-                if *missing == row
-        )),
-        "the batch-end field fault belongs to the delivery report: {:?}",
-        report.errors()
+    assert_eq!(
+        report.errors(),
+        [MountError::Read(ReadFault::FieldMissing(
+            FieldError::MissingRow(row)
+        ))],
+        "the batch-end field fault is the delivery report's only error"
     );
 }
 
@@ -1830,12 +1828,11 @@ fn a_delivery_batch_reports_a_batch_end_cleanup_panic() {
     app.wait_for_tasks();
 
     let report = app.drive_tasks().expect("the batch report");
-    assert!(
-        report.errors().iter().any(|error| matches!(
-            error,
-            MountError::CleanupPanicked(panic) if panic.message() == "batch cleanup boom"
-        )),
-        "the batch-end cleanup panic belongs to the delivery report: {:?}",
-        report.errors()
+    assert_eq!(
+        report.errors(),
+        [MountError::CleanupPanicked(PanicInfo::new(
+            "batch cleanup boom"
+        ))],
+        "the batch-end cleanup panic is the delivery report's only error"
     );
 }

@@ -462,10 +462,14 @@ pub enum CloseError {
     /// 处理器 panic；取消本次 epoch，已提交写入仍随关闭 turn 收尾。
     ///
     /// `report` 是这次关闭 turn 的 [`TurnReport`]：首项是同一个
-    /// `HandlerPanicked`，其后是 panic 前写入收尾产生的 typed 错误（首个
-    /// flush 失败、多树其余失败、绑定 fault、焦点/blur 处理器结果、cleanup
-    /// panic、创建拒绝与预算超限）。`changed` 按已提交帧与处理器写入证据
-    /// 判定；关闭没有原生默认动作，`outcome`/`reveal` 保持默认。
+    /// `HandlerPanicked`，其后按固定顺序是 panic 前写入收尾产生的 typed
+    /// 错误：处理器创建拒绝、处理器 Context/Write、处理器预算、首个 flush
+    /// 失败、收尾残留 Context/Write、收尾暂存的焦点/blur 处理器结果与创建
+    /// 拒绝、结构写入标记、绑定 fault、cleanup panic、多树其余失败与收尾
+    /// 预算。关闭入口运行在既有 turn 内（内部路径，没有独立报告）时，
+    /// 处理器创建拒绝与处理器预算留给外层 turn，Context/Write 经收尾通道
+    /// 进入本报告。`changed` 按已提交帧与处理器写入证据判定；关闭没有原生
+    /// 默认动作，`outcome`/`reveal` 保持默认。
     HandlerPanicked {
         /// 关闭处理器所属的窗口目录键。
         window: &'static str,
