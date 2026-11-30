@@ -35,7 +35,7 @@ help: the following other types implement trait `IntoHandlerOutcome`
   | |     E: Into<HandlerError>,
   | |__________________________^ `Result<T, E>`
   |
- ::: src/store.rs
+ ::: crates/runtime/src/store.rs
   |
   |   impl<T: 'static> zenui_view::IntoHandlerOutcome for WriteOp<T> {
   |   ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ `WriteOp<T>`

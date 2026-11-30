@@ -28,10 +28,10 @@ use zenui_core::catch_panic;
 
 use crate::node::{BindingValue, TreeKey};
 use crate::prelude::*;
-use crate::presentation::{PresentationSnapshot, SnapshotElement, SnapshotNode, SnapshotValue};
 use crate::runtime::{Runtime, TreeSlot};
 use crate::signal::{MemoCompute, ReactiveValue};
-use crate::view::{ReadFault, ReadValue};
+use zenui_presentation::{PresentationSnapshot, SnapshotElement, SnapshotNode, SnapshotValue};
+use zenui_view::{ReadFault, ReadValue};
 
 // ---------------------------------------------------------------------------
 // memo 重算：oracle 自己的拓扑缓存，生产 `MemoCell` 保持只读。

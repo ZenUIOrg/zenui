@@ -15,11 +15,11 @@ use zenui_core::model::RowSet;
 use zenui_presentation::NodeRef;
 use zenui_style::{Color, Length, Opacity, Property, StyleValue};
 
-use crate::presentation::SnapshotNode;
 use crate::signal::{Memo, ReactiveValue, Signal};
 use crate::store::Field;
+use zenui_presentation::SnapshotNode;
 
-use crate::view::{Read, ReadFault, ReadIdentity};
+use zenui_view::{Read, ReadFault, ReadIdentity};
 
 /// 来源与字段身份定义位于 `zenui-view`；这里保持 `crate::node::*` 内部路径。
 pub(crate) use zenui_view::{FieldKey, SourceRef};
@@ -599,7 +599,7 @@ impl ReadSlot {
     ///
     /// `Field` 缺失、已释放的源、memo 毒化与 memo 环都返回 typed fault；
     /// 绑定槽保留最后已提交值，刷新边界把 fault 记入 `RefreshReport`。
-    pub(crate) fn evaluate<T>(self) -> crate::view::ReadValue<T>
+    pub(crate) fn evaluate<T>(self) -> zenui_view::ReadValue<T>
     where
         T: BindingValue,
     {
@@ -610,16 +610,16 @@ impl ReadSlot {
                 unreachable!("a static binding slot is written once at mount")
             }
             Self::Signal(source) => match Signal::<T>::from_source(source).try_get_once() {
-                Ok(value) => crate::view::ReadValue::Value(value),
-                Err(fault) => crate::view::ReadValue::Fault(fault),
+                Ok(value) => zenui_view::ReadValue::Value(value),
+                Err(fault) => zenui_view::ReadValue::Fault(fault),
             },
             Self::Memo(source) => match Memo::<T>::from_source(source).try_read_binding() {
-                Ok(value) => crate::view::ReadValue::Value(value),
-                Err(fault) => crate::view::ReadValue::Fault(fault),
+                Ok(value) => zenui_view::ReadValue::Value(value),
+                Err(fault) => zenui_view::ReadValue::Fault(fault),
             },
             Self::Field(key) => match Field::<T>::from_key(key).read_value(false) {
-                Ok(value) => crate::view::ReadValue::Value(value),
-                Err(error) => crate::view::ReadValue::Fault(ReadFault::FieldMissing(error)),
+                Ok(value) => zenui_view::ReadValue::Value(value),
+                Err(error) => zenui_view::ReadValue::Fault(ReadFault::FieldMissing(error)),
             },
         }
     }

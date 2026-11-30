@@ -2,7 +2,7 @@
 
 use crate::prelude::*;
 use crate::runtime::*;
-use crate::view::{attr, child, element, style_color, styled_element};
+use zenui_view::{attr, child, element, style_color, styled_element};
 
 #[test]
 fn a_completed_flush_drains_pending_changes() {
@@ -837,7 +837,7 @@ fn WriteThenPanicShow() -> MountResult<MountPlan> {
         let _ = failing.get();
         view! { <text>"x"</text> }
     });
-    Ok(MountPlan::new(vec![zenui::view::show(
+    Ok(MountPlan::new(vec![zenui_view::show(
         once(true),
         then,
         None,
@@ -3145,7 +3145,7 @@ fn duplicate_attribute_and_style_declarations_keep_one_live_slot() {
 #[component]
 fn PanicShow() -> MountResult<MountPlan> {
     let then = ChildrenFactory::from(|| -> MountResult<MountPlan> { panic!("show factory boom") });
-    Ok(MountPlan::new(vec![zenui::view::show(
+    Ok(MountPlan::new(vec![zenui_view::show(
         once(true),
         then,
         None,

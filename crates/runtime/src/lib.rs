@@ -1,0 +1,113 @@
+//! ZenUI 的无平台运行时：响应式句柄、挂载与 turn 引擎、窗口/会话/菜单/
+//! 托盘/任务，以及呈现快照的发布。
+//!
+//! 本 crate 是 `zenui` facade 的实现层（Tier 3），公开路径由 facade 定义，
+//! 直接依赖它不承诺路径稳定。它只依赖 `zenui-core`、`zenui-style`、
+//! `zenui-presentation` 与 `zenui-view`，不链接 renderer 或平台 host。
+
+#![forbid(unsafe_code)]
+
+extern crate self as zenui;
+
+mod context;
+pub mod dispatch;
+pub mod file_dialog;
+pub mod menu;
+mod node;
+#[cfg(test)]
+mod oracle;
+pub mod owner;
+pub mod runtime;
+pub mod session;
+pub mod signal;
+pub mod store;
+pub mod task;
+mod text_edit;
+pub mod tray;
+pub mod window;
+
+pub use context::Phase;
+pub use dispatch::{DispatchError, NodeOperation};
+pub use file_dialog::{
+    FileDialogError, FileDialogKind, FileDialogOptions, FileDialogOutcome, FileDialogRequest,
+    FileDialogRequestError, FileFilter,
+};
+pub use menu::{
+    CommandError, CommandEvent, CommandSource, MenuCommand, MenuCommandState, MenuItem,
+    MenuShortcut, MenuSpec, MenuStateError, ShortcutError, ShortcutKey, Submenu,
+};
+pub use owner::{CreationError, MountCx, Owner, mount_cx};
+pub use runtime::{
+    EventSource, EventTarget, FocusInfo, Intent, IntentPayload, MemoryReport, Modifiers,
+    NON_WINDOWED_FOR_WARN_ROWS, ReactiveError, RefreshReport, RowWindow, Runtime,
+    RuntimeDiagnostic, StorageReport, TurnBudget, TurnError, TurnOutcome, TurnReport,
+};
+pub use session::{SessionCtx, SessionError, SessionPolicy};
+pub use signal::{
+    Memo, MemoCompute, Once, ReactiveValue, Signal, memo, memo_in, on_cleanup, once, signal,
+    signal_in,
+};
+pub use store::{
+    Field, FieldError, RowField, RowStoreField, Store, TodoId, TodoRow, Transaction, WriteError,
+    WriteOp,
+};
+pub use task::{DeliveryReport, Task, TaskError, TaskScope, TaskStatus, TaskToken};
+pub use tray::{TrayError, TraySpec};
+pub use window::{
+    ActivationId, CatalogError, CloseError, CloseEvent, CloseOutcome, ClosePolicy, CloseRequest,
+    CloseSource, DropError, DropEvent, WindowCatalog, WindowCtx, WindowError, WindowInfo,
+    WindowRole, WindowSpec,
+};
+pub use zenui_core::model;
+pub use zenui_core::model::{
+    FieldId, FilterId, Row, RowId, RowKey, RowSet, Store as RowStore, StoreId,
+};
+pub use zenui_presentation::{NodeId, PresentationKey};
+pub use zenui_style as style;
+pub use zenui_view as view;
+pub use zenui_view::{
+    BlurEvent, ChangeEvent, Children, ChildrenFactory, ClickEvent, Code, CompositionEvent,
+    CompositionPhase, EventFlow, FocusCause, FocusEvent, For, ForSource, ForStore, HandlerError,
+    HandlerOutcome, InputEvent, IntoForSource, IntoHandlerOutcome, Key, KeyEvent, MountError,
+    MountPlan, MountResult, MouseButton, Point, Read, ReadFault, ReadValue, RowView, SubmitEvent,
+    WindowTarget,
+};
+
+#[cfg(test)]
+pub use zenui_macro::{component, view};
+
+pub mod prelude {
+    pub use crate::{
+        ActivationId, BlurEvent, CatalogError, ChangeEvent, Children, ChildrenFactory, ClickEvent,
+        CloseError, CloseEvent, CloseOutcome, ClosePolicy, CloseRequest, CloseSource, Code,
+        CommandError, CommandEvent, CommandSource, CompositionEvent, CompositionPhase,
+        CreationError, DeliveryReport, DispatchError, DropError, DropEvent, EventFlow, EventSource,
+        EventTarget, Field, FieldError, FileDialogError, FileDialogKind, FileDialogOptions,
+        FileDialogOutcome, FileDialogRequest, FileDialogRequestError, FileFilter, FocusCause,
+        FocusEvent, FocusInfo, For, ForSource, ForStore, HandlerError, HandlerOutcome, InputEvent,
+        Intent, IntentPayload, IntoForSource, IntoHandlerOutcome, Key, KeyEvent, Memo, MemoCompute,
+        MemoryReport, MenuCommand, MenuCommandState, MenuItem, MenuShortcut, MenuSpec,
+        MenuStateError, Modifiers, MountCx, MountError, MountPlan, MountResult, MouseButton,
+        NodeOperation, Once, Owner, Phase, Point, ReactiveError, ReactiveValue, Read, ReadFault,
+        ReadValue, RefreshReport, RowField, RowStoreField, RowView, RowWindow, Runtime, SessionCtx,
+        SessionError, SessionPolicy, ShortcutError, ShortcutKey, Signal, StorageReport, Store,
+        Submenu, SubmitEvent, Task, TaskError, TaskScope, TaskStatus, TaskToken, TodoId, TodoRow,
+        Transaction, TrayError, TraySpec, TurnBudget, TurnError, TurnOutcome, TurnReport,
+        WindowCatalog, WindowCtx, WindowError, WindowInfo, WindowRole, WindowSpec, WindowTarget,
+        WriteError, WriteOp, memo, memo_in, mount_cx, on_cleanup, once, signal, signal_in,
+    };
+    #[cfg(test)]
+    pub use crate::{component, view};
+    pub use zenui_core::model::{Row, RowId, RowKey, RowSet, Store as RowStore};
+    pub use zenui_core::{Filter, PanicInfo};
+    pub use zenui_presentation::{
+        Appearance, NodeId, NodeStatus, PresentationDelta, PresentationKey, PresentationSnapshot,
+        PresentationUpdate, SnapshotAction, SnapshotActions, SnapshotAttr, SnapshotElement,
+        SnapshotNode, SnapshotRowBand, SnapshotSemantics, SnapshotText, SnapshotValue,
+        TextEditState,
+    };
+    pub use zenui_style::{
+        Color, ColorRole, Condition, Length, LengthUnit, Opacity, Property, StyleDeclaration,
+        StyleOrigin, StyleValue, em, px,
+    };
+}

@@ -1482,7 +1482,7 @@ impl Runtime {
                     state.owner_bands.entry(owner).or_default().push(band);
                     band
                 });
-                let crate::view::ForPlan {
+                let zenui_view::ForPlan {
                     store,
                     rows,
                     driver,

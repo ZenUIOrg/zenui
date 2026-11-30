@@ -577,7 +577,7 @@ pub(super) fn current_commit_observer() -> Option<(u32, zenui_core::model::Commi
 /// 把 Store 的提交累计到当前 runtime 的 `PendingChanges`。
 ///
 /// 直接持有 Store 的字段句柄在构造时安装；`For` 的挂载路径经
-/// [`crate::view::ForDriver::commit_hook`] 安装同一回调。
+/// [`zenui_view::ForDriver::commit_hook`] 安装同一回调。
 pub(crate) fn observe_store_commits<R: Row>(store: &zenui_core::model::Store<R>) {
     if let Some((key, observer)) = current_commit_observer() {
         store.set_commit_observer(key, Some(observer));

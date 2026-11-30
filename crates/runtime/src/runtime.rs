@@ -27,28 +27,28 @@ use crate::node::{
     SemanticsId, SlotArena, StyleListId, TagId, TreeKey,
 };
 use crate::owner::{CreationError, MountCx, Owner};
-use crate::presentation::{
-    Appearance, NodeId, NodeStatus, PresentationDelta, PresentationSnapshot, PresentationUpdate,
-    SnapshotAction, SnapshotActions, SnapshotAttr, SnapshotElement, SnapshotNode, SnapshotRowBand,
-    SnapshotSemantics, SnapshotText, SnapshotValue, TextEditState,
-};
 use crate::session::{SessionAction, SessionCtx, SessionError, SessionPolicy};
 use crate::signal::{MemoCell, SignalCell};
 use crate::store::{CachedRowSet, TodoRow, WriteError};
 use crate::task::{TaskRecord, WakeCallback};
 use crate::text_edit::{self, Edit, Movement};
 use crate::tray::{TrayError, TraySpec};
-use crate::view::{
-    Attr, AttrValue, BlurEvent, ChangeEvent, ChildrenFactory, ClickEvent, Code, CompositionEvent,
-    CompositionPhase, ErasedRowView, ErasedStore, Event, FocusCause, FocusEvent, ForDriver,
-    ForRows, HandlerError, HandlerOutcome, InlineStyle, InputEvent, Key, KeyEvent, MountError,
-    MountPlan, MountResult, PlanNode, ReadFault, ReadValue, StyleSlot, SubmitEvent,
-};
 use crate::window::{
     ActivationId, CatalogEntry, CatalogError, CloseError, CloseEvent, CloseHandler, CloseOutcome,
     ClosePolicy, CloseReply, CloseRequest, CloseSource, DropError, DropEvent, DropHandler,
     WindowAction, WindowCatalog, WindowCtx, WindowError, WindowInfo, WindowRecord, WindowRequest,
     WindowRole,
+};
+use zenui_presentation::{
+    Appearance, NodeId, NodeStatus, PresentationDelta, PresentationSnapshot, PresentationUpdate,
+    SnapshotAction, SnapshotActions, SnapshotAttr, SnapshotElement, SnapshotNode, SnapshotRowBand,
+    SnapshotSemantics, SnapshotText, SnapshotValue, TextEditState,
+};
+use zenui_view::{
+    Attr, AttrValue, BlurEvent, ChangeEvent, ChildrenFactory, ClickEvent, Code, CompositionEvent,
+    CompositionPhase, ErasedRowView, ErasedStore, Event, FocusCause, FocusEvent, ForDriver,
+    ForRows, HandlerError, HandlerOutcome, InlineStyle, InputEvent, Key, KeyEvent, MountError,
+    MountPlan, MountResult, PlanNode, ReadFault, ReadValue, StyleSlot, SubmitEvent,
 };
 
 /// 事件来源、目标与修饰键定义位于 `zenui-view`；这里保持 `crate::runtime::*` 路径。
@@ -77,8 +77,8 @@ pub(crate) use state::{drain_disposals, observe_store_commits};
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum IntentPayload {
     Click {
-        position: Option<crate::view::Point>,
-        button: Option<crate::view::MouseButton>,
+        position: Option<zenui_view::Point>,
+        button: Option<zenui_view::MouseButton>,
         click_count: u8,
     },
     Activate,

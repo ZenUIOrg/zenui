@@ -221,7 +221,7 @@ impl Runtime {
         mut handler: impl FnMut(&mut CommandEvent) -> R + 'static,
     ) -> Result<(), CommandError>
     where
-        R: crate::view::IntoHandlerOutcome,
+        R: zenui_view::IntoHandlerOutcome,
     {
         let mut state = self.state.borrow_mut();
         if state.runtime_started() {

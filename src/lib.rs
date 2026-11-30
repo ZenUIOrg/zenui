@@ -1,73 +1,45 @@
-//! 目标 SDK 的最小 stage-one 实现：Copy 句柄、安装的执行上下文、
-//! mount-once 组件、`view!` 数据位和 retain 的行键结构。
+//! ZenUI 的公开入口：转发 `zenui-runtime` 的运行时实现，以及 `zenui-view`、
+//! `zenui-presentation` 的输入与呈现契约。
 //!
-//! 本 crate 只覆盖 headless Todo 所需的行为；原生窗口、平台 IME 适配与平台能力不在其中。
+//! 运行时类型在这里以既有根路径导出。`zenui-runtime` 的模块属于 Tier 3
+//! 实现面：路径保留，但不作为独立文档入口，直接依赖它不承诺路径稳定。
 
 #![forbid(unsafe_code)]
 
-extern crate self as zenui;
+// `zenui::runtime`、`zenui::signal` 等既有模块路径保留为转发；文档入口是
+// 本 crate 的根类型与 `view`/`presentation` 契约模块。
+#[doc(hidden)]
+pub use zenui_runtime::{
+    dispatch, file_dialog, menu, owner, runtime, session, signal, store, task, tray, window,
+};
 
-mod context;
-pub mod dispatch;
-pub mod file_dialog;
-pub mod menu;
-mod node;
-#[cfg(test)]
-mod oracle;
-pub mod owner;
-pub mod presentation;
-pub mod runtime;
-pub mod session;
-pub mod signal;
-pub mod store;
-pub mod task;
-mod text_edit;
-pub mod tray;
-pub mod view;
-pub mod window;
-
-pub use context::Phase;
-pub use dispatch::{DispatchError, NodeOperation};
-pub use file_dialog::{
+pub use zenui_runtime::{
+    ActivationId, CatalogError, CloseError, CloseEvent, CloseOutcome, ClosePolicy, CloseRequest,
+    CloseSource, CommandError, CommandEvent, CommandSource, CreationError, DeliveryReport,
+    DispatchError, DropError, DropEvent, EventSource, EventTarget, Field, FieldError,
     FileDialogError, FileDialogKind, FileDialogOptions, FileDialogOutcome, FileDialogRequest,
-    FileDialogRequestError, FileFilter,
+    FileDialogRequestError, FileFilter, FocusInfo, Intent, IntentPayload, Memo, MemoCompute,
+    MemoryReport, MenuCommand, MenuCommandState, MenuItem, MenuShortcut, MenuSpec, MenuStateError,
+    Modifiers, MountCx, NON_WINDOWED_FOR_WARN_ROWS, NodeOperation, Once, Owner, Phase,
+    ReactiveError, ReactiveValue, RefreshReport, RowField, RowStoreField, RowWindow, Runtime,
+    RuntimeDiagnostic, SessionCtx, SessionError, SessionPolicy, ShortcutError, ShortcutKey, Signal,
+    StorageReport, Store, Submenu, Task, TaskError, TaskScope, TaskStatus, TaskToken, TodoId,
+    TodoRow, Transaction, TrayError, TraySpec, TurnBudget, TurnError, TurnOutcome, TurnReport,
+    WindowCatalog, WindowCtx, WindowError, WindowInfo, WindowRole, WindowSpec, WriteError, WriteOp,
+    memo, memo_in, mount_cx, on_cleanup, once, signal_in,
 };
-pub use menu::{
-    CommandError, CommandEvent, CommandSource, MenuCommand, MenuCommandState, MenuItem,
-    MenuShortcut, MenuSpec, MenuStateError, ShortcutError, ShortcutKey, Submenu,
-};
-pub use owner::{CreationError, MountCx, Owner, mount_cx};
+pub mod presentation;
+pub mod view;
 pub use presentation::{
     Appearance, NodeId, NodeStatus, PresentationDelta, PresentationSnapshot, PresentationUpdate,
     SnapshotAction, SnapshotActions, SnapshotAttr, SnapshotElement, SnapshotNode, SnapshotRowBand,
     SnapshotSemantics, SnapshotText, SnapshotValue, TextEditState,
 };
-pub use runtime::{
-    EventSource, EventTarget, FocusInfo, Intent, IntentPayload, MemoryReport, Modifiers,
-    NON_WINDOWED_FOR_WARN_ROWS, ReactiveError, RefreshReport, RowWindow, Runtime,
-    RuntimeDiagnostic, StorageReport, TurnBudget, TurnError, TurnOutcome, TurnReport,
-};
-pub use session::{SessionCtx, SessionError, SessionPolicy};
-pub use signal::{
-    Memo, MemoCompute, Once, ReactiveValue, Signal, memo, memo_in, on_cleanup, once, signal,
-    signal_in,
-};
-pub use store::{
-    Field, FieldError, RowField, RowStoreField, Store, TodoId, TodoRow, Transaction, WriteError,
-    WriteOp,
-};
-pub use task::{DeliveryReport, Task, TaskError, TaskScope, TaskStatus, TaskToken};
-pub use tray::{TrayError, TraySpec};
 pub use view::{
     BlurEvent, ChangeEvent, Children, ChildrenFactory, ClickEvent, Code, CompositionEvent,
     CompositionPhase, EventFlow, FocusCause, FocusEvent, For, ForSource, ForStore, HandlerError,
     HandlerOutcome, InputEvent, IntoForSource, IntoHandlerOutcome, Key, KeyEvent, MountError,
     MountPlan, MountResult, MouseButton, Point, Read, ReadFault, ReadValue, RowView, SubmitEvent,
-};
-pub use window::{
-    ActivationId, CatalogError, CloseError, CloseEvent, CloseOutcome, ClosePolicy, CloseRequest,
-    CloseSource, DropError, DropEvent, WindowCatalog, WindowCtx, WindowError, WindowInfo,
-    WindowRole, WindowSpec,
 };
 pub use zenui_core::PanicInfo;
 pub use zenui_core::model;

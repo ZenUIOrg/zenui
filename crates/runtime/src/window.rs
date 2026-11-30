@@ -9,13 +9,13 @@ use crate::menu::{
     CommandError, CommandEvent, MENU_ITEM_LIMIT, MenuCommand, MenuCommandState, MenuShortcut,
     MenuSpec, ShortcutError,
 };
-use crate::presentation::Appearance;
 use crate::runtime::{EventTarget, TurnReport};
 use crate::task::TaskScope;
-use crate::view::{
+use zenui_presentation::Appearance;
+use zenui_view::WindowTarget;
+use zenui_view::{
     HandlerOutcome, IntoHandlerOutcome, KeyEvent, MountError, MountPlan, MountResult,
 };
-use zenui_view::WindowTarget;
 
 /// 窗口激活令牌定义位于 `zenui-view`；这里保持 `crate::window::ActivationId` 路径。
 pub use zenui_view::ActivationId;

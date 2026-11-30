@@ -10,8 +10,8 @@ use std::thread::JoinHandle;
 
 use crate::context::{Phase, with_state_of};
 use crate::runtime::{ReactiveError, TurnError, TurnReport};
-use crate::view::MountError;
 use crate::window::WindowCtx;
+use zenui_view::MountError;
 
 pub(crate) type WakeCallback = Arc<dyn Fn() + Send + Sync>;
 
@@ -68,9 +68,12 @@ impl TaskScope {
         self.owner
     }
 
+    // 文档示例按 facade 路径展示；隐藏行把被测试 crate 别名为 `zenui`，
+    // doctest 因此不需要依赖 facade。
     /// worker 只接收可 Send 的 job；UI 句柄不满足 `Send`，在编译期被拒绝。
     ///
     /// ```compile_fail
+    /// # use zenui_runtime as zenui;
     /// use zenui::prelude::*;
     ///
     /// fn capture_ui_handle(scope: TaskScope, draft: Signal<String>) {
@@ -79,6 +82,7 @@ impl TaskScope {
     /// ```
     ///
     /// ```compile_fail
+    /// # use zenui_runtime as zenui;
     /// use zenui::prelude::*;
     ///
     /// fn capture_store(scope: TaskScope, todos: Store) {
@@ -87,6 +91,7 @@ impl TaskScope {
     /// ```
     ///
     /// ```compile_fail
+    /// # use zenui_runtime as zenui;
     /// use zenui::prelude::*;
     ///
     /// fn capture_window(scope: TaskScope, window: WindowCtx) {
@@ -95,6 +100,7 @@ impl TaskScope {
     /// ```
     ///
     /// ```compile_fail
+    /// # use zenui_runtime as zenui;
     /// use zenui::prelude::*;
     ///
     /// fn capture_memo(scope: TaskScope, label: Memo<String>) {
@@ -437,11 +443,11 @@ mod tests {
     use super::*;
     use crate::file_dialog::{FileDialogOutcome, FileDialogRequestError};
     use crate::menu::CommandSource;
-    use crate::model::{FieldDef, FieldId, Row, SchemaBuilder};
     use crate::prelude::Filter;
     use crate::runtime::Runtime;
     use crate::store::{Store, Transaction};
     use crate::{RowStore, RowStoreField};
+    use zenui_core::model::{FieldDef, FieldId, Row, SchemaBuilder};
 
     const TASK_TEXT: FieldId = FieldId::new(0);
 

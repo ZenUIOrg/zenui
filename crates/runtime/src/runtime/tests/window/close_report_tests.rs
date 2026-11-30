@@ -101,7 +101,7 @@ thread_local! {
 /// 刷新之后。公开 factory 不能直接写 `State`，这是内部探针。
 #[component]
 fn CloseResidualSeedHost(seed: Signal<bool>) -> MountResult<MountPlan> {
-    let then = crate::view::ChildrenFactory::from(|| {
+    let then = zenui_view::ChildrenFactory::from(|| {
         let state = RESIDUAL_SEED
             .with(|slot| slot.borrow().clone())
             .expect("the residual seeder is installed");
@@ -118,7 +118,7 @@ fn CloseResidualSeedHost(seed: Signal<bool>) -> MountResult<MountPlan> {
         }
         Err(MountError::Component("seed boom"))
     });
-    Ok(crate::view::MountPlan::new(vec![crate::view::show(
+    Ok(zenui_view::MountPlan::new(vec![zenui_view::show(
         seed, then, None,
     )]))
 }
