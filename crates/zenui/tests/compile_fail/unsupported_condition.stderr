@@ -1,4 +1,6 @@
-error: unknown class condition `pressed:bg-accent` at character 0
+error: unknown class condition `pressed:bg-accent` at 0-based character offset 0 in the class string
+         pressed:bg-accent
+         ^^^^^^^^^^^^^^^^^
  --> tests/compile_fail/unsupported_condition.rs:4:59
   |
 4 |     let _: MountResult<MountPlan> = view! { <button class="pressed:bg-accent">"Add"</button> };

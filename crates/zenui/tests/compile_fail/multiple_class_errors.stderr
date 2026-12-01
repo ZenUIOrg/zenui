@@ -1,6 +1,8 @@
-error: unknown class token `nope` at character 0
-       unknown spacing step `p--2` at character 5
-       state variants may only set paint properties `hover:px-2` at character 10
+error: unknown class token `nope` at 0-based character offset 0 in the class string
+       unknown spacing step `p--2` at 0-based character offset 5 in the class string
+       state variants may only set paint properties `hover:px-2` at 0-based character offset 10 in the class string
+         nope p--2 hover:px-2
+         ^^^^ ^^^^ ^^^^^^^^^^
  --> tests/compile_fail/multiple_class_errors.rs:5:31
   |
 5 |         view! { <button class="nope p--2 hover:px-2">"Add"</button> };
