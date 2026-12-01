@@ -151,6 +151,7 @@ fn emit(
         layout.root,
         origin,
         Point::ZERO,
+        None,
         shaper,
         &mut scene,
         SceneLayer::Content,
@@ -163,6 +164,7 @@ fn emit(
             overlay.node,
             overlay.origin,
             overlay.content_origin,
+            overlay.parent,
             shaper,
             &mut scene,
             SceneLayer::Overlay,
@@ -201,11 +203,13 @@ impl Emitter<'_> {
     ///
     /// 对绝对定位节点，两个原点已经是包含块的边框盒原点：Taffy 把这类节点的
     /// `location` 记为相对包含块，而不是声明父节点。
+    #[allow(clippy::too_many_arguments)]
     fn emit_node(
         &mut self,
         node: TaffyNodeId,
         origin: Point,
         content_origin: Point,
+        parent: Option<NodeId>,
         shaper: &mut TextShaper,
         scene: &mut Scene,
         layer: SceneLayer,
@@ -233,6 +237,7 @@ impl Emitter<'_> {
                     child,
                     border_origin,
                     content_border_origin,
+                    parent,
                     shaper,
                     scene,
                     layer,
@@ -375,6 +380,7 @@ impl Emitter<'_> {
         };
         scene.elements.push(SceneElement {
             id,
+            parent,
             tag: element.tag(),
             rect,
             visual,
@@ -398,6 +404,7 @@ impl Emitter<'_> {
                 child,
                 border_origin,
                 content_border_origin,
+                Some(id),
                 shaper,
                 scene,
                 layer,
@@ -407,11 +414,13 @@ impl Emitter<'_> {
     }
 
     /// 发射一个子节点；页面内容层里的 overlay 根被推迟到 overlay 层。
+    #[allow(clippy::too_many_arguments)]
     fn emit_child(
         &mut self,
         child: TaffyNodeId,
         parent_origin: Point,
         parent_content_origin: Point,
+        parent: Option<NodeId>,
         shaper: &mut TextShaper,
         scene: &mut Scene,
         layer: SceneLayer,
@@ -425,12 +434,13 @@ impl Emitter<'_> {
                 child,
                 origin,
                 content_origin,
+                parent,
                 z_index_of(self.layout, child),
                 id,
             );
             return Ok(());
         }
-        self.emit_node(child, origin, content_origin, shaper, scene, layer)
+        self.emit_node(child, origin, content_origin, parent, shaper, scene, layer)
     }
 
     /// 子节点若是环境标记的 overlay 根，返回它的 Node ID。

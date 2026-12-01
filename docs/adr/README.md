@@ -48,7 +48,7 @@
 | [0044](0044-typed-vocabulary-and-semantics.md) | 类型化词汇与语义：单一 registry、封闭 Role、快照 Semantics | accepted | 2026-12-01 | - |
 | [0045](0045-design-tokens-and-theming.md) | 设计 token、样式词表与主题 | proposed | 2026-12-01 | - |
 | [0046](0046-element-references-and-component-capabilities.md) | ElementRef 与组件能力 | accepted | 2026-12-01 | - |
-| [0047](0047-unified-pointer-input.md) | 统一指针、悬停、滚轮与笔/触控输入 | proposed | 2026-12-01 | - |
+| [0047](0047-unified-pointer-input.md) | 统一指针、悬停、滚轮与笔/触控输入 | accepted | 2026-12-01 | - |
 | [0048](0048-nested-scroll-containers.md) | 嵌套滚动容器与视口虚拟化 | proposed | 2026-12-01 | proposed: supersedes [0010](0010-scroll-is-presentation-state.md), [0011](0011-windowed-for-mounting.md) |
 | [0049](0049-overlay-stacking-and-anchored-placement.md) | Overlay 层、层叠与锚点放置 | proposed | 2026-12-01 | - |
 | [0050](0050-focus-scopes-and-roving-focus.md) | 焦点作用域、模态语义与 roving focus | proposed | 2026-12-01 | - |

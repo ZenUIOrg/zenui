@@ -76,11 +76,13 @@ mod mount_attr;
 mod spacers;
 pub(crate) use element_ref::{CapabilityCommand, ElementRefLookup};
 pub(crate) use mount_attr::{push_mounted_attr, push_relation_attr};
+pub use pointer::PointerSettings;
 pub(crate) use spacers::{ensure_spacers, set_spacer_height};
 pub(crate) mod memo_deps;
 mod menu;
 mod mount;
 mod observe;
+mod pointer;
 mod session;
 mod snapshot;
 mod state;
@@ -802,6 +804,8 @@ pub(crate) struct State {
     pub(crate) settlement_capabilities: u32,
     /// 宿主尚未取走的滚动请求，按树保存；同一目标只保留一次。
     pub(crate) pending_scroll_requests: BTreeMap<TreeSlot, Vec<NodeId>>,
+    /// 统一指针状态：hover 路径、捕获、按压序列与 click 合成设置。
+    pub(crate) pointer: pointer::PointerState,
     /// memo 依赖条目；槽位只保存 24-bit 列表句柄，条目在这里连续存放。
     pub(crate) memo_deps: crate::runtime::memo_deps::MemoDepsArena,
     /// 毒化 memo 的 compute panic 诊断；槽位只保留 poison 标志。
@@ -1476,6 +1480,23 @@ enum EventKind {
     CompositionUpdate,
     CompositionEnd,
     CompositionCancel,
+    PointerDown,
+    PointerDownCapture,
+    PointerDownBubble,
+    PointerMove,
+    PointerMoveCapture,
+    PointerMoveBubble,
+    PointerUp,
+    PointerUpCapture,
+    PointerUpBubble,
+    PointerCancel,
+    PointerCancelCapture,
+    PointerCancelBubble,
+    PointerEnter,
+    PointerLeave,
+    Wheel,
+    WheelCapture,
+    WheelBubble,
 }
 
 enum FindTarget {

@@ -46,6 +46,40 @@ pub enum EventKey {
     CompositionEnd,
     /// 输入法组合取消。
     CompositionCancel,
+    /// 指针按下；鼠标、笔与触控共享。
+    PointerDown,
+    /// 捕获阶段的指针按下。
+    PointerDownCapture,
+    /// 冒泡阶段的指针按下。
+    PointerDownBubble,
+    /// 指针移动。
+    PointerMove,
+    /// 捕获阶段的指针移动。
+    PointerMoveCapture,
+    /// 冒泡阶段的指针移动。
+    PointerMoveBubble,
+    /// 指针抬起。
+    PointerUp,
+    /// 捕获阶段的指针抬起。
+    PointerUpCapture,
+    /// 冒泡阶段的指针抬起。
+    PointerUpBubble,
+    /// 指针交互取消。
+    PointerCancel,
+    /// 捕获阶段的指针取消。
+    PointerCancelCapture,
+    /// 冒泡阶段的指针取消。
+    PointerCancelBubble,
+    /// 指针进入元素；不冒泡。
+    PointerEnter,
+    /// 指针离开元素；不冒泡。
+    PointerLeave,
+    /// 滚轮；路由到指针下的元素。
+    Wheel,
+    /// 捕获阶段的滚轮。
+    WheelCapture,
+    /// 冒泡阶段的滚轮。
+    WheelBubble,
 }
 
 /// 当前事件键登记表；顺序即迭代顺序。
@@ -69,6 +103,23 @@ pub const EVENT_KEYS: &[VocabularyEntry<EventKey>] = &[
     VocabularyEntry::new(EventKey::CompositionUpdate, "compositionupdate"),
     VocabularyEntry::new(EventKey::CompositionEnd, "compositionend"),
     VocabularyEntry::new(EventKey::CompositionCancel, "compositioncancel"),
+    VocabularyEntry::new(EventKey::PointerDown, "pointerdown"),
+    VocabularyEntry::new(EventKey::PointerDownCapture, "pointerdown_capture"),
+    VocabularyEntry::new(EventKey::PointerDownBubble, "pointerdown_bubble"),
+    VocabularyEntry::new(EventKey::PointerMove, "pointermove"),
+    VocabularyEntry::new(EventKey::PointerMoveCapture, "pointermove_capture"),
+    VocabularyEntry::new(EventKey::PointerMoveBubble, "pointermove_bubble"),
+    VocabularyEntry::new(EventKey::PointerUp, "pointerup"),
+    VocabularyEntry::new(EventKey::PointerUpCapture, "pointerup_capture"),
+    VocabularyEntry::new(EventKey::PointerUpBubble, "pointerup_bubble"),
+    VocabularyEntry::new(EventKey::PointerCancel, "pointercancel"),
+    VocabularyEntry::new(EventKey::PointerCancelCapture, "pointercancel_capture"),
+    VocabularyEntry::new(EventKey::PointerCancelBubble, "pointercancel_bubble"),
+    VocabularyEntry::new(EventKey::PointerEnter, "pointerenter"),
+    VocabularyEntry::new(EventKey::PointerLeave, "pointerleave"),
+    VocabularyEntry::new(EventKey::Wheel, "wheel"),
+    VocabularyEntry::new(EventKey::WheelCapture, "wheel_capture"),
+    VocabularyEntry::new(EventKey::WheelBubble, "wheel_bubble"),
 ];
 
 impl EventKey {

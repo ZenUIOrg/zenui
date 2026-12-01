@@ -3,3 +3,4 @@
 mod focus_finalize_tests;
 mod history_tests;
 mod lineage_tests;
+mod pointer_tests;

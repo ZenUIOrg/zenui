@@ -85,7 +85,9 @@ impl<'a> TestWindow<'a> {
         Ok(SceneSummary::from_scene(scene, &snapshot))
     }
 
-    /// 在逻辑坐标处命中并派发 press + click；返回 click turn 的报告。
+    /// 在逻辑坐标处命中并派发 pointerdown + press + pointerup；返回 click turn 的报告。
+    ///
+    /// click 由 runtime 在 pointerup 后合成，与真实宿主走同一路径。
     pub fn click_at(&mut self, x: f32, y: f32) -> Result<TurnReport, TestError> {
         let node = {
             let scene = self.app.scene_for(self.window_ctx())?;
@@ -94,12 +96,215 @@ impl<'a> TestWindow<'a> {
         let Some(node) = node else {
             return Err(TestError::NoHit { x, y });
         };
+        let path = self.hit_path(x, y)?;
+        self.pointer_dispatch(
+            zenui::view::PointerEventKind::Down,
+            zenui::view::PointerType::Mouse,
+            1,
+            x,
+            y,
+            Some(zenui::view::MouseButton::Primary),
+            zenui::view::PointerButtons::new(true, false, false),
+            path.clone(),
+        )?;
         self.app
             .runtime_mut()
             .dispatch_intent(Intent::press(node, None))?;
-        let report = self.app.runtime_mut().activate_node(node)?;
+        let report = self.pointer_dispatch(
+            zenui::view::PointerEventKind::Up,
+            zenui::view::PointerType::Mouse,
+            1,
+            x,
+            y,
+            Some(zenui::view::MouseButton::Primary),
+            zenui::view::PointerButtons::NONE,
+            path,
+        )?;
+        Ok(report)
+    }
+
+    /// 在逻辑坐标处派发一次鼠标 pointerdown；返回 turn 报告。
+    pub fn pointer_down(&mut self, x: f32, y: f32) -> Result<TurnReport, TestError> {
+        self.pointer_down_as(zenui::view::PointerType::Mouse, 1, x, y)
+    }
+
+    /// 以指定指针类型与 id 派发 pointerdown；鼠标按主键按下，笔/触控按接触。
+    pub fn pointer_down_as(
+        &mut self,
+        pointer_type: zenui::view::PointerType,
+        pointer_id: u32,
+        x: f32,
+        y: f32,
+    ) -> Result<TurnReport, TestError> {
+        let primary = matches!(pointer_type, zenui::view::PointerType::Mouse);
+        let path = self.hit_path(x, y)?;
+        self.pointer_dispatch(
+            zenui::view::PointerEventKind::Down,
+            pointer_type,
+            pointer_id,
+            x,
+            y,
+            primary.then_some(zenui::view::MouseButton::Primary),
+            if primary {
+                zenui::view::PointerButtons::new(true, false, false)
+            } else {
+                zenui::view::PointerButtons::NONE
+            },
+            path,
+        )
+    }
+
+    /// 在逻辑坐标处派发一次鼠标 pointermove；无按键。
+    pub fn pointer_move(&mut self, x: f32, y: f32) -> Result<TurnReport, TestError> {
+        self.pointer_move_as(zenui::view::PointerType::Mouse, 1, x, y)
+    }
+
+    /// 以指定指针类型与 id 派发 pointermove；无按键。
+    pub fn pointer_move_as(
+        &mut self,
+        pointer_type: zenui::view::PointerType,
+        pointer_id: u32,
+        x: f32,
+        y: f32,
+    ) -> Result<TurnReport, TestError> {
+        let path = self.hit_path(x, y)?;
+        self.pointer_dispatch(
+            zenui::view::PointerEventKind::Move,
+            pointer_type,
+            pointer_id,
+            x,
+            y,
+            None,
+            zenui::view::PointerButtons::NONE,
+            path,
+        )
+    }
+
+    /// 在逻辑坐标处派发一次鼠标 pointerup；主键释放。
+    pub fn pointer_up(&mut self, x: f32, y: f32) -> Result<TurnReport, TestError> {
+        self.pointer_up_as(zenui::view::PointerType::Mouse, 1, x, y)
+    }
+
+    /// 以指定指针类型与 id 派发 pointerup；鼠标是主键释放，笔/触控是接触结束。
+    pub fn pointer_up_as(
+        &mut self,
+        pointer_type: zenui::view::PointerType,
+        pointer_id: u32,
+        x: f32,
+        y: f32,
+    ) -> Result<TurnReport, TestError> {
+        let primary = matches!(pointer_type, zenui::view::PointerType::Mouse);
+        let path = self.hit_path(x, y)?;
+        self.pointer_dispatch(
+            zenui::view::PointerEventKind::Up,
+            pointer_type,
+            pointer_id,
+            x,
+            y,
+            primary.then_some(zenui::view::MouseButton::Primary),
+            zenui::view::PointerButtons::NONE,
+            path,
+        )
+    }
+
+    /// 在逻辑坐标处派发一次 pointercancel；不合成 click。
+    pub fn pointer_cancel(&mut self, x: f32, y: f32) -> Result<TurnReport, TestError> {
+        let path = self.hit_path(x, y)?;
+        self.pointer_dispatch(
+            zenui::view::PointerEventKind::Cancel,
+            zenui::view::PointerType::Mouse,
+            1,
+            x,
+            y,
+            None,
+            zenui::view::PointerButtons::NONE,
+            path,
+        )
+    }
+
+    /// 派发一次指针离开窗口：清除 hover 并派发 leave；不合成 click。
+    pub fn pointer_leave(&mut self, x: f32, y: f32) -> Result<TurnReport, TestError> {
+        self.pointer_dispatch(
+            zenui::view::PointerEventKind::Leave,
+            zenui::view::PointerType::Mouse,
+            1,
+            x,
+            y,
+            None,
+            zenui::view::PointerButtons::NONE,
+            None,
+        )
+    }
+
+    /// 在逻辑坐标处派发一次滚轮；`delta_y` 以滚轮齿为单位，正值为向上。
+    pub fn wheel(&mut self, x: f32, y: f32, delta_y: f32) -> Result<TurnReport, TestError> {
+        let path = self.hit_path(x, y)?;
+        let mut input = zenui::view::WheelInput::new(
+            zenui::view::WheelDelta::new(0.0, delta_y),
+            zenui::view::Point::new(x, y),
+        );
+        if let Some(path) = path {
+            input = input.with_hit_path(Some(path));
+        }
+        let report = self.app.runtime_mut().dispatch_wheel(input)?;
         self.app.settle()?;
         Ok(report)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn pointer_dispatch(
+        &mut self,
+        kind: zenui::view::PointerEventKind,
+        pointer_type: zenui::view::PointerType,
+        pointer_id: u32,
+        x: f32,
+        y: f32,
+        button: Option<zenui::view::MouseButton>,
+        buttons: zenui::view::PointerButtons,
+        path: Option<zenui::view::HitPath>,
+    ) -> Result<TurnReport, TestError> {
+        let mut input = zenui::view::PointerInput::new(
+            kind,
+            pointer_id,
+            pointer_type,
+            zenui::view::Point::new(x, y),
+        )
+        .with_button(button)
+        .with_buttons(buttons)
+        .with_pressure(if buttons.is_empty() { 0.0 } else { 1.0 });
+        if let Some(path) = path {
+            input = input.with_hit_path(Some(path));
+        }
+        if let Some(window) = self.window_ctx() {
+            input = input.with_window(zenui::WindowTarget::new(
+                window.runtime_id(),
+                window.activation_id(),
+            ));
+        }
+        let report = self.app.runtime_mut().dispatch_pointer(input)?;
+        self.app.settle()?;
+        Ok(report)
+    }
+
+    /// 场景命中链换算成输入契约的 `HitPath`；没有命中时返回 `None`。
+    fn hit_path(&mut self, x: f32, y: f32) -> Result<Option<zenui::view::HitPath>, TestError> {
+        let scene = self.app.scene_for(self.window_ctx())?;
+        let chain = scene.hit_chain(Point::new(x, y));
+        Ok(chain.map(|chain| {
+            zenui::view::HitPath::new(
+                chain
+                    .levels()
+                    .iter()
+                    .map(|level| {
+                        let rect = view_rect(level.rect());
+                        let clip = level.clip().map(view_rect);
+                        zenui::view::HitLevel::new(level.node(), rect)
+                            .with_clip(clip)
+                            .with_scroll_offset(level.scroll_offset())
+                    })
+                    .collect(),
+            )
+        }))
     }
 
     /// 当前宿主持有的滚动偏移；`scroll_into_view` 结算后由测试宿主更新。
@@ -355,4 +560,9 @@ impl<'a> TestWindow<'a> {
         self.app.settle()?;
         Ok(report)
     }
+}
+
+/// 场景逻辑矩形换算成输入契约的矩形；两侧坐标系相同。
+fn view_rect(rect: zenui_render::Rect) -> zenui::view::Rect {
+    zenui::view::Rect::new(rect.x, rect.y, rect.width, rect.height)
 }

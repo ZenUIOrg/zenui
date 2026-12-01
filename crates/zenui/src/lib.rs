@@ -44,13 +44,13 @@ pub use zenui_runtime::{
     FocusInfo, Intent, IntentPayload, Memo, MemoCompute, MemoryReport, MenuCommand,
     MenuCommandState, MenuItem, MenuShortcut, MenuSpec, MenuStateError, Modifiers, MountCx,
     NON_WINDOWED_FOR_WARN_ROWS, NodeContextMenuRequest, NodeOperation, Once, Owner, Phase,
-    ReactiveError, ReactiveValue, RefreshReport, RowField, RowStoreField, RowWindow, Runtime,
-    RuntimeDiagnostic, ScrollRequest, SessionCtx, SessionError, SessionPolicy, ShortcutError,
-    ShortcutKey, Signal, StorageReport, Store, Submenu, Task, TaskError, TaskScope, TaskStatus,
-    TaskToken, TodoId, TodoRow, Transaction, TrayError, TraySpec, TurnBudget, TurnError,
-    TurnOutcome, TurnReport, WindowCatalog, WindowCtx, WindowError, WindowInfo, WindowRole,
-    WindowSpec, WindowTarget, WriteError, WriteOp, element_ref, element_ref_in, memo, memo_in,
-    mount_cx, on_cleanup, once, signal_in,
+    PointerSettings, ReactiveError, ReactiveValue, RefreshReport, RowField, RowStoreField,
+    RowWindow, Runtime, RuntimeDiagnostic, ScrollRequest, SessionCtx, SessionError, SessionPolicy,
+    ShortcutError, ShortcutKey, Signal, StorageReport, Store, Submenu, Task, TaskError, TaskScope,
+    TaskStatus, TaskToken, TodoId, TodoRow, Transaction, TrayError, TraySpec, TurnBudget,
+    TurnError, TurnOutcome, TurnReport, WindowCatalog, WindowCtx, WindowError, WindowInfo,
+    WindowRole, WindowSpec, WindowTarget, WriteError, WriteOp, element_ref, element_ref_in, memo,
+    memo_in, mount_cx, on_cleanup, once, signal_in,
 };
 // `zenui_runtime::signal` 同时命名模块与函数；只取函数，模块不进入 facade。
 pub use zenui_runtime::signal::signal;
@@ -80,9 +80,10 @@ pub mod prelude {
     pub use crate::view::{
         BlurEvent, ChangeEvent, Children, ChildrenFactory, ClickEvent, Code, CompositionEvent,
         CompositionPhase, ContextMenuEvent, EventFlow, FocusCause, FocusEvent, For, ForSource,
-        ForStore, HandlerError, HandlerOutcome, InputEvent, IntoForSource, IntoHandlerOutcome, Key,
-        KeyEvent, MountError, MountPlan, MountResult, MouseButton, Point, Read, ReadFault,
-        ReadValue, RowView, SubmitEvent,
+        ForStore, HandlerError, HandlerOutcome, HitLevel, HitPath, InputEvent, IntoForSource,
+        IntoHandlerOutcome, Key, KeyEvent, MountError, MountPlan, MountResult, MouseButton, Point,
+        PointerButtons, PointerEvent, PointerEventKind, PointerInput, PointerType, Read, ReadFault,
+        ReadValue, Rect, RowView, SubmitEvent, WheelDelta, WheelEvent, WheelInput,
     };
     pub use crate::{
         ActivationId, CatalogError, CloseError, CloseEvent, CloseOutcome, ClosePolicy,
@@ -93,12 +94,13 @@ pub mod prelude {
         FileDialogRequestError, FileFilter, Filter, FocusInfo, Intent, IntentPayload, Memo,
         MemoCompute, MemoryReport, MenuCommand, MenuCommandState, MenuItem, MenuShortcut, MenuSpec,
         MenuStateError, Modifiers, MountCx, NodeContextMenuRequest, NodeOperation, Once, Owner,
-        PanicInfo, Phase, ReactiveError, ReactiveValue, RefreshReport, RowField, RowStoreField,
-        RowWindow, Runtime, ScrollRequest, SessionCtx, SessionError, SessionPolicy, ShortcutError,
-        ShortcutKey, Signal, StorageReport, Store, Submenu, Task, TaskError, TaskScope, TaskStatus,
-        TaskToken, TodoId, TodoRow, Transaction, TrayError, TraySpec, TurnBudget, TurnError,
-        TurnOutcome, TurnReport, WindowCatalog, WindowCtx, WindowError, WindowInfo, WindowRole,
-        WindowSpec, WindowTarget, WriteError, WriteOp, component, element_ref, element_ref_in,
-        memo, memo_in, mount_cx, on_cleanup, once, signal, signal_in, view,
+        PanicInfo, Phase, PointerSettings, ReactiveError, ReactiveValue, RefreshReport, RowField,
+        RowStoreField, RowWindow, Runtime, ScrollRequest, SessionCtx, SessionError, SessionPolicy,
+        ShortcutError, ShortcutKey, Signal, StorageReport, Store, Submenu, Task, TaskError,
+        TaskScope, TaskStatus, TaskToken, TodoId, TodoRow, Transaction, TrayError, TraySpec,
+        TurnBudget, TurnError, TurnOutcome, TurnReport, WindowCatalog, WindowCtx, WindowError,
+        WindowInfo, WindowRole, WindowSpec, WindowTarget, WriteError, WriteOp, component,
+        element_ref, element_ref_in, memo, memo_in, mount_cx, on_cleanup, once, signal, signal_in,
+        view,
     };
 }

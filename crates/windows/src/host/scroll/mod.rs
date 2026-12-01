@@ -292,11 +292,13 @@ impl Host {
         window.paint_requested = true;
     }
 
-    /// 一次滚轮事件：按 ADR-0010 累积、取整、夹取；正向 notch 减小 offset。
+    /// 一次滚轮事件：先把 typed wheel 路由给指针下的元素，未被消费时再按
+    /// ADR-0010 累积、取整、夹取；正向 notch 减小 offset。
     pub(super) fn wheel_scrolled(
         &mut self,
         window: &mut WindowHost,
         wparam: WPARAM,
+        lparam: LPARAM,
     ) -> Result<(), HostError> {
         if !self.window_accepts_host_input(window) {
             return Ok(());
@@ -305,6 +307,46 @@ impl Host {
         if delta == 0 {
             return Ok(());
         }
+        let point = wheel_point(window, lparam);
+        if self.dispatch_wheel_event(
+            window,
+            WheelDelta::new(0.0, f32::from(delta) / 120.0),
+            point,
+        )? {
+            self.apply_wheel_delta(window, delta)?;
+        }
+        Ok(())
+    }
+
+    /// 水平滚轮：只有 typed 事件，没有原生水平滚动默认。
+    pub(super) fn horizontal_wheel_scrolled(
+        &mut self,
+        window: &mut WindowHost,
+        wparam: WPARAM,
+        lparam: LPARAM,
+    ) -> Result<(), HostError> {
+        if !self.window_accepts_host_input(window) {
+            return Ok(());
+        }
+        let delta = ((wparam.0 >> 16) as u16) as i16;
+        if delta == 0 {
+            return Ok(());
+        }
+        let point = wheel_point(window, lparam);
+        self.dispatch_wheel_event(
+            window,
+            WheelDelta::new(f32::from(delta) / 120.0, 0.0),
+            point,
+        )?;
+        Ok(())
+    }
+
+    /// 宿主滚轮默认动作：按 ADR-0010 累积、取整、夹取；正向 notch 减小 offset。
+    pub(super) fn apply_wheel_delta(
+        &mut self,
+        window: &mut WindowHost,
+        delta: i16,
+    ) -> Result<(), HostError> {
         let page = page_step(window.scene.as_ref());
         let step = window.wheel.step(i32::from(delta), page);
         if step == 0 {
@@ -590,4 +632,21 @@ pub(super) fn pending_row_windows(scene: &Scene) -> PendingRowWindows {
         })
         .collect();
     PendingRowWindows { bands }
+}
+
+/// WM_MOUSEWHEEL/WM_MOUSEHWHEEL 的屏幕坐标换算成窗口逻辑坐标。
+fn wheel_point(window: &WindowHost, lparam: LPARAM) -> Point {
+    let mut point = POINT {
+        x: (lparam.0 & 0xffff) as u16 as i16 as i32,
+        y: ((lparam.0 >> 16) & 0xffff) as u16 as i16 as i32,
+    };
+    // 安全：point 是本地输入输出缓冲；hwnd 由窗口条目持有。
+    unsafe {
+        let _ = ScreenToClient(window.hwnd(), &mut point);
+    }
+    let scale = window
+        .scene
+        .as_ref()
+        .map_or(1.0, |scene| scene.viewport().scale());
+    Point::new(point.x as f32 / scale, point.y as f32 / scale)
 }

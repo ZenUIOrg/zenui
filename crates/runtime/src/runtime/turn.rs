@@ -1502,6 +1502,16 @@ impl Runtime {
             let result = match command {
                 CapabilityCommand::Focus(node) => self.focus_node(node),
                 CapabilityCommand::Blur(node) => self.blur_node(node),
+                // 捕获是纯路由状态：在当前 turn 的指针序列内直接改状态，
+                // 不另开 turn，也不产生呈现变化。
+                CapabilityCommand::CapturePointer(node) => {
+                    with_state(|state| state.settle_capture_pointer(node));
+                    Ok(TurnReport::default())
+                }
+                CapabilityCommand::ReleasePointer(node) => {
+                    with_state(|state| state.settle_release_pointer(node));
+                    Ok(TurnReport::default())
+                }
             };
             match result {
                 Ok(report) => absorb(report),

@@ -52,6 +52,10 @@ pub enum NodeOperation {
     Undo,
     /// 重新应用该输入最近一次被撤销的编辑；空栈是静默无操作。
     Redo,
+    /// 把当前指针按下序列捕获到该元素；只在指针事件派发中允许。
+    CapturePointer,
+    /// 释放该元素持有的指针捕获；没有捕获时是静默无操作。
+    ReleasePointer,
 }
 
 impl NodeOperation {
@@ -78,6 +82,8 @@ impl NodeOperation {
             Self::SelectAll => "select all",
             Self::Undo => "undo",
             Self::Redo => "redo",
+            Self::CapturePointer => "capture pointer",
+            Self::ReleasePointer => "release pointer",
         }
     }
 }

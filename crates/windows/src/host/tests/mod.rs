@@ -62,6 +62,7 @@ mod input;
 mod lifecycle_window;
 mod menu_tray_dialog;
 mod node_context_menu;
+mod pointer;
 mod preferences;
 mod soak;
 mod support;

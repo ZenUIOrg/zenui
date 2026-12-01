@@ -43,6 +43,8 @@ impl State {
         };
         if record.visible {
             record.visible = false;
+            // 隐藏窗口不再接收输入：指针捕获、hover 与按压序列随可见性结束。
+            self.release_pointer_tree(TreeSlot::Window(key));
             self.bump_window_revision();
             self.mark_tree_changed(TreeSlot::Window(key));
             self.commit_tree_revision(TreeSlot::Window(key));
@@ -1620,6 +1622,7 @@ impl Runtime {
             };
             with_state(|state| {
                 state.cancel_window(window.key, window.activation);
+                state.release_pointer_tree(TreeSlot::Window(window.key));
             });
             self.release_nodes(&mut nodes);
             let last_tree = with_state(|state| {
