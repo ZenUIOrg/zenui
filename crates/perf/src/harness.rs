@@ -8,7 +8,7 @@ use std::io;
 use std::time::{Duration, Instant};
 
 use crate::zenui::prelude::*;
-use zenui_render::{InteractionPaths, Scene, SceneCache, SceneEnv, Viewport};
+use zenui_render::{InteractionPaths, LayoutStats, Scene, SceneCache, SceneEnv, Viewport};
 
 use crate::alloc;
 
@@ -247,9 +247,11 @@ impl WindowHarness {
         Ok(())
     }
 
-    fn build_scene(&mut self, update: &PresentationUpdate) -> PerfResult<usize> {
-        let scene = Scene::build_cached(
+    /// 用发布单位构建场景；delta 驱动保留布局，计数随场景返回。
+    fn build_scene(&mut self, update: &PresentationUpdate) -> PerfResult<(usize, LayoutStats)> {
+        let scene = Scene::build_cached_with_delta(
             update.snapshot(),
+            update.delta(),
             self.viewport,
             &self.env,
             &self.paths,
@@ -257,7 +259,7 @@ impl WindowHarness {
         )
         .map_err(|error| fail(error.to_string()))?;
         self.last_scene_revision = update.snapshot().revision();
-        Ok(scene.elements().len())
+        Ok((scene.elements().len(), scene.layout_stats()))
     }
 
     /// 测一个完整 turn；`action` 内只做用户动作。
@@ -278,8 +280,11 @@ impl WindowHarness {
             .presentation_update_of(self.window)
             .map_err(|error| fail(error.to_string()))?;
         let mut scene_elements = 0;
+        let mut layout_stats = LayoutStats::default();
         if self.scene_enabled && update.snapshot().revision() != self.last_scene_revision {
-            scene_elements = self.build_scene(&update)?;
+            let (elements, stats) = self.build_scene(&update)?;
+            scene_elements = elements;
+            layout_stats = stats;
         }
 
         let elapsed = started.elapsed();
@@ -328,6 +333,16 @@ impl WindowHarness {
         );
         put(&mut counters, "scene_builds", u64::from(scene_elements > 0));
         put(&mut counters, "scene_elements", scene_elements as u64);
+        put(
+            &mut counters,
+            "layout_nodes_recomputed",
+            layout_stats.nodes_recomputed(),
+        );
+        put(
+            &mut counters,
+            "layout_full_rebuilds",
+            u64::from(layout_stats.full_rebuilds()),
+        );
         delta_stats(&mut counters, &update, previous_revision);
 
         self.last_revision = update.snapshot().revision();
@@ -350,6 +365,7 @@ impl WindowHarness {
             &mut self.cache,
         )
         .map_err(|error| fail(error.to_string()))?;
+        let layout_stats = scene.layout_stats();
         let elapsed = started.elapsed();
         let mut counters = Counters::new();
         put(&mut counters, "scene_builds", 1);
@@ -357,6 +373,16 @@ impl WindowHarness {
             &mut counters,
             "scene_elements",
             scene.elements().len() as u64,
+        );
+        put(
+            &mut counters,
+            "layout_nodes_recomputed",
+            layout_stats.nodes_recomputed(),
+        );
+        put(
+            &mut counters,
+            "layout_full_rebuilds",
+            u64::from(layout_stats.full_rebuilds()),
         );
         put(
             &mut counters,
@@ -447,6 +473,8 @@ impl MultiWindowHarness {
         let mut unchanged = 0_u64;
         let mut scene_builds = 0_u64;
         let mut scene_elements = 0_u64;
+        let mut layout_nodes = 0_u64;
+        let mut layout_full = 0_u64;
         let mut nodes_changed = 0_u64;
         let mut nodes_inserted = 0_u64;
         let mut nodes_removed = 0_u64;
@@ -476,8 +504,9 @@ impl MultiWindowHarness {
             full_roots = full_roots.saturating_add(one["delta_full_roots"]);
             appearance = appearance.saturating_add(one["appearance_changed_turns"]);
             if self.scene_enabled && revision != state.scene_revision {
-                let scene = Scene::build_cached(
+                let scene = Scene::build_cached_with_delta(
                     update.snapshot(),
+                    update.delta(),
                     self.viewport,
                     &self.env,
                     &self.paths,
@@ -487,6 +516,9 @@ impl MultiWindowHarness {
                 state.scene_revision = revision;
                 scene_builds += 1;
                 scene_elements = scene_elements.saturating_add(scene.elements().len() as u64);
+                layout_nodes = layout_nodes.saturating_add(scene.layout_stats().nodes_recomputed());
+                layout_full =
+                    layout_full.saturating_add(u64::from(scene.layout_stats().full_rebuilds()));
             }
         }
 
@@ -535,6 +567,8 @@ impl MultiWindowHarness {
         );
         put(&mut counters, "scene_builds", scene_builds);
         put(&mut counters, "scene_elements", scene_elements);
+        put(&mut counters, "layout_nodes_recomputed", layout_nodes);
+        put(&mut counters, "layout_full_rebuilds", layout_full);
         put(&mut counters, "snapshot_nodes_changed", nodes_changed);
         put(&mut counters, "snapshot_nodes_inserted", nodes_inserted);
         put(&mut counters, "snapshot_nodes_removed", nodes_removed);

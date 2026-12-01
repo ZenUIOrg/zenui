@@ -1,0 +1,835 @@
+//! 按树保留的布局状态与 delta 驱动的脏子树重排。
+//!
+//! `SceneCache` 为每个窗口树持有一份 [`RetainedLayout`]：Taffy 树、稳定的
+//! `PresentationKey` 映射、已应用的快照根与每个节点的布局输入。快照未变时
+//! 直接复用全部几何；收到与已应用 revision 连续的 `PresentationDelta` 时，
+//! 只把实际改变布局输入的节点标记为脏并让 Taffy 的缓存跳过干净子树。
+//!
+//! 正确性优先：delta 与保留树无法逐键对应、根 key 序列变化、viewport 或
+//! text scale 变化时丢弃保留树全量重建，并由 `LayoutStats` 计数。全量构建
+//! 与保留构建发射同一份 `Scene`；保留只减少重排，不缩短元素列表。
+
+use std::collections::{HashMap, HashSet};
+
+use taffy::NodeId as TaffyNodeId;
+use taffy::Size as TaffySize;
+use taffy::prelude::{AvailableSpace, Style, TaffyTree};
+use zenui_presentation::{
+    NodeId, PresentationDelta, PresentationKey, PresentationSnapshot, SnapshotElement, SnapshotNode,
+};
+
+use crate::SceneError;
+use crate::layout::geometry::Viewport;
+use crate::layout::{layout_error, measure_leaf, text_leaf_style};
+use crate::text::{TextContext, TextShaper, TextStyle};
+
+use super::build::{Builder, Kind, element_layout};
+use super::interaction::{InteractionPaths, SceneEnv};
+use super::style::{Intrinsic, ResolvedStyle};
+
+/// 一个保留节点的布局输入与上次解析结果。
+///
+/// `style` / `text` 是 Taffy 的输入：只有它们变化才需要重排该节点。
+/// `resolved` 是绘制输入，颜色变化只更新它，不弄脏几何。
+pub(super) struct NodeMeta {
+    /// 节点类别；元素携带公开 Node ID。
+    pub(super) kind: Kind,
+    /// 元素 intrinsic；文本 leaf 为 `None`。intrinsic 变化走全量重建。
+    pub(super) intrinsic: Option<Intrinsic>,
+    /// 元素交给 Taffy 的样式；文本 leaf 为 `None`。
+    pub(super) style: Option<Style>,
+    /// 文本测量输入；文本 leaf 与 `text-input` 都有。
+    pub(super) text: Option<TextContext>,
+    /// 元素的绘制样式；文本 leaf 沿用父元素的文本样式。
+    pub(super) resolved: Option<ResolvedStyle>,
+    /// 直接子节点的 key 顺序；元素节点使用。
+    pub(super) child_keys: Vec<PresentationKey>,
+}
+
+/// 一棵树的保留布局状态；随 `SceneCache` 与窗口树同生共死。
+pub(super) struct RetainedLayout {
+    /// 这份状态对应的已应用快照根；相等性用 `Arc` 快路径。
+    snapshot: PresentationSnapshot,
+    viewport: Viewport,
+    /// 文本缩放是布局输入；变化走全量重建。
+    text_scale: u16,
+    /// 上次构建的焦点可见性、指针瞬态与交互路径，用于只重解析受影响的样式。
+    focus_visible: bool,
+    hovered: Option<NodeId>,
+    pressed: Option<NodeId>,
+    hover_path: Vec<NodeId>,
+    press_path: Vec<NodeId>,
+    /// 顶层元素的 key 顺序；根序列变化走全量重建。
+    root_keys: Vec<PresentationKey>,
+    /// 合成根；它不进入 `meta`，也不计入重算节点数。
+    pub(super) root: TaffyNodeId,
+    pub(super) tree: TaffyTree<TextContext>,
+    /// key → Taffy 节点。
+    nodes: HashMap<PresentationKey, TaffyNodeId>,
+    /// Taffy 节点 → 布局输入；只含元素与文本节点。
+    pub(super) meta: HashMap<TaffyNodeId, NodeMeta>,
+}
+
+/// 快照的 key 索引；保留构建按 key 定位节点与父节点。
+struct SnapshotIndex<'a> {
+    nodes: HashMap<PresentationKey, &'a SnapshotNode>,
+    parents: HashMap<PresentationKey, PresentationKey>,
+}
+
+impl<'a> SnapshotIndex<'a> {
+    fn new(snapshot: &'a PresentationSnapshot) -> Self {
+        fn collect<'a>(
+            node: &'a SnapshotNode,
+            parent: Option<PresentationKey>,
+            index: &mut SnapshotIndex<'a>,
+        ) {
+            let key = node.key();
+            index.nodes.insert(key, node);
+            if let Some(parent) = parent {
+                index.parents.insert(key, parent);
+            }
+            if let SnapshotNode::Element(element) = node {
+                for child in element.children() {
+                    collect(child, Some(key), index);
+                }
+            }
+        }
+        let mut index = Self {
+            nodes: HashMap::new(),
+            parents: HashMap::new(),
+        };
+        for root in snapshot.roots() {
+            collect(root, None, &mut index);
+        }
+        index
+    }
+}
+
+impl RetainedLayout {
+    /// 从零构建一棵保留树；首帧、重新显示与所有回退路径共用。
+    pub(super) fn full(
+        snapshot: &PresentationSnapshot,
+        viewport: Viewport,
+        env: &SceneEnv,
+        paths: &InteractionPaths,
+        shaper: &mut TextShaper,
+    ) -> Result<(Self, u64), SceneError> {
+        let mut builder = Builder::new(snapshot, *env, paths);
+        let root = builder.build_roots(viewport)?;
+        compute_layout(&mut builder.tree, root, viewport, shaper)?;
+        let nodes_recomputed = builder.meta.len() as u64;
+        let state = Self {
+            snapshot: snapshot.clone(),
+            viewport,
+            text_scale: env.text_scale_percent(),
+            focus_visible: env.focus_visible(),
+            hovered: env.hovered(),
+            pressed: env.pressed(),
+            hover_path: paths.hover_path().to_vec(),
+            press_path: paths.press_path().to_vec(),
+            root_keys: snapshot.roots().iter().map(SnapshotNode::key).collect(),
+            root,
+            tree: builder.tree,
+            nodes: builder.nodes,
+            meta: builder.meta,
+        };
+        Ok((state, nodes_recomputed))
+    }
+
+    /// 同一快照根下的重建：只重解析焦点与交互路径实际影响的样式。
+    ///
+    /// 外观切换会重解析全部元素（颜色可以来自 `dark:` 声明），但只有解析
+    /// 后的 Taffy 样式真的变化时才弄脏节点。返回本次失效的节点数。
+    pub(super) fn refresh(
+        &mut self,
+        snapshot: &PresentationSnapshot,
+        viewport: Viewport,
+        env: &SceneEnv,
+        paths: &InteractionPaths,
+        shaper: &mut TextShaper,
+    ) -> Result<u64, SceneError> {
+        let mut invalidated: HashSet<TaffyNodeId> = HashSet::new();
+        self.refresh_styles(snapshot, env, paths, &mut invalidated)?;
+        if !invalidated.is_empty() {
+            compute_layout(&mut self.tree, self.root, viewport, shaper)?;
+        }
+        self.record_inputs(snapshot, env, paths);
+        Ok(invalidated.len() as u64)
+    }
+
+    /// 记录本次构建的样式环境，供下一次构建只重解析真正变化的节点。
+    fn record_inputs(
+        &mut self,
+        snapshot: &PresentationSnapshot,
+        env: &SceneEnv,
+        paths: &InteractionPaths,
+    ) {
+        self.snapshot = snapshot.clone();
+        self.focus_visible = env.focus_visible();
+        self.hovered = env.hovered();
+        self.pressed = env.pressed();
+        self.hover_path = paths.hover_path().to_vec();
+        self.press_path = paths.press_path().to_vec();
+    }
+
+    /// 重解析由外观、焦点与交互路径驱动的样式。
+    ///
+    /// 外观变化可以来自 `dark:` 声明，因此重解析全部元素；其余输入只影响
+    /// 焦点节点与路径成员。解析结果只有 Taffy 输入变化时才计入失效。
+    fn refresh_styles(
+        &mut self,
+        snapshot: &PresentationSnapshot,
+        env: &SceneEnv,
+        paths: &InteractionPaths,
+        invalidated: &mut HashSet<TaffyNodeId>,
+    ) -> Result<(), SceneError> {
+        if self.snapshot.appearance() != snapshot.appearance() {
+            for element in snapshot.elements() {
+                self.refresh_element(snapshot, element, env, paths, invalidated)?;
+            }
+            return Ok(());
+        }
+        let old_focus = self.snapshot.focus();
+        let new_focus = snapshot.focus();
+        let focus_changed = old_focus != new_focus || self.focus_visible != env.focus_visible();
+        let paths_changed =
+            self.hover_path != paths.hover_path() || self.press_path != paths.press_path();
+        let pointer_changed = self.hovered != env.hovered() || self.pressed != env.pressed();
+        if !focus_changed && !paths_changed && !pointer_changed {
+            return Ok(());
+        }
+        let mut affected: Vec<NodeId> = Vec::new();
+        let mut seen: HashSet<NodeId> = HashSet::new();
+        if focus_changed {
+            for id in old_focus.into_iter().chain(new_focus) {
+                if seen.insert(id) {
+                    affected.push(id);
+                }
+            }
+        }
+        if pointer_changed {
+            for id in [self.hovered, env.hovered(), self.pressed, env.pressed()]
+                .into_iter()
+                .flatten()
+            {
+                if seen.insert(id) {
+                    affected.push(id);
+                }
+            }
+        }
+        if paths_changed {
+            for id in self
+                .hover_path
+                .iter()
+                .chain(self.press_path.iter())
+                .chain(paths.hover_path())
+                .chain(paths.press_path())
+            {
+                if seen.insert(*id) {
+                    affected.push(*id);
+                }
+            }
+        }
+        let elements: HashMap<NodeId, &SnapshotElement> = snapshot
+            .elements()
+            .map(|element| (element.id(), element))
+            .collect();
+        for id in affected {
+            if let Some(element) = elements.get(&id) {
+                self.refresh_element(snapshot, element, env, paths, invalidated)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// 重解析一个元素的样式；只有 Taffy 输入变化才失效几何。
+    fn refresh_element(
+        &mut self,
+        snapshot: &PresentationSnapshot,
+        element: &SnapshotElement,
+        env: &SceneEnv,
+        paths: &InteractionPaths,
+        invalidated: &mut HashSet<TaffyNodeId>,
+    ) -> Result<(), SceneError> {
+        let key = element.key();
+        let Some(&node) = self.nodes.get(&key) else {
+            return Ok(());
+        };
+        let Some(meta) = self.meta.get(&node) else {
+            return Ok(());
+        };
+        if meta.intrinsic
+            != Some(Intrinsic::from_tag(element.tag()).ok_or_else(|| {
+                SceneError::UnsupportedTag {
+                    node: element.id(),
+                    tag: element.tag(),
+                }
+            })?)
+        {
+            return Ok(());
+        }
+        let top_level = self.tree.parent(node) == Some(self.root);
+        let fresh = element_layout(snapshot, env, paths, element, top_level)?;
+        let old_text_style = meta.resolved.map(ResolvedStyle::text_style);
+        let new_style = fresh.style;
+        let style_changed = meta.style.as_ref() != Some(&new_style);
+        let text_style_changed = old_text_style != Some(fresh.resolved.text_style());
+        if style_changed {
+            self.tree
+                .set_style(node, new_style.clone())
+                .map_err(layout_error)?;
+            invalidate(&self.tree, self.root, node, invalidated);
+        }
+        let desired_text = fresh
+            .display_text
+            .map(|display| TextContext::new(display, fresh.resolved.text_style()));
+        if let Some(desired) = desired_text {
+            let current = self.tree.get_node_context(node);
+            let equal = current.is_some_and(|context| {
+                context.text == desired.text && context.style == desired.style
+            });
+            if !equal {
+                self.tree
+                    .set_node_context(node, Some(desired.clone()))
+                    .map_err(layout_error)?;
+                invalidate(&self.tree, self.root, node, invalidated);
+            }
+            if let Some(meta) = self.meta.get_mut(&node) {
+                meta.text = Some(desired);
+            }
+        }
+        if text_style_changed {
+            self.refresh_text_children(element, fresh.resolved, invalidated)?;
+        }
+        if let Some(meta) = self.meta.get_mut(&node) {
+            meta.style = Some(new_style);
+            meta.resolved = Some(fresh.resolved);
+        }
+        Ok(())
+    }
+
+    /// 父元素字号变化时，直接文本子节点的测量输入随之变化。
+    fn refresh_text_children(
+        &mut self,
+        element: &SnapshotElement,
+        resolved: ResolvedStyle,
+        invalidated: &mut HashSet<TaffyNodeId>,
+    ) -> Result<(), SceneError> {
+        for child in element.children() {
+            let SnapshotNode::Text(text) = child else {
+                continue;
+            };
+            let Some(&node) = self.nodes.get(&text.key()) else {
+                continue;
+            };
+            let desired = TextContext::new(text.text().to_owned(), resolved.text_style());
+            let current = self.tree.get_node_context(node);
+            let equal = current.is_some_and(|context| {
+                context.text == desired.text && context.style == desired.style
+            });
+            if equal {
+                continue;
+            }
+            self.tree
+                .set_node_context(node, Some(desired.clone()))
+                .map_err(layout_error)?;
+            invalidate(&self.tree, self.root, node, invalidated);
+            if let Some(meta) = self.meta.get_mut(&node) {
+                meta.text = Some(desired);
+            }
+        }
+        Ok(())
+    }
+
+    /// 应用一个与已应用 revision 连续的 delta。
+    ///
+    /// `Ok(None)` 表示无法证明保留树与该 delta 对应；调用方丢弃保留状态
+    /// 全量重建。此时可能已经移除了被删节点，但整份状态随后被替换，不会
+    /// 留下可观察的混合状态。
+    pub(super) fn try_apply(
+        &mut self,
+        snapshot: &PresentationSnapshot,
+        delta: &PresentationDelta,
+        viewport: Viewport,
+        env: &SceneEnv,
+        paths: &InteractionPaths,
+        shaper: &mut TextShaper,
+    ) -> Result<Option<u64>, SceneError> {
+        if delta.from_revision() != self.snapshot.revision()
+            || delta.to_revision() != snapshot.revision()
+        {
+            return Ok(None);
+        }
+        let root_keys: Vec<PresentationKey> =
+            snapshot.roots().iter().map(SnapshotNode::key).collect();
+        if root_keys != self.root_keys {
+            return Ok(None);
+        }
+        let index = SnapshotIndex::new(snapshot);
+        let removed: HashSet<PresentationKey> = delta.removed().iter().copied().collect();
+        let inserted: HashSet<PresentationKey> = delta.inserted().iter().copied().collect();
+        // delta 必须是保留状态到新快照的完整变化集：任何一侧独有的节点都必须
+        // 出现在 removed/inserted 里，否则它来自另一个基线代际，增量结果无法
+        // 证明与全量构建一致。
+        for key in self.nodes.keys() {
+            if !index.nodes.contains_key(key) && !removed.contains(key) {
+                return Ok(None);
+            }
+        }
+        for key in index.nodes.keys() {
+            if !self.nodes.contains_key(key) && !inserted.contains(key) {
+                return Ok(None);
+            }
+        }
+        for key in delta.changed() {
+            if !index.nodes.contains_key(key) || !self.nodes.contains_key(key) {
+                return Ok(None);
+            }
+        }
+        for key in delta.layout_roots() {
+            if index.nodes.contains_key(key) {
+                if !self.nodes.contains_key(key) && !inserted.contains(key) {
+                    return Ok(None);
+                }
+            } else if !removed.contains(key) {
+                return Ok(None);
+            }
+        }
+        for key in delta.inserted() {
+            if !index.nodes.contains_key(key) || self.nodes.contains_key(key) {
+                return Ok(None);
+            }
+            match index.parents.get(key) {
+                Some(parent) if inserted.contains(parent) => {}
+                Some(parent) if self.nodes.contains_key(parent) => {}
+                _ => return Ok(None),
+            }
+        }
+
+        // 删除留下的父链缓存由 Taffy 清除，但重排只在本次构建确有失效时
+        // 触发，因此这里把幸存的祖先计入失效集合；被删除的子树不计数。
+        let mut invalidated: HashSet<TaffyNodeId> = HashSet::new();
+        let mut removed_nodes: HashSet<TaffyNodeId> = HashSet::new();
+        for key in delta.removed() {
+            if let Some(node) = self.nodes.remove(key) {
+                let mut parent = self.tree.parent(node);
+                while let Some(ancestor) = parent {
+                    if ancestor == self.root {
+                        break;
+                    }
+                    invalidated.insert(ancestor);
+                    parent = self.tree.parent(ancestor);
+                }
+                removed_nodes.insert(node);
+                self.meta.remove(&node);
+                self.tree.remove(node).map_err(layout_error)?;
+            }
+        }
+        invalidated.retain(|node| !removed_nodes.contains(node));
+
+        let mut dirty: HashSet<PresentationKey> = HashSet::new();
+        let mut candidates: Vec<PresentationKey> = delta
+            .changed()
+            .iter()
+            .chain(delta.layout_roots())
+            .copied()
+            .collect();
+        candidates.sort_unstable();
+        candidates.dedup();
+        let mut texts: Vec<(PresentationKey, String)> = Vec::new();
+        for key in candidates {
+            if removed.contains(&key) {
+                continue;
+            }
+            let Some(node) = index.nodes.get(&key).copied() else {
+                continue;
+            };
+            match node {
+                SnapshotNode::Element(element) => {
+                    let mut layout_changed =
+                        match self.compare_element(snapshot, env, paths, &index, key, element)? {
+                            Some(changed) => changed,
+                            None => return Ok(None),
+                        };
+                    if self.meta.get(&self.nodes[&key]).is_some_and(|meta| {
+                        meta.child_keys
+                            != element
+                                .children()
+                                .map(SnapshotNode::key)
+                                .collect::<Vec<_>>()
+                    }) {
+                        layout_changed = true;
+                    }
+                    if layout_changed {
+                        dirty.insert(key);
+                    }
+                }
+                SnapshotNode::Text(text) => texts.push((key, text.text().to_owned())),
+            }
+        }
+        for (key, text) in texts {
+            let Some(tnode) = self.nodes.get(&key).copied() else {
+                continue;
+            };
+            let parent_style = index
+                .parents
+                .get(&key)
+                .and_then(|parent| self.nodes.get(parent))
+                .and_then(|node| self.meta.get(node))
+                .and_then(|meta| meta.resolved)
+                .map(ResolvedStyle::text_style)
+                .unwrap_or(TextStyle::DEFAULT);
+            let desired = TextContext::new(text, parent_style);
+            let meta = self.meta.get_mut(&tnode).expect("a retained text node");
+            let changed = meta.text.as_ref().is_none_or(|current| {
+                current.text != desired.text || current.style != desired.style
+            });
+            if changed {
+                meta.text = Some(desired);
+                dirty.insert(key);
+            }
+        }
+        for key in delta.inserted() {
+            if let Some(parent) = index.parents.get(key)
+                && !inserted.contains(parent)
+            {
+                dirty.insert(*parent);
+            }
+        }
+
+        let mut created = 0_u64;
+        self.refresh_styles(snapshot, env, paths, &mut invalidated)?;
+        for key in dirty {
+            let Some(node) = index.nodes.get(&key).copied() else {
+                continue;
+            };
+            match node {
+                SnapshotNode::Element(element) => self.sync_element(
+                    snapshot,
+                    env,
+                    paths,
+                    key,
+                    element,
+                    &mut invalidated,
+                    &mut created,
+                )?,
+                SnapshotNode::Text(_) => self.sync_text(key, &mut invalidated)?,
+            }
+        }
+        if !invalidated.is_empty() || created > 0 {
+            compute_layout(&mut self.tree, self.root, viewport, shaper)?;
+        }
+        self.record_inputs(snapshot, env, paths);
+        Ok(Some(invalidated.len() as u64 + created))
+    }
+
+    /// 比较并更新一个变化候选元素的布局输入。
+    ///
+    /// 返回 `None` 表示 intrinsic 改变、无法复用该节点；调用方回退全量重建。
+    /// `Some(true)` 表示布局输入或文本样式变化，需要同步该节点。
+    fn compare_element(
+        &mut self,
+        snapshot: &PresentationSnapshot,
+        env: &SceneEnv,
+        paths: &InteractionPaths,
+        index: &SnapshotIndex<'_>,
+        key: PresentationKey,
+        element: &SnapshotElement,
+    ) -> Result<Option<bool>, SceneError> {
+        let tnode = self.nodes[&key];
+        let intrinsic =
+            Intrinsic::from_tag(element.tag()).ok_or_else(|| SceneError::UnsupportedTag {
+                node: element.id(),
+                tag: element.tag(),
+            })?;
+        let meta = self.meta.get(&tnode).expect("a retained element node");
+        if meta.intrinsic != Some(intrinsic) {
+            return Ok(None);
+        }
+        let top_level = !index.parents.contains_key(&key);
+        let fresh = element_layout(snapshot, env, paths, element, top_level)?;
+        let mut layout_changed = meta.style.as_ref() != Some(&fresh.style);
+        if meta.resolved.map(ResolvedStyle::text_style) != Some(fresh.resolved.text_style()) {
+            layout_changed = true;
+        }
+        let text_changed = match (&meta.text, &fresh.display_text) {
+            (Some(current), Some(display)) => {
+                current.text != *display || current.style != fresh.resolved.text_style()
+            }
+            (None, None) => false,
+            _ => return Ok(None),
+        };
+        if text_changed {
+            layout_changed = true;
+        }
+        let meta = self.meta.get_mut(&tnode).expect("a retained element node");
+        meta.style = Some(fresh.style);
+        meta.resolved = Some(fresh.resolved);
+        if let Some(display) = fresh.display_text {
+            meta.text = Some(TextContext::new(display, fresh.resolved.text_style()));
+        }
+        Ok(Some(layout_changed))
+    }
+
+    /// 把脏元素的样式、文本上下文与子序写回 Taffy 树。
+    #[allow(clippy::too_many_arguments)]
+    fn sync_element(
+        &mut self,
+        snapshot: &PresentationSnapshot,
+        env: &SceneEnv,
+        paths: &InteractionPaths,
+        key: PresentationKey,
+        element: &SnapshotElement,
+        invalidated: &mut HashSet<TaffyNodeId>,
+        created: &mut u64,
+    ) -> Result<(), SceneError> {
+        let tnode = self.nodes[&key];
+        let meta = self.meta.get(&tnode).expect("a retained element node");
+        let desired_style = meta.style.clone().expect("an element has a style");
+        let desired_text = meta.text.clone();
+        let text_style = meta
+            .resolved
+            .expect("an element has a resolved style")
+            .text_style();
+        if self.tree.style(tnode).map_err(layout_error)? != &desired_style {
+            self.tree
+                .set_style(tnode, desired_style)
+                .map_err(layout_error)?;
+            invalidate(&self.tree, self.root, tnode, invalidated);
+        }
+        let current = self.tree.get_node_context(tnode);
+        let context_changed = match (&current, &desired_text) {
+            (Some(current), Some(desired)) => {
+                current.text != desired.text || current.style != desired.style
+            }
+            (None, None) => false,
+            _ => true,
+        };
+        if context_changed {
+            self.tree
+                .set_node_context(tnode, desired_text)
+                .map_err(layout_error)?;
+            invalidate(&self.tree, self.root, tnode, invalidated);
+        }
+        for child in element.children() {
+            let SnapshotNode::Text(text) = child else {
+                continue;
+            };
+            let Some(&child_node) = self.nodes.get(&text.key()) else {
+                continue;
+            };
+            let desired = TextContext::new(text.text().to_owned(), text_style);
+            let current = self.tree.get_node_context(child_node);
+            let equal = current.is_some_and(|context| {
+                context.text == desired.text && context.style == desired.style
+            });
+            if !equal {
+                self.tree
+                    .set_node_context(child_node, Some(desired.clone()))
+                    .map_err(layout_error)?;
+                invalidate(&self.tree, self.root, child_node, invalidated);
+            }
+            if let Some(meta) = self.meta.get_mut(&child_node) {
+                meta.text = Some(desired);
+            }
+        }
+        let mut children = Vec::with_capacity(element.child_count());
+        for child in element.children() {
+            let child_key = child.key();
+            let child_node = match self.nodes.get(&child_key) {
+                Some(node) => *node,
+                None => self.create_node(snapshot, env, paths, child, text_style, created)?,
+            };
+            children.push(child_node);
+        }
+        let current = self.tree.children(tnode).map_err(layout_error)?;
+        if current != children {
+            self.tree
+                .set_children(tnode, &children)
+                .map_err(layout_error)?;
+            invalidate(&self.tree, self.root, tnode, invalidated);
+        }
+        let new_keys: Vec<PresentationKey> = element.children().map(SnapshotNode::key).collect();
+        self.meta
+            .get_mut(&tnode)
+            .expect("a retained element node")
+            .child_keys = new_keys;
+        Ok(())
+    }
+
+    fn sync_text(
+        &mut self,
+        key: PresentationKey,
+        invalidated: &mut HashSet<TaffyNodeId>,
+    ) -> Result<(), SceneError> {
+        let Some(&node) = self.nodes.get(&key) else {
+            return Ok(());
+        };
+        let Some(desired) = self.meta.get(&node).and_then(|meta| meta.text.clone()) else {
+            return Ok(());
+        };
+        let current = self.tree.get_node_context(node);
+        let equal = current
+            .is_some_and(|context| context.text == desired.text && context.style == desired.style);
+        if equal {
+            return Ok(());
+        }
+        self.tree
+            .set_node_context(node, Some(desired))
+            .map_err(layout_error)?;
+        invalidate(&self.tree, self.root, node, invalidated);
+        Ok(())
+    }
+
+    /// 从新快照重新创建一个插入子树；每个新节点计入重算数。
+    fn create_node(
+        &mut self,
+        snapshot: &PresentationSnapshot,
+        env: &SceneEnv,
+        paths: &InteractionPaths,
+        node: &SnapshotNode,
+        parent_text: TextStyle,
+        created: &mut u64,
+    ) -> Result<TaffyNodeId, SceneError> {
+        match node {
+            SnapshotNode::Element(element) => {
+                let layout = element_layout(snapshot, env, paths, element, false)?;
+                let made = match layout.intrinsic {
+                    Intrinsic::TextInput => {
+                        let display = layout.display_text.clone().unwrap_or_default();
+                        let context = TextContext::new(display, layout.resolved.text_style());
+                        self.tree
+                            .new_leaf_with_context(layout.style.clone(), context)
+                            .map_err(layout_error)?
+                    }
+                    Intrinsic::Checkbox => self
+                        .tree
+                        .new_leaf(layout.style.clone())
+                        .map_err(layout_error)?,
+                    Intrinsic::Button | Intrinsic::Text | Intrinsic::View | Intrinsic::Form => {
+                        let mut children = Vec::with_capacity(element.child_count());
+                        for child in element.children() {
+                            children.push(self.create_node(
+                                snapshot,
+                                env,
+                                paths,
+                                child,
+                                layout.resolved.text_style(),
+                                created,
+                            )?);
+                        }
+                        self.tree
+                            .new_with_children(layout.style.clone(), &children)
+                            .map_err(layout_error)?
+                    }
+                };
+                *created += 1;
+                let key = element.key();
+                let text = layout
+                    .display_text
+                    .map(|display| TextContext::new(display, layout.resolved.text_style()));
+                self.nodes.insert(key, made);
+                self.meta.insert(
+                    made,
+                    NodeMeta {
+                        kind: Kind::Element(element.id()),
+                        intrinsic: Some(layout.intrinsic),
+                        style: Some(layout.style),
+                        text,
+                        resolved: Some(layout.resolved),
+                        child_keys: element.children().map(SnapshotNode::key).collect(),
+                    },
+                );
+                Ok(made)
+            }
+            SnapshotNode::Text(text) => {
+                let context = TextContext::new(text.text().to_owned(), parent_text);
+                let made = self
+                    .tree
+                    .new_leaf_with_context(text_leaf_style(), context.clone())
+                    .map_err(layout_error)?;
+                *created += 1;
+                let key = text.key();
+                self.nodes.insert(key, made);
+                self.meta.insert(
+                    made,
+                    NodeMeta {
+                        kind: Kind::Text,
+                        intrinsic: None,
+                        style: None,
+                        text: Some(context),
+                        resolved: None,
+                        child_keys: Vec::new(),
+                    },
+                );
+                Ok(made)
+            }
+        }
+    }
+}
+
+/// 从 `node` 沿父链标记失效节点；合成根不计入重算数。
+fn invalidate(
+    tree: &TaffyTree<TextContext>,
+    root: TaffyNodeId,
+    node: TaffyNodeId,
+    invalidated: &mut HashSet<TaffyNodeId>,
+) {
+    let mut current = Some(node);
+    while let Some(node) = current {
+        if node == root {
+            break;
+        }
+        invalidated.insert(node);
+        current = tree.parent(node);
+    }
+}
+
+fn compute_layout(
+    tree: &mut TaffyTree<TextContext>,
+    root: TaffyNodeId,
+    viewport: Viewport,
+    shaper: &mut TextShaper,
+) -> Result<(), SceneError> {
+    let available = TaffySize {
+        width: AvailableSpace::Definite(viewport.width()),
+        height: AvailableSpace::MaxContent,
+    };
+    tree.compute_layout_with_measure(root, available, |inputs, _node, context, style| {
+        measure_leaf(shaper, inputs, context, style)
+    })
+    .map_err(layout_error)
+}
+
+impl super::SceneCache {
+    /// 选择全量或保留路径，返回本次构建的布局计数。
+    pub(super) fn build_layout(
+        &mut self,
+        snapshot: &PresentationSnapshot,
+        delta: Option<&PresentationDelta>,
+        viewport: Viewport,
+        env: &SceneEnv,
+        paths: &InteractionPaths,
+    ) -> Result<super::LayoutStats, SceneError> {
+        if let Some(state) = self.layout.as_mut()
+            && state.viewport == viewport
+            && state.text_scale == env.text_scale_percent()
+        {
+            if state.snapshot.revision() == snapshot.revision() {
+                if state.snapshot == *snapshot {
+                    let nodes = state.refresh(snapshot, viewport, env, paths, &mut self.shaper)?;
+                    return Ok(super::LayoutStats::incremental(nodes));
+                }
+            } else if let Some(delta) = delta
+                && let Some(nodes) =
+                    state.try_apply(snapshot, delta, viewport, env, paths, &mut self.shaper)?
+            {
+                return Ok(super::LayoutStats::incremental(nodes));
+            }
+        }
+        let (state, nodes) =
+            RetainedLayout::full(snapshot, viewport, env, paths, &mut self.shaper)?;
+        self.layout = Some(state);
+        Ok(super::LayoutStats::full(nodes))
+    }
+}

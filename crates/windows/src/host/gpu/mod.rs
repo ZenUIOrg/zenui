@@ -147,12 +147,13 @@ impl Host {
 
     /// 用该窗口最新的呈现快照重绘；隐藏或已关闭的窗口什么也不做。
     pub(super) fn render_fresh(&mut self, window: &mut WindowHost) -> Result<(), HostError> {
-        let snapshot = match self.runtime.presentation_of(window.ctx) {
-            Ok(snapshot) => snapshot,
+        let update = match self.runtime.presentation_update_of(window.ctx) {
+            Ok(update) => update,
             Err(WindowError::Hidden) => return Ok(()),
             Err(error) => return Err(HostError::Snapshot(error)),
         };
-        self.render_window(window, snapshot)
+        let delta = update.delta().cloned();
+        self.render_window(window, update.into_snapshot(), delta)
     }
 
     /// 重绘当前窗口：运行时呈现未变时复用缓存快照，否则重建快照。
@@ -237,10 +238,12 @@ impl Host {
         } else {
             None
         };
+        let mut delta = None;
         if stale {
-            match self.runtime.presentation_of(window.ctx) {
-                Ok(snapshot) => {
-                    window.last_snapshot = Some(snapshot);
+            match self.runtime.presentation_update_of(window.ctx) {
+                Ok(update) => {
+                    delta = update.delta().cloned();
+                    window.last_snapshot = Some(update.into_snapshot());
                     window.snapshot_revision = revision;
                 }
                 Err(WindowError::Hidden) => return Ok(None),
@@ -257,7 +260,14 @@ impl Host {
                 window.accessibility.clear();
                 return Ok(None);
             }
-            let scene = self.build_scene_with_reveal(window, &snapshot, width, height, false)?;
+            let scene = self.build_scene_with_reveal(
+                window,
+                &snapshot,
+                delta.as_ref(),
+                width,
+                height,
+                false,
+            )?;
             // 快照没变时行带必然相同；显露可能已经改变滚动偏移并清除
             // defer，此时按新几何同步窗口。
             let deferred = window.defer_row_window_sync
@@ -283,9 +293,10 @@ impl Host {
         &mut self,
         window: &mut WindowHost,
         mut snapshot: PresentationSnapshot,
+        delta: Option<PresentationDelta>,
     ) -> Result<(), HostError> {
         let snapshot_changed = window.last_snapshot.as_ref() != Some(&snapshot);
-        if self.render_snapshot(window, &mut snapshot, snapshot_changed)? {
+        if self.render_snapshot(window, &mut snapshot, delta.as_ref(), snapshot_changed)? {
             window.last_snapshot = Some(snapshot);
             window.snapshot_revision = self
                 .runtime
@@ -303,7 +314,7 @@ impl Host {
         let Some(mut snapshot) = window.last_snapshot.take() else {
             return Ok(());
         };
-        let result = self.render_snapshot(window, &mut snapshot, false);
+        let result = self.render_snapshot(window, &mut snapshot, None, false);
         window.last_snapshot = Some(snapshot);
         if result? {
             window.snapshot_revision = self
@@ -326,6 +337,7 @@ impl Host {
         &mut self,
         window: &mut WindowHost,
         snapshot: &mut PresentationSnapshot,
+        delta: Option<&PresentationDelta>,
         snapshot_changed: bool,
     ) -> Result<bool, HostError> {
         self.reject_latched_loss()?;
@@ -352,7 +364,7 @@ impl Host {
             return Ok(false);
         }
         let scene =
-            self.build_scene_with_reveal(window, snapshot, width, height, snapshot_changed)?;
+            self.build_scene_with_reveal(window, snapshot, delta, width, height, snapshot_changed)?;
         // 行带几何来自第一遍；行窗口结构 turn 在场景构建之外应用，只有真的
         // 变化时才用运行时的新快照建第二遍。行带顶端锚定在内容起点，两遍
         // 场景的偏移一致且精确。
@@ -612,10 +624,12 @@ impl Host {
     }
 
     pub(super) fn read_frame_inner(&mut self, window: &mut WindowHost) -> Result<Frame, HostError> {
-        let snapshot = self
+        let update = self
             .runtime
-            .presentation_of(window.ctx)
+            .presentation_update_of(window.ctx)
             .map_err(HostError::Snapshot)?;
+        let delta = update.delta().cloned();
+        let snapshot = update.into_snapshot();
         self.ensure_surface(window)?;
         let (width, height) = client_size(window.hwnd())?;
         if width == 0 || height == 0 {
@@ -624,7 +638,14 @@ impl Host {
             )));
         }
         let snapshot_changed = window.last_snapshot.as_ref() != Some(&snapshot);
-        let scene = self.build_scene(window, &snapshot, width, height, snapshot_changed)?;
+        let scene = self.build_scene(
+            window,
+            &snapshot,
+            delta.as_ref(),
+            width,
+            height,
+            snapshot_changed,
+        )?;
         let target = target_config(self.format, width, height)?;
         if self.renderer_target != target {
             self.renderer.resize(target);
@@ -863,6 +884,7 @@ impl Host {
         &mut self,
         window: &mut WindowHost,
         snapshot: &PresentationSnapshot,
+        delta: Option<&PresentationDelta>,
         width: u32,
         height: u32,
         snapshot_changed: bool,
@@ -894,12 +916,13 @@ impl Host {
         refresh_interaction_paths(snapshot, window);
         let requested = window.scroll_offset;
         let preserve_press = window.preserve_press_on_next_rebuild;
-        let mut scene = Scene::build_cached(
+        let mut scene = Scene::build_cached_with_delta(
             snapshot,
+            delta,
             viewport,
             &scene_env(window, self.system_preferences),
             &window.interaction,
-            &mut self.scene_cache,
+            &mut window.scene_cache,
         )
         .map_err(HostError::Scene)?;
         adopt_scroll_offset(window, &scene, requested);
@@ -911,12 +934,13 @@ impl Host {
                 self.counters.scene_builds += 1;
             }
             refresh_interaction_paths(snapshot, window);
-            scene = Scene::build_cached(
+            scene = Scene::build_cached_with_delta(
                 snapshot,
+                None,
                 viewport,
                 &scene_env(window, self.system_preferences),
                 &window.interaction,
-                &mut self.scene_cache,
+                &mut window.scene_cache,
             )
             .map_err(HostError::Scene)?;
             let requested = window.scroll_offset;
@@ -936,11 +960,13 @@ impl Host {
         &mut self,
         window: &mut WindowHost,
         snapshot: &PresentationSnapshot,
+        delta: Option<&PresentationDelta>,
         width: u32,
         height: u32,
         snapshot_changed: bool,
     ) -> Result<Scene, HostError> {
-        let mut scene = self.build_scene(window, snapshot, width, height, snapshot_changed)?;
+        let mut scene =
+            self.build_scene(window, snapshot, delta, width, height, snapshot_changed)?;
         if !window.reveal_requested {
             return Ok(scene);
         }
@@ -952,13 +978,13 @@ impl Host {
         let used_caret = scene.caret(focused).is_some();
         if let Some(target) = reveal_target(&scene, focused) {
             set_scroll_offset(window, target);
-            scene = self.build_scene(window, snapshot, width, height, false)?;
+            scene = self.build_scene(window, snapshot, None, width, height, false)?;
             if !used_caret
                 && scene.caret(focused).is_some()
                 && let Some(target) = reveal_target(&scene, focused)
             {
                 set_scroll_offset(window, target);
-                scene = self.build_scene(window, snapshot, width, height, false)?;
+                scene = self.build_scene(window, snapshot, None, width, height, false)?;
             }
         }
         // 显露不是滚轮输入：它改变偏移时丢弃尚未应用的滚轮距离，

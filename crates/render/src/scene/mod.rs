@@ -8,6 +8,7 @@ mod build;
 mod error;
 mod interaction;
 mod layout;
+mod retained;
 mod style;
 mod view;
 
@@ -16,7 +17,9 @@ pub use interaction::{InteractionPaths, SceneEnv};
 pub use style::ResolvedStyle;
 pub use view::{PresentationApply, PresentationView};
 
-use zenui_presentation::{NodeId, PresentationSnapshot, SnapshotElement};
+// `LayoutStats` 在场景模块内定义，与其他场景类型一起从 crate 根导出。
+
+use zenui_presentation::{NodeId, PresentationDelta, PresentationSnapshot, SnapshotElement};
 
 use crate::assets::{TextAssetError, TextAssets};
 use crate::layout::geometry::{Point, Rect, Viewport};
@@ -300,12 +303,57 @@ impl Decoration {
     }
 }
 
-/// 跨多次场景构建复用的文本布局缓存。
+/// 一次场景构建的布局计数（ADR-0042）。
 ///
-/// 一个 UI 线程持有一个实例即可。缓存按文本、字号、字重与断行宽度存储
-/// Parley layout；快照或指针瞬态变化时只重新整形真正变化的文本。
+/// 计数是确定性的整数：`nodes_recomputed` 是本次构建失效缓存或新建的保留
+/// 布局节点数（元素与文本 leaf；合成根不计入），全量重建等于快照节点数；
+/// `full_rebuilds` 是丢弃保留布局的次数，0 或 1。测试与性能门禁经
+/// [`Scene::layout_stats`] 读取。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct LayoutStats {
+    nodes_recomputed: u64,
+    full_rebuilds: u32,
+}
+
+impl LayoutStats {
+    pub(super) const fn incremental(nodes_recomputed: u64) -> Self {
+        Self {
+            nodes_recomputed,
+            full_rebuilds: 0,
+        }
+    }
+
+    pub(super) const fn full(nodes_recomputed: u64) -> Self {
+        Self {
+            nodes_recomputed,
+            full_rebuilds: 1,
+        }
+    }
+
+    /// 本次构建失效或新建的保留布局节点数。
+    pub const fn nodes_recomputed(self) -> u64 {
+        self.nodes_recomputed
+    }
+
+    /// 本次构建是否丢弃保留布局并全量重建；0 或 1。
+    pub const fn full_rebuilds(self) -> u32 {
+        self.full_rebuilds
+    }
+}
+
+/// 一棵树的文本整形与保留布局缓存。
+///
+/// 宿主为每个窗口树持有一份并随窗口树释放。缓存按文本、字号、字重与断行
+/// 宽度存储 Parley layout，并保留 Taffy 树、`PresentationKey` 映射与上次
+/// 布局；快照或指针瞬态变化时只重新整形真正变化的文本，只重排被 delta
+/// 标脏的子树。一个缓存只保留一棵树：把不同树交替交给同一实例会因根 key
+/// 不匹配而全量重建。
+///
+/// 字体资产代际由构造固定：更换资产即构造新缓存，其首次构建是全量重建。
 pub struct SceneCache {
     shaper: TextShaper,
+    /// 最近一次构建的保留布局；`None` 时下一次构建是全量首帧。
+    layout: Option<retained::RetainedLayout>,
 }
 
 impl SceneCache {
@@ -314,6 +362,7 @@ impl SceneCache {
     pub fn new() -> Self {
         Self {
             shaper: TextShaper::new(),
+            layout: None,
         }
     }
 
@@ -329,6 +378,7 @@ impl SceneCache {
     pub fn with_text_assets(assets: TextAssets) -> Result<Self, TextAssetError> {
         Ok(Self {
             shaper: TextShaper::with_assets(assets)?,
+            layout: None,
         })
     }
 }
@@ -399,6 +449,8 @@ pub struct Scene {
     row_bands: Vec<SceneRowBand>,
     decorations: Vec<Decoration>,
     caret_visible: bool,
+    /// 本次构建的布局计数；保留布局与全量重建共用同一份场景结构。
+    layout_stats: LayoutStats,
 }
 
 impl Scene {
@@ -428,10 +480,12 @@ impl Scene {
         Self::build_cached(snapshot, viewport, env, paths, &mut cache)
     }
 
-    /// 与 [`Scene::build_with`] 相同，但复用调用方持有的文本布局缓存。
+    /// 与 [`Scene::build_with`] 相同，但复用调用方持有的文本与保留布局缓存。
     ///
-    /// 适合消息循环中的重复构建：未变化的文本不需要重新整形。缓存只影响
-    /// 构建耗时，不改变场景几何、字形或快照语义。
+    /// 适合消息循环中的重复构建：未变化的文本不需要重新整形，快照未变时也
+    /// 不需要重排。没有 delta 时，快照 revision 前进会全量重建；同一快照的
+    /// 环境或交互路径变化只重解析受影响的样式。缓存只影响构建耗时，不改变
+    /// 场景几何、字形或快照语义。
     pub fn build_cached(
         snapshot: &PresentationSnapshot,
         viewport: Viewport,
@@ -439,12 +493,38 @@ impl Scene {
         paths: &InteractionPaths,
         cache: &mut SceneCache,
     ) -> Result<Self, SceneError> {
-        build::Builder::new(snapshot, *env, paths).build(viewport, cache)
+        Self::build_cached_with_delta(snapshot, None, viewport, env, paths, cache)
+    }
+
+    /// 用已发布的累计 delta 构建场景；这是宿主持久保留布局的入口。
+    ///
+    /// `delta` 必须相对缓存中已应用的 revision 累计（`from_revision` 相等、
+    /// `to_revision` 等于快照 revision）。连续 delta 只重排实际改变布局输入
+    /// 的子树；缺失、断档、与保留树无法逐键对应、根 key 序列、viewport
+    /// （含窗口 scale）或文本缩放变化时丢弃保留布局全量重建。两种路径发射
+    /// 同一份完整场景；计数见 [`Scene::layout_stats`]。
+    pub fn build_cached_with_delta(
+        snapshot: &PresentationSnapshot,
+        delta: Option<&PresentationDelta>,
+        viewport: Viewport,
+        env: &SceneEnv,
+        paths: &InteractionPaths,
+        cache: &mut SceneCache,
+    ) -> Result<Self, SceneError> {
+        cache.build_scene(snapshot, delta, viewport, env, paths)
     }
 
     /// 构建这份场景的缓存键：快照 revision、环境代际与交互路径代际。
     pub const fn cache_key(&self) -> SceneKey {
         self.key
+    }
+
+    /// 本次构建的布局计数（ADR-0042）。
+    ///
+    /// `nodes_recomputed` 是失效缓存或新建的保留布局节点数；全量重建等于
+    /// 快照节点数。`full_rebuilds` 是丢弃保留布局的次数，0 或 1。
+    pub const fn layout_stats(&self) -> LayoutStats {
+        self.layout_stats
     }
 
     /// 构建该场景的 viewport；scale 未参与布局。

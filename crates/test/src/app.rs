@@ -18,11 +18,6 @@ fn bundled_assets() -> TextAssets {
     TextAssets::new("Tuffy").with_font(FontAsset::new(include_bytes!("../assets/Tuffy.ttf")))
 }
 
-fn bundled_cache() -> SceneCache {
-    SceneCache::with_text_assets(bundled_assets())
-        .expect("the bundled test font is a valid font asset")
-}
-
 /// 一个单线程的测试应用。
 ///
 /// `TestApp` 拥有 `Runtime`；所有输入注入、窗口请求结算与快照读取都经这里。
@@ -31,7 +26,8 @@ fn bundled_cache() -> SceneCache {
 pub struct TestApp {
     runtime: Runtime,
     host: TestHost,
-    scene_cache: SceneCache,
+    /// 每个树惰性构造自己的 `SceneCache`；资产在这里校验后按树克隆。
+    text_assets: TextAssets,
 }
 
 impl Default for TestApp {
@@ -46,16 +42,18 @@ impl TestApp {
         Self {
             runtime: Runtime::new(),
             host: TestHost::new(),
-            scene_cache: bundled_cache(),
+            text_assets: bundled_assets(),
         }
     }
 
     /// 用应用提供的字体资产创建测试应用；构造期校验资产。
     pub fn with_text_assets(assets: TextAssets) -> Result<Self, TestError> {
+        // 校验一次；每棵树随后按同一资产构造自己的缓存。
+        SceneCache::with_text_assets(assets.clone())?;
         Ok(Self {
             runtime: Runtime::new(),
             host: TestHost::new(),
-            scene_cache: SceneCache::with_text_assets(assets)?,
+            text_assets: assets,
         })
     }
 
@@ -64,7 +62,7 @@ impl TestApp {
         Self {
             runtime,
             host: TestHost::new(),
-            scene_cache: bundled_cache(),
+            text_assets: bundled_assets(),
         }
     }
 
@@ -73,7 +71,7 @@ impl TestApp {
         Self {
             runtime: Runtime::new(),
             host,
-            scene_cache: bundled_cache(),
+            text_assets: bundled_assets(),
         }
     }
 
@@ -82,7 +80,7 @@ impl TestApp {
         Self {
             runtime,
             host,
-            scene_cache: bundled_cache(),
+            text_assets: bundled_assets(),
         }
     }
 
@@ -247,8 +245,27 @@ impl TestApp {
             .with_high_contrast(preferences.high_contrast())
             .with_env_generation(env_generation);
         let paths = InteractionPaths::default();
-        let scene = Scene::build_cached(&snapshot, viewport, &env, &paths, &mut self.scene_cache)?;
+        // 测试宿主也是 presentation 消费者：发布单位携带 delta，保留布局
+        // 因此与真实宿主走同一条路径。
+        let update = match target {
+            Some(window) => self.runtime.presentation_update_of(window)?,
+            None => self.runtime.presentation_update()?,
+        };
+        debug_assert_eq!(update.snapshot().revision(), snapshot.revision());
+        let assets = self.text_assets.clone();
         let state = self.host.tree_state(id);
+        let cache = state.scene_cache.get_or_insert_with(|| {
+            SceneCache::with_text_assets(assets)
+                .expect("text assets were validated when the test app was created")
+        });
+        let scene = Scene::build_cached_with_delta(
+            update.snapshot(),
+            update.delta(),
+            viewport,
+            &env,
+            &paths,
+            cache,
+        )?;
         state.scene_key = Some(key);
         state.scene = Some(scene);
         Ok(self

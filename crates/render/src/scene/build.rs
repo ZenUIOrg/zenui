@@ -1,20 +1,29 @@
 //! 从 presentation snapshot 构建 Taffy 树：元素分类、属性校验与样式输入。
+//!
+//! 全量构建与保留构建共用 [`element_layout`]：它把快照元素解析成 Taffy
+//! `Style`、绘制用的 [`ResolvedStyle`] 与文本输入的显示文本。保留构建按
+//! `PresentationKey` 复用节点，因此这里同时记录每个 Taffy 节点的布局输入，
+//! 供 delta 应用时比较。
 
 use std::collections::HashMap;
 
 use taffy::NodeId as TaffyNodeId;
 use taffy::prelude::{Style, TaffyTree};
-use zenui_presentation::{Appearance, NodeId, PresentationSnapshot, SnapshotElement, SnapshotNode};
+use zenui_presentation::{
+    Appearance, NodeId, PresentationKey, PresentationSnapshot, SnapshotElement, SnapshotNode,
+};
 
 use crate::SceneError;
+use crate::layout::geometry::Viewport;
 use crate::layout::{
-    button_style, checkbox_style, container_style, input_style, layout_error, text_container_style,
-    text_leaf_style, with_grow,
+    button_style, checkbox_style, container_style, input_style, layout_error, root_style,
+    text_container_style, text_leaf_style, with_grow,
 };
 use crate::text::TextContext;
 
 use super::display_text;
 use super::interaction::{InteractionPaths, SceneEnv, hovered_path_contains, press_path_contains};
+use super::retained::NodeMeta;
 use super::style::{ElementState, Intrinsic, ResolvedStyle, resolve_style};
 
 /// 语义或布局属性。class 与 style:* 不在其中：场景 seam 不理解它们，
@@ -32,20 +41,97 @@ const SUPPORTED_ATTRS: &[&str] = &[
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Kind {
-    Root,
     Element(NodeId),
     Text,
 }
 
+/// 一个元素解析后的布局与绘制输入。
+pub(super) struct ElementLayout {
+    pub(super) intrinsic: Intrinsic,
+    pub(super) style: Style,
+    pub(super) resolved: ResolvedStyle,
+    /// `text-input` 的显示文本（value + preedit）；其他 intrinsic 为 `None`。
+    pub(super) display_text: Option<String>,
+}
+
+/// 解析一个元素；`top_level` 决定合成根下的元素是否占满交叉轴。
+///
+/// 这是全量构建与增量重解析的唯一入口：两处必须看到同一组布局输入，
+/// 否则保留树与全量构建会在样式边界上分叉。
+pub(super) fn element_layout(
+    snapshot: &PresentationSnapshot,
+    env: &SceneEnv,
+    paths: &InteractionPaths,
+    element: &SnapshotElement,
+    top_level: bool,
+) -> Result<ElementLayout, SceneError> {
+    let intrinsic =
+        Intrinsic::from_tag(element.tag()).ok_or_else(|| SceneError::UnsupportedTag {
+            node: element.id(),
+            tag: element.tag(),
+        })?;
+    for attr in element.attrs() {
+        if !SUPPORTED_ATTRS.contains(&attr.name()) {
+            return Err(SceneError::UnsupportedAttribute {
+                node: element.id(),
+                name: attr.name(),
+            });
+        }
+    }
+    if intrinsic.is_leaf() && element.child_count() != 0 {
+        return Err(SceneError::UnsupportedContent {
+            node: element.id(),
+            reason: "a leaf intrinsic cannot have children",
+        });
+    }
+
+    let role = element.attr("role").and_then(|attr| attr.as_text());
+    let row =
+        intrinsic == Intrinsic::Form || matches!(role, Some("group" | "toolbar" | "listitem"));
+    let main = role == Some("main");
+    let base = match intrinsic {
+        Intrinsic::TextInput => input_style(),
+        Intrinsic::Checkbox => checkbox_style(),
+        Intrinsic::Button => button_style(),
+        Intrinsic::Text => text_container_style(),
+        Intrinsic::View | Intrinsic::Form => container_style(row, main),
+    };
+    let state = ElementState {
+        dark: snapshot.appearance() == Appearance::Dark,
+        hovered: hovered_path_contains(env, paths, element.id()),
+        focus: snapshot.focus() == Some(element.id()),
+        focus_visible: env.focus_visible() && snapshot.focus() == Some(element.id()),
+        pressed: press_path_contains(env, paths, element.id()),
+        disabled: element.disabled(),
+        checked: element.checked().unwrap_or(false),
+        aria_pressed: element.pressed(),
+    };
+    let (style, resolved) = resolve_style(
+        with_grow(base, top_level),
+        element.id(),
+        element.styles(),
+        state,
+        env.text_scale_percent(),
+    )?;
+    let display_text = (intrinsic == Intrinsic::TextInput).then(|| display_text(element).0);
+    Ok(ElementLayout {
+        intrinsic,
+        style,
+        resolved,
+        display_text,
+    })
+}
+
+/// 全量构建的 Taffy 树；结果交给 `RetainedLayout` 成为下一轮保留状态。
 pub(super) struct Builder<'a> {
     pub(super) snapshot: &'a PresentationSnapshot,
     pub(super) env: SceneEnv,
     pub(super) paths: &'a InteractionPaths,
     pub(super) tree: TaffyTree<TextContext>,
-    pub(super) kinds: HashMap<TaffyNodeId, Kind>,
-    pub(super) resolved: HashMap<TaffyNodeId, ResolvedStyle>,
-    /// emit 按 Node ID 取快照元素；snapshot 的公开查找是线性的。
-    pub(super) elements: HashMap<NodeId, &'a SnapshotElement>,
+    /// key → Taffy 节点；文本与元素都登记。
+    pub(super) nodes: HashMap<PresentationKey, TaffyNodeId>,
+    /// Taffy 节点 → 布局输入与上次解析结果；合成根不在其中。
+    pub(super) meta: HashMap<TaffyNodeId, NodeMeta>,
 }
 
 impl<'a> Builder<'a> {
@@ -59,13 +145,23 @@ impl<'a> Builder<'a> {
             env,
             paths,
             tree: TaffyTree::new(),
-            kinds: HashMap::new(),
-            resolved: HashMap::new(),
-            elements: snapshot
-                .elements()
-                .map(|element| (element.id(), element))
-                .collect(),
+            nodes: HashMap::new(),
+            meta: HashMap::new(),
         }
+    }
+
+    /// 构建合成根及其顶层元素，返回合成根节点。
+    pub(super) fn build_roots(&mut self, viewport: Viewport) -> Result<TaffyNodeId, SceneError> {
+        let mut roots = Vec::new();
+        for root in self.snapshot.roots() {
+            match root {
+                SnapshotNode::Element(element) => roots.push(self.build_element(element, true)?),
+                SnapshotNode::Text(_) => return Err(SceneError::BareRootText),
+            }
+        }
+        self.tree
+            .new_with_children(root_style(viewport), &roots)
+            .map_err(layout_error)
     }
 
     pub(super) fn build_element(
@@ -73,68 +169,39 @@ impl<'a> Builder<'a> {
         element: &SnapshotElement,
         top_level: bool,
     ) -> Result<TaffyNodeId, SceneError> {
-        let intrinsic =
-            Intrinsic::from_tag(element.tag()).ok_or_else(|| SceneError::UnsupportedTag {
-                node: element.id(),
-                tag: element.tag(),
-            })?;
-        for attr in element.attrs() {
-            if !SUPPORTED_ATTRS.contains(&attr.name()) {
-                return Err(SceneError::UnsupportedAttribute {
-                    node: element.id(),
-                    name: attr.name(),
-                });
-            }
-        }
-        if intrinsic.is_leaf() && element.child_count() != 0 {
-            return Err(SceneError::UnsupportedContent {
-                node: element.id(),
-                reason: "a leaf intrinsic cannot have children",
-            });
-        }
-
-        let role = element.attr("role").and_then(|attr| attr.as_text());
-        let row =
-            intrinsic == Intrinsic::Form || matches!(role, Some("group" | "toolbar" | "listitem"));
-        let main = role == Some("main");
-        let base = match intrinsic {
-            Intrinsic::TextInput => input_style(),
-            Intrinsic::Checkbox => checkbox_style(),
-            Intrinsic::Button => button_style(),
-            Intrinsic::Text => text_container_style(),
-            Intrinsic::View | Intrinsic::Form => container_style(row, main),
-        };
-        let state = ElementState {
-            dark: self.snapshot.appearance() == Appearance::Dark,
-            hovered: hovered_path_contains(&self.env, self.paths, element.id()),
-            focus: self.snapshot.focus() == Some(element.id()),
-            focus_visible: self.env.focus_visible() && self.snapshot.focus() == Some(element.id()),
-            pressed: press_path_contains(&self.env, self.paths, element.id()),
-            disabled: element.disabled(),
-            checked: element.checked().unwrap_or(false),
-            aria_pressed: element.pressed(),
-        };
-        let (style, resolved) = resolve_style(
-            with_grow(base, top_level),
-            element.id(),
-            element.styles(),
-            state,
-            self.env.text_scale_percent(),
-        )?;
-        let node = match intrinsic {
+        let layout = element_layout(self.snapshot, &self.env, self.paths, element, top_level)?;
+        let node = match layout.intrinsic {
             Intrinsic::TextInput => {
-                let (display, _, _) = display_text(element);
+                let display = layout.display_text.clone().unwrap_or_default();
+                let context = TextContext::new(display, layout.resolved.text_style());
                 self.tree
-                    .new_leaf_with_context(style, TextContext::new(display, resolved.text_style()))
+                    .new_leaf_with_context(layout.style.clone(), context)
                     .map_err(layout_error)?
             }
-            Intrinsic::Checkbox => self.tree.new_leaf(style).map_err(layout_error)?,
+            Intrinsic::Checkbox => self
+                .tree
+                .new_leaf(layout.style.clone())
+                .map_err(layout_error)?,
             Intrinsic::Button | Intrinsic::Text | Intrinsic::View | Intrinsic::Form => {
-                self.container(element, style, resolved)?
+                self.container(element, layout.style.clone(), layout.resolved)?
             }
         };
-        self.kinds.insert(node, Kind::Element(element.id()));
-        self.resolved.insert(node, resolved);
+        let key = element.key();
+        let text = layout
+            .display_text
+            .map(|display| TextContext::new(display, layout.resolved.text_style()));
+        self.nodes.insert(key, node);
+        self.meta.insert(
+            node,
+            NodeMeta {
+                kind: Kind::Element(element.id()),
+                intrinsic: Some(layout.intrinsic),
+                style: Some(layout.style),
+                text,
+                resolved: Some(layout.resolved),
+                child_keys: element.children().map(SnapshotNode::key).collect(),
+            },
+        );
         Ok(node)
     }
 
@@ -150,7 +217,9 @@ impl<'a> Builder<'a> {
                 SnapshotNode::Element(element) => {
                     children.push(self.build_element(element, false)?)
                 }
-                SnapshotNode::Text(text) => children.push(self.build_text(text.text(), resolved)?),
+                SnapshotNode::Text(text) => {
+                    children.push(self.build_text(text.key(), text.text(), resolved)?)
+                }
             }
         }
         self.tree
@@ -160,17 +229,27 @@ impl<'a> Builder<'a> {
 
     fn build_text(
         &mut self,
+        key: PresentationKey,
         text: &str,
         resolved: ResolvedStyle,
     ) -> Result<TaffyNodeId, SceneError> {
+        let context = TextContext::new(text.to_owned(), resolved.text_style());
         let node = self
             .tree
-            .new_leaf_with_context(
-                text_leaf_style(),
-                TextContext::new(text.to_owned(), resolved.text_style()),
-            )
+            .new_leaf_with_context(text_leaf_style(), context.clone())
             .map_err(layout_error)?;
-        self.kinds.insert(node, Kind::Text);
+        self.nodes.insert(key, node);
+        self.meta.insert(
+            node,
+            NodeMeta {
+                kind: Kind::Text,
+                intrinsic: None,
+                style: None,
+                text: Some(context),
+                resolved: None,
+                child_keys: Vec::new(),
+            },
+        );
         Ok(node)
     }
 }
