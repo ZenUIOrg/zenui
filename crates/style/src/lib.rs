@@ -215,7 +215,7 @@ pub enum Condition {
     Disabled,
     /// checkbox 处于勾选状态。
     Checked,
-    /// 按钮的语义选中状态来自 `aria:pressed`。
+    /// 按钮的按下语义状态来自类型化 `pressed`（旧名 `aria:pressed`）。
     AriaPressed,
     /// 指针正拖到该节点上（`SceneEnv` 的拖放目标）。
     DragOver,

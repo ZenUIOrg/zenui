@@ -15,6 +15,7 @@ error[E0277]: the trait bound `zenui::view::Read<zenui::prelude::Length>: From<z
             `zenui::view::Read<T>` implements `From<zenui::Field<T>>`
             `zenui::view::Read<T>` implements `From<zenui::Memo<T>>`
             `zenui::view::Read<T>` implements `From<zenui::Once<T>>`
+            `zenui::view::Read<zenui::prelude::Role>` implements `From<zenui::prelude::Role>`
   = note: required for `zenui::prelude::Length` to implement `Into<zenui::view::Read<zenui::prelude::Length>>`
 note: required by a bound in `style_width`
  --> $WORKSPACE/crates/view/src/plan.rs

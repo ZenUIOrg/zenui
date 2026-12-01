@@ -16,7 +16,6 @@ use zenui_presentation::{
 use zenui_style::vocabulary::Role;
 
 use crate::SceneError;
-use crate::accessibility::semantic_role;
 use crate::layout::geometry::Viewport;
 use crate::layout::{
     button_style, checkbox_style, container_style, input_style, layout_error, root_style,
@@ -29,39 +28,10 @@ use super::interaction::{InteractionPaths, SceneEnv, hovered_path_contains, pres
 use super::retained::NodeMeta;
 use super::style::{ElementState, Intrinsic, ResolvedStyle, resolve_style};
 
-/// 语义或布局属性。class 与 style:* 不在其中：场景 seam 不理解它们，
-/// 因此显式报错而不是静默丢弃。语义键在快照构建时已投影进类型化状态；
-/// class 条件读取的是类型化语义，不重新解析这些属性字符串。
-const SUPPORTED_ATTRS: &[&str] = &[
-    "value",
-    "checked",
-    "disabled",
-    "aria:label",
-    "aria:pressed",
-    // 词汇登记的 canonical 拼写与类型化语义键：场景不理解语义，但已登记
-    // 的属性不是场景错误；UIA 迁移前只有旧拼写参与名称与切换状态。
-    "label",
-    "pressed",
-    "highlighted",
-    "indeterminate",
-    "selected",
-    "expanded",
-    "read-only",
-    "required",
-    "invalid",
-    "value-min",
-    "value-max",
-    "level",
-    "orientation",
-    "labelled-by",
-    "described-by",
-    "controls",
-    "active-descendant",
-    "anchor",
-    "role",
-    "type",
-    "id",
-];
+/// 快照发布的数据属性。class 与 style:* 不在其中：场景 seam 不理解它们，
+/// 因此显式报错而不是静默丢弃。角色、名称、状态、方向、层级、值范围与关系
+/// 不进入属性列表，场景从 `SnapshotSemantics` 读取。
+const SUPPORTED_ATTRS: &[&str] = &["value", "checked", "disabled", "id", "type"];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Kind {
@@ -109,7 +79,7 @@ pub(super) fn element_layout(
         });
     }
 
-    let role = semantic_role(element);
+    let role = element.semantics().role();
     let row = intrinsic == Intrinsic::Form
         || matches!(role, Some(Role::Group | Role::Toolbar | Role::ListItem));
     let main = role == Some(Role::Main);

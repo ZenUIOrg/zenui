@@ -186,6 +186,47 @@ fn current_and_semantic_attributes_are_registered() {
 }
 
 #[test]
+fn data_and_semantic_attribute_keys_partition_the_registry() {
+    let data = ["value", "checked", "disabled", "id", "type"];
+    let semantic = [
+        "role",
+        "label",
+        "pressed",
+        "highlighted",
+        "indeterminate",
+        "selected",
+        "expanded",
+        "read-only",
+        "required",
+        "invalid",
+        "value-min",
+        "value-max",
+        "level",
+        "orientation",
+        "labelled-by",
+        "described-by",
+        "controls",
+        "active-descendant",
+        "anchor",
+    ];
+    for entry in ATTR_KEYS {
+        let name = entry.name();
+        let key = entry.value();
+        assert_eq!(
+            key.is_data(),
+            data.contains(&name),
+            "`{name}` data classification"
+        );
+        assert_eq!(
+            key.is_semantic(),
+            semantic.contains(&name),
+            "`{name}` semantic classification"
+        );
+        assert_ne!(key.is_data(), key.is_semantic(), "`{name}` has one kind");
+    }
+}
+
+#[test]
 fn legacy_attribute_names_resolve_to_their_typed_key() {
     assert_eq!(AttrKey::from_name("aria:label"), Ok(AttrKey::Label));
     assert_eq!(AttrKey::from_name("aria:pressed"), Ok(AttrKey::Pressed));

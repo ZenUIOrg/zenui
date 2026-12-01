@@ -46,7 +46,7 @@ fn a_click_updates_the_window() -> Result<(), zenui_test::TestError> {
 }
 ```
 
-`TestWindow` 按 `aria:label` 在**该棵树内**查找；同名标签在同一棵树中出现多次时返回 `LookupError::Ambiguous`，不会静默取第一个。重复标签确实需要时用 `win.nodes(label)?` 读取全部匹配。
+`TestWindow` 按 `label`（旧名 `aria:label`）在**该棵树内**查找；同名标签在同一棵树中出现多次时返回 `LookupError::Ambiguous`，不会静默取第一个。重复标签确实需要时用 `win.nodes(label)?` 读取全部匹配。
 
 ## 注入输入
 

@@ -128,21 +128,6 @@ pub fn role_control_type(role: Role) -> ControlType {
     }
 }
 
-/// 元素的类型化角色；旧属性快照的兼容读取集中在这里。
-///
-/// 运行时快照在构建时已经把登记的 `role` 属性投影成类型化角色。手工构造的
-/// 快照可能只带旧字符串属性：类型化角色缺失时按同一张 [`Role`] 登记表解析，
-/// 未登记名称不产生角色。类型化角色存在时旧属性不参与，场景与辅助功能树因此
-/// 读同一个来源。
-pub(crate) fn semantic_role(element: &SnapshotElement) -> Option<Role> {
-    element.semantics().role().or_else(|| {
-        element
-            .attr("role")
-            .and_then(SnapshotAttr::as_text)
-            .and_then(|name| Role::from_name(name).ok())
-    })
-}
-
 /// 一个窗口的只读辅助功能树。
 #[derive(Debug)]
 pub struct AccessibilitySnapshot {
@@ -324,7 +309,7 @@ impl AccessibleNode {
         self.tag
     }
 
-    /// UIA 名称：优先 trim 后的 `aria:label`，否则 trim 后的可见文本。
+    /// UIA 名称：优先 trim 后的类型化 `label` 语义，否则 trim 后的可见文本。
     pub fn name(&self) -> &str {
         &self.name
     }
@@ -354,7 +339,7 @@ impl AccessibleNode {
         self.offscreen
     }
 
-    /// `checked` 或 `aria:pressed` 的状态。
+    /// `checked` 数据属性或类型化按下状态的切换值。
     pub const fn toggle_state(&self) -> Option<bool> {
         self.toggle_state
     }
@@ -461,7 +446,7 @@ struct TreeBuilder<'a> {
 
 impl TreeBuilder<'_> {
     fn push_element(&mut self, element: &SnapshotElement, parent: usize) {
-        if element.tag() == "view" && semantic_role(element) == Some(Role::Spacer) {
+        if element.tag() == "view" && element.semantics().role() == Some(Role::Spacer) {
             self.push_children(element, parent);
             return;
         }
@@ -559,9 +544,12 @@ fn accessible_name(element: &SnapshotElement) -> String {
     element.text().trim().to_owned()
 }
 
-/// 元素的控制类型：显式角色优先，intrinsic 标签提供默认值。
+/// 元素的控制类型：显式类型化角色优先，intrinsic 标签提供默认值。
 fn control_type(element: &SnapshotElement) -> ControlType {
-    semantic_role(element).map_or_else(|| intrinsic_control_type(element.tag()), role_control_type)
+    element
+        .semantics()
+        .role()
+        .map_or_else(|| intrinsic_control_type(element.tag()), role_control_type)
 }
 
 /// 没有角色时，intrinsic 标签的控制类型；六个 intrinsic 保持既有映射。
@@ -583,7 +571,7 @@ mod tests {
     use zenui_presentation::{
         NodeId, NodeRef, SnapshotAttr, SnapshotElement, SnapshotSemantics, SnapshotValue,
     };
-    use zenui_style::vocabulary::{AttrKey, ROLES, Role};
+    use zenui_style::vocabulary::{ROLES, Role};
 
     use super::{ControlType, control_type, role_control_type};
 
@@ -603,13 +591,12 @@ mod tests {
         )
     }
 
-    fn role_semantics(name: &str) -> SnapshotSemantics {
-        let mut semantics = SnapshotSemantics::default();
-        semantics.apply_attr(AttrKey::Role, &SnapshotValue::Text(name.to_owned()));
-        semantics
+    fn role_semantics(role: Role) -> SnapshotSemantics {
+        SnapshotSemantics::default().with_role(role)
     }
 
-    fn legacy_role_attr(name: &str) -> SnapshotAttr {
+    /// 手工构造的快照里残留的原始 `role` 属性；它不是语义来源。
+    fn stale_role_attr(name: &str) -> SnapshotAttr {
         SnapshotAttr::new("role", SnapshotValue::Text(name.to_owned()))
     }
 
@@ -689,52 +676,48 @@ mod tests {
 
     #[test]
     fn an_explicit_typed_role_overrides_the_intrinsic_default() {
-        let dialog = element("view", Vec::new(), role_semantics("dialog"));
+        let dialog = element("view", Vec::new(), role_semantics(Role::Dialog));
         assert_eq!(control_type(&dialog), ControlType::Pane);
-        let toolbar = element("view", Vec::new(), role_semantics("toolbar"));
+        let toolbar = element("view", Vec::new(), role_semantics(Role::Toolbar));
         assert_eq!(control_type(&toolbar), ControlType::ToolBar);
-        let heading = element("text", Vec::new(), role_semantics("heading"));
+        let heading = element("text", Vec::new(), role_semantics(Role::Heading));
         assert_eq!(control_type(&heading), ControlType::Text);
     }
 
     #[test]
-    fn hand_built_legacy_roles_use_the_same_registry() {
-        let legacy_dialog = element(
-            "view",
-            vec![legacy_role_attr("dialog")],
-            SnapshotSemantics::default(),
-        );
-        assert_eq!(control_type(&legacy_dialog), ControlType::Pane);
-        let legacy_tree_item = element(
-            "view",
-            vec![legacy_role_attr("treeitem")],
-            SnapshotSemantics::default(),
-        );
-        assert_eq!(control_type(&legacy_tree_item), ControlType::TreeItem);
+    fn hand_built_typed_roles_use_the_same_registry() {
+        let dialog = element("view", Vec::new(), role_semantics(Role::Dialog));
+        assert_eq!(control_type(&dialog), ControlType::Pane);
+        let tree_item = element("view", Vec::new(), role_semantics(Role::TreeItem));
+        assert_eq!(control_type(&tree_item), ControlType::TreeItem);
     }
 
     #[test]
-    fn unknown_legacy_roles_fall_back_to_the_intrinsic_default() {
-        let unknown_view = element(
+    fn a_raw_role_attribute_is_not_a_role_source() {
+        let stale_view = element(
             "view",
-            vec![legacy_role_attr("marquee")],
+            vec![stale_role_attr("dialog")],
             SnapshotSemantics::default(),
         );
-        assert_eq!(control_type(&unknown_view), ControlType::Group);
-        let unknown_button = element(
+        assert_eq!(
+            control_type(&stale_view),
+            ControlType::Group,
+            "the attribute list carries no role semantics"
+        );
+        let stale_button = element(
             "button",
-            vec![legacy_role_attr("marquee")],
+            vec![stale_role_attr("marquee")],
             SnapshotSemantics::default(),
         );
-        assert_eq!(control_type(&unknown_button), ControlType::Button);
+        assert_eq!(control_type(&stale_button), ControlType::Button);
     }
 
     #[test]
-    fn typed_semantics_win_over_a_stale_legacy_attr() {
+    fn typed_semantics_ignore_a_stale_role_attr() {
         let element = element(
             "view",
-            vec![legacy_role_attr("tree")],
-            role_semantics("dialog"),
+            vec![stale_role_attr("tree")],
+            role_semantics(Role::Dialog),
         );
         assert_eq!(control_type(&element), ControlType::Pane);
     }
@@ -742,11 +725,7 @@ mod tests {
     #[test]
     fn spacer_roles_are_mapped_explicitly_even_though_the_tree_skips_them() {
         assert_eq!(role_control_type(Role::Spacer), ControlType::Custom);
-        let spacer = element(
-            "view",
-            vec![legacy_role_attr("spacer")],
-            SnapshotSemantics::default(),
-        );
-        assert_eq!(super::semantic_role(&spacer), Some(Role::Spacer));
+        let spacer = element("view", Vec::new(), role_semantics(Role::Spacer));
+        assert_eq!(spacer.semantics().role(), Some(Role::Spacer));
     }
 }

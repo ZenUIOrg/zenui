@@ -165,7 +165,7 @@ impl From<LookupError> for TestError {
 #[derive(Clone, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum LookupError {
-    /// 当前树中没有 `aria:label` 等于该值的元素。
+    /// 当前树中没有 `label` 等于该值的元素。
     NotFound(String),
     /// 同一棵树中有多个元素使用同一个标签。
     Ambiguous {

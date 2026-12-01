@@ -193,7 +193,7 @@ pub enum Visual {
     Container,
     /// `text` 元素；内容在 [`SceneElement::text`]。
     Text,
-    /// `button`；`pressed` 来自 `aria:pressed`。
+    /// `button`；`pressed` 来自类型化语义（旧名 `aria:pressed`）。
     Button {
         /// 该按钮当前是否处于按下/选中状态。
         pressed: bool,

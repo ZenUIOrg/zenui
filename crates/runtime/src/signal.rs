@@ -1465,6 +1465,42 @@ impl zenui_view::IntoAttr for Memo<bool> {
     }
 }
 
+impl zenui_view::IntoRoleRead for Signal<zenui_style::vocabulary::Role> {
+    fn into_role_read(self) -> zenui_view::Read<zenui_style::vocabulary::Role> {
+        zenui_view::Read::from(self)
+    }
+}
+
+impl zenui_view::IntoRoleRead for Memo<zenui_style::vocabulary::Role> {
+    fn into_role_read(self) -> zenui_view::Read<zenui_style::vocabulary::Role> {
+        zenui_view::Read::from(self)
+    }
+}
+
+impl zenui_view::IntoRoleRead for Once<zenui_style::vocabulary::Role> {
+    fn into_role_read(self) -> zenui_view::Read<zenui_style::vocabulary::Role> {
+        zenui_view::Read::from(self)
+    }
+}
+
+impl zenui_view::IntoStateRead for Signal<bool> {
+    fn into_state_read(self) -> zenui_view::Read<bool> {
+        zenui_view::Read::from(self)
+    }
+}
+
+impl zenui_view::IntoStateRead for Memo<bool> {
+    fn into_state_read(self) -> zenui_view::Read<bool> {
+        zenui_view::Read::from(self)
+    }
+}
+
+impl zenui_view::IntoStateRead for Once<bool> {
+    fn into_state_read(self) -> zenui_view::Read<bool> {
+        zenui_view::Read::from(self)
+    }
+}
+
 impl zenui_view::IntoNode for Once<String> {
     fn into_node(self) -> zenui_view::PlanNode {
         zenui_view::PlanNode::Text(zenui_view::IntoText::into_text(self))

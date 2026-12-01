@@ -22,11 +22,10 @@ fn node(slot: u32) -> NodeId {
     NodeId::mint(1, NodeRef::new(slot, 1).expect("a nonzero generation"))
 }
 
-fn attrs(label: &str) -> Vec<SnapshotAttr> {
-    vec![SnapshotAttr::new(
-        "aria:label",
-        SnapshotValue::Text(label.to_owned()),
-    )]
+fn semantics(label: Option<&str>) -> SnapshotSemantics {
+    label.map_or_else(SnapshotSemantics::default, |label| {
+        SnapshotSemantics::default().with_label(label)
+    })
 }
 
 fn declarations(entries: Vec<StyleDeclaration>) -> Cow<'static, [StyleDeclaration]> {
@@ -50,10 +49,10 @@ fn element(
     SnapshotNode::Element(SnapshotElement::new(
         node(slot),
         tag,
-        label.map(attrs).unwrap_or_default(),
+        Vec::new(),
         declarations(styles),
         None,
-        SnapshotSemantics::default(),
+        semantics(label),
         children,
     ))
 }

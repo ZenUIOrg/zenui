@@ -182,6 +182,14 @@ impl From<&'static str> for Read<String> {
     }
 }
 
+/// 角色字面量是静态读源；动态角色继续用 `Signal<Role>`/`Memo<Role>` 的
+/// 读句柄。角色是封闭枚举，静态值因此可以不经字符串中转。
+impl From<zenui_style::vocabulary::Role> for Read<zenui_style::vocabulary::Role> {
+    fn from(value: zenui_style::vocabulary::Role) -> Self {
+        Self::Static(value)
+    }
+}
+
 /// 一个 `RowSet` 是 Store 构造的不可变快照，因此可以显式成为读源；
 /// 裸 `RowSet` 仍不会自动出现在 `each` 位置——那需要同时给出 `store`。
 impl From<RowSet> for Read<RowSet> {

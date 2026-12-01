@@ -36,6 +36,12 @@ pub enum MountError {
     DuplicateKey,
     /// 同一个元素声明了同一种事件处理器；第二个槽永远不会运行。
     DuplicateHandler(&'static str),
+    /// 数据属性构造器收到了语义键；载荷是词汇登记的 canonical 属性名。
+    /// 语义必须经 `semantic_role`、`semantic_label`、`semantic_state` 或
+    /// `semantic_text` 进入视图计划。
+    SemanticAttribute(&'static str),
+    /// 类型化语义属性的值与语义键不匹配；载荷是 canonical 属性名。
+    SemanticValue(&'static str),
     /// 写事务或字段写入被拒；[`WriteError`] 区分值校验、上下文门与模型
     /// 拒绝。
     Write(WriteError),
@@ -103,6 +109,14 @@ impl fmt::Display for MountError {
             Self::Read(fault) => write!(f, "{fault}"),
             Self::DuplicateKey => f.write_str("duplicate For key before interface publication"),
             Self::DuplicateHandler(kind) => write!(f, "duplicate `{kind}` handler on one element"),
+            Self::SemanticAttribute(name) => write!(
+                f,
+                "`{name}` is a semantic attribute; construct it with the typed semantic builders"
+            ),
+            Self::SemanticValue(name) => write!(
+                f,
+                "semantic attribute `{name}` has a value type that does not match its key"
+            ),
             Self::Write(error) => write!(f, "{error}"),
             Self::Store(error) => write!(f, "{error}"),
             Self::Creation(error) => write!(f, "reactive creation rejected: {error}"),

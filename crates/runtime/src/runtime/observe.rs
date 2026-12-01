@@ -912,14 +912,15 @@ pub(super) fn hash_committed_text(state: &State, payload: u32, hasher: &mut Defa
     committed.hash(hasher);
 }
 
-/// 哈希元素在已提交快照里渲染的属性与样式值。
+/// 哈希元素在已提交快照里渲染的数据属性、类型化语义与样式值。
 ///
 /// 逐项复现 [`snapshot_attrs`] 与 [`snapshot_styles`] 的渲染：没有绑定表、
-/// 没有已提交值或类型不是 text/bool/样式值的条目都不进入指纹；文本输入与
-/// 复选框的本地 `value`/`checked` 覆盖与快照一致（这些本地值也已在
-/// `frames`/`checkboxes` 里比较，这里保持指纹与快照同形）。class 声明虽由
-/// 挂载计划静态给出，也按快照顺序廉价哈希，指纹才与 `snapshot_styles` 的
-/// 输出一一对应。
+/// 没有已提交值或类型不是 text/bool/role/样式值的条目都不进入指纹；文本
+/// 输入与复选框的本地 `value`/`checked` 覆盖与快照一致（这些本地值也已在
+/// `frames`/`checkboxes` 里比较，这里保持指纹与快照同形）。语义属性不进入
+/// 快照属性列表，但投影为富语义，因此仍按绑定值与数据属性一样进入内容指纹。
+/// class 声明虽由挂载计划静态给出，也按快照顺序廉价哈希，指纹才与
+/// `snapshot_styles` 的输出一一对应。
 pub(super) fn hash_committed_element_content(
     state: &State,
     element: usize,
@@ -937,6 +938,8 @@ pub(super) fn hash_committed_element_content(
             table.text_current(attr.binding).map(RenderedValue::Text)
         } else if table.is_bool(attr.binding) {
             table.bool_current(attr.binding).map(RenderedValue::Bool)
+        } else if table.is_role(attr.binding) {
+            table.role_current(attr.binding).map(RenderedValue::Role)
         } else {
             None
         };
@@ -1006,6 +1009,10 @@ pub(super) fn hash_rendered_attr(
         RenderedValue::Bool(value) => {
             1u8.hash(hasher);
             value.hash(hasher);
+        }
+        RenderedValue::Role(role) => {
+            2u8.hash(hasher);
+            role.hash(hasher);
         }
     }
 }
@@ -1160,17 +1167,18 @@ pub(super) fn snapshot_styles(
     std::borrow::Cow::Owned(styles)
 }
 
-/// 快照元素载荷：旧属性与从同一份已提交值投影出的类型化语义。
+/// 快照元素载荷：数据属性与从同一份已提交值投影出的类型化语义。
 pub(super) struct SnapshotElementAttrs {
     pub(super) attrs: Vec<SnapshotAttr>,
     pub(super) semantics: SnapshotSemantics,
 }
 
-/// 只复制已提交的声明，并同步投影类型化语义。
+/// 只复制已提交的数据属性，并同步投影类型化语义。
 ///
-/// 挂载时写入的是固有可聚焦性与已挂载动作；角色、状态、方向、层级、值范围
-/// 与关系必须在每次构建时从当前已提交属性重新投影，动态绑定变化才会进入
-/// 快照与增量。类型化属性键来自视图计划，投影不按名称字符串识别语义键。
+/// 挂载时写入的是固有可聚焦性与已挂载动作；角色、名称、状态、方向、层级、
+/// 值范围与关系必须在每次构建时从当前已提交属性重新投影，动态绑定变化才会
+/// 进入快照与增量。角色绑定保存类型化 `Role`，直接写入语义；其余语义键按
+/// 词汇登记的键投影，不进入属性列表。数据属性按源码拼写保留。
 pub(super) fn snapshot_attrs(state: &State, element: usize) -> SnapshotElementAttrs {
     let table = state.element_binding_table(element);
     let mut semantics = state.element_semantics(element);
@@ -1179,6 +1187,14 @@ pub(super) fn snapshot_attrs(state: &State, element: usize) -> SnapshotElementAt
         let Some(table) = table else {
             break;
         };
+        if table.is_role(attr.binding) {
+            if attr.key == Some(AttrKey::Role)
+                && let Some(role) = table.role_current(attr.binding)
+            {
+                semantics.set_role(role);
+            }
+            continue;
+        }
         let value = if table.is_text(attr.binding) {
             table
                 .text_current(attr.binding)
@@ -1191,10 +1207,13 @@ pub(super) fn snapshot_attrs(state: &State, element: usize) -> SnapshotElementAt
         let Some(value) = value else {
             continue;
         };
+        let semantic = attr.key.is_some_and(AttrKey::is_semantic);
         if let Some(key) = attr.key {
             semantics.apply_attr(key, &value);
         }
-        attrs.push(SnapshotAttr::new(attr.name, value));
+        if !semantic {
+            attrs.push(SnapshotAttr::new(attr.name, value));
+        }
     }
     // 无 `checked` 绑定的 checkbox 由本地编辑状态决定呈现；有绑定时两者在已提交帧一致。
     if let LocalState::Checkbox { checked } = state.element_local(element) {

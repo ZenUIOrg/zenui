@@ -262,13 +262,13 @@ fn a_text_edit_damages_the_old_and_new_editor_box() {
         let text_input = SnapshotElement::new(
             node(2),
             "text-input",
-            vec![
-                SnapshotAttr::new("aria:label", SnapshotValue::Text("draft".to_owned())),
-                SnapshotAttr::new("value", SnapshotValue::Text(value.to_owned())),
-            ],
+            vec![SnapshotAttr::new(
+                "value",
+                SnapshotValue::Text(value.to_owned()),
+            )],
             Cow::Owned(vec![width(200.0)]),
             Some(TextEditState::new(chars, chars, None, None, None)),
-            SnapshotSemantics::default(),
+            SnapshotSemantics::default().with_label("draft"),
             Vec::new(),
         );
         snapshot(
@@ -449,13 +449,10 @@ fn focus_hover_and_press_damage_the_changed_control() {
     let control = SnapshotElement::new(
         node(2),
         "button",
-        vec![SnapshotAttr::new(
-            "aria:label",
-            SnapshotValue::Text(String::from("go")),
-        )],
+        Vec::new(),
         Cow::Owned(vec![width(120.0)]),
         None,
-        SnapshotSemantics::default(),
+        SnapshotSemantics::default().with_label("go"),
         Vec::new(),
     );
     let document = snapshot(
@@ -634,13 +631,10 @@ fn a_checked_visual_change_damages_the_control() {
         let control = SnapshotElement::new(
             node(2),
             "checkbox",
-            vec![
-                SnapshotAttr::new("aria:label", SnapshotValue::Text(String::from("done"))),
-                SnapshotAttr::new("checked", SnapshotValue::Bool(checked)),
-            ],
+            vec![SnapshotAttr::new("checked", SnapshotValue::Bool(checked))],
             Cow::Owned(Vec::new()),
             None,
-            SnapshotSemantics::default(),
+            SnapshotSemantics::default().with_label("done"),
             Vec::new(),
         );
         snapshot(

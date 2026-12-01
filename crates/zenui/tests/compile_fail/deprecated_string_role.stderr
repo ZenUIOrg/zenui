@@ -1,0 +1,21 @@
+error[E0277]: `role` expects a typed `Role` value or a read source of `Role`
+ --> tests/compile_fail/deprecated_string_role.rs:7:32
+  |
+7 |     let _ = view! { <view role={role} /> };
+  |                                ^----^
+  |                                ||
+  |                                |this tail expression is of type `Signal<String>`
+  |                                string and other non-`Role` sources are not accepted
+  |
+  = help: the trait `IntoRoleRead` is not implemented for `Signal<String>`
+  = note: write a registered role literal such as `role="dialog"`, or pass `Role::Dialog`, `once(Role::Dialog)` or a `Signal<Role>`
+help: the trait `IntoRoleRead` is implemented for `Signal<zenui::prelude::Role>`
+ --> $WORKSPACE/crates/runtime/src/signal.rs
+  |
+  | impl zenui_view::IntoRoleRead for Signal<zenui_style::vocabulary::Role> {
+  | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+note: required by a bound in `semantic_role`
+ --> $WORKSPACE/crates/view/src/plan.rs
+  |
+  | pub fn semantic_role(value: impl IntoRoleRead) -> Attr {
+  |                                  ^^^^^^^^^^^^ required by this bound in `semantic_role`

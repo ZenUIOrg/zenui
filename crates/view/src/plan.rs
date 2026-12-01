@@ -7,7 +7,7 @@ use zenui_core::model::{
     CommitObserver, FieldId, FilterId, FilterSpec, Row, RowId, RowKey, RowSet, Rows,
     Store as ModelStore, StoreError, StoreId,
 };
-use zenui_style::vocabulary::{AttrKey, Intrinsic};
+use zenui_style::vocabulary::{AttrKey, Intrinsic, Role};
 use zenui_style::{Color, Length, Opacity, Property, StyleDeclaration};
 
 use crate::{Event, IntoAttr, IntoText, MountResult, Read};
@@ -573,17 +573,71 @@ where
     }
 }
 
-/// 一条属性值：文本或布尔，二者共用 [`Read`] 的读取与失败契约。
+/// 一条数据属性值：文本或布尔，二者共用 [`Read`] 的读取与失败契约。
 pub enum AttrValue {
     /// 文本属性值；读取失败时保留最后已提交值。
     Text(Read<String>),
-    /// 布尔属性值；对应 `disabled`、`checked`、`aria-pressed` 等。
+    /// 布尔属性值；对应 `disabled` 与 `checked` 等数据键。
     Bool(Read<bool>),
 }
 
-/// 元素的一条属性：值或事件槽。
+/// 语义属性的类型化值。
+///
+/// 值形状与语义键一一对应：角色只接受封闭的 [`Role`]，三态状态只接受
+/// 布尔值，名称、方向、层级、值范围与关系只接受文本。语义值只投影进
+/// 呈现快照的 `SnapshotSemantics`，不进入属性列表。
+pub enum SemanticsValue {
+    /// 封闭语义角色。
+    Role(Read<Role>),
+    /// 文本语义：名称、方向、层级、值范围与关系目标。
+    Text(Read<String>),
+    /// 三态布尔状态：`pressed`、`selected`、`expanded` 等。
+    Bool(Read<bool>),
+}
+
+impl SemanticsValue {
+    /// 该值形状是否适配语义键。
+    ///
+    /// 数据键与形状不匹配的语义键都返回 `false`；挂载时据此拒绝错误的
+    /// 手工组合，而不是静默丢弃值。
+    pub fn matches_key(&self, key: AttrKey) -> bool {
+        match self {
+            Self::Role(_) => key == AttrKey::Role,
+            Self::Text(_) => matches!(
+                key,
+                AttrKey::Label
+                    | AttrKey::Orientation
+                    | AttrKey::Level
+                    | AttrKey::ValueMin
+                    | AttrKey::ValueMax
+                    | AttrKey::LabelledBy
+                    | AttrKey::DescribedBy
+                    | AttrKey::Controls
+                    | AttrKey::ActiveDescendant
+                    | AttrKey::Anchor
+            ),
+            Self::Bool(_) => matches!(
+                key,
+                AttrKey::Pressed
+                    | AttrKey::Highlighted
+                    | AttrKey::Indeterminate
+                    | AttrKey::Selected
+                    | AttrKey::Expanded
+                    | AttrKey::ReadOnly
+                    | AttrKey::Required
+                    | AttrKey::Invalid
+            ),
+        }
+    }
+}
+
+/// 元素的一条属性槽：数据属性、类型化语义或事件处理器。
 pub enum Attr {
-    /// 带名字的属性值。
+    /// 带名字的数据属性。
+    ///
+    /// 语义键不能用本变体：挂载会以显式错误拒绝，要求改用
+    /// [`semantic_role`]、[`semantic_label`]、[`semantic_state`] 或
+    /// [`semantic_text`]。
     Value {
         /// 属性名；宏在展开期校验，直接构造时不校验。
         name: &'static str,
@@ -592,9 +646,101 @@ pub enum Attr {
         /// 属性值的读源。
         value: AttrValue,
     },
+    /// 一条类型化语义属性；`value` 的值形状必须适配 `key`。
+    Semantics {
+        /// 语义属性键。
+        key: AttrKey,
+        /// 类型化语义值。
+        value: SemanticsValue,
+    },
     /// 该事件种类唯一的处理器槽；同一元素重复声明同类事件在挂载时被
     /// 拒绝。
     Event(Event),
+}
+
+/// `role` 数据位置接受的值：静态 [`Role`] 或角色读源。
+///
+/// 字符串不再是角色来源；登记字面量在宏展开期校验，动态值直接以
+/// [`Role`] 进入绑定，不经过名称字符串。
+#[diagnostic::on_unimplemented(
+    message = "`role` expects a typed `Role` value or a read source of `Role`",
+    label = "string and other non-`Role` sources are not accepted",
+    note = "write a registered role literal such as `role=\"dialog\"`, or pass `Role::Dialog`, `once(Role::Dialog)` or a `Signal<Role>`"
+)]
+pub trait IntoRoleRead {
+    /// 把角色数据位置归一为 [`Read<Role>`]。
+    fn into_role_read(self) -> Read<Role>;
+}
+
+impl IntoRoleRead for Role {
+    fn into_role_read(self) -> Read<Role> {
+        Read::Static(self)
+    }
+}
+
+impl IntoRoleRead for Read<Role> {
+    fn into_role_read(self) -> Read<Role> {
+        self
+    }
+}
+
+/// 三态状态数据位置接受的值：布尔读源。
+///
+/// 裸 `bool` 字面量由宏包成 `once(...)`；手工计划需要显式写 `once(true)`
+/// 或传 `Signal<bool>`/`Memo<bool>` 句柄。
+#[diagnostic::on_unimplemented(
+    message = "semantic state attributes expect a bool value or a read source of `bool`",
+    label = "this value is not a bool source",
+    note = "write `true`/`false`, `once(true)`, or a `Signal<bool>`/`Memo<bool>` handle"
+)]
+pub trait IntoStateRead {
+    /// 把三态状态数据位置归一为 [`Read<bool>`]。
+    fn into_state_read(self) -> Read<bool>;
+}
+
+impl IntoStateRead for Read<bool> {
+    fn into_state_read(self) -> Read<bool> {
+        self
+    }
+}
+
+/// 一条类型化角色语义。
+///
+/// 宏把登记过的 `role="..."` 字面量降为本构造器；直接构造计划时同样使用
+/// 它，`Role` 之外的来源不能通过类型检查。
+pub fn semantic_role(value: impl IntoRoleRead) -> Attr {
+    Attr::Semantics {
+        key: AttrKey::Role,
+        value: SemanticsValue::Role(value.into_role_read()),
+    }
+}
+
+/// 一条类型化名称语义；`label` 与旧名 `aria:label` 都落到这里。
+pub fn semantic_label(value: impl IntoText) -> Attr {
+    Attr::Semantics {
+        key: AttrKey::Label,
+        value: SemanticsValue::Text(value.into_text()),
+    }
+}
+
+/// 一条类型化三态状态；`key` 必须是状态键，否则挂载被拒绝。
+///
+/// 宏把 `pressed`、`selected`、`expanded`、`read-only`、`required` 与
+/// `invalid`（以及旧名 `aria:pressed`）降为本构造器。
+pub fn semantic_state(key: AttrKey, value: impl IntoStateRead) -> Attr {
+    Attr::Semantics {
+        key,
+        value: SemanticsValue::Bool(value.into_state_read()),
+    }
+}
+
+/// 一条类型化文本语义：方向、层级、值范围与关系目标；`key` 必须是文本
+/// 语义键，否则挂载被拒绝。
+pub fn semantic_text(key: AttrKey, value: impl IntoText) -> Attr {
+    Attr::Semantics {
+        key,
+        value: SemanticsValue::Text(value.into_text()),
+    }
 }
 
 /// 由 `&'static str` 构造静态文本节点；没有依赖，也不随任何读源更新。
@@ -638,8 +784,12 @@ impl IntoNode for ChildrenFactory {
     }
 }
 
-/// 构造一条属性值；`name` 是属性名，`value` 经 [`IntoAttr`] 归一为文本或
-/// 布尔读源。登记过的名称同时携带类型化属性键。
+/// 构造一条数据属性；`name` 是属性名，`value` 经 [`IntoAttr`] 归一为文本
+/// 或布尔读源。登记过的名称同时携带类型化属性键。
+///
+/// 语义键（`role`、`label`、状态、方向、层级、值范围与关系）不能经本函数
+/// 进入计划；挂载会拒绝，要求改用 [`semantic_role`]、[`semantic_label`]、
+/// [`semantic_state`] 或 [`semantic_text`]。
 pub fn attr(name: &'static str, value: impl IntoAttr) -> Attr {
     Attr::Value {
         name,
@@ -648,8 +798,8 @@ pub fn attr(name: &'static str, value: impl IntoAttr) -> Attr {
     }
 }
 
-/// 宏专用：构造一条带词汇登记身份的属性；`name` 保留源码拼写，`key` 是
-/// 宏展开期解析出的类型化属性键。
+/// 宏专用：构造一条带词汇登记身份的数据属性；`name` 保留源码拼写，`key`
+/// 是宏展开期解析出的类型化属性键。语义键走独立的类型化构造器。
 #[doc(hidden)]
 pub fn keyed_attr(name: &'static str, key: AttrKey, value: impl IntoAttr) -> Attr {
     Attr::Value {

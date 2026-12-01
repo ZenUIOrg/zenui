@@ -82,33 +82,30 @@ fn snapshot_equality_includes_the_semantic_projection() {
 
 #[test]
 fn toggle_state_prefers_checked_and_falls_back_to_pressed() {
-    let element = element(SnapshotSemantics::default());
-    assert_eq!(element.toggle_state(), None);
-    let element = element_with_attrs(
-        SnapshotSemantics::default(),
+    use super::SnapshotState;
+
+    let plain = element(SnapshotSemantics::default());
+    assert_eq!(plain.toggle_state(), None);
+    let pressed = element(SnapshotSemantics::default().with_state(SnapshotState::Pressed, true));
+    assert_eq!(pressed.toggle_state(), Some(true));
+    assert!(pressed.pressed());
+    let checked = element_with_attrs(
+        SnapshotSemantics::default().with_state(SnapshotState::Pressed, true),
         vec![SnapshotAttr {
-            name: "aria:pressed",
-            value: SnapshotValue::Bool(true),
+            name: "checked",
+            value: SnapshotValue::Bool(false),
         }],
     );
-    assert_eq!(element.toggle_state(), Some(true));
-    let element = element_with_attrs(
-        SnapshotSemantics::default(),
-        vec![
-            SnapshotAttr {
-                name: "aria:pressed",
-                value: SnapshotValue::Bool(true),
-            },
-            SnapshotAttr {
-                name: "checked",
-                value: SnapshotValue::Bool(false),
-            },
-        ],
-    );
     assert_eq!(
-        element.toggle_state(),
+        checked.toggle_state(),
         Some(false),
-        "checked wins over aria:pressed"
+        "checked wins over pressed"
+    );
+    let typed = element(SnapshotSemantics::default().with_state(SnapshotState::Checked, true));
+    assert_eq!(
+        typed.toggle_state(),
+        Some(true),
+        "a typed checked state is a toggle value without a data attribute"
     );
 }
 
@@ -307,8 +304,9 @@ fn typed_semantics_project_registered_attributes() {
 
     use super::{SnapshotOrientation, SnapshotState};
 
-    let mut semantics = SnapshotSemantics::new(true, SnapshotActions::default());
-    semantics.apply_attr(AttrKey::Role, &SnapshotValue::Text(String::from("dialog")));
+    let mut semantics = SnapshotSemantics::new(true, SnapshotActions::default())
+        .with_role(Role::Dialog)
+        .with_label("dialog-label");
     semantics.apply_attr(AttrKey::Checked, &SnapshotValue::Bool(false));
     semantics.apply_attr(AttrKey::Pressed, &SnapshotValue::Bool(true));
     semantics.apply_attr(AttrKey::Highlighted, &SnapshotValue::Bool(true));
@@ -336,6 +334,7 @@ fn typed_semantics_project_registered_attributes() {
     );
 
     assert_eq!(semantics.role(), Some(Role::Dialog));
+    assert_eq!(semantics.label(), Some("dialog-label"));
     assert_eq!(semantics.state(SnapshotState::Checked), Some(false));
     assert_eq!(semantics.state(SnapshotState::Pressed), Some(true));
     assert_eq!(semantics.state(SnapshotState::Highlighted), Some(true));
@@ -358,12 +357,13 @@ fn typed_semantics_project_registered_attributes() {
 }
 
 #[test]
-fn unregistered_dynamic_values_keep_the_attribute_without_typed_semantics() {
+fn malformed_semantic_text_produces_no_typed_value_and_no_role_path() {
     use zenui_style::vocabulary::AttrKey;
 
     use super::SnapshotOrientation;
 
     let mut semantics = SnapshotSemantics::default();
+    // 角色只来自类型化 `Role` 绑定；文本属性不是角色来源。
     semantics.apply_attr(AttrKey::Role, &SnapshotValue::Text(String::from("marquee")));
     semantics.apply_attr(
         AttrKey::Orientation,
@@ -403,6 +403,11 @@ fn snapshot_equality_includes_typed_semantics() {
         element(semantics)
     };
     assert_ne!(plain, selected, "a typed state change is a payload change");
+    assert_ne!(
+        plain,
+        element(SnapshotSemantics::default().with_label("name")),
+        "a typed label is a payload change"
+    );
     let mut same = SnapshotSemantics::new(false, SnapshotActions::default());
     same.apply_attr(AttrKey::Selected, &SnapshotValue::Bool(true));
     assert_eq!(selected, element(same));

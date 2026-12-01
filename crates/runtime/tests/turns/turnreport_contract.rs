@@ -583,15 +583,15 @@ fn a_later_turn_reports_a_deferred_text_attribute_publish() {
 }
 
 #[test]
-fn a_later_turn_reports_a_deferred_bool_attribute_publish() {
+fn a_later_turn_reports_a_deferred_semantic_state_publish() {
     let (mut app, armed, idle) = deferred_content_runtime(DeferredContent::BoolAttribute);
     let witness = |app: &Runtime| {
         app.presentation()
             .expect("snapshot")
             .find_label("deferred-attrs")
             .expect("bound attributes")
-            .attr("aria:pressed")
-            .and_then(SnapshotAttr::as_bool)
+            .semantics()
+            .state(SnapshotState::Pressed)
     };
     assert_eq!(witness(&app), Some(false));
 
@@ -599,7 +599,7 @@ fn a_later_turn_reports_a_deferred_bool_attribute_publish() {
     assert_eq!(
         witness(&app),
         Some(false),
-        "the failed turn keeps the committed bool attribute"
+        "the failed turn keeps the committed semantic state"
     );
 
     let report = committing_keydown(&mut app, idle);
@@ -610,12 +610,12 @@ fn a_later_turn_reports_a_deferred_bool_attribute_publish() {
     );
     assert!(
         report.changed(),
-        "the handler-less turn reports the deferred bool attribute publish"
+        "the handler-less turn reports the deferred semantic state publish"
     );
     assert_eq!(
         witness(&app),
         Some(true),
-        "the committed snapshot carries the deferred bool attribute"
+        "the committed snapshot carries the deferred semantic state"
     );
 }
 

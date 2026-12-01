@@ -8,7 +8,7 @@ use super::observe::*;
 use super::state::*;
 use super::turn::*;
 use super::*;
-use zenui_style::vocabulary::Intrinsic;
+use zenui_style::vocabulary::{Intrinsic, Role};
 
 impl State {
     /// 标记当前正在挂载/刷新的树；没有树上下文时无操作。
@@ -163,7 +163,8 @@ impl AttrPlan {
                 .text_current(binding)
                 .map(|value| AttrCurrent::Text(value.to_owned())),
             BindingType::Bool => table.bool_current(binding).map(AttrCurrent::Bool),
-            _ => unreachable!("an attribute binding is text or bool"),
+            BindingType::Role => table.role_current(binding).map(AttrCurrent::Role),
+            _ => unreachable!("an attribute binding is text, bool or role"),
         };
         Self {
             name,
@@ -188,7 +189,11 @@ impl AttrPlan {
                 ReadValue::Value(value) => ReadValue::Value(AttrCurrent::Bool(value)),
                 ReadValue::Fault(fault) => ReadValue::Fault(fault),
             },
-            _ => unreachable!("an attribute binding is text or bool"),
+            BindingType::Role => match self.source.evaluate::<Role>() {
+                ReadValue::Value(value) => ReadValue::Value(AttrCurrent::Role(value)),
+                ReadValue::Fault(fault) => ReadValue::Fault(fault),
+            },
+            _ => unreachable!("an attribute binding is text, bool or role"),
         })
     }
 
@@ -212,7 +217,16 @@ impl AttrPlan {
                     slot.fault = Some(fault);
                 }
             }
-            _ => unreachable!("an attribute binding is text or bool"),
+            BindingType::Role => {
+                if let Some(slot) = state
+                    .nodes
+                    .binding_table_mut(tree)
+                    .slot_mut::<Role>(self.binding)
+                {
+                    slot.fault = Some(fault);
+                }
+            }
+            _ => unreachable!("an attribute binding is text, bool or role"),
         }
     }
 
@@ -282,6 +296,35 @@ impl AttrPlan {
                     slot.current = Some(value);
                 }
                 state.record_binding_patch::<bool>(tree, node, part, None, Some(value), None);
+                true
+            }
+            (Some(AttrCurrent::Role(old)), AttrCurrent::Role(value)) => {
+                let changed = old != value;
+                if let Some(slot) = state
+                    .nodes
+                    .binding_table_mut(tree)
+                    .slot_mut::<Role>(self.binding)
+                {
+                    slot.fault = None;
+                    if changed {
+                        slot.current = Some(value);
+                    }
+                }
+                if changed {
+                    state.record_binding_patch(tree, node, part, Some(old), Some(value), None);
+                }
+                changed
+            }
+            (None, AttrCurrent::Role(value)) => {
+                if let Some(slot) = state
+                    .nodes
+                    .binding_table_mut(tree)
+                    .slot_mut::<Role>(self.binding)
+                {
+                    slot.fault = None;
+                    slot.current = Some(value);
+                }
+                state.record_binding_patch::<Role>(tree, node, part, None, Some(value), None);
                 true
             }
             _ => unreachable!("an attribute binding keeps one value type"),
@@ -451,8 +494,8 @@ pub(super) fn rows_height(row_height: Length, rows: usize) -> Length {
 
 /// 为窗口化 For 创建上下两个零高 spacer；高度由每次刷新按窗口更新。
 ///
-/// spacer 是运行时自有的合成绑定：挂载时写入静态 `role` 与高度，之后高度由
-/// [`set_spacer_height`] 作为结构几何更新直接写回槽位。
+/// spacer 是运行时自有的合成绑定：挂载时写入静态类型化角色 [`Role::Spacer`]
+/// 与高度，之后高度由 [`set_spacer_height`] 作为结构几何更新直接写回槽位。
 pub(super) fn ensure_spacers(
     state: &mut State,
     owner: u32,
@@ -466,7 +509,7 @@ pub(super) fn ensure_spacers(
             let table = state.nodes.binding_table_mut(tree);
             (
                 table.part_id(BindingPart::Attr("role")),
-                table.insert::<String>(ReadSlot::Static, Some(String::from("spacer")), None),
+                table.insert::<Role>(ReadSlot::Static, Some(Role::Spacer), None),
                 table.part_id(BindingPart::Style(Property::Height)),
                 table.insert::<Length>(ReadSlot::Static, Some(Length::px(0.0)), None),
             )
@@ -1141,15 +1184,36 @@ impl Runtime {
                     state.register_node(NodeKindTag::Element, owner, parent_node)
                 });
                 // 同一种事件只允许一个槽；第二个槽永远不会被路由到。
+                // 语义属性只能经类型化构造进入计划：数据属性构造器收到
+                // 语义键、或值形状与键不匹配，都在挂载子节点之前显式拒绝。
                 let mut event_kinds = Vec::new();
                 for attr in &plan.attrs {
-                    if let Attr::Event(event) = attr {
-                        let kind = event_kind(event);
-                        if event_kinds.contains(&kind) {
-                            with_state(|state| state.dispose_owner(owner));
-                            return Err(MountError::DuplicateHandler(event_kind_name(kind)));
+                    match attr {
+                        Attr::Event(event) => {
+                            let kind = event_kind(event);
+                            if event_kinds.contains(&kind) {
+                                with_state(|state| state.dispose_owner(owner));
+                                return Err(MountError::DuplicateHandler(event_kind_name(kind)));
+                            }
+                            event_kinds.push(kind);
                         }
-                        event_kinds.push(kind);
+                        Attr::Value { name, key, .. } => {
+                            // 手工构造的 `key: None` 也按名称再查一次登记，
+                            // 避免直接写结构体绕过语义键检查。
+                            let semantic = match key {
+                                Some(key) => key.is_semantic(),
+                                None => AttrKey::from_name(name).is_ok_and(AttrKey::is_semantic),
+                            };
+                            if semantic {
+                                with_state(|state| state.dispose_owner(owner));
+                                return Err(MountError::SemanticAttribute(name));
+                            }
+                        }
+                        Attr::Semantics { key, value } if !value.matches_key(*key) => {
+                            with_state(|state| state.dispose_owner(owner));
+                            return Err(MountError::SemanticValue(key.name()));
+                        }
+                        _ => {}
                     }
                 }
                 let children =
@@ -1184,16 +1248,45 @@ impl Runtime {
                                     };
                                     (part, binding)
                                 };
-                                // 同名属性以最后一个声明为准；先归还被替换的
-                                // 槽，保证元素分配的每个槽都在它的绑定列表里。
-                                if let Some(index) = attrs.iter().position(|attr| attr.name == name)
-                                {
-                                    let replaced = attrs.remove(index);
-                                    bindings.retain(|(item, _)| *item != part);
-                                    state.nodes.release_binding(tree, replaced.binding);
-                                }
-                                attrs.push(MountedAttr { name, key, binding });
-                                bindings.push((part, binding));
+                                push_mounted_attr(
+                                    state,
+                                    tree,
+                                    &mut attrs,
+                                    &mut bindings,
+                                    name,
+                                    key,
+                                    (part, binding),
+                                );
+                            }
+                            Attr::Semantics { key, value } => {
+                                // 语义属性的 canonical 名称是绑定部件名：
+                                // `aria:label` 与 `label` 因此落到同一个槽。
+                                let name = key.name();
+                                let (part, binding) = {
+                                    let table = state.nodes.binding_table_mut(tree);
+                                    let part = table.part_id(BindingPart::Attr(name));
+                                    let binding = match value {
+                                        SemanticsValue::Role(read) => {
+                                            crate::node::read_into_binding(read, table)
+                                        }
+                                        SemanticsValue::Text(read) => {
+                                            crate::node::read_into_binding(read, table)
+                                        }
+                                        SemanticsValue::Bool(read) => {
+                                            crate::node::read_into_binding(read, table)
+                                        }
+                                    };
+                                    (part, binding)
+                                };
+                                push_mounted_attr(
+                                    state,
+                                    tree,
+                                    &mut attrs,
+                                    &mut bindings,
+                                    name,
+                                    Some(key),
+                                    (part, binding),
+                                );
                             }
                             Attr::Event(event) => {
                                 let id = state.reserve_event(event);

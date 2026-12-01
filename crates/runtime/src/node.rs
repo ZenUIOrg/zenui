@@ -14,6 +14,7 @@ use std::sync::Arc;
 
 use zenui_core::model::RowSet;
 use zenui_presentation::NodeRef;
+use zenui_style::vocabulary::Role;
 use zenui_style::{Color, Length, Opacity, Property, StyleValue};
 
 use crate::signal::{Memo, ReactiveValue, Signal};
@@ -834,6 +835,7 @@ const COLOR_TABLE: u8 = 2;
 const LENGTH_TABLE: u8 = 3;
 const OPACITY_TABLE: u8 = 4;
 const ROW_SET_TABLE: u8 = 5;
+const ROLE_TABLE: u8 = 6;
 
 enum BindingCell<T> {
     Live(BindingSlot<T>),
@@ -1036,6 +1038,7 @@ binding_value!(Color, COLOR_TABLE, colors);
 binding_value!(Length, LENGTH_TABLE, lengths);
 binding_value!(Opacity, OPACITY_TABLE, opacities);
 binding_value!(RowSet, ROW_SET_TABLE, row_sets);
+binding_value!(Role, ROLE_TABLE, roles);
 
 /// 绑定槽的值类型；由 `BindingRef.table` 决定，读取方据此还原 typed 槽。
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -1046,6 +1049,7 @@ pub(crate) enum BindingType {
     Length,
     Opacity,
     RowSet,
+    Role,
 }
 
 /// 每棵树一份的绑定表；元素只存 `BindingListId`，Show/For 存直接 ref。
@@ -1056,6 +1060,7 @@ pub struct BindingTable {
     lengths: BindingArena<Length>,
     opacities: BindingArena<Opacity>,
     row_sets: BindingArena<RowSet>,
+    roles: BindingArena<Role>,
     parts: Vec<BindingPart>,
     part_ids: BTreeMap<BindingPart, PartId>,
     next_once: u32,
@@ -1070,6 +1075,7 @@ impl BindingTable {
             lengths: BindingArena::new(),
             opacities: BindingArena::new(),
             row_sets: BindingArena::new(),
+            roles: BindingArena::new(),
             parts: Vec::new(),
             part_ids: BTreeMap::new(),
             next_once: 0,
@@ -1145,6 +1151,7 @@ impl BindingTable {
                 .row_sets
                 .get(reference)
                 .and_then(BindingSlot::last_epoch),
+            ROLE_TABLE => self.roles.get(reference).and_then(BindingSlot::last_epoch),
             _ => None,
         }
     }
@@ -1174,6 +1181,10 @@ impl BindingTable {
                 .is_some_and(|slot| slot.fault.is_some()),
             ROW_SET_TABLE => self
                 .row_sets
+                .get(reference)
+                .is_some_and(|slot| slot.fault.is_some()),
+            ROLE_TABLE => self
+                .roles
                 .get(reference)
                 .is_some_and(|slot| slot.fault.is_some()),
             _ => false,
@@ -1213,6 +1224,11 @@ impl BindingTable {
                     slot.record_epoch(epoch);
                 }
             }
+            ROLE_TABLE => {
+                if let Some(slot) = self.roles.get_mut(reference) {
+                    slot.record_epoch(epoch);
+                }
+            }
             _ => {}
         }
     }
@@ -1226,6 +1242,7 @@ impl BindingTable {
             LENGTH_TABLE => self.lengths.release(reference).is_some(),
             OPACITY_TABLE => self.opacities.release(reference).is_some(),
             ROW_SET_TABLE => self.row_sets.release(reference).is_some(),
+            ROLE_TABLE => self.roles.release(reference).is_some(),
             _ => false,
         }
     }
@@ -1240,6 +1257,11 @@ impl BindingTable {
         reference.table() == BOOL_TABLE
     }
 
+    /// 引用是否落在角色表。
+    pub(crate) fn is_role(&self, reference: BindingRef) -> bool {
+        reference.table() == ROLE_TABLE
+    }
+
     /// 引用的值类型；未知表或过期引用返回 `None`。
     pub(crate) fn kind(&self, reference: BindingRef) -> Option<BindingType> {
         Some(match reference.table() {
@@ -1249,6 +1271,7 @@ impl BindingTable {
             LENGTH_TABLE => BindingType::Length,
             OPACITY_TABLE => BindingType::Opacity,
             ROW_SET_TABLE => BindingType::RowSet,
+            ROLE_TABLE => BindingType::Role,
             _ => return None,
         })
     }
@@ -1262,6 +1285,7 @@ impl BindingTable {
             LENGTH_TABLE => self.slot::<Length>(reference).map(|slot| slot.source),
             OPACITY_TABLE => self.slot::<Opacity>(reference).map(|slot| slot.source),
             ROW_SET_TABLE => self.slot::<RowSet>(reference).map(|slot| slot.source),
+            ROLE_TABLE => self.slot::<Role>(reference).map(|slot| slot.source),
             _ => None,
         }
     }
@@ -1275,6 +1299,11 @@ impl BindingTable {
     /// 已提交布尔值；`None` 表示首次求值尚未成功。
     pub(crate) fn bool_current(&self, reference: BindingRef) -> Option<bool> {
         self.slot::<bool>(reference).and_then(|slot| slot.current)
+    }
+
+    /// 已提交类型化角色；`None` 表示首次求值尚未成功。
+    pub(crate) fn role_current(&self, reference: BindingRef) -> Option<Role> {
+        self.slot::<Role>(reference).and_then(|slot| slot.current)
     }
 
     /// 已提交的 inline 样式值；颜色/长度/不透明度映射为统一的样式值。
@@ -1303,6 +1332,7 @@ impl BindingTable {
             + self.lengths.live()
             + self.opacities.live()
             + self.row_sets.live()
+            + self.roles.live()
     }
 
     /// 已提交绑定值的槽头与字符串堆字节；`RowSet` 数据单独计预算。
@@ -1313,6 +1343,7 @@ impl BindingTable {
             + self.lengths.memory_bytes()
             + self.opacities.memory_bytes()
             + self.row_sets.memory_bytes()
+            + self.roles.memory_bytes()
     }
 
     pub(crate) fn storage_len(&self) -> usize {
@@ -1322,6 +1353,7 @@ impl BindingTable {
             + self.lengths.storage_len()
             + self.opacities.storage_len()
             + self.row_sets.storage_len()
+            + self.roles.storage_len()
     }
 
     /// 测试/差分 oracle：枚举一种值类型的全部 live 槽。
@@ -1672,7 +1704,7 @@ mod tests {
         let mut table = BindingTable::new();
         let when = table.part_id(BindingPart::ShowWhen);
         let text = table.part_id(BindingPart::Text);
-        let attr = table.part_id(BindingPart::Attr("aria:label"));
+        let attr = table.part_id(BindingPart::Attr("label"));
         assert_eq!(table.part_id(BindingPart::ShowWhen), when);
         assert_eq!(table.part_id(BindingPart::Text), text);
         assert_eq!(table.part(when), Some(BindingPart::ShowWhen));

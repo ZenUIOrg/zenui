@@ -819,14 +819,26 @@ fn lower_attribute(attribute: &NodeAttribute) -> syn::Result<TokenStream> {
     }
     // 其余键必须是词汇登记里的数据/语义属性；`class` 与 `style:*` 已在
     // 调用方分流，不会到达这里。
-    let attr_key = AttrKey::from_name(&key)
-        .map_err(|error| syn::Error::new_spanned(&attribute.key, error.to_string()))?;
-    if attr_key == AttrKey::Role
-        && let Some(literal) = role_literal(attribute)
-    {
-        // 字面量角色在展开期封闭校验；动态句柄的运行时值不受此约束。
-        Role::from_name(&literal)
-            .map_err(|error| syn::Error::new_spanned(&attribute.key, error.to_string()))?;
+    let attr_key = match AttrKey::from_name(&key) {
+        Ok(key) => key,
+        // 未登记的 `aria:*` 给出迁移指引，而不是把它当成普通未知属性。
+        Err(_) if key.starts_with("aria:") => {
+            return Err(syn::Error::new_spanned(
+                &attribute.key,
+                aria_name_error(&key),
+            ));
+        }
+        Err(error) => {
+            return Err(syn::Error::new_spanned(&attribute.key, error.to_string()));
+        }
+    };
+    // 角色与状态/名称等语义键使用独立的类型化值形状；数据键继续走
+    // `keyed_attr`，其源码拼写保留在快照属性列表里。
+    if attr_key == AttrKey::Role {
+        return lower_role(attribute);
+    }
+    if attr_key.is_semantic() {
+        return lower_semantic(attribute, attr_key);
     }
     let key_tokens = attr_key_tokens(attr_key);
     match literal_string(attribute) {
@@ -840,7 +852,7 @@ fn lower_attribute(attribute: &NodeAttribute) -> syn::Result<TokenStream> {
                     ::zenui::view::keyed_attr(#key, #key_tokens, ::zenui::once(#literal))
                 });
             }
-            let value = if closure_sugar_attribute(&key) {
+            let value = if closure_sugar_attribute(attr_key) {
                 data_position(expression)?
             } else {
                 quote! { #expression }
@@ -852,8 +864,15 @@ fn lower_attribute(attribute: &NodeAttribute) -> syn::Result<TokenStream> {
     }
 }
 
+/// 未登记 `aria:*` 的迁移诊断：已知的 ARIA 拼写只有名称与按下状态，
+/// 其余语义使用不带前缀的类型化键。
+fn aria_name_error(key: &str) -> String {
+    format!(
+        "unknown aria attribute `{key}`; only `aria:label` and `aria:pressed` map to typed semantics, other state uses typed keys such as `selected`, `expanded` or `level`"
+    )
+}
+
 /// `role` 的字面量值：直接字符串字面量或单表达式块里的字符串字面量。
-/// 其他表达式是动态角色，保留既有非闭包路径，不做编译期值校验。
 fn role_literal(attribute: &rstml::node::KeyedAttribute) -> Option<String> {
     if let Some(literal) = literal_string(attribute) {
         return Some(literal);
@@ -867,10 +886,171 @@ fn role_literal(attribute: &rstml::node::KeyedAttribute) -> Option<String> {
     }
 }
 
-/// 只有这些 intrinsic 数据属性把闭包降为 memo；
-/// `role`/`id`/`type` 仍只接受 handle、`Once` 或字面量。
-fn closure_sugar_attribute(key: &str) -> bool {
-    matches!(key, "value" | "disabled" | "checked") || key.starts_with("aria:")
+/// 角色数据位置：登记字面量降为类型化 `Role`，其他表达式必须是 `Role`
+/// 读源。字符串表达式不再接受，类型错误由 `IntoRoleRead` 的诊断给出。
+fn lower_role(attribute: &rstml::node::KeyedAttribute) -> syn::Result<TokenStream> {
+    if let Some(literal) = role_literal(attribute) {
+        let role = Role::from_name(&literal)
+            .map_err(|error| syn::Error::new_spanned(&attribute.key, error.to_string()))?;
+        let role = vocabulary_role_tokens(role);
+        return Ok(quote! { ::zenui::view::semantic_role(#role) });
+    }
+    let expression = expression(attribute)?;
+    if let Some(kind) = literal_kind(unbraced(expression)) {
+        return Err(syn::Error::new_spanned(
+            unbraced(expression),
+            format!(
+                "role expects a registered role name or a typed `Role`, not {kind}; use `role=\"dialog\"` or `Role::Dialog`"
+            ),
+        ));
+    }
+    Ok(quote_spanned! {expression.span()=>
+        ::zenui::view::semantic_role(#expression)
+    })
+}
+
+/// 一条类型化语义属性；值形状在展开期按登记键选择。
+fn lower_semantic(
+    attribute: &rstml::node::KeyedAttribute,
+    key: AttrKey,
+) -> syn::Result<TokenStream> {
+    let expression = expression(attribute)?;
+    match key {
+        AttrKey::Label => {
+            reject_non_text_literal(key, expression)?;
+            let value = semantic_value(expression, key)?;
+            Ok(quote_spanned! {expression.span()=>
+                ::zenui::view::semantic_label(#value)
+            })
+        }
+        AttrKey::Pressed
+        | AttrKey::Highlighted
+        | AttrKey::Indeterminate
+        | AttrKey::Selected
+        | AttrKey::Expanded
+        | AttrKey::ReadOnly
+        | AttrKey::Required
+        | AttrKey::Invalid => {
+            let key_tokens = attr_key_tokens(key);
+            if let Some(literal) = bool_literal(expression) {
+                // 裸布尔与数据属性一致：显式 once 保留“快照”语义。
+                return Ok(quote_spanned! {literal.span()=>
+                    ::zenui::view::semantic_state(#key_tokens, ::zenui::once(#literal))
+                });
+            }
+            if let Some(kind) = literal_kind(unbraced(expression)) {
+                return Err(syn::Error::new_spanned(
+                    unbraced(expression),
+                    format!(
+                        "{} expects a bool, not {kind}; use `true`, `once(true)` or a `Signal<bool>`",
+                        key.name()
+                    ),
+                ));
+            }
+            let value = semantic_value(expression, key)?;
+            Ok(quote_spanned! {expression.span()=>
+                ::zenui::view::semantic_state(#key_tokens, #value)
+            })
+        }
+        AttrKey::Orientation
+        | AttrKey::Level
+        | AttrKey::ValueMin
+        | AttrKey::ValueMax
+        | AttrKey::LabelledBy
+        | AttrKey::DescribedBy
+        | AttrKey::Controls
+        | AttrKey::ActiveDescendant
+        | AttrKey::Anchor => {
+            reject_non_text_literal(key, expression)?;
+            let key_tokens = attr_key_tokens(key);
+            let value = semantic_value(expression, key)?;
+            Ok(quote_spanned! {expression.span()=>
+                ::zenui::view::semantic_text(#key_tokens, #value)
+            })
+        }
+        AttrKey::Role
+        | AttrKey::Value
+        | AttrKey::Checked
+        | AttrKey::Disabled
+        | AttrKey::Id
+        | AttrKey::Type => unreachable!("data and role keys have dedicated paths"),
+    }
+}
+
+/// 文本语义的数据位置；闭包字面量降为隐式 memo。
+fn semantic_value(expression: &Expr, key: AttrKey) -> syn::Result<TokenStream> {
+    if closure_sugar_attribute(key) {
+        data_position(expression)
+    } else {
+        Ok(quote! { #expression })
+    }
+}
+
+/// 文本语义键拒绝除字符串之外的字面量；非字面量表达式交给类型检查。
+fn reject_non_text_literal(key: AttrKey, expression: &Expr) -> syn::Result<()> {
+    let expression = unbraced(expression);
+    let Some(kind) = literal_kind(expression) else {
+        return Ok(());
+    };
+    if kind == "a string literal" {
+        return Ok(());
+    }
+    Err(syn::Error::new_spanned(
+        expression,
+        format!(
+            "{} expects text, not {kind}; use a string literal or a `Read<String>` source",
+            key.name()
+        ),
+    ))
+}
+
+/// 数据键与语义键闭包位置：`value`/`checked`/`disabled` 与除角色外的全部
+/// 语义键把零参数闭包降为隐式 memo；`role`/`id`/`type` 只接受 read 句柄。
+fn closure_sugar_attribute(key: AttrKey) -> bool {
+    matches!(key, AttrKey::Value | AttrKey::Checked | AttrKey::Disabled)
+        || (key.is_semantic() && key != AttrKey::Role)
+}
+
+/// 登记角色到 facade 路径的 token；展开只引用规范路径。
+fn vocabulary_role_tokens(role: Role) -> TokenStream {
+    let variant = match role {
+        Role::Presentation => quote! { Presentation },
+        Role::Button => quote! { Button },
+        Role::Checkbox => quote! { Checkbox },
+        Role::Radio => quote! { Radio },
+        Role::Switch => quote! { Switch },
+        Role::Combobox => quote! { Combobox },
+        Role::List => quote! { List },
+        Role::ListItem => quote! { ListItem },
+        Role::TabList => quote! { TabList },
+        Role::Tab => quote! { Tab },
+        Role::TabPanel => quote! { TabPanel },
+        Role::Dialog => quote! { Dialog },
+        Role::AlertDialog => quote! { AlertDialog },
+        Role::Tooltip => quote! { Tooltip },
+        Role::ProgressBar => quote! { ProgressBar },
+        Role::Slider => quote! { Slider },
+        Role::Separator => quote! { Separator },
+        Role::Group => quote! { Group },
+        Role::Toolbar => quote! { Toolbar },
+        Role::Text => quote! { Text },
+        Role::Heading => quote! { Heading },
+        Role::Status => quote! { Status },
+        Role::Alert => quote! { Alert },
+        Role::Tree => quote! { Tree },
+        Role::TreeItem => quote! { TreeItem },
+        Role::Table => quote! { Table },
+        Role::Row => quote! { Row },
+        Role::Cell => quote! { Cell },
+        Role::ScrollView => quote! { ScrollView },
+        Role::Image => quote! { Image },
+        Role::Link => quote! { Link },
+        Role::Menu => quote! { Menu },
+        Role::MenuItem => quote! { MenuItem },
+        Role::Main => quote! { Main },
+        Role::Spacer => quote! { Spacer },
+    };
+    quote! { ::zenui::style::vocabulary::Role::#variant }
 }
 
 /// 闭包第一个参数的类型形状；用于兼容旧的按值 payload 与 `String`/`bool` 签名。
@@ -1331,16 +1511,19 @@ mod tests {
     }
 
     #[test]
-    fn registered_roles_and_aliases_lower_to_typed_attributes() {
+    fn registered_roles_and_aliases_lower_to_typed_semantics() {
         let expanded = expand(quote! {
             <view role="treeitem" aria:label="row" aria:pressed={true} selected={true} />
         })
         .expect("registered roles and aliases lower");
         let tokens = expanded.to_string();
-        assert!(tokens.contains("AttrKey :: Role"), "{tokens}");
-        assert!(tokens.contains("AttrKey :: Label"), "{tokens}");
+        assert!(tokens.contains("semantic_role"), "{tokens}");
+        assert!(tokens.contains("Role :: TreeItem"), "{tokens}");
+        assert!(tokens.contains("semantic_label"), "{tokens}");
+        assert!(tokens.contains("semantic_state"), "{tokens}");
         assert!(tokens.contains("AttrKey :: Pressed"), "{tokens}");
         assert!(tokens.contains("AttrKey :: Selected"), "{tokens}");
+        assert!(!tokens.contains("keyed_attr"), "no attribute data path");
         assert!(
             tokens.contains("intrinsic_element") || tokens.contains("intrinsic_styled_element"),
             "{tokens}"
@@ -1353,8 +1536,48 @@ mod tests {
         let expanded = expand(quote! { <view role={role} /> })
             .expect("a dynamic role keeps the non-closure path");
         let tokens = expanded.to_string();
-        assert!(tokens.contains("keyed_attr"), "{tokens}");
-        assert!(tokens.contains("AttrKey :: Role"), "{tokens}");
+        assert!(tokens.contains("semantic_role"), "{tokens}");
+        assert!(tokens.contains("role"), "{tokens}");
+        assert!(!tokens.contains("memo"), "{tokens}");
+    }
+
+    #[test]
+    fn unknown_aria_attributes_name_the_bad_token_and_the_migration() {
+        let error = expand(quote! { <view aria:modal="true" /> }).unwrap_err();
+        let message = error.to_string();
+        assert!(
+            message.contains("unknown aria attribute `aria:modal`"),
+            "{message}"
+        );
+        assert!(message.contains("aria:label"), "{message}");
+        assert!(message.contains("selected"), "{message}");
+    }
+
+    #[test]
+    fn state_and_text_semantics_reject_wrong_literal_shapes() {
+        let error = expand(quote! { <view selected="yes" /> }).unwrap_err();
+        let message = error.to_string();
+        assert!(
+            message.contains("selected expects a bool, not a string literal"),
+            "{message}"
+        );
+        assert!(message.contains("Signal<bool>"), "{message}");
+
+        let error = expand(quote! { <view level={2} /> }).unwrap_err();
+        let message = error.to_string();
+        assert!(
+            message.contains("level expects text, not an integer literal"),
+            "{message}"
+        );
+        assert!(message.contains("Read<String>"), "{message}");
+
+        let error = expand(quote! { <view role={42} /> }).unwrap_err();
+        let message = error.to_string();
+        assert!(
+            message.contains("role expects a registered role name"),
+            "{message}"
+        );
+        assert!(message.contains("Role::Dialog"), "{message}");
     }
 
     #[test]
@@ -1482,14 +1705,14 @@ mod tests {
     }
 
     #[test]
-    fn only_listed_data_attributes_lower_closures() {
+    fn role_is_not_a_closure_position() {
         let expanded = expand(quote! {
-            <view role={|| format!("role")} />
+            <view role={|| Role::Group} />
         })
-        .expect("an unlisted attribute keeps the expression");
+        .expect("role keeps the expression; the type check rejects a closure");
         assert!(
             !expanded.to_string().contains("memo"),
-            "role is not in the §6.2 closure position table"
+            "role needs a typed Role read source, not an implicit memo"
         );
     }
 

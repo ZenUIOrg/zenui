@@ -51,7 +51,7 @@
 - [技术架构](internals/技术架构.md)：目标技术模型、身份、执行边界与研究借鉴。
 - [响应式与呈现](internals/响应式与呈现.md)：事件路由、turn、读源、提交管线、行身份与快照发布的当前契约。
 - [渲染与平台](internals/渲染与平台.md)：布局、文本、绘制、内容接入和宿主能力。
-- [词汇登记](internals/词汇登记.md)：intrinsic、Role、属性键与事件键的类型化登记，以及仍在并存的旧字符串路径。
+- [词汇登记](internals/词汇登记.md)：intrinsic、Role、属性键与事件键的类型化登记、快照语义边界与从字符串 role/aria 的迁移规则。
 - [设计 token 与主题](internals/token与主题.md)：颜色、间距、圆角、字体、阴影、动效与 z 层级 token，以及 light/dark/高对比度主题契约。
 - [facade 规范路径](internals/facade-规范路径.md)：公共入口、宏契约与 Tier 表。
 - [工作区治理](internals/工作区治理.md)：成员继承、实测 MSRV、release profile 与尺寸基线。
