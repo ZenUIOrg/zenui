@@ -1,6 +1,13 @@
 //! 中立契约的单元测试：只覆盖数据与消息，不调用操作系统。
 
-use crate::{HostWindowId, ProviderError, SystemPreferences, TrayIcon};
+use crate::{HostWindowId, ProviderError, SystemPreferences, TrayIcon, single_line_text};
+
+#[test]
+fn single_line_text_drops_controls_and_keeps_unicode() {
+    assert_eq!(single_line_text("a\r\nb\0c\td"), "abcd");
+    assert_eq!(single_line_text("你好🙂 x"), "你好🙂 x");
+    assert_eq!(single_line_text("\r\n\t\0"), "");
+}
 
 #[test]
 fn host_window_id_round_trips_the_raw_handle() {

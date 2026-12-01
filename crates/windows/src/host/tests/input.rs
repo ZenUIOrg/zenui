@@ -63,52 +63,6 @@ fn wheel_extreme_deltas_stay_representable() {
 }
 
 #[test]
-fn reveal_offsets_are_minimal_vertical_moves() {
-    // Above the viewport: add the (floored) top.
-    assert_eq!(
-        reveal_offset(700.0, Rect::new(0.0, -50.0, 100.0, 20.0), 100, 1000),
-        Some(50)
-    );
-    // Below: add the ceiling of the overflow.
-    assert_eq!(
-        reveal_offset(700.0, Rect::new(0.0, 690.0, 100.0, 20.0), 100, 1000),
-        Some(110)
-    );
-    // Fully visible: no movement.
-    assert_eq!(
-        reveal_offset(700.0, Rect::new(0.0, 10.0, 100.0, 20.0), 100, 1000),
-        None
-    );
-    // Taller than the viewport: the top edge wins.
-    assert_eq!(
-        reveal_offset(700.0, Rect::new(0.0, -50.0, 100.0, 900.0), 100, 1000),
-        Some(50)
-    );
-    // Clamped at both ends.
-    assert_eq!(
-        reveal_offset(700.0, Rect::new(0.0, -50.0, 100.0, 20.0), 10, 1000),
-        Some(0)
-    );
-    assert_eq!(
-        reveal_offset(700.0, Rect::new(0.0, -50.0, 100.0, 20.0), 0, 1000),
-        None
-    );
-    assert_eq!(
-        reveal_offset(700.0, Rect::new(0.0, 690.0, 100.0, 20.0), 1000, 1000),
-        None
-    );
-    // Fractional geometry rounds away from the viewport edge.
-    assert_eq!(
-        reveal_offset(700.0, Rect::new(0.0, -49.5, 100.0, 20.0), 100, 1000),
-        Some(50)
-    );
-    assert_eq!(
-        reveal_offset(700.0, Rect::new(0.0, 699.5, 100.0, 1.0), 100, 1000),
-        Some(101)
-    );
-}
-
-#[test]
 fn scrollbar_drag_offsets_follow_the_pointer_and_clamp() {
     let track = Rect::new(888.0, 4.0, 8.0, 692.0);
     let thumb = Rect::new(888.0, 4.0, 8.0, 100.0);

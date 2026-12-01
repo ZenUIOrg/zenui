@@ -33,6 +33,16 @@ impl fmt::Display for ClipboardError {
 
 impl std::error::Error for ClipboardError {}
 
+/// 单行输入接受的剪贴板文本：去掉 NUL、换行与其它控制字符，保留 Unicode。
+///
+/// 空结果表示粘贴不修改模型。原生宿主与测试宿主共用这条策略，避免各自
+/// 过滤后产生不同的编辑语义。
+pub fn single_line_text(text: &str) -> String {
+    text.chars()
+        .filter(|character| !character.is_control())
+        .collect()
+}
+
 /// 宿主剪贴板读写 seam。
 ///
 /// 可见宿主默认安装原生实现；隐藏宿主没有 provider，因此复制、剪切与粘贴

@@ -793,6 +793,20 @@ impl SnapshotElement {
         self.attr("value").and_then(SnapshotAttr::as_text)
     }
 
+    /// 已提交 selection 对应的文本；折叠、越界或没有 `value` 时为 `None`。
+    ///
+    /// 偏移按字符计，不按 UTF-16 code unit 或字节；宿主剪贴板与测试宿主
+    /// 共用这一份切片规则。
+    pub fn selected_text(&self) -> Option<String> {
+        let (start, end) = self.edit.as_ref()?.selection()?;
+        if start >= end {
+            return None;
+        }
+        let value = self.text_value()?;
+        let selected: String = value.chars().skip(start).take(end - start).collect();
+        (!selected.is_empty()).then_some(selected)
+    }
+
     /// `aria:label` 属性的文本值。
     pub fn label(&self) -> Option<&str> {
         self.attr("aria:label").and_then(SnapshotAttr::as_text)
@@ -1135,6 +1149,25 @@ mod tests {
             semantics,
             children: Vec::new(),
         }
+    }
+
+    fn text_input(value: &str, selection: Option<(usize, usize)>) -> SnapshotElement {
+        let mut element = element(SnapshotSemantics::default());
+        element.attrs.push(SnapshotAttr {
+            name: "value",
+            value: SnapshotValue::Text(value.to_owned()),
+        });
+        element.edit = Some(super::TextEditState::new(0, 0, selection, None, None));
+        element
+    }
+
+    #[test]
+    fn selected_text_slices_by_character_and_rejects_folded_ranges() {
+        let element = text_input("a你好🙂z", Some((1, 4)));
+        assert_eq!(element.selected_text().as_deref(), Some("你好🙂"));
+        assert_eq!(text_input("abc", Some((1, 1))).selected_text(), None);
+        assert_eq!(text_input("abc", None).selected_text(), None);
+        assert_eq!(text_input("abc", Some((9, 12))).selected_text(), None);
     }
 
     #[test]

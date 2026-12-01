@@ -434,32 +434,7 @@ impl WheelScroll {
 /// 返回新的偏移；`None` 表示不需要移动。几何已经是场景坐标（已按当前偏移
 /// 平移）。
 pub(super) fn reveal_target(scene: &Scene, focused: NodeId) -> Option<i32> {
-    let element = scene.node(focused)?;
-    let rect = scene.caret(focused).unwrap_or_else(|| element.rect());
-    reveal_offset(
-        scene.viewport().height(),
-        rect,
-        scene.scroll_offset(),
-        scene.max_scroll_offset(),
-    )
-}
-
-/// ADR-0010 的显露规则：顶部优先，只做垂直移动，夹到 `[0, max]`。
-pub(super) fn reveal_offset(
-    viewport_height: f32,
-    rect: Rect,
-    applied: i32,
-    max: i32,
-) -> Option<i32> {
-    let delta = if rect.y < 0.0 {
-        rect.y.floor() as i32
-    } else if rect.bottom() > viewport_height {
-        (rect.bottom() - viewport_height).ceil() as i32
-    } else {
-        return None;
-    };
-    let target = applied.saturating_add(delta).clamp(0, max);
-    (target != applied).then_some(target)
+    scene.reveal_offset_for(focused)
 }
 
 /// ADR-0010 的翻页步长：保留 24 逻辑像素重叠，至少 1 像素。
@@ -537,34 +512,6 @@ pub(super) fn set_scroll_offset(window: &mut WindowHost, offset: i32) {
     }
 }
 
-/// 把已应用的滚动偏移与视口高度换算成行窗口（ADR-0011）。
-///
-/// `first` 是视口顶端所在行，`count` 覆盖视口内的完整/部分行；行带完整地
-/// 在视口外时仍挂载一行，给焦点与显露保留锚点。行带总范围不受窗口影响。
-pub(super) fn row_window_for(
-    band: SceneRowBand,
-    offset: f32,
-    viewport_height: f32,
-) -> Option<(usize, usize)> {
-    let row_height = band.row_height();
-    let total = band.total_rows();
-    if !row_height.is_finite() || row_height <= 0.0 || total == 0 {
-        return None;
-    }
-    let local_top = offset - band.top();
-    let visible_end = local_top + viewport_height.max(0.0);
-    let total_f = total as f32;
-    let first = (local_top / row_height).floor().clamp(0.0, total_f) as usize;
-    let end = (visible_end / row_height).ceil().clamp(0.0, total_f) as usize;
-    Some(if end > first {
-        (first, end - first)
-    } else if first >= total {
-        (total - 1, 1)
-    } else {
-        (first, 1)
-    })
-}
-
 /// `content_y` 在行带里所属的行；行带外或退化行高返回 `None`。
 pub(super) fn row_containing(band: SceneRowBand, content_y: f32) -> Option<usize> {
     let row_height = band.row_height();
@@ -595,13 +542,12 @@ impl PendingRowWindows {
 /// 纯计算：不触碰 runtime，也不运行任何用户 factory。目标与当前请求相同
 /// 时由 `set_row_windows` 的快速路径吸收，不会触发刷新。
 pub(super) fn pending_row_windows(scene: &Scene) -> PendingRowWindows {
-    let offset = scene.scroll_offset() as f32;
-    let height = scene.viewport().height();
     let bands = scene
         .row_bands()
         .iter()
         .filter_map(|band| {
-            row_window_for(*band, offset, height)
+            scene
+                .row_window_for(*band)
                 .map(|(first, count)| (band.key(), RowWindow::new(first, count)))
         })
         .collect();
