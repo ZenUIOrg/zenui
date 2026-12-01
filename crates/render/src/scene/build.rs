@@ -10,16 +10,17 @@ use std::collections::HashMap;
 use taffy::NodeId as TaffyNodeId;
 use taffy::prelude::{Style, TaffyTree};
 use zenui_presentation::{
-    Appearance, NodeId, PresentationKey, PresentationSnapshot, SnapshotElement, SnapshotNode,
-    SnapshotState,
+    Appearance, NodeId, PresentationKey, PresentationSnapshot, SnapshotAttr, SnapshotElement,
+    SnapshotNode, SnapshotState,
 };
 use zenui_style::vocabulary::Role;
 
 use crate::SceneError;
+use crate::icon::IconShape;
 use crate::layout::geometry::Viewport;
 use crate::layout::{
-    button_style, checkbox_style, container_style, input_style, layout_error, overlay_style,
-    root_style, text_container_style, text_leaf_style, with_grow,
+    button_style, checkbox_style, container_style, icon_style, input_style, layout_error,
+    overlay_style, root_style, text_container_style, text_leaf_style, with_grow,
 };
 use crate::text::TextContext;
 
@@ -31,7 +32,7 @@ use super::style::{ElementState, Intrinsic, ResolvedStyle, resolve_style};
 /// 快照发布的数据属性。class 与 style:* 不在其中：场景 seam 不理解它们，
 /// 因此显式报错而不是静默丢弃。角色、名称、状态、方向、层级、值范围与关系
 /// 不进入属性列表，场景从 `SnapshotSemantics` 读取。
-const SUPPORTED_ATTRS: &[&str] = &["value", "checked", "disabled", "id", "type"];
+const SUPPORTED_ATTRS: &[&str] = &["value", "checked", "disabled", "id", "type", "name"];
 
 /// 只有 `overlay` intrinsic 接受的数据属性；放置键落在快照属性列表里。
 pub(super) const OVERLAY_ATTRS: &[&str] = &[
@@ -57,6 +58,8 @@ pub(super) struct ElementLayout {
     pub(super) resolved: ResolvedStyle,
     /// `text-input` 的显示文本（value + preedit）；其他 intrinsic 为 `None`。
     pub(super) display_text: Option<String>,
+    /// `icon` 已解析的字形；其他 intrinsic 或解析失败前为 `None`。
+    pub(super) icon: Option<IconShape>,
 }
 
 /// 解析一个元素；`top_level` 决定合成根下的元素是否占满交叉轴。
@@ -101,6 +104,7 @@ pub(super) fn element_layout(
     let base = match intrinsic {
         Intrinsic::TextInput => input_style(),
         Intrinsic::Checkbox => checkbox_style(),
+        Intrinsic::Icon => icon_style(),
         Intrinsic::Button => button_style(),
         Intrinsic::Text => text_container_style(),
         Intrinsic::View | Intrinsic::Form => container_style(row, main),
@@ -140,11 +144,15 @@ pub(super) fn element_layout(
         env.direction(),
     )?;
     let display_text = (intrinsic == Intrinsic::TextInput).then(|| display_text(element).0);
+    let icon = (intrinsic == Intrinsic::Icon)
+        .then(|| resolve_icon(element, env))
+        .transpose()?;
     Ok(ElementLayout {
         intrinsic,
         style,
         resolved,
         display_text,
+        icon,
     })
 }
 
@@ -153,6 +161,23 @@ pub(super) fn element_layout(
 pub(super) struct OverlayRoot {
     pub(super) key: PresentationKey,
     pub(super) node: TaffyNodeId,
+}
+
+/// 解析 `icon` 的 `name`：自定义登记项优先，其次内建集合；缺失与未知都显式报错。
+fn resolve_icon(element: &SnapshotElement, env: &SceneEnv) -> Result<IconShape, SceneError> {
+    let name = element
+        .attr("name")
+        .and_then(SnapshotAttr::as_text)
+        .filter(|name| !name.is_empty());
+    let Some(name) = name else {
+        return Err(SceneError::MissingIconName { node: element.id() });
+    };
+    env.icons()
+        .resolve(name)
+        .ok_or_else(|| SceneError::UnknownIcon {
+            node: element.id(),
+            name: name.to_owned(),
+        })
 }
 
 /// 全量构建的 Taffy 树；结果交给 `RetainedLayout` 成为下一轮保留状态。
@@ -226,7 +251,7 @@ impl<'a> Builder<'a> {
                     .new_leaf_with_context(layout.style.clone(), context)
                     .map_err(layout_error)?
             }
-            Intrinsic::Checkbox => self
+            Intrinsic::Checkbox | Intrinsic::Icon => self
                 .tree
                 .new_leaf(layout.style.clone())
                 .map_err(layout_error)?,
@@ -251,6 +276,7 @@ impl<'a> Builder<'a> {
                 style: Some(layout.style),
                 text,
                 resolved: Some(layout.resolved),
+                icon: layout.icon,
                 child_keys: element.children().map(SnapshotNode::key).collect(),
             },
         );
@@ -307,6 +333,7 @@ impl<'a> Builder<'a> {
                 style: None,
                 text: Some(context),
                 resolved: None,
+                icon: None,
                 child_keys: Vec::new(),
             },
         );

@@ -11,11 +11,14 @@ pub use records::{PaintCache, PaintStats};
 pub use scrollbar::Scrollbar;
 
 use vello_gpu::color::{AlphaColor, Srgb};
-use vello_gpu::kurbo::{Rect as KurboRect, RoundedRect, Shape, Stroke};
+use vello_gpu::kurbo::{
+    BezPath, Point as KurboPoint, Rect as KurboRect, RoundedRect, Shape, Stroke,
+};
 
 use zenui_style::BorderStyle;
 
 use crate::gpu::{RenderError, RenderPalette, resolve_color};
+use crate::icon::{IconCommand, IconElement};
 use crate::layout::geometry::Rect;
 use crate::scene::{DecorationKind, PaintElement, ResolvedStyle, TextRun, Visual, translated};
 
@@ -36,6 +39,9 @@ pub(crate) fn encode(
         let style = element.resolved;
         paint_background(target, rect, element, style, palette, scale);
         paint_border(target, rect, element.visual, style, palette, scale);
+        if let Some(icon) = &element.icon {
+            paint_icon(target, icon, element, style, palette, offset, scale);
+        }
         for (kind, decoration) in &element.decorations {
             let paint = match kind {
                 DecorationKind::Selection => Some(palette.selection),
@@ -116,7 +122,7 @@ fn paint_background(
     };
     let intrinsic = match visual {
         Visual::Container => Some(palette.surface),
-        Visual::Text => None,
+        Visual::Text | Visual::Icon => None,
         Visual::Button { pressed: true } => Some(if element.pointer_pressed {
             palette.accent_pressed
         } else if element.hovered {
@@ -164,7 +170,7 @@ fn paint_border(
     }
     let default = match visual {
         Visual::Button { .. } | Visual::Checkbox { .. } | Visual::TextInput => 1.0,
-        Visual::Container | Visual::Text => 0.0,
+        Visual::Container | Visual::Text | Visual::Icon => 0.0,
     };
     let widths = style.border_widths().map(|width| width.unwrap_or(default));
     let [top, right, bottom, left] = widths;
@@ -200,6 +206,86 @@ fn paint_border(
         rect.x1,
         inner_bottom,
     ));
+}
+
+/// 绘制一个图标叶节点：路径按内容盒等比放置，颜色继承文本色与禁用调色板。
+///
+/// 描边宽度是设计单位，与字形一起缩放；填充路径忽略描边宽度。滚动偏移在
+/// 编码时应用一次，绘制记录仍保留内容坐标。
+fn paint_icon(
+    target: &mut vello_gpu::Scene,
+    icon: &IconElement,
+    element: &PaintElement,
+    style: ResolvedStyle,
+    palette: RenderPalette,
+    offset: i32,
+    scale: f32,
+) {
+    let placed = icon.clone().with_scroll_offset(offset);
+    let intrinsic = if element.disabled {
+        palette.text_disabled
+    } else {
+        palette.text
+    };
+    let paint = with_opacity(
+        style.text_color().map_or(intrinsic, resolve_color),
+        style.opacity(),
+    );
+    let dpi = f64::from(scale);
+    let stroke_width = placed.stroke_width();
+    let stroke = f64::from(stroke_width * scale);
+    let device = |point: crate::icon::IconPoint| {
+        let placed = placed.point(point);
+        KurboPoint::new(f64::from(placed.x) * dpi, f64::from(placed.y) * dpi)
+    };
+    // 图标是 24 单位设计坐标中的字形；裁剪到内容盒加半个描边，防止自定义
+    // 路径越界绘制，也让 damage 的保守范围可以只按内容盒计算。
+    let rect = placed.rect();
+    let half = stroke_width / 2.0;
+    target.push_clip_rect(&physical_rect(
+        Rect::new(
+            rect.x - half,
+            rect.y - half,
+            rect.width + half * 2.0,
+            rect.height + half * 2.0,
+        ),
+        scale,
+    ));
+    for path in placed.shape().paths() {
+        let mut bezier = BezPath::new();
+        // 第一个 MoveTo 之前的命令没有子路径起点，绘制时忽略。
+        let mut started = false;
+        for command in path.commands() {
+            match *command {
+                IconCommand::MoveTo(point) => {
+                    bezier.move_to(device(point));
+                    started = true;
+                }
+                IconCommand::LineTo(point) if started => bezier.line_to(device(point)),
+                IconCommand::QuadTo { control, to } if started => {
+                    bezier.quad_to(device(control), device(to));
+                }
+                IconCommand::CubicTo {
+                    control1,
+                    control2,
+                    to,
+                } if started => {
+                    bezier.curve_to(device(control1), device(control2), device(to));
+                }
+                IconCommand::Close if started => bezier.close_path(),
+                _ => {}
+            }
+        }
+        if path.is_filled() {
+            target.set_paint(color(paint));
+            target.fill_path(&bezier);
+        } else if stroke > 0.0 {
+            target.set_paint(color(paint));
+            target.set_stroke(Stroke::new(stroke));
+            target.stroke_path(&bezier);
+        }
+    }
+    target.pop_clip();
 }
 
 fn glyphs(

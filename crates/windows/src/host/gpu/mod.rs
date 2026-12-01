@@ -986,6 +986,7 @@ impl Host {
             &scene_env(
                 window,
                 self.direction,
+                &self.icons,
                 self.system_preferences,
                 snapshot.appearance(),
                 high_contrast_colors,
@@ -1010,6 +1011,7 @@ impl Host {
                 &scene_env(
                     window,
                     self.direction,
+                    &self.icons,
                     self.system_preferences,
                     snapshot.appearance(),
                     high_contrast_colors,

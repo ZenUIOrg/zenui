@@ -20,6 +20,7 @@ use zenui_presentation::{
 use zenui_style::theme::Theme;
 
 use crate::SceneError;
+use crate::icon::{IconRegistry, IconShape};
 use crate::layout::geometry::Viewport;
 use crate::layout::{layout_error, measure_leaf, text_leaf_style};
 use crate::text::{TextContext, TextShaper, TextStyle};
@@ -43,6 +44,8 @@ pub(super) struct NodeMeta {
     pub(super) text: Option<TextContext>,
     /// 元素的绘制样式；文本 leaf 沿用父元素的文本样式。
     pub(super) resolved: Option<ResolvedStyle>,
+    /// `icon` 已解析的字形；变化只影响绘制，不弄脏布局。
+    pub(super) icon: Option<IconShape>,
     /// 直接子节点的 key 顺序；元素节点使用。
     pub(super) child_keys: Vec<PresentationKey>,
 }
@@ -65,6 +68,8 @@ pub(super) struct RetainedLayout {
     press_path: Vec<NodeId>,
     /// class token 解析使用的主题；变化时重解析全部元素。
     theme: Theme,
+    /// 自定义图标登记表；变化时重解析全部元素（形状是绘制输入）。
+    icons: IconRegistry,
     /// 顶层元素的 key 顺序；根序列变化走全量重建。
     root_keys: Vec<PresentationKey>,
     /// 合成根；它不进入 `meta`，也不计入重算节点数。
@@ -144,6 +149,7 @@ impl RetainedLayout {
             pressed: env.pressed(),
             drag_over: env.drag_over(),
             theme: env.theme().clone(),
+            icons: env.icons().clone(),
             hover_path: paths.hover_path().to_vec(),
             press_path: paths.press_path().to_vec(),
             root_keys: snapshot.roots().iter().map(SnapshotNode::key).collect(),
@@ -195,6 +201,9 @@ impl RetainedLayout {
         if self.theme != *env.theme() {
             self.theme = env.theme().clone();
         }
+        if self.icons != *env.icons() {
+            self.icons = env.icons().clone();
+        }
     }
 
     /// 重解析由外观、焦点与交互路径驱动的样式。
@@ -208,9 +217,12 @@ impl RetainedLayout {
         paths: &InteractionPaths,
         invalidated: &mut HashSet<TaffyNodeId>,
     ) -> Result<(), SceneError> {
-        // 外观驱动 `dark:`，主题驱动 token 取值；两者都可能改变已解析样式，
-        // 因此都触发全量重解析。
-        if self.snapshot.appearance() != snapshot.appearance() || self.theme != *env.theme() {
+        // 外观驱动 `dark:`，主题驱动 token 取值，图标登记表驱动字形解析；
+        // 三者都可能改变已解析结果，因此都触发全量重解析。
+        if self.snapshot.appearance() != snapshot.appearance()
+            || self.theme != *env.theme()
+            || self.icons != *env.icons()
+        {
             for element in snapshot.elements() {
                 self.refresh_element(snapshot, element, env, paths, invalidated)?;
             }
@@ -340,6 +352,7 @@ impl RetainedLayout {
         if let Some(meta) = self.meta.get_mut(&node) {
             meta.style = Some(new_style);
             meta.resolved = Some(fresh.resolved);
+            meta.icon = fresh.icon;
         }
         Ok(())
     }
@@ -604,6 +617,7 @@ impl RetainedLayout {
         let meta = self.meta.get_mut(&tnode).expect("a retained element node");
         meta.style = Some(fresh.style);
         meta.resolved = Some(fresh.resolved);
+        meta.icon = fresh.icon;
         if let Some(display) = fresh.display_text {
             meta.text = Some(TextContext::new(display, fresh.resolved.text_style()));
         }
@@ -745,7 +759,7 @@ impl RetainedLayout {
                             .new_leaf_with_context(layout.style.clone(), context)
                             .map_err(layout_error)?
                     }
-                    Intrinsic::Checkbox => self
+                    Intrinsic::Checkbox | Intrinsic::Icon => self
                         .tree
                         .new_leaf(layout.style.clone())
                         .map_err(layout_error)?,
@@ -792,6 +806,7 @@ impl RetainedLayout {
                         style: Some(layout.style),
                         text,
                         resolved: Some(layout.resolved),
+                        icon: layout.icon,
                         child_keys: element.children().map(SnapshotNode::key).collect(),
                     },
                 );
@@ -814,6 +829,7 @@ impl RetainedLayout {
                         style: None,
                         text: Some(context),
                         resolved: None,
+                        icon: None,
                         child_keys: Vec::new(),
                     },
                 );

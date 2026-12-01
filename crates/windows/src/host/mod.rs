@@ -88,9 +88,9 @@ use crate::file_dialog::NativeFileDialog;
 use crate::ole::{OleApartment, OleError};
 use crate::shortcuts::{EditorAction, accelerator_is_shadowed, editor_shortcut};
 use zenui_render::{
-    Direction, GpuRenderer, HighContrastColors, InteractionPaths, PaintCache, PaintStats, Point,
-    Rect, RenderTargetConfig, Scene, SceneCache, SceneEnv, SceneRowBand, Scrollbar, TextAssets,
-    Viewport, Visual, wgpu,
+    Direction, GpuRenderer, HighContrastColors, IconRegistry, InteractionPaths, PaintCache,
+    PaintStats, Point, Rect, RenderTargetConfig, Scene, SceneCache, SceneEnv, SceneRowBand,
+    Scrollbar, TextAssets, Viewport, Visual, wgpu,
 };
 
 pub mod accessibility;
@@ -251,6 +251,8 @@ pub struct HostConfig {
     pub system_preferences: Option<SystemPreferences>,
     /// 界面方向；`None` 时可见宿主按用户默认 UI 语言采样，隐藏宿主使用 LTR。
     pub direction: Option<Direction>,
+    /// `icon` 名称解析使用的自定义图标；内建字形始终可以解析。
+    pub icons: IconRegistry,
 }
 
 impl HostConfig {
@@ -262,6 +264,7 @@ impl HostConfig {
             text_assets: None,
             system_preferences: None,
             direction: None,
+            icons: IconRegistry::new(),
         }
     }
 
@@ -273,6 +276,7 @@ impl HostConfig {
             text_assets: None,
             system_preferences: None,
             direction: None,
+            icons: IconRegistry::new(),
         }
     }
 
@@ -300,6 +304,16 @@ impl HostConfig {
     /// 显式指定窗口界面方向，而不是在可见宿主启动时按系统 UI 语言采样。
     pub const fn with_direction(mut self, direction: Direction) -> Self {
         self.direction = Some(direction);
+        self
+    }
+
+    /// 提供 `icon` 使用的自定义图标；同名条目替换内建字形。
+    ///
+    /// 登记表在宿主打开时复制到共享场景环境，所有窗口看到同一份名称解析；
+    /// 内建 `BuiltinIcon` 不需要登记。
+    #[must_use]
+    pub fn with_icons(mut self, icons: IconRegistry) -> Self {
+        self.icons = icons;
         self
     }
 }
@@ -561,6 +575,8 @@ pub struct Host {
     system_preferences: SystemPreferences,
     /// 所有窗口共用的界面方向；窗口级环境输入，不进入应用状态或快照。
     direction: Direction,
+    /// 所有窗口共用的自定义图标登记表；环境构造按引用共享。
+    icons: Arc<IconRegistry>,
     /// 系统偏好采样 seam；默认是原生实现，测试与嵌入方可以替换。
     preferences_provider: Box<dyn SystemPreferencesProvider>,
     /// 测试注入的设置变化采样；真实宿主直接读取系统。

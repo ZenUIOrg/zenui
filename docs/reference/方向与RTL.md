@@ -69,18 +69,20 @@ assert_eq!(
 
 ## 方向性图标
 
-只有显式声明 `mirror-rtl` 的元素在 RTL 中镜像，普通图形、文字与容器不镜像。场景把该标记解析为 `ResolvedStyle::mirrored()`：LTR 为 `false`，RTL 为 `true`。标记不改变布局、测量、命中或文本 run；图标叶节点据此选择镜像后的绘制几何。
+只有显式声明 `mirror-rtl` 的元素在 RTL 中镜像，普通图形、文字与容器不镜像。场景把该标记解析为 `ResolvedStyle::mirrored()`：LTR 为 `false`，RTL 为 `true`。标记不改变布局、测量、命中或文本 run；`icon` 叶节点据此围绕内容盒水平中线翻转路径点与曲线控制点。方向性内建字形是 `chevron-left` 与 `chevron-right`；组件按语义决定是否添加标记，镜像不按字形名称自动推断。图标集、自定义注册与辅助功能语义见[图标](图标.md)。
 
 ## 验收
 
 - `crates/render/tests/scene/layout.rs`：LTR/RTL 行顺序、`self-start`/`self-end`、文本 start/end 与物理 left/right、滚动条侧、镜像标记、方向切换的全量重排、锚点六种 side 与对齐。
+- `crates/render/tests/scene/icons.rs` 与 `crates/render/tests/gpu.rs`：带 `mirror-rtl` 的方向性图标翻转放置点与像素，未标记图标不镜像。
 - `crates/render/src/scene/placement.rs`：逻辑 side/align 的单元测试。
 - `crates/test/tests/test_host/scene.rs`：测试宿主切换方向后场景与滚动条镜像。
 - `crates/windows/src/host/tests/preferences.rs`：语言 ID 到方向的映射，注入方向的隐藏宿主场景与运行时切换。
-- `crates/render/examples/rtl_gallery.rs` 打印同一 gallery 的 LTR/RTL 几何；`crates/windows/examples/rtl_todo.rs` 在真实宿主以 RTL 运行共享 Todo 组件树。
+- `crates/render/examples/rtl_gallery.rs` 打印同一 gallery 的 LTR/RTL 几何；`crates/render/examples/icon_gallery.rs` 打印全部图标在两种方向下的放置与镜像标记；`crates/windows/examples/rtl_todo.rs` 在真实宿主以 RTL 运行共享 Todo 组件树。
 
 ```sh,run
 cargo test -p zenui-render --test scene --locked
 cargo test -p zenui-test --test test_host --locked
 cargo run -p zenui-render --example rtl_gallery --locked
+cargo run -p zenui-render --example icon_gallery --locked
 ```

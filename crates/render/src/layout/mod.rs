@@ -75,6 +75,18 @@ pub(crate) fn content_box(rect: Rect, layout: &taffy::Layout) -> (Point, f32) {
     (origin, width)
 }
 
+/// 边框盒内的完整内容矩形；图标按它等比放置，内边距与边框不参与字形。
+pub(crate) fn content_box_rect(rect: Rect, layout: &taffy::Layout) -> Rect {
+    let (origin, width) = content_box(rect, layout);
+    let height = (rect.height
+        - layout.border.top
+        - layout.border.bottom
+        - layout.padding.top
+        - layout.padding.bottom)
+        .max(0.0);
+    Rect::new(origin.x, origin.y, width, height)
+}
+
 /// 顶层元素占满交叉轴：合成根是纵向 flex，顶层元素需要 `flex-grow`。
 pub(crate) fn with_grow(mut style: Style, top_level: bool) -> Style {
     if top_level {
@@ -203,6 +215,21 @@ pub(crate) fn button_style() -> Style {
 
 /// `checkbox` 的默认样式。
 pub(crate) fn checkbox_style() -> Style {
+    Style {
+        size: TaffySize {
+            width: length(16.0),
+            height: length(16.0),
+        },
+        flex_shrink: 0.0,
+        ..Style::default()
+    }
+}
+
+/// `icon` 的默认样式：16×16 叶子，不参与 flex 收缩。
+///
+/// `w-*`、`h-*` 与 `style:width`/`style:height` 可以在声明合并时覆盖尺寸；
+/// 内边距与边框把字形限制在内容盒内。
+pub(crate) fn icon_style() -> Style {
     Style {
         size: TaffySize {
             width: length(16.0),

@@ -7,7 +7,9 @@ use std::collections::BTreeMap;
 
 use zenui::WindowCtx;
 use zenui_host::{ClipboardError, ClipboardProvider, SystemPreferences};
-use zenui_render::{AccessibilitySnapshot, Direction, Scene, SceneCache, SceneKey, Viewport};
+use zenui_render::{
+    AccessibilitySnapshot, Direction, IconRegistry, Scene, SceneCache, SceneKey, Viewport,
+};
 
 /// 测试宿主。
 ///
@@ -17,6 +19,7 @@ pub struct TestHost {
     clipboard: MemoryClipboard,
     preferences: SystemPreferences,
     direction: Direction,
+    icons: IconRegistry,
     trees: BTreeMap<TreeId, TreeHostState>,
 }
 
@@ -77,6 +80,21 @@ impl TestHost {
     /// 替换测试偏好；场景环境读取它，但不推进树 revision。
     pub fn set_preferences(&mut self, preferences: SystemPreferences) {
         self.preferences = preferences;
+        for state in self.trees.values_mut() {
+            state.env_generation += 1;
+        }
+    }
+
+    /// 当前测试宿主登记的自定义图标；默认没有。
+    ///
+    /// 场景用它解析 `icon` 元素的 `name`；内建字形集合仍可解析。
+    pub const fn icons(&self) -> &IconRegistry {
+        &self.icons
+    }
+
+    /// 替换自定义图标登记表；场景环境读取它，并推进所有树的环境代际。
+    pub fn set_icons(&mut self, icons: IconRegistry) {
+        self.icons = icons;
         for state in self.trees.values_mut() {
             state.env_generation += 1;
         }

@@ -1442,11 +1442,12 @@ impl SnapshotSemantics {
             | AttrKey::Controls
             | AttrKey::ActiveDescendant
             | AttrKey::Anchor => {}
-            // 数据属性不产生语义；overlay 放置键由场景读取快照属性列表。
+            // 数据属性不产生语义；overlay 放置键与图标名称由场景读取快照属性列表。
             AttrKey::Value
             | AttrKey::Disabled
             | AttrKey::Id
             | AttrKey::Type
+            | AttrKey::Name
             | AttrKey::Open
             | AttrKey::Side
             | AttrKey::Align

@@ -9,6 +9,8 @@ use zenui_presentation::NodeId;
 use zenui_style::Direction;
 use zenui_style::theme::Theme;
 
+use crate::icon::IconRegistry;
+
 /// 宿主拥有的呈现环境；不属于 presentation snapshot。
 ///
 /// `Default` 表示没有指针、指针输入方式，滚动偏移为 0，文本缩放 100%，
@@ -33,6 +35,8 @@ pub struct SceneEnv {
     overlay_roots: Arc<[NodeId]>,
     direction: Direction,
     theme: Theme,
+    /// 自定义图标登记表按引用共享：宿主每帧构造环境时不复制条目。
+    icons: Arc<IconRegistry>,
 }
 
 impl Default for SceneEnv {
@@ -49,6 +53,7 @@ impl Default for SceneEnv {
             overlay_roots: Arc::default(),
             direction: Direction::Ltr,
             theme: Theme::light(),
+            icons: Arc::new(IconRegistry::new()),
         }
     }
 }
@@ -196,6 +201,21 @@ impl SceneEnv {
     /// class token 与绘制调色板共同使用的主题。
     pub const fn theme(&self) -> &Theme {
         &self.theme
+    }
+
+    /// `icon` 元素解析名称时使用的自定义图标登记表。
+    ///
+    /// 登记项优先于内建字形；解析顺序与未知名称错误见
+    /// [`IconRegistry::resolve`]。登记表是环境输入：替换它时宿主应像主题
+    /// 变化一样推进 [`SceneEnv::with_env_generation`]，让场景缓存失效。
+    pub fn with_icons(mut self, icons: impl Into<Arc<IconRegistry>>) -> Self {
+        self.icons = icons.into();
+        self
+    }
+
+    /// 当前环境的自定义图标登记表。
+    pub fn icons(&self) -> &IconRegistry {
+        self.icons.as_ref()
     }
 }
 

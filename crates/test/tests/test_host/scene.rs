@@ -7,7 +7,9 @@ use zenui::style::Direction;
 use zenui::style::vocabulary::{PlacementAlign, PlacementSide};
 use zenui::{Runtime, WindowSpec, view};
 use zenui_demo::open_todo_window;
-use zenui_test::{ControlType, TestApp};
+use zenui_test::{
+    BuiltinIcon, ControlType, IconCommand, IconPath, IconRegistry, IconShape, TestApp,
+};
 
 fn counter_window(_: WindowCtx) -> MountResult<MountPlan> {
     let count = signal(0);
@@ -152,6 +154,74 @@ fn the_accessibility_tree_uses_names_and_control_types() {
     let count = tree.find_name("Count").expect("the count text");
     assert_eq!(count.control_type(), ControlType::Text);
     assert_eq!(count.name(), "Count");
+}
+
+fn icon_window(_: Option<WindowCtx>) -> MountResult<MountPlan> {
+    view! {
+        <view class="flex-row gap-2">
+            <icon name="check" />
+            <icon name="app-mark" class="w-6 h-6" />
+            <icon name="star" aria:label="Favourite" />
+        </view>
+    }
+}
+
+#[test]
+fn icons_resolve_through_the_macro_and_the_test_host_registry() {
+    let mut app = TestApp::new();
+    app.mount_headless(|| icon_window(None)).expect("mount");
+    let mark = IconShape::new([IconPath::filled([
+        IconCommand::move_to(4.0, 4.0),
+        IconCommand::line_to(20.0, 4.0),
+        IconCommand::line_to(12.0, 20.0),
+        IconCommand::Close,
+    ])]);
+    app.host_mut()
+        .set_icons(IconRegistry::new().with("app-mark", mark.clone()));
+    let mut root = app.root();
+    let snapshot = root.snapshot().expect("snapshot");
+    let icon_id = |name: &str| {
+        snapshot
+            .elements()
+            .find(|element| {
+                element.tag() == "icon"
+                    && element
+                        .attr("name")
+                        .and_then(SnapshotAttr::as_text)
+                        .is_some_and(|value| value == name)
+            })
+            .map(SnapshotElement::id)
+            .unwrap_or_else(|| panic!("no icon named {name}"))
+    };
+    {
+        let scene = root.scene().expect("scene");
+        assert_eq!(
+            scene
+                .node(icon_id("app-mark"))
+                .expect("registered icon")
+                .icon()
+                .expect("placement")
+                .shape(),
+            &mark
+        );
+        assert_eq!(
+            scene
+                .node(icon_id("check"))
+                .expect("builtin icon")
+                .icon()
+                .expect("placement")
+                .shape(),
+            &BuiltinIcon::Check.shape()
+        );
+    }
+    let tree = root.a11y().expect("accessibility tree");
+    let labelled = tree.find_name("Favourite").expect("labelled icon");
+    assert_eq!(labelled.control_type(), ControlType::Image);
+    assert_eq!(
+        tree.iter().filter(|node| node.tag() == "icon").count(),
+        1,
+        "only the labelled icon survives as an accessible node"
+    );
 }
 
 fn role_window(_: WindowCtx) -> MountResult<MountPlan> {

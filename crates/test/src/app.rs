@@ -294,6 +294,7 @@ impl TestApp {
         };
         let env = SceneEnv::default()
             .with_direction(self.host.direction())
+            .with_icons(self.host.icons().clone())
             .with_scroll_offset(scroll)
             .with_text_scale_percent(preferences.text_scale_percent())
             .with_high_contrast(preferences.high_contrast())

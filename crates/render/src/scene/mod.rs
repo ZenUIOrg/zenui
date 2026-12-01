@@ -40,6 +40,7 @@ use zenui_style::Direction;
 
 use crate::assets::{TextAssetError, TextAssets};
 use crate::gpu::RenderPalette;
+use crate::icon::IconElement;
 use crate::layout::geometry::{Point, Rect, Viewport};
 use crate::paint::Scrollbar;
 use crate::text::{CharRange, TextShaper};
@@ -105,6 +106,7 @@ pub struct SceneElement {
     placement: Option<ResolvedPlacement>,
     /// intrinsic overlay 子树的最终裁剪矩形；页面内容为 `None`。
     clip: Option<Rect>,
+    icon: Option<IconElement>,
 }
 
 /// 显示文本的一个字符边界；`value_index` 已换算回编辑器的字符偏移。
@@ -187,6 +189,14 @@ impl SceneElement {
     /// 元素完全在 viewport 外时为空；几何和样式仍可查询。
     pub fn text(&self) -> &[TextRun] {
         &self.text
+    }
+
+    /// 图标叶节点的字形与放置；其他元素返回 `None`。
+    ///
+    /// `icon().rect()` 是去掉边框与内边距后的内容盒，坐标系与
+    /// [`SceneElement::rect`] 相同（已按滚动偏移平移）。
+    pub fn icon(&self) -> Option<&IconElement> {
+        self.icon.as_ref()
     }
 
     /// 文本输入内离 `point` 最近的字符边界；其他元素返回 `None`。
@@ -303,6 +313,8 @@ pub enum Visual {
     },
     /// `text-input`；文本、caret 与 selection 反映本地编辑状态。
     TextInput,
+    /// `icon`；字形、内容盒与镜像标记见 [`SceneElement::icon`]。
+    Icon,
 }
 
 /// 一个已整形的绝对坐标 glyph run。
@@ -437,6 +449,8 @@ pub(crate) struct PaintElement {
     pub(crate) text: Vec<TextRun>,
     /// 聚焦输入的 caret；是否绘制由场景级可见性在编码时决定，内容坐标。
     pub(crate) caret: Option<Rect>,
+    /// 图标字形与放置；内容坐标，滚动只改变编码时的平移。
+    pub(crate) icon: Option<IconElement>,
 }
 
 /// 一次场景构建的布局计数（ADR-0042）。
