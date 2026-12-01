@@ -4,9 +4,10 @@
 //! 宿主 API 只在 Windows 上提供；其他平台只转发 `zenui-render` 的文本资产类型，
 //! 因此根 workspace 的 format、Clippy 与测试不需要 Windows SDK。
 //!
-//! 本 crate 依赖 `zenui-runtime`、`zenui-render`、`zenui-host` 与
-//! `zenui-presentation`，不依赖 `zenui` facade；`zenui-render` 依赖跨平台存在，
-//! 用于转发文本资产类型。unsafe 只出现在这个宿主 crate；其余 SDK crate 的
+//! 本 crate 依赖 `zenui-runtime`、`zenui-render`、`zenui-host`、
+//! `zenui-presentation` 与 `zenui-style`，不依赖 `zenui` facade；`zenui-render`
+//! 依赖跨平台存在，用于转发文本资产类型；`zenui-style` 提供宿主选择 class
+//! token 主题的取值契约。unsafe 只出现在这个宿主 crate；其余 SDK crate 的
 //! 源码保持 unsafe-free。
 
 #![deny(missing_docs)]

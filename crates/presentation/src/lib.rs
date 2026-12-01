@@ -1351,6 +1351,8 @@ impl SnapshotSemantics {
             }
             AttrKey::Pressed => self.set_state(SnapshotState::Pressed, value),
             AttrKey::Checked => self.set_state(SnapshotState::Checked, value),
+            AttrKey::Highlighted => self.set_state(SnapshotState::Highlighted, value),
+            AttrKey::Indeterminate => self.set_state(SnapshotState::Indeterminate, value),
             AttrKey::Selected => self.set_state(SnapshotState::Selected, value),
             AttrKey::Expanded => self.set_state(SnapshotState::Expanded, value),
             AttrKey::ReadOnly => self.set_state(SnapshotState::ReadOnly, value),
@@ -1446,6 +1448,10 @@ pub enum SnapshotState {
     Pressed,
     /// 勾选状态；与旧属性 `checked` 同源。
     Checked,
+    /// 高亮状态；列表、菜单的键盘选中项或指针高亮项。
+    Highlighted,
+    /// 部分选中状态；复选框的第三态。
+    Indeterminate,
     /// 只读状态。
     ReadOnly,
     /// 必填状态。
@@ -1461,16 +1467,18 @@ impl SnapshotState {
             Self::Expanded => 1,
             Self::Pressed => 2,
             Self::Checked => 3,
-            Self::ReadOnly => 4,
-            Self::Required => 5,
-            Self::Invalid => 6,
+            Self::Highlighted => 4,
+            Self::Indeterminate => 5,
+            Self::ReadOnly => 6,
+            Self::Required => 7,
+            Self::Invalid => 8,
         }
     }
 }
 
 /// 三态状态的存储；每项独立，缺省与 `Some(false)` 不同。
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-struct SnapshotStates([Option<bool>; 7]);
+struct SnapshotStates([Option<bool>; 9]);
 
 impl SnapshotStates {
     fn get(self, state: SnapshotState) -> Option<bool> {

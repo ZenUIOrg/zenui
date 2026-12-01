@@ -4,6 +4,7 @@ use std::cell::Cell;
 use std::rc::Rc;
 
 use zenui::prelude::*;
+use zenui::style::token::{ColorToken, RadiusToken, SpacingToken, TokenId};
 use zenui_demo::*;
 
 fn runtime() -> Runtime {
@@ -992,15 +993,37 @@ fn class_literals_become_typed_declarations() {
     assert_eq!(
         button.styles(),
         &[
-            StyleDeclaration::new(Property::PaddingX, StyleValue::Points(12), Condition::Base),
-            StyleDeclaration::new(Property::PaddingY, StyleValue::Points(8), Condition::Base),
+            StyleDeclaration::new(
+                Property::PaddingLeft,
+                StyleValue::Token(TokenId::Spacing(SpacingToken::Step3)),
+                Condition::Base,
+            ),
+            StyleDeclaration::new(
+                Property::PaddingRight,
+                StyleValue::Token(TokenId::Spacing(SpacingToken::Step3)),
+                Condition::Base,
+            ),
+            StyleDeclaration::new(
+                Property::PaddingTop,
+                StyleValue::Token(TokenId::Spacing(SpacingToken::Step2)),
+                Condition::Base,
+            ),
+            StyleDeclaration::new(
+                Property::PaddingBottom,
+                StyleValue::Token(TokenId::Spacing(SpacingToken::Step2)),
+                Condition::Base,
+            ),
             StyleDeclaration::new(Property::FlexDirection, StyleValue::Row, Condition::Base),
             StyleDeclaration::new(
                 Property::Background,
-                StyleValue::Color(Color::Role(ColorRole::Accent)),
+                StyleValue::Token(TokenId::Color(ColorToken::Primary)),
                 Condition::Base,
             ),
-            StyleDeclaration::new(Property::Radius, StyleValue::Points(6), Condition::Base),
+            StyleDeclaration::new(
+                Property::Radius,
+                StyleValue::Token(TokenId::Radius(RadiusToken::Medium)),
+                Condition::Base,
+            ),
         ]
     );
     assert!(

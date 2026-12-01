@@ -51,7 +51,7 @@ Tier 是稳定性与发布承诺，分层是依赖方向；二者不一一对应
 | `zenui-runtime` | headless 引擎：状态、挂载、turn、输入、焦点、文本、窗口、会话、菜单、托盘、任务、观察与诊断 | `zenui-core`、`zenui-style`、`zenui-presentation`、`zenui-view` |
 | `zenui-render` | 平台无关布局、文本、场景、绘制入口与 GPU 设备；Taffy/Parley/glifo/vello_gpu 只在这里接入 | `zenui-presentation`、`zenui-style`；Taffy、Parley、glifo、vello_gpu、wgpu |
 | `zenui-host` | 宿主能力契约：剪贴板、文件对话框、托盘、上下文菜单、系统偏好；不含 Win32 | `zenui-runtime` |
-| `zenui-windows` | Win32/DX12 宿主；唯一平台 unsafe crate | `zenui-runtime`、`zenui-render`、`zenui-host`、`zenui-presentation`；`windows`、`windows-core`、`wgpu`、`pollster` |
+| `zenui-windows` | Win32/DX12 宿主；唯一平台 unsafe crate | `zenui-runtime`、`zenui-render`、`zenui-host`、`zenui-presentation`、`zenui-style`；`windows`、`windows-core`、`wgpu`、`pollster` |
 | `zenui` | 薄 facade、prelude 与规范路径模块 | `zenui-core`、`zenui-style`、`zenui-presentation`、`zenui-view`、`zenui-runtime`、`zenui-macro` |
 | `zenui-test` | 公共 headless 测试宿主：输入注入、结构投影与宿主 fake；不依赖 Windows | `zenui`、`zenui-render`、`zenui-host` |
 | `zenui-app` | 确定性 headless Todo 场景与 reconcile 输入 | `zenui-core` |
@@ -72,7 +72,7 @@ Tier 是稳定性与发布承诺，分层是依赖方向；二者不一一对应
 ## 模块地图
 
 - `zenui-core`：公开 `graph`、`handle`、`metrics`、`model`（`change`/`id`/`row`/`rows`/`store`）、`owner`、`runtime`、`store`、`txn`、`view`；`arena`、`layout`、`panic`、`query` 是私有实现模块。
-- `zenui-style`：公开 `Property`、`ColorRole`、`Condition`、`Length`、`StyleDeclaration`、样式值、`vocabulary`（intrinsic、`Role`、`AttrKey`、`EventKey` 的登记表与查找），以及 `token`（颜色、间距、圆角、字体、阴影、动效、z 层级的登记）与 `theme`（light/dark/高对比度与自定义主题契约）；不含布局、绘制或运行时状态。
+- `zenui-style`：公开 `Property`、`ColorRole`、`Condition`、`AlignSelf`、`TextAlign`、`BorderStyle`、`Length`、`StyleDeclaration`、样式值、`vocabulary`（intrinsic、`Role`、`AttrKey`、`EventKey` 的登记表与查找），以及 `token`（颜色、间距、圆角、字体、阴影、动效、z 层级的登记）与 `theme`（light/dark/高对比度与自定义主题契约）；class 解析把 utility 发射为 token 引用，场景按 `SceneEnv` 的主题解析；不含布局、绘制或运行时状态。
 - `zenui-presentation`：数据契约在 crate 根（单元测试独立成 `tests` 模块），公开 `NodeId`、`PresentationKey`、`PresentationSnapshot`、`PresentationDelta`、`PresentationUpdate`、`TextEditState`、`Appearance`、语义与行带类型；`NodeRef` 是 doc-hidden 的共享身份编码。
 - `zenui-view`：私有模块 `error`、`event`、`handler`、`plan`、`read`，在 crate 根 re-export 挂载计划、事件载荷、handler 结果、读源与 `MountError`/`MountResult`。
 - `zenui-macro`：单文件过程宏，只生成 facade 路径；语法错误经 `syn::Error` 变成编译错误。

@@ -7,10 +7,12 @@ use std::sync::Arc;
 use parley::layout::ContentWidths;
 use parley::layout::PositionedLayoutItem;
 use parley::{
-    Affinity, Cursor, DictionaryProvider, FontContext, FontFamily, FontFamilyName, Layout,
-    LayoutContext, Selection, StyleProperty,
+    Affinity, Alignment, AlignmentOptions, Cursor, DictionaryProvider, FontContext, FontFamily,
+    FontFamilyName, Layout, LayoutContext, Selection, StyleProperty,
 };
 use taffy::prelude::{AvailableSpace, Size as TaffySize};
+
+use zenui_style::TextAlign;
 
 use crate::assets::{TextAssetError, TextAssets};
 use crate::layout::geometry::{Point, Rect};
@@ -22,18 +24,33 @@ pub(crate) const FONT_SIZE: f32 = 14.0;
 pub(crate) const FONT_WEIGHT: u16 = 400;
 const LINE_HEIGHT: f32 = 1.35;
 
-/// 一次整形使用的字号与字重。
+/// 一次整形使用的字号、字重、行高与水平对齐。
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct TextStyle {
     pub(crate) size: f32,
     pub(crate) weight: u16,
+    /// 行高相对字号的倍数。
+    pub(crate) line_height: f32,
+    /// 行在文本盒内的水平对齐。
+    pub(crate) align: TextAlign,
 }
 
 impl TextStyle {
     pub(crate) const DEFAULT: Self = Self {
         size: FONT_SIZE,
         weight: FONT_WEIGHT,
+        line_height: LINE_HEIGHT,
+        align: TextAlign::Start,
     };
+}
+
+fn alignment(align: TextAlign) -> Alignment {
+    match align {
+        TextAlign::Start => Alignment::Start,
+        TextAlign::Left => Alignment::Left,
+        TextAlign::Center => Alignment::Center,
+        TextAlign::Right => Alignment::Right,
+    }
 }
 
 /// Taffy 文本 leaf 的测量上下文：文本内容与整形样式。
@@ -106,6 +123,8 @@ struct TextKey {
     text: String,
     size_bits: u32,
     weight: u16,
+    line_height_bits: u32,
+    align: TextAlign,
 }
 
 impl TextKey {
@@ -114,6 +133,8 @@ impl TextKey {
             text: text.to_owned(),
             size_bits: style.size.to_bits(),
             weight: style.weight,
+            line_height_bits: style.line_height.to_bits(),
+            align: style.align,
         }
     }
 }
@@ -209,7 +230,7 @@ impl TextShaper {
         builder.push_default(StyleProperty::FontWeight(parley::FontWeight::new(
             f32::from(style.weight),
         )));
-        builder.push_default(parley::LineHeight::FontSizeRelative(LINE_HEIGHT));
+        builder.push_default(parley::LineHeight::FontSizeRelative(style.line_height));
         builder.build(text)
     }
 
@@ -245,6 +266,7 @@ impl TextShaper {
             return layout.clone();
         }
         let (mut layout, _) = self.metrics(text, style);
+        layout.set_alignment(alignment(style.align), AlignmentOptions::default());
         layout.break_all_lines(Some(width));
         self.remember_shaped(key, &layout);
         layout
@@ -274,6 +296,7 @@ impl TextShaper {
                 dimensions.width.unwrap_or(available_width)
             }
         };
+        layout.set_alignment(alignment(style.align), AlignmentOptions::default());
         layout.break_all_lines(Some(width));
         // emit 通常以最终布局宽度再次 shape；把这次断行结果留下。
         let shaped_key = ShapedKey {
@@ -469,7 +492,7 @@ mod tests {
             100.0,
             TextStyle {
                 size: 16.0,
-                weight: 400,
+                ..TextStyle::DEFAULT
             },
         );
         assert_eq!(shaper.shaped.len(), 3, "a different style is a new entry");

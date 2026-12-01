@@ -1350,7 +1350,7 @@ fn focus_visible_follows_keyboard_not_pointer_modality() {
             .expect("input")
             .resolved_style()
             .border_color(),
-        Some(Color::Role(ColorRole::BorderAccent)),
+        Some(Color::Literal([37, 99, 235, 255])),
         "keyboard focus selects focus-visible"
     );
 
@@ -1944,7 +1944,7 @@ fn focus_visible_modality_stays_with_each_window() {
             .expect("primary input")
             .resolved_style()
             .border_color(),
-        Some(Color::Role(ColorRole::BorderAccent)),
+        Some(Color::Literal([37, 99, 235, 255])),
         "keyboard focus selects focus-visible in the primary"
     );
 
@@ -1959,7 +1959,7 @@ fn focus_visible_modality_stays_with_each_window() {
             .expect("secondary input")
             .resolved_style()
             .border_color(),
-        Some(Color::Role(ColorRole::BorderAccent)),
+        Some(Color::Literal([37, 99, 235, 255])),
         "the secondary has its own keyboard modality"
     );
     assert_eq!(
@@ -1969,7 +1969,7 @@ fn focus_visible_modality_stays_with_each_window() {
             .expect("primary input")
             .resolved_style()
             .border_color(),
-        Some(Color::Role(ColorRole::BorderAccent)),
+        Some(Color::Literal([37, 99, 235, 255])),
         "pointer input in another window does not clear the primary modality"
     );
 
@@ -1992,7 +1992,7 @@ fn focus_visible_modality_stays_with_each_window() {
             .expect("secondary input")
             .resolved_style()
             .border_color(),
-        Some(Color::Role(ColorRole::BorderAccent)),
+        Some(Color::Literal([37, 99, 235, 255])),
         "the secondary keeps its keyboard modality"
     );
 

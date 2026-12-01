@@ -4,6 +4,7 @@ use std::error::Error;
 use std::fmt;
 
 use zenui_presentation::NodeId;
+use zenui_style::token::TokenId;
 use zenui_style::{Property, StyleValue};
 
 /// 从 presentation snapshot 构建场景时的显式失败。
@@ -36,6 +37,13 @@ pub enum SceneError {
         property: Property,
         /// 声明给出的取值。
         value: StyleValue,
+    },
+    /// 当前主题没有声明引用的 token 值；不会回退默认值。
+    MissingStyleToken {
+        /// 携带该声明的元素。
+        node: NodeId,
+        /// 缺失的主题 token。
+        token: TokenId,
     },
     /// leaf intrinsic（`checkbox` / `text-input`）带有子节点。
     UnsupportedContent {
@@ -71,6 +79,13 @@ impl fmt::Display for SceneError {
                 value,
             } => {
                 write!(f, "{node:?} has unsupported style {property:?} = {value:?}")
+            }
+            Self::MissingStyleToken { node, token } => {
+                write!(
+                    f,
+                    "{node:?} references theme token `{}` but the theme has no value",
+                    token.name()
+                )
             }
             Self::UnsupportedContent { node, reason } => {
                 write!(f, "{node:?} has unsupported content: {reason}")

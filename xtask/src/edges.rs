@@ -48,6 +48,7 @@ const ALLOWED: &[(&str, &[&str])] = &[
             "zenui-render",
             "zenui-host",
             "zenui-presentation",
+            "zenui-style",
         ],
     ),
     ("zenui-app", &["zenui-core"]),

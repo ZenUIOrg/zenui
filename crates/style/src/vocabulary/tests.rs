@@ -43,18 +43,27 @@ const REQUIRED_ROLES: &[&str] = &[
 ];
 
 /// 渲染器当前读取的属性键；`aria:label` 与 `aria:pressed` 是 `label`、`pressed`
-/// 的旧名，单独断言。
+/// 的旧名，单独断言。状态键由场景的 class 条件读取。
 const CURRENT_ATTRS: &[&str] = &[
-    "value", "checked", "disabled", "role", "id", "type", "label", "pressed",
+    "value",
+    "checked",
+    "disabled",
+    "role",
+    "id",
+    "type",
+    "label",
+    "pressed",
+    "highlighted",
+    "indeterminate",
+    "selected",
+    "expanded",
+    "read-only",
+    "invalid",
 ];
 
 /// 类型化语义预留的属性键。
 const SEMANTIC_ATTRS: &[&str] = &[
-    "selected",
-    "expanded",
-    "read-only",
     "required",
-    "invalid",
     "value-min",
     "value-max",
     "level",

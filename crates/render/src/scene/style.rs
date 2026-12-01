@@ -2,9 +2,17 @@
 
 use std::collections::HashMap;
 
-use taffy::prelude::{AlignItems, FlexDirection, FlexWrap, JustifyContent, Style, length, percent};
+use taffy::prelude::{
+    AlignItems, AlignSelf as TaffyAlignSelf, FlexDirection, FlexWrap, JustifyContent, Style,
+    length, percent,
+};
 use zenui_presentation::{NodeId, SnapshotElement};
-use zenui_style::{Color, Condition, Property, StyleDeclaration, StyleOrigin, StyleValue};
+use zenui_style::theme::Theme;
+use zenui_style::token::{LineHeight, RadiusValue, TokenValue};
+use zenui_style::{
+    AlignSelf, BorderStyle, Color, Condition, Property, StyleDeclaration, StyleOrigin, StyleValue,
+    TextAlign,
+};
 
 use crate::SceneError;
 use crate::text;
@@ -42,29 +50,35 @@ impl Intrinsic {
 
 /// class 与 inline 声明解析后的值；未声明的属性不参与覆盖。
 ///
-/// 颜色保留角色或字面量形式，由后端按当前调色板解析。字号与字重进入
-/// 文本整形、测量与 caret 几何；不透明度与圆角只影响绘制。
+/// token 引用在场景构建时按当前主题解析成具体值：颜色成为 [`Color::Literal`]，
+/// 几何与排版值成为逻辑点、字重或倍数。inline 声明中的 [`Color::Role`] 仍留给
+/// 后端调色板解析。
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct ResolvedStyle {
     background: Option<Color>,
     text_color: Option<Color>,
     border_color: Option<Color>,
-    border_width: Option<f32>,
+    /// 每边声明的边框宽度，顺序为上、右、下、左；`None` 表示沿用 intrinsic。
+    border_widths: [Option<f32>; 4],
+    border_style: BorderStyle,
     radius: f32,
+    radius_full: bool,
     opacity: f32,
     text: text::TextStyle,
 }
 
 impl ResolvedStyle {
     /// 没有任何声明的起点：颜色与边框未设置，圆角为 0，不透明度为 1，
-    /// 文本使用 14 点、400 字重。
+    /// 文本使用 14 点、400 字重、1.35 倍行高与方向相关起始对齐。
     const fn initial() -> Self {
         Self {
             background: None,
             text_color: None,
             border_color: None,
-            border_width: None,
+            border_widths: [None; 4],
+            border_style: BorderStyle::Solid,
             radius: 0.0,
+            radius_full: false,
             opacity: 1.0,
             text: text::TextStyle::DEFAULT,
         }
@@ -85,14 +99,38 @@ impl ResolvedStyle {
         self.border_color
     }
 
-    /// class 声明的边框宽度（逻辑点）；`None` 表示沿用 intrinsic 默认。
+    /// 四边都用同一声明设置的边框宽度（逻辑点）；`None` 表示沿用 intrinsic
+    /// 默认或按边声明。
     pub const fn border_width(self) -> Option<f32> {
-        self.border_width
+        let [top, right, bottom, left] = self.border_widths;
+        match (top, right, bottom, left) {
+            (Some(top), Some(right), Some(bottom), Some(left))
+                if top == right && right == bottom && bottom == left =>
+            {
+                Some(top)
+            }
+            _ => None,
+        }
+    }
+
+    /// 每边声明的边框宽度，顺序为上、右、下、左。
+    pub(crate) const fn border_widths(self) -> [Option<f32>; 4] {
+        self.border_widths
+    }
+
+    /// 边框绘制样式；`None` 不绘制任何边框。
+    pub const fn border_style(self) -> BorderStyle {
+        self.border_style
     }
 
     /// 圆角半径（逻辑点）；只影响绘制，不裁剪子节点或命中区域。
     pub const fn radius(self) -> f32 {
         self.radius
+    }
+
+    /// 圆角是否取较短边的一半；与 [`Self::radius`] 互斥。
+    pub const fn is_radius_full(self) -> bool {
+        self.radius_full
     }
 
     /// 元素自身绘制的不透明度（0–1）；不作用于子节点。
@@ -110,6 +148,16 @@ impl ResolvedStyle {
         self.text.weight
     }
 
+    /// 行高相对字号的倍数。
+    pub const fn line_height(self) -> f32 {
+        self.text.line_height
+    }
+
+    /// 文本行在文本盒内的水平对齐。
+    pub const fn text_align(self) -> TextAlign {
+        self.text.align
+    }
+
     /// 场景构建使用的文本整形样式；不属于公共绘制值。
     pub(super) const fn text_style(self) -> text::TextStyle {
         self.text
@@ -117,7 +165,8 @@ impl ResolvedStyle {
 }
 
 /// 一条声明在解析时能看到的控件状态：语义字段来自已提交的快照，
-/// hover/press 来自宿主交互路径。
+/// hover/press/drag-over 来自宿主交互路径，placeholder 由控件类型与已提交
+/// 文本派生。
 #[derive(Clone, Copy, Debug, Default)]
 pub(super) struct ElementState {
     pub(super) dark: bool,
@@ -125,9 +174,17 @@ pub(super) struct ElementState {
     pub(super) focus: bool,
     pub(super) focus_visible: bool,
     pub(super) pressed: bool,
+    pub(super) drag_over: bool,
     pub(super) disabled: bool,
     pub(super) checked: bool,
     pub(super) aria_pressed: bool,
+    pub(super) selected: bool,
+    pub(super) open: bool,
+    pub(super) highlighted: bool,
+    pub(super) placeholder: bool,
+    pub(super) read_only: bool,
+    pub(super) indeterminate: bool,
+    pub(super) invalid: bool,
 }
 
 impl ElementState {
@@ -139,21 +196,31 @@ impl ElementState {
             Condition::Focus => self.focus,
             Condition::FocusVisible => self.focus_visible,
             Condition::Active => self.pressed,
+            Condition::DragOver => self.drag_over,
             Condition::Disabled => self.disabled,
             Condition::Checked => self.checked,
             Condition::AriaPressed => self.aria_pressed,
+            Condition::Selected => self.selected,
+            Condition::Open => self.open,
+            Condition::Highlighted => self.highlighted,
+            Condition::Placeholder => self.placeholder,
+            Condition::ReadOnly => self.read_only,
+            Condition::Indeterminate => self.indeterminate,
+            Condition::Invalid => self.invalid,
         }
     }
 }
 
 /// 按条件优先级与源码顺序把活动声明合并到 intrinsic 默认样式上。
 ///
-/// 高 rank 的条件胜出；相同 rank 时后出现的声明覆盖先出现的。
+/// 高 rank 的条件胜出；相同 rank 时后出现的声明覆盖先出现的。token 引用在
+/// 这里按 `theme` 解析；主题缺少 token 是显式错误，不回退默认值。
 pub(super) fn resolve_style(
     mut style: Style,
     node: NodeId,
     declarations: &[StyleDeclaration],
     state: ElementState,
+    theme: &Theme,
     text_scale_percent: u16,
 ) -> Result<(Style, ResolvedStyle), SceneError> {
     let mut resolved = ResolvedStyle::initial();
@@ -187,13 +254,15 @@ pub(super) fn resolve_style(
             continue;
         }
         winners.insert(declaration.property(), (origin, condition));
+        let value = resolve_token(declaration.property(), declaration.value(), theme, node)?;
         apply_declaration(
             &mut style,
             &mut resolved,
             &mut width,
             &mut height,
             node,
-            *declaration,
+            declaration.property(),
+            value,
         )?;
     }
     // 文本缩放放大最终字号；固定 px 长度保持逻辑像素，`em` 宽度与高度
@@ -208,15 +277,72 @@ pub(super) fn resolve_style(
     Ok((style, resolved))
 }
 
+/// 把一条声明里的 token 引用换成主题给出的具体值。
+///
+/// 属性与 token 类别必须匹配；不匹配按不支持样式报告，不做单位猜测。
+fn resolve_token(
+    property: Property,
+    value: StyleValue,
+    theme: &Theme,
+    node: NodeId,
+) -> Result<StyleValue, SceneError> {
+    let StyleValue::Token(token) = value else {
+        return Ok(value);
+    };
+    let resolved = theme
+        .get(token)
+        .map_err(|_| SceneError::MissingStyleToken { node, token })?;
+    let value = match (property, resolved) {
+        (
+            Property::PaddingX
+            | Property::PaddingY
+            | Property::PaddingTop
+            | Property::PaddingRight
+            | Property::PaddingBottom
+            | Property::PaddingLeft
+            | Property::Gap
+            | Property::MinWidth
+            | Property::MinHeight
+            | Property::MaxWidth
+            | Property::MaxHeight,
+            TokenValue::Spacing(points),
+        ) => StyleValue::Points(points),
+        (Property::Radius, TokenValue::Radius(value)) => StyleValue::Radius(value),
+        (Property::FontSize, TokenValue::FontSize(points)) => StyleValue::Points(points),
+        (Property::FontWeight, TokenValue::FontWeight(weight)) => StyleValue::Weight(weight),
+        (Property::LineHeight, TokenValue::LineHeight(value)) => StyleValue::LineHeight(value),
+        (
+            Property::BorderWidth
+            | Property::BorderTop
+            | Property::BorderRight
+            | Property::BorderBottom
+            | Property::BorderLeft,
+            TokenValue::BorderWidth(points),
+        ) => StyleValue::Points(points),
+        (
+            Property::Background | Property::TextColor | Property::BorderColor,
+            TokenValue::Color(color),
+        ) => StyleValue::Color(Color::Literal(color)),
+        _ => {
+            return Err(SceneError::UnsupportedStyle {
+                node,
+                property,
+                value,
+            });
+        }
+    };
+    Ok(value)
+}
+
 fn apply_declaration(
     style: &mut Style,
     resolved: &mut ResolvedStyle,
     width: &mut Option<zenui_style::Length>,
     height: &mut Option<zenui_style::Length>,
     node: NodeId,
-    declaration: StyleDeclaration,
+    property: Property,
+    value: StyleValue,
 ) -> Result<(), SceneError> {
-    let (property, value) = (declaration.property(), declaration.value());
     match (property, value) {
         (Property::PaddingX, StyleValue::Points(points)) => {
             let points = points as f32;
@@ -227,6 +353,18 @@ fn apply_declaration(
             let points = points as f32;
             style.padding.top = length(points);
             style.padding.bottom = length(points);
+        }
+        (Property::PaddingTop, StyleValue::Points(points)) => {
+            style.padding.top = length(points as f32);
+        }
+        (Property::PaddingRight, StyleValue::Points(points)) => {
+            style.padding.right = length(points as f32);
+        }
+        (Property::PaddingBottom, StyleValue::Points(points)) => {
+            style.padding.bottom = length(points as f32);
+        }
+        (Property::PaddingLeft, StyleValue::Points(points)) => {
+            style.padding.left = length(points as f32);
         }
         (Property::Gap, StyleValue::Points(points)) => {
             let points = points as f32;
@@ -239,6 +377,14 @@ fn apply_declaration(
         }
         (Property::FlexWrap, StyleValue::Wrap) => style.flex_wrap = FlexWrap::Wrap,
         (Property::AlignItems, StyleValue::CenterItems) => style.align_items = AlignItems::CENTER,
+        (Property::AlignSelf, StyleValue::AlignSelf(value)) => {
+            style.align_self = Some(match value {
+                AlignSelf::Start => TaffyAlignSelf::START,
+                AlignSelf::Center => TaffyAlignSelf::CENTER,
+                AlignSelf::End => TaffyAlignSelf::END,
+                AlignSelf::Stretch => TaffyAlignSelf::STRETCH,
+            });
+        }
         (Property::JustifyContent, StyleValue::SpaceBetween) => {
             style.justify_content = JustifyContent::SPACE_BETWEEN;
         }
@@ -248,6 +394,18 @@ fn apply_declaration(
         }
         (Property::Width, StyleValue::Length(extent)) => *width = Some(extent),
         (Property::Height, StyleValue::Length(extent)) => *height = Some(extent),
+        (Property::MinWidth, StyleValue::Points(points)) => {
+            style.min_size.width = length(points as f32);
+        }
+        (Property::MinHeight, StyleValue::Points(points)) => {
+            style.min_size.height = length(points as f32);
+        }
+        (Property::MaxWidth, StyleValue::Points(points)) => {
+            style.max_size.width = length(points as f32);
+        }
+        (Property::MaxHeight, StyleValue::Points(points)) => {
+            style.max_size.height = length(points as f32);
+        }
         (Property::FlexGrow, StyleValue::Grow) => {
             style.flex_grow = 1.0;
             style.flex_shrink = 1.0;
@@ -257,9 +415,35 @@ fn apply_declaration(
         (Property::TextColor, StyleValue::Color(color)) => resolved.text_color = Some(color),
         (Property::BorderColor, StyleValue::Color(color)) => resolved.border_color = Some(color),
         (Property::BorderWidth, StyleValue::Points(points)) => {
-            resolved.border_width = Some(points as f32);
+            resolved.border_widths = [Some(points as f32); 4];
         }
-        (Property::Radius, StyleValue::Points(points)) => resolved.radius = points as f32,
+        (Property::BorderTop, StyleValue::Points(points)) => {
+            resolved.border_widths[0] = Some(points as f32);
+        }
+        (Property::BorderRight, StyleValue::Points(points)) => {
+            resolved.border_widths[1] = Some(points as f32);
+        }
+        (Property::BorderBottom, StyleValue::Points(points)) => {
+            resolved.border_widths[2] = Some(points as f32);
+        }
+        (Property::BorderLeft, StyleValue::Points(points)) => {
+            resolved.border_widths[3] = Some(points as f32);
+        }
+        (Property::BorderStyle, StyleValue::BorderStyle(style_value)) => {
+            resolved.border_style = style_value;
+        }
+        (Property::Radius, StyleValue::Points(points)) => {
+            resolved.radius = points as f32;
+            resolved.radius_full = false;
+        }
+        (Property::Radius, StyleValue::Radius(RadiusValue::Points(points))) => {
+            resolved.radius = points as f32;
+            resolved.radius_full = false;
+        }
+        (Property::Radius, StyleValue::Radius(RadiusValue::Full)) => {
+            resolved.radius = 0.0;
+            resolved.radius_full = true;
+        }
         (Property::Opacity, StyleValue::Opacity(percent)) => {
             resolved.opacity = f32::from(percent) / 100.0;
         }
@@ -268,6 +452,12 @@ fn apply_declaration(
         }
         (Property::FontWeight, StyleValue::Weight(weight)) => {
             resolved.text.weight = weight;
+        }
+        (Property::LineHeight, StyleValue::LineHeight(line)) => {
+            resolved.text.line_height = line_multiplier(line);
+        }
+        (Property::TextAlign, StyleValue::TextAlign(align)) => {
+            resolved.text.align = align;
         }
         _ => {
             return Err(SceneError::UnsupportedStyle {
@@ -278,6 +468,10 @@ fn apply_declaration(
         }
     }
     Ok(())
+}
+
+fn line_multiplier(line: LineHeight) -> f32 {
+    line.fixed() as f32 / 64.0
 }
 
 /// 后端为该元素绘制哪一种内建视觉。

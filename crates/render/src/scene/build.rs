@@ -11,6 +11,7 @@ use taffy::NodeId as TaffyNodeId;
 use taffy::prelude::{Style, TaffyTree};
 use zenui_presentation::{
     Appearance, NodeId, PresentationKey, PresentationSnapshot, SnapshotElement, SnapshotNode,
+    SnapshotState,
 };
 use zenui_style::vocabulary::Role;
 
@@ -29,7 +30,8 @@ use super::retained::NodeMeta;
 use super::style::{ElementState, Intrinsic, ResolvedStyle, resolve_style};
 
 /// 语义或布局属性。class 与 style:* 不在其中：场景 seam 不理解它们，
-/// 因此显式报错而不是静默丢弃。
+/// 因此显式报错而不是静默丢弃。语义键在快照构建时已投影进类型化状态；
+/// class 条件读取的是类型化语义，不重新解析这些属性字符串。
 const SUPPORTED_ATTRS: &[&str] = &[
     "value",
     "checked",
@@ -40,6 +42,8 @@ const SUPPORTED_ATTRS: &[&str] = &[
     // 的属性不是场景错误；UIA 迁移前只有旧拼写参与名称与切换状态。
     "label",
     "pressed",
+    "highlighted",
+    "indeterminate",
     "selected",
     "expanded",
     "read-only",
@@ -116,21 +120,36 @@ pub(super) fn element_layout(
         Intrinsic::Text => text_container_style(),
         Intrinsic::View | Intrinsic::Form => container_style(row, main),
     };
+    // 条件读取类型化三态语义，不重新解析属性字符串；手工快照没有类型化
+    // 状态时按缺省处理。
+    let semantics = element.semantics();
+    let state_flag = |state| semantics.state(state) == Some(true);
+    let placeholder = intrinsic == Intrinsic::TextInput
+        && element.text_value().is_none_or(|value| value.is_empty());
     let state = ElementState {
         dark: snapshot.appearance() == Appearance::Dark,
         hovered: hovered_path_contains(env, paths, element.id()),
         focus: snapshot.focus() == Some(element.id()),
         focus_visible: env.focus_visible() && snapshot.focus() == Some(element.id()),
         pressed: press_path_contains(env, paths, element.id()),
+        drag_over: env.drag_over() == Some(element.id()),
         disabled: element.disabled(),
-        checked: element.checked().unwrap_or(false),
-        aria_pressed: element.pressed(),
+        checked: state_flag(SnapshotState::Checked),
+        aria_pressed: state_flag(SnapshotState::Pressed),
+        selected: state_flag(SnapshotState::Selected),
+        open: state_flag(SnapshotState::Expanded),
+        highlighted: state_flag(SnapshotState::Highlighted),
+        placeholder,
+        read_only: state_flag(SnapshotState::ReadOnly),
+        indeterminate: state_flag(SnapshotState::Indeterminate),
+        invalid: state_flag(SnapshotState::Invalid),
     };
     let (style, resolved) = resolve_style(
         with_grow(base, top_level),
         element.id(),
         element.styles(),
         state,
+        env.theme(),
         env.text_scale_percent(),
     )?;
     let display_text = (intrinsic == Intrinsic::TextInput).then(|| display_text(element).0);
@@ -145,7 +164,7 @@ pub(super) fn element_layout(
 /// 全量构建的 Taffy 树；结果交给 `RetainedLayout` 成为下一轮保留状态。
 pub(super) struct Builder<'a> {
     pub(super) snapshot: &'a PresentationSnapshot,
-    pub(super) env: SceneEnv,
+    pub(super) env: &'a SceneEnv,
     pub(super) paths: &'a InteractionPaths,
     pub(super) tree: TaffyTree<TextContext>,
     /// key → Taffy 节点；文本与元素都登记。
@@ -157,7 +176,7 @@ pub(super) struct Builder<'a> {
 impl<'a> Builder<'a> {
     pub(super) fn new(
         snapshot: &'a PresentationSnapshot,
-        env: SceneEnv,
+        env: &'a SceneEnv,
         paths: &'a InteractionPaths,
     ) -> Self {
         Self {
@@ -189,7 +208,7 @@ impl<'a> Builder<'a> {
         element: &SnapshotElement,
         top_level: bool,
     ) -> Result<TaffyNodeId, SceneError> {
-        let layout = element_layout(self.snapshot, &self.env, self.paths, element, top_level)?;
+        let layout = element_layout(self.snapshot, self.env, self.paths, element, top_level)?;
         let node = match layout.intrinsic {
             Intrinsic::TextInput => {
                 let display = layout.display_text.clone().unwrap_or_default();

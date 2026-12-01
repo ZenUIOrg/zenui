@@ -1,0 +1,7 @@
+error: state variants may only set paint properties `open:max-w-4` at 0-based character offset 0 in the class string
+         open:max-w-4
+         ^^^^^^^^^^^^
+ --> tests/compile_fail/extended_state_variant_layout.rs:4:59
+  |
+4 |     let _: MountResult<MountPlan> = view! { <button class="open:max-w-4">"Add"</button> };
+  |                                                           ^^^^^^^^^^^^^^

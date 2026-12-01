@@ -248,7 +248,7 @@ impl WindowHarness {
 
     /// 设置环境滚动偏移；不触发运行时 turn。
     pub fn set_scroll_offset(&mut self, offset: i32) {
-        self.env = self.env.with_scroll_offset(offset);
+        self.env = self.env.clone().with_scroll_offset(offset);
     }
 
     /// 在计时区外结算一次状态恢复：刷新、发布并更新场景基线。

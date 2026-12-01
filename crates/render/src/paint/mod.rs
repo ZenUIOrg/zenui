@@ -13,6 +13,8 @@ pub use scrollbar::Scrollbar;
 use vello_gpu::color::{AlphaColor, Srgb};
 use vello_gpu::kurbo::{Rect as KurboRect, RoundedRect, Shape, Stroke};
 
+use zenui_style::BorderStyle;
+
 use crate::gpu::{RenderError, RenderPalette, resolve_color};
 use crate::layout::geometry::Rect;
 use crate::scene::{DecorationKind, PaintElement, ResolvedStyle, TextRun, Visual, translated};
@@ -150,7 +152,10 @@ fn paint_background(
     }
 }
 
-/// intrinsic 的控件边框先铺，class 的 `border` / `border-*` 覆盖宽度或颜色。
+/// intrinsic 的控件边框先铺，class 的 `border*` 覆盖宽度或颜色。
+///
+/// 四边等宽时沿用整条圆角描边；逐边宽度不同时按边填充内侧条带。逐边圆角
+/// 目前没有消费者，混合宽度因此不裁剪到圆角。
 fn paint_border(
     target: &mut vello_gpu::Scene,
     rect: KurboRect,
@@ -159,17 +164,56 @@ fn paint_border(
     palette: RenderPalette,
     scale: f32,
 ) {
-    let width = style.border_width().unwrap_or(match visual {
+    if style.border_style() == BorderStyle::None {
+        return;
+    }
+    let default = match visual {
         Visual::Button { .. } | Visual::Checkbox { .. } | Visual::TextInput => 1.0,
         Visual::Container | Visual::Text => 0.0,
-    });
-    if width <= 0.0 {
+    };
+    let widths = style.border_widths().map(|width| width.unwrap_or(default));
+    let [top, right, bottom, left] = widths;
+    if widths.iter().all(|width| *width <= 0.0) {
         return;
     }
     let paint = style
         .border_color()
         .map_or(palette.border, |color| resolve_color(color, palette));
-    stroke_rounded(target, rect, paint, style, width * scale, scale);
+    if top == right && right == bottom && bottom == left {
+        stroke_rounded(target, rect, paint, style, top * scale, scale);
+        return;
+    }
+    let opacity = style.opacity();
+    let mut band = |rect: KurboRect| {
+        if rect.width() > 0.0 && rect.height() > 0.0 {
+            fill(target, rect, with_opacity(paint, opacity));
+        }
+    };
+    let extent = f64::from(scale);
+    band(KurboRect::new(
+        rect.x0,
+        rect.y0,
+        rect.x1,
+        rect.y0 + f64::from(top) * extent,
+    ));
+    band(KurboRect::new(
+        rect.x1 - f64::from(right) * extent,
+        rect.y0,
+        rect.x1,
+        rect.y1,
+    ));
+    band(KurboRect::new(
+        rect.x0,
+        rect.y1 - f64::from(bottom) * extent,
+        rect.x1,
+        rect.y1,
+    ));
+    band(KurboRect::new(
+        rect.x0,
+        rect.y0,
+        rect.x0 + f64::from(left) * extent,
+        rect.y1,
+    ));
 }
 
 fn glyphs(
@@ -209,8 +253,9 @@ fn fill_rounded(
     scale: f32,
 ) {
     target.set_paint(color(with_opacity(paint, style.opacity())));
-    if style.radius() > 0.0 {
-        target.fill_path(&rounded_path(rect, style.radius(), scale));
+    let radius = corner_radius(style, rect, scale);
+    if radius > 0.0 {
+        target.fill_path(&rounded_path(rect, radius, scale));
     } else {
         target.fill_rect(&rect);
     }
@@ -226,10 +271,21 @@ fn stroke_rounded(
 ) {
     target.set_paint(color(with_opacity(paint, style.opacity())));
     target.set_stroke(Stroke::new(f64::from(width)));
-    if style.radius() > 0.0 {
-        target.stroke_path(&rounded_path(rect, style.radius(), scale));
+    let radius = corner_radius(style, rect, scale);
+    if radius > 0.0 {
+        target.stroke_path(&rounded_path(rect, radius, scale));
     } else {
         target.stroke_rect(&rect);
+    }
+}
+
+/// 绘制使用的逻辑圆角；胶囊圆角按物理盒较短边的一半换算回逻辑点。
+fn corner_radius(style: ResolvedStyle, rect: KurboRect, scale: f32) -> f32 {
+    if style.is_radius_full() {
+        let shorter = rect.width().min(rect.height());
+        (shorter / f64::from(scale) / 2.0) as f32
+    } else {
+        style.radius()
     }
 }
 

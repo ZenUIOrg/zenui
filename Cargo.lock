@@ -2593,6 +2593,7 @@ dependencies = [
  "zenui-presentation",
  "zenui-render",
  "zenui-runtime",
+ "zenui-style",
  "zenui-test-support",
 ]
 

@@ -311,6 +311,8 @@ fn typed_semantics_project_registered_attributes() {
     semantics.apply_attr(AttrKey::Role, &SnapshotValue::Text(String::from("dialog")));
     semantics.apply_attr(AttrKey::Checked, &SnapshotValue::Bool(false));
     semantics.apply_attr(AttrKey::Pressed, &SnapshotValue::Bool(true));
+    semantics.apply_attr(AttrKey::Highlighted, &SnapshotValue::Bool(true));
+    semantics.apply_attr(AttrKey::Indeterminate, &SnapshotValue::Bool(true));
     semantics.apply_attr(AttrKey::Selected, &SnapshotValue::Bool(true));
     semantics.apply_attr(AttrKey::Expanded, &SnapshotValue::Bool(false));
     semantics.apply_attr(AttrKey::ReadOnly, &SnapshotValue::Bool(true));
@@ -336,6 +338,8 @@ fn typed_semantics_project_registered_attributes() {
     assert_eq!(semantics.role(), Some(Role::Dialog));
     assert_eq!(semantics.state(SnapshotState::Checked), Some(false));
     assert_eq!(semantics.state(SnapshotState::Pressed), Some(true));
+    assert_eq!(semantics.state(SnapshotState::Highlighted), Some(true));
+    assert_eq!(semantics.state(SnapshotState::Indeterminate), Some(true));
     assert_eq!(semantics.state(SnapshotState::Selected), Some(true));
     assert_eq!(semantics.state(SnapshotState::Expanded), Some(false));
     assert_eq!(semantics.state(SnapshotState::ReadOnly), Some(true));

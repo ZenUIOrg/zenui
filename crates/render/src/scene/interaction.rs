@@ -6,21 +6,26 @@
 use std::sync::Arc;
 
 use zenui_presentation::NodeId;
+use zenui_style::theme::Theme;
 
 /// 宿主拥有的呈现环境；不属于 presentation snapshot。
 ///
 /// `Default` 表示没有指针、指针输入方式，滚动偏移为 0，文本缩放 100%：
-/// hover 与 active 都不命中。滚动偏移是每个窗口 activation 持续的呈现状态，
-/// 不随指针瞬态清除。文本缩放只影响文本与由字号派生的几何，不改变显示 DPI。
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// hover、active 与 drag-over 都不命中，主题为浅色外观。滚动偏移是每个窗口
+/// activation 持续的呈现状态，不随指针瞬态清除。文本缩放只影响文本与由字号
+/// 派生的几何，不改变显示 DPI。主题提供 class token 解析的取值集合；它不
+/// 驱动 `dark:` 条件，后者仍读取快照外观。
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SceneEnv {
     hovered: Option<NodeId>,
     pressed: Option<NodeId>,
+    drag_over: Option<NodeId>,
     focus_visible: bool,
     scroll_offset: i32,
     text_scale_percent: u16,
     high_contrast: bool,
     env_generation: u64,
+    theme: Theme,
 }
 
 impl Default for SceneEnv {
@@ -28,11 +33,13 @@ impl Default for SceneEnv {
         Self {
             hovered: None,
             pressed: None,
+            drag_over: None,
             focus_visible: false,
             scroll_offset: 0,
             text_scale_percent: 100,
             high_contrast: false,
             env_generation: 0,
+            theme: Theme::light(),
         }
     }
 }
@@ -47,6 +54,12 @@ impl SceneEnv {
     /// 指针当前按住的节点。
     pub const fn with_pressed(mut self, node: Option<NodeId>) -> Self {
         self.pressed = node;
+        self
+    }
+
+    /// 当前拖放目标节点；`drag-over:` 条件只对它本身成立。
+    pub const fn with_drag_over(mut self, node: Option<NodeId>) -> Self {
+        self.drag_over = node;
         self
     }
 
@@ -77,28 +90,39 @@ impl SceneEnv {
         self
     }
 
+    /// class token 解析使用的主题；宿主驱动的 light/dark/高对比度取值集合。
+    pub fn with_theme(mut self, theme: Theme) -> Self {
+        self.theme = theme;
+        self
+    }
+
     /// 当前悬停的节点。
-    pub const fn hovered(self) -> Option<NodeId> {
+    pub const fn hovered(&self) -> Option<NodeId> {
         self.hovered
     }
 
     /// 当前按住的节点。
-    pub const fn pressed(self) -> Option<NodeId> {
+    pub const fn pressed(&self) -> Option<NodeId> {
         self.pressed
     }
 
+    /// 当前拖放目标节点。
+    pub const fn drag_over(&self) -> Option<NodeId> {
+        self.drag_over
+    }
+
     /// 焦点是否来自键盘输入。
-    pub const fn focus_visible(self) -> bool {
+    pub const fn focus_visible(&self) -> bool {
         self.focus_visible
     }
 
     /// 宿主请求的滚动偏移；场景构建前可能超出内容范围。
-    pub const fn scroll_offset(self) -> i32 {
+    pub const fn scroll_offset(&self) -> i32 {
         self.scroll_offset
     }
 
     /// 辅助功能文本缩放百分比。
-    pub const fn text_scale_percent(self) -> u16 {
+    pub const fn text_scale_percent(&self) -> u16 {
         self.text_scale_percent
     }
 
@@ -109,7 +133,7 @@ impl SceneEnv {
     }
 
     /// 本窗口的系统高对比度状态。
-    pub const fn high_contrast(self) -> bool {
+    pub const fn high_contrast(&self) -> bool {
         self.high_contrast
     }
 
@@ -121,8 +145,13 @@ impl SceneEnv {
     }
 
     /// 本窗口的环境代际。
-    pub const fn env_generation(self) -> u64 {
+    pub const fn env_generation(&self) -> u64 {
         self.env_generation
+    }
+
+    /// class token 解析使用的主题。
+    pub const fn theme(&self) -> &Theme {
+        &self.theme
     }
 }
 

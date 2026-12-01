@@ -1,6 +1,8 @@
 #![allow(dead_code, unused_braces)]
 
 use zenui::prelude::*;
+use zenui::style::theme::Theme;
+use zenui::style::token::{ColorToken, TokenId, TokenValue};
 use zenui_demo::*;
 use zenui_render::{
     Damage, GpuContext, GpuRenderer, InteractionPaths, PaintCache, PaintStats, RenderError,
@@ -57,9 +59,45 @@ fn context() -> Option<GpuContext> {
     }
 }
 
+/// 与 `TEST_PALETTE` 一致的 class token 主题；class 颜色与 intrinsic 视觉
+/// 在测试里使用同一组饱和颜色。
+fn test_theme() -> Theme {
+    let mut theme = Theme::light();
+    let mut set = |token, rgba| {
+        theme
+            .set(TokenId::Color(token), TokenValue::Color(rgba))
+            .expect("a color value fits a color token");
+    };
+    set(ColorToken::Surface, TEST_PALETTE.surface);
+    set(ColorToken::Muted, TEST_PALETTE.control);
+    set(ColorToken::MutedHover, TEST_PALETTE.control_hover);
+    set(ColorToken::MutedPressed, TEST_PALETTE.control_pressed);
+    set(ColorToken::Primary, TEST_PALETTE.accent);
+    set(ColorToken::PrimaryHover, TEST_PALETTE.accent_hover);
+    set(ColorToken::PrimaryPressed, TEST_PALETTE.accent_pressed);
+    set(ColorToken::Foreground, TEST_PALETTE.text);
+    set(ColorToken::MutedForeground, TEST_PALETTE.text_muted);
+    set(ColorToken::PrimaryForeground, TEST_PALETTE.text_inverse);
+    set(ColorToken::DisabledForeground, TEST_PALETTE.text_disabled);
+    set(ColorToken::Border, TEST_PALETTE.border);
+    set(ColorToken::Destructive, TEST_PALETTE.danger);
+    set(ColorToken::DestructiveHover, TEST_PALETTE.danger_hover);
+    theme
+}
+
+fn test_env() -> SceneEnv {
+    SceneEnv::default().with_theme(test_theme())
+}
+
 fn scene(snapshot: &PresentationSnapshot, width: f32, height: f32, scale: f32) -> Scene {
     let viewport = Viewport::new(width, height, scale).expect("viewport");
-    Scene::build(snapshot, viewport).expect("scene")
+    Scene::build_with(
+        snapshot,
+        viewport,
+        &test_env(),
+        &InteractionPaths::default(),
+    )
+    .expect("scene")
 }
 
 fn by_text(snapshot: &PresentationSnapshot, tag: &str, text: &str) -> NodeId {
@@ -480,6 +518,78 @@ fn class_paint_renders_background_text_border_radius_and_opacity() {
 }
 
 #[test]
+fn side_borders_border_style_and_full_radius_paint() {
+    let Some(context) = context() else {
+        return;
+    };
+    let mut app = Runtime::new();
+    app.mount(|| {
+        view! {
+            <view class="flex-col">
+                <view
+                    aria:label="sides"
+                    class="bg-control border-t-2 border-l"
+                    style:width={once(px(80.0))}
+                    style:height={once(px(40.0))}
+                />
+                <view
+                    aria:label="none"
+                    class="bg-control border-2 border-none"
+                    style:width={once(px(80.0))}
+                    style:height={once(px(40.0))}
+                />
+                <view
+                    aria:label="pill"
+                    class="bg-control rounded-full"
+                    style:width={once(px(80.0))}
+                    style:height={once(px(40.0))}
+                />
+            </view>
+        }
+    })
+    .expect("mount");
+    let snapshot = app.presentation().expect("snapshot");
+    let scene = scene(&snapshot, 120.0, 160.0, 1.0);
+    let pixels = render(&context, &scene, wgpu::TextureFormat::Bgra8Unorm, 120, 160);
+    let rect = |label: &str| {
+        scene
+            .node(snapshot.find_label(label).expect(label).id())
+            .expect(label)
+            .rect()
+    };
+
+    let sides = rect("sides");
+    let top = pixels.at((sides.x + 40.0) as u32, (sides.y + 1.0) as u32);
+    let left = pixels.at(sides.x as u32, (sides.y + 20.0) as u32);
+    let bottom = pixels.at((sides.x + 40.0) as u32, (sides.y + 39.0) as u32);
+    assert_eq!(top, [0, 0, 0, 255], "border-t-2 paints the top edge");
+    assert_eq!(left, [0, 0, 0, 255], "border-l paints the left edge");
+    assert_eq!(
+        bottom, RED_BGRA,
+        "an undeclared side keeps the intrinsic width (zero for a container)"
+    );
+
+    let none = rect("none");
+    assert_eq!(
+        pixels.at((none.x + 1.0) as u32, (none.y + 1.0) as u32),
+        RED_BGRA,
+        "border-none suppresses every border edge"
+    );
+
+    let pill = rect("pill");
+    assert_eq!(
+        pixels.at((pill.x + 1.0) as u32, (pill.y + 1.0) as u32),
+        GREEN_BGRA,
+        "rounded-full clips the box corner back to the container surface"
+    );
+    assert_eq!(
+        pixels.at((pill.x + 40.0) as u32, (pill.y + 20.0) as u32),
+        RED_BGRA,
+        "the pill center stays filled"
+    );
+}
+
+#[test]
 fn text_classes_render_at_both_scales_without_clipping() {
     let Some(context) = context() else {
         return;
@@ -562,23 +672,21 @@ fn hovering_and_pressing_a_control_change_its_pixels() {
     let plain = Scene::build_with(
         &snapshot,
         viewport(),
-        &SceneEnv::default(),
+        &test_env(),
         &zenui_render::InteractionPaths::default(),
     )
     .expect("scene");
     let hovered = Scene::build_with(
         &snapshot,
         viewport(),
-        &SceneEnv::default().with_hovered(Some(id)),
+        &test_env().with_hovered(Some(id)),
         &zenui_render::InteractionPaths::default(),
     )
     .expect("scene");
     let pressed = Scene::build_with(
         &snapshot,
         viewport(),
-        &SceneEnv::default()
-            .with_hovered(Some(id))
-            .with_pressed(Some(id)),
+        &test_env().with_hovered(Some(id)).with_pressed(Some(id)),
         &zenui_render::InteractionPaths::default(),
     )
     .expect("scene");
@@ -729,7 +837,7 @@ fn the_scrollbar_thumb_paints_at_top_middle_and_bottom_at_both_scales() {
             let scene = Scene::build_with(
                 &snapshot,
                 viewport,
-                &SceneEnv::default().with_scroll_offset(offset),
+                &test_env().with_scroll_offset(offset),
                 &zenui_render::InteractionPaths::default(),
             )
             .expect("scene");
@@ -925,7 +1033,7 @@ fn partial_record_repaints_match_full_repaints_for_text_and_insertion() {
         app.focus("What needs to be done?")
             .expect("focus the draft");
         let viewport = Viewport::new(900.0, 700.0, 1.0).expect("viewport");
-        let env = SceneEnv::default();
+        let env = test_env();
         let paths = InteractionPaths::default();
         let mut layout = SceneCache::new();
         let mut paint = PaintCache::new();
@@ -1040,14 +1148,8 @@ fn partial_record_repaints_match_full_repaints_for_scroll_and_caret() {
         );
         let update = app.presentation_update().expect("the update");
         let snapshot = update.snapshot().clone();
-        let visible = Scene::build_cached(
-            &snapshot,
-            viewport,
-            &SceneEnv::default(),
-            &paths,
-            &mut layout,
-        )
-        .expect("the first scene");
+        let visible = Scene::build_cached(&snapshot, viewport, &test_env(), &paths, &mut layout)
+            .expect("the first scene");
         let (visible_pixels, visible_stats, _) = render_pair(
             &context,
             &mut renderer,
@@ -1061,14 +1163,8 @@ fn partial_record_repaints_match_full_repaints_for_scroll_and_caret() {
         assert!(visible.scrollbar().is_some(), "the content overflows");
 
         // caret 闪烁：只有 caret 矩形进入 damage，记录不重建。
-        let mut hidden = Scene::build_cached(
-            &snapshot,
-            viewport,
-            &SceneEnv::default(),
-            &paths,
-            &mut layout,
-        )
-        .expect("the same scene");
+        let mut hidden = Scene::build_cached(&snapshot, viewport, &test_env(), &paths, &mut layout)
+            .expect("the same scene");
         hidden.set_caret_visible(false);
         let (hidden_pixels, hidden_stats, _) = render_pair(
             &context,
@@ -1095,7 +1191,7 @@ fn partial_record_repaints_match_full_repaints_for_scroll_and_caret() {
         let mut scrolled = Scene::build_cached(
             &snapshot,
             viewport,
-            &SceneEnv::default().with_scroll_offset(37),
+            &test_env().with_scroll_offset(37),
             &paths,
             &mut layout,
         )

@@ -96,6 +96,13 @@ pub struct Theme {
     values: [Option<TokenValue>; TOKEN_COUNT],
 }
 
+impl Default for Theme {
+    /// 浅色外观；这是没有宿主主题输入时的默认取值集合。
+    fn default() -> Self {
+        Self::light()
+    }
+}
+
 impl Theme {
     /// 浅色外观：使用 token 登记的基础值。
     pub fn light() -> Self {

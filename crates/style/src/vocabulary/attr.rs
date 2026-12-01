@@ -6,7 +6,9 @@ use super::{UnknownName, VocabularyEntry, VocabularyKind};
 ///
 /// 当前渲染器读取 `value`、`checked`、`disabled`、`role`、`id`、`type`，以及作为
 /// 辅助技术名称与按下状态的 `label`、`pressed`；后两者继续接受旧名 `aria:label`、
-/// `aria:pressed`。其余键为类型化语义预留，当前没有消费者。
+/// `aria:pressed`。场景的 class 条件读取 `highlighted`、`indeterminate`、
+/// `selected`、`expanded`、`read-only` 与 `invalid` 投影出的类型化状态；其余键
+/// 投影为类型化语义，class 条件当前不读取它们。
 ///
 /// `class`、`style:*`、组件 props 与 `on:*` 事件不属于属性键：class 有独立的 token
 /// 词表，`style:*` 由宏按属性名类型检查，事件由 [`EventKey`](super::EventKey) 登记。
@@ -28,16 +30,20 @@ pub enum AttrKey {
     Label,
     /// 按下的语义状态；旧名 `aria:pressed` 仍被接受。
     Pressed,
+    /// 高亮状态；列表、菜单的键盘选中项或指针高亮项。
+    Highlighted,
+    /// 部分选中状态；复选框的第三态。
+    Indeterminate,
     /// 选中状态；用于列表项、标签等复合控件。
     Selected,
     /// 展开状态；用于树项、菜单与折叠区域。
     Expanded,
     /// 只读状态；值可读取但不可编辑。
     ReadOnly,
-    /// 必填状态。
-    Required,
     /// 输入无效；具体错误文本由其他名称来源表达。
     Invalid,
+    /// 必填状态。
+    Required,
     /// 值范围下界。
     ValueMin,
     /// 值范围上界。
@@ -68,11 +74,13 @@ pub const ATTR_KEYS: &[VocabularyEntry<AttrKey>] = &[
     VocabularyEntry::new(AttrKey::Type, "type"),
     VocabularyEntry::with_aliases(AttrKey::Label, "label", &["aria:label"]),
     VocabularyEntry::with_aliases(AttrKey::Pressed, "pressed", &["aria:pressed"]),
+    VocabularyEntry::new(AttrKey::Highlighted, "highlighted"),
+    VocabularyEntry::new(AttrKey::Indeterminate, "indeterminate"),
     VocabularyEntry::new(AttrKey::Selected, "selected"),
     VocabularyEntry::new(AttrKey::Expanded, "expanded"),
     VocabularyEntry::new(AttrKey::ReadOnly, "read-only"),
-    VocabularyEntry::new(AttrKey::Required, "required"),
     VocabularyEntry::new(AttrKey::Invalid, "invalid"),
+    VocabularyEntry::new(AttrKey::Required, "required"),
     VocabularyEntry::new(AttrKey::ValueMin, "value-min"),
     VocabularyEntry::new(AttrKey::ValueMax, "value-max"),
     VocabularyEntry::new(AttrKey::Level, "level"),
