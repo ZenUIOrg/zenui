@@ -823,6 +823,7 @@ impl Runtime {
                         focused: None,
                         focused_id: None,
                         focused_tag: None,
+                        focus_scopes: Vec::new(),
                         settle_before: None,
                         revision: 0,
                         snapshot: RefCell::new(None),
@@ -1616,7 +1617,13 @@ impl Runtime {
             if !with_state(|state| state.window_live_in_tree(window)) {
                 return Err(WindowError::Stale);
             }
-            let tree = with_state(|state| state.trees.remove(&TreeSlot::Window(window.key)));
+            let tree = with_state(|state| {
+                state
+                    .modal_cache
+                    .borrow_mut()
+                    .remove(&TreeSlot::Window(window.key));
+                state.trees.remove(&TreeSlot::Window(window.key))
+            });
             let Some(MountedTree { mut nodes, .. }) = tree else {
                 return Err(WindowError::Stale);
             };

@@ -238,6 +238,7 @@ fn attr_key_tokens(key: AttrKey) -> TokenStream {
         AttrKey::Id => quote! { Id },
         AttrKey::Type => quote! { Type },
         AttrKey::Name => quote! { Name },
+        AttrKey::TabIndex => quote! { TabIndex },
         AttrKey::Label => quote! { Label },
         AttrKey::Pressed => quote! { Pressed },
         AttrKey::Highlighted => quote! { Highlighted },
@@ -256,6 +257,7 @@ fn attr_key_tokens(key: AttrKey) -> TokenStream {
         AttrKey::Controls => quote! { Controls },
         AttrKey::ActiveDescendant => quote! { ActiveDescendant },
         AttrKey::Anchor => quote! { Anchor },
+        AttrKey::Modal => quote! { Modal },
         AttrKey::Open => quote! { Open },
         AttrKey::Side => quote! { Side },
         AttrKey::Align => quote! { Align },
@@ -936,7 +938,8 @@ fn lower_semantic(
         | AttrKey::Expanded
         | AttrKey::ReadOnly
         | AttrKey::Required
-        | AttrKey::Invalid => {
+        | AttrKey::Invalid
+        | AttrKey::Modal => {
             let key_tokens = attr_key_tokens(key);
             if let Some(literal) = bool_literal(expression) {
                 // 裸布尔与数据属性一致：显式 once 保留“快照”语义。
@@ -1004,6 +1007,7 @@ fn lower_semantic(
         | AttrKey::Id
         | AttrKey::Type
         | AttrKey::Name
+        | AttrKey::TabIndex
         | AttrKey::Open
         | AttrKey::Side
         | AttrKey::Align

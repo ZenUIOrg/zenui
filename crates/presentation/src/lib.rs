@@ -1415,6 +1415,7 @@ impl SnapshotSemantics {
             AttrKey::ReadOnly => self.set_state(SnapshotState::ReadOnly, value),
             AttrKey::Required => self.set_state(SnapshotState::Required, value),
             AttrKey::Invalid => self.set_state(SnapshotState::Invalid, value),
+            AttrKey::Modal => self.set_state(SnapshotState::Modal, value),
             AttrKey::Orientation => {
                 let orientation = value.as_text().and_then(|text| match text {
                     "horizontal" => Some(SnapshotOrientation::Horizontal),
@@ -1442,12 +1443,14 @@ impl SnapshotSemantics {
             | AttrKey::Controls
             | AttrKey::ActiveDescendant
             | AttrKey::Anchor => {}
-            // 数据属性不产生语义；overlay 放置键与图标名称由场景读取快照属性列表。
+            // 数据属性不产生语义；overlay 放置键、图标名称与 tab 顺序由
+            // 消费者读取快照属性列表。
             AttrKey::Value
             | AttrKey::Disabled
             | AttrKey::Id
             | AttrKey::Type
             | AttrKey::Name
+            | AttrKey::TabIndex
             | AttrKey::Open
             | AttrKey::Side
             | AttrKey::Align
@@ -1468,6 +1471,17 @@ impl SnapshotSemantics {
             .relations
             .get_or_insert_with(SnapshotRelations::default)
             .set_node(key, target);
+    }
+
+    /// runtime 专用：清除一条已提交关系语义。
+    ///
+    /// 动态 active descendant 由能力接管后，失效目标必须清除而不是回退到
+    /// 同键的静态关系；没有关系句柄时是静默无操作。
+    #[doc(hidden)]
+    pub fn clear_relation_node(&mut self, key: AttrKey) {
+        if let Some(relations) = self.rich_mut().relations.as_mut() {
+            relations.clear_node(key);
+        }
     }
 
     fn rich_mut(&mut self) -> &mut SnapshotRichSemantics {
@@ -1544,6 +1558,8 @@ pub enum SnapshotState {
     Required,
     /// 无效状态。
     Invalid,
+    /// 模态焦点作用域；`dialog`/`alertdialog` 上的 `modal` 属性投影到这里。
+    Modal,
 }
 
 impl SnapshotState {
@@ -1558,13 +1574,14 @@ impl SnapshotState {
             Self::ReadOnly => 6,
             Self::Required => 7,
             Self::Invalid => 8,
+            Self::Modal => 9,
         }
     }
 }
 
 /// 三态状态的存储；每项独立，缺省与 `Some(false)` 不同。
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-struct SnapshotStates([Option<bool>; 9]);
+struct SnapshotStates([Option<bool>; 10]);
 
 impl SnapshotStates {
     fn get(self, state: SnapshotState) -> Option<bool> {
@@ -1671,6 +1688,18 @@ impl SnapshotRelations {
             _ => return,
         };
         *slot = Some(target);
+    }
+
+    fn clear_node(&mut self, key: AttrKey) {
+        let slot = match key {
+            AttrKey::LabelledBy => &mut self.labelled_by,
+            AttrKey::DescribedBy => &mut self.described_by,
+            AttrKey::Controls => &mut self.controls,
+            AttrKey::ActiveDescendant => &mut self.active_descendant,
+            AttrKey::Anchor => &mut self.anchor,
+            _ => return,
+        };
+        *slot = None;
     }
 }
 

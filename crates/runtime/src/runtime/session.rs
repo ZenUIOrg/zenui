@@ -161,7 +161,10 @@ impl Runtime {
             // 无窗口根挂载没有逐窗口 close 路径；会话结束时它同样随应用
             // owner 释放。先释放节点，再释放 owner，保持与窗口关闭相同的
             // 子 owner 先于父 owner 的顺序。
-            let root = with_state(|state| state.trees.remove(&TreeSlot::Root));
+            let root = with_state(|state| {
+                state.modal_cache.borrow_mut().remove(&TreeSlot::Root);
+                state.trees.remove(&TreeSlot::Root)
+            });
             if let Some(MountedTree { mut nodes, .. }) = root {
                 self.release_nodes(&mut nodes);
                 with_state(|state| state.drop_tree_binding_table(TreeSlot::Root));

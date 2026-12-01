@@ -38,6 +38,7 @@
 - [从空目录开始](guide/从空目录开始.md)：在仓库外复制模板或使用 git 依赖，准备 Windows 构建环境、运行第一个窗口并生成 release exe。
 - [界面与组件](guide/界面与组件.md)：组件、属性、条件、列表和 `view!`。
 - [元素引用与组件能力](guide/元素引用与组件能力.md)：`ElementRef` 的生命周期、`ref` 绑定、焦点/滚动/锚点能力、关系语义与失效错误。
+- [焦点与作用域](guide/焦点与作用域.md)：Tab 顺序与跳过、模态焦点作用域与背景 inert、焦点恢复、roving focus/typeahead 与 active descendant。
 - [数据与更新](guide/数据与更新.md)：Signal、Memo、Store、Field 和异步边界。
 - [窗口与任务](guide/窗口与任务.md)：窗口实例、关闭确认、对话框和任务归属。
 - [样式与输入](guide/样式与输入.md)：静态 class、typed style、文本编辑和 IME。

@@ -612,6 +612,10 @@ impl Host {
         if !self.window_accepts_host_input(window) {
             return;
         }
+        // 模态作用域锁住窗口级滚动；失效窗口按不可滚动处理。
+        if self.runtime.has_modal_scope_in(window.ctx).unwrap_or(true) {
+            return;
+        }
         let Some(scene) = window.scene.as_ref() else {
             return;
         };

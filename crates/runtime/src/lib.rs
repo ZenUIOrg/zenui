@@ -20,6 +20,7 @@ pub mod file_dialog;
 pub mod menu;
 mod node;
 pub mod owner;
+pub mod roving;
 pub mod runtime;
 pub mod session;
 pub mod signal;
@@ -46,6 +47,9 @@ pub use menu::{
     MenuShortcut, MenuSpec, MenuStateError, ShortcutError, ShortcutKey, Submenu,
 };
 pub use owner::{CreationError, MountCx, Owner, mount_cx};
+pub use roving::{
+    RovingFocus, RovingMemory, RovingMove, RovingOrientation, Typeahead, TypeaheadItem,
+};
 pub use runtime::{
     ContextMenuError, ContextMenuReport, EventSource, EventTarget, FocusInfo, Intent,
     IntentPayload, MemoryReport, Modifiers, NON_WINDOWED_FOR_WARN_ROWS, NodeContextMenuRequest,

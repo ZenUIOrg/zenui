@@ -37,6 +37,11 @@ pub(crate) enum CapabilityCommand {
     Blur(NodeId),
     CapturePointer(NodeId),
     ReleasePointer(NodeId),
+    /// 设置或清除控件的动态 active descendant；`target` 与 owner 同树。
+    SetActiveDescendant {
+        owner: NodeId,
+        target: Option<NodeId>,
+    },
 }
 
 /// 一个引用同时绑定的存活元素上限；超过让挂载显式失败，避免无界增长。

@@ -246,6 +246,12 @@ impl<'a> TestWindow<'a> {
         if let Some(path) = path {
             input = input.with_hit_path(Some(path));
         }
+        if let Some(window) = self.window_ctx() {
+            input = input.with_window(zenui::WindowTarget::new(
+                window.runtime_id(),
+                window.activation_id(),
+            ));
+        }
         let report = self.app.runtime_mut().dispatch_wheel(input)?;
         self.app.settle()?;
         Ok(report)

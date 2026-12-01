@@ -56,6 +56,8 @@ pub enum NodeOperation {
     CapturePointer,
     /// 释放该元素持有的指针捕获；没有捕获时是静默无操作。
     ReleasePointer,
+    /// 设置或清除控件的动态 active descendant。
+    SetActiveDescendant,
 }
 
 impl NodeOperation {
@@ -84,6 +86,7 @@ impl NodeOperation {
             Self::Redo => "redo",
             Self::CapturePointer => "capture pointer",
             Self::ReleasePointer => "release pointer",
+            Self::SetActiveDescendant => "set active descendant",
         }
     }
 }
@@ -101,6 +104,9 @@ pub enum DispatchError {
     Hidden(NodeId),
     /// 元素所属窗口正在等待关闭确认，输入已挂起。
     Suspended(NodeId),
+    /// 元素位于当前 topmost 模态作用域之外；背景子树对焦点、指针、
+    /// 键盘与 UIA 动作都不接受目标级操作。
+    Inert(NodeId),
     /// 元素仍然存在，但不接受该操作：缺少事件 handler、不是文本输入或不可聚焦。
     WrongKind {
         /// 被派发的节点。
@@ -140,6 +146,9 @@ impl fmt::Display for DispatchError {
                     f,
                     "node {node:?} belongs to a window awaiting close confirmation"
                 )
+            }
+            Self::Inert(node) => {
+                write!(f, "node {node:?} is inert behind a modal focus scope")
             }
             Self::WrongKind { node, operation } => {
                 write!(f, "node {node:?} does not accept {}", operation.as_str())

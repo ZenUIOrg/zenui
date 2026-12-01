@@ -11,6 +11,7 @@ mod event_routing;
 mod file_drop;
 mod focus;
 mod focus_recycling;
+mod focus_scope;
 mod intent;
 mod keyboard;
 mod press;

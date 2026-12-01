@@ -5,10 +5,10 @@ use super::{UnknownName, VocabularyEntry, VocabularyKind};
 /// 元素的数据与语义属性键。
 ///
 /// [`AttrKey::is_data`] 的键留在呈现快照的属性列表里：`value`、`checked`、
-/// `disabled`、`id`、`type`、`name` 与 `overlay` 放置键（`open`、`side`、
-/// `align`、`offset`、`collision`、`anchor-x`、`anchor-y`）。其余键是语义属性，
-/// 只经类型化值进入 `SnapshotSemantics`；`label` 与 `pressed` 继续接受旧名
-/// `aria:label`、`aria:pressed`，但旧名只影响宏输入，不改变快照的属性列表。
+/// `disabled`、`id`、`type`、`name`、`tab-index` 与 `overlay` 放置键（`open`、
+/// `side`、`align`、`offset`、`collision`、`anchor-x`、`anchor-y`）。其余键是
+/// 语义属性，只经类型化值进入 `SnapshotSemantics`；`label` 与 `pressed` 继续
+/// 接受旧名 `aria:label`、`aria:pressed`，但旧名只影响宏输入，不改变快照的属性列表。
 ///
 /// 场景的 class 条件读取 `highlighted`、`indeterminate`、`selected`、
 /// `expanded`、`read-only` 与 `invalid` 投影出的类型化状态；其余语义键
@@ -35,6 +35,9 @@ pub enum AttrKey {
     /// 只有 `name` 是这个键的规范拼写；它不承担辅助技术名称，后者是
     /// [`AttrKey::Label`] 的 `label`。
     Name,
+    /// 显式 Tab 顺序与跳过：文本整数按数值排在自然顺序之前，负值或
+    /// `false` 跳过 Tab 遍历（仍可程序化聚焦）。
+    TabIndex,
     /// 辅助技术名称；旧名 `aria:label` 仍被接受。
     Label,
     /// 按下的语义状态；旧名 `aria:pressed` 仍被接受。
@@ -71,6 +74,9 @@ pub enum AttrKey {
     ActiveDescendant,
     /// 锚点关系；指向 overlay 或 popup 的定位元素。
     Anchor,
+    /// 模态焦点作用域：`dialog`/`alertdialog` 上的 `modal={true}` 打开一个
+    /// 模态 scope，背景子树进入 inert。
+    Modal,
     /// overlay 是否打开；关闭时子树不进入场景。
     Open,
     /// overlay 放置边；`top`、`bottom`、`left` 或 `right`。
@@ -96,6 +102,7 @@ pub const ATTR_KEYS: &[VocabularyEntry<AttrKey>] = &[
     VocabularyEntry::new(AttrKey::Id, "id"),
     VocabularyEntry::new(AttrKey::Type, "type"),
     VocabularyEntry::new(AttrKey::Name, "name"),
+    VocabularyEntry::new(AttrKey::TabIndex, "tab-index"),
     VocabularyEntry::with_aliases(AttrKey::Label, "label", &["aria:label"]),
     VocabularyEntry::with_aliases(AttrKey::Pressed, "pressed", &["aria:pressed"]),
     VocabularyEntry::new(AttrKey::Highlighted, "highlighted"),
@@ -114,6 +121,7 @@ pub const ATTR_KEYS: &[VocabularyEntry<AttrKey>] = &[
     VocabularyEntry::new(AttrKey::Controls, "controls"),
     VocabularyEntry::new(AttrKey::ActiveDescendant, "active-descendant"),
     VocabularyEntry::new(AttrKey::Anchor, "anchor"),
+    VocabularyEntry::new(AttrKey::Modal, "modal"),
     VocabularyEntry::new(AttrKey::Open, "open"),
     VocabularyEntry::new(AttrKey::Side, "side"),
     VocabularyEntry::new(AttrKey::Align, "align"),
@@ -148,6 +156,7 @@ impl AttrKey {
                 | Self::Id
                 | Self::Type
                 | Self::Name
+                | Self::TabIndex
                 | Self::Open
                 | Self::Side
                 | Self::Align
@@ -158,7 +167,7 @@ impl AttrKey {
         )
     }
 
-    /// 语义属性：角色、名称、状态、方向、层级、值范围与关系。
+    /// 语义属性：角色、名称、状态、方向、层级、值范围、关系与模态声明。
     ///
     /// 语义属性在视图计划里使用独立的类型化值形状，只投影进
     /// `SnapshotSemantics`；呈现快照的属性列表不发布它们。

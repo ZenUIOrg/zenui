@@ -1097,6 +1097,7 @@ impl State {
             capability_drain_active: false,
             settlement_capabilities: 0,
             pending_scroll_requests: BTreeMap::new(),
+            modal_cache: RefCell::new(BTreeMap::new()),
             pointer: pointer::PointerState::default(),
             memo_deps: crate::runtime::memo_deps::MemoDepsArena::new(),
             memo_panics: BTreeMap::new(),
@@ -1246,6 +1247,8 @@ impl State {
                 children: Vec::new(),
                 element_ref: None,
                 ref_relations: false,
+                active_descendant: None,
+                active_descendant_dynamic: false,
             };
         }
         self.free_elements.push(slot);
@@ -1270,6 +1273,9 @@ impl State {
 
     /// 取走指定窗口的树供刷新使用。
     pub(super) fn take_tree(&mut self, key: TreeSlot) -> Option<MountedTree> {
+        // 模态根按 revision 缓存；树在刷新期间离场时槽位可能被复用，
+        // 缓存必须一起失效，重新放入后从新 revision 重算。
+        self.modal_cache.borrow_mut().remove(&key);
         self.trees.remove(&key)
     }
 
@@ -2487,6 +2493,12 @@ impl State {
         };
         match self.tree_for_element(element) {
             Some(key) if self.tree_is_visible(key) => {
+                // 模态背景不接收任何目标级操作：焦点、指针、键盘与 UIA
+                // 动作都在解析目标时统一拒绝。恢复路径按槽位直接写焦点，
+                // 不经过这里。
+                if self.element_is_inert(element) {
+                    return Err(DispatchError::Inert(node));
+                }
                 if allow_suspended || self.element_accepts_input(element) {
                     Ok(element)
                 } else {
@@ -2509,15 +2521,6 @@ impl State {
     /// 同一份结果，不再按标签字符串重新判断。
     pub(super) fn element_is_inherently_focusable(&self, element: usize) -> bool {
         self.element_semantics(element).focusable()
-    }
-
-    /// Tab/方向键共用的确定性前序：控件先于自己的子树，Show 只看活动分支，For 按业务顺序。
-    pub(super) fn focus_order(&self, key: TreeSlot) -> Vec<usize> {
-        let mut order = Vec::new();
-        if let Some(tree) = self.tree(key) {
-            collect_focusable(self, &tree.nodes, &mut order);
-        }
-        order
     }
 
     /// 结算快照包含旧一代的全部挂载元素；某个控件当时禁用、本帧重新启用时仍可接任。
