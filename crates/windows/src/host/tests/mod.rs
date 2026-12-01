@@ -28,8 +28,8 @@ use windows::Win32::System::Ole::{
 };
 use windows::Win32::System::Variant::VARIANT;
 use windows::Win32::UI::Accessibility::{
-    IInvokeProvider, IRawElementProviderFragment, IRawElementProviderSimple, IScrollProvider,
-    ITextProvider, ITextRangeProvider, IToggleProvider, IValueProvider,
+    IInvokeProvider, IRawElementProviderFragment, IRawElementProviderSimple, IScrollItemProvider,
+    IScrollProvider, ITextProvider, ITextRangeProvider, IToggleProvider, IValueProvider,
     NavigateDirection_FirstChild, NavigateDirection_NextSibling,
     ProviderOptions_ServerSideProvider, ScrollAmount, ScrollAmount_LargeDecrement,
     ScrollAmount_LargeIncrement, ScrollAmount_NoAmount, ScrollAmount_SmallDecrement,
@@ -61,6 +61,7 @@ mod ime;
 mod input;
 mod lifecycle_window;
 mod menu_tray_dialog;
+mod nested_scroll;
 mod node_context_menu;
 mod pointer;
 mod preferences;

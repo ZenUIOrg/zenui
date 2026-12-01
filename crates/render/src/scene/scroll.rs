@@ -1,0 +1,591 @@
+//! 嵌套滚动容器：每容器偏移、裁剪几何、内容范围与滚动条计划。
+//!
+//! 偏移是宿主拥有的呈现环境输入，按 NodeId 随 `SceneEnv` 进入场景；场景在
+//! 构建时把每个请求夹到 `[0, max]` 并通过 [`ScrollContainer`] 报告实际值。
+//! 内容范围在发射前由一次纯布局测量得出：布局与滚动偏移无关，测量只读
+//! Taffy 几何，不运行整形，也不改变 Node ID。
+//!
+//! 每个轴独立：`visible` 不裁剪也不滚动；`hidden` 裁剪但不可滚动；
+//! `scroll` 与 `auto` 裁剪且可滚动。内层裁剪容器把它自己的溢出藏在外层
+//! 内容范围之外，因此外层的滚动范围只包含未被内层裁掉的部分。
+//!
+//! 覆盖式滚动条不是场景元素：几何由容器 padding box、内容范围、已应用偏移
+//! 与方向推导，不新增 Node ID；GPU 绘制与宿主命中读取同一份 [`Scrollbar`]。
+
+use std::collections::HashMap;
+
+use taffy::NodeId as TaffyNodeId;
+use zenui_presentation::NodeId;
+use zenui_style::{Direction, Overflow};
+
+use crate::layout::geometry::{Point, Rect, Viewport};
+use crate::paint::Scrollbar;
+
+use super::retained::RetainedLayout;
+use super::stacking::SceneLayer;
+
+/// 覆盖式滚动条的默认厚度（逻辑像素）。
+pub(super) const DEFAULT_SCROLLBAR_WIDTH: f32 = 8.0;
+
+/// 一个容器的二维滚动偏移（逻辑像素）。
+///
+/// 正 `x` 把内容向负 x 方向移动，正 `y` 把内容向上移动。偏移是宿主呈现
+/// 状态，不进入快照、不进入业务 Signal，也不改变 Node ID。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub struct ScrollOffset {
+    x: i32,
+    y: i32,
+}
+
+impl ScrollOffset {
+    /// 零偏移。
+    pub const ZERO: Self = Self { x: 0, y: 0 };
+
+    /// 由水平与垂直偏移构造。
+    pub const fn new(x: i32, y: i32) -> Self {
+        Self { x, y }
+    }
+
+    /// 水平偏移。
+    pub const fn x(self) -> i32 {
+        self.x
+    }
+
+    /// 垂直偏移。
+    pub const fn y(self) -> i32 {
+        self.y
+    }
+}
+
+/// 滚动条所在的轴。
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum ScrollAxis {
+    /// 垂直滚动条，覆盖在容器行内末端。
+    Vertical,
+    /// 水平滚动条，覆盖在容器底部。
+    Horizontal,
+}
+
+impl ScrollAxis {
+    /// 滚动条厚度的方向（轨道宽或高）。
+    pub const fn is_vertical(self) -> bool {
+        matches!(self, Self::Vertical)
+    }
+}
+
+/// 一个滚动容器在本次场景中的几何与滚动度量。
+///
+/// `node` 为 `None` 表示窗口根；根的垂直滚动沿用整页模型，水平轴不滚动。
+/// 所有矩形都是已平移的场景坐标；`padding_box` 是内容实际被裁剪到的矩形。
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ScrollContainer {
+    node: Option<NodeId>,
+    border_box: Rect,
+    padding_box: Rect,
+    content_width: f32,
+    content_height: f32,
+    offset: ScrollOffset,
+    max_offset: ScrollOffset,
+    overflow_x: Overflow,
+    overflow_y: Overflow,
+    scrollbar_width: f32,
+    layer: SceneLayer,
+}
+
+impl ScrollContainer {
+    /// 容器元素身份；窗口根为 `None`。
+    pub const fn node(self) -> Option<NodeId> {
+        self.node
+    }
+
+    /// 容器边框盒（场景坐标）。
+    pub const fn border_box(self) -> Rect {
+        self.border_box
+    }
+
+    /// 内容被裁剪到的 padding box（场景坐标）。
+    pub const fn padding_box(self) -> Rect {
+        self.padding_box
+    }
+
+    /// 可滚动内容的宽度（逻辑点）；不小于 padding box 宽度。
+    pub const fn content_width(self) -> f32 {
+        self.content_width
+    }
+
+    /// 可滚动内容的高度（逻辑点）；不小于 padding box 高度。
+    pub const fn content_height(self) -> f32 {
+        self.content_height
+    }
+
+    /// 实际采用的偏移；请求值已夹到内容范围。
+    pub const fn offset(self) -> ScrollOffset {
+        self.offset
+    }
+
+    /// 每个轴的最大偏移。
+    pub const fn max_offset(self) -> ScrollOffset {
+        self.max_offset
+    }
+
+    /// 水平轴的溢出方式。
+    pub const fn overflow_x(self) -> Overflow {
+        self.overflow_x
+    }
+
+    /// 垂直轴的溢出方式。
+    pub const fn overflow_y(self) -> Overflow {
+        self.overflow_y
+    }
+
+    /// 该容器覆盖式滚动条的厚度 token 解析值；`0` 不绘制滚动条。
+    pub const fn scrollbar_width(self) -> f32 {
+        self.scrollbar_width
+    }
+
+    /// 容器在窗口中的层；overlay 层内的容器不把滚轮传给页面。
+    pub const fn layer(self) -> SceneLayer {
+        self.layer
+    }
+
+    /// 水平轴当前是否可以移动。
+    pub const fn scrollable_x(self) -> bool {
+        self.max_offset.x > 0
+    }
+
+    /// 垂直轴当前是否可以移动。
+    pub const fn scrollable_y(self) -> bool {
+        self.max_offset.y > 0
+    }
+
+    /// 水平轴是否接受用户滚动（与内容是否溢出无关）。
+    pub const fn accepts_horizontal(self) -> bool {
+        self.overflow_x.is_scrollable()
+    }
+
+    /// 垂直轴是否接受用户滚动（与内容是否溢出无关）。
+    pub const fn accepts_vertical(self) -> bool {
+        self.overflow_y.is_scrollable()
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) const fn new(
+        node: Option<NodeId>,
+        border_box: Rect,
+        padding_box: Rect,
+        content_width: f32,
+        content_height: f32,
+        offset: ScrollOffset,
+        max_offset: ScrollOffset,
+        overflow_x: Overflow,
+        overflow_y: Overflow,
+        scrollbar_width: f32,
+        layer: SceneLayer,
+    ) -> Self {
+        Self {
+            node,
+            border_box,
+            padding_box,
+            content_width,
+            content_height,
+            offset,
+            max_offset,
+            overflow_x,
+            overflow_y,
+            scrollbar_width,
+            layer,
+        }
+    }
+
+    /// 该轴的轨道页面尺寸：垂直用 padding box 高度，水平用宽度。
+    pub const fn viewport_extent(self, axis: ScrollAxis) -> f32 {
+        match axis {
+            ScrollAxis::Vertical => self.padding_box.height,
+            ScrollAxis::Horizontal => self.padding_box.width,
+        }
+    }
+
+    /// 该轴的内容范围。
+    pub const fn content_extent(self, axis: ScrollAxis) -> f32 {
+        match axis {
+            ScrollAxis::Vertical => self.content_height,
+            ScrollAxis::Horizontal => self.content_width,
+        }
+    }
+
+    /// 该轴的已应用偏移。
+    pub const fn axis_offset(self, axis: ScrollAxis) -> i32 {
+        match axis {
+            ScrollAxis::Vertical => self.offset.y,
+            ScrollAxis::Horizontal => self.offset.x,
+        }
+    }
+
+    /// 该轴的最大偏移。
+    pub const fn axis_max(self, axis: ScrollAxis) -> i32 {
+        match axis {
+            ScrollAxis::Vertical => self.max_offset.y,
+            ScrollAxis::Horizontal => self.max_offset.x,
+        }
+    }
+
+    /// 该轴是否可滚动且接受用户滚动。
+    pub const fn axis_scrollable(self, axis: ScrollAxis) -> bool {
+        match axis {
+            ScrollAxis::Vertical => self.accepts_vertical(),
+            ScrollAxis::Horizontal => self.accepts_horizontal(),
+        }
+    }
+
+    /// 把该轴偏移夹到 `[0, max]`。
+    pub fn clamp_axis(self, axis: ScrollAxis, offset: i32) -> i32 {
+        offset.clamp(0, self.axis_max(axis))
+    }
+
+    /// 把二维偏移逐轴夹到 `[0, max]`。
+    pub fn clamp(self, offset: ScrollOffset) -> ScrollOffset {
+        ScrollOffset::new(
+            self.clamp_axis(ScrollAxis::Horizontal, offset.x),
+            self.clamp_axis(ScrollAxis::Vertical, offset.y),
+        )
+    }
+}
+
+/// 发射前的滚动计划：根与每个可滚动元素容器的内容范围与夹取后的偏移。
+pub(super) struct ScrollPlan {
+    pub(super) root_content_height: f32,
+    pub(super) root_offset: i32,
+    pub(super) root_max: i32,
+    pub(super) containers: HashMap<TaffyNodeId, ContainerPlan>,
+}
+
+/// 一个元素容器的测量结果；几何仍是未平移的内容坐标。
+pub(super) struct ContainerPlan {
+    pub(super) overflow_x: Overflow,
+    pub(super) overflow_y: Overflow,
+    pub(super) scrollbar_width: f32,
+    pub(super) content_width: f32,
+    pub(super) content_height: f32,
+    pub(super) offset: ScrollOffset,
+    pub(super) max_offset: ScrollOffset,
+}
+
+impl ScrollPlan {
+    /// 该 Taffy 节点的滚动计划；不在映射中表示它不是可滚动容器。
+    pub(super) fn container(&self, node: TaffyNodeId) -> Option<&ContainerPlan> {
+        self.containers.get(&node)
+    }
+}
+
+/// 发射前测量全部滚动容器与根内容范围。
+///
+/// 布局与偏移无关：这里只读 Taffy 几何、元素解析样式和 `SceneEnv` 的请求
+/// 偏移，不运行整形，也不修改保留布局。绝对定位节点按其包含块原点测量，
+/// 与发射路径共用 `bases`。
+pub(super) fn plan(
+    layout: &RetainedLayout,
+    viewport: Viewport,
+    env: &super::SceneEnv,
+    bases: &HashMap<TaffyNodeId, TaffyNodeId>,
+) -> ScrollPlan {
+    let requested = env.scroll_offset_map();
+    let root_layout = layout
+        .tree
+        .layout(layout.root)
+        .expect("a built layout has root geometry");
+    let root_content_height = root_layout.size.height.max(viewport.height());
+    let root_max = (root_content_height - viewport.height()).max(0.0) as i32;
+    let root_offset = env.scroll_offset().clamp(0, root_max);
+    let mut origins = HashMap::new();
+    assign_origins(
+        layout,
+        layout.root,
+        Point::new(0.0, 0.0),
+        bases,
+        &mut origins,
+    );
+    let mut extents = HashMap::new();
+    measure(layout, layout.root, bases, &origins, &mut extents);
+    let mut containers = HashMap::new();
+    collect_containers(
+        layout,
+        layout.root,
+        bases,
+        &origins,
+        &extents,
+        &requested,
+        &mut containers,
+    );
+    ScrollPlan {
+        root_content_height,
+        root_offset,
+        root_max,
+        containers,
+    }
+}
+
+/// 为一段独立放置的子树（intrinsic overlay）重算容器计划。
+///
+/// overlay 子树在页面布局之后按最终矩形重新测量，页面计划看不到它们；
+/// 放置完成后用当前 Taffy 几何补算这一段的内容范围与夹取后的偏移。
+pub(super) fn plan_subtree(
+    layout: &RetainedLayout,
+    root: TaffyNodeId,
+    env: &super::SceneEnv,
+    bases: &HashMap<TaffyNodeId, TaffyNodeId>,
+    containers: &mut HashMap<TaffyNodeId, ContainerPlan>,
+) {
+    let requested = env.scroll_offset_map();
+    let mut origins = HashMap::new();
+    assign_origins(layout, root, Point::ZERO, bases, &mut origins);
+    let mut extents = HashMap::new();
+    measure(layout, root, bases, &origins, &mut extents);
+    collect_containers(
+        layout, root, bases, &origins, &extents, &requested, containers,
+    );
+}
+
+/// 绝对定位节点 → 包含块；与发射共用同一张表。
+pub(super) fn hoisted_bases(
+    layout: &RetainedLayout,
+) -> Result<HashMap<TaffyNodeId, TaffyNodeId>, super::SceneError> {
+    let mut bases = HashMap::new();
+    for node in layout
+        .meta
+        .keys()
+        .copied()
+        .chain(std::iter::once(layout.root))
+    {
+        for child in layout
+            .tree
+            .hoisted_children(node)
+            .map_err(crate::layout::layout_error)?
+        {
+            bases.insert(*child, node);
+        }
+    }
+    Ok(bases)
+}
+
+/// 每个节点的未平移边框盒原点；绝对定位节点取包含块原点。
+fn assign_origins(
+    layout: &RetainedLayout,
+    node: TaffyNodeId,
+    origin: Point,
+    bases: &HashMap<TaffyNodeId, TaffyNodeId>,
+    origins: &mut HashMap<TaffyNodeId, Point>,
+) {
+    origins.insert(node, origin);
+    let Ok(children) = layout.tree.children(node) else {
+        return;
+    };
+    for child in children {
+        let location = layout
+            .tree
+            .layout(child)
+            .map(|layout| layout.location)
+            .unwrap_or_default();
+        let child_origin = match bases.get(&child) {
+            Some(base) => {
+                let base = origins.get(base).copied().unwrap_or(origin);
+                Point::new(base.x + location.x, base.y + location.y)
+            }
+            None => Point::new(origin.x + location.x, origin.y + location.y),
+        };
+        assign_origins(layout, child, child_origin, bases, origins);
+    }
+}
+
+/// 一个节点向外传播的内容范围（绝对布局坐标）。
+#[derive(Clone, Copy, Debug)]
+struct Extent {
+    right: f32,
+    bottom: f32,
+}
+
+/// 自底向上测量每个节点可传播的内容范围。
+///
+/// 裁剪容器只把自己的边框盒传播给父级，内部溢出由它自己的滚动范围吸收；
+/// 绝对定位节点随包含块一起计入包含块的内容范围。
+fn measure(
+    layout: &RetainedLayout,
+    node: TaffyNodeId,
+    bases: &HashMap<TaffyNodeId, TaffyNodeId>,
+    origins: &HashMap<TaffyNodeId, Point>,
+    extents: &mut HashMap<TaffyNodeId, Extent>,
+) -> Extent {
+    let origin = origins.get(&node).copied().unwrap_or(Point::ZERO);
+    let node_layout = layout
+        .tree
+        .layout(node)
+        .expect("a measured node has layout");
+    let own_right = origin.x + node_layout.size.width;
+    let own_bottom = origin.y + node_layout.size.height;
+    let overflow = resolved_overflow(layout, node);
+    let mut combined_right = own_right;
+    let mut combined_bottom = own_bottom;
+    let children: Vec<TaffyNodeId> = layout
+        .tree
+        .children(node)
+        .map(|children| children.to_vec())
+        .unwrap_or_default();
+    for child in children {
+        let child_extent = measure(layout, child, bases, origins, extents);
+        // 绝对定位子节点归属它的包含块；只有包含块自己聚合它们。
+        if bases.get(&child).is_some_and(|base| *base != node) {
+            continue;
+        }
+        combined_right = combined_right.max(child_extent.right);
+        combined_bottom = combined_bottom.max(child_extent.bottom);
+    }
+    let extent = Extent {
+        right: if overflow.0.clips() {
+            own_right
+        } else {
+            combined_right
+        },
+        bottom: if overflow.1.clips() {
+            own_bottom
+        } else {
+            combined_bottom
+        },
+    };
+    extents.insert(node, extent);
+    extent
+}
+
+/// 节点的 `(overflow_x, overflow_y)`；非元素节点按 `visible` 处理。
+fn resolved_overflow(layout: &RetainedLayout, node: TaffyNodeId) -> (Overflow, Overflow) {
+    match layout.meta.get(&node) {
+        Some(meta) => meta
+            .resolved
+            .map_or((Overflow::Visible, Overflow::Visible), |resolved| {
+                (resolved.overflow_x(), resolved.overflow_y())
+            }),
+        None => (Overflow::Visible, Overflow::Visible),
+    }
+}
+
+/// 记录每个可滚动元素容器的内容范围与夹取后的偏移。
+fn collect_containers(
+    layout: &RetainedLayout,
+    node: TaffyNodeId,
+    bases: &HashMap<TaffyNodeId, TaffyNodeId>,
+    origins: &HashMap<TaffyNodeId, Point>,
+    extents: &HashMap<TaffyNodeId, Extent>,
+    requested: &HashMap<NodeId, ScrollOffset>,
+    containers: &mut HashMap<TaffyNodeId, ContainerPlan>,
+) {
+    if let Some(meta) = layout.meta.get(&node)
+        && let (Some(resolved), super::build::Kind::Element(id)) = (meta.resolved, meta.kind)
+    {
+        let (overflow_x, overflow_y) = (
+            resolved.effective_overflow_x(),
+            resolved.effective_overflow_y(),
+        );
+        if overflow_x.is_scrollable() || overflow_y.is_scrollable() {
+            let origin = origins.get(&node).copied().unwrap_or(Point::ZERO);
+            let node_layout = layout.tree.layout(node).expect("a planned node has layout");
+            let border = node_layout.border;
+            let border_box = Rect::new(
+                origin.x,
+                origin.y,
+                node_layout.size.width,
+                node_layout.size.height,
+            );
+            let padding_box = Rect::new(
+                border_box.x + border.left,
+                border_box.y + border.top,
+                (border_box.width - border.left - border.right).max(0.0),
+                (border_box.height - border.top - border.bottom).max(0.0),
+            );
+            let mut child_right = padding_box.right();
+            let mut child_bottom = padding_box.bottom();
+            let children: Vec<TaffyNodeId> = layout
+                .tree
+                .children(node)
+                .map(|children| children.to_vec())
+                .unwrap_or_default();
+            for child in children {
+                if bases.get(&child).is_some_and(|base| *base != node) {
+                    continue;
+                }
+                if let Some(extent) = extents.get(&child) {
+                    child_right = child_right.max(extent.right);
+                    child_bottom = child_bottom.max(extent.bottom);
+                }
+            }
+            let content_width = (child_right - padding_box.x).max(padding_box.width);
+            let content_height = (child_bottom - padding_box.y).max(padding_box.height);
+            let max_x = if overflow_x.is_scrollable() {
+                (content_width - padding_box.width).max(0.0).floor() as i32
+            } else {
+                0
+            };
+            let max_y = if overflow_y.is_scrollable() {
+                (content_height - padding_box.height).max(0.0).floor() as i32
+            } else {
+                0
+            };
+            let requested = requested.get(&id).copied().unwrap_or(ScrollOffset::ZERO);
+            containers.insert(
+                node,
+                ContainerPlan {
+                    overflow_x,
+                    overflow_y,
+                    scrollbar_width: resolved
+                        .scrollbar_width()
+                        .unwrap_or(DEFAULT_SCROLLBAR_WIDTH),
+                    content_width,
+                    content_height,
+                    offset: ScrollOffset::new(
+                        requested.x().clamp(0, max_x),
+                        requested.y().clamp(0, max_y),
+                    ),
+                    max_offset: ScrollOffset::new(max_x, max_y),
+                },
+            );
+        }
+    }
+    let children: Vec<TaffyNodeId> = layout
+        .tree
+        .children(node)
+        .map(|children| children.to_vec())
+        .unwrap_or_default();
+    for child in children {
+        collect_containers(
+            layout, child, bases, origins, extents, requested, containers,
+        );
+    }
+}
+
+/// 由滚动条参数构造覆盖层；内容不足或轨道退化时返回 `None`。
+///
+/// `force` 对应 `overflow: scroll`：内容未溢出时也保留轨道（thumb 填满，
+/// 没有拖动行程）。`auto` 只在内容溢出且 thumb 短于轨道时出现。
+#[allow(clippy::too_many_arguments)]
+pub(super) fn scrollbar_for(
+    padding_box: Rect,
+    container: Option<NodeId>,
+    axis: ScrollAxis,
+    offset: i32,
+    max: i32,
+    content_extent: f32,
+    direction: Direction,
+    thickness: f32,
+    force: bool,
+    clip: Rect,
+) -> Option<Scrollbar> {
+    Scrollbar::for_container(
+        padding_box,
+        container,
+        axis,
+        offset,
+        max,
+        content_extent,
+        direction,
+        thickness,
+        force,
+        clip,
+    )
+}

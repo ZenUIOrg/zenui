@@ -348,7 +348,7 @@ fn toggle_variant(value: bool) -> VARIANT {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::host::accessibility::{ControlType, ScrollGeometry};
+    use crate::host::accessibility::ControlType;
     use zenui_presentation::SnapshotActions;
     use zenui_render::Rect;
 
@@ -428,6 +428,7 @@ mod tests {
             value: None,
             composing: false,
             text: None,
+            scroll: None,
             rect: Rect::new(0.0, 0.0, 100.0, 100.0),
             parent: None,
             children: Vec::new(),
@@ -451,6 +452,7 @@ mod tests {
                 value: spec.value.map(str::to_owned),
                 composing: false,
                 text: None,
+                scroll: None,
                 rect: Rect::new(0.0, 0.0, 10.0, 10.0),
                 parent: Some(parent),
                 children: Vec::new(),
@@ -461,7 +463,6 @@ mod tests {
             nodes,
             by_node: HashMap::new(),
             scale: 1.0,
-            scroll: ScrollGeometry::new(100.0, 100.0, 0, 0),
         }
     }
 

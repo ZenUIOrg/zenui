@@ -156,7 +156,16 @@ impl Host {
                 // 前一条动作可能已经提交了行或尺寸变化；先按最新快照与
                 // 行窗口重建输入场景，滚动才会使用新的内容范围。
                 self.refresh_input_scene(window)?;
-                self.apply_accessibility_scroll(window, request.command);
+                self.apply_accessibility_scroll(window, request.target, request.command);
+            }
+            ProviderAction::ScrollItem(request) => {
+                if request.runtime != window.ctx.runtime_id()
+                    || request.activation != window.ctx.activation_id()
+                {
+                    return Ok(());
+                }
+                self.refresh_input_scene(window)?;
+                self.scroll_item_into_view(window, request.node);
             }
             ProviderAction::Node(request) => {
                 if !Self::action_is_current(window, &request) {

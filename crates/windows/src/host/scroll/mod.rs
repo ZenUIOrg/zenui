@@ -6,7 +6,7 @@
 
 use super::*;
 
-use crate::host::accessibility::ScrollCommand;
+use crate::host::accessibility::{ScrollCommand, ScrollStep};
 use crate::host::gpu::PendingScene;
 
 impl Host {
@@ -195,24 +195,46 @@ impl Host {
             self.without_routing(Some(window.hwnd()), |_| unsafe {
                 SetCapture(window.hwnd());
             });
-            window.scrollbar_drag = Some(point.y - thumb.y);
+            let grab = match bar.axis() {
+                ScrollAxis::Vertical => point.y - thumb.y,
+                ScrollAxis::Horizontal => point.x - thumb.x,
+            };
+            window.scrollbar_drag = Some(ScrollbarDrag {
+                target: bar.container(),
+                axis: bar.axis(),
+                grab,
+            });
             return Ok(());
         }
         let Some(scene) = window.scene.as_ref() else {
             return Ok(());
         };
-        let max = scene.max_scroll_offset();
+        let Some(container) = scene.scroll_container(bar.container()).copied() else {
+            return Ok(());
+        };
+        let axis = bar.axis();
+        let rtl = scene.direction().is_rtl();
+        let max = container.axis_max(axis);
         if max == 0 {
             return Ok(());
         }
-        let step = page_step(Some(scene));
-        let target = if point.y < thumb.y {
-            window.scroll_offset.saturating_sub(step)
+        let page = page_for(container.viewport_extent(axis));
+        let current = current_container_offset(window, bar.container(), &container);
+        let axis_offset = axis_offset(current, axis);
+        // RTL 水平轴的 thumb 随偏移向左移动：指针在 thumb 左侧才是正向。
+        let forward = match axis {
+            ScrollAxis::Vertical => point.y >= thumb.y,
+            ScrollAxis::Horizontal if rtl => point.x < thumb.x,
+            ScrollAxis::Horizontal => point.x >= thumb.x,
+        };
+        let target_axis = if forward {
+            axis_offset.saturating_add(page)
         } else {
-            window.scroll_offset.saturating_add(step)
+            axis_offset.saturating_sub(page)
         }
         .clamp(0, max);
-        self.explicit_scroll(window, target);
+        let next = with_axis_offset(current, axis, target_axis);
+        self.scroll_container_to(window, bar.container(), next);
         Ok(())
     }
 
@@ -222,28 +244,47 @@ impl Host {
         window: &mut WindowHost,
         point: Point,
     ) -> Result<(), HostError> {
-        let Some(grab) = window.scrollbar_drag else {
+        let Some(drag) = window.scrollbar_drag else {
             return Ok(());
         };
-        let Some(scene) = window.scene.as_ref() else {
-            return Ok(());
-        };
-        let Some(bar) = scene.scrollbar() else {
+        let resolved = window.scene.as_ref().and_then(|scene| {
+            let bar = scene
+                .scrollbars()
+                .iter()
+                .copied()
+                .find(|bar| bar.container() == drag.target && bar.axis() == drag.axis)?;
+            let container = *scene.scroll_container(drag.target)?;
+            Some((bar, container, scene.direction().is_rtl()))
+        });
+        let Some((bar, container, rtl)) = resolved else {
             self.end_scrollbar_drag(window);
             return Ok(());
         };
-        let max = scene.max_scroll_offset();
+        let max = container.axis_max(drag.axis);
         if max == 0 {
             self.end_scrollbar_drag(window);
             return Ok(());
         }
-        let Some(offset) = scrollbar_drag_offset(bar.track(), bar.thumb(), grab, point.y, max)
+        let pointer = match drag.axis {
+            ScrollAxis::Vertical => point.y,
+            ScrollAxis::Horizontal => point.x,
+        };
+        let Some(value) =
+            scrollbar_drag_offset(bar.track(), bar.thumb(), drag.grab, pointer, max, drag.axis)
         else {
             return Ok(());
         };
+        // RTL 水平轴的抓取位置从右端起算，拖动落点整体镜像。
+        let target_axis = if drag.axis == ScrollAxis::Horizontal && rtl {
+            max - value
+        } else {
+            value
+        };
+        let current = current_container_offset(window, drag.target, &container);
+        let next = with_axis_offset(current, drag.axis, target_axis);
         window.hovered = None;
-        if window.scroll_offset != offset {
-            self.explicit_scroll(window, offset);
+        if next != current {
+            self.scroll_container_to(window, drag.target, next);
         }
         Ok(())
     }
@@ -282,18 +323,74 @@ impl Host {
     }
 
     /// 显式滚动落点：丢弃待决显露与滚轮 residue，保留 capture-based 按压目标。
+    #[cfg(test)]
     pub(super) fn explicit_scroll(&mut self, window: &mut WindowHost, offset: i32) {
-        let max = window.scene.as_ref().map_or(0, Scene::max_scroll_offset);
+        self.scroll_container_to_with(window, None, ScrollOffset::new(0, offset));
+    }
+
+    /// 把某个滚动容器（`None` 是窗口根）显式移到给定偏移。
+    ///
+    /// 偏移由调用方按当前内容范围夹取；变化时推进环境代际并请求重绘。
+    /// 显式滚动清除待决显露与滚轮 residue，保留 capture-based 按压目标。
+    pub(super) fn scroll_container_to(
+        &mut self,
+        window: &mut WindowHost,
+        target: Option<NodeId>,
+        offset: ScrollOffset,
+    ) {
+        self.scroll_container_to_with(window, target, offset);
+    }
+
+    /// 滚动落点本体；滚轮默认动作传 `false`，避免清掉仍需累积的 residue。
+    fn scroll_container_to_with(
+        &mut self,
+        window: &mut WindowHost,
+        target: Option<NodeId>,
+        offset: ScrollOffset,
+    ) {
+        self.scroll_container_to_inner(window, target, offset, true);
+    }
+
+    fn scroll_container_to_inner(
+        &mut self,
+        window: &mut WindowHost,
+        target: Option<NodeId>,
+        offset: ScrollOffset,
+        reset_wheel: bool,
+    ) {
+        let Some(node) = target else {
+            let max = window.scene.as_ref().map_or(0, Scene::max_scroll_offset);
+            window.reveal_requested = false;
+            window.reveal_node = None;
+            if reset_wheel {
+                window.wheel.reset();
+            }
+            set_scroll_offset(window, offset.y().clamp(0, max));
+            window.preserve_press_on_next_rebuild = true;
+            window.paint_requested = true;
+            return;
+        };
+        let current = window
+            .container_offsets
+            .get(&node)
+            .copied()
+            .unwrap_or(ScrollOffset::ZERO);
+        if current == offset {
+            return;
+        }
+        window.container_offsets.insert(node, offset);
         window.reveal_requested = false;
         window.reveal_node = None;
-        window.wheel.reset();
-        set_scroll_offset(window, offset.clamp(0, max));
+        if reset_wheel {
+            window.wheel.reset();
+        }
+        bump_env_generation(window);
         window.preserve_press_on_next_rebuild = true;
         window.paint_requested = true;
     }
 
-    /// 一次滚轮事件：先把 typed wheel 路由给指针下的元素，未被消费时再按
-    /// ADR-0010 累积、取整、夹取；正向 notch 减小 offset。
+    /// 一次滚轮事件：先把 typed wheel 路由给指针下的元素，未被消费时按
+    /// ADR-0010 累积、取整、沿滚动链应用；正向 notch 减小垂直偏移。
     pub(super) fn wheel_scrolled(
         &mut self,
         window: &mut WindowHost,
@@ -313,12 +410,12 @@ impl Host {
             WheelDelta::new(0.0, f32::from(delta) / 120.0),
             point,
         )? {
-            self.apply_wheel_delta(window, delta)?;
+            self.apply_wheel_delta(window, point, delta)?;
         }
         Ok(())
     }
 
-    /// 水平滚轮：只有 typed 事件，没有原生水平滚动默认。
+    /// 水平滚轮：先路由 typed 事件；未被消费时按滚动链滚动可水平滚动的容器。
     pub(super) fn horizontal_wheel_scrolled(
         &mut self,
         window: &mut WindowHost,
@@ -333,77 +430,183 @@ impl Host {
             return Ok(());
         }
         let point = wheel_point(window, lparam);
-        self.dispatch_wheel_event(
+        if self.dispatch_wheel_event(
             window,
             WheelDelta::new(f32::from(delta) / 120.0, 0.0),
             point,
-        )?;
+        )? {
+            self.apply_horizontal_wheel_delta(window, point, delta)?;
+        }
         Ok(())
     }
 
-    /// 宿主滚轮默认动作：按 ADR-0010 累积、取整、夹取；正向 notch 减小 offset。
+    /// 宿主垂直滚轮默认动作：沿指针下的滚动链由内到外应用。
+    ///
+    /// 链上每个容器先滚到自己的边界，剩余距离交给下一个；overlay 链不含
+    /// 窗口根。全部距离都应用时保留滚轮 residue；任一容器夹取或链耗尽时
+    /// 丢弃未应用距离，避免下一次反向滚动先补掉幻影偏移。
     pub(super) fn apply_wheel_delta(
         &mut self,
         window: &mut WindowHost,
+        point: Point,
         delta: i16,
     ) -> Result<(), HostError> {
-        let page = page_step(window.scene.as_ref());
+        let Some(scene) = window.scene.as_ref() else {
+            return Ok(());
+        };
+        let chain = scene.scroll_chain_at(point);
+        if chain.is_empty() {
+            window.wheel.reset();
+            return Ok(());
+        }
+        let page = page_step(Some(scene));
         let step = window.wheel.step(i32::from(delta), page);
         if step == 0 {
             return Ok(());
         }
-        // 与内容范围对齐后再记录偏移；越界部分丢弃滚轮 residue，避免下一次
-        // 反向滚动先补掉未应用的距离。
-        let max = window.scene.as_ref().map_or(0, Scene::max_scroll_offset);
-        let requested = window.scroll_offset.saturating_sub(step);
-        let target = requested.clamp(0, max);
-        if target != requested {
+        let mut remaining = -step;
+        let mut changes: Vec<(Option<NodeId>, ScrollOffset)> = Vec::new();
+        for target in chain {
+            if remaining == 0 {
+                break;
+            }
+            let Some(container) = scene.scroll_container(target).copied() else {
+                continue;
+            };
+            if !container.accepts_vertical() {
+                continue;
+            }
+            let max = container.max_offset().y();
+            if max == 0 {
+                continue;
+            }
+            let current = current_container_offset(window, target, &container);
+            let wanted = (current.y() + remaining).clamp(0, max);
+            let applied = wanted - current.y();
+            if applied != 0 {
+                remaining -= applied;
+                changes.push((target, ScrollOffset::new(current.x(), wanted)));
+            }
+        }
+        let fully_applied = remaining == 0;
+        for (target, offset) in changes {
+            self.scroll_container_to_inner(window, target, offset, false);
+        }
+        if !fully_applied {
             window.wheel.reset();
         }
-        // 显式滚动优先：丢弃尚未应用的显露请求。
-        window.reveal_requested = false;
-        window.reveal_node = None;
-        set_scroll_offset(window, target);
-        window.preserve_press_on_next_rebuild = true;
-        window.paint_requested = true;
         Ok(())
     }
 
-    /// PageUp/PageDown/Home/End 的滚动步；键盘滚动重置滚轮 residue。
+    /// 宿主水平滚轮默认动作：沿指针下的滚动链由内到外应用。
+    pub(super) fn apply_horizontal_wheel_delta(
+        &mut self,
+        window: &mut WindowHost,
+        point: Point,
+        delta: i16,
+    ) -> Result<(), HostError> {
+        let Some(scene) = window.scene.as_ref() else {
+            return Ok(());
+        };
+        let chain = scene.scroll_chain_at(point);
+        if chain.is_empty() {
+            window.wheel.reset();
+            return Ok(());
+        }
+        let page = page_step(Some(scene));
+        let step = window.wheel.step(i32::from(delta), page);
+        if step == 0 {
+            return Ok(());
+        }
+        let mut remaining = step;
+        let mut changes: Vec<(Option<NodeId>, ScrollOffset)> = Vec::new();
+        for target in chain {
+            if remaining == 0 {
+                break;
+            }
+            let Some(container) = scene.scroll_container(target).copied() else {
+                continue;
+            };
+            if !container.accepts_horizontal() {
+                continue;
+            }
+            let max = container.max_offset().x();
+            if max == 0 {
+                continue;
+            }
+            let current = current_container_offset(window, target, &container);
+            let wanted = (current.x() + remaining).clamp(0, max);
+            let applied = wanted - current.x();
+            if applied != 0 {
+                remaining -= applied;
+                changes.push((target, ScrollOffset::new(wanted, current.y())));
+            }
+        }
+        let fully_applied = remaining == 0;
+        for (target, offset) in changes {
+            self.scroll_container_to_inner(window, target, offset, false);
+        }
+        if !fully_applied {
+            window.wheel.reset();
+        }
+        Ok(())
+    }
+
+    /// PageUp/PageDown/Home/End 的滚动步；目标是焦点元素最近的可滚动祖先。
+    ///
+    /// 没有焦点或祖先链上没有可滚动容器时使用窗口根；overlay 内的焦点只
+    /// 滚动层内容器。键盘滚动重置滚轮 residue。
     pub(super) fn scroll_by_key(
         &mut self,
         window: &mut WindowHost,
         key: VIRTUAL_KEY,
     ) -> Result<(), HostError> {
         self.refresh_input_scene(window)?;
+        let focused = self
+            .runtime
+            .presentation_of(window.ctx)
+            .ok()
+            .and_then(|snapshot| snapshot.focus());
         let Some(scene) = window.scene.as_ref() else {
             return Ok(());
         };
-        let max = scene.max_scroll_offset();
-        if max == 0 {
-            // ADR：最大偏移为零时不消费滚动键；这里不改变任何状态。
+        let chain = match focused {
+            Some(node) => scene.scroll_chain_for_node(node),
+            None => vec![None],
+        };
+        let found = chain.iter().find_map(|target| {
+            let container = scene.scroll_container(*target).copied()?;
+            (container.accepts_vertical() && container.scrollable_y())
+                .then_some((*target, container))
+        });
+        let Some((target, container)) = found else {
             return Ok(());
-        }
-        // 显式滚动优先：丢弃尚未应用的显露请求。
-        let step = page_step(Some(scene));
-        let target = match key {
-            VK_PRIOR => window.scroll_offset.saturating_sub(step),
-            VK_NEXT => window.scroll_offset.saturating_add(step),
+        };
+        let max = container.max_offset().y();
+        let page = page_for(container.padding_box().height);
+        let current = current_container_offset(window, target, &container);
+        let next = match key {
+            VK_PRIOR => current.y().saturating_sub(page),
+            VK_NEXT => current.y().saturating_add(page),
             VK_HOME => 0,
             VK_END => max,
             _ => return Ok(()),
-        };
-        self.explicit_scroll(window, target);
+        }
+        .clamp(0, max);
+        if next != current.y() {
+            self.scroll_container_to(window, target, ScrollOffset::new(current.x(), next));
+        }
         Ok(())
     }
 
-    /// UIA 滚动动作的 UI 线程落点：只改宿主呈现偏移，不刷新 runtime。
+    /// UIA 滚动动作的 UI 线程落点：只改目标容器的呈现偏移，不刷新 runtime。
     ///
-    /// provider 已按发布树过滤；这里按当前场景重验窗口与最大偏移，并在两端
-    /// 夹取。被拒绝的动作不读取运行时快照，也不触发 reveal。
+    /// provider 已按发布树过滤；这里按当前场景重验目标容器、轴向与最大偏移，
+    /// 并在两端夹取。被拒绝的动作不读取运行时快照，也不触发 reveal。
     pub(super) fn apply_accessibility_scroll(
         &mut self,
         window: &mut WindowHost,
+        target: Option<NodeId>,
         command: ScrollCommand,
     ) {
         if !self.window_accepts_host_input(window) {
@@ -412,16 +615,133 @@ impl Host {
         let Some(scene) = window.scene.as_ref() else {
             return;
         };
-        let max = scene.max_scroll_offset();
-        if max == 0 {
-            return;
-        }
-        let page = page_step(Some(scene));
-        let line = window.wheel.line_step(page);
-        let Some(target) = scroll_target(window.scroll_offset, max, command, page, line) else {
+        let Some(container) = scene.scroll_container(target).copied() else {
             return;
         };
-        self.explicit_scroll(window, target);
+        let mut offset = current_container_offset(window, target, &container);
+        match command {
+            ScrollCommand::Steps {
+                horizontal,
+                vertical,
+            } => {
+                if let Some(step) = vertical {
+                    if !container.accepts_vertical() || !container.scrollable_y() {
+                        return;
+                    }
+                    let page = page_for(container.padding_box().height);
+                    let line = window.wheel.line_step(page);
+                    let delta = step_delta(step, page, line);
+                    offset = with_axis_offset(
+                        offset,
+                        ScrollAxis::Vertical,
+                        (offset.y() + delta).clamp(0, container.max_offset().y()),
+                    );
+                }
+                if let Some(step) = horizontal {
+                    if !container.accepts_horizontal() || !container.scrollable_x() {
+                        return;
+                    }
+                    let page = page_for(container.padding_box().width);
+                    let line = window.wheel.line_step(page);
+                    let delta = step_delta(step, page, line);
+                    offset = with_axis_offset(
+                        offset,
+                        ScrollAxis::Horizontal,
+                        (offset.x() + delta).clamp(0, container.max_offset().x()),
+                    );
+                }
+            }
+            ScrollCommand::Percent {
+                horizontal,
+                vertical,
+            } => {
+                if let Some(percent) = vertical {
+                    if !container.accepts_vertical() || !container.scrollable_y() {
+                        return;
+                    }
+                    let Some(value) = percent_offset(percent, container.max_offset().y()) else {
+                        return;
+                    };
+                    offset = with_axis_offset(offset, ScrollAxis::Vertical, value);
+                }
+                if let Some(percent) = horizontal {
+                    if !container.accepts_horizontal() || !container.scrollable_x() {
+                        return;
+                    }
+                    let Some(value) = percent_offset(percent, container.max_offset().x()) else {
+                        return;
+                    };
+                    offset = with_axis_offset(offset, ScrollAxis::Horizontal, value);
+                }
+            }
+        }
+        let current = current_container_offset(window, target, &container);
+        if offset != current {
+            self.scroll_container_to(window, target, offset);
+        }
+    }
+
+    /// UIA ScrollItem：把元素逐层滚进最近的可滚动祖先。
+    pub(super) fn scroll_item_into_view(&mut self, window: &mut WindowHost, node: NodeId) {
+        if !self.window_accepts_host_input(window) {
+            return;
+        }
+        let changes = match window.scene.as_ref() {
+            Some(scene) => scene.scroll_offsets_to_reveal(node),
+            None => return,
+        };
+        for (target, offset) in changes {
+            self.scroll_container_to(window, target, offset);
+        }
+    }
+}
+
+/// 一次滚动条拖动：目标容器、轴与沿轴抓取偏移。
+#[derive(Clone, Copy, Debug)]
+pub(super) struct ScrollbarDrag {
+    pub(super) target: Option<NodeId>,
+    pub(super) axis: ScrollAxis,
+    pub(super) grab: f32,
+}
+
+/// 宿主当前保存的容器偏移；根只有垂直轴。
+fn current_container_offset(
+    window: &WindowHost,
+    target: Option<NodeId>,
+    container: &ScrollContainer,
+) -> ScrollOffset {
+    let stored = match target {
+        None => ScrollOffset::new(0, window.scroll_offset),
+        Some(node) => window
+            .container_offsets
+            .get(&node)
+            .copied()
+            .unwrap_or(ScrollOffset::ZERO),
+    };
+    container.clamp(stored)
+}
+
+fn axis_offset(offset: ScrollOffset, axis: ScrollAxis) -> i32 {
+    match axis {
+        ScrollAxis::Vertical => offset.y(),
+        ScrollAxis::Horizontal => offset.x(),
+    }
+}
+
+fn with_axis_offset(offset: ScrollOffset, axis: ScrollAxis, value: i32) -> ScrollOffset {
+    match axis {
+        ScrollAxis::Vertical => ScrollOffset::new(offset.x(), value),
+        ScrollAxis::Horizontal => ScrollOffset::new(value, offset.y()),
+    }
+}
+
+/// 一个 UIA 步长沿轴的逻辑像素增量。
+pub(super) fn step_delta(step: ScrollStep, page: i32, line: i32) -> i32 {
+    match step {
+        ScrollStep::Line(true) => line,
+        ScrollStep::Line(false) => -line,
+        ScrollStep::Page(true) => page,
+        ScrollStep::Page(false) => -page,
     }
 }
 
@@ -519,38 +839,21 @@ pub(super) fn reveal_target(scene: &Scene, focused: NodeId) -> Option<i32> {
 
 /// ADR-0010 的翻页步长：保留 24 逻辑像素重叠，至少 1 像素。
 pub(super) fn page_step(scene: Option<&Scene>) -> i32 {
-    scene.map_or(1, |scene| {
-        ((scene.viewport().height() - 24.0).floor() as i32).max(1)
-    })
+    scene.map_or(1, |scene| page_for(scene.viewport().height()))
 }
 
-/// 一次 UIA 滚动请求的夹取落点；返回 `None` 表示无需改变偏移。
-pub(super) fn scroll_target(
-    current: i32,
-    max: i32,
-    request: ScrollCommand,
-    page: i32,
-    line: i32,
-) -> Option<i32> {
-    let target = match request {
-        ScrollCommand::PageUp => current.saturating_sub(page),
-        ScrollCommand::PageDown => current.saturating_add(page),
-        ScrollCommand::LineUp => current.saturating_sub(line),
-        ScrollCommand::LineDown => current.saturating_add(line),
-        ScrollCommand::Percent(percent) => {
-            if !percent.is_finite() || !(0.0..=100.0).contains(&percent) {
-                return None;
-            }
-            percent_offset(percent, max)
-        }
-    };
-    let target = target.clamp(0, max);
-    (target != current).then_some(target)
+/// 一个容器视口范围的翻页步长；保留 24 逻辑像素重叠，至少 1 像素。
+pub(super) fn page_for(extent: f32) -> i32 {
+    ((extent - 24.0).floor() as i32).max(1)
 }
 
 /// 0..=100 映射到 `[0, max]`，按最近整数逻辑像素四舍五入，半值远离零。
-pub(super) fn percent_offset(percent: f64, max: i32) -> i32 {
-    (f64::from(max) * (percent / 100.0)).round() as i32
+/// 非有限或越界百分比返回 `None`。
+pub(super) fn percent_offset(percent: f64, max: i32) -> Option<i32> {
+    if !percent.is_finite() || !(0.0..=100.0).contains(&percent) {
+        return None;
+    }
+    Some((f64::from(max) * (percent / 100.0)).round() as i32)
 }
 
 /// thumb 拖动落点：指针位置与抓取偏移换算为 `[0, max]` 内的滚动偏移。
@@ -560,14 +863,18 @@ pub(super) fn scrollbar_drag_offset(
     track: Rect,
     thumb: Rect,
     grab: f32,
-    pointer_y: f32,
+    pointer: f32,
     max: i32,
+    axis: ScrollAxis,
 ) -> Option<i32> {
-    let travel = track.height - thumb.height;
+    let (start, travel) = match axis {
+        ScrollAxis::Vertical => (track.y, track.height - thumb.height),
+        ScrollAxis::Horizontal => (track.x, track.width - thumb.width),
+    };
     if travel <= 0.0 || max <= 0 {
         return None;
     }
-    let fraction = ((pointer_y - grab - track.y) / travel).clamp(0.0, 1.0);
+    let fraction = ((pointer - grab - start) / travel).clamp(0.0, 1.0);
     Some((fraction * max as f32).round() as i32)
 }
 
@@ -577,6 +884,41 @@ pub(super) fn adopt_scroll_offset(window: &mut WindowHost, scene: &Scene, reques
     if applied != requested {
         set_scroll_offset(window, applied);
         window.wheel.reset();
+    }
+}
+
+/// 采用场景夹取后的每容器偏移，并丢弃已不在场景中的容器条目。
+///
+/// 场景已经按夹取后的值构建；这里只同步宿主保存值，供下一次输入从实际
+/// 偏移继续。值变化推进环境代际，保证下一次场景构建的缓存键也前进。
+pub(super) fn adopt_container_offsets(window: &mut WindowHost, scene: &Scene) {
+    let mut changed = false;
+    let live: Vec<(NodeId, ScrollOffset)> = scene
+        .scroll_containers()
+        .iter()
+        .filter_map(|container| container.node().map(|node| (node, container.offset())))
+        .collect();
+    window
+        .container_offsets
+        .retain(|node, _| live.iter().any(|(candidate, _)| candidate == node));
+    for (node, offset) in live {
+        match window.container_offsets.get_mut(&node) {
+            Some(previous) => {
+                if *previous != offset {
+                    *previous = offset;
+                    changed = true;
+                }
+            }
+            None => {
+                if offset != ScrollOffset::ZERO {
+                    window.container_offsets.insert(node, offset);
+                    changed = true;
+                }
+            }
+        }
+    }
+    if changed {
+        bump_env_generation(window);
     }
 }
 

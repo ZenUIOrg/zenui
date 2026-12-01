@@ -481,6 +481,9 @@ fn property_tokens(property: Property) -> TokenStream {
         Property::MaxWidth => quote! { MaxWidth },
         Property::MaxHeight => quote! { MaxHeight },
         Property::Position => quote! { Position },
+        Property::OverflowX => quote! { OverflowX },
+        Property::OverflowY => quote! { OverflowY },
+        Property::ScrollbarWidth => quote! { ScrollbarWidth },
         Property::InsetTop => quote! { InsetTop },
         Property::InsetRight => quote! { InsetRight },
         Property::InsetBottom => quote! { InsetBottom },
@@ -512,6 +515,15 @@ fn property_tokens(property: Property) -> TokenStream {
     }
 }
 
+/// 枚举值到同名 token 标识符的映射；所有列出的变体名与 token 名一致。
+macro_rules! variant_tokens {
+    ($value:expr, $ty:path, $($variant:ident),+ $(,)?) => {
+        match $value {
+            $(<$ty>::$variant => quote! { $variant },)+
+        }
+    };
+}
+
 fn style_value_tokens(value: StyleValue) -> TokenStream {
     match value {
         StyleValue::Points(points) => quote! { ::zenui::style::StyleValue::Points(#points) },
@@ -528,6 +540,17 @@ fn style_value_tokens(value: StyleValue) -> TokenStream {
         }
         StyleValue::ZIndex(layer) => {
             quote! { ::zenui::style::StyleValue::ZIndex(#layer) }
+        }
+        StyleValue::Overflow(overflow) => {
+            let overflow = variant_tokens!(
+                overflow,
+                zenui_style::Overflow,
+                Visible,
+                Hidden,
+                Scroll,
+                Auto
+            );
+            quote! { ::zenui::style::StyleValue::Overflow(::zenui::style::Overflow::#overflow) }
         }
         StyleValue::AspectRatio(ratio) => {
             let numerator = ratio.numerator();
@@ -601,130 +624,53 @@ fn style_value_tokens(value: StyleValue) -> TokenStream {
 }
 
 fn position_tokens(value: zenui_style::Position) -> TokenStream {
-    match value {
-        zenui_style::Position::Static => quote! { Static },
-        zenui_style::Position::Relative => quote! { Relative },
-        zenui_style::Position::Absolute => quote! { Absolute },
-    }
+    variant_tokens!(value, zenui_style::Position, Static, Relative, Absolute)
 }
 
 fn align_self_tokens(value: zenui_style::AlignSelf) -> TokenStream {
-    match value {
-        zenui_style::AlignSelf::Start => quote! { Start },
-        zenui_style::AlignSelf::Center => quote! { Center },
-        zenui_style::AlignSelf::End => quote! { End },
-        zenui_style::AlignSelf::Stretch => quote! { Stretch },
-    }
+    variant_tokens!(value, zenui_style::AlignSelf, Start, Center, End, Stretch)
 }
 
 fn text_align_tokens(value: zenui_style::TextAlign) -> TokenStream {
-    match value {
-        zenui_style::TextAlign::Start => quote! { Start },
-        zenui_style::TextAlign::Left => quote! { Left },
-        zenui_style::TextAlign::Center => quote! { Center },
-        zenui_style::TextAlign::Right => quote! { Right },
-        zenui_style::TextAlign::End => quote! { End },
-    }
+    variant_tokens!(
+        value,
+        zenui_style::TextAlign,
+        Start,
+        Left,
+        Center,
+        Right,
+        End
+    )
 }
 
 fn border_style_tokens(value: zenui_style::BorderStyle) -> TokenStream {
-    match value {
-        zenui_style::BorderStyle::Solid => quote! { Solid },
-        zenui_style::BorderStyle::None => quote! { None },
-    }
+    variant_tokens!(value, zenui_style::BorderStyle, Solid, None)
 }
 
 /// class 词表只产生布局、绘制、排版与层叠 token；其它类别不经过宏展开。
+///
+/// 类别枚举与变体名来自 token 类型派生的 `Debug`；生成的路径写回
+/// `zenui::style::token`，因此重命名 token 变体会让宏展开在编译期失败，而
+/// 不是静默生成旧名称。
 fn token_tokens(token: zenui_style::token::TokenId) -> TokenStream {
     use zenui_style::token::TokenId;
-    let (variant_of_id, category, variant) = match token {
-        TokenId::Color(token) => ("Color", "ColorToken", color_token_variant(token)),
-        TokenId::Spacing(token) => (
-            "Spacing",
-            "SpacingToken",
-            match token {
-                zenui_style::token::SpacingToken::Step0 => "Step0",
-                zenui_style::token::SpacingToken::Step1 => "Step1",
-                zenui_style::token::SpacingToken::Step2 => "Step2",
-                zenui_style::token::SpacingToken::Step3 => "Step3",
-                zenui_style::token::SpacingToken::Step4 => "Step4",
-                zenui_style::token::SpacingToken::Step6 => "Step6",
-                zenui_style::token::SpacingToken::Step8 => "Step8",
-                zenui_style::token::SpacingToken::Step10 => "Step10",
-                zenui_style::token::SpacingToken::Step12 => "Step12",
-                zenui_style::token::SpacingToken::Step16 => "Step16",
-                zenui_style::token::SpacingToken::Step20 => "Step20",
-                zenui_style::token::SpacingToken::Step24 => "Step24",
-            },
-        ),
-        TokenId::Radius(token) => (
-            "Radius",
-            "RadiusToken",
-            match token {
-                zenui_style::token::RadiusToken::None => "None",
-                zenui_style::token::RadiusToken::Small => "Small",
-                zenui_style::token::RadiusToken::Medium => "Medium",
-                zenui_style::token::RadiusToken::Large => "Large",
-                zenui_style::token::RadiusToken::XLarge => "XLarge",
-                zenui_style::token::RadiusToken::Full => "Full",
-            },
-        ),
-        TokenId::FontSize(token) => (
-            "FontSize",
-            "FontSizeToken",
-            match token {
-                zenui_style::token::FontSizeToken::XSmall => "XSmall",
-                zenui_style::token::FontSizeToken::Small => "Small",
-                zenui_style::token::FontSizeToken::Base => "Base",
-                zenui_style::token::FontSizeToken::Large => "Large",
-                zenui_style::token::FontSizeToken::XLarge => "XLarge",
-                zenui_style::token::FontSizeToken::XXLarge => "XXLarge",
-            },
-        ),
-        TokenId::FontWeight(token) => (
-            "FontWeight",
-            "FontWeightToken",
-            match token {
-                zenui_style::token::FontWeightToken::Normal => "Normal",
-                zenui_style::token::FontWeightToken::Medium => "Medium",
-                zenui_style::token::FontWeightToken::Semibold => "Semibold",
-                zenui_style::token::FontWeightToken::Bold => "Bold",
-            },
-        ),
-        TokenId::LineHeight(token) => (
-            "LineHeight",
-            "LineHeightToken",
-            match token {
-                zenui_style::token::LineHeightToken::Tight => "Tight",
-                zenui_style::token::LineHeightToken::Normal => "Normal",
-                zenui_style::token::LineHeightToken::Relaxed => "Relaxed",
-                zenui_style::token::LineHeightToken::Loose => "Loose",
-            },
-        ),
-        TokenId::BorderWidth(token) => (
-            "BorderWidth",
-            "BorderWidthToken",
-            match token {
-                zenui_style::token::BorderWidthToken::None => "None",
-                zenui_style::token::BorderWidthToken::Thin => "Thin",
-                zenui_style::token::BorderWidthToken::Thick => "Thick",
-            },
-        ),
-        TokenId::ZLayer(token) => (
-            "ZLayer",
-            "ZLayerToken",
-            match token {
-                zenui_style::token::ZLayerToken::Base => "Base",
-                zenui_style::token::ZLayerToken::Raised => "Raised",
-                zenui_style::token::ZLayerToken::Sticky => "Sticky",
-                zenui_style::token::ZLayerToken::Overlay => "Overlay",
-                zenui_style::token::ZLayerToken::Modal => "Modal",
-                zenui_style::token::ZLayerToken::Toast => "Toast",
-                zenui_style::token::ZLayerToken::Tooltip => "Tooltip",
-            },
-        ),
-        _ => unreachable!("the class vocabulary only emits style-shaped tokens"),
+    let (category, variant) = match token {
+        TokenId::Color(token) => ("ColorToken", format!("{token:?}")),
+        TokenId::Spacing(token) => ("SpacingToken", format!("{token:?}")),
+        TokenId::Radius(token) => ("RadiusToken", format!("{token:?}")),
+        TokenId::FontSize(token) => ("FontSizeToken", format!("{token:?}")),
+        TokenId::FontWeight(token) => ("FontWeightToken", format!("{token:?}")),
+        TokenId::LineHeight(token) => ("LineHeightToken", format!("{token:?}")),
+        TokenId::BorderWidth(token) => ("BorderWidthToken", format!("{token:?}")),
+        TokenId::Shadow(token) => ("ShadowToken", format!("{token:?}")),
+        TokenId::MotionDuration(token) => ("MotionDurationToken", format!("{token:?}")),
+        TokenId::MotionEasing(token) => ("MotionEasingToken", format!("{token:?}")),
+        TokenId::ZLayer(token) => ("ZLayerToken", format!("{token:?}")),
+        TokenId::ScrollbarWidth(token) => ("ScrollbarWidthToken", format!("{token:?}")),
     };
+    let variant_of_id = category
+        .strip_suffix("Token")
+        .expect("every token category ends in Token");
     let variant_of_id = format_ident!("{variant_of_id}");
     let category = format_ident!("{category}");
     let variant = format_ident!("{variant}");
@@ -742,40 +688,12 @@ fn length_unit_tokens(unit: zenui_style::LengthUnit) -> TokenStream {
     }
 }
 
-fn color_token_variant(token: zenui_style::token::ColorToken) -> &'static str {
-    use zenui_style::token::ColorToken;
-    match token {
-        ColorToken::Background => "Background",
-        ColorToken::Surface => "Surface",
-        ColorToken::Foreground => "Foreground",
-        ColorToken::Muted => "Muted",
-        ColorToken::MutedHover => "MutedHover",
-        ColorToken::MutedPressed => "MutedPressed",
-        ColorToken::MutedForeground => "MutedForeground",
-        ColorToken::DisabledForeground => "DisabledForeground",
-        ColorToken::Border => "Border",
-        ColorToken::Input => "Input",
-        ColorToken::Primary => "Primary",
-        ColorToken::PrimaryHover => "PrimaryHover",
-        ColorToken::PrimaryPressed => "PrimaryPressed",
-        ColorToken::PrimaryForeground => "PrimaryForeground",
-        ColorToken::Destructive => "Destructive",
-        ColorToken::DestructiveHover => "DestructiveHover",
-        ColorToken::DestructiveForeground => "DestructiveForeground",
-        ColorToken::Ring => "Ring",
-        ColorToken::RingBorder => "RingBorder",
-        ColorToken::Overlay => "Overlay",
-        ColorToken::Shadow => "Shadow",
-        ColorToken::Success => "Success",
-        ColorToken::Warning => "Warning",
-        ColorToken::Info => "Info",
-    }
-}
-
 fn color_tokens(color: zenui_style::Color) -> TokenStream {
     match color {
         zenui_style::Color::Token(token) => {
-            let variant = format_ident!("{}", color_token_variant(token));
+            // ColorToken 的派发 Debug 名就是变体名；重命名会让生成的代码
+            // 引用不存在的变体而在编译期失败。
+            let variant = format_ident!("{token:?}");
             quote! {
                 ::zenui::style::Color::Token(::zenui::style::token::ColorToken::#variant)
             }

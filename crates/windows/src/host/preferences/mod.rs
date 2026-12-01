@@ -244,6 +244,13 @@ pub(super) fn scene_env(
         .with_pressed(window.pressed)
         .with_focus_visible(window.keyboard_modality)
         .with_scroll_offset(window.scroll_offset)
+        .with_scroll_offsets(
+            window
+                .container_offsets
+                .iter()
+                .map(|(node, offset)| (*node, *offset))
+                .collect::<Vec<_>>(),
+        )
         .with_text_scale_percent(preferences.text_scale_percent())
         .with_high_contrast(preferences.high_contrast())
         .with_env_generation(window.env_generation)

@@ -133,11 +133,11 @@ fn mirroring_reflects_the_placed_point_around_the_content_box() {
 fn scroll_offsets_translate_the_content_box() {
     let shape = IconShape::new([super::IconPath::stroked([IconCommand::move_to(0.0, 0.0)])]);
     let icon = IconElement::new(shape, Rect::new(4.0, 30.0, 24.0, 24.0), false, 2.0);
-    let shifted = icon.clone().with_scroll_offset(10);
-    assert_eq!(shifted.rect(), Rect::new(4.0, 20.0, 24.0, 24.0));
+    let shifted = icon.clone().translated(Point::new(-3.0, -10.0));
+    assert_eq!(shifted.rect(), Rect::new(1.0, 20.0, 24.0, 24.0));
     assert_eq!(
         shifted.point(IconPoint::new(0.0, 0.0)),
-        Point::new(4.0, 20.0)
+        Point::new(1.0, 20.0)
     );
     assert_ne!(shifted, icon);
 }

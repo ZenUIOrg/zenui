@@ -23,6 +23,7 @@
 | 原生打开/保存/文件夹对话框、宿主任务 | 已交付 | `crates/windows/tests/file_dialog.rs`、[文件对话框验收](acceptance/stage-three-文件对话框-验收.md)、[保存与文件夹验收](acceptance/stage-three-保存与文件夹-验收.md) | — |
 | OLE 文件拖放 | 已交付 | `crates/runtime/tests/events/file_drop.rs`、[文件拖放验收](acceptance/stage-three-文件拖放-验收.md) | — |
 | 整页滚动、焦点显露、覆盖层滚动条 | 已交付 | `crates/runtime/tests/events/reveal.rs`、[滚动总验收](acceptance/stage-three-滚动总验收.md)、[滚动条验收](acceptance/stage-three-滚动条-验收.md) | — |
+| 嵌套滚动容器、逐层裁剪、每容器滚动条与 UIA Scroll | 已交付 | `crates/render/tests/scene/nested_scroll.rs`、`crates/windows/src/host/tests/nested_scroll.rs`、[滚动与裁剪](reference/滚动与裁剪.md) | 焦点/caret 的容器内自动显露（B05 #547）与任意容器视口虚拟化（B06 #548）仍开放 |
 | 基础布局词汇（flex、绝对定位、尺寸约束、aspect-ratio）、层叠（z-index、overlay 层）与锚点放置（overlay intrinsic、`ResolvedPlacement`） | 已交付 | `crates/render/tests/scene/layout.rs`、`crates/render/tests/scene/stacking.rs`、`crates/render/tests/scene/overlay.rs`、`crates/render/examples/overlay_probe.rs`、[布局参考](reference/布局参考.md)、[渲染场景](guide/渲染场景.md#层叠与-overlay-层) | overlay 内部滚动与逐层裁剪由嵌套滚动容器（#546）接管；grid（#598）与响应式尺寸条件（#595）仍开放 |
 | 方向与 RTL（行顺序、逻辑对齐、文本、滚动条、锚点 side、图标标记） | 已交付 | `crates/render/tests/scene/layout.rs`、`crates/test/tests/test_host/scene.rs`、`crates/windows/src/host/tests/preferences.rs`、[方向与 RTL](reference/方向与RTL.md) | 系统默认方向按用户 UI 语言采样；locale/format provider（#594）与 gallery crate（#541）仍开放 |
 | 图标 intrinsic 与内建矢量图标集 | 已交付 | `crates/render/tests/scene/icons.rs`、`crates/render/tests/gpu.rs`、`crates/test/tests/test_host/scene.rs`、[图标](reference/图标.md) | 17 个内建线性字形、token 尺寸/颜色/描边、RTL 镜像、自定义 `IconRegistry` 与装饰 UIA 语义；组件层图标按钮随后续组件票交付 |

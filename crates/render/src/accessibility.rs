@@ -134,9 +134,6 @@ pub struct AccessibilitySnapshot {
     nodes: Vec<AccessibleNode>,
     by_node: HashMap<NodeId, usize>,
     viewport: Viewport,
-    content_height: f32,
-    scroll: i32,
-    max_scroll: i32,
 }
 
 /// 树中一个可访问节点；根节点没有 `NodeId`。
@@ -156,6 +153,7 @@ pub struct AccessibleNode {
     value: Option<String>,
     composing: bool,
     text: Option<TextGeometry>,
+    scroll: Option<ScrollGeometry>,
     rect: Rect,
     parent: Option<usize>,
     children: Vec<usize>,
@@ -192,17 +190,21 @@ impl TextGeometry {
     }
 }
 
-/// 发布树的垂直滚动几何。
+/// 一个滚动容器或窗口根的二维滚动几何。
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct ScrollGeometry {
+    viewport_width: f32,
+    content_width: f32,
+    offset_x: i32,
+    max_x: i32,
     viewport_height: f32,
     content_height: f32,
-    offset: i32,
-    max_offset: i32,
+    offset_y: i32,
+    max_y: i32,
 }
 
 impl ScrollGeometry {
-    /// 当前发布场景的滚动度量。
+    /// 只有垂直轴的滚动几何；水平轴按不可滚动报告。
     pub const fn new(
         viewport_height: f32,
         content_height: f32,
@@ -210,37 +212,98 @@ impl ScrollGeometry {
         max_offset: i32,
     ) -> Self {
         Self {
+            viewport_width: 0.0,
+            content_width: 0.0,
+            offset_x: 0,
+            max_x: 0,
             viewport_height,
             content_height,
-            offset,
-            max_offset,
+            offset_y: offset,
+            max_y: max_offset,
+        }
+    }
+
+    /// 从场景的容器度量构造；不可滚动的轴以零最大偏移报告。
+    pub fn from_container(container: &crate::scene::ScrollContainer) -> Self {
+        Self {
+            viewport_width: container.padding_box().width,
+            content_width: container.content_width(),
+            offset_x: container.offset().x(),
+            max_x: container.max_offset().x(),
+            viewport_height: container.padding_box().height,
+            content_height: container.content_height(),
+            offset_y: container.offset().y(),
+            max_y: container.max_offset().y(),
         }
     }
 
     /// 最大垂直偏移。
     pub const fn max_offset(&self) -> i32 {
-        self.max_offset
+        self.max_y
+    }
+
+    /// 最大水平偏移。
+    pub const fn max_offset_x(&self) -> i32 {
+        self.max_x
+    }
+
+    /// 已应用的垂直偏移。
+    pub const fn offset(&self) -> i32 {
+        self.offset_y
+    }
+
+    /// 已应用的水平偏移。
+    pub const fn offset_x(&self) -> i32 {
+        self.offset_x
     }
 
     /// 内容是否可垂直滚动。
     pub const fn vertically_scrollable(&self) -> bool {
-        self.max_offset > 0
+        self.max_y > 0
+    }
+
+    /// 内容是否可水平滚动。
+    pub const fn horizontally_scrollable(&self) -> bool {
+        self.max_x > 0
+    }
+
+    /// 是否有任一轴可以滚动。
+    pub const fn is_scrollable(&self) -> bool {
+        self.max_y > 0 || self.max_x > 0
     }
 
     /// 视口占内容高度的百分比。
     pub fn vertical_view_size(&self) -> f64 {
-        if self.content_height <= 0.0 {
-            return 100.0;
-        }
-        (f64::from(self.viewport_height) / f64::from(self.content_height) * 100.0).clamp(0.0, 100.0)
+        view_size(self.viewport_height, self.content_height)
+    }
+
+    /// 视口占内容宽度的百分比。
+    pub fn horizontal_view_size(&self) -> f64 {
+        view_size(self.viewport_width, self.content_width)
     }
 
     /// 已应用偏移占最大偏移的百分比；不可滚动时为 `None`。
     pub fn vertical_scroll_percent(&self) -> Option<f64> {
-        (self.max_offset > 0).then(|| {
-            (f64::from(self.offset) / f64::from(self.max_offset) * 100.0).clamp(0.0, 100.0)
-        })
+        scroll_percent(self.offset_y, self.max_y)
     }
+
+    /// 水平偏移占最大偏移的百分比；不可滚动时为 `None`。
+    pub fn horizontal_scroll_percent(&self) -> Option<f64> {
+        scroll_percent(self.offset_x, self.max_x)
+    }
+}
+
+/// 视口占内容范围的百分比，夹到 0–100。
+fn view_size(viewport: f32, content: f32) -> f64 {
+    if content <= 0.0 {
+        return 100.0;
+    }
+    (f64::from(viewport) / f64::from(content) * 100.0).clamp(0.0, 100.0)
+}
+
+/// 偏移占最大偏移的百分比；不可滚动时为 `None`。
+fn scroll_percent(offset: i32, max: i32) -> Option<f64> {
+    (max > 0).then(|| (f64::from(offset) / f64::from(max) * 100.0).clamp(0.0, 100.0))
 }
 
 impl AccessibilitySnapshot {
@@ -282,14 +345,11 @@ impl AccessibilitySnapshot {
         self.viewport
     }
 
-    /// 发布时的垂直滚动几何。
-    pub const fn scroll_geometry(&self) -> ScrollGeometry {
-        ScrollGeometry::new(
-            self.viewport.height(),
-            self.content_height,
-            self.scroll,
-            self.max_scroll,
-        )
+    /// 发布时窗口根的滚动几何；根不可滚动时为 `None`。
+    ///
+    /// 元素容器的几何在各自节点上；窗口根只在内容真的溢出时暴露。
+    pub fn scroll_geometry(&self) -> Option<ScrollGeometry> {
+        self.root().scroll
     }
 }
 
@@ -369,6 +429,19 @@ impl AccessibleNode {
         self.text.as_ref()
     }
 
+    /// 该节点作为滚动容器时的二维几何；不可滚动时为 `None`。
+    pub const fn scroll_geometry(&self) -> Option<ScrollGeometry> {
+        self.scroll
+    }
+
+    /// 该节点是否暴露 UIA `ScrollPattern`。
+    pub const fn is_scroll_container(&self) -> bool {
+        match self.scroll {
+            Some(scroll) => scroll.is_scrollable(),
+            None => false,
+        }
+    }
+
     /// 节点已平移的逻辑矩形。
     pub const fn rect(&self) -> Rect {
         self.rect
@@ -416,6 +489,7 @@ pub fn build(
         value: None,
         composing: false,
         text: None,
+        scroll: scroll_geometry(scene, None),
         rect: Rect::new(0.0, 0.0, viewport.width(), viewport.height()),
         parent: None,
         children: Vec::new(),
@@ -429,9 +503,6 @@ pub fn build(
         nodes: builder.nodes,
         by_node: builder.by_node,
         viewport,
-        content_height: scene.content_extent().height,
-        scroll: scene.scroll_offset(),
-        max_scroll: scene.max_scroll_offset(),
     }
 }
 
@@ -462,7 +533,7 @@ impl TreeBuilder<'_> {
         };
         let text_input = element.tag() == "text-input";
         let control_type = control_type(element);
-        let rect = scene_element.rect();
+        let rect = scene_element.clipped_rect();
         let value = text_input.then(|| element.text_value().unwrap_or_default().to_owned());
         let composing = element
             .edit()
@@ -512,6 +583,7 @@ impl TreeBuilder<'_> {
             value,
             composing,
             text,
+            scroll: scroll_geometry(self.scene, Some(id)),
             rect,
             parent: Some(parent),
             children: Vec::new(),
@@ -545,6 +617,13 @@ fn is_decorative_icon(element: &SnapshotElement) -> bool {
         && element.semantics().actions().is_empty()
         && element.label().is_none_or(|label| label.trim().is_empty())
         && matches!(element.semantics().role(), None | Some(Role::Presentation))
+}
+
+/// 场景中某容器的滚动几何；容器不存在或两轴都不可滚动时为 `None`。
+fn scroll_geometry(scene: &Scene, node: Option<NodeId>) -> Option<ScrollGeometry> {
+    let container = scene.scroll_container(node)?;
+    let geometry = ScrollGeometry::from_container(container);
+    geometry.is_scrollable().then_some(geometry)
 }
 
 fn accessible_name(element: &SnapshotElement) -> String {

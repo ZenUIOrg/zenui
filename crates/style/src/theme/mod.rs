@@ -27,8 +27,9 @@ use std::fmt;
 
 use crate::token::{
     BorderWidthToken, ColorToken, CubicBezier, FontSizeToken, FontWeightToken, LineHeight,
-    LineHeightToken, MotionDurationToken, MotionEasingToken, RadiusToken, RadiusValue, ShadowToken,
-    ShadowValue, SpacingToken, TOKEN_COUNT, TOKENS, TokenId, TokenKind, TokenValue, ZLayerToken,
+    LineHeightToken, MotionDurationToken, MotionEasingToken, RadiusToken, RadiusValue,
+    ScrollbarWidthToken, ShadowToken, ShadowValue, SpacingToken, TOKEN_COUNT, TOKENS, TokenId,
+    TokenKind, TokenValue, ZLayerToken,
 };
 
 #[cfg(test)]
@@ -209,6 +210,18 @@ impl Theme {
     pub fn spacing(&self, token: SpacingToken) -> Result<i32, MissingToken> {
         match self.get(TokenId::Spacing(token))? {
             TokenValue::Spacing(value) => Ok(value),
+            _ => unreachable!("theme values are kind-checked on insert"),
+        }
+    }
+
+    /// 覆盖式滚动条宽度 token 的逻辑点值；`0` 隐藏滚动条。
+    ///
+    /// # Errors
+    ///
+    /// 主题没有该 token 的值时返回 [`MissingToken`]。
+    pub fn scrollbar_width(&self, token: ScrollbarWidthToken) -> Result<i32, MissingToken> {
+        match self.get(TokenId::ScrollbarWidth(token))? {
+            TokenValue::ScrollbarWidth(value) => Ok(value),
             _ => unreachable!("theme values are kind-checked on insert"),
         }
     }

@@ -4,14 +4,21 @@
 //! 命中、caret、UIA 边界与显露都读取同一份完整场景。
 //!
 //! 每个可见元素同时产出一份内容坐标的绘制载荷（[`PaintElement`]）。场景几何
-//! 是内容坐标减去滚动偏移；绘制载荷保持未平移坐标，滚动只改变绘制时应用的
-//! 偏移，因此未变化的元素不会因为滚动而重写记录（ADR-0010 / ADR-0042）。
+//! 是内容坐标减去祖先滚动偏移；绘制载荷保持未平移坐标，每个条目另带这一帧的
+//! 平移与裁剪，滚动只改变绘制时应用的平移，因此未变化的元素不会因为滚动而
+//! 重写记录（ADR-0010 / ADR-0042 / ADR-0048）。
+//!
+//! 滚动容器逐层应用自己的偏移并裁剪到 padding box；后代元素的 `clip` 是
+//! 祖先裁剪与这些 padding box 的交集。命中、脏矩形与辅助功能边界都读取
+//! 同一份裁剪结果。intrinsic overlay 在页面内容之后独立放置，子树裁剪是
+//! 视口与最终矩形的交集，并在放置后补算子树内的滚动容器。
 
 use std::collections::HashMap;
 
 use taffy::NodeId as TaffyNodeId;
 use taffy::Size as TaffySize;
 use taffy::prelude::AvailableSpace;
+use taffy::prelude::Layout as TaffyLayout;
 use taffy::style::{ExpandedLengthPercentageAuto, LengthPercentageAuto};
 use zenui_presentation::{NodeId, PresentationDelta, PresentationSnapshot, SnapshotElement};
 
@@ -25,11 +32,15 @@ use super::build::Kind;
 use super::interaction::{InteractionPaths, SceneEnv, hovered_self, pressed_self};
 use super::overlay::{OverlaySpec, ResolvedPlacement, place};
 use super::retained::{RetainedLayout, count_nodes};
+use super::scroll::{
+    ContainerPlan, DEFAULT_SCROLLBAR_WIDTH, ScrollAxis, ScrollContainer, ScrollOffset, ScrollPlan,
+};
 use super::stacking::{LiftedRoot, PendingOverlay, SceneLayer, Stacking, paint_children};
-use super::style::{Intrinsic, visual};
+use super::style::{Intrinsic, ResolvedStyle, visual};
 use super::{
-    CaretStop, Decoration, DecorationKind, LayoutStats, PaintElement, Scene, SceneCache,
-    SceneElement, SceneKey, SceneRowBand, TextRun, display_text, next_scene_id, value_index,
+    CaretStop, Decoration, DecorationKind, LayoutStats, PaintElement, PaintEntry, Scene,
+    SceneCache, SceneElement, SceneKey, SceneRowBand, TextRun, display_text, next_scene_id,
+    value_index,
 };
 
 /// 一个文本输入的已整形显示状态，供 run 与装饰共用。
@@ -46,24 +57,24 @@ struct EditView<'a> {
 }
 
 struct Emitter<'a> {
+    /// overlay 放置会重排断开的子树，因此发射阶段持有可变布局。
     layout: &'a mut RetainedLayout,
+    /// 发射前的滚动计划；overlay 放置后按最终布局补算其子树。
+    plan: ScrollPlan,
     snapshot: &'a PresentationSnapshot,
     env: &'a SceneEnv,
     paths: &'a InteractionPaths,
-    /// 当前发射子树的文本/装饰裁剪矩形；页面内容是 viewport。
-    clip: Rect,
-    /// 当前 intrinsic overlay 的裁剪矩形；页面内容与环境提升根为 `None`。
-    overlay_clip: Option<Rect>,
     viewport: Viewport,
     elements: HashMap<NodeId, &'a SnapshotElement>,
     /// 绝对定位节点 → 它的包含块；Taffy 把这些节点的 `location` 记为相对
     /// 包含块，而不是声明父节点。
-    bases: &'a HashMap<TaffyNodeId, TaffyNodeId>,
+    bases: HashMap<TaffyNodeId, TaffyNodeId>,
     /// 已发射节点的边框盒原点（场景坐标与内容坐标），按 Taffy 节点索引。
     ///
-    /// 包含块总是已发射的祖先，因此绝对定位节点取基址时它已在表里。
+    /// 包含块总是已发射的祖先，因此绝对定位节点取基址时它已在表里。滚动
+    /// 容器的场景原点是内容已平移的原点，绝对定位后代因此随内容滚动。
     origins: HashMap<TaffyNodeId, (Point, Point)>,
-    /// 同级 z 排序与 overlay 根提升；页面内容发射完后取出 overlay 根。
+    /// 同级 z 排序与 overlay 根提升；页面内容发射完后取出 overlay 栈。
     stacking: Stacking,
 }
 
@@ -114,17 +125,16 @@ fn emit(
     stats: LayoutStats,
     palette: crate::gpu::RenderPalette,
 ) -> Result<Scene, SceneError> {
-    let root_layout = layout.tree.layout(layout.root).map_err(layout_error)?;
+    let bases = super::scroll::hoisted_bases(layout)?;
+    // 滚动计划只读页面布局；intrinsic overlay 子树与页面根断开，稍后按
+    // 放置后的几何单独补算。
+    let plan = super::scroll::plan(layout, viewport, env, &bases);
     // Taffy 把尺寸对齐到整像素；内容范围仍报告 viewport 的精确逻辑宽度，
     // 并把高度夹到不低于 viewport，保持公开不变式。
-    let content_extent = Rect::new(
-        0.0,
-        0.0,
-        viewport.width(),
-        root_layout.size.height.max(viewport.height()),
-    );
-    let max_scroll_offset = (content_extent.height - viewport.height()).max(0.0) as i32;
-    let scroll_offset = env.scroll_offset().clamp(0, max_scroll_offset);
+    let content_extent = Rect::new(0.0, 0.0, viewport.width(), plan.root_content_height);
+    let max_scroll_offset = plan.root_max;
+    let scroll_offset = plan.root_offset;
+    let viewport_rect = Rect::new(0.0, 0.0, viewport.width(), viewport.height());
     let mut scene = Scene {
         id: next_scene_id(),
         key: SceneKey::new(
@@ -138,6 +148,8 @@ fn emit(
         content_extent,
         scroll_offset,
         max_scroll_offset,
+        scroll_containers: Vec::new(),
+        scrollbars: Vec::new(),
         elements: Vec::new(),
         visible: Vec::new(),
         paint: Vec::new(),
@@ -146,25 +158,51 @@ fn emit(
         caret_visible: true,
         layout_stats: stats,
     };
-    let clip = Rect::new(0.0, 0.0, viewport.width(), viewport.height());
+    // 窗口根本身是一个隐式垂直滚动容器：padding box 是视口，水平轴裁剪
+    // 但不可滚动（整页水平滚动不在当前契约内）。
+    scene.scroll_containers.push(ScrollContainer::new(
+        None,
+        viewport_rect,
+        viewport_rect,
+        viewport.width(),
+        plan.root_content_height,
+        ScrollOffset::new(0, scroll_offset),
+        ScrollOffset::new(0, max_scroll_offset),
+        zenui_style::Overflow::Hidden,
+        zenui_style::Overflow::Auto,
+        DEFAULT_SCROLLBAR_WIDTH,
+        SceneLayer::Content,
+    ));
+    if let Some(bar) = super::scroll::scrollbar_for(
+        viewport_rect,
+        None,
+        ScrollAxis::Vertical,
+        scroll_offset,
+        max_scroll_offset,
+        plan.root_content_height,
+        env.direction(),
+        DEFAULT_SCROLLBAR_WIDTH,
+        false,
+        viewport_rect,
+    ) {
+        scene.scrollbars.push(bar);
+    }
     // 平移发生在布局之后：内容坐标不变，所有 emitted 几何共享同一偏移。
     let origin = Point::new(0.0, 0.0 - scroll_offset as f32);
-    let bases = hoisted_bases(layout)?;
     let root = layout.root;
     let stacking = Stacking::new(snapshot, env, layout)?;
     let mut emitter = Emitter {
         layout,
+        plan,
         snapshot,
         env,
         paths,
-        clip,
-        overlay_clip: None,
         viewport,
         elements: snapshot
             .elements()
             .map(|element| (element.id(), element))
             .collect(),
-        bases: &bases,
+        bases,
         origins: HashMap::new(),
         stacking,
     };
@@ -173,6 +211,7 @@ fn emit(
         origin,
         Point::ZERO,
         None,
+        viewport_rect,
         shaper,
         &mut scene,
         SceneLayer::Content,
@@ -192,17 +231,14 @@ fn emit(
         emitter.emit_unit(unit, &pending, shaper, &mut scene, &mut overlay_nodes)?;
     }
     scene.layout_stats = scene.layout_stats.with_overlay_nodes(overlay_nodes);
-    // 与 GPU 剔除谓词一致：视口内的点只可能命中这份索引里的元素。overlay
-    // 子树的裁剪矩形同时限制可见性，超出最终矩形的内容不绘制、不命中。
+    // 与 GPU 剔除谓词一致：视口与有效裁剪内的点只可能命中这份索引里的元素。
     scene.visible = scene
         .elements
         .iter()
         .enumerate()
         .filter(|(_, element)| {
             viewport_intersects(element.rect(), viewport)
-                && element
-                    .clip
-                    .is_none_or(|clip| intersects(element.rect(), clip))
+                && overlaps_clip(element.rect(), element.clip())
         })
         .map(|(index, _)| index as u32)
         .collect();
@@ -216,7 +252,7 @@ fn emit(
             })?;
         scene.row_bands.push(SceneRowBand {
             key: band.key(),
-            top: element.rect().y + scroll_offset as f32,
+            top: element.content_rect().y,
             row_height: band.row_height().resolve(element.resolved.font_size()),
             first_row: band.first_row(),
             total_rows: band.total_rows(),
@@ -226,8 +262,9 @@ fn emit(
 }
 
 impl Emitter<'_> {
-    /// 发射一个节点；`origin` 是场景坐标原点（含滚动平移），`content_origin`
-    /// 是同一节点的未平移内容坐标原点。
+    /// 发射一个节点；`origin` 是场景坐标原点（含祖先滚动平移），
+    /// `content_origin` 是同一节点的未平移内容坐标原点，`clip` 是这一级
+    /// 实际生效的裁剪。
     ///
     /// 对绝对定位节点，两个原点已经是包含块的边框盒原点：Taffy 把这类节点的
     /// `location` 记为相对包含块，而不是声明父节点。
@@ -238,6 +275,7 @@ impl Emitter<'_> {
         origin: Point,
         content_origin: Point,
         parent: Option<NodeId>,
+        clip: Rect,
         shaper: &mut TextShaper,
         scene: &mut Scene,
         layer: SceneLayer,
@@ -257,15 +295,22 @@ impl Emitter<'_> {
         );
         let border_origin = Point::new(rect.x, rect.y);
         let content_border_origin = Point::new(content_rect.x, content_rect.y);
-        self.origins
-            .insert(node, (border_origin, content_border_origin));
         if node == self.layout.root {
+            // 合成根不是元素；它的绝对定位子节点仍以它为包含块。
+            self.origins.insert(
+                node,
+                (
+                    Point::new(origin.x, origin.y),
+                    Point::new(content_origin.x, content_origin.y),
+                ),
+            );
             for child in paint_children(self.layout, node)? {
                 self.emit_child(
                     child,
                     border_origin,
                     content_border_origin,
                     parent,
+                    clip,
                     shaper,
                     scene,
                     layer,
@@ -293,6 +338,22 @@ impl Emitter<'_> {
         let resolved = meta.resolved.ok_or_else(|| SceneError::Layout {
             message: String::from("a laid-out element has no resolved style"),
         })?;
+        let container = self.plan.container(node);
+        let own_offset = container.map_or(ScrollOffset::ZERO, |plan| plan.offset);
+        // 元素自身的平移只来自祖先滚动；它自己的偏移只作用于子内容。
+        // 子内容的场景原点是自己的边框盒原点再减去自己的滚动偏移；内容
+        // 坐标原点保持不变，因此平移只影响绘制与命中，不改变布局与记录。
+        let translation = Point::new(
+            border_origin.x - content_border_origin.x,
+            border_origin.y - content_border_origin.y,
+        );
+        let content_scene_origin = Point::new(
+            border_origin.x - own_offset.x() as f32,
+            border_origin.y - own_offset.y() as f32,
+        );
+        self.origins
+            .insert(node, (content_scene_origin, content_border_origin));
+        let content_clip = content_clip(rect, layout, resolved, clip);
         let children = self.layout.tree.children(node).map_err(layout_error)?;
         // 文本 run 直接以内容坐标整形：滚动偏移不参与 shaping，也不进入记录。
         let mut content_runs: Vec<TextRun> = Vec::new();
@@ -302,12 +363,12 @@ impl Emitter<'_> {
             }
             let child_layout = self.layout.tree.layout(*child).map_err(layout_error)?;
             let child_rect = Rect::new(
-                rect.x + child_layout.location.x,
-                rect.y + child_layout.location.y,
+                content_scene_origin.x + child_layout.location.x,
+                content_scene_origin.y + child_layout.location.y,
                 child_layout.size.width,
                 child_layout.size.height,
             );
-            if !intersects(child_rect, self.clip) {
+            if !intersects(child_rect, content_clip) {
                 continue;
             }
             let child_content = Rect::new(
@@ -339,7 +400,7 @@ impl Emitter<'_> {
         let mut content_decorations: Vec<(DecorationKind, Rect)> = Vec::new();
         let mut caret = None;
         let mut caret_stops = None;
-        if intrinsic == Intrinsic::TextInput && intersects(rect, self.clip) {
+        if intrinsic == Intrinsic::TextInput && intersects(rect, clip) {
             let (content, width) = content_box(content_rect, layout);
             let (display, preedit, composition) = display_text(element);
             let text_layout = shaper.shape(&display, width, resolved.text_style());
@@ -377,17 +438,16 @@ impl Emitter<'_> {
         });
         let scene_icon = content_icon
             .clone()
-            .map(|icon| icon.with_scroll_offset(scene.scroll_offset));
+            .map(|icon| icon.translated(translation));
         let hovered = hovered_self(self.env, self.paths, id);
         let pointer_pressed = pressed_self(self.env, self.paths, id);
-        let offset = -(scene.scroll_offset as f32);
-        let scene_runs = translated_runs(&content_runs, offset);
+        let scene_runs = translated_runs(&content_runs, translation);
         let scene_stops = caret_stops.map(|stops: Vec<CaretStop>| {
             stops
                 .into_iter()
                 .map(|stop| CaretStop {
                     value_index: stop.value_index,
-                    caret: translated_rect(stop.caret, offset),
+                    caret: translated_rect(stop.caret, translation),
                 })
                 .collect()
         });
@@ -395,7 +455,7 @@ impl Emitter<'_> {
             scene.decorations.push(Decoration {
                 node: id,
                 kind: *kind,
-                rect: translated_rect(*decoration, offset),
+                rect: translated_rect(*decoration, translation),
             });
         }
         if let Some(caret) = caret {
@@ -403,7 +463,7 @@ impl Emitter<'_> {
             scene.decorations.push(Decoration {
                 node: id,
                 kind: DecorationKind::Caret,
-                rect: translated_rect(caret, offset),
+                rect: translated_rect(caret, translation),
             });
         }
         // 外轮廓画在边框盒外；绘制记录的保守范围必须覆盖它，否则
@@ -439,6 +499,8 @@ impl Emitter<'_> {
             parent,
             tag: element.tag(),
             rect,
+            clip,
+            content_rect,
             visual,
             resolved,
             layer,
@@ -448,31 +510,109 @@ impl Emitter<'_> {
             focused,
             text: scene_runs,
             caret_stops: scene_stops,
-            clip: self.overlay_clip,
             placement: None,
             icon: scene_icon,
         });
-        // 可见性只取决于平移后的边框盒与 viewport（以及 overlay 裁剪），
-        // 与公开索引使用同一谓词。
-        if viewport_intersects(rect, self.viewport)
-            && self.overlay_clip.is_none_or(|clip| intersects(rect, clip))
-        {
+        // 可见性只取决于平移后的边框盒与 viewport、以及有效裁剪；公开索引
+        // 与绘制记录使用同一谓词。
+        if viewport_intersects(rect, self.viewport) && overlaps_clip(rect, clip) {
+            scene.paint.push(PaintEntry {
+                element: paint,
+                translation,
+                clip,
+            });
             scene.visible.push((scene.elements.len() - 1) as u32);
-            scene.paint.push(paint);
         }
+        self.emit_scroll_container(scene, id, rect, layout, clip, container, layer);
 
         for child in paint_children(self.layout, node)? {
             self.emit_child(
                 child,
-                border_origin,
+                content_scene_origin,
                 content_border_origin,
                 Some(id),
+                content_clip,
                 shaper,
                 scene,
                 layer,
             )?;
         }
         Ok(())
+    }
+
+    /// 记录一个元素容器的滚动度量与覆盖式滚动条。
+    #[allow(clippy::too_many_arguments)]
+    fn emit_scroll_container(
+        &self,
+        scene: &mut Scene,
+        id: NodeId,
+        rect: Rect,
+        layout: &TaffyLayout,
+        clip: Rect,
+        plan: Option<&ContainerPlan>,
+        layer: SceneLayer,
+    ) {
+        let Some(plan) = plan else {
+            return;
+        };
+        // padding box 是容器自身的边框盒减去边框宽度；它不随容器自己的
+        // 滚动偏移移动。
+        let padding_box = Rect::new(
+            rect.x + layout.border.left,
+            rect.y + layout.border.top,
+            (rect.width - layout.border.left - layout.border.right).max(0.0),
+            (rect.height - layout.border.top - layout.border.bottom).max(0.0),
+        );
+        scene.scroll_containers.push(ScrollContainer::new(
+            Some(id),
+            rect,
+            padding_box,
+            plan.content_width,
+            plan.content_height,
+            plan.offset,
+            plan.max_offset,
+            plan.overflow_x,
+            plan.overflow_y,
+            plan.scrollbar_width,
+            layer,
+        ));
+        let viewport_rect = Rect::new(0.0, 0.0, self.viewport.width(), self.viewport.height());
+        let bar_clip = intersect_rect(clip, viewport_rect);
+        if !intersects(padding_box, bar_clip) {
+            return;
+        }
+        if plan.overflow_y.is_scrollable()
+            && let Some(bar) = super::scroll::scrollbar_for(
+                padding_box,
+                Some(id),
+                ScrollAxis::Vertical,
+                plan.offset.y(),
+                plan.max_offset.y(),
+                plan.content_height,
+                self.env.direction(),
+                plan.scrollbar_width,
+                plan.overflow_y == zenui_style::Overflow::Scroll,
+                bar_clip,
+            )
+        {
+            scene.scrollbars.push(bar);
+        }
+        if plan.overflow_x.is_scrollable()
+            && let Some(bar) = super::scroll::scrollbar_for(
+                padding_box,
+                Some(id),
+                ScrollAxis::Horizontal,
+                plan.offset.x(),
+                plan.max_offset.x(),
+                plan.content_width,
+                self.env.direction(),
+                plan.scrollbar_width,
+                plan.overflow_x == zenui_style::Overflow::Scroll,
+                bar_clip,
+            )
+        {
+            scene.scrollbars.push(bar);
+        }
     }
 
     /// 发射一个子节点；页面内容层里的 overlay 根被推迟到 overlay 层。
@@ -483,6 +623,7 @@ impl Emitter<'_> {
         parent_origin: Point,
         parent_content_origin: Point,
         parent: Option<NodeId>,
+        clip: Rect,
         shaper: &mut TextShaper,
         scene: &mut Scene,
         layer: SceneLayer,
@@ -492,10 +633,19 @@ impl Emitter<'_> {
         if layer == SceneLayer::Content
             && let Some(id) = self.overlay_root_id(child)
         {
-            self.stacking.defer(child, origin, content_origin, id);
+            self.stacking.defer(child, origin, content_origin, id, clip);
             return Ok(());
         }
-        self.emit_node(child, origin, content_origin, parent, shaper, scene, layer)
+        self.emit_node(
+            child,
+            origin,
+            content_origin,
+            parent,
+            clip,
+            shaper,
+            scene,
+            layer,
+        )
     }
 
     /// 子节点若是环境标记的 overlay 根，返回它的 Node ID。
@@ -530,8 +680,9 @@ impl Emitter<'_> {
     /// 发射一个 overlay 单元；嵌套单元在父单元之后递归发射。
     ///
     /// intrinsic overlay 先独立测量并解析放置，再以最终矩形为原点发射整棵
-    /// 子树；环境标记的页面根沿用页面布局时的原点。两者都进入 overlay 层，
-    /// 因此绘制后于页面内容、命中先于页面内容。
+    /// 子树，并按放置后的布局补算子树内的滚动容器；环境标记的页面根沿用
+    /// 页面布局时的原点与提升前裁剪。两者都进入 overlay 层，因此绘制后于
+    /// 页面内容、命中先于页面内容。
     fn emit_unit(
         &mut self,
         unit: LiftedRoot,
@@ -552,6 +703,7 @@ impl Emitter<'_> {
             let anchor = self.resolve_anchor(&spec, scene)?;
             let (rect, placement, nodes) = self.place_overlay(unit.node, &spec, anchor, shaper)?;
             *overlay_nodes += nodes;
+            self.refresh_scroll_plan(unit.node);
             let location = self
                 .layout
                 .tree
@@ -560,26 +712,21 @@ impl Emitter<'_> {
                 .location;
             let origin = Point::new(rect.x - location.x, rect.y - location.y);
             // 内容坐标 = 场景坐标 + 滚动偏移；绘制记录在编码时统一减去
-            // 滚动偏移，因此 overlay 不随整页滚动平移。
+            // 条目平移，因此 overlay 不随整页滚动平移。
             let scroll = scene.scroll_offset as f32;
             let content_origin = Point::new(origin.x + scroll, origin.y + scroll);
             let viewport = Rect::new(0.0, 0.0, self.viewport.width(), self.viewport.height());
-            let clip = intersection(viewport, rect);
-            let previous_clip = self.clip;
-            let previous_overlay = self.overlay_clip;
-            self.clip = clip;
-            self.overlay_clip = Some(clip);
+            let clip = intersect_rect(viewport, rect);
             self.emit_node(
                 unit.node,
                 origin,
                 content_origin,
                 None,
+                clip,
                 shaper,
                 scene,
                 SceneLayer::Overlay,
             )?;
-            self.clip = previous_clip;
-            self.overlay_clip = previous_overlay;
             if let Some(element) = scene
                 .elements
                 .iter_mut()
@@ -596,6 +743,7 @@ impl Emitter<'_> {
                 deferred.origin,
                 deferred.content_origin,
                 deferred.parent,
+                deferred.clip,
                 shaper,
                 scene,
                 SceneLayer::Overlay,
@@ -605,6 +753,18 @@ impl Emitter<'_> {
             self.emit_unit(child, pending, shaper, scene, overlay_nodes)?;
         }
         Ok(())
+    }
+
+    /// 放置后按当前 Taffy 几何补算 overlay 子树内的滚动容器。
+    fn refresh_scroll_plan(&mut self, root: TaffyNodeId) {
+        let Emitter {
+            layout,
+            plan,
+            env,
+            bases,
+            ..
+        } = self;
+        super::scroll::plan_subtree(layout, root, env, bases, &mut plan.containers);
     }
 
     /// 解析 overlay 的锚点矩形：虚拟点是零尺寸矩形，关系锚点读取已发射
@@ -680,13 +840,50 @@ impl Emitter<'_> {
     }
 }
 
-/// 两个矩形的交集；不相交时宽度或高度为 0。
-fn intersection(left: Rect, right: Rect) -> Rect {
+/// 后代实际生效的裁剪：祖先裁剪与自身 padding box 在裁剪轴上的交集。
+///
+/// 只裁剪声明了非 `visible` 的轴；另一个轴保持祖先裁剪。裁剪不改变布局，
+/// 也不改变元素自身的可命中区域。
+fn content_clip(rect: Rect, layout: &TaffyLayout, resolved: ResolvedStyle, clip: Rect) -> Rect {
+    let padding_box = Rect::new(
+        rect.x + layout.border.left,
+        rect.y + layout.border.top,
+        (rect.width - layout.border.left - layout.border.right).max(0.0),
+        (rect.height - layout.border.top - layout.border.bottom).max(0.0),
+    );
+    let mut clip = clip;
+    if resolved.effective_overflow_x().clips() {
+        let x = clip.x.max(padding_box.x);
+        let right = clip.right().min(padding_box.right());
+        clip = Rect::new(x, clip.y, (right - x).max(0.0), clip.height);
+    }
+    if resolved.effective_overflow_y().clips() {
+        let y = clip.y.max(padding_box.y);
+        let bottom = clip.bottom().min(padding_box.bottom());
+        clip = Rect::new(clip.x, y, clip.width, (bottom - y).max(0.0));
+    }
+    clip
+}
+
+/// 元素是否可能落在裁剪内；零面积元素仍保留，和视口剔除的谓词一致。
+///
+/// 退化元素可能携带溢出的 glyph run，因此不能仅因自身面积为零就丢弃。
+fn overlaps_clip(rect: Rect, clip: Rect) -> bool {
+    clip.width > 0.0
+        && clip.height > 0.0
+        && rect.x < clip.right()
+        && rect.right() > clip.x
+        && rect.y < clip.bottom()
+        && rect.bottom() > clip.y
+}
+
+/// 两个矩形的交集；没有正面积交集时返回零面积矩形。
+fn intersect_rect(left: Rect, right: Rect) -> Rect {
     let x = left.x.max(right.x);
     let y = left.y.max(right.y);
-    let right_edge = left.right().min(right.right());
-    let bottom_edge = left.bottom().min(right.bottom());
-    Rect::new(x, y, (right_edge - x).max(0.0), (bottom_edge - y).max(0.0))
+    let width = (left.right().min(right.right()) - x).max(0.0);
+    let height = (left.bottom().min(right.bottom()) - y).max(0.0);
+    Rect::new(x, y, width, height)
 }
 
 /// 把 Taffy 的最大尺寸限制到 `cap`；已有的更小长度上限保持不变。
@@ -697,40 +894,21 @@ fn cap_max_size(value: LengthPercentageAuto, cap: f32) -> LengthPercentageAuto {
     }
 }
 
-/// 每个绝对定位节点 → 它的包含块。
-///
-/// 包含块由已完成的 Taffy 布局记录：节点自己的 `hoisted_children` 就是它
-/// 认领的绝对定位盒子。文本 leaf 没有样式，只能是他人的包含块内容，不登记。
-fn hoisted_bases(layout: &RetainedLayout) -> Result<HashMap<TaffyNodeId, TaffyNodeId>, SceneError> {
-    let mut bases = HashMap::new();
-    for node in layout
-        .meta
-        .keys()
-        .copied()
-        .chain(std::iter::once(layout.root))
-    {
-        for child in layout.tree.hoisted_children(node).map_err(layout_error)? {
-            bases.insert(*child, node);
-        }
-    }
-    Ok(bases)
-}
-
 /// 场景坐标下的 run：内容坐标统一平移；shaping 本身与偏移无关。
-fn translated_runs(runs: &[TextRun], offset: f32) -> Vec<TextRun> {
+fn translated_runs(runs: &[TextRun], translation: Point) -> Vec<TextRun> {
     runs.iter()
         .map(|run| {
             TextRun::new(
                 run.font().clone(),
                 run.font_size(),
                 run.normalized_coords().to_vec(),
-                run.baseline() + offset,
+                run.baseline() + translation.y,
                 run.glyphs()
                     .iter()
                     .map(|glyph| super::PositionedGlyph {
                         id: glyph.id,
-                        x: glyph.x,
-                        y: glyph.y + offset,
+                        x: glyph.x + translation.x,
+                        y: glyph.y + translation.y,
                         advance: glyph.advance,
                     })
                     .collect(),
@@ -739,8 +917,13 @@ fn translated_runs(runs: &[TextRun], offset: f32) -> Vec<TextRun> {
         .collect()
 }
 
-fn translated_rect(rect: Rect, offset: f32) -> Rect {
-    Rect::new(rect.x, rect.y + offset, rect.width, rect.height)
+fn translated_rect(rect: Rect, translation: Point) -> Rect {
+    Rect::new(
+        rect.x + translation.x,
+        rect.y + translation.y,
+        rect.width,
+        rect.height,
+    )
 }
 
 /// 一个元素可能覆盖的范围：边框盒并上字形与装饰的越界部分；内容坐标。

@@ -11,6 +11,8 @@ use zenui_style::theme::Theme;
 
 use crate::icon::IconRegistry;
 
+use super::scroll::ScrollOffset;
+
 /// 宿主拥有的呈现环境；不属于 presentation snapshot。
 ///
 /// `Default` 表示没有指针、指针输入方式，滚动偏移为 0，文本缩放 100%，
@@ -29,6 +31,7 @@ pub struct SceneEnv {
     drag_over: Option<NodeId>,
     focus_visible: bool,
     scroll_offset: i32,
+    scroll_offsets: Arc<[(NodeId, ScrollOffset)]>,
     text_scale_percent: u16,
     high_contrast: bool,
     env_generation: u64,
@@ -47,6 +50,7 @@ impl Default for SceneEnv {
             drag_over: None,
             focus_visible: false,
             scroll_offset: 0,
+            scroll_offsets: Arc::default(),
             text_scale_percent: 100,
             high_contrast: false,
             env_generation: 0,
@@ -90,6 +94,33 @@ impl SceneEnv {
     pub const fn with_scroll_offset(mut self, offset: i32) -> Self {
         self.scroll_offset = offset;
         self
+    }
+
+    /// 元素滚动容器的宿主偏移；每个 NodeId 至多一项，重复项由宿主避免。
+    ///
+    /// 场景构建时逐容器夹到内容范围，并通过 [`super::Scene::scroll_containers`]
+    /// 报告实际偏移。偏移是呈现环境，不进入快照、不改变 Node ID；不在表中的
+    /// 容器按零偏移处理。窗口根的整页偏移仍由 [`SceneEnv::with_scroll_offset`]
+    /// 表达。
+    pub fn with_scroll_offsets(
+        mut self,
+        offsets: impl Into<Arc<[(NodeId, ScrollOffset)]>>,
+    ) -> Self {
+        self.scroll_offsets = offsets.into();
+        self
+    }
+
+    /// 元素容器的宿主偏移；顺序与宿主给出的顺序一致。
+    pub fn scroll_offsets(&self) -> &[(NodeId, ScrollOffset)] {
+        &self.scroll_offsets
+    }
+
+    /// 元素容器偏移的查找表；重复 NodeId 时后出现的项胜出。
+    pub(super) fn scroll_offset_map(&self) -> std::collections::HashMap<NodeId, ScrollOffset> {
+        self.scroll_offsets
+            .iter()
+            .map(|(node, offset)| (*node, *offset))
+            .collect()
     }
 
     /// 界面方向；窗口/应用级环境输入，不进入快照或应用状态。

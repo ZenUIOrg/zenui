@@ -43,28 +43,29 @@ use windows::Win32::UI::Accessibility::{
     IInvokeProvider, IInvokeProvider_Impl, IRawElementProviderFragment,
     IRawElementProviderFragment_Impl, IRawElementProviderFragmentRoot,
     IRawElementProviderFragmentRoot_Impl, IRawElementProviderSimple,
-    IRawElementProviderSimple_Impl, IToggleProvider, IToggleProvider_Impl, IValueProvider,
-    IValueProvider_Impl, NavigateDirection, NavigateDirection_FirstChild,
-    NavigateDirection_LastChild, NavigateDirection_NextSibling, NavigateDirection_Parent,
-    NavigateDirection_PreviousSibling, ProviderOptions, ProviderOptions_ServerSideProvider,
-    ToggleState, ToggleState_Off, ToggleState_On, UIA_AutomationIdPropertyId,
-    UIA_BoundingRectanglePropertyId, UIA_ButtonControlTypeId, UIA_CheckBoxControlTypeId,
-    UIA_ClassNamePropertyId, UIA_ComboBoxControlTypeId, UIA_ControlTypePropertyId,
-    UIA_CustomControlTypeId, UIA_DataItemControlTypeId, UIA_E_ELEMENTNOTAVAILABLE,
-    UIA_E_INVALIDOPERATION, UIA_E_NOTSUPPORTED, UIA_EditControlTypeId, UIA_FrameworkIdPropertyId,
-    UIA_GroupControlTypeId, UIA_HasKeyboardFocusPropertyId, UIA_HyperlinkControlTypeId,
-    UIA_ImageControlTypeId, UIA_InvokePatternId, UIA_IsContentElementPropertyId,
-    UIA_IsControlElementPropertyId, UIA_IsEnabledPropertyId, UIA_IsKeyboardFocusablePropertyId,
-    UIA_IsOffscreenPropertyId, UIA_ListControlTypeId, UIA_ListItemControlTypeId,
-    UIA_MenuControlTypeId, UIA_MenuItemControlTypeId, UIA_NamePropertyId,
-    UIA_NativeWindowHandlePropertyId, UIA_PaneControlTypeId, UIA_ProcessIdPropertyId,
-    UIA_ProgressBarControlTypeId, UIA_ProviderDescriptionPropertyId, UIA_RadioButtonControlTypeId,
-    UIA_ScrollPatternId, UIA_SeparatorControlTypeId, UIA_SliderControlTypeId,
-    UIA_StatusBarControlTypeId, UIA_TabControlTypeId, UIA_TabItemControlTypeId,
-    UIA_TableControlTypeId, UIA_TextControlTypeId, UIA_TextPatternId, UIA_TogglePatternId,
-    UIA_ToggleToggleStatePropertyId, UIA_ToolBarControlTypeId, UIA_ToolTipControlTypeId,
-    UIA_TreeControlTypeId, UIA_TreeItemControlTypeId, UIA_ValuePatternId, UIA_WindowControlTypeId,
-    UiaAppendRuntimeId, UiaHostProviderFromHwnd, UiaRect,
+    IRawElementProviderSimple_Impl, IScrollItemProvider, IScrollItemProvider_Impl, IToggleProvider,
+    IToggleProvider_Impl, IValueProvider, IValueProvider_Impl, NavigateDirection,
+    NavigateDirection_FirstChild, NavigateDirection_LastChild, NavigateDirection_NextSibling,
+    NavigateDirection_Parent, NavigateDirection_PreviousSibling, ProviderOptions,
+    ProviderOptions_ServerSideProvider, ToggleState, ToggleState_Off, ToggleState_On,
+    UIA_AutomationIdPropertyId, UIA_BoundingRectanglePropertyId, UIA_ButtonControlTypeId,
+    UIA_CheckBoxControlTypeId, UIA_ClassNamePropertyId, UIA_ComboBoxControlTypeId,
+    UIA_ControlTypePropertyId, UIA_CustomControlTypeId, UIA_DataItemControlTypeId,
+    UIA_E_ELEMENTNOTAVAILABLE, UIA_E_INVALIDOPERATION, UIA_E_NOTSUPPORTED, UIA_EditControlTypeId,
+    UIA_FrameworkIdPropertyId, UIA_GroupControlTypeId, UIA_HasKeyboardFocusPropertyId,
+    UIA_HyperlinkControlTypeId, UIA_ImageControlTypeId, UIA_InvokePatternId,
+    UIA_IsContentElementPropertyId, UIA_IsControlElementPropertyId, UIA_IsEnabledPropertyId,
+    UIA_IsKeyboardFocusablePropertyId, UIA_IsOffscreenPropertyId, UIA_ListControlTypeId,
+    UIA_ListItemControlTypeId, UIA_MenuControlTypeId, UIA_MenuItemControlTypeId,
+    UIA_NamePropertyId, UIA_NativeWindowHandlePropertyId, UIA_PaneControlTypeId,
+    UIA_ProcessIdPropertyId, UIA_ProgressBarControlTypeId, UIA_ProviderDescriptionPropertyId,
+    UIA_RadioButtonControlTypeId, UIA_ScrollItemPatternId, UIA_ScrollPatternId,
+    UIA_SeparatorControlTypeId, UIA_SliderControlTypeId, UIA_StatusBarControlTypeId,
+    UIA_TabControlTypeId, UIA_TabItemControlTypeId, UIA_TableControlTypeId, UIA_TextControlTypeId,
+    UIA_TextPatternId, UIA_TogglePatternId, UIA_ToggleToggleStatePropertyId,
+    UIA_ToolBarControlTypeId, UIA_ToolTipControlTypeId, UIA_TreeControlTypeId,
+    UIA_TreeItemControlTypeId, UIA_ValuePatternId, UIA_WindowControlTypeId, UiaAppendRuntimeId,
+    UiaHostProviderFromHwnd, UiaRect,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::IsWindowEnabled;
 use windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow;
@@ -87,7 +88,6 @@ pub struct AccessibilityTree {
     nodes: Vec<AccessibleNode>,
     by_node: HashMap<NodeId, usize>,
     scale: f32,
-    scroll: ScrollGeometry,
 }
 
 /// 树中一个可访问节点。
@@ -111,6 +111,7 @@ pub struct AccessibleNode {
     value: Option<String>,
     composing: bool,
     text: Option<TextGeometry>,
+    scroll: Option<ScrollGeometry>,
     rect: Rect,
     parent: Option<usize>,
     children: Vec<usize>,
@@ -172,9 +173,25 @@ impl AccessibilityTree {
         self.scale
     }
 
-    /// 发布时场景的垂直滚动几何。
-    pub(crate) const fn scroll_geometry(&self) -> &ScrollGeometry {
-        &self.scroll
+    /// 发布时窗口根的滚动几何；根不可滚动时为 `None`。
+    #[cfg(test)]
+    pub(crate) fn scroll_geometry(&self) -> Option<&ScrollGeometry> {
+        self.root().scroll.as_ref()
+    }
+
+    /// 指定节点祖先链中最近的可滚动容器（含窗口根）。
+    pub(crate) fn scroll_ancestor(&self, index: usize) -> Option<usize> {
+        let mut current = self.parent_index(index);
+        while let Some(parent) = current {
+            if self
+                .node_at(parent)
+                .is_some_and(AccessibleNode::is_scroll_container)
+            {
+                return Some(parent);
+            }
+            current = self.parent_index(parent);
+        }
+        None
     }
 
     /// 节点已平移的逻辑矩形；`node` 应来自本树。
@@ -290,6 +307,16 @@ impl AccessibleNode {
     pub(crate) const fn text_geometry(&self) -> Option<&TextGeometry> {
         self.text.as_ref()
     }
+
+    /// 该节点作为滚动容器的二维几何；不可滚动时为 `None`。
+    pub(crate) const fn scroll_geometry(&self) -> Option<ScrollGeometry> {
+        self.scroll
+    }
+
+    /// 该节点是否暴露 UIA `ScrollPattern`。
+    pub(crate) fn is_scroll_container(&self) -> bool {
+        self.scroll.is_some_and(|scroll| scroll.is_scrollable())
+    }
 }
 
 /// 每个窗口的 provider 本地运行时 ID 分配器；Node ID 卸载后可回收表项。
@@ -355,14 +382,28 @@ impl UiAction {
     }
 }
 
-/// UIA 滚动动作；`Percent` 以 0..=100 的垂直百分比表达目标。
+/// 一个轴上的 UIA 滚动步长。
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) enum ScrollStep {
+    /// 一行；布尔值表示正向（下/右）。
+    Line(bool),
+    /// 一页；布尔值表示正向（下/右）。
+    Page(bool),
+}
+
+/// UIA 滚动动作；每个轴独立，`Percent` 以 0..=100 表达目标。
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) enum ScrollCommand {
-    PageUp,
-    PageDown,
-    LineUp,
-    LineDown,
-    Percent(f64),
+    /// 水平与垂直方向的步长滚动。
+    Steps {
+        horizontal: Option<ScrollStep>,
+        vertical: Option<ScrollStep>,
+    },
+    /// 水平/垂直百分比；`None` 表示该轴不动。
+    Percent {
+        horizontal: Option<f64>,
+        vertical: Option<f64>,
+    },
 }
 
 /// provider 注入 runtime 与窗口令牌后的 Node 请求。
@@ -374,11 +415,20 @@ pub(crate) struct UiActionRequest {
     pub(crate) action: UiAction,
 }
 
-/// Scroll 请求不含 NodeId，身份只能来自 provider 创建时注入的窗口令牌。
+/// Scroll 请求的目标容器来自 provider 创建时注入的键（`None` 是窗口根）；
+/// 身份仍只能来自窗口令牌。
 pub(crate) struct ScrollRequest {
     pub(crate) runtime: u32,
     pub(crate) activation: ActivationId,
+    pub(crate) target: Option<NodeId>,
     pub(crate) command: ScrollCommand,
+}
+
+/// ScrollItem 请求：把元素滚进最近的可滚动祖先。
+pub(crate) struct ScrollItemRequest {
+    pub(crate) runtime: u32,
+    pub(crate) activation: ActivationId,
+    pub(crate) node: NodeId,
 }
 
 /// provider 线程 → UI 线程的同一个 per-window FIFO；Node 与 Scroll 共享
@@ -386,6 +436,7 @@ pub(crate) struct ScrollRequest {
 pub(crate) enum ProviderAction {
     Node(UiActionRequest),
     Scroll(ScrollRequest),
+    ScrollItem(ScrollItemRequest),
 }
 
 /// 单个窗口最多保留的待执行动作数。
@@ -503,11 +554,21 @@ impl WindowAccessibility {
     }
 
     /// 排入一个 Scroll 动作；它与 Node 共用同一队列与上限。
-    pub(crate) fn enqueue_scroll(&self, command: ScrollCommand) -> bool {
+    pub(crate) fn enqueue_scroll(&self, target: Option<NodeId>, command: ScrollCommand) -> bool {
         self.enqueue(ProviderAction::Scroll(ScrollRequest {
             runtime: self.runtime,
             activation: self.activation,
+            target,
             command,
+        }))
+    }
+
+    /// 排入一个 ScrollItem 动作；与其它动作共用同一队列与上限。
+    pub(crate) fn enqueue_scroll_item(&self, node: NodeId) -> bool {
+        self.enqueue(ProviderAction::ScrollItem(ScrollItemRequest {
+            runtime: self.runtime,
+            activation: self.activation,
+            node,
         }))
     }
 
@@ -646,6 +707,42 @@ impl IToggleProvider_Impl for TogglePattern_Impl {
     }
 }
 
+/// ScrollItem 模式：把元素滚进最近的可滚动祖先。
+///
+/// provider 线程只校验树身份并排队；UI 线程按最新场景计算每个祖先容器
+/// 的目标偏移。没有可滚动祖先或元素已卸载时返回不可用，不静默成功。
+#[implement(IScrollItemProvider)]
+struct ScrollItemPattern {
+    window: Weak<WindowAccessibility>,
+    node: NodeId,
+}
+
+impl IScrollItemProvider_Impl for ScrollItemPattern_Impl {
+    fn ScrollIntoView(&self) -> WinResult<()> {
+        let (window, tree) = resolve_scroll_item(&self.window, self.node)?;
+        if !window_enabled(window.hwnd()) || !tree.root().enabled() {
+            return Err(element_not_available());
+        }
+        if !window.enqueue_scroll_item(self.node) {
+            return Err(element_not_available());
+        }
+        Ok(())
+    }
+}
+
+/// ScrollItem 的前置检查：节点仍可用、祖先链里有可滚动容器。
+fn resolve_scroll_item(
+    window: &Weak<WindowAccessibility>,
+    node: NodeId,
+) -> WinResult<(Arc<WindowAccessibility>, Arc<AccessibilityTree>)> {
+    let (window, tree, index) = available_node(window, node)?;
+    let _ = tree.node_at(index).ok_or_else(element_not_available)?;
+    if tree.scroll_ancestor(index).is_none() {
+        return Err(not_supported());
+    }
+    Ok((window, tree))
+}
+
 /// Value 模式：返回值立即读取，写入排入队列。
 #[implement(IValueProvider)]
 struct ValuePattern {
@@ -774,12 +871,26 @@ impl IRawElementProviderSimple_Impl for ZenProvider_Impl {
         let (_, tree, index) = self.resolve()?;
         let node = tree.node_at(index).ok_or_else(element_not_available)?;
         if patternid == UIA_ScrollPatternId {
-            if !matches!(self.key, ProviderKey::Window) {
+            // 只有内容真的溢出的容器才暴露 ScrollPattern；窗口根与任意滚动
+            // 容器共用同一个 provider，目标身份来自 provider 创建时的键。
+            if !node.is_scroll_container() {
                 return Err(Error::empty());
             }
-            // 零最大偏移时仍暴露 pattern，客户端据此读取
-            // `VerticallyScrollable = false`；写动作由 UI 线程重验后拒绝。
-            return Ok(scroll::provider(self.window.clone()).into());
+            let target = node.node_id();
+            return Ok(scroll::provider(self.window.clone(), target).into());
+        }
+        if patternid == UIA_ScrollItemPatternId {
+            // ScrollItem 让容器内元素把自己滚进最近的可滚动祖先；窗口根与
+            // 没有可滚动祖先的节点不暴露。写动作由 UI 线程按最新场景重验。
+            let id = node.node_id().ok_or_else(element_not_available)?;
+            if tree.scroll_ancestor(index).is_none() {
+                return Err(Error::empty());
+            }
+            return Ok(ScrollItemPattern {
+                window: self.window.clone(),
+                node: id,
+            }
+            .into());
         }
         if patternid == UIA_InvokePatternId && node.has_action(SnapshotAction::Click) {
             let id = node.node_id().ok_or_else(element_not_available)?;
@@ -1200,6 +1311,7 @@ pub(crate) fn build_tree(
                 value: node.value().map(ToOwned::to_owned),
                 composing: node.composing(),
                 text: node.text_geometry().cloned(),
+                scroll: node.scroll_geometry(),
                 rect: node.rect(),
                 parent: node.parent_index(),
                 children: node.child_indices().to_vec(),
@@ -1211,7 +1323,6 @@ pub(crate) fn build_tree(
         nodes,
         by_node,
         scale: scene.viewport().scale(),
-        scroll: neutral.scroll_geometry(),
     }
 }
 

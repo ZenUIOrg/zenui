@@ -2627,7 +2627,6 @@ fn accessibility_tree_mirrors_the_committed_scene_and_scroll() {
 
     let node = form.node_id().expect("a node id");
     let runtime_id = form.runtime_id().expect("a runtime id");
-    let top = tree.logical_rect(form).y;
 
     let input_id = input.node_id().expect("a node id");
     let input_rect = scene.node(input_id).expect("the input scene node").rect();
@@ -2650,13 +2649,19 @@ fn accessibility_tree_mirrors_the_committed_scene_and_scroll() {
     if system_wheel_lines() != 0 {
         post_wheel(&host, -120);
         host.pump().expect("one wheel notch");
-        let offset = host.scene(MAIN).expect("scene").scroll_offset();
         let after = host.accessibility_tree(MAIN).expect("republished tree");
         let moved = after.node(node).expect("the form stays mounted");
         assert_eq!(moved.runtime_id(), Some(runtime_id));
-        assert!(
-            (after.logical_rect(moved).y - (top - offset as f32)).abs() < 0.5,
-            "accessibility bounds follow the applied offset"
+        let expected = host
+            .scene(MAIN)
+            .expect("scene")
+            .node(node)
+            .expect("the form scene node")
+            .clipped_rect();
+        assert_eq!(
+            after.logical_rect(moved),
+            expected,
+            "accessibility bounds follow the applied offset and clip"
         );
     }
 }

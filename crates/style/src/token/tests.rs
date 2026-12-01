@@ -85,6 +85,13 @@ const LINE_HEIGHT_TOKENS: &[(&str, LineHeightToken)] = &[
     ("font.line-height.loose", LineHeightToken::Loose),
 ];
 
+/// 滚动条宽度 token，按登记顺序。
+const SCROLLBAR_WIDTH_TOKENS: &[(&str, ScrollbarWidthToken)] = &[
+    ("scrollbar.width.none", ScrollbarWidthToken::None),
+    ("scrollbar.width.thin", ScrollbarWidthToken::Thin),
+    ("scrollbar.width.default", ScrollbarWidthToken::Default),
+];
+
 /// 边框宽度 token，按登记顺序。
 const BORDER_WIDTH_TOKENS: &[(&str, BorderWidthToken)] = &[
     ("border-width.none", BorderWidthToken::None),
@@ -257,6 +264,14 @@ fn every_token_has_exactly_one_registry_entry() {
         ZLayerToken::descriptor,
         ZLayerToken::from_name,
     );
+    assert_category(
+        SCROLLBAR_WIDTH_TOKENS,
+        TokenKind::ScrollbarWidth,
+        TokenId::ScrollbarWidth,
+        ScrollbarWidthToken::name,
+        ScrollbarWidthToken::descriptor,
+        ScrollbarWidthToken::from_name,
+    );
 }
 
 #[test]
@@ -281,6 +296,10 @@ fn category_iterators_cover_their_whole_category() {
         MOTION_EASING_TOKENS.len()
     );
     assert_eq!(ZLayerToken::tokens().count(), Z_LAYER_TOKENS.len());
+    assert_eq!(
+        ScrollbarWidthToken::tokens().count(),
+        SCROLLBAR_WIDTH_TOKENS.len()
+    );
 }
 
 #[test]
@@ -297,6 +316,7 @@ fn registry_names_are_unique_and_grouped_by_category() {
     expected.extend(MOTION_DURATION_TOKENS.iter().map(|&(name, _)| name));
     expected.extend(MOTION_EASING_TOKENS.iter().map(|&(name, _)| name));
     expected.extend(Z_LAYER_TOKENS.iter().map(|&(name, _)| name));
+    expected.extend(SCROLLBAR_WIDTH_TOKENS.iter().map(|&(name, _)| name));
     let registered = TOKENS
         .iter()
         .map(|descriptor| descriptor.name())

@@ -1,0 +1,926 @@
+use super::*;
+use crate::theme::Theme;
+use crate::token::TokenValue;
+
+fn declaration(property: Property, value: StyleValue) -> StyleDeclaration {
+    StyleDeclaration::new(property, value, Condition::Base)
+}
+
+fn token(property: Property, token: TokenId) -> StyleDeclaration {
+    declaration(property, StyleValue::Token(token))
+}
+
+/// 测试专用的 token 解析：与场景用同一套属性到值类别的对应关系。
+fn resolve(value: StyleValue, theme: &Theme) -> StyleValue {
+    let StyleValue::Token(token) = value else {
+        return value;
+    };
+    match theme.get(token).expect("builtin themes cover every token") {
+        TokenValue::Color(color) => StyleValue::Color(Color::Literal(color)),
+        TokenValue::Spacing(points) => StyleValue::Points(points),
+        TokenValue::Radius(radius) => StyleValue::Radius(radius),
+        TokenValue::FontSize(points) => StyleValue::Points(points),
+        TokenValue::FontWeight(weight) => StyleValue::Weight(weight),
+        TokenValue::LineHeight(line) => StyleValue::LineHeight(line),
+        TokenValue::BorderWidth(points) => StyleValue::Points(points),
+        TokenValue::ZLayer(layer) => StyleValue::ZIndex(layer),
+        other => panic!("class tokens never resolve to {other:?}"),
+    }
+}
+
+#[test]
+fn spacing_shorthands_expand_to_per_side_longhands() {
+    let parsed = parse_class_literal("p-2 px-3 py-1 pt-4 gap-6").expect("parse");
+    assert_eq!(
+        parsed,
+        vec![
+            token(Property::PaddingTop, TokenId::Spacing(SpacingToken::Step2)),
+            token(
+                Property::PaddingRight,
+                TokenId::Spacing(SpacingToken::Step2)
+            ),
+            token(
+                Property::PaddingBottom,
+                TokenId::Spacing(SpacingToken::Step2)
+            ),
+            token(Property::PaddingLeft, TokenId::Spacing(SpacingToken::Step2)),
+            token(Property::PaddingLeft, TokenId::Spacing(SpacingToken::Step3)),
+            token(
+                Property::PaddingRight,
+                TokenId::Spacing(SpacingToken::Step3)
+            ),
+            token(Property::PaddingTop, TokenId::Spacing(SpacingToken::Step1)),
+            token(
+                Property::PaddingBottom,
+                TokenId::Spacing(SpacingToken::Step1)
+            ),
+            token(Property::PaddingTop, TokenId::Spacing(SpacingToken::Step4)),
+            token(Property::Gap, TokenId::Spacing(SpacingToken::Step6)),
+        ]
+    );
+}
+
+#[test]
+fn layout_utilities_map_to_their_properties() {
+    let parsed = parse_class_literal(
+        "flex-row flex-col flex-wrap items-center justify-between w-full flex-1",
+    )
+    .expect("parse");
+    assert_eq!(
+        parsed,
+        vec![
+            declaration(Property::FlexDirection, StyleValue::Row),
+            declaration(Property::FlexDirection, StyleValue::Column),
+            declaration(Property::FlexWrap, StyleValue::Wrap),
+            declaration(Property::AlignItems, StyleValue::CenterItems),
+            declaration(Property::JustifyContent, StyleValue::SpaceBetween),
+            declaration(Property::Width, StyleValue::FullWidth),
+            declaration(Property::FlexGrow, StyleValue::Grow),
+        ]
+    );
+}
+
+#[test]
+fn paint_utilities_map_to_tokens() {
+    let parsed =
+        parse_class_literal("bg-accent text-inverse border border-accent rounded-md opacity-50")
+            .expect("parse");
+    let thin = StyleValue::Token(TokenId::BorderWidth(BorderWidthToken::Thin));
+    assert_eq!(
+        parsed,
+        vec![
+            token(Property::Background, TokenId::Color(ColorToken::Primary)),
+            token(
+                Property::TextColor,
+                TokenId::Color(ColorToken::PrimaryForeground)
+            ),
+            declaration(Property::BorderTop, thin),
+            declaration(Property::BorderRight, thin),
+            declaration(Property::BorderBottom, thin),
+            declaration(Property::BorderLeft, thin),
+            token(Property::BorderColor, TokenId::Color(ColorToken::Primary)),
+            token(Property::Radius, TokenId::Radius(RadiusToken::Medium)),
+            declaration(Property::Opacity, StyleValue::Opacity(50)),
+        ]
+    );
+}
+
+#[test]
+fn text_utilities_map_to_size_weight_line_height_and_alignment() {
+    let parsed = parse_class_literal(
+        "text-sm text-base text-lg font-normal font-semibold leading-tight text-center",
+    )
+    .expect("parse");
+    assert_eq!(
+        parsed,
+        vec![
+            token(Property::FontSize, TokenId::FontSize(FontSizeToken::Small)),
+            token(Property::FontSize, TokenId::FontSize(FontSizeToken::Base)),
+            token(Property::FontSize, TokenId::FontSize(FontSizeToken::Large)),
+            token(
+                Property::FontWeight,
+                TokenId::FontWeight(FontWeightToken::Normal)
+            ),
+            token(
+                Property::FontWeight,
+                TokenId::FontWeight(FontWeightToken::Semibold)
+            ),
+            token(
+                Property::LineHeight,
+                TokenId::LineHeight(LineHeightToken::Tight)
+            ),
+            declaration(
+                Property::TextAlign,
+                StyleValue::TextAlign(TextAlign::Center)
+            ),
+        ]
+    );
+}
+
+#[test]
+fn direction_utilities_stay_logical_until_the_scene_resolves_them() {
+    let parsed =
+        parse_class_literal("text-start text-end text-left text-right mirror-rtl").expect("parse");
+    assert_eq!(
+        parsed,
+        vec![
+            declaration(Property::TextAlign, StyleValue::TextAlign(TextAlign::Start)),
+            declaration(Property::TextAlign, StyleValue::TextAlign(TextAlign::End)),
+            declaration(Property::TextAlign, StyleValue::TextAlign(TextAlign::Left)),
+            declaration(Property::TextAlign, StyleValue::TextAlign(TextAlign::Right)),
+            declaration(Property::MirrorInRtl, StyleValue::MirrorInRtl),
+        ]
+    );
+    assert_eq!(Direction::default(), Direction::Ltr);
+    assert!(Direction::Ltr.inline_start_is_left());
+    assert!(!Direction::Rtl.inline_start_is_left());
+}
+
+#[test]
+fn box_and_alignment_utilities_carry_their_tokens() {
+    let parsed = parse_class_literal(
+        "min-w-4 max-h-12 self-center border-t-2 rounded-full border-solid border-none",
+    )
+    .expect("parse");
+    assert_eq!(
+        parsed,
+        vec![
+            token(Property::MinWidth, TokenId::Spacing(SpacingToken::Step4)),
+            token(Property::MaxHeight, TokenId::Spacing(SpacingToken::Step12)),
+            declaration(
+                Property::AlignSelf,
+                StyleValue::AlignSelf(AlignSelf::Center)
+            ),
+            token(
+                Property::BorderTop,
+                TokenId::BorderWidth(BorderWidthToken::Thick)
+            ),
+            token(Property::Radius, TokenId::Radius(RadiusToken::Full)),
+            declaration(
+                Property::BorderStyle,
+                StyleValue::BorderStyle(BorderStyle::Solid)
+            ),
+            declaration(
+                Property::BorderStyle,
+                StyleValue::BorderStyle(BorderStyle::None)
+            ),
+        ]
+    );
+}
+
+#[test]
+fn position_inset_size_and_ratio_utilities_map_to_their_properties() {
+    let parsed = parse_class_literal(
+        "static relative absolute h-full aspect-square aspect-video \
+         top-2 right-3 bottom-4 left-6 inset-1 inset-x-2 inset-y-3",
+    )
+    .expect("parse");
+    let inset = |property, step| token(property, TokenId::Spacing(step));
+    assert_eq!(
+        parsed,
+        vec![
+            declaration(Property::Position, StyleValue::Position(Position::Static)),
+            declaration(Property::Position, StyleValue::Position(Position::Relative)),
+            declaration(Property::Position, StyleValue::Position(Position::Absolute)),
+            declaration(Property::Height, StyleValue::FullHeight),
+            declaration(
+                Property::AspectRatio,
+                StyleValue::AspectRatio(AspectRatio::new(1, 1))
+            ),
+            declaration(
+                Property::AspectRatio,
+                StyleValue::AspectRatio(AspectRatio::new(16, 9))
+            ),
+            inset(Property::InsetTop, SpacingToken::Step2),
+            inset(Property::InsetRight, SpacingToken::Step3),
+            inset(Property::InsetBottom, SpacingToken::Step4),
+            inset(Property::InsetLeft, SpacingToken::Step6),
+            inset(Property::InsetTop, SpacingToken::Step1),
+            inset(Property::InsetRight, SpacingToken::Step1),
+            inset(Property::InsetBottom, SpacingToken::Step1),
+            inset(Property::InsetLeft, SpacingToken::Step1),
+            inset(Property::InsetLeft, SpacingToken::Step2),
+            inset(Property::InsetRight, SpacingToken::Step2),
+            inset(Property::InsetTop, SpacingToken::Step3),
+            inset(Property::InsetBottom, SpacingToken::Step3),
+        ]
+    );
+}
+
+#[test]
+fn icon_size_and_stroke_utilities_use_tokens() {
+    let parsed = parse_class_literal("w-4 h-6 stroke stroke-0 stroke-2").expect("parse");
+    assert_eq!(
+        parsed,
+        vec![
+            token(Property::Width, TokenId::Spacing(SpacingToken::Step4)),
+            token(Property::Height, TokenId::Spacing(SpacingToken::Step6)),
+            token(
+                Property::IconStroke,
+                TokenId::BorderWidth(BorderWidthToken::Thin)
+            ),
+            token(
+                Property::IconStroke,
+                TokenId::BorderWidth(BorderWidthToken::None)
+            ),
+            token(
+                Property::IconStroke,
+                TokenId::BorderWidth(BorderWidthToken::Thick)
+            ),
+        ]
+    );
+    let theme = Theme::light();
+    assert_eq!(
+        resolve(parsed[0].value(), &theme),
+        StyleValue::Points(16),
+        "w-4 is the spacing token in logical points"
+    );
+    assert_eq!(
+        resolve(parsed[2].value(), &theme),
+        StyleValue::Points(1),
+        "stroke reads the border-width token scale"
+    );
+}
+
+#[test]
+fn outline_and_ring_utilities_map_to_tokens() {
+    let parsed = parse_class_literal(
+        "outline outline-0 outline-2 outline-default outline-accent outline-ring \
+         outline-ring-border outline-offset-2 outline-radius-lg ring ring-0 ring-2 ring-border",
+    )
+    .expect("parse");
+    assert_eq!(
+        parsed,
+        vec![
+            token(
+                Property::OutlineWidth,
+                TokenId::BorderWidth(BorderWidthToken::Thin)
+            ),
+            token(
+                Property::OutlineWidth,
+                TokenId::BorderWidth(BorderWidthToken::None)
+            ),
+            token(
+                Property::OutlineWidth,
+                TokenId::BorderWidth(BorderWidthToken::Thick)
+            ),
+            token(Property::OutlineColor, TokenId::Color(ColorToken::Border)),
+            token(Property::OutlineColor, TokenId::Color(ColorToken::Primary)),
+            token(Property::OutlineColor, TokenId::Color(ColorToken::Ring)),
+            token(
+                Property::OutlineColor,
+                TokenId::Color(ColorToken::RingBorder)
+            ),
+            token(
+                Property::OutlineOffset,
+                TokenId::Spacing(SpacingToken::Step2)
+            ),
+            token(Property::OutlineRadius, TokenId::Radius(RadiusToken::Large)),
+            token(
+                Property::OutlineWidth,
+                TokenId::BorderWidth(BorderWidthToken::Thin)
+            ),
+            token(Property::OutlineColor, TokenId::Color(ColorToken::Ring)),
+            token(
+                Property::OutlineWidth,
+                TokenId::BorderWidth(BorderWidthToken::None)
+            ),
+            token(
+                Property::OutlineWidth,
+                TokenId::BorderWidth(BorderWidthToken::Thick)
+            ),
+            token(Property::OutlineColor, TokenId::Color(ColorToken::Ring)),
+            token(
+                Property::OutlineColor,
+                TokenId::Color(ColorToken::RingBorder)
+            ),
+        ]
+    );
+    let theme = Theme::light();
+    assert_eq!(
+        resolve(parsed[0].value(), &theme),
+        StyleValue::Points(1),
+        "outline width uses the border-width scale"
+    );
+    assert_eq!(
+        resolve(parsed[7].value(), &theme),
+        StyleValue::Points(8),
+        "outline offset uses the spacing scale"
+    );
+    assert_eq!(
+        resolve(parsed[8].value(), &theme),
+        StyleValue::Radius(RadiusValue::Points(10)),
+        "outline radius uses the radius scale"
+    );
+    assert_eq!(
+        resolve(parsed[5].value(), &theme),
+        StyleValue::Color(Color::Literal([37, 99, 235, 255])),
+        "outline-ring resolves the ring token through the theme"
+    );
+}
+
+#[test]
+fn outline_state_variants_are_paint_and_bad_steps_are_errors() {
+    let parsed = parse_class_literal(
+        "focus-visible:ring focus-visible:outline-offset-2 focus:outline-ring-border",
+    )
+    .expect("outline is paint");
+    assert_eq!(
+        parsed
+            .iter()
+            .map(|declaration| declaration.condition())
+            .collect::<Vec<_>>(),
+        vec![
+            Condition::FocusVisible,
+            Condition::FocusVisible,
+            Condition::FocusVisible,
+            Condition::Focus,
+        ],
+        "ring expands to width and color declarations under the same condition"
+    );
+    let offset = parse_class_literal("outline-offset-5").expect_err("bad offset step");
+    assert_eq!(offset[0].message(), "unknown spacing step");
+    let radius = parse_class_literal("outline-radius-huge").expect_err("bad radius step");
+    assert_eq!(radius[0].message(), "unknown outline radius step");
+    let literal = parse_class_literal("outline-[3px]").expect_err("hardcoded width");
+    assert_eq!(literal[0].message(), "unknown class token");
+}
+
+#[test]
+fn overflow_utilities_map_to_per_axis_declarations() {
+    let parsed =
+        parse_class_literal("overflow-hidden overflow-x-auto overflow-y-scroll overflow-visible")
+            .expect("parse");
+    assert_eq!(
+        parsed,
+        vec![
+            declaration(Property::OverflowX, StyleValue::Overflow(Overflow::Hidden)),
+            declaration(Property::OverflowY, StyleValue::Overflow(Overflow::Hidden)),
+            declaration(Property::OverflowX, StyleValue::Overflow(Overflow::Auto)),
+            declaration(Property::OverflowY, StyleValue::Overflow(Overflow::Scroll)),
+            declaration(Property::OverflowX, StyleValue::Overflow(Overflow::Visible)),
+            declaration(Property::OverflowY, StyleValue::Overflow(Overflow::Visible)),
+        ]
+    );
+    assert_eq!(Overflow::default(), Overflow::Visible);
+    assert!(!Overflow::Visible.clips());
+    assert!(Overflow::Hidden.clips());
+    assert!(!Overflow::Hidden.is_scrollable());
+    assert!(Overflow::Auto.is_scrollable());
+    assert!(Overflow::Scroll.is_scrollable());
+    let state = parse_class_literal("hover:overflow-hidden").expect_err("state variant");
+    assert_eq!(
+        state[0].message(),
+        "state variants may only set paint properties"
+    );
+}
+
+#[test]
+fn scrollbar_width_utilities_carry_their_tokens() {
+    let parsed =
+        parse_class_literal("scrollbar-auto scrollbar-thin scrollbar-none").expect("parse");
+    assert_eq!(
+        parsed,
+        vec![
+            token(
+                Property::ScrollbarWidth,
+                TokenId::ScrollbarWidth(ScrollbarWidthToken::Default)
+            ),
+            token(
+                Property::ScrollbarWidth,
+                TokenId::ScrollbarWidth(ScrollbarWidthToken::Thin)
+            ),
+            token(
+                Property::ScrollbarWidth,
+                TokenId::ScrollbarWidth(ScrollbarWidthToken::None)
+            ),
+        ]
+    );
+    let theme = Theme::light();
+    assert_eq!(theme.scrollbar_width(ScrollbarWidthToken::Default), Ok(8));
+    assert_eq!(theme.scrollbar_width(ScrollbarWidthToken::Thin), Ok(4));
+    assert_eq!(theme.scrollbar_width(ScrollbarWidthToken::None), Ok(0));
+}
+
+#[test]
+fn stacking_utilities_map_to_z_layer_tokens() {
+    let parsed =
+        parse_class_literal("z-base z-raised z-sticky z-overlay z-modal z-toast z-tooltip")
+            .expect("parse");
+    let expected: Vec<StyleDeclaration> = [
+        ZLayerToken::Base,
+        ZLayerToken::Raised,
+        ZLayerToken::Sticky,
+        ZLayerToken::Overlay,
+        ZLayerToken::Modal,
+        ZLayerToken::Toast,
+        ZLayerToken::Tooltip,
+    ]
+    .into_iter()
+    .map(|layer| token(Property::ZIndex, TokenId::ZLayer(layer)))
+    .collect();
+    assert_eq!(parsed, expected);
+}
+
+#[test]
+fn z_index_resolves_through_the_theme_and_is_base_only() {
+    let theme = Theme::light();
+    let resolved = |text: &str| {
+        parse_class_literal(text)
+            .expect("parse")
+            .into_iter()
+            .map(|declaration| (declaration.property(), resolve(declaration.value(), &theme)))
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(
+        resolved("z-overlay"),
+        vec![(Property::ZIndex, StyleValue::ZIndex(30))]
+    );
+    let state = parse_class_literal("hover:z-modal").expect_err("state variant");
+    assert_eq!(
+        state[0].message(),
+        "state variants may only set paint properties"
+    );
+}
+
+#[test]
+fn inset_utilities_resolve_against_the_theme() {
+    let theme = Theme::light();
+    let resolved = |text: &str| -> Vec<(Property, StyleValue)> {
+        parse_class_literal(text)
+            .expect("parse")
+            .into_iter()
+            .map(|declaration| (declaration.property(), resolve(declaration.value(), &theme)))
+            .collect()
+    };
+    assert_eq!(
+        resolved("inset-2"),
+        vec![
+            (Property::InsetTop, StyleValue::Points(8)),
+            (Property::InsetRight, StyleValue::Points(8)),
+            (Property::InsetBottom, StyleValue::Points(8)),
+            (Property::InsetLeft, StyleValue::Points(8)),
+        ]
+    );
+    assert_eq!(
+        resolved("inset-y-1"),
+        vec![
+            (Property::InsetTop, StyleValue::Points(4)),
+            (Property::InsetBottom, StyleValue::Points(4)),
+        ]
+    );
+    assert_eq!(
+        resolved("left-6"),
+        vec![(Property::InsetLeft, StyleValue::Points(24))]
+    );
+}
+
+#[test]
+fn invalid_layout_values_and_state_variants_are_errors() {
+    let step = parse_class_literal("top-9").expect_err("bad inset step");
+    assert_eq!(step[0].message(), "unknown spacing step");
+    let ratio = parse_class_literal("aspect-ultrawide").expect_err("unknown ratio");
+    assert_eq!(ratio[0].message(), "unknown class token");
+    let state = parse_class_literal("hover:absolute").expect_err("layout state variant");
+    assert_eq!(
+        state[0].message(),
+        "state variants may only set paint properties"
+    );
+    let state_inset = parse_class_literal("open:top-2").expect_err("layout state variant");
+    assert_eq!(
+        state_inset[0].message(),
+        "state variants may only set paint properties"
+    );
+}
+
+#[test]
+fn aspect_ratios_are_positive_fractions() {
+    assert_eq!(AspectRatio::new(16, 9).numerator(), 16);
+    assert_eq!(AspectRatio::new(16, 9).denominator(), 9);
+    assert!((AspectRatio::new(16, 9).ratio() - 16.0 / 9.0).abs() < f32::EPSILON);
+    assert!((AspectRatio::new(1, 1).ratio() - 1.0).abs() < f32::EPSILON);
+}
+
+#[test]
+fn migrated_utilities_resolve_to_the_previous_defaults() {
+    let theme = Theme::light();
+    let resolved = |text: &str| -> Vec<(Property, StyleValue)> {
+        parse_class_literal(text)
+            .expect("parse")
+            .into_iter()
+            .map(|declaration| (declaration.property(), resolve(declaration.value(), &theme)))
+            .collect()
+    };
+    let color = |rgba| StyleValue::Color(Color::Literal(rgba));
+    assert_eq!(
+        resolved("bg-surface"),
+        vec![(Property::Background, color([255, 255, 255, 255]))]
+    );
+    assert_eq!(
+        resolved("bg-control"),
+        vec![(Property::Background, color([228, 228, 231, 255]))]
+    );
+    assert_eq!(
+        resolved("bg-control-hover"),
+        vec![(Property::Background, color([212, 212, 216, 255]))]
+    );
+    assert_eq!(
+        resolved("bg-control-pressed"),
+        vec![(Property::Background, color([161, 161, 170, 255]))]
+    );
+    assert_eq!(
+        resolved("bg-accent"),
+        vec![(Property::Background, color([37, 99, 235, 255]))]
+    );
+    assert_eq!(
+        resolved("bg-accent-hover"),
+        vec![(Property::Background, color([29, 78, 216, 255]))]
+    );
+    assert_eq!(
+        resolved("bg-accent-pressed"),
+        vec![(Property::Background, color([30, 64, 175, 255]))]
+    );
+    assert_eq!(
+        resolved("bg-danger"),
+        vec![(Property::Background, color([220, 38, 38, 255]))]
+    );
+    assert_eq!(
+        resolved("bg-danger-hover"),
+        vec![(Property::Background, color([185, 28, 28, 255]))]
+    );
+    assert_eq!(
+        resolved("text-default"),
+        vec![(Property::TextColor, color([24, 24, 27, 255]))]
+    );
+    assert_eq!(
+        resolved("text-muted"),
+        vec![(Property::TextColor, color([82, 82, 91, 255]))]
+    );
+    assert_eq!(
+        resolved("text-inverse"),
+        vec![(Property::TextColor, color([255, 255, 255, 255]))]
+    );
+    assert_eq!(
+        resolved("text-disabled"),
+        vec![(Property::TextColor, color([161, 161, 170, 255]))]
+    );
+    assert_eq!(
+        resolved("border-default"),
+        vec![(Property::BorderColor, color([161, 161, 170, 255]))]
+    );
+    assert_eq!(
+        resolved("border-accent"),
+        vec![(Property::BorderColor, color([37, 99, 235, 255]))]
+    );
+    assert_eq!(
+        resolved("p-2"),
+        vec![
+            (Property::PaddingTop, StyleValue::Points(8)),
+            (Property::PaddingRight, StyleValue::Points(8)),
+            (Property::PaddingBottom, StyleValue::Points(8)),
+            (Property::PaddingLeft, StyleValue::Points(8)),
+        ]
+    );
+    assert_eq!(
+        resolved("px-3"),
+        vec![
+            (Property::PaddingLeft, StyleValue::Points(12)),
+            (Property::PaddingRight, StyleValue::Points(12)),
+        ]
+    );
+    assert_eq!(
+        resolved("py-1"),
+        vec![
+            (Property::PaddingTop, StyleValue::Points(4)),
+            (Property::PaddingBottom, StyleValue::Points(4)),
+        ]
+    );
+    assert_eq!(
+        resolved("gap-4"),
+        vec![(Property::Gap, StyleValue::Points(16))]
+    );
+    for (utility, points) in [("rounded-sm", 4), ("rounded-md", 6), ("rounded-lg", 10)] {
+        assert_eq!(
+            resolved(utility),
+            vec![(
+                Property::Radius,
+                StyleValue::Radius(RadiusValue::Points(points))
+            )],
+            "{utility}"
+        );
+    }
+    for (utility, points) in [("text-sm", 12), ("text-base", 14), ("text-lg", 16)] {
+        assert_eq!(
+            resolved(utility),
+            vec![(Property::FontSize, StyleValue::Points(points))],
+            "{utility}"
+        );
+    }
+    for (utility, weight) in [("font-normal", 400), ("font-semibold", 600)] {
+        assert_eq!(
+            resolved(utility),
+            vec![(Property::FontWeight, StyleValue::Weight(weight))],
+            "{utility}"
+        );
+    }
+    let borders = resolved("border");
+    assert_eq!(borders.len(), 4, "the shorthand covers every side");
+    for (_, value) in borders {
+        assert_eq!(value, StyleValue::Points(1), "border is one point");
+    }
+    assert_eq!(
+        resolved("border-t-2"),
+        vec![(Property::BorderTop, StyleValue::Points(2))]
+    );
+    assert_eq!(
+        resolved("opacity-50"),
+        vec![(Property::Opacity, StyleValue::Opacity(50))]
+    );
+}
+
+#[test]
+fn the_dark_theme_changes_only_color_tokens() {
+    let light = Theme::light();
+    let dark = Theme::dark();
+    let resolve_color = |text: &str, theme: &Theme| {
+        let declaration = parse_class_literal(text).expect("parse").remove(0);
+        resolve(declaration.value(), theme)
+    };
+    assert_eq!(
+        resolve_color("bg-accent", &dark),
+        StyleValue::Color(Color::Literal([96, 165, 250, 255]))
+    );
+    assert_eq!(
+        resolve_color("text-muted", &dark),
+        StyleValue::Color(Color::Literal([161, 161, 170, 255]))
+    );
+    for utility in ["p-2", "rounded-md", "text-sm", "font-semibold", "border"] {
+        assert_eq!(
+            resolve_color(utility, &light),
+            resolve_color(utility, &dark),
+            "{utility} is not a color token"
+        );
+    }
+}
+
+#[test]
+fn unknown_tokens_report_their_character_offset() {
+    let errors = parse_class_literal("p-3 nope").expect_err("bad token");
+    assert_eq!(errors.len(), 1);
+    assert_eq!(errors[0].token(), "nope");
+    assert_eq!(errors[0].offset(), 4);
+    assert_eq!(errors[0].message(), "unknown class token");
+}
+
+#[test]
+fn hardcoded_visual_values_are_not_class_utilities() {
+    // class 词表是封闭的 token 名表；任意颜色、长度与字号字面值都必须
+    // 在展开期失败，不能成为绕过主题的旁路。
+    for literal in [
+        "bg-[#ff0000]",
+        "p-[7px]",
+        "gap-[3px]",
+        "rounded-[3px]",
+        "text-[13px]",
+        "border-[3px]",
+    ] {
+        let errors = parse_class_literal(literal).expect_err("hardcoded value");
+        assert_eq!(errors[0].token(), literal);
+        assert!(
+            !errors[0].message().is_empty(),
+            "{literal} must carry a diagnostic"
+        );
+    }
+}
+
+#[test]
+fn every_bad_token_is_reported() {
+    let errors = parse_class_literal("nope also-bad p-9").expect_err("bad tokens");
+    assert_eq!(
+        errors.iter().map(ClassError::token).collect::<Vec<_>>(),
+        vec!["nope", "also-bad", "p-9"]
+    );
+    assert_eq!(errors[2].message(), "unknown spacing step");
+}
+
+#[test]
+fn semantic_conditions_select_their_declarations() {
+    let parsed = parse_class_literal(
+        "disabled:bg-control-hover checked:bg-accent focus:opacity-75 aria-pressed:text-inverse",
+    )
+    .expect("parse");
+    assert_eq!(
+        parsed,
+        vec![
+            StyleDeclaration::new(
+                Property::Background,
+                StyleValue::Token(TokenId::Color(ColorToken::MutedHover)),
+                Condition::Disabled
+            ),
+            StyleDeclaration::new(
+                Property::Background,
+                StyleValue::Token(TokenId::Color(ColorToken::Primary)),
+                Condition::Checked
+            ),
+            StyleDeclaration::new(Property::Opacity, StyleValue::Opacity(75), Condition::Focus),
+            StyleDeclaration::new(
+                Property::TextColor,
+                StyleValue::Token(TokenId::Color(ColorToken::PrimaryForeground)),
+                Condition::AriaPressed
+            ),
+        ]
+    );
+    assert!(Condition::Focus.rank() < Condition::Disabled.rank());
+    assert!(Condition::Disabled.rank() < Condition::Checked.rank());
+    assert!(Condition::Checked.rank() < Condition::AriaPressed.rank());
+}
+
+#[test]
+fn the_extended_state_conditions_parse_with_the_documented_rank() {
+    let parsed = parse_class_literal(
+        "selected:bg-accent open:bg-control highlighted:bg-control-hover \
+         placeholder:text-muted read-only:text-disabled indeterminate:bg-danger \
+         invalid:border-accent drag-over:bg-accent-pressed",
+    )
+    .expect("parse");
+    assert_eq!(
+        parsed
+            .iter()
+            .map(|declaration| declaration.condition())
+            .collect::<Vec<_>>(),
+        vec![
+            Condition::Selected,
+            Condition::Open,
+            Condition::Highlighted,
+            Condition::Placeholder,
+            Condition::ReadOnly,
+            Condition::Indeterminate,
+            Condition::Invalid,
+            Condition::DragOver,
+        ]
+    );
+    assert!(Condition::Base.rank() < Condition::Dark.rank());
+    assert!(Condition::Dark.rank() < Condition::Hover.rank());
+    assert!(Condition::Hover.rank() < Condition::Focus.rank());
+    assert!(Condition::Focus.rank() < Condition::FocusVisible.rank());
+    assert!(Condition::FocusVisible.rank() < Condition::Active.rank());
+    assert!(Condition::Active.rank() < Condition::DragOver.rank());
+    assert!(Condition::DragOver.rank() < Condition::Disabled.rank());
+    assert!(Condition::Disabled.rank() < Condition::Checked.rank());
+    assert!(Condition::Checked.rank() < Condition::AriaPressed.rank());
+    assert!(Condition::AriaPressed.rank() < Condition::Selected.rank());
+    assert!(Condition::Selected.rank() < Condition::Open.rank());
+    assert!(Condition::Open.rank() < Condition::Highlighted.rank());
+    assert!(Condition::Highlighted.rank() < Condition::Placeholder.rank());
+    assert!(Condition::Placeholder.rank() < Condition::ReadOnly.rank());
+    assert!(Condition::ReadOnly.rank() < Condition::Indeterminate.rank());
+    assert!(Condition::Indeterminate.rank() < Condition::Invalid.rank());
+}
+
+#[test]
+fn new_state_conditions_still_reject_layout_properties() {
+    let errors =
+        parse_class_literal("selected:w-full open:p-2 invalid:min-w-4 drag-over:leading-tight")
+            .expect_err("layout properties");
+    assert_eq!(errors.len(), 4);
+    for error in &errors {
+        assert_eq!(
+            error.message(),
+            "state variants may only set paint properties",
+            "{}",
+            error.token()
+        );
+    }
+}
+
+#[test]
+fn state_variants_may_only_set_paint_properties() {
+    let errors = parse_class_literal("disabled:px-2 disabled:w-full").expect_err("layout");
+    assert_eq!(errors.len(), 2);
+    assert_eq!(
+        errors[0].message(),
+        "state variants may only set paint properties"
+    );
+    let paint = parse_class_literal("disabled:border disabled:opacity-50 disabled:rounded-md")
+        .expect("border width, opacity and radius are paint");
+    assert_eq!(
+        paint.len(),
+        6,
+        "border expands to one paint declaration per side"
+    );
+}
+
+#[test]
+fn transient_conditions_parse_with_the_documented_rank() {
+    let parsed = parse_class_literal(
+        "hover:bg-control-hover active:bg-control-pressed focus-visible:border-accent",
+    )
+    .expect("parse");
+    assert_eq!(
+        parsed,
+        vec![
+            StyleDeclaration::new(
+                Property::Background,
+                StyleValue::Token(TokenId::Color(ColorToken::MutedHover)),
+                Condition::Hover
+            ),
+            StyleDeclaration::new(
+                Property::Background,
+                StyleValue::Token(TokenId::Color(ColorToken::MutedPressed)),
+                Condition::Active
+            ),
+            StyleDeclaration::new(
+                Property::BorderColor,
+                StyleValue::Token(TokenId::Color(ColorToken::Primary)),
+                Condition::FocusVisible
+            ),
+        ]
+    );
+    assert!(Condition::Hover.rank() < Condition::Focus.rank());
+    assert!(Condition::FocusVisible.rank() < Condition::Active.rank());
+    assert!(Condition::Active.rank() < Condition::Disabled.rank());
+}
+
+#[test]
+fn the_dark_condition_has_the_lowest_rank() {
+    let parsed = parse_class_literal("dark:bg-surface hover:bg-control-hover").expect("parse");
+    assert_eq!(
+        parsed,
+        vec![
+            StyleDeclaration::new(
+                Property::Background,
+                StyleValue::Token(TokenId::Color(ColorToken::Surface)),
+                Condition::Dark
+            ),
+            StyleDeclaration::new(
+                Property::Background,
+                StyleValue::Token(TokenId::Color(ColorToken::MutedHover)),
+                Condition::Hover
+            ),
+        ]
+    );
+    assert!(Condition::Dark.rank() < Condition::Hover.rank());
+}
+
+#[test]
+fn unsupported_and_compound_conditions_are_errors() {
+    let compound = parse_class_literal("dark:hover:bg-accent").expect_err("compound");
+    assert_eq!(
+        compound[0].message(),
+        "compound class conditions are not supported"
+    );
+    let unknown = parse_class_literal("pressed:bg-accent").expect_err("unknown");
+    assert_eq!(unknown[0].message(), "unknown class condition");
+}
+
+#[test]
+fn dynamic_lengths_are_fixed_point_and_resolve_against_the_font_size() {
+    assert!((px(12.5).resolve(14.0) - 12.5).abs() < 0.01);
+    assert!((em(2.0).resolve(14.0) - 28.0).abs() < 0.01);
+    assert_eq!(px(1.0).unit(), LengthUnit::Points);
+    assert_eq!(em(1.0).unit(), LengthUnit::Em);
+    assert_eq!(Opacity::percent(50).value(), 50);
+    assert_eq!(Opacity::percent(150).value(), 100, "opacity clamps to 100");
+    assert_eq!(
+        px(f32::NAN).resolve(14.0),
+        0.0,
+        "a non-finite length degrades to zero instead of trapping"
+    );
+}
+
+#[test]
+fn inline_declarations_carry_the_inline_origin() {
+    let color = StyleValue::Color(Color::Token(ColorToken::Primary));
+    let inline = StyleDeclaration::inline(Property::Background, color);
+    assert_eq!(inline.origin(), StyleOrigin::Inline);
+    assert_eq!(inline.condition(), Condition::Base);
+    assert_eq!(
+        declaration(Property::Background, color).origin(),
+        StyleOrigin::Class
+    );
+}
+
+#[test]
+fn an_empty_literal_has_no_declarations() {
+    assert!(parse_class_literal("   ").expect("parse").is_empty());
+}

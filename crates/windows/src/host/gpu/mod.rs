@@ -10,7 +10,8 @@ use crate::host::accessibility::commit_scene;
 use crate::host::ime::focused_composition;
 use crate::host::input::refresh_interaction_paths;
 use crate::host::scroll::{
-    PendingRowWindows, adopt_scroll_offset, pending_row_windows, reveal_target, set_scroll_offset,
+    PendingRowWindows, adopt_container_offsets, adopt_scroll_offset, pending_row_windows,
+    reveal_target, set_scroll_offset,
 };
 
 impl Host {
@@ -996,6 +997,7 @@ impl Host {
         )
         .map_err(HostError::Scene)?;
         adopt_scroll_offset(window, &scene, requested);
+        adopt_container_offsets(window, &scene);
         // 新场景可能已经移走或卸载了指针下的节点；失效目标不能继续高亮。
         // 滚动触发的重建保留 capture-based 的按压目标。
         if self.revalidate_pointer(window, &scene, !preserve_press) {
@@ -1022,6 +1024,7 @@ impl Host {
             .map_err(HostError::Scene)?;
             let requested = window.scroll_offset;
             adopt_scroll_offset(window, &scene, requested);
+            adopt_container_offsets(window, &scene);
         }
         // 组合期间不绘制 caret，草稿由 preedit 下划线标识；闪烁只在非组合状态生效。
         let composing = focused_composition(snapshot);
