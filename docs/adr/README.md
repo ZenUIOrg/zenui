@@ -17,7 +17,7 @@
 | [0010](0010-scroll-is-presentation-state.md) | Scroll is host-owned presentation state over the full snapshot | superseded-in-part | 2026-11-22 | superseded by [0011](0011-windowed-for-mounting.md) |
 | [0011](0011-windowed-for-mounting.md) | ADR-0011: Windowed `For` mounting over a declared row extent | accepted | 2026-11-23 | supersedes [0010](0010-scroll-is-presentation-state.md) |
 | [0012](0012-uia-derived-tree-and-action-queue.md) | ADR-0012: The UIA tree is derived per HWND and writes cross one action queue | accepted | 2026-11-24 | - |
-| [0013](0013-menu-and-tray-host-services.md) | 菜单与托盘是运行时命令路径上的宿主服务 | accepted | 2026-11-24 | - |
+| [0013](0013-menu-and-tray-host-services.md) | 菜单与托盘是运行时命令路径上的宿主服务 | superseded-in-part | 2026-11-24 | 节点级上下文菜单由 [0043](0043-node-level-context-menu-runtime.md) 取代 |
 | [0014](0014-text-edit-history.md) | Text edit history is runtime-local and the model stays the value authority | superseded-in-part | 2026-11-22 | superseded by [0019](0019-text-edit-origin-and-revision.md) |
 | [0015](0015-clipboard-host-capability.md) | Clipboard is a host capability over the committed selection and edit reducer | accepted | 2026-11-25 | - |
 | [0016](0016-ole-file-drop-target.md) | File drops use one OLE IDropTarget per visible handled window | accepted | 2026-11-25 | supersedes [0008](0008-file-picker-host-tasks.md) |
@@ -44,6 +44,7 @@
 | [0040](0040-unified-ui-node-arena-and-presentation-identity.md) | 统一 UI 节点 arena 与呈现身份 | accepted | 2026-12-01 | - |
 | [0041](0041-public-test-host.md) | 公共测试宿主 `zenui-test` | accepted | 2026-12-01 | - |
 | [0042](0042-incremental-presentation-contract.md) | 增量呈现契约：快照结构共享、保留布局与 damage | accepted | 2026-12-01 | - |
+| [0043](0043-node-level-context-menu-runtime.md) | 节点级上下文菜单的运行时契约 | accepted | 2026-12-01 | supersedes [0013](0013-menu-and-tray-host-services.md) |
 | 0023 | （未使用） | - | - | 编号保留，不复用 |
 | 0024 | （未使用） | - | - | 编号保留，不复用 |
 | 0025 | （未使用） | - | - | 编号保留，不复用 |

@@ -36,6 +36,8 @@ impl State {
     }
 
     pub(super) fn hide_window(&mut self, key: &'static str) {
+        // 隐藏窗口不再接受输入；宿主结算时即使看到请求也不能展示它。
+        self.pending_context_menus.remove(key);
         let Some(record) = self.windows.get_mut(key) else {
             return;
         };
@@ -187,6 +189,8 @@ impl State {
         self.defer_value_drop(commands);
         let menu_state = self.menu_state_handlers.remove(key);
         self.defer_value_drop(menu_state);
+        // 关闭的 activation 不能留下待宿主取走的节点菜单请求。
+        self.pending_context_menus.remove(key);
         let Some(record) = self.windows.get_mut(key) else {
             return;
         };

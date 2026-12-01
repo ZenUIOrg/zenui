@@ -6,6 +6,7 @@
 extern crate zenui_runtime as zenui;
 
 mod char_input;
+mod context_menu;
 mod event_routing;
 mod file_drop;
 mod focus;

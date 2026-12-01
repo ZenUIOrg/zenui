@@ -19,12 +19,13 @@
 | --- | --- | --- | --- |
 | Headless Runtime、target API、行模型、事务、Owner、任务 | 已交付 | `crates/runtime/tests/`、`crates/zenui/tests/`、`crates/conformance/tests/public_sdk/` | — |
 | Windows 窗口、输入、IME、DPI、隐藏 smoke | 已交付 | `crates/windows/tests/hidden_smoke.rs`、[stage-two 验收](acceptance/stage-two-验收.md) | 混合 DPI 见上 |
-| 多窗口、显示/隐藏、关闭/重开、关闭确认、应用会话 | 已交付 | `crates/runtime/tests/windows/close_confirmation.rs`、`window_visibility.rs`、`session.rs`、[多窗口验收](acceptance/stage-three-多窗口-验收.md)、[会话验收](acceptance/stage-three-会话-验收.md) | 节点级上下文菜单未交付 |
+| 多窗口、显示/隐藏、关闭/重开、关闭确认、应用会话 | 已交付 | `crates/runtime/tests/windows/close_confirmation.rs`、`window_visibility.rs`、`session.rs`、[多窗口验收](acceptance/stage-three-多窗口-验收.md)、[会话验收](acceptance/stage-three-会话-验收.md) | 节点级上下文菜单的 Windows 宿主集成未交付 |
 | 原生打开/保存/文件夹对话框、宿主任务 | 已交付 | `crates/windows/tests/file_dialog.rs`、[文件对话框验收](acceptance/stage-three-文件对话框-验收.md)、[保存与文件夹验收](acceptance/stage-three-保存与文件夹-验收.md) | — |
 | OLE 文件拖放 | 已交付 | `crates/runtime/tests/events/file_drop.rs`、[文件拖放验收](acceptance/stage-three-文件拖放-验收.md) | — |
 | 整页滚动、焦点显露、覆盖层滚动条 | 已交付 | `crates/runtime/tests/events/reveal.rs`、[滚动总验收](acceptance/stage-three-滚动总验收.md)、[滚动条验收](acceptance/stage-three-滚动条-验收.md) | — |
 | 窗口化 `For`（10,000 行） | 已交付 | `crates/runtime/tests/models/windowed_for.rs`、[窗口化 For 验收](acceptance/stage-three-窗口化-for-验收.md) | — |
-| 菜单栏、快捷键、窗口级上下文菜单、托盘 | 已交付 | `crates/runtime/tests/windows/menu_commands.rs`、`menu_context.rs`、`menu_shortcuts.rs`、`tray.rs`、[菜单栏验收](acceptance/stage-three-菜单栏-验收.md)、[托盘验收](acceptance/stage-three-托盘-验收.md) | 节点级上下文菜单未交付 |
+| 菜单栏、快捷键、窗口级上下文菜单、托盘 | 已交付 | `crates/runtime/tests/windows/menu_commands.rs`、`menu_context.rs`、`menu_shortcuts.rs`、`tray.rs`、[菜单栏验收](acceptance/stage-three-菜单栏-验收.md)、[托盘验收](acceptance/stage-three-托盘-验收.md) | 节点级上下文菜单的 Windows 宿主集成未交付 |
+| 节点级上下文菜单（运行时契约） | 已交付 | `crates/runtime/tests/events/context_menu.rs`、`crates/runtime/tests/windows/menu_context.rs`、[ADR-0043](adr/0043-node-level-context-menu-runtime.md) | `on:contextmenu` 路由、`WindowCtx::show_context_menu` 请求与 `take_context_menu_request` 结算已交付；`WM_CONTEXTMENU` 集成与原生 presenter 未交付 |
 | 中文 IME、文本编辑历史、外部替换、剪贴板 | 已交付 | `crates/runtime/tests/text/`、`crates/runtime/tests/events/char_input.rs`、[文本编辑历史验收](acceptance/stage-three-文本编辑历史-验收.md)、[剪贴板验收](acceptance/stage-three-剪贴板-验收.md) | — |
 | UIA 树、动作、事件、TextPattern、ScrollPattern | 已交付 | `crates/windows/src/host/tests/`、[辅助技术总验收](acceptance/stage-three-辅助技术总验收.md)、[辅助技术文本验收](acceptance/stage-three-辅助技术文本-验收.md)、[辅助技术滚动验收](acceptance/stage-three-辅助技术滚动-验收.md) | 真实 Narrator/第三方 IME 的组合矩阵仍靠残余人工检查 |
 | 高对比度、文本缩放、系统偏好 | 已交付 | [系统偏好验收](acceptance/stage-three-系统偏好-验收.md)、[高对比度验收](acceptance/stage-three-高对比度-验收.md)、[文本缩放验收](acceptance/stage-three-文本缩放-验收.md) | — |

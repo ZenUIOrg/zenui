@@ -1,6 +1,7 @@
 ---
-status: accepted
+status: superseded-in-part
 date: 2026-11-24
+superseded_by: [0043]
 ---
 
 # 菜单与托盘是运行时命令路径上的宿主服务

@@ -422,6 +422,8 @@ impl State {
         self.prune_store_readers();
         // 上一次 turn 的 drain 若因内部 panic 中断，下一 turn 仍必须能继续。
         self.turn.draining_intents = false;
+        // 正在路由的 contextmenu 位置随新 turn 清空；请求本身保留到宿主结算。
+        self.turn.context_menu_position = None;
         // 独立的公开 turn 从干净的刷新记录开始；同一入口内的嵌套 turn 由
         // drain 在 `begin_turn` 之后恢复这个标记。
         self.turn.flush_failed = false;

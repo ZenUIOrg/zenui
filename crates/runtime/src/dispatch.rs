@@ -13,6 +13,8 @@ pub enum NodeOperation {
     /// 派发一次 click；路由派发按 closest-wins 解析目标，直接原语只运行
     /// 该元素自己的 handler。
     Click,
+    /// 向节点派发一次 contextmenu；路由时按 closest-wins 解析处理器。
+    ContextMenu,
     /// 向节点派发一次 keydown。
     KeyDown,
     /// 派发复选框 change；本地值只在 handler 未失败、未消费事件且未阻止
@@ -57,6 +59,7 @@ impl NodeOperation {
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::Click => "click",
+            Self::ContextMenu => "context menu",
             Self::KeyDown => "keydown",
             Self::Change => "change",
             Self::Submit => "submit",

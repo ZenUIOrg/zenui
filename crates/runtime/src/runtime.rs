@@ -65,6 +65,7 @@ pub use zenui_view::{EventSource, EventTarget, Modifiers};
 use zenui_view::WindowTarget;
 
 // 引擎核心按职责拆分；类型定义与共享常量保留在本模块。
+mod context_menu;
 mod diagnostics;
 mod focus;
 mod input;
@@ -80,6 +81,8 @@ mod turn;
 mod window;
 
 pub(crate) use state::{drain_disposals, observe_store_commits};
+
+pub use context_menu::{ContextMenuError, ContextMenuReport, NodeContextMenuRequest};
 
 /// 类型化载荷；后续切片的键盘、菜单等 intent 在此扩展。
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -111,6 +114,11 @@ pub enum IntentPayload {
         modifiers: Modifiers,
         /// 是否为按住产生的重复事件；处理器可据此跳过重复动作。
         repeat: bool,
+    },
+    /// 一次节点上下文菜单请求；位置缺失表示键盘调用。
+    ContextMenu {
+        /// 场景中的逻辑指针位置；键盘调用（Apps/Shift+F10）为 `None`。
+        position: Option<zenui_view::Point>,
     },
 }
 
@@ -269,6 +277,9 @@ struct TurnState {
     /// 处理器内再次派发的 Intent；外层 turn flush 后按 FIFO 执行。
     /// 每项记录入队 turn；提前返回的直接原语只清自己的项。
     queued_intents: std::collections::VecDeque<QueuedIntent>,
+    /// 正在路由的 contextmenu 事件位置；请求据此携带菜单锚点。
+    /// 外层 `None` 表示没有正在路由的 contextmenu，内层 `None` 是键盘调用。
+    context_menu_position: Option<Option<zenui_view::Point>>,
     /// 正在 drain 队列；嵌套 turn 不再递归 drain，保证 FIFO。
     draining_intents: bool,
     /// 本 settlement 的刷新是否已经运行并失败。
@@ -825,6 +836,11 @@ pub(crate) struct State {
     session: SessionState,
     /// 每个 activation 的只读菜单状态回调，随窗口关闭释放。
     menu_state_handlers: BTreeMap<&'static str, MenuStateHandler>,
+    /// 每个窗口当前待宿主取走的节点级上下文菜单请求。
+    ///
+    /// 请求按窗口键保存，不随 turn 结束清空：宿主在 turn 与窗口请求结算
+    /// 之后用 `take_context_menu_request` 取走；窗口隐藏或关闭时丢弃。
+    pending_context_menus: BTreeMap<&'static str, context_menu::PendingContextMenu>,
     /// 按父窗口键索引的待决关闭 epoch；存在即表示父窗口输入被挂起。
     close_epochs: BTreeMap<&'static str, CloseEpoch>,
     /// UI 处理期排队的 Allow/Deny 回复，在事件/交付结算后执行。
@@ -1393,6 +1409,9 @@ enum EventKind {
     ClickCapture,
     ClickBubble,
     DblClick,
+    ContextMenu,
+    ContextMenuCapture,
+    ContextMenuBubble,
     Input,
     Change,
     Submit,

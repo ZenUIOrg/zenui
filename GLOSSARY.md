@@ -109,7 +109,7 @@ _Avoid_: platform backend, shell
 _Avoid_: frame, event loop iteration
 
 **Intent**:
-指针与键盘输入表达的、尚未绑定具体处理器的动作：来源、目标、`IntentPayload`（Click、Activate、Press、KeyDown）与修饰键。runtime 在已提交树上按 closest-wins 解析目标并生成 `TurnReport`；它不是 UIA 的 `UiAction`。菜单/托盘命令走 `CommandEvent` 与命令处理器，UIA 写动作走 `UiAction` 与直接原语，文件拖放走窗口级 `DropEvent`，IME 走 `compose_*`；这些入口共享 `TurnReport` 错误通道，但不是 `Intent` 载荷。
+指针与键盘输入表达的、尚未绑定具体处理器的动作：来源、目标、`IntentPayload`（Click、ContextMenu、Activate、Press、KeyDown）与修饰键。runtime 在已提交树上按 closest-wins 解析目标并生成 `TurnReport`；它不是 UIA 的 `UiAction`。菜单/托盘命令走 `CommandEvent` 与命令处理器，UIA 写动作走 `UiAction` 与直接原语，文件拖放走窗口级 `DropEvent`，IME 走 `compose_*`；这些入口共享 `TurnReport` 错误通道，但不是 `Intent` 载荷。
 _Avoid_: input event (when meaning the semantic action), UIA command
 
 **UiAction**:
@@ -386,7 +386,11 @@ _Avoid_: menu flag, UI state snapshot
 
 **Context menu**:
 窗口目录通过 `WindowCatalog::context_menu` 声明的窗口级菜单；与菜单栏共享命令处理器但命令 id 不能重复，也不声明快捷键。宿主从 `WM_CONTEXTMENU` 打开，presenter 在 `&mut Host` 借用之外用 `TrackPopupMenuEx(TPM_RETURNCMD)` 展示，返回命令以 `CommandSource::ContextMenu` 派发一次；右键与键盘（Apps/Shift+F10）命中同一份声明。
-_Avoid_: node menu, right-click handler, popup window state
+_Avoid_: right-click handler, popup window state
+
+**Node context menu**:
+元素 `on:contextmenu` 处理器在 `Phase::Event` 中经 `WindowCtx::show_context_menu` 排队的节点目标菜单；payload 是 `ContextMenuEvent`，每窗口每 turn 至多一个请求。运行时与处理器都不展示菜单：宿主在 turn 与窗口请求结算之后用 `Runtime::take_context_menu_request` 取走请求，窗口隐藏/关闭时丢弃，目标卸载或替换时返回 `InvalidTarget`。菜单 enabled/checked 由处理器构建的 `MenuSpec` 决定，不复用窗口菜单状态回调；没有节点请求时窗口级 `WindowCatalog::context_menu` 仍是回退。选择项以 `CommandSource::ContextMenu` 与目标 NodeId 进入命令路径（[ADR-0043](docs/adr/0043-node-level-context-menu-runtime.md)）。
+_Avoid_: row menu callback, node menu state, second menu registry
 
 **Application command**:
 通过 `Runtime::on_app_command` 在首个窗口打开或根树挂载前注册的应用级处理器；没有窗口时也能运行，事件通过 `CommandEvent::window` 暴露可选的目标 activation。窗口菜单声明项可以由它承接，窗口目标派发只在窗口没有注册同一 id 时回退到它，`CommandSource::Tray` 从不运行窗口处理器。处理器在 `Phase::Event` 中可写应用 Signal/Store 并排队窗口请求；启动后注册、重复 id 与 panic 返回 typed error。

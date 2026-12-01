@@ -1120,6 +1120,7 @@ impl State {
             tray: None,
             session: SessionState::default(),
             menu_state_handlers: BTreeMap::new(),
+            pending_context_menus: BTreeMap::new(),
             close_epochs: BTreeMap::new(),
             close_replies: Vec::new(),
             next_close_epoch: 1,
@@ -1560,6 +1561,17 @@ impl State {
             }
         }
         None
+    }
+
+    /// 从命中元素沿父链找最近的 contextmenu 处理器。
+    ///
+    /// 右键没有控件内建默认，因此按钮或文本输入没有 contextmenu 处理器时
+    /// 不阻断祖先的行处理器；禁用子树由路由入口整次拒绝。
+    pub(super) fn closest_context_menu_target(&self, element: usize) -> Option<usize> {
+        self.element_path(element)
+            .into_iter()
+            .rev()
+            .find(|slot| self.has_event(*slot, EventKind::ContextMenu))
     }
 
     /// 内建可激活控件；没有 handler 时仍有默认动作。

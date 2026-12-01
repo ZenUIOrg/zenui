@@ -271,6 +271,99 @@ fn a_context_menu_command_without_a_handler_fails_the_open_explicitly() {
 }
 
 #[test]
+fn a_window_level_context_menu_remains_the_fallback_without_a_node_handler() {
+    let declaration = context_declaration();
+    let mut app = Runtime::new();
+    app.declare_windows({
+        let declaration = declaration.clone();
+        move |catalog| {
+            catalog.window(WindowSpec::new("main").primary(), |window| {
+                for id in ["edit.copy", "edit.select-all"] {
+                    window.on_command(id, |_| {}).expect("register");
+                }
+                view! { <view aria:label="plain">"plain"</view> }
+            })?;
+            catalog.context_menu("main", declaration)?;
+            Ok(())
+        }
+    })
+    .expect("catalog");
+
+    let main = app.show("main").expect("show main");
+    let plain = app
+        .presentation_of(main)
+        .expect("snapshot")
+        .find_label("plain")
+        .expect("plain view")
+        .id();
+    let outcome = app
+        .dispatch_context_menu(
+            main,
+            plain,
+            Some(Point::new(5.0, 6.0)),
+            Modifiers::default(),
+        )
+        .expect("dispatch the node context menu");
+    assert!(!outcome.handled(), "no node handler ran");
+    assert!(!outcome.request_pending());
+    assert!(
+        outcome.allows_window_fallback(),
+        "an unhandled, unconsumed event leaves the declared menu available"
+    );
+    assert_eq!(
+        app.window_context_menu(main),
+        Some(declaration),
+        "the window-level declaration is unchanged"
+    );
+    assert_eq!(app.take_context_menu_request(main).expect("take"), None);
+}
+
+#[test]
+fn a_consuming_node_handler_suppresses_the_window_level_fallback() {
+    let declaration = context_declaration();
+    let expected = declaration.clone();
+    let mut app = Runtime::new();
+    app.declare_windows(move |catalog| {
+        catalog.window(WindowSpec::new("main").primary(), |window| {
+            for id in ["edit.copy", "edit.select-all"] {
+                window.on_command(id, |_| {}).expect("register");
+            }
+            view! {
+                <view
+                    aria:label="row"
+                    on:contextmenu={move |event: &mut ContextMenuEvent| event.consume()}
+                >"row"</view>
+            }
+        })?;
+        catalog.context_menu("main", declaration)?;
+        Ok(())
+    })
+    .expect("catalog");
+
+    let main = app.show("main").expect("show main");
+    let row = app
+        .presentation_of(main)
+        .expect("snapshot")
+        .find_label("row")
+        .expect("row")
+        .id();
+    let outcome = app
+        .dispatch_context_menu(main, row, None, Modifiers::default())
+        .expect("dispatch the node context menu");
+    assert!(outcome.handled());
+    assert!(outcome.report().outcome().consumed());
+    assert!(
+        !outcome.allows_window_fallback(),
+        "consume without a request still suppresses the fallback"
+    );
+    assert_eq!(
+        app.window_context_menu(main),
+        Some(expected),
+        "the declaration stays readable; the host simply does not open it"
+    );
+}
+
+#[test]
 fn context_menu_and_window_declaration_order_does_not_matter() {
     for menu_first in [true, false] {
         let runs = Rc::new(Cell::new(0));

@@ -5,13 +5,14 @@
 
 pub use zenui_view::{
     Attr, AttrValue, BlurEvent, ChangeEvent, Children, ChildrenFactory, ClickEvent, Code,
-    ComponentPlan, CompositionEvent, CompositionPhase, ElementPlan, Event, EventFlow, FocusCause,
-    FocusEvent, For, ForPlan, ForSource, ForStore, HandlerError, HandlerOutcome, InlineStyle,
-    InputEvent, IntoAttr, IntoForSource, IntoHandlerOutcome, IntoHandlerPayload, IntoNode,
-    IntoText, Key, KeyEvent, MountError, MountPlan, MountResult, MouseButton, PlanNode, Point,
-    Read, ReadFault, ReadValue, RowView, ShowPlan, StyleSlot, SubmitEvent, attr, child, component,
-    element, for_each, for_each_windowed, for_source, show, style_background, style_border_color,
-    style_color, style_height, style_opacity, style_width, styled_element, text_static,
+    ComponentPlan, CompositionEvent, CompositionPhase, ContextMenuEvent, ElementPlan, Event,
+    EventFlow, FocusCause, FocusEvent, For, ForPlan, ForSource, ForStore, HandlerError,
+    HandlerOutcome, InlineStyle, InputEvent, IntoAttr, IntoForSource, IntoHandlerOutcome,
+    IntoHandlerPayload, IntoNode, IntoText, Key, KeyEvent, MountError, MountPlan, MountResult,
+    MouseButton, PlanNode, Point, Read, ReadFault, ReadValue, RowView, ShowPlan, StyleSlot,
+    SubmitEvent, attr, child, component, element, for_each, for_each_windowed, for_source, show,
+    style_background, style_border_color, style_color, style_height, style_opacity, style_width,
+    styled_element, text_static,
 };
 // 拆分层：按值 payload 的旧适配器仍属于既有公开面。
 #[allow(deprecated)]
@@ -19,6 +20,7 @@ pub use zenui_view::{
     on_blur, on_blur_value, on_change, on_change_bool, on_click, on_click_bubble, on_click_capture,
     on_click0, on_composition_cancel, on_composition_cancel_value, on_composition_end,
     on_composition_end_value, on_composition_start, on_composition_start_value,
-    on_composition_update, on_composition_update_value, on_dblclick, on_focus, on_focus_value,
-    on_input, on_input_string, on_keydown, on_keydown_bubble, on_keydown_capture, on_submit,
+    on_composition_update, on_composition_update_value, on_contextmenu, on_contextmenu_bubble,
+    on_contextmenu_capture, on_dblclick, on_focus, on_focus_value, on_input, on_input_string,
+    on_keydown, on_keydown_bubble, on_keydown_capture, on_submit,
 };

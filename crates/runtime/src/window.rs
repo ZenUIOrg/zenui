@@ -17,9 +17,9 @@ use crate::menu::{
     CommandError, CommandEvent, MENU_ITEM_LIMIT, MenuCommand, MenuCommandState, MenuShortcut,
     MenuSpec, ShortcutError,
 };
-use crate::runtime::{EventTarget, TurnReport};
+use crate::runtime::{ContextMenuError, EventTarget, TurnReport};
 use crate::task::TaskScope;
-use zenui_presentation::Appearance;
+use zenui_presentation::{Appearance, NodeId};
 use zenui_view::WindowTarget;
 use zenui_view::{
     HandlerOutcome, IntoHandlerOutcome, KeyEvent, MountError, MountPlan, MountResult,
@@ -240,6 +240,29 @@ impl WindowCtx {
     ) -> Result<(), WindowError> {
         crate::context::with_state_of(self.runtime, |state| {
             state.register_menu_state_handler(self, Rc::new(handler))
+        })
+    }
+
+    /// 在 contextmenu 处理器中排队一个节点级菜单请求。
+    ///
+    /// 请求只在 `Phase::Event` 中有效；目标必须是本窗口已提交树里仍存活的
+    /// 节点，且本 turn 该窗口至多一个请求。运行时与处理器都不展示菜单；
+    /// 宿主在 turn 与窗口请求结算之后用
+    /// [`Runtime::take_context_menu_request`](crate::Runtime::take_context_menu_request)
+    /// 取走请求，再决定显示节点菜单、窗口级回退菜单或不开菜单。
+    ///
+    /// 菜单按打开次数动态构建：enabled/checked 状态来自这里的 [`MenuSpec`]，
+    /// 不存在节点级菜单状态回调。
+    ///
+    /// # Errors
+    ///
+    /// 非事件阶段返回 [`ContextMenuError::WrongPhase`]；窗口关闭、隐藏或
+    /// 等待关闭确认分别返回 `Stale`/`Hidden`/`Suspended`；目标不属于本窗口
+    /// 或已卸载返回 [`ContextMenuError::InvalidTarget`]；同一 turn 的第二个
+    /// 请求返回 [`ContextMenuError::AlreadyRequested`]。
+    pub fn show_context_menu(self, target: NodeId, menu: MenuSpec) -> Result<(), ContextMenuError> {
+        crate::context::with_state_of(self.runtime, |state| {
+            state.queue_context_menu(self, target, menu)
         })
     }
 

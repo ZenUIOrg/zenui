@@ -43,9 +43,10 @@ pub use menu::{
 };
 pub use owner::{CreationError, MountCx, Owner, mount_cx};
 pub use runtime::{
-    EventSource, EventTarget, FocusInfo, Intent, IntentPayload, MemoryReport, Modifiers,
-    NON_WINDOWED_FOR_WARN_ROWS, ReactiveError, RefreshReport, RowWindow, Runtime,
-    RuntimeDiagnostic, StorageReport, TurnBudget, TurnError, TurnOutcome, TurnReport,
+    ContextMenuError, ContextMenuReport, EventSource, EventTarget, FocusInfo, Intent,
+    IntentPayload, MemoryReport, Modifiers, NON_WINDOWED_FOR_WARN_ROWS, NodeContextMenuRequest,
+    ReactiveError, RefreshReport, RowWindow, Runtime, RuntimeDiagnostic, StorageReport, TurnBudget,
+    TurnError, TurnOutcome, TurnReport,
 };
 pub use session::{SessionCtx, SessionError, SessionPolicy};
 pub use signal::{
@@ -72,10 +73,10 @@ pub use zenui_style as style;
 pub use zenui_view as view;
 pub use zenui_view::{
     BlurEvent, ChangeEvent, Children, ChildrenFactory, ClickEvent, Code, CompositionEvent,
-    CompositionPhase, EventFlow, FocusCause, FocusEvent, For, ForSource, ForStore, HandlerError,
-    HandlerOutcome, InputEvent, IntoForSource, IntoHandlerOutcome, Key, KeyEvent, MountError,
-    MountPlan, MountResult, MouseButton, Point, Read, ReadFault, ReadValue, RowView, SubmitEvent,
-    WindowTarget,
+    CompositionPhase, ContextMenuEvent, EventFlow, FocusCause, FocusEvent, For, ForSource,
+    ForStore, HandlerError, HandlerOutcome, InputEvent, IntoForSource, IntoHandlerOutcome, Key,
+    KeyEvent, MountError, MountPlan, MountResult, MouseButton, Point, Read, ReadFault, ReadValue,
+    RowView, SubmitEvent, WindowTarget,
 };
 
 #[cfg(test)]
@@ -91,13 +92,14 @@ pub mod prelude {
         ActivationId, BlurEvent, CatalogError, ChangeEvent, Children, ChildrenFactory, ClickEvent,
         CloseError, CloseEvent, CloseOutcome, ClosePolicy, CloseRequest, CloseSource, Code,
         CommandError, CommandEvent, CommandSource, CompositionEvent, CompositionPhase,
-        CreationError, DeliveryReport, DispatchError, DropError, DropEvent, EventFlow, EventSource,
-        EventTarget, Field, FieldError, FileDialogError, FileDialogKind, FileDialogOptions,
-        FileDialogOutcome, FileDialogRequest, FileDialogRequestError, FileFilter, FocusCause,
-        FocusEvent, FocusInfo, For, ForSource, ForStore, HandlerError, HandlerOutcome, InputEvent,
-        Intent, IntentPayload, IntoForSource, IntoHandlerOutcome, Key, KeyEvent, Memo, MemoCompute,
-        MemoryReport, MenuCommand, MenuCommandState, MenuItem, MenuShortcut, MenuSpec,
-        MenuStateError, Modifiers, MountCx, MountError, MountPlan, MountResult, MouseButton,
+        ContextMenuError, ContextMenuEvent, ContextMenuReport, CreationError, DeliveryReport,
+        DispatchError, DropError, DropEvent, EventFlow, EventSource, EventTarget, Field,
+        FieldError, FileDialogError, FileDialogKind, FileDialogOptions, FileDialogOutcome,
+        FileDialogRequest, FileDialogRequestError, FileFilter, FocusCause, FocusEvent, FocusInfo,
+        For, ForSource, ForStore, HandlerError, HandlerOutcome, InputEvent, Intent, IntentPayload,
+        IntoForSource, IntoHandlerOutcome, Key, KeyEvent, Memo, MemoCompute, MemoryReport,
+        MenuCommand, MenuCommandState, MenuItem, MenuShortcut, MenuSpec, MenuStateError, Modifiers,
+        MountCx, MountError, MountPlan, MountResult, MouseButton, NodeContextMenuRequest,
         NodeOperation, Once, Owner, Phase, Point, ReactiveError, ReactiveValue, Read, ReadFault,
         ReadValue, RefreshReport, RowField, RowStoreField, RowView, RowWindow, Runtime, SessionCtx,
         SessionError, SessionPolicy, ShortcutError, ShortcutKey, Signal, StorageReport, Store,
