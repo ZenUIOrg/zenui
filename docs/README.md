@@ -9,6 +9,7 @@
 | 知道现在能做什么、还缺什么 | [当前能力](status.md) |
 | 写一个 ZenUI 应用 | [用户指南](guide/) · [快速开始](guide/快速开始.md) · [从空目录开始](guide/从空目录开始.md) |
 | 查界面语法 | [视图语法参考](reference/视图语法参考.md) |
+| 用元素引用与组件能力 | [元素引用与组件能力](guide/元素引用与组件能力.md) |
 | 改内部实现 | [ARCHITECTURE.md](../ARCHITECTURE.md) · [实现架构](internals/) |
 | 查领域术语 | [GLOSSARY.md](../GLOSSARY.md) |
 | 看为什么这样设计 | [ADR 索引](adr/README.md) |
@@ -36,6 +37,7 @@
 - [快速开始](guide/快速开始.md)：模板入口、工具链、工作区结构与内部示例。
 - [从空目录开始](guide/从空目录开始.md)：在仓库外复制模板或使用 git 依赖，准备 Windows 构建环境、运行第一个窗口并生成 release exe。
 - [界面与组件](guide/界面与组件.md)：组件、属性、条件、列表和 `view!`。
+- [元素引用与组件能力](guide/元素引用与组件能力.md)：`ElementRef` 的生命周期、`ref` 绑定、焦点/滚动/锚点能力、关系语义与失效错误。
 - [数据与更新](guide/数据与更新.md)：Signal、Memo、Store、Field 和异步边界。
 - [窗口与任务](guide/窗口与任务.md)：窗口实例、关闭确认、对话框和任务归属。
 - [样式与输入](guide/样式与输入.md)：静态 class、typed style、文本编辑和 IME。

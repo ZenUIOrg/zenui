@@ -350,8 +350,18 @@ fn typed_semantics_project_registered_attributes() {
     assert_eq!(range.min(), Some(-5.5));
     assert_eq!(range.max(), Some(10.0));
     let relations = semantics.relations().expect("typed relations");
-    assert_eq!(relations.labelled_by(), Some("title"));
-    assert_eq!(relations.controls(), Some("body"));
+    assert_eq!(
+        relations
+            .labelled_by()
+            .and_then(super::SnapshotRelationTarget::id),
+        Some("title")
+    );
+    assert_eq!(
+        relations
+            .controls()
+            .and_then(super::SnapshotRelationTarget::id),
+        Some("body")
+    );
     assert_eq!(relations.described_by(), None);
     assert!(semantics.actions().is_empty());
 }

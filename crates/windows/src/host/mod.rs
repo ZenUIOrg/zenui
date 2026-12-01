@@ -438,6 +438,8 @@ struct WindowHost {
     scrollbar_drag: Option<f32>,
     /// 下一次构建前把聚焦元素或 caret 显露到视口内；显式滚动会清除它。
     reveal_requested: bool,
+    /// 组件能力请求的显式滚动目标；优先于焦点显露，显式滚动会清除它。
+    reveal_node: Option<NodeId>,
     /// 环境偏好驱动的重绘跳过行窗口同步，直到滚动、尺寸或行带结构变化。
     ///
     /// 文本缩放与 DPI 改变 `em` 行高，重新计算窗口会卸载窗口外行并丢失本地
@@ -675,6 +677,12 @@ impl Host {
             self.surface_delivery_errors(&report);
             // Delivery turn 是应用级批次，诊断不属于某一个窗口。
             self.drain_runtime_diagnostics(None);
+            // 任务 continuation 也可以经元素引用排队滚动请求；按窗口取走，
+            // 让之后的绘制使用新的显露目标。
+            let keys: Vec<&'static str> = self.windows.keys().copied().collect();
+            for key in keys {
+                self.accept_scroll_requests(key);
+            }
             // 交付期的 continuation 也可以打开、隐藏或关闭窗口；结算可能以
             // Deny 解除关闭确认，让本批次延迟或刚登记的 step 重新可交付。
             // 结算报错也不能跳过已解除 epoch 的 step：先继续交付，循环结束
@@ -812,6 +820,13 @@ impl Host {
                 Some(window) => self.note_window_diagnostic(window, message),
                 None => self.note_diagnostic(message),
             }
+        }
+        // 组件能力的滚动请求在 turn 结算后交给宿主；命令可能指向另一个
+        // 窗口的引用，因此按窗口各取自己的请求。请求只改显露目标，快照与
+        // 节点身份保持不变。
+        let keys: Vec<&'static str> = self.windows.keys().copied().collect();
+        for key in keys {
+            self.accept_scroll_requests(key);
         }
     }
 

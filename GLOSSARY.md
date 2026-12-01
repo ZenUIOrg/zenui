@@ -20,6 +20,10 @@ _Avoid_: mount tree, component protocol
 平台中立的宿主能力 trait 与数据，定义于 `zenui-host`，覆盖剪贴板、文件对话框、托盘、上下文菜单与系统偏好，不含 Win32 类型或 OS 调用（[ADR-0031](docs/adr/0031-host-contract.md)）。
 _Avoid_: platform backend, shell API
 
+**ElementRef**:
+组件 setup 创建、`ref` 属性绑定到 intrinsic 元素的 `Copy` 槽位句柄；它不拥有界面状态，也不暴露 `NodeId`。元素挂载时绑定，属性与文本更新保持身份，卸载或 owner 释放后能力返回显式错误；组件经 focus、blur、scroll_into_view、anchor 与关系属性访问元素（[ADR-0046](docs/adr/0046-element-references-and-component-capabilities.md)、[元素引用与组件能力](docs/guide/元素引用与组件能力.md)）。
+_Avoid_: node id, element handle, dom ref
+
 **Tier 1**:
 稳定公共面：`zenui`、`zenui-windows`、`zenui-macro`、`zenui-style`，提供 semver、文档、prelude 与规范路径（[ADR-0032](docs/adr/0032-public-api-tiers.md)）。
 _Avoid_: public crates, stable crates

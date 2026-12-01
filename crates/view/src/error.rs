@@ -42,6 +42,9 @@ pub enum MountError {
     SemanticAttribute(&'static str),
     /// 类型化语义属性的值与语义键不匹配；载荷是 canonical 属性名。
     SemanticValue(&'static str),
+    /// 元素引用绑定被拒绝；载荷是固定的开发者消息，例如引用属于另一个
+    /// runtime、已在挂载前释放，或已达单个引用的存活绑定上限。
+    ElementRef(&'static str),
     /// 写事务或字段写入被拒；[`WriteError`] 区分值校验、上下文门与模型
     /// 拒绝。
     Write(WriteError),
@@ -117,6 +120,7 @@ impl fmt::Display for MountError {
                 f,
                 "semantic attribute `{name}` has a value type that does not match its key"
             ),
+            Self::ElementRef(message) => f.write_str(message),
             Self::Write(error) => write!(f, "{error}"),
             Self::Store(error) => write!(f, "{error}"),
             Self::Creation(error) => write!(f, "reactive creation rejected: {error}"),

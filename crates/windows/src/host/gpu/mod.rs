@@ -221,6 +221,7 @@ impl Host {
                     && key.snapshot_revision() == revision
                     && key.env_generation() == window.env_generation
                     && !window.reveal_requested
+                    && window.reveal_node.is_none()
             });
         if fresh {
             return Ok(None);
@@ -1045,23 +1046,27 @@ impl Host {
     ) -> Result<Scene, HostError> {
         let mut scene =
             self.build_scene(window, snapshot, delta, width, height, snapshot_changed)?;
-        if !window.reveal_requested {
+        // 组件能力的显式滚动目标优先于焦点显露；两者都只在已提交快照里
+        // 解析，目标失效时不做任何回退。
+        let explicit = window.reveal_node.take();
+        if explicit.is_none() && !window.reveal_requested {
             return Ok(scene);
         }
         window.reveal_requested = false;
-        let Some(focused) = snapshot.focus() else {
+        let target = explicit.or_else(|| snapshot.focus());
+        let Some(target) = target else {
             return Ok(scene);
         };
         let before = window.scroll_offset;
-        let used_caret = scene.caret(focused).is_some();
-        if let Some(target) = reveal_target(&scene, focused) {
-            set_scroll_offset(window, target);
+        let used_caret = scene.caret(target).is_some();
+        if let Some(target_offset) = reveal_target(&scene, target) {
+            set_scroll_offset(window, target_offset);
             scene = self.build_scene(window, snapshot, None, width, height, false)?;
             if !used_caret
-                && scene.caret(focused).is_some()
-                && let Some(target) = reveal_target(&scene, focused)
+                && scene.caret(target).is_some()
+                && let Some(target_offset) = reveal_target(&scene, target)
             {
-                set_scroll_offset(window, target);
+                set_scroll_offset(window, target_offset);
                 scene = self.build_scene(window, snapshot, None, width, height, false)?;
             }
         }

@@ -931,15 +931,20 @@ pub(super) fn hash_committed_element_content(
     let mut rendered_value = false;
     let mut rendered_checked = false;
     for attr in state.element_attrs(element) {
+        // 引用关系目标没有绑定槽；它的变化由结构指纹覆盖（绑定只在元素
+        // 挂载/卸载时改变），这里不重复计入内容哈希。
+        let Some(binding) = attr.binding else {
+            continue;
+        };
         let Some(table) = table else {
             break;
         };
-        let rendered = if table.is_text(attr.binding) {
-            table.text_current(attr.binding).map(RenderedValue::Text)
-        } else if table.is_bool(attr.binding) {
-            table.bool_current(attr.binding).map(RenderedValue::Bool)
-        } else if table.is_role(attr.binding) {
-            table.role_current(attr.binding).map(RenderedValue::Role)
+        let rendered = if table.is_text(binding) {
+            table.text_current(binding).map(RenderedValue::Text)
+        } else if table.is_bool(binding) {
+            table.bool_current(binding).map(RenderedValue::Bool)
+        } else if table.is_role(binding) {
+            table.role_current(binding).map(RenderedValue::Role)
         } else {
             None
         };
@@ -1184,23 +1189,36 @@ pub(super) fn snapshot_attrs(state: &State, element: usize) -> SnapshotElementAt
     let mut semantics = state.element_semantics(element);
     let mut attrs: Vec<SnapshotAttr> = Vec::new();
     for attr in state.element_attrs(element) {
+        // 引用关系在每次构建时解析成当前绑定的节点身份；目标未挂载或
+        // 引用失效时不发布关系，不回退到字符串 id 或相邻元素。
+        if let Some(reference) = attr.relation_ref {
+            if let Some(target) = state.relation_target_in_tree(reference, element)
+                && let Some(key) = attr.key
+            {
+                semantics.apply_relation_node(key, target);
+            }
+            continue;
+        }
+        let Some(binding) = attr.binding else {
+            continue;
+        };
         let Some(table) = table else {
             break;
         };
-        if table.is_role(attr.binding) {
+        if table.is_role(binding) {
             if attr.key == Some(AttrKey::Role)
-                && let Some(role) = table.role_current(attr.binding)
+                && let Some(role) = table.role_current(binding)
             {
                 semantics.set_role(role);
             }
             continue;
         }
-        let value = if table.is_text(attr.binding) {
+        let value = if table.is_text(binding) {
             table
-                .text_current(attr.binding)
+                .text_current(binding)
                 .map(|text| SnapshotValue::Text(text.to_owned()))
-        } else if table.is_bool(attr.binding) {
-            table.bool_current(attr.binding).map(SnapshotValue::Bool)
+        } else if table.is_bool(binding) {
+            table.bool_current(binding).map(SnapshotValue::Bool)
         } else {
             None
         };

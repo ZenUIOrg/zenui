@@ -483,121 +483,6 @@ impl StylePlan {
     }
 }
 
-/// `row_height × rows` 保持单位不变；定点乘法饱和，极端行数不会回绕。
-pub(super) fn rows_height(row_height: Length, rows: usize) -> Length {
-    let factor = i64::try_from(rows).unwrap_or(i64::MAX);
-    let fixed = i64::from(row_height.fixed())
-        .saturating_mul(factor)
-        .clamp(i64::from(i32::MIN), i64::from(i32::MAX));
-    Length::from_fixed(fixed as i32, row_height.unit())
-}
-
-/// 为窗口化 For 创建上下两个零高 spacer；高度由每次刷新按窗口更新。
-///
-/// spacer 是运行时自有的合成绑定：挂载时写入静态类型化角色 [`Role::Spacer`]
-/// 与高度，之后高度由 [`set_spacer_height`] 作为结构几何更新直接写回槽位。
-pub(super) fn ensure_spacers(
-    state: &mut State,
-    owner: u32,
-    parent: Option<NodeRef>,
-) -> (usize, usize) {
-    let tree = state.building_tree_key();
-    let mut make = || {
-        let slot = state.reserve_element(owner);
-        let id = state.mint_element_node(slot, owner, parent);
-        let (role_part, role, height_part, height) = {
-            let table = state.nodes.binding_table_mut(tree);
-            (
-                table.part_id(BindingPart::Attr("role")),
-                table.insert::<Role>(ReadSlot::Static, Some(Role::Spacer), None),
-                table.part_id(BindingPart::Style(Property::Height)),
-                table.insert::<Length>(ReadSlot::Static, Some(Length::px(0.0)), None),
-            )
-        };
-        let aux = state.nodes.reserve_element_aux(AuxSeed {
-            attrs: vec![MountedAttr {
-                name: "role",
-                key: Some(AttrKey::Role),
-                binding: role,
-            }],
-            class_styles: &[],
-            inline_styles: vec![MountedInlineStyle {
-                property: Property::Height,
-                binding: height,
-            }],
-            events: Vec::new(),
-            edit: LocalState::None,
-            semantics: SnapshotSemantics::new(false, SnapshotActions::default()),
-        });
-        {
-            let list = state.nodes.binding_list_mut(aux.bindings);
-            debug_assert!(list.insert(role_part, role).is_none());
-            debug_assert!(list.insert(height_part, height).is_none());
-        }
-        let tag = state.nodes.intern_tag("view");
-        state.nodes.place_element_data(
-            slot,
-            ElementData {
-                tag,
-                flags: ElementFlags::NONE,
-                owner,
-                aux,
-            },
-        );
-        state.place_element(
-            slot,
-            MountedElement {
-                id,
-                children: Vec::new(),
-            },
-        );
-        slot
-    };
-    (make(), make())
-}
-
-/// 更新 spacer 的已提交高度；数量和单位一起保留，em 在场景里按最终字号解析。
-pub(super) fn set_spacer_height(state: &mut State, spacer: usize, rows: usize, row_height: Length) {
-    let height = rows_height(row_height, rows);
-    let Some(binding) = state
-        .element_inline_styles(spacer)
-        .iter()
-        .find(|style| style.property == Property::Height)
-        .map(|style| style.binding)
-    else {
-        return;
-    };
-    let Some(tree) = state.element_tree(spacer) else {
-        return;
-    };
-    let (changed, old) = {
-        let Some(slot) = state
-            .nodes
-            .binding_table_mut(tree)
-            .slot_mut::<Length>(binding)
-        else {
-            return;
-        };
-        let changed = slot.current != Some(height);
-        let old = slot.current;
-        slot.current = Some(height);
-        slot.fault = None;
-        (changed, old)
-    };
-    if changed {
-        let node = state.elements[spacer].id.node();
-        state.record_binding_patch(
-            tree,
-            node,
-            BindingPart::Style(Property::Height),
-            old,
-            Some(height),
-            None,
-        );
-        state.mark_element_changed(spacer);
-    }
-}
-
 impl StructureStagingGuard {
     pub(super) fn enter() -> Self {
         with_state(|state| state.structure_staging = state.structure_staging.saturating_add(1));
@@ -1216,6 +1101,15 @@ impl Runtime {
                         _ => {}
                     }
                 }
+                // 引用在展开子节点前校验：失效、跨 runtime 或绑定数超限的
+                // 引用让整次挂载失败，而不是绑定到一个永远不会生效的槽。
+                if let Some(reference) = plan.element_ref
+                    && let Err(message) =
+                        with_state(|state| state.element_ref_binding_check(reference))
+                {
+                    with_state(|state| state.dispose_owner(owner));
+                    return Err(MountError::ElementRef(message));
+                }
                 let children =
                     match self.mount_plan(MountPlan::new(plan.children), owner, Some(element_node))
                     {
@@ -1227,6 +1121,20 @@ impl Runtime {
                     };
                 let tag = plan.tag;
                 let intrinsic = plan.intrinsic;
+                let element_ref = plan.element_ref;
+                // 引用关系目标可以在元素之外变化（目标分支替换）；快照构建
+                // 对这些元素不做干净子树复用，关系始终按当前绑定解析。
+                let ref_relations = plan.attrs.iter().any(|attr| {
+                    matches!(
+                        attr,
+                        Attr::Semantics {
+                            value: SemanticsValue::Relation(zenui_view::RelationTarget::Reference(
+                                _
+                            )),
+                            ..
+                        }
+                    )
+                });
                 let id = with_state(|state| {
                     let tree = state.building_tree_key();
                     let mut attrs: Vec<MountedAttr> = Vec::new();
@@ -1262,6 +1170,23 @@ impl Runtime {
                                 // 语义属性的 canonical 名称是绑定部件名：
                                 // `aria:label` 与 `label` 因此落到同一个槽。
                                 let name = key.name();
+                                // 引用关系没有绑定槽：目标在每次快照构建时
+                                // 从引用当前绑定解析。
+                                if let SemanticsValue::Relation(
+                                    zenui_view::RelationTarget::Reference(reference),
+                                ) = &value
+                                {
+                                    push_relation_attr(
+                                        state,
+                                        tree,
+                                        &mut attrs,
+                                        &mut bindings,
+                                        name,
+                                        key,
+                                        *reference,
+                                    );
+                                    continue;
+                                }
                                 let (part, binding) = {
                                     let table = state.nodes.binding_table_mut(tree);
                                     let part = table.part_id(BindingPart::Attr(name));
@@ -1275,6 +1200,12 @@ impl Runtime {
                                         SemanticsValue::Bool(read) => {
                                             crate::node::read_into_binding(read, table)
                                         }
+                                        SemanticsValue::Relation(
+                                            zenui_view::RelationTarget::Id(read),
+                                        ) => crate::node::read_into_binding(read, table),
+                                        SemanticsValue::Relation(
+                                            zenui_view::RelationTarget::Reference(_),
+                                        ) => unreachable!("reference relations have no binding"),
                                     };
                                     (part, binding)
                                 };
@@ -1354,7 +1285,7 @@ impl Runtime {
                             attrs
                                 .iter()
                                 .filter(|attr| attr.name == "value")
-                                .map(|attr| attr.binding)
+                                .filter_map(|attr| attr.binding)
                                 .collect()
                         } else {
                             Vec::new()
@@ -1368,9 +1299,10 @@ impl Runtime {
                             .iter()
                             .find(|attr| attr.name == "value")
                             .and_then(|attr| {
+                                let binding = attr.binding?;
                                 let table = state.nodes.binding_table(tree)?;
-                                if table.is_text(attr.binding) {
-                                    table.read_slot(attr.binding)
+                                if table.is_text(binding) {
+                                    table.read_slot(binding)
                                 } else {
                                     None
                                 }
@@ -1442,7 +1374,16 @@ impl Runtime {
                             aux,
                         },
                     );
-                    state.place_element(slot, MountedElement { id, children });
+                    state.place_element(
+                        slot,
+                        MountedElement {
+                            id,
+                            children,
+                            element_ref: element_ref
+                                .map(|reference| (reference.slot, reference.generation)),
+                            ref_relations,
+                        },
+                    );
                     // 只在挂载时记录一次；每次挂载都新建节点，刷新不会重新
                     // 发射，按值去重只是防御性措施。
                     if event_kinds.contains(&EventKind::Input)
@@ -1452,6 +1393,17 @@ impl Runtime {
                     }
                     slot
                 });
+                // 元素槽与 payload 就位后才登记绑定；失败时释放整个元素
+                // owner（含刚挂载的子树），不会留下半绑定的元素。
+                if let Some(reference) = element_ref {
+                    let node = with_state(|state| state.elements[id].id.node());
+                    if let Err(message) =
+                        with_state(|state| state.bind_element_ref(reference, node))
+                    {
+                        with_state(|state| state.dispose_owner(owner));
+                        return Err(MountError::ElementRef(message));
+                    }
+                }
                 Ok(MountedNode::Element(id))
             }
             PlanNode::Component(plan) => {
@@ -1999,7 +1951,10 @@ impl Runtime {
             scratch
                 .attrs()
                 .iter()
-                .map(|attr| AttrPlan::describe(table, attr.name, attr.binding))
+                .filter_map(|attr| {
+                    let binding = attr.binding?;
+                    Some(AttrPlan::describe(table, attr.name, binding))
+                })
                 .collect()
         });
         // 属性列表在 scratch 里，已提交值仍从绑定槽读取；文本编辑器据此
@@ -2009,7 +1964,7 @@ impl Runtime {
             .attrs()
             .iter()
             .find(|attr| attr.name == "value")
-            .map(|attr| attr.binding);
+            .and_then(|attr| attr.binding);
         let value_is_editor = with_state(|state| state.element_tag(id) == "text-input");
         let attr_evaluate: Vec<bool> = with_state(|state| {
             let Some(table) = state.nodes.binding_table(tree) else {
@@ -2181,10 +2136,11 @@ impl Runtime {
             let bound = attrs
                 .iter()
                 .find(|attr| attr.name == "checked")
-                .and_then(|attr| {
+                .and_then(|attr| attr.binding)
+                .and_then(|binding| {
                     state
                         .element_binding_table(id)
-                        .and_then(|table| table.bool_current(attr.binding))
+                        .and_then(|table| table.bool_current(binding))
                 });
             let event = {
                 if let LocalState::Checkbox { checked } = state.element_local_mut(id)

@@ -372,9 +372,12 @@ impl SnapshotBuilder<'_> {
         let key = element.id.presentation_key();
         self.parents.insert(key, self.path.last().copied());
         let previous = state.node_snapshot(node);
-        // 干净子树整体复用：载荷与全部后代都未变化，不向下遍历。
+        // 干净子树整体复用：载荷与全部后代都未变化，不向下遍历。声明了
+        // 引用关系的元素不在复用范围内：关系目标可以在元素之外的子树里
+        // 挂载或卸载，必须每次重新解析语义。
         if !self.full
             && !self.dirty.contains(&node)
+            && !state.element_has_ref_relations(id)
             && let Some(previous) = &previous
         {
             self.reused += 1;

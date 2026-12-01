@@ -56,8 +56,9 @@ fn a_click_updates_the_window() -> Result<(), zenui_test::TestError> {
 - `select(label, start, end)`：设置字符 selection，不派发事件。
 - `key(key, modifiers)`：发给当前焦点节点；窗口没有焦点时发给窗口根。
 - `focus(label)`、`copy()`、`cut()`、`paste()`、`command(id, source)`。
+- `scroll_offset()`：当前测试宿主持有的滚动偏移。
 
-每个产生 turn 的注入在返回前结算窗口请求与会话请求；读取方法不会推进 turn。任务交付与文件对话框保持显式：
+每个产生 turn 的注入在返回前结算窗口请求、会话请求与元素引用排队的滚动请求；滚动请求按场景的 `reveal_offset_for` 更新测试宿主的偏移，读取方法不会推进 turn。处理器里的 `ElementRef::focus` / `blur` 与真实宿主一样在 turn 收尾结算。任务交付与文件对话框保持显式：
 
 ```rust,ignore
 for request in app.take_file_dialog_requests() {

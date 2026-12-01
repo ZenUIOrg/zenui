@@ -328,6 +328,11 @@ impl State {
         self.turn.extra_flush_errors.clear();
         self.turn.budget_exceeded = false;
         self.turn.flush_failed = false;
+        // 未被结算的能力命令属于被放弃的 turn。外层能力结算正在进行时，
+        // 嵌套入口的 Drop 不清队列：命令由外层循环消费。
+        if !self.capability_drain_active {
+            self.pending_capabilities.clear();
+        }
         // 没有被任一 staging 检查或批次报告消费的标记不能留给下一个 turn。
         self.structure_write = None;
         self.structure_write_scopes.clear();
@@ -399,6 +404,12 @@ impl State {
     /// 序号：上一次 turn 没有走到 step 0 就结束时，它留下的写尝试不能在
     /// 本次 turn 的 flush 里推进编辑器代数。
     pub(crate) fn begin_turn(&mut self) {
+        if !self.turn.active && !self.capability_drain_active {
+            // 最外层 turn 开始：能力命令的结算预算按公开入口重置；嵌套
+            // turn 与能力结算内的命令保留计数，保证一次结算的命令总量有界。
+            self.settlement_capabilities = 0;
+            self.capability_drain_active = false;
+        }
         self.turn.active = true;
         self.turn.epoch = self.next_turn_epoch;
         self.next_turn_epoch = self.next_turn_epoch.saturating_add(1);
@@ -583,6 +594,34 @@ pub(super) fn record_handler_outcome(
             report.push_error(TurnError::HandlerPanicked(panic));
             true
         }
+    }
+}
+
+/// 一次能力结算的作用域；unwind 时恢复标志并丢弃未消费的命令。
+///
+/// 正常结束时队列已经被取空（或预算超限清空）；Drop 的清理只兜住
+/// panic 展开，避免 `capability_drain_active` 永久为真。
+struct CapabilityDrainGuard;
+
+impl CapabilityDrainGuard {
+    fn enter() -> Option<Self> {
+        let already = with_state(|state| {
+            let was = state.capability_drain_active;
+            state.capability_drain_active = true;
+            was
+        });
+        // 不能用 `then_some`：它会先构造 guard，再在 `already` 为真时丢弃，
+        // 析构立刻清空嵌套入口借用的队列。
+        (!already).then(|| Self)
+    }
+}
+
+impl Drop for CapabilityDrainGuard {
+    fn drop(&mut self) {
+        with_state(|state| {
+            state.capability_drain_active = false;
+            state.pending_capabilities.clear();
+        });
     }
 }
 
@@ -1430,7 +1469,59 @@ impl Runtime {
             flush_failed |= with_state(|state| state.turn.flush_failed);
             absorb(nested);
         }
+        // 处理器排队的引用能力命令在外层 turn 之后按 FIFO 独立结算。嵌套
+        // turn 自己的 drain 不再递归处理队列：命令仍属于本次结算，由这里
+        // 继续消费；这也阻止焦点处理器之间的无限互相排队。
+        self.drain_capability_commands(&mut absorb);
         with_state(|state| state.turn.draining_intents = false);
+    }
+
+    /// 结算处理器排队的引用能力命令。
+    ///
+    /// 每条命令是一个独立的直接 turn：焦点移动自己的 flush、重入检查与
+    /// changed/reveal 都由既有焦点原语负责。命令总数在本次最外层 turn 内有
+    /// 上限；超限后丢弃剩余命令并在报告里记录预算超限，而不是无限结算。
+    fn drain_capability_commands(&mut self, absorb: &mut impl FnMut(TurnReport)) {
+        let Some(_drain) = CapabilityDrainGuard::enter() else {
+            return;
+        };
+        // 命令本身是独立直接 turn；事件入口已回到 Idle，交付批次仍处于
+        // Delivery，先回到 Idle 才能运行焦点原语。
+        with_state(|state| state.phase = Phase::Idle);
+        while let Some(command) = with_state(State::take_capability) {
+            if !with_state(State::charge_settlement_capability) {
+                with_state(|state| {
+                    state.clear_pending_capabilities();
+                    state.turn.budget_exceeded = true;
+                });
+                let mut report = TurnReport::default();
+                report.push_error(TurnError::BudgetExceeded(TurnBudget::DEFAULT));
+                absorb(report);
+                break;
+            }
+            let result = match command {
+                CapabilityCommand::Focus(node) => self.focus_node(node),
+                CapabilityCommand::Blur(node) => self.blur_node(node),
+            };
+            match result {
+                Ok(report) => absorb(report),
+                // 目标在排队后失效：与排队 Intent 相同，静默丢弃。
+                Err(
+                    DispatchError::UnknownNode(_)
+                    | DispatchError::StaleNode(_)
+                    | DispatchError::Hidden(_)
+                    | DispatchError::Suspended(_)
+                    | DispatchError::TargetClosed,
+                ) => {}
+                Err(error) => {
+                    let mut report = TurnReport::default();
+                    report.push_error(TurnError::HandlerFailed(HandlerError::new(format!(
+                        "queued element ref command rejected: {error}"
+                    ))));
+                    absorb(report);
+                }
+            }
+        }
     }
 
     /// 回到 Idle 并收尾，报告本次收尾的错误与提交结果。

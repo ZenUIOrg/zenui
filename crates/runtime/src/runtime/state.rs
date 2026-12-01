@@ -985,7 +985,9 @@ impl State {
                 MountedNode::Element(id) => {
                     if let Some(table) = table {
                         for attr in self.element_attrs(*id) {
-                            collect_slot_memo(table.read_slot(attr.binding), live);
+                            if let Some(binding) = attr.binding {
+                                collect_slot_memo(table.read_slot(binding), live);
+                            }
                         }
                         for style in self.element_inline_styles(*id) {
                             collect_slot_memo(table.read_slot(style.binding), live);
@@ -1089,6 +1091,12 @@ impl State {
             appearance: Appearance::Light,
             signals: Vec::new(),
             memos: Vec::new(),
+            element_refs: Vec::new(),
+            free_element_refs: Vec::new(),
+            pending_capabilities: VecDeque::new(),
+            capability_drain_active: false,
+            settlement_capabilities: 0,
+            pending_scroll_requests: BTreeMap::new(),
             memo_deps: crate::runtime::memo_deps::MemoDepsArena::new(),
             memo_panics: BTreeMap::new(),
             free_signals: Vec::new(),
@@ -1219,15 +1227,26 @@ impl State {
     }
 
     /// 卸载元素：只留 NodeId 供 stale 判定；payload 已随节点释放。
+    ///
+    /// 元素绑定过引用时先移除自己的绑定：`ElementRef` 的当前目标因此
+    /// 不会停留在已卸载节点上，之后的能力调用得到显式错误。
     pub(super) fn retire_element(&mut self, slot: usize) {
-        let Some(element) = self.elements.get_mut(slot) else {
+        let Some(element) = self.elements.get(slot) else {
             return;
         };
         let id = element.id;
-        *element = MountedElement {
-            id,
-            children: Vec::new(),
-        };
+        let element_ref = element.element_ref;
+        if let Some((reference_slot, generation)) = element_ref {
+            self.release_element_ref_binding(reference_slot, generation, id.node());
+        }
+        if let Some(element) = self.elements.get_mut(slot) {
+            *element = MountedElement {
+                id,
+                children: Vec::new(),
+                element_ref: None,
+                ref_relations: false,
+            };
+        }
         self.free_elements.push(slot);
     }
 
@@ -1359,7 +1378,7 @@ impl State {
         true
     }
 
-    pub(super) fn tree_for_element(&self, element: usize) -> Option<TreeSlot> {
+    pub(crate) fn tree_for_element(&self, element: usize) -> Option<TreeSlot> {
         let node = self.elements.get(element)?.id.node();
         let slot = self.nodes.get(node).ok()?;
         self.arena_tree_slots.get(&slot.tree).copied()
@@ -1378,116 +1397,6 @@ impl State {
         let node = self.elements.get(element)?.id.node();
         let slot = self.nodes.get(node).ok()?;
         Some(slot.payload as usize)
-    }
-
-    pub(super) fn element_tag(&self, element: usize) -> &'static str {
-        self.element_tag_opt(element)
-            .expect("a mounted element has a tag")
-    }
-
-    pub(super) fn element_tag_opt(&self, element: usize) -> Option<&'static str> {
-        let payload = self.element_payload(element)?;
-        self.nodes
-            .element_data(payload)
-            .map(|data| self.nodes.tag(data.tag))
-    }
-
-    pub(super) fn element_owner(&self, element: usize) -> u32 {
-        self.element_data(element).owner
-    }
-
-    pub(super) fn element_aux(&self, element: usize) -> AuxHandles {
-        self.element_data(element).aux
-    }
-
-    pub(super) fn element_aux_opt(&self, element: usize) -> Option<AuxHandles> {
-        let node = self.elements.get(element)?.id.node();
-        let slot = self.nodes.get(node).ok()?;
-        self.nodes
-            .element_data(slot.payload as usize)
-            .map(|data| data.aux)
-    }
-
-    pub(super) fn element_attrs(&self, element: usize) -> &[MountedAttr] {
-        self.nodes.attrs(self.element_aux(element).attrs)
-    }
-
-    pub(super) fn element_attrs_mut(&mut self, element: usize) -> &mut Vec<MountedAttr> {
-        let aux = self.element_aux(element);
-        self.nodes.attrs_mut(aux.attrs)
-    }
-
-    pub(super) fn element_class_styles(
-        &self,
-        element: usize,
-    ) -> &'static [zenui_style::StyleDeclaration] {
-        self.nodes
-            .class_styles(self.element_aux(element).class_styles)
-    }
-
-    pub(super) fn element_inline_styles(&self, element: usize) -> &[MountedInlineStyle] {
-        self.nodes
-            .inline_styles(self.element_aux(element).inline_styles)
-    }
-
-    pub(super) fn element_inline_styles_mut(
-        &mut self,
-        element: usize,
-    ) -> &mut Vec<MountedInlineStyle> {
-        let aux = self.element_aux(element);
-        self.nodes.inline_styles_mut(aux.inline_styles)
-    }
-
-    pub(super) fn element_events(&self, element: usize) -> &[usize] {
-        self.nodes.events(self.element_aux(element).events)
-    }
-
-    pub(super) fn element_local(&self, element: usize) -> &LocalState {
-        self.nodes.edit(self.element_aux(element).edit)
-    }
-
-    pub(super) fn element_local_mut(&mut self, element: usize) -> &mut LocalState {
-        let aux = self.element_aux(element);
-        self.nodes.edit_mut(aux.edit)
-    }
-
-    pub(super) fn element_semantics(&self, element: usize) -> SnapshotSemantics {
-        self.nodes.semantics(self.element_aux(element).semantics)
-    }
-
-    /// 已提交的辅助技术名称。
-    ///
-    /// `label` 与旧名 `aria:label` 在挂载时落到同一个 canonical 语义键；
-    /// 语义属性不进入快照属性列表，这里直接读绑定槽。
-    pub(super) fn element_label_text(&self, element: usize) -> Option<&str> {
-        let attr = self
-            .element_attrs(element)
-            .iter()
-            .find(|attr| attr.key == Some(AttrKey::Label))?;
-        self.element_binding_table(element)?
-            .text_current(attr.binding)
-    }
-
-    /// 已提交的文本属性；`type` 等标记只读取当前值。
-    pub(super) fn element_attr_text(&self, element: usize, name: &str) -> Option<&str> {
-        let attr = self
-            .element_attrs(element)
-            .iter()
-            .find(|attr| attr.name == name)?;
-        self.element_binding_table(element)?
-            .text_current(attr.binding)
-    }
-
-    /// 元素所属树的绑定表；元素已释放时返回 `None`。
-    pub(super) fn element_binding_table(&self, element: usize) -> Option<&BindingTable> {
-        let node = self.elements.get(element)?.id.node();
-        self.nodes.binding_table(self.nodes.tree_of(node)?)
-    }
-
-    /// 元素所属的 arena 树键。
-    pub(super) fn element_tree(&self, element: usize) -> Option<TreeKey> {
-        let node = self.elements.get(element)?.id.node();
-        self.nodes.tree_of(node)
     }
 
     /// 已提交文本；首次求值失败、没有最后值时呈现为空串。
@@ -1661,15 +1570,16 @@ impl State {
     }
 
     pub(super) fn element_is_disabled(&self, element: usize) -> bool {
-        let Some(attr) = self
+        let Some(binding) = self
             .element_attrs(element)
             .iter()
             .find(|attr| attr.name == "disabled")
+            .and_then(|attr| attr.binding)
         else {
             return false;
         };
         self.element_binding_table(element)
-            .is_some_and(|table| table.bool_current(attr.binding) == Some(true))
+            .is_some_and(|table| table.bool_current(binding) == Some(true))
     }
 
     /// 自身或任一祖先禁用；整个子树不参与输入、焦点与事件派发。
@@ -1702,15 +1612,16 @@ impl State {
 
     /// `value` 绑定的写入代数；静态值与缺失绑定返回 `None`。
     pub(super) fn element_value_epoch(&self, element: usize) -> Option<u64> {
-        let attr = self
+        let binding = self
             .element_attrs(element)
             .iter()
-            .find(|attr| attr.name == "value")?;
+            .find(|attr| attr.name == "value")
+            .and_then(|attr| attr.binding)?;
         let table = self.element_binding_table(element)?;
-        if !table.is_text(attr.binding) {
+        if !table.is_text(binding) {
             return None;
         }
-        let source = table.read_slot(attr.binding)?;
+        let source = table.read_slot(binding)?;
         source.epoch(self)
     }
 
@@ -1755,7 +1666,7 @@ impl State {
     }
 
     /// 当前焦点目标；焦点属于树，而不是整个应用。
-    pub(super) fn focused_in(&self, key: TreeSlot) -> Option<usize> {
+    pub(crate) fn focused_in(&self, key: TreeSlot) -> Option<usize> {
         let tree = self.tree(key)?;
         let slot = tree.focused?;
         let id = tree.focused_id?;
@@ -2190,6 +2101,9 @@ impl State {
     pub(super) fn release_resources(&mut self, resources: Vec<Resource>) {
         for resource in resources {
             match resource {
+                Resource::ElementRef(slot, generation) => {
+                    self.release_element_ref(slot, generation);
+                }
                 Resource::Signal(signal, generation) => {
                     let Some(cell) = self.signals.get_mut(signal as usize) else {
                         continue;
@@ -2534,7 +2448,7 @@ impl State {
     ///
     /// `NodeId` 的 arena 槽位与元素存储下标是两套空间，任何需要元素数据的
     /// 路径都必须经过这里，不能把 `slot()` 当下标使用。
-    pub(super) fn element_slot(&self, node: NodeId) -> Option<usize> {
+    pub(crate) fn element_slot(&self, node: NodeId) -> Option<usize> {
         if node.runtime_id() != self.id {
             return None;
         }
@@ -2550,13 +2464,13 @@ impl State {
     }
 
     /// 解析一个存活的 Node ID；未知、已卸载与隐藏窗口分别报错，绝不猜测替代目标。
-    pub(super) fn element_for_node(&self, node: NodeId) -> Result<usize, DispatchError> {
+    pub(crate) fn element_for_node(&self, node: NodeId) -> Result<usize, DispatchError> {
         self.element_for_node_with(node, false)
     }
 
     /// 与 [`State::element_for_node`] 相同；`allow_suspended` 仅供取消 IME 组合使用，
     /// 否则用户无法从模态关闭提示中取消父窗口里已经开始的组合。
-    pub(super) fn element_for_node_with(
+    pub(crate) fn element_for_node_with(
         &self,
         node: NodeId,
         allow_suspended: bool,
@@ -2584,7 +2498,7 @@ impl State {
     }
 
     /// 原生控件与显式挂接 focus/blur 的元素参与遍历；禁用元素不参与接任或 Tab 顺序。
-    pub(super) fn is_focusable(&self, element: usize) -> bool {
+    pub(crate) fn is_focusable(&self, element: usize) -> bool {
         !self.element_effectively_disabled(element) && self.element_is_inherently_focusable(element)
     }
 
@@ -2963,28 +2877,4 @@ pub(super) fn contains_band(state: &State, nodes: &[MountedNode], band: u64) -> 
                 })
         }
     })
-}
-
-/// 登记一条已挂载属性；同名属性以最后一个声明为准。
-///
-/// 先归还被替换的绑定槽，保证元素分配的每个槽都在它的绑定列表里。
-/// 语义属性使用 canonical 名称，因此 `label` 与 `aria:label`、`pressed`
-/// 与 `aria:pressed` 各自落到同一个槽。
-pub(super) fn push_mounted_attr(
-    state: &mut State,
-    tree: TreeKey,
-    attrs: &mut Vec<MountedAttr>,
-    bindings: &mut Vec<(PartId, BindingRef)>,
-    name: &'static str,
-    key: Option<AttrKey>,
-    binding: (PartId, BindingRef),
-) {
-    let (part, binding) = binding;
-    if let Some(index) = attrs.iter().position(|attr| attr.name == name) {
-        let replaced = attrs.remove(index);
-        bindings.retain(|(item, _)| *item != part);
-        state.nodes.release_binding(tree, replaced.binding);
-    }
-    attrs.push(MountedAttr { name, key, binding });
-    bindings.push((part, binding));
 }

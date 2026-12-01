@@ -140,13 +140,61 @@ impl TestApp {
         self.runtime.presentation_of(window)
     }
 
-    /// 结算本 turn 排队的窗口与会话请求。
+    /// 结算本 turn 排队的窗口、会话与滚动请求。
     ///
-    /// 顺序固定为窗口请求、会话请求；任务交付与文件对话框保持显式调用，
-    /// 避免测试宿主吞掉待观察的请求。失败不回滚已经应用的部分。
+    /// 顺序固定为窗口请求、会话请求、滚动请求；任务交付与文件对话框保持
+    /// 显式调用，避免测试宿主吞掉待观察的请求。失败不回滚已经应用的部分。
+    /// 滚动请求与真实宿主相同：场景计算目标偏移，测试宿主只更新自己的
+    /// presentation 滚动值。
     pub fn settle(&mut self) -> Result<(), TestError> {
         self.runtime.apply_window_requests()?;
         self.runtime.apply_session_requests()?;
+        self.apply_scroll_requests()?;
+        Ok(())
+    }
+
+    /// 应用运行时排队的滚动请求；目标在场景里不可见时忽略。
+    fn apply_scroll_requests(&mut self) -> Result<(), TestError> {
+        for request in self.runtime.take_scroll_requests() {
+            self.reveal(None, request.target())?;
+        }
+        let windows: Vec<WindowCtx> = self
+            .runtime
+            .windows()
+            .into_iter()
+            .map(|info| info.window)
+            .collect();
+        for window in windows {
+            if !self.runtime.window_alive(window) {
+                continue;
+            }
+            let requests = self.runtime.take_scroll_requests_of(window)?;
+            for request in requests {
+                self.reveal(Some(window), request.target())?;
+            }
+        }
+        Ok(())
+    }
+
+    fn reveal(
+        &mut self,
+        target: Option<WindowCtx>,
+        node: zenui::presentation::NodeId,
+    ) -> Result<(), TestError> {
+        let snapshot = match target {
+            Some(window) => self.runtime.presentation_of(window)?,
+            None => self.runtime.presentation()?,
+        };
+        if snapshot.node(node).is_none() {
+            return Ok(());
+        }
+        let offset = {
+            let scene = self.scene_for(target)?;
+            scene.reveal_offset_for(node)
+        };
+        if let Some(offset) = offset {
+            self.set_scroll(target, offset);
+        }
         Ok(())
     }
 

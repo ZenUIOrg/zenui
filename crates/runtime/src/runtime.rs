@@ -68,8 +68,15 @@ use zenui_view::WindowTarget;
 // 引擎核心按职责拆分；类型定义与共享常量保留在本模块。
 mod context_menu;
 mod diagnostics;
+mod element_query;
+mod element_ref;
 mod focus;
 mod input;
+mod mount_attr;
+mod spacers;
+pub(crate) use element_ref::{CapabilityCommand, ElementRefLookup};
+pub(crate) use mount_attr::{push_mounted_attr, push_relation_attr};
+pub(crate) use spacers::{ensure_spacers, set_spacer_height};
 pub(crate) mod memo_deps;
 mod menu;
 mod mount;
@@ -448,6 +455,8 @@ const REENTRANT_TURN: &str = "a direct primitive cannot run inside an active tur
 pub(crate) enum Resource {
     Signal(u32, u32),
     Memo(u32, u32),
+    /// 元素引用槽位与代际；释放后旧句柄读取被拒绝。
+    ElementRef(u32, u32),
     Event(usize),
     /// 随 owner 释放的 arena 节点；保证文本/Show/For 等没有元素槽的节点也能回收。
     Node(NodeRef),
@@ -781,6 +790,18 @@ pub(crate) struct State {
     pub(crate) appearance: Appearance,
     pub(crate) signals: Vec<SignalCell>,
     pub(crate) memos: Vec<MemoCell>,
+    /// 元素引用槽位；绑定目标与 owner 归属保存在这里。
+    pub(crate) element_refs: Vec<element_ref::ElementRefCell>,
+    /// 已释放的引用槽位；复用时递增代际。
+    pub(crate) free_element_refs: Vec<u32>,
+    /// 本 turn 处理器排队的引用能力命令；在 turn 收尾按 FIFO 结算。
+    pub(crate) pending_capabilities: VecDeque<element_ref::CapabilityCommand>,
+    /// 正在结算引用能力命令；嵌套 turn 不再递归处理队列。
+    pub(crate) capability_drain_active: bool,
+    /// 本次最外层 turn 已结算的能力命令数；用于有界结算。
+    pub(crate) settlement_capabilities: u32,
+    /// 宿主尚未取走的滚动请求，按树保存；同一目标只保留一次。
+    pub(crate) pending_scroll_requests: BTreeMap<TreeSlot, Vec<NodeId>>,
     /// memo 依赖条目；槽位只保存 24-bit 列表句柄，条目在这里连续存放。
     pub(crate) memo_deps: crate::runtime::memo_deps::MemoDepsArena,
     /// 毒化 memo 的 compute panic 诊断；槽位只保留 poison 标志。
@@ -1082,9 +1103,14 @@ pub enum MountedNode {
 pub struct MountedElement {
     id: NodeId,
     children: Vec<MountedNode>,
+    /// 绑定到此元素的引用槽位与代际；卸载时据此移除自己的绑定。
+    element_ref: Option<(u32, u32)>,
+    /// 属性里存在引用关系目标；快照构建因此不使用干净子树复用，关系目标
+    /// 变化才能在引用元素不是祖先时进入语义。
+    ref_relations: bool,
 }
 
-struct MountedInlineStyle {
+pub(crate) struct MountedInlineStyle {
     property: zenui_style::Property,
     binding: BindingRef,
 }
@@ -1098,7 +1124,10 @@ struct MountedInlineStyle {
 pub struct MountedAttr {
     name: &'static str,
     key: Option<AttrKey>,
-    binding: BindingRef,
+    /// 属性值的绑定槽；引用关系目标没有绑定槽。
+    binding: Option<BindingRef>,
+    /// 关系属性引用的元素；快照构建时解析为已提交节点身份。
+    relation_ref: Option<zenui_view::ElementRefId>,
 }
 
 /// 已提交属性值的比较用投影；值本身只在 `BindingSlot.current`。
@@ -1127,7 +1156,7 @@ struct StylePlan {
     committed: Option<StyleValue>,
 }
 
-enum LocalState {
+pub(crate) enum LocalState {
     None,
     /// Box 让每个元素槽位保持小尺寸，只有文本输入承担编辑器状态的分配。
     TextInput(Box<TextEditing>),
@@ -1140,7 +1169,7 @@ enum LocalState {
 ///
 /// `value` 是编辑器当前文本：本地编辑先写这里，模型结算或外部替换再更新它。
 /// 渲染与辅助功能读取的是这个值，因此模型滞后时不会把刚输入的文字回滚。
-struct TextEditing {
+pub(crate) struct TextEditing {
     value: String,
     caret: usize,
     /// 选择的活动端（焦点）；`caret` 与它相同表示折叠。
