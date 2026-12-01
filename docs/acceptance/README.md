@@ -14,6 +14,7 @@
 | [Stage-two 文本资产验收（实机）](stage-two-文本资产-验收.md) | record | historical | 2026-11-26 | `697e5d8` | [evidence](evidence/) |
 | [Stage-two Windows 验收（实机记录）](stage-two-验收.md) | record | historical | 2026-11-21 | `edd0383` | [evidence](evidence/) |
 | [Stage-three 窗口级上下文菜单验收（实机）](stage-three-上下文菜单-验收.md) | record | historical | 2026-11-24 | `4cc0e12` | [evidence](evidence/) |
+| [Stage-three 节点级上下文菜单验收（实机）](stage-three-节点上下文菜单-验收.md) | record | historical | 2026-12-01 | `5d367c61` | - |
 | [Stage-three 应用会话与显式退出验收（实机）](stage-three-会话-验收.md) | record | historical | 2026-11-24 | `33dbb96` | [evidence](evidence/) |
 | [Stage-three 保存与文件夹对话框验收（实机记录）](stage-three-保存与文件夹-验收.md) | record | historical | 2026-11-23 | `9dd132d` | [evidence](evidence/) |
 | [stage-three 剪贴板验收](stage-three-剪贴板-验收.md) | record | historical | 2026-11-24 | `ac58dcd` | [evidence](evidence/) |
