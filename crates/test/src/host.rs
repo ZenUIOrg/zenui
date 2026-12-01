@@ -7,7 +7,7 @@ use std::collections::BTreeMap;
 
 use zenui::WindowCtx;
 use zenui_host::{ClipboardError, ClipboardProvider, SystemPreferences};
-use zenui_render::{AccessibilitySnapshot, Scene, SceneKey, Viewport};
+use zenui_render::{AccessibilitySnapshot, Scene, SceneCache, SceneKey, Viewport};
 
 /// 测试宿主。
 ///
@@ -39,8 +39,10 @@ impl TreeId {
     }
 }
 
-/// 每棵树的宿主呈现状态；场景与缓存键一起保存，读断言不重复构建。
+/// 每棵树的宿主呈现状态；场景、缓存键与保留布局一起保存，读断言不重复构建。
 pub(crate) struct TreeHostState {
+    /// 按树保留的布局与文本缓存；随树状态一起释放。
+    pub(crate) scene_cache: Option<SceneCache>,
     pub(crate) viewport: Viewport,
     pub(crate) scroll: i32,
     pub(crate) env_generation: u64,
@@ -81,6 +83,7 @@ impl TestHost {
 
     pub(crate) fn ensure_tree(&mut self, id: TreeId, width: u32, height: u32) {
         self.trees.entry(id).or_insert_with(|| TreeHostState {
+            scene_cache: None,
             viewport: Viewport::new(width as f32, height as f32, 1.0)
                 .unwrap_or_else(|_| Viewport::new(1.0, 1.0, 1.0).expect("valid fallback viewport")),
             scroll: 0,
@@ -98,6 +101,7 @@ impl TestHost {
 
     pub(crate) fn tree_state(&mut self, id: TreeId) -> &mut TreeHostState {
         self.trees.entry(id).or_insert_with(|| TreeHostState {
+            scene_cache: None,
             viewport: Viewport::new(1.0, 1.0, 1.0).expect("valid fallback viewport"),
             scroll: 0,
             env_generation: 0,

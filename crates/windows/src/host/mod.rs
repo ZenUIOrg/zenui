@@ -395,6 +395,8 @@ struct WindowHost {
     menu: Option<WindowMenu>,
     ctx: WindowCtx,
     scene: Option<Scene>,
+    /// 这个窗口树自己的文本与保留布局缓存；随窗口树一起释放。
+    scene_cache: SceneCache,
     pointer: Option<Point>,
     /// 本次按压的点击计数；双击消息置 2，松开激活读取后复位。
     click_count: u8,
@@ -497,8 +499,8 @@ pub struct Host {
     queue: wgpu::Queue,
     renderer: GpuRenderer,
     renderer_target: RenderTargetConfig,
-    /// 消息循环重复构建场景时复用未变化的文本 layout。
-    scene_cache: SceneCache,
+    /// 建窗之前已校验的文本资产；每个窗口树据此构造自己的场景缓存。
+    text_assets: Option<TextAssets>,
     format: wgpu::TextureFormat,
     hinstance: HINSTANCE,
     /// runtime 只安装一个唤醒回调；合并标志与当前投递目标都属于整条交付通道。

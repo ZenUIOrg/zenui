@@ -2,10 +2,13 @@
 //! 几何、文本 run、命中测试和 caret/selection 几何。
 //!
 //! 输入是 [`zenui_presentation::PresentationSnapshot`]、[`Viewport`] 与宿主提供的 [`SceneEnv`]；
-//! 输出是 [`Scene`]。每次构建都做一次完整 Taffy 重排，Node ID 原样保留。
-//! 滚动偏移随 [`SceneEnv`] 进入，场景平移全部几何但不改变快照或 Node ID。
-//! 重复构建可复用 [`SceneCache`] 的文本 layout；场景不持有闭包、平台句柄或
-//! 第二棵保留树，也不读取运行时内部。
+//! 输出是 [`Scene`]。Node ID 原样保留。`Scene::build` 与 `Scene::build_with`
+//! 每次做完整 Taffy 重排；[`SceneCache`] 为每个窗口树保留 Taffy 树与
+//! `PresentationKey` 映射，`Scene::build_cached_with_delta` 按
+//! `PresentationDelta` 只重排实际改变布局输入的脏子树，无法证明对应时回退
+//! 全量重建（ADR-0042）。滚动偏移随 [`SceneEnv`] 进入，场景平移全部几何但
+//! 不改变快照或 Node ID。重复构建复用 [`SceneCache`] 的文本 layout 与保留
+//! 布局；场景不持有闭包、平台句柄或第二棵可修改界面树，也不读取运行时内部。
 //!
 //! 本 crate 只依赖 `zenui-presentation` 与 `zenui-style`；Taffy、Parley、glifo
 //! 与 vello_gpu 只在这里接入，`wgpu` 由设备层与宿主 surface 共用。它不依赖
@@ -38,7 +41,7 @@ pub use layout::geometry::{Point, Rect, Viewport};
 pub use paint::Scrollbar;
 pub use parley::FontData;
 pub use scene::{
-    Decoration, DecorationKind, InteractionPaths, PositionedGlyph, PresentationApply,
+    Decoration, DecorationKind, InteractionPaths, LayoutStats, PositionedGlyph, PresentationApply,
     PresentationView, ResolvedStyle, Scene, SceneCache, SceneElement, SceneEnv, SceneError,
     SceneKey, SceneRowBand, TextRun, Visual,
 };

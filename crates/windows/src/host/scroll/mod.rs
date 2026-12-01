@@ -80,15 +80,24 @@ impl Host {
             // blur 改变了树：第一遍场景与批次都可能失效，焦点已经清除，
             // 不再 blur；用新快照重建第一遍并重试一次。
             Err(WindowError::Stale) if blurred => {
-                *snapshot = self
+                let update = self
                     .runtime
-                    .presentation_of(window.ctx)
+                    .presentation_update_of(window.ctx)
                     .map_err(HostError::Snapshot)?;
+                let delta = update.delta().cloned();
+                *snapshot = update.into_snapshot();
                 let (width, height) = client_size(window.hwnd())?;
                 if width == 0 || height == 0 {
                     return Ok(scene);
                 }
-                scene = self.build_scene_with_reveal(window, snapshot, width, height, false)?;
+                scene = self.build_scene_with_reveal(
+                    window,
+                    snapshot,
+                    delta.as_ref(),
+                    width,
+                    height,
+                    false,
+                )?;
                 refreshed = true;
                 let retry = pending_row_windows(&scene);
                 if retry.is_empty() {
@@ -122,16 +131,18 @@ impl Host {
             return Ok(scene);
         }
         // 结构 turn 已经提交新窗口；快照与第二遍场景都来自新版本。
-        *snapshot = self
+        let update = self
             .runtime
-            .presentation_of(window.ctx)
+            .presentation_update_of(window.ctx)
             .map_err(HostError::Snapshot)?;
+        let delta = update.delta().cloned();
+        *snapshot = update.into_snapshot();
         let (width, height) = client_size(window.hwnd())?;
         if width == 0 || height == 0 {
             // 零尺寸没有可呈现的几何；保留第一遍场景直到尺寸恢复。
             return Ok(scene);
         }
-        self.build_scene_with_reveal(window, snapshot, width, height, false)
+        self.build_scene_with_reveal(window, snapshot, delta.as_ref(), width, height, false)
     }
 
     /// 行窗口批次可恢复地失败：保留已提交场景并记录诊断。
@@ -150,10 +161,12 @@ impl Host {
             window.ctx.key(),
             format!("row window sync failed for {}: {error}", window.ctx.key()),
         );
-        let fresh = self
+        let update = self
             .runtime
-            .presentation_of(window.ctx)
+            .presentation_update_of(window.ctx)
             .map_err(HostError::Snapshot)?;
+        let delta = update.delta().cloned();
+        let fresh = update.into_snapshot();
         if fresh == *snapshot {
             return Ok(scene);
         }
@@ -162,7 +175,7 @@ impl Host {
         if width == 0 || height == 0 {
             return Ok(scene);
         }
-        self.build_scene_with_reveal(window, snapshot, width, height, false)
+        self.build_scene_with_reveal(window, snapshot, delta.as_ref(), width, height, false)
     }
 
     /// 滚动条按下：thumb 开始拖动并捕获指针，轨道点击向指针一侧翻一页。

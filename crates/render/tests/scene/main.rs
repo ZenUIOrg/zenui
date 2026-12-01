@@ -6,6 +6,7 @@
 #![allow(dead_code, unused_braces)]
 
 mod presentation_view;
+mod retained;
 mod scene;
 mod segmentation;
 mod text_assets;

@@ -68,10 +68,11 @@ impl Host {
             }
         });
         // 资产在创建任何原生窗口之前注册并校验；坏资产是启动错误，不是绘制错误。
-        let scene_cache = match config.text_assets {
-            Some(assets) => SceneCache::with_text_assets(assets).map_err(HostError::TextAssets)?,
-            None => SceneCache::new(),
-        };
+        // 校验后按窗口树克隆：每个树持有自己的保留布局缓存。
+        let text_assets = config.text_assets;
+        if let Some(assets) = &text_assets {
+            SceneCache::with_text_assets(assets.clone()).map_err(HostError::TextAssets)?;
+        }
         // primary 由宿主实现首次打开；已打开时只聚焦。
         runtime.show(primary).map_err(HostError::Open)?;
         // primary 的首次挂载属于它自己的 turn。
@@ -157,7 +158,7 @@ impl Host {
             queue,
             renderer,
             renderer_target: target,
-            scene_cache,
+            text_assets,
             format,
             hinstance,
             wake,
@@ -207,6 +208,7 @@ impl Host {
             ole_error: None,
             ole: None,
         };
+        let scene_cache = host.new_scene_cache();
         host.insert_window(WindowHost::new(
             window,
             menu,
@@ -215,6 +217,7 @@ impl Host {
             surface,
             surface_config,
             blink_timer,
+            scene_cache,
         ));
         for diagnostic in startup_diagnostics {
             host.push_diagnostic(HostDiagnostic::runtime_diagnostic(None, diagnostic));
@@ -899,6 +902,15 @@ impl Host {
             .is_some_and(|window| std::mem::take(&mut window.release_capture))
     }
 
+    /// 为新的窗口树构造一份场景缓存；文本资产在 `open` 时已校验。
+    fn new_scene_cache(&self) -> SceneCache {
+        match self.text_assets.clone() {
+            Some(assets) => SceneCache::with_text_assets(assets)
+                .expect("text assets were validated before the first window"),
+            None => SceneCache::new(),
+        }
+    }
+
     pub(super) fn insert_window(&mut self, window: WindowHost) {
         let key = window.ctx.key();
         let hwnd = window.hwnd();
@@ -954,6 +966,7 @@ impl Host {
             self.renderer_target = target;
         }
         surface.configure(&self.device, &config);
+        let scene_cache = self.new_scene_cache();
         self.insert_window(WindowHost::new(
             window,
             menu,
@@ -962,6 +975,7 @@ impl Host {
             surface,
             config,
             blink_timer,
+            scene_cache,
         ));
         Ok(WindowAdd::Added)
     }
@@ -1214,11 +1228,15 @@ impl Host {
                 continue;
             }
             let composing = focused_composition(&snapshot);
+            // 已确认要重绘才取发布单位：跳过帧不消费 delta，保留布局仍与
+            // 运行时基线对应。
+            let update = self.runtime.presentation_update_of(ctx).ok();
+            let delta = update.as_ref().and_then(|update| update.delta().cloned());
             self.with_window(key, |host, window| {
                 // 快照已在上面提交外部 reset；先让 OS IME 与运行时组合状态一致，
                 // 再呈现这一帧。
                 host.reconcile_ime_composition(window, composing);
-                host.render_window(window, snapshot)
+                host.render_window(window, snapshot, delta)
             })?;
         }
         Ok(())
@@ -1226,6 +1244,9 @@ impl Host {
 }
 
 impl WindowHost {
+    /// 参数按窗口创建顺序排列：原生窗口、菜单、身份、surface、定时器与缓存
+    /// 分属不同生命周期，拆成结构只会增加一次性装配的间接层。
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn new(
         native: NativeWindow,
         menu: Option<WindowMenu>,
@@ -1234,6 +1255,7 @@ impl WindowHost {
         surface: wgpu::Surface<'static>,
         surface_config: wgpu::SurfaceConfiguration,
         blink_timer: Option<usize>,
+        scene_cache: SceneCache,
     ) -> Self {
         let accessibility = Arc::new(WindowAccessibility::new(
             native.hwnd,
@@ -1248,6 +1270,7 @@ impl WindowHost {
             menu,
             ctx,
             scene: None,
+            scene_cache,
             pointer: None,
             click_count: 1,
             pressed_hit: None,

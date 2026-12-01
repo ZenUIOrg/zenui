@@ -37,6 +37,7 @@ impl TextStyle {
 }
 
 /// Taffy 文本 leaf 的测量上下文：文本内容与整形样式。
+#[derive(Clone)]
 pub(crate) struct TextContext {
     pub(crate) text: String,
     pub(crate) style: TextStyle,
