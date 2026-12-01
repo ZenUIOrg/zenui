@@ -1,6 +1,7 @@
 ---
 status: accepted
 date: 2026-12-01
+superseded_by: [0055]
 ---
 
 # 公共 API 分层与发布策略

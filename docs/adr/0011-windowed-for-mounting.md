@@ -2,6 +2,7 @@
 status: accepted
 date: 2026-11-23
 supersedes: [0010]
+superseded_by: [0048]
 ---
 
 # ADR-0011: Windowed `For` mounting over a declared row extent
