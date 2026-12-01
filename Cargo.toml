@@ -15,6 +15,7 @@ members = [
     "crates/windows",
     "crates/demo",
     "crates/perf",
+    "crates/platform-tests",
     "crates/conformance",
     "xtask",
 ]

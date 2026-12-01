@@ -3,7 +3,8 @@
 use std::fmt;
 
 use zenui::{
-    CommandError, DispatchError, FileDialogRequestError, MountError, SessionError, WindowError,
+    CatalogError, CommandError, DispatchError, FileDialogRequestError, MountError, SessionError,
+    WindowError,
 };
 use zenui_host::ClipboardError;
 use zenui_render::{SceneError, TextAssetError};
@@ -20,6 +21,8 @@ pub enum TestError {
     Mount(MountError),
     /// 直接原语或 Intent 派发失败。
     Dispatch(DispatchError),
+    /// 窗口目录声明失败。
+    Catalog(CatalogError),
     /// 菜单、托盘或应用命令失败。
     Command(CommandError),
     /// 宿主剪贴板读写失败。
@@ -56,6 +59,7 @@ impl fmt::Display for TestError {
             Self::Session(error) => write!(formatter, "session error: {error}"),
             Self::Mount(error) => write!(formatter, "mount error: {error}"),
             Self::Dispatch(error) => write!(formatter, "dispatch error: {error}"),
+            Self::Catalog(error) => write!(formatter, "catalog error: {error}"),
             Self::Command(error) => write!(formatter, "command error: {error}"),
             Self::Clipboard(error) => write!(formatter, "clipboard error: {error}"),
             Self::FileDialog(error) => write!(formatter, "file dialog error: {error}"),
@@ -78,6 +82,7 @@ impl std::error::Error for TestError {
             Self::Session(error) => Some(error),
             Self::Mount(error) => Some(error),
             Self::Dispatch(error) => Some(error),
+            Self::Catalog(error) => Some(error),
             Self::Command(error) => Some(error),
             Self::Clipboard(error) => Some(error),
             Self::FileDialog(error) => Some(error),
@@ -111,6 +116,12 @@ impl From<MountError> for TestError {
 impl From<DispatchError> for TestError {
     fn from(error: DispatchError) -> Self {
         Self::Dispatch(error)
+    }
+}
+
+impl From<CatalogError> for TestError {
+    fn from(error: CatalogError) -> Self {
+        Self::Catalog(error)
     }
 }
 

@@ -1,0 +1,16 @@
+[package]
+name = "zenui-platform-tests"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+rust-version.workspace = true
+description = "Real Windows host E2E checks through the public ZenUI API"
+
+[target.'cfg(windows)'.dependencies]
+zenui.workspace = true
+zenui-demo.workspace = true
+zenui-windows.workspace = true
+
+[lints]
+workspace = true

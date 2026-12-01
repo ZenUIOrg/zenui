@@ -29,8 +29,8 @@
 | UIA 树、动作、事件、TextPattern、ScrollPattern | 已交付 | `crates/windows/src/host/tests/`、[辅助技术总验收](acceptance/stage-three-辅助技术总验收.md)、[辅助技术文本验收](acceptance/stage-three-辅助技术文本-验收.md)、[辅助技术滚动验收](acceptance/stage-three-辅助技术滚动-验收.md) | 真实 Narrator/第三方 IME 的组合矩阵仍靠残余人工检查 |
 | 高对比度、文本缩放、系统偏好 | 已交付 | [系统偏好验收](acceptance/stage-three-系统偏好-验收.md)、[高对比度验收](acceptance/stage-three-高对比度-验收.md)、[文本缩放验收](acceptance/stage-three-文本缩放-验收.md) | — |
 | 长运行、空闲重绘、性能/内存门禁 | 部分 | [长运行验收](acceptance/stage-three-长运行-验收.md)、[空闲重绘验收](acceptance/stage-three-空闲重绘-验收.md)、[性能门禁](internals/性能门禁.md) | 固定 `perf-windows` runner 尚未登记 |
-| 公共测试宿主 `zenui-test` | 部分 | `crates/test/tests/test_host/` | headless 根/窗口注入与结构投影已交付；场景、剪贴板/对话框/菜单 fake 与无障碍投影进行中 |
-| 原生可见窗口的自动化 E2E | 未交付 | — | 计划项；当前可见行为依赖人工验收 |
+| 公共测试宿主 `zenui-test` | 已交付 | `crates/test/tests/test_host/`、[使用指南](guide/用zenui-test测试应用.md) | headless/窗口注入、结构投影、场景摘要、滚动行窗口、无障碍树、内存剪贴板与命令/对话框入口 |
+| 原生 Windows 宿主的公共 API E2E | 部分 | `crates/platform-tests/tests/windows_e2e/` | 隐藏窗口、消息泵与快照发布已交付；可见窗口、真实 UIA COM 与 OLE 拖放仍靠人工验收 |
 
 ## 阅读规则
 

@@ -59,6 +59,10 @@ const ALLOWED: &[(&str, &[&str])] = &[
     ),
     ("zenui-test", &["zenui", "zenui-render", "zenui-host"]),
     (
+        "zenui-platform-tests",
+        &["zenui", "zenui-demo", "zenui-windows"],
+    ),
+    (
         "zenui-test-support",
         &[
             "zenui-core",
