@@ -47,6 +47,7 @@
 | [Stage-three 辅助技术滚动验收（实机）](stage-three-辅助技术滚动-验收.md) | record | historical | 2026-11-24 | `0f19c42` | [evidence](evidence/) |
 | [Stage-three 长运行验收（实机）](stage-three-长运行-验收.md) | record | historical | 2026-11-26 | `8b7ccc7` | [evidence](evidence/) |
 | [Stage-three 系统高对比度验收（实机）](stage-three-高对比度-验收.md) | record | historical | 2026-11-26 | `ffdd62a` | [evidence](evidence/) |
+| [Stage-two 外部开发者试用记录（agent 模拟）](stage-two-外部开发者试用-记录-2026-12-01.md) | record | historical | 2026-12-01 | `25663228` | - |
 
 阶段只作为历史元数据；查能力请按记录标题或证据目录，不要按阶段查找。
 
