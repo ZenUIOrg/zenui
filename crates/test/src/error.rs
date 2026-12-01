@@ -2,7 +2,10 @@
 
 use std::fmt;
 
-use zenui::{DispatchError, MountError, SessionError, WindowError};
+use zenui::{
+    CommandError, DispatchError, FileDialogRequestError, MountError, SessionError, WindowError,
+};
+use zenui_host::ClipboardError;
 
 /// 测试宿主入口的失败。
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -16,6 +19,12 @@ pub enum TestError {
     Mount(MountError),
     /// 直接原语或 Intent 派发失败。
     Dispatch(DispatchError),
+    /// 菜单、托盘或应用命令失败。
+    Command(CommandError),
+    /// 宿主剪贴板读写失败。
+    Clipboard(ClipboardError),
+    /// 完成文件对话框请求失败。
+    FileDialog(FileDialogRequestError),
     /// 标签查找失败。
     Lookup(LookupError),
     /// 窗口专属方法在 headless 根树上调用。
@@ -35,6 +44,9 @@ impl fmt::Display for TestError {
             Self::Session(error) => write!(formatter, "session error: {error}"),
             Self::Mount(error) => write!(formatter, "mount error: {error}"),
             Self::Dispatch(error) => write!(formatter, "dispatch error: {error}"),
+            Self::Command(error) => write!(formatter, "command error: {error}"),
+            Self::Clipboard(error) => write!(formatter, "clipboard error: {error}"),
+            Self::FileDialog(error) => write!(formatter, "file dialog error: {error}"),
             Self::Lookup(error) => error.fmt(formatter),
             Self::NotAWindow => formatter.write_str("the operation requires a window target"),
             Self::Closed(key) => write!(formatter, "the window `{key}` is closed"),
@@ -51,6 +63,9 @@ impl std::error::Error for TestError {
             Self::Session(error) => Some(error),
             Self::Mount(error) => Some(error),
             Self::Dispatch(error) => Some(error),
+            Self::Command(error) => Some(error),
+            Self::Clipboard(error) => Some(error),
+            Self::FileDialog(error) => Some(error),
             Self::Lookup(error) => Some(error),
             Self::NotAWindow | Self::Closed(_) | Self::NoFocus | Self::NoInterface => None,
         }
@@ -78,6 +93,24 @@ impl From<MountError> for TestError {
 impl From<DispatchError> for TestError {
     fn from(error: DispatchError) -> Self {
         Self::Dispatch(error)
+    }
+}
+
+impl From<CommandError> for TestError {
+    fn from(error: CommandError) -> Self {
+        Self::Command(error)
+    }
+}
+
+impl From<ClipboardError> for TestError {
+    fn from(error: ClipboardError) -> Self {
+        Self::Clipboard(error)
+    }
+}
+
+impl From<FileDialogRequestError> for TestError {
+    fn from(error: FileDialogRequestError) -> Self {
+        Self::FileDialog(error)
     }
 }
 

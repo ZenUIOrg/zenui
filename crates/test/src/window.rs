@@ -5,7 +5,8 @@
 
 use zenui::presentation::{NodeId, PresentationSnapshot};
 use zenui::view::Key;
-use zenui::{Intent, Modifiers, TurnReport, WindowCtx};
+use zenui::{CommandSource, Intent, Modifiers, TurnReport, WindowCtx};
+use zenui_host::{ClipboardProvider, single_line_text};
 
 use crate::{LookupError, TestApp, TestError, TestNode, TestTree};
 
@@ -120,6 +121,77 @@ impl<'a> TestWindow<'a> {
         self.finish(report)
     }
 
+    /// 设置文本输入的 selection；偏移按字符夹取，不派发 `on:input`。
+    pub fn select(
+        &mut self,
+        label: &str,
+        start: usize,
+        end: usize,
+    ) -> Result<TurnReport, TestError> {
+        let node = self.find_node(label)?;
+        let report = self.app.runtime_mut().set_selection_node(node, start, end);
+        self.finish(report)
+    }
+
+    /// 把聚焦文本输入的已提交选区写入内存剪贴板。
+    ///
+    /// 折叠选区或没有焦点时是无操作。写失败原样返回，不修改编辑状态。
+    pub fn copy(&mut self) -> Result<(), TestError> {
+        let Some(text) = self.selected_text()? else {
+            return Ok(());
+        };
+        self.app.host_mut().clipboard_mut().write_text(&text)?;
+        Ok(())
+    }
+
+    /// 剪切已提交选区：只有剪贴板写入成功后才删除选区。
+    pub fn cut(&mut self) -> Result<TurnReport, TestError> {
+        let Some((node, text)) = self.selected_text_with_node()? else {
+            return Ok(TurnReport::default());
+        };
+        self.app.host_mut().clipboard_mut().write_text(&text)?;
+        let report = self.app.runtime_mut().backspace_node(node);
+        self.finish(report)
+    }
+
+    /// 粘贴内存剪贴板文本；过滤控制字符，空文本是无操作。
+    pub fn paste(&mut self) -> Result<TurnReport, TestError> {
+        let text = self
+            .app
+            .host_mut()
+            .clipboard_mut()
+            .read_text()?
+            .unwrap_or_default();
+        let filtered = single_line_text(&text);
+        if filtered.is_empty() {
+            return Ok(TurnReport::default());
+        }
+        let Some(node) = self.snapshot()?.focus() else {
+            return Ok(TurnReport::default());
+        };
+        let report = self.app.runtime_mut().type_text_node(node, &filtered);
+        self.finish(report)
+    }
+
+    /// 派发一条菜单、托盘或应用命令，并结算窗口/会话请求。
+    pub fn command(
+        &mut self,
+        id: &'static str,
+        source: CommandSource,
+    ) -> Result<TurnReport, TestError> {
+        let window = self.require_window()?;
+        let report = if source == CommandSource::Tray {
+            self.app
+                .runtime_mut()
+                .dispatch_app_command(id, source, Some(window))
+        } else {
+            self.app.runtime_mut().dispatch_command(window, id, source)
+        };
+        let report = report?;
+        self.app.settle()?;
+        Ok(report)
+    }
+
     /// 请求关闭当前窗口，并结算关闭确认与会话请求。
     pub fn request_close(&mut self) -> Result<(), TestError> {
         let window = self.require_window()?;
@@ -144,6 +216,21 @@ impl<'a> TestWindow<'a> {
         };
         let report = self.app.runtime_mut().dispatch_intent(intent);
         self.finish(report)
+    }
+
+    fn selected_text(&self) -> Result<Option<String>, TestError> {
+        Ok(self.selected_text_with_node()?.map(|(_, text)| text))
+    }
+
+    fn selected_text_with_node(&self) -> Result<Option<(NodeId, String)>, TestError> {
+        let snapshot = self.snapshot()?;
+        let Some(node) = snapshot.focus() else {
+            return Ok(None);
+        };
+        let Some(element) = snapshot.node(node) else {
+            return Ok(None);
+        };
+        Ok(element.selected_text().map(|text| (node, text)))
     }
 
     fn require_window(&self) -> Result<WindowCtx, TestError> {

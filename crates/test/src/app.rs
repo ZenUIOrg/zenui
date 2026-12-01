@@ -1,9 +1,9 @@
 //! 测试应用：唯一持有 `Runtime` 与宿主替身。
 
-use zenui::presentation::PresentationSnapshot;
+use zenui::presentation::{Appearance, PresentationSnapshot};
 use zenui::{
-    CatalogError, DeliveryReport, MountError, MountPlan, MountResult, Runtime, WindowCatalog,
-    WindowCtx, WindowError,
+    CatalogError, DeliveryReport, FileDialogOutcome, FileDialogRequest, MountError, MountPlan,
+    MountResult, Runtime, WindowCatalog, WindowCtx, WindowError,
 };
 
 use crate::{TestError, TestHost, TestWindow};
@@ -111,6 +111,32 @@ impl TestApp {
     /// 交付 worker 结果；阻塞到当前任务批次完成。
     pub fn settle_tasks(&mut self) -> Result<DeliveryReport, MountError> {
         self.runtime.settle_tasks()
+    }
+
+    /// 设置应用外观；进入快照并推进受影响的树 revision。
+    pub fn set_appearance(
+        &mut self,
+        appearance: Appearance,
+    ) -> Result<zenui::TurnReport, TestError> {
+        let report = self.runtime.set_appearance(appearance)?;
+        self.settle()?;
+        Ok(report)
+    }
+
+    /// 取出宿主文件对话框请求；请求只能由事件或交付处理器发起。
+    pub fn take_file_dialog_requests(&mut self) -> Vec<FileDialogRequest> {
+        self.runtime.take_file_dialog_requests()
+    }
+
+    /// 完成一个文件对话框请求；结果经 `settle_tasks` 交付。
+    pub fn complete_file_dialog(
+        &mut self,
+        request: FileDialogRequest,
+        outcome: FileDialogOutcome,
+    ) -> Result<(), TestError> {
+        self.runtime
+            .complete_file_dialog_request(request, outcome)?;
+        Ok(())
     }
 
     /// 宿主替身。

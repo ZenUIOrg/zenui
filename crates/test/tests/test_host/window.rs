@@ -22,6 +22,31 @@ fn counter_window(cx: WindowCtx) -> MountResult<MountPlan> {
     }
 }
 
+fn editor_window(_: WindowCtx) -> MountResult<MountPlan> {
+    let value = signal(String::from("hello"));
+    view! {
+        <view>
+            <text-input
+                aria:label="Editor"
+                value={value}
+                on:input={move |event: &mut InputEvent| {
+                    value.set(event.value().to_owned());
+                }}
+            />
+        </view>
+    }
+}
+
+fn app_with_editor() -> TestApp {
+    let mut app = TestApp::new();
+    app.declare_windows(|catalog| {
+        catalog.window(WindowSpec::new("main").primary(), editor_window)?;
+        Ok(())
+    })
+    .expect("catalog");
+    app
+}
+
 fn app_with_counter() -> TestApp {
     let mut app = TestApp::new();
     app.declare_windows(|catalog| {
@@ -102,6 +127,63 @@ fn duplicate_labels_are_ambiguous() {
         TestError::Lookup(LookupError::Ambiguous { count: 2, .. })
     ));
     assert_eq!(root.nodes("Same").expect("both").len(), 2);
+}
+
+#[test]
+fn copy_cut_and_paste_use_the_committed_selection() {
+    let mut app = app_with_editor();
+    let window = app.show("main").expect("show");
+    {
+        let mut win = app.window(window).expect("view");
+        win.focus("Editor").expect("focus");
+        win.select("Editor", 1, 4).expect("select");
+        win.copy().expect("copy");
+    }
+    assert_eq!(app.host().clipboard().text(), Some("ell"));
+
+    {
+        let mut win = app.window(window).expect("view");
+        win.cut().expect("cut");
+        assert_eq!(win.value("Editor").expect("value").as_deref(), Some("ho"));
+    }
+    assert_eq!(app.host().clipboard().text(), Some("ell"));
+
+    app.host_mut().clipboard_mut().set_text(Some("X\nY\tZ"));
+    {
+        let mut win = app.window(window).expect("view");
+        win.select("Editor", 1, 1).expect("collapse");
+        win.paste().expect("paste");
+        assert_eq!(
+            win.value("Editor").expect("value").as_deref(),
+            Some("hXYZo")
+        );
+    }
+}
+
+#[test]
+fn a_failed_clipboard_write_leaves_the_selection_and_value_unchanged() {
+    let mut app = app_with_editor();
+    let window = app.show("main").expect("show");
+    {
+        let mut win = app.window(window).expect("view");
+        win.focus("Editor").expect("focus");
+        win.select("Editor", 1, 4).expect("select");
+    }
+    app.host_mut().clipboard_mut().fail_next_write();
+    {
+        let mut win = app.window(window).expect("view");
+        assert!(win.copy().is_err());
+    }
+    app.host_mut().clipboard_mut().fail_next_write();
+    {
+        let mut win = app.window(window).expect("view");
+        assert!(win.cut().is_err());
+        assert_eq!(
+            win.value("Editor").expect("value").as_deref(),
+            Some("hello")
+        );
+    }
+    assert_eq!(app.host().clipboard().text(), None);
 }
 
 #[test]

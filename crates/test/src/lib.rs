@@ -29,6 +29,6 @@ mod window;
 
 pub use app::TestApp;
 pub use error::{LookupError, TestError};
-pub use host::TestHost;
+pub use host::{MemoryClipboard, TestHost};
 pub use tree::{TestBand, TestEdit, TestNode, TestTree};
 pub use window::TestWindow;
