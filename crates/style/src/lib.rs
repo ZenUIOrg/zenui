@@ -8,27 +8,46 @@
 //! 不含布局、绘制或运行时状态。
 
 #![forbid(unsafe_code)]
+#![deny(missing_docs)]
 
 /// class 声明影响的属性。简写在解析时展开到这些长手属性。
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Property {
+    /// 水平内边距。
     PaddingX,
+    /// 垂直内边距。
     PaddingY,
+    /// 子节点之间的间距。
     Gap,
+    /// 主轴方向。
     FlexDirection,
+    /// 子节点是否换行。
     FlexWrap,
+    /// 交叉轴对齐方式。
     AlignItems,
+    /// 主轴分布方式。
     JustifyContent,
+    /// 元素宽度。
     Width,
+    /// 元素高度。
     Height,
+    /// 剩余空间中的增长权重。
     FlexGrow,
+    /// 背景颜色。
     Background,
+    /// 文本颜色。
     TextColor,
+    /// 边框颜色。
     BorderColor,
+    /// 边框宽度。
     BorderWidth,
+    /// 圆角半径。
     Radius,
+    /// 整体不透明度。
     Opacity,
+    /// 字号。
     FontSize,
+    /// 字重。
     FontWeight,
 }
 
@@ -50,20 +69,35 @@ impl Property {
 /// 语义颜色角色；具体字节由当前调色板决定。
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum ColorRole {
+    /// 页面与容器的底色。
     Surface,
+    /// 控件默认背景。
     Control,
+    /// 指针悬停时的控件背景。
     ControlHover,
+    /// 指针按下时的控件背景。
     ControlPressed,
+    /// 主强调色。
     Accent,
+    /// 强调色悬停状态。
     AccentHover,
+    /// 强调色按下状态。
     AccentPressed,
+    /// 破坏性操作的默认颜色。
     Danger,
+    /// 破坏性操作的悬停状态。
     DangerHover,
+    /// 默认正文颜色。
     TextDefault,
+    /// 次要或弱化正文颜色。
     TextMuted,
+    /// 深色背景上的正文颜色。
     TextInverse,
+    /// 禁用状态的正文颜色。
     TextDisabled,
+    /// 默认边框颜色。
     BorderDefault,
+    /// 强调边框颜色。
     BorderAccent,
 }
 
@@ -119,7 +153,9 @@ pub enum Color {
 /// 动态长度的单位。
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum LengthUnit {
+    /// 逻辑点。
     Points,
+    /// 相对元素字号的倍数。
     Em,
 }
 
@@ -204,7 +240,9 @@ pub fn em(value: f32) -> Length {
 /// 一条声明来自 class 还是 inline `style:` 属性。
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum StyleOrigin {
+    /// 来自静态 class 声明。
     Class,
+    /// 来自 inline `style:` 声明。
     Inline,
 }
 
@@ -213,13 +251,21 @@ pub enum StyleOrigin {
 pub enum StyleValue {
     /// 逻辑点；整数避免快照出现 `f32`。
     Points(i32),
+    /// 主轴为水平方向。
     Row,
+    /// 主轴为垂直方向。
     Column,
+    /// 子节点换行。
     Wrap,
+    /// 交叉轴居中。
     CenterItems,
+    /// 主轴两端对齐。
     SpaceBetween,
+    /// 占满可用宽度。
     FullWidth,
+    /// 占据剩余空间。
     Grow,
+    /// 语义角色或显式颜色。
     Color(Color),
     /// 动态长度。
     Length(Length),

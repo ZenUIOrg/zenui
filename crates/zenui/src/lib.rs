@@ -19,6 +19,7 @@
 //! 完整路径表与 crate Tier 见 facade 规范路径文档。
 
 #![forbid(unsafe_code)]
+#![deny(missing_docs)]
 
 pub mod presentation;
 pub mod view;

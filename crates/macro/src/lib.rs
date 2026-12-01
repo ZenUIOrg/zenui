@@ -7,6 +7,7 @@
 //! 编译错误，不产生运行时常量或全局状态。
 
 #![forbid(unsafe_code)]
+#![deny(missing_docs)]
 
 use proc_macro::TokenStream as TokenStream1;
 use proc_macro2::{Span, TokenStream};
@@ -17,6 +18,7 @@ use rstml::node::{
 use syn::{Block, Expr, FnArg, ItemFn, Pat, ReturnType, Stmt, Type, spanned::Spanned};
 use zenui_style::{Condition, Property, StyleDeclaration, StyleValue};
 
+/// 把 `view!` 输入展开为挂载计划构造代码。
 #[proc_macro]
 pub fn view(input: TokenStream1) -> TokenStream1 {
     expand(input.into())
@@ -24,6 +26,7 @@ pub fn view(input: TokenStream1) -> TokenStream1 {
         .into()
 }
 
+/// 把带 `#[component]` 的函数展开为挂载入口。
 #[proc_macro_attribute]
 pub fn component(_attribute: TokenStream1, item: TokenStream1) -> TokenStream1 {
     expand_component(item.into())
