@@ -43,6 +43,7 @@
 | [0039](0039-generic-row-identity-and-for-data-entry.md) | 通用行身份与 `For` 数据入口 | accepted | 2026-12-01 | - |
 | [0040](0040-unified-ui-node-arena-and-presentation-identity.md) | 统一 UI 节点 arena 与呈现身份 | accepted | 2026-12-01 | - |
 | [0041](0041-public-test-host.md) | 公共测试宿主 `zenui-test` | accepted | 2026-12-01 | - |
+| [0042](0042-incremental-presentation-contract.md) | 增量呈现契约：快照结构共享、保留布局与 damage | accepted | 2026-12-01 | - |
 | 0023 | （未使用） | - | - | 编号保留，不复用 |
 | 0024 | （未使用） | - | - | 编号保留，不复用 |
 | 0025 | （未使用） | - | - | 编号保留，不复用 |
