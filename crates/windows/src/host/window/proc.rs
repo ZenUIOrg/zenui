@@ -7,7 +7,7 @@
 use super::*;
 
 use super::super::dialog::service_file_dialogs;
-use crate::host::menu_tray::{context_menu_presenter_call, handle_tray_callback};
+use crate::host::menu_tray::{ContextMenuWork, context_menu_presenter_call, handle_tray_callback};
 
 /// 在窗口过程里取回宿主并执行一次动作；未安装指针时什么也不做。
 ///
@@ -260,25 +260,43 @@ pub(super) unsafe extern "system" fn wndproc(
             };
             // 安全：派发期间不持有宿主引用，窗口过程借出一次。
             let work = unsafe { (&mut *pointer).begin_context_menu(hwnd, lparam) };
-            if let Some((mut presenter, request)) = work {
-                let window = request.window();
-                // 安全：菜单打开期间不持有宿主引用，presenter 可以重入窗口过程。
-                let result = context_menu_presenter_call(|| presenter.show(request));
-                // 安全：菜单已关闭且没有其它引用；重新借出宿主结算这次打开。
-                let host = unsafe { &mut *pointer };
-                let mut error = host.finish_context_menu(presenter, window, result).err();
-                // 上下文菜单命令是普通窗口 turn：命令 handler 在 refresh 中
-                // 卸载行产生的诊断属于这个窗口。先于请求结算排空，避免下面
-                // 的应用级排空把它们记成 `None`。
-                host.drain_runtime_diagnostics(Some(window.key()));
-                if let Err(failure) = host.settle_requests() {
-                    error.get_or_insert(failure);
+            match work {
+                Ok(Some(ContextMenuWork {
+                    mut presenter,
+                    request,
+                })) => {
+                    let window = request.window();
+                    let target = request.target();
+                    // 安全：菜单打开期间不持有宿主引用，presenter 可以重入窗口过程。
+                    let result = context_menu_presenter_call(|| presenter.show(request));
+                    // 安全：菜单已关闭且没有其它引用；重新借出宿主结算这次打开。
+                    let host = unsafe { &mut *pointer };
+                    let mut error = host
+                        .finish_context_menu(presenter, window, target, result)
+                        .err();
+                    // 上下文菜单命令是普通窗口 turn：命令 handler 在 refresh 中
+                    // 卸载行产生的诊断属于这个窗口。先于请求结算排空，避免下面
+                    // 的应用级排空把它们记成 `None`。
+                    host.drain_runtime_diagnostics(Some(window.key()));
+                    if let Err(failure) = host.settle_requests() {
+                        error.get_or_insert(failure);
+                    }
+                    if let Err(failure) = host.repaint_changed_windows() {
+                        error.get_or_insert(failure);
+                    }
+                    if let Some(failure) = error {
+                        host.deferred_error.get_or_insert(failure);
+                    }
                 }
-                if let Err(failure) = host.repaint_changed_windows() {
-                    error.get_or_insert(failure);
-                }
-                if let Some(failure) = error {
-                    host.deferred_error.get_or_insert(failure);
+                // 场景刷新或派发失败时节点事件可能已经排队窗口请求；结算一次，
+                // 首个错误（派发失败）仍交给消息循环。
+                Ok(None) => {}
+                Err(error) => {
+                    // 安全：派发已返回，重新借出宿主结算并记录错误。
+                    let host = unsafe { &mut *pointer };
+                    let _ = host.settle_requests();
+                    let _ = host.repaint_changed_windows();
+                    host.deferred_error.get_or_insert(error);
                 }
             }
             LRESULT(0)
