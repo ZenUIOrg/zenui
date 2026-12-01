@@ -17,7 +17,7 @@
 ## 后果
 
 - 公共稳定性由 facade 与 Tier 2 契约承担；Tier 3 crate 可以随重构移动模块。
-- 计划由 #473 的 `xtask check-architecture` 编译只依赖公共 SDK 的最小 consumer，冻结 canonical path；该命令尚未合并，当前以 `cargo doc -p zenui` 与 `zenui-conformance` 验证。
+- `cargo run -p xtask --locked -- check-architecture` 编译只依赖公共 SDK 的最小 consumer，冻结 canonical path；`cargo doc -p zenui` 与 `zenui-conformance` 继续验证文档入口与公共场景。
 - 文档必须标注每个 crate 的 tier；facade 的 prelude 只包含高频稳定类型，不承诺完整导出。
 - 1.0 前不引入面向用户的 feature flag；除 `zenui-runtime` 的非默认 `test-support` feature（只由 dev-only 的 `zenui-test-support` 启用）外，内部 crate 保持无 feature。未来若引入，默认 feature 归 facade，内部 crate 默认关闭。
 
