@@ -729,3 +729,74 @@ fn a_scale_change_falls_back_to_the_whole_client() {
     assert!(stats.full_rebuild());
     assert_eq!(stats.damage_area(), 600 * 400);
 }
+
+fn classes(text: &str) -> Vec<StyleDeclaration> {
+    zenui::style::parse_class_literal(text).expect("registered class tokens")
+}
+
+#[test]
+fn a_focus_ring_damages_its_expanded_band_and_moves_nothing() {
+    let page = element(
+        1,
+        "view",
+        classes("p-4"),
+        vec![element(
+            2,
+            "button",
+            classes("focus-visible:ring focus-visible:outline-offset-2"),
+            Vec::new(),
+        )],
+    );
+    let document = snapshot(1, Appearance::Light, Some(node(2)), vec![page]);
+    let mut fixture = Fixture::new(300.0, 200.0);
+    let (plain, _) = fixture.present(&document, None);
+    let rect = plain.node(node(2)).expect("button").rect();
+    assert_eq!(
+        plain
+            .node(node(2))
+            .expect("button")
+            .resolved_style()
+            .outline_width(),
+        0.0,
+        "pointer modality draws no ring"
+    );
+
+    fixture.env = fixture.env.clone().with_focus_visible(true);
+    let (ringed, stats) = fixture.present_env(&document);
+    let style = ringed.node(node(2)).expect("button").resolved_style();
+    assert_eq!(style.outline_width(), 1.0);
+    assert_eq!(style.outline_offset(), 8.0);
+    assert_eq!(
+        ringed.node(node(2)).expect("button").rect(),
+        rect,
+        "the ring occupies no layout space"
+    );
+    assert!(!stats.full_rebuild());
+    assert_eq!(
+        stats.elements_rebuilt(),
+        1,
+        "only the focused record changes"
+    );
+    let extent = style.outline_offset() + style.outline_width();
+    let band = Rect::new(
+        rect.x - extent,
+        rect.y - extent,
+        rect.width + extent * 2.0,
+        rect.height + extent * 2.0,
+    );
+    assert_covers(stats.damage(), band, "the expanded focus ring band");
+
+    // 环消失时，旧环带同样是需要清除的脏区。
+    fixture.env = fixture.env.clone().with_focus_visible(false);
+    let (again, stats) = fixture.present_env(&document);
+    assert_eq!(again.node(node(2)).expect("button").rect(), rect);
+    assert_eq!(
+        again
+            .node(node(2))
+            .expect("button")
+            .resolved_style()
+            .outline_width(),
+        0.0
+    );
+    assert_covers(stats.damage(), band, "the removed focus ring band");
+}

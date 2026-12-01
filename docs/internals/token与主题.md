@@ -103,6 +103,7 @@ let accent = theme.color(ColorToken::Primary)?;
 | `border` | `color.border` |
 | `accent`、`accent_hover`、`accent_pressed` | `color.primary`、`color.primary-hover`、`color.primary-pressed` |
 | `danger`、`danger_hover` | `color.destructive`、`color.destructive-hover` |
+| `ring`、`ring_border` | `color.ring`、`color.ring-border` |
 | `selection` | `color.primary` 的 RGB，alpha 80 |
 | `caret` | `color.foreground` |
 | `scrollbar_track` | light 与自定义主题用 `color.foreground` 的 RGB、alpha 28；dark 用 alpha 32；高对比度用不透明的 `color.muted` |
@@ -125,6 +126,10 @@ class 词表是封闭的 token 名表，不是数值表：每条声明携带 `St
 | `text-default`、`text-muted`、`text-inverse`、`text-disabled` | `color.foreground`、`color.muted-foreground`、`color.primary-foreground`、`color.disabled-foreground` | 文本色 |
 | `border-default`、`border-accent` | `color.border`、`color.primary` | 边框色 |
 | `border`、`border-0`、`border-2`、`border-t`、`border-t-2` 等 | `border-width.thin`、`border-width.none`、`border-width.thick` | 四边或单边宽度 |
+| `outline`、`outline-0`、`outline-2`、`ring`、`ring-0`、`ring-2` | `border-width.*` | 外轮廓/焦点环宽度；`ring` 同时设置环色 |
+| `outline-default`、`outline-accent`、`outline-ring`、`outline-ring-border`、`ring-border` | `color.border`、`color.primary`、`color.ring`、`color.ring-border` | 外轮廓颜色；未声明时绘制回落到调色板 `ring` |
+| `outline-offset-*`、`ring-offset-*` | `space.*` | 外轮廓与边框盒之间的间隙 |
+| `outline-radius-none/sm/md/lg/xl/full` | `radius.*` | 外轮廓圆角；未声明时跟随元素圆角外扩 |
 | `rounded-none/sm/md/lg/xl/full` | `radius.*` | 圆角；`full` 取较短边的一半 |
 | `text-xs/sm/base/lg/xl/2xl` | `font.size.*` | 字号 |
 | `font-normal/medium/semibold/bold` | `font.weight.*` | 字重 |
@@ -134,7 +139,9 @@ class 词表是封闭的 token 名表，不是数值表：每条声明携带 `St
 | `z-base`、`z-raised`、`z-sticky`、`z-overlay`、`z-modal`、`z-toast`、`z-tooltip` | `z.*` | 同级绘制顺序；主题可覆盖取值（包括负值），只影响绘制与命中 |
 | `stroke`、`stroke-0`、`stroke-2` | `border-width.*` | 图标描边宽度；单位是图标 24 单位设计坐标，随字形缩放 |
 
-`static`、`relative`、`absolute`、`flex-*`、`items-center`、`justify-between`、`self-*`、`w-full`、`h-full`、`aspect-square`、`aspect-video`、`text-start/center/end/left/right`、`mirror-rtl`、`border-solid`、`border-none` 使用字面枚举值、百分比或固定比例，不是 token。`opacity-*` 保留百分比字面量：token 登记没有不透明度类别。边框宽度可以逐边设置，边框颜色仍是一条声明、四条边共用；渲染器只绘制实线。布局词表、包含块与尺寸约束的当前行为见[布局参考](../reference/布局参考.md)；`z-*` 的同级排序、负值与 overlay 层行为见[渲染场景](../guide/渲染场景.md#层叠与-overlay-层)。状态变体不能设置 `z-*`：它虽是绘制输入，但与布局属性一样只允许基础声明。`text-start`/`text-end`、`mirror-rtl` 的环境方向规则见[方向与 RTL](../reference/方向与RTL.md)。
+`static`、`relative`、`absolute`、`flex-*`、`items-center`、`justify-between`、`self-*`、`w-full`、`h-full`、`aspect-square`、`aspect-video`、`text-start/center/end/left/right`、`mirror-rtl`、`border-solid`、`border-none` 使用字面枚举值、百分比或固定比例，不是 token。
+
+外轮廓绘制在边框盒之外：环带内沿距边框盒 `outline-offset`，带宽 `outline-width`，圆角默认取元素圆角加间隙与半个带宽，也可由 `outline-radius-*` 覆盖。它不参与布局、命中测试或辅助功能边界，只受目标表面边界裁剪；`outline`/`ring` 系列是绘制属性，可以出现在 `focus-visible:` 等状态变体里。`ring`、`ring-2` 一次给出宽度与 `color.ring`，是 `focus-visible:ring` 的焦点环写法；`ring-0` 只清宽度。高对比度下 `color.ring` 与 `color.ring-border` 都映射到宿主高亮色，`dark` 主题使用深色取值。`opacity-*` 保留百分比字面量：token 登记没有不透明度类别。边框宽度可以逐边设置，边框颜色仍是一条声明、四条边共用；渲染器只绘制实线。布局词表、包含块与尺寸约束的当前行为见[布局参考](../reference/布局参考.md)；`z-*` 的同级排序、负值与 overlay 层行为见[渲染场景](../guide/渲染场景.md#层叠与-overlay-层)。状态变体不能设置 `z-*`：它虽是绘制输入，但与布局属性一样只允许基础声明。`text-start`/`text-end`、`mirror-rtl` 的环境方向规则见[方向与 RTL](../reference/方向与RTL.md)。
 
 解析规则：
 
@@ -165,7 +172,7 @@ class 词表是封闭的 token 名表：`bg-[#ff0000]`、`p-[7px]`、`rounded-[3
 
 单元测试固定了以下事实：每个 token 恰有一条登记并完成名称往返；登记名称唯一且按类别分组；未知、空与大小写不符的名称返回错误；各数值刻度单调递增；内建主题为每个 token 提供同类别值；缺失 token 与类别不匹配是显式错误；高对比度按上表映射系统颜色；每个既有 class utility 在浅色主题下解析成迁移前的默认值，深色主题只改变颜色 token；`inset-*`、`inset-x-*`、`inset-y-*` 与单边 inset 共用间距刻度，`static`、`relative`、`absolute`、`h-full`、`aspect-square`、`aspect-video` 是字面值，非法步长与未知比例在展开期报错；`z-*` 映射到 `z.*` token、状态变体被拒绝、主题覆盖值（含负值）进入场景顺序；`bg-[#ff0000]`、`p-[7px]`、`rounded-[3px]` 等硬编码值不是 class utility；内建 light/dark 主题派生的调色板逐字段等于迁移前的调色板，自定义主题按文档化的 alpha 派生 selection、caret 与滚动条；空主题缺少调色板颜色 token 是显式错误。
 
-场景与像素测试固定了主题的消费行为：同一快照在浅色与深色主题下得到不同的颜色但相同几何；自定义主题覆盖间距 token 会改变布局；调色板完整但不含 class 引用 token 的主题是 `MissingStyleToken`；inline `Color::Token` 与 class 颜色一样按环境主题解析，缺失时是 `MissingStyleToken`；场景报告从环境主题派生的调色板，主题切换改变调色板与像素但保留几何；空主题缺少调色板颜色 token 是 `MissingThemeToken`；高对比度主题把清屏色与内建视觉改为系统颜色，且不修改环境主题。
+场景与像素测试固定了主题的消费行为：同一快照在浅色与深色主题下得到不同的颜色但相同几何；自定义主题覆盖间距 token 会改变布局；调色板完整但不含 class 引用 token 的主题是 `MissingStyleToken`；inline `Color::Token` 与 class 颜色一样按环境主题解析，缺失时是 `MissingStyleToken`；场景报告从环境主题派生的调色板，主题切换改变调色板与像素但保留几何；空主题缺少调色板颜色 token 是 `MissingThemeToken`；高对比度主题把清屏色与内建视觉改为系统颜色，且不修改环境主题。外轮廓与焦点环走同一条 token 路径：`outline-*`/`ring-*` 的宽度、间隙、颜色与圆角进入 `ResolvedStyle`，像素测试覆盖带宽、间隙、圆角与窗口 scale 以及 light/dark/高对比度取值；`focus-visible:ring` 只在键盘模态绘制，场景测试固定矩形、命中与 UIA 边界不变。
 
 ```sh,ignore
 cargo test -p zenui-style --locked

@@ -379,6 +379,39 @@ fn stacking_classes_lower_to_z_layer_declarations() {
 }
 
 #[test]
+fn outline_and_ring_classes_lower_to_paint_declarations() {
+    let expanded = expand(quote! {
+        <view class="focus-visible:ring outline-offset-2 outline-radius-lg" />
+    })
+    .expect("outline classes lower");
+    let tokens = expanded.to_string();
+    for expected in [
+        "OutlineWidth",
+        "OutlineColor",
+        "ColorToken :: Ring",
+        "OutlineOffset",
+        "OutlineRadius",
+        "Condition :: FocusVisible",
+    ] {
+        assert!(tokens.contains(expected), "missing {expected}: {tokens}");
+    }
+}
+
+#[test]
+fn bad_outline_steps_report_their_diagnostic() {
+    let error = expand(quote! { <view class="outline-offset-5" /> }).unwrap_err();
+    assert!(
+        error.to_string().contains("unknown spacing step"),
+        "{error}"
+    );
+    let error = expand(quote! { <view class="outline-radius-huge" /> }).unwrap_err();
+    assert!(
+        error.to_string().contains("unknown outline radius step"),
+        "{error}"
+    );
+}
+
+#[test]
 fn class_errors_mark_the_bad_token_in_the_message() {
     let error = expand(quote! {
         <button class="p-2 nope gap-4">"Add"</button>

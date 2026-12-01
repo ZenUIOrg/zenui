@@ -8,9 +8,9 @@ use zenui::style::token::{ColorToken, TokenId, TokenValue};
 use zenui_demo::*;
 use zenui_presentation::{NodeRef, PresentationSnapshot};
 use zenui_render::{
-    BuiltinIcon, Damage, GpuContext, GpuRenderer, IconCommand, IconPath, IconRegistry, IconShape,
-    InteractionPaths, PaintCache, PaintStats, RenderError, RenderPalette, RenderTargetConfig,
-    Scene, SceneCache, SceneElement, SceneEnv, Viewport, Visual, wgpu,
+    BuiltinIcon, Damage, GpuContext, GpuRenderer, HighContrastColors, IconCommand, IconPath,
+    IconRegistry, IconShape, InteractionPaths, PaintCache, PaintStats, RenderError, RenderPalette,
+    RenderTargetConfig, Scene, SceneCache, SceneElement, SceneEnv, Viewport, Visual, wgpu,
 };
 
 /// 测试主题的颜色取值：0/255 分量在 Unorm 与 sRGB 目标下写出相同字节。
@@ -33,6 +33,8 @@ const TEST_PALETTE: RenderPalette = RenderPalette {
     accent_pressed: [128, 0, 255, 255],
     danger: [255, 0, 0, 255],
     danger_hover: [128, 0, 0, 255],
+    ring: [255, 0, 128, 255],
+    ring_border: [0, 128, 128, 255],
     selection: [255, 0, 255, 255],
     caret: [255, 255, 255, 255],
     scrollbar_track: [64, 32, 0, 255],
@@ -95,6 +97,8 @@ fn test_theme() -> Theme {
     set(ColorToken::Border, TEST_PALETTE.border);
     set(ColorToken::Destructive, TEST_PALETTE.danger);
     set(ColorToken::DestructiveHover, TEST_PALETTE.danger_hover);
+    set(ColorToken::Ring, TEST_PALETTE.ring);
+    set(ColorToken::RingBorder, TEST_PALETTE.ring_border);
     theme
 }
 
@@ -1379,4 +1383,173 @@ fn a_marked_directional_icon_renders_mirrored_pixels() {
         !left.differing(&right).is_empty(),
         "the marked chevron flips its pixels in RTL"
     );
+}
+
+#[test]
+fn an_outline_paints_width_offset_radius_and_scale_outside_the_border_box() {
+    let Some(context) = context() else {
+        return;
+    };
+    let mut app = Runtime::new();
+    app.mount(|| {
+        view! {
+            <view class="p-8">
+                <view
+                    aria:label="ringed"
+                    class="w-10 h-10 rounded-lg outline-2 outline-ring outline-offset-1"
+                />
+            </view>
+        }
+    })
+    .expect("mount the ring fixture");
+    let snapshot = app.presentation().expect("snapshot");
+    let id = snapshot.find_label("ringed").expect("ringed").id();
+    let plain = scene(&snapshot, 100.0, 100.0, 1.0);
+    let rect = plain.node(id).expect("ringed element").rect();
+    assert_eq!(
+        (rect.x, rect.y, rect.width, rect.height),
+        (32.0, 32.0, 40.0, 40.0),
+        "the outline must not change layout"
+    );
+    let pixels = render(&context, &plain, wgpu::TextureFormat::Bgra8Unorm, 100, 100);
+    let ring = bgra(TEST_PALETTE.ring);
+    let surface = bgra(TEST_PALETTE.surface);
+    assert_eq!(
+        pixels.at(27, 52),
+        ring,
+        "the 2pt band sits in the 4pt offset gap"
+    );
+    assert_eq!(pixels.at(30, 52), surface, "the gap shows the page");
+    assert_eq!(pixels.at(34, 52), surface, "the border box is not inset");
+    assert_eq!(
+        pixels.at(27, 27),
+        surface,
+        "the outline follows rounded-lg instead of a square corner"
+    );
+
+    // 同一份逻辑几何在 2× scale 下按物理像素放大。
+    let scaled = scene(&snapshot, 100.0, 100.0, 2.0);
+    let pixels = render(&context, &scaled, wgpu::TextureFormat::Bgra8Unorm, 200, 200);
+    assert_eq!(pixels.at(54, 104), ring, "the band doubles with scale");
+    assert_eq!(pixels.at(60, 104), surface, "the gap doubles with scale");
+}
+
+#[test]
+fn a_focus_visible_ring_paints_only_for_keyboard_modality() {
+    let Some(context) = context() else {
+        return;
+    };
+    let mut app = Runtime::new();
+    app.mount(|| {
+        view! {
+            <view class="p-8">
+                <button
+                    aria:label="ringed"
+                    class="w-10 h-10 focus-visible:ring focus-visible:outline-offset-1"
+                />
+            </view>
+        }
+    })
+    .expect("mount the focus fixture");
+    app.focus("ringed").expect("focus the button");
+    let snapshot = app.presentation().expect("snapshot");
+    let id = snapshot.find_label("ringed").expect("ringed").id();
+    assert_eq!(snapshot.focus(), Some(id));
+    let viewport = Viewport::new(100.0, 100.0, 1.0).expect("viewport");
+    let build = |focus_visible: bool| {
+        Scene::build_with(
+            &snapshot,
+            viewport,
+            &test_env().with_focus_visible(focus_visible),
+            &InteractionPaths::default(),
+        )
+        .expect("scene")
+    };
+    let pointer = build(false);
+    let keyboard = build(true);
+    assert_eq!(
+        pointer.node(id).expect("pointer").rect(),
+        keyboard.node(id).expect("keyboard").rect(),
+        "the focus ring must not move the element"
+    );
+    let pointer_pixels = render(
+        &context,
+        &pointer,
+        wgpu::TextureFormat::Bgra8Unorm,
+        100,
+        100,
+    );
+    let keyboard_pixels = render(
+        &context,
+        &keyboard,
+        wgpu::TextureFormat::Bgra8Unorm,
+        100,
+        100,
+    );
+    assert_eq!(
+        pointer_pixels.at(27, 52),
+        bgra(TEST_PALETTE.surface),
+        "pointer focus leaves the ring area untouched"
+    );
+    assert_eq!(
+        keyboard_pixels.at(27, 52),
+        bgra(TEST_PALETTE.ring),
+        "keyboard focus paints the ring"
+    );
+}
+
+#[test]
+fn the_outline_follows_light_dark_and_high_contrast_themes() {
+    let Some(context) = context() else {
+        return;
+    };
+    let mut app = Runtime::new();
+    app.mount(|| {
+        view! {
+            <view class="p-8">
+                <view
+                    aria:label="ringed"
+                    class="w-10 h-10 outline-2 outline-offset-1"
+                />
+            </view>
+        }
+    })
+    .expect("mount the themed fixture");
+    let snapshot = app.presentation().expect("snapshot");
+    let viewport = Viewport::new(100.0, 100.0, 1.0).expect("viewport");
+    let colors = HighContrastColors {
+        window: [10, 11, 12, 255],
+        window_text: [20, 21, 22, 255],
+        button_face: [30, 31, 32, 255],
+        button_highlight: [40, 41, 42, 255],
+        button_shadow: [50, 51, 52, 255],
+        gray_text: [60, 61, 62, 255],
+        highlight: [70, 71, 72, 255],
+        highlight_text: [80, 81, 82, 255],
+        window_frame: [90, 91, 92, 255],
+    };
+    for theme in [Theme::light(), Theme::dark(), Theme::high_contrast(colors)] {
+        let env = SceneEnv::default().with_theme(theme.clone());
+        let scene = Scene::build_with(&snapshot, viewport, &env, &InteractionPaths::default())
+            .expect("themed ring scene");
+        let pixels = render(&context, &scene, wgpu::TextureFormat::Bgra8Unorm, 100, 100);
+        let ring = theme
+            .color(ColorToken::Ring)
+            .expect("the theme covers the ring token");
+        assert_eq!(
+            pixels.at(27, 52),
+            bgra(ring),
+            "the band uses the {} theme's ring token",
+            theme.mode()
+        );
+        let surface = theme
+            .color(ColorToken::Surface)
+            .expect("the theme covers the surface token");
+        assert_eq!(
+            pixels.at(30, 52),
+            bgra(surface),
+            "the gap shows the {} theme's surface",
+            theme.mode()
+        );
+    }
 }

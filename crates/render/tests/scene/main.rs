@@ -8,6 +8,7 @@
 mod damage;
 mod icons;
 mod layout;
+mod outline;
 mod overlay;
 mod presentation_view;
 mod retained;

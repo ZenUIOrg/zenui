@@ -39,6 +39,7 @@ pub(crate) fn encode(
         let style = element.resolved;
         paint_background(target, rect, element, style, palette, scale);
         paint_border(target, rect, element.visual, style, palette, scale);
+        paint_outline(target, rect, style, palette, scale);
         if let Some(icon) = &element.icon {
             paint_icon(target, icon, element, style, palette, offset, scale);
         }
@@ -206,6 +207,67 @@ fn paint_border(
         rect.x1,
         inner_bottom,
     ));
+}
+
+/// 绘制元素的外轮廓（焦点环）：环带在边框盒外，间隙与宽度都按窗口 scale 放大。
+///
+/// 轮廓只受目标表面边界裁剪；它不进入布局、命中或辅助功能几何。未声明颜色时
+/// 使用主题派生的 `ring`；圆角未声明时跟随元素圆角并向间隙与带宽外扩，避免
+/// 外侧环带在圆角元素上被切角。环带在元素自身的背景与边框之后编码，子元素
+/// 仍随后绘制。
+fn paint_outline(
+    target: &mut vello_gpu::Scene,
+    rect: KurboRect,
+    style: ResolvedStyle,
+    palette: RenderPalette,
+    scale: f32,
+) {
+    let width = style.outline_width();
+    if width <= 0.0 {
+        return;
+    }
+    let paint = style.outline_color().map_or(palette.ring, resolve_color);
+    let expand = f64::from(style.outline_offset() + width / 2.0) * f64::from(scale);
+    let center = KurboRect::new(
+        rect.x0 - expand,
+        rect.y0 - expand,
+        rect.x1 + expand,
+        rect.y1 + expand,
+    );
+    let radius = outline_center_radius(style, rect, center, scale);
+    target.set_paint(color(with_opacity(paint, style.opacity())));
+    target.set_stroke(Stroke::new(f64::from(width) * f64::from(scale)));
+    if radius > 0.0 {
+        target.stroke_path(&rounded_path(center, radius, scale));
+    } else {
+        target.stroke_rect(&center);
+    }
+}
+
+/// 轮廓描边的中心线圆角（逻辑点），夹到环带短边的一半。
+///
+/// 显式 `outline-radius-*` 直接给出中心线半径；`full` 取环带短边的一半。
+/// 未声明时沿用元素圆角：胶囊圆角取边框盒短边的一半，再按间隙与半个带宽外扩。
+fn outline_center_radius(
+    style: ResolvedStyle,
+    border: KurboRect,
+    center: KurboRect,
+    scale: f32,
+) -> f32 {
+    let dpi = f64::from(scale);
+    let limit = (center.width().min(center.height()) / dpi / 2.0) as f32;
+    let radius = if style.is_outline_radius_full() {
+        limit
+    } else if let Some(radius) = style.outline_radius() {
+        radius
+    } else if style.is_radius_full() {
+        (border.width().min(border.height()) / dpi / 2.0) as f32
+            + style.outline_offset()
+            + style.outline_width() / 2.0
+    } else {
+        style.radius() + style.outline_offset() + style.outline_width() / 2.0
+    };
+    radius.clamp(0.0, limit)
 }
 
 /// 绘制一个图标叶节点：路径按内容盒等比放置，颜色继承文本色与禁用调色板。

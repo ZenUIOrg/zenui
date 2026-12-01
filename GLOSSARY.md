@@ -336,6 +336,10 @@ _Avoid_: css class, utility string
 一条声明生效所需的已提交状态、应用外观或宿主瞬态，例如 `dark:`、`hover:`、`aria-pressed:`、`selected:`、`invalid:`、`drag-over:`；同属性冲突先比条件 rank，再比源码顺序。状态变体只能设置绘制属性。
 _Avoid_: pseudo-class, selector
 
+**Focus ring**:
+由 `outline-*` 与 `ring-*` 词表绘制在元素边框盒之外的焦点或装饰轮廓；宽度、间隙、颜色与圆角进入绘制，但不参与布局、命中测试或 UIA 边界。`focus-visible:ring` 只在键盘模态下出现，环色由主题的 `color.ring` / `color.ring-border` 解析。
+_Avoid_: border (when meaning the outer ring), box-shadow ring
+
 **Appearance**:
 应用的 `Light`/`Dark` 外观，属于已提交状态，随快照参与相等性并驱动 `dark:`；不跟随操作系统设置。宿主按外观选择主题；主题同时决定 class token 与场景派生的绘制调色板。系统高对比度开启时，宿主用高对比度主题覆盖颜色 token，不修改应用状态。
 _Avoid_: theme (when meaning the OS mode), color scheme

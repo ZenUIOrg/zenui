@@ -406,6 +406,13 @@ impl Emitter<'_> {
                 rect: translated_rect(caret, offset),
             });
         }
+        // 外轮廓画在边框盒外；绘制记录的保守范围必须覆盖它，否则
+        // 焦点环出现/消失时 damage 会漏掉环带所在的旧像素。
+        let outline_extent = if resolved.outline_width() > 0.0 {
+            resolved.outline_offset() + resolved.outline_width()
+        } else {
+            0.0
+        };
         let paint = PaintElement {
             id,
             rect: content_rect,
@@ -415,6 +422,7 @@ impl Emitter<'_> {
                 &content_decorations,
                 caret,
                 content_icon.as_ref(),
+                outline_extent,
             ),
             visual,
             resolved,
@@ -739,13 +747,15 @@ fn translated_rect(rect: Rect, offset: f32) -> Rect {
 ///
 /// damage 用旧/新 bounds 的并集作为保守超集；字形竖直范围按 baseline 上下
 /// 各一个字号的粗估留足余量，并再向外扩一个逻辑像素覆盖描边与抗锯齿在
-/// 边框盒外的半个像素。图标按内容盒裁剪，单独扩半个描边宽度。宁大勿漏。
+/// 边框盒外的半个像素。图标按内容盒裁剪，单独扩半个描边宽度；外轮廓
+/// 在边框盒外，按声明宽度与间隙外扩。宁大勿漏。
 fn paint_bounds(
     rect: Rect,
     runs: &[TextRun],
     decorations: &[(DecorationKind, Rect)],
     caret: Option<Rect>,
     icon: Option<&IconElement>,
+    outline_extent: f32,
 ) -> Rect {
     let mut left = rect.x;
     let mut top = rect.y;
@@ -783,7 +793,7 @@ fn paint_bounds(
     if let Some(caret) = caret {
         include(caret);
     }
-    let margin = icon.map_or(0.0, |icon| icon.stroke_width() / 2.0) + 1.0;
+    let margin = icon.map_or(0.0, |icon| icon.stroke_width() / 2.0) + 1.0 + outline_extent;
     Rect::new(
         left - margin,
         top - margin,
