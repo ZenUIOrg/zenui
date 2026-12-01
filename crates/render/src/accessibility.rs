@@ -10,11 +10,16 @@ use zenui_presentation::{
     NodeId, PresentationSnapshot, SnapshotAction, SnapshotActions, SnapshotAttr, SnapshotElement,
     SnapshotNode,
 };
+use zenui_style::vocabulary::Role;
 
 use crate::layout::geometry::{Rect, Viewport};
 use crate::scene::{DecorationKind, Scene};
 
 /// UIA 控制类型中本框架使用的最小子集。
+///
+/// Windows 宿主把每个 variant 一对一映射到同名的 `UIA_*ControlTypeId`；
+/// [`ControlType::Custom`] 是 UIA 没有专用类型的已知角色（例如表格单元格）的
+/// 显式归属。角色到控制类型的映射对 [`Role`] 穷举，见 [`role_control_type`]。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ControlType {
     /// 窗口根。
@@ -29,14 +34,113 @@ pub enum ControlType {
     ListItem,
     /// 只读文本。
     Text,
-    /// 按钮。
+    /// 按钮；UIA 没有开关类型，开关角色也映射到这里。
     Button,
     /// 复选框。
     CheckBox,
     /// 文本输入。
     Edit,
-    /// 没有映射的标签。
+    /// 没有专用 UIA 类型的标签或单元格。
     Custom,
+    /// 单选按钮。
+    RadioButton,
+    /// 文本输入与弹出列表的组合控件。
+    ComboBox,
+    /// 标签条容器。
+    Tab,
+    /// 标签条中的一个标签。
+    TabItem,
+    /// 对话框、警报区、标签页内容或可滚动视口。
+    Pane,
+    /// 提示气泡。
+    ToolTip,
+    /// 任务进度。
+    ProgressBar,
+    /// 范围取值滑块。
+    Slider,
+    /// 树形容器。
+    Tree,
+    /// 树中的一项。
+    TreeItem,
+    /// 表格容器。
+    Table,
+    /// 表格或网格中的一行。
+    DataItem,
+    /// 导航链接。
+    Hyperlink,
+    /// 菜单容器。
+    Menu,
+    /// 菜单中的一项。
+    MenuItem,
+    /// 分隔条。
+    Separator,
+    /// 状态栏。
+    StatusBar,
+    /// 图像。
+    Image,
+}
+
+/// 语义角色对应的 UIA 控制类型。
+///
+/// 映射对 [`Role`] 穷举：新增角色会让本函数编译失败，直到给出映射。UIA 没有
+/// 开关、标题、单元格与对话框的专用类型：`switch` 归入
+/// [`ControlType::Button`]，`heading` 归入 [`ControlType::Text`]，`cell` 归入
+/// [`ControlType::Custom`]，对话框、警报区、标签页内容与滚动视口归入
+/// [`ControlType::Pane`]。`spacer` 在树构建时被跳过，不会产生节点；它的映射
+/// 只为穷举完整。
+pub fn role_control_type(role: Role) -> ControlType {
+    match role {
+        Role::Presentation => ControlType::Group,
+        Role::Button => ControlType::Button,
+        Role::Checkbox => ControlType::CheckBox,
+        Role::Radio => ControlType::RadioButton,
+        Role::Switch => ControlType::Button,
+        Role::Combobox => ControlType::ComboBox,
+        Role::List => ControlType::List,
+        Role::ListItem => ControlType::ListItem,
+        Role::TabList => ControlType::Tab,
+        Role::Tab => ControlType::TabItem,
+        Role::TabPanel => ControlType::Pane,
+        Role::Dialog => ControlType::Pane,
+        Role::AlertDialog => ControlType::Pane,
+        Role::Tooltip => ControlType::ToolTip,
+        Role::ProgressBar => ControlType::ProgressBar,
+        Role::Slider => ControlType::Slider,
+        Role::Separator => ControlType::Separator,
+        Role::Group => ControlType::Group,
+        Role::Toolbar => ControlType::ToolBar,
+        Role::Text => ControlType::Text,
+        Role::Heading => ControlType::Text,
+        Role::Status => ControlType::StatusBar,
+        Role::Alert => ControlType::Pane,
+        Role::Tree => ControlType::Tree,
+        Role::TreeItem => ControlType::TreeItem,
+        Role::Table => ControlType::Table,
+        Role::Row => ControlType::DataItem,
+        Role::Cell => ControlType::Custom,
+        Role::ScrollView => ControlType::Pane,
+        Role::Image => ControlType::Image,
+        Role::Link => ControlType::Hyperlink,
+        Role::Menu => ControlType::Menu,
+        Role::MenuItem => ControlType::MenuItem,
+        Role::Main => ControlType::Group,
+        Role::Spacer => ControlType::Custom,
+    }
+}
+
+/// 元素的类型化角色；旧属性快照的兼容读取集中在这里。
+///
+/// 运行时快照在构建时已经把登记的 `role` 属性投影成类型化角色。手工构造的
+/// 快照可能只带旧字符串属性：类型化角色缺失时按同一张 [`Role`] 登记表解析，
+/// 未登记名称不产生角色。类型化角色存在时旧属性不参与，场景与辅助功能树因此
+/// 读同一个来源。
+pub(crate) fn semantic_role(element: &SnapshotElement) -> Option<Role> {
+    element.semantics().role().or_else(|| {
+        element
+            .attr("role")
+            .and_then(SnapshotAttr::as_text)
+            .and_then(|name| Role::from_name(name).ok())
+    })
 }
 
 /// 一个窗口的只读辅助功能树。
@@ -357,9 +461,7 @@ struct TreeBuilder<'a> {
 
 impl TreeBuilder<'_> {
     fn push_element(&mut self, element: &SnapshotElement, parent: usize) {
-        if element.tag() == "view"
-            && element.attr("role").and_then(SnapshotAttr::as_text) == Some("spacer")
-        {
+        if element.tag() == "view" && semantic_role(element) == Some(Role::Spacer) {
             self.push_children(element, parent);
             return;
         }
@@ -368,15 +470,14 @@ impl TreeBuilder<'_> {
             self.push_children(element, parent);
             return;
         };
-        let role = element.attr("role").and_then(SnapshotAttr::as_text);
-        let control_type = control_type(element.tag(), role);
+        let text_input = element.tag() == "text-input";
+        let control_type = control_type(element);
         let rect = scene_element.rect();
-        let value = (control_type == ControlType::Edit)
-            .then(|| element.text_value().unwrap_or_default().to_owned());
+        let value = text_input.then(|| element.text_value().unwrap_or_default().to_owned());
         let composing = element
             .edit()
             .is_some_and(|edit| edit.composition().is_some());
-        let text = (control_type == ControlType::Edit).then(|| {
+        let text = text_input.then(|| {
             let edit = element.edit();
             let composition = edit.and_then(|edit| edit.composition());
             TextGeometry {
@@ -458,36 +559,194 @@ fn accessible_name(element: &SnapshotElement) -> String {
     element.text().trim().to_owned()
 }
 
-fn control_type(tag: &str, role: Option<&str>) -> ControlType {
+/// 元素的控制类型：显式角色优先，intrinsic 标签提供默认值。
+fn control_type(element: &SnapshotElement) -> ControlType {
+    semantic_role(element).map_or_else(|| intrinsic_control_type(element.tag()), role_control_type)
+}
+
+/// 没有角色时，intrinsic 标签的控制类型；六个 intrinsic 保持既有映射。
+fn intrinsic_control_type(tag: &str) -> ControlType {
     match tag {
         "button" => ControlType::Button,
         "checkbox" => ControlType::CheckBox,
         "text-input" => ControlType::Edit,
         "text" => ControlType::Text,
-        "form" => ControlType::Group,
-        "view" => match role {
-            Some("toolbar") => ControlType::ToolBar,
-            Some("list") => ControlType::List,
-            Some("listitem") => ControlType::ListItem,
-            _ => ControlType::Group,
-        },
+        "form" | "view" => ControlType::Group,
         _ => ControlType::Custom,
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::ControlType;
-    use super::control_type;
+    use std::borrow::Cow;
+
+    use zenui_presentation::{
+        NodeId, NodeRef, SnapshotAttr, SnapshotElement, SnapshotSemantics, SnapshotValue,
+    };
+    use zenui_style::vocabulary::{AttrKey, ROLES, Role};
+
+    use super::{ControlType, control_type, role_control_type};
+
+    fn element(
+        tag: &'static str,
+        attrs: Vec<SnapshotAttr>,
+        semantics: SnapshotSemantics,
+    ) -> SnapshotElement {
+        SnapshotElement::new(
+            NodeId::mint(1, NodeRef::new(0, 1).expect("test node")),
+            tag,
+            attrs,
+            Cow::Borrowed(&[]),
+            None,
+            semantics,
+            Vec::new(),
+        )
+    }
+
+    fn role_semantics(name: &str) -> SnapshotSemantics {
+        let mut semantics = SnapshotSemantics::default();
+        semantics.apply_attr(AttrKey::Role, &SnapshotValue::Text(name.to_owned()));
+        semantics
+    }
+
+    fn legacy_role_attr(name: &str) -> SnapshotAttr {
+        SnapshotAttr::new("role", SnapshotValue::Text(name.to_owned()))
+    }
+
+    /// 每个已登记角色恰好对应一个 ControlType；新增角色必须同时更新这张表。
+    const ROLE_CONTROL_TYPES: &[(Role, ControlType)] = &[
+        (Role::Presentation, ControlType::Group),
+        (Role::Button, ControlType::Button),
+        (Role::Checkbox, ControlType::CheckBox),
+        (Role::Radio, ControlType::RadioButton),
+        (Role::Switch, ControlType::Button),
+        (Role::Combobox, ControlType::ComboBox),
+        (Role::List, ControlType::List),
+        (Role::ListItem, ControlType::ListItem),
+        (Role::TabList, ControlType::Tab),
+        (Role::Tab, ControlType::TabItem),
+        (Role::TabPanel, ControlType::Pane),
+        (Role::Dialog, ControlType::Pane),
+        (Role::AlertDialog, ControlType::Pane),
+        (Role::Tooltip, ControlType::ToolTip),
+        (Role::ProgressBar, ControlType::ProgressBar),
+        (Role::Slider, ControlType::Slider),
+        (Role::Separator, ControlType::Separator),
+        (Role::Group, ControlType::Group),
+        (Role::Toolbar, ControlType::ToolBar),
+        (Role::Text, ControlType::Text),
+        (Role::Heading, ControlType::Text),
+        (Role::Status, ControlType::StatusBar),
+        (Role::Alert, ControlType::Pane),
+        (Role::Tree, ControlType::Tree),
+        (Role::TreeItem, ControlType::TreeItem),
+        (Role::Table, ControlType::Table),
+        (Role::Row, ControlType::DataItem),
+        (Role::Cell, ControlType::Custom),
+        (Role::ScrollView, ControlType::Pane),
+        (Role::Image, ControlType::Image),
+        (Role::Link, ControlType::Hyperlink),
+        (Role::Menu, ControlType::Menu),
+        (Role::MenuItem, ControlType::MenuItem),
+        (Role::Main, ControlType::Group),
+        (Role::Spacer, ControlType::Custom),
+    ];
 
     #[test]
-    fn intrinsic_tags_map_to_control_types() {
-        assert_eq!(control_type("button", None), ControlType::Button);
-        assert_eq!(control_type("text-input", None), ControlType::Edit);
+    fn every_registered_role_has_exactly_one_control_type() {
+        for entry in ROLES {
+            let role = entry.value();
+            let expected = ROLE_CONTROL_TYPES
+                .iter()
+                .find(|(candidate, _)| *candidate == role)
+                .map(|(_, control)| *control)
+                .unwrap_or_else(|| panic!("role `{}` has no expected ControlType", entry.name()));
+            assert_eq!(role_control_type(role), expected, "role `{}`", entry.name());
+        }
         assert_eq!(
-            control_type("view", Some("listitem")),
-            ControlType::ListItem
+            ROLE_CONTROL_TYPES.len(),
+            ROLES.len(),
+            "the expected table covers every registered role exactly once"
         );
-        assert_eq!(control_type("canvas", None), ControlType::Custom);
+    }
+
+    #[test]
+    fn intrinsic_tags_keep_their_control_types() {
+        for (tag, expected) in [
+            ("button", ControlType::Button),
+            ("checkbox", ControlType::CheckBox),
+            ("text-input", ControlType::Edit),
+            ("text", ControlType::Text),
+            ("form", ControlType::Group),
+            ("view", ControlType::Group),
+        ] {
+            let element = element(tag, Vec::new(), SnapshotSemantics::default());
+            assert_eq!(control_type(&element), expected, "tag `{tag}`");
+        }
+        let unknown = element("canvas", Vec::new(), SnapshotSemantics::default());
+        assert_eq!(control_type(&unknown), ControlType::Custom);
+    }
+
+    #[test]
+    fn an_explicit_typed_role_overrides_the_intrinsic_default() {
+        let dialog = element("view", Vec::new(), role_semantics("dialog"));
+        assert_eq!(control_type(&dialog), ControlType::Pane);
+        let toolbar = element("view", Vec::new(), role_semantics("toolbar"));
+        assert_eq!(control_type(&toolbar), ControlType::ToolBar);
+        let heading = element("text", Vec::new(), role_semantics("heading"));
+        assert_eq!(control_type(&heading), ControlType::Text);
+    }
+
+    #[test]
+    fn hand_built_legacy_roles_use_the_same_registry() {
+        let legacy_dialog = element(
+            "view",
+            vec![legacy_role_attr("dialog")],
+            SnapshotSemantics::default(),
+        );
+        assert_eq!(control_type(&legacy_dialog), ControlType::Pane);
+        let legacy_tree_item = element(
+            "view",
+            vec![legacy_role_attr("treeitem")],
+            SnapshotSemantics::default(),
+        );
+        assert_eq!(control_type(&legacy_tree_item), ControlType::TreeItem);
+    }
+
+    #[test]
+    fn unknown_legacy_roles_fall_back_to_the_intrinsic_default() {
+        let unknown_view = element(
+            "view",
+            vec![legacy_role_attr("marquee")],
+            SnapshotSemantics::default(),
+        );
+        assert_eq!(control_type(&unknown_view), ControlType::Group);
+        let unknown_button = element(
+            "button",
+            vec![legacy_role_attr("marquee")],
+            SnapshotSemantics::default(),
+        );
+        assert_eq!(control_type(&unknown_button), ControlType::Button);
+    }
+
+    #[test]
+    fn typed_semantics_win_over_a_stale_legacy_attr() {
+        let element = element(
+            "view",
+            vec![legacy_role_attr("tree")],
+            role_semantics("dialog"),
+        );
+        assert_eq!(control_type(&element), ControlType::Pane);
+    }
+
+    #[test]
+    fn spacer_roles_are_mapped_explicitly_even_though_the_tree_skips_them() {
+        assert_eq!(role_control_type(Role::Spacer), ControlType::Custom);
+        let spacer = element(
+            "view",
+            vec![legacy_role_attr("spacer")],
+            SnapshotSemantics::default(),
+        );
+        assert_eq!(super::semantic_role(&spacer), Some(Role::Spacer));
     }
 }

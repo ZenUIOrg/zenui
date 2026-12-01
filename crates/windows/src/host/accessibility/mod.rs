@@ -49,16 +49,22 @@ use windows::Win32::UI::Accessibility::{
     NavigateDirection_PreviousSibling, ProviderOptions, ProviderOptions_ServerSideProvider,
     ToggleState, ToggleState_Off, ToggleState_On, UIA_AutomationIdPropertyId,
     UIA_BoundingRectanglePropertyId, UIA_ButtonControlTypeId, UIA_CheckBoxControlTypeId,
-    UIA_ClassNamePropertyId, UIA_ControlTypePropertyId, UIA_CustomControlTypeId,
-    UIA_E_ELEMENTNOTAVAILABLE, UIA_E_INVALIDOPERATION, UIA_E_NOTSUPPORTED, UIA_EditControlTypeId,
-    UIA_FrameworkIdPropertyId, UIA_GroupControlTypeId, UIA_HasKeyboardFocusPropertyId,
-    UIA_InvokePatternId, UIA_IsContentElementPropertyId, UIA_IsControlElementPropertyId,
-    UIA_IsEnabledPropertyId, UIA_IsKeyboardFocusablePropertyId, UIA_IsOffscreenPropertyId,
-    UIA_ListControlTypeId, UIA_ListItemControlTypeId, UIA_NamePropertyId,
-    UIA_NativeWindowHandlePropertyId, UIA_ProcessIdPropertyId, UIA_ProviderDescriptionPropertyId,
-    UIA_ScrollPatternId, UIA_TextControlTypeId, UIA_TextPatternId, UIA_TogglePatternId,
-    UIA_ToggleToggleStatePropertyId, UIA_ToolBarControlTypeId, UIA_ValuePatternId,
-    UIA_WindowControlTypeId, UiaAppendRuntimeId, UiaHostProviderFromHwnd, UiaRect,
+    UIA_ClassNamePropertyId, UIA_ComboBoxControlTypeId, UIA_ControlTypePropertyId,
+    UIA_CustomControlTypeId, UIA_DataItemControlTypeId, UIA_E_ELEMENTNOTAVAILABLE,
+    UIA_E_INVALIDOPERATION, UIA_E_NOTSUPPORTED, UIA_EditControlTypeId, UIA_FrameworkIdPropertyId,
+    UIA_GroupControlTypeId, UIA_HasKeyboardFocusPropertyId, UIA_HyperlinkControlTypeId,
+    UIA_ImageControlTypeId, UIA_InvokePatternId, UIA_IsContentElementPropertyId,
+    UIA_IsControlElementPropertyId, UIA_IsEnabledPropertyId, UIA_IsKeyboardFocusablePropertyId,
+    UIA_IsOffscreenPropertyId, UIA_ListControlTypeId, UIA_ListItemControlTypeId,
+    UIA_MenuControlTypeId, UIA_MenuItemControlTypeId, UIA_NamePropertyId,
+    UIA_NativeWindowHandlePropertyId, UIA_PaneControlTypeId, UIA_ProcessIdPropertyId,
+    UIA_ProgressBarControlTypeId, UIA_ProviderDescriptionPropertyId, UIA_RadioButtonControlTypeId,
+    UIA_ScrollPatternId, UIA_SeparatorControlTypeId, UIA_SliderControlTypeId,
+    UIA_StatusBarControlTypeId, UIA_TabControlTypeId, UIA_TabItemControlTypeId,
+    UIA_TableControlTypeId, UIA_TextControlTypeId, UIA_TextPatternId, UIA_TogglePatternId,
+    UIA_ToggleToggleStatePropertyId, UIA_ToolBarControlTypeId, UIA_ToolTipControlTypeId,
+    UIA_TreeControlTypeId, UIA_TreeItemControlTypeId, UIA_ValuePatternId, UIA_WindowControlTypeId,
+    UiaAppendRuntimeId, UiaHostProviderFromHwnd, UiaRect,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::IsWindowEnabled;
 use windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow;
@@ -1043,6 +1049,24 @@ fn uia_id(control: ControlType) -> i32 {
         ControlType::CheckBox => UIA_CheckBoxControlTypeId,
         ControlType::Edit => UIA_EditControlTypeId,
         ControlType::Custom => UIA_CustomControlTypeId,
+        ControlType::RadioButton => UIA_RadioButtonControlTypeId,
+        ControlType::ComboBox => UIA_ComboBoxControlTypeId,
+        ControlType::Tab => UIA_TabControlTypeId,
+        ControlType::TabItem => UIA_TabItemControlTypeId,
+        ControlType::Pane => UIA_PaneControlTypeId,
+        ControlType::ToolTip => UIA_ToolTipControlTypeId,
+        ControlType::ProgressBar => UIA_ProgressBarControlTypeId,
+        ControlType::Slider => UIA_SliderControlTypeId,
+        ControlType::Tree => UIA_TreeControlTypeId,
+        ControlType::TreeItem => UIA_TreeItemControlTypeId,
+        ControlType::Table => UIA_TableControlTypeId,
+        ControlType::DataItem => UIA_DataItemControlTypeId,
+        ControlType::Hyperlink => UIA_HyperlinkControlTypeId,
+        ControlType::Menu => UIA_MenuControlTypeId,
+        ControlType::MenuItem => UIA_MenuItemControlTypeId,
+        ControlType::Separator => UIA_SeparatorControlTypeId,
+        ControlType::StatusBar => UIA_StatusBarControlTypeId,
+        ControlType::Image => UIA_ImageControlTypeId,
     };
     id.0
 }
@@ -1243,5 +1267,47 @@ mod tests {
             ScrollGeometry::new(0.0, 0.0, 0, 0).vertical_view_size(),
             100.0,
         );
+    }
+
+    #[test]
+    fn every_control_type_maps_to_its_uia_control_type_id() {
+        let mappings = [
+            (ControlType::Window, UIA_WindowControlTypeId),
+            (ControlType::Group, UIA_GroupControlTypeId),
+            (ControlType::ToolBar, UIA_ToolBarControlTypeId),
+            (ControlType::List, UIA_ListControlTypeId),
+            (ControlType::ListItem, UIA_ListItemControlTypeId),
+            (ControlType::Text, UIA_TextControlTypeId),
+            (ControlType::Button, UIA_ButtonControlTypeId),
+            (ControlType::CheckBox, UIA_CheckBoxControlTypeId),
+            (ControlType::Edit, UIA_EditControlTypeId),
+            (ControlType::Custom, UIA_CustomControlTypeId),
+            (ControlType::RadioButton, UIA_RadioButtonControlTypeId),
+            (ControlType::ComboBox, UIA_ComboBoxControlTypeId),
+            (ControlType::Tab, UIA_TabControlTypeId),
+            (ControlType::TabItem, UIA_TabItemControlTypeId),
+            (ControlType::Pane, UIA_PaneControlTypeId),
+            (ControlType::ToolTip, UIA_ToolTipControlTypeId),
+            (ControlType::ProgressBar, UIA_ProgressBarControlTypeId),
+            (ControlType::Slider, UIA_SliderControlTypeId),
+            (ControlType::Tree, UIA_TreeControlTypeId),
+            (ControlType::TreeItem, UIA_TreeItemControlTypeId),
+            (ControlType::Table, UIA_TableControlTypeId),
+            (ControlType::DataItem, UIA_DataItemControlTypeId),
+            (ControlType::Hyperlink, UIA_HyperlinkControlTypeId),
+            (ControlType::Menu, UIA_MenuControlTypeId),
+            (ControlType::MenuItem, UIA_MenuItemControlTypeId),
+            (ControlType::Separator, UIA_SeparatorControlTypeId),
+            (ControlType::StatusBar, UIA_StatusBarControlTypeId),
+            (ControlType::Image, UIA_ImageControlTypeId),
+        ];
+        assert_eq!(
+            mappings.len(),
+            28,
+            "each ControlType has exactly one UIA id"
+        );
+        for (control, expected) in mappings {
+            assert_eq!(uia_id(control), expected.0, "control {control:?}");
+        }
     }
 }

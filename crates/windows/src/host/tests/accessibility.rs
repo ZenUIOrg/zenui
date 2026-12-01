@@ -3,6 +3,11 @@
 use super::support::*;
 use super::*;
 use crate::host::accessibility::commit_scene;
+use windows::Win32::UI::Accessibility::{
+    UIA_ButtonControlTypeId, UIA_ControlTypePropertyId, UIA_CustomControlTypeId,
+    UIA_DataItemControlTypeId, UIA_HyperlinkControlTypeId, UIA_PaneControlTypeId,
+    UIA_TabItemControlTypeId, UIA_TreeItemControlTypeId,
+};
 
 #[test]
 fn uia_scroll_percent_rounds_to_the_nearest_pixel_and_clamps() {
@@ -279,6 +284,100 @@ fn accessibility_tree_maps_roles_names_and_states() {
     let bounds = tree.bounds(form, (0, 0));
     let logical = tree.logical_rect(form);
     assert!((bounds.width - f64::from(logical.width) * f64::from(tree.scale())).abs() < 0.01);
+}
+
+#[component]
+fn UiaControlTypeProbe() -> MountResult<MountPlan> {
+    view! {
+        <view role="main">
+            <view role="dialog" aria:label="Dialog row" />
+            <view role="tree" aria:label="Tree row">
+                <view role="treeitem" aria:label="Tree row item" />
+            </view>
+            <view role="tablist" aria:label="Tab strip">
+                <view role="tab" aria:label="Tab one" />
+            </view>
+            <view role="table" aria:label="Table row">
+                <view role="row" aria:label="Data row">
+                    <view role="cell" aria:label="Data cell" />
+                </view>
+            </view>
+            <view role="menu" aria:label="Menu row">
+                <view role="menuitem" aria:label="Menu command" />
+            </view>
+            <view role="status" aria:label="Status row" />
+            <view role="image" aria:label="Logo row" />
+            <view role="link" aria:label="Link row" />
+            <view role="switch" aria:label="Switch row" />
+            <view role="progressbar" aria:label="Progress row" />
+            <view role="separator" aria:label="Separator row" />
+            <view role="scrollview" aria:label="Scroll row" />
+        </view>
+    }
+}
+
+#[test]
+fn typed_roles_map_to_uia_control_types_through_providers() {
+    let mut runtime = Runtime::new();
+    runtime
+        .declare_windows(|catalog| {
+            catalog.window(WindowSpec::new(MAIN).primary().sized(480, 360), |_| {
+                view! { <UiaControlTypeProbe /> }
+            })?;
+            Ok(())
+        })
+        .expect("declare the control type probe window");
+    runtime.show(MAIN).expect("show the probe window");
+    let mut host = Host::open(runtime, HostConfig::hidden()).expect("open the probe host");
+    host.render().expect("render the probe window");
+
+    let tree = host.accessibility_tree(MAIN).expect("published tree");
+    for (name, expected) in [
+        ("Dialog row", ControlType::Pane),
+        ("Tree row", ControlType::Tree),
+        ("Tree row item", ControlType::TreeItem),
+        ("Tab strip", ControlType::Tab),
+        ("Tab one", ControlType::TabItem),
+        ("Table row", ControlType::Table),
+        ("Data row", ControlType::DataItem),
+        ("Data cell", ControlType::Custom),
+        ("Menu row", ControlType::Menu),
+        ("Menu command", ControlType::MenuItem),
+        ("Status row", ControlType::StatusBar),
+        ("Logo row", ControlType::Image),
+        ("Link row", ControlType::Hyperlink),
+        ("Switch row", ControlType::Button),
+        ("Progress row", ControlType::ProgressBar),
+        ("Separator row", ControlType::Separator),
+        ("Scroll row", ControlType::Pane),
+    ] {
+        assert_eq!(
+            tree.find_name(name).map(|node| node.control_type()),
+            Some(expected),
+            "{name}"
+        );
+    }
+
+    let root = root_fragment(&mut host);
+    for (name, expected) in [
+        ("Dialog row", UIA_PaneControlTypeId),
+        ("Tree row item", UIA_TreeItemControlTypeId),
+        ("Tab one", UIA_TabItemControlTypeId),
+        ("Data row", UIA_DataItemControlTypeId),
+        ("Data cell", UIA_CustomControlTypeId),
+        ("Switch row", UIA_ButtonControlTypeId),
+        ("Link row", UIA_HyperlinkControlTypeId),
+    ] {
+        let provider = provider_named(&root, name);
+        assert_eq!(uia_control_type_id(&provider), expected.0, "{name}");
+    }
+}
+
+fn uia_control_type_id(provider: &IRawElementProviderSimple) -> i32 {
+    let variant = unsafe { provider.GetPropertyValue(UIA_ControlTypePropertyId) }
+        .expect("control type property");
+    // 安全：provider 把 ControlType 返回为 VT_I4。
+    unsafe { variant.Anonymous.Anonymous.Anonymous.lVal }
 }
 
 #[test]
