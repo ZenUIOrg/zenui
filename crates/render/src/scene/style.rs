@@ -66,6 +66,16 @@ pub struct ResolvedStyle {
     /// 每边声明的边框宽度，顺序为上、右、下、左；`None` 表示沿用 intrinsic。
     border_widths: [Option<f32>; 4],
     border_style: BorderStyle,
+    /// 外轮廓宽度（逻辑点）；0 表示不绘制。
+    outline_width: f32,
+    /// 外轮廓颜色；`None` 表示使用调色板的 ring 颜色。
+    outline_color: Option<Color>,
+    /// 外轮廓与边框盒之间的间隙（逻辑点）。
+    outline_offset: f32,
+    /// 声明的外轮廓圆角（逻辑点）；`None` 表示跟随元素圆角外扩。
+    outline_radius: Option<f32>,
+    /// 外轮廓圆角是否取环带较短边的一半；与 [`Self::outline_radius`] 互斥。
+    outline_radius_full: bool,
     radius: f32,
     radius_full: bool,
     opacity: f32,
@@ -90,6 +100,11 @@ impl ResolvedStyle {
             border_color: None,
             border_widths: [None; 4],
             border_style: BorderStyle::Solid,
+            outline_width: 0.0,
+            outline_color: None,
+            outline_offset: 0.0,
+            outline_radius: None,
+            outline_radius_full: false,
             radius: 0.0,
             radius_full: false,
             opacity: 1.0,
@@ -137,6 +152,33 @@ impl ResolvedStyle {
     /// 边框绘制样式；`None` 不绘制任何边框。
     pub const fn border_style(self) -> BorderStyle {
         self.border_style
+    }
+
+    /// 外轮廓宽度（逻辑点）；0 表示不绘制。
+    ///
+    /// 外轮廓不参与布局，也不改变元素矩形、命中测试或辅助功能边界。
+    pub const fn outline_width(self) -> f32 {
+        self.outline_width
+    }
+
+    /// 外轮廓颜色；`None` 表示绘制使用调色板的 ring 颜色。
+    pub const fn outline_color(self) -> Option<Color> {
+        self.outline_color
+    }
+
+    /// 外轮廓与边框盒之间的间隙（逻辑点）。
+    pub const fn outline_offset(self) -> f32 {
+        self.outline_offset
+    }
+
+    /// 声明的外轮廓圆角半径（逻辑点）；`None` 表示跟随元素圆角外扩。
+    pub const fn outline_radius(self) -> Option<f32> {
+        self.outline_radius
+    }
+
+    /// 外轮廓圆角是否取环带较短边的一半；与 [`Self::outline_radius`] 互斥。
+    pub const fn is_outline_radius_full(self) -> bool {
+        self.outline_radius_full
     }
 
     /// 圆角半径（逻辑点）；只影响绘制，不裁剪子节点或命中区域。
@@ -358,10 +400,13 @@ fn resolve_token(
             | Property::InsetTop
             | Property::InsetRight
             | Property::InsetBottom
-            | Property::InsetLeft,
+            | Property::InsetLeft
+            | Property::OutlineOffset,
             TokenValue::Spacing(points),
         ) => StyleValue::Points(points),
-        (Property::Radius, TokenValue::Radius(value)) => StyleValue::Radius(value),
+        (Property::Radius | Property::OutlineRadius, TokenValue::Radius(value)) => {
+            StyleValue::Radius(value)
+        }
         (Property::ZIndex, TokenValue::ZLayer(layer)) => StyleValue::ZIndex(layer),
         (Property::FontSize, TokenValue::FontSize(points)) => StyleValue::Points(points),
         (Property::FontWeight, TokenValue::FontWeight(weight)) => StyleValue::Weight(weight),
@@ -372,11 +417,15 @@ fn resolve_token(
             | Property::BorderRight
             | Property::BorderBottom
             | Property::BorderLeft
-            | Property::IconStroke,
+            | Property::IconStroke
+            | Property::OutlineWidth,
             TokenValue::BorderWidth(points),
         ) => StyleValue::Points(points),
         (
-            Property::Background | Property::TextColor | Property::BorderColor,
+            Property::Background
+            | Property::TextColor
+            | Property::BorderColor
+            | Property::OutlineColor,
             TokenValue::Color(color),
         ) => StyleValue::Color(Color::Literal(color)),
         _ => {
@@ -545,6 +594,27 @@ fn apply_declaration(
         }
         (Property::BorderStyle, StyleValue::BorderStyle(style_value)) => {
             resolved.border_style = style_value;
+        }
+        (Property::OutlineWidth, StyleValue::Points(points)) => {
+            resolved.outline_width = points as f32;
+        }
+        (Property::OutlineColor, StyleValue::Color(color)) => {
+            resolved.outline_color = Some(color);
+        }
+        (Property::OutlineOffset, StyleValue::Points(points)) => {
+            resolved.outline_offset = points as f32;
+        }
+        (Property::OutlineRadius, StyleValue::Points(points)) => {
+            resolved.outline_radius = Some(points as f32);
+            resolved.outline_radius_full = false;
+        }
+        (Property::OutlineRadius, StyleValue::Radius(RadiusValue::Points(points))) => {
+            resolved.outline_radius = Some(points as f32);
+            resolved.outline_radius_full = false;
+        }
+        (Property::OutlineRadius, StyleValue::Radius(RadiusValue::Full)) => {
+            resolved.outline_radius = None;
+            resolved.outline_radius_full = true;
         }
         (Property::Radius, StyleValue::Points(points)) => {
             resolved.radius = points as f32;

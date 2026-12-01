@@ -64,6 +64,10 @@ pub struct RenderPalette {
     pub danger: [u8; 4],
     /// 悬停时的危险色。
     pub danger_hover: [u8; 4],
+    /// 焦点环的默认颜色；`outline` 未声明颜色时使用。
+    pub ring: [u8; 4],
+    /// 焦点环外沿的颜色。
+    pub ring_border: [u8; 4],
     /// selection 高亮。
     pub selection: [u8; 4],
     /// caret。
@@ -100,6 +104,7 @@ impl RenderPalette {
     /// | `border` | `color.border` |
     /// | `accent` / `accent_hover` / `accent_pressed` | `color.primary` / `color.primary-hover` / `color.primary-pressed` |
     /// | `danger` / `danger_hover` | `color.destructive` / `color.destructive-hover` |
+    /// | `ring` / `ring_border` | `color.ring` / `color.ring-border` |
     ///
     /// 没有独立 token 的字段由基础 token 按文档化的 alpha 派生：
     ///
@@ -134,6 +139,8 @@ impl RenderPalette {
             accent_pressed: color(ColorToken::PrimaryPressed)?,
             danger: color(ColorToken::Destructive)?,
             danger_hover: color(ColorToken::DestructiveHover)?,
+            ring: color(ColorToken::Ring)?,
+            ring_border: color(ColorToken::RingBorder)?,
             selection: with_alpha(color(ColorToken::Primary)?, SELECTION_ALPHA),
             caret: color(ColorToken::Foreground)?,
             scrollbar_track: match theme.mode() {
@@ -451,6 +458,8 @@ mod tests {
         assert_eq!(palette.accent_pressed, COLORS.highlight);
         assert_eq!(palette.danger, COLORS.highlight);
         assert_eq!(palette.danger_hover, COLORS.highlight);
+        assert_eq!(palette.ring, COLORS.highlight);
+        assert_eq!(palette.ring_border, COLORS.highlight);
         assert_eq!(palette.text, COLORS.window_text);
         assert_eq!(palette.text_muted, COLORS.gray_text);
         assert_eq!(palette.text_inverse, COLORS.highlight_text);
@@ -521,6 +530,8 @@ mod tests {
         set(ColorToken::PrimaryForeground, [16, 17, 18, 255]);
         set(ColorToken::Destructive, [17, 18, 19, 255]);
         set(ColorToken::DestructiveHover, [18, 19, 20, 255]);
+        set(ColorToken::Ring, [19, 20, 21, 255]);
+        set(ColorToken::RingBorder, [20, 21, 22, 255]);
 
         let palette = RenderPalette::from_theme(&theme).expect("every mapped token is set");
         assert_eq!(theme.mode(), ThemeMode::Custom);
@@ -528,6 +539,8 @@ mod tests {
         assert_eq!(palette.surface, [2, 2, 2, 255]);
         assert_eq!(palette.control, [7, 8, 9, 255]);
         assert_eq!(palette.text, [4, 5, 6, 255]);
+        assert_eq!(palette.ring, [19, 20, 21, 255]);
+        assert_eq!(palette.ring_border, [20, 21, 22, 255]);
         assert_eq!(palette.selection, [13, 14, 15, 80]);
         assert_eq!(palette.caret, [4, 5, 6, 255]);
         assert_eq!(palette.scrollbar_track, [4, 5, 6, 28]);

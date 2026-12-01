@@ -104,6 +104,18 @@ pub enum Property {
     BorderLeft,
     /// 边框绘制样式。
     BorderStyle,
+    /// 焦点环或装饰性外轮廓的宽度。
+    ///
+    /// 外轮廓绘制在边框盒之外，不占布局空间，也不改变命中与辅助功能边界；
+    /// 状态变体可以设置它，因此 `focus-visible:` 能在不移动任何元素的前提下
+    /// 显示焦点环。
+    OutlineWidth,
+    /// 外轮廓颜色。
+    OutlineColor,
+    /// 外轮廓与边框盒之间的间隙。
+    OutlineOffset,
+    /// 外轮廓的圆角半径；未声明时跟随元素圆角并按间隙与宽度外扩。
+    OutlineRadius,
     /// 圆角半径。
     Radius,
     /// 整体不透明度。
@@ -145,6 +157,10 @@ impl Property {
                 | Self::BorderBottom
                 | Self::BorderLeft
                 | Self::BorderStyle
+                | Self::OutlineWidth
+                | Self::OutlineColor
+                | Self::OutlineOffset
+                | Self::OutlineRadius
                 | Self::Radius
                 | Self::Opacity
                 | Self::MirrorInRtl
@@ -742,6 +758,27 @@ fn parse_token(token: &str) -> Result<Vec<StyleDeclaration>, &'static str> {
         ),
         "border-default" => push_color(&mut push, Property::BorderColor, ColorToken::Border),
         "border-accent" => push_color(&mut push, Property::BorderColor, ColorToken::Primary),
+        "outline" => push_outline_width(&mut push, BorderWidthToken::Thin),
+        "outline-0" => push_outline_width(&mut push, BorderWidthToken::None),
+        "outline-2" => push_outline_width(&mut push, BorderWidthToken::Thick),
+        "outline-default" => push_color(&mut push, Property::OutlineColor, ColorToken::Border),
+        "outline-accent" => push_color(&mut push, Property::OutlineColor, ColorToken::Primary),
+        "outline-ring" => push_color(&mut push, Property::OutlineColor, ColorToken::Ring),
+        "outline-ring-border" => {
+            push_color(&mut push, Property::OutlineColor, ColorToken::RingBorder)
+        }
+        // `ring` 是焦点环的便利写法：一次给出环宽与主题 ring 颜色，
+        // `focus-visible:ring` 因此不需要再配一条颜色声明。
+        "ring" => {
+            push_outline_width(&mut push, BorderWidthToken::Thin);
+            push_color(&mut push, Property::OutlineColor, ColorToken::Ring);
+        }
+        "ring-0" => push_outline_width(&mut push, BorderWidthToken::None),
+        "ring-2" => {
+            push_outline_width(&mut push, BorderWidthToken::Thick);
+            push_color(&mut push, Property::OutlineColor, ColorToken::Ring);
+        }
+        "ring-border" => push_color(&mut push, Property::OutlineColor, ColorToken::RingBorder),
         "rounded-none" => push_radius(&mut push, RadiusToken::None),
         "rounded-sm" => push_radius(&mut push, RadiusToken::Small),
         "rounded-md" => push_radius(&mut push, RadiusToken::Medium),
@@ -867,6 +904,12 @@ fn parse_token(token: &str) -> Result<Vec<StyleDeclaration>, &'static str> {
                 push(Property::InsetBottom, token_value(TokenId::Spacing(step)));
             } else if let Some(step) = spacing(token, "left-")? {
                 push(Property::InsetLeft, token_value(TokenId::Spacing(step)));
+            } else if let Some(step) = spacing(token, "outline-offset-")? {
+                push(Property::OutlineOffset, token_value(TokenId::Spacing(step)));
+            } else if let Some(step) = spacing(token, "ring-offset-")? {
+                push(Property::OutlineOffset, token_value(TokenId::Spacing(step)));
+            } else if let Some(radius) = outline_radius(token)? {
+                push_token(&mut push, Property::OutlineRadius, TokenId::Radius(radius));
             } else {
                 return Err("unknown class token");
             }
@@ -893,6 +936,27 @@ fn push_radius(push: &mut impl FnMut(Property, StyleValue), token: RadiusToken) 
 
 fn push_stroke(push: &mut impl FnMut(Property, StyleValue), token: BorderWidthToken) {
     push_token(push, Property::IconStroke, TokenId::BorderWidth(token));
+}
+
+fn push_outline_width(push: &mut impl FnMut(Property, StyleValue), token: BorderWidthToken) {
+    push_token(push, Property::OutlineWidth, TokenId::BorderWidth(token));
+}
+
+/// 解析 `outline-radius-<step>`；半径刻度与元素圆角共用。
+fn outline_radius(token: &str) -> Result<Option<RadiusToken>, &'static str> {
+    let Some(step) = token.strip_prefix("outline-radius-") else {
+        return Ok(None);
+    };
+    let token = match step {
+        "none" => RadiusToken::None,
+        "sm" => RadiusToken::Small,
+        "md" => RadiusToken::Medium,
+        "lg" => RadiusToken::Large,
+        "xl" => RadiusToken::XLarge,
+        "full" => RadiusToken::Full,
+        _ => return Err("unknown outline radius step"),
+    };
+    Ok(Some(token))
 }
 
 fn push_layer(push: &mut impl FnMut(Property, StyleValue), token: ZLayerToken) {
@@ -1255,6 +1319,110 @@ mod tests {
             StyleValue::Points(1),
             "stroke reads the border-width token scale"
         );
+    }
+
+    #[test]
+    fn outline_and_ring_utilities_map_to_tokens() {
+        let parsed = parse_class_literal(
+            "outline outline-0 outline-2 outline-default outline-accent outline-ring \
+             outline-ring-border outline-offset-2 outline-radius-lg ring ring-0 ring-2 ring-border",
+        )
+        .expect("parse");
+        assert_eq!(
+            parsed,
+            vec![
+                token(
+                    Property::OutlineWidth,
+                    TokenId::BorderWidth(BorderWidthToken::Thin)
+                ),
+                token(
+                    Property::OutlineWidth,
+                    TokenId::BorderWidth(BorderWidthToken::None)
+                ),
+                token(
+                    Property::OutlineWidth,
+                    TokenId::BorderWidth(BorderWidthToken::Thick)
+                ),
+                token(Property::OutlineColor, TokenId::Color(ColorToken::Border)),
+                token(Property::OutlineColor, TokenId::Color(ColorToken::Primary)),
+                token(Property::OutlineColor, TokenId::Color(ColorToken::Ring)),
+                token(
+                    Property::OutlineColor,
+                    TokenId::Color(ColorToken::RingBorder)
+                ),
+                token(
+                    Property::OutlineOffset,
+                    TokenId::Spacing(SpacingToken::Step2)
+                ),
+                token(Property::OutlineRadius, TokenId::Radius(RadiusToken::Large)),
+                token(
+                    Property::OutlineWidth,
+                    TokenId::BorderWidth(BorderWidthToken::Thin)
+                ),
+                token(Property::OutlineColor, TokenId::Color(ColorToken::Ring)),
+                token(
+                    Property::OutlineWidth,
+                    TokenId::BorderWidth(BorderWidthToken::None)
+                ),
+                token(
+                    Property::OutlineWidth,
+                    TokenId::BorderWidth(BorderWidthToken::Thick)
+                ),
+                token(Property::OutlineColor, TokenId::Color(ColorToken::Ring)),
+                token(
+                    Property::OutlineColor,
+                    TokenId::Color(ColorToken::RingBorder)
+                ),
+            ]
+        );
+        let theme = Theme::light();
+        assert_eq!(
+            resolve(parsed[0].value(), &theme),
+            StyleValue::Points(1),
+            "outline width uses the border-width scale"
+        );
+        assert_eq!(
+            resolve(parsed[7].value(), &theme),
+            StyleValue::Points(8),
+            "outline offset uses the spacing scale"
+        );
+        assert_eq!(
+            resolve(parsed[8].value(), &theme),
+            StyleValue::Radius(RadiusValue::Points(10)),
+            "outline radius uses the radius scale"
+        );
+        assert_eq!(
+            resolve(parsed[5].value(), &theme),
+            StyleValue::Color(Color::Literal([37, 99, 235, 255])),
+            "outline-ring resolves the ring token through the theme"
+        );
+    }
+
+    #[test]
+    fn outline_state_variants_are_paint_and_bad_steps_are_errors() {
+        let parsed = parse_class_literal(
+            "focus-visible:ring focus-visible:outline-offset-2 focus:outline-ring-border",
+        )
+        .expect("outline is paint");
+        assert_eq!(
+            parsed
+                .iter()
+                .map(|declaration| declaration.condition())
+                .collect::<Vec<_>>(),
+            vec![
+                Condition::FocusVisible,
+                Condition::FocusVisible,
+                Condition::FocusVisible,
+                Condition::Focus,
+            ],
+            "ring expands to width and color declarations under the same condition"
+        );
+        let offset = parse_class_literal("outline-offset-5").expect_err("bad offset step");
+        assert_eq!(offset[0].message(), "unknown spacing step");
+        let radius = parse_class_literal("outline-radius-huge").expect_err("bad radius step");
+        assert_eq!(radius[0].message(), "unknown outline radius step");
+        let literal = parse_class_literal("outline-[3px]").expect_err("hardcoded width");
+        assert_eq!(literal[0].message(), "unknown class token");
     }
 
     #[test]
