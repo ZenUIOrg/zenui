@@ -63,11 +63,10 @@ use windows::Win32::UI::Accessibility::{
 use windows::Win32::UI::Input::KeyboardAndMouse::IsWindowEnabled;
 use windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow;
 use windows::core::{BOOL, BSTR, Error, HRESULT, PCWSTR, Result as WinResult, implement};
-use zenui_presentation::{
-    NodeId, PresentationSnapshot, SnapshotAction, SnapshotActions, SnapshotAttr, SnapshotElement,
-    SnapshotNode,
-};
-use zenui_render::{DecorationKind, Rect, Scene, Viewport};
+use zenui_presentation::{NodeId, PresentationSnapshot, SnapshotAction, SnapshotActions};
+use zenui_render::accessibility;
+pub use zenui_render::accessibility::{ControlType, ScrollGeometry, TextGeometry};
+use zenui_render::{Rect, Scene};
 use zenui_runtime::ActivationId;
 
 pub(in crate::host) use self::bridge::commit_scene;
@@ -109,114 +108,6 @@ pub struct AccessibleNode {
     rect: Rect,
     parent: Option<usize>,
     children: Vec<usize>,
-}
-
-/// 文本输入在本次发布中的选区与几何。
-///
-/// 偏移按已提交值的字符数计；`preedit` 不属于文档，也不参与这里的范围。
-/// 没有 selection 时折叠在 caret；运行时也可能记录折叠的 `(n, n)`。
-/// 组合期间 caret 记录被替换区间的终点，selection 为空。
-#[derive(Debug)]
-pub(crate) struct TextGeometry {
-    caret: usize,
-    selection: Option<(usize, usize)>,
-    caret_rect: Option<Rect>,
-    selection_rects: Vec<Rect>,
-}
-
-impl TextGeometry {
-    pub(crate) const fn caret(&self) -> usize {
-        self.caret
-    }
-
-    pub(crate) const fn selection(&self) -> Option<(usize, usize)> {
-        self.selection
-    }
-
-    pub(crate) const fn caret_rect(&self) -> Option<Rect> {
-        self.caret_rect
-    }
-
-    pub(crate) fn selection_rects(&self) -> &[Rect] {
-        &self.selection_rects
-    }
-}
-
-/// 发布树对应的垂直滚动几何。
-///
-/// 高度是场景的逻辑像素；`offset` 是场景已经夹取后的实际偏移，`max_offset`
-/// 是同一场景计算的 `max(0, content - viewport)`。UIA 百分比由这两个值派生，
-/// 不在 provider 线程重新布局。
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub(crate) struct ScrollGeometry {
-    viewport_height: f32,
-    content_height: f32,
-    offset: i32,
-    max_offset: i32,
-}
-
-impl ScrollGeometry {
-    pub(crate) const fn new(
-        viewport_height: f32,
-        content_height: f32,
-        offset: i32,
-        max_offset: i32,
-    ) -> Self {
-        Self {
-            viewport_height,
-            content_height,
-            offset,
-            max_offset,
-        }
-    }
-
-    pub(crate) const fn max_offset(&self) -> i32 {
-        self.max_offset
-    }
-
-    pub(crate) const fn vertically_scrollable(&self) -> bool {
-        self.max_offset() > 0
-    }
-
-    /// 视口占内容高度的百分比；内容不高于视口时封顶为 100。
-    pub(crate) fn vertical_view_size(&self) -> f64 {
-        if self.content_height <= 0.0 {
-            return 100.0;
-        }
-        (f64::from(self.viewport_height) / f64::from(self.content_height) * 100.0).clamp(0.0, 100.0)
-    }
-
-    /// 已应用偏移占最大偏移的百分比；内容不可滚动时没有 UIA 滚动百分比。
-    pub(crate) fn vertical_scroll_percent(&self) -> Option<f64> {
-        (self.max_offset > 0).then(|| {
-            (f64::from(self.offset) / f64::from(self.max_offset) * 100.0).clamp(0.0, 100.0)
-        })
-    }
-}
-
-/// UIA 控制类型中本框架使用的最小子集。
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum ControlType {
-    /// 窗口根。
-    Window,
-    /// 分组容器。
-    Group,
-    /// 工具栏。
-    ToolBar,
-    /// 列表容器。
-    List,
-    /// 列表项。
-    ListItem,
-    /// 只读文本。
-    Text,
-    /// 按钮。
-    Button,
-    /// 复选框。
-    CheckBox,
-    /// 文本输入。
-    Edit,
-    /// 没有映射的标签。
-    Custom,
 }
 
 /// 物理像素屏幕矩形；成员为 UIA `double` 语义。
@@ -936,7 +827,7 @@ impl IRawElementProviderSimple_Impl for ZenProvider_Impl {
             return Ok(bstr_variant(&node.automation_id));
         }
         if propertyid == UIA_ControlTypePropertyId {
-            return Ok(i32_variant(node.control_type.uia_id()));
+            return Ok(i32_variant(uia_id(node.control_type)));
         }
         if propertyid == UIA_ClassNamePropertyId {
             return Ok(bstr_variant(node.tag));
@@ -1140,22 +1031,20 @@ impl IRawElementProviderFragmentRoot_Impl for ZenProvider_Impl {
     }
 }
 
-impl ControlType {
-    fn uia_id(self) -> i32 {
-        let id = match self {
-            Self::Window => UIA_WindowControlTypeId,
-            Self::Group => UIA_GroupControlTypeId,
-            Self::ToolBar => UIA_ToolBarControlTypeId,
-            Self::List => UIA_ListControlTypeId,
-            Self::ListItem => UIA_ListItemControlTypeId,
-            Self::Text => UIA_TextControlTypeId,
-            Self::Button => UIA_ButtonControlTypeId,
-            Self::CheckBox => UIA_CheckBoxControlTypeId,
-            Self::Edit => UIA_EditControlTypeId,
-            Self::Custom => UIA_CustomControlTypeId,
-        };
-        id.0
-    }
+fn uia_id(control: ControlType) -> i32 {
+    let id = match control {
+        ControlType::Window => UIA_WindowControlTypeId,
+        ControlType::Group => UIA_GroupControlTypeId,
+        ControlType::ToolBar => UIA_ToolBarControlTypeId,
+        ControlType::List => UIA_ListControlTypeId,
+        ControlType::ListItem => UIA_ListItemControlTypeId,
+        ControlType::Text => UIA_TextControlTypeId,
+        ControlType::Button => UIA_ButtonControlTypeId,
+        ControlType::CheckBox => UIA_CheckBoxControlTypeId,
+        ControlType::Edit => UIA_EditControlTypeId,
+        ControlType::Custom => UIA_CustomControlTypeId,
+    };
+    id.0
 }
 
 fn element_not_available() -> Error {
@@ -1253,7 +1142,7 @@ fn safe_array_i32(values: &[i32]) -> WinResult<*mut SAFEARRAY> {
     }
 }
 
-/// 从快照与场景派生一棵只读树。
+/// 从快照与场景派生一棵只读树，并附加 provider 本地运行时 ID。
 pub(crate) fn build_tree(
     snapshot: &PresentationSnapshot,
     scene: &Scene,
@@ -1261,191 +1150,44 @@ pub(crate) fn build_tree(
     window_enabled: bool,
     ids: &mut AccessibilityIds,
 ) -> AccessibilityTree {
-    let viewport = scene.viewport();
-    let mut builder = TreeBuilder {
-        nodes: Vec::new(),
-        by_node: HashMap::new(),
-        scene,
-        window_enabled,
-        focus: snapshot.focus(),
-        ids,
-        viewport,
-        scale: viewport.scale(),
-    };
-    builder.nodes.push(AccessibleNode {
-        node_id: None,
-        runtime_id: None,
-        control_type: ControlType::Window,
-        tag: "ZenUIHostWindow",
-        name: title.to_owned(),
-        automation_id: String::new(),
-        enabled: window_enabled,
-        focusable: false,
-        focused: false,
-        offscreen: false,
-        toggle_state: None,
-        actions: SnapshotActions::default(),
-        value: None,
-        composing: false,
-        text: None,
-        rect: Rect::new(0.0, 0.0, viewport.width(), viewport.height()),
-        parent: None,
-        children: Vec::new(),
-    });
-    for node in snapshot.roots() {
-        if let SnapshotNode::Element(element) = node {
-            builder.push_element(element, 0);
-        }
-    }
-    {
-        let TreeBuilder { by_node, ids, .. } = &mut builder;
-        ids.retain(by_node);
-    }
+    let neutral = accessibility::build(snapshot, scene, title, window_enabled);
+    let mut by_node = HashMap::with_capacity(neutral.node_count());
+    let nodes: Vec<AccessibleNode> = neutral
+        .iter()
+        .enumerate()
+        .map(|(index, node)| {
+            let node_id = node.node_id();
+            if let Some(id) = node_id {
+                by_node.insert(id, index);
+            }
+            AccessibleNode {
+                node_id,
+                runtime_id: node_id.map(|id| ids.id_for(id)),
+                control_type: node.control_type(),
+                tag: node.tag(),
+                name: node.name().to_owned(),
+                automation_id: node.automation_id().to_owned(),
+                enabled: node.enabled(),
+                focusable: node.focusable(),
+                focused: node.focused(),
+                offscreen: node.offscreen(),
+                toggle_state: node.toggle_state(),
+                actions: node.actions(),
+                value: node.value().map(ToOwned::to_owned),
+                composing: node.composing(),
+                text: node.text_geometry().cloned(),
+                rect: node.rect(),
+                parent: node.parent_index(),
+                children: node.child_indices().to_vec(),
+            }
+        })
+        .collect();
+    ids.retain(&by_node);
     AccessibilityTree {
-        nodes: builder.nodes,
-        by_node: builder.by_node,
-        scale: builder.scale,
-        scroll: ScrollGeometry::new(
-            viewport.height(),
-            scene.content_extent().height,
-            scene.scroll_offset(),
-            scene.max_scroll_offset(),
-        ),
-    }
-}
-
-struct TreeBuilder<'a> {
-    nodes: Vec<AccessibleNode>,
-    by_node: HashMap<NodeId, usize>,
-    scene: &'a Scene,
-    window_enabled: bool,
-    focus: Option<NodeId>,
-    ids: &'a mut AccessibilityIds,
-    viewport: Viewport,
-    scale: f32,
-}
-
-impl TreeBuilder<'_> {
-    fn push_element(&mut self, element: &SnapshotElement, parent: usize) {
-        if element.tag() == "view"
-            && element.attr("role").and_then(SnapshotAttr::as_text) == Some("spacer")
-        {
-            self.push_children(element, parent);
-            return;
-        }
-        let id = element.id();
-        let Some(scene_element) = self.scene.node(id) else {
-            self.push_children(element, parent);
-            return;
-        };
-        let role = element.attr("role").and_then(SnapshotAttr::as_text);
-        let control_type = control_type(element.tag(), role);
-        let rect = scene_element.rect();
-        let value = (control_type == ControlType::Edit)
-            .then(|| element.text_value().unwrap_or_default().to_owned());
-        let composing = element
-            .edit()
-            .is_some_and(|edit| edit.composition().is_some());
-        let text = (control_type == ControlType::Edit).then(|| {
-            let edit = element.edit();
-            let composition = edit.and_then(|edit| edit.composition());
-            TextGeometry {
-                // 组合期间 caret 是显示偏移（preedit 末尾）；文档偏移取被替换
-                // 区间的终点，selection 也不指向 preedit。
-                caret: composition
-                    .map_or_else(|| edit.map_or(0, |edit| edit.caret()), |(_, end)| end),
-                selection: if composition.is_some() {
-                    None
-                } else {
-                    edit.and_then(|edit| edit.selection())
-                },
-                caret_rect: self.scene.caret(id),
-                selection_rects: self
-                    .scene
-                    .decorations()
-                    .iter()
-                    .filter(|decoration| {
-                        decoration.node() == id && decoration.kind() == DecorationKind::Selection
-                    })
-                    .map(|decoration| decoration.rect())
-                    .collect(),
-            }
-        });
-        let index = self.nodes.len();
-        self.nodes.push(AccessibleNode {
-            node_id: Some(id),
-            runtime_id: Some(self.ids.id_for(id)),
-            control_type,
-            tag: element.tag(),
-            name: accessible_name(element),
-            automation_id: element
-                .attr("id")
-                .and_then(SnapshotAttr::as_text)
-                .unwrap_or_default()
-                .to_owned(),
-            enabled: !element.disabled() && self.window_enabled,
-            focusable: element.semantics().focusable()
-                && !element.disabled()
-                && self.window_enabled,
-            focused: self.focus == Some(id),
-            offscreen: self.offscreen(rect),
-            toggle_state: element.toggle_state(),
-            actions: element.semantics().actions(),
-            value,
-            composing,
-            text,
-            rect,
-            parent: Some(parent),
-            children: Vec::new(),
-        });
-        self.nodes[parent].children.push(index);
-        self.by_node.insert(id, index);
-        self.push_children(element, index);
-    }
-
-    fn push_children(&mut self, element: &SnapshotElement, parent: usize) {
-        for child in element.children() {
-            if let SnapshotNode::Element(child) = child {
-                self.push_element(child, parent);
-            }
-        }
-    }
-
-    fn offscreen(&self, rect: Rect) -> bool {
-        rect.width <= 0.0
-            || rect.height <= 0.0
-            || rect.x >= self.viewport.width()
-            || rect.x + rect.width <= 0.0
-            || rect.y >= self.viewport.height()
-            || rect.y + rect.height <= 0.0
-    }
-}
-
-fn accessible_name(element: &SnapshotElement) -> String {
-    if let Some(label) = element.label() {
-        let label = label.trim();
-        if !label.is_empty() {
-            return label.to_owned();
-        }
-    }
-    element.text().trim().to_owned()
-}
-
-fn control_type(tag: &str, role: Option<&str>) -> ControlType {
-    match tag {
-        "button" => ControlType::Button,
-        "checkbox" => ControlType::CheckBox,
-        "text-input" => ControlType::Edit,
-        "text" => ControlType::Text,
-        "form" => ControlType::Group,
-        "view" => match role {
-            Some("toolbar") => ControlType::ToolBar,
-            Some("list") => ControlType::List,
-            Some("listitem") => ControlType::ListItem,
-            // spacer 在 push_element 中透明处理，不会到达这里。
-            _ => ControlType::Group,
-        },
-        _ => ControlType::Custom,
+        nodes,
+        by_node,
+        scale: scene.viewport().scale(),
+        scroll: neutral.scroll_geometry(),
     }
 }
 

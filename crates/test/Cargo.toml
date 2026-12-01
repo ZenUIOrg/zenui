@@ -14,5 +14,8 @@ zenui.workspace = true
 zenui-host.workspace = true
 zenui-render.workspace = true
 
+[dev-dependencies]
+zenui-demo.workspace = true
+
 [lints]
 workspace = true

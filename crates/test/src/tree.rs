@@ -86,6 +86,23 @@ pub struct TestBand {
     pub total_rows: usize,
 }
 
+/// 已提交快照中每个元素的稳定结构路径。
+pub(crate) fn node_paths(snapshot: &PresentationSnapshot) -> HashMap<NodeId, String> {
+    fn walk(nodes: &[SnapshotNode], parent: Option<&str>, paths: &mut HashMap<NodeId, String>) {
+        for (index, node) in nodes.iter().enumerate() {
+            let path =
+                parent.map_or_else(|| format!("{index}"), |parent| format!("{parent}/{index}"));
+            if let SnapshotNode::Element(element) = node {
+                paths.insert(element.id(), path.clone());
+                walk(element.children(), Some(&path), paths);
+            }
+        }
+    }
+    let mut paths = HashMap::new();
+    walk(snapshot.roots(), None, &mut paths);
+    paths
+}
+
 impl TestTree {
     /// 从已提交快照构建结构投影。
     pub fn from_snapshot(snapshot: &PresentationSnapshot) -> Self {

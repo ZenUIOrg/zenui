@@ -6,9 +6,10 @@ use zenui::{
     CommandError, DispatchError, FileDialogRequestError, MountError, SessionError, WindowError,
 };
 use zenui_host::ClipboardError;
+use zenui_render::{SceneError, TextAssetError};
 
 /// 测试宿主入口的失败。
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq)]
 #[non_exhaustive]
 pub enum TestError {
     /// 窗口请求或窗口读取失败。
@@ -25,6 +26,17 @@ pub enum TestError {
     Clipboard(ClipboardError),
     /// 完成文件对话框请求失败。
     FileDialog(FileDialogRequestError),
+    /// 坐标没有命中任何场景元素。
+    NoHit {
+        /// 查询的 x 坐标。
+        x: f32,
+        /// 查询的 y 坐标。
+        y: f32,
+    },
+    /// 场景构建或视口构造失败。
+    Scene(SceneError),
+    /// 随包字体或应用字体资产无效。
+    TextAssets(TextAssetError),
     /// 标签查找失败。
     Lookup(LookupError),
     /// 窗口专属方法在 headless 根树上调用。
@@ -47,6 +59,9 @@ impl fmt::Display for TestError {
             Self::Command(error) => write!(formatter, "command error: {error}"),
             Self::Clipboard(error) => write!(formatter, "clipboard error: {error}"),
             Self::FileDialog(error) => write!(formatter, "file dialog error: {error}"),
+            Self::NoHit { x, y } => write!(formatter, "no scene element is at ({x}, {y})"),
+            Self::Scene(error) => write!(formatter, "scene error: {error}"),
+            Self::TextAssets(error) => write!(formatter, "text asset error: {error}"),
             Self::Lookup(error) => error.fmt(formatter),
             Self::NotAWindow => formatter.write_str("the operation requires a window target"),
             Self::Closed(key) => write!(formatter, "the window `{key}` is closed"),
@@ -66,6 +81,9 @@ impl std::error::Error for TestError {
             Self::Command(error) => Some(error),
             Self::Clipboard(error) => Some(error),
             Self::FileDialog(error) => Some(error),
+            Self::NoHit { .. } => None,
+            Self::Scene(error) => Some(error),
+            Self::TextAssets(error) => Some(error),
             Self::Lookup(error) => Some(error),
             Self::NotAWindow | Self::Closed(_) | Self::NoFocus | Self::NoInterface => None,
         }
@@ -111,6 +129,18 @@ impl From<ClipboardError> for TestError {
 impl From<FileDialogRequestError> for TestError {
     fn from(error: FileDialogRequestError) -> Self {
         Self::FileDialog(error)
+    }
+}
+
+impl From<SceneError> for TestError {
+    fn from(error: SceneError) -> Self {
+        Self::Scene(error)
+    }
+}
+
+impl From<TextAssetError> for TestError {
+    fn from(error: TextAssetError) -> Self {
+        Self::TextAssets(error)
     }
 }
 

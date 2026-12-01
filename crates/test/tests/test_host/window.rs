@@ -187,6 +187,26 @@ fn a_failed_clipboard_write_leaves_the_selection_and_value_unchanged() {
 }
 
 #[test]
+fn app_commands_are_reached_through_the_test_window() {
+    use std::cell::Cell;
+    use std::rc::Rc;
+
+    use zenui::CommandSource;
+
+    let hit = Rc::new(Cell::new(false));
+    let observed = Rc::clone(&hit);
+    let mut app = app_with_counter();
+    app.on_app_command("app:act", move |_| observed.set(true))
+        .expect("register the app command");
+    let window = app.show("main").expect("show");
+    let mut win = app.window(window).expect("view");
+
+    win.command("app:act", CommandSource::Tray)
+        .expect("dispatch the tray command");
+    assert!(hit.get(), "the app-level handler ran");
+}
+
+#[test]
 fn a_closed_window_view_is_rejected() {
     let mut app = app_with_counter();
     let window = app.show("main").expect("show");

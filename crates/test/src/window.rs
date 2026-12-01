@@ -5,9 +5,11 @@
 
 use zenui::presentation::{NodeId, PresentationSnapshot};
 use zenui::view::Key;
-use zenui::{CommandSource, Intent, Modifiers, TurnReport, WindowCtx};
+use zenui::{CommandSource, Intent, Modifiers, RowWindow, TurnReport, WindowCtx};
 use zenui_host::{ClipboardProvider, single_line_text};
+use zenui_render::{Point, Scene};
 
+use crate::scene_summary::SceneSummary;
 use crate::{LookupError, TestApp, TestError, TestNode, TestTree};
 
 /// 一棵树的测试视图。
@@ -63,6 +65,71 @@ impl<'a> TestWindow<'a> {
     /// 当前已提交呈现的结构投影。
     pub fn tree(&self) -> Result<TestTree, TestError> {
         Ok(TestTree::from_snapshot(&self.snapshot()?))
+    }
+
+    /// 当前场景；按 `(revision, env generation, interaction generation)` 缓存。
+    pub fn scene(&mut self) -> Result<&Scene, TestError> {
+        self.app.scene_for(self.window_ctx())
+    }
+
+    /// 当前平台中立的辅助功能树。
+    pub fn a11y(&mut self) -> Result<&zenui_render::AccessibilitySnapshot, TestError> {
+        self.app.a11y_for(self.window_ctx())
+    }
+
+    /// 当前场景的确定性几何投影。
+    pub fn scene_summary(&mut self) -> Result<SceneSummary, TestError> {
+        let snapshot = self.snapshot()?;
+        let window = self.window_ctx();
+        let scene = self.app.scene_for(window)?;
+        Ok(SceneSummary::from_scene(scene, &snapshot))
+    }
+
+    /// 在逻辑坐标处命中并派发 press + click；返回 click turn 的报告。
+    pub fn click_at(&mut self, x: f32, y: f32) -> Result<TurnReport, TestError> {
+        let node = {
+            let scene = self.app.scene_for(self.window_ctx())?;
+            scene.hit_test(Point::new(x, y))
+        };
+        let Some(node) = node else {
+            return Err(TestError::NoHit { x, y });
+        };
+        self.app
+            .runtime_mut()
+            .dispatch_intent(Intent::press(node, None))?;
+        let report = self.app.runtime_mut().activate_node(node)?;
+        self.app.settle()?;
+        Ok(report)
+    }
+
+    /// 设置滚动偏移并按新场景批量更新行窗口；返回结构 turn 的报告。
+    pub fn scroll_to(&mut self, offset: i32) -> Result<TurnReport, TestError> {
+        let max = {
+            let scene = self.app.scene_for(self.window_ctx())?;
+            scene.max_scroll_offset()
+        };
+        let offset = offset.clamp(0, max);
+        self.app.set_scroll(self.window_ctx(), offset);
+        let bands = {
+            let scene = self.app.scene_for(self.window_ctx())?;
+            scene
+                .row_bands()
+                .iter()
+                .filter_map(|band| {
+                    scene
+                        .row_window_for(*band)
+                        .map(|(first, count)| (band.key(), RowWindow::new(first, count)))
+                })
+                .collect::<Vec<_>>()
+        };
+        let report = match self.window_ctx() {
+            Some(window) if !bands.is_empty() => {
+                self.app.runtime_mut().set_row_windows(window, &bands)?
+            }
+            _ => TurnReport::default(),
+        };
+        self.app.settle()?;
+        Ok(report)
     }
 
     /// 按 `aria:label` 查找唯一节点。
@@ -231,6 +298,13 @@ impl<'a> TestWindow<'a> {
             return Ok(None);
         };
         Ok(element.selected_text().map(|text| (node, text)))
+    }
+
+    fn window_ctx(&self) -> Option<WindowCtx> {
+        match self.target {
+            TreeTarget::Root => None,
+            TreeTarget::Window(window) => Some(window),
+        }
     }
 
     fn require_window(&self) -> Result<WindowCtx, TestError> {

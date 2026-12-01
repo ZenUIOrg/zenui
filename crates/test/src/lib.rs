@@ -24,11 +24,14 @@
 mod app;
 mod error;
 mod host;
+mod scene_summary;
 mod tree;
 mod window;
 
 pub use app::TestApp;
 pub use error::{LookupError, TestError};
 pub use host::{MemoryClipboard, TestHost};
+pub use scene_summary::{SceneSummary, TestRect, TestSceneBand, TestSceneNode, TestSize};
 pub use tree::{TestBand, TestEdit, TestNode, TestTree};
 pub use window::TestWindow;
+pub use zenui_render::{AccessibilitySnapshot, AccessibleNode, ControlType};
