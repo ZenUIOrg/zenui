@@ -1,6 +1,6 @@
 # 设计 token 与主题
 
-`zenui-style` 的 `token` 模块登记设计 token，`theme` 模块定义平台中立的 `Theme` 契约。两者已经存在并有测试覆盖，但当前是 expand 阶段：class 解析、场景与渲染调色板仍使用既有硬编码值与 `ColorRole`，没有读取 token 或主题。理由与迁移顺序见 [ADR-0045](../adr/0045-design-tokens-and-theming.md)。
+`zenui-style` 的 `token` 模块登记设计 token，`theme` 模块定义平台中立的 `Theme` 契约。class 词表把间距、圆角、字号、字重、行高、边框宽度与颜色声明发射为 token 引用；场景构建时按 `SceneEnv` 携带的 `Theme` 解析成具体值。渲染调色板与 intrinsic 内建视觉仍使用 `RenderPalette`，尚未迁移到主题；迁移顺序见 [ADR-0045](../adr/0045-design-tokens-and-theming.md)。
 
 ## Token 登记
 
@@ -87,18 +87,52 @@ let accent = theme.color(ColorToken::Primary)?;
 
 高对比度是宿主偏好，不是本 crate 的状态。宿主按 `HighContrastColors` 的九个字段采样系统窗口、文本、按钮底色、按钮悬停底纹、按钮按下底纹、次要文本、高亮、高亮文本与窗口边框颜色，再交给 `Theme::high_contrast`；`zenui-style` 不包含平台类型或 OS 调用。
 
+## class 词表到 token
+
+class 词表是封闭的 token 名表，不是数值表：每条声明携带 `StyleValue::Token(TokenId)`，由场景按属性类别解析。
+
+| class 族 | token | 解析结果 |
+| --- | --- | --- |
+| `bg-surface` | `color.surface` | 底色 |
+| `bg-control`、`bg-control-hover`、`bg-control-pressed` | `color.muted`、`color.muted-hover`、`color.muted-pressed` | 次要控件底色 |
+| `bg-accent`、`bg-accent-hover`、`bg-accent-pressed` | `color.primary`、`color.primary-hover`、`color.primary-pressed` | 主强调色 |
+| `bg-danger`、`bg-danger-hover` | `color.destructive`、`color.destructive-hover` | 破坏性底色 |
+| `text-default`、`text-muted`、`text-inverse`、`text-disabled` | `color.foreground`、`color.muted-foreground`、`color.primary-foreground`、`color.disabled-foreground` | 文本色 |
+| `border-default`、`border-accent` | `color.border`、`color.primary` | 边框色 |
+| `border`、`border-0`、`border-2`、`border-t`、`border-t-2` 等 | `border-width.thin`、`border-width.none`、`border-width.thick` | 四边或单边宽度 |
+| `rounded-none/sm/md/lg/xl/full` | `radius.*` | 圆角；`full` 取较短边的一半 |
+| `text-xs/sm/base/lg/xl/2xl` | `font.size.*` | 字号 |
+| `font-normal/medium/semibold/bold` | `font.weight.*` | 字重 |
+| `leading-tight/normal/relaxed/loose` | `font.line-height.*` | 行高倍数 |
+| `p-*`、`px-*`、`py-*`、`pt-*`、`pr-*`、`pb-*`、`pl-*`、`gap-*`、`min-w-*`、`min-h-*`、`max-w-*`、`max-h-*` | `space.*` | 内边距、间距与尺寸约束；步长取全部间距 token |
+
+`border-solid`、`border-none`、`self-*` 与 `text-left/center/right` 使用字面枚举值，不是 token。`opacity-*` 保留百分比字面量：token 登记没有不透明度类别。边框宽度可以逐边设置，边框颜色仍是一条声明、四条边共用；渲染器只绘制实线。
+
+解析规则：
+
+- 属性与 token 类别必须匹配；把间距 token 写进背景色声明是场景错误，不做单位猜测。
+- 颜色 token 解析成 `Color::Literal` 字节，几何与排版 token 解析成逻辑点、字重或倍数；`ResolvedStyle` 因此已经包含主题取值。
+- 主题缺少被引用的 token 时场景返回 `MissingStyleToken`，不回退默认值。
+- inline `style:*` 的 `Color::Role` 仍由渲染调色板解析；token 只来自 class 词表。
+
+## 主题的来源
+
+`SceneEnv` 携带 class token 解析使用的 `Theme`；`SceneEnv::default()` 是浅色主题。宿主在每帧选择主题并放进环境，和选择 `RenderPalette` 并列：Windows 宿主按应用外观与系统高对比度采样调用 light、dark 或 high-contrast 主题。主题不驱动 `dark:` 条件；该条件仍读取快照的 `Appearance`，所以宿主切换外观时需要同时切换两者。
+
 ## 并存边界
 
-以下路径仍是当前行为来源，token 与 `Theme` 没有消费者：
+渲染调色板尚未迁移：
 
-- class 解析仍把 `bg-accent`、`rounded-md`、`text-sm` 等解析为硬编码 `StyleValue`，不读取 token 名称。
-- 场景与渲染仍使用 `ColorRole` 与 `RenderPalette`；light/dark/高对比度调色板仍由渲染层构造。
+- intrinsic 内建视觉与滚动条仍使用 `RenderPalette`；light/dark/高对比度调色板仍由渲染层构造。
+- inline `Color::Role` 仍按调色板解析；class 颜色不再经过调色板。
 - `dark:` 条件仍由应用 `Appearance` 驱动，`ThemeMode` 不参与条件解析。
-- 迁移按 expand–contract 推进：先迁移 class 解析，再迁移场景与渲染调色板，最后删除硬编码值。
+- 迁移按 expand–contract 推进：渲染调色板迁移下一阶段完成，之后删除硬编码值。
 
 ## 验证
 
-单元测试固定了以下事实：每个 token 恰有一条登记并完成名称往返；登记名称唯一且按类别分组；未知、空与大小写不符的名称返回错误；各数值刻度单调递增；内建主题为每个 token 提供同类别值；缺失 token 与类别不匹配是显式错误；高对比度按上表映射系统颜色。
+单元测试固定了以下事实：每个 token 恰有一条登记并完成名称往返；登记名称唯一且按类别分组；未知、空与大小写不符的名称返回错误；各数值刻度单调递增；内建主题为每个 token 提供同类别值；缺失 token 与类别不匹配是显式错误；高对比度按上表映射系统颜色；每个既有 class utility 在浅色主题下解析成迁移前的默认值，深色主题只改变颜色 token。
+
+场景测试固定了 token 解析的消费行为：同一快照在浅色与深色主题下得到不同的颜色但相同几何；自定义主题覆盖间距 token 会改变布局；空主题引用 class token 是 `MissingStyleToken`。
 
 ```sh,ignore
 cargo test -p zenui-style --locked

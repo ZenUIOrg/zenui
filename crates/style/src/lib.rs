@@ -3,12 +3,16 @@
 //! `view!` 在展开期把 `class="..."` 字面量解析成本模块的声明；运行时与渲染器
 //! 只消费已解析的字段，不解析 CSS 字符串。词表是封闭的：未登记的 token 是编译错误。
 //!
+//! 词表映射设计 token，而不是写死数值：间距、圆角、字号、字重、行高、边框宽度
+//! 与颜色声明都携带 [`token::TokenId`]，由消费方按当前 [`theme::Theme`] 解析。
+//! 字面颜色（[`Color::Literal`]）与 inline `style:` 声明仍绕过 token。
+//!
 //! [`vocabulary`] 登记 intrinsic 标签、语义角色、属性键与事件键，供宏、呈现、
-//! 场景与辅助技术共用；它只提供词汇数据，当前不改变消费者的行为。
+//! 场景与辅助技术共用；宏按它校验展开，呈现快照把语义键投影成类型化状态，
+//! 场景与辅助功能树读取同一份状态。
 //!
 //! [`token`] 登记颜色、间距、圆角、字体、阴影、动效与 z 层级 token，
-//! [`theme`] 提供 light/dark/高对比度与自定义主题契约。当前是 expand 阶段：
-//! class 解析、场景与渲染调色板仍使用既有硬编码值与 [`ColorRole`]。
+//! [`theme`] 提供 light/dark/高对比度与自定义主题契约。
 //!
 //! 本 crate 是 Tier 1 公共面，不依赖任何 workspace crate；`zenui-macro` 与
 //! facade 都转发它的类型与构造函数。公开面包含属性、条件、长度、值与词汇、
@@ -21,13 +25,26 @@ pub mod theme;
 pub mod token;
 pub mod vocabulary;
 
+use crate::token::{
+    BorderWidthToken, ColorToken, FontSizeToken, FontWeightToken, LineHeight, LineHeightToken,
+    RadiusToken, RadiusValue, SpacingToken, TokenId,
+};
+
 /// class 声明影响的属性。简写在解析时展开到这些长手属性。
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Property {
-    /// 水平内边距。
+    /// 水平内边距；旧简写的长手属性。
     PaddingX,
-    /// 垂直内边距。
+    /// 垂直内边距；旧简写的长手属性。
     PaddingY,
+    /// 上内边距。
+    PaddingTop,
+    /// 右内边距。
+    PaddingRight,
+    /// 下内边距。
+    PaddingBottom,
+    /// 左内边距。
+    PaddingLeft,
     /// 子节点之间的间距。
     Gap,
     /// 主轴方向。
@@ -36,12 +53,22 @@ pub enum Property {
     FlexWrap,
     /// 交叉轴对齐方式。
     AlignItems,
+    /// 元素自身在父级交叉轴上的对齐方式。
+    AlignSelf,
     /// 主轴分布方式。
     JustifyContent,
     /// 元素宽度。
     Width,
     /// 元素高度。
     Height,
+    /// 最小宽度。
+    MinWidth,
+    /// 最小高度。
+    MinHeight,
+    /// 最大宽度。
+    MaxWidth,
+    /// 最大高度。
+    MaxHeight,
     /// 剩余空间中的增长权重。
     FlexGrow,
     /// 背景颜色。
@@ -50,8 +77,18 @@ pub enum Property {
     TextColor,
     /// 边框颜色。
     BorderColor,
-    /// 边框宽度。
+    /// 四边统一的边框宽度。
     BorderWidth,
+    /// 上边框宽度。
+    BorderTop,
+    /// 右边框宽度。
+    BorderRight,
+    /// 下边框宽度。
+    BorderBottom,
+    /// 左边框宽度。
+    BorderLeft,
+    /// 边框绘制样式。
+    BorderStyle,
     /// 圆角半径。
     Radius,
     /// 整体不透明度。
@@ -60,6 +97,10 @@ pub enum Property {
     FontSize,
     /// 字重。
     FontWeight,
+    /// 行高；相对字号的倍数。
+    LineHeight,
+    /// 文本行在文本盒内的水平对齐。
+    TextAlign,
 }
 
 impl Property {
@@ -71,10 +112,53 @@ impl Property {
                 | Self::TextColor
                 | Self::BorderColor
                 | Self::BorderWidth
+                | Self::BorderTop
+                | Self::BorderRight
+                | Self::BorderBottom
+                | Self::BorderLeft
+                | Self::BorderStyle
                 | Self::Radius
                 | Self::Opacity
         )
     }
+}
+
+/// 元素自身在父级交叉轴上的对齐方式。
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum AlignSelf {
+    /// 交叉轴起点。
+    Start,
+    /// 交叉轴居中。
+    Center,
+    /// 交叉轴末端。
+    End,
+    /// 拉伸填满交叉轴。
+    Stretch,
+}
+
+/// 文本行在文本盒内的水平对齐。
+///
+/// 只有文本盒宽于行内容时可见；`Start` 是未声明时的方向相关默认值，不是
+/// class utility。
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum TextAlign {
+    /// 方向相关的起始边。
+    Start,
+    /// 左对齐。
+    Left,
+    /// 居中。
+    Center,
+    /// 右对齐。
+    Right,
+}
+
+/// 边框绘制样式；渲染器当前只绘制实线。
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum BorderStyle {
+    /// 实线。
+    Solid,
+    /// 不绘制边框；宽度仍参与显式声明的解析。
+    None,
 }
 
 /// 语义颜色角色；具体字节由当前调色板决定。
@@ -133,10 +217,33 @@ pub enum Condition {
     Checked,
     /// 按钮的语义选中状态来自 `aria:pressed`。
     AriaPressed,
+    /// 指针正拖到该节点上（`SceneEnv` 的拖放目标）。
+    DragOver,
+    /// 列表项或标签处于选中状态，来自 `selected` 属性。
+    Selected,
+    /// 元素处于展开状态，来自 `expanded` 属性。
+    Open,
+    /// 元素被键盘或指针高亮，来自 `highlighted` 属性。
+    Highlighted,
+    /// 文本输入没有已提交文本，显示占位内容。
+    Placeholder,
+    /// 元素只读，来自 `read-only` 属性。
+    ReadOnly,
+    /// 复选框处于部分选中状态，来自 `indeterminate` 属性。
+    Indeterminate,
+    /// 输入值无效，来自 `invalid` 属性。
+    Invalid,
 }
 
 impl Condition {
     /// 同一属性被多条活动声明设置时的优先级；数值大者胜出，相同数值用更晚的源码顺序。
+    ///
+    /// 顺序是：环境（`dark`）最低；指针与键盘瞬态（`hover`、`focus`、
+    /// `focus-visible`、`active`、`drag-over`）其次；`disabled` 高于瞬态；
+    /// 切换与选择语义（`checked`、`aria-pressed`、`selected`、`open`、
+    /// `highlighted`）再次；输入状态（`placeholder`、`read-only`、
+    /// `indeterminate`、`invalid`）最高，其中 `invalid` 胜出，保证错误样式
+    /// 不会被其它状态覆盖。
     pub const fn rank(self) -> u8 {
         match self {
             Self::Base => 0,
@@ -145,9 +252,17 @@ impl Condition {
             Self::Focus => 3,
             Self::FocusVisible => 4,
             Self::Active => 5,
-            Self::Disabled => 6,
-            Self::Checked => 7,
-            Self::AriaPressed => 8,
+            Self::DragOver => 6,
+            Self::Disabled => 7,
+            Self::Checked => 8,
+            Self::AriaPressed => 9,
+            Self::Selected => 10,
+            Self::Open => 11,
+            Self::Highlighted => 12,
+            Self::Placeholder => 13,
+            Self::ReadOnly => 14,
+            Self::Indeterminate => 15,
+            Self::Invalid => 16,
         }
     }
 }
@@ -284,6 +399,18 @@ pub enum StyleValue {
     Opacity(u8),
     /// 字重。
     Weight(u16),
+    /// 设计 token 引用；消费方按声明属性与当前主题解析成具体值。
+    Token(TokenId),
+    /// 主题解析后的圆角值。
+    Radius(RadiusValue),
+    /// 行高倍数；以 1/64 定点表示。
+    LineHeight(LineHeight),
+    /// 交叉轴自身对齐。
+    AlignSelf(AlignSelf),
+    /// 文本水平对齐。
+    TextAlign(TextAlign),
+    /// 边框绘制样式。
+    BorderStyle(BorderStyle),
 }
 
 /// 一条已解析的 class 声明。
@@ -367,7 +494,7 @@ impl ClassError {
 /// # Errors
 ///
 /// 返回字面量中的全部坏 token；顺序与它们在字面量中出现的顺序一致。
-/// 未知或复合条件、尚未支持的条件，以及状态变体里的非绘制属性都是错误。
+/// 未登记或复合条件，以及状态变体里的非绘制属性都是错误。
 pub fn parse_class_literal(text: &str) -> Result<Vec<StyleDeclaration>, Vec<ClassError>> {
     let mut declarations = Vec::new();
     let mut errors = Vec::new();
@@ -432,44 +559,163 @@ fn parse_token(token: &str) -> Result<Vec<StyleDeclaration>, &'static str> {
         "justify-between" => push(Property::JustifyContent, StyleValue::SpaceBetween),
         "w-full" => push(Property::Width, StyleValue::FullWidth),
         "flex-1" => push(Property::FlexGrow, StyleValue::Grow),
-        "bg-surface" => push(Property::Background, role(ColorRole::Surface)),
-        "bg-control" => push(Property::Background, role(ColorRole::Control)),
-        "bg-control-hover" => push(Property::Background, role(ColorRole::ControlHover)),
-        "bg-control-pressed" => push(Property::Background, role(ColorRole::ControlPressed)),
-        "bg-accent" => push(Property::Background, role(ColorRole::Accent)),
-        "bg-accent-hover" => push(Property::Background, role(ColorRole::AccentHover)),
-        "bg-accent-pressed" => push(Property::Background, role(ColorRole::AccentPressed)),
-        "bg-danger" => push(Property::Background, role(ColorRole::Danger)),
-        "bg-danger-hover" => push(Property::Background, role(ColorRole::DangerHover)),
-        "text-default" => push(Property::TextColor, role(ColorRole::TextDefault)),
-        "text-muted" => push(Property::TextColor, role(ColorRole::TextMuted)),
-        "text-inverse" => push(Property::TextColor, role(ColorRole::TextInverse)),
-        "text-disabled" => push(Property::TextColor, role(ColorRole::TextDisabled)),
-        "border" => push(Property::BorderWidth, StyleValue::Points(1)),
-        "border-default" => push(Property::BorderColor, role(ColorRole::BorderDefault)),
-        "border-accent" => push(Property::BorderColor, role(ColorRole::BorderAccent)),
-        "rounded-sm" => push(Property::Radius, StyleValue::Points(4)),
-        "rounded-md" => push(Property::Radius, StyleValue::Points(6)),
-        "rounded-lg" => push(Property::Radius, StyleValue::Points(10)),
-        "text-sm" => push(Property::FontSize, StyleValue::Points(12)),
-        "text-base" => push(Property::FontSize, StyleValue::Points(14)),
-        "text-lg" => push(Property::FontSize, StyleValue::Points(16)),
-        "font-normal" => push(Property::FontWeight, StyleValue::Weight(400)),
-        "font-semibold" => push(Property::FontWeight, StyleValue::Weight(600)),
+        "self-start" => push(Property::AlignSelf, StyleValue::AlignSelf(AlignSelf::Start)),
+        "self-center" => push(
+            Property::AlignSelf,
+            StyleValue::AlignSelf(AlignSelf::Center),
+        ),
+        "self-end" => push(Property::AlignSelf, StyleValue::AlignSelf(AlignSelf::End)),
+        "self-stretch" => push(
+            Property::AlignSelf,
+            StyleValue::AlignSelf(AlignSelf::Stretch),
+        ),
+        "text-left" => push(Property::TextAlign, StyleValue::TextAlign(TextAlign::Left)),
+        "text-center" => push(
+            Property::TextAlign,
+            StyleValue::TextAlign(TextAlign::Center),
+        ),
+        "text-right" => push(Property::TextAlign, StyleValue::TextAlign(TextAlign::Right)),
+        "bg-surface" => push_color(&mut push, Property::Background, ColorToken::Surface),
+        "bg-control" => push_color(&mut push, Property::Background, ColorToken::Muted),
+        "bg-control-hover" => push_color(&mut push, Property::Background, ColorToken::MutedHover),
+        "bg-control-pressed" => {
+            push_color(&mut push, Property::Background, ColorToken::MutedPressed)
+        }
+        "bg-accent" => push_color(&mut push, Property::Background, ColorToken::Primary),
+        "bg-accent-hover" => push_color(&mut push, Property::Background, ColorToken::PrimaryHover),
+        "bg-accent-pressed" => {
+            push_color(&mut push, Property::Background, ColorToken::PrimaryPressed)
+        }
+        "bg-danger" => push_color(&mut push, Property::Background, ColorToken::Destructive),
+        "bg-danger-hover" => push_color(
+            &mut push,
+            Property::Background,
+            ColorToken::DestructiveHover,
+        ),
+        "text-default" => push_color(&mut push, Property::TextColor, ColorToken::Foreground),
+        "text-muted" => push_color(&mut push, Property::TextColor, ColorToken::MutedForeground),
+        "text-inverse" => push_color(
+            &mut push,
+            Property::TextColor,
+            ColorToken::PrimaryForeground,
+        ),
+        "text-disabled" => push_color(
+            &mut push,
+            Property::TextColor,
+            ColorToken::DisabledForeground,
+        ),
+        "border" => push_border(&mut push, BorderWidthToken::Thin),
+        "border-0" => push_border(&mut push, BorderWidthToken::None),
+        "border-2" => push_border(&mut push, BorderWidthToken::Thick),
+        "border-solid" => push(
+            Property::BorderStyle,
+            StyleValue::BorderStyle(BorderStyle::Solid),
+        ),
+        "border-none" => push(
+            Property::BorderStyle,
+            StyleValue::BorderStyle(BorderStyle::None),
+        ),
+        "border-default" => push_color(&mut push, Property::BorderColor, ColorToken::Border),
+        "border-accent" => push_color(&mut push, Property::BorderColor, ColorToken::Primary),
+        "rounded-none" => push_radius(&mut push, RadiusToken::None),
+        "rounded-sm" => push_radius(&mut push, RadiusToken::Small),
+        "rounded-md" => push_radius(&mut push, RadiusToken::Medium),
+        "rounded-lg" => push_radius(&mut push, RadiusToken::Large),
+        "rounded-xl" => push_radius(&mut push, RadiusToken::XLarge),
+        "rounded-full" => push_radius(&mut push, RadiusToken::Full),
+        "text-xs" => push_token(
+            &mut push,
+            Property::FontSize,
+            TokenId::FontSize(FontSizeToken::XSmall),
+        ),
+        "text-sm" => push_token(
+            &mut push,
+            Property::FontSize,
+            TokenId::FontSize(FontSizeToken::Small),
+        ),
+        "text-base" => push_token(
+            &mut push,
+            Property::FontSize,
+            TokenId::FontSize(FontSizeToken::Base),
+        ),
+        "text-lg" => push_token(
+            &mut push,
+            Property::FontSize,
+            TokenId::FontSize(FontSizeToken::Large),
+        ),
+        "text-xl" => push_token(
+            &mut push,
+            Property::FontSize,
+            TokenId::FontSize(FontSizeToken::XLarge),
+        ),
+        "text-2xl" => push_token(
+            &mut push,
+            Property::FontSize,
+            TokenId::FontSize(FontSizeToken::XXLarge),
+        ),
+        "font-normal" => push_token(
+            &mut push,
+            Property::FontWeight,
+            TokenId::FontWeight(FontWeightToken::Normal),
+        ),
+        "font-medium" => push_token(
+            &mut push,
+            Property::FontWeight,
+            TokenId::FontWeight(FontWeightToken::Medium),
+        ),
+        "font-semibold" => push_token(
+            &mut push,
+            Property::FontWeight,
+            TokenId::FontWeight(FontWeightToken::Semibold),
+        ),
+        "font-bold" => push_token(
+            &mut push,
+            Property::FontWeight,
+            TokenId::FontWeight(FontWeightToken::Bold),
+        ),
+        "leading-tight" => push_leading(&mut push, LineHeightToken::Tight),
+        "leading-normal" => push_leading(&mut push, LineHeightToken::Normal),
+        "leading-relaxed" => push_leading(&mut push, LineHeightToken::Relaxed),
+        "leading-loose" => push_leading(&mut push, LineHeightToken::Loose),
         "opacity-25" => push(Property::Opacity, StyleValue::Opacity(25)),
         "opacity-50" => push(Property::Opacity, StyleValue::Opacity(50)),
         "opacity-75" => push(Property::Opacity, StyleValue::Opacity(75)),
         "opacity-100" => push(Property::Opacity, StyleValue::Opacity(100)),
         _ => {
-            if let Some(points) = spacing(token, "px-")? {
-                push(Property::PaddingX, StyleValue::Points(points));
-            } else if let Some(points) = spacing(token, "py-")? {
-                push(Property::PaddingY, StyleValue::Points(points));
-            } else if let Some(points) = spacing(token, "p-")? {
-                push(Property::PaddingX, StyleValue::Points(points));
-                push(Property::PaddingY, StyleValue::Points(points));
-            } else if let Some(points) = spacing(token, "gap-")? {
-                push(Property::Gap, StyleValue::Points(points));
+            if let Some((property, width)) = border_side(token)? {
+                push(property, token_value(TokenId::BorderWidth(width)));
+            } else if let Some(step) = spacing(token, "px-")? {
+                let value = token_value(TokenId::Spacing(step));
+                push(Property::PaddingLeft, value);
+                push(Property::PaddingRight, value);
+            } else if let Some(step) = spacing(token, "py-")? {
+                let value = token_value(TokenId::Spacing(step));
+                push(Property::PaddingTop, value);
+                push(Property::PaddingBottom, value);
+            } else if let Some(step) = spacing(token, "pt-")? {
+                push(Property::PaddingTop, token_value(TokenId::Spacing(step)));
+            } else if let Some(step) = spacing(token, "pr-")? {
+                push(Property::PaddingRight, token_value(TokenId::Spacing(step)));
+            } else if let Some(step) = spacing(token, "pb-")? {
+                push(Property::PaddingBottom, token_value(TokenId::Spacing(step)));
+            } else if let Some(step) = spacing(token, "pl-")? {
+                push(Property::PaddingLeft, token_value(TokenId::Spacing(step)));
+            } else if let Some(step) = spacing(token, "p-")? {
+                let value = token_value(TokenId::Spacing(step));
+                push(Property::PaddingTop, value);
+                push(Property::PaddingRight, value);
+                push(Property::PaddingBottom, value);
+                push(Property::PaddingLeft, value);
+            } else if let Some(step) = spacing(token, "gap-")? {
+                push(Property::Gap, token_value(TokenId::Spacing(step)));
+            } else if let Some(step) = spacing(token, "min-w-")? {
+                push(Property::MinWidth, token_value(TokenId::Spacing(step)));
+            } else if let Some(step) = spacing(token, "min-h-")? {
+                push(Property::MinHeight, token_value(TokenId::Spacing(step)));
+            } else if let Some(step) = spacing(token, "max-w-")? {
+                push(Property::MaxWidth, token_value(TokenId::Spacing(step)));
+            } else if let Some(step) = spacing(token, "max-h-")? {
+                push(Property::MaxHeight, token_value(TokenId::Spacing(step)));
             } else {
                 return Err("unknown class token");
             }
@@ -478,8 +724,58 @@ fn parse_token(token: &str) -> Result<Vec<StyleDeclaration>, &'static str> {
     Ok(declarations)
 }
 
-fn role(role: ColorRole) -> StyleValue {
-    StyleValue::Color(Color::Role(role))
+fn token_value(token: TokenId) -> StyleValue {
+    StyleValue::Token(token)
+}
+
+fn push_token(push: &mut impl FnMut(Property, StyleValue), property: Property, token: TokenId) {
+    push(property, token_value(token));
+}
+
+fn push_color(push: &mut impl FnMut(Property, StyleValue), property: Property, token: ColorToken) {
+    push_token(push, property, TokenId::Color(token));
+}
+
+fn push_radius(push: &mut impl FnMut(Property, StyleValue), token: RadiusToken) {
+    push_token(push, Property::Radius, TokenId::Radius(token));
+}
+
+fn push_leading(push: &mut impl FnMut(Property, StyleValue), token: LineHeightToken) {
+    push_token(push, Property::LineHeight, TokenId::LineHeight(token));
+}
+
+/// 四边统一的边框简写；展开到每个副作用边，源码顺序在混合写法下保持成立。
+fn push_border(push: &mut impl FnMut(Property, StyleValue), token: BorderWidthToken) {
+    let value = token_value(TokenId::BorderWidth(token));
+    push(Property::BorderTop, value);
+    push(Property::BorderRight, value);
+    push(Property::BorderBottom, value);
+    push(Property::BorderLeft, value);
+}
+
+/// 解析 `border-<side>` 与 `border-<side>-<width>`。
+fn border_side(token: &str) -> Result<Option<(Property, BorderWidthToken)>, &'static str> {
+    let Some(rest) = token.strip_prefix("border-") else {
+        return Ok(None);
+    };
+    let (side, width) = match rest.split_once('-') {
+        Some((side, width)) => (side, Some(width)),
+        None => (rest, None),
+    };
+    let property = match side {
+        "t" => Property::BorderTop,
+        "r" => Property::BorderRight,
+        "b" => Property::BorderBottom,
+        "l" => Property::BorderLeft,
+        _ => return Ok(None),
+    };
+    let width = match width {
+        None => BorderWidthToken::Thin,
+        Some("0") => BorderWidthToken::None,
+        Some("2") => BorderWidthToken::Thick,
+        Some(_) => return Err("unknown border width step"),
+    };
+    Ok(Some((property, width)))
 }
 
 /// 把 `[condition:]utility` 拆成条件与 utility。
@@ -499,47 +795,101 @@ fn split_condition(token: &str) -> Result<(Condition, &str), &'static str> {
         "checked" => Condition::Checked,
         "aria-pressed" => Condition::AriaPressed,
         "dark" => Condition::Dark,
+        "drag-over" => Condition::DragOver,
+        "selected" => Condition::Selected,
+        "open" => Condition::Open,
+        "highlighted" => Condition::Highlighted,
+        "placeholder" => Condition::Placeholder,
+        "read-only" => Condition::ReadOnly,
+        "indeterminate" => Condition::Indeterminate,
+        "invalid" => Condition::Invalid,
         _ => return Err("unknown class condition"),
     };
     Ok((condition, utility))
 }
 
-/// 解析 `<前缀><步长>`；不是该前缀时返回 `Ok(None)`。
-fn spacing(token: &str, prefix: &str) -> Result<Option<i32>, &'static str> {
+/// 解析 `<前缀><步长>`；步长在 token 刻度里查找。不是该前缀时返回 `Ok(None)`。
+fn spacing(token: &str, prefix: &str) -> Result<Option<SpacingToken>, &'static str> {
     let Some(step) = token.strip_prefix(prefix) else {
         return Ok(None);
     };
-    let points = match step {
-        "0" => 0,
-        "1" => 4,
-        "2" => 8,
-        "3" => 12,
-        "4" => 16,
-        "6" => 24,
+    let token = match step {
+        "0" => SpacingToken::Step0,
+        "1" => SpacingToken::Step1,
+        "2" => SpacingToken::Step2,
+        "3" => SpacingToken::Step3,
+        "4" => SpacingToken::Step4,
+        "6" => SpacingToken::Step6,
+        "8" => SpacingToken::Step8,
+        "10" => SpacingToken::Step10,
+        "12" => SpacingToken::Step12,
+        "16" => SpacingToken::Step16,
+        "20" => SpacingToken::Step20,
+        "24" => SpacingToken::Step24,
         _ => return Err("unknown spacing step"),
     };
-    Ok(Some(points))
+    Ok(Some(token))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::theme::Theme;
+    use crate::token::TokenValue;
 
     fn declaration(property: Property, value: StyleValue) -> StyleDeclaration {
         StyleDeclaration::new(property, value, Condition::Base)
     }
 
+    fn token(property: Property, token: TokenId) -> StyleDeclaration {
+        declaration(property, StyleValue::Token(token))
+    }
+
+    /// 测试专用的 token 解析：与场景用同一套属性到值类别的对应关系。
+    fn resolve(value: StyleValue, theme: &Theme) -> StyleValue {
+        let StyleValue::Token(token) = value else {
+            return value;
+        };
+        match theme.get(token).expect("builtin themes cover every token") {
+            TokenValue::Color(color) => StyleValue::Color(Color::Literal(color)),
+            TokenValue::Spacing(points) => StyleValue::Points(points),
+            TokenValue::Radius(radius) => StyleValue::Radius(radius),
+            TokenValue::FontSize(points) => StyleValue::Points(points),
+            TokenValue::FontWeight(weight) => StyleValue::Weight(weight),
+            TokenValue::LineHeight(line) => StyleValue::LineHeight(line),
+            TokenValue::BorderWidth(points) => StyleValue::Points(points),
+            other => panic!("class tokens never resolve to {other:?}"),
+        }
+    }
+
     #[test]
-    fn spacing_shorthands_expand_to_longhands() {
-        let parsed = parse_class_literal("p-2 px-3 py-1 gap-4").expect("parse");
+    fn spacing_shorthands_expand_to_per_side_longhands() {
+        let parsed = parse_class_literal("p-2 px-3 py-1 pt-4 gap-6").expect("parse");
         assert_eq!(
             parsed,
             vec![
-                declaration(Property::PaddingX, StyleValue::Points(8)),
-                declaration(Property::PaddingY, StyleValue::Points(8)),
-                declaration(Property::PaddingX, StyleValue::Points(12)),
-                declaration(Property::PaddingY, StyleValue::Points(4)),
-                declaration(Property::Gap, StyleValue::Points(16)),
+                token(Property::PaddingTop, TokenId::Spacing(SpacingToken::Step2)),
+                token(
+                    Property::PaddingRight,
+                    TokenId::Spacing(SpacingToken::Step2)
+                ),
+                token(
+                    Property::PaddingBottom,
+                    TokenId::Spacing(SpacingToken::Step2)
+                ),
+                token(Property::PaddingLeft, TokenId::Spacing(SpacingToken::Step2)),
+                token(Property::PaddingLeft, TokenId::Spacing(SpacingToken::Step3)),
+                token(
+                    Property::PaddingRight,
+                    TokenId::Spacing(SpacingToken::Step3)
+                ),
+                token(Property::PaddingTop, TokenId::Spacing(SpacingToken::Step1)),
+                token(
+                    Property::PaddingBottom,
+                    TokenId::Spacing(SpacingToken::Step1)
+                ),
+                token(Property::PaddingTop, TokenId::Spacing(SpacingToken::Step4)),
+                token(Property::Gap, TokenId::Spacing(SpacingToken::Step6)),
             ]
         );
     }
@@ -565,47 +915,255 @@ mod tests {
     }
 
     #[test]
-    fn paint_utilities_map_to_their_properties() {
+    fn paint_utilities_map_to_tokens() {
         let parsed = parse_class_literal(
             "bg-accent text-inverse border border-accent rounded-md opacity-50",
         )
         .expect("parse");
+        let thin = StyleValue::Token(TokenId::BorderWidth(BorderWidthToken::Thin));
         assert_eq!(
             parsed,
             vec![
-                declaration(
-                    Property::Background,
-                    StyleValue::Color(Color::Role(ColorRole::Accent))
-                ),
-                declaration(
+                token(Property::Background, TokenId::Color(ColorToken::Primary)),
+                token(
                     Property::TextColor,
-                    StyleValue::Color(Color::Role(ColorRole::TextInverse))
+                    TokenId::Color(ColorToken::PrimaryForeground)
                 ),
-                declaration(Property::BorderWidth, StyleValue::Points(1)),
-                declaration(
-                    Property::BorderColor,
-                    StyleValue::Color(Color::Role(ColorRole::BorderAccent))
-                ),
-                declaration(Property::Radius, StyleValue::Points(6)),
+                declaration(Property::BorderTop, thin),
+                declaration(Property::BorderRight, thin),
+                declaration(Property::BorderBottom, thin),
+                declaration(Property::BorderLeft, thin),
+                token(Property::BorderColor, TokenId::Color(ColorToken::Primary)),
+                token(Property::Radius, TokenId::Radius(RadiusToken::Medium)),
                 declaration(Property::Opacity, StyleValue::Opacity(50)),
             ]
         );
     }
 
     #[test]
-    fn text_utilities_map_to_size_and_weight() {
-        let parsed = parse_class_literal("text-sm text-base text-lg font-normal font-semibold")
-            .expect("parse");
+    fn text_utilities_map_to_size_weight_line_height_and_alignment() {
+        let parsed = parse_class_literal(
+            "text-sm text-base text-lg font-normal font-semibold leading-tight text-center",
+        )
+        .expect("parse");
         assert_eq!(
             parsed,
             vec![
-                declaration(Property::FontSize, StyleValue::Points(12)),
-                declaration(Property::FontSize, StyleValue::Points(14)),
-                declaration(Property::FontSize, StyleValue::Points(16)),
-                declaration(Property::FontWeight, StyleValue::Weight(400)),
-                declaration(Property::FontWeight, StyleValue::Weight(600)),
+                token(Property::FontSize, TokenId::FontSize(FontSizeToken::Small)),
+                token(Property::FontSize, TokenId::FontSize(FontSizeToken::Base)),
+                token(Property::FontSize, TokenId::FontSize(FontSizeToken::Large)),
+                token(
+                    Property::FontWeight,
+                    TokenId::FontWeight(FontWeightToken::Normal)
+                ),
+                token(
+                    Property::FontWeight,
+                    TokenId::FontWeight(FontWeightToken::Semibold)
+                ),
+                token(
+                    Property::LineHeight,
+                    TokenId::LineHeight(LineHeightToken::Tight)
+                ),
+                declaration(
+                    Property::TextAlign,
+                    StyleValue::TextAlign(TextAlign::Center)
+                ),
             ]
         );
+    }
+
+    #[test]
+    fn box_and_alignment_utilities_carry_their_tokens() {
+        let parsed = parse_class_literal(
+            "min-w-4 max-h-12 self-center border-t-2 rounded-full border-solid border-none",
+        )
+        .expect("parse");
+        assert_eq!(
+            parsed,
+            vec![
+                token(Property::MinWidth, TokenId::Spacing(SpacingToken::Step4)),
+                token(Property::MaxHeight, TokenId::Spacing(SpacingToken::Step12)),
+                declaration(
+                    Property::AlignSelf,
+                    StyleValue::AlignSelf(AlignSelf::Center)
+                ),
+                token(
+                    Property::BorderTop,
+                    TokenId::BorderWidth(BorderWidthToken::Thick)
+                ),
+                token(Property::Radius, TokenId::Radius(RadiusToken::Full)),
+                declaration(
+                    Property::BorderStyle,
+                    StyleValue::BorderStyle(BorderStyle::Solid)
+                ),
+                declaration(
+                    Property::BorderStyle,
+                    StyleValue::BorderStyle(BorderStyle::None)
+                ),
+            ]
+        );
+    }
+
+    #[test]
+    fn migrated_utilities_resolve_to_the_previous_defaults() {
+        let theme = Theme::light();
+        let resolved = |text: &str| -> Vec<(Property, StyleValue)> {
+            parse_class_literal(text)
+                .expect("parse")
+                .into_iter()
+                .map(|declaration| (declaration.property(), resolve(declaration.value(), &theme)))
+                .collect()
+        };
+        let color = |role| StyleValue::Color(Color::Literal(role));
+        assert_eq!(
+            resolved("bg-surface"),
+            vec![(Property::Background, color([255, 255, 255, 255]))]
+        );
+        assert_eq!(
+            resolved("bg-control"),
+            vec![(Property::Background, color([228, 228, 231, 255]))]
+        );
+        assert_eq!(
+            resolved("bg-control-hover"),
+            vec![(Property::Background, color([212, 212, 216, 255]))]
+        );
+        assert_eq!(
+            resolved("bg-control-pressed"),
+            vec![(Property::Background, color([161, 161, 170, 255]))]
+        );
+        assert_eq!(
+            resolved("bg-accent"),
+            vec![(Property::Background, color([37, 99, 235, 255]))]
+        );
+        assert_eq!(
+            resolved("bg-accent-hover"),
+            vec![(Property::Background, color([29, 78, 216, 255]))]
+        );
+        assert_eq!(
+            resolved("bg-accent-pressed"),
+            vec![(Property::Background, color([30, 64, 175, 255]))]
+        );
+        assert_eq!(
+            resolved("bg-danger"),
+            vec![(Property::Background, color([220, 38, 38, 255]))]
+        );
+        assert_eq!(
+            resolved("bg-danger-hover"),
+            vec![(Property::Background, color([185, 28, 28, 255]))]
+        );
+        assert_eq!(
+            resolved("text-default"),
+            vec![(Property::TextColor, color([24, 24, 27, 255]))]
+        );
+        assert_eq!(
+            resolved("text-muted"),
+            vec![(Property::TextColor, color([82, 82, 91, 255]))]
+        );
+        assert_eq!(
+            resolved("text-inverse"),
+            vec![(Property::TextColor, color([255, 255, 255, 255]))]
+        );
+        assert_eq!(
+            resolved("text-disabled"),
+            vec![(Property::TextColor, color([161, 161, 170, 255]))]
+        );
+        assert_eq!(
+            resolved("border-default"),
+            vec![(Property::BorderColor, color([161, 161, 170, 255]))]
+        );
+        assert_eq!(
+            resolved("border-accent"),
+            vec![(Property::BorderColor, color([37, 99, 235, 255]))]
+        );
+        assert_eq!(
+            resolved("p-2"),
+            vec![
+                (Property::PaddingTop, StyleValue::Points(8)),
+                (Property::PaddingRight, StyleValue::Points(8)),
+                (Property::PaddingBottom, StyleValue::Points(8)),
+                (Property::PaddingLeft, StyleValue::Points(8)),
+            ]
+        );
+        assert_eq!(
+            resolved("px-3"),
+            vec![
+                (Property::PaddingLeft, StyleValue::Points(12)),
+                (Property::PaddingRight, StyleValue::Points(12)),
+            ]
+        );
+        assert_eq!(
+            resolved("py-1"),
+            vec![
+                (Property::PaddingTop, StyleValue::Points(4)),
+                (Property::PaddingBottom, StyleValue::Points(4)),
+            ]
+        );
+        assert_eq!(
+            resolved("gap-4"),
+            vec![(Property::Gap, StyleValue::Points(16))]
+        );
+        for (utility, points) in [("rounded-sm", 4), ("rounded-md", 6), ("rounded-lg", 10)] {
+            assert_eq!(
+                resolved(utility),
+                vec![(
+                    Property::Radius,
+                    StyleValue::Radius(RadiusValue::Points(points))
+                )],
+                "{utility}"
+            );
+        }
+        for (utility, points) in [("text-sm", 12), ("text-base", 14), ("text-lg", 16)] {
+            assert_eq!(
+                resolved(utility),
+                vec![(Property::FontSize, StyleValue::Points(points))],
+                "{utility}"
+            );
+        }
+        for (utility, weight) in [("font-normal", 400), ("font-semibold", 600)] {
+            assert_eq!(
+                resolved(utility),
+                vec![(Property::FontWeight, StyleValue::Weight(weight))],
+                "{utility}"
+            );
+        }
+        let borders = resolved("border");
+        assert_eq!(borders.len(), 4, "the shorthand covers every side");
+        for (_, value) in borders {
+            assert_eq!(value, StyleValue::Points(1), "border is one point");
+        }
+        assert_eq!(
+            resolved("border-t-2"),
+            vec![(Property::BorderTop, StyleValue::Points(2))]
+        );
+        assert_eq!(
+            resolved("opacity-50"),
+            vec![(Property::Opacity, StyleValue::Opacity(50))]
+        );
+    }
+
+    #[test]
+    fn the_dark_theme_changes_only_color_tokens() {
+        let light = Theme::light();
+        let dark = Theme::dark();
+        let resolve_color = |text: &str, theme: &Theme| {
+            let declaration = parse_class_literal(text).expect("parse").remove(0);
+            resolve(declaration.value(), theme)
+        };
+        assert_eq!(
+            resolve_color("bg-accent", &dark),
+            StyleValue::Color(Color::Literal([96, 165, 250, 255]))
+        );
+        assert_eq!(
+            resolve_color("text-muted", &dark),
+            StyleValue::Color(Color::Literal([161, 161, 170, 255]))
+        );
+        for utility in ["p-2", "rounded-md", "text-sm", "font-semibold", "border"] {
+            assert_eq!(
+                resolve_color(utility, &light),
+                resolve_color(utility, &dark),
+                "{utility} is not a color token"
+            );
+        }
     }
 
     #[test]
@@ -637,18 +1195,18 @@ mod tests {
             vec![
                 StyleDeclaration::new(
                     Property::Background,
-                    StyleValue::Color(Color::Role(ColorRole::ControlHover)),
+                    StyleValue::Token(TokenId::Color(ColorToken::MutedHover)),
                     Condition::Disabled
                 ),
                 StyleDeclaration::new(
                     Property::Background,
-                    StyleValue::Color(Color::Role(ColorRole::Accent)),
+                    StyleValue::Token(TokenId::Color(ColorToken::Primary)),
                     Condition::Checked
                 ),
                 StyleDeclaration::new(Property::Opacity, StyleValue::Opacity(75), Condition::Focus),
                 StyleDeclaration::new(
                     Property::TextColor,
-                    StyleValue::Color(Color::Role(ColorRole::TextInverse)),
+                    StyleValue::Token(TokenId::Color(ColorToken::PrimaryForeground)),
                     Condition::AriaPressed
                 ),
             ]
@@ -656,6 +1214,64 @@ mod tests {
         assert!(Condition::Focus.rank() < Condition::Disabled.rank());
         assert!(Condition::Disabled.rank() < Condition::Checked.rank());
         assert!(Condition::Checked.rank() < Condition::AriaPressed.rank());
+    }
+
+    #[test]
+    fn the_extended_state_conditions_parse_with_the_documented_rank() {
+        let parsed = parse_class_literal(
+            "selected:bg-accent open:bg-control highlighted:bg-control-hover \
+             placeholder:text-muted read-only:text-disabled indeterminate:bg-danger \
+             invalid:border-accent drag-over:bg-accent-pressed",
+        )
+        .expect("parse");
+        assert_eq!(
+            parsed
+                .iter()
+                .map(|declaration| declaration.condition())
+                .collect::<Vec<_>>(),
+            vec![
+                Condition::Selected,
+                Condition::Open,
+                Condition::Highlighted,
+                Condition::Placeholder,
+                Condition::ReadOnly,
+                Condition::Indeterminate,
+                Condition::Invalid,
+                Condition::DragOver,
+            ]
+        );
+        assert!(Condition::Base.rank() < Condition::Dark.rank());
+        assert!(Condition::Dark.rank() < Condition::Hover.rank());
+        assert!(Condition::Hover.rank() < Condition::Focus.rank());
+        assert!(Condition::Focus.rank() < Condition::FocusVisible.rank());
+        assert!(Condition::FocusVisible.rank() < Condition::Active.rank());
+        assert!(Condition::Active.rank() < Condition::DragOver.rank());
+        assert!(Condition::DragOver.rank() < Condition::Disabled.rank());
+        assert!(Condition::Disabled.rank() < Condition::Checked.rank());
+        assert!(Condition::Checked.rank() < Condition::AriaPressed.rank());
+        assert!(Condition::AriaPressed.rank() < Condition::Selected.rank());
+        assert!(Condition::Selected.rank() < Condition::Open.rank());
+        assert!(Condition::Open.rank() < Condition::Highlighted.rank());
+        assert!(Condition::Highlighted.rank() < Condition::Placeholder.rank());
+        assert!(Condition::Placeholder.rank() < Condition::ReadOnly.rank());
+        assert!(Condition::ReadOnly.rank() < Condition::Indeterminate.rank());
+        assert!(Condition::Indeterminate.rank() < Condition::Invalid.rank());
+    }
+
+    #[test]
+    fn new_state_conditions_still_reject_layout_properties() {
+        let errors =
+            parse_class_literal("selected:w-full open:p-2 invalid:min-w-4 drag-over:leading-tight")
+                .expect_err("layout properties");
+        assert_eq!(errors.len(), 4);
+        for error in &errors {
+            assert_eq!(
+                error.message(),
+                "state variants may only set paint properties",
+                "{}",
+                error.token()
+            );
+        }
     }
 
     #[test]
@@ -668,7 +1284,11 @@ mod tests {
         );
         let paint = parse_class_literal("disabled:border disabled:opacity-50 disabled:rounded-md")
             .expect("border width, opacity and radius are paint");
-        assert_eq!(paint.len(), 3);
+        assert_eq!(
+            paint.len(),
+            6,
+            "border expands to one paint declaration per side"
+        );
     }
 
     #[test]
@@ -682,17 +1302,17 @@ mod tests {
             vec![
                 StyleDeclaration::new(
                     Property::Background,
-                    StyleValue::Color(Color::Role(ColorRole::ControlHover)),
+                    StyleValue::Token(TokenId::Color(ColorToken::MutedHover)),
                     Condition::Hover
                 ),
                 StyleDeclaration::new(
                     Property::Background,
-                    StyleValue::Color(Color::Role(ColorRole::ControlPressed)),
+                    StyleValue::Token(TokenId::Color(ColorToken::MutedPressed)),
                     Condition::Active
                 ),
                 StyleDeclaration::new(
                     Property::BorderColor,
-                    StyleValue::Color(Color::Role(ColorRole::BorderAccent)),
+                    StyleValue::Token(TokenId::Color(ColorToken::Primary)),
                     Condition::FocusVisible
                 ),
             ]
@@ -710,12 +1330,12 @@ mod tests {
             vec![
                 StyleDeclaration::new(
                     Property::Background,
-                    StyleValue::Color(Color::Role(ColorRole::Surface)),
+                    StyleValue::Token(TokenId::Color(ColorToken::Surface)),
                     Condition::Dark
                 ),
                 StyleDeclaration::new(
                     Property::Background,
-                    StyleValue::Color(Color::Role(ColorRole::ControlHover)),
+                    StyleValue::Token(TokenId::Color(ColorToken::MutedHover)),
                     Condition::Hover
                 ),
             ]
@@ -751,11 +1371,12 @@ mod tests {
 
     #[test]
     fn inline_declarations_carry_the_inline_origin() {
-        let inline = StyleDeclaration::inline(Property::Background, role(ColorRole::Accent));
+        let role = StyleValue::Color(Color::Role(ColorRole::Accent));
+        let inline = StyleDeclaration::inline(Property::Background, role);
         assert_eq!(inline.origin(), StyleOrigin::Inline);
         assert_eq!(inline.condition(), Condition::Base);
         assert_eq!(
-            declaration(Property::Background, role(ColorRole::Accent)).origin(),
+            declaration(Property::Background, role).origin(),
             StyleOrigin::Class
         );
     }

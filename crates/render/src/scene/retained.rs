@@ -17,6 +17,7 @@ use taffy::prelude::{AvailableSpace, Style, TaffyTree};
 use zenui_presentation::{
     NodeId, PresentationDelta, PresentationKey, PresentationSnapshot, SnapshotElement, SnapshotNode,
 };
+use zenui_style::theme::Theme;
 
 use crate::SceneError;
 use crate::layout::geometry::Viewport;
@@ -57,8 +58,11 @@ pub(super) struct RetainedLayout {
     focus_visible: bool,
     hovered: Option<NodeId>,
     pressed: Option<NodeId>,
+    drag_over: Option<NodeId>,
     hover_path: Vec<NodeId>,
     press_path: Vec<NodeId>,
+    /// class token 解析使用的主题；变化时重解析全部元素。
+    theme: Theme,
     /// 顶层元素的 key 顺序；根序列变化走全量重建。
     root_keys: Vec<PresentationKey>,
     /// 合成根；它不进入 `meta`，也不计入重算节点数。
@@ -114,7 +118,7 @@ impl RetainedLayout {
         paths: &InteractionPaths,
         shaper: &mut TextShaper,
     ) -> Result<(Self, u64), SceneError> {
-        let mut builder = Builder::new(snapshot, *env, paths);
+        let mut builder = Builder::new(snapshot, env, paths);
         let root = builder.build_roots(viewport)?;
         compute_layout(&mut builder.tree, root, viewport, shaper)?;
         let nodes_recomputed = builder.meta.len() as u64;
@@ -125,6 +129,8 @@ impl RetainedLayout {
             focus_visible: env.focus_visible(),
             hovered: env.hovered(),
             pressed: env.pressed(),
+            drag_over: env.drag_over(),
+            theme: env.theme().clone(),
             hover_path: paths.hover_path().to_vec(),
             press_path: paths.press_path().to_vec(),
             root_keys: snapshot.roots().iter().map(SnapshotNode::key).collect(),
@@ -168,8 +174,12 @@ impl RetainedLayout {
         self.focus_visible = env.focus_visible();
         self.hovered = env.hovered();
         self.pressed = env.pressed();
+        self.drag_over = env.drag_over();
         self.hover_path = paths.hover_path().to_vec();
         self.press_path = paths.press_path().to_vec();
+        if self.theme != *env.theme() {
+            self.theme = env.theme().clone();
+        }
     }
 
     /// 重解析由外观、焦点与交互路径驱动的样式。
@@ -183,7 +193,9 @@ impl RetainedLayout {
         paths: &InteractionPaths,
         invalidated: &mut HashSet<TaffyNodeId>,
     ) -> Result<(), SceneError> {
-        if self.snapshot.appearance() != snapshot.appearance() {
+        // 外观驱动 `dark:`，主题驱动 token 取值；两者都可能改变已解析样式，
+        // 因此都触发全量重解析。
+        if self.snapshot.appearance() != snapshot.appearance() || self.theme != *env.theme() {
             for element in snapshot.elements() {
                 self.refresh_element(snapshot, element, env, paths, invalidated)?;
             }
@@ -194,7 +206,9 @@ impl RetainedLayout {
         let focus_changed = old_focus != new_focus || self.focus_visible != env.focus_visible();
         let paths_changed =
             self.hover_path != paths.hover_path() || self.press_path != paths.press_path();
-        let pointer_changed = self.hovered != env.hovered() || self.pressed != env.pressed();
+        let pointer_changed = self.hovered != env.hovered()
+            || self.pressed != env.pressed()
+            || self.drag_over != env.drag_over();
         if !focus_changed && !paths_changed && !pointer_changed {
             return Ok(());
         }
@@ -208,9 +222,16 @@ impl RetainedLayout {
             }
         }
         if pointer_changed {
-            for id in [self.hovered, env.hovered(), self.pressed, env.pressed()]
-                .into_iter()
-                .flatten()
+            for id in [
+                self.hovered,
+                env.hovered(),
+                self.pressed,
+                env.pressed(),
+                self.drag_over,
+                env.drag_over(),
+            ]
+            .into_iter()
+            .flatten()
             {
                 if seen.insert(id) {
                     affected.push(id);

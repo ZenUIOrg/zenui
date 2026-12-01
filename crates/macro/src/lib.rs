@@ -205,6 +205,8 @@ fn attr_key_tokens(key: AttrKey) -> TokenStream {
         AttrKey::Type => quote! { Type },
         AttrKey::Label => quote! { Label },
         AttrKey::Pressed => quote! { Pressed },
+        AttrKey::Highlighted => quote! { Highlighted },
+        AttrKey::Indeterminate => quote! { Indeterminate },
         AttrKey::Selected => quote! { Selected },
         AttrKey::Expanded => quote! { Expanded },
         AttrKey::ReadOnly => quote! { ReadOnly },
@@ -405,6 +407,14 @@ fn condition_tokens(condition: Condition) -> TokenStream {
         Condition::Disabled => quote! { Disabled },
         Condition::Checked => quote! { Checked },
         Condition::AriaPressed => quote! { AriaPressed },
+        Condition::DragOver => quote! { DragOver },
+        Condition::Selected => quote! { Selected },
+        Condition::Open => quote! { Open },
+        Condition::Highlighted => quote! { Highlighted },
+        Condition::Placeholder => quote! { Placeholder },
+        Condition::ReadOnly => quote! { ReadOnly },
+        Condition::Indeterminate => quote! { Indeterminate },
+        Condition::Invalid => quote! { Invalid },
     }
 }
 
@@ -412,22 +422,38 @@ fn property_tokens(property: Property) -> TokenStream {
     match property {
         Property::PaddingX => quote! { PaddingX },
         Property::PaddingY => quote! { PaddingY },
+        Property::PaddingTop => quote! { PaddingTop },
+        Property::PaddingRight => quote! { PaddingRight },
+        Property::PaddingBottom => quote! { PaddingBottom },
+        Property::PaddingLeft => quote! { PaddingLeft },
         Property::Gap => quote! { Gap },
         Property::FlexDirection => quote! { FlexDirection },
         Property::FlexWrap => quote! { FlexWrap },
         Property::AlignItems => quote! { AlignItems },
+        Property::AlignSelf => quote! { AlignSelf },
         Property::JustifyContent => quote! { JustifyContent },
         Property::Width => quote! { Width },
         Property::Height => quote! { Height },
+        Property::MinWidth => quote! { MinWidth },
+        Property::MinHeight => quote! { MinHeight },
+        Property::MaxWidth => quote! { MaxWidth },
+        Property::MaxHeight => quote! { MaxHeight },
         Property::FlexGrow => quote! { FlexGrow },
         Property::Background => quote! { Background },
         Property::TextColor => quote! { TextColor },
         Property::BorderColor => quote! { BorderColor },
         Property::BorderWidth => quote! { BorderWidth },
+        Property::BorderTop => quote! { BorderTop },
+        Property::BorderRight => quote! { BorderRight },
+        Property::BorderBottom => quote! { BorderBottom },
+        Property::BorderLeft => quote! { BorderLeft },
+        Property::BorderStyle => quote! { BorderStyle },
         Property::Radius => quote! { Radius },
         Property::Opacity => quote! { Opacity },
         Property::FontSize => quote! { FontSize },
         Property::FontWeight => quote! { FontWeight },
+        Property::LineHeight => quote! { LineHeight },
+        Property::TextAlign => quote! { TextAlign },
     }
 }
 
@@ -463,6 +489,183 @@ fn style_value_tokens(value: StyleValue) -> TokenStream {
         StyleValue::Weight(weight) => {
             quote! { ::zenui::style::StyleValue::Weight(#weight) }
         }
+        StyleValue::Token(token) => {
+            let token = token_tokens(token);
+            quote! { ::zenui::style::StyleValue::Token(#token) }
+        }
+        StyleValue::Radius(radius) => {
+            let value = match radius {
+                zenui_style::token::RadiusValue::Points(points) => {
+                    quote! { ::zenui::style::token::RadiusValue::Points(#points) }
+                }
+                zenui_style::token::RadiusValue::Full => {
+                    quote! { ::zenui::style::token::RadiusValue::Full }
+                }
+            };
+            quote! { ::zenui::style::StyleValue::Radius(#value) }
+        }
+        StyleValue::LineHeight(line) => {
+            let fixed = line.fixed();
+            quote! {
+                ::zenui::style::StyleValue::LineHeight(
+                    ::zenui::style::token::LineHeight::from_fixed(#fixed)
+                )
+            }
+        }
+        StyleValue::AlignSelf(value) => {
+            let value = align_self_tokens(value);
+            quote! { ::zenui::style::StyleValue::AlignSelf(::zenui::style::AlignSelf::#value) }
+        }
+        StyleValue::TextAlign(value) => {
+            let value = text_align_tokens(value);
+            quote! { ::zenui::style::StyleValue::TextAlign(::zenui::style::TextAlign::#value) }
+        }
+        StyleValue::BorderStyle(value) => {
+            let value = border_style_tokens(value);
+            quote! { ::zenui::style::StyleValue::BorderStyle(::zenui::style::BorderStyle::#value) }
+        }
+    }
+}
+
+fn align_self_tokens(value: zenui_style::AlignSelf) -> TokenStream {
+    match value {
+        zenui_style::AlignSelf::Start => quote! { Start },
+        zenui_style::AlignSelf::Center => quote! { Center },
+        zenui_style::AlignSelf::End => quote! { End },
+        zenui_style::AlignSelf::Stretch => quote! { Stretch },
+    }
+}
+
+fn text_align_tokens(value: zenui_style::TextAlign) -> TokenStream {
+    match value {
+        zenui_style::TextAlign::Start => quote! { Start },
+        zenui_style::TextAlign::Left => quote! { Left },
+        zenui_style::TextAlign::Center => quote! { Center },
+        zenui_style::TextAlign::Right => quote! { Right },
+    }
+}
+
+fn border_style_tokens(value: zenui_style::BorderStyle) -> TokenStream {
+    match value {
+        zenui_style::BorderStyle::Solid => quote! { Solid },
+        zenui_style::BorderStyle::None => quote! { None },
+    }
+}
+
+/// class 词表只产生布局、绘制与排版 token；其它类别不经过宏展开。
+fn token_tokens(token: zenui_style::token::TokenId) -> TokenStream {
+    use zenui_style::token::TokenId;
+    let (variant_of_id, category, variant) = match token {
+        TokenId::Color(token) => (
+            "Color",
+            "ColorToken",
+            match token {
+                zenui_style::token::ColorToken::Background => "Background",
+                zenui_style::token::ColorToken::Surface => "Surface",
+                zenui_style::token::ColorToken::Foreground => "Foreground",
+                zenui_style::token::ColorToken::Muted => "Muted",
+                zenui_style::token::ColorToken::MutedHover => "MutedHover",
+                zenui_style::token::ColorToken::MutedPressed => "MutedPressed",
+                zenui_style::token::ColorToken::MutedForeground => "MutedForeground",
+                zenui_style::token::ColorToken::DisabledForeground => "DisabledForeground",
+                zenui_style::token::ColorToken::Border => "Border",
+                zenui_style::token::ColorToken::Input => "Input",
+                zenui_style::token::ColorToken::Primary => "Primary",
+                zenui_style::token::ColorToken::PrimaryHover => "PrimaryHover",
+                zenui_style::token::ColorToken::PrimaryPressed => "PrimaryPressed",
+                zenui_style::token::ColorToken::PrimaryForeground => "PrimaryForeground",
+                zenui_style::token::ColorToken::Destructive => "Destructive",
+                zenui_style::token::ColorToken::DestructiveHover => "DestructiveHover",
+                zenui_style::token::ColorToken::DestructiveForeground => "DestructiveForeground",
+                zenui_style::token::ColorToken::Ring => "Ring",
+                zenui_style::token::ColorToken::RingBorder => "RingBorder",
+                zenui_style::token::ColorToken::Overlay => "Overlay",
+                zenui_style::token::ColorToken::Shadow => "Shadow",
+                zenui_style::token::ColorToken::Success => "Success",
+                zenui_style::token::ColorToken::Warning => "Warning",
+                zenui_style::token::ColorToken::Info => "Info",
+            },
+        ),
+        TokenId::Spacing(token) => (
+            "Spacing",
+            "SpacingToken",
+            match token {
+                zenui_style::token::SpacingToken::Step0 => "Step0",
+                zenui_style::token::SpacingToken::Step1 => "Step1",
+                zenui_style::token::SpacingToken::Step2 => "Step2",
+                zenui_style::token::SpacingToken::Step3 => "Step3",
+                zenui_style::token::SpacingToken::Step4 => "Step4",
+                zenui_style::token::SpacingToken::Step6 => "Step6",
+                zenui_style::token::SpacingToken::Step8 => "Step8",
+                zenui_style::token::SpacingToken::Step10 => "Step10",
+                zenui_style::token::SpacingToken::Step12 => "Step12",
+                zenui_style::token::SpacingToken::Step16 => "Step16",
+                zenui_style::token::SpacingToken::Step20 => "Step20",
+                zenui_style::token::SpacingToken::Step24 => "Step24",
+            },
+        ),
+        TokenId::Radius(token) => (
+            "Radius",
+            "RadiusToken",
+            match token {
+                zenui_style::token::RadiusToken::None => "None",
+                zenui_style::token::RadiusToken::Small => "Small",
+                zenui_style::token::RadiusToken::Medium => "Medium",
+                zenui_style::token::RadiusToken::Large => "Large",
+                zenui_style::token::RadiusToken::XLarge => "XLarge",
+                zenui_style::token::RadiusToken::Full => "Full",
+            },
+        ),
+        TokenId::FontSize(token) => (
+            "FontSize",
+            "FontSizeToken",
+            match token {
+                zenui_style::token::FontSizeToken::XSmall => "XSmall",
+                zenui_style::token::FontSizeToken::Small => "Small",
+                zenui_style::token::FontSizeToken::Base => "Base",
+                zenui_style::token::FontSizeToken::Large => "Large",
+                zenui_style::token::FontSizeToken::XLarge => "XLarge",
+                zenui_style::token::FontSizeToken::XXLarge => "XXLarge",
+            },
+        ),
+        TokenId::FontWeight(token) => (
+            "FontWeight",
+            "FontWeightToken",
+            match token {
+                zenui_style::token::FontWeightToken::Normal => "Normal",
+                zenui_style::token::FontWeightToken::Medium => "Medium",
+                zenui_style::token::FontWeightToken::Semibold => "Semibold",
+                zenui_style::token::FontWeightToken::Bold => "Bold",
+            },
+        ),
+        TokenId::LineHeight(token) => (
+            "LineHeight",
+            "LineHeightToken",
+            match token {
+                zenui_style::token::LineHeightToken::Tight => "Tight",
+                zenui_style::token::LineHeightToken::Normal => "Normal",
+                zenui_style::token::LineHeightToken::Relaxed => "Relaxed",
+                zenui_style::token::LineHeightToken::Loose => "Loose",
+            },
+        ),
+        TokenId::BorderWidth(token) => (
+            "BorderWidth",
+            "BorderWidthToken",
+            match token {
+                zenui_style::token::BorderWidthToken::None => "None",
+                zenui_style::token::BorderWidthToken::Thin => "Thin",
+                zenui_style::token::BorderWidthToken::Thick => "Thick",
+            },
+        ),
+        _ => unreachable!("the class vocabulary only emits style-shaped tokens"),
+    };
+    let variant_of_id = format_ident!("{variant_of_id}");
+    let category = format_ident!("{category}");
+    let variant = format_ident!("{variant}");
+    quote! {
+        ::zenui::style::token::TokenId::#variant_of_id(
+            ::zenui::style::token::#category::#variant
+        )
     }
 }
 

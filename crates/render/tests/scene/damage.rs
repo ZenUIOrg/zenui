@@ -468,10 +468,11 @@ fn focus_hover_and_press_damage_the_changed_control() {
     fixture.present(&document, None);
     let button = node(2);
     for env in [
-        fixture.env.with_hovered(Some(button)),
-        fixture.env.with_pressed(Some(button)),
+        fixture.env.clone().with_hovered(Some(button)),
+        fixture.env.clone().with_pressed(Some(button)),
         fixture
             .env
+            .clone()
             .with_hovered(Some(button))
             .with_pressed(Some(button)),
     ] {

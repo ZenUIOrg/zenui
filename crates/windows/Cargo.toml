@@ -24,6 +24,8 @@ windows.workspace = true
 zenui-host.workspace = true
 zenui-presentation.workspace = true
 zenui-runtime.workspace = true
+# 宿主按外观与系统高对比度采样选择 class token 的主题取值集合。
+zenui-style.workspace = true
 
 [dev-dependencies]
 zenui-demo.workspace = true

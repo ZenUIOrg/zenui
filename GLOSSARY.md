@@ -289,19 +289,19 @@ _Avoid_: inline css, dynamic css
 _Avoid_: css class, utility string
 
 **Condition**:
-一条声明生效所需的已提交状态、应用外观或宿主瞬态，例如 `dark:`、`hover:`、`aria-pressed:`；同属性冲突先比条件 rank，再比源码顺序。
+一条声明生效所需的已提交状态、应用外观或宿主瞬态，例如 `dark:`、`hover:`、`aria-pressed:`、`selected:`、`invalid:`、`drag-over:`；同属性冲突先比条件 rank，再比源码顺序。状态变体只能设置绘制属性。
 _Avoid_: pseudo-class, selector
 
 **Appearance**:
-应用的 `Light`/`Dark` 外观，属于已提交状态，随快照参与相等性并影响调色板与 `dark:`；不跟随操作系统设置。系统高对比度开启时，宿主用高对比度调色板覆盖角色颜色。
+应用的 `Light`/`Dark` 外观，属于已提交状态，随快照参与相等性并驱动 `dark:`；不跟随操作系统设置。宿主按外观选择调色板与主题，两者是并列的呈现输入。系统高对比度开启时，宿主用高对比度调色板和高对比度主题覆盖角色颜色与 token 值。
 _Avoid_: theme (when meaning the OS mode), color scheme
 
 **Design token**:
-样式词表中的命名视觉值：颜色、间距、圆角、字号、字重、行高、边框宽度、阴影、动效与 z 层级。登记在 `zenui-style::token`，具体值由主题提供，组件不复制数值。当前登记已存在，class 解析、场景与渲染调色板尚未迁移。
+样式词表中的命名视觉值：颜色、间距、圆角、字号、字重、行高、边框宽度、阴影、动效与 z 层级。登记在 `zenui-style::token`，具体值由主题提供，组件不复制数值。class 解析把既有 utility 发射为 token 引用，场景按主题解析；渲染调色板尚未迁移。
 _Avoid_: css variable, utility value
 
 **Theme**:
-一组 token 到值的映射，分为 light、dark、宿主采样的高对比度与应用自定义主题；`ThemeMode` 记录来源，缺失 token 是显式错误，不以默认值兜底。它不是 appearance：外观是应用已提交状态，主题是取值集合。
+一组 token 到值的映射，分为 light、dark、宿主采样的高对比度与应用自定义主题；`ThemeMode` 记录来源，缺失 token 是显式错误，不以默认值兜底。它不是 appearance：外观是应用已提交状态，主题是取值集合；宿主把主题放进 `SceneEnv`，供场景解析 class token。
 _Avoid_: skin, color scheme (when meaning the token set)
 
 **System preferences**:
@@ -309,7 +309,7 @@ _Avoid_: skin, color scheme (when meaning the token set)
 _Avoid_: accessibility theme, font scale (when meaning the OS setting)
 
 **Resolved style**:
-场景构建时由 intrinsic 默认、class 与 inline 声明合并后的值，供布局、文本整形与绘制共用。
+场景构建时由 intrinsic 默认、class 与 inline 声明合并后的值，供布局、文本整形与绘制共用；class 的 token 引用在这一步按 `SceneEnv` 的主题解析成具体颜色与几何值。
 _Avoid_: computed style, final css
 
 **Presentation transient**:

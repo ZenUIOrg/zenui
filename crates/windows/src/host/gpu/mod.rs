@@ -994,7 +994,12 @@ impl Host {
             snapshot,
             delta,
             viewport,
-            &scene_env(window, self.system_preferences),
+            &scene_env(
+                window,
+                self.system_preferences,
+                snapshot.appearance(),
+                high_contrast_colors,
+            ),
             &window.interaction,
             &mut window.scene_cache,
         )
@@ -1012,7 +1017,12 @@ impl Host {
                 snapshot,
                 None,
                 viewport,
-                &scene_env(window, self.system_preferences),
+                &scene_env(
+                    window,
+                    self.system_preferences,
+                    snapshot.appearance(),
+                    high_contrast_colors,
+                ),
                 &window.interaction,
                 &mut window.scene_cache,
             )

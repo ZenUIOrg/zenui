@@ -42,7 +42,7 @@ struct EditView<'a> {
 struct Emitter<'a> {
     layout: &'a RetainedLayout,
     snapshot: &'a PresentationSnapshot,
-    env: SceneEnv,
+    env: &'a SceneEnv,
     paths: &'a InteractionPaths,
     clip: Rect,
     viewport: Viewport,
@@ -111,7 +111,7 @@ fn emit(
     let emitter = Emitter {
         layout,
         snapshot,
-        env: *env,
+        env,
         paths,
         clip,
         viewport,
@@ -276,8 +276,8 @@ impl Emitter<'_> {
         }
 
         let visual = visual(intrinsic, element);
-        let hovered = hovered_self(&self.env, self.paths, id);
-        let pointer_pressed = pressed_self(&self.env, self.paths, id);
+        let hovered = hovered_self(self.env, self.paths, id);
+        let pointer_pressed = pressed_self(self.env, self.paths, id);
         let offset = -(scene.scroll_offset as f32);
         let scene_runs = translated_runs(&content_runs, offset);
         let scene_stops = caret_stops.map(|stops: Vec<CaretStop>| {

@@ -19,6 +19,12 @@ const HC: HighContrastColors = HighContrastColors {
 };
 
 #[test]
+fn the_default_theme_is_the_light_theme() {
+    assert_eq!(Theme::default(), Theme::light());
+    assert_eq!(Theme::default().mode(), ThemeMode::Light);
+}
+
+#[test]
 fn built_in_themes_resolve_every_token() {
     let themes = [Theme::light(), Theme::dark(), Theme::high_contrast(HC)];
     for theme in themes {

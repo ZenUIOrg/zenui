@@ -1,11 +1,31 @@
 #![allow(dead_code, unused_braces)]
 
 use zenui::prelude::*;
+use zenui::style::theme::Theme;
+use zenui::style::token::{ColorToken, SpacingToken, TokenId, TokenValue};
 use zenui_demo::*;
 use zenui_render::{
     DecorationKind, InteractionPaths, Point, Rect, Scene, SceneCache, SceneElement, SceneEnv,
     SceneError, Viewport,
 };
+
+/// 浅色主题解析一个颜色 token；class 颜色在场景构建时已展开成具体字节。
+fn token_color(token: ColorToken) -> Color {
+    Color::Literal(
+        Theme::light()
+            .color(token)
+            .expect("the built-in theme covers every token"),
+    )
+}
+
+/// 深色主题解析一个颜色 token。
+fn dark_token_color(token: ColorToken) -> Color {
+    Color::Literal(
+        Theme::dark()
+            .color(token)
+            .expect("the built-in theme covers every token"),
+    )
+}
 
 fn runtime() -> Runtime {
     let mut app = Runtime::new();
@@ -870,8 +890,8 @@ fn paint_classes_resolve_colors_radius_and_opacity() {
     let style = root.resolved_style();
     assert_eq!(
         style.background(),
-        Some(Color::Role(ColorRole::Surface)),
-        "bg-surface resolves to its semantic role"
+        Some(token_color(ColorToken::Surface)),
+        "bg-surface resolves its token through the light theme"
     );
     assert_eq!(style.radius(), 10.0, "rounded-lg is a 10-point radius");
     assert_eq!(style.opacity(), 1.0, "no opacity class means fully opaque");
@@ -882,16 +902,16 @@ fn paint_classes_resolve_colors_radius_and_opacity() {
         .resolved_style();
     assert_eq!(
         button.background(),
-        Some(Color::Role(ColorRole::Accent)),
-        "bg-accent stays a role until the palette resolves it"
+        Some(token_color(ColorToken::Primary)),
+        "bg-accent resolves the primary token in the scene"
     );
     assert_eq!(
         button.text_color(),
-        Some(Color::Role(ColorRole::TextInverse))
+        Some(token_color(ColorToken::PrimaryForeground))
     );
     assert_eq!(
         button.border_color(),
-        Some(Color::Role(ColorRole::BorderAccent))
+        Some(token_color(ColorToken::Primary))
     );
     assert_eq!(button.border_width(), Some(1.0), "border is one point");
     assert_eq!(button.radius(), 6.0, "rounded-md is a 6-point radius");
@@ -901,7 +921,10 @@ fn paint_classes_resolve_colors_radius_and_opacity() {
         .node(by_text(&snapshot, "text", "Muted"))
         .expect("muted text")
         .resolved_style();
-    assert_eq!(text.text_color(), Some(Color::Role(ColorRole::TextMuted)));
+    assert_eq!(
+        text.text_color(),
+        Some(token_color(ColorToken::MutedForeground))
+    );
 }
 
 #[test]
@@ -1000,22 +1023,22 @@ fn semantic_conditions_select_declarations_from_committed_state() {
 
     assert_eq!(
         background_by_label(&snapshot, &scene, "dead"),
-        Some(Color::Role(ColorRole::Danger)),
+        Some(token_color(ColorToken::Destructive)),
         "disabled: applies while the button is disabled"
     );
     assert_eq!(
         background_by_label(&snapshot, &scene, "toggle"),
-        Some(Color::Role(ColorRole::Accent)),
+        Some(token_color(ColorToken::Primary)),
         "aria-pressed: follows the semantic toggle"
     );
     assert_eq!(
         background_by_label(&snapshot, &scene, "checked"),
-        Some(Color::Role(ColorRole::Accent)),
+        Some(token_color(ColorToken::Primary)),
         "checked: follows the committed checkbox state"
     );
     assert_eq!(
         background_by_label(&snapshot, &scene, "editor"),
-        Some(Color::Role(ColorRole::Accent)),
+        Some(token_color(ColorToken::Primary)),
         "focus: follows the committed focus"
     );
 
@@ -1028,7 +1051,7 @@ fn semantic_conditions_select_declarations_from_committed_state() {
             .expect("editor")
             .resolved_style()
             .background(),
-        Some(Color::Role(ColorRole::Control)),
+        Some(token_color(ColorToken::Muted)),
         "the base declaration returns once focus is gone"
     );
 }
@@ -1059,12 +1082,12 @@ fn condition_rank_and_source_order_break_ties() {
 
     assert_eq!(
         background_by_label(&snapshot, &scene, "ranked"),
-        Some(Color::Role(ColorRole::Accent)),
+        Some(token_color(ColorToken::Primary)),
         "aria-pressed outranks disabled even when it appears earlier"
     );
     assert_eq!(
         background_by_label(&snapshot, &scene, "tied"),
-        Some(Color::Role(ColorRole::Danger)),
+        Some(token_color(ColorToken::Destructive)),
         "equal conditions use the later source order"
     );
 }
@@ -1078,13 +1101,13 @@ fn the_demo_filters_show_their_selected_style_and_still_filter() {
     let scene = build_scene(&snapshot, 800.0);
     assert_eq!(
         background_by_text(&snapshot, &scene, "All"),
-        Some(Color::Role(ColorRole::Accent)),
-        "the selected filter uses the accent role"
+        Some(token_color(ColorToken::Primary)),
+        "the selected filter uses the primary token"
     );
     assert_eq!(
         background_by_text(&snapshot, &scene, "Active"),
-        Some(Color::Role(ColorRole::Control)),
-        "an unselected filter uses the control role"
+        Some(token_color(ColorToken::Muted)),
+        "an unselected filter uses the muted token"
     );
 
     app.click_text("Active").expect("filter active");
@@ -1100,8 +1123,8 @@ fn the_demo_filters_show_their_selected_style_and_still_filter() {
             .expect("Active")
             .resolved_style()
             .background(),
-        Some(Color::Role(ColorRole::Accent)),
-        "the newly selected filter gains the accent role"
+        Some(token_color(ColorToken::Primary)),
+        "the newly selected filter gains the primary token"
     );
 }
 
@@ -1326,11 +1349,11 @@ fn pointer_and_modality_conditions_select_from_the_scene_environment() {
     .expect("scene");
     assert_eq!(
         background(&plain, button),
-        Some(Color::Role(ColorRole::Control))
+        Some(token_color(ColorToken::Muted))
     );
     assert_eq!(
         background(&plain, editor),
-        Some(Color::Role(ColorRole::Control)),
+        Some(token_color(ColorToken::Muted)),
         "focus alone is not focus-visible"
     );
 
@@ -1343,7 +1366,7 @@ fn pointer_and_modality_conditions_select_from_the_scene_environment() {
     .expect("scene");
     assert_eq!(
         background(&hovered, button),
-        Some(Color::Role(ColorRole::ControlHover))
+        Some(token_color(ColorToken::MutedHover))
     );
     assert!(hovered.node(button).expect("button").hovered());
     assert!(!hovered.node(button).expect("button").pointer_pressed());
@@ -1359,7 +1382,7 @@ fn pointer_and_modality_conditions_select_from_the_scene_environment() {
     .expect("scene");
     assert_eq!(
         background(&pressed, button),
-        Some(Color::Role(ColorRole::ControlPressed)),
+        Some(token_color(ColorToken::MutedPressed)),
         "active outranks hover"
     );
     assert!(pressed.node(button).expect("button").pointer_pressed());
@@ -1373,7 +1396,7 @@ fn pointer_and_modality_conditions_select_from_the_scene_environment() {
     .expect("scene");
     assert_eq!(
         background(&keyboard, editor),
-        Some(Color::Role(ColorRole::Accent)),
+        Some(token_color(ColorToken::Primary)),
         "focus-visible follows the host modality"
     );
 }
@@ -1399,16 +1422,17 @@ fn dark_conditions_follow_the_snapshot_appearance() {
             .expect("element")
             .resolved_style()
             .background(),
-        Some(Color::Role(ColorRole::Surface))
+        Some(token_color(ColorToken::Surface))
     );
 
     app.set_appearance(Appearance::Dark).expect("switch theme");
     let dark = app.presentation().expect("snapshot");
     assert_eq!(dark.appearance(), Appearance::Dark);
+    // 外观驱动 `dark:` 条件，主题提供 token 取值；宿主把两者一起切换。
     let scene = Scene::build_with(
         &dark,
         viewport,
-        &SceneEnv::default(),
+        &SceneEnv::default().with_theme(Theme::dark()),
         &zenui_render::InteractionPaths::default(),
     )
     .expect("scene");
@@ -1418,7 +1442,7 @@ fn dark_conditions_follow_the_snapshot_appearance() {
             .expect("element")
             .resolved_style()
             .background(),
-        Some(Color::Role(ColorRole::Accent)),
+        Some(dark_token_color(ColorToken::Primary)),
         "dark: declarations follow the committed appearance"
     );
 }
@@ -2808,7 +2832,7 @@ fn hover_and_press_paths_style_ancestors_and_reach_the_cache_key() {
     .expect("plain scene");
     assert_eq!(
         background(&plain, row),
-        Some(Color::Role(ColorRole::Surface))
+        Some(token_color(ColorToken::Surface))
     );
     assert_eq!(plain.cache_key().interaction_generation(), 0);
 
@@ -2817,7 +2841,7 @@ fn hover_and_press_paths_style_ancestors_and_reach_the_cache_key() {
         Scene::build_with(&snapshot, viewport(400.0), &env, &hover_only).expect("hover-only scene");
     assert_eq!(
         background(&hovered, row),
-        Some(Color::Role(ColorRole::Accent)),
+        Some(token_color(ColorToken::Primary)),
         "hover: applies to the ancestor in the path"
     );
 
@@ -2825,7 +2849,7 @@ fn hover_and_press_paths_style_ancestors_and_reach_the_cache_key() {
     let active = Scene::build_with(&snapshot, viewport(400.0), &env, &paths).expect("hover scene");
     assert_eq!(
         background(&active, row),
-        Some(Color::Role(ColorRole::ControlPressed)),
+        Some(token_color(ColorToken::MutedPressed)),
         "press outranks hover on an ancestor in the path"
     );
     assert!(active.node(child).expect("child").hovered());
@@ -2866,7 +2890,7 @@ fn env_generations_invalidate_the_scene_key_without_changing_geometry() {
     let inflated = Scene::build_with(
         &snapshot,
         viewport(400.0),
-        &env.with_env_generation(3).with_high_contrast(true),
+        &env.clone().with_env_generation(3).with_high_contrast(true),
         &paths,
     )
     .expect("env scene");
@@ -2898,5 +2922,350 @@ fn env_generations_invalidate_the_scene_key_without_changing_geometry() {
         repathed.cache_key(),
         base.cache_key(),
         "path generation alone changes the cache key"
+    );
+}
+
+#[test]
+fn class_tokens_resolve_through_the_scene_theme() {
+    let mut app = Runtime::new();
+    app.mount(|| {
+        view! { <view aria:label="themed" class="bg-accent p-2 rounded-md" /> }
+    })
+    .expect("mount");
+    let snapshot = app.presentation().expect("snapshot");
+    let id = snapshot.find_label("themed").expect("themed").id();
+    let paths = InteractionPaths::default();
+    let light = Scene::build_with(&snapshot, viewport(400.0), &SceneEnv::default(), &paths)
+        .expect("light scene");
+    let dark = Scene::build_with(
+        &snapshot,
+        viewport(400.0),
+        &SceneEnv::default().with_theme(Theme::dark()),
+        &paths,
+    )
+    .expect("dark scene");
+
+    let light_style = light.node(id).expect("light element").resolved_style();
+    let dark_style = dark.node(id).expect("dark element").resolved_style();
+    assert_eq!(
+        light_style.background(),
+        Some(token_color(ColorToken::Primary))
+    );
+    assert_eq!(
+        dark_style.background(),
+        Some(dark_token_color(ColorToken::Primary)),
+        "the same class resolves through the dark theme"
+    );
+    assert_eq!(light_style.radius(), 6.0);
+    assert_eq!(dark_style.radius(), 6.0, "non-color tokens stay identical");
+    assert_eq!(
+        light.node(id).expect("light").rect(),
+        dark.node(id).expect("dark").rect(),
+        "a color-only theme switch does not change geometry"
+    );
+}
+
+#[test]
+fn the_scene_cache_re_resolves_class_tokens_when_the_theme_changes() {
+    let mut app = Runtime::new();
+    app.mount(|| view! { <view aria:label="themed" class="bg-accent" /> })
+        .expect("mount");
+    let snapshot = app.presentation().expect("snapshot");
+    let id = snapshot.find_label("themed").expect("themed").id();
+    let paths = InteractionPaths::default();
+    let mut cache = SceneCache::new();
+    let light = Scene::build_cached(
+        &snapshot,
+        viewport(400.0),
+        &SceneEnv::default(),
+        &paths,
+        &mut cache,
+    )
+    .expect("light scene");
+    let dark = Scene::build_cached(
+        &snapshot,
+        viewport(400.0),
+        &SceneEnv::default().with_theme(Theme::dark()),
+        &paths,
+        &mut cache,
+    )
+    .expect("dark scene");
+    assert_eq!(
+        light
+            .node(id)
+            .expect("light element")
+            .resolved_style()
+            .background(),
+        Some(token_color(ColorToken::Primary))
+    );
+    assert_eq!(
+        dark.node(id)
+            .expect("dark element")
+            .resolved_style()
+            .background(),
+        Some(dark_token_color(ColorToken::Primary)),
+        "the retained path re-resolves the color token"
+    );
+    assert_eq!(
+        dark.layout_stats().nodes_recomputed(),
+        0,
+        "a color-only theme switch does not relayout"
+    );
+}
+
+#[test]
+fn a_custom_theme_override_changes_token_geometry() {
+    let mut theme = Theme::light();
+    theme
+        .set(
+            TokenId::Spacing(SpacingToken::Step2),
+            TokenValue::Spacing(24),
+        )
+        .expect("a spacing value fits a spacing token");
+    let mut app = Runtime::new();
+    app.mount(|| {
+        view! {
+            <view class="flex-row">
+                <view aria:label="padded" class="p-2" />
+            </view>
+        }
+    })
+    .expect("mount");
+    let snapshot = app.presentation().expect("snapshot");
+    let id = snapshot.find_label("padded").expect("padded").id();
+    let paths = InteractionPaths::default();
+    let default_scene = Scene::build_with(&snapshot, viewport(400.0), &SceneEnv::default(), &paths)
+        .expect("default scene");
+    let themed_scene = Scene::build_with(
+        &snapshot,
+        viewport(400.0),
+        &SceneEnv::default().with_theme(theme),
+        &paths,
+    )
+    .expect("themed scene");
+    let default_rect = default_scene.node(id).expect("default").rect();
+    let themed_rect = themed_scene.node(id).expect("themed").rect();
+    assert_eq!(default_rect.width, 16.0, "p-2 is two 8-point steps");
+    assert_eq!(
+        themed_rect.width, 48.0,
+        "the same class follows the overridden space.2 token"
+    );
+}
+
+#[test]
+fn a_missing_theme_token_is_an_explicit_scene_error() {
+    const STYLE: &[StyleDeclaration] = &[StyleDeclaration::new(
+        Property::Background,
+        StyleValue::Token(TokenId::Color(ColorToken::Primary)),
+        Condition::Base,
+    )];
+    let mut app = Runtime::new();
+    app.open_window("main", |_| {
+        Ok(MountPlan::new(vec![zenui::view::styled_element(
+            "view",
+            Vec::new(),
+            STYLE,
+            Vec::new(),
+            Vec::new(),
+        )]))
+    })
+    .expect("window");
+    let snapshot = app.presentation().expect("snapshot");
+    let node = snapshot.roots()[0].id().expect("root element");
+    match Scene::build_with(
+        &snapshot,
+        viewport(400.0),
+        &SceneEnv::default().with_theme(Theme::empty()),
+        &InteractionPaths::default(),
+    ) {
+        Err(SceneError::MissingStyleToken {
+            node: failed,
+            token,
+        }) => {
+            assert_eq!(failed, node);
+            assert_eq!(token, TokenId::Color(ColorToken::Primary));
+        }
+        other => panic!("expected MissingStyleToken, got {other:?}"),
+    }
+}
+
+#[test]
+fn the_extended_conditions_read_committed_state_and_the_environment() {
+    let mut app = Runtime::new();
+    app.mount(|| {
+        view! {
+            <view>
+                <button aria:label="selected" selected={true} class="bg-control selected:bg-accent" />
+                <button aria:label="open" expanded={true} class="bg-control open:bg-danger" />
+                <button aria:label="highlighted" highlighted={true} class="bg-control highlighted:bg-accent" />
+                <button aria:label="invalid" invalid={true} class="bg-control invalid:bg-danger" />
+                <checkbox aria:label="indeterminate" indeterminate={true} class="bg-control indeterminate:bg-accent" />
+                <text-input aria:label="readonly" read-only={true} class="bg-control read-only:bg-accent" />
+                <text-input aria:label="placeholder" class="bg-control placeholder:bg-danger" />
+                <text-input aria:label="filled" value="text" class="bg-control placeholder:bg-danger" />
+                <view aria:label="drop" class="bg-control drag-over:bg-accent" />
+            </view>
+        }
+    })
+    .expect("mount");
+    let snapshot = app.presentation().expect("snapshot");
+    let paths = InteractionPaths::default();
+    let drop = snapshot.find_label("drop").expect("drop target").id();
+    let scene = Scene::build_with(
+        &snapshot,
+        viewport(400.0),
+        &SceneEnv::default().with_drag_over(Some(drop)),
+        &paths,
+    )
+    .expect("scene");
+
+    for (label, token) in [
+        ("selected", ColorToken::Primary),
+        ("open", ColorToken::Destructive),
+        ("highlighted", ColorToken::Primary),
+        ("invalid", ColorToken::Destructive),
+        ("indeterminate", ColorToken::Primary),
+        ("readonly", ColorToken::Primary),
+        ("placeholder", ColorToken::Destructive),
+        ("drop", ColorToken::Primary),
+    ] {
+        assert_eq!(
+            background_by_label(&snapshot, &scene, label),
+            Some(token_color(token)),
+            "{label}: selects its declaration"
+        );
+    }
+    assert_eq!(
+        background_by_label(&snapshot, &scene, "filled"),
+        Some(token_color(ColorToken::Muted)),
+        "placeholder: only applies while the committed value is empty"
+    );
+}
+
+#[test]
+fn extended_condition_ranks_break_ties() {
+    let mut app = Runtime::new();
+    app.mount(|| {
+        view! {
+            <view>
+                <button
+                    aria:label="invalid-wins"
+                    invalid={true}
+                    selected={true}
+                    class="invalid:bg-danger selected:bg-accent"
+                >"Invalid"</button>
+                <button
+                    aria:label="open-wins"
+                    selected={true}
+                    expanded={true}
+                    class="open:bg-danger selected:bg-accent"
+                >"Open"</button>
+            </view>
+        }
+    })
+    .expect("mount");
+    let snapshot = app.presentation().expect("snapshot");
+    let scene = build_scene(&snapshot, 400.0);
+    assert_eq!(
+        background_by_label(&snapshot, &scene, "invalid-wins"),
+        Some(token_color(ColorToken::Destructive)),
+        "invalid outranks selected"
+    );
+    assert_eq!(
+        background_by_label(&snapshot, &scene, "open-wins"),
+        Some(token_color(ColorToken::Destructive)),
+        "open outranks selected"
+    );
+}
+
+#[test]
+fn per_side_box_properties_and_alignment_reach_layout() {
+    let mut app = Runtime::new();
+    app.mount(|| {
+        view! {
+            <view>
+                <view class="flex-row">
+                    <view aria:label="sides" class="self-start pt-4 pr-2 pb-1 pl-3" />
+                </view>
+                <view aria:label="self-row" class="flex-row" style:height={once(px(100.0))}>
+                    <view aria:label="bottom" class="self-end p-1" />
+                </view>
+                <view class="flex-row">
+                    <view aria:label="bounded" class="w-full max-w-10" />
+                </view>
+            </view>
+        }
+    })
+    .expect("mount");
+    let snapshot = app.presentation().expect("snapshot");
+    let scene = build_scene(&snapshot, 400.0);
+    let rect = |label: &str| {
+        scene
+            .node(snapshot.find_label(label).expect(label).id())
+            .expect(label)
+            .rect()
+    };
+    let sides = rect("sides");
+    assert_eq!(sides.width, 20.0, "pl-3 + pr-2 makes a 20-point box");
+    assert_eq!(sides.height, 20.0, "pt-4 + pb-1 makes a 20-point box");
+    let row = rect("self-row");
+    let bottom = rect("bottom");
+    assert_eq!(row.height, 100.0);
+    assert!(
+        (bottom.y + bottom.height - (row.y + row.height)).abs() < 0.5,
+        "self-end pins the child to the cross-axis end: {bottom:?} in {row:?}"
+    );
+    assert_eq!(
+        rect("bounded").width,
+        40.0,
+        "max-w-10 clamps the full-width child"
+    );
+}
+
+#[test]
+fn text_alignment_and_line_height_reach_the_text_stack() {
+    let mut app = Runtime::new();
+    app.mount(|| {
+        view! {
+            <view>
+                <text aria:label="left" style:width={once(px(200.0))}>"ab"</text>
+                <text aria:label="center" style:width={once(px(200.0))} class="text-center">"ab"</text>
+                <text aria:label="right" style:width={once(px(200.0))} class="text-right">"ab"</text>
+                <text aria:label="tight" style:width={once(px(60.0))} class="leading-tight">"one two three"</text>
+                <text aria:label="loose" style:width={once(px(60.0))} class="leading-loose">"one two three"</text>
+            </view>
+        }
+    })
+    .expect("mount");
+    let snapshot = app.presentation().expect("snapshot");
+    let scene = build_scene(&snapshot, 400.0);
+    let first_glyph_x = |label: &str| {
+        scene
+            .node(snapshot.find_label(label).expect(label).id())
+            .expect(label)
+            .text()
+            .iter()
+            .flat_map(|run| run.glyphs())
+            .next()
+            .expect("a shaped glyph")
+            .x
+    };
+    let left = first_glyph_x("left");
+    let center = first_glyph_x("center");
+    let right = first_glyph_x("right");
+    assert!(left < center, "text-center shifts the line right");
+    assert!(center < right, "text-right shifts further");
+    let height = |label: &str| {
+        scene
+            .node(snapshot.find_label(label).expect(label).id())
+            .expect(label)
+            .rect()
+            .height
+    };
+    assert!(
+        height("loose") > height("tight"),
+        "leading-loose grows the line box: tight={} loose={}",
+        height("tight"),
+        height("loose")
     );
 }

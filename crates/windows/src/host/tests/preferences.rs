@@ -1,5 +1,7 @@
 //! 系统偏好、高对比度、文本缩放、调色板与环境代际。
 
+use crate::host::preferences::theme_for;
+
 use super::support::*;
 use super::*;
 
@@ -45,6 +47,49 @@ fn high_contrast_overrides_the_application_appearance() {
             || { unreachable!("normal appearance does not sample system colors") }
         ),
         RenderPalette::light()
+    );
+}
+
+#[test]
+fn the_host_selects_a_theme_alongside_the_palette() {
+    use zenui_style::theme::ThemeMode;
+    use zenui_style::token::ColorToken;
+
+    let colors = HighContrastColors {
+        window: [1, 2, 3, 255],
+        window_text: [4, 5, 6, 255],
+        button_face: [7, 8, 9, 255],
+        button_highlight: [10, 11, 12, 255],
+        button_shadow: [13, 14, 15, 255],
+        gray_text: [16, 17, 18, 255],
+        highlight: [19, 20, 21, 255],
+        highlight_text: [22, 23, 24, 255],
+        window_frame: [25, 26, 27, 255],
+    };
+    let high_contrast = theme_for(Appearance::Dark, SystemPreferences::new(true, 100), || {
+        colors
+    });
+    assert_eq!(high_contrast.mode(), ThemeMode::HighContrast);
+    assert_eq!(
+        high_contrast.color(ColorToken::Primary),
+        Ok(colors.highlight),
+        "the high-contrast theme uses the sampled system colors"
+    );
+    assert_eq!(
+        theme_for(Appearance::Dark, SystemPreferences::new(false, 100), || {
+            unreachable!("normal appearance does not sample system colors")
+        })
+        .mode(),
+        ThemeMode::Dark
+    );
+    assert_eq!(
+        theme_for(
+            Appearance::Light,
+            SystemPreferences::new(false, 100),
+            || { unreachable!("normal appearance does not sample system colors") }
+        )
+        .mode(),
+        ThemeMode::Light
     );
 }
 
@@ -1253,7 +1298,7 @@ fn a_hover_path_styles_the_ancestor_without_a_snapshot_change() {
             .expect("row geometry")
             .resolved_style()
             .background(),
-        Some(Color::Role(ColorRole::Accent)),
+        Some(Color::Literal([37, 99, 235, 255])),
         "hover: applies to the ancestor in the path"
     );
     assert!(

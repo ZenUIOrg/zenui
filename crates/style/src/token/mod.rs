@@ -9,8 +9,8 @@
 //! light/dark/高对比度之间相同，颜色的基础值是浅色外观。主题按模式覆盖颜色，
 //! 值由 [`Theme`](crate::theme::Theme) 解析；本模块不保存运行时状态。
 //!
-//! 当前是 expand 阶段：class 解析、场景与渲染调色板仍使用既有硬编码值与
-//! [`ColorRole`](crate::ColorRole)，没有读取这张登记。
+//! class 解析把间距、圆角、字体、行高、边框宽度与颜色 utility 发射为本模块的
+//! [`TokenId`] 引用，场景按主题解析。渲染调色板尚未读取登记。
 //!
 //! ```
 //! use zenui_style::token::{ColorToken, SpacingToken, TokenId};
