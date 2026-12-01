@@ -86,6 +86,34 @@ impl Intent {
         )
     }
 
+    /// 一次节点上下文菜单；`position` 是逻辑指针位置，键盘调用为 `None`。
+    ///
+    /// 宿主选择节点菜单、窗口级回退或不开菜单时使用
+    /// [`Runtime::dispatch_context_menu`](crate::Runtime::dispatch_context_menu)；
+    /// 本构造器只路由事件并返回 `TurnReport`。
+    pub const fn context_menu(target: NodeId, position: Option<zenui_view::Point>) -> Self {
+        Self::new(
+            EventSource::Pointer,
+            EventTarget::Node(target),
+            IntentPayload::ContextMenu { position },
+            Modifiers::new(false, false, false, false),
+        )
+    }
+
+    /// 带修饰键的节点上下文菜单；宿主从原生消息读取修饰键状态。
+    pub const fn context_menu_with(
+        target: NodeId,
+        position: Option<zenui_view::Point>,
+        modifiers: Modifiers,
+    ) -> Self {
+        Self::new(
+            EventSource::Pointer,
+            EventTarget::Node(target),
+            IntentPayload::ContextMenu { position },
+            modifiers,
+        )
+    }
+
     /// 指针按下；`caret` 是宿主从场景算出的字符偏移，runtime 不依赖 render。
     pub const fn press(target: NodeId, caret: Option<usize>) -> Self {
         Self::new(
@@ -194,6 +222,9 @@ pub(super) fn event_kind(event: &Event) -> EventKind {
         Event::ClickCapture(_) => EventKind::ClickCapture,
         Event::ClickBubble(_) => EventKind::ClickBubble,
         Event::DblClick(_) => EventKind::DblClick,
+        Event::ContextMenu(_) => EventKind::ContextMenu,
+        Event::ContextMenuCapture(_) => EventKind::ContextMenuCapture,
+        Event::ContextMenuBubble(_) => EventKind::ContextMenuBubble,
         Event::Input(_) => EventKind::Input,
         Event::Change(_) => EventKind::Change,
         Event::Submit(_) => EventKind::Submit,
@@ -215,6 +246,9 @@ pub(super) fn event_kind_name(kind: EventKind) -> &'static str {
         EventKind::ClickCapture => "click_capture",
         EventKind::ClickBubble => "click_bubble",
         EventKind::DblClick => "dblclick",
+        EventKind::ContextMenu => "contextmenu",
+        EventKind::ContextMenuCapture => "contextmenu_capture",
+        EventKind::ContextMenuBubble => "contextmenu_bubble",
         EventKind::Input => "input",
         EventKind::Change => "change",
         EventKind::Submit => "submit",
@@ -650,6 +684,25 @@ impl Runtime {
                                 intent.modifiers(),
                             )
                             .map(|(report, _)| report)
+                        })
+                    }
+                    EventTarget::Window(window) => {
+                        if !self.state.borrow().intent_window_usable(window) {
+                            return Err(DispatchError::TargetClosed);
+                        }
+                        Ok(TurnReport::default())
+                    }
+                    EventTarget::App => Ok(TurnReport::default()),
+                };
+            }
+            IntentPayload::ContextMenu { position } => {
+                return match intent.target() {
+                    EventTarget::Node(node) => {
+                        let state = self.state.clone();
+                        context::install(&state, || {
+                            with_state(|state| state.element_for_node(node))?;
+                            self.route_context_menu(node, position, intent.modifiers())
+                                .map(|(report, _)| report)
                         })
                     }
                     EventTarget::Window(window) => {

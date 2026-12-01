@@ -23,12 +23,13 @@ pub use error::{CreationError, FieldError, MountError, MountResult, Phase, Write
 #[allow(deprecated)]
 pub use event::{
     ActivationId, BlurEvent, ChangeEvent, ClickEvent, Code, CompositionEvent, CompositionPhase,
-    Event, EventFlow, EventSource, EventTarget, FocusCause, FocusEvent, InputEvent, Key, KeyEvent,
-    Modifiers, MouseButton, Point, SubmitEvent, WindowTarget, on_blur, on_blur_value, on_change,
-    on_change_bool, on_click, on_click_bubble, on_click_capture, on_click0, on_composition_cancel,
-    on_composition_cancel_value, on_composition_end, on_composition_end_value,
-    on_composition_start, on_composition_start_value, on_composition_update,
-    on_composition_update_value, on_dblclick, on_focus, on_focus_value, on_input, on_input_string,
+    ContextMenuEvent, Event, EventFlow, EventSource, EventTarget, FocusCause, FocusEvent,
+    InputEvent, Key, KeyEvent, Modifiers, MouseButton, Point, SubmitEvent, WindowTarget, on_blur,
+    on_blur_value, on_change, on_change_bool, on_click, on_click_bubble, on_click_capture,
+    on_click0, on_composition_cancel, on_composition_cancel_value, on_composition_end,
+    on_composition_end_value, on_composition_start, on_composition_start_value,
+    on_composition_update, on_composition_update_value, on_contextmenu, on_contextmenu_bubble,
+    on_contextmenu_capture, on_dblclick, on_focus, on_focus_value, on_input, on_input_string,
     on_keydown, on_keydown_bubble, on_keydown_capture, on_submit,
 };
 pub use handler::{HandlerError, HandlerOutcome, IntoHandlerOutcome, IntoHandlerPayload};

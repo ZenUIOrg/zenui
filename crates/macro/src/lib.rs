@@ -382,6 +382,9 @@ fn lower_attribute(attribute: &NodeAttribute) -> syn::Result<TokenStream> {
             "click_capture" => quote! { on_click_capture },
             "click_bubble" => quote! { on_click_bubble },
             "dblclick" => quote! { on_dblclick },
+            "contextmenu" => quote! { on_contextmenu },
+            "contextmenu_capture" => quote! { on_contextmenu_capture },
+            "contextmenu_bubble" => quote! { on_contextmenu_bubble },
             "input" if matches!(&param, Some(Param::Value(name)) if name == "String") => {
                 quote! { on_input_string }
             }
@@ -530,6 +533,9 @@ fn event_payload(event: &str) -> TokenStream {
     match event {
         "click" | "click_capture" | "click_bubble" | "dblclick" => {
             quote! { ::zenui::view::ClickEvent }
+        }
+        "contextmenu" | "contextmenu_capture" | "contextmenu_bubble" => {
+            quote! { ::zenui::view::ContextMenuEvent }
         }
         "input" => quote! { ::zenui::view::InputEvent },
         "change" => quote! { ::zenui::view::ChangeEvent },
@@ -951,6 +957,18 @@ mod tests {
             />
         })
         .expect("composition events lower to typed handlers");
+    }
+
+    #[test]
+    fn context_menu_events_are_supported() {
+        expand(quote! {
+            <view
+                on:contextmenu={move |_event: &mut ContextMenuEvent| {}}
+                on:contextmenu_capture={move |_event: &mut ContextMenuEvent| {}}
+                on:contextmenu_bubble={move || {}}
+            />
+        })
+        .expect("context menu events lower to typed handlers");
     }
 
     #[test]

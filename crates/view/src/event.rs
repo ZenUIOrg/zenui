@@ -360,6 +360,80 @@ impl ClickEvent {
     }
 }
 
+/// contextmenu 的 typed 载荷。
+///
+/// `target` 是最初命中的节点，`current_target` 随捕获/冒泡阶段变为正在
+/// 运行处理器的节点。处理器可 `consume` 停止后续阶段与宿主默认动作，或
+/// `prevent_default` 只跳过默认。`position` 是逻辑坐标下的指针位置；键盘
+/// 调用（Apps/Shift+F10）与无坐标原语为 `None`，由宿主决定菜单锚点。
+/// 处理器不直接展示菜单：需要节点菜单时经 runtime 的窗口句柄排队请求。
+#[derive(Clone, PartialEq, Debug)]
+pub struct ContextMenuEvent {
+    target: NodeId,
+    current_target: NodeId,
+    position: Option<Point>,
+    modifiers: Modifiers,
+    flow: EventFlow,
+}
+
+impl ContextMenuEvent {
+    #[doc(hidden)]
+    pub fn new(target: NodeId, position: Option<Point>, modifiers: Modifiers) -> Self {
+        Self {
+            target,
+            current_target: target,
+            position,
+            modifiers,
+            flow: EventFlow::NONE,
+        }
+    }
+
+    /// 最初命中的节点；捕获/冒泡中的祖先处理器不应把它当作自身。
+    pub const fn target(&self) -> NodeId {
+        self.target
+    }
+
+    /// 正在运行处理器的节点；捕获/冒泡阶段沿路径替换。
+    pub const fn current_target(&self) -> NodeId {
+        self.current_target
+    }
+
+    /// 指针在逻辑坐标下的位置；键盘调用与无坐标原语为 `None`。
+    pub const fn position(&self) -> Option<Point> {
+        self.position
+    }
+
+    /// 触发这次请求的修饰键快照；宿主未提供时为默认值（全部未按下）。
+    pub const fn modifiers(&self) -> Modifiers {
+        self.modifiers
+    }
+
+    /// 停止后续捕获/冒泡阶段与全部宿主默认动作；已提交的写入保留。
+    pub fn consume(&mut self) {
+        self.flow.consume();
+    }
+
+    /// 只跳过宿主默认动作，后续捕获/冒泡阶段继续。
+    pub fn prevent_default(&mut self) {
+        self.flow.prevent_default();
+    }
+
+    /// 是否已消费；消费让本 turn 的 `TurnOutcome.consumed` 为真。
+    pub const fn is_consumed(&self) -> bool {
+        self.flow.is_consumed()
+    }
+
+    /// 是否跳过默认动作；它不停止传播，但关闭默认动作门。
+    pub const fn prevents_default(&self) -> bool {
+        self.flow.prevents_default()
+    }
+
+    #[doc(hidden)]
+    pub fn set_current_target(&mut self, node: NodeId) {
+        self.current_target = node;
+    }
+}
+
 /// text-input 编辑后的 typed 载荷。
 ///
 /// 只在文本实际改变（编辑或组合提交）时派发，caret 与 selection 移动不
@@ -511,6 +585,15 @@ pub enum Event {
     ClickBubble(Box<dyn FnMut(&mut ClickEvent) -> HandlerOutcome>),
     /// 双击处理器；仅当 `click_count >= 2` 且常规路由未被消费时，在命中节点上按 closest-wins 运行。
     DblClick(Box<dyn FnMut(&mut ClickEvent) -> HandlerOutcome>),
+    /// closest-wins 选出的元素上下文菜单处理器（命中节点或其最近祖先），
+    /// 在捕获之后、冒泡之前运行。
+    ContextMenu(Box<dyn FnMut(&mut ContextMenuEvent) -> HandlerOutcome>),
+    /// 捕获阶段 contextmenu：从窗口根沿路径到命中节点，路径上每个带槽
+    /// 元素（含命中节点）各运行一次，早于 `ContextMenu`。
+    ContextMenuCapture(Box<dyn FnMut(&mut ContextMenuEvent) -> HandlerOutcome>),
+    /// 冒泡阶段 contextmenu：从命中节点的父节点向窗口根，每个带槽的祖先
+    /// 各运行一次，晚于 `ContextMenu`。
+    ContextMenuBubble(Box<dyn FnMut(&mut ContextMenuEvent) -> HandlerOutcome>),
     /// text-input 编辑后的处理器；组合提交在 compositionend 之后运行。
     Input(Box<dyn FnMut(&mut InputEvent) -> HandlerOutcome>),
     /// 布尔控件切换前的处理器；`proposed` 尚未应用。
@@ -1066,6 +1149,43 @@ where
     R: IntoHandlerOutcome,
 {
     Attr::Event(Event::DblClick(Box::new(move |event| {
+        handler(event).into_handler_outcome()
+    })))
+}
+
+/// 注册元素最近命中的 contextmenu 处理器；`consume` 停止后续捕获/冒泡与
+/// 宿主默认，`prevent_default` 只跳过宿主默认。
+pub fn on_contextmenu<R>(mut handler: impl FnMut(&mut ContextMenuEvent) -> R + 'static) -> Attr
+where
+    R: IntoHandlerOutcome,
+{
+    Attr::Event(Event::ContextMenu(Box::new(move |event| {
+        handler(event).into_handler_outcome()
+    })))
+}
+
+/// 注册捕获阶段 contextmenu 处理器；在从窗口根到命中节点的路径上运行，
+/// 早于目标处理器。
+pub fn on_contextmenu_capture<R>(
+    mut handler: impl FnMut(&mut ContextMenuEvent) -> R + 'static,
+) -> Attr
+where
+    R: IntoHandlerOutcome,
+{
+    Attr::Event(Event::ContextMenuCapture(Box::new(move |event| {
+        handler(event).into_handler_outcome()
+    })))
+}
+
+/// 注册冒泡阶段 contextmenu 处理器；在从命中节点父级到窗口根的路径上运行，
+/// 晚于目标处理器。
+pub fn on_contextmenu_bubble<R>(
+    mut handler: impl FnMut(&mut ContextMenuEvent) -> R + 'static,
+) -> Attr
+where
+    R: IntoHandlerOutcome,
+{
+    Attr::Event(Event::ContextMenuBubble(Box::new(move |event| {
         handler(event).into_handler_outcome()
     })))
 }
