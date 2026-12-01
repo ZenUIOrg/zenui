@@ -74,8 +74,8 @@ pub mod prelude {
     };
     pub use crate::style::vocabulary::Role;
     pub use crate::style::{
-        Color, Condition, Length, LengthUnit, Opacity, Property, StyleDeclaration, StyleOrigin,
-        StyleValue, em, px,
+        Color, Condition, Direction, Length, LengthUnit, Opacity, Property, StyleDeclaration,
+        StyleOrigin, StyleValue, em, px,
     };
     pub use crate::view::{
         BlurEvent, ChangeEvent, Children, ChildrenFactory, ClickEvent, Code, CompositionEvent,

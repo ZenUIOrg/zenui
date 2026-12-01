@@ -54,6 +54,8 @@ pub(super) struct RetainedLayout {
     viewport: Viewport,
     /// 文本缩放是布局输入；变化走全量重建。
     text_scale: u16,
+    /// 界面方向是布局与文本对齐输入；变化走全量重建。
+    direction: zenui_style::Direction,
     /// 上次构建的焦点可见性、指针瞬态与交互路径，用于只重解析受影响的样式。
     focus_visible: bool,
     hovered: Option<NodeId>,
@@ -126,6 +128,7 @@ impl RetainedLayout {
             snapshot: snapshot.clone(),
             viewport,
             text_scale: env.text_scale_percent(),
+            direction: env.direction(),
             focus_visible: env.focus_visible(),
             hovered: env.hovered(),
             pressed: env.pressed(),
@@ -171,6 +174,7 @@ impl RetainedLayout {
         paths: &InteractionPaths,
     ) {
         self.snapshot = snapshot.clone();
+        self.direction = env.direction();
         self.focus_visible = env.focus_visible();
         self.hovered = env.hovered();
         self.pressed = env.pressed();
@@ -835,6 +839,7 @@ impl super::SceneCache {
         if let Some(state) = self.layout.as_mut()
             && state.viewport == viewport
             && state.text_scale == env.text_scale_percent()
+            && state.direction == env.direction()
         {
             if state.snapshot.revision() == snapshot.revision() {
                 if state.snapshot == *snapshot {

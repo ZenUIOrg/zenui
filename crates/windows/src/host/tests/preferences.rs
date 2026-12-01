@@ -1,7 +1,7 @@
 //! 系统偏好、高对比度、文本缩放、主题派生调色板与环境代际。
 
-use crate::host::preferences::theme_for;
-use zenui_render::RenderPalette;
+use crate::host::preferences::{direction_from_language_id, theme_for};
+use zenui_render::{Direction, RenderPalette};
 use zenui_style::theme::Theme;
 
 use super::support::*;
@@ -13,6 +13,92 @@ fn sampling_system_preferences_returns_a_valid_scale() {
     assert!(
         (100..=225).contains(&preferences.text_scale_percent()),
         "the sampled scale is always in the supported range"
+    );
+}
+
+#[test]
+fn rtl_languages_select_the_rtl_direction_from_the_language_id() {
+    // 主语言 ID：阿拉伯语（沙特）、希伯来语、波斯语、乌尔都语。
+    for language in [0x0401, 0x040D, 0x0429, 0x0420] {
+        assert_eq!(
+            direction_from_language_id(language),
+            Direction::Rtl,
+            "language id {language:#06x} is written right-to-left"
+        );
+    }
+    // 英语（美国）、中文（中国）、日语。
+    for language in [0x0409, 0x0804, 0x0411] {
+        assert_eq!(
+            direction_from_language_id(language),
+            Direction::Ltr,
+            "language id {language:#06x} is written left-to-right"
+        );
+    }
+    assert_eq!(direction_from_language_id(0), Direction::Ltr);
+}
+
+fn tall_direction_host() -> Host {
+    let mut runtime = Runtime::new();
+    runtime
+        .declare_windows(|catalog| {
+            catalog.window(WindowSpec::new(MAIN).primary().sized(300, 200), |_| {
+                view! {
+                    <view class="flex-row w-full">
+                        <view
+                            aria:label="first"
+                            style:width={once(px(40.0))}
+                            style:height={once(px(10.0))}
+                        />
+                        <view style:height={once(px(800.0))} />
+                    </view>
+                }
+            })?;
+            Ok(())
+        })
+        .expect("declare the direction window");
+    Host::open(runtime, HostConfig::hidden().with_direction(Direction::Rtl))
+        .expect("open the direction host")
+}
+
+#[test]
+fn an_injected_direction_reaches_the_scene_and_moves_the_scrollbar() {
+    let mut host = tall_direction_host();
+    assert_eq!(host.direction(), Direction::Rtl);
+    host.render().expect("render RTL");
+    let scene = host.scene(MAIN).expect("scene");
+    assert_eq!(scene.direction(), Direction::Rtl);
+    assert_eq!(
+        scene.scrollbar().expect("overflow").track().x,
+        4.0,
+        "RTL puts the scrollbar on the left"
+    );
+    let first = host
+        .runtime
+        .presentation()
+        .expect("snapshot")
+        .find_label("first")
+        .expect("first")
+        .id();
+    assert_eq!(
+        scene.node(first).expect("first geometry").rect().right(),
+        300.0,
+        "the first row child sits at the right edge"
+    );
+
+    let env_generation = host.windows.get(MAIN).expect("window").env_generation;
+    host.set_direction(Direction::Ltr);
+    assert_eq!(host.direction(), Direction::Ltr);
+    assert!(
+        host.windows.get(MAIN).expect("window").env_generation > env_generation,
+        "a direction change advances the environment generation"
+    );
+    host.render().expect("render LTR");
+    let scene = host.scene(MAIN).expect("scene");
+    assert_eq!(scene.direction(), Direction::Ltr);
+    assert_eq!(
+        scene.scrollbar().expect("overflow").track().x,
+        288.0,
+        "LTR puts the scrollbar on the right"
     );
 }
 

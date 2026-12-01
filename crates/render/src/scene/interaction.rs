@@ -6,17 +6,20 @@
 use std::sync::Arc;
 
 use zenui_presentation::NodeId;
+use zenui_style::Direction;
 use zenui_style::theme::Theme;
 
 /// 宿主拥有的呈现环境；不属于 presentation snapshot。
 ///
 /// `Default` 表示没有指针、指针输入方式，滚动偏移为 0，文本缩放 100%，
-/// 没有 overlay 根：hover、active 与 drag-over 都不命中，主题为浅色外观。
-/// 滚动偏移是每个窗口 activation 持续的呈现状态，不随指针瞬态清除。文本
-/// 缩放只影响文本与由字号派生的几何，不改变显示 DPI。主题既提供 class
-/// token 的解析值，也派生场景绘制调色板；它不驱动 `dark:` 条件，后者仍
-/// 读取快照外观。overlay 根是窗口级层叠输入：被标记的整棵子树绘制在页面
-/// 内容之后、命中在页面内容之前，但在逻辑树中的位置与辅助功能顺序不变。
+/// 方向为 LTR，没有 overlay 根：hover、active 与 drag-over 都不命中，主题为
+/// 浅色外观。滚动偏移是每个窗口 activation 持续的呈现状态，不随指针瞬态
+/// 清除。文本缩放只影响文本与由字号派生的几何，不改变显示 DPI。方向是
+/// 窗口/应用级环境输入：它决定 flex 行、start/end 对齐、文本起始对齐、
+/// 滚动条侧与锚点逻辑侧，不是每个组件的可选参数。主题既提供 class token 的
+/// 解析值，也派生场景绘制调色板；它不驱动 `dark:` 条件，后者仍读取快照
+/// 外观。overlay 根是窗口级层叠输入：被标记的整棵子树绘制在页面内容之后、
+/// 命中在页面内容之前，但在逻辑树中的位置与辅助功能顺序不变。
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SceneEnv {
     hovered: Option<NodeId>,
@@ -28,6 +31,7 @@ pub struct SceneEnv {
     high_contrast: bool,
     env_generation: u64,
     overlay_roots: Arc<[NodeId]>,
+    direction: Direction,
     theme: Theme,
 }
 
@@ -43,6 +47,7 @@ impl Default for SceneEnv {
             high_contrast: false,
             env_generation: 0,
             overlay_roots: Arc::default(),
+            direction: Direction::Ltr,
             theme: Theme::light(),
         }
     }
@@ -79,6 +84,15 @@ impl SceneEnv {
     /// [`super::Scene::scroll_offset`] 报告实际采用的值。
     pub const fn with_scroll_offset(mut self, offset: i32) -> Self {
         self.scroll_offset = offset;
+        self
+    }
+
+    /// 界面方向；窗口/应用级环境输入，不进入快照或应用状态。
+    ///
+    /// 方向变化改变布局输入：宿主应同时推进环境代际，让场景缓存失效。
+    /// 场景重建按新方向解析全部样式，LTR 与 RTL 不共享保留布局。
+    pub const fn with_direction(mut self, direction: Direction) -> Self {
+        self.direction = direction;
         self
     }
 
@@ -142,6 +156,11 @@ impl SceneEnv {
     /// 宿主请求的滚动偏移；场景构建前可能超出内容范围。
     pub const fn scroll_offset(&self) -> i32 {
         self.scroll_offset
+    }
+
+    /// 界面方向；默认 LTR。
+    pub const fn direction(&self) -> Direction {
+        self.direction
     }
 
     /// 辅助功能文本缩放百分比。

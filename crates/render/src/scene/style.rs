@@ -6,12 +6,13 @@ use taffy::prelude::{
     AlignItems, AlignSelf as TaffyAlignSelf, FlexDirection, FlexWrap, JustifyContent,
     Position as TaffyPosition, Style, length, percent,
 };
+use taffy::style::Direction as TaffyDirection;
 use zenui_presentation::{NodeId, SnapshotElement};
 use zenui_style::theme::Theme;
 use zenui_style::token::{LineHeight, RadiusValue, TokenValue};
 use zenui_style::{
-    AlignSelf, BorderStyle, Color, Condition, Position, Property, StyleDeclaration, StyleOrigin,
-    StyleValue, TextAlign,
+    AlignSelf, BorderStyle, Color, Condition, Direction, Position, Property, StyleDeclaration,
+    StyleOrigin, StyleValue, TextAlign,
 };
 
 use crate::SceneError;
@@ -65,6 +66,7 @@ pub struct ResolvedStyle {
     radius_full: bool,
     opacity: f32,
     z_index: Option<i32>,
+    mirrored: bool,
     text: text::TextStyle,
 }
 
@@ -83,6 +85,7 @@ impl ResolvedStyle {
             radius_full: false,
             opacity: 1.0,
             z_index: None,
+            mirrored: false,
             text: text::TextStyle::DEFAULT,
         }
     }
@@ -149,6 +152,14 @@ impl ResolvedStyle {
         self.z_index
     }
 
+    /// 该元素声明的方向性图形是否在当前环境方向下镜像。
+    ///
+    /// 只有显式声明 `mirror-rtl` 的元素在 RTL 中为 `true`；普通图形不镜像。
+    /// 图标叶节点据此选择镜像后的绘制几何。
+    pub const fn mirrored(self) -> bool {
+        self.mirrored
+    }
+
     /// 文本字号（逻辑点）。
     pub const fn font_size(self) -> f32 {
         self.text.size
@@ -164,7 +175,10 @@ impl ResolvedStyle {
         self.text.line_height
     }
 
-    /// 文本行在文本盒内的水平对齐。
+    /// 文本行在文本盒内的水平对齐，已按环境方向解析为物理边。
+    ///
+    /// 声明 `text-start`/`text-end` 的元素在 LTR 中报告 `Left`/`Right`，在 RTL
+    /// 中报告 `Right`/`Left`；显式 `text-left`/`text-right` 不随方向改变。
     pub const fn text_align(self) -> TextAlign {
         self.text.align
     }
@@ -234,7 +248,9 @@ pub(super) fn resolve_style(
     state: ElementState,
     theme: &Theme,
     text_scale_percent: u16,
+    direction: Direction,
 ) -> Result<(Style, ResolvedStyle), SceneError> {
+    style.direction = taffy_direction(direction);
     let mut resolved = ResolvedStyle::initial();
     let mut width = None;
     let mut height = None;
@@ -278,6 +294,10 @@ pub(super) fn resolve_style(
             value,
         )?;
     }
+    // 逻辑文本对齐与方向性图形在声明合并完成后一次解析：环境方向是输入，
+    // 显式 left/right 保持物理边；镜像标记只在 RTL 生效。
+    resolved.text.align = physical_text_align(resolved.text.align, direction);
+    resolved.mirrored &= direction.is_rtl();
     // 文本缩放放大最终字号；固定 px 长度保持逻辑像素，`em` 宽度与高度
     // 因此要等这里缩放之后再解析。
     resolved.text.size *= f32::from(text_scale_percent) / 100.0;
@@ -527,6 +547,9 @@ fn apply_declaration(
         (Property::TextAlign, StyleValue::TextAlign(align)) => {
             resolved.text.align = align;
         }
+        (Property::MirrorInRtl, StyleValue::MirrorInRtl) => {
+            resolved.mirrored = true;
+        }
         _ => {
             return Err(SceneError::UnsupportedStyle {
                 node,
@@ -540,6 +563,29 @@ fn apply_declaration(
 
 fn line_multiplier(line: LineHeight) -> f32 {
     line.fixed() as f32 / 64.0
+}
+
+/// 把环境方向映射到 Taffy 的布局方向。
+///
+/// Taffy 按节点的 `direction` 反转 flex 行的主轴与 column 的交叉轴，并让
+/// `start`/`end` 对齐落在书写方向对应的边；每个节点的样式都携带这份方向，
+/// 因此布局不依赖隐式继承。
+pub(super) const fn taffy_direction(direction: Direction) -> TaffyDirection {
+    match direction {
+        Direction::Ltr => TaffyDirection::Ltr,
+        Direction::Rtl => TaffyDirection::Rtl,
+    }
+}
+
+/// 逻辑文本对齐到物理边；显式 left/right 不随方向翻转。
+pub(super) const fn physical_text_align(align: TextAlign, direction: Direction) -> TextAlign {
+    match align {
+        TextAlign::Start if direction.is_rtl() => TextAlign::Right,
+        TextAlign::Start => TextAlign::Left,
+        TextAlign::End if direction.is_rtl() => TextAlign::Left,
+        TextAlign::End => TextAlign::Right,
+        TextAlign::Left | TextAlign::Center | TextAlign::Right => align,
+    }
 }
 
 /// 后端为该元素绘制哪一种内建视觉。

@@ -116,6 +116,7 @@ fn emit(
         ),
         palette,
         viewport,
+        direction: env.direction(),
         content_extent,
         scroll_offset,
         max_scroll_offset,

@@ -3,6 +3,7 @@
 #![allow(unused_braces)]
 
 use zenui::prelude::*;
+use zenui::style::Direction;
 use zenui::{Runtime, WindowSpec, view};
 use zenui_demo::open_todo_window;
 use zenui_test::{ControlType, TestApp};
@@ -52,6 +53,80 @@ fn a_scene_projects_quantized_geometry_and_hit_tests_clicks() {
     let y = (button.rect.y as f32 + button.rect.height as f32 / 2.0) / 4.0;
     win.click_at(x, y).expect("click at the button");
     assert_eq!(win.text("Count").expect("count"), "1");
+}
+
+fn direction_window(_: WindowCtx) -> MountResult<MountPlan> {
+    view! {
+        <view class="w-full">
+            <view class="flex-row w-full">
+                <view
+                    aria:label="first"
+                    style:width={once(px(40.0))}
+                    style:height={once(px(10.0))}
+                />
+                <view
+                    aria:label="second"
+                    style:width={once(px(60.0))}
+                    style:height={once(px(10.0))}
+                />
+            </view>
+            <view style:height={once(px(1200.0))} />
+        </view>
+    }
+}
+
+#[test]
+fn the_test_host_switches_scene_direction_and_the_scrollbar_side() {
+    let mut app = TestApp::new();
+    app.declare_windows(|catalog| {
+        catalog.window(WindowSpec::new("main").primary(), direction_window)?;
+        Ok(())
+    })
+    .expect("catalog");
+    let window = app.show("main").expect("show");
+
+    let (ltr_first_x, ltr_width, ltr_track_x) = {
+        let mut win = app.window(window).expect("view");
+        let first = win
+            .snapshot()
+            .expect("snapshot")
+            .find_label("first")
+            .expect("first")
+            .id();
+        let scene = win.scene().expect("scene");
+        assert_eq!(scene.direction(), Direction::Ltr);
+        (
+            scene.node(first).expect("first geometry").rect().x,
+            scene.viewport().width(),
+            scene.scrollbar().expect("overflow").track().x,
+        )
+    };
+    assert_eq!(ltr_first_x, 0.0);
+    assert_eq!(ltr_track_x, ltr_width - 12.0);
+
+    app.host_mut().set_direction(Direction::Rtl);
+
+    let (rtl_first_x, rtl_track_x) = {
+        let mut win = app.window(window).expect("view again");
+        let first = win
+            .snapshot()
+            .expect("snapshot")
+            .find_label("first")
+            .expect("first")
+            .id();
+        let scene = win.scene().expect("scene");
+        assert_eq!(scene.direction(), Direction::Rtl);
+        (
+            scene.node(first).expect("first geometry").rect().x,
+            scene.scrollbar().expect("overflow").track().x,
+        )
+    };
+    assert_eq!(
+        rtl_first_x,
+        ltr_width - 40.0,
+        "the first row child starts at the right edge in RTL"
+    );
+    assert_eq!(rtl_track_x, 4.0, "the scrollbar moves to the left edge");
 }
 
 #[test]

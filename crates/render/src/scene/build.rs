@@ -121,6 +121,7 @@ pub(super) fn element_layout(
         state,
         env.theme(),
         env.text_scale_percent(),
+        env.direction(),
     )?;
     let display_text = (intrinsic == Intrinsic::TextInput).then(|| display_text(element).0);
     Ok(ElementLayout {
@@ -169,7 +170,7 @@ impl<'a> Builder<'a> {
             }
         }
         self.tree
-            .new_with_children(root_style(viewport), &roots)
+            .new_with_children(root_style(viewport, self.env.direction()), &roots)
             .map_err(layout_error)
     }
 

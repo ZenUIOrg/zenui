@@ -45,9 +45,11 @@ pub use layout::geometry::{Point, Rect, Viewport};
 pub use paint::{PaintCache, PaintStats, Scrollbar};
 pub use parley::FontData;
 pub use scene::{
-    Damage, Decoration, DecorationKind, InteractionPaths, LayoutStats, PositionedGlyph,
-    PresentationApply, PresentationView, ResolvedStyle, Scene, SceneCache, SceneElement, SceneEnv,
-    SceneError, SceneKey, SceneLayer, SceneRowBand, TextRun, Visual,
+    AnchorAlign, AnchorSide, Damage, Decoration, DecorationKind, InteractionPaths, LayoutStats,
+    PhysicalAlign, PhysicalSide, PositionedGlyph, PresentationApply, PresentationView,
+    ResolvedStyle, Scene, SceneCache, SceneElement, SceneEnv, SceneError, SceneKey, SceneLayer,
+    SceneRowBand, TextRun, Visual,
 };
 pub use wgpu;
+pub use zenui_style::Direction;
 pub use zenui_style::theme::Theme;
