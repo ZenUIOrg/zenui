@@ -100,9 +100,10 @@ fn labels_are_scoped_to_the_requested_window() {
     let main = app.show("main").expect("show main");
     let other = app.show("other").expect("show other");
 
-    let win = app.window(main).expect("main view");
-    assert_eq!(win.text("Shared").expect("main label"), "main");
-    drop(win);
+    {
+        let win = app.window(main).expect("main view");
+        assert_eq!(win.text("Shared").expect("main label"), "main");
+    }
 
     let win = app.window(other).expect("other view");
     assert_eq!(win.text("Shared").expect("other label"), "other");
@@ -210,8 +211,9 @@ fn app_commands_are_reached_through_the_test_window() {
 fn a_closed_window_view_is_rejected() {
     let mut app = app_with_counter();
     let window = app.show("main").expect("show");
-    let mut win = app.window(window).expect("live view");
-    win.close_now().expect("close");
-    drop(win);
+    {
+        let mut win = app.window(window).expect("live view");
+        win.close_now().expect("close");
+    }
     assert!(matches!(app.window(window), Err(TestError::Closed("main"))));
 }
