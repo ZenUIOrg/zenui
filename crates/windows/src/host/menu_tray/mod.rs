@@ -530,6 +530,7 @@ impl Host {
                 | DispatchError::Hidden(_)
                 | DispatchError::Suspended(_)
                 | DispatchError::StaleNode(_)
+                | DispatchError::Inert(_)
                 | DispatchError::TargetClosed,
             ) => Ok(NodeContextMenuDispatch::NotAttempted),
             Err(error) => Err(HostError::Input(error)),

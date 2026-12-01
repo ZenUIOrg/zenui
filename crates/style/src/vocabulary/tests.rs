@@ -61,6 +61,7 @@ const CURRENT_ATTRS: &[&str] = &[
     "id",
     "type",
     "name",
+    "tab-index",
     "label",
     "pressed",
     "highlighted",
@@ -83,6 +84,7 @@ const SEMANTIC_ATTRS: &[&str] = &[
     "controls",
     "active-descendant",
     "anchor",
+    "modal",
 ];
 
 /// `overlay` intrinsic 的数据放置键。
@@ -236,6 +238,7 @@ fn data_and_semantic_attribute_keys_partition_the_registry() {
         "id",
         "type",
         "name",
+        "tab-index",
         "open",
         "side",
         "align",
@@ -264,6 +267,7 @@ fn data_and_semantic_attribute_keys_partition_the_registry() {
         "controls",
         "active-descendant",
         "anchor",
+        "modal",
     ];
     for entry in ATTR_KEYS {
         let name = entry.name();

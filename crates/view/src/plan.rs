@@ -662,6 +662,7 @@ impl SemanticsValue {
                     | AttrKey::ReadOnly
                     | AttrKey::Required
                     | AttrKey::Invalid
+                    | AttrKey::Modal
             ),
             Self::Relation(_) => matches!(
                 key,

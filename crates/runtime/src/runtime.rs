@@ -71,6 +71,7 @@ mod diagnostics;
 mod element_query;
 mod element_ref;
 mod focus;
+mod focus_scope;
 mod input;
 mod mount_attr;
 mod spacers;
@@ -449,6 +450,8 @@ struct WriteWitness {
 }
 
 const HIDDEN_TARGET: &str = "target window is hidden";
+/// 目标位于 topmost 模态作用域之外时 label 入口的稳定错误文本。
+const INERT_TARGET: &str = "target is inert behind a modal focus scope";
 
 const SUSPENDED_TARGET: &str = "target window input is suspended";
 
@@ -567,6 +570,11 @@ struct MountedTree {
     focused_id: Option<NodeId>,
     /// 焦点元素的 tag；元素卸载后仍用于同 tag 焦点接任。
     focused_tag: Option<&'static str>,
+    /// 活动焦点作用域栈，外层在前；最后一个是 topmost 模态 scope。
+    ///
+    /// 条目按已提交树的模态根身份同步；根消失时按保存的焦点恢复，
+    /// 窗口关闭整棵树被丢弃，不跨窗口恢复。
+    focus_scopes: Vec<FocusScopeEntry>,
     /// 刷新前的全部元素顺序及其身份；接任只从这些旧身份里选。
     settle_before: Option<Vec<(usize, NodeId)>>,
     /// 只在这棵树出现有效呈现变化时取新值；不同树互不影响。
@@ -804,6 +812,9 @@ pub(crate) struct State {
     pub(crate) settlement_capabilities: u32,
     /// 宿主尚未取走的滚动请求，按树保存；同一目标只保留一次。
     pub(crate) pending_scroll_requests: BTreeMap<TreeSlot, Vec<NodeId>>,
+    /// 每棵树按已提交 revision 缓存的模态作用域根；焦点遍历、inert 与
+    /// 作用域同步读同一份结果。
+    modal_cache: RefCell<BTreeMap<TreeSlot, ModalRootCache>>,
     /// 统一指针状态：hover 路径、捕获、按压序列与 click 合成设置。
     pub(crate) pointer: pointer::PointerState,
     /// memo 依赖条目；槽位只保存 24-bit 列表句柄，条目在这里连续存放。
@@ -930,9 +941,27 @@ struct SpeculationMark {
     was_dirty: bool,
 }
 
+/// 一个已打开的焦点作用域。
+///
+/// `saved_focus` 是打开前的焦点身份；作用域关闭时只在它仍是同一棵树里
+/// 的当前元素时恢复，失效时记录显式诊断而不是回退到相邻节点。
+#[derive(Clone)]
+struct FocusScopeEntry {
+    root: NodeId,
+    saved_focus: Option<NodeId>,
+}
+
+/// 一棵树按 revision 缓存的模态作用域根；`roots` 按前序排列，最后一个是
+/// topmost。缓存同时供焦点遍历与 inert 判定使用。
+struct ModalRootCache {
+    revision: u64,
+    roots: Vec<(usize, NodeId)>,
+}
+
 /// 旧焦点离开可见集合后的一次结算：旧目标（可选 blur）与接任目标。
 struct FocusSettlement {
-    old: usize,
+    /// 结算前的焦点槽位；作用域打开前没有焦点时为 `None`。
+    old: Option<usize>,
     /// 旧目标仍在挂载树中（例如刚被禁用）时，需要向它派发一次 blur。
     blur_old: bool,
     target: Option<usize>,
@@ -1045,6 +1074,12 @@ pub enum RuntimeDiagnostic {
         /// 时报告一次。
         node: NodeId,
     },
+    /// 焦点作用域关闭时要恢复的元素已经卸载或被复用；运行时按身份拒绝
+    /// 恢复，按显式诊断报告，不回退到相邻节点。
+    FocusRestoreStale {
+        /// 打开作用域前保存的焦点身份；它已不是当前已提交元素。
+        node: NodeId,
+    },
 }
 
 /// 一条待交付的开发诊断及其产生时的窗口归属。
@@ -1112,6 +1147,11 @@ pub struct MountedElement {
     /// 属性里存在引用关系目标；快照构建因此不使用干净子树复用，关系目标
     /// 变化才能在引用元素不是祖先时进入语义。
     ref_relations: bool,
+    /// 组件经引用能力设置的动态 active descendant；优先于静态关系属性。
+    /// 目标卸载后不再发布，但不回退到相邻元素。
+    active_descendant: Option<NodeId>,
+    /// 动态能力是否接管过 active descendant；清除后同键静态关系也被遮蔽。
+    active_descendant_dynamic: bool,
 }
 
 pub(crate) struct MountedInlineStyle {

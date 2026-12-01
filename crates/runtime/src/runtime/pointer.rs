@@ -420,6 +420,7 @@ impl Runtime {
                     }
                     if state.element_is_current(capture.element, capture.node)
                         && !state.element_effectively_disabled(capture.element)
+                        && !state.element_is_inert(capture.element)
                     {
                         Some((capture.element, capture.node, capture.rect))
                     } else {
@@ -658,8 +659,27 @@ impl Runtime {
             let disabled = hit_element.is_some_and(|element| {
                 with_state(|state| state.element_effectively_disabled(element))
             });
+            // 滚轮没有节点目标时用输入窗口定位树；headless 根回退到 Root。
+            let tree = hit_element
+                .and_then(|element| with_state(|state| state.tree_for_element(element)))
+                .or_else(|| {
+                    input.window().and_then(|target| {
+                        self.state
+                            .borrow()
+                            .window_ctx_for_target(target)
+                            .map(|window| TreeSlot::Window(window.key()))
+                    })
+                })
+                .unwrap_or(TreeSlot::Root);
+            // 模态作用域阻止背景滚动：命中 inert/空白或模态内的任何滚轮都
+            // 阻止宿主默认动作。嵌套滚动容器接管内部滚动后由它消费。
+            let modal = with_state(|state| state.topmost_modal_root(tree).is_some());
             let Some(element) = hit_element.filter(|_| !disabled) else {
-                return Ok(TurnReport::default());
+                let mut report = TurnReport::default();
+                if modal {
+                    report.extend_outcome(true, true);
+                }
+                return Ok(report);
             };
             let node = with_state(|state| state.elements[element].id);
             let writes_before = with_state(State::write_witness);
@@ -701,6 +721,9 @@ impl Runtime {
                 }
             }
             report.extend_outcome(event.is_consumed(), event.prevents_default());
+            if modal {
+                report.extend_outcome(false, true);
+            }
             with_state(|state| state.phase = Phase::Idle);
             let committed = self.finish_turn_committed(&mut report);
             let handler_wrote = with_state(State::write_witness) != writes_before;

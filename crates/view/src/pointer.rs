@@ -711,6 +711,7 @@ pub struct WheelInput {
     position: Point,
     modifiers: Modifiers,
     hit_path: Option<HitPath>,
+    window: Option<crate::WindowTarget>,
 }
 
 impl WheelInput {
@@ -721,6 +722,7 @@ impl WheelInput {
             position,
             modifiers: Modifiers::new(false, false, false, false),
             hit_path: None,
+            window: None,
         }
     }
 
@@ -734,6 +736,17 @@ impl WheelInput {
     pub fn with_hit_path(mut self, hit_path: Option<HitPath>) -> Self {
         self.hit_path = hit_path;
         self
+    }
+
+    /// 标记输入所属的目录窗口；模态作用域按该树判断背景滚轮是否放行。
+    pub const fn with_window(mut self, window: crate::WindowTarget) -> Self {
+        self.window = Some(window);
+        self
+    }
+
+    /// 输入所属的目录窗口。
+    pub const fn window(&self) -> Option<crate::WindowTarget> {
+        self.window
     }
 
     /// 滚轮增量。

@@ -20,7 +20,8 @@ impl RuntimeDiagnostic {
             | Self::StaleSource { .. }
             | Self::CleanupPanicked(_)
             | Self::WindowRequestFailed(_)
-            | Self::CloseConfirmationNotShown { .. } => None,
+            | Self::CloseConfirmationNotShown { .. }
+            | Self::FocusRestoreStale { .. } => None,
         }
     }
 }
@@ -47,6 +48,11 @@ impl fmt::Display for RuntimeDiagnostic {
                 f,
                 "text-input `value` binding for {node:?} is a Memo while the element also declares \
                  `on:input`"
+            ),
+            Self::FocusRestoreStale { node } => write!(
+                f,
+                "focus scope restore target {node:?} is no longer mounted; focus was not restored \
+                 to a neighbouring element"
             ),
         }?;
         // 建议只有一份来源：Display 附加 suggestion() 的文本，不另写一份。

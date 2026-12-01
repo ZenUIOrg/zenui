@@ -71,6 +71,8 @@ pub(crate) fn ensure_spacers(
                 children: Vec::new(),
                 element_ref: None,
                 ref_relations: false,
+                active_descendant: None,
+                active_descendant_dynamic: false,
             },
         );
         slot

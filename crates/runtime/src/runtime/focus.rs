@@ -13,7 +13,7 @@ impl State {
     /// 当时禁用、本帧重新启用的旧控件仍然可以接任。
     pub(super) fn focus_settlement(&mut self, key: TreeSlot) -> Option<FocusSettlement> {
         let (old, old_id) = self.focused_record(key)?;
-        let after = self.focus_order(key);
+        let after = self.focus_candidates(key);
         // 同一个身份仍在新的可聚焦集合里才是有效焦点；槽位复用不算。
         if after.contains(&old) && self.element_is_current(old, old_id) {
             return None;
@@ -27,7 +27,7 @@ impl State {
         };
         let target = focus_replacement(self, &before, &after, old, old_id, tag);
         Some(FocusSettlement {
-            old,
+            old: Some(old),
             // 只有仍在同一槽位上的原身份才接收 blur；复用槽位不是旧控件。
             blur_old: self.element_is_current(old, old_id),
             target,
@@ -91,8 +91,18 @@ impl Runtime {
     }
 
     /// 结算每个有焦点的窗口一轮；返回是否还有待结算的目标。
+    ///
+    /// 先同步焦点作用域：打开/关闭引起的焦点移动必须先于普通失效结算，
+    /// 否则关闭 dialog 时旧焦点会先被全局顺序接管，再被恢复目标覆盖，
+    /// 背景控件会收到不该出现的 focus/blur。
     pub(super) fn settle_round(&mut self, keep_target: bool) -> Result<bool, MountError> {
         let mut settled = false;
+        for key in self.tree_keys() {
+            if let Some(settlement) = with_state(|state| state.scope_settlement(key)) {
+                settled = true;
+                self.apply_focus_settlement(key, settlement, keep_target)?;
+            }
+        }
         for key in self.tree_keys() {
             if let Some(settlement) = with_state(|state| state.focus_settlement(key)) {
                 settled = true;
@@ -115,9 +125,11 @@ impl Runtime {
             state.write_error = None;
         });
         let mut panicked = false;
-        if settlement.blur_old {
+        if settlement.blur_old
+            && let Some(old) = settlement.old
+        {
             with_state(|state| state.set_focused_in(key, None));
-            panicked = self.fire_blur(settlement.old, FocusCause::Settlement);
+            panicked = self.fire_blur(old, FocusCause::Settlement);
         }
         match (keep_target, settlement.target) {
             (true, Some(target)) => {

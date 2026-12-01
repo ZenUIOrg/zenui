@@ -145,6 +145,73 @@ impl ElementRef {
         })
     }
 
+    /// 把引用元素的活动后代设为另一个引用当前绑定的元素。
+    ///
+    /// 命令在调用时校验两个引用与同树约束；成功返回表示已排队，实际写入
+    /// 在 turn 收尾结算并投影进已提交语义。目标失效、跨 runtime、跨树或
+    /// 不可接收目标级操作时返回显式错误，不会改指向相邻元素。
+    ///
+    /// # Errors
+    ///
+    /// 在事件/交付处理器之外调用返回 [`ElementRefError::Reentrant`]；没有
+    /// 安装 runtime 时返回 [`ElementRefError::NoRuntime`]。
+    pub fn set_active_descendant(self, target: ElementRef) -> Result<(), ElementRefError> {
+        self.queue_active_descendant(Some(target))
+    }
+
+    /// 清除引用元素的活动后代；没有活动后代时是静默无操作。
+    ///
+    /// 与 [`ElementRef::set_active_descendant`] 一样在 turn 收尾结算。
+    ///
+    /// # Errors
+    ///
+    /// 与 [`ElementRef::set_active_descendant`] 相同。
+    pub fn clear_active_descendant(self) -> Result<(), ElementRefError> {
+        self.queue_active_descendant(None)
+    }
+
+    fn queue_active_descendant(self, target: Option<ElementRef>) -> Result<(), ElementRefError> {
+        if target.is_some_and(|target| target.runtime != self.runtime) {
+            return Err(ElementRefError::WrongRuntime);
+        }
+        self.with_element(|state, id| {
+            require_handler_phase(state)?;
+            let owner = state
+                .element_for_node(id)
+                .map_err(ElementRefError::Dispatch)?;
+            let tree = state
+                .tree_for_element(owner)
+                .ok_or(ElementRefError::Stale)?;
+            let target = match target {
+                Some(target) => {
+                    let target_node =
+                        state
+                            .element_ref_target(target.id())
+                            .map_err(|lookup| match lookup {
+                                ElementRefLookup::Stale => ElementRefError::Stale,
+                                ElementRefLookup::Unbound => ElementRefError::Unbound,
+                            })?;
+                    let target_id = NodeId::mint(state.id, target_node);
+                    let target_element = state
+                        .element_for_node(target_id)
+                        .map_err(ElementRefError::Dispatch)?;
+                    if state.tree_for_element(target_element) != Some(tree) {
+                        return Err(ElementRefError::Dispatch(DispatchError::Rejected {
+                            node: target_id,
+                            operation: NodeOperation::SetActiveDescendant,
+                            reason: "the active descendant must be in the same tree",
+                        }));
+                    }
+                    Some(target_id)
+                }
+                None => None,
+            };
+            state
+                .queue_capability(CapabilityCommand::SetActiveDescendant { owner: id, target })
+                .map_err(ElementRefError::Dispatch)
+        })
+    }
+
     /// 把当前指针按下序列捕获到引用元素。
     ///
     /// 捕获只在指针事件处理器内、且当前确有指针按键序列时可用；目标必须

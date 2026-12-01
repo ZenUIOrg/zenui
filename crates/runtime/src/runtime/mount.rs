@@ -904,6 +904,7 @@ impl Runtime {
                         focused: None,
                         focused_id: None,
                         focused_tag: None,
+                        focus_scopes: Vec::new(),
                         settle_before: None,
                         revision: 0,
                         snapshot: RefCell::new(None),
@@ -918,8 +919,10 @@ impl Runtime {
             if let Err(error) = self.refresh_internal() {
                 // 首次刷新失败：根界面并未成功挂载，撤销这次提交，释放
                 // 它的节点、绑定表和 owner 0 资源，允许调用方重新 mount。
-                let nodes =
-                    with_state(|state| state.trees.remove(&TreeSlot::Root).map(|tree| tree.nodes));
+                let nodes = with_state(|state| {
+                    state.modal_cache.borrow_mut().remove(&TreeSlot::Root);
+                    state.trees.remove(&TreeSlot::Root).map(|tree| tree.nodes)
+                });
                 if let Some(mut nodes) = nodes {
                     self.release_nodes(&mut nodes);
                 }
@@ -1391,6 +1394,8 @@ impl Runtime {
                             element_ref: element_ref
                                 .map(|reference| (reference.slot, reference.generation)),
                             ref_relations,
+                            active_descendant: None,
+                            active_descendant_dynamic: false,
                         },
                     );
                     // 只在挂载时记录一次；每次挂载都新建节点，刷新不会重新

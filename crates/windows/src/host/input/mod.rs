@@ -547,7 +547,11 @@ impl Host {
     ) -> Result<bool, HostError> {
         let mut input = WheelInput::new(delta, zenui_runtime::Point::new(point.x, point.y))
             .with_modifiers(pointer_modifiers())
-            .with_hit_path(pointer_hit_path(window, point));
+            .with_hit_path(pointer_hit_path(window, point))
+            .with_window(WindowTarget::new(
+                window.ctx.runtime_id(),
+                window.ctx.activation_id(),
+            ));
         let _ = &mut input;
         let report = self.runtime.dispatch_wheel(input);
         let reveal = report
@@ -953,6 +957,7 @@ impl Host {
                 | DispatchError::Rejected { .. }
                 | DispatchError::Suspended(_)
                 | DispatchError::StaleNode(_)
+                | DispatchError::Inert(_)
                 | DispatchError::TargetClosed,
             ) => Ok(TurnReport::default()),
             Err(error) => Err(HostError::Input(error)),
@@ -1212,6 +1217,7 @@ pub(super) fn ignore_expected_dispatch<T>(
             | DispatchError::Rejected { .. }
             | DispatchError::Suspended(_)
             | DispatchError::StaleNode(_)
+            | DispatchError::Inert(_)
             | DispatchError::TargetClosed,
         ) => Ok(()),
         Err(error) => Err(HostError::Input(error)),

@@ -1365,6 +1365,13 @@ impl Runtime {
         modifiers: Modifiers,
         report: &mut TurnReport,
     ) -> Result<bool, DispatchError> {
+        // 模态作用域阻止窗口级滚动：PageUp/PageDown/Home/End 在非文本
+        // 目标上不再落到宿主默认滚动。文本输入内的同键仍走 caret 默认。
+        if matches!(key, Key::PageUp | Key::PageDown | Key::Home | Key::End)
+            && self.modal_scope_blocks_scroll(hit, window)
+        {
+            report.extend_outcome(false, true);
+        }
         match key {
             Key::Tab => {
                 let Some(window) = window else {
@@ -1498,6 +1505,7 @@ impl Runtime {
             }
             DispatchError::Hidden(_) => MountError::Component(HIDDEN_TARGET),
             DispatchError::Suspended(_) => MountError::Component(SUSPENDED_TARGET),
+            DispatchError::Inert(_) => MountError::Component(INERT_TARGET),
             DispatchError::WrongKind { .. } => MountError::Component(wrong_kind),
             DispatchError::Rejected { reason, .. } => MountError::Component(reason),
             DispatchError::Command(error) => error,

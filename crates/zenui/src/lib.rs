@@ -44,13 +44,14 @@ pub use zenui_runtime::{
     FocusInfo, Intent, IntentPayload, Memo, MemoCompute, MemoryReport, MenuCommand,
     MenuCommandState, MenuItem, MenuShortcut, MenuSpec, MenuStateError, Modifiers, MountCx,
     NON_WINDOWED_FOR_WARN_ROWS, NodeContextMenuRequest, NodeOperation, Once, Owner, Phase,
-    PointerSettings, ReactiveError, ReactiveValue, RefreshReport, RowField, RowStoreField,
-    RowWindow, Runtime, RuntimeDiagnostic, ScrollRequest, SessionCtx, SessionError, SessionPolicy,
-    ShortcutError, ShortcutKey, Signal, StorageReport, Store, Submenu, Task, TaskError, TaskScope,
-    TaskStatus, TaskToken, TodoId, TodoRow, Transaction, TrayError, TraySpec, TurnBudget,
-    TurnError, TurnOutcome, TurnReport, WindowCatalog, WindowCtx, WindowError, WindowInfo,
-    WindowRole, WindowSpec, WindowTarget, WriteError, WriteOp, element_ref, element_ref_in, memo,
-    memo_in, mount_cx, on_cleanup, once, signal_in,
+    PointerSettings, ReactiveError, ReactiveValue, RefreshReport, RovingFocus, RovingMemory,
+    RovingMove, RovingOrientation, RowField, RowStoreField, RowWindow, Runtime, RuntimeDiagnostic,
+    ScrollRequest, SessionCtx, SessionError, SessionPolicy, ShortcutError, ShortcutKey, Signal,
+    StorageReport, Store, Submenu, Task, TaskError, TaskScope, TaskStatus, TaskToken, TodoId,
+    TodoRow, Transaction, TrayError, TraySpec, TurnBudget, TurnError, TurnOutcome, TurnReport,
+    Typeahead, TypeaheadItem, WindowCatalog, WindowCtx, WindowError, WindowInfo, WindowRole,
+    WindowSpec, WindowTarget, WriteError, WriteOp, element_ref, element_ref_in, memo, memo_in,
+    mount_cx, on_cleanup, once, signal_in,
 };
 // `zenui_runtime::signal` 同时命名模块与函数；只取函数，模块不进入 facade。
 pub use zenui_runtime::signal::signal;

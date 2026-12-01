@@ -1,0 +1,501 @@
+//! runtime `focus_scope` 子模块。
+//!
+//! 焦点作用域：模态根的已提交投影、topmost 作用域内的 Tab 顺序、背景 inert、
+//! 打开/关闭时的焦点保存与恢复，以及动态 active descendant。
+//!
+//! 作用域由类型化语义声明：`role="dialog"`/`role="alertdialog"` 加
+//! `modal={true}`。运行时只读已提交语义，不从标签或字符串推断。
+
+use super::*;
+
+impl State {
+    /// 一棵树里活动的模态作用域根，按前序排列；最后一个是 topmost。
+    ///
+    /// 缓存以树的已提交 revision 为键。`revision` 只在该树的可见呈现
+    /// （结构、属性、语义或焦点）变化时推进；`take_tree` 在刷新期间移除
+    /// 缓存，槽位复用不会让旧根命中新元素。
+    pub(super) fn modal_roots(&self, key: TreeSlot) -> Vec<(usize, NodeId)> {
+        let Some(revision) = self.tree(key).map(|tree| tree.revision) else {
+            return Vec::new();
+        };
+        if let Some(cached) = self.modal_cache.borrow().get(&key)
+            && cached.revision == revision
+        {
+            return cached.roots.clone();
+        }
+        let roots = self.compute_modal_roots(key);
+        self.modal_cache.borrow_mut().insert(
+            key,
+            ModalRootCache {
+                revision,
+                roots: roots.clone(),
+            },
+        );
+        roots
+    }
+
+    fn compute_modal_roots(&self, key: TreeSlot) -> Vec<(usize, NodeId)> {
+        let Some(tree) = self.tree(key) else {
+            return Vec::new();
+        };
+        let mut roots = Vec::new();
+        collect_modal_roots(self, &tree.nodes, &mut roots);
+        roots
+    }
+
+    /// 当前 topmost 模态作用域根；没有活动作用域时为 `None`。
+    pub(super) fn topmost_modal_root(&self, key: TreeSlot) -> Option<(usize, NodeId)> {
+        self.modal_roots(key).last().copied()
+    }
+
+    /// 元素是否位于当前 topmost 模态作用域之外。
+    ///
+    /// 作用域根自身与其子树不是 inert；没有活动作用域时所有元素都可用。
+    pub(super) fn element_is_inert(&self, element: usize) -> bool {
+        let Some(key) = self.tree_for_element(element) else {
+            return false;
+        };
+        let Some((root, _)) = self.topmost_modal_root(key) else {
+            return false;
+        };
+        !self.element_is_in_subtree(element, root)
+    }
+
+    /// `element` 是否等于 `root` 或在它的子树里；两者必须都已挂载。
+    pub(super) fn element_is_in_subtree(&self, element: usize, root: usize) -> bool {
+        let mut node = self.elements[element].id.node();
+        loop {
+            let Ok(slot) = self.nodes.get(node) else {
+                return false;
+            };
+            if slot.kind == Some(NodeKindTag::Element) {
+                // 同一个槽位可能已被复用；只有身份仍匹配的祖先才算路径。
+                if slot.payload as usize == root
+                    && self
+                        .elements
+                        .get(root)
+                        .is_some_and(|held| held.id.node() == node)
+                {
+                    return true;
+                }
+            }
+            let Some(parent) = slot.parent else {
+                return false;
+            };
+            node = parent;
+        }
+    }
+
+    /// 焦点结算的有效目标集合：topmost 模态作用域内全部可聚焦元素，
+    /// 没有作用域时是整棵树。包含 `tab-index` 为负的元素：它们可被程序化
+    /// 聚焦，只是不参与 Tab 遍历。
+    pub(super) fn focus_candidates(&self, key: TreeSlot) -> Vec<usize> {
+        let mut order = Vec::new();
+        match self.topmost_modal_root(key) {
+            Some((root, _)) => collect_focusable_from(self, root, &mut order),
+            None => {
+                if let Some(tree) = self.tree(key) {
+                    super::observe::collect_focusable(self, &tree.nodes, &mut order);
+                }
+            }
+        }
+        order
+    }
+
+    /// Tab/Shift+Tab 的顺序：作用域内可聚焦元素，按 `tab-index` 排序。
+    ///
+    /// 正数排在自然顺序之前并按数值升序；`0`、缺失或无法解析的值保持
+    /// 自然顺序；负数（或布尔 `false`）跳过 Tab，但仍可程序化聚焦。
+    pub(super) fn focus_order(&self, key: TreeSlot) -> Vec<usize> {
+        let mut entries: Vec<(usize, Option<i32>, usize)> = Vec::new();
+        for (document_index, element) in self.focus_candidates(key).into_iter().enumerate() {
+            match self.element_tab_index(element) {
+                Some(value) if value < 0 => {}
+                Some(value) if value > 0 => {
+                    entries.push((element, Some(value), document_index));
+                }
+                _ => entries.push((element, None, document_index)),
+            }
+        }
+        entries.sort_by(|left, right| match (left.1, right.1) {
+            (Some(left_value), Some(right_value)) => {
+                left_value.cmp(&right_value).then(left.2.cmp(&right.2))
+            }
+            (Some(_), None) => std::cmp::Ordering::Less,
+            (None, Some(_)) => std::cmp::Ordering::Greater,
+            (None, None) => left.2.cmp(&right.2),
+        });
+        entries.into_iter().map(|(element, _, _)| element).collect()
+    }
+
+    /// 已提交的 `tab-index`：布尔直接表示是否进入 Tab；文本按整数解析。
+    ///
+    /// 无声明或无法解析时返回 `None`，表示自然顺序。
+    pub(super) fn element_tab_index(&self, element: usize) -> Option<i32> {
+        let binding = self
+            .element_attrs(element)
+            .iter()
+            .find(|attr| attr.key == Some(AttrKey::TabIndex))
+            .and_then(|attr| attr.binding)?;
+        let table = self.element_binding_table(element)?;
+        if table.is_bool(binding) {
+            return table
+                .bool_current(binding)
+                .map(|enabled| if enabled { 0 } else { -1 });
+        }
+        let text = table.text_current(binding)?;
+        text.trim().parse::<i32>().ok()
+    }
+
+    /// 作用域根子树里的第一个可聚焦元素（根自身优先）。
+    pub(super) fn first_focusable_in_scope(&self, root: usize) -> Option<usize> {
+        let mut order = Vec::new();
+        collect_focusable_from(self, root, &mut order);
+        order.into_iter().next()
+    }
+
+    /// 动态 active descendant 的已提交覆盖。
+    ///
+    /// 外层 `None` 表示能力从未接管，静态关系照常发布；`Some(None)` 表示
+    /// 动态值存在但目标已失效（或已显式清除），同键静态关系也必须被遮蔽。
+    pub(super) fn element_active_descendant_override(
+        &self,
+        element: usize,
+    ) -> Option<Option<NodeId>> {
+        let held = self.elements.get(element)?;
+        if !held.active_descendant_dynamic {
+            return None;
+        }
+        let Some(target) = held.active_descendant else {
+            return Some(None);
+        };
+        let Some(target_element) = self.element_slot(target) else {
+            return Some(None);
+        };
+        if self.tree_for_element(target_element) == self.tree_for_element(element) {
+            Some(Some(target))
+        } else {
+            Some(None)
+        }
+    }
+
+    /// 写入动态 active descendant；返回提交的语义是否真的变化。
+    pub(super) fn set_active_descendant(&mut self, element: usize, target: Option<NodeId>) -> bool {
+        let Some(held) = self.elements.get_mut(element) else {
+            return false;
+        };
+        let changed = !held.active_descendant_dynamic || held.active_descendant != target;
+        held.active_descendant = target;
+        held.active_descendant_dynamic = true;
+        changed
+    }
+
+    /// 按身份解析作用域关闭时的恢复目标；失效时返回 `None` 并留待诊断。
+    fn restore_slot(&self, key: TreeSlot, target: NodeId) -> Option<usize> {
+        let slot = self.element_slot(target)?;
+        (self.tree_for_element(slot) == Some(key)).then_some(slot)
+    }
+
+    /// 同步一棵树的焦点作用域栈，并返回需要应用的焦点变化。
+    ///
+    /// 打开作用域时保存当前焦点；关闭时按保存的身份恢复。恢复目标失效
+    /// 只记录 [`RuntimeDiagnostic::FocusRestoreStale`]，不回退到相邻节点；
+    /// 还有外层作用域时退回该作用域的 first focusable。
+    pub(super) fn scope_settlement(&mut self, key: TreeSlot) -> Option<FocusSettlement> {
+        let active = self.modal_roots(key);
+        // `current` 是仍有效的焦点；保存时用原始记录的身份：打开 dialog 的
+        // 处理器可能同时卸载了触发元素，失效的身份必须在关闭时显式报告，
+        // 而不是静默丢失恢复目标。
+        let current = self.focused_in(key);
+        let saved_id = self.focused_record(key).map(|(_, id)| id);
+        let old_stack = self.tree(key)?.focus_scopes.clone();
+        let active_ids: BTreeSet<NodeId> = active.iter().map(|(_, node)| *node).collect();
+        let removed: Vec<FocusScopeEntry> = old_stack
+            .iter()
+            .filter(|entry| !active_ids.contains(&entry.root))
+            .cloned()
+            .collect();
+        let mut next_stack: Vec<FocusScopeEntry> = Vec::with_capacity(active.len());
+        for (root_slot, root_id) in &active {
+            if let Some(entry) = old_stack.iter().find(|entry| entry.root == *root_id) {
+                next_stack.push(entry.clone());
+                continue;
+            }
+            // 焦点已经在新作用域里时不保存恢复目标：关闭时它多半与作用域
+            // 一起消失，恢复只会产生无意义的失效诊断。
+            let inside = current.is_some_and(|slot| self.element_is_in_subtree(slot, *root_slot));
+            next_stack.push(FocusScopeEntry {
+                root: *root_id,
+                saved_focus: if inside { None } else { saved_id },
+            });
+        }
+        let mut stale: Vec<NodeId> = Vec::new();
+        let mut target: Option<Option<usize>> = None;
+        if next_stack.is_empty() {
+            if !removed.is_empty() {
+                let saved = removed.first().and_then(|entry| entry.saved_focus);
+                let slot = match saved {
+                    Some(saved) => match self.restore_slot(key, saved) {
+                        Some(slot) => Some(slot),
+                        None => {
+                            stale.push(saved);
+                            None
+                        }
+                    },
+                    None => None,
+                };
+                target = Some(slot);
+            }
+        } else {
+            let (top_slot, _) = *active.last().expect("a non-empty scope stack");
+            let inside_top = current.is_some_and(|slot| self.element_is_in_subtree(slot, top_slot));
+            if !inside_top {
+                // 优先回到刚关闭的内层作用域保存的焦点（仍在当前 topmost
+                // 内时）；否则落到 topmost 的第一个可聚焦元素。
+                let saved_slot = removed
+                    .last()
+                    .and_then(|entry| entry.saved_focus)
+                    .and_then(|saved| match self.restore_slot(key, saved) {
+                        Some(slot) => Some(slot),
+                        None => {
+                            stale.push(saved);
+                            None
+                        }
+                    })
+                    .filter(|slot| self.element_is_in_subtree(*slot, top_slot));
+                target = Some(saved_slot.or_else(|| self.first_focusable_in_scope(top_slot)));
+            }
+        }
+        if let Some(tree) = self.tree_mut(key) {
+            tree.focus_scopes = next_stack;
+        }
+        for node in stale {
+            self.push_tree_diagnostic(key, RuntimeDiagnostic::FocusRestoreStale { node });
+        }
+        let target = target?;
+        // 原始焦点记录可能指向已失效的身份；即使有效焦点已经是 `None`，
+        // 恢复失败的清除也必须落到记录上，否则普通焦点结算会把旧记录
+        // 当成仍有效的焦点并接管到相邻元素。目标相同时按身份比较，槽位
+        // 复用不算“已经在目标上”。
+        let recorded = self.focused_record(key).map(|(slot, _)| slot);
+        let unchanged = match target {
+            Some(target) => current == Some(target),
+            None => recorded.is_none(),
+        };
+        if unchanged {
+            return None;
+        }
+        // `current` 已经按节点身份校验过。
+        let blur_old = current.is_some();
+        Some(FocusSettlement {
+            old: current,
+            blur_old,
+            target,
+        })
+    }
+
+    /// 记录一条归属到指定树的诊断；窗口树沿用目录键。
+    fn push_tree_diagnostic(&mut self, key: TreeSlot, diagnostic: RuntimeDiagnostic) {
+        let previous = self.diagnostic_window;
+        self.diagnostic_window = match key {
+            TreeSlot::Root => None,
+            TreeSlot::Window(window) => Some(window),
+        };
+        self.push_diagnostic(diagnostic);
+        self.diagnostic_window = previous;
+    }
+}
+
+impl Runtime {
+    /// 当前接收输入的树是否有活动模态作用域。
+    ///
+    /// 宿主用它停掉窗口级滚动默认动作；没有可提交界面时返回 `false`。
+    pub fn has_modal_scope(&self) -> bool {
+        let state = self.state.borrow();
+        state
+            .active_tree_key()
+            .is_some_and(|key| state.topmost_modal_root(key).is_some())
+    }
+
+    /// 指定窗口是否有活动模态作用域。
+    ///
+    /// # Errors
+    ///
+    /// 窗口属于另一个 runtime 或 activation 已失效时返回对应
+    /// [`WindowError`]；隐藏窗口仍返回 `Ok(false)`。
+    pub fn has_modal_scope_in(&self, window: WindowCtx) -> Result<bool, WindowError> {
+        let state = self.state.borrow();
+        if window.runtime != state.id {
+            return Err(WindowError::WrongRuntime);
+        }
+        if !state.window_is_live(window.key, window.activation, window.owner) {
+            return Err(WindowError::Stale);
+        }
+        Ok(state
+            .topmost_modal_root(TreeSlot::Window(window.key))
+            .is_some())
+    }
+
+    /// keydown 默认是否应阻止宿主的窗口级滚动。
+    ///
+    /// 命中元素、窗口或当前输入树任一存在活动模态作用域时阻止；没有
+    /// 已提交树时放行。
+    pub(super) fn modal_scope_blocks_scroll(
+        &self,
+        hit: Option<usize>,
+        window: Option<WindowCtx>,
+    ) -> bool {
+        let state = self.state.borrow();
+        let key = hit
+            .and_then(|element| state.tree_for_element(element))
+            .or_else(|| window.map(|window| TreeSlot::Window(window.key())))
+            .or_else(|| state.active_tree_key());
+        key.is_some_and(|key| state.topmost_modal_root(key).is_some())
+    }
+
+    /// 设置或清除一个元素的动态 active descendant。
+    ///
+    /// `target` 必须与 `node` 位于同一棵树；跨树目标被显式拒绝。变化的
+    /// 关系投影进同一份已提交语义，UIA 与读屏读取同一个字段。
+    ///
+    /// # Errors
+    ///
+    /// 目标未知、已卸载、隐藏/挂起窗口或被模态背景 inert 时返回
+    /// [`DispatchError`]；重入调用返回 [`DispatchError::Reentrant`]。
+    pub fn set_active_descendant_node(
+        &mut self,
+        node: NodeId,
+        target: Option<NodeId>,
+    ) -> Result<TurnReport, DispatchError> {
+        let _turn = self.begin_direct_turn()?;
+        let state = self.state.clone();
+        context::install(&state, || {
+            let element = with_state(|state| state.element_for_node(node))?;
+            let key = with_state(|state| state.tree_for_element(element))
+                .ok_or(DispatchError::StaleNode(node))?;
+            if let Some(target) = target {
+                let target_element = with_state(|state| state.element_for_node(target))?;
+                if with_state(|state| state.tree_for_element(target_element)) != Some(key) {
+                    return Err(DispatchError::Rejected {
+                        node: target,
+                        operation: NodeOperation::SetActiveDescendant,
+                        reason: "the active descendant must be in the same tree",
+                    });
+                }
+            }
+            let changed = with_state(|state| state.set_active_descendant(element, target));
+            let mut report = TurnReport::default();
+            if changed {
+                with_state(|state| state.mark_element_changed(element));
+                if with_state(|state| state.commit_tree_revision(key)) {
+                    report.mark_changed();
+                }
+            }
+            Ok(report)
+        })
+    }
+}
+
+fn collect_modal_roots(state: &State, nodes: &[MountedNode], roots: &mut Vec<(usize, NodeId)>) {
+    for node in nodes {
+        match node {
+            MountedNode::Text(_) => {}
+            MountedNode::Element(id) => {
+                if state.element_is_modal_root(*id) {
+                    roots.push((*id, state.elements[*id].id));
+                }
+                // 嵌套模态 dialog 是祖先 dialog 的后代；继续下降。
+                collect_modal_roots(state, &state.elements[*id].children, roots);
+            }
+            MountedNode::Component(id) => {
+                collect_modal_roots(state, &state.components[*id].children, roots);
+            }
+            MountedNode::Show(payload) => {
+                if let Some(branch) = &state.nodes.show(*payload).active {
+                    collect_modal_roots(state, &branch.children, roots);
+                }
+            }
+            MountedNode::For(payload) => {
+                let for_node = state.nodes.for_node(*payload);
+                for key in &for_node.order {
+                    if let Some(item) = for_node.items.get(key) {
+                        collect_modal_roots(state, &item.children, roots);
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn collect_focusable_from(state: &State, element: usize, order: &mut Vec<usize>) {
+    if state.is_focusable(element) {
+        order.push(element);
+    }
+    // 禁用元素的子树整体退出焦点顺序，不能只跳过元素本身。
+    if !state.element_is_disabled(element) {
+        super::observe::collect_focusable(state, &state.elements[element].children, order);
+    }
+}
+
+impl State {
+    /// 元素是否是当前活动的模态根：已提交角色与 `modal` 语义都成立，
+    /// 且自身和所有 `overlay` 祖先都处于打开状态。
+    fn element_is_modal_root(&self, element: usize) -> bool {
+        let (role, modal) = self.element_committed_role_and_modal(element);
+        if modal != Some(true) {
+            return false;
+        }
+        if !matches!(role, Some(Role::Dialog | Role::AlertDialog)) {
+            return false;
+        }
+        self.element_is_effectively_open(element)
+    }
+
+    /// 只读取作用域判定所需的角色与 `modal` 状态。
+    ///
+    /// 不从完整快照投影复制属性列表：模态根在每个 revision 都参与扫描，
+    /// 轻量投影避免为每个元素分配快照属性向量。
+    fn element_committed_role_and_modal(&self, element: usize) -> (Option<Role>, Option<bool>) {
+        let table = self.element_binding_table(element);
+        let mut role = None;
+        let mut modal = None;
+        for attr in self.element_attrs(element) {
+            let Some(binding) = attr.binding else {
+                continue;
+            };
+            let Some(table) = table else {
+                break;
+            };
+            match attr.key {
+                Some(AttrKey::Role) if table.is_role(binding) => {
+                    role = table.role_current(binding);
+                }
+                Some(AttrKey::Modal) if table.is_bool(binding) => {
+                    modal = table.bool_current(binding);
+                }
+                _ => {}
+            }
+        }
+        (role, modal)
+    }
+
+    fn element_is_effectively_open(&self, element: usize) -> bool {
+        for ancestor in self.element_path(element) {
+            if self.element_tag(ancestor) == "overlay"
+                && self.element_attr_bool(ancestor, "open") == Some(false)
+            {
+                return false;
+            }
+        }
+        true
+    }
+
+    fn element_attr_bool(&self, element: usize, name: &str) -> Option<bool> {
+        let binding = self
+            .element_attrs(element)
+            .iter()
+            .find(|attr| attr.name == name)
+            .and_then(|attr| attr.binding)?;
+        self.element_binding_table(element)?.bool_current(binding)
+    }
+}

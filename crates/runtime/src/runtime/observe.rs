@@ -1233,6 +1233,14 @@ pub(super) fn snapshot_attrs(state: &State, element: usize) -> SnapshotElementAt
             attrs.push(SnapshotAttr::new(attr.name, value));
         }
     }
+    // 动态 active descendant 覆盖静态关系属性：目标仍挂载且在同一棵树时
+    // 发布动态目标；能力接管过而目标失效时清除同键静态关系，不回退到
+    // 其它项。
+    match state.element_active_descendant_override(element) {
+        Some(Some(target)) => semantics.apply_relation_node(AttrKey::ActiveDescendant, target),
+        Some(None) => semantics.clear_relation_node(AttrKey::ActiveDescendant),
+        None => {}
+    }
     // 无 `checked` 绑定的 checkbox 由本地编辑状态决定呈现；有绑定时两者在已提交帧一致。
     if let LocalState::Checkbox { checked } = state.element_local(element) {
         match attrs.iter_mut().find(|attr| attr.name() == "checked") {

@@ -1512,6 +1512,9 @@ impl Runtime {
                     with_state(|state| state.settle_release_pointer(node));
                     Ok(TurnReport::default())
                 }
+                CapabilityCommand::SetActiveDescendant { owner, target } => {
+                    self.set_active_descendant_node(owner, target)
+                }
             };
             match result {
                 Ok(report) => absorb(report),
@@ -1521,6 +1524,7 @@ impl Runtime {
                     | DispatchError::StaleNode(_)
                     | DispatchError::Hidden(_)
                     | DispatchError::Suspended(_)
+                    | DispatchError::Inert(_)
                     | DispatchError::TargetClosed,
                 ) => {}
                 Err(error) => {
