@@ -57,7 +57,7 @@ fn a_click_updates_the_window() -> Result<(), zenui_test::TestError> {
 - `key(key, modifiers)`：发给当前焦点节点；窗口没有焦点时发给窗口根。
 - `focus(label)`、`copy()`、`cut()`、`paste()`、`command(id, source)`。
 
-每次注入在返回前结算窗口请求与会话请求；读取方法不会推进 turn。任务交付与文件对话框保持显式：
+每个产生 turn 的注入在返回前结算窗口请求与会话请求；读取方法不会推进 turn。任务交付与文件对话框保持显式：
 
 ```rust,ignore
 for request in app.take_file_dialog_requests() {
