@@ -32,13 +32,13 @@ pub struct TestNode {
     pub tag: &'static str,
     /// `id` 属性。
     pub id: Option<String>,
-    /// `aria:label`。
+    /// `label`；旧名 `aria:label` 仍被接受。
     pub label: Option<String>,
     /// 直接文本子节点的拼接；文本节点是自身内容。
     pub text: String,
     /// 文本输入的已提交 `value`。
     pub value: Option<String>,
-    /// 复选框或 `aria:pressed` 的已提交状态。
+    /// 复选框的 `checked` 或类型化按下状态的已提交值。
     pub checked: Option<bool>,
     /// 元素是否禁用；文本节点恒为 `false`。
     pub disabled: bool,
@@ -48,7 +48,7 @@ pub struct TestNode {
     pub actions: Vec<SnapshotAction>,
     /// 文本输入的本地编辑状态。
     pub edit: Option<TestEdit>,
-    /// 已解析属性，保持声明顺序。
+    /// 已解析数据属性，保持声明顺序；角色、名称与状态不在其中。
     pub attrs: Vec<(String, String)>,
     /// 类型化样式声明的调试文本，保持声明顺序。
     pub styles: Vec<String>,
@@ -149,12 +149,12 @@ impl TestTree {
         find(&self.roots, path)
     }
 
-    /// 按 `aria:label` 查找第一个节点。
+    /// 按 `label`（旧名 `aria:label`）查找第一个节点。
     pub fn find_label(&self, label: &str) -> Option<&TestNode> {
         self.nodes(label).into_iter().next()
     }
 
-    /// 按 `aria:label` 收集全部节点，按呈现顺序。
+    /// 按 `label`（旧名 `aria:label`）收集全部节点，按呈现顺序。
     pub fn nodes<'a>(&'a self, label: &str) -> Vec<&'a TestNode> {
         fn collect<'a>(nodes: &'a [TestNode], label: &str, out: &mut Vec<&'a TestNode>) {
             for node in nodes {

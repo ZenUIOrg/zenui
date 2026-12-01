@@ -115,8 +115,8 @@ pub mod prelude {
     pub use zenui_presentation::{
         Appearance, NodeId, NodeStatus, PresentationDelta, PresentationKey, PresentationSnapshot,
         PresentationUpdate, SnapshotAction, SnapshotActions, SnapshotAttr, SnapshotElement,
-        SnapshotNode, SnapshotRowBand, SnapshotSemantics, SnapshotText, SnapshotValue,
-        TextEditState,
+        SnapshotNode, SnapshotRowBand, SnapshotSemantics, SnapshotState, SnapshotText,
+        SnapshotValue, TextEditState,
     };
     pub use zenui_style::{
         Color, ColorRole, Condition, Length, LengthUnit, Opacity, Property, StyleDeclaration,

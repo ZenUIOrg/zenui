@@ -3074,7 +3074,7 @@ fn duplicate_attribute_and_style_declarations_keep_one_live_slot() {
             Ok(MountPlan::new(vec![
                 element(
                     "view",
-                    vec![attr("role", "a"), attr("role", "b")],
+                    vec![attr("type", "a"), attr("type", "b")],
                     vec![child("dup")],
                 ),
                 styled_element(
@@ -3107,7 +3107,7 @@ fn duplicate_attribute_and_style_declarations_keep_one_live_slot() {
             "duplicate attribute declarations collapse into one"
         );
         assert_eq!(
-            state.element_attr_text(bound, "role"),
+            state.element_attr_text(bound, "type"),
             Some("b"),
             "the last attribute declaration wins"
         );
@@ -3324,7 +3324,7 @@ fn styled_width(app: &Runtime) -> Option<StyleValue> {
 fn dispose_width_source(app: &Runtime, clear_current: bool) {
     let mut state = app.state.borrow_mut();
     let element = (0..state.elements.len())
-        .find(|element| state.element_attr_text(*element, "aria:label") == Some("styled"))
+        .find(|element| state.element_label_text(*element) == Some("styled"))
         .expect("the styled element");
     let tree = state
         .element_tree(element)

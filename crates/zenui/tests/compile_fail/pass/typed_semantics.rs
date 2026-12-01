@@ -1,10 +1,11 @@
 use zenui::prelude::*;
+use zenui::style::vocabulary::Role;
 
-fn build(pressed: Signal<bool>) -> MountResult<MountPlan> {
+fn build(pressed: Signal<bool>, role: Signal<Role>) -> MountResult<MountPlan> {
     view! {
-        <view role="tree" aria:label="tree">
+        <view role="tree" label="tree">
             <view
-                role="treeitem"
+                role={role}
                 expanded={false}
                 selected={true}
                 level="2"
@@ -17,6 +18,7 @@ fn build(pressed: Signal<bool>) -> MountResult<MountPlan> {
             >
                 <text>"item"</text>
             </view>
+            <checkbox checked={true} />
         </view>
     }
 }

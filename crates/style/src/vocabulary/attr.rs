@@ -4,10 +4,13 @@ use super::{UnknownName, VocabularyEntry, VocabularyKind};
 
 /// 元素的数据与语义属性键。
 ///
-/// 当前渲染器读取 `value`、`checked`、`disabled`、`role`、`id`、`type`，以及作为
-/// 辅助技术名称与按下状态的 `label`、`pressed`；后两者继续接受旧名 `aria:label`、
-/// `aria:pressed`。场景的 class 条件读取 `highlighted`、`indeterminate`、
-/// `selected`、`expanded`、`read-only` 与 `invalid` 投影出的类型化状态；其余键
+/// [`AttrKey::is_data`] 的键留在呈现快照的属性列表里：`value`、`checked`、
+/// `disabled`、`id` 与 `type`。其余键是语义属性，只经类型化值进入
+/// `SnapshotSemantics`；`label` 与 `pressed` 继续接受旧名 `aria:label`、
+/// `aria:pressed`，但旧名只影响宏输入，不改变快照的属性列表。
+///
+/// 场景的 class 条件读取 `highlighted`、`indeterminate`、`selected`、
+/// `expanded`、`read-only` 与 `invalid` 投影出的类型化状态；其余语义键
 /// 投影为类型化语义，class 条件当前不读取它们。
 ///
 /// `class`、`style:*`、组件 props 与 `on:*` 事件不属于属性键：class 有独立的 token
@@ -20,7 +23,7 @@ pub enum AttrKey {
     Checked,
     /// 禁用状态；禁用输入、焦点与事件派发。
     Disabled,
-    /// 语义角色的字符串值；待迁移到 [`Role`](super::Role)。
+    /// 封闭语义角色；宏只接受登记过的字面量或类型化 `Role` 读源。
     Role,
     /// 呈现用标识；节点身份仍由运行时分配。
     Id,
@@ -101,6 +104,24 @@ impl AttrKey {
     /// [`kind`](UnknownName::kind) 是 [`VocabularyKind::Attribute`]。
     pub fn from_name(name: &str) -> Result<Self, UnknownName> {
         super::lookup(ATTR_KEYS, VocabularyKind::Attribute, name)
+    }
+
+    /// 数据属性：`value`、`checked`、`disabled`、`id` 与 `type`。
+    ///
+    /// 数据属性按源码拼写留在呈现快照的属性列表里，由运行时与渲染器读取。
+    pub const fn is_data(self) -> bool {
+        matches!(
+            self,
+            Self::Value | Self::Checked | Self::Disabled | Self::Id | Self::Type
+        )
+    }
+
+    /// 语义属性：角色、名称、状态、方向、层级、值范围与关系。
+    ///
+    /// 语义属性在视图计划里使用独立的类型化值形状，只投影进
+    /// `SnapshotSemantics`；呈现快照的属性列表不发布它们。
+    pub const fn is_semantic(self) -> bool {
+        !self.is_data()
     }
 
     /// 这个属性键的登记项。

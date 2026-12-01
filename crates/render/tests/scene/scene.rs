@@ -180,7 +180,7 @@ fn the_todo_snapshot_lays_out_non_zero_ordered_boxes() {
     // 窗口化 For 的 spacer 在窗口恰好覆盖全部行时高度为零，这是声明范围的一部分。
     let spacers: Vec<NodeId> = snapshot
         .elements()
-        .filter(|element| element.attr("role").and_then(SnapshotAttr::as_text) == Some("spacer"))
+        .filter(|element| element.semantics().role() == Some(Role::Spacer))
         .map(SnapshotElement::id)
         .collect();
     assert_eq!(spacers.len(), 2, "the windowed list has two spacers");
@@ -1688,13 +1688,12 @@ fn a_scene_cache_reuses_layouts_without_changing_the_scene() {
 fn row(index: usize) -> zenui::view::PlanNode {
     zenui::view::element(
         "view",
-        vec![zenui::view::attr("role", "listitem")],
+        vec![zenui::view::semantic_role(Role::ListItem)],
         vec![zenui::view::element(
             "text",
-            vec![zenui::view::attr(
-                "aria:label",
-                zenui::once(format!("row-{index:03}")),
-            )],
+            vec![zenui::view::semantic_label(zenui::once(format!(
+                "row-{index:03}"
+            )))],
             vec![zenui::view::PlanNode::Text(zenui::view::Read::from(
                 zenui::once(format!("row {index:03}")),
             ))],
@@ -2039,7 +2038,7 @@ fn a_zero_area_viewport_culls_everything_and_hit_tests_nothing() {
         let input = zenui::view::styled_element(
             "text-input",
             vec![
-                zenui::view::attr("aria:label", "editor"),
+                zenui::view::semantic_label("editor"),
                 zenui::view::attr("value", "Alpha"),
             ],
             &[],
@@ -2048,7 +2047,7 @@ fn a_zero_area_viewport_culls_everything_and_hit_tests_nothing() {
         );
         let parent = zenui::view::element(
             "view",
-            vec![zenui::view::attr("role", "group")],
+            vec![zenui::view::semantic_role(Role::Group)],
             vec![input],
         );
         Ok(MountPlan::new(vec![parent]))
@@ -2123,7 +2122,7 @@ fn scroll_culls_runs_and_moves_caret_and_decorations() {
         let mut rows = vec![zenui::view::element(
             "text-input",
             vec![
-                zenui::view::attr("aria:label", "editor"),
+                zenui::view::semantic_label("editor"),
                 zenui::view::attr("value", "Alpha"),
             ],
             Vec::new(),
@@ -2543,9 +2542,8 @@ fn a_windowed_list_keeps_its_declared_extent_and_band_geometry() {
         .rfind(|element| {
             snapshot
                 .node(element.id())
-                .and_then(|node| node.attr("role"))
-                .and_then(SnapshotAttr::as_text)
-                == Some("spacer")
+                .and_then(|node| node.semantics().role())
+                == Some(Role::Spacer)
         })
         .expect("the bottom spacer has geometry");
     assert!(

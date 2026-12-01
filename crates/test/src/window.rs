@@ -132,7 +132,7 @@ impl<'a> TestWindow<'a> {
         Ok(report)
     }
 
-    /// 按 `aria:label` 查找唯一节点。
+    /// 按 `label`（旧名 `aria:label`）查找唯一节点。
     pub fn node(&self, label: &str) -> Result<TestNode, TestError> {
         let tree = self.tree()?;
         let nodes = tree.nodes(label);
@@ -147,7 +147,7 @@ impl<'a> TestWindow<'a> {
         }
     }
 
-    /// 按 `aria:label` 收集全部节点。
+    /// 按 `label`（旧名 `aria:label`）收集全部节点。
     pub fn nodes(&self, label: &str) -> Result<Vec<TestNode>, TestError> {
         let tree = self.tree()?;
         let nodes: Vec<TestNode> = tree.nodes(label).into_iter().cloned().collect();

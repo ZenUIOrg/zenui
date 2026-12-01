@@ -1455,8 +1455,17 @@ impl State {
         self.nodes.semantics(self.element_aux(element).semantics)
     }
 
+    /// 已提交的辅助技术名称。
+    ///
+    /// `label` 与旧名 `aria:label` 在挂载时落到同一个 canonical 语义键；
+    /// 语义属性不进入快照属性列表，这里直接读绑定槽。
     pub(super) fn element_label_text(&self, element: usize) -> Option<&str> {
-        self.element_attr_text(element, "aria:label")
+        let attr = self
+            .element_attrs(element)
+            .iter()
+            .find(|attr| attr.key == Some(AttrKey::Label))?;
+        self.element_binding_table(element)?
+            .text_current(attr.binding)
     }
 
     /// 已提交的文本属性；`type` 等标记只读取当前值。
@@ -2954,4 +2963,28 @@ pub(super) fn contains_band(state: &State, nodes: &[MountedNode], band: u64) -> 
                 })
         }
     })
+}
+
+/// 登记一条已挂载属性；同名属性以最后一个声明为准。
+///
+/// 先归还被替换的绑定槽，保证元素分配的每个槽都在它的绑定列表里。
+/// 语义属性使用 canonical 名称，因此 `label` 与 `aria:label`、`pressed`
+/// 与 `aria:pressed` 各自落到同一个槽。
+pub(super) fn push_mounted_attr(
+    state: &mut State,
+    tree: TreeKey,
+    attrs: &mut Vec<MountedAttr>,
+    bindings: &mut Vec<(PartId, BindingRef)>,
+    name: &'static str,
+    key: Option<AttrKey>,
+    binding: (PartId, BindingRef),
+) {
+    let (part, binding) = binding;
+    if let Some(index) = attrs.iter().position(|attr| attr.name == name) {
+        let replaced = attrs.remove(index);
+        bindings.retain(|(item, _)| *item != part);
+        state.nodes.release_binding(tree, replaced.binding);
+    }
+    attrs.push(MountedAttr { name, key, binding });
+    bindings.push((part, binding));
 }

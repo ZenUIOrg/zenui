@@ -1,0 +1,5 @@
+error: unknown aria attribute `aria:modal`; only `aria:label` and `aria:pressed` map to typed semantics, other state uses typed keys such as `selected`, `expanded` or `level`
+ --> tests/compile_fail/unknown_aria.rs:4:27
+  |
+4 |     let _ = view! { <view aria:modal="true" /> };
+  |                           ^^^^^^^^^^

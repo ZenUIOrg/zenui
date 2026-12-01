@@ -104,8 +104,8 @@ fn a_mounted_todo_exposes_committed_elements_text_attributes_and_order() {
         .expect("the Todo is rooted at an element");
     assert_eq!(root.tag(), "view");
     assert_eq!(
-        root.attr("role").and_then(SnapshotAttr::as_text),
-        Some("main")
+        root.semantics().role(),
+        Some(zenui::style::vocabulary::Role::Main)
     );
 
     let form = empty.find_label("Add task").expect("the form label");
@@ -144,8 +144,8 @@ fn a_mounted_todo_exposes_committed_elements_text_attributes_and_order() {
             .iter()
             .map(SnapshotAttr::name)
             .collect::<Vec<_>>(),
-        vec!["checked", "aria:label"],
-        "presentation attributes keep declaration order"
+        vec!["checked"],
+        "the data attribute list keeps declaration order; labels are typed semantics"
     );
     assert_eq!(complete.checked(), Some(true));
     assert_eq!(complete.label(), Some("Complete Write tests"));
@@ -774,11 +774,11 @@ fn the_snapshot_display_prints_the_committed_tree_for_inspection() {
         without_node_numbers(&printed),
         concat!(
             "focus=-\n",
-            "view# role=\"main\"\n",
+            "view#\n",
             "  text#\n",
             "    \"hello\"\n",
-            "  text-input# aria:label=\"Edit\" value=\"\" caret=0\n",
-            "  button# aria:label=\"Go\"\n",
+            "  text-input# value=\"\" caret=0\n",
+            "  button#\n",
             "    \"Go\"\n",
         )
     );
@@ -1153,7 +1153,7 @@ fn TypedSemanticProbe() -> MountResult<MountPlan> {
 }
 
 #[test]
-fn typed_semantics_follow_bound_states_and_keep_legacy_attrs() {
+fn typed_semantics_follow_bound_states_and_leave_attrs_empty() {
     use zenui::presentation::SnapshotState;
     use zenui::style::vocabulary::Role;
 
@@ -1170,6 +1170,7 @@ fn typed_semantics_follow_bound_states_and_keep_legacy_attrs() {
     let toggle = before.find_label("typed-toggle").expect("toggle");
     let key = toggle.key();
     assert_eq!(toggle.semantics().role(), Some(Role::Switch));
+    assert_eq!(toggle.label(), Some("typed-toggle"));
     assert_eq!(
         toggle.semantics().state(SnapshotState::Pressed),
         Some(false)
@@ -1178,16 +1179,13 @@ fn typed_semantics_follow_bound_states_and_keep_legacy_attrs() {
         toggle.semantics().state(SnapshotState::Selected),
         Some(false)
     );
-    assert_eq!(
-        toggle.attr("role").and_then(SnapshotAttr::as_text),
-        Some("switch"),
-        "the legacy role attribute is still published"
+    assert!(
+        toggle.attrs().is_empty(),
+        "role, name and states are not snapshot attributes"
     );
-    assert_eq!(
-        toggle.attr("aria:pressed").and_then(SnapshotAttr::as_bool),
-        Some(false),
-        "the legacy alias attribute is still published"
-    );
+    assert_eq!(toggle.attr("role"), None);
+    assert_eq!(toggle.attr("aria:label"), None);
+    assert_eq!(toggle.attr("aria:pressed"), None);
 
     app.click_label("typed-toggle").expect("click");
     let update = app.presentation_update().expect("publication");
@@ -1211,9 +1209,159 @@ fn typed_semantics_follow_bound_states_and_keep_legacy_attrs() {
         toggle.semantics().state(SnapshotState::Selected),
         Some(true)
     );
-    assert_eq!(
-        toggle.attr("aria:pressed").and_then(SnapshotAttr::as_bool),
-        Some(true)
+    assert!(
+        toggle.attrs().is_empty(),
+        "attribute exclusion survives a semantic delta"
     );
-    assert_eq!(toggle.attrs().len(), 4, "attrs keep their declaration set");
+}
+
+#[component]
+fn DynamicRoleProbe() -> MountResult<MountPlan> {
+    let role = signal(Role::Group);
+    let pressed = signal(true);
+    view! {
+        <button
+            label="dynamic-role"
+            role={role}
+            pressed={pressed}
+            on:click={move || {
+                role.set(Role::Dialog);
+                pressed.set(false);
+            }}
+        >"cycle"</button>
+    }
+}
+
+#[test]
+fn a_typed_dynamic_role_round_trips_through_the_snapshot() {
+    use zenui::presentation::SnapshotState;
+    use zenui::style::vocabulary::Role;
+
+    let mut app = Runtime::new();
+    app.mount(|| view! { <DynamicRoleProbe /> }).expect("mount");
+    let before = app.presentation().expect("initial snapshot");
+    let button = before.find_label("dynamic-role").expect("button");
+    assert_eq!(button.semantics().role(), Some(Role::Group));
+    assert_eq!(button.semantics().state(SnapshotState::Pressed), Some(true));
+    assert!(button.attrs().is_empty());
+
+    app.click_label("dynamic-role").expect("click");
+    let after = app.presentation().expect("updated snapshot");
+    let button = after.find_label("dynamic-role").expect("button");
+    assert_eq!(button.semantics().role(), Some(Role::Dialog));
+    assert_eq!(
+        button.semantics().state(SnapshotState::Pressed),
+        Some(false)
+    );
+    assert!(button.attrs().is_empty());
+}
+
+#[test]
+fn raw_semantic_attributes_are_rejected_at_mount() {
+    use zenui::style::vocabulary::AttrKey;
+    use zenui::view::{attr, element, semantic_state};
+
+    let mut app = Runtime::new();
+    let error = app
+        .mount(|| {
+            Ok(MountPlan::new(vec![element(
+                "view",
+                vec![attr("role", "dialog")],
+                Vec::new(),
+            )]))
+        })
+        .expect_err("a string role is not a raw attribute");
+    assert_eq!(error, MountError::SemanticAttribute("role"));
+
+    let error = app
+        .mount(|| {
+            Ok(MountPlan::new(vec![element(
+                "view",
+                vec![attr("aria:label", "legacy")],
+                Vec::new(),
+            )]))
+        })
+        .expect_err("the aria alias is a semantic key");
+    assert_eq!(error, MountError::SemanticAttribute("aria:label"));
+
+    let error = app
+        .mount(|| {
+            Ok(MountPlan::new(vec![element(
+                "view",
+                vec![semantic_state(AttrKey::Label, once(true))],
+                Vec::new(),
+            )]))
+        })
+        .expect_err("a bool does not fit a text semantic key");
+    assert_eq!(error, MountError::SemanticValue("label"));
+}
+
+#[test]
+fn the_six_intrinsics_keep_their_data_attributes_and_semantics() {
+    use zenui::presentation::SnapshotState;
+
+    let mut app = Runtime::new();
+    app.mount(|| {
+        view! {
+            <view id="root" label="root">
+                <form id="form" label="form">
+                    <text id="text" label="text">"body"</text>
+                </form>
+                <button id="button" label="button" type="submit" pressed={true}>"go"</button>
+                <checkbox id="checkbox" label="checkbox" checked={true} />
+                <text-input id="input" label="input" value="draft" />
+            </view>
+        }
+    })
+    .expect("mount");
+    let snapshot = app.presentation().expect("snapshot");
+
+    let root = snapshot.find_label("root").expect("root view");
+    assert_eq!(root.tag(), "view");
+    assert_eq!(
+        root.attr("id").and_then(SnapshotAttr::as_text),
+        Some("root")
+    );
+    assert_eq!(root.label(), Some("root"));
+    assert!(!root.semantics().focusable());
+
+    let form = snapshot.find_label("form").expect("form");
+    assert_eq!(form.tag(), "form");
+    assert_eq!(form.attrs().len(), 1, "only the data `id` attribute");
+
+    let text = snapshot.find_label("text").expect("text");
+    assert_eq!(text.tag(), "text");
+    assert_eq!(text.attrs().len(), 1);
+
+    let button = snapshot.find_label("button").expect("button");
+    assert_eq!(button.tag(), "button");
+    assert_eq!(
+        button
+            .attrs()
+            .iter()
+            .map(SnapshotAttr::name)
+            .collect::<Vec<_>>(),
+        vec!["id", "type"],
+        "data attributes keep declaration order"
+    );
+    assert_eq!(button.semantics().state(SnapshotState::Pressed), Some(true));
+    assert!(button.semantics().focusable());
+
+    let checkbox = snapshot.find_label("checkbox").expect("checkbox");
+    assert_eq!(checkbox.tag(), "checkbox");
+    assert_eq!(
+        checkbox
+            .attrs()
+            .iter()
+            .map(SnapshotAttr::name)
+            .collect::<Vec<_>>(),
+        vec!["id", "checked"]
+    );
+    assert_eq!(checkbox.checked(), Some(true));
+    assert!(checkbox.semantics().focusable());
+
+    let input = snapshot.find_label("input").expect("input");
+    assert_eq!(input.tag(), "text-input");
+    assert_eq!(input.text_value(), Some("draft"));
+    assert!(input.semantics().focusable());
 }

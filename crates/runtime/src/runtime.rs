@@ -20,7 +20,7 @@ use std::sync::{Arc, RwLock};
 use zenui_core::model::{ChangeSet, FieldId, FilterId, Row, RowId, StoreError, StoreId};
 use zenui_core::{Counters, PanicInfo, RowSet, catch_panic};
 use zenui_presentation::{NodeRef, PresentationKey};
-use zenui_style::vocabulary::AttrKey;
+use zenui_style::vocabulary::{AttrKey, Role};
 use zenui_style::{Color, Length, Opacity, Property, StyleValue};
 
 use crate::context::{self, ContextFault, DepKey, Phase, with_state};
@@ -57,7 +57,7 @@ use zenui_view::{
     Attr, AttrValue, BlurEvent, ChangeEvent, ChildrenFactory, ClickEvent, Code, CompositionEvent,
     CompositionPhase, ErasedRowView, ErasedStore, Event, FocusCause, FocusEvent, ForDriver,
     ForRows, HandlerError, HandlerOutcome, InlineStyle, InputEvent, Key, KeyEvent, MountError,
-    MountPlan, MountResult, PlanNode, ReadFault, ReadValue, StyleSlot, SubmitEvent,
+    MountPlan, MountResult, PlanNode, ReadFault, ReadValue, SemanticsValue, StyleSlot, SubmitEvent,
 };
 
 /// 事件来源、目标与修饰键定义位于 `zenui-view`；这里保持 `crate::runtime::*` 路径。
@@ -1092,8 +1092,9 @@ struct MountedInlineStyle {
 /// 一个已挂载属性：属性名、词汇登记键与其绑定槽。
 ///
 /// 已提交值只保存在绑定槽里；这里保存来源引用，值阶段按槽位求值。
-/// `key` 来自视图计划的类型化身份，快照构建用它把已提交值投影进语义，
-/// 不再按名称字符串重新识别语义键；`name` 仍是旧消费者读取的源码拼写。
+/// `key` 来自视图计划的类型化身份，快照构建用它区分数据属性与语义属性：
+/// 数据属性按 `name` 进入快照属性列表，语义属性只投影进
+/// `SnapshotSemantics`。语义属性的 `name` 是词汇登记的 canonical 名称。
 pub struct MountedAttr {
     name: &'static str,
     key: Option<AttrKey>,
@@ -1105,6 +1106,7 @@ pub struct MountedAttr {
 enum AttrCurrent {
     Text(String),
     Bool(bool),
+    Role(Role),
 }
 
 /// 一个属性绑定的求值计划；已提交值只用于比较，写回仍以槽位为唯一权威。
@@ -1732,11 +1734,12 @@ pub struct Runtime {
     pub(crate) state: Rc<RefCell<State>>,
 }
 
-/// 快照渲染的一个属性值：文本或布尔。
+/// 快照渲染的一个属性值：文本、布尔或类型化角色。
 #[derive(Clone, Copy)]
 enum RenderedValue<'a> {
     Text(&'a str),
     Bool(bool),
+    Role(Role),
 }
 
 #[cfg(test)]

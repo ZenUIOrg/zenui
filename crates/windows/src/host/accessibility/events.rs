@@ -31,7 +31,7 @@ pub(super) enum PropertyChange {
         old: bool,
         new: bool,
     },
-    /// `checked` 与 `aria:pressed` 共用 UIA 的 ToggleState 属性。
+    /// `checked` 数据属性与类型化按下状态共用 UIA 的 ToggleState 属性。
     ToggleState {
         old: bool,
         new: bool,
@@ -509,7 +509,7 @@ mod tests {
 
     #[test]
     fn enabled_toggle_and_value_changes_emit_one_property_event_each() {
-        // checked 与 aria:pressed 都归约为 toggle_state，共用 ToggleState 属性。
+        // checked 与类型化按下状态都归约为 toggle_state，共用 ToggleState 属性。
         let old = tree(
             true,
             &[Spec::child(1).toggled(false), Spec::child(2).valued("a")],

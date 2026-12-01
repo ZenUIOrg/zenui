@@ -908,6 +908,18 @@ impl zenui_view::IntoAttr for Field<bool> {
     }
 }
 
+impl zenui_view::IntoStateRead for Field<bool> {
+    fn into_state_read(self) -> zenui_view::Read<bool> {
+        zenui_view::Read::from(self)
+    }
+}
+
+impl zenui_view::IntoRoleRead for Field<zenui_style::vocabulary::Role> {
+    fn into_role_read(self) -> zenui_view::Read<zenui_style::vocabulary::Role> {
+        zenui_view::Read::from(self)
+    }
+}
+
 impl zenui_view::IntoNode for Field<String> {
     fn into_node(self) -> zenui_view::PlanNode {
         zenui_view::PlanNode::Text(zenui_view::IntoText::into_text(self))

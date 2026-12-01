@@ -345,7 +345,7 @@ impl PresentationSnapshot {
         self.elements().find(|element| element.id() == id)
     }
 
-    /// 按 `aria:label` 查找已提交元素。
+    /// 按类型化 `label` 语义查找已提交元素。
     pub fn find_label(&self, label: &str) -> Option<&SnapshotElement> {
         self.elements()
             .find(|element| element.label() == Some(label))
@@ -1141,21 +1141,25 @@ impl SnapshotElement {
         self.tag
     }
 
-    /// 已解析的呈现属性，保持声明顺序。未解析的属性不出现；
-    /// checkbox 例外，其 `checked` 始终反映已提交的本地状态。
+    /// 已解析的数据属性，保持声明顺序。
+    ///
+    /// 这里只有 `value`、`checked`、`disabled`、`id`、`type` 与未登记的原始
+    /// 属性；角色、名称、状态、方向、层级、值范围与关系只经
+    /// [`Self::semantics`] 发布。未解析的属性不出现；checkbox 例外，其
+    /// `checked` 始终反映已提交的本地状态。
     pub fn attrs(&self) -> &[SnapshotAttr] {
         &self.attrs
+    }
+
+    /// 按名称查找已解析的数据属性；语义属性不会命中。
+    pub fn attr(&self, name: &str) -> Option<&SnapshotAttr> {
+        self.attrs.iter().find(|attr| attr.name == name)
     }
 
     /// 类型化样式声明：class 声明保持源码顺序，inline 声明附加在其后，
     /// 由 `origin` 区分。原始 `class` 字符串不会出现在属性或这里。
     pub fn styles(&self) -> &[StyleDeclaration] {
         &self.styles
-    }
-
-    /// 按名称查找已解析属性。
-    pub fn attr(&self, name: &str) -> Option<&SnapshotAttr> {
-        self.attrs.iter().find(|attr| attr.name == name)
     }
 
     /// `value` 属性的文本值。
@@ -1177,33 +1181,47 @@ impl SnapshotElement {
         (!selected.is_empty()).then_some(selected)
     }
 
-    /// `aria:label` 属性的文本值。
+    /// 类型化语义中的辅助技术名称；`label` 与旧名 `aria:label` 都投影到这里。
     pub fn label(&self) -> Option<&str> {
-        self.attr("aria:label").and_then(SnapshotAttr::as_text)
+        self.semantics
+            .as_deref()
+            .and_then(SnapshotRichSemantics::label)
     }
 
     /// `disabled` 是否为真；缺省属性视为未禁用。
+    ///
+    /// `disabled` 是数据属性，继续经 [`Self::attrs`] 发布。
     pub fn disabled(&self) -> bool {
         self.attr("disabled").and_then(SnapshotAttr::as_bool) == Some(true)
     }
 
-    /// `checked` 属性的布尔值。
+    /// `checked` 属性的布尔值；复选框的本地勾选在快照构建时写入该数据属性。
     pub fn checked(&self) -> Option<bool> {
         self.attr("checked").and_then(SnapshotAttr::as_bool)
     }
 
-    /// `aria:pressed` 是否为真；缺省属性视为未按下。
+    /// 类型化语义中的按下状态；缺失或为 `false` 时返回 `false`。
     pub fn pressed(&self) -> bool {
-        self.attr("aria:pressed").and_then(SnapshotAttr::as_bool) == Some(true)
+        self.semantic_state(SnapshotState::Pressed) == Some(true)
     }
 
-    /// `checked` 或 `aria:pressed` 的布尔状态；两者都缺失时为 `None`。
+    /// `checked` 或按下状态的布尔切换值；两者都缺失时为 `None`。
     ///
-    /// 复选框的 `checked` 优先于 `aria:pressed`。UIA Toggle pattern 的存在性
+    /// 复选框的 `checked` 优先于语义 `pressed`。UIA Toggle pattern 的存在性
     /// 与切换目标都使用这一个定义。
     pub fn toggle_state(&self) -> Option<bool> {
         self.checked()
-            .or_else(|| self.attr("aria:pressed").and_then(SnapshotAttr::as_bool))
+            .or_else(|| self.semantic_state(SnapshotState::Checked))
+            .or_else(|| self.semantic_state(SnapshotState::Pressed))
+    }
+
+    /// 三态语义状态；属性未出现时返回 `None`。
+    ///
+    /// 直接读取共享语义句柄，不经过 [`Self::semantics`] 的句柄拷贝。
+    fn semantic_state(&self, state: SnapshotState) -> Option<bool> {
+        self.semantics
+            .as_deref()
+            .and_then(|rich| rich.states.get(state))
     }
 
     /// 文本输入控件的本地编辑状态；其他元素为 `None`。
@@ -1245,8 +1263,8 @@ impl SnapshotElement {
     ///
     /// `focusable` 不考虑 `disabled`，也不表达可见性；未挂载、被过滤或不在
     /// 行窗口内的元素不出现在快照中。消费者把本值与 [`Self::disabled`]
-    /// 组合计算实际的可聚焦性。`role`/状态/方向/层级/值范围/关系与
-    /// [`Self::attrs`] 来自同一次已提交值，旧属性继续保留。
+    /// 组合计算实际的可聚焦性。角色、名称、状态、方向、层级、值范围与关系
+    /// 只在本投影里发布，数据属性在 [`Self::attrs`]。
     pub fn semantics(&self) -> SnapshotSemantics {
         SnapshotSemantics {
             focusable: self.focusable,
@@ -1261,8 +1279,8 @@ impl SnapshotElement {
 ///
 /// 这是 UIA 需要的运行时时序投影，不包含平台 provider。`focusable` 只表示
 /// 元素的种类或 focus/blur 处理器允许键盘聚焦；`disabled` 与可见性仍是独立
-/// 状态，由消费者组合。角色、状态、方向、层级、值范围与关系来自同一份
-/// 已提交属性；旧字符串属性仍由 [`SnapshotElement::attrs`] 暴露。新增动作
+/// 状态，由消费者组合。角色、名称、状态、方向、层级、值范围与关系是角色与
+/// ARIA 语义的唯一来源；[`SnapshotElement::attrs`] 只发布数据属性。新增动作
 /// 扩展 [`SnapshotAction`]，新增三态状态扩展 [`SnapshotState`]。
 ///
 /// `focusable`/`actions` 内联在快照元素上；富语义经共享句柄持有，纯可聚焦
@@ -1286,6 +1304,38 @@ impl SnapshotSemantics {
         }
     }
 
+    /// 为手工构造的快照设置类型化角色。
+    ///
+    /// 角色只来自封闭的 [`Role`]；没有字符串入口。
+    pub fn with_role(mut self, role: Role) -> Self {
+        self.set_role(role);
+        self
+    }
+
+    /// 为手工构造的快照设置辅助技术名称。
+    pub fn with_label(mut self, label: impl Into<String>) -> Self {
+        self.set_label(label);
+        self
+    }
+
+    /// 为手工构造的快照设置三态状态。
+    pub fn with_state(mut self, state: SnapshotState, value: bool) -> Self {
+        self.set_state_value(state, Some(value));
+        self
+    }
+
+    /// runtime 专用：把类型化角色写进语义。
+    #[doc(hidden)]
+    pub fn set_role(&mut self, role: Role) {
+        self.rich_mut().role = Some(role);
+    }
+
+    /// runtime 专用：把已提交的名称文本写进语义。
+    #[doc(hidden)]
+    pub fn set_label(&mut self, label: impl Into<String>) {
+        self.rich_mut().label = Some(label.into());
+    }
+
     /// 元素是否具有键盘可聚焦的固有语义，忽略 `disabled` 与可见性。
     pub const fn focusable(&self) -> bool {
         self.focusable
@@ -1301,12 +1351,17 @@ impl SnapshotSemantics {
         self.actions.contains(action)
     }
 
-    /// 类型化语义角色；`role` 属性缺失或动态值未登记时为 `None`。
+    /// 类型化语义角色；没有声明角色时为 `None`。
     ///
-    /// 宏只允许字面量 `role` 使用登记过的名称；动态句柄的运行时值不受
-    /// 编译期约束，未登记值保留旧属性但不产生类型化角色。
+    /// 宏只接受登记过的字面量或 `Read<Role>`；运行时绑定直接保存 `Role`，
+    /// 不存在字符串回退。
     pub fn role(&self) -> Option<Role> {
         self.rich.as_deref().and_then(|rich| rich.role)
+    }
+
+    /// 辅助技术名称；`label` 与旧名 `aria:label` 同源。
+    pub fn label(&self) -> Option<&str> {
+        self.rich.as_deref().and_then(SnapshotRichSemantics::label)
     }
 
     /// 三态语义状态；属性未出现时为 `None`，出现时区分 `false` 与 `true`。
@@ -1336,17 +1391,19 @@ impl SnapshotSemantics {
             .and_then(|rich| rich.relations.as_ref())
     }
 
-    /// runtime 专用：把一条已提交的类型化属性投影进语义。
+    /// runtime 专用：把一条已提交的文本或布尔语义属性投影进语义。
     ///
-    /// 只有登记为语义键的属性参与投影；未知动态 `role`、无法识别的方向、
-    /// 层级与数值保留属性但不产生对应语义。状态只接受布尔值。没有产生
-    /// 富语义的属性不会触发分配。
+    /// 角色不经过本方法：类型化 `Role` 绑定由 [`Self::set_role`] 直接写入，
+    /// 不存在字符串解析回退。无法识别的方向、层级与数值不产生对应语义；
+    /// 状态只接受布尔值。没有产生富语义的属性不会触发分配。
     #[doc(hidden)]
     pub fn apply_attr(&mut self, key: AttrKey, value: &SnapshotValue) {
         match key {
-            AttrKey::Role => {
-                if let Some(role) = value.as_text().and_then(|text| Role::from_name(text).ok()) {
-                    self.rich_mut().role = Some(role);
+            // 角色只来自类型化绑定；文本属性不是角色来源。
+            AttrKey::Role => {}
+            AttrKey::Label => {
+                if let Some(label) = value.as_text() {
+                    self.set_label(label);
                 }
             }
             AttrKey::Pressed => self.set_state(SnapshotState::Pressed, value),
@@ -1391,7 +1448,7 @@ impl SnapshotSemantics {
                     .get_or_insert_with(SnapshotRelations::default)
                     .set(key, target);
             }
-            AttrKey::Value | AttrKey::Disabled | AttrKey::Id | AttrKey::Type | AttrKey::Label => {}
+            AttrKey::Value | AttrKey::Disabled | AttrKey::Id | AttrKey::Type => {}
         }
     }
 
@@ -1404,8 +1461,12 @@ impl SnapshotSemantics {
 
     fn set_state(&mut self, state: SnapshotState, value: &SnapshotValue) {
         if let Some(value) = value.as_bool() {
-            self.rich_mut().states.set(state, Some(value));
+            self.set_state_value(state, Some(value));
         }
+    }
+
+    fn set_state_value(&mut self, state: SnapshotState, value: Option<bool>) {
+        self.rich_mut().states.set(state, value);
     }
 
     fn set_value_bound(&mut self, key: AttrKey, value: &SnapshotValue) {
@@ -1430,11 +1491,18 @@ impl SnapshotSemantics {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct SnapshotRichSemantics {
     role: Option<Role>,
+    label: Option<String>,
     states: SnapshotStates,
     orientation: Option<SnapshotOrientation>,
     level: Option<u8>,
     value_range: Option<SnapshotValueRange>,
     relations: Option<SnapshotRelations>,
+}
+
+impl SnapshotRichSemantics {
+    fn label(&self) -> Option<&str> {
+        self.label.as_deref()
+    }
 }
 
 /// 快照语义的三态状态；属性缺失时没有条目，出现时区分 `false` 与 `true`。
@@ -1444,9 +1512,9 @@ pub enum SnapshotState {
     Selected,
     /// 展开状态；树项、菜单与折叠区域使用。
     Expanded,
-    /// 按下状态；与旧属性 `aria:pressed` 同源。
+    /// 按下状态；宏的 `pressed`（旧名 `aria:pressed`）投影到这里。
     Pressed,
-    /// 勾选状态；与旧属性 `checked` 同源。
+    /// 勾选状态；与快照数据属性 `checked` 同源。
     Checked,
     /// 高亮状态；列表、菜单的键盘选中项或指针高亮项。
     Highlighted,
@@ -1537,9 +1605,9 @@ impl Eq for SnapshotValueRange {}
 
 /// 元素关系语义：名称、描述、控制、活动后代与锚点目标。
 ///
-/// 关系值是目标元素的字符串 id，与旧属性 `labelled-by`、`described-by`、
-/// `controls`、`active-descendant`、`anchor` 同源；目标是否存在由消费者在
-/// 快照中解析。
+/// 关系值是目标元素的字符串 id，来自 `labelled-by`、`described-by`、
+/// `controls`、`active-descendant` 与 `anchor` 语义键；目标是否存在由消费者
+/// 在快照中解析。
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct SnapshotRelations {
     labelled_by: Option<String>,

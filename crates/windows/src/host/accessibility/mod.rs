@@ -236,7 +236,7 @@ impl AccessibleNode {
         self.tag
     }
 
-    /// UIA 名称：优先 `aria:label`，否则直接可见文本。
+    /// UIA 名称：优先类型化 `label` 语义，否则直接可见文本。
     pub fn name(&self) -> &str {
         &self.name
     }
@@ -266,7 +266,7 @@ impl AccessibleNode {
         self.offscreen
     }
 
-    /// `checked` 或 `aria:pressed` 的布尔状态；没有该状态时为 `None`。
+    /// `checked` 数据属性或类型化按下状态的布尔值；没有该状态时为 `None`。
     pub const fn toggle_state(&self) -> Option<bool> {
         self.toggle_state
     }

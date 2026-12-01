@@ -36,10 +36,12 @@ pub use handler::{HandlerError, HandlerOutcome, IntoHandlerOutcome, IntoHandlerP
 pub use plan::{
     Attr, AttrValue, Children, ChildrenFactory, ComponentPlan, ElementPlan, ErasedRowView,
     ErasedStore, For, ForDriver, ForPlan, ForRows, ForSource, ForStore, InlineStyle, IntoForSource,
-    IntoNode, MountPlan, PlanNode, RowView, ShowPlan, StoreCommitHook, StoreReader, StyleSlot,
-    attr, child, component, element, for_each, for_each_windowed, for_source, intrinsic_element,
-    intrinsic_styled_element, keyed_attr, show, style_background, style_border_color, style_color,
-    style_height, style_opacity, style_width, styled_element, text_static,
+    IntoNode, IntoRoleRead, IntoStateRead, MountPlan, PlanNode, RowView, SemanticsValue, ShowPlan,
+    StoreCommitHook, StoreReader, StyleSlot, attr, child, component, element, for_each,
+    for_each_windowed, for_source, intrinsic_element, intrinsic_styled_element, keyed_attr,
+    semantic_label, semantic_role, semantic_state, semantic_text, show, style_background,
+    style_border_color, style_color, style_height, style_opacity, style_width, styled_element,
+    text_static,
 };
 pub use read::{
     FieldKey, IntoAttr, IntoText, OnceRead, Read, ReadFault, ReadIdentity, ReadSource, ReadValue,

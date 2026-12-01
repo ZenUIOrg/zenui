@@ -161,7 +161,7 @@ _Avoid_: bubble order, event propagation
 _Avoid_: snapshot id, render id
 
 **Read**:
-intrinsic 数据位与组件 prop 接受的值源：`Signal`、`Memo`、`Field`、`Once` 或静态值。文本子节点、intrinsic 的 `value`/`disabled`/`checked`/`aria:*`/`style:*` 与 `Show when` 的闭包在挂载时降为隐式 memo；其他位置不接受闭包。数据位置与编译错误见 [ADR-0037](docs/adr/0037-data-positions-read-sources-and-once.md)。
+intrinsic 数据位与组件 prop 接受的值源：`Signal`、`Memo`、`Field`、`Once` 或静态值。文本子节点、intrinsic 的 `value`/`disabled`/`checked`、除 `role` 外的语义属性、`style:*` 与 `Show when` 的闭包在挂载时降为隐式 memo；其他位置不接受闭包。数据位置与编译错误见 [ADR-0037](docs/adr/0037-data-positions-read-sources-and-once.md)。
 _Avoid_: binding value, observable
 
 **ForSource**:
