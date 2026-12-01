@@ -61,6 +61,9 @@ impl State {
         if !record.visible {
             record.visible = true;
             self.bump_window_revision();
+            // 隐藏期间的快照没有被发布；重新显示后的首次构建是完整根，
+            // 不能拿隐藏期间累积的变更集猜 delta。
+            self.mark_snapshot_full(TreeSlot::Window(key));
             self.mark_tree_changed(TreeSlot::Window(key));
             self.commit_tree_revision(TreeSlot::Window(key));
         }
@@ -825,6 +828,7 @@ impl Runtime {
                         committed: None,
                     },
                 );
+                state.reset_snapshot_track(TreeSlot::Window(key));
                 state.mark_tree_changed(TreeSlot::Window(key));
                 state.phase = Phase::Idle;
             });

@@ -115,6 +115,8 @@ struct Metrics {
     bindings: u64,
     memos: u64,
     builds: u64,
+    copied: u64,
+    reused: u64,
     live_nodes: u64,
 }
 
@@ -124,6 +126,8 @@ impl Metrics {
             bindings: app.binding_evaluations(),
             memos: app.memo_recomputes(),
             builds: app.presentation_builds(),
+            copied: app.snapshot_nodes_copied(),
+            reused: app.snapshot_subtrees_reused(),
             live_nodes: app.memory_report().live_nodes as u64,
         }
     }
@@ -298,6 +302,16 @@ impl WindowHarness {
         );
         put(
             &mut counters,
+            "snapshot_nodes_copied",
+            after.copied.saturating_sub(before.copied),
+        );
+        put(
+            &mut counters,
+            "snapshot_subtrees_reused",
+            after.reused.saturating_sub(before.reused),
+        );
+        put(
+            &mut counters,
             "allocations",
             alloc::allocations().saturating_sub(allocations_before),
         );
@@ -352,6 +366,8 @@ impl WindowHarness {
         put(&mut counters, "changed_turns", 0);
         put(&mut counters, "snapshot_roots_built", 0);
         put(&mut counters, "snapshot_nodes_rebuilt", 0);
+        put(&mut counters, "snapshot_nodes_copied", 0);
+        put(&mut counters, "snapshot_subtrees_reused", 0);
         put(&mut counters, "bindings_evaluated", 0);
         put(&mut counters, "memo_recomputed", 0);
         self.last_revision = snapshot.revision();
@@ -490,6 +506,16 @@ impl MultiWindowHarness {
             &mut counters,
             "snapshot_roots_built",
             after.builds.saturating_sub(before.builds),
+        );
+        put(
+            &mut counters,
+            "snapshot_nodes_copied",
+            after.copied.saturating_sub(before.copied),
+        );
+        put(
+            &mut counters,
+            "snapshot_subtrees_reused",
+            after.reused.saturating_sub(before.reused),
         );
         put(
             &mut counters,

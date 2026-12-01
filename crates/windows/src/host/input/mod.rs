@@ -908,16 +908,19 @@ pub(super) fn hover_at(scene: &Scene, point: Point) -> Option<NodeId> {
 
 /// 快照中从根到目标节点的路径；目标不在快照中时返回空。
 pub(super) fn node_path(snapshot: &PresentationSnapshot, target: Option<NodeId>) -> Vec<NodeId> {
-    fn find(nodes: &[SnapshotNode], target: NodeId, path: &mut Vec<NodeId>) -> bool {
-        for node in nodes {
-            if let SnapshotNode::Element(element) = node {
-                path.push(element.id());
-                if element.id() == target || find(element.children(), target, path) {
-                    return true;
-                }
-                path.pop();
-            }
+    fn find_node(node: &SnapshotNode, target: NodeId, path: &mut Vec<NodeId>) -> bool {
+        let SnapshotNode::Element(element) = node else {
+            return false;
+        };
+        path.push(element.id());
+        if element.id() == target
+            || element
+                .children()
+                .any(|child| find_node(child, target, path))
+        {
+            return true;
         }
+        path.pop();
         false
     }
 
@@ -925,7 +928,11 @@ pub(super) fn node_path(snapshot: &PresentationSnapshot, target: Option<NodeId>)
         return Vec::new();
     };
     let mut path = Vec::new();
-    if find(snapshot.roots(), target, &mut path) {
+    if snapshot
+        .roots()
+        .iter()
+        .any(|node| find_node(node, target, &mut path))
+    {
         path.reverse();
         path
     } else {

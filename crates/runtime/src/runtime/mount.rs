@@ -981,6 +981,7 @@ impl Runtime {
                         committed: None,
                     },
                 );
+                state.reset_snapshot_track(TreeSlot::Root);
                 state.mark_tree_changed(TreeSlot::Root);
                 state.phase = Phase::Idle;
             });
@@ -2370,9 +2371,13 @@ impl Runtime {
         if replacement.is_some() {
             show.values_round = round;
         }
+        let node = show.node;
         show.active = replacement;
         if branch_changed {
-            with_state(State::mark_building_tree_changed);
+            with_state(|state| {
+                state.mark_building_tree_changed();
+                state.mark_snapshot_structure(node);
+            });
         }
         Ok(())
     }
@@ -2817,7 +2822,11 @@ impl Runtime {
             || (row_band && (previous_first != first || previous_total != total))
             || (!had_spacers && for_node.spacers.is_some());
         if structural_changed {
-            with_state(State::mark_building_tree_changed);
+            let node = for_node.node;
+            with_state(|state| {
+                state.mark_building_tree_changed();
+                state.mark_snapshot_structure(node);
+            });
         }
         // 行内嵌套的 Show/For 触发仍属于结构阶段；值绑定由值阶段求值，
         // 保证结构补丁先于值补丁。一行失败不影响后续行，错误在最后报告。

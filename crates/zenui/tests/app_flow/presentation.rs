@@ -20,11 +20,17 @@ fn add(app: &mut Runtime, title: &str) {
 /// Pre-order `(tag, direct text)` outline, with `-` for bare text nodes.
 fn outline(nodes: &[SnapshotNode], out: &mut Vec<(String, String)>) {
     for node in nodes {
-        match node {
-            SnapshotNode::Text(text) => out.push((String::from("-"), text.text().to_owned())),
-            SnapshotNode::Element(element) => {
-                out.push((element.tag().to_owned(), element.text()));
-                outline(element.children(), out);
+        outline_node(node, out);
+    }
+}
+
+fn outline_node(node: &SnapshotNode, out: &mut Vec<(String, String)>) {
+    match node {
+        SnapshotNode::Text(text) => out.push((String::from("-"), text.text().to_owned())),
+        SnapshotNode::Element(element) => {
+            out.push((element.tag().to_owned(), element.text()));
+            for child in element.children() {
+                outline_node(child, out);
             }
         }
     }

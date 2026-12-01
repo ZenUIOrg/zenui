@@ -88,18 +88,23 @@ pub struct TestBand {
 
 /// 已提交快照中每个元素的稳定结构路径。
 pub(crate) fn node_paths(snapshot: &PresentationSnapshot) -> HashMap<NodeId, String> {
-    fn walk(nodes: &[SnapshotNode], parent: Option<&str>, paths: &mut HashMap<NodeId, String>) {
-        for (index, node) in nodes.iter().enumerate() {
-            let path =
-                parent.map_or_else(|| format!("{index}"), |parent| format!("{parent}/{index}"));
-            if let SnapshotNode::Element(element) = node {
-                paths.insert(element.id(), path.clone());
-                walk(element.children(), Some(&path), paths);
+    fn walk(element: &SnapshotElement, parent: &str, paths: &mut HashMap<NodeId, String>) {
+        for (index, node) in element.children().enumerate() {
+            let path = format!("{parent}/{index}");
+            if let SnapshotNode::Element(child) = node {
+                paths.insert(child.id(), path.clone());
+                walk(child, &path, paths);
             }
         }
     }
     let mut paths = HashMap::new();
-    walk(snapshot.roots(), None, &mut paths);
+    for (index, node) in snapshot.roots().iter().enumerate() {
+        if let SnapshotNode::Element(element) = node {
+            let path = format!("{index}");
+            paths.insert(element.id(), path.clone());
+            walk(element, &path, &mut paths);
+        }
+    }
     paths
 }
 
@@ -173,30 +178,36 @@ fn project_nodes(
     nodes
         .iter()
         .enumerate()
-        .map(|(index, node)| {
-            let path =
-                parent.map_or_else(|| format!("{index}"), |parent| format!("{parent}/{index}"));
-            match node {
-                SnapshotNode::Element(element) => project_element(element, path, paths),
-                SnapshotNode::Text(text) => TestNode {
-                    path: format!("{path}/#text"),
-                    tag: "#text",
-                    id: None,
-                    label: None,
-                    text: text.text().to_owned(),
-                    value: None,
-                    checked: None,
-                    disabled: false,
-                    focusable: false,
-                    actions: Vec::new(),
-                    edit: None,
-                    attrs: Vec::new(),
-                    styles: Vec::new(),
-                    children: Vec::new(),
-                },
-            }
-        })
+        .map(|(index, node)| project_node(node, parent, index, paths))
         .collect()
+}
+
+fn project_node(
+    node: &SnapshotNode,
+    parent: Option<&str>,
+    index: usize,
+    paths: &mut HashMap<NodeId, String>,
+) -> TestNode {
+    let path = parent.map_or_else(|| format!("{index}"), |parent| format!("{parent}/{index}"));
+    match node {
+        SnapshotNode::Element(element) => project_element(element, path, paths),
+        SnapshotNode::Text(text) => TestNode {
+            path: format!("{path}/#text"),
+            tag: "#text",
+            id: None,
+            label: None,
+            text: text.text().to_owned(),
+            value: None,
+            checked: None,
+            disabled: false,
+            focusable: false,
+            actions: Vec::new(),
+            edit: None,
+            attrs: Vec::new(),
+            styles: Vec::new(),
+            children: Vec::new(),
+        },
+    }
 }
 
 fn project_element(
@@ -236,7 +247,11 @@ fn project_element(
             .iter()
             .map(|style| format!("{style:?}"))
             .collect(),
-        children: project_nodes(element.children(), Some(&path), paths),
+        children: element
+            .children()
+            .enumerate()
+            .map(|(index, node)| project_node(node, Some(&path), index, paths))
+            .collect(),
     }
 }
 

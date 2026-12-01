@@ -58,12 +58,16 @@ fn add(app: &mut Runtime, title: &str) {
 }
 
 fn contains_key(nodes: &[SnapshotNode], key: PresentationKey) -> bool {
-    nodes.iter().any(|node| {
-        node.key() == key
-            || node
-                .as_element()
-                .is_some_and(|element| contains_key(element.children(), key))
-    })
+    nodes.iter().any(|node| node_contains_key(node, key))
+}
+
+fn node_contains_key(node: &SnapshotNode, key: PresentationKey) -> bool {
+    node.key() == key
+        || node.as_element().is_some_and(|element| {
+            element
+                .children()
+                .any(|child| node_contains_key(child, key))
+        })
 }
 
 #[test]

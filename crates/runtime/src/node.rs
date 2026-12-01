@@ -7,6 +7,7 @@
 //! [`NodeSlot::payload`] 和 [`AuxHandles`] 存放。
 
 use std::any::Any;
+use std::cell::Cell;
 use std::collections::BTreeMap;
 use std::fmt;
 use std::sync::Arc;
@@ -58,26 +59,49 @@ impl DirtyFlags {
 /// 一个已分配 UI 节点；payload 指向该 kind 自己的密集 arena。
 ///
 /// 字段顺序固定为 64 B：3×u32 + kind/dirty + 2 B padding +
-/// 6×8 B 指针。`snapshot` 留给持久化快照切片，本切片保持 `None`。
+/// 6×8 B 指针。`snapshot` 保存该节点在当前已构建快照里的共享句柄，
+/// 路径复制据此复用未变化的子树；槽位释放时清空。
 #[repr(C)]
-#[derive(Debug)]
 pub(crate) struct NodeSlot {
     pub(crate) payload: u32,
     pub(crate) generation: u32,
     pub(crate) tree: TreeKey,
     /// `None` 表示槽位空闲；generation 仍保留以拒绝旧引用。
     pub(crate) kind: Option<NodeKindTag>,
-    /// 脏路径在后续切片接入；本切片先固定字段与默认值。
+    /// 位标志留给后续脏路径优化；快照路径复制当前使用树级变更集。
     pub(crate) dirty: DirtyFlags,
     pub(crate) parent: Option<NodeRef>,
     pub(crate) first_child: Option<NodeRef>,
     pub(crate) last_child: Option<NodeRef>,
     pub(crate) prev_sibling: Option<NodeRef>,
     pub(crate) next_sibling: Option<NodeRef>,
-    pub(crate) snapshot: Option<Arc<SnapshotNode>>,
+    /// 元素/文本节点在已构建快照中的共享句柄；结构节点保持 `None`。
+    pub(crate) snapshot: Cell<Option<Arc<SnapshotNode>>>,
 }
 
 const _: () = assert!(std::mem::size_of::<NodeSlot>() == 64);
+
+impl fmt::Debug for NodeSlot {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        // `Cell<Option<Arc<_>>>` 没有只读访问；临时取出再放回，只报告是否已缓存。
+        let snapshot = self.snapshot.take();
+        let cached = snapshot.is_some();
+        self.snapshot.set(snapshot);
+        f.debug_struct("NodeSlot")
+            .field("payload", &self.payload)
+            .field("generation", &self.generation)
+            .field("tree", &self.tree)
+            .field("kind", &self.kind)
+            .field("dirty", &self.dirty)
+            .field("parent", &self.parent)
+            .field("first_child", &self.first_child)
+            .field("last_child", &self.last_child)
+            .field("prev_sibling", &self.prev_sibling)
+            .field("next_sibling", &self.next_sibling)
+            .field("snapshot_cached", &cached)
+            .finish()
+    }
+}
 
 impl NodeSlot {
     const fn vacant() -> Self {
@@ -92,7 +116,7 @@ impl NodeSlot {
             last_child: None,
             prev_sibling: None,
             next_sibling: None,
-            snapshot: None,
+            snapshot: Cell::new(None),
         }
     }
 }
@@ -202,7 +226,7 @@ impl SlotArena {
             last_child: None,
             prev_sibling: previous_sibling,
             next_sibling: None,
-            snapshot: None,
+            snapshot: Cell::new(None),
         };
         self.live += 1;
         Ok(node)
@@ -314,7 +338,7 @@ impl SlotArena {
         self.slots[index].last_child = None;
         self.slots[index].prev_sibling = None;
         self.slots[index].next_sibling = None;
-        self.slots[index].snapshot = None;
+        self.slots[index].snapshot.set(None);
         self.live -= 1;
         if generation == u32::MAX {
             // 代际耗尽：该槽退休，不再复用。

@@ -1363,7 +1363,6 @@ fn project_node(node: &SnapshotNode, local: bool) -> Projected {
             edit: local.then(|| projected_edit(element)).flatten(),
             children: element
                 .children()
-                .iter()
                 .map(|child| project_node(child, local))
                 .collect(),
         },

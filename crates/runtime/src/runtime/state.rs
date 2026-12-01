@@ -1129,6 +1129,9 @@ impl State {
             next_close_epoch: 1,
             window_revision: 0,
             presentation_builds: Cell::new(0),
+            snapshot_nodes_copied: Cell::new(0),
+            snapshot_subtrees_reused: Cell::new(0),
+            snapshot_track: RefCell::new(snapshot::SnapshotTrack::default()),
             row_windows: BTreeMap::new(),
             owner_bands: BTreeMap::new(),
             next_row_band: 1,
@@ -1273,7 +1276,13 @@ impl State {
     }
 
     /// 标记元素所属的树；元素已释放或尚未挂载时是静默无操作。
+    ///
+    /// 同时把元素及其祖先记入快照脏路径：本地编辑、复选与属性刷新都经这里，
+    /// 构建只沿这些路径复制。
     pub(super) fn mark_element_changed(&mut self, element: usize) {
+        if let Some(node) = self.elements.get(element).map(|element| element.id.node()) {
+            self.mark_snapshot_node(node);
+        }
         if let Some(key) = self.tree_for_element(element) {
             self.mark_tree_changed(key);
         }
@@ -1302,6 +1311,7 @@ impl State {
         if let Some(tree) = self.nodes.tree_of(node) {
             self.binding_patches.remove_node(tree, node);
             self.unregister_node_consumers(tree, node);
+            self.record_snapshot_retirement(node);
         }
         let deferred = self.nodes.release(node);
         self.pending_value_drops.extend(deferred);
@@ -1480,6 +1490,9 @@ impl State {
     }
 
     /// 记录一次已提交的绑定变化；补丁按 `(tree, node, part)` 去重。
+    ///
+    /// 同时把已提交变化转成快照变更集：值 part 标记节点与祖先路径，结构
+    /// part 标记结构节点的祖先与行带。构建快照时不再重新求值来源。
     pub(super) fn record_binding_patch<T: BindingValue>(
         &mut self,
         tree: TreeKey,
@@ -1491,6 +1504,14 @@ impl State {
     ) {
         self.binding_patches
             .record(tree, node, part, old, new, fault);
+        match part {
+            BindingPart::Text | BindingPart::Attr(_) | BindingPart::Style(_) => {
+                self.mark_snapshot_node(node);
+            }
+            BindingPart::ShowWhen | BindingPart::ForEach => {
+                self.mark_snapshot_structure(node);
+            }
+        }
     }
 
     pub(super) fn has_event(&self, element: usize, kind: EventKind) -> bool {

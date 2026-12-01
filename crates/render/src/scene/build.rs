@@ -86,7 +86,7 @@ impl<'a> Builder<'a> {
                 });
             }
         }
-        if intrinsic.is_leaf() && !element.children().is_empty() {
+        if intrinsic.is_leaf() && element.child_count() != 0 {
             return Err(SceneError::UnsupportedContent {
                 node: element.id(),
                 reason: "a leaf intrinsic cannot have children",

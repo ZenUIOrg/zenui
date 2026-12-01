@@ -27,6 +27,7 @@
     "scene_builds": 3,
     "scene_elements": 32,
     "snapshot_nodes_changed": 0,
+    "snapshot_nodes_copied": 0,
     "snapshot_nodes_rebuilt": 0,
     "snapshot_roots_built": 3,
     "unchanged_window_snapshot_builds": 0,

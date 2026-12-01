@@ -15,6 +15,7 @@ mod generic_for;
 mod memory;
 mod reactive_read;
 mod row_identity;
+mod snapshot_copying;
 mod store_readers;
 mod structure_write_gate;
 mod windowed_for;
