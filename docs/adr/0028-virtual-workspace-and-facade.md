@@ -14,7 +14,7 @@
 
 ## 后果
 
-- crate DAG 可以直接从 `cargo metadata` 读取，根目录不再有可被内部 crate 反向依赖的包。自动检查由 #473 的 `xtask check-architecture` 执行；本 ADR 落地时该命令尚未合并。
+- crate DAG 可以直接从 `cargo metadata` 读取，根目录不再有可被内部 crate 反向依赖的包。自动检查由 `cargo run -p xtask --locked -- check-architecture` 执行，CI 的 `architecture` job 运行同一命令。
 - 所有工具（xtask、CI、模板、文档命令）必须从 `crates/zenui` 或 workspace 根解析 manifest；`xtask` 使用 `CARGO_MANIFEST_DIR`，不依赖调用方 cwd。
 - 迁移时 trybuild 快照里的 `$WORKSPACE/src/...` 路径随 facade 移动而变化，已按新路径重新生成；当前快照使用 `tests/compile_fail/...` 相对路径。
 - 1.0 前所有 crate 保持 `publish = false`；发布策略见 [ADR-0032](0032-public-api-tiers.md)。

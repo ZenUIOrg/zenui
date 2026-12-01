@@ -2,7 +2,7 @@
 
 本页描述当前 workspace 的分层、crate 依赖、模块归属、跨 crate 不变量与公共 API 稳定性。目标技术模型见[技术架构](docs/实现/技术架构.md)；规范路径与宏契约见 [facade 规范路径](docs/实现/facade-规范路径.md)；成员继承、MSRV 与 profile 见[工作区治理](docs/实现/工作区治理.md)。
 
-crate 边以 `cargo metadata --format-version 1 --no-deps --locked` 的输出为准。`xtask check-architecture` 由 #473 落地，尚未合并；当前 `xtask` 只提供 `size-report`。因此本页的依赖方向仍是文档与人工核对约束，文末列出当前可执行的验证命令。
+crate 边以 `cargo metadata --format-version 1 --no-deps --locked` 的输出为准。`cargo run -p xtask --locked -- check-architecture` 按本页的允许表检查依赖边、unsafe 边界、文件与测试目标预算，并编译一个只依赖公共 facade 的最小 consumer；CI 的 `architecture` job 运行同一命令。文末列出完整验证命令。
 
 ## 分层
 
@@ -54,14 +54,14 @@ Tier 是稳定性与发布承诺，分层是依赖方向；二者不一一对应
 | `zenui-demo` | headless 示例与 Windows 宿主共享的最小 Todo 组件树 | `zenui-macro`、`zenui-runtime` |
 | `zenui-perf` | 固定负载与性能/内存门禁 | `zenui-macro`、`zenui-render`、`zenui-runtime`；serde、serde_json |
 | `zenui-test-support` | 差分 oracle、trace 重放与共享夹具；dev-only | `zenui-core`、`zenui-macro`、`zenui-presentation`、`zenui-runtime`（`test-support` feature） |
-| `xtask` | workspace 维护命令：`size-report`；`check-architecture` 待 #473 | 无 SDK crate；`serde_json` |
+| `xtask` | workspace 维护命令：`check-architecture`（依赖边、unsafe、预算与最小 consumer）与 `size-report`（行数热点与测试目标） | 无 SDK crate；`serde_json` |
 
 补充事实：
 
 - `zenui-windows` 的 `zenui-render` 依赖跨平台存在，用于转发文本资产类型；`zenui-runtime`、`zenui-host`、`zenui-presentation` 与 Win32/DX12 依赖只在 `cfg(windows)` 下启用。
 - dev-dependencies 不定义分层：`zenui-render` dev-depend `zenui` 与 `zenui-demo`，`zenui-runtime` dev-depend `zenui-macro`，`zenui-windows` dev-depend `zenui-demo`/`zenui-macro`，facade dev-depend `zenui-demo`。这些边只服务测试与示例。
 - `zenui-test-support` 只允许出现在 dev-dependencies；生产 crate 不依赖它。
-- 验证 crate 的边不属于公共 SDK 分层。#452 的目标表与 #473 的允许表需要在落地检查前按本节的实际边更新；`zenui-demo`、`zenui-perf`、`zenui-test-support` 对 `zenui-macro` 的实际依赖，以及 `zenui-demo` 对 `zenui-runtime` 的直接依赖，目前不在 #473 草案的允许集内。
+- 验证 crate 的边不属于公共 SDK 分层，但同受 `check-architecture` 的允许表约束；`zenui-demo`、`zenui-perf`、`zenui-test-support` 对 `zenui-macro` 的依赖与 `zenui-demo` 对 `zenui-runtime` 的直接依赖都登记在该表中。
 
 ## 模块地图
 
@@ -73,18 +73,18 @@ Tier 是稳定性与发布承诺，分层是依赖方向；二者不一一对应
 - `zenui-runtime`：顶层 `context`、`dispatch`、`file_dialog`、`menu`、`node`、`owner`、`runtime`、`session`、`signal`、`store`、`task`、`text_edit`、`tray`、`window`；`runtime/` 子模块按 state/mount/turn/input/focus/text/window/session/menu/tray/task/observe/diagnostics 拆分，测试在 `runtime/tests/` 按域分组；`test_support` 只在 `test-support` feature 下编译，且 doc-hidden。
 - `zenui-render`：私有模块 `assets`、`layout`、`paint`、`scene`（`build`/`error`/`interaction`/`layout`/`style`/`view`）、`text`；`gpu` 是唯一公开子模块，其余公共类型在 crate 根 re-export。
 - `zenui-host`：私有模块 `clipboard`、`context_menu`、`dialog`、`error`、`icon`、`preferences`、`tray`、`window`；根 re-export 只包含 trait 与宿主中立数据。
-- `zenui-windows`：`accessibility`（`events`/`scroll`/`text`）、`clipboard`、`context_menu`、`drag_drop`、`file_dialog`、`host`（`dialog`/`preferences`/`window`）、`host_id`、`menus`、`ole`、`shortcuts`、`startup`、`tray`；宿主测试在 `host/tests/` 按 lifecycle、input、IME、GPU、菜单/托盘/对话框、accessibility、preferences 与 soak 分组。
-- `zenui`：`presentation` 与 `view` 是转发模块；根路径只承载 runtime 发布的类型、宏与冻结的挂载计划别名；其余类型经 `model`、`style`、`view`、`presentation` 模块导出；`prelude` 是便利子集；测试在 `crates/zenui/tests/{app_flow,sdk,compile_fail}`。
+- `zenui-windows`：根级 `drag_drop`、`file_dialog`、`host_id`、`ole`、`shortcuts`、`startup`；`host` 下按系统分 `accessibility`（`bridge`/`events`/`scroll`/`text`）、`clipboard`、`dialog`、`gpu`、`ime`、`input`、`menu_tray`（`context_menu`/`menus`/`tray`）、`preferences`、`scroll`、`window`（`class`/`proc`），并在 crate 根 re-export `accessibility`、`clipboard`、`menus` 与 `menu_tray` 的 presenter 类型；宿主测试在 `host/tests/` 按 lifecycle、input、IME、GPU、菜单/托盘/对话框、accessibility、preferences 与 soak 分组。
+- `zenui`：`presentation` 与 `view` 是转发模块；根路径只承载 runtime 发布的类型、宏与冻结的挂载计划别名；其余类型经 `model`、`style`、`view`、`presentation` 模块导出；`prelude` 是便利子集；测试在 `crates/zenui/tests/app_flow/`、`crates/zenui/tests/sdk.rs` 与 `crates/zenui/tests/compile_fail.rs`。
 - `zenui-app`：`TodoApp`、`UiState`、`Snapshot` 与确定性场景；只依赖 `zenui-core`。
 - `zenui-conformance`：只承载 `tests/public_sdk/main.rs` 一个领域 harness，不实现库逻辑；全工作区唯一的 trybuild harness 在 `crates/zenui/tests/compile_fail.rs`。
 - `zenui-demo`：共享 Todo 组件树与 `seed`；宏的 `::zenui::…` 绝对路径由 `extern crate zenui_runtime as zenui` 满足，不引入 facade。
 - `zenui-perf`：二进制入口与 `alloc`/`baseline`/`fingerprint`/`harness`/`workloads`。
 - `zenui-test-support`：`oracle` 与差分重放夹具。
-- `xtask`：`main.rs` 的 `size-report`。
+- `xtask`：`main.rs` 的命令分派与 `check-architecture` 汇总；`edges`、`unsafe_scan`、`budgets`、`files`、`metadata`、`size_report` 与 `consumer` 分别负责依赖边、unsafe 边界、文件/测试预算、文件读取、workspace 元数据、尺寸报告与最小 consumer。
 
 ## 不变量
 
-1. **unsafe 边界**（[ADR-0001](docs/adr/0001-windows-host-raw-win32.md)）：平台 unsafe 只出现在 `zenui-windows`，每个块带安全注释。`zenui-perf` 的计数分配器需要 `GlobalAlloc` 的 unsafe 实现，是验证工具中的唯一例外。其余 crate 的源码不含 unsafe；其中 core、presentation、view、runtime、render、host、facade、app、conformance、test-support 已声明 `#![forbid(unsafe_code)]`，style、macro、demo 与 xtask 尚未声明，待 #473 的边界检查统一补齐。
+1. **unsafe 边界**（[ADR-0001](docs/adr/0001-windows-host-raw-win32.md)）：平台 unsafe 只出现在 `zenui-windows`，每个生产 `unsafe` 块都有安全说明。`zenui-perf` 的计数分配器需要 `GlobalAlloc` 的 unsafe 实现，是验证工具中的唯一例外，只有 `crates/perf/src/alloc.rs` 在 allowlist 中。除 windows 与 perf 外，其余 crate 的源码不含 unsafe，且都在 crate 根声明 `#![forbid(unsafe_code)]`；`check-architecture` 校验该声明、宿主的安全注释与 perf 的 allowlist。
 2. **单向呈现管线**（[ADR-0002](docs/adr/0002-presentation-pipeline.md)、[ADR-0026](docs/adr/0026-published-presentation-updates-and-deltas.md)）：runtime 发布 `PresentationSnapshot`/`PresentationUpdate`，renderer 从快照构建 `Scene`，host 把场景呈现到 surface；没有第二棵用于 diff 的保留树。UIA 不消费 delta，而是从快照与同一份场景派生整树（[ADR-0012](docs/adr/0012-uia-derived-tree-and-action-queue.md)）。
 3. **渲染栈可替换**（[ADR-0003](docs/adr/0003-native-renderer-stack.md)）：Taffy、Parley、glifo 与 vello_gpu 只在 `zenui-render` 接入；`wgpu` 由 render 的设备层与 windows 的 surface 共用，runtime 不出现 renderer 类型。`scene` 是替换渲染后端的 seam。
 4. **窗口与关闭协议**（[ADR-0007](docs/adr/0007-window-catalog-and-close-epoch.md)）：runtime 拥有窗口目录、activation、树、焦点、caret/selection 与 close epoch；host 只驱动原生消息与 surface，不保留第二份关闭决定或编辑状态。
@@ -93,7 +93,7 @@ Tier 是稳定性与发布承诺，分层是依赖方向；二者不一一对应
 7. **契约方向**（[ADR-0028](docs/adr/0028-virtual-workspace-and-facade.md)、[ADR-0029](docs/adr/0029-presentation-contract.md)、[ADR-0030](docs/adr/0030-view-contract.md)、[ADR-0031](docs/adr/0031-host-contract.md)）：presentation 是纯数据，不含几何、闭包、句柄或运行时状态；view 不依赖 runtime，也不携带 runtime 句柄；host 不含 Win32 类型、不调用 OS；facade 不依赖 render、host 或 windows；runtime 不依赖 renderer、host 或平台 crate。
 8. **唯一公共路径**（[ADR-0032](docs/adr/0032-public-api-tiers.md)、[facade 规范路径](docs/实现/facade-规范路径.md)）：每个公共类型只有一个 canonical path；`zenui::model`、`zenui::style`、`zenui::view`、`zenui::presentation`、`zenui::prelude` 是模块入口；宏只生成 `::zenui::view::*`、`::zenui::style::*` 与 facade 根类型/函数；根上的 `MountPlan`/`MountError`/`MountResult` 是宏输出冻结的别名，不对应第二个规范路径。
 9. **稳定性与发布**（[ADR-0032](docs/adr/0032-public-api-tiers.md)）：Tier 1/2/3 按 crate 划分；公共报告/诊断类型优先 `#[non_exhaustive]`；sealed trait 只用于明确不允许下游实现的内部扩展点；`doc(hidden)` 不是可见性或 semver 边界；1.0 前全部 crate `publish = false`。
-10. **测试与尺寸预算**：生产文件目标区间 500–1,500 行，2,000 行为上限；顶层集成测试目标上限 20 个；GPU、UIA 与 hidden smoke 串行执行；`zenui-test-support` 只允许出现在 dev-dependencies。这些预算由 #473 的 `xtask` 与 CI 检查执行；当前 `size-report` 只报告超过 1,000/2,000/5,000 行的文件与测试目标数（本次基线：121 个生产文件，4 个超过 2,000 行，最大 `crates/runtime/src/runtime/state.rs` 2,907 行；17 个测试目标），不使构建失败。
+10. **测试与尺寸预算**：生产文件目标区间 500–1,500 行；SDK 生产文件硬上限 2,000 行，D13 引擎例外上限 3,000 行（当前 3 个：`crates/runtime/src/runtime/state.rs` 2,907、`crates/runtime/src/runtime/mount.rs` 2,892、`crates/core/src/txn.rs` 2,434）；顶层集成测试目标上限 20 个（当前 17 个）；GPU、UIA 与 hidden smoke 串行执行；`zenui-test-support` 只允许出现在 dev-dependencies。`check-architecture` 在超限时使构建失败；`size-report` 报告行数热点与测试目标数。当前 SDK 生产文件 112 个、57,489 行，10 个超过 1,500 行。
 
 ## 刻意不存在
 
@@ -137,12 +137,13 @@ cargo metadata --format-version 1 --no-deps --locked   # crate 列表与 normal 
 cargo tree -p zenui --edges normal                     # facade 只出现六个 workspace 依赖
 RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps --locked
 cargo test --workspace --doc --locked
-cargo run -p xtask -- size-report                      # 行数热点与测试目标数
+cargo run -p xtask --locked -- check-architecture        # 边、unsafe、预算与最小 consumer
+cargo run -p xtask --locked -- size-report               # 行数热点与测试目标数
 ```
 
-`cargo tree -p zenui --edges normal` 的 workspace crate 只应出现 `zenui-core`、`zenui-style`、`zenui-presentation`、`zenui-view`、`zenui-runtime`、`zenui-macro` 六个；`zenui-render`、`zenui-host` 与 `zenui-windows` 不应出现（第三方依赖照常出现在树中）。`cargo run -p xtask -- check-architecture` 在 #473 合并后替代本页的人工核对，并额外检查 unsafe 边界、文件/测试目标预算与最小公共 consumer。
+`cargo tree -p zenui --edges normal` 的 workspace crate 只应出现 `zenui-core`、`zenui-style`、`zenui-presentation`、`zenui-view`、`zenui-runtime`、`zenui-macro` 六个；`zenui-render`、`zenui-host` 与 `zenui-windows` 不应出现（第三方依赖照常出现在树中）。`check-architecture` 执行同一核对，并额外检查 unsafe 边界、文件/测试目标预算与最小公共 consumer。
 
-集成测试按行为所有者组织：#472 之后共有 17 个目标。runtime 的 6 个在 `crates/runtime/tests/<harness>/`（events、text、models、windows、turns、owners）；facade 的 3 个在 `crates/zenui/tests/{app_flow,sdk,compile_fail}`；render 的 2 个在 `crates/render/tests/{gpu,scene}`；windows 的 2 个在 `crates/windows/tests/{file_dialog,hidden_smoke}`；`crates/conformance/tests/public_sdk/`、`crates/core/tests/model/`、`crates/app/tests/app/` 与 `crates/demo/tests/demo/` 各 1 个。全工作区只有 `crates/zenui/tests/compile_fail.rs` 一个 trybuild harness。
+集成测试按行为所有者组织：#472 之后共有 17 个目标。runtime 的 6 个在 `crates/runtime/tests/<harness>/`（events、text、models、windows、turns、owners）；facade 的 3 个在 `crates/zenui/tests/app_flow/`、`crates/zenui/tests/sdk.rs` 与 `crates/zenui/tests/compile_fail.rs`；render 的 2 个在 `crates/render/tests/{gpu,scene}`；windows 的 2 个在 `crates/windows/tests/{file_dialog,hidden_smoke}`；`crates/conformance/tests/public_sdk/`、`crates/core/tests/model/`、`crates/app/tests/app/` 与 `crates/demo/tests/demo/` 各 1 个。全工作区只有 `crates/zenui/tests/compile_fail.rs` 一个 trybuild harness。
 
 ## 相关文档
 
