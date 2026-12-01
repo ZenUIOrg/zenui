@@ -1,4 +1,6 @@
-error: unknown class token `text-xl` at character 0
+error: unknown class token `text-xl` at 0-based character offset 0 in the class string
+         text-xl
+         ^^^^^^^
  --> tests/compile_fail/unknown_text_class.rs:4:57
   |
 4 |     let _: MountResult<MountPlan> = view! { <text class="text-xl">"Add"</text> };

@@ -1,4 +1,6 @@
-error: unknown class token `bg-nonexistent` at character 0
+error: unknown class token `bg-nonexistent` at 0-based character offset 0 in the class string
+         bg-nonexistent
+         ^^^^^^^^^^^^^^
  --> tests/compile_fail/unknown_paint_class.rs:4:57
   |
 4 |     let _: MountResult<MountPlan> = view! { <view class="bg-nonexistent">"Add"</view> };

@@ -175,15 +175,39 @@ fn lower_intrinsic(
     })
 }
 
-/// 把 `style:<property>` 降到对应的类型化构造器；属性名在展开期校验。
+/// 把 `style:<property>` 降到对应的类型化构造器；属性名与字面量类型在展开期校验。
 fn lower_style(key: &str, attribute: &rstml::node::KeyedAttribute) -> syn::Result<TokenStream> {
-    let constructor = match key {
-        "style:background" => quote! { style_background },
-        "style:color" => quote! { style_color },
-        "style:border-color" => quote! { style_border_color },
-        "style:opacity" => quote! { style_opacity },
-        "style:width" => quote! { style_width },
-        "style:height" => quote! { style_height },
+    let (constructor, expected, example) = match key {
+        "style:background" => (
+            quote! { style_background },
+            "a Color",
+            "`Color::Role(ColorRole::Accent)` or `Color::Literal([r, g, b, a])`",
+        ),
+        "style:color" => (
+            quote! { style_color },
+            "a Color",
+            "`Color::Role(ColorRole::Accent)` or `Color::Literal([r, g, b, a])`",
+        ),
+        "style:border-color" => (
+            quote! { style_border_color },
+            "a Color",
+            "`Color::Role(ColorRole::Accent)` or `Color::Literal([r, g, b, a])`",
+        ),
+        "style:opacity" => (
+            quote! { style_opacity },
+            "an Opacity",
+            "`Opacity::percent(50)`",
+        ),
+        "style:width" => (
+            quote! { style_width },
+            "a Length",
+            "`px(12.0)` or `em(1.5)`",
+        ),
+        "style:height" => (
+            quote! { style_height },
+            "a Length",
+            "`px(12.0)` or `em(1.5)`",
+        ),
         other => {
             return Err(syn::Error::new_spanned(
                 &attribute.key,
@@ -192,10 +216,49 @@ fn lower_style(key: &str, attribute: &rstml::node::KeyedAttribute) -> syn::Resul
         }
     };
     let expression = unbraced(expression(attribute)?);
+    reject_style_literal(key, expression, expected, example)?;
     let value = data_position(expression)?;
     Ok(quote_spanned! {expression.span()=>
         ::zenui::view::#constructor(#value)
     })
+}
+
+/// 字面量无法转换成任何类型化样式值。这里给出自包含的展开期诊断，
+/// 避免把 `Read`/`Into` 的内部 trait 错误与定义文件路径暴露给调用方。
+fn reject_style_literal(
+    key: &str,
+    expression: &Expr,
+    expected: &str,
+    example: &str,
+) -> syn::Result<()> {
+    let Some(kind) = literal_kind(expression) else {
+        return Ok(());
+    };
+    Err(syn::Error::new_spanned(
+        expression,
+        format!("{key} expects {expected}, not {kind}; use {example}"),
+    ))
+}
+
+/// 识别字面量（含一元负号、括号与宏分组），返回面向用户的字面量种类。
+fn literal_kind(expression: &Expr) -> Option<&'static str> {
+    match expression {
+        Expr::Lit(literal) => Some(match &literal.lit {
+            syn::Lit::Str(_) => "a string literal",
+            syn::Lit::ByteStr(_) => "a byte string literal",
+            syn::Lit::CStr(_) => "a C string literal",
+            syn::Lit::Byte(_) => "a byte literal",
+            syn::Lit::Char(_) => "a character literal",
+            syn::Lit::Int(_) => "an integer literal",
+            syn::Lit::Float(_) => "a float literal",
+            syn::Lit::Bool(_) => "a boolean literal",
+            _ => "a literal",
+        }),
+        Expr::Paren(paren) => literal_kind(&paren.expr),
+        Expr::Group(group) => literal_kind(&group.expr),
+        Expr::Unary(unary) if matches!(unary.op, syn::UnOp::Neg(_)) => literal_kind(&unary.expr),
+        _ => None,
+    }
 }
 
 /// `style:width={value}` 的块表达式只包一层；直接传递内层表达式，
@@ -216,28 +279,58 @@ fn lower_class(attribute: &rstml::node::KeyedAttribute) -> syn::Result<Vec<Style
     let Some(text) = literal_string(attribute) else {
         return Err(syn::Error::new(span, "class must be a string literal"));
     };
-    zenui_style::parse_class_literal(&text).map_err(|errors| class_errors(span, &errors))
+    zenui_style::parse_class_literal(&text).map_err(|errors| class_errors(span, &text, &errors))
 }
 
 /// 字面量里的全部坏 token 合成一条诊断，保持它们在字面量中的顺序。
 /// 所有消息共享同一个字面量 span；表达式位置的 `view!` 不能展开成多条
 /// 并列的 `compile_error!`，否则后续 token 会被当成宏展开的一部分解析。
-fn class_errors(span: Span, errors: &[zenui_style::ClassError]) -> syn::Error {
+fn class_errors(span: Span, text: &str, errors: &[zenui_style::ClassError]) -> syn::Error {
     let message = errors
         .iter()
         .map(class_error_message)
         .collect::<Vec<_>>()
         .join("\n");
-    syn::Error::new(span, message)
+    syn::Error::new(span, format!("{message}\n{}", class_snippet(text, errors)))
 }
 
 fn class_error_message(error: &zenui_style::ClassError) -> String {
     format!(
-        "{} `{}` at character {}",
+        "{} `{}` at 0-based character offset {} in the class string",
         error.message(),
         error.token(),
         error.offset()
     )
+}
+
+/// 在诊断文本里重复 class 原文，并用 `^` 标出全部坏 token。
+///
+/// 稳定的 `proc_macro` 没有字面量子范围 span，源码下划线只能覆盖整个字面量；
+/// 这里是 token 级定位的呈现层补充，不虚构 proc_macro span。
+fn class_snippet(text: &str, errors: &[zenui_style::ClassError]) -> String {
+    let characters: Vec<char> = text.chars().collect();
+    let mut marks = vec![' '; characters.len()];
+    for error in errors {
+        let start = error.offset().min(characters.len());
+        let end = (error.offset() + error.token().chars().count()).min(characters.len());
+        for (index, character) in characters.iter().enumerate().take(end).skip(start) {
+            marks[index] = if *character == '\t' { '\t' } else { '^' };
+        }
+    }
+    let display: String = characters
+        .iter()
+        .map(|character| {
+            if *character == '\t' {
+                '\t'
+            } else if character.is_control() {
+                ' '
+            } else {
+                *character
+            }
+        })
+        .collect();
+    let caret: String = marks.into_iter().collect();
+    format!("  {}\n  {}", display.trim_end(), caret.trim_end())
 }
 
 fn declaration_tokens(declaration: &StyleDeclaration) -> TokenStream {
@@ -1078,5 +1171,55 @@ mod tests {
         })
         .unwrap_err();
         assert!(error.to_string().contains("take no arguments"));
+    }
+
+    #[test]
+    fn style_literals_name_the_expected_type_and_constructor() {
+        let error = expand(quote! { <view style:height="tall" /> }).unwrap_err();
+        let message = error.to_string();
+        assert!(
+            message.contains("style:height expects a Length, not a string literal"),
+            "{message}"
+        );
+        assert!(message.contains("px(12.0)"), "{message}");
+
+        let error = expand(quote! { <view style:width=12 /> }).unwrap_err();
+        let message = error.to_string();
+        assert!(
+            message.contains("style:width expects a Length, not an integer literal"),
+            "{message}"
+        );
+
+        let error = expand(quote! { <view style:opacity=-1.0 /> }).unwrap_err();
+        let message = error.to_string();
+        assert!(
+            message.contains("style:opacity expects an Opacity, not a float literal"),
+            "{message}"
+        );
+        assert!(message.contains("Opacity::percent(50)"), "{message}");
+
+        let error = expand(quote! { <view style:color="red" /> }).unwrap_err();
+        let message = error.to_string();
+        assert!(
+            message.contains("style:color expects a Color, not a string literal"),
+            "{message}"
+        );
+        assert!(message.contains("Color::Role"), "{message}");
+        assert!(!message.contains("plan.rs"), "{message}");
+    }
+
+    #[test]
+    fn class_errors_mark_the_bad_token_in_the_message() {
+        let error = expand(quote! {
+            <button class="p-2 nope gap-4">"Add"</button>
+        })
+        .unwrap_err();
+        let message = error.to_string();
+        assert!(
+            message.contains("unknown class token `nope` at 0-based character offset 4"),
+            "{message}"
+        );
+        assert!(message.contains("^^^^"), "{message}");
+        assert!(message.contains("p-2 nope gap-4"), "{message}");
     }
 }

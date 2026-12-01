@@ -1,4 +1,6 @@
-error: state variants may only set paint properties `disabled:text-sm` at character 0
+error: state variants may only set paint properties `disabled:text-sm` at 0-based character offset 0 in the class string
+         disabled:text-sm
+         ^^^^^^^^^^^^^^^^
  --> tests/compile_fail/state_variant_text.rs:4:57
   |
 4 |     let _: MountResult<MountPlan> = view! { <text class="disabled:text-sm">"Add"</text> };
