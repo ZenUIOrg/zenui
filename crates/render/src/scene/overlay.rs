@@ -1,0 +1,408 @@
+//! `overlay` intrinsic 的放置契约：解析意图、两阶段测量与 `ResolvedPlacement`。
+//!
+//! overlay 在逻辑树中保持声明位置，但不参与页面 Taffy 流：场景先完成页面
+//! 布局，再独立测量 overlay 内容，解析锚点矩形，按请求的边尝试放置，必要时
+//! 翻转到对侧、沿交叉轴 shift 并夹到 viewport 安全边距。空间不足时把主轴
+//! 尺寸限制在该侧的可用空间内，超出部分由后续滚动容器接管。
+//!
+//! 放置结果同时供绘制、命中、damage 与辅助功能使用：场景元素矩形就是最终
+//! 矩形，`Scene::placement` 给出解析后的边、对齐、锚点矩形、可用尺寸与
+//! transform origin。
+
+use zenui_presentation::{NodeId, SnapshotAttr, SnapshotElement};
+use zenui_style::vocabulary::{CollisionPolicy, PlacementAlign, PlacementSide};
+
+use crate::SceneError;
+use crate::layout::geometry::{Point, Rect, Viewport};
+
+/// overlay 与 viewport 边缘之间的安全边距（逻辑点）。
+pub(super) const SAFE_MARGIN: f32 = 8.0;
+
+/// 一个 overlay 元素的已解析放置意图。
+pub(super) struct OverlaySpec {
+    pub(super) node: NodeId,
+    pub(super) side: PlacementSide,
+    pub(super) align: PlacementAlign,
+    pub(super) offset: f32,
+    pub(super) collision: CollisionPolicy,
+    pub(super) anchor: Option<NodeId>,
+    pub(super) point: Option<Point>,
+}
+
+impl OverlaySpec {
+    /// 只读取 `open`；层叠排序需要在解析全部放置意图之前跳过关闭的子树。
+    pub(super) fn open_of(element: &SnapshotElement) -> Result<bool, SceneError> {
+        match element.attr("open") {
+            Some(attr) => attr.as_bool().ok_or_else(|| SceneError::InvalidPlacement {
+                node: element.id(),
+                reason: String::from("open must be a bool"),
+            }),
+            None => Ok(true),
+        }
+    }
+
+    /// 解析一个 `overlay` 元素的数据属性与锚点关系。
+    pub(super) fn from_element(element: &SnapshotElement) -> Result<Self, SceneError> {
+        let node = element.id();
+        Self::open_of(element)?;
+        let side = match element.attr("side") {
+            Some(attr) => {
+                let text = attr
+                    .as_text()
+                    .ok_or_else(|| invalid(node, "side must be text"))?;
+                PlacementSide::from_name(text)
+                    .map_err(|_| invalid(node, "side must be top, bottom, left or right"))?
+            }
+            None => PlacementSide::Bottom,
+        };
+        let align = match element.attr("align") {
+            Some(attr) => {
+                let text = attr
+                    .as_text()
+                    .ok_or_else(|| invalid(node, "align must be text"))?;
+                PlacementAlign::from_name(text)
+                    .map_err(|_| invalid(node, "align must be start, center or end"))?
+            }
+            None => PlacementAlign::Start,
+        };
+        let offset = match element.attr("offset") {
+            Some(attr) => parse_number(node, "offset", attr)?,
+            None => 0.0,
+        };
+        let collision = match element.attr("collision") {
+            Some(attr) => {
+                let text = attr
+                    .as_text()
+                    .ok_or_else(|| invalid(node, "collision must be text"))?;
+                CollisionPolicy::from_name(text)
+                    .map_err(|_| invalid(node, "collision must be flip, clamp or none"))?
+            }
+            None => CollisionPolicy::Flip,
+        };
+        let anchor_x = number_attr(node, "anchor-x", element)?;
+        let anchor_y = number_attr(node, "anchor-y", element)?;
+        let point = match (anchor_x, anchor_y) {
+            (None, None) => None,
+            (Some(x), Some(y)) => Some(Point::new(x, y)),
+            _ => {
+                return Err(invalid(
+                    node,
+                    "anchor-x and anchor-y must be declared together",
+                ));
+            }
+        };
+        let anchor = element
+            .semantics()
+            .relations()
+            .and_then(|relations| relations.anchor());
+        if anchor.is_some() && point.is_some() {
+            return Err(invalid(
+                node,
+                "an overlay cannot have both an anchor relation and anchor-x/anchor-y",
+            ));
+        }
+        Ok(Self {
+            node,
+            side,
+            align,
+            offset,
+            collision,
+            anchor,
+            point,
+        })
+    }
+}
+
+fn invalid(node: NodeId, reason: &str) -> SceneError {
+    SceneError::InvalidPlacement {
+        node,
+        reason: reason.to_owned(),
+    }
+}
+
+fn number_attr(
+    node: NodeId,
+    name: &'static str,
+    element: &SnapshotElement,
+) -> Result<Option<f32>, SceneError> {
+    element
+        .attr(name)
+        .map(|attr| parse_number(node, name, attr))
+        .transpose()
+}
+
+fn parse_number(node: NodeId, name: &'static str, attr: &SnapshotAttr) -> Result<f32, SceneError> {
+    let text = attr
+        .as_text()
+        .ok_or_else(|| invalid(node, &format!("{name} must be a number")))?;
+    match text.trim().parse::<f32>() {
+        Ok(value) if value.is_finite() => Ok(value),
+        _ => Err(invalid(node, &format!("{name} must be a finite number"))),
+    }
+}
+
+/// 一次 overlay 放置的解析结果。
+///
+/// 场景元素矩形就是最终矩形；本类型补充放置意图的解析信息，供箭头、样式、
+/// 进出场动画与行为层读取。`damage`、命中测试与辅助功能边界都使用同一份
+/// 最终矩形，不读取放置意图重新计算。
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ResolvedPlacement {
+    side: PlacementSide,
+    align: PlacementAlign,
+    anchor_rect: Option<Rect>,
+    available_width: f32,
+    available_height: f32,
+    transform_origin: Point,
+    anchor_visible: bool,
+    flipped: bool,
+    clamped: bool,
+}
+
+impl ResolvedPlacement {
+    /// 最终放置边；翻转后是实际使用的边。
+    pub const fn side(self) -> PlacementSide {
+        self.side
+    }
+
+    /// 请求的交叉轴对齐；shift 不会改变它。
+    pub const fn align(self) -> PlacementAlign {
+        self.align
+    }
+
+    /// 锚点在场景坐标中的矩形；虚拟锚点是零尺寸矩形，未锚定时为 `None`。
+    pub const fn anchor_rect(self) -> Option<Rect> {
+        self.anchor_rect
+    }
+
+    /// 解析边一侧可用的宽度（逻辑点）；竖直边是 viewport 扣除安全边距后的宽度。
+    pub const fn available_width(self) -> f32 {
+        self.available_width
+    }
+
+    /// 解析边一侧可用的高度（逻辑点）；水平边是 viewport 扣除安全边距后的高度。
+    pub const fn available_height(self) -> f32 {
+        self.available_height
+    }
+
+    /// 动画变换原点，位于 overlay 自身的局部坐标。
+    ///
+    /// 靠近锚点的边与对齐端点：`bottom` 是上缘、`top` 是下缘，`start`/`center`/
+    /// `end` 选择对应的交叉轴位置。
+    pub const fn transform_origin(self) -> Point {
+        self.transform_origin
+    }
+
+    /// 锚点是否仍在 viewport 内；行为层据此关闭 overlay。
+    ///
+    /// 未锚定的 overlay（没有锚点关系与虚拟点）不跟随锚点，恒为 `true`。
+    pub const fn anchor_visible(self) -> bool {
+        self.anchor_visible
+    }
+
+    /// 是否因为空间不足翻转到对侧。
+    pub const fn flipped(self) -> bool {
+        self.flipped
+    }
+
+    /// 是否因碰撞处理限制或移动了最终矩形。
+    pub const fn clamped(self) -> bool {
+        self.clamped
+    }
+}
+
+/// 两阶段放置：先测量 intrinsics 尺寸，再按边、翻转、shift 与 clamp 解析。
+///
+/// `measure` 以可选的最大宽高重新测量 overlay 内容；场景实现把限制写入
+/// overlay 根的 Taffy `max_size` 并重排。返回最终矩形与解析结果。
+pub(super) fn place(
+    spec: &OverlaySpec,
+    anchor: Option<Rect>,
+    viewport: Viewport,
+    mut measure: impl FnMut(Option<f32>, Option<f32>) -> Result<(f32, f32), SceneError>,
+) -> Result<(Rect, ResolvedPlacement), SceneError> {
+    let width = viewport.width();
+    let height = viewport.height();
+    let max_width = (width - SAFE_MARGIN * 2.0).max(0.0);
+    let max_height = (height - SAFE_MARGIN * 2.0).max(0.0);
+    let ignore = spec.collision == CollisionPolicy::Ignore;
+
+    let Some(anchor) = anchor else {
+        // 没有锚点的 overlay 是静态浮层：落在安全边距内，不参与碰撞。
+        let (content_width, content_height) = measure(Some(max_width), Some(max_height))?;
+        let rect = Rect::new(SAFE_MARGIN, SAFE_MARGIN, content_width, content_height);
+        return Ok((
+            rect,
+            ResolvedPlacement {
+                side: spec.side,
+                align: spec.align,
+                anchor_rect: None,
+                available_width: max_width,
+                available_height: max_height,
+                transform_origin: transform_origin(
+                    spec.side,
+                    spec.align,
+                    content_width,
+                    content_height,
+                ),
+                anchor_visible: true,
+                flipped: false,
+                clamped: false,
+            },
+        ));
+    };
+
+    let viewport_rect = Rect::new(0.0, 0.0, width, height);
+    let anchor_visible = rect_visible(anchor, viewport_rect);
+    let (mut content_width, mut content_height) = if ignore {
+        measure(None, None)?
+    } else {
+        measure(Some(max_width), Some(max_height))?
+    };
+    let initial_width = content_width;
+    let initial_height = content_height;
+
+    let requested = spec.side;
+    let mut side = requested;
+    let mut flipped = false;
+    let mut clamped = false;
+
+    if !ignore {
+        let preferred_space = side_space(side, anchor, viewport, spec.offset);
+        if spec.collision == CollisionPolicy::Flip
+            && main_extent(side, content_width, content_height) > preferred_space
+        {
+            let opposite = side.opposite();
+            let opposite_space = side_space(opposite, anchor, viewport, spec.offset);
+            if opposite_space > preferred_space {
+                side = opposite;
+                flipped = true;
+            }
+        }
+        let available_main = side_space(side, anchor, viewport, spec.offset).max(0.0);
+        if main_extent(side, content_width, content_height) > available_main {
+            let cap_width = if side.is_vertical() {
+                Some(max_width)
+            } else {
+                Some(available_main.min(max_width))
+            };
+            let cap_height = if side.is_vertical() {
+                Some(available_main.min(max_height))
+            } else {
+                Some(max_height)
+            };
+            let (measured_width, measured_height) = measure(cap_width, cap_height)?;
+            content_width = measured_width;
+            content_height = measured_height;
+            clamped = true;
+        }
+    }
+
+    let mut x = match side {
+        PlacementSide::Bottom | PlacementSide::Top => align_x(anchor, content_width, spec.align),
+        PlacementSide::Right => anchor.right() + spec.offset,
+        PlacementSide::Left => anchor.x - spec.offset - content_width,
+    };
+    let mut y = match side {
+        PlacementSide::Bottom => anchor.bottom() + spec.offset,
+        PlacementSide::Top => anchor.y - spec.offset - content_height,
+        PlacementSide::Right | PlacementSide::Left => align_y(anchor, content_height, spec.align),
+    };
+    let raw_x = x;
+    let raw_y = y;
+
+    if !ignore {
+        let max_x = (width - SAFE_MARGIN - content_width).max(SAFE_MARGIN);
+        let max_y = (height - SAFE_MARGIN - content_height).max(SAFE_MARGIN);
+        match side {
+            PlacementSide::Bottom | PlacementSide::Top => {
+                y = y.clamp(SAFE_MARGIN, max_y);
+                x = x.clamp(SAFE_MARGIN, max_x);
+            }
+            PlacementSide::Right | PlacementSide::Left => {
+                x = x.clamp(SAFE_MARGIN, max_x);
+                y = y.clamp(SAFE_MARGIN, max_y);
+            }
+        }
+        clamped = clamped
+            || x != raw_x
+            || y != raw_y
+            || content_width != initial_width
+            || content_height != initial_height;
+    }
+
+    let available_width = if side.is_vertical() {
+        max_width
+    } else {
+        side_space(side, anchor, viewport, spec.offset).max(0.0)
+    };
+    let available_height = if side.is_vertical() {
+        side_space(side, anchor, viewport, spec.offset).max(0.0)
+    } else {
+        max_height
+    };
+    let placement = ResolvedPlacement {
+        side,
+        align: spec.align,
+        anchor_rect: Some(anchor),
+        available_width,
+        available_height,
+        transform_origin: transform_origin(side, spec.align, content_width, content_height),
+        anchor_visible,
+        flipped,
+        clamped,
+    };
+    Ok((Rect::new(x, y, content_width, content_height), placement))
+}
+
+/// 解析边的可用主轴空间；不含安全边距时可能为负，调用方按需夹到 0。
+fn side_space(side: PlacementSide, anchor: Rect, viewport: Viewport, offset: f32) -> f32 {
+    match side {
+        PlacementSide::Bottom => viewport.height() - SAFE_MARGIN - (anchor.bottom() + offset),
+        PlacementSide::Top => anchor.y - offset - SAFE_MARGIN,
+        PlacementSide::Right => viewport.width() - SAFE_MARGIN - (anchor.right() + offset),
+        PlacementSide::Left => anchor.x - offset - SAFE_MARGIN,
+    }
+}
+
+fn main_extent(side: PlacementSide, width: f32, height: f32) -> f32 {
+    if side.is_vertical() { height } else { width }
+}
+
+fn align_x(anchor: Rect, width: f32, align: PlacementAlign) -> f32 {
+    match align {
+        PlacementAlign::Start => anchor.x,
+        PlacementAlign::Center => anchor.x + anchor.width / 2.0 - width / 2.0,
+        PlacementAlign::End => anchor.right() - width,
+    }
+}
+
+fn align_y(anchor: Rect, height: f32, align: PlacementAlign) -> f32 {
+    match align {
+        PlacementAlign::Start => anchor.y,
+        PlacementAlign::Center => anchor.y + anchor.height / 2.0 - height / 2.0,
+        PlacementAlign::End => anchor.bottom() - height,
+    }
+}
+
+fn transform_origin(side: PlacementSide, align: PlacementAlign, width: f32, height: f32) -> Point {
+    let (x, y) = match align {
+        PlacementAlign::Start => (0.0, 0.0),
+        PlacementAlign::Center => (width / 2.0, height / 2.0),
+        PlacementAlign::End => (width, height),
+    };
+    match side {
+        PlacementSide::Bottom => Point::new(x, 0.0),
+        PlacementSide::Top => Point::new(x, height),
+        PlacementSide::Right => Point::new(0.0, y),
+        PlacementSide::Left => Point::new(width, y),
+    }
+}
+
+/// 锚点是否与 viewport 相交；零尺寸锚点也按边界包含处理。
+fn rect_visible(rect: Rect, viewport: Rect) -> bool {
+    rect.x <= viewport.right()
+        && rect.right() >= viewport.x
+        && rect.y <= viewport.bottom()
+        && rect.bottom() >= viewport.y
+}

@@ -20,6 +20,8 @@ pub enum Intrinsic {
     Checkbox,
     /// 单行文本输入叶子；`value` 是受控文本值。
     TextInput,
+    /// 窗口内 overlay 容器；逻辑树位置不变，绘制与命中提升到 overlay 层。
+    Overlay,
 }
 
 /// intrinsic 的子节点模型。
@@ -84,6 +86,7 @@ pub const INTRINSICS: &[IntrinsicDescriptor] = &[
     IntrinsicDescriptor::new(Intrinsic::Button, "button", IntrinsicContent::Container),
     IntrinsicDescriptor::new(Intrinsic::Checkbox, "checkbox", IntrinsicContent::Leaf),
     IntrinsicDescriptor::new(Intrinsic::TextInput, "text-input", IntrinsicContent::Leaf),
+    IntrinsicDescriptor::new(Intrinsic::Overlay, "overlay", IntrinsicContent::Container),
 ];
 
 impl Intrinsic {

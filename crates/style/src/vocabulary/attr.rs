@@ -5,9 +5,10 @@ use super::{UnknownName, VocabularyEntry, VocabularyKind};
 /// 元素的数据与语义属性键。
 ///
 /// [`AttrKey::is_data`] 的键留在呈现快照的属性列表里：`value`、`checked`、
-/// `disabled`、`id` 与 `type`。其余键是语义属性，只经类型化值进入
-/// `SnapshotSemantics`；`label` 与 `pressed` 继续接受旧名 `aria:label`、
-/// `aria:pressed`，但旧名只影响宏输入，不改变快照的属性列表。
+/// `disabled`、`id`、`type` 与 `overlay` 放置键（`open`、`side`、`align`、
+/// `offset`、`collision`、`anchor-x`、`anchor-y`）。其余键是语义属性，只经
+/// 类型化值进入 `SnapshotSemantics`；`label` 与 `pressed` 继续接受旧名
+/// `aria:label`、`aria:pressed`，但旧名只影响宏输入，不改变快照的属性列表。
 ///
 /// 场景的 class 条件读取 `highlighted`、`indeterminate`、`selected`、
 /// `expanded`、`read-only` 与 `invalid` 投影出的类型化状态；其余语义键
@@ -65,6 +66,20 @@ pub enum AttrKey {
     ActiveDescendant,
     /// 锚点关系；指向 overlay 或 popup 的定位元素。
     Anchor,
+    /// overlay 是否打开；关闭时子树不进入场景。
+    Open,
+    /// overlay 放置边；`top`、`bottom`、`left` 或 `right`。
+    Side,
+    /// overlay 交叉轴对齐；`start`、`center` 或 `end`。
+    Align,
+    /// overlay 与锚点之间的主轴间距（逻辑点）。
+    Offset,
+    /// 空间不足时的碰撞策略；`flip`、`clamp` 或 `none`。
+    Collision,
+    /// 虚拟锚点的窗口逻辑 x 坐标。
+    AnchorX,
+    /// 虚拟锚点的窗口逻辑 y 坐标。
+    AnchorY,
 }
 
 /// 当前属性键登记表；顺序即迭代顺序。
@@ -93,6 +108,13 @@ pub const ATTR_KEYS: &[VocabularyEntry<AttrKey>] = &[
     VocabularyEntry::new(AttrKey::Controls, "controls"),
     VocabularyEntry::new(AttrKey::ActiveDescendant, "active-descendant"),
     VocabularyEntry::new(AttrKey::Anchor, "anchor"),
+    VocabularyEntry::new(AttrKey::Open, "open"),
+    VocabularyEntry::new(AttrKey::Side, "side"),
+    VocabularyEntry::new(AttrKey::Align, "align"),
+    VocabularyEntry::new(AttrKey::Offset, "offset"),
+    VocabularyEntry::new(AttrKey::Collision, "collision"),
+    VocabularyEntry::new(AttrKey::AnchorX, "anchor-x"),
+    VocabularyEntry::new(AttrKey::AnchorY, "anchor-y"),
 ];
 
 impl AttrKey {
@@ -106,13 +128,26 @@ impl AttrKey {
         super::lookup(ATTR_KEYS, VocabularyKind::Attribute, name)
     }
 
-    /// 数据属性：`value`、`checked`、`disabled`、`id` 与 `type`。
+    /// 数据属性：通用数据键与 overlay 放置键。
     ///
     /// 数据属性按源码拼写留在呈现快照的属性列表里，由运行时与渲染器读取。
+    /// overlay 放置键只由 `overlay` intrinsic 消费，场景拒绝其他元素上的
+    /// 这些属性。
     pub const fn is_data(self) -> bool {
         matches!(
             self,
-            Self::Value | Self::Checked | Self::Disabled | Self::Id | Self::Type
+            Self::Value
+                | Self::Checked
+                | Self::Disabled
+                | Self::Id
+                | Self::Type
+                | Self::Open
+                | Self::Side
+                | Self::Align
+                | Self::Offset
+                | Self::Collision
+                | Self::AnchorX
+                | Self::AnchorY
         )
     }
 

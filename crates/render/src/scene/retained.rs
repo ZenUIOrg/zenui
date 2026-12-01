@@ -24,7 +24,7 @@ use crate::layout::geometry::Viewport;
 use crate::layout::{layout_error, measure_leaf, text_leaf_style};
 use crate::text::{TextContext, TextShaper, TextStyle};
 
-use super::build::{Builder, Kind, element_layout};
+use super::build::{Builder, Kind, OverlayRoot, element_layout, is_overlay_element};
 use super::interaction::{InteractionPaths, SceneEnv};
 use super::style::{Intrinsic, ResolvedStyle};
 
@@ -74,6 +74,8 @@ pub(super) struct RetainedLayout {
     nodes: HashMap<PresentationKey, TaffyNodeId>,
     /// Taffy 节点 → 布局输入；只含元素与文本节点。
     pub(super) meta: HashMap<TaffyNodeId, NodeMeta>,
+    /// 与页面根断开的 overlay 子树根；成员资格供层叠与发射查询。
+    pub(super) overlays: Vec<OverlayRoot>,
 }
 
 /// 快照的 key 索引；保留构建按 key 定位节点与父节点。
@@ -123,7 +125,15 @@ impl RetainedLayout {
         let mut builder = Builder::new(snapshot, env, paths);
         let root = builder.build_roots(viewport)?;
         compute_layout(&mut builder.tree, root, viewport, shaper)?;
-        let nodes_recomputed = builder.meta.len() as u64;
+        // overlay 子树与页面根断开，不计入页面布局；它们每次场景构建都会
+        // 重新测量，由发射阶段把节点数补进 LayoutStats。
+        let overlay_nodes: u64 = builder
+            .overlays
+            .iter()
+            .map(|overlay| count_nodes(&builder.tree, overlay.node))
+            .sum();
+        let nodes_recomputed = (builder.meta.len() as u64).saturating_sub(overlay_nodes);
+        let overlays = std::mem::take(&mut builder.overlays);
         let state = Self {
             snapshot: snapshot.clone(),
             viewport,
@@ -141,6 +151,7 @@ impl RetainedLayout {
             tree: builder.tree,
             nodes: builder.nodes,
             meta: builder.meta,
+            overlays,
         };
         Ok((state, nodes_recomputed))
     }
@@ -451,6 +462,9 @@ impl RetainedLayout {
             }
         }
         invalidated.retain(|node| !removed_nodes.contains(node));
+        // 已删除的 overlay 根不再是场景栈的一部分；仍在保留树里的根保持。
+        self.overlays
+            .retain(|overlay| self.nodes.contains_key(&overlay.key));
 
         let mut dirty: HashSet<PresentationKey> = HashSet::new();
         let mut candidates: Vec<PresentationKey> = delta
@@ -665,6 +679,10 @@ impl RetainedLayout {
                 Some(node) => *node,
                 None => self.create_node(snapshot, env, paths, child, text_style, created)?,
             };
+            if matches!(child, SnapshotNode::Element(element) if is_overlay_element(element)) {
+                // overlay 子树的坐标由放置决定，不属于父级的 Taffy 流。
+                continue;
+            }
             children.push(child_node);
         }
         let current = self.tree.children(tnode).map_err(layout_error)?;
@@ -731,17 +749,26 @@ impl RetainedLayout {
                         .tree
                         .new_leaf(layout.style.clone())
                         .map_err(layout_error)?,
-                    Intrinsic::Button | Intrinsic::Text | Intrinsic::View | Intrinsic::Form => {
+                    Intrinsic::Button
+                    | Intrinsic::Text
+                    | Intrinsic::View
+                    | Intrinsic::Form
+                    | Intrinsic::Overlay => {
                         let mut children = Vec::with_capacity(element.child_count());
                         for child in element.children() {
-                            children.push(self.create_node(
+                            let made = self.create_node(
                                 snapshot,
                                 env,
                                 paths,
                                 child,
                                 layout.resolved.text_style(),
                                 created,
-                            )?);
+                            )?;
+                            if matches!(child, SnapshotNode::Element(element) if is_overlay_element(element))
+                            {
+                                continue;
+                            }
+                            children.push(made);
                         }
                         self.tree
                             .new_with_children(layout.style.clone(), &children)
@@ -750,6 +777,9 @@ impl RetainedLayout {
                 };
                 *created += 1;
                 let key = element.key();
+                if layout.intrinsic == Intrinsic::Overlay {
+                    self.overlays.push(OverlayRoot { key, node: made });
+                }
                 let text = layout
                     .display_text
                     .map(|display| TextContext::new(display, layout.resolved.text_style()));
@@ -791,6 +821,24 @@ impl RetainedLayout {
             }
         }
     }
+}
+
+/// overlay 根到 Taffy 节点的查询；放置与层叠排序只按已提交身份查找。
+impl RetainedLayout {
+    pub(super) fn element_node(&self, id: NodeId) -> Option<TaffyNodeId> {
+        self.nodes.get(&id.presentation_key()).copied()
+    }
+}
+
+/// 一个 Taffy 子树（含根）的节点数；用于把 overlay 测量计入 `LayoutStats`。
+pub(super) fn count_nodes(tree: &TaffyTree<TextContext>, node: TaffyNodeId) -> u64 {
+    let mut count = 1;
+    if let Ok(children) = tree.children(node) {
+        for child in children {
+            count += count_nodes(tree, child);
+        }
+    }
+    count
 }
 
 /// 从 `node` 沿父链标记失效节点；合成根不计入重算数。

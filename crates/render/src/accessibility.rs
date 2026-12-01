@@ -552,14 +552,14 @@ fn control_type(element: &SnapshotElement) -> ControlType {
         .map_or_else(|| intrinsic_control_type(element.tag()), role_control_type)
 }
 
-/// 没有角色时，intrinsic 标签的控制类型；六个 intrinsic 保持既有映射。
+/// 没有角色时，intrinsic 标签的控制类型；容器类 intrinsic 归入分组。
 fn intrinsic_control_type(tag: &str) -> ControlType {
     match tag {
         "button" => ControlType::Button,
         "checkbox" => ControlType::CheckBox,
         "text-input" => ControlType::Edit,
         "text" => ControlType::Text,
-        "form" | "view" => ControlType::Group,
+        "form" | "view" | "overlay" => ControlType::Group,
         _ => ControlType::Custom,
     }
 }

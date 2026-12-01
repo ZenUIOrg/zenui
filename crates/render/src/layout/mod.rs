@@ -142,6 +142,24 @@ pub(crate) fn container_style(row: bool, main: bool) -> Style {
     }
 }
 
+/// `overlay` 容器的默认样式：纵向排布、子节点拉伸，尺寸由内容决定。
+///
+/// overlay 根不在页面 Taffy 子树中；它按 `MaxContent` 独立测量，因此这里的
+/// 默认样式只描述内容排布，不参与页面流。
+pub(crate) fn overlay_style() -> Style {
+    Style {
+        display: Display::Flex,
+        flex_direction: FlexDirection::Column,
+        align_items: AlignItems::STRETCH,
+        justify_content: JustifyContent::FLEX_START,
+        gap: TaffySize {
+            width: zero(),
+            height: length(4.0),
+        },
+        ..Style::default()
+    }
+}
+
 /// `text` 容器的默认样式。
 pub(crate) fn text_container_style() -> Style {
     Style {

@@ -293,8 +293,16 @@ _Avoid_: z order (when meaning the whole sequence), DOM order
 _Avoid_: layer, z group
 
 **Overlay layer**:
-窗口级顶层层叠上下文：被 `SceneEnv::with_overlay_roots` 标记的根及其整棵子树在逻辑树中保持位置与辅助功能顺序，但绘制在页面内容之后、命中在页面内容之前。层内按 `z-index` 与快照逻辑顺序排序；页面内容的 `z-index` 不越过层边界。当前没有 overlay intrinsic 与锚点放置。
+窗口级顶层层叠上下文：`SceneEnv::with_overlay_roots` 标记的页面根与 `overlay` intrinsic 都进入该层，在逻辑树中保持位置与辅助功能顺序，但绘制在页面内容之后、命中在页面内容之前。层内按 `z-index` 与快照逻辑顺序排序；嵌套 overlay 排在父 overlay 之后，页面内容的 `z-index` 不越过层边界。窗口内 overlay 没有独立 HWND。
 _Avoid_: popup window, top layer (when meaning OS surfaces)
+
+**Overlay placement**:
+`overlay` intrinsic 的两阶段放置：页面布局后独立测量 overlay 内容，解析锚点矩形，按请求的 `side`/`align`/`offset` 放置；空间不足时翻转到对侧、沿交叉轴 shift、夹到 viewport 安全边距，并把主轴限制在该侧可用空间内。碰撞策略是 `flip`（默认）、`clamp` 或 `none`。锚点可以是 `ElementRef` 关系或 `anchor-x`/`anchor-y` 虚拟点。
+_Avoid_: popup positioning, anchor math
+
+**ResolvedPlacement**:
+场景为每个已打开 `overlay` 根发布的放置结果：最终 `side` 与请求 `align`、锚点矩形、可用宽高、动画 transform origin、锚点可见性，以及 `flipped`/`clamped` 标记。最终矩形仍由 `SceneElement::rect()` 提供，绘制、命中、damage 与 UIA 共用它。
+_Avoid_: popup rect, anchor info
 
 **Viewport**:
 一次场景构建使用的逻辑视口尺寸与 Window scale；布局始终使用逻辑像素。

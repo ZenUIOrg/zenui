@@ -1,0 +1,394 @@
+use super::*;
+use quote::quote;
+
+#[test]
+fn unsupported_events_are_rejected() {
+    let error = expand(quote! { <button on:paste={move || {}} /> }).unwrap_err();
+    assert_eq!(error.to_string(), "unknown event `paste`");
+}
+
+#[test]
+fn unknown_intrinsic_tags_name_the_bad_token() {
+    let error = expand(quote! { <widget>"Add"</widget> }).unwrap_err();
+    assert_eq!(error.to_string(), "unknown intrinsic `widget`");
+}
+
+#[test]
+fn unknown_attributes_name_the_bad_token() {
+    let error = expand(quote! { <button bogus="Add">"Add"</button> }).unwrap_err();
+    assert_eq!(error.to_string(), "unknown attribute `bogus`");
+}
+
+#[test]
+fn unknown_literal_roles_name_the_bad_token() {
+    let error = expand(quote! { <view role="marquee" /> }).unwrap_err();
+    assert_eq!(error.to_string(), "unknown role `marquee`");
+    let error = expand(quote! { <view role={"marquee"} /> }).unwrap_err();
+    assert_eq!(error.to_string(), "unknown role `marquee`");
+}
+
+#[test]
+fn registered_roles_and_aliases_lower_to_typed_semantics() {
+    let expanded = expand(quote! {
+        <view role="treeitem" aria:label="row" aria:pressed={true} selected={true} />
+    })
+    .expect("registered roles and aliases lower");
+    let tokens = expanded.to_string();
+    assert!(tokens.contains("semantic_role"), "{tokens}");
+    assert!(tokens.contains("Role :: TreeItem"), "{tokens}");
+    assert!(tokens.contains("semantic_label"), "{tokens}");
+    assert!(tokens.contains("semantic_state"), "{tokens}");
+    assert!(tokens.contains("AttrKey :: Pressed"), "{tokens}");
+    assert!(tokens.contains("AttrKey :: Selected"), "{tokens}");
+    assert!(!tokens.contains("keyed_attr"), "no attribute data path");
+    assert!(
+        tokens.contains("intrinsic_element") || tokens.contains("intrinsic_styled_element"),
+        "{tokens}"
+    );
+    assert!(tokens.contains("Intrinsic :: View"), "{tokens}");
+}
+
+#[test]
+fn dynamic_role_keeps_the_expression_path() {
+    let expanded =
+        expand(quote! { <view role={role} /> }).expect("a dynamic role keeps the non-closure path");
+    let tokens = expanded.to_string();
+    assert!(tokens.contains("semantic_role"), "{tokens}");
+    assert!(tokens.contains("role"), "{tokens}");
+    assert!(!tokens.contains("memo"), "{tokens}");
+}
+
+#[test]
+fn unknown_aria_attributes_name_the_bad_token_and_the_migration() {
+    let error = expand(quote! { <view aria:modal="true" /> }).unwrap_err();
+    let message = error.to_string();
+    assert!(
+        message.contains("unknown aria attribute `aria:modal`"),
+        "{message}"
+    );
+    assert!(message.contains("aria:label"), "{message}");
+    assert!(message.contains("selected"), "{message}");
+}
+
+#[test]
+fn state_and_text_semantics_reject_wrong_literal_shapes() {
+    let error = expand(quote! { <view selected="yes" /> }).unwrap_err();
+    let message = error.to_string();
+    assert!(
+        message.contains("selected expects a bool, not a string literal"),
+        "{message}"
+    );
+    assert!(message.contains("Signal<bool>"), "{message}");
+
+    let error = expand(quote! { <view level={2} /> }).unwrap_err();
+    let message = error.to_string();
+    assert!(
+        message.contains("level expects text, not an integer literal"),
+        "{message}"
+    );
+    assert!(message.contains("Read<String>"), "{message}");
+
+    let error = expand(quote! { <view role={42} /> }).unwrap_err();
+    let message = error.to_string();
+    assert!(
+        message.contains("role expects a registered role name"),
+        "{message}"
+    );
+    assert!(message.contains("Role::Dialog"), "{message}");
+}
+
+#[test]
+fn focus_and_blur_events_are_supported() {
+    expand(quote! {
+        <button
+            on:focus={move |_event: FocusEvent| {}}
+            on:blur={move |_event: BlurEvent| {}}
+        />
+    })
+    .expect("focus and blur lower to typed handlers");
+}
+
+#[test]
+fn composition_events_are_supported() {
+    expand(quote! {
+        <text-input
+            on:compositionstart={move |_event: CompositionEvent| {}}
+            on:compositionupdate={move |_event: CompositionEvent| {}}
+            on:compositionend={move |_event: CompositionEvent| {}}
+            on:compositioncancel={move |_event: CompositionEvent| {}}
+        />
+    })
+    .expect("composition events lower to typed handlers");
+}
+
+#[test]
+fn context_menu_events_are_supported() {
+    expand(quote! {
+        <view
+            on:contextmenu={move |_event: &mut ContextMenuEvent| {}}
+            on:contextmenu_capture={move |_event: &mut ContextMenuEvent| {}}
+            on:contextmenu_bubble={move || {}}
+        />
+    })
+    .expect("context menu events lower to typed handlers");
+}
+
+#[test]
+fn ref_binds_intrinsic_elements_through_the_typed_constructor() {
+    let expanded = expand(quote! {
+        <button ref={handle} aria:label="action">"Run"</button>
+    })
+    .expect("a ref lowers to the typed constructor");
+    let tokens = expanded.to_string();
+    assert!(tokens.contains("intrinsic_element_with_ref"), "{tokens}");
+    assert!(tokens.contains("handle"), "{tokens}");
+    assert!(!tokens.contains("keyed_attr"), "ref is not an attribute");
+    assert!(
+        !tokens.contains("\"ref\""),
+        "ref never reaches the snapshot"
+    );
+
+    let expanded = expand(quote! {
+        <view ref={handle} class="p-2" />
+    })
+    .expect("a styled ref keeps the styled constructor");
+    let tokens = expanded.to_string();
+    assert!(
+        tokens.contains("intrinsic_styled_element_with_ref"),
+        "{tokens}"
+    );
+}
+
+#[test]
+fn duplicate_refs_and_component_refs_are_rejected() {
+    let error = expand(quote! {
+        <view ref={first} ref={second} />
+    })
+    .unwrap_err();
+    assert_eq!(error.to_string(), "duplicate ref attribute");
+
+    let error = expand(quote! {
+        <Widget ref={handle} />
+    })
+    .unwrap_err();
+    assert!(
+        error.to_string().contains("`ref` binds intrinsic elements"),
+        "{error}"
+    );
+
+    let error = expand(quote! {
+        <view ref="node-id" />
+    })
+    .unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("ref expects an ElementRef created in component setup"),
+        "{error}"
+    );
+}
+
+#[test]
+fn relation_attributes_accept_only_element_refs() {
+    let expanded = expand(quote! {
+        <view labelled-by={title} described-by={caption} controls={toggle} />
+    })
+    .expect("relations lower through the unified constructor");
+    let tokens = expanded.to_string();
+    assert_eq!(tokens.matches("semantic_relation").count(), 3, "{tokens}");
+    assert!(!tokens.contains("semantic_text"), "{tokens}");
+    assert!(!tokens.contains("zenui :: memo"), "{tokens}");
+}
+
+#[test]
+fn relation_attributes_reject_text_and_closures() {
+    let error = expand(quote! {
+        <view labelled-by="caption" />
+    })
+    .unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("labelled-by expects an ElementRef, not a string literal"),
+        "{error}"
+    );
+
+    let error = expand(quote! {
+        <view controls={|| ids.get()} />
+    })
+    .unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("controls expects an ElementRef, not a closure"),
+        "{error}"
+    );
+}
+
+#[test]
+fn show_requires_when() {
+    let error = expand(quote! { <Show><text>"x"</text></Show> }).unwrap_err();
+    assert!(error.to_string().contains("Show needs `when`"));
+}
+
+#[test]
+fn components_must_return_a_mount_result() {
+    let error = expand_component(quote! { fn Bad() -> u8 { 0 } }).unwrap_err();
+    assert!(error.to_string().contains("MountResult"));
+}
+
+#[test]
+fn data_position_closures_lower_to_implicit_memos() {
+    let expanded = expand(quote! {
+        <view>
+            <text>{|| format!("{}", count.get())}</text>
+            <button disabled={|| count.get() == 0}>"Clear"</button>
+            <view style:color={|| tint.get()} />
+            <Show when={|| shown.get()}><text>"Shown"</text></Show>
+        </view>
+    })
+    .expect("data closures lower");
+    let tokens = expanded.to_string();
+    assert_eq!(
+        tokens.matches("zenui :: memo").count(),
+        4,
+        "text, attribute, style and Show positions each become a memo: {tokens}"
+    );
+}
+
+#[test]
+fn event_and_factory_closures_are_not_data_memos() {
+    let expanded = expand(quote! {
+        <button on:click={|| save()}>"Save"</button>
+    })
+    .expect("event closures lower as handlers");
+    assert!(
+        !expanded.to_string().contains("memo"),
+        "an event handler is not a data position"
+    );
+
+    let expanded = expand(quote! {
+        <For each={rows} key={|row| row.id}>
+            {|row| Ok(MountPlan::new(vec![]))}
+        </For>
+    })
+    .expect("For key and row factory lower as closures");
+    assert!(
+        !expanded.to_string().contains("memo"),
+        "For key and the row factory are not data positions"
+    );
+}
+
+#[test]
+fn zero_argument_event_closures_wrap_every_payload_slot() {
+    let expanded = expand(quote! {
+        <view>
+            <button
+                on:dblclick={|| save()}
+                on:click_capture={|| save()}
+                on:click_bubble={|| save()}
+            >"Click"</button>
+            <checkbox on:change={|| save()} />
+            <text-input
+                on:input={|| save()}
+                on:keydown={|| save()}
+                on:keydown_capture={|| save()}
+                on:focus={|| save()}
+                on:blur={|| save()}
+                on:compositionstart={|| save()}
+            />
+            <form on:submit={|| save()} />
+        </view>
+    })
+    .expect("zero-argument event closures lower to typed handlers");
+    let tokens = expanded.to_string();
+    assert_eq!(
+        tokens.matches("move | _event : & mut").count(),
+        11,
+        "each non-click event slot wraps the zero-argument closure: {tokens}"
+    );
+    assert!(
+        !tokens.contains("on_input_string"),
+        "a zero-argument input handler takes the typed payload path: {tokens}"
+    );
+}
+
+#[test]
+fn role_is_not_a_closure_position() {
+    let expanded = expand(quote! {
+        <view role={|| Role::Group} />
+    })
+    .expect("role keeps the expression; the type check rejects a closure");
+    assert!(
+        !expanded.to_string().contains("memo"),
+        "role needs a typed Role read source, not an implicit memo"
+    );
+}
+
+#[test]
+fn data_position_closures_must_take_no_arguments() {
+    let error = expand(quote! {
+        <button disabled={|value: bool| value}>"Blocked"</button>
+    })
+    .unwrap_err();
+    assert!(error.to_string().contains("take no arguments"));
+}
+
+#[test]
+fn style_literals_name_the_expected_type_and_constructor() {
+    let error = expand(quote! { <view style:height="tall" /> }).unwrap_err();
+    let message = error.to_string();
+    assert!(
+        message.contains("style:height expects a Length, not a string literal"),
+        "{message}"
+    );
+    assert!(message.contains("px(12.0)"), "{message}");
+
+    let error = expand(quote! { <view style:width=12 /> }).unwrap_err();
+    let message = error.to_string();
+    assert!(
+        message.contains("style:width expects a Length, not an integer literal"),
+        "{message}"
+    );
+
+    let error = expand(quote! { <view style:opacity=-1.0 /> }).unwrap_err();
+    let message = error.to_string();
+    assert!(
+        message.contains("style:opacity expects an Opacity, not a float literal"),
+        "{message}"
+    );
+    assert!(message.contains("Opacity::percent(50)"), "{message}");
+
+    let error = expand(quote! { <view style:color="red" /> }).unwrap_err();
+    let message = error.to_string();
+    assert!(
+        message.contains("style:color expects a Color, not a string literal"),
+        "{message}"
+    );
+    assert!(message.contains("Color::Token"), "{message}");
+    assert!(!message.contains("plan.rs"), "{message}");
+}
+
+#[test]
+fn stacking_classes_lower_to_z_layer_declarations() {
+    let expanded =
+        expand(quote! { <view class="absolute z-overlay" /> }).expect("stacking classes lower");
+    let tokens = expanded.to_string();
+    assert!(tokens.contains("ZIndex"), "{tokens}");
+    assert!(tokens.contains("ZLayerToken :: Overlay"), "{tokens}");
+}
+
+#[test]
+fn class_errors_mark_the_bad_token_in_the_message() {
+    let error = expand(quote! {
+        <button class="p-2 nope gap-4">"Add"</button>
+    })
+    .unwrap_err();
+    let message = error.to_string();
+    assert!(
+        message.contains("unknown class token `nope` at 0-based character offset 4"),
+        "{message}"
+    );
+    assert!(message.contains("^^^^"), "{message}");
+    assert!(message.contains("p-2 nope gap-4"), "{message}");
+}

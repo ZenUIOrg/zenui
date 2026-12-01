@@ -50,7 +50,7 @@
 | [0046](0046-element-references-and-component-capabilities.md) | ElementRef 与组件能力 | accepted | 2026-12-01 | - |
 | [0047](0047-unified-pointer-input.md) | 统一指针、悬停、滚轮与笔/触控输入 | accepted | 2026-12-01 | - |
 | [0048](0048-nested-scroll-containers.md) | 嵌套滚动容器与视口虚拟化 | proposed | 2026-12-01 | proposed: supersedes [0010](0010-scroll-is-presentation-state.md), [0011](0011-windowed-for-mounting.md) |
-| [0049](0049-overlay-stacking-and-anchored-placement.md) | Overlay 层、层叠与锚点放置 | proposed | 2026-12-01 | - |
+| [0049](0049-overlay-stacking-and-anchored-placement.md) | Overlay 层、层叠与锚点放置 | accepted | 2026-12-01 | - |
 | [0050](0050-focus-scopes-and-roving-focus.md) | 焦点作用域、模态语义与 roving focus | proposed | 2026-12-01 | - |
 | [0051](0051-text-editor-model.md) | 文本编辑器模型：多行、内部滚动与输入变体 | proposed | 2026-12-01 | - |
 | [0052](0052-renderer-owned-motion-and-paint-effects.md) | Renderer 拥有的动效、阴影与变换 | proposed | 2026-12-01 | - |

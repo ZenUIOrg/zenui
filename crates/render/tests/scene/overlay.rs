@@ -1,0 +1,1082 @@
+#![allow(unused_braces)]
+
+//! 验收：overlay intrinsic 的锚点放置、翻转/shift/clamp、max-height、嵌套栈
+//! 与 UIA/hit/damage 一致性。
+//!
+//! 每个用例用手工快照构造页面与 overlay，断言最终矩形、`ResolvedPlacement`
+//! 字段、绘制/命中顺序、辅助功能边界与 damage。放置只读取逻辑几何；
+//! viewport scale 不改变任何断言。
+
+use std::borrow::Cow;
+
+use zenui::prelude::*;
+use zenui::style::vocabulary::{AttrKey, PlacementAlign, PlacementSide};
+use zenui::style::{Property, StyleDeclaration, StyleValue};
+use zenui_presentation::{
+    NodeRef, PresentationDelta, PresentationSnapshot, SnapshotAttr, SnapshotElement, SnapshotNode,
+    SnapshotSemantics, SnapshotText, SnapshotValue,
+};
+use zenui_render::{
+    InteractionPaths, PaintCache, Point, Rect, Scene, SceneCache, SceneEnv, SceneError, SceneLayer,
+    Viewport, accessibility,
+};
+
+fn viewport() -> Viewport {
+    Viewport::new(400.0, 300.0, 1.0).expect("viewport")
+}
+
+fn scaled_viewport(scale: f32) -> Viewport {
+    Viewport::new(400.0, 300.0, scale).expect("viewport")
+}
+
+fn node(slot: u32) -> NodeId {
+    NodeId::mint(1, NodeRef::new(slot, 1).expect("a nonzero generation"))
+}
+
+fn classes(text: &str) -> Vec<StyleDeclaration> {
+    zenui::style::parse_class_literal(text).unwrap_or_else(|errors| panic!("{text:?}: {errors:?}"))
+}
+
+fn width(value: f32) -> StyleDeclaration {
+    StyleDeclaration::inline(Property::Width, StyleValue::Length(px(value)))
+}
+
+fn height(value: f32) -> StyleDeclaration {
+    StyleDeclaration::inline(Property::Height, StyleValue::Length(px(value)))
+}
+
+fn points(property: Property, value: f32) -> StyleDeclaration {
+    StyleDeclaration::inline(property, StyleValue::Points(value as i32))
+}
+
+fn text_attr(name: &'static str, value: &str) -> SnapshotAttr {
+    SnapshotAttr::new(name, SnapshotValue::Text(value.to_owned()))
+}
+
+fn bool_attr(name: &'static str, value: bool) -> SnapshotAttr {
+    SnapshotAttr::new(name, SnapshotValue::Bool(value))
+}
+
+fn semantics(label: &'static str) -> SnapshotSemantics {
+    SnapshotSemantics::default().with_label(label)
+}
+
+fn element(
+    slot: u32,
+    tag: &'static str,
+    label: &'static str,
+    class: &str,
+    inline_styles: Vec<StyleDeclaration>,
+    attrs: Vec<SnapshotAttr>,
+    children: Vec<SnapshotNode>,
+) -> SnapshotNode {
+    let mut styles = classes(class);
+    styles.extend(inline_styles);
+    SnapshotNode::Element(SnapshotElement::new(
+        node(slot),
+        tag,
+        attrs,
+        Cow::Owned(styles),
+        None,
+        semantics(label),
+        children,
+    ))
+}
+
+fn boxed(
+    slot: u32,
+    label: &'static str,
+    class: &str,
+    width: f32,
+    height: f32,
+    children: Vec<SnapshotNode>,
+) -> SnapshotNode {
+    element(
+        slot,
+        "view",
+        label,
+        class,
+        vec![
+            StyleDeclaration::inline(Property::Width, StyleValue::Length(px(width))),
+            StyleDeclaration::inline(Property::Height, StyleValue::Length(px(height))),
+        ],
+        Vec::new(),
+        children,
+    )
+}
+
+fn panel(slot: u32, width: f32, height: f32) -> SnapshotNode {
+    boxed(slot, "panel", "", width, height, Vec::new())
+}
+
+/// 一个带锚点关系的 overlay；`anchor` 是触发元素槽位，`attrs` 是放置键。
+fn overlay(
+    slot: u32,
+    anchor: Option<u32>,
+    attrs: Vec<SnapshotAttr>,
+    children: Vec<SnapshotNode>,
+) -> SnapshotNode {
+    let mut semantics = semantics("overlay");
+    if let Some(anchor) = anchor {
+        semantics.apply_relation_node(AttrKey::Anchor, node(anchor));
+    }
+    let element = SnapshotElement::new(
+        node(slot),
+        "overlay",
+        attrs,
+        Cow::Borrowed(&[]),
+        None,
+        semantics,
+        children,
+    );
+    SnapshotNode::Element(element)
+}
+
+fn placement_attrs(side: &str, align: &str, offset: f32) -> Vec<SnapshotAttr> {
+    vec![
+        text_attr("side", side),
+        text_attr("align", align),
+        text_attr("offset", &format!("{offset}")),
+    ]
+}
+
+/// 页面：带左内边距与可选 spacer 的 wrapper，含一个 trigger。
+fn page(
+    slot: u32,
+    label: &'static str,
+    wrapper_styles: Vec<StyleDeclaration>,
+    children: Vec<SnapshotNode>,
+) -> SnapshotNode {
+    element(
+        1,
+        "view",
+        "wrapper",
+        "relative",
+        {
+            let mut styles = vec![
+                StyleDeclaration::inline(Property::Width, StyleValue::Length(px(400.0))),
+                StyleDeclaration::inline(Property::Height, StyleValue::Length(px(300.0))),
+            ];
+            styles.extend(wrapper_styles);
+            styles
+        },
+        Vec::new(),
+        vec![boxed(slot, label, "", 100.0, 30.0, Vec::new())]
+            .into_iter()
+            .chain(children)
+            .collect(),
+    )
+}
+
+fn snapshot(roots: Vec<SnapshotNode>) -> PresentationSnapshot {
+    snapshot_rev(1, roots)
+}
+
+fn snapshot_rev(revision: u64, roots: Vec<SnapshotNode>) -> PresentationSnapshot {
+    PresentationSnapshot::new(roots, None, Appearance::Light, Vec::new(), revision)
+}
+
+fn text_node(slot: u32, value: &str) -> SnapshotNode {
+    SnapshotNode::Text(SnapshotText::new(
+        node(slot).presentation_key(),
+        value.to_owned(),
+    ))
+}
+
+fn build(snapshot: &PresentationSnapshot) -> Scene {
+    Scene::build(snapshot, viewport()).expect("scene")
+}
+
+fn build_env(snapshot: &PresentationSnapshot, env: SceneEnv) -> Scene {
+    Scene::build_with(snapshot, viewport(), &env, &InteractionPaths::default()).expect("scene")
+}
+
+fn build_scaled(snapshot: &PresentationSnapshot, scale: f32) -> Scene {
+    Scene::build(snapshot, scaled_viewport(scale)).expect("scene")
+}
+
+fn rect_of(scene: &Scene, slot: u32) -> Rect {
+    scene
+        .node(node(slot))
+        .unwrap_or_else(|| panic!("no scene element for slot {slot}"))
+        .rect()
+}
+
+fn placement_of(scene: &Scene, slot: u32) -> zenui_render::ResolvedPlacement {
+    scene
+        .placement(node(slot))
+        .unwrap_or_else(|| panic!("slot {slot} has no resolved placement"))
+}
+
+fn hit_slot(scene: &Scene, point: Point) -> Option<u32> {
+    scene.hit_test(point).map(|id| id.slot())
+}
+
+fn paint_slots(scene: &Scene) -> Vec<u32> {
+    scene
+        .elements()
+        .iter()
+        .map(|element| element.id().slot())
+        .collect()
+}
+
+fn layer_of(scene: &Scene, slot: u32) -> SceneLayer {
+    scene
+        .node(node(slot))
+        .unwrap_or_else(|| panic!("no scene element for slot {slot}"))
+        .layer()
+}
+
+#[test]
+fn an_anchored_overlay_places_below_the_trigger_and_paints_above_content() {
+    let snapshot = snapshot(vec![page(
+        2,
+        "trigger",
+        Vec::new(),
+        vec![overlay(
+            3,
+            Some(2),
+            placement_attrs("bottom", "start", 4.0),
+            vec![panel(4, 120.0, 80.0)],
+        )],
+    )]);
+    let scene = build(&snapshot);
+    let anchor = rect_of(&scene, 2);
+    let overlay = rect_of(&scene, 3);
+    assert_eq!(
+        overlay,
+        Rect::new(anchor.x.max(8.0), anchor.bottom() + 4.0, 120.0, 80.0),
+        "start alignment shifts inside the safe margin"
+    );
+    let placement = placement_of(&scene, 3);
+    assert_eq!(placement.side(), PlacementSide::Bottom);
+    assert_eq!(placement.align(), PlacementAlign::Start);
+    assert_eq!(placement.anchor_rect(), Some(anchor));
+    assert_eq!(placement.transform_origin(), Point::new(0.0, 0.0));
+    assert!(placement.anchor_visible());
+    assert!(!placement.flipped());
+    assert!(
+        placement.clamped(),
+        "start alignment is shifted to the safe margin"
+    );
+    assert_eq!(placement.available_width(), 384.0);
+    assert_eq!(
+        placement.available_height(),
+        300.0 - 8.0 - (anchor.bottom() + 4.0)
+    );
+
+    assert_eq!(layer_of(&scene, 3), SceneLayer::Overlay);
+    assert_eq!(layer_of(&scene, 4), SceneLayer::Overlay);
+    assert_eq!(layer_of(&scene, 2), SceneLayer::Content);
+    // overlay 层后绘制、先命中；页面 trigger 仍可命中。
+    assert_eq!(hit_slot(&scene, Point::new(10.0, 10.0)), Some(2));
+    assert_eq!(
+        hit_slot(&scene, Point::new(10.0, anchor.bottom() + 10.0)),
+        Some(4),
+        "the panel inside the overlay is hit before its root"
+    );
+    // UIA 使用同一份最终矩形，并保持快照逻辑父子关系。
+    let tree = accessibility::build(&snapshot, &scene, "window", true);
+    let accessible_overlay = tree.node(node(3)).expect("the overlay is accessible");
+    assert_eq!(accessible_overlay.rect(), overlay);
+    assert_eq!(
+        accessible_overlay.control_type(),
+        accessibility::ControlType::Group
+    );
+    let wrapper_index = tree
+        .iter()
+        .position(|accessible| accessible.node_id() == Some(node(1)))
+        .expect("wrapper index");
+    assert_eq!(accessible_overlay.parent_index(), Some(wrapper_index));
+    let accessible_panel = tree.node(node(4)).expect("the panel is accessible");
+    assert_eq!(
+        accessible_panel.parent_index(),
+        Some(
+            tree.iter()
+                .position(|accessible| accessible.node_id() == Some(node(3)))
+                .expect("overlay index")
+        )
+    );
+}
+
+/// 页面包含 100 点左内边距与 100 点 spacer，触发元素落在 `(100, 104)`。
+fn centered_trigger(overlay: SnapshotNode) -> SnapshotNode {
+    element(
+        1,
+        "view",
+        "wrapper",
+        "relative",
+        vec![
+            StyleDeclaration::inline(Property::Width, StyleValue::Length(px(400.0))),
+            StyleDeclaration::inline(Property::Height, StyleValue::Length(px(300.0))),
+            points(Property::PaddingLeft, 100.0),
+        ],
+        Vec::new(),
+        vec![
+            boxed(6, "spacer", "", 100.0, 100.0, Vec::new()),
+            boxed(2, "trigger", "", 100.0, 30.0, Vec::new()),
+            overlay,
+        ],
+    )
+}
+
+#[test]
+fn every_side_and_alignment_places_against_the_anchor() {
+    let sides = ["top", "bottom", "left", "right"];
+    let aligns = ["start", "center", "end"];
+    for side in sides {
+        for align in aligns {
+            let overlay = overlay(
+                3,
+                Some(2),
+                placement_attrs(side, align, 6.0),
+                vec![panel(4, 60.0, 40.0)],
+            );
+            let scene = build(&snapshot(vec![centered_trigger(overlay)]));
+            let anchor = rect_of(&scene, 2);
+            assert_eq!(anchor, Rect::new(100.0, 104.0, 100.0, 30.0));
+            let rect = rect_of(&scene, 3);
+            let placement = placement_of(&scene, 3);
+            match side {
+                "top" => {
+                    assert_eq!(rect.y, anchor.y - 6.0 - 40.0, "{side} {align} y");
+                    assert_eq!(placement.side(), PlacementSide::Top);
+                    assert_eq!(
+                        placement.available_height(),
+                        anchor.y - 6.0 - 8.0,
+                        "{side} {align} available"
+                    );
+                    assert_eq!(placement.transform_origin().y, 40.0);
+                }
+                "bottom" => {
+                    assert_eq!(rect.y, anchor.bottom() + 6.0, "{side} {align} y");
+                    assert_eq!(placement.side(), PlacementSide::Bottom);
+                    assert_eq!(
+                        placement.available_height(),
+                        300.0 - 8.0 - (anchor.bottom() + 6.0),
+                        "{side} {align} available"
+                    );
+                    assert_eq!(placement.transform_origin().y, 0.0);
+                }
+                "left" => {
+                    assert_eq!(rect.x, anchor.x - 6.0 - 60.0, "{side} {align} x");
+                    assert_eq!(placement.side(), PlacementSide::Left);
+                    assert_eq!(
+                        placement.available_width(),
+                        anchor.x - 6.0 - 8.0,
+                        "{side} {align} available"
+                    );
+                    assert_eq!(placement.transform_origin().x, 60.0);
+                }
+                "right" => {
+                    assert_eq!(rect.x, anchor.right() + 6.0, "{side} {align} x");
+                    assert_eq!(placement.side(), PlacementSide::Right);
+                    assert_eq!(
+                        placement.available_width(),
+                        400.0 - 8.0 - (anchor.right() + 6.0),
+                        "{side} {align} available"
+                    );
+                    assert_eq!(placement.transform_origin().x, 0.0);
+                }
+                other => panic!("unexpected side {other}"),
+            }
+            let expected_align = match align {
+                "start" => PlacementAlign::Start,
+                "center" => PlacementAlign::Center,
+                "end" => PlacementAlign::End,
+                other => panic!("unexpected align {other}"),
+            };
+            assert_eq!(placement.align(), expected_align);
+            if side == "top" || side == "bottom" {
+                let expected_x = match expected_align {
+                    PlacementAlign::Start => anchor.x,
+                    PlacementAlign::Center => anchor.x + 50.0 - 30.0,
+                    PlacementAlign::End => anchor.right() - 60.0,
+                };
+                assert_eq!(rect.x, expected_x, "{side} {align} cross axis");
+                assert_eq!(rect.width, 60.0);
+                assert_eq!(rect.height, 40.0);
+            } else {
+                let expected_y = match expected_align {
+                    PlacementAlign::Start => anchor.y,
+                    PlacementAlign::Center => anchor.y + 15.0 - 20.0,
+                    PlacementAlign::End => anchor.bottom() - 40.0,
+                };
+                assert_eq!(rect.y, expected_y, "{side} {align} cross axis");
+                assert_eq!(rect.width, 60.0);
+                assert_eq!(rect.height, 40.0);
+            }
+        }
+    }
+}
+
+#[test]
+fn an_overlay_flips_to_the_side_with_more_space() {
+    // 触发元素贴近底边：首选 bottom 只剩 4 点，翻到 top。
+    let snapshot = snapshot(vec![element(
+        1,
+        "view",
+        "wrapper",
+        "relative",
+        vec![
+            StyleDeclaration::inline(Property::Width, StyleValue::Length(px(400.0))),
+            StyleDeclaration::inline(Property::Height, StyleValue::Length(px(300.0))),
+        ],
+        Vec::new(),
+        vec![
+            boxed(6, "spacer", "", 100.0, 250.0, Vec::new()),
+            boxed(2, "trigger", "", 100.0, 30.0, Vec::new()),
+            overlay(
+                3,
+                Some(2),
+                placement_attrs("bottom", "start", 4.0),
+                vec![panel(4, 60.0, 40.0)],
+            ),
+        ],
+    )]);
+    let scene = build(&snapshot);
+    let anchor = rect_of(&scene, 2);
+    let rect = rect_of(&scene, 3);
+    let placement = placement_of(&scene, 3);
+    assert_eq!(placement.side(), PlacementSide::Top);
+    assert!(placement.flipped());
+    assert_eq!(rect.y, anchor.y - 4.0 - 40.0);
+    assert_eq!(rect.x, anchor.x.max(8.0));
+    assert_eq!(placement.available_height(), anchor.y - 4.0 - 8.0);
+}
+
+#[test]
+fn a_cross_axis_overflow_shifts_inside_the_safe_margin() {
+    // 触发元素在右侧：start 对齐会让 overlay 越过右边距，沿 x 轴 shift。
+    let snapshot = snapshot(vec![element(
+        1,
+        "view",
+        "wrapper",
+        "relative",
+        vec![
+            StyleDeclaration::inline(Property::Width, StyleValue::Length(px(400.0))),
+            StyleDeclaration::inline(Property::Height, StyleValue::Length(px(300.0))),
+        ],
+        Vec::new(),
+        vec![
+            boxed(2, "trigger", "self-end", 100.0, 30.0, Vec::new()),
+            overlay(
+                3,
+                Some(2),
+                placement_attrs("bottom", "start", 0.0),
+                vec![panel(4, 120.0, 80.0)],
+            ),
+        ],
+    )]);
+    let scene = build(&snapshot);
+    let anchor = rect_of(&scene, 2);
+    assert_eq!(
+        anchor.x, 300.0,
+        "self-end puts the trigger at the right edge"
+    );
+    let rect = rect_of(&scene, 3);
+    assert_eq!(rect.x, 400.0 - 8.0 - 120.0);
+    assert_eq!(rect.y, anchor.bottom());
+    let placement = placement_of(&scene, 3);
+    assert_eq!(placement.side(), PlacementSide::Bottom);
+    assert!(placement.clamped());
+    assert!(!placement.flipped());
+}
+
+#[test]
+fn max_height_clamps_to_the_side_and_limits_hit_testing() {
+    // 内容 400 点高、viewport 只有 300：主轴夹到该侧可用空间。
+    let snapshot = snapshot(vec![page(
+        2,
+        "trigger",
+        Vec::new(),
+        vec![overlay(
+            3,
+            Some(2),
+            placement_attrs("bottom", "start", 0.0),
+            vec![panel(4, 50.0, 400.0)],
+        )],
+    )]);
+    let scene = build(&snapshot);
+    let anchor = rect_of(&scene, 2);
+    let rect = rect_of(&scene, 3);
+    let placement = placement_of(&scene, 3);
+    let available = 300.0 - 8.0 - anchor.bottom();
+    assert_eq!(placement.side(), PlacementSide::Bottom);
+    assert_eq!(rect.height, available);
+    assert_eq!(rect.y, anchor.bottom());
+    assert!(placement.clamped());
+    assert_eq!(placement.available_height(), available);
+    assert_eq!(
+        rect.bottom(),
+        300.0 - 8.0,
+        "the clamped overlay ends at the safe margin"
+    );
+    // 内容与最终矩形相交的部分仍参与绘制；命中按最终矩形裁剪，矩形之外
+    // 不再命中内容（逐层裁剪与内部滚动属于后续滚动容器契约）。
+    assert!(
+        scene
+            .visible_elements()
+            .any(|element| element.id() == node(4)),
+        "the overflowing panel still intersects the visible clip"
+    );
+    let below = Point::new(rect.x + 10.0, rect.bottom() + 4.0);
+    assert!(below.y < 300.0);
+    assert_eq!(hit_slot(&scene, below), Some(1));
+    assert_eq!(
+        hit_slot(&scene, Point::new(rect.x + 10.0, rect.bottom() - 4.0)),
+        Some(4)
+    );
+}
+
+#[test]
+fn a_virtual_anchor_uses_window_logical_coordinates() {
+    let point_attrs = vec![
+        text_attr("side", "bottom"),
+        text_attr("align", "center"),
+        text_attr("offset", "5"),
+        text_attr("anchor-x", "200"),
+        text_attr("anchor-y", "100"),
+    ];
+    let anchored = snapshot(vec![page(
+        2,
+        "trigger",
+        Vec::new(),
+        vec![overlay(3, None, point_attrs, vec![panel(4, 60.0, 40.0)])],
+    )]);
+    let scene = build(&anchored);
+    let rect = rect_of(&scene, 3);
+    assert_eq!(rect, Rect::new(170.0, 105.0, 60.0, 40.0));
+    let placement = placement_of(&scene, 3);
+    assert_eq!(
+        placement.anchor_rect(),
+        Some(Rect::new(200.0, 100.0, 0.0, 0.0))
+    );
+    assert!(placement.anchor_visible());
+    assert_eq!(placement.side(), PlacementSide::Bottom);
+    assert_eq!(placement.align(), PlacementAlign::Center);
+
+    // 点滚出 viewport 时锚点不可见；overlay 仍夹在安全边距内。
+    let offscreen = vec![
+        text_attr("side", "bottom"),
+        text_attr("anchor-x", "200"),
+        text_attr("anchor-y", "340"),
+    ];
+    let offscreen = snapshot(vec![page(
+        2,
+        "trigger",
+        Vec::new(),
+        vec![overlay(3, None, offscreen, vec![panel(4, 60.0, 40.0)])],
+    )]);
+    let scene = build(&offscreen);
+    let placement = placement_of(&scene, 3);
+    assert!(!placement.anchor_visible());
+    assert!(placement.flipped());
+    assert!(placement.clamped());
+    let rect = rect_of(&scene, 3);
+    assert_eq!(rect.y, 300.0 - 8.0 - 40.0);
+    assert!(rect.bottom() <= 300.0 - 8.0);
+}
+
+#[test]
+fn an_overlay_follows_its_anchor_across_scroll_and_reports_visibility() {
+    let snapshot = snapshot(vec![element(
+        1,
+        "view",
+        "wrapper",
+        "relative",
+        vec![
+            StyleDeclaration::inline(Property::Width, StyleValue::Length(px(400.0))),
+            StyleDeclaration::inline(Property::Height, StyleValue::Length(px(600.0))),
+        ],
+        Vec::new(),
+        vec![
+            boxed(2, "trigger", "", 100.0, 30.0, Vec::new()),
+            overlay(
+                3,
+                Some(2),
+                placement_attrs("bottom", "start", 4.0),
+                vec![panel(4, 60.0, 40.0)],
+            ),
+        ],
+    )]);
+    let top = build(&snapshot);
+    let scrolled = build_env(&snapshot, SceneEnv::default().with_scroll_offset(20));
+    assert_eq!(scrolled.scroll_offset(), 20);
+    let top_anchor = rect_of(&top, 2);
+    let scrolled_anchor = rect_of(&scrolled, 2);
+    assert_eq!(scrolled_anchor.y, top_anchor.y - 20.0);
+    assert_eq!(rect_of(&scrolled, 3).y, rect_of(&top, 3).y - 20.0);
+    assert!(placement_of(&scrolled, 3).anchor_visible());
+
+    let hidden = build_env(&snapshot, SceneEnv::default().with_scroll_offset(100_000));
+    assert_eq!(hidden.scroll_offset(), hidden.max_scroll_offset());
+    let placement = placement_of(&hidden, 3);
+    assert!(!placement.anchor_visible(), "the anchor scrolled away");
+    let rect = rect_of(&hidden, 3);
+    assert_eq!(rect.y, 8.0, "the overlay stays inside the safe margin");
+    assert!(placement.clamped());
+}
+
+#[test]
+fn nested_overlays_stack_in_logical_order_and_keep_parentage() {
+    let snapshot = snapshot(vec![page(
+        2,
+        "trigger",
+        Vec::new(),
+        vec![overlay(
+            3,
+            Some(2),
+            placement_attrs("bottom", "start", 2.0),
+            vec![
+                boxed(4, "inner-trigger", "", 50.0, 20.0, Vec::new()),
+                overlay(
+                    5,
+                    Some(4),
+                    placement_attrs("right", "start", 2.0),
+                    vec![panel(6, 40.0, 25.0)],
+                ),
+            ],
+        )],
+    )]);
+    let scene = build(&snapshot);
+    let outer = rect_of(&scene, 3);
+    let inner_anchor = rect_of(&scene, 4);
+    let inner = rect_of(&scene, 5);
+    assert_eq!(outer.width, 50.0);
+    assert_eq!(inner_anchor, Rect::new(outer.x, outer.y, 50.0, 20.0));
+    assert_eq!(
+        inner,
+        Rect::new(inner_anchor.right() + 2.0, inner_anchor.y, 40.0, 25.0)
+    );
+    assert_eq!(placement_of(&scene, 5).side(), PlacementSide::Right);
+    assert_eq!(
+        paint_slots(&scene)
+            .into_iter()
+            .filter(|slot| [3, 4, 5, 6].contains(slot))
+            .collect::<Vec<_>>(),
+        vec![3, 4, 5, 6],
+        "the nested overlay is emitted after its parent"
+    );
+    assert_eq!(
+        hit_slot(&scene, Point::new(inner.x + 2.0, inner.y + 2.0)),
+        Some(6),
+        "the innermost panel is hit first"
+    );
+    let tree = accessibility::build(&snapshot, &scene, "window", true);
+    let index_of = |slot: u32| {
+        tree.iter()
+            .position(|accessible| accessible.node_id() == Some(node(slot)))
+            .unwrap_or_else(|| panic!("slot {slot} is not accessible"))
+    };
+    assert_eq!(
+        tree.node(node(5)).expect("inner overlay").parent_index(),
+        Some(index_of(3))
+    );
+    assert_eq!(
+        tree.node(node(6)).expect("inner panel").parent_index(),
+        Some(index_of(5))
+    );
+    assert_eq!(
+        tree.node(node(4)).expect("inner trigger").parent_index(),
+        Some(index_of(3))
+    );
+}
+
+#[test]
+fn a_closed_overlay_does_not_enter_paint_hit_or_accessibility() {
+    let mut attrs = placement_attrs("bottom", "start", 0.0);
+    attrs.push(bool_attr("open", false));
+    let closed = snapshot(vec![page(
+        2,
+        "trigger",
+        Vec::new(),
+        vec![overlay(3, Some(2), attrs, vec![panel(4, 60.0, 40.0)])],
+    )]);
+    let scene = build(&closed);
+    assert!(scene.node(node(3)).is_none());
+    assert!(scene.node(node(4)).is_none());
+    assert!(scene.placement(node(3)).is_none());
+    assert_eq!(
+        hit_slot(&scene, Point::new(10.0, 40.0)),
+        Some(1),
+        "the closed overlay contributes no hit target"
+    );
+    let tree = accessibility::build(&closed, &scene, "window", true);
+    assert!(tree.node(node(3)).is_none());
+    assert!(tree.node(node(4)).is_none());
+
+    // 显式 open = true 与缺省相同。
+    let mut open = placement_attrs("bottom", "start", 0.0);
+    open.push(bool_attr("open", true));
+    let snapshot = snapshot(vec![page(
+        2,
+        "trigger",
+        Vec::new(),
+        vec![overlay(3, Some(2), open, vec![panel(4, 60.0, 40.0)])],
+    )]);
+    let scene = build(&snapshot);
+    assert!(scene.node(node(3)).is_some());
+}
+
+#[test]
+fn invalid_placement_inputs_fail_explicitly() {
+    let scene_error = |overlay: SnapshotNode| {
+        let snapshot = snapshot(vec![page(2, "trigger", Vec::new(), vec![overlay])]);
+        Scene::build(&snapshot, viewport()).expect_err("invalid overlay placement")
+    };
+    let error = scene_error(overlay(
+        3,
+        Some(2),
+        vec![text_attr("side", "diagonal")],
+        vec![panel(4, 10.0, 10.0)],
+    ));
+    assert!(
+        matches!(error, SceneError::InvalidPlacement { node, .. } if node == self::node(3)),
+        "unexpected error: {error:?}"
+    );
+
+    let error = scene_error(overlay(
+        3,
+        None,
+        vec![text_attr("anchor-x", "10")],
+        vec![panel(4, 10.0, 10.0)],
+    ));
+    assert!(
+        matches!(error, SceneError::InvalidPlacement { node, .. } if node == self::node(3)),
+        "an unpaired virtual coordinate is rejected: {error:?}"
+    );
+
+    let error = scene_error(overlay(
+        3,
+        Some(2),
+        vec![text_attr("anchor-x", "10"), text_attr("anchor-y", "10")],
+        vec![panel(4, 10.0, 10.0)],
+    ));
+    assert!(
+        matches!(error, SceneError::InvalidPlacement { node, .. } if node == self::node(3)),
+        "a relation and a virtual point are mutually exclusive: {error:?}"
+    );
+
+    let error = scene_error(overlay(
+        3,
+        Some(999),
+        placement_attrs("bottom", "start", 0.0),
+        vec![panel(4, 10.0, 10.0)],
+    ));
+    assert!(
+        matches!(error, SceneError::MissingAnchor { node, anchor } if node == self::node(3) && anchor == self::node(999)),
+        "unexpected error: {error:?}"
+    );
+
+    // 放置键只属于 overlay；其他 intrinsic 上的同名属性仍是显式错误。
+    let attrs = vec![text_attr("side", "top")];
+    let snapshot = snapshot(vec![element(
+        1,
+        "view",
+        "wrapper",
+        "relative",
+        vec![
+            StyleDeclaration::inline(Property::Width, StyleValue::Length(px(400.0))),
+            StyleDeclaration::inline(Property::Height, StyleValue::Length(px(300.0))),
+        ],
+        attrs,
+        Vec::new(),
+    )]);
+    let error = Scene::build(&snapshot, viewport()).expect_err("side on a view");
+    assert!(
+        matches!(
+            error,
+            SceneError::UnsupportedAttribute {
+                node: _,
+                name: "side"
+            }
+        ),
+        "unexpected error: {error:?}"
+    );
+}
+
+#[test]
+fn moving_the_anchor_damages_the_old_and_new_overlay_rects() {
+    let make = |revision: u64, spacer: f32| {
+        snapshot_rev(
+            revision,
+            vec![element(
+                1,
+                "view",
+                "wrapper",
+                "relative",
+                vec![
+                    StyleDeclaration::inline(Property::Width, StyleValue::Length(px(400.0))),
+                    StyleDeclaration::inline(Property::Height, StyleValue::Length(px(300.0))),
+                ],
+                Vec::new(),
+                vec![
+                    boxed(6, "spacer", "", 100.0, spacer, Vec::new()),
+                    boxed(2, "trigger", "", 100.0, 30.0, Vec::new()),
+                    overlay(
+                        3,
+                        Some(2),
+                        placement_attrs("bottom", "start", 0.0),
+                        vec![panel(4, 60.0, 40.0)],
+                    ),
+                ],
+            )],
+        )
+    };
+    let before = make(1, 0.0);
+    let after = make(2, 60.0);
+    let mut cache = SceneCache::new();
+    let mut paint = PaintCache::new();
+    let env = SceneEnv::default();
+    let paths = InteractionPaths::default();
+    let first = Scene::build_cached(&before, viewport(), &env, &paths, &mut cache)
+        .expect("the first scene");
+    let old_overlay = rect_of(&first, 3);
+    let stats = paint.prepare(&first);
+    assert!(stats.full_rebuild(), "the first frame falls back");
+    paint.commit();
+
+    let delta = PresentationDelta::between(&before, &after).expect("a continuous delta");
+    let second =
+        Scene::build_cached_with_delta(&after, Some(&delta), viewport(), &env, &paths, &mut cache)
+            .expect("the second scene");
+    let new_overlay = rect_of(&second, 3);
+    assert_ne!(old_overlay, new_overlay);
+    let stats = paint.prepare(&second);
+    assert!(
+        !stats.full_rebuild(),
+        "the anchored overlay keeps the delta path"
+    );
+    for rect in [old_overlay, new_overlay] {
+        let probe = Rect::new(rect.x + 2.0, rect.y + 2.0, 2.0, 2.0);
+        assert!(
+            stats.damage().intersects(probe),
+            "damage covers {rect:?}: {:?}",
+            stats.damage().rects()
+        );
+    }
+    paint.commit();
+    // 相同快照再次构建：overlay 记录不变，只有 overlay 重新测量，不产生画面 damage。
+    let third =
+        Scene::build_cached(&after, viewport(), &env, &paths, &mut cache).expect("the third scene");
+    let stats = paint.prepare(&third);
+    assert!(
+        stats.damage().is_empty(),
+        "unchanged overlay placement emits no damage: {:?}",
+        stats.damage().rects()
+    );
+}
+
+#[test]
+fn overlay_geometry_is_logical_and_scale_invariant() {
+    let snapshot = snapshot(vec![page(
+        2,
+        "trigger",
+        Vec::new(),
+        vec![overlay(
+            3,
+            Some(2),
+            placement_attrs("bottom", "end", 4.0),
+            vec![panel(4, 60.0, 40.0)],
+        )],
+    )]);
+    let plain = build_scaled(&snapshot, 1.0);
+    let scaled = build_scaled(&snapshot, 2.0);
+    assert_eq!(rect_of(&plain, 3), rect_of(&scaled, 3));
+    assert_eq!(placement_of(&plain, 3), placement_of(&scaled, 3));
+    let scaled_overlay = rect_of(&scaled, 3);
+    assert_eq!(
+        hit_slot(
+            &scaled,
+            Point::new(scaled_overlay.x + 2.0, scaled_overlay.y + 2.0)
+        ),
+        Some(4)
+    );
+    assert_eq!(scaled.viewport().scale(), 2.0);
+}
+
+#[test]
+fn text_scale_regrows_overlay_content_and_placement() {
+    let snapshot = snapshot(vec![page(
+        2,
+        "trigger",
+        Vec::new(),
+        vec![overlay(
+            3,
+            Some(2),
+            placement_attrs("bottom", "start", 0.0),
+            vec![element(
+                4,
+                "text",
+                "label",
+                "",
+                Vec::new(),
+                Vec::new(),
+                vec![text_node(5, "overlay label")],
+            )],
+        )],
+    )]);
+    let normal = build(&snapshot);
+    let scaled = build_env(&snapshot, SceneEnv::default().with_text_scale_percent(150));
+    let normal_rect = rect_of(&normal, 3);
+    let scaled_rect = rect_of(&scaled, 3);
+    assert!(
+        scaled_rect.width > normal_rect.width,
+        "150% text grows the measured overlay width: {normal_rect:?} -> {scaled_rect:?}"
+    );
+    assert!(scaled_rect.height > normal_rect.height);
+    let placement = placement_of(&scaled, 3);
+    assert_eq!(placement.side(), PlacementSide::Bottom);
+    assert_eq!(placement.anchor_rect(), Some(rect_of(&scaled, 2)));
+    assert_eq!(rect_of(&scaled, 3).y, rect_of(&scaled, 2).bottom());
+}
+
+#[test]
+fn intrinsic_overlays_share_the_overlay_stack_with_promoted_roots() {
+    let snapshot = snapshot(vec![element(
+        1,
+        "view",
+        "wrapper",
+        "relative",
+        vec![
+            StyleDeclaration::inline(Property::Width, StyleValue::Length(px(400.0))),
+            StyleDeclaration::inline(Property::Height, StyleValue::Length(px(300.0))),
+        ],
+        Vec::new(),
+        vec![
+            boxed(6, "trigger", "", 100.0, 30.0, Vec::new()),
+            boxed(
+                2,
+                "promoted",
+                "absolute top-0 left-0",
+                100.0,
+                100.0,
+                Vec::new(),
+            ),
+            overlay(
+                3,
+                Some(6),
+                placement_attrs("bottom", "start", 4.0),
+                vec![panel(4, 80.0, 40.0)],
+            ),
+        ],
+    )]);
+    let scene = build_env(
+        &snapshot,
+        SceneEnv::default().with_overlay_roots(vec![node(2)]),
+    );
+    assert_eq!(
+        paint_slots(&scene)
+            .into_iter()
+            .filter(|slot| [2, 3].contains(slot))
+            .collect::<Vec<_>>(),
+        vec![2, 3],
+        "promoted roots and intrinsic overlays sort in one overlay stack"
+    );
+    assert_eq!(layer_of(&scene, 2), SceneLayer::Overlay);
+    assert_eq!(layer_of(&scene, 3), SceneLayer::Overlay);
+    assert_eq!(
+        hit_slot(&scene, Point::new(10.0, rect_of(&scene, 3).y + 2.0)),
+        Some(4),
+        "the later intrinsic overlay sits above the promoted root"
+    );
+}
+
+#[test]
+fn the_collision_policy_can_keep_the_side_or_ignore_collisions() {
+    let near_bottom = |collision: &str| {
+        let snapshot = snapshot(vec![element(
+            1,
+            "view",
+            "wrapper",
+            "relative",
+            vec![
+                StyleDeclaration::inline(Property::Width, StyleValue::Length(px(400.0))),
+                StyleDeclaration::inline(Property::Height, StyleValue::Length(px(300.0))),
+            ],
+            Vec::new(),
+            vec![
+                boxed(6, "spacer", "", 100.0, 250.0, Vec::new()),
+                boxed(2, "trigger", "", 100.0, 30.0, Vec::new()),
+                overlay(
+                    3,
+                    Some(2),
+                    vec![
+                        text_attr("side", "bottom"),
+                        text_attr("offset", "0"),
+                        text_attr("collision", collision),
+                    ],
+                    vec![panel(4, 60.0, 40.0)],
+                ),
+            ],
+        )]);
+        build(&snapshot)
+    };
+
+    // clamp 保持首选边，把高度限制在该侧可用空间内。
+    let clamped = near_bottom("clamp");
+    let anchor = rect_of(&clamped, 2);
+    let rect = rect_of(&clamped, 3);
+    let placement = placement_of(&clamped, 3);
+    assert_eq!(placement.side(), PlacementSide::Bottom);
+    assert!(!placement.flipped());
+    assert!(placement.clamped());
+    assert_eq!(rect.y, anchor.bottom());
+    assert_eq!(rect.height, 300.0 - 8.0 - anchor.bottom());
+
+    // none 不做翻转或夹取：请求位置原样使用，允许越出视口。
+    let ignored = near_bottom("none");
+    let rect = rect_of(&ignored, 3);
+    let placement = placement_of(&ignored, 3);
+    assert_eq!(placement.side(), PlacementSide::Bottom);
+    assert!(!placement.flipped());
+    assert!(!placement.clamped());
+    assert!(rect.bottom() > 300.0 - 8.0);
+}
+
+#[test]
+fn an_unanchored_overlay_is_a_static_floating_panel() {
+    let snapshot = snapshot(vec![page(
+        2,
+        "trigger",
+        Vec::new(),
+        vec![overlay(
+            3,
+            None,
+            vec![text_attr("offset", "12")],
+            vec![panel(4, 70.0, 30.0)],
+        )],
+    )]);
+    let scene = build(&snapshot);
+    assert_eq!(rect_of(&scene, 3), Rect::new(8.0, 8.0, 70.0, 30.0));
+    let placement = placement_of(&scene, 3);
+    assert_eq!(placement.anchor_rect(), None);
+    assert!(placement.anchor_visible());
+    assert!(!placement.flipped());
+    assert_eq!(placement.available_width(), 384.0);
+    assert_eq!(placement.available_height(), 284.0);
+}
+
+#[test]
+fn declared_max_size_constrains_the_overlay_measurement() {
+    let snapshot = snapshot(vec![page(
+        2,
+        "trigger",
+        Vec::new(),
+        vec![element(
+            3,
+            "overlay",
+            "overlay",
+            "max-w-12 max-h-8",
+            Vec::new(),
+            placement_attrs("bottom", "start", 0.0),
+            vec![panel(4, 200.0, 200.0)],
+        )],
+    )]);
+    let scene = build(&snapshot);
+    let rect = rect_of(&scene, 3);
+    assert_eq!(rect.width, 48.0, "max-w-12 caps the measured width");
+    assert_eq!(rect.height, 32.0, "max-h-8 caps the measured height");
+    assert_eq!(placement_of(&scene, 3).side(), PlacementSide::Bottom);
+}

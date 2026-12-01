@@ -1,9 +1,9 @@
 //! 从 presentation snapshot 构建平台无关的场景。
 //!
 //! 子模块按职责拆分：`build` 构建 Taffy 树与样式输入，`layout` 完成重排并发射
-//! 元素几何，`style` 解析 intrinsic 与声明，`stacking` 决定同级 z 顺序与
-//! overlay 层的提升，`interaction` 携带宿主交互环境，`view` 跟踪每个树的呈现
-//! 视图。
+//! 元素几何，`style` 解析 intrinsic 与声明，`overlay` 测量并放置 `overlay`
+//! intrinsic，`stacking` 决定同级 z 顺序与 overlay 层的提升，`interaction`
+//! 携带宿主交互环境，`view` 跟踪每个树的呈现视图。
 //!
 //! 场景元素按绘制顺序排列：页面内容层在前，由 z-index 排序的子树在后；
 //! 窗口 overlay 层最后发射，因此绘制覆盖页面内容、反向命中先于页面内容。
@@ -14,6 +14,7 @@ mod damage;
 mod error;
 mod interaction;
 mod layout;
+mod overlay;
 mod placement;
 mod retained;
 mod stacking;
@@ -24,6 +25,7 @@ pub use damage::Damage;
 pub(crate) use damage::translated;
 pub use error::SceneError;
 pub use interaction::{InteractionPaths, SceneEnv};
+pub use overlay::ResolvedPlacement;
 pub use placement::{AnchorAlign, AnchorSide, PhysicalAlign, PhysicalSide};
 pub use stacking::SceneLayer;
 pub use style::ResolvedStyle;
@@ -100,6 +102,9 @@ pub struct SceneElement {
     focused: bool,
     text: Vec<TextRun>,
     caret_stops: Option<Vec<CaretStop>>,
+    placement: Option<ResolvedPlacement>,
+    /// intrinsic overlay 子树的最终裁剪矩形；页面内容为 `None`。
+    clip: Option<Rect>,
 }
 
 /// 显示文本的一个字符边界；`value_index` 已换算回编辑器的字符偏移。
@@ -143,6 +148,18 @@ impl SceneElement {
     /// 元素最终进入的窗口层；overlay 根的整棵子树都是 [`SceneLayer::Overlay`]。
     pub const fn layer(&self) -> SceneLayer {
         self.layer
+    }
+
+    /// overlay 根的解析放置；其他元素为 `None`。
+    ///
+    /// 矩形与 [`SceneElement::rect`] 一致；本值补充放置边、对齐、锚点矩形、
+    /// 可用尺寸与 transform origin，供样式、动画与行为层读取。
+    pub const fn placement(&self) -> Option<ResolvedPlacement> {
+        self.placement
+    }
+
+    pub(super) const fn set_placement(&mut self, placement: ResolvedPlacement) {
+        self.placement = Some(placement);
     }
 
     /// 该元素在快照中是否 disabled。
@@ -458,6 +475,12 @@ impl LayoutStats {
     pub const fn full_rebuilds(self) -> u32 {
         self.full_rebuilds
     }
+
+    /// 把每次构建都会重新测量的 overlay 节点并入重算数。
+    pub(super) const fn with_overlay_nodes(mut self, nodes: u64) -> Self {
+        self.nodes_recomputed += nodes;
+        self
+    }
 }
 
 /// 一棵树的文本整形与保留布局缓存。
@@ -750,10 +773,16 @@ impl Scene {
         self.elements.iter().find(|element| element.id == id)
     }
 
+    /// 某个 overlay 根的解析放置；其他节点或关闭的 overlay 返回 `None`。
+    pub fn placement(&self, id: NodeId) -> Option<ResolvedPlacement> {
+        self.node(id).and_then(SceneElement::placement)
+    }
+
     /// 与视口相交的元素，按与 [`Scene::elements`] 相同的绘制顺序。
     ///
-    /// 离屏元素只存在于 [`Scene::elements`]；剔除只按视口谓词过滤，不改变
-    /// 顺序。索引在场景构建时一次算好，绘制与命中都不再扫描全部已提交元素。
+    /// 离屏元素只存在于 [`Scene::elements`]；剔除按视口与 overlay 最终矩形
+    /// 的交集过滤，不改变顺序。索引在场景构建时一次算好，绘制与命中都不再
+    /// 扫描全部已提交元素。
     pub fn visible_elements(&self) -> impl Iterator<Item = &SceneElement> {
         self.visible
             .iter()
@@ -794,7 +823,8 @@ impl Scene {
     /// 命中沿 [`Scene::visible_elements`] 的反向进行，与绘制共用同一顺序和
     /// 半开区间。`point` 是场景坐标；视口外的点始终返回 `None`，即使平移后
     /// 的内容几何覆盖该点。视口内的点只可能落在与视口相交的元素上，因此
-    /// 只扫描可见索引，结果与全量反向扫描一致。
+    /// 只扫描可见索引，结果与全量反向扫描一致。intrinsic overlay 子树的
+    /// 命中同时受父 overlay 最终矩形限制，超出限制的溢出内容不可命中。
     pub fn hit_test(&self, point: Point) -> Option<NodeId> {
         let viewport = Rect::new(0.0, 0.0, self.viewport.width(), self.viewport.height());
         if !viewport.contains(point) {
@@ -804,7 +834,9 @@ impl Scene {
             .iter()
             .rev()
             .map(|index| &self.elements[*index as usize])
-            .find(|element| element.rect.contains(point))
+            .find(|element| {
+                element.rect.contains(point) && element.clip.is_none_or(|clip| clip.contains(point))
+            })
             .map(SceneElement::id)
     }
 

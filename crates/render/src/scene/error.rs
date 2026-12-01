@@ -59,6 +59,23 @@ pub enum SceneError {
     },
     /// 快照顶层直接包含裸文本；它没有 Node ID，不能成为场景元素。
     BareRootText,
+    /// overlay 的放置意图或放置相关属性无法解析。
+    InvalidPlacement {
+        /// 携带无效放置意图的 overlay 元素。
+        node: NodeId,
+        /// 具体拒绝原因。
+        reason: String,
+    },
+    /// overlay 声明的锚点不是本场景里的已提交元素。
+    ///
+    /// 运行时构建快照时不会发布已卸载目标的锚点关系；手工快照或指向关闭
+    /// overlay 内部的目标会显式失败，而不是退回相邻元素或默认位置。
+    MissingAnchor {
+        /// 声明锚点的 overlay 元素。
+        node: NodeId,
+        /// 找不到的锚点目标。
+        anchor: NodeId,
+    },
     /// Taffy 无法完成布局。
     Layout {
         /// Taffy 给出的错误描述。
@@ -104,6 +121,15 @@ impl fmt::Display for SceneError {
             }
             Self::BareRootText => {
                 f.write_str("a top-level text node has no Node ID and cannot enter a scene")
+            }
+            Self::InvalidPlacement { node, reason } => {
+                write!(f, "{node:?} has an invalid overlay placement: {reason}")
+            }
+            Self::MissingAnchor { node, anchor } => {
+                write!(
+                    f,
+                    "{node:?} is anchored to {anchor:?}, which is not a committed element of this scene"
+                )
             }
             Self::Layout { message } => write!(f, "scene layout failed: {message}"),
         }

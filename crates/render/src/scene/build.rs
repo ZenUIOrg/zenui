@@ -18,8 +18,8 @@ use zenui_style::vocabulary::Role;
 use crate::SceneError;
 use crate::layout::geometry::Viewport;
 use crate::layout::{
-    button_style, checkbox_style, container_style, input_style, layout_error, root_style,
-    text_container_style, text_leaf_style, with_grow,
+    button_style, checkbox_style, container_style, input_style, layout_error, overlay_style,
+    root_style, text_container_style, text_leaf_style, with_grow,
 };
 use crate::text::TextContext;
 
@@ -32,6 +32,17 @@ use super::style::{ElementState, Intrinsic, ResolvedStyle, resolve_style};
 /// 因此显式报错而不是静默丢弃。角色、名称、状态、方向、层级、值范围与关系
 /// 不进入属性列表，场景从 `SnapshotSemantics` 读取。
 const SUPPORTED_ATTRS: &[&str] = &["value", "checked", "disabled", "id", "type"];
+
+/// 只有 `overlay` intrinsic 接受的数据属性；放置键落在快照属性列表里。
+pub(super) const OVERLAY_ATTRS: &[&str] = &[
+    "open",
+    "side",
+    "align",
+    "offset",
+    "collision",
+    "anchor-x",
+    "anchor-y",
+];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Kind {
@@ -65,12 +76,16 @@ pub(super) fn element_layout(
             tag: element.tag(),
         })?;
     for attr in element.attrs() {
-        if !SUPPORTED_ATTRS.contains(&attr.name()) {
-            return Err(SceneError::UnsupportedAttribute {
-                node: element.id(),
-                name: attr.name(),
-            });
+        if SUPPORTED_ATTRS.contains(&attr.name()) {
+            continue;
         }
+        if intrinsic == Intrinsic::Overlay && OVERLAY_ATTRS.contains(&attr.name()) {
+            continue;
+        }
+        return Err(SceneError::UnsupportedAttribute {
+            node: element.id(),
+            name: attr.name(),
+        });
     }
     if intrinsic.is_leaf() && element.child_count() != 0 {
         return Err(SceneError::UnsupportedContent {
@@ -89,6 +104,7 @@ pub(super) fn element_layout(
         Intrinsic::Button => button_style(),
         Intrinsic::Text => text_container_style(),
         Intrinsic::View | Intrinsic::Form => container_style(row, main),
+        Intrinsic::Overlay => overlay_style(),
     };
     // 条件读取类型化三态语义，不重新解析属性字符串；手工快照没有类型化
     // 状态时按缺省处理。
@@ -132,6 +148,13 @@ pub(super) fn element_layout(
     })
 }
 
+/// 一个在逻辑树中声明、但不进入页面 Taffy 流的 overlay 根。
+#[derive(Clone, Copy, Debug)]
+pub(super) struct OverlayRoot {
+    pub(super) key: PresentationKey,
+    pub(super) node: TaffyNodeId,
+}
+
 /// 全量构建的 Taffy 树；结果交给 `RetainedLayout` 成为下一轮保留状态。
 pub(super) struct Builder<'a> {
     pub(super) snapshot: &'a PresentationSnapshot,
@@ -142,6 +165,13 @@ pub(super) struct Builder<'a> {
     pub(super) nodes: HashMap<PresentationKey, TaffyNodeId>,
     /// Taffy 节点 → 布局输入与上次解析结果；合成根不在其中。
     pub(super) meta: HashMap<TaffyNodeId, NodeMeta>,
+    /// 与页面根断开的 overlay 子树根；成员资格供层叠与发射查询。
+    pub(super) overlays: Vec<OverlayRoot>,
+}
+
+/// 元素是否是 overlay intrinsic；调用方据此把子树从页面流中摘出。
+pub(super) fn is_overlay_element(element: &SnapshotElement) -> bool {
+    Intrinsic::from_tag(element.tag()) == Some(Intrinsic::Overlay)
 }
 
 impl<'a> Builder<'a> {
@@ -157,6 +187,7 @@ impl<'a> Builder<'a> {
             tree: TaffyTree::new(),
             nodes: HashMap::new(),
             meta: HashMap::new(),
+            overlays: Vec::new(),
         }
     }
 
@@ -165,6 +196,13 @@ impl<'a> Builder<'a> {
         let mut roots = Vec::new();
         for root in self.snapshot.roots() {
             match root {
+                SnapshotNode::Element(element) if is_overlay_element(element) => {
+                    let node = self.build_element(element, false)?;
+                    self.overlays.push(OverlayRoot {
+                        key: element.key(),
+                        node,
+                    });
+                }
                 SnapshotNode::Element(element) => roots.push(self.build_element(element, true)?),
                 SnapshotNode::Text(_) => return Err(SceneError::BareRootText),
             }
@@ -192,7 +230,11 @@ impl<'a> Builder<'a> {
                 .tree
                 .new_leaf(layout.style.clone())
                 .map_err(layout_error)?,
-            Intrinsic::Button | Intrinsic::Text | Intrinsic::View | Intrinsic::Form => {
+            Intrinsic::Button
+            | Intrinsic::Text
+            | Intrinsic::View
+            | Intrinsic::Form
+            | Intrinsic::Overlay => {
                 self.container(element, layout.style.clone(), layout.resolved)?
             }
         };
@@ -224,6 +266,14 @@ impl<'a> Builder<'a> {
         let mut children = Vec::new();
         for child in element.children() {
             match child {
+                SnapshotNode::Element(element) if is_overlay_element(element) => {
+                    // overlay 子树的布局坐标由放置决定，不属于父级的 Taffy 流。
+                    let node = self.build_element(element, false)?;
+                    self.overlays.push(OverlayRoot {
+                        key: element.key(),
+                        node,
+                    });
+                }
                 SnapshotNode::Element(element) => {
                     children.push(self.build_element(element, false)?)
                 }
