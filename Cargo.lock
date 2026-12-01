@@ -2542,6 +2542,15 @@ name = "zenui-style"
 version = "0.1.0"
 
 [[package]]
+name = "zenui-test"
+version = "0.1.0"
+dependencies = [
+ "zenui",
+ "zenui-host",
+ "zenui-render",
+]
+
+[[package]]
 name = "zenui-test-support"
 version = "0.1.0"
 dependencies = [

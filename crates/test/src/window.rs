@@ -1,0 +1,188 @@
+//! 单棵树上的测试视图。
+//!
+//! `TestWindow` 借用 `TestApp`，不拥有窗口或树状态；读操作总从当前已提交
+//! 快照取值，注入操作完成后结算窗口与会话请求。
+
+use zenui::presentation::{NodeId, PresentationSnapshot};
+use zenui::view::Key;
+use zenui::{Intent, Modifiers, TurnReport, WindowCtx};
+
+use crate::{LookupError, TestApp, TestError, TestNode, TestTree};
+
+/// 一棵树的测试视图。
+///
+/// 窗口视图覆盖目录窗口树；根视图覆盖 headless 根树。窗口专属方法在根视图
+/// 上返回 [`TestError::NotAWindow`]。
+pub struct TestWindow<'a> {
+    app: &'a mut TestApp,
+    target: TreeTarget,
+}
+
+#[derive(Clone, Copy)]
+enum TreeTarget {
+    Root,
+    Window(WindowCtx),
+}
+
+impl<'a> TestWindow<'a> {
+    pub(crate) fn new(app: &'a mut TestApp, window: WindowCtx) -> Self {
+        Self {
+            app,
+            target: TreeTarget::Window(window),
+        }
+    }
+
+    pub(crate) fn root(app: &'a mut TestApp) -> Self {
+        Self {
+            app,
+            target: TreeTarget::Root,
+        }
+    }
+
+    /// 窗口身份；根视图返回 `None`。
+    pub fn window(&self) -> Option<WindowCtx> {
+        match self.target {
+            TreeTarget::Root => None,
+            TreeTarget::Window(window) => Some(window),
+        }
+    }
+
+    /// 当前已提交快照。
+    pub fn snapshot(&self) -> Result<PresentationSnapshot, TestError> {
+        match self.target {
+            TreeTarget::Root => self.app.runtime().presentation().map_err(TestError::Mount),
+            TreeTarget::Window(window) => self
+                .app
+                .runtime()
+                .presentation_of(window)
+                .map_err(TestError::Window),
+        }
+    }
+
+    /// 当前已提交呈现的结构投影。
+    pub fn tree(&self) -> Result<TestTree, TestError> {
+        Ok(TestTree::from_snapshot(&self.snapshot()?))
+    }
+
+    /// 按 `aria:label` 查找唯一节点。
+    pub fn node(&self, label: &str) -> Result<TestNode, TestError> {
+        let tree = self.tree()?;
+        let nodes = tree.nodes(label);
+        match nodes.len() {
+            0 => Err(LookupError::NotFound(label.to_owned()).into()),
+            1 => Ok(nodes[0].clone()),
+            count => Err(LookupError::Ambiguous {
+                label: label.to_owned(),
+                count,
+            }
+            .into()),
+        }
+    }
+
+    /// 按 `aria:label` 收集全部节点。
+    pub fn nodes(&self, label: &str) -> Result<Vec<TestNode>, TestError> {
+        let tree = self.tree()?;
+        let nodes: Vec<TestNode> = tree.nodes(label).into_iter().cloned().collect();
+        if nodes.is_empty() {
+            return Err(LookupError::NotFound(label.to_owned()).into());
+        }
+        Ok(nodes)
+    }
+
+    /// 节点的直接可见文本；标签不存在时拒绝。
+    pub fn text(&self, label: &str) -> Result<String, TestError> {
+        Ok(self.node(label)?.text)
+    }
+
+    /// 文本输入的已提交 `value`；不是文本输入时返回 `None`。
+    pub fn value(&self, label: &str) -> Result<Option<String>, TestError> {
+        Ok(self.node(label)?.value)
+    }
+
+    /// 路由一次指针点击（closest-wins），然后结算窗口/会话请求。
+    pub fn click(&mut self, label: &str) -> Result<TurnReport, TestError> {
+        let node = self.find_node(label)?;
+        let report = self.app.runtime_mut().activate_node(node);
+        self.finish(report)
+    }
+
+    /// 向文本输入插入一段文本；每次调用恰好一次 `on:input`。
+    pub fn type_text(&mut self, label: &str, text: &str) -> Result<TurnReport, TestError> {
+        let node = self.find_node(label)?;
+        let report = self.app.runtime_mut().type_text_node(node, text);
+        self.finish(report)
+    }
+
+    /// 聚焦一个元素。
+    pub fn focus(&mut self, label: &str) -> Result<TurnReport, TestError> {
+        let node = self.find_node(label)?;
+        let report = self.app.runtime_mut().focus_node(node);
+        self.finish(report)
+    }
+
+    /// 请求关闭当前窗口，并结算关闭确认与会话请求。
+    pub fn request_close(&mut self) -> Result<(), TestError> {
+        let window = self.require_window()?;
+        self.app.runtime_mut().request_close(window)?;
+        self.app.settle()
+    }
+
+    /// 直接关闭当前窗口（不经过关闭确认），并结算窗口/会话请求。
+    pub fn close_now(&mut self) -> Result<(), TestError> {
+        let window = self.require_window()?;
+        self.app.runtime_mut().close_window(window)?;
+        self.app.settle()
+    }
+
+    /// 向当前焦点节点派发 keydown；没有焦点时窗口目标回退到窗口根。
+    pub fn key(&mut self, key: Key, modifiers: Modifiers) -> Result<TurnReport, TestError> {
+        let snapshot = self.snapshot()?;
+        let intent = match (self.target, snapshot.focus()) {
+            (_, Some(node)) => Intent::keydown(node, key, modifiers),
+            (TreeTarget::Window(window), None) => Intent::keydown_window(window, key, modifiers),
+            (TreeTarget::Root, None) => return Err(TestError::NoFocus),
+        };
+        let report = self.app.runtime_mut().dispatch_intent(intent);
+        self.finish(report)
+    }
+
+    fn require_window(&self) -> Result<WindowCtx, TestError> {
+        match self.target {
+            TreeTarget::Root => Err(TestError::NotAWindow),
+            TreeTarget::Window(window) => Ok(window),
+        }
+    }
+
+    fn find_node(&self, label: &str) -> Result<NodeId, TestError> {
+        let snapshot = self.snapshot()?;
+        let mut matches = snapshot
+            .elements()
+            .filter(|element| element.label() == Some(label));
+        let first = matches.next();
+        let second = matches.next();
+        match (first, second) {
+            (None, _) => Err(LookupError::NotFound(label.to_owned()).into()),
+            (Some(element), None) => Ok(element.id()),
+            (Some(_), Some(_)) => {
+                let count = snapshot
+                    .elements()
+                    .filter(|element| element.label() == Some(label))
+                    .count();
+                Err(LookupError::Ambiguous {
+                    label: label.to_owned(),
+                    count,
+                }
+                .into())
+            }
+        }
+    }
+
+    fn finish(
+        &mut self,
+        report: Result<TurnReport, zenui::DispatchError>,
+    ) -> Result<TurnReport, TestError> {
+        let report = report?;
+        self.app.settle()?;
+        Ok(report)
+    }
+}

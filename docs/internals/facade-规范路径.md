@@ -49,10 +49,10 @@ facade 不再转发 `zenui-runtime` 的实现模块：`dispatch`、`file_dialog`
 | Tier | crate | 定位 |
 |---|---|---|
 | 1（稳定） | `zenui`、`zenui-windows`、`zenui-macro`、`zenui-style` | SDK 公共面；提供 semver、文档与 prelude |
-| 2（进阶入口） | `zenui-render`、`zenui-host`、`zenui-presentation` | 自定义渲染器/宿主的契约；semver，但演进更快 |
+| 2（进阶入口） | `zenui-render`、`zenui-host`、`zenui-presentation`、`zenui-test` | 自定义渲染器、宿主与公共测试宿主的契约；semver，但演进更快 |
 | 3（实现细节） | `zenui-core`、`zenui-view`、`zenui-runtime` | 通过 facade 使用；直接依赖不承诺路径稳定 |
 
-Tier 2/3 的 crate 是 facade 的实现来源，不是 facade 的文档入口。1.0 之前全部 crate 保持 `publish = false`。
+Tier 2/3 的 crate 是 facade 的实现来源，不是 facade 的文档入口；`zenui-test` 是独立测试宿主，经 `zenui` facade 驱动同一个 `Runtime`，不加入 facade。1.0 之前全部 crate 保持 `publish = false`。
 
 ## 验证
 

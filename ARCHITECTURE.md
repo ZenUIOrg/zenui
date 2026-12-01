@@ -12,6 +12,9 @@ crate 边以 `cargo metadata --format-version 1 --no-deps --locked` 的输出为
 验证与应用（不属于公共 SDK 面）
   zenui-conformance   zenui-demo   zenui-perf   zenui-app   zenui-test-support
 
+公共测试
+  zenui-test（headless 驱动器，Tier 2）
+
 公共入口与平台
   zenui（facade）                                  zenui-windows（Win32/DX12）
 
@@ -49,6 +52,7 @@ Tier 是稳定性与发布承诺，分层是依赖方向；二者不一一对应
 | `zenui-host` | 宿主能力契约：剪贴板、文件对话框、托盘、上下文菜单、系统偏好；不含 Win32 | `zenui-runtime` |
 | `zenui-windows` | Win32/DX12 宿主；唯一平台 unsafe crate | `zenui-runtime`、`zenui-render`、`zenui-host`、`zenui-presentation`；`windows`、`windows-core`、`wgpu`、`pollster` |
 | `zenui` | 薄 facade、prelude 与规范路径模块 | `zenui-core`、`zenui-style`、`zenui-presentation`、`zenui-view`、`zenui-runtime`、`zenui-macro` |
+| `zenui-test` | 公共 headless 测试宿主：输入注入、结构投影与宿主 fake；不依赖 Windows | `zenui`、`zenui-render`、`zenui-host` |
 | `zenui-app` | 确定性 headless Todo 场景与 reconcile 输入 | `zenui-core` |
 | `zenui-conformance` | 只依赖公共 SDK 的 conformance 消费者 | `zenui`；Windows 原生用例再加 `zenui-windows` |
 | `zenui-demo` | headless 示例与 Windows 宿主共享的最小 Todo 组件树 | `zenui-macro`、`zenui-runtime` |
@@ -75,6 +79,7 @@ Tier 是稳定性与发布承诺，分层是依赖方向；二者不一一对应
 - `zenui-host`：私有模块 `clipboard`、`context_menu`、`dialog`、`error`、`icon`、`preferences`、`tray`、`window`；根 re-export 只包含 trait 与宿主中立数据。
 - `zenui-windows`：根级 `drag_drop`、`file_dialog`、`host_id`、`ole`、`shortcuts`、`startup`；`host` 下按系统分 `accessibility`（`bridge`/`events`/`scroll`/`text`）、`clipboard`、`dialog`、`gpu`、`ime`、`input`、`menu_tray`（`context_menu`/`menus`/`tray`）、`preferences`、`scroll`、`window`（`class`/`proc`），并在 crate 根 re-export `accessibility`、`clipboard`、`menus` 与 `menu_tray` 的 presenter 类型；宿主测试在 `host/tests/` 按 lifecycle、input、IME、GPU、菜单/托盘/对话框、accessibility、preferences 与 soak 分组。
 - `zenui`：`presentation` 与 `view` 是转发模块；根路径只承载 runtime 发布的类型、宏与冻结的挂载计划别名；其余类型经 `model`、`style`、`view`、`presentation` 模块导出；`prelude` 是便利子集；测试在 `crates/zenui/tests/app_flow/`、`crates/zenui/tests/sdk.rs` 与 `crates/zenui/tests/compile_fail.rs`。
+- `zenui-test`：`app`、`error`、`host`、`tree`、`window`；`TestApp` 拥有 `Runtime`，`TestWindow` 是借用视图，`TestTree` 是去身份的结构投影；测试在 `tests/test_host/`。
 - `zenui-app`：`TodoApp`、`UiState`、`Snapshot` 与确定性场景；只依赖 `zenui-core`。
 - `zenui-conformance`：只承载 `tests/public_sdk/main.rs` 一个领域 harness，不实现库逻辑；全工作区唯一的 trybuild harness 在 `crates/zenui/tests/compile_fail.rs`。
 - `zenui-demo`：共享 Todo 组件树与 `seed`；宏的 `::zenui::…` 绝对路径由 `extern crate zenui_runtime as zenui` 满足，不引入 facade。
@@ -93,7 +98,7 @@ Tier 是稳定性与发布承诺，分层是依赖方向；二者不一一对应
 7. **契约方向**（[ADR-0028](docs/adr/0028-virtual-workspace-and-facade.md)、[ADR-0029](docs/adr/0029-presentation-contract.md)、[ADR-0030](docs/adr/0030-view-contract.md)、[ADR-0031](docs/adr/0031-host-contract.md)）：presentation 是纯数据，不含几何、闭包、句柄或运行时状态；view 不依赖 runtime，也不携带 runtime 句柄；host 不含 Win32 类型、不调用 OS；facade 不依赖 render、host 或 windows；runtime 不依赖 renderer、host 或平台 crate。
 8. **唯一公共路径**（[ADR-0032](docs/adr/0032-public-api-tiers.md)、[facade 规范路径](docs/internals/facade-规范路径.md)）：每个公共类型只有一个 canonical path；`zenui::model`、`zenui::style`、`zenui::view`、`zenui::presentation`、`zenui::prelude` 是模块入口；宏只生成 `::zenui::view::*`、`::zenui::style::*` 与 facade 根类型/函数；根上的 `MountPlan`/`MountError`/`MountResult` 是宏输出冻结的别名，不对应第二个规范路径。
 9. **稳定性与发布**（[ADR-0032](docs/adr/0032-public-api-tiers.md)）：Tier 1/2/3 按 crate 划分；公共报告/诊断类型优先 `#[non_exhaustive]`；sealed trait 只用于明确不允许下游实现的内部扩展点；`doc(hidden)` 不是可见性或 semver 边界；1.0 前全部 crate `publish = false`。
-10. **测试与尺寸预算**：生产文件目标区间 500–1,500 行；SDK 生产文件硬上限 2,000 行，D13 引擎例外上限 3,000 行（当前 3 个：`crates/runtime/src/runtime/state.rs` 2,907、`crates/runtime/src/runtime/mount.rs` 2,892、`crates/core/src/txn.rs` 2,434）；顶层集成测试目标上限 20 个（当前 17 个）；GPU、UIA 与 hidden smoke 串行执行；`zenui-test-support` 只允许出现在 dev-dependencies。`check-architecture` 在超限时使构建失败；`size-report` 报告行数热点与测试目标数。当前 SDK 生产文件 112 个、57,489 行，10 个超过 1,500 行。
+10. **测试与尺寸预算**：生产文件目标区间 500–1,500 行；SDK 生产文件硬上限 2,000 行，D13 引擎例外上限 3,000 行（当前 3 个：`crates/runtime/src/runtime/state.rs` 2,907、`crates/runtime/src/runtime/mount.rs` 2,892、`crates/core/src/txn.rs` 2,434）；顶层集成测试目标上限 20 个（当前 19 个）；GPU、UIA 与 hidden smoke 串行执行；`zenui-test-support` 只允许出现在 dev-dependencies。`check-architecture` 在超限时使构建失败；`size-report` 报告行数热点与测试目标数。当前 SDK 生产文件 112 个、59,173 行，10 个超过 1,500 行。
 
 ## 刻意不存在
 
@@ -110,7 +115,7 @@ Tier 是稳定性与发布承诺，分层是依赖方向；二者不一一对应
 | Tier | crate | 承诺 |
 |---|---|---|
 | 1（稳定） | `zenui`、`zenui-windows`、`zenui-macro`、`zenui-style` | SDK 公共面：semver、文档、prelude 与规范路径 |
-| 2（进阶契约） | `zenui-render`、`zenui-host`、`zenui-presentation` | 自定义渲染器与宿主的契约：semver，但演进快于 Tier 1；公开类型优先 `#[non_exhaustive]` |
+| 2（进阶契约） | `zenui-render`、`zenui-host`、`zenui-presentation`、`zenui-test` | 自定义渲染器、宿主与测试宿主的契约：semver，但演进快于 Tier 1；公开类型优先 `#[non_exhaustive]` |
 | 3（实现细节） | `zenui-core`、`zenui-view`、`zenui-runtime` | 通过 facade 使用；直接依赖不承诺路径或模块稳定 |
 
 验证 crate（`zenui-app`、`zenui-conformance`、`zenui-demo`、`zenui-perf`、`zenui-test-support`）与 `xtask` 不属于 Tier 1–3，也不发布；它们的依赖只服务仓库内验证。
@@ -143,7 +148,7 @@ cargo run -p xtask --locked -- size-report               # 行数热点与测试
 
 `cargo tree -p zenui --edges normal` 的 workspace crate 只应出现 `zenui-core`、`zenui-style`、`zenui-presentation`、`zenui-view`、`zenui-runtime`、`zenui-macro` 六个；`zenui-render`、`zenui-host` 与 `zenui-windows` 不应出现（第三方依赖照常出现在树中）。`check-architecture` 执行同一核对，并额外检查 unsafe 边界、文件/测试目标预算与最小公共 consumer。
 
-集成测试按行为所有者组织：#472 之后共有 17 个目标。runtime 的 6 个在 `crates/runtime/tests/<harness>/`（events、text、models、windows、turns、owners）；facade 的 3 个在 `crates/zenui/tests/app_flow/`、`crates/zenui/tests/sdk.rs` 与 `crates/zenui/tests/compile_fail.rs`；render 的 2 个在 `crates/render/tests/{gpu,scene}`；windows 的 2 个在 `crates/windows/tests/{file_dialog,hidden_smoke}`；`crates/conformance/tests/public_sdk/`、`crates/core/tests/model/`、`crates/app/tests/app/` 与 `crates/demo/tests/demo/` 各 1 个。全工作区只有 `crates/zenui/tests/compile_fail.rs` 一个 trybuild harness。
+集成测试按行为所有者组织：共有 19 个目标。runtime 的 6 个在 `crates/runtime/tests/<harness>/`（events、text、models、windows、turns、owners）；facade 的 3 个在 `crates/zenui/tests/app_flow/`、`crates/zenui/tests/sdk.rs` 与 `crates/zenui/tests/compile_fail.rs`；render 的 3 个在 `crates/render/tests/{gpu.rs,renderer_probes.rs,scene/}`；windows 的 2 个在 `crates/windows/tests/{file_dialog,hidden_smoke}`；`crates/test/tests/test_host/`、`crates/conformance/tests/public_sdk/`、`crates/core/tests/model/`、`crates/app/tests/app/` 与 `crates/demo/tests/demo/` 各 1 个。全工作区只有 `crates/zenui/tests/compile_fail.rs` 一个 trybuild harness。
 
 ## 相关文档
 
