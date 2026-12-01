@@ -1,5 +1,7 @@
 //! 可见的原生菜单栏、快捷键与上下文菜单示例：命令修改共享状态，菜单再按状态
-//! 显示勾选与禁用；窗口级上下文菜单与菜单栏共享命令处理器。
+//! 显示勾选与禁用；窗口级上下文菜单与菜单栏共享命令处理器。两行文本还声明
+//! 节点级右键菜单，用于验证行目标与窗口级回退；Tab 可聚焦行，Shift+F10 或
+//! Apps 打开焦点行的节点菜单。
 
 // `zenui-macro` 展开使用 `::zenui::…` 绝对路径；把 runtime 暴露为 `zenui`。
 #[cfg(windows)]
@@ -11,13 +13,26 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     use zenui_runtime::prelude::*;
 
     let mut runtime = Runtime::new();
-    let (status, shown, has_content, draft) = runtime.setup(|| {
+    let (status, shown, has_content, draft, last_row) = runtime.setup(|| {
         (
             signal(String::from("Ready")),
             signal(true),
             signal(true),
             signal(String::new()),
+            signal(String::from("none")),
         )
+    })?;
+
+    // 节点菜单的 id 不在目录声明中，按 ADR-0043 由应用级处理器承接。
+    runtime.on_app_command("row.mark", move |event| {
+        status.set(format!("Marked {} ({:?})", last_row.get(), event.target()));
+    })?;
+    runtime.on_app_command("row.delete", move |event| {
+        status.set(format!(
+            "Delete requested for {} ({:?})",
+            last_row.get(),
+            event.target()
+        ));
     })?;
 
     runtime.declare_windows(move |catalog| {
@@ -80,6 +95,38 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 view! {
                     <view>
                         <text aria:label="status">{status}</text>
+                        <view
+                            aria:label="row-a"
+                            on:focus={|| {}}
+                            on:contextmenu={move |event: &mut ContextMenuEvent| -> Result<(), ContextMenuError> {
+                                last_row.set(String::from("Row A"));
+                                window.show_context_menu(
+                                    event.target(),
+                                    MenuSpec::new()
+                                        .command("row.mark", "Mark row")
+                                        .command("row.delete", "Delete row"),
+                                )?;
+                                Ok(())
+                            }}
+                        >
+                            <text>"Right-click Row A"</text>
+                        </view>
+                        <view
+                            aria:label="row-b"
+                            on:focus={|| {}}
+                            on:contextmenu={move |event: &mut ContextMenuEvent| -> Result<(), ContextMenuError> {
+                                last_row.set(String::from("Row B"));
+                                window.show_context_menu(
+                                    event.target(),
+                                    MenuSpec::new()
+                                        .command("row.mark", "Mark row")
+                                        .command("row.delete", "Delete row"),
+                                )?;
+                                Ok(())
+                            }}
+                        >
+                            <text>"Right-click Row B"</text>
+                        </view>
                         <text-input
                             aria:label="note"
                             value=draft
