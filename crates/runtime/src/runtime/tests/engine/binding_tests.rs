@@ -3446,11 +3446,11 @@ fn a_first_failed_for_evaluation_mounts_an_empty_row_set() {
             .memos
             .get_mut(source.id as usize)
             .expect("the For memo cell");
-        memo.disposed = true;
+        memo.word.set_disposed(true);
         memo.compute = None;
         memo.value = None;
-        memo.dirty = true;
-        memo.poisoned = None;
+        memo.word.set_dirty(true);
+        memo.word.set_poisoned(false);
         state.detach_source_consumers(DepKey::Memo(source.id));
     }
 
@@ -3502,7 +3502,7 @@ fn a_disposed_for_source_keeps_the_committed_rows() {
         // 槽位没有最后值，但已提交投影仍在：失败帧必须保留它。
         slot.current = None;
         slot.fault = None;
-        state.memos[source.id as usize].disposed = true;
+        state.memos[source.id as usize].word.set_disposed(true);
         state.detach_source_consumers(DepKey::Memo(source.id));
     }
 
@@ -3575,7 +3575,7 @@ fn a_faulting_for_source_keeps_the_committed_projection() {
             .todo_store
             .update(b, |row| row.title = String::from("bb"))
             .expect("heal b");
-        state.memos[memo_id].disposed = true;
+        state.memos[memo_id].word.set_disposed(true);
         state.detach_source_consumers(DepKey::Memo(memo_id as u32));
     }
 

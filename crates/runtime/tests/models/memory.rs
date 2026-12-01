@@ -342,6 +342,132 @@ fn storage_stays_bounded_across_window_and_row_churn() {
     );
 }
 
+// ---- memo 依赖 arena ----
+//
+// 依赖列表不再内联在槽位；这里固定 arena 的语义：空依赖不占条目、重复
+// 读取同一来源只登记一次、重算整体替换列表（清空后再装回同容量）、
+// 依赖顺序变化不改存储、churn 后容量不按历史增长。
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum DepsMode {
+    First,
+    Both,
+    Swapped,
+}
+
+#[component]
+fn DepsHost() -> MountResult<MountPlan> {
+    let first = signal(1i32);
+    let second = signal(2i32);
+    let mode = signal(DepsMode::First);
+    let constant = memo(|| String::from("7"));
+    let sum = memo(move || {
+        let value = match mode.get() {
+            DepsMode::First => first.get(),
+            // 同一来源读两次：依赖集合只保留一条。
+            DepsMode::Both => first.get() + second.get() + first.get(),
+            // 与 Both 依赖相同、顺序相反。
+            DepsMode::Swapped => second.get() + first.get(),
+        };
+        value.to_string()
+    });
+    view! {
+        <view>
+            <button aria:label="both" on:click={move || mode.set(DepsMode::Both)}>"Both"</button>
+            <button aria:label="swapped" on:click={move || mode.set(DepsMode::Swapped)}>"Swapped"</button>
+            <button aria:label="first-only" on:click={move || mode.set(DepsMode::First)}>"First"</button>
+            <text aria:label="sum">{sum}</text>
+            <text aria:label="constant">{constant}</text>
+        </view>
+    }
+}
+
+#[test]
+fn memo_dependency_arena_replaces_lists_without_growing_storage() {
+    let mut app = Runtime::new();
+    app.mount(|| view! { <DepsHost /> }).expect("mount");
+    // 按钮自身也有文本节点；用唯一数值判断 sum 的已提交内容。
+    let texts = |app: &Runtime| app.texts();
+    let shows = |app: &Runtime, expected: &str| texts(app).iter().any(|text| text == expected);
+
+    // mode + first；恒量 memo 没有依赖，空列表不占条目。
+    let initial = app.storage_report();
+    assert_eq!(initial.memo_deps_live, 2, "{initial:?}");
+    assert_eq!(initial.memo_deps_storage, 2, "{initial:?}");
+    assert_eq!(initial.dep_entries, 2, "{initial:?}");
+    assert_eq!(initial.consumer_edges, 2, "{initial:?}");
+    assert!(
+        shows(&app, "1"),
+        "the sum follows the first source: {:?}",
+        texts(&app)
+    );
+
+    // 重复读取 first 不复制条目；新增 second 只增加一条。旧的两条区间
+    // 留作下次 2 条列表复用，存储因此是两段区间的和。
+    app.click_label("both").expect("read both sources");
+    let both = app.storage_report();
+    assert_eq!(both.memo_deps_live, 3, "{both:?}");
+    assert_eq!(both.memo_deps_storage, 5, "{both:?}");
+    assert_eq!(both.dep_entries, 3, "{both:?}");
+    assert_eq!(both.consumer_edges, 3, "{both:?}");
+    assert!(
+        shows(&app, "4"),
+        "first + second + first: {:?}",
+        texts(&app)
+    );
+
+    // 顺序变化是整体替换：条目数与存储不变。
+    app.click_label("swapped").expect("swap the read order");
+    let swapped = app.storage_report();
+    assert_eq!(swapped.memo_deps_live, 3, "{swapped:?}");
+    assert_eq!(swapped.memo_deps_storage, 5, "{swapped:?}");
+    assert!(shows(&app, "3"), "second + first: {:?}", texts(&app));
+
+    // 清空 second 后重新装回：条目数回落，两条区间被复用，不再追加。
+    app.click_label("first-only")
+        .expect("read only the first source");
+    let first_only = app.storage_report();
+    assert_eq!(first_only.memo_deps_live, 2, "{first_only:?}");
+    assert_eq!(first_only.memo_deps_storage, 5, "{first_only:?}");
+    // 反向表保留一条空的 second 桶直到来源释放；边本身已经消失。
+    assert_eq!(first_only.dep_entries, 3, "{first_only:?}");
+    assert_eq!(first_only.consumer_edges, 2, "{first_only:?}");
+    assert!(
+        shows(&app, "1"),
+        "the sum follows the first source: {:?}",
+        texts(&app)
+    );
+    let first_only_memory = app.memory_report();
+
+    // 反复切换：arena 存储按不同长度的区间计（2 与 3 两段），不随
+    // 重算历史增长；报告在相同模式下回到相同形状。
+    for round in 0..5 {
+        for (label, expected) in [("both", "4"), ("swapped", "3"), ("first-only", "1")] {
+            app.click_label(label).expect("switch the dependency set");
+            assert!(
+                shows(&app, expected),
+                "round {round}: {label}: {:?}",
+                texts(&app)
+            );
+        }
+        let storage = app.storage_report();
+        assert_eq!(
+            storage.memo_deps_storage, first_only.memo_deps_storage,
+            "round {round}: the arena does not grow with recompute history: {storage:?}"
+        );
+        assert_eq!(storage.memo_deps_live, 2, "round {round}: {storage:?}");
+        assert_eq!(
+            storage.memo_deps_storage_bytes, first_only.memo_deps_storage_bytes,
+            "round {round}: entry capacity is reused: {storage:?}"
+        );
+        assert_eq!(
+            app.memory_report().signal_memo_bytes,
+            first_only_memory.signal_memo_bytes,
+            "round {round}: dependency bytes do not accumulate"
+        );
+    }
+}
+
 // ---- 每行 Signal/Memo churn----
 //
 // 行 factory 在挂载期创建真实的每行资源（不是全局 Signal）：一个本地

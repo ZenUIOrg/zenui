@@ -350,7 +350,7 @@ impl PresentationSnapshot {
 
     /// 按 Node ID 查找已提交元素。
     pub fn node(&self, id: NodeId) -> Option<&SnapshotElement> {
-        self.elements().find(|element| element.id == id)
+        self.elements().find(|element| element.id() == id)
     }
 
     /// 按 `aria:label` 查找已提交元素。
@@ -644,7 +644,7 @@ fn parent_of(
 fn shallow_changed(left: &SnapshotNode, right: &SnapshotNode) -> bool {
     match (left, right) {
         (SnapshotNode::Element(left), SnapshotNode::Element(right)) => {
-            left.id != right.id
+            left.id() != right.id()
                 || left.tag != right.tag
                 || left.attrs != right.attrs
                 || left.styles != right.styles
@@ -664,6 +664,15 @@ pub enum SnapshotNode {
     /// 一段文本节点。
     Text(SnapshotText),
 }
+
+/// 快照节点的头预算：`SnapshotNode`（元素槽头与文本槽头的联合）必须
+/// 落在 64–96 B，元素变体决定实际大小。
+///
+/// 元素槽头把 `NodeId` 拆成 `NodeRef` 与 runtime 以省下一次对齐填充，
+/// attrs/edit/children 全部外置；内联 `TextEditState`（88 B）会立刻
+/// 破坏预算，因此编辑状态装箱。
+const _: () = assert!(std::mem::size_of::<SnapshotNode>() >= 64);
+const _: () = assert!(std::mem::size_of::<SnapshotNode>() <= 96);
 
 impl SnapshotNode {
     /// 若当前节点是元素，返回其元素数据。
@@ -722,15 +731,35 @@ impl SnapshotText {
 }
 
 /// 一个已提交元素：稳定身份、tag、呈现属性和已提交子节点顺序。
-#[derive(Clone, Debug, PartialEq, Eq)]
+///
+/// 槽头落在 64–96 B 预算内（当前 96 B），见 [`SnapshotNode`] 的断言。`NodeId` 由 `NodeRef`
+/// 与 runtime 重建；attrs、children 以 boxed slice 持有，edit 只在文本
+/// 输入上分配。
+#[derive(Clone, PartialEq, Eq)]
 pub struct SnapshotElement {
-    pub(crate) id: NodeId,
+    pub(crate) node: NodeRef,
+    pub(crate) runtime: u32,
     pub(crate) tag: &'static str,
-    pub(crate) attrs: Vec<SnapshotAttr>,
+    pub(crate) attrs: Box<[SnapshotAttr]>,
     pub(crate) styles: Cow<'static, [StyleDeclaration]>,
-    pub(crate) edit: Option<TextEditState>,
+    pub(crate) edit: Option<Box<TextEditState>>,
     pub(crate) semantics: SnapshotSemantics,
-    pub(crate) children: Vec<SnapshotNode>,
+    pub(crate) children: Box<[SnapshotNode]>,
+}
+
+impl fmt::Debug for SnapshotElement {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        // 保持与字段内联 `id: NodeId` 时相同的诊断形状。
+        f.debug_struct("SnapshotElement")
+            .field("id", &self.id())
+            .field("tag", &self.tag)
+            .field("attrs", &self.attrs)
+            .field("styles", &self.styles)
+            .field("edit", &self.edit)
+            .field("semantics", &self.semantics)
+            .field("children", &self.children)
+            .finish()
+    }
 }
 
 impl SnapshotElement {
@@ -746,24 +775,25 @@ impl SnapshotElement {
         children: Vec<SnapshotNode>,
     ) -> Self {
         Self {
-            id,
+            node: id.node(),
+            runtime: id.runtime_id(),
             tag,
-            attrs,
+            attrs: attrs.into_boxed_slice(),
             styles,
-            edit,
+            edit: edit.map(Box::new),
             semantics,
-            children,
+            children: children.into_boxed_slice(),
         }
     }
 
     /// 该元素的公开 ID。
     pub const fn id(&self) -> NodeId {
-        self.id
+        NodeId::mint(self.runtime, self.node)
     }
 
     /// 呈现身份；与 `id.presentation_key()` 相同，便于与文本节点统一处理。
     pub const fn key(&self) -> PresentationKey {
-        self.id.presentation_key()
+        PresentationKey::from_node(self.node)
     }
 
     /// 元素的 intrinsic 标签名。
@@ -798,7 +828,7 @@ impl SnapshotElement {
     /// 偏移按字符计，不按 UTF-16 code unit 或字节；宿主剪贴板与测试宿主
     /// 共用这一份切片规则。
     pub fn selected_text(&self) -> Option<String> {
-        let (start, end) = self.edit.as_ref()?.selection()?;
+        let (start, end) = self.edit.as_deref()?.selection()?;
         if start >= end {
             return None;
         }
@@ -837,8 +867,8 @@ impl SnapshotElement {
     }
 
     /// 文本输入控件的本地编辑状态；其他元素为 `None`。
-    pub const fn edit(&self) -> Option<&TextEditState> {
-        self.edit.as_ref()
+    pub fn edit(&self) -> Option<&TextEditState> {
+        self.edit.as_deref()
     }
 
     /// 已提交子节点，保持呈现顺序。
@@ -1104,7 +1134,7 @@ fn write_node(f: &mut fmt::Formatter<'_>, node: &SnapshotNode, depth: usize) -> 
     match node {
         SnapshotNode::Text(text) => writeln!(f, "{:?}", text.text()),
         SnapshotNode::Element(element) => {
-            write!(f, "{}#{}", element.tag, element.id.slot())?;
+            write!(f, "{}#{}", element.tag, element.id().slot())?;
             for attr in &element.attrs {
                 match &attr.value {
                     SnapshotValue::Text(text) => write!(f, " {}={text:?}", attr.name)?,
@@ -1140,25 +1170,37 @@ mod tests {
     };
 
     fn element(semantics: SnapshotSemantics) -> SnapshotElement {
-        SnapshotElement {
-            id: NodeId::mint(1, NodeRef::new(0, 1).expect("test node")),
-            tag: "view",
-            attrs: Vec::new(),
-            styles: Cow::Borrowed(&[]),
-            edit: None,
+        element_with_attrs(semantics, Vec::new())
+    }
+
+    fn element_with_attrs(
+        semantics: SnapshotSemantics,
+        attrs: Vec<SnapshotAttr>,
+    ) -> SnapshotElement {
+        SnapshotElement::new(
+            NodeId::mint(1, NodeRef::new(0, 1).expect("test node")),
+            "view",
+            attrs,
+            Cow::Borrowed(&[]),
+            None,
             semantics,
-            children: Vec::new(),
-        }
+            Vec::new(),
+        )
     }
 
     fn text_input(value: &str, selection: Option<(usize, usize)>) -> SnapshotElement {
-        let mut element = element(SnapshotSemantics::default());
-        element.attrs.push(SnapshotAttr {
-            name: "value",
-            value: SnapshotValue::Text(value.to_owned()),
-        });
-        element.edit = Some(super::TextEditState::new(0, 0, selection, None, None));
-        element
+        SnapshotElement::new(
+            NodeId::mint(1, NodeRef::new(0, 1).expect("test node")),
+            "view",
+            vec![SnapshotAttr {
+                name: "value",
+                value: SnapshotValue::Text(value.to_owned()),
+            }],
+            Cow::Borrowed(&[]),
+            Some(super::TextEditState::new(0, 0, selection, None, None)),
+            SnapshotSemantics::default(),
+            Vec::new(),
+        )
     }
 
     #[test]
@@ -1205,17 +1247,29 @@ mod tests {
 
     #[test]
     fn toggle_state_prefers_checked_and_falls_back_to_pressed() {
-        let mut element = element(SnapshotSemantics::default());
+        let element = element(SnapshotSemantics::default());
         assert_eq!(element.toggle_state(), None);
-        element.attrs.push(SnapshotAttr {
-            name: "aria:pressed",
-            value: SnapshotValue::Bool(true),
-        });
+        let element = element_with_attrs(
+            SnapshotSemantics::default(),
+            vec![SnapshotAttr {
+                name: "aria:pressed",
+                value: SnapshotValue::Bool(true),
+            }],
+        );
         assert_eq!(element.toggle_state(), Some(true));
-        element.attrs.push(SnapshotAttr {
-            name: "checked",
-            value: SnapshotValue::Bool(false),
-        });
+        let element = element_with_attrs(
+            SnapshotSemantics::default(),
+            vec![
+                SnapshotAttr {
+                    name: "aria:pressed",
+                    value: SnapshotValue::Bool(true),
+                },
+                SnapshotAttr {
+                    name: "checked",
+                    value: SnapshotValue::Bool(false),
+                },
+            ],
+        );
         assert_eq!(
             element.toggle_state(),
             Some(false),
@@ -1268,6 +1322,20 @@ mod tests {
             snapshot(7, "right"),
             "independent roots at one revision cannot be assumed equal"
         );
+    }
+
+    #[test]
+    fn snapshot_node_headers_stay_inside_the_layout_budget() {
+        let header = std::mem::size_of::<SnapshotNode>();
+        assert!(
+            (64..=96).contains(&header),
+            "snapshot node header must stay within 64–96 B, got {header}"
+        );
+        assert!(
+            std::mem::size_of::<SnapshotElement>() <= header,
+            "the element variant defines the header size"
+        );
+        assert_eq!(std::mem::size_of::<SnapshotText>(), 32);
     }
 
     #[test]

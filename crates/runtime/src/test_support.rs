@@ -154,15 +154,17 @@ pub fn memo_state(runtime: u32, id: u32) -> Option<MemoState> {
         compute: cell.compute.clone(),
         value: cell.value.clone(),
         generation: cell.generation,
-        dirty: cell.dirty,
-        disposed: cell.disposed,
-        poisoned: cell.poisoned.is_some(),
+        dirty: cell.word.dirty(),
+        disposed: cell.word.disposed(),
+        poisoned: cell.word.poisoned(),
     })
 }
 
 /// 把一个存活 memo 标记为未结算；用于证明 oracle 能检测 dirty 的 memo。
 pub fn set_memo_dirty(runtime: &Runtime, id: u32) {
-    runtime.state.borrow_mut().memos[id as usize].dirty = true;
+    runtime.state.borrow_mut().memos[id as usize]
+        .word
+        .set_dirty(true);
 }
 
 /// 被拒绝的隐式创建使用的哨兵槽位。
