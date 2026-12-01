@@ -1,12 +1,16 @@
 #![allow(dead_code, unused_braces)]
 
+use std::borrow::Cow;
+
 use zenui::prelude::*;
 use zenui::style::theme::Theme;
 use zenui::style::token::{ColorToken, TokenId, TokenValue};
 use zenui_demo::*;
+use zenui_presentation::{NodeRef, PresentationSnapshot};
 use zenui_render::{
-    Damage, GpuContext, GpuRenderer, InteractionPaths, PaintCache, PaintStats, RenderError,
-    RenderPalette, RenderTargetConfig, Scene, SceneCache, SceneElement, SceneEnv, Viewport, wgpu,
+    BuiltinIcon, Damage, GpuContext, GpuRenderer, IconCommand, IconPath, IconRegistry, IconShape,
+    InteractionPaths, PaintCache, PaintStats, RenderError, RenderPalette, RenderTargetConfig,
+    Scene, SceneCache, SceneElement, SceneEnv, Viewport, Visual, wgpu,
 };
 
 /// 测试主题的颜色取值：0/255 分量在 Unorm 与 sRGB 目标下写出相同字节。
@@ -1240,4 +1244,139 @@ fn partial_record_repaints_match_full_repaints_for_scroll_and_caret() {
         );
         assert_changed_within_damage(&hidden_pixels, &scroll_pixels, scroll_stats.damage());
     }
+}
+
+fn icon_node(slot: u32, name: &str, classes: &str) -> SnapshotNode {
+    SnapshotNode::Element(SnapshotElement::new(
+        NodeId::mint(1, NodeRef::new(slot, 1).expect("a nonzero generation")),
+        "icon",
+        vec![SnapshotAttr::new(
+            "name",
+            SnapshotValue::Text(name.to_owned()),
+        )],
+        Cow::Owned(zenui::style::parse_class_literal(classes).expect("registered classes")),
+        None,
+        SnapshotSemantics::default(),
+        Vec::new(),
+    ))
+}
+
+fn icon_snapshot(
+    children: Vec<SnapshotNode>,
+    classes: &str,
+    revision: u64,
+) -> PresentationSnapshot {
+    let root = SnapshotNode::Element(SnapshotElement::new(
+        NodeId::mint(1, NodeRef::new(1, 1).expect("a nonzero generation")),
+        "view",
+        Vec::new(),
+        Cow::Owned(zenui::style::parse_class_literal(classes).expect("registered classes")),
+        None,
+        SnapshotSemantics::default(),
+        children,
+    ));
+    PresentationSnapshot::new(vec![root], None, Appearance::Light, Vec::new(), revision)
+}
+
+/// 每个图标内容盒内至少有一个像素与容器底色不同。
+fn assert_each_icon_drew_a_glyph(scene: &Scene, pixels: &Pixels, backdrop: [u8; 4]) {
+    let mut icons = 0;
+    for element in scene.elements() {
+        if element.visual() != Visual::Icon {
+            continue;
+        }
+        icons += 1;
+        let rect = element.rect();
+        let mut lit = 0;
+        for y in rect.y as u32..(rect.y + rect.height) as u32 {
+            for x in rect.x as u32..(rect.x + rect.width) as u32 {
+                if pixels.at(x, y) != backdrop {
+                    lit += 1;
+                }
+            }
+        }
+        assert!(
+            lit > 0,
+            "{:?} at {rect:?} left no pixels on the canvas",
+            element.id()
+        );
+    }
+    assert!(icons > 0, "the scene emitted icon elements");
+}
+
+#[test]
+fn icon_leaves_render_builtin_and_registered_glyphs() {
+    let Some(context) = context() else {
+        return;
+    };
+    let mut children: Vec<SnapshotNode> = BuiltinIcon::ALL
+        .iter()
+        .enumerate()
+        .map(|(index, icon)| icon_node(10 + index as u32, icon.name(), "w-6 h-6"))
+        .collect();
+    children.push(icon_node(100, "app-mark", "w-6 h-6"));
+    let snapshot = icon_snapshot(children, "flex-row flex-wrap gap-1", 1);
+    let mark = IconShape::new([IconPath::filled([
+        IconCommand::move_to(4.0, 4.0),
+        IconCommand::line_to(20.0, 4.0),
+        IconCommand::line_to(12.0, 20.0),
+        IconCommand::Close,
+    ])]);
+    let env = test_env().with_icons(IconRegistry::new().with("app-mark", mark));
+    let viewport = Viewport::new(200.0, 120.0, 1.0).expect("viewport");
+    let scene = Scene::build_with(&snapshot, viewport, &env, &InteractionPaths::default())
+        .expect("icon grid scene");
+    let pixels = render(&context, &scene, wgpu::TextureFormat::Bgra8Unorm, 200, 120);
+    // 根 view 是容器，铺 TEST_PALETTE.surface（绿色）；图标是黑色描边。
+    assert_each_icon_drew_a_glyph(&scene, &pixels, GREEN_BGRA);
+}
+
+#[test]
+fn a_marked_directional_icon_renders_mirrored_pixels() {
+    let Some(context) = context() else {
+        return;
+    };
+    let snapshot = icon_snapshot(
+        vec![icon_node(
+            2,
+            "chevron-left",
+            "mirror-rtl absolute top-2 left-2 w-6 h-6",
+        )],
+        "",
+        1,
+    );
+    let viewport = Viewport::new(64.0, 64.0, 1.0).expect("viewport");
+    let ltr = Scene::build_with(
+        &snapshot,
+        viewport,
+        &test_env(),
+        &InteractionPaths::default(),
+    )
+    .expect("LTR scene");
+    let rtl = Scene::build_with(
+        &snapshot,
+        viewport,
+        &test_env().with_direction(Direction::Rtl),
+        &InteractionPaths::default(),
+    )
+    .expect("RTL scene");
+    let icon_id = ltr
+        .elements()
+        .iter()
+        .find(|element| element.visual() == Visual::Icon)
+        .expect("icon element")
+        .id();
+    assert!(
+        rtl.node(icon_id)
+            .expect("the same icon in RTL")
+            .icon()
+            .expect("icon placement")
+            .mirrored()
+    );
+    let left = render(&context, &ltr, wgpu::TextureFormat::Bgra8Unorm, 64, 64);
+    let right = render(&context, &rtl, wgpu::TextureFormat::Bgra8Unorm, 64, 64);
+    assert!(
+        !left.differing(&right).is_empty(),
+        "the marked chevron flips its pixels in RTL"
+    );
 }

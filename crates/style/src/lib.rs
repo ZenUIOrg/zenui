@@ -121,6 +121,11 @@ pub enum Property {
     /// 这是图标叶节点的显式 opt-in 标记，不是对所有图形生效的通用变换；
     /// 只改变绘制，不改变布局或测量。
     MirrorInRtl,
+    /// 图标描边宽度。
+    ///
+    /// 取值按图标 24 单位设计坐标解释，与图标矩形一起缩放；class 的
+    /// `stroke`、`stroke-0`、`stroke-2` 从边框宽度 token 取值。
+    IconStroke,
 }
 
 impl Property {
@@ -143,6 +148,7 @@ impl Property {
                 | Self::Radius
                 | Self::Opacity
                 | Self::MirrorInRtl
+                | Self::IconStroke
         )
     }
 }
@@ -691,6 +697,9 @@ fn parse_token(token: &str) -> Result<Vec<StyleDeclaration>, &'static str> {
         "text-right" => push(Property::TextAlign, StyleValue::TextAlign(TextAlign::Right)),
         "text-end" => push(Property::TextAlign, StyleValue::TextAlign(TextAlign::End)),
         "mirror-rtl" => push(Property::MirrorInRtl, StyleValue::MirrorInRtl),
+        "stroke" => push_stroke(&mut push, BorderWidthToken::Thin),
+        "stroke-0" => push_stroke(&mut push, BorderWidthToken::None),
+        "stroke-2" => push_stroke(&mut push, BorderWidthToken::Thick),
         "bg-surface" => push_color(&mut push, Property::Background, ColorToken::Surface),
         "bg-control" => push_color(&mut push, Property::Background, ColorToken::Muted),
         "bg-control-hover" => push_color(&mut push, Property::Background, ColorToken::MutedHover),
@@ -824,6 +833,10 @@ fn parse_token(token: &str) -> Result<Vec<StyleDeclaration>, &'static str> {
                 push(Property::PaddingLeft, value);
             } else if let Some(step) = spacing(token, "gap-")? {
                 push(Property::Gap, token_value(TokenId::Spacing(step)));
+            } else if let Some(step) = spacing(token, "w-")? {
+                push(Property::Width, token_value(TokenId::Spacing(step)));
+            } else if let Some(step) = spacing(token, "h-")? {
+                push(Property::Height, token_value(TokenId::Spacing(step)));
             } else if let Some(step) = spacing(token, "min-w-")? {
                 push(Property::MinWidth, token_value(TokenId::Spacing(step)));
             } else if let Some(step) = spacing(token, "min-h-")? {
@@ -876,6 +889,10 @@ fn push_color(push: &mut impl FnMut(Property, StyleValue), property: Property, t
 
 fn push_radius(push: &mut impl FnMut(Property, StyleValue), token: RadiusToken) {
     push_token(push, Property::Radius, TokenId::Radius(token));
+}
+
+fn push_stroke(push: &mut impl FnMut(Property, StyleValue), token: BorderWidthToken) {
+    push_token(push, Property::IconStroke, TokenId::BorderWidth(token));
 }
 
 fn push_layer(push: &mut impl FnMut(Property, StyleValue), token: ZLayerToken) {
@@ -1202,6 +1219,41 @@ mod tests {
                 inset(Property::InsetTop, SpacingToken::Step3),
                 inset(Property::InsetBottom, SpacingToken::Step3),
             ]
+        );
+    }
+
+    #[test]
+    fn icon_size_and_stroke_utilities_use_tokens() {
+        let parsed = parse_class_literal("w-4 h-6 stroke stroke-0 stroke-2").expect("parse");
+        assert_eq!(
+            parsed,
+            vec![
+                token(Property::Width, TokenId::Spacing(SpacingToken::Step4)),
+                token(Property::Height, TokenId::Spacing(SpacingToken::Step6)),
+                token(
+                    Property::IconStroke,
+                    TokenId::BorderWidth(BorderWidthToken::Thin)
+                ),
+                token(
+                    Property::IconStroke,
+                    TokenId::BorderWidth(BorderWidthToken::None)
+                ),
+                token(
+                    Property::IconStroke,
+                    TokenId::BorderWidth(BorderWidthToken::Thick)
+                ),
+            ]
+        );
+        let theme = Theme::light();
+        assert_eq!(
+            resolve(parsed[0].value(), &theme),
+            StyleValue::Points(16),
+            "w-4 is the spacing token in logical points"
+        );
+        assert_eq!(
+            resolve(parsed[2].value(), &theme),
+            StyleValue::Points(1),
+            "stroke reads the border-width token scale"
         );
     }
 

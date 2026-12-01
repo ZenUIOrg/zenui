@@ -28,6 +28,7 @@
 pub mod accessibility;
 mod assets;
 pub mod gpu;
+mod icon;
 mod layout;
 mod paint;
 mod scene;
@@ -40,6 +41,10 @@ pub use accessibility::{
 pub use assets::{FontAsset, TextAssetError, TextAssets};
 pub use gpu::{
     GpuContext, GpuRenderer, HighContrastColors, RenderError, RenderPalette, RenderTargetConfig,
+};
+pub use icon::{
+    BuiltinIcon, ICON_DESIGN_SIZE, IconCommand, IconElement, IconPath, IconPoint, IconRegistry,
+    IconShape,
 };
 pub use layout::geometry::{Point, Rect, Viewport};
 pub use paint::{PaintCache, PaintStats, Scrollbar};

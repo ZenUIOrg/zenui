@@ -16,8 +16,9 @@ use taffy::style::{ExpandedLengthPercentageAuto, LengthPercentageAuto};
 use zenui_presentation::{NodeId, PresentationDelta, PresentationSnapshot, SnapshotElement};
 
 use crate::SceneError;
+use crate::icon::IconElement;
 use crate::layout::geometry::{Point, Rect, Viewport, intersects, viewport_intersects};
-use crate::layout::{content_box, layout_error, measure_leaf};
+use crate::layout::{content_box, content_box_rect, layout_error, measure_leaf};
 use crate::text::{CharRange, TextShaper};
 
 use super::build::Kind;
@@ -364,6 +365,19 @@ impl Emitter<'_> {
         }
 
         let visual = visual(intrinsic, element);
+        // 图标按内容盒放置：边框与内边距缩小字形；内容坐标进入绘制记录，
+        // 场景坐标副本与其余公开几何共享滚动平移。
+        let content_icon = meta.icon.clone().map(|shape| {
+            IconElement::new(
+                shape,
+                content_box_rect(content_rect, layout),
+                resolved.mirrored(),
+                resolved.icon_stroke(),
+            )
+        });
+        let scene_icon = content_icon
+            .clone()
+            .map(|icon| icon.with_scroll_offset(scene.scroll_offset));
         let hovered = hovered_self(self.env, self.paths, id);
         let pointer_pressed = pressed_self(self.env, self.paths, id);
         let offset = -(scene.scroll_offset as f32);
@@ -395,7 +409,13 @@ impl Emitter<'_> {
         let paint = PaintElement {
             id,
             rect: content_rect,
-            bounds: paint_bounds(content_rect, &content_runs, &content_decorations, caret),
+            bounds: paint_bounds(
+                content_rect,
+                &content_runs,
+                &content_decorations,
+                caret,
+                content_icon.as_ref(),
+            ),
             visual,
             resolved,
             disabled: element.disabled(),
@@ -404,6 +424,7 @@ impl Emitter<'_> {
             decorations: content_decorations,
             text: content_runs,
             caret,
+            icon: content_icon,
         };
         scene.elements.push(SceneElement {
             id,
@@ -421,6 +442,7 @@ impl Emitter<'_> {
             caret_stops: scene_stops,
             clip: self.overlay_clip,
             placement: None,
+            icon: scene_icon,
         });
         // 可见性只取决于平移后的边框盒与 viewport（以及 overlay 裁剪），
         // 与公开索引使用同一谓词。
@@ -717,12 +739,13 @@ fn translated_rect(rect: Rect, offset: f32) -> Rect {
 ///
 /// damage 用旧/新 bounds 的并集作为保守超集；字形竖直范围按 baseline 上下
 /// 各一个字号的粗估留足余量，并再向外扩一个逻辑像素覆盖描边与抗锯齿在
-/// 边框盒外的半个像素。宁大勿漏。
+/// 边框盒外的半个像素。图标按内容盒裁剪，单独扩半个描边宽度。宁大勿漏。
 fn paint_bounds(
     rect: Rect,
     runs: &[TextRun],
     decorations: &[(DecorationKind, Rect)],
     caret: Option<Rect>,
+    icon: Option<&IconElement>,
 ) -> Rect {
     let mut left = rect.x;
     let mut top = rect.y;
@@ -760,11 +783,12 @@ fn paint_bounds(
     if let Some(caret) = caret {
         include(caret);
     }
+    let margin = icon.map_or(0.0, |icon| icon.stroke_width() / 2.0) + 1.0;
     Rect::new(
-        left - 1.0,
-        top - 1.0,
-        right - left + 2.0,
-        bottom - top + 2.0,
+        left - margin,
+        top - margin,
+        right - left + margin * 2.0,
+        bottom - top + margin * 2.0,
     )
 }
 

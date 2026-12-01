@@ -30,6 +30,7 @@ pub(super) enum Intrinsic {
     Checkbox,
     TextInput,
     Overlay,
+    Icon,
 }
 
 impl Intrinsic {
@@ -42,12 +43,13 @@ impl Intrinsic {
             "checkbox" => Some(Self::Checkbox),
             "text-input" => Some(Self::TextInput),
             "overlay" => Some(Self::Overlay),
+            "icon" => Some(Self::Icon),
             _ => None,
         }
     }
 
     pub(super) const fn is_leaf(self) -> bool {
-        matches!(self, Self::Checkbox | Self::TextInput)
+        matches!(self, Self::Checkbox | Self::TextInput | Self::Icon)
     }
 }
 
@@ -69,8 +71,13 @@ pub struct ResolvedStyle {
     opacity: f32,
     z_index: Option<i32>,
     mirrored: bool,
+    /// 图标描边宽度；单位是图标 24 单位设计坐标。
+    icon_stroke: f32,
     text: text::TextStyle,
 }
+
+/// 未声明 `stroke-*` 时图标使用的设计单位描边宽度。
+const DEFAULT_ICON_STROKE: f32 = 2.0;
 
 impl ResolvedStyle {
     /// 没有任何声明的起点：颜色与边框未设置，圆角为 0，不透明度为 1，
@@ -88,6 +95,7 @@ impl ResolvedStyle {
             opacity: 1.0,
             z_index: None,
             mirrored: false,
+            icon_stroke: DEFAULT_ICON_STROKE,
             text: text::TextStyle::DEFAULT,
         }
     }
@@ -160,6 +168,11 @@ impl ResolvedStyle {
     /// 图标叶节点据此选择镜像后的绘制几何。
     pub const fn mirrored(self) -> bool {
         self.mirrored
+    }
+
+    /// 图标描边宽度，单位是 24 单位设计坐标；默认 2。
+    pub const fn icon_stroke(self) -> f32 {
+        self.icon_stroke
     }
 
     /// 文本字号（逻辑点）。
@@ -340,6 +353,8 @@ fn resolve_token(
             | Property::MinHeight
             | Property::MaxWidth
             | Property::MaxHeight
+            | Property::Width
+            | Property::Height
             | Property::InsetTop
             | Property::InsetRight
             | Property::InsetBottom
@@ -356,7 +371,8 @@ fn resolve_token(
             | Property::BorderTop
             | Property::BorderRight
             | Property::BorderBottom
-            | Property::BorderLeft,
+            | Property::BorderLeft
+            | Property::IconStroke,
             TokenValue::BorderWidth(points),
         ) => StyleValue::Points(points),
         (
@@ -457,6 +473,14 @@ fn apply_declaration(
             style.size.height = percent(1.0);
             *height = None;
         }
+        (Property::Width, StyleValue::Points(points)) => {
+            style.size.width = length(points as f32);
+            *width = None;
+        }
+        (Property::Height, StyleValue::Points(points)) => {
+            style.size.height = length(points as f32);
+            *height = None;
+        }
         (Property::Width, StyleValue::Length(extent)) => *width = Some(extent),
         (Property::Height, StyleValue::Length(extent)) => *height = Some(extent),
         (Property::MinWidth, StyleValue::Points(points)) => {
@@ -552,6 +576,9 @@ fn apply_declaration(
         (Property::MirrorInRtl, StyleValue::MirrorInRtl) => {
             resolved.mirrored = true;
         }
+        (Property::IconStroke, StyleValue::Points(points)) => {
+            resolved.icon_stroke = points as f32;
+        }
         _ => {
             return Err(SceneError::UnsupportedStyle {
                 node,
@@ -601,6 +628,7 @@ pub(super) fn visual(intrinsic: Intrinsic, element: &SnapshotElement) -> Visual 
             checked: element.checked().unwrap_or(false),
         },
         Intrinsic::TextInput => Visual::TextInput,
+        Intrinsic::Icon => Visual::Icon,
         Intrinsic::View | Intrinsic::Form | Intrinsic::Overlay => Visual::Container,
     }
 }

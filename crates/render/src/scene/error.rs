@@ -50,12 +50,24 @@ pub enum SceneError {
         /// 缺失的主题 token。
         token: TokenId,
     },
-    /// leaf intrinsic（`checkbox` / `text-input`）带有子节点。
+    /// leaf intrinsic（`checkbox` / `text-input` / `icon`）带有子节点。
     UnsupportedContent {
         /// 携带子节点的元素。
         node: NodeId,
         /// 为什么这些内容不受支持。
         reason: &'static str,
+    },
+    /// `icon` 元素缺少非空的 `name` 属性。
+    MissingIconName {
+        /// 缺少名称的图标元素。
+        node: NodeId,
+    },
+    /// `icon` 的名称既不是内建图标，也没有在当前环境的注册表中登记。
+    UnknownIcon {
+        /// 引用未知名称的图标元素。
+        node: NodeId,
+        /// 快照给出的名称。
+        name: String,
     },
     /// 快照顶层直接包含裸文本；它没有 Node ID，不能成为场景元素。
     BareRootText,
@@ -118,6 +130,18 @@ impl fmt::Display for SceneError {
             }
             Self::UnsupportedContent { node, reason } => {
                 write!(f, "{node:?} has unsupported content: {reason}")
+            }
+            Self::MissingIconName { node } => {
+                write!(
+                    f,
+                    "{node:?} is an icon without a non-empty `name` attribute"
+                )
+            }
+            Self::UnknownIcon { node, name } => {
+                write!(
+                    f,
+                    "{node:?} names icon `{name}` but it is neither built in nor registered"
+                )
             }
             Self::BareRootText => {
                 f.write_str("a top-level text node has no Node ID and cannot enter a scene")

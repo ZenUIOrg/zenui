@@ -22,6 +22,8 @@ pub enum Intrinsic {
     TextInput,
     /// 窗口内 overlay 容器；逻辑树位置不变，绘制与命中提升到 overlay 层。
     Overlay,
+    /// 矢量图标叶子；`name` 选择内建或环境注册表中的图标。
+    Icon,
 }
 
 /// intrinsic 的子节点模型。
@@ -87,6 +89,7 @@ pub const INTRINSICS: &[IntrinsicDescriptor] = &[
     IntrinsicDescriptor::new(Intrinsic::Checkbox, "checkbox", IntrinsicContent::Leaf),
     IntrinsicDescriptor::new(Intrinsic::TextInput, "text-input", IntrinsicContent::Leaf),
     IntrinsicDescriptor::new(Intrinsic::Overlay, "overlay", IntrinsicContent::Container),
+    IntrinsicDescriptor::new(Intrinsic::Icon, "icon", IntrinsicContent::Leaf),
 ];
 
 impl Intrinsic {

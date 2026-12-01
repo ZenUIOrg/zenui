@@ -5,9 +5,9 @@ use super::{UnknownName, VocabularyEntry, VocabularyKind};
 /// 元素的数据与语义属性键。
 ///
 /// [`AttrKey::is_data`] 的键留在呈现快照的属性列表里：`value`、`checked`、
-/// `disabled`、`id`、`type` 与 `overlay` 放置键（`open`、`side`、`align`、
-/// `offset`、`collision`、`anchor-x`、`anchor-y`）。其余键是语义属性，只经
-/// 类型化值进入 `SnapshotSemantics`；`label` 与 `pressed` 继续接受旧名
+/// `disabled`、`id`、`type`、`name` 与 `overlay` 放置键（`open`、`side`、
+/// `align`、`offset`、`collision`、`anchor-x`、`anchor-y`）。其余键是语义属性，
+/// 只经类型化值进入 `SnapshotSemantics`；`label` 与 `pressed` 继续接受旧名
 /// `aria:label`、`aria:pressed`，但旧名只影响宏输入，不改变快照的属性列表。
 ///
 /// 场景的 class 条件读取 `highlighted`、`indeterminate`、`selected`、
@@ -30,6 +30,11 @@ pub enum AttrKey {
     Id,
     /// 控件类型提示；按钮的 `submit` 当前参与表单提交。
     Type,
+    /// intrinsic 的名称；`icon` 用它选择内建或注册图标。
+    ///
+    /// 只有 `name` 是这个键的规范拼写；它不承担辅助技术名称，后者是
+    /// [`AttrKey::Label`] 的 `label`。
+    Name,
     /// 辅助技术名称；旧名 `aria:label` 仍被接受。
     Label,
     /// 按下的语义状态；旧名 `aria:pressed` 仍被接受。
@@ -90,6 +95,7 @@ pub const ATTR_KEYS: &[VocabularyEntry<AttrKey>] = &[
     VocabularyEntry::new(AttrKey::Role, "role"),
     VocabularyEntry::new(AttrKey::Id, "id"),
     VocabularyEntry::new(AttrKey::Type, "type"),
+    VocabularyEntry::new(AttrKey::Name, "name"),
     VocabularyEntry::with_aliases(AttrKey::Label, "label", &["aria:label"]),
     VocabularyEntry::with_aliases(AttrKey::Pressed, "pressed", &["aria:pressed"]),
     VocabularyEntry::new(AttrKey::Highlighted, "highlighted"),
@@ -128,7 +134,7 @@ impl AttrKey {
         super::lookup(ATTR_KEYS, VocabularyKind::Attribute, name)
     }
 
-    /// 数据属性：通用数据键与 overlay 放置键。
+    /// 数据属性：通用数据键、`name` 与 overlay 放置键。
     ///
     /// 数据属性按源码拼写留在呈现快照的属性列表里，由运行时与渲染器读取。
     /// overlay 放置键只由 `overlay` intrinsic 消费，场景拒绝其他元素上的
@@ -141,6 +147,7 @@ impl AttrKey {
                 | Self::Disabled
                 | Self::Id
                 | Self::Type
+                | Self::Name
                 | Self::Open
                 | Self::Side
                 | Self::Align

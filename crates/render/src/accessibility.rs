@@ -450,6 +450,11 @@ impl TreeBuilder<'_> {
             self.push_children(element, parent);
             return;
         }
+        // 装饰图标不产生可访问节点：没有名称、动作或显式角色的图标只是视觉
+        // 细节。`label` 把图标提升为 Image，动作或显式角色同样保留节点。
+        if is_decorative_icon(element) {
+            return;
+        }
         let id = element.id();
         let Some(scene_element) = self.scene.node(id) else {
             self.push_children(element, parent);
@@ -534,6 +539,14 @@ impl TreeBuilder<'_> {
     }
 }
 
+/// 纯装饰图标是否应跳过：没有动作、没有非空名称，也没有除展示之外的显式角色。
+fn is_decorative_icon(element: &SnapshotElement) -> bool {
+    element.tag() == "icon"
+        && element.semantics().actions().is_empty()
+        && element.label().is_none_or(|label| label.trim().is_empty())
+        && matches!(element.semantics().role(), None | Some(Role::Presentation))
+}
+
 fn accessible_name(element: &SnapshotElement) -> String {
     if let Some(label) = element.label() {
         let label = label.trim();
@@ -558,6 +571,7 @@ fn intrinsic_control_type(tag: &str) -> ControlType {
         "button" => ControlType::Button,
         "checkbox" => ControlType::CheckBox,
         "text-input" => ControlType::Edit,
+        "icon" => ControlType::Image,
         "text" => ControlType::Text,
         "form" | "view" | "overlay" => ControlType::Group,
         _ => ControlType::Custom,
@@ -663,6 +677,7 @@ mod tests {
             ("button", ControlType::Button),
             ("checkbox", ControlType::CheckBox),
             ("text-input", ControlType::Edit),
+            ("icon", ControlType::Image),
             ("text", ControlType::Text),
             ("form", ControlType::Group),
             ("view", ControlType::Group),

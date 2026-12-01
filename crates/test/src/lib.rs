@@ -34,4 +34,7 @@ pub use host::{MemoryClipboard, TestHost};
 pub use scene_summary::{SceneSummary, TestRect, TestSceneBand, TestSceneNode, TestSize};
 pub use tree::{TestBand, TestEdit, TestNode, TestTree};
 pub use window::TestWindow;
-pub use zenui_render::{AccessibilitySnapshot, AccessibleNode, ControlType};
+pub use zenui_render::{
+    AccessibilitySnapshot, AccessibleNode, BuiltinIcon, ControlType, IconCommand, IconPath,
+    IconPoint, IconRegistry, IconShape,
+};

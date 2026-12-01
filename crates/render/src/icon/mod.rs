@@ -1,0 +1,373 @@
+//! 内建与自定义矢量图标：设计坐标、路径数据、注册表与已放置的图标几何。
+//!
+//! 图标路径在 24×24 的设计坐标中声明，坐标以 1/64 单位定点存储，因此路径
+//! 数据可比较、可跨场景缓存复用，也不引入浮点误差。场景把图标按元素内容盒
+//! 等比缩放并居中；描边宽度同样按设计坐标解释，绘制裁剪到内容盒加半个描边
+//! 宽度。方向性图标通过 `mirror-rtl` 标记的
+//! [`ResolvedStyle::mirrored`](crate::ResolvedStyle::mirrored) 在 RTL 中水平
+//! 镜像。
+//!
+//! 内建集合是封闭的 [`BuiltinIcon`] 枚举；应用可以在 [`IconRegistry`] 中用
+//! 稳定名称登记自定义路径。注册项优先于内建名称，因此同一个名称可以整体替换
+//! 内建字形。场景在构建期解析名称，未知名称是显式错误，不回退到占位图形。
+
+mod builtin;
+
+pub use builtin::BuiltinIcon;
+
+use std::sync::Arc;
+
+use crate::layout::geometry::{Point, Rect};
+
+/// 图标设计坐标系的边长：路径坐标按这个正方形等比映射到元素内容盒。
+pub const ICON_DESIGN_SIZE: f32 = 24.0;
+
+/// 设计坐标中的一个点；坐标以 1/64 设计单位定点存储。
+///
+/// 非有限输入按 0 处理，与 [`Length`](zenui_style::Length) 的定点规则一致。
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct IconPoint {
+    x: i32,
+    y: i32,
+}
+
+impl IconPoint {
+    /// 由设计坐标构造；坐标乘以 64 后四舍五入。
+    pub fn new(x: f32, y: f32) -> Self {
+        Self::from_fixed(fixed(x), fixed(y))
+    }
+
+    /// 由 1/64 设计单位定点值构造。
+    pub const fn from_fixed(x: i32, y: i32) -> Self {
+        Self { x, y }
+    }
+
+    /// x 的设计坐标。
+    pub fn x(self) -> f32 {
+        self.x as f32 / 64.0
+    }
+
+    /// y 的设计坐标。
+    pub fn y(self) -> f32 {
+        self.y as f32 / 64.0
+    }
+}
+
+fn fixed(value: f32) -> i32 {
+    if value.is_finite() {
+        (value * 64.0).round() as i32
+    } else {
+        0
+    }
+}
+
+/// 图标路径的一条命令；坐标是设计坐标中的点。
+///
+/// 路径必须以 [`IconCommand::MoveTo`] 开头；第一个 `MoveTo` 之前的其它命令
+/// 在绘制时被忽略，因此手工构造的路径不会触发渲染器断言。
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum IconCommand {
+    /// 开始一个新的子路径。
+    MoveTo(IconPoint),
+    /// 直线到目标点。
+    LineTo(IconPoint),
+    /// 二次贝塞尔曲线。
+    QuadTo {
+        /// 控制点。
+        control: IconPoint,
+        /// 终点。
+        to: IconPoint,
+    },
+    /// 三次贝塞尔曲线。
+    CubicTo {
+        /// 第一个控制点。
+        control1: IconPoint,
+        /// 第二个控制点。
+        control2: IconPoint,
+        /// 终点。
+        to: IconPoint,
+    },
+    /// 闭合当前子路径。
+    Close,
+}
+
+impl IconCommand {
+    /// [`IconCommand::MoveTo`]。
+    pub fn move_to(x: f32, y: f32) -> Self {
+        Self::MoveTo(IconPoint::new(x, y))
+    }
+
+    /// [`IconCommand::LineTo`]。
+    pub fn line_to(x: f32, y: f32) -> Self {
+        Self::LineTo(IconPoint::new(x, y))
+    }
+
+    /// [`IconCommand::QuadTo`]。
+    pub fn quad_to(control_x: f32, control_y: f32, x: f32, y: f32) -> Self {
+        Self::QuadTo {
+            control: IconPoint::new(control_x, control_y),
+            to: IconPoint::new(x, y),
+        }
+    }
+
+    /// [`IconCommand::CubicTo`]。
+    pub fn cubic_to(
+        control1_x: f32,
+        control1_y: f32,
+        control2_x: f32,
+        control2_y: f32,
+        x: f32,
+        y: f32,
+    ) -> Self {
+        Self::CubicTo {
+            control1: IconPoint::new(control1_x, control1_y),
+            control2: IconPoint::new(control2_x, control2_y),
+            to: IconPoint::new(x, y),
+        }
+    }
+}
+
+/// 一条图标子路径：描边轮廓或填充区域。
+///
+/// 内建图标使用描边；填充路径用于点状的 `more-horizontal` 与 `drag-handle`，
+/// 自定义图标也可以选择填充。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct IconPath {
+    commands: Arc<[IconCommand]>,
+    fill: bool,
+}
+
+impl IconPath {
+    /// 一条描边路径。
+    pub fn stroked(commands: impl IntoIterator<Item = IconCommand>) -> Self {
+        Self::new(commands, false)
+    }
+
+    /// 一条填充路径。
+    pub fn filled(commands: impl IntoIterator<Item = IconCommand>) -> Self {
+        Self::new(commands, true)
+    }
+
+    fn new(commands: impl IntoIterator<Item = IconCommand>, fill: bool) -> Self {
+        Self {
+            commands: commands.into_iter().collect::<Vec<_>>().into(),
+            fill,
+        }
+    }
+
+    /// 路径命令，按声明顺序。
+    pub fn commands(&self) -> &[IconCommand] {
+        &self.commands
+    }
+
+    /// 是填充路径还是描边路径。
+    pub const fn is_filled(&self) -> bool {
+        self.fill
+    }
+}
+
+/// 一个图标字形：一条或多条子路径。
+///
+/// 空字形合法但不绘制；场景不会为空字形回退到占位图形。
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct IconShape {
+    paths: Arc<[IconPath]>,
+}
+
+impl IconShape {
+    /// 由子路径构造。
+    ///
+    /// ```
+    /// use zenui_render::{IconCommand, IconPath, IconShape};
+    ///
+    /// let check = IconShape::new([IconPath::stroked([
+    ///     IconCommand::move_to(4.0, 12.0),
+    ///     IconCommand::line_to(9.0, 17.0),
+    ///     IconCommand::line_to(20.0, 7.0),
+    /// ])]);
+    /// assert_eq!(check.paths().len(), 1);
+    /// ```
+    pub fn new(paths: impl IntoIterator<Item = IconPath>) -> Self {
+        Self {
+            paths: paths.into_iter().collect::<Vec<_>>().into(),
+        }
+    }
+
+    /// 子路径，按声明顺序。
+    pub fn paths(&self) -> &[IconPath] {
+        &self.paths
+    }
+
+    /// 是否没有任何子路径。
+    pub fn is_empty(&self) -> bool {
+        self.paths.is_empty()
+    }
+}
+
+/// 自定义图标登记表；名称是稳定身份。
+///
+/// 登记项优先于 [`BuiltinIcon`]：用同一个名称登记自定义字形会整体替换内建
+/// 字形。同一名称重复登记时后一次替换前一次，顺序不变。空名称不会被任何
+/// `icon` 元素选中，因为 `name` 属性必须是非空文本。
+///
+/// ```
+/// use zenui_render::{IconCommand, IconPath, IconRegistry, IconShape};
+///
+/// let mark = IconShape::new([IconPath::filled([
+///     IconCommand::move_to(4.0, 4.0),
+///     IconCommand::line_to(20.0, 4.0),
+///     IconCommand::line_to(12.0, 20.0),
+///     IconCommand::Close,
+/// ])]);
+/// let registry = IconRegistry::new().with("app-mark", mark.clone());
+/// assert_eq!(registry.resolve("app-mark"), Some(mark));
+/// assert!(registry.resolve("check").is_some(), "built-ins stay resolvable");
+/// assert!(registry.resolve("app-missing").is_none());
+/// ```
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct IconRegistry {
+    entries: Vec<(String, IconShape)>,
+}
+
+impl IconRegistry {
+    /// 空登记表；内建图标不在这里，仍然可以解析。
+    pub const fn new() -> Self {
+        Self {
+            entries: Vec::new(),
+        }
+    }
+
+    /// 登记一个图标并返回登记表，便于链式构造。
+    pub fn with(mut self, name: impl Into<String>, shape: IconShape) -> Self {
+        self.register(name, shape);
+        self
+    }
+
+    /// 登记或替换一个图标；同名条目原位更新。
+    pub fn register(&mut self, name: impl Into<String>, shape: IconShape) {
+        let name = name.into();
+        if let Some(entry) = self.entries.iter_mut().find(|entry| entry.0 == name) {
+            entry.1 = shape;
+        } else {
+            self.entries.push((name, shape));
+        }
+    }
+
+    /// 查找已登记的自定义图标；不包含内建图标。
+    pub fn get(&self, name: &str) -> Option<&IconShape> {
+        self.entries
+            .iter()
+            .find(|entry| entry.0 == name)
+            .map(|entry| &entry.1)
+    }
+
+    /// 按名称解析图标：先查登记表，再查内建集合。
+    ///
+    /// 返回 `None` 表示名称既未登记也不是内建图标；调用方应把它报告为
+    /// 未知图标，而不是回退到默认字形。
+    pub fn resolve(&self, name: &str) -> Option<IconShape> {
+        self.get(name)
+            .cloned()
+            .or_else(|| BuiltinIcon::from_name(name).map(BuiltinIcon::shape))
+    }
+
+    /// 已登记的自定义图标名称，按登记顺序。
+    pub fn names(&self) -> impl Iterator<Item = &str> {
+        self.entries.iter().map(|entry| entry.0.as_str())
+    }
+
+    /// 已登记的自定义图标数量；不含内建图标。
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    /// 是否没有自定义图标。
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+}
+
+/// 一个已放置的图标：字形、目标内容盒、镜像标记与描边宽度。
+///
+/// 场景按内容盒的较短边等比缩放 `24` 单位设计坐标并居中；[`Self::point`]
+/// 给出设计坐标在场景逻辑坐标中的位置，[`Self::stroke_width`] 给出缩放后的
+/// 描边宽度。自定义渲染器可以直接读取这些值重放路径。
+#[derive(Clone, Debug, PartialEq)]
+pub struct IconElement {
+    shape: IconShape,
+    rect: Rect,
+    mirrored: bool,
+    stroke: f32,
+}
+
+impl IconElement {
+    pub(crate) fn new(shape: IconShape, rect: Rect, mirrored: bool, stroke: f32) -> Self {
+        Self {
+            shape,
+            rect,
+            mirrored,
+            stroke,
+        }
+    }
+
+    /// 图标字形。
+    pub const fn shape(&self) -> &IconShape {
+        &self.shape
+    }
+
+    /// 图标内容盒：元素边框盒去掉边框与内边距，场景坐标。
+    pub const fn rect(&self) -> Rect {
+        self.rect
+    }
+
+    /// 是否在当前环境方向下水平镜像。
+    pub const fn mirrored(&self) -> bool {
+        self.mirrored
+    }
+
+    /// 声明或默认的描边宽度，单位是 24 单位设计坐标。
+    pub const fn stroke(&self) -> f32 {
+        self.stroke
+    }
+
+    /// 设计坐标到逻辑像素的缩放：内容盒较短边除以 24。
+    pub fn scale(&self) -> f32 {
+        self.rect.width.min(self.rect.height) / ICON_DESIGN_SIZE
+    }
+
+    /// 缩放后的描边宽度（逻辑像素）。
+    pub fn stroke_width(&self) -> f32 {
+        self.stroke * self.scale()
+    }
+
+    /// 一个设计坐标点在场景逻辑坐标中的位置。
+    ///
+    /// 非方形内容盒按较短边等比缩放并居中；镜像围绕内容盒的水平中线翻转。
+    pub fn point(&self, point: IconPoint) -> Point {
+        let scale = self.scale();
+        let side = ICON_DESIGN_SIZE * scale;
+        let origin_x = self.rect.x + (self.rect.width - side) / 2.0;
+        let origin_y = self.rect.y + (self.rect.height - side) / 2.0;
+        let x = origin_x + point.x() * scale;
+        let x = if self.mirrored {
+            self.rect.x + self.rect.right() - x
+        } else {
+            x
+        };
+        Point::new(x, origin_y + point.y() * scale)
+    }
+
+    /// 平移滚动偏移后的同一图标；绘制记录保留内容坐标。
+    pub(crate) fn with_scroll_offset(mut self, offset: i32) -> Self {
+        self.rect = Rect::new(
+            self.rect.x,
+            self.rect.y - offset as f32,
+            self.rect.width,
+            self.rect.height,
+        );
+        self
+    }
+}
+
+#[cfg(test)]
+mod tests;

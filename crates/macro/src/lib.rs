@@ -223,6 +223,7 @@ fn intrinsic_tokens(intrinsic: Intrinsic) -> TokenStream {
         Intrinsic::Checkbox => quote! { Checkbox },
         Intrinsic::TextInput => quote! { TextInput },
         Intrinsic::Overlay => quote! { Overlay },
+        Intrinsic::Icon => quote! { Icon },
     };
     quote! { ::zenui::style::vocabulary::Intrinsic::#variant }
 }
@@ -236,6 +237,7 @@ fn attr_key_tokens(key: AttrKey) -> TokenStream {
         AttrKey::Role => quote! { Role },
         AttrKey::Id => quote! { Id },
         AttrKey::Type => quote! { Type },
+        AttrKey::Name => quote! { Name },
         AttrKey::Label => quote! { Label },
         AttrKey::Pressed => quote! { Pressed },
         AttrKey::Highlighted => quote! { Highlighted },
@@ -502,6 +504,7 @@ fn property_tokens(property: Property) -> TokenStream {
         Property::LineHeight => quote! { LineHeight },
         Property::TextAlign => quote! { TextAlign },
         Property::MirrorInRtl => quote! { MirrorInRtl },
+        Property::IconStroke => quote! { IconStroke },
     }
 }
 
@@ -1078,6 +1081,7 @@ fn lower_semantic(
         | AttrKey::Disabled
         | AttrKey::Id
         | AttrKey::Type
+        | AttrKey::Name
         | AttrKey::Open
         | AttrKey::Side
         | AttrKey::Align

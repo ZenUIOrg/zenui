@@ -190,6 +190,7 @@ impl Host {
             show_windows: config.visible,
             system_preferences,
             direction,
+            icons: Arc::new(config.icons),
             preferences_provider: Box::new(NativeSystemPreferencesProvider),
             #[cfg(test)]
             settings_sample: None,
