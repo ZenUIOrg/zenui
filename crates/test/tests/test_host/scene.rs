@@ -133,7 +133,7 @@ fn the_accessibility_tree_maps_typed_roles_to_control_types() {
         ("Tab one", ControlType::TabItem),
         ("Table", ControlType::Table),
         ("Row one", ControlType::DataItem),
-        ("Cell one", ControlType::Custom),
+        ("Cell one", ControlType::DataItem),
         ("Menu", ControlType::Menu),
         ("Menu item", ControlType::MenuItem),
         ("Progress", ControlType::ProgressBar),

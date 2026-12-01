@@ -83,11 +83,11 @@ pub enum ControlType {
 /// 语义角色对应的 UIA 控制类型。
 ///
 /// 映射对 [`Role`] 穷举：新增角色会让本函数编译失败，直到给出映射。UIA 没有
-/// 开关、标题、单元格与对话框的专用类型：`switch` 归入
-/// [`ControlType::Button`]，`heading` 归入 [`ControlType::Text`]，`cell` 归入
-/// [`ControlType::Custom`]，对话框、警报区、标签页内容与滚动视口归入
-/// [`ControlType::Pane`]。`spacer` 在树构建时被跳过，不会产生节点；它的映射
-/// 只为穷举完整。
+/// 开关、标题与对话框的专用类型：`switch` 归入
+/// [`ControlType::Button`]，`heading` 归入 [`ControlType::Text`]，对话框、
+/// 警报区、标签页内容与滚动视口归入 [`ControlType::Pane`]。`row` 与 `cell`
+/// 都使用 [`ControlType::DataItem`]，UIA 的该类型明确覆盖表格行与单元格。
+/// `spacer` 在树构建时被跳过，不会产生节点；它的映射只为穷举完整。
 pub fn role_control_type(role: Role) -> ControlType {
     match role {
         Role::Presentation => ControlType::Group,
@@ -117,7 +117,7 @@ pub fn role_control_type(role: Role) -> ControlType {
         Role::TreeItem => ControlType::TreeItem,
         Role::Table => ControlType::Table,
         Role::Row => ControlType::DataItem,
-        Role::Cell => ControlType::Custom,
+        Role::Cell => ControlType::DataItem,
         Role::ScrollView => ControlType::Pane,
         Role::Image => ControlType::Image,
         Role::Link => ControlType::Hyperlink,
@@ -642,7 +642,7 @@ mod tests {
         (Role::TreeItem, ControlType::TreeItem),
         (Role::Table, ControlType::Table),
         (Role::Row, ControlType::DataItem),
-        (Role::Cell, ControlType::Custom),
+        (Role::Cell, ControlType::DataItem),
         (Role::ScrollView, ControlType::Pane),
         (Role::Image, ControlType::Image),
         (Role::Link, ControlType::Hyperlink),

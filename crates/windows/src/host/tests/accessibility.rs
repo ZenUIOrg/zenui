@@ -4,9 +4,9 @@ use super::support::*;
 use super::*;
 use crate::host::accessibility::commit_scene;
 use windows::Win32::UI::Accessibility::{
-    UIA_ButtonControlTypeId, UIA_ControlTypePropertyId, UIA_CustomControlTypeId,
-    UIA_DataItemControlTypeId, UIA_HyperlinkControlTypeId, UIA_PaneControlTypeId,
-    UIA_TabItemControlTypeId, UIA_TreeItemControlTypeId,
+    UIA_ButtonControlTypeId, UIA_ControlTypePropertyId, UIA_DataItemControlTypeId,
+    UIA_HyperlinkControlTypeId, UIA_PaneControlTypeId, UIA_TabItemControlTypeId,
+    UIA_TreeItemControlTypeId,
 };
 
 #[test]
@@ -340,7 +340,7 @@ fn typed_roles_map_to_uia_control_types_through_providers() {
         ("Tab one", ControlType::TabItem),
         ("Table row", ControlType::Table),
         ("Data row", ControlType::DataItem),
-        ("Data cell", ControlType::Custom),
+        ("Data cell", ControlType::DataItem),
         ("Menu row", ControlType::Menu),
         ("Menu command", ControlType::MenuItem),
         ("Status row", ControlType::StatusBar),
@@ -364,7 +364,7 @@ fn typed_roles_map_to_uia_control_types_through_providers() {
         ("Tree row item", UIA_TreeItemControlTypeId),
         ("Tab one", UIA_TabItemControlTypeId),
         ("Data row", UIA_DataItemControlTypeId),
-        ("Data cell", UIA_CustomControlTypeId),
+        ("Data cell", UIA_DataItemControlTypeId),
         ("Switch row", UIA_ButtonControlTypeId),
         ("Link row", UIA_HyperlinkControlTypeId),
     ] {
