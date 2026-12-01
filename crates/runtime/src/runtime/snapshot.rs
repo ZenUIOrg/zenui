@@ -380,13 +380,14 @@ impl SnapshotBuilder<'_> {
             self.reused += 1;
             return Arc::clone(previous);
         }
+        let attrs = snapshot_attrs(state, id);
         let parts = SnapshotElementParts::new(
             element.id,
             state.element_tag(id),
-            snapshot_attrs(state, id),
+            attrs.attrs,
             snapshot_styles(state, id),
             snapshot_edit(state.element_local(id)),
-            state.element_semantics(id),
+            attrs.semantics,
         );
         let payload_changed = previous
             .as_deref()

@@ -18,6 +18,7 @@ use std::fmt;
 use std::num::NonZeroU64;
 use std::sync::Arc;
 
+use zenui_style::vocabulary::{AttrKey, Role};
 use zenui_style::{Length, StyleDeclaration};
 
 /// 内部节点身份：32-bit slot + 32-bit generation，0 保留给 `Option`。
@@ -695,7 +696,20 @@ type NodeHandle = Arc<SnapshotNode>;
 type NodeChunk = Arc<[NodeHandle]>;
 
 /// 子节点序列的块数组。
-type ChunkList = Arc<[NodeChunk]>;
+///
+/// 外层句柄是薄的 `Arc<ChunkList>`（单指针）：`Arc<[T]>` 的胖指针会占
+/// 16 B，把元素槽头的 64–96 B 预算挤出；共享仍按块数组的内层 `Arc`
+/// 完成，不复制块。
+#[derive(Clone)]
+struct ChunkList {
+    chunks: Box<[NodeChunk]>,
+}
+
+impl ChunkList {
+    fn as_slice(&self) -> &[NodeChunk] {
+        &self.chunks
+    }
+}
 
 /// 已提交元素的子节点持久序列。
 ///
@@ -707,7 +721,7 @@ type ChunkList = Arc<[NodeChunk]>;
 #[derive(Clone, Default)]
 pub struct SnapshotChildren {
     /// 块数组；空序列不分配。
-    chunks: Option<ChunkList>,
+    chunks: Option<Arc<ChunkList>>,
 }
 
 impl SnapshotChildren {
@@ -716,6 +730,7 @@ impl SnapshotChildren {
         let Some(chunks) = self.chunks.as_deref() else {
             return 0;
         };
+        let chunks = chunks.as_slice();
         let last = chunks.last().map_or(0, |chunk| chunk.len());
         chunks.len().saturating_sub(1) * CHILD_CHUNK + last
     }
@@ -728,7 +743,11 @@ impl SnapshotChildren {
     /// 按呈现顺序迭代子节点。
     pub fn iter(&self) -> ChildrenIter<'_> {
         ChildrenIter {
-            chunks: self.chunks.as_deref().unwrap_or_default().iter(),
+            chunks: self
+                .chunks
+                .as_deref()
+                .map_or([].as_slice(), ChunkList::as_slice)
+                .iter(),
             nodes: [].iter(),
         }
     }
@@ -748,14 +767,14 @@ impl SnapshotChildren {
             && previous
                 .chunks
                 .as_deref()
-                .is_some_and(|chunks| chunks_are_shared(chunks, &nodes))
+                .is_some_and(|chunks| chunks_are_shared(chunks.as_slice(), &nodes))
         {
             return previous.clone();
         }
         let old_chunks = previous.and_then(|previous| previous.chunks.as_deref());
         let mut chunks: Vec<NodeChunk> = Vec::with_capacity(nodes.len().div_ceil(CHILD_CHUNK));
         for (index, window) in nodes.chunks(CHILD_CHUNK).enumerate() {
-            match old_chunks.and_then(|chunks| chunks.get(index)) {
+            match old_chunks.and_then(|chunks| chunks.as_slice().get(index)) {
                 Some(old) if chunk_is_shared(old, window) => {
                     chunks.push(Arc::clone(old));
                 }
@@ -763,7 +782,9 @@ impl SnapshotChildren {
             }
         }
         Self {
-            chunks: Some(Arc::from(chunks.into_boxed_slice())),
+            chunks: Some(Arc::new(ChunkList {
+                chunks: chunks.into_boxed_slice(),
+            })),
         }
     }
 
@@ -779,6 +800,8 @@ impl SnapshotChildren {
         match (self.chunks.as_deref(), other.chunks.as_deref()) {
             (None, None) => true,
             (Some(left), Some(right)) => {
+                let left = left.as_slice();
+                let right = right.as_slice();
                 Arc::ptr_eq(
                     self.chunks.as_ref().expect("left sequence is present"),
                     other.chunks.as_ref().expect("right sequence is present"),
@@ -962,16 +985,21 @@ impl SnapshotText {
 ///
 /// 槽头落在 64–96 B 预算内，见 [`SnapshotNode`] 的断言。`NodeId` 由 `NodeRef`
 /// 与 runtime 重建；attrs 以 boxed slice 持有，edit 只在文本输入上分配；
-/// children 是不可变持久序列，未变化的子序列跨 revision 共享。
+/// children 是不可变持久序列，未变化的子序列跨 revision 共享。可聚焦性与
+/// 已挂载动作内联保存；类型化语义（角色、状态、方向、层级、值范围与关系）
+/// 只在出现时经共享句柄分配，因此纯可聚焦元素不增加堆分配。语义与属性
+/// 来自同一份已提交值。
 #[derive(Clone, PartialEq, Eq)]
 pub struct SnapshotElement {
     pub(crate) node: NodeRef,
     pub(crate) runtime: u32,
+    pub(crate) focusable: bool,
+    pub(crate) actions: SnapshotActions,
     pub(crate) tag: &'static str,
     pub(crate) attrs: Box<[SnapshotAttr]>,
     pub(crate) styles: Cow<'static, [StyleDeclaration]>,
     pub(crate) edit: Option<Box<TextEditState>>,
-    pub(crate) semantics: SnapshotSemantics,
+    pub(crate) semantics: Option<Arc<SnapshotRichSemantics>>,
     pub(crate) children: SnapshotChildren,
 }
 
@@ -984,7 +1012,7 @@ impl fmt::Debug for SnapshotElement {
             .field("attrs", &self.attrs)
             .field("styles", &self.styles)
             .field("edit", &self.edit)
-            .field("semantics", &self.semantics)
+            .field("semantics", &self.semantics())
             .field("children", &self.children)
             .finish()
     }
@@ -1025,7 +1053,7 @@ impl SnapshotElementParts {
         }
     }
 
-    /// 载荷内容是否与该元素相同。
+    /// 载荷内容是否与该元素相同；语义投影的任意字段变化都计为不同。
     #[doc(hidden)]
     pub fn matches(&self, element: &SnapshotElement) -> bool {
         self.node == element.node
@@ -1034,7 +1062,7 @@ impl SnapshotElementParts {
             && self.attrs == element.attrs
             && self.styles == element.styles
             && self.edit == element.edit
-            && self.semantics == element.semantics
+            && self.semantics == element.semantics()
     }
 
     /// runtime 专用：把载荷装配成元素；调用方负责子序列共享。
@@ -1043,11 +1071,13 @@ impl SnapshotElementParts {
         SnapshotElement {
             node: self.node,
             runtime: self.runtime,
+            focusable: self.semantics.focusable,
+            actions: self.semantics.actions,
             tag: self.tag,
             attrs: self.attrs,
             styles: self.styles,
             edit: self.edit,
-            semantics: self.semantics,
+            semantics: self.semantics.rich,
             children,
         }
     }
@@ -1068,11 +1098,13 @@ impl SnapshotElement {
         Self {
             node: id.node(),
             runtime: id.runtime_id(),
+            focusable: semantics.focusable,
+            actions: semantics.actions,
             tag,
             attrs: attrs.into_boxed_slice(),
             styles,
             edit: edit.map(Box::new),
-            semantics,
+            semantics: semantics.rich,
             children: SnapshotChildren::from_nodes(children),
         }
     }
@@ -1209,33 +1241,49 @@ impl SnapshotElement {
         text
     }
 
-    /// 语义投影：键盘可聚焦性与已挂载的用户动作。
+    /// 语义投影：键盘可聚焦性、已挂载的用户动作与类型化语义。
     ///
     /// `focusable` 不考虑 `disabled`，也不表达可见性；未挂载、被过滤或不在
     /// 行窗口内的元素不出现在快照中。消费者把本值与 [`Self::disabled`]
-    /// 组合计算实际的可聚焦性。
-    pub const fn semantics(&self) -> SnapshotSemantics {
-        self.semantics
+    /// 组合计算实际的可聚焦性。`role`/状态/方向/层级/值范围/关系与
+    /// [`Self::attrs`] 来自同一次已提交值，旧属性继续保留。
+    pub fn semantics(&self) -> SnapshotSemantics {
+        SnapshotSemantics {
+            focusable: self.focusable,
+            actions: self.actions,
+            rich: self.semantics.clone(),
+        }
     }
 }
 
-/// 一个已提交元素的语义投影：固有键盘可聚焦性与已挂载的用户动作。
+/// 一个已提交元素的语义投影：固有键盘可聚焦性、已挂载的用户动作与
+/// 类型化语义字段。
 ///
 /// 这是 UIA 需要的运行时时序投影，不包含平台 provider。`focusable` 只表示
 /// 元素的种类或 focus/blur 处理器允许键盘聚焦；`disabled` 与可见性仍是独立
-/// 状态，由消费者组合。新增动作扩展 [`SnapshotAction`]，不向
-/// [`SnapshotElement`] 逐项添加布尔字段。
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+/// 状态，由消费者组合。角色、状态、方向、层级、值范围与关系来自同一份
+/// 已提交属性；旧字符串属性仍由 [`SnapshotElement::attrs`] 暴露。新增动作
+/// 扩展 [`SnapshotAction`]，新增三态状态扩展 [`SnapshotState`]。
+///
+/// `focusable`/`actions` 内联在快照元素上；富语义经共享句柄持有，纯可聚焦
+/// 元素没有额外分配。[`SnapshotElement::semantics`] 返回本类型时只拷贝两个
+/// 内联字段并共享富语义句柄。
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct SnapshotSemantics {
     focusable: bool,
     actions: SnapshotActions,
+    rich: Option<Arc<SnapshotRichSemantics>>,
 }
 
 impl SnapshotSemantics {
     /// runtime 专用：记录一个元素的固有可聚焦性与已挂载动作。
     #[doc(hidden)]
     pub const fn new(focusable: bool, actions: SnapshotActions) -> Self {
-        Self { focusable, actions }
+        Self {
+            focusable,
+            actions,
+            rich: None,
+        }
     }
 
     /// 元素是否具有键盘可聚焦的固有语义，忽略 `disabled` 与可见性。
@@ -1251,6 +1299,284 @@ impl SnapshotSemantics {
     /// 指定动作是否有已挂载的处理器。
     pub const fn has_action(&self, action: SnapshotAction) -> bool {
         self.actions.contains(action)
+    }
+
+    /// 类型化语义角色；`role` 属性缺失或动态值未登记时为 `None`。
+    ///
+    /// 宏只允许字面量 `role` 使用登记过的名称；动态句柄的运行时值不受
+    /// 编译期约束，未登记值保留旧属性但不产生类型化角色。
+    pub fn role(&self) -> Option<Role> {
+        self.rich.as_deref().and_then(|rich| rich.role)
+    }
+
+    /// 三态语义状态；属性未出现时为 `None`，出现时区分 `false` 与 `true`。
+    pub fn state(&self, state: SnapshotState) -> Option<bool> {
+        self.rich.as_deref().and_then(|rich| rich.states.get(state))
+    }
+
+    /// 方向语义；`orientation` 属性缺失或无法识别时为 `None`。
+    pub fn orientation(&self) -> Option<SnapshotOrientation> {
+        self.rich.as_deref().and_then(|rich| rich.orientation)
+    }
+
+    /// 层级语义；`level` 属性缺失或不在 `1..=255` 时为 `None`。
+    pub fn level(&self) -> Option<u8> {
+        self.rich.as_deref().and_then(|rich| rich.level)
+    }
+
+    /// 数值范围语义；两端都缺失时为 `None`。
+    pub fn value_range(&self) -> Option<SnapshotValueRange> {
+        self.rich.as_deref().and_then(|rich| rich.value_range)
+    }
+
+    /// 元素关系语义；没有任何关系时为 `None`。
+    pub fn relations(&self) -> Option<&SnapshotRelations> {
+        self.rich
+            .as_deref()
+            .and_then(|rich| rich.relations.as_ref())
+    }
+
+    /// runtime 专用：把一条已提交的类型化属性投影进语义。
+    ///
+    /// 只有登记为语义键的属性参与投影；未知动态 `role`、无法识别的方向、
+    /// 层级与数值保留属性但不产生对应语义。状态只接受布尔值。没有产生
+    /// 富语义的属性不会触发分配。
+    #[doc(hidden)]
+    pub fn apply_attr(&mut self, key: AttrKey, value: &SnapshotValue) {
+        match key {
+            AttrKey::Role => {
+                if let Some(role) = value.as_text().and_then(|text| Role::from_name(text).ok()) {
+                    self.rich_mut().role = Some(role);
+                }
+            }
+            AttrKey::Pressed => self.set_state(SnapshotState::Pressed, value),
+            AttrKey::Checked => self.set_state(SnapshotState::Checked, value),
+            AttrKey::Selected => self.set_state(SnapshotState::Selected, value),
+            AttrKey::Expanded => self.set_state(SnapshotState::Expanded, value),
+            AttrKey::ReadOnly => self.set_state(SnapshotState::ReadOnly, value),
+            AttrKey::Required => self.set_state(SnapshotState::Required, value),
+            AttrKey::Invalid => self.set_state(SnapshotState::Invalid, value),
+            AttrKey::Orientation => {
+                let orientation = value.as_text().and_then(|text| match text {
+                    "horizontal" => Some(SnapshotOrientation::Horizontal),
+                    "vertical" => Some(SnapshotOrientation::Vertical),
+                    _ => None,
+                });
+                if let Some(orientation) = orientation {
+                    self.rich_mut().orientation = Some(orientation);
+                }
+            }
+            AttrKey::Level => {
+                let level = value
+                    .as_text()
+                    .and_then(|text| text.trim().parse::<u8>().ok())
+                    .filter(|level| *level > 0);
+                if let Some(level) = level {
+                    self.rich_mut().level = Some(level);
+                }
+            }
+            AttrKey::ValueMin | AttrKey::ValueMax => self.set_value_bound(key, value),
+            AttrKey::LabelledBy
+            | AttrKey::DescribedBy
+            | AttrKey::Controls
+            | AttrKey::ActiveDescendant
+            | AttrKey::Anchor => {
+                let Some(target) = value.as_text() else {
+                    return;
+                };
+                self.rich_mut()
+                    .relations
+                    .get_or_insert_with(SnapshotRelations::default)
+                    .set(key, target);
+            }
+            AttrKey::Value | AttrKey::Disabled | AttrKey::Id | AttrKey::Type | AttrKey::Label => {}
+        }
+    }
+
+    fn rich_mut(&mut self) -> &mut SnapshotRichSemantics {
+        Arc::make_mut(
+            self.rich
+                .get_or_insert_with(|| Arc::new(SnapshotRichSemantics::default())),
+        )
+    }
+
+    fn set_state(&mut self, state: SnapshotState, value: &SnapshotValue) {
+        if let Some(value) = value.as_bool() {
+            self.rich_mut().states.set(state, Some(value));
+        }
+    }
+
+    fn set_value_bound(&mut self, key: AttrKey, value: &SnapshotValue) {
+        let parsed = value
+            .as_text()
+            .and_then(|text| text.trim().parse::<f64>().ok())
+            .filter(|number| number.is_finite());
+        let Some(parsed) = parsed else {
+            return;
+        };
+        let rich = self.rich_mut();
+        let mut range = rich.value_range.unwrap_or_default();
+        match key {
+            AttrKey::ValueMin => range.min = Some(parsed),
+            _ => range.max = Some(parsed),
+        }
+        rich.value_range = Some(range);
+    }
+}
+
+/// 元素的类型化语义载荷；只在出现非默认语义时分配。
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct SnapshotRichSemantics {
+    role: Option<Role>,
+    states: SnapshotStates,
+    orientation: Option<SnapshotOrientation>,
+    level: Option<u8>,
+    value_range: Option<SnapshotValueRange>,
+    relations: Option<SnapshotRelations>,
+}
+
+/// 快照语义的三态状态；属性缺失时没有条目，出现时区分 `false` 与 `true`。
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum SnapshotState {
+    /// 选中状态；列表项、标签等复合控件使用。
+    Selected,
+    /// 展开状态；树项、菜单与折叠区域使用。
+    Expanded,
+    /// 按下状态；与旧属性 `aria:pressed` 同源。
+    Pressed,
+    /// 勾选状态；与旧属性 `checked` 同源。
+    Checked,
+    /// 只读状态。
+    ReadOnly,
+    /// 必填状态。
+    Required,
+    /// 无效状态。
+    Invalid,
+}
+
+impl SnapshotState {
+    const fn index(self) -> usize {
+        match self {
+            Self::Selected => 0,
+            Self::Expanded => 1,
+            Self::Pressed => 2,
+            Self::Checked => 3,
+            Self::ReadOnly => 4,
+            Self::Required => 5,
+            Self::Invalid => 6,
+        }
+    }
+}
+
+/// 三态状态的存储；每项独立，缺省与 `Some(false)` 不同。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct SnapshotStates([Option<bool>; 7]);
+
+impl SnapshotStates {
+    fn get(self, state: SnapshotState) -> Option<bool> {
+        self.0[state.index()]
+    }
+
+    fn set(&mut self, state: SnapshotState, value: Option<bool>) {
+        self.0[state.index()] = value;
+    }
+}
+
+/// 文本与布局的书写方向。
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum SnapshotOrientation {
+    /// 水平方向。
+    Horizontal,
+    /// 垂直方向。
+    Vertical,
+}
+
+/// 数值范围语义：`min` 与 `max` 任一端可缺失。
+///
+/// 相等性按 IEEE 754 位模式比较，因此快照差分把 NaN 视为与自身相等，
+/// 并把 `-0.0` 与 `0.0` 视为不同。
+#[derive(Clone, Copy, Debug, Default)]
+pub struct SnapshotValueRange {
+    min: Option<f64>,
+    max: Option<f64>,
+}
+
+impl SnapshotValueRange {
+    /// 由可缺失的下界与上界构造。
+    pub const fn new(min: Option<f64>, max: Option<f64>) -> Self {
+        Self { min, max }
+    }
+
+    /// 下界。
+    pub const fn min(self) -> Option<f64> {
+        self.min
+    }
+
+    /// 上界。
+    pub const fn max(self) -> Option<f64> {
+        self.max
+    }
+}
+
+impl PartialEq for SnapshotValueRange {
+    fn eq(&self, other: &Self) -> bool {
+        self.min.map(f64::to_bits) == other.min.map(f64::to_bits)
+            && self.max.map(f64::to_bits) == other.max.map(f64::to_bits)
+    }
+}
+
+impl Eq for SnapshotValueRange {}
+
+/// 元素关系语义：名称、描述、控制、活动后代与锚点目标。
+///
+/// 关系值是目标元素的字符串 id，与旧属性 `labelled-by`、`described-by`、
+/// `controls`、`active-descendant`、`anchor` 同源；目标是否存在由消费者在
+/// 快照中解析。
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct SnapshotRelations {
+    labelled_by: Option<String>,
+    described_by: Option<String>,
+    controls: Option<String>,
+    active_descendant: Option<String>,
+    anchor: Option<String>,
+}
+
+impl SnapshotRelations {
+    /// 提供名称的元素 id。
+    pub fn labelled_by(&self) -> Option<&str> {
+        self.labelled_by.as_deref()
+    }
+
+    /// 提供详细描述的元素 id。
+    pub fn described_by(&self) -> Option<&str> {
+        self.described_by.as_deref()
+    }
+
+    /// 被该控件操作的元素 id。
+    pub fn controls(&self) -> Option<&str> {
+        self.controls.as_deref()
+    }
+
+    /// 焦点停留在控件上时的活动后代元素 id。
+    pub fn active_descendant(&self) -> Option<&str> {
+        self.active_descendant.as_deref()
+    }
+
+    /// overlay 或 popup 的锚点元素 id。
+    pub fn anchor(&self) -> Option<&str> {
+        self.anchor.as_deref()
+    }
+
+    fn set(&mut self, key: AttrKey, target: &str) {
+        let slot = match key {
+            AttrKey::LabelledBy => &mut self.labelled_by,
+            AttrKey::DescribedBy => &mut self.described_by,
+            AttrKey::Controls => &mut self.controls,
+            AttrKey::ActiveDescendant => &mut self.active_descendant,
+            AttrKey::Anchor => &mut self.anchor,
+            _ => return,
+        };
+        *slot = Some(target.to_owned());
     }
 }
 
@@ -1482,308 +1808,4 @@ fn write_node(f: &mut fmt::Formatter<'_>, node: &SnapshotNode, depth: usize) -> 
 }
 
 #[cfg(test)]
-mod tests {
-    use std::borrow::Cow;
-    use std::sync::Arc;
-
-    use super::{
-        Appearance, NodeId, NodeRef, PresentationKey, PresentationSnapshot, SnapshotAction,
-        SnapshotActions, SnapshotAttr, SnapshotChildren, SnapshotElement, SnapshotElementParts,
-        SnapshotNode, SnapshotSemantics, SnapshotText, SnapshotValue,
-    };
-
-    fn element(semantics: SnapshotSemantics) -> SnapshotElement {
-        element_with_attrs(semantics, Vec::new())
-    }
-
-    fn element_with_attrs(
-        semantics: SnapshotSemantics,
-        attrs: Vec<SnapshotAttr>,
-    ) -> SnapshotElement {
-        SnapshotElement::new(
-            NodeId::mint(1, NodeRef::new(0, 1).expect("test node")),
-            "view",
-            attrs,
-            Cow::Borrowed(&[]),
-            None,
-            semantics,
-            Vec::new(),
-        )
-    }
-
-    fn text_input(value: &str, selection: Option<(usize, usize)>) -> SnapshotElement {
-        SnapshotElement::new(
-            NodeId::mint(1, NodeRef::new(0, 1).expect("test node")),
-            "view",
-            vec![SnapshotAttr {
-                name: "value",
-                value: SnapshotValue::Text(value.to_owned()),
-            }],
-            Cow::Borrowed(&[]),
-            Some(super::TextEditState::new(0, 0, selection, None, None)),
-            SnapshotSemantics::default(),
-            Vec::new(),
-        )
-    }
-
-    #[test]
-    fn selected_text_slices_by_character_and_rejects_folded_ranges() {
-        let element = text_input("a你好🙂z", Some((1, 4)));
-        assert_eq!(element.selected_text().as_deref(), Some("你好🙂"));
-        assert_eq!(text_input("abc", Some((1, 1))).selected_text(), None);
-        assert_eq!(text_input("abc", None).selected_text(), None);
-        assert_eq!(text_input("abc", Some((9, 12))).selected_text(), None);
-    }
-
-    #[test]
-    fn action_sets_compose_and_iterate_in_a_fixed_order() {
-        let mut actions = SnapshotActions::default();
-        assert!(actions.is_empty());
-        actions.insert(SnapshotAction::Input);
-        actions.insert(SnapshotAction::Click);
-        assert!(!actions.is_empty());
-        assert!(actions.contains(SnapshotAction::Click));
-        assert!(actions.contains(SnapshotAction::Input));
-        assert!(!actions.contains(SnapshotAction::Change));
-        assert_eq!(
-            actions.iter().collect::<Vec<_>>(),
-            vec![SnapshotAction::Click, SnapshotAction::Input]
-        );
-    }
-
-    #[test]
-    fn snapshot_equality_includes_the_semantic_projection() {
-        let plain = element(SnapshotSemantics::new(false, SnapshotActions::default()));
-        let same = element(SnapshotSemantics::new(false, SnapshotActions::default()));
-        let focusable = element(SnapshotSemantics::new(true, SnapshotActions::default()));
-        let mut actions = SnapshotActions::default();
-        actions.insert(SnapshotAction::Click);
-        let clickable = element(SnapshotSemantics::new(true, actions));
-
-        assert_eq!(plain, same, "identical projections stay equal");
-        assert_ne!(plain, focusable, "focusability contributes to equality");
-        assert_ne!(
-            focusable, clickable,
-            "mounted actions contribute to equality"
-        );
-    }
-
-    #[test]
-    fn toggle_state_prefers_checked_and_falls_back_to_pressed() {
-        let element = element(SnapshotSemantics::default());
-        assert_eq!(element.toggle_state(), None);
-        let element = element_with_attrs(
-            SnapshotSemantics::default(),
-            vec![SnapshotAttr {
-                name: "aria:pressed",
-                value: SnapshotValue::Bool(true),
-            }],
-        );
-        assert_eq!(element.toggle_state(), Some(true));
-        let element = element_with_attrs(
-            SnapshotSemantics::default(),
-            vec![
-                SnapshotAttr {
-                    name: "aria:pressed",
-                    value: SnapshotValue::Bool(true),
-                },
-                SnapshotAttr {
-                    name: "checked",
-                    value: SnapshotValue::Bool(false),
-                },
-            ],
-        );
-        assert_eq!(
-            element.toggle_state(),
-            Some(false),
-            "checked wins over aria:pressed"
-        );
-    }
-
-    fn text_node(slot: u32, text: &str) -> SnapshotNode {
-        SnapshotNode::Text(SnapshotText::new(
-            PresentationKey::from_node(NodeRef::new(slot, 1).expect("test node")),
-            text.to_owned(),
-        ))
-    }
-
-    fn snapshot(revision: u64, text: &str) -> PresentationSnapshot {
-        PresentationSnapshot::new(
-            vec![text_node(0, text)],
-            None,
-            Appearance::Light,
-            Vec::new(),
-            revision,
-        )
-    }
-
-    #[test]
-    fn snapshots_with_the_same_revision_and_content_are_equal() {
-        let first = snapshot(7, "same");
-        assert_eq!(first, first.clone(), "clones share the published root");
-        assert_eq!(
-            first,
-            snapshot(7, "same"),
-            "equal revisions compare content"
-        );
-    }
-
-    #[test]
-    fn a_different_revision_is_not_equal_even_with_equal_content() {
-        assert_ne!(
-            snapshot(7, "same"),
-            snapshot(8, "same"),
-            "revision alone decides inequality before any deep comparison"
-        );
-    }
-
-    #[test]
-    fn equal_revisions_still_compare_content_defensively() {
-        assert_ne!(
-            snapshot(7, "left"),
-            snapshot(7, "right"),
-            "independent roots at one revision cannot be assumed equal"
-        );
-    }
-
-    #[test]
-    fn snapshot_node_headers_stay_inside_the_layout_budget() {
-        let header = std::mem::size_of::<SnapshotNode>();
-        assert!(
-            (64..=96).contains(&header),
-            "snapshot node header must stay within 64–96 B, got {header}"
-        );
-        assert!(
-            std::mem::size_of::<SnapshotElement>() <= header,
-            "the element variant defines the header size"
-        );
-        assert_eq!(std::mem::size_of::<SnapshotText>(), 24);
-    }
-
-    #[test]
-    fn child_sequences_iterate_in_order_and_count_every_node() {
-        let children = vec![
-            SnapshotNode::Text(SnapshotText::new(
-                PresentationKey::from_node(NodeRef::new(10, 1).expect("node")),
-                String::from("left"),
-            )),
-            SnapshotNode::Element(SnapshotElement::new(
-                NodeId::mint(1, NodeRef::new(11, 1).expect("node")),
-                "view",
-                Vec::new(),
-                Cow::Borrowed(&[]),
-                None,
-                SnapshotSemantics::default(),
-                vec![SnapshotNode::Text(SnapshotText::new(
-                    PresentationKey::from_node(NodeRef::new(12, 1).expect("node")),
-                    String::from("nested"),
-                ))],
-            )),
-        ];
-        let element = SnapshotElement::new(
-            NodeId::mint(1, NodeRef::new(13, 1).expect("node")),
-            "view",
-            Vec::new(),
-            Cow::Borrowed(&[]),
-            None,
-            SnapshotSemantics::default(),
-            children.clone(),
-        );
-        assert_eq!(element.child_count(), 2);
-        assert_eq!(
-            element
-                .children()
-                .map(SnapshotNode::key)
-                .collect::<Vec<_>>(),
-            children.iter().map(SnapshotNode::key).collect::<Vec<_>>()
-        );
-        assert_eq!(element.text(), "left");
-        assert!(!element.children_sequence().is_empty());
-        assert_eq!(SnapshotChildren::default().len(), 0);
-        assert_eq!(SnapshotChildren::default().iter().count(), 0);
-    }
-
-    #[test]
-    fn rebuilding_a_child_sequence_shares_every_unaffected_chunk() {
-        let handles: Vec<Arc<SnapshotNode>> = (0..40)
-            .map(|slot| Arc::new(text_node(slot + 10, &format!("t{slot}"))))
-            .collect();
-        let first = SnapshotChildren::rebuild(None, handles.clone());
-        let mut changed = handles.clone();
-        let key = PresentationKey::from_node(NodeRef::new(99, 1).expect("node"));
-        changed[20] = Arc::new(SnapshotNode::Text(SnapshotText::new(
-            key,
-            String::from("changed"),
-        )));
-        let second = SnapshotChildren::rebuild(Some(&first), changed);
-        assert_eq!(second.len(), first.len());
-        let old_chunks = first.chunks.as_deref().expect("chunked children");
-        let new_chunks = second.chunks.as_deref().expect("chunked children");
-        assert!(Arc::ptr_eq(&old_chunks[0], &new_chunks[0]));
-        assert!(!Arc::ptr_eq(&old_chunks[1], &new_chunks[1]));
-        assert!(Arc::ptr_eq(&old_chunks[2], &new_chunks[2]));
-        assert_eq!(second.iter().nth(20).map(SnapshotNode::key), Some(key));
-        assert_eq!(
-            second.iter().nth(19).map(SnapshotNode::key),
-            Some(handles[19].key())
-        );
-
-        // 同一批句柄再次装配：整段序列（含外层数组）共享。
-        let again = SnapshotChildren::rebuild(Some(&first), handles);
-        assert_eq!(again, first);
-        assert!(matches!((&again.chunks, &first.chunks), (Some(a), Some(b)) if Arc::ptr_eq(a, b)));
-    }
-
-    #[test]
-    fn an_element_reuses_its_previous_node_when_payload_and_children_match() {
-        let old = SnapshotElement::new(
-            NodeId::mint(1, NodeRef::new(1, 1).expect("node")),
-            "view",
-            vec![SnapshotAttr {
-                name: "role",
-                value: SnapshotValue::Text(String::from("main")),
-            }],
-            Cow::Borrowed(&[]),
-            None,
-            SnapshotSemantics::default(),
-            vec![text_node(2, "child")],
-        );
-        let parts = SnapshotElementParts::new(
-            old.id(),
-            "view",
-            vec![SnapshotAttr {
-                name: "role",
-                value: SnapshotValue::Text(String::from("main")),
-            }],
-            Cow::Borrowed(&[]),
-            None,
-            SnapshotSemantics::default(),
-        );
-        let children = old.children_sequence().clone();
-        assert!(SnapshotElement::rebuilt(&old, parts, children).is_none());
-
-        let changed_parts = SnapshotElementParts::new(
-            old.id(),
-            "view",
-            Vec::new(),
-            Cow::Borrowed(&[]),
-            None,
-            SnapshotSemantics::default(),
-        );
-        let rebuilt = SnapshotElement::rebuilt(&old, changed_parts, SnapshotChildren::default());
-        assert!(rebuilt.is_some(), "a payload change produces a new element");
-        assert_ne!(rebuilt.unwrap(), old);
-    }
-
-    #[test]
-    fn node_ref_and_presentation_key_round_trip() {
-        let node = NodeRef::new(7, 3).expect("nonzero generation");
-        assert_eq!(node.slot(), 7);
-        assert_eq!(node.generation(), 3);
-        assert_eq!(NodeRef::from_raw(node.raw()), Some(node));
-        assert_eq!(NodeRef::new(0, 0), None);
-
-        let key = PresentationKey::from_node(node);
-        assert_eq!(key.raw(), node.raw());
-    }
-}
+mod tests;

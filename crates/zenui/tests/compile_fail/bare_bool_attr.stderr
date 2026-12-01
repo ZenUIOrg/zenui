@@ -30,8 +30,8 @@ error[E0277]: the trait bound `bool: IntoAttr` is not satisfied
             zenui::Memo<bool>
             zenui::Once<&'static str>
           and $N others
-note: required by a bound in `attr`
+note: required by a bound in `zenui::view::keyed_attr`
  --> $WORKSPACE/crates/view/src/plan.rs
   |
-  | pub fn attr(name: &'static str, value: impl IntoAttr) -> Attr {
-  |                                             ^^^^^^^^ required by this bound in `attr`
+  | pub fn keyed_attr(name: &'static str, key: AttrKey, value: impl IntoAttr) -> Attr {
+  |                                                                 ^^^^^^^^ required by this bound in `keyed_attr`

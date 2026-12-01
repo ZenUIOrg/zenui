@@ -424,7 +424,7 @@ fn a_root_context_fault_with_structure_releases_the_table() {
             let trigger = signal(0u32);
             trigger.set(1); // idle-phase write: a context fault after the plan mounts
             view! {
-                <view role="root" style:width={once(px(10.0))}>
+                <view role="group" style:width={once(px(10.0))}>
                     <text>"root text"</text>
                     <Show when={shown}>
                         <text>{once("branch text")}</text>

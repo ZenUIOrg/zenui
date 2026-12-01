@@ -73,7 +73,7 @@ Tier 是稳定性与发布承诺，分层是依赖方向；二者不一一对应
 
 - `zenui-core`：公开 `graph`、`handle`、`metrics`、`model`（`change`/`id`/`row`/`rows`/`store`）、`owner`、`runtime`、`store`、`txn`、`view`；`arena`、`layout`、`panic`、`query` 是私有实现模块。
 - `zenui-style`：公开 `Property`、`ColorRole`、`Condition`、`Length`、`StyleDeclaration`、样式值、`vocabulary`（intrinsic、`Role`、`AttrKey`、`EventKey` 的登记表与查找），以及 `token`（颜色、间距、圆角、字体、阴影、动效、z 层级的登记）与 `theme`（light/dark/高对比度与自定义主题契约）；不含布局、绘制或运行时状态。
-- `zenui-presentation`：单文件数据契约，公开 `NodeId`、`PresentationKey`、`PresentationSnapshot`、`PresentationDelta`、`PresentationUpdate`、`TextEditState`、`Appearance`、语义与行带类型；`NodeRef` 是 doc-hidden 的共享身份编码。
+- `zenui-presentation`：数据契约在 crate 根（单元测试独立成 `tests` 模块），公开 `NodeId`、`PresentationKey`、`PresentationSnapshot`、`PresentationDelta`、`PresentationUpdate`、`TextEditState`、`Appearance`、语义与行带类型；`NodeRef` 是 doc-hidden 的共享身份编码。
 - `zenui-view`：私有模块 `error`、`event`、`handler`、`plan`、`read`，在 crate 根 re-export 挂载计划、事件载荷、handler 结果、读源与 `MountError`/`MountResult`。
 - `zenui-macro`：单文件过程宏，只生成 facade 路径；语法错误经 `syn::Error` 变成编译错误。
 - `zenui-runtime`：顶层 `context`、`dispatch`、`file_dialog`、`menu`、`node`、`owner`、`runtime`、`session`、`signal`、`store`、`task`、`text_edit`、`tray`、`window`；`runtime/` 子模块按 state/mount/turn/input/focus/text/window/session/menu/tray/task/observe/diagnostics 拆分，测试在 `runtime/tests/` 按域分组；`test_support` 只在 `test-support` feature 下编译，且 doc-hidden。

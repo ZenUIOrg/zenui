@@ -37,9 +37,9 @@ pub use plan::{
     Attr, AttrValue, Children, ChildrenFactory, ComponentPlan, ElementPlan, ErasedRowView,
     ErasedStore, For, ForDriver, ForPlan, ForRows, ForSource, ForStore, InlineStyle, IntoForSource,
     IntoNode, MountPlan, PlanNode, RowView, ShowPlan, StoreCommitHook, StoreReader, StyleSlot,
-    attr, child, component, element, for_each, for_each_windowed, for_source, show,
-    style_background, style_border_color, style_color, style_height, style_opacity, style_width,
-    styled_element, text_static,
+    attr, child, component, element, for_each, for_each_windowed, for_source, intrinsic_element,
+    intrinsic_styled_element, keyed_attr, show, style_background, style_border_color, style_color,
+    style_height, style_opacity, style_width, styled_element, text_static,
 };
 pub use read::{
     FieldKey, IntoAttr, IntoText, OnceRead, Read, ReadFault, ReadIdentity, ReadSource, ReadValue,

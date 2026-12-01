@@ -20,6 +20,7 @@ use std::sync::{Arc, RwLock};
 use zenui_core::model::{ChangeSet, FieldId, FilterId, Row, RowId, StoreError, StoreId};
 use zenui_core::{Counters, PanicInfo, RowSet, catch_panic};
 use zenui_presentation::{NodeRef, PresentationKey};
+use zenui_style::vocabulary::AttrKey;
 use zenui_style::{Color, Length, Opacity, Property, StyleValue};
 
 use crate::context::{self, ContextFault, DepKey, Phase, with_state};
@@ -1088,11 +1089,14 @@ struct MountedInlineStyle {
     binding: BindingRef,
 }
 
-/// 一个已挂载属性：属性名与其绑定槽。
+/// 一个已挂载属性：属性名、词汇登记键与其绑定槽。
 ///
 /// 已提交值只保存在绑定槽里；这里保存来源引用，值阶段按槽位求值。
+/// `key` 来自视图计划的类型化身份，快照构建用它把已提交值投影进语义，
+/// 不再按名称字符串重新识别语义键；`name` 仍是旧消费者读取的源码拼写。
 pub struct MountedAttr {
     name: &'static str,
+    key: Option<AttrKey>,
     binding: BindingRef,
 }
 

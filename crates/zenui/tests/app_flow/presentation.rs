@@ -1110,3 +1110,87 @@ fn an_identical_selection_is_not_an_effective_change() {
         app.set_selection_node(node, 0, 2).expect("real selection");
     });
 }
+
+#[component]
+fn TypedSemanticProbe() -> MountResult<MountPlan> {
+    let pressed = signal(false);
+    let selected = signal(false);
+    view! {
+        <button
+            aria:label="typed-toggle"
+            role="switch"
+            aria:pressed={pressed}
+            selected={selected}
+            on:click={move || {
+                pressed.set(!pressed.get());
+                selected.set(!selected.get());
+            }}
+        >"toggle"</button>
+    }
+}
+
+#[test]
+fn typed_semantics_follow_bound_states_and_keep_legacy_attrs() {
+    use zenui::presentation::SnapshotState;
+    use zenui::style::vocabulary::Role;
+
+    let mut app = Runtime::new();
+    app.mount(|| view! { <TypedSemanticProbe /> })
+        .expect("mount");
+    let first = app.presentation_update().expect("initial publication");
+    assert!(
+        first.delta().is_none(),
+        "the first publication is a full root"
+    );
+    let before = first.into_snapshot();
+    let before_revision = before.revision();
+    let toggle = before.find_label("typed-toggle").expect("toggle");
+    let key = toggle.key();
+    assert_eq!(toggle.semantics().role(), Some(Role::Switch));
+    assert_eq!(
+        toggle.semantics().state(SnapshotState::Pressed),
+        Some(false)
+    );
+    assert_eq!(
+        toggle.semantics().state(SnapshotState::Selected),
+        Some(false)
+    );
+    assert_eq!(
+        toggle.attr("role").and_then(SnapshotAttr::as_text),
+        Some("switch"),
+        "the legacy role attribute is still published"
+    );
+    assert_eq!(
+        toggle.attr("aria:pressed").and_then(SnapshotAttr::as_bool),
+        Some(false),
+        "the legacy alias attribute is still published"
+    );
+
+    app.click_label("typed-toggle").expect("click");
+    let update = app.presentation_update().expect("publication");
+    let delta = update.delta().expect("a contiguous delta");
+    assert!(
+        delta.changed().contains(&key),
+        "a bound semantic state change marks the element dirty"
+    );
+    assert!(delta.to_revision() > before_revision);
+
+    let after = app.presentation().expect("snapshot");
+    let toggle = after.find_label("typed-toggle").expect("toggle");
+    assert_eq!(
+        toggle.id(),
+        before.find_label("typed-toggle").expect("before").id(),
+        "the element keeps its identity"
+    );
+    assert_eq!(toggle.semantics().role(), Some(Role::Switch));
+    assert_eq!(toggle.semantics().state(SnapshotState::Pressed), Some(true));
+    assert_eq!(
+        toggle.semantics().state(SnapshotState::Selected),
+        Some(true)
+    );
+    assert_eq!(
+        toggle.attr("aria:pressed").and_then(SnapshotAttr::as_bool),
+        Some(true)
+    );
+    assert_eq!(toggle.attrs().len(), 4, "attrs keep their declaration set");
+}
