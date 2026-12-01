@@ -1,0 +1,280 @@
+use std::collections::HashSet;
+
+use super::*;
+
+/// 当前 intrinsic 标签，按登记表顺序。
+const CURRENT_INTRINSICS: &[&str] = &["view", "form", "text", "button", "checkbox", "text-input"];
+
+/// 本战役要求登记的角色。
+const REQUIRED_ROLES: &[&str] = &[
+    "presentation",
+    "button",
+    "checkbox",
+    "radio",
+    "switch",
+    "combobox",
+    "list",
+    "listitem",
+    "tablist",
+    "tab",
+    "tabpanel",
+    "dialog",
+    "alertdialog",
+    "tooltip",
+    "progressbar",
+    "slider",
+    "separator",
+    "group",
+    "toolbar",
+    "text",
+    "heading",
+    "status",
+    "alert",
+    "tree",
+    "treeitem",
+    "table",
+    "row",
+    "cell",
+    "scrollview",
+    "image",
+    "link",
+    "menu",
+    "menuitem",
+];
+
+/// 渲染器当前读取的属性键；`aria:label` 与 `aria:pressed` 是 `label`、`pressed`
+/// 的旧名，单独断言。
+const CURRENT_ATTRS: &[&str] = &[
+    "value", "checked", "disabled", "role", "id", "type", "label", "pressed",
+];
+
+/// 类型化语义预留的属性键。
+const SEMANTIC_ATTRS: &[&str] = &[
+    "selected",
+    "expanded",
+    "read-only",
+    "required",
+    "invalid",
+    "value-min",
+    "value-max",
+    "level",
+    "orientation",
+    "labelled-by",
+    "described-by",
+    "controls",
+    "active-descendant",
+    "anchor",
+];
+
+/// `view!` 当前登记的事件名，按登记表顺序。
+const CURRENT_EVENTS: &[&str] = &[
+    "click",
+    "click_capture",
+    "click_bubble",
+    "dblclick",
+    "contextmenu",
+    "contextmenu_capture",
+    "contextmenu_bubble",
+    "input",
+    "change",
+    "submit",
+    "keydown",
+    "keydown_capture",
+    "keydown_bubble",
+    "focus",
+    "blur",
+    "compositionstart",
+    "compositionupdate",
+    "compositionend",
+    "compositioncancel",
+];
+
+fn names_of<T: Copy>(entries: &'static [VocabularyEntry<T>]) -> Vec<&'static str> {
+    entries.iter().map(|entry| entry.name()).collect()
+}
+
+fn entries_of<T: Copy>(
+    entries: &'static [VocabularyEntry<T>],
+) -> Vec<(&'static str, &'static [&'static str])> {
+    entries
+        .iter()
+        .map(|entry| (entry.name(), entry.aliases()))
+        .collect()
+}
+
+/// 一个词汇域内 canonical 名称与旧名称都不重复，别名也不重复 canonical 名称。
+fn assert_unique_names(entries: &[(&'static str, &'static [&'static str])]) {
+    let mut seen = HashSet::new();
+    for &(name, aliases) in entries {
+        assert!(!name.is_empty(), "empty vocabulary name");
+        assert!(seen.insert(name), "duplicate vocabulary name `{name}`");
+        for &alias in aliases {
+            assert_ne!(alias, name, "alias repeats canonical name `{name}`");
+            assert!(
+                seen.insert(alias),
+                "duplicate vocabulary name or alias `{alias}`"
+            );
+        }
+    }
+}
+
+#[test]
+fn intrinsic_names_round_trip_through_the_registry() {
+    assert_eq!(names_of_intrinsics(), CURRENT_INTRINSICS);
+    for entry in INTRINSICS {
+        assert_eq!(entry.intrinsic().name(), entry.name());
+        assert_eq!(Intrinsic::from_name(entry.name()), Ok(entry.intrinsic()));
+        assert_eq!(entry.intrinsic().descriptor(), entry);
+        assert!(entry.aliases().is_empty());
+    }
+}
+
+#[test]
+fn intrinsic_content_matches_the_scene_leaf_set() {
+    let leaves = INTRINSICS
+        .iter()
+        .filter(|entry| entry.content() == IntrinsicContent::Leaf)
+        .map(|entry| entry.intrinsic())
+        .collect::<Vec<_>>();
+    assert_eq!(leaves, [Intrinsic::Checkbox, Intrinsic::TextInput]);
+    for entry in INTRINSICS {
+        let intrinsic = entry.intrinsic();
+        assert_eq!(intrinsic.content(), entry.content());
+        assert_eq!(
+            intrinsic.is_leaf(),
+            entry.content() == IntrinsicContent::Leaf
+        );
+        assert_eq!(
+            intrinsic.is_container(),
+            entry.content() == IntrinsicContent::Container
+        );
+    }
+}
+
+#[test]
+fn role_names_are_unique_and_round_trip() {
+    let mut expected = REQUIRED_ROLES.to_vec();
+    expected.extend(["main", "spacer"]);
+    assert_eq!(names_of(ROLES), expected);
+    for entry in ROLES {
+        assert_eq!(Role::from_name(entry.name()), Ok(entry.value()));
+        assert_eq!(entry.value().name(), entry.name());
+        assert_eq!(entry.value().descriptor(), entry);
+        assert!(entry.aliases().is_empty());
+    }
+}
+
+#[test]
+fn current_and_semantic_attributes_are_registered() {
+    let mut expected = CURRENT_ATTRS.to_vec();
+    expected.extend(SEMANTIC_ATTRS);
+    assert_eq!(names_of(ATTR_KEYS), expected);
+    for entry in ATTR_KEYS {
+        assert_eq!(AttrKey::from_name(entry.name()), Ok(entry.value()));
+        assert_eq!(entry.value().name(), entry.name());
+        assert_eq!(entry.value().descriptor(), entry);
+    }
+}
+
+#[test]
+fn legacy_attribute_names_resolve_to_their_typed_key() {
+    assert_eq!(AttrKey::from_name("aria:label"), Ok(AttrKey::Label));
+    assert_eq!(AttrKey::from_name("aria:pressed"), Ok(AttrKey::Pressed));
+    assert_eq!(AttrKey::Label.name(), "label");
+    assert_eq!(AttrKey::Pressed.name(), "pressed");
+    assert_eq!(AttrKey::Label.aliases(), ["aria:label"].as_slice());
+    assert_eq!(AttrKey::Pressed.aliases(), ["aria:pressed"].as_slice());
+    assert!(AttrKey::from_name("aria:checked").is_err());
+    assert!(AttrKey::from_name("aria:").is_err());
+}
+
+#[test]
+fn event_names_are_closed_and_round_trip() {
+    assert_eq!(names_of(EVENT_KEYS), CURRENT_EVENTS);
+    for entry in EVENT_KEYS {
+        assert_eq!(EventKey::from_name(entry.name()), Ok(entry.value()));
+        assert_eq!(entry.value().name(), entry.name());
+        assert_eq!(entry.value().descriptor(), entry);
+        assert!(entry.aliases().is_empty());
+    }
+    assert!(EventKey::from_name("paste").is_err());
+    assert!(
+        EventKey::from_name("on:click").is_err(),
+        "the `on:` prefix belongs to attribute syntax"
+    );
+}
+
+#[test]
+fn unknown_names_report_their_domain_and_text() {
+    let cases = [
+        (
+            VocabularyKind::Intrinsic,
+            Intrinsic::from_name("canvas").expect_err("unknown intrinsic"),
+            "unknown intrinsic `canvas`",
+        ),
+        (
+            VocabularyKind::Role,
+            Role::from_name("marquee").expect_err("unknown role"),
+            "unknown role `marquee`",
+        ),
+        (
+            VocabularyKind::Attribute,
+            AttrKey::from_name("tooltip").expect_err("unknown attribute"),
+            "unknown attribute `tooltip`",
+        ),
+        (
+            VocabularyKind::Event,
+            EventKey::from_name("paste").expect_err("unknown event"),
+            "unknown event `paste`",
+        ),
+    ];
+    for (kind, error, message) in cases {
+        assert_eq!(error.kind(), kind);
+        assert_eq!(error.to_string(), message);
+        assert!(!error.name().is_empty());
+    }
+}
+
+#[test]
+fn lookup_is_case_sensitive_and_rejects_empty_names() {
+    assert_eq!(Intrinsic::from_name("").expect_err("empty").name(), "");
+    assert_eq!(Role::from_name("").expect_err("empty").name(), "");
+    assert_eq!(AttrKey::from_name("").expect_err("empty").name(), "");
+    assert_eq!(EventKey::from_name("").expect_err("empty").name(), "");
+    assert!(Intrinsic::from_name("View").is_err());
+    assert!(Role::from_name("Dialog").is_err());
+    assert!(AttrKey::from_name("VALUE").is_err());
+    assert!(EventKey::from_name("Click").is_err());
+}
+
+#[test]
+fn registry_tables_have_unique_names_and_aliases() {
+    assert_unique_names(&names_of_intrinsics_with_aliases());
+    assert_unique_names(&entries_of(ROLES));
+    assert_unique_names(&entries_of(ATTR_KEYS));
+    assert_unique_names(&entries_of(EVENT_KEYS));
+}
+
+#[test]
+fn registry_iteration_is_deterministic_and_non_empty() {
+    let first = names_of(ROLES);
+    let second = names_of(ROLES);
+    assert_eq!(first, second);
+    assert_eq!(INTRINSICS.len(), 6);
+    assert_eq!(ROLES.len(), REQUIRED_ROLES.len() + 2);
+    assert_eq!(ATTR_KEYS.len(), CURRENT_ATTRS.len() + SEMANTIC_ATTRS.len());
+    assert_eq!(EVENT_KEYS.len(), CURRENT_EVENTS.len());
+    assert!(!names_of(ATTR_KEYS).is_empty());
+    assert!(!names_of(EVENT_KEYS).is_empty());
+}
+
+fn names_of_intrinsics() -> Vec<&'static str> {
+    INTRINSICS.iter().map(|entry| entry.name()).collect()
+}
+
+fn names_of_intrinsics_with_aliases() -> Vec<(&'static str, &'static [&'static str])> {
+    INTRINSICS
+        .iter()
+        .map(|entry| (entry.name(), entry.aliases()))
+        .collect()
+}

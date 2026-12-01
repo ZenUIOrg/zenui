@@ -44,7 +44,7 @@ Tier 是稳定性与发布承诺，分层是依赖方向；二者不一一对应
 | crate | 职责 | workspace normal dependencies |
 |---|---|---|
 | `zenui-core` | 行模型、响应式图、owner、事务、行集查询与 panic containment | 无 |
-| `zenui-style` | 编译期 class 词表、属性、条件与样式值 | 无 |
+| `zenui-style` | 编译期 class 词表、属性、条件、样式值与类型化词汇登记 | 无 |
 | `zenui-presentation` | runtime→renderer 的呈现输出契约：节点身份、快照、delta/update、文本编辑状态、语义与行带 | `zenui-style` |
 | `zenui-view` | 应用/宏→runtime 的输入契约：`MountPlan`、属性、事件、`For`/`Show`、`Read`、`HandlerOutcome`、挂载错误 | `zenui-core`、`zenui-style`、`zenui-presentation` |
 | `zenui-macro` | `view!` 与 `component` 的过程宏实现 | `zenui-style` |
@@ -72,7 +72,7 @@ Tier 是稳定性与发布承诺，分层是依赖方向；二者不一一对应
 ## 模块地图
 
 - `zenui-core`：公开 `graph`、`handle`、`metrics`、`model`（`change`/`id`/`row`/`rows`/`store`）、`owner`、`runtime`、`store`、`txn`、`view`；`arena`、`layout`、`panic`、`query` 是私有实现模块。
-- `zenui-style`：单文件词表，公开 `Property`、`ColorRole`、`Condition`、`Length`、`StyleDeclaration` 与样式值；不含布局、绘制或运行时状态。
+- `zenui-style`：公开 `Property`、`ColorRole`、`Condition`、`Length`、`StyleDeclaration`、样式值与 `vocabulary`（intrinsic、`Role`、`AttrKey`、`EventKey` 的登记表与查找）；不含布局、绘制或运行时状态。
 - `zenui-presentation`：单文件数据契约，公开 `NodeId`、`PresentationKey`、`PresentationSnapshot`、`PresentationDelta`、`PresentationUpdate`、`TextEditState`、`Appearance`、语义与行带类型；`NodeRef` 是 doc-hidden 的共享身份编码。
 - `zenui-view`：私有模块 `error`、`event`、`handler`、`plan`、`read`，在 crate 根 re-export 挂载计划、事件载荷、handler 结果、读源与 `MountError`/`MountResult`。
 - `zenui-macro`：单文件过程宏，只生成 facade 路径；语法错误经 `syn::Error` 变成编译错误。
@@ -129,7 +129,7 @@ Tier 是稳定性与发布承诺，分层是依赖方向；二者不一一对应
 |---|---|---|
 | `zenui`（根） | runtime 发布的常用类型、宏函数，以及它与契约共享的词汇 | `zenui-runtime`、`zenui-view`、`zenui-core`、`zenui-macro` |
 | `zenui::model` | 行模型、字段与过滤身份、事务词汇、行集 | `zenui-core` |
-| `zenui::style` | 编译期样式词表：属性、颜色、条件、长度与值 | `zenui-style` |
+| `zenui::style` | 编译期样式词表：属性、颜色、条件、长度、值，以及 `vocabulary` 词汇登记 | `zenui-style` |
 | `zenui::view` | 输入契约：挂载计划、事件载荷、`Read`、handler 与挂载错误 | `zenui-view` |
 | `zenui::presentation` | 呈现输出契约：节点身份、快照、增量与文本编辑状态 | `zenui-presentation` |
 | `zenui::prelude` | 高频稳定类型与宏的便利子集 | facade 汇总 |
@@ -158,6 +158,7 @@ cargo run -p xtask --locked -- size-report               # 行数热点与测试
 - [GLOSSARY.md](GLOSSARY.md)：共享领域词汇。
 - [docs/adr](docs/adr/)：已接受的架构决策。
 - [facade 规范路径](docs/internals/facade-规范路径.md)：公共入口、宏契约与 Tier 表。
+- [词汇登记](docs/internals/词汇登记.md)：intrinsic、Role、属性键与事件键的登记与并存边界。
 - [技术架构](docs/internals/技术架构.md)：目标技术模型与身份、执行边界。
 - [工作区治理](docs/internals/工作区治理.md)：成员继承、MSRV、lint 与尺寸基线。
 - [验证重点](docs/internals/验证重点.md)与[门禁覆盖](docs/internals/门禁覆盖.md)：行为证据到测试的映射。

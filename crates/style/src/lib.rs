@@ -1,14 +1,19 @@
-//! 编译期 class 词表与类型化样式声明。
+//! 编译期 class 词表、类型化样式声明与类型化词汇登记。
 //!
 //! `view!` 在展开期把 `class="..."` 字面量解析成本模块的声明；运行时与渲染器
 //! 只消费已解析的字段，不解析 CSS 字符串。词表是封闭的：未登记的 token 是编译错误。
 //!
+//! [`vocabulary`] 登记 intrinsic 标签、语义角色、属性键与事件键，供宏、呈现、
+//! 场景与辅助技术共用；它只提供词汇数据，当前不改变消费者的行为。
+//!
 //! 本 crate 是 Tier 1 公共面，不依赖任何 workspace crate；`zenui-macro` 与
-//! facade 都转发它的类型与构造函数。公开面只包含属性、条件、长度与值，
+//! facade 都转发它的类型与构造函数。公开面包含属性、条件、长度、值与词汇登记，
 //! 不含布局、绘制或运行时状态。
 
 #![forbid(unsafe_code)]
 #![deny(missing_docs)]
+
+pub mod vocabulary;
 
 /// class 声明影响的属性。简写在解析时展开到这些长手属性。
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
