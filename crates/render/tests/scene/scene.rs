@@ -2966,6 +2966,59 @@ fn class_tokens_resolve_through_the_scene_theme() {
 }
 
 #[test]
+fn the_scene_palette_derives_from_the_environment_theme() {
+    let mut app = Runtime::new();
+    app.mount(|| view! { <view aria:label="plain" /> })
+        .expect("mount");
+    let snapshot = app.presentation().expect("snapshot");
+    let paths = InteractionPaths::default();
+    let light = Scene::build_with(&snapshot, viewport(400.0), &SceneEnv::default(), &paths)
+        .expect("light scene");
+    let dark_env = SceneEnv::default().with_theme(Theme::dark());
+    let dark =
+        Scene::build_with(&snapshot, viewport(400.0), &dark_env, &paths).expect("dark scene");
+    assert_eq!(light.palette(), zenui_render::RenderPalette::light());
+    assert_eq!(dark.palette(), zenui_render::RenderPalette::dark());
+    assert_ne!(
+        light.palette().background,
+        dark.palette().background,
+        "the theme reaches paint through the scene"
+    );
+    assert_eq!(
+        dark_env.theme().mode(),
+        zenui_style::theme::ThemeMode::Dark,
+        "building a scene does not mutate the environment theme"
+    );
+    let plain = snapshot.find_label("plain").expect("plain").id();
+    assert_eq!(
+        light.node(plain).expect("light").rect(),
+        dark.node(plain).expect("dark").rect(),
+        "a color-only theme switch keeps geometry identical"
+    );
+}
+
+#[test]
+fn an_incomplete_theme_is_a_missing_theme_token_error() {
+    let mut app = Runtime::new();
+    app.mount(|| view! { <view aria:label="plain" /> })
+        .expect("mount");
+    let snapshot = app.presentation().expect("snapshot");
+    match Scene::build_with(
+        &snapshot,
+        viewport(400.0),
+        &SceneEnv::default().with_theme(Theme::empty()),
+        &InteractionPaths::default(),
+    ) {
+        Err(SceneError::MissingThemeToken { token }) => assert_eq!(
+            token,
+            TokenId::Color(ColorToken::Background),
+            "the palette reports its first missing color token"
+        ),
+        other => panic!("expected MissingThemeToken, got {other:?}"),
+    }
+}
+
+#[test]
 fn the_scene_cache_re_resolves_class_tokens_when_the_theme_changes() {
     let mut app = Runtime::new();
     app.mount(|| view! { <view aria:label="themed" class="bg-accent" /> })
@@ -3053,12 +3106,23 @@ fn a_custom_theme_override_changes_token_geometry() {
 }
 
 #[test]
-fn a_missing_theme_token_is_an_explicit_scene_error() {
+fn a_missing_style_token_is_an_explicit_scene_error() {
     const STYLE: &[StyleDeclaration] = &[StyleDeclaration::new(
         Property::Background,
-        StyleValue::Token(TokenId::Color(ColorToken::Primary)),
+        StyleValue::Token(TokenId::Color(ColorToken::Success)),
         Condition::Base,
     )];
+    // 调色板需要的颜色 token 全部提供，只缺 class 引用的 success；场景因此
+    // 能先派生调色板，再在样式解析处报告缺失的声明 token。
+    let mut theme = Theme::empty();
+    for descriptor in ColorToken::tokens() {
+        if descriptor.id() == TokenId::Color(ColorToken::Success) {
+            continue;
+        }
+        theme
+            .set(descriptor.id(), TokenValue::Color([1, 2, 3, 255]))
+            .expect("a color value fits a color token");
+    }
     let mut app = Runtime::new();
     app.open_window("main", |_| {
         Ok(MountPlan::new(vec![zenui::view::styled_element(
@@ -3075,7 +3139,7 @@ fn a_missing_theme_token_is_an_explicit_scene_error() {
     match Scene::build_with(
         &snapshot,
         viewport(400.0),
-        &SceneEnv::default().with_theme(Theme::empty()),
+        &SceneEnv::default().with_theme(theme),
         &InteractionPaths::default(),
     ) {
         Err(SceneError::MissingStyleToken {
@@ -3083,7 +3147,7 @@ fn a_missing_theme_token_is_an_explicit_scene_error() {
             token,
         }) => {
             assert_eq!(failed, node);
-            assert_eq!(token, TokenId::Color(ColorToken::Primary));
+            assert_eq!(token, TokenId::Color(ColorToken::Success));
         }
         other => panic!("expected MissingStyleToken, got {other:?}"),
     }

@@ -1395,6 +1395,17 @@ fn high_contrast_preferences_paint_with_the_system_window_color() {
         Some(expected),
         "high contrast overrides the dark appearance with COLOR_WINDOW"
     );
+    let scene = host.scene(MAIN).expect("scene");
+    assert_eq!(
+        scene.palette().background,
+        expected,
+        "the scene derives its palette from the high-contrast theme"
+    );
+    assert_eq!(
+        host.presentation(MAIN).expect("snapshot").appearance(),
+        Appearance::Dark,
+        "the high-contrast override does not rewrite the application appearance"
+    );
 }
 
 #[test]

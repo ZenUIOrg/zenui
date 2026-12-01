@@ -9,7 +9,10 @@ use zenui_render::{
     RenderPalette, RenderTargetConfig, Scene, SceneCache, SceneElement, SceneEnv, Viewport, wgpu,
 };
 
-/// 纯色调色板：0/255 分量在 Unorm 与 sRGB 目标下写出相同字节。
+/// 测试主题的颜色取值：0/255 分量在 Unorm 与 sRGB 目标下写出相同字节。
+///
+/// 绘制调色板由 [`test_theme`] 派生；这张表只用于给颜色 token 赋值。
+/// selection、caret 与滚动条颜色由主题按文档化的 alpha 派生，不在这里赋值。
 const TEST_PALETTE: RenderPalette = RenderPalette {
     background: [0, 0, 255, 255],
     surface: [0, 255, 0, 255],
@@ -36,6 +39,11 @@ const TEST_PALETTE: RenderPalette = RenderPalette {
 const BLUE_BGRA: [u8; 4] = [255, 0, 0, 255];
 const GREEN_BGRA: [u8; 4] = [0, 255, 0, 255];
 const RED_BGRA: [u8; 4] = [0, 0, 255, 255];
+
+/// 调色板的 RGBA 字节在 BGRA 目标上写出的字节序。
+fn bgra(rgba: [u8; 4]) -> [u8; 4] {
+    [rgba[2], rgba[1], rgba[0], rgba[3]]
+}
 
 fn runtime() -> Runtime {
     let mut app = Runtime::new();
@@ -68,6 +76,7 @@ fn test_theme() -> Theme {
             .set(TokenId::Color(token), TokenValue::Color(rgba))
             .expect("a color value fits a color token");
     };
+    set(ColorToken::Background, TEST_PALETTE.background);
     set(ColorToken::Surface, TEST_PALETTE.surface);
     set(ColorToken::Muted, TEST_PALETTE.control);
     set(ColorToken::MutedHover, TEST_PALETTE.control_hover);
@@ -115,19 +124,8 @@ fn render(
     width: u16,
     height: u16,
 ) -> Pixels {
-    render_with(context, scene, format, width, height, TEST_PALETTE)
-}
-
-fn render_with(
-    context: &GpuContext,
-    scene: &Scene,
-    format: wgpu::TextureFormat,
-    width: u16,
-    height: u16,
-    palette: RenderPalette,
-) -> Pixels {
     let config = RenderTargetConfig::new(format, width, height).expect("target config");
-    let mut renderer = GpuRenderer::new(context, config, palette);
+    let mut renderer = GpuRenderer::new(context, config);
     render_into(context, &mut renderer, scene, format, width, height)
 }
 
@@ -321,7 +319,6 @@ fn resizing_the_renderer_draws_the_new_target_size() {
     let mut renderer = GpuRenderer::new(
         &context,
         RenderTargetConfig::new(format, 320, 200).expect("target config"),
-        TEST_PALETTE,
     );
 
     for (width, height) in [(200_u16, 120_u16), (360, 240)] {
@@ -401,9 +398,20 @@ fn a_known_color_scene_renders_expected_pixels() {
 
     let editor = snapshot.find_label("Edit Alpha").expect("editor").id();
     let caret = scene.caret(editor).expect("caret");
+    let caret_bgra = bgra(scene.palette().caret);
+    let control_bgra = bgra(scene.palette().control);
+    let distance = |pixel: [u8; 4], target: [u8; 4]| -> u32 {
+        pixel[..3]
+            .iter()
+            .zip(&target[..3])
+            .map(|(left, right)| u32::from(left.abs_diff(*right)))
+            .sum()
+    };
     assert!(
-        pixels.any_in(caret.into(), |pixel| pixel[1] > 100),
-        "the white caret bar appears at its geometry: {caret:?}"
+        pixels.any_in(caret.into(), |pixel| {
+            distance(pixel, caret_bgra) < distance(pixel, control_bgra)
+        }),
+        "pixels at the caret geometry lean toward the theme caret color: {caret:?}"
     );
 }
 
@@ -723,10 +731,25 @@ fn the_dark_palette_paints_dark_surfaces() {
     };
     let app = runtime();
     let snapshot = app.presentation().expect("snapshot");
-    let scene = scene(&snapshot, 128.0, 128.0, 1.0);
+    let viewport = Viewport::new(128.0, 128.0, 1.0).expect("viewport");
+    let paths = InteractionPaths::default();
+    let light_scene = Scene::build_with(
+        &snapshot,
+        viewport,
+        &SceneEnv::default().with_theme(Theme::light()),
+        &paths,
+    )
+    .expect("light scene");
+    let dark_scene = Scene::build_with(
+        &snapshot,
+        viewport,
+        &SceneEnv::default().with_theme(Theme::dark()),
+        &paths,
+    )
+    .expect("dark scene");
     let format = wgpu::TextureFormat::Bgra8Unorm;
-    let light = render_with(&context, &scene, format, 128, 128, RenderPalette::light());
-    let dark = render_with(&context, &scene, format, 128, 128, RenderPalette::dark());
+    let light = render(&context, &light_scene, format, 128, 128);
+    let dark = render(&context, &dark_scene, format, 128, 128);
     assert!(
         light.at(4, 4)[..3].iter().all(|channel| *channel > 200),
         "the light surface is near white"
@@ -808,11 +831,6 @@ fn window_scale_changes_physical_pixels_not_layout() {
     assert_eq!(logical.viewport().scale(), 1.0);
 }
 
-/// TEST_PALETTE 的 scrollbar_thumb `[0, 64, 32]`。
-const SCROLLBAR_THUMB_BGRA: [u8; 4] = [32, 64, 0, 255];
-/// TEST_PALETTE 的 scrollbar_track `[64, 32, 0]`。
-const SCROLLBAR_TRACK_BGRA: [u8; 4] = [0, 32, 64, 255];
-
 fn tall_runtime(rows: usize) -> Runtime {
     let mut app = runtime();
     for index in 0..rows {
@@ -853,10 +871,10 @@ fn the_scrollbar_thumb_paints_at_top_middle_and_bottom_at_both_scales() {
             let track = bar.track();
             let center_x = ((thumb.x + thumb.width / 2.0) * scale).round() as u32;
             let thumb_y = ((thumb.y + thumb.height / 2.0) * scale).round() as u32;
-            assert_eq!(
-                pixels.at(center_x, thumb_y),
-                SCROLLBAR_THUMB_BGRA,
-                "scale {scale} offset {offset}: the thumb center is painted"
+            let thumb_pixel = pixels.at(center_x, thumb_y);
+            assert_ne!(
+                thumb_pixel, GREEN_BGRA,
+                "scale {scale} offset {offset}: the thumb covers the surface"
             );
             let track_y = if thumb.y <= track.y + 0.5 {
                 (thumb.bottom() + 2.0) * scale
@@ -864,10 +882,16 @@ fn the_scrollbar_thumb_paints_at_top_middle_and_bottom_at_both_scales() {
                 (track.y + 2.0) * scale
             }
             .round() as u32;
-            assert_eq!(
-                pixels.at(center_x, track_y),
-                SCROLLBAR_TRACK_BGRA,
-                "scale {scale} offset {offset}: the exposed track is painted"
+            let track_pixel = pixels.at(center_x, track_y);
+            assert_ne!(
+                track_pixel, GREEN_BGRA,
+                "scale {scale} offset {offset}: the exposed track covers the surface"
+            );
+            // 轨道是前景色 28 alpha，thumb 是次要前景色 190 alpha；两者都
+            // 由主题派生，在画面上必须不同。
+            assert_ne!(
+                thumb_pixel, track_pixel,
+                "scale {scale} offset {offset}: the thumb and track use different theme colors"
             );
             if offset == 0 {
                 assert!(
@@ -903,10 +927,11 @@ fn fitting_content_paints_no_scrollbar() {
     let scene = Scene::build(&snapshot, viewport).expect("scene");
     assert_eq!(scene.scrollbar(), None);
     let pixels = render(&context, &scene, wgpu::TextureFormat::Bgra8Unorm, 900, 700);
+    let surface_bgra = bgra(scene.palette().surface);
     assert!(
         !pixels.any_in(
             zenui_render::Rect::new(880.0, 0.0, 20.0, 700.0).into(),
-            |pixel| pixel == SCROLLBAR_THUMB_BGRA || pixel == SCROLLBAR_TRACK_BGRA
+            |pixel| pixel != surface_bgra
         ),
         "content that fits neither paints a thumb nor a track"
     );
@@ -934,36 +959,38 @@ fn non_srgb_targets_keep_palette_bytes_and_srgb_targets_encode_them() {
     let Some(context) = context() else {
         return;
     };
-    let midtone = RenderPalette {
-        surface: [128, 128, 128, 255],
-        ..TEST_PALETTE
-    };
+    let mut theme = test_theme();
+    theme
+        .set(
+            TokenId::Color(ColorToken::Surface),
+            TokenValue::Color([128, 128, 128, 255]),
+        )
+        .expect("a color value fits a color token");
     let mut app = runtime();
     add(&mut app, "Alpha");
     let snapshot = app.presentation().expect("snapshot");
-    let scene = scene(&snapshot, 128.0, 128.0, 1.0);
+    let viewport = Viewport::new(128.0, 128.0, 1.0).expect("viewport");
+    let scene = Scene::build_with(
+        &snapshot,
+        viewport,
+        &SceneEnv::default().with_theme(theme),
+        &zenui_render::InteractionPaths::default(),
+    )
+    .expect("scene");
 
-    let unorm = render_with(
-        &context,
-        &scene,
-        wgpu::TextureFormat::Bgra8Unorm,
-        128,
-        128,
-        midtone,
-    );
+    let unorm = render(&context, &scene, wgpu::TextureFormat::Bgra8Unorm, 128, 128);
     assert_eq!(
         unorm.at(4, 4),
         [128, 128, 128, 255],
         "a non-sRGB view keeps sRGB palette bytes unchanged"
     );
 
-    let srgb = render_with(
+    let srgb = render(
         &context,
         &scene,
         wgpu::TextureFormat::Bgra8UnormSrgb,
         128,
         128,
-        midtone,
     );
     let red = srgb.at(4, 4)[2];
     assert!(
@@ -1040,7 +1067,6 @@ fn partial_record_repaints_match_full_repaints_for_text_and_insertion() {
         let mut renderer = GpuRenderer::new(
             &context,
             RenderTargetConfig::new(format, 900, 700).expect("target config"),
-            RenderPalette::light(),
         );
 
         let update = app.presentation_update().expect("the first update");
@@ -1144,7 +1170,6 @@ fn partial_record_repaints_match_full_repaints_for_scroll_and_caret() {
         let mut renderer = GpuRenderer::new(
             &context,
             RenderTargetConfig::new(format, 900, 700).expect("target config"),
-            RenderPalette::light(),
         );
         let update = app.presentation_update().expect("the update");
         let snapshot = update.snapshot().clone();

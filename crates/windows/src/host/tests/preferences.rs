@@ -1,6 +1,7 @@
-//! 系统偏好、高对比度、文本缩放、调色板与环境代际。
+//! 系统偏好、高对比度、文本缩放、主题派生调色板与环境代际。
 
 use crate::host::preferences::theme_for;
+use zenui_render::RenderPalette;
 
 use super::support::*;
 use super::*;
@@ -28,24 +29,31 @@ fn high_contrast_overrides_the_application_appearance() {
         window_frame: [25, 26, 27, 255],
     };
     assert_eq!(
-        palette_for(Appearance::Dark, SystemPreferences::new(true, 100), || {
-            colors
-        }),
+        RenderPalette::from_theme(&theme_for(
+            Appearance::Dark,
+            SystemPreferences::new(true, 100),
+            || colors
+        ))
+        .expect("built-in themes cover every color token"),
         RenderPalette::high_contrast(colors),
         "high contrast overrides the dark appearance"
     );
     assert_eq!(
-        palette_for(Appearance::Dark, SystemPreferences::new(false, 100), || {
-            unreachable!("normal appearance does not sample system colors")
-        }),
+        RenderPalette::from_theme(&theme_for(
+            Appearance::Dark,
+            SystemPreferences::new(false, 100),
+            || { unreachable!("normal appearance does not sample system colors") }
+        ))
+        .expect("built-in themes cover every color token"),
         RenderPalette::dark()
     );
     assert_eq!(
-        palette_for(
+        RenderPalette::from_theme(&theme_for(
             Appearance::Light,
             SystemPreferences::new(false, 100),
             || { unreachable!("normal appearance does not sample system colors") }
-        ),
+        ))
+        .expect("built-in themes cover every color token"),
         RenderPalette::light()
     );
 }

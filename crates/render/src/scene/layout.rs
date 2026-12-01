@@ -59,13 +59,23 @@ impl SceneCache {
         env: &SceneEnv,
         paths: &InteractionPaths,
     ) -> Result<Scene, SceneError> {
+        // 先解析调色板再动保留布局：缺失颜色 token 是构建期错误，不能留下
+        // 已部分更新的缓存状态。
+        let palette = crate::gpu::RenderPalette::from_theme(env.theme()).map_err(|missing| {
+            SceneError::MissingThemeToken {
+                token: missing.token(),
+            }
+        })?;
         let stats = self.build_layout(snapshot, delta, viewport, env, paths)?;
         let layout = self.layout.as_ref().expect("a layout state after building");
         let shaper = &mut self.shaper;
-        emit(layout, snapshot, viewport, env, paths, shaper, stats)
+        emit(
+            layout, snapshot, viewport, env, paths, shaper, stats, palette,
+        )
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn emit(
     layout: &RetainedLayout,
     snapshot: &PresentationSnapshot,
@@ -74,6 +84,7 @@ fn emit(
     paths: &InteractionPaths,
     shaper: &mut TextShaper,
     stats: LayoutStats,
+    palette: crate::gpu::RenderPalette,
 ) -> Result<Scene, SceneError> {
     let root_layout = layout.tree.layout(layout.root).map_err(layout_error)?;
     // Taffy 把尺寸对齐到整像素；内容范围仍报告 viewport 的精确逻辑宽度，
@@ -93,6 +104,7 @@ fn emit(
             env.env_generation(),
             paths.generation(),
         ),
+        palette,
         viewport,
         content_extent,
         scroll_offset,

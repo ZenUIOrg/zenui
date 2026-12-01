@@ -47,3 +47,4 @@ pub use scene::{
     SceneError, SceneKey, SceneRowBand, TextRun, Visual,
 };
 pub use wgpu;
+pub use zenui_style::theme::Theme;

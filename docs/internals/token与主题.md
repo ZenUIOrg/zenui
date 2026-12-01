@@ -1,6 +1,6 @@
 # 设计 token 与主题
 
-`zenui-style` 的 `token` 模块登记设计 token，`theme` 模块定义平台中立的 `Theme` 契约。class 词表把间距、圆角、字号、字重、行高、边框宽度与颜色声明发射为 token 引用；场景构建时按 `SceneEnv` 携带的 `Theme` 解析成具体值。渲染调色板与 intrinsic 内建视觉仍使用 `RenderPalette`，尚未迁移到主题；迁移顺序见 [ADR-0045](../adr/0045-design-tokens-and-theming.md)。
+`zenui-style` 的 `token` 模块登记设计 token，`theme` 模块定义平台中立的 `Theme` 契约。class 词表把间距、圆角、字号、字重、行高、边框宽度与颜色声明发射为 token 引用；场景构建时按 `SceneEnv` 携带的 `Theme` 解析成具体值。绘制调色板不再是独立的视觉权威：`RenderPalette::from_theme` 把颜色 token 映射成 intrinsic 视觉与语义角色使用的颜色，场景构建时从同一主题派生并随场景交给绘制。迁移顺序见 [ADR-0045](../adr/0045-design-tokens-and-theming.md)。
 
 ## Token 登记
 
@@ -85,7 +85,32 @@ theme.set(
 let accent = theme.color(ColorToken::Primary)?;
 ```
 
-高对比度是宿主偏好，不是本 crate 的状态。宿主按 `HighContrastColors` 的九个字段采样系统窗口、文本、按钮底色、按钮悬停底纹、按钮按下底纹、次要文本、高亮、高亮文本与窗口边框颜色，再交给 `Theme::high_contrast`；`zenui-style` 不包含平台类型或 OS 调用。
+高对比度是宿主偏好，不是本 crate 的状态。宿主按 `HighContrastColors` 的九个字段采样系统窗口、文本、按钮底色、按钮悬停底纹、按钮按下底纹、次要文本、高亮、高亮文本与窗口边框颜色，再交给 `Theme::high_contrast`；`zenui-style` 不包含平台类型或 OS 调用。`HighContrastColors` 只有这一个定义，渲染层 re-export 它，宿主不必维护第二份形状。
+
+## 主题到绘制调色板
+
+`RenderPalette` 是主题的派生视图，不是并列的取值来源。`RenderPalette::from_theme` 逐字段读取颜色 token：
+
+| 调色板字段 | 颜色 token |
+| --- | --- |
+| `background` | `color.background` |
+| `surface` | `color.surface` |
+| `control`、`control_hover`、`control_pressed` | `color.muted`、`color.muted-hover`、`color.muted-pressed` |
+| `text` | `color.foreground` |
+| `text_muted` | `color.muted-foreground` |
+| `text_inverse` | `color.primary-foreground` |
+| `text_disabled` | `color.disabled-foreground` |
+| `border` | `color.border` |
+| `accent`、`accent_hover`、`accent_pressed` | `color.primary`、`color.primary-hover`、`color.primary-pressed` |
+| `danger`、`danger_hover` | `color.destructive`、`color.destructive-hover` |
+| `selection` | `color.primary` 的 RGB，alpha 80 |
+| `caret` | `color.foreground` |
+| `scrollbar_track` | light 与自定义主题用 `color.foreground` 的 RGB、alpha 28；dark 用 alpha 32；高对比度用不透明的 `color.muted` |
+| `scrollbar_thumb` | light、dark 与自定义主题用 `color.muted-foreground` 的 RGB、alpha 190；高对比度用不透明的 `color.border` |
+
+内建 light、dark 与高对比度主题因此逐字段复现迁移前的调色板；没有独立 token 的 selection、caret 与滚动条只由上表的 RGB 与 alpha 派生。主题缺少任一被映射的颜色 token 时，场景构建返回 `MissingThemeToken`，不回退默认值。
+
+调色板在场景构建时从 `SceneEnv` 的主题派生一次，存入 `Scene`：`Scene::palette()` 是绘制记录缓存、GPU 编码与清屏色共用的唯一来源。`PaintCache::prepare` 与 `GpuRenderer` 不再接受独立调色板参数；主题变化经场景进入绘制，调色板变化仍会触发整客户区回退。`RenderPalette::light()`、`dark()` 与 `high_contrast` 保留为兼容构造，等价于用对应主题调用 `from_theme`。
 
 ## class 词表到 token
 
@@ -112,27 +137,29 @@ class 词表是封闭的 token 名表，不是数值表：每条声明携带 `St
 
 - 属性与 token 类别必须匹配；把间距 token 写进背景色声明是场景错误，不做单位猜测。
 - 颜色 token 解析成 `Color::Literal` 字节，几何与排版 token 解析成逻辑点、字重或倍数；`ResolvedStyle` 因此已经包含主题取值。
-- 主题缺少被引用的 token 时场景返回 `MissingStyleToken`，不回退默认值。
-- inline `style:*` 的 `Color::Role` 仍由渲染调色板解析；token 只来自 class 词表。
+- 主题缺少被引用的 token 时场景返回 `MissingStyleToken`，不回退默认值。调色板派生先于样式解析：缺少调色板颜色 token 的主题会先得到 `MissingThemeToken`。
+- inline `style:*` 的 `Color::Role` 仍由主题派生的绘制调色板解析；token 只来自 class 词表。
 
 ## 主题的来源
 
-`SceneEnv` 携带 class token 解析使用的 `Theme`；`SceneEnv::default()` 是浅色主题。宿主在每帧选择主题并放进环境，和选择 `RenderPalette` 并列：Windows 宿主按应用外观与系统高对比度采样调用 light、dark 或 high-contrast 主题。主题不驱动 `dark:` 条件；该条件仍读取快照的 `Appearance`，所以宿主切换外观时需要同时切换两者。
+`SceneEnv` 携带 class token 与绘制调色板共同使用的 `Theme`；`SceneEnv::default()` 是浅色主题。宿主在每帧选择主题并放进环境：Windows 宿主按应用外观与系统高对比度采样调用 light、dark 或 high-contrast 主题，场景再从中派生调色板。高对比度覆盖只构造一份新的主题值，不修改应用外观或任何应用状态；应用重新选择 light/dark 时仍是内建主题。主题不驱动 `dark:` 条件；该条件仍读取快照的 `Appearance`，所以宿主切换外观时需要同时切换两者。
+
+内建主题之外，应用可以从 `Theme::light()`/`dark()` 出发覆盖个别 token；覆盖后的主题只改变被改写的取值。`Theme::empty()` 或不完整的自定义主题在场景构建时报告缺失 token：class 引用缺失值返回 `MissingStyleToken`，绘制调色板缺失颜色 token 返回 `MissingThemeToken`。
 
 ## 并存边界
 
-渲染调色板尚未迁移：
+迁移后仍保留的兼容面：
 
-- intrinsic 内建视觉与滚动条仍使用 `RenderPalette`；light/dark/高对比度调色板仍由渲染层构造。
-- inline `Color::Role` 仍按调色板解析；class 颜色不再经过调色板。
+- `RenderPalette` 类型与构造器保留给自定义后端与测试；内建构造从主题派生，绘制路径本身只读场景携带的那一份。
+- inline `Color::Role` 仍按场景调色板解析；class 颜色在场景构建时已成为具体字节。
 - `dark:` 条件仍由应用 `Appearance` 驱动，`ThemeMode` 不参与条件解析。
-- 迁移按 expand–contract 推进：渲染调色板迁移下一阶段完成，之后删除硬编码值。
+- 显式 `Color::Literal` 不经过主题或调色板，也不会被高对比度重映射。
 
 ## 验证
 
-单元测试固定了以下事实：每个 token 恰有一条登记并完成名称往返；登记名称唯一且按类别分组；未知、空与大小写不符的名称返回错误；各数值刻度单调递增；内建主题为每个 token 提供同类别值；缺失 token 与类别不匹配是显式错误；高对比度按上表映射系统颜色；每个既有 class utility 在浅色主题下解析成迁移前的默认值，深色主题只改变颜色 token。
+单元测试固定了以下事实：每个 token 恰有一条登记并完成名称往返；登记名称唯一且按类别分组；未知、空与大小写不符的名称返回错误；各数值刻度单调递增；内建主题为每个 token 提供同类别值；缺失 token 与类别不匹配是显式错误；高对比度按上表映射系统颜色；每个既有 class utility 在浅色主题下解析成迁移前的默认值，深色主题只改变颜色 token；内建 light/dark 主题派生的调色板逐字段等于迁移前的调色板，自定义主题按文档化的 alpha 派生 selection、caret 与滚动条；空主题缺少调色板颜色 token 是显式错误。
 
-场景测试固定了 token 解析的消费行为：同一快照在浅色与深色主题下得到不同的颜色但相同几何；自定义主题覆盖间距 token 会改变布局；空主题引用 class token 是 `MissingStyleToken`。
+场景与像素测试固定了主题的消费行为：同一快照在浅色与深色主题下得到不同的颜色但相同几何；自定义主题覆盖间距 token 会改变布局；调色板完整但不含 class 引用 token 的主题是 `MissingStyleToken`；场景报告从环境主题派生的调色板，主题切换改变调色板与像素但保留几何；空主题缺少调色板颜色 token 是 `MissingThemeToken`；高对比度主题把清屏色与内建视觉改为系统颜色，且不修改环境主题。
 
 ```sh,ignore
 cargo test -p zenui-style --locked

@@ -77,8 +77,8 @@ use crate::ole::{OleApartment, OleError};
 use crate::shortcuts::{EditorAction, accelerator_is_shadowed, editor_shortcut};
 use zenui_render::{
     GpuRenderer, HighContrastColors, InteractionPaths, PaintCache, PaintStats, Point, Rect,
-    RenderPalette, RenderTargetConfig, Scene, SceneCache, SceneEnv, SceneRowBand, Scrollbar,
-    TextAssets, Viewport, Visual, wgpu,
+    RenderTargetConfig, Scene, SceneCache, SceneEnv, SceneRowBand, Scrollbar, TextAssets, Viewport,
+    Visual, wgpu,
 };
 
 pub mod accessibility;
@@ -93,7 +93,7 @@ mod scroll;
 mod window;
 
 use crate::host::preferences::{
-    bump_env_generation, high_contrast_colors, palette_for, scene_env, system_wheel_lines,
+    bump_env_generation, high_contrast_colors, scene_env, system_wheel_lines,
 };
 
 #[cfg(test)]

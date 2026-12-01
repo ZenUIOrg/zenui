@@ -9,8 +9,8 @@ use std::time::{Duration, Instant};
 
 use crate::zenui::prelude::*;
 use zenui_render::{
-    InteractionPaths, LayoutStats, PaintCache, PaintStats, RenderPalette, Scene, SceneCache,
-    SceneEnv, Viewport,
+    InteractionPaths, LayoutStats, PaintCache, PaintStats, Scene, SceneCache, SceneEnv, Theme,
+    Viewport,
 };
 
 use crate::alloc;
@@ -192,12 +192,17 @@ pub struct WindowHarness {
     last_scene_revision: u64,
 }
 
-/// 与宿主一致的外观调色板；高对比度不进入性能负载。
-pub fn palette_of(snapshot: &PresentationSnapshot) -> RenderPalette {
+/// 与宿主一致的外观主题；高对比度不进入性能负载。
+fn theme_of(snapshot: &PresentationSnapshot) -> Theme {
     match snapshot.appearance() {
-        Appearance::Dark => RenderPalette::dark(),
-        Appearance::Light => RenderPalette::light(),
+        Appearance::Dark => Theme::dark(),
+        Appearance::Light => Theme::light(),
     }
+}
+
+/// 场景构建与绘制共用的环境：外观选择主题，主题派生绘制调色板。
+fn env_of(base: &SceneEnv, snapshot: &PresentationSnapshot) -> SceneEnv {
+    base.clone().with_theme(theme_of(snapshot))
 }
 
 /// 一次场景构建与绘制准备的计数。
@@ -273,16 +278,17 @@ impl WindowHarness {
     /// 性能负载把每次场景构建都当作一次成功呈现：准备绘制记录后立即提交，
     /// 下一次构建相对它产出 damage。被跳过帧的宿主路径不在这里模拟。
     fn build_scene(&mut self, update: &PresentationUpdate) -> PerfResult<SceneSample> {
+        let env = env_of(&self.env, update.snapshot());
         let scene = Scene::build_cached_with_delta(
             update.snapshot(),
             update.delta(),
             self.viewport,
-            &self.env,
+            &env,
             &self.paths,
             &mut self.cache,
         )
         .map_err(|error| fail(error.to_string()))?;
-        let paint = self.paint.prepare(&scene, palette_of(update.snapshot()));
+        let paint = self.paint.prepare(&scene);
         self.paint.commit();
         self.last_scene_revision = update.snapshot().revision();
         Ok(SceneSample {
@@ -400,16 +406,12 @@ impl WindowHarness {
             .app
             .presentation_of(self.window)
             .map_err(|error| fail(error.to_string()))?;
-        let scene = Scene::build_cached(
-            &snapshot,
-            self.viewport,
-            &self.env,
-            &self.paths,
-            &mut self.cache,
-        )
-        .map_err(|error| fail(error.to_string()))?;
+        let env = env_of(&self.env, &snapshot);
+        let scene =
+            Scene::build_cached(&snapshot, self.viewport, &env, &self.paths, &mut self.cache)
+                .map_err(|error| fail(error.to_string()))?;
         let layout_stats = scene.layout_stats();
-        let paint_stats = self.paint.prepare(&scene, palette_of(&snapshot));
+        let paint_stats = self.paint.prepare(&scene);
         self.paint.commit();
         let elapsed = started.elapsed();
         let mut counters = Counters::new();
@@ -489,15 +491,16 @@ impl MultiWindowHarness {
             let mut cache = SceneCache::new();
             let mut paint = PaintCache::new();
             if scene_enabled {
+                let env = env_of(&SceneEnv::default(), update.snapshot());
                 let scene = Scene::build_cached(
                     update.snapshot(),
                     viewport,
-                    &SceneEnv::default(),
+                    &env,
                     &InteractionPaths::default(),
                     &mut cache,
                 )
                 .map_err(|error| fail(error.to_string()))?;
-                paint.prepare(&scene, palette_of(update.snapshot()));
+                paint.prepare(&scene);
                 paint.commit();
             }
             states.push(MultiWindowState {
@@ -568,16 +571,17 @@ impl MultiWindowHarness {
             full_roots = full_roots.saturating_add(one["delta_full_roots"]);
             appearance = appearance.saturating_add(one["appearance_changed_turns"]);
             if self.scene_enabled && revision != state.scene_revision {
+                let env = env_of(&self.env, update.snapshot());
                 let scene = Scene::build_cached_with_delta(
                     update.snapshot(),
                     update.delta(),
                     self.viewport,
-                    &self.env,
+                    &env,
                     &self.paths,
                     &mut state.cache,
                 )
                 .map_err(|error| fail(error.to_string()))?;
-                let paint = state.paint.prepare(&scene, palette_of(update.snapshot()));
+                let paint = state.paint.prepare(&scene);
                 state.paint.commit();
                 state.scene_revision = revision;
                 scene_builds += 1;

@@ -11,8 +11,7 @@ use std::borrow::Cow;
 use zenui::prelude::*;
 use zenui_presentation::{NodeRef, PresentationSnapshot};
 use zenui_render::{
-    Damage, InteractionPaths, PaintCache, PaintStats, Rect, RenderPalette, Scene, SceneCache,
-    SceneEnv, Viewport,
+    Damage, InteractionPaths, PaintCache, PaintStats, Rect, Scene, SceneCache, SceneEnv, Viewport,
 };
 
 fn viewport(width: f32, height: f32) -> Viewport {
@@ -122,6 +121,7 @@ impl Fixture {
         snapshot: &PresentationSnapshot,
         delta: Option<&PresentationDelta>,
     ) -> (Scene, PaintStats) {
+        self.sync_theme(snapshot);
         let scene = Scene::build_cached_with_delta(
             snapshot,
             delta,
@@ -131,13 +131,14 @@ impl Fixture {
             &mut self.cache,
         )
         .expect("the retained build succeeds");
-        let stats = self.paint.prepare(&scene, palette(snapshot));
+        let stats = self.paint.prepare(&scene);
         self.paint.commit();
         (scene, stats)
     }
 
     /// 环境变化（滚动、hover、pointer 瞬态）后的重建与呈现。
     fn present_env(&mut self, snapshot: &PresentationSnapshot) -> (Scene, PaintStats) {
+        self.sync_theme(snapshot);
         let scene = Scene::build_cached(
             snapshot,
             self.viewport,
@@ -146,16 +147,20 @@ impl Fixture {
             &mut self.cache,
         )
         .expect("the retained build succeeds");
-        let stats = self.paint.prepare(&scene, palette(snapshot));
+        let stats = self.paint.prepare(&scene);
         self.paint.commit();
         (scene, stats)
     }
-}
 
-fn palette(snapshot: &PresentationSnapshot) -> RenderPalette {
-    match snapshot.appearance() {
-        Appearance::Dark => RenderPalette::dark(),
-        Appearance::Light => RenderPalette::light(),
+    /// 与宿主一致：外观选择内建主题，绘制调色板随场景派生。
+    fn sync_theme(&mut self, snapshot: &PresentationSnapshot) {
+        let theme = match snapshot.appearance() {
+            Appearance::Dark => zenui::style::theme::Theme::dark(),
+            Appearance::Light => zenui::style::theme::Theme::light(),
+        };
+        if self.env.theme() != &theme {
+            self.env = self.env.clone().with_theme(theme);
+        }
     }
 }
 
@@ -415,7 +420,7 @@ fn a_caret_blink_damages_only_the_caret() {
     )
     .expect("the same scene rebuilds");
     hidden.set_caret_visible(false);
-    let stats = fixture.paint.prepare(&hidden, palette(&document));
+    let stats = fixture.paint.prepare(&hidden);
     fixture.paint.commit();
     assert!(stats.damage_area() < 600 * 400, "the blink is local");
     assert_covers(stats.damage(), caret, "the hidden caret rect");
@@ -434,7 +439,7 @@ fn a_caret_blink_damages_only_the_caret() {
     )
     .expect("the same scene rebuilds again");
     shown.set_caret_visible(true);
-    let stats = fixture.paint.prepare(&shown, palette(&document));
+    let stats = fixture.paint.prepare(&shown);
     assert_covers(stats.damage(), caret, "the shown caret rect");
     assert_eq!(stats.elements_rebuilt(), 0);
 }
@@ -541,10 +546,7 @@ fn an_unchanged_frame_has_no_damage_and_no_rebuild() {
     assert_eq!(stats.damaged_elements(), 0);
     assert_eq!(stats.damage_area(), 0);
     // 同一份场景重复准备返回同一结果，不重复重建记录。
-    assert_eq!(
-        stats,
-        fixture.paint.prepare(&second_scene, palette(&document))
-    );
+    assert_eq!(stats, fixture.paint.prepare(&second_scene));
 }
 
 #[test]

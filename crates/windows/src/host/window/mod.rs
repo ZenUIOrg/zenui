@@ -120,7 +120,7 @@ impl Host {
         surface.configure(&device, &surface_config);
         let format = surface_config.format;
         let target = target_config(format, surface_config.width, surface_config.height)?;
-        let renderer = GpuRenderer::from_parts(&device, &queue, target, RenderPalette::default());
+        let renderer = GpuRenderer::from_parts(&device, &queue, target);
 
         // worker 只向当前存在的一个 HWND 投递一条合并后的消息；runtime 访问留在
         // UI 线程，关闭标志阻止宿主析构后的迟到投递。
@@ -957,12 +957,7 @@ impl Host {
             // 不同，必须在第一次绘制前换到新格式。
             self.format = config.format;
             let target = target_config(self.format, config.width, config.height)?;
-            self.renderer = GpuRenderer::from_parts(
-                &self.device,
-                &self.queue,
-                target,
-                RenderPalette::default(),
-            );
+            self.renderer = GpuRenderer::from_parts(&self.device, &self.queue, target);
             self.renderer_target = target;
         }
         surface.configure(&self.device, &config);

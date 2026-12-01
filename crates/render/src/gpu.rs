@@ -1,7 +1,9 @@
 //! GPU 渲染层：把 [`Scene`] 通过 `vello_gpu`/wgpu 画进任意 [`TextureView`]。
 //!
 //! 场景几何是逻辑像素；渲染时按 `Scene::viewport().scale()` 变换成物理像素。
-//! 目标视图的格式与尺寸由 [`RenderTargetConfig`] 声明，视图必须匹配。
+//! 目标视图的格式与尺寸由 [`RenderTargetConfig`] 声明，视图必须匹配。绘制
+//! 颜色来自场景携带的主题派生调色板（[`Scene::palette`]），渲染器不保存
+//! 第二份调色板。
 
 use std::error::Error;
 use std::fmt;
@@ -11,39 +13,21 @@ use vello_gpu::{
     RenderTargetConfig as VelloTargetConfig, TargetInit, TextureBindings,
 };
 use wgpu::{CommandEncoder, Device, Queue, TextureFormat, TextureView};
+pub use zenui_style::theme::HighContrastColors;
+use zenui_style::theme::{MissingToken, Theme, ThemeMode};
+use zenui_style::token::ColorToken;
 use zenui_style::{Color, ColorRole};
 
 use crate::paint::{PaintCache, PaintStats};
 use crate::scene::Scene;
 
-/// Windows 高对比度主题的系统颜色；RGBA 字节，alpha 为 255。
-///
-/// 宿主从 `GetSysColor` 采样后交给 [`RenderPalette::high_contrast`]；显式
-/// 字面颜色不经过这里。
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct HighContrastColors {
-    /// 窗口背景（`COLOR_WINDOW`）。
-    pub window: [u8; 4],
-    /// 窗口文本（`COLOR_WINDOWTEXT`）。
-    pub window_text: [u8; 4],
-    /// 按钮与输入框底色（`COLOR_BTNFACE`）。
-    pub button_face: [u8; 4],
-    /// 按钮悬停底纹（`COLOR_BTNHIGHLIGHT`）。
-    pub button_highlight: [u8; 4],
-    /// 按钮按下底纹（`COLOR_BTNSHADOW`）。
-    pub button_shadow: [u8; 4],
-    /// 次要、禁用文本（`COLOR_GRAYTEXT`）。
-    pub gray_text: [u8; 4],
-    /// 选中与强调色（`COLOR_HIGHLIGHT`）。
-    pub highlight: [u8; 4],
-    /// 强调色上的文本（`COLOR_HIGHLIGHTTEXT`）。
-    pub highlight_text: [u8; 4],
-    /// 窗口边框（`COLOR_WINDOWFRAME`）。
-    pub window_frame: [u8; 4],
-}
-
-/// GPU 层绘制内建视觉与 class 颜色角色时使用的调色板；各字段是 RGBA 字节，
+/// GPU 层绘制内建视觉与语义颜色角色时使用的调色板；各字段是 RGBA 字节，
 /// 按目标视图的转移函数解释。
+///
+/// 调色板是 [`Theme`] 的派生视图：[`RenderPalette::from_theme`] 把颜色 token
+/// 映射到字段，内建 light/dark/高对比度构造也是同一份映射的便利入口。场景在
+/// 构建时从 [`crate::SceneEnv`] 的主题解析出调色板，绘制记录缓存与
+/// [`GpuRenderer`] 只使用场景携带的那一份，不再接受独立的调色板输入。
 ///
 /// 纯色（0 或 255）在两种 BGRA 格式下写出相同的字节；中间调在 sRGB 视图上
 /// 会再经过一次传输编码。显示用途应请求非 sRGB 视图；只有 sRGB 视图时需要
@@ -90,90 +74,110 @@ pub struct RenderPalette {
     pub scrollbar_thumb: [u8; 4],
 }
 
+/// 选区高亮的 alpha：强调色半透明覆盖，选中文字仍可读。
+const SELECTION_ALPHA: u8 = 80;
+/// 浅色主题滚动条轨道的 alpha；深色主题使用略高的 [`DARK_SCROLLBAR_TRACK_ALPHA`]。
+const SCROLLBAR_TRACK_ALPHA: u8 = 28;
+/// 深色主题滚动条轨道的 alpha。
+const DARK_SCROLLBAR_TRACK_ALPHA: u8 = 32;
+/// 滚动条 thumb 的 alpha。
+const SCROLLBAR_THUMB_ALPHA: u8 = 190;
+
 impl RenderPalette {
-    /// 浅色外观的默认调色板。
-    pub const fn light() -> Self {
-        Self {
-            background: [244, 244, 245, 255],
-            surface: [255, 255, 255, 255],
-            control: [228, 228, 231, 255],
-            control_hover: [212, 212, 216, 255],
-            control_pressed: [161, 161, 170, 255],
-            text: [24, 24, 27, 255],
-            text_muted: [82, 82, 91, 255],
-            text_inverse: [255, 255, 255, 255],
-            text_disabled: [161, 161, 170, 255],
-            border: [161, 161, 170, 255],
-            accent: [37, 99, 235, 255],
-            accent_hover: [29, 78, 216, 255],
-            accent_pressed: [30, 64, 175, 255],
-            danger: [220, 38, 38, 255],
-            danger_hover: [185, 28, 28, 255],
-            selection: [37, 99, 235, 80],
-            caret: [24, 24, 27, 255],
-            scrollbar_track: [24, 24, 27, 28],
-            scrollbar_thumb: [82, 82, 91, 190],
-        }
-    }
-
-    /// 深色外观的调色板。
-    pub const fn dark() -> Self {
-        Self {
-            background: [9, 9, 11, 255],
-            surface: [24, 24, 27, 255],
-            control: [39, 39, 42, 255],
-            control_hover: [63, 63, 70, 255],
-            control_pressed: [82, 82, 91, 255],
-            text: [250, 250, 250, 255],
-            text_muted: [161, 161, 170, 255],
-            text_inverse: [24, 24, 27, 255],
-            text_disabled: [82, 82, 91, 255],
-            border: [63, 63, 70, 255],
-            accent: [96, 165, 250, 255],
-            accent_hover: [59, 130, 246, 255],
-            accent_pressed: [37, 99, 235, 255],
-            danger: [248, 113, 113, 255],
-            danger_hover: [239, 68, 68, 255],
-            selection: [96, 165, 250, 80],
-            caret: [250, 250, 250, 255],
-            scrollbar_track: [250, 250, 250, 32],
-            scrollbar_thumb: [161, 161, 170, 190],
-        }
-    }
-
-    /// 高对比度调色板：语义角色与内建视觉改用系统颜色。
+    /// 从主题解析绘制调色板。
     ///
-    /// `selection` 保留半透明覆盖，避免选中文本与背景同色；它的色相来自
-    /// 系统 highlight。`danger` 在系统高对比度里没有独立颜色，与 accent 使用
-    /// 同一个 highlight。显式字面颜色不受调色板影响。
-    pub const fn high_contrast(colors: HighContrastColors) -> Self {
-        Self {
-            background: colors.window,
-            surface: colors.window,
-            control: colors.button_face,
-            control_hover: colors.button_highlight,
-            control_pressed: colors.button_shadow,
-            text: colors.window_text,
-            text_muted: colors.gray_text,
-            text_inverse: colors.highlight_text,
-            text_disabled: colors.gray_text,
-            border: colors.window_frame,
-            accent: colors.highlight,
-            accent_hover: colors.highlight,
-            accent_pressed: colors.highlight,
-            danger: colors.highlight,
-            danger_hover: colors.highlight,
-            selection: [
-                colors.highlight[0],
-                colors.highlight[1],
-                colors.highlight[2],
-                80,
-            ],
-            caret: colors.window_text,
-            scrollbar_track: colors.button_face,
-            scrollbar_thumb: colors.window_frame,
-        }
+    /// 直接映射的颜色 token：
+    ///
+    /// | 字段 | token |
+    /// | --- | --- |
+    /// | `background` | `color.background` |
+    /// | `surface` | `color.surface` |
+    /// | `control` / `control_hover` / `control_pressed` | `color.muted` / `color.muted-hover` / `color.muted-pressed` |
+    /// | `text` | `color.foreground` |
+    /// | `text_muted` | `color.muted-foreground` |
+    /// | `text_inverse` | `color.primary-foreground` |
+    /// | `text_disabled` | `color.disabled-foreground` |
+    /// | `border` | `color.border` |
+    /// | `accent` / `accent_hover` / `accent_pressed` | `color.primary` / `color.primary-hover` / `color.primary-pressed` |
+    /// | `danger` / `danger_hover` | `color.destructive` / `color.destructive-hover` |
+    ///
+    /// 没有独立 token 的字段由基础 token 按文档化的 alpha 派生：
+    ///
+    /// - `selection` 是 `color.primary` 的 RGB 加 80 alpha；
+    /// - `caret` 是 `color.foreground`；
+    /// - light 与自定义主题的 `scrollbar_track` 是 `color.foreground` 的 RGB 加
+    ///   28 alpha，dark 用 32 alpha；高对比度用不透明的 `color.muted`；
+    /// - light、dark 与自定义主题的 `scrollbar_thumb` 是
+    ///   `color.muted-foreground` 的 RGB 加 190 alpha；高对比度用不透明的
+    ///   `color.border`。
+    ///
+    /// 内建主题因此逐字段复现迁移前的 light/dark/高对比度调色板。
+    ///
+    /// # Errors
+    ///
+    /// 主题缺少任一被映射的颜色 token 时返回 [`MissingToken`]；不回退默认值。
+    pub fn from_theme(theme: &Theme) -> Result<Self, MissingToken> {
+        let color = |token| theme.color(token);
+        Ok(Self {
+            background: color(ColorToken::Background)?,
+            surface: color(ColorToken::Surface)?,
+            control: color(ColorToken::Muted)?,
+            control_hover: color(ColorToken::MutedHover)?,
+            control_pressed: color(ColorToken::MutedPressed)?,
+            text: color(ColorToken::Foreground)?,
+            text_muted: color(ColorToken::MutedForeground)?,
+            text_inverse: color(ColorToken::PrimaryForeground)?,
+            text_disabled: color(ColorToken::DisabledForeground)?,
+            border: color(ColorToken::Border)?,
+            accent: color(ColorToken::Primary)?,
+            accent_hover: color(ColorToken::PrimaryHover)?,
+            accent_pressed: color(ColorToken::PrimaryPressed)?,
+            danger: color(ColorToken::Destructive)?,
+            danger_hover: color(ColorToken::DestructiveHover)?,
+            selection: with_alpha(color(ColorToken::Primary)?, SELECTION_ALPHA),
+            caret: color(ColorToken::Foreground)?,
+            scrollbar_track: match theme.mode() {
+                ThemeMode::HighContrast => color(ColorToken::Muted)?,
+                ThemeMode::Dark => {
+                    with_alpha(color(ColorToken::Foreground)?, DARK_SCROLLBAR_TRACK_ALPHA)
+                }
+                ThemeMode::Light | ThemeMode::Custom => {
+                    with_alpha(color(ColorToken::Foreground)?, SCROLLBAR_TRACK_ALPHA)
+                }
+            },
+            scrollbar_thumb: match theme.mode() {
+                ThemeMode::HighContrast => color(ColorToken::Border)?,
+                ThemeMode::Light | ThemeMode::Dark | ThemeMode::Custom => {
+                    with_alpha(color(ColorToken::MutedForeground)?, SCROLLBAR_THUMB_ALPHA)
+                }
+            },
+        })
     }
+
+    /// 浅色主题的派生调色板；等价于 [`RenderPalette::from_theme`] 加
+    /// [`Theme::light`]。
+    pub fn light() -> Self {
+        Self::from_theme(&Theme::light()).expect("the built-in light theme covers every token")
+    }
+
+    /// 深色主题的派生调色板；等价于 [`RenderPalette::from_theme`] 加
+    /// [`Theme::dark`]。
+    pub fn dark() -> Self {
+        Self::from_theme(&Theme::dark()).expect("the built-in dark theme covers every token")
+    }
+
+    /// 高对比度主题的派生调色板：语义角色与内建视觉改用系统颜色。
+    ///
+    /// 高对比度没有独立的破坏性颜色，`danger` 与 `accent` 共用 highlight；
+    /// `selection` 保留半透明覆盖。显式字面颜色不受调色板影响。
+    pub fn high_contrast(colors: HighContrastColors) -> Self {
+        Self::from_theme(&Theme::high_contrast(colors))
+            .expect("the built-in high-contrast theme covers every token")
+    }
+}
+
+const fn with_alpha(color: [u8; 4], alpha: u8) -> [u8; 4] {
+    [color[0], color[1], color[2], alpha]
 }
 
 impl Default for RenderPalette {
@@ -271,27 +275,23 @@ impl GpuContext {
 }
 
 /// 持有 vello 资源与目标配置的渲染器；每次渲染完整重放 [`Scene`]。
+///
+/// 绘制颜色来自场景携带的主题派生调色板，渲染器不保存独立调色板。
 pub struct GpuRenderer {
     renderer: vello_gpu::Renderer,
     resources: vello_gpu::Resources,
     depth: TextureView,
     config: RenderTargetConfig,
-    palette: RenderPalette,
 }
 
 impl GpuRenderer {
     /// 为目标配置创建渲染器；视图必须与该配置的格式和尺寸一致。
-    pub fn new(context: &GpuContext, config: RenderTargetConfig, palette: RenderPalette) -> Self {
-        Self::from_parts(context.device(), context.queue(), config, palette)
+    pub fn new(context: &GpuContext, config: RenderTargetConfig) -> Self {
+        Self::from_parts(context.device(), context.queue(), config)
     }
 
     /// 用已有的 device/queue 创建渲染器；surface 宿主可复用它的适配器。
-    pub fn from_parts(
-        device: &Device,
-        queue: &Queue,
-        config: RenderTargetConfig,
-        palette: RenderPalette,
-    ) -> Self {
+    pub fn from_parts(device: &Device, queue: &Queue, config: RenderTargetConfig) -> Self {
         let (renderer, resources) = vello_gpu::Renderer::new(device, queue, &config.vello());
         let depth = renderer.create_depth_texture_view(&RenderSize {
             width: config.width,
@@ -302,13 +302,7 @@ impl GpuRenderer {
             resources,
             depth,
             config,
-            palette,
         }
-    }
-
-    /// 切换调色板；下一帧生效。
-    pub const fn set_palette(&mut self, palette: RenderPalette) {
-        self.palette = palette;
     }
 
     /// 调整目标尺寸；复用已有的 vello 渲染器与资源，只重建深度视图。
@@ -342,7 +336,8 @@ impl GpuRenderer {
     ///
     /// 调用方通常先 [`PaintCache::prepare`] 检查 damage 并调度重绘，再调用
     /// 这里编码；同一份场景重复准备不会重建记录。呈现仍是完整帧：记录覆盖
-    /// 场景的全部可见元素，不依赖上一帧后备缓冲。
+    /// 场景的全部可见元素，不依赖上一帧后备缓冲。绘制颜色与清屏色都取自
+    /// 场景携带的主题派生调色板。
     pub fn render_prepared(
         &mut self,
         scene: &Scene,
@@ -350,11 +345,11 @@ impl GpuRenderer {
         target: &TextureView,
         encoder: &mut CommandEncoder,
     ) -> Result<PaintStats, RenderError> {
-        let palette = self.palette;
-        let stats = paint.prepare(scene, palette);
+        let stats = paint.prepare(scene);
         let frame = paint.frame().ok_or_else(|| RenderError::Render {
             message: String::from("the paint cache has no prepared frame"),
         })?;
+        let palette = frame.palette;
         let mut vello_scene = vello_gpu::Scene::new(self.config.width, self.config.height);
         crate::paint::encode(
             frame,
@@ -520,6 +515,87 @@ mod tests {
                 RenderPalette::high_contrast(COLORS)
             ),
             literal
+        );
+    }
+
+    #[test]
+    fn the_light_theme_reproduces_the_previous_light_palette() {
+        assert_eq!(
+            RenderPalette::from_theme(&Theme::light()).expect("the light theme is complete"),
+            RenderPalette::light()
+        );
+        let palette = RenderPalette::light();
+        assert_eq!(palette.background, [244, 244, 245, 255]);
+        assert_eq!(palette.surface, [255, 255, 255, 255]);
+        assert_eq!(palette.control, [228, 228, 231, 255]);
+        assert_eq!(palette.text, [24, 24, 27, 255]);
+        assert_eq!(palette.accent, [37, 99, 235, 255]);
+        assert_eq!(palette.selection, [37, 99, 235, 80]);
+        assert_eq!(palette.caret, [24, 24, 27, 255]);
+        assert_eq!(palette.scrollbar_track, [24, 24, 27, 28]);
+        assert_eq!(palette.scrollbar_thumb, [82, 82, 91, 190]);
+    }
+
+    #[test]
+    fn the_dark_theme_reproduces_the_previous_dark_palette() {
+        assert_eq!(
+            RenderPalette::from_theme(&Theme::dark()).expect("the dark theme is complete"),
+            RenderPalette::dark()
+        );
+        let palette = RenderPalette::dark();
+        assert_eq!(palette.background, [9, 9, 11, 255]);
+        assert_eq!(palette.surface, [24, 24, 27, 255]);
+        assert_eq!(palette.text, [250, 250, 250, 255]);
+        assert_eq!(palette.accent, [96, 165, 250, 255]);
+        assert_eq!(palette.selection, [96, 165, 250, 80]);
+        assert_eq!(palette.scrollbar_track, [250, 250, 250, 32]);
+        assert_eq!(palette.scrollbar_thumb, [161, 161, 170, 190]);
+    }
+
+    #[test]
+    fn a_custom_theme_derives_the_documented_alphas() {
+        use zenui_style::token::{TokenId, TokenValue};
+
+        let mut theme = Theme::empty();
+        let mut set = |token: ColorToken, rgba: [u8; 4]| {
+            theme
+                .set(TokenId::Color(token), TokenValue::Color(rgba))
+                .expect("a color value fits a color token");
+        };
+        set(ColorToken::Background, [1, 1, 1, 255]);
+        set(ColorToken::Surface, [2, 2, 2, 255]);
+        set(ColorToken::Foreground, [4, 5, 6, 255]);
+        set(ColorToken::Muted, [7, 8, 9, 255]);
+        set(ColorToken::MutedHover, [8, 9, 10, 255]);
+        set(ColorToken::MutedPressed, [9, 10, 11, 255]);
+        set(ColorToken::MutedForeground, [10, 11, 12, 255]);
+        set(ColorToken::DisabledForeground, [11, 12, 13, 255]);
+        set(ColorToken::Border, [12, 13, 14, 255]);
+        set(ColorToken::Primary, [13, 14, 15, 255]);
+        set(ColorToken::PrimaryHover, [14, 15, 16, 255]);
+        set(ColorToken::PrimaryPressed, [15, 16, 17, 255]);
+        set(ColorToken::PrimaryForeground, [16, 17, 18, 255]);
+        set(ColorToken::Destructive, [17, 18, 19, 255]);
+        set(ColorToken::DestructiveHover, [18, 19, 20, 255]);
+
+        let palette = RenderPalette::from_theme(&theme).expect("every mapped token is set");
+        assert_eq!(theme.mode(), ThemeMode::Custom);
+        assert_eq!(palette.background, [1, 1, 1, 255]);
+        assert_eq!(palette.surface, [2, 2, 2, 255]);
+        assert_eq!(palette.control, [7, 8, 9, 255]);
+        assert_eq!(palette.text, [4, 5, 6, 255]);
+        assert_eq!(palette.selection, [13, 14, 15, 80]);
+        assert_eq!(palette.caret, [4, 5, 6, 255]);
+        assert_eq!(palette.scrollbar_track, [4, 5, 6, 28]);
+        assert_eq!(palette.scrollbar_thumb, [10, 11, 12, 190]);
+    }
+
+    #[test]
+    fn a_missing_palette_token_is_an_explicit_error() {
+        let error = RenderPalette::from_theme(&Theme::empty()).expect_err("the empty theme");
+        assert_eq!(
+            error.token(),
+            zenui_style::token::TokenId::Color(ColorToken::Background)
         );
     }
 }

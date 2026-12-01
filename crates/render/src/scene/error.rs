@@ -45,6 +45,11 @@ pub enum SceneError {
         /// 缺失的主题 token。
         token: TokenId,
     },
+    /// 当前主题缺少绘制调色板需要的颜色 token；不会回退默认值。
+    MissingThemeToken {
+        /// 缺失的主题 token。
+        token: TokenId,
+    },
     /// leaf intrinsic（`checkbox` / `text-input`）带有子节点。
     UnsupportedContent {
         /// 携带子节点的元素。
@@ -84,6 +89,13 @@ impl fmt::Display for SceneError {
                 write!(
                     f,
                     "{node:?} references theme token `{}` but the theme has no value",
+                    token.name()
+                )
+            }
+            Self::MissingThemeToken { token } => {
+                write!(
+                    f,
+                    "the scene palette needs theme token `{}` but the theme has no value",
                     token.name()
                 )
             }
