@@ -32,7 +32,7 @@ jobs:
           # commit，squash merge 的单提交推送无需再按 SHA 抓取。
           fetch-depth: 2
 
-      # docs-only PR 跳过 Rust/模板/prototype 构建；代码 PR 仍跑完整矩阵。
+      # docs-only PR 跳过 Rust/模板构建；代码 PR 仍跑完整矩阵。
       # 两个 filter 的 count 用作条件，docs 列表交给链接检查脚本。
       - name: Detect changed paths
         id: filter
@@ -48,7 +48,6 @@ jobs:
               - 'tests/**'
               - 'crates/**'
               - 'templates/**'
-              - 'examples/**'
               - '.github/workflows/**'
               - '.github/actions/**'
               - '.github/scripts/**'
@@ -686,46 +685,3 @@ jobs:
               raise SystemExit(f"Windows jobs did not succeed: {failed}")
           print("Windows jobs succeeded or were skipped")
           PY
-
-  prototypes:
-    name: prototypes (${{ matrix.os }} / ${{ matrix.example }})
-    needs: changes
-    runs-on: ${{ matrix.os }}
-    timeout-minutes: 20
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [blacksmith-4vcpu-ubuntu-2604, blacksmith-6vcpu-macos-15, blacksmith-4vcpu-windows-2025]
-        example:
-          - examples/macro_poc
-          - examples/native_poc
-          - examples/desktop_poc
-    env:
-      CARGO_TERM_COLOR: always
-    steps:
-      - name: Check out
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-
-      - name: Install toolchain
-        if: needs.changes.outputs.code_count != '0'
-        run: |
-          cargo --version
-          rustc --version --verbose
-          rustup component add clippy rustfmt
-
-      - name: Install Linux font dependencies
-        if: runner.os == 'Linux' && matrix.example == 'examples/native_poc' && needs.changes.outputs.code_count != '0'
-        run: |
-          sudo apt-get update
-          sudo apt-get install --no-install-recommends --yes libfontconfig1-dev
-
-      - name: Format
-        if: needs.changes.outputs.code_count != '0'
-        run: cargo fmt --manifest-path ${{ matrix.example }}/Cargo.toml --all -- --check
-      - name: Clippy
-        if: needs.changes.outputs.code_count != '0'
-        run: cargo clippy --manifest-path ${{ matrix.example }}/Cargo.toml --workspace --all-targets --locked -- -D warnings
-
-      - name: Test
-        if: needs.changes.outputs.code_count != '0'
-        run: cargo test --manifest-path ${{ matrix.example }}/Cargo.toml --workspace --locked

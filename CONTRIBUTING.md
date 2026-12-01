@@ -2,9 +2,9 @@
 
 ## 开发范围
 
-ZenUI 使用固定 Rust 工具链。主工作区聚焦 headless Runtime 和可重复执行的模型场景；独立原型位于 `examples/`，各自管理依赖。
+ZenUI 使用固定 Rust 工具链。主工作区聚焦 headless Runtime、渲染器、平台契约与可重复执行的模型场景；可运行示例位于各自 crate 的 `examples/`。
 
-新应用从 `templates/minimal-app` 开始；它是独立 workspace，拥有自己的 `Cargo.lock` 与 `rust-toolchain.toml`。workspace 根是虚拟清单，`crates/zenui` 的 facade 是库，不提供二进制入口；`examples/` 与 `zenui-windows` 的 `todo_host` 是仓库内示例，不是新应用的起点。复制到仓库外、git 依赖与 release 构建见[从空目录开始](docs/SDK/从空目录开始.md)。
+新应用从 `templates/minimal-app` 开始；它是独立 workspace，拥有自己的 `Cargo.lock` 与 `rust-toolchain.toml`。workspace 根是虚拟清单，`crates/zenui` 的 facade 是库，不提供二进制入口；`crates/*/examples/` 与 `zenui-windows` 的 `todo_host` 是仓库内示例，不是新应用的起点。复制到仓库外、git 依赖与 release 构建见[从空目录开始](docs/SDK/从空目录开始.md)。
 
 工作区继承、实测 MSRV（1.90.0）、release profile 与尺寸基线见[工作区治理](docs/实现/工作区治理.md)。`cargo run -p xtask --locked -- check-architecture` 校验依赖边、unsafe 边界、预算与最小 consumer；`cargo run -p xtask --locked -- size-report` 输出生产文件与顶层测试目标计数。
 
@@ -19,11 +19,11 @@ cargo test --workspace --locked
 cargo run -p xtask --locked -- check-architecture
 ```
 
-涉及示例时运行对应命令：
+涉及示例与探针时运行对应命令：
 
 ```sh
 cargo test -p zenui-core --example syntax_model_shapes
-cargo test --manifest-path examples/macro_poc/Cargo.toml --workspace --locked
+cargo test -p zenui-render --test renderer_probes
 ```
 
 这些检查验证实际的格式、类型和单元行为，不引入文档治理、编号或统计台账。修改模板时，同时运行[模板说明](templates/minimal-app/README.md)中 `## 检查` 的命令。

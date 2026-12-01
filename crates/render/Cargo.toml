@@ -22,8 +22,11 @@ zenui-style.workspace = true
 [dev-dependencies]
 icu_provider.workspace = true
 icu_segmenter.workspace = true
+parley_engine.workspace = true
+vello_cpu.workspace = true
 zenui.workspace = true
 zenui-demo.workspace = true
+zenui-test-support.workspace = true
 
 [lints]
 workspace = true

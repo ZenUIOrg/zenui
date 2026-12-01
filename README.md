@@ -154,16 +154,10 @@ cargo run --release -p zenui-render --example scene_bench --locked
 
 它导入 100/1,000/10,000 行，在 32 行窗口下分别测量无缓存构建、缓存冷启动、稳定缓存重建、输入后的重建、跨行窗口更新，以及窗口内的滚动构建；只打印测量、提交元素数与可见行窗口，不作绝对时间断言。
 
-独立的原型工作区使用各自的 `Cargo.toml`。宏原型可以这样运行：
-
-```sh
-cargo test --manifest-path examples/macro_poc/Cargo.toml --workspace --locked
-```
-
 开发约定见 [CONTRIBUTING.md](CONTRIBUTING.md)。
 
 ## 许可证
 
 ZenUI 项目自身编写的代码与文档以 `MIT OR Apache-2.0` 双重许可发布，你可以任选其一使用。许可全文见 [LICENSE-MIT](LICENSE-MIT) 与 [LICENSE-APACHE](LICENSE-APACHE)。
 
-仓库中的第三方内容与资源保留各自许可，例如 `.agents/skills` 中的技能与 `examples/native_poc` 的 Tuffy 字体；上游声明见对应文件。
+仓库中的第三方内容与资源保留各自许可，例如 `.agents/skills` 中的技能与 `crates/test-support/assets` 的 Tuffy 字体；上游声明见对应文件。
