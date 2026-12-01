@@ -20,6 +20,7 @@ use crate::text::{CharRange, TextShaper};
 use super::build::Kind;
 use super::interaction::{InteractionPaths, SceneEnv, hovered_self, pressed_self};
 use super::retained::RetainedLayout;
+use super::stacking::{SceneLayer, Stacking, paint_children, z_index_of};
 use super::style::{Intrinsic, visual};
 use super::{
     CaretStop, Decoration, DecorationKind, LayoutStats, PaintElement, Scene, SceneCache,
@@ -54,6 +55,8 @@ struct Emitter<'a> {
     ///
     /// 包含块总是已发射的祖先，因此绝对定位节点取基址时它已在表里。
     origins: HashMap<TaffyNodeId, (Point, Point)>,
+    /// 同级 z 排序与 overlay 根提升；页面内容发射完后取出 overlay 根。
+    stacking: Stacking,
 }
 
 impl SceneCache {
@@ -141,8 +144,29 @@ fn emit(
             .collect(),
         bases: &bases,
         origins: HashMap::new(),
+        stacking: Stacking::new(snapshot, env),
     };
-    emitter.emit_node(layout.root, origin, Point::ZERO, shaper, &mut scene)?;
+    emitter.emit_node(
+        layout.root,
+        origin,
+        Point::ZERO,
+        shaper,
+        &mut scene,
+        SceneLayer::Content,
+    )?;
+    // overlay 层在页面内容之后发射：绘制覆盖内容，反向命中先于内容。
+    // 层内根按 z-index 与快照逻辑顺序排序，子树内部仍按同级规则。
+    let overlays = emitter.stacking.take_pending();
+    for overlay in overlays {
+        emitter.emit_node(
+            overlay.node,
+            overlay.origin,
+            overlay.content_origin,
+            shaper,
+            &mut scene,
+            SceneLayer::Overlay,
+        )?;
+    }
     // 与 GPU 剔除谓词一致：视口内的点只可能命中这份索引里的元素。
     scene.visible = scene
         .elements
@@ -183,6 +207,7 @@ impl Emitter<'_> {
         content_origin: Point,
         shaper: &mut TextShaper,
         scene: &mut Scene,
+        layer: SceneLayer,
     ) -> Result<(), SceneError> {
         let layout = self.layout.tree.layout(node).map_err(layout_error)?;
         let rect = Rect::new(
@@ -202,10 +227,15 @@ impl Emitter<'_> {
         self.origins
             .insert(node, (border_origin, content_border_origin));
         if node == self.layout.root {
-            for child in self.layout.tree.children(node).map_err(layout_error)? {
-                let (child_origin, child_content_origin) =
-                    self.child_origin(child, border_origin, content_border_origin)?;
-                self.emit_node(child, child_origin, child_content_origin, shaper, scene)?;
+            for child in paint_children(self.layout, node)? {
+                self.emit_child(
+                    child,
+                    border_origin,
+                    content_border_origin,
+                    shaper,
+                    scene,
+                    layer,
+                )?;
             }
             return Ok(());
         }
@@ -348,6 +378,7 @@ impl Emitter<'_> {
             rect,
             visual,
             resolved,
+            layer,
             disabled: element.disabled(),
             hovered,
             pointer_pressed,
@@ -361,14 +392,53 @@ impl Emitter<'_> {
             scene.paint.push(paint);
         }
 
-        for child in children {
-            if self.layout.meta.get(&child).map(|meta| meta.kind) != Some(Kind::Text) {
-                let (child_origin, child_content_origin) =
-                    self.child_origin(child, border_origin, content_border_origin)?;
-                self.emit_node(child, child_origin, child_content_origin, shaper, scene)?;
-            }
+        for child in paint_children(self.layout, node)? {
+            self.emit_child(
+                child,
+                border_origin,
+                content_border_origin,
+                shaper,
+                scene,
+                layer,
+            )?;
         }
         Ok(())
+    }
+
+    /// 发射一个子节点；页面内容层里的 overlay 根被推迟到 overlay 层。
+    fn emit_child(
+        &mut self,
+        child: TaffyNodeId,
+        parent_origin: Point,
+        parent_content_origin: Point,
+        shaper: &mut TextShaper,
+        scene: &mut Scene,
+        layer: SceneLayer,
+    ) -> Result<(), SceneError> {
+        let (origin, content_origin) =
+            self.child_origin(child, parent_origin, parent_content_origin)?;
+        if layer == SceneLayer::Content
+            && let Some(id) = self.overlay_root_id(child)
+        {
+            self.stacking.defer(
+                child,
+                origin,
+                content_origin,
+                z_index_of(self.layout, child),
+                id,
+            );
+            return Ok(());
+        }
+        self.emit_node(child, origin, content_origin, shaper, scene, layer)
+    }
+
+    /// 子节点若是环境标记的 overlay 根，返回它的 Node ID。
+    fn overlay_root_id(&self, node: TaffyNodeId) -> Option<NodeId> {
+        let meta = self.layout.meta.get(&node)?;
+        let Kind::Element(id) = meta.kind else {
+            return None;
+        };
+        self.stacking.is_overlay_root(id).then_some(id)
     }
 
     /// 子节点的基址：正常流子节点用声明父节点，绝对定位子节点用包含块。

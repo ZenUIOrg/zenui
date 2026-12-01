@@ -477,6 +477,7 @@ fn property_tokens(property: Property) -> TokenStream {
         Property::InsetLeft => quote! { InsetLeft },
         Property::AspectRatio => quote! { AspectRatio },
         Property::FlexGrow => quote! { FlexGrow },
+        Property::ZIndex => quote! { ZIndex },
         Property::Background => quote! { Background },
         Property::TextColor => quote! { TextColor },
         Property::BorderColor => quote! { BorderColor },
@@ -508,6 +509,9 @@ fn style_value_tokens(value: StyleValue) -> TokenStream {
         StyleValue::Position(position) => {
             let position = position_tokens(position);
             quote! { ::zenui::style::StyleValue::Position(::zenui::style::Position::#position) }
+        }
+        StyleValue::ZIndex(layer) => {
+            quote! { ::zenui::style::StyleValue::ZIndex(#layer) }
         }
         StyleValue::AspectRatio(ratio) => {
             let numerator = ratio.numerator();
@@ -612,7 +616,7 @@ fn border_style_tokens(value: zenui_style::BorderStyle) -> TokenStream {
     }
 }
 
-/// class 词表只产生布局、绘制与排版 token；其它类别不经过宏展开。
+/// class 词表只产生布局、绘制、排版与层叠 token；其它类别不经过宏展开。
 fn token_tokens(token: zenui_style::token::TokenId) -> TokenStream {
     use zenui_style::token::TokenId;
     let (variant_of_id, category, variant) = match token {
@@ -686,6 +690,19 @@ fn token_tokens(token: zenui_style::token::TokenId) -> TokenStream {
                 zenui_style::token::BorderWidthToken::None => "None",
                 zenui_style::token::BorderWidthToken::Thin => "Thin",
                 zenui_style::token::BorderWidthToken::Thick => "Thick",
+            },
+        ),
+        TokenId::ZLayer(token) => (
+            "ZLayer",
+            "ZLayerToken",
+            match token {
+                zenui_style::token::ZLayerToken::Base => "Base",
+                zenui_style::token::ZLayerToken::Raised => "Raised",
+                zenui_style::token::ZLayerToken::Sticky => "Sticky",
+                zenui_style::token::ZLayerToken::Overlay => "Overlay",
+                zenui_style::token::ZLayerToken::Modal => "Modal",
+                zenui_style::token::ZLayerToken::Toast => "Toast",
+                zenui_style::token::ZLayerToken::Tooltip => "Tooltip",
             },
         ),
         _ => unreachable!("the class vocabulary only emits style-shaped tokens"),
@@ -1932,6 +1949,15 @@ mod tests {
         );
         assert!(message.contains("Color::Token"), "{message}");
         assert!(!message.contains("plan.rs"), "{message}");
+    }
+
+    #[test]
+    fn stacking_classes_lower_to_z_layer_declarations() {
+        let expanded =
+            expand(quote! { <view class="absolute z-overlay" /> }).expect("stacking classes lower");
+        let tokens = expanded.to_string();
+        assert!(tokens.contains("ZIndex"), "{tokens}");
+        assert!(tokens.contains("ZLayerToken :: Overlay"), "{tokens}");
     }
 
     #[test]

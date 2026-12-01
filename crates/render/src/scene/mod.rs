@@ -1,8 +1,13 @@
 //! 从 presentation snapshot 构建平台无关的场景。
 //!
 //! 子模块按职责拆分：`build` 构建 Taffy 树与样式输入，`layout` 完成重排并发射
-//! 元素几何，`style` 解析 intrinsic 与声明，`interaction` 携带宿主交互环境，
-//! `view` 跟踪每个树的呈现视图。
+//! 元素几何，`style` 解析 intrinsic 与声明，`stacking` 决定同级 z 顺序与
+//! overlay 层的提升，`interaction` 携带宿主交互环境，`view` 跟踪每个树的呈现
+//! 视图。
+//!
+//! 场景元素按绘制顺序排列：页面内容层在前，由 z-index 排序的子树在后；
+//! 窗口 overlay 层最后发射，因此绘制覆盖页面内容、反向命中先于页面内容。
+//! 辅助功能树仍按快照的逻辑顺序发布，两者共享同一份几何。
 
 mod build;
 mod damage;
@@ -10,6 +15,7 @@ mod error;
 mod interaction;
 mod layout;
 mod retained;
+mod stacking;
 mod style;
 mod view;
 
@@ -17,6 +23,7 @@ pub use damage::Damage;
 pub(crate) use damage::translated;
 pub use error::SceneError;
 pub use interaction::{InteractionPaths, SceneEnv};
+pub use stacking::SceneLayer;
 pub use style::ResolvedStyle;
 pub use view::{PresentationApply, PresentationView};
 
@@ -82,6 +89,7 @@ pub struct SceneElement {
     rect: Rect,
     visual: Visual,
     resolved: ResolvedStyle,
+    layer: SceneLayer,
     disabled: bool,
     hovered: bool,
     pointer_pressed: bool,
@@ -121,6 +129,11 @@ impl SceneElement {
     /// class 声明解析后的绘制值。
     pub const fn resolved_style(&self) -> ResolvedStyle {
         self.resolved
+    }
+
+    /// 元素最终进入的窗口层；overlay 根的整棵子树都是 [`SceneLayer::Overlay`]。
+    pub const fn layer(&self) -> SceneLayer {
+        self.layer
     }
 
     /// 该元素在快照中是否 disabled。
@@ -639,7 +652,13 @@ impl Scene {
         self.caret_visible = visible;
     }
 
-    /// 已提交元素，按绘制顺序（先序），几何已按滚动偏移平移。
+    /// 已提交元素，按最终绘制顺序，几何已按滚动偏移平移。
+    ///
+    /// 同级按 `z-index` 升序、同值按声明顺序；在所属层内每个元素的子树
+    /// 保持连续（被提升到 overlay 层的根及其子树整体推迟到层末）。页面
+    /// 内容层在前，窗口 overlay 层在后，层边界不参与 z 值比较。没有
+    /// z-index 与 overlay 提升时，顺序与快照先序一致。辅助功能树不读取
+    /// 本顺序。
     ///
     /// viewport 外的元素仍在列表中并保留几何，但不生成 glyph run 与 caret
     /// stops；窗口变大、滚动或内容移动后按新 viewport 重新生成。
@@ -652,9 +671,10 @@ impl Scene {
         self.elements.iter().find(|element| element.id == id)
     }
 
-    /// 与视口相交的元素，按绘制顺序；离屏元素只存在于 [`Scene::elements`]。
+    /// 与视口相交的元素，按与 [`Scene::elements`] 相同的绘制顺序。
     ///
-    /// 索引在场景构建时一次算好，绘制与命中都不再扫描全部已提交元素。
+    /// 离屏元素只存在于 [`Scene::elements`]；剔除只按视口谓词过滤，不改变
+    /// 顺序。索引在场景构建时一次算好，绘制与命中都不再扫描全部已提交元素。
     pub fn visible_elements(&self) -> impl Iterator<Item = &SceneElement> {
         self.visible
             .iter()
@@ -690,11 +710,12 @@ impl Scene {
         row_window_for(band, self.scroll_offset as f32, self.viewport.height())
     }
 
-    /// 最上层命中：后绘制的元素优先，半开区间。
+    /// 最上层命中：窗口 overlay 层先于页面内容层，层内后绘制的元素优先。
     ///
-    /// `point` 是场景坐标；视口外的点始终返回 `None`，即使平移后的内容
-    /// 几何覆盖该点。视口内的点只可能落在与视口相交的元素上，因此只扫描
-    /// 可见索引，结果与全量反向扫描一致。
+    /// 命中沿 [`Scene::visible_elements`] 的反向进行，与绘制共用同一顺序和
+    /// 半开区间。`point` 是场景坐标；视口外的点始终返回 `None`，即使平移后
+    /// 的内容几何覆盖该点。视口内的点只可能落在与视口相交的元素上，因此
+    /// 只扫描可见索引，结果与全量反向扫描一致。
     pub fn hit_test(&self, point: Point) -> Option<NodeId> {
         let viewport = Rect::new(0.0, 0.0, self.viewport.width(), self.viewport.height());
         if !viewport.contains(point) {

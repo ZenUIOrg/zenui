@@ -11,4 +11,5 @@ mod presentation_view;
 mod retained;
 mod scene;
 mod segmentation;
+mod stacking;
 mod text_assets;

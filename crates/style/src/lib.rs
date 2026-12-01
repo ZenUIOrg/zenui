@@ -28,7 +28,7 @@ pub mod vocabulary;
 
 use crate::token::{
     BorderWidthToken, ColorToken, FontSizeToken, FontWeightToken, LineHeight, LineHeightToken,
-    RadiusToken, RadiusValue, SpacingToken, TokenId,
+    RadiusToken, RadiusValue, SpacingToken, TokenId, ZLayerToken,
 };
 
 /// class 声明影响的属性。简写在解析时展开到这些长手属性。
@@ -84,6 +84,8 @@ pub enum Property {
     AspectRatio,
     /// 剩余空间中的增长权重。
     FlexGrow,
+    /// 同级绘制顺序；只影响绘制与命中，不影响布局。
+    ZIndex,
     /// 背景颜色。
     Background,
     /// 文本颜色。
@@ -118,6 +120,9 @@ pub enum Property {
 
 impl Property {
     /// 绘制属性不参与布局；状态变体只允许设置这些属性。
+    ///
+    /// 层叠顺序（[`Self::ZIndex`]）虽然是绘制输入，但为了交互期顺序稳定，
+    /// 它也只允许基础声明：`hover:z-modal` 与布局属性一样在展开期拒绝。
     pub const fn is_paint(self) -> bool {
         matches!(
             self,
@@ -432,6 +437,8 @@ pub enum StyleValue {
     FullHeight,
     /// 定位方式。
     Position(Position),
+    /// 同级绘制顺序；主题 z 层级 token 或手工构造的显式值。
+    ZIndex(i16),
     /// 宽高比。
     AspectRatio(AspectRatio),
     /// 占据剩余空间。
@@ -607,6 +614,13 @@ fn parse_token(token: &str) -> Result<Vec<StyleDeclaration>, &'static str> {
         "static" => push(Property::Position, StyleValue::Position(Position::Static)),
         "relative" => push(Property::Position, StyleValue::Position(Position::Relative)),
         "absolute" => push(Property::Position, StyleValue::Position(Position::Absolute)),
+        "z-base" => push_layer(&mut push, ZLayerToken::Base),
+        "z-raised" => push_layer(&mut push, ZLayerToken::Raised),
+        "z-sticky" => push_layer(&mut push, ZLayerToken::Sticky),
+        "z-overlay" => push_layer(&mut push, ZLayerToken::Overlay),
+        "z-modal" => push_layer(&mut push, ZLayerToken::Modal),
+        "z-toast" => push_layer(&mut push, ZLayerToken::Toast),
+        "z-tooltip" => push_layer(&mut push, ZLayerToken::Tooltip),
         "aspect-square" => push(
             Property::AspectRatio,
             StyleValue::AspectRatio(AspectRatio::new(1, 1)),
@@ -819,6 +833,10 @@ fn push_radius(push: &mut impl FnMut(Property, StyleValue), token: RadiusToken) 
     push_token(push, Property::Radius, TokenId::Radius(token));
 }
 
+fn push_layer(push: &mut impl FnMut(Property, StyleValue), token: ZLayerToken) {
+    push_token(push, Property::ZIndex, TokenId::ZLayer(token));
+}
+
 fn push_leading(push: &mut impl FnMut(Property, StyleValue), token: LineHeightToken) {
     push_token(push, Property::LineHeight, TokenId::LineHeight(token));
 }
@@ -937,6 +955,7 @@ mod tests {
             TokenValue::FontWeight(weight) => StyleValue::Weight(weight),
             TokenValue::LineHeight(line) => StyleValue::LineHeight(line),
             TokenValue::BorderWidth(points) => StyleValue::Points(points),
+            TokenValue::ZLayer(layer) => StyleValue::ZIndex(layer),
             other => panic!("class tokens never resolve to {other:?}"),
         }
     }
@@ -1119,6 +1138,47 @@ mod tests {
                 inset(Property::InsetTop, SpacingToken::Step3),
                 inset(Property::InsetBottom, SpacingToken::Step3),
             ]
+        );
+    }
+
+    #[test]
+    fn stacking_utilities_map_to_z_layer_tokens() {
+        let parsed =
+            parse_class_literal("z-base z-raised z-sticky z-overlay z-modal z-toast z-tooltip")
+                .expect("parse");
+        let expected: Vec<StyleDeclaration> = [
+            ZLayerToken::Base,
+            ZLayerToken::Raised,
+            ZLayerToken::Sticky,
+            ZLayerToken::Overlay,
+            ZLayerToken::Modal,
+            ZLayerToken::Toast,
+            ZLayerToken::Tooltip,
+        ]
+        .into_iter()
+        .map(|layer| token(Property::ZIndex, TokenId::ZLayer(layer)))
+        .collect();
+        assert_eq!(parsed, expected);
+    }
+
+    #[test]
+    fn z_index_resolves_through_the_theme_and_is_base_only() {
+        let theme = Theme::light();
+        let resolved = |text: &str| {
+            parse_class_literal(text)
+                .expect("parse")
+                .into_iter()
+                .map(|declaration| (declaration.property(), resolve(declaration.value(), &theme)))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            resolved("z-overlay"),
+            vec![(Property::ZIndex, StyleValue::ZIndex(30))]
+        );
+        let state = parse_class_literal("hover:z-modal").expect_err("state variant");
+        assert_eq!(
+            state[0].message(),
+            "state variants may only set paint properties"
         );
     }
 

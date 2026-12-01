@@ -64,12 +64,14 @@ pub struct ResolvedStyle {
     radius: f32,
     radius_full: bool,
     opacity: f32,
+    z_index: Option<i32>,
     text: text::TextStyle,
 }
 
 impl ResolvedStyle {
     /// 没有任何声明的起点：颜色与边框未设置，圆角为 0，不透明度为 1，
-    /// 文本使用 14 点、400 字重、1.35 倍行高与方向相关起始对齐。
+    /// 未声明同级绘制顺序，文本使用 14 点、400 字重、1.35 倍行高与方向
+    /// 相关起始对齐。
     const fn initial() -> Self {
         Self {
             background: None,
@@ -80,6 +82,7 @@ impl ResolvedStyle {
             radius: 0.0,
             radius_full: false,
             opacity: 1.0,
+            z_index: None,
             text: text::TextStyle::DEFAULT,
         }
     }
@@ -136,6 +139,14 @@ impl ResolvedStyle {
     /// 元素自身绘制的不透明度（0–1）；不作用于子节点。
     pub const fn opacity(self) -> f32 {
         self.opacity
+    }
+
+    /// 声明的同级绘制顺序；`None` 表示未声明，参与同级 0 层。
+    ///
+    /// 值只在同一父级的兄弟之间比较；声明任何值的元素同时建立自己的
+    /// 层叠上下文。负值先于零与正值绘制，但仍在父元素自身之后。
+    pub const fn z_index(self) -> Option<i32> {
+        self.z_index
     }
 
     /// 文本字号（逻辑点）。
@@ -314,6 +325,7 @@ fn resolve_token(
             TokenValue::Spacing(points),
         ) => StyleValue::Points(points),
         (Property::Radius, TokenValue::Radius(value)) => StyleValue::Radius(value),
+        (Property::ZIndex, TokenValue::ZLayer(layer)) => StyleValue::ZIndex(layer),
         (Property::FontSize, TokenValue::FontSize(points)) => StyleValue::Points(points),
         (Property::FontWeight, TokenValue::FontWeight(weight)) => StyleValue::Weight(weight),
         (Property::LineHeight, TokenValue::LineHeight(value)) => StyleValue::LineHeight(value),
@@ -455,6 +467,9 @@ fn apply_declaration(
         }
         (Property::InsetLeft, StyleValue::Points(points)) => {
             style.inset.left = length(points as f32);
+        }
+        (Property::ZIndex, StyleValue::ZIndex(layer)) => {
+            resolved.z_index = Some(i32::from(layer));
         }
         (Property::AspectRatio, StyleValue::AspectRatio(ratio)) => {
             style.aspect_ratio = Some(ratio.ratio());
