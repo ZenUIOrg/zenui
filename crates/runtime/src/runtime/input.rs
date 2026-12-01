@@ -8,6 +8,10 @@ use super::turn::*;
 use super::*;
 
 impl Intent {
+    /// 用完整字段构造一个路由意图。
+    ///
+    /// 大多数调用方应使用下方的便捷构造器；需要同时指定来源、目标、载荷
+    /// 与修饰键的宿主适配层使用本入口。
     pub const fn new(
         source: EventSource,
         target: EventTarget,
@@ -49,6 +53,10 @@ impl Intent {
         )
     }
 
+    /// 激活应用自身。
+    ///
+    /// 目标是不携带 activation 的 `App`；runtime 派发时只做空报告，应用级
+    /// 激活由宿主按来源处理。它不会关闭、隐藏或重开任何窗口。
     pub const fn activate_app() -> Self {
         Self::new(
             EventSource::Window,
@@ -143,18 +151,22 @@ impl Intent {
         )
     }
 
+    /// 意图来源：指针、键盘、窗口或辅助功能。
     pub const fn source(self) -> EventSource {
         self.source
     }
 
+    /// 意图目标：具体节点、窗口 activation 或应用自身。
     pub const fn target(self) -> EventTarget {
         self.target
     }
 
+    /// 意图载荷；决定派发路径与默认动作。
     pub const fn payload(self) -> IntentPayload {
         self.payload
     }
 
+    /// 构造意图时捕获的修饰键状态。
     pub const fn modifiers(self) -> Modifiers {
         self.modifiers
     }
@@ -1380,6 +1392,15 @@ impl Runtime {
         Some(state.elements[element].id)
     }
 
+    /// 按 label 找到复选框并派发一次 change；label 只是解析助手。
+    ///
+    /// 解析到 Node ID 后与原生派发共用同一条路径。handler 的 `Err`/panic
+    /// 进入返回的 [`TurnReport`]，已提交写入保留。
+    ///
+    /// # Errors
+    ///
+    /// 找不到 label 或目标不是复选框时返回 [`MountError::Component`]；
+    /// 隐藏/挂起窗口与预算超限同样以 `Component` 文本报告。
     pub fn change(&mut self, label: &str, value: bool) -> Result<TurnReport, MountError> {
         self.dispatch_label(
             FindTarget::Label(label.to_owned()),
@@ -1476,6 +1497,15 @@ impl Runtime {
         })
     }
 
+    /// 按 label 找到表单并派发一次 submit；label 只是解析助手。
+    ///
+    /// handler 的 `Err`/panic 进入返回的 [`TurnReport`]，已提交写入保留。
+    ///
+    /// # Errors
+    ///
+    /// 找不到 label 或目标没有 submit handler 时返回
+    /// [`MountError::Component`]；目标级拒绝（隐藏、挂起、预算）同样以
+    /// `Component` 文本报告。
     pub fn submit(&mut self, label: &str) -> Result<TurnReport, MountError> {
         self.dispatch_label(
             FindTarget::Label(label.to_owned()),

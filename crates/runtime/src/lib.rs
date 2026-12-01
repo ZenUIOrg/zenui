@@ -9,6 +9,7 @@
 //! 驱动原生消息与 surface，不保留第二份关闭决定或编辑状态（`ADR-0007`）。
 
 #![forbid(unsafe_code)]
+#![deny(missing_docs)]
 
 extern crate self as zenui;
 
@@ -81,6 +82,11 @@ pub use zenui_view::{
 pub use zenui_macro::{component, view};
 
 pub mod prelude {
+    //! 高频公共类型的便利导入入口。
+    //!
+    //! 与 facade 的 `zenui::prelude` 同源；它只是便利集合，不定义规范路径，
+    //! 也不承诺完整导出，稳定导入应使用 facade 的规范路径。
+
     pub use crate::{
         ActivationId, BlurEvent, CatalogError, ChangeEvent, Children, ChildrenFactory, ClickEvent,
         CloseError, CloseEvent, CloseOutcome, ClosePolicy, CloseRequest, CloseSource, Code,

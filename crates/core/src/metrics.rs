@@ -1,35 +1,56 @@
 use std::ops::AddAssign;
 
+/// 一次快照的运行时性能计数器；各字段从零开始单调递增，读取不会重置。
+///
+/// [`crate::runtime::Runtime::counters`] 汇总各子系统的累计值；测试与性能
+/// 门禁用 [`Counters::delta`] 取两步之间的增量，而不是清零后重测。
 #[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
 pub struct Counters {
+    /// 行集查询因 revision 变化而重新求值的次数；命中缓存不计数。
     pub query_evals: u64,
 
+    /// 构造共享行集时物化行 ID 的次数；空结果不物化。
     pub id_materializations: u64,
 
+    /// 行集缓存构建次数。
     pub cache_builds: u64,
 
+    /// 查询构建期间实际访问的行数。
     pub row_visits: u64,
 
+    /// 控件挂载次数。
     pub mounts: u64,
 
+    /// 控件卸载次数。
     pub unmounts: u64,
 
+    /// memo 重新求值的次数；脏检查命中缓存不计。
     pub memo_recomputes: u64,
 
+    /// 成功提交的帧数。
     pub commits: u64,
 
+    /// 焦点变化次数，包括清除焦点。
     pub focus_moves: u64,
 
+    /// caret 写入次数。
     pub caret_ops: u64,
 
+    /// 模型读操作次数。
     pub io_reads: u64,
 
+    /// 模型写操作次数；相等写入与 no-op 不计数。
     pub io_writes: u64,
 
+    /// 标题字符串克隆次数。
     pub string_clones: u64,
 }
 
 impl Counters {
+    /// 逐字段计算 `self - earlier`；计数器倒退的字段记 0（`saturating_sub`）。
+    ///
+    /// 两次快照应来自同一 runtime 的同一测量窗口；混用不同来源或不同
+    /// runtime 的快照没有意义。
     pub fn delta(self, earlier: Counters) -> Counters {
         Counters {
             query_evals: self.query_evals.saturating_sub(earlier.query_evals),
@@ -50,6 +71,10 @@ impl Counters {
         }
     }
 
+    /// 所有字段的算术和。
+    ///
+    /// 只用于同一上下文内的相等/非零比较和粗粒度预算；各字段单位不同，
+    /// 这个和不是可比较的工作量。
     pub fn total(self) -> u64 {
         self.query_evals
             + self.id_materializations

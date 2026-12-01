@@ -10,10 +10,12 @@ members = [
     "crates/render",
     "crates/runtime",
     "crates/host",
+    "crates/test",
     "crates/test-support",
     "crates/windows",
     "crates/demo",
     "crates/perf",
+    "crates/platform-tests",
     "crates/conformance",
     "xtask",
 ]
@@ -28,7 +30,7 @@ license = "MIT OR Apache-2.0"
 publish = false
 repository = "https://github.com/ZenUIOrg/zenui"
 readme = "README.md"
-# 由真实依赖图实测的 MSRV（方法见 docs/实现/工作区治理.md），不是
+# 由真实依赖图实测的 MSRV（方法见 docs/internals/工作区治理.md），不是
 # rust-toolchain.toml 固定工具链的拷贝。
 rust-version = "1.90.0"
 
@@ -45,6 +47,7 @@ zenui-presentation = { path = "crates/presentation" }
 zenui-render = { path = "crates/render" }
 zenui-runtime = { path = "crates/runtime" }
 zenui-style = { path = "crates/style" }
+zenui-test = { path = "crates/test" }
 zenui-test-support = { path = "crates/test-support" }
 zenui-view = { path = "crates/view" }
 zenui-windows = { path = "crates/windows" }

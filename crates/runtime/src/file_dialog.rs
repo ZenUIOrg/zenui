@@ -1,3 +1,12 @@
+//! 应用发起的原生文件对话框。
+//!
+//! 应用在 `Event`/`Delivery` 处理器里用 [`WindowCtx::request_file_dialog`]
+//! 排队请求；宿主用 [`Runtime::take_file_dialog_requests`] 取出、由平台后端
+//! 呈现，再用 [`Runtime::complete_file_dialog_request`] 写回结果。结果经
+//! `drive_tasks` 的 `Delivery` turn 交付为 [`FileDialogOutcome`]；取消不是
+//! 错误。请求按 [`FileDialogKind`] 使用选项字段，文件夹忽略过滤器、建议
+//! 文件名与默认扩展名。
+
 use std::fmt;
 use std::path::PathBuf;
 
@@ -14,10 +23,14 @@ pub struct FileFilter {
 }
 
 impl FileFilter {
+    /// 过滤器在对话框里显示的名称，例如 `文本文件`。
     pub fn name(&self) -> &str {
         &self.name
     }
 
+    /// 归一化后的扩展名列表：不含前导点，空扩展名已被丢弃。
+    ///
+    /// 顺序与调用 [`FileDialogOptions::filter`] 时给出的顺序一致。
     pub fn extensions(&self) -> &[String] {
         &self.extensions
     }
@@ -53,6 +66,7 @@ pub struct FileDialogOptions {
 }
 
 impl FileDialogOptions {
+    /// 打开单个文件；标题、过滤器为空，保存专用字段不适用。
     #[must_use]
     pub fn open_file() -> Self {
         Self {
@@ -64,6 +78,7 @@ impl FileDialogOptions {
         }
     }
 
+    /// 打开多个文件；结果可以携带多个路径，是唯一允许多选的 kind。
     #[must_use]
     pub fn open_files() -> Self {
         Self {
@@ -90,6 +105,7 @@ impl FileDialogOptions {
         }
     }
 
+    /// 设置对话框标题；空标题表示由平台使用默认标题。
     #[must_use]
     pub fn titled(mut self, title: impl Into<String>) -> Self {
         self.title = title.into();
@@ -140,10 +156,12 @@ impl FileDialogOptions {
         self
     }
 
+    /// 对话框用途；决定哪些字段生效、结果是否允许多个路径。
     pub fn kind(&self) -> FileDialogKind {
         self.kind
     }
 
+    /// 对话框标题；未设置时为空，由平台使用默认标题。
     pub fn title(&self) -> &str {
         &self.title
     }
@@ -189,8 +207,13 @@ impl Default for FileDialogOptions {
 /// 一次文件对话框的结果；用户取消不是错误。
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum FileDialogOutcome {
+    /// 用户确认；路径列表按平台返回的顺序排列。只有
+    /// [`FileDialogKind::OpenFiles`] 会携带多个路径，保存与选择文件夹恰好
+    /// 一个。
     Picked(Vec<PathBuf>),
+    /// 用户取消；这不是错误，continuation 照常收到这次结果。
     Cancelled,
+    /// 宿主无法完成对话框；平台文本保留在 [`FileDialogError`] 里。
     Failed(FileDialogError),
 }
 
@@ -222,6 +245,7 @@ impl std::error::Error for FileDialogError {}
 /// 宿主完成一个已经取出的请求时的拒绝原因；请求本身不会重试。
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum FileDialogRequestError {
+    /// 请求由另一个 ZenUI Runtime 创建，不能在这个运行时完成。
     WrongRuntime,
     /// 任务已被取消、锚点已失效，或请求不属于这个运行时。
     Stale,
@@ -255,14 +279,20 @@ pub struct FileDialogRequest {
 }
 
 impl FileDialogRequest {
+    /// 请求的锚点窗口；平台后端应把它作为对话框的 owner。
+    ///
+    /// 取出时锚点仍可见且可接受输入；窗口所有权任务的 anchor 在取出后
+    /// 仍可能关闭，完成时由运行时再次校验。
     pub const fn anchor(&self) -> WindowCtx {
         self.anchor
     }
 
+    /// 应用给出的只读选项；字段按 [`FileDialogKind`] 生效。
     pub fn options(&self) -> &FileDialogOptions {
         &self.options
     }
 
+    /// 这次请求是否允许用户选择多个路径；只有打开多个文件为真。
     pub const fn allows_multiple(&self) -> bool {
         self.options.allows_multiple()
     }

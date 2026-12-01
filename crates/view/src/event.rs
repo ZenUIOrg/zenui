@@ -90,23 +90,34 @@ impl fmt::Debug for WindowTarget {
 /// 路由型输入的来源；指针、键盘、菜单等共享同一套目标校验与错误通道。
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum EventSource {
+    /// 指针输入：鼠标或触摸命中元素后进入事件路由的点击。
     Pointer,
+    /// 键盘输入：Enter/Space 节点激活、表单提交与文本编辑派发都以此标记
+    /// 来源。
     Keyboard,
+    /// 菜单命令发起的节点交互来源。
     Menu,
+    /// 托盘动作发起的节点交互来源。
     Tray,
+    /// 辅助技术动作：UIA provider 排队的 Invoke/Toggle/ReplaceValue 等节点操作。
     Accessibility,
+    /// 窗口级命令：激活窗口或应用，不以节点为路由目标。
     Window,
 }
 
 /// 一次 Intent 的目标；窗口目标携带打开时的 activation。
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum EventTarget {
+    /// 已解析的节点目标；派发前按 Node 身份校验存活、可见与启用。
     Node(NodeId),
+    /// 窗口根目标；携带打开时的 activation，旧 activation 在路由前被拒绝。
     Window(WindowTarget),
+    /// 应用级目标；不需要窗口或节点。
     App,
 }
 
 impl EventTarget {
+    /// 节点目标时返回该 Node；[`EventTarget::Window`] 与 [`EventTarget::App`] 返回 `None`。
     pub const fn node(self) -> Option<NodeId> {
         match self {
             Self::Node(node) => Some(node),
@@ -114,6 +125,7 @@ impl EventTarget {
         }
     }
 
+    /// 窗口目标时返回携带 activation 的 [`WindowTarget`]；其它目标返回 `None`。
     pub const fn window(self) -> Option<WindowTarget> {
         match self {
             Self::Window(window) => Some(window),
@@ -142,6 +154,7 @@ pub struct Modifiers {
 }
 
 impl Modifiers {
+    /// 按 shift、control、alt、meta 的顺序构造修饰键快照。
     pub const fn new(shift: bool, control: bool, alt: bool, meta: bool) -> Self {
         Self {
             shift,
@@ -151,18 +164,22 @@ impl Modifiers {
         }
     }
 
+    /// Shift 是否按下。
     pub const fn shift(self) -> bool {
         self.shift
     }
 
+    /// Control 是否按下。
     pub const fn control(self) -> bool {
         self.control
     }
 
+    /// Alt 是否按下。
     pub const fn alt(self) -> bool {
         self.alt
     }
 
+    /// Meta（Windows 键或 Command 键）是否按下。
     pub const fn meta(self) -> bool {
         self.meta
     }
@@ -176,24 +193,32 @@ pub struct Point {
 }
 
 impl Point {
+    /// 以逻辑坐标（逻辑点）构造位置；不做范围或 DPI 校验。
     pub const fn new(x: f32, y: f32) -> Self {
         Self { x, y }
     }
 
+    /// 水平逻辑坐标。
     pub const fn x(self) -> f32 {
         self.x
     }
 
+    /// 垂直逻辑坐标。
     pub const fn y(self) -> f32 {
         self.y
     }
 }
 
+/// 触发点击的鼠标键；辅助技术与合成点击没有具体按键。
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum MouseButton {
+    /// 主键，通常是左键。
     Primary,
+    /// 次键，通常是右键。
     Secondary,
+    /// 中键。
     Middle,
+    /// 宿主识别的其它键，或无法归类的按键。
     Other,
 }
 
@@ -205,6 +230,7 @@ pub struct EventFlow {
 }
 
 impl EventFlow {
+    /// 未消费、未跳过默认动作的初始 flow；新事件载荷以它开始。
     pub const NONE: Self = Self {
         consumed: false,
         prevented: false,
@@ -220,15 +246,23 @@ impl EventFlow {
         self.prevented = true;
     }
 
+    /// 是否已消费；消费同时停止后续阶段与默认动作。
     pub const fn is_consumed(self) -> bool {
         self.consumed
     }
 
+    /// 是否跳过默认动作；它不停止传播。
     pub const fn prevents_default(self) -> bool {
         self.prevented
     }
 }
 
+/// click 与 dblclick 的 typed 载荷。
+///
+/// `target` 是最初命中的节点，`current_target` 随捕获/冒泡阶段变为正在
+/// 运行处理器的节点。处理器可 `consume` 停止后续阶段与节点默认，或
+/// `prevent_default` 只跳过默认。`click_count >= 2` 时，常规路由结束后
+/// 还会派发 dblclick。
 #[derive(Clone, PartialEq, Debug)]
 pub struct ClickEvent {
     source: EventSource,
@@ -263,46 +297,59 @@ impl ClickEvent {
         }
     }
 
+    /// 产生这次点击的输入来源。
     pub const fn source(&self) -> EventSource {
         self.source
     }
 
+    /// 最初命中的节点；捕获/冒泡中的祖先处理器不应把它当作自身。
     pub const fn target(&self) -> NodeId {
         self.target
     }
 
+    /// 正在运行处理器的节点；捕获/冒泡阶段沿路径替换，`Click` 槽运行时是
+    /// closest-wins 选中的节点。
     pub const fn current_target(&self) -> NodeId {
         self.current_target
     }
 
+    /// 指针在逻辑坐标下的位置；辅助技术、键盘激活与无坐标原语为 `None`。
     pub const fn position(&self) -> Option<Point> {
         self.position
     }
 
+    /// 触发的鼠标键；没有具体按键时为 `None`。
     pub const fn button(&self) -> Option<MouseButton> {
         self.button
     }
 
+    /// 宿主给出的点击计数：1 是普通单击；2 及以上让路由在常规 click 之后
+    /// 尝试 dblclick。
     pub const fn click_count(&self) -> u8 {
         self.click_count
     }
 
+    /// 点击发生时的修饰键快照；宿主未提供时为默认值（全部未按下）。
     pub const fn modifiers(&self) -> Modifiers {
         self.modifiers
     }
 
+    /// 停止后续捕获/冒泡阶段与全部节点默认动作；已提交的写入保留。
     pub fn consume(&mut self) {
         self.flow.consume();
     }
 
+    /// 只跳过节点默认动作，后续捕获/冒泡阶段继续。
     pub fn prevent_default(&mut self) {
         self.flow.prevent_default();
     }
 
+    /// 是否已消费；消费让本 turn 的 `TurnOutcome.consumed` 为真。
     pub const fn is_consumed(&self) -> bool {
         self.flow.is_consumed()
     }
 
+    /// 是否跳过默认动作；它不停止传播，但关闭默认动作门。
     pub const fn prevents_default(&self) -> bool {
         self.flow.prevents_default()
     }
@@ -313,6 +360,11 @@ impl ClickEvent {
     }
 }
 
+/// text-input 编辑后的 typed 载荷。
+///
+/// 只在文本实际改变（编辑或组合提交）时派发，caret 与 selection 移动不
+/// 派发。`value` 是编辑后的完整文本，组合提交在 compositionend 之后派发。
+/// 本地编辑在处理器运行前已经应用到编辑器，flow 不会回滚它。
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub struct InputEvent {
     source: EventSource,
@@ -334,39 +386,52 @@ impl InputEvent {
         }
     }
 
+    /// 产生这次编辑的输入来源：键盘或辅助技术。
     pub const fn source(&self) -> EventSource {
         self.source
     }
 
+    /// 发生编辑的输入节点。
     pub const fn target(&self) -> NodeId {
         self.target
     }
 
+    /// 正在运行处理器的节点；输入事件不沿祖先路由，因而等于 `target`。
     pub const fn current_target(&self) -> NodeId {
         self.current_target
     }
 
+    /// 编辑后的完整文本，不是插入片段；替换、删除与组合提交都给出整串新值。
     pub fn value(&self) -> &str {
         &self.value
     }
 
+    /// 设置消费位；输入事件已是本次编辑的最后一个节点处理器，已应用到
+    /// 编辑器的文本不回滚。
     pub fn consume(&mut self) {
         self.flow.consume();
     }
 
+    /// 只跳过宿主默认动作；本地编辑已经应用，输入事件没有祖先传播阶段。
     pub fn prevent_default(&mut self) {
         self.flow.prevent_default();
     }
 
+    /// 是否已消费；消费让本 turn 的 `TurnOutcome.consumed` 为真。
     pub const fn is_consumed(&self) -> bool {
         self.flow.is_consumed()
     }
 
+    /// 是否跳过默认动作。
     pub const fn prevents_default(&self) -> bool {
         self.flow.prevents_default()
     }
 }
 
+/// checkbox 等布尔控件的 change 载荷。
+///
+/// `proposed` 是处理器运行前建议的新值；处理器可消费或跳过默认来阻止
+/// 本地切换，已提交的模型写入不受影响。
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub struct ChangeEvent {
     source: EventSource,
@@ -388,14 +453,17 @@ impl ChangeEvent {
         }
     }
 
+    /// 触发这次切换的来源。
     pub const fn source(&self) -> EventSource {
         self.source
     }
 
+    /// 发生切换的布尔控件节点。
     pub const fn target(&self) -> NodeId {
         self.target
     }
 
+    /// 正在运行处理器的节点；change 不沿祖先路由，因而等于 `target`。
     pub const fn current_target(&self) -> NodeId {
         self.current_target
     }
@@ -405,42 +473,77 @@ impl ChangeEvent {
         self.proposed
     }
 
+    /// 阻止本地切换与后续默认动作；已在处理器内提交的写入保留。
     pub fn consume(&mut self) {
         self.flow.consume();
     }
 
+    /// 只阻止本地切换；事件结果仍按 `prevented` 报告给宿主。
     pub fn prevent_default(&mut self) {
         self.flow.prevent_default();
     }
 
+    /// 是否已消费；消费让本 turn 的 `TurnOutcome.consumed` 为真。
     pub const fn is_consumed(&self) -> bool {
         self.flow.is_consumed()
     }
 
+    /// 是否跳过默认动作（本地切换）。
     pub const fn prevents_default(&self) -> bool {
         self.flow.prevents_default()
     }
 }
 
+/// 元素上的事件槽。
+///
+/// 每个元素对同一事件种类至多一个槽；重复声明在挂载时报
+/// [`crate::MountError::DuplicateHandler`]。普通路由槽的 `Err` 与 panic
+/// 停止本事件的剩余阶段与默认动作，并把错误交给 turn 报告；焦点/失焦槽
+/// 只报告结果。
 pub enum Event {
+    /// closest-wins 选出的元素处理器（命中节点或其最近祖先），在捕获之后、
+    /// 冒泡之前运行。
     Click(Box<dyn FnMut(&mut ClickEvent) -> HandlerOutcome>),
+    /// 捕获阶段：从窗口根沿路径到命中节点，路径上每个带槽元素（含命中
+    /// 节点）各运行一次。
     ClickCapture(Box<dyn FnMut(&mut ClickEvent) -> HandlerOutcome>),
+    /// 冒泡阶段：从命中节点的父节点向窗口根，每个带槽的祖先各运行一次，晚于目标处理器。
     ClickBubble(Box<dyn FnMut(&mut ClickEvent) -> HandlerOutcome>),
+    /// 双击处理器；仅当 `click_count >= 2` 且常规路由未被消费时，在命中节点上按 closest-wins 运行。
     DblClick(Box<dyn FnMut(&mut ClickEvent) -> HandlerOutcome>),
+    /// text-input 编辑后的处理器；组合提交在 compositionend 之后运行。
     Input(Box<dyn FnMut(&mut InputEvent) -> HandlerOutcome>),
+    /// 布尔控件切换前的处理器；`proposed` 尚未应用。
     Change(Box<dyn FnMut(&mut ChangeEvent) -> HandlerOutcome>),
+    /// form 提交处理器；`type="submit"` 按钮点击或输入框 Enter 触发。
     Submit(Box<dyn FnMut(&mut SubmitEvent) -> HandlerOutcome>),
+    /// 节点 keydown 处理器；从派发目标节点向窗口根选择最近的处理器
+    /// （closest-wins），只运行一个。
     KeyDown(Box<dyn FnMut(&mut KeyEvent) -> HandlerOutcome>),
+    /// 捕获阶段 keydown：窗口根到派发目标节点沿途的带槽元素（含目标
+    /// 节点）；早于 `KeyDown`。
     KeyDownCapture(Box<dyn FnMut(&mut KeyEvent) -> HandlerOutcome>),
+    /// 冒泡阶段 keydown：目标节点的父节点到窗口根；晚于 `KeyDown`。
     KeyDownBubble(Box<dyn FnMut(&mut KeyEvent) -> HandlerOutcome>),
+    /// 焦点落到节点时运行；结算只读取 [`HandlerOutcome`]，不读取 flow。
     Focus(Box<dyn FnMut(&mut FocusEvent) -> HandlerOutcome>),
+    /// 焦点离开节点时运行；结算只读取 [`HandlerOutcome`]，不读取 flow。
     Blur(Box<dyn FnMut(&mut BlurEvent) -> HandlerOutcome>),
+    /// 本地组合开始；`text` 是空 preedit。
     CompositionStart(Box<dyn FnMut(&mut CompositionEvent) -> HandlerOutcome>),
+    /// 组合 preedit 更新；`text` 是新的 preedit 全文。
     CompositionUpdate(Box<dyn FnMut(&mut CompositionEvent) -> HandlerOutcome>),
+    /// 组合确认；`text` 是最终候选文本，本地提交已经应用。
     CompositionEnd(Box<dyn FnMut(&mut CompositionEvent) -> HandlerOutcome>),
+    /// 组合取消；`text` 是被丢弃的 preedit，编辑器已恢复到组合前的位置。
     CompositionCancel(Box<dyn FnMut(&mut CompositionEvent) -> HandlerOutcome>),
 }
 
+/// 表单提交的 typed 载荷。
+///
+/// `form` 是最近的 form 祖先；提交由 `type="submit"` 按钮点击、文本输入
+/// Enter 或辅助技术动作触发。`consume` 与 `prevent_default` 只进入本 turn
+/// 的 outcome；submit 本身没有后续默认动作需要跳过。
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub struct SubmitEvent {
     form: NodeId,
@@ -463,6 +566,7 @@ impl SubmitEvent {
         self.form
     }
 
+    /// 触发提交的来源：指针、键盘或辅助技术。
     pub const fn source(&self) -> EventSource {
         self.source
     }
@@ -477,10 +581,12 @@ impl SubmitEvent {
         self.flow.prevent_default();
     }
 
+    /// 是否已消费；只影响本 turn 的 outcome，不停止任何后续阶段。
     pub const fn is_consumed(&self) -> bool {
         self.flow.is_consumed()
     }
 
+    /// 是否跳过默认动作；submit 没有后续默认动作，该值只进入 turn outcome。
     pub const fn is_prevented(&self) -> bool {
         self.flow.prevents_default()
     }
@@ -489,10 +595,16 @@ impl SubmitEvent {
 /// 焦点移动的来源：显式命令，或旧目标离开可见集合后的自动结算。
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum FocusCause {
+    /// 显式焦点命令引起的移动。
     Command,
+    /// 旧焦点目标离开可见集合后，由结构结算选择的接任目标。
     Settlement,
 }
 
+/// 焦点落到节点的 typed 载荷。
+///
+/// 结算只读取 [`HandlerOutcome`]：`Err`/panic 记入 turn 报告；
+/// `consume`/`prevent_default` 完全不会生效，也不进入 turn outcome。
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct FocusEvent {
     target: NodeId,
@@ -512,35 +624,47 @@ impl FocusEvent {
         }
     }
 
+    /// 接收焦点的节点。
     pub const fn target(self) -> NodeId {
         self.target
     }
 
+    /// 正在运行处理器的节点；焦点处理只在该节点上运行，因而等于 `target`。
     pub const fn current_target(self) -> NodeId {
         self.current_target
     }
 
+    /// 这次焦点移动的原因。
     pub const fn cause(self) -> FocusCause {
         self.cause
     }
 
+    /// 设置 flow 的消费位；焦点结算完全忽略 flow，因此不会阻止焦点移动
+    /// 或改变 turn outcome。
     pub fn consume(&mut self) {
         self.flow.consume();
     }
 
+    /// 设置 flow 的默认动作跳过位；焦点结算完全忽略它。
     pub fn prevent_default(&mut self) {
         self.flow.prevent_default();
     }
 
+    /// 是否已消费；焦点结算忽略该值。
     pub const fn is_consumed(self) -> bool {
         self.flow.is_consumed()
     }
 
+    /// 是否跳过默认动作；焦点结算不读取该值。
     pub const fn prevents_default(self) -> bool {
         self.flow.prevents_default()
     }
 }
 
+/// 焦点离开节点的 typed 载荷。
+///
+/// 与 [`FocusEvent`] 相同，结算只读取 [`HandlerOutcome`]；flow 完全不会
+/// 生效，也不进入 turn outcome。
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct BlurEvent {
     target: NodeId,
@@ -560,30 +684,37 @@ impl BlurEvent {
         }
     }
 
+    /// 失去焦点的节点。
     pub const fn target(self) -> NodeId {
         self.target
     }
 
+    /// 正在运行处理器的节点；blur 只在该节点上运行，因而等于 `target`。
     pub const fn current_target(self) -> NodeId {
         self.current_target
     }
 
+    /// 这次焦点移动的原因。
     pub const fn cause(self) -> FocusCause {
         self.cause
     }
 
+    /// 设置 flow 的消费位；blur 结算忽略 flow，不改变焦点或 turn outcome。
     pub fn consume(&mut self) {
         self.flow.consume();
     }
 
+    /// 设置默认动作跳过位；blur 结算忽略它。
     pub fn prevent_default(&mut self) {
         self.flow.prevent_default();
     }
 
+    /// 是否已消费；blur 结算忽略该值。
     pub const fn is_consumed(self) -> bool {
         self.flow.is_consumed()
     }
 
+    /// 是否跳过默认动作；blur 结算不读取该值。
     pub const fn prevents_default(self) -> bool {
         self.flow.prevents_default()
     }
@@ -592,9 +723,13 @@ impl BlurEvent {
 /// 一次本地 composition 的阶段；候选确认是 `End`，取消恢复是 `Cancel`。
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum CompositionPhase {
+    /// 组合开始；`text` 是空 preedit。
     Start,
+    /// preedit 更新；`text` 是新的 preedit 全文。
     Update,
+    /// 候选确认；`text` 是最终提交的文本。
     End,
+    /// 组合取消；`text` 是被丢弃的 preedit。
     Cancel,
 }
 
@@ -631,42 +766,55 @@ impl CompositionEvent {
         }
     }
 
+    /// 发生组合的输入节点。
     pub const fn target(&self) -> NodeId {
         self.target
     }
 
+    /// 正在运行处理器的节点；组合事件只在输入节点上运行，因而等于 `target`。
     pub const fn current_target(&self) -> NodeId {
         self.current_target
     }
 
+    /// 当前组合阶段。
     pub const fn phase(&self) -> CompositionPhase {
         self.phase
     }
 
+    /// 阶段相关的文本：Start/Update 是 preedit 全文，End 是确认的候选文本，Cancel 是被丢弃的 preedit。
     pub fn text(&self) -> &str {
         &self.text
     }
 
+    /// 编辑器 caret 的字符偏移（Unicode scalar），相对输入框完整文本，不是 preedit 内偏移。
     pub const fn caret(&self) -> usize {
         self.caret
     }
 
+    /// 归一化的选区区间 `(start, end)`，按字符偏移；`None` 或折叠选择表示
+    /// 没有选中文本。
     pub const fn selection(&self) -> Option<(usize, usize)> {
         self.selection
     }
 
+    /// 设置消费位；Start/Update/End 把它写入本 turn outcome，Cancel 的结算
+    /// 只读取 [`HandlerOutcome`]。组合已应用到本地编辑器，消费不会回滚编辑。
     pub fn consume(&mut self) {
         self.flow.consume();
     }
 
+    /// 只跳过宿主默认动作；组合的本地应用已经发生，Cancel 结算不读取该值。
     pub fn prevent_default(&mut self) {
         self.flow.prevent_default();
     }
 
+    /// 是否已设置消费位；Start/Update/End 将它写入本 turn 的 `TurnOutcome`，
+    /// Cancel 不读取。
     pub const fn is_consumed(&self) -> bool {
         self.flow.is_consumed()
     }
 
+    /// 是否跳过默认动作；Start/Update/End 写入 turn outcome，Cancel 不读取。
     pub const fn prevents_default(&self) -> bool {
         self.flow.prevents_default()
     }
@@ -675,45 +823,76 @@ impl CompositionEvent {
 /// 逻辑键；字符与功能键可被节点处理器直接识别。
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Key {
+    /// Esc。
     Escape,
+    /// Enter/Return。
     Enter,
+    /// Tab。
     Tab,
+    /// 空格。
     Space,
+    /// 退格。
     Backspace,
+    /// Delete。
     Delete,
+    /// Insert。
     Insert,
+    /// 左方向键。
     ArrowLeft,
+    /// 右方向键。
     ArrowRight,
+    /// 上方向键。
     ArrowUp,
+    /// 下方向键。
     ArrowDown,
+    /// Home。
     Home,
+    /// End。
     End,
+    /// PageUp。
     PageUp,
+    /// PageDown。
     PageDown,
     /// 可打印字符（小写字母、数字或符号），由宿主布局解析。
     Character(char),
     /// F1–F24；越界值由宿主折算为 `Other`。
     Function(u8),
+    /// 宿主未映射的键；`Function` 越界值也折算到这里。
     Other,
 }
 
 /// 物理键；与逻辑 `Key` 分开，供布局无关的快捷键使用。
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Code {
+    /// Esc。
     Escape,
+    /// Enter/Return。
     Enter,
+    /// Tab。
     Tab,
+    /// 空格。
     Space,
+    /// 退格。
     Backspace,
+    /// Delete。
     Delete,
+    /// Insert。
     Insert,
+    /// 左方向键。
     ArrowLeft,
+    /// 右方向键。
     ArrowRight,
+    /// 上方向键。
     ArrowUp,
+    /// 下方向键。
     ArrowDown,
+    /// Home。
     Home,
+    /// End。
     End,
+    /// PageUp。
     PageUp,
+    /// PageDown。
     PageDown,
     /// 字母键，统一小写。
     Key(char),
@@ -738,6 +917,9 @@ pub struct KeyEvent {
 }
 
 impl KeyEvent {
+    /// 构造一个只有逻辑键的 keydown：`code` 为 `Code::Other(0)`，无修饰键、
+    /// 非 repeat、目标为 [`EventTarget::App`]。测试与合成输入使用它；宿主
+    /// 派发使用带完整细节的构造路径。
     pub const fn new(key: Key) -> Self {
         Self {
             key,
@@ -769,18 +951,22 @@ impl KeyEvent {
         }
     }
 
+    /// 宿主布局解析出的逻辑键。
     pub const fn key(self) -> Key {
         self.key
     }
 
+    /// 物理键；与 `key()` 分开，供布局无关的快捷键使用。
     pub const fn code(self) -> Code {
         self.code
     }
 
+    /// keydown 发生时的修饰键快照。
     pub const fn modifiers(self) -> Modifiers {
         self.modifiers
     }
 
+    /// 是否为按住产生的自动重复事件；首次按下为 `false`。
     pub const fn repeat(self) -> bool {
         self.repeat
     }
@@ -822,15 +1008,19 @@ impl KeyEvent {
         self.flow.prevent_default();
     }
 
+    /// 是否已消费；消费让本 turn 的 `TurnOutcome.consumed` 为真。
     pub const fn is_consumed(self) -> bool {
         self.flow.is_consumed()
     }
 
+    /// 是否跳过默认动作；默认动作（Tab 遍历、Enter/Space 激活、编辑键）只在未消费且未跳过时运行。
     pub const fn prevents_default(self) -> bool {
         self.flow.prevents_default()
     }
 }
 
+/// 注册元素最近命中的 click 处理器；`consume` 停止后续捕获/冒泡与默认动作，
+/// `prevent_default` 只跳过默认动作。
 pub fn on_click<R>(mut handler: impl FnMut(&mut ClickEvent) -> R + 'static) -> Attr
 where
     R: IntoHandlerOutcome,
@@ -850,6 +1040,7 @@ where
     })))
 }
 
+/// 注册捕获阶段 click 处理器；在从窗口根到命中节点的路径上运行，早于目标处理器。
 pub fn on_click_capture<R>(mut handler: impl FnMut(&mut ClickEvent) -> R + 'static) -> Attr
 where
     R: IntoHandlerOutcome,
@@ -859,6 +1050,7 @@ where
     })))
 }
 
+/// 注册冒泡阶段 click 处理器；在从命中节点父级到窗口根的路径上运行，晚于目标处理器。
 pub fn on_click_bubble<R>(mut handler: impl FnMut(&mut ClickEvent) -> R + 'static) -> Attr
 where
     R: IntoHandlerOutcome,
@@ -868,6 +1060,7 @@ where
     })))
 }
 
+/// 注册双击处理器；宿主报告 `click_count >= 2` 且常规 click 路由未停止时运行。
 pub fn on_dblclick<R>(mut handler: impl FnMut(&mut ClickEvent) -> R + 'static) -> Attr
 where
     R: IntoHandlerOutcome,
@@ -877,6 +1070,7 @@ where
     })))
 }
 
+/// 注册 text-input 编辑处理器；`value` 是编辑后的完整文本，caret/selection 移动不派发。
 pub fn on_input<R>(mut handler: impl FnMut(&mut InputEvent) -> R + 'static) -> Attr
 where
     R: IntoHandlerOutcome,
@@ -1016,6 +1210,7 @@ where
     })))
 }
 
+/// 注册布尔控件 change 处理器；`proposed` 是尚未应用的切换值。
 pub fn on_change<R>(mut handler: impl FnMut(&mut ChangeEvent) -> R + 'static) -> Attr
 where
     R: IntoHandlerOutcome,
@@ -1025,6 +1220,8 @@ where
     })))
 }
 
+/// 注册 form 提交处理器；按钮点击或输入框 Enter 触发。`consume` 与
+/// `prevent_default` 只进入本 turn 的 outcome，submit 没有后续默认动作。
 pub fn on_submit<R>(mut handler: impl FnMut(&mut SubmitEvent) -> R + 'static) -> Attr
 where
     R: IntoHandlerOutcome,
@@ -1034,6 +1231,8 @@ where
     })))
 }
 
+/// 注册节点 keydown 处理器；从派发目标节点向窗口根按 closest-wins 只运行
+/// 一个节点处理器。
 pub fn on_keydown<R>(mut handler: impl FnMut(&mut KeyEvent) -> R + 'static) -> Attr
 where
     R: IntoHandlerOutcome,
@@ -1043,6 +1242,8 @@ where
     })))
 }
 
+/// 注册捕获阶段 keydown 处理器；在窗口根到派发目标节点的路径上运行，早于
+/// closest-wins 的节点处理器。
 pub fn on_keydown_capture<R>(mut handler: impl FnMut(&mut KeyEvent) -> R + 'static) -> Attr
 where
     R: IntoHandlerOutcome,
@@ -1052,6 +1253,8 @@ where
     })))
 }
 
+/// 注册冒泡阶段 keydown 处理器；在派发目标节点父级到窗口根的路径上运行，
+/// 晚于节点处理器。
 pub fn on_keydown_bubble<R>(mut handler: impl FnMut(&mut KeyEvent) -> R + 'static) -> Attr
 where
     R: IntoHandlerOutcome,
@@ -1061,6 +1264,8 @@ where
     })))
 }
 
+/// 注册焦点处理器；焦点结算只读取 [`HandlerOutcome`]，
+/// `consume`/`prevent_default` 完全不会生效。
 pub fn on_focus<R>(mut handler: impl FnMut(&mut FocusEvent) -> R + 'static) -> Attr
 where
     R: IntoHandlerOutcome,
@@ -1070,6 +1275,7 @@ where
     })))
 }
 
+/// 注册失焦处理器；结算只读取 [`HandlerOutcome`]，flow 完全不会生效。
 pub fn on_blur<R>(mut handler: impl FnMut(&mut BlurEvent) -> R + 'static) -> Attr
 where
     R: IntoHandlerOutcome,
@@ -1079,6 +1285,7 @@ where
     })))
 }
 
+/// 注册组合开始处理器；`text` 是空 preedit。
 pub fn on_composition_start<R>(
     mut handler: impl FnMut(&mut CompositionEvent) -> R + 'static,
 ) -> Attr
@@ -1090,6 +1297,7 @@ where
     })))
 }
 
+/// 注册组合更新处理器；`text` 是新的 preedit 全文。
 pub fn on_composition_update<R>(
     mut handler: impl FnMut(&mut CompositionEvent) -> R + 'static,
 ) -> Attr
@@ -1101,6 +1309,7 @@ where
     })))
 }
 
+/// 注册组合确认处理器；本地文本提交已应用，`text` 是最终候选文本。
 pub fn on_composition_end<R>(mut handler: impl FnMut(&mut CompositionEvent) -> R + 'static) -> Attr
 where
     R: IntoHandlerOutcome,
@@ -1110,6 +1319,7 @@ where
     })))
 }
 
+/// 注册组合取消处理器；编辑器已恢复组合前的位置，`text` 是被丢弃的 preedit。
 pub fn on_composition_cancel<R>(
     mut handler: impl FnMut(&mut CompositionEvent) -> R + 'static,
 ) -> Attr

@@ -6,29 +6,49 @@ use crate::handle::{
 };
 use crate::metrics::Counters;
 
+/// 视图节点的种类。
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum ViewKind {
+    /// 树根；恒存在，不绑定行。
     Root,
+    /// 行控件；由 [`ViewTree::mount_row`] 创建并绑定一个业务键。
     Row,
 }
 
+/// 一个已提交的视图节点。
 #[derive(Debug)]
 pub struct ViewNode {
+    /// 节点身份；与树中的键一致。
     pub id: ViewId,
+    /// 创建时的槽位代际；视图槽位不复用，身份校验依赖它。
     pub generation: Generation,
+    /// 节点种类。
     pub kind: ViewKind,
+    /// 挂载时所属的 owner；卸载时由事务释放这个 owner。
     pub owner: OwnerId,
+    /// 行控件绑定的业务键；根节点为 `None`。
     pub row: Option<RowKey>,
 
+    /// 挂载时记录的标题长度；聚焦时把 caret 放到标题末尾。
     pub title_len: u32,
 }
 
+/// 焦点目标在显示顺序中的相邻控件。
+///
+/// 目标不在顺序中时不会产生意图；位于两端时对应一侧为 `None`。
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct FocusIntent {
+    /// 顺序中的下一个控件；目标在末尾时为 `None`。
     pub next: Option<ViewId>,
+    /// 顺序中的上一个控件；目标在开头时为 `None`。
     pub previous: Option<ViewId>,
 }
 
+/// 控件树：已提交的视图节点、显示顺序、焦点与 caret。
+///
+/// 树本身不做事务：挂载、卸载与重排由 [`crate::txn::Tx`] 暂存后整体应用。
+/// 视图槽位不复用，卸载后的旧 id 不会命中新节点。显示顺序只包含被显式
+/// 重排的节点；[`Self::row_views`] 会补上已挂载但尚未进入顺序的节点。
 pub struct ViewTree {
     runtime: RuntimeId,
     next: u32,
@@ -46,6 +66,9 @@ pub struct ViewTree {
 }
 
 impl ViewTree {
+    /// 创建只含根节点的树；根节点由 `root_owner` 拥有，不绑定行。
+    ///
+    /// `runtime` 成为本树签发的全部视图身份来源。
     pub fn new(runtime: RuntimeId, root_owner: OwnerId) -> Self {
         let root = ViewId::new(
             runtime,
@@ -81,6 +104,7 @@ impl ViewTree {
         }
     }
 
+    /// 根视图身份；创建后即存活，只有显式卸载才会离开树。
     pub const fn root(&self) -> ViewId {
         self.root
     }
@@ -117,7 +141,12 @@ impl ViewTree {
         self.next = next;
     }
 
-    /// 已提交身份绑定 runtime 和 slot；退休 slot 不复用，耗尽时不产生回绕身份。
+    /// 挂载一个绑定 `row` 的行控件，返回新身份。
+    ///
+    /// 新节点归 `owner` 所有，`title_len` 记录标题长度用于初始 caret。
+    /// 身份绑定 runtime 和槽位，退休槽位不复用；编号耗尽（达到
+    /// `u32::MAX`）时返回 [`HandleError::Exhausted`]，不产生回绕身份，也不
+    /// 改变树。
     pub fn mount_row(
         &mut self,
         row: RowKey,
@@ -157,7 +186,11 @@ impl ViewTree {
         }
     }
 
-    /// 同时解除焦点关联和 caret；row 的业务生命周期不随控件卸载而改变。
+    /// 卸载一个视图并返回被移除的节点。
+    ///
+    /// 同时解除行绑定、顺序中的位置与 caret；焦点仍指向它，由调用方在
+    /// 重排后决定是否接任。行本身不随控件卸载而改变。句柄无效时返回错误
+    /// 且树不变。
     pub fn unmount(&mut self, view: ViewId) -> Result<Option<ViewNode>, InvalidHandle> {
         self.require(view)?;
         let node = self.nodes.remove(&view).expect("already validated");
@@ -174,6 +207,11 @@ impl ViewTree {
         Ok(Some(node))
     }
 
+    /// 用 `order` 替换显示顺序。
+    ///
+    /// 先校验每个 id 都存活，再按输入顺序去重；未列出的存活节点不进入
+    /// 顺序（可由 [`Self::row_views`] 补回）。顺序实际变化时推进
+    /// [`Self::geometry_epoch`]；任一 id 无效时返回错误且顺序不变。
     pub fn reorder(&mut self, order: &[ViewId]) -> Result<(), InvalidHandle> {
         for view in order {
             self.require(*view)?;
@@ -192,6 +230,9 @@ impl ViewTree {
         Ok(())
     }
 
+    /// 把焦点移到 `view`，并把 caret 放到它的标题末尾。
+    ///
+    /// 焦点已是该视图时只重写 caret。句柄无效时返回错误且焦点不变。
     pub fn focus(&mut self, view: ViewId) -> Result<(), InvalidHandle> {
         self.require(view)?;
         let node = self.nodes.get(&view).expect("already validated");
@@ -205,6 +246,9 @@ impl ViewTree {
         Ok(())
     }
 
+    /// 设置 `view` 的 caret 偏移。
+    ///
+    /// 偏移不做上限校验，由调用方保证落在文本范围内；视图无效时返回错误。
     pub fn set_caret(&mut self, view: ViewId, offset: usize) -> Result<(), InvalidHandle> {
         self.require(view)?;
         self.carets.insert(view, offset);
@@ -212,21 +256,25 @@ impl ViewTree {
         Ok(())
     }
 
+    /// 清除焦点；caret 记录保留，重新聚焦前仍可通过 [`Self::caret`] 读取。
     pub fn clear_focus(&mut self) {
         if self.focused.take().is_some() {
             self.focus_moves += 1;
         }
     }
 
+    /// 当前焦点控件；从未聚焦或已清除时为 `None`。
     pub const fn focused(&self) -> Option<ViewId> {
         self.focused
     }
 
+    /// `view` 的 caret 偏移；视图无效或从未设置时为 `None`。
     pub fn caret(&self, view: ViewId) -> Option<usize> {
         self.require(view).ok()?;
         self.carets.get(&view).copied()
     }
 
+    /// `view` 在显示顺序中的相邻控件；视图无效或不在顺序中时返回 `None`。
     pub fn focus_intent_for(&self, view: ViewId) -> Option<FocusIntent> {
         self.require(view).ok()?;
         let index = self.order.iter().position(|candidate| *candidate == view)?;
@@ -238,14 +286,21 @@ impl ViewTree {
         })
     }
 
+    /// 句柄是否仍解析到当前树中的节点（runtime、槽位与代际都匹配）。
     pub fn is_live(&self, view: ViewId) -> bool {
         self.require(view).is_ok()
     }
 
+    /// 当前显示顺序；只包含被显式重排过的存活控件，可能少于
+    /// [`Self::row_views`]。
     pub fn order(&self) -> &[ViewId] {
         &self.order
     }
 
+    /// 全部行控件及其业务键，按显示顺序排列；不在顺序中的已挂载节点按
+    /// 身份顺序追加在后。
+    ///
+    /// 挂载可以在没有重排时提交，因此不能用 [`Self::order`] 枚举全部行控件。
     pub fn row_views(&self) -> Vec<(ViewId, RowKey)> {
         let mut rows = Vec::with_capacity(self.by_row.len());
         let mut included = BTreeSet::new();
@@ -268,6 +323,7 @@ impl ViewTree {
         rows
     }
 
+    /// 当前占用 `row` 的行控件；同一业务键至多一个存活视图。
     pub fn view_of_row(&self, row: RowKey) -> Option<ViewId> {
         self.by_row.get(&row).copied()
     }
@@ -276,19 +332,24 @@ impl ViewTree {
         self.by_row.get(&row).copied()
     }
 
+    /// 视图的节点快照；句柄无效时返回 `None`。
     pub fn node(&self, view: ViewId) -> Option<&ViewNode> {
         self.require(view).ok()?;
         self.nodes.get(&view)
     }
 
+    /// 挂载该视图时记录的 owner；视图无效时返回 `None`。
     pub fn owner(&self, view: ViewId) -> Option<OwnerId> {
         self.node(view).map(|node| node.owner)
     }
 
+    /// 几何结构版本：挂载、卸载或顺序实际变化时递增，供布局缓存判断失效。
     pub const fn geometry_epoch(&self) -> u64 {
         self.geometry_epoch
     }
 
+    /// 视图树自身的计数：`mounts`/`unmounts`/`focus_moves`/`caret_ops`，
+    /// 其余字段为零。
     pub fn counters(&self) -> Counters {
         Counters {
             mounts: self.mounts,

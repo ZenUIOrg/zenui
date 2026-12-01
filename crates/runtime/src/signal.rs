@@ -1,3 +1,11 @@
+//! 响应式句柄：`Signal`、`Memo`、`Once` 与隐式/显式创建入口。
+//!
+//! 资源由 owner 持有并随 owner 释放；句柄是槽位加代际的 `Copy` 描述，
+//! 槽位复用后旧代际读取被拒绝。`signal`/`memo` 挂到当前 owner，只在挂载期
+//! 与 `Runtime::setup` 允许；事件、交付与 memo 计算里用 `signal_in`/`memo_in`
+//! 显式给出 owner。读取建立依赖，`Signal::set` 在相等写入时也推进写入尝试
+//! 代数，文本编辑器据此判断处理器是否处理过一次编辑。
+
 use std::any::Any;
 use std::collections::BTreeSet;
 use std::fmt;
@@ -55,6 +63,11 @@ impl<T: ReactiveValue> MemoCompute for TypedMemoCompute<T> {
     }
 }
 
+/// 响应式值句柄：读取注册依赖，写入推进值代数。
+///
+/// 句柄是 `Copy` 的槽位描述（runtime + 槽位 + 代际），不拥有值；值由创建
+/// 它的 owner 持有并随 owner 释放。槽位复用后旧代际的读取被拒绝，因此句柄
+/// 不能跨 owner 释放使用。只能经 [`signal`] 或 [`signal_in`] 创建。
 pub struct Signal<T> {
     runtime: u32,
     id: u32,
@@ -118,6 +131,19 @@ impl<T: ReactiveValue> Signal<T> {
         })
     }
 
+    /// 写入新值并使其消费者失效。
+    ///
+    /// 只有 `Event`/`Delivery` 处理器（以及通过 API 进入的等价阶段）允许写入；
+    /// 挂载、memo 计算、只读作用域与 cleanup 中的写入被拒绝，不会改变值，
+    /// 而是作为 [`crate::TurnError::Reactive`] 或绑定 fault 进入本次
+    /// turn/flush 的错误通道。相等写入同样算一次应用写入：值不变，但写入
+    /// 尝试代数推进，文本编辑器据此判断处理器已处理该次编辑。已释放 owner
+    /// 或旧代际句柄的写入同样被拒绝并进入错误通道，不会 panic。
+    ///
+    /// # Panics
+    ///
+    /// 当前线程安装的是另一个 ZenUI runtime 时 panic；跨 runtime 使用句柄
+    /// 是调用契约错误。同一 runtime 内的旧代际与已释放 owner 仍走错误通道。
     pub fn set(self, value: T) {
         with_state_of(self.runtime, |state| {
             state.write_signal(self.id, self.generation, value)
@@ -160,6 +186,12 @@ impl<T> fmt::Debug for Signal<T> {
     }
 }
 
+/// 派生值句柄：按需重算，并在值语义相等时抑制下游。
+///
+/// 句柄是 `Copy` 的槽位描述，不持有计算闭包；闭包归 owner 所有。读取注册
+/// 依赖，重算只在依赖推进后进行。计算闭包 panic 会毒化该 memo 并保留最后
+/// 已提交值；[`Memo::get`] 按最后值规则报告，
+/// [`Memo::last_panic`] 给出 typed 诊断。只能经 [`memo`] 或 [`memo_in`] 创建。
 pub struct Memo<T> {
     runtime: u32,
     id: u32,
@@ -316,12 +348,17 @@ impl<T> fmt::Debug for Memo<T> {
     }
 }
 
+/// 显式快照读源：挂载时提交一次值，之后不再求值。
+///
+/// 由 [`once`] 构造；`view!` 把字面量属性的值包成它。与静态值共享静态
+/// 依赖，但保留诊断来源。分支或行重新挂载时重新读取同一个已持有的值。
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub struct Once<T> {
     value: T,
 }
 
 impl<T> Once<T> {
+    /// 取出内部值；挂载路径用它把值提交到绑定槽。
     pub fn into_inner(self) -> T {
         self.value
     }
@@ -457,6 +494,11 @@ fn rejected_memo<T>(runtime: u32) -> Memo<T> {
     }
 }
 
+/// 构造一个显式快照读源。
+///
+/// 值在挂载时写入绑定槽，之后不再求值；它与 `Signal`/`Memo`/`Field` 一样
+/// 可以转换成文本、属性与 `For` 行集的读源。没有响应式依赖，也没有写入
+/// 路径；需要可更新的值请用 [`signal`] 或 [`memo`]。
 pub fn once<T>(value: T) -> Once<T> {
     Once { value }
 }

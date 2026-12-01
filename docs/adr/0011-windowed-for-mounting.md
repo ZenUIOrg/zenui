@@ -1,3 +1,9 @@
+---
+status: accepted
+date: 2026-11-23
+supersedes: [0010]
+---
+
 # ADR-0011: Windowed `For` mounting over a declared row extent
 
 ADR-0010 kept every row mounted and relied on viewport culling for paint, shaping and hit-testing. That contract cannot hold for large lists: full mounting is O(rows) in snapshot size, snapshot clone and Taffy layout on every scroll rebuild. The extended benchmark proves it. At 900×700 on the reference machine, a full list builds a 10,000-row scene in ≈294–363 ms, clones a 50,030-element snapshot in ≈11 ms and spends ≈15 ms building the snapshot itself; 5,000 rows already cost ≈126–139 ms per scroll rebuild. Scrolling at that cost is not viable, so this ADR introduces a committed visible-row window for `For`. It supersedes ADR-0010 only for For nodes that opt in; every other element keeps the full-mounting contract.
@@ -47,4 +53,4 @@ The runtime enforces the grace window as a backstop: when it computes a new wind
 - Long lists become O(visible rows) in snapshot size, layout and paint while keeping exact content extent, scrollbar and reveal geometry.
 - The snapshot gains two `role="spacer"` `view` elements per windowed For, carrying inline `Height` declarations; scenes must accept zero-height elements and keep them hit-testable only outside the viewport, and tests that enumerate committed elements see the spacers.
 - `Scene::elements()`, `NodeStatus`, focus traversal and IME candidate anchoring become window-scoped for windowed For nodes; tests and the UIA/scroll acceptance must assert that contract instead of the old full-mounting one.
-- `scene_bench` reports snapshot build, snapshot clone, scene build, window-update cost, visible window size and element counts for 100, 1,000 and 10,000 rows; it remains a measurement, not a wall-clock assertion. The visible Windows acceptance at 100% and 150% covers a 10,000-row windowed list scrolling, editing, reordering and filtering (see `docs/实现/stage-three-窗口化-for-验收.md`).
+- `scene_bench` reports snapshot build, snapshot clone, scene build, window-update cost, visible window size and element counts for 100, 1,000 and 10,000 rows; it remains a measurement, not a wall-clock assertion. The visible Windows acceptance at 100% and 150% covers a 10,000-row windowed list scrolling, editing, reordering and filtering (see `docs/acceptance/stage-three-窗口化-for-验收.md`).

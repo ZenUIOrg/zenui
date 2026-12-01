@@ -520,6 +520,15 @@ impl Scene {
         &self.row_bands
     }
 
+    /// 行带在已应用偏移下的挂载窗口（ADR-0011）。
+    ///
+    /// `first` 是视口顶端所在行，`count` 覆盖视口内的完整/部分行；视口
+    /// 完全越过行带末尾时仍返回最后一行，给焦点与显露保留锚点。行带退化
+    /// （行高非正、总行数为零）返回 `None`。
+    pub fn row_window_for(&self, band: SceneRowBand) -> Option<(usize, usize)> {
+        row_window_for(band, self.scroll_offset as f32, self.viewport.height())
+    }
+
     /// 最上层命中：后绘制的元素优先，半开区间。
     ///
     /// `point` 是场景坐标；视口外的点始终返回 `None`，即使平移后的内容
@@ -550,6 +559,55 @@ impl Scene {
             .find(|decoration| decoration.node == node && decoration.kind == DecorationKind::Caret)
             .map(|decoration| decoration.rect)
     }
+
+    /// 让节点进入视口所需的新偏移；不需要移动时返回 `None`。
+    ///
+    /// caret 几何优先于元素边框，只做垂直移动并夹到 `[0, max]`（ADR-0010）。
+    /// 返回的偏移已按当前内容范围夹取。
+    pub fn reveal_offset_for(&self, node: NodeId) -> Option<i32> {
+        let element = self.node(node)?;
+        let rect = self.caret(node).unwrap_or_else(|| element.rect());
+        reveal_offset(
+            self.viewport.height(),
+            rect,
+            self.scroll_offset,
+            self.max_scroll_offset,
+        )
+    }
+}
+
+/// ADR-0011 的行窗口公式：视口顶端所在行与覆盖视口内完整/部分行的数量。
+fn row_window_for(band: SceneRowBand, offset: f32, viewport_height: f32) -> Option<(usize, usize)> {
+    let row_height = band.row_height();
+    let total = band.total_rows();
+    if !row_height.is_finite() || row_height <= 0.0 || total == 0 {
+        return None;
+    }
+    let local_top = offset - band.top();
+    let visible_end = local_top + viewport_height.max(0.0);
+    let total_f = total as f32;
+    let first = (local_top / row_height).floor().clamp(0.0, total_f) as usize;
+    let end = (visible_end / row_height).ceil().clamp(0.0, total_f) as usize;
+    Some(if end > first {
+        (first, end - first)
+    } else if first >= total {
+        (total - 1, 1)
+    } else {
+        (first, 1)
+    })
+}
+
+/// ADR-0010 的显露规则：顶部优先，只做垂直移动，夹到 `[0, max]`。
+fn reveal_offset(viewport_height: f32, rect: Rect, applied: i32, max: i32) -> Option<i32> {
+    let delta = if rect.y < 0.0 {
+        rect.y.floor() as i32
+    } else if rect.bottom() > viewport_height {
+        (rect.bottom() - viewport_height).ceil() as i32
+    } else {
+        return None;
+    };
+    let target = applied.saturating_add(delta).clamp(0, max);
+    (target != applied).then_some(target)
 }
 
 /// 把显示文本的字符偏移换算回编辑器 value 的字符偏移。
@@ -610,4 +668,82 @@ fn byte_at(value: &str, char_offset: usize) -> usize {
         .char_indices()
         .nth(char_offset)
         .map_or(value.len(), |(byte, _)| byte)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{SceneRowBand, reveal_offset, row_window_for};
+    use crate::Rect;
+
+    fn make_band(top: f32, row_height: f32, total_rows: usize) -> SceneRowBand {
+        SceneRowBand {
+            key: 1,
+            top,
+            row_height,
+            first_row: 0,
+            total_rows,
+        }
+    }
+
+    #[test]
+    fn row_windows_cover_full_and_partial_rows_and_keep_an_anchor() {
+        let band = make_band(0.0, 20.0, 100);
+        assert_eq!(row_window_for(band, 0.0, 700.0), Some((0, 35)));
+        assert_eq!(row_window_for(band, 10.0, 20.0), Some((0, 2)));
+        assert_eq!(row_window_for(band, 100.0, 700.0), Some((5, 35)));
+        assert_eq!(
+            row_window_for(band, 5000.0, 700.0),
+            Some((99, 1)),
+            "past the end keeps the last row as an anchor"
+        );
+        assert_eq!(row_window_for(band, -50.0, 600.0), Some((0, 28)));
+        assert_eq!(row_window_for(make_band(0.0, 0.0, 10), 0.0, 700.0), None);
+        assert_eq!(row_window_for(make_band(0.0, 20.0, 0), 0.0, 700.0), None);
+    }
+
+    #[test]
+    fn reveal_offsets_are_minimal_vertical_moves() {
+        // Above the viewport: add the (floored) top.
+        assert_eq!(
+            reveal_offset(700.0, Rect::new(0.0, -50.0, 100.0, 20.0), 100, 1000),
+            Some(50)
+        );
+        // Below: add the ceiling of the overflow.
+        assert_eq!(
+            reveal_offset(700.0, Rect::new(0.0, 690.0, 100.0, 20.0), 100, 1000),
+            Some(110)
+        );
+        // Fully visible: no movement.
+        assert_eq!(
+            reveal_offset(700.0, Rect::new(0.0, 10.0, 100.0, 20.0), 100, 1000),
+            None
+        );
+        // Taller than the viewport: the top edge wins.
+        assert_eq!(
+            reveal_offset(700.0, Rect::new(0.0, -50.0, 100.0, 900.0), 100, 1000),
+            Some(50)
+        );
+        // Clamped at both ends.
+        assert_eq!(
+            reveal_offset(700.0, Rect::new(0.0, -50.0, 100.0, 20.0), 10, 1000),
+            Some(0)
+        );
+        assert_eq!(
+            reveal_offset(700.0, Rect::new(0.0, -50.0, 100.0, 20.0), 0, 1000),
+            None
+        );
+        assert_eq!(
+            reveal_offset(700.0, Rect::new(0.0, 690.0, 100.0, 20.0), 1000, 1000),
+            None
+        );
+        // Fractional geometry rounds away from the viewport edge.
+        assert_eq!(
+            reveal_offset(700.0, Rect::new(0.0, -49.5, 100.0, 20.0), 100, 1000),
+            Some(50)
+        );
+        assert_eq!(
+            reveal_offset(700.0, Rect::new(0.0, 699.5, 100.0, 1.0), 100, 1000),
+            Some(101)
+        );
+    }
 }

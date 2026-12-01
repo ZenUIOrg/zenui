@@ -19,10 +19,13 @@ impl RowId {
         Self { slot, generation }
     }
 
+    /// arena 槽位下标；槽位可在旧行删除后复用。
     pub const fn slot(self) -> u32 {
         self.slot
     }
 
+    /// 分配时的进程内代际；每次分配都前进，因此在预算内不会重复，复用的
+    /// 槽位不会命中旧身份。
     pub const fn generation(self) -> Generation {
         self.generation
     }
@@ -60,6 +63,7 @@ impl StoreId {
         Self(NEXT_STORE.fetch_add(1, Ordering::Relaxed).max(1))
     }
 
+    /// store 的编号，用于路由与快照归属；不是行身份。
     pub const fn index(self) -> u32 {
         self.0
     }
@@ -70,10 +74,12 @@ impl StoreId {
 pub struct FieldId(u16);
 
 impl FieldId {
+    /// 用 schema 声明的原始编号构造字段标识。
     pub const fn new(raw: u16) -> Self {
         Self(raw)
     }
 
+    /// 原始 `u16` 编号；同一编号在 schema 内唯一。
     pub const fn index(self) -> u16 {
         self.0
     }
@@ -84,10 +90,12 @@ impl FieldId {
 pub struct FilterId(u16);
 
 impl FilterId {
+    /// 用 schema 声明的原始编号构造过滤标识。
     pub const fn new(raw: u16) -> Self {
         Self(raw)
     }
 
+    /// 原始 `u16` 编号；同一编号在 schema 内唯一。
     pub const fn index(self) -> u16 {
         self.0
     }

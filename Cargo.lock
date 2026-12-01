@@ -2499,6 +2499,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "zenui-platform-tests"
+version = "0.1.0"
+dependencies = [
+ "zenui",
+ "zenui-demo",
+ "zenui-windows",
+]
+
+[[package]]
 name = "zenui-presentation"
 version = "0.1.0"
 dependencies = [
@@ -2540,6 +2549,16 @@ dependencies = [
 [[package]]
 name = "zenui-style"
 version = "0.1.0"
+
+[[package]]
+name = "zenui-test"
+version = "0.1.0"
+dependencies = [
+ "zenui",
+ "zenui-demo",
+ "zenui-host",
+ "zenui-render",
+]
 
 [[package]]
 name = "zenui-test-support"

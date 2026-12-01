@@ -1,3 +1,11 @@
+//! turn 引擎与公开的 `Runtime`。
+//!
+//! 一个 turn 从派发（Intent、命令、拖放、UIA 动作或任务交付批次）开始，
+//! 经过 handler、模型/UI 写入、flush 与快照发布，到宿主动作结算结束；
+//! runtime 是挂载树、焦点与 close epoch 的唯一所有者。本模块按职责拆分
+//! 为 `mount`/`turn`/`input`/`focus`/`text`/`window`/`task`/`observe` 等
+//! 子模块，公开类型保留在这里。
+
 use std::any::Any;
 use std::cell::{Cell, RefCell};
 use std::collections::hash_map::DefaultHasher;
@@ -76,20 +84,32 @@ pub(crate) use state::{drain_disposals, observe_store_commits};
 /// 类型化载荷；后续切片的键盘、菜单等 intent 在此扩展。
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum IntentPayload {
+    /// 一次点击；`closest-wins` 解析目标，松开时派发。
     Click {
+        /// 场景中的逻辑坐标；UIA 与测试使用 `None`。
         position: Option<zenui_view::Point>,
+        /// 触发点击的鼠标键；UIA 与测试使用 `None`。
         button: Option<zenui_view::MouseButton>,
+        /// 连续点击次数；`1` 是普通 click，`>= 2` 可触发 dblclick 默认。
         click_count: u8,
     },
+    /// 激活一个窗口目标或应用自身；runtime 只校验目标仍然可用，原生激活
+    /// 由宿主执行。
     Activate,
     /// 指针按下；宿主已算好 text-input 的字符偏移。
     Press {
+        /// 指针位置对应的字符偏移；不在文本上时为 `None`。
         caret: Option<usize>,
     },
+    /// 一次键盘按下；目标可以是节点或窗口根。
     KeyDown {
+        /// 逻辑键；组合键与字符映射由视图层解释。
         key: Key,
+        /// 物理键码；`Code::Other(0)` 表示宿主没有提供。
         code: Code,
+        /// 本次按下的修饰键状态。
         modifiers: Modifiers,
+        /// 是否为按住产生的重复事件；处理器可据此跳过重复动作。
         repeat: bool,
     },
 }
@@ -214,8 +234,11 @@ pub struct TurnOutcome {
 /// [`TurnError::BudgetExceeded`] 并入报告。
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
 pub struct TurnBudget {
+    /// 本 turn 允许运行的用户处理器数；超限后不再运行处理器。
     pub handlers: u32,
+    /// 本 turn 允许排队的窗口/会话请求数。
     pub window_requests: u32,
+    /// 本 turn 允许的结构/焦点结算轮数；超限后停止继续结算结构。
     pub structure_rounds: u32,
 }
 
@@ -303,12 +326,17 @@ struct QueuedIntent {
 #[non_exhaustive]
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub enum TurnError {
+    /// 处理器返回 `Err`；本事件剩余处理器与默认动作停止，已提交写入保留。
     HandlerFailed(HandlerError),
+    /// 处理器 panic 被 contain；事件槽与阶段已恢复，turn 继续收尾。
     HandlerPanicked(PanicInfo),
     /// 响应式/结构结算的 typed 失败；具体原因保留在 [`ReactiveError`]。
     Reactive(ReactiveError),
+    /// `Show`/`For`/`Children` factory 返回错误；该拟议结构不发布。
     FactoryFailed(MountError),
+    /// factory panic 被 contain；该拟议结构不发布。
     FactoryPanicked(PanicInfo),
+    /// owner cleanup 或释放批次中的用户值析构 panic；释放链继续。
     CleanupPanicked(PanicInfo),
     /// 结构 staging 的受门写入（`Signal::set`、Todo `Transaction::finish`
     /// 与通用 `RowStore` 事务）被拒绝；该写入不改变模型，拟议结构不发布。
@@ -317,10 +345,15 @@ pub enum TurnError {
     FieldFault(ReadFault),
     /// Signal/Memo 创建被拒绝；已提交写入保留，turn 继续收尾。
     Creation(crate::owner::CreationError),
+    /// `Confirm` 关闭处理器返回 `Pending`，但声明的确认窗口在关闭 turn
+    /// 结束后仍不可见；父窗口按 `Deny` 失败关闭并保持打开。
     CloseConfirmationNotShown {
+        /// 父窗口 activation。
         window: ActivationId,
+        /// 父窗口目录键。
         key: String,
     },
+    /// 本 turn 的处理器、窗口请求或结构结算预算耗尽；已执行写入保留。
     BudgetExceeded(TurnBudget),
 }
 
@@ -332,7 +365,9 @@ pub enum TurnError {
 pub enum ReactiveError {
     /// 只读阶段尝试创建资源或写入；操作与 phase 来自写入门。
     Context {
+        /// 被拒绝的操作名。
         operation: &'static str,
+        /// 拒绝发生时的阶段。
         phase: Phase,
     },
     /// Store/Signal 写入被拒绝；具体原因保留。
@@ -342,7 +377,12 @@ pub enum ReactiveError {
     /// Store 拒绝的读取或投影。
     Store(StoreError),
     /// 行集来自另一个 Store。
-    WrongStore { expected: StoreId, found: StoreId },
+    WrongStore {
+        /// `For` 声明的来源 Store。
+        expected: StoreId,
+        /// 行集实际所属的 Store。
+        found: StoreId,
+    },
 }
 
 /// 一次用户输入 turn 的报告；宿主据此决定是否执行原生默认动作。
@@ -866,20 +906,30 @@ struct CloseFailure {
     error: WindowError,
 }
 
+/// 当前焦点窗口中一个已挂载 `For` 行的公开身份。
+///
+/// `Runtime::for_items` 按呈现顺序返回这些条目；行被窗口化 `For` 卸载后
+/// 不再出现。它描述已提交挂载树，不是模型查询结果。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ItemInfo {
     /// 行数据来源 Store。
     pub store: StoreId,
     /// 行身份；业务键用应用自己的 Store 按它解析。
     pub row: RowId,
+    /// 这一行本次挂载的实例编号；行离开再重新进入挂载窗口会得到新编号，
+    /// 可用于区分同一行身份前后两次挂载。
     pub instance: u64,
+    /// 行 owner 的 arena 槽位；随行卸载释放。
     pub owner: u32,
 }
 
 /// 当前焦点目标的公开身份；`label` 为空表示只有遍历顺序和标签名可用。
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub struct FocusInfo {
+    /// 焦点元素的 tag，例如 `text-input`。
     pub tag: &'static str,
+    /// 焦点元素的可访问标签；没有标签时为 `None`，此时只能按 tag 与遍历
+    /// 顺序识别。
     pub label: Option<String>,
 }
 
@@ -893,9 +943,15 @@ pub struct FocusInfo {
 pub enum RuntimeDiagnostic {
     /// 未声明 `row-height` 的 `For` 超过 [`NON_WINDOWED_FOR_WARN_ROWS`]；
     /// 仍会全量挂载，诊断只提示 O(总行数) 的挂载成本。
-    NonWindowedFor { total_rows: usize },
-    /// 旧代际的 Signal/Memo 句柄读取了已经复用的槽位；读取已拒绝。
-    StaleSource { slot: u32 },
+    NonWindowedFor {
+        /// 该 `For` 的全量行数。
+        total_rows: usize,
+    },
+    /// 旧代际的 Signal/Memo 句柄读取了已经复用或退役的槽位；读取已拒绝。
+    StaleSource {
+        /// 旧句柄指向的槽位下标。
+        slot: u32,
+    },
     /// owner cleanup 回调或释放批次中的用户值析构 panic；释放链继续，
     /// panic 被收敛。
     CleanupPanicked(PanicInfo),
@@ -925,7 +981,11 @@ pub enum RuntimeDiagnostic {
     /// 观察相等写入；推荐写法见 [`RuntimeDiagnostic::suggestion`]。
     ///
     /// 每个绑定节点在挂载时只报告一次；同一窗口里的不同编辑器各自一条。
-    MemoValueBinding { node: NodeId },
+    MemoValueBinding {
+        /// 把 `value` 绑定到 memo 的 `text-input` 节点；每个绑定节点在挂载
+        /// 时报告一次。
+        node: NodeId,
+    },
 }
 
 /// 一条待交付的开发诊断及其产生时的窗口归属。
@@ -968,14 +1028,23 @@ pub struct RefreshReport {
     diagnostics: Vec<RuntimeDiagnostic>,
 }
 
+/// 已提交挂载树中的一个节点位置。
+///
+/// payload 下标指向 runtime 的 arena，只在所属挂载树存活期间有效。
 pub enum MountedNode {
+    /// 文本节点；payload 是文本数据槽位。
     Text(u32),
+    /// 元素节点；payload 是元素槽位。
     Element(usize),
+    /// 组件节点；payload 是组件槽位。
     Component(usize),
+    /// `Show` 节点；payload 是 Show 数据槽位。
     Show(u32),
+    /// `For` 节点；payload 是 For 数据槽位。
     For(u32),
 }
 
+/// 一个已挂载元素：稳定 Node ID 与其已提交子节点。
 pub struct MountedElement {
     id: NodeId,
     children: Vec<MountedNode>,
@@ -986,6 +1055,9 @@ struct MountedInlineStyle {
     binding: BindingRef,
 }
 
+/// 一个已挂载属性：属性名与其绑定槽。
+///
+/// 已提交值只保存在绑定槽里；这里保存来源引用，值阶段按槽位求值。
 pub struct MountedAttr {
     name: &'static str,
     binding: BindingRef,
@@ -1237,6 +1309,9 @@ enum LocalUpdate {
     Change(bool),
 }
 
+/// 一个已挂载组件：拥有其资源的 owner 与已提交子节点。
+///
+/// 组件自己的 owner 随组件卸载释放；子树中的 `Show`/`For` 各有独立 owner。
 pub struct MountedComponent {
     owner: u32,
     children: Vec<MountedNode>,
@@ -1255,6 +1330,9 @@ struct ShowData {
     values_round: u64,
 }
 
+/// 一个已提交的 `Show` 分支：取的是 then 还是 fallback，及其子节点。
+///
+/// 分支 owner 随分支切换或卸载释放；`which` 为真表示 then 分支。
 pub struct MountedBranch {
     which: bool,
     owner: u32,
@@ -1297,6 +1375,10 @@ struct ForData {
     structure_round: u64,
 }
 
+/// 一个已挂载的 `For` 行：行 owner、投影下标、挂载实例与子节点。
+///
+/// 行离开挂载窗口时 owner 释放；同一 `RowId` 重新进入窗口会得到新的
+/// instance 与新的本地状态。
 pub struct MountedItem {
     owner: u32,
     /// 已提交投影中的下标；焦点 grace 在投影未变时 O(1) 取用。
@@ -1534,23 +1616,33 @@ pub struct MemoryReport {
 ///
 /// # 源码兼容
 ///
-/// 这是一个公开的字段集合：新增字段（例如 #398 的
+/// 这是一个公开的字段集合：新增字段（例如
 /// [`StorageReport::pending_row_purges`]）对按字段穷举构造或解构
 /// `StorageReport` 的下游代码是源码级破坏；使用结构体更新语法
 /// （`..Default::default()`）或按字段读取的代码不受影响。
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct StorageReport {
+    /// 统一节点 arena 的槽位存储长度（含已释放但未回收的槽位）。
     pub node_slots: usize,
+    /// 元素 payload 向量长度；卸载后保留 tombstone 的槽位也计入。
     pub element_payloads: usize,
+    /// 文本节点 payload 池的存储长度。
     pub text_payloads: usize,
+    /// `Show` payload 池的存储长度。
     pub show_payloads: usize,
+    /// `For` payload 池的存储长度。
     pub for_payloads: usize,
+    /// 属性、样式、事件、编辑状态等辅助 arena 的槽位总数。
     pub aux_slots: usize,
+    /// 各棵树绑定槽表的存储长度总和。
     pub binding_slots: usize,
+    /// Signal 槽数组长度（含 free 槽位）。
     pub signal_slots: usize,
+    /// Memo 槽数组长度（含 free 槽位）。
     pub memo_slots: usize,
     /// free list 中可复用的 Signal/Memo 槽位；与 storage 长度一起说明回收率。
     pub free_signal_slots: usize,
+    /// free list 中可复用的 Memo 槽位。
     pub free_memo_slots: usize,
     /// owner 记录数；普通元素不单独创建 owner，只有组件/Show/For/窗口/应用。
     pub owner_records: usize,
@@ -1562,17 +1654,21 @@ pub struct StorageReport {
     pub memo_storage_bytes: usize,
     /// memo 依赖列表容量对应的字节数。
     pub memo_deps_storage_bytes: usize,
+    /// 响应式依赖表中被依赖来源的条目数。
     pub dep_entries: usize,
     /// memo 之间的依赖边（`State::reverse`）。
     pub consumer_edges: usize,
     /// 绑定/结构触发消费者边与节点数；来源写入只沿这些边标脏。
     pub binding_consumer_edges: usize,
+    /// 登记了绑定/结构消费者的节点数。
     pub binding_consumer_nodes: usize,
     /// 字段写入尝试与失效代数条目；删除行后必须释放。
     pub field_write_entries: usize,
+    /// 值失效代数表的条目数；删除行与其字段后应回落。
     pub write_epoch_entries: usize,
     /// 等待值阶段结束后清理的删除行；没有已提交界面时在 turn 收尾结算。
     pub pending_row_purges: usize,
+    /// 三个过滤各自缓存的旧 `RowSet` 投影数；0 到 3。
     pub cached_row_sets: usize,
     /// 仍然存活的类型擦除 Store 读取器数；Store 释放后回收，不随 churn 增长。
     pub store_readers: usize,

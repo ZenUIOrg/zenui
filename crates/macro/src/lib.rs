@@ -7,6 +7,7 @@
 //! 编译错误，不产生运行时常量或全局状态。
 
 #![forbid(unsafe_code)]
+#![deny(missing_docs)]
 
 use proc_macro::TokenStream as TokenStream1;
 use proc_macro2::{Span, TokenStream};
@@ -17,6 +18,7 @@ use rstml::node::{
 use syn::{Block, Expr, FnArg, ItemFn, Pat, ReturnType, Stmt, Type, spanned::Spanned};
 use zenui_style::{Condition, Property, StyleDeclaration, StyleValue};
 
+/// 把 `view!` 输入展开为挂载计划构造代码。
 #[proc_macro]
 pub fn view(input: TokenStream1) -> TokenStream1 {
     expand(input.into())
@@ -24,6 +26,7 @@ pub fn view(input: TokenStream1) -> TokenStream1 {
         .into()
 }
 
+/// 把带 `#[component]` 的函数展开为挂载入口。
 #[proc_macro_attribute]
 pub fn component(_attribute: TokenStream1, item: TokenStream1) -> TokenStream1 {
     expand_component(item.into())
@@ -486,7 +489,7 @@ fn lower_attribute(attribute: &NodeAttribute) -> syn::Result<TokenStream> {
     }
 }
 
-/// 方案 §6.2 只在这些 intrinsic 数据属性上把闭包降为 memo；
+/// 只有这些 intrinsic 数据属性把闭包降为 memo；
 /// `role`/`id`/`type` 仍只接受 handle、`Once` 或字面量。
 fn closure_sugar_attribute(key: &str) -> bool {
     matches!(key, "value" | "disabled" | "checked") || key.starts_with("aria:")
@@ -552,7 +555,7 @@ fn closure_expression(expression: &Expr) -> Option<&syn::ExprClosure> {
     }
 }
 
-/// 数据位置的闭包字面量在挂载时降为隐式 `memo`（方案 §6.2 的位置表）。
+/// 数据位置的闭包字面量在挂载时按位置表降为隐式 `memo`。
 ///
 /// 只认字面闭包本身；带语句或多语句的块保持原表达式，交给类型检查。
 /// 闭包按 `move` 捕获：`memo` 要求 `'static`，而句柄（Signal/Memo/Field）

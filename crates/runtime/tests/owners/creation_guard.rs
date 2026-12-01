@@ -1,4 +1,4 @@
-//! #407：Signal/Memo 创建守卫、显式 Owner 路径与 cleanup 边界。
+//! Signal/Memo 创建守卫、显式 Owner 路径与 cleanup 边界。
 //!
 //! 隐式 `signal()`/`memo()` 在事件处理器、memo 计算与 owner cleanup 中
 //! 返回 typed `CreationError`（经 turn/flush 或窗口关闭错误通道），不再
@@ -2113,7 +2113,7 @@ fn close_confirmation_replies_report_creating_cleanups_without_reviving_the_epoc
     // `confirmation_settlement_consumes_every_cleanup_channel` 直接断言。
 }
 
-// ---- #407 review: settlement/refresh ownership of typed creation errors ----
+// ---- review: settlement/refresh ownership of typed creation errors ----
 
 /// 焦点结算期间 blur 处理器读取的 memo：计算在 Memo 阶段运行，写入被拒绝，
 /// 同一计算里的隐式创建也被拒绝。两类错误必须都归入触发结算的 turn。

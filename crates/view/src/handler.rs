@@ -9,12 +9,15 @@ pub struct HandlerError {
 }
 
 impl HandlerError {
+    /// 用一条消息构造处理器错误；消息原样保留，`Display` 与
+    /// [`HandlerError::message`] 返回同一文本。
     pub fn new(message: impl Into<String>) -> Self {
         Self {
             message: message.into(),
         }
     }
 
+    /// 原始错误消息；进入 turn 报告后仍保持同一文本。
     pub fn message(&self) -> &str {
         &self.message
     }
@@ -49,15 +52,22 @@ impl From<String> for HandlerError {
 /// 事件槽的返回值；`Err` 停止本事件剩余 handler 与默认动作。
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub enum HandlerOutcome {
+    /// 处理器成功；事件继续后续阶段与默认动作，除非 payload 的 flow 另有
+    /// 决定。
     Ok,
+    /// 处理器失败；在普通路由中停止本事件剩余处理器、传播阶段与默认动作，
+    /// 错误进入 turn 报告。已提交的写入保留并继续 flush；焦点/失焦结算只
+    /// 报告错误，不读取这个停止语义。
     Err(HandlerError),
 }
 
 impl HandlerOutcome {
+    /// 是否为 [`HandlerOutcome::Err`]。
     pub const fn is_err(&self) -> bool {
         matches!(self, Self::Err(_))
     }
 
+    /// 失败载荷；`Ok` 返回 `None`。
     pub const fn error(&self) -> Option<&HandlerError> {
         match self {
             Self::Ok => None,
@@ -68,6 +78,8 @@ impl HandlerOutcome {
 
 /// 把 `()`、`Result<(), E>` 或 [`HandlerOutcome`] 归一为事件槽结果。
 pub trait IntoHandlerOutcome {
+    /// 把槽返回值归一；成功尾值经 [`IntoHandlerPayload`] 决定是否需要额外
+    /// 步骤，`Err` 转为 [`HandlerError`]。
     fn into_handler_outcome(self) -> HandlerOutcome;
 }
 
@@ -87,6 +99,8 @@ impl IntoHandlerOutcome for () {
 ///
 /// `WriteOp<T>` 的实现位于 runtime（它拥有写事务）；本 trait 只定义归一契约。
 pub trait IntoHandlerPayload {
+    /// 把 `Result` 的成功尾值归一为槽结果；`()` 与 [`HandlerOutcome`] 在这里
+    /// 结束，runtime 的写操作类型在归一为 `Ok` 之前执行一次写入。
     fn into_handler_outcome(self) -> HandlerOutcome;
 }
 

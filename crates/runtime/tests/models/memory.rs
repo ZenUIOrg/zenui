@@ -342,7 +342,7 @@ fn storage_stays_bounded_across_window_and_row_churn() {
     );
 }
 
-// ---- 每行 Signal/Memo churn（#408）----
+// ---- 每行 Signal/Memo churn----
 //
 // 行 factory 在挂载期创建真实的每行资源（不是全局 Signal）：一个本地
 // Signal 供文本输入编辑，一个绑定到它的 Memo。测试固定：

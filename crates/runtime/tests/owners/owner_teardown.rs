@@ -1,4 +1,4 @@
-//! #399：owner teardown 的 panic 收敛与完整性。
+//! owner teardown 的 panic 收敛与完整性。
 //!
 //! 释放批次在 `RefCell<State>` 借用之外析构用户值；单条 `Drop` panic 收敛为
 //! `RuntimeDiagnostic::CleanupPanicked`，同批次其余资源仍然释放、槽位回到

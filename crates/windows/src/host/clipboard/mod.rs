@@ -26,14 +26,7 @@ const OPEN_RETRY: Duration = Duration::from_millis(10);
 // 能力契约由 `zenui-host` 定义；这里保留同名 re-export，既有
 // `zenui_windows::ClipboardProvider` 与 crate 内 `crate::host::clipboard::*`
 // 路径保持有效，原生实现实现的是同一组 trait。
-pub use zenui_host::{ClipboardError, ClipboardProvider};
-
-/// 单行输入接受的剪贴板文本：去掉 NUL、换行与其它控制字符，保留 Unicode。
-pub(crate) fn single_line_text(text: &str) -> String {
-    text.chars()
-        .filter(|character| !character.is_control())
-        .collect()
-}
+pub use zenui_host::{ClipboardError, ClipboardProvider, single_line_text};
 
 fn decode_utf16(units: &[u16]) -> String {
     String::from_utf16_lossy(units)
@@ -169,19 +162,9 @@ impl Host {
         let Some(element) = snapshot.node(focused) else {
             return false;
         };
-        let Some((start, end)) = element.edit().and_then(|edit| edit.selection()) else {
+        let Some(selected) = element.selected_text() else {
             return false;
         };
-        if start >= end {
-            return false;
-        }
-        let Some(value) = element.text_value() else {
-            return false;
-        };
-        let selected: String = value.chars().skip(start).take(end - start).collect();
-        if selected.is_empty() {
-            return false;
-        }
         let Some(provider) = self.clipboard.as_mut() else {
             return false;
         };

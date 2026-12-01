@@ -315,7 +315,7 @@ fn a_contained_value_drop_restores_the_diagnostic_window() {
     let window = app.show("main").expect("show the window");
     assert!(slot.borrow().is_some(), "the window owns the value");
 
-    // 关闭释放 signal 槽位；值析构 panic 由释放批次收敛（#399），
+    // 关闭释放 signal 槽位；值析构 panic 由释放批次收敛，
     // close 正常返回。无论收尾路径如何，诊断归属都不能把 "main"
     // 永久留在 diagnostic_window。
     app.close_window(window)

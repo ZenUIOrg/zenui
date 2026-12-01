@@ -1,3 +1,8 @@
+---
+status: accepted
+date: 2026-12-01
+---
+
 # `zenui-view` 输入契约
 
 ## 背景

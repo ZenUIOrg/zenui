@@ -19,6 +19,7 @@
 #![forbid(unsafe_code)]
 #![deny(missing_docs)]
 
+pub mod accessibility;
 mod assets;
 pub mod gpu;
 mod layout;
@@ -26,6 +27,9 @@ mod paint;
 mod scene;
 mod text;
 
+pub use accessibility::{
+    AccessibilitySnapshot, AccessibleNode, ControlType, ScrollGeometry, TextGeometry,
+};
 pub use assets::{FontAsset, TextAssetError, TextAssets};
 pub use gpu::{
     GpuContext, GpuRenderer, HighContrastColors, RenderError, RenderPalette, RenderTargetConfig,

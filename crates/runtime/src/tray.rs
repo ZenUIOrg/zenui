@@ -80,13 +80,22 @@ pub enum TrayError {
     /// 托盘必须在首个窗口打开或根树挂载之前声明。
     RegistrationClosed,
     /// tooltip 超过 `NOTIFYICONDATAW` 的 127 个 UTF-16 单元。
-    TooltipTooLong { units: usize },
+    TooltipTooLong {
+        /// tooltip 实际需要的 UTF-16 单元数。
+        units: usize,
+    },
     /// 菜单树超过 65535 项。
-    MenuTooLarge { items: usize },
+    MenuTooLarge {
+        /// 菜单树声明的项数。
+        items: usize,
+    },
     /// 菜单树里同一个命令 id 出现多次。
     DuplicateCommand(&'static str),
     /// 托盘菜单不参与 `HACCEL`，因此不接受快捷键声明。
-    UnsupportedShortcut { id: &'static str },
+    UnsupportedShortcut {
+        /// 声明了快捷键的命令 id。
+        id: &'static str,
+    },
 }
 
 impl fmt::Display for TrayError {

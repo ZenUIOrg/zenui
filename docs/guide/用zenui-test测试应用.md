@@ -1,0 +1,102 @@
+# 用 zenui-test 测试应用
+
+`zenui-test` 是公共测试宿主：它驱动应用使用的同一个 `Runtime`，注入输入、结算窗口与会话请求，并从已提交快照生成结构投影、场景摘要与辅助功能树。它不创建 HWND、不加载 COM，也不初始化 GPU，因此能在无桌面 CI 中运行。
+
+真实 Windows 宿主的行为由 `zenui-platform-tests` 验证；两者不互相替代。
+
+## 添加依赖
+
+```toml
+[dev-dependencies]
+zenui-test = { git = "https://github.com/ZenUIOrg/zenui" }
+```
+
+`zenui-test` 的正常依赖是 `zenui` facade、`zenui-render` 与 `zenui-host`；它不启用 runtime 的 `test-support` feature。
+
+## 测试窗口
+
+```rust,ignore
+use zenui::prelude::*;
+use zenui_test::TestApp;
+
+#[test]
+fn a_click_updates_the_window() -> Result<(), zenui_test::TestError> {
+    let mut app = TestApp::new();
+    app.declare_windows(|catalog| {
+        catalog.window(WindowSpec::new("main").primary(), |_| {
+            let count = signal(0);
+            view! {
+                <view>
+                    <text aria:label="Count">{move || count.get().to_string()}</text>
+                    <button aria:label="Increment" on:click={move |_| count.set(count.get() + 1)}>
+                        "Add"
+                    </button>
+                </view>
+            }
+        })?;
+        Ok(())
+    })?;
+
+    let window = app.show("main")?;
+    let mut win = app.window(window)?;
+    assert_eq!(win.text("Count")?, "0");
+    win.click("Increment")?;
+    assert_eq!(win.text("Count")?, "1");
+    Ok(())
+}
+```
+
+`TestWindow` 按 `aria:label` 在**该棵树内**查找；同名标签在同一棵树中出现多次时返回 `LookupError::Ambiguous`，不会静默取第一个。重复标签确实需要时用 `win.nodes(label)?` 读取全部匹配。
+
+## 注入输入
+
+- `click(label)`：完整路由（closest-wins），返回 `TurnReport`。
+- `click_at(x, y)`：用当前场景做命中测试，再派发 press + click；坐标是逻辑像素。
+- `type_text(label, text)`：向文本输入插入一段文本，每次调用恰好一次 `on:input`。
+- `select(label, start, end)`：设置字符 selection，不派发事件。
+- `key(key, modifiers)`：发给当前焦点节点；窗口没有焦点时发给窗口根。
+- `focus(label)`、`copy()`、`cut()`、`paste()`、`command(id, source)`。
+
+每个产生 turn 的注入在返回前结算窗口请求与会话请求；读取方法不会推进 turn。任务交付与文件对话框保持显式：
+
+```rust,ignore
+for request in app.take_file_dialog_requests() {
+    app.complete_file_dialog(request, FileDialogOutcome::Cancelled)?;
+}
+let report = app.settle_tasks()?;
+```
+
+## 结构、场景与辅助功能
+
+```rust,ignore
+let tree = win.tree()?;                 // 无 NodeId 的结构投影
+let summary = win.scene_summary()?;     // 四分之一逻辑像素的几何
+let a11y = win.a11y()?;                 // 平台中立辅助功能树
+
+assert!(tree.roots.iter().any(|node| node.text == "hello"));
+assert_eq!(a11y.root().name(), "main");
+assert!(a11y.find_name("Increment").is_some());
+```
+
+`TestTree` 的 `path` 是稳定的结构路径（文本节点以 `/#text` 结尾）；黄金断言使用路径而不是 `NodeId`。`SceneSummary::to_text()` 输出确定性行文本，量化为四分之一像素，不含字体度量、颜色或指针地址。
+
+## 无窗口根树
+
+```rust,ignore
+let mut app = TestApp::new();
+app.mount_headless(|| view! { <text>"hello"</text> })?;
+let mut root = app.root();
+assert_eq!(root.tree()?.roots[0].text, "hello");
+```
+
+headless 根树与窗口不能同时挂载；这是 runtime 的既有约束，测试宿主不绕过它。
+
+## 与真实宿主迁移
+
+`TestApp::with_runtime` 接收已有 `Runtime`，`into_runtime` 把它交回真实 `Host`。测试宿主不复制应用模型，也不要求测试改写组件树。
+
+## 不承诺的能力
+
+- 没有 `TestClock`：任务使用真实 worker，`settle_tasks` 阻塞到批次完成。
+- 不模拟 device loss、COM、UIA provider、真实 IME 或像素帧。
+- 可见窗口的 DPI、OLE 拖放与 Narrator 仍由 `zenui-platform-tests` 或人工验收覆盖。

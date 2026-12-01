@@ -454,6 +454,10 @@ impl Runtime {
         items
     }
 
+    /// 组件 `label` 的 setup 累计运行次数；没有运行过时为 0。
+    ///
+    /// 每次组件挂载（含 `Show` 分支与 `For` 行重新挂载）各计一次；子组件按
+    /// 自己的 label 单独计数。诊断与验收用它验证字段更新没有重跑组件 setup。
     pub fn setup_count(&self, label: &str) -> u64 {
         self.state
             .borrow()
@@ -463,10 +467,15 @@ impl Runtime {
             .unwrap_or(0)
     }
 
+    /// 字段一次性读取（`Field::read_once`）的累计次数。
+    ///
+    /// 诊断用：字段更新不应触发已挂载组件重新读取一次性值，因此它应与
+    /// `setup_count` 一起保持不变。
     pub fn once_reads(&self) -> u64 {
         self.state.borrow().once_reads
     }
 
+    /// 当前未释放的 Signal 数；已释放但槽位尚未回收的不计入。
     pub fn live_signals(&self) -> usize {
         self.state
             .borrow()
@@ -476,6 +485,7 @@ impl Runtime {
             .count()
     }
 
+    /// 当前未释放的 Memo 数；已释放但槽位尚未回收的不计入。
     pub fn live_memos(&self) -> usize {
         self.state
             .borrow()
@@ -485,10 +495,19 @@ impl Runtime {
             .count()
     }
 
+    /// 卸载时释放 owner 的累计次数。
+    ///
+    /// 每次结构释放（`Show` 分支切换、`For` 行移出窗口、组件或窗口树释放）
+    /// 按拥有的节点逐个计数，因此它是节点级计数，不是逻辑卸载事件数。
+    /// 诊断用，不表示当前存活数量。
     pub fn unmounts(&self) -> u64 {
         self.state.borrow().unmounts
     }
 
+    /// Todo Store 的累计计数快照。
+    ///
+    /// runtime 只填充行集查询/缓存/行访问、提交与模型写入这些字段，其余
+    /// 字段保持 0。性能门禁按 turn 取前后差值，而不是清零后重测。
     pub fn counters(&self) -> Counters {
         self.state.borrow().store_counters
     }
@@ -573,6 +592,10 @@ impl Runtime {
         self.state.borrow().presentation_builds.get()
     }
 
+    /// label 对应的文本输入当前的本地 caret 字符偏移。
+    ///
+    /// 找不到该 label、目标不是文本输入时返回 `None`。偏移是编辑器本地
+    /// 状态，可能领先于模型已提交值。
     pub fn caret(&self, label: &str) -> Option<usize> {
         self.state
             .borrow()
@@ -592,6 +615,12 @@ impl Runtime {
         }
     }
 
+    /// 把 label 对应的文本输入 caret 移到 `offset`（按字符计）并折叠选区。
+    ///
+    /// 返回是否接受了这次移动：找不到目标、目标不接受输入（禁用）或正在
+    /// IME 组合时返回 `false` 且状态不变。偏移不做夹取，越界值会原样写入
+    /// 本地编辑状态；调用方应按当前文本长度传值。位置变化会推进树
+    /// revision，宿主据此显露新 caret。
     pub fn set_caret(&mut self, label: &str, offset: usize) -> bool {
         self.state
             .borrow_mut()
@@ -607,6 +636,9 @@ impl Runtime {
             .and_then(|key| state.window_ctx(key))
     }
 
+    /// 当前呈现焦点的 tag 与可访问标签；没有焦点时返回 `None`。
+    ///
+    /// 读取的是已提交呈现的焦点，而不是派发中的本地状态。
     pub fn focused(&self) -> Option<FocusInfo> {
         let state = self.state.borrow();
         let element = state.presented_focus()?;
@@ -616,6 +648,10 @@ impl Runtime {
         })
     }
 
+    /// label 对应的复选框当前的本地 checked 值。
+    ///
+    /// 找不到该 label 或目标不是复选框时返回 `None`。受控复选框在 flush
+    /// 后会与 `checked` 绑定对齐；这之前读到的是本地切换值。
     pub fn checked(&self, label: &str) -> Option<bool> {
         let state = self.state.borrow();
         let element = state.find_element(&FindTarget::Label(label.to_owned()))?;

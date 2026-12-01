@@ -1,6 +1,6 @@
 #![allow(unused_braces)]
 
-//! #342 验收：`PresentationSnapshot` 是唯一发布单位，按树 revision 共享根。
+//! 验收：`PresentationSnapshot` 是唯一发布单位，按树 revision 共享根。
 //!
 //! 覆盖：同一 revision 的重复读取共享同一个快照根、revision 推进后重建、
 //! 隐藏窗口在 flush 同步推进 revision 时延迟快照构建，show 后按需构建。

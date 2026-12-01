@@ -16,9 +16,10 @@
 //! - [`prelude`]：高频类型与宏的稳定子集，不承诺完整导出。
 //!
 //! 一个类型只有一个规范路径；实现 crate 的内部模块不在这里重新导出。
-//! 完整路径表与 crate Tier 见 `docs/实现/facade-规范路径.md`。
+//! 完整路径表与 crate Tier 见 facade 规范路径文档。
 
 #![forbid(unsafe_code)]
+#![deny(missing_docs)]
 
 pub mod presentation;
 pub mod view;

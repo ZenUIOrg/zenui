@@ -1,3 +1,8 @@
+---
+status: accepted
+date: 2026-11-20
+---
+
 # First native renderer reuses the native_poc stack
 
 The first Windows renderer reuses the proven offscreen stack from `examples/native_poc`: Taffy for layout, Parley/glifo for text, and vello_gpu/wgpu for drawing. Mainline Vello and a custom Direct3D path remain alternatives; adopting them now would delay the window loop and duplicate a working text path. The backend stays replaceable behind the scene seam.

@@ -1,3 +1,8 @@
+---
+status: accepted
+date: 2026-12-01
+---
+
 # `zenui-presentation` 呈现输出契约
 
 ## 背景

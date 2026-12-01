@@ -1,3 +1,8 @@
+---
+status: accepted
+date: 2026-11-22
+---
+
 # Window activations own UI state; the runtime owns close epochs
 
 A window key names a catalog entry, not a live tree. `Runtime::declare_windows` publishes the static `WindowSpec` catalog (key, title, logical size, primary flag, `ClosePolicy` and `WindowRole`); declaration mounts nothing, and every open runs the factory again. Each activation owns its UI tree, focus, caret/selection, IME state and presentation snapshot; the Host maintains the matching HWND, `Scene` and `Surface` for that activation. A closed activation releases all of them and is never revived; reopening the same key creates a new activation generation, and every `WindowCtx` or `CloseRequest` from the old generation is rejected. The application owner keeps the shared Store, Signals, Memos, appearance and app-scoped tasks, so several activations observe one model without sharing edit state. The Host routes native input by HWND and mirrors runtime visibility, focus and enabled state; it does not keep a second tree or editor.
@@ -15,4 +20,4 @@ Close is a runtime decision. `ClosePolicy::Confirm` creates at most one epoch pe
 
 ## Consequences
 
-`WindowCtx` and `CloseRequest` are Copy identities and do not extend lifetime; every operation validates activation and epoch. Snapshots and scenes are per window while appearance and model data are shared. The Host synchronizes after every message and task delivery, and the loop exits when no window remains live. Hidden and WARP tests cover routing and the close protocol but are partial evidence; visible window checks are required (ADR-0005), and #63's cross-monitor DPI and real device-loss gaps remain open. The stage-three milestone records auto-driven visible evidence at 100% and 150% and does not claim the manual items of ADR-0005; see [stage-three multi-window acceptance](../实现/stage-three-多窗口-验收.md).
+`WindowCtx` and `CloseRequest` are Copy identities and do not extend lifetime; every operation validates activation and epoch. Snapshots and scenes are per window while appearance and model data are shared. The Host synchronizes after every message and task delivery, and the loop exits when no window remains live. Hidden and WARP tests cover routing and the close protocol but are partial evidence; visible window checks are required (ADR-0005), and #63's cross-monitor DPI and real device-loss gaps remain open. The stage-three milestone records auto-driven visible evidence at 100% and 150% and does not claim the manual items of ADR-0005; see [stage-three multi-window acceptance](../acceptance/stage-three-多窗口-验收.md).

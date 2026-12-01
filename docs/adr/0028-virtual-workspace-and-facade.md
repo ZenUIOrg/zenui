@@ -1,4 +1,12 @@
+---
+status: superseded-in-part
+date: 2026-12-01
+superseded_by: [0033]
+---
+
 # 虚拟 workspace 与 `crates/zenui` facade
+
+> 原型部分由 [ADR-0033](0033-external-renderer-composition.md) 取代；虚拟 workspace 与 facade 的决策仍然有效。
 
 ## 背景
 

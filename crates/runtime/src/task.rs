@@ -1,3 +1,11 @@
+//! worker 任务：启动、取消、结果登记与 Delivery 批次。
+//!
+//! 任务由 [`TaskScope::spawn`] 在 worker 线程执行，只收到 [`TaskToken`]；
+//! UI 句柄不满足 `Send`，不会被捕获进 job。结果在
+//! [`Runtime::drive_tasks`](crate::Runtime::drive_tasks) 的 `Delivery` turn
+//! 中交给 [`Task::on_done`] 登记的 continuation。窗口所有权任务在
+//! activation 关闭时取消交付，应用所有权任务继续提交共享模型。
+
 use std::any::Any;
 use std::error::Error;
 use std::fmt;
@@ -40,6 +48,13 @@ impl TaskOwner {
     }
 }
 
+/// 任务所有权作用域：应用级，或绑定到一个窗口 activation。
+///
+/// 由 [`crate::Runtime::task_scope`]、[`WindowCtx::task_scope`] 与
+/// [`WindowCtx::app_task_scope`] 取得；`Copy`、`!Send`。作用域决定任务结果
+/// 的交付边界：窗口所有权任务在 activation 关闭时被取消，应用所有权任务
+/// 在窗口关闭后仍继续并提交共享模型。worker 只收到 [`TaskToken`]，UI 句柄
+/// 不满足 `Send`，在编译期被拒绝。
 #[derive(Clone, Copy, Debug)]
 pub struct TaskScope {
     pub(crate) runtime: u32,
@@ -145,6 +160,10 @@ impl TaskScope {
     }
 }
 
+/// worker 收到的取消令牌。
+///
+/// 令牌在窗口 activation 关闭（窗口所有权任务）或任务被取消时置位；它只
+/// 通知 worker 提前结束，不强制停止线程。`Clone`，可在线程内传递。
 #[derive(Clone, Debug)]
 pub struct TaskToken {
     cancelled: Arc<AtomicBool>,
@@ -157,8 +176,10 @@ impl TaskToken {
     }
 }
 
+/// 一个任务记录的生命周期状态。
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum TaskStatus {
+    /// worker 尚未返回，宿主服务也还没有给出结果。
     Running,
     /// worker 已返回或宿主服务已给出结果，值等待 continuation 或交付检查。
     Completed,
@@ -172,14 +193,20 @@ pub enum TaskStatus {
     Panicked,
 }
 
+/// 启动任务或登记 continuation 的 typed 失败。
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub enum TaskError {
+    /// 任务句柄或作用域属于另一个 Runtime；不会跨运行时提交结果。
     WrongRuntime,
     /// 目标窗口 activation 已关闭；拒绝而不是空成功。
     TargetClosed,
+    /// 任务已经有 continuation 或完成结果；每个任务只交付一次。
     AlreadySettled,
+    /// 当前阶段不允许启动任务；结构绑定与 memo 计算中拒绝创建任务。
     Context {
+        /// 被拒绝的操作名。
         operation: &'static str,
+        /// 拒绝发生时的阶段。
         phase: Phase,
     },
 }
@@ -217,7 +244,11 @@ impl Error for TaskError {}
 /// 嵌套 Intent turn 认领。
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct DeliveryReport {
+    /// 本批次成功运行 continuation 的 step 数；continuation 返回 `Err` 仍
+    /// 算已交付，错误列在 [`Self::errors`]。
     pub delivered: usize,
+    /// 完成结果因所属 activation 关闭或目标失效而被丢弃的 step 数；丢弃
+    /// 不是错误，只是结果不再可交付。
     pub discarded: usize,
     /// 批次结束时仍因所属窗口的待决关闭确认而延迟的交付数。
     ///
@@ -303,6 +334,14 @@ fn delivery_error(error: TurnError) -> MountError {
     }
 }
 
+/// 一个 worker 任务的类型化句柄。
+///
+/// `Copy`、`!Send`；字段是 runtime 身份与任务槽位，不拥有结果。任务由
+/// [`TaskScope::spawn`] 创建，结果在 `drive_tasks` 的 `Delivery` turn 中
+/// 交给 [`Task::on_done`] 登记的 continuation；每个任务只能登记一次
+/// continuation，且 `T` 必须 `Send + 'static`。任务记录当前不回收，句柄在
+/// 交付后仍可查询状态（[`crate::Runtime::task_status`]），但不会重新交付
+/// 结果。
 pub struct Task<T> {
     pub(crate) runtime: u32,
     pub(crate) id: u32,

@@ -20,9 +20,6 @@ jobs:
     timeout-minutes: 5
     outputs:
       code_count: ${{ steps.filter.outputs.code_count }}
-      # dorny/paths-filter 的 <filter> 输出是布尔值；启用 list-files 后，
-      # 文件列表在 <filter>_files。
-      docs: ${{ steps.filter.outputs.docs_files }}
       docs_count: ${{ steps.filter.outputs.docs_count }}
     steps:
       - name: Check out
@@ -33,7 +30,7 @@ jobs:
           fetch-depth: 2
 
       # docs-only PR 跳过 Rust/模板构建；代码 PR 仍跑完整矩阵。
-      # 两个 filter 的 count 用作条件，docs 列表交给链接检查脚本。
+      # 两个 filter 的 count 用作条件；文档改动触发 check-docs。
       - name: Detect changed paths
         id: filter
         uses: dorny/paths-filter@ceb8a2b8f2d89434be7ff52d3de7ec3738c5cc9d # v4.0.3
@@ -54,6 +51,7 @@ jobs:
             docs:
               - '*.md'
               - '**/*.md'
+              - 'docs/**'
           list-files: json
 
   # 平台无关的格式、打包与 Linux 侧验收。测试按平台拆到 linux-headless 与
@@ -128,7 +126,7 @@ jobs:
           for manifest in crates/*/Cargo.toml xtask/Cargo.toml; do
             grep -q '^license.workspace = true$' "$manifest"
           done
-          for doc in README.md templates/minimal-app/README.md docs/SDK/从空目录开始.md docs/SDK/快速开始.md; do
+          for doc in README.md templates/minimal-app/README.md docs/guide/从空目录开始.md docs/guide/快速开始.md; do
             grep -q 'LICENSE-MIT' "$doc"
             grep -q 'LICENSE-APACHE' "$doc"
           done
@@ -315,9 +313,10 @@ jobs:
     steps:
       - name: Check out
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
 
       - name: Install toolchain
-        if: needs.changes.outputs.code_count != '0'
         run: |
           cargo --version
           rustc --version --verbose
@@ -346,13 +345,10 @@ jobs:
           RUSTDOCFLAGS: "-D warnings"
         run: cargo doc --workspace --no-deps --locked
 
-      # docs-only PR 的轻量检查：只校验本次改动的 Markdown 相对链接。
-      # 文件列表可能来自 fork PR，经 env 传入而不是拼进脚本。
-      - name: Docs links
-        if: needs.changes.outputs.docs_count != '0'
-        env:
-          DOCS: ${{ needs.changes.outputs.docs }}
-        run: python3 .github/scripts/check_docs_links.py "$DOCS"
+      # 全仓文档检查：链接、索引可达性、ADR/验收元数据、证据引用、
+      # 架构表与注释引用。docs-only PR 也要跑，避免旧文档绕过检查。
+      - name: Docs check
+        run: cargo run -p xtask --locked -- check-docs
 
   # 实测 MSRV（rust-version = 1.90.0）。只检查，不运行测试。
   msrv:

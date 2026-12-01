@@ -1,3 +1,8 @@
+---
+status: accepted
+date: 2026-11-26
+---
+
 # Application segmentation data enters Parley through its dictionary provider
 
 Parley 0.13 line-breaks and selects within CJK, Thai, Lao, Khmer and Myanmar text with ICU4X dictionary-based word and line segmentation. `zenui-render` enables Parley's `complex-scripts` feature, so the compiled dictionaries are always present and an application cannot substitute its own data. #279 asks the renderer to accept segmentation data together with its text assets; the spike recorded here decides the seam before the `TextAssets` shape is fixed in #284.

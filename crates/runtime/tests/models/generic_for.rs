@@ -1,6 +1,6 @@
 #![allow(dead_code, unused_braces)]
 
-//! #338 验收：泛型 `For` 在第二个模型上经 `ForSource`/`RowView` 挂载。
+//! 验收：泛型 `For` 在第二个模型上经 `ForSource`/`RowView` 挂载。
 //!
 //! 覆盖：非 Todo 模型的行工厂、RowId 身份、投影顺序与重排可见性、按已解析
 //! 行快照计算键与重复检测、工厂错误/panic 保留旧映射、跨 Store 行集拒绝、

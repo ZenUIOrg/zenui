@@ -1,0 +1,66 @@
+# facade 规范路径
+
+`zenui`（`crates/zenui`）是只做 re-export 的薄 facade：没有实现逻辑，不链接 render、host 或 windows，保持 `#![forbid(unsafe_code)]`。应用依赖 `zenui` 时，公开路径由本页的规范路径定义；实现 crate 的模块布局变化不影响这些路径。crate 依赖图、模块归属与不变量见 [ARCHITECTURE.md](../../ARCHITECTURE.md)。
+
+## 模块入口
+
+facade 只有六类入口。除 `prelude` 是便利汇总外，每个公开类型只属于其中一个入口。
+
+| 入口 | 内容 | 定义 crate |
+|---|---|---|
+| `zenui`（根） | runtime 发布的常用类型，以及它与契约共享的词汇 | `zenui-runtime`、`zenui-view`、`zenui-core` |
+| `zenui::model` | 行模型、字段与过滤身份、事务词汇、行集 | `zenui-core` |
+| `zenui::style` | 编译期样式词表：属性、颜色、条件、长度与值 | `zenui-style` |
+| `zenui::view` | 输入契约：挂载计划、事件载荷、`Read`、handler 与挂载错误 | `zenui-view` |
+| `zenui::presentation` | 呈现输出契约：节点身份、快照、增量与文本编辑状态 | `zenui-presentation` |
+| `zenui::prelude` | 高频稳定类型与宏的便利子集 | facade 汇总 |
+
+根路径按用途分三组：
+
+- runtime 引擎类型：`Runtime`、`Signal`、`Memo`、`Once`、`Field`、`Store`、`Transaction`、`Owner`、`MountCx`、窗口/会话/菜单/托盘/任务/文件对话框词汇，以及 `memo`、`once`、`signal`、`signal_in`、`mount_cx`、`on_cleanup` 函数。
+- runtime 与输入契约共享的词汇：`ActivationId`、`EventSource`、`EventTarget`、`Modifiers`、`WindowTarget`、`Phase`、`CreationError`、`FieldError`、`WriteError`。它们定义在 `zenui-view`，但由 runtime 的公开 API 直接返回或接收，因此在根固定。
+- 核心词汇：`PanicInfo` 与查询过滤 `Filter`。`Filter` 是 `Store::rows`/`keys`/`is_empty` 的参数类型。
+
+`zenui::model` 转发 `zenui-core` 的 `model` 模块；`zenui::style` 转发整个 `zenui-style` crate。两者不增加或裁减成员。行 Store 的规范路径是 `zenui::model::Store`；prelude 中的 `RowStore` 是它的别名，避免与 runtime 的 `Store` 同名冲突。
+
+## 宏契约
+
+`view!` 与 `component` 只生成 facade 路径：
+
+- `::zenui::view::*`：元素与属性构造函数、事件载荷、`MountPlan`、`MountError`。
+- `::zenui::style::*`：样式声明、属性、条件、颜色与长度。
+- 根函数 `::zenui::memo`、`::zenui::once`。
+- 根类型 `::zenui::MountError`、`::zenui::MountResult`、`::zenui::MountPlan`。
+
+前三组路径就是规范路径。`MountError`、`MountResult`、`MountPlan` 的规范路径在 `zenui::view`，根上的同名项是宏输出冻结的别名；宏仍同时生成 `::zenui::view::MountPlan`，两处指向同一类型。这三个根别名是当前唯一的重复路径，删除它们需要同时修改宏展开与全部编译失败快照。
+
+## prelude
+
+`zenui::prelude` 汇总常用类型、`component`/`view` 宏与 `zenui::view` 模块，供 `use zenui::prelude::*;` 使用。它不承诺完整导出：新类型先进入规范路径，只有在高频且稳定后才加入 prelude。prelude 中的名字不定义规范路径，`RowStore` 是唯一改名导入。
+
+## 已移除的转发
+
+facade 不再转发 `zenui-runtime` 的实现模块：`dispatch`、`file_dialog`、`menu`、`owner`、`runtime`、`session`、`signal`、`store`、`task`、`tray`、`window`。这些模块属于 `zenui-runtime`（Tier 3），不是公共契约；它们的公开类型已按上表落在根或契约模块。`zenui::runtime::…`、`zenui::store::…` 等路径不再解析。
+
+根上原有的重复转发也一并移除：`Appearance`/`NodeId`/`PresentationSnapshot` 等只保留 `zenui::presentation`，`Color`/`Length`/`em`/`px` 等只保留 `zenui::style`，`Row`/`RowId`/`RowSet` 等只保留 `zenui::model`，`Read`/`KeyEvent`/`MountPlan` 等只保留 `zenui::view`（`MountPlan`/`MountError`/`MountResult` 的根别名除外）。
+
+## crate Tier
+
+| Tier | crate | 定位 |
+|---|---|---|
+| 1（稳定） | `zenui`、`zenui-windows`、`zenui-macro`、`zenui-style` | SDK 公共面；提供 semver、文档与 prelude |
+| 2（进阶入口） | `zenui-render`、`zenui-host`、`zenui-presentation`、`zenui-test` | 自定义渲染器、宿主与公共测试宿主的契约；semver，但演进更快 |
+| 3（实现细节） | `zenui-core`、`zenui-view`、`zenui-runtime` | 通过 facade 使用；直接依赖不承诺路径稳定 |
+
+Tier 2/3 的 crate 是 facade 的实现来源，不是 facade 的文档入口；`zenui-test` 是独立测试宿主，经 `zenui` facade 驱动同一个 `Runtime`，不加入 facade。1.0 之前全部 crate 保持 `publish = false`。
+
+## 验证
+
+facade 的依赖方向与规范路径由以下命令检查：
+
+```text
+cargo tree -p zenui --edges normal   # 只有 core/style/presentation/view/runtime/macro
+cargo doc -p zenui --no-deps         # 规范路径即文档入口
+cargo test -p zenui --test compile_fail
+cargo test -p zenui-conformance
+```

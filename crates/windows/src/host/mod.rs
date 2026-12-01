@@ -112,9 +112,7 @@ pub(crate) use crate::host::input::post_drop_drain;
 use crate::host::preferences::{WHEEL_PAGESCROLL, sample_system_preferences, wheel_lines_from};
 use crate::host::scroll::{WheelLines, WheelScroll};
 #[cfg(test)]
-use crate::host::scroll::{
-    page_step, percent_offset, reveal_offset, scroll_target, scrollbar_drag_offset,
-};
+use crate::host::scroll::{page_step, percent_offset, scroll_target, scrollbar_drag_offset};
 #[cfg(test)]
 use crate::host::window::blinked;
 

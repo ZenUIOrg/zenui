@@ -57,8 +57,8 @@ impl DirtyFlags {
 
 /// 一个已分配 UI 节点；payload 指向该 kind 自己的密集 arena。
 ///
-/// 字段顺序固定为 64 B（§4.1）：3×u32 + kind/dirty + 2 B padding +
-/// 6×8 B 指针。`snapshot` 留给持久化快照切片（#342），本切片保持 `None`。
+/// 字段顺序固定为 64 B：3×u32 + kind/dirty + 2 B padding +
+/// 6×8 B 指针。`snapshot` 留给持久化快照切片，本切片保持 `None`。
 #[repr(C)]
 #[derive(Debug)]
 pub(crate) struct NodeSlot {
@@ -559,10 +559,15 @@ impl OnceOrigin {
 /// 来源描述；最后已提交值只在 `BindingSlot::current`。
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum ReadSlot {
+    /// 挂载时直接写入的静态值；无依赖，永不重算。
     Static,
+    /// 显式一次快照；保留诊断来源但不参与订阅。
     Once(OnceOrigin),
+    /// `Signal` 来源；动态求值并注册依赖。
     Signal(SourceRef),
+    /// `Memo` 来源；动态求值并注册依赖。
     Memo(SourceRef),
+    /// Store 字段来源；读取可能返回 `FieldError`。
     Field(FieldKey),
 }
 
@@ -934,9 +939,16 @@ impl<T> BindingArena<T> {
 ///
 /// `ReactiveValue` 是超 trait：绑定源与 memo 使用同一套值语义相等。
 pub trait BindingValue: ReactiveValue + PartialEq + 'static {
+    /// 该值类型在 [`BindingTable`] 中的 arena 编号。
+    ///
+    /// 每个 `BindingRef` 的 `PartId` 决定值类型，查表时编号必须匹配，
+    /// 否则不会命中槽位。
     const TABLE: u8;
 
+    /// 只读访问该值类型的 arena。
     fn arena(table: &BindingTable) -> &BindingArena<Self>;
+
+    /// 可变访问该值类型的 arena。
     fn arena_mut(table: &mut BindingTable) -> &mut BindingArena<Self>;
 
     /// 已提交值自身的堆字节；槽头由调用方按 `BindingSlot<T>` 计入。
@@ -1071,6 +1083,7 @@ impl BindingTable {
         T::arena(self).get(reference)
     }
 
+    /// 按引用取可变绑定槽；引用所属 table 与 `T::TABLE` 不匹配时为 `None`。
     pub fn slot_mut<T: BindingValue>(
         &mut self,
         reference: BindingRef,

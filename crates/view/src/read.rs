@@ -9,7 +9,10 @@ use crate::{AttrValue, FieldError};
 /// 一次读取的结果；失败与最后已提交值并列，不把失败伪装成默认值。
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub enum ReadValue<T> {
+    /// 读取成功得到的当前值；绑定刷新时用它推进已提交值与代数。
     Value(T),
+    /// 读取失败；绑定保留最后一次已提交值并记录 typed fault，不能把
+    /// fault 当作默认值或空值。
     Fault(ReadFault),
 }
 
@@ -124,6 +127,7 @@ impl<T> OnceRead<T> {
         Self { value }
     }
 
+    /// 取出快照值并消费 `OnceRead`；没有失败路径。
     pub fn into_inner(self) -> T {
         self.value
     }
@@ -188,6 +192,8 @@ impl From<RowSet> for Read<RowSet> {
 
 /// 文本数据位置：接受字面量、显式 once 与读句柄；裸 `String` 不再隐式成为 once。
 pub trait IntoText {
+    /// 把文本数据位置归一为 [`Read<String>`]；`&'static str` 成为静态值，
+    /// 读句柄原样保留。裸 `String` 不实现本 trait。
     fn into_text(self) -> Read<String>;
 }
 
@@ -205,6 +211,8 @@ impl IntoText for Read<String> {
 
 /// 属性数据位置：字面量、显式 once 与读句柄；裸 `String`/`bool` 不再隐式成为静态值。
 pub trait IntoAttr {
+    /// 把属性数据位置归一为 [`AttrValue`]；`Read<String>` 成为文本值，
+    /// `Read<bool>` 成为布尔值。裸 `String`/`bool` 不实现本 trait。
     fn into_attr(self) -> AttrValue;
 }
 

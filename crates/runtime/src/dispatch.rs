@@ -10,23 +10,41 @@ use zenui_view::MountError;
 /// 一次按 Node ID 派发所执行的操作。
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum NodeOperation {
+    /// 派发一次 click；路由派发按 closest-wins 解析目标，直接原语只运行
+    /// 该元素自己的 handler。
     Click,
+    /// 向节点派发一次 keydown。
     KeyDown,
+    /// 派发复选框 change；本地值只在 handler 未失败、未消费事件且未阻止
+    /// 默认时应用。
     Change,
+    /// 派发表单 submit。
     Submit,
+    /// 把焦点移到一个可聚焦元素。
     Focus,
+    /// 向当前焦点元素派发 blur 并清除焦点。
     Blur,
+    /// 开始一次 IME 组合；输入必须是可编辑文本输入且尚未在组合中。
     CompositionStart,
+    /// 更新组合中的 preedit；没有进行中的组合时拒绝。
     CompositionUpdate,
+    /// 提交组合：preedit 进入已提交文本并触发一次 input。
     CompositionCommit,
+    /// 取消组合：恢复组合开始时的文本与选择。
     CompositionCancel,
+    /// 在 caret 处插入文本；通常由宿主输入路径产生。
     InsertText,
     /// 整体替换文本输入的已提交值。
     SetValue,
+    /// 删除 caret 前一个字符（或选区）。
     Backspace,
+    /// 删除 caret 后一个字符（或选区）。
     DeleteForward,
+    /// 把 caret 移到给定字符偏移。
     SetCaret,
+    /// 设置带 anchor 的选区。
     SetSelection,
+    /// 选中全部文本。
     SelectAll,
     /// 恢复该输入最近一次已提交编辑；空栈是静默无操作。
     Undo,
@@ -76,13 +94,18 @@ pub enum DispatchError {
     Suspended(NodeId),
     /// 元素仍然存在，但不接受该操作：缺少事件 handler、不是文本输入或不可聚焦。
     WrongKind {
+        /// 被派发的节点。
         node: NodeId,
+        /// 被拒绝的操作。
         operation: NodeOperation,
     },
     /// 操作与控件本地状态冲突，例如组合中的输入或尚未开始的组合。
     Rejected {
+        /// 被派发的节点。
         node: NodeId,
+        /// 被拒绝的操作。
         operation: NodeOperation,
+        /// 稳定的、面向开发者的拒绝原因。
         reason: &'static str,
     },
     /// handler 或随后的界面刷新失败。

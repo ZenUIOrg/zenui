@@ -47,8 +47,7 @@ fn a_successful_focus_press_finalizes_the_turn_once() {
 /// 无关 turn。公开路径（结构阶段创建、值阶段第一次计算的 memo 加同树的
 /// 失败 factory）由 `tests/focus.rs` 的
 /// `a_refreshed_focus_turn_folds_a_lazy_memos_residual_channels` 固定，
-/// 这里直接种入三个通道，固定折叠顺序与“不泄漏到下一轮”。#429 删除了
-/// 旧注释里“公共 API 构造不出该场景”的错误前提。
+/// 这里直接种入三个通道，固定折叠顺序与“不泄漏到下一轮”。
 #[test]
 fn a_refreshed_focus_turn_folds_every_residual_channel() {
     let mut app = Runtime::new();

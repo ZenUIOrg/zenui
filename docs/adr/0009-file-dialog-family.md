@@ -1,3 +1,9 @@
+---
+status: accepted
+date: 2026-11-23
+supersedes: [0008]
+---
+
 # File dialogs are one host-task family with kind-specific fields
 
 Opening, saving and choosing a folder are the same host service: the runtime owns the request and task identity, the platform host presents one modal shell dialog anchored to a live window, and the application owns whatever happens to the returned path. Extending `pick_file` in place would leave the entry-point name and the options type describing only open-file selection, so this milestone renames it to `WindowCtx::request_file_dialog` and keeps one `FileDialogOptions` value whose fields are interpreted by `FileDialogKind`. The rename is a deliberate pre-1.0 break; open behavior is otherwise unchanged. The host-task machinery from ADR-0008 — anchored requests, explicit `TaskScope`, typed `Picked`/`Cancelled`/`Failed` outcomes, exactly-once completion and app-owned continuations — is reused without a second platform path.

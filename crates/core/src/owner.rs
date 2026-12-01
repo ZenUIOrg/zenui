@@ -9,13 +9,18 @@ type Cleanup = Box<dyn FnOnce()>;
 /// 保留最近多少次 cleanup panic；诊断不随释放次数无界增长。
 const CLEANUP_PANIC_LOG: usize = 32;
 
+/// Owner 树操作错误。
 #[derive(Debug)]
 pub enum OwnerError {
+    /// id 从未被本树保留（水位以上），不是已释放的 owner。
     UnknownOwner(OwnerId),
+    /// owner 已被释放。
     AlreadyDisposed(OwnerId),
 
+    /// 父 owner 正在释放，拒绝在其下创建子 owner。
     MountDuringDispose(OwnerId),
 
+    /// owner 正在释放，拒绝登记新的 cleanup。
     CleanupDuringDispose(OwnerId),
 }
 
@@ -47,6 +52,11 @@ struct OwnerNode {
     disposing: bool,
 }
 
+/// Owner 树：根 owner 随树创建，子 owner 按父子关系组织 cleanup 生命周期。
+///
+/// id 单调分配；释放按后序（子先于父）进行，同一 owner 的 cleanup 按登记
+/// 逆序（LIFO）运行。已释放节点的存储被移除，但其 id 仍报告
+/// [`OwnerTree::is_disposed`]。
 pub struct OwnerTree {
     nodes: BTreeMap<OwnerId, OwnerNode>,
     root: OwnerId,
@@ -57,6 +67,7 @@ pub struct OwnerTree {
 }
 
 impl OwnerTree {
+    /// 创建只含根 owner 的空树；根 id 固定为 0。
     pub fn new() -> Self {
         let root = OwnerId::from_index(0);
         let mut nodes = BTreeMap::new();
@@ -79,6 +90,7 @@ impl OwnerTree {
         }
     }
 
+    /// 根 owner 身份；它没有父级，随树的创建而存活。
     pub const fn root(&self) -> OwnerId {
         self.root
     }
@@ -115,6 +127,12 @@ impl OwnerTree {
         true
     }
 
+    /// 在 `parent` 下分配一个新的子 owner。
+    ///
+    /// 父级未知或已释放时返回 [`OwnerError::AlreadyDisposed`]（保留过）或
+    /// [`OwnerError::UnknownOwner`]；父级正在释放时返回
+    /// [`OwnerError::MountDuringDispose`]。成功时新 owner 立即算作存活，
+    /// 直到 [`Self::dispose`] 释放它。
     pub fn child_of(&mut self, parent: OwnerId) -> Result<OwnerId, OwnerError> {
         let Some(node) = self.nodes.get(&parent) else {
             return Err(self.missing_owner_error(parent));
@@ -142,6 +160,10 @@ impl OwnerTree {
         Ok(id)
     }
 
+    /// 在 `owner` 上登记一个 cleanup 回调，释放时按登记逆序执行。
+    ///
+    /// owner 未知、已释放或正在释放时返回对应错误；被拒绝的回调立即析构，
+    /// 不会延迟到释放流程。
     pub fn on_cleanup(&mut self, owner: OwnerId, cleanup: Cleanup) -> Result<(), OwnerError> {
         let Some(node) = self.nodes.get_mut(&owner) else {
             return Err(self.missing_owner_error(owner));
@@ -153,6 +175,11 @@ impl OwnerTree {
         Ok(())
     }
 
+    /// 释放 `owner` 及其全部后代；已释放或未知的 id 是 no-op。
+    ///
+    /// 释放按后序推进，父级在全部后代退出前保持未释放状态，因此 cleanup
+    /// 可以读取尚存的父级状态。单个 cleanup 的 panic 被捕获并记录，不会
+    /// 中止其余 cleanup；见 [`Self::cleanup_runs`] 与 [`Self::cleanup_panics`]。
     pub fn dispose(&mut self, owner: OwnerId) {
         let already_gone = self.nodes.get(&owner).is_none_or(|node| node.disposing);
         if already_gone {
@@ -220,6 +247,7 @@ impl OwnerTree {
         }
     }
 
+    /// 当前存活（含根）的 owner 数。
     pub const fn live(&self) -> usize {
         self.live
     }
@@ -229,6 +257,7 @@ impl OwnerTree {
         self.nodes.len()
     }
 
+    /// 已执行的 cleanup 调用总数，包括被捕获 panic 的那些。
     pub const fn cleanup_runs(&self) -> u64 {
         self.cleanup_runs
     }

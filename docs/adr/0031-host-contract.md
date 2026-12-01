@@ -1,3 +1,8 @@
+---
+status: accepted
+date: 2026-12-01
+---
+
 # `zenui-host` 宿主能力契约
 
 ## 背景

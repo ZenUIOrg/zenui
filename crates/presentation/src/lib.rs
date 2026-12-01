@@ -10,6 +10,7 @@
 //! 私有，构造与读取只经本 crate 的窄接口，doc-hidden 构造面不经 facade 导出。
 
 #![forbid(unsafe_code)]
+#![deny(missing_docs)]
 
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
@@ -130,6 +131,7 @@ impl NodeId {
         PresentationKey::from_node(self.node)
     }
 
+    /// 该 ID 所属的 runtime 标识。
     pub const fn runtime_id(self) -> u32 {
         self.runtime
     }
@@ -167,8 +169,10 @@ pub enum NodeStatus {
 /// 应用外观；影响语义颜色调色板与 `dark:` 条件。
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum Appearance {
+    /// 浅色外观。
     #[default]
     Light,
+    /// 深色外观。
     Dark,
 }
 
@@ -430,14 +434,17 @@ impl PresentationDelta {
         &self.layout_roots
     }
 
+    /// 本次 delta 是否改变焦点。
     pub const fn focus_changed(&self) -> bool {
         self.focus_changed
     }
 
+    /// 本次 delta 是否改变应用外观。
     pub const fn appearance_changed(&self) -> bool {
         self.appearance_changed
     }
 
+    /// 本次 delta 是否改变窗口化行带。
     pub const fn row_bands_changed(&self) -> bool {
         self.row_bands_changed
     }
@@ -562,6 +569,7 @@ impl PresentationUpdate {
         Self { snapshot, delta }
     }
 
+    /// 本次发布的快照。
     pub fn snapshot(&self) -> &PresentationSnapshot {
         &self.snapshot
     }
@@ -571,6 +579,7 @@ impl PresentationUpdate {
         self.delta.as_ref()
     }
 
+    /// 取出本次发布的快照。
     pub fn into_snapshot(self) -> PresentationSnapshot {
         self.snapshot
     }
@@ -650,11 +659,14 @@ fn shallow_changed(left: &SnapshotNode, right: &SnapshotNode) -> bool {
 /// 已提交界面中的一个节点：元素或文本，二者都带跨快照稳定的呈现身份。
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum SnapshotNode {
+    /// 一个元素节点。
     Element(SnapshotElement),
+    /// 一段文本节点。
     Text(SnapshotText),
 }
 
 impl SnapshotNode {
+    /// 若当前节点是元素，返回其元素数据。
     pub fn as_element(&self) -> Option<&SnapshotElement> {
         match self {
             Self::Element(element) => Some(element),
@@ -662,6 +674,7 @@ impl SnapshotNode {
         }
     }
 
+    /// 若当前节点是文本，返回文本内容。
     pub fn as_text(&self) -> Option<&str> {
         match self {
             Self::Element(_) => None,
@@ -669,6 +682,7 @@ impl SnapshotNode {
         }
     }
 
+    /// 元素节点的公开 ID；文本节点没有 `NodeId`。
     pub fn id(&self) -> Option<NodeId> {
         self.as_element().map(SnapshotElement::id)
     }
@@ -742,6 +756,7 @@ impl SnapshotElement {
         }
     }
 
+    /// 该元素的公开 ID。
     pub const fn id(&self) -> NodeId {
         self.id
     }
@@ -751,6 +766,7 @@ impl SnapshotElement {
         self.id.presentation_key()
     }
 
+    /// 元素的 intrinsic 标签名。
     pub const fn tag(&self) -> &'static str {
         self.tag
     }
@@ -767,6 +783,7 @@ impl SnapshotElement {
         &self.styles
     }
 
+    /// 按名称查找已解析属性。
     pub fn attr(&self, name: &str) -> Option<&SnapshotAttr> {
         self.attrs.iter().find(|attr| attr.name == name)
     }
@@ -774,6 +791,20 @@ impl SnapshotElement {
     /// `value` 属性的文本值。
     pub fn text_value(&self) -> Option<&str> {
         self.attr("value").and_then(SnapshotAttr::as_text)
+    }
+
+    /// 已提交 selection 对应的文本；折叠、越界或没有 `value` 时为 `None`。
+    ///
+    /// 偏移按字符计，不按 UTF-16 code unit 或字节；宿主剪贴板与测试宿主
+    /// 共用这一份切片规则。
+    pub fn selected_text(&self) -> Option<String> {
+        let (start, end) = self.edit.as_ref()?.selection()?;
+        if start >= end {
+            return None;
+        }
+        let value = self.text_value()?;
+        let selected: String = value.chars().skip(start).take(end - start).collect();
+        (!selected.is_empty()).then_some(selected)
     }
 
     /// `aria:label` 属性的文本值。
@@ -874,8 +905,11 @@ impl SnapshotSemantics {
 /// 快照可能报告的用户动作；新增动作扩展此枚举和 [`SnapshotActions`]。
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum SnapshotAction {
+    /// 点击动作。
     Click,
+    /// 值变化动作。
     Change,
+    /// 文本输入动作。
     Input,
 }
 
@@ -1000,30 +1034,38 @@ impl SnapshotAttr {
         self.value = value;
     }
 
+    /// 属性名。
     pub const fn name(&self) -> &'static str {
         self.name
     }
 
+    /// 属性值。
     pub const fn value(&self) -> &SnapshotValue {
         &self.value
     }
 
+    /// 若属性值是文本，返回其内容。
     pub fn as_text(&self) -> Option<&str> {
         self.value.as_text()
     }
 
+    /// 若属性值是布尔，返回其内容。
     pub fn as_bool(&self) -> Option<bool> {
         self.value.as_bool()
     }
 }
 
+/// 已解析属性的类型化值。
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum SnapshotValue {
+    /// 文本值。
     Text(String),
+    /// 布尔值。
     Bool(bool),
 }
 
 impl SnapshotValue {
+    /// 若值是文本，返回其内容。
     pub fn as_text(&self) -> Option<&str> {
         match self {
             Self::Text(text) => Some(text),
@@ -1031,6 +1073,7 @@ impl SnapshotValue {
         }
     }
 
+    /// 若值是布尔，返回其内容。
     pub fn as_bool(&self) -> Option<bool> {
         match self {
             Self::Bool(value) => Some(*value),
@@ -1106,6 +1149,25 @@ mod tests {
             semantics,
             children: Vec::new(),
         }
+    }
+
+    fn text_input(value: &str, selection: Option<(usize, usize)>) -> SnapshotElement {
+        let mut element = element(SnapshotSemantics::default());
+        element.attrs.push(SnapshotAttr {
+            name: "value",
+            value: SnapshotValue::Text(value.to_owned()),
+        });
+        element.edit = Some(super::TextEditState::new(0, 0, selection, None, None));
+        element
+    }
+
+    #[test]
+    fn selected_text_slices_by_character_and_rejects_folded_ranges() {
+        let element = text_input("a你好🙂z", Some((1, 4)));
+        assert_eq!(element.selected_text().as_deref(), Some("你好🙂"));
+        assert_eq!(text_input("abc", Some((1, 1))).selected_text(), None);
+        assert_eq!(text_input("abc", None).selected_text(), None);
+        assert_eq!(text_input("abc", Some((9, 12))).selected_text(), None);
     }
 
     #[test]

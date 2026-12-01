@@ -130,7 +130,7 @@ fn CloseMainBoom() -> MountResult<MountPlan> {
 
 /// 残留在同一关闭报告里的位置固定：首个 flush 失败之后、drain 组
 /// （多树其余失败）之前。失败树的次级 typed 失败由 `refresh_tree_once`
-/// 按树序暂存为 pending 记录（#429），而 `drain_turn_state_for_epoch`
+/// 按树序暂存为 pending 记录，而 `drain_turn_state_for_epoch`
 /// 先于 `extra_flush_errors` 报告 pending；种入残留的失败树因此可以是
 /// 任意一棵，不再依赖“最后一棵树”的旧写回顺序。把折叠移到
 /// `drain_turn_state_for_epoch` 之后，精确向量就会变成

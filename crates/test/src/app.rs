@@ -1,0 +1,320 @@
+//! 测试应用：唯一持有 `Runtime` 与宿主替身。
+
+use zenui::presentation::{Appearance, PresentationSnapshot};
+use zenui::{
+    CatalogError, DeliveryReport, FileDialogOutcome, FileDialogRequest, MountError, MountPlan,
+    MountResult, Runtime, WindowCatalog, WindowCtx, WindowError,
+};
+use zenui_render::accessibility::{self, AccessibilitySnapshot};
+use zenui_render::{
+    FontAsset, InteractionPaths, Scene, SceneCache, SceneEnv, SceneKey, TextAssets,
+};
+
+use crate::host::TreeId;
+use crate::{TestError, TestHost, TestWindow};
+
+/// 随 `zenui-test` 分发的固定字体；测试不依赖系统字体。
+fn bundled_assets() -> TextAssets {
+    TextAssets::new("Tuffy").with_font(FontAsset::new(include_bytes!("../assets/Tuffy.ttf")))
+}
+
+fn bundled_cache() -> SceneCache {
+    SceneCache::with_text_assets(bundled_assets())
+        .expect("the bundled test font is a valid font asset")
+}
+
+/// 一个单线程的测试应用。
+///
+/// `TestApp` 拥有 `Runtime`；所有输入注入、窗口请求结算与快照读取都经这里。
+/// 它不创建原生窗口、不初始化 GPU，也不启用 runtime 的 `test-support`
+/// feature。
+pub struct TestApp {
+    runtime: Runtime,
+    host: TestHost,
+    scene_cache: SceneCache,
+}
+
+impl Default for TestApp {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl TestApp {
+    /// 创建一个空的测试应用。
+    pub fn new() -> Self {
+        Self {
+            runtime: Runtime::new(),
+            host: TestHost::new(),
+            scene_cache: bundled_cache(),
+        }
+    }
+
+    /// 用应用提供的字体资产创建测试应用；构造期校验资产。
+    pub fn with_text_assets(assets: TextAssets) -> Result<Self, TestError> {
+        Ok(Self {
+            runtime: Runtime::new(),
+            host: TestHost::new(),
+            scene_cache: SceneCache::with_text_assets(assets)?,
+        })
+    }
+
+    /// 用现有 `Runtime` 创建测试应用；这是应用与测试宿主之间的迁移通道。
+    pub fn with_runtime(runtime: Runtime) -> Self {
+        Self {
+            runtime,
+            host: TestHost::new(),
+            scene_cache: bundled_cache(),
+        }
+    }
+
+    /// 创建一个带宿主替身的空测试应用。
+    pub fn with_host(host: TestHost) -> Self {
+        Self {
+            runtime: Runtime::new(),
+            host,
+            scene_cache: bundled_cache(),
+        }
+    }
+
+    /// 用现有 `Runtime` 与宿主替身创建测试应用。
+    pub fn with_runtime_and_host(runtime: Runtime, host: TestHost) -> Self {
+        Self {
+            runtime,
+            host,
+            scene_cache: bundled_cache(),
+        }
+    }
+
+    /// 运行应用 setup，返回 setup 的结果。
+    pub fn setup<R>(&mut self, setup: impl FnOnce() -> R) -> Result<R, MountError> {
+        self.runtime.setup(setup)
+    }
+
+    /// 挂载一个 headless 根树。
+    pub fn mount_headless(
+        &mut self,
+        root: impl FnOnce() -> MountResult<MountPlan> + 'static,
+    ) -> Result<(), MountError> {
+        self.runtime.mount(root)
+    }
+
+    /// 注册一个应用级命令处理器；必须在首个窗口或根树启动前调用。
+    pub fn on_app_command<R>(
+        &mut self,
+        id: &'static str,
+        handler: impl FnMut(&mut zenui::CommandEvent) -> R + 'static,
+    ) -> Result<(), zenui::CommandError>
+    where
+        R: zenui::view::IntoHandlerOutcome,
+    {
+        self.runtime.on_app_command(id, handler)
+    }
+
+    /// 声明窗口目录。
+    pub fn declare_windows(
+        &mut self,
+        declare: impl FnOnce(&mut WindowCatalog) -> Result<(), CatalogError>,
+    ) -> Result<(), CatalogError> {
+        self.runtime.declare_windows(declare)
+    }
+
+    /// 显示目录窗口；隐藏窗口恢复同一 activation，不重跑 factory。
+    pub fn show(&mut self, key: &'static str) -> Result<WindowCtx, WindowError> {
+        self.runtime.show(key)
+    }
+
+    /// 取得一个窗口的测试视图；窗口已关闭时拒绝。
+    pub fn window(&mut self, window: WindowCtx) -> Result<TestWindow<'_>, TestError> {
+        if !self.runtime.window_alive(window) {
+            return Err(TestError::Closed(window.key()));
+        }
+        Ok(TestWindow::new(self, window))
+    }
+
+    /// 取得 headless 根树的测试视图。
+    pub fn root(&mut self) -> TestWindow<'_> {
+        TestWindow::root(self)
+    }
+
+    /// 指定窗口的已提交快照。
+    pub fn snapshot_of(&self, window: WindowCtx) -> Result<PresentationSnapshot, WindowError> {
+        self.runtime.presentation_of(window)
+    }
+
+    /// 结算本 turn 排队的窗口与会话请求。
+    ///
+    /// 顺序固定为窗口请求、会话请求；任务交付与文件对话框保持显式调用，
+    /// 避免测试宿主吞掉待观察的请求。失败不回滚已经应用的部分。
+    pub fn settle(&mut self) -> Result<(), TestError> {
+        self.runtime.apply_window_requests()?;
+        self.runtime.apply_session_requests()?;
+        Ok(())
+    }
+
+    /// 交付 worker 结果；阻塞到当前任务批次完成。
+    pub fn settle_tasks(&mut self) -> Result<DeliveryReport, MountError> {
+        self.runtime.settle_tasks()
+    }
+
+    /// 设置应用外观；进入快照并推进受影响的树 revision。
+    pub fn set_appearance(
+        &mut self,
+        appearance: Appearance,
+    ) -> Result<zenui::TurnReport, TestError> {
+        let report = self.runtime.set_appearance(appearance)?;
+        self.settle()?;
+        Ok(report)
+    }
+
+    /// 取出宿主文件对话框请求；请求只能由事件或交付处理器发起。
+    pub fn take_file_dialog_requests(&mut self) -> Vec<FileDialogRequest> {
+        self.runtime.take_file_dialog_requests()
+    }
+
+    /// 完成一个文件对话框请求；结果经 `settle_tasks` 交付。
+    pub fn complete_file_dialog(
+        &mut self,
+        request: FileDialogRequest,
+        outcome: FileDialogOutcome,
+    ) -> Result<(), TestError> {
+        self.runtime
+            .complete_file_dialog_request(request, outcome)?;
+        Ok(())
+    }
+
+    /// 宿主替身。
+    pub fn host(&self) -> &TestHost {
+        &self.host
+    }
+
+    /// 可变宿主替身。
+    pub fn host_mut(&mut self) -> &mut TestHost {
+        &mut self.host
+    }
+
+    /// 取回底层 `Runtime`，用于交给真实宿主。
+    pub fn into_runtime(self) -> Runtime {
+        self.runtime
+    }
+
+    pub(crate) fn runtime(&self) -> &Runtime {
+        &self.runtime
+    }
+
+    pub(crate) fn runtime_mut(&mut self) -> &mut Runtime {
+        &mut self.runtime
+    }
+
+    pub(crate) fn scene_for(&mut self, target: Option<WindowCtx>) -> Result<&Scene, TestError> {
+        let snapshot = match target {
+            Some(window) => self.runtime.presentation_of(window)?,
+            None => self.runtime.presentation()?,
+        };
+        let id = match target {
+            Some(window) => TreeId::window(window),
+            None => TreeId::root(),
+        };
+        let (width, height) = match target {
+            Some(window) => self
+                .runtime
+                .windows()
+                .into_iter()
+                .find(|info| {
+                    info.window.key() == window.key()
+                        && info.window.activation() == window.activation()
+                })
+                .map_or((900, 700), |info| info.spec.size()),
+            None => (900, 700),
+        };
+        self.host.ensure_tree(id, width, height);
+        let (viewport, scroll, env_generation) = {
+            let state = self.host.tree(id).expect("tree state was just ensured");
+            (state.viewport, state.scroll, state.env_generation)
+        };
+        let key = SceneKey::new(snapshot.revision(), env_generation, 0);
+        if self.host.tree(id).and_then(|state| state.scene_key) == Some(key) {
+            return Ok(self
+                .host
+                .tree(id)
+                .and_then(|state| state.scene.as_ref())
+                .expect("matching scene key has a cached scene"));
+        }
+        let preferences = self.host.preferences();
+        let env = SceneEnv::default()
+            .with_scroll_offset(scroll)
+            .with_text_scale_percent(preferences.text_scale_percent())
+            .with_high_contrast(preferences.high_contrast())
+            .with_env_generation(env_generation);
+        let paths = InteractionPaths::default();
+        let scene = Scene::build_cached(&snapshot, viewport, &env, &paths, &mut self.scene_cache)?;
+        let state = self.host.tree_state(id);
+        state.scene_key = Some(key);
+        state.scene = Some(scene);
+        Ok(self
+            .host
+            .tree(id)
+            .and_then(|state| state.scene.as_ref())
+            .expect("the scene was just stored"))
+    }
+
+    pub(crate) fn a11y_for(
+        &mut self,
+        target: Option<WindowCtx>,
+    ) -> Result<&AccessibilitySnapshot, TestError> {
+        let snapshot = match target {
+            Some(window) => self.runtime.presentation_of(window)?,
+            None => self.runtime.presentation()?,
+        };
+        let (id, title, enabled) = match target {
+            Some(window) => {
+                let info = self.runtime.windows().into_iter().find(|info| {
+                    info.window.key() == window.key()
+                        && info.window.activation() == window.activation()
+                });
+                (
+                    TreeId::window(window),
+                    info.map_or_else(
+                        || window.key().to_owned(),
+                        |info| info.spec.title().to_owned(),
+                    ),
+                    self.runtime.window_visible(window),
+                )
+            }
+            None => (TreeId::root(), "ZenUI root".to_owned(), true),
+        };
+        let key = {
+            let scene = self.scene_for(target)?;
+            scene.cache_key()
+        };
+        if self.host.tree(id).and_then(|state| state.a11y_key) == Some(key) {
+            return Ok(self
+                .host
+                .tree(id)
+                .and_then(|state| state.a11y.as_ref())
+                .expect("matching accessibility key has a cached tree"));
+        }
+        let scene = self.scene_for(target)?;
+        let tree = accessibility::build(&snapshot, scene, &title, enabled);
+        let state = self.host.tree_state(id);
+        state.a11y_key = Some(key);
+        state.a11y = Some(tree);
+        Ok(self
+            .host
+            .tree(id)
+            .and_then(|state| state.a11y.as_ref())
+            .expect("the accessibility tree was just stored"))
+    }
+
+    pub(crate) fn set_scroll(&mut self, target: Option<WindowCtx>, offset: i32) {
+        let id = match target {
+            Some(window) => TreeId::window(window),
+            None => TreeId::root(),
+        };
+        let state = self.host.tree_state(id);
+        if state.scroll != offset {
+            state.scroll = offset;
+            state.env_generation += 1;
+        }
+    }
+}

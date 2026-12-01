@@ -1,0 +1,50 @@
+# 架构决策记录
+
+本目录保存决策记录。ADR 是 append-only：接受后不改正文；状态、日期和取代关系可以更新。
+新决策写新 ADR，并在两边登记 `supersedes` / `superseded_by`。当前行为以 [ARCHITECTURE.md](../../ARCHITECTURE.md)、[internals](../internals/) 与测试为准，ADR 只解释为什么。
+
+| 编号 | 标题 | 状态 | 日期 | 取代关系 |
+|---|---|---|---|---|
+| [0001](0001-windows-host-raw-win32.md) | Windows host uses raw Win32 in a separate crate | accepted | 2026-11-20 | - |
+| [0002](0002-presentation-pipeline.md) | Presentation is a one-way snapshot → scene → surface pipeline | accepted | 2026-11-20 | - |
+| [0003](0003-native-renderer-stack.md) | First native renderer reuses the native_poc stack | accepted | 2026-11-20 | - |
+| [0004](0004-native-input-identity.md) | Native input dispatches by stable node ID and edits in the runtime | accepted | 2026-11-20 | - |
+| [0005](0005-windows-acceptance-environment.md) | Windows acceptance combines a CI smoke test with real-machine checks | accepted | 2026-11-20 | - |
+| [0006](0006-presentation-transients-and-style-resolution.md) | Host owns presentation transients; the scene resolves styles | accepted | 2026-11-22 | - |
+| [0007](0007-window-catalog-and-close-epoch.md) | Window activations own UI state; the runtime owns close epochs | accepted | 2026-11-22 | - |
+| [0008](0008-file-picker-host-tasks.md) | File pickers are host tasks with explicit job ownership | superseded-in-part | 2026-11-22 | superseded by [0009](0009-file-dialog-family.md), [0016](0016-ole-file-drop-target.md) |
+| [0009](0009-file-dialog-family.md) | File dialogs are one host-task family with kind-specific fields | accepted | 2026-11-23 | supersedes [0008](0008-file-picker-host-tasks.md) |
+| [0010](0010-scroll-is-presentation-state.md) | Scroll is host-owned presentation state over the full snapshot | superseded-in-part | 2026-11-22 | superseded by [0011](0011-windowed-for-mounting.md) |
+| [0011](0011-windowed-for-mounting.md) | ADR-0011: Windowed `For` mounting over a declared row extent | accepted | 2026-11-23 | supersedes [0010](0010-scroll-is-presentation-state.md) |
+| [0012](0012-uia-derived-tree-and-action-queue.md) | ADR-0012: The UIA tree is derived per HWND and writes cross one action queue | accepted | 2026-11-24 | - |
+| [0013](0013-menu-and-tray-host-services.md) | 菜单与托盘是运行时命令路径上的宿主服务 | accepted | 2026-11-24 | - |
+| [0014](0014-text-edit-history.md) | Text edit history is runtime-local and the model stays the value authority | superseded-in-part | 2026-11-22 | superseded by [0019](0019-text-edit-origin-and-revision.md) |
+| [0015](0015-clipboard-host-capability.md) | Clipboard is a host capability over the committed selection and edit reducer | accepted | 2026-11-25 | - |
+| [0016](0016-ole-file-drop-target.md) | File drops use one OLE IDropTarget per visible handled window | accepted | 2026-11-25 | supersedes [0008](0008-file-picker-host-tasks.md) |
+| [0017](0017-device-loss-recovery.md) | Device loss is signal-classified and recovered with bounded attempts | accepted | 2026-11-25 | - |
+| [0018](0018-application-session-and-quit.md) | 应用会话按显式策略结束，不依赖最后一个窗口的隐式退出 | accepted | 2026-11-24 | - |
+| [0019](0019-text-edit-origin-and-revision.md) | Text edit lineage classifies settlements, stale values and external resets | accepted | 2026-11-26 | supersedes [0014](0014-text-edit-history.md) |
+| [0020](0020-application-segmentation-data.md) | Application segmentation data enters Parley through its dictionary provider | accepted | 2026-11-26 | - |
+| [0021](0021-text-assets-contract.md) | Text assets are validated at cache construction and default to no system fallback | accepted | 2026-11-26 | - |
+| [0022](0022-system-preferences.md) | System preferences are host inputs for high contrast and text scale | accepted | 2026-11-26 | - |
+| [0026](0026-published-presentation-updates-and-deltas.md) | ADR-0026: Published presentation updates and renderer-side delta application | accepted | 2026-11-27 | - |
+| [0027](0027-reactive-slot-recycling-and-cleanup.md) | Signal/Memo 槽位回收、消费者索引与 owner cleanup 边界 | accepted | 2026-11-28 | - |
+| [0028](0028-virtual-workspace-and-facade.md) | 虚拟 workspace 与 `crates/zenui` facade | superseded-in-part | 2026-12-01 | superseded by [0033](0033-external-renderer-composition.md) |
+| [0029](0029-presentation-contract.md) | `zenui-presentation` 呈现输出契约 | accepted | 2026-12-01 | - |
+| [0030](0030-view-contract.md) | `zenui-view` 输入契约 | accepted | 2026-12-01 | - |
+| [0031](0031-host-contract.md) | `zenui-host` 宿主能力契约 | accepted | 2026-12-01 | - |
+| [0032](0032-public-api-tiers.md) | 公共 API 分层与发布策略 | accepted | 2026-12-01 | - |
+| [0033](0033-external-renderer-composition.md) | 外部渲染器叠加合成与原型退役 | accepted | 2026-12-01 | supersedes [0028](0028-virtual-workspace-and-facade.md) |
+| [0034](0034-documentation-lifecycle.md) | 文档按生命周期分区，并让可判定的事实进入 check-docs | accepted | 2026-12-01 | - |
+| [0035](0035-event-routing-turn-and-handler-outcomes.md) | 事件路由、turn 与处理器结果契约 | accepted | 2026-12-01 | - |
+| [0036](0036-user-closure-panic-containment.md) | 用户闭包 panic containment 与恢复 | accepted | 2026-12-01 | - |
+| [0037](0037-data-positions-read-sources-and-once.md) | 数据位置、读源与一次性快照 | accepted | 2026-12-01 | - |
+| [0038](0038-reactive-commit-pipeline-and-structure-write-gate.md) | 响应式提交管线与结构写入门 | accepted | 2026-12-01 | - |
+| [0039](0039-generic-row-identity-and-for-data-entry.md) | 通用行身份与 `For` 数据入口 | accepted | 2026-12-01 | - |
+| [0040](0040-unified-ui-node-arena-and-presentation-identity.md) | 统一 UI 节点 arena 与呈现身份 | accepted | 2026-12-01 | - |
+| [0041](0041-public-test-host.md) | 公共测试宿主 `zenui-test` | accepted | 2026-12-01 | - |
+| 0023 | （未使用） | - | - | 编号保留，不复用 |
+| 0024 | （未使用） | - | - | 编号保留，不复用 |
+| 0025 | （未使用） | - | - | 编号保留，不复用 |
+
+编号 0023–0025 没有对应文件；按“编号不复用”的约定保留，不补号。

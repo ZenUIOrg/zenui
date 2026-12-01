@@ -1,6 +1,6 @@
 #![allow(unused_braces)]
 
-//! #415 验收：通用 `RowStore` 提交受结构 staging 写入门约束。
+//! 验收：通用 `RowStore` 提交受结构 staging 写入门约束。
 //!
 //! 结构 staging（Show/For factory、组件 setup、挂载计划与分支预刷新）期间
 //! 的通用行 Store 写入在应用前被拒绝：模型保持 pre-write 状态，拟议结构不

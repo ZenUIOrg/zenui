@@ -21,22 +21,27 @@ impl RowSetData {
         Self { store, ids }
     }
 
+    /// 这份投影来源的 Store 身份；快照只对该 Store 的行身份有意义。
     pub const fn store(&self) -> StoreId {
         self.store
     }
 
+    /// 按 Store 当前用户顺序排列的行身份。
     pub fn ids(&self) -> &[RowId] {
         &self.ids
     }
 
+    /// 快照中的行数。
     pub fn len(&self) -> usize {
         self.ids.len()
     }
 
+    /// 快照是否为空。
     pub fn is_empty(&self) -> bool {
         self.ids.is_empty()
     }
 
+    /// 两个引用是否指向同一份投影数据（地址相同）；O(1)。
     pub fn shares_with(&self, other: &Self) -> bool {
         std::ptr::eq(self, other)
     }
@@ -66,22 +71,27 @@ impl RowSet {
         Self(data)
     }
 
+    /// 投影来源的 Store 身份。
     pub fn store(&self) -> StoreId {
         self.0.store()
     }
 
+    /// 按 Store 当前用户顺序排列的行身份。
     pub fn ids(&self) -> &[RowId] {
         self.0.ids()
     }
 
+    /// 集合中的行数。
     pub fn len(&self) -> usize {
         self.0.len()
     }
 
+    /// 集合是否为空。
     pub fn is_empty(&self) -> bool {
         self.0.is_empty()
     }
 
+    /// 按投影顺序逐个产出行身份。
     pub fn iter(&self) -> impl Iterator<Item = RowId> + '_ {
         self.0.ids().iter().copied()
     }
@@ -144,34 +154,44 @@ impl<R: Row, F: FilterSpec<R>> Rows<R, F> {
         }
     }
 
+    /// 投影来源 Store 的共享句柄；克隆不复制行数据。
     pub fn store(&self) -> Store<R> {
         self.store.clone()
     }
 
+    /// 本投影对应的过滤标识。
     pub const fn filter(&self) -> FilterId {
         self.filter
     }
 
+    /// 当前 revision 下的共享投影；同一 `(membership, order)` 返回同一 `Arc`。
+    ///
+    /// 过滤未在 schema 注册时返回 [`StoreError::UnknownFilter`]。
     pub fn snapshot(&self) -> Result<Arc<RowSetData>, StoreError> {
         self.store.projection(self.filter)
     }
 
+    /// 按 Store 当前用户顺序复制一份行身份；修改副本不影响共享快照。
     pub fn ids(&self) -> Result<Vec<RowId>, StoreError> {
         Ok(self.snapshot()?.ids().to_vec())
     }
 
+    /// 当前投影的行数。
     pub fn len(&self) -> Result<usize, StoreError> {
         Ok(self.snapshot()?.len())
     }
 
+    /// 当前投影是否为空；直接从成员集合判断，不构造完整快照。
     pub fn is_empty(&self) -> Result<bool, StoreError> {
         self.store.filter_is_empty(self.filter)
     }
 
+    /// 过滤成员的版本号；成员迁移时递增。
     pub fn membership_revision(&self) -> Result<u64, StoreError> {
         self.store.membership_revision(self.filter)
     }
 
+    /// Store 顺序的版本号；显式重排改变顺序时递增。
     pub fn order_revision(&self) -> u64 {
         self.store.order_revision()
     }

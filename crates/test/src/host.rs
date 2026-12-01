@@ -1,0 +1,160 @@
+//! 宿主侧测试状态与 fake。
+//!
+//! 测试宿主只保存呈现环境与宿主能力替身；窗口、树、焦点与编辑状态仍由
+//! [`zenui::Runtime`] 唯一拥有。
+
+use std::collections::BTreeMap;
+
+use zenui::WindowCtx;
+use zenui_host::{ClipboardError, ClipboardProvider, SystemPreferences};
+use zenui_render::{AccessibilitySnapshot, Scene, SceneKey, Viewport};
+
+/// 测试宿主。
+///
+/// `TestHost` 不持有 `Runtime`，可以单独构造、替换或供真实应用复用。
+#[derive(Default)]
+pub struct TestHost {
+    clipboard: MemoryClipboard,
+    preferences: SystemPreferences,
+    trees: BTreeMap<TreeId, TreeHostState>,
+}
+
+/// 测试宿主索引的一棵树；窗口按 activation 区分重开。
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum TreeId {
+    Root,
+    Window { key: &'static str, activation: u32 },
+}
+
+impl TreeId {
+    pub(crate) const fn root() -> Self {
+        Self::Root
+    }
+
+    pub(crate) const fn window(window: WindowCtx) -> Self {
+        Self::Window {
+            key: window.key(),
+            activation: window.activation(),
+        }
+    }
+}
+
+/// 每棵树的宿主呈现状态；场景与缓存键一起保存，读断言不重复构建。
+pub(crate) struct TreeHostState {
+    pub(crate) viewport: Viewport,
+    pub(crate) scroll: i32,
+    pub(crate) env_generation: u64,
+    pub(crate) scene: Option<Scene>,
+    pub(crate) scene_key: Option<SceneKey>,
+    pub(crate) a11y: Option<AccessibilitySnapshot>,
+    pub(crate) a11y_key: Option<SceneKey>,
+}
+
+impl TestHost {
+    /// 创建一个内存剪贴板、默认系统偏好的测试宿主。
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// 内存剪贴板。
+    pub fn clipboard(&self) -> &MemoryClipboard {
+        &self.clipboard
+    }
+
+    /// 可变内存剪贴板；用于预置文本或注入下一次失败。
+    pub fn clipboard_mut(&mut self) -> &mut MemoryClipboard {
+        &mut self.clipboard
+    }
+
+    /// 当前测试偏好。
+    pub const fn preferences(&self) -> SystemPreferences {
+        self.preferences
+    }
+
+    /// 替换测试偏好；场景环境读取它，但不推进树 revision。
+    pub fn set_preferences(&mut self, preferences: SystemPreferences) {
+        self.preferences = preferences;
+        for state in self.trees.values_mut() {
+            state.env_generation += 1;
+        }
+    }
+
+    pub(crate) fn ensure_tree(&mut self, id: TreeId, width: u32, height: u32) {
+        self.trees.entry(id).or_insert_with(|| TreeHostState {
+            viewport: Viewport::new(width as f32, height as f32, 1.0)
+                .unwrap_or_else(|_| Viewport::new(1.0, 1.0, 1.0).expect("valid fallback viewport")),
+            scroll: 0,
+            env_generation: 0,
+            scene: None,
+            scene_key: None,
+            a11y: None,
+            a11y_key: None,
+        });
+    }
+
+    pub(crate) fn tree(&self, id: TreeId) -> Option<&TreeHostState> {
+        self.trees.get(&id)
+    }
+
+    pub(crate) fn tree_state(&mut self, id: TreeId) -> &mut TreeHostState {
+        self.trees.entry(id).or_insert_with(|| TreeHostState {
+            viewport: Viewport::new(1.0, 1.0, 1.0).expect("valid fallback viewport"),
+            scroll: 0,
+            env_generation: 0,
+            scene: None,
+            scene_key: None,
+            a11y: None,
+            a11y_key: None,
+        })
+    }
+}
+
+/// 只存在内存中的剪贴板，默认没有文本。
+///
+/// 读写失败按真实宿主的约定返回错误；`TestWindow` 的复制/剪切/粘贴把错误
+/// 原样交给调用方，不修改模型或编辑历史。
+#[derive(Debug, Default)]
+pub struct MemoryClipboard {
+    text: Option<String>,
+    fail_read: bool,
+    fail_write: bool,
+}
+
+impl MemoryClipboard {
+    /// 预置剪贴板文本；`None` 表示没有文本。
+    pub fn set_text(&mut self, text: Option<&str>) {
+        self.text = text.map(ToOwned::to_owned);
+    }
+
+    /// 当前内存文本。
+    pub fn text(&self) -> Option<&str> {
+        self.text.as_deref()
+    }
+
+    /// 让下一次读取返回错误；错误只消费一次。
+    pub fn fail_next_read(&mut self) {
+        self.fail_read = true;
+    }
+
+    /// 让下一次写入返回错误；错误只消费一次，旧文本保留。
+    pub fn fail_next_write(&mut self) {
+        self.fail_write = true;
+    }
+}
+
+impl ClipboardProvider for MemoryClipboard {
+    fn read_text(&mut self) -> Result<Option<String>, ClipboardError> {
+        if std::mem::take(&mut self.fail_read) {
+            return Err(ClipboardError::new("injected clipboard read failure"));
+        }
+        Ok(self.text.clone())
+    }
+
+    fn write_text(&mut self, text: &str) -> Result<(), ClipboardError> {
+        if std::mem::take(&mut self.fail_write) {
+            return Err(ClipboardError::new("injected clipboard write failure"));
+        }
+        self.text = Some(text.to_owned());
+        Ok(())
+    }
+}

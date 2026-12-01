@@ -1,3 +1,11 @@
+//! 窗口目录、窗口 activation 与关闭协议。
+//!
+//! 目录用 [`WindowSpec`] 声明窗口、主窗口、关闭策略与确认窗口角色；
+//! [`Runtime::declare_windows`](crate::Runtime::declare_windows) 校验并接受
+//! 它。[`WindowCtx`] 是一次打开的身份：旧 activation 的交付与请求在关闭
+//! 后失效，重新打开产生新的 activation。`Confirm` 关闭先创建 close epoch，
+//! 由父窗口的关闭处理器与声明的确认窗口给出 Allow/Deny。
+
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
@@ -49,6 +57,10 @@ impl WindowCtx {
         }
     }
 
+    /// 目录中声明的稳定窗口键。
+    ///
+    /// 键不是 activation：同一键重新打开会产生新的 activation，旧
+    /// `WindowCtx` 随之失效。宿主用它选择原生窗口与菜单声明。
     pub const fn key(self) -> &'static str {
         self.key
     }
@@ -317,10 +329,16 @@ pub enum CloseOutcome {
 /// 关闭请求的来源；确认窗口的回复单独标记。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CloseSource {
+    /// 系统菜单的“关闭”；宿主按 SC_CLOSE 且 Alt 未按下判定。
     SystemMenu,
+    /// 键盘 Alt+F4；宿主按 SC_CLOSE 且 Alt 仍按下判定。
     AltF4,
+    /// 菜单/托盘命令处理器中排队的关闭请求。
     Command,
+    /// 应用直接调用运行时关闭入口，或非命令处理器中的窗口请求。
     Programmatic,
+    /// 声明的关闭确认窗口自身收到 X、Escape 或关闭请求；epoch 待决时
+    /// 表示 Deny。
     ConfirmationWindow,
 }
 
@@ -341,6 +359,7 @@ impl CloseEvent {
         self.request
     }
 
+    /// 关闭请求的来源；处理器据此区分用户手势、命令与程序化关闭。
     pub const fn source(self) -> CloseSource {
         self.source
     }
@@ -498,7 +517,11 @@ pub enum WindowRole {
     #[default]
     Normal,
     /// 父窗口关闭时用来放置确认界面的窗口。
-    CloseConfirmation { parent: &'static str },
+    CloseConfirmation {
+        /// 本窗口作为关闭确认窗口所绑定的父窗口目录键；父窗口必须使用
+        /// `Confirm` 策略。
+        parent: &'static str,
+    },
 }
 
 /// 声明期的窗口描述；登记身份、原生标题/尺寸、primary 标记、关闭策略与角色。
@@ -769,6 +792,11 @@ fn validate_menu_commands(window: &'static str, menu: &MenuSpec) -> Result<(), C
     Ok(())
 }
 
+/// 窗口目录声明或完成校验失败的原因。
+///
+/// `WindowCatalog::window`、`menu`、`context_menu` 在登记时返回重复键与重复
+/// 菜单错误；其余结构问题在 `Runtime::declare_windows` 完成目录时一次性
+/// 校验。错误不会部分生效：目录整体被拒绝，运行时保持声明前状态。
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum CatalogError {
     /// 同一个目录键被登记了两次。
@@ -801,24 +829,36 @@ pub enum CatalogError {
     DuplicateContextMenu(&'static str),
     /// 上下文菜单声明了快捷键；窗口级上下文菜单不参与 HACCEL。
     ContextMenuShortcut {
+        /// 声明上下文菜单的窗口目录键。
         window: &'static str,
+        /// 声明了快捷键的命令 id。
         id: &'static str,
     },
     /// 一个窗口的菜单树里命令 id 重复。
     DuplicateMenuCommand {
+        /// 菜单或上下文菜单所属的窗口目录键。
         window: &'static str,
+        /// 重复出现的命令 id：同一菜单树内，或菜单栏与上下文菜单之间。
         id: &'static str,
     },
     /// 菜单命令声明了无法解析的快捷键。
     InvalidMenuShortcut(ShortcutError),
     /// 一个窗口的菜单树里两个命令使用同一个归一化快捷键。
     DuplicateMenuShortcut {
+        /// 菜单所属的窗口目录键。
         window: &'static str,
+        /// 与已有命令共享同一归一化快捷键的命令 id。
         id: &'static str,
+        /// 重复的归一化快捷键。
         shortcut: MenuShortcut,
     },
     /// 菜单树超过可表示的命令项上限。
-    MenuTooLarge { window: &'static str, items: usize },
+    MenuTooLarge {
+        /// 菜单所属的窗口目录键。
+        window: &'static str,
+        /// 声明树中的项数。
+        items: usize,
+    },
 }
 
 impl From<ShortcutError> for CatalogError {
@@ -923,6 +963,7 @@ pub enum WindowError {
     BudgetExceeded,
     /// 一个行窗口批次里同一个行带出现了不止一次。
     DuplicateRowBand,
+    /// `WindowCtx` 属于另一个 Runtime；不会跨运行时访问窗口。
     WrongRuntime,
     /// 目录中没有这个窗口键。
     UnknownWindow(&'static str),

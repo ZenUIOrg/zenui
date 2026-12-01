@@ -142,10 +142,12 @@ pub struct Commit<R: Row> {
 }
 
 impl<R: Row> Commit<R> {
+    /// 本次提交的净变化；相等写入不产生字段条目。
     pub const fn changes(&self) -> &ChangeSet {
         &self.changes
     }
 
+    /// 受影响行身份的业务键；提交后仍能解析被删除的行。
     pub fn key_of(&self, id: RowId) -> Option<R::Key> {
         self.keys.get(&id).copied()
     }
@@ -163,6 +165,7 @@ impl<R: Row> Commit<R> {
         &self.updated
     }
 
+    /// 取出净变化，丢弃键与更新行信息。
     pub fn into_changes(self) -> ChangeSet {
         self.changes
     }
@@ -248,6 +251,7 @@ impl<R: Row> fmt::Debug for Store<R> {
 }
 
 impl<R: Row> Store<R> {
+    /// 用一个已校验的 schema 创建空 Store；字段与过滤注册表从此固定。
     pub fn new(schema: Schema<R>) -> Self {
         let (fields, filter_defs) = schema.into_parts();
         let mut filters = BTreeMap::new();
@@ -284,6 +288,7 @@ impl<R: Row> Store<R> {
         }
     }
 
+    /// 本 Store 的 runtime 内身份；行集归属与路由使用它。
     pub fn id(&self) -> StoreId {
         self.inner.data.borrow().id
     }
@@ -352,6 +357,11 @@ impl<R: Row> Store<R> {
         }
     }
 
+    /// 在一次独立事务中插入一行，返回新身份与净变化。
+    ///
+    /// 业务键已有存活行（或同一提交中已插入）时返回
+    /// [`StoreError::DuplicateKey`]；arena 耗尽返回 [`StoreError::Exhausted`]；
+    /// 当前线程的写入门拒绝时返回 [`StoreError::WriteRejected`] 且 Store 不变。
     pub fn insert(&self, row: R) -> Result<(RowId, ChangeSet), StoreError> {
         self.transaction_named("RowStore::insert", |tx| tx.insert(row))
             .map(|(id, commit)| (id, commit.into_changes()))
@@ -368,22 +378,32 @@ impl<R: Row> Store<R> {
             .map_err(TransactionError::into_store_error)
     }
 
+    /// 在一次独立事务中删除一行，返回净变化。
+    ///
+    /// 行不存在或属于其他 Store 时返回 [`StoreError::UnknownRow`]。
     pub fn remove(&self, id: RowId) -> Result<ChangeSet, StoreError> {
         self.transaction_named("RowStore::remove", |tx| tx.remove(id))
             .map(|((), commit)| commit.into_changes())
             .map_err(TransactionError::into_store_error)
     }
 
+    /// 在一次独立事务中重排存活行。
+    ///
+    /// `order` 必须恰好覆盖全部存活行且不重复；否则返回
+    /// [`StoreError::DuplicateRow`]、[`StoreError::UnknownRow`] 或
+    /// [`StoreError::IncompleteOrder`]，顺序不变。
     pub fn reorder(&self, order: &[RowId]) -> Result<ChangeSet, StoreError> {
         self.transaction_named("RowStore::reorder", |tx| tx.reorder(order))
             .map(|((), commit)| commit.into_changes())
             .map_err(TransactionError::into_store_error)
     }
 
+    /// 按行身份克隆整行；身份不存在或代际过期时返回 `None`。
     pub fn get(&self, id: RowId) -> Option<R> {
         self.inner.data.borrow().rows.get(id).cloned()
     }
 
+    /// 在借用内读取行；行不存在时返回 `None`，闭包不运行。
     pub fn with_row<T>(&self, id: RowId, f: impl FnOnce(&R) -> T) -> Option<T> {
         let data = self.inner.data.borrow();
         data.rows.get(id).map(f)
@@ -425,22 +445,27 @@ impl<R: Row> Store<R> {
         self.inner.data.borrow().fields.keys().copied().collect()
     }
 
+    /// 行身份对应的业务键；行不存在时为 `None`。
     pub fn key_of(&self, id: RowId) -> Option<R::Key> {
         self.inner.data.borrow().rows.get(id).map(Row::key)
     }
 
+    /// 业务键当前对应的行身份；键不存在时为 `None`。
     pub fn id_of_key(&self, key: R::Key) -> Option<RowId> {
         self.inner.data.borrow().by_key.get(&key).copied()
     }
 
+    /// 行身份当前是否存活。
     pub fn contains(&self, id: RowId) -> bool {
         self.inner.data.borrow().rows.get(id).is_some()
     }
 
+    /// 存活行数。
     pub fn len(&self) -> usize {
         self.inner.data.borrow().order.len()
     }
 
+    /// 是否没有存活行。
     pub fn is_empty(&self) -> bool {
         self.inner.data.borrow().order.is_empty()
     }
@@ -450,6 +475,7 @@ impl<R: Row> Store<R> {
         self.inner.data.borrow().order.clone()
     }
 
+    /// 按 Store 用户顺序复制全部业务键。
     pub fn keys(&self) -> Vec<R::Key> {
         let data = self.inner.data.borrow();
         data.order
@@ -458,6 +484,10 @@ impl<R: Row> Store<R> {
             .collect()
     }
 
+    /// 为一个已注册过滤创建读投影。
+    ///
+    /// 过滤未在 schema 注册时返回 [`StoreError::UnknownFilter`]；投影持有
+    /// Store 的共享句柄，底层数据释放前一直可读。
     pub fn rows<F: FilterSpec<R>>(&self, filter: F) -> Result<Rows<R, F>, StoreError> {
         let id = filter.id();
         if !self.inner.data.borrow().filters.contains_key(&id) {
@@ -543,6 +573,9 @@ impl<R: Row> Store<R> {
         Ok(data_arc)
     }
 
+    /// 过滤成员的版本号；成员迁移时递增，供绑定判断是否需要重新读取。
+    ///
+    /// 过滤未注册时返回 [`StoreError::UnknownFilter`]。
     pub fn membership_revision(&self, filter: FilterId) -> Result<u64, StoreError> {
         self.inner
             .data
@@ -553,10 +586,14 @@ impl<R: Row> Store<R> {
             .ok_or(StoreError::UnknownFilter(filter))
     }
 
+    /// Store 顺序的版本号；显式重排改变顺序时递增。
     pub fn order_revision(&self) -> u64 {
         self.inner.data.borrow().order_revision
     }
 
+    /// 过滤当前没有成员；直接从成员集合判断，不构造投影。
+    ///
+    /// 过滤未注册时返回 [`StoreError::UnknownFilter`]。
     pub fn filter_is_empty(&self, filter: FilterId) -> Result<bool, StoreError> {
         self.inner
             .data
@@ -704,6 +741,11 @@ pub struct Tx<'a, R: Row> {
 }
 
 impl<R: Row> Tx<'_, R> {
+    /// 在事务草稿中插入一行并返回预分配的行身份。
+    ///
+    /// 业务键与已提交行或本事务已插入行重复时返回
+    /// [`StoreError::DuplicateKey`]；arena 耗尽返回 [`StoreError::Exhausted`]。
+    /// 预留的槽位在事务失败时归还，不会留下空洞身份。
     pub fn insert(&mut self, row: R) -> Result<RowId, StoreError> {
         let key = row.key();
         if self.draft.insert_keys.contains_key(&key) {
@@ -732,6 +774,10 @@ impl<R: Row> Tx<'_, R> {
         Ok(id)
     }
 
+    /// 用闭包修改草稿中的行。
+    ///
+    /// 行不存在或已在本事务删除时返回 [`StoreError::UnknownRow`]；闭包不得
+    /// 改变业务键，否则返回 [`StoreError::KeyChanged`]，修改不写回。
     pub fn update(&mut self, id: RowId, change: impl FnOnce(&mut R)) -> Result<(), StoreError> {
         let mut row = self.get(id).ok_or(StoreError::UnknownRow(id))?;
         let key = row.key();
@@ -749,6 +795,10 @@ impl<R: Row> Tx<'_, R> {
         Ok(())
     }
 
+    /// 在草稿中删除一行；已删除的行再次删除是 no-op。
+    ///
+    /// 行不存在时返回 [`StoreError::UnknownRow`]。删除本事务插入的行会立即
+    /// 归还它的预留槽位。
     pub fn remove(&mut self, id: RowId) -> Result<(), StoreError> {
         if self.draft.removed.contains(&id) {
             return Ok(());
@@ -773,6 +823,10 @@ impl<R: Row> Tx<'_, R> {
         Ok(())
     }
 
+    /// 覆盖草稿中的行顺序；`order` 必须恰好覆盖草稿视角的全部存活行。
+    ///
+    /// 非法输入返回 [`StoreError::DuplicateRow`]、[`StoreError::UnknownRow`]
+    /// 或 [`StoreError::IncompleteOrder`]，草稿顺序不变。
     pub fn reorder(&mut self, order: &[RowId]) -> Result<(), StoreError> {
         let effective = self.effective_order();
         let live: BTreeSet<RowId> = effective.iter().copied().collect();
@@ -808,6 +862,7 @@ impl<R: Row> Tx<'_, R> {
         self.store.inner.data.borrow().rows.get(id).cloned()
     }
 
+    /// 草稿视角下行的业务键；行已删除或不存在时为 `None`。
     pub fn key_of(&self, id: RowId) -> Option<R::Key> {
         if self.draft.removed.contains(&id) {
             return None;
@@ -821,6 +876,7 @@ impl<R: Row> Tx<'_, R> {
         self.store.inner.data.borrow().rows.get(id).map(Row::key)
     }
 
+    /// 草稿视角下业务键对应的行身份；键已删除或不存在时为 `None`。
     pub fn id_of_key(&self, key: R::Key) -> Option<RowId> {
         if let Some(id) = self.draft.insert_keys.get(&key) {
             return Some(*id);
@@ -834,6 +890,7 @@ impl<R: Row> Tx<'_, R> {
         }
     }
 
+    /// 行在草稿视角下是否存活。
     pub fn contains(&self, id: RowId) -> bool {
         self.get(id).is_some()
     }
@@ -843,10 +900,12 @@ impl<R: Row> Tx<'_, R> {
         self.effective_order()
     }
 
+    /// 草稿视角下的存活行数。
     pub fn len(&self) -> usize {
         self.effective_order().len()
     }
 
+    /// 草稿视角下是否没有存活行。
     pub fn is_empty(&self) -> bool {
         self.effective_order().is_empty()
     }

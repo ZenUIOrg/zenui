@@ -33,7 +33,7 @@ _Avoid_: extension crates, plugin tier
 _Avoid_: internal crates, hidden crates
 
 **Canonical path**:
-每个公共类型唯一的文档与导入路径；`zenui` 根、`zenui::model`、`zenui::style`、`zenui::view`、`zenui::presentation` 与 `zenui::prelude` 是全部入口（[facade 规范路径](docs/实现/facade-规范路径.md)、[ADR-0032](docs/adr/0032-public-api-tiers.md)）。
+每个公共类型唯一的文档与导入路径；`zenui` 根、`zenui::model`、`zenui::style`、`zenui::view`、`zenui::presentation` 与 `zenui::prelude` 是全部入口（[facade 规范路径](docs/internals/facade-规范路径.md)、[ADR-0032](docs/adr/0032-public-api-tiers.md)）。
 _Avoid_: public path, re-export path
 
 **Prelude**:
@@ -105,7 +105,7 @@ _Avoid_: host worker, UI task, dialog task, file drop
 _Avoid_: platform backend, shell
 
 **turn**:
-一次派发（用户输入、命令、拖放、UIA 动作或任务交付批次）从 handler、模型/UI 写入、flush、快照发布到宿主动作结算的同步边界。一个 turn 可以包含多次提交，发布会累计这些变化；空 click、相等写入与纯 runtime 计数变化仍构成 turn，但不产生 effective change。任务交付批次内的 continuation 只写状态，首个失败停止后续 step，批次末统一 flush 一次。每个 turn 有处理器、窗口/会话请求与结构结算预算；超限记入 `TurnBudget` 报告并停止继续执行，已提交写入保留。处理器内再次派发的 `Intent` 在外层 turn 结束后按 FIFO 执行（Delivery 批次也在本批次内 drain）；直接原语在 turn 内调用返回 `DispatchError::Reentrant`，其提前返回只结束自己的 turn，不丢弃更早批次排队的 `Intent`。
+一次派发从处理器运行、模型/UI 写入、flush、快照发布到宿主动作结算的同步边界。一次 turn 可以有多份提交，只发布一次；嵌套派发进入 FIFO，预算超限停止后续执行但保留已提交写入。当前契约见 [响应式与呈现](docs/internals/响应式与呈现.md#turn-与入口)。
 _Avoid_: frame, event loop iteration
 
 **Intent**:
@@ -117,7 +117,7 @@ UIA provider 排入窗口动作队列的 Node 载荷：Invoke、Toggle、Replace
 _Avoid_: UIA command (when meaning the Node payload), native click
 
 **TurnReport**:
-一次 turn 的公开报告：`TurnOutcome`、错误列表、`RevealFlags` 与 `changed`。`changed` 只在呈现有效变化时为真；宿主据 outcome 决定是否执行原生默认动作，据 reveal 置位显露。`errors` 是本次 turn 的唯一错误通道：元素处理器、窗口命令、拖放、焦点/组合处理器、factory、flush 与预算失败都进入这里；入口错误只表达目标级拒绝。typed 变体包括 `HandlerFailed`/`HandlerPanicked`、`Reactive(ReactiveError)`（context/write/Store/重复 key）、`FactoryFailed`/`FactoryPanicked`、`CleanupPanicked`、`StructureWriteRejected`（受门 API `Signal::set`/Todo `Transaction::finish`/通用 `RowStore` 事务在结构 staging 中被拒绝；通用 Store 返回 `StoreError::WriteRejected`，模型保持 pre-write 状态）、`FieldFault`、`CloseConfirmationNotShown` 与 `BudgetExceeded`。`TurnError` 标 `#[non_exhaustive]`，下游匹配必须保留通配分支。一次多树 flush 的每个失败树都进入同一份报告，不只第一棵。
+一次 turn 的公开报告：`TurnOutcome`、`errors`、`RevealFlags` 与 `changed`。`changed` 只在已提交呈现有效变化时为真；`errors` 是该 turn 的唯一错误通道，元素处理器、窗口命令、拖放、焦点/组合、factory、flush 与预算失败都进入这里。宿主据 outcome 决定原生默认，据 reveal 置位显露。完整变体与优先级见 [ADR-0035](docs/adr/0035-event-routing-turn-and-handler-outcomes.md) 与 `TurnReport` rustdoc。
 _Avoid_: event result, frame report
 
 **RuntimeDiagnostic**:
@@ -145,7 +145,7 @@ turn 的 `consumed` 与 `prevent_default` 两个布尔结果；处理器、窗�
 _Avoid_: handler result, default action flag
 
 **DeliveryReport**:
-一次 `Runtime::drive_tasks` 批次的报告：`delivered`、`discarded` 与 `errors`。continuation 的 `MountError`、上下文 fault、写入错误、批次末 flush 错误，以及批次末焦点/blur 处理器的 `Err`/panic 与预算超限都留在报告里——只限本批次 turn 记录的项；非 turn 刷新结算焦点产生的处理器错误没有批次通道，留给下一次带报告的普通 turn，不冒充批次错误。多树 flush 的每一棵失败树与未消费的结构写入标记都进入 `errors`，不只第一棵。批次在首个失败处停止后续 step，但已提交的写入仍按一次 flush 呈现。批次末绑定读取失败以 `MountError::Read`、cleanup panic 以 `MountError::CleanupPanicked` 进入报告；批次内排队的 Intent 在同一公开入口内 drain，嵌套 turn 的错误转换成 `MountError` 并入同一报告，批次外暂存的 pending 记录不被嵌套 turn 认领。宿主把报告错误转成可恢复诊断，不结束会话。
+一次 `Runtime::drive_tasks` 批次的报告：`delivered`、`discarded` 与 `errors`。批次是一个 Delivery turn：首个失败停止后续 step，已提交写入在批次末 flush 一次；失败不设持久闩锁，未运行的 step 留给下一次批次。各错误通道见 `Runtime::drive_tasks` 与 `DeliveryReport` rustdoc。
 _Avoid_: task report, wake result
 
 **effective change**:
@@ -161,11 +161,11 @@ _Avoid_: bubble order, event propagation
 _Avoid_: snapshot id, render id
 
 **Read**:
-intrinsic 数据位与组件 prop 接受的值源：`Signal`、`Memo`、`Field`、`Once` 或静态值；文本子节点、intrinsic 的 `value`/`disabled`/`checked`/`aria:*`/`style:*` 与 `Show when` 的无参数闭包在挂载时降为隐式 memo，同样以读源进入绑定。挂载期转换为绑定槽；动态源只在值变化代数或（文本输入的）写入尝试代数推进时求值，静态/once 值在挂载时提交后不再重算。
+intrinsic 数据位与组件 prop 接受的值源：`Signal`、`Memo`、`Field`、`Once` 或静态值。文本子节点、intrinsic 的 `value`/`disabled`/`checked`/`aria:*`/`style:*` 与 `Show when` 的闭包在挂载时降为隐式 memo；其他位置不接受闭包。数据位置与编译错误见 [ADR-0037](docs/adr/0037-data-positions-read-sources-and-once.md)。
 _Avoid_: binding value, observable
 
 **ForSource**:
-`For` 的行集读源抽象：`Rows` 投影、`RowSet` 读源或已预挂载的行来源。它决定行身份顺序；`store` 与 `key` 分别提供行数据与业务键，三者共同建立 keyed 行映射。
+`For` 的唯一数据入口，携带行 Store 与 `Read<RowSet>`；`Rows` 自带 store，裸 `Read<RowSet>` 必须配 `store`。它决定行身份顺序；`key` 提供业务键。契约见 [ADR-0039](docs/adr/0039-generic-row-identity-and-for-data-entry.md)。
 _Avoid_: list data, row provider
 
 **RowView**:
@@ -173,11 +173,11 @@ _Avoid_: list data, row provider
 _Avoid_: row handle, row item
 
 **Field**:
-typed 字段句柄，身份是 `StoreId + RowId + FieldId`，由 `RowView::field`、`RowStoreField::field` 或 Todo `Store` accessor 构造。读取返回 `Result<T, FieldError>`：通用行删除后是 `MissingRow(RowId)`，Todo accessor 是 `Missing(TodoId)`，schema 未注册字段是 `UnknownField`。删除并以同一业务键重建行会分配新 `RowId`，旧句柄不会命中新行；句柄以弱引用读取，不延长 Store 的存活。对行的 `update` 即使写回相等值也记一次写尝试：已挂载的文本输入 `value` 据此把本地编辑结算到已提交值。尝试属于记录它的 turn，并在该 turn 的文本编辑派发之前落实（一个 turn 至多派发一次文本编辑；处理器内再次派发的编辑排队进入新 turn）：同一 turn 内、Backspace/Delete 默认编辑派发之前完成的处理器写入进入这次编辑的派发快照（与 Signal 在处理器内同步推进写入代数一致），不会把默认编辑结算回旧值；派发之后的写入（例如 `on:input`）仍结算这次编辑。删除行不是更新尝试：它的字段/行尝试由 step 0 在派发之后推进，同一 turn 的删除因此把这次编辑结算到最后已提交值。真实值变化的尝试总会送达编辑器，过期提交与 flush 内提交也不例外；等值尝试在编辑派发之前或记录它的 turn 的 flush step 0 推进一次，且记录时不在 flush 内——turn 在 step 0 之前结束、提交来自另一个 runtime 的 turn、或写在 flush 内时，等值尝试在派发或下一个 step 0 被丢弃，不结算后续编辑；但下一个 `begin_turn` 之前、不开启新 turn 的 `Runtime::refresh()` 仍会按当前 turn 落实记录时不在 flush 内的尝试；flush 内记录的等值尝试不会被这条刷新路径结算（`!in_flush` 防御），而 `set_appearance`/`set_row_windows` 会先开始新 turn，因此按过期丢弃。删除行的写入历史在本次刷新的值阶段之后才清除，已结算的挂载绑定先读到 `FieldMissing` 并保留最后已提交值；删除发生在编辑所在的 turn 时，该次编辑结算到最后已提交值；删除在编辑的 turn 之后才到达时，只要这次编辑仍是待结算编辑，有本地未提交编辑的编辑器就按 ADR-0019 投递滞后保留本地文本，永久 `MissingRow` 不是外部重置，本地文本随控件卸载消失。派发记录自己所在的 turn：只有该 turn 的值阶段能把绑定代数差异当作处理器写入；编辑命令的收尾/flush 报告错误（值阶段之前或之后，包括值阶段完成后的结构错误）不放弃派发，之后的删除仍按投递滞后保留本地文本。处理器 panic（普通编辑路径或组合提交路径）放弃这次派发，未发布的组合提交随本地帧回滚一并放弃；处理器返回普通 `Err`（`HandlerFailed`）不放弃派发。放弃只作用于当前派发：投递滞后不再适用于它，更早的待结算编辑保留自己的投递滞后。放弃之后，删除把残留文本按外部替换处理并显示最后已提交值，该帧报告 `FieldMissing`，不会保留到卸载。
+typed 字段句柄，身份是 `StoreId + RowId + FieldId`，由 `RowView::field`、`RowStoreField::field` 或 Todo `Store` accessor 构造。读取返回 `Result<T, FieldError>`；删除后同一业务 key 重建会分配新 `RowId`，旧句柄返回 `MissingRow`，不命中新行；句柄以弱引用读取，不延长 Store 存活。写尝试与文本编辑结算的完整规则见 [ADR-0019](docs/adr/0019-text-edit-origin-and-revision.md)。
 _Avoid_: row property, field cell
 
 **Owner**:
-owner 的公开身份（runtime + arena slot，Copy），由 `Runtime::app_owner()`、`Runtime::mount_cx()` 与 `MountCx::owner()` 取得。`signal_in`/`memo_in`（自由函数，或 `Runtime` 上的同名方法）用它在事件、交付或 memo 计算里显式创建资源；跨 runtime 返回 `CreationError::WrongRuntime`，已释放 owner 返回 `CreationError::StaleOwner`。身份不带 generation：owner 槽位由运行时单调分配（`next_owner` 只递增，已释放的槽位不复用），slot 在 Runtime 生命周期内唯一；存活校验是 owner 表中该 slot 存在且未 disposed，因此旧 `Owner` 不会命中后来创建的 owner。未来启用槽位回收时必须给本类型加 generation。
+owner 的公开身份（runtime + arena slot，Copy），由 `Runtime::app_owner()`、`Runtime::mount_cx()` 与 `MountCx::owner()` 取得。`signal_in`/`memo_in` 用它在事件、交付或 memo 计算里显式创建资源；跨 runtime 返回 `CreationError::WrongRuntime`，已释放 owner 返回 `CreationError::StaleOwner`。slot 在 Runtime 生命周期内单调分配、不复用；存活校验是该 slot 在 owner 表中存在且未 disposed。cleanup 边界见 [ADR-0027](docs/adr/0027-reactive-slot-recycling-and-cleanup.md)。
 _Avoid_: owner id, raw slot, OwnerRef
 
 **MountCx**:
@@ -189,7 +189,7 @@ Signal/Memo 创建被拒绝的 typed 原因：`NoRuntime`（仅显式入口；�
 _Avoid_: creation panic, context error (for creation)
 
 **Cleanup**:
-`on_cleanup` 在挂载期登记的 owner 收尾回调。同层按登记逆序执行，子 owner 先于父；全部 cleanup 在资源释放前运行，因此可以读取本 owner 仍存活的 Signal/Memo。创建 Signal/Memo 被拒绝为 `CreationError::Cleanup`（隐式入口经 turn/flush 错误通道，窗口关闭时经 `WindowError::Creation`；显式入口直接返回），写入按 Context 错误上报；单条 panic 收敛为 `RuntimeDiagnostic::CleanupPanicked`，后续回调继续。在某个 turn 的结算内发生的 panic 同时作为 `TurnError::CleanupPanicked` 进入该 turn 的报告。释放批次在 State 借用之外析构 Signal/Memo 值与 memo 计算闭包；被拒绝的创建值、写入值、窗口处理器与 cleanup 同样经这条延迟析构队列，单条用户 `Drop` panic 同样收敛为该诊断。应用 owner 的 cleanup 在窗口关闭时不运行、在 `quit` 时运行；失败的 `setup`/根挂载会运行本次尝试登记过的 cleanup，然后才释放本次尝试的资源。见 [ADR-0027](docs/adr/0027-reactive-slot-recycling-and-cleanup.md)。
+`on_cleanup` 在挂载期登记的 owner 收尾回调。同层按登记逆序执行，子 owner 先于父；全部 cleanup 在资源释放前运行，因此可以读取本 owner 仍存活的 Signal/Memo。cleanup 期间拒绝创建 Signal/Memo 与写入；单条 panic 收敛为 `RuntimeDiagnostic::CleanupPanicked`，后续回调继续。应用 owner 的 cleanup 在窗口关闭时不运行、在 `quit` 时运行；失败的 `setup`/根挂载会运行本次尝试登记过的 cleanup。完整顺序见 [ADR-0027](docs/adr/0027-reactive-slot-recycling-and-cleanup.md) 与 [响应式与呈现](docs/internals/响应式与呈现.md#生命周期与错误)。
 _Avoid_: destructor, drop hook
 
 **Source generation**:

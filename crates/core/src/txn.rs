@@ -11,28 +11,53 @@ use crate::query::{Filter, QueryCache, RowSet, RowView, filter_index};
 use crate::store::{Row, Store, StoreDraft, StoreError};
 use crate::view::{FocusIntent, ViewTree};
 
+/// 一帧事务的执行阶段；每个写入种类只在特定阶段被接受。
+///
+/// 正常帧从 [`Phase::Outside`] 开始；[`crate::txn::Tx::commit`] 依次进入
+/// Preflight、Commit，卸载产生的 cleanup 在 Cleanup 阶段运行，最后回到
+/// Outside。阶段由运行时推进；尝试当前阶段不允许的写入会毒化事务并返回
+/// [`Fatal::PhaseViolation`] 或 [`ValueError::Phase`]。
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Phase {
+    /// 帧外与帧内的用户写入阶段：模型写入、视图补丁、挂载、焦点与布局
+    /// 计划允许；memo 计算与权威应用不允许。
     Outside,
+    /// 标记阶段：允许模型写入与 source 推进。
     Mark,
+    /// 拓扑求值阶段：只允许 memo 计算。
     Topo,
+    /// 绑定/刷新阶段：允许 memo 计算与绑定读取。
     Binding,
+    /// 提交前校验阶段：只允许布局映射写入。
     Preflight,
+    /// 应用已校验计划的提交阶段：只允许权威应用。
     Commit,
+    /// 卸载收尾阶段：只允许 owner 释放。
     Cleanup,
+    /// 派生阶段；当前阶段表不接受任何写入种类。
     Derived,
 }
 
+/// 事务中可被阶段门控的写入种类；[`Phase::permits`] 决定接受范围。
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum WriteKind {
+    /// 模型写入：插入、删除、标题/完成状态与重排。
     ModelWrite,
+    /// 响应式 source 的 revision 推进。
     SourceBump,
+    /// 视图补丁：挂载、卸载与视图重排。
     ViewPatch,
+    /// 焦点或 caret 变化。
     FocusChange,
+    /// owner 挂载：为行控件创建 owner。
     OwnerMount,
+    /// owner 释放：卸载后的 cleanup。
     OwnerDispose,
+    /// 布局映射的计划与应用。
     LayoutMap,
+    /// memo 求值。
     Compute,
+    /// 提交阶段把已校验的计划写入权威状态。
     AuthorityApply,
 }
 
@@ -52,37 +77,84 @@ impl Phase {
     }
 }
 
+/// 一次被阶段规则拒绝的写入。
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct PhaseViolation {
+    /// 尝试写入时的事务阶段。
     pub phase: Phase,
+    /// 被拒绝的写入种类。
     pub attempted: WriteKind,
 }
 
+/// 帧事务的致命错误。
+///
+/// 出现后事务被毒化：后续暂存写入返回 [`ValueError::Aborted`]，提交会丢弃
+/// 全部暂存状态，不发布任何修改。
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Fatal {
+    /// 写入种类与当前阶段不符。
     PhaseViolation(PhaseViolation),
-    PhaseOrder { expected: Phase, found: Phase },
-    BatchNotAllowed { phase: Phase },
-    Unbalanced { depth: u32 },
+    /// 入口要求特定阶段，实际阶段不符。
+    PhaseOrder {
+        /// 入口要求的阶段。
+        expected: Phase,
+        /// 当前阶段。
+        found: Phase,
+    },
+    /// 批次只在帧外或标记阶段允许。
+    BatchNotAllowed {
+        /// 尝试开启批次时的阶段。
+        phase: Phase,
+    },
+    /// 提交时帧嵌套深度不是 1，说明批次或帧没有成对结束。
+    Unbalanced {
+        /// 提交时的嵌套深度。
+        depth: u32,
+    },
 
-    StaleStagedRow { key: RowKey },
+    /// 暂存操作指向本帧已删除的行。
+    StaleStagedRow {
+        /// 被删除行的业务键。
+        key: RowKey,
+    },
 
+    /// 模型暂存顺序不是存活行的排列。
     OrderNotAPermutation,
 
+    /// 布局映射与挂载/卸载集合不一致。
     LayoutMapInconsistent,
 
+    /// 视图重排没有恰好覆盖提交后的存活视图。
     ViewOrderNotAPermutation,
 
-    DuplicateViewKey { key: RowKey },
+    /// 两个视图（或已挂载视图与新挂载）占用同一业务键。
+    DuplicateViewKey {
+        /// 冲突的业务键。
+        key: RowKey,
+    },
 
-    MountForMissingRow { view: ViewId },
+    /// 挂载目标行不在提交后的存活集合中。
+    MountForMissingRow {
+        /// 目标视图。
+        view: ViewId,
+    },
 
-    FocusTargetNotLive { view: ViewId },
+    /// 焦点目标在提交后不存活。
+    FocusTargetNotLive {
+        /// 焦点目标视图。
+        view: ViewId,
+    },
 
+    /// 视图句柄无效：来源 runtime 不符、槽位为空或代际过期。
     InvalidViewHandle(InvalidHandle),
 
-    GraphCycle { node: NodeId },
+    /// memo 求值成环。
+    GraphCycle {
+        /// 环上的节点。
+        node: NodeId,
+    },
 
+    /// 调用方显式中止，或批次闭包失败后向上传播。
     Aborted,
 }
 
@@ -119,13 +191,21 @@ impl fmt::Display for Fatal {
 
 impl std::error::Error for Fatal {}
 
+/// 可恢复的暂存写入错误。
+///
+/// 除 [`Self::Phase`] 外都不毒化事务：调用方可以重试或继续，已暂存的修改
+/// 保留到提交或显式中止。
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum ValueError {
+    /// 行或视图句柄无效。
     Handle(InvalidHandle),
+    /// 模型写入被 Store 规则拒绝。
     Store(StoreError),
 
+    /// 写入种类与当前阶段不符；事务已被毒化。
     Phase(PhaseViolation),
 
+    /// 事务已因更早的致命错误或批次失败而中止。
     Aborted,
 }
 
@@ -136,6 +216,7 @@ impl From<InvalidHandle> for ValueError {
 }
 
 impl ValueError {
+    /// 该错误是否已经毒化事务；目前只有 [`Self::Phase`] 会。
     pub const fn is_poisoning(&self) -> bool {
         matches!(self, Self::Phase(_))
     }
@@ -174,11 +255,17 @@ enum Outcome {
 /// 保留的最近发布数量；旧快照按提交序号淘汰，不保留无界历史。
 pub const PUBLICATION_HISTORY: usize = 16;
 
+/// 一次提交的发布快照：触及的业务键、提交后的完成状态与提交序号。
+///
+/// 只保留最近 [`PUBLICATION_HISTORY`] 次；更早的快照按提交顺序淘汰。
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Publication {
+    /// 本次提交触及的业务键，按 `RowKey` 升序去重。
     pub keys: Vec<RowKey>,
 
+    /// 提交后全部存活行的业务键与完成状态，按用户顺序排列。
     pub values: Vec<(RowKey, bool)>,
+    /// 该快照的提交序号；从 0 开始，每次提交递增。
     pub commit_seq: u64,
 }
 
@@ -295,6 +382,10 @@ pub(crate) enum FocusSettlementRule {
     Cleared,
 }
 
+/// 一帧事务的持久状态：阶段、暂存日志、发布历史与毒化标记。
+///
+/// [`crate::runtime::Runtime::frame`] 在帧开始时重置暂存状态；成功时由
+/// [`Tx::commit`] 安装并推进提交计数，失败时丢弃暂存日志但保留发布历史。
 pub struct Txn {
     depth: u32,
     phase: Phase,
@@ -374,14 +465,17 @@ impl Txn {
         self.view.next_layout = next_layout;
     }
 
+    /// 当前阶段；帧外为 [`Phase::Outside`]。
     pub const fn phase(&self) -> Phase {
         self.phase
     }
 
+    /// 已成功提交的帧数。
     pub const fn commits(&self) -> u64 {
         self.commits
     }
 
+    /// 写入推进的暂存 revision 计数；提交时作为图暂存值的安装门槛。
     pub const fn staged_rev(&self) -> u64 {
         self.staged_rev
     }
@@ -403,6 +497,7 @@ impl Txn {
         &self.publishes
     }
 
+    /// 本帧已暂存的模型写入次数；未提交的帧被丢弃时随之清零。
     pub const fn staged_write_count(&self) -> u64 {
         self.model.writes
     }
@@ -437,10 +532,14 @@ impl fmt::Debug for Txn {
     }
 }
 
+/// 运行时预建的图节点身份；事务的派生查询共享这些节点。
 #[derive(Clone, Copy, Debug)]
 pub struct Nodes {
+    /// 模型 source 节点；每次模型写入推进它的 revision。
     pub store: NodeId,
+    /// “剩余行数” memo 节点。
     pub remaining: NodeId,
+    /// “是否存在已完成行” memo 节点。
     pub has_completed: NodeId,
 }
 
@@ -454,6 +553,11 @@ impl Nodes {
     }
 }
 
+/// 一帧的写视图：借用运行时的各子系统，所有修改先进入暂存日志。
+///
+/// `Tx` 只在 [`crate::runtime::Runtime::frame`] 的闭包内存活，不实现 `Send`，
+/// 每个写入都要通过阶段门。未提交的 `Tx` 在 drop 时丢弃暂存状态，预留的
+/// 模型槽位与布局计划一并归还。
 pub struct Tx<'a> {
     txn: &'a mut Txn,
     store: &'a mut Store,
@@ -569,6 +673,11 @@ impl<'a> Tx<'a> {
         self.txn.staged_order += 1;
     }
 
+    /// 暂存插入一行并返回其句柄。
+    ///
+    /// 新行默认未完成，业务键按 Store 的键计数器分配；本帧后续的挂载与
+    /// 写入可以引用该句柄。阶段不允许模型写入或事务已毒化时返回
+    /// [`Fatal::PhaseViolation`] 或已记录的致命错误。
     pub fn insert(&mut self, title: impl Into<String>) -> Result<Handle<Row>, Fatal> {
         self.require(WriteKind::ModelWrite)?;
         let key = RowKey::from_raw(self.txn.model.next_key);
@@ -598,16 +707,29 @@ impl<'a> Tx<'a> {
         Ok(Handle::new(self.store.runtime_id(), slot, generation))
     }
 
+    /// 翻转行的完成状态并返回新值。
+    ///
+    /// 读取的是暂存视角，可见本帧更早的写入；错误条件同
+    /// [`Self::set_completed`]。
     pub fn toggle(&mut self, row: Handle<Row>) -> Result<bool, ValueError> {
         let next = !self.effective_completed(row)?;
         self.stage_completed(row, next)?;
         Ok(next)
     }
 
+    /// 暂存行的完成状态；相等写入是 no-op。
+    ///
+    /// 句柄来源 runtime 不符、行已删除或代际过期时返回
+    /// [`ValueError::Handle`]；阶段不允许模型写入时返回 [`ValueError::Phase`]
+    /// 并毒化事务。
     pub fn set_completed(&mut self, row: Handle<Row>, value: bool) -> Result<(), ValueError> {
         self.stage_completed(row, value)
     }
 
+    /// 暂存行的标题；相等写入是 no-op。
+    ///
+    /// 标题不改变过滤成员与顺序，因此不推进成员/顺序 revision。错误条件
+    /// 同 [`Self::set_completed`]。
     pub fn set_title(
         &mut self,
         row: Handle<Row>,
@@ -633,6 +755,10 @@ impl<'a> Tx<'a> {
         Ok(())
     }
 
+    /// 暂存删除一行并返回其业务键；重复删除是 no-op。
+    ///
+    /// 删除会影响全部过滤成员与顺序。同一帧内先更新后删除同一行时，提交会
+    /// 以 [`Fatal::StaleStagedRow`] 拒绝这份自相矛盾的日志。
     pub fn remove(&mut self, row: Handle<Row>) -> Result<RowKey, ValueError> {
         self.require_staged(WriteKind::ModelWrite)?;
         let key = self.effective_key(row)?;
@@ -647,6 +773,10 @@ impl<'a> Tx<'a> {
         Ok(key)
     }
 
+    /// 暂存删除全部已完成行，返回被删除的业务键。
+    ///
+    /// 焦点在将被删除的行上时记录一个恢复意图，由提交后的最终顺序结算接任
+    /// 焦点；用户在本帧显式移动或清除焦点会取消它。没有可删除的行是 no-op。
     pub fn clear_completed(&mut self) -> Result<Vec<RowKey>, Fatal> {
         self.require(WriteKind::ModelWrite)?;
         let mut removed = Vec::new();
@@ -678,6 +808,11 @@ impl<'a> Tx<'a> {
         Ok(removed)
     }
 
+    /// 暂存行顺序；`keys` 必须恰好覆盖暂存视角的全部存活行。
+    ///
+    /// 重复、未知或缺失的键分别返回 [`StoreError::DuplicateKey`]、
+    /// [`StoreError::UnknownRow`]、[`StoreError::IncompleteOrder`]；与当前
+    /// 顺序相等时是 no-op。
     pub fn reorder(&mut self, keys: &[RowKey]) -> Result<(), ValueError> {
         self.require_staged(WriteKind::ModelWrite)?;
         let mut seen = BTreeSet::new();
@@ -729,6 +864,10 @@ impl<'a> Tx<'a> {
         Ok(())
     }
 
+    /// 在借用内读取暂存视角的标题；优先返回本帧写入的值。
+    ///
+    /// 句柄来源 runtime 不符或行已删除时返回 [`ValueError::Handle`]，闭包
+    /// 不会运行。
     pub fn with_title<R>(
         &self,
         row: Handle<Row>,
@@ -755,10 +894,16 @@ impl<'a> Tx<'a> {
         self.store.with_title(row, f).map_err(ValueError::from)
     }
 
+    /// 暂存视角下行的完成状态。
+    ///
+    /// 错误条件同 [`Self::set_completed`]。
     pub fn completed(&self, row: Handle<Row>) -> Result<bool, ValueError> {
         self.effective_completed(row)
     }
 
+    /// 读取一份标题副本并计一次读；优先返回本帧写入的标题。
+    ///
+    /// 句柄来源 runtime 不符或行已删除时返回 [`InvalidHandle`]。
     pub fn read_once(&mut self, row: Handle<Row>) -> Result<String, InvalidHandle> {
         if row.runtime() != self.store.runtime_id() {
             return Err(InvalidHandle::from(
@@ -785,11 +930,18 @@ impl<'a> Tx<'a> {
         Ok(title)
     }
 
+    /// 按暂存视角查询过滤行集。
+    ///
+    /// 结果与已提交 Store 共享缓存：同一 `(membership, order)` revision 命中
+    /// 同一快照；暂存写入会推进对应 revision。
     pub fn rows(&mut self, filter: Filter) -> RowSet {
         let mut view = StagedView::new(self.store, self.txn);
         self.query.rows_at(&mut view, filter)
     }
 
+    /// 暂存视角下的未完成行数，经 `remaining` memo 缓存。
+    ///
+    /// 图求值失败时返回 0；调用方不应把失败当成真实的空计数。
     pub fn remaining(&mut self) -> u32 {
         let (live, completed) = StagedView::new(self.store, self.txn).live_counts();
         let remaining = u32::try_from((live - completed).max(0)).unwrap_or(u32::MAX);
@@ -815,6 +967,9 @@ impl<'a> Tx<'a> {
         }
     }
 
+    /// 暂存视角下是否存在已完成行，经 `has-completed` memo 缓存。
+    ///
+    /// 图求值失败时返回 `false`。
     pub fn has_completed(&mut self) -> bool {
         let (_, completed) = StagedView::new(self.store, self.txn).live_counts();
         let flag = completed > 0;
@@ -840,10 +995,12 @@ impl<'a> Tx<'a> {
         }
     }
 
+    /// 根 owner 身份；挂载的行控件 owner 都挂在它下面。
     pub fn root_owner(&self) -> OwnerId {
         self.owners.root()
     }
 
+    /// 暂存视角的行控件与业务键，按暂存顺序（若有）排列。
     pub fn row_views(&self) -> Vec<(ViewId, RowKey)> {
         let mut rows: Vec<(ViewId, RowKey)> = self
             .views
@@ -862,6 +1019,7 @@ impl<'a> Tx<'a> {
         rows
     }
 
+    /// 业务键在暂存视角对应的行控件；本帧已卸载的视图不返回。
     pub fn view_of_row(&self, row: RowKey) -> Option<ViewId> {
         if let Some(mount) = self.txn.view.mounts.iter().find(|mount| mount.row == row) {
             return Some(mount.id);
@@ -870,6 +1028,7 @@ impl<'a> Tx<'a> {
         (!self.txn.view.unmounted.contains(&view)).then_some(view)
     }
 
+    /// 视图在暂存视角是否存活：本帧挂载的算存活，本帧卸载的不算。
     pub fn is_live(&self, view: ViewId) -> bool {
         self.require_view(view).is_ok()
             && self
@@ -883,6 +1042,8 @@ impl<'a> Tx<'a> {
         self.effective_key(row)
     }
 
+    /// 业务键对应的行句柄；优先返回本帧新插入行的身份，本帧删除的键返回
+    /// `None`。
     pub fn handle_for(&self, key: RowKey) -> Option<Handle<Row>> {
         if let Some(staged) = self.txn.model.rows.get(&key)
             && staged.inserted
@@ -909,14 +1070,19 @@ impl<'a> Tx<'a> {
         self.views.require(view).map_err(Fatal::InvalidViewHandle)
     }
 
+    /// 焦点目标在已提交顺序中的相邻控件。
+    ///
+    /// 只读取已提交树；本帧的挂载、卸载与重排尚未反映。
     pub fn focus_intent_for(&self, view: ViewId) -> Option<FocusIntent> {
         self.views.focus_intent_for(view)
     }
 
+    /// 暂存焦点；本帧未显式修改时为已提交焦点。
     pub fn focused(&self) -> Option<ViewId> {
         self.txn.view.focus.unwrap_or_else(|| self.views.focused())
     }
 
+    /// 暂存视角下视图的 caret；本帧写入优先，视图无效时为 `None`。
     pub fn caret(&self, view: ViewId) -> Option<usize> {
         self.require_view(view).ok()?;
         self.txn
@@ -927,6 +1093,11 @@ impl<'a> Tx<'a> {
             .or_else(|| self.views.caret(view))
     }
 
+    /// 暂存挂载一个绑定 `row` 的行控件，返回新视图身份。
+    ///
+    /// 新控件归新分配的 owner 所有，`title_len` 决定初始 caret。业务键已有
+    /// 存活或本帧挂载的控件时返回 [`Fatal::DuplicateViewKey`]；视图身份耗尽
+    /// 返回 [`Fatal::InvalidViewHandle`]（[`crate::handle::HandleError::Exhausted`]）。
     pub fn mount_row(&mut self, row: RowKey, title_len: u32) -> Result<ViewId, Fatal> {
         self.require(WriteKind::OwnerMount)?;
 
@@ -965,6 +1136,10 @@ impl<'a> Tx<'a> {
         Ok(view_id)
     }
 
+    /// 暂存卸载一个视图。
+    ///
+    /// 焦点在它上面时记录接任意图，用户显式移动或清除焦点会取消。视图句柄
+    /// 无效时返回 [`Fatal::InvalidViewHandle`]；同帧重复卸载是 no-op。
     pub fn unmount(&mut self, view: ViewId) -> Result<(), Fatal> {
         self.require(WriteKind::ViewPatch)?;
         self.require_view(view)?;
@@ -997,6 +1172,10 @@ impl<'a> Tx<'a> {
         Ok(())
     }
 
+    /// 暂存视图显示顺序。
+    ///
+    /// 视图句柄无效时立即返回错误；排列没有恰好覆盖提交后的存活视图时
+    /// 推迟到 [`Self::commit`]，以 [`Fatal::ViewOrderNotAPermutation`] 拒绝。
     pub fn reorder_views(&mut self, order: &[ViewId]) -> Result<(), Fatal> {
         self.require(WriteKind::ViewPatch)?;
         for view in order {
@@ -1006,6 +1185,9 @@ impl<'a> Tx<'a> {
         Ok(())
     }
 
+    /// 暂存焦点移动，并把 caret 放到目标的标题末尾。
+    ///
+    /// 标记本帧有用户焦点操作，从而取消删除/卸载产生的自动接任意图。
     pub fn focus(&mut self, view: ViewId) -> Result<(), Fatal> {
         self.require(WriteKind::FocusChange)?;
         self.require_view(view)?;
@@ -1029,6 +1211,7 @@ impl<'a> Tx<'a> {
         Ok(())
     }
 
+    /// 暂存清除焦点；同样取消自动接任意图。
     pub fn clear_focus(&mut self) -> Result<(), Fatal> {
         self.require(WriteKind::FocusChange)?;
         self.txn.user_focused = true;
@@ -1433,6 +1616,10 @@ impl<'a> Tx<'a> {
         self.txn.outcome = Outcome::Discarded;
     }
 
+    /// 在一个批次内运行 `f`；闭包失败会把事务标记为 [`Fatal::Aborted`]。
+    ///
+    /// 批次只在帧外或标记阶段允许；每次进入把嵌套深度加一，[`Self::commit`]
+    /// 要求深度回到 1。批次的暂存修改不单独提交，随所在帧一起生效或丢弃。
     pub fn batch<R>(
         &mut self,
         f: impl FnOnce(&mut Tx<'_>) -> Result<R, Fatal>,

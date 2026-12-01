@@ -1,3 +1,8 @@
+---
+status: accepted
+date: 2026-11-25
+---
+
 # Clipboard is a host capability over the committed selection and edit reducer
 
 Ctrl+C, Ctrl+X and Ctrl+V on a focused enabled text input are Windows host services. The runtime gains no clipboard API, no second editor state and no application clipboard model. Copy reads the committed selection from the presentation snapshot; cut writes first and only then asks the existing backspace reducer to delete; paste filters the clipboard text and feeds the existing insert reducer. Each operation either dispatches no `on:input` (copy) or exactly one (cut, paste).
@@ -8,7 +13,7 @@ Ctrl+C, Ctrl+X and Ctrl+V on a focused enabled text input are Windows host servi
 
 `ClipboardProvider` is the host seam:
 
-```rust
+```rust,ignore
 pub trait ClipboardProvider {
     fn read_text(&mut self) -> Result<Option<String>, ClipboardError>;
     fn write_text(&mut self, text: &str) -> Result<(), ClipboardError>;
@@ -52,4 +57,4 @@ The native provider exchanges `CF_UNICODETEXT` only. Opening/HTML/RTF/image/file
 
 ## Consequences
 
-`shortcuts::editor_shortcut` remains the only policy seam: it maps Ctrl+C/X/V to `Copy`/`Cut`/`Paste`; the host owns the Windows work. Hidden tests inject an in-memory provider and cover success, failure, missing provider, no-op states, surrogate pairs, AltGr and cross-window routing. Visible Windows acceptance is recorded in [stage-three 剪贴板验收](../实现/stage-three-剪贴板-验收.md) with Notepad interop, in-app cut/paste and failure no-ops. Cut and paste reuse [ADR-0014](0014-text-edit-history.md) history entries; clipboard operations add no history semantics of their own.
+`shortcuts::editor_shortcut` remains the only policy seam: it maps Ctrl+C/X/V to `Copy`/`Cut`/`Paste`; the host owns the Windows work. Hidden tests inject an in-memory provider and cover success, failure, missing provider, no-op states, surrogate pairs, AltGr and cross-window routing. Visible Windows acceptance is recorded in [stage-three 剪贴板验收](../acceptance/stage-three-剪贴板-验收.md) with Notepad interop, in-app cut/paste and failure no-ops. Cut and paste reuse [ADR-0014](0014-text-edit-history.md) history entries; clipboard operations add no history semantics of their own.

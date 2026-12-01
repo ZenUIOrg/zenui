@@ -9,6 +9,7 @@
 //! 在挂载时建立绑定槽并维持求值、故障与刷新代数语义。依赖仅为
 //! `zenui-core`、`zenui-style` 与 `zenui-presentation`。
 #![forbid(unsafe_code)]
+#![deny(missing_docs)]
 
 mod error;
 mod event;

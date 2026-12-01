@@ -1651,6 +1651,10 @@ impl Runtime {
         })
     }
 
+    /// 窗口 activation 是否仍然存活。
+    ///
+    /// 只校验 runtime、目录键、activation 与 owner 的同一性；隐藏窗口仍然
+    /// 存活。这是不返回错误的查询，跨 Runtime 句柄同样只是返回 `false`。
     pub fn window_alive(&self, window: WindowCtx) -> bool {
         let state = self.state.borrow();
         window.runtime == state.id

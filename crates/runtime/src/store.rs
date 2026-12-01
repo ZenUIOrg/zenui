@@ -1,3 +1,11 @@
+//! Todo 模型的响应式视图：Store accessor、`Field` 句柄与写事务。
+//!
+//! Todo 是通用行模型的第一个实例化：行身份是 [`RowId`]，业务键是
+//! [`TodoId`]。`Store` 的读取按过滤返回已提交行集并注册依赖；写入先构造
+//! 惰性的 [`WriteOp`]，再由 [`Transaction::finish`] 在 `Event`/`Delivery`
+//! turn 中一次性提交。相等的值写入不改变模型，但仍记一次写入尝试，文本
+//! 编辑器据此判断处理器处理过这次编辑。
+
 use std::fmt;
 use std::marker::PhantomData;
 
@@ -11,14 +19,21 @@ use crate::context::{DepKey, Phase, filter_slot, with_state, with_state_of};
 use crate::node::FieldKey;
 use crate::runtime::ModelFieldRead;
 
+/// Todo 行的业务键。
+///
+/// 由 [`Store::insert`] 在提交成功后分配，同一行在其存活期间保持不变；
+/// 行删除后键不会复用，用同一标题重建会得到新键。`Ord` 按原始 `u64` 排序，
+/// 不表示 Store 的行顺序。
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
 pub struct TodoId(RowKey);
 
 impl TodoId {
+    /// 业务键的原始 `u64`；与 [`FieldError::Missing`] 携带的 `RowKey` 同源。
     pub const fn raw(self) -> u64 {
         self.0.raw()
     }
 
+    /// 用已有 `RowKey` 构造业务键；`from_key(key).raw() == key.raw()`。
     pub const fn from_key(key: RowKey) -> Self {
         Self(key)
     }
@@ -56,8 +71,11 @@ pub(crate) const fn filter_kind(filter: FilterId) -> Filter {
 /// Todo 作为通用行模型的第一个实例化：行身份是 `RowId`，业务键是 `TodoId`。
 #[derive(Clone, Debug)]
 pub struct TodoRow {
+    /// 业务键；行的稳定身份。
     pub id: TodoId,
+    /// 标题；参与相等判断，写入相等标题只记一次写入尝试。
     pub title: String,
+    /// 完成位；`Active` 与 `Completed` 过滤按它选取行。
     pub completed: bool,
 }
 
@@ -137,6 +155,11 @@ pub(crate) struct CachedRowSet {
     pub(crate) set: RowSet,
 }
 
+/// Todo Store 的运行时句柄。
+///
+/// `Copy`、`!Send`，不拥有行数据；读取经 runtime 的已提交状态并注册依赖，
+/// 写入只构造惰性的 [`WriteOp`]。应用通常在 `Runtime::setup` 中创建句柄，
+/// 由应用 owner 持有；窗口关闭不释放它。
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub struct Store {
     runtime: u32,
@@ -144,6 +167,12 @@ pub struct Store {
 }
 
 impl Store {
+    /// 取得当前安装 runtime 的 Todo Store 句柄。
+    ///
+    /// # Panics
+    ///
+    /// 当前线程没有安装任何 ZenUI runtime 时 panic；这是调用契约错误，
+    /// 应用应在 `Runtime::setup` 中取得句柄并保存。
     pub fn new() -> Self {
         Self {
             runtime: with_state(|state| state.id),
@@ -151,6 +180,15 @@ impl Store {
         }
     }
 
+    /// 当前过滤结果的共享行集投影，按 Store 顺序排列。
+    ///
+    /// 只反映已提交状态；handler 内刚写入但尚未 `finish` 的行不出现。读取
+    /// 注册行集依赖：成员或顺序变化会让读取它的 memo 与绑定失效。同一
+    /// `(membership, order)` revision 复用同一份 `RowSet`，克隆只增引用。
+    ///
+    /// # Panics
+    ///
+    /// 当前线程未安装该句柄所属的 runtime 时 panic（调用契约错误）。
     pub fn rows(self, filter: Filter) -> RowSet {
         with_state_of(self.runtime, |state| state.store_rows(filter))
     }
@@ -175,6 +213,14 @@ impl Store {
         with_state_of(self.runtime, |state| state.todo_store.clone())
     }
 
+    /// 当前过滤结果是否为空。
+    ///
+    /// 只统计已提交行，并注册行集依赖。空过滤不扫描行，因此比
+    /// [`Store::rows`] 便宜；需要行本身时用 `rows`。
+    ///
+    /// # Panics
+    ///
+    /// 当前线程未安装该句柄所属的 runtime 时 panic（调用契约错误）。
     pub fn is_empty(self, filter: Filter) -> bool {
         with_state_of(self.runtime, |state| state.store_is_empty(filter))
     }
@@ -193,6 +239,15 @@ impl Store {
         ))
     }
 
+    /// 业务键的完成位字段句柄。
+    ///
+    /// 句柄在构造时把业务键解析为行身份；行删除后即使同一键语义重建，
+    /// 旧句柄仍读到 [`FieldError::Missing`]，不会命中新行。读取注册字段
+    /// 依赖，相等写入同样推进写入尝试。
+    ///
+    /// # Panics
+    ///
+    /// 当前线程未安装该句柄所属的 runtime 时 panic（调用契约错误）。
     pub fn completed(self, id: TodoId) -> Field<bool> {
         let (store, row) = with_state_of(self.runtime, |state| {
             (state.todo_store.id(), state.todo_store.id_of_key(id))
@@ -206,6 +261,12 @@ impl Store {
         ))
     }
 
+    /// 构造插入一行的写操作；新行的完成位为 `false`。
+    ///
+    /// 插入在 [`Transaction::finish`] 中发生；业务键在事务成功提交时分配，
+    /// 失败或未提交的插入不占用键。操作的结果类型是新业务键，但
+    /// [`Transaction`] 只关心成败并在提交时丢弃结果；需要键时用
+    /// [`Store::keys`] 按过滤查询。
     pub fn insert(self, title: impl Into<String>) -> WriteOp<TodoId> {
         let title = title.into();
         WriteOp::new(self.runtime, move |tx, next_key, log| {
@@ -224,6 +285,11 @@ impl Store {
         })
     }
 
+    /// 延迟设置一行的完成位。
+    ///
+    /// 行不存在时以 [`WriteError::Missing`] 失败；写入相等值不改变模型，
+    /// 但仍记一次字段写入尝试，文本编辑器据此确认处理器处理过这次编辑。
+    /// 提交推进 `Active`/`Completed` 过滤的依赖。
     pub fn set_completed(self, id: TodoId, done: bool) -> WriteOp<()> {
         WriteOp::new(self.runtime, move |tx, _next_key, log| {
             let row = tx.id_of_key(id).ok_or(WriteError::Missing(id.0))?;
@@ -238,6 +304,10 @@ impl Store {
         })
     }
 
+    /// 延迟设置一行的标题。
+    ///
+    /// 行不存在时以 [`WriteError::Missing`] 失败；相等标题只记一次字段
+    /// 写入尝试，不改变模型。
     pub fn set_title(self, id: TodoId, title: impl Into<String>) -> WriteOp<()> {
         let title = title.into();
         WriteOp::new(self.runtime, move |tx, _next_key, log| {
@@ -253,6 +323,10 @@ impl Store {
         })
     }
 
+    /// 延迟删除一行；行不存在时以 [`WriteError::Missing`] 失败。
+    ///
+    /// 删除让指向该行的字段句柄读到 [`FieldError::Missing`]，并让所有过滤
+    /// 的行集失效。
     pub fn remove(self, id: TodoId) -> WriteOp<()> {
         WriteOp::new(self.runtime, move |tx, _next_key, log| {
             let row = tx.id_of_key(id).ok_or(WriteError::Missing(id.0))?;
@@ -265,6 +339,10 @@ impl Store {
         })
     }
 
+    /// 延迟删除所有已完成的行。
+    ///
+    /// 整批删除在事务日志里只记一次净变化；单个删除失败时其余删除仍尝试，
+    /// 事务最终返回第一个模型错误，模型保持提交前状态。
     pub fn clear_completed(self) -> WriteOp<()> {
         WriteOp::new(self.runtime, move |tx, _next_key, log| {
             let mut failure = None;
@@ -293,6 +371,11 @@ impl Store {
         })
     }
 
+    /// 延迟把行重排为给出的业务键顺序。
+    ///
+    /// `ids` 必须恰好是当前全部存活行的一个排列：缺少、重复或未知的键让
+    /// 事务失败（[`WriteError::Missing`] 或模型错误），模型保持提交前状态。
+    /// 与当前顺序相同时只记一次尝试，不改变模型。
     pub fn reorder(self, ids: &[TodoId]) -> WriteOp<()> {
         let ids = ids.to_vec();
         WriteOp::new(self.runtime, move |tx, _next_key, log| {
@@ -456,6 +539,13 @@ type WriteAction<T> =
 type Op =
     Box<dyn FnOnce(&mut ModelTx<'_, TodoRow>, &mut u64, &mut WriteLog) -> Result<(), WriteError>>;
 
+/// 一个惰性的待提交写操作，携带结果的类型。
+///
+/// 由 [`Store`] 的写入方法构造，本身不接触模型；在
+/// [`Transaction::finish`] 里执行。它可以作为事件处理器的返回值
+/// （实现 `IntoHandlerOutcome`），此时自动包成一个单操作事务。`T` 是
+/// 操作成功后的结果，例如 [`Store::insert`] 的 `TodoId`；事务只关心成败，
+/// 提交时丢弃这个结果值。
 pub struct WriteOp<T> {
     runtime: u32,
     action: WriteAction<T>,
@@ -474,6 +564,11 @@ impl<T> WriteOp<T> {
     }
 }
 
+/// 一组待提交的 Todo 写操作。
+///
+/// 同一个事务只能包含来自同一个 Runtime 的操作；所有操作在
+/// [`Transaction::finish`] 中按加入顺序执行并一次性提交。事务是原子的：
+/// 任一操作失败时模型保持提交前状态，已分配的业务键不消耗。
 #[derive(Default)]
 pub struct Transaction {
     runtime: Option<u32>,
@@ -481,10 +576,16 @@ pub struct Transaction {
 }
 
 impl Transaction {
+    /// 创建一个空事务；空事务的 `finish` 是成功无操作。
     pub fn new() -> Self {
         Self::default()
     }
 
+    /// 追加一个写操作并返回事务本身。
+    ///
+    /// # Panics
+    ///
+    /// 在同一个事务里混入不同 Runtime 的操作时 panic；这是调用契约错误。
     pub fn write<T: 'static>(mut self, op: WriteOp<T>) -> Self {
         match self.runtime {
             Some(runtime) => assert_eq!(
@@ -499,6 +600,18 @@ impl Transaction {
         self
     }
 
+    /// 在 `Event`/`Delivery` turn 中执行并提交全部操作。
+    ///
+    /// 成功时把净变化记入本 turn 的提交日志，由收尾 flush 发布。失败不改变
+    /// 模型，并返回第一个错误；错误同时记入 turn 边界，即使调用方忽略返回
+    /// 值也会出现在报告里。
+    ///
+    /// # Errors
+    ///
+    /// 在只读作用域、cleanup、结构 staging 或其它非 `Event`/`Delivery`
+    /// 阶段调用返回 [`WriteError::Context`]；行已不存在返回
+    /// [`WriteError::Missing`]；Store 拒绝的操作返回 [`WriteError::Model`]。
+    /// 结构 staging 的拒绝改由 turn 报告的 `StructureWriteRejected` 表达。
     pub fn finish(self) -> Result<(), WriteError> {
         match self.runtime {
             Some(runtime) => with_state_of(runtime, |state| state.finish_transaction(self.ops)),

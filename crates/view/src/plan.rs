@@ -11,11 +11,14 @@ use zenui_style::{Color, Length, Opacity, Property, StyleDeclaration};
 
 use crate::{Event, IntoAttr, IntoText, MountResult, Read};
 
+/// 一次挂载的节点列表；runtime 按顺序展开，并把 `Children`/`Factory` 槽
+/// 拼接进它们所在的位置。
 pub struct MountPlan {
     nodes: Vec<PlanNode>,
 }
 
 impl MountPlan {
+    /// 由顶层节点构造计划；顺序即挂载顺序，空计划挂载零个节点。
     pub fn new(nodes: Vec<PlanNode>) -> Self {
         Self { nodes }
     }
@@ -27,16 +30,27 @@ impl MountPlan {
     }
 }
 
+/// 计划中的单个节点槽。
 pub enum PlanNode {
+    /// 文本叶子；读源失败时保留最后一次已提交文本并报告 fault。
     Text(Read<String>),
+    /// 一次性 children 槽（组件的 `children` prop）；挂载时展开一次。
     Children(Children),
+    /// 可重复运行的结构 factory 槽；挂载该计划时展开一次，factory 本身可被
+    /// 结构刷新再次调用。
     Factory(ChildrenFactory),
+    /// intrinsic 元素。
     Element(ElementPlan),
+    /// 组件：运行 setup 并挂载返回的计划。
     Component(ComponentPlan),
+    /// 条件分支。
     Show(ShowPlan),
+    /// 行列表。
     For(ForPlan),
 }
 
+/// 一个 intrinsic 元素的展开结果：标签、属性、class 声明、inline 样式与
+/// 子节点。
 pub struct ElementPlan {
     #[doc(hidden)]
     pub tag: &'static str,
@@ -52,8 +66,12 @@ pub struct ElementPlan {
 
 /// 一条 inline `style:` 声明的类型化读源。
 pub enum StyleSlot {
+    /// 颜色读源；`style_background`、`style_color` 与 `style_border_color`
+    /// 产出它。
     Color(Read<Color>),
+    /// 长度读源；`style_width` 与 `style_height` 产出它。
     Length(Read<Length>),
+    /// 透明度读源；`style_opacity` 产出它。
     Opacity(Read<Opacity>),
 }
 
@@ -113,6 +131,10 @@ pub fn style_height(value: impl Into<Read<Length>>) -> InlineStyle {
     }
 }
 
+/// 组件的挂载入口。
+///
+/// `label` 是组件名，用于 setup 计数与错误报告；`mount` 在组件 owner 下以
+/// `Phase::Setup` 运行一次，返回的计划在组件位置展开。
 pub struct ComponentPlan {
     #[doc(hidden)]
     pub label: &'static str,
@@ -120,6 +142,11 @@ pub struct ComponentPlan {
     pub mount: Box<dyn FnOnce() -> MountResult<MountPlan>>,
 }
 
+/// `Show` 的展开计划。
+///
+/// `when` 为真时运行 `then`，为假时运行 `fallback`；没有 `fallback` 时假
+/// 分支挂载空内容。读取失败不伪造假分支：保留当前分支、记录 fault，并在
+/// 下一次刷新重试。分支切换先完整挂载并预刷新新分支，成功后才释放旧分支。
 pub struct ShowPlan {
     #[doc(hidden)]
     pub when: Read<bool>,
@@ -146,6 +173,8 @@ pub struct ForSource<R: Row> {
 }
 
 impl<R: Row> ForSource<R> {
+    /// 用行 Store 与行集读源构造来源；`store` 必须与读源产出的 `RowSet`
+    /// 同属一个 Store，否则挂载报 [`crate::MountError::WrongStore`]。
     pub fn new(store: ModelStore<R>, rows: impl Into<Read<RowSet>>) -> Self {
         Self {
             store,
@@ -183,14 +212,17 @@ impl<R: Row> RowView<R> {
         }
     }
 
+    /// 行身份；删除后以同一业务键重建行会得到新身份。
     pub const fn id(&self) -> RowId {
         self.id
     }
 
+    /// 业务键；由行的 [`Row::key`] 得到，只在所属 Store 内有意义。
     pub fn key(&self) -> R::Key {
         self.snapshot.key()
     }
 
+    /// 解析时的行快照；不随后续 Store 写入变化，行字段更新不会让它重挂载。
     pub fn get(&self) -> &R {
         &self.snapshot
     }
@@ -204,8 +236,11 @@ impl<R: Row> RowView<R> {
 
 /// `store` 属性可接受的行 Store：`ModelStore<R>` 自身，或应用对它的封装。
 pub trait ForStore {
+    /// 该 Store 包装的行类型。
     type Row: Row;
 
+    /// 把行集读源绑定到这个 Store；`store` 属性经此入口构造
+    /// [`ForSource`]。
     fn for_source(&self, rows: impl Into<Read<RowSet>>) -> ForSource<Self::Row>;
 }
 
@@ -226,8 +261,11 @@ impl<R: Row> ForStore for ModelStore<R> {
     note = "pass the `store` attribute alongside `each`, or use a `Rows` source that carries its Store"
 )]
 pub trait IntoForSource {
+    /// 行集的行类型。
     type Row: Row;
 
+    /// 消费来源并归一为 [`ForSource`]；`Rows` 自带 Store，裸行集不会实现
+    /// 本 trait。
     fn into_for_source(self) -> ForSource<Self::Row>;
 }
 
@@ -259,6 +297,12 @@ pub struct For<R: Row, K: RowKey> {
 }
 
 impl<R: Row, K: RowKey> For<R, K> {
+    /// 由行集来源、业务键选择器与行 factory 构造列表。
+    ///
+    /// 键选择器接收已解析的行快照，投影变化时会重跑，因此必须是纯函数且
+    /// 键在行集内唯一；重复键在挂载任何行之前以
+    /// [`crate::MountError::DuplicateKey`] 拒绝。行 factory 返回的 `Err` 与
+    /// panic 分别成为 `FactoryFailed`/`FactoryPanicked`，旧行映射保留。
     pub fn new(
         source: impl IntoForSource<Row = R>,
         key: impl Fn(&R) -> K + 'static,
@@ -470,6 +514,10 @@ impl<R: Row, K: RowKey> ForDriver for TypedForDriver<R, K> {
     }
 }
 
+/// 组件的 children prop：一次性挂载闭包。
+///
+/// 与 [`ChildrenFactory`] 不同，它只运行一次；需要在结构刷新中重复运行的
+/// 槽使用 factory。
 pub struct Children {
     mount: Box<dyn FnOnce() -> MountResult<MountPlan>>,
 }
@@ -492,6 +540,10 @@ where
     }
 }
 
+/// 可重复运行的结构 factory；`Show` 的分支与 factory 槽用它。
+///
+/// 分支重新选中或该槽随结构重新挂载时再次调用；返回 `Err` 或 panic 时
+/// 拟议内容不提交，已挂载的旧内容保留。
 pub struct ChildrenFactory {
     mount: Box<dyn Fn() -> MountResult<MountPlan>>,
 }
@@ -516,27 +568,40 @@ where
 
 /// 一条属性值：文本或布尔，二者共用 [`Read`] 的读取与失败契约。
 pub enum AttrValue {
+    /// 文本属性值；读取失败时保留最后已提交值。
     Text(Read<String>),
+    /// 布尔属性值；对应 `disabled`、`checked`、`aria-pressed` 等。
     Bool(Read<bool>),
 }
 
+/// 元素的一条属性：值或事件槽。
 pub enum Attr {
+    /// 带名字的属性值。
     Value {
+        /// 属性名；宏在展开期校验，直接构造时不校验。
         name: &'static str,
+        /// 属性值的读源。
         value: AttrValue,
     },
+    /// 该事件种类唯一的处理器槽；同一元素重复声明同类事件在挂载时被
+    /// 拒绝。
     Event(Event),
 }
 
+/// 由 `&'static str` 构造静态文本节点；没有依赖，也不随任何读源更新。
 pub fn text_static(value: &'static str) -> PlanNode {
     PlanNode::Text(Read::Static(value.to_owned()))
 }
 
+/// 把子节点位置的表达式值归一为 [`PlanNode`]；文本、读源、children 与
+/// factory 各有对应实现。
 pub fn child(value: impl IntoNode) -> PlanNode {
     value.into_node()
 }
 
+/// 子节点位置的归一契约；[`child`] 用它把表达式变成计划节点。
 pub trait IntoNode {
+    /// 消费该值并生成计划节点。
     fn into_node(self) -> PlanNode;
 }
 
@@ -564,6 +629,8 @@ impl IntoNode for ChildrenFactory {
     }
 }
 
+/// 构造一条属性值；`name` 是属性名，`value` 经 [`IntoAttr`] 归一为文本或
+/// 布尔读源。
 pub fn attr(name: &'static str, value: impl IntoAttr) -> Attr {
     Attr::Value {
         name,
@@ -571,6 +638,10 @@ pub fn attr(name: &'static str, value: impl IntoAttr) -> Attr {
     }
 }
 
+/// 构造不带 class 声明与 inline 样式的 intrinsic 元素；
+/// [`styled_element`] 用于携带类型化样式。
+///
+/// `tag` 是 intrinsic 标签名；直接构造绕过宏的展开期校验。
 pub fn element(tag: &'static str, attrs: Vec<Attr>, children: Vec<PlanNode>) -> PlanNode {
     PlanNode::Element(ElementPlan {
         tag,
@@ -598,6 +669,8 @@ pub fn styled_element(
     })
 }
 
+/// 构造组件节点；`label` 用于 setup 计数与错误报告，`mount` 在组件 owner
+/// 下以 `Phase::Setup` 运行并返回子计划。
 pub fn component(
     label: &'static str,
     mount: impl FnOnce() -> MountResult<MountPlan> + 'static,
@@ -608,6 +681,9 @@ pub fn component(
     })
 }
 
+/// 构造条件分支；`when` 为真运行 `then`，否则运行 `fallback`（没有时为
+/// 空白）。`then`/`fallback` 接受返回 [`MountPlan`] 的 factory，分支切换
+/// 会重新运行它。
 pub fn show(
     when: impl Into<Read<bool>>,
     then: impl Into<ChildrenFactory>,
@@ -620,6 +696,11 @@ pub fn show(
     })
 }
 
+/// 构造非窗口化列表：所有行同时挂载。
+///
+/// 键必须稳定且唯一，重复键在发布前以
+/// [`crate::MountError::DuplicateKey`] 拒绝；大列表应使用
+/// [`for_each_windowed`] 限制同时挂载的行数。
 pub fn for_each<R: Row, K: RowKey>(
     source: impl IntoForSource<Row = R>,
     key: impl Fn(&R) -> K + 'static,

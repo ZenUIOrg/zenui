@@ -5,6 +5,8 @@ use zenui_core::{Fatal, PanicInfo, RowKey, ValueError};
 
 use crate::{HandlerError, ReadFault};
 
+/// 挂载、factory 展开与组件 setup 的返回类型；`Err` 携带 typed
+/// [`MountError`]。
 pub type MountResult<T> = Result<T, MountError>;
 
 /// 挂载、factory 与结构结算的 typed 失败。
@@ -13,18 +15,29 @@ pub type MountResult<T> = Result<T, MountError>;
 #[non_exhaustive]
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub enum MountError {
+    /// 组件缺少所需 prop；`#[component]` 生成代码按参数名构造，载荷是
+    /// prop 名。
     MissingProp(&'static str),
+    /// 当前阶段禁止该操作，例如只读阶段写入或在禁止阶段创建资源。
     Context {
+        /// 被拒绝的操作名。
         operation: &'static str,
+        /// 拒绝发生时所在的 runtime 阶段。
         phase: Phase,
     },
+    /// 行字段读取失败；[`FieldError`] 区分已删除行、缺失业务键与未注册
+    /// 字段。
     Field(FieldError),
     /// 绑定读取失败；turn 报告里写作 `TurnError::FieldFault`，Delivery 批次
     /// 报告里保留同一 typed [`ReadFault`]。
     Read(ReadFault),
+    /// 行集解析出重复业务键；`For` 在任何行挂载之前拒绝，已提交的行映射
+    /// 保留。
     DuplicateKey,
     /// 同一个元素声明了同一种事件处理器；第二个槽永远不会运行。
     DuplicateHandler(&'static str),
+    /// 写事务或字段写入被拒；[`WriteError`] 区分值校验、上下文门与模型
+    /// 拒绝。
     Write(WriteError),
     /// Store 拒绝的读取或投影。
     Store(StoreError),
@@ -32,7 +45,9 @@ pub enum MountError {
     Creation(CreationError),
     /// 行集来自另一个 Store；`ForSource` 的 store 与它不匹配。
     WrongStore {
+        /// `For` 当前使用的 Store。
         expected: StoreId,
+        /// 行集实际归属的 Store。
         found: StoreId,
     },
     /// 行 factory 返回 `Err`；拟议行已释放，旧行映射保留。
@@ -41,8 +56,11 @@ pub enum MountError {
     FactoryPanicked(PanicInfo),
     /// 结构 staging 的 factory 尝试写入；写入门已拒绝，拟议结构不提交。
     StructureWriteRejected {
+        /// 被结构 staging 拒绝的写入操作名。
         operation: &'static str,
     },
+    /// 任务交付批次失败；载荷是固定的开发者消息，例如关闭确认未显示或
+    /// 结果类型不匹配。
     Delivery(&'static str),
     /// Delivery 批次收尾运行的焦点/blur 处理器返回 `Err`，或批次内排队
     /// Intent 的嵌套 turn 报告 `HandlerFailed`；批次报告保留原始
@@ -57,7 +75,9 @@ pub enum MountError {
     /// Delivery 批次收尾的 cleanup 回调 panic；释放链已经继续，报告保留
     /// panic 消息与位置。turn 报告里写作 `CleanupPanicked`。
     CleanupPanicked(PanicInfo),
+    /// 组件或挂载入口以固定标签拒绝；标签标识失败的组件或操作位置。
     Component(&'static str),
+    /// 应用 setup 的前置条件不满足；载荷是固定的开发者消息。
     Setup(&'static str),
     /// 用户闭包 panic 已被 contain；运行时状态已恢复，调用方可继续。
     ///
@@ -66,6 +86,7 @@ pub enum MountError {
 }
 
 impl MountError {
+    /// 构造 [`MountError::MissingProp`]；供 `#[component]` 的 prop 解包使用。
     pub const fn missing_prop(name: &'static str) -> Self {
         Self::MissingProp(name)
     }
@@ -147,11 +168,17 @@ impl From<CreationError> for MountError {
 /// 模型事务的开始与提交，不能与本类型互换。
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Phase {
+    /// 空闲：没有挂载、事件或刷新正在执行。
     Idle,
+    /// 挂载期：组件 setup、根/窗口 factory 与结构 factory 的展开。
     Setup,
+    /// 绑定求值与结构刷新，包括 `Show`/`For` 分支和行 factory。
     Binding,
+    /// memo 计算；只读，隐式创建与写入被拒绝。
     Memo,
+    /// 事件处理器运行期间。
     Event,
+    /// 任务交付批次的 continuation 运行期间。
     Delivery,
 }
 
@@ -166,13 +193,19 @@ pub enum CreationError {
     /// [`CreationError::ForbiddenPhase`] 而不是本变体。memo 计算按发生位置
     /// 区分：flush 期间的计算没有 owner，返回本变体；挂载作用域内（例如
     /// 结构 factory 读取 memo）的计算仍有 owner，返回 `ForbiddenPhase`。
-    NoOwner { phase: Phase },
+    NoOwner {
+        /// 隐式创建被拒绝时所在的 runtime 阶段。
+        phase: Phase,
+    },
     /// 当前 owner 存在，但该阶段不允许隐式创建：memo 计算（挂载作用域内
     /// 仍有当前 owner，例如结构 factory 读取 memo）与任务交付（任务 owner
     /// 被设为当前 owner）。事件处理器没有当前 owner，走
     /// [`CreationError::NoOwner`] 而不是本变体。需要资源时用
     /// `signal_in`/`memo_in` 显式给出 owner。
-    ForbiddenPhase { phase: Phase },
+    ForbiddenPhase {
+        /// 隐式创建被拒绝时所在的 runtime 阶段。
+        phase: Phase,
+    },
     /// owner cleanup 正在运行；创建被拒绝（写入另按 Context 错误上报）。
     Cleanup,
     /// 显式 `Owner` 属于另一个 runtime。
@@ -217,7 +250,12 @@ pub enum FieldError {
     /// 通用行身份已删除或代际失效。
     MissingRow(RowId),
     /// 该 Store 的 schema 未注册这个字段。
-    UnknownField { store: StoreId, field: FieldId },
+    UnknownField {
+        /// 未注册字段所属的 Store。
+        store: StoreId,
+        /// 没有在该 Store schema 中注册的字段身份。
+        field: FieldId,
+    },
 }
 
 impl fmt::Display for FieldError {
@@ -237,14 +275,20 @@ impl std::error::Error for FieldError {}
 /// 写事务、字段写入与上下文门拒绝的 typed 原因。
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum WriteError {
+    /// 事务内部不变量被破坏；表示调用方违反事务/阶段契约，而不是可重试
+    /// 的用户值错误。
     Fatal(Fatal),
+    /// 提交前可拒绝的值错误：无效句柄、模型拒绝、阶段违规或调用方中止。
     Rejected(ValueError),
     /// Todo accessor 记录的业务键已不存在；键以 [`RowKey`] 保留。
     Missing(RowKey),
     /// 通用行 Store 拒绝的写事务（重复键、键变更、非法顺序等）。
     Model(StoreError),
+    /// 当前阶段禁止写入。
     Context {
+        /// 被拒绝的写入操作名。
         operation: &'static str,
+        /// 拒绝发生时所在的 runtime 阶段。
         phase: Phase,
     },
 }

@@ -1,3 +1,9 @@
+---
+status: superseded-in-part
+date: 2026-11-22
+superseded_by: [0011]
+---
+
 # Scroll is host-owned presentation state over the full snapshot
 
 Scrolling never changes what is mounted. The runtime keeps mounting every row, `PresentationSnapshot` keeps every mounted element, and `Scene` keeps one `SceneElement` per snapshot element. A scroll is one integer logical-pixel offset supplied by the host in `SceneEnv`; the scene translates the emitted geometry by that offset and reports the content extent, the applied offset and the maximum offset. The renderer never filters the snapshot down to visible rows, never remounts rows and never owns a second scroll model. True virtualization — mounting only a committed window of rows — is a different contract, reserved as ADR-0011 and not part of this milestone.
@@ -12,7 +18,7 @@ The scene keeps every emitted element for Node queries and `NodeStatus`, but der
 - **滚动条已实现**：“No scrollbar is drawn in the first milestone” 是历史状态；覆盖层滚动条已由 #181/#182 交付，按本 ADR 的所有权规则由 `Scene` 度量推导、不新增 NodeId、支持 thumb 拖动与轨道翻页，并共享同一个宿主偏移。UIA `ScrollPattern` 已由 #218 在同一偏移上交付：窗口根只暴露垂直滚动，读取已发布树的场景几何，写入把 `ScrollCommand` 排队到 UI 线程后复用显式滚动路径，不改变快照或 Node ID。
 - **长列表成本**：“5000-row list therefore remains O(rows) per scroll rebuild” 已被 scene_bench 的窗口化测量取代：100/1,000/10,000 行在 32 行窗口下的窗口内滚动构建、元素数与窗口更新耗时基本持平，总行数不影响每帧成本。
 - **模拟设备丢失**：可见验收清单中的 simulated device loss 目前只有单元测试证据；宿主没有公开的模拟设备丢失触发器（相关路径是私有的），因此滚动总验收将其标为部分证据，实机 device loss 仍属 #63。
-- **验收汇总**：100%/150% 单屏可见验收与各专题证据的汇总见 `docs/实现/stage-three-滚动总验收.md`。
+- **验收汇总**：100%/150% 单屏可见验收与各专题证据的汇总见 `docs/acceptance/stage-three-滚动总验收.md`。
 
 ## Ownership and clamping
 
@@ -133,4 +139,4 @@ Layout still runs over the full mounted tree on every scene build. The viewport 
 
 ## 状态更新（2026-11，补充）
 
-性能门禁将“未跨行滚动不运行 runtime turn、跨行滚动至多一个结构 turn 与一次场景构建”记录为 `scroll_10k_within_row` 与 `scroll_10k_cross_row`；实现与本 ADR 的偏移所有权一致。见 [性能门禁](../实现/性能门禁.md)。
+性能门禁将“未跨行滚动不运行 runtime turn、跨行滚动至多一个结构 turn 与一次场景构建”记录为 `scroll_10k_within_row` 与 `scroll_10k_cross_row`；实现与本 ADR 的偏移所有权一致。见 [性能门禁](../internals/性能门禁.md)。

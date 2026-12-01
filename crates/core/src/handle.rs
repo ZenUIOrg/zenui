@@ -17,6 +17,10 @@ macro_rules! identity_newtype {
                     Self(index)
                 }
 
+                /// 该身份在所属 runtime 内的槽位编号。
+                ///
+                /// 编号不携带代际，不能单独用于校验存活；诊断与 trace 输出
+                /// 使用它对齐同一槽位。
                 pub const fn index(self) -> u32 {
                     self.0
                 }
@@ -31,11 +35,28 @@ macro_rules! identity_newtype {
     };
 }
 
-identity_newtype!(OwnerId, SignalId, MemoId, QueryId, LayoutNodeId);
+identity_newtype!(
+    /// owner 树节点身份；编号在同一 runtime 的 owner 树内唯一。
+    OwnerId,
+    /// 响应式 signal 槽位身份。
+    SignalId,
+    /// 响应式 memo 槽位身份。
+    MemoId,
+    /// 行集查询槽位身份。
+    QueryId,
+    /// 布局节点身份；由布局映射为已挂载视图分配。
+    LayoutNodeId,
+);
 
+/// 控件身份的类型参数标记；本身不携带数据。
 pub struct View;
+/// 控件（视图节点）的句柄；由接收者按 runtime、槽位与代际校验后解析。
 pub type ViewId = Handle<View>;
 
+/// 一个 [`crate::runtime::Runtime`] 的进程内唯一身份。
+///
+/// 句柄只在签发它的 runtime 上解析；跨 runtime 的句柄得到
+/// [`HandleError::ForeignRuntime`]。
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct RuntimeId(u64);
 
@@ -54,6 +75,7 @@ impl fmt::Debug for RuntimeId {
     }
 }
 
+/// arena 槽位编号；同一槽位可被不同代际复用。
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
 pub struct SlotIndex(u32);
 
@@ -62,11 +84,15 @@ impl SlotIndex {
         Self(index)
     }
 
+    /// 槽位的原始下标，用于数组寻址与诊断输出；不包含代际。
     pub const fn index(self) -> u32 {
         self.0
     }
 }
 
+/// 槽位代际：槽位复用时推进，旧句柄因此不会命中新值。
+///
+/// 代际达到上限的槽位直接退休，不回绕。
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
 pub struct Generation(u32);
 
@@ -87,11 +113,13 @@ impl Generation {
         Self(self.0.saturating_add(1))
     }
 
+    /// 原始代际值，用于诊断与快照输出。
     pub const fn raw(self) -> u32 {
         self.0
     }
 }
 
+/// Todo 行的业务键：由应用维护的种子值构造，行身份另由 [`Handle`] 表达。
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
 pub struct RowKey(u64);
 
@@ -101,39 +129,56 @@ impl RowKey {
         Self(raw)
     }
 
+    /// 原始 64 位键值，用于诊断与快照输出。
     pub const fn raw(self) -> u64 {
         self.0
     }
 }
 
+/// 句柄解析失败的分类。
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum HandleError {
+    /// 句柄由另一个 runtime 签发，不能在本接收者上解析。
     ForeignRuntime {
+        /// 接收者的 runtime 身份。
         expected: RuntimeId,
+        /// 句柄携带的 runtime 身份。
         found: RuntimeId,
     },
 
+    /// 槽位从未分配，或已释放且尚未复用。
     Vacant {
+        /// 句柄指向的槽位。
         slot: SlotIndex,
     },
 
+    /// 槽位已被复用，句柄的代际落后于当前值。
     StaleGeneration {
+        /// 句柄指向的槽位。
         slot: SlotIndex,
+        /// 槽位当前代际。
         current: Generation,
+        /// 句柄携带的代际。
         handle: Generation,
     },
 
+    /// 身份分配耗尽，不能签发新身份；不会回绕复用旧编号。
     Exhausted {
+        /// 分配失败时对应的槽位。
         slot: SlotIndex,
     },
 }
 
+/// 统一的句柄解析失败：包装 [`HandleError`]，可直接作为错误返回。
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct InvalidHandle {
+    /// 具体失败原因；调用方按变体区分错误类别。
     pub reason: HandleError,
 }
 
 impl InvalidHandle {
+    /// 稳定的 ASCII 类别名（`"foreign_runtime"`、`"vacant"`、
+    /// `"stale_generation"`、`"exhausted"`），用于 trace 与诊断。
     pub const fn reason_kind(&self) -> &'static str {
         match self.reason {
             HandleError::ForeignRuntime { .. } => "foreign_runtime",
@@ -190,6 +235,9 @@ impl<T> Handle<T> {
         }
     }
 
+    /// 句柄在来源 runtime 内的槽位下标，用于 trace 对齐与诊断。
+    ///
+    /// 该读取不校验存活；解析必须交给持有 arena 的接收者。
     pub const fn index(self) -> u32 {
         self.slot.index()
     }

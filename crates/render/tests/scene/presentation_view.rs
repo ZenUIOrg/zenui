@@ -1,6 +1,6 @@
 #![allow(unused_braces)]
 
-//! #343 验收：renderer 的 `applied_revision` 与 delta 追赶协议。
+//! 验收：renderer 的 `applied_revision` 与 delta 追赶协议。
 //!
 //! 连续 delta 与按最新根全量重建产生同一场景；断档时丢弃 delta，按最新根
 //! 重建。场景比较使用元素身份、几何与字形 run 的确定性签名。

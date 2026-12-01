@@ -421,6 +421,11 @@ impl Drop for DeliveryContext {
 }
 
 impl Runtime {
+    /// 应用所有权任务作用域，不绑定任何窗口。
+    ///
+    /// 用它在没有窗口的 headless 驱动里启动任务；结果在窗口关闭后仍可提交
+    /// 共享模型，并随 Runtime 结束而停止交付。窗口所有权作用域见
+    /// [`WindowCtx::task_scope`](crate::WindowCtx::task_scope)。
     pub fn task_scope(&self) -> TaskScope {
         TaskScope::app(self.state.borrow().id)
     }
@@ -440,6 +445,10 @@ impl Runtime {
         *slot = Some(Arc::new(callback));
     }
 
+    /// 任务当前的生命周期状态。
+    ///
+    /// 句柄属于另一个 Runtime 或任务记录已被回收时返回 `None`；查询不改变
+    /// 状态，也不消费结果。
     pub fn task_status<T>(&self, task: Task<T>) -> Option<TaskStatus> {
         let state = self.state.borrow();
         if task.runtime != state.id {
@@ -461,6 +470,18 @@ impl Runtime {
         crate::context::install(&state, || scope.spawn(job))
     }
 
+    /// 为任务登记 continuation；headless 与宿主之外的入口使用。
+    ///
+    /// continuation 在 [`Runtime::drive_tasks`] 的 `Delivery` turn 中运行，
+    /// 可以提交模型或写仍存活的 UI Signal。任务结果只交付一次；窗口所有权
+    /// 任务在 activation 关闭后不再交付。
+    ///
+    /// # Errors
+    ///
+    /// 句柄属于另一个 Runtime 返回 [`TaskError::WrongRuntime`]；目标窗口
+    /// activation 已关闭或任务已取消时返回 [`TaskError::TargetClosed`]；任务
+    /// 已经有 continuation，或已经交付/取消/panic 时返回
+    /// [`TaskError::AlreadySettled`]。
     pub fn task_done<T, F>(&mut self, task: Task<T>, f: F) -> Result<(), TaskError>
     where
         T: Send + 'static,

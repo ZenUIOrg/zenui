@@ -3,11 +3,18 @@ use std::fmt;
 
 use crate::metrics::Counters;
 
+/// 依赖图中的节点下标；source 与 memo 共用同一编号空间，由创建顺序决定。
 pub type NodeId = u32;
 
+/// 节点求值结果。
+///
+/// 一个节点的值种类在首次求值后固定；之后返回另一种种类会得到
+/// [`GraphError::ValueKindChanged`]。
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Value {
+    /// 计数型结果，例如剩余行数。
     Count(u32),
+    /// 布尔型结果，例如是否存在已完成行。
     Flag(bool),
 }
 
@@ -20,18 +27,26 @@ impl Value {
     }
 }
 
+/// 依赖图求值错误。
 #[derive(Debug)]
 pub enum GraphError {
+    /// 节点 id 未在本图中分配。
     UnknownNode(NodeId),
 
+    /// 节点从未成功求值，当前也没有可返回的值。
     Uncomputed(NodeId),
 
+    /// 求值闭包读到了正在计算的节点，依赖成环。
     Cycle {
+        /// 被重复读到的节点。
         node: NodeId,
     },
 
+    /// 闭包返回值与节点先前结果的种类不一致。
     ValueKindChanged {
+        /// 值种类发生变化的节点。
         node: NodeId,
+        /// 先前结果的种类名（`"count"` 或 `"flag"`）。
         expected: &'static str,
     },
 }
@@ -60,6 +75,10 @@ struct Node {
     dirty: bool,
 }
 
+/// 一次 memo 求值的依赖读取器。
+///
+/// 读取会登记本轮依赖（供提交后重建反向边），并检测读取正在计算的节点。
+/// 暂存求值优先返回本轮已写入的值，保证同一轮内多个依赖看到同一版数值。
 pub struct DepReader<'a> {
     values: &'a [Option<Value>],
     nodes: &'a [Node],
@@ -69,6 +88,10 @@ pub struct DepReader<'a> {
 }
 
 impl<'a> DepReader<'a> {
+    /// 读取 `node` 的当前值，并把该节点登记为本轮依赖。
+    ///
+    /// 节点不存在、从未求值或正在计算时返回 `None`；读到正在计算的节点会
+    /// 记录环，最终由 [`MemoGraph::compute`] 或同一轮的暂存求值报告。
     pub fn read(&mut self, node: NodeId) -> Option<&'a Value> {
         let values = self.values;
         let scratch = self.scratch;
@@ -91,6 +114,10 @@ impl<'a> DepReader<'a> {
         }
     }
 
+    /// `node` 在本轮或已提交图中是否为脏。
+    ///
+    /// 脏节点可能仍持有旧值；调用方应重新求值而不是信任 [`Self::read`]
+    /// 返回的缓存。
     pub fn is_dirty(&self, node: NodeId) -> bool {
         let staged = self
             .scratch
@@ -102,6 +129,7 @@ impl<'a> DepReader<'a> {
                 .is_some_and(|state| state.dirty)
     }
 
+    /// 本轮已读取的节点，按首次读取顺序排列；重复读取只出现一次。
     pub fn deps(&self) -> &[NodeId] {
         &self.deps
     }
@@ -148,6 +176,11 @@ impl GraphScratch {
     }
 }
 
+/// 响应式依赖图：source 由外部写入推进 revision，memo 按依赖求值。
+///
+/// 图保存已提交值、依赖边（`dependency → dependents`）与每个 memo 最近
+/// 观察到的依赖 revision。事务帧在 `GraphScratch` 中暂存求值结果，提交时
+/// 一次性安装；求值失败（成环、值种类改变）只丢弃暂存结果，已提交图不变。
 pub struct MemoGraph {
     nodes: Vec<Node>,
     values: Vec<Option<Value>>,
@@ -161,6 +194,7 @@ pub struct MemoGraph {
 }
 
 impl MemoGraph {
+    /// 创建空图；节点由 [`Self::source`] 与 [`Self::memo`] 追加。
     pub fn new() -> Self {
         Self {
             nodes: Vec::new(),
@@ -172,10 +206,14 @@ impl MemoGraph {
         }
     }
 
+    /// 追加一个 source 节点：无初值、非脏；`label` 只用于调试。
+    ///
+    /// 外部写入通过 [`Self::bump_source`] 推进 revision 并标脏下游 memo。
     pub fn source(&mut self, label: &'static str) -> NodeId {
         self.push_node(label, false)
     }
 
+    /// 追加一个 memo 节点：初始为脏，等待首次求值。
     pub fn memo(&mut self, label: &'static str) -> NodeId {
         self.push_node(label, true)
     }
@@ -192,10 +230,15 @@ impl MemoGraph {
         id
     }
 
+    /// 节点的调试标签；id 未分配时返回 `None`。
     pub fn label(&self, node: NodeId) -> Option<&'static str> {
         self.nodes.get(node as usize).map(|state| state.label)
     }
 
+    /// 推进 source 的 revision，并把依赖它的 memo 传递性地标脏。
+    ///
+    /// 未知 id 是 no-op。source 的值本身由调用方保存；图只记录 revision
+    /// 与依赖边。
     pub fn bump_source(&mut self, node: NodeId) {
         if let Some(state) = self.nodes.get_mut(node as usize) {
             state.revision += 1;
@@ -203,6 +246,11 @@ impl MemoGraph {
         self.mark_dependents(node);
     }
 
+    /// 直接求值一个 memo 节点，返回本轮值。
+    ///
+    /// 节点干净，或最近观察的依赖 revision 都未变时，直接返回缓存值而不
+    /// 调用 `f`。求值期间读到正在计算的节点视为环；闭包返回值必须与缓存
+    /// 值的种类一致。失败时已提交的值、依赖边与脏标记都保持原状。
     pub fn compute<F>(&mut self, node: NodeId, f: F) -> Result<Value, GraphError>
     where
         F: FnOnce(&mut DepReader<'_>) -> Value,
@@ -265,18 +313,24 @@ impl MemoGraph {
         Ok(value)
     }
 
+    /// 最近一次成功求值安装的值；从未求值或 id 未分配时返回 `None`。
     pub fn peek(&self, node: NodeId) -> Option<&Value> {
         self.values.get(node as usize)?.as_ref()
     }
 
+    /// 已记录的依赖边总数，即 `dependency → dependents` 的条目数。
     pub fn edge_count(&self) -> usize {
         self.forward.values().map(BTreeSet::len).sum()
     }
 
+    /// 至少有一个下游依赖的节点数量；按依赖边计数，不区分 source 与 memo。
+    ///
+    /// 没有下游的 source 不计入；用于诊断未被任何 memo 消费的来源。
     pub fn active_source_count(&self) -> usize {
         self.forward.values().filter(|set| !set.is_empty()).count()
     }
 
+    /// 图自身的性能计数；只有 `memo_recomputes` 非零，其余字段为零。
     pub fn counters(&self) -> Counters {
         Counters {
             memo_recomputes: self.memo_recomputes,
