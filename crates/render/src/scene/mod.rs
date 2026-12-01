@@ -27,6 +27,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use zenui_presentation::{NodeId, PresentationDelta, PresentationSnapshot, SnapshotElement};
 
 use crate::assets::{TextAssetError, TextAssets};
+use crate::gpu::RenderPalette;
 use crate::layout::geometry::{Point, Rect, Viewport};
 use crate::paint::Scrollbar;
 use crate::text::{CharRange, TextShaper};
@@ -476,6 +477,9 @@ pub struct Scene {
     id: u64,
     /// 构建这份场景的缓存键；快照 revision、环境代际与交互路径代际。
     key: SceneKey,
+    /// `SceneEnv` 的 [`zenui_style::theme::Theme`] 解析出的绘制调色板；
+    /// 后端从场景取色，不再接受第二份调色板输入。
+    palette: RenderPalette,
     viewport: Viewport,
     content_extent: Rect,
     scroll_offset: i32,
@@ -570,6 +574,15 @@ impl Scene {
     /// 构建这份场景的缓存键：快照 revision、环境代际与交互路径代际。
     pub const fn cache_key(&self) -> SceneKey {
         self.key
+    }
+
+    /// 本次构建从 `SceneEnv` 主题解析出的绘制调色板。
+    ///
+    /// 主题的颜色 token 在这里一次性映射成绘制颜色；GPU 编码、清屏色与
+    /// 绘制记录缓存都读取这一份。主题缺少调色板需要的颜色 token 时场景
+    /// 构建返回 [`SceneError::MissingThemeToken`]。
+    pub const fn palette(&self) -> RenderPalette {
+        self.palette
     }
 
     /// 本次构建的布局计数（ADR-0042）。

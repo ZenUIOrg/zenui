@@ -239,11 +239,17 @@ impl TestApp {
                 .expect("matching scene key has a cached scene"));
         }
         let preferences = self.host.preferences();
+        // 与真实宿主一致：外观选择内建主题，场景从主题派生绘制调色板。
+        let theme = match snapshot.appearance() {
+            Appearance::Dark => zenui::style::theme::Theme::dark(),
+            Appearance::Light => zenui::style::theme::Theme::light(),
+        };
         let env = SceneEnv::default()
             .with_scroll_offset(scroll)
             .with_text_scale_percent(preferences.text_scale_percent())
             .with_high_contrast(preferences.high_contrast())
-            .with_env_generation(env_generation);
+            .with_env_generation(env_generation)
+            .with_theme(theme);
         let paths = InteractionPaths::default();
         // 测试宿主也是 presentation 消费者：发布单位携带 delta，保留布局
         // 因此与真实宿主走同一条路径。

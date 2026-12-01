@@ -12,8 +12,8 @@
 //! 只界定 CPU 记录重建与宿主重绘调度的范围，正确性不依赖上一帧的后备缓冲。
 //!
 //! 整客户区回退只在无法证明局部差异完整时发生：首帧、viewport/scale 变化、
-//! 调色板变化、布局全量重建（revision 断档或缺失 delta）、revision 回退与
-//! 内部不一致（重复元素身份、记录数与可见索引不一致）。
+//! 场景主题派生的调色板变化、布局全量重建（revision 断档或缺失 delta）、
+//! revision 回退与内部不一致（重复元素身份、记录数与可见索引不一致）。
 
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
@@ -32,8 +32,9 @@ pub(crate) struct PaintFrame {
     pub(crate) scrollbar: Option<Scrollbar>,
     pub(crate) offset: i32,
     pub(crate) caret_visible: bool,
+    /// 场景携带的主题派生调色板；编码与清屏共用这一份。
+    pub(crate) palette: RenderPalette,
     viewport: Viewport,
-    palette: RenderPalette,
     revision: u64,
 }
 
@@ -119,9 +120,11 @@ impl PaintCache {
 
     /// 用场景相对已应用记录准备待编码帧，返回 damage 与计数。
     ///
-    /// 同一份场景与调色板重复调用返回同一结果，不重复重建记录。视图尺寸、
-    /// 调色板、布局全量重建、revision 回退或内部不一致都按整个客户区回退。
-    pub fn prepare(&mut self, scene: &Scene, palette: RenderPalette) -> PaintStats {
+    /// 同一份场景重复调用返回同一结果，不重复重建记录。视图尺寸、场景的
+    /// 主题派生调色板、布局全量重建、revision 回退或内部不一致都按整个
+    /// 客户区回退。
+    pub fn prepare(&mut self, scene: &Scene) -> PaintStats {
+        let palette = scene.palette();
         if let Some((id, prepared_palette)) = self.prepared
             && id == scene.build_id()
             && prepared_palette == palette

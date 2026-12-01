@@ -13,8 +13,8 @@ use zenui_style::theme::Theme;
 /// `Default` 表示没有指针、指针输入方式，滚动偏移为 0，文本缩放 100%：
 /// hover、active 与 drag-over 都不命中，主题为浅色外观。滚动偏移是每个窗口
 /// activation 持续的呈现状态，不随指针瞬态清除。文本缩放只影响文本与由字号
-/// 派生的几何，不改变显示 DPI。主题提供 class token 解析的取值集合；它不
-/// 驱动 `dark:` 条件，后者仍读取快照外观。
+/// 派生的几何，不改变显示 DPI。主题既提供 class token 的解析值，也派生场景
+/// 绘制调色板；它不驱动 `dark:` 条件，后者仍读取快照外观。
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SceneEnv {
     hovered: Option<NodeId>,
@@ -90,7 +90,8 @@ impl SceneEnv {
         self
     }
 
-    /// class token 解析使用的主题；宿主驱动的 light/dark/高对比度取值集合。
+    /// class token 与绘制调色板共同使用的主题；宿主驱动的 light/dark/高对比度
+    /// 取值集合。高对比度覆盖只替换这份主题，不修改应用状态。
     pub fn with_theme(mut self, theme: Theme) -> Self {
         self.theme = theme;
         self
@@ -126,7 +127,8 @@ impl SceneEnv {
         self.text_scale_percent
     }
 
-    /// 系统高对比度开关；不进入快照，宿主据此选择覆盖调色板。
+    /// 系统高对比度开关；不进入快照。宿主用高对比度 `theme` 表达覆盖颜色，
+    /// 该标志保留为宿主状态供后端查询。
     pub const fn with_high_contrast(mut self, high_contrast: bool) -> Self {
         self.high_contrast = high_contrast;
         self
@@ -149,7 +151,7 @@ impl SceneEnv {
         self.env_generation
     }
 
-    /// class token 解析使用的主题。
+    /// class token 与绘制调色板共同使用的主题。
     pub const fn theme(&self) -> &Theme {
         &self.theme
     }

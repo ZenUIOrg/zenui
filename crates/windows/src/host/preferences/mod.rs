@@ -4,7 +4,7 @@
 //! 读取失败时使用固定缺省。偏好不进入呈现快照：变化只推进窗口的环境代际并
 //! 请求重绘（ADR-0022），因此 revision 不变时场景、布局与无障碍几何也能失效。
 
-use zenui_style::theme::{HighContrastColors as ThemeHighContrastColors, Theme};
+use zenui_style::theme::Theme;
 
 use super::*;
 
@@ -197,41 +197,18 @@ pub(super) fn note_preference_change(window: &mut WindowHost) {
     bump_env_generation(window);
 }
 
-pub(super) fn palette_for(
-    appearance: Appearance,
-    preferences: SystemPreferences,
-    colors: impl FnOnce() -> HighContrastColors,
-) -> RenderPalette {
-    if preferences.high_contrast() {
-        return RenderPalette::high_contrast(colors());
-    }
-    match appearance {
-        Appearance::Light => RenderPalette::light(),
-        Appearance::Dark => RenderPalette::dark(),
-    }
-}
-
-/// class token 解析使用的主题；与调色板同样随外观与系统高对比度选择。
+/// class token 与绘制调色板共同使用的主题；随外观与系统高对比度选择。
 ///
-/// 高对比度需要宿主采样的系统颜色；`colors` 只在高对比度分支调用。
+/// 场景把主题解析成绘制调色板，宿主不再单独选择调色板。高对比度需要宿主
+/// 采样的系统颜色；`colors` 只在高对比度分支调用，且覆盖应用明暗外观而不
+/// 改写应用主题状态。
 pub(super) fn theme_for(
     appearance: Appearance,
     preferences: SystemPreferences,
     colors: impl FnOnce() -> HighContrastColors,
 ) -> Theme {
     if preferences.high_contrast() {
-        let colors = colors();
-        return Theme::high_contrast(ThemeHighContrastColors {
-            window: colors.window,
-            window_text: colors.window_text,
-            button_face: colors.button_face,
-            button_highlight: colors.button_highlight,
-            button_shadow: colors.button_shadow,
-            gray_text: colors.gray_text,
-            highlight: colors.highlight,
-            highlight_text: colors.highlight_text,
-            window_frame: colors.window_frame,
-        });
+        return Theme::high_contrast(colors());
     }
     match appearance {
         Appearance::Light => Theme::light(),

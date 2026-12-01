@@ -386,16 +386,10 @@ impl Host {
         };
         let scene =
             self.apply_row_windows(window, snapshot, PendingScene { scene, row_windows })?;
-        // 调色板随场景外观与系统偏好解析；它也是绘制记录的失效输入。
-        let palette = palette_for(
-            snapshot.appearance(),
-            self.system_preferences,
-            high_contrast_colors,
-        );
-        self.renderer.set_palette(palette);
+        // 调色板由场景按 `SceneEnv` 主题派生；它也是绘制记录的失效输入。
         // 先按已应用记录产出 damage，再决定是否呈现：零 damage 的帧不重建
         // 记录，也不请求重绘。被跳过的帧不推进基线，下一次绘制重试同一份。
-        let stats = window.paint.prepare(&scene, palette);
+        let stats = window.paint.prepare(&scene);
         if stats.damage().is_empty() && !window.paint_region && self.idle_frame_presentable() {
             // 画面与已应用帧一致；场景仍然提交给输入、无障碍与命中使用。
             commit_scene(self, window, snapshot, scene);
@@ -719,11 +713,6 @@ impl Host {
             self.renderer.resize(target);
             self.renderer_target = target;
         }
-        self.renderer.set_palette(palette_for(
-            snapshot.appearance(),
-            self.system_preferences,
-            high_contrast_colors,
-        ));
         let format = self.format;
         let texture = self.device.create_texture(&wgpu::TextureDescriptor {
             label: Some("zenui host readback"),
@@ -863,8 +852,7 @@ impl Host {
             let generation = self.install_device_callback(&device);
             let format = self.format;
             let target = target_config(format, 1, 1)?;
-            let renderer =
-                GpuRenderer::from_parts(&device, &queue, target, RenderPalette::default());
+            let renderer = GpuRenderer::from_parts(&device, &queue, target);
             self.adapter = adapter;
             self.device = device;
             self.queue = queue;
@@ -889,7 +877,7 @@ impl Host {
         first_surface.configure(&device, &first_config);
         let format = first_config.format;
         let target = target_config(format, first_config.width, first_config.height)?;
-        let renderer = GpuRenderer::from_parts(&device, &queue, target, RenderPalette::default());
+        let renderer = GpuRenderer::from_parts(&device, &queue, target);
         let mut staged = Vec::with_capacity(self.windows.len());
         staged.push((first_key, first_surface, first_config));
         for key in self.windows.keys().copied().collect::<Vec<_>>() {
@@ -1403,7 +1391,7 @@ pub(super) fn create_surface(
 /// 一次 surface 配置产生的 GPU 资源；首次打开与丢失恢复共用。
 /// 为一个已存在的 surface 选择非 sRGB BGRA 交换链配置。
 ///
-/// RenderPalette 的字节是 sRGB 编码值；只有非 sRGB 视图能原样保存它们。
+/// 主题派生的调色板字节是 sRGB 编码值；只有非 sRGB 视图能原样保存它们。
 /// sRGB 视图会再做一次编码，因此这里明确拒绝而不是静默产出错误颜色。
 pub(super) fn surface_configuration(
     adapter: &wgpu::Adapter,
