@@ -1,0 +1,5 @@
+error: labelled-by expects an ElementRef, not a string literal; create one with element_ref() in component setup and pass the same handle
+ --> tests/compile_fail/string_relation.rs:4:39
+  |
+4 |     let _ = view! { <view labelled-by="title" /> };
+  |                                       ^^^^^^^

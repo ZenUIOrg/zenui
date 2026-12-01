@@ -1313,7 +1313,7 @@ fn a_typed_dynamic_role_round_trips_through_the_snapshot() {
 #[test]
 fn raw_semantic_attributes_are_rejected_at_mount() {
     use zenui::style::vocabulary::AttrKey;
-    use zenui::view::{attr, element, semantic_state};
+    use zenui::view::{attr, element, semantic_state, semantic_text};
 
     let mut app = Runtime::new();
     let error = app
@@ -1348,6 +1348,17 @@ fn raw_semantic_attributes_are_rejected_at_mount() {
         })
         .expect_err("a bool does not fit a text semantic key");
     assert_eq!(error, MountError::SemanticValue("label"));
+
+    let error = app
+        .mount(|| {
+            Ok(MountPlan::new(vec![element(
+                "view",
+                vec![semantic_text(AttrKey::LabelledBy, "title")],
+                Vec::new(),
+            )]))
+        })
+        .expect_err("a text id is not a relation identity");
+    assert_eq!(error, MountError::SemanticValue("labelled-by"));
 }
 
 #[test]

@@ -623,18 +623,17 @@ pub enum AttrValue {
 /// 语义属性的类型化值。
 ///
 /// 值形状与语义键一一对应：角色只接受封闭的 [`Role`]，三态状态只接受
-/// 布尔值，名称、方向、层级与值范围只接受文本，关系接受字符串读源或
-/// [`RelationTarget::Reference`]。语义值只投影进呈现快照的
-/// `SnapshotSemantics`，不进入属性列表。
+/// 布尔值，名称、方向、层级与值范围只接受文本，关系只接受元素引用。
+/// 语义值只投影进呈现快照的 `SnapshotSemantics`，不进入属性列表。
 pub enum SemanticsValue {
     /// 封闭语义角色。
     Role(Read<Role>),
-    /// 文本语义：名称、方向、层级、值范围与字符串关系目标。
+    /// 文本语义：名称、方向、层级与值范围。
     Text(Read<String>),
     /// 三态布尔状态：`pressed`、`selected`、`expanded` 等。
     Bool(Read<bool>),
-    /// 关系语义目标：字符串 id 读源或元素引用。
-    Relation(RelationTarget),
+    /// 关系语义目标：元素引用身份。
+    Relation(ElementRefId),
 }
 
 impl SemanticsValue {
@@ -652,11 +651,6 @@ impl SemanticsValue {
                     | AttrKey::Level
                     | AttrKey::ValueMin
                     | AttrKey::ValueMax
-                    | AttrKey::LabelledBy
-                    | AttrKey::DescribedBy
-                    | AttrKey::Controls
-                    | AttrKey::ActiveDescendant
-                    | AttrKey::Anchor
             ),
             Self::Bool(_) => matches!(
                 key,
@@ -681,49 +675,31 @@ impl SemanticsValue {
     }
 }
 
-/// 一条关系语义的目标：字符串元素 id 读源，或元素引用身份。
+/// 关系数据位置接受的值：元素引用。
 ///
-/// 字符串目标由消费者在快照里按已发布 id 解析；引用目标在快照构建时解析
-/// 成已提交节点的 `NodeId`，不存在按 label、兄弟或位置回退。
-pub enum RelationTarget {
-    /// 字符串元素 id：静态字面量或读源。
-    Id(Read<String>),
-    /// 元素引用；挂载后解析为引用当前绑定的元素身份。
-    Reference(ElementRefId),
-}
-
-/// 关系数据位置接受的值：文本读源或元素引用。
-///
-/// 所有 [`IntoText`] 来源（字符串字面量、`Read<String>`、`Signal`/`Memo`/
-/// `Once` 与行字段）都保留字符串 id 路径；`ElementRef` 在 runtime crate 中
-/// 实现本 trait，绑定后发布类型化节点目标。
+/// `ElementRef` 在 runtime crate 中实现本 trait；引用在挂载时校验、在快照
+/// 构建时解析成同一棵树里的已提交 `NodeId`，不存在按 label、id、兄弟或
+/// 位置回退的路径。
 #[diagnostic::on_unimplemented(
-    message = "relation attributes expect a text read source or an `ElementRef`",
-    label = "this value is neither a relation id source nor an element reference",
-    note = "write a string literal, a `Read<String>`/`Signal<String>`, or bind an `ElementRef` with a `ref` attribute; the reference is created in component setup"
+    message = "relation attributes expect an `ElementRef`",
+    label = "this value is not an element reference",
+    note = "create one with `element_ref()` in component setup, bind it with a `ref` attribute, and pass the same handle; string ids are not element identity"
 )]
 pub trait IntoRelationTarget {
-    /// 把关系数据位置归一为 [`RelationTarget`]。
-    fn into_relation_target(self) -> RelationTarget;
-}
-
-impl<T: IntoText> IntoRelationTarget for T {
-    fn into_relation_target(self) -> RelationTarget {
-        RelationTarget::Id(self.into_text())
-    }
+    /// 把关系数据位置归一为元素引用身份。
+    fn into_relation_target(self) -> ElementRefId;
 }
 
 impl IntoRelationTarget for ElementRefId {
-    fn into_relation_target(self) -> RelationTarget {
-        RelationTarget::Reference(self)
+    fn into_relation_target(self) -> ElementRefId {
+        self
     }
 }
 
 /// 一条类型化关系语义；`key` 必须是关系键，否则挂载被拒绝。
 ///
 /// 宏把 `labelled-by`、`described-by`、`controls`、`active-descendant` 与
-/// `anchor` 降为本构造器。字符串值发布为 id 目标；`ref={handle}` 创建的
-/// `ElementRef` 发布为已提交节点身份。
+/// `anchor` 降为本构造器；目标必须是 `ref={handle}` 绑定的 `ElementRef`。
 pub fn semantic_relation(key: AttrKey, target: impl IntoRelationTarget) -> Attr {
     Attr::Semantics {
         key,
@@ -834,9 +810,8 @@ pub fn semantic_state(key: AttrKey, value: impl IntoStateRead) -> Attr {
     }
 }
 
-/// 一条类型化文本语义：方向、层级、值范围与字符串关系目标；`key` 必须是
-/// 文本语义键，否则挂载被拒绝。关系键仍接受字符串 id；要发布元素引用
-/// 目标时使用 [`semantic_relation`]。
+/// 一条类型化文本语义：名称、方向、层级与值范围；`key` 必须是文本语义键，
+/// 否则挂载被拒绝。关系键只接受元素引用，使用 [`semantic_relation`]。
 pub fn semantic_text(key: AttrKey, value: impl IntoText) -> Attr {
     Attr::Semantics {
         key,

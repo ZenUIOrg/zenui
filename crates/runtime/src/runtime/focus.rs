@@ -159,7 +159,12 @@ impl Runtime {
         Ok(())
     }
 
-    /// headless 焦点命令：先对旧目标派发一次 blur，再对新目标派发一次 focus。
+    /// 测试助手的 headless 焦点命令：按 label 解析到 Node ID，再走
+    /// [`Self::focus_node`]；先对旧目标派发一次 blur，再对新目标派发一次 focus。
+    ///
+    /// label 只是查找助手，不是元素身份，也不是组件能力：组件用
+    /// [`crate::ElementRef::focus`]，宿主与 UIA 用 [`Self::focus_node`]。label
+    /// 查找不会在引用失效或重排后作为回退；需要稳定身份时用引用或 Node ID。
     ///
     /// blur/focus 处理器与焦点移动收尾 flush 的失败进入返回的报告；只有调用
     /// 约定错误（查找失败、目标不可聚焦、重入）返回 [`MountError`]。
