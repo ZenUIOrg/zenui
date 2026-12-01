@@ -324,14 +324,10 @@ fn typed_semantics_project_registered_attributes() {
         &SnapshotValue::Text(String::from("-5.5")),
     );
     semantics.apply_attr(AttrKey::ValueMax, &SnapshotValue::Text(String::from("10")));
-    semantics.apply_attr(
-        AttrKey::LabelledBy,
-        &SnapshotValue::Text(String::from("title")),
-    );
-    semantics.apply_attr(
-        AttrKey::Controls,
-        &SnapshotValue::Text(String::from("body")),
-    );
+    let title = super::NodeId::mint(1, super::NodeRef::new(4, 1).expect("title node"));
+    let body = super::NodeId::mint(1, super::NodeRef::new(5, 1).expect("body node"));
+    semantics.apply_relation_node(AttrKey::LabelledBy, title);
+    semantics.apply_relation_node(AttrKey::Controls, body);
 
     assert_eq!(semantics.role(), Some(Role::Dialog));
     assert_eq!(semantics.label(), Some("dialog-label"));
@@ -349,19 +345,14 @@ fn typed_semantics_project_registered_attributes() {
     let range = semantics.value_range().expect("typed range");
     assert_eq!(range.min(), Some(-5.5));
     assert_eq!(range.max(), Some(10.0));
+    // 文本关系没有身份含义：即使直接调用投影也不会产生关系目标。
+    semantics.apply_attr(
+        AttrKey::DescribedBy,
+        &SnapshotValue::Text(String::from("legacy")),
+    );
     let relations = semantics.relations().expect("typed relations");
-    assert_eq!(
-        relations
-            .labelled_by()
-            .and_then(super::SnapshotRelationTarget::id),
-        Some("title")
-    );
-    assert_eq!(
-        relations
-            .controls()
-            .and_then(super::SnapshotRelationTarget::id),
-        Some("body")
-    );
+    assert_eq!(relations.labelled_by(), Some(title));
+    assert_eq!(relations.controls(), Some(body));
     assert_eq!(relations.described_by(), None);
     assert!(semantics.actions().is_empty());
 }

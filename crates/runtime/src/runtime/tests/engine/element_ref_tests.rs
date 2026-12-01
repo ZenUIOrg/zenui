@@ -292,12 +292,24 @@ fn duplicate_bindings_resolve_to_the_latest_live_element() {
     assert!(errors.borrow().is_empty(), "{:?}", errors.borrow());
 }
 
+/// 一次锚点与焦点能力探针：锚点身份与排队结果。
+type CapabilityProbe = (Result<NodeId, ElementRefError>, Result<(), ElementRefError>);
+
 thread_local! {
     /// 分支组件无法把引用经 prop 传出而不把 Show factory 变成 `FnOnce`；
     /// 线程局部让测试读回分支创建、随 owner 释放的句柄。
     static BRANCH_REFERENCE: RefCell<Option<ElementRef>> = const { RefCell::new(None) };
     /// 释放分支后新建的引用；槽位复用必须推进代际。
     static FRESH_REFERENCE: RefCell<Option<ElementRef>> = const { RefCell::new(None) };
+    /// For 行 factory 创建的引用，按挂载顺序保存；重排只移动节点，不重跑 factory。
+    static ROW_REFERENCES: RefCell<Vec<ElementRef>> = const { RefCell::new(Vec::new()) };
+    /// 行引用探针结果；只经事件处理器读取，保证 runtime 已安装。
+    static ROW_ANCHOR: RefCell<Option<Result<NodeId, ElementRefError>>> = const { RefCell::new(None) };
+    /// 窗口引用与关闭后的能力探针。
+    static WINDOW_REFERENCE: RefCell<Option<ElementRef>> = const { RefCell::new(None) };
+    static WINDOW_PROBE: RefCell<Option<CapabilityProbe>> = const { RefCell::new(None) };
+    /// Show 分支目标卸载后的锚点与焦点能力结果。
+    static UNMOUNT_PROBE: RefCell<Option<CapabilityProbe>> = const { RefCell::new(None) };
 }
 
 #[test]
@@ -433,8 +445,9 @@ fn relations_publish_typed_targets_and_follow_rebinding() {
     let mut app = Runtime::new();
     app.mount(move || {
         let title = element_ref();
+        let caption = element_ref();
+        let toggle = element_ref();
         let shown = signal(true);
-        let caption_id = signal(String::from("caption"));
         view! {
             <view>
                 <Show when={move || shown.get()}>
@@ -443,14 +456,17 @@ fn relations_publish_typed_targets_and_follow_rebinding() {
                 <view
                     aria:label="body"
                     labelled-by={title}
-                    described-by="caption"
-                    controls={caption_id}
-                    active-descendant={|| caption_id.get()}
+                    described-by={caption}
+                    controls={toggle}
+                    active-descendant={toggle}
+                    anchor={title}
                 />
-                <text aria:label="caption">"Caption"</text>
-                <button aria:label="toggle" on:click={move || shown.set(!shown.get())}>
-                    "Toggle"
-                </button>
+                <text ref={caption} aria:label="caption">"Caption"</text>
+                <button
+                    ref={toggle}
+                    aria:label="toggle"
+                    on:click={move || shown.set(!shown.get())}
+                >"Toggle"</button>
             </view>
         }
     })
@@ -458,53 +474,463 @@ fn relations_publish_typed_targets_and_follow_rebinding() {
 
     let snapshot = app.presentation().expect("snapshot");
     let title = labelled(&snapshot, "title");
+    let caption = labelled(&snapshot, "caption");
+    let toggle = labelled(&snapshot, "toggle");
     let body = snapshot.find_label("body").expect("body");
     let semantics = body.semantics();
     let relations = semantics.relations().expect("relations");
-    assert_eq!(
-        relations.labelled_by().and_then(|target| target.node()),
-        Some(title)
-    );
-    assert_eq!(
-        relations.described_by().and_then(|target| target.id()),
-        Some("caption"),
-        "string relations keep their published id"
-    );
-    assert_eq!(
-        relations.controls().and_then(|target| target.id()),
-        Some("caption"),
-        "read sources keep the string id path"
-    );
-    assert_eq!(
-        relations.active_descendant().and_then(|target| target.id()),
-        Some("caption"),
-        "closure sugar lowers to an implicit memo relation"
-    );
+    assert_eq!(relations.labelled_by(), Some(title));
+    assert_eq!(relations.described_by(), Some(caption));
+    assert_eq!(relations.controls(), Some(toggle));
+    assert_eq!(relations.active_descendant(), Some(toggle));
+    assert_eq!(relations.anchor(), Some(title));
 
-    // 目标卸载：关系不发布，也不回退到字符串 id。
-    let toggle = labelled(&snapshot, "toggle");
+    // 目标卸载：关系不发布；没有字符串 id 或结构回退。
     app.activate_node(toggle).expect("toggle off");
     let snapshot = app.presentation().expect("snapshot");
     let body = snapshot.find_label("body").expect("body");
+    let semantics = body.semantics();
+    let relations = semantics.relations().expect("relations");
+    assert_eq!(relations.labelled_by(), None);
+    assert_eq!(relations.anchor(), None);
     assert_eq!(
-        body.semantics().relations().and_then(|r| r.labelled_by()),
-        None
+        relations.described_by(),
+        Some(caption),
+        "unrelated targets keep their published identity"
     );
+    assert_eq!(relations.controls(), Some(toggle));
 
     // 目标重新挂载：引用解析到新节点，旧节点身份不复用。
-    let toggle = labelled(&snapshot, "toggle");
     app.activate_node(toggle).expect("toggle on");
     let snapshot = app.presentation().expect("snapshot");
     let new_title = labelled(&snapshot, "title");
     let body = snapshot.find_label("body").expect("body");
     assert_eq!(
-        body.semantics()
-            .relations()
-            .and_then(|r| r.labelled_by())
-            .and_then(|target| target.node()),
+        body.semantics().relations().and_then(|r| r.labelled_by()),
+        Some(new_title)
+    );
+    assert_eq!(
+        body.semantics().relations().and_then(|r| r.anchor()),
         Some(new_title)
     );
     assert_ne!(new_title, title);
+}
+
+#[test]
+fn a_foreign_relation_reference_fails_the_mount() {
+    let first = Runtime::new();
+    let foreign = first
+        .element_ref_in(first.app_owner())
+        .expect("create a ref in the first runtime");
+
+    let mut second = Runtime::new();
+    let error = second
+        .mount(move || view! { <view labelled-by={foreign} /> })
+        .expect_err("a foreign relation reference is rejected");
+    assert_eq!(
+        error,
+        MountError::ElementRef("the element ref belongs to another runtime")
+    );
+}
+
+#[test]
+fn a_stale_relation_reference_fails_the_window_mount() {
+    let mut app = Runtime::new();
+    app.declare_windows(|catalog| {
+        catalog.window(WindowSpec::new("main").primary(), |_window| {
+            let shown = signal(true);
+            view! {
+                <view>
+                    <Show when={move || shown.get()}>
+                        <BranchHandle />
+                    </Show>
+                    <button aria:label="hide" on:click={move || shown.set(false)}>"Hide"</button>
+                </view>
+            }
+        })?;
+        catalog.window(WindowSpec::new("use"), |_window| {
+            let stale = BRANCH_REFERENCE.with(|slot| slot.borrow().expect("the branch ref"));
+            view! { <view aria:label="body" labelled-by={stale} /> }
+        })?;
+        Ok(())
+    })
+    .expect("catalog");
+
+    app.show("main").expect("show main");
+    app.click_label("hide").expect("hide the branch");
+    let error = app
+        .show("use")
+        .expect_err("a stale relation reference is rejected");
+    assert_eq!(
+        error,
+        WindowError::Mount(MountError::ElementRef(
+            "the element ref has already been released"
+        ))
+    );
+}
+
+#[test]
+fn a_relation_follows_the_latest_live_duplicate_binding() {
+    let mut app = Runtime::new();
+    app.mount(move || {
+        let title = element_ref();
+        let shown = signal(true);
+        view! {
+            <view>
+                <text ref={title} aria:label="first">"First"</text>
+                <Show when={move || shown.get()}>
+                    <text ref={title} aria:label="second">"Second"</text>
+                </Show>
+                <view aria:label="body" labelled-by={title} />
+                <button
+                    aria:label="toggle"
+                    on:click={move || shown.set(!shown.get())}
+                >"Toggle"</button>
+            </view>
+        }
+    })
+    .expect("mount");
+
+    let snapshot = app.presentation().expect("snapshot");
+    let second = labelled(&snapshot, "second");
+    let body = snapshot.find_label("body").expect("body");
+    assert_eq!(
+        body.semantics().relations().and_then(|r| r.labelled_by()),
+        Some(second),
+        "the most recently mounted binding wins"
+    );
+
+    let toggle = labelled(&snapshot, "toggle");
+    app.activate_node(toggle).expect("toggle off");
+    let snapshot = app.presentation().expect("snapshot");
+    let first = labelled(&snapshot, "first");
+    let body = snapshot.find_label("body").expect("body");
+    assert_eq!(
+        body.semantics().relations().and_then(|r| r.labelled_by()),
+        Some(first),
+        "unmounting the newest binding restores the previous live element"
+    );
+
+    app.activate_node(toggle).expect("toggle on");
+    let snapshot = app.presentation().expect("snapshot");
+    let renamed = labelled(&snapshot, "second");
+    let body = snapshot.find_label("body").expect("body");
+    assert_eq!(
+        body.semantics().relations().and_then(|r| r.labelled_by()),
+        Some(renamed),
+        "a remounted target is a new identity, not the retired node"
+    );
+    assert_ne!(renamed, second);
+}
+
+#[component]
+fn ReorderRows() -> MountResult<MountPlan> {
+    let store = Store::new();
+    let rows = memo(move || store.rows(Filter::All));
+    view! {
+        <view>
+            <button aria:label="seed" on:click={move || {
+                ROW_REFERENCES.with(|refs| refs.borrow_mut().clear());
+                let _ = Transaction::new()
+                    .write(store.insert("A"))
+                    .write(store.insert("B"))
+                    .write(store.insert("C"))
+                    .finish();
+            }}>"Seed"</button>
+            <button aria:label="reverse" on:click={move || {
+                let mut ids: Vec<TodoId> = rows
+                    .get()
+                    .ids()
+                    .iter()
+                    .filter_map(|row| store.key_of(*row))
+                    .collect();
+                ids.reverse();
+                let _ = Transaction::new().write(store.reorder(&ids)).finish();
+            }}>"Reverse"</button>
+            <button aria:label="focus-middle" on:click={move || {
+                ROW_REFERENCES.with(|refs| {
+                    if let Some(reference) = refs.borrow().get(1) {
+                        let _ = reference.focus();
+                    }
+                });
+            }}>"Focus"</button>
+            <button aria:label="probe" on:click={move || {
+                ROW_REFERENCES.with(|refs| {
+                    let result = refs.borrow().get(1).map(|reference| {
+                        reference.anchor().map(|anchor| anchor.node())
+                    });
+                    ROW_ANCHOR.with(|slot| *slot.borrow_mut() = result);
+                });
+            }}>"Probe"</button>
+            <For each={rows} store={store} key={|row: &TodoRow| row.id}>
+                {move |row: RowView<TodoRow>| {
+                    let reference = element_ref();
+                    let label = once(format!("row {}", row.key().raw()));
+                    ROW_REFERENCES.with(|refs| refs.borrow_mut().push(reference));
+                    view! { <text-input ref={reference} aria:label={label} /> }
+                }}
+            </For>
+        </view>
+    }
+}
+
+fn row_labels(snapshot: &PresentationSnapshot) -> Vec<(NodeId, String)> {
+    snapshot
+        .elements()
+        .filter_map(|element| {
+            let label = element.label()?;
+            label
+                .starts_with("row ")
+                .then(|| (element.id(), label.to_owned()))
+        })
+        .collect()
+}
+
+#[test]
+fn focus_and_anchor_keep_the_element_identity_across_reorder() {
+    let mut app = Runtime::new();
+    app.mount(|| view! { <ReorderRows /> }).expect("mount");
+    app.click_text("Seed").expect("seed");
+    let before = row_labels(&app.presentation().expect("snapshot"));
+    assert_eq!(before.len(), 3);
+
+    app.click_text("Focus").expect("focus the middle row");
+    let snapshot = app.presentation().expect("snapshot");
+    assert_eq!(snapshot.focus(), Some(before[1].0));
+
+    app.click_text("Probe").expect("probe the anchor");
+    let anchored = ROW_ANCHOR
+        .with(|slot| slot.borrow_mut().take())
+        .expect("the probe ran");
+    assert_eq!(anchored, Ok(before[1].0));
+
+    app.click_text("Reverse").expect("reorder");
+    let snapshot = app.presentation().expect("snapshot");
+    let after = row_labels(&snapshot);
+    assert_eq!(
+        after
+            .iter()
+            .map(|(_, label)| label.clone())
+            .collect::<Vec<_>>(),
+        vec![
+            before[2].1.clone(),
+            before[1].1.clone(),
+            before[0].1.clone()
+        ],
+        "the rows really moved"
+    );
+    assert_eq!(
+        snapshot.focus(),
+        Some(before[1].0),
+        "focus stays on the same element identity across reorder"
+    );
+    assert!(
+        snapshot.node(before[1].0).is_some(),
+        "the focused identity is still a live committed element"
+    );
+
+    app.click_text("Probe").expect("probe the anchor again");
+    let anchored = ROW_ANCHOR
+        .with(|slot| slot.borrow_mut().take())
+        .expect("the probe ran");
+    assert_eq!(
+        anchored,
+        Ok(before[1].0),
+        "the anchor identity survives reordering without label or structure lookup"
+    );
+
+    app.focus_node(before[1].0)
+        .expect("focus the anchored node");
+    assert_eq!(
+        app.presentation().expect("snapshot").focus(),
+        Some(before[1].0),
+        "the anchor node accepts focus by identity"
+    );
+}
+
+#[component]
+fn RelationReorderRows() -> MountResult<MountPlan> {
+    let store = Store::new();
+    let rows = memo(move || store.rows(Filter::All));
+    let target = element_ref();
+    view! {
+        <view>
+            <button aria:label="seed" on:click={move || {
+                let _ = Transaction::new()
+                    .write(store.insert("A"))
+                    .write(store.insert("B"))
+                    .write(store.insert("C"))
+                    .finish();
+            }}>"Seed"</button>
+            <button aria:label="reverse" on:click={move || {
+                let mut ids: Vec<TodoId> = rows
+                    .get()
+                    .ids()
+                    .iter()
+                    .filter_map(|row| store.key_of(*row))
+                    .collect();
+                ids.reverse();
+                let _ = Transaction::new().write(store.reorder(&ids)).finish();
+            }}>"Reverse"</button>
+            <view aria:label="body" labelled-by={target} />
+            <For each={rows} store={store} key={|row: &TodoRow| row.id}>
+                {move |row: RowView<TodoRow>| {
+                    let label = once(format!("row {}", row.key().raw()));
+                    view! { <text-input ref={target} aria:label={label} /> }
+                }}
+            </For>
+        </view>
+    }
+}
+
+#[test]
+fn a_relation_follows_the_bound_element_across_reorder() {
+    let mut app = Runtime::new();
+    app.mount(|| view! { <RelationReorderRows /> })
+        .expect("mount");
+    app.click_text("Seed").expect("seed");
+    let before = row_labels(&app.presentation().expect("snapshot"));
+    assert_eq!(before.len(), 3);
+
+    let snapshot = app.presentation().expect("snapshot");
+    let body = snapshot.find_label("body").expect("body");
+    assert_eq!(
+        body.semantics().relations().and_then(|r| r.labelled_by()),
+        Some(before[2].0),
+        "the most recently mounted binding is the relation target"
+    );
+
+    app.click_text("Reverse").expect("reverse");
+    let snapshot = app.presentation().expect("snapshot");
+    let after = row_labels(&snapshot);
+    assert_eq!(
+        after
+            .iter()
+            .map(|(_, label)| label.clone())
+            .collect::<Vec<_>>(),
+        vec![
+            before[2].1.clone(),
+            before[1].1.clone(),
+            before[0].1.clone()
+        ],
+        "the rows really moved"
+    );
+    assert_eq!(after[0].0, before[2].0, "the target moved to the front");
+    let body = snapshot.find_label("body").expect("body");
+    assert_eq!(
+        body.semantics().relations().and_then(|r| r.labelled_by()),
+        Some(before[2].0),
+        "the relation follows the element identity, not its position or label"
+    );
+}
+
+#[component]
+fn UnmountableTarget() -> MountResult<MountPlan> {
+    let target = element_ref();
+    let shown = signal(true);
+    view! {
+        <view>
+            <Show when={move || shown.get()}>
+                <button ref={target} aria:label="target">"Target"</button>
+            </Show>
+            <button aria:label="focus" on:click={move || {
+                let _ = target.focus();
+            }}>"Focus"</button>
+            <button aria:label="hide" on:click={move || shown.set(false)}>"Hide"</button>
+            <button aria:label="probe" on:click={move || {
+                let anchor = target.anchor().map(|anchor| anchor.node());
+                let focus = target.focus();
+                UNMOUNT_PROBE.with(|slot| *slot.borrow_mut() = Some((anchor, focus)));
+            }}>"Probe"</button>
+        </view>
+    }
+}
+
+#[test]
+fn an_unmounted_focus_target_and_anchor_return_explicit_errors() {
+    let mut app = Runtime::new();
+    app.mount(|| view! { <UnmountableTarget /> })
+        .expect("mount");
+
+    app.click_label("focus").expect("focus the target");
+    let snapshot = app.presentation().expect("snapshot");
+    let target = labelled(&snapshot, "target");
+    assert_eq!(snapshot.focus(), Some(target));
+
+    app.click_label("hide").expect("hide the target");
+    let snapshot = app.presentation().expect("snapshot");
+    assert!(
+        snapshot.find_label("target").is_none(),
+        "the target really unmounted"
+    );
+    assert_ne!(
+        snapshot.focus(),
+        Some(target),
+        "an unmounted target cannot stay focused"
+    );
+
+    app.click_label("probe")
+        .expect("probe the unmounted target");
+    let (anchor, focus) = UNMOUNT_PROBE
+        .with(|slot| slot.borrow_mut().take())
+        .expect("the probe ran");
+    assert_eq!(anchor, Err(ElementRefError::Unbound));
+    assert_eq!(focus, Err(ElementRefError::Unbound));
+}
+
+#[test]
+fn closing_a_window_invalidates_its_ref_capabilities_and_anchors() {
+    let mut app = Runtime::new();
+    app.declare_windows(|catalog| {
+        catalog.window(WindowSpec::new("main").primary(), |_window| {
+            let target = element_ref();
+            WINDOW_REFERENCE.with(|slot| *slot.borrow_mut() = Some(target));
+            view! { <button ref={target} aria:label="target">"Target"</button> }
+        })?;
+        catalog.window(WindowSpec::new("probe"), |_window| {
+            view! {
+                <button aria:label="probe" on:click={move || {
+                    let target = WINDOW_REFERENCE
+                        .with(|slot| slot.borrow().expect("the main window ref"));
+                    let anchor = target.anchor().map(|anchor| anchor.node());
+                    let focus = target.focus();
+                    WINDOW_PROBE.with(|slot| *slot.borrow_mut() = Some((anchor, focus)));
+                }}>"Probe"</button>
+            }
+        })?;
+        Ok(())
+    })
+    .expect("catalog");
+
+    let main = app.show("main").expect("show main");
+    let probe = app.show("probe").expect("show probe");
+    let probe_node = app
+        .presentation_of(probe)
+        .expect("probe snapshot")
+        .find_label("probe")
+        .expect("probe button")
+        .id();
+
+    app.activate_node(probe_node)
+        .expect("probe the open window");
+    let (anchor, focus) = WINDOW_PROBE
+        .with(|slot| slot.borrow_mut().take())
+        .expect("the probe ran");
+    assert!(anchor.is_ok(), "the open window anchor resolves");
+    assert_eq!(
+        focus,
+        Ok(()),
+        "the open window reference queues a focus command"
+    );
+
+    app.close_window(main).expect("close main");
+    app.activate_node(probe_node)
+        .expect("probe the closed window");
+    let (anchor, focus) = WINDOW_PROBE
+        .with(|slot| slot.borrow_mut().take())
+        .expect("the probe ran");
+    assert_eq!(anchor, Err(ElementRefError::Stale));
+    assert_eq!(focus, Err(ElementRefError::Stale));
 }
 
 #[test]

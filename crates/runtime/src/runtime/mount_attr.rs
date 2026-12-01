@@ -36,7 +36,7 @@ pub(crate) fn push_mounted_attr(
 /// 登记一条引用关系属性；同名属性以最后一个声明为准。
 ///
 /// 关系属性没有绑定槽：目标在快照构建时按引用当前绑定解析。被替换的
-/// 字符串关系若仍有绑定槽，立即归还。
+/// 旧属性若仍持有绑定槽（防御性兼容手工计划），立即归还。
 pub(crate) fn push_relation_attr(
     state: &mut State,
     tree: TreeKey,

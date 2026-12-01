@@ -17,7 +17,7 @@ use crate::owner::{CreationError, Owner};
 use crate::runtime::{CapabilityCommand, ElementRefLookup};
 use crate::window::WindowError;
 use zenui_presentation::NodeId;
-use zenui_view::{ElementRefId, IntoElementRef, IntoRelationTarget, RelationTarget};
+use zenui_view::{ElementRefId, IntoElementRef, IntoRelationTarget};
 
 /// 隐式创建被拒绝时的哨兵槽位；它不命中任何引用槽。
 const REJECTED_SLOT: u32 = u32::MAX;
@@ -288,8 +288,8 @@ impl IntoElementRef for ElementRef {
 }
 
 impl IntoRelationTarget for ElementRef {
-    fn into_relation_target(self) -> RelationTarget {
-        RelationTarget::Reference(self.id())
+    fn into_relation_target(self) -> ElementRefId {
+        self.id()
     }
 }
 

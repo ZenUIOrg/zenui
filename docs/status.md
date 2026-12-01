@@ -31,7 +31,7 @@
 | UIA 树、动作、事件、TextPattern、ScrollPattern | 已交付 | `crates/windows/src/host/tests/`、[辅助技术总验收](acceptance/stage-three-辅助技术总验收.md)、[辅助技术文本验收](acceptance/stage-three-辅助技术文本-验收.md)、[辅助技术滚动验收](acceptance/stage-three-辅助技术滚动-验收.md) | 真实 Narrator/第三方 IME 的组合矩阵仍靠残余人工检查 |
 | 高对比度、文本缩放、系统偏好 | 已交付 | [系统偏好验收](acceptance/stage-three-系统偏好-验收.md)、[高对比度验收](acceptance/stage-three-高对比度-验收.md)、[文本缩放验收](acceptance/stage-three-文本缩放-验收.md) | — |
 | 长运行、空闲重绘、性能/内存门禁 | 部分 | [长运行验收](acceptance/stage-three-长运行-验收.md)、[空闲重绘验收](acceptance/stage-three-空闲重绘-验收.md)、[性能门禁](internals/性能门禁.md) | 固定 `perf-windows` runner 尚未登记 |
-| 元素引用与组件能力（`ElementRef`、`ref` 绑定、focus/blur/scroll/anchor、引用关系） | 已交付 | `crates/runtime/src/runtime/tests/engine/element_ref_tests.rs`、`crates/test/tests/test_host/element_ref.rs`、[ADR-0046](adr/0046-element-references-and-component-capabilities.md) | focus/blur/scroll 在事件与交付处理器中排队结算；`dismiss`/`set_timer` 保留为 `Unsupported`（#560、#564）；滚动请求由宿主消费，Windows 宿主在场景构建时显露 |
+| 元素引用与组件能力（`ElementRef`、`ref` 绑定、focus/blur/scroll/anchor、引用关系） | 已交付 | `crates/runtime/src/runtime/tests/engine/element_ref_tests.rs`、`crates/test/tests/test_host/element_ref.rs`、[ADR-0046](adr/0046-element-references-and-component-capabilities.md) | focus/blur/scroll 在事件与交付处理器中排队结算；关系属性只接受 `ElementRef`，快照发布已提交 `NodeId`，失效/跨 runtime 引用让挂载显式失败；重排、卸载与窗口关闭的焦点/锚点/关系生命周期有 headless 覆盖；`dismiss`/`set_timer` 保留为 `Unsupported`（#560、#564）；滚动请求由宿主消费，Windows 宿主在场景构建时显露 |
 | 公共测试宿主 `zenui-test` | 已交付 | `crates/test/tests/test_host/`、[使用指南](guide/用zenui-test测试应用.md) | headless/窗口注入、结构投影、场景摘要、滚动行窗口与引用滚动请求、无障碍树、内存剪贴板与命令/对话框入口 |
 | 原生 Windows 宿主的公共 API E2E | 部分 | `crates/platform-tests/tests/windows_e2e/` | 隐藏窗口、消息泵与快照发布已交付；可见窗口、真实 UIA COM 与 OLE 拖放仍靠人工验收 |
 

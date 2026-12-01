@@ -1000,11 +1000,28 @@ fn lower_semantic(
         | AttrKey::Controls
         | AttrKey::ActiveDescendant
         | AttrKey::Anchor => {
-            // 关系目标接受字符串 id 读源或 `ElementRef`；两者经同一个
-            // 类型化构造器进入计划，运行时按值形状决定发布 id 还是节点身份。
-            reject_non_text_literal(key, expression)?;
+            // 关系目标只有元素引用：字符串、布尔、数字与闭包都不是身份，
+            // 展开期直接拒绝，避免运行期按文本或结构猜测目标。
+            let value = unbraced(expression);
+            if let Some(kind) = literal_kind(value) {
+                return Err(syn::Error::new_spanned(
+                    value,
+                    format!(
+                        "{} expects an ElementRef, not {kind}; create one with element_ref() in component setup and pass the same handle",
+                        key.name()
+                    ),
+                ));
+            }
+            if matches!(value, Expr::Closure(_)) {
+                return Err(syn::Error::new_spanned(
+                    value,
+                    format!(
+                        "{} expects an ElementRef, not a closure; bind the reference with a ref attribute and pass the handle",
+                        key.name()
+                    ),
+                ));
+            }
             let key_tokens = attr_key_tokens(key);
-            let value = semantic_value(expression, key)?;
             Ok(quote_spanned! {expression.span()=>
                 ::zenui::view::semantic_relation(#key_tokens, #value)
             })
@@ -1053,11 +1070,21 @@ fn reject_non_text_literal(key: AttrKey, expression: &Expr) -> syn::Result<()> {
     ))
 }
 
-/// 数据键与语义键闭包位置：`value`/`checked`/`disabled` 与除角色外的全部
-/// 语义键把零参数闭包降为隐式 memo；`role`/`id`/`type` 只接受 read 句柄。
+/// 数据键与语义键闭包位置：`value`/`checked`/`disabled` 与文本/状态语义键
+/// 把零参数闭包降为隐式 memo；`role`/`id`/`type` 只接受 read 句柄，关系键
+/// 只接受 `ElementRef`，都不走闭包降级。
 fn closure_sugar_attribute(key: AttrKey) -> bool {
     matches!(key, AttrKey::Value | AttrKey::Checked | AttrKey::Disabled)
-        || (key.is_semantic() && key != AttrKey::Role)
+        || (key.is_semantic()
+            && !matches!(
+                key,
+                AttrKey::Role
+                    | AttrKey::LabelledBy
+                    | AttrKey::DescribedBy
+                    | AttrKey::Controls
+                    | AttrKey::ActiveDescendant
+                    | AttrKey::Anchor
+            ))
 }
 
 /// 登记角色到 facade 路径的 token；展开只引用规范路径。
@@ -1727,15 +1754,40 @@ mod tests {
     }
 
     #[test]
-    fn relation_attributes_accept_refs_and_text_sources() {
+    fn relation_attributes_accept_only_element_refs() {
         let expanded = expand(quote! {
-            <view labelled-by={title} described-by="caption" controls={|| ids.get()} />
+            <view labelled-by={title} described-by={caption} controls={toggle} />
         })
         .expect("relations lower through the unified constructor");
         let tokens = expanded.to_string();
         assert_eq!(tokens.matches("semantic_relation").count(), 3, "{tokens}");
         assert!(!tokens.contains("semantic_text"), "{tokens}");
-        assert!(tokens.contains("zenui :: memo"), "{tokens}");
+        assert!(!tokens.contains("zenui :: memo"), "{tokens}");
+    }
+
+    #[test]
+    fn relation_attributes_reject_text_and_closures() {
+        let error = expand(quote! {
+            <view labelled-by="caption" />
+        })
+        .unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("labelled-by expects an ElementRef, not a string literal"),
+            "{error}"
+        );
+
+        let error = expand(quote! {
+            <view controls={|| ids.get()} />
+        })
+        .unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("controls expects an ElementRef, not a closure"),
+            "{error}"
+        );
     }
 
     #[test]

@@ -67,8 +67,7 @@ fn a_reference_scrolls_focuses_and_publishes_relations() {
     assert_eq!(
         semantics
             .relations()
-            .and_then(|relations| relations.labelled_by())
-            .and_then(|relation| relation.node()),
+            .and_then(|relations| relations.labelled_by()),
         Some(target),
         "relations publish the resolved element identity"
     );

@@ -73,7 +73,7 @@ Tier 是稳定性与发布承诺，分层是依赖方向；二者不一一对应
 
 - `zenui-core`：公开 `graph`、`handle`、`metrics`、`model`（`change`/`id`/`row`/`rows`/`store`）、`owner`、`runtime`、`store`、`txn`、`view`；`arena`、`layout`、`panic`、`query` 是私有实现模块。
 - `zenui-style`：公开 `Property`、`Color`、`Condition`、`AlignSelf`、`Position`、`AspectRatio`、`TextAlign`、`BorderStyle`、`Length`、`StyleDeclaration`、样式值、`vocabulary`（intrinsic、`Role`、`AttrKey`、`EventKey` 的登记表与查找），以及 `token`（颜色、间距、圆角、字体、阴影、动效、z 层级的登记）与 `theme`（light/dark/高对比度与自定义主题契约）；class 解析把 utility 发射为 token 引用或字面布局值，inline 颜色可以引用颜色 token 或用字面值，场景按 `SceneEnv` 的主题解析；不含布局、绘制或运行时状态。
-- `zenui-presentation`：数据契约在 crate 根（单元测试独立成 `tests` 模块），公开 `NodeId`、`PresentationKey`、`PresentationSnapshot`、`PresentationDelta`、`PresentationUpdate`、`TextEditState`、`Appearance`、语义与行带类型（关系目标为 `SnapshotRelationTarget`）；`NodeRef` 是 doc-hidden 的共享身份编码。
+- `zenui-presentation`：数据契约在 crate 根（单元测试独立成 `tests` 模块），公开 `NodeId`、`PresentationKey`、`PresentationSnapshot`、`PresentationDelta`、`PresentationUpdate`、`TextEditState`、`Appearance`、语义与行带类型（关系目标是已提交 `NodeId`）；`NodeRef` 是 doc-hidden 的共享身份编码。
 - `zenui-view`：私有模块 `error`、`event`、`handler`、`plan`、`read`，在 crate 根 re-export 挂载计划、事件载荷、handler 结果、读源、元素引用绑定（`ElementRefId`/`IntoElementRef`/`IntoRelationTarget`）与 `MountError`/`MountResult`。
 - `zenui-macro`：单文件过程宏，只生成 facade 路径；语法错误经 `syn::Error` 变成编译错误。
 - `zenui-runtime`：顶层 `context`、`dispatch`、`element_ref`、`file_dialog`、`menu`、`node`、`owner`、`runtime`、`session`、`signal`、`store`、`task`、`text_edit`、`tray`、`window`；`runtime/` 子模块按 state/mount/mount_attr/turn/input/focus/text/window/session/menu/tray/task/observe/snapshot/diagnostics/element_ref/element_query/spacers 拆分，测试在 `runtime/tests/` 按域分组；`test_support` 只在 `test-support` feature 下编译，且 doc-hidden。

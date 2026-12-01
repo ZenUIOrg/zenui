@@ -1098,6 +1098,20 @@ impl Runtime {
                             with_state(|state| state.dispose_owner(owner));
                             return Err(MountError::SemanticValue(key.name()));
                         }
+                        // 关系目标只有引用：与 `ref` 一样，失效、跨 runtime
+                        // 或绑定数超限的引用在挂载前显式拒绝；未绑定的活引用
+                        // 允许挂载，目标稍后出现时按当前绑定解析。
+                        Attr::Semantics {
+                            value: SemanticsValue::Relation(reference),
+                            ..
+                        } => {
+                            if let Err(message) =
+                                with_state(|state| state.element_ref_binding_check(*reference))
+                            {
+                                with_state(|state| state.dispose_owner(owner));
+                                return Err(MountError::ElementRef(message));
+                            }
+                        }
                         _ => {}
                     }
                 }
@@ -1128,9 +1142,7 @@ impl Runtime {
                     matches!(
                         attr,
                         Attr::Semantics {
-                            value: SemanticsValue::Relation(zenui_view::RelationTarget::Reference(
-                                _
-                            )),
+                            value: SemanticsValue::Relation(_),
                             ..
                         }
                     )
@@ -1172,21 +1184,21 @@ impl Runtime {
                                 let name = key.name();
                                 // 引用关系没有绑定槽：目标在每次快照构建时
                                 // 从引用当前绑定解析。
-                                if let SemanticsValue::Relation(
-                                    zenui_view::RelationTarget::Reference(reference),
-                                ) = &value
-                                {
-                                    push_relation_attr(
-                                        state,
-                                        tree,
-                                        &mut attrs,
-                                        &mut bindings,
-                                        name,
-                                        key,
-                                        *reference,
-                                    );
-                                    continue;
-                                }
+                                let value = match value {
+                                    SemanticsValue::Relation(reference) => {
+                                        push_relation_attr(
+                                            state,
+                                            tree,
+                                            &mut attrs,
+                                            &mut bindings,
+                                            name,
+                                            key,
+                                            reference,
+                                        );
+                                        continue;
+                                    }
+                                    other => other,
+                                };
                                 let (part, binding) = {
                                     let table = state.nodes.binding_table_mut(tree);
                                     let part = table.part_id(BindingPart::Attr(name));
@@ -1200,12 +1212,9 @@ impl Runtime {
                                         SemanticsValue::Bool(read) => {
                                             crate::node::read_into_binding(read, table)
                                         }
-                                        SemanticsValue::Relation(
-                                            zenui_view::RelationTarget::Id(read),
-                                        ) => crate::node::read_into_binding(read, table),
-                                        SemanticsValue::Relation(
-                                            zenui_view::RelationTarget::Reference(_),
-                                        ) => unreachable!("reference relations have no binding"),
+                                        SemanticsValue::Relation(_) => {
+                                            unreachable!("relation targets have no binding")
+                                        }
                                     };
                                     (part, binding)
                                 };
