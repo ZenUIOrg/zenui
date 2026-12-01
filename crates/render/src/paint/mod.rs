@@ -58,9 +58,7 @@ pub(crate) fn encode(
             } else {
                 palette.text
             };
-            let paint = style
-                .text_color()
-                .map_or(intrinsic, |color| resolve_color(color, palette));
+            let paint = style.text_color().map_or(intrinsic, resolve_color);
             target.set_paint(color(with_opacity(paint, style.opacity())));
             for run in &element.text {
                 glyphs(target, resources, run, offset, scale)?;
@@ -130,10 +128,7 @@ fn paint_background(
             Some(control)
         }
     };
-    let background = style
-        .background()
-        .map(|color| resolve_color(color, palette))
-        .or(intrinsic);
+    let background = style.background().map(resolve_color).or(intrinsic);
     if let Some(paint) = background {
         fill_rounded(target, rect, paint, style, scale);
     }
@@ -176,9 +171,7 @@ fn paint_border(
     if widths.iter().all(|width| *width <= 0.0) {
         return;
     }
-    let paint = style
-        .border_color()
-        .map_or(palette.border, |color| resolve_color(color, palette));
+    let paint = style.border_color().map_or(palette.border, resolve_color);
     if top == right && right == bottom && bottom == left {
         stroke_rounded(target, rect, paint, style, top * scale, scale);
         return;

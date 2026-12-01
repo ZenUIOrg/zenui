@@ -5,7 +5,8 @@
 //!
 //! 词表映射设计 token，而不是写死数值：间距、圆角、字号、字重、行高、边框宽度
 //! 与颜色声明都携带 [`token::TokenId`]，由消费方按当前 [`theme::Theme`] 解析。
-//! 字面颜色（[`Color::Literal`]）与 inline `style:` 声明仍绕过 token。
+//! inline `style:` 的颜色可以引用颜色 token（[`Color::Token`]），由同一主题
+//! 解析；[`Color::Literal`] 是绕过主题的显式字面值。
 //!
 //! [`vocabulary`] 登记 intrinsic 标签、语义角色、属性键与事件键，供宏、呈现、
 //! 场景与辅助技术共用；宏按它校验展开，呈现快照把语义键投影成类型化状态，
@@ -161,41 +162,6 @@ pub enum BorderStyle {
     None,
 }
 
-/// 语义颜色角色；具体字节由当前调色板决定。
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub enum ColorRole {
-    /// 页面与容器的底色。
-    Surface,
-    /// 控件默认背景。
-    Control,
-    /// 指针悬停时的控件背景。
-    ControlHover,
-    /// 指针按下时的控件背景。
-    ControlPressed,
-    /// 主强调色。
-    Accent,
-    /// 强调色悬停状态。
-    AccentHover,
-    /// 强调色按下状态。
-    AccentPressed,
-    /// 破坏性操作的默认颜色。
-    Danger,
-    /// 破坏性操作的悬停状态。
-    DangerHover,
-    /// 默认正文颜色。
-    TextDefault,
-    /// 次要或弱化正文颜色。
-    TextMuted,
-    /// 深色背景上的正文颜色。
-    TextInverse,
-    /// 禁用状态的正文颜色。
-    TextDisabled,
-    /// 默认边框颜色。
-    BorderDefault,
-    /// 强调边框颜色。
-    BorderAccent,
-}
-
 /// 一条声明生效的状态条件。
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Condition {
@@ -267,12 +233,16 @@ impl Condition {
     }
 }
 
-/// 一个颜色：语义角色或显式 RGBA 字节。
+/// 一个颜色：主题颜色 token 或显式 RGBA 字节。
+///
+/// [`Color::Token`] 与 class 词表的颜色声明使用同一套 token 与主题解析；
+/// 场景构建时它成为 [`Color::Literal`]。[`Color::Literal`] 绕过主题，
+/// 不随 light/dark、高对比度或自定义主题改变。
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Color {
-    /// 按当前调色板解析的角色。
-    Role(ColorRole),
-    /// 绕过调色板的固定 RGBA 字节。
+    /// 按当前主题解析的颜色 token。
+    Token(ColorToken),
+    /// 绕过主题的固定 RGBA 字节。
     Literal([u8; 4]),
 }
 
@@ -1014,7 +984,7 @@ mod tests {
                 .map(|declaration| (declaration.property(), resolve(declaration.value(), &theme)))
                 .collect()
         };
-        let color = |role| StyleValue::Color(Color::Literal(role));
+        let color = |rgba| StyleValue::Color(Color::Literal(rgba));
         assert_eq!(
             resolved("bg-surface"),
             vec![(Property::Background, color([255, 255, 255, 255]))]
@@ -1173,6 +1143,27 @@ mod tests {
         assert_eq!(errors[0].token(), "nope");
         assert_eq!(errors[0].offset(), 4);
         assert_eq!(errors[0].message(), "unknown class token");
+    }
+
+    #[test]
+    fn hardcoded_visual_values_are_not_class_utilities() {
+        // class 词表是封闭的 token 名表；任意颜色、长度与字号字面值都必须
+        // 在展开期失败，不能成为绕过主题的旁路。
+        for literal in [
+            "bg-[#ff0000]",
+            "p-[7px]",
+            "gap-[3px]",
+            "rounded-[3px]",
+            "text-[13px]",
+            "border-[3px]",
+        ] {
+            let errors = parse_class_literal(literal).expect_err("hardcoded value");
+            assert_eq!(errors[0].token(), literal);
+            assert!(
+                !errors[0].message().is_empty(),
+                "{literal} must carry a diagnostic"
+            );
+        }
     }
 
     #[test]
@@ -1371,12 +1362,12 @@ mod tests {
 
     #[test]
     fn inline_declarations_carry_the_inline_origin() {
-        let role = StyleValue::Color(Color::Role(ColorRole::Accent));
-        let inline = StyleDeclaration::inline(Property::Background, role);
+        let color = StyleValue::Color(Color::Token(ColorToken::Primary));
+        let inline = StyleDeclaration::inline(Property::Background, color);
         assert_eq!(inline.origin(), StyleOrigin::Inline);
         assert_eq!(inline.condition(), Condition::Base);
         assert_eq!(
-            declaration(Property::Background, role).origin(),
+            declaration(Property::Background, color).origin(),
             StyleOrigin::Class
         );
     }

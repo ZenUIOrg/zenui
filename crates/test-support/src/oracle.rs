@@ -28,6 +28,7 @@ use zenui_core::catch_panic;
 use zenui_macro::view;
 use zenui_presentation::{PresentationSnapshot, SnapshotElement, SnapshotNode, SnapshotValue};
 use zenui_runtime::prelude::*;
+use zenui_runtime::style::token::ColorToken;
 use zenui_runtime::test_support::{self as support, BindingValue, TreeKey, TreeSlot};
 use zenui_runtime::{MemoCompute, ReadFault, ReadValue};
 
@@ -751,9 +752,9 @@ fn oracle_view(signals: AppSignals, seed: Rc<Vec<(String, bool)>>) -> MountResul
     let detail = memo(move || format!("{}/{}", label.get(), signals.draft.get()));
     let tint = memo(move || {
         if signals.checked.get() {
-            Color::Role(ColorRole::TextMuted)
+            Color::Token(ColorToken::MutedForeground)
         } else {
-            Color::Role(ColorRole::TextDefault)
+            Color::Token(ColorToken::Foreground)
         }
     });
     let bar_height = memo(move || {

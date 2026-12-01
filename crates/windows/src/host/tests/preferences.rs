@@ -2,6 +2,7 @@
 
 use crate::host::preferences::theme_for;
 use zenui_render::RenderPalette;
+use zenui_style::theme::Theme;
 
 use super::support::*;
 use super::*;
@@ -35,7 +36,8 @@ fn high_contrast_overrides_the_application_appearance() {
             || colors
         ))
         .expect("built-in themes cover every color token"),
-        RenderPalette::high_contrast(colors),
+        RenderPalette::from_theme(&Theme::high_contrast(colors))
+            .expect("the built-in high-contrast theme is complete"),
         "high contrast overrides the dark appearance"
     );
     assert_eq!(
@@ -45,7 +47,7 @@ fn high_contrast_overrides_the_application_appearance() {
             || { unreachable!("normal appearance does not sample system colors") }
         ))
         .expect("built-in themes cover every color token"),
-        RenderPalette::dark()
+        RenderPalette::from_theme(&Theme::dark()).expect("the built-in dark theme is complete")
     );
     assert_eq!(
         RenderPalette::from_theme(&theme_for(
@@ -54,7 +56,7 @@ fn high_contrast_overrides_the_application_appearance() {
             || { unreachable!("normal appearance does not sample system colors") }
         ))
         .expect("built-in themes cover every color token"),
-        RenderPalette::light()
+        RenderPalette::from_theme(&Theme::light()).expect("the built-in light theme is complete")
     );
 }
 

@@ -119,7 +119,7 @@ pub mod prelude {
         SnapshotValue, TextEditState,
     };
     pub use zenui_style::{
-        Color, ColorRole, Condition, Length, LengthUnit, Opacity, Property, StyleDeclaration,
-        StyleOrigin, StyleValue, em, px,
+        Color, Condition, Length, LengthUnit, Opacity, Property, StyleDeclaration, StyleOrigin,
+        StyleValue, em, px,
     };
 }

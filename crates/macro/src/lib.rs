@@ -231,17 +231,17 @@ fn lower_style(key: &str, attribute: &rstml::node::KeyedAttribute) -> syn::Resul
         "style:background" => (
             quote! { style_background },
             "a Color",
-            "`Color::Role(ColorRole::Accent)` or `Color::Literal([r, g, b, a])`",
+            "`Color::Token(ColorToken::Primary)` or `Color::Literal([r, g, b, a])`",
         ),
         "style:color" => (
             quote! { style_color },
             "a Color",
-            "`Color::Role(ColorRole::Accent)` or `Color::Literal([r, g, b, a])`",
+            "`Color::Token(ColorToken::Primary)` or `Color::Literal([r, g, b, a])`",
         ),
         "style:border-color" => (
             quote! { style_border_color },
             "a Color",
-            "`Color::Role(ColorRole::Accent)` or `Color::Literal([r, g, b, a])`",
+            "`Color::Token(ColorToken::Primary)` or `Color::Literal([r, g, b, a])`",
         ),
         "style:opacity" => (
             quote! { style_opacity },
@@ -556,36 +556,7 @@ fn border_style_tokens(value: zenui_style::BorderStyle) -> TokenStream {
 fn token_tokens(token: zenui_style::token::TokenId) -> TokenStream {
     use zenui_style::token::TokenId;
     let (variant_of_id, category, variant) = match token {
-        TokenId::Color(token) => (
-            "Color",
-            "ColorToken",
-            match token {
-                zenui_style::token::ColorToken::Background => "Background",
-                zenui_style::token::ColorToken::Surface => "Surface",
-                zenui_style::token::ColorToken::Foreground => "Foreground",
-                zenui_style::token::ColorToken::Muted => "Muted",
-                zenui_style::token::ColorToken::MutedHover => "MutedHover",
-                zenui_style::token::ColorToken::MutedPressed => "MutedPressed",
-                zenui_style::token::ColorToken::MutedForeground => "MutedForeground",
-                zenui_style::token::ColorToken::DisabledForeground => "DisabledForeground",
-                zenui_style::token::ColorToken::Border => "Border",
-                zenui_style::token::ColorToken::Input => "Input",
-                zenui_style::token::ColorToken::Primary => "Primary",
-                zenui_style::token::ColorToken::PrimaryHover => "PrimaryHover",
-                zenui_style::token::ColorToken::PrimaryPressed => "PrimaryPressed",
-                zenui_style::token::ColorToken::PrimaryForeground => "PrimaryForeground",
-                zenui_style::token::ColorToken::Destructive => "Destructive",
-                zenui_style::token::ColorToken::DestructiveHover => "DestructiveHover",
-                zenui_style::token::ColorToken::DestructiveForeground => "DestructiveForeground",
-                zenui_style::token::ColorToken::Ring => "Ring",
-                zenui_style::token::ColorToken::RingBorder => "RingBorder",
-                zenui_style::token::ColorToken::Overlay => "Overlay",
-                zenui_style::token::ColorToken::Shadow => "Shadow",
-                zenui_style::token::ColorToken::Success => "Success",
-                zenui_style::token::ColorToken::Warning => "Warning",
-                zenui_style::token::ColorToken::Info => "Info",
-            },
-        ),
+        TokenId::Color(token) => ("Color", "ColorToken", color_token_variant(token)),
         TokenId::Spacing(token) => (
             "Spacing",
             "SpacingToken",
@@ -676,36 +647,48 @@ fn length_unit_tokens(unit: zenui_style::LengthUnit) -> TokenStream {
     }
 }
 
+fn color_token_variant(token: zenui_style::token::ColorToken) -> &'static str {
+    use zenui_style::token::ColorToken;
+    match token {
+        ColorToken::Background => "Background",
+        ColorToken::Surface => "Surface",
+        ColorToken::Foreground => "Foreground",
+        ColorToken::Muted => "Muted",
+        ColorToken::MutedHover => "MutedHover",
+        ColorToken::MutedPressed => "MutedPressed",
+        ColorToken::MutedForeground => "MutedForeground",
+        ColorToken::DisabledForeground => "DisabledForeground",
+        ColorToken::Border => "Border",
+        ColorToken::Input => "Input",
+        ColorToken::Primary => "Primary",
+        ColorToken::PrimaryHover => "PrimaryHover",
+        ColorToken::PrimaryPressed => "PrimaryPressed",
+        ColorToken::PrimaryForeground => "PrimaryForeground",
+        ColorToken::Destructive => "Destructive",
+        ColorToken::DestructiveHover => "DestructiveHover",
+        ColorToken::DestructiveForeground => "DestructiveForeground",
+        ColorToken::Ring => "Ring",
+        ColorToken::RingBorder => "RingBorder",
+        ColorToken::Overlay => "Overlay",
+        ColorToken::Shadow => "Shadow",
+        ColorToken::Success => "Success",
+        ColorToken::Warning => "Warning",
+        ColorToken::Info => "Info",
+    }
+}
+
 fn color_tokens(color: zenui_style::Color) -> TokenStream {
     match color {
-        zenui_style::Color::Role(role) => {
-            let role = role_tokens(role);
-            quote! { ::zenui::style::Color::Role(::zenui::style::ColorRole::#role) }
+        zenui_style::Color::Token(token) => {
+            let variant = format_ident!("{}", color_token_variant(token));
+            quote! {
+                ::zenui::style::Color::Token(::zenui::style::token::ColorToken::#variant)
+            }
         }
         zenui_style::Color::Literal(bytes) => {
             let [red, green, blue, alpha] = bytes;
             quote! { ::zenui::style::Color::Literal([#red, #green, #blue, #alpha]) }
         }
-    }
-}
-
-fn role_tokens(role: zenui_style::ColorRole) -> TokenStream {
-    match role {
-        zenui_style::ColorRole::Surface => quote! { Surface },
-        zenui_style::ColorRole::Control => quote! { Control },
-        zenui_style::ColorRole::ControlHover => quote! { ControlHover },
-        zenui_style::ColorRole::ControlPressed => quote! { ControlPressed },
-        zenui_style::ColorRole::Accent => quote! { Accent },
-        zenui_style::ColorRole::AccentHover => quote! { AccentHover },
-        zenui_style::ColorRole::AccentPressed => quote! { AccentPressed },
-        zenui_style::ColorRole::Danger => quote! { Danger },
-        zenui_style::ColorRole::DangerHover => quote! { DangerHover },
-        zenui_style::ColorRole::TextDefault => quote! { TextDefault },
-        zenui_style::ColorRole::TextMuted => quote! { TextMuted },
-        zenui_style::ColorRole::TextInverse => quote! { TextInverse },
-        zenui_style::ColorRole::TextDisabled => quote! { TextDisabled },
-        zenui_style::ColorRole::BorderDefault => quote! { BorderDefault },
-        zenui_style::ColorRole::BorderAccent => quote! { BorderAccent },
     }
 }
 
@@ -1756,7 +1739,7 @@ mod tests {
             message.contains("style:color expects a Color, not a string literal"),
             "{message}"
         );
-        assert!(message.contains("Color::Role"), "{message}");
+        assert!(message.contains("Color::Token"), "{message}");
         assert!(!message.contains("plan.rs"), "{message}");
     }
 
