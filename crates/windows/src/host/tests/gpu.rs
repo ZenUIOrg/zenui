@@ -1541,3 +1541,66 @@ fn scene_building_defers_row_window_factories_to_the_structure_turn() {
         "the input scene follows the requested offset"
     );
 }
+
+#[test]
+fn an_unchanged_frame_skips_the_present() {
+    let mut host = open_host();
+    host.render().expect("the first frame");
+    let before = host.counters;
+    host.render().expect("the idle frame");
+    assert!(
+        host.counters.scene_builds > before.scene_builds,
+        "the scene is rebuilt from the cached snapshot"
+    );
+    assert_eq!(
+        host.counters.presents, before.presents,
+        "an unchanged frame rebuilds no records and presents nothing"
+    );
+    assert!(
+        !host.windows.get(MAIN).expect("window").paint_requested,
+        "the idle frame leaves no pending paint"
+    );
+}
+
+#[test]
+fn damage_marks_and_clears_the_system_update_region() {
+    let mut host = open_host();
+    host.render().expect("the first frame");
+    let hwnd = host.hwnd(MAIN).expect("a live window");
+    assert!(
+        !host.windows.get(MAIN).expect("window").paint_region,
+        "a presented frame leaves no pending mark"
+    );
+
+    host.runtime
+        .focus("What needs to be done?")
+        .expect("focus the draft");
+    host.runtime
+        .input("What needs to be done?", "A")
+        .expect("type into the draft");
+    // 被跳过的呈现保留 damage，并按 damage 标记系统更新区域。隐藏窗口
+    // 不维护可读的系统更新区域，测试读取宿主交给 `InvalidateRect` 的矩形。
+    host.forced_surface_statuses
+        .push_back(wgpu::CurrentSurfaceTexture::Timeout);
+    host.render().expect("a skipped present is not an error");
+    let window = host.windows.get(MAIN).expect("window");
+    let marked = window
+        .last_paint_region
+        .expect("the skipped frame marks the damage region");
+    assert!(
+        marked.right > marked.left && marked.bottom > marked.top,
+        "the marked region is non-empty: {marked:?}"
+    );
+    let (width, height) = client_size(hwnd).expect("client size");
+    assert!(
+        marked.right - marked.left < width as i32 || marked.bottom - marked.top < height as i32,
+        "a local edit does not mark the whole client: {marked:?}"
+    );
+    assert!(window.paint_region && window.paint_requested);
+
+    // 重试成功呈现当前完整帧，并清除标记的区域。
+    host.render().expect("the retry presents the pending frame");
+    let window = host.windows.get(MAIN).expect("window");
+    assert!(!window.paint_region, "a successful present clears the mark");
+    assert!(!window.paint_requested);
+}

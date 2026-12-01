@@ -11,8 +11,8 @@
     "profile": "release",
     "fonts": "system-default"
   },
-  "git": "cec07df92d89-dirty",
-  "recorded_unix_seconds": 1795827325,
+  "git": "1911e606d8b0-dirty",
+  "recorded_unix_seconds": 1796113114,
   "noise": {
     "warn": 0.1,
     "fail": 0.15
@@ -20,12 +20,15 @@
   "limits": {
     "allocations": 260,
     "bindings_evaluated": 4,
+    "damage_area": 57600,
+    "damage_elements": 8,
     "delta_full_roots": 0,
     "layout_full_rebuilds": 0,
     "layout_nodes_recomputed": 8,
     "layout_roots": 1,
     "memo_recomputed": 4,
     "mounted_nodes_growth": 0,
+    "paint_elements_rebuilt": 16,
     "revision_advanced": 1,
     "scene_builds": 1,
     "scene_elements": 16,
@@ -37,10 +40,12 @@
     "windows_unchanged": 2
   },
   "measured": {
-    "allocations": 235,
+    "allocations": 209,
     "appearance_changed_turns": 0,
     "bindings_evaluated": 1,
     "changed_turns": 1,
+    "damage_area": 27000,
+    "damage_elements": 3,
     "delta_full_roots": 0,
     "layout_full_rebuilds": 0,
     "layout_nodes_recomputed": 3,
@@ -48,26 +53,29 @@
     "memo_recomputed": 1,
     "mounted_nodes": 23,
     "mounted_nodes_growth": 0,
+    "paint_elements_rebuilt": 1,
     "revision_advanced": 1,
     "scene_builds": 1,
     "scene_elements": 4,
     "snapshot_nodes_changed": 3,
+    "snapshot_nodes_copied": 3,
     "snapshot_nodes_inserted": 0,
     "snapshot_nodes_rebuilt": 3,
     "snapshot_nodes_removed": 0,
     "snapshot_roots_built": 1,
+    "snapshot_subtrees_reused": 2,
     "unchanged_window_snapshot_builds": 0,
     "windows_revised": 1,
     "windows_unchanged": 2
   },
   "timing_ns": {
     "samples": 51,
-    "median_ns": 8971000,
-    "p50_ns": 8971000,
-    "p95_ns": 11664500,
-    "min_ns": 7714700,
-    "fast_ns": 8041520,
+    "median_ns": 4054000,
+    "p50_ns": 4054000,
+    "p95_ns": 6116800,
+    "min_ns": 3607100,
+    "fast_ns": 3719900,
     "repeats": 128
   },
-  "clock_ns": 3332500
+  "clock_ns": 2065200
 }

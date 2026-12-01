@@ -13,6 +13,7 @@ use vello_gpu::{
 use wgpu::{CommandEncoder, Device, Queue, TextureFormat, TextureView};
 use zenui_style::{Color, ColorRole};
 
+use crate::paint::{PaintCache, PaintStats};
 use crate::scene::Scene;
 
 /// Windows 高对比度主题的系统颜色；RGBA 字节，alpha 为 255。
@@ -323,15 +324,45 @@ impl GpuRenderer {
     }
 
     /// 把场景编码进 `encoder`；调用方负责提交。
+    ///
+    /// 使用一次性记录缓存：本次调用重建全部记录并编码完整帧，不保留状态。
+    /// 需要跨帧复用记录时使用 [`GpuRenderer::render_prepared`]。
     pub fn render(
         &mut self,
         scene: &Scene,
         target: &TextureView,
         encoder: &mut CommandEncoder,
     ) -> Result<(), RenderError> {
+        let mut paint = PaintCache::new();
+        self.render_prepared(scene, &mut paint, target, encoder)
+            .map(|_| ())
+    }
+
+    /// 用窗口保留的绘制记录编码完整帧；返回本帧的绘制计数。
+    ///
+    /// 调用方通常先 [`PaintCache::prepare`] 检查 damage 并调度重绘，再调用
+    /// 这里编码；同一份场景重复准备不会重建记录。呈现仍是完整帧：记录覆盖
+    /// 场景的全部可见元素，不依赖上一帧后备缓冲。
+    pub fn render_prepared(
+        &mut self,
+        scene: &Scene,
+        paint: &mut PaintCache,
+        target: &TextureView,
+        encoder: &mut CommandEncoder,
+    ) -> Result<PaintStats, RenderError> {
         let palette = self.palette;
+        let stats = paint.prepare(scene, palette);
+        let frame = paint.frame().ok_or_else(|| RenderError::Render {
+            message: String::from("the paint cache has no prepared frame"),
+        })?;
         let mut vello_scene = vello_gpu::Scene::new(self.config.width, self.config.height);
-        crate::paint::paint(scene, &mut vello_scene, &mut self.resources, palette)?;
+        crate::paint::encode(
+            frame,
+            scene.viewport().scale(),
+            palette,
+            &mut vello_scene,
+            &mut self.resources,
+        )?;
         let mut options = RenderOptions::default();
         options.target_init = TargetInit::Clear(ClearSettings::Viewport {
             color: crate::paint::color(palette.background),
@@ -350,7 +381,8 @@ impl GpuRenderer {
             )
             .map_err(|error| RenderError::Render {
                 message: error.to_string(),
-            })
+            })?;
+        Ok(stats)
     }
 }
 

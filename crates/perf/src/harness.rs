@@ -8,7 +8,10 @@ use std::io;
 use std::time::{Duration, Instant};
 
 use crate::zenui::prelude::*;
-use zenui_render::{InteractionPaths, LayoutStats, Scene, SceneCache, SceneEnv, Viewport};
+use zenui_render::{
+    InteractionPaths, LayoutStats, PaintCache, PaintStats, RenderPalette, Scene, SceneCache,
+    SceneEnv, Viewport,
+};
 
 use crate::alloc;
 
@@ -182,9 +185,26 @@ pub struct WindowHarness {
     env: SceneEnv,
     paths: InteractionPaths,
     cache: SceneCache,
+    /// 模拟呈现的保留绘制记录；场景构建后准备并立即提交，计数随 turn 返回。
+    paint: PaintCache,
     scene_enabled: bool,
     last_revision: u64,
     last_scene_revision: u64,
+}
+
+/// 与宿主一致的外观调色板；高对比度不进入性能负载。
+pub fn palette_of(snapshot: &PresentationSnapshot) -> RenderPalette {
+    match snapshot.appearance() {
+        Appearance::Dark => RenderPalette::dark(),
+        Appearance::Light => RenderPalette::light(),
+    }
+}
+
+/// 一次场景构建与绘制准备的计数。
+struct SceneSample {
+    elements: usize,
+    layout: LayoutStats,
+    paint: PaintStats,
 }
 
 impl WindowHarness {
@@ -203,6 +223,7 @@ impl WindowHarness {
             env: SceneEnv::default(),
             paths: InteractionPaths::default(),
             cache: SceneCache::new(),
+            paint: PaintCache::new(),
             scene_enabled,
             last_revision,
             last_scene_revision: 0,
@@ -247,8 +268,11 @@ impl WindowHarness {
         Ok(())
     }
 
-    /// 用发布单位构建场景；delta 驱动保留布局，计数随场景返回。
-    fn build_scene(&mut self, update: &PresentationUpdate) -> PerfResult<(usize, LayoutStats)> {
+    /// 用发布单位构建场景并模拟一次呈现；damage 与计数随场景返回。
+    ///
+    /// 性能负载把每次场景构建都当作一次成功呈现：准备绘制记录后立即提交，
+    /// 下一次构建相对它产出 damage。被跳过帧的宿主路径不在这里模拟。
+    fn build_scene(&mut self, update: &PresentationUpdate) -> PerfResult<SceneSample> {
         let scene = Scene::build_cached_with_delta(
             update.snapshot(),
             update.delta(),
@@ -258,8 +282,14 @@ impl WindowHarness {
             &mut self.cache,
         )
         .map_err(|error| fail(error.to_string()))?;
+        let paint = self.paint.prepare(&scene, palette_of(update.snapshot()));
+        self.paint.commit();
         self.last_scene_revision = update.snapshot().revision();
-        Ok((scene.elements().len(), scene.layout_stats()))
+        Ok(SceneSample {
+            elements: scene.elements().len(),
+            layout: scene.layout_stats(),
+            paint,
+        })
     }
 
     /// 测一个完整 turn；`action` 内只做用户动作。
@@ -281,10 +311,12 @@ impl WindowHarness {
             .map_err(|error| fail(error.to_string()))?;
         let mut scene_elements = 0;
         let mut layout_stats = LayoutStats::default();
+        let mut paint_stats = PaintStats::default();
         if self.scene_enabled && update.snapshot().revision() != self.last_scene_revision {
-            let (elements, stats) = self.build_scene(&update)?;
-            scene_elements = elements;
-            layout_stats = stats;
+            let sample = self.build_scene(&update)?;
+            scene_elements = sample.elements;
+            layout_stats = sample.layout;
+            paint_stats = sample.paint;
         }
 
         let elapsed = started.elapsed();
@@ -343,6 +375,17 @@ impl WindowHarness {
             "layout_full_rebuilds",
             u64::from(layout_stats.full_rebuilds()),
         );
+        put(
+            &mut counters,
+            "paint_elements_rebuilt",
+            paint_stats.elements_rebuilt(),
+        );
+        put(
+            &mut counters,
+            "damage_elements",
+            paint_stats.damaged_elements(),
+        );
+        put(&mut counters, "damage_area", paint_stats.damage_area());
         delta_stats(&mut counters, &update, previous_revision);
 
         self.last_revision = update.snapshot().revision();
@@ -366,6 +409,8 @@ impl WindowHarness {
         )
         .map_err(|error| fail(error.to_string()))?;
         let layout_stats = scene.layout_stats();
+        let paint_stats = self.paint.prepare(&scene, palette_of(&snapshot));
+        self.paint.commit();
         let elapsed = started.elapsed();
         let mut counters = Counters::new();
         put(&mut counters, "scene_builds", 1);
@@ -386,6 +431,17 @@ impl WindowHarness {
         );
         put(
             &mut counters,
+            "paint_elements_rebuilt",
+            paint_stats.elements_rebuilt(),
+        );
+        put(
+            &mut counters,
+            "damage_elements",
+            paint_stats.damaged_elements(),
+        );
+        put(&mut counters, "damage_area", paint_stats.damage_area());
+        put(
+            &mut counters,
             "allocations",
             alloc::allocations().saturating_sub(allocations_before),
         );
@@ -404,6 +460,7 @@ impl WindowHarness {
 struct MultiWindowState {
     window: WindowCtx,
     cache: SceneCache,
+    paint: PaintCache,
     revision: u64,
     scene_revision: u64,
 }
@@ -430,8 +487,9 @@ impl MultiWindowHarness {
                 .map_err(|error| fail(error.to_string()))?;
             let revision = update.snapshot().revision();
             let mut cache = SceneCache::new();
+            let mut paint = PaintCache::new();
             if scene_enabled {
-                Scene::build_cached(
+                let scene = Scene::build_cached(
                     update.snapshot(),
                     viewport,
                     &SceneEnv::default(),
@@ -439,10 +497,13 @@ impl MultiWindowHarness {
                     &mut cache,
                 )
                 .map_err(|error| fail(error.to_string()))?;
+                paint.prepare(&scene, palette_of(update.snapshot()));
+                paint.commit();
             }
             states.push(MultiWindowState {
                 window,
                 cache,
+                paint,
                 revision,
                 scene_revision: revision,
             });
@@ -481,6 +542,9 @@ impl MultiWindowHarness {
         let mut layout_roots = 0_u64;
         let mut full_roots = 0_u64;
         let mut appearance = 0_u64;
+        let mut paint_rebuilt = 0_u64;
+        let mut damage_elements = 0_u64;
+        let mut damage_area = 0_u64;
 
         for state in &mut self.windows {
             let update = self
@@ -513,12 +577,17 @@ impl MultiWindowHarness {
                     &mut state.cache,
                 )
                 .map_err(|error| fail(error.to_string()))?;
+                let paint = state.paint.prepare(&scene, palette_of(update.snapshot()));
+                state.paint.commit();
                 state.scene_revision = revision;
                 scene_builds += 1;
                 scene_elements = scene_elements.saturating_add(scene.elements().len() as u64);
                 layout_nodes = layout_nodes.saturating_add(scene.layout_stats().nodes_recomputed());
                 layout_full =
                     layout_full.saturating_add(u64::from(scene.layout_stats().full_rebuilds()));
+                paint_rebuilt = paint_rebuilt.saturating_add(paint.elements_rebuilt());
+                damage_elements = damage_elements.saturating_add(paint.damaged_elements());
+                damage_area = damage_area.saturating_add(paint.damage_area());
             }
         }
 
@@ -569,6 +638,9 @@ impl MultiWindowHarness {
         put(&mut counters, "scene_elements", scene_elements);
         put(&mut counters, "layout_nodes_recomputed", layout_nodes);
         put(&mut counters, "layout_full_rebuilds", layout_full);
+        put(&mut counters, "paint_elements_rebuilt", paint_rebuilt);
+        put(&mut counters, "damage_elements", damage_elements);
+        put(&mut counters, "damage_area", damage_area);
         put(&mut counters, "snapshot_nodes_changed", nodes_changed);
         put(&mut counters, "snapshot_nodes_inserted", nodes_inserted);
         put(&mut counters, "snapshot_nodes_removed", nodes_removed);

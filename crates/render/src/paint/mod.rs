@@ -1,9 +1,13 @@
-//! 场景绘制入口：把 [`Scene`] 的背景、边框、文本与滚动条编码进 `vello_gpu::Scene`。
+//! 场景绘制入口：把保留的绘制记录编码进 `vello_gpu::Scene`。
 //!
-//! 绘制只读取场景的公开几何与解析样式；滚动条几何同时供宿主命中测试使用。
+//! 编码始终产出完整帧：记录保存未平移内容坐标，这里按帧的滚动偏移平移一次
+//! （ADR-0010）。记录重建与 damage 的产出在 [`records`]；滚动条几何同时供
+//! 宿主命中测试使用。
 
+mod records;
 mod scrollbar;
 
+pub use records::{PaintCache, PaintStats};
 pub use scrollbar::Scrollbar;
 
 use vello_gpu::color::{AlphaColor, Srgb};
@@ -11,28 +15,27 @@ use vello_gpu::kurbo::{Rect as KurboRect, RoundedRect, Shape, Stroke};
 
 use crate::gpu::{RenderError, RenderPalette, resolve_color};
 use crate::layout::geometry::Rect;
-use crate::scene::{DecorationKind, ResolvedStyle, Scene, SceneElement, TextRun, Visual};
+use crate::scene::{DecorationKind, PaintElement, ResolvedStyle, TextRun, Visual, translated};
 
+use self::records::PaintFrame;
 use self::scrollbar::RADIUS;
 
-pub(crate) fn paint(
-    scene: &Scene,
+pub(crate) fn encode(
+    frame: &PaintFrame,
+    scale: f32,
+    palette: RenderPalette,
     target: &mut vello_gpu::Scene,
     resources: &mut vello_gpu::Resources,
-    palette: RenderPalette,
 ) -> Result<(), RenderError> {
-    let scale = scene.viewport().scale();
-    for element in scene.visible_elements() {
-        let logical = element.rect();
+    let offset = frame.offset;
+    for element in &frame.elements {
+        let logical = translated(element.rect, offset);
         let rect = physical_rect(logical, scale);
-        let style = element.resolved_style();
+        let style = element.resolved;
         paint_background(target, rect, element, style, palette, scale);
-        paint_border(target, rect, element.visual(), style, palette, scale);
-        for decoration in scene.decorations() {
-            if decoration.node() != element.id() {
-                continue;
-            }
-            let paint = match decoration.kind() {
+        paint_border(target, rect, element.visual, style, palette, scale);
+        for (kind, decoration) in &element.decorations {
+            let paint = match kind {
                 DecorationKind::Selection => Some(palette.selection),
                 DecorationKind::PreeditUnderline => Some(palette.accent),
                 DecorationKind::Caret => None,
@@ -40,15 +43,15 @@ pub(crate) fn paint(
             if let Some(paint) = paint {
                 fill(
                     target,
-                    physical_rect(decoration.rect(), scale),
+                    physical_rect(translated(*decoration, offset), scale),
                     with_opacity(paint, style.opacity()),
                 );
             }
         }
-        if !element.text().is_empty() {
-            let intrinsic = if element.disabled() {
+        if !element.text.is_empty() {
+            let intrinsic = if element.disabled {
                 palette.text_disabled
-            } else if matches!(element.visual(), Visual::Button { pressed: true }) {
+            } else if matches!(element.visual, Visual::Button { pressed: true }) {
                 palette.text_inverse
             } else {
                 palette.text
@@ -57,26 +60,23 @@ pub(crate) fn paint(
                 .text_color()
                 .map_or(intrinsic, |color| resolve_color(color, palette));
             target.set_paint(color(with_opacity(paint, style.opacity())));
-            for run in element.text() {
-                glyphs(target, resources, run, scale)?;
+            for run in &element.text {
+                glyphs(target, resources, run, offset, scale)?;
             }
         }
     }
-    if scene.caret_visible() {
-        for decoration in scene.decorations() {
-            if decoration.kind() == DecorationKind::Caret {
-                let opacity = scene
-                    .node(decoration.node())
-                    .map_or(1.0, |element| element.resolved_style().opacity());
+    if frame.caret_visible {
+        for element in &frame.elements {
+            if let Some(caret) = element.caret {
                 fill(
                     target,
-                    physical_rect(decoration.rect(), scale),
-                    with_opacity(palette.caret, opacity),
+                    physical_rect(translated(caret, offset), scale),
+                    with_opacity(palette.caret, element.resolved.opacity()),
                 );
             }
         }
     }
-    if let Some(bar) = scene.scrollbar() {
+    if let Some(bar) = frame.scrollbar {
         paint_scrollbar(target, bar, scale, palette);
     }
     Ok(())
@@ -101,15 +101,15 @@ fn paint_scrollbar(
 fn paint_background(
     target: &mut vello_gpu::Scene,
     rect: KurboRect,
-    element: &SceneElement,
+    element: &PaintElement,
     style: ResolvedStyle,
     palette: RenderPalette,
     scale: f32,
 ) {
-    let visual = element.visual();
-    let control = if element.pointer_pressed() {
+    let visual = element.visual;
+    let control = if element.pointer_pressed {
         palette.control_pressed
-    } else if element.hovered() {
+    } else if element.hovered {
         palette.control_hover
     } else {
         palette.control
@@ -117,9 +117,9 @@ fn paint_background(
     let intrinsic = match visual {
         Visual::Container => Some(palette.surface),
         Visual::Text => None,
-        Visual::Button { pressed: true } => Some(if element.pointer_pressed() {
+        Visual::Button { pressed: true } => Some(if element.pointer_pressed {
             palette.accent_pressed
-        } else if element.hovered() {
+        } else if element.hovered {
             palette.accent_hover
         } else {
             palette.accent
@@ -176,12 +176,14 @@ fn glyphs(
     target: &mut vello_gpu::Scene,
     resources: &mut vello_gpu::Resources,
     run: &TextRun,
+    offset: i32,
     scale: f32,
 ) -> Result<(), RenderError> {
+    let dy = -(offset as f32);
     let glyphs = run.glyphs().iter().map(|glyph| glifo::Glyph {
         id: glyph.id,
         x: glyph.x * scale,
-        y: glyph.y * scale,
+        y: (glyph.y + dy) * scale,
     });
     target
         .glyph_run(resources, run.font())

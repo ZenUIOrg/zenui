@@ -15,8 +15,8 @@ use windows::Win32::Foundation::{
 use windows::Win32::Graphics::Gdi::{
     BeginPaint, COLOR_BTNFACE, COLOR_BTNHIGHLIGHT, COLOR_BTNSHADOW, COLOR_GRAYTEXT,
     COLOR_HIGHLIGHT, COLOR_HIGHLIGHTTEXT, COLOR_WINDOW, COLOR_WINDOWFRAME, COLOR_WINDOWTEXT,
-    ClientToScreen, EndPaint, GetSysColor, PAINTSTRUCT, SYS_COLOR_INDEX, ScreenToClient,
-    ValidateRect,
+    ClientToScreen, EndPaint, GetSysColor, InvalidateRect, PAINTSTRUCT, SYS_COLOR_INDEX,
+    ScreenToClient, ValidateRect,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Registry::{HKEY_CURRENT_USER, RRF_RT_REG_DWORD, RegGetValueW};
@@ -76,9 +76,9 @@ use crate::file_dialog::NativeFileDialog;
 use crate::ole::{OleApartment, OleError};
 use crate::shortcuts::{EditorAction, accelerator_is_shadowed, editor_shortcut};
 use zenui_render::{
-    GpuRenderer, HighContrastColors, InteractionPaths, Point, Rect, RenderPalette,
-    RenderTargetConfig, Scene, SceneCache, SceneEnv, SceneRowBand, Scrollbar, TextAssets, Viewport,
-    Visual, wgpu,
+    GpuRenderer, HighContrastColors, InteractionPaths, PaintCache, PaintStats, Point, Rect,
+    RenderPalette, RenderTargetConfig, Scene, SceneCache, SceneEnv, SceneRowBand, Scrollbar,
+    TextAssets, Viewport, Visual, wgpu,
 };
 
 pub mod accessibility;
@@ -449,6 +449,17 @@ struct WindowHost {
     /// 只有成功呈现才清除；`Timeout` / `Occluded` / `Lost` 与零尺寸保留它，
     /// 下一次绘制重试同一份 damage。
     paint_requested: bool,
+    /// 每窗口保留的绘制记录；成功呈现才推进基线，damage 由它相对新场景产出。
+    paint: PaintCache,
+    /// 本窗口的系统更新区域是否由 damage 标记；成功呈现后清除。
+    ///
+    /// 跳过呈现时保留标记，OS 会重新投递 `WM_PAINT` 让重绘重试；已经标记
+    /// 的窗口不重复调用 `InvalidateRect`，避免失败重试形成消息循环。
+    paint_region: bool,
+    /// 测试期最近一次交给 `InvalidateRect` 的物理矩形；隐藏窗口不跟踪
+    /// 系统更新区域，测试改读这份记录验证调度范围。
+    #[cfg(test)]
+    last_paint_region: Option<RECT>,
     /// 最近一次构建的呈现快照；未变化的窗口跳过重绘。
     ///
     /// 场景构建发生在获取 surface 图像之前，所以跳过的帧可能让这里比屏幕上
