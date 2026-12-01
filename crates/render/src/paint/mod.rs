@@ -190,29 +190,22 @@ fn paint_border(
         }
     };
     let extent = f64::from(scale);
+    // 先画满宽的上下边，再在两者之间画左右边，角部不会因半透明填充叠加而变深。
+    let inner_top = rect.y0 + f64::from(top) * extent;
+    let inner_bottom = rect.y1 - f64::from(bottom) * extent;
+    band(KurboRect::new(rect.x0, rect.y0, rect.x1, inner_top));
+    band(KurboRect::new(rect.x0, inner_bottom, rect.x1, rect.y1));
     band(KurboRect::new(
         rect.x0,
-        rect.y0,
-        rect.x1,
-        rect.y0 + f64::from(top) * extent,
+        inner_top,
+        rect.x0 + f64::from(left) * extent,
+        inner_bottom,
     ));
     band(KurboRect::new(
         rect.x1 - f64::from(right) * extent,
-        rect.y0,
+        inner_top,
         rect.x1,
-        rect.y1,
-    ));
-    band(KurboRect::new(
-        rect.x0,
-        rect.y1 - f64::from(bottom) * extent,
-        rect.x1,
-        rect.y1,
-    ));
-    band(KurboRect::new(
-        rect.x0,
-        rect.y0,
-        rect.x0 + f64::from(left) * extent,
-        rect.y1,
+        inner_bottom,
     ));
 }
 
