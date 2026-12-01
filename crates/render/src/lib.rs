@@ -15,9 +15,12 @@
 //! runtime、host、windows 或 facade；`scene` 是替换渲染后端的 seam。
 //!
 //! 模块按职责拆分：`layout` 是 Taffy 布局与几何，`text` 是整形与测量，
-//! `assets` 是应用文本资产，`scene` 是场景构建与交互环境，`paint` 是绘制
-//! 入口与滚动条几何，`gpu` 是 wgpu/vello 设备与渲染器。公共类型在 crate 根
-//! re-export；`gpu` 是唯一公开子模块。
+//! `assets` 是应用文本资产，`scene` 是场景构建、层叠顺序与交互环境，`paint`
+//! 是绘制入口与滚动条几何，`gpu` 是 wgpu/vello 设备与渲染器。公共类型在
+//! crate 根 re-export；`gpu` 是唯一公开子模块。
+//!
+//! 场景元素按绘制顺序排列：同级按 `z-index` 排序，页面内容层之后是窗口
+//! overlay 层；命中反向扫描同一顺序。辅助功能树仍按快照逻辑顺序发布。
 
 #![forbid(unsafe_code)]
 #![deny(missing_docs)]
@@ -44,7 +47,7 @@ pub use parley::FontData;
 pub use scene::{
     Damage, Decoration, DecorationKind, InteractionPaths, LayoutStats, PositionedGlyph,
     PresentationApply, PresentationView, ResolvedStyle, Scene, SceneCache, SceneElement, SceneEnv,
-    SceneError, SceneKey, SceneRowBand, TextRun, Visual,
+    SceneError, SceneKey, SceneLayer, SceneRowBand, TextRun, Visual,
 };
 pub use wgpu;
 pub use zenui_style::theme::Theme;

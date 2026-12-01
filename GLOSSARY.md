@@ -268,6 +268,18 @@ _Avoid_: item height, row extent
 `zenui-render` 根据 presentation snapshot 产出的布局几何、文本 run 与绘制指令；与 GPU 后端无关。
 _Avoid_: display list, frame
 
+**Paint order**:
+场景元素的最终绘制顺序：逻辑树的递归先序，同级按 `z-index` 升序、同值按声明顺序，子树保持连续；页面内容层在前，窗口 overlay 层在后。绘制、命中、damage 与视口剔除使用同一顺序；辅助功能树不读取它，仍按快照逻辑顺序发布。
+_Avoid_: z order (when meaning the whole sequence), DOM order
+
+**Stacking context**:
+声明 `z-index` 的元素建立的局部层叠单元：它的子树作为一个绘制单元出现在该元素的槽位，内部 `z-index` 只在该单元内排序，不会把单元抬到父级的下一个兄弟之上。未声明 `z-index` 的子树同样连续，但留在同级 0 层；绝对定位本身不建立层叠上下文。
+_Avoid_: layer, z group
+
+**Overlay layer**:
+窗口级顶层层叠上下文：被 `SceneEnv::with_overlay_roots` 标记的根及其整棵子树在逻辑树中保持位置与辅助功能顺序，但绘制在页面内容之后、命中在页面内容之前。层内按 `z-index` 与快照逻辑顺序排序；页面内容的 `z-index` 不越过层边界。当前没有 overlay intrinsic 与锚点放置。
+_Avoid_: popup window, top layer (when meaning OS surfaces)
+
 **Viewport**:
 一次场景构建使用的逻辑视口尺寸与 Window scale；布局始终使用逻辑像素。
 _Avoid_: screen size, resolution

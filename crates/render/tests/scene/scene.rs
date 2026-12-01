@@ -175,7 +175,10 @@ fn the_todo_snapshot_lays_out_non_zero_ordered_boxes() {
 
     let expected: Vec<NodeId> = snapshot.elements().map(SnapshotElement::id).collect();
     let actual: Vec<NodeId> = scene.elements().iter().map(SceneElement::id).collect();
-    assert_eq!(actual, expected, "the scene keeps committed pre-order");
+    assert_eq!(
+        actual, expected,
+        "without z-index the scene keeps committed pre-order"
+    );
 
     // 窗口化 For 的 spacer 在窗口恰好覆盖全部行时高度为零，这是声明范围的一部分。
     let spacers: Vec<NodeId> = snapshot

@@ -10,11 +10,13 @@ use zenui_style::theme::Theme;
 
 /// 宿主拥有的呈现环境；不属于 presentation snapshot。
 ///
-/// `Default` 表示没有指针、指针输入方式，滚动偏移为 0，文本缩放 100%：
-/// hover、active 与 drag-over 都不命中，主题为浅色外观。滚动偏移是每个窗口
-/// activation 持续的呈现状态，不随指针瞬态清除。文本缩放只影响文本与由字号
-/// 派生的几何，不改变显示 DPI。主题既提供 class token 的解析值，也派生场景
-/// 绘制调色板；它不驱动 `dark:` 条件，后者仍读取快照外观。
+/// `Default` 表示没有指针、指针输入方式，滚动偏移为 0，文本缩放 100%，
+/// 没有 overlay 根：hover、active 与 drag-over 都不命中，主题为浅色外观。
+/// 滚动偏移是每个窗口 activation 持续的呈现状态，不随指针瞬态清除。文本
+/// 缩放只影响文本与由字号派生的几何，不改变显示 DPI。主题既提供 class
+/// token 的解析值，也派生场景绘制调色板；它不驱动 `dark:` 条件，后者仍
+/// 读取快照外观。overlay 根是窗口级层叠输入：被标记的整棵子树绘制在页面
+/// 内容之后、命中在页面内容之前，但在逻辑树中的位置与辅助功能顺序不变。
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SceneEnv {
     hovered: Option<NodeId>,
@@ -25,6 +27,7 @@ pub struct SceneEnv {
     text_scale_percent: u16,
     high_contrast: bool,
     env_generation: u64,
+    overlay_roots: Arc<[NodeId]>,
     theme: Theme,
 }
 
@@ -39,6 +42,7 @@ impl Default for SceneEnv {
             text_scale_percent: 100,
             high_contrast: false,
             env_generation: 0,
+            overlay_roots: Arc::default(),
             theme: Theme::light(),
         }
     }
@@ -95,6 +99,24 @@ impl SceneEnv {
     pub fn with_theme(mut self, theme: Theme) -> Self {
         self.theme = theme;
         self
+    }
+
+    /// 提升到窗口 overlay 层的根元素；整棵子树随根进入该层。
+    ///
+    /// 这些元素仍在快照的逻辑树中，布局、Node ID 与辅助功能顺序不变，只有
+    /// 绘制与命中顺序被提升。overlay 根按 `z-index` 与快照逻辑顺序排列，
+    /// 已提升根内部的嵌套标记不再单独提升；页面内容层的 z 值不会越过层
+    /// 边界。这里是窗口层的场景入口：当前没有 overlay intrinsic，宿主或
+    /// 探针直接给出根集合，锚点放置不在本层。根集合是环境输入，变化时宿主
+    /// 应与其它环境变化一样推进 [`SceneEnv::with_env_generation`]。
+    pub fn with_overlay_roots(mut self, roots: impl Into<Arc<[NodeId]>>) -> Self {
+        self.overlay_roots = roots.into();
+        self
+    }
+
+    /// 提升到窗口 overlay 层的根元素。
+    pub fn overlay_roots(&self) -> &[NodeId] {
+        &self.overlay_roots
     }
 
     /// 当前悬停的节点。
