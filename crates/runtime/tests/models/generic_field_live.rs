@@ -1,6 +1,6 @@
 #![allow(dead_code, unused_braces)]
 
-//! #398 回归：通用行 `Field` 在已挂载绑定上是活读源。
+//! 回归：通用行 `Field` 在已挂载绑定上是活读源。
 //!
 //! 覆盖：`store.update` 到达已挂载的文本输入且不重挂载；`on:input` 的等值
 //! 写入结算编辑器；同一 turn 内、Backspace/Delete 默认编辑派发之前的

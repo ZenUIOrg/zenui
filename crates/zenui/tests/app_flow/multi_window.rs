@@ -1072,7 +1072,7 @@ fn FaultingBlurWindow(slot: Rc<RefCell<Option<Signal<i32>>>>) -> MountResult<Mou
     }
 }
 
-/// #405：blur 的 typed flush 错误必须进入报告，而不是作为 `WindowError` 返回。
+/// blur 的 typed flush 错误必须进入报告，而不是作为 `WindowError` 返回。
 #[test]
 fn a_blur_flush_fault_is_reported_and_the_window_stays_usable() {
     let slot: Rc<RefCell<Option<Signal<i32>>>> = Rc::new(RefCell::new(None));
@@ -1581,8 +1581,7 @@ fn a_single_control_focus_previous_in_reports_the_kept_frame_its_finalize_publis
 }
 
 /// 处理器排队的窗口请求是公开的“turn 后按 FIFO 结算”通道：请求在 turn
-/// 内不运行 factory，`apply_window_requests` 按入队顺序依次显示。#408 用
-/// 它替代直接设置 `state.phase` 的 fake-FIFO 用例。
+/// 内不运行 factory，`apply_window_requests` 按入队顺序依次显示。这条通道替代直接设置 `state.phase` 的 fake-FIFO 用例。
 #[component]
 fn WindowQueueHost(window: WindowCtx) -> MountResult<MountPlan> {
     view! {

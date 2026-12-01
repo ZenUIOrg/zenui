@@ -1,6 +1,6 @@
 //! 通用行模型的门禁：第二个非 Todo 模型只经公开 `zenui_core::model` API 运行。
 //!
-//! 覆盖 ticket #337 的验收：第二个模型、RowId 身份、精确 ChangeSet、候选行
+//! 验收：第二个模型、RowId 身份、精确 ChangeSet、候选行
 //! 过滤投影、相等写入与删除后重建。
 
 use std::panic::AssertUnwindSafe;

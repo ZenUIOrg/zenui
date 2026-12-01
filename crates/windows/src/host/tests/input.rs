@@ -2698,7 +2698,7 @@ fn a_reveal_that_moves_the_offset_resets_the_wheel_residue() {
     });
 
     // 把草稿输入滚出视口后再聚焦：显露会把它拉回顶部并改变偏移。
-    // runtime 的 reveal 上报在 #345 接入；这里直接置位宿主标志，
+    // 这里直接置位宿主标志，
     // 验证两遍协议本身。
     with_main(&mut host, |_host, window| {
         window.scroll_offset = 400;

@@ -1,6 +1,6 @@
 #![allow(unused_braces)]
 
-//! #340 验收：flush step 0 quarantine、结构提交失败与 `PendingChanges` 累计。
+//! 验收：flush step 0 quarantine、结构提交失败与 `PendingChanges` 累计。
 //!
 //! 观察点全部来自公开 UI/runtime：行 memo 的求值计数、存活资源数量、文本与
 //! 焦点结算；不直接读取内部隔离集合。
@@ -1283,7 +1283,7 @@ fn a_membership_change_stays_quarantined_across_a_failed_structure_retry() {
     );
 }
 
-/// 行卸载时用户值 `Drop` panic：释放批次收敛 panic（#399），刷新继续完成
+/// 行卸载时用户值 `Drop` panic：释放批次收敛 panic，刷新继续完成
 /// 值阶段，删除清理与字段写入历史在同一个 turn 结算。
 ///
 /// 宿主在 `For` 外保留一个绑定同一行的编辑器；行卸载后该编辑器在值阶段

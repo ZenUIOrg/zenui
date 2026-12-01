@@ -1,6 +1,6 @@
 #![allow(unused_braces)]
 
-//! #405：运行时开发诊断在产生时记录窗口归属。
+//! 运行时开发诊断在产生时记录窗口归属。
 //!
 //! 原生宿主的真实 turn 由 `crates/windows/src/host.rs` 覆盖；这里用 headless
 //! Runtime 固定 `show` 挂载与 `close_window` 释放 owner 的归属，并验证显式

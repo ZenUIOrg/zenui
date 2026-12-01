@@ -120,7 +120,7 @@ evidence: evidence/     # 有截图/日志时填写
 
 `docs/check-allowlist.json` 的每条例外必须包含 `rule`、`path`、`reason`、`owner`、`expires`。缺少 `reason` 或 `expires` 的例外直接失败；到期后必须清理或修复。
 
-公共项 rustdoc 覆盖仍是迁移期债务：`check-docs` 对未启用 `missing_docs` 的 SDK crate 报告警告。启用 lint 前先补齐对应 crate 的公共项文档，再把 crate 根改为 `#![deny(missing_docs)]`。
+所有 SDK crate 的根都声明 `#![deny(missing_docs)]`；`check-docs` 对移除该 lint 的 crate 报告警告。新增公共项必须同时写 rustdoc，不能靠 allowlist 或 `#[doc(hidden)]` 绕过。
 
 ## 反模式
 

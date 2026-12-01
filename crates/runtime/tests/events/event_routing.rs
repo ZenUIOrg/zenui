@@ -1,7 +1,7 @@
 //! Event routing: disabled subtrees, checkbox defaults, turn-change reporting,
 //! and duplicate handler rejection.
 //!
-//! These are the runtime-side halves of #378. The native host click path is
+//! These are the runtime-side halves. The native host click path is
 //! covered by `crates/windows/src/host.rs` tests.
 
 #![allow(unused_braces)]

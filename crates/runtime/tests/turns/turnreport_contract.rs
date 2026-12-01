@@ -677,7 +677,7 @@ fn equal_or_unrendered_deferred_writes_report_no_change() {
     }
 }
 
-// ---- handler panic vs factory panic 的分类（#408）----
+// ---- handler panic vs factory panic 的分类----
 
 #[component]
 fn PanicFactory() -> MountResult<MountPlan> {

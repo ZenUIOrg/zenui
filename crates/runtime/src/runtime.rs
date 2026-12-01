@@ -1616,7 +1616,7 @@ pub struct MemoryReport {
 ///
 /// # 源码兼容
 ///
-/// 这是一个公开的字段集合：新增字段（例如 #398 的
+/// 这是一个公开的字段集合：新增字段（例如
 /// [`StorageReport::pending_row_purges`]）对按字段穷举构造或解构
 /// `StorageReport` 的下游代码是源码级破坏；使用结构体更新语法
 /// （`..Default::default()`）或按字段读取的代码不受影响。

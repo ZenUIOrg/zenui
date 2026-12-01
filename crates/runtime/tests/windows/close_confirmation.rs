@@ -2222,7 +2222,7 @@ fn a_panicking_close_handler_reports_a_request_budget_overflow() {
     );
 }
 
-// ---- #404 fix round v2: close-panic report tail channels ----
+// ---- close-panic report tail channels (fix round v2) ----
 
 /// 嵌套关闭处理器 panic：错误与报告归属嵌套窗口，父窗口的关闭仍按自己的
 /// 确认流程结算，不会把嵌套 panic 认成自己的失败。

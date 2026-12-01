@@ -1,4 +1,4 @@
-//! #407：类型擦除 Store 读取器的回收与报告。
+//! 类型擦除 Store 读取器的回收与报告。
 //!
 //! `Field` 句柄按 `StoreId` 读取；Store 释放后读取器条目必须从
 //! `StorageReport`/`MemoryReport` 消失，而不是随 Store churn 增长。
