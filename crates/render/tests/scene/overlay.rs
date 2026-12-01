@@ -513,7 +513,7 @@ fn max_height_clamps_to_the_side_and_limits_hit_testing() {
         "the clamped overlay ends at the safe margin"
     );
     // 内容与最终矩形相交的部分仍参与绘制；命中按最终矩形裁剪，矩形之外
-    // 不再命中内容（逐层裁剪与内部滚动属于后续滚动容器契约）。
+    // 不再命中内容；声明 overflow 后由 overlay 自己的滚动容器接管溢出。
     assert!(
         scene
             .visible_elements()

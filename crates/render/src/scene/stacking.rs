@@ -17,7 +17,7 @@ use taffy::NodeId as TaffyNodeId;
 use zenui_presentation::{NodeId, PresentationSnapshot, SnapshotNode};
 
 use crate::SceneError;
-use crate::layout::geometry::Point;
+use crate::layout::geometry::{Point, Rect};
 use crate::layout::layout_error;
 
 use super::build::Kind;
@@ -42,6 +42,8 @@ pub(super) struct PendingOverlay {
     pub(super) content_origin: Point,
     /// overlay 层是独立的命中根；单元之间不再穿透到页面祖先。
     pub(super) parent: Option<NodeId>,
+    /// 提升前实际生效的祖先裁剪；环境标记的 overlay 根保持页面裁剪。
+    pub(super) clip: Rect,
 }
 
 /// overlay 层里的一个发射单元；嵌套单元在父单元之后发射。
@@ -121,6 +123,7 @@ impl Stacking {
         origin: Point,
         content_origin: Point,
         id: NodeId,
+        clip: Rect,
     ) {
         self.pending.push(PendingOverlay {
             id,
@@ -128,6 +131,7 @@ impl Stacking {
             origin,
             content_origin,
             parent: None,
+            clip,
         });
     }
 

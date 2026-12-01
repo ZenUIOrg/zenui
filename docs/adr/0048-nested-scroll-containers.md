@@ -1,5 +1,5 @@
 ---
-status: proposed
+status: accepted
 date: 2026-12-01
 supersedes: [0010, 0011]
 ---

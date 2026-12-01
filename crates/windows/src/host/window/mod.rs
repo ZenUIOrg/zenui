@@ -1355,6 +1355,7 @@ impl WindowHost {
             close_requested: false,
             enabled: true,
             scroll_offset: 0,
+            container_offsets: BTreeMap::new(),
             wheel: WheelScroll::from_system(),
             last_viewport: None,
             env_generation: 0,

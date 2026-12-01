@@ -1,6 +1,6 @@
 # 设计 token 与主题
 
-`zenui-style` 的 `token` 模块登记设计 token，`theme` 模块定义平台中立的 `Theme` 契约。class 词表把间距、圆角、字号、字重、行高、边框宽度与颜色声明发射为 token 引用；场景构建时按 `SceneEnv` 携带的 `Theme` 解析成具体值。绘制调色板不再是独立的视觉权威：`RenderPalette::from_theme` 把颜色 token 映射成 intrinsic 视觉使用的颜色，场景构建时从同一主题派生并随场景交给绘制。迁移顺序见 [ADR-0045](../adr/0045-design-tokens-and-theming.md)。
+`zenui-style` 的 `token` 模块登记设计 token，`theme` 模块定义平台中立的 `Theme` 契约。class 词表把间距、圆角、字号、字重、行高、边框宽度、滚动条宽度与颜色声明发射为 token 引用；场景构建时按 `SceneEnv` 携带的 `Theme` 解析成具体值。绘制调色板不再是独立的视觉权威：`RenderPalette::from_theme` 把颜色 token 映射成 intrinsic 视觉使用的颜色，场景构建时从同一主题派生并随场景交给绘制。迁移顺序见 [ADR-0045](../adr/0045-design-tokens-and-theming.md)。
 
 ## Token 登记
 
@@ -19,6 +19,7 @@
 | 动效时长 | `MotionDurationToken` | `motion.duration.` | 4 | 毫秒 |
 | 动效曲线 | `MotionEasingToken` | `motion.easing.` | 3 | 千分比三次贝塞尔控制点 |
 | z 层级 | `ZLayerToken` | `z.` | 7 | 相对层级整数 |
+| 滚动条宽度 | `ScrollbarWidthToken` | `scrollbar.width.` | 3 | 逻辑点；`0` 隐藏滚动条 |
 
 值不含 `f32`：长度用逻辑点，行高用 1/64 定点倍数，曲线控制点用千分比整数，阴影几何用逻辑点并引用颜色 token。登记表的顺序是主题固定容量存储的下标，测试固定了每类别顺序与名称。
 
@@ -33,6 +34,7 @@
 - 阴影：`shadow.none`、`shadow.sm`、`shadow.md`、`shadow.lg`；颜色来源固定为 `color.shadow`。
 - 动效：`motion.duration.instant`、`fast`、`normal`、`slow` 对应 0、100、200、300 毫秒；`motion.easing.standard`、`decelerate`、`accelerate` 是三条内建曲线。
 - z 层级：`z.base`、`z.raised`、`z.sticky`、`z.overlay`、`z.modal`、`z.toast`、`z.tooltip` 对应 0、10、20、30、40、50、60。
+- 滚动条宽度：`scrollbar.width.none`、`scrollbar.width.thin`、`scrollbar.width.default` 对应 0、4、8 逻辑点；`none` 只隐藏覆盖层，滚动仍可用。`scrollbar-none`、`scrollbar-thin`、`scrollbar-auto` 分别引用这三项。
 
 ### 颜色角色
 
@@ -74,7 +76,7 @@
 - `Theme::high_contrast(HighContrastColors)` 用宿主采样的系统颜色替换全部颜色。
 - `Theme::empty()` 返回没有任何值的自定义主题。
 
-前三种主题覆盖全部 77 个 token；`empty` 需要应用逐项填入。`get` 与类型化访问器在缺失时返回 `MissingToken`，不会回退默认值；`set` 校验值形状，类别不匹配返回 `TokenValueMismatch` 且不改写主题。应用覆盖从内建主题出发改写个别 token，`mode` 保持不变；从 `empty` 开始填满则得到 `ThemeMode::Custom`。
+前三种主题覆盖全部 80 个 token；`empty` 需要应用逐项填入。`get` 与类型化访问器在缺失时返回 `MissingToken`，不会回退默认值；`set` 校验值形状，类别不匹配返回 `TokenValueMismatch` 且不改写主题。应用覆盖从内建主题出发改写个别 token，`mode` 保持不变；从 `empty` 开始填满则得到 `ThemeMode::Custom`。
 
 ```rust,ignore
 let mut theme = Theme::light();

@@ -154,14 +154,15 @@ impl PointerButtons {
 /// 指针下的一个元素层级；路径按“最深命中 → 根”排列。
 ///
 /// `rect` 是元素在窗口逻辑坐标下的已提交边界盒；`clip` 是这一级实际生效的
-/// 裁剪矩形（当前窗口模型只有视口裁剪），`scroll_offset` 是这一级内容已经
-/// 应用的垂直滚动偏移。嵌套滚动容器落地前，各级共享窗口滚动偏移。
+/// 祖先裁剪（窗口视口与嵌套滚动容器 padding box 的交集），`scroll_offset`
+/// 与 `scroll_x` 是这一级边框盒已经应用的垂直与水平滚动偏移。
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct HitLevel {
     node: NodeId,
     rect: Rect,
     clip: Option<Rect>,
     scroll_offset: i32,
+    scroll_x: i32,
 }
 
 impl HitLevel {
@@ -172,6 +173,7 @@ impl HitLevel {
             rect,
             clip: None,
             scroll_offset: 0,
+            scroll_x: 0,
         }
     }
 
@@ -181,9 +183,15 @@ impl HitLevel {
         self
     }
 
-    /// 设置这一级内容已经应用的垂直滚动偏移。
+    /// 设置这一级边框盒已经应用的垂直滚动偏移。
     pub const fn with_scroll_offset(mut self, offset: i32) -> Self {
         self.scroll_offset = offset;
+        self
+    }
+
+    /// 设置这一级边框盒已经应用的水平滚动偏移。
+    pub const fn with_scroll_x_offset(mut self, offset: i32) -> Self {
+        self.scroll_x = offset;
         self
     }
 
@@ -202,9 +210,14 @@ impl HitLevel {
         self.clip
     }
 
-    /// 这一级内容已经应用的垂直滚动偏移（逻辑像素）。
+    /// 这一级边框盒已经应用的垂直滚动偏移（逻辑像素）。
     pub const fn scroll_offset(self) -> i32 {
         self.scroll_offset
+    }
+
+    /// 这一级边框盒已经应用的水平滚动偏移（逻辑像素）。
+    pub const fn scroll_x_offset(self) -> i32 {
+        self.scroll_x
     }
 }
 

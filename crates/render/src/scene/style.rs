@@ -11,8 +11,8 @@ use zenui_presentation::{NodeId, SnapshotElement};
 use zenui_style::theme::Theme;
 use zenui_style::token::{LineHeight, RadiusValue, TokenValue};
 use zenui_style::{
-    AlignSelf, BorderStyle, Color, Condition, Direction, Position, Property, StyleDeclaration,
-    StyleOrigin, StyleValue, TextAlign,
+    AlignSelf, BorderStyle, Color, Condition, Direction, Overflow, Position, Property,
+    StyleDeclaration, StyleOrigin, StyleValue, TextAlign,
 };
 
 use crate::SceneError;
@@ -80,6 +80,9 @@ pub struct ResolvedStyle {
     radius_full: bool,
     opacity: f32,
     z_index: Option<i32>,
+    overflow_x: Overflow,
+    overflow_y: Overflow,
+    scrollbar_width: Option<f32>,
     mirrored: bool,
     /// 图标描边宽度；单位是图标 24 单位设计坐标。
     icon_stroke: f32,
@@ -109,6 +112,9 @@ impl ResolvedStyle {
             radius_full: false,
             opacity: 1.0,
             z_index: None,
+            overflow_x: Overflow::Visible,
+            overflow_y: Overflow::Visible,
+            scrollbar_width: None,
             mirrored: false,
             icon_stroke: DEFAULT_ICON_STROKE,
             text: text::TextStyle::DEFAULT,
@@ -202,6 +208,44 @@ impl ResolvedStyle {
     /// 层叠上下文。负值先于零与正值绘制，但仍在父元素自身之后。
     pub const fn z_index(self) -> Option<i32> {
         self.z_index
+    }
+
+    /// 水平轴声明的溢出处理方式。
+    pub const fn overflow_x(self) -> Overflow {
+        self.overflow_x
+    }
+
+    /// 垂直轴声明的溢出处理方式。
+    pub const fn overflow_y(self) -> Overflow {
+        self.overflow_y
+    }
+
+    /// 水平轴实际生效的溢出：另一个轴非 `visible` 时，`visible` 轴计算成
+    /// `auto`（与 CSS 的 visible→auto 规则一致），否则保持声明值。
+    pub const fn effective_overflow_x(self) -> Overflow {
+        if matches!(self.overflow_x, Overflow::Visible)
+            && !matches!(self.overflow_y, Overflow::Visible)
+        {
+            Overflow::Auto
+        } else {
+            self.overflow_x
+        }
+    }
+
+    /// 垂直轴实际生效的溢出。
+    pub const fn effective_overflow_y(self) -> Overflow {
+        if matches!(self.overflow_y, Overflow::Visible)
+            && !matches!(self.overflow_x, Overflow::Visible)
+        {
+            Overflow::Auto
+        } else {
+            self.overflow_y
+        }
+    }
+
+    /// 声明的覆盖式滚动条厚度（逻辑点）；`None` 表示使用默认厚度。
+    pub const fn scrollbar_width(self) -> Option<f32> {
+        self.scrollbar_width
     }
 
     /// 该元素声明的方向性图形是否在当前环境方向下镜像。
@@ -408,6 +452,9 @@ fn resolve_token(
             StyleValue::Radius(value)
         }
         (Property::ZIndex, TokenValue::ZLayer(layer)) => StyleValue::ZIndex(layer),
+        (Property::ScrollbarWidth, TokenValue::ScrollbarWidth(points)) => {
+            StyleValue::Points(points)
+        }
         (Property::FontSize, TokenValue::FontSize(points)) => StyleValue::Points(points),
         (Property::FontWeight, TokenValue::FontWeight(weight)) => StyleValue::Weight(weight),
         (Property::LineHeight, TokenValue::LineHeight(value)) => StyleValue::LineHeight(value),
@@ -565,6 +612,15 @@ fn apply_declaration(
         }
         (Property::ZIndex, StyleValue::ZIndex(layer)) => {
             resolved.z_index = Some(i32::from(layer));
+        }
+        (Property::OverflowX, StyleValue::Overflow(overflow)) => {
+            resolved.overflow_x = overflow;
+        }
+        (Property::OverflowY, StyleValue::Overflow(overflow)) => {
+            resolved.overflow_y = overflow;
+        }
+        (Property::ScrollbarWidth, StyleValue::Points(points)) => {
+            resolved.scrollbar_width = Some(points as f32);
         }
         (Property::AspectRatio, StyleValue::AspectRatio(ratio)) => {
             style.aspect_ratio = Some(ratio.ratio());

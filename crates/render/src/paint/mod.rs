@@ -1,8 +1,8 @@
 //! 场景绘制入口：把保留的绘制记录编码进 `vello_gpu::Scene`。
 //!
-//! 编码始终产出完整帧：记录保存未平移内容坐标，这里按帧的滚动偏移平移一次
-//! （ADR-0010）。记录重建与 damage 的产出在 [`records`]；滚动条几何同时供
-//! 宿主命中测试使用。
+//! 编码始终产出完整帧：记录保存未平移内容坐标，这里按每条记录的平移与
+//! 有效裁剪编码一次（ADR-0010 / ADR-0048）。记录重建与 damage 的产出在
+//! [`records`]；滚动条几何同时供宿主命中测试使用。
 
 mod records;
 mod scrollbar;
@@ -19,10 +19,10 @@ use zenui_style::BorderStyle;
 
 use crate::gpu::{RenderError, RenderPalette, resolve_color};
 use crate::icon::{IconCommand, IconElement};
-use crate::layout::geometry::Rect;
-use crate::scene::{DecorationKind, PaintElement, ResolvedStyle, TextRun, Visual, translated};
+use crate::layout::geometry::{Point, Rect};
+use crate::scene::{DecorationKind, PaintElement, ResolvedStyle, TextRun, Visual};
 
-use self::records::PaintFrame;
+use self::records::{PaintFrame, PaintItem};
 use self::scrollbar::RADIUS;
 
 pub(crate) fn encode(
@@ -32,59 +32,104 @@ pub(crate) fn encode(
     target: &mut vello_gpu::Scene,
     resources: &mut vello_gpu::Resources,
 ) -> Result<(), RenderError> {
-    let offset = frame.offset;
-    for element in &frame.elements {
-        let logical = translated(element.rect, offset);
-        let rect = physical_rect(logical, scale);
-        let style = element.resolved;
-        paint_background(target, rect, element, style, palette, scale);
-        paint_border(target, rect, element.visual, style, palette, scale);
-        paint_outline(target, rect, style, palette, scale);
-        if let Some(icon) = &element.icon {
-            paint_icon(target, icon, element, style, palette, offset, scale);
+    // 目标尺寸已经是物理像素；`physical_rect` 才把逻辑坐标乘以 scale。
+    let viewport_clip = KurboRect::new(
+        0.0,
+        0.0,
+        f64::from(target.width()),
+        f64::from(target.height()),
+    );
+    for item in &frame.items {
+        let clip = physical_rect(item.clip, scale);
+        let clipped = clip != viewport_clip;
+        if clipped {
+            target.push_clip_rect(&clip);
         }
-        for (kind, decoration) in &element.decorations {
-            let paint = match kind {
-                DecorationKind::Selection => Some(palette.selection),
-                DecorationKind::PreeditUnderline => Some(palette.accent),
-                DecorationKind::Caret => None,
-            };
-            if let Some(paint) = paint {
-                fill(
-                    target,
-                    physical_rect(translated(*decoration, offset), scale),
-                    with_opacity(paint, style.opacity()),
-                );
-            }
-        }
-        if !element.text.is_empty() {
-            let intrinsic = if element.disabled {
-                palette.text_disabled
-            } else if matches!(element.visual, Visual::Button { pressed: true }) {
-                palette.text_inverse
-            } else {
-                palette.text
-            };
-            let paint = style.text_color().map_or(intrinsic, resolve_color);
-            target.set_paint(color(with_opacity(paint, style.opacity())));
-            for run in &element.text {
-                glyphs(target, resources, run, offset, scale)?;
-            }
+        paint_item(target, item, palette, scale, resources)?;
+        if clipped {
+            target.pop_clip();
         }
     }
     if frame.caret_visible {
-        for element in &frame.elements {
-            if let Some(caret) = element.caret {
-                fill(
-                    target,
-                    physical_rect(translated(caret, offset), scale),
-                    with_opacity(palette.caret, element.resolved.opacity()),
-                );
+        for item in &frame.items {
+            let Some(caret) = item.element.caret else {
+                continue;
+            };
+            let clip = physical_rect(item.clip, scale);
+            let clipped = clip != viewport_clip;
+            if clipped {
+                target.push_clip_rect(&clip);
+            }
+            fill(
+                target,
+                physical_rect(translated_by(caret, item.translation), scale),
+                with_opacity(palette.caret, item.element.resolved.opacity()),
+            );
+            if clipped {
+                target.pop_clip();
             }
         }
     }
-    if let Some(bar) = frame.scrollbar {
-        paint_scrollbar(target, bar, scale, palette);
+    for bar in &frame.scrollbars {
+        target.push_clip_rect(&physical_rect(bar.clip(), scale));
+        paint_scrollbar(target, *bar, scale, palette);
+        target.pop_clip();
+    }
+    Ok(())
+}
+
+fn paint_item(
+    target: &mut vello_gpu::Scene,
+    item: &PaintItem,
+    palette: RenderPalette,
+    scale: f32,
+    resources: &mut vello_gpu::Resources,
+) -> Result<(), RenderError> {
+    let element = &item.element;
+    let logical = translated_by(element.rect, item.translation);
+    let rect = physical_rect(logical, scale);
+    let style = element.resolved;
+    paint_background(target, rect, element, style, palette, scale);
+    paint_border(target, rect, element.visual, style, palette, scale);
+    paint_outline(target, rect, style, palette, scale);
+    if let Some(icon) = &element.icon {
+        paint_icon(
+            target,
+            icon,
+            element,
+            style,
+            palette,
+            item.translation,
+            scale,
+        );
+    }
+    for (kind, decoration) in &element.decorations {
+        let paint = match kind {
+            DecorationKind::Selection => Some(palette.selection),
+            DecorationKind::PreeditUnderline => Some(palette.accent),
+            DecorationKind::Caret => None,
+        };
+        if let Some(paint) = paint {
+            fill(
+                target,
+                physical_rect(translated_by(*decoration, item.translation), scale),
+                with_opacity(paint, style.opacity()),
+            );
+        }
+    }
+    if !element.text.is_empty() {
+        let intrinsic = if element.disabled {
+            palette.text_disabled
+        } else if matches!(element.visual, Visual::Button { pressed: true }) {
+            palette.text_inverse
+        } else {
+            palette.text
+        };
+        let paint = style.text_color().map_or(intrinsic, resolve_color);
+        target.set_paint(color(with_opacity(paint, style.opacity())));
+        for run in &element.text {
+            glyphs(target, resources, run, item.translation, scale)?;
+        }
     }
     Ok(())
 }
@@ -272,18 +317,18 @@ fn outline_center_radius(
 
 /// 绘制一个图标叶节点：路径按内容盒等比放置，颜色继承文本色与禁用调色板。
 ///
-/// 描边宽度是设计单位，与字形一起缩放；填充路径忽略描边宽度。滚动偏移在
-/// 编码时应用一次，绘制记录仍保留内容坐标。
+/// 描边宽度是设计单位，与字形一起缩放；填充路径忽略描边宽度。条目平移
+/// 在编码时应用一次，绘制记录仍保留内容坐标。
 fn paint_icon(
     target: &mut vello_gpu::Scene,
     icon: &IconElement,
     element: &PaintElement,
     style: ResolvedStyle,
     palette: RenderPalette,
-    offset: i32,
+    translation: Point,
     scale: f32,
 ) {
-    let placed = icon.clone().with_scroll_offset(offset);
+    let placed = icon.clone().translated(translation);
     let intrinsic = if element.disabled {
         palette.text_disabled
     } else {
@@ -354,14 +399,13 @@ fn glyphs(
     target: &mut vello_gpu::Scene,
     resources: &mut vello_gpu::Resources,
     run: &TextRun,
-    offset: i32,
+    translation: Point,
     scale: f32,
 ) -> Result<(), RenderError> {
-    let dy = -(offset as f32);
     let glyphs = run.glyphs().iter().map(|glyph| glifo::Glyph {
         id: glyph.id,
-        x: glyph.x * scale,
-        y: (glyph.y + dy) * scale,
+        x: (glyph.x + translation.x) * scale,
+        y: (glyph.y + translation.y) * scale,
     });
     target
         .glyph_run(resources, run.font())
@@ -439,6 +483,15 @@ fn physical_rect(rect: Rect, scale: f32) -> KurboRect {
         f64::from(rect.y) * scale,
         f64::from(rect.right()) * scale,
         f64::from(rect.bottom()) * scale,
+    )
+}
+
+fn translated_by(rect: Rect, translation: Point) -> Rect {
+    Rect::new(
+        rect.x + translation.x,
+        rect.y + translation.y,
+        rect.width,
+        rect.height,
     )
 }
 

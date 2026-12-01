@@ -357,11 +357,11 @@ impl IconElement {
         Point::new(x, origin_y + point.y() * scale)
     }
 
-    /// 平移滚动偏移后的同一图标；绘制记录保留内容坐标。
-    pub(crate) fn with_scroll_offset(mut self, offset: i32) -> Self {
+    /// 按条目平移量把内容坐标图标放到场景坐标；x/y 同时生效。
+    pub(crate) fn translated(mut self, translation: Point) -> Self {
         self.rect = Rect::new(
-            self.rect.x,
-            self.rect.y - offset as f32,
+            self.rect.x + translation.x,
+            self.rect.y + translation.y,
             self.rect.width,
             self.rect.height,
         );

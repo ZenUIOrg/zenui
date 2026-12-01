@@ -368,12 +368,24 @@ _Avoid_: interaction state, hover state (when meaning committed state)
 宿主保存的整页逻辑像素偏移，已按当前内容范围夹取并作为下一次 `SceneEnv` 的输入；滚动只平移场景几何，不改变快照、Node ID、焦点或 caret。滚轮、翻页键、滚动条与 UIA `ScrollPattern` 写入同一个值。它是持久的 presentation 环境值，不是 presentation transient，也不是应用状态。
 _Avoid_: scroll position (when meaning business state), scroll signal
 
+**Scroll container**:
+声明了非 `visible` 逐轴溢出的普通场景元素；它在 padding box 内裁剪内容，`scroll`/`auto` 轴接受滚轮、键盘、滚动条与 UIA 滚动。每个容器（含窗口根）的 `ScrollOffset` 由宿主持有、按 NodeId 存在每窗口映射里，不进入快照、不新增 Node ID，也不改变快照相等性。`Scene::scroll_container` 报告 padding box、内容范围、已应用/最大偏移与每轴溢出（[ADR-0048](docs/adr/0048-nested-scroll-containers.md)、[滚动与裁剪](docs/reference/滚动与裁剪.md)）。
+_Avoid_: scroll view, viewport node
+
+**Scroll chain**:
+宿主从当前场景派生的“指针下最深的可滚动容器 → 窗口根”候选链（`Scene::scroll_chain_at`）。滚轮默认动作沿链由内到外应用同一增量，内层到边界后剩余距离交给外层；overlay 层内的链在层边界结束，默认不传给页面（[ADR-0048](docs/adr/0048-nested-scroll-containers.md)）。
+_Avoid_: scroll propagation tree, nested scroll state
+
+**Overlay scrollbar**:
+由容器 padding box、内容范围、已应用偏移与方向推导的覆盖层滚动条；不是快照元素、没有 Node ID、不占布局空间。每个接受用户滚动的轴各有一条，`auto` 在内容溢出时出现、`scroll` 保留空轨道、`scrollbar-none` 隐藏绘制但保留滚动；宿主用 `Scene::scrollbar_at` 让覆盖层先于内容命中，thumb 拖动与轨道翻页写同一个每容器偏移。
+_Avoid_: scrollbar node, native scrollbar
+
 **Node ID**:
 presentation snapshot 中用于命中测试与事件派发的稳定元素身份；不是 label，也不是公开的内部数组下标。
 _Avoid_: element index, view ID
 
 **Accessibility tree**:
-每个已提交窗口从 presentation snapshot 与同一份 `Scene` 派生的只读 UIA 树；发布时整体替换，不消费 `PresentationDelta`，而是在相邻两次已发布树之间做比较，节点身份沿用 Node ID，provider 解析当前发布而不是保留第二份界面。每个已发布窗口有自己的 fragment root（ADR-0012）。写 pattern、TextPattern 的 Select 与窗口根的 ScrollPattern 从这棵树派生动作并排给 UI 线程，不在 provider 线程修改 Runtime；事件由相邻两次发布派生，见 accessibility event。
+每个已提交窗口从 presentation snapshot 与同一份 `Scene` 派生的只读 UIA 树；发布时整体替换，不消费 `PresentationDelta`，而是在相邻两次已发布树之间做比较，节点身份沿用 Node ID，provider 解析当前发布而不是保留第二份界面。每个已发布窗口有自己的 fragment root（ADR-0012）。写 pattern、TextPattern 的 Select 与每个滚动容器的 ScrollPattern/ScrollItem 从这棵树派生动作并排给 UI 线程，不在 provider 线程修改 Runtime；事件由相邻两次发布派生，见 accessibility event。
 _Avoid_: a11y DOM, accessibility model (when meaning a separate retained tree)
 
 **Accessibility provider**:
@@ -381,7 +393,7 @@ _Avoid_: a11y DOM, accessibility model (when meaning a separate retained tree)
 _Avoid_: a11y proxy, retained UIA model
 
 **ProviderAction**（provider action）:
-provider 线程排入、UI 线程按 FIFO 取出并重验的一条写请求：`Node(UiActionRequest)` 或 `Scroll(ScrollRequest)`，两者共享每窗口 1024 上限、顺序与隐藏/关闭/零客户区清空。请求只含 POD 身份与载荷，不含 `WindowCtx`；Scroll 请求不携带 NodeId。
+provider 线程排入、UI 线程按 FIFO 取出并重验的一条写请求：`Node(UiActionRequest)`、`Scroll(ScrollRequest)` 或 `ScrollItem(ScrollItemRequest)`，共享每窗口 1024 上限、顺序与隐藏/关闭/零客户区清空。请求只含 POD 身份与载荷，不含 `WindowCtx`；Scroll 请求携带目标容器（`None` 是窗口根），ScrollItem 携带要显露的元素。
 _Avoid_: UIA queue item, host action
 
 **UIA action**:
@@ -393,8 +405,12 @@ _Avoid_: UIA command (when meaning the Node payload), native click
 _Avoid_: accessibility notification (when meaning transient UI changes), screen reader message
 
 **ScrollPattern**:
-窗口根上的最小 UIA `IScrollProvider`：只报告垂直可滚动状态、垂直 view size（viewport 与 content 的百分比）和由 applied scroll offset 算出的垂直百分比，水平接口固定为 `NoScroll`。`Scroll` 与 `SetScrollPercent` 派生 ScrollCommand 进入 provider action 队列，UI 线程按当前场景夹取后走宿主显式滚动路径；百分比按最近整数逻辑像素映射到 `[0, max]`。
+内容溢出的滚动容器（含窗口根）上的 UIA `IScrollProvider`：逐轴报告可滚动状态、view size（viewport 与 content 的百分比）、偏移百分比与 `Scroll`/`SetScrollPercent`；不可滚动的轴报告 `NoScroll`/`false`。窗口根只在整页内容溢出时暴露。`Scroll` 与 `SetScrollPercent` 派生带目标容器的 ScrollCommand 进入 provider action 队列，UI 线程按当前场景夹取后走宿主显式滚动路径；百分比按最近整数逻辑像素映射到 `[0, max]`（[ADR-0048](docs/adr/0048-nested-scroll-containers.md)）。
 _Avoid_: scrollbar provider, scroll model (when meaning a second offset)
+
+**ScrollItem pattern**:
+元素节点在祖先链上存在可滚动容器时暴露的 UIA `IScrollItemProvider`；`ScrollIntoView` 经 provider action 队列由 UI 线程逐层把元素显露到最近的可滚动祖先，只改变实际需要的每容器偏移。窗口根不暴露 ScrollItem。
+_Avoid_: focus reveal (when meaning the automatic B05 policy), scroll to node
 
 **TextPattern**:
 文本输入 Edit 节点上的最小 UIA 文本接口：已提交文档（不含 preedit）、当前 selection、文本、场景矩形与 Select。对外偏移是 UTF-16 code unit，运行时仍是字符偏移；Select 经 provider action 的 `SetSelection` 调用 `set_selection_node`，不派发 `on:input`。查找、移动、扩展、比较、多选与滚动等 range 方法不属于本切片，显式返回 `UIA_E_NOTSUPPORTED`。

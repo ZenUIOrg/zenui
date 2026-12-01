@@ -107,8 +107,10 @@ impl Host {
 
         // 覆盖层滚动条先于内容获得命中：拖动 thumb 或点击轨道只滚动，
         // 不移动焦点、不取消 IME 组合（ADR-0010：滚动永不提交或取消组合）。
-        if let Some(bar) = window.scene.as_ref().and_then(Scene::scrollbar)
-            && bar.hit(point)
+        if let Some(bar) = window
+            .scene
+            .as_ref()
+            .and_then(|scene| scene.scrollbar_at(point))
         {
             window.hovered = None;
             return self.scrollbar_pressed(window, bar, point);
@@ -527,9 +529,10 @@ impl Host {
             WheelDelta::new(0.0, f32::from(delta) / 120.0)
         };
         if self.dispatch_wheel_event(window, wheel, point)? {
-            // 指针滚轮只有垂直方向有原生滚动默认。
             if message == WM_POINTERWHEEL {
-                self.apply_wheel_delta(window, delta)?;
+                self.apply_wheel_delta(window, point, delta)?;
+            } else {
+                self.apply_horizontal_wheel_delta(window, point, delta)?;
             }
         }
         Ok(())
@@ -1340,6 +1343,7 @@ pub(super) fn pointer_hit_path(
                     }),
                 )
                 .with_scroll_offset(level.scroll_offset())
+                .with_scroll_x_offset(level.scroll_x_offset())
             })
             .collect(),
     ))

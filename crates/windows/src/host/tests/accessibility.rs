@@ -2,69 +2,59 @@
 
 use super::support::*;
 use super::*;
+use crate::host::accessibility::ScrollStep;
 use crate::host::accessibility::commit_scene;
+use crate::host::scroll::{page_step, step_delta};
 use windows::Win32::UI::Accessibility::{
-    UIA_ButtonControlTypeId, UIA_ControlTypePropertyId, UIA_DataItemControlTypeId,
-    UIA_HyperlinkControlTypeId, UIA_PaneControlTypeId, UIA_TabItemControlTypeId,
-    UIA_TreeItemControlTypeId,
+    IScrollItemProvider, UIA_ButtonControlTypeId, UIA_ControlTypePropertyId,
+    UIA_DataItemControlTypeId, UIA_HyperlinkControlTypeId, UIA_PaneControlTypeId,
+    UIA_TabItemControlTypeId, UIA_TreeItemControlTypeId,
 };
 
 #[test]
 fn uia_scroll_percent_rounds_to_the_nearest_pixel_and_clamps() {
-    assert_eq!(percent_offset(0.0, 101), 0);
-    assert_eq!(percent_offset(50.0, 101), 51);
-    assert_eq!(percent_offset(100.0, 101), 101);
+    assert_eq!(percent_offset(0.0, 101), Some(0));
+    assert_eq!(percent_offset(50.0, 101), Some(51));
+    assert_eq!(percent_offset(100.0, 101), Some(101));
     assert_eq!(
-        scroll_target(0, 100, ScrollCommand::Percent(50.0), 40, 72),
-        Some(50)
-    );
-    assert_eq!(
-        scroll_target(100, 100, ScrollCommand::Percent(100.0), 40, 72),
-        None,
-        "the maximum is a no-op"
-    );
-    assert_eq!(
-        scroll_target(0, 100, ScrollCommand::Percent(-1.0), 40, 72),
+        percent_offset(-1.0, 101),
         None,
         "NoScroll is not a domain percent"
     );
-    assert_eq!(
-        scroll_target(0, 100, ScrollCommand::Percent(f64::NAN), 40, 72),
-        None
-    );
+    assert_eq!(percent_offset(f64::NAN, 101), None);
+    assert_eq!(percent_offset(100.1, 101), None);
 }
 
 #[test]
 fn uia_scroll_amounts_use_page_and_line_steps_and_clamp() {
+    let scroll = |current: i32, step: i32, max: i32| (current + step).clamp(0, max);
     assert_eq!(
-        scroll_target(0, 100, ScrollCommand::PageDown, 40, 72),
-        Some(40)
+        scroll(0, step_delta(ScrollStep::Page(true), 40, 72), 100),
+        40
     );
     assert_eq!(
-        scroll_target(80, 100, ScrollCommand::PageDown, 40, 72),
-        Some(100),
-        "large increments clamp at the bottom"
+        scroll(80, step_delta(ScrollStep::Page(true), 40, 72), 100),
+        100
     );
     assert_eq!(
-        scroll_target(0, 100, ScrollCommand::PageUp, 40, 72),
-        None,
-        "page up at the top is a no-op"
+        scroll(0, step_delta(ScrollStep::Page(false), 40, 72), 100),
+        0
     );
     assert_eq!(
-        scroll_target(0, 100, ScrollCommand::LineDown, 40, 72),
-        Some(72)
+        scroll(0, step_delta(ScrollStep::Line(true), 40, 72), 100),
+        72
     );
     assert_eq!(
-        scroll_target(72, 100, ScrollCommand::LineDown, 40, 72),
-        Some(100)
+        scroll(72, step_delta(ScrollStep::Line(true), 40, 72), 100),
+        100
     );
     assert_eq!(
-        scroll_target(100, 100, ScrollCommand::LineDown, 40, 72),
-        None
+        scroll(100, step_delta(ScrollStep::Line(true), 40, 72), 100),
+        100
     );
     assert_eq!(
-        scroll_target(0, 100, ScrollCommand::LineDown, 40, 0),
-        None,
+        step_delta(ScrollStep::Line(true), 40, 0),
+        0,
         "a disabled wheel line setting maps to no line movement"
     );
 }
@@ -411,10 +401,23 @@ fn scrolling_updates_accessibility_bounds_and_keeps_runtime_ids() {
         "runtime ids are stable"
     );
     assert!(
-        (after.logical_rect(moved).y - (top - 100.0)).abs() < 0.5,
-        "bounds follow the applied scroll offset"
+        after.logical_rect(moved).y >= 0.0,
+        "UIA bounds are clipped to the published scene"
     );
-    assert!(moved.offscreen(), "the scrolled form leaves the viewport");
+    let scene_node = host
+        .scene(MAIN)
+        .expect("scene")
+        .node(node)
+        .expect("the scrolled node");
+    assert_eq!(
+        after.logical_rect(moved),
+        scene_node.clipped_rect(),
+        "bounds follow the applied offset and the element clip"
+    );
+    assert!(
+        after.logical_rect(moved).height < top.max(1.0),
+        "the scrolled form is partially or fully clipped"
+    );
 }
 
 #[test]
@@ -429,7 +432,7 @@ fn scroll_pattern_reports_vertical_geometry_and_horizontal_no_scroll() {
     assert!(max >= 100, "the demo content is taller than the viewport");
 
     let tree = host.accessibility_tree(MAIN).expect("published tree");
-    let geometry = tree.scroll_geometry();
+    let geometry = tree.scroll_geometry().expect("the root overflows");
     assert_eq!(geometry.max_offset(), max);
     assert!(geometry.vertically_scrollable());
     assert_close(
@@ -480,12 +483,12 @@ fn scroll_pattern_set_percent_rounds_and_clamps() {
     host.pump().expect("drain the half scroll");
     assert_eq!(
         host.scene(MAIN).expect("scene").scroll_offset(),
-        percent_offset(50.0, max)
+        percent_offset(50.0, max).expect("domain percent")
     );
     let percent = unsafe { scroll.VerticalScrollPercent() }.expect("vertical percent");
     assert_close(
         percent,
-        f64::from(percent_offset(50.0, max)) / f64::from(max) * 100.0,
+        f64::from(percent_offset(50.0, max).expect("domain percent")) / f64::from(max) * 100.0,
     );
 
     unsafe { scroll.SetScrollPercent(UIA_ScrollPatternNoScroll, 100.0) }.expect("queue end");
@@ -695,13 +698,12 @@ fn scroll_pattern_rejects_zero_maximum_hidden_and_disabled_targets() {
     let mut zero = open_two_input_host();
     zero.render().expect("render the short window");
     assert_eq!(zero.scene(MAIN).expect("scene").max_scroll_offset(), 0);
-    let scroll = scroll_pattern(&mut zero);
-    let error = unsafe { scroll.SetScrollPercent(UIA_ScrollPatternNoScroll, 50.0) }
-        .expect_err("zero maximum");
-    assert_invalid_operation(error);
-    let error = unsafe { scroll.Scroll(ScrollAmount_NoAmount, ScrollAmount_LargeIncrement) }
-        .expect_err("zero maximum");
-    assert_invalid_operation(error);
+    let root = root_fragment(&mut zero);
+    let simple: IRawElementProviderSimple = root.cast().expect("simple root");
+    assert!(
+        unsafe { simple.GetPatternProvider(UIA_ScrollPatternId) }.is_err(),
+        "a window whose content fits does not expose ScrollPattern"
+    );
 
     let mut hidden = open_host();
     hidden.resize(MAIN, 320, 100).expect("shrink the window");
@@ -734,7 +736,14 @@ fn scroll_pattern_rejects_zero_maximum_hidden_and_disabled_targets() {
     let revision = closing.runtime.presentation_revision();
     with_main(&mut closing, |host, window| {
         window.close_requested = true;
-        host.apply_accessibility_scroll(window, ScrollCommand::Percent(50.0));
+        host.apply_accessibility_scroll(
+            window,
+            None,
+            ScrollCommand::Percent {
+                horizontal: None,
+                vertical: Some(50.0),
+            },
+        );
         Ok(())
     });
     assert_eq!(closing.scene(MAIN).expect("scene").scroll_offset(), 0);
@@ -744,25 +753,23 @@ fn scroll_pattern_rejects_zero_maximum_hidden_and_disabled_targets() {
 }
 
 #[test]
-fn scroll_pattern_is_only_exposed_on_the_window_root() {
+fn scroll_pattern_is_exposed_per_scroll_container_and_scroll_item_for_items() {
     let mut host = open_host();
-    host.render().expect("render");
+    host.resize(MAIN, 320, 100).expect("shrink the window");
+    host.render().expect("render the scrollable window");
     let root = root_fragment(&mut host);
     let simple: IRawElementProviderSimple = root.cast().expect("simple root");
     let _: IScrollProvider = pattern(&simple, UIA_ScrollPatternId);
     let node = provider_named(&root, "What needs to be done?");
     assert!(
         unsafe { node.GetPatternProvider(UIA_ScrollPatternId) }.is_err(),
-        "nodes do not expose ScrollPattern"
+        "non-container nodes do not expose ScrollPattern"
     );
     assert!(
         unsafe { simple.GetPatternProvider(UIA_ScrollItemPatternId) }.is_err(),
-        "ScrollItemPattern is deferred"
+        "the window root has no scroll ancestor"
     );
-    assert!(
-        unsafe { node.GetPatternProvider(UIA_ScrollItemPatternId) }.is_err(),
-        "ScrollItemPattern is deferred for nodes too"
-    );
+    let _: IScrollItemProvider = pattern(&node, UIA_ScrollItemPatternId);
 }
 
 #[test]
@@ -1708,7 +1715,11 @@ fn an_accessibility_scroll_uses_the_scene_after_prior_actions() {
             .enqueue(ProviderAction::Scroll(ScrollRequest {
                 runtime,
                 activation,
-                command: ScrollCommand::Percent(100.0),
+                target: None,
+                command: ScrollCommand::Percent {
+                    horizontal: None,
+                    vertical: Some(100.0)
+                },
             }))
     );
     let hwnd = host.hwnd(MAIN).expect("window handle");
@@ -1855,15 +1866,25 @@ fn provider_actions_carry_the_injected_window_identity() {
             assert_eq!(request.activation, activation);
             assert!(matches!(request.action, UiAction::Toggle { .. }));
         }
-        ProviderAction::Scroll(_) => panic!("the toggle is queued first"),
+        ProviderAction::Scroll(_) | ProviderAction::ScrollItem(_) => {
+            panic!("the toggle is queued first")
+        }
     }
     match actions.remove(0) {
         ProviderAction::Scroll(request) => {
             assert_eq!(request.runtime, runtime);
             assert_eq!(request.activation, activation);
-            assert_eq!(request.command, ScrollCommand::LineDown);
+            assert_eq!(
+                request.command,
+                ScrollCommand::Steps {
+                    horizontal: None,
+                    vertical: Some(ScrollStep::Line(true)),
+                }
+            );
         }
-        ProviderAction::Node(_) => panic!("the scroll is queued second"),
+        ProviderAction::Node(_) | ProviderAction::ScrollItem(_) => {
+            panic!("the scroll is queued second")
+        }
     }
 }
 
@@ -1900,12 +1921,20 @@ fn foreign_or_stale_action_identity_is_dropped() {
     assert!(accessibility.enqueue(ProviderAction::Scroll(ScrollRequest {
         runtime: runtime + 1,
         activation,
-        command: ScrollCommand::LineDown,
+        target: None,
+        command: ScrollCommand::Steps {
+            horizontal: None,
+            vertical: Some(ScrollStep::Line(true))
+        },
     })));
     assert!(accessibility.enqueue(ProviderAction::Scroll(ScrollRequest {
         runtime,
         activation: stale,
-        command: ScrollCommand::LineDown,
+        target: None,
+        command: ScrollCommand::Steps {
+            horizontal: None,
+            vertical: Some(ScrollStep::Line(true))
+        },
     })));
     with_main(&mut host, |host, window| {
         host.run_accessibility_actions(window)
@@ -1922,7 +1951,13 @@ fn foreign_or_stale_action_identity_is_dropped() {
 
     // 同一份场景上，身份正确的同类请求必须生效：证明上一条断言不是因为
     // 窗口不可滚动或队列失效而恒真。
-    assert!(accessibility.enqueue_scroll(ScrollCommand::LineDown));
+    assert!(accessibility.enqueue_scroll(
+        None,
+        ScrollCommand::Steps {
+            horizontal: None,
+            vertical: Some(ScrollStep::Line(true))
+        }
+    ));
     with_main(&mut host, |host, window| {
         host.run_accessibility_actions(window)
     });
@@ -1943,7 +1978,13 @@ fn hiding_closing_and_zero_area_clear_the_shared_queue() {
         .expect("the action node");
     let accessibility = Arc::clone(&host.windows[MAIN].accessibility);
     assert!(accessibility.enqueue_node(UiAction::Invoke { node }));
-    assert!(accessibility.enqueue_scroll(ScrollCommand::LineDown));
+    assert!(accessibility.enqueue_scroll(
+        None,
+        ScrollCommand::Steps {
+            horizontal: None,
+            vertical: Some(ScrollStep::Line(true))
+        }
+    ));
     host.hide(MAIN).expect("hide the window");
     assert!(
         accessibility.take_actions().is_empty(),
@@ -1973,7 +2014,13 @@ fn hiding_closing_and_zero_area_clear_the_shared_queue() {
         .and_then(|node| node.node_id())
         .expect("the action node");
     let accessibility = Arc::clone(&host.windows[MAIN].accessibility);
-    assert!(accessibility.enqueue_scroll(ScrollCommand::LineDown));
+    assert!(accessibility.enqueue_scroll(
+        None,
+        ScrollCommand::Steps {
+            horizontal: None,
+            vertical: Some(ScrollStep::Line(true))
+        }
+    ));
     assert!(accessibility.enqueue_node(UiAction::Invoke { node }));
     host.resize(MAIN, 0, 0).expect("zero resize");
     host.render().expect("zero frame");
@@ -2036,7 +2083,13 @@ fn the_accessibility_action_queue_rejects_overflow() {
         let accepted = if index % 2 == 0 {
             accessibility.enqueue_node(UiAction::Invoke { node })
         } else {
-            accessibility.enqueue_scroll(ScrollCommand::LineDown)
+            accessibility.enqueue_scroll(
+                None,
+                ScrollCommand::Steps {
+                    horizontal: None,
+                    vertical: Some(ScrollStep::Line(true)),
+                },
+            )
         };
         assert!(
             accepted,
@@ -2048,7 +2101,13 @@ fn the_accessibility_action_queue_rejects_overflow() {
         "a full queue rejects the next node action instead of growing"
     );
     assert!(
-        !accessibility.enqueue_scroll(ScrollCommand::LineDown),
+        !accessibility.enqueue_scroll(
+            None,
+            ScrollCommand::Steps {
+                horizontal: None,
+                vertical: Some(ScrollStep::Line(true))
+            }
+        ),
         "the shared limit rejects scroll actions too"
     );
     assert_eq!(accessibility.take_actions().len(), limit);

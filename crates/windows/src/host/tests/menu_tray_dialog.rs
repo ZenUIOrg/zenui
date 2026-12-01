@@ -1383,7 +1383,11 @@ fn entering_the_menu_loop_cancels_composition_and_pointer_transients() {
         window.pointer = Some(Point::new(10.0, 10.0));
         window.hovered = Some(node);
         window.pressed = Some(node);
-        window.scrollbar_drag = Some(2.0);
+        window.scrollbar_drag = Some(ScrollbarDrag {
+            target: None,
+            axis: ScrollAxis::Vertical,
+            grab: 2.0,
+        });
         window.tracking_leave = true;
         // 安全：捕获属于这个测试窗口；松开或窗口销毁时清除。
         unsafe {

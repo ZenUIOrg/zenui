@@ -90,7 +90,7 @@ use crate::shortcuts::{EditorAction, accelerator_is_shadowed, editor_shortcut};
 use zenui_render::{
     Direction, GpuRenderer, HighContrastColors, IconRegistry, InteractionPaths, PaintCache,
     PaintStats, Point, Rect, RenderTargetConfig, Scene, SceneCache, SceneEnv, SceneRowBand,
-    Scrollbar, TextAssets, Viewport, Visual, wgpu,
+    ScrollAxis, ScrollContainer, ScrollOffset, Scrollbar, TextAssets, Viewport, Visual, wgpu,
 };
 
 pub mod accessibility;
@@ -123,9 +123,9 @@ use crate::host::input::pointer_point;
 pub(crate) use crate::host::input::post_drop_drain;
 #[cfg(test)]
 use crate::host::preferences::{WHEEL_PAGESCROLL, sample_system_preferences, wheel_lines_from};
-use crate::host::scroll::{WheelLines, WheelScroll};
+use crate::host::scroll::{ScrollbarDrag, WheelLines, WheelScroll};
 #[cfg(test)]
-use crate::host::scroll::{page_step, percent_offset, scroll_target, scrollbar_drag_offset};
+use crate::host::scroll::{percent_offset, scrollbar_drag_offset};
 #[cfg(test)]
 use crate::host::window::blinked;
 
@@ -450,8 +450,13 @@ struct WindowHost {
     close_requested: bool,
     /// 原生 HWND 是否启用；待决关闭的父窗口保持禁用，直到 Deny。
     enabled: bool,
-    /// 当前 activation 采用的逻辑像素滚动偏移；关闭后随 activation 释放。
+    /// 当前 activation 采用的逻辑像素整页滚动偏移；关闭后随 activation 释放。
     scroll_offset: i32,
+    /// 元素滚动容器的宿主偏移；按 NodeId 持久，快照变化时按存活容器裁剪。
+    ///
+    /// 偏移是呈现环境，不进入快照、不改变 Node ID；场景构建时夹到内容范围，
+    /// 宿主采用场景报告的实际值。
+    container_offsets: BTreeMap<NodeId, ScrollOffset>,
     /// 滚轮累积器与锚点；行数设置在 activation 内缓存。
     wheel: WheelScroll,
     /// 最近一次构建的逻辑 viewport；resize/DPI 变化时丢弃滚轮 residue。
@@ -464,8 +469,8 @@ struct WindowHost {
     /// 滚动触发的本次帧（首遍与行窗口第二遍）只更新 hover，不清除
     /// capture-based 的按压目标；在场景提交后复位。
     preserve_press_on_next_rebuild: bool,
-    /// 滚动条 thumb 拖动中指针相对 thumb 顶部的逻辑偏移；捕获与它同生共死。
-    scrollbar_drag: Option<f32>,
+    /// 滚动条 thumb 拖动的目标容器与抓取位置；捕获与它同生共死。
+    scrollbar_drag: Option<ScrollbarDrag>,
     /// 下一次构建前把聚焦元素或 caret 显露到视口内；显式滚动会清除它。
     reveal_requested: bool,
     /// 组件能力请求的显式滚动目标；优先于焦点显露，显式滚动会清除它。

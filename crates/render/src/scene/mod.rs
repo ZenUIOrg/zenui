@@ -2,8 +2,9 @@
 //!
 //! 子模块按职责拆分：`build` 构建 Taffy 树与样式输入，`layout` 完成重排并发射
 //! 元素几何，`style` 解析 intrinsic 与声明，`overlay` 测量并放置 `overlay`
-//! intrinsic，`stacking` 决定同级 z 顺序与 overlay 层的提升，`interaction`
-//! 携带宿主交互环境，`view` 跟踪每个树的呈现视图。
+//! intrinsic，`scroll` 推导每容器滚动范围与覆盖层，`stacking` 决定同级 z 顺序
+//! 与 overlay 层的提升，`interaction` 携带宿主交互环境，`view` 跟踪每个树的
+//! 呈现视图。
 //!
 //! 场景元素按绘制顺序排列：页面内容层在前，由 z-index 排序的子树在后；
 //! 窗口 overlay 层最后发射，因此绘制覆盖页面内容、反向命中先于页面内容。
@@ -17,16 +18,17 @@ mod layout;
 mod overlay;
 mod placement;
 mod retained;
+mod scroll;
 mod stacking;
 mod style;
 mod view;
 
 pub use damage::Damage;
-pub(crate) use damage::translated;
 pub use error::SceneError;
 pub use interaction::{InteractionPaths, SceneEnv};
 pub use overlay::ResolvedPlacement;
 pub use placement::{AnchorAlign, AnchorSide, PhysicalAlign, PhysicalSide};
+pub use scroll::{ScrollAxis, ScrollContainer, ScrollOffset};
 pub use stacking::SceneLayer;
 pub use style::ResolvedStyle;
 pub use view::{PresentationApply, PresentationView};
@@ -94,6 +96,11 @@ pub struct SceneElement {
     parent: Option<NodeId>,
     tag: &'static str,
     rect: Rect,
+    /// 该元素实际生效的裁剪（场景坐标）：视口、祖先滚动容器 padding box 与
+    /// intrinsic overlay 最终矩形的交集；自身 overflow 只裁剪其内容。
+    clip: Rect,
+    /// 未平移的内容坐标边框盒；绘制记录与行带几何使用。
+    content_rect: Rect,
     visual: Visual,
     resolved: ResolvedStyle,
     layer: SceneLayer,
@@ -104,8 +111,6 @@ pub struct SceneElement {
     text: Vec<TextRun>,
     caret_stops: Option<Vec<CaretStop>>,
     placement: Option<ResolvedPlacement>,
-    /// intrinsic overlay 子树的最终裁剪矩形；页面内容为 `None`。
-    clip: Option<Rect>,
     icon: Option<IconElement>,
 }
 
@@ -132,9 +137,28 @@ impl SceneElement {
         self.tag
     }
 
-    /// 绝对逻辑矩形，包含边框盒。
+    /// 绝对逻辑矩形，包含边框盒；未被自身裁剪。
     pub const fn rect(&self) -> Rect {
         self.rect
+    }
+
+    /// 该元素实际生效的裁剪（场景坐标）。
+    ///
+    /// 窗口根的裁剪是视口；嵌套滚动容器把它的 padding box 并入后代裁剪，
+    /// intrinsic overlay 把最终矩形并入自己的子树。命中、UIA 边界与脏矩形
+    /// 都读取这份裁剪。
+    pub const fn clip(&self) -> Rect {
+        self.clip
+    }
+
+    /// 与裁剪相交后的可见矩形；完全被裁掉时面积为 0。
+    pub fn clipped_rect(&self) -> Rect {
+        intersect_rect(self.rect, self.clip)
+    }
+
+    /// 未平移的内容坐标边框盒；滚动不改变它。
+    pub(crate) const fn content_rect(&self) -> Rect {
+        self.content_rect
     }
 
     /// 后端应绘制的内建视觉。
@@ -237,16 +261,17 @@ fn caret_distance(caret: Rect, point: Point) -> f32 {
 
 /// 一次命中的元素层级；路径按“最深命中 → 根”排列。
 ///
-/// `rect` 是已平移到场景坐标的边框盒；`clip` 是这一级实际生效的裁剪，
-/// 当前窗口模型只有视口裁剪；`scroll_offset` 是这一级内容已经应用的垂直
-/// 滚动偏移。宿主把它换算成 `zenui_view::HitPath` 交给 runtime，场景本身
-/// 不保留指针状态。
+/// `rect` 是已平移到场景坐标的边框盒；`clip` 是这一级实际生效的裁剪
+/// （视口、祖先滚动容器 padding box 与 intrinsic overlay 最终矩形的交集）；
+/// `scroll_offset` 与 `scroll_x` 是这一级内容已经应用的垂直/水平滚动偏移。
+/// 宿主把它换算成 `zenui_view::HitPath` 交给 runtime，场景本身不保留指针状态。
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct HitChainLevel {
     node: NodeId,
     rect: Rect,
     clip: Option<Rect>,
     scroll_offset: i32,
+    scroll_x: i32,
 }
 
 impl HitChainLevel {
@@ -265,9 +290,14 @@ impl HitChainLevel {
         self.clip
     }
 
-    /// 这一级内容已经应用的垂直滚动偏移（逻辑像素）。
+    /// 这一级边框盒已经应用的垂直滚动偏移（逻辑像素）。
     pub const fn scroll_offset(self) -> i32 {
         self.scroll_offset
+    }
+
+    /// 这一级边框盒已经应用的水平滚动偏移（逻辑像素）。
+    pub const fn scroll_x_offset(self) -> i32 {
+        self.scroll_x
     }
 }
 
@@ -453,6 +483,24 @@ pub(crate) struct PaintElement {
     pub(crate) icon: Option<IconElement>,
 }
 
+/// 一个可见元素的绘制载荷：未平移内容坐标的记录、这一帧的内容→场景平移
+/// 与有效裁剪。
+///
+/// 平移与裁剪随滚动变化，但不进入绘制记录的内容相等性；记录本身仍按内容
+/// 复用，滚动只改变编码时应用的偏移。
+#[derive(Clone, Debug)]
+pub(crate) struct PaintEntry {
+    pub(crate) element: PaintElement,
+    pub(crate) translation: Point,
+    pub(crate) clip: Rect,
+}
+
+impl PaintEntry {
+    pub(crate) const fn id(&self) -> NodeId {
+        self.element.id
+    }
+}
+
 /// 一次场景构建的布局计数（ADR-0042）。
 ///
 /// 计数是确定性的整数：`nodes_recomputed` 是本次构建失效缓存或新建的保留
@@ -603,17 +651,22 @@ pub struct Scene {
     content_extent: Rect,
     scroll_offset: i32,
     max_scroll_offset: i32,
+    /// 滚动容器（窗口根在前），按发射顺序。
+    scroll_containers: Vec<ScrollContainer>,
+    /// 覆盖式滚动条（根在前），按发射顺序；命中反向读取。
+    scrollbars: Vec<Scrollbar>,
     elements: Vec<SceneElement>,
     /// 与视口相交的元素在 `elements` 中的下标，按绘制顺序。
     ///
     /// 绘制与命中只遍历这份索引；`elements` 仍保留全部已提交元素，供
     /// Node 查询与未来的辅助功能树使用。
     visible: Vec<u32>,
-    /// 可见元素的绘制记录载荷，与 `visible` 同序；内容坐标。
+    /// 可见元素的绘制记录载荷，与 `visible` 同序；内容坐标加这一帧的平移
+    /// 与裁剪。
     ///
     /// 每个可见元素一条；不可见元素不绘制，也没有记录。宿主把它们与上次
     /// 成功呈现的记录比较，产出 damage 并复用未变化的记录。
-    paint: Vec<PaintElement>,
+    paint: Vec<PaintEntry>,
     /// 窗口化 `For` 的行带几何，保持挂载顺序。
     row_bands: Vec<SceneRowBand>,
     decorations: Vec<Decoration>,
@@ -758,6 +811,132 @@ impl Scene {
         )
     }
 
+    /// 本次场景的全部滚动容器，窗口根在前，其余按发射顺序。
+    pub fn scroll_containers(&self) -> &[ScrollContainer] {
+        &self.scroll_containers
+    }
+
+    /// 按容器元素身份查找滚动度量；`None` 表示窗口根。
+    pub fn scroll_container(&self, node: Option<NodeId>) -> Option<&ScrollContainer> {
+        self.scroll_containers
+            .iter()
+            .find(|container| container.node() == node)
+    }
+
+    /// 覆盖式滚动条的绘制顺序（根在前，内层/后发射的容器在后）。
+    pub fn scrollbars(&self) -> &[Scrollbar] {
+        &self.scrollbars
+    }
+
+    /// 指针下的滚动条；后绘制的覆盖层优先。
+    pub fn scrollbar_at(&self, point: Point) -> Option<Scrollbar> {
+        self.scrollbars
+            .iter()
+            .rev()
+            .copied()
+            .find(|bar| bar.hit(point))
+    }
+
+    /// 指针下最深的可滚动容器到窗口根的候选链。
+    ///
+    /// 只包含该点实际命中的元素祖先中接受用户滚动的容器，按由内到外排列；
+    /// 末项是窗口根（`None`）。指针落在 overlay 层且层内没有可滚动容器时
+    /// 返回空链：overlay 内的滚轮默认不传给页面。命中点不在任何元素上
+    /// （例如合成根间隙）或落在视口外时返回只含窗口根的链。
+    pub fn scroll_chain_at(&self, point: Point) -> Vec<Option<NodeId>> {
+        let viewport = Rect::new(0.0, 0.0, self.viewport.width(), self.viewport.height());
+        if !viewport.contains(point) {
+            // 视口外的滚轮（例如焦点路由把远处窗口的滚轮送进来）回落到
+            // 窗口根；overlay 的 opt-out 只作用于真正落在层内的指针。
+            return vec![None];
+        }
+        let Some(target) = self.hit_test(point) else {
+            return vec![None];
+        };
+        self.scroll_chain_from(target)
+    }
+
+    /// 某个元素祖先链上的可滚动容器，由内到外；末项是窗口根。
+    ///
+    /// 键盘滚动以焦点元素的这条链为准。overlay 层内同样不越过层边界。
+    pub fn scroll_chain_for_node(&self, node: NodeId) -> Vec<Option<NodeId>> {
+        self.scroll_chain_from(node)
+    }
+
+    fn scroll_chain_from(&self, node: NodeId) -> Vec<Option<NodeId>> {
+        let Some(target) = self.node(node) else {
+            return Vec::new();
+        };
+        let overlay = target.layer() == SceneLayer::Overlay;
+        let mut chain = Vec::new();
+        let mut current = Some(node);
+        while let Some(id) = current {
+            let Some(element) = self.node(id) else {
+                break;
+            };
+            if overlay && element.layer() != SceneLayer::Overlay {
+                // 越过 overlay 根后不再向页面链传递。
+                break;
+            }
+            if let Some(container) = self.scroll_container(Some(id))
+                && (container.accepts_horizontal() || container.accepts_vertical())
+            {
+                chain.push(Some(id));
+            }
+            current = element.parent();
+        }
+        if !overlay {
+            chain.push(None);
+        }
+        chain
+    }
+
+    /// 把 `node` 逐层显露到最近的可滚动祖先所需的偏移变化，由内到外。
+    ///
+    /// 只返回实际改变偏移的项；窗口根只做垂直显露。目标矩形使用未裁剪的
+    /// 边框盒，内层调整后的几何会继续影响外层判断。内容范围夹取后的残余
+    /// 位移被接受（最多夹到端点）。
+    pub fn scroll_offsets_to_reveal(&self, node: NodeId) -> Vec<(Option<NodeId>, ScrollOffset)> {
+        let Some(element) = self.node(node) else {
+            return Vec::new();
+        };
+        let overlay = element.layer() == SceneLayer::Overlay;
+        let mut rect = element.rect();
+        let mut changes = Vec::new();
+        let mut current = element.parent();
+        while let Some(id) = current {
+            let Some(parent) = self.node(id) else {
+                break;
+            };
+            if overlay && parent.layer() != SceneLayer::Overlay {
+                // 与滚轮链同一条 overlay 边界：层内元素不显露到页面容器。
+                break;
+            }
+            if let Some(container) = self.scroll_container(Some(id)) {
+                let next = reveal_container(container, rect);
+                if next.offset() != container.offset() {
+                    let delta_x = next.offset().x() - container.offset().x();
+                    let delta_y = next.offset().y() - container.offset().y();
+                    changes.push((Some(id), next.offset()));
+                    rect = Rect::new(
+                        rect.x - delta_x as f32,
+                        rect.y - delta_y as f32,
+                        rect.width,
+                        rect.height,
+                    );
+                }
+            }
+            current = parent.parent();
+        }
+        if !overlay && let Some(container) = self.scroll_container(None) {
+            let next = reveal_container(container, rect);
+            if next.offset() != container.offset() {
+                changes.push((None, next.offset()));
+            }
+        }
+        changes
+    }
+
     /// 是否绘制 caret；几何在 `decorations` 中保留，供 IME 定位使用。
     pub const fn caret_visible(&self) -> bool {
         self.caret_visible
@@ -808,8 +987,8 @@ impl Scene {
         self.id
     }
 
-    /// 可见元素的绘制记录载荷，与 [`Scene::visible_elements`] 同序；内容坐标。
-    pub(crate) fn paint_elements(&self) -> &[PaintElement] {
+    /// 可见元素的绘制记录载荷，与 [`Scene::visible_elements`] 同序。
+    pub(crate) fn paint_elements(&self) -> &[PaintEntry] {
         &self.paint
     }
 
@@ -848,9 +1027,7 @@ impl Scene {
             .iter()
             .rev()
             .map(|index| &self.elements[*index as usize])
-            .find(|element| {
-                element.rect.contains(point) && element.clip.is_none_or(|clip| clip.contains(point))
-            })
+            .find(|element| element.rect.contains(point) && element.clip.contains(point))
             .map(SceneElement::id)
     }
 
@@ -860,16 +1037,20 @@ impl Scene {
     /// 宿主构造指针载荷的瞬时几何，不是第二棵保留树。
     pub fn hit_chain(&self, point: Point) -> Option<HitChain> {
         let target = self.hit_test(point)?;
-        let clip = Rect::new(0.0, 0.0, self.viewport.width(), self.viewport.height());
         let mut levels = Vec::new();
         let mut current = Some(target);
         while let Some(node) = current {
             let element = self.node(node)?;
+            // 已应用的平移是内容原点与场景原点之差；同一元素的全部后代共享
+            // 同一累计偏移，因此这里报告这一级边框盒的累计滚动。
+            let x = element.content_rect.x - element.rect.x;
+            let y = element.content_rect.y - element.rect.y;
             levels.push(HitChainLevel {
                 node,
                 rect: element.rect,
-                clip: Some(clip),
-                scroll_offset: self.scroll_offset,
+                clip: Some(element.clip),
+                scroll_offset: y.round() as i32,
+                scroll_x: x.round() as i32,
             });
             current = element.parent;
         }
@@ -903,6 +1084,61 @@ impl Scene {
             self.max_scroll_offset,
         )
     }
+}
+
+/// 两个矩形的交集；没有正面积交集时返回零面积矩形。
+fn intersect_rect(left: Rect, right: Rect) -> Rect {
+    let x = left.x.max(right.x);
+    let y = left.y.max(right.y);
+    let width = (left.right().min(right.right()) - x).max(0.0);
+    let height = (left.bottom().min(right.bottom()) - y).max(0.0);
+    Rect::new(x, y, width, height)
+}
+
+/// 一个容器对目标矩形的显露落点：逐轴最小移动并夹到内容范围。
+fn reveal_container(container: &ScrollContainer, rect: Rect) -> ScrollContainer {
+    let mut offset = container.offset();
+    if container.accepts_vertical() {
+        let padding = container.padding_box();
+        let delta = if rect.y < padding.y {
+            rect.y.floor() as i32 - padding.y.floor() as i32
+        } else if rect.bottom() > padding.bottom() {
+            (rect.bottom() - padding.bottom()).ceil() as i32
+        } else {
+            0
+        };
+        offset = ScrollOffset::new(
+            offset.x(),
+            container.clamp_axis(ScrollAxis::Vertical, offset.y() + delta),
+        );
+    }
+    if container.accepts_horizontal() {
+        let padding = container.padding_box();
+        let delta = if rect.x < padding.x {
+            rect.x.floor() as i32 - padding.x.floor() as i32
+        } else if rect.right() > padding.right() {
+            (rect.right() - padding.right()).ceil() as i32
+        } else {
+            0
+        };
+        offset = ScrollOffset::new(
+            container.clamp_axis(ScrollAxis::Horizontal, offset.x() + delta),
+            offset.y(),
+        );
+    }
+    ScrollContainer::new(
+        container.node(),
+        container.border_box(),
+        container.padding_box(),
+        container.content_width(),
+        container.content_height(),
+        offset,
+        container.max_offset(),
+        container.overflow_x(),
+        container.overflow_y(),
+        container.scrollbar_width(),
+        container.layer(),
+    )
 }
 
 /// ADR-0011 的行窗口公式：视口顶端所在行与覆盖视口内完整/部分行的数量。

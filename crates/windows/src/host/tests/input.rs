@@ -70,21 +70,27 @@ fn scrollbar_drag_offsets_follow_the_pointer_and_clamp() {
     let travel = track.height - thumb.height;
     let middle = track.y + travel / 2.0 + 10.0;
     assert_eq!(
-        scrollbar_drag_offset(track, thumb, 10.0, middle, 1000),
+        scrollbar_drag_offset(track, thumb, 10.0, middle, 1000, ScrollAxis::Vertical),
         Some(500)
     );
     assert_eq!(
-        scrollbar_drag_offset(track, thumb, 10.0, -1000.0, 1000),
+        scrollbar_drag_offset(track, thumb, 10.0, -1000.0, 1000, ScrollAxis::Vertical),
         Some(0)
     );
     assert_eq!(
-        scrollbar_drag_offset(track, thumb, 10.0, 10_000.0, 1000),
+        scrollbar_drag_offset(track, thumb, 10.0, 10_000.0, 1000, ScrollAxis::Vertical),
         Some(1000)
     );
     // 轨道高度等于 thumb 时没有行程；不可滚动的场景没有可拖的偏移。
     // 两者都返回 None，调用方保持现有偏移不动。
-    assert_eq!(scrollbar_drag_offset(track, track, 0.0, 320.0, 1000), None);
-    assert_eq!(scrollbar_drag_offset(track, thumb, 0.0, 320.0, 0), None);
+    assert_eq!(
+        scrollbar_drag_offset(track, track, 0.0, 320.0, 1000, ScrollAxis::Vertical),
+        None
+    );
+    assert_eq!(
+        scrollbar_drag_offset(track, thumb, 0.0, 320.0, 0, ScrollAxis::Vertical),
+        None
+    );
 }
 
 #[test]

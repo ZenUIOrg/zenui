@@ -115,11 +115,6 @@ impl Damage {
         self.rects.push(merged);
     }
 
-    /// 加入平移后的内容坐标矩形；`offset` 是场景已应用滚动偏移。
-    pub(crate) fn push_translated(&mut self, rect: &Rect, offset: i32, viewport: Viewport) {
-        self.push(&translated(*rect, offset), viewport);
-    }
-
     /// 并入另一个 damage；用于把 caret/滚动条等覆盖层差异与元素差异合在一起。
     pub(crate) fn absorb(&mut self, other: &Self, viewport: Viewport) {
         self.full |= other.full;
@@ -127,11 +122,6 @@ impl Damage {
             self.push(rect, viewport);
         }
     }
-}
-
-/// 内容坐标矩形平移成场景坐标：滚动偏移向负 y 平移。
-pub(crate) fn translated(rect: Rect, offset: i32) -> Rect {
-    Rect::new(rect.x, rect.y - offset as f32, rect.width, rect.height)
 }
 
 fn clip_rect(rect: Rect, clip: Rect) -> Option<Rect> {

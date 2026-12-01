@@ -1,4 +1,4 @@
-//! 间距、圆角、字号、字重、行高与边框宽度 token。
+//! 间距、圆角、字号、字重、行高、边框宽度与滚动条宽度 token。
 
 use super::{TokenDescriptor, TokenId, UnknownToken};
 
@@ -318,5 +318,49 @@ impl BorderWidthToken {
     /// 本类别的全部登记项，按登记顺序。
     pub fn tokens() -> impl Iterator<Item = &'static TokenDescriptor> {
         super::category_tokens(super::TokenKind::BorderWidth)
+    }
+}
+
+/// 覆盖式滚动条宽度 token；名称是 `scrollbar.width.<档位>`，值以逻辑点表示。
+///
+/// `None` 隐藏滚动条但保留滚轮、键盘与 UIA 滚动；它不改变容器的可滚动性。
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum ScrollbarWidthToken {
+    /// `scrollbar.width.none`：0 点，不绘制滚动条。
+    None,
+    /// `scrollbar.width.thin`：4 点。
+    Thin,
+    /// `scrollbar.width.default`：8 点。
+    Default,
+}
+
+impl ScrollbarWidthToken {
+    /// 按 canonical 名称查找滚动条宽度 token。
+    ///
+    /// # Errors
+    ///
+    /// 名称未登记或属于其它类别时返回 [`UnknownToken`]。
+    pub fn from_name(name: &str) -> Result<Self, UnknownToken> {
+        match TokenId::from_name(name)? {
+            TokenId::ScrollbarWidth(token) => Ok(token),
+            _ => Err(UnknownToken::new(name)),
+        }
+    }
+
+    /// 这个 token 的登记项。
+    ///
+    /// 每个 variant 在登记表中恰有一条记录；缺登记是 crate 内部错误。
+    pub fn descriptor(self) -> &'static TokenDescriptor {
+        TokenId::ScrollbarWidth(self).descriptor()
+    }
+
+    /// canonical 名称。
+    pub fn name(self) -> &'static str {
+        self.descriptor().name()
+    }
+
+    /// 本类别的全部登记项，按登记顺序。
+    pub fn tokens() -> impl Iterator<Item = &'static TokenDescriptor> {
+        super::category_tokens(super::TokenKind::ScrollbarWidth)
     }
 }
