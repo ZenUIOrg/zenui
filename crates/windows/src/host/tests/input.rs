@@ -2687,7 +2687,7 @@ fn a_reveal_that_moves_the_offset_resets_the_wheel_residue() {
     host.windows.get_mut(MAIN).expect("the main window").wheel = wheel(WheelLines::Lines(3));
     let sub_notch = WPARAM((((-24i16) as u16 as u32) << 16) as usize);
     with_main(&mut host, |host, window| {
-        host.wheel_scrolled(window, sub_notch)
+        host.wheel_scrolled(window, sub_notch, LPARAM(0))
             .expect("apply a sub-notch wheel step");
         assert_eq!(window.scroll_offset, 14, "the sub-notch step applies");
         assert_ne!(

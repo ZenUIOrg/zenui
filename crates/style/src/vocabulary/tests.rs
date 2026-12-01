@@ -96,6 +96,23 @@ const CURRENT_EVENTS: &[&str] = &[
     "compositionupdate",
     "compositionend",
     "compositioncancel",
+    "pointerdown",
+    "pointerdown_capture",
+    "pointerdown_bubble",
+    "pointermove",
+    "pointermove_capture",
+    "pointermove_bubble",
+    "pointerup",
+    "pointerup_capture",
+    "pointerup_bubble",
+    "pointercancel",
+    "pointercancel_capture",
+    "pointercancel_bubble",
+    "pointerenter",
+    "pointerleave",
+    "wheel",
+    "wheel_capture",
+    "wheel_bubble",
 ];
 
 fn names_of<T: Copy>(entries: &'static [VocabularyEntry<T>]) -> Vec<&'static str> {

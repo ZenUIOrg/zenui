@@ -37,6 +37,8 @@ pub(super) struct PendingOverlay {
     pub(super) node: TaffyNodeId,
     pub(super) origin: Point,
     pub(super) content_origin: Point,
+    /// 逻辑父元素；overlay 层发射时仍保留命中路径的祖先关系。
+    pub(super) parent: Option<NodeId>,
     z_index: i32,
     logical_index: u64,
 }
@@ -79,6 +81,7 @@ impl Stacking {
         node: TaffyNodeId,
         origin: Point,
         content_origin: Point,
+        parent: Option<NodeId>,
         z_index: i32,
         id: NodeId,
     ) {
@@ -86,6 +89,7 @@ impl Stacking {
             node,
             origin,
             content_origin,
+            parent,
             z_index,
             logical_index: self.logical_order.get(&id).copied().unwrap_or(u64::MAX),
         });

@@ -88,6 +88,7 @@ impl SceneKey {
 #[derive(Clone, Debug)]
 pub struct SceneElement {
     id: NodeId,
+    parent: Option<NodeId>,
     tag: &'static str,
     rect: Rect,
     visual: Visual,
@@ -112,6 +113,11 @@ impl SceneElement {
     /// 稳定的 Node ID；重新挂载才产生新身份。
     pub const fn id(&self) -> NodeId {
         self.id
+    }
+
+    /// 父元素身份；根元素的父级是结构节点而不是元素，因此为 `None`。
+    pub const fn parent(&self) -> Option<NodeId> {
+        self.parent
     }
 
     /// 已提交的 intrinsic 名称。
@@ -200,6 +206,65 @@ fn caret_distance(caret: Rect, point: Point) -> f32 {
         0.0
     };
     dx * dx + dy * dy
+}
+
+/// 一次命中的元素层级；路径按“最深命中 → 根”排列。
+///
+/// `rect` 是已平移到场景坐标的边框盒；`clip` 是这一级实际生效的裁剪，
+/// 当前窗口模型只有视口裁剪；`scroll_offset` 是这一级内容已经应用的垂直
+/// 滚动偏移。宿主把它换算成 `zenui_view::HitPath` 交给 runtime，场景本身
+/// 不保留指针状态。
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct HitChainLevel {
+    node: NodeId,
+    rect: Rect,
+    clip: Option<Rect>,
+    scroll_offset: i32,
+}
+
+impl HitChainLevel {
+    /// 这一级的元素身份。
+    pub const fn node(self) -> NodeId {
+        self.node
+    }
+
+    /// 这一级的已提交窗口逻辑矩形。
+    pub const fn rect(self) -> Rect {
+        self.rect
+    }
+
+    /// 这一级实际生效的裁剪矩形。
+    pub const fn clip(self) -> Option<Rect> {
+        self.clip
+    }
+
+    /// 这一级内容已经应用的垂直滚动偏移（逻辑像素）。
+    pub const fn scroll_offset(self) -> i32 {
+        self.scroll_offset
+    }
+}
+
+/// 一次命中的完整路径；最深命中在前。
+#[derive(Clone, Debug, PartialEq)]
+pub struct HitChain {
+    levels: Vec<HitChainLevel>,
+}
+
+impl HitChain {
+    /// 全部层级，最深命中在前。
+    pub fn levels(&self) -> &[HitChainLevel] {
+        &self.levels
+    }
+
+    /// 最深命中元素。
+    pub fn target(&self) -> Option<NodeId> {
+        self.levels.first().map(|level| level.node)
+    }
+
+    /// 路径是否为空。
+    pub fn is_empty(&self) -> bool {
+        self.levels.is_empty()
+    }
 }
 
 /// 后端为该元素绘制哪一种内建视觉。
@@ -741,6 +806,28 @@ impl Scene {
             .map(|index| &self.elements[*index as usize])
             .find(|element| element.rect.contains(point))
             .map(SceneElement::id)
+    }
+
+    /// 命中点下的元素链：最深命中 → 根；没有命中时返回 `None`。
+    ///
+    /// 每级携带平移后的窗口逻辑矩形、实际裁剪与已应用的滚动偏移；这是
+    /// 宿主构造指针载荷的瞬时几何，不是第二棵保留树。
+    pub fn hit_chain(&self, point: Point) -> Option<HitChain> {
+        let target = self.hit_test(point)?;
+        let clip = Rect::new(0.0, 0.0, self.viewport.width(), self.viewport.height());
+        let mut levels = Vec::new();
+        let mut current = Some(target);
+        while let Some(node) = current {
+            let element = self.node(node)?;
+            levels.push(HitChainLevel {
+                node,
+                rect: element.rect,
+                clip: Some(clip),
+                scroll_offset: self.scroll_offset,
+            });
+            current = element.parent;
+        }
+        Some(HitChain { levels })
     }
 
     /// 按绘制顺序排列的文本编辑装饰。

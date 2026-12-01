@@ -50,38 +50,59 @@ impl Host {
         }
     }
 
-    /// 一次左键按下：文本输入在按下时聚焦并放置 caret；按钮与复选框只记录
-    /// 按住目标并捕获指针，激活发生在同一节点上松开时。
-    ///
-    /// `lparam` 是客户区物理像素坐标；场景几何是逻辑像素，按最近一次呈现的 scale 换算。
+    /// 一次指针按下（鼠标回退路径）：主键按下。
     pub(super) fn pointer_pressed(
         &mut self,
         window: &mut WindowHost,
         lparam: LPARAM,
     ) -> Result<(), HostError> {
-        self.pointer_pressed_count(window, lparam, 1)
+        let sample = mouse_sample(PointerEventKind::Down, MouseButton::Primary, lparam, true);
+        self.pointer_down(window, sample, true)
     }
 
+    /// 旧的双击消息路径；计数由 runtime 按时间与距离合成，入口只保留兼容。
     pub(super) fn pointer_pressed_count(
         &mut self,
         window: &mut WindowHost,
         lparam: LPARAM,
-        click_count: u8,
+        _click_count: u8,
     ) -> Result<(), HostError> {
-        window.click_count = click_count;
-        window.pressed_hit = None;
-        // 一次按下只保留本次解析的目标；提前返回的分支也需要清掉上一次
-        // 双击目标，否则松开时会把它当作本次按压的目标。
-        window.pressed_dblclick = None;
-        // 一次指针按下只属于一个窗口；其它窗口的按压瞬态立即结束。
-        self.clear_pressed_except(window.ctx.key());
-        window.char_suppression = None;
+        self.pointer_pressed(window, lparam)
+    }
+
+    /// 鼠标次键/中键按下；不移动焦点。
+    pub(super) fn pointer_button_pressed(
+        &mut self,
+        window: &mut WindowHost,
+        lparam: LPARAM,
+        button: MouseButton,
+    ) -> Result<(), HostError> {
+        let sample = mouse_sample(PointerEventKind::Down, button, lparam, true);
+        self.pointer_down(window, sample, false)
+    }
+
+    /// 一次指针按下：hover、pointerdown 事件、焦点/caret 与平台捕获。
+    fn pointer_down(
+        &mut self,
+        window: &mut WindowHost,
+        sample: PointerSample,
+        focus: bool,
+    ) -> Result<(), HostError> {
         let scale = window
             .scene
             .as_ref()
             .map_or(1.0, |scene| scene.viewport().scale());
-        let point = pointer_point(lparam, scale);
+        let point = Point::new(
+            sample.physical.0 as f32 / scale,
+            sample.physical.1 as f32 / scale,
+        );
+        window.pressed = None;
+        // 一次指针按下只属于一个窗口；其它窗口的按压瞬态立即结束。
+        self.clear_pressed_except(window.ctx.key());
+        window.char_suppression = None;
         window.pointer = Some(point);
+        window.pointer_id = sample.id;
+        window.pointer_type = sample.pointer_type;
         window.paint_requested = true;
 
         // 覆盖层滚动条先于内容获得命中：拖动 thumb 或点击轨道只滚动，
@@ -90,19 +111,41 @@ impl Host {
             && bar.hit(point)
         {
             window.hovered = None;
-            window.pressed = None;
             return self.scrollbar_pressed(window, bar, point);
         }
 
         // 指针操作会移动焦点或 caret；先结束任何组合，避免 preedit 跟随到别处。
         self.cancel_compositions(window)?;
-        let Some((node, visual, caret)) = window.scene.as_ref().and_then(|scene| {
+        let input = pointer_input(window, &sample, point);
+        let report = self.runtime.dispatch_pointer(input);
+        let reveal = report
+            .as_ref()
+            .is_ok_and(|report| report.reveal().needs_reveal());
+        self.surface_turn_report(Some(window.ctx.key()), &report);
+        ignore_expected_dispatch(report)?;
+        window.reveal_requested |= reveal;
+        // 平台捕获保证指针离开客户区后 up/cancel 仍回到本窗口；鼠标、笔与
+        // 触控使用同一入口，宿主在 up/cancel/捕获丢失时释放。
+        // 安全：捕获转移会同步向旧捕获窗口送出 WM_CAPTURECHANGED；
+        // 在禁止重入的窗口里调用 SetCapture。
+        self.without_routing(Some(window.hwnd()), |_| unsafe {
+            SetCapture(window.hwnd());
+        });
+
+        // 指针处理器可能重挂载目标；焦点/caret 只落在最新场景中仍命中的启用元素上。
+        let hit = window.scene.as_ref().and_then(|scene| {
             let node = scene.hit_test(point)?;
             let element = scene.node(node)?;
             Some((node, element.visual(), element.caret_index(point)))
-        }) else {
+        });
+        let hit = hit.filter(|(node, _, _)| {
+            !self
+                .runtime
+                .node_effectively_disabled(*node)
+                .unwrap_or(true)
+        });
+        let Some((node, visual, caret)) = hit else {
             window.hovered = None;
-            window.pressed = None;
             let report = self
                 .runtime
                 .blur_in(window.ctx)
@@ -110,62 +153,59 @@ impl Host {
             self.surface_report(Some(window.ctx.key()), &report);
             return Ok(());
         };
-
-        // 禁用状态按整个元素路径判定；子元素不能因为自身没写 disabled 就激活。
-        if self.runtime.node_effectively_disabled(node).unwrap_or(true) {
-            window.hovered = None;
-            window.pressed = None;
-            return Ok(());
-        }
         window.hovered = Some(node);
-        window.pressed_hit = Some(node);
-
-        // 按下与 headless 共用 Press Intent：最近可聚焦祖先获得焦点，text-input
-        // 使用场景算出的字符偏移放置 caret；禁用目标不会走到这里。
-        let press = self.runtime.dispatch_intent(Intent::press(node, caret));
-        let reveal = press
-            .as_ref()
-            .is_ok_and(|report| report.reveal().needs_reveal());
-        self.surface_turn_report(Some(window.ctx.key()), &press);
-        ignore_expected_dispatch(press)?;
-
-        if visual == Visual::TextInput {
-            // 可见切片内的点击通常不需要移动；caret 落在视口外时由同一
-            // 显露规则拉回。焦点与 caret 都没变时不做显露。
-            window.reveal_requested |= reveal;
-        }
-        // 按压目标是路由后的最近 click 元素，而不是命中的内层子节点；
-        // 松开时在同一目标上才激活。双击目标单独解析：只有 on:dblclick
-        // 的普通元素没有 click 目标，但仍需要在松开时接收双击意图。
-        window.pressed = self.runtime.click_target(node).ok().flatten();
-        window.pressed_dblclick = self.runtime.dblclick_target(node).ok().flatten();
-        if window.pressed.is_some() || window.pressed_dblclick.is_some() {
-            // 捕获转移会同步向旧捕获窗口送出 WM_CAPTURECHANGED；
-            // 在禁止重入的窗口里调用 SetCapture。
-            // 安全：捕获指针，拖动离开后的松开仍回到本窗口，但不再激活。
-            self.without_routing(Some(window.hwnd()), |_| unsafe {
-                SetCapture(window.hwnd());
-            });
+        if focus {
+            // 按下与 headless 共用 Press Intent：最近可聚焦祖先获得焦点，
+            // text-input 使用场景算出的字符偏移放置 caret；禁用目标不会走到这里。
+            let press = self.runtime.dispatch_intent(Intent::press(node, caret));
+            let press_reveal = press
+                .as_ref()
+                .is_ok_and(|report| report.reveal().needs_reveal());
+            self.surface_turn_report(Some(window.ctx.key()), &press);
+            ignore_expected_dispatch(press)?;
+            if visual == Visual::TextInput {
+                window.reveal_requested |= press_reveal;
+            }
+            // 按压目标是路由后的最近 click 元素，而不是命中的内层子节点；
+            // 松开时 runtime 按同一目标合成 click。
+            window.pressed = self.runtime.click_target(node).ok().flatten();
         }
         Ok(())
     }
 
-    /// 指针移动：更新悬停目标；按住时离开原目标会清除按住状态。
+    /// 指针移动：更新悬停目标并路由 pointermove；按住时离开原目标会清除按住状态。
     pub(super) fn pointer_moved(
         &mut self,
         window: &mut WindowHost,
         lparam: LPARAM,
     ) -> Result<(), HostError> {
+        let sample = mouse_sample(PointerEventKind::Move, MouseButton::Primary, lparam, false);
+        self.pointer_move(window, sample)
+    }
+
+    fn pointer_move(
+        &mut self,
+        window: &mut WindowHost,
+        sample: PointerSample,
+    ) -> Result<(), HostError> {
         let scale = window
             .scene
             .as_ref()
             .map_or(1.0, |scene| scene.viewport().scale());
-        let point = pointer_point(lparam, scale);
+        let point = Point::new(
+            sample.physical.0 as f32 / scale,
+            sample.physical.1 as f32 / scale,
+        );
         window.pointer = Some(point);
         self.arm_leave_tracking(window);
         if window.scrollbar_drag.is_some() {
             return self.drag_scrollbar(window, point);
         }
+
+        let input = pointer_input(window, &sample, point);
+        let report = self.runtime.dispatch_pointer(input);
+        self.surface_turn_report(Some(window.ctx.key()), &report);
+        ignore_expected_dispatch(report)?;
 
         let hovered = window
             .scene
@@ -187,22 +227,29 @@ impl Host {
             window.pressed = None;
             changed = true;
         }
-        // 双击目标按同一规则结束：拖离后松开不能跨目标触发 on:dblclick。
-        if window.pressed_dblclick.is_some()
-            && hovered.and_then(|hit| self.runtime.dblclick_target(hit).ok().flatten())
-                != window.pressed_dblclick
-        {
-            window.pressed_dblclick = None;
-            changed = true;
-        }
         if changed {
             window.paint_requested = true;
         }
         Ok(())
     }
 
-    /// 指针离开客户区：清除悬停；按住目标由松开或捕获丢失结束。
+    /// 指针离开客户区：清除悬停并派发 leave；按住目标由松开或捕获丢失结束。
     pub(super) fn pointer_left(&mut self, window: &mut WindowHost) -> Result<(), HostError> {
+        let position = window.pointer.unwrap_or(Point::ZERO);
+        let mut input = PointerInput::new(
+            PointerEventKind::Leave,
+            1,
+            PointerType::Mouse,
+            zenui_runtime::Point::new(position.x, position.y),
+        )
+        .with_modifiers(pointer_modifiers());
+        input = input.with_window(WindowTarget::new(
+            window.ctx.runtime_id(),
+            window.ctx.activation_id(),
+        ));
+        let report = self.runtime.dispatch_pointer(input);
+        self.surface_turn_report(Some(window.ctx.key()), &report);
+        ignore_expected_dispatch(report)?;
         window.tracking_leave = false;
         window.pointer = None;
         if window.hovered.take().is_some() {
@@ -211,22 +258,40 @@ impl Host {
         Ok(())
     }
 
-    /// 宿主当前是否接受这个窗口的指针、键盘或 UIA 输入。
-    pub(super) fn window_accepts_host_input(&self, window: &WindowHost) -> bool {
-        !window.close_requested && window.enabled && self.runtime.window_accepts_input(window.ctx)
-    }
-
-    /// 左键松开：只有仍命中同一个启用节点时才激活按钮或复选框。
+    /// 左键松开（鼠标回退路径）。
     pub(super) fn pointer_released(
         &mut self,
         window: &mut WindowHost,
         lparam: LPARAM,
     ) -> Result<(), HostError> {
+        let sample = mouse_sample(PointerEventKind::Up, MouseButton::Primary, lparam, false);
+        self.pointer_up(window, sample)
+    }
+
+    /// 次键/中键松开；鼠标回退路径的上下文菜单由默认窗口过程生成。
+    pub(super) fn pointer_button_released(
+        &mut self,
+        window: &mut WindowHost,
+        lparam: LPARAM,
+        button: MouseButton,
+    ) -> Result<(), HostError> {
+        let sample = mouse_sample(PointerEventKind::Up, button, lparam, false);
+        self.pointer_up(window, sample)
+    }
+
+    fn pointer_up(
+        &mut self,
+        window: &mut WindowHost,
+        sample: PointerSample,
+    ) -> Result<(), HostError> {
         let scale = window
             .scene
             .as_ref()
             .map_or(1.0, |scene| scene.viewport().scale());
-        let point = pointer_point(lparam, scale);
+        let point = Point::new(
+            sample.physical.0 as f32 / scale,
+            sample.physical.1 as f32 / scale,
+        );
         window.pointer = Some(point);
         if window.scrollbar_drag.take().is_some() {
             // 松开只结束拖动：不激活指针下的元素，也不改焦点。
@@ -238,48 +303,22 @@ impl Host {
             window.paint_requested = true;
             return Ok(());
         }
-        // 先取走目标：松开后的捕获释放会同步送出 WM_CAPTURECHANGED，
-        // 那条消息不能把这次松开要激活的目标一起清掉。
-        let target = window.pressed.take();
-        let dblclick_target = window.pressed_dblclick.take();
-        let hit = window.pressed_hit.take();
+        if sample.kind == PointerEventKind::Cancel {
+            return self.pointer_cancelled(window, sample);
+        }
+        let input = pointer_input(window, &sample, point);
+        let report = self.runtime.dispatch_pointer(input);
+        let reveal = report
+            .as_ref()
+            .is_ok_and(|report| report.reveal().needs_reveal());
+        self.surface_turn_report(Some(window.ctx.key()), &report);
+        ignore_expected_dispatch(report)?;
+        window.reveal_requested |= reveal;
         // 捕获释放在窗口过程借出宿主之后进行：`ReleaseCapture` 会同步送达
         // `WM_CAPTURECHANGED`，嵌套的 `with_host` 不能与外层 `&mut Host` 重叠。
         window.release_capture = true;
         window.paint_requested = true;
-        let activated = target.is_some_and(|pressed| {
-            !self
-                .runtime
-                .node_effectively_disabled(pressed)
-                .unwrap_or(true)
-                && window.scene.as_ref().is_some_and(|scene| {
-                    scene.hit_test(point).is_some_and(|hit| {
-                        self.runtime.click_target(hit).ok().flatten() == Some(pressed)
-                    })
-                })
-        });
-        if activated && let Some(node) = target {
-            let hit = hit.unwrap_or(node);
-            self.dispatch_click_release(window, hit, point)?;
-        } else if target.is_none()
-            && window.click_count >= 2
-            && let Some(pressed) = dblclick_target
-            && !self
-                .runtime
-                .node_effectively_disabled(pressed)
-                .unwrap_or(true)
-            && window.scene.as_ref().is_some_and(|scene| {
-                scene.hit_test(point).is_some_and(|hit| {
-                    self.runtime.dblclick_target(hit).ok().flatten() == Some(pressed)
-                })
-            })
-        {
-            // 只有 on:dblclick 的元素没有普通 click 目标：第二次按下的
-            // 双击目标在这里接管同一条 count-2 意图，单击仍不派发。
-            let hit = hit.unwrap_or(pressed);
-            self.dispatch_click_release(window, hit, point)?;
-        }
-
+        window.pressed = None;
         window.hovered = window
             .scene
             .as_ref()
@@ -293,39 +332,257 @@ impl Host {
         Ok(())
     }
 
-    /// 松开后的 click 派发：普通目标与双击兜底共用一条 count 意图。
-    ///
-    /// `hit` 保留原始命中节点，capture/bubble 仍沿完整路径运行；runtime 在
-    /// turn 内按 `click_count` 决定是否追加 `on:dblclick`。
-    pub(super) fn dispatch_click_release(
+    /// 指针交互取消：路由 pointercancel、释放捕获并清除按压视觉。
+    fn pointer_cancelled(
         &mut self,
         window: &mut WindowHost,
-        hit: NodeId,
-        point: Point,
+        sample: PointerSample,
     ) -> Result<(), HostError> {
-        let report = self.runtime.dispatch_intent(Intent::click_detailed(
-            hit,
-            Some(zenui_runtime::Point::new(point.x, point.y)),
-            Some(MouseButton::Primary),
-            window.click_count,
-            pointer_modifiers(),
+        let position = window.pointer.unwrap_or(Point::ZERO);
+        let input = PointerInput::new(
+            PointerEventKind::Cancel,
+            sample.id,
+            sample.pointer_type,
+            zenui_runtime::Point::new(position.x, position.y),
+        )
+        .with_modifiers(pointer_modifiers())
+        .with_hit_path(pointer_hit_path(window, position))
+        .with_window(WindowTarget::new(
+            window.ctx.runtime_id(),
+            window.ctx.activation_id(),
         ));
-        // 激活处理器可能卸载当前焦点并结算到新的可见目标；runtime 在
-        // 这个 turn 里报告了焦点变化，宿主必须像其它输入一样申请显露。
-        window.reveal_requested |= report
-            .as_ref()
-            .is_ok_and(|report| report.reveal().needs_reveal());
+        let report = self.runtime.dispatch_pointer(input);
         self.surface_turn_report(Some(window.ctx.key()), &report);
         ignore_expected_dispatch(report)?;
-        window.click_count = 1;
+        window.pressed = None;
+        window.release_capture = true;
+        window.paint_requested = true;
         Ok(())
     }
 
-    /// 捕获丢失（例如系统抢走指针）：按住状态与 thumb 拖动都不能残留。
+    /// 一条 `WM_POINTER*` 消息：鼠标、笔与触控共享统一指针路径。
+    pub(super) fn pointer_message(
+        &mut self,
+        window: &mut WindowHost,
+        message: u32,
+        wparam: WPARAM,
+    ) -> Result<(), HostError> {
+        let pointer_id = (wparam.0 & 0xFFFF) as u32;
+        let kind = match message {
+            WM_POINTERDOWN => PointerEventKind::Down,
+            WM_POINTERUPDATE => PointerEventKind::Move,
+            WM_POINTERUP => PointerEventKind::Up,
+            WM_POINTERENTER => PointerEventKind::Enter,
+            WM_POINTERLEAVE => PointerEventKind::Leave,
+            _ => return Ok(()),
+        };
+        if kind == PointerEventKind::Leave {
+            return self.pointer_left(window);
+        }
+        // WM_POINTERENTER 与随后的 update 一样只更新命中路径。
+        let kind = if kind == PointerEventKind::Enter {
+            PointerEventKind::Move
+        } else {
+            kind
+        };
+        let Some(sample) = self.os_pointer_sample(window, pointer_id, kind) else {
+            // 指针在消息派发前已经结束；这是一次正常竞态。
+            return Ok(());
+        };
+        let secondary_up =
+            sample.kind == PointerEventKind::Up && sample.button == Some(MouseButton::Secondary);
+        let screen = secondary_up.then(|| client_to_screen(window.hwnd(), sample.physical));
+        let result = match sample.kind {
+            PointerEventKind::Down => self.pointer_down(window, sample, true),
+            PointerEventKind::Move | PointerEventKind::Enter => self.pointer_move(window, sample),
+            PointerEventKind::Up | PointerEventKind::Cancel => self.pointer_up(window, sample),
+            PointerEventKind::Leave => self.pointer_left(window),
+        };
+        result?;
+        // 次键松开补发一次节点上下文菜单；键盘与鼠标回退路径仍由窗口过程
+        // 的 WM_CONTEXTMENU 处理，避免重复菜单。
+        if let Some(screen) = screen {
+            post_context_menu(window.hwnd(), screen);
+        }
+        Ok(())
+    }
+
+    /// 从平台查询一次指针样本；测试构建优先使用注入值。
+    fn os_pointer_sample(
+        &self,
+        window: &WindowHost,
+        pointer_id: u32,
+        kind: PointerEventKind,
+    ) -> Option<PointerSample> {
+        #[cfg(test)]
+        if let Some(test) = window.test_pointer {
+            return Some(PointerSample {
+                kind,
+                id: pointer_id,
+                pointer_type: test.pointer_type,
+                primary: test.primary,
+                physical: (test.physical_x, test.physical_y),
+                button: test.button,
+                buttons: test.buttons,
+                pressure: test.pressure,
+            });
+        }
+        let mut info = POINTER_INFO::default();
+        // 安全：结构由本地值初始化；失败说明指针已经结束，丢弃消息。
+        unsafe { GetPointerInfo(pointer_id, &mut info) }.ok()?;
+        let pointer_type = if info.pointerType == PT_PEN {
+            PointerType::Pen
+        } else if info.pointerType == PT_TOUCH {
+            PointerType::Touch
+        } else {
+            PointerType::Mouse
+        };
+        let primary = info.pointerFlags.0 & POINTER_FLAG_PRIMARY.0 != 0;
+        let in_contact = info.pointerFlags.0 & POINTER_FLAG_INCONTACT.0 != 0;
+        let buttons = PointerButtons::new(
+            info.pointerFlags.0 & POINTER_FLAG_FIRSTBUTTON.0 != 0,
+            info.pointerFlags.0 & POINTER_FLAG_SECONDBUTTON.0 != 0,
+            info.pointerFlags.0 & POINTER_FLAG_THIRDBUTTON.0 != 0,
+        );
+        let button = match info.ButtonChangeType {
+            POINTER_CHANGE_FIRSTBUTTON_DOWN | POINTER_CHANGE_FIRSTBUTTON_UP => {
+                Some(MouseButton::Primary)
+            }
+            POINTER_CHANGE_SECONDBUTTON_DOWN | POINTER_CHANGE_SECONDBUTTON_UP => {
+                Some(MouseButton::Secondary)
+            }
+            POINTER_CHANGE_THIRDBUTTON_DOWN | POINTER_CHANGE_THIRDBUTTON_UP => {
+                Some(MouseButton::Middle)
+            }
+            _ => None,
+        };
+        let pressure = match pointer_type {
+            PointerType::Pen => {
+                pen_pressure(pointer_id).unwrap_or(if in_contact { 1.0 } else { 0.0 })
+            }
+            PointerType::Touch => {
+                touch_pressure(pointer_id).unwrap_or(if in_contact { 1.0 } else { 0.0 })
+            }
+            PointerType::Mouse => {
+                if buttons.is_empty() {
+                    0.0
+                } else {
+                    1.0
+                }
+            }
+        };
+        // 深入像素坐标换到客户区；DPI 由场景 scale 在调用方统一换算。
+        let mut screen = info.ptPixelLocation;
+        // 安全：screen 是本地输出缓冲；hwnd 由窗口条目持有。
+        unsafe {
+            let _ = ScreenToClient(window.hwnd(), &mut screen);
+        }
+        let cancel = info.pointerFlags.0 & POINTER_FLAG_CANCELED.0 != 0;
+        let kind = if cancel {
+            PointerEventKind::Cancel
+        } else {
+            kind
+        };
+        Some(PointerSample {
+            kind,
+            id: pointer_id,
+            pointer_type,
+            primary,
+            physical: (screen.x, screen.y),
+            button,
+            buttons,
+            pressure,
+        })
+    }
+
+    /// `WM_POINTERWHEEL`/`WM_POINTERHWHEEL`：滚轮增量换算成逻辑刻度后路由。
+    pub(super) fn pointer_wheel(
+        &mut self,
+        window: &mut WindowHost,
+        wparam: WPARAM,
+        message: u32,
+    ) -> Result<(), HostError> {
+        let delta = ((wparam.0 >> 16) as u16) as i16;
+        if delta == 0 || !self.window_accepts_host_input(window) {
+            return Ok(());
+        }
+        let pointer_id = (wparam.0 & 0xFFFF) as u32;
+        let point = self
+            .os_pointer_sample(window, pointer_id, PointerEventKind::Move)
+            .map(|sample| {
+                let scale = window
+                    .scene
+                    .as_ref()
+                    .map_or(1.0, |scene| scene.viewport().scale());
+                Point::new(
+                    sample.physical.0 as f32 / scale,
+                    sample.physical.1 as f32 / scale,
+                )
+            })
+            .or(window.pointer)
+            .unwrap_or(Point::ZERO);
+        let wheel = if message == WM_POINTERHWHEEL {
+            WheelDelta::new(f32::from(delta) / 120.0, 0.0)
+        } else {
+            WheelDelta::new(0.0, f32::from(delta) / 120.0)
+        };
+        if self.dispatch_wheel_event(window, wheel, point)? {
+            // 指针滚轮只有垂直方向有原生滚动默认。
+            if message == WM_POINTERWHEEL {
+                self.apply_wheel_delta(window, delta)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// 宿主默认滚轮动作之前的 typed wheel 事件；返回是否应执行滚动默认。
+    pub(super) fn dispatch_wheel_event(
+        &mut self,
+        window: &mut WindowHost,
+        delta: WheelDelta,
+        point: Point,
+    ) -> Result<bool, HostError> {
+        let mut input = WheelInput::new(delta, zenui_runtime::Point::new(point.x, point.y))
+            .with_modifiers(pointer_modifiers())
+            .with_hit_path(pointer_hit_path(window, point));
+        let _ = &mut input;
+        let report = self.runtime.dispatch_wheel(input);
+        let reveal = report
+            .as_ref()
+            .is_ok_and(|report| report.reveal().needs_reveal());
+        self.surface_turn_report(Some(window.ctx.key()), &report);
+        let blocked = report
+            .as_ref()
+            .is_ok_and(|report| report.outcome().consumed() || report.outcome().prevent_default())
+            || report.is_err();
+        ignore_expected_dispatch(report)?;
+        window.reveal_requested |= reveal;
+        Ok(!blocked)
+    }
+
+    /// 宿主当前是否接受这个窗口的指针、键盘或 UIA 输入。
+    pub(super) fn window_accepts_host_input(&self, window: &WindowHost) -> bool {
+        !window.close_requested && window.enabled && self.runtime.window_accepts_input(window.ctx)
+    }
+
+    /// 捕获丢失（例如系统抢走指针）：结束按压与 thumb 拖动，释放 runtime 捕获。
     pub(super) fn capture_lost(&mut self, window: &mut WindowHost) -> Result<(), HostError> {
         let drag = window.scrollbar_drag.take().is_some();
         let pressed = window.pressed.take().is_some();
-        window.pressed_dblclick = None;
+        if pressed {
+            let sample = PointerSample {
+                kind: PointerEventKind::Cancel,
+                id: window.pointer_id,
+                pointer_type: window.pointer_type,
+                primary: true,
+                physical: (0, 0),
+                button: None,
+                buttons: PointerButtons::NONE,
+                pressure: 0.0,
+            };
+            let _ = self.pointer_cancelled(window, sample);
+        }
+        let _ = self.runtime.release_pointer_capture_of(window.ctx);
         if pressed || drag {
             window.paint_requested = true;
         }
@@ -337,10 +594,10 @@ impl Host {
         window.char_suppression = None;
         let was_dragging = window.scrollbar_drag.take().is_some();
         let was_pressed = window.pressed.take().is_some();
-        let was_dblclick = window.pressed_dblclick.take().is_some();
-        if was_pressed || was_dblclick || was_dragging {
+        if was_pressed || was_dragging {
             window.release_capture = true;
         }
+        let _ = self.runtime.release_pointer_capture_of(window.ctx);
         let cancelled = self.cancel_compositions(window)?;
         if cancelled || was_pressed || was_dragging {
             window.paint_requested = true;
@@ -761,34 +1018,18 @@ impl Host {
                     .node_effectively_disabled(pressed)
                     .unwrap_or(true)
         });
-        let dblclick_stale = window.pressed_dblclick.is_some_and(|pressed| {
-            scene.node(pressed).is_none_or(|element| element.disabled())
-                || self
-                    .runtime
-                    .node_effectively_disabled(pressed)
-                    .unwrap_or(true)
-        });
         let press_cleared = press_stale
             || (clear_press
                 && window.pressed.is_some_and(|pressed| {
                     hit.and_then(|hit| self.runtime.click_target(hit).ok().flatten())
                         != Some(pressed)
                 }));
-        let dblclick_cleared = dblclick_stale
-            || (clear_press
-                && window.pressed_dblclick.is_some_and(|pressed| {
-                    hit.and_then(|hit| self.runtime.dblclick_target(hit).ok().flatten())
-                        != Some(pressed)
-                }));
-        if !hover_changed && !press_cleared && !dblclick_cleared {
+        if !hover_changed && !press_cleared {
             return false;
         }
         window.hovered = enabled;
         if press_cleared {
             window.pressed = None;
-        }
-        if dblclick_cleared {
-            window.pressed_dblclick = None;
         }
         true
     }
@@ -967,7 +1208,8 @@ pub(super) fn ignore_expected_dispatch<T>(
             DispatchError::WrongKind { .. }
             | DispatchError::Rejected { .. }
             | DispatchError::Suspended(_)
-            | DispatchError::StaleNode(_),
+            | DispatchError::StaleNode(_)
+            | DispatchError::TargetClosed,
         ) => Ok(()),
         Err(error) => Err(HostError::Input(error)),
     }
@@ -982,10 +1224,158 @@ pub(super) fn pointer_modifiers() -> Modifiers {
     Modifiers::new(shift, control, alt, false)
 }
 
+#[cfg(test)]
 pub(super) fn pointer_point(lparam: LPARAM, scale: f32) -> Point {
     let x = (lparam.0 & 0xffff) as u16 as i16 as f32;
     let y = ((lparam.0 >> 16) & 0xffff) as u16 as i16 as f32;
     Point::new(x / scale, y / scale)
+}
+
+/// 指针消息的物理客户区坐标；与 LPARAM 的打包格式一致。
+pub(super) fn lparam_point(lparam: LPARAM) -> (i32, i32) {
+    let x = (lparam.0 & 0xffff) as u16 as i16 as i32;
+    let y = ((lparam.0 >> 16) & 0xffff) as u16 as i16 as i32;
+    (x, y)
+}
+
+/// 客户区物理坐标换算成屏幕坐标，供 WM_CONTEXTMENU 使用。
+fn client_to_screen(hwnd: HWND, physical: (i32, i32)) -> (i32, i32) {
+    let mut point = POINT {
+        x: physical.0,
+        y: physical.1,
+    };
+    // 安全：point 是本地输入输出缓冲；hwnd 由窗口条目持有。
+    if unsafe { ClientToScreen(hwnd, &mut point) }.as_bool() {
+        (point.x, point.y)
+    } else {
+        physical
+    }
+}
+
+/// 以屏幕坐标补发一条 `WM_CONTEXTMENU`；节点菜单与键盘路径共用窗口过程入口。
+fn post_context_menu(hwnd: HWND, screen: (i32, i32)) {
+    let packed = LPARAM((screen.0 as isize & 0xffff) | ((screen.1 as isize & 0xffff) << 16));
+    // 安全：消息只排队，不跨线程解引用 HWND。
+    unsafe {
+        let _ = PostMessageW(Some(hwnd), WM_CONTEXTMENU, WPARAM(hwnd.0 as usize), packed);
+    }
+}
+
+/// 一次统一指针样本；平台消息与鼠标回退路径都先换算到它。
+pub(super) struct PointerSample {
+    kind: PointerEventKind,
+    id: u32,
+    pointer_type: PointerType,
+    primary: bool,
+    physical: (i32, i32),
+    button: Option<MouseButton>,
+    buttons: PointerButtons,
+    pressure: f32,
+}
+
+/// 鼠标消息的样本：按键状态来自线程输入状态，`button` 是本次变化的键。
+fn mouse_sample(
+    kind: PointerEventKind,
+    button: MouseButton,
+    lparam: LPARAM,
+    _pressing: bool,
+) -> PointerSample {
+    // 安全：GetKeyState 只查询本线程最近一条输入消息的按键状态。
+    let (left, right, middle) = unsafe {
+        (
+            GetKeyState(i32::from(VK_LBUTTON.0)) < 0,
+            GetKeyState(i32::from(VK_RBUTTON.0)) < 0,
+            GetKeyState(i32::from(VK_MBUTTON.0)) < 0,
+        )
+    };
+    let raw = PointerButtons::new(left, right, middle);
+    let set = |down: bool| match button {
+        MouseButton::Primary => PointerButtons::new(down, raw.secondary(), raw.middle()),
+        MouseButton::Secondary => PointerButtons::new(raw.primary(), down, raw.middle()),
+        MouseButton::Middle => PointerButtons::new(raw.primary(), raw.secondary(), down),
+        MouseButton::Other => raw,
+    };
+    let buttons = match kind {
+        PointerEventKind::Down => set(true),
+        PointerEventKind::Up => set(false),
+        _ => raw,
+    };
+    PointerSample {
+        kind,
+        id: 1,
+        pointer_type: PointerType::Mouse,
+        primary: true,
+        physical: lparam_point(lparam),
+        button: Some(button),
+        buttons,
+        pressure: if buttons.primary() || buttons.secondary() || buttons.middle() {
+            1.0
+        } else {
+            0.0
+        },
+    }
+}
+
+/// 场景命中链换算成输入契约的 `HitPath`；没有命中时返回 `None`。
+pub(super) fn pointer_hit_path(
+    window: &WindowHost,
+    point: Point,
+) -> Option<zenui_runtime::HitPath> {
+    let scene = window.scene.as_ref()?;
+    let chain = scene.hit_chain(point)?;
+    Some(zenui_runtime::HitPath::new(
+        chain
+            .levels()
+            .iter()
+            .map(|level| {
+                let rect = level.rect();
+                let clip = level.clip();
+                zenui_runtime::HitLevel::new(
+                    level.node(),
+                    zenui_runtime::Rect::new(rect.x, rect.y, rect.width, rect.height),
+                )
+                .with_clip(
+                    clip.map(|clip| {
+                        zenui_runtime::Rect::new(clip.x, clip.y, clip.width, clip.height)
+                    }),
+                )
+                .with_scroll_offset(level.scroll_offset())
+            })
+            .collect(),
+    ))
+}
+
+fn pointer_input(window: &WindowHost, sample: &PointerSample, point: Point) -> PointerInput {
+    PointerInput::new(
+        sample.kind,
+        sample.id,
+        sample.pointer_type,
+        zenui_runtime::Point::new(point.x, point.y),
+    )
+    .with_button(sample.button)
+    .with_buttons(sample.buttons)
+    .with_pressure(sample.pressure)
+    .with_primary(sample.primary)
+    .with_modifiers(pointer_modifiers())
+    .with_hit_path(pointer_hit_path(window, point))
+    .with_window(WindowTarget::new(
+        window.ctx.runtime_id(),
+        window.ctx.activation_id(),
+    ))
+}
+
+fn pen_pressure(pointer_id: u32) -> Option<f32> {
+    let mut pen = POINTER_PEN_INFO::default();
+    // 安全：结构由本地值初始化；失败时回退到接触状态。
+    unsafe { GetPointerPenInfo(pointer_id, &mut pen) }.ok()?;
+    Some((pen.pressure as f32 / 1024.0).clamp(0.0, 1.0))
+}
+
+fn touch_pressure(pointer_id: u32) -> Option<f32> {
+    let mut touch = POINTER_TOUCH_INFO::default();
+    // 安全：结构由本地值初始化；失败时回退到接触状态。
+    unsafe { GetPointerTouchInfo(pointer_id, &mut touch) }.ok()?;
+    Some((touch.pressure as f32 / 1024.0).clamp(0.0, 1.0))
 }
 
 /// 一次被消费的 keydown；下一条同 target/scan code 的 WM_CHAR 必须丢弃。

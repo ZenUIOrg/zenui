@@ -145,6 +145,57 @@ impl ElementRef {
         })
     }
 
+    /// 把当前指针按下序列捕获到引用元素。
+    ///
+    /// 捕获只在指针事件处理器内、且当前确有指针按键序列时可用；目标必须
+    /// 与该序列属于同一棵树。捕获在 turn 收尾结算，随后同一指针 id 的
+    /// move/up/cancel 都路由到该元素，即使指针已经离开元素。up/cancel、
+    /// 窗口失焦、隐藏或关闭会释放捕获。
+    ///
+    /// # Errors
+    ///
+    /// 没有活动指针序列、元素已失效或在事件/交付处理器之外调用时返回
+    /// [`ElementRefError::Dispatch`]；没有安装 runtime 时返回
+    /// [`ElementRefError::NoRuntime`]。
+    pub fn capture_pointer(self) -> Result<(), ElementRefError> {
+        self.with_element(|state, id| {
+            require_handler_phase(state)?;
+            state
+                .element_for_node(id)
+                .map_err(ElementRefError::Dispatch)?;
+            if !state.pointer_is_active() {
+                return Err(ElementRefError::Dispatch(DispatchError::Rejected {
+                    node: id,
+                    operation: NodeOperation::CapturePointer,
+                    reason: "no pointer sequence is being dispatched",
+                }));
+            }
+            state
+                .queue_capability(CapabilityCommand::CapturePointer(id))
+                .map_err(ElementRefError::Dispatch)
+        })
+    }
+
+    /// 释放引用元素持有的指针捕获。
+    ///
+    /// 只有该元素是当前捕获目标时才生效；没有捕获时是静默无操作。捕获的
+    /// 自动释放（up/cancel、失焦、隐藏、关闭）不需要调用本方法。
+    ///
+    /// # Errors
+    ///
+    /// 与 [`ElementRef::capture_pointer`] 的处理器阶段校验相同。
+    pub fn release_pointer(self) -> Result<(), ElementRefError> {
+        self.with_element(|state, id| {
+            require_handler_phase(state)?;
+            state
+                .element_for_node(id)
+                .map_err(ElementRefError::Dispatch)?;
+            state
+                .queue_capability(CapabilityCommand::ReleasePointer(id))
+                .map_err(ElementRefError::Dispatch)
+        })
+    }
+
     /// 请求宿主把引用元素滚动到视口内。
     ///
     /// 运行时记录一个 [`ScrollRequest`] 队列条目；宿主在 turn 结算后取走并

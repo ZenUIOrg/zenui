@@ -2721,3 +2721,172 @@ fn hiding_a_window_withdraws_its_accessibility_tree() {
     host.render().expect("render after showing");
     assert!(host.accessibility_tree(MAIN).is_some());
 }
+
+fn append_pointer_log(log: Signal<String>, text: &str) {
+    let mut next = log.get();
+    next.push_str(text);
+    log.set(next);
+}
+
+#[component]
+fn PointerProbe() -> MountResult<MountPlan> {
+    let log = signal(String::new());
+    let row = element_ref();
+    let capture = row;
+    let enter = log;
+    let leave = log;
+    let down = log;
+    let up = log;
+    let moved = log;
+    let wheel = log;
+    view! {
+        <view role="main">
+            <view
+                ref={row}
+                aria:label="pointer-row"
+                style:height={once(px(120.0))}
+                on:pointerenter={move |_event: &mut PointerEvent| {
+                    append_pointer_log(enter, "enter;");
+                }}
+                on:pointerleave={move |_event: &mut PointerEvent| {
+                    append_pointer_log(leave, "leave;");
+                }}
+                on:pointerdown={move |event: &mut PointerEvent| {
+                    let _ = capture.capture_pointer();
+                    append_pointer_log(
+                        down,
+                        &format!("down:{:?}:{};", event.pointer_type(), event.pointer_id()),
+                    );
+                }}
+                on:pointerup={move |_event: &mut PointerEvent| {
+                    append_pointer_log(up, "up;");
+                }}
+                on:pointermove={move |_event: &mut PointerEvent| {
+                    append_pointer_log(moved, "move;");
+                }}
+                on:wheel={move |event: &mut WheelEvent| {
+                    append_pointer_log(wheel, &format!("wheel:{};", event.delta().y()));
+                    event.consume();
+                }}
+            >
+                <text aria:label="pointer-log">{log}</text>
+            </view>
+            <view aria:label="pointer-blank" style:height={once(px(80.0))}>"Blank"</view>
+        </view>
+    }
+}
+
+fn open_pointer_host() -> Host {
+    let mut runtime = zenui::Runtime::new();
+    runtime
+        .declare_windows(|catalog| {
+            catalog.window(
+                zenui::WindowSpec::new(MAIN).primary().sized(320, 240),
+                |_| view! { <PointerProbe /> },
+            )?;
+            Ok(())
+        })
+        .expect("declare the pointer probe window");
+    Host::open(runtime, HostConfig::hidden()).expect("open the pointer probe host")
+}
+
+fn label_center(host: &Host, label: &str) -> (Point, f32) {
+    let snapshot = host.presentation(MAIN).expect("snapshot");
+    let id = snapshot.find_label(label).expect("labelled element").id();
+    let scene = host.scene(MAIN).expect("a rendered scene");
+    let rect = scene.node(id).expect("element").rect();
+    (
+        Point::new(rect.x + rect.width / 2.0, rect.y + rect.height / 2.0),
+        scene.viewport().scale(),
+    )
+}
+
+fn pointer_log(host: &Host) -> String {
+    host.presentation(MAIN)
+        .expect("snapshot")
+        .find_label("pointer-log")
+        .map(|element| element.text())
+        .unwrap_or_default()
+}
+
+/// 在窗口逻辑坐标处投递一个滚轮消息；WM_MOUSEWHEEL 使用屏幕坐标。
+fn post_wheel_at(host: &Host, point: Point, scale: f32, delta: i16) {
+    let hwnd = host.hwnd(MAIN).expect("a live window");
+    let mut screen = windows::Win32::Foundation::POINT {
+        x: (point.x * scale).round() as i32,
+        y: (point.y * scale).round() as i32,
+    };
+    // 安全：screen 是本地缓冲；HWND 由 Host 持有。
+    unsafe {
+        let _ = windows::Win32::Graphics::Gdi::ClientToScreen(hwnd, &mut screen);
+    }
+    let packed = LPARAM((screen.x as isize & 0xffff) | ((screen.y as isize & 0xffff) << 16));
+    let wparam = WPARAM(((delta as u16 as u32) << 16) as usize);
+    // 安全：HWND 由 Host 持有，消息只排队，不跨线程解引用。
+    unsafe {
+        PostMessageW(Some(hwnd), WM_MOUSEWHEEL, wparam, packed).expect("post the wheel");
+    }
+}
+
+#[test]
+fn pointer_hover_wheel_and_leave_reach_element_handlers() {
+    let mut host = open_pointer_host();
+    host.render().expect("render the pointer probe");
+
+    let (row, scale) = label_center(&host, "pointer-row");
+    let (blank, _) = label_center(&host, "pointer-blank");
+
+    post_move(&host, row, scale);
+    host.pump().expect("process the hover move");
+    let entered = pointer_log(&host);
+    assert!(
+        entered.contains("enter;") && entered.contains("move;"),
+        "moving into the row emits enter and move: {entered}"
+    );
+
+    post_wheel_at(&host, row, scale, 120);
+    host.pump().expect("process the pointer wheel");
+    let wheeled = pointer_log(&host);
+    assert!(
+        wheeled.contains("wheel:1;"),
+        "the wheel handler sees one logical tick: {wheeled}"
+    );
+
+    post_move(&host, blank, scale);
+    host.pump().expect("process the leave move");
+    let left = pointer_log(&host);
+    assert!(
+        left.contains("leave;"),
+        "moving off the row emits leave: {left}"
+    );
+}
+
+#[test]
+fn pointer_capture_keeps_moves_on_the_pressed_row_in_a_hidden_window() {
+    let mut host = open_pointer_host();
+    host.render().expect("render the pointer probe");
+
+    let (row, scale) = label_center(&host, "pointer-row");
+    let (blank, _) = label_center(&host, "pointer-blank");
+
+    post_down(&host, row, scale);
+    host.pump().expect("process the captured down");
+    post_move(&host, blank, scale);
+    host.pump().expect("process the captured move");
+    post_up(&host, blank, scale);
+    host.pump().expect("process the captured up");
+
+    let log = pointer_log(&host);
+    let down = log.find("down:Mouse:1;");
+    let moved = log.find("move;");
+    let up = log.find("up;");
+    assert!(
+        down.is_some() && moved.is_some() && up.is_some(),
+        "capture routes down, move and up to the row: {log}"
+    );
+    assert!(down < moved && moved < up, "events keep their order: {log}");
+    assert!(
+        !log.contains("leave;"),
+        "captured moves do not send hover leave: {log}"
+    );
+}

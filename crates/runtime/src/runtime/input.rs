@@ -237,6 +237,23 @@ pub(super) fn event_kind(event: &Event) -> EventKind {
         Event::CompositionUpdate(_) => EventKind::CompositionUpdate,
         Event::CompositionEnd(_) => EventKind::CompositionEnd,
         Event::CompositionCancel(_) => EventKind::CompositionCancel,
+        Event::PointerDown(_) => EventKind::PointerDown,
+        Event::PointerDownCapture(_) => EventKind::PointerDownCapture,
+        Event::PointerDownBubble(_) => EventKind::PointerDownBubble,
+        Event::PointerMove(_) => EventKind::PointerMove,
+        Event::PointerMoveCapture(_) => EventKind::PointerMoveCapture,
+        Event::PointerMoveBubble(_) => EventKind::PointerMoveBubble,
+        Event::PointerUp(_) => EventKind::PointerUp,
+        Event::PointerUpCapture(_) => EventKind::PointerUpCapture,
+        Event::PointerUpBubble(_) => EventKind::PointerUpBubble,
+        Event::PointerCancel(_) => EventKind::PointerCancel,
+        Event::PointerCancelCapture(_) => EventKind::PointerCancelCapture,
+        Event::PointerCancelBubble(_) => EventKind::PointerCancelBubble,
+        Event::PointerEnter(_) => EventKind::PointerEnter,
+        Event::PointerLeave(_) => EventKind::PointerLeave,
+        Event::Wheel(_) => EventKind::Wheel,
+        Event::WheelCapture(_) => EventKind::WheelCapture,
+        Event::WheelBubble(_) => EventKind::WheelBubble,
     }
 }
 
@@ -261,6 +278,23 @@ pub(super) fn event_kind_name(kind: EventKind) -> &'static str {
         EventKind::CompositionUpdate => "compositionupdate",
         EventKind::CompositionEnd => "compositionend",
         EventKind::CompositionCancel => "compositioncancel",
+        EventKind::PointerDown => "pointerdown",
+        EventKind::PointerDownCapture => "pointerdown_capture",
+        EventKind::PointerDownBubble => "pointerdown_bubble",
+        EventKind::PointerMove => "pointermove",
+        EventKind::PointerMoveCapture => "pointermove_capture",
+        EventKind::PointerMoveBubble => "pointermove_bubble",
+        EventKind::PointerUp => "pointerup",
+        EventKind::PointerUpCapture => "pointerup_capture",
+        EventKind::PointerUpBubble => "pointerup_bubble",
+        EventKind::PointerCancel => "pointercancel",
+        EventKind::PointerCancelCapture => "pointercancel_capture",
+        EventKind::PointerCancelBubble => "pointercancel_bubble",
+        EventKind::PointerEnter => "pointerenter",
+        EventKind::PointerLeave => "pointerleave",
+        EventKind::Wheel => "wheel",
+        EventKind::WheelCapture => "wheel_capture",
+        EventKind::WheelBubble => "wheel_bubble",
     }
 }
 
@@ -332,6 +366,45 @@ pub(super) fn invoke_change_event(
 ) -> Result<HandlerOutcome, PanicInfo> {
     invoke_event(event_id, event, |event| match event {
         Event::Change(handler) => handler(change),
+        _ => HandlerOutcome::Ok,
+    })
+}
+
+/// 指针槽统一入口；13 个变体共享同一份 payload。
+pub(super) fn invoke_pointer_event(
+    event_id: usize,
+    event: Event,
+    pointer: &mut zenui_view::PointerEvent,
+) -> Result<HandlerOutcome, PanicInfo> {
+    invoke_event(event_id, event, |event| match event {
+        Event::PointerDown(handler)
+        | Event::PointerDownCapture(handler)
+        | Event::PointerDownBubble(handler)
+        | Event::PointerMove(handler)
+        | Event::PointerMoveCapture(handler)
+        | Event::PointerMoveBubble(handler)
+        | Event::PointerUp(handler)
+        | Event::PointerUpCapture(handler)
+        | Event::PointerUpBubble(handler)
+        | Event::PointerCancel(handler)
+        | Event::PointerCancelCapture(handler)
+        | Event::PointerCancelBubble(handler)
+        | Event::PointerEnter(handler)
+        | Event::PointerLeave(handler) => handler(pointer),
+        _ => HandlerOutcome::Ok,
+    })
+}
+
+/// 滚轮槽统一入口。
+pub(super) fn invoke_wheel_event(
+    event_id: usize,
+    event: Event,
+    wheel: &mut zenui_view::WheelEvent,
+) -> Result<HandlerOutcome, PanicInfo> {
+    invoke_event(event_id, event, |event| match event {
+        Event::Wheel(handler) | Event::WheelCapture(handler) | Event::WheelBubble(handler) => {
+            handler(wheel)
+        }
         _ => HandlerOutcome::Ok,
     })
 }

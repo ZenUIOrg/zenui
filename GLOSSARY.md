@@ -24,6 +24,18 @@ _Avoid_: platform backend, shell API
 窗口/应用级界面方向 `Ltr`/`Rtl`（`zenui::style::Direction`），作为场景环境输入驱动 flex 行顺序、`start`/`end` 逻辑对齐、文本起始对齐、滚动条侧与锚点逻辑侧；它不是组件参数，组件不自行翻转布局（[方向与 RTL](docs/reference/方向与RTL.md)）。
 _Avoid_: writing mode, locale (when meaning direction)
 
+**Pointer event**:
+down、move、up、cancel、enter、leave 六类 typed 输入事件；鼠标、笔与触控共享同一载荷：窗口逻辑坐标、目标局部坐标与矩形、命中路径、`PointerType`、指针 id、changed button、buttons、归一化压力与修饰键。down/move/up/cancel 走 capture/target/bubble，enter/leave 由命中路径变化派生且不冒泡；runtime 在松开时合成 click/dblclick（[ADR-0047](docs/adr/0047-unified-pointer-input.md)）。
+_Avoid_: mouse event, touch event (when meaning the unified contract)
+
+**Pointer capture**:
+runtime 持有的同一指针路由：处理器在 pointerdown 等事件中经 `ElementRef::capture_pointer()` 排队建立，捕获目标接收同一指针 id 的后续 move/up/cancel；up/cancel、显式释放、窗口失焦/隐藏/关闭时结束。宿主用平台捕获（`SetCapture`）保证窗口外仍收到指针消息，二者是同一语义的运行时与平台两面。
+_Avoid_: mouse grab, sticky target
+
+**Hit path**:
+宿主从当前已提交场景派生的“最深命中 → 根”瞬时元素路径；每级携带窗口逻辑矩形、实际裁剪与已应用滚动偏移，用于构造 pointer/wheel 载荷。它不是第二棵保留树，只在事件处理期间有效；runtime 不保存它（[ADR-0047](docs/adr/0047-unified-pointer-input.md)）。
+_Avoid_: hit tree, retained path
+
 **ElementRef**:
 组件 setup 创建、`ref` 属性绑定到 intrinsic 元素的 `Copy` 槽位句柄；它不拥有界面状态，也不暴露 `NodeId`。元素挂载时绑定，属性与文本更新保持身份，卸载或 owner 释放后能力返回显式错误；组件经 focus、blur、scroll_into_view、anchor 与关系属性访问元素（[ADR-0046](docs/adr/0046-element-references-and-component-capabilities.md)、[元素引用与组件能力](docs/guide/元素引用与组件能力.md)）。
 _Avoid_: node id, element handle, dom ref

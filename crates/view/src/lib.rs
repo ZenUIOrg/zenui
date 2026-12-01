@@ -15,6 +15,7 @@ mod error;
 mod event;
 mod handler;
 mod plan;
+mod pointer;
 mod read;
 
 pub use error::{CreationError, FieldError, MountError, MountResult, Phase, WriteError};
@@ -44,6 +45,14 @@ pub use plan::{
     semantic_role, semantic_state, semantic_text, show, style_background, style_border_color,
     style_color, style_height, style_opacity, style_width, styled_element, styled_element_with_ref,
     text_static,
+};
+pub use pointer::{
+    HitLevel, HitPath, PointerButtons, PointerEvent, PointerEventKind, PointerInput, PointerType,
+    Rect, WheelDelta, WheelEvent, WheelInput, on_pointer_cancel, on_pointer_cancel_bubble,
+    on_pointer_cancel_capture, on_pointer_down, on_pointer_down_bubble, on_pointer_down_capture,
+    on_pointer_enter, on_pointer_leave, on_pointer_move, on_pointer_move_bubble,
+    on_pointer_move_capture, on_pointer_up, on_pointer_up_bubble, on_pointer_up_capture, on_wheel,
+    on_wheel_bubble, on_wheel_capture,
 };
 pub use read::{
     FieldKey, IntoAttr, IntoText, OnceRead, Read, ReadFault, ReadIdentity, ReadSource, ReadValue,

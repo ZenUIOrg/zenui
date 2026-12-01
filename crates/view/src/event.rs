@@ -620,6 +620,41 @@ pub enum Event {
     CompositionEnd(Box<dyn FnMut(&mut CompositionEvent) -> HandlerOutcome>),
     /// 组合取消；`text` 是被丢弃的 preedit，编辑器已恢复到组合前的位置。
     CompositionCancel(Box<dyn FnMut(&mut CompositionEvent) -> HandlerOutcome>),
+    /// closest-wins 选出的 pointerdown 处理器（命中元素或其最近祖先），在
+    /// 捕获之后、冒泡之前运行。
+    PointerDown(Box<dyn FnMut(&mut crate::PointerEvent) -> HandlerOutcome>),
+    /// 捕获阶段 pointerdown：从窗口根沿路径到命中元素。
+    PointerDownCapture(Box<dyn FnMut(&mut crate::PointerEvent) -> HandlerOutcome>),
+    /// 冒泡阶段 pointerdown：从命中元素父级向窗口根。
+    PointerDownBubble(Box<dyn FnMut(&mut crate::PointerEvent) -> HandlerOutcome>),
+    /// closest-wins 选出的 pointermove 处理器。
+    PointerMove(Box<dyn FnMut(&mut crate::PointerEvent) -> HandlerOutcome>),
+    /// 捕获阶段 pointermove。
+    PointerMoveCapture(Box<dyn FnMut(&mut crate::PointerEvent) -> HandlerOutcome>),
+    /// 冒泡阶段 pointermove。
+    PointerMoveBubble(Box<dyn FnMut(&mut crate::PointerEvent) -> HandlerOutcome>),
+    /// closest-wins 选出的 pointerup 处理器。
+    PointerUp(Box<dyn FnMut(&mut crate::PointerEvent) -> HandlerOutcome>),
+    /// 捕获阶段 pointerup。
+    PointerUpCapture(Box<dyn FnMut(&mut crate::PointerEvent) -> HandlerOutcome>),
+    /// 冒泡阶段 pointerup。
+    PointerUpBubble(Box<dyn FnMut(&mut crate::PointerEvent) -> HandlerOutcome>),
+    /// closest-wins 选出的 pointercancel 处理器。
+    PointerCancel(Box<dyn FnMut(&mut crate::PointerEvent) -> HandlerOutcome>),
+    /// 捕获阶段 pointercancel。
+    PointerCancelCapture(Box<dyn FnMut(&mut crate::PointerEvent) -> HandlerOutcome>),
+    /// 冒泡阶段 pointercancel。
+    PointerCancelBubble(Box<dyn FnMut(&mut crate::PointerEvent) -> HandlerOutcome>),
+    /// 元素进入命中路径；只在该元素上运行一次，不冒泡。
+    PointerEnter(Box<dyn FnMut(&mut crate::PointerEvent) -> HandlerOutcome>),
+    /// 元素离开命中路径；只在该元素上运行一次，不冒泡。
+    PointerLeave(Box<dyn FnMut(&mut crate::PointerEvent) -> HandlerOutcome>),
+    /// closest-wins 选出的 wheel 处理器。
+    Wheel(Box<dyn FnMut(&mut crate::WheelEvent) -> HandlerOutcome>),
+    /// 捕获阶段 wheel。
+    WheelCapture(Box<dyn FnMut(&mut crate::WheelEvent) -> HandlerOutcome>),
+    /// 冒泡阶段 wheel。
+    WheelBubble(Box<dyn FnMut(&mut crate::WheelEvent) -> HandlerOutcome>),
 }
 
 /// 表单提交的 typed 载荷。

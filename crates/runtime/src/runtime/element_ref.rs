@@ -35,6 +35,8 @@ pub(crate) enum ElementRefLookup {
 pub(crate) enum CapabilityCommand {
     Focus(NodeId),
     Blur(NodeId),
+    CapturePointer(NodeId),
+    ReleasePointer(NodeId),
 }
 
 /// 一个引用同时绑定的存活元素上限；超过让挂载显式失败，避免无界增长。

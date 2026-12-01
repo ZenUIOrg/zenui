@@ -836,6 +836,16 @@ fn lower_attribute(attribute: &NodeAttribute) -> syn::Result<TokenStream> {
                 quote! { on_composition_cancel_value }
             }
             "compositioncancel" => quote! { on_composition_cancel },
+            // 指针与滚轮构造器名由事件名机械派生：`pointerdown` →
+            // `on_pointer_down`，`wheel_capture` → `on_wheel_capture`。
+            other if other.starts_with("pointer") => {
+                let constructor = format_ident!("on_{}", other.replacen("pointer", "pointer_", 1));
+                quote! { #constructor }
+            }
+            other if other.starts_with("wheel") => {
+                let constructor = format_ident!("on_{other}");
+                quote! { #constructor }
+            }
             other => {
                 return Err(syn::Error::new_spanned(
                     &attribute.key,
@@ -1197,6 +1207,8 @@ fn event_payload(event: &str) -> TokenStream {
         "compositionstart" | "compositionupdate" | "compositionend" | "compositioncancel" => {
             quote! { ::zenui::view::CompositionEvent }
         }
+        event if event.starts_with("pointer") => quote! { ::zenui::view::PointerEvent },
+        event if event.starts_with("wheel") => quote! { ::zenui::view::WheelEvent },
         other => unreachable!("every supported event has a payload: {other}"),
     }
 }

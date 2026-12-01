@@ -1,0 +1,981 @@
+//! 统一指针路由：hover 路径、指针捕获、click 合成与滚轮。
+//!
+//! 宿主把已提交场景算出的命中路径交给 runtime；runtime 在已提交元素树上
+//! 执行 capture/target/bubble 阶段，按命中路径变化派生 enter/leave，并维护
+//! 每个指针的捕获与 click/dblclick 计数。事件几何是瞬时值，不进入快照。
+
+use std::collections::BTreeMap;
+use std::time::{Duration, Instant};
+
+use super::input::*;
+use super::turn::*;
+use super::*;
+use zenui_view::{
+    HitPath, MouseButton, Point, PointerEvent, PointerEventKind, PointerInput, PointerType,
+    Rect as ViewRect, WheelEvent, WheelInput,
+};
+
+/// 指针 click 合成阈值。
+///
+/// 宿主把系统双击时间与距离换算成逻辑像素后写入 runtime；headless 测试可以
+/// 直接设置。时间与距离只用于 click/dblclick 计数，不改变 pointer 事件路由。
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct PointerSettings {
+    double_click_time: Duration,
+    double_click_distance: f32,
+}
+
+impl Default for PointerSettings {
+    fn default() -> Self {
+        Self {
+            double_click_time: Duration::from_millis(500),
+            double_click_distance: 4.0,
+        }
+    }
+}
+
+impl PointerSettings {
+    /// 以双击时间窗口与逻辑像素距离构造；非有限或负距离按 0 处理。
+    pub fn new(double_click_time: Duration, double_click_distance: f32) -> Self {
+        Self {
+            double_click_time,
+            double_click_distance: if double_click_distance.is_finite() {
+                double_click_distance.max(0.0)
+            } else {
+                0.0
+            },
+        }
+    }
+
+    /// 两次按下之间允许的最大间隔。
+    pub const fn double_click_time(&self) -> Duration {
+        self.double_click_time
+    }
+
+    /// 两次按下之间允许的最大逻辑像素距离。
+    pub const fn double_click_distance(&self) -> f32 {
+        self.double_click_distance
+    }
+}
+
+/// runtime 持有的指针状态；不进入快照。
+#[derive(Default)]
+pub(crate) struct PointerState {
+    settings: PointerSettings,
+    /// 每棵树当前 hover 路径（最深命中在前），用于 enter/leave 派生。
+    hover: BTreeMap<TreeSlot, Vec<NodeId>>,
+    /// 当前指针捕获；同一时刻只有一个指针序列。
+    capture: Option<PointerCapture>,
+    /// 当前按键序列；松开时据此合成 click。
+    sequence: Option<PointerSequence>,
+    /// 最近一次释放的 click 计数；双击判定使用。
+    last_click: Option<LastClick>,
+    /// 正在派发的指针；能力命令在这里校验捕获目标。
+    active: Option<ActivePointer>,
+}
+
+/// 一次指针捕获；目标与捕获时的几何一起保存。
+pub(crate) struct PointerCapture {
+    pub(crate) pointer_id: u32,
+    pub(crate) node: NodeId,
+    element: usize,
+    tree: TreeSlot,
+    rect: ViewRect,
+}
+
+/// 一次按下序列；松开时决定 click/dblclick 合成。
+struct PointerSequence {
+    pointer_id: u32,
+    hit: NodeId,
+    element: usize,
+    tree: TreeSlot,
+    click_target: Option<NodeId>,
+    dblclick_target: Option<NodeId>,
+    /// down 事件被消费或跳过默认时为真；合成 click 被整体抑制。
+    suppress_click: bool,
+}
+
+/// 最近一次释放产生的 click 计数。
+struct LastClick {
+    at: Instant,
+    position: Point,
+    count: u8,
+    node: NodeId,
+    tree: TreeSlot,
+}
+
+/// 正在派发的指针；用于校验捕获能力与登记捕获几何。
+struct ActivePointer {
+    id: u32,
+    kind: PointerEventKind,
+    tree: TreeSlot,
+    rect: ViewRect,
+}
+
+/// 派发结束时清除活动指针标记；提前返回与 unwind 也不能留下过期状态。
+struct ActivePointerGuard;
+
+impl Drop for ActivePointerGuard {
+    fn drop(&mut self) {
+        with_state(|state| state.pointer.active = None);
+    }
+}
+
+fn distance(left: Point, right: Point) -> f32 {
+    let dx = left.x() - right.x();
+    let dy = left.y() - right.y();
+    (dx * dx + dy * dy).sqrt()
+}
+
+fn origin_rect(position: Point) -> ViewRect {
+    ViewRect::new(position.x(), position.y(), 0.0, 0.0)
+}
+
+/// 命中几何：窗口位置、目标矩形与完整路径。
+fn geometry(input: &PointerInput) -> (Point, ViewRect, HitPath) {
+    let position = input.position();
+    let rect = input
+        .hit_path()
+        .and_then(HitPath::target_rect)
+        .unwrap_or_else(|| origin_rect(position));
+    let path = input.hit_path().cloned().unwrap_or_default();
+    (position, rect, path)
+}
+
+fn pointer_event(input: &PointerInput, target: NodeId, rect: ViewRect) -> PointerEvent {
+    let (position, _, path) = geometry(input);
+    let local = Point::new(position.x() - rect.x(), position.y() - rect.y());
+    PointerEvent::new(
+        input.kind(),
+        target,
+        position,
+        local,
+        rect,
+        path,
+        input.pointer_id(),
+        input.pointer_type(),
+        input.primary(),
+        input.button(),
+        input.buttons(),
+        input.pressure(),
+        input.modifiers(),
+    )
+}
+
+fn boundary_event(
+    input: &PointerInput,
+    kind: PointerEventKind,
+    target: NodeId,
+    rect: ViewRect,
+) -> PointerEvent {
+    let (position, _, path) = geometry(input);
+    let local = Point::new(position.x() - rect.x(), position.y() - rect.y());
+    PointerEvent::new(
+        kind,
+        target,
+        position,
+        local,
+        rect,
+        path,
+        input.pointer_id(),
+        input.pointer_type(),
+        input.primary(),
+        input.button(),
+        input.buttons(),
+        input.pressure(),
+        input.modifiers(),
+    )
+}
+
+fn wheel_event(input: &WheelInput, target: NodeId) -> WheelEvent {
+    let position = input.position();
+    let rect = input
+        .hit_path()
+        .and_then(HitPath::target_rect)
+        .unwrap_or_else(|| origin_rect(position));
+    let local = Point::new(position.x() - rect.x(), position.y() - rect.y());
+    WheelEvent::new(
+        target,
+        position,
+        local,
+        rect,
+        input.hit_path().cloned().unwrap_or_default(),
+        input.delta(),
+        input.modifiers(),
+    )
+}
+
+impl State {
+    pub(crate) fn pointer_settings(&self) -> PointerSettings {
+        self.pointer.settings
+    }
+
+    /// 窗口失焦或捕获丢失：释放捕获、按压序列与 hover，但保留 click 计数。
+    ///
+    /// 双击判定跨捕获释放继续有效；只有窗口关闭或隐藏才清空计数历史。
+    pub(crate) fn release_pointer_capture_tree(&mut self, tree: TreeSlot) {
+        self.pointer.hover.remove(&tree);
+        if self
+            .pointer
+            .capture
+            .as_ref()
+            .is_some_and(|capture| capture.tree == tree)
+        {
+            self.pointer.capture = None;
+        }
+        if self
+            .pointer
+            .sequence
+            .as_ref()
+            .is_some_and(|sequence| sequence.tree == tree)
+        {
+            self.pointer.sequence = None;
+        }
+    }
+
+    /// 一棵树关闭或隐藏时清理它的指针状态；捕获目标不再接收后续事件。
+    pub(crate) fn release_pointer_tree(&mut self, tree: TreeSlot) {
+        self.pointer.hover.remove(&tree);
+        if self
+            .pointer
+            .capture
+            .as_ref()
+            .is_some_and(|capture| capture.tree == tree)
+        {
+            self.pointer.capture = None;
+        }
+        if self
+            .pointer
+            .sequence
+            .as_ref()
+            .is_some_and(|sequence| sequence.tree == tree)
+        {
+            self.pointer.sequence = None;
+        }
+        if self
+            .pointer
+            .last_click
+            .as_ref()
+            .is_some_and(|click| click.tree == tree)
+        {
+            self.pointer.last_click = None;
+        }
+    }
+
+    /// 当前是否有指针正在派发；捕获能力只在按键序列内可用。
+    pub(crate) fn pointer_is_active(&self) -> bool {
+        self.pointer.active.is_some()
+    }
+
+    /// 结算一次捕获能力；目标不在当前按键序列的树内时忽略。
+    pub(crate) fn settle_capture_pointer(&mut self, node: NodeId) -> bool {
+        let Some(active) = self.pointer.active.as_ref() else {
+            return false;
+        };
+        // 捕获只在按下/移动序列内建立；up/cancel 已经结束这次交互。
+        if !matches!(active.kind, PointerEventKind::Down | PointerEventKind::Move) {
+            return false;
+        }
+        let Some(element) = self.element_slot(node) else {
+            return false;
+        };
+        if !self.element_is_current(element, node)
+            || self.element_effectively_disabled(element)
+            || self.tree_for_element(element) != Some(active.tree)
+        {
+            return false;
+        }
+        self.pointer.capture = Some(PointerCapture {
+            pointer_id: active.id,
+            node,
+            element,
+            tree: active.tree,
+            rect: active.rect,
+        });
+        true
+    }
+
+    /// 释放指定节点的捕获；只影响当前捕获目标。
+    pub(crate) fn settle_release_pointer(&mut self, node: NodeId) {
+        if self
+            .pointer
+            .capture
+            .as_ref()
+            .is_some_and(|capture| capture.node == node)
+        {
+            self.pointer.capture = None;
+        }
+    }
+}
+
+impl Runtime {
+    /// 设置 click 合成阈值；宿主在启动时用系统双击设置换算。
+    pub fn set_pointer_settings(&mut self, settings: PointerSettings) {
+        self.state.borrow_mut().pointer.settings = settings;
+    }
+
+    /// 当前 click 合成阈值。
+    pub fn pointer_settings(&self) -> PointerSettings {
+        self.state.borrow().pointer.settings
+    }
+
+    /// 派发一次指针输入；返回本 turn 的报告。
+    ///
+    /// 命中路径由宿主从已提交场景计算。down/move/up/cancel 走
+    /// capture/target/bubble，enter/leave 只在该元素上运行；指针捕获的目标
+    /// 接收同 id 的后续 move/up/cancel。按下与松开落在同一 click 目标时
+    /// 在 up 之后合成 click，计数达到 2 时照常派发 `on:dblclick`。
+    ///
+    /// # Errors
+    ///
+    /// 在事件/交付处理器内调用返回 [`DispatchError::Reentrant`]；输入属于
+    /// 已关闭、隐藏或待决关闭的窗口时返回 [`DispatchError::TargetClosed`]。
+    pub fn dispatch_pointer(&mut self, input: PointerInput) -> Result<TurnReport, DispatchError> {
+        let _turn = self.begin_direct_turn()?;
+        self.dispatch_pointer_now(input)
+    }
+
+    /// 派发一次滚轮输入；宿主在未消费且未跳过默认时应用滚动默认动作。
+    ///
+    /// # Errors
+    ///
+    /// 与 [`Runtime::dispatch_pointer`] 相同。
+    pub fn dispatch_wheel(&mut self, input: WheelInput) -> Result<TurnReport, DispatchError> {
+        let _turn = self.begin_direct_turn()?;
+        self.dispatch_wheel_now(input)
+    }
+
+    /// 清除 headless 根树的指针捕获、hover 与按压序列；返回是否清除了状态。
+    pub fn release_pointer_capture(&mut self) -> bool {
+        let mut released = false;
+        with_state(|state| {
+            released = state.pointer.capture.is_some()
+                || state.pointer.sequence.is_some()
+                || state.pointer.hover.contains_key(&TreeSlot::Root);
+            state.release_pointer_tree(TreeSlot::Root);
+        });
+        released
+    }
+
+    /// 清除指定窗口的指针捕获、hover 与按压序列。
+    ///
+    /// 已经隐藏的窗口仍可清理（宿主在隐藏或失焦后调用）。
+    ///
+    /// # Errors
+    ///
+    /// 窗口属于另一个 runtime 或不再存活时返回对应 [`WindowError`]。
+    pub fn release_pointer_capture_of(
+        &mut self,
+        window: crate::window::WindowCtx,
+    ) -> Result<(), crate::window::WindowError> {
+        let mut state = self.state.borrow_mut();
+        if window.runtime != state.id {
+            return Err(crate::window::WindowError::WrongRuntime);
+        }
+        if !state.window_live_in_tree(window) {
+            return Err(crate::window::WindowError::Stale);
+        }
+        state.release_pointer_capture_tree(TreeSlot::Window(window.key()));
+        Ok(())
+    }
+
+    fn dispatch_pointer_now(&mut self, input: PointerInput) -> Result<TurnReport, DispatchError> {
+        let state = self.state.clone();
+        context::install(&state, || {
+            if let Some(window) = input.window()
+                && !self.state.borrow().intent_window_usable(window)
+            {
+                return Err(DispatchError::TargetClosed);
+            }
+            let position = input.position();
+            let hit_element = input
+                .hit_path()
+                .and_then(HitPath::target)
+                .and_then(|node| with_state(|state| state.element_for_node(node).ok()));
+            let hit_node =
+                hit_element.map(|element| with_state(|state| state.elements[element].id));
+            let tree = hit_element
+                .and_then(|element| with_state(|state| state.tree_for_element(element)))
+                .or_else(|| {
+                    input.window().and_then(|target| {
+                        self.state
+                            .borrow()
+                            .window_ctx_for_target(target)
+                            .map(|window| TreeSlot::Window(window.key()))
+                    })
+                })
+                .unwrap_or(TreeSlot::Root);
+            let disabled = hit_element.is_some_and(|element| {
+                with_state(|state| state.element_effectively_disabled(element))
+            });
+            // 指针交互整次不进入禁用子树：down/move/up/cancel 都不派发，hover
+            // 路径按空处理，保证禁用元素仍会收到离开事件。
+            let target_element = hit_element.filter(|_| !disabled);
+            let kind = input.kind();
+            // 捕获只匹配同一指针；目标在 turn 之间可能被卸载或复用，失效时释放。
+            let capture = with_state(|state| {
+                state.pointer.capture.as_ref().and_then(|capture| {
+                    if capture.pointer_id != input.pointer_id() {
+                        return None;
+                    }
+                    if state.element_is_current(capture.element, capture.node)
+                        && !state.element_effectively_disabled(capture.element)
+                    {
+                        Some((capture.element, capture.node, capture.rect))
+                    } else {
+                        None
+                    }
+                })
+            });
+            if capture.is_none()
+                && with_state(|state| {
+                    state
+                        .pointer
+                        .capture
+                        .as_ref()
+                        .is_some_and(|capture| capture.pointer_id == input.pointer_id())
+                })
+            {
+                with_state(|state| state.pointer.capture = None);
+            }
+
+            with_state(|state| {
+                state.pointer.active = Some(ActivePointer {
+                    id: input.pointer_id(),
+                    kind,
+                    tree,
+                    rect: input
+                        .hit_path()
+                        .and_then(HitPath::target_rect)
+                        .unwrap_or_else(|| origin_rect(position)),
+                });
+            });
+            let _active = ActivePointerGuard;
+
+            let writes_before = with_state(State::write_witness);
+            let mut report = TurnReport::default();
+            let _phase = self.enter_event_phase();
+
+            // hover 只在非捕获时更新；捕获期间边界事件冻结在捕获目标上。
+            if capture.is_none()
+                && (input.primary() || kind == PointerEventKind::Leave)
+                && matches!(
+                    kind,
+                    PointerEventKind::Down
+                        | PointerEventKind::Move
+                        | PointerEventKind::Up
+                        | PointerEventKind::Enter
+                        | PointerEventKind::Leave
+                )
+            {
+                let hover_target = if kind == PointerEventKind::Leave {
+                    None
+                } else {
+                    target_element
+                };
+                self.update_pointer_hover(tree, hover_target, &input, &mut report)?;
+            }
+
+            match kind {
+                PointerEventKind::Enter | PointerEventKind::Leave => {}
+                PointerEventKind::Down => {
+                    if let (Some(node), Some(element)) = (hit_node, target_element) {
+                        // 新的按下序列只取代同一指针的旧序列与捕获；并发的
+                        // 第二个触点保留第一个指针的捕获与 click 合成状态。
+                        let same_sequence =
+                            with_state(|state| {
+                                state.pointer.sequence.as_ref().is_some_and(|sequence| {
+                                    sequence.pointer_id == input.pointer_id()
+                                })
+                            });
+                        with_state(|state| {
+                            if same_sequence {
+                                state.pointer.capture = None;
+                                state.pointer.sequence = None;
+                            }
+                        });
+                        let click_target = with_state(|state| state.closest_click_target(node))
+                            .ok()
+                            .flatten()
+                            .map(|target| with_state(|state| state.elements[target].id));
+                        let dblclick_target =
+                            with_state(|state| state.closest_dblclick_target(element))
+                                .map(|target| with_state(|state| state.elements[target].id));
+                        if input.primary()
+                            && (same_sequence
+                                || with_state(|state| state.pointer.sequence.is_none()))
+                        {
+                            with_state(|state| {
+                                state.pointer.sequence = Some(PointerSequence {
+                                    pointer_id: input.pointer_id(),
+                                    hit: node,
+                                    element,
+                                    tree,
+                                    click_target,
+                                    dblclick_target,
+                                    suppress_click: false,
+                                });
+                            });
+                        }
+                        let mut event = pointer_event(&input, node, geometry(&input).1);
+                        self.route_pointer(
+                            element,
+                            EventKind::PointerDownCapture,
+                            EventKind::PointerDown,
+                            EventKind::PointerDownBubble,
+                            &mut event,
+                            &mut report,
+                        )?;
+                        let suppressed =
+                            event.is_consumed() || event.prevents_default() || !report.is_ok();
+                        if suppressed {
+                            with_state(|state| {
+                                if let Some(sequence) = state.pointer.sequence.as_mut() {
+                                    sequence.suppress_click = true;
+                                }
+                            });
+                        }
+                    }
+                }
+                PointerEventKind::Move => {
+                    if let Some(element) = capture.map(|capture| capture.0).or(target_element) {
+                        let (rect, node) = match capture {
+                            Some((_, node, rect)) => (rect, node),
+                            None => {
+                                let node = with_state(|state| state.elements[element].id);
+                                (geometry(&input).1, node)
+                            }
+                        };
+                        let mut event = pointer_event(&input, node, rect);
+                        self.route_pointer(
+                            element,
+                            EventKind::PointerMoveCapture,
+                            EventKind::PointerMove,
+                            EventKind::PointerMoveBubble,
+                            &mut event,
+                            &mut report,
+                        )?;
+                        report.extend_outcome(event.is_consumed(), event.prevents_default());
+                    }
+                }
+                PointerEventKind::Up | PointerEventKind::Cancel => {
+                    let up_click = hit_element.and_then(|element| {
+                        let node = with_state(|state| state.elements[element].id);
+                        with_state(|state| state.closest_click_target(node))
+                            .ok()
+                            .flatten()
+                            .map(|target| with_state(|state| state.elements[target].id))
+                    });
+                    let up_dblclick = hit_element.and_then(|element| {
+                        with_state(|state| state.closest_dblclick_target(element))
+                            .map(|target| with_state(|state| state.elements[target].id))
+                    });
+                    let route_target = capture.map(|capture| capture.0).or(target_element);
+                    let mut suppressed = false;
+                    if let Some(element) = route_target {
+                        let (rect, node) = match capture {
+                            Some((_, node, rect)) => (rect, node),
+                            None => {
+                                let node = with_state(|state| state.elements[element].id);
+                                (geometry(&input).1, node)
+                            }
+                        };
+                        let mut event = pointer_event(&input, node, rect);
+                        let (capture_kind, target_kind, bubble_kind) =
+                            if kind == PointerEventKind::Up {
+                                (
+                                    EventKind::PointerUpCapture,
+                                    EventKind::PointerUp,
+                                    EventKind::PointerUpBubble,
+                                )
+                            } else {
+                                (
+                                    EventKind::PointerCancelCapture,
+                                    EventKind::PointerCancel,
+                                    EventKind::PointerCancelBubble,
+                                )
+                            };
+                        self.route_pointer(
+                            element,
+                            capture_kind,
+                            target_kind,
+                            bubble_kind,
+                            &mut event,
+                            &mut report,
+                        )?;
+                        report.extend_outcome(event.is_consumed(), event.prevents_default());
+                        suppressed = event.is_consumed() || event.prevents_default();
+                    }
+                    with_state(|state| {
+                        if state
+                            .pointer
+                            .capture
+                            .as_ref()
+                            .is_some_and(|capture| capture.pointer_id == input.pointer_id())
+                        {
+                            state.pointer.capture = None;
+                        }
+                    });
+                    if kind == PointerEventKind::Up {
+                        self.synthesize_pointer_click(
+                            &input,
+                            up_click,
+                            up_dblclick,
+                            suppressed,
+                            &mut report,
+                        )?;
+                    } else {
+                        with_state(|state| {
+                            if state
+                                .pointer
+                                .sequence
+                                .as_ref()
+                                .is_some_and(|sequence| sequence.pointer_id == input.pointer_id())
+                            {
+                                state.pointer.sequence = None;
+                            }
+                        });
+                    }
+                }
+            }
+            with_state(|state| state.phase = Phase::Idle);
+            let committed = self.finish_turn_committed(&mut report);
+            let handler_wrote = with_state(State::write_witness) != writes_before;
+            if committed && handler_wrote {
+                report.mark_changed();
+            }
+            Ok(report)
+        })
+    }
+
+    fn dispatch_wheel_now(&mut self, input: WheelInput) -> Result<TurnReport, DispatchError> {
+        let state = self.state.clone();
+        context::install(&state, || {
+            let hit_element = input
+                .hit_path()
+                .and_then(HitPath::target)
+                .and_then(|node| with_state(|state| state.element_for_node(node).ok()));
+            let disabled = hit_element.is_some_and(|element| {
+                with_state(|state| state.element_effectively_disabled(element))
+            });
+            let Some(element) = hit_element.filter(|_| !disabled) else {
+                return Ok(TurnReport::default());
+            };
+            let node = with_state(|state| state.elements[element].id);
+            let writes_before = with_state(State::write_witness);
+            let mut report = TurnReport::default();
+            let mut event = wheel_event(&input, node);
+            let _phase = self.enter_event_phase();
+            let path = with_state(|state| state.element_path(element));
+            let mut stopped = false;
+            for slot in &path {
+                if self
+                    .run_wheel_event(*slot, EventKind::WheelCapture, &mut event, &mut report)?
+                    .unwrap_or(false)
+                {
+                    stopped = true;
+                    break;
+                }
+            }
+            if !stopped
+                && let Some(slot) = with_state(|state| {
+                    path.iter()
+                        .rev()
+                        .copied()
+                        .find(|slot| state.has_event(*slot, EventKind::Wheel))
+                })
+                && self
+                    .run_wheel_event(slot, EventKind::Wheel, &mut event, &mut report)?
+                    .unwrap_or(false)
+            {
+                stopped = true;
+            }
+            if !stopped {
+                for slot in path.iter().rev().skip(1) {
+                    if self
+                        .run_wheel_event(*slot, EventKind::WheelBubble, &mut event, &mut report)?
+                        .unwrap_or(false)
+                    {
+                        break;
+                    }
+                }
+            }
+            report.extend_outcome(event.is_consumed(), event.prevents_default());
+            with_state(|state| state.phase = Phase::Idle);
+            let committed = self.finish_turn_committed(&mut report);
+            let handler_wrote = with_state(State::write_witness) != writes_before;
+            if committed && handler_wrote {
+                report.mark_changed();
+            }
+            Ok(report)
+        })
+    }
+
+    /// 更新树的 hover 路径并派发 enter/leave；事件不冒泡。
+    fn update_pointer_hover(
+        &mut self,
+        tree: TreeSlot,
+        target: Option<usize>,
+        input: &PointerInput,
+        report: &mut TurnReport,
+    ) -> Result<(), DispatchError> {
+        let new_ids: Vec<NodeId> = target
+            .map(|element| {
+                with_state(|state| {
+                    state
+                        .element_path(element)
+                        .iter()
+                        .rev()
+                        .map(|slot| state.elements[*slot].id)
+                        .collect()
+                })
+            })
+            .unwrap_or_default();
+        let old_ids =
+            with_state(|state| state.pointer.hover.get(&tree).cloned()).unwrap_or_default();
+        if old_ids == new_ids {
+            return Ok(());
+        }
+        with_state(|state| {
+            state.pointer.hover.insert(tree, new_ids.clone());
+        });
+        let position = input.position();
+        let fallback = input
+            .hit_path()
+            .and_then(HitPath::target_rect)
+            .unwrap_or_else(|| origin_rect(position));
+        let path = input.hit_path();
+        let rect_for = |node: NodeId| {
+            path.and_then(|path| path.level(node))
+                .map(|level| level.rect())
+                .unwrap_or(fallback)
+        };
+        // leave 从最深到根；enter 从根到最深。只运行该元素自己的处理器。
+        for node in &old_ids {
+            if new_ids.contains(node) {
+                continue;
+            }
+            let Some(element) = with_state(|state| state.element_for_node(*node).ok()) else {
+                continue;
+            };
+            let mut event = boundary_event(input, PointerEventKind::Leave, *node, rect_for(*node));
+            if self
+                .run_boundary_event(element, EventKind::PointerLeave, &mut event, report)?
+                .unwrap_or(false)
+            {
+                break;
+            }
+        }
+        for node in new_ids.iter().rev() {
+            if old_ids.contains(node) {
+                continue;
+            }
+            let Some(element) = with_state(|state| state.element_for_node(*node).ok()) else {
+                continue;
+            };
+            let mut event = boundary_event(input, PointerEventKind::Enter, *node, rect_for(*node));
+            if self
+                .run_boundary_event(element, EventKind::PointerEnter, &mut event, report)?
+                .unwrap_or(false)
+            {
+                break;
+            }
+        }
+        Ok(())
+    }
+
+    /// capture → closest target → bubble；返回是否被消费/错误停止。
+    fn route_pointer(
+        &mut self,
+        hit: usize,
+        capture_kind: EventKind,
+        target_kind: EventKind,
+        bubble_kind: EventKind,
+        event: &mut PointerEvent,
+        report: &mut TurnReport,
+    ) -> Result<(), DispatchError> {
+        let path = with_state(|state| state.element_path(hit));
+        for element in &path {
+            if self
+                .run_pointer_event(*element, capture_kind, event, report)?
+                .unwrap_or(false)
+            {
+                return Ok(());
+            }
+        }
+        if let Some(element) = with_state(|state| {
+            path.iter()
+                .rev()
+                .copied()
+                .find(|slot| state.has_event(*slot, target_kind))
+        }) && self
+            .run_pointer_event(element, target_kind, event, report)?
+            .unwrap_or(false)
+        {
+            return Ok(());
+        }
+        for element in path.iter().rev().skip(1) {
+            if self
+                .run_pointer_event(*element, bubble_kind, event, report)?
+                .unwrap_or(false)
+            {
+                return Ok(());
+            }
+        }
+        Ok(())
+    }
+
+    fn run_pointer_event(
+        &mut self,
+        element: usize,
+        kind: EventKind,
+        event: &mut PointerEvent,
+        report: &mut TurnReport,
+    ) -> Result<Option<bool>, DispatchError> {
+        let Some((event_id, slot)) = with_state(|state| state.take_element_event(element, kind))
+        else {
+            return Ok(None);
+        };
+        let node = with_state(|state| state.elements[element].id);
+        event.set_current_target(node);
+        let outcome = invoke_pointer_event(event_id, slot, event);
+        let stop = record_handler_stop(outcome, report)
+            || event.is_consumed()
+            || self.turn_budget_exceeded();
+        Ok(Some(stop))
+    }
+
+    /// enter/leave 的单一处理器：consume 不阻断其它元素的边界事件，
+    /// 只有错误、panic 与预算超限停止本趟边界派发。
+    fn run_boundary_event(
+        &mut self,
+        element: usize,
+        kind: EventKind,
+        event: &mut PointerEvent,
+        report: &mut TurnReport,
+    ) -> Result<Option<bool>, DispatchError> {
+        let Some((event_id, slot)) = with_state(|state| state.take_element_event(element, kind))
+        else {
+            return Ok(None);
+        };
+        let node = with_state(|state| state.elements[element].id);
+        event.set_current_target(node);
+        let outcome = invoke_pointer_event(event_id, slot, event);
+        Ok(Some(
+            record_handler_stop(outcome, report) || self.turn_budget_exceeded(),
+        ))
+    }
+
+    fn run_wheel_event(
+        &mut self,
+        element: usize,
+        kind: EventKind,
+        event: &mut WheelEvent,
+        report: &mut TurnReport,
+    ) -> Result<Option<bool>, DispatchError> {
+        let Some((event_id, slot)) = with_state(|state| state.take_element_event(element, kind))
+        else {
+            return Ok(None);
+        };
+        let node = with_state(|state| state.elements[element].id);
+        event.set_current_target(node);
+        let outcome = invoke_wheel_event(event_id, slot, event);
+        let stop = record_handler_stop(outcome, report)
+            || event.is_consumed()
+            || self.turn_budget_exceeded();
+        Ok(Some(stop))
+    }
+
+    /// 松开后合成 click/dblclick；计数与目标在同一序列内匹配才派发。
+    fn synthesize_pointer_click(
+        &mut self,
+        input: &PointerInput,
+        up_click: Option<NodeId>,
+        up_dblclick: Option<NodeId>,
+        suppressed: bool,
+        report: &mut TurnReport,
+    ) -> Result<(), DispatchError> {
+        let primary = match input.button() {
+            Some(MouseButton::Primary) => true,
+            None => matches!(input.pointer_type(), PointerType::Touch | PointerType::Pen),
+            Some(MouseButton::Secondary | MouseButton::Middle | MouseButton::Other) => false,
+        };
+        let Some(sequence) = with_state(|state| state.pointer.sequence.take()) else {
+            return Ok(());
+        };
+        if !primary
+            || sequence.pointer_id != input.pointer_id()
+            || sequence.suppress_click
+            || suppressed
+            || !report.is_ok()
+        {
+            return Ok(());
+        }
+        let (target, fallback_dbl) = match sequence.click_target {
+            Some(click) if up_click == Some(click) => (Some(click), false),
+            None => match (sequence.dblclick_target, up_dblclick) {
+                (Some(down), Some(up)) if down == up => (Some(down), true),
+                _ => (None, false),
+            },
+            _ => (None, false),
+        };
+        let Some(target) = target else {
+            return Ok(());
+        };
+        let count = self.next_pointer_click_count(target, sequence.tree, input.position());
+        // 只有 dblclick 目标的元素在单击时没有可激活对象；第一次按下不派发。
+        if fallback_dbl && count < 2 {
+            return Ok(());
+        }
+        if !with_state(|state| state.element_is_current(sequence.element, sequence.hit)) {
+            return Ok(());
+        }
+        let intent = Intent::click_detailed(
+            sequence.hit,
+            Some(input.position()),
+            Some(MouseButton::Primary),
+            count,
+            input.modifiers(),
+        );
+        match self.dispatch_intent(intent) {
+            Ok(nested) => report.absorb(nested),
+            Err(
+                DispatchError::UnknownNode(_)
+                | DispatchError::StaleNode(_)
+                | DispatchError::Hidden(_)
+                | DispatchError::Suspended(_)
+                | DispatchError::TargetClosed
+                | DispatchError::Rejected { .. }
+                | DispatchError::WrongKind { .. },
+            ) => {}
+            Err(error) => return Err(error),
+        }
+        Ok(())
+    }
+
+    fn next_pointer_click_count(&self, node: NodeId, tree: TreeSlot, position: Point) -> u8 {
+        let settings = with_state(|state| state.pointer_settings());
+        let now = Instant::now();
+        let count = with_state(|state| match state.pointer.last_click.as_ref() {
+            Some(last)
+                if last.node == node
+                    && last.tree == tree
+                    && now.duration_since(last.at) <= settings.double_click_time()
+                    && distance(last.position, position) <= settings.double_click_distance() =>
+            {
+                last.count.saturating_add(1).min(3)
+            }
+            _ => 1,
+        });
+        with_state(|state| {
+            state.pointer.last_click = Some(LastClick {
+                at: now,
+                position,
+                count,
+                node,
+                tree,
+            });
+        });
+        count
+    }
+}

@@ -34,29 +34,41 @@ use windows::Win32::UI::Input::Ime::{
     ImmReleaseContext, ImmSetCandidateWindow, ImmSetCompositionWindow, NI_COMPOSITIONSTR,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    EnableWindow, GetCapture, GetKeyState, ReleaseCapture, SetCapture, TME_LEAVE, TRACKMOUSEEVENT,
-    TrackMouseEvent, VIRTUAL_KEY, VK_BACK, VK_CONTROL, VK_DELETE, VK_DOWN, VK_END, VK_ESCAPE,
-    VK_HOME, VK_LEFT, VK_MENU, VK_NEXT, VK_PRIOR, VK_PROCESSKEY, VK_RETURN, VK_RIGHT, VK_SHIFT,
-    VK_SPACE, VK_TAB, VK_UP,
+    EnableWindow, GetCapture, GetDoubleClickTime, GetKeyState, ReleaseCapture, SetCapture,
+    TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent, VIRTUAL_KEY, VK_BACK, VK_CONTROL, VK_DELETE,
+    VK_DOWN, VK_END, VK_ESCAPE, VK_HOME, VK_LBUTTON, VK_LEFT, VK_MBUTTON, VK_MENU, VK_NEXT,
+    VK_PRIOR, VK_PROCESSKEY, VK_RBUTTON, VK_RETURN, VK_RIGHT, VK_SHIFT, VK_SPACE, VK_TAB, VK_UP,
+};
+use windows::Win32::UI::Input::Pointer::{
+    EnableMouseInPointer, GetPointerInfo, GetPointerPenInfo, GetPointerTouchInfo,
+    POINTER_CHANGE_FIRSTBUTTON_DOWN, POINTER_CHANGE_FIRSTBUTTON_UP,
+    POINTER_CHANGE_SECONDBUTTON_DOWN, POINTER_CHANGE_SECONDBUTTON_UP,
+    POINTER_CHANGE_THIRDBUTTON_DOWN, POINTER_CHANGE_THIRDBUTTON_UP, POINTER_FLAG_CANCELED,
+    POINTER_FLAG_FIRSTBUTTON, POINTER_FLAG_INCONTACT, POINTER_FLAG_PRIMARY,
+    POINTER_FLAG_SECONDBUTTON, POINTER_FLAG_THIRDBUTTON, POINTER_INFO, POINTER_PEN_INFO,
+    POINTER_TOUCH_INFO,
 };
 use windows::Win32::UI::Shell::NIN_SELECT;
 use windows::Win32::UI::WindowsAndMessaging::{
     CS_DBLCLKS, CS_HREDRAW, CS_VREDRAW, CW_USEDEFAULT, CheckMenuItem, CreateWindowExW,
     DefWindowProcW, DestroyWindow, DispatchMessageW, EnableMenuItem, GWLP_USERDATA, GetClientRect,
     GetCursorPos, GetForegroundWindow, GetMenu, GetMenuItemCount, GetMenuItemID, GetMessageW,
-    GetWindowLongPtrW, HACCEL, HICON, HMENU, IDC_ARROW, IDI_APPLICATION, IsIconic, IsZoomed,
-    KillTimer, LoadCursorW, LoadIconW, MF_BYCOMMAND, MF_CHECKED, MF_ENABLED, MF_GRAYED,
-    MF_UNCHECKED, MSG, PM_REMOVE, PeekMessageW, PostMessageW, RegisterClassExW,
-    RegisterWindowMessageW, SC_CLOSE, SPI_GETHIGHCONTRAST, SPI_GETWHEELSCROLLLINES, SW_HIDE,
-    SW_RESTORE, SW_SHOW, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOZORDER,
-    SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, SetForegroundWindow, SetTimer, SetWindowLongPtrW,
-    SetWindowPos, ShowWindow, SystemParametersInfoW, TranslateAcceleratorW, TranslateMessage,
-    WINDOW_EX_STYLE, WM_CAPTURECHANGED, WM_CHAR, WM_CLOSE, WM_COMMAND, WM_CONTEXTMENU, WM_DESTROY,
-    WM_DPICHANGED, WM_ENTERMENULOOP, WM_GETDPISCALEDSIZE, WM_GETOBJECT, WM_IME_CHAR,
-    WM_IME_COMPOSITION, WM_IME_ENDCOMPOSITION, WM_IME_STARTCOMPOSITION, WM_INITMENU,
+    GetSystemMetrics, GetWindowLongPtrW, HACCEL, HICON, HMENU, IDC_ARROW, IDI_APPLICATION,
+    IsIconic, IsZoomed, KillTimer, LoadCursorW, LoadIconW, MF_BYCOMMAND, MF_CHECKED, MF_ENABLED,
+    MF_GRAYED, MF_UNCHECKED, MSG, PM_REMOVE, PT_PEN, PT_TOUCH, PeekMessageW, PostMessageW,
+    RegisterClassExW, RegisterWindowMessageW, SC_CLOSE, SM_CXDOUBLECLK, SPI_GETHIGHCONTRAST,
+    SPI_GETWHEELSCROLLLINES, SW_HIDE, SW_RESTORE, SW_SHOW, SWP_NOACTIVATE, SWP_NOMOVE,
+    SWP_NOZORDER, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, SetForegroundWindow, SetTimer,
+    SetWindowLongPtrW, SetWindowPos, ShowWindow, SystemParametersInfoW, TranslateAcceleratorW,
+    TranslateMessage, WINDOW_EX_STYLE, WM_CAPTURECHANGED, WM_CHAR, WM_CLOSE, WM_COMMAND,
+    WM_CONTEXTMENU, WM_DESTROY, WM_DPICHANGED, WM_ENTERMENULOOP, WM_GETDPISCALEDSIZE, WM_GETOBJECT,
+    WM_IME_CHAR, WM_IME_COMPOSITION, WM_IME_ENDCOMPOSITION, WM_IME_STARTCOMPOSITION, WM_INITMENU,
     WM_INITMENUPOPUP, WM_KEYDOWN, WM_KILLFOCUS, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP,
-    WM_MOUSEHWHEEL, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NULL, WM_PAINT, WM_SETTINGCHANGE, WM_SIZE,
-    WM_SYSCOMMAND, WM_SYSKEYDOWN, WM_TIMER, WNDCLASSEXW, WS_OVERLAPPEDWINDOW, WS_POPUP,
+    WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEHWHEEL, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NULL, WM_PAINT,
+    WM_POINTERCAPTURECHANGED, WM_POINTERDOWN, WM_POINTERENTER, WM_POINTERHWHEEL, WM_POINTERLEAVE,
+    WM_POINTERUP, WM_POINTERUPDATE, WM_POINTERWHEEL, WM_RBUTTONDOWN, WM_RBUTTONUP,
+    WM_SETTINGCHANGE, WM_SIZE, WM_SYSCOMMAND, WM_SYSKEYDOWN, WM_TIMER, WNDCLASSEXW,
+    WS_OVERLAPPEDWINDOW, WS_POPUP,
 };
 
 use windows::core::{HSTRING, w};
@@ -408,17 +420,11 @@ struct WindowHost {
     /// 这个窗口树自己的文本与保留布局缓存；随窗口树一起释放。
     scene_cache: SceneCache,
     pointer: Option<Point>,
-    /// 本次按压的点击计数；双击消息置 2，松开激活读取后复位。
-    click_count: u8,
-    /// 本次按压的原始命中节点；capture/bubble 从它开始。
-    pressed_hit: Option<NodeId>,
+    /// 当前按压的指针身份；捕获丢失时按同一 id 派发 pointercancel。
+    pointer_id: u32,
+    pointer_type: zenui_runtime::PointerType,
     hovered: Option<NodeId>,
     pressed: Option<NodeId>,
-    /// 本次按压解析到的 dblclick 目标；与 `pressed` 分开保存，单击路径不受影响。
-    ///
-    /// 只有 `on:dblclick` 的元素没有普通 click 目标，松开时由它兜底；它不参与
-    /// hover/按压视觉与交互路径，避免改变普通元素的单击外观。
-    pressed_dblclick: Option<NodeId>,
     release_capture: bool,
     tracking_leave: bool,
     keyboard_modality: bool,
@@ -494,6 +500,22 @@ struct WindowHost {
     /// 测试期代替 `GetForegroundWindow`；隐藏窗口无法成为前台窗口。
     #[cfg(test)]
     foreground: Option<bool>,
+    /// 测试期代替 `GetPointerInfo`；合成指针消息没有真实设备状态。
+    #[cfg(test)]
+    test_pointer: Option<TestPointer>,
+}
+
+/// 测试注入的指针样本；消息类别仍由窗口消息决定。
+#[cfg(test)]
+#[derive(Clone, Copy)]
+pub(crate) struct TestPointer {
+    pub(crate) pointer_type: zenui_runtime::PointerType,
+    pub(crate) primary: bool,
+    pub(crate) physical_x: i32,
+    pub(crate) physical_y: i32,
+    pub(crate) buttons: zenui_runtime::PointerButtons,
+    pub(crate) button: Option<zenui_runtime::MouseButton>,
+    pub(crate) pressure: f32,
 }
 
 impl WindowHost {

@@ -1097,6 +1097,7 @@ impl State {
             capability_drain_active: false,
             settlement_capabilities: 0,
             pending_scroll_requests: BTreeMap::new(),
+            pointer: pointer::PointerState::default(),
             memo_deps: crate::runtime::memo_deps::MemoDepsArena::new(),
             memo_panics: BTreeMap::new(),
             free_signals: Vec::new(),

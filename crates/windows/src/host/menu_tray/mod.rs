@@ -749,12 +749,11 @@ impl Host {
     /// 指针移动重新建立 hover。
     pub(super) fn menu_loop_entered(&mut self, window: &mut WindowHost) -> Result<(), HostError> {
         let pressed = window.pressed.take().is_some();
-        let dblclick = window.pressed_dblclick.take().is_some();
         let dragging = window.scrollbar_drag.take().is_some();
         let hovered = window.hovered.take().is_some();
         window.pointer = None;
         window.tracking_leave = false;
-        if pressed || dblclick || dragging {
+        if pressed || dragging {
             window.release_capture = true;
         }
         let composing = self.cancel_compositions(window)?;

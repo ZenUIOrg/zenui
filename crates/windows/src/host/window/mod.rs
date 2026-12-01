@@ -41,6 +41,9 @@ impl Host {
         unsafe {
             let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
         }
+        // 鼠标、笔与触控统一走 WM_POINTER；失败的环境保留鼠标消息回退路径。
+        // 安全：只设置进程级指针转换选项，不引用窗口句柄。
+        let _ = unsafe { EnableMouseInPointer(true) };
         let primary = runtime
             .primary_key()
             .ok_or_else(|| HostError::Window(String::from("the window catalog is not declared")))?;
@@ -159,6 +162,16 @@ impl Host {
             });
         }
 
+        // 系统双击设置换算成逻辑像素；多 DPI 窗口先用 primary 的 scale 近似。
+        let primary_dpi = unsafe { GetDpiForWindow(hwnd) }.max(96) as f32 / 96.0;
+        // 安全：只读取系统双击时间与矩形设置。
+        let double_click_distance =
+            unsafe { GetSystemMetrics(SM_CXDOUBLECLK) } as f32 / primary_dpi;
+        let double_click_time = unsafe { GetDoubleClickTime() };
+        runtime.set_pointer_settings(PointerSettings::new(
+            Duration::from_millis(u64::from(double_click_time)),
+            double_click_distance,
+        ));
         let mut host = Self {
             runtime,
             _instance: instance,
@@ -614,7 +627,15 @@ impl Host {
         // 任何输入都让 caret 立即可见，之后由闪烁定时器继续。
         if matches!(
             message,
-            WM_LBUTTONDOWN | WM_LBUTTONDBLCLK | WM_LBUTTONUP | WM_MOUSEMOVE | WM_CHAR | WM_KEYDOWN
+            WM_LBUTTONDOWN
+                | WM_LBUTTONDBLCLK
+                | WM_LBUTTONUP
+                | WM_MOUSEMOVE
+                | WM_POINTERDOWN
+                | WM_POINTERUPDATE
+                | WM_POINTERUP
+                | WM_CHAR
+                | WM_KEYDOWN
         ) && !window.caret_visible
         {
             window.caret_visible = true;
@@ -626,7 +647,11 @@ impl Host {
                 window.paint_requested = true;
                 bump_env_generation(window);
             }
-        } else if matches!(message, WM_LBUTTONDOWN | WM_LBUTTONDBLCLK) && window.keyboard_modality {
+        } else if matches!(
+            message,
+            WM_LBUTTONDOWN | WM_LBUTTONDBLCLK | WM_RBUTTONDOWN | WM_MBUTTONDOWN | WM_POINTERDOWN
+        ) && window.keyboard_modality
+        {
             window.keyboard_modality = false;
             window.paint_requested = true;
             bump_env_generation(window);
@@ -636,26 +661,56 @@ impl Host {
             WM_LBUTTONDOWN
                 | WM_LBUTTONDBLCLK
                 | WM_LBUTTONUP
+                | WM_RBUTTONDOWN
+                | WM_RBUTTONUP
+                | WM_MBUTTONDOWN
+                | WM_MBUTTONUP
                 | WM_MOUSEMOVE
                 | WM_MOUSEWHEEL
+                | WM_MOUSEHWHEEL
+                | WM_POINTERDOWN
+                | WM_POINTERUPDATE
+                | WM_POINTERUP
+                | WM_POINTERENTER
+                | WM_POINTERLEAVE
+                | WM_POINTERWHEEL
+                | WM_POINTERHWHEEL
+                | WM_CHAR
                 | WM_KEYDOWN
         ) {
             // 输入必须命中当前滚动偏移的场景；surface 被遮挡时渲染可能没有
             // 更新 `window.scene`，这里先补一次只重建、不呈现的同步。
             self.refresh_input_scene(window)?;
         }
-        if message == WM_LBUTTONDOWN {
+        if matches!(
+            message,
+            WM_POINTERDOWN | WM_POINTERUPDATE | WM_POINTERUP | WM_POINTERENTER | WM_POINTERLEAVE
+        ) {
+            self.pointer_message(window, message, wparam)
+        } else if message == WM_POINTERCAPTURECHANGED {
+            self.capture_lost(window)
+        } else if matches!(message, WM_POINTERWHEEL | WM_POINTERHWHEEL) {
+            self.pointer_wheel(window, wparam, message)
+        } else if message == WM_LBUTTONDOWN {
             self.pointer_pressed(window, lparam)
         } else if message == WM_LBUTTONDBLCLK {
             self.pointer_pressed_count(window, lparam, 2)
         } else if message == WM_LBUTTONUP {
             self.pointer_released(window, lparam)
+        } else if message == WM_RBUTTONDOWN {
+            self.pointer_button_pressed(window, lparam, zenui_runtime::MouseButton::Secondary)
+        } else if message == WM_RBUTTONUP {
+            self.pointer_button_released(window, lparam, zenui_runtime::MouseButton::Secondary)
+        } else if message == WM_MBUTTONDOWN {
+            self.pointer_button_pressed(window, lparam, zenui_runtime::MouseButton::Middle)
+        } else if message == WM_MBUTTONUP {
+            self.pointer_button_released(window, lparam, zenui_runtime::MouseButton::Middle)
         } else if message == WM_MOUSEMOVE {
             self.pointer_moved(window, lparam)
         } else if message == WM_MOUSEWHEEL {
-            self.wheel_scrolled(window, wparam)
+            self.wheel_scrolled(window, wparam, lparam)
         } else if message == WM_MOUSEHWHEEL {
-            Ok(())
+            self.horizontal_wheel_scrolled(window, wparam, lparam)
         } else if message == WM_MOUSELEAVE {
             self.pointer_left(window)
         } else if message == WM_CAPTURECHANGED {
@@ -670,7 +725,6 @@ impl Host {
             self.ime_composition(window, lparam)
         } else if message == WM_IME_ENDCOMPOSITION {
             window.pressed = None;
-            window.pressed_dblclick = None;
             self.ime_cancel(window)
         } else if message == WM_KILLFOCUS {
             self.focus_lost(window)
@@ -891,9 +945,8 @@ impl Host {
                 continue;
             }
             let pressed = other.pressed.take().is_some();
-            let dblclick = other.pressed_dblclick.take().is_some();
             let drag = other.scrollbar_drag.take().is_some();
-            if pressed || dblclick || drag {
+            if pressed || drag {
                 other.paint_requested = true;
             }
         }
@@ -1287,11 +1340,10 @@ impl WindowHost {
             #[cfg(test)]
             last_paint_region: None,
             pointer: None,
-            click_count: 1,
-            pressed_hit: None,
+            pointer_id: 1,
+            pointer_type: zenui_runtime::PointerType::Mouse,
             hovered: None,
             pressed: None,
-            pressed_dblclick: None,
             release_capture: false,
             tracking_leave: false,
             keyboard_modality: false,
@@ -1323,6 +1375,8 @@ impl WindowHost {
             ime_cancel_notifications: 0,
             #[cfg(test)]
             foreground: None,
+            #[cfg(test)]
+            test_pointer: None,
         }
     }
 
@@ -1338,11 +1392,10 @@ impl WindowHost {
     /// 指针瞬态在隐藏、禁用或销毁后不能残留。
     pub(super) fn clear_pointer_transients(&mut self) {
         self.pointer = None;
-        self.click_count = 1;
-        self.pressed_hit = None;
+        self.pointer_id = 1;
+        self.pointer_type = zenui_runtime::PointerType::Mouse;
         self.hovered = None;
         self.pressed = None;
-        self.pressed_dblclick = None;
         self.scrollbar_drag = None;
         self.release_capture = false;
         self.tracking_leave = false;
