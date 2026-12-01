@@ -50,9 +50,9 @@ impl Intrinsic {
 
 /// class 与 inline 声明解析后的值；未声明的属性不参与覆盖。
 ///
-/// token 引用在场景构建时按当前主题解析成具体值：颜色成为 [`Color::Literal`]，
-/// 几何与排版值成为逻辑点、字重或倍数。inline 声明中的 [`Color::Role`] 仍留给
-/// 后端调色板解析。
+/// token 引用在场景构建时按当前主题解析成具体值：class 的 token 与 inline
+/// [`Color::Token`] 都成为 [`Color::Literal`]，几何与排版值成为逻辑点、字重
+/// 或倍数。绘制因此只看到主题解析后的字面值，不再有第二套颜色分派。
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct ResolvedStyle {
     background: Option<Color>,
@@ -213,8 +213,9 @@ impl ElementState {
 
 /// 按条件优先级与源码顺序把活动声明合并到 intrinsic 默认样式上。
 ///
-/// 高 rank 的条件胜出；相同 rank 时后出现的声明覆盖先出现的。token 引用在
-/// 这里按 `theme` 解析；主题缺少 token 是显式错误，不回退默认值。
+/// 高 rank 的条件胜出；相同 rank 时后出现的声明覆盖先出现的。class 的 token
+/// 引用与 inline [`Color::Token`] 都在这里按 `theme` 解析；主题缺少 token 是
+/// 显式错误，不回退默认值。
 pub(super) fn resolve_style(
     mut style: Style,
     node: NodeId,
@@ -255,6 +256,7 @@ pub(super) fn resolve_style(
         }
         winners.insert(declaration.property(), (origin, condition));
         let value = resolve_token(declaration.property(), declaration.value(), theme, node)?;
+        let value = resolve_color_token(value, theme, node)?;
         apply_declaration(
             &mut style,
             &mut resolved,
@@ -332,6 +334,27 @@ fn resolve_token(
         }
     };
     Ok(value)
+}
+
+/// 把 inline 声明里的 [`Color::Token`] 换成主题给出的 RGBA 字节。
+///
+/// class 颜色已经在 [`resolve_token`] 中成为字面值；这里覆盖 typed inline
+/// 颜色，两者使用同一份主题与同一个缺失错误。
+fn resolve_color_token(
+    value: StyleValue,
+    theme: &Theme,
+    node: NodeId,
+) -> Result<StyleValue, SceneError> {
+    let StyleValue::Color(Color::Token(token)) = value else {
+        return Ok(value);
+    };
+    let rgba = theme
+        .color(token)
+        .map_err(|missing| SceneError::MissingStyleToken {
+            node,
+            token: missing.token(),
+        })?;
+    Ok(StyleValue::Color(Color::Literal(rgba)))
 }
 
 fn apply_declaration(

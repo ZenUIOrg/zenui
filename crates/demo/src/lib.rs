@@ -18,6 +18,7 @@ extern crate zenui_runtime as zenui;
 use std::path::{Path, PathBuf};
 
 use zenui::prelude::*;
+use zenui::style::token::ColorToken;
 use zenui_macro::{component, view};
 
 fn report(result: Result<(), impl std::fmt::Display>, error: Signal<String>) {
@@ -281,9 +282,9 @@ pub fn TodoItem(todo: TodoId, todos: Store) -> MountResult<MountPlan> {
     let done = memo(move || completed.get().is_ok_and(|done| done));
     let tint = memo(move || {
         if done.get() {
-            Color::Role(ColorRole::TextMuted)
+            Color::Token(ColorToken::MutedForeground)
         } else {
-            Color::Role(ColorRole::TextDefault)
+            Color::Token(ColorToken::Foreground)
         }
     });
     let editing = signal(String::new());

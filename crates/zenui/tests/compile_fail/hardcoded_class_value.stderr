@@ -1,0 +1,8 @@
+error: unknown class token `bg-[#ff0000]` at 0-based character offset 0 in the class string
+       unknown spacing step `p-[7px]` at 0-based character offset 13 in the class string
+         bg-[#ff0000] p-[7px]
+         ^^^^^^^^^^^^ ^^^^^^^
+ --> tests/compile_fail/hardcoded_class_value.rs:5:29
+  |
+5 |         view! { <view class="bg-[#ff0000] p-[7px]">"Hardcoded"</view> };
+  |                             ^^^^^^^^^^^^^^^^^^^^^^

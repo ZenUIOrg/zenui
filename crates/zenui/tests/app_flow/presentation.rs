@@ -824,18 +824,18 @@ fn presentation_attributes_include_disabled() {
 #[component]
 fn DynamicStyles() -> MountResult<MountPlan> {
     let width = signal(px(100.0));
-    let tint = signal(Color::Role(ColorRole::Accent));
+    let tint = signal(Color::Token(ColorToken::Primary));
 
     view! {
         <view>
             <button aria:label="wider" on:click={move || width.set(px(160.0))}>"Wider"</button>
-            <button aria:label="recolor" on:click={move || tint.set(Color::Role(ColorRole::Danger))}>"Recolor"</button>
+            <button aria:label="recolor" on:click={move || tint.set(Color::Token(ColorToken::Destructive))}>"Recolor"</button>
             <view
                 aria:label="styled"
                 style:width={width}
                 style:background={tint}
-                style:color={once(Color::Role(ColorRole::TextMuted))}
-                style:border-color={once(Color::Role(ColorRole::BorderAccent))}
+                style:color={once(Color::Token(ColorToken::MutedForeground))}
+                style:border-color={once(Color::Token(ColorToken::Primary))}
                 style:opacity={once(Opacity::percent(50))}
             />
         </view>
@@ -856,15 +856,15 @@ fn typed_dynamic_styles_travel_through_the_snapshot_and_update_in_place() {
             StyleDeclaration::inline(Property::Width, StyleValue::Length(px(100.0))),
             StyleDeclaration::inline(
                 Property::Background,
-                StyleValue::Color(Color::Role(ColorRole::Accent))
+                StyleValue::Color(Color::Token(ColorToken::Primary))
             ),
             StyleDeclaration::inline(
                 Property::TextColor,
-                StyleValue::Color(Color::Role(ColorRole::TextMuted))
+                StyleValue::Color(Color::Token(ColorToken::MutedForeground))
             ),
             StyleDeclaration::inline(
                 Property::BorderColor,
-                StyleValue::Color(Color::Role(ColorRole::BorderAccent))
+                StyleValue::Color(Color::Token(ColorToken::Primary))
             ),
             StyleDeclaration::inline(Property::Opacity, StyleValue::Opacity(50)),
         ],

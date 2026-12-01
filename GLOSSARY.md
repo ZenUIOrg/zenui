@@ -293,7 +293,7 @@ _Avoid_: css class, utility string
 _Avoid_: pseudo-class, selector
 
 **Appearance**:
-应用的 `Light`/`Dark` 外观，属于已提交状态，随快照参与相等性并驱动 `dark:`；不跟随操作系统设置。宿主按外观选择主题；主题同时决定 class token 与场景派生的绘制调色板。系统高对比度开启时，宿主用高对比度主题覆盖角色颜色与 token 值，不修改应用状态。
+应用的 `Light`/`Dark` 外观，属于已提交状态，随快照参与相等性并驱动 `dark:`；不跟随操作系统设置。宿主按外观选择主题；主题同时决定 class token 与场景派生的绘制调色板。系统高对比度开启时，宿主用高对比度主题覆盖颜色 token，不修改应用状态。
 _Avoid_: theme (when meaning the OS mode), color scheme
 
 **Design token**:
@@ -305,7 +305,7 @@ _Avoid_: css variable, utility value
 _Avoid_: skin, color scheme (when meaning the token set)
 
 **System preferences**:
-宿主采样的 Windows 高对比度与辅助功能文本缩放，属于宿主输入，不进入快照或应用事务；高对比度构造覆盖主题，角色颜色与绘制调色板随之改变，文本缩放放大字号与 `em` 几何。
+宿主采样的 Windows 高对比度与辅助功能文本缩放，属于宿主输入，不进入快照或应用事务；高对比度构造覆盖主题，颜色 token 与绘制调色板随之改变，文本缩放放大字号与 `em` 几何。
 _Avoid_: accessibility theme, font scale (when meaning the OS setting)
 
 **Resolved style**:

@@ -9,6 +9,7 @@
 use std::borrow::Cow;
 
 use zenui::prelude::*;
+use zenui::style::token::ColorToken;
 use zenui_presentation::{NodeRef, PresentationSnapshot};
 use zenui_render::{
     InteractionPaths, LayoutStats, Point, Rect, Scene, SceneCache, SceneEnv, Viewport,
@@ -65,34 +66,34 @@ fn width(value: f32) -> StyleDeclaration {
     StyleDeclaration::inline(Property::Width, StyleValue::Length(px(value)))
 }
 
-fn hover_background(role: ColorRole) -> StyleDeclaration {
+fn hover_background(token: ColorToken) -> StyleDeclaration {
     StyleDeclaration::new(
         Property::Background,
-        StyleValue::Color(Color::Role(role)),
+        StyleValue::Color(Color::Token(token)),
         Condition::Hover,
     )
 }
 
-fn focus_background(role: ColorRole) -> StyleDeclaration {
+fn focus_background(token: ColorToken) -> StyleDeclaration {
     StyleDeclaration::new(
         Property::Background,
-        StyleValue::Color(Color::Role(role)),
+        StyleValue::Color(Color::Token(token)),
         Condition::Focus,
     )
 }
 
-fn active_background(role: ColorRole) -> StyleDeclaration {
+fn active_background(token: ColorToken) -> StyleDeclaration {
     StyleDeclaration::new(
         Property::Background,
-        StyleValue::Color(Color::Role(role)),
+        StyleValue::Color(Color::Token(token)),
         Condition::Active,
     )
 }
 
-fn dark_background(role: ColorRole) -> StyleDeclaration {
+fn dark_background(token: ColorToken) -> StyleDeclaration {
     StyleDeclaration::new(
         Property::Background,
-        StyleValue::Color(Color::Role(role)),
+        StyleValue::Color(Color::Token(token)),
         Condition::Dark,
     )
 }
@@ -563,7 +564,7 @@ fn a_layout_style_change_with_a_theme_switch_dirties_only_that_node() {
                         8,
                         "button",
                         Some("go"),
-                        vec![dark_background(ColorRole::Accent)],
+                        vec![dark_background(ColorToken::Primary)],
                         vec![text_node(9, "Go")],
                     ),
                     element(4, "view", Some("row"), vec![width(row_width)], Vec::new()),
@@ -608,7 +609,7 @@ fn an_appearance_change_re_resolves_colors_without_relayout() {
                     8,
                     "button",
                     Some("go"),
-                    vec![dark_background(ColorRole::Accent)],
+                    vec![dark_background(ColorToken::Primary)],
                     vec![text_node(9, "Go")],
                 )],
             )],
@@ -657,7 +658,7 @@ fn hover_and_focus_restyle_without_relayout() {
         8,
         "button",
         Some("go"),
-        vec![hover_background(ColorRole::AccentHover)],
+        vec![hover_background(ColorToken::PrimaryHover)],
         vec![text_node(9, "Go")],
     );
     let hover_snapshot = snapshot(
@@ -703,7 +704,7 @@ fn hover_and_focus_restyle_without_relayout() {
         8,
         "button",
         Some("go"),
-        vec![active_background(ColorRole::AccentPressed)],
+        vec![active_background(ColorToken::PrimaryPressed)],
         vec![text_node(9, "Go")],
     );
     let pressed_snapshot = snapshot(
@@ -756,7 +757,7 @@ fn a_focus_change_restyles_without_relayout() {
             8,
             "button",
             Some("go"),
-            vec![focus_background(ColorRole::Accent)],
+            vec![focus_background(ColorToken::Primary)],
             vec![text_node(9, "Go")],
         );
         PresentationSnapshot::new(

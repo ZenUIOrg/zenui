@@ -13,21 +13,21 @@ use vello_gpu::{
     RenderTargetConfig as VelloTargetConfig, TargetInit, TextureBindings,
 };
 use wgpu::{CommandEncoder, Device, Queue, TextureFormat, TextureView};
+use zenui_style::Color;
 pub use zenui_style::theme::HighContrastColors;
 use zenui_style::theme::{MissingToken, Theme, ThemeMode};
 use zenui_style::token::ColorToken;
-use zenui_style::{Color, ColorRole};
 
 use crate::paint::{PaintCache, PaintStats};
 use crate::scene::Scene;
 
-/// GPU 层绘制内建视觉与语义颜色角色时使用的调色板；各字段是 RGBA 字节，
-/// 按目标视图的转移函数解释。
+/// GPU 层绘制内建视觉时使用的调色板；各字段是 RGBA 字节，按目标视图的转移
+/// 函数解释。
 ///
-/// 调色板是 [`Theme`] 的派生视图：[`RenderPalette::from_theme`] 把颜色 token
-/// 映射到字段，内建 light/dark/高对比度构造也是同一份映射的便利入口。场景在
-/// 构建时从 [`crate::SceneEnv`] 的主题解析出调色板，绘制记录缓存与
-/// [`GpuRenderer`] 只使用场景携带的那一份，不再接受独立的调色板输入。
+/// 调色板只是 [`Theme`] 的派生视图：[`RenderPalette::from_theme`] 是唯一的
+/// 构造入口，把颜色 token 映射到字段。场景在构建时从 [`crate::SceneEnv`] 的
+/// 主题派生调色板，绘制记录缓存与 [`GpuRenderer`] 只使用场景携带的那一份；
+/// 没有与主题并列的内建 palette，也没有静默回退。
 ///
 /// 纯色（0 或 255）在两种 BGRA 格式下写出相同的字节；中间调在 sRGB 视图上
 /// 会再经过一次传输编码。显示用途应请求非 sRGB 视图；只有 sRGB 视图时需要
@@ -153,37 +153,10 @@ impl RenderPalette {
             },
         })
     }
-
-    /// 浅色主题的派生调色板；等价于 [`RenderPalette::from_theme`] 加
-    /// [`Theme::light`]。
-    pub fn light() -> Self {
-        Self::from_theme(&Theme::light()).expect("the built-in light theme covers every token")
-    }
-
-    /// 深色主题的派生调色板；等价于 [`RenderPalette::from_theme`] 加
-    /// [`Theme::dark`]。
-    pub fn dark() -> Self {
-        Self::from_theme(&Theme::dark()).expect("the built-in dark theme covers every token")
-    }
-
-    /// 高对比度主题的派生调色板：语义角色与内建视觉改用系统颜色。
-    ///
-    /// 高对比度没有独立的破坏性颜色，`danger` 与 `accent` 共用 highlight；
-    /// `selection` 保留半透明覆盖。显式字面颜色不受调色板影响。
-    pub fn high_contrast(colors: HighContrastColors) -> Self {
-        Self::from_theme(&Theme::high_contrast(colors))
-            .expect("the built-in high-contrast theme covers every token")
-    }
 }
 
 const fn with_alpha(color: [u8; 4], alpha: u8) -> [u8; 4] {
     [color[0], color[1], color[2], alpha]
-}
-
-impl Default for RenderPalette {
-    fn default() -> Self {
-        Self::light()
-    }
 }
 
 /// 渲染目标的物理像素格式与尺寸。
@@ -431,32 +404,20 @@ impl fmt::Display for RenderError {
 
 impl Error for RenderError {}
 
-/// 颜色角色或字面量到当前调色板的 RGBA 字节。
-pub(crate) fn resolve_color(color: Color, palette: RenderPalette) -> [u8; 4] {
+/// 场景解析后的颜色字面值到 RGBA 字节。
+///
+/// 场景在样式解析时已把 class token 与 inline [`Color::Token`] 都展开为
+/// [`Color::Literal`]；绘制不再按调色板分派语义角色。
+///
+/// # Panics
+///
+/// 未解析的颜色 token 到达绘制说明场景样式解析被绕过，是内部不变量错误。
+pub(crate) fn resolve_color(color: Color) -> [u8; 4] {
     match color {
-        Color::Role(role) => role_color(role, palette),
         Color::Literal(rgba) => rgba,
-    }
-}
-
-/// 语义角色到当前调色板的分派；暗色调色板只需提供同一组字段。
-fn role_color(role: ColorRole, palette: RenderPalette) -> [u8; 4] {
-    match role {
-        ColorRole::Surface => palette.surface,
-        ColorRole::Control => palette.control,
-        ColorRole::ControlHover => palette.control_hover,
-        ColorRole::ControlPressed => palette.control_pressed,
-        ColorRole::Accent => palette.accent,
-        ColorRole::AccentHover => palette.accent_hover,
-        ColorRole::AccentPressed => palette.accent_pressed,
-        ColorRole::Danger => palette.danger,
-        ColorRole::DangerHover => palette.danger_hover,
-        ColorRole::TextDefault => palette.text,
-        ColorRole::TextMuted => palette.text_muted,
-        ColorRole::TextInverse => palette.text_inverse,
-        ColorRole::TextDisabled => palette.text_disabled,
-        ColorRole::BorderDefault => palette.border,
-        ColorRole::BorderAccent => palette.accent,
+        Color::Token(token) => {
+            unreachable!("scene style resolution expands color tokens before paint: {token:?}")
+        }
     }
 }
 
@@ -477,29 +438,24 @@ mod tests {
     };
 
     #[test]
-    fn high_contrast_maps_every_semantic_role_to_a_system_color() {
-        let palette = RenderPalette::high_contrast(COLORS);
-        let roles = [
-            (ColorRole::Surface, COLORS.window),
-            (ColorRole::Control, COLORS.button_face),
-            (ColorRole::ControlHover, COLORS.button_highlight),
-            (ColorRole::ControlPressed, COLORS.button_shadow),
-            (ColorRole::Accent, COLORS.highlight),
-            (ColorRole::AccentHover, COLORS.highlight),
-            (ColorRole::AccentPressed, COLORS.highlight),
-            (ColorRole::Danger, COLORS.highlight),
-            (ColorRole::DangerHover, COLORS.highlight),
-            (ColorRole::TextDefault, COLORS.window_text),
-            (ColorRole::TextMuted, COLORS.gray_text),
-            (ColorRole::TextInverse, COLORS.highlight_text),
-            (ColorRole::TextDisabled, COLORS.gray_text),
-            (ColorRole::BorderDefault, COLORS.window_frame),
-            (ColorRole::BorderAccent, COLORS.highlight),
-        ];
-        for (role, expected) in roles {
-            assert_eq!(role_color(role, palette), expected, "role {role:?}");
-        }
+    fn high_contrast_maps_every_palette_field_to_a_system_color() {
+        let palette = RenderPalette::from_theme(&Theme::high_contrast(COLORS))
+            .expect("the built-in high-contrast theme covers every token");
         assert_eq!(palette.background, COLORS.window);
+        assert_eq!(palette.surface, COLORS.window);
+        assert_eq!(palette.control, COLORS.button_face);
+        assert_eq!(palette.control_hover, COLORS.button_highlight);
+        assert_eq!(palette.control_pressed, COLORS.button_shadow);
+        assert_eq!(palette.accent, COLORS.highlight);
+        assert_eq!(palette.accent_hover, COLORS.highlight);
+        assert_eq!(palette.accent_pressed, COLORS.highlight);
+        assert_eq!(palette.danger, COLORS.highlight);
+        assert_eq!(palette.danger_hover, COLORS.highlight);
+        assert_eq!(palette.text, COLORS.window_text);
+        assert_eq!(palette.text_muted, COLORS.gray_text);
+        assert_eq!(palette.text_inverse, COLORS.highlight_text);
+        assert_eq!(palette.text_disabled, COLORS.gray_text);
+        assert_eq!(palette.border, COLORS.window_frame);
         assert_eq!(palette.caret, COLORS.window_text);
         assert_eq!(palette.selection, [19, 20, 21, 80]);
         assert_eq!(palette.scrollbar_track, COLORS.button_face);
@@ -509,22 +465,13 @@ mod tests {
     #[test]
     fn explicit_literal_colors_are_not_remapped_by_high_contrast() {
         let literal = [40, 41, 42, 43];
-        assert_eq!(
-            resolve_color(
-                Color::Literal(literal),
-                RenderPalette::high_contrast(COLORS)
-            ),
-            literal
-        );
+        assert_eq!(resolve_color(Color::Literal(literal)), literal);
     }
 
     #[test]
     fn the_light_theme_reproduces_the_previous_light_palette() {
-        assert_eq!(
-            RenderPalette::from_theme(&Theme::light()).expect("the light theme is complete"),
-            RenderPalette::light()
-        );
-        let palette = RenderPalette::light();
+        let palette =
+            RenderPalette::from_theme(&Theme::light()).expect("the light theme is complete");
         assert_eq!(palette.background, [244, 244, 245, 255]);
         assert_eq!(palette.surface, [255, 255, 255, 255]);
         assert_eq!(palette.control, [228, 228, 231, 255]);
@@ -538,11 +485,8 @@ mod tests {
 
     #[test]
     fn the_dark_theme_reproduces_the_previous_dark_palette() {
-        assert_eq!(
-            RenderPalette::from_theme(&Theme::dark()).expect("the dark theme is complete"),
-            RenderPalette::dark()
-        );
-        let palette = RenderPalette::dark();
+        let palette =
+            RenderPalette::from_theme(&Theme::dark()).expect("the dark theme is complete");
         assert_eq!(palette.background, [9, 9, 11, 255]);
         assert_eq!(palette.surface, [24, 24, 27, 255]);
         assert_eq!(palette.text, [250, 250, 250, 255]);

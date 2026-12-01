@@ -1137,7 +1137,7 @@ fn inline_styles_beat_class_base_and_state_variants() {
                 aria:label="styled"
                 disabled={true}
                 class="bg-control disabled:bg-danger"
-                style:background={once(Color::Role(ColorRole::Accent))}
+                style:background={once(Color::Token(ColorToken::Primary))}
                 style:opacity={once(Opacity::percent(75))}
             >"Styled"</button>
         }
@@ -1151,8 +1151,8 @@ fn inline_styles_beat_class_base_and_state_variants() {
         .resolved_style();
     assert_eq!(
         style.background(),
-        Some(Color::Role(ColorRole::Accent)),
-        "an inline declaration beats a higher-rank class variant"
+        Some(token_color(ColorToken::Primary)),
+        "an inline token declaration beats a higher-rank class variant"
     );
     assert_eq!(style.opacity(), 0.75, "inline opacity resolves in place");
 }
@@ -1200,8 +1200,8 @@ fn the_demo_completed_row_text_follows_a_memo_driven_style() {
     };
     assert_eq!(
         tint(&scene, &snapshot),
-        Some(Color::Role(ColorRole::TextDefault)),
-        "an active row uses the default text role"
+        Some(token_color(ColorToken::Foreground)),
+        "an active row uses the default foreground token"
     );
 
     app.change("Complete A", true).expect("complete A");
@@ -1209,7 +1209,7 @@ fn the_demo_completed_row_text_follows_a_memo_driven_style() {
     let scene = build_scene(&snapshot, 800.0);
     assert_eq!(
         tint(&scene, &snapshot),
-        Some(Color::Role(ColorRole::TextMuted)),
+        Some(token_color(ColorToken::MutedForeground)),
         "the memo-driven style follows the completed state"
     );
 }
@@ -2964,6 +2964,102 @@ fn class_tokens_resolve_through_the_scene_theme() {
 }
 
 #[test]
+fn inline_color_tokens_resolve_through_the_scene_theme() {
+    let mut app = Runtime::new();
+    app.mount(|| {
+        view! {
+            <view
+                aria:label="inline-token"
+                style:background={once(Color::Token(ColorToken::Primary))}
+                style:color={once(Color::Token(ColorToken::MutedForeground))}
+            />
+        }
+    })
+    .expect("mount");
+    let snapshot = app.presentation().expect("snapshot");
+    let id = snapshot
+        .find_label("inline-token")
+        .expect("inline-token")
+        .id();
+    let paths = InteractionPaths::default();
+    let light = Scene::build_with(&snapshot, viewport(400.0), &SceneEnv::default(), &paths)
+        .expect("light scene");
+    let dark = Scene::build_with(
+        &snapshot,
+        viewport(400.0),
+        &SceneEnv::default().with_theme(Theme::dark()),
+        &paths,
+    )
+    .expect("dark scene");
+    let light_style = light.node(id).expect("light element").resolved_style();
+    let dark_style = dark.node(id).expect("dark element").resolved_style();
+    assert_eq!(
+        light_style.background(),
+        Some(token_color(ColorToken::Primary)),
+        "an inline token uses the light theme"
+    );
+    assert_eq!(
+        dark_style.background(),
+        Some(dark_token_color(ColorToken::Primary)),
+        "the same inline token follows the dark theme"
+    );
+    assert_eq!(
+        light_style.text_color(),
+        Some(token_color(ColorToken::MutedForeground))
+    );
+    assert_eq!(
+        dark_style.text_color(),
+        Some(dark_token_color(ColorToken::MutedForeground))
+    );
+}
+
+#[test]
+fn an_inline_token_missing_from_the_theme_is_an_explicit_error() {
+    const STYLE: &[StyleDeclaration] = &[StyleDeclaration::inline(
+        Property::Background,
+        StyleValue::Color(Color::Token(ColorToken::Success)),
+    )];
+    // 调色板需要的颜色 token 全部提供，只缺 inline 引用的 success。
+    let mut theme = Theme::empty();
+    for descriptor in ColorToken::tokens() {
+        if descriptor.id() == TokenId::Color(ColorToken::Success) {
+            continue;
+        }
+        theme
+            .set(descriptor.id(), TokenValue::Color([1, 2, 3, 255]))
+            .expect("a color value fits a color token");
+    }
+    let mut app = Runtime::new();
+    app.open_window("main", |_| {
+        Ok(MountPlan::new(vec![zenui::view::styled_element(
+            "view",
+            Vec::new(),
+            STYLE,
+            Vec::new(),
+            Vec::new(),
+        )]))
+    })
+    .expect("window");
+    let snapshot = app.presentation().expect("snapshot");
+    let node = snapshot.roots()[0].id().expect("root element");
+    match Scene::build_with(
+        &snapshot,
+        viewport(400.0),
+        &SceneEnv::default().with_theme(theme),
+        &InteractionPaths::default(),
+    ) {
+        Err(SceneError::MissingStyleToken {
+            node: failed,
+            token,
+        }) => {
+            assert_eq!(failed, node);
+            assert_eq!(token, TokenId::Color(ColorToken::Success));
+        }
+        other => panic!("expected MissingStyleToken, got {other:?}"),
+    }
+}
+
+#[test]
 fn the_scene_palette_derives_from_the_environment_theme() {
     let mut app = Runtime::new();
     app.mount(|| view! { <view aria:label="plain" /> })
@@ -2975,8 +3071,14 @@ fn the_scene_palette_derives_from_the_environment_theme() {
     let dark_env = SceneEnv::default().with_theme(Theme::dark());
     let dark =
         Scene::build_with(&snapshot, viewport(400.0), &dark_env, &paths).expect("dark scene");
-    assert_eq!(light.palette(), zenui_render::RenderPalette::light());
-    assert_eq!(dark.palette(), zenui_render::RenderPalette::dark());
+    assert_eq!(
+        light.palette(),
+        zenui_render::RenderPalette::from_theme(&Theme::light()).expect("complete light theme")
+    );
+    assert_eq!(
+        dark.palette(),
+        zenui_render::RenderPalette::from_theme(&Theme::dark()).expect("complete dark theme")
+    );
     assert_ne!(
         light.palette().background,
         dark.palette().background,

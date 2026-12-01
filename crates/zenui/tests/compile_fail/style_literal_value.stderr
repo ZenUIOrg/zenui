@@ -10,7 +10,7 @@ error: style:opacity expects an Opacity, not an integer literal; use `Opacity::p
 5 |     let _: MountResult<MountPlan> = view! { <view style:opacity=50>"Add"</view> };
   |                                                                 ^^
 
-error: style:color expects a Color, not a string literal; use `Color::Role(ColorRole::Accent)` or `Color::Literal([r, g, b, a])`
+error: style:color expects a Color, not a string literal; use `Color::Token(ColorToken::Primary)` or `Color::Literal([r, g, b, a])`
  --> tests/compile_fail/style_literal_value.rs:6:63
   |
 6 |     let _: MountResult<MountPlan> = view! { <view style:color="red">"Add"</view> };
