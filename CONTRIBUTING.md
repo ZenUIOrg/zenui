@@ -12,7 +12,7 @@ ZenUI 使用固定 Rust 工具链。主工作区聚焦 headless Runtime、渲染
 
 ## 必做检查
 
-```sh
+```sh,ignore
 cargo fmt --all -- --check
 cargo clippy --workspace --all-targets --locked -- -D warnings
 cargo test --workspace --locked
@@ -22,12 +22,12 @@ cargo run -p xtask --locked -- check-docs
 
 涉及示例与探针时运行对应命令：
 
-```sh
+```sh,ignore
 cargo test -p zenui-core --example syntax_model_shapes
 cargo test -p zenui-render --test renderer_probes
 ```
 
-这些检查验证实际的格式、类型和单元行为；`check-docs` 校验文档链接、索引可达性、ADR/验收元数据、架构表与注释引用。它不引入编号台账，也不要求每个 PR 都有文档 diff。修改模板时，同时运行[模板说明](templates/minimal-app/README.md)中 `## 检查` 的命令。
+这些检查验证实际的格式、类型和单元行为；`check-docs` 校验文档链接、索引可达性、ADR/验收元数据、架构表、代码块标记与注释引用。它不引入编号台账，也不要求每个 PR 都有文档 diff。修改模板时，同时运行[模板说明](templates/minimal-app/README.md)中 `## 检查` 的命令。
 
 ## 改动原则
 

@@ -27,7 +27,7 @@ device loss 仍待确认（#63）。样式里程碑的第四轮自动驱动验�
 验收日期：2026-11-21。首轮验收对象为 `edd0383`（#80 合并后的 `main`）与本分支的
 文本测量修复；第二轮为 `fix/manual-acceptance` 上的人工试跑反馈修复。命令：
 
-```sh
+```sh,ignore
 cargo run -p zenui-windows --example todo_host --locked
 ```
 

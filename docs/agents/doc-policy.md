@@ -82,9 +82,16 @@ evidence: evidence/     # 有截图/日志时填写
 ```
 
 - 记录写清环境、步骤、读数、证据和未覆盖边界；不写“当前能力”。
-- 新运行新建记录，不改旧记录；被新记录取代时移入 `archive/` 或标 `superseded`。
+- 新运行优先用 [验收记录模板](../../.github/ISSUE_TEMPLATE/acceptance.yml) 记录在 GitHub issue；仓库只保留需要长期离线审计的里程碑摘要。
+- 不改旧记录；被新记录取代时移入 `archive/` 或标 `superseded`。
 - 能用自动化测试覆盖的行为写成测试，不再新增验收文档。
 - 证据目录按能力命名；新增文件必须被引用或在 `manifest.json` 中登记。
+
+## 代码块
+
+- 每个 Rust/shell 代码块必须有可执行标记：`rust,compile` 或 `rust,ignore`，`sh,run` 或 `sh,ignore`。裸 `rust`/`sh` 由 `check-docs` 拒绝。
+- `compile`/`run` 表示由文档示例工具执行；`ignore` 表示未纳入执行验证。新增或修改示例时优先转成 `compile`/`run`。
+- 目标设计、历史验收与伪代码使用 `rust,ignore`；它们不承诺编译。
 
 ## 注释
 

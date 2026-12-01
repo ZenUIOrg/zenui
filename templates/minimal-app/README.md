@@ -9,7 +9,7 @@
 
 在 Windows 11 上，从模板目录执行：
 
-```sh
+```sh,ignore
 cd templates/minimal-app
 cargo run --locked
 ```
@@ -20,7 +20,7 @@ cargo run --locked
 
 ## 发布
 
-```sh
+```sh,ignore
 cargo build --manifest-path templates/minimal-app/Cargo.toml --release --locked
 ```
 
@@ -30,7 +30,7 @@ cargo build --manifest-path templates/minimal-app/Cargo.toml --release --locked
 
 ## 检查
 
-```sh
+```sh,ignore
 cargo fmt --manifest-path templates/minimal-app/Cargo.toml --all -- --check
 cargo clippy --manifest-path templates/minimal-app/Cargo.toml --workspace --all-targets --locked -- -D warnings
 cargo test --manifest-path templates/minimal-app/Cargo.toml --workspace --locked

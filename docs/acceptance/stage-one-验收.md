@@ -25,7 +25,7 @@ baseline: 30381cf
 
 验收命令：
 
-```sh
+```sh,ignore
 cargo run -p zenui --example minimal_todo --locked
 cargo test -p zenui --locked --test stage_one_acceptance --test minimal_todo \
     --test acceptance --test tasks --test sdk

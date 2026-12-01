@@ -132,7 +132,7 @@ Tier 是稳定性与发布承诺，分层是依赖方向；二者不一一对应
 
 当前可执行的核对命令：
 
-```sh
+```sh,ignore
 cargo metadata --format-version 1 --no-deps --locked   # crate 列表与 normal 边
 cargo tree -p zenui --edges normal                     # facade 只出现六个 workspace 依赖
 RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps --locked

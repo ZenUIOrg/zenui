@@ -13,7 +13,7 @@ Ctrl+C, Ctrl+X and Ctrl+V on a focused enabled text input are Windows host servi
 
 `ClipboardProvider` is the host seam:
 
-```rust
+```rust,ignore
 pub trait ClipboardProvider {
     fn read_text(&mut self) -> Result<Option<String>, ClipboardError>;
     fn write_text(&mut self, text: &str) -> Result<(), ClipboardError>;

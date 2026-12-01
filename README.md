@@ -10,7 +10,7 @@ ZenUI 是用 Rust 编写原生桌面界面的框架。界面树保留节点身�
 
 从仓库根运行最小应用模板：
 
-```sh
+```sh,ignore
 cargo run --manifest-path templates/minimal-app/Cargo.toml --locked
 ```
 
@@ -23,7 +23,7 @@ cargo run --manifest-path templates/minimal-app/Cargo.toml --locked
 - **原生平台能力。** 直接使用 Windows 的窗口、输入法、焦点、DPI、菜单、对话框、托盘和 UI Automation。
 - **明确的生命周期。** 业务模型、界面状态、宿主服务和渲染资源各有归属；旧异步结果不会写回新窗口。
 
-```rust
+```rust,ignore
 let remaining = signal(3);
 let remaining_txt = memo(move || format!("{} remaining", remaining.get()));
 
@@ -67,7 +67,7 @@ Windows 原生 Todo 已覆盖：
 
 ## 开发
 
-```sh
+```sh,ignore
 cargo fmt --all -- --check
 cargo clippy --workspace --all-targets --locked -- -D warnings
 cargo test --workspace --locked

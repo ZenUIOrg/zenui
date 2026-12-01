@@ -48,6 +48,7 @@ pub fn run(warn_only: bool) -> Result<(), String> {
     let mut report = Report::default();
 
     check_links(&workspace.root, &markdown, &mut report)?;
+    check_code_blocks(&workspace.root, &markdown, &mut report)?;
     check_reachability(&workspace.root, &markdown, &mut report)?;
     check_adrs(&workspace.root, &mut report)?;
     check_acceptance(&workspace.root, &markdown, &mut report)?;
@@ -233,6 +234,39 @@ fn check_links(root: &Path, markdown: &[PathBuf], report: &mut Report) -> Result
             };
             if !path.exists() {
                 report.error(format!("{}: 链接 {} 不存在", display(root, file), target));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn check_code_blocks(root: &Path, markdown: &[PathBuf], report: &mut Report) -> Result<(), String> {
+    for file in markdown {
+        let text = files::read(file)?;
+        let mut in_fence = false;
+        for (index, line) in text.lines().enumerate() {
+            let trimmed = line.trim_start();
+            let Some(info) = trimmed.strip_prefix("```") else {
+                continue;
+            };
+            if in_fence {
+                in_fence = false;
+                continue;
+            }
+            in_fence = true;
+            let language = info.trim().to_ascii_lowercase();
+            let executable = language == "rust"
+                || language == "rs"
+                || language == "sh"
+                || language == "shell"
+                || language == "bash"
+                || language == "powershell";
+            if executable {
+                report.error(format!(
+                    "{}:{}: 代码块缺少可执行标记（rust,compile / rust,ignore / sh,run / sh,ignore）",
+                    display(root, file),
+                    index + 1
+                ));
             }
         }
     }
