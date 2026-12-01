@@ -1,0 +1,322 @@
+//! 间距、圆角、字号、字重、行高与边框宽度 token。
+
+use super::{TokenDescriptor, TokenId, UnknownToken};
+
+/// 间距 token；名称是 `space.<步长>`，步长乘以 4 得到逻辑点。
+///
+/// 覆盖现有 class 的 0/1/2/3/4/6 步与更宽的组件间距；数值严格递增，
+/// `space.0` 是唯一零值。
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum SpacingToken {
+    /// `space.0`：0 点。
+    Step0,
+    /// `space.1`：4 点。
+    Step1,
+    /// `space.2`：8 点。
+    Step2,
+    /// `space.3`：12 点。
+    Step3,
+    /// `space.4`：16 点。
+    Step4,
+    /// `space.6`：24 点。
+    Step6,
+    /// `space.8`：32 点。
+    Step8,
+    /// `space.10`：40 点。
+    Step10,
+    /// `space.12`：48 点。
+    Step12,
+    /// `space.16`：64 点。
+    Step16,
+    /// `space.20`：80 点。
+    Step20,
+    /// `space.24`：96 点。
+    Step24,
+}
+
+impl SpacingToken {
+    /// 按 canonical 名称查找间距 token。
+    ///
+    /// # Errors
+    ///
+    /// 名称未登记或属于其它类别时返回 [`UnknownToken`]。
+    pub fn from_name(name: &str) -> Result<Self, UnknownToken> {
+        match TokenId::from_name(name)? {
+            TokenId::Spacing(token) => Ok(token),
+            _ => Err(UnknownToken::new(name)),
+        }
+    }
+
+    /// 这个 token 的登记项。
+    ///
+    /// 每个 variant 在登记表中恰有一条记录；缺登记是 crate 内部错误。
+    pub fn descriptor(self) -> &'static TokenDescriptor {
+        TokenId::Spacing(self).descriptor()
+    }
+
+    /// canonical 名称。
+    pub fn name(self) -> &'static str {
+        self.descriptor().name()
+    }
+
+    /// 本类别的全部登记项，按登记顺序。
+    pub fn tokens() -> impl Iterator<Item = &'static TokenDescriptor> {
+        super::category_tokens(super::TokenKind::Spacing)
+    }
+}
+
+/// 圆角 token；名称是 `radius.<档位>`。
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum RadiusToken {
+    /// `radius.none`：直角。
+    None,
+    /// `radius.sm`：4 点。
+    Small,
+    /// `radius.md`：6 点。
+    Medium,
+    /// `radius.lg`：10 点。
+    Large,
+    /// `radius.xl`：14 点。
+    XLarge,
+    /// `radius.full`：胶囊圆角，由渲染取较短边的一半。
+    Full,
+}
+
+impl RadiusToken {
+    /// 按 canonical 名称查找圆角 token。
+    ///
+    /// # Errors
+    ///
+    /// 名称未登记或属于其它类别时返回 [`UnknownToken`]。
+    pub fn from_name(name: &str) -> Result<Self, UnknownToken> {
+        match TokenId::from_name(name)? {
+            TokenId::Radius(token) => Ok(token),
+            _ => Err(UnknownToken::new(name)),
+        }
+    }
+
+    /// 这个 token 的登记项。
+    ///
+    /// 每个 variant 在登记表中恰有一条记录；缺登记是 crate 内部错误。
+    pub fn descriptor(self) -> &'static TokenDescriptor {
+        TokenId::Radius(self).descriptor()
+    }
+
+    /// canonical 名称。
+    pub fn name(self) -> &'static str {
+        self.descriptor().name()
+    }
+
+    /// 本类别的全部登记项，按登记顺序。
+    pub fn tokens() -> impl Iterator<Item = &'static TokenDescriptor> {
+        super::category_tokens(super::TokenKind::Radius)
+    }
+}
+
+/// 圆角值：固定逻辑点或胶囊。
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum RadiusValue {
+    /// 固定逻辑点。
+    Points(i32),
+    /// 胶囊圆角；渲染器取较短边的一半。
+    Full,
+}
+
+/// 字号 token；名称是 `font.size.<档位>`，值以逻辑点表示。
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum FontSizeToken {
+    /// `font.size.xs`：11 点。
+    XSmall,
+    /// `font.size.sm`：12 点。
+    Small,
+    /// `font.size.base`：14 点。
+    Base,
+    /// `font.size.lg`：16 点。
+    Large,
+    /// `font.size.xl`：20 点。
+    XLarge,
+    /// `font.size.2xl`：24 点。
+    XXLarge,
+}
+
+impl FontSizeToken {
+    /// 按 canonical 名称查找字号 token。
+    ///
+    /// # Errors
+    ///
+    /// 名称未登记或属于其它类别时返回 [`UnknownToken`]。
+    pub fn from_name(name: &str) -> Result<Self, UnknownToken> {
+        match TokenId::from_name(name)? {
+            TokenId::FontSize(token) => Ok(token),
+            _ => Err(UnknownToken::new(name)),
+        }
+    }
+
+    /// 这个 token 的登记项。
+    ///
+    /// 每个 variant 在登记表中恰有一条记录；缺登记是 crate 内部错误。
+    pub fn descriptor(self) -> &'static TokenDescriptor {
+        TokenId::FontSize(self).descriptor()
+    }
+
+    /// canonical 名称。
+    pub fn name(self) -> &'static str {
+        self.descriptor().name()
+    }
+
+    /// 本类别的全部登记项，按登记顺序。
+    pub fn tokens() -> impl Iterator<Item = &'static TokenDescriptor> {
+        super::category_tokens(super::TokenKind::FontSize)
+    }
+}
+
+/// 字重 token；名称是 `font.weight.<档位>`。
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum FontWeightToken {
+    /// `font.weight.normal`：400。
+    Normal,
+    /// `font.weight.medium`：500。
+    Medium,
+    /// `font.weight.semibold`：600。
+    Semibold,
+    /// `font.weight.bold`：700。
+    Bold,
+}
+
+impl FontWeightToken {
+    /// 按 canonical 名称查找字重 token。
+    ///
+    /// # Errors
+    ///
+    /// 名称未登记或属于其它类别时返回 [`UnknownToken`]。
+    pub fn from_name(name: &str) -> Result<Self, UnknownToken> {
+        match TokenId::from_name(name)? {
+            TokenId::FontWeight(token) => Ok(token),
+            _ => Err(UnknownToken::new(name)),
+        }
+    }
+
+    /// 这个 token 的登记项。
+    ///
+    /// 每个 variant 在登记表中恰有一条记录；缺登记是 crate 内部错误。
+    pub fn descriptor(self) -> &'static TokenDescriptor {
+        TokenId::FontWeight(self).descriptor()
+    }
+
+    /// canonical 名称。
+    pub fn name(self) -> &'static str {
+        self.descriptor().name()
+    }
+
+    /// 本类别的全部登记项，按登记顺序。
+    pub fn tokens() -> impl Iterator<Item = &'static TokenDescriptor> {
+        super::category_tokens(super::TokenKind::FontWeight)
+    }
+}
+
+/// 行高 token；名称是 `font.line-height.<档位>`，值是相对字号的倍数。
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum LineHeightToken {
+    /// `font.line-height.tight`：1.25。
+    Tight,
+    /// `font.line-height.normal`：1.5。
+    Normal,
+    /// `font.line-height.relaxed`：1.75。
+    Relaxed,
+    /// `font.line-height.loose`：2.0。
+    Loose,
+}
+
+impl LineHeightToken {
+    /// 按 canonical 名称查找行高 token。
+    ///
+    /// # Errors
+    ///
+    /// 名称未登记或属于其它类别时返回 [`UnknownToken`]。
+    pub fn from_name(name: &str) -> Result<Self, UnknownToken> {
+        match TokenId::from_name(name)? {
+            TokenId::LineHeight(token) => Ok(token),
+            _ => Err(UnknownToken::new(name)),
+        }
+    }
+
+    /// 这个 token 的登记项。
+    ///
+    /// 每个 variant 在登记表中恰有一条记录；缺登记是 crate 内部错误。
+    pub fn descriptor(self) -> &'static TokenDescriptor {
+        TokenId::LineHeight(self).descriptor()
+    }
+
+    /// canonical 名称。
+    pub fn name(self) -> &'static str {
+        self.descriptor().name()
+    }
+
+    /// 本类别的全部登记项，按登记顺序。
+    pub fn tokens() -> impl Iterator<Item = &'static TokenDescriptor> {
+        super::category_tokens(super::TokenKind::LineHeight)
+    }
+}
+
+/// 行高倍数；以 1/64 定点存储，快照不出现 `f32`。
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct LineHeight(i32);
+
+impl LineHeight {
+    /// 用 1/64 定点倍数构造；64 表示 1.0。
+    pub const fn from_fixed(value: i32) -> Self {
+        Self(value)
+    }
+
+    /// 1/64 定点倍数。
+    pub const fn fixed(self) -> i32 {
+        self.0
+    }
+
+    /// 按字号（逻辑点）换算行高；乘法在 `i64` 中进行，结果截断为整数点。
+    pub const fn resolve(self, font_size: i32) -> i32 {
+        ((font_size as i64 * self.0 as i64) / 64) as i32
+    }
+}
+
+/// 边框宽度 token；名称是 `border-width.<档位>`，值以逻辑点表示。
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum BorderWidthToken {
+    /// `border-width.none`：0 点。
+    None,
+    /// `border-width.thin`：1 点。
+    Thin,
+    /// `border-width.thick`：2 点。
+    Thick,
+}
+
+impl BorderWidthToken {
+    /// 按 canonical 名称查找边框宽度 token。
+    ///
+    /// # Errors
+    ///
+    /// 名称未登记或属于其它类别时返回 [`UnknownToken`]。
+    pub fn from_name(name: &str) -> Result<Self, UnknownToken> {
+        match TokenId::from_name(name)? {
+            TokenId::BorderWidth(token) => Ok(token),
+            _ => Err(UnknownToken::new(name)),
+        }
+    }
+
+    /// 这个 token 的登记项。
+    ///
+    /// 每个 variant 在登记表中恰有一条记录；缺登记是 crate 内部错误。
+    pub fn descriptor(self) -> &'static TokenDescriptor {
+        TokenId::BorderWidth(self).descriptor()
+    }
+
+    /// canonical 名称。
+    pub fn name(self) -> &'static str {
+        self.descriptor().name()
+    }
+
+    /// 本类别的全部登记项，按登记顺序。
+    pub fn tokens() -> impl Iterator<Item = &'static TokenDescriptor> {
+        super::category_tokens(super::TokenKind::BorderWidth)
+    }
+}

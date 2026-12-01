@@ -1,0 +1,690 @@
+//! 设计 token 登记：类别、canonical 名称与基础值。
+//!
+//! 每个 token 是封闭枚举里的一个值，并且在 [`TOKENS`] 里恰有一条登记。
+//! [`TokenId::from_name`] 按 canonical 名称在全量登记中查找；类别枚举（如
+//! [`ColorToken`]）提供同类别的类型化查找与迭代。查找区分大小写，未知名称返回
+//! [`UnknownToken`]，不回退到默认 token 或默认值。
+//!
+//! 登记项带一个基础值：间距、圆角、字体、边框、阴影、动效与 z 层级在
+//! light/dark/高对比度之间相同，颜色的基础值是浅色外观。主题按模式覆盖颜色，
+//! 值由 [`Theme`](crate::theme::Theme) 解析；本模块不保存运行时状态。
+//!
+//! 当前是 expand 阶段：class 解析、场景与渲染调色板仍使用既有硬编码值与
+//! [`ColorRole`](crate::ColorRole)，没有读取这张登记。
+//!
+//! ```
+//! use zenui_style::token::{ColorToken, SpacingToken, TokenId};
+//!
+//! assert_eq!(
+//!     TokenId::from_name("color.primary"),
+//!     Ok(TokenId::Color(ColorToken::Primary))
+//! );
+//! assert_eq!(SpacingToken::Step4.name(), "space.4");
+//! assert!(TokenId::from_name("color.missing").is_err());
+//! ```
+
+mod color;
+mod effects;
+mod scale;
+
+use std::fmt;
+
+pub use color::ColorToken;
+pub use effects::{
+    CubicBezier, MotionDurationToken, MotionEasingToken, ShadowToken, ShadowValue, ZLayerToken,
+};
+pub use scale::{
+    BorderWidthToken, FontSizeToken, FontWeightToken, LineHeight, LineHeightToken, RadiusToken,
+    RadiusValue, SpacingToken,
+};
+
+/// 一个 token 的类别；类别决定主题值的形状。
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum TokenKind {
+    /// 颜色。
+    Color,
+    /// 间距。
+    Spacing,
+    /// 圆角。
+    Radius,
+    /// 字号。
+    FontSize,
+    /// 字重。
+    FontWeight,
+    /// 行高。
+    LineHeight,
+    /// 边框宽度。
+    BorderWidth,
+    /// 阴影。
+    Shadow,
+    /// 动效时长。
+    MotionDuration,
+    /// 动效曲线。
+    MotionEasing,
+    /// 层叠层级。
+    ZLayer,
+}
+
+impl fmt::Display for TokenKind {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let name = match self {
+            Self::Color => "color",
+            Self::Spacing => "spacing",
+            Self::Radius => "radius",
+            Self::FontSize => "font-size",
+            Self::FontWeight => "font-weight",
+            Self::LineHeight => "line-height",
+            Self::BorderWidth => "border-width",
+            Self::Shadow => "shadow",
+            Self::MotionDuration => "motion-duration",
+            Self::MotionEasing => "motion-easing",
+            Self::ZLayer => "z-layer",
+        };
+        formatter.write_str(name)
+    }
+}
+
+/// 一个设计 token 的身份。
+///
+/// 变体与类别枚举一一对应；[`TokenId::from_name`] 是跨类别的全量入口，
+/// 类别枚举的 `from_name` 只接受本类别的名称。
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum TokenId {
+    /// 颜色 token。
+    Color(ColorToken),
+    /// 间距 token。
+    Spacing(SpacingToken),
+    /// 圆角 token。
+    Radius(RadiusToken),
+    /// 字号 token。
+    FontSize(FontSizeToken),
+    /// 字重 token。
+    FontWeight(FontWeightToken),
+    /// 行高 token。
+    LineHeight(LineHeightToken),
+    /// 边框宽度 token。
+    BorderWidth(BorderWidthToken),
+    /// 阴影 token。
+    Shadow(ShadowToken),
+    /// 动效时长 token。
+    MotionDuration(MotionDurationToken),
+    /// 动效曲线 token。
+    MotionEasing(MotionEasingToken),
+    /// 层叠层级 token。
+    ZLayer(ZLayerToken),
+}
+
+impl TokenId {
+    /// 按 canonical 名称查找 token；区分大小写。
+    ///
+    /// # Errors
+    ///
+    /// 名称未登记时返回 [`UnknownToken`]，保留调用方给出的原文。
+    pub fn from_name(name: &str) -> Result<Self, UnknownToken> {
+        TOKENS
+            .iter()
+            .find(|descriptor| descriptor.name == name)
+            .map(|descriptor| descriptor.id)
+            .ok_or_else(|| UnknownToken::new(name))
+    }
+
+    /// 这个 token 的登记项。
+    ///
+    /// 每个 variant 在 [`TOKENS`] 中恰有一条登记；缺登记是 crate 内部错误，
+    /// 由本模块的单元测试覆盖。
+    pub fn descriptor(self) -> &'static TokenDescriptor {
+        TOKENS
+            .iter()
+            .find(|descriptor| descriptor.id == self)
+            .expect("every token variant has exactly one TOKENS entry")
+    }
+
+    /// canonical 名称。
+    pub fn name(self) -> &'static str {
+        self.descriptor().name()
+    }
+
+    /// 这个 token 的类别。
+    pub const fn kind(self) -> TokenKind {
+        match self {
+            Self::Color(_) => TokenKind::Color,
+            Self::Spacing(_) => TokenKind::Spacing,
+            Self::Radius(_) => TokenKind::Radius,
+            Self::FontSize(_) => TokenKind::FontSize,
+            Self::FontWeight(_) => TokenKind::FontWeight,
+            Self::LineHeight(_) => TokenKind::LineHeight,
+            Self::BorderWidth(_) => TokenKind::BorderWidth,
+            Self::Shadow(_) => TokenKind::Shadow,
+            Self::MotionDuration(_) => TokenKind::MotionDuration,
+            Self::MotionEasing(_) => TokenKind::MotionEasing,
+            Self::ZLayer(_) => TokenKind::ZLayer,
+        }
+    }
+
+    /// 按登记顺序迭代全部 token。
+    pub fn all() -> impl Iterator<Item = Self> {
+        TOKENS.iter().map(|descriptor| descriptor.id)
+    }
+
+    /// token 在 [`TOKENS`] 中的位置；只供 crate 内的固定容量存储使用。
+    pub(crate) fn index(self) -> usize {
+        TOKENS
+            .iter()
+            .position(|descriptor| descriptor.id == self)
+            .expect("every token variant has exactly one TOKENS entry")
+    }
+}
+
+/// 一条 token 登记：身份、canonical 名称与基础值。
+///
+/// 名称与身份一一对应；基础值仅供内建主题构造，不是公共解析入口。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TokenDescriptor {
+    id: TokenId,
+    name: &'static str,
+    base: TokenValue,
+}
+
+impl TokenDescriptor {
+    const fn new(id: TokenId, name: &'static str, base: TokenValue) -> Self {
+        Self { id, name, base }
+    }
+
+    /// 这条登记对应的 token。
+    pub const fn id(self) -> TokenId {
+        self.id
+    }
+
+    /// canonical 名称。
+    pub const fn name(self) -> &'static str {
+        self.name
+    }
+
+    /// 内建主题的起点值；颜色之外的主题共用它。
+    pub(crate) const fn base(self) -> TokenValue {
+        self.base
+    }
+}
+
+/// 一个 token 的类型化值。
+///
+/// 每个类别有独立的变体，主题写入时按类别校验；不含 `f32`，长度以逻辑点或
+/// 1/64 定点整数表示，快照可以安全携带。
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum TokenValue {
+    /// 颜色的 RGBA 字节。
+    Color([u8; 4]),
+    /// 间距的逻辑点值。
+    Spacing(i32),
+    /// 圆角值。
+    Radius(RadiusValue),
+    /// 字号的逻辑点值。
+    FontSize(i32),
+    /// 字重。
+    FontWeight(u16),
+    /// 行高倍数。
+    LineHeight(LineHeight),
+    /// 边框宽度的逻辑点值。
+    BorderWidth(i32),
+    /// 阴影的偏移、模糊、扩散与颜色来源。
+    Shadow(ShadowValue),
+    /// 动效时长的毫秒数。
+    MotionDuration(u16),
+    /// 动效曲线。
+    MotionEasing(CubicBezier),
+    /// 层叠层级。
+    ZLayer(i16),
+}
+
+impl TokenValue {
+    /// 这个值形状对应的类别；主题写入时与 [`TokenId::kind`] 比较。
+    pub const fn kind(self) -> TokenKind {
+        match self {
+            Self::Color(_) => TokenKind::Color,
+            Self::Spacing(_) => TokenKind::Spacing,
+            Self::Radius(_) => TokenKind::Radius,
+            Self::FontSize(_) => TokenKind::FontSize,
+            Self::FontWeight(_) => TokenKind::FontWeight,
+            Self::LineHeight(_) => TokenKind::LineHeight,
+            Self::BorderWidth(_) => TokenKind::BorderWidth,
+            Self::Shadow(_) => TokenKind::Shadow,
+            Self::MotionDuration(_) => TokenKind::MotionDuration,
+            Self::MotionEasing(_) => TokenKind::MotionEasing,
+            Self::ZLayer(_) => TokenKind::ZLayer,
+        }
+    }
+}
+
+/// 在登记中找不到 token 名称。
+///
+/// 错误保留调用方给出的原文；查找不会回退到默认 token 或默认值。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct UnknownToken {
+    name: String,
+}
+
+impl UnknownToken {
+    fn new(name: &str) -> Self {
+        Self {
+            name: name.to_owned(),
+        }
+    }
+
+    /// 调用方给出的名称原文。
+    pub fn name(&self) -> &str {
+        &self.name
+    }
+}
+
+impl fmt::Display for UnknownToken {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(formatter, "unknown token `{}`", self.name)
+    }
+}
+
+impl std::error::Error for UnknownToken {}
+
+/// 全部 token 登记，按类别与类型化取值顺序排列。
+///
+/// 顺序是主题固定容量存储的下标；测试固定了每个 variant 恰有一条登记、
+/// 名称唯一且往返成立。
+pub const TOKENS: &[TokenDescriptor] = &[
+    TokenDescriptor::new(
+        TokenId::Color(ColorToken::Background),
+        "color.background",
+        TokenValue::Color([244, 244, 245, 255]),
+    ),
+    TokenDescriptor::new(
+        TokenId::Color(ColorToken::Surface),
+        "color.surface",
+        TokenValue::Color([255, 255, 255, 255]),
+    ),
+    TokenDescriptor::new(
+        TokenId::Color(ColorToken::Foreground),
+        "color.foreground",
+        TokenValue::Color([24, 24, 27, 255]),
+    ),
+    TokenDescriptor::new(
+        TokenId::Color(ColorToken::Muted),
+        "color.muted",
+        TokenValue::Color([228, 228, 231, 255]),
+    ),
+    TokenDescriptor::new(
+        TokenId::Color(ColorToken::MutedHover),
+        "color.muted-hover",
+        TokenValue::Color([212, 212, 216, 255]),
+    ),
+    TokenDescriptor::new(
+        TokenId::Color(ColorToken::MutedPressed),
+        "color.muted-pressed",
+        TokenValue::Color([161, 161, 170, 255]),
+    ),
+    TokenDescriptor::new(
+        TokenId::Color(ColorToken::MutedForeground),
+        "color.muted-foreground",
+        TokenValue::Color([82, 82, 91, 255]),
+    ),
+    TokenDescriptor::new(
+        TokenId::Color(ColorToken::DisabledForeground),
+        "color.disabled-foreground",
+        TokenValue::Color([161, 161, 170, 255]),
+    ),
+    TokenDescriptor::new(
+        TokenId::Color(ColorToken::Border),
+        "color.border",
+        TokenValue::Color([161, 161, 170, 255]),
+    ),
+    TokenDescriptor::new(
+        TokenId::Color(ColorToken::Input),
+        "color.input",
+        TokenValue::Color([255, 255, 255, 255]),
+    ),
+    TokenDescriptor::new(
+        TokenId::Color(ColorToken::Primary),
+        "color.primary",
+        TokenValue::Color([37, 99, 235, 255]),
+    ),
+    TokenDescriptor::new(
+        TokenId::Color(ColorToken::PrimaryHover),
+        "color.primary-hover",
+        TokenValue::Color([29, 78, 216, 255]),
+    ),
+    TokenDescriptor::new(
+        TokenId::Color(ColorToken::PrimaryPressed),
+        "color.primary-pressed",
+        TokenValue::Color([30, 64, 175, 255]),
+    ),
+    TokenDescriptor::new(
+        TokenId::Color(ColorToken::PrimaryForeground),
+        "color.primary-foreground",
+        TokenValue::Color([255, 255, 255, 255]),
+    ),
+    TokenDescriptor::new(
+        TokenId::Color(ColorToken::Destructive),
+        "color.destructive",
+        TokenValue::Color([220, 38, 38, 255]),
+    ),
+    TokenDescriptor::new(
+        TokenId::Color(ColorToken::DestructiveHover),
+        "color.destructive-hover",
+        TokenValue::Color([185, 28, 28, 255]),
+    ),
+    TokenDescriptor::new(
+        TokenId::Color(ColorToken::DestructiveForeground),
+        "color.destructive-foreground",
+        TokenValue::Color([255, 255, 255, 255]),
+    ),
+    TokenDescriptor::new(
+        TokenId::Color(ColorToken::Ring),
+        "color.ring",
+        TokenValue::Color([37, 99, 235, 255]),
+    ),
+    TokenDescriptor::new(
+        TokenId::Color(ColorToken::RingBorder),
+        "color.ring-border",
+        TokenValue::Color([147, 197, 253, 255]),
+    ),
+    TokenDescriptor::new(
+        TokenId::Color(ColorToken::Overlay),
+        "color.overlay",
+        TokenValue::Color([0, 0, 0, 128]),
+    ),
+    TokenDescriptor::new(
+        TokenId::Color(ColorToken::Shadow),
+        "color.shadow",
+        TokenValue::Color([0, 0, 0, 64]),
+    ),
+    TokenDescriptor::new(
+        TokenId::Color(ColorToken::Success),
+        "color.success",
+        TokenValue::Color([22, 163, 74, 255]),
+    ),
+    TokenDescriptor::new(
+        TokenId::Color(ColorToken::Warning),
+        "color.warning",
+        TokenValue::Color([217, 119, 6, 255]),
+    ),
+    TokenDescriptor::new(
+        TokenId::Color(ColorToken::Info),
+        "color.info",
+        TokenValue::Color([8, 145, 178, 255]),
+    ),
+    TokenDescriptor::new(
+        TokenId::Spacing(SpacingToken::Step0),
+        "space.0",
+        TokenValue::Spacing(0),
+    ),
+    TokenDescriptor::new(
+        TokenId::Spacing(SpacingToken::Step1),
+        "space.1",
+        TokenValue::Spacing(4),
+    ),
+    TokenDescriptor::new(
+        TokenId::Spacing(SpacingToken::Step2),
+        "space.2",
+        TokenValue::Spacing(8),
+    ),
+    TokenDescriptor::new(
+        TokenId::Spacing(SpacingToken::Step3),
+        "space.3",
+        TokenValue::Spacing(12),
+    ),
+    TokenDescriptor::new(
+        TokenId::Spacing(SpacingToken::Step4),
+        "space.4",
+        TokenValue::Spacing(16),
+    ),
+    TokenDescriptor::new(
+        TokenId::Spacing(SpacingToken::Step6),
+        "space.6",
+        TokenValue::Spacing(24),
+    ),
+    TokenDescriptor::new(
+        TokenId::Spacing(SpacingToken::Step8),
+        "space.8",
+        TokenValue::Spacing(32),
+    ),
+    TokenDescriptor::new(
+        TokenId::Spacing(SpacingToken::Step10),
+        "space.10",
+        TokenValue::Spacing(40),
+    ),
+    TokenDescriptor::new(
+        TokenId::Spacing(SpacingToken::Step12),
+        "space.12",
+        TokenValue::Spacing(48),
+    ),
+    TokenDescriptor::new(
+        TokenId::Spacing(SpacingToken::Step16),
+        "space.16",
+        TokenValue::Spacing(64),
+    ),
+    TokenDescriptor::new(
+        TokenId::Spacing(SpacingToken::Step20),
+        "space.20",
+        TokenValue::Spacing(80),
+    ),
+    TokenDescriptor::new(
+        TokenId::Spacing(SpacingToken::Step24),
+        "space.24",
+        TokenValue::Spacing(96),
+    ),
+    TokenDescriptor::new(
+        TokenId::Radius(RadiusToken::None),
+        "radius.none",
+        TokenValue::Radius(RadiusValue::Points(0)),
+    ),
+    TokenDescriptor::new(
+        TokenId::Radius(RadiusToken::Small),
+        "radius.sm",
+        TokenValue::Radius(RadiusValue::Points(4)),
+    ),
+    TokenDescriptor::new(
+        TokenId::Radius(RadiusToken::Medium),
+        "radius.md",
+        TokenValue::Radius(RadiusValue::Points(6)),
+    ),
+    TokenDescriptor::new(
+        TokenId::Radius(RadiusToken::Large),
+        "radius.lg",
+        TokenValue::Radius(RadiusValue::Points(10)),
+    ),
+    TokenDescriptor::new(
+        TokenId::Radius(RadiusToken::XLarge),
+        "radius.xl",
+        TokenValue::Radius(RadiusValue::Points(14)),
+    ),
+    TokenDescriptor::new(
+        TokenId::Radius(RadiusToken::Full),
+        "radius.full",
+        TokenValue::Radius(RadiusValue::Full),
+    ),
+    TokenDescriptor::new(
+        TokenId::FontSize(FontSizeToken::XSmall),
+        "font.size.xs",
+        TokenValue::FontSize(11),
+    ),
+    TokenDescriptor::new(
+        TokenId::FontSize(FontSizeToken::Small),
+        "font.size.sm",
+        TokenValue::FontSize(12),
+    ),
+    TokenDescriptor::new(
+        TokenId::FontSize(FontSizeToken::Base),
+        "font.size.base",
+        TokenValue::FontSize(14),
+    ),
+    TokenDescriptor::new(
+        TokenId::FontSize(FontSizeToken::Large),
+        "font.size.lg",
+        TokenValue::FontSize(16),
+    ),
+    TokenDescriptor::new(
+        TokenId::FontSize(FontSizeToken::XLarge),
+        "font.size.xl",
+        TokenValue::FontSize(20),
+    ),
+    TokenDescriptor::new(
+        TokenId::FontSize(FontSizeToken::XXLarge),
+        "font.size.2xl",
+        TokenValue::FontSize(24),
+    ),
+    TokenDescriptor::new(
+        TokenId::FontWeight(FontWeightToken::Normal),
+        "font.weight.normal",
+        TokenValue::FontWeight(400),
+    ),
+    TokenDescriptor::new(
+        TokenId::FontWeight(FontWeightToken::Medium),
+        "font.weight.medium",
+        TokenValue::FontWeight(500),
+    ),
+    TokenDescriptor::new(
+        TokenId::FontWeight(FontWeightToken::Semibold),
+        "font.weight.semibold",
+        TokenValue::FontWeight(600),
+    ),
+    TokenDescriptor::new(
+        TokenId::FontWeight(FontWeightToken::Bold),
+        "font.weight.bold",
+        TokenValue::FontWeight(700),
+    ),
+    TokenDescriptor::new(
+        TokenId::LineHeight(LineHeightToken::Tight),
+        "font.line-height.tight",
+        TokenValue::LineHeight(LineHeight::from_fixed(80)),
+    ),
+    TokenDescriptor::new(
+        TokenId::LineHeight(LineHeightToken::Normal),
+        "font.line-height.normal",
+        TokenValue::LineHeight(LineHeight::from_fixed(96)),
+    ),
+    TokenDescriptor::new(
+        TokenId::LineHeight(LineHeightToken::Relaxed),
+        "font.line-height.relaxed",
+        TokenValue::LineHeight(LineHeight::from_fixed(112)),
+    ),
+    TokenDescriptor::new(
+        TokenId::LineHeight(LineHeightToken::Loose),
+        "font.line-height.loose",
+        TokenValue::LineHeight(LineHeight::from_fixed(128)),
+    ),
+    TokenDescriptor::new(
+        TokenId::BorderWidth(BorderWidthToken::None),
+        "border-width.none",
+        TokenValue::BorderWidth(0),
+    ),
+    TokenDescriptor::new(
+        TokenId::BorderWidth(BorderWidthToken::Thin),
+        "border-width.thin",
+        TokenValue::BorderWidth(1),
+    ),
+    TokenDescriptor::new(
+        TokenId::BorderWidth(BorderWidthToken::Thick),
+        "border-width.thick",
+        TokenValue::BorderWidth(2),
+    ),
+    TokenDescriptor::new(
+        TokenId::Shadow(ShadowToken::None),
+        "shadow.none",
+        TokenValue::Shadow(ShadowValue::new(0, 0, 0, 0, ColorToken::Shadow)),
+    ),
+    TokenDescriptor::new(
+        TokenId::Shadow(ShadowToken::Small),
+        "shadow.sm",
+        TokenValue::Shadow(ShadowValue::new(0, 1, 2, 0, ColorToken::Shadow)),
+    ),
+    TokenDescriptor::new(
+        TokenId::Shadow(ShadowToken::Medium),
+        "shadow.md",
+        TokenValue::Shadow(ShadowValue::new(0, 2, 4, 0, ColorToken::Shadow)),
+    ),
+    TokenDescriptor::new(
+        TokenId::Shadow(ShadowToken::Large),
+        "shadow.lg",
+        TokenValue::Shadow(ShadowValue::new(0, 4, 8, 0, ColorToken::Shadow)),
+    ),
+    TokenDescriptor::new(
+        TokenId::MotionDuration(MotionDurationToken::Instant),
+        "motion.duration.instant",
+        TokenValue::MotionDuration(0),
+    ),
+    TokenDescriptor::new(
+        TokenId::MotionDuration(MotionDurationToken::Fast),
+        "motion.duration.fast",
+        TokenValue::MotionDuration(100),
+    ),
+    TokenDescriptor::new(
+        TokenId::MotionDuration(MotionDurationToken::Normal),
+        "motion.duration.normal",
+        TokenValue::MotionDuration(200),
+    ),
+    TokenDescriptor::new(
+        TokenId::MotionDuration(MotionDurationToken::Slow),
+        "motion.duration.slow",
+        TokenValue::MotionDuration(300),
+    ),
+    TokenDescriptor::new(
+        TokenId::MotionEasing(MotionEasingToken::Standard),
+        "motion.easing.standard",
+        TokenValue::MotionEasing(CubicBezier::new(400, 0, 200, 1000)),
+    ),
+    TokenDescriptor::new(
+        TokenId::MotionEasing(MotionEasingToken::Decelerate),
+        "motion.easing.decelerate",
+        TokenValue::MotionEasing(CubicBezier::new(0, 0, 200, 1000)),
+    ),
+    TokenDescriptor::new(
+        TokenId::MotionEasing(MotionEasingToken::Accelerate),
+        "motion.easing.accelerate",
+        TokenValue::MotionEasing(CubicBezier::new(400, 0, 1000, 1000)),
+    ),
+    TokenDescriptor::new(
+        TokenId::ZLayer(ZLayerToken::Base),
+        "z.base",
+        TokenValue::ZLayer(0),
+    ),
+    TokenDescriptor::new(
+        TokenId::ZLayer(ZLayerToken::Raised),
+        "z.raised",
+        TokenValue::ZLayer(10),
+    ),
+    TokenDescriptor::new(
+        TokenId::ZLayer(ZLayerToken::Sticky),
+        "z.sticky",
+        TokenValue::ZLayer(20),
+    ),
+    TokenDescriptor::new(
+        TokenId::ZLayer(ZLayerToken::Overlay),
+        "z.overlay",
+        TokenValue::ZLayer(30),
+    ),
+    TokenDescriptor::new(
+        TokenId::ZLayer(ZLayerToken::Modal),
+        "z.modal",
+        TokenValue::ZLayer(40),
+    ),
+    TokenDescriptor::new(
+        TokenId::ZLayer(ZLayerToken::Toast),
+        "z.toast",
+        TokenValue::ZLayer(50),
+    ),
+    TokenDescriptor::new(
+        TokenId::ZLayer(ZLayerToken::Tooltip),
+        "z.tooltip",
+        TokenValue::ZLayer(60),
+    ),
+];
+
+/// 登记中的 token 总数；`Theme` 用它确定固定容量。
+pub const TOKEN_COUNT: usize = 77;
+
+/// 迭代某一类别的登记项；类别枚举的 `tokens` 使用它。
+pub(crate) fn category_tokens(kind: TokenKind) -> impl Iterator<Item = &'static TokenDescriptor> {
+    TOKENS
+        .iter()
+        .filter(move |descriptor| descriptor.id.kind() == kind)
+}
+
+#[cfg(test)]
+mod tests;

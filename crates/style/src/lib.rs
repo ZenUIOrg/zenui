@@ -6,13 +6,19 @@
 //! [`vocabulary`] 登记 intrinsic 标签、语义角色、属性键与事件键，供宏、呈现、
 //! 场景与辅助技术共用；它只提供词汇数据，当前不改变消费者的行为。
 //!
+//! [`token`] 登记颜色、间距、圆角、字体、阴影、动效与 z 层级 token，
+//! [`theme`] 提供 light/dark/高对比度与自定义主题契约。当前是 expand 阶段：
+//! class 解析、场景与渲染调色板仍使用既有硬编码值与 [`ColorRole`]。
+//!
 //! 本 crate 是 Tier 1 公共面，不依赖任何 workspace crate；`zenui-macro` 与
-//! facade 都转发它的类型与构造函数。公开面包含属性、条件、长度、值与词汇登记，
-//! 不含布局、绘制或运行时状态。
+//! facade 都转发它的类型与构造函数。公开面包含属性、条件、长度、值与词汇、
+//! token 与主题登记，不含布局、绘制或运行时状态。
 
 #![forbid(unsafe_code)]
 #![deny(missing_docs)]
 
+pub mod theme;
+pub mod token;
 pub mod vocabulary;
 
 /// class 声明影响的属性。简写在解析时展开到这些长手属性。
