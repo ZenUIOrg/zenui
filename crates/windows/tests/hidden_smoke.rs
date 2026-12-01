@@ -2650,6 +2650,53 @@ fn accessibility_tree_mirrors_the_committed_scene_and_scroll() {
     }
 }
 
+#[component]
+fn TypedRoleProbe() -> MountResult<MountPlan> {
+    view! {
+        <view role="main">
+            <view role="dialog" aria:label="Dialog row" />
+            <view role="tree" aria:label="Tree row">
+                <view role="treeitem" aria:label="Tree row item" />
+            </view>
+            <view role="progressbar" aria:label="Progress row" />
+            <view role="separator" aria:label="Separator row" />
+            <view role="switch" aria:label="Switch row" />
+        </view>
+    }
+}
+
+#[test]
+fn accessibility_control_types_consume_typed_roles() {
+    let mut runtime = zenui::Runtime::new();
+    runtime
+        .declare_windows(|catalog| {
+            catalog.window(WindowSpec::new(MAIN).primary().sized(360, 240), |_| {
+                view! { <TypedRoleProbe /> }
+            })?;
+            Ok(())
+        })
+        .expect("declare the typed role window");
+    runtime.show(MAIN).expect("show the typed role window");
+    let mut host = Host::open(runtime, HostConfig::hidden()).expect("open the typed role host");
+    host.render().expect("render the typed role window");
+
+    let tree = host.accessibility_tree(MAIN).expect("published tree");
+    for (name, expected) in [
+        ("Dialog row", ControlType::Pane),
+        ("Tree row", ControlType::Tree),
+        ("Tree row item", ControlType::TreeItem),
+        ("Progress row", ControlType::ProgressBar),
+        ("Separator row", ControlType::Separator),
+        ("Switch row", ControlType::Button),
+    ] {
+        assert_eq!(
+            tree.find_name(name).map(|node| node.control_type()),
+            Some(expected),
+            "{name}"
+        );
+    }
+}
+
 #[test]
 fn hiding_a_window_withdraws_its_accessibility_tree() {
     let mut host = open_host();

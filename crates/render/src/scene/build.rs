@@ -12,8 +12,10 @@ use taffy::prelude::{Style, TaffyTree};
 use zenui_presentation::{
     Appearance, NodeId, PresentationKey, PresentationSnapshot, SnapshotElement, SnapshotNode,
 };
+use zenui_style::vocabulary::Role;
 
 use crate::SceneError;
+use crate::accessibility::semantic_role;
 use crate::layout::geometry::Viewport;
 use crate::layout::{
     button_style, checkbox_style, container_style, input_style, layout_error, root_style,
@@ -103,10 +105,10 @@ pub(super) fn element_layout(
         });
     }
 
-    let role = element.attr("role").and_then(|attr| attr.as_text());
-    let row =
-        intrinsic == Intrinsic::Form || matches!(role, Some("group" | "toolbar" | "listitem"));
-    let main = role == Some("main");
+    let role = semantic_role(element);
+    let row = intrinsic == Intrinsic::Form
+        || matches!(role, Some(Role::Group | Role::Toolbar | Role::ListItem));
+    let main = role == Some(Role::Main);
     let base = match intrinsic {
         Intrinsic::TextInput => input_style(),
         Intrinsic::Checkbox => checkbox_style(),

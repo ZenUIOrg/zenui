@@ -78,6 +78,85 @@ fn the_accessibility_tree_uses_names_and_control_types() {
     assert_eq!(count.name(), "Count");
 }
 
+fn role_window(_: WindowCtx) -> MountResult<MountPlan> {
+    view! {
+        <view role="main" aria:label="Roles">
+            <view role="dialog" aria:label="Dialog" />
+            <view role="tree" aria:label="Tree">
+                <view role="treeitem" aria:label="Tree item" />
+            </view>
+            <view role="tablist" aria:label="Tabs">
+                <view role="tab" aria:label="Tab one" />
+            </view>
+            <view role="table" aria:label="Table">
+                <view role="row" aria:label="Row one">
+                    <view role="cell" aria:label="Cell one" />
+                </view>
+            </view>
+            <view role="menu" aria:label="Menu">
+                <view role="menuitem" aria:label="Menu item" />
+            </view>
+            <view role="progressbar" aria:label="Progress" />
+            <view role="slider" aria:label="Volume" />
+            <view role="separator" aria:label="Separator" />
+            <view role="status" aria:label="Status" />
+            <view role="alert" aria:label="Alert" />
+            <view role="image" aria:label="Logo" />
+            <view role="link" aria:label="Docs" />
+            <view role="combobox" aria:label="Combo" />
+            <view role="radio" aria:label="Radio" />
+            <view role="switch" aria:label="Switch" />
+            <view role="tooltip" aria:label="Tip" />
+            <view role="scrollview" aria:label="Scroller" />
+        </view>
+    }
+}
+
+#[test]
+fn the_accessibility_tree_maps_typed_roles_to_control_types() {
+    let mut app = TestApp::new();
+    app.declare_windows(|catalog| {
+        catalog.window(WindowSpec::new("main").primary(), role_window)?;
+        Ok(())
+    })
+    .expect("catalog");
+    let window = app.show("main").expect("show");
+    let mut win = app.window(window).expect("view");
+
+    let tree = win.a11y().expect("accessibility tree");
+    for (name, expected) in [
+        ("Roles", ControlType::Group),
+        ("Dialog", ControlType::Pane),
+        ("Tree", ControlType::Tree),
+        ("Tree item", ControlType::TreeItem),
+        ("Tabs", ControlType::Tab),
+        ("Tab one", ControlType::TabItem),
+        ("Table", ControlType::Table),
+        ("Row one", ControlType::DataItem),
+        ("Cell one", ControlType::DataItem),
+        ("Menu", ControlType::Menu),
+        ("Menu item", ControlType::MenuItem),
+        ("Progress", ControlType::ProgressBar),
+        ("Volume", ControlType::Slider),
+        ("Separator", ControlType::Separator),
+        ("Status", ControlType::StatusBar),
+        ("Alert", ControlType::Pane),
+        ("Logo", ControlType::Image),
+        ("Docs", ControlType::Hyperlink),
+        ("Combo", ControlType::ComboBox),
+        ("Radio", ControlType::RadioButton),
+        ("Switch", ControlType::Button),
+        ("Tip", ControlType::ToolTip),
+        ("Scroller", ControlType::Pane),
+    ] {
+        assert_eq!(
+            tree.find_name(name).map(|node| node.control_type()),
+            Some(expected),
+            "{name}"
+        );
+    }
+}
+
 #[test]
 fn scrolling_moves_the_windowed_for_row_band() {
     let mut runtime = Runtime::new();

@@ -32,6 +32,7 @@ mod text;
 
 pub use accessibility::{
     AccessibilitySnapshot, AccessibleNode, ControlType, ScrollGeometry, TextGeometry,
+    role_control_type,
 };
 pub use assets::{FontAsset, TextAssetError, TextAssets};
 pub use gpu::{
