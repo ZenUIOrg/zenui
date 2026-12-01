@@ -1,0 +1,5 @@
+error: `root` expects a path, e.g. `root = ::zenui;`
+ --> tests/compile_fail/macro_root_not_a_path.rs:5:16
+  |
+5 |         root = "zenui";
+  |                ^^^^^^^

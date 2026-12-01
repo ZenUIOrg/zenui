@@ -63,7 +63,7 @@ Windows 原生 Todo 已覆盖：
 
 ## 仓库结构
 
-`crates/` 是按词汇、契约、引擎、入口与平台分层的 workspace；`templates/minimal-app` 是新应用的起点；`xtask` 是仓库维护命令。完整分层、依赖图与公共 API 分层见 [ARCHITECTURE.md](ARCHITECTURE.md)。
+`crates/` 是按词汇、契约、引擎、UI 实现、入口与平台分层的 workspace；`templates/minimal-app` 是新应用的起点；`xtask` 是仓库维护命令。完整分层、依赖图与公共 API 分层见 [ARCHITECTURE.md](ARCHITECTURE.md)。
 
 ## 开发
 

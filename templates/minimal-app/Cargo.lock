@@ -2324,6 +2324,18 @@ dependencies = [
  "zenui-presentation",
  "zenui-runtime",
  "zenui-style",
+ "zenui-ui",
+ "zenui-view",
+]
+
+[[package]]
+name = "zenui-behavior"
+version = "0.1.0"
+dependencies = [
+ "zenui-core",
+ "zenui-presentation",
+ "zenui-runtime",
+ "zenui-style",
  "zenui-view",
 ]
 
@@ -2383,6 +2395,19 @@ dependencies = [
 [[package]]
 name = "zenui-style"
 version = "0.1.0"
+
+[[package]]
+name = "zenui-ui"
+version = "0.1.0"
+dependencies = [
+ "zenui-behavior",
+ "zenui-core",
+ "zenui-macro",
+ "zenui-presentation",
+ "zenui-runtime",
+ "zenui-style",
+ "zenui-view",
+]
 
 [[package]]
 name = "zenui-view"

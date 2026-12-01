@@ -23,6 +23,7 @@ const SOURCE: &str = r#"//! 最小公共 SDK consumer：只依赖 `zenui`。
 )]
 
 use zenui::prelude::*;
+use zenui::ui::Label;
 
 /// 引用四个契约模块与 facade 根的类型，验证路径仍然解析。
 pub fn canonical_paths() {
@@ -34,6 +35,13 @@ pub fn canonical_paths() {
     let _length: zenui::style::Length = zenui::style::px(1.0);
     let _plan: Option<zenui::view::MountPlan> = None;
     let _snapshot: Option<zenui::presentation::PresentationSnapshot> = None;
+    // 行为层只经 facade 暴露；当前没有导出项，路径解析本身就是契约。
+    use zenui::ui::behavior as _;
+}
+
+/// 组件层只经 facade 进入 consumer；`Label` 是当前的最小证明组件。
+pub fn ui_component() -> MountResult<MountPlan> {
+    view! { <Label text="ui" /> }
 }
 
 /// 一个最小组件：`view!` 的展开只生成 facade 契约路径。

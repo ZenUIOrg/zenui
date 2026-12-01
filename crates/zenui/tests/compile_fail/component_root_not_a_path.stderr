@@ -1,0 +1,5 @@
+error: `root` expects a path, e.g. `root = ::zenui`
+ --> tests/compile_fail/component_root_not_a_path.rs:3:20
+  |
+3 | #[component(root = "zenui")]
+  |                    ^^^^^^^

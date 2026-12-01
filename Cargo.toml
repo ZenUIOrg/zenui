@@ -1,6 +1,8 @@
 [workspace]
 members = [
     "crates/zenui",
+    "crates/ui",
+    "crates/behavior",
     "crates/core",
     "crates/app",
     "crates/macro",
@@ -39,6 +41,7 @@ rust-version = "1.90.0"
 # 成员改写依赖范围而静默漂移。
 [workspace.dependencies]
 zenui = { path = "crates/zenui" }
+zenui-behavior = { path = "crates/behavior" }
 zenui-core = { path = "crates/core" }
 zenui-demo = { path = "crates/demo" }
 zenui-macro = { path = "crates/macro" }
@@ -49,6 +52,7 @@ zenui-runtime = { path = "crates/runtime" }
 zenui-style = { path = "crates/style" }
 zenui-test = { path = "crates/test" }
 zenui-test-support = { path = "crates/test-support" }
+zenui-ui = { path = "crates/ui" }
 zenui-view = { path = "crates/view" }
 zenui-windows = { path = "crates/windows" }
 

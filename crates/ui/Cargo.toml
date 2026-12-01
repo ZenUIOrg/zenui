@@ -1,0 +1,22 @@
+[package]
+name = "zenui-ui"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+repository.workspace = true
+readme.workspace = true
+rust-version.workspace = true
+description = "Internal ZenUI component layer, re-exported by the facade as zenui::ui"
+
+[dependencies]
+zenui-behavior.workspace = true
+zenui-core.workspace = true
+zenui-macro.workspace = true
+zenui-presentation.workspace = true
+zenui-runtime.workspace = true
+zenui-style.workspace = true
+zenui-view.workspace = true
+
+[lints]
+workspace = true

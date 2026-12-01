@@ -4,7 +4,7 @@
 
 ## 模块入口
 
-facade 只有六类入口。除 `prelude` 是便利汇总外，每个公开类型只属于其中一个入口。
+facade 只有七类入口。除 `prelude` 是便利汇总外，每个公开类型只属于其中一个入口。
 
 | 入口 | 内容 | 定义 crate |
 |---|---|---|
@@ -13,7 +13,10 @@ facade 只有六类入口。除 `prelude` 是便利汇总外，每个公开类�
 | `zenui::style` | 编译期样式词表：属性、颜色、条件、长度与值 | `zenui-style` |
 | `zenui::view` | 输入契约：挂载计划、事件载荷、`Read`、handler 与挂载错误 | `zenui-view` |
 | `zenui::presentation` | 呈现输出契约：节点身份、快照、增量、文本编辑状态与语义关系 | `zenui-presentation` |
+| `zenui::ui` | 组件层；行为层经 `zenui::ui::behavior` 暴露 | `zenui-ui`、`zenui-behavior` |
 | `zenui::prelude` | 高频稳定类型与宏的便利子集 | facade 汇总 |
+
+`zenui::ui` 转发内部 crate `zenui-ui` 的 crate 根；组件与行为 crate 自身是 `publish = false`、crate 级 `doc(hidden)` 的实现细节，不直接定义公共路径。`zenui::ui::behavior` 转发 `zenui-behavior`。
 
 根路径按用途分三组：
 
@@ -25,14 +28,16 @@ facade 只有六类入口。除 `prelude` 是便利汇总外，每个公开类�
 
 ## 宏契约
 
-`view!` 与 `component` 只生成 facade 路径：
+`view!` 与 `component` 默认只生成 facade 路径：
 
 - `::zenui::view::*`：元素与属性构造函数、事件载荷、`MountPlan`、`MountError`。`ref={handle}` 降为 `intrinsic_element_with_ref`/`intrinsic_styled_element_with_ref`（直接构造用 `element_with_ref`），关系属性降为 `semantic_relation`；两者都不生成属性。
 - `::zenui::style::*`：样式声明、属性、条件、颜色与长度。
 - 根函数 `::zenui::memo`、`::zenui::once`。
 - 根类型 `::zenui::MountError`、`::zenui::MountResult`、`::zenui::MountPlan`。
 
-前三组路径就是规范路径。`MountError`、`MountResult`、`MountPlan` 的规范路径在 `zenui::view`，根上的同名项是宏输出冻结的别名；宏仍同时生成 `::zenui::view::MountPlan`，两处指向同一类型。这三个根别名是当前唯一的重复路径，删除它们需要同时修改宏展开与全部编译失败快照。
+默认配置下，前三组路径就是规范路径。`MountError`、`MountResult`、`MountPlan` 的规范路径在 `zenui::view`，根上的同名项是宏输出冻结的别名；宏仍同时生成 `::zenui::view::MountPlan`，两处指向同一类型。这三个根别名是当前唯一的重复路径，删除它们需要同时修改宏展开与全部编译失败快照。
+
+宏根可配置：`view!` 在模板前写 `root = <path>;`，`#[component]` 写 `#[component(root = <path>)]`。生成的 `view::*`、`style::*`、`memo`、`once`、`MountError`、`MountResult` 与 `MountPlan` 全部从该根出发；应用省略配置即可。内部 crate 不依赖 facade，使用 `root = ::zenui_runtime;`——runtime 的 crate 根 re-export 同一组契约类型（`view`、`style`、`memo`、`once` 与三个挂载类型），因此不需要 `extern crate … as zenui` 别名。根配置只接受路径；格式错误在展开期报错，快照在 `crates/zenui/tests/compile_fail/`。
 
 ## prelude
 
@@ -50,7 +55,7 @@ facade 不再转发 `zenui-runtime` 的实现模块：`dispatch`、`file_dialog`
 |---|---|---|
 | 1（稳定） | `zenui`、`zenui-windows`、`zenui-macro`、`zenui-style` | SDK 公共面；提供 semver、文档与 prelude |
 | 2（进阶入口） | `zenui-render`、`zenui-host`、`zenui-presentation`、`zenui-test` | 自定义渲染器、宿主与公共测试宿主的契约；semver，但演进更快 |
-| 3（实现细节） | `zenui-core`、`zenui-view`、`zenui-runtime` | 通过 facade 使用；直接依赖不承诺路径稳定 |
+| 3（实现细节） | `zenui-core`、`zenui-view`、`zenui-runtime`、`zenui-behavior`、`zenui-ui` | 通过 facade 使用；直接依赖不承诺路径稳定 |
 
 Tier 2/3 的 crate 是 facade 的实现来源，不是 facade 的文档入口；`zenui-test` 是独立测试宿主，经 `zenui` facade 驱动同一个 `Runtime`，不加入 facade。1.0 之前全部 crate 保持 `publish = false`。
 
@@ -59,7 +64,7 @@ Tier 2/3 的 crate 是 facade 的实现来源，不是 facade 的文档入口；
 facade 的依赖方向与规范路径由以下命令检查：
 
 ```text
-cargo tree -p zenui --edges normal   # 只有 core/style/presentation/view/runtime/macro
+cargo tree -p zenui --edges normal   # 只有 core/style/presentation/view/runtime/macro/ui/behavior
 cargo doc -p zenui --no-deps         # 规范路径即文档入口
 cargo test -p zenui --test compile_fail
 cargo test -p zenui-conformance

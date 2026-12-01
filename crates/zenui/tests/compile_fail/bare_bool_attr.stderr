@@ -15,10 +15,11 @@ error[E0277]: the trait bound `bool: IntoAttr` is not satisfied
  --> tests/compile_fail/bare_bool_attr.rs:5:62
   |
 5 |     let _: MountResult<MountPlan> = view! { <button disabled={blocked}>"Blocked"</button> };
-  |                                                              ^-------^
-  |                                                              ||
-  |                                                              |this tail expression is of type `bool`
-  |                                                              the trait `IntoAttr` is not implemented for `bool`
+  |                                     -------------------------^-------^---------------------
+  |                                     |                        ||
+  |                                     |                        |this tail expression is of type `bool`
+  |                                     |                        the trait `IntoAttr` is not implemented for `bool`
+  |                                     required by a bound introduced by this call
   |
   = help: the following other types implement trait `IntoAttr`:
             &'static str
