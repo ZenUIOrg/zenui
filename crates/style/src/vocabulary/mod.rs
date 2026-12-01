@@ -20,11 +20,16 @@
 mod attr;
 mod event;
 mod intrinsic;
+mod placement;
 mod role;
 
 pub use attr::{ATTR_KEYS, AttrKey};
 pub use event::{EVENT_KEYS, EventKey};
 pub use intrinsic::{INTRINSICS, Intrinsic, IntrinsicContent, IntrinsicDescriptor};
+pub use placement::{
+    COLLISION_POLICIES, CollisionPolicy, PLACEMENT_ALIGNS, PLACEMENT_SIDES, PlacementAlign,
+    PlacementSide,
+};
 pub use role::{ROLES, Role};
 
 /// 词汇域的标识；[`UnknownName`] 用它说明哪个域查不到名称。
@@ -38,6 +43,12 @@ pub enum VocabularyKind {
     Attribute,
     /// 事件键。
     Event,
+    /// overlay 放置边。
+    PlacementSide,
+    /// overlay 交叉轴对齐。
+    PlacementAlign,
+    /// overlay 碰撞策略。
+    CollisionPolicy,
 }
 
 /// 在词汇表中找不到名称。
@@ -76,6 +87,9 @@ impl std::fmt::Display for UnknownName {
             VocabularyKind::Role => "role",
             VocabularyKind::Attribute => "attribute",
             VocabularyKind::Event => "event",
+            VocabularyKind::PlacementSide => "placement side",
+            VocabularyKind::PlacementAlign => "placement align",
+            VocabularyKind::CollisionPolicy => "collision policy",
         };
         write!(formatter, "unknown {noun} `{}`", self.name)
     }

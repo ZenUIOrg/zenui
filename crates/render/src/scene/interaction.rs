@@ -120,9 +120,10 @@ impl SceneEnv {
     /// 这些元素仍在快照的逻辑树中，布局、Node ID 与辅助功能顺序不变，只有
     /// 绘制与命中顺序被提升。overlay 根按 `z-index` 与快照逻辑顺序排列，
     /// 已提升根内部的嵌套标记不再单独提升；页面内容层的 z 值不会越过层
-    /// 边界。这里是窗口层的场景入口：当前没有 overlay intrinsic，宿主或
-    /// 探针直接给出根集合，锚点放置不在本层。根集合是环境输入，变化时宿主
-    /// 应与其它环境变化一样推进 [`SceneEnv::with_env_generation`]。
+    /// 边界。`overlay` intrinsic 不需要这里的标记：它们总是进入 overlay 层，
+    /// 并由锚点放置决定矩形；本入口保留给手工快照、探针与没有 intrinsic
+    /// 的页面级提升。根集合是环境输入，变化时宿主应与其它环境变化一样推进
+    /// [`SceneEnv::with_env_generation`]。
     pub fn with_overlay_roots(mut self, roots: impl Into<Arc<[NodeId]>>) -> Self {
         self.overlay_roots = roots.into();
         self

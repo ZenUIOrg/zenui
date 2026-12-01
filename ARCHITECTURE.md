@@ -72,12 +72,17 @@ Tier 是稳定性与发布承诺，分层是依赖方向；二者不一一对应
 ## 模块地图
 
 - `zenui-core`：公开 `graph`、`handle`、`metrics`、`model`（`change`/`id`/`row`/`rows`/`store`）、`owner`、`runtime`、`store`、`txn`、`view`；`arena`、`layout`、`panic`、`query` 是私有实现模块。
-- `zenui-style`：公开 `Property`、`Color`、`Condition`、`AlignSelf`、`Position`、`AspectRatio`、`TextAlign`、`BorderStyle`、`Length`、`StyleDeclaration`、样式值、`vocabulary`（intrinsic、`Role`、`AttrKey`、`EventKey` 的登记表与查找），以及 `token`（颜色、间距、圆角、字体、阴影、动效、z 层级的登记）与 `theme`（light/dark/高对比度与自定义主题契约）；class 解析把 utility 发射为 token 引用或字面布局值，inline 颜色可以引用颜色 token 或用字面值，场景按 `SceneEnv` 的主题解析；不含布局、绘制或运行时状态。
+- `zenui-style`：公开 `Property`、`Color`、`Condition`、`AlignSelf`、`Position`、`AspectRatio`、`TextAlign`、`BorderStyle`、`Length`、`StyleDeclaration`、样式值、`vocabulary`（intrinsic、`Role`、`AttrKey`、`EventKey` 与 overlay 放置值 `PlacementSide`/`PlacementAlign`/`CollisionPolicy` 的登记表与查找），以及 `token`（颜色、间距、圆角、字体、阴影、动效、z 层级的登记）与 `theme`（light/dark/高对比度与自定义主题契约）；class 解析把 utility 发射为 token 引用或字面布局值，inline 颜色可以引用颜色 token 或用字面值，场景按 `SceneEnv` 的主题解析；不含布局、绘制或运行时状态。
 - `zenui-presentation`：数据契约在 crate 根（单元测试独立成 `tests` 模块），公开 `NodeId`、`PresentationKey`、`PresentationSnapshot`、`PresentationDelta`、`PresentationUpdate`、`TextEditState`、`Appearance`、语义与行带类型（关系目标是已提交 `NodeId`）；`NodeRef` 是 doc-hidden 的共享身份编码。
 - `zenui-view`：私有模块 `error`、`event`、`handler`、`plan`、`pointer`、`read`，在 crate 根 re-export 挂载计划、事件载荷（含统一指针 `PointerEvent`/`WheelEvent`、`HitPath` 与输入描述 `PointerInput`/`WheelInput`）、handler 结果、读源、元素引用绑定（`ElementRefId`/`IntoElementRef`/`IntoRelationTarget`）与 `MountError`/`MountResult`。
 - `zenui-macro`：单文件过程宏，只生成 facade 路径；语法错误经 `syn::Error` 变成编译错误。
+<<<<<<< HEAD
 - `zenui-runtime`：顶层 `context`、`dispatch`、`element_ref`、`file_dialog`、`menu`、`node`、`owner`、`runtime`、`session`、`signal`、`store`、`task`、`text_edit`、`tray`、`window`；`runtime/` 子模块按 state/mount/mount_attr/turn/input/pointer/focus/text/window/session/menu/tray/task/observe/snapshot/diagnostics/element_ref/element_query/spacers 拆分，测试在 `runtime/tests/` 按域分组；`test_support` 只在 `test-support` feature 下编译，且 doc-hidden。
 - `zenui-render`：私有模块 `assets`、`layout`、`paint`、`scene`（`build`/`damage`/`error`/`interaction`/`layout`/`retained`/`stacking`/`style`/`view`）、`text`；`accessibility` 与 `gpu` 是公开子模块，其余公共类型在 crate 根 re-export。`Scene::hit_chain` 从同一份已提交场景派生指针命中路径（`HitChain`）。场景从 `SceneEnv` 的主题解析 class token 并派生绘制调色板，`paint` 与 `gpu` 只使用场景携带的调色板；场景元素按同级 `z-index` 与窗口 overlay 层排序，命中反向使用同一顺序，辅助功能树保持快照逻辑顺序。
+=======
+- `zenui-runtime`：顶层 `context`、`dispatch`、`element_ref`、`file_dialog`、`menu`、`node`、`owner`、`runtime`、`session`、`signal`、`store`、`task`、`text_edit`、`tray`、`window`；`runtime/` 子模块按 state/mount/mount_attr/turn/input/focus/text/window/session/menu/tray/task/observe/snapshot/diagnostics/element_ref/element_query/spacers 拆分，测试在 `runtime/tests/` 按域分组；`test_support` 只在 `test-support` feature 下编译，且 doc-hidden。
+- `zenui-render`：私有模块 `assets`、`layout`、`paint`、`scene`（`build`/`damage`/`error`/`interaction`/`layout`/`overlay`/`retained`/`stacking`/`style`/`view`）、`text`；`accessibility` 与 `gpu` 是公开子模块，其余公共类型在 crate 根 re-export。场景从 `SceneEnv` 的主题解析 class token 并派生绘制调色板，`paint` 与 `gpu` 只使用场景携带的调色板；场景元素按同级 `z-index` 与窗口 overlay 层排序，命中反向使用同一顺序，辅助功能树保持快照逻辑顺序。`overlay` intrinsic 的子树由 `overlay` 模块独立测量和锚点放置，输出 `ResolvedPlacement`；最终矩形与页面几何一起供绘制、命中、damage 与 UIA 使用。
+>>>>>>> 5bb2323f (feat(render): add anchored overlay placement (#545))
 - `zenui-host`：私有模块 `clipboard`、`context_menu`、`dialog`、`error`、`icon`、`preferences`、`tray`、`window`；根 re-export 只包含 trait 与宿主中立数据。
 - `zenui-windows`：根级 `drag_drop`、`file_dialog`、`host_id`、`ole`、`shortcuts`、`startup`；`host` 下按系统分 `accessibility`（`bridge`/`events`/`scroll`/`text`）、`clipboard`、`dialog`、`gpu`、`ime`、`input`（统一指针核心与 `WM_POINTER*`/鼠标回退、键盘与快捷键）、`menu_tray`（`context_menu`/`menus`/`tray`）、`preferences`、`scroll`、`window`（`class`/`proc`），并在 crate 根 re-export `accessibility`、`clipboard`、`menus` 与 `menu_tray` 的 presenter 类型；宿主测试在 `host/tests/` 按 lifecycle、input、IME、GPU、菜单/托盘/对话框、accessibility、preferences 与 soak 分组。
 - `zenui`：`presentation` 与 `view` 是转发模块；根路径只承载 runtime 发布的类型、宏与冻结的挂载计划别名；其余类型经 `model`、`style`、`view`、`presentation` 模块导出；`prelude` 是便利子集；测试在 `crates/zenui/tests/app_flow/`、`crates/zenui/tests/sdk.rs` 与 `crates/zenui/tests/compile_fail.rs`。
@@ -101,7 +106,11 @@ Tier 是稳定性与发布承诺，分层是依赖方向；二者不一一对应
 7. **契约方向**（[ADR-0028](docs/adr/0028-virtual-workspace-and-facade.md)、[ADR-0029](docs/adr/0029-presentation-contract.md)、[ADR-0030](docs/adr/0030-view-contract.md)、[ADR-0031](docs/adr/0031-host-contract.md)）：presentation 是纯数据，不含几何、闭包、句柄或运行时状态；view 不依赖 runtime，也不携带 runtime 句柄；host 不含 Win32 类型、不调用 OS；facade 不依赖 render、host 或 windows；runtime 不依赖 renderer、host 或平台 crate。
 8. **唯一公共路径**（[ADR-0032](docs/adr/0032-public-api-tiers.md)、[facade 规范路径](docs/internals/facade-规范路径.md)）：每个公共类型只有一个 canonical path；`zenui::model`、`zenui::style`、`zenui::view`、`zenui::presentation`、`zenui::prelude` 是模块入口；宏只生成 `::zenui::view::*`、`::zenui::style::*` 与 facade 根类型/函数；根上的 `MountPlan`/`MountError`/`MountResult` 是宏输出冻结的别名，不对应第二个规范路径。
 9. **稳定性与发布**（[ADR-0032](docs/adr/0032-public-api-tiers.md)）：Tier 1/2/3 按 crate 划分；公共报告/诊断类型优先 `#[non_exhaustive]`；sealed trait 只用于明确不允许下游实现的内部扩展点；`doc(hidden)` 不是可见性或 semver 边界；1.0 前全部 crate `publish = false`。
+<<<<<<< HEAD
 10. **测试与尺寸预算**：生产文件目标区间 500–1,500 行；SDK 生产文件硬上限 2,000 行，D13 引擎例外上限 3,000 行（当前 3 个：`crates/runtime/src/runtime/state.rs` 2,907、`crates/runtime/src/runtime/mount.rs` 2,892、`crates/core/src/txn.rs` 2,434）；顶层集成测试目标上限 20 个（当前 20 个）；GPU、UIA 与 hidden smoke 串行执行；`zenui-test-support` 只允许出现在 dev-dependencies。`check-architecture` 在超限时使构建失败；`size-report` 报告行数热点与测试目标数。当前 SDK 生产文件 140 个、75,133 行，12 个超过 1,500 行。
+=======
+10. **测试与尺寸预算**：生产文件目标区间 500–1,500 行；SDK 生产文件硬上限 2,000 行，D13 引擎例外上限 3,000 行（当前 3 个：`crates/runtime/src/runtime/mount.rs` 2,963、`crates/runtime/src/runtime/state.rs` 2,880、`crates/core/src/txn.rs` 2,621）；顶层集成测试目标上限 20 个（当前 20 个）；GPU、UIA 与 hidden smoke 串行执行；`zenui-test-support` 只允许出现在 dev-dependencies。`check-architecture` 在超限时使构建失败；`size-report` 报告行数热点与测试目标数。当前 SDK 生产文件 141 个、74,118 行，13 个超过 1,500 行。
+>>>>>>> 5bb2323f (feat(render): add anchored overlay placement (#545))
 
 ## 刻意不存在
 

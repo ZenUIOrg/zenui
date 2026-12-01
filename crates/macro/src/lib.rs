@@ -222,6 +222,7 @@ fn intrinsic_tokens(intrinsic: Intrinsic) -> TokenStream {
         Intrinsic::Button => quote! { Button },
         Intrinsic::Checkbox => quote! { Checkbox },
         Intrinsic::TextInput => quote! { TextInput },
+        Intrinsic::Overlay => quote! { Overlay },
     };
     quote! { ::zenui::style::vocabulary::Intrinsic::#variant }
 }
@@ -253,6 +254,13 @@ fn attr_key_tokens(key: AttrKey) -> TokenStream {
         AttrKey::Controls => quote! { Controls },
         AttrKey::ActiveDescendant => quote! { ActiveDescendant },
         AttrKey::Anchor => quote! { Anchor },
+        AttrKey::Open => quote! { Open },
+        AttrKey::Side => quote! { Side },
+        AttrKey::Align => quote! { Align },
+        AttrKey::Offset => quote! { Offset },
+        AttrKey::Collision => quote! { Collision },
+        AttrKey::AnchorX => quote! { AnchorX },
+        AttrKey::AnchorY => quote! { AnchorY },
     };
     quote! { ::zenui::style::vocabulary::AttrKey::#variant }
 }
@@ -1069,7 +1077,14 @@ fn lower_semantic(
         | AttrKey::Checked
         | AttrKey::Disabled
         | AttrKey::Id
-        | AttrKey::Type => unreachable!("data and role keys have dedicated paths"),
+        | AttrKey::Type
+        | AttrKey::Open
+        | AttrKey::Side
+        | AttrKey::Align
+        | AttrKey::Offset
+        | AttrKey::Collision
+        | AttrKey::AnchorX
+        | AttrKey::AnchorY => unreachable!("data and role keys have dedicated paths"),
     }
 }
 

@@ -4,6 +4,7 @@
 
 use zenui::prelude::*;
 use zenui::style::Direction;
+use zenui::style::vocabulary::{PlacementAlign, PlacementSide};
 use zenui::{Runtime, WindowSpec, view};
 use zenui_demo::open_todo_window;
 use zenui_test::{ControlType, TestApp};
@@ -265,5 +266,85 @@ fn scrolling_moves_the_windowed_for_row_band() {
     assert!(
         after.nodes.len() <= mounted_before,
         "scrolling does not mount more than the visible window"
+    );
+}
+
+fn overlay_window(_: WindowCtx) -> MountResult<MountPlan> {
+    let trigger = element_ref();
+    view! {
+        <view>
+            <button ref={trigger} aria:label="Trigger">"Open"</button>
+            <overlay anchor={trigger} side="right" align="center" offset="6" open={true}>
+                <view aria:label="Popup">"Popup"</view>
+            </overlay>
+        </view>
+    }
+}
+
+#[test]
+fn an_overlay_intrinsic_publishes_its_attributes_and_placement() {
+    let mut app = TestApp::new();
+    app.declare_windows(|catalog| {
+        catalog.window(WindowSpec::new("main").primary(), overlay_window)?;
+        Ok(())
+    })
+    .expect("catalog");
+    let window = app.show("main").expect("show");
+    let mut win = app.window(window).expect("view");
+
+    let snapshot = win.snapshot().expect("snapshot");
+    let overlay = snapshot
+        .elements()
+        .find(|element| element.tag() == "overlay")
+        .expect("the overlay element");
+    assert_eq!(
+        overlay.attr("side").and_then(SnapshotAttr::as_text),
+        Some("right")
+    );
+    assert_eq!(
+        overlay.attr("align").and_then(SnapshotAttr::as_text),
+        Some("center")
+    );
+    assert_eq!(
+        overlay.attr("offset").and_then(SnapshotAttr::as_text),
+        Some("6")
+    );
+    assert_eq!(
+        overlay.attr("open").and_then(SnapshotAttr::as_bool),
+        Some(true)
+    );
+    let anchor = overlay
+        .semantics()
+        .relations()
+        .and_then(|relations| relations.anchor())
+        .expect("the anchor relation resolves to a committed node");
+    assert!(
+        snapshot.elements().any(|element| element.id() == anchor),
+        "the anchor is a committed element"
+    );
+
+    let overlay_id = overlay.id();
+    let scene = win.scene().expect("scene");
+    let placement = scene.placement(overlay_id).expect("resolved placement");
+    assert_eq!(placement.side(), PlacementSide::Right);
+    assert_eq!(placement.align(), PlacementAlign::Center);
+    assert_eq!(
+        placement.anchor_rect(),
+        scene.node(anchor).map(|node| node.rect())
+    );
+    assert!(
+        scene
+            .node(overlay_id)
+            .expect("overlay geometry")
+            .placement()
+            .is_some(),
+        "the overlay root reports its resolved placement"
+    );
+
+    let tree = win.a11y().expect("accessibility");
+    assert_eq!(
+        tree.find_name("Popup").map(|node| node.control_type()),
+        Some(ControlType::Group),
+        "overlay content keeps its logical parentage and UIA bounds"
     );
 }

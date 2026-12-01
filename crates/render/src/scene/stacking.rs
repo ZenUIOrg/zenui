@@ -1,19 +1,20 @@
-//! 同级 z 排序与窗口 overlay 层的提升。
+//! 同级 z 排序、窗口 overlay 层的提升与锚点 overlay 栈。
 //!
 //! 绘制顺序是逻辑树的递归先序：同一层内每个元素的子树保持连续，兄弟按
 //! `(z-index, 声明顺序)` 升序发射。未声明 z-index 的元素参与同级 0 层；
-//! 声明值只在同一父级的兄弟之间比较，因此子树的层叠是局部的。声明任何
-//! z-index 的元素同时建立自己的层叠上下文：它的子树作为一个绘制单元出现
-//! 在它的槽位，内部的值不会把该单元抬到父级的下一个兄弟之上。
+//! 声明值只在同一父级的兄弟之间比较，因此子树的层叠是局部的。
 //!
-//! overlay 根不属于页面内容层：它在逻辑树中的位置、布局与辅助功能顺序
-//! 不变，只把整棵子树推迟到页面内容之后发射。绘制、命中与 damage 都读取
-//! 这同一份最终顺序。
+//! 窗口 overlay 层有两类根：`SceneEnv::with_overlay_roots` 标记的页面子树
+//! （逻辑树位置、布局与辅助功能顺序不变，只把整棵子树推迟到页面内容之后
+//! 发射）与 `overlay` intrinsic（子树脱离页面流，由锚点放置决定矩形）。
+//! 两类根一起按 `(z-index, 快照逻辑顺序)` 排序；intrinsic overlay 的嵌套
+//! 子 overlay 总是在父 overlay 之后发射，保持栈顺序。绘制、命中与 damage
+//! 都读取这一份最终顺序；辅助功能树仍按快照逻辑顺序发布。
 
 use std::collections::{HashMap, HashSet};
 
 use taffy::NodeId as TaffyNodeId;
-use zenui_presentation::{NodeId, PresentationSnapshot};
+use zenui_presentation::{NodeId, PresentationSnapshot, SnapshotNode};
 
 use crate::SceneError;
 use crate::layout::geometry::Point;
@@ -21,6 +22,7 @@ use crate::layout::layout_error;
 
 use super::build::Kind;
 use super::interaction::SceneEnv;
+use super::overlay::OverlaySpec;
 use super::retained::RetainedLayout;
 
 /// 一个元素最终进入的窗口层。
@@ -32,78 +34,217 @@ pub enum SceneLayer {
     Overlay,
 }
 
-/// 一个被提升到 overlay 层、等待页面内容发射完的根。
+/// 一个被提升到 overlay 层、等待页面内容发射完的页面根。
 pub(super) struct PendingOverlay {
+    pub(super) id: NodeId,
     pub(super) node: TaffyNodeId,
     pub(super) origin: Point,
     pub(super) content_origin: Point,
-    /// 逻辑父元素；overlay 层发射时仍保留命中路径的祖先关系。
+    /// overlay 层是独立的命中根；单元之间不再穿透到页面祖先。
     pub(super) parent: Option<NodeId>,
-    z_index: i32,
-    logical_index: u64,
 }
 
-/// 本次构建的层叠输入：overlay 根集合、快照逻辑序与待发射的 overlay 根。
+/// overlay 层里的一个发射单元；嵌套单元在父单元之后发射。
+pub(super) struct LiftedRoot {
+    pub(super) id: NodeId,
+    pub(super) node: TaffyNodeId,
+    /// `true` 是 `overlay` intrinsic；`false` 是环境标记的页面子树。
+    pub(super) intrinsic: bool,
+    pub(super) children: Vec<LiftedRoot>,
+}
+
+/// 本次构建的层叠输入：环境 overlay 根、逻辑序与待发射的 overlay 栈。
 pub(super) struct Stacking {
     overlay_roots: HashSet<NodeId>,
-    logical_order: HashMap<NodeId, u64>,
     pending: Vec<PendingOverlay>,
+    units: Vec<LiftedRoot>,
 }
 
 impl Stacking {
-    pub(super) fn new(snapshot: &PresentationSnapshot, env: &SceneEnv) -> Self {
+    /// 收集 overlay 根并建立发射顺序。
+    ///
+    /// 关闭的 `overlay` 子树整体跳过，包括其中的嵌套 overlay 与环境标记
+    /// 根；`overlay` 子树的嵌套根总是排在父根之后。
+    pub(super) fn new(
+        snapshot: &PresentationSnapshot,
+        env: &SceneEnv,
+        layout: &RetainedLayout,
+    ) -> Result<Self, SceneError> {
         let overlay_roots: HashSet<NodeId> = env.overlay_roots().iter().copied().collect();
-        // 层内同 z 的 overlay 根按快照先序（声明的逻辑顺序）稳定排序，
-        // 与内容层采用的兄弟绘制顺序无关；没有 overlay 根时不建立索引。
-        let logical_order = if overlay_roots.is_empty() {
-            HashMap::new()
-        } else {
-            snapshot
-                .elements()
-                .enumerate()
-                .map(|(index, element)| (element.id(), index as u64))
-                .collect()
-        };
-        Self {
-            overlay_roots,
-            logical_order,
-            pending: Vec::new(),
+        // 没有 lifted 根时不做任何索引或遍历：普通页面保持 B02 之前的构建成本。
+        let has_intrinsic = snapshot
+            .elements()
+            .any(|element| element.tag() == "overlay");
+        if overlay_roots.is_empty() && !has_intrinsic {
+            return Ok(Self {
+                overlay_roots,
+                pending: Vec::new(),
+                units: Vec::new(),
+            });
         }
+        let logical_order: HashMap<NodeId, u64> = snapshot
+            .elements()
+            .enumerate()
+            .map(|(index, element)| (element.id(), index as u64))
+            .collect();
+        let mut units = Vec::new();
+        for root in snapshot.roots() {
+            if let SnapshotNode::Element(element) = root {
+                collect(
+                    element,
+                    true,
+                    false,
+                    &overlay_roots,
+                    layout,
+                    &logical_order,
+                    &mut units,
+                )?;
+            }
+        }
+        sort_units(&mut units, layout, &logical_order);
+        Ok(Self {
+            overlay_roots,
+            pending: Vec::new(),
+            units,
+        })
     }
 
+    /// 元素是否是环境标记的 overlay 根；发射页面内容时据此推迟子树。
     pub(super) fn is_overlay_root(&self, id: NodeId) -> bool {
         self.overlay_roots.contains(&id)
     }
 
-    /// 记下一个推迟到 overlay 层发射的根；它的子树不再进入页面内容层。
+    /// 记下一个推迟到 overlay 层发射的页面根。
     pub(super) fn defer(
         &mut self,
         node: TaffyNodeId,
         origin: Point,
         content_origin: Point,
-        parent: Option<NodeId>,
-        z_index: i32,
         id: NodeId,
     ) {
         self.pending.push(PendingOverlay {
+            id,
             node,
             origin,
             content_origin,
-            parent,
-            z_index,
-            logical_index: self.logical_order.get(&id).copied().unwrap_or(u64::MAX),
+            parent: None,
         });
     }
 
-    /// 取出待发射的 overlay 根，按层内 z 与快照逻辑顺序排序。
-    ///
-    /// overlay 层是顶层 stacking context：层内值只和同层根比较，页面内容层
-    /// 的任何 z 值都不会越过层边界。
-    pub(super) fn take_pending(&mut self) -> Vec<PendingOverlay> {
-        let mut pending = std::mem::take(&mut self.pending);
-        pending.sort_by_key(|overlay| (overlay.z_index, overlay.logical_index));
-        pending
+    /// 取出本次构建的 overlay 栈。
+    pub(super) fn take_units(&mut self) -> Vec<LiftedRoot> {
+        std::mem::take(&mut self.units)
     }
+
+    /// 取出页面内容里被推迟的环境 overlay 根，供发射阶段查回原点。
+    pub(super) fn take_pending(&mut self) -> Vec<PendingOverlay> {
+        std::mem::take(&mut self.pending)
+    }
+}
+
+/// 递归收集一个快照节点的 lifted 子树。
+///
+/// `inside_unit` 表示当前节点已在某个 lifted 单元内部：环境标记根在单元内部
+/// 不再单独提升（B02 语义），而 intrinsic overlay 总是作为独立单元发射。
+#[allow(clippy::too_many_arguments)]
+fn collect(
+    element: &zenui_presentation::SnapshotElement,
+    ancestors_open: bool,
+    inside_unit: bool,
+    overlay_roots: &HashSet<NodeId>,
+    layout: &RetainedLayout,
+    logical_order: &HashMap<NodeId, u64>,
+    out: &mut Vec<LiftedRoot>,
+) -> Result<(), SceneError> {
+    if element.tag() == "overlay" {
+        let open = ancestors_open && OverlaySpec::open_of(element)?;
+        if !open {
+            return Ok(());
+        }
+        let node = layout
+            .element_node(element.id())
+            .ok_or_else(|| SceneError::Layout {
+                message: String::from("an overlay element has no retained layout node"),
+            })?;
+        let mut children = Vec::new();
+        for child in element.children() {
+            if let SnapshotNode::Element(child) = child {
+                collect(
+                    child,
+                    true,
+                    true,
+                    overlay_roots,
+                    layout,
+                    logical_order,
+                    &mut children,
+                )?;
+            }
+        }
+        sort_units(&mut children, layout, logical_order);
+        out.push(LiftedRoot {
+            id: element.id(),
+            node,
+            intrinsic: true,
+            children,
+        });
+        return Ok(());
+    }
+    if overlay_roots.contains(&element.id()) && !inside_unit {
+        let node = layout
+            .element_node(element.id())
+            .ok_or_else(|| SceneError::Layout {
+                message: String::from("an overlay root has no retained layout node"),
+            })?;
+        let mut children = Vec::new();
+        for child in element.children() {
+            if let SnapshotNode::Element(child) = child {
+                collect(
+                    child,
+                    ancestors_open,
+                    true,
+                    overlay_roots,
+                    layout,
+                    logical_order,
+                    &mut children,
+                )?;
+            }
+        }
+        sort_units(&mut children, layout, logical_order);
+        out.push(LiftedRoot {
+            id: element.id(),
+            node,
+            intrinsic: false,
+            children,
+        });
+        return Ok(());
+    }
+    for child in element.children() {
+        if let SnapshotNode::Element(child) = child {
+            collect(
+                child,
+                ancestors_open,
+                inside_unit,
+                overlay_roots,
+                layout,
+                logical_order,
+                out,
+            )?;
+        }
+    }
+    Ok(())
+}
+
+fn sort_units(
+    units: &mut [LiftedRoot],
+    layout: &RetainedLayout,
+    logical_order: &HashMap<NodeId, u64>,
+) {
+    units.sort_by_key(|unit| {
+        (
+            z_index_of(layout, unit.node),
+            logical_order.get(&unit.id).copied().unwrap_or(u64::MAX),
+        )
+    });
 }
 
 /// 一个节点的同级绘制顺序：只含元素子节点，z-index 升序，同值保持声明顺序。

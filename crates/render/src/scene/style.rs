@@ -29,6 +29,7 @@ pub(super) enum Intrinsic {
     Button,
     Checkbox,
     TextInput,
+    Overlay,
 }
 
 impl Intrinsic {
@@ -40,6 +41,7 @@ impl Intrinsic {
             "button" => Some(Self::Button),
             "checkbox" => Some(Self::Checkbox),
             "text-input" => Some(Self::TextInput),
+            "overlay" => Some(Self::Overlay),
             _ => None,
         }
     }
@@ -599,6 +601,6 @@ pub(super) fn visual(intrinsic: Intrinsic, element: &SnapshotElement) -> Visual 
             checked: element.checked().unwrap_or(false),
         },
         Intrinsic::TextInput => Visual::TextInput,
-        Intrinsic::View | Intrinsic::Form => Visual::Container,
+        Intrinsic::View | Intrinsic::Form | Intrinsic::Overlay => Visual::Container,
     }
 }

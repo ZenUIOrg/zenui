@@ -7,6 +7,7 @@
 
 mod damage;
 mod layout;
+mod overlay;
 mod presentation_view;
 mod retained;
 mod scene;

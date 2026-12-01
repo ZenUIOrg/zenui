@@ -10,17 +10,21 @@
 use std::collections::HashMap;
 
 use taffy::NodeId as TaffyNodeId;
+use taffy::Size as TaffySize;
+use taffy::prelude::AvailableSpace;
+use taffy::style::{ExpandedLengthPercentageAuto, LengthPercentageAuto};
 use zenui_presentation::{NodeId, PresentationDelta, PresentationSnapshot, SnapshotElement};
 
 use crate::SceneError;
 use crate::layout::geometry::{Point, Rect, Viewport, intersects, viewport_intersects};
-use crate::layout::{content_box, layout_error};
+use crate::layout::{content_box, layout_error, measure_leaf};
 use crate::text::{CharRange, TextShaper};
 
 use super::build::Kind;
 use super::interaction::{InteractionPaths, SceneEnv, hovered_self, pressed_self};
-use super::retained::RetainedLayout;
-use super::stacking::{SceneLayer, Stacking, paint_children, z_index_of};
+use super::overlay::{OverlaySpec, ResolvedPlacement, place};
+use super::retained::{RetainedLayout, count_nodes};
+use super::stacking::{LiftedRoot, PendingOverlay, SceneLayer, Stacking, paint_children};
 use super::style::{Intrinsic, visual};
 use super::{
     CaretStop, Decoration, DecorationKind, LayoutStats, PaintElement, Scene, SceneCache,
@@ -41,11 +45,14 @@ struct EditView<'a> {
 }
 
 struct Emitter<'a> {
-    layout: &'a RetainedLayout,
+    layout: &'a mut RetainedLayout,
     snapshot: &'a PresentationSnapshot,
     env: &'a SceneEnv,
     paths: &'a InteractionPaths,
+    /// 当前发射子树的文本/装饰裁剪矩形；页面内容是 viewport。
     clip: Rect,
+    /// 当前 intrinsic overlay 的裁剪矩形；页面内容与环境提升根为 `None`。
+    overlay_clip: Option<Rect>,
     viewport: Viewport,
     elements: HashMap<NodeId, &'a SnapshotElement>,
     /// 绝对定位节点 → 它的包含块；Taffy 把这些节点的 `location` 记为相对
@@ -77,17 +84,27 @@ impl SceneCache {
             }
         })?;
         let stats = self.build_layout(snapshot, delta, viewport, env, paths)?;
-        let layout = self.layout.as_ref().expect("a layout state after building");
-        let shaper = &mut self.shaper;
-        emit(
-            layout, snapshot, viewport, env, paths, shaper, stats, palette,
-        )
+        // overlay 放置会重排断开的 overlay 子树，因此发射阶段需要可变布局；
+        // 无论成功或失败都把保留状态放回缓存，下一次构建仍能复用页面布局。
+        let mut layout = self.layout.take().expect("a layout state after building");
+        let result = emit(
+            &mut layout,
+            snapshot,
+            viewport,
+            env,
+            paths,
+            &mut self.shaper,
+            stats,
+            palette,
+        );
+        self.layout = Some(layout);
+        result
     }
 }
 
 #[allow(clippy::too_many_arguments)]
 fn emit(
-    layout: &RetainedLayout,
+    layout: &mut RetainedLayout,
     snapshot: &PresentationSnapshot,
     viewport: Viewport,
     env: &SceneEnv,
@@ -132,12 +149,15 @@ fn emit(
     // 平移发生在布局之后：内容坐标不变，所有 emitted 几何共享同一偏移。
     let origin = Point::new(0.0, 0.0 - scroll_offset as f32);
     let bases = hoisted_bases(layout)?;
+    let root = layout.root;
+    let stacking = Stacking::new(snapshot, env, layout)?;
     let mut emitter = Emitter {
         layout,
         snapshot,
         env,
         paths,
         clip,
+        overlay_clip: None,
         viewport,
         elements: snapshot
             .elements()
@@ -145,10 +165,10 @@ fn emit(
             .collect(),
         bases: &bases,
         origins: HashMap::new(),
-        stacking: Stacking::new(snapshot, env),
+        stacking,
     };
     emitter.emit_node(
-        layout.root,
+        root,
         origin,
         Point::ZERO,
         None,
@@ -157,25 +177,32 @@ fn emit(
         SceneLayer::Content,
     )?;
     // overlay 层在页面内容之后发射：绘制覆盖内容，反向命中先于内容。
-    // 层内根按 z-index 与快照逻辑顺序排序，子树内部仍按同级规则。
-    let overlays = emitter.stacking.take_pending();
-    for overlay in overlays {
-        emitter.emit_node(
-            overlay.node,
-            overlay.origin,
-            overlay.content_origin,
-            overlay.parent,
-            shaper,
-            &mut scene,
-            SceneLayer::Overlay,
-        )?;
+    // 单元树按 z-index 与快照逻辑顺序排序，intrinsic overlay 的嵌套子项
+    // 排在父项之后；环境标记的页面根按 B02 语义保持为单个单元。
+    let pending: HashMap<NodeId, PendingOverlay> = emitter
+        .stacking
+        .take_pending()
+        .into_iter()
+        .map(|overlay| (overlay.id, overlay))
+        .collect();
+    let mut overlay_nodes = 0_u64;
+    let units = emitter.stacking.take_units();
+    for unit in units {
+        emitter.emit_unit(unit, &pending, shaper, &mut scene, &mut overlay_nodes)?;
     }
-    // 与 GPU 剔除谓词一致：视口内的点只可能命中这份索引里的元素。
+    scene.layout_stats = scene.layout_stats.with_overlay_nodes(overlay_nodes);
+    // 与 GPU 剔除谓词一致：视口内的点只可能命中这份索引里的元素。overlay
+    // 子树的裁剪矩形同时限制可见性，超出最终矩形的内容不绘制、不命中。
     scene.visible = scene
         .elements
         .iter()
         .enumerate()
-        .filter(|(_, element)| viewport_intersects(element.rect(), viewport))
+        .filter(|(_, element)| {
+            viewport_intersects(element.rect(), viewport)
+                && element
+                    .clip
+                    .is_none_or(|clip| intersects(element.rect(), clip))
+        })
         .map(|(index, _)| index as u32)
         .collect();
     for band in snapshot.row_bands() {
@@ -392,9 +419,14 @@ impl Emitter<'_> {
             focused,
             text: scene_runs,
             caret_stops: scene_stops,
+            clip: self.overlay_clip,
+            placement: None,
         });
-        // 可见性只取决于平移后的边框盒与 viewport，与公开索引使用同一谓词。
-        if viewport_intersects(rect, self.viewport) {
+        // 可见性只取决于平移后的边框盒与 viewport（以及 overlay 裁剪），
+        // 与公开索引使用同一谓词。
+        if viewport_intersects(rect, self.viewport)
+            && self.overlay_clip.is_none_or(|clip| intersects(rect, clip))
+        {
             scene.visible.push((scene.elements.len() - 1) as u32);
             scene.paint.push(paint);
         }
@@ -430,14 +462,7 @@ impl Emitter<'_> {
         if layer == SceneLayer::Content
             && let Some(id) = self.overlay_root_id(child)
         {
-            self.stacking.defer(
-                child,
-                origin,
-                content_origin,
-                parent,
-                z_index_of(self.layout, child),
-                id,
-            );
+            self.stacking.defer(child, origin, content_origin, id);
             return Ok(());
         }
         self.emit_node(child, origin, content_origin, parent, shaper, scene, layer)
@@ -470,6 +495,175 @@ impl Emitter<'_> {
                     "an absolutely positioned node was laid out before its containing block",
                 ),
             })
+    }
+
+    /// 发射一个 overlay 单元；嵌套单元在父单元之后递归发射。
+    ///
+    /// intrinsic overlay 先独立测量并解析放置，再以最终矩形为原点发射整棵
+    /// 子树；环境标记的页面根沿用页面布局时的原点。两者都进入 overlay 层，
+    /// 因此绘制后于页面内容、命中先于页面内容。
+    fn emit_unit(
+        &mut self,
+        unit: LiftedRoot,
+        pending: &HashMap<NodeId, PendingOverlay>,
+        shaper: &mut TextShaper,
+        scene: &mut Scene,
+        overlay_nodes: &mut u64,
+    ) -> Result<(), SceneError> {
+        if unit.intrinsic {
+            let element =
+                self.elements
+                    .get(&unit.id)
+                    .copied()
+                    .ok_or_else(|| SceneError::Layout {
+                        message: String::from("an overlay root lost its snapshot element"),
+                    })?;
+            let spec = OverlaySpec::from_element(element)?;
+            let anchor = self.resolve_anchor(&spec, scene)?;
+            let (rect, placement, nodes) = self.place_overlay(unit.node, &spec, anchor, shaper)?;
+            *overlay_nodes += nodes;
+            let location = self
+                .layout
+                .tree
+                .layout(unit.node)
+                .map_err(layout_error)?
+                .location;
+            let origin = Point::new(rect.x - location.x, rect.y - location.y);
+            // 内容坐标 = 场景坐标 + 滚动偏移；绘制记录在编码时统一减去
+            // 滚动偏移，因此 overlay 不随整页滚动平移。
+            let scroll = scene.scroll_offset as f32;
+            let content_origin = Point::new(origin.x + scroll, origin.y + scroll);
+            let viewport = Rect::new(0.0, 0.0, self.viewport.width(), self.viewport.height());
+            let clip = intersection(viewport, rect);
+            let previous_clip = self.clip;
+            let previous_overlay = self.overlay_clip;
+            self.clip = clip;
+            self.overlay_clip = Some(clip);
+            self.emit_node(
+                unit.node,
+                origin,
+                content_origin,
+                None,
+                shaper,
+                scene,
+                SceneLayer::Overlay,
+            )?;
+            self.clip = previous_clip;
+            self.overlay_clip = previous_overlay;
+            if let Some(element) = scene
+                .elements
+                .iter_mut()
+                .find(|element| element.id() == unit.id)
+            {
+                element.set_placement(placement);
+            }
+        } else {
+            let deferred = pending.get(&unit.id).ok_or_else(|| SceneError::Layout {
+                message: String::from("a promoted overlay root was not deferred by page emission"),
+            })?;
+            self.emit_node(
+                deferred.node,
+                deferred.origin,
+                deferred.content_origin,
+                deferred.parent,
+                shaper,
+                scene,
+                SceneLayer::Overlay,
+            )?;
+        }
+        for child in unit.children {
+            self.emit_unit(child, pending, shaper, scene, overlay_nodes)?;
+        }
+        Ok(())
+    }
+
+    /// 解析 overlay 的锚点矩形：虚拟点是零尺寸矩形，关系锚点读取已发射
+    /// 元素的最终场景矩形。目标不在场景里是显式错误。
+    fn resolve_anchor(
+        &self,
+        spec: &OverlaySpec,
+        scene: &Scene,
+    ) -> Result<Option<Rect>, SceneError> {
+        if let Some(point) = spec.point {
+            return Ok(Some(Rect::new(point.x, point.y, 0.0, 0.0)));
+        }
+        if let Some(anchor) = spec.anchor {
+            return scene
+                .node(anchor)
+                .map(|element| Some(element.rect()))
+                .ok_or(SceneError::MissingAnchor {
+                    node: spec.node,
+                    anchor,
+                });
+        }
+        Ok(None)
+    }
+
+    /// 独立测量并放置一个 overlay 根，返回最终矩形、解析结果与重算节点数。
+    ///
+    /// 测量把放置阶段给出的最大宽高写入 Taffy `max_size`；每次构建先回到
+    /// 声明样式再测量，避免上一次的放置限制泄漏到下一次。
+    fn place_overlay(
+        &mut self,
+        root: TaffyNodeId,
+        spec: &OverlaySpec,
+        anchor: Option<Rect>,
+        shaper: &mut TextShaper,
+    ) -> Result<(Rect, ResolvedPlacement, u64), SceneError> {
+        let layout = &mut *self.layout;
+        let base = layout
+            .meta
+            .get(&root)
+            .and_then(|meta| meta.style.clone())
+            .ok_or_else(|| SceneError::Layout {
+                message: String::from("an overlay root has no declared layout style"),
+            })?;
+        let viewport = self.viewport;
+        let (rect, placement) = {
+            let tree = &mut layout.tree;
+            place(spec, anchor, viewport, |cap_width, cap_height| {
+                let mut style = base.clone();
+                if let Some(cap) = cap_width {
+                    style.max_size.width = cap_max_size(style.max_size.width, cap);
+                }
+                if let Some(cap) = cap_height {
+                    style.max_size.height = cap_max_size(style.max_size.height, cap);
+                }
+                if tree.style(root).map_err(layout_error)? != &style {
+                    tree.set_style(root, style).map_err(layout_error)?;
+                }
+                tree.compute_layout_with_measure(
+                    root,
+                    TaffySize {
+                        width: AvailableSpace::MaxContent,
+                        height: AvailableSpace::MaxContent,
+                    },
+                    |inputs, _node, context, style| measure_leaf(shaper, inputs, context, style),
+                )
+                .map_err(layout_error)?;
+                let size = tree.layout(root).map_err(layout_error)?.size;
+                Ok((size.width, size.height))
+            })?
+        };
+        let nodes = count_nodes(&self.layout.tree, root);
+        Ok((rect, placement, nodes))
+    }
+}
+
+/// 两个矩形的交集；不相交时宽度或高度为 0。
+fn intersection(left: Rect, right: Rect) -> Rect {
+    let x = left.x.max(right.x);
+    let y = left.y.max(right.y);
+    let right_edge = left.right().min(right.right());
+    let bottom_edge = left.bottom().min(right.bottom());
+    Rect::new(x, y, (right_edge - x).max(0.0), (bottom_edge - y).max(0.0))
+}
+
+/// 把 Taffy 的最大尺寸限制到 `cap`；已有的更小长度上限保持不变。
+fn cap_max_size(value: LengthPercentageAuto, cap: f32) -> LengthPercentageAuto {
+    match value.expand() {
+        ExpandedLengthPercentageAuto::Length(length) if length <= cap => value,
+        _ => LengthPercentageAuto::length(cap),
     }
 }
 

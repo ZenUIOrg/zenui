@@ -3,7 +3,15 @@ use std::collections::HashSet;
 use super::*;
 
 /// 当前 intrinsic 标签，按登记表顺序。
-const CURRENT_INTRINSICS: &[&str] = &["view", "form", "text", "button", "checkbox", "text-input"];
+const CURRENT_INTRINSICS: &[&str] = &[
+    "view",
+    "form",
+    "text",
+    "button",
+    "checkbox",
+    "text-input",
+    "overlay",
+];
 
 /// 本战役要求登记的角色。
 const REQUIRED_ROLES: &[&str] = &[
@@ -73,6 +81,17 @@ const SEMANTIC_ATTRS: &[&str] = &[
     "controls",
     "active-descendant",
     "anchor",
+];
+
+/// `overlay` intrinsic 的数据放置键。
+const OVERLAY_ATTRS: &[&str] = &[
+    "open",
+    "side",
+    "align",
+    "offset",
+    "collision",
+    "anchor-x",
+    "anchor-y",
 ];
 
 /// `view!` 当前登记的事件名，按登记表顺序。
@@ -194,6 +213,7 @@ fn role_names_are_unique_and_round_trip() {
 fn current_and_semantic_attributes_are_registered() {
     let mut expected = CURRENT_ATTRS.to_vec();
     expected.extend(SEMANTIC_ATTRS);
+    expected.extend(OVERLAY_ATTRS);
     assert_eq!(names_of(ATTR_KEYS), expected);
     for entry in ATTR_KEYS {
         assert_eq!(AttrKey::from_name(entry.name()), Ok(entry.value()));
@@ -204,7 +224,20 @@ fn current_and_semantic_attributes_are_registered() {
 
 #[test]
 fn data_and_semantic_attribute_keys_partition_the_registry() {
-    let data = ["value", "checked", "disabled", "id", "type"];
+    let data = [
+        "value",
+        "checked",
+        "disabled",
+        "id",
+        "type",
+        "open",
+        "side",
+        "align",
+        "offset",
+        "collision",
+        "anchor-x",
+        "anchor-y",
+    ];
     let semantic = [
         "role",
         "label",
@@ -294,6 +327,21 @@ fn unknown_names_report_their_domain_and_text() {
             EventKey::from_name("paste").expect_err("unknown event"),
             "unknown event `paste`",
         ),
+        (
+            VocabularyKind::PlacementSide,
+            PlacementSide::from_name("middle").expect_err("unknown side"),
+            "unknown placement side `middle`",
+        ),
+        (
+            VocabularyKind::PlacementAlign,
+            PlacementAlign::from_name("middle").expect_err("unknown align"),
+            "unknown placement align `middle`",
+        ),
+        (
+            VocabularyKind::CollisionPolicy,
+            CollisionPolicy::from_name("slide").expect_err("unknown policy"),
+            "unknown collision policy `slide`",
+        ),
     ];
     for (kind, error, message) in cases {
         assert_eq!(error.kind(), kind);
@@ -312,6 +360,26 @@ fn lookup_is_case_sensitive_and_rejects_empty_names() {
     assert!(Role::from_name("Dialog").is_err());
     assert!(AttrKey::from_name("VALUE").is_err());
     assert!(EventKey::from_name("Click").is_err());
+    assert!(PlacementSide::from_name("Bottom").is_err());
+    assert!(PlacementAlign::from_name("Center").is_err());
+}
+
+#[test]
+fn placement_vocabulary_round_trips_and_sides_flip() {
+    for entry in PLACEMENT_SIDES {
+        assert_eq!(PlacementSide::from_name(entry.name()), Ok(entry.value()));
+        assert_eq!(entry.value().name(), entry.name());
+        assert_eq!(entry.value().opposite().opposite(), entry.value());
+    }
+    for entry in PLACEMENT_ALIGNS {
+        assert_eq!(PlacementAlign::from_name(entry.name()), Ok(entry.value()));
+        assert_eq!(entry.value().name(), entry.name());
+    }
+    for entry in COLLISION_POLICIES {
+        assert_eq!(CollisionPolicy::from_name(entry.name()), Ok(entry.value()));
+        assert_eq!(entry.value().name(), entry.name());
+    }
+    assert!(CollisionPolicy::default() == CollisionPolicy::Flip);
 }
 
 #[test]
@@ -327,9 +395,12 @@ fn registry_iteration_is_deterministic_and_non_empty() {
     let first = names_of(ROLES);
     let second = names_of(ROLES);
     assert_eq!(first, second);
-    assert_eq!(INTRINSICS.len(), 6);
+    assert_eq!(INTRINSICS.len(), CURRENT_INTRINSICS.len());
     assert_eq!(ROLES.len(), REQUIRED_ROLES.len() + 2);
-    assert_eq!(ATTR_KEYS.len(), CURRENT_ATTRS.len() + SEMANTIC_ATTRS.len());
+    assert_eq!(
+        ATTR_KEYS.len(),
+        CURRENT_ATTRS.len() + SEMANTIC_ATTRS.len() + OVERLAY_ATTRS.len()
+    );
     assert_eq!(EVENT_KEYS.len(), CURRENT_EVENTS.len());
     assert!(!names_of(ATTR_KEYS).is_empty());
     assert!(!names_of(EVENT_KEYS).is_empty());
