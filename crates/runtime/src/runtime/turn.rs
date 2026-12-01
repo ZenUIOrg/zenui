@@ -6,16 +6,24 @@
 use super::*;
 
 impl TurnOutcome {
+    /// 处理器是否消费了事件；消费停止后续捕获/冒泡阶段与全部默认动作。
+    ///
+    /// 它不表示模型事务是否成功，后者由 [`TurnReport::errors`] 表达。
     pub const fn consumed(self) -> bool {
         self.consumed
     }
 
+    /// 处理器是否请求阻止默认动作；只跳过默认，不停止事件传播。
     pub const fn prevent_default(self) -> bool {
         self.prevent_default
     }
 }
 
 impl TurnBudget {
+    /// 默认预算：处理器 1024、窗口/会话请求 64、结构/焦点结算 8 轮。
+    ///
+    /// 超限后不再运行用户处理器或接受请求，已执行写入保留，turn 报告记录
+    /// [`TurnError::BudgetExceeded`]。
     pub const DEFAULT: Self = Self {
         handlers: 1024,
         window_requests: 64,
@@ -89,14 +97,21 @@ impl fmt::Display for TurnError {
 impl std::error::Error for TurnError {}
 
 impl TurnReport {
+    /// 本 turn 的 flow 结果；宿主据此决定是否执行原生默认动作。
     pub const fn outcome(&self) -> TurnOutcome {
         self.outcome
     }
 
+    /// 本 turn 遇到的错误，按发生顺序。
+    ///
+    /// 这是 turn 的唯一错误通道：元素/窗口/焦点/组合处理器、factory、flush、
+    /// 结构写入拒绝、绑定读取失败与预算超限都进入这里；入口返回的 typed
+    /// 错误只表达目标级拒绝。一次多树 flush 的每棵失败树都在其中。
     pub fn errors(&self) -> &[TurnError] {
         &self.errors
     }
 
+    /// 本 turn 是否没有错误。
     pub fn is_ok(&self) -> bool {
         self.errors.is_empty()
     }

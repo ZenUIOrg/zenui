@@ -156,7 +156,9 @@ pub enum MenuStateError {
     Stale,
     /// 回调尝试了只读作用域禁止的操作。
     Context {
+        /// 被拒绝的操作名。
         operation: &'static str,
+        /// 拒绝发生时的阶段。
         phase: Phase,
     },
     /// 回调尝试提交 Store 事务。
