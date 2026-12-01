@@ -27,6 +27,7 @@
     "revision_advanced": 1,
     "scene_builds": 2,
     "scene_elements": 128,
+    "snapshot_nodes_copied": 16,
     "snapshot_nodes_rebuilt": 32,
     "snapshot_roots_built": 1
   },

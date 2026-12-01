@@ -26,6 +26,7 @@
     "mounted_nodes_growth": 0,
     "revision_advanced": 0,
     "scene_builds": 0,
+    "snapshot_nodes_copied": 0,
     "snapshot_nodes_rebuilt": 0,
     "snapshot_roots_built": 0
   },

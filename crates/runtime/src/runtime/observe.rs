@@ -352,32 +352,29 @@ impl State {
         {
             return Some(cached.clone());
         }
-        self.presentation_builds
-            .set(self.presentation_builds.get().wrapping_add(1));
-        let mut roots = Vec::new();
-        collect_snapshot(self, &tree.nodes, &mut roots);
-        let mut row_bands = Vec::new();
-        collect_row_bands(self, &tree.nodes, &mut row_bands);
-        let focus = self
-            .presented_focus_in(key)
-            .map(|element| self.elements[element].id);
-        let snapshot =
-            PresentationSnapshot::new(roots, focus, self.appearance, row_bands, tree.revision);
-        *tree.snapshot.borrow_mut() = Some(snapshot.clone());
-        Some(snapshot)
+        self.build_snapshot(key)
     }
 
     /// 发布当前快照及相对上次成功发布的累计 delta。
     ///
     /// 发布基线按树保存；隐藏窗口在 hide 时清空，重新显示后的首次发布是
-    /// 完整根（`delta == None`）。读取快照本身不发布，也不推进基线。
+    /// 完整根（`delta == None`）。构建记录只在它的基线就是已发布根时
+    /// 可用；跳过的发布或重新显示的窗口按完整根发布。读取快照本身不发布，
+    /// 也不推进基线。
     pub(super) fn presentation_update(&self, key: TreeSlot) -> Option<PresentationUpdate> {
         let tree = self.tree(key)?;
         let snapshot = self.snapshot(key)?;
         let previous = tree.published.borrow().clone();
-        let delta = previous
-            .as_ref()
-            .and_then(|previous| PresentationDelta::between(previous, &snapshot));
+        let built = self.built_snapshot_delta(key);
+        let delta = match (&previous, built) {
+            (Some(previous), Some(delta))
+                if previous.revision() == delta.from_revision()
+                    && snapshot.revision() == delta.to_revision() =>
+            {
+                Some(delta)
+            }
+            _ => None,
+        };
         *tree.published.borrow_mut() = Some(snapshot.clone());
         Some(PresentationUpdate::new(snapshot, delta))
     }
@@ -590,6 +587,19 @@ impl Runtime {
     /// 共享根、不计数。用于验证滚动与指针输入不重建快照。
     pub fn presentation_builds(&self) -> u64 {
         self.state.borrow().presentation_builds.get()
+    }
+
+    /// 快照路径复制新分配的元素与文本节点累计数；完整根记全部节点。
+    ///
+    /// 这是构建成本，不是 delta 范围：`snapshot_nodes_rebuilt` 仍统计
+    /// changed + inserted。
+    pub fn snapshot_nodes_copied(&self) -> u64 {
+        self.state.borrow().snapshot_nodes_copied.get()
+    }
+
+    /// 快照构建中以共享句柄挂接、未复制的子树根累计数；趋势与 soak 观察。
+    pub fn snapshot_subtrees_reused(&self) -> u64 {
+        self.state.borrow().snapshot_subtrees_reused.get()
     }
 
     /// label 对应的文本输入当前的本地 caret 字符偏移。
@@ -1067,60 +1077,6 @@ pub(super) fn collect_focusable(state: &State, nodes: &[MountedNode], order: &mu
             }
         }
     }
-}
-
-/// 只复制已提交的文本、属性值与本地编辑状态；不重新求值 slot，也不改变任何界面状态。
-pub(super) fn collect_snapshot(state: &State, nodes: &[MountedNode], out: &mut Vec<SnapshotNode>) {
-    for node in nodes {
-        match node {
-            MountedNode::Text(payload) => {
-                let key = PresentationKey::from_node(state.nodes.text(*payload).node);
-                out.push(SnapshotNode::Text(SnapshotText::new(
-                    key,
-                    state.text_value(*payload),
-                )));
-            }
-            MountedNode::Element(id) => collect_element(state, *id, out),
-            MountedNode::Component(id) => {
-                collect_snapshot(state, &state.components[*id].children, out);
-            }
-            MountedNode::Show(payload) => {
-                let show = state.nodes.show(*payload);
-                if let Some(branch) = &show.active {
-                    collect_snapshot(state, &branch.children, out);
-                }
-            }
-            MountedNode::For(payload) => {
-                let for_node = state.nodes.for_node(*payload);
-                if let Some((top, _)) = for_node.spacers {
-                    collect_element(state, top, out);
-                }
-                for key in &for_node.order {
-                    if let Some(item) = for_node.items.get(key) {
-                        collect_snapshot(state, &item.children, out);
-                    }
-                }
-                if let Some((_, bottom)) = for_node.spacers {
-                    collect_element(state, bottom, out);
-                }
-            }
-        }
-    }
-}
-
-pub(super) fn collect_element(state: &State, id: usize, out: &mut Vec<SnapshotNode>) {
-    let element = &state.elements[id];
-    let mut children = Vec::new();
-    collect_snapshot(state, &element.children, &mut children);
-    out.push(SnapshotNode::Element(SnapshotElement::new(
-        element.id,
-        state.element_tag(id),
-        snapshot_attrs(state, id),
-        snapshot_styles(state, id),
-        snapshot_edit(state.element_local(id)),
-        state.element_semantics(id),
-        children,
-    )));
 }
 
 /// 收集窗口化 For 的行带元数据；窗口外行没有节点，几何全靠这条记录定位。

@@ -74,6 +74,7 @@ mod menu;
 mod mount;
 mod observe;
 mod session;
+mod snapshot;
 mod state;
 mod task;
 mod text;
@@ -857,6 +858,15 @@ pub(crate) struct State {
     window_revision: u64,
     /// 已构建的 presentation snapshot 次数；宿主与基准用它验证滚动不重建快照。
     presentation_builds: Cell<u64>,
+    /// 路径复制新分配的元素与文本节点数；完整根记全部节点。
+    pub(crate) snapshot_nodes_copied: Cell<u64>,
+    /// 以共享引用挂接、未复制的子树根数；趋势与 soak 观察，不是上限。
+    pub(crate) snapshot_subtrees_reused: Cell<u64>,
+    /// 每树待反映到快照的已提交变化与构建基线。
+    ///
+    /// 树在刷新期间被临时取出，因此与 `dirty_trees` 一样保存在树外；节点
+    /// 自身的缓存保存在节点槽位里，跨 `take_tree` 仍然有效。
+    pub(crate) snapshot_track: RefCell<snapshot::SnapshotTrack>,
     /// 宿主为窗口化 For 声明的行窗口，按行带键索引。
     row_windows: BTreeMap<u64, RowWindow>,
     /// 每个 For owner 拥有的行带键；owner 释放时一并丢弃请求。

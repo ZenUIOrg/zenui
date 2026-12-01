@@ -312,16 +312,13 @@ impl PresentationSnapshot {
     ///
     /// 性能门禁用它区分“重建一个快照根”和“重建了更多节点”。
     pub fn node_count(&self) -> usize {
-        fn count(nodes: &[SnapshotNode]) -> usize {
-            nodes
-                .iter()
-                .map(|node| match node {
-                    SnapshotNode::Element(element) => 1 + count(&element.children),
-                    SnapshotNode::Text(_) => 1,
-                })
-                .sum()
+        fn count(node: &SnapshotNode) -> usize {
+            match node {
+                SnapshotNode::Element(element) => 1 + element.children().map(count).sum::<usize>(),
+                SnapshotNode::Text(_) => 1,
+            }
         }
-        count(&self.root.roots)
+        self.root.roots.iter().map(count).sum()
     }
 
     /// 当前焦点元素；没有可聚焦的已提交目标时为 `None`。
@@ -336,16 +333,10 @@ impl PresentationSnapshot {
 
     /// 先序遍历全部已提交元素。
     pub fn elements(&self) -> impl Iterator<Item = &SnapshotElement> {
-        let mut stack: Vec<&SnapshotNode> = self.root.roots.iter().rev().collect();
-        std::iter::from_fn(move || {
-            while let Some(node) = stack.pop() {
-                if let SnapshotNode::Element(element) = node {
-                    stack.extend(element.children.iter().rev());
-                    return Some(element);
-                }
-            }
-            None
-        })
+        ElementsIter {
+            roots: self.root.roots.iter(),
+            stack: Vec::new(),
+        }
     }
 
     /// 按 Node ID 查找已提交元素。
@@ -449,7 +440,42 @@ impl PresentationDelta {
         self.row_bands_changed
     }
 
+    /// runtime 专用：由路径复制构建记录装配 delta。
+    ///
+    /// 集合保持稳定顺序（升序 key），构建器只记录键，不复制旧值或父链。
+    /// 调用方只在能安全累计时调用：顶层根 key 序列变化或不完整变更集必须
+    /// 发布完整根，而不是一个漏项的 delta。
+    #[doc(hidden)]
+    #[expect(clippy::too_many_arguments)]
+    pub fn from_build(
+        from_revision: u64,
+        to_revision: u64,
+        changed: Vec<PresentationKey>,
+        inserted: Vec<PresentationKey>,
+        removed: Vec<PresentationKey>,
+        removed_subtrees: Vec<PresentationKey>,
+        layout_roots: Vec<PresentationKey>,
+        focus_changed: bool,
+        appearance_changed: bool,
+        row_bands_changed: bool,
+    ) -> Self {
+        Self {
+            from_revision,
+            to_revision,
+            changed,
+            inserted,
+            removed,
+            removed_subtrees,
+            layout_roots,
+            focus_changed,
+            appearance_changed,
+            row_bands_changed,
+        }
+    }
+
     /// 计算两棵已发布根之间的累计变化；revision 相同则没有新 delta。
+    ///
+    /// 这是等价性测试使用的全量参考实现；runtime 的发布路径改用构建记录。
     #[doc(hidden)]
     pub fn between(
         previous: &PresentationSnapshot,
@@ -611,9 +637,9 @@ impl<'a> SnapshotIndex<'a> {
         self.parents.insert(key, parent);
         if let SnapshotNode::Element(element) = node {
             let children: Vec<PresentationKey> =
-                element.children.iter().map(SnapshotNode::key).collect();
+                element.children().map(SnapshotNode::key).collect();
             self.children.insert(key, children);
-            for child in &element.children {
+            for child in element.children() {
                 self.collect(child, Some(key));
             }
         }
@@ -653,6 +679,203 @@ fn shallow_changed(left: &SnapshotNode, right: &SnapshotNode) -> bool {
         }
         (SnapshotNode::Text(left), SnapshotNode::Text(right)) => left.text != right.text,
         _ => true,
+    }
+}
+
+/// 子节点持久序列的块大小。
+///
+/// 只影响路径复制的复制成本，不是公共契约：替换一个子节点最多复制它所在
+/// 的块和块指针路径，不复制未变化的兄弟子树。
+const CHILD_CHUNK: usize = 16;
+
+/// 一个节点的共享句柄；块内与节点缓存都保存它。
+type NodeHandle = Arc<SnapshotNode>;
+
+/// 一个节点块；除末块外固定 `CHILD_CHUNK` 个句柄。
+type NodeChunk = Arc<[NodeHandle]>;
+
+/// 子节点序列的块数组。
+type ChunkList = Arc<[NodeChunk]>;
+
+/// 已提交元素的子节点持久序列。
+///
+/// 块与节点句柄都经 `Arc` 共享：路径复制替换一个子节点时只重建该子节点
+/// 所在的块，未变化的块沿用它原来的 `Arc`，连接块指针的外层序列按块数
+/// 复制。序列长度由块数推出（除末块外每块定长），不需要额外计数字段。
+/// 序列不可变，旧快照根持有的句柄始终有效。
+#[doc(hidden)]
+#[derive(Clone, Default)]
+pub struct SnapshotChildren {
+    /// 块数组；空序列不分配。
+    chunks: Option<ChunkList>,
+}
+
+impl SnapshotChildren {
+    /// 子节点数。
+    pub fn len(&self) -> usize {
+        let Some(chunks) = self.chunks.as_deref() else {
+            return 0;
+        };
+        let last = chunks.last().map_or(0, |chunk| chunk.len());
+        chunks.len().saturating_sub(1) * CHILD_CHUNK + last
+    }
+
+    /// 是否没有子节点。
+    pub fn is_empty(&self) -> bool {
+        self.chunks.is_none()
+    }
+
+    /// 按呈现顺序迭代子节点。
+    pub fn iter(&self) -> ChildrenIter<'_> {
+        ChildrenIter {
+            chunks: self.chunks.as_deref().unwrap_or_default().iter(),
+            nodes: [].iter(),
+        }
+    }
+
+    /// 由已有句柄装配序列；与 `previous` 共享未变化的块。
+    ///
+    /// 整段句柄都未变化时直接共享 `previous` 的整个序列；否则逐块比较，
+    /// 相同块沿用旧 `Arc`。块按位置对齐，因此同位置替换只重建一个块，
+    /// 插入/删除会让后续块重新分块——结构变化允许比路径复制更大的复制量。
+    #[doc(hidden)]
+    pub fn rebuild(previous: Option<&Self>, nodes: Vec<NodeHandle>) -> Self {
+        if nodes.is_empty() {
+            return Self::default();
+        }
+        if let Some(previous) = previous
+            && previous.len() == nodes.len()
+            && previous
+                .chunks
+                .as_deref()
+                .is_some_and(|chunks| chunks_are_shared(chunks, &nodes))
+        {
+            return previous.clone();
+        }
+        let old_chunks = previous.and_then(|previous| previous.chunks.as_deref());
+        let mut chunks: Vec<NodeChunk> = Vec::with_capacity(nodes.len().div_ceil(CHILD_CHUNK));
+        for (index, window) in nodes.chunks(CHILD_CHUNK).enumerate() {
+            match old_chunks.and_then(|chunks| chunks.get(index)) {
+                Some(old) if chunk_is_shared(old, window) => {
+                    chunks.push(Arc::clone(old));
+                }
+                _ => chunks.push(Arc::from(window.to_vec())),
+            }
+        }
+        Self {
+            chunks: Some(Arc::from(chunks.into_boxed_slice())),
+        }
+    }
+
+    /// 由独占节点装配序列；每个节点得到自己的共享句柄。
+    #[doc(hidden)]
+    pub fn from_nodes(nodes: Vec<SnapshotNode>) -> Self {
+        let handles = nodes.into_iter().map(Arc::new).collect();
+        Self::rebuild(None, handles)
+    }
+
+    /// 两个序列是否共享全部块（含外层数组）。
+    fn shares_with(&self, other: &Self) -> bool {
+        match (self.chunks.as_deref(), other.chunks.as_deref()) {
+            (None, None) => true,
+            (Some(left), Some(right)) => {
+                Arc::ptr_eq(
+                    self.chunks.as_ref().expect("left sequence is present"),
+                    other.chunks.as_ref().expect("right sequence is present"),
+                ) || (left.len() == right.len()
+                    && left
+                        .iter()
+                        .zip(right.iter())
+                        .all(|(left, right)| Arc::ptr_eq(left, right)))
+            }
+            _ => false,
+        }
+    }
+}
+
+/// 按块顺序遍历子节点；不分配中间集合。
+#[doc(hidden)]
+pub struct ChildrenIter<'a> {
+    chunks: std::slice::Iter<'a, NodeChunk>,
+    nodes: std::slice::Iter<'a, NodeHandle>,
+}
+
+impl<'a> Iterator for ChildrenIter<'a> {
+    type Item = &'a SnapshotNode;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        loop {
+            if let Some(node) = self.nodes.next() {
+                return Some(node);
+            }
+            self.nodes = self.chunks.next()?.iter();
+        }
+    }
+}
+
+/// 先序遍历快照元素的迭代器；只在元素处下钻。
+struct ElementsIter<'a> {
+    roots: std::slice::Iter<'a, SnapshotNode>,
+    stack: Vec<ChildrenIter<'a>>,
+}
+
+impl<'a> Iterator for ElementsIter<'a> {
+    type Item = &'a SnapshotElement;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        loop {
+            if let Some(iter) = self.stack.last_mut() {
+                match iter.next() {
+                    Some(SnapshotNode::Element(element)) => {
+                        self.stack.push(element.children.iter());
+                        return Some(element);
+                    }
+                    Some(SnapshotNode::Text(_)) => {}
+                    None => {
+                        self.stack.pop();
+                    }
+                }
+                continue;
+            }
+            match self.roots.next()? {
+                SnapshotNode::Element(element) => {
+                    self.stack.push(element.children.iter());
+                    return Some(element);
+                }
+                SnapshotNode::Text(_) => {}
+            }
+        }
+    }
+}
+
+/// 新序列的每个块都与旧块共享同一批节点句柄。
+fn chunks_are_shared(old: &[NodeChunk], nodes: &[NodeHandle]) -> bool {
+    old.len() == nodes.len().div_ceil(CHILD_CHUNK)
+        && old
+            .iter()
+            .zip(nodes.chunks(CHILD_CHUNK))
+            .all(|(old, window)| chunk_is_shared(old, window))
+}
+
+fn chunk_is_shared(old: &[NodeHandle], window: &[NodeHandle]) -> bool {
+    old.len() == window.len()
+        && old
+            .iter()
+            .zip(window)
+            .all(|(old, node)| Arc::ptr_eq(old, node))
+}
+
+impl PartialEq for SnapshotChildren {
+    fn eq(&self, other: &Self) -> bool {
+        self.len() == other.len() && self.iter().eq(other.iter())
+    }
+}
+
+impl Eq for SnapshotChildren {}
+
+impl fmt::Debug for SnapshotChildren {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_list().entries(self.iter()).finish()
     }
 }
 
@@ -706,17 +929,22 @@ impl SnapshotNode {
 }
 
 /// 一个已提交的文本节点：呈现身份与已提交文本内容。
+///
+/// 文本载荷以 `Arc<str>` 共享；文本变化只替换该节点及其祖先路径。
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SnapshotText {
     pub(crate) key: PresentationKey,
-    pub(crate) text: String,
+    pub(crate) text: Arc<str>,
 }
 
 impl SnapshotText {
     /// runtime 专用：构建一个已提交文本节点。
     #[doc(hidden)]
     pub fn new(key: PresentationKey, text: String) -> Self {
-        Self { key, text }
+        Self {
+            key,
+            text: Arc::from(text),
+        }
     }
 
     /// 跨快照稳定的呈现身份，用作布局与增量缓存键。
@@ -732,9 +960,9 @@ impl SnapshotText {
 
 /// 一个已提交元素：稳定身份、tag、呈现属性和已提交子节点顺序。
 ///
-/// 槽头落在 64–96 B 预算内（当前 96 B），见 [`SnapshotNode`] 的断言。`NodeId` 由 `NodeRef`
-/// 与 runtime 重建；attrs、children 以 boxed slice 持有，edit 只在文本
-/// 输入上分配。
+/// 槽头落在 64–96 B 预算内，见 [`SnapshotNode`] 的断言。`NodeId` 由 `NodeRef`
+/// 与 runtime 重建；attrs 以 boxed slice 持有，edit 只在文本输入上分配；
+/// children 是不可变持久序列，未变化的子序列跨 revision 共享。
 #[derive(Clone, PartialEq, Eq)]
 pub struct SnapshotElement {
     pub(crate) node: NodeRef,
@@ -744,7 +972,7 @@ pub struct SnapshotElement {
     pub(crate) styles: Cow<'static, [StyleDeclaration]>,
     pub(crate) edit: Option<Box<TextEditState>>,
     pub(crate) semantics: SnapshotSemantics,
-    pub(crate) children: Box<[SnapshotNode]>,
+    pub(crate) children: SnapshotChildren,
 }
 
 impl fmt::Debug for SnapshotElement {
@@ -759,6 +987,69 @@ impl fmt::Debug for SnapshotElement {
             .field("semantics", &self.semantics)
             .field("children", &self.children)
             .finish()
+    }
+}
+
+/// runtime 专用：一个元素的完整载荷；先在载荷层比较，再决定是否复用旧节点。
+#[doc(hidden)]
+#[derive(Clone, Debug)]
+pub struct SnapshotElementParts {
+    node: NodeRef,
+    runtime: u32,
+    tag: &'static str,
+    attrs: Box<[SnapshotAttr]>,
+    styles: Cow<'static, [StyleDeclaration]>,
+    edit: Option<Box<TextEditState>>,
+    semantics: SnapshotSemantics,
+}
+
+impl SnapshotElementParts {
+    /// runtime 专用：收集一个已提交元素的全部载荷字段。
+    #[doc(hidden)]
+    pub fn new(
+        id: NodeId,
+        tag: &'static str,
+        attrs: Vec<SnapshotAttr>,
+        styles: Cow<'static, [StyleDeclaration]>,
+        edit: Option<TextEditState>,
+        semantics: SnapshotSemantics,
+    ) -> Self {
+        Self {
+            node: id.node(),
+            runtime: id.runtime_id(),
+            tag,
+            attrs: attrs.into_boxed_slice(),
+            styles,
+            edit: edit.map(Box::new),
+            semantics,
+        }
+    }
+
+    /// 载荷内容是否与该元素相同。
+    #[doc(hidden)]
+    pub fn matches(&self, element: &SnapshotElement) -> bool {
+        self.node == element.node
+            && self.runtime == element.runtime
+            && self.tag == element.tag
+            && self.attrs == element.attrs
+            && self.styles == element.styles
+            && self.edit == element.edit
+            && self.semantics == element.semantics
+    }
+
+    /// runtime 专用：把载荷装配成元素；调用方负责子序列共享。
+    #[doc(hidden)]
+    pub fn into_element(self, children: SnapshotChildren) -> SnapshotElement {
+        SnapshotElement {
+            node: self.node,
+            runtime: self.runtime,
+            tag: self.tag,
+            attrs: self.attrs,
+            styles: self.styles,
+            edit: self.edit,
+            semantics: self.semantics,
+            children,
+        }
     }
 }
 
@@ -782,11 +1073,28 @@ impl SnapshotElement {
             styles,
             edit: edit.map(Box::new),
             semantics,
-            children: children.into_boxed_slice(),
+            children: SnapshotChildren::from_nodes(children),
         }
     }
 
-    /// 该元素的公开 ID。
+    /// runtime 专用：路径复制装配元素。
+    ///
+    /// 载荷与子序列都未变化时返回 `None`，调用方继续持有旧节点句柄；
+    /// 否则返回新装配的元素。
+    #[doc(hidden)]
+    pub fn rebuilt(
+        previous: &SnapshotElement,
+        parts: SnapshotElementParts,
+        children: SnapshotChildren,
+    ) -> Option<Self> {
+        if parts.matches(previous) && children.shares_with(&previous.children) {
+            None
+        } else {
+            Some(parts.into_element(children))
+        }
+    }
+
+    /// runtime 专用：该元素的公开 ID。
     pub const fn id(&self) -> NodeId {
         NodeId::mint(self.runtime, self.node)
     }
@@ -871,15 +1179,29 @@ impl SnapshotElement {
         self.edit.as_deref()
     }
 
-    /// 已提交子节点，保持呈现顺序。
-    pub fn children(&self) -> &[SnapshotNode] {
+    /// 直接子节点数。
+    pub fn child_count(&self) -> usize {
+        self.children.len()
+    }
+
+    /// 已提交子节点，按呈现顺序迭代。
+    ///
+    /// 子节点是持久序列而不是连续切片：未变化的子序列跨 revision 共享，
+    /// 消费方按顺序迭代，不能假设内存连续。
+    pub fn children(&self) -> impl Iterator<Item = &SnapshotNode> + '_ {
+        self.children.iter()
+    }
+
+    /// runtime 专用：该元素的子节点持久序列。
+    #[doc(hidden)]
+    pub fn children_sequence(&self) -> &SnapshotChildren {
         &self.children
     }
 
     /// 直接文本子节点的顺序拼接。
     pub fn text(&self) -> String {
         let mut text = String::new();
-        for child in &self.children {
+        for child in self.children() {
             if let SnapshotNode::Text(value) = child {
                 text.push_str(value.text());
             }
@@ -1151,7 +1473,7 @@ fn write_node(f: &mut fmt::Formatter<'_>, node: &SnapshotNode, depth: usize) -> 
                 }
             }
             writeln!(f)?;
-            for child in &element.children {
+            for child in element.children() {
                 write_node(f, child, depth + 1)?;
             }
             Ok(())
@@ -1162,11 +1484,12 @@ fn write_node(f: &mut fmt::Formatter<'_>, node: &SnapshotNode, depth: usize) -> 
 #[cfg(test)]
 mod tests {
     use std::borrow::Cow;
+    use std::sync::Arc;
 
     use super::{
         Appearance, NodeId, NodeRef, PresentationKey, PresentationSnapshot, SnapshotAction,
-        SnapshotActions, SnapshotAttr, SnapshotElement, SnapshotNode, SnapshotSemantics,
-        SnapshotText, SnapshotValue,
+        SnapshotActions, SnapshotAttr, SnapshotChildren, SnapshotElement, SnapshotElementParts,
+        SnapshotNode, SnapshotSemantics, SnapshotText, SnapshotValue,
     };
 
     fn element(semantics: SnapshotSemantics) -> SnapshotElement {
@@ -1278,11 +1601,10 @@ mod tests {
     }
 
     fn text_node(slot: u32, text: &str) -> SnapshotNode {
-        let node = NodeRef::new(slot, 1).expect("test node");
-        SnapshotNode::Text(SnapshotText {
-            key: PresentationKey::from_node(node),
-            text: text.to_owned(),
-        })
+        SnapshotNode::Text(SnapshotText::new(
+            PresentationKey::from_node(NodeRef::new(slot, 1).expect("test node")),
+            text.to_owned(),
+        ))
     }
 
     fn snapshot(revision: u64, text: &str) -> PresentationSnapshot {
@@ -1335,7 +1657,122 @@ mod tests {
             std::mem::size_of::<SnapshotElement>() <= header,
             "the element variant defines the header size"
         );
-        assert_eq!(std::mem::size_of::<SnapshotText>(), 32);
+        assert_eq!(std::mem::size_of::<SnapshotText>(), 24);
+    }
+
+    #[test]
+    fn child_sequences_iterate_in_order_and_count_every_node() {
+        let children = vec![
+            SnapshotNode::Text(SnapshotText::new(
+                PresentationKey::from_node(NodeRef::new(10, 1).expect("node")),
+                String::from("left"),
+            )),
+            SnapshotNode::Element(SnapshotElement::new(
+                NodeId::mint(1, NodeRef::new(11, 1).expect("node")),
+                "view",
+                Vec::new(),
+                Cow::Borrowed(&[]),
+                None,
+                SnapshotSemantics::default(),
+                vec![SnapshotNode::Text(SnapshotText::new(
+                    PresentationKey::from_node(NodeRef::new(12, 1).expect("node")),
+                    String::from("nested"),
+                ))],
+            )),
+        ];
+        let element = SnapshotElement::new(
+            NodeId::mint(1, NodeRef::new(13, 1).expect("node")),
+            "view",
+            Vec::new(),
+            Cow::Borrowed(&[]),
+            None,
+            SnapshotSemantics::default(),
+            children.clone(),
+        );
+        assert_eq!(element.child_count(), 2);
+        assert_eq!(
+            element
+                .children()
+                .map(SnapshotNode::key)
+                .collect::<Vec<_>>(),
+            children.iter().map(SnapshotNode::key).collect::<Vec<_>>()
+        );
+        assert_eq!(element.text(), "left");
+        assert!(!element.children_sequence().is_empty());
+        assert_eq!(SnapshotChildren::default().len(), 0);
+        assert_eq!(SnapshotChildren::default().iter().count(), 0);
+    }
+
+    #[test]
+    fn rebuilding_a_child_sequence_shares_every_unaffected_chunk() {
+        let handles: Vec<Arc<SnapshotNode>> = (0..40)
+            .map(|slot| Arc::new(text_node(slot + 10, &format!("t{slot}"))))
+            .collect();
+        let first = SnapshotChildren::rebuild(None, handles.clone());
+        let mut changed = handles.clone();
+        let key = PresentationKey::from_node(NodeRef::new(99, 1).expect("node"));
+        changed[20] = Arc::new(SnapshotNode::Text(SnapshotText::new(
+            key,
+            String::from("changed"),
+        )));
+        let second = SnapshotChildren::rebuild(Some(&first), changed);
+        assert_eq!(second.len(), first.len());
+        let old_chunks = first.chunks.as_deref().expect("chunked children");
+        let new_chunks = second.chunks.as_deref().expect("chunked children");
+        assert!(Arc::ptr_eq(&old_chunks[0], &new_chunks[0]));
+        assert!(!Arc::ptr_eq(&old_chunks[1], &new_chunks[1]));
+        assert!(Arc::ptr_eq(&old_chunks[2], &new_chunks[2]));
+        assert_eq!(second.iter().nth(20).map(SnapshotNode::key), Some(key));
+        assert_eq!(
+            second.iter().nth(19).map(SnapshotNode::key),
+            Some(handles[19].key())
+        );
+
+        // 同一批句柄再次装配：整段序列（含外层数组）共享。
+        let again = SnapshotChildren::rebuild(Some(&first), handles);
+        assert_eq!(again, first);
+        assert!(matches!((&again.chunks, &first.chunks), (Some(a), Some(b)) if Arc::ptr_eq(a, b)));
+    }
+
+    #[test]
+    fn an_element_reuses_its_previous_node_when_payload_and_children_match() {
+        let old = SnapshotElement::new(
+            NodeId::mint(1, NodeRef::new(1, 1).expect("node")),
+            "view",
+            vec![SnapshotAttr {
+                name: "role",
+                value: SnapshotValue::Text(String::from("main")),
+            }],
+            Cow::Borrowed(&[]),
+            None,
+            SnapshotSemantics::default(),
+            vec![text_node(2, "child")],
+        );
+        let parts = SnapshotElementParts::new(
+            old.id(),
+            "view",
+            vec![SnapshotAttr {
+                name: "role",
+                value: SnapshotValue::Text(String::from("main")),
+            }],
+            Cow::Borrowed(&[]),
+            None,
+            SnapshotSemantics::default(),
+        );
+        let children = old.children_sequence().clone();
+        assert!(SnapshotElement::rebuilt(&old, parts, children).is_none());
+
+        let changed_parts = SnapshotElementParts::new(
+            old.id(),
+            "view",
+            Vec::new(),
+            Cow::Borrowed(&[]),
+            None,
+            SnapshotSemantics::default(),
+        );
+        let rebuilt = SnapshotElement::rebuilt(&old, changed_parts, SnapshotChildren::default());
+        assert!(rebuilt.is_some(), "a payload change produces a new element");
+        assert_ne!(rebuilt.unwrap(), old);
     }
 
     #[test]

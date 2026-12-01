@@ -329,6 +329,7 @@ fn intent_noop() -> PerfResult<Measurement> {
             ("changed_turns", 0),
             ("revision_advanced", 0),
             ("mounted_nodes_growth", 0),
+            ("snapshot_nodes_copied", 0),
             ("allocations", 192),
         ]),
         times_ns: samples.times_ns,
@@ -364,6 +365,7 @@ fn signal_equal_write() -> PerfResult<Measurement> {
             ("changed_turns", 0),
             ("revision_advanced", 0),
             ("mounted_nodes_growth", 0),
+            ("snapshot_nodes_copied", 0),
             ("allocations", 1000),
         ]),
         times_ns: samples.times_ns,
@@ -405,6 +407,7 @@ fn toggle_row_10k() -> PerfResult<Measurement> {
             ("revision_advanced", 1),
             ("mounted_nodes_growth", 0),
             ("scene_elements", 128),
+            ("snapshot_nodes_copied", 16),
             ("allocations", 3600),
         ]),
         times_ns: samples.times_ns,
@@ -450,6 +453,7 @@ fn typing_10k() -> PerfResult<Measurement> {
             ("revision_advanced", 1),
             ("mounted_nodes_growth", 0),
             ("scene_elements", 128),
+            ("snapshot_nodes_copied", 8),
             ("allocations", 2000),
         ]),
         times_ns: samples.times_ns,
@@ -482,6 +486,7 @@ fn scroll_10k_within_row() -> PerfResult<Measurement> {
             ("memo_recomputed", 0),
             ("scene_builds", 1),
             ("scene_elements", 128),
+            ("snapshot_nodes_copied", 0),
             ("allocations", 1200),
         ]),
         times_ns: samples.times_ns,
@@ -521,6 +526,7 @@ fn scroll_10k_cross_row() -> PerfResult<Measurement> {
             ("scene_builds", 2),
             ("revision_advanced", 1),
             ("scene_elements", 128),
+            ("snapshot_nodes_copied", 16),
             ("allocations", 1900),
         ]),
         times_ns: samples.times_ns,
@@ -577,6 +583,7 @@ fn theme_switch() -> PerfResult<Measurement> {
             ("bindings_evaluated", 0),
             ("memo_recomputed", 0),
             ("scene_elements", 32),
+            ("snapshot_nodes_copied", 0),
             ("allocations", 450),
         ]),
         times_ns: samples.times_ns,
@@ -625,6 +632,7 @@ fn multi_window_3() -> PerfResult<Measurement> {
             ("memo_recomputed", 4),
             ("layout_roots", 1),
             ("scene_elements", 16),
+            ("snapshot_nodes_copied", 8),
             ("allocations", 260),
         ]),
         times_ns: samples.times_ns,
@@ -778,6 +786,17 @@ fn memory_soak() -> PerfResult<Measurement> {
         memory.signal_memo_bytes as u64,
     );
     put(&mut counters, "owner_bytes", memory.owner_bytes as u64);
+    // 共享计数的累计值只作趋势：本负载在测量窗口内不发布快照。
+    put(
+        &mut counters,
+        "snapshot_nodes_copied",
+        harness.app.snapshot_nodes_copied(),
+    );
+    put(
+        &mut counters,
+        "snapshot_subtrees_reused",
+        harness.app.snapshot_subtrees_reused(),
+    );
 
     Ok(Measurement {
         counters,

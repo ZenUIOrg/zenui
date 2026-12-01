@@ -189,7 +189,7 @@ fn a_first_field_failure_leaves_text_empty_and_the_boolean_attr_absent() {
     let snapshot = app.presentation().expect("snapshot");
     let bound = snapshot.find_label("bound").expect("the bound element");
     assert!(
-        bound.children().iter().any(
+        bound.children().any(
             |child| matches!(child, SnapshotNode::Element(element) if element.tag() == "text")
         ),
         "a first text failure keeps the text element mounted"
