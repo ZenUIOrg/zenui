@@ -7,6 +7,7 @@
 
 use super::*;
 
+use crate::host::input::pointer_modifiers;
 use crate::host_id::to_anchor;
 
 use self::menus::{MenuError, NativeAccelerator, NativeMenu};
@@ -18,6 +19,68 @@ pub(crate) mod tray;
 
 /// `NIN_KEYSELECT`；windows crate 只生成了相邻的 `NIN_SELECT`。
 const NIN_KEYSELECT: u32 = NIN_SELECT + 1;
+
+/// 一次 `WM_CONTEXTMENU` 的调用方式。
+#[derive(Clone, Copy)]
+enum ContextMenuInvocation {
+    /// 鼠标右键：`lParam` 里的屏幕物理像素坐标。
+    Pointer { x: i32, y: i32 },
+    /// Shift+F10 或 Apps：没有指针位置，锚点由目标几何决定。
+    Keyboard,
+}
+
+impl ContextMenuInvocation {
+    /// 从 `WM_CONTEXTMENU` 的 `lParam` 解析调用方式；`(-1,-1)` 是键盘调用。
+    fn from_lparam(lparam: LPARAM) -> Self {
+        let x = (lparam.0 & 0xFFFF) as u16 as i16;
+        let y = ((lparam.0 >> 16) & 0xFFFF) as u16 as i16;
+        if (x, y) == (-1, -1) {
+            Self::Keyboard
+        } else {
+            Self::Pointer {
+                x: i32::from(x),
+                y: i32::from(y),
+            }
+        }
+    }
+
+    /// 窗口级回退菜单的锚点；保持既有语义：鼠标用原始屏幕点，键盘用客户区中心。
+    fn fallback_point(self, hwnd: HWND) -> (i32, i32) {
+        match self {
+            Self::Pointer { x, y } => (x, y),
+            Self::Keyboard => context_menu_point(hwnd, LPARAM(-1)),
+        }
+    }
+}
+
+/// 节点 contextmenu 派发的结果；宿主据此选择节点菜单、窗口级回退或不开菜单。
+enum NodeContextMenuDispatch {
+    /// 没有命中节点（空白/滚动条）或键盘调用没有焦点：不派发节点事件。
+    NotAttempted,
+    /// 事件已派发；报告决定请求与回退，键盘锚点来自目标几何。
+    Dispatched {
+        anchor: Option<(i32, i32)>,
+        report: ContextMenuReport,
+    },
+}
+
+/// 从窗口过程借出的一次菜单工作：presenter 与请求在菜单期间离开宿主。
+pub(super) struct ContextMenuWork {
+    pub(super) presenter: Box<dyn ContextMenuPresenter>,
+    pub(super) request: ContextMenuRequest,
+}
+
+/// 一次待展示的上下文菜单。
+enum ContextMenuPlan {
+    /// 节点处理器请求的菜单；选择命令以该节点为目标。
+    Node {
+        target: NodeId,
+        anchor: (i32, i32),
+        menu: MenuSpec,
+    },
+    /// 目录声明的窗口级回退菜单。
+    Window { point: (i32, i32), menu: MenuSpec },
+}
 
 /// 一个窗口的原生菜单栏与同一代快捷键表。
 ///
@@ -291,40 +354,218 @@ impl Host {
     }
 
     /// 从窗口过程借出一次上下文菜单工作；presenter 与请求在菜单期间离开宿主。
+    ///
+    /// 鼠标右键把屏幕点换算成场景逻辑坐标，命中当前场景的最上层节点后派发
+    /// 节点 contextmenu 事件；键盘调用（`(-1,-1)`）使用焦点节点。处理器请求
+    /// 的节点菜单优先于目录声明的窗口级回退菜单；事件被消费、跳过默认或
+    /// 处理器失败时不开任何菜单。没有 presenter 时连事件都不派发，保持隐藏
+    /// 宿主不产生只能被丢弃的请求与处理器副作用。
     pub(super) fn begin_context_menu(
         &mut self,
         hwnd: HWND,
         lparam: LPARAM,
-    ) -> Option<(Box<dyn ContextMenuPresenter>, ContextMenuRequest)> {
-        let key = self.key_for(hwnd)?;
-        let (ctx, close_requested) = {
-            let window = self.windows.get(key)?;
-            (window.ctx, window.close_requested)
+    ) -> Result<Option<ContextMenuWork>, HostError> {
+        let Some(key) = self.key_for(hwnd) else {
+            return Ok(None);
+        };
+        let Some((ctx, close_requested)) = self
+            .windows
+            .get(key)
+            .map(|window| (window.ctx, window.close_requested))
+        else {
+            return Ok(None);
         };
         if close_requested || !self.runtime.window_accepts_input(ctx) {
-            return None;
+            return Ok(None);
         }
-        let presenter = self.context_menu_presenter.take()?;
-        let Some(menu) = self.runtime.window_context_menu(ctx) else {
-            self.context_menu_presenter = Some(presenter);
-            return None;
+        if self.context_menu_presenter.is_none() {
+            return Ok(None);
+        }
+        let invocation = ContextMenuInvocation::from_lparam(lparam);
+        let Some(plan) = self.plan_context_menu(hwnd, key, ctx, invocation)? else {
+            return Ok(None);
+        };
+        let Some(presenter) = self.context_menu_presenter.take() else {
+            return Ok(None);
         };
         self.context_menu_active = true;
-        Some((
-            presenter,
-            ContextMenuRequest::new(ctx, to_anchor(hwnd), context_menu_point(hwnd, lparam), menu),
-        ))
+        let request = match plan {
+            ContextMenuPlan::Node {
+                target,
+                anchor,
+                menu,
+            } => ContextMenuRequest::for_node(ctx, to_anchor(hwnd), anchor, menu, target),
+            ContextMenuPlan::Window { point, menu } => {
+                ContextMenuRequest::new(ctx, to_anchor(hwnd), point, menu)
+            }
+        };
+        Ok(Some(ContextMenuWork { presenter, request }))
+    }
+
+    /// 决定这一次 `WM_CONTEXTMENU` 打开哪份菜单。
+    ///
+    /// 节点事件在窗口借用内派发，随后先结算处理器排队的窗口生命周期请求，
+    /// 再取走节点菜单请求：窗口已隐藏、关闭或目标已卸载时请求被丢弃，不回退
+    /// 到另一份菜单。没有请求时才按报告的 `allows_window_fallback` 决定目录
+    /// 声明的窗口级回退。
+    fn plan_context_menu(
+        &mut self,
+        hwnd: HWND,
+        key: &'static str,
+        ctx: WindowCtx,
+        invocation: ContextMenuInvocation,
+    ) -> Result<Option<ContextMenuPlan>, HostError> {
+        let outcome = self.with_window(key, |host, window| {
+            host.dispatch_node_context_menu(window, invocation)
+        })?;
+        let NodeContextMenuDispatch::Dispatched { anchor, report } = outcome else {
+            return Ok(self.window_fallback_plan(ctx, hwnd, invocation));
+        };
+        // 处理器可以排队隐藏或关闭；结算之后的窗口状态才决定请求是否仍可展示。
+        self.settle_requests()?;
+        if report.request_pending() {
+            return Ok(match self.runtime.take_context_menu_request(ctx) {
+                Ok(Some(request)) => {
+                    let anchor = match invocation {
+                        ContextMenuInvocation::Pointer { x, y } => (x, y),
+                        ContextMenuInvocation::Keyboard => {
+                            anchor.unwrap_or_else(|| invocation.fallback_point(hwnd))
+                        }
+                    };
+                    Some(ContextMenuPlan::Node {
+                        target: request.target(),
+                        anchor,
+                        menu: request.into_menu(),
+                    })
+                }
+                // 窗口已隐藏、关闭、挂起或 activation 被替换：请求被运行时丢弃。
+                Ok(None) => None,
+                // 目标在展示前被卸载：静默丢弃，不回退到标签、下标或相邻节点。
+                Err(ContextMenuError::InvalidTarget(_)) => None,
+                Err(error) => {
+                    // WrongRuntime/WrongPhase 只可能来自宿主自身错序；记录诊断并继续。
+                    self.note_window_diagnostic(
+                        key,
+                        format!("node context menu request was rejected: {error}"),
+                    );
+                    None
+                }
+            });
+        }
+        if report.allows_window_fallback() {
+            Ok(self.window_fallback_plan(ctx, hwnd, invocation))
+        } else {
+            // consume、prevent_default 或处理器错误抑制回退。
+            Ok(None)
+        }
+    }
+
+    /// 解析这一条 `WM_CONTEXTMENU` 的节点目标并派发一次 contextmenu 事件。
+    fn dispatch_node_context_menu(
+        &mut self,
+        window: &mut WindowHost,
+        invocation: ContextMenuInvocation,
+    ) -> Result<NodeContextMenuDispatch, HostError> {
+        // 右键命中必须使用当前滚动偏移与已提交树的场景，与其它输入一致。
+        self.refresh_input_scene(window)?;
+        let ctx = window.ctx;
+        let modifiers = pointer_modifiers();
+        let (target, position, anchor) = match invocation {
+            ContextMenuInvocation::Pointer { x, y } => {
+                let scale = window
+                    .scene
+                    .as_ref()
+                    .map_or(1.0, |scene| scene.viewport().scale());
+                let Some(point) = screen_to_client_point(window.hwnd(), x, y, scale) else {
+                    return Ok(NodeContextMenuDispatch::NotAttempted);
+                };
+                let hit = window.scene.as_ref().and_then(|scene| {
+                    // 覆盖层滚动条属于宿主 UI；落在它上面的右键回退到窗口级菜单。
+                    if scene.scrollbar().is_some_and(|bar| bar.hit(point)) {
+                        None
+                    } else {
+                        scene.hit_test(point)
+                    }
+                });
+                let Some(target) = hit else {
+                    return Ok(NodeContextMenuDispatch::NotAttempted);
+                };
+                (target, Some(point), None)
+            }
+            ContextMenuInvocation::Keyboard => {
+                let target = self
+                    .runtime
+                    .presentation_of(ctx)
+                    .map_err(HostError::Snapshot)?
+                    .focus();
+                let Some(target) = target else {
+                    return Ok(NodeContextMenuDispatch::NotAttempted);
+                };
+                // 键盘调用没有指针位置；锚点来自目标 caret 或元素边框的当前几何。
+                let anchor = window
+                    .scene
+                    .as_ref()
+                    .map(|scene| node_menu_anchor(scene, target, window.hwnd()));
+                (target, None, anchor)
+            }
+        };
+        // 场景几何使用 render 的 Point；runtime 事件使用 view 的逻辑坐标类型。
+        let position = position.map(|point| zenui_runtime::Point::new(point.x, point.y));
+        match self
+            .runtime
+            .dispatch_context_menu(ctx, target, position, modifiers)
+        {
+            Ok(report) => {
+                // 处理器错误进入报告；`allows_window_fallback` 已经计入这些错误。
+                self.surface_report(Some(ctx.key()), report.report());
+                let reveal = report.report().reveal().needs_reveal();
+                window.reveal_requested |= reveal;
+                window.paint_requested |= report.report().changed() || reveal;
+                Ok(NodeContextMenuDispatch::Dispatched { anchor, report })
+            }
+            // 目标在派发前失效是正常竞态：不展示节点菜单，回退由目录声明决定。
+            Err(
+                DispatchError::WrongKind { .. }
+                | DispatchError::Rejected { .. }
+                | DispatchError::Hidden(_)
+                | DispatchError::Suspended(_)
+                | DispatchError::StaleNode(_)
+                | DispatchError::TargetClosed,
+            ) => Ok(NodeContextMenuDispatch::NotAttempted),
+            Err(error) => Err(HostError::Input(error)),
+        }
+    }
+
+    /// 目录声明的窗口级回退菜单；没有声明或窗口已不再接受输入时不开菜单。
+    fn window_fallback_plan(
+        &self,
+        ctx: WindowCtx,
+        hwnd: HWND,
+        invocation: ContextMenuInvocation,
+    ) -> Option<ContextMenuPlan> {
+        // 处理器可以在这个 turn 里排队隐藏或关闭确认；结算后不再接受输入的
+        // 窗口不能打开回退菜单，与入口处的既有检查一致。
+        if !self.runtime.window_accepts_input(ctx) {
+            return None;
+        }
+        let menu = self.runtime.window_context_menu(ctx)?;
+        Some(ContextMenuPlan::Window {
+            point: invocation.fallback_point(hwnd),
+            menu,
+        })
     }
 
     /// 菜单关闭后归还 presenter，并在窗口仍然接受输入时派发一次选择。
     ///
     /// 弹窗期间 owner 被关闭、隐藏或进入关闭确认时，返回值被丢弃，不产生 stale
-    /// 命令。presenter 只能返回这个窗口声明过的命令 id；未声明的 id 是调用方
-    /// 错误，作为宿主错误上报。
+    /// 命令。`target` 是节点菜单的作用节点；窗口级回退菜单为 `None`。presenter
+    /// 只能返回这个窗口声明过的命令 id；未声明的 id 是调用方错误，作为宿主
+    /// 错误上报。
     pub(super) fn finish_context_menu(
         &mut self,
         presenter: Box<dyn ContextMenuPresenter>,
         window: WindowCtx,
+        target: Option<NodeId>,
         result: Result<Option<&'static str>, HostError>,
     ) -> Result<(), HostError> {
         self.context_menu_active = false;
@@ -335,17 +576,28 @@ impl Host {
         if !self.runtime.window_accepts_input(window) {
             return Ok(());
         }
-        self.dispatch_menu_command(window, id, CommandSource::ContextMenu)
+        self.dispatch_menu_command_on(window, id, CommandSource::ContextMenu, target)
     }
 
-    /// 派发菜单命令；窗口状态的竞态是正常交互结果，其余错误交给消息循环。
+    /// 派发窗口级菜单命令；窗口状态的竞态是正常交互结果，其余错误交给消息循环。
     pub(super) fn dispatch_menu_command(
         &mut self,
         window: WindowCtx,
         id: &'static str,
         source: CommandSource,
     ) -> Result<(), HostError> {
-        match self.runtime.dispatch_command(window, id, source) {
+        self.dispatch_menu_command_on(window, id, source, None)
+    }
+
+    /// 派发一次菜单命令，并携带上下文菜单的目标节点。
+    fn dispatch_menu_command_on(
+        &mut self,
+        window: WindowCtx,
+        id: &'static str,
+        source: CommandSource,
+        target: Option<NodeId>,
+    ) -> Result<(), HostError> {
+        match self.runtime.dispatch_command_on(window, id, source, target) {
             Ok(report) => {
                 self.surface_report(Some(window.key()), &report);
                 if report.reveal().needs_reveal()
@@ -355,7 +607,13 @@ impl Host {
                 }
                 Ok(())
             }
-            Err(CommandError::Stale | CommandError::Hidden | CommandError::Suspended) => Ok(()),
+            // 菜单打开期间目标行被卸载时，选择不能重定向到另一行；静默丢弃。
+            Err(
+                CommandError::Stale
+                | CommandError::Hidden
+                | CommandError::Suspended
+                | CommandError::InvalidTarget(_),
+            ) => Ok(()),
             Err(error) => Err(HostError::Command(error)),
         }
     }
@@ -598,6 +856,45 @@ fn context_menu_point(hwnd: HWND, lparam: LPARAM) -> (i32, i32) {
     // 安全：同一 HWND 的客户区坐标转屏幕坐标；失败时退回原点。
     if !unsafe { ClientToScreen(hwnd, &mut point) }.as_bool() {
         return (0, 0);
+    }
+    (point.x, point.y)
+}
+
+/// 屏幕物理坐标转场景逻辑坐标；`ScreenToClient` 失败时没有可命中点。
+fn screen_to_client_point(hwnd: HWND, x: i32, y: i32, scale: f32) -> Option<Point> {
+    let mut point = POINT { x, y };
+    // 安全：hwnd 由宿主持有；point 是本地值。
+    if !unsafe { ScreenToClient(hwnd, &mut point) }.as_bool() {
+        return None;
+    }
+    Some(Point::new(point.x as f32 / scale, point.y as f32 / scale))
+}
+
+/// 键盘调用的菜单锚点：目标 caret 的下沿，否则元素边框的下沿，换算到屏幕坐标。
+///
+/// 锚点必须落在目标附近，而不是客户区中心；目标不在场景里或坐标换算失败时
+/// 退回窗口级回退菜单既有的客户区中心。
+fn node_menu_anchor(scene: &Scene, target: NodeId, hwnd: HWND) -> (i32, i32) {
+    let logical = scene
+        .caret(target)
+        .map(|caret| (caret.x, caret.bottom()))
+        .or_else(|| {
+            scene.node(target).map(|element| {
+                let rect = element.rect();
+                (rect.x, rect.bottom())
+            })
+        });
+    let Some((x, y)) = logical else {
+        return context_menu_point(hwnd, LPARAM(-1));
+    };
+    let scale = scene.viewport().scale();
+    let mut point = POINT {
+        x: (x * scale).round() as i32,
+        y: (y * scale).round() as i32,
+    };
+    // 安全：hwnd 由宿主持有；point 是本地值。
+    if !unsafe { ClientToScreen(hwnd, &mut point) }.as_bool() {
+        return context_menu_point(hwnd, LPARAM(-1));
     }
     (point.x, point.y)
 }

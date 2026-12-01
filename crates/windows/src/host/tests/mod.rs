@@ -61,6 +61,7 @@ mod ime;
 mod input;
 mod lifecycle_window;
 mod menu_tray_dialog;
+mod node_context_menu;
 mod preferences;
 mod soak;
 mod support;
