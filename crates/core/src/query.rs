@@ -4,14 +4,23 @@ use std::sync::Arc;
 use crate::handle::RowKey;
 use crate::metrics::Counters;
 
+/// Todo 场景的经典行集过滤：按完成状态切分同一批行。
+///
+/// 三个值互斥且覆盖全部存活行；它们只区分完成状态，不表达应用自定义过滤
+/// （自定义过滤见 [`crate::model::FilterSpec`]）。
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Filter {
+    /// 全部存活行。
     All,
+    /// 未完成的行。
     Active,
+    /// 已完成的行。
     Completed,
 }
 
 impl Filter {
+    /// 稳定的 ASCII 标识（`"all"`/`"active"`/`"completed"`），用于 trace、
+    /// 快照与诊断输出。
     pub const fn as_str(self) -> &'static str {
         match self {
             Filter::All => "all",
@@ -20,6 +29,7 @@ impl Filter {
         }
     }
 
+    /// 判定完成状态为 `completed` 的行是否属于本过滤。
     pub const fn matches(self, completed: bool) -> bool {
         match self {
             Filter::All => true,
@@ -36,34 +46,45 @@ pub struct RowSet {
 }
 
 impl RowSet {
+    /// 按给定顺序包装一组业务键；顺序与去重由调用方负责。
+    ///
+    /// 输入缓冲被直接共享，不复制键；克隆集合同样共享这份缓冲。
     pub fn from_keys(keys: Vec<RowKey>) -> Self {
         Self {
             ids: Arc::from(keys.into_boxed_slice()),
         }
     }
 
+    /// 不持有任何键的空集合。
     pub fn empty() -> Self {
         Self {
             ids: Arc::from(Vec::new().into_boxed_slice()),
         }
     }
 
+    /// 集合中的键数。
     pub fn len(&self) -> usize {
         self.ids.len()
     }
 
+    /// 集合是否为空；等价于 `len() == 0`。
     pub fn is_empty(&self) -> bool {
         self.ids.is_empty()
     }
 
+    /// 按构造时的顺序逐个产出业务键。
     pub fn iter(&self) -> impl Iterator<Item = RowKey> + '_ {
         self.ids.iter().copied()
     }
 
+    /// 两个集合是否引用同一份共享缓冲；O(1)。
+    ///
+    /// 内容相等但分别构造的集合不共享。
     pub fn shares_with(&self, other: &Self) -> bool {
         std::sync::Arc::ptr_eq(&self.ids, &other.ids)
     }
 
+    /// 以切片形式读取有序业务键，不克隆。
     pub fn as_slice(&self) -> &[RowKey] {
         &self.ids
     }

@@ -12,8 +12,11 @@ impl<T: Copy + Eq + std::hash::Hash + Ord + 'static> RowKey for T {}
 
 /// 通用行模型的行数据。
 pub trait Row: Clone + 'static {
+    /// 业务键类型；必须可复制、可哈希且全序，Store 用它索引与排序。
     type Key: RowKey;
 
+    /// 当前行的业务键；行存活期间不得变化，更新改键会被
+    /// [`super::StoreError::KeyChanged`] 拒绝。
     fn key(&self) -> Self::Key;
 }
 
@@ -44,6 +47,7 @@ impl<R: Row> FieldDef<R> {
         }
     }
 
+    /// 字段在 schema 中注册的标识。
     pub const fn id(&self) -> FieldId {
         self.id
     }
@@ -68,11 +72,13 @@ impl<R: Row> fmt::Debug for FieldDef<R> {
 /// Store 用 `watched_fields` 把字段变化投影到候选行；一个字段变化会重新求值
 /// 所有观察该字段的 filter，即使行当前不在结果内，因此“新匹配”的行不会漏掉。
 pub trait FilterSpec<R: Row>: 'static {
+    /// 在 schema 中注册的过滤标识；同一 Store 内唯一。
     fn id(&self) -> FilterId;
 
     /// 该 filter 依赖的字段；空列表表示成员只在插入/删除时变化。
     fn watched_fields(&self) -> &'static [FieldId];
 
+    /// 判定 `row` 是否属于本过滤；相同输入必须返回相同结果。
     fn matches(&self, row: &R) -> bool;
 }
 
@@ -97,10 +103,12 @@ impl<R: Row> Schema<R> {
         (self.fields, self.filters)
     }
 
+    /// schema 注册的字段 id，按 id 升序。
     pub fn fields(&self) -> impl Iterator<Item = FieldId> + '_ {
         self.fields.keys().copied()
     }
 
+    /// schema 注册的过滤 id，按 id 升序。
     pub fn filters(&self) -> impl Iterator<Item = FilterId> + '_ {
         self.filters.keys().copied()
     }
@@ -115,11 +123,20 @@ impl<R: Row> fmt::Debug for Schema<R> {
     }
 }
 
+/// schema 构建错误。
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum SchemaError {
+    /// 字段 id 重复注册。
     DuplicateField(FieldId),
+    /// 过滤 id 重复注册。
     DuplicateFilter(FilterId),
-    UnknownWatchedField { filter: FilterId, field: FieldId },
+    /// 过滤声明观察一个未注册的字段。
+    UnknownWatchedField {
+        /// 声明了该观察的过滤。
+        filter: FilterId,
+        /// 未注册的字段。
+        field: FieldId,
+    },
 }
 
 impl fmt::Display for SchemaError {
@@ -146,6 +163,7 @@ pub struct SchemaBuilder<R: Row> {
 }
 
 impl<R: Row> SchemaBuilder<R> {
+    /// 创建不包含字段与过滤的构建器。
     pub fn new() -> Self {
         Self {
             fields: Vec::new(),
@@ -153,16 +171,19 @@ impl<R: Row> SchemaBuilder<R> {
         }
     }
 
+    /// 注册一个字段；重复 id 在 [`Self::build`] 拒绝。
     pub fn field(mut self, def: FieldDef<R>) -> Self {
         self.fields.push(def);
         self
     }
 
+    /// 注册一个过滤；重复 id 或观察未注册字段在 [`Self::build`] 拒绝。
     pub fn filter(mut self, spec: impl FilterSpec<R>) -> Self {
         self.filters.push(Box::new(spec));
         self
     }
 
+    /// 校验并冻结 schema；失败时返回第一个发现的错误。
     pub fn build(self) -> Result<Schema<R>, SchemaError> {
         let mut fields = BTreeMap::new();
         for def in self.fields {

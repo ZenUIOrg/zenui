@@ -9,14 +9,20 @@ use super::id::{FieldId, FilterId, RowId};
 /// `inserted`/`removed`/`membership` 表达。
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ChangeSet {
+    /// 本次提交新建的行身份，按插入顺序。
     pub inserted: Vec<RowId>,
+    /// 本次提交删除的行身份，按删除顺序。
     pub removed: Vec<RowId>,
+    /// 仍存活行上发生值变化的字段，按 `(RowId, FieldId)` 去重排序。
     pub fields: Vec<(RowId, FieldId)>,
+    /// 成员真正发生迁移的过滤，按 `FilterId` 排序。
     pub membership: Vec<FilterId>,
+    /// 存活行因显式重排而改变相对顺序。
     pub order: bool,
 }
 
 impl ChangeSet {
+    /// 是否没有记录任何净变化；相等写入与空事务返回 `true`。
     pub fn is_empty(&self) -> bool {
         self.inserted.is_empty()
             && self.removed.is_empty()

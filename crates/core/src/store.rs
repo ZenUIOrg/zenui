@@ -8,8 +8,12 @@ use crate::handle::{Generation, Handle, HandleError, InvalidHandle, RowKey, Runt
 use crate::metrics::Counters;
 use crate::query::{Filter, RowView, filter_index};
 
+/// 行句柄：绑定 runtime、槽位与代际的 [`Handle<Row>`]。
 pub type RowId = Handle<Row>;
 
+/// 一行 Todo 数据：业务键、标题与完成状态。
+///
+/// 行只由 [`Store`] 产生，字段不可直接修改；修改经 [`crate::txn::Tx`] 暂存。
 #[derive(Debug)]
 pub struct Row {
     key: RowKey,
@@ -18,27 +22,35 @@ pub struct Row {
 }
 
 impl Row {
+    /// 行的业务键；删除后以同一键重建会得到新的行身份。
     pub const fn key(&self) -> RowKey {
         self.key
     }
 
+    /// 行标题；标题变化不改变过滤成员。
     pub fn title(&self) -> &str {
         &self.title
     }
 
+    /// 完成状态；它决定行属于哪个 [`Filter`]。
     pub const fn completed(&self) -> bool {
         self.completed
     }
 }
 
+/// 行存储操作错误。
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum StoreError {
+    /// 句柄解析失败（来源 runtime 不符、槽位为空或代际过期）。
     Handle(InvalidHandle),
 
+    /// 业务键没有存活行。
     UnknownRow(RowKey),
 
+    /// reorder 列表重复列出同一业务键。
     DuplicateKey(RowKey),
 
+    /// reorder 列表没有覆盖全部存活行。
     IncompleteOrder,
 }
 
@@ -61,6 +73,11 @@ impl fmt::Display for StoreError {
 
 impl std::error::Error for StoreError {}
 
+/// Todo 行存储：按业务键索引、按用户顺序排列的 arena。
+///
+/// 行身份是 [`RowId`]（槽位 + 代际）；业务键在删除后可复用，但会得到新
+/// 身份。Store 只保存已提交状态，修改经 [`crate::txn::Tx`] 暂存并在提交时
+/// 整体安装；全局 epoch 与 per-filter revision 驱动行集缓存失效。
 pub struct Store {
     runtime: RuntimeId,
     rows: Slots<Row>,
@@ -286,6 +303,10 @@ impl Store {
         Ok(())
     }
 
+    /// 在校验句柄后把标题借给 `f`，不克隆标题。
+    ///
+    /// 句柄来自其他 runtime、行已删除或代际过期时返回 [`InvalidHandle`]，
+    /// 闭包不会运行。
     pub fn with_title<R>(&self, row: RowId, f: impl FnOnce(&str) -> R) -> Result<R, InvalidHandle> {
         Ok(f(self.entry(row)?.title()))
     }
@@ -358,6 +379,7 @@ impl Store {
         self.order_epoch = draft.order_epoch;
     }
 
+    /// 过滤成员的版本号；成员变化时递增，行集缓存据此判断失效。
     pub const fn epoch_for(&self, filter: Filter) -> u64 {
         self.filter_epoch[filter_index(filter)]
     }
@@ -366,6 +388,7 @@ impl Store {
         self.order_epoch
     }
 
+    /// 已提交状态上没有行属于该过滤；空过滤无需扫描行集。
     pub const fn is_empty_for(&self, filter: Filter) -> bool {
         match filter {
             Filter::All => self.order.is_empty(),
@@ -400,50 +423,63 @@ impl Store {
         self.string_clones += 1;
     }
 
+    /// 业务键当前对应的行句柄；键不存在时返回 `None`。
+    ///
+    /// 返回的句柄携带当前代际，可直接用于本 Store 的读取与暂存写入。
     pub fn handle_for(&self, key: RowKey) -> Option<RowId> {
         let slot = *self.by_key.get(&key)?;
         let generation = self.rows.generation(slot)?;
         Some(Handle::new(self.runtime, slot, generation))
     }
 
+    /// 按用户顺序迭代存活行；只读借用 Store。
     pub fn rows(&self) -> impl Iterator<Item = &Row> + '_ {
         self.order
             .iter()
             .filter_map(|slot| self.rows.get_ref(*slot))
     }
 
+    /// 按用户顺序迭代存活行的业务键。
     pub fn keys(&self) -> impl Iterator<Item = RowKey> + '_ {
         self.rows().map(Row::key)
     }
 
+    /// 按用户顺序迭代存活行的标题。
     pub fn titles(&self) -> impl Iterator<Item = &str> + '_ {
         self.rows().map(Row::title)
     }
 
+    /// 存活行数。
     pub const fn len(&self) -> usize {
         self.order.len()
     }
 
+    /// 是否没有存活行。
     pub const fn is_empty(&self) -> bool {
         self.order.is_empty()
     }
 
+    /// 未完成行数。
     pub const fn remaining(&self) -> usize {
         self.order.len() - self.completed
     }
 
+    /// 是否存在已完成行。
     pub const fn has_completed(&self) -> bool {
         self.completed > 0
     }
 
+    /// 签发本 Store 行句柄的 runtime 身份。
     pub const fn runtime_id(&self) -> RuntimeId {
         self.runtime
     }
 
+    /// 已提交版本号；每次有效写入递增，用于缓存失效。
     pub const fn epoch(&self) -> u64 {
         self.epoch
     }
 
+    /// Store 自身的读写计数；挂载与查询字段为零。
     pub fn counters(&self) -> Counters {
         Counters {
             io_reads: self.io_reads,
