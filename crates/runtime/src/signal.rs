@@ -16,6 +16,7 @@ use zenui_core::{PanicInfo, catch_panic};
 
 use crate::context::{DepKey, Phase, release_read_only, with_state, with_state_of};
 use crate::owner::{CreationError, Owner};
+use crate::runtime::memo_deps::MemoSlotWord;
 
 /// 隐式创建被拒绝时返回的哨兵槽位；它不命中任何 Signal/Memo cell。
 pub(crate) const REJECTED_SOURCE: u32 = u32::MAX;
@@ -331,10 +332,10 @@ impl<T: ReactiveValue> Memo<T> {
     pub fn last_panic(self) -> Option<PanicInfo> {
         with_state_of(self.runtime, |state| {
             let cell = state.memos.get(state.memo_index(self.id))?;
-            if cell.generation != self.generation {
+            if cell.generation != self.generation || !cell.word.poisoned() {
                 return None;
             }
-            cell.poisoned.clone()
+            state.memo_panics.get(&self.id).cloned()
         })
     }
 }
@@ -562,39 +563,34 @@ pub(crate) struct SignalCell {
 pub(crate) struct MemoCell {
     pub(crate) compute: Option<Rc<dyn MemoCompute>>,
     pub(crate) value: Option<Rc<dyn Any>>,
-    pub(crate) deps: Vec<DepKey>,
     /// 计算值变化时推进的代数。值绑定用它近似“处理器写过绑定”；
     /// 相等写入无法与推迟写入区分。
     pub(crate) revision: u64,
-    pub(crate) dirty: bool,
-    pub(crate) computing: bool,
-    pub(crate) disposed: bool,
-    /// compute panic 的诊断；依赖变化后清除，成功重算也会覆盖。
-    pub(crate) poisoned: Option<PanicInfo>,
-    /// 上一次中止由 memo 环触发；绑定读取据此报告 `GraphCycle` 而不是
-    /// 泛化的 `ComputedPanicked`。
-    pub(crate) cycle: bool,
     /// 槽位复用代际；旧句柄必须与当前代际一致才能读取。
     pub(crate) generation: u32,
-    /// 已提交值的诊断字节估算；值被释放时一起清零。
-    pub(crate) value_bytes: usize,
+    /// 依赖列表句柄与热标志；`Vec` 与 `PanicInfo` 已移出槽位。
+    pub(crate) word: MemoSlotWord,
 }
 
+const _: () = assert!(std::mem::size_of::<MemoCell>() == 48);
+
 impl MemoCell {
-    pub(crate) fn new(compute: Rc<dyn MemoCompute>) -> Self {
+    pub(crate) fn new(compute: Rc<dyn MemoCompute>, deps: u32) -> Self {
         Self {
             compute: Some(compute),
             value: None,
-            deps: Vec::new(),
             revision: 0,
-            dirty: true,
-            computing: false,
-            disposed: false,
-            poisoned: None,
-            cycle: false,
             generation: 0,
-            value_bytes: 0,
+            word: MemoSlotWord::new(deps),
         }
+    }
+
+    /// 已提交值的诊断字节估算。
+    ///
+    /// 报告按需从已提交值重算：值替换时同步更新字段没有意义的冗余状态，
+    /// 槽位也不为诊断付 8 B。判定规则与 Signal 相同（`String` 按容量计）。
+    pub(crate) fn value_bytes(&self) -> usize {
+        self.value.as_deref().map_or(0, erased_value_bytes)
     }
 }
 
@@ -844,15 +840,16 @@ impl crate::runtime::State {
     }
 
     fn alloc_memo(&mut self, compute: Rc<dyn MemoCompute>) -> (u32, u32) {
+        let deps = self.memo_deps.alloc();
         if let Some(id) = self.free_memos.pop() {
             let cell = &mut self.memos[id as usize];
             let generation = cell.generation.wrapping_add(1);
-            *cell = MemoCell::new(compute);
+            *cell = MemoCell::new(compute, deps);
             cell.generation = generation;
             (id, generation)
         } else {
             let id = u32::try_from(self.memos.len()).expect("memo arena exhausted");
-            self.memos.push(MemoCell::new(compute));
+            self.memos.push(MemoCell::new(compute, deps));
             (id, 0)
         }
     }
@@ -887,7 +884,7 @@ impl crate::runtime::State {
         let Some(cell) = self.memos.get(index) else {
             return Err(zenui_view::ReadFault::Disposed);
         };
-        if cell.disposed {
+        if cell.word.disposed() {
             return Err(zenui_view::ReadFault::Disposed);
         }
         if cell.generation != generation {
@@ -896,22 +893,22 @@ impl crate::runtime::State {
             }
             return Err(zenui_view::ReadFault::Disposed);
         }
-        if self.memos[index].computing {
+        if self.memos[index].word.computing() {
             // 环上的每个参与者都做标记：最终哪个 memo 的 compute 先中止，
             // 绑定读取都能把它归为 GraphCycle。
             let cycle: Vec<u32> = self.computing.iter().map(|(memo, _)| *memo).collect();
             for memo in cycle {
-                self.memos[memo as usize].cycle = true;
+                self.memos[memo as usize].word.set_cycle(true);
             }
             return Err(zenui_view::ReadFault::GraphCycle);
         }
         let cell = &self.memos[index];
-        if cell.poisoned.is_some() {
+        if cell.word.poisoned() {
             // 毒化后不重试 compute：只有依赖变化能清除 poison。普通读取在
             // 仍有最后值时返回它；绑定读取必须上报 fault，不能把旧值当作
             // 本次求值成功。
             if fault_on_poison {
-                return Err(if cell.cycle {
+                return Err(if cell.word.cycle() {
                     zenui_view::ReadFault::GraphCycle
                 } else {
                     zenui_view::ReadFault::ComputedPanicked
@@ -924,7 +921,7 @@ impl crate::runtime::State {
             }
             return Err(zenui_view::ReadFault::ComputedPanicked);
         }
-        if cell.dirty {
+        if cell.word.dirty() {
             return Ok(None);
         }
         // 失效只标直接消费者，因此一个仍 clean 的下游可能藏着已脏的上游。
@@ -932,7 +929,7 @@ impl crate::runtime::State {
         // 触发重算，只在处理期直接读取或结构挂载绕过了 worklist 时才补救。
         if self.memo_deps_unsettled(id) {
             let index = self.memo_index(id);
-            self.memos[index].dirty = true;
+            self.memos[index].word.set_dirty(true);
             return Ok(None);
         }
         Ok(cell
@@ -959,9 +956,10 @@ impl crate::runtime::State {
         let mut seen = self.memo_walk_seen.borrow_mut();
         seen.clear();
         seen.resize(self.memos.len(), 0);
+        let list = self.memos[self.memo_index(id)].word.list();
         stack.extend(
-            self.memos[self.memo_index(id)]
-                .deps
+            self.memo_deps
+                .slice(list)
                 .iter()
                 .filter_map(|key| match key {
                     DepKey::Memo(dep) => Some(*dep),
@@ -975,10 +973,10 @@ impl crate::runtime::State {
             }
             seen[index] = stamp;
             let cell = &self.memos[index];
-            if cell.disposed {
+            if cell.word.disposed() {
                 return true;
             }
-            if cell.poisoned.is_some() {
+            if cell.word.poisoned() {
                 // 毒化 memo 不重试 compute，并保留最后值；已计算的下游与它
                 // 一致，直到依赖变化清除 poison。没有最后值则下游无法安全读取。
                 if cell.value.is_none() {
@@ -986,13 +984,19 @@ impl crate::runtime::State {
                 }
                 continue;
             }
-            if cell.dirty {
+            if cell.word.dirty() {
                 return true;
             }
-            stack.extend(cell.deps.iter().filter_map(|key| match key {
-                DepKey::Memo(dep) => Some(*dep),
-                _ => None,
-            }));
+            let list = cell.word.list();
+            stack.extend(
+                self.memo_deps
+                    .slice(list)
+                    .iter()
+                    .filter_map(|key| match key {
+                        DepKey::Memo(dep) => Some(*dep),
+                        _ => None,
+                    }),
+            );
         }
         false
     }
@@ -1003,7 +1007,10 @@ impl crate::runtime::State {
     pub(crate) fn next_dirty_live_memo(&self, live: &BTreeSet<u32>) -> Option<u32> {
         live.iter().copied().find(|id| {
             let cell = &self.memos[self.memo_index(*id)];
-            cell.dirty && !cell.disposed && !cell.computing && cell.poisoned.is_none()
+            cell.word.dirty()
+                && !cell.word.disposed()
+                && !cell.word.computing()
+                && !cell.word.poisoned()
         })
     }
 
@@ -1016,14 +1023,14 @@ impl crate::runtime::State {
     pub(crate) fn begin_memo(&mut self, id: u32) -> (Rc<dyn MemoCompute>, Phase) {
         let index = self.memo_index(id);
         let cell = &mut self.memos[index];
-        assert!(!cell.disposed, "memo belongs to a disposed owner");
-        assert!(!cell.computing, "memo {id} is already computing");
+        assert!(!cell.word.disposed(), "memo belongs to a disposed owner");
+        assert!(!cell.word.computing(), "memo {id} is already computing");
         let compute = cell
             .compute
             .as_ref()
             .expect("memo compute closure is present")
             .clone();
-        cell.computing = true;
+        cell.word.set_computing(true);
         let previous = self.phase;
         self.phase = Phase::Memo;
         self.computing.push((id, Vec::new()));
@@ -1044,32 +1051,39 @@ impl crate::runtime::State {
         let (_, deps) = self.computing.pop().expect("memo compute stack");
         let index = self.memo_index(id);
         let cell = &mut self.memos[index];
-        cell.computing = false;
-        cell.dirty = false;
+        cell.word.set_computing(false);
+        cell.word.set_dirty(false);
         // 相等比较由 compute 的类型擦除适配器完成；缓存只保存 Any。
         let changed = match &cell.value {
             Some(current) => !compute.eq(&**current, &*value),
             None => true,
         };
-        let was_poisoned = cell.poisoned.is_some();
+        let was_poisoned = cell.word.poisoned();
         cell.compute = Some(compute);
-        cell.poisoned = None;
-        cell.cycle = false;
+        if was_poisoned {
+            cell.word.set_poisoned(false);
+            self.memo_panics.remove(&id);
+        }
+        cell.word.set_cycle(false);
         if changed {
             cell.revision = cell.revision.wrapping_add(1);
         }
-        cell.value_bytes = erased_value_bytes(&*value);
         cell.value = Some(Rc::from(value));
 
-        for key in &cell.deps {
-            if let Some(dependents) = self.reverse.get_mut(key) {
+        // 旧依赖边先整体摘除，再安装本轮依赖：区间内容随后整体替换，
+        // 同一个来源在旧、新集合里都出现时不会重复登记。
+        let list = cell.word.list();
+        let old_len = self.memo_deps.len(list);
+        for offset in 0..old_len {
+            let key = self.memo_deps.entry(list, offset);
+            if let Some(dependents) = self.reverse.get_mut(&key) {
                 dependents.remove(&id);
             }
         }
         for key in &deps {
             self.reverse.entry(*key).or_default().insert(id);
         }
-        cell.deps = deps;
+        self.memo_deps.replace(list, &deps);
         if changed {
             self.invalidate_dependents(DepKey::Memo(id));
         }
@@ -1099,15 +1113,19 @@ impl crate::runtime::State {
         }
         let index = self.memo_index(id);
         let cell = &mut self.memos[index];
-        cell.computing = false;
-        cell.dirty = true;
-        cell.poisoned = Some(panic);
+        cell.word.set_computing(false);
+        cell.word.set_dirty(true);
+        cell.word.set_poisoned(true);
+        self.memo_panics.insert(id, panic);
         // 依赖它的绑定在下一帧读到 typed fault，而不是停在旧值。
         self.mark_consumers_dirty(DepKey::Memo(id));
     }
 
+    /// 记录一次源读取；依赖集合去重，重复读取同一来源不占额外条目。
     pub(crate) fn note_dep(&mut self, key: DepKey) {
-        if let Some((_, deps)) = self.computing.last_mut() {
+        if let Some((_, deps)) = self.computing.last_mut()
+            && !deps.contains(&key)
+        {
             deps.push(key);
         }
     }
@@ -1298,15 +1316,16 @@ impl crate::runtime::State {
         };
         for memo in &dependents {
             let index = self.memo_index(*memo);
-            if self.memos[index].disposed || self.memos[index].computing {
+            if self.memos[index].word.disposed() || self.memos[index].word.computing() {
                 continue;
             }
             // 只标直接消费者。它们重算后若值变化，再自行传播；相等重算因此
             // 不会把下游 memo/binding 拉进 worklist。
             //
             // 依赖变化也是毒化的唯一解药：清除 poison 并允许下一次结算重算。
-            self.memos[index].poisoned = None;
-            self.memos[index].dirty = true;
+            self.memos[index].word.set_poisoned(false);
+            self.memos[index].word.set_dirty(true);
+            self.memo_panics.remove(memo);
             // 读取该 memo 的绑定也要重新求值：即使 settle 后值相等，绑定
             // 读取本身也是 quarantined memo 的惰性结算路径。
             self.mark_consumers_dirty(DepKey::Memo(*memo));

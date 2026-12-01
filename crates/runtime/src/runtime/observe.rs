@@ -491,7 +491,7 @@ impl Runtime {
             .borrow()
             .memos
             .iter()
-            .filter(|cell| !cell.disposed)
+            .filter(|cell| !cell.word.disposed())
             .count()
     }
 

@@ -700,7 +700,8 @@ impl State {
                 live.remove(&memo);
                 continue;
             };
-            for key in &cell.deps {
+            let list = cell.word.list();
+            for key in self.memo_deps.slice(list) {
                 if let DepKey::Memo(dep) = key
                     && live.insert(*dep)
                 {
@@ -769,11 +770,12 @@ impl State {
             + self
                 .memos
                 .iter()
-                .filter(|memo| !memo.disposed)
+                .filter(|memo| !memo.word.disposed())
                 .map(|memo| {
                     size_of::<crate::signal::MemoCell>()
-                        + memo.value_bytes
-                        + memo.deps.capacity() * size_of::<crate::context::DepKey>()
+                        + memo.value_bytes()
+                        // 依赖条目连续存放在 arena；按该列表的区间容量计。
+                        + self.memo_deps.list_bytes(memo.word.list())
                 })
                 .sum::<usize>();
         let owner_bytes = self
@@ -809,7 +811,11 @@ impl State {
             rowset_shared_count,
             rowset_count: unique.len(),
             live_nodes: self.nodes.slots.live(),
-            live_memos: self.memos.iter().filter(|memo| !memo.disposed).count(),
+            live_memos: self
+                .memos
+                .iter()
+                .filter(|memo| !memo.word.disposed())
+                .count(),
             live_signals: self
                 .signals
                 .iter()
@@ -839,16 +845,11 @@ impl State {
             free_signal_slots: self.free_signals.len(),
             free_memo_slots: self.free_memos.len(),
             owner_records: self.owners.len(),
-            memo_deps_live: self.memos.iter().map(|memo| memo.deps.len()).sum(),
-            memo_deps_storage: self.memos.iter().map(|memo| memo.deps.capacity()).sum(),
+            memo_deps_live: self.memo_deps.live_entries(),
+            memo_deps_storage: self.memo_deps.storage_len(),
             memo_storage_bytes: self.memos.capacity()
                 * std::mem::size_of::<crate::signal::MemoCell>(),
-            memo_deps_storage_bytes: self
-                .memos
-                .iter()
-                .map(|memo| memo.deps.capacity())
-                .sum::<usize>()
-                * std::mem::size_of::<crate::context::DepKey>(),
+            memo_deps_storage_bytes: self.memo_deps.storage_bytes(),
             dep_entries: self.reverse.len(),
             consumer_edges: self.reverse.values().map(BTreeSet::len).sum(),
             binding_consumer_edges: self.consumer_edges.values().map(Vec::len).sum(),
@@ -1080,6 +1081,8 @@ impl State {
             appearance: Appearance::Light,
             signals: Vec::new(),
             memos: Vec::new(),
+            memo_deps: crate::runtime::memo_deps::MemoDepsArena::new(),
+            memo_panics: BTreeMap::new(),
             free_signals: Vec::new(),
             free_memos: Vec::new(),
             reverse: BTreeMap::new(),
@@ -2181,23 +2184,27 @@ impl State {
                     if cell.generation != generation {
                         continue;
                     }
-                    cell.disposed = true;
+                    cell.word.set_disposed(true);
                     let compute = cell.compute.take();
                     let value = cell.value.take();
-                    cell.value_bytes = 0;
-                    cell.dirty = true;
-                    cell.poisoned = None;
-                    cell.cycle = false;
+                    cell.word.set_dirty(true);
+                    cell.word.set_poisoned(false);
+                    cell.word.set_cycle(false);
                     // generation 用尽的槽位同样 retire，不回绕复用。
                     let retired = cell.generation == u32::MAX;
-                    let deps = std::mem::take(&mut cell.deps);
+                    // 句柄先改回哨兵再归还列表：列表 id 会被新 memo 复用，
+                    // 已释放槽位此后只能读到空列表。
+                    let list = cell.word.list();
+                    cell.word.set_list(crate::runtime::memo_deps::EMPTY_LIST);
+                    let deps_len = self.memo_deps.len(list);
                     if let Some(compute) = compute {
                         self.pending_value_drops.push(Box::new(compute));
                     }
                     if let Some(value) = value {
                         self.pending_value_drops.push(Box::new(value));
                     }
-                    for dep in deps {
+                    for offset in 0..deps_len {
+                        let dep = self.memo_deps.entry(list, offset);
                         let empty = self.reverse.get_mut(&dep).is_some_and(|consumers| {
                             consumers.remove(&memo);
                             consumers.is_empty()
@@ -2206,6 +2213,8 @@ impl State {
                             self.reverse.remove(&dep);
                         }
                     }
+                    self.memo_deps.release(list);
+                    self.memo_panics.remove(&memo);
                     let key = DepKey::Memo(memo);
                     self.unlink_consumers(key);
                     self.detach_source_consumers(key);
@@ -2235,7 +2244,8 @@ impl State {
         };
         for consumer in consumers {
             if let Some(cell) = self.memos.get_mut(consumer as usize) {
-                cell.deps.retain(|dep| *dep != key);
+                let list = cell.word.list();
+                self.memo_deps.retain(list, |dep| *dep != key);
             }
         }
     }

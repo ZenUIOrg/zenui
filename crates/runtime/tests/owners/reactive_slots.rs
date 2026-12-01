@@ -256,3 +256,131 @@ fn a_cleanup_write_is_a_typed_context_error() {
         "the rejected cleanup write does not change the signal"
     );
 }
+
+#[component]
+fn StaleMemoBranch(stale: Rc<RefCell<Option<Memo<String>>>>) -> MountResult<MountPlan> {
+    let local = signal(2i32);
+    let derived = memo(move || (local.get() * 2).to_string());
+    // 只保留第一次挂载的句柄；重挂载会复用槽位并递增代际。
+    let missing = stale.borrow().is_none();
+    if missing {
+        *stale.borrow_mut() = Some(derived);
+    }
+    view! {
+        <view>
+            <button aria:label="bump memo" on:click={move || local.set(local.get() + 1)}>"Bump"</button>
+            <text aria:label="derived">{derived}</text>
+        </view>
+    }
+}
+
+#[component]
+fn StaleMemoHost(stale: Rc<RefCell<Option<Memo<String>>>>) -> MountResult<MountPlan> {
+    let open = signal(true);
+    let branch: ChildrenFactory = {
+        let stale = Rc::clone(&stale);
+        ChildrenFactory::from(move || {
+            let stale = Rc::clone(&stale);
+            view! { <StaleMemoBranch stale={stale} /> }
+        })
+    };
+    view! {
+        <view>
+            <button aria:label="hide memo" on:click={move || open.set(false)}>"Hide"</button>
+            <button aria:label="show memo" on:click={move || open.set(true)}>"Show"</button>
+            <button
+                aria:label="probe memo"
+                on:click={move || {
+                    if let Some(handle) = *stale.borrow() {
+                        let _ = handle.get();
+                    }
+                }}
+            >"Probe"</button>
+            <ShowSlot when={memo(move || open.get())} branch={branch} />
+        </view>
+    }
+}
+
+#[test]
+fn a_stale_memo_handle_is_rejected_and_its_arena_slot_stays_isolated() {
+    let stale: Rc<RefCell<Option<Memo<String>>>> = Rc::new(RefCell::new(None));
+    let mut app = Runtime::new();
+    app.mount({
+        let stale = Rc::clone(&stale);
+        move || view! { <StaleMemoHost stale={stale} /> }
+    })
+    .expect("mount");
+    assert!(
+        stale.borrow().is_some(),
+        "the mounted branch exposes a memo handle"
+    );
+
+    // Show 驱动 memo + 分支 memo，各有一条依赖。
+    let mounted = app.storage_report();
+    assert_eq!(app.live_memos(), 2);
+    assert_eq!(mounted.memo_deps_live, 2, "{mounted:?}");
+    assert!(app.texts().iter().any(|text| text == "4"));
+
+    app.click_label("hide memo").expect("unmount the branch");
+    assert_eq!(app.live_memos(), 1, "only the Show driver survives");
+    let freed = app.storage_report();
+    assert_eq!(freed.memo_deps_live, 1, "{freed:?}");
+    assert!(
+        freed.free_memo_slots >= 1,
+        "the branch memo returns to the free list: {freed:?}"
+    );
+
+    for round in 0..3 {
+        app.click_label("show memo").expect("remount the branch");
+        let remounted = app.storage_report();
+        assert_eq!(
+            app.live_memos(),
+            2,
+            "round {round}: the branch memo is live"
+        );
+        assert_eq!(remounted.memo_deps_live, 2, "round {round}: {remounted:?}");
+        assert_eq!(
+            remounted.memo_slots, mounted.memo_slots,
+            "round {round}: the memo slot is reused, not appended"
+        );
+        assert_eq!(
+            remounted.memo_deps_storage, mounted.memo_deps_storage,
+            "round {round}: the reused dependency list keeps its arena storage"
+        );
+        assert!(
+            app.texts().iter().any(|text| text == "4"),
+            "round {round}: the remounted memo reads its own dependencies"
+        );
+
+        // 旧代际句柄读取被拒绝，并排队一条 StaleSource 诊断；不会因为
+        // 槽位与依赖列表被复用而读到新 memo 的状态。
+        let report = app
+            .click_label("probe memo")
+            .expect("the stale read is contained");
+        assert!(
+            matches!(
+                report.errors(),
+                [TurnError::HandlerPanicked(panic)]
+                    if panic.message() == "memo belongs to a disposed owner"
+            ),
+            "round {round}: unexpected error: {:?}",
+            report.errors()
+        );
+        let refresh = app.refresh().expect("refresh after the stale read");
+        assert!(
+            refresh
+                .diagnostics()
+                .iter()
+                .any(|diagnostic| matches!(diagnostic, RuntimeDiagnostic::StaleSource { .. })),
+            "round {round}: the stale memo source is reported: {:?}",
+            refresh.diagnostics()
+        );
+
+        app.click_label("hide memo").expect("unmount again");
+        let after = app.storage_report();
+        assert_eq!(
+            after.memo_deps_storage, mounted.memo_deps_storage,
+            "round {round}: leaving the branch does not grow arena storage: {after:?}"
+        );
+    }
+}

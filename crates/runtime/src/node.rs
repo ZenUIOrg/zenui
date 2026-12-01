@@ -651,7 +651,10 @@ impl ReadSlot {
             return false;
         };
         state.memos.get(source.id as usize).is_none_or(|cell| {
-            cell.disposed || cell.generation != source.generation || cell.dirty || cell.computing
+            cell.word.disposed()
+                || cell.generation != source.generation
+                || cell.word.dirty()
+                || cell.word.computing()
         }) || state.memo_deps_unsettled(source.id)
     }
 
@@ -668,7 +671,7 @@ impl ReadSlot {
             Self::Memo(source) => state
                 .memos
                 .get(source.id as usize)
-                .is_none_or(|cell| cell.disposed || cell.generation != source.generation),
+                .is_none_or(|cell| cell.word.disposed() || cell.generation != source.generation),
             Self::Field(_) => false,
         }
     }
@@ -710,6 +713,9 @@ impl ReadSlot {
 }
 
 /// 一个绑定槽；`current` 是最后已提交值的唯一权威。
+///
+/// `last_epoch` 的 +1 编码是跳过求值的有意预算：`Option<u64>` 需要 16 B，
+/// 编码后固定 8 B。这是已接受的例外，不再以牺牲跳过求值语义为代价压缩。
 #[derive(Clone, Debug, PartialEq)]
 pub struct BindingSlot<T> {
     pub(crate) source: ReadSlot,
@@ -723,6 +729,9 @@ pub struct BindingSlot<T> {
     /// `u64::MAX + 1 == 0` 时只多求值一次，语义不受影响。
     pub(crate) last_epoch: u64,
 }
+
+/// 基础槽头（`T = ()`）的固定预算；`last_epoch` 的 8 B 增量见上。
+const _: () = assert!(std::mem::size_of::<BindingSlot<()>>() == 72);
 
 impl<T> BindingSlot<T> {
     fn new(
@@ -1565,6 +1574,32 @@ mod tests {
         assert_eq!(std::mem::size_of::<ConsumerRef>(), 16);
         assert_eq!(std::mem::size_of::<Option<NodeRef>>(), 8);
         assert_eq!(std::mem::size_of::<PresentationKey>(), 8);
+        assert_eq!(std::mem::size_of::<crate::signal::MemoCell>(), 48);
+    }
+
+    /// 与 [`BindingSlot`] 相同的字段，去掉跳过求值的源代数。
+    // 字段只用于布局对照，测试不读取它们。
+    #[allow(dead_code)]
+    #[derive(Clone)]
+    struct SlotWithoutEpoch<T> {
+        source: ReadSlot,
+        current: Option<T>,
+        fault: Option<ReadFault>,
+        generation: u32,
+    }
+
+    #[test]
+    fn binding_slots_record_the_accepted_skip_evaluation_budget() {
+        // 跳过求值的源代数固定多占 8 B；不同值类型下都不触发额外的
+        // 对齐填充，说明它是唯一的有意增量。
+        fn delta<T>() -> usize {
+            std::mem::size_of::<BindingSlot<T>>() - std::mem::size_of::<SlotWithoutEpoch<T>>()
+        }
+        assert_eq!(std::mem::size_of::<BindingSlot<()>>(), 72);
+        assert_eq!(delta::<()>(), 8);
+        assert_eq!(delta::<bool>(), 8);
+        assert_eq!(delta::<f32>(), 8);
+        assert_eq!(delta::<String>(), 8);
     }
 
     #[test]

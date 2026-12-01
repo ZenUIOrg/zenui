@@ -69,6 +69,7 @@ mod context_menu;
 mod diagnostics;
 mod focus;
 mod input;
+pub(crate) mod memo_deps;
 mod menu;
 mod mount;
 mod observe;
@@ -778,6 +779,12 @@ pub(crate) struct State {
     pub(crate) appearance: Appearance,
     pub(crate) signals: Vec<SignalCell>,
     pub(crate) memos: Vec<MemoCell>,
+    /// memo 依赖条目；槽位只保存 24-bit 列表句柄，条目在这里连续存放。
+    pub(crate) memo_deps: crate::runtime::memo_deps::MemoDepsArena,
+    /// 毒化 memo 的 compute panic 诊断；槽位只保留 poison 标志。
+    ///
+    /// 诊断是冷路径，槽位内联 `PanicInfo`（24 B）会破坏 48 B 预算。
+    pub(crate) memo_panics: BTreeMap<u32, PanicInfo>,
     /// 已释放的 Signal/Memo 槽位；复用时递增代际。
     pub(crate) free_signals: Vec<u32>,
     pub(crate) free_memos: Vec<u32>,
@@ -1600,10 +1607,11 @@ pub struct MemoryReport {
     pub mounted_node_bytes: usize,
     /// 已挂载 `For` 的驱动、行身份与窗口簿记。
     pub for_bookkeeping_bytes: usize,
-    /// 未释放 Signal/Memo 的槽头、值估算与 memo 依赖表容量。
+    /// 未释放 Signal/Memo 的槽头、值估算与依赖列表区间容量。
     ///
     /// 值的堆字节是诊断估算：`String` 按容量、其他类型按 inline 大小；
-    /// 共享 `RowSet` 缓冲只计入 [`MemoryReport::rowset_bytes`]。
+    /// 共享 `RowSet` 缓冲只计入 [`MemoryReport::rowset_bytes`]。memo 依赖
+    /// 条目在独立 arena 中，按各 live 列表的区间容量归集。
     pub signal_memo_bytes: usize,
     /// owner 记录与它们登记的资源/元素/子 owner 列表容量。
     pub owner_bytes: usize,
@@ -1667,11 +1675,14 @@ pub struct StorageReport {
     pub owner_records: usize,
     /// 已挂载 memo 的依赖条目总数。
     pub memo_deps_live: usize,
-    /// memo 依赖列表的容量总和（条目数）；soak 用它确认不按 churn 历史增长。
+    /// memo 依赖 arena 的条目存储长度；含已归还但尚未复用的区间。
+    ///
+    /// soak 用它确认存储不按重算/churn 历史增长：同容量的列表复用同一
+    /// 区间，只有长度不同的列表会追加一次性区间。
     pub memo_deps_storage: usize,
-    /// memo 槽数组容量对应的字节数。
+    /// memo 槽数组容量对应的字节数（48 B/槽）。
     pub memo_storage_bytes: usize,
-    /// memo 依赖列表容量对应的字节数。
+    /// memo 依赖 arena 条目容量对应的字节数。
     pub memo_deps_storage_bytes: usize,
     /// 响应式依赖表中被依赖来源的条目数。
     pub dep_entries: usize,
