@@ -36,6 +36,12 @@
 | [0032](0032-public-api-tiers.md) | 公共 API 分层与发布策略 | accepted | 2026-12-01 | - |
 | [0033](0033-external-renderer-composition.md) | 外部渲染器叠加合成与原型退役 | accepted | 2026-12-01 | supersedes [0028](0028-virtual-workspace-and-facade.md) |
 | [0034](0034-documentation-lifecycle.md) | 文档按生命周期分区，并让可判定的事实进入 check-docs | accepted | 2026-12-01 | - |
+| [0035](0035-event-routing-turn-and-handler-outcomes.md) | 事件路由、turn 与处理器结果契约 | accepted | 2026-12-01 | - |
+| [0036](0036-user-closure-panic-containment.md) | 用户闭包 panic containment 与恢复 | accepted | 2026-12-01 | - |
+| [0037](0037-data-positions-read-sources-and-once.md) | 数据位置、读源与一次性快照 | accepted | 2026-12-01 | - |
+| [0038](0038-reactive-commit-pipeline-and-structure-write-gate.md) | 响应式提交管线与结构写入门 | accepted | 2026-12-01 | - |
+| [0039](0039-generic-row-identity-and-for-data-entry.md) | 通用行身份与 `For` 数据入口 | accepted | 2026-12-01 | - |
+| [0040](0040-unified-ui-node-arena-and-presentation-identity.md) | 统一 UI 节点 arena 与呈现身份 | accepted | 2026-12-01 | - |
 | 0023 | （未使用） | - | - | 编号保留，不复用 |
 | 0024 | （未使用） | - | - | 编号保留，不复用 |
 | 0025 | （未使用） | - | - | 编号保留，不复用 |
