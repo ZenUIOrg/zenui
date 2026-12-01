@@ -1070,8 +1070,8 @@ fn recovery_keeps_worker_delivery_alive() {
     );
 }
 
-/// 与原生原型共用的公有领域测试字体。
-const TUFFY: &[u8] = include_bytes!("../../../../../examples/native_poc/assets/Tuffy.ttf");
+/// 与 renderer 测试共用的公有领域测试字体。
+const TUFFY: &[u8] = zenui_test_support::TUFFY;
 
 #[test]
 fn invalid_text_assets_fail_before_a_window_is_created() {

@@ -17,4 +17,9 @@
 
 extern crate zenui_runtime as zenui;
 
+/// 公有领域的 Tuffy 字体；render 与 windows 的文本资产测试共用同一份字节。
+///
+/// 上游声明见 `assets/Tuffy-LICENSE.txt`。
+pub const TUFFY: &[u8] = include_bytes!("../assets/Tuffy.ttf");
+
 pub mod oracle;

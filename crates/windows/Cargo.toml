@@ -28,6 +28,7 @@ zenui-runtime.workspace = true
 [dev-dependencies]
 zenui-demo.workspace = true
 zenui-macro.workspace = true
+zenui-test-support.workspace = true
 
 [lints]
 workspace = true
