@@ -6,6 +6,7 @@
 #![allow(dead_code, unused_braces)]
 
 mod damage;
+mod layout;
 mod presentation_view;
 mod retained;
 mod scene;

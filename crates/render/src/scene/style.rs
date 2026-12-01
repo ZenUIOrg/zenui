@@ -3,15 +3,15 @@
 use std::collections::HashMap;
 
 use taffy::prelude::{
-    AlignItems, AlignSelf as TaffyAlignSelf, FlexDirection, FlexWrap, JustifyContent, Style,
-    length, percent,
+    AlignItems, AlignSelf as TaffyAlignSelf, FlexDirection, FlexWrap, JustifyContent,
+    Position as TaffyPosition, Style, length, percent,
 };
 use zenui_presentation::{NodeId, SnapshotElement};
 use zenui_style::theme::Theme;
 use zenui_style::token::{LineHeight, RadiusValue, TokenValue};
 use zenui_style::{
-    AlignSelf, BorderStyle, Color, Condition, Property, StyleDeclaration, StyleOrigin, StyleValue,
-    TextAlign,
+    AlignSelf, BorderStyle, Color, Condition, Position, Property, StyleDeclaration, StyleOrigin,
+    StyleValue, TextAlign,
 };
 
 use crate::SceneError;
@@ -306,7 +306,11 @@ fn resolve_token(
             | Property::MinWidth
             | Property::MinHeight
             | Property::MaxWidth
-            | Property::MaxHeight,
+            | Property::MaxHeight
+            | Property::InsetTop
+            | Property::InsetRight
+            | Property::InsetBottom
+            | Property::InsetLeft,
             TokenValue::Spacing(points),
         ) => StyleValue::Points(points),
         (Property::Radius, TokenValue::Radius(value)) => StyleValue::Radius(value),
@@ -415,6 +419,10 @@ fn apply_declaration(
             style.size.width = percent(1.0);
             *width = None;
         }
+        (Property::Height, StyleValue::FullHeight) => {
+            style.size.height = percent(1.0);
+            *height = None;
+        }
         (Property::Width, StyleValue::Length(extent)) => *width = Some(extent),
         (Property::Height, StyleValue::Length(extent)) => *height = Some(extent),
         (Property::MinWidth, StyleValue::Points(points)) => {
@@ -428,6 +436,28 @@ fn apply_declaration(
         }
         (Property::MaxHeight, StyleValue::Points(points)) => {
             style.max_size.height = length(points as f32);
+        }
+        (Property::Position, StyleValue::Position(position)) => {
+            style.position = match position {
+                Position::Static => TaffyPosition::Static,
+                Position::Relative => TaffyPosition::Relative,
+                Position::Absolute => TaffyPosition::Absolute,
+            };
+        }
+        (Property::InsetTop, StyleValue::Points(points)) => {
+            style.inset.top = length(points as f32);
+        }
+        (Property::InsetRight, StyleValue::Points(points)) => {
+            style.inset.right = length(points as f32);
+        }
+        (Property::InsetBottom, StyleValue::Points(points)) => {
+            style.inset.bottom = length(points as f32);
+        }
+        (Property::InsetLeft, StyleValue::Points(points)) => {
+            style.inset.left = length(points as f32);
+        }
+        (Property::AspectRatio, StyleValue::AspectRatio(ratio)) => {
+            style.aspect_ratio = Some(ratio.ratio());
         }
         (Property::FlexGrow, StyleValue::Grow) => {
             style.flex_grow = 1.0;

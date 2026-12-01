@@ -70,6 +70,18 @@ pub enum Property {
     MaxWidth,
     /// 最大高度。
     MaxHeight,
+    /// 定位方式。
+    Position,
+    /// 绝对定位元素的上边 inset。
+    InsetTop,
+    /// 绝对定位元素的右边 inset。
+    InsetRight,
+    /// 绝对定位元素的下边 inset。
+    InsetBottom,
+    /// 绝对定位元素的左边 inset。
+    InsetLeft,
+    /// 宽高比。
+    AspectRatio,
     /// 剩余空间中的增长权重。
     FlexGrow,
     /// 背景颜色。
@@ -135,6 +147,63 @@ pub enum AlignSelf {
     End,
     /// 拉伸填满交叉轴。
     Stretch,
+}
+
+/// 元素的定位方式。
+///
+/// `Static` 是未声明时的默认值：元素留在正常流中，inset 不生效，也不建立
+/// 绝对定位包含块。`Relative` 留在正常流中，inset 作为相对偏移，并成为
+/// 绝对定位后代的包含块。`Absolute` 脱离正常流，按最近定位祖先的 inset
+/// 放置；没有定位祖先时包含块是合成根（视口初始包含块）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Position {
+    /// 正常流；不建立绝对定位包含块。
+    Static,
+    /// 正常流加 inset 相对偏移；建立绝对定位包含块。
+    Relative,
+    /// 脱离正常流，按包含块的 inset 放置。
+    Absolute,
+}
+
+/// 宽高比；宽度除以高度。
+///
+/// 分子与分母都是正整数，百分比与小数不进入词表。固定词表的 class
+/// utility 只有 `aspect-square`（1:1）与 `aspect-video`（16:9）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct AspectRatio {
+    numerator: u16,
+    denominator: u16,
+}
+
+impl AspectRatio {
+    /// 由正整数分子与分母构造。
+    ///
+    /// # Panics
+    ///
+    /// 分子或分母为零时 panic；class 词表只发射固定的正数比例。
+    pub const fn new(numerator: u16, denominator: u16) -> Self {
+        assert!(numerator > 0, "an aspect ratio numerator is positive");
+        assert!(denominator > 0, "an aspect ratio denominator is positive");
+        Self {
+            numerator,
+            denominator,
+        }
+    }
+
+    /// 分子（宽）。
+    pub const fn numerator(self) -> u16 {
+        self.numerator
+    }
+
+    /// 分母（高）。
+    pub const fn denominator(self) -> u16 {
+        self.denominator
+    }
+
+    /// 宽度除以高度的浮点比值，供布局引擎使用。
+    pub fn ratio(self) -> f32 {
+        f32::from(self.numerator) / f32::from(self.denominator)
+    }
 }
 
 /// 文本行在文本盒内的水平对齐。
@@ -359,6 +428,12 @@ pub enum StyleValue {
     SpaceBetween,
     /// 占满可用宽度。
     FullWidth,
+    /// 占满可用高度。
+    FullHeight,
+    /// 定位方式。
+    Position(Position),
+    /// 宽高比。
+    AspectRatio(AspectRatio),
     /// 占据剩余空间。
     Grow,
     /// 语义角色或显式颜色。
@@ -528,6 +603,18 @@ fn parse_token(token: &str) -> Result<Vec<StyleDeclaration>, &'static str> {
         "items-center" => push(Property::AlignItems, StyleValue::CenterItems),
         "justify-between" => push(Property::JustifyContent, StyleValue::SpaceBetween),
         "w-full" => push(Property::Width, StyleValue::FullWidth),
+        "h-full" => push(Property::Height, StyleValue::FullHeight),
+        "static" => push(Property::Position, StyleValue::Position(Position::Static)),
+        "relative" => push(Property::Position, StyleValue::Position(Position::Relative)),
+        "absolute" => push(Property::Position, StyleValue::Position(Position::Absolute)),
+        "aspect-square" => push(
+            Property::AspectRatio,
+            StyleValue::AspectRatio(AspectRatio::new(1, 1)),
+        ),
+        "aspect-video" => push(
+            Property::AspectRatio,
+            StyleValue::AspectRatio(AspectRatio::new(16, 9)),
+        ),
         "flex-1" => push(Property::FlexGrow, StyleValue::Grow),
         "self-start" => push(Property::AlignSelf, StyleValue::AlignSelf(AlignSelf::Start)),
         "self-center" => push(
@@ -686,6 +773,28 @@ fn parse_token(token: &str) -> Result<Vec<StyleDeclaration>, &'static str> {
                 push(Property::MaxWidth, token_value(TokenId::Spacing(step)));
             } else if let Some(step) = spacing(token, "max-h-")? {
                 push(Property::MaxHeight, token_value(TokenId::Spacing(step)));
+            } else if let Some(step) = spacing(token, "inset-x-")? {
+                let value = token_value(TokenId::Spacing(step));
+                push(Property::InsetLeft, value);
+                push(Property::InsetRight, value);
+            } else if let Some(step) = spacing(token, "inset-y-")? {
+                let value = token_value(TokenId::Spacing(step));
+                push(Property::InsetTop, value);
+                push(Property::InsetBottom, value);
+            } else if let Some(step) = spacing(token, "inset-")? {
+                let value = token_value(TokenId::Spacing(step));
+                push(Property::InsetTop, value);
+                push(Property::InsetRight, value);
+                push(Property::InsetBottom, value);
+                push(Property::InsetLeft, value);
+            } else if let Some(step) = spacing(token, "top-")? {
+                push(Property::InsetTop, token_value(TokenId::Spacing(step)));
+            } else if let Some(step) = spacing(token, "right-")? {
+                push(Property::InsetRight, token_value(TokenId::Spacing(step)));
+            } else if let Some(step) = spacing(token, "bottom-")? {
+                push(Property::InsetBottom, token_value(TokenId::Spacing(step)));
+            } else if let Some(step) = spacing(token, "left-")? {
+                push(Property::InsetLeft, token_value(TokenId::Spacing(step)));
             } else {
                 return Err("unknown class token");
             }
@@ -972,6 +1081,103 @@ mod tests {
                 ),
             ]
         );
+    }
+
+    #[test]
+    fn position_inset_size_and_ratio_utilities_map_to_their_properties() {
+        let parsed = parse_class_literal(
+            "static relative absolute h-full aspect-square aspect-video \
+             top-2 right-3 bottom-4 left-6 inset-1 inset-x-2 inset-y-3",
+        )
+        .expect("parse");
+        let inset = |property, step| token(property, TokenId::Spacing(step));
+        assert_eq!(
+            parsed,
+            vec![
+                declaration(Property::Position, StyleValue::Position(Position::Static)),
+                declaration(Property::Position, StyleValue::Position(Position::Relative)),
+                declaration(Property::Position, StyleValue::Position(Position::Absolute)),
+                declaration(Property::Height, StyleValue::FullHeight),
+                declaration(
+                    Property::AspectRatio,
+                    StyleValue::AspectRatio(AspectRatio::new(1, 1))
+                ),
+                declaration(
+                    Property::AspectRatio,
+                    StyleValue::AspectRatio(AspectRatio::new(16, 9))
+                ),
+                inset(Property::InsetTop, SpacingToken::Step2),
+                inset(Property::InsetRight, SpacingToken::Step3),
+                inset(Property::InsetBottom, SpacingToken::Step4),
+                inset(Property::InsetLeft, SpacingToken::Step6),
+                inset(Property::InsetTop, SpacingToken::Step1),
+                inset(Property::InsetRight, SpacingToken::Step1),
+                inset(Property::InsetBottom, SpacingToken::Step1),
+                inset(Property::InsetLeft, SpacingToken::Step1),
+                inset(Property::InsetLeft, SpacingToken::Step2),
+                inset(Property::InsetRight, SpacingToken::Step2),
+                inset(Property::InsetTop, SpacingToken::Step3),
+                inset(Property::InsetBottom, SpacingToken::Step3),
+            ]
+        );
+    }
+
+    #[test]
+    fn inset_utilities_resolve_against_the_theme() {
+        let theme = Theme::light();
+        let resolved = |text: &str| -> Vec<(Property, StyleValue)> {
+            parse_class_literal(text)
+                .expect("parse")
+                .into_iter()
+                .map(|declaration| (declaration.property(), resolve(declaration.value(), &theme)))
+                .collect()
+        };
+        assert_eq!(
+            resolved("inset-2"),
+            vec![
+                (Property::InsetTop, StyleValue::Points(8)),
+                (Property::InsetRight, StyleValue::Points(8)),
+                (Property::InsetBottom, StyleValue::Points(8)),
+                (Property::InsetLeft, StyleValue::Points(8)),
+            ]
+        );
+        assert_eq!(
+            resolved("inset-y-1"),
+            vec![
+                (Property::InsetTop, StyleValue::Points(4)),
+                (Property::InsetBottom, StyleValue::Points(4)),
+            ]
+        );
+        assert_eq!(
+            resolved("left-6"),
+            vec![(Property::InsetLeft, StyleValue::Points(24))]
+        );
+    }
+
+    #[test]
+    fn invalid_layout_values_and_state_variants_are_errors() {
+        let step = parse_class_literal("top-9").expect_err("bad inset step");
+        assert_eq!(step[0].message(), "unknown spacing step");
+        let ratio = parse_class_literal("aspect-ultrawide").expect_err("unknown ratio");
+        assert_eq!(ratio[0].message(), "unknown class token");
+        let state = parse_class_literal("hover:absolute").expect_err("layout state variant");
+        assert_eq!(
+            state[0].message(),
+            "state variants may only set paint properties"
+        );
+        let state_inset = parse_class_literal("open:top-2").expect_err("layout state variant");
+        assert_eq!(
+            state_inset[0].message(),
+            "state variants may only set paint properties"
+        );
+    }
+
+    #[test]
+    fn aspect_ratios_are_positive_fractions() {
+        assert_eq!(AspectRatio::new(16, 9).numerator(), 16);
+        assert_eq!(AspectRatio::new(16, 9).denominator(), 9);
+        assert!((AspectRatio::new(16, 9).ratio() - 16.0 / 9.0).abs() < f32::EPSILON);
+        assert!((AspectRatio::new(1, 1).ratio() - 1.0).abs() < f32::EPSILON);
     }
 
     #[test]

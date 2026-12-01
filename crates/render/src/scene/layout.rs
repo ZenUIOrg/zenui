@@ -47,6 +47,13 @@ struct Emitter<'a> {
     clip: Rect,
     viewport: Viewport,
     elements: HashMap<NodeId, &'a SnapshotElement>,
+    /// 绝对定位节点 → 它的包含块；Taffy 把这些节点的 `location` 记为相对
+    /// 包含块，而不是声明父节点。
+    bases: &'a HashMap<TaffyNodeId, TaffyNodeId>,
+    /// 已发射节点的边框盒原点（场景坐标与内容坐标），按 Taffy 节点索引。
+    ///
+    /// 包含块总是已发射的祖先，因此绝对定位节点取基址时它已在表里。
+    origins: HashMap<TaffyNodeId, (Point, Point)>,
 }
 
 impl SceneCache {
@@ -120,7 +127,8 @@ fn emit(
     let clip = Rect::new(0.0, 0.0, viewport.width(), viewport.height());
     // 平移发生在布局之后：内容坐标不变，所有 emitted 几何共享同一偏移。
     let origin = Point::new(0.0, 0.0 - scroll_offset as f32);
-    let emitter = Emitter {
+    let bases = hoisted_bases(layout)?;
+    let mut emitter = Emitter {
         layout,
         snapshot,
         env,
@@ -131,6 +139,8 @@ fn emit(
             .elements()
             .map(|element| (element.id(), element))
             .collect(),
+        bases: &bases,
+        origins: HashMap::new(),
     };
     emitter.emit_node(layout.root, origin, Point::ZERO, shaper, &mut scene)?;
     // 与 GPU 剔除谓词一致：视口内的点只可能命中这份索引里的元素。
@@ -163,8 +173,11 @@ fn emit(
 impl Emitter<'_> {
     /// 发射一个节点；`origin` 是场景坐标原点（含滚动平移），`content_origin`
     /// 是同一节点的未平移内容坐标原点。
+    ///
+    /// 对绝对定位节点，两个原点已经是包含块的边框盒原点：Taffy 把这类节点的
+    /// `location` 记为相对包含块，而不是声明父节点。
     fn emit_node(
-        &self,
+        &mut self,
         node: TaffyNodeId,
         origin: Point,
         content_origin: Point,
@@ -184,15 +197,15 @@ impl Emitter<'_> {
             layout.size.width,
             layout.size.height,
         );
+        let border_origin = Point::new(rect.x, rect.y);
+        let content_border_origin = Point::new(content_rect.x, content_rect.y);
+        self.origins
+            .insert(node, (border_origin, content_border_origin));
         if node == self.layout.root {
             for child in self.layout.tree.children(node).map_err(layout_error)? {
-                self.emit_node(
-                    child,
-                    Point::new(rect.x, rect.y),
-                    Point::new(content_rect.x, content_rect.y),
-                    shaper,
-                    scene,
-                )?;
+                let (child_origin, child_content_origin) =
+                    self.child_origin(child, border_origin, content_border_origin)?;
+                self.emit_node(child, child_origin, child_content_origin, shaper, scene)?;
             }
             return Ok(());
         }
@@ -350,17 +363,52 @@ impl Emitter<'_> {
 
         for child in children {
             if self.layout.meta.get(&child).map(|meta| meta.kind) != Some(Kind::Text) {
-                self.emit_node(
-                    child,
-                    Point::new(rect.x, rect.y),
-                    Point::new(content_rect.x, content_rect.y),
-                    shaper,
-                    scene,
-                )?;
+                let (child_origin, child_content_origin) =
+                    self.child_origin(child, border_origin, content_border_origin)?;
+                self.emit_node(child, child_origin, child_content_origin, shaper, scene)?;
             }
         }
         Ok(())
     }
+
+    /// 子节点的基址：正常流子节点用声明父节点，绝对定位子节点用包含块。
+    fn child_origin(
+        &self,
+        child: TaffyNodeId,
+        parent: Point,
+        parent_content: Point,
+    ) -> Result<(Point, Point), SceneError> {
+        let Some(base) = self.bases.get(&child) else {
+            return Ok((parent, parent_content));
+        };
+        self.origins
+            .get(base)
+            .copied()
+            .ok_or_else(|| SceneError::Layout {
+                message: String::from(
+                    "an absolutely positioned node was laid out before its containing block",
+                ),
+            })
+    }
+}
+
+/// 每个绝对定位节点 → 它的包含块。
+///
+/// 包含块由已完成的 Taffy 布局记录：节点自己的 `hoisted_children` 就是它
+/// 认领的绝对定位盒子。文本 leaf 没有样式，只能是他人的包含块内容，不登记。
+fn hoisted_bases(layout: &RetainedLayout) -> Result<HashMap<TaffyNodeId, TaffyNodeId>, SceneError> {
+    let mut bases = HashMap::new();
+    for node in layout
+        .meta
+        .keys()
+        .copied()
+        .chain(std::iter::once(layout.root))
+    {
+        for child in layout.tree.hoisted_children(node).map_err(layout_error)? {
+            bases.insert(*child, node);
+        }
+    }
+    Ok(bases)
 }
 
 /// 场景坐标下的 run：内容坐标统一平移；shaping 本身与偏移无关。
