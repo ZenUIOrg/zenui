@@ -1,0 +1,115 @@
+//! 数据与语义属性键登记。
+
+use super::{UnknownName, VocabularyEntry, VocabularyKind};
+
+/// 元素的数据与语义属性键。
+///
+/// 当前渲染器读取 `value`、`checked`、`disabled`、`role`、`id`、`type`，以及作为
+/// 辅助技术名称与按下状态的 `label`、`pressed`；后两者继续接受旧名 `aria:label`、
+/// `aria:pressed`。其余键为类型化语义预留，当前没有消费者。
+///
+/// `class`、`style:*`、组件 props 与 `on:*` 事件不属于属性键：class 有独立的 token
+/// 词表，`style:*` 由宏按属性名类型检查，事件由 [`EventKey`](super::EventKey) 登记。
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum AttrKey {
+    /// 控件的值；`text-input` 当前以字符串使用该键。
+    Value,
+    /// 勾选状态；`checkbox` 当前使用该键。
+    Checked,
+    /// 禁用状态；禁用输入、焦点与事件派发。
+    Disabled,
+    /// 语义角色的字符串值；待迁移到 [`Role`](super::Role)。
+    Role,
+    /// 呈现用标识；节点身份仍由运行时分配。
+    Id,
+    /// 控件类型提示；按钮的 `submit` 当前参与表单提交。
+    Type,
+    /// 辅助技术名称；旧名 `aria:label` 仍被接受。
+    Label,
+    /// 按下的语义状态；旧名 `aria:pressed` 仍被接受。
+    Pressed,
+    /// 选中状态；用于列表项、标签等复合控件。
+    Selected,
+    /// 展开状态；用于树项、菜单与折叠区域。
+    Expanded,
+    /// 只读状态；值可读取但不可编辑。
+    ReadOnly,
+    /// 必填状态。
+    Required,
+    /// 输入无效；具体错误文本由其他名称来源表达。
+    Invalid,
+    /// 值范围下界。
+    ValueMin,
+    /// 值范围上界。
+    ValueMax,
+    /// 层级；标题与树项的深度。
+    Level,
+    /// 方向；水平或垂直。
+    Orientation,
+    /// 名称来源关系；指向提供名称的元素。
+    LabelledBy,
+    /// 描述来源关系；指向提供详细描述的元素。
+    DescribedBy,
+    /// 控制关系；指向该控件操作的元素。
+    Controls,
+    /// 活动后代关系；焦点留在控件上时，由它指向当前活动项。
+    ActiveDescendant,
+    /// 锚点关系；指向 overlay 或 popup 的定位元素。
+    Anchor,
+}
+
+/// 当前属性键登记表；顺序即迭代顺序。
+pub const ATTR_KEYS: &[VocabularyEntry<AttrKey>] = &[
+    VocabularyEntry::new(AttrKey::Value, "value"),
+    VocabularyEntry::new(AttrKey::Checked, "checked"),
+    VocabularyEntry::new(AttrKey::Disabled, "disabled"),
+    VocabularyEntry::new(AttrKey::Role, "role"),
+    VocabularyEntry::new(AttrKey::Id, "id"),
+    VocabularyEntry::new(AttrKey::Type, "type"),
+    VocabularyEntry::with_aliases(AttrKey::Label, "label", &["aria:label"]),
+    VocabularyEntry::with_aliases(AttrKey::Pressed, "pressed", &["aria:pressed"]),
+    VocabularyEntry::new(AttrKey::Selected, "selected"),
+    VocabularyEntry::new(AttrKey::Expanded, "expanded"),
+    VocabularyEntry::new(AttrKey::ReadOnly, "read-only"),
+    VocabularyEntry::new(AttrKey::Required, "required"),
+    VocabularyEntry::new(AttrKey::Invalid, "invalid"),
+    VocabularyEntry::new(AttrKey::ValueMin, "value-min"),
+    VocabularyEntry::new(AttrKey::ValueMax, "value-max"),
+    VocabularyEntry::new(AttrKey::Level, "level"),
+    VocabularyEntry::new(AttrKey::Orientation, "orientation"),
+    VocabularyEntry::new(AttrKey::LabelledBy, "labelled-by"),
+    VocabularyEntry::new(AttrKey::DescribedBy, "described-by"),
+    VocabularyEntry::new(AttrKey::Controls, "controls"),
+    VocabularyEntry::new(AttrKey::ActiveDescendant, "active-descendant"),
+    VocabularyEntry::new(AttrKey::Anchor, "anchor"),
+];
+
+impl AttrKey {
+    /// 按 canonical 名称或旧名称查找属性键。
+    ///
+    /// # Errors
+    ///
+    /// 名称未登记时返回 [`UnknownName`]，其
+    /// [`kind`](UnknownName::kind) 是 [`VocabularyKind::Attribute`]。
+    pub fn from_name(name: &str) -> Result<Self, UnknownName> {
+        super::lookup(ATTR_KEYS, VocabularyKind::Attribute, name)
+    }
+
+    /// 这个属性键的登记项。
+    ///
+    /// 每个 variant 在 [`ATTR_KEYS`] 中恰有一条登记；缺登记是 crate 内部错误，
+    /// 由本模块的单元测试覆盖。
+    pub fn descriptor(self) -> &'static VocabularyEntry<Self> {
+        super::descriptor(ATTR_KEYS, self)
+    }
+
+    /// canonical 属性名。
+    pub fn name(self) -> &'static str {
+        self.descriptor().name()
+    }
+
+    /// 仍被接受的旧属性名。
+    pub fn aliases(self) -> &'static [&'static str] {
+        self.descriptor().aliases()
+    }
+}
