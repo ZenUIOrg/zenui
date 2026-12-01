@@ -1,3 +1,8 @@
+---
+status: accepted
+date: 2026-11-27
+---
+
 # ADR-0026: Published presentation updates and renderer-side delta application
 
 Consumers of `PresentationSnapshot` currently read a complete root whenever the tree revision moves, and `Scene::build` performs a full layout from that root. The presentation plan (§19) requires the runtime to publish a `PresentationUpdate { snapshot, delta }` instead, with the renderer owning an `applied_revision` cursor and falling back to a full root on any gap. This ADR records the publication, delta and cursor contract shipped for that step; persistent chunked snapshots and incremental layout/damage that consume the same keys are the remainder of the same decision.

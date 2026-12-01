@@ -1,3 +1,8 @@
+---
+status: accepted
+date: 2026-11-22
+---
+
 # Host owns presentation transients; the scene resolves styles
 
 Hover, pointer-press and input modality change with every mouse move and must not enter the committed presentation snapshot. The Windows host tracks them as presentation transients, passes them to `Scene::build_with` through `SceneEnv`, and re-hit-tests the last pointer position before every scene build so a filtered, reordered or removed node cannot keep a stale target. Buttons and checkboxes activate on release over the same enabled node; capture loss, focus loss and close clear the press.
@@ -20,4 +25,4 @@ Application appearance is the opposite case. It is committed application state: 
 
 ## 状态更新（2026-11）
 
-`PresentationSnapshot` 的持久化、delta 与 UIA 发布契约由 [ADR-0026](0026-published-presentation-updates-and-deltas.md) 承接；`SceneEnv` 仍为 `Copy + Eq`，环境代际、交互路径与外观的缓存分工不变。滚动、文本缩放与高对比度不推进树 revision，只有应用外观进入快照。相关门禁见 [性能门禁](../实现/性能门禁.md) 与 [验证重点](../实现/验证重点.md)。
+`PresentationSnapshot` 的持久化、delta 与 UIA 发布契约由 [ADR-0026](0026-published-presentation-updates-and-deltas.md) 承接；`SceneEnv` 仍为 `Copy + Eq`，环境代际、交互路径与外观的缓存分工不变。滚动、文本缩放与高对比度不推进树 revision，只有应用外观进入快照。相关门禁见 [性能门禁](../internals/性能门禁.md) 与 [验证重点](../internals/验证重点.md)。

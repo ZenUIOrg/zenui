@@ -1,3 +1,8 @@
+---
+status: accepted
+date: 2026-11-28
+---
+
 # Signal/Memo 槽位回收、消费者索引与 owner cleanup 边界
 
 Signal 与 Memo 的槽位在 owner 释放后必须可以复用，否则滚动、过滤和分支切换会让响应式 arena 随历史增长。本文记录 #386 落地的三项决策：槽位代际回收、来源到绑定/结构触发的消费者索引，以及把 cleanup 推迟到 `RefCell<State>` 借用之外的释放批次。

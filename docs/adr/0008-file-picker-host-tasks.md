@@ -1,3 +1,9 @@
+---
+status: superseded-in-part
+date: 2026-11-22
+superseded_by: [0009, 0016]
+---
+
 # File pickers are host tasks with explicit job ownership
 
 > Superseded in part by [ADR-0009](0009-file-dialog-family.md): the entry point is now `WindowCtx::request_file_dialog`, and the family covers open, save and folder selection. This page remains the historical record of the open-file slice and its host-task contract.
@@ -32,4 +38,4 @@ COM is initialized lazily on the UI thread with `CoInitializeEx(COINIT_APARTMENT
 
 A pending picker survives `drive_tasks` and `settle_tasks` and completes only through its backend. Dialog failures are values; the task model never panics for them. The shell dialog is modal on the UI thread: closing the last window while it is open waits for the user to dismiss it, and programmatic cancellation is not part of this slice. Save dialogs, folder pickers and their native mapping are recorded in [ADR-0009](0009-file-dialog-family.md); drag-and-drop is recorded in [ADR-0016](0016-ole-file-drop-target.md). Initial-directory/MRU policy and programmatic cancellation remain out of scope.
 
-Hidden and injected-presenter tests exercise request routing, exactly-once completion, nested message pumping and Host usability, but they are not native acceptance. The visible Windows run is recorded in [stage-three file picker acceptance](../实现/stage-three-文件对话框-验收.md); ADR-0005's rule that hidden smoke and WARP are partial evidence still applies. The API and behavior are described in [window and task SDK](../SDK/窗口与任务.md).
+Hidden and injected-presenter tests exercise request routing, exactly-once completion, nested message pumping and Host usability, but they are not native acceptance. The visible Windows run is recorded in [stage-three file picker acceptance](../acceptance/stage-three-文件对话框-验收.md); ADR-0005's rule that hidden smoke and WARP are partial evidence still applies. The API and behavior are described in [window and task SDK](../guide/窗口与任务.md).

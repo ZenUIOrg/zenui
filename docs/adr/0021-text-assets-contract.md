@@ -1,3 +1,8 @@
+---
+status: accepted
+date: 2026-11-26
+---
+
 # Text assets are validated at cache construction and default to no system fallback
 
 Scene construction currently always shapes with Parley's system font collection. An application that ships its own font has no way to register it, cannot state a fallback order, and gets no diagnostic when an asset is missing or corrupt: text silently falls back to whatever the machine provides, so measurements, wrapping and caret geometry differ between machines. #279 asks for a renderer-level text-asset contract, and #284 implements it.
@@ -38,4 +43,4 @@ The template loader searches `<exe dir>/assets/NotoSansSC-Regular.otf` first and
 
 A cache built with assets is not interchangeable with a default cache: metrics and glyphs differ, and applications must keep one cache per configured asset set. `TextRun::font()` exposes the underlying `FontData`, so tests assert which blob shaped a run instead of inferring it from geometry.
 
-The template, its assets directory and the release layout consume this contract; the visible and negative runs are recorded in [stage-two 文本资产验收](../实现/stage-two-文本资产-验收.md). The segmentation-provider field carries the coverage and version contract from ADR-0020. The SDK renderer page documents the asset API; the quick-start, template README and release page document the asset path, diagnostics and three licenses.
+The template, its assets directory and the release layout consume this contract; the visible and negative runs are recorded in [stage-two 文本资产验收](../acceptance/stage-two-文本资产-验收.md). The segmentation-provider field carries the coverage and version contract from ADR-0020. The SDK renderer page documents the asset API; the quick-start, template README and release page document the asset path, diagnostics and three licenses.

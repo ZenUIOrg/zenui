@@ -1,0 +1,40 @@
+# 当前能力
+
+本页描述当前 `main` 上实际交付的能力，以及仍然开放的缺口。它不替代测试或验收记录：每一行都指向可执行的测试或历史验收页。历史验收页冻结在各自 baseline，不描述当前实现。
+
+核对基线：2026-12-01 · `3d6afec`。
+
+## 平台
+
+| 平台 | 状态 | 说明 |
+| --- | --- | --- |
+| Windows 10/11 x64 | 已交付 | Win32 + DX12 宿主；可见窗口需要交互式桌面，CI 使用隐藏窗口与 WARP 回退 |
+| Linux / macOS | 部分 | 只有 headless Runtime 与跨平台 crate；没有原生宿主 |
+| 跨显示器混合 DPI | 开放缺口 | #63；单屏运行中缩放已有记录 |
+| 真实 GPU device loss | 部分 | 策略见 [ADR-0017](adr/0017-device-loss-recovery.md)；单屏实机尝试未观察到丢失，真实恢复仍无证据 |
+
+## 能力
+
+| 能力 | 状态 | 证据 | 缺口 / 备注 |
+| --- | --- | --- | --- |
+| Headless Runtime、target API、行模型、事务、Owner、任务 | 已交付 | `crates/runtime/tests/`、`crates/zenui/tests/`、`crates/conformance/tests/public_sdk/` | — |
+| Windows 窗口、输入、IME、DPI、隐藏 smoke | 已交付 | `crates/windows/tests/hidden_smoke.rs`、[stage-two 验收](acceptance/stage-two-验收.md) | 混合 DPI 见上 |
+| 多窗口、显示/隐藏、关闭/重开、关闭确认、应用会话 | 已交付 | `crates/runtime/tests/windows/close_confirmation.rs`、`window_visibility.rs`、`session.rs`、[多窗口验收](acceptance/stage-three-多窗口-验收.md)、[会话验收](acceptance/stage-three-会话-验收.md) | 节点级上下文菜单未交付 |
+| 原生打开/保存/文件夹对话框、宿主任务 | 已交付 | `crates/windows/tests/file_dialog.rs`、[文件对话框验收](acceptance/stage-three-文件对话框-验收.md)、[保存与文件夹验收](acceptance/stage-three-保存与文件夹-验收.md) | — |
+| OLE 文件拖放 | 已交付 | `crates/runtime/tests/events/file_drop.rs`、[文件拖放验收](acceptance/stage-three-文件拖放-验收.md) | — |
+| 整页滚动、焦点显露、覆盖层滚动条 | 已交付 | `crates/runtime/tests/events/reveal.rs`、[滚动总验收](acceptance/stage-three-滚动总验收.md)、[滚动条验收](acceptance/stage-three-滚动条-验收.md) | — |
+| 窗口化 `For`（10,000 行） | 已交付 | `crates/runtime/tests/models/windowed_for.rs`、[窗口化 For 验收](acceptance/stage-three-窗口化-for-验收.md) | — |
+| 菜单栏、快捷键、窗口级上下文菜单、托盘 | 已交付 | `crates/runtime/tests/windows/menu_commands.rs`、`menu_context.rs`、`menu_shortcuts.rs`、`tray.rs`、[菜单栏验收](acceptance/stage-three-菜单栏-验收.md)、[托盘验收](acceptance/stage-three-托盘-验收.md) | 节点级上下文菜单未交付 |
+| 中文 IME、文本编辑历史、外部替换、剪贴板 | 已交付 | `crates/runtime/tests/text/`、`crates/runtime/tests/events/char_input.rs`、[文本编辑历史验收](acceptance/stage-three-文本编辑历史-验收.md)、[剪贴板验收](acceptance/stage-three-剪贴板-验收.md) | — |
+| UIA 树、动作、事件、TextPattern、ScrollPattern | 已交付 | `crates/windows/src/host/tests/`、[辅助技术总验收](acceptance/stage-three-辅助技术总验收.md)、[辅助技术文本验收](acceptance/stage-three-辅助技术文本-验收.md)、[辅助技术滚动验收](acceptance/stage-three-辅助技术滚动-验收.md) | 真实 Narrator/第三方 IME 的组合矩阵仍靠残余人工检查 |
+| 高对比度、文本缩放、系统偏好 | 已交付 | [系统偏好验收](acceptance/stage-three-系统偏好-验收.md)、[高对比度验收](acceptance/stage-three-高对比度-验收.md)、[文本缩放验收](acceptance/stage-three-文本缩放-验收.md) | — |
+| 长运行、空闲重绘、性能/内存门禁 | 部分 | [长运行验收](acceptance/stage-three-长运行-验收.md)、[空闲重绘验收](acceptance/stage-three-空闲重绘-验收.md)、[性能门禁](internals/性能门禁.md) | 固定 `perf-windows` runner 尚未登记 |
+| 公共测试宿主 `zenui-test` | 未交付 | — | 计划项；当前测试能力在仓库内部 |
+| 原生可见窗口的自动化 E2E | 未交付 | — | 计划项；当前可见行为依赖人工验收 |
+
+## 阅读规则
+
+- “已交付”表示当前代码、测试或历史验收中有对应证据；不表示所有平台、DPI 或第三方输入法组合都已验证。
+- 验收记录是历史证据，不是当前能力；见[验收索引](acceptance/README.md)。
+- 测试代码是行为的第一证据；验收页用于测试覆盖不到的实机行为与负证据。
+- 能力变化时更新本页，并在同一个 PR 中更新对应 canonical 页面；见[文档策略](agents/doc-policy.md)。

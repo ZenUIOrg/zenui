@@ -1,0 +1,86 @@
+# 文档地图
+
+本页是 ZenUI 文档的唯一入口。先确定你要找的是“现在是什么”“为什么这样定”“当时跑了什么”还是“打算做什么”，再进入对应目录。文档类型与更新规则见[文档策略](agents/doc-policy.md)。
+
+## 按任务找
+
+| 你想… | 去… |
+| --- | --- |
+| 知道现在能做什么、还缺什么 | [当前能力](status.md) |
+| 写一个 ZenUI 应用 | [用户指南](guide/) · [快速开始](guide/快速开始.md) · [从空目录开始](guide/从空目录开始.md) |
+| 查界面语法 | [视图语法参考](reference/视图语法参考.md) |
+| 改内部实现 | [ARCHITECTURE.md](../ARCHITECTURE.md) · [实现架构](internals/) |
+| 查领域术语 | [GLOSSARY.md](../GLOSSARY.md) |
+| 看为什么这样设计 | [ADR 索引](adr/README.md) |
+| 看还没实现的设计 | [设计索引](design/README.md) |
+| 看验收记录与证据 | [验收索引](acceptance/README.md) |
+| 了解产品方向 | [愿景](product/愿景.md) · [路线图](product/路线图.md) |
+| 了解 agent 约定 | [AGENTS.md](../AGENTS.md) · [领域文档约定](agents/domain.md) · [Issue 约定](agents/issue-tracker.md) · [Triage 标签](agents/triage-labels.md) |
+
+## 目录与生命周期
+
+| 目录 | 内容 | 生命周期 |
+| --- | --- | --- |
+| `status.md` | 当前能力、证据链接与缺口 | 当前；随能力更新 |
+| `guide/` | 用户任务指南 | 当前；随 SDK 更新 |
+| `reference/` | 语法与参考 | 当前；随实现更新 |
+| `internals/` | 当前实现架构、门禁与验证 | 当前；随代码同 PR 更新 |
+| `adr/` | 已接受的决策 | 冻结；append-only |
+| `design/` | 目标模型与设计提案 | 草案/冻结；实现后归档 |
+| `acceptance/` | 历史验收记录与证据 | 冻结；新运行新建记录 |
+| `product/` | 愿景与路线图 | 当前；按阶段更新 |
+| `agents/` | 代理与工具约定 | 当前；随流程更新 |
+
+## 用户指南
+
+- [快速开始](guide/快速开始.md)：模板入口、工具链、工作区结构与内部示例。
+- [从空目录开始](guide/从空目录开始.md)：在仓库外复制模板或使用 git 依赖，准备 Windows 构建环境、运行第一个窗口并生成 release exe。
+- [界面与组件](guide/界面与组件.md)：组件、属性、条件、列表和 `view!`。
+- [数据与更新](guide/数据与更新.md)：Signal、Memo、Store、Field 和异步边界。
+- [窗口与任务](guide/窗口与任务.md)：窗口实例、关闭确认、对话框和任务归属。
+- [样式与输入](guide/样式与输入.md)：静态 class、typed style、文本编辑和 IME。
+- [渲染场景](guide/渲染场景.md)：布局、文本、绘制、内容接入和 GPU 渲染层。
+
+## 参考
+
+- [视图语法参考](reference/视图语法参考.md)：`view!` 的标签、属性、事件、数据位与条件语法。
+
+## 实现
+
+- [技术架构](internals/技术架构.md)：目标技术模型、身份、执行边界与研究借鉴。
+- [渲染与平台](internals/渲染与平台.md)：布局、文本、绘制、内容接入和宿主能力。
+- [facade 规范路径](internals/facade-规范路径.md)：公共入口、宏契约与 Tier 表。
+- [工作区治理](internals/工作区治理.md)：成员继承、实测 MSRV、release profile 与尺寸基线。
+- [性能门禁](internals/性能门禁.md)：固定负载、基线文件、计数上限与时间噪声预算。
+- [验证重点](internals/验证重点.md)：目标模型落地时需要验证的关键语义。
+- [门禁覆盖](internals/门禁覆盖.md)：正确性、性能、文档与 ADR 门禁到测试/页面的映射。
+- [架构总览](../ARCHITECTURE.md)：当前 workspace 的分层、依赖图、模块地图、不变量与公共 API 分层。
+
+## 决策与设计
+
+- [ADR 索引](adr/README.md)：31 篇决策记录，含状态、日期与取代关系。
+- [设计索引](design/README.md)：目标模型、设计草案与历史设计。
+
+## 验收
+
+- [验收索引](acceptance/README.md)：按记录列出的历史验收页、baseline、证据与状态。
+- [证据目录说明](acceptance/evidence/README.md)：截图/日志的命名、引用与预算规则。
+
+## 产品
+
+- [愿景](product/愿景.md)：产品定位、原则与边界。
+- [路线图](product/路线图.md)：以 Windows 为首个完整产品平台的实现顺序与阶段判据。
+
+## 代理与流程
+
+- [文档策略](agents/doc-policy.md)：文档类型、front matter、更新、归档与完成定义。
+- [领域文档约定](agents/domain.md)：探索代码库时如何消费 GLOSSARY 与 ADR。
+- [Issue 约定](agents/issue-tracker.md)：issue 位置与 `gh` 用法。
+- [Triage 标签](agents/triage-labels.md)：五个默认标签的含义。
+
+## 维护
+
+- [文档图片](assets/README.md)：README 与用户文档引用的图片及来源。
+- 文档操作流程：`.agents/skills/docs/SKILL.md`。
+- 文档检查：`cargo run -p xtask --locked -- check-docs`。
+- 例外：`docs/check-allowlist.json` 的每条必须带 reason 与到期日。

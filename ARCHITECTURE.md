@@ -1,6 +1,6 @@
 # ZenUI 架构
 
-本页描述当前 workspace 的分层、crate 依赖、模块归属、跨 crate 不变量与公共 API 稳定性。目标技术模型见[技术架构](docs/实现/技术架构.md)；规范路径与宏契约见 [facade 规范路径](docs/实现/facade-规范路径.md)；成员继承、MSRV 与 profile 见[工作区治理](docs/实现/工作区治理.md)。
+本页描述当前 workspace 的分层、crate 依赖、模块归属、跨 crate 不变量与公共 API 稳定性。目标技术模型见[技术架构](docs/internals/技术架构.md)；规范路径与宏契约见 [facade 规范路径](docs/internals/facade-规范路径.md)；成员继承、MSRV 与 profile 见[工作区治理](docs/internals/工作区治理.md)。
 
 crate 边以 `cargo metadata --format-version 1 --no-deps --locked` 的输出为准。`cargo run -p xtask --locked -- check-architecture` 按本页的允许表检查依赖边、unsafe 边界、文件与测试目标预算，并编译一个只依赖公共 facade 的最小 consumer；CI 的 `architecture` job 运行同一命令。文末列出完整验证命令。
 
@@ -91,7 +91,7 @@ Tier 是稳定性与发布承诺，分层是依赖方向；二者不一一对应
 5. **UIA 派生**（[ADR-0012](docs/adr/0012-uia-derived-tree-and-action-queue.md)）：每个 HWND 的 UIA 树从当前 snapshot 与 scene 派生；写操作进入该窗口唯一的 typed action queue，由 UI 线程重验；没有进程级 UIA 树，也没有 provider 线程的 runtime 写入。
 6. **响应式生命周期**（[ADR-0027](docs/adr/0027-reactive-slot-recycling-and-cleanup.md)）：槽位复用推进 generation，旧句柄不会命中新节点；owner cleanup 决定资源释放顺序；没有全局注册表或跨 runtime 的槽位复用。
 7. **契约方向**（[ADR-0028](docs/adr/0028-virtual-workspace-and-facade.md)、[ADR-0029](docs/adr/0029-presentation-contract.md)、[ADR-0030](docs/adr/0030-view-contract.md)、[ADR-0031](docs/adr/0031-host-contract.md)）：presentation 是纯数据，不含几何、闭包、句柄或运行时状态；view 不依赖 runtime，也不携带 runtime 句柄；host 不含 Win32 类型、不调用 OS；facade 不依赖 render、host 或 windows；runtime 不依赖 renderer、host 或平台 crate。
-8. **唯一公共路径**（[ADR-0032](docs/adr/0032-public-api-tiers.md)、[facade 规范路径](docs/实现/facade-规范路径.md)）：每个公共类型只有一个 canonical path；`zenui::model`、`zenui::style`、`zenui::view`、`zenui::presentation`、`zenui::prelude` 是模块入口；宏只生成 `::zenui::view::*`、`::zenui::style::*` 与 facade 根类型/函数；根上的 `MountPlan`/`MountError`/`MountResult` 是宏输出冻结的别名，不对应第二个规范路径。
+8. **唯一公共路径**（[ADR-0032](docs/adr/0032-public-api-tiers.md)、[facade 规范路径](docs/internals/facade-规范路径.md)）：每个公共类型只有一个 canonical path；`zenui::model`、`zenui::style`、`zenui::view`、`zenui::presentation`、`zenui::prelude` 是模块入口；宏只生成 `::zenui::view::*`、`::zenui::style::*` 与 facade 根类型/函数；根上的 `MountPlan`/`MountError`/`MountResult` 是宏输出冻结的别名，不对应第二个规范路径。
 9. **稳定性与发布**（[ADR-0032](docs/adr/0032-public-api-tiers.md)）：Tier 1/2/3 按 crate 划分；公共报告/诊断类型优先 `#[non_exhaustive]`；sealed trait 只用于明确不允许下游实现的内部扩展点；`doc(hidden)` 不是可见性或 semver 边界；1.0 前全部 crate `publish = false`。
 10. **测试与尺寸预算**：生产文件目标区间 500–1,500 行；SDK 生产文件硬上限 2,000 行，D13 引擎例外上限 3,000 行（当前 3 个：`crates/runtime/src/runtime/state.rs` 2,907、`crates/runtime/src/runtime/mount.rs` 2,892、`crates/core/src/txn.rs` 2,434）；顶层集成测试目标上限 20 个（当前 17 个）；GPU、UIA 与 hidden smoke 串行执行；`zenui-test-support` 只允许出现在 dev-dependencies。`check-architecture` 在超限时使构建失败；`size-report` 报告行数热点与测试目标数。当前 SDK 生产文件 112 个、57,489 行，10 个超过 1,500 行。
 
@@ -126,7 +126,7 @@ Tier 是稳定性与发布承诺，分层是依赖方向；二者不一一对应
 | `zenui::presentation` | 呈现输出契约：节点身份、快照、增量与文本编辑状态 | `zenui-presentation` |
 | `zenui::prelude` | 高频稳定类型与宏的便利子集 | facade 汇总 |
 
-`prelude` 不定义规范路径，也不承诺完整导出；新类型先进入规范路径，稳定且高频后才加入。完整路径表、宏契约与已移除的转发见 [facade 规范路径](docs/实现/facade-规范路径.md)。
+`prelude` 不定义规范路径，也不承诺完整导出；新类型先进入规范路径，稳定且高频后才加入。完整路径表、宏契约与已移除的转发见 [facade 规范路径](docs/internals/facade-规范路径.md)。
 
 ## 验证
 
@@ -149,7 +149,7 @@ cargo run -p xtask --locked -- size-report               # 行数热点与测试
 
 - [GLOSSARY.md](GLOSSARY.md)：共享领域词汇。
 - [docs/adr](docs/adr/)：已接受的架构决策。
-- [facade 规范路径](docs/实现/facade-规范路径.md)：公共入口、宏契约与 Tier 表。
-- [技术架构](docs/实现/技术架构.md)：目标技术模型与身份、执行边界。
-- [工作区治理](docs/实现/工作区治理.md)：成员继承、MSRV、lint 与尺寸基线。
-- [验证重点](docs/实现/验证重点.md)与[门禁覆盖](docs/实现/门禁覆盖.md)：行为证据到测试的映射。
+- [facade 规范路径](docs/internals/facade-规范路径.md)：公共入口、宏契约与 Tier 表。
+- [技术架构](docs/internals/技术架构.md)：目标技术模型与身份、执行边界。
+- [工作区治理](docs/internals/工作区治理.md)：成员继承、MSRV、lint 与尺寸基线。
+- [验证重点](docs/internals/验证重点.md)与[门禁覆盖](docs/internals/门禁覆盖.md)：行为证据到测试的映射。

@@ -1,3 +1,8 @@
+---
+status: accepted
+date: 2026-11-24
+---
+
 # ADR-0012: The UIA tree is derived per HWND and writes cross one action queue
 
 Windows accessibility support grew across several slices: a read-only tree, Invoke/Toggle/Value/SetFocus, focus/state/structure events, a minimal `TextPattern`, and a window-root `ScrollPattern`. This ADR records the contract those slices share so later work does not introduce a second retained tree, a second scroll model or provider-thread mutation of the runtime.

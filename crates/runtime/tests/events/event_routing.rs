@@ -1709,7 +1709,7 @@ fn a_plain_click_reports_the_kept_text_frame_its_flush_publishes() {
     );
 }
 
-/// 方案 §16.3/§16.5：事件处理器支持零参数或一参数。零参数形式在宏展开期
+/// 事件处理器支持零参数或一参数。零参数形式在宏展开期
 /// 按槽位的 payload 类型包装，运行时派发时不传递 payload，也不能控制 flow。
 /// 本用例只走公开入口，逐一运行每个非 click 事件槽。
 #[test]

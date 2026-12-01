@@ -1,8 +1,14 @@
+---
+status: accepted
+date: 2026-12-01
+supersedes: [0028]
+---
+
 # 外部渲染器叠加合成与原型退役
 
 ## 背景
 
-应用需要把 ZenUI 绘制叠加在外部渲染器（3D 场景、视频或自定义 GPU 管线）产生的颜色目标上。`zenui-render` 已经能把 `Scene` 画进任意 `TextureView`，但产品还没有外部纹理、叠加合成或 3D 内容叶的实现；[渲染与平台](../实现/渲染与平台.md)把“图像、外部纹理与 3D”列为目标能力。
+应用需要把 ZenUI 绘制叠加在外部渲染器（3D 场景、视频或自定义 GPU 管线）产生的颜色目标上。`zenui-render` 已经能把 `Scene` 画进任意 `TextureView`，但产品还没有外部纹理、叠加合成或 3D 内容叶的实现；[渲染与平台](../internals/渲染与平台.md)把“图像、外部纹理与 3D”列为目标能力。
 
 仓库曾用 `examples/desktop_poc` 与 `examples/native_poc` 验证这些机制。两个原型各自是独立 workspace、独立锁文件，只由单独的 CI 矩阵构建；`desktop_poc` 的核心像素断言写在 `main()` 里，`cargo test` 只编译、不执行，CI 从未验证过合成结果。
 

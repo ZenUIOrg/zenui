@@ -1,3 +1,9 @@
+---
+status: accepted
+date: 2026-11-25
+supersedes: [0008]
+---
+
 # File drops use one OLE IDropTarget per visible handled window
 
 Windows file drops are delivered as `DropEvent` through `WindowCtx::on_drop`. The native host registers an OLE `IDropTarget` on each visible window that registered a handler, negotiates COPY-only effects for `CF_HDROP`, and queues extracted paths for the UI thread. The runtime gains no drag state machine, no second file list and no implicit task; applications decide whether a drop starts a worker, updates a model or is ignored.
@@ -70,4 +76,4 @@ The native host needs OLE on its UI thread; a thread already in another COM apar
 
 No custom drag image, drag-over highlight, drop-position hit testing, auto-scroll or programmatic drag is implemented. The target accepts over the whole client area and relies on the shell cursor/effect. Out of scope for this slice: text/URL/image drops, MOVE/LINK effects, multiple simultaneous drags and cross-monitor behavior.
 
-Fake `IDataObject` tests cover effects, extraction and registration policy; medium release is enforced by the single `ReleaseStgMedium` path in `collect_paths`, but the current tests do not assert that call directly. Hidden tests cover the runtime validation and lifetime. Together they are partial evidence. The visible Windows acceptance at 100% and 150% is recorded in [stage-three file drop acceptance](../实现/stage-three-文件拖放-验收.md); the `DropEvent` API and validation rules are described in the [window and task SDK](../SDK/窗口与任务.md).
+Fake `IDataObject` tests cover effects, extraction and registration policy; medium release is enforced by the single `ReleaseStgMedium` path in `collect_paths`, but the current tests do not assert that call directly. Hidden tests cover the runtime validation and lifetime. Together they are partial evidence. The visible Windows acceptance at 100% and 150% is recorded in [stage-three file drop acceptance](../acceptance/stage-three-文件拖放-验收.md); the `DropEvent` API and validation rules are described in the [window and task SDK](../guide/窗口与任务.md).

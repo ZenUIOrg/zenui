@@ -486,7 +486,7 @@ pub(super) fn charge_handler_slot() -> bool {
 /// 拟议结构失败时的报告优先级。
 ///
 /// 结构 staging 记下的写入拒绝优先于同一作用域里随后发现的 factory/挂载
-/// 错误（方案 §16.2 的“拒绝优先”）：拒绝本身就是拟议结构失败的原因，不能
+/// 错误（拒绝优先）：拒绝本身就是拟议结构失败的原因，不能
 /// 因为 `mount_plan` 或预刷新后来的错误把它静默降级。用户 panic 仍按 panic
 /// 报告，标记只被消费——把 panic 换成写入拒绝会掩盖开发期错误。
 pub(super) fn structure_failure(

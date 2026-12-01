@@ -618,8 +618,8 @@ fn a_reveal_settles_without_repeating() {
             ..Default::default()
         },
     );
-    // ADR-0010 的 reveal 预算与 ADR-0011 的行窗口 pass 2 相加；方案
-    // §15.5 已按这两个分账预算修正，不再要求全局两遍/顺延计数器。
+    // ADR-0010 的 reveal 预算与 ADR-0011 的行窗口 pass 2 相加；
+    // 这两个分账预算已修正，不再要求全局两遍/顺延计数器。
     assert!(
         host.counters.scene_builds - reveal_builds <= 4,
         "a reveal frame is bounded: pass one, at most two reveal passes and one row-window build"

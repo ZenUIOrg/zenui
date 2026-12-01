@@ -1,3 +1,9 @@
+---
+status: superseded-in-part
+date: 2026-11-22
+superseded_by: [0019]
+---
+
 # Text edit history is runtime-local and the model stays the value authority
 
 A plain `text-input` now keeps bounded undo/redo history in the headless runtime. Consecutive single-scalar inserts are coalesced into one bounded undo entry; each backspace, delete-forward, multi-scalar insert, whole-value replacement or composition commit records its own entry. Undo and redo re-dispatch exactly one `on:input`, so the application model remains the authority for the value; the runtime never silently rewrites the editor's value behind the model. There is no new prop, no host-owned editor state and no widget layer.
@@ -55,4 +61,4 @@ Application-selected selection policies keyed by replacement reason remain out o
 
 ## Consequences
 
-The Windows host maps Ctrl+Z/Ctrl+Y on the focused enabled text input to `Runtime::undo_node`/`redo_node` and requests reveal and repaint; undo/redo do not use the clipboard and do not change the demo in this milestone. Visible host acceptance is recorded in [stage-three 文本编辑历史验收](../实现/stage-three-文本编辑历史-验收.md). The runtime API is headless and deterministic: tests drive words, spaces, the 64-scalar run bound, movement, focus changes, backspace/delete, paste-shaped inserts, composition, CJK and emoji, external replacements, shared Signals, visibility, caps and unmounting through public runtime entry points, plus one runtime-internal test that inspects a dead slot to prove history text was released.
+The Windows host maps Ctrl+Z/Ctrl+Y on the focused enabled text input to `Runtime::undo_node`/`redo_node` and requests reveal and repaint; undo/redo do not use the clipboard and do not change the demo in this milestone. Visible host acceptance is recorded in [stage-three 文本编辑历史验收](../acceptance/stage-three-文本编辑历史-验收.md). The runtime API is headless and deterministic: tests drive words, spaces, the 64-scalar run bound, movement, focus changes, backspace/delete, paste-shaped inserts, composition, CJK and emoji, external replacements, shared Signals, visibility, caps and unmounting through public runtime entry points, plus one runtime-internal test that inspects a dead slot to prove history text was released.

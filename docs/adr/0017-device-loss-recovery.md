@@ -1,8 +1,13 @@
+---
+status: accepted
+date: 2026-11-25
+---
+
 # Device loss is signal-classified and recovered with bounded attempts
 
 A lost wgpu/DX12 device is a platform event, not an application failure. The host keeps the runtime, its activations and their presentation snapshots, rebuilds one device/queue/renderer and one surface per live window, and treats recovery as complete only after the new device has presented a frame. A driver removal and an API misuse stay distinct: `Validation` is loss only while the current device's loss signal is set; without that signal it remains a fatal surface error. Recovery is bounded, never sleeps on the UI thread, and reports an unrecoverable loss as a typed `HostError` with the attempt count and the adapter used by the final attempt.
 
-The single-screen hardware spike in this ticket did not observe a real device loss. The policy below is derived from wgpu's contract, the existing one-shot rebuild/preservation path, synthetic destruction tests and the spike's negative result; the current host does not yet implement the signal, bound, latch or typed error, and #211–#213 add them. This ADR makes no real-GPU recovery claim; real hardware evidence remains with #214. Raw spike readings are in [the device-loss spike record](../实现/证据/device-loss/spike.txt).
+The single-screen hardware spike in this ticket did not observe a real device loss. The policy below is derived from wgpu's contract, the existing one-shot rebuild/preservation path, synthetic destruction tests and the spike's negative result; the current host does not yet implement the signal, bound, latch or typed error, and #211–#213 add them. This ADR makes no real-GPU recovery claim; real hardware evidence remains with #214. Raw spike readings are in [the device-loss spike record](../acceptance/evidence/device-loss/spike.txt).
 
 ## Decision
 
@@ -41,12 +46,12 @@ The single-screen hardware spike in this ticket did not observe a real device lo
 
 ### Evidence boundary
 
-- Host unit tests that set `device_lost` directly (`device_loss_rebuilds_every_window_surface`, `device_loss_preserves_the_applied_scroll_offset`) and the temporary `Device::destroy()` probe in [spike.txt](../实现/证据/device-loss/spike.txt) are synthetic. They exercise the rebuild and preservation paths, not a driver removal.
-- Real-hardware acceptance belongs to #214. The 2026-11-25 single-screen run attempted Win+Ctrl+Shift+B and a forced GPU hang; it observed a real `nvlddmkm` error event 153 but no TDR/reset or D3D12 device removal, so it claims no recovery. README and verification pages describe the attempt and this negative result; this ADR does not turn the synthetic coverage into a native claim. See [the device-loss attempt](../实现/stage-three-设备丢失-验收.md).
+- Host unit tests that set `device_lost` directly (`device_loss_rebuilds_every_window_surface`, `device_loss_preserves_the_applied_scroll_offset`) and the temporary `Device::destroy()` probe in [spike.txt](../acceptance/evidence/device-loss/spike.txt) are synthetic. They exercise the rebuild and preservation paths, not a driver removal.
+- Real-hardware acceptance belongs to #214. The 2026-11-25 single-screen run attempted Win+Ctrl+Shift+B and a forced GPU hang; it observed a real `nvlddmkm` error event 153 but no TDR/reset or D3D12 device removal, so it claims no recovery. README and verification pages describe the attempt and this negative result; this ADR does not turn the synthetic coverage into a native claim. See [the device-loss attempt](../acceptance/stage-three-设备丢失-验收.md).
 
 ## Spike record
 
-Date: 2026-11-25, 06:28:58–06:29:17 local. Windows 11 Pro 10.0.26300, one display at 2560×1600, 150% (144 DPI), NVIDIA GeForce RTX 4060 Laptop GPU, driver 32.0.15.7283, DX12, debug `todo_host`, app window 1372×1106 at (980,40). Raw readings: [spike.txt](../实现/证据/device-loss/spike.txt).
+Date: 2026-11-25, 06:28:58–06:29:17 local. Windows 11 Pro 10.0.26300, one display at 2560×1600, 150% (144 DPI), NVIDIA GeForce RTX 4060 Laptop GPU, driver 32.0.15.7283, DX12, debug `todo_host`, app window 1372×1106 at (980,40). Raw readings: [spike.txt](../acceptance/evidence/device-loss/spike.txt).
 
 - Trigger: Win+Ctrl+Shift+B injected with `keybd_event` and explicit scan codes, twice in the persisted run (a tap and a 4 second hold). The same script verified Win-key injection with Win+D: the app minimized and restored. An earlier exploratory tap produced the same result but is not part of the persisted record.
 - Observed: a sampled desktop pixel stayed at brightness 79 for both attempts; the app window stayed visible and enabled; task state was unchanged; the Reverse action still reordered the rows; the app stderr log contained the adapter, `WM_PAINT` and successful presents, but no device-lost callback, no `surface Lost`, no `surface Validation` and no rebuild. The System log check since 06:09:47 found zero `Display`/TDR events. No screen flash was observed.
@@ -67,6 +72,6 @@ Date: 2026-11-25, 06:28:58–06:29:17 local. Windows 11 Pro 10.0.26300, one disp
 
 ## Consequences
 
-#211 implements the generation-guarded callback, the pending-loss message, the signal-gated `Validation` rule and the preservation path. #212 keeps damage until a successful present and prevents a spin while hidden. #213 adds the three-attempt bound, the latched `HostError::DeviceLost`, `Host::adapter_info()` and the WARP report. #214 recorded the single-screen real-hardware run on 2026-11-25; it observed a driver error event (`nvlddmkm` 153) but no TDR/reset or device loss, so the documentation says so and makes no recovery claim ([record](../实现/stage-three-设备丢失-验收.md)).
+#211 implements the generation-guarded callback, the pending-loss message, the signal-gated `Validation` rule and the preservation path. #212 keeps damage until a successful present and prevents a spin while hidden. #213 adds the three-attempt bound, the latched `HostError::DeviceLost`, `Host::adapter_info()` and the WARP report. #214 recorded the single-screen real-hardware run on 2026-11-25; it observed a driver error event (`nvlddmkm` 153) but no TDR/reset or device loss, so the documentation says so and makes no recovery claim ([record](../acceptance/stage-three-设备丢失-验收.md)).
 
-The SDK sentence at `docs/SDK/窗口与任务.md:320` that `Lost` / `Validation` both rebuild is stale today (the code already treats `Validation` as fatal) and is superseded by this classification; #211 corrects the SDK when the signal-gated rule lands. Multi-monitor and mixed-DPI device loss remain outside this ADR and stay with #63.
+The SDK sentence at `docs/guide/窗口与任务.md:320` that `Lost` / `Validation` both rebuild is stale today (the code already treats `Validation` as fatal) and is superseded by this classification; #211 corrects the SDK when the signal-gated rule lands. Multi-monitor and mixed-DPI device loss remain outside this ADR and stay with #63.

@@ -33,7 +33,7 @@ _Avoid_: extension crates, plugin tier
 _Avoid_: internal crates, hidden crates
 
 **Canonical path**:
-每个公共类型唯一的文档与导入路径；`zenui` 根、`zenui::model`、`zenui::style`、`zenui::view`、`zenui::presentation` 与 `zenui::prelude` 是全部入口（[facade 规范路径](docs/实现/facade-规范路径.md)、[ADR-0032](docs/adr/0032-public-api-tiers.md)）。
+每个公共类型唯一的文档与导入路径；`zenui` 根、`zenui::model`、`zenui::style`、`zenui::view`、`zenui::presentation` 与 `zenui::prelude` 是全部入口（[facade 规范路径](docs/internals/facade-规范路径.md)、[ADR-0032](docs/adr/0032-public-api-tiers.md)）。
 _Avoid_: public path, re-export path
 
 **Prelude**:

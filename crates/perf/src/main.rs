@@ -1,6 +1,6 @@
 //! ZenUI 性能/内存门禁入口（验证工具，不属于公共 SDK）。
 //!
-//! 工作负载、计数语义与噪声预算见 `docs/实现/性能门禁.md`。固定 runner
+//! 工作负载、计数语义与噪声预算见性能门禁文档。固定 runner
 //! 通过 `--runner`（或 `ZENUI_PERF_RUNNER`）标识；基线文件在
 //! `bench/baselines/<bench>.json`。
 //!

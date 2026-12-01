@@ -1,6 +1,12 @@
+---
+status: accepted
+date: 2026-11-26
+supersedes: [0014]
+---
+
 # Text edit lineage classifies settlements, stale values and external resets
 
-Every mounted text input owns a local edit lineage: an opaque origin from its mount generation and a monotonic revision advanced by every local edit. At each refresh the committed `value` is classified as the settlement of the pending edit (including a handler-normalized or truncated value), a stale settlement of an older revision that must be ignored, or an independent external reset that is applied and clears history. The app-facing `value` stays a plain `String`; the Windows host stays a message mapper; the model remains the value authority. This records the contract delivered by #280 and #281 and supersedes the deferral in [ADR-0014](0014-text-edit-history.md#revisionorigin-protocol). The visible acceptance is recorded in [stage-three 外部替换与组合验收](../实现/stage-three-外部替换与组合-验收.md).
+Every mounted text input owns a local edit lineage: an opaque origin from its mount generation and a monotonic revision advanced by every local edit. At each refresh the committed `value` is classified as the settlement of the pending edit (including a handler-normalized or truncated value), a stale settlement of an older revision that must be ignored, or an independent external reset that is applied and clears history. The app-facing `value` stays a plain `String`; the Windows host stays a message mapper; the model remains the value authority. This records the contract delivered by #280 and #281 and supersedes the deferral in [ADR-0014](0014-text-edit-history.md#revisionorigin-protocol). The visible acceptance is recorded in [stage-three 外部替换与组合验收](../acceptance/stage-three-外部替换与组合-验收.md).
 
 ## Decision
 

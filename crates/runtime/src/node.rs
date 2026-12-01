@@ -57,7 +57,7 @@ impl DirtyFlags {
 
 /// 一个已分配 UI 节点；payload 指向该 kind 自己的密集 arena。
 ///
-/// 字段顺序固定为 64 B（§4.1）：3×u32 + kind/dirty + 2 B padding +
+/// 字段顺序固定为 64 B：3×u32 + kind/dirty + 2 B padding +
 /// 6×8 B 指针。`snapshot` 留给持久化快照切片（#342），本切片保持 `None`。
 #[repr(C)]
 #[derive(Debug)]

@@ -7,7 +7,7 @@ name: perf
 # - 失败阻塞发布，不是普通 PR 的 required check。
 #
 # runner 必须带 `perf-windows` 标签并在仓库外登记（CPU/内存/OS 写进
-# docs/实现/性能门禁.md）。基线只在同一 runner 上用
+# docs/internals/性能门禁.md）。基线只在同一 runner 上用
 # `cargo run -p zenui-perf --release -- record --runner perf-windows`
 # 录制；`--require-time` 会在指纹不匹配时直接失败并要求重录。
 

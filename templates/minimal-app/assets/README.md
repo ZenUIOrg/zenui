@@ -13,6 +13,6 @@
 | 版权 | © 2014–2021 Adobe (http://www.adobe.com/) |
 | 许可 | SIL Open Font License 1.1，全文见 [`OFL.txt`](OFL.txt) |
 
-字体的 cmap 覆盖 30,890 个码点，包括模板使用的 Latin、数字与 `你好，世界` 等常用简体汉字。发布目录把本文件复制到 exe 旁的 `assets/`；模板从那里读取并以家族名 `Noto Sans SC` 注册。文件名与家族名同时出现在 [模板 README](../README.md) 与 [从空目录开始](../../../docs/SDK/从空目录开始.md#发布构建)。
+字体的 cmap 覆盖 30,890 个码点，包括模板使用的 Latin、数字与 `你好，世界` 等常用简体汉字。发布目录把本文件复制到 exe 旁的 `assets/`；模板从那里读取并以家族名 `Noto Sans SC` 注册。文件名与家族名同时出现在 [模板 README](../README.md) 与 [从空目录开始](../../../docs/guide/从空目录开始.md#发布构建)。
 
 字体是独立的第三方资源，保留 SIL OFL 1.1；模板代码仍以 `MIT OR Apache-2.0` 发布。
