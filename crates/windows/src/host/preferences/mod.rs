@@ -1,12 +1,22 @@
 //! Windows 系统偏好采样与场景环境。
 //!
-//! 高对比度与文本缩放来自系统设置，滚轮行数来自 `SPI_GETWHEELSCROLLLINES`；
-//! 读取失败时使用固定缺省。偏好不进入呈现快照：变化只推进窗口的环境代际并
-//! 请求重绘（ADR-0022），因此 revision 不变时场景、布局与无障碍几何也能失效。
+//! 高对比度与文本缩放来自系统设置，界面方向来自用户 UI 语言，滚轮行数来自
+//! `SPI_GETWHEELSCROLLLINES`；读取失败时使用固定缺省。偏好不进入呈现快照：
+//! 变化只推进窗口的环境代际并请求重绘（ADR-0022），因此 revision 不变时
+//! 场景、布局与无障碍几何也能失效。
 
+use windows::Win32::Globalization::GetUserDefaultUILanguage;
+use windows::Win32::System::SystemServices::{
+    LANG_ARABIC, LANG_CENTRAL_KURDISH, LANG_DARI, LANG_DIVEHI, LANG_HEBREW, LANG_KASHMIRI,
+    LANG_PASHTO, LANG_PERSIAN, LANG_SINDHI, LANG_SYRIAC, LANG_UIGHUR, LANG_URDU,
+};
+use zenui_style::Direction;
 use zenui_style::theme::Theme;
 
 use super::*;
+
+/// Windows 没有公开的 Yiddish 常量；主语言 ID 是 0x3D。
+const LANG_YIDDISH: u32 = 61;
 
 impl Host {
     /// 宿主当前采用的系统偏好。
@@ -32,6 +42,29 @@ impl Host {
         provider: impl SystemPreferencesProvider + 'static,
     ) {
         self.preferences_provider = Box::new(provider);
+    }
+
+    /// 当前所有窗口共用的界面方向。
+    pub const fn direction(&self) -> Direction {
+        self.direction
+    }
+
+    /// 替换界面方向；变化推进每个窗口的环境代际并请求重绘。
+    ///
+    /// 方向是窗口/应用级环境输入，不修改应用模型、不触发 `on:input`，也不
+    /// 改变呈现快照 revision。窗口级覆盖不在本契约内：一个运行时的窗口共享
+    /// 同一份方向。
+    pub fn set_direction(&mut self, direction: Direction) {
+        if self.direction == direction {
+            return;
+        }
+        self.direction = direction;
+        // 方向是布局输入：推进环境代际并请求重绘（ADR-0022）。行高与行带不
+        // 随方向变化，因此不设置 defer_row_window_sync。
+        for window in self.windows.values_mut() {
+            window.paint_requested = true;
+            bump_env_generation(window);
+        }
     }
 
     pub(super) fn refresh_system_preferences(&mut self, preferences: SystemPreferences) -> bool {
@@ -89,6 +122,37 @@ pub(super) fn wheel_lines_from(lines: u32) -> WheelLines {
 /// 采样当前 Windows 偏好；读取失败或值缺失时使用默认值。
 pub(super) fn sample_system_preferences() -> SystemPreferences {
     SystemPreferences::new(high_contrast_enabled(), text_scale_percent())
+}
+
+/// 系统用户界面的方向；按用户默认 UI 语言的主语言 ID 判断。
+///
+/// 只有以 RTL 文字书写的语言产生 [`Direction::Rtl`]；未知、中性或读取失败
+/// 的语言保持 LTR。语言切换通常需要重新登录，因此宿主只在启动时采样，
+/// 应用也可以通过 `HostConfig::with_direction` 显式覆盖。
+pub(super) fn system_direction() -> Direction {
+    // 安全：GetUserDefaultUILanguage 没有指针参数，只返回当前用户的 LANGID。
+    direction_from_language_id(unsafe { GetUserDefaultUILanguage() })
+}
+
+pub(super) fn direction_from_language_id(language_id: u16) -> Direction {
+    let primary = u32::from(language_id & 0x03FF);
+    let rtl = matches!(
+        primary,
+        LANG_ARABIC
+            | LANG_HEBREW
+            | LANG_PERSIAN
+            | LANG_URDU
+            | LANG_PASHTO
+            | LANG_SINDHI
+            | LANG_UIGHUR
+            | LANG_YIDDISH
+            | LANG_DIVEHI
+            | LANG_SYRIAC
+            | LANG_KASHMIRI
+            | LANG_DARI
+            | LANG_CENTRAL_KURDISH
+    );
+    if rtl { Direction::Rtl } else { Direction::Ltr }
 }
 
 /// Windows 原生的系统偏好采样；宿主默认安装它。
@@ -166,11 +230,13 @@ pub(super) fn system_color(index: SYS_COLOR_INDEX) -> [u8; 4] {
 
 pub(super) fn scene_env(
     window: &WindowHost,
+    direction: Direction,
     preferences: SystemPreferences,
     appearance: Appearance,
     colors: impl FnOnce() -> HighContrastColors,
 ) -> SceneEnv {
     SceneEnv::default()
+        .with_direction(direction)
         .with_hovered(window.hovered)
         .with_pressed(window.pressed)
         .with_focus_visible(window.keyboard_modality)

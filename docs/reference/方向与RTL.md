@@ -1,0 +1,86 @@
+# 方向与 RTL
+
+本页是方向、RTL 镜像与锚点逻辑侧的 canonical 页面。布局词汇、包含块与尺寸约束见[布局参考](布局参考.md)；方向如何进入场景构建与保留布局见[渲染与平台](../internals/渲染与平台.md)。本页只描述当前行为。
+
+## 环境输入
+
+`Direction` 定义在 `zenui::style`，取值 `Ltr`（默认）与 `Rtl`。它是窗口/应用级环境输入，不是组件的可选参数；同一份方向同时驱动布局、对齐、滚动条侧、文本对齐、锚点逻辑侧与方向性图形镜像，组件不自行翻转。
+
+| 入口 | 行为 |
+| --- | --- |
+| `SceneEnv::with_direction` / `SceneEnv::direction`（`zenui-render`） | 场景构建的窗口环境 |
+| `HostConfig::with_direction`（`zenui-windows`） | 启动时显式指定方向；可见宿主未指定时按用户默认 UI 语言采样，隐藏宿主默认 LTR |
+| `Host::set_direction` / `Host::direction`（`zenui-windows`） | 运行中切换方向；推进每个窗口的环境代际并请求重绘 |
+| `TestHost::set_direction` / `TestHost::direction`（`zenui-test`） | 公共测试宿主注入方向 |
+
+系统默认方向按用户默认 UI 语言的主语言 ID 判断：阿拉伯语、希伯来语、波斯语、乌尔都语、普什图语、信德语、维吾尔语、意第绪语、迪维希语、叙利亚语、克什米尔语、达里语与中库尔德语为 RTL，其余（含未知与中性语言）为 LTR。
+
+```rust,ignore
+use zenui::style::Direction;
+
+// 场景环境（自定义渲染器或测试）。
+let env = zenui_render::SceneEnv::default().with_direction(Direction::Rtl);
+
+// Windows 宿主启动与运行时切换。
+let config = zenui_windows::HostConfig::visible().with_direction(Direction::Rtl);
+host.set_direction(Direction::Rtl);
+```
+
+方向是布局输入：切换方向会丢弃场景缓存中的保留布局并全量重建，不改变快照 revision、Node ID、应用模型或滚动偏移。`Scene::direction()` 报告本次构建采用的方向。
+
+## 布局
+
+- flex 行的主轴随方向反转：`flex-row` 的第一个子项在 LTR 落在左边，在 RTL 落在右边；列容器的交叉轴同样按行内方向对齐。
+- `self-start`、`self-end` 是交叉轴逻辑边。列容器中，RTL 的 `self-start` 是右缘、`self-end` 是左缘。
+- `items-center`、`justify-between` 等对称对齐不受方向影响；只改方向的 `flex-row` 不改变内建间距。
+- 显式物理边不翻转：`left`/`right` 的 inset 在两种方向下指向同一侧。
+
+## 文本对齐
+
+文本 class 提供 `text-start`、`text-left`、`text-center`、`text-right`、`text-end`。`text-start`/`text-end` 按环境方向解析：LTR 中分别是左/右，RTL 中分别是右/左；`text-left`/`text-right` 始终是物理边。未声明时的默认对齐等于 `text-start`。
+
+方向只决定文本行在文本盒内的对齐边；文本自身的 bidi 顺序、字形整形与断行仍由 Parley 处理，阿拉伯文/希伯来文与混排文本不会因为界面方向被重新排序。`ResolvedStyle::text_align()` 报告场景解析后的物理对齐。
+
+## 滚动条
+
+根滚动条覆盖在视口的行内末端：LTR 在右缘，RTL 在左缘。轨道宽度、thumb 最小高度、滚动偏移的夹取与拖动命中几何在两种方向下相同；`Scene::scrollbar()` 返回同一份供绘制与宿主命中使用的几何。
+
+## 锚点 side 与对齐
+
+overlay 的锚点放置使用逻辑词汇（`zenui_render`）：
+
+| 类型 | 取值 | 解析 |
+| --- | --- | --- |
+| `AnchorSide` | `Top`、`Right`、`Bottom`、`Left`、`Start`、`End` | `resolve(Direction)` 返回 `PhysicalSide`；`Start`/`End` 在 LTR 是左/右，在 RTL 是右/左，物理边原样返回 |
+| `AnchorAlign` | `Start`、`Center`、`End` | `resolve(side, Direction)` 返回 `PhysicalAlign`；顶部/底部 side 沿水平轴对齐，`Start`/`End` 随方向翻转；左侧/右侧 side 沿垂直轴对齐，`Start` 是上方 |
+
+```rust,ignore
+use zenui_render::{AnchorAlign, AnchorSide, PhysicalAlign, PhysicalSide};
+use zenui::style::Direction;
+
+assert_eq!(AnchorSide::Start.resolve(Direction::Rtl), PhysicalSide::Right);
+assert_eq!(
+    AnchorAlign::Start.resolve(AnchorSide::Bottom, Direction::Rtl),
+    PhysicalAlign::Right,
+);
+```
+
+翻转、交叉轴 shift、视口 clamp 与最终 `ResolvedPlacement` 属于 overlay 放置本身；本页只定义逻辑 side/align 到物理边的映射。
+
+## 方向性图标
+
+只有显式声明 `mirror-rtl` 的元素在 RTL 中镜像，普通图形、文字与容器不镜像。场景把该标记解析为 `ResolvedStyle::mirrored()`：LTR 为 `false`，RTL 为 `true`。标记不改变布局、测量、命中或文本 run；图标叶节点据此选择镜像后的绘制几何。
+
+## 验收
+
+- `crates/render/tests/scene/layout.rs`：LTR/RTL 行顺序、`self-start`/`self-end`、文本 start/end 与物理 left/right、滚动条侧、镜像标记、方向切换的全量重排、锚点六种 side 与对齐。
+- `crates/render/src/scene/placement.rs`：逻辑 side/align 的单元测试。
+- `crates/test/tests/test_host/scene.rs`：测试宿主切换方向后场景与滚动条镜像。
+- `crates/windows/src/host/tests/preferences.rs`：语言 ID 到方向的映射，注入方向的隐藏宿主场景与运行时切换。
+- `crates/render/examples/rtl_gallery.rs` 打印同一 gallery 的 LTR/RTL 几何；`crates/windows/examples/rtl_todo.rs` 在真实宿主以 RTL 运行共享 Todo 组件树。
+
+```sh,run
+cargo test -p zenui-render --test scene --locked
+cargo test -p zenui-test --test test_host --locked
+cargo run -p zenui-render --example rtl_gallery --locked
+```

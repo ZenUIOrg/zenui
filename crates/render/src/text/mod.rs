@@ -46,10 +46,13 @@ impl TextStyle {
 
 fn alignment(align: TextAlign) -> Alignment {
     match align {
+        // 场景在进入整形前已按环境方向把逻辑边解析成物理边；这里的
+        // Start/End 只服务直接使用 `TextStyle::DEFAULT` 的调用方。
         TextAlign::Start => Alignment::Start,
         TextAlign::Left => Alignment::Left,
         TextAlign::Center => Alignment::Center,
         TextAlign::Right => Alignment::Right,
+        TextAlign::End => Alignment::End,
     }
 }
 

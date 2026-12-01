@@ -10,9 +10,10 @@ use std::borrow::Cow;
 
 use zenui::prelude::*;
 use zenui::style::parse_class_literal;
-use zenui_presentation::{NodeRef, PresentationSnapshot};
+use zenui_presentation::{NodeRef, PresentationSnapshot, SnapshotText};
 use zenui_render::{
-    InteractionPaths, PaintCache, Point, Rect, Scene, SceneCache, SceneEnv, Viewport,
+    AnchorAlign, AnchorSide, Direction, InteractionPaths, PaintCache, PhysicalAlign, PhysicalSide,
+    Point, Rect, Scene, SceneCache, SceneEnv, Viewport,
 };
 
 fn viewport() -> Viewport {
@@ -70,6 +71,51 @@ fn snapshot(revision: u64, roots: Vec<SnapshotNode>) -> PresentationSnapshot {
 
 fn build(snapshot: &PresentationSnapshot) -> Scene {
     Scene::build(snapshot, viewport()).expect("scene")
+}
+
+fn build_directed(snapshot: &PresentationSnapshot, direction: Direction) -> Scene {
+    Scene::build_with(
+        snapshot,
+        viewport(),
+        &SceneEnv::default().with_direction(direction),
+        &InteractionPaths::default(),
+    )
+    .expect("directed scene")
+}
+
+/// 一个带裸文本子节点的 `text` 元素。
+fn text_element(
+    slot: u32,
+    text_slot: u32,
+    class: &str,
+    inline_styles: Vec<StyleDeclaration>,
+    value: &str,
+) -> SnapshotNode {
+    let mut styles = classes(class);
+    styles.extend(inline_styles);
+    SnapshotNode::Element(SnapshotElement::new(
+        node(slot),
+        "text",
+        Vec::new(),
+        Cow::Owned(styles),
+        None,
+        semantics("text"),
+        vec![SnapshotNode::Text(SnapshotText::new(
+            node(text_slot).presentation_key(),
+            value.to_owned(),
+        ))],
+    ))
+}
+
+fn first_glyph_x(scene: &Scene, slot: u32) -> f32 {
+    scene
+        .node(node(slot))
+        .unwrap_or_else(|| panic!("no scene element for slot {slot}"))
+        .text()
+        .iter()
+        .flat_map(|run| run.glyphs())
+        .map(|glyph| glyph.x)
+        .fold(f32::MAX, f32::min)
 }
 
 fn rect(scene: &Scene, slot: u32) -> Rect {
@@ -843,5 +889,376 @@ fn overflow_and_negative_insets_keep_emitted_geometry_finite() {
     assert!(
         degenerate.width >= 0.0 && degenerate.height >= 0.0,
         "negative sizes clamp to zero instead of producing an invalid rect: {degenerate:?}"
+    );
+}
+
+#[test]
+fn rtl_reverses_the_row_main_axis() {
+    let snapshot = snapshot(
+        1,
+        vec![element(
+            1,
+            "wrapper",
+            "flex-row w-full",
+            Vec::new(),
+            vec![
+                element(2, "a", "", vec![width(50.0), height(10.0)], Vec::new()),
+                element(3, "b", "", vec![width(70.0), height(10.0)], Vec::new()),
+            ],
+        )],
+    );
+    let ltr = build_directed(&snapshot, Direction::Ltr);
+    let wrapper = rect(&ltr, 1);
+    assert_eq!(rect(&ltr, 2).x, wrapper.x);
+    assert_eq!(rect(&ltr, 3).x, wrapper.x + 50.0);
+
+    let rtl = build_directed(&snapshot, Direction::Rtl);
+    let wrapper = rect(&rtl, 1);
+    assert_eq!(
+        rect(&rtl, 2).x,
+        wrapper.right() - 50.0,
+        "the first row child starts at the inline start (right) edge"
+    );
+    assert_eq!(
+        rect(&rtl, 3).x,
+        wrapper.right() - 50.0 - 70.0,
+        "row order advances toward the inline end (left)"
+    );
+    assert_eq!(
+        rect(&rtl, 2).width,
+        50.0,
+        "mirroring changes order, not sizes"
+    );
+}
+
+#[test]
+fn rtl_mirrors_start_end_self_alignment_but_not_explicit_left_right() {
+    let snapshot = snapshot(
+        1,
+        vec![element(
+            1,
+            "wrapper",
+            "w-full",
+            Vec::new(),
+            vec![
+                element(
+                    2,
+                    "start",
+                    "self-start",
+                    vec![width(40.0), height(10.0)],
+                    Vec::new(),
+                ),
+                element(
+                    3,
+                    "end",
+                    "self-end",
+                    vec![width(40.0), height(10.0)],
+                    Vec::new(),
+                ),
+            ],
+        )],
+    );
+    let ltr = build_directed(&snapshot, Direction::Ltr);
+    let wrapper = rect(&ltr, 1);
+    assert_eq!(rect(&ltr, 2).x, wrapper.x);
+    assert_eq!(rect(&ltr, 3).x, wrapper.right() - 40.0);
+
+    let rtl = build_directed(&snapshot, Direction::Rtl);
+    let wrapper = rect(&rtl, 1);
+    assert_eq!(
+        rect(&rtl, 2).x,
+        wrapper.right() - 40.0,
+        "self-start is the inline start, which is the right edge in RTL"
+    );
+    assert_eq!(
+        rect(&rtl, 3).x,
+        wrapper.x,
+        "self-end is the inline end, which is the left edge in RTL"
+    );
+}
+
+#[test]
+fn rtl_keeps_physical_insets_on_their_explicit_sides() {
+    let snapshot = snapshot(
+        1,
+        vec![element(
+            1,
+            "wrapper",
+            "w-full",
+            Vec::new(),
+            vec![element(
+                2,
+                "parent",
+                "relative",
+                vec![width(300.0), height(100.0)],
+                vec![
+                    element(
+                        3,
+                        "left",
+                        "absolute left-0",
+                        vec![width(20.0), height(10.0)],
+                        Vec::new(),
+                    ),
+                    element(
+                        4,
+                        "right",
+                        "absolute right-0",
+                        vec![width(20.0), height(10.0)],
+                        Vec::new(),
+                    ),
+                ],
+            )],
+        )],
+    );
+    for direction in [Direction::Ltr, Direction::Rtl] {
+        let scene = build_directed(&snapshot, direction);
+        let parent = rect(&scene, 2);
+        assert_eq!(
+            rect(&scene, 3).x,
+            parent.x,
+            "left-0 stays on the physical left in {direction:?}"
+        );
+        assert_eq!(
+            rect(&scene, 4).x,
+            parent.right() - 20.0,
+            "right-0 stays on the physical right in {direction:?}"
+        );
+    }
+}
+
+#[test]
+fn rtl_mirrors_text_start_and_end_but_not_physical_left_and_right() {
+    let snapshot = snapshot(
+        1,
+        vec![element(
+            1,
+            "wrapper",
+            "w-full",
+            Vec::new(),
+            vec![
+                text_element(2, 12, "", vec![width(200.0)], "ab"),
+                text_element(3, 13, "text-left", vec![width(200.0)], "ab"),
+                text_element(4, 14, "text-right", vec![width(200.0)], "ab"),
+                text_element(5, 15, "text-start", vec![width(200.0)], "ab"),
+                text_element(6, 16, "text-end", vec![width(200.0)], "ab"),
+            ],
+        )],
+    );
+    let ltr = build_directed(&snapshot, Direction::Ltr);
+    for slot in [2, 3, 5] {
+        let element = rect(&ltr, slot);
+        let glyph = first_glyph_x(&ltr, slot);
+        assert!(
+            glyph - element.x < 8.0,
+            "slot {slot} starts at the left edge in LTR: glyph={glyph} box={element:?}"
+        );
+    }
+    for slot in [4, 6] {
+        let element = rect(&ltr, slot);
+        let glyph = first_glyph_x(&ltr, slot);
+        assert!(
+            element.right() - glyph < 40.0,
+            "slot {slot} starts at the right edge in LTR: glyph={glyph} box={element:?}"
+        );
+    }
+
+    let rtl = build_directed(&snapshot, Direction::Rtl);
+    for slot in [2, 5] {
+        let element = rect(&rtl, slot);
+        let glyph = first_glyph_x(&rtl, slot);
+        assert!(
+            element.right() - glyph < 40.0,
+            "slot {slot} starts at the right edge in RTL: glyph={glyph} box={element:?}"
+        );
+    }
+    let left = rect(&rtl, 3);
+    assert!(
+        first_glyph_x(&rtl, 3) - left.x < 8.0,
+        "text-left stays physical in RTL"
+    );
+    let right = rect(&rtl, 4);
+    assert!(
+        right.right() - first_glyph_x(&rtl, 4) < 40.0,
+        "text-right stays physical in RTL"
+    );
+    let end = rect(&rtl, 6);
+    assert!(
+        first_glyph_x(&rtl, 6) - end.x < 8.0,
+        "text-end is the inline end, which is the left edge in RTL"
+    );
+}
+
+#[test]
+fn rtl_places_the_scrollbar_on_the_inline_end_edge() {
+    let snapshot = snapshot(
+        1,
+        vec![element(1, "wrapper", "", vec![height(900.0)], Vec::new())],
+    );
+    let ltr = build_directed(&snapshot, Direction::Ltr);
+    let ltr_bar = ltr.scrollbar().expect("overflow has a scrollbar");
+    assert_eq!(ltr_bar.track().x, 588.0, "LTR keeps the track on the right");
+
+    let rtl = build_directed(&snapshot, Direction::Rtl);
+    let rtl_bar = rtl.scrollbar().expect("overflow has a scrollbar");
+    assert_eq!(rtl_bar.track().x, 4.0, "RTL moves the track to the left");
+    assert_eq!(rtl_bar.track().width, ltr_bar.track().width);
+    assert_eq!(rtl_bar.thumb().height, ltr_bar.thumb().height);
+    assert!(rtl_bar.hit(Point::new(8.0, 200.0)));
+    assert!(!rtl_bar.hit(Point::new(592.0, 200.0)));
+
+    let scrolled = Scene::build_with(
+        &snapshot,
+        viewport(),
+        &SceneEnv::default()
+            .with_direction(Direction::Rtl)
+            .with_scroll_offset(120),
+        &InteractionPaths::default(),
+    )
+    .expect("scrolled RTL scene");
+    assert_eq!(
+        scrolled.scroll_offset(),
+        120,
+        "direction does not change scroll metrics"
+    );
+    assert_eq!(scrolled.max_scroll_offset(), rtl.max_scroll_offset());
+    assert_eq!(rect(&scrolled, 1).y, rect(&rtl, 1).y - 120.0);
+}
+
+#[test]
+fn directional_graphics_mirror_only_when_explicitly_marked() {
+    let snapshot = snapshot(
+        1,
+        vec![element(
+            1,
+            "wrapper",
+            "w-full",
+            Vec::new(),
+            vec![
+                element(
+                    2,
+                    "chevron",
+                    "mirror-rtl",
+                    vec![width(16.0), height(16.0)],
+                    Vec::new(),
+                ),
+                element(3, "badge", "", vec![width(16.0), height(16.0)], Vec::new()),
+            ],
+        )],
+    );
+    let ltr = build_directed(&snapshot, Direction::Ltr);
+    let rtl = build_directed(&snapshot, Direction::Rtl);
+    assert!(
+        !ltr.node(node(2))
+            .expect("chevron")
+            .resolved_style()
+            .mirrored()
+    );
+    assert!(
+        rtl.node(node(2))
+            .expect("chevron")
+            .resolved_style()
+            .mirrored()
+    );
+    for scene in [&ltr, &rtl] {
+        assert!(
+            !scene
+                .node(node(3))
+                .expect("badge")
+                .resolved_style()
+                .mirrored(),
+            "the marker is opt-in, not inherited"
+        );
+    }
+    assert_eq!(
+        rect(&rtl, 2).width,
+        rect(&ltr, 2).width,
+        "mirroring is a paint flag, not a size change"
+    );
+    assert_eq!(
+        rect(&rtl, 2).height,
+        rect(&ltr, 2).height,
+        "mirroring is a paint flag, not a size change"
+    );
+}
+
+#[test]
+fn direction_changes_force_a_full_retained_layout_rebuild() {
+    let snapshot = snapshot(
+        1,
+        vec![element(
+            1,
+            "wrapper",
+            "flex-row w-full",
+            Vec::new(),
+            vec![element(
+                2,
+                "child",
+                "",
+                vec![width(40.0), height(10.0)],
+                Vec::new(),
+            )],
+        )],
+    );
+    let mut cache = SceneCache::new();
+    let ltr = Scene::build_cached(
+        &snapshot,
+        viewport(),
+        &SceneEnv::default(),
+        &InteractionPaths::default(),
+        &mut cache,
+    )
+    .expect("LTR scene");
+    let rtl = Scene::build_cached(
+        &snapshot,
+        viewport(),
+        &SceneEnv::default().with_direction(Direction::Rtl),
+        &InteractionPaths::default(),
+        &mut cache,
+    )
+    .expect("RTL scene");
+    assert_eq!(
+        rtl.layout_stats().full_rebuilds(),
+        1,
+        "the direction is a layout input; reuse would keep LTR geometry"
+    );
+    assert_ne!(
+        rect(&ltr, 2).x,
+        rect(&rtl, 2).x,
+        "the rebuild emits mirrored geometry"
+    );
+    assert_eq!(rtl.direction(), Direction::Rtl);
+}
+
+#[test]
+fn anchor_sides_and_alignment_resolve_in_logical_order() {
+    for direction in [Direction::Ltr, Direction::Rtl] {
+        assert_eq!(AnchorSide::Top.resolve(direction), PhysicalSide::Top);
+        assert_eq!(AnchorSide::Bottom.resolve(direction), PhysicalSide::Bottom);
+        assert_eq!(AnchorSide::Left.resolve(direction), PhysicalSide::Left);
+        assert_eq!(AnchorSide::Right.resolve(direction), PhysicalSide::Right);
+    }
+    assert_eq!(
+        AnchorSide::Start.resolve(Direction::Ltr),
+        PhysicalSide::Left
+    );
+    assert_eq!(
+        AnchorSide::Start.resolve(Direction::Rtl),
+        PhysicalSide::Right
+    );
+    assert_eq!(AnchorSide::End.resolve(Direction::Ltr), PhysicalSide::Right);
+    assert_eq!(AnchorSide::End.resolve(Direction::Rtl), PhysicalSide::Left);
+    assert_eq!(
+        AnchorAlign::Start.resolve(AnchorSide::Bottom, Direction::Rtl),
+        PhysicalAlign::Right,
+        "a bottom overlay aligns its inline start to the right in RTL"
+    );
+    assert_eq!(
+        AnchorAlign::End.resolve(AnchorSide::Start, Direction::Ltr),
+        PhysicalAlign::Bottom,
+        "left/right overlay sides align on the vertical axis"
+    );
+    assert_eq!(
+        AnchorAlign::End.resolve(AnchorSide::Start, Direction::Rtl),
+        PhysicalAlign::Bottom
     );
 }

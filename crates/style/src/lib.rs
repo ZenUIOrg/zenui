@@ -116,6 +116,11 @@ pub enum Property {
     LineHeight,
     /// 文本行在文本盒内的水平对齐。
     TextAlign,
+    /// 方向性图形（chevron、arrow 等）是否在 RTL 中镜像。
+    ///
+    /// 这是图标叶节点的显式 opt-in 标记，不是对所有图形生效的通用变换；
+    /// 只改变绘制，不改变布局或测量。
+    MirrorInRtl,
 }
 
 impl Property {
@@ -137,6 +142,7 @@ impl Property {
                 | Self::BorderStyle
                 | Self::Radius
                 | Self::Opacity
+                | Self::MirrorInRtl
         )
     }
 }
@@ -211,10 +217,42 @@ impl AspectRatio {
     }
 }
 
+/// 界面方向；布局环境输入，不是每个组件的参数。
+///
+/// `Ltr` 是未声明时的默认值。方向同时决定 flex 行的主轴方向、`start`/`end`
+/// 对齐的物理边、文本起始对齐、滚动条侧与锚点逻辑侧；`left`/`right` 只表达
+/// 显式物理边，不随方向翻转。文本自身的 bidi 顺序仍由文本整形处理。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum Direction {
+    /// 从左到右。
+    #[default]
+    Ltr,
+    /// 从右到左。
+    Rtl,
+}
+
+impl Direction {
+    /// 是否是从右到左。
+    pub const fn is_rtl(self) -> bool {
+        matches!(self, Self::Rtl)
+    }
+
+    /// 是否是从左到右。
+    pub const fn is_ltr(self) -> bool {
+        matches!(self, Self::Ltr)
+    }
+
+    /// 行内起点是否落在物理左边：LTR 是，RTL 否。
+    pub const fn inline_start_is_left(self) -> bool {
+        self.is_ltr()
+    }
+}
+
 /// 文本行在文本盒内的水平对齐。
 ///
-/// 只有文本盒宽于行内容时可见；`Start` 是未声明时的方向相关默认值，不是
-/// class utility。
+/// 只有文本盒宽于行内容时可见。`Start`/`End` 是方向相关的逻辑边，由场景按
+/// 环境方向解析成物理对齐；`Left`/`Right` 是显式物理边。`Start` 是未声明
+/// 时的默认值，不是 class utility。
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum TextAlign {
     /// 方向相关的起始边。
@@ -225,6 +263,8 @@ pub enum TextAlign {
     Center,
     /// 右对齐。
     Right,
+    /// 方向相关的末端边。
+    End,
 }
 
 /// 边框绘制样式；渲染器当前只绘制实线。
@@ -463,6 +503,8 @@ pub enum StyleValue {
     TextAlign(TextAlign),
     /// 边框绘制样式。
     BorderStyle(BorderStyle),
+    /// 方向性图形在 RTL 中镜像；显式 opt-in，不适用于普通图形。
+    MirrorInRtl,
 }
 
 /// 一条已解析的 class 声明。
@@ -640,12 +682,15 @@ fn parse_token(token: &str) -> Result<Vec<StyleDeclaration>, &'static str> {
             Property::AlignSelf,
             StyleValue::AlignSelf(AlignSelf::Stretch),
         ),
+        "text-start" => push(Property::TextAlign, StyleValue::TextAlign(TextAlign::Start)),
         "text-left" => push(Property::TextAlign, StyleValue::TextAlign(TextAlign::Left)),
         "text-center" => push(
             Property::TextAlign,
             StyleValue::TextAlign(TextAlign::Center),
         ),
         "text-right" => push(Property::TextAlign, StyleValue::TextAlign(TextAlign::Right)),
+        "text-end" => push(Property::TextAlign, StyleValue::TextAlign(TextAlign::End)),
+        "mirror-rtl" => push(Property::MirrorInRtl, StyleValue::MirrorInRtl),
         "bg-surface" => push_color(&mut push, Property::Background, ColorToken::Surface),
         "bg-control" => push_color(&mut push, Property::Background, ColorToken::Muted),
         "bg-control-hover" => push_color(&mut push, Property::Background, ColorToken::MutedHover),
@@ -1068,6 +1113,25 @@ mod tests {
                 ),
             ]
         );
+    }
+
+    #[test]
+    fn direction_utilities_stay_logical_until_the_scene_resolves_them() {
+        let parsed = parse_class_literal("text-start text-end text-left text-right mirror-rtl")
+            .expect("parse");
+        assert_eq!(
+            parsed,
+            vec![
+                declaration(Property::TextAlign, StyleValue::TextAlign(TextAlign::Start)),
+                declaration(Property::TextAlign, StyleValue::TextAlign(TextAlign::End)),
+                declaration(Property::TextAlign, StyleValue::TextAlign(TextAlign::Left)),
+                declaration(Property::TextAlign, StyleValue::TextAlign(TextAlign::Right)),
+                declaration(Property::MirrorInRtl, StyleValue::MirrorInRtl),
+            ]
+        );
+        assert_eq!(Direction::default(), Direction::Ltr);
+        assert!(Direction::Ltr.inline_start_is_left());
+        assert!(!Direction::Rtl.inline_start_is_left());
     }
 
     #[test]

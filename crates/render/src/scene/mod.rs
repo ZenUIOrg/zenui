@@ -14,6 +14,7 @@ mod damage;
 mod error;
 mod interaction;
 mod layout;
+mod placement;
 mod retained;
 mod stacking;
 mod style;
@@ -23,6 +24,7 @@ pub use damage::Damage;
 pub(crate) use damage::translated;
 pub use error::SceneError;
 pub use interaction::{InteractionPaths, SceneEnv};
+pub use placement::{AnchorAlign, AnchorSide, PhysicalAlign, PhysicalSide};
 pub use stacking::SceneLayer;
 pub use style::ResolvedStyle;
 pub use view::{PresentationApply, PresentationView};
@@ -32,6 +34,7 @@ pub use view::{PresentationApply, PresentationView};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use zenui_presentation::{NodeId, PresentationDelta, PresentationSnapshot, SnapshotElement};
+use zenui_style::Direction;
 
 use crate::assets::{TextAssetError, TextAssets};
 use crate::gpu::RenderPalette;
@@ -494,6 +497,7 @@ pub struct Scene {
     /// 后端从场景取色，不再接受第二份调色板输入。
     palette: RenderPalette,
     viewport: Viewport,
+    direction: Direction,
     content_extent: Rect,
     scroll_offset: i32,
     max_scroll_offset: i32,
@@ -611,6 +615,14 @@ impl Scene {
         self.viewport
     }
 
+    /// 构建该场景的界面方向。
+    ///
+    /// 方向来自 [`SceneEnv`]，决定该场景的 flex 主轴、逻辑对齐、文本起始
+    /// 对齐、滚动条侧与方向性图形镜像。
+    pub const fn direction(&self) -> Direction {
+        self.direction
+    }
+
     /// 滚动前的内容范围：原点是 `(0, 0)`，宽度等于 viewport 宽度，高度是
     /// 合成根按像素对齐后的高度且不小于 viewport 高度。
     pub const fn content_extent(&self) -> Rect {
@@ -627,18 +639,20 @@ impl Scene {
         self.max_scroll_offset
     }
 
-    /// 覆盖在视口右缘的滚动条几何；内容能够滚动且 thumb 短于轨道时才存在。
+    /// 覆盖在视口行内末端边缘的滚动条几何；内容能够滚动且 thumb 短于轨道时才存在。
     ///
-    /// 由 viewport、内容范围、已应用偏移与最大偏移推导，不新增元素或快照
-    /// 属性，也不改变布局与 Node ID。thumb 高度按 viewport/content 比例缩放
-    /// 且最小 24 逻辑像素；轨道短于最小 thumb 或 thumb 会填满轨道的退化视口
-    /// 不绘制。GPU 绘制与宿主命中测试使用同一份几何。
+    /// 由 viewport、内容范围、已应用偏移、最大偏移与场景方向推导，不新增
+    /// 元素或快照属性，也不改变布局与 Node ID。LTR 下轨道在右缘，RTL 下在
+    /// 左缘；thumb 高度按 viewport/content 比例缩放且最小 24 逻辑像素；
+    /// 轨道短于最小 thumb 或 thumb 会填满轨道的退化视口不绘制。GPU 绘制与
+    /// 宿主命中测试使用同一份几何。
     pub fn scrollbar(&self) -> Option<Scrollbar> {
         Scrollbar::from_metrics(
             self.viewport,
             self.content_extent,
             self.scroll_offset,
             self.max_scroll_offset,
+            self.direction,
         )
     }
 

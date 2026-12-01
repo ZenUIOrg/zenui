@@ -133,7 +133,7 @@ class 词表是封闭的 token 名表，不是数值表：每条声明携带 `St
 | `inset-*`、`inset-x-*`、`inset-y-*`、`top-*`、`right-*`、`bottom-*`、`left-*` | `space.*` | inset 边距；步长取全部间距 token |
 | `z-base`、`z-raised`、`z-sticky`、`z-overlay`、`z-modal`、`z-toast`、`z-tooltip` | `z.*` | 同级绘制顺序；主题可覆盖取值（包括负值），只影响绘制与命中 |
 
-`static`、`relative`、`absolute`、`flex-*`、`items-center`、`justify-between`、`self-*`、`w-full`、`h-full`、`aspect-square`、`aspect-video`、`text-left/center/right`、`border-solid`、`border-none` 使用字面枚举值、百分比或固定比例，不是 token。`opacity-*` 保留百分比字面量：token 登记没有不透明度类别。边框宽度可以逐边设置，边框颜色仍是一条声明、四条边共用；渲染器只绘制实线。布局词表、包含块与尺寸约束的当前行为见[布局参考](../reference/布局参考.md)；`z-*` 的同级排序、负值与 overlay 层行为见[渲染场景](../guide/渲染场景.md#层叠与-overlay-层)。状态变体不能设置 `z-*`：它虽是绘制输入，但与布局属性一样只允许基础声明。
+`static`、`relative`、`absolute`、`flex-*`、`items-center`、`justify-between`、`self-*`、`w-full`、`h-full`、`aspect-square`、`aspect-video`、`text-start/center/end/left/right`、`mirror-rtl`、`border-solid`、`border-none` 使用字面枚举值、百分比或固定比例，不是 token。`opacity-*` 保留百分比字面量：token 登记没有不透明度类别。边框宽度可以逐边设置，边框颜色仍是一条声明、四条边共用；渲染器只绘制实线。布局词表、包含块与尺寸约束的当前行为见[布局参考](../reference/布局参考.md)；`z-*` 的同级排序、负值与 overlay 层行为见[渲染场景](../guide/渲染场景.md#层叠与-overlay-层)。状态变体不能设置 `z-*`：它虽是绘制输入，但与布局属性一样只允许基础声明。`text-start`/`text-end`、`mirror-rtl` 的环境方向规则见[方向与 RTL](../reference/方向与RTL.md)。
 
 解析规则：
 

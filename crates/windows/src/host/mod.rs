@@ -76,9 +76,9 @@ use crate::file_dialog::NativeFileDialog;
 use crate::ole::{OleApartment, OleError};
 use crate::shortcuts::{EditorAction, accelerator_is_shadowed, editor_shortcut};
 use zenui_render::{
-    GpuRenderer, HighContrastColors, InteractionPaths, PaintCache, PaintStats, Point, Rect,
-    RenderTargetConfig, Scene, SceneCache, SceneEnv, SceneRowBand, Scrollbar, TextAssets, Viewport,
-    Visual, wgpu,
+    Direction, GpuRenderer, HighContrastColors, InteractionPaths, PaintCache, PaintStats, Point,
+    Rect, RenderTargetConfig, Scene, SceneCache, SceneEnv, SceneRowBand, Scrollbar, TextAssets,
+    Viewport, Visual, wgpu,
 };
 
 pub mod accessibility;
@@ -237,6 +237,8 @@ pub struct HostConfig {
     pub text_assets: Option<TextAssets>,
     /// 初始系统偏好；`None` 时可见宿主采样当前系统，隐藏宿主使用默认值。
     pub system_preferences: Option<SystemPreferences>,
+    /// 界面方向；`None` 时可见宿主按用户默认 UI 语言采样，隐藏宿主使用 LTR。
+    pub direction: Option<Direction>,
 }
 
 impl HostConfig {
@@ -247,6 +249,7 @@ impl HostConfig {
             appearance: Appearance::Light,
             text_assets: None,
             system_preferences: None,
+            direction: None,
         }
     }
 
@@ -257,6 +260,7 @@ impl HostConfig {
             appearance: Appearance::Light,
             text_assets: None,
             system_preferences: None,
+            direction: None,
         }
     }
 
@@ -278,6 +282,12 @@ impl HostConfig {
     /// 隐藏宿主默认使用 [`SystemPreferences::default`]，不读取真实系统设置。
     pub const fn with_system_preferences(mut self, preferences: SystemPreferences) -> Self {
         self.system_preferences = Some(preferences);
+        self
+    }
+
+    /// 显式指定窗口界面方向，而不是在可见宿主启动时按系统 UI 语言采样。
+    pub const fn with_direction(mut self, direction: Direction) -> Self {
+        self.direction = Some(direction);
         self
     }
 }
@@ -527,6 +537,8 @@ pub struct Host {
     show_windows: bool,
     /// 宿主当前采用的 Windows 系统偏好；可见宿主在启动与设置变化时采样。
     system_preferences: SystemPreferences,
+    /// 所有窗口共用的界面方向；窗口级环境输入，不进入应用状态或快照。
+    direction: Direction,
     /// 系统偏好采样 seam；默认是原生实现，测试与嵌入方可以替换。
     preferences_provider: Box<dyn SystemPreferencesProvider>,
     /// 测试注入的设置变化采样；真实宿主直接读取系统。

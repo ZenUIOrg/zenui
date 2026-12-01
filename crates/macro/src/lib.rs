@@ -493,6 +493,7 @@ fn property_tokens(property: Property) -> TokenStream {
         Property::FontWeight => quote! { FontWeight },
         Property::LineHeight => quote! { LineHeight },
         Property::TextAlign => quote! { TextAlign },
+        Property::MirrorInRtl => quote! { MirrorInRtl },
     }
 }
 
@@ -580,6 +581,7 @@ fn style_value_tokens(value: StyleValue) -> TokenStream {
             let value = border_style_tokens(value);
             quote! { ::zenui::style::StyleValue::BorderStyle(::zenui::style::BorderStyle::#value) }
         }
+        StyleValue::MirrorInRtl => quote! { ::zenui::style::StyleValue::MirrorInRtl },
     }
 }
 
@@ -606,6 +608,7 @@ fn text_align_tokens(value: zenui_style::TextAlign) -> TokenStream {
         zenui_style::TextAlign::Left => quote! { Left },
         zenui_style::TextAlign::Center => quote! { Center },
         zenui_style::TextAlign::Right => quote! { Right },
+        zenui_style::TextAlign::End => quote! { End },
     }
 }
 

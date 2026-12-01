@@ -7,7 +7,7 @@ use std::collections::BTreeMap;
 
 use zenui::WindowCtx;
 use zenui_host::{ClipboardError, ClipboardProvider, SystemPreferences};
-use zenui_render::{AccessibilitySnapshot, Scene, SceneCache, SceneKey, Viewport};
+use zenui_render::{AccessibilitySnapshot, Direction, Scene, SceneCache, SceneKey, Viewport};
 
 /// 测试宿主。
 ///
@@ -16,6 +16,7 @@ use zenui_render::{AccessibilitySnapshot, Scene, SceneCache, SceneKey, Viewport}
 pub struct TestHost {
     clipboard: MemoryClipboard,
     preferences: SystemPreferences,
+    direction: Direction,
     trees: BTreeMap<TreeId, TreeHostState>,
 }
 
@@ -76,6 +77,25 @@ impl TestHost {
     /// 替换测试偏好；场景环境读取它，但不推进树 revision。
     pub fn set_preferences(&mut self, preferences: SystemPreferences) {
         self.preferences = preferences;
+        for state in self.trees.values_mut() {
+            state.env_generation += 1;
+        }
+    }
+
+    /// 当前测试宿主使用的界面方向；默认 LTR。
+    pub const fn direction(&self) -> Direction {
+        self.direction
+    }
+
+    /// 替换界面方向；场景环境读取它，但不推进树 revision。
+    ///
+    /// 方向变化推进每个已建树的场景环境代际，下一次读取场景时重建，与真实
+    /// 宿主的窗口环境保持同一契约。
+    pub fn set_direction(&mut self, direction: Direction) {
+        if self.direction == direction {
+            return;
+        }
+        self.direction = direction;
         for state in self.trees.values_mut() {
             state.env_generation += 1;
         }

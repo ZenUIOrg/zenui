@@ -293,6 +293,7 @@ impl TestApp {
             Appearance::Light => zenui::style::theme::Theme::light(),
         };
         let env = SceneEnv::default()
+            .with_direction(self.host.direction())
             .with_scroll_offset(scroll)
             .with_text_scale_percent(preferences.text_scale_percent())
             .with_high_contrast(preferences.high_contrast())

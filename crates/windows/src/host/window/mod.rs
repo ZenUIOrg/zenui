@@ -17,7 +17,7 @@ use crate::host::menu_tray::context_menu::NativeContextMenuPresenter;
 use crate::host::menu_tray::{build_window_menu, complete_window_menu};
 use crate::host::preferences::{
     NativeSystemPreferencesProvider, note_preference_change, sample_system_preferences,
-    system_wheel_lines,
+    system_direction, system_wheel_lines,
 };
 use crate::host::scroll::WheelScroll;
 
@@ -65,6 +65,15 @@ impl Host {
                 sample_system_preferences()
             } else {
                 SystemPreferences::default()
+            }
+        });
+        // 方向是窗口/应用环境：可见宿主按用户 UI 语言给出系统默认；隐藏宿主
+        // 不读取真实系统，保持确定性的 LTR，除非调用方显式注入。
+        let direction = config.direction.unwrap_or_else(|| {
+            if config.visible {
+                system_direction()
+            } else {
+                Direction::Ltr
             }
         });
         // 资产在创建任何原生窗口之前注册并校验；坏资产是启动错误，不是绘制错误。
@@ -167,6 +176,7 @@ impl Host {
             revision: 0,
             show_windows: config.visible,
             system_preferences,
+            direction,
             preferences_provider: Box::new(NativeSystemPreferencesProvider),
             #[cfg(test)]
             settings_sample: None,

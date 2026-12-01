@@ -8,10 +8,12 @@ pub(crate) mod geometry;
 use taffy::prelude::{
     AlignItems, Display, FlexDirection, JustifyContent, Style, auto, length, zero,
 };
+use taffy::style::Direction as TaffyDirection;
 use taffy::{
     Baselines, LayoutInput, LayoutOutput, Rect as TaffyRect, ResolveOrZero, Size as TaffySize,
     compute_leaf_layout,
 };
+use zenui_style::Direction;
 
 use crate::SceneError;
 use crate::text::{TextContext, TextShaper};
@@ -82,10 +84,17 @@ pub(crate) fn with_grow(mut style: Style, top_level: bool) -> Style {
 }
 
 /// 合成根的样式：viewport 宽度、至少 viewport 高度、纵向排列。
-pub(crate) fn root_style(viewport: Viewport) -> Style {
+///
+/// 合成根不是快照元素，但仍携带环境方向；顶层元素相对它的交叉轴对齐与
+/// 绝对定位都使用同一份方向。
+pub(crate) fn root_style(viewport: Viewport, direction: Direction) -> Style {
     Style {
         display: Display::Flex,
         flex_direction: FlexDirection::Column,
+        direction: match direction {
+            Direction::Ltr => TaffyDirection::Ltr,
+            Direction::Rtl => TaffyDirection::Rtl,
+        },
         align_items: AlignItems::STRETCH,
         justify_content: JustifyContent::FLEX_START,
         gap: TaffySize {
