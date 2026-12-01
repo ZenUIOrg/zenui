@@ -3,8 +3,8 @@
 use zenui::prelude::*;
 use zenui_demo::*;
 use zenui_render::{
-    GpuContext, GpuRenderer, RenderError, RenderPalette, RenderTargetConfig, Scene, SceneElement,
-    SceneEnv, Viewport, wgpu,
+    Damage, GpuContext, GpuRenderer, InteractionPaths, PaintCache, PaintStats, RenderError,
+    RenderPalette, RenderTargetConfig, Scene, SceneCache, SceneElement, SceneEnv, Viewport, wgpu,
 };
 
 /// 纯色调色板：0/255 分量在 Unorm 与 sRGB 目标下写出相同字节。
@@ -124,10 +124,44 @@ fn render_into(
     Pixels::read(context, &texture, width, height)
 }
 
+/// 用保留记录编码一帧并读回像素；返回本帧的绘制计数。
+fn render_records(
+    context: &GpuContext,
+    renderer: &mut GpuRenderer,
+    scene: &Scene,
+    paint: &mut PaintCache,
+    format: wgpu::TextureFormat,
+    width: u16,
+    height: u16,
+) -> (Pixels, PaintStats) {
+    let texture = context.device().create_texture(&wgpu::TextureDescriptor {
+        label: Some("zenui record render target"),
+        size: wgpu::Extent3d {
+            width: u32::from(width),
+            height: u32::from(height),
+            depth_or_array_layers: 1,
+        },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format,
+        usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+        view_formats: &[],
+    });
+    let view = texture.create_view(&Default::default());
+    let mut encoder = context.device().create_command_encoder(&Default::default());
+    let stats = renderer
+        .render_prepared(scene, paint, &view, &mut encoder)
+        .expect("render the prepared frame");
+    context.queue().submit([encoder.finish()]);
+    (Pixels::read(context, &texture, width, height), stats)
+}
+
 struct Pixels {
     data: Vec<u8>,
     row: u32,
     width: u32,
+    height: u32,
 }
 
 impl Pixels {
@@ -176,6 +210,7 @@ impl Pixels {
             data,
             row,
             width: u32::from(width),
+            height: u32::from(height),
         }
     }
 
@@ -183,6 +218,20 @@ impl Pixels {
         assert!(x < self.width);
         let i = (y * self.row + x * 4) as usize;
         self.data[i..i + 4].try_into().expect("four channels")
+    }
+
+    /// 与另一帧逐像素比较，返回不同的像素坐标。
+    fn differing(&self, other: &Pixels) -> Vec<(u32, u32)> {
+        assert_eq!((self.width, self.height), (other.width, other.height));
+        let mut positions = Vec::new();
+        for y in 0..self.height {
+            for x in 0..self.width {
+                if self.at(x, y) != other.at(x, y) {
+                    positions.push((x, y));
+                }
+            }
+        }
+        positions
     }
 
     fn any_in(&self, rect: RectLike, predicate: impl Fn([u8; 4]) -> bool) -> bool {
@@ -821,5 +870,253 @@ fn an_unusable_adapter_is_an_explicit_error() {
         Ok(_) => {}
         Err(RenderError::NoAdapter | RenderError::NoDevice { .. }) => {}
         Err(error) => panic!("unexpected GPU context error: {error}"),
+    }
+}
+
+/// damage 的保守覆盖断言：两帧之间所有变化的像素都必须落在 damage 并集内。
+fn assert_changed_within_damage(previous: &Pixels, current: &Pixels, damage: &Damage) {
+    for (x, y) in previous.differing(current) {
+        let pixel = zenui_render::Rect::new(x as f32, y as f32, 1.0, 1.0);
+        assert!(
+            damage.intersects(pixel),
+            "pixel ({x}, {y}) changed outside damage {:?}",
+            damage.rects()
+        );
+    }
+}
+
+/// 一帧的保留记录渲染；`fresh` 用一次性缓存得到同一场景的整帧参考。
+fn render_pair(
+    context: &GpuContext,
+    renderer: &mut GpuRenderer,
+    scene: &Scene,
+    paint: &mut PaintCache,
+    format: wgpu::TextureFormat,
+    width: u16,
+    height: u16,
+) -> (Pixels, PaintStats, Pixels) {
+    let (partial, stats) = render_records(context, renderer, scene, paint, format, width, height);
+    paint.commit();
+    let mut fresh = PaintCache::new();
+    let (full, fresh_stats) =
+        render_records(context, renderer, scene, &mut fresh, format, width, height);
+    assert!(
+        fresh_stats.full_rebuild(),
+        "a fresh record cache always rebuilds the whole frame"
+    );
+    assert_eq!(
+        partial.differing(&full),
+        Vec::new(),
+        "the partial record repaint equals a full record repaint"
+    );
+    (partial, stats, full)
+}
+
+#[test]
+fn partial_record_repaints_match_full_repaints_for_text_and_insertion() {
+    let Some(context) = context() else {
+        return;
+    };
+    for format in [
+        wgpu::TextureFormat::Bgra8Unorm,
+        wgpu::TextureFormat::Bgra8UnormSrgb,
+    ] {
+        let mut app = runtime();
+        app.focus("What needs to be done?")
+            .expect("focus the draft");
+        let viewport = Viewport::new(900.0, 700.0, 1.0).expect("viewport");
+        let env = SceneEnv::default();
+        let paths = InteractionPaths::default();
+        let mut layout = SceneCache::new();
+        let mut paint = PaintCache::new();
+        let mut renderer = GpuRenderer::new(
+            &context,
+            RenderTargetConfig::new(format, 900, 700).expect("target config"),
+            RenderPalette::light(),
+        );
+
+        let update = app.presentation_update().expect("the first update");
+        let first = Scene::build_cached_with_delta(
+            update.snapshot(),
+            update.delta(),
+            viewport,
+            &env,
+            &paths,
+            &mut layout,
+        )
+        .expect("the first scene");
+        let (first_pixels, first_stats, _) = render_pair(
+            &context,
+            &mut renderer,
+            &first,
+            &mut paint,
+            format,
+            900,
+            700,
+        );
+        assert!(
+            first_stats.full_rebuild(),
+            "the first frame is a full fallback"
+        );
+
+        // 插入一行：旧/新元素、被推挤的兄弟都进入 damage。
+        add(&mut app, "Alpha");
+        let update = app.presentation_update().expect("the insertion update");
+        let inserted = Scene::build_cached_with_delta(
+            update.snapshot(),
+            update.delta(),
+            viewport,
+            &env,
+            &paths,
+            &mut layout,
+        )
+        .expect("the inserted scene");
+        let (insert_pixels, insert_stats, _) = render_pair(
+            &context,
+            &mut renderer,
+            &inserted,
+            &mut paint,
+            format,
+            900,
+            700,
+        );
+        assert!(!insert_stats.full_rebuild(), "an insertion stays partial");
+        assert!(insert_stats.elements_rebuilt() > 0);
+        assert_changed_within_damage(&first_pixels, &insert_pixels, insert_stats.damage());
+
+        // 局部文本编辑：编辑器记录重建，其余记录复用。
+        app.input("What needs to be done?", "typed")
+            .expect("type into the draft");
+        let update = app.presentation_update().expect("the edit update");
+        let edited = Scene::build_cached_with_delta(
+            update.snapshot(),
+            update.delta(),
+            viewport,
+            &env,
+            &paths,
+            &mut layout,
+        )
+        .expect("the edited scene");
+        let (edit_pixels, edit_stats, _) = render_pair(
+            &context,
+            &mut renderer,
+            &edited,
+            &mut paint,
+            format,
+            900,
+            700,
+        );
+        assert!(!edit_stats.full_rebuild());
+        assert!(edit_stats.elements_rebuilt() >= 1);
+        assert!(
+            edit_stats.elements_rebuilt() <= 4,
+            "only the editor and its ancestors rebuild, got {}",
+            edit_stats.elements_rebuilt()
+        );
+        assert_changed_within_damage(&insert_pixels, &edit_pixels, edit_stats.damage());
+    }
+}
+
+#[test]
+fn partial_record_repaints_match_full_repaints_for_scroll_and_caret() {
+    let Some(context) = context() else {
+        return;
+    };
+    for format in [
+        wgpu::TextureFormat::Bgra8Unorm,
+        wgpu::TextureFormat::Bgra8UnormSrgb,
+    ] {
+        let mut app = tall_runtime(60);
+        app.focus("What needs to be done?")
+            .expect("focus the draft");
+        let viewport = Viewport::new(900.0, 700.0, 1.0).expect("viewport");
+        let paths = InteractionPaths::default();
+        let mut layout = SceneCache::new();
+        let mut paint = PaintCache::new();
+        let mut renderer = GpuRenderer::new(
+            &context,
+            RenderTargetConfig::new(format, 900, 700).expect("target config"),
+            RenderPalette::light(),
+        );
+        let update = app.presentation_update().expect("the update");
+        let snapshot = update.snapshot().clone();
+        let visible = Scene::build_cached(
+            &snapshot,
+            viewport,
+            &SceneEnv::default(),
+            &paths,
+            &mut layout,
+        )
+        .expect("the first scene");
+        let (visible_pixels, visible_stats, _) = render_pair(
+            &context,
+            &mut renderer,
+            &visible,
+            &mut paint,
+            format,
+            900,
+            700,
+        );
+        assert!(visible_stats.full_rebuild());
+        assert!(visible.scrollbar().is_some(), "the content overflows");
+
+        // caret 闪烁：只有 caret 矩形进入 damage，记录不重建。
+        let mut hidden = Scene::build_cached(
+            &snapshot,
+            viewport,
+            &SceneEnv::default(),
+            &paths,
+            &mut layout,
+        )
+        .expect("the same scene");
+        hidden.set_caret_visible(false);
+        let (hidden_pixels, hidden_stats, _) = render_pair(
+            &context,
+            &mut renderer,
+            &hidden,
+            &mut paint,
+            format,
+            900,
+            700,
+        );
+        assert!(!hidden_stats.full_rebuild());
+        assert_eq!(
+            hidden_stats.elements_rebuilt(),
+            0,
+            "caret visibility is a draw-time switch"
+        );
+        assert!(
+            hidden_stats.damage_area() < 900 * 700,
+            "the blink damages only the caret"
+        );
+        assert_changed_within_damage(&visible_pixels, &hidden_pixels, hidden_stats.damage());
+
+        // 滚动：记录在内容坐标里复用，damage 覆盖整个视口。
+        let mut scrolled = Scene::build_cached(
+            &snapshot,
+            viewport,
+            &SceneEnv::default().with_scroll_offset(37),
+            &paths,
+            &mut layout,
+        )
+        .expect("the scrolled scene");
+        scrolled.set_caret_visible(true);
+        let (scroll_pixels, scroll_stats, _) = render_pair(
+            &context,
+            &mut renderer,
+            &scrolled,
+            &mut paint,
+            format,
+            900,
+            700,
+        );
+        assert!(!scroll_stats.full_rebuild());
+        assert_eq!(scroll_stats.damage_area(), 900 * 700);
+        assert!(
+            scroll_stats.elements_rebuilt() < visible.elements().len() as u64,
+            "scrolling reuses unchanged records, rebuilt {}",
+            scroll_stats.elements_rebuilt()
+        );
+        assert_changed_within_damage(&hidden_pixels, &scroll_pixels, scroll_stats.damage());
     }
 }

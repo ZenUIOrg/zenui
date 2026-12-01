@@ -386,16 +386,35 @@ impl Host {
         };
         let scene =
             self.apply_row_windows(window, snapshot, PendingScene { scene, row_windows })?;
+        // 调色板随场景外观与系统偏好解析；它也是绘制记录的失效输入。
+        let palette = palette_for(
+            snapshot.appearance(),
+            self.system_preferences,
+            high_contrast_colors,
+        );
+        self.renderer.set_palette(palette);
+        // 先按已应用记录产出 damage，再决定是否呈现：零 damage 的帧不重建
+        // 记录，也不请求重绘。被跳过的帧不推进基线，下一次绘制重试同一份。
+        let stats = window.paint.prepare(&scene, palette);
+        if stats.damage().is_empty() && !window.paint_region && self.idle_frame_presentable() {
+            // 画面与已应用帧一致；场景仍然提交给输入、无障碍与命中使用。
+            commit_scene(self, window, snapshot, scene);
+            window.paint.commit();
+            window.preserve_press_on_next_rebuild = false;
+            window.paint_requested = false;
+            // 场景可能携带不改变像素的更新（例如焦点几何边界）；候选窗口
+            // 位置仍按最新场景结算。
+            self.position_ime(window, snapshot);
+            return Ok(true);
+        }
+        // damage 决定系统更新区域：只标记受影响范围，成功呈现后清除。像素
+        // 仍由完整帧组成，damage 不参与合成。
+        self.mark_damage_region(window, &scene, &stats);
         let target = target_config(self.format, width, height)?;
         if self.renderer_target != target {
             self.renderer.resize(target);
             self.renderer_target = target;
         }
-        self.renderer.set_palette(palette_for(
-            snapshot.appearance(),
-            self.system_preferences,
-            high_contrast_colors,
-        ));
         let mut reconfigured = false;
         loop {
             let status = self.next_surface_status(window)?;
@@ -431,7 +450,10 @@ impl Host {
             };
             let view = frame.texture.create_view(&Default::default());
             let mut encoder = self.device.create_command_encoder(&Default::default());
-            if let Err(error) = self.renderer.render(&scene, &view, &mut encoder) {
+            if let Err(error) =
+                self.renderer
+                    .render_prepared(&scene, &mut window.paint, &view, &mut encoder)
+            {
                 if reconfigured {
                     return Err(HostError::Render(error));
                 }
@@ -454,12 +476,58 @@ impl Host {
                 self.attempt_adapter = None;
             }
             commit_scene(self, window, snapshot, scene);
+            // 成功呈现把待编码记录换成已应用基线；系统更新区域由这一帧覆盖
+            // 整个客户区，清除后不再产生一次冗余重绘。
+            window.paint.commit();
+            window.paint_region = false;
+            // 安全：只清除本窗口的更新区域；HWND 由窗口条目持有。
+            unsafe {
+                let _ = ValidateRect(Some(window.hwnd()), None);
+            }
             // 本帧的全部场景构建（首遍与行窗口第二遍）都已完成；按压保留
             // 只覆盖这一次滚动帧，不延续到之后的无关重建。
             window.preserve_press_on_next_rebuild = false;
             window.paint_requested = false;
             self.position_ime(window, snapshot);
             return Ok(true);
+        }
+    }
+
+    /// 设备与丢失状态允许直接跳过呈现：没有待证明的恢复，画面也没有 damage。
+    ///
+    /// 恢复期间必须真正呈现一帧来证明新设备；零 damage 跳过会让恢复永远
+    /// 等不到证明性呈现。
+    fn idle_frame_presentable(&self) -> bool {
+        self.loss_phase == LossPhase::Clear && !self.recovering
+    }
+
+    /// 用 damage 标记系统更新区域（`InvalidateRect`），不参与像素合成。
+    ///
+    /// 已经标记过的窗口不重复标记：被 `Timeout` / `Occluded` 跳过的帧保留
+    /// 区域与 `paint_requested`，重试路径不再触发新消息，避免忙循环。
+    fn mark_damage_region(&mut self, window: &mut WindowHost, scene: &Scene, stats: &PaintStats) {
+        if window.paint_region {
+            return;
+        }
+        let Some(bounds) = stats.damage().bounds() else {
+            return;
+        };
+        let scale = scene.viewport().scale();
+        let rect = RECT {
+            left: (bounds.x * scale).floor() as i32,
+            top: (bounds.y * scale).floor() as i32,
+            right: (bounds.right() * scale).ceil() as i32,
+            bottom: (bounds.bottom() * scale).ceil() as i32,
+        };
+        // 安全：只标记本窗口的更新区域；失败时保留 paint_requested，绘制
+        // 路径仍会同步重试。
+        unsafe {
+            let _ = InvalidateRect(Some(window.hwnd()), Some(&rect), false);
+        }
+        window.paint_region = true;
+        #[cfg(test)]
+        {
+            window.last_paint_region = Some(rect);
         }
     }
 
@@ -847,6 +915,12 @@ impl Host {
             window.surface = Some(surface);
             window.surface_config = config;
         }
+        // 新设备上的呈现从完整帧重建：丢弃旧的绘制记录，下一次准备按整个
+        // 客户区回退并计数（ADR-0042 的设备创建/恢复规则）。
+        for window in self.windows.values_mut() {
+            window.paint.invalidate();
+            window.paint_region = false;
+        }
         self.device_generation = generation;
         Ok(())
     }
@@ -949,6 +1023,12 @@ impl Host {
         // 组合期间不绘制 caret，草稿由 preedit 下划线标识；闪烁只在非组合状态生效。
         let composing = focused_composition(snapshot);
         scene.set_caret_visible(window.caret_visible && !composing);
+        // 本次构建丢弃了保留布局：delta 断档、缺失或首次构建，绘制记录无法
+        // 逐元素证明与已应用帧对应。即使最终场景是后续增量构建（例如输入
+        // 路径先构建了一次），下一次呈现也按整个客户区回退（ADR-0042）。
+        if scene.layout_stats().full_rebuilds() > 0 {
+            window.paint.invalidate();
+        }
         Ok(scene)
     }
 

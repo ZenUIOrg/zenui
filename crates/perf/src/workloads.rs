@@ -332,6 +332,9 @@ fn intent_noop() -> PerfResult<Measurement> {
             ("snapshot_nodes_copied", 0),
             ("layout_nodes_recomputed", 0),
             ("layout_full_rebuilds", 0),
+            ("paint_elements_rebuilt", 0),
+            ("damage_elements", 0),
+            ("damage_area", 0),
             ("allocations", 192),
         ]),
         times_ns: samples.times_ns,
@@ -370,6 +373,9 @@ fn signal_equal_write() -> PerfResult<Measurement> {
             ("snapshot_nodes_copied", 0),
             ("layout_nodes_recomputed", 0),
             ("layout_full_rebuilds", 0),
+            ("paint_elements_rebuilt", 0),
+            ("damage_elements", 0),
+            ("damage_area", 0),
             ("allocations", 1000),
         ]),
         times_ns: samples.times_ns,
@@ -415,6 +421,10 @@ fn toggle_row_10k() -> PerfResult<Measurement> {
             // 该行子树（view + text 元素 + 文本 leaf + checkbox）加祖先路径。
             ("layout_nodes_recomputed", 6),
             ("layout_full_rebuilds", 0),
+            // 只有 checkbox 的视觉变化；damage 覆盖其边框盒与相交祖先。
+            ("paint_elements_rebuilt", 1),
+            ("damage_elements", 8),
+            ("damage_area", 1024),
             ("allocations", 3600),
         ]),
         times_ns: samples.times_ns,
@@ -464,6 +474,10 @@ fn typing_10k() -> PerfResult<Measurement> {
             // 编辑器 leaf 加祖先路径。
             ("layout_nodes_recomputed", 2),
             ("layout_full_rebuilds", 0),
+            // 编辑器一行的记录重建；damage 覆盖编辑器与相交祖先。
+            ("paint_elements_rebuilt", 1),
+            ("damage_elements", 8),
+            ("damage_area", 57_600),
             ("allocations", 2000),
         ]),
         times_ns: samples.times_ns,
@@ -499,6 +513,10 @@ fn scroll_10k_within_row() -> PerfResult<Measurement> {
             ("snapshot_nodes_copied", 0),
             ("layout_nodes_recomputed", 0),
             ("layout_full_rebuilds", 0),
+            // 纯滚动：整视口重绘，但记录按内容坐标复用（滚动条覆盖层除外）。
+            ("paint_elements_rebuilt", 128),
+            ("damage_elements", 128),
+            ("damage_area", 900 * 700),
             ("allocations", 1200),
         ]),
         times_ns: samples.times_ns,
@@ -542,6 +560,10 @@ fn scroll_10k_cross_row() -> PerfResult<Measurement> {
             // For 子树（挂载行与 spacer）加祖先路径。
             ("layout_nodes_recomputed", 132),
             ("layout_full_rebuilds", 0),
+            // 进入/离开窗口的行连同被推动的兄弟重建记录；damage 只到视口。
+            ("paint_elements_rebuilt", 128),
+            ("damage_elements", 128),
+            ("damage_area", 900 * 700),
             ("allocations", 1900),
         ]),
         times_ns: samples.times_ns,
@@ -601,6 +623,10 @@ fn theme_switch() -> PerfResult<Measurement> {
             ("snapshot_nodes_copied", 0),
             ("layout_nodes_recomputed", 0),
             ("layout_full_rebuilds", 0),
+            // 调色板变化按整客户区回退：每个窗口的可见记录全部重建。
+            ("paint_elements_rebuilt", 32),
+            ("damage_elements", 16),
+            ("damage_area", 3 * 900 * 700),
             ("allocations", 450),
         ]),
         times_ns: samples.times_ns,
@@ -652,6 +678,10 @@ fn multi_window_3() -> PerfResult<Measurement> {
             ("snapshot_nodes_copied", 8),
             ("layout_nodes_recomputed", 8),
             ("layout_full_rebuilds", 0),
+            // 只有窗口 a 的 detail 文本与祖先重建；未变化窗口没有 damage。
+            ("paint_elements_rebuilt", 16),
+            ("damage_elements", 8),
+            ("damage_area", 57_600),
             ("allocations", 260),
         ]),
         times_ns: samples.times_ns,

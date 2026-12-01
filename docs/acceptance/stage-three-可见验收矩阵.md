@@ -45,7 +45,7 @@ CI 通过、隐藏 smoke 或 renderer 测试都不能单独升级为 A 级证据
 | 4 | 窗口化 For | [stage-three 窗口化 For 验收](stage-three-窗口化-for-验收.md) | A | 已记录 |
 | 4 | UIA 事件 | [stage-three 辅助技术事件验收](stage-three-辅助技术事件-验收.md) | A | 已记录 |
 | 4 | 主题 / 高对比度 | [stage-three 高对比度验收](stage-three-高对比度-验收.md)、[系统偏好验收](stage-three-系统偏好-验收.md) | A | 已记录；应用外观切换见 Todo 可见运行 |
-| 4 | damage | 无独立可见验收页；renderer 当前按完整场景绘制 | C | 待人工与后续实现对齐，不声称局部 damage 绘制 |
+| 4 | damage | 无独立可见验收页；`crates/render/tests/scene/damage.rs`、`crates/render/tests/gpu.rs`、`crates/windows/src/host/tests/gpu.rs` | C | CPU 侧 damage 与记录复用已落地并由 headless/离屏测试固定；仍不声称局部 GPU 呈现，可见运行待人工 |
 | 4 | 多窗口隔离 | [stage-three 多窗口验收](stage-three-多窗口-验收.md) | A | 已记录 |
 | 5 | 外部应用试用 | [stage-two 外部开发者试用协议](stage-two-外部开发者试用-协议.md) | 协议 | 已准备；外部开发者执行部分待人工 |
 | 5 | 发布包 | [stage-three 发布打包验收](stage-three-发布打包-验收.md)、[空目录启动验收](stage-three-空目录启动-验收.md) | A | 已记录 |
@@ -55,6 +55,6 @@ CI 通过、隐藏 smoke 或 renderer 测试都不能单独升级为 A 级证据
 ## 未覆盖与后续工作
 
 - 固定 `perf-windows` runner 的登记、基线与 nightly/soak 运行；当前只提交 `dev` runner 的趋势基线，时间门禁在 `dev*` 上默认报告。
-- damage 局部绘制与增量 Taffy 布局：实现仍是完整快照根重建与完整场景重排；门禁用 delta 变化节点、场景元素与内存计数，不把当前实现表述为增量呈现。
+- damage：CPU 侧 scene 发射、绘制记录重建与宿主重绘调度已按 ADR-0042 落地（整视口回退、零 damage 跳过呈现、`InvalidateRect` 调度），证据等级为 C；GPU 仍每次呈现完整帧，不做局部呈现或后备缓冲复用。可见 Windows 上的无幽灵像素运行仍待人工记录。快照路径复制与增量 Taffy 布局已落地；门禁同时检查 delta 变化节点、布局计数与 damage 计数，不把局部 damage 表述为局部 GPU 呈现。
 - 可见 matrix 中标注“待人工”的条目（外部开发者试用、更新路径）必须由真实运行补记录，不能由 headless 测试替代。
 - 本页不新增设备丢失恢复、多显示器混合 DPI、像素级 hover/press 或 UIA 进程外客户端的结论；这些结论只来自对应页面记录的单屏运行。

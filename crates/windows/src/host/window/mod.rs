@@ -1105,6 +1105,11 @@ impl Host {
         // 隐藏保留焦点与偏移；显示按 ADR 不触发显露，因此丢弃待处理请求。
         window.reveal_requested = false;
         window.paint_requested = true;
+        if show {
+            // 重新显示后窗口内容不可信：按整个客户区回退重建一帧。
+            window.paint.invalidate();
+            window.paint_region = false;
+        }
         if !show {
             window.clear_pointer_transients();
         }
@@ -1271,6 +1276,10 @@ impl WindowHost {
             ctx,
             scene: None,
             scene_cache,
+            paint: PaintCache::new(),
+            paint_region: false,
+            #[cfg(test)]
+            last_paint_region: None,
             pointer: None,
             click_count: 1,
             pressed_hit: None,

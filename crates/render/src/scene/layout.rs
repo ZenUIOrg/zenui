@@ -2,6 +2,10 @@
 //!
 //! 发射始终覆盖全部已提交元素，与本次构建走了全量还是保留路径无关；
 //! 命中、caret、UIA 边界与显露都读取同一份完整场景。
+//!
+//! 每个可见元素同时产出一份内容坐标的绘制载荷（[`PaintElement`]）。场景几何
+//! 是内容坐标减去滚动偏移；绘制载荷保持未平移坐标，滚动只改变绘制时应用的
+//! 偏移，因此未变化的元素不会因为滚动而重写记录（ADR-0010 / ADR-0042）。
 
 use std::collections::HashMap;
 
@@ -18,11 +22,14 @@ use super::interaction::{InteractionPaths, SceneEnv, hovered_self, pressed_self}
 use super::retained::RetainedLayout;
 use super::style::{Intrinsic, visual};
 use super::{
-    CaretStop, Decoration, DecorationKind, LayoutStats, Scene, SceneCache, SceneElement, SceneKey,
-    SceneRowBand, display_text, value_index,
+    CaretStop, Decoration, DecorationKind, LayoutStats, PaintElement, Scene, SceneCache,
+    SceneElement, SceneKey, SceneRowBand, TextRun, display_text, next_scene_id, value_index,
 };
 
 /// 一个文本输入的已整形显示状态，供 run 与装饰共用。
+///
+/// `origin` 是内容坐标下的内容盒原点；发射时只整形一次，场景坐标由内容
+/// 坐标统一平移得到。
 struct EditView<'a> {
     element: &'a SnapshotElement,
     display: String,
@@ -38,6 +45,7 @@ struct Emitter<'a> {
     env: SceneEnv,
     paths: &'a InteractionPaths,
     clip: Rect,
+    viewport: Viewport,
     elements: HashMap<NodeId, &'a SnapshotElement>,
 }
 
@@ -79,6 +87,7 @@ fn emit(
     let max_scroll_offset = (content_extent.height - viewport.height()).max(0.0) as i32;
     let scroll_offset = env.scroll_offset().clamp(0, max_scroll_offset);
     let mut scene = Scene {
+        id: next_scene_id(),
         key: SceneKey::new(
             snapshot.revision(),
             env.env_generation(),
@@ -90,6 +99,7 @@ fn emit(
         max_scroll_offset,
         elements: Vec::new(),
         visible: Vec::new(),
+        paint: Vec::new(),
         row_bands: Vec::new(),
         decorations: Vec::new(),
         caret_visible: true,
@@ -104,12 +114,13 @@ fn emit(
         env: *env,
         paths,
         clip,
+        viewport,
         elements: snapshot
             .elements()
             .map(|element| (element.id(), element))
             .collect(),
     };
-    emitter.emit_node(layout.root, origin, shaper, &mut scene)?;
+    emitter.emit_node(layout.root, origin, Point::ZERO, shaper, &mut scene)?;
     // 与 GPU 剔除谓词一致：视口内的点只可能命中这份索引里的元素。
     scene.visible = scene
         .elements
@@ -138,10 +149,13 @@ fn emit(
 }
 
 impl Emitter<'_> {
+    /// 发射一个节点；`origin` 是场景坐标原点（含滚动平移），`content_origin`
+    /// 是同一节点的未平移内容坐标原点。
     fn emit_node(
         &self,
         node: TaffyNodeId,
         origin: Point,
+        content_origin: Point,
         shaper: &mut TextShaper,
         scene: &mut Scene,
     ) -> Result<(), SceneError> {
@@ -152,9 +166,21 @@ impl Emitter<'_> {
             layout.size.width,
             layout.size.height,
         );
+        let content_rect = Rect::new(
+            content_origin.x + layout.location.x,
+            content_origin.y + layout.location.y,
+            layout.size.width,
+            layout.size.height,
+        );
         if node == self.layout.root {
             for child in self.layout.tree.children(node).map_err(layout_error)? {
-                self.emit_node(child, Point::new(rect.x, rect.y), shaper, scene)?;
+                self.emit_node(
+                    child,
+                    Point::new(rect.x, rect.y),
+                    Point::new(content_rect.x, content_rect.y),
+                    shaper,
+                    scene,
+                )?;
             }
             return Ok(());
         }
@@ -179,7 +205,8 @@ impl Emitter<'_> {
             message: String::from("a laid-out element has no resolved style"),
         })?;
         let children = self.layout.tree.children(node).map_err(layout_error)?;
-        let mut runs = Vec::new();
+        // 文本 run 直接以内容坐标整形：滚动偏移不参与 shaping，也不进入记录。
+        let mut content_runs: Vec<TextRun> = Vec::new();
         for child in &children {
             if self.layout.meta.get(child).map(|meta| meta.kind) != Some(Kind::Text) {
                 continue;
@@ -194,6 +221,12 @@ impl Emitter<'_> {
             if !intersects(child_rect, self.clip) {
                 continue;
             }
+            let child_content = Rect::new(
+                content_rect.x + child_layout.location.x,
+                content_rect.y + child_layout.location.y,
+                child_layout.size.width,
+                child_layout.size.height,
+            );
             let context =
                 self.layout
                     .tree
@@ -201,10 +234,10 @@ impl Emitter<'_> {
                     .ok_or_else(|| SceneError::Layout {
                         message: String::from("a text leaf has no content"),
                     })?;
-            let shaped = shaper.shape(&context.text, child_rect.width, context.style);
-            runs.extend(crate::text::runs(
+            let shaped = shaper.shape(&context.text, child_content.width, context.style);
+            content_runs.extend(crate::text::runs(
                 &shaped,
-                Point::new(child_rect.x, child_rect.y),
+                Point::new(child_content.x, child_content.y),
             ));
         }
 
@@ -214,9 +247,11 @@ impl Emitter<'_> {
                 tag: element.tag(),
             })?;
         let focused = self.snapshot.focus() == Some(id);
+        let mut content_decorations: Vec<(DecorationKind, Rect)> = Vec::new();
+        let mut caret = None;
         let mut caret_stops = None;
         if intrinsic == Intrinsic::TextInput && intersects(rect, self.clip) {
-            let (content, width) = content_box(rect, layout);
+            let (content, width) = content_box(content_rect, layout);
             let (display, preedit, composition) = display_text(element);
             let text_layout = shaper.shape(&display, width, resolved.text_style());
             let view = EditView {
@@ -227,43 +262,183 @@ impl Emitter<'_> {
                 layout: text_layout,
                 origin: content,
             };
-            runs.extend(crate::text::runs(&view.layout, content));
-            add_edit_decorations(&view, focused, &mut scene.decorations);
+            content_runs.extend(crate::text::runs(&view.layout, content));
+            add_edit_decorations(&view, focused, &mut content_decorations, &mut caret);
             caret_stops = Some(
                 crate::text::caret_stops(&view.layout, view.origin, &view.display)
                     .into_iter()
-                    .map(|(display_index, caret)| CaretStop {
+                    .map(|(display_index, stop)| CaretStop {
                         value_index: value_index(display_index, view.preedit, view.composition),
-                        caret,
+                        caret: stop,
                     })
                     .collect(),
             );
         }
 
+        let visual = visual(intrinsic, element);
+        let hovered = hovered_self(&self.env, self.paths, id);
+        let pointer_pressed = pressed_self(&self.env, self.paths, id);
+        let offset = -(scene.scroll_offset as f32);
+        let scene_runs = translated_runs(&content_runs, offset);
+        let scene_stops = caret_stops.map(|stops: Vec<CaretStop>| {
+            stops
+                .into_iter()
+                .map(|stop| CaretStop {
+                    value_index: stop.value_index,
+                    caret: translated_rect(stop.caret, offset),
+                })
+                .collect()
+        });
+        for (kind, decoration) in &content_decorations {
+            scene.decorations.push(Decoration {
+                node: id,
+                kind: *kind,
+                rect: translated_rect(*decoration, offset),
+            });
+        }
+        if let Some(caret) = caret {
+            // caret 与 selection 一样公开场景几何；是否绘制由 caret_visible 决定。
+            scene.decorations.push(Decoration {
+                node: id,
+                kind: DecorationKind::Caret,
+                rect: translated_rect(caret, offset),
+            });
+        }
+        let paint = PaintElement {
+            id,
+            rect: content_rect,
+            bounds: paint_bounds(content_rect, &content_runs, &content_decorations, caret),
+            visual,
+            resolved,
+            disabled: element.disabled(),
+            hovered,
+            pointer_pressed,
+            decorations: content_decorations,
+            text: content_runs,
+            caret,
+        };
         scene.elements.push(SceneElement {
             id,
             tag: element.tag(),
             rect,
-            visual: visual(intrinsic, element),
+            visual,
             resolved,
             disabled: element.disabled(),
-            hovered: hovered_self(&self.env, self.paths, id),
-            pointer_pressed: pressed_self(&self.env, self.paths, id),
+            hovered,
+            pointer_pressed,
             focused,
-            text: runs,
-            caret_stops,
+            text: scene_runs,
+            caret_stops: scene_stops,
         });
+        // 可见性只取决于平移后的边框盒与 viewport，与公开索引使用同一谓词。
+        if viewport_intersects(rect, self.viewport) {
+            scene.visible.push((scene.elements.len() - 1) as u32);
+            scene.paint.push(paint);
+        }
 
         for child in children {
             if self.layout.meta.get(&child).map(|meta| meta.kind) != Some(Kind::Text) {
-                self.emit_node(child, Point::new(rect.x, rect.y), shaper, scene)?;
+                self.emit_node(
+                    child,
+                    Point::new(rect.x, rect.y),
+                    Point::new(content_rect.x, content_rect.y),
+                    shaper,
+                    scene,
+                )?;
             }
         }
         Ok(())
     }
 }
 
-fn add_edit_decorations(view: &EditView<'_>, focused: bool, out: &mut Vec<Decoration>) {
+/// 场景坐标下的 run：内容坐标统一平移；shaping 本身与偏移无关。
+fn translated_runs(runs: &[TextRun], offset: f32) -> Vec<TextRun> {
+    runs.iter()
+        .map(|run| {
+            TextRun::new(
+                run.font().clone(),
+                run.font_size(),
+                run.normalized_coords().to_vec(),
+                run.baseline() + offset,
+                run.glyphs()
+                    .iter()
+                    .map(|glyph| super::PositionedGlyph {
+                        id: glyph.id,
+                        x: glyph.x,
+                        y: glyph.y + offset,
+                        advance: glyph.advance,
+                    })
+                    .collect(),
+            )
+        })
+        .collect()
+}
+
+fn translated_rect(rect: Rect, offset: f32) -> Rect {
+    Rect::new(rect.x, rect.y + offset, rect.width, rect.height)
+}
+
+/// 一个元素可能覆盖的范围：边框盒并上字形与装饰的越界部分；内容坐标。
+///
+/// damage 用旧/新 bounds 的并集作为保守超集；字形竖直范围按 baseline 上下
+/// 各一个字号的粗估留足余量，并再向外扩一个逻辑像素覆盖描边与抗锯齿在
+/// 边框盒外的半个像素。宁大勿漏。
+fn paint_bounds(
+    rect: Rect,
+    runs: &[TextRun],
+    decorations: &[(DecorationKind, Rect)],
+    caret: Option<Rect>,
+) -> Rect {
+    let mut left = rect.x;
+    let mut top = rect.y;
+    let mut right = rect.right();
+    let mut bottom = rect.bottom();
+    let mut include = |candidate: Rect| {
+        left = left.min(candidate.x);
+        top = top.min(candidate.y);
+        right = right.max(candidate.right());
+        bottom = bottom.max(candidate.bottom());
+    };
+    for run in runs {
+        let size = run.font_size();
+        include(Rect::new(
+            run.glyphs()
+                .iter()
+                .map(|glyph| glyph.x)
+                .fold(f32::MAX, f32::min),
+            run.baseline() - size,
+            0.0,
+            size * 2.0,
+        ));
+        for glyph in run.glyphs() {
+            include(Rect::new(
+                glyph.x.min(glyph.x + glyph.advance),
+                run.baseline() - size,
+                glyph.advance.abs(),
+                size * 2.0,
+            ));
+        }
+    }
+    for (_, decoration) in decorations {
+        include(*decoration);
+    }
+    if let Some(caret) = caret {
+        include(caret);
+    }
+    Rect::new(
+        left - 1.0,
+        top - 1.0,
+        right - left + 2.0,
+        bottom - top + 2.0,
+    )
+}
+
+fn add_edit_decorations(
+    view: &EditView<'_>,
+    focused: bool,
+    out: &mut Vec<(DecorationKind, Rect)>,
+    caret: &mut Option<Rect>,
+) {
     let Some(edit) = view.element.edit() else {
         return;
     };
@@ -274,27 +449,23 @@ fn add_edit_decorations(view: &EditView<'_>, focused: bool, out: &mut Vec<Decora
             &view.display,
             CharRange::new(selection.0, selection.1),
         ) {
-            out.push(Decoration {
-                node: view.element.id(),
-                kind: DecorationKind::Selection,
-                rect,
-            });
+            out.push((DecorationKind::Selection, rect));
         }
     }
     if let Some(preedit) = view.preedit {
         for rect in crate::text::selection(&view.layout, view.origin, &view.display, preedit) {
-            out.push(Decoration {
-                node: view.element.id(),
-                kind: DecorationKind::PreeditUnderline,
-                rect: Rect::new(rect.x, rect.bottom() - 1.0, rect.width, 1.0),
-            });
+            out.push((
+                DecorationKind::PreeditUnderline,
+                Rect::new(rect.x, rect.bottom() - 1.0, rect.width, 1.0),
+            ));
         }
     }
     if focused {
-        out.push(Decoration {
-            node: view.element.id(),
-            kind: DecorationKind::Caret,
-            rect: crate::text::caret(&view.layout, view.origin, &view.display, edit.caret()),
-        });
+        *caret = Some(crate::text::caret(
+            &view.layout,
+            view.origin,
+            &view.display,
+            edit.caret(),
+        ));
     }
 }

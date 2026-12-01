@@ -5,6 +5,7 @@
 //! `view` 跟踪每个树的呈现视图。
 
 mod build;
+mod damage;
 mod error;
 mod interaction;
 mod layout;
@@ -12,12 +13,16 @@ mod retained;
 mod style;
 mod view;
 
+pub use damage::Damage;
+pub(crate) use damage::translated;
 pub use error::SceneError;
 pub use interaction::{InteractionPaths, SceneEnv};
 pub use style::ResolvedStyle;
 pub use view::{PresentationApply, PresentationView};
 
 // `LayoutStats` 在场景模块内定义，与其他场景类型一起从 crate 根导出。
+
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use zenui_presentation::{NodeId, PresentationDelta, PresentationSnapshot, SnapshotElement};
 
@@ -202,7 +207,10 @@ pub enum Visual {
 }
 
 /// 一个已整形的绝对坐标 glyph run。
-#[derive(Clone, Debug)]
+///
+/// 相等性用于绘制记录复用：未变化的 run 必须逐位相同，因此字体句柄、
+/// 字号、variation、baseline 与每个字形位置都参与比较。
+#[derive(Clone, Debug, PartialEq)]
 pub struct TextRun {
     font: parley::FontData,
     font_size: f32,
@@ -301,6 +309,35 @@ impl Decoration {
     pub const fn rect(self) -> Rect {
         self.rect
     }
+}
+
+/// 一个可见元素的绘制记录载荷；坐标全部是未平移的内容坐标（ADR-0010）。
+///
+/// 场景发射时与 [`SceneElement`] 在同一遍遍历中产出：`SceneElement` 保留
+/// 已平移的公开几何，这里保留绘制与绘制记录比较所需的输入。滚动只改变
+/// 绘制时应用的偏移，不改变这些值，因此滚动不会重写绘制记录。
+///
+/// 相等性定义“绘制输出相同”：字段覆盖背景、边框、装饰、文本与 caret 的
+/// 全部输入。位置移动、颜色角色或字形变化都会使记录重建；记录本身不解析
+/// 调色板，颜色角色在编码时按当前调色板解析。
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct PaintElement {
+    pub(crate) id: NodeId,
+    /// 元素边框盒；内容坐标。
+    pub(crate) rect: Rect,
+    /// 该记录可能覆盖的范围：边框盒并上字形与装饰的越界部分；内容坐标。
+    pub(crate) bounds: Rect,
+    pub(crate) visual: Visual,
+    pub(crate) resolved: ResolvedStyle,
+    pub(crate) disabled: bool,
+    pub(crate) hovered: bool,
+    pub(crate) pointer_pressed: bool,
+    /// selection 与 preedit 下划线，按绘制顺序；内容坐标。
+    pub(crate) decorations: Vec<(DecorationKind, Rect)>,
+    /// 该元素盒内的字形 run；内容坐标。
+    pub(crate) text: Vec<TextRun>,
+    /// 聚焦输入的 caret；是否绘制由场景级可见性在编码时决定，内容坐标。
+    pub(crate) caret: Option<Rect>,
 }
 
 /// 一次场景构建的布局计数（ADR-0042）。
@@ -433,6 +470,10 @@ impl SceneRowBand {
 /// 一次完整重排的结果；几何都是逻辑像素与绝对坐标。
 #[derive(Clone, Debug)]
 pub struct Scene {
+    /// 本次构建的过程内身份；绘制记录缓存据此判断准备结果是否仍对应同一份场景。
+    ///
+    /// 只用于同一进程内的对象同一性，不进入任何持久契约；确定性计数不读取它。
+    id: u64,
     /// 构建这份场景的缓存键；快照 revision、环境代际与交互路径代际。
     key: SceneKey,
     viewport: Viewport,
@@ -445,12 +486,24 @@ pub struct Scene {
     /// 绘制与命中只遍历这份索引；`elements` 仍保留全部已提交元素，供
     /// Node 查询与未来的辅助功能树使用。
     visible: Vec<u32>,
+    /// 可见元素的绘制记录载荷，与 `visible` 同序；内容坐标。
+    ///
+    /// 每个可见元素一条；不可见元素不绘制，也没有记录。宿主把它们与上次
+    /// 成功呈现的记录比较，产出 damage 并复用未变化的记录。
+    paint: Vec<PaintElement>,
     /// 窗口化 `For` 的行带几何，保持挂载顺序。
     row_bands: Vec<SceneRowBand>,
     decorations: Vec<Decoration>,
     caret_visible: bool,
     /// 本次构建的布局计数；保留布局与全量重建共用同一份场景结构。
     layout_stats: LayoutStats,
+}
+
+/// 进程内场景构建序号；只用于绘制记录缓存的准备结果匹配。
+static NEXT_SCENE_ID: AtomicU64 = AtomicU64::new(1);
+
+fn next_scene_id() -> u64 {
+    NEXT_SCENE_ID.fetch_add(1, Ordering::Relaxed)
 }
 
 impl Scene {
@@ -593,6 +646,21 @@ impl Scene {
         self.visible
             .iter()
             .map(|index| &self.elements[*index as usize])
+    }
+
+    /// 进程内构建身份；绘制记录缓存用它确认准备结果仍对应同一份场景。
+    pub(crate) const fn build_id(&self) -> u64 {
+        self.id
+    }
+
+    /// 可见元素的绘制记录载荷，与 [`Scene::visible_elements`] 同序；内容坐标。
+    pub(crate) fn paint_elements(&self) -> &[PaintElement] {
+        &self.paint
+    }
+
+    /// 与视口相交的元素数；绘制记录数必须与它一致。
+    pub(crate) fn visible_count(&self) -> usize {
+        self.visible.len()
     }
 
     /// 窗口化 `For` 的行带几何，保持呈现顺序；没有窗口化 `For` 时为空。

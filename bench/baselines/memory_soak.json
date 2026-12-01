@@ -11,8 +11,8 @@
     "profile": "release",
     "fonts": "system-default"
   },
-  "git": "525f567ad2fa-dirty",
-  "recorded_unix_seconds": 1795862919,
+  "git": "1911e606d8b0-dirty",
+  "recorded_unix_seconds": 1796113115,
   "noise": {
     "warn": 0.1,
     "fail": 0.15
@@ -46,14 +46,16 @@
     "storage_growth_write_epoch_entries": 8
   },
   "measured": {
-    "for_bookkeeping_bytes": 3520,
-    "mounted_node_bytes": 42823,
+    "for_bookkeeping_bytes": 3008,
+    "mounted_node_bytes": 45487,
     "mounted_nodes": 143,
     "owner_bytes": 31736,
     "rowset_bytes": 160048,
     "rowset_count": 2,
     "rowset_shared_count": 7,
-    "signal_memo_bytes": 305,
+    "signal_memo_bytes": 265,
+    "snapshot_nodes_copied": 141,
+    "snapshot_subtrees_reused": 0,
     "storage_aux_slots": 1407,
     "storage_binding_consumer_edges": 35,
     "storage_binding_consumer_nodes": 34,
@@ -61,7 +63,7 @@
     "storage_consumer_edges": 2,
     "storage_dep_entries": 3,
     "storage_element_payloads": 201,
-    "storage_field_write_entries": 20000,
+    "storage_field_write_entries": 19907,
     "storage_free_memo_slots": 0,
     "storage_free_signal_slots": 0,
     "storage_growth_aux_slots": 0,
@@ -84,14 +86,14 @@
     "storage_growth_signal_slots": 0,
     "storage_growth_write_epoch_entries": 0,
     "storage_memo_deps_live": 2,
-    "storage_memo_deps_storage": 4,
-    "storage_memo_deps_storage_bytes": 64,
+    "storage_memo_deps_storage": 2,
+    "storage_memo_deps_storage_bytes": 160,
     "storage_memo_slots": 1,
-    "storage_memo_storage_bytes": 416,
+    "storage_memo_storage_bytes": 192,
     "storage_node_slots": 271,
     "storage_owner_records": 139,
     "storage_signal_slots": 2,
-    "storage_write_epoch_entries": 20004
+    "storage_write_epoch_entries": 19911
   },
   "timing_ns": {
     "samples": 0,
@@ -102,5 +104,5 @@
     "fast_ns": 0,
     "repeats": 0
   },
-  "clock_ns": 1848400
+  "clock_ns": 2011700
 }

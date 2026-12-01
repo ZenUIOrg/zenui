@@ -11,8 +11,8 @@
     "profile": "release",
     "fonts": "system-default"
   },
-  "git": "cec07df92d89-dirty",
-  "recorded_unix_seconds": 1795827324,
+  "git": "1911e606d8b0-dirty",
+  "recorded_unix_seconds": 1796113113,
   "noise": {
     "warn": 0.1,
     "fail": 0.15
@@ -21,11 +21,14 @@
     "allocations": 1900,
     "bindings_evaluated": 8,
     "changed_turns": 1,
+    "damage_area": 630000,
+    "damage_elements": 128,
     "delta_full_roots": 0,
     "layout_full_rebuilds": 0,
     "layout_nodes_recomputed": 132,
     "layout_roots": 1,
     "memo_recomputed": 0,
+    "paint_elements_rebuilt": 128,
     "revision_advanced": 1,
     "scene_builds": 2,
     "scene_elements": 128,
@@ -34,10 +37,12 @@
     "snapshot_roots_built": 1
   },
   "measured": {
-    "allocations": 1822,
+    "allocations": 721,
     "appearance_changed_turns": 0,
     "bindings_evaluated": 1,
     "changed_turns": 1,
+    "damage_area": 482400,
+    "damage_elements": 40,
     "delta_full_roots": 0,
     "layout_full_rebuilds": 0,
     "layout_nodes_recomputed": 8,
@@ -45,25 +50,28 @@
     "memo_recomputed": 0,
     "mounted_nodes": 143,
     "mounted_nodes_growth": 0,
+    "paint_elements_rebuilt": 39,
     "revision_advanced": 1,
     "row_bands_changed_turns": 1,
     "scene_builds": 1,
     "scene_elements": 105,
     "snapshot_nodes_changed": 4,
+    "snapshot_nodes_copied": 8,
     "snapshot_nodes_inserted": 4,
     "snapshot_nodes_rebuilt": 8,
     "snapshot_nodes_removed": 4,
     "snapshot_roots_built": 1,
+    "snapshot_subtrees_reused": 36,
     "snapshot_total_nodes": 141
   },
   "timing_ns": {
     "samples": 51,
-    "median_ns": 18500400,
-    "p50_ns": 18500400,
-    "p95_ns": 23829500,
-    "min_ns": 16245400,
-    "fast_ns": 16625280,
+    "median_ns": 5320300,
+    "p50_ns": 5320300,
+    "p95_ns": 5958400,
+    "min_ns": 4589300,
+    "fast_ns": 4677540,
     "repeats": 32
   },
-  "clock_ns": 3510400
+  "clock_ns": 2218500
 }

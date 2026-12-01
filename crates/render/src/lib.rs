@@ -38,11 +38,11 @@ pub use gpu::{
     GpuContext, GpuRenderer, HighContrastColors, RenderError, RenderPalette, RenderTargetConfig,
 };
 pub use layout::geometry::{Point, Rect, Viewport};
-pub use paint::Scrollbar;
+pub use paint::{PaintCache, PaintStats, Scrollbar};
 pub use parley::FontData;
 pub use scene::{
-    Decoration, DecorationKind, InteractionPaths, LayoutStats, PositionedGlyph, PresentationApply,
-    PresentationView, ResolvedStyle, Scene, SceneCache, SceneElement, SceneEnv, SceneError,
-    SceneKey, SceneRowBand, TextRun, Visual,
+    Damage, Decoration, DecorationKind, InteractionPaths, LayoutStats, PositionedGlyph,
+    PresentationApply, PresentationView, ResolvedStyle, Scene, SceneCache, SceneElement, SceneEnv,
+    SceneError, SceneKey, SceneRowBand, TextRun, Visual,
 };
 pub use wgpu;
