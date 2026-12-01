@@ -425,7 +425,7 @@ fn DeferredContentHost(kind: DeferredContent, armed: Rc<Cell<bool>>) -> MountRes
             <text aria:label="deferred-text">{text}</text>
             <view
                 aria:label="deferred-attrs"
-                aria:description={description}
+                id={description}
                 aria:pressed={pressed}
                 style:width={width}
             />
@@ -552,7 +552,7 @@ fn a_later_turn_reports_a_deferred_text_attribute_publish() {
             .expect("snapshot")
             .find_label("deferred-attrs")
             .expect("bound attributes")
-            .attr("aria:description")
+            .attr("id")
             .and_then(SnapshotAttr::as_text)
             .map(str::to_owned)
     };

@@ -314,7 +314,7 @@ impl NodeArena {
         self.aux
             .semantics
             .get(id.raw())
-            .copied()
+            .cloned()
             .unwrap_or_default()
     }
 
@@ -657,17 +657,25 @@ pub(super) fn collect_slot_memo(slot: Option<ReadSlot>, live: &mut BTreeSet<u32>
 }
 
 /// 原生控件与显式 focus/blur 处理器决定元素的固有可聚焦性。
-pub(super) fn inherent_focusable(state: &State, tag: &str, events: &[usize]) -> bool {
-    matches!(tag, "button" | "text-input" | "checkbox")
-        || events.iter().any(|id| {
-            state
-                .events
-                .get(*id)
-                .and_then(Option::as_ref)
-                .is_some_and(|event| {
-                    matches!(event_kind(event), EventKind::Focus | EventKind::Blur)
-                })
-        })
+pub(super) fn inherent_focusable(
+    state: &State,
+    intrinsic: Option<zenui_style::vocabulary::Intrinsic>,
+    events: &[usize],
+) -> bool {
+    matches!(
+        intrinsic,
+        Some(
+            zenui_style::vocabulary::Intrinsic::Button
+                | zenui_style::vocabulary::Intrinsic::TextInput
+                | zenui_style::vocabulary::Intrinsic::Checkbox
+        )
+    ) || events.iter().any(|id| {
+        state
+            .events
+            .get(*id)
+            .and_then(Option::as_ref)
+            .is_some_and(|event| matches!(event_kind(event), EventKind::Focus | EventKind::Blur))
+    })
 }
 
 impl State {
@@ -2572,12 +2580,11 @@ impl State {
     }
 
     /// 元素本身的键盘可聚焦语义；`disabled` 与可见性由调用方另行组合。
+    ///
+    /// 挂载时已按类型化 intrinsic 与 focus/blur 槽写入语义投影，这里读取
+    /// 同一份结果，不再按标签字符串重新判断。
     pub(super) fn element_is_inherently_focusable(&self, element: usize) -> bool {
-        inherent_focusable(
-            self,
-            self.element_tag(element),
-            self.element_events(element),
-        )
+        self.element_semantics(element).focusable()
     }
 
     /// Tab/方向键共用的确定性前序：控件先于自己的子树，Show 只看活动分支，For 按业务顺序。

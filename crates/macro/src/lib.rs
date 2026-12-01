@@ -16,6 +16,7 @@ use rstml::node::{
     KVAttributeValue, KeyedAttributeValue, Node, NodeAttribute, NodeBlock, NodeElement,
 };
 use syn::{Block, Expr, FnArg, ItemFn, Pat, ReturnType, Stmt, Type, spanned::Spanned};
+use zenui_style::vocabulary::{AttrKey, EventKey, Intrinsic, Role};
 use zenui_style::{Condition, Property, StyleDeclaration, StyleValue};
 
 /// 把 `view!` 输入展开为挂载计划构造代码。
@@ -106,6 +107,11 @@ fn lower_intrinsic(
     element: &NodeElement<rstml::Infallible>,
     tag: &str,
 ) -> syn::Result<TokenStream> {
+    // 小写标签只有词汇登记里的 intrinsic；`Show`/`For` 与组件已在分派前
+    // 处理。未登记标签不再生成场景元素，而是指名报错。
+    let intrinsic = Intrinsic::from_name(tag)
+        .map_err(|error| syn::Error::new_spanned(element.name(), error.to_string()))?;
+    let intrinsic_tokens = intrinsic_tokens(intrinsic);
     let mut attributes = Vec::new();
     let mut styles = Vec::new();
     let mut inline_styles = Vec::new();
@@ -156,8 +162,8 @@ fn lower_intrinsic(
         .collect::<syn::Result<Vec<_>>>()?;
     if styles.is_empty() && inline_styles.is_empty() {
         return Ok(quote! {
-            ::zenui::view::element(
-                #tag,
+            ::zenui::view::intrinsic_element(
+                #intrinsic_tokens,
                 ::std::vec![#(#attributes),*],
                 ::std::vec![#(#children),*],
             )
@@ -165,14 +171,56 @@ fn lower_intrinsic(
     }
     let declarations = styles.iter().map(declaration_tokens);
     Ok(quote! {
-        ::zenui::view::styled_element(
-            #tag,
+        ::zenui::view::intrinsic_styled_element(
+            #intrinsic_tokens,
             ::std::vec![#(#attributes),*],
             const { &[#(#declarations),*] },
             ::std::vec![#(#inline_styles),*],
             ::std::vec![#(#children),*],
         )
     })
+}
+
+/// intrinsic 枚举值到 facade 路径的 token；展开只引用规范路径。
+fn intrinsic_tokens(intrinsic: Intrinsic) -> TokenStream {
+    let variant = match intrinsic {
+        Intrinsic::View => quote! { View },
+        Intrinsic::Form => quote! { Form },
+        Intrinsic::Text => quote! { Text },
+        Intrinsic::Button => quote! { Button },
+        Intrinsic::Checkbox => quote! { Checkbox },
+        Intrinsic::TextInput => quote! { TextInput },
+    };
+    quote! { ::zenui::style::vocabulary::Intrinsic::#variant }
+}
+
+/// 属性键枚举值到 facade 路径的 token。
+fn attr_key_tokens(key: AttrKey) -> TokenStream {
+    let variant = match key {
+        AttrKey::Value => quote! { Value },
+        AttrKey::Checked => quote! { Checked },
+        AttrKey::Disabled => quote! { Disabled },
+        AttrKey::Role => quote! { Role },
+        AttrKey::Id => quote! { Id },
+        AttrKey::Type => quote! { Type },
+        AttrKey::Label => quote! { Label },
+        AttrKey::Pressed => quote! { Pressed },
+        AttrKey::Selected => quote! { Selected },
+        AttrKey::Expanded => quote! { Expanded },
+        AttrKey::ReadOnly => quote! { ReadOnly },
+        AttrKey::Required => quote! { Required },
+        AttrKey::Invalid => quote! { Invalid },
+        AttrKey::ValueMin => quote! { ValueMin },
+        AttrKey::ValueMax => quote! { ValueMax },
+        AttrKey::Level => quote! { Level },
+        AttrKey::Orientation => quote! { Orientation },
+        AttrKey::LabelledBy => quote! { LabelledBy },
+        AttrKey::DescribedBy => quote! { DescribedBy },
+        AttrKey::Controls => quote! { Controls },
+        AttrKey::ActiveDescendant => quote! { ActiveDescendant },
+        AttrKey::Anchor => quote! { Anchor },
+    };
+    quote! { ::zenui::style::vocabulary::AttrKey::#variant }
 }
 
 /// 把 `style:<property>` 降到对应的类型化构造器；属性名与字面量类型在展开期校验。
@@ -467,6 +515,10 @@ fn lower_attribute(attribute: &NodeAttribute) -> syn::Result<TokenStream> {
     };
     let key = attribute.key.to_string();
     if let Some(event) = key.strip_prefix("on:") {
+        // `on:` 属于属性语法，不进事件键；登记校验只接受名字，事件名到
+        // 构造器与参数形状的分派仍在下面按既有规则进行。
+        EventKey::from_name(event)
+            .map_err(|error| syn::Error::new_spanned(&attribute.key, error.to_string()))?;
         let expression = expression(attribute)?;
         let param = closure_param(expression);
         let constructor = match event {
@@ -562,15 +614,27 @@ fn lower_attribute(attribute: &NodeAttribute) -> syn::Result<TokenStream> {
             quote_spanned! {expression.span()=> #call }
         });
     }
+    // 其余键必须是词汇登记里的数据/语义属性；`class` 与 `style:*` 已在
+    // 调用方分流，不会到达这里。
+    let attr_key = AttrKey::from_name(&key)
+        .map_err(|error| syn::Error::new_spanned(&attribute.key, error.to_string()))?;
+    if attr_key == AttrKey::Role
+        && let Some(literal) = role_literal(attribute)
+    {
+        // 字面量角色在展开期封闭校验；动态句柄的运行时值不受此约束。
+        Role::from_name(&literal)
+            .map_err(|error| syn::Error::new_spanned(&attribute.key, error.to_string()))?;
+    }
+    let key_tokens = attr_key_tokens(attr_key);
     match literal_string(attribute) {
-        Some(string) => Ok(quote! { ::zenui::view::attr(#key, #string) }),
+        Some(string) => Ok(quote! { ::zenui::view::keyed_attr(#key, #key_tokens, #string) }),
         None => {
             let expression = expression(attribute)?;
             if let Some(literal) = bool_literal(expression) {
                 // 布尔字面量是字面量数据位；显式 once 保留“快照”语义，
                 // 变量/表达式仍必须自己选择 once 或读句柄。
                 return Ok(quote_spanned! {literal.span()=>
-                    ::zenui::view::attr(#key, ::zenui::once(#literal))
+                    ::zenui::view::keyed_attr(#key, #key_tokens, ::zenui::once(#literal))
                 });
             }
             let value = if closure_sugar_attribute(&key) {
@@ -579,9 +643,24 @@ fn lower_attribute(attribute: &NodeAttribute) -> syn::Result<TokenStream> {
                 quote! { #expression }
             };
             Ok(quote_spanned! {expression.span()=>
-                ::zenui::view::attr(#key, #value)
+                ::zenui::view::keyed_attr(#key, #key_tokens, #value)
             })
         }
+    }
+}
+
+/// `role` 的字面量值：直接字符串字面量或单表达式块里的字符串字面量。
+/// 其他表达式是动态角色，保留既有非闭包路径，不做编译期值校验。
+fn role_literal(attribute: &rstml::node::KeyedAttribute) -> Option<String> {
+    if let Some(literal) = literal_string(attribute) {
+        return Some(literal);
+    }
+    match unbraced(expression(attribute).ok()?) {
+        Expr::Lit(syn::ExprLit {
+            lit: syn::Lit::Str(string),
+            ..
+        }) => Some(string.value()),
+        _ => None,
     }
 }
 
@@ -1025,7 +1104,54 @@ mod tests {
     #[test]
     fn unsupported_events_are_rejected() {
         let error = expand(quote! { <button on:paste={move || {}} /> }).unwrap_err();
-        assert!(error.to_string().contains("unsupported event"));
+        assert_eq!(error.to_string(), "unknown event `paste`");
+    }
+
+    #[test]
+    fn unknown_intrinsic_tags_name_the_bad_token() {
+        let error = expand(quote! { <widget>"Add"</widget> }).unwrap_err();
+        assert_eq!(error.to_string(), "unknown intrinsic `widget`");
+    }
+
+    #[test]
+    fn unknown_attributes_name_the_bad_token() {
+        let error = expand(quote! { <button bogus="Add">"Add"</button> }).unwrap_err();
+        assert_eq!(error.to_string(), "unknown attribute `bogus`");
+    }
+
+    #[test]
+    fn unknown_literal_roles_name_the_bad_token() {
+        let error = expand(quote! { <view role="marquee" /> }).unwrap_err();
+        assert_eq!(error.to_string(), "unknown role `marquee`");
+        let error = expand(quote! { <view role={"marquee"} /> }).unwrap_err();
+        assert_eq!(error.to_string(), "unknown role `marquee`");
+    }
+
+    #[test]
+    fn registered_roles_and_aliases_lower_to_typed_attributes() {
+        let expanded = expand(quote! {
+            <view role="treeitem" aria:label="row" aria:pressed={true} selected={true} />
+        })
+        .expect("registered roles and aliases lower");
+        let tokens = expanded.to_string();
+        assert!(tokens.contains("AttrKey :: Role"), "{tokens}");
+        assert!(tokens.contains("AttrKey :: Label"), "{tokens}");
+        assert!(tokens.contains("AttrKey :: Pressed"), "{tokens}");
+        assert!(tokens.contains("AttrKey :: Selected"), "{tokens}");
+        assert!(
+            tokens.contains("intrinsic_element") || tokens.contains("intrinsic_styled_element"),
+            "{tokens}"
+        );
+        assert!(tokens.contains("Intrinsic :: View"), "{tokens}");
+    }
+
+    #[test]
+    fn dynamic_role_keeps_the_expression_path() {
+        let expanded = expand(quote! { <view role={role} /> })
+            .expect("a dynamic role keeps the non-closure path");
+        let tokens = expanded.to_string();
+        assert!(tokens.contains("keyed_attr"), "{tokens}");
+        assert!(tokens.contains("AttrKey :: Role"), "{tokens}");
     }
 
     #[test]

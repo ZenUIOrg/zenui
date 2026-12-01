@@ -1160,32 +1160,49 @@ pub(super) fn snapshot_styles(
     std::borrow::Cow::Owned(styles)
 }
 
-pub(super) fn snapshot_attrs(state: &State, element: usize) -> Vec<SnapshotAttr> {
+/// 快照元素载荷：旧属性与从同一份已提交值投影出的类型化语义。
+pub(super) struct SnapshotElementAttrs {
+    pub(super) attrs: Vec<SnapshotAttr>,
+    pub(super) semantics: SnapshotSemantics,
+}
+
+/// 只复制已提交的声明，并同步投影类型化语义。
+///
+/// 挂载时写入的是固有可聚焦性与已挂载动作；角色、状态、方向、层级、值范围
+/// 与关系必须在每次构建时从当前已提交属性重新投影，动态绑定变化才会进入
+/// 快照与增量。类型化属性键来自视图计划，投影不按名称字符串识别语义键。
+pub(super) fn snapshot_attrs(state: &State, element: usize) -> SnapshotElementAttrs {
     let table = state.element_binding_table(element);
-    let mut attrs: Vec<SnapshotAttr> = state
-        .element_attrs(element)
-        .iter()
-        .filter_map(|attr| {
-            let table = table?;
-            if table.is_text(attr.binding) {
-                table
-                    .text_current(attr.binding)
-                    .map(|text| SnapshotAttr::new(attr.name, SnapshotValue::Text(text.to_owned())))
-            } else if table.is_bool(attr.binding) {
-                table
-                    .bool_current(attr.binding)
-                    .map(|value| SnapshotAttr::new(attr.name, SnapshotValue::Bool(value)))
-            } else {
-                None
-            }
-        })
-        .collect();
+    let mut semantics = state.element_semantics(element);
+    let mut attrs: Vec<SnapshotAttr> = Vec::new();
+    for attr in state.element_attrs(element) {
+        let Some(table) = table else {
+            break;
+        };
+        let value = if table.is_text(attr.binding) {
+            table
+                .text_current(attr.binding)
+                .map(|text| SnapshotValue::Text(text.to_owned()))
+        } else if table.is_bool(attr.binding) {
+            table.bool_current(attr.binding).map(SnapshotValue::Bool)
+        } else {
+            None
+        };
+        let Some(value) = value else {
+            continue;
+        };
+        if let Some(key) = attr.key {
+            semantics.apply_attr(key, &value);
+        }
+        attrs.push(SnapshotAttr::new(attr.name, value));
+    }
     // 无 `checked` 绑定的 checkbox 由本地编辑状态决定呈现；有绑定时两者在已提交帧一致。
     if let LocalState::Checkbox { checked } = state.element_local(element) {
         match attrs.iter_mut().find(|attr| attr.name() == "checked") {
             Some(attr) => attr.set_value(SnapshotValue::Bool(*checked)),
             None => attrs.push(SnapshotAttr::new("checked", SnapshotValue::Bool(*checked))),
         }
+        semantics.apply_attr(AttrKey::Checked, &SnapshotValue::Bool(*checked));
     }
     // 文本输入无条件发布编辑器文本：没有 `value` 绑定的输入同样要呈现
     // 已提交的本地编辑，Scene 与 UIA 都读取这个属性。
@@ -1198,7 +1215,7 @@ pub(super) fn snapshot_attrs(state: &State, element: usize) -> Vec<SnapshotAttr>
             )),
         }
     }
-    attrs
+    SnapshotElementAttrs { attrs, semantics }
 }
 
 pub(super) fn collect_texts(state: &State, nodes: &[MountedNode], texts: &mut Vec<String>) {

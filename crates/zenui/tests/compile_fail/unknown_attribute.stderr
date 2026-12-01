@@ -1,0 +1,5 @@
+error: unknown attribute `bogus`
+ --> tests/compile_fail/unknown_attribute.rs:4:29
+  |
+4 |     let _ = view! { <button bogus="Add">"Add"</button> };
+  |                             ^^^^^

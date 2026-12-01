@@ -7,6 +7,7 @@ use zenui_core::model::{
     CommitObserver, FieldId, FilterId, FilterSpec, Row, RowId, RowKey, RowSet, Rows,
     Store as ModelStore, StoreError, StoreId,
 };
+use zenui_style::vocabulary::{AttrKey, Intrinsic};
 use zenui_style::{Color, Length, Opacity, Property, StyleDeclaration};
 
 use crate::{Event, IntoAttr, IntoText, MountResult, Read};
@@ -51,9 +52,15 @@ pub enum PlanNode {
 
 /// 一个 intrinsic 元素的展开结果：标签、属性、class 声明、inline 样式与
 /// 子节点。
+///
+/// `intrinsic` 是宏按词汇登记解析出的类型化身份；直接构造时按名称解析，
+/// 未登记的名称保留字符串标签但不产生类型化身份。属性同理：`AttrKey`
+/// 让运行时不再按名称字符串判断语义键。
 pub struct ElementPlan {
     #[doc(hidden)]
     pub tag: &'static str,
+    #[doc(hidden)]
+    pub intrinsic: Option<Intrinsic>,
     #[doc(hidden)]
     pub attrs: Vec<Attr>,
     #[doc(hidden)]
@@ -580,6 +587,8 @@ pub enum Attr {
     Value {
         /// 属性名；宏在展开期校验，直接构造时不校验。
         name: &'static str,
+        /// 词汇登记中的属性键；未登记名称不产生类型化身份。
+        key: Option<AttrKey>,
         /// 属性值的读源。
         value: AttrValue,
     },
@@ -630,10 +639,22 @@ impl IntoNode for ChildrenFactory {
 }
 
 /// 构造一条属性值；`name` 是属性名，`value` 经 [`IntoAttr`] 归一为文本或
-/// 布尔读源。
+/// 布尔读源。登记过的名称同时携带类型化属性键。
 pub fn attr(name: &'static str, value: impl IntoAttr) -> Attr {
     Attr::Value {
         name,
+        key: AttrKey::from_name(name).ok(),
+        value: value.into_attr(),
+    }
+}
+
+/// 宏专用：构造一条带词汇登记身份的属性；`name` 保留源码拼写，`key` 是
+/// 宏展开期解析出的类型化属性键。
+#[doc(hidden)]
+pub fn keyed_attr(name: &'static str, key: AttrKey, value: impl IntoAttr) -> Attr {
+    Attr::Value {
+        name,
+        key: Some(key),
         value: value.into_attr(),
     }
 }
@@ -641,10 +662,12 @@ pub fn attr(name: &'static str, value: impl IntoAttr) -> Attr {
 /// 构造不带 class 声明与 inline 样式的 intrinsic 元素；
 /// [`styled_element`] 用于携带类型化样式。
 ///
-/// `tag` 是 intrinsic 标签名；直接构造绕过宏的展开期校验。
+/// `tag` 是 intrinsic 标签名；直接构造绕过宏的展开期校验，未登记名称的
+/// 类型化身份为 `None`。
 pub fn element(tag: &'static str, attrs: Vec<Attr>, children: Vec<PlanNode>) -> PlanNode {
     PlanNode::Element(ElementPlan {
         tag,
+        intrinsic: Intrinsic::from_name(tag).ok(),
         attrs,
         class_styles: &[],
         inline_styles: Vec::new(),
@@ -662,6 +685,43 @@ pub fn styled_element(
 ) -> PlanNode {
     PlanNode::Element(ElementPlan {
         tag,
+        intrinsic: Intrinsic::from_name(tag).ok(),
+        attrs,
+        class_styles,
+        inline_styles,
+        children,
+    })
+}
+
+/// 宏专用：带词汇登记身份的 intrinsic 元素。
+#[doc(hidden)]
+pub fn intrinsic_element(
+    intrinsic: Intrinsic,
+    attrs: Vec<Attr>,
+    children: Vec<PlanNode>,
+) -> PlanNode {
+    PlanNode::Element(ElementPlan {
+        tag: intrinsic.name(),
+        intrinsic: Some(intrinsic),
+        attrs,
+        class_styles: &[],
+        inline_styles: Vec::new(),
+        children,
+    })
+}
+
+/// 宏专用：带词汇登记身份与类型化样式的 intrinsic 元素。
+#[doc(hidden)]
+pub fn intrinsic_styled_element(
+    intrinsic: Intrinsic,
+    attrs: Vec<Attr>,
+    class_styles: &'static [StyleDeclaration],
+    inline_styles: Vec<InlineStyle>,
+    children: Vec<PlanNode>,
+) -> PlanNode {
+    PlanNode::Element(ElementPlan {
+        tag: intrinsic.name(),
+        intrinsic: Some(intrinsic),
         attrs,
         class_styles,
         inline_styles,

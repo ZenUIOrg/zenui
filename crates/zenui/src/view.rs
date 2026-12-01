@@ -10,9 +10,10 @@ pub use zenui_view::{
     HandlerOutcome, InlineStyle, InputEvent, IntoAttr, IntoForSource, IntoHandlerOutcome,
     IntoHandlerPayload, IntoNode, IntoText, Key, KeyEvent, MountError, MountPlan, MountResult,
     MouseButton, PlanNode, Point, Read, ReadFault, ReadValue, RowView, ShowPlan, StyleSlot,
-    SubmitEvent, attr, child, component, element, for_each, for_each_windowed, for_source, show,
-    style_background, style_border_color, style_color, style_height, style_opacity, style_width,
-    styled_element, text_static,
+    SubmitEvent, attr, child, component, element, for_each, for_each_windowed, for_source,
+    intrinsic_element, intrinsic_styled_element, keyed_attr, show, style_background,
+    style_border_color, style_color, style_height, style_opacity, style_width, styled_element,
+    text_static,
 };
 // 拆分层：按值 payload 的旧适配器仍属于既有公开面。
 #[allow(deprecated)]

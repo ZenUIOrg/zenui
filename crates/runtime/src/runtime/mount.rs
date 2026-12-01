@@ -8,6 +8,7 @@ use super::observe::*;
 use super::state::*;
 use super::turn::*;
 use super::*;
+use zenui_style::vocabulary::Intrinsic;
 
 impl State {
     /// 标记当前正在挂载/刷新的树；没有树上下文时无操作。
@@ -473,6 +474,7 @@ pub(super) fn ensure_spacers(
         let aux = state.nodes.reserve_element_aux(AuxSeed {
             attrs: vec![MountedAttr {
                 name: "role",
+                key: Some(AttrKey::Role),
                 binding: role,
             }],
             class_styles: &[],
@@ -1160,6 +1162,7 @@ impl Runtime {
                         }
                     };
                 let tag = plan.tag;
+                let intrinsic = plan.intrinsic;
                 let id = with_state(|state| {
                     let tree = state.building_tree_key();
                     let mut attrs: Vec<MountedAttr> = Vec::new();
@@ -1167,7 +1170,7 @@ impl Runtime {
                     let mut bindings: Vec<(PartId, BindingRef)> = Vec::new();
                     for attr in plan.attrs {
                         match attr {
-                            Attr::Value { name, value } => {
+                            Attr::Value { name, key, value } => {
                                 let (part, binding) = {
                                     let table = state.nodes.binding_table_mut(tree);
                                     let part = table.part_id(BindingPart::Attr(name));
@@ -1189,7 +1192,7 @@ impl Runtime {
                                     bindings.retain(|(item, _)| *item != part);
                                     state.nodes.release_binding(tree, replaced.binding);
                                 }
-                                attrs.push(MountedAttr { name, binding });
+                                attrs.push(MountedAttr { name, key, binding });
                                 bindings.push((part, binding));
                             }
                             Attr::Event(event) => {
@@ -1212,13 +1215,13 @@ impl Runtime {
                         .expect("the element node is live");
                     // 每次挂载（包括同 key 重挂载）都建立新的编辑 origin；
                     // 旧挂载的 Node ID 是 StaleNode，旧派发无法命中新编辑器。
-                    let local = match tag {
-                        "text-input" => {
+                    let local = match intrinsic {
+                        Some(Intrinsic::TextInput) => {
                             let origin = id.generation();
                             state.push_text_trace(TextTrace::Remount { origin });
                             LocalState::TextInput(Box::new(TextEditing::new(origin)))
                         }
-                        "checkbox" => LocalState::Checkbox { checked: false },
+                        Some(Intrinsic::Checkbox) => LocalState::Checkbox { checked: false },
                         _ => LocalState::None,
                     };
                     let mut inline_styles: Vec<MountedInlineStyle> =
@@ -1253,20 +1256,21 @@ impl Runtime {
                         inline_styles.push(MountedInlineStyle { property, binding });
                     }
                     // 文本输入的 value 绑定需要观察相等写入；其他绑定按值变化跳过。
-                    let editor_bindings: Vec<BindingRef> = if tag == "text-input" {
-                        attrs
-                            .iter()
-                            .filter(|attr| attr.name == "value")
-                            .map(|attr| attr.binding)
-                            .collect()
-                    } else {
-                        Vec::new()
-                    };
+                    let editor_bindings: Vec<BindingRef> =
+                        if intrinsic == Some(Intrinsic::TextInput) {
+                            attrs
+                                .iter()
+                                .filter(|attr| attr.name == "value")
+                                .map(|attr| attr.binding)
+                                .collect()
+                        } else {
+                            Vec::new()
+                        };
                     // 显式 memo 与闭包降级的隐式 memo 都是 `ReadSlot::Memo`；
                     // 它们在 `on:input` 下无法用相等写入结算本地编辑，挂载时
                     // 按节点报告一次开发诊断。Signal/Field 有写入尝试代数，
                     // 不参与这条诊断。
-                    let value_source = if tag == "text-input" {
+                    let value_source = if intrinsic == Some(Intrinsic::TextInput) {
                         attrs
                             .iter()
                             .find(|attr| attr.name == "value")
@@ -1282,7 +1286,7 @@ impl Runtime {
                         None
                     };
                     let semantics = SnapshotSemantics::new(
-                        inherent_focusable(state, tag, &events),
+                        inherent_focusable(state, intrinsic, &events),
                         actions_for_events(state, &events),
                     );
                     let aux = state.nodes.reserve_element_aux(AuxSeed {
@@ -1332,7 +1336,7 @@ impl Runtime {
                     }
                     // 编辑器/复选框的本地状态必须与绑定值对账一次；静态值
                     // 没有消费者边，也要在首次值阶段初始化。
-                    if matches!(tag, "text-input" | "checkbox") {
+                    if matches!(intrinsic, Some(Intrinsic::TextInput | Intrinsic::Checkbox)) {
                         state.mark_value_node_dirty(tree, element_node);
                     }
                     let tag_id = state.nodes.intern_tag(tag);

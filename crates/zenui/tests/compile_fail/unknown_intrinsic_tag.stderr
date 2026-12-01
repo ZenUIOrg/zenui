@@ -1,0 +1,5 @@
+error: unknown intrinsic `widget`
+ --> tests/compile_fail/unknown_intrinsic_tag.rs:4:22
+  |
+4 |     let _ = view! { <widget>"Add"</widget> };
+  |                      ^^^^^^

@@ -1,0 +1,5 @@
+error: unknown role `marquee`
+ --> tests/compile_fail/unknown_role.rs:4:27
+  |
+4 |     let _ = view! { <view role="marquee" /> };
+  |                           ^^^^
