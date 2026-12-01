@@ -258,10 +258,34 @@ impl Host {
         true
     }
 
+    /// 接收组件能力的滚动请求：最后一个目标成为下一次场景构建的显露目标。
+    ///
+    /// 目标必须属于该窗口；请求由运行时按树保存，取走即清空。宿主只记录
+    /// 意图，偏移仍在场景构建时按当前几何计算。
+    pub(super) fn accept_scroll_requests(&mut self, key: &'static str) {
+        let Some(ctx) = self.windows.get(key).map(|window| window.ctx) else {
+            return;
+        };
+        let Ok(requests) = self.runtime.take_scroll_requests_of(ctx) else {
+            return;
+        };
+        let Some(target) = requests.last().map(|request| request.target()) else {
+            return;
+        };
+        let Some(window) = self.windows.get_mut(key) else {
+            return;
+        };
+        window.reveal_node = Some(target);
+        // 显式请求优先于自动焦点显露：只做一次显露，不叠加两次滚动。
+        window.reveal_requested = false;
+        window.paint_requested = true;
+    }
+
     /// 显式滚动落点：丢弃待决显露与滚轮 residue，保留 capture-based 按压目标。
     pub(super) fn explicit_scroll(&mut self, window: &mut WindowHost, offset: i32) {
         let max = window.scene.as_ref().map_or(0, Scene::max_scroll_offset);
         window.reveal_requested = false;
+        window.reveal_node = None;
         window.wheel.reset();
         set_scroll_offset(window, offset.clamp(0, max));
         window.preserve_press_on_next_rebuild = true;
@@ -296,6 +320,7 @@ impl Host {
         }
         // 显式滚动优先：丢弃尚未应用的显露请求。
         window.reveal_requested = false;
+        window.reveal_node = None;
         set_scroll_offset(window, target);
         window.preserve_press_on_next_rebuild = true;
         window.paint_requested = true;

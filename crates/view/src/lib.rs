@@ -34,14 +34,16 @@ pub use event::{
 };
 pub use handler::{HandlerError, HandlerOutcome, IntoHandlerOutcome, IntoHandlerPayload};
 pub use plan::{
-    Attr, AttrValue, Children, ChildrenFactory, ComponentPlan, ElementPlan, ErasedRowView,
-    ErasedStore, For, ForDriver, ForPlan, ForRows, ForSource, ForStore, InlineStyle, IntoForSource,
-    IntoNode, IntoRoleRead, IntoStateRead, MountPlan, PlanNode, RowView, SemanticsValue, ShowPlan,
-    StoreCommitHook, StoreReader, StyleSlot, attr, child, component, element, for_each,
-    for_each_windowed, for_source, intrinsic_element, intrinsic_styled_element, keyed_attr,
-    semantic_label, semantic_role, semantic_state, semantic_text, show, style_background,
+    Attr, AttrValue, Children, ChildrenFactory, ComponentPlan, ElementPlan, ElementRefId,
+    ErasedRowView, ErasedStore, For, ForDriver, ForPlan, ForRows, ForSource, ForStore, InlineStyle,
+    IntoElementRef, IntoForSource, IntoNode, IntoRelationTarget, IntoRoleRead, IntoStateRead,
+    MountPlan, PlanNode, RelationTarget, RowView, SemanticsValue, ShowPlan, StoreCommitHook,
+    StoreReader, StyleSlot, attr, child, component, element, element_with_ref, for_each,
+    for_each_windowed, for_source, intrinsic_element, intrinsic_element_with_ref,
+    intrinsic_styled_element, intrinsic_styled_element_with_ref, keyed_attr, semantic_label,
+    semantic_relation, semantic_role, semantic_state, semantic_text, show, style_background,
     style_border_color, style_color, style_height, style_opacity, style_width, styled_element,
-    text_static,
+    styled_element_with_ref, text_static,
 };
 pub use read::{
     FieldKey, IntoAttr, IntoText, OnceRead, Read, ReadFault, ReadIdentity, ReadSource, ReadValue,

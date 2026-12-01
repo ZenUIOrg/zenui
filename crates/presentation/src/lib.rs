@@ -1446,10 +1446,22 @@ impl SnapshotSemantics {
                 self.rich_mut()
                     .relations
                     .get_or_insert_with(SnapshotRelations::default)
-                    .set(key, target);
+                    .set_id(key, target);
             }
             AttrKey::Value | AttrKey::Disabled | AttrKey::Id | AttrKey::Type => {}
         }
+    }
+
+    /// runtime 专用：发布一条已解析到节点身份的关系语义。
+    ///
+    /// 只有关系键生效；目标来自 `ElementRef` 的当前绑定，已提交目标不再按
+    /// 字符串 id 或标签回退。
+    #[doc(hidden)]
+    pub fn apply_relation_node(&mut self, key: AttrKey, target: NodeId) {
+        self.rich_mut()
+            .relations
+            .get_or_insert_with(SnapshotRelations::default)
+            .set_node(key, target);
     }
 
     fn rich_mut(&mut self) -> &mut SnapshotRichSemantics {
@@ -1603,47 +1615,96 @@ impl PartialEq for SnapshotValueRange {
 
 impl Eq for SnapshotValueRange {}
 
+/// 一条关系语义的目标。
+///
+/// 节点引用在快照构建时解析为已提交元素身份，目标未挂载时不发布；字符串
+/// id 来自应用提供的文本，由消费者在快照里按已发布 id 解析。两种来源不会
+/// 互相回退。
+#[non_exhaustive]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum SnapshotRelationTarget {
+    /// 已提交元素身份。
+    Node(NodeId),
+    /// 应用提供的字符串元素 id。
+    Id(String),
+}
+
+impl SnapshotRelationTarget {
+    /// 目标若是已提交元素，返回其身份。
+    pub const fn node(&self) -> Option<NodeId> {
+        match self {
+            Self::Node(node) => Some(*node),
+            Self::Id(_) => None,
+        }
+    }
+
+    /// 目标若是字符串 id，返回其内容。
+    pub fn id(&self) -> Option<&str> {
+        match self {
+            Self::Node(_) => None,
+            Self::Id(id) => Some(id),
+        }
+    }
+}
+
+impl fmt::Display for SnapshotRelationTarget {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Node(node) => write!(f, "node {node:?}"),
+            Self::Id(id) => write!(f, "id {id:?}"),
+        }
+    }
+}
+
 /// 元素关系语义：名称、描述、控制、活动后代与锚点目标。
 ///
-/// 关系值是目标元素的字符串 id，来自 `labelled-by`、`described-by`、
-/// `controls`、`active-descendant` 与 `anchor` 语义键；目标是否存在由消费者
-/// 在快照中解析。
+/// 关系目标来自 `labelled-by`、`described-by`、`controls`、
+/// `active-descendant` 与 `anchor` 语义键；引用绑定的关系发布同一棵树内
+/// 已提交节点身份，字符串 id 关系保留应用提供的文本。
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct SnapshotRelations {
-    labelled_by: Option<String>,
-    described_by: Option<String>,
-    controls: Option<String>,
-    active_descendant: Option<String>,
-    anchor: Option<String>,
+    labelled_by: Option<SnapshotRelationTarget>,
+    described_by: Option<SnapshotRelationTarget>,
+    controls: Option<SnapshotRelationTarget>,
+    active_descendant: Option<SnapshotRelationTarget>,
+    anchor: Option<SnapshotRelationTarget>,
 }
 
 impl SnapshotRelations {
-    /// 提供名称的元素 id。
-    pub fn labelled_by(&self) -> Option<&str> {
-        self.labelled_by.as_deref()
+    /// 提供名称的目标。
+    pub fn labelled_by(&self) -> Option<&SnapshotRelationTarget> {
+        self.labelled_by.as_ref()
     }
 
-    /// 提供详细描述的元素 id。
-    pub fn described_by(&self) -> Option<&str> {
-        self.described_by.as_deref()
+    /// 提供详细描述的目标。
+    pub fn described_by(&self) -> Option<&SnapshotRelationTarget> {
+        self.described_by.as_ref()
     }
 
-    /// 被该控件操作的元素 id。
-    pub fn controls(&self) -> Option<&str> {
-        self.controls.as_deref()
+    /// 被该控件操作的目标。
+    pub fn controls(&self) -> Option<&SnapshotRelationTarget> {
+        self.controls.as_ref()
     }
 
-    /// 焦点停留在控件上时的活动后代元素 id。
-    pub fn active_descendant(&self) -> Option<&str> {
-        self.active_descendant.as_deref()
+    /// 焦点停留在控件上时的活动后代目标。
+    pub fn active_descendant(&self) -> Option<&SnapshotRelationTarget> {
+        self.active_descendant.as_ref()
     }
 
-    /// overlay 或 popup 的锚点元素 id。
-    pub fn anchor(&self) -> Option<&str> {
-        self.anchor.as_deref()
+    /// overlay 或 popup 的锚点目标。
+    pub fn anchor(&self) -> Option<&SnapshotRelationTarget> {
+        self.anchor.as_ref()
     }
 
-    fn set(&mut self, key: AttrKey, target: &str) {
+    fn set_id(&mut self, key: AttrKey, target: &str) {
+        self.set(key, SnapshotRelationTarget::Id(target.to_owned()));
+    }
+
+    fn set_node(&mut self, key: AttrKey, target: NodeId) {
+        self.set(key, SnapshotRelationTarget::Node(target));
+    }
+
+    fn set(&mut self, key: AttrKey, target: SnapshotRelationTarget) {
         let slot = match key {
             AttrKey::LabelledBy => &mut self.labelled_by,
             AttrKey::DescribedBy => &mut self.described_by,
@@ -1652,7 +1713,7 @@ impl SnapshotRelations {
             AttrKey::Anchor => &mut self.anchor,
             _ => return,
         };
-        *slot = Some(target.to_owned());
+        *slot = Some(target);
     }
 }
 

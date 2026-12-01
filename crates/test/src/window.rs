@@ -102,6 +102,15 @@ impl<'a> TestWindow<'a> {
         Ok(report)
     }
 
+    /// 当前宿主持有的滚动偏移；`scroll_into_view` 结算后由测试宿主更新。
+    pub fn scroll_offset(&self) -> i32 {
+        let id = match self.target {
+            TreeTarget::Root => crate::host::TreeId::root(),
+            TreeTarget::Window(window) => crate::host::TreeId::window(window),
+        };
+        self.app.host().tree(id).map_or(0, |state| state.scroll)
+    }
+
     /// 设置滚动偏移并按新场景批量更新行窗口；返回结构 turn 的报告。
     pub fn scroll_to(&mut self, offset: i32) -> Result<TurnReport, TestError> {
         let max = {

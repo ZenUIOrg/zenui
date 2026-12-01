@@ -1099,6 +1099,7 @@ impl Host {
         window.wheel.reset();
         // 隐藏保留焦点与偏移；显示按 ADR 不触发显露，因此丢弃待处理请求。
         window.reveal_requested = false;
+        window.reveal_node = None;
         window.paint_requested = true;
         if show {
             // 重新显示后窗口内容不可信：按整个客户区回退重建一帧。
@@ -1298,6 +1299,7 @@ impl WindowHost {
             preserve_press_on_next_rebuild: false,
             scrollbar_drag: None,
             reveal_requested: false,
+            reveal_node: None,
             defer_row_window_sync: false,
             paint_requested: true,
             last_snapshot: None,

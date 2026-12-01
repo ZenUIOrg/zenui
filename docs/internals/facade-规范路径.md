@@ -12,12 +12,12 @@ facade 只有六类入口。除 `prelude` 是便利汇总外，每个公开类�
 | `zenui::model` | 行模型、字段与过滤身份、事务词汇、行集 | `zenui-core` |
 | `zenui::style` | 编译期样式词表：属性、颜色、条件、长度与值 | `zenui-style` |
 | `zenui::view` | 输入契约：挂载计划、事件载荷、`Read`、handler 与挂载错误 | `zenui-view` |
-| `zenui::presentation` | 呈现输出契约：节点身份、快照、增量与文本编辑状态 | `zenui-presentation` |
+| `zenui::presentation` | 呈现输出契约：节点身份、快照、增量、文本编辑状态与语义关系 | `zenui-presentation` |
 | `zenui::prelude` | 高频稳定类型与宏的便利子集 | facade 汇总 |
 
 根路径按用途分三组：
 
-- runtime 引擎类型：`Runtime`、`Signal`、`Memo`、`Once`、`Field`、`Store`、`Transaction`、`Owner`、`MountCx`、窗口/会话/菜单/托盘/任务/文件对话框词汇，以及 `memo`、`once`、`signal`、`signal_in`、`mount_cx`、`on_cleanup` 函数。
+- runtime 引擎类型：`Runtime`、`Signal`、`Memo`、`Once`、`Field`、`Store`、`Transaction`、`Owner`、`MountCx`、`ElementRef`、`ElementRefError`、`ElementAnchor`、`ScrollRequest`、窗口/会话/菜单/托盘/任务/文件对话框词汇，以及 `memo`、`once`、`signal`、`signal_in`、`element_ref`、`element_ref_in`、`mount_cx`、`on_cleanup` 函数。
 - runtime 与输入契约共享的词汇：`ActivationId`、`EventSource`、`EventTarget`、`Modifiers`、`WindowTarget`、`Phase`、`CreationError`、`FieldError`、`WriteError`。它们定义在 `zenui-view`，但由 runtime 的公开 API 直接返回或接收，因此在根固定。
 - 核心词汇：`PanicInfo` 与查询过滤 `Filter`。`Filter` 是 `Store::rows`/`keys`/`is_empty` 的参数类型。
 
@@ -27,7 +27,7 @@ facade 只有六类入口。除 `prelude` 是便利汇总外，每个公开类�
 
 `view!` 与 `component` 只生成 facade 路径：
 
-- `::zenui::view::*`：元素与属性构造函数、事件载荷、`MountPlan`、`MountError`。
+- `::zenui::view::*`：元素与属性构造函数、事件载荷、`MountPlan`、`MountError`。`ref={handle}` 降为 `intrinsic_element_with_ref`/`intrinsic_styled_element_with_ref`（直接构造用 `element_with_ref`），关系属性降为 `semantic_relation`；两者都不生成属性。
 - `::zenui::style::*`：样式声明、属性、条件、颜色与长度。
 - 根函数 `::zenui::memo`、`::zenui::once`。
 - 根类型 `::zenui::MountError`、`::zenui::MountResult`、`::zenui::MountPlan`。

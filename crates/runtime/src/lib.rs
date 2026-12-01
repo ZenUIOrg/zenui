@@ -15,6 +15,7 @@ extern crate self as zenui;
 
 mod context;
 pub mod dispatch;
+pub mod element_ref;
 pub mod file_dialog;
 pub mod menu;
 mod node;
@@ -33,6 +34,9 @@ pub mod window;
 
 pub use context::Phase;
 pub use dispatch::{DispatchError, NodeOperation};
+pub use element_ref::{
+    ElementAnchor, ElementRef, ElementRefError, ScrollRequest, element_ref, element_ref_in,
+};
 pub use file_dialog::{
     FileDialogError, FileDialogKind, FileDialogOptions, FileDialogOutcome, FileDialogRequest,
     FileDialogRequestError, FileFilter,
@@ -93,20 +97,22 @@ pub mod prelude {
         CloseError, CloseEvent, CloseOutcome, ClosePolicy, CloseRequest, CloseSource, Code,
         CommandError, CommandEvent, CommandSource, CompositionEvent, CompositionPhase,
         ContextMenuError, ContextMenuEvent, ContextMenuReport, CreationError, DeliveryReport,
-        DispatchError, DropError, DropEvent, EventFlow, EventSource, EventTarget, Field,
-        FieldError, FileDialogError, FileDialogKind, FileDialogOptions, FileDialogOutcome,
-        FileDialogRequest, FileDialogRequestError, FileFilter, FocusCause, FocusEvent, FocusInfo,
-        For, ForSource, ForStore, HandlerError, HandlerOutcome, InputEvent, Intent, IntentPayload,
-        IntoForSource, IntoHandlerOutcome, Key, KeyEvent, Memo, MemoCompute, MemoryReport,
-        MenuCommand, MenuCommandState, MenuItem, MenuShortcut, MenuSpec, MenuStateError, Modifiers,
-        MountCx, MountError, MountPlan, MountResult, MouseButton, NodeContextMenuRequest,
-        NodeOperation, Once, Owner, Phase, Point, ReactiveError, ReactiveValue, Read, ReadFault,
-        ReadValue, RefreshReport, RowField, RowStoreField, RowView, RowWindow, Runtime, SessionCtx,
-        SessionError, SessionPolicy, ShortcutError, ShortcutKey, Signal, StorageReport, Store,
-        Submenu, SubmitEvent, Task, TaskError, TaskScope, TaskStatus, TaskToken, TodoId, TodoRow,
+        DispatchError, DropError, DropEvent, ElementAnchor, ElementRef, ElementRefError, EventFlow,
+        EventSource, EventTarget, Field, FieldError, FileDialogError, FileDialogKind,
+        FileDialogOptions, FileDialogOutcome, FileDialogRequest, FileDialogRequestError,
+        FileFilter, FocusCause, FocusEvent, FocusInfo, For, ForSource, ForStore, HandlerError,
+        HandlerOutcome, InputEvent, Intent, IntentPayload, IntoForSource, IntoHandlerOutcome, Key,
+        KeyEvent, Memo, MemoCompute, MemoryReport, MenuCommand, MenuCommandState, MenuItem,
+        MenuShortcut, MenuSpec, MenuStateError, Modifiers, MountCx, MountError, MountPlan,
+        MountResult, MouseButton, NodeContextMenuRequest, NodeOperation, Once, Owner, Phase, Point,
+        ReactiveError, ReactiveValue, Read, ReadFault, ReadValue, RefreshReport, RowField,
+        RowStoreField, RowView, RowWindow, Runtime, ScrollRequest, SessionCtx, SessionError,
+        SessionPolicy, ShortcutError, ShortcutKey, Signal, StorageReport, Store, Submenu,
+        SubmitEvent, Task, TaskError, TaskScope, TaskStatus, TaskToken, TodoId, TodoRow,
         Transaction, TrayError, TraySpec, TurnBudget, TurnError, TurnOutcome, TurnReport,
         WindowCatalog, WindowCtx, WindowError, WindowInfo, WindowRole, WindowSpec, WindowTarget,
-        WriteError, WriteOp, memo, memo_in, mount_cx, on_cleanup, once, signal, signal_in,
+        WriteError, WriteOp, element_ref, element_ref_in, memo, memo_in, mount_cx, on_cleanup,
+        once, signal, signal_in,
     };
     #[cfg(test)]
     pub use crate::{component, view};

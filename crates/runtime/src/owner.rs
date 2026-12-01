@@ -110,6 +110,11 @@ impl<'a> MountCx<'a> {
         memo_in(self.owner, compute)
     }
 
+    /// 以本上下文创建元素引用；规则与 [`MountCx::signal`] 相同。
+    pub fn element_ref(&self) -> Result<crate::element_ref::ElementRef, CreationError> {
+        crate::element_ref::element_ref_in(self.owner)
+    }
+
     /// 在 owner 上登记 cleanup；显式 owner 路径不要求当前阶段。
     ///
     /// 应用 owner（slot 0）在窗口关闭时保持存活；[`crate::Runtime::quit`]

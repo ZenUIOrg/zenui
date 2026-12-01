@@ -7,7 +7,7 @@ use super::turn::*;
 use super::*;
 
 impl State {
-    pub(super) fn window_ctx(&self, key: &'static str) -> Option<WindowCtx> {
+    pub(crate) fn window_ctx(&self, key: &'static str) -> Option<WindowCtx> {
         let record = self.windows.get(key)?;
         let live = self.window_is_live(key, record.activation, record.owner)
             && self.trees.contains_key(&TreeSlot::Window(key));

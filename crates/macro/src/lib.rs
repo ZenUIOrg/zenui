@@ -113,6 +113,7 @@ fn lower_intrinsic(
         .map_err(|error| syn::Error::new_spanned(element.name(), error.to_string()))?;
     let intrinsic_tokens = intrinsic_tokens(intrinsic);
     let mut attributes = Vec::new();
+    let mut element_ref = None;
     let mut styles = Vec::new();
     let mut inline_styles = Vec::new();
     let mut class_seen = false;
@@ -121,6 +122,24 @@ fn lower_intrinsic(
     for attribute in element.attributes() {
         if let NodeAttribute::Attribute(attribute) = attribute {
             let key = attribute.key.to_string();
+            // `ref` 不是数据属性：它绑定元素引用，不进入属性列表或快照属性。
+            if key == "ref" {
+                if element_ref.is_some() {
+                    return Err(syn::Error::new_spanned(
+                        &attribute.key,
+                        "duplicate ref attribute",
+                    ));
+                }
+                let expression = expression(attribute)?;
+                if let Some(kind) = literal_kind(unbraced(expression)) {
+                    return Err(syn::Error::new_spanned(
+                        unbraced(expression),
+                        format!("ref expects an ElementRef created in component setup, not {kind}"),
+                    ));
+                }
+                element_ref = Some(quote_spanned! {expression.span()=> #expression });
+                continue;
+            }
             if key == "class" {
                 if class_seen {
                     return Err(syn::Error::new_spanned(
@@ -160,10 +179,23 @@ fn lower_intrinsic(
         .iter()
         .map(lower_node)
         .collect::<syn::Result<Vec<_>>>()?;
+    // `ref={handle}` 选择带引用的构造器；没有引用时保持原有构造路径。
+    let (plain, styled, element_ref) = match element_ref {
+        Some(element_ref) => (
+            quote! { intrinsic_element_with_ref },
+            quote! { intrinsic_styled_element_with_ref },
+            quote! { , #element_ref },
+        ),
+        None => (
+            quote! { intrinsic_element },
+            quote! { intrinsic_styled_element },
+            quote! {},
+        ),
+    };
     if styles.is_empty() && inline_styles.is_empty() {
         return Ok(quote! {
-            ::zenui::view::intrinsic_element(
-                #intrinsic_tokens,
+            ::zenui::view::#plain(
+                #intrinsic_tokens #element_ref,
                 ::std::vec![#(#attributes),*],
                 ::std::vec![#(#children),*],
             )
@@ -171,8 +203,8 @@ fn lower_intrinsic(
     }
     let declarations = styles.iter().map(declaration_tokens);
     Ok(quote! {
-        ::zenui::view::intrinsic_styled_element(
-            #intrinsic_tokens,
+        ::zenui::view::#styled(
+            #intrinsic_tokens #element_ref,
             ::std::vec![#(#attributes),*],
             const { &[#(#declarations),*] },
             ::std::vec![#(#inline_styles),*],
@@ -935,15 +967,21 @@ fn lower_semantic(
                 ::zenui::view::semantic_state(#key_tokens, #value)
             })
         }
-        AttrKey::Orientation
-        | AttrKey::Level
-        | AttrKey::ValueMin
-        | AttrKey::ValueMax
-        | AttrKey::LabelledBy
+        AttrKey::LabelledBy
         | AttrKey::DescribedBy
         | AttrKey::Controls
         | AttrKey::ActiveDescendant
         | AttrKey::Anchor => {
+            // 关系目标接受字符串 id 读源或 `ElementRef`；两者经同一个
+            // 类型化构造器进入计划，运行时按值形状决定发布 id 还是节点身份。
+            reject_non_text_literal(key, expression)?;
+            let key_tokens = attr_key_tokens(key);
+            let value = semantic_value(expression, key)?;
+            Ok(quote_spanned! {expression.span()=>
+                ::zenui::view::semantic_relation(#key_tokens, #value)
+            })
+        }
+        AttrKey::Orientation | AttrKey::Level | AttrKey::ValueMin | AttrKey::ValueMax => {
             reject_non_text_literal(key, expression)?;
             let key_tokens = attr_key_tokens(key);
             let value = semantic_value(expression, key)?;
@@ -1196,6 +1234,12 @@ fn lower_component(
                 "view! does not implement spread attributes",
             ));
         };
+        if attribute.key.to_string() == "ref" {
+            return Err(syn::Error::new_spanned(
+                &attribute.key,
+                "`ref` binds intrinsic elements; a component exposes refs through its own props",
+            ));
+        }
         let key = format_ident!("{}", attribute.key.to_string());
         if let Some(string) = literal_string(attribute) {
             setters.push(quote! { .#key(#string) });
@@ -1597,6 +1641,73 @@ mod tests {
             />
         })
         .expect("context menu events lower to typed handlers");
+    }
+
+    #[test]
+    fn ref_binds_intrinsic_elements_through_the_typed_constructor() {
+        let expanded = expand(quote! {
+            <button ref={handle} aria:label="action">"Run"</button>
+        })
+        .expect("a ref lowers to the typed constructor");
+        let tokens = expanded.to_string();
+        assert!(tokens.contains("intrinsic_element_with_ref"), "{tokens}");
+        assert!(tokens.contains("handle"), "{tokens}");
+        assert!(!tokens.contains("keyed_attr"), "ref is not an attribute");
+        assert!(
+            !tokens.contains("\"ref\""),
+            "ref never reaches the snapshot"
+        );
+
+        let expanded = expand(quote! {
+            <view ref={handle} class="p-2" />
+        })
+        .expect("a styled ref keeps the styled constructor");
+        let tokens = expanded.to_string();
+        assert!(
+            tokens.contains("intrinsic_styled_element_with_ref"),
+            "{tokens}"
+        );
+    }
+
+    #[test]
+    fn duplicate_refs_and_component_refs_are_rejected() {
+        let error = expand(quote! {
+            <view ref={first} ref={second} />
+        })
+        .unwrap_err();
+        assert_eq!(error.to_string(), "duplicate ref attribute");
+
+        let error = expand(quote! {
+            <Widget ref={handle} />
+        })
+        .unwrap_err();
+        assert!(
+            error.to_string().contains("`ref` binds intrinsic elements"),
+            "{error}"
+        );
+
+        let error = expand(quote! {
+            <view ref="node-id" />
+        })
+        .unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("ref expects an ElementRef created in component setup"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn relation_attributes_accept_refs_and_text_sources() {
+        let expanded = expand(quote! {
+            <view labelled-by={title} described-by="caption" controls={|| ids.get()} />
+        })
+        .expect("relations lower through the unified constructor");
+        let tokens = expanded.to_string();
+        assert_eq!(tokens.matches("semantic_relation").count(), 3, "{tokens}");
+        assert!(!tokens.contains("semantic_text"), "{tokens}");
+        assert!(tokens.contains("zenui :: memo"), "{tokens}");
     }
 
     #[test]

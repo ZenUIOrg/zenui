@@ -649,7 +649,7 @@ impl crate::runtime::State {
     }
 
     /// 隐式创建允许的阶段：挂载期（Setup）与结构刷新（Binding）。
-    fn implicit_creation_owner(&self) -> Result<u32, CreationError> {
+    pub(crate) fn implicit_creation_owner(&self) -> Result<u32, CreationError> {
         if self.disposing > 0 {
             return Err(CreationError::Cleanup);
         }

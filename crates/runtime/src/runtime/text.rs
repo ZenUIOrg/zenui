@@ -259,10 +259,9 @@ pub(super) fn text_input_has_value_binding(state: &State, element: usize) -> boo
     let Some(table) = state.element_binding_table(element) else {
         return false;
     };
-    state
-        .element_attrs(element)
-        .iter()
-        .any(|attr| attr.name == "value" && table.is_text(attr.binding))
+    state.element_attrs(element).iter().any(|attr| {
+        attr.name == "value" && attr.binding.is_some_and(|binding| table.is_text(binding))
+    })
 }
 
 impl Runtime {

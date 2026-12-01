@@ -5,16 +5,18 @@
 
 pub use zenui_view::{
     Attr, AttrValue, BlurEvent, ChangeEvent, Children, ChildrenFactory, ClickEvent, Code,
-    ComponentPlan, CompositionEvent, CompositionPhase, ContextMenuEvent, ElementPlan, Event,
-    EventFlow, FocusCause, FocusEvent, For, ForPlan, ForSource, ForStore, HandlerError,
-    HandlerOutcome, InlineStyle, InputEvent, IntoAttr, IntoForSource, IntoHandlerOutcome,
-    IntoHandlerPayload, IntoNode, IntoRoleRead, IntoStateRead, IntoText, Key, KeyEvent, MountError,
-    MountPlan, MountResult, MouseButton, PlanNode, Point, Read, ReadFault, ReadValue, RowView,
-    SemanticsValue, ShowPlan, StyleSlot, SubmitEvent, attr, child, component, element, for_each,
-    for_each_windowed, for_source, intrinsic_element, intrinsic_styled_element, keyed_attr,
-    semantic_label, semantic_role, semantic_state, semantic_text, show, style_background,
+    ComponentPlan, CompositionEvent, CompositionPhase, ContextMenuEvent, ElementPlan, ElementRefId,
+    Event, EventFlow, FocusCause, FocusEvent, For, ForPlan, ForSource, ForStore, HandlerError,
+    HandlerOutcome, InlineStyle, InputEvent, IntoAttr, IntoElementRef, IntoForSource,
+    IntoHandlerOutcome, IntoHandlerPayload, IntoNode, IntoRelationTarget, IntoRoleRead,
+    IntoStateRead, IntoText, Key, KeyEvent, MountError, MountPlan, MountResult, MouseButton,
+    PlanNode, Point, Read, ReadFault, ReadValue, RelationTarget, RowView, SemanticsValue, ShowPlan,
+    StyleSlot, SubmitEvent, attr, child, component, element, element_with_ref, for_each,
+    for_each_windowed, for_source, intrinsic_element, intrinsic_element_with_ref,
+    intrinsic_styled_element, intrinsic_styled_element_with_ref, keyed_attr, semantic_label,
+    semantic_relation, semantic_role, semantic_state, semantic_text, show, style_background,
     style_border_color, style_color, style_height, style_opacity, style_width, styled_element,
-    text_static,
+    styled_element_with_ref, text_static,
 };
 // 拆分层：按值 payload 的旧适配器仍属于既有公开面。
 #[allow(deprecated)]

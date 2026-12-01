@@ -12,6 +12,42 @@ use zenui_style::{Color, Length, Opacity, Property, StyleDeclaration};
 
 use crate::{Event, IntoAttr, IntoText, MountResult, Read};
 
+/// `ElementRef` 在视图计划中的来源身份：runtime、槽位与槽位代际。
+///
+/// 组件 setup 创建的 `ElementRef` 经 [`IntoElementRef`] 归一为本类型；
+/// runtime 在挂载时按它校验并绑定元素。字段保持公开只因为宏展开与 runtime
+/// 需要构造它；应用不应把本类型当作可比较的节点身份，元素身份只经
+/// `ElementRef` 的能力读取。
+#[doc(hidden)]
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
+pub struct ElementRefId {
+    /// 所属 runtime 的身份。
+    pub runtime: u32,
+    /// ref 槽位。
+    pub slot: u32,
+    /// ref 槽位代际；槽位复用后旧句柄不再命中。
+    pub generation: u32,
+}
+
+/// 元素引用数据位置接受的值：实现了该 trait 的句柄可以绑定到 `ref`。
+///
+/// `ElementRef` 在 runtime crate 中实现它；其他类型不能伪造元素引用。
+#[diagnostic::on_unimplemented(
+    message = "`ref` expects an `ElementRef` created in component setup",
+    label = "this value is not an element reference",
+    note = "create one with `element_ref()` in component setup and bind it with a `ref` attribute in `view!`"
+)]
+pub trait IntoElementRef {
+    /// 把引用句柄归一为视图计划中的来源身份。
+    fn into_element_ref(self) -> ElementRefId;
+}
+
+impl IntoElementRef for ElementRefId {
+    fn into_element_ref(self) -> ElementRefId {
+        self
+    }
+}
+
 /// 一次挂载的节点列表；runtime 按顺序展开，并把 `Children`/`Factory` 槽
 /// 拼接进它们所在的位置。
 pub struct MountPlan {
@@ -61,6 +97,9 @@ pub struct ElementPlan {
     pub tag: &'static str,
     #[doc(hidden)]
     pub intrinsic: Option<Intrinsic>,
+    /// 绑定到这个元素的引用来源；`None` 表示元素不暴露引用。
+    #[doc(hidden)]
+    pub element_ref: Option<ElementRefId>,
     #[doc(hidden)]
     pub attrs: Vec<Attr>,
     #[doc(hidden)]
@@ -584,15 +623,18 @@ pub enum AttrValue {
 /// 语义属性的类型化值。
 ///
 /// 值形状与语义键一一对应：角色只接受封闭的 [`Role`]，三态状态只接受
-/// 布尔值，名称、方向、层级、值范围与关系只接受文本。语义值只投影进
-/// 呈现快照的 `SnapshotSemantics`，不进入属性列表。
+/// 布尔值，名称、方向、层级与值范围只接受文本，关系接受字符串读源或
+/// [`RelationTarget::Reference`]。语义值只投影进呈现快照的
+/// `SnapshotSemantics`，不进入属性列表。
 pub enum SemanticsValue {
     /// 封闭语义角色。
     Role(Read<Role>),
-    /// 文本语义：名称、方向、层级、值范围与关系目标。
+    /// 文本语义：名称、方向、层级、值范围与字符串关系目标。
     Text(Read<String>),
     /// 三态布尔状态：`pressed`、`selected`、`expanded` 等。
     Bool(Read<bool>),
+    /// 关系语义目标：字符串 id 读源或元素引用。
+    Relation(RelationTarget),
 }
 
 impl SemanticsValue {
@@ -627,7 +669,65 @@ impl SemanticsValue {
                     | AttrKey::Required
                     | AttrKey::Invalid
             ),
+            Self::Relation(_) => matches!(
+                key,
+                AttrKey::LabelledBy
+                    | AttrKey::DescribedBy
+                    | AttrKey::Controls
+                    | AttrKey::ActiveDescendant
+                    | AttrKey::Anchor
+            ),
         }
+    }
+}
+
+/// 一条关系语义的目标：字符串元素 id 读源，或元素引用身份。
+///
+/// 字符串目标由消费者在快照里按已发布 id 解析；引用目标在快照构建时解析
+/// 成已提交节点的 `NodeId`，不存在按 label、兄弟或位置回退。
+pub enum RelationTarget {
+    /// 字符串元素 id：静态字面量或读源。
+    Id(Read<String>),
+    /// 元素引用；挂载后解析为引用当前绑定的元素身份。
+    Reference(ElementRefId),
+}
+
+/// 关系数据位置接受的值：文本读源或元素引用。
+///
+/// 所有 [`IntoText`] 来源（字符串字面量、`Read<String>`、`Signal`/`Memo`/
+/// `Once` 与行字段）都保留字符串 id 路径；`ElementRef` 在 runtime crate 中
+/// 实现本 trait，绑定后发布类型化节点目标。
+#[diagnostic::on_unimplemented(
+    message = "relation attributes expect a text read source or an `ElementRef`",
+    label = "this value is neither a relation id source nor an element reference",
+    note = "write a string literal, a `Read<String>`/`Signal<String>`, or bind an `ElementRef` with a `ref` attribute; the reference is created in component setup"
+)]
+pub trait IntoRelationTarget {
+    /// 把关系数据位置归一为 [`RelationTarget`]。
+    fn into_relation_target(self) -> RelationTarget;
+}
+
+impl<T: IntoText> IntoRelationTarget for T {
+    fn into_relation_target(self) -> RelationTarget {
+        RelationTarget::Id(self.into_text())
+    }
+}
+
+impl IntoRelationTarget for ElementRefId {
+    fn into_relation_target(self) -> RelationTarget {
+        RelationTarget::Reference(self)
+    }
+}
+
+/// 一条类型化关系语义；`key` 必须是关系键，否则挂载被拒绝。
+///
+/// 宏把 `labelled-by`、`described-by`、`controls`、`active-descendant` 与
+/// `anchor` 降为本构造器。字符串值发布为 id 目标；`ref={handle}` 创建的
+/// `ElementRef` 发布为已提交节点身份。
+pub fn semantic_relation(key: AttrKey, target: impl IntoRelationTarget) -> Attr {
+    Attr::Semantics {
+        key,
+        value: SemanticsValue::Relation(target.into_relation_target()),
     }
 }
 
@@ -636,8 +736,8 @@ pub enum Attr {
     /// 带名字的数据属性。
     ///
     /// 语义键不能用本变体：挂载会以显式错误拒绝，要求改用
-    /// [`semantic_role`]、[`semantic_label`]、[`semantic_state`] 或
-    /// [`semantic_text`]。
+    /// [`semantic_role`]、[`semantic_label`]、[`semantic_state`]、
+    /// [`semantic_text`] 或 [`semantic_relation`]。
     Value {
         /// 属性名；宏在展开期校验，直接构造时不校验。
         name: &'static str,
@@ -734,8 +834,9 @@ pub fn semantic_state(key: AttrKey, value: impl IntoStateRead) -> Attr {
     }
 }
 
-/// 一条类型化文本语义：方向、层级、值范围与关系目标；`key` 必须是文本
-/// 语义键，否则挂载被拒绝。
+/// 一条类型化文本语义：方向、层级、值范围与字符串关系目标；`key` 必须是
+/// 文本语义键，否则挂载被拒绝。关系键仍接受字符串 id；要发布元素引用
+/// 目标时使用 [`semantic_relation`]。
 pub fn semantic_text(key: AttrKey, value: impl IntoText) -> Attr {
     Attr::Semantics {
         key,
@@ -789,7 +890,7 @@ impl IntoNode for ChildrenFactory {
 ///
 /// 语义键（`role`、`label`、状态、方向、层级、值范围与关系）不能经本函数
 /// 进入计划；挂载会拒绝，要求改用 [`semantic_role`]、[`semantic_label`]、
-/// [`semantic_state`] 或 [`semantic_text`]。
+/// [`semantic_state`]、[`semantic_text`] 或 [`semantic_relation`]。
 pub fn attr(name: &'static str, value: impl IntoAttr) -> Attr {
     Attr::Value {
         name,
@@ -815,14 +916,28 @@ pub fn keyed_attr(name: &'static str, key: AttrKey, value: impl IntoAttr) -> Att
 /// `tag` 是 intrinsic 标签名；直接构造绕过宏的展开期校验，未登记名称的
 /// 类型化身份为 `None`。
 pub fn element(tag: &'static str, attrs: Vec<Attr>, children: Vec<PlanNode>) -> PlanNode {
-    PlanNode::Element(ElementPlan {
+    element_at(tag, None, attrs, &[], Vec::new(), children)
+}
+
+/// 构造带元素引用的 intrinsic 元素。
+///
+/// `element_ref` 必须是组件 setup 创建的 [`crate::IntoElementRef`] 句柄；
+/// 挂载时绑定到本元素，元素卸载或替换时失效。直接构造计划时使用本入口
+/// 绑定引用；`view!` 的 `ref={handle}` 展开为它。
+pub fn element_with_ref(
+    tag: &'static str,
+    element_ref: impl IntoElementRef,
+    attrs: Vec<Attr>,
+    children: Vec<PlanNode>,
+) -> PlanNode {
+    element_at(
         tag,
-        intrinsic: Intrinsic::from_name(tag).ok(),
+        Some(element_ref.into_element_ref()),
         attrs,
-        class_styles: &[],
-        inline_styles: Vec::new(),
+        &[],
+        Vec::new(),
         children,
-    })
+    )
 }
 
 /// 带 type-safe 样式的元素；class 声明来自展开期，inline 声明来自 `style:` 属性。
@@ -833,9 +948,40 @@ pub fn styled_element(
     inline_styles: Vec<InlineStyle>,
     children: Vec<PlanNode>,
 ) -> PlanNode {
+    element_at(tag, None, attrs, class_styles, inline_styles, children)
+}
+
+/// 带 type-safe 样式与元素引用的元素。
+pub fn styled_element_with_ref(
+    tag: &'static str,
+    element_ref: impl IntoElementRef,
+    attrs: Vec<Attr>,
+    class_styles: &'static [StyleDeclaration],
+    inline_styles: Vec<InlineStyle>,
+    children: Vec<PlanNode>,
+) -> PlanNode {
+    element_at(
+        tag,
+        Some(element_ref.into_element_ref()),
+        attrs,
+        class_styles,
+        inline_styles,
+        children,
+    )
+}
+
+fn element_at(
+    tag: &'static str,
+    element_ref: Option<ElementRefId>,
+    attrs: Vec<Attr>,
+    class_styles: &'static [StyleDeclaration],
+    inline_styles: Vec<InlineStyle>,
+    children: Vec<PlanNode>,
+) -> PlanNode {
     PlanNode::Element(ElementPlan {
         tag,
         intrinsic: Intrinsic::from_name(tag).ok(),
+        element_ref,
         attrs,
         class_styles,
         inline_styles,
@@ -850,14 +996,25 @@ pub fn intrinsic_element(
     attrs: Vec<Attr>,
     children: Vec<PlanNode>,
 ) -> PlanNode {
-    PlanNode::Element(ElementPlan {
-        tag: intrinsic.name(),
-        intrinsic: Some(intrinsic),
+    intrinsic_element_at(intrinsic, None, attrs, &[], Vec::new(), children)
+}
+
+/// 宏专用：带词汇登记身份与元素引用的 intrinsic 元素。
+#[doc(hidden)]
+pub fn intrinsic_element_with_ref(
+    intrinsic: Intrinsic,
+    element_ref: impl IntoElementRef,
+    attrs: Vec<Attr>,
+    children: Vec<PlanNode>,
+) -> PlanNode {
+    intrinsic_element_at(
+        intrinsic,
+        Some(element_ref.into_element_ref()),
         attrs,
-        class_styles: &[],
-        inline_styles: Vec::new(),
+        &[],
+        Vec::new(),
         children,
-    })
+    )
 }
 
 /// 宏专用：带词汇登记身份与类型化样式的 intrinsic 元素。
@@ -869,9 +1026,48 @@ pub fn intrinsic_styled_element(
     inline_styles: Vec<InlineStyle>,
     children: Vec<PlanNode>,
 ) -> PlanNode {
+    intrinsic_element_at(
+        intrinsic,
+        None,
+        attrs,
+        class_styles,
+        inline_styles,
+        children,
+    )
+}
+
+/// 宏专用：带词汇登记身份、元素引用与类型化样式的 intrinsic 元素。
+#[doc(hidden)]
+pub fn intrinsic_styled_element_with_ref(
+    intrinsic: Intrinsic,
+    element_ref: impl IntoElementRef,
+    attrs: Vec<Attr>,
+    class_styles: &'static [StyleDeclaration],
+    inline_styles: Vec<InlineStyle>,
+    children: Vec<PlanNode>,
+) -> PlanNode {
+    intrinsic_element_at(
+        intrinsic,
+        Some(element_ref.into_element_ref()),
+        attrs,
+        class_styles,
+        inline_styles,
+        children,
+    )
+}
+
+fn intrinsic_element_at(
+    intrinsic: Intrinsic,
+    element_ref: Option<ElementRefId>,
+    attrs: Vec<Attr>,
+    class_styles: &'static [StyleDeclaration],
+    inline_styles: Vec<InlineStyle>,
+    children: Vec<PlanNode>,
+) -> PlanNode {
     PlanNode::Element(ElementPlan {
         tag: intrinsic.name(),
         intrinsic: Some(intrinsic),
+        element_ref,
         attrs,
         class_styles,
         inline_styles,
