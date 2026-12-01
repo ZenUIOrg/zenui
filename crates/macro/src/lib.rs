@@ -470,6 +470,12 @@ fn property_tokens(property: Property) -> TokenStream {
         Property::MinHeight => quote! { MinHeight },
         Property::MaxWidth => quote! { MaxWidth },
         Property::MaxHeight => quote! { MaxHeight },
+        Property::Position => quote! { Position },
+        Property::InsetTop => quote! { InsetTop },
+        Property::InsetRight => quote! { InsetRight },
+        Property::InsetBottom => quote! { InsetBottom },
+        Property::InsetLeft => quote! { InsetLeft },
+        Property::AspectRatio => quote! { AspectRatio },
         Property::FlexGrow => quote! { FlexGrow },
         Property::Background => quote! { Background },
         Property::TextColor => quote! { TextColor },
@@ -498,6 +504,20 @@ fn style_value_tokens(value: StyleValue) -> TokenStream {
         StyleValue::CenterItems => quote! { ::zenui::style::StyleValue::CenterItems },
         StyleValue::SpaceBetween => quote! { ::zenui::style::StyleValue::SpaceBetween },
         StyleValue::FullWidth => quote! { ::zenui::style::StyleValue::FullWidth },
+        StyleValue::FullHeight => quote! { ::zenui::style::StyleValue::FullHeight },
+        StyleValue::Position(position) => {
+            let position = position_tokens(position);
+            quote! { ::zenui::style::StyleValue::Position(::zenui::style::Position::#position) }
+        }
+        StyleValue::AspectRatio(ratio) => {
+            let numerator = ratio.numerator();
+            let denominator = ratio.denominator();
+            quote! {
+                ::zenui::style::StyleValue::AspectRatio(
+                    ::zenui::style::AspectRatio::new(#numerator, #denominator)
+                )
+            }
+        }
         StyleValue::Grow => quote! { ::zenui::style::StyleValue::Grow },
         StyleValue::Color(color) => {
             let color = color_tokens(color);
@@ -556,6 +576,14 @@ fn style_value_tokens(value: StyleValue) -> TokenStream {
             let value = border_style_tokens(value);
             quote! { ::zenui::style::StyleValue::BorderStyle(::zenui::style::BorderStyle::#value) }
         }
+    }
+}
+
+fn position_tokens(value: zenui_style::Position) -> TokenStream {
+    match value {
+        zenui_style::Position::Static => quote! { Static },
+        zenui_style::Position::Relative => quote! { Relative },
+        zenui_style::Position::Absolute => quote! { Absolute },
     }
 }
 

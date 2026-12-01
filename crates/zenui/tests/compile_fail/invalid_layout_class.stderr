@@ -1,0 +1,9 @@
+error: unknown spacing step `top-9` at 0-based character offset 9 in the class string
+       unknown class token `aspect-ultrawide` at 0-based character offset 15 in the class string
+       unknown spacing step `inset-axis-2` at 0-based character offset 32 in the class string
+         absolute top-9 aspect-ultrawide inset-axis-2
+                  ^^^^^ ^^^^^^^^^^^^^^^^ ^^^^^^^^^^^^
+ --> tests/compile_fail/invalid_layout_class.rs:5:21
+  |
+5 |         <view class="absolute top-9 aspect-ultrawide inset-axis-2">"Bad"</view>
+  |                     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^

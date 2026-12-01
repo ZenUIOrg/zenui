@@ -1,0 +1,847 @@
+//! 验收：绝对定位、inset、尺寸约束、align-self 与 aspect-ratio 的场景几何。
+//!
+//! 每个用例用封闭 class 词表构造手工快照，断言布局矩形；命中、damage 与
+//! 辅助功能树读取同一份场景几何。绝对定位子节点不参与父级尺寸，包含块是
+//! 最近的定位祖先（没有时是合成根），视口外的几何照旧被裁剪。
+
+#![allow(unused_braces)]
+
+use std::borrow::Cow;
+
+use zenui::prelude::*;
+use zenui::style::parse_class_literal;
+use zenui_presentation::{NodeRef, PresentationSnapshot};
+use zenui_render::{
+    InteractionPaths, PaintCache, Point, Rect, Scene, SceneCache, SceneEnv, Viewport,
+};
+
+fn viewport() -> Viewport {
+    Viewport::new(600.0, 400.0, 1.0).expect("viewport")
+}
+
+fn node(slot: u32) -> NodeId {
+    NodeId::mint(1, NodeRef::new(slot, 1).expect("a nonzero generation"))
+}
+
+fn semantics(label: &'static str) -> SnapshotSemantics {
+    SnapshotSemantics::default().with_label(label)
+}
+
+fn classes(text: &str) -> Vec<StyleDeclaration> {
+    parse_class_literal(text).unwrap_or_else(|errors| panic!("{text:?}: {errors:?}"))
+}
+
+fn width(value: f32) -> StyleDeclaration {
+    StyleDeclaration::inline(Property::Width, StyleValue::Length(px(value)))
+}
+
+fn height(value: f32) -> StyleDeclaration {
+    StyleDeclaration::inline(Property::Height, StyleValue::Length(px(value)))
+}
+
+fn inline(property: Property, value: f32) -> StyleDeclaration {
+    StyleDeclaration::inline(property, StyleValue::Points(value as i32))
+}
+
+/// 一个 `view` 元素；class 声明在前，inline 声明在后。
+fn element(
+    slot: u32,
+    label: &'static str,
+    class: &str,
+    inline_styles: Vec<StyleDeclaration>,
+    children: Vec<SnapshotNode>,
+) -> SnapshotNode {
+    let mut styles = classes(class);
+    styles.extend(inline_styles);
+    SnapshotNode::Element(SnapshotElement::new(
+        node(slot),
+        "view",
+        Vec::new(),
+        Cow::Owned(styles),
+        None,
+        semantics(label),
+        children,
+    ))
+}
+
+fn snapshot(revision: u64, roots: Vec<SnapshotNode>) -> PresentationSnapshot {
+    PresentationSnapshot::new(roots, None, Appearance::Light, Vec::new(), revision)
+}
+
+fn build(snapshot: &PresentationSnapshot) -> Scene {
+    Scene::build(snapshot, viewport()).expect("scene")
+}
+
+fn rect(scene: &Scene, slot: u32) -> Rect {
+    scene
+        .node(node(slot))
+        .unwrap_or_else(|| panic!("no scene element for slot {slot}"))
+        .rect()
+}
+
+fn assert_rect(scene: &Scene, slot: u32, expected: Rect) {
+    assert_eq!(
+        rect(scene, slot),
+        expected,
+        "slot {slot} has unexpected geometry"
+    );
+}
+
+/// 顶层的 `wrapper` 占满交叉轴；`parent` 是它的第一个子元素。
+fn parent_and_child(
+    revision: u64,
+    parent_class: &str,
+    parent_inline: Vec<StyleDeclaration>,
+    child_class: &str,
+    child_inline: Vec<StyleDeclaration>,
+) -> PresentationSnapshot {
+    snapshot(
+        revision,
+        vec![element(
+            1,
+            "wrapper",
+            "p-6",
+            Vec::new(),
+            vec![element(
+                2,
+                "parent",
+                parent_class,
+                parent_inline,
+                vec![element(3, "child", child_class, child_inline, Vec::new())],
+            )],
+        )],
+    )
+}
+
+#[test]
+fn absolute_insets_resolve_against_the_padding_box() {
+    let snapshot = snapshot(
+        1,
+        vec![element(
+            1,
+            "wrapper",
+            "p-6",
+            Vec::new(),
+            vec![element(
+                2,
+                "parent",
+                "relative p-4",
+                vec![width(300.0), height(200.0)],
+                vec![
+                    element(3, "fill", "absolute inset-0", Vec::new(), Vec::new()),
+                    element(
+                        4,
+                        "lt",
+                        "absolute top-2 left-4",
+                        vec![width(20.0), height(30.0)],
+                        Vec::new(),
+                    ),
+                    element(
+                        5,
+                        "rb",
+                        "absolute right-3 bottom-1",
+                        vec![width(20.0), height(10.0)],
+                        Vec::new(),
+                    ),
+                    element(
+                        6,
+                        "stretch-h",
+                        "absolute top-0 left-2 right-3",
+                        vec![height(10.0)],
+                        Vec::new(),
+                    ),
+                    element(
+                        7,
+                        "stretch-v",
+                        "absolute left-0 top-2 bottom-3",
+                        vec![width(10.0)],
+                        Vec::new(),
+                    ),
+                ],
+            )],
+        )],
+    );
+    let scene = build(&snapshot);
+    let parent = rect(&scene, 2);
+    assert_eq!(parent, Rect::new(24.0, 24.0, 300.0, 200.0));
+    // 包含块是父级的边框盒（无边框时等于 padding box）；父级的 p-4 不收缩
+    // inset 的解析范围。
+    assert_rect(&scene, 3, Rect::new(24.0, 24.0, 300.0, 200.0));
+    assert_rect(&scene, 4, Rect::new(40.0, 32.0, 20.0, 30.0));
+    assert_rect(&scene, 5, Rect::new(292.0, 210.0, 20.0, 10.0));
+    assert_rect(&scene, 6, Rect::new(32.0, 24.0, 280.0, 10.0));
+    assert_rect(&scene, 7, Rect::new(24.0, 32.0, 10.0, 180.0));
+}
+
+#[test]
+fn absolute_children_do_not_contribute_to_parent_size_or_sibling_spacing() {
+    let snapshot = snapshot(
+        1,
+        vec![element(
+            1,
+            "wrapper",
+            "",
+            Vec::new(),
+            vec![element(
+                2,
+                "parent",
+                "",
+                Vec::new(),
+                vec![
+                    element(3, "before", "", vec![width(10.0), height(20.0)], Vec::new()),
+                    element(
+                        4,
+                        "absolute",
+                        "absolute top-0 left-0",
+                        vec![width(50.0), height(200.0)],
+                        Vec::new(),
+                    ),
+                    element(5, "after", "", vec![width(10.0), height(10.0)], Vec::new()),
+                ],
+            )],
+        )],
+    );
+    let scene = build(&snapshot);
+    // 两个正常流子节点：20 + gap 4 + 10；绝对定位子节点不占行也不产生 gap。
+    assert_eq!(rect(&scene, 2).height, 34.0);
+    assert_eq!(rect(&scene, 3).y, rect(&scene, 2).y);
+    assert_eq!(
+        rect(&scene, 5).y,
+        rect(&scene, 2).y + 20.0 + 4.0,
+        "the following sibling keeps the normal-flow position"
+    );
+    assert_eq!(rect(&scene, 4).height, 200.0);
+}
+
+#[test]
+fn the_containing_block_is_the_nearest_positioned_ancestor() {
+    let snapshot = snapshot(
+        1,
+        vec![element(
+            1,
+            "wrapper",
+            "p-6",
+            Vec::new(),
+            vec![element(
+                2,
+                "outer",
+                "relative",
+                vec![width(300.0), height(200.0)],
+                vec![
+                    element(3, "spacer", "", vec![height(30.0)], Vec::new()),
+                    element(
+                        4,
+                        "middle",
+                        "",
+                        Vec::new(),
+                        vec![element(
+                            5,
+                            "absolute",
+                            "absolute top-1 left-2",
+                            vec![width(20.0), height(20.0)],
+                            Vec::new(),
+                        )],
+                    ),
+                ],
+            )],
+        )],
+    );
+    let scene = build(&snapshot);
+    let outer = rect(&scene, 2);
+    assert_eq!(outer, Rect::new(24.0, 24.0, 300.0, 200.0));
+    assert_eq!(
+        rect(&scene, 4).y,
+        outer.y + 34.0,
+        "the declared parent is offset from the containing block"
+    );
+    assert_rect(
+        &scene,
+        5,
+        Rect::new(outer.x + 8.0, outer.y + 4.0, 20.0, 20.0),
+    );
+}
+
+#[test]
+fn a_static_positioned_element_does_not_establish_a_containing_block() {
+    let snapshot = snapshot(
+        1,
+        vec![element(
+            1,
+            "wrapper",
+            "p-6",
+            Vec::new(),
+            vec![element(
+                2,
+                "parent",
+                "",
+                vec![width(300.0), height(200.0)],
+                vec![element(
+                    3,
+                    "absolute",
+                    "absolute top-1 left-2",
+                    vec![width(20.0), height(20.0)],
+                    Vec::new(),
+                )],
+            )],
+        )],
+    );
+    let scene = build(&snapshot);
+    // 没有定位祖先：包含块是合成根，父级的位置不参与。
+    assert_rect(&scene, 3, Rect::new(8.0, 4.0, 20.0, 20.0));
+}
+
+#[test]
+fn min_and_max_constraints_clamp_the_absolute_box() {
+    let snapshot = snapshot(
+        1,
+        vec![element(
+            1,
+            "wrapper",
+            "p-6",
+            Vec::new(),
+            vec![element(
+                2,
+                "parent",
+                "relative",
+                vec![width(300.0), height(200.0)],
+                vec![
+                    element(
+                        3,
+                        "max-width",
+                        "absolute top-0 left-0 w-full max-w-16",
+                        vec![height(10.0)],
+                        Vec::new(),
+                    ),
+                    element(
+                        4,
+                        "min-width",
+                        "absolute top-0 left-0 min-w-20",
+                        vec![width(10.0), height(10.0)],
+                        Vec::new(),
+                    ),
+                    element(
+                        5,
+                        "max-height",
+                        "absolute top-0 left-0 max-h-8",
+                        vec![width(10.0), height(100.0)],
+                        Vec::new(),
+                    ),
+                    element(
+                        6,
+                        "min-height",
+                        "absolute top-0 left-0 min-h-12",
+                        vec![width(10.0), height(10.0)],
+                        Vec::new(),
+                    ),
+                    element(
+                        7,
+                        "min-wins",
+                        "absolute top-0 left-0 min-w-20 max-w-4",
+                        vec![height(10.0)],
+                        Vec::new(),
+                    ),
+                ],
+            )],
+        )],
+    );
+    let scene = build(&snapshot);
+    assert_eq!(rect(&scene, 3).width, 64.0, "w-full is clamped by max-w-16");
+    assert_eq!(rect(&scene, 4).width, 80.0, "min-w-20 grows an explicit 10");
+    assert_eq!(
+        rect(&scene, 5).height,
+        32.0,
+        "max-h-8 clamps an explicit 100"
+    );
+    assert_eq!(
+        rect(&scene, 6).height,
+        48.0,
+        "min-h-12 grows an explicit 10"
+    );
+    assert_eq!(
+        rect(&scene, 7).width,
+        80.0,
+        "the minimum wins when min exceeds max"
+    );
+}
+
+#[test]
+fn aspect_ratio_derives_the_missing_dimension() {
+    let snapshot = snapshot(
+        1,
+        vec![element(
+            1,
+            "wrapper",
+            "p-6",
+            Vec::new(),
+            vec![element(
+                2,
+                "parent",
+                "relative",
+                vec![width(300.0), height(200.0)],
+                vec![
+                    element(
+                        3,
+                        "square",
+                        "absolute top-0 left-0 aspect-square",
+                        vec![width(100.0)],
+                        Vec::new(),
+                    ),
+                    element(
+                        4,
+                        "video",
+                        "absolute top-0 left-0 aspect-video",
+                        vec![width(160.0)],
+                        Vec::new(),
+                    ),
+                    element(
+                        5,
+                        "video-from-height",
+                        "absolute top-0 left-0 aspect-video",
+                        vec![height(90.0)],
+                        Vec::new(),
+                    ),
+                    element(
+                        6,
+                        "explicit-both",
+                        "absolute top-0 left-0 aspect-video",
+                        vec![width(100.0), height(100.0)],
+                        Vec::new(),
+                    ),
+                    element(
+                        7,
+                        "clamped",
+                        "absolute top-0 left-0 aspect-video max-h-8",
+                        vec![width(160.0)],
+                        Vec::new(),
+                    ),
+                ],
+            )],
+        )],
+    );
+    let scene = build(&snapshot);
+    assert_eq!(rect(&scene, 3).width, 100.0);
+    assert_eq!(rect(&scene, 3).height, 100.0);
+    assert_eq!(rect(&scene, 4).width, 160.0);
+    assert_eq!(rect(&scene, 4).height, 90.0);
+    assert_eq!(
+        rect(&scene, 5),
+        Rect::new(24.0, 24.0, 160.0, 90.0),
+        "a known height derives the width"
+    );
+    assert_eq!(
+        rect(&scene, 6),
+        Rect::new(24.0, 24.0, 100.0, 100.0),
+        "explicit width and height both win over the ratio"
+    );
+    assert_eq!(
+        rect(&scene, 7),
+        Rect::new(24.0, 24.0, 57.0, 32.0),
+        "max-h-8 transfers through the ratio and clamps the width too"
+    );
+}
+
+#[test]
+fn full_size_utilities_fill_the_containing_block() {
+    let snapshot = snapshot(
+        1,
+        vec![element(
+            1,
+            "wrapper",
+            "p-6",
+            Vec::new(),
+            vec![element(
+                2,
+                "parent",
+                "relative",
+                vec![width(300.0), height(200.0)],
+                vec![
+                    element(
+                        3,
+                        "absolute-fill",
+                        "absolute top-0 left-0 w-full h-full",
+                        Vec::new(),
+                        Vec::new(),
+                    ),
+                    element(4, "flow-fill", "w-full h-full", Vec::new(), Vec::new()),
+                ],
+            )],
+        )],
+    );
+    let scene = build(&snapshot);
+    let parent = rect(&scene, 2);
+    assert_rect(&scene, 3, parent);
+    assert_rect(&scene, 4, parent);
+}
+
+#[test]
+fn align_self_places_children_on_the_cross_axis() {
+    let snapshot = snapshot(
+        1,
+        vec![element(
+            1,
+            "wrapper",
+            "p-6",
+            Vec::new(),
+            vec![element(
+                2,
+                "row",
+                "flex-row",
+                vec![width(300.0), height(100.0)],
+                vec![
+                    element(
+                        3,
+                        "start",
+                        "self-start",
+                        vec![width(20.0), height(20.0)],
+                        Vec::new(),
+                    ),
+                    element(
+                        4,
+                        "center",
+                        "self-center",
+                        vec![width(20.0), height(20.0)],
+                        Vec::new(),
+                    ),
+                    element(
+                        5,
+                        "end",
+                        "self-end",
+                        vec![width(20.0), height(20.0)],
+                        Vec::new(),
+                    ),
+                    element(6, "stretch", "self-stretch", vec![width(20.0)], Vec::new()),
+                ],
+            )],
+        )],
+    );
+    let scene = build(&snapshot);
+    let row = rect(&scene, 2);
+    assert_eq!(rect(&scene, 3).y, row.y);
+    assert_eq!(rect(&scene, 4).y, row.y + 40.0);
+    assert_eq!(rect(&scene, 5).y, row.y + 80.0);
+    assert_eq!(rect(&scene, 6).height, 100.0);
+}
+
+#[test]
+fn auto_insets_use_the_static_position_and_self_alignment() {
+    let snapshot = snapshot(
+        1,
+        vec![element(
+            1,
+            "wrapper",
+            "p-6",
+            Vec::new(),
+            vec![element(
+                2,
+                "parent",
+                "relative",
+                vec![width(300.0), height(200.0)],
+                vec![element(
+                    3,
+                    "absolute",
+                    "absolute self-end",
+                    vec![width(20.0), height(20.0)],
+                    Vec::new(),
+                )],
+            )],
+        )],
+    );
+    let scene = build(&snapshot);
+    let parent = rect(&scene, 2);
+    assert_eq!(
+        rect(&scene, 3),
+        Rect::new(parent.x + 280.0, parent.y, 20.0, 20.0),
+        "auto insets fall back to the static position; self-end aligns the cross axis"
+    );
+}
+
+#[test]
+fn relative_offsets_move_only_the_declaring_element() {
+    let snapshot = snapshot(
+        1,
+        vec![element(
+            1,
+            "wrapper",
+            "p-6",
+            Vec::new(),
+            vec![element(
+                2,
+                "row",
+                "flex-row",
+                vec![width(300.0), height(100.0)],
+                vec![
+                    element(
+                        3,
+                        "moved",
+                        "relative top-1 left-2",
+                        vec![width(20.0), height(20.0)],
+                        Vec::new(),
+                    ),
+                    element(
+                        4,
+                        "sibling",
+                        "",
+                        vec![width(20.0), height(20.0)],
+                        Vec::new(),
+                    ),
+                ],
+            )],
+        )],
+    );
+    let scene = build(&snapshot);
+    let moved = rect(&scene, 3);
+    let sibling = rect(&scene, 4);
+    assert_eq!(moved.x, 24.0 + 8.0);
+    assert_eq!(moved.y, 24.0 + 4.0);
+    assert_eq!(
+        sibling.x,
+        24.0 + 20.0,
+        "the sibling keeps its normal-flow slot"
+    );
+    assert_eq!(sibling.y, 24.0);
+}
+
+#[test]
+fn hit_damage_and_uia_share_the_absolute_geometry() {
+    let first = parent_and_child(
+        1,
+        "relative p-4",
+        vec![width(300.0), height(200.0)],
+        "absolute top-4 left-4",
+        vec![width(100.0), height(80.0)],
+    );
+    let scene = build(&first);
+    let child = rect(&scene, 3);
+    assert_eq!(child, Rect::new(40.0, 40.0, 100.0, 80.0));
+    assert_eq!(
+        scene.hit_test(Point::new(child.x + 10.0, child.y + 10.0)),
+        Some(node(3))
+    );
+    assert_eq!(
+        scene.hit_test(Point::new(300.0, 200.0)),
+        Some(node(2)),
+        "the parent still owns the uncovered area"
+    );
+    assert_eq!(scene.hit_test(Point::new(-1.0, 10.0)), None);
+
+    let uia = zenui_render::accessibility::build(&first, &scene, "Layout", true);
+    for slot in [2, 3] {
+        assert_eq!(
+            uia.node(node(slot)).expect("an accessible node").rect(),
+            rect(&scene, slot),
+            "UIA bounds and scene geometry agree for slot {slot}"
+        );
+    }
+
+    let second = parent_and_child(
+        2,
+        "relative p-4",
+        vec![width(300.0), height(200.0)],
+        "absolute top-4 left-12",
+        vec![width(100.0), height(80.0)],
+    );
+    let mut cache = SceneCache::new();
+    let mut paint = PaintCache::new();
+    let env = SceneEnv::default();
+    let paths = InteractionPaths::default();
+    let first_scene =
+        Scene::build_cached_with_delta(&first, None, viewport(), &env, &paths, &mut cache)
+            .expect("the first scene");
+    paint.prepare(&first_scene);
+    paint.commit();
+    let delta = zenui::presentation::PresentationDelta::between(&first, &second)
+        .expect("a contiguous delta");
+    let second_scene =
+        Scene::build_cached_with_delta(&second, Some(&delta), viewport(), &env, &paths, &mut cache)
+            .expect("the second scene");
+    let stats = paint.prepare(&second_scene);
+    assert!(
+        !stats.full_rebuild(),
+        "a moved absolute box is a local change"
+    );
+    let moved = rect(&second_scene, 3);
+    assert_eq!(moved, Rect::new(72.0, 40.0, 100.0, 80.0));
+    assert!(
+        stats.damage().intersects(child),
+        "damage keeps the old absolute rect"
+    );
+    assert!(
+        stats.damage().intersects(moved),
+        "damage keeps the new absolute rect"
+    );
+    assert_eq!(
+        second_scene.hit_test(Point::new(moved.x + 10.0, moved.y + 10.0)),
+        Some(node(3))
+    );
+}
+
+#[test]
+fn an_absolute_text_input_keeps_text_and_caret_inside_its_rect() {
+    let input = SnapshotElement::new(
+        node(3),
+        "text-input",
+        vec![SnapshotAttr::new(
+            "value",
+            SnapshotValue::Text(String::from("hello")),
+        )],
+        Cow::Owned(classes("absolute top-4 left-4")),
+        Some(TextEditState::new(2, 2, None, None, None)),
+        semantics("draft"),
+        Vec::new(),
+    );
+    let snapshot = PresentationSnapshot::new(
+        vec![element(
+            1,
+            "wrapper",
+            "p-6",
+            Vec::new(),
+            vec![element(
+                2,
+                "parent",
+                "relative",
+                vec![width(300.0), height(200.0)],
+                vec![SnapshotNode::Element(input)],
+            )],
+        )],
+        Some(node(3)),
+        Appearance::Light,
+        Vec::new(),
+        1,
+    );
+    let scene = build(&snapshot);
+    let rect = rect(&scene, 3);
+    assert_eq!(rect.x, 40.0);
+    assert_eq!(rect.y, 40.0);
+    assert!(rect.width >= 80.0 && rect.height >= 24.0);
+    let element = scene.node(node(3)).expect("the input element");
+    let glyphs: Vec<_> = element.text().iter().flat_map(|run| run.glyphs()).collect();
+    assert!(!glyphs.is_empty(), "the value is shaped");
+    assert!(
+        glyphs
+            .iter()
+            .all(|glyph| glyph.x >= rect.x && glyph.x < rect.right()),
+        "glyph positions share the absolute rect"
+    );
+    let caret = scene.caret(node(3)).expect("the focused caret");
+    assert!(
+        caret.x >= rect.x && caret.x <= rect.right(),
+        "the caret is placed inside the absolute rect: {caret:?} vs {rect:?}"
+    );
+    assert!(
+        caret.y >= rect.y && caret.y < rect.bottom(),
+        "the caret is placed inside the absolute rect: {caret:?} vs {rect:?}"
+    );
+    assert_eq!(
+        scene.hit_test(Point::new(rect.x + 5.0, rect.y + 5.0)),
+        Some(node(3))
+    );
+    let uia = zenui_render::accessibility::build(&snapshot, &scene, "Layout", true);
+    let node = uia.node(node(3)).expect("the accessible input");
+    assert_eq!(node.rect(), rect);
+    assert_eq!(
+        node.text_geometry()
+            .and_then(|geometry| geometry.caret_rect()),
+        Some(caret)
+    );
+}
+
+#[test]
+fn a_delta_that_switches_to_absolute_rebuilds_the_hoisted_geometry() {
+    let in_flow = parent_and_child(1, "", Vec::new(), "", vec![width(20.0), height(20.0)]);
+    let absolute = parent_and_child(
+        2,
+        "",
+        Vec::new(),
+        "absolute top-0 left-0",
+        vec![width(20.0), height(20.0)],
+    );
+    let mut cache = SceneCache::new();
+    let env = SceneEnv::default();
+    let paths = InteractionPaths::default();
+    let first =
+        Scene::build_cached_with_delta(&in_flow, None, viewport(), &env, &paths, &mut cache)
+            .expect("the in-flow scene");
+    assert_eq!(rect(&first, 2).height, 20.0);
+    assert_eq!(rect(&first, 3).y, rect(&first, 2).y);
+    let delta = zenui::presentation::PresentationDelta::between(&in_flow, &absolute)
+        .expect("a contiguous delta");
+    let second = Scene::build_cached_with_delta(
+        &absolute,
+        Some(&delta),
+        viewport(),
+        &env,
+        &paths,
+        &mut cache,
+    )
+    .expect("the absolute scene");
+    assert_eq!(
+        rect(&second, 2).height,
+        0.0,
+        "the out-of-flow child stops sizing the parent"
+    );
+    // 父级不是定位祖先：绝对定位子节点改用合成根的包含块。
+    assert_rect(&second, 3, Rect::new(0.0, 0.0, 20.0, 20.0));
+}
+
+#[test]
+fn overflow_and_negative_insets_keep_emitted_geometry_finite() {
+    let snapshot = snapshot(
+        1,
+        vec![element(
+            1,
+            "wrapper",
+            "p-6",
+            Vec::new(),
+            vec![element(
+                2,
+                "parent",
+                "relative",
+                vec![width(100.0), height(100.0)],
+                vec![
+                    element(
+                        3,
+                        "large",
+                        "absolute top-1 left-1",
+                        vec![width(800.0), height(800.0)],
+                        Vec::new(),
+                    ),
+                    element(
+                        4,
+                        "negative",
+                        "absolute top-2 left-2",
+                        vec![width(20.0), height(20.0), inline(Property::InsetLeft, -8.0)],
+                        Vec::new(),
+                    ),
+                    element(
+                        5,
+                        "degenerate",
+                        "absolute top-0 left-0",
+                        vec![width(-40.0), height(-40.0)],
+                        Vec::new(),
+                    ),
+                ],
+            )],
+        )],
+    );
+    let scene = build(&snapshot);
+    let parent = rect(&scene, 2);
+    assert_eq!(parent, Rect::new(24.0, 24.0, 100.0, 100.0));
+    let large = rect(&scene, 3);
+    assert_eq!(large, Rect::new(28.0, 28.0, 800.0, 800.0));
+    assert_eq!(
+        scene.hit_test(Point::new(500.0, 300.0)),
+        Some(node(3)),
+        "a point inside the viewport hits the overflowing box"
+    );
+    assert_eq!(
+        scene.hit_test(Point::new(700.0, 500.0)),
+        None,
+        "the viewport still clips hit testing"
+    );
+    assert_eq!(rect(&scene, 4).x, 16.0, "negative insets stay negative");
+    let degenerate = rect(&scene, 5);
+    assert!(
+        degenerate.width >= 0.0 && degenerate.height >= 0.0,
+        "negative sizes clamp to zero instead of producing an invalid rect: {degenerate:?}"
+    );
+}

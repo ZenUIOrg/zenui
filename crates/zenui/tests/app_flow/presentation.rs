@@ -5,6 +5,7 @@ use std::rc::Rc;
 
 use zenui::prelude::*;
 use zenui::style::token::{ColorToken, RadiusToken, SpacingToken, TokenId};
+use zenui::style::{AlignSelf, AspectRatio, Position};
 use zenui_demo::*;
 
 fn runtime() -> Runtime {
@@ -1029,6 +1030,59 @@ fn class_literals_become_typed_declarations() {
     assert!(
         button.attr("class").is_none(),
         "class is compiled away, not a presentation attribute"
+    );
+}
+
+#[test]
+fn layout_class_literals_become_typed_declarations() {
+    let mut app = Runtime::new();
+    app.mount(|| {
+        view! {
+            <view
+                aria:label="positioned"
+                class="absolute top-1 inset-x-2 h-full aspect-video self-center min-w-4 max-h-6"
+            />
+        }
+    })
+    .expect("mount");
+
+    let snapshot = app.presentation().expect("snapshot");
+    let element = snapshot.find_label("positioned").expect("positioned view");
+    let declaration = |property, value| StyleDeclaration::new(property, value, Condition::Base);
+    assert_eq!(
+        element.styles(),
+        &[
+            declaration(Property::Position, StyleValue::Position(Position::Absolute)),
+            declaration(
+                Property::InsetTop,
+                StyleValue::Token(TokenId::Spacing(SpacingToken::Step1))
+            ),
+            declaration(
+                Property::InsetLeft,
+                StyleValue::Token(TokenId::Spacing(SpacingToken::Step2))
+            ),
+            declaration(
+                Property::InsetRight,
+                StyleValue::Token(TokenId::Spacing(SpacingToken::Step2))
+            ),
+            declaration(Property::Height, StyleValue::FullHeight),
+            declaration(
+                Property::AspectRatio,
+                StyleValue::AspectRatio(AspectRatio::new(16, 9))
+            ),
+            declaration(
+                Property::AlignSelf,
+                StyleValue::AlignSelf(AlignSelf::Center)
+            ),
+            declaration(
+                Property::MinWidth,
+                StyleValue::Token(TokenId::Spacing(SpacingToken::Step4))
+            ),
+            declaration(
+                Property::MaxHeight,
+                StyleValue::Token(TokenId::Spacing(SpacingToken::Step6))
+            ),
+        ]
     );
 }
 
