@@ -6,6 +6,7 @@
 
 #![allow(unused_braces)]
 
+mod navigation;
 mod slider;
 
 use zenui::prelude::*;
