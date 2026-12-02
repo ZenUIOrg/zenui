@@ -9,6 +9,7 @@
 mod feedback;
 mod navigation;
 mod popover_toast;
+mod selection_controls;
 mod slider;
 
 use zenui::prelude::*;

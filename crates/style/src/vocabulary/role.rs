@@ -10,9 +10,9 @@ use super::{UnknownName, VocabularyEntry, VocabularyKind};
 ///
 /// 刻意省略没有消费者或没有 UIA 契约的角色：地标 `navigation`、`banner`、
 /// `contentinfo`、`complementary`、`region`、`search`、`form`；`grid` 家族
-/// （现用 `table`、`row`、`cell` 承载 Grid 与 GridItem pattern）；`menubar`、
-/// `radiogroup`；以及 `presentation` 的同义词 `none`。新增角色需要同时补齐
-/// UIA 映射与测试。
+/// （现用 `table`、`row`、`cell` 承载 Grid 与 GridItem pattern）；`menubar`；
+/// 以及 `presentation` 的同义词 `none`。新增角色需要同时补齐 UIA 映射与
+/// 测试。
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Role {
     /// 装饰性容器；辅助技术忽略该节点自身，或把语义让给子节点。
@@ -25,6 +25,8 @@ pub enum Role {
     Radio,
     /// 即时生效的开关。
     Switch,
+    /// 一组互斥单选项的容器。
+    RadioGroup,
     /// 文本输入与弹出列表的组合控件。
     Combobox,
     /// 列表容器。
@@ -98,6 +100,7 @@ pub const ROLES: &[VocabularyEntry<Role>] = &[
     VocabularyEntry::new(Role::Checkbox, "checkbox"),
     VocabularyEntry::new(Role::Radio, "radio"),
     VocabularyEntry::new(Role::Switch, "switch"),
+    VocabularyEntry::new(Role::RadioGroup, "radiogroup"),
     VocabularyEntry::new(Role::Combobox, "combobox"),
     VocabularyEntry::new(Role::List, "list"),
     VocabularyEntry::new(Role::ListItem, "listitem"),

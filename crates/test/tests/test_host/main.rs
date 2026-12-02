@@ -5,5 +5,6 @@ mod field;
 mod pointer;
 mod popover_toast;
 mod scene;
+mod selection_controls;
 mod slider;
 mod window;

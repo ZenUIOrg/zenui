@@ -55,39 +55,40 @@ use windows::Win32::UI::Accessibility::{
     NavigateDirection_LastChild, NavigateDirection_NextSibling, NavigateDirection_Parent,
     NavigateDirection_PreviousSibling, OrientationType_Horizontal, OrientationType_Vertical,
     ProviderOptions, ProviderOptions_ServerSideProvider, RowOrColumnMajor_RowMajor, ToggleState,
-    ToggleState_Off, ToggleState_On, UIA_AcceleratorKeyPropertyId, UIA_AccessKeyPropertyId,
-    UIA_AutomationIdPropertyId, UIA_BoundingRectanglePropertyId, UIA_ButtonControlTypeId,
-    UIA_CheckBoxControlTypeId, UIA_ClassNamePropertyId, UIA_ComboBoxControlTypeId,
-    UIA_ControlTypePropertyId, UIA_CustomControlTypeId, UIA_DataItemControlTypeId,
-    UIA_E_ELEMENTNOTAVAILABLE, UIA_E_INVALIDOPERATION, UIA_E_NOTSUPPORTED, UIA_EditControlTypeId,
-    UIA_ExpandCollapseExpandCollapseStatePropertyId, UIA_ExpandCollapsePatternId,
-    UIA_FrameworkIdPropertyId, UIA_GridColumnCountPropertyId, UIA_GridItemColumnPropertyId,
-    UIA_GridItemColumnSpanPropertyId, UIA_GridItemPatternId, UIA_GridItemRowPropertyId,
-    UIA_GridItemRowSpanPropertyId, UIA_GridPatternId, UIA_GridRowCountPropertyId,
-    UIA_GroupControlTypeId, UIA_HasKeyboardFocusPropertyId, UIA_HeaderItemControlTypeId,
-    UIA_HelpTextPropertyId, UIA_HyperlinkControlTypeId, UIA_ImageControlTypeId,
-    UIA_InvokePatternId, UIA_IsContentElementPropertyId, UIA_IsControlElementPropertyId,
-    UIA_IsDataValidForFormPropertyId, UIA_IsDialogPropertyId, UIA_IsEnabledPropertyId,
-    UIA_IsKeyboardFocusablePropertyId, UIA_IsOffscreenPropertyId, UIA_IsPasswordPropertyId,
-    UIA_IsRequiredForFormPropertyId, UIA_LevelPropertyId, UIA_ListControlTypeId,
-    UIA_ListItemControlTypeId, UIA_LiveSettingPropertyId, UIA_MenuControlTypeId,
-    UIA_MenuItemControlTypeId, UIA_NamePropertyId, UIA_NativeWindowHandlePropertyId,
-    UIA_OrientationPropertyId, UIA_PaneControlTypeId, UIA_PositionInSetPropertyId,
-    UIA_ProcessIdPropertyId, UIA_ProgressBarControlTypeId, UIA_ProviderDescriptionPropertyId,
-    UIA_RadioButtonControlTypeId, UIA_RangeValueIsReadOnlyPropertyId,
-    UIA_RangeValueLargeChangePropertyId, UIA_RangeValueMaximumPropertyId,
-    UIA_RangeValueMinimumPropertyId, UIA_RangeValuePatternId, UIA_RangeValueSmallChangePropertyId,
-    UIA_RangeValueValuePropertyId, UIA_ScrollItemPatternId, UIA_ScrollPatternId,
-    UIA_SelectionCanSelectMultiplePropertyId, UIA_SelectionIsSelectionRequiredPropertyId,
-    UIA_SelectionItemIsSelectedPropertyId, UIA_SelectionItemPatternId, UIA_SelectionPatternId,
-    UIA_SeparatorControlTypeId, UIA_SizeOfSetPropertyId, UIA_SliderControlTypeId,
-    UIA_StatusBarControlTypeId, UIA_TabControlTypeId, UIA_TabItemControlTypeId,
-    UIA_TableControlTypeId, UIA_TableItemPatternId, UIA_TablePatternId,
-    UIA_TableRowOrColumnMajorPropertyId, UIA_TextControlTypeId, UIA_TextPatternId,
-    UIA_TogglePatternId, UIA_ToggleToggleStatePropertyId, UIA_ToolBarControlTypeId,
-    UIA_ToolTipControlTypeId, UIA_TreeControlTypeId, UIA_TreeItemControlTypeId, UIA_ValuePatternId,
-    UIA_WindowControlTypeId, UIA_WindowIsModalPropertyId, UIA_WindowIsTopmostPropertyId,
-    UIA_WindowPatternId, UiaAppendRuntimeId, UiaHostProviderFromHwnd, UiaRect,
+    ToggleState_Indeterminate, ToggleState_Off, ToggleState_On, UIA_AcceleratorKeyPropertyId,
+    UIA_AccessKeyPropertyId, UIA_AutomationIdPropertyId, UIA_BoundingRectanglePropertyId,
+    UIA_ButtonControlTypeId, UIA_CheckBoxControlTypeId, UIA_ClassNamePropertyId,
+    UIA_ComboBoxControlTypeId, UIA_ControlTypePropertyId, UIA_CustomControlTypeId,
+    UIA_DataItemControlTypeId, UIA_E_ELEMENTNOTAVAILABLE, UIA_E_INVALIDOPERATION,
+    UIA_E_NOTSUPPORTED, UIA_EditControlTypeId, UIA_ExpandCollapseExpandCollapseStatePropertyId,
+    UIA_ExpandCollapsePatternId, UIA_FrameworkIdPropertyId, UIA_GridColumnCountPropertyId,
+    UIA_GridItemColumnPropertyId, UIA_GridItemColumnSpanPropertyId, UIA_GridItemPatternId,
+    UIA_GridItemRowPropertyId, UIA_GridItemRowSpanPropertyId, UIA_GridPatternId,
+    UIA_GridRowCountPropertyId, UIA_GroupControlTypeId, UIA_HasKeyboardFocusPropertyId,
+    UIA_HeaderItemControlTypeId, UIA_HelpTextPropertyId, UIA_HyperlinkControlTypeId,
+    UIA_ImageControlTypeId, UIA_InvokePatternId, UIA_IsContentElementPropertyId,
+    UIA_IsControlElementPropertyId, UIA_IsDataValidForFormPropertyId, UIA_IsDialogPropertyId,
+    UIA_IsEnabledPropertyId, UIA_IsKeyboardFocusablePropertyId, UIA_IsOffscreenPropertyId,
+    UIA_IsPasswordPropertyId, UIA_IsRequiredForFormPropertyId, UIA_LevelPropertyId,
+    UIA_ListControlTypeId, UIA_ListItemControlTypeId, UIA_LiveSettingPropertyId,
+    UIA_MenuControlTypeId, UIA_MenuItemControlTypeId, UIA_NamePropertyId,
+    UIA_NativeWindowHandlePropertyId, UIA_OrientationPropertyId, UIA_PaneControlTypeId,
+    UIA_PositionInSetPropertyId, UIA_ProcessIdPropertyId, UIA_ProgressBarControlTypeId,
+    UIA_ProviderDescriptionPropertyId, UIA_RadioButtonControlTypeId,
+    UIA_RangeValueIsReadOnlyPropertyId, UIA_RangeValueLargeChangePropertyId,
+    UIA_RangeValueMaximumPropertyId, UIA_RangeValueMinimumPropertyId, UIA_RangeValuePatternId,
+    UIA_RangeValueSmallChangePropertyId, UIA_RangeValueValuePropertyId, UIA_ScrollItemPatternId,
+    UIA_ScrollPatternId, UIA_SelectionCanSelectMultiplePropertyId,
+    UIA_SelectionIsSelectionRequiredPropertyId, UIA_SelectionItemIsSelectedPropertyId,
+    UIA_SelectionItemPatternId, UIA_SelectionPatternId, UIA_SeparatorControlTypeId,
+    UIA_SizeOfSetPropertyId, UIA_SliderControlTypeId, UIA_StatusBarControlTypeId,
+    UIA_TabControlTypeId, UIA_TabItemControlTypeId, UIA_TableControlTypeId, UIA_TableItemPatternId,
+    UIA_TablePatternId, UIA_TableRowOrColumnMajorPropertyId, UIA_TextControlTypeId,
+    UIA_TextPatternId, UIA_TogglePatternId, UIA_ToggleToggleStatePropertyId,
+    UIA_ToolBarControlTypeId, UIA_ToolTipControlTypeId, UIA_TreeControlTypeId,
+    UIA_TreeItemControlTypeId, UIA_ValuePatternId, UIA_WindowControlTypeId,
+    UIA_WindowIsModalPropertyId, UIA_WindowIsTopmostPropertyId, UIA_WindowPatternId,
+    UiaAppendRuntimeId, UiaHostProviderFromHwnd, UiaRect,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::IsWindowEnabled;
 use windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow;
@@ -141,6 +142,7 @@ pub struct AccessibleNode {
     focused: bool,
     offscreen: bool,
     toggle_state: Option<bool>,
+    indeterminate: Option<bool>,
     selected: Option<bool>,
     expanded: Option<bool>,
     multi_selectable: Option<bool>,
@@ -404,6 +406,17 @@ impl AccessibleNode {
         self.toggle_state
     }
 
+    /// 类型化 `indeterminate` 状态；UIA ToggleState 的第三态来源。
+    pub const fn indeterminate(&self) -> Option<bool> {
+        self.indeterminate
+    }
+
+    /// 三态 UIA ToggleState；没有 `checked`/`pressed` 状态时为 `None`。
+    pub(crate) fn uia_toggle_state(&self) -> Option<ToggleState> {
+        let checked = self.toggle_state?;
+        Some(toggle_state_value(checked, self.indeterminate))
+    }
+
     /// 类型化 `selected` 状态；声明了该状态的节点是 SelectionItem。
     pub const fn selected(&self) -> Option<bool> {
         self.selected
@@ -519,7 +532,7 @@ impl AccessibleNode {
         self.password
     }
 
-    /// 只读编辑器；值可读取与选择，但不能写入。
+    /// 类型化只读语义；编辑器值不可写，选择控件拒绝选择写动作。
     pub const fn is_read_only(&self) -> bool {
         self.read_only
     }
@@ -948,6 +961,17 @@ impl IInvokeProvider_Impl for InvokePattern_Impl {
     }
 }
 
+/// 三态开关状态：部分选中优先于勾选值。
+fn toggle_state_value(checked: bool, indeterminate: Option<bool>) -> ToggleState {
+    if indeterminate == Some(true) {
+        ToggleState_Indeterminate
+    } else if checked {
+        ToggleState_On
+    } else {
+        ToggleState_Off
+    }
+}
+
 /// Toggle 模式：状态来自发布树，切换动作由 UI 线程读取最新状态后执行。
 #[implement(IToggleProvider)]
 struct TogglePattern {
@@ -962,6 +986,9 @@ impl IToggleProvider_Impl for TogglePattern_Impl {
         if !node.has_action(SnapshotAction::Change) || node.toggle_state().is_none() {
             return Err(not_supported());
         }
+        if node.is_read_only() {
+            return Err(not_supported());
+        }
         if !window.enqueue_node(UiAction::Toggle { node: self.node }) {
             return Err(element_not_available());
         }
@@ -972,12 +999,7 @@ impl IToggleProvider_Impl for TogglePattern_Impl {
     fn ToggleState(&self) -> WinResult<ToggleState> {
         let (_, tree, index) = resolve_node(&self.window, self.node)?;
         let node = tree.node_at(index).ok_or_else(element_not_available)?;
-        let state = node.toggle_state().ok_or_else(not_supported)?;
-        Ok(if state {
-            ToggleState_On
-        } else {
-            ToggleState_Off
-        })
+        node.uia_toggle_state().ok_or_else(not_supported)
     }
 }
 
@@ -1326,13 +1348,8 @@ impl IRawElementProviderSimple_Impl for ZenProvider_Impl {
             return Ok(i32_variant(live_setting_value(region)));
         }
         if propertyid == UIA_ToggleToggleStatePropertyId
-            && let Some(value) = node.toggle_state
+            && let Some(state) = node.uia_toggle_state()
         {
-            let state = if value {
-                ToggleState_On
-            } else {
-                ToggleState_Off
-            };
             return Ok(i32_variant(state.0));
         }
         if propertyid == UIA_SelectionItemIsSelectedPropertyId
@@ -1798,6 +1815,7 @@ pub(crate) fn build_tree(
                 focused: node.focused(),
                 offscreen: node.offscreen(),
                 toggle_state: node.toggle_state(),
+                indeterminate: node.indeterminate(),
                 selected: node.selected(),
                 expanded: node.expanded(),
                 multi_selectable: node.multi_selectable(),

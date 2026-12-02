@@ -1431,6 +1431,7 @@ fn vocabulary_role_tokens(role: Role, root: &syn::Path) -> TokenStream {
         Role::Checkbox => quote! { Checkbox },
         Role::Radio => quote! { Radio },
         Role::Switch => quote! { Switch },
+        Role::RadioGroup => quote! { RadioGroup },
         Role::Combobox => quote! { Combobox },
         Role::List => quote! { List },
         Role::ListItem => quote! { ListItem },

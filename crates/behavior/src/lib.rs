@@ -54,6 +54,14 @@
 //! 同键去重、注入时钟驱动的自动消失、悬停/焦点暂停以及窗口生命周期关闭。
 //! 关闭原因与弹层共享词表；实时区域角色由礼貌级别投射，行为不写辅助功能树。
 //!
+//! [`toggle`] 是复选框与开关共享的勾选状态机：三态值、受控待同步提案、
+//! 禁用/只读门与“部分选中激活后变成开启”的语义；每次被接受的激活最多
+//! 产生一次状态边沿和一条命令。
+//!
+//! [`radio`] 组合 roving 导航与单选模型：方向键移动焦点并自动选择、禁用
+//! 跳过、RTL 交换、唯一 tab stop 与受控选择提案；单选选择不会被用户激活
+//! 清空。
+//!
 //! [`tooltip`] 是悬停提示与 hover card 行为：悬停/焦点打开延迟、跨间隙关闭
 //! 宽限、交互内容的悬停意图，以及指针离开、Escape、焦点离开与锚点失效的
 //! dismiss 组合。打开/关闭阶段与原因由弹层栈拥有；行为从不夺取焦点。
@@ -70,10 +78,12 @@ pub mod locale;
 pub mod menu;
 pub mod popup;
 pub mod pressable;
+pub mod radio;
 pub mod roving;
 pub mod selection;
 pub mod tabs;
 pub mod toast;
+pub mod toggle;
 pub mod tooltip;
 
 #[cfg(test)]

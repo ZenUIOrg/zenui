@@ -410,6 +410,7 @@ mod tests {
             focused: false,
             offscreen: false,
             toggle_state: None,
+            indeterminate: None,
             selected: None,
             expanded: None,
             multi_selectable: None,

@@ -34,11 +34,11 @@ use windows::Win32::UI::Accessibility::{
     ProviderOptions_ServerSideProvider, ScrollAmount, ScrollAmount_LargeDecrement,
     ScrollAmount_LargeIncrement, ScrollAmount_NoAmount, ScrollAmount_SmallDecrement,
     ScrollAmount_SmallIncrement, SupportedTextSelection_Single, TextPatternRangeEndpoint_End,
-    TextPatternRangeEndpoint_Start, TextUnit_Character, ToggleState_Off, ToggleState_On,
-    UIA_E_ELEMENTNOTAVAILABLE, UIA_E_INVALIDOPERATION, UIA_E_NOTSUPPORTED, UIA_FontNameAttributeId,
-    UIA_InvokePatternId, UIA_NamePropertyId, UIA_ScrollItemPatternId, UIA_ScrollPatternId,
-    UIA_ScrollPatternNoScroll, UIA_TextPatternId, UIA_TogglePatternId, UIA_ValuePatternId,
-    UiaAppendRuntimeId, UiaPoint,
+    TextPatternRangeEndpoint_Start, TextUnit_Character, ToggleState_Indeterminate, ToggleState_Off,
+    ToggleState_On, UIA_E_ELEMENTNOTAVAILABLE, UIA_E_INVALIDOPERATION, UIA_E_NOTSUPPORTED,
+    UIA_FontNameAttributeId, UIA_InvokePatternId, UIA_NamePropertyId, UIA_ScrollItemPatternId,
+    UIA_ScrollPatternId, UIA_ScrollPatternNoScroll, UIA_TextPatternId, UIA_TogglePatternId,
+    UIA_ToggleToggleStatePropertyId, UIA_ValuePatternId, UiaAppendRuntimeId, UiaPoint,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetKeyboardState, IsWindowEnabled, SetKeyboardState, VK_A, VK_C, VK_MENU, VK_NEXT, VK_S, VK_V,

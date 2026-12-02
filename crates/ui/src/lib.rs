@@ -10,6 +10,10 @@
 
 #![forbid(unsafe_code)]
 #![deny(missing_docs)]
+#![allow(
+    unused_braces,
+    reason = "the view! macro emits braced attribute expressions"
+)]
 #![doc(hidden)]
 
 mod disclosure;
@@ -28,14 +32,23 @@ use zenui_runtime::once;
 )]
 use zenui_view::{MountPlan, MountResult};
 
+mod checkbox;
+mod control;
+mod radio;
+mod switch;
+
+pub use checkbox::{Checkbox, CheckboxValue};
+pub use control::{BoolChange, BoolProp, IndexChange, ToggleControlConfig};
 pub use disclosure::{
     Accordion, AccordionExpansion, AccordionHandler, AccordionItem, AccordionOptions,
     AccordionPolicy, Collapsible, CollapsibleHandler, CollapsibleOpen, CollapsibleOptions,
 };
+pub use radio::{RadioGroup, RadioGroupConfig, RadioItem, RadioSelection};
 pub use slider::{
     RangeSlider, RangeSliderHandler, RangeSliderValue, Slider, SliderFlag, SliderHandler,
     SliderOptions, SliderOrientation, SliderValue,
 };
+pub use switch::{Switch, SwitchValue};
 pub use tabs::{TabEntry, Tabs, TabsHandler, TabsOptions, TabsSelection};
 
 pub use feedback::{
