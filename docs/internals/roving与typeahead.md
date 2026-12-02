@@ -138,6 +138,8 @@ cargo run -p xtask --locked -- check-docs
 - [焦点与作用域](../guide/焦点与作用域.md)：runtime 的 roving/typeahead 确定性模型、焦点作用域与 active descendant。
 - [行为内核](行为内核.md)：状态机、命令词表、注入时钟与 owner 生命周期。
 - [选择与 listbox 模型](选择模型.md)：与 roving 活动位置独立的选择状态。
+- [选项卡行为](选项卡行为.md)：以 roving 为导航的组合行为。
+- [菜单导航行为](菜单导航行为.md)：每层一个 roving 组的菜单导航。
 - [ADR-0050](../adr/0050-focus-scopes-and-roving-focus.md)：焦点作用域与 roving focus 的决策。
 - [ADR-0053](../adr/0053-behavior-kernel.md)：行为内核的决策与取舍。
 - [ARCHITECTURE](../../ARCHITECTURE.md)：分层、依赖边与模块地图。

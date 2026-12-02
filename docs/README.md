@@ -70,6 +70,9 @@
 - [roving focus 与 typeahead 行为](internals/roving与typeahead.md)：组内唯一 tab stop、方向/Home/End、循环与禁用跳过、remembered/preferred stop，以及 typeahead 累积、超时与重复字符循环。
 - [弹层行为](internals/弹层行为.md)：popup 栈、打开/关闭阶段、dismiss 原因矩阵、焦点恢复与受控 open。
 - [拖拽与滑块模型](internals/拖拽模型.md)：共享指针拖拽会话的捕获、阈值、值映射、键盘调整、auto-scroll、预览与取消。
+- [展开折叠行为](internals/展开折叠行为.md)：disclosure/accordion 的展开值、单开/多开、禁用门与受控请求同步。
+- [选项卡行为](internals/选项卡行为.md)：组合 roving 导航与单选模型的 tablist、自动/手动激活、RTL 与受控选择。
+- [菜单导航行为](internals/菜单导航行为.md)：菜单根开合、子菜单层级、RTL 左右语义、typeahead、复选/单选项与关闭顺序。
 - [渲染与平台](internals/渲染与平台.md)：布局、文本、绘制、内容接入和宿主能力。
 - [词汇登记](internals/词汇登记.md)：intrinsic、Role、属性键与事件键的类型化登记、快照语义边界与从字符串 role/aria 的迁移规则。
 - [设计 token 与主题](internals/token与主题.md)：颜色、间距、圆角、字体、阴影、动效与 z 层级 token，以及 light/dark/高对比度主题契约。
