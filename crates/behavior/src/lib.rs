@@ -28,6 +28,10 @@
 //! 与 typeahead 行为：组内唯一 tab stop、方向键/Home/End、循环与禁用跳过、
 //! 记忆/首选 stop，以及经注入时钟结算的 typeahead 累积与重复字符循环。
 //! 它组合 runtime 的确定性 roving 模型与内核命令，不拥有渲染或焦点作用域。
+//!
+//! [`popup`] 是 popover、tooltip、select、dialog、menu 与 toast 共享的
+//! overlay 栈：打开/关闭阶段、嵌套关闭顺序、dismiss 原因矩阵、焦点恢复与
+//! 受控 open 提案。它只读事件、产出命令，不读取几何或实现第二套焦点作用域。
 
 #![forbid(unsafe_code)]
 #![deny(missing_docs)]
@@ -35,6 +39,7 @@
 
 pub mod kernel;
 pub mod locale;
+pub mod popup;
 pub mod pressable;
 pub mod roving;
 pub mod selection;

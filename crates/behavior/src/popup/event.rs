@@ -1,0 +1,200 @@
+//! popup 事件、关闭原因与观察到的状态变化。
+
+use super::config::PopupId;
+
+/// 一次关闭的原因。
+///
+/// 原因互斥：一次关闭只记录一个值。受控模式下多个关闭提案按
+/// [`DismissReason::priority`] 收敛，最终同步关闭时报告最强的一个；非受控
+/// 模式下先到的事件提交关闭，之后的关闭原因不再改写已经记录的值。
+#[non_exhaustive]
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub enum DismissReason {
+    /// 指针按在 overlay 之外（backdrop、dismiss layer 或页面）。
+    OutsidePress,
+    /// Escape。
+    Escape,
+    /// 焦点移出了该项的 overlay 子树。
+    FocusLost,
+    /// 锚点滚出 viewport；来自已提交场景的 `anchor_visible() == false`。
+    AnchorHidden,
+    /// 锚点身份失效：关系不再发布或目标元素已卸载。
+    AnchorLost,
+    /// 窗口隐藏。
+    WindowHidden,
+    /// 窗口关闭。
+    WindowClosed,
+    /// trigger 卸载。
+    TriggerUnmounted,
+    /// 显式关闭：程序化请求或受控 `open` 提交为 `false` 且没有更强的提案。
+    Explicit,
+}
+
+impl DismissReason {
+    /// 原因优先级；数值越大越强。
+    ///
+    /// 受控模式下同一项可能收到多个提案，模型保留最强的一个并在最终关闭时
+    /// 报告它。结构性与几何原因强于用户输入，用户输入强于焦点离开这类副
+    /// 产物：外点会移动焦点，关闭原因仍应是外点。数值不承诺跨版本稳定。
+    pub const fn priority(self) -> u8 {
+        match self {
+            Self::Explicit => 9,
+            Self::TriggerUnmounted => 8,
+            Self::WindowClosed => 7,
+            Self::WindowHidden => 6,
+            Self::AnchorLost => 5,
+            Self::AnchorHidden => 4,
+            Self::Escape => 3,
+            Self::OutsidePress => 2,
+            Self::FocusLost => 1,
+        }
+    }
+
+    /// 关闭原因是否触发 `FocusRestore::Trigger`。
+    ///
+    /// 只有 Escape 与显式关闭恢复：指针外点与焦点离开已经让焦点有了新的
+    /// 归属，锚点、窗口与 trigger 原因下恢复目标不可达或已被清除。
+    pub(crate) const fn restores_focus(self) -> bool {
+        matches!(self, Self::Explicit | Self::Escape)
+    }
+}
+
+/// popup 栈的输入事件。
+///
+/// 除 `Escape`、外点、焦点变化与窗口事件外，事件都携带 [`PopupId`]；未知
+/// 或已注销的标识是 stale，事件被忽略且不产生命令或变化。
+#[non_exhaustive]
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum PopupEvent {
+    /// 用户意图打开（trigger 激活）。受控模式下只产生打开提案。
+    RequestOpen {
+        /// 目标项。
+        id: PopupId,
+    },
+    /// 显式关闭请求；原因记为 [`DismissReason::Explicit`]。
+    RequestClose {
+        /// 目标项。
+        id: PopupId,
+    },
+    /// 父级同步最终的打开值。
+    ///
+    /// 这是权威值：不受所有权、禁用或已有提案影响；仍然要求父项已经打开。
+    SetOpen {
+        /// 目标项。
+        id: PopupId,
+        /// 最终的打开值。
+        open: bool,
+    },
+    /// 同步禁用状态；只影响之后的 `RequestOpen`，不关闭已经打开的项。
+    SetDisabled {
+        /// 目标项。
+        id: PopupId,
+        /// 是否禁用。
+        disabled: bool,
+    },
+    /// 同步模态标记；影响之后的外点屏障顺序。
+    SetModal {
+        /// 目标项。
+        id: PopupId,
+        /// 是否模态。
+        modal: bool,
+    },
+    /// Escape。
+    ///
+    /// 只作用于打开顺序最上层的项；该项禁用 Escape 关闭时事件被消费，
+    /// 不会穿透到更下层。没有打开的项时是静默无操作。
+    Escape,
+    /// 指针按在 overlay 之外。
+    ///
+    /// `hit` 是命中点所在的最内层打开项（页面或 backdrop 为 `None`）。
+    /// 模型从最上层向下关闭可外点关闭的项，遇到 `hit` 停止；模态项无论
+    /// 是否允许 backdrop 关闭都形成屏障，屏障以下不再关闭。
+    OutsidePress {
+        /// 命中点所在的最内层打开项；没有命中任何 overlay 时为 `None`。
+        hit: Option<PopupId>,
+    },
+    /// 焦点移动。
+    ///
+    /// `to` 是焦点新位置所在的最内层打开项；焦点落到页面时为 `None`。
+    /// 对每个允许焦点离开关闭的项：`to` 在它的子树内则保持，否则关闭。
+    FocusChanged {
+        /// 焦点新位置所在的最内层打开项。
+        to: Option<PopupId>,
+    },
+    /// 已提交场景报告锚点可见性。
+    ///
+    /// 适配器只读取 `ResolvedPlacement::anchor_visible()`，不在行为层重新
+    /// 计算几何。可见性恢复为 `true` 不重新打开已经关闭的项。
+    AnchorVisibility {
+        /// 目标项。
+        id: PopupId,
+        /// 锚点是否与 viewport 相交。
+        visible: bool,
+    },
+    /// 锚点身份失效：关系不再发布或目标元素已卸载。
+    ///
+    /// 无条件关闭（包括受控项），不等待父级同步。
+    AnchorLost {
+        /// 目标项。
+        id: PopupId,
+    },
+    /// trigger 卸载。
+    ///
+    /// 清除模型保存的 trigger 身份；按照配置无条件关闭打开项，之后的焦点
+    /// 恢复没有目标可用，不会向复用槽位的新元素发命令。
+    TriggerUnmounted {
+        /// 目标项。
+        id: PopupId,
+    },
+    /// 进入动画完成；`Opening` → `Open`。其他阶段忽略。
+    EnterFinished {
+        /// 目标项。
+        id: PopupId,
+    },
+    /// 退出动画完成；`Closing` → `Closed`。其他阶段忽略。
+    ExitFinished {
+        /// 目标项。
+        id: PopupId,
+    },
+    /// 窗口隐藏；按逐项策略关闭，受控项也被关闭。
+    WindowHidden,
+    /// 窗口关闭；关闭全部打开项并结束仍在退出的项。
+    WindowClosed,
+}
+
+/// 一次 `apply` 观察到的状态变化。
+///
+/// 变化按发生顺序排列；关闭子项时子项的变化先于父项。适配器用
+/// `Closed { reason }` 驱动 `on_close` 回调、`DismissRequested` 请求父级
+/// 关闭受控项、`OpenRequested` 请求父级打开受控项。
+#[non_exhaustive]
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum PopupChange {
+    /// 打开已提交；命令中已有一次 `Open`。
+    Opened {
+        /// 目标项。
+        id: PopupId,
+    },
+    /// 关闭已提交；命令中已有一次 `Close`。
+    ///
+    /// 声明退出动画时本变化在进入 `Closing` 时发出，`ExitFinished` 之后
+    /// 阶段才变成 `Closed`，不会重复发出。
+    Closed {
+        /// 目标项。
+        id: PopupId,
+        /// 唯一关闭原因。
+        reason: DismissReason,
+    },
+    /// 受控项请求打开；父级应把 `open` 置为 `true` 并调用 `SetOpen`。
+    OpenRequested {
+        /// 目标项。
+        id: PopupId,
+    },
+    /// 受控项请求关闭；父级应把 `open` 置为 `false` 并调用 `SetOpen`。
+    DismissRequested {
+        /// 目标项。
+        id: PopupId,
+        /// 当前最强提案原因；后续更强提案会再发一条。
+        reason: DismissReason,
+    },
+}

@@ -1,0 +1,241 @@
+//! 打开/关闭阶段、进出场完成事件、幂等与初始/恢复焦点。
+
+use zenui_behavior::popup::{DismissReason, FocusRestore, PopupEvent, PopupOwnership, PopupPhase};
+
+use crate::support::{
+    assert_phase, close_command, closed, focus_command, open_command, opened, panel, register,
+    request_close, request_open, set_open, stack,
+};
+
+#[test]
+fn an_uncontrolled_open_and_close_emit_exactly_one_command_each() {
+    let mut stack = stack();
+    let id = register(
+        &mut stack,
+        panel("panel")
+            .with_trigger("trigger")
+            .with_focus_restore(FocusRestore::Trigger),
+    );
+    assert_phase(&stack, id, PopupPhase::Closed);
+    assert_eq!(stack.open_ids().count(), 0);
+
+    let update = request_open(&mut stack, id);
+    assert_eq!(update.commands(), &[open_command("panel")]);
+    assert_eq!(update.changes(), &[opened(id)]);
+    assert_phase(&stack, id, PopupPhase::Open);
+    assert_eq!(stack.topmost(), Some(id));
+
+    let repeated = request_open(&mut stack, id);
+    assert!(
+        repeated.is_empty(),
+        "a second open must not duplicate the command"
+    );
+    assert_phase(&stack, id, PopupPhase::Open);
+
+    let update = request_close(&mut stack, id);
+    assert_eq!(
+        update.commands(),
+        &[close_command("panel"), focus_command("trigger")]
+    );
+    assert_eq!(update.changes(), &[closed(id, DismissReason::Explicit)]);
+    assert_phase(&stack, id, PopupPhase::Closed);
+    assert_eq!(stack.open_ids().count(), 0);
+
+    let repeated = request_close(&mut stack, id);
+    assert!(
+        repeated.is_empty(),
+        "a second close must not duplicate the command"
+    );
+}
+
+#[test]
+fn animated_entries_walk_through_opening_and_closing() {
+    let mut stack = stack();
+    let id = register(
+        &mut stack,
+        panel("panel")
+            .with_enter_motion(true)
+            .with_exit_motion(true),
+    );
+
+    let update = request_open(&mut stack, id);
+    assert_eq!(update.commands(), &[open_command("panel")]);
+    assert_phase(&stack, id, PopupPhase::Opening);
+    assert!(stack.is_open(id), "opening is logically open");
+    assert!(stack.state(id).expect("state").is_animating());
+
+    let repeated = request_open(&mut stack, id);
+    assert!(repeated.is_empty());
+
+    let entered = stack.apply(PopupEvent::EnterFinished { id });
+    assert!(
+        entered.is_empty(),
+        "entering finishes without commands or changes"
+    );
+    assert_phase(&stack, id, PopupPhase::Open);
+
+    let stale_enter = stack.apply(PopupEvent::EnterFinished { id });
+    assert!(stale_enter.is_empty());
+
+    let update = request_close(&mut stack, id);
+    assert_eq!(update.commands(), &[close_command("panel")]);
+    assert_eq!(update.changes(), &[closed(id, DismissReason::Explicit)]);
+    assert_phase(&stack, id, PopupPhase::Closing);
+    assert!(!stack.is_open(id), "closing is logically closed");
+
+    let repeated = request_close(&mut stack, id);
+    assert!(repeated.is_empty());
+
+    let finished = stack.apply(PopupEvent::ExitFinished { id });
+    assert!(
+        finished.is_empty(),
+        "exiting finishes without a second change"
+    );
+    assert_phase(&stack, id, PopupPhase::Closed);
+
+    let stale_exit = stack.apply(PopupEvent::ExitFinished { id });
+    assert!(stale_exit.is_empty());
+}
+
+#[test]
+fn reopening_during_exit_emits_one_open_after_the_close() {
+    let mut stack = stack();
+    let id = register(
+        &mut stack,
+        panel("panel")
+            .with_enter_motion(true)
+            .with_exit_motion(true),
+    );
+    request_open(&mut stack, id);
+    stack.apply(PopupEvent::EnterFinished { id });
+    let closing = request_close(&mut stack, id);
+    assert_eq!(closing.commands(), &[close_command("panel")]);
+
+    let reopening = request_open(&mut stack, id);
+    assert_eq!(reopening.commands(), &[open_command("panel")]);
+    assert_eq!(reopening.changes(), &[opened(id)]);
+    assert_phase(&stack, id, PopupPhase::Opening);
+
+    let stale_exit = stack.apply(PopupEvent::ExitFinished { id });
+    assert!(
+        stale_exit.is_empty(),
+        "a stale exit cannot close a reopening entry"
+    );
+    stack.apply(PopupEvent::EnterFinished { id });
+    assert_phase(&stack, id, PopupPhase::Open);
+}
+
+#[test]
+fn set_open_is_idempotent_and_authoritative() {
+    let mut stack = stack();
+    let id = register(&mut stack, panel("panel"));
+
+    let update = set_open(&mut stack, id, true);
+    assert_eq!(update.commands(), &[open_command("panel")]);
+    let repeated = set_open(&mut stack, id, true);
+    assert!(repeated.is_empty());
+
+    let update = set_open(&mut stack, id, false);
+    assert_eq!(update.commands(), &[close_command("panel")]);
+    assert_eq!(update.changes(), &[closed(id, DismissReason::Explicit)]);
+    let repeated = set_open(&mut stack, id, false);
+    assert!(repeated.is_empty());
+}
+
+#[test]
+fn disabled_requests_are_ignored_but_set_open_is_honored() {
+    let mut stack = stack();
+    let id = register(&mut stack, panel("panel").with_disabled(true));
+
+    let ignored = request_open(&mut stack, id);
+    assert!(ignored.is_empty());
+    assert_phase(&stack, id, PopupPhase::Closed);
+
+    let opened_update = set_open(&mut stack, id, true);
+    assert_eq!(opened_update.commands(), &[open_command("panel")]);
+    assert_phase(&stack, id, PopupPhase::Open);
+
+    // 禁用状态只拦之后的打开意图，不关闭已经打开的项。
+    stack.apply(PopupEvent::SetDisabled { id, disabled: true });
+    assert_phase(&stack, id, PopupPhase::Open);
+
+    stack.apply(PopupEvent::SetDisabled {
+        id,
+        disabled: false,
+    });
+    request_close(&mut stack, id);
+    let opened_update = request_open(&mut stack, id);
+    assert_eq!(opened_update.commands(), &[open_command("panel")]);
+}
+
+#[test]
+fn finish_events_are_ignored_outside_their_phase() {
+    let mut stack = stack();
+    let id = register(&mut stack, panel("panel"));
+    assert!(stack.apply(PopupEvent::EnterFinished { id }).is_empty());
+    assert_phase(&stack, id, PopupPhase::Closed);
+
+    let control = register(&mut stack, panel("control"));
+    set_open(&mut stack, control, true);
+    assert!(
+        stack
+            .apply(PopupEvent::ExitFinished { id: control })
+            .is_empty()
+    );
+    assert_phase(&stack, control, PopupPhase::Open);
+}
+
+#[test]
+fn initial_focus_is_emitted_after_open() {
+    let mut stack = stack();
+    let id = register(
+        &mut stack,
+        panel("panel")
+            .with_trigger("trigger")
+            .with_initial_focus("first-item"),
+    );
+    let update = request_open(&mut stack, id);
+    assert_eq!(
+        update.commands(),
+        &[open_command("panel"), focus_command("first-item")]
+    );
+}
+
+#[test]
+fn runtime_and_none_restore_emit_no_focus_command() {
+    for restore in [FocusRestore::None, FocusRestore::Runtime] {
+        let mut stack = stack();
+        let id = register(
+            &mut stack,
+            panel("panel")
+                .with_trigger("trigger")
+                .with_focus_restore(restore),
+        );
+        request_open(&mut stack, id);
+        let update = stack.apply(PopupEvent::Escape);
+        assert_eq!(update.commands(), &[close_command("panel")]);
+        assert_eq!(update.changes(), &[closed(id, DismissReason::Escape)]);
+    }
+}
+
+#[test]
+fn controlled_open_requests_do_not_commit_without_the_parent() {
+    let mut stack = stack();
+    let id = register(
+        &mut stack,
+        panel("panel").with_ownership(PopupOwnership::Controlled),
+    );
+
+    let update = request_open(&mut stack, id);
+    assert!(update.commands().is_empty());
+    assert_eq!(update.changes(), &[crate::support::open_requested(id)]);
+    assert_phase(&stack, id, PopupPhase::Closed);
+
+    let repeated = request_open(&mut stack, id);
+    assert!(repeated.is_empty(), "the request is already pending");
+
+    let committed = set_open(&mut stack, id, true);
+    assert_eq!(committed.commands(), &[open_command("panel")]);
+    assert_eq!(committed.changes(), &[opened(id)]);
+    assert_phase(&stack, id, PopupPhase::Open);
+}

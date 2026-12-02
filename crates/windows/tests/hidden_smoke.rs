@@ -4,7 +4,7 @@
 // `zenui-macro` 展开使用 `::zenui::…` 绝对路径；把 runtime 暴露为 `zenui`。
 extern crate zenui_runtime as zenui;
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::collections::BTreeSet;
 use std::ffi::c_void;
 use std::rc::Rc;
@@ -20,6 +20,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
     SystemParametersInfoW, WM_CHAR, WM_CLOSE, WM_KEYDOWN, WM_KILLFOCUS, WM_LBUTTONDOWN,
     WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_SYSKEYDOWN, WM_SYSKEYUP,
 };
+use zenui_behavior::kernel::Command;
+use zenui_behavior::popup::{FocusRestore, PopupConfig, PopupEvent, PopupStack, PopupUpdate};
 use zenui_macro::{component, view};
 use zenui_runtime::prelude::*;
 
@@ -94,6 +96,94 @@ fn open_empty_host() -> Host {
         })
         .expect("declare the empty window");
     Host::open(runtime, HostConfig::hidden()).expect("open a zero-sized host")
+}
+
+/// 把 popup 模型的命令落到 overlay `open` 与元素引用上。
+///
+/// 生产组件把 `Open`/`Close` 落到自己的信号；探针用固定目标标签区分 overlay
+/// 与 trigger，让隐藏 smoke 验证真实指针/Escape 路由与焦点恢复。
+fn apply_popup(
+    update: PopupUpdate<&'static str>,
+    open: Signal<bool>,
+    panel: ElementRef,
+    trigger: ElementRef,
+) {
+    for command in update.into_commands() {
+        match command {
+            Command::Open("panel") => open.set(true),
+            Command::Close("panel") => open.set(false),
+            Command::Focus("panel") => {
+                let _ = panel.focus();
+            }
+            Command::Focus("trigger") => {
+                let _ = trigger.focus();
+            }
+            _ => {}
+        }
+    }
+}
+
+#[component]
+fn PopupProbe() -> MountResult<MountPlan> {
+    let open = signal(false);
+    let trigger = element_ref();
+    let panel = element_ref();
+    let mut stack = PopupStack::new();
+    let id = stack
+        .register(
+            PopupConfig::new("panel")
+                .with_trigger("trigger")
+                .with_initial_focus("panel")
+                .with_focus_restore(FocusRestore::Trigger),
+        )
+        .map_err(|_| MountError::Setup("register the popup"))?;
+    let behavior = Rc::new(RefCell::new(stack));
+    let click_behavior = Rc::clone(&behavior);
+    let key_behavior = Rc::clone(&behavior);
+
+    view! {
+        <view
+            role="main"
+            on:keydown={move |event: &mut KeyEvent| {
+                if event.key() == Key::Escape {
+                    let update = key_behavior.borrow_mut().apply(PopupEvent::Escape);
+                    apply_popup(update, open, panel, trigger);
+                }
+            }}
+        >
+            <button
+                ref={trigger}
+                aria:label="Open popup"
+                on:click={move || {
+                    let update = if open.get() {
+                        click_behavior.borrow_mut().apply(PopupEvent::RequestClose { id })
+                    } else {
+                        click_behavior.borrow_mut().apply(PopupEvent::RequestOpen { id })
+                    };
+                    apply_popup(update, open, panel, trigger);
+                }}
+            >"Open popup"</button>
+            <overlay anchor={trigger} side="bottom" align="start" open={open}>
+                <view class="p-2">
+                    <text-input ref={panel} aria:label="Popup field" />
+                </view>
+            </overlay>
+        </view>
+    }
+}
+
+fn open_popup_host() -> Host {
+    let mut runtime = zenui::Runtime::new();
+    runtime
+        .declare_windows(|catalog| {
+            catalog.window(
+                zenui::WindowSpec::new(MAIN).primary().sized(320, 240),
+                |_| view! { <PopupProbe /> },
+            )?;
+            Ok(())
+        })
+        .expect("declare the popup probe window");
+    Host::open(runtime, HostConfig::hidden()).expect("open the popup probe host")
 }
 
 fn pointer_lparam(point: Point, scale: f32) -> LPARAM {
@@ -3501,4 +3591,55 @@ fn alt_s_activates_the_window_access_key_through_the_message_loop() {
 
     post_sys_key(&host, WM_SYSKEYUP, VK_MENU);
     pump_until(&mut host, |host| access_key_underlines(host) == 0);
+}
+
+/// 场景里是否存在已放置的 overlay 根。
+fn popup_visible(host: &Host) -> bool {
+    host.scene(MAIN).is_some_and(|scene| {
+        scene
+            .elements()
+            .iter()
+            .any(|element| element.tag() == "overlay")
+    })
+}
+
+#[test]
+fn a_popup_opens_on_a_pointer_click_and_escape_restores_focus() {
+    let mut host = open_popup_host();
+    host.render().expect("render the popup probe window");
+    let (trigger, point, scale) = center_of(&host, |element| {
+        matches!(element.visual(), Visual::Button { .. })
+    });
+
+    post_click(&host, point, scale);
+    pump_until(&mut host, popup_visible);
+    let scene = host.scene(MAIN).expect("a rendered scene");
+    let overlay = scene
+        .elements()
+        .iter()
+        .find(|element| element.tag() == "overlay")
+        .expect("the overlay root");
+    assert!(
+        overlay.placement().is_some(),
+        "the opened overlay has a resolved placement"
+    );
+    let field = scene
+        .elements()
+        .iter()
+        .find(|element| element.tag() == "text-input")
+        .map(SceneElement::id)
+        .expect("the panel field");
+    assert_eq!(
+        focused_id(&host),
+        Some(field),
+        "opening moves initial focus into the panel"
+    );
+
+    post_key(&host, VK_ESCAPE);
+    pump_until(&mut host, |host| !popup_visible(host));
+    assert_eq!(
+        focused_id(&host),
+        Some(trigger),
+        "Escape dismisses the popup and restores focus to the trigger"
+    );
 }

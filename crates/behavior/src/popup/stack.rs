@@ -1,0 +1,623 @@
+//! overlay 栈：注册、阶段转换、dismiss 顺序与命令输出。
+
+use crate::kernel::Command;
+
+use super::config::{FocusRestore, PopupConfig, PopupId, PopupOwnership};
+use super::event::{DismissReason, PopupChange, PopupEvent};
+
+/// 一个 popup 项的打开阶段。
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub enum PopupPhase {
+    /// 未打开；不参与层叠、外点、Escape 与焦点判定。
+    Closed,
+    /// 已打开并处于进入动画；逻辑上已打开，可被 dismiss。
+    Opening,
+    /// 完全打开。
+    Open,
+    /// 已关闭并处于退出动画；逻辑上已关闭，不再接收 dismiss。
+    Closing,
+}
+
+impl PopupPhase {
+    /// 项逻辑上是否打开：`Opening` 与 `Open` 为真。
+    ///
+    /// 适配器用它决定 overlay 的 `open` 属性、指针命中与可交互性。
+    pub const fn is_open(self) -> bool {
+        matches!(self, Self::Opening | Self::Open)
+    }
+
+    /// 是否完全关闭。
+    pub const fn is_closed(self) -> bool {
+        matches!(self, Self::Closed)
+    }
+
+    /// 是否处于进入或退出动画。
+    pub const fn is_animating(self) -> bool {
+        matches!(self, Self::Opening | Self::Closing)
+    }
+}
+
+/// 一次事件派发的结果。
+#[derive(Clone, Debug, PartialEq)]
+pub struct PopupUpdate<T> {
+    commands: Vec<Command<T>>,
+    changes: Vec<PopupChange>,
+}
+
+impl<T> PopupUpdate<T> {
+    /// 适配器要执行的命令，按产生顺序。
+    ///
+    /// 关闭级联时子项命令先于父项；一次打开或关闭最多产生一条对应的
+    /// `Open`/`Close` 命令。焦点命令位于 `Open` 之后、`Close` 之后。
+    pub fn commands(&self) -> &[Command<T>] {
+        &self.commands
+    }
+
+    /// 状态变化回调，按发生顺序。
+    pub fn changes(&self) -> &[PopupChange] {
+        &self.changes
+    }
+
+    /// 取走命令。
+    pub fn into_commands(self) -> Vec<Command<T>> {
+        self.commands
+    }
+
+    /// 拆出命令与变化。
+    pub fn into_parts(self) -> (Vec<Command<T>>, Vec<PopupChange>) {
+        (self.commands, self.changes)
+    }
+
+    /// 本次派发是否没有命令也没有变化。
+    pub fn is_empty(&self) -> bool {
+        self.commands.is_empty() && self.changes.is_empty()
+    }
+}
+
+/// popup 注册或标识空间失败。
+#[non_exhaustive]
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum PopupError {
+    /// 标识空间耗尽；不回绕到已经使用过的标识。
+    Exhausted,
+    /// 配置的父项没有注册；子项必须先注册父项。
+    UnknownParent(PopupId),
+}
+
+impl std::fmt::Display for PopupError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Exhausted => f.write_str("the popup id space is exhausted"),
+            Self::UnknownParent(id) => write!(f, "popup parent {} is not registered", id.value()),
+        }
+    }
+}
+
+impl std::error::Error for PopupError {}
+
+struct Entry<T> {
+    id: PopupId,
+    config: PopupConfig<T>,
+    phase: PopupPhase,
+    trigger: Option<T>,
+    pending_open: bool,
+    pending_dismiss: Option<DismissReason>,
+}
+
+/// 一个组件拥有的 overlay 栈。
+///
+/// 注册给出稳定 [`PopupId`]；打开顺序就是栈顺序，最上层是最新打开且仍
+/// 逻辑打开的项。父项关系决定级联关闭：父项关闭时先关闭仍在打开的子项。
+/// 模型不持有全局状态，每个组件、每次挂载各有一个栈。
+///
+/// # 示例
+///
+/// ```rust,ignore
+/// let mut stack = PopupStack::new();
+/// let panel = stack.register(
+///     PopupConfig::new(panel_ref)
+///         .with_trigger(trigger_ref)
+///         .with_focus_restore(FocusRestore::Trigger),
+/// )?;
+/// let update = stack.apply(PopupEvent::RequestOpen { id: panel });
+/// for command in update.commands() {
+///     // 适配器把 Open/Close 落到 overlay 的 open 信号，把 Focus 交给元素引用。
+/// }
+/// ```
+pub struct PopupStack<T> {
+    entries: Vec<Entry<T>>,
+    /// 逻辑打开的项，自底向上；只含 `Opening` 与 `Open`。
+    order: Vec<PopupId>,
+    next_id: u64,
+}
+
+impl<T: Clone> PopupStack<T> {
+    /// 创建空栈。
+    pub const fn new() -> Self {
+        Self {
+            entries: Vec::new(),
+            order: Vec::new(),
+            next_id: 1,
+        }
+    }
+
+    /// 注册一个 popup，返回稳定标识。
+    ///
+    /// 父项必须已经注册；父项可以处于关闭状态，但子项只在父项打开时才能
+    /// 打开。注册本身不产生命令。
+    ///
+    /// # Errors
+    ///
+    /// 父项未知返回 [`PopupError::UnknownParent`]；标识空间耗尽返回
+    /// [`PopupError::Exhausted`]。
+    pub fn register(&mut self, config: PopupConfig<T>) -> Result<PopupId, PopupError> {
+        if let Some(parent) = config.parent
+            && self.index_of(parent).is_none()
+        {
+            return Err(PopupError::UnknownParent(parent));
+        }
+        let value = self.next_id;
+        self.next_id = value.checked_add(1).ok_or(PopupError::Exhausted)?;
+        let id = PopupId::new(value);
+        let trigger = config.trigger.clone();
+        self.entries.push(Entry {
+            id,
+            config,
+            phase: PopupPhase::Closed,
+            trigger,
+            pending_open: false,
+            pending_dismiss: None,
+        });
+        Ok(id)
+    }
+
+    /// 注销一个 popup。
+    ///
+    /// 注销是卸载路径：不产生 `Close` 命令，直接移除项并从栈顺序中删除。
+    /// 它的子项保留并把父项清空，之后按根项处理。返回 `false` 表示标识
+    /// 未知或已经注销；旧标识之后一直是 stale。
+    pub fn unregister(&mut self, id: PopupId) -> bool {
+        let Some(index) = self.index_of(id) else {
+            return false;
+        };
+        self.entries.remove(index);
+        self.order.retain(|open| *open != id);
+        for entry in &mut self.entries {
+            if entry.config.parent == Some(id) {
+                entry.config.parent = None;
+            }
+        }
+        true
+    }
+
+    /// 一个 popup 的阶段；未注册或已注销返回 `None`。
+    pub fn state(&self, id: PopupId) -> Option<PopupPhase> {
+        self.entry(id).map(|entry| entry.phase)
+    }
+
+    /// 是否已注册。
+    pub fn is_registered(&self, id: PopupId) -> bool {
+        self.index_of(id).is_some()
+    }
+
+    /// 项是否逻辑打开；未注册或已注销返回 `false`。
+    pub fn is_open(&self, id: PopupId) -> bool {
+        self.state(id).is_some_and(PopupPhase::is_open)
+    }
+
+    /// 逻辑打开的项，自底向上。迭代器返回的是副本，可以边遍历边派发事件。
+    pub fn open_ids(&self) -> impl Iterator<Item = PopupId> + '_ {
+        self.order.iter().copied()
+    }
+
+    /// 最上层逻辑打开的项。
+    pub fn topmost(&self) -> Option<PopupId> {
+        self.order.last().copied()
+    }
+
+    /// 最上层打开的模态项；用于把外点与 Escape 语义对齐 B07 的顶层作用域。
+    pub fn topmost_modal(&self) -> Option<PopupId> {
+        self.order
+            .iter()
+            .rev()
+            .copied()
+            .find(|id| self.entry(*id).is_some_and(|entry| entry.config.modal))
+    }
+
+    /// 是否存在打开的模态项。
+    pub fn has_modal(&self) -> bool {
+        self.topmost_modal().is_some()
+    }
+
+    /// `ancestor` 是否是 `id` 本身或 `id` 的祖先。
+    ///
+    /// 适配器用它把已提交场景的命中或焦点目标映射到最内层打开项之后判断
+    /// 归属；未知标识或断开的父链返回 `false`。
+    pub fn contains(&self, ancestor: PopupId, id: PopupId) -> bool {
+        if self.index_of(id).is_none() {
+            return false;
+        }
+        let mut current = Some(id);
+        while let Some(cursor) = current {
+            if cursor == ancestor {
+                return true;
+            }
+            current = self.parent(cursor);
+        }
+        false
+    }
+
+    /// 父项；未注册或根项返回 `None`。
+    pub fn parent(&self, id: PopupId) -> Option<PopupId> {
+        self.entry(id).and_then(|entry| entry.config.parent)
+    }
+
+    /// 注册配置。
+    pub fn config(&self, id: PopupId) -> Option<&PopupConfig<T>> {
+        self.entry(id).map(|entry| &entry.config)
+    }
+
+    /// 当前保存的 trigger 身份。
+    ///
+    /// `TriggerUnmounted` 之后返回 `None`，即使注册配置里曾声明 trigger；
+    /// 适配器据此避免把焦点恢复交给失效目标。
+    pub fn trigger(&self, id: PopupId) -> Option<&T> {
+        self.entry(id).and_then(|entry| entry.trigger.as_ref())
+    }
+
+    /// 已注册项数。
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    /// 是否没有注册项。
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    /// 派发一个事件并返回命令与变化。
+    ///
+    /// stale 标识、非法阶段转换与没有适用项的全局事件都返回空结果。
+    pub fn apply(&mut self, event: PopupEvent) -> PopupUpdate<T> {
+        let mut update = UpdateBuilder::new();
+        match event {
+            PopupEvent::RequestOpen { id } => {
+                if let Some(index) = self.index_of(id) {
+                    self.request_open_at(index, false, &mut update);
+                }
+            }
+            PopupEvent::RequestClose { id } => {
+                if let Some(index) = self.index_of(id) {
+                    self.dismiss_at(index, DismissReason::Explicit, false, &mut update);
+                }
+            }
+            PopupEvent::SetOpen { id, open } => {
+                if let Some(index) = self.index_of(id) {
+                    if open {
+                        self.request_open_at(index, true, &mut update);
+                    } else {
+                        let reason = self.entries[index]
+                            .pending_dismiss
+                            .take()
+                            .unwrap_or(DismissReason::Explicit);
+                        if self.entries[index].phase.is_open() {
+                            self.commit_close_at(index, reason, true, &mut update);
+                        } else {
+                            self.entries[index].pending_open = false;
+                        }
+                    }
+                }
+            }
+            PopupEvent::SetDisabled { id, disabled } => {
+                if let Some(entry) = self.entry_mut(id) {
+                    entry.config.disabled = disabled;
+                }
+            }
+            PopupEvent::SetModal { id, modal } => {
+                if let Some(entry) = self.entry_mut(id) {
+                    entry.config.modal = modal;
+                }
+            }
+            PopupEvent::Escape => {
+                if let Some(top) = self.topmost()
+                    && let Some(index) = self.index_of(top)
+                    && self.entries[index].config.dismiss_on_escape
+                {
+                    // 只有最上层响应；策略关闭时事件被消费，不向下穿透。
+                    self.dismiss_at(index, DismissReason::Escape, false, &mut update);
+                }
+            }
+            PopupEvent::OutsidePress { hit } => self.outside_press(hit, &mut update),
+            PopupEvent::FocusChanged { to } => self.focus_changed(to, &mut update),
+            PopupEvent::AnchorVisibility { id, visible } => {
+                if !visible
+                    && let Some(index) = self.index_of(id)
+                    && self.entries[index].phase.is_open()
+                    && self.entries[index].config.dismiss_on_anchor_hidden
+                {
+                    self.dismiss_at(index, DismissReason::AnchorHidden, true, &mut update);
+                }
+            }
+            PopupEvent::AnchorLost { id } => {
+                if let Some(index) = self.index_of(id) {
+                    self.dismiss_at(index, DismissReason::AnchorLost, true, &mut update);
+                }
+            }
+            PopupEvent::TriggerUnmounted { id } => {
+                if let Some(index) = self.index_of(id) {
+                    self.entries[index].trigger = None;
+                    if self.entries[index].config.close_on_trigger_unmount {
+                        self.dismiss_at(index, DismissReason::TriggerUnmounted, true, &mut update);
+                    }
+                }
+            }
+            PopupEvent::EnterFinished { id } => {
+                if let Some(entry) = self.entry_mut(id)
+                    && entry.phase == PopupPhase::Opening
+                {
+                    entry.phase = PopupPhase::Open;
+                }
+            }
+            PopupEvent::ExitFinished { id } => {
+                if let Some(entry) = self.entry_mut(id)
+                    && entry.phase == PopupPhase::Closing
+                {
+                    entry.phase = PopupPhase::Closed;
+                }
+            }
+            PopupEvent::WindowHidden => {
+                let targets: Vec<usize> = self
+                    .order
+                    .iter()
+                    .rev()
+                    .filter_map(|id| self.index_of(*id))
+                    .filter(|index| self.entries[*index].config.close_on_window_hide)
+                    .collect();
+                for index in targets {
+                    self.dismiss_at(index, DismissReason::WindowHidden, true, &mut update);
+                }
+                // 隐藏窗口不再调度帧，退出动画没有完成事件；逻辑关闭已经
+                // 提交，阶段直接收尾，避免重新显示后停留在 Closing。
+                for entry in &mut self.entries {
+                    if entry.phase == PopupPhase::Closing {
+                        entry.phase = PopupPhase::Closed;
+                    }
+                }
+            }
+            PopupEvent::WindowClosed => self.window_closed(&mut update),
+        }
+        update.finish()
+    }
+
+    /// 打开或幂等保持：`commit` 为真表示 `SetOpen(true)` 的权威提交。
+    fn request_open_at(&mut self, index: usize, commit: bool, update: &mut UpdateBuilder<T>) {
+        let id = self.entries[index].id;
+        if self.entries[index].phase.is_open() {
+            if commit {
+                // 父级明确要求保持打开时撤销尚未同步的关闭提案。
+                self.entries[index].pending_dismiss = None;
+                self.entries[index].pending_open = false;
+            }
+            return;
+        }
+        let parent_open = self.entries[index]
+            .config
+            .parent
+            .is_none_or(|parent| self.is_open(parent));
+        if !parent_open {
+            return;
+        }
+        if self.entries[index].config.disabled && !commit {
+            return;
+        }
+        if self.entries[index].config.ownership == PopupOwnership::Controlled && !commit {
+            if !self.entries[index].pending_open {
+                self.entries[index].pending_open = true;
+                update.changes.push(PopupChange::OpenRequested { id });
+            }
+            return;
+        }
+        let phase = if self.entries[index].config.enter_motion {
+            PopupPhase::Opening
+        } else {
+            PopupPhase::Open
+        };
+        let target = self.entries[index].config.target.clone();
+        let initial_focus = self.entries[index].config.initial_focus.clone();
+        self.entries[index].phase = phase;
+        self.entries[index].pending_open = false;
+        self.entries[index].pending_dismiss = None;
+        self.order.push(id);
+        update.commands.push(Command::Open(target));
+        if let Some(focus) = initial_focus {
+            update.commands.push(Command::Focus(focus));
+        }
+        update.changes.push(PopupChange::Opened { id });
+    }
+
+    /// 关闭意图：受控模式下提案，否则提交。
+    fn dismiss_at(
+        &mut self,
+        index: usize,
+        reason: DismissReason,
+        force: bool,
+        update: &mut UpdateBuilder<T>,
+    ) {
+        if !self.entries[index].phase.is_open() {
+            return;
+        }
+        if !force && self.entries[index].config.ownership == PopupOwnership::Controlled {
+            self.propose_at(index, reason, update);
+            return;
+        }
+        self.commit_close_at(index, reason, true, update);
+    }
+
+    /// 记录受控关闭提案；只保留最强原因，避免重复回调。
+    fn propose_at(&mut self, index: usize, reason: DismissReason, update: &mut UpdateBuilder<T>) {
+        if let Some(previous) = self.entries[index].pending_dismiss
+            && previous.priority() >= reason.priority()
+        {
+            return;
+        }
+        let id = self.entries[index].id;
+        self.entries[index].pending_dismiss = Some(reason);
+        update
+            .changes
+            .push(PopupChange::DismissRequested { id, reason });
+    }
+
+    /// 提交关闭：先关闭仍在打开的子项，再关闭自身。
+    fn commit_close_at(
+        &mut self,
+        index: usize,
+        reason: DismissReason,
+        restore: bool,
+        update: &mut UpdateBuilder<T>,
+    ) {
+        if !self.entries[index].phase.is_open() {
+            return;
+        }
+        let id = self.entries[index].id;
+        let descendants: Vec<PopupId> = self
+            .order
+            .iter()
+            .rev()
+            .copied()
+            .filter(|other| *other != id && self.contains(id, *other))
+            .collect();
+        for descendant in descendants {
+            if let Some(index) = self.index_of(descendant) {
+                // 级联关闭不恢复子项焦点：父项关闭会接管最终焦点。
+                self.commit_close_at(index, reason, false, update);
+            }
+        }
+        if !self.entries[index].phase.is_open() {
+            return;
+        }
+        let target = self.entries[index].config.target.clone();
+        let exit_motion = self.entries[index].config.exit_motion;
+        let restores = restore
+            && self.entries[index].config.focus_restore == FocusRestore::Trigger
+            && reason.restores_focus();
+        let trigger = self.entries[index].trigger.clone();
+        self.entries[index].phase = if exit_motion {
+            PopupPhase::Closing
+        } else {
+            PopupPhase::Closed
+        };
+        self.entries[index].pending_open = false;
+        self.entries[index].pending_dismiss = None;
+        self.order.retain(|open| *open != id);
+        update.commands.push(Command::Close(target));
+        if restores && let Some(trigger) = trigger {
+            update.commands.push(Command::Focus(trigger));
+        }
+        update.changes.push(PopupChange::Closed { id, reason });
+    }
+
+    /// 外点：最上层向下关闭，命中项之上全部处理，模态项形成屏障。
+    fn outside_press(&mut self, hit: Option<PopupId>, update: &mut UpdateBuilder<T>) {
+        let hit = hit.filter(|id| self.is_open(*id));
+        let mut targets = Vec::new();
+        for id in self.order.iter().rev().copied() {
+            if Some(id) == hit {
+                break;
+            }
+            let Some(index) = self.index_of(id) else {
+                continue;
+            };
+            let entry = &self.entries[index];
+            if entry.config.dismiss_on_outside_press {
+                targets.push(index);
+            }
+            if entry.config.modal {
+                // 模态项即使不允许 backdrop 关闭也是屏障。
+                break;
+            }
+        }
+        for index in targets {
+            self.dismiss_at(index, DismissReason::OutsidePress, false, update);
+        }
+    }
+
+    /// 焦点移动：不在项子树内的打开项按策略关闭。
+    fn focus_changed(&mut self, to: Option<PopupId>, update: &mut UpdateBuilder<T>) {
+        let to = to.filter(|id| self.is_open(*id));
+        let mut targets = Vec::new();
+        for id in self.order.iter().rev().copied() {
+            let inside = to.is_some_and(|to| self.contains(id, to));
+            if inside {
+                continue;
+            }
+            let Some(index) = self.index_of(id) else {
+                continue;
+            };
+            if self.entries[index].config.dismiss_on_focus_loss {
+                targets.push(index);
+            }
+        }
+        for index in targets {
+            self.dismiss_at(index, DismissReason::FocusLost, false, update);
+        }
+    }
+
+    /// 窗口关闭：关闭全部，结束仍在退出的阶段。
+    fn window_closed(&mut self, update: &mut UpdateBuilder<T>) {
+        let targets: Vec<usize> = self
+            .order
+            .iter()
+            .rev()
+            .filter_map(|id| self.index_of(*id))
+            .collect();
+        for index in targets {
+            self.dismiss_at(index, DismissReason::WindowClosed, true, update);
+        }
+        for entry in &mut self.entries {
+            if entry.phase == PopupPhase::Closing {
+                entry.phase = PopupPhase::Closed;
+            }
+            entry.pending_open = false;
+            entry.pending_dismiss = None;
+        }
+    }
+
+    fn entry(&self, id: PopupId) -> Option<&Entry<T>> {
+        self.entries.iter().find(|entry| entry.id == id)
+    }
+
+    fn entry_mut(&mut self, id: PopupId) -> Option<&mut Entry<T>> {
+        self.entries.iter_mut().find(|entry| entry.id == id)
+    }
+
+    fn index_of(&self, id: PopupId) -> Option<usize> {
+        self.entries.iter().position(|entry| entry.id == id)
+    }
+}
+
+impl<T: Clone> Default for PopupStack<T> {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+struct UpdateBuilder<T> {
+    commands: Vec<Command<T>>,
+    changes: Vec<PopupChange>,
+}
+
+impl<T> UpdateBuilder<T> {
+    fn new() -> Self {
+        Self {
+            commands: Vec::new(),
+            changes: Vec::new(),
+        }
+    }
+
+    fn finish(self) -> PopupUpdate<T> {
+        PopupUpdate {
+            commands: self.commands,
+            changes: self.changes,
+        }
+    }
+}
