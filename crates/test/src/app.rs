@@ -1,13 +1,13 @@
 //! 测试应用：唯一持有 `Runtime` 与宿主替身。
 
-use zenui::presentation::{Appearance, PresentationSnapshot};
+use zenui::presentation::{Appearance, NodeId, PresentationSnapshot};
 use zenui::{
     CatalogError, DeliveryReport, FileDialogOutcome, FileDialogRequest, MountError, MountPlan,
     MountResult, Runtime, WindowCatalog, WindowCtx, WindowError,
 };
 use zenui_render::accessibility::{self, AccessibilitySnapshot};
 use zenui_render::{
-    FontAsset, InteractionPaths, Scene, SceneCache, SceneEnv, SceneKey, TextAssets,
+    FontAsset, InteractionPaths, Scene, SceneCache, SceneEnv, SceneKey, ScrollOffset, TextAssets,
 };
 
 use crate::host::TreeId;
@@ -188,12 +188,16 @@ impl TestApp {
         if snapshot.node(node).is_none() {
             return Ok(());
         }
-        let offset = {
+        // 窗口树以 topmost 模态根为显露上界；headless 根树没有窗口作用域，
+        // 与真实宿主的窗口路径共用同一份场景显露计算。
+        let boundary =
+            target.and_then(|window| self.runtime.topmost_modal_root_in(window).ok().flatten());
+        let changes = {
             let scene = self.scene_for(target)?;
-            scene.reveal_offset_for(node)
+            scene.scroll_offsets_to_reveal_within(node, boundary)
         };
-        if let Some(offset) = offset {
-            self.set_scroll(target, offset);
+        for (container, offset) in changes {
+            self.set_container_scroll(target, container, offset);
         }
         Ok(())
     }
@@ -274,9 +278,18 @@ impl TestApp {
             None => (900, 700),
         };
         self.host.ensure_tree(id, width, height);
-        let (viewport, scroll, env_generation) = {
+        let (viewport, scroll, container_offsets, env_generation) = {
             let state = self.host.tree(id).expect("tree state was just ensured");
-            (state.viewport, state.scroll, state.env_generation)
+            (
+                state.viewport,
+                state.scroll,
+                state
+                    .container_offsets
+                    .iter()
+                    .map(|(node, offset)| (*node, *offset))
+                    .collect::<Vec<_>>(),
+                state.env_generation,
+            )
         };
         let key = SceneKey::new(snapshot.revision(), env_generation, 0);
         if self.host.tree(id).and_then(|state| state.scene_key) == Some(key) {
@@ -296,6 +309,7 @@ impl TestApp {
             .with_direction(self.host.direction())
             .with_icons(self.host.icons().clone())
             .with_scroll_offset(scroll)
+            .with_scroll_offsets(container_offsets)
             .with_text_scale_percent(preferences.text_scale_percent())
             .with_high_contrast(preferences.high_contrast())
             .with_env_generation(env_generation)
@@ -322,6 +336,33 @@ impl TestApp {
             &paths,
             cache,
         )?;
+        // 与真实宿主一致：采用场景夹取后的每容器偏移，并丢弃已不在场景中
+        // 的条目。值变化推进环境代际，让下一次缓存键跟随实际偏移。
+        let live: Vec<(NodeId, ScrollOffset)> = scene
+            .scroll_containers()
+            .iter()
+            .filter_map(|container| container.node().map(|node| (node, container.offset())))
+            .collect();
+        let mut adopted = false;
+        state
+            .container_offsets
+            .retain(|node, _| live.iter().any(|(candidate, _)| candidate == node));
+        for (node, offset) in live {
+            match state.container_offsets.get_mut(&node) {
+                Some(previous) if *previous != offset => {
+                    *previous = offset;
+                    adopted = true;
+                }
+                None if offset != ScrollOffset::ZERO => {
+                    state.container_offsets.insert(node, offset);
+                    adopted = true;
+                }
+                _ => {}
+            }
+        }
+        if adopted {
+            state.env_generation += 1;
+        }
         state.scene_key = Some(key);
         state.scene = Some(scene);
         Ok(self
@@ -387,6 +428,28 @@ impl TestApp {
         let state = self.host.tree_state(id);
         if state.scroll != offset {
             state.scroll = offset;
+            state.env_generation += 1;
+        }
+    }
+
+    /// 写入一个元素滚动容器的呈现偏移；`None` 复用窗口根路径。
+    pub(crate) fn set_container_scroll(
+        &mut self,
+        target: Option<WindowCtx>,
+        container: Option<NodeId>,
+        offset: ScrollOffset,
+    ) {
+        let Some(container) = container else {
+            self.set_scroll(target, offset.y());
+            return;
+        };
+        let id = match target {
+            Some(window) => TreeId::window(window),
+            None => TreeId::root(),
+        };
+        let state = self.host.tree_state(id);
+        if state.container_offsets.get(&container).copied() != Some(offset) {
+            state.container_offsets.insert(container, offset);
             state.env_generation += 1;
         }
     }

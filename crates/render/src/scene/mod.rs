@@ -891,24 +891,59 @@ impl Scene {
         chain
     }
 
+    /// 把 `node` 显露到视口内所需的目标矩形。
+    ///
+    /// caret 几何优先；没有 caret 时使用该节点非折叠 selection 装饰的并集；
+    /// 两者都没有时使用元素未裁剪的边框盒。目标矩形是场景坐标，已按当前
+    /// 偏移平移；越界与夹取由 [`Scene::scroll_offsets_to_reveal`] 负责。
+    pub fn reveal_rect_for(&self, node: NodeId) -> Option<Rect> {
+        let element = self.node(node)?;
+        if let Some(caret) = self.caret(node) {
+            return Some(caret);
+        }
+        let mut selection: Option<Rect> = None;
+        for decoration in self.decorations.iter().filter(|decoration| {
+            decoration.node == node && decoration.kind == DecorationKind::Selection
+        }) {
+            selection =
+                Some(selection.map_or(decoration.rect, |rect| union_rect(rect, decoration.rect)));
+        }
+        Some(selection.unwrap_or_else(|| element.rect()))
+    }
+
     /// 把 `node` 逐层显露到最近的可滚动祖先所需的偏移变化，由内到外。
     ///
-    /// 只返回实际改变偏移的项；窗口根只做垂直显露。目标矩形使用未裁剪的
-    /// 边框盒，内层调整后的几何会继续影响外层判断。内容范围夹取后的残余
-    /// 位移被接受（最多夹到端点）。
+    /// 目标矩形由 [`Scene::reveal_rect_for`] 选择：caret 优先于 selection，
+    /// selection 优先于元素边框盒。只返回实际改变偏移的项；窗口根只做垂直
+    /// 显露。内层调整后的几何会继续影响外层判断，内容范围夹取后的残余位移
+    /// 被接受（最多夹到端点）。
     pub fn scroll_offsets_to_reveal(&self, node: NodeId) -> Vec<(Option<NodeId>, ScrollOffset)> {
+        self.scroll_offsets_to_reveal_within(node, None)
+    }
+
+    /// 与 [`Scene::scroll_offsets_to_reveal`] 相同，但容器链停在 `boundary`。
+    ///
+    /// 目标是 `boundary` 自身或其后代时，显露只滚动它内部的可滚动容器，
+    /// 不触碰它的祖先与窗口根；目标不在 `boundary` 子树内时返回空，与背景
+    /// inert 的显式滚动请求一致。`None` 保持 overlay 层边界：层内元素不
+    /// 显露到页面容器。
+    pub fn scroll_offsets_to_reveal_within(
+        &self,
+        node: NodeId,
+        boundary: Option<NodeId>,
+    ) -> Vec<(Option<NodeId>, ScrollOffset)> {
         let Some(element) = self.node(node) else {
             return Vec::new();
         };
+        let mut rect = self.reveal_rect_for(node).unwrap_or_else(|| element.rect());
         let overlay = element.layer() == SceneLayer::Overlay;
-        let mut rect = element.rect();
         let mut changes = Vec::new();
         let mut current = element.parent();
         while let Some(id) = current {
             let Some(parent) = self.node(id) else {
                 break;
             };
-            if overlay && parent.layer() != SceneLayer::Overlay {
+            if boundary.is_none() && overlay && parent.layer() != SceneLayer::Overlay {
                 // 与滚轮链同一条 overlay 边界：层内元素不显露到页面容器。
                 break;
             }
@@ -926,7 +961,15 @@ impl Scene {
                     );
                 }
             }
+            if boundary == Some(id) {
+                // 模态作用域根是显露的上界：背景容器与窗口根不参与滚动。
+                return changes;
+            }
             current = parent.parent();
+        }
+        if boundary.is_some() {
+            // 目标不在边界子树内：背景 inert，显式显露不改变任何偏移。
+            return Vec::new();
         }
         if !overlay && let Some(container) = self.scroll_container(None) {
             let next = reveal_container(container, rect);
@@ -1069,21 +1112,6 @@ impl Scene {
             .find(|decoration| decoration.node == node && decoration.kind == DecorationKind::Caret)
             .map(|decoration| decoration.rect)
     }
-
-    /// 让节点进入视口所需的新偏移；不需要移动时返回 `None`。
-    ///
-    /// caret 几何优先于元素边框，只做垂直移动并夹到 `[0, max]`（ADR-0010）。
-    /// 返回的偏移已按当前内容范围夹取。
-    pub fn reveal_offset_for(&self, node: NodeId) -> Option<i32> {
-        let element = self.node(node)?;
-        let rect = self.caret(node).unwrap_or_else(|| element.rect());
-        reveal_offset(
-            self.viewport.height(),
-            rect,
-            self.scroll_offset,
-            self.max_scroll_offset,
-        )
-    }
 }
 
 /// 两个矩形的交集；没有正面积交集时返回零面积矩形。
@@ -1095,34 +1123,45 @@ fn intersect_rect(left: Rect, right: Rect) -> Rect {
     Rect::new(x, y, width, height)
 }
 
+/// 两个矩形的并集。
+fn union_rect(left: Rect, right: Rect) -> Rect {
+    let x = left.x.min(right.x);
+    let y = left.y.min(right.y);
+    Rect::new(
+        x,
+        y,
+        left.right().max(right.right()) - x,
+        left.bottom().max(right.bottom()) - y,
+    )
+}
+
 /// 一个容器对目标矩形的显露落点：逐轴最小移动并夹到内容范围。
 fn reveal_container(container: &ScrollContainer, rect: Rect) -> ScrollContainer {
+    let padding = container.padding_box();
     let mut offset = container.offset();
     if container.accepts_vertical() {
-        let padding = container.padding_box();
-        let delta = if rect.y < padding.y {
-            rect.y.floor() as i32 - padding.y.floor() as i32
-        } else if rect.bottom() > padding.bottom() {
-            (rect.bottom() - padding.bottom()).ceil() as i32
-        } else {
-            0
-        };
         offset = ScrollOffset::new(
             offset.x(),
-            container.clamp_axis(ScrollAxis::Vertical, offset.y() + delta),
+            reveal_axis(
+                offset.y(),
+                container.max_offset().y(),
+                padding.y,
+                padding.bottom(),
+                rect.y,
+                rect.bottom(),
+            ),
         );
     }
     if container.accepts_horizontal() {
-        let padding = container.padding_box();
-        let delta = if rect.x < padding.x {
-            rect.x.floor() as i32 - padding.x.floor() as i32
-        } else if rect.right() > padding.right() {
-            (rect.right() - padding.right()).ceil() as i32
-        } else {
-            0
-        };
         offset = ScrollOffset::new(
-            container.clamp_axis(ScrollAxis::Horizontal, offset.x() + delta),
+            reveal_axis(
+                offset.x(),
+                container.max_offset().x(),
+                padding.x,
+                padding.right(),
+                rect.x,
+                rect.right(),
+            ),
             offset.y(),
         );
     }
@@ -1139,6 +1178,19 @@ fn reveal_container(container: &ScrollContainer, rect: Rect) -> ScrollContainer 
         container.scrollbar_width(),
         container.layer(),
     )
+}
+
+/// 单轴显露：目标在起点之前时对齐顶端（顶部优先），越过终点时对齐末端，
+/// 分数几何向视口外取整，结果夹到 `[0, max]`。
+fn reveal_axis(offset: i32, max: i32, start: f32, end: f32, rect_start: f32, rect_end: f32) -> i32 {
+    let delta = if rect_start < start {
+        rect_start.floor() as i32 - start.floor() as i32
+    } else if rect_end > end {
+        (rect_end - end).ceil() as i32
+    } else {
+        0
+    };
+    offset.saturating_add(delta).clamp(0, max)
 }
 
 /// ADR-0011 的行窗口公式：视口顶端所在行与覆盖视口内完整/部分行的数量。
@@ -1160,19 +1212,6 @@ fn row_window_for(band: SceneRowBand, offset: f32, viewport_height: f32) -> Opti
     } else {
         (first, 1)
     })
-}
-
-/// ADR-0010 的显露规则：顶部优先，只做垂直移动，夹到 `[0, max]`。
-fn reveal_offset(viewport_height: f32, rect: Rect, applied: i32, max: i32) -> Option<i32> {
-    let delta = if rect.y < 0.0 {
-        rect.y.floor() as i32
-    } else if rect.bottom() > viewport_height {
-        (rect.bottom() - viewport_height).ceil() as i32
-    } else {
-        return None;
-    };
-    let target = applied.saturating_add(delta).clamp(0, max);
-    (target != applied).then_some(target)
 }
 
 /// 把显示文本的字符偏移换算回编辑器 value 的字符偏移。
@@ -1237,8 +1276,7 @@ fn byte_at(value: &str, char_offset: usize) -> usize {
 
 #[cfg(test)]
 mod tests {
-    use super::{SceneRowBand, reveal_offset, row_window_for};
-    use crate::Rect;
+    use super::{SceneRowBand, reveal_axis, row_window_for};
 
     fn make_band(top: f32, row_height: f32, total_rows: usize) -> SceneRowBand {
         SceneRowBand {
@@ -1267,48 +1305,25 @@ mod tests {
     }
 
     #[test]
-    fn reveal_offsets_are_minimal_vertical_moves() {
-        // Above the viewport: add the (floored) top.
-        assert_eq!(
-            reveal_offset(700.0, Rect::new(0.0, -50.0, 100.0, 20.0), 100, 1000),
-            Some(50)
-        );
+    fn reveal_offsets_are_minimal_axis_moves() {
+        // Above the viewport: align the (floored) top.
+        assert_eq!(reveal_axis(100, 1000, 0.0, 700.0, -50.0, -30.0), 50);
         // Below: add the ceiling of the overflow.
-        assert_eq!(
-            reveal_offset(700.0, Rect::new(0.0, 690.0, 100.0, 20.0), 100, 1000),
-            Some(110)
-        );
+        assert_eq!(reveal_axis(100, 1000, 0.0, 700.0, 690.0, 710.0), 110);
         // Fully visible: no movement.
-        assert_eq!(
-            reveal_offset(700.0, Rect::new(0.0, 10.0, 100.0, 20.0), 100, 1000),
-            None
-        );
+        assert_eq!(reveal_axis(100, 1000, 0.0, 700.0, 10.0, 30.0), 100);
         // Taller than the viewport: the top edge wins.
-        assert_eq!(
-            reveal_offset(700.0, Rect::new(0.0, -50.0, 100.0, 900.0), 100, 1000),
-            Some(50)
-        );
+        assert_eq!(reveal_axis(100, 1000, 0.0, 700.0, -50.0, 850.0), 50);
         // Clamped at both ends.
-        assert_eq!(
-            reveal_offset(700.0, Rect::new(0.0, -50.0, 100.0, 20.0), 10, 1000),
-            Some(0)
-        );
-        assert_eq!(
-            reveal_offset(700.0, Rect::new(0.0, -50.0, 100.0, 20.0), 0, 1000),
-            None
-        );
-        assert_eq!(
-            reveal_offset(700.0, Rect::new(0.0, 690.0, 100.0, 20.0), 1000, 1000),
-            None
-        );
+        assert_eq!(reveal_axis(10, 1000, 0.0, 700.0, -50.0, -30.0), 0);
+        assert_eq!(reveal_axis(0, 1000, 0.0, 700.0, -50.0, -30.0), 0);
+        assert_eq!(reveal_axis(1000, 1000, 0.0, 700.0, 690.0, 710.0), 1000);
         // Fractional geometry rounds away from the viewport edge.
-        assert_eq!(
-            reveal_offset(700.0, Rect::new(0.0, -49.5, 100.0, 20.0), 100, 1000),
-            Some(50)
-        );
-        assert_eq!(
-            reveal_offset(700.0, Rect::new(0.0, 699.5, 100.0, 1.0), 100, 1000),
-            Some(101)
-        );
+        assert_eq!(reveal_axis(100, 1000, 0.0, 700.0, -49.5, -29.5), 50);
+        assert_eq!(reveal_axis(100, 1000, 0.0, 700.0, 699.5, 700.5), 101);
+        // The same rule applies to a horizontally scrolled container.
+        assert_eq!(reveal_axis(0, 400, 20.0, 120.0, 20.0, 100.0), 0);
+        assert_eq!(reveal_axis(0, 400, 20.0, 120.0, 200.0, 300.0), 180);
+        assert_eq!(reveal_axis(200, 400, 20.0, 120.0, 0.0, 60.0), 180);
     }
 }

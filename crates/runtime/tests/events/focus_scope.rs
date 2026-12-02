@@ -345,12 +345,17 @@ fn nested_scopes_lock_traversal_to_the_topmost_and_restore_in_order() {
         Ok(())
     })
     .expect("declare the nested window");
-    app.show("main").expect("show the nested window");
+    let window = app.show("main").expect("show the nested window");
 
     let launch = label_id(&app, "launch");
     app.focus_node(launch).expect("focus launch");
     enter(&mut app, launch);
     assert_eq!(focused_label(&app).as_deref(), Some("outer-first"));
+    assert_eq!(
+        app.topmost_modal_root_in(window).expect("the outer scope"),
+        Some(label_id(&app, "outer-dialog")),
+        "the outer dialog is the topmost root while it is the only scope"
+    );
 
     let outer_first = label_id(&app, "outer-first");
     tab(&mut app, outer_first, false);
@@ -361,6 +366,11 @@ fn nested_scopes_lock_traversal_to_the_topmost_and_restore_in_order() {
         focused_label(&app).as_deref(),
         Some("inner-first"),
         "the inner modal takes focus"
+    );
+    assert_eq!(
+        app.topmost_modal_root_in(window).expect("the inner scope"),
+        Some(label_id(&app, "inner-dialog")),
+        "nested scopes expose the last opened root to host reveal"
     );
 
     let inner_first = label_id(&app, "inner-first");

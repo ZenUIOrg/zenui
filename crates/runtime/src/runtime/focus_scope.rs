@@ -324,6 +324,19 @@ impl Runtime {
     /// 窗口属于另一个 runtime 或 activation 已失效时返回对应
     /// [`WindowError`]；隐藏窗口仍返回 `Ok(false)`。
     pub fn has_modal_scope_in(&self, window: WindowCtx) -> Result<bool, WindowError> {
+        Ok(self.topmost_modal_root_in(window)?.is_some())
+    }
+
+    /// 指定窗口的 topmost 模态作用域根；没有活动作用域时返回 `None`。
+    ///
+    /// 模态可以嵌套，返回的是最后一个打开的作用域根。宿主显露把它作为
+    /// 容器链的上界，背景目标因此不会滚动页面容器。
+    ///
+    /// # Errors
+    ///
+    /// 窗口属于另一个 runtime 或 activation 已失效时返回对应
+    /// [`WindowError`]。
+    pub fn topmost_modal_root_in(&self, window: WindowCtx) -> Result<Option<NodeId>, WindowError> {
         let state = self.state.borrow();
         if window.runtime != state.id {
             return Err(WindowError::WrongRuntime);
@@ -333,7 +346,7 @@ impl Runtime {
         }
         Ok(state
             .topmost_modal_root(TreeSlot::Window(window.key))
-            .is_some())
+            .map(|(_, id)| id))
     }
 
     /// keydown 默认是否应阻止宿主的窗口级滚动。

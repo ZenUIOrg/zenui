@@ -14,8 +14,8 @@ use zenui_presentation::{
 };
 use zenui_render::accessibility;
 use zenui_render::{
-    Direction, IconPoint, InteractionPaths, PaintCache, Point, Rect, Scene, SceneCache, SceneEnv,
-    ScrollAxis, ScrollOffset, Viewport,
+    DecorationKind, Direction, IconPoint, InteractionPaths, PaintCache, Point, Rect, Scene,
+    SceneCache, SceneEnv, ScrollAxis, ScrollOffset, Viewport,
 };
 
 fn viewport() -> Viewport {
@@ -775,4 +775,439 @@ fn accessibility_reads_per_container_geometry_and_clipped_bounds() {
         "UIA bounds are the clipped result"
     );
     assert!(!content_node.offscreen());
+}
+
+/// 一个文本输入叶节点；caret 与 selection 用字符偏移表达。
+fn text_input(
+    slot: u32,
+    label: &'static str,
+    value: &str,
+    caret: usize,
+    selection: Option<(usize, usize)>,
+    styles: Vec<StyleDeclaration>,
+) -> SnapshotNode {
+    SnapshotNode::Element(SnapshotElement::new(
+        node(slot),
+        "text-input",
+        vec![SnapshotAttr::new(
+            "value",
+            SnapshotValue::Text(value.to_owned()),
+        )],
+        {
+            let mut all = classes("absolute");
+            all.extend(styles);
+            Cow::Owned(all)
+        },
+        Some(TextEditState::new(caret, caret, selection, None, None)),
+        semantics(label),
+        Vec::new(),
+    ))
+}
+
+fn focused_snapshot(
+    revision: u64,
+    focus: NodeId,
+    roots: Vec<SnapshotNode>,
+) -> PresentationSnapshot {
+    PresentationSnapshot::new(roots, Some(focus), Appearance::Light, Vec::new(), revision)
+}
+
+fn build_scaled(
+    offsets: Vec<(NodeId, ScrollOffset)>,
+    snapshot: &PresentationSnapshot,
+    scale: f32,
+) -> Scene {
+    let viewport = Viewport::new(600.0, 400.0, scale).expect("viewport");
+    let env = SceneEnv::default().with_scroll_offsets(offsets);
+    Scene::build_with(snapshot, viewport, &env, &InteractionPaths::default()).expect("scene")
+}
+
+/// caret 是显露目标：元素盒溢出容器时只移动 caret 需要的距离。
+#[test]
+fn reveal_prefers_the_caret_over_the_element_box() {
+    let container = node(100);
+    let input = node(101);
+    let snapshot = focused_snapshot(
+        1,
+        input,
+        vec![page(vec![scroll_box(
+            100,
+            "overflow-y-auto",
+            300.0,
+            100.0,
+            vec![text_input(
+                101,
+                "draft",
+                "abcd",
+                2,
+                None,
+                vec![
+                    points(Property::InsetLeft, 0),
+                    points(Property::InsetTop, 0),
+                    width(200.0),
+                    height(200.0),
+                    points(Property::PaddingTop, 150),
+                ],
+            )],
+        )])],
+    );
+    let scene = build(&snapshot);
+    let caret = scene
+        .caret(input)
+        .expect("the shaped focused input has a caret");
+    assert_eq!(
+        scene.reveal_rect_for(input),
+        Some(caret),
+        "caret geometry wins over the element border box"
+    );
+    let element = scene.node(input).expect("input").rect();
+    assert!(
+        element.bottom() > 100.0,
+        "the element box overflows the container while the caret target is separate"
+    );
+    let changes = scene.scroll_offsets_to_reveal(input);
+    let caret_delta = (caret.bottom() - 100.0).ceil() as i32;
+    assert_eq!(
+        changes,
+        vec![(Some(container), ScrollOffset::new(0, caret_delta))],
+        "the container moves just enough to reveal the caret"
+    );
+    assert!(
+        caret_delta < (element.bottom() - 100.0).ceil() as i32,
+        "the caret target needs less movement than the whole element box"
+    );
+}
+
+/// 文本缩放放大 caret 几何；显露跟随缩放后的 caret，不读固定行高。
+#[test]
+fn caret_reveal_follows_text_scaling() {
+    let container = node(102);
+    let input = node(103);
+    let snapshot = focused_snapshot(
+        1,
+        input,
+        vec![page(vec![scroll_box(
+            102,
+            "overflow-y-auto",
+            300.0,
+            100.0,
+            vec![text_input(
+                103,
+                "draft",
+                "abcd",
+                2,
+                None,
+                vec![
+                    points(Property::InsetLeft, 0),
+                    points(Property::InsetTop, 0),
+                    width(200.0),
+                    height(200.0),
+                    points(Property::PaddingTop, 150),
+                ],
+            )],
+        )])],
+    );
+    let env = SceneEnv::default().with_text_scale_percent(150);
+    let scene = Scene::build_with(&snapshot, viewport(), &env, &InteractionPaths::default())
+        .expect("scaled scene");
+    let caret = scene.caret(input).expect("the scaled caret is shaped");
+    let metrics = *scene.scroll_container(Some(container)).expect("container");
+    let expected = ((caret.bottom() - metrics.padding_box().bottom()).ceil() as i32)
+        .clamp(0, metrics.max_offset().y());
+    assert!(expected > 0, "the scaled caret starts below the viewport");
+    assert_eq!(
+        scene.scroll_offsets_to_reveal(input),
+        vec![(Some(container), ScrollOffset::new(0, expected))],
+        "the reveal uses the scaled caret geometry"
+    );
+}
+
+/// 没有 caret 时，非折叠 selection 的并集是显露目标。
+#[test]
+fn reveal_prefers_the_selection_union_when_no_caret_exists() {
+    let container = node(110);
+    let input = node(111);
+    let snapshot = scene_snapshot(
+        1,
+        vec![page(vec![scroll_box(
+            110,
+            "overflow-y-auto",
+            300.0,
+            100.0,
+            vec![text_input(
+                111,
+                "draft",
+                "abcd",
+                2,
+                Some((0, 2)),
+                vec![
+                    points(Property::InsetLeft, 0),
+                    points(Property::InsetTop, 0),
+                    width(200.0),
+                    height(200.0),
+                    points(Property::PaddingTop, 150),
+                ],
+            )],
+        )])],
+    );
+    let scene = build(&snapshot);
+    assert!(
+        scene.caret(input).is_none(),
+        "an unfocused input publishes no caret"
+    );
+    let mut expected: Option<Rect> = None;
+    for decoration in scene.decorations().iter().filter(|decoration| {
+        decoration.node() == input && decoration.kind() == DecorationKind::Selection
+    }) {
+        let rect = decoration.rect();
+        expected = Some(match expected {
+            None => rect,
+            Some(previous) => Rect::new(
+                previous.x.min(rect.x),
+                previous.y.min(rect.y),
+                previous.right().max(rect.right()) - previous.x.min(rect.x),
+                previous.bottom().max(rect.bottom()) - previous.y.min(rect.y),
+            ),
+        });
+    }
+    let selection = expected.expect("the selection decorations exist");
+    assert_ne!(
+        selection,
+        scene.node(input).expect("input").rect(),
+        "the selection target differs from the element box"
+    );
+    assert_eq!(scene.reveal_rect_for(input), Some(selection));
+    let changes = scene.scroll_offsets_to_reveal(input);
+    let delta = (selection.bottom() - 100.0).ceil() as i32;
+    assert_eq!(
+        changes,
+        vec![(Some(container), ScrollOffset::new(0, delta))],
+        "the selection union drives the reveal"
+    );
+
+    // 聚焦后同一个 selection 让位给 caret。
+    let focused = focused_snapshot(
+        2,
+        input,
+        vec![page(vec![scroll_box(
+            110,
+            "overflow-y-auto",
+            300.0,
+            100.0,
+            vec![text_input(
+                111,
+                "draft",
+                "abcd",
+                2,
+                Some((0, 2)),
+                vec![
+                    points(Property::InsetLeft, 0),
+                    points(Property::InsetTop, 0),
+                    width(200.0),
+                    height(200.0),
+                    points(Property::PaddingTop, 150),
+                ],
+            )],
+        )])],
+    );
+    let focused_scene = build(&focused);
+    assert_eq!(
+        focused_scene.reveal_rect_for(input),
+        focused_scene.caret(input),
+        "a focused input always reveals the caret endpoint"
+    );
+}
+
+/// 模态作用域根是容器链的上界；边界外的目标不产生任何显露。
+#[test]
+fn reveal_stops_at_a_boundary_and_ignores_targets_outside_it() {
+    let outer = node(120);
+    let inner = node(121);
+    let inside = node(123);
+    let outside = node(122);
+    let snapshot = scene_snapshot(
+        1,
+        vec![page(vec![
+            abs_child(129, 0, 0, 50.0, 500.0),
+            element(
+                120,
+                "outer",
+                "absolute overflow-y-auto",
+                vec![
+                    points(Property::InsetLeft, 0),
+                    points(Property::InsetTop, 500),
+                    width(300.0),
+                    height(200.0),
+                ],
+                vec![
+                    abs_child(122, 0, 0, 50.0, 400.0),
+                    element(
+                        121,
+                        "inner",
+                        "absolute overflow-y-auto",
+                        vec![
+                            points(Property::InsetLeft, 20),
+                            points(Property::InsetTop, 20),
+                            width(100.0),
+                            height(100.0),
+                        ],
+                        vec![abs_child(123, 0, 0, 100.0, 300.0)],
+                    ),
+                ],
+            ),
+        ])],
+    );
+    let scrolled = build_with(
+        &snapshot,
+        vec![(inner, ScrollOffset::new(0, 50))],
+        Direction::Ltr,
+        Vec::new(),
+    );
+    let unbounded = scrolled.scroll_offsets_to_reveal(inside);
+    assert!(
+        unbounded.iter().any(|(target, _)| *target == Some(outer)),
+        "without a boundary the outer container participates: {unbounded:?}"
+    );
+    assert_eq!(
+        scrolled.scroll_offsets_to_reveal_within(inside, Some(inner)),
+        vec![(Some(inner), ScrollOffset::new(0, 0))],
+        "the modal root caps the chain before the outer container"
+    );
+    let bounded_by_outer: Vec<_> = scrolled
+        .scroll_offsets_to_reveal_within(inside, Some(outer))
+        .into_iter()
+        .map(|(target, _)| target)
+        .collect();
+    assert_eq!(
+        bounded_by_outer,
+        vec![Some(inner), Some(outer)],
+        "a higher boundary includes the containers below it but never the window root"
+    );
+    assert!(
+        scrolled
+            .scroll_offsets_to_reveal_within(outside, Some(inner))
+            .is_empty(),
+        "a background target outside the boundary is inert for reveal"
+    );
+}
+
+/// 水平显露按物理矩形工作，LTR 与 RTL 共享同一组偏移。
+#[test]
+fn reveal_moves_horizontally_in_both_directions_for_both_directions() {
+    let container = node(130);
+    let right = node(131);
+    let left = node(132);
+    let snapshot = scene_snapshot(
+        1,
+        vec![page(vec![scroll_box(
+            130,
+            "overflow-x-auto",
+            200.0,
+            100.0,
+            vec![
+                abs_child(132, 0, 0, 50.0, 50.0),
+                abs_child(131, 300, 0, 50.0, 50.0),
+            ],
+        )])],
+    );
+    for direction in [Direction::Ltr, Direction::Rtl] {
+        let scene = build_with(&snapshot, Vec::new(), direction, Vec::new());
+        assert_eq!(
+            scene.scroll_offsets_to_reveal(right),
+            vec![(Some(container), ScrollOffset::new(150, 0))],
+            "an element beyond the right edge scrolls the container right ({direction:?})"
+        );
+        let scrolled = build_with(
+            &snapshot,
+            vec![(container, ScrollOffset::new(150, 0))],
+            direction,
+            Vec::new(),
+        );
+        assert_eq!(
+            scrolled.scroll_offsets_to_reveal(left),
+            vec![(Some(container), ScrollOffset::new(0, 0))],
+            "an element beyond the left edge scrolls back to zero ({direction:?})"
+        );
+    }
+}
+
+/// overlay 层内的目标不把显露传给页面根。
+#[test]
+fn reveal_does_not_cross_an_overlay_layer_boundary() {
+    let overlay = node(160);
+    let content = node(161);
+    let snapshot = scene_snapshot(
+        1,
+        vec![page(vec![
+            abs_child(162, 0, 0, 100.0, 800.0),
+            element(
+                160,
+                "overlay",
+                "absolute overflow-y-auto",
+                vec![
+                    points(Property::InsetLeft, 0),
+                    points(Property::InsetTop, 300),
+                    width(100.0),
+                    height(100.0),
+                ],
+                vec![abs_child(161, 0, 0, 100.0, 400.0)],
+            ),
+        ])],
+    );
+    let scene = build_with(&snapshot, Vec::new(), Direction::Ltr, vec![overlay]);
+    assert_eq!(
+        scene.scroll_offsets_to_reveal(content),
+        vec![(Some(overlay), ScrollOffset::new(0, 300))],
+        "the overlay container reveals its content without scrolling the page root"
+    );
+}
+
+/// DPI 缩放不改变逻辑显露距离；目标几何本身就是逻辑像素。
+#[test]
+fn reveal_offsets_are_logical_pixels_at_any_viewport_scale() {
+    let container = node(140);
+    let content = node(141);
+    let snapshot = scene_snapshot(
+        1,
+        vec![page(vec![scroll_box(
+            140,
+            "overflow-y-auto",
+            300.0,
+            100.0,
+            vec![abs_child(141, 0, 350, 100.0, 50.0)],
+        )])],
+    );
+    let base = build_with(&snapshot, Vec::new(), Direction::Ltr, Vec::new());
+    let expected = vec![(Some(container), ScrollOffset::new(0, 300))];
+    assert_eq!(base.scroll_offsets_to_reveal(content), expected);
+    let scaled = build_scaled(Vec::new(), &snapshot, 2.0);
+    assert_eq!(
+        scaled.scroll_offsets_to_reveal(content),
+        expected,
+        "a 200% viewport uses the same logical offsets"
+    );
+}
+
+/// 没有可滚动祖先或目标已完全可见时，显露是静默无操作。
+#[test]
+fn reveal_without_a_scrollable_ancestor_changes_nothing() {
+    let clipped = node(150);
+    let hidden = node(151);
+    let snapshot = scene_snapshot(
+        1,
+        vec![page(vec![element(
+            150,
+            "clip",
+            "overflow-hidden",
+            vec![width(300.0), height(100.0)],
+            vec![],
+        )])],
+    );
+    let scene = build(&snapshot);
+    assert!(
+        scene.scroll_container(Some(clipped)).is_none(),
+        "overflow-hidden clips but is not a scroll container"
+    );
+    assert!(scene.scroll_offsets_to_reveal(clipped).is_empty());
+    assert!(scene.scroll_offsets_to_reveal(hidden).is_empty());
 }
