@@ -233,7 +233,7 @@ fn show_requires_when() {
 
 #[test]
 fn components_must_return_a_mount_result() {
-    let error = expand_component(quote! { fn Bad() -> u8 { 0 } }).unwrap_err();
+    let error = expand_component(quote! {}, quote! { fn Bad() -> u8 { 0 } }).unwrap_err();
     assert!(error.to_string().contains("MountResult"));
 }
 
@@ -424,4 +424,95 @@ fn class_errors_mark_the_bad_token_in_the_message() {
     );
     assert!(message.contains("^^^^"), "{message}");
     assert!(message.contains("p-2 nope gap-4"), "{message}");
+}
+
+#[test]
+fn an_explicit_view_root_rewrites_generated_paths() {
+    let expanded = expand(quote! {
+        root = ::zenui_runtime;
+        <view class="p-2" role="main" />
+    })
+    .expect("an explicit root lowers");
+    let tokens = expanded.to_string();
+    assert!(
+        tokens.contains(":: zenui_runtime :: view :: intrinsic_styled_element"),
+        "{tokens}"
+    );
+    assert!(
+        tokens.contains(":: zenui_runtime :: style :: vocabulary :: Intrinsic"),
+        "{tokens}"
+    );
+    assert!(!tokens.contains(":: zenui ::"), "{tokens}");
+}
+
+#[test]
+fn a_malformed_view_root_is_reported_at_its_tokens() {
+    let error = expand(quote! { root = 42; <view /> }).unwrap_err();
+    assert!(
+        error.to_string().contains("`root` expects a path"),
+        "{error}"
+    );
+    let error = expand(quote! { root = ::zenui }).unwrap_err();
+    assert!(error.to_string().contains("must end with `;`"), "{error}");
+}
+
+#[test]
+fn component_accepts_an_explicit_root() {
+    let expanded = expand_component(
+        quote! { root = ::zenui_runtime },
+        quote! {
+            pub fn Probe(value: String) -> MountResult<MountPlan> {
+                view! { <text>{value}</text> }
+            }
+        },
+    )
+    .expect("an explicit component root expands");
+    let tokens = expanded.to_string();
+    assert!(
+        tokens.contains(":: zenui_runtime :: MountResult"),
+        "{tokens}"
+    );
+    assert!(
+        tokens.contains(":: zenui_runtime :: MountError"),
+        "{tokens}"
+    );
+    assert!(!tokens.contains(":: zenui ::"), "{tokens}");
+}
+
+#[test]
+fn component_rejects_unknown_options_and_a_malformed_root() {
+    let error = expand_component(
+        quote! { palette = dark },
+        quote! { fn Probe() -> MountResult<MountPlan> { view! {} } },
+    )
+    .unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("unknown `#[component]` option `palette`"),
+        "{error}"
+    );
+    let error = expand_component(
+        quote! { root = 42 },
+        quote! { fn Probe() -> MountResult<MountPlan> { view! {} } },
+    )
+    .unwrap_err();
+    assert!(
+        error.to_string().contains("`root` expects a path"),
+        "{error}"
+    );
+}
+
+#[test]
+fn component_docs_are_moved_to_the_generated_struct() {
+    let expanded = expand_component(
+        quote! {},
+        quote! {
+            /// A documented probe.
+            pub fn Probe() -> MountResult<MountPlan> { view! {} }
+        },
+    )
+    .expect("a documented component expands");
+    let tokens = expanded.to_string();
+    assert!(tokens.contains("A documented probe"), "{tokens}");
 }

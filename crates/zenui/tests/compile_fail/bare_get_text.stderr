@@ -2,10 +2,10 @@ error[E0277]: the trait bound `String: IntoNode` is not satisfied
  --> tests/compile_fail/bare_get_text.rs:5:52
   |
 5 |     let _: MountResult<MountPlan> = view! { <text>{title.get()}</text> };
-  |                                                    -----^^^^^^
-  |                                                    |
-  |                                                    the trait `IntoNode` is not implemented for `String`
-  |                                                    required by a bound introduced by this call
+  |                                     ---------------^^^^^^^^^^^----------
+  |                                     |              |
+  |                                     |              the trait `IntoNode` is not implemented for `String`
+  |                                     required by a bound introduced by this call
   |
 help: the trait `IntoNode` is implemented for `&str`
  --> $WORKSPACE/crates/view/src/plan.rs

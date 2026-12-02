@@ -1,0 +1,24 @@
+[package]
+name = "zenui-behavior"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+repository.workspace = true
+readme.workspace = true
+rust-version.workspace = true
+description = "Internal ZenUI behavior layer: state machines, typed commands and injected clock"
+
+[dependencies]
+zenui-core.workspace = true
+zenui-presentation.workspace = true
+zenui-runtime.workspace = true
+zenui-style.workspace = true
+zenui-view.workspace = true
+
+[dev-dependencies]
+# 行为测试用同一套宏验证内部宏根；生产代码目前不生成视图。
+zenui-macro.workspace = true
+
+[lints]
+workspace = true

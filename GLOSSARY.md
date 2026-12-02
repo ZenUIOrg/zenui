@@ -49,11 +49,19 @@ _Avoid_: public crates, stable crates
 _Avoid_: extension crates, plugin tier
 
 **Tier 3**:
-实现细节：`zenui-core`、`zenui-view`、`zenui-runtime`，通过 facade 使用，不承诺直接路径或模块稳定（[ADR-0032](docs/adr/0032-public-api-tiers.md)）。
+实现细节：`zenui-core`、`zenui-view`、`zenui-runtime`、`zenui-behavior`、`zenui-ui`，通过 facade 使用，不承诺直接路径或模块稳定（[ARCHITECTURE.md](ARCHITECTURE.md)、[ADR-0055](docs/adr/0055-ui-crate-and-facade.md)）。
 _Avoid_: internal crates, hidden crates
 
+**UI 实现层**:
+内部 crate `zenui-ui`（组件）与 `zenui-behavior`（行为）；组件是平台无关的挂载单元，行为是显式状态机与类型化命令。二者不依赖 renderer、host 或平台 crate，公共规范路径只有 facade 的 `zenui::ui`，行为经 `zenui::ui::behavior` 暴露（[ADR-0055](docs/adr/0055-ui-crate-and-facade.md)）。
+_Avoid_: widget crate, component facade
+
+**Macro root**:
+`view!` 与 `component` 展开时生成的路径前缀；默认是 `::zenui` facade，内部 crate 用 `root = <path>;` 或 `#[component(root = <path>)]` 指向 `::zenui_runtime`，不需要 `extern crate … as zenui` 别名（[facade 规范路径](docs/internals/facade-规范路径.md#宏契约)）。
+_Avoid_: facade alias, extern crate hack
+
 **Canonical path**:
-每个公共类型唯一的文档与导入路径；`zenui` 根、`zenui::model`、`zenui::style`、`zenui::view`、`zenui::presentation` 与 `zenui::prelude` 是全部入口（[facade 规范路径](docs/internals/facade-规范路径.md)、[ADR-0032](docs/adr/0032-public-api-tiers.md)）。
+每个公共类型唯一的文档与导入路径；`zenui` 根、`zenui::model`、`zenui::style`、`zenui::view`、`zenui::presentation`、`zenui::ui` 与 `zenui::prelude` 是全部入口（[facade 规范路径](docs/internals/facade-规范路径.md)、[ADR-0055](docs/adr/0055-ui-crate-and-facade.md)）。
 _Avoid_: public path, re-export path
 
 **Prelude**:

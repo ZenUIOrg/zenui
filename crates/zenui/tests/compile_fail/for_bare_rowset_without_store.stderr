@@ -38,12 +38,16 @@ help: remove these braces
 error[E0277]: `For` needs a store to resolve row data
  --> tests/compile_fail/for_bare_rowset_without_store.rs:5:19
   |
-5 |         <For each={rowset} key={|row: &TodoRow| row.id}>
-  |         -         ^------^
-  |         |         ||
-  |         |         |this tail expression is of type `RowSet`
-  |         |         this row source has no Store handle
-  |         required by a bound introduced by this call
+4 | /     view! {
+5 | |         <For each={rowset} key={|row: &TodoRow| row.id}>
+  | |                   ^------^
+  | |                   ||
+  | |                   |this tail expression is of type `RowSet`
+  | |                   this row source has no Store handle
+6 | |             {|_row: RowView<TodoRow>| view! { <text>"row"</text> }}
+7 | |         </For>
+8 | |     }
+  | |_____- required by a bound introduced by this call
   |
   = help: the trait `IntoForSource` is not implemented for `zenui::prelude::RowSet`
   = note: pass the `store` attribute alongside `each`, or use a `Rows` source that carries its Store

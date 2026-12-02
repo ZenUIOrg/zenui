@@ -1,0 +1,53 @@
+//! ZenUI 的组件层（Tier 3 内部实现 crate）。
+//!
+//! 组件是平台无关的挂载单元：只使用 runtime、view、presentation 与 style 的
+//! 公开契约，不依赖 renderer、host 或平台 crate；呈现仍由快照驱动。公共
+//! 规范路径只有 facade 的 `zenui::ui`，行为层经 `zenui::ui::behavior` 暴露。
+//!
+//! 宏根：内部 crate 用 `#[component(root = ::zenui_runtime)]` 与
+//! `view! { root = ::zenui_runtime; … }` 显式指定根；公共用户省略该配置，
+//! 默认解析 `::zenui` facade。同一套宏不需要 `extern crate … as zenui` 别名。
+
+#![forbid(unsafe_code)]
+#![deny(missing_docs)]
+#![doc(hidden)]
+
+use zenui_macro::{component, view};
+use zenui_runtime::once;
+// 组件签名在展开期被宏改写成配置根下的同名类型；这里的导入只服务源码
+// 签名的可读性，实际解析由宏生成的路径完成。
+#[allow(
+    unused_imports,
+    reason = "the component macro rewrites the signature to the configured macro root"
+)]
+use zenui_view::{MountPlan, MountResult};
+
+pub use zenui_behavior as behavior;
+
+/// 最小的文本组件：把一段文本渲染为 `text` 元素。
+///
+/// 它是组件层与 facade 连通性的证明；带交互与变体的基础组件由组件层
+/// 自身扩展，不把行为写回 facade。
+#[component(root = ::zenui_runtime)]
+pub fn Label(text: impl Into<String>) -> MountResult<MountPlan> {
+    let text = text.into();
+    view! {
+        root = ::zenui_runtime;
+        <text>{once(text)}</text>
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use zenui_runtime::Runtime;
+
+    #[test]
+    fn the_proof_component_mounts_through_the_internal_macro_root() {
+        let mut runtime = Runtime::new();
+        runtime
+            .mount(|| view! { root = ::zenui_runtime; <Label text="label" /> })
+            .expect("mount");
+        assert_eq!(runtime.texts(), vec!["label"]);
+    }
+}

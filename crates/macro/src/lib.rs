@@ -1,10 +1,12 @@
 //! `view!` 与 `component` 的过程宏实现（Tier 1）。
 //!
-//! 宏只依赖 `zenui-style` 的编译期词表，生成 `::zenui::view::*`、
-//! `::zenui::style::*` 与 facade 根类型/函数（`MountPlan`、`MountError`、
-//! `MountResult`、`memo`、`once`）的绝对路径。它不依赖 runtime、view、render、
-//! host 或 facade，也不在展开期执行用户代码；语法错误经 `syn::Error` 变成
-//! 编译错误，不产生运行时常量或全局状态。
+//! 宏只依赖 `zenui-style` 的编译期词表，生成宏根下的 `view::*`、`style::*`
+//! 与根类型/函数（`MountPlan`、`MountError`、`MountResult`、`memo`、`once`）
+//! 的绝对路径。默认宏根是 `::zenui` facade；内部 crate 用 `view! { root =
+//! ::zenui_runtime; … }` 或 `#[component(root = ::zenui_runtime)]` 显式指定
+//! 自己的根，不需要 `extern crate … as zenui` 别名。宏不依赖 runtime、view、
+//! render、host 或 facade，也不在展开期执行用户代码；语法错误经 `syn::Error`
+//! 变成编译错误，不产生运行时常量或全局状态。
 
 #![forbid(unsafe_code)]
 #![deny(missing_docs)]
@@ -15,6 +17,7 @@ use quote::{format_ident, quote, quote_spanned};
 use rstml::node::{
     KVAttributeValue, KeyedAttributeValue, Node, NodeAttribute, NodeBlock, NodeElement,
 };
+use syn::parse::{Parse, ParseStream};
 use syn::{Block, Expr, FnArg, ItemFn, Pat, ReturnType, Stmt, Type, spanned::Spanned};
 use zenui_style::vocabulary::{AttrKey, EventKey, Intrinsic, Role};
 use zenui_style::{Condition, Property, StyleDeclaration, StyleValue};
@@ -29,31 +32,120 @@ pub fn view(input: TokenStream1) -> TokenStream1 {
 
 /// 把带 `#[component]` 的函数展开为挂载入口。
 #[proc_macro_attribute]
-pub fn component(_attribute: TokenStream1, item: TokenStream1) -> TokenStream1 {
-    expand_component(item.into())
+pub fn component(attribute: TokenStream1, item: TokenStream1) -> TokenStream1 {
+    expand_component(attribute.into(), item.into())
         .unwrap_or_else(syn::Error::into_compile_error)
         .into()
 }
 
+/// 公共调用的默认宏根：facade 的绝对路径。
+fn default_root() -> syn::Path {
+    syn::parse_quote!(::zenui)
+}
+
+/// `view!` 的输入：可选的 `root = <path>;` 前缀与模板。
+struct ViewInput {
+    root: syn::Path,
+    nodes: TokenStream,
+}
+
+impl Parse for ViewInput {
+    fn parse(input: ParseStream<'_>) -> syn::Result<Self> {
+        Ok(Self {
+            root: parse_view_root(input)?.unwrap_or_else(default_root),
+            nodes: input.parse()?,
+        })
+    }
+}
+
+/// 解析 `root = <path>;` 前缀；没有前缀时返回 `None`，交给 rstml。
+fn parse_view_root(input: ParseStream<'_>) -> syn::Result<Option<syn::Path>> {
+    if !input.peek(syn::Ident) {
+        return Ok(None);
+    }
+    let fork = input.fork();
+    let ident: syn::Ident = fork.parse()?;
+    if ident != "root" || !fork.peek(syn::Token![=]) {
+        return Ok(None);
+    }
+    let _: syn::Ident = input.parse()?;
+    let _: syn::Token![=] = input.parse()?;
+    let path = input.parse::<syn::Path>().map_err(|error| {
+        syn::Error::new(
+            error.span(),
+            "`root` expects a path, e.g. `root = ::zenui;`",
+        )
+    })?;
+    if !input.peek(syn::Token![;]) {
+        return Err(syn::Error::new(
+            input.span(),
+            "macro root configuration must end with `;` before the view body",
+        ));
+    }
+    input.parse::<syn::Token![;]>()?;
+    Ok(Some(path))
+}
+
+/// `#[component]` 的配置：空属性使用默认根，否则只接受 `root = <path>`。
+struct ComponentOptions {
+    root: syn::Path,
+}
+
+impl Parse for ComponentOptions {
+    fn parse(input: ParseStream<'_>) -> syn::Result<Self> {
+        if input.is_empty() {
+            return Ok(Self {
+                root: default_root(),
+            });
+        }
+        let ident: syn::Ident = input.parse().map_err(|error| {
+            syn::Error::new(error.span(), "`#[component]` options are `root = <path>`")
+        })?;
+        if ident != "root" {
+            return Err(syn::Error::new(
+                ident.span(),
+                format!(
+                    "unknown `#[component]` option `{ident}`; only `root = <path>` is supported"
+                ),
+            ));
+        }
+        if !input.peek(syn::Token![=]) {
+            return Err(syn::Error::new(
+                ident.span(),
+                "`root` expects `root = <path>`",
+            ));
+        }
+        input.parse::<syn::Token![=]>()?;
+        let path = input.parse::<syn::Path>().map_err(|error| {
+            syn::Error::new(error.span(), "`root` expects a path, e.g. `root = ::zenui`")
+        })?;
+        if !input.is_empty() {
+            return Err(input.error("unexpected tokens after `root = <path>`"));
+        }
+        Ok(Self { root: path })
+    }
+}
+
 fn expand(input: TokenStream) -> syn::Result<TokenStream> {
-    let nodes = rstml::parse2(input)?;
+    let ViewInput { root, nodes } = syn::parse2(input)?;
+    let nodes = rstml::parse2(nodes)?;
     let nodes = nodes
         .iter()
-        .map(lower_node)
+        .map(|node| lower_node(node, &root))
         .collect::<syn::Result<Vec<_>>>()?;
     Ok(quote! {
-        ::core::result::Result::Ok(::zenui::view::MountPlan::new(::std::vec![#(#nodes),*]))
+        ::core::result::Result::Ok(#root::view::MountPlan::new(::std::vec![#(#nodes),*]))
     })
 }
 
-fn lower_node(node: &Node) -> syn::Result<TokenStream> {
+fn lower_node(node: &Node, root: &syn::Path) -> syn::Result<TokenStream> {
     match node {
-        Node::Element(element) => lower_element(element),
+        Node::Element(element) => lower_element(element, root),
         Node::Text(text) => {
             let literal = text.value_string();
-            Ok(quote! { ::zenui::view::text_static(#literal) })
+            Ok(quote! { #root::view::text_static(#literal) })
         }
-        Node::Block(NodeBlock::ValidBlock(block)) => lower_block(block),
+        Node::Block(NodeBlock::ValidBlock(block)) => lower_block(block, root),
         other => Err(syn::Error::new_spanned(
             other,
             "view! does not implement comments, doctypes, raw text or dynamic fragments",
@@ -61,7 +153,7 @@ fn lower_node(node: &Node) -> syn::Result<TokenStream> {
     }
 }
 
-fn lower_block(block: &Block) -> syn::Result<TokenStream> {
+fn lower_block(block: &Block, root: &syn::Path) -> syn::Result<TokenStream> {
     let Some(expression) = single_expression(block)? else {
         return Err(syn::Error::new_spanned(
             block,
@@ -71,13 +163,13 @@ fn lower_block(block: &Block) -> syn::Result<TokenStream> {
     match expression {
         Expr::Lit(literal) if matches!(literal.lit, syn::Lit::Str(_)) => {
             Ok(quote_spanned! {literal.span()=>
-                ::zenui::view::text_static(#literal)
+                #root::view::text_static(#literal)
             })
         }
         expression => {
-            let value = data_position(expression)?;
+            let value = data_position(expression, root)?;
             Ok(quote_spanned! {expression.span()=>
-                ::zenui::view::child(#value)
+                #root::view::child(#value)
             })
         }
     }
@@ -93,25 +185,31 @@ fn single_expression(block: &Block) -> syn::Result<Option<&Expr>> {
     Ok(Some(expression))
 }
 
-fn lower_element(element: &NodeElement<rstml::Infallible>) -> syn::Result<TokenStream> {
+fn lower_element(
+    element: &NodeElement<rstml::Infallible>,
+    root: &syn::Path,
+) -> syn::Result<TokenStream> {
     let tag = element.name().to_string();
     match tag.as_str() {
-        "Show" => lower_show(element),
-        "For" => lower_for(element),
-        _ if tag.chars().next().is_some_and(char::is_uppercase) => lower_component(element, &tag),
-        _ => lower_intrinsic(element, &tag),
+        "Show" => lower_show(element, root),
+        "For" => lower_for(element, root),
+        _ if tag.chars().next().is_some_and(char::is_uppercase) => {
+            lower_component(element, &tag, root)
+        }
+        _ => lower_intrinsic(element, &tag, root),
     }
 }
 
 fn lower_intrinsic(
     element: &NodeElement<rstml::Infallible>,
     tag: &str,
+    root: &syn::Path,
 ) -> syn::Result<TokenStream> {
     // 小写标签只有词汇登记里的 intrinsic；`Show`/`For` 与组件已在分派前
     // 处理。未登记标签不再生成场景元素，而是指名报错。
     let intrinsic = Intrinsic::from_name(tag)
         .map_err(|error| syn::Error::new_spanned(element.name(), error.to_string()))?;
-    let intrinsic_tokens = intrinsic_tokens(intrinsic);
+    let intrinsic_tokens = intrinsic_tokens(intrinsic, root);
     let mut attributes = Vec::new();
     let mut element_ref = None;
     let mut styles = Vec::new();
@@ -159,7 +257,7 @@ fn lower_intrinsic(
                     ));
                 }
                 style_names.push(key.clone());
-                inline_styles.push(lower_style(&key, attribute)?);
+                inline_styles.push(lower_style(&key, attribute, root)?);
                 continue;
             }
             if key.starts_with("on:") {
@@ -172,12 +270,12 @@ fn lower_intrinsic(
                 event_names.push(key);
             }
         }
-        attributes.push(lower_attribute(attribute)?);
+        attributes.push(lower_attribute(attribute, root)?);
     }
     let children = element
         .children
         .iter()
-        .map(lower_node)
+        .map(|child| lower_node(child, root))
         .collect::<syn::Result<Vec<_>>>()?;
     // `ref={handle}` 选择带引用的构造器；没有引用时保持原有构造路径。
     let (plain, styled, element_ref) = match element_ref {
@@ -194,16 +292,18 @@ fn lower_intrinsic(
     };
     if styles.is_empty() && inline_styles.is_empty() {
         return Ok(quote! {
-            ::zenui::view::#plain(
+            #root::view::#plain(
                 #intrinsic_tokens #element_ref,
                 ::std::vec![#(#attributes),*],
                 ::std::vec![#(#children),*],
             )
         });
     }
-    let declarations = styles.iter().map(declaration_tokens);
+    let declarations = styles
+        .iter()
+        .map(|declaration| declaration_tokens(declaration, root));
     Ok(quote! {
-        ::zenui::view::#styled(
+        #root::view::#styled(
             #intrinsic_tokens #element_ref,
             ::std::vec![#(#attributes),*],
             const { &[#(#declarations),*] },
@@ -213,8 +313,8 @@ fn lower_intrinsic(
     })
 }
 
-/// intrinsic 枚举值到 facade 路径的 token；展开只引用规范路径。
-fn intrinsic_tokens(intrinsic: Intrinsic) -> TokenStream {
+/// intrinsic 枚举值到宏根路径的 token；展开只引用根下的路径。
+fn intrinsic_tokens(intrinsic: Intrinsic, root: &syn::Path) -> TokenStream {
     let variant = match intrinsic {
         Intrinsic::View => quote! { View },
         Intrinsic::Form => quote! { Form },
@@ -225,11 +325,11 @@ fn intrinsic_tokens(intrinsic: Intrinsic) -> TokenStream {
         Intrinsic::Overlay => quote! { Overlay },
         Intrinsic::Icon => quote! { Icon },
     };
-    quote! { ::zenui::style::vocabulary::Intrinsic::#variant }
+    quote! { #root::style::vocabulary::Intrinsic::#variant }
 }
 
-/// 属性键枚举值到 facade 路径的 token。
-fn attr_key_tokens(key: AttrKey) -> TokenStream {
+/// 属性键枚举值到宏根路径的 token。
+fn attr_key_tokens(key: AttrKey, root: &syn::Path) -> TokenStream {
     let variant = match key {
         AttrKey::Value => quote! { Value },
         AttrKey::Checked => quote! { Checked },
@@ -266,11 +366,15 @@ fn attr_key_tokens(key: AttrKey) -> TokenStream {
         AttrKey::AnchorX => quote! { AnchorX },
         AttrKey::AnchorY => quote! { AnchorY },
     };
-    quote! { ::zenui::style::vocabulary::AttrKey::#variant }
+    quote! { #root::style::vocabulary::AttrKey::#variant }
 }
 
 /// 把 `style:<property>` 降到对应的类型化构造器；属性名与字面量类型在展开期校验。
-fn lower_style(key: &str, attribute: &rstml::node::KeyedAttribute) -> syn::Result<TokenStream> {
+fn lower_style(
+    key: &str,
+    attribute: &rstml::node::KeyedAttribute,
+    root: &syn::Path,
+) -> syn::Result<TokenStream> {
     let (constructor, expected, example) = match key {
         "style:background" => (
             quote! { style_background },
@@ -311,9 +415,9 @@ fn lower_style(key: &str, attribute: &rstml::node::KeyedAttribute) -> syn::Resul
     };
     let expression = unbraced(expression(attribute)?);
     reject_style_literal(key, expression, expected, example)?;
-    let value = data_position(expression)?;
+    let value = data_position(expression, root)?;
     Ok(quote_spanned! {expression.span()=>
-        ::zenui::view::#constructor(#value)
+        #root::view::#constructor(#value)
     })
 }
 
@@ -427,15 +531,15 @@ fn class_snippet(text: &str, errors: &[zenui_style::ClassError]) -> String {
     format!("  {}\n  {}", display.trim_end(), caret.trim_end())
 }
 
-fn declaration_tokens(declaration: &StyleDeclaration) -> TokenStream {
+fn declaration_tokens(declaration: &StyleDeclaration, root: &syn::Path) -> TokenStream {
     let property = property_tokens(declaration.property());
-    let value = style_value_tokens(declaration.value());
+    let value = style_value_tokens(declaration.value(), root);
     let condition = condition_tokens(declaration.condition());
     quote! {
-        ::zenui::style::StyleDeclaration::new(
-            ::zenui::style::Property::#property,
+        #root::style::StyleDeclaration::new(
+            #root::style::Property::#property,
             #value,
-            ::zenui::style::Condition::#condition,
+            #root::style::Condition::#condition,
         )
     }
 }
@@ -526,22 +630,22 @@ macro_rules! variant_tokens {
     };
 }
 
-fn style_value_tokens(value: StyleValue) -> TokenStream {
+fn style_value_tokens(value: StyleValue, root: &syn::Path) -> TokenStream {
     match value {
-        StyleValue::Points(points) => quote! { ::zenui::style::StyleValue::Points(#points) },
-        StyleValue::Row => quote! { ::zenui::style::StyleValue::Row },
-        StyleValue::Column => quote! { ::zenui::style::StyleValue::Column },
-        StyleValue::Wrap => quote! { ::zenui::style::StyleValue::Wrap },
-        StyleValue::CenterItems => quote! { ::zenui::style::StyleValue::CenterItems },
-        StyleValue::SpaceBetween => quote! { ::zenui::style::StyleValue::SpaceBetween },
-        StyleValue::FullWidth => quote! { ::zenui::style::StyleValue::FullWidth },
-        StyleValue::FullHeight => quote! { ::zenui::style::StyleValue::FullHeight },
+        StyleValue::Points(points) => quote! { #root::style::StyleValue::Points(#points) },
+        StyleValue::Row => quote! { #root::style::StyleValue::Row },
+        StyleValue::Column => quote! { #root::style::StyleValue::Column },
+        StyleValue::Wrap => quote! { #root::style::StyleValue::Wrap },
+        StyleValue::CenterItems => quote! { #root::style::StyleValue::CenterItems },
+        StyleValue::SpaceBetween => quote! { #root::style::StyleValue::SpaceBetween },
+        StyleValue::FullWidth => quote! { #root::style::StyleValue::FullWidth },
+        StyleValue::FullHeight => quote! { #root::style::StyleValue::FullHeight },
         StyleValue::Position(position) => {
             let position = position_tokens(position);
-            quote! { ::zenui::style::StyleValue::Position(::zenui::style::Position::#position) }
+            quote! { #root::style::StyleValue::Position(#root::style::Position::#position) }
         }
         StyleValue::ZIndex(layer) => {
-            quote! { ::zenui::style::StyleValue::ZIndex(#layer) }
+            quote! { #root::style::StyleValue::ZIndex(#layer) }
         }
         StyleValue::Overflow(overflow) => {
             let overflow = variant_tokens!(
@@ -558,70 +662,70 @@ fn style_value_tokens(value: StyleValue) -> TokenStream {
             let numerator = ratio.numerator();
             let denominator = ratio.denominator();
             quote! {
-                ::zenui::style::StyleValue::AspectRatio(
-                    ::zenui::style::AspectRatio::new(#numerator, #denominator)
+                #root::style::StyleValue::AspectRatio(
+                    #root::style::AspectRatio::new(#numerator, #denominator)
                 )
             }
         }
-        StyleValue::Grow => quote! { ::zenui::style::StyleValue::Grow },
+        StyleValue::Grow => quote! { #root::style::StyleValue::Grow },
         StyleValue::Color(color) => {
-            let color = color_tokens(color);
-            quote! { ::zenui::style::StyleValue::Color(#color) }
+            let color = color_tokens(color, root);
+            quote! { #root::style::StyleValue::Color(#color) }
         }
         StyleValue::Length(length) => {
             let fixed = length.fixed();
             let unit = length_unit_tokens(length.unit());
             quote! {
-                ::zenui::style::StyleValue::Length(
-                    ::zenui::style::Length::from_fixed(
+                #root::style::StyleValue::Length(
+                    #root::style::Length::from_fixed(
                         #fixed,
-                        ::zenui::style::LengthUnit::#unit,
+                        #root::style::LengthUnit::#unit,
                     )
                 )
             }
         }
         StyleValue::Opacity(percent) => {
-            quote! { ::zenui::style::StyleValue::Opacity(#percent) }
+            quote! { #root::style::StyleValue::Opacity(#percent) }
         }
         StyleValue::Weight(weight) => {
-            quote! { ::zenui::style::StyleValue::Weight(#weight) }
+            quote! { #root::style::StyleValue::Weight(#weight) }
         }
         StyleValue::Token(token) => {
-            let token = token_tokens(token);
-            quote! { ::zenui::style::StyleValue::Token(#token) }
+            let token = token_tokens(token, root);
+            quote! { #root::style::StyleValue::Token(#token) }
         }
         StyleValue::Radius(radius) => {
             let value = match radius {
                 zenui_style::token::RadiusValue::Points(points) => {
-                    quote! { ::zenui::style::token::RadiusValue::Points(#points) }
+                    quote! { #root::style::token::RadiusValue::Points(#points) }
                 }
                 zenui_style::token::RadiusValue::Full => {
-                    quote! { ::zenui::style::token::RadiusValue::Full }
+                    quote! { #root::style::token::RadiusValue::Full }
                 }
             };
-            quote! { ::zenui::style::StyleValue::Radius(#value) }
+            quote! { #root::style::StyleValue::Radius(#value) }
         }
         StyleValue::LineHeight(line) => {
             let fixed = line.fixed();
             quote! {
-                ::zenui::style::StyleValue::LineHeight(
-                    ::zenui::style::token::LineHeight::from_fixed(#fixed)
+                #root::style::StyleValue::LineHeight(
+                    #root::style::token::LineHeight::from_fixed(#fixed)
                 )
             }
         }
         StyleValue::AlignSelf(value) => {
             let value = align_self_tokens(value);
-            quote! { ::zenui::style::StyleValue::AlignSelf(::zenui::style::AlignSelf::#value) }
+            quote! { #root::style::StyleValue::AlignSelf(#root::style::AlignSelf::#value) }
         }
         StyleValue::TextAlign(value) => {
             let value = text_align_tokens(value);
-            quote! { ::zenui::style::StyleValue::TextAlign(::zenui::style::TextAlign::#value) }
+            quote! { #root::style::StyleValue::TextAlign(#root::style::TextAlign::#value) }
         }
         StyleValue::BorderStyle(value) => {
             let value = border_style_tokens(value);
-            quote! { ::zenui::style::StyleValue::BorderStyle(::zenui::style::BorderStyle::#value) }
+            quote! { #root::style::StyleValue::BorderStyle(#root::style::BorderStyle::#value) }
         }
-        StyleValue::MirrorInRtl => quote! { ::zenui::style::StyleValue::MirrorInRtl },
+        StyleValue::MirrorInRtl => quote! { #root::style::StyleValue::MirrorInRtl },
     }
 }
 
@@ -652,9 +756,9 @@ fn border_style_tokens(value: zenui_style::BorderStyle) -> TokenStream {
 /// class 词表只产生布局、绘制、排版与层叠 token；其它类别不经过宏展开。
 ///
 /// 类别枚举与变体名来自 token 类型派生的 `Debug`；生成的路径写回
-/// `zenui::style::token`，因此重命名 token 变体会让宏展开在编译期失败，而
+/// 配置宏根的 `style::token`，因此重命名 token 变体会让宏展开在编译期失败，而
 /// 不是静默生成旧名称。
-fn token_tokens(token: zenui_style::token::TokenId) -> TokenStream {
+fn token_tokens(token: zenui_style::token::TokenId, root: &syn::Path) -> TokenStream {
     use zenui_style::token::TokenId;
     let (category, variant) = match token {
         TokenId::Color(token) => ("ColorToken", format!("{token:?}")),
@@ -677,8 +781,8 @@ fn token_tokens(token: zenui_style::token::TokenId) -> TokenStream {
     let category = format_ident!("{category}");
     let variant = format_ident!("{variant}");
     quote! {
-        ::zenui::style::token::TokenId::#variant_of_id(
-            ::zenui::style::token::#category::#variant
+        #root::style::token::TokenId::#variant_of_id(
+            #root::style::token::#category::#variant
         )
     }
 }
@@ -690,24 +794,24 @@ fn length_unit_tokens(unit: zenui_style::LengthUnit) -> TokenStream {
     }
 }
 
-fn color_tokens(color: zenui_style::Color) -> TokenStream {
+fn color_tokens(color: zenui_style::Color, root: &syn::Path) -> TokenStream {
     match color {
         zenui_style::Color::Token(token) => {
             // ColorToken 的派发 Debug 名就是变体名；重命名会让生成的代码
             // 引用不存在的变体而在编译期失败。
             let variant = format_ident!("{token:?}");
             quote! {
-                ::zenui::style::Color::Token(::zenui::style::token::ColorToken::#variant)
+                #root::style::Color::Token(#root::style::token::ColorToken::#variant)
             }
         }
         zenui_style::Color::Literal(bytes) => {
             let [red, green, blue, alpha] = bytes;
-            quote! { ::zenui::style::Color::Literal([#red, #green, #blue, #alpha]) }
+            quote! { #root::style::Color::Literal([#red, #green, #blue, #alpha]) }
         }
     }
 }
 
-fn lower_attribute(attribute: &NodeAttribute) -> syn::Result<TokenStream> {
+fn lower_attribute(attribute: &NodeAttribute, root: &syn::Path) -> syn::Result<TokenStream> {
     let NodeAttribute::Attribute(attribute) = attribute else {
         return Err(syn::Error::new_spanned(
             attribute,
@@ -805,13 +909,13 @@ fn lower_attribute(attribute: &NodeAttribute) -> syn::Result<TokenStream> {
             _ => false,
         };
         let call = if zero_argument {
-            let payload = event_payload(event);
+            let payload = event_payload(event, root);
             quote! {{
                 let mut zenui_zero_argument = #expression;
-                ::zenui::view::#constructor(move |_event: &mut #payload| zenui_zero_argument())
+                #root::view::#constructor(move |_event: &mut #payload| zenui_zero_argument())
             }}
         } else {
-            quote! { ::zenui::view::#constructor(#expression) }
+            quote! { #root::view::#constructor(#expression) }
         };
         return Ok(if value_adapter {
             quote_spanned! {expression.span()=>
@@ -843,30 +947,30 @@ fn lower_attribute(attribute: &NodeAttribute) -> syn::Result<TokenStream> {
     // 角色与状态/名称等语义键使用独立的类型化值形状；数据键继续走
     // `keyed_attr`，其源码拼写保留在快照属性列表里。
     if attr_key == AttrKey::Role {
-        return lower_role(attribute);
+        return lower_role(attribute, root);
     }
     if attr_key.is_semantic() {
-        return lower_semantic(attribute, attr_key);
+        return lower_semantic(attribute, attr_key, root);
     }
-    let key_tokens = attr_key_tokens(attr_key);
+    let key_tokens = attr_key_tokens(attr_key, root);
     match literal_string(attribute) {
-        Some(string) => Ok(quote! { ::zenui::view::keyed_attr(#key, #key_tokens, #string) }),
+        Some(string) => Ok(quote! { #root::view::keyed_attr(#key, #key_tokens, #string) }),
         None => {
             let expression = expression(attribute)?;
             if let Some(literal) = bool_literal(expression) {
                 // 布尔字面量是字面量数据位；显式 once 保留“快照”语义，
                 // 变量/表达式仍必须自己选择 once 或读句柄。
                 return Ok(quote_spanned! {literal.span()=>
-                    ::zenui::view::keyed_attr(#key, #key_tokens, ::zenui::once(#literal))
+                    #root::view::keyed_attr(#key, #key_tokens, #root::once(#literal))
                 });
             }
             let value = if closure_sugar_attribute(attr_key) {
-                data_position(expression)?
+                data_position(expression, root)?
             } else {
                 quote! { #expression }
             };
             Ok(quote_spanned! {expression.span()=>
-                ::zenui::view::keyed_attr(#key, #key_tokens, #value)
+                #root::view::keyed_attr(#key, #key_tokens, #value)
             })
         }
     }
@@ -896,12 +1000,15 @@ fn role_literal(attribute: &rstml::node::KeyedAttribute) -> Option<String> {
 
 /// 角色数据位置：登记字面量降为类型化 `Role`，其他表达式必须是 `Role`
 /// 读源。字符串表达式不再接受，类型错误由 `IntoRoleRead` 的诊断给出。
-fn lower_role(attribute: &rstml::node::KeyedAttribute) -> syn::Result<TokenStream> {
+fn lower_role(
+    attribute: &rstml::node::KeyedAttribute,
+    root: &syn::Path,
+) -> syn::Result<TokenStream> {
     if let Some(literal) = role_literal(attribute) {
         let role = Role::from_name(&literal)
             .map_err(|error| syn::Error::new_spanned(&attribute.key, error.to_string()))?;
-        let role = vocabulary_role_tokens(role);
-        return Ok(quote! { ::zenui::view::semantic_role(#role) });
+        let role = vocabulary_role_tokens(role, root);
+        return Ok(quote! { #root::view::semantic_role(#role) });
     }
     let expression = expression(attribute)?;
     if let Some(kind) = literal_kind(unbraced(expression)) {
@@ -913,7 +1020,7 @@ fn lower_role(attribute: &rstml::node::KeyedAttribute) -> syn::Result<TokenStrea
         ));
     }
     Ok(quote_spanned! {expression.span()=>
-        ::zenui::view::semantic_role(#expression)
+        #root::view::semantic_role(#expression)
     })
 }
 
@@ -921,14 +1028,15 @@ fn lower_role(attribute: &rstml::node::KeyedAttribute) -> syn::Result<TokenStrea
 fn lower_semantic(
     attribute: &rstml::node::KeyedAttribute,
     key: AttrKey,
+    root: &syn::Path,
 ) -> syn::Result<TokenStream> {
     let expression = expression(attribute)?;
     match key {
         AttrKey::Label => {
             reject_non_text_literal(key, expression)?;
-            let value = semantic_value(expression, key)?;
+            let value = semantic_value(expression, key, root)?;
             Ok(quote_spanned! {expression.span()=>
-                ::zenui::view::semantic_label(#value)
+                #root::view::semantic_label(#value)
             })
         }
         AttrKey::Pressed
@@ -940,11 +1048,11 @@ fn lower_semantic(
         | AttrKey::Required
         | AttrKey::Invalid
         | AttrKey::Modal => {
-            let key_tokens = attr_key_tokens(key);
+            let key_tokens = attr_key_tokens(key, root);
             if let Some(literal) = bool_literal(expression) {
                 // 裸布尔与数据属性一致：显式 once 保留“快照”语义。
                 return Ok(quote_spanned! {literal.span()=>
-                    ::zenui::view::semantic_state(#key_tokens, ::zenui::once(#literal))
+                    #root::view::semantic_state(#key_tokens, #root::once(#literal))
                 });
             }
             if let Some(kind) = literal_kind(unbraced(expression)) {
@@ -956,9 +1064,9 @@ fn lower_semantic(
                     ),
                 ));
             }
-            let value = semantic_value(expression, key)?;
+            let value = semantic_value(expression, key, root)?;
             Ok(quote_spanned! {expression.span()=>
-                ::zenui::view::semantic_state(#key_tokens, #value)
+                #root::view::semantic_state(#key_tokens, #value)
             })
         }
         AttrKey::LabelledBy
@@ -987,17 +1095,17 @@ fn lower_semantic(
                     ),
                 ));
             }
-            let key_tokens = attr_key_tokens(key);
+            let key_tokens = attr_key_tokens(key, root);
             Ok(quote_spanned! {expression.span()=>
-                ::zenui::view::semantic_relation(#key_tokens, #value)
+                #root::view::semantic_relation(#key_tokens, #value)
             })
         }
         AttrKey::Orientation | AttrKey::Level | AttrKey::ValueMin | AttrKey::ValueMax => {
             reject_non_text_literal(key, expression)?;
-            let key_tokens = attr_key_tokens(key);
-            let value = semantic_value(expression, key)?;
+            let key_tokens = attr_key_tokens(key, root);
+            let value = semantic_value(expression, key, root)?;
             Ok(quote_spanned! {expression.span()=>
-                ::zenui::view::semantic_text(#key_tokens, #value)
+                #root::view::semantic_text(#key_tokens, #value)
             })
         }
         AttrKey::Role
@@ -1019,9 +1127,9 @@ fn lower_semantic(
 }
 
 /// 文本语义的数据位置；闭包字面量降为隐式 memo。
-fn semantic_value(expression: &Expr, key: AttrKey) -> syn::Result<TokenStream> {
+fn semantic_value(expression: &Expr, key: AttrKey, root: &syn::Path) -> syn::Result<TokenStream> {
     if closure_sugar_attribute(key) {
-        data_position(expression)
+        data_position(expression, root)
     } else {
         Ok(quote! { #expression })
     }
@@ -1062,8 +1170,8 @@ fn closure_sugar_attribute(key: AttrKey) -> bool {
             ))
 }
 
-/// 登记角色到 facade 路径的 token；展开只引用规范路径。
-fn vocabulary_role_tokens(role: Role) -> TokenStream {
+/// 登记角色到宏根路径的 token；展开只引用根下的路径。
+fn vocabulary_role_tokens(role: Role, root: &syn::Path) -> TokenStream {
     let variant = match role {
         Role::Presentation => quote! { Presentation },
         Role::Button => quote! { Button },
@@ -1101,7 +1209,7 @@ fn vocabulary_role_tokens(role: Role) -> TokenStream {
         Role::Main => quote! { Main },
         Role::Spacer => quote! { Spacer },
     };
-    quote! { ::zenui::style::vocabulary::Role::#variant }
+    quote! { #root::style::vocabulary::Role::#variant }
 }
 
 /// 闭包第一个参数的类型形状；用于兼容旧的按值 payload 与 `String`/`bool` 签名。
@@ -1135,25 +1243,25 @@ fn closure_arity(expression: &Expr) -> Option<usize> {
 }
 
 /// 事件槽的 `&mut` payload 类型；零参数闭包按它包装成 typed handler。
-fn event_payload(event: &str) -> TokenStream {
+fn event_payload(event: &str, root: &syn::Path) -> TokenStream {
     match event {
         "click" | "click_capture" | "click_bubble" | "dblclick" => {
-            quote! { ::zenui::view::ClickEvent }
+            quote! { #root::view::ClickEvent }
         }
         "contextmenu" | "contextmenu_capture" | "contextmenu_bubble" => {
-            quote! { ::zenui::view::ContextMenuEvent }
+            quote! { #root::view::ContextMenuEvent }
         }
-        "input" => quote! { ::zenui::view::InputEvent },
-        "change" => quote! { ::zenui::view::ChangeEvent },
-        "submit" => quote! { ::zenui::view::SubmitEvent },
-        "keydown" | "keydown_capture" | "keydown_bubble" => quote! { ::zenui::view::KeyEvent },
-        "focus" => quote! { ::zenui::view::FocusEvent },
-        "blur" => quote! { ::zenui::view::BlurEvent },
+        "input" => quote! { #root::view::InputEvent },
+        "change" => quote! { #root::view::ChangeEvent },
+        "submit" => quote! { #root::view::SubmitEvent },
+        "keydown" | "keydown_capture" | "keydown_bubble" => quote! { #root::view::KeyEvent },
+        "focus" => quote! { #root::view::FocusEvent },
+        "blur" => quote! { #root::view::BlurEvent },
         "compositionstart" | "compositionupdate" | "compositionend" | "compositioncancel" => {
-            quote! { ::zenui::view::CompositionEvent }
+            quote! { #root::view::CompositionEvent }
         }
-        event if event.starts_with("pointer") => quote! { ::zenui::view::PointerEvent },
-        event if event.starts_with("wheel") => quote! { ::zenui::view::WheelEvent },
+        event if event.starts_with("pointer") => quote! { #root::view::PointerEvent },
+        event if event.starts_with("wheel") => quote! { #root::view::WheelEvent },
         other => unreachable!("every supported event has a payload: {other}"),
     }
 }
@@ -1174,7 +1282,7 @@ fn closure_expression(expression: &Expr) -> Option<&syn::ExprClosure> {
 /// 只认字面闭包本身；带语句或多语句的块保持原表达式，交给类型检查。
 /// 闭包按 `move` 捕获：`memo` 要求 `'static`，而句柄（Signal/Memo/Field）
 /// 是 `Copy`，移动捕获后仍可在其他位置使用。
-fn data_position(expression: &Expr) -> syn::Result<TokenStream> {
+fn data_position(expression: &Expr, root: &syn::Path) -> syn::Result<TokenStream> {
     let Some(closure) = closure_literal(expression) else {
         return Ok(quote! { #expression });
     };
@@ -1187,7 +1295,7 @@ fn data_position(expression: &Expr) -> syn::Result<TokenStream> {
     let mut closure = closure.clone();
     closure.capture = Some(syn::token::Move::default());
     Ok(quote_spanned! {expression.span()=>
-        ::zenui::memo(#closure)
+        #root::memo(#closure)
     })
 }
 
@@ -1257,6 +1365,7 @@ fn block_tail(expression: &Expr) -> &Expr {
 fn lower_component(
     element: &NodeElement<rstml::Infallible>,
     tag: &str,
+    root: &syn::Path,
 ) -> syn::Result<TokenStream> {
     let mut setters = Vec::new();
     for attribute in element.attributes() {
@@ -1285,17 +1394,20 @@ fn lower_component(
     let children = if element.children.is_empty() {
         quote! {}
     } else {
-        let plan = children_plan(element)?;
+        let plan = children_plan(element, root)?;
         quote! { .children(#plan) }
     };
     Ok(quote! {
-        ::zenui::view::component(#label, move || {
+        #root::view::component(#label, move || {
             #component::builder() #(#setters)* #children .mount()
         })
     })
 }
 
-fn lower_show(element: &NodeElement<rstml::Infallible>) -> syn::Result<TokenStream> {
+fn lower_show(
+    element: &NodeElement<rstml::Infallible>,
+    root: &syn::Path,
+) -> syn::Result<TokenStream> {
     let mut when = None;
     let mut fallback = None;
     for attribute in element.attributes() {
@@ -1318,10 +1430,10 @@ fn lower_show(element: &NodeElement<rstml::Infallible>) -> syn::Result<TokenStre
     }
     let when = when.ok_or_else(|| syn::Error::new_spanned(element.name(), "Show needs `when`"))?;
     let when = match bool_literal(when) {
-        Some(literal) => quote! { ::zenui::once(#literal) },
-        None => data_position(when)?,
+        Some(literal) => quote! { #root::once(#literal) },
+        None => data_position(when, root)?,
     };
-    let then = children_plan(element)?;
+    let then = children_plan(element, root)?;
     let fallback = match fallback {
         Some(expression) => quote! {
             ::core::option::Option::Some(::core::convert::Into::into(#expression))
@@ -1329,11 +1441,14 @@ fn lower_show(element: &NodeElement<rstml::Infallible>) -> syn::Result<TokenStre
         None => quote! { ::core::option::Option::None },
     };
     Ok(quote_spanned! {element.span()=>
-        ::zenui::view::show(#when, #then, #fallback)
+        #root::view::show(#when, #then, #fallback)
     })
 }
 
-fn lower_for(element: &NodeElement<rstml::Infallible>) -> syn::Result<TokenStream> {
+fn lower_for(
+    element: &NodeElement<rstml::Infallible>,
+    root: &syn::Path,
+) -> syn::Result<TokenStream> {
     let mut each = None;
     let mut key = None;
     let mut row_height = None;
@@ -1389,8 +1504,8 @@ fn lower_for(element: &NodeElement<rstml::Infallible>) -> syn::Result<TokenStrea
         (Some(store), Some(row_height)) => {
             let store = block_tail(store);
             quote_spanned! {element.span()=>
-                ::zenui::view::for_each_windowed(
-                    ::zenui::view::for_source(&#store, #each),
+                #root::view::for_each_windowed(
+                    #root::view::for_source(&#store, #each),
                     #key,
                     #row_height,
                     #block,
@@ -1400,36 +1515,40 @@ fn lower_for(element: &NodeElement<rstml::Infallible>) -> syn::Result<TokenStrea
         (Some(store), None) => {
             let store = block_tail(store);
             quote_spanned! {element.span()=>
-                ::zenui::view::for_each(
-                    ::zenui::view::for_source(&#store, #each),
+                #root::view::for_each(
+                    #root::view::for_source(&#store, #each),
                     #key,
                     #block,
                 )
             }
         }
         (None, Some(row_height)) => quote_spanned! {element.span()=>
-            ::zenui::view::for_each_windowed(#each, #key, #row_height, #block)
+            #root::view::for_each_windowed(#each, #key, #row_height, #block)
         },
         (None, None) => quote_spanned! {element.span()=>
-            ::zenui::view::for_each(#each, #key, #block)
+            #root::view::for_each(#each, #key, #block)
         },
     })
 }
 
-fn children_plan(element: &NodeElement<rstml::Infallible>) -> syn::Result<TokenStream> {
+fn children_plan(
+    element: &NodeElement<rstml::Infallible>,
+    root: &syn::Path,
+) -> syn::Result<TokenStream> {
     let nodes = element
         .children
         .iter()
-        .map(lower_node)
+        .map(|child| lower_node(child, root))
         .collect::<syn::Result<Vec<_>>>()?;
     Ok(quote! {
         move || ::core::result::Result::Ok(
-            ::zenui::view::MountPlan::new(::std::vec![#(#nodes),*])
+            #root::view::MountPlan::new(::std::vec![#(#nodes),*])
         )
     })
 }
 
-fn expand_component(item: TokenStream) -> syn::Result<TokenStream> {
+fn expand_component(attribute: TokenStream, item: TokenStream) -> syn::Result<TokenStream> {
+    let ComponentOptions { root } = syn::parse2(attribute)?;
     let function: ItemFn = syn::parse2(item)?;
     if !function.sig.generics.params.is_empty() {
         return Err(syn::Error::new_spanned(
@@ -1450,6 +1569,12 @@ fn expand_component(item: TokenStream) -> syn::Result<TokenStream> {
     let visibility = &function.vis;
     let builder_name = format_ident!("{name}Builder");
     let render_name = format_ident!("__zenui_render_{name}");
+    // 组件的 rustdoc 属于生成的类型；函数头本身被替换，文档必须搬到
+    // 组件结构上，否则 `deny(missing_docs)` 的内部 crate 无法公开组件。
+    let docs = function
+        .attrs
+        .iter()
+        .filter(|attribute| attribute.path().is_ident("doc"));
 
     let mut fields = Vec::new();
     let mut defaults = Vec::new();
@@ -1481,34 +1606,39 @@ fn expand_component(item: TokenStream) -> syn::Result<TokenStream> {
         });
         parameters.push(quote! { #argument });
         arguments.push(quote! {
-            self.#field.ok_or_else(|| ::zenui::MountError::missing_prop(stringify!(#field)))?
+            self.#field.ok_or_else(|| #root::MountError::missing_prop(stringify!(#field)))?
         });
     }
 
     let body = &function.block;
     Ok(quote! {
+        #(#docs)*
         #visibility struct #name;
 
+        // 生成的 builder 是组件宏的固定 API 面；作者写的文档落在组件结构上。
+        #[allow(missing_docs)]
         #[allow(non_camel_case_types)]
         #visibility struct #builder_name {
             #(#fields),*
         }
 
+        #[allow(missing_docs)]
         impl #name {
             pub fn builder() -> #builder_name {
                 #builder_name { #(#defaults),* }
             }
         }
 
+        #[allow(missing_docs)]
         impl #builder_name {
             #(#setters)*
 
-            pub fn mount(self) -> ::zenui::MountResult<::zenui::MountPlan> {
+            pub fn mount(self) -> #root::MountResult<#root::MountPlan> {
                 #render_name(#(#arguments),*)
             }
         }
 
-        fn #render_name(#(#parameters),*) -> ::zenui::MountResult<::zenui::MountPlan> {
+        fn #render_name(#(#parameters),*) -> #root::MountResult<#root::MountPlan> {
             #body
         }
     })

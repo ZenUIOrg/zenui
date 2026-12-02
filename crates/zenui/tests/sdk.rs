@@ -1,6 +1,7 @@
 #![allow(unused_braces)]
 
 use zenui::prelude::*;
+use zenui::ui::Label;
 
 #[component]
 fn Counter() -> MountResult<MountPlan> {
@@ -46,6 +47,18 @@ fn RowCount() -> MountResult<MountPlan> {
             }}>"Insert"</button>
         </view>
     }
+}
+
+#[test]
+fn the_ui_layer_is_reachable_through_the_facade() {
+    // 行为层的规范入口是 `zenui::ui::behavior`；当前没有导出项，路径本身
+    // 由这一导入固定。
+    use zenui::ui::behavior as _;
+
+    let mut app = Runtime::new();
+    app.mount(|| view! { <Label text="Hello from ui" /> })
+        .expect("mount");
+    assert_eq!(app.texts(), vec!["Hello from ui"]);
 }
 
 #[test]

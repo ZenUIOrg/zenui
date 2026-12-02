@@ -33,7 +33,7 @@
 | [0029](0029-presentation-contract.md) | `zenui-presentation` 呈现输出契约 | accepted | 2026-12-01 | - |
 | [0030](0030-view-contract.md) | `zenui-view` 输入契约 | accepted | 2026-12-01 | - |
 | [0031](0031-host-contract.md) | `zenui-host` 宿主能力契约 | accepted | 2026-12-01 | - |
-| [0032](0032-public-api-tiers.md) | 公共 API 分层与发布策略 | accepted | 2026-12-01 | superseded by [0055](0055-ui-crate-and-facade.md) |
+| [0032](0032-public-api-tiers.md) | 公共 API 分层与发布策略 | superseded | 2026-12-01 | superseded by [0055](0055-ui-crate-and-facade.md) |
 | [0033](0033-external-renderer-composition.md) | 外部渲染器叠加合成与原型退役 | accepted | 2026-12-01 | supersedes [0028](0028-virtual-workspace-and-facade.md) |
 | [0034](0034-documentation-lifecycle.md) | 文档按生命周期分区，并让可判定的事实进入 check-docs | accepted | 2026-12-01 | - |
 | [0035](0035-event-routing-turn-and-handler-outcomes.md) | 事件路由、turn 与处理器结果契约 | accepted | 2026-12-01 | - |
@@ -56,7 +56,7 @@
 | [0052](0052-renderer-owned-motion-and-paint-effects.md) | Renderer 拥有的动效、阴影与变换 | proposed | 2026-12-01 | - |
 | [0053](0053-behavior-kernel.md) | 行为内核：显式状态机与命令 | proposed | 2026-12-01 | - |
 | [0054](0054-uia-contract-matrix.md) | UIA 契约矩阵与真实性 | proposed | 2026-12-01 | - |
-| [0055](0055-ui-crate-and-facade.md) | UI crate、facade 与宏根路径 | proposed | 2026-12-01 | proposed: supersedes [0032](0032-public-api-tiers.md) |
+| [0055](0055-ui-crate-and-facade.md) | UI crate、facade 与宏根路径 | accepted | 2026-12-01 | supersedes [0032](0032-public-api-tiers.md) |
 | [0056](0056-component-api-conventions.md) | 组件 API 约定 | proposed | 2026-12-01 | - |
 | [0057](0057-test-architecture-and-budgets.md) | 测试架构、预算与确定性验证 | proposed | 2026-12-01 | - |
 | [0058](0058-direction-rtl-and-locale.md) | 方向、RTL 与 locale 约定 | proposed | 2026-12-01 | - |

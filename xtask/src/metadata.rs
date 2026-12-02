@@ -74,7 +74,7 @@ impl Workspace {
 }
 
 /// SDK crate 的稳定集合；验证 crate 与 xtask 不参与生产文件预算。
-pub const SDK_CRATES: [&str; 10] = [
+pub const SDK_CRATES: [&str; 12] = [
     "zenui",
     "zenui-core",
     "zenui-style",
@@ -85,6 +85,8 @@ pub const SDK_CRATES: [&str; 10] = [
     "zenui-host",
     "zenui-windows",
     "zenui-macro",
+    "zenui-behavior",
+    "zenui-ui",
 ];
 
 pub fn is_sdk(name: &str) -> bool {
