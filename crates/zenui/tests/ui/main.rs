@@ -7,6 +7,7 @@
 #![allow(unused_braces)]
 
 mod navigation;
+mod popover_toast;
 mod slider;
 
 use zenui::prelude::*;

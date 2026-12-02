@@ -38,6 +38,18 @@ pub use slider::{
 pub use tabs::{TabEntry, Tabs, TabsHandler, TabsOptions, TabsSelection};
 pub use zenui_behavior as behavior;
 
+mod popover;
+mod toast;
+
+pub use popover::{
+    Popconfirm, PopconfirmHandler, PopconfirmOptions, Popover, PopoverChangeHandler,
+    PopoverController, PopoverOpen, PopoverOptions, PopoverTrigger,
+};
+pub use toast::{
+    ToastAction, ToastClosed, ToastHost, ToastOptions, ToastPlacement, ToastQueue, ToastRequest,
+    ToastSlot, ToastVariant,
+};
+
 /// 最小的文本组件：把一段文本渲染为 `text` 元素。
 ///
 /// 它是组件层与 facade 连通性的证明；带交互与变体的基础组件由组件层

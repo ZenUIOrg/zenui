@@ -61,6 +61,7 @@
 - [滑块组件](reference/滑块组件.md)：`Slider` 与 `RangeSlider` 的 props、值模型、指针/键盘矩阵、方向与 RTL、刻度、禁用/只读与 UIA RangeValue。
 - [动效与绘制效果](reference/动效与绘制效果.md)：确定性时钟与帧调度、paint 过渡、overlay 进出场、阴影、绘制变换与 reduced motion。
 - [导航与折叠组件](reference/导航与折叠组件.md)：`Tabs`、`Accordion` 与 `Collapsible` 的属性、键盘与焦点、受控值收敛、UIA 与动效边界。
+- [浮层组件](reference/浮层组件.md)：`Popover`/`Popconfirm`/`ToastHost` 的触发器与 dismiss 矩阵、受控打开、焦点、toast lane、实时区域与已知边界。
 
 ## 实现
 

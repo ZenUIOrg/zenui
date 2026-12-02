@@ -1,0 +1,619 @@
+//! popover 控制器：C05 弹层栈的组件适配、打开来源收敛与嵌套级联。
+//!
+//! 每个控制器在 setup 期注册一个弹层项；打开/关闭阶段、dismiss 原因与
+//! 命令顺序都由 [`PopupStack`] 拥有。控制器只把组件可观察的事件送入模型，
+//! 并把 `Open`/`Close`/`Focus` 命令落到本地打开信号与元素引用。受控来源
+//! 的用户意图只产生提案；父级回写 signal 后，控制器在本次事件入口或显式
+//! [`PopoverController::sync`] 时把栈收敛到最终值。
+//!
+//! 嵌套 popover 由父控制器级联关闭：子控制器注册在父控制器上，父项提交
+//! 关闭后子项以锚点失效路径强制关闭，受控子项也随父项消失。每个控制器
+//! 仍持有自己的弹层栈；跨控制器的模态屏障不在本层模拟。
+
+use std::cell::RefCell;
+use std::rc::{Rc, Weak};
+
+use zenui_behavior::kernel::Command;
+use zenui_behavior::popup::{
+    FocusRestore, PopupChange, PopupConfig, PopupEvent, PopupId, PopupOwnership, PopupStack,
+    PopupUpdate,
+};
+use zenui_runtime::{ElementRef, MountResult, Read, Signal, mount_cx};
+
+use super::options::{PopoverOpen, PopoverOptions};
+
+/// 弹层栈里的两个命令目标；控制器把它们映射到当前绑定的元素引用。
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum PopoverZone {
+    /// 触发器/锚点；焦点恢复目标。
+    Trigger,
+    /// 面板；打开时的初始焦点目标。
+    Panel,
+}
+
+/// 一次打开请求的来源；只影响焦点是否移动。
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum OpenCause {
+    /// 点击、键盘或程序化请求：打开后把焦点移入面板。
+    User,
+    /// 指针悬停：不移动焦点。
+    Hover,
+}
+
+/// 一个 popover 实例的共享控制器。
+///
+/// `Clone` 共享同一份状态与弹层栈；事件处理器与组件持有同一个控制器。
+/// 所有方法都可以在事件处理器中调用；在处理器之外调用时，写信号仍由
+/// runtime 的阶段检查决定（与普通 `Signal` 写入相同）。
+pub struct PopoverController {
+    core: Rc<RefCell<PopoverCore>>,
+}
+
+struct PopoverCore {
+    stack: PopupStack<PopoverZone>,
+    id: PopupId,
+    options: PopoverOptions,
+    /// 非受控模式的本地打开信号；受控模式为 `None`。
+    open_signal: Option<Signal<bool>>,
+    /// 绑定到视图的打开读源；受控模式直接读取外部 signal/memo。
+    open_read: Read<bool>,
+    trigger: Option<ElementRef>,
+    panel: Option<ElementRef>,
+    initial_focus: Option<ElementRef>,
+    cause: OpenCause,
+    /// 最近一次 attach 的令牌；卸载令牌不匹配时不关闭新实例。
+    attachment: u64,
+    hover_open: bool,
+    trigger_hover: bool,
+    panel_hover: bool,
+    children: Vec<Weak<RefCell<PopoverCore>>>,
+}
+
+impl PopoverController {
+    /// 用默认打开来源创建独立控制器；必须在挂载期（组件 setup 或窗口
+    /// factory）调用。
+    ///
+    /// # Errors
+    ///
+    /// 当前没有挂载上下文或创建本地 signal 被拒绝时返回挂载错误。
+    pub fn new(options: PopoverOptions) -> MountResult<Self> {
+        Self::create(options)
+    }
+
+    /// 创建属于 `parent` 的嵌套控制器。
+    ///
+    /// 父项关闭时子项级联关闭；子控制器仍拥有自己的弹层栈与打开来源。
+    ///
+    /// # Errors
+    ///
+    /// 与 [`PopoverController::new`] 相同。
+    pub fn child_of(parent: &Self, options: PopoverOptions) -> MountResult<Self> {
+        let child = Self::create(options)?;
+        if let Ok(mut parent) = parent.core.try_borrow_mut() {
+            parent.children.push(Rc::downgrade(&child.core));
+        }
+        Ok(child)
+    }
+
+    fn create(options: PopoverOptions) -> MountResult<Self> {
+        let cx = mount_cx()?;
+        let (open_signal, open_read) = match &options.open {
+            PopoverOpen::Uncontrolled(initial) => {
+                let signal = cx.signal(*initial)?;
+                (Some(signal), Read::from(signal))
+            }
+            PopoverOpen::Controlled(signal) => (None, Read::from(*signal)),
+            PopoverOpen::Computed(memo) => (None, Read::from(*memo)),
+        };
+        let ownership = if matches!(options.open, PopoverOpen::Uncontrolled(_)) {
+            PopupOwnership::Uncontrolled
+        } else {
+            PopupOwnership::Controlled
+        };
+        let focus_restore = if options.is_modal() {
+            // 模态作用域自己保存并恢复焦点，模型不再排入第二次恢复。
+            FocusRestore::Runtime
+        } else {
+            FocusRestore::Trigger
+        };
+        let config = PopupConfig::new(PopoverZone::Panel)
+            .with_trigger(PopoverZone::Trigger)
+            .with_ownership(ownership)
+            .with_modal(options.is_modal())
+            .with_focus_restore(focus_restore)
+            .with_enter_motion(options.has_enter_motion())
+            .with_exit_motion(options.has_exit_motion())
+            // 外点策略在控制器/挂载层执行：关闭时仍允许悬停关闭（同一
+            // OutsidePress 出口），但不渲染 dismiss 层，也不接受宿主外点事件。
+            .with_outside_press_dismiss(true)
+            .with_escape_dismiss(options.dismisses_on_escape())
+            .with_focus_loss_dismiss(options.dismisses_on_focus_loss())
+            .with_anchor_hidden_dismiss(options.dismisses_on_anchor_hidden());
+        let mut stack = PopupStack::new();
+        let id = stack
+            .register(config)
+            .map_err(|_| zenui_runtime::MountError::Component("Popover"))?;
+        let mut core = PopoverCore {
+            stack,
+            id,
+            options,
+            open_signal,
+            open_read,
+            trigger: None,
+            panel: None,
+            initial_focus: None,
+            cause: OpenCause::User,
+            attachment: 0,
+            hover_open: false,
+            trigger_hover: false,
+            panel_hover: false,
+            children: Vec::new(),
+        };
+        core.sync_from_source();
+        Ok(Self {
+            core: Rc::new(RefCell::new(core)),
+        })
+    }
+
+    /// 当前打开状态；受控模式读取外部来源。
+    pub fn is_open(&self) -> bool {
+        self.core.try_borrow().is_ok_and(|core| core.is_open())
+    }
+
+    /// 打开；受控模式只产生提案。
+    pub fn open(&self) {
+        self.with_core(|core| core.request_open(OpenCause::User));
+    }
+
+    /// 关闭；受控模式只产生提案。关闭原因记为 `Explicit`，非模态时焦点
+    /// 回到触发器。
+    pub fn close(&self) {
+        self.with_core(|core| core.request_close());
+    }
+
+    /// 切换；只有声明 click 或 focus 触发器时生效。
+    pub fn toggle(&self) {
+        self.with_core(PopoverCore::toggle_from_click);
+    }
+
+    /// 把弹层栈收敛到当前受控来源；外部写入 signal 后调用。
+    pub fn sync(&self) {
+        self.with_core(PopoverCore::sync_from_source);
+    }
+
+    /// 把焦点新位置送入模型：`inside` 表示焦点落在面板子树内。
+    ///
+    /// 挂载组件不自动发送该事件；需要焦点离开关闭的宿主在能解析焦点新
+    /// 目标时调用。
+    pub fn focus_changed(&self, inside: bool) {
+        self.with_core(|core| {
+            core.sync_from_source();
+            let to = inside.then_some(core.id);
+            core.dispatch(PopupEvent::FocusChanged { to });
+        });
+    }
+
+    /// 把已提交场景的锚点可见性送入模型。
+    pub fn anchor_visible(&self, visible: bool) {
+        self.with_core(|core| {
+            core.sync_from_source();
+            let id = core.id;
+            core.dispatch(PopupEvent::AnchorVisibility { id, visible });
+        });
+    }
+
+    /// 窗口隐藏；宿主在窗口失去可见性时调用。
+    ///
+    /// 按逐项策略关闭并直接结束仍在退出的阶段：隐藏窗口不再调度帧，等待
+    /// 一个不会到达的退出完成事件会留下 `Closing`。
+    pub fn window_hidden(&self) {
+        self.with_core(|core| core.dispatch(PopupEvent::WindowHidden));
+    }
+
+    /// 窗口关闭；宿主在窗口关闭时调用，关闭全部打开项。
+    pub fn window_closed(&self) {
+        self.with_core(|core| core.dispatch(PopupEvent::WindowClosed));
+    }
+
+    /// 组件与适配器共享的选项。
+    pub fn options(&self) -> PopoverOptions {
+        self.core
+            .try_borrow()
+            .map(|core| core.options.clone())
+            .unwrap_or_default()
+    }
+
+    pub(crate) fn open_read(&self) -> Read<bool> {
+        self.core
+            .try_borrow()
+            .map(|core| core.open_read.clone())
+            .unwrap_or(Read::Static(false))
+    }
+
+    /// 把组件本次挂载的触发器、面板与初始焦点交给控制器。
+    ///
+    /// 返回的令牌在卸载时交给 [`PopoverController::detach`]；重挂载先
+    /// attach 新令牌，旧卸载随后到达时不会关闭新实例。
+    pub(crate) fn attach(
+        &self,
+        trigger: ElementRef,
+        panel: ElementRef,
+        initial_focus: Option<ElementRef>,
+    ) -> u64 {
+        let mut token = 0;
+        if let Ok(mut core) = self.core.try_borrow_mut() {
+            core.attachment = core.attachment.wrapping_add(1).max(1);
+            token = core.attachment;
+            core.trigger = Some(trigger);
+            core.panel = Some(panel);
+            core.initial_focus = initial_focus;
+            core.sync_from_source();
+        }
+        token
+    }
+
+    /// 解除一次挂载；令牌过期时是无操作。
+    ///
+    /// 只清除本次挂载的元素引用，不改变打开状态：卸载期间 signal 写入被
+    /// owner cleanup 拒绝，关闭弹层栈会留下与视图信号不一致的状态。控制器
+    /// 通常与组件同生命周期；需要显式收起时调用 [`PopoverController::close`]。
+    pub(crate) fn detach(&self, token: u64) {
+        if let Ok(mut core) = self.core.try_borrow_mut()
+            && core.attachment == token
+        {
+            core.trigger = None;
+            core.panel = None;
+            core.initial_focus = None;
+        }
+    }
+
+    // 触发器事件；组件在视图处理器里调用。
+    pub(crate) fn trigger_click(&self) {
+        self.with_core(PopoverCore::toggle_from_click);
+    }
+
+    pub(crate) fn trigger_keydown(&self, key: zenui_runtime::Key) -> bool {
+        self.with_core(PopoverCore::sync_from_source);
+        let Some(open) = self.core.try_borrow().ok().map(|core| core.is_open()) else {
+            return false;
+        };
+        if key == zenui_runtime::Key::Escape {
+            if !open {
+                return false;
+            }
+            self.with_core(|core| core.dispatch(PopupEvent::Escape));
+            return true;
+        }
+        if matches!(key, zenui_runtime::Key::ArrowDown) {
+            self.with_core(|core| {
+                let triggers = core.options.triggers;
+                if !(triggers.contains(super::options::PopoverTrigger::CLICK)
+                    || triggers.contains(super::options::PopoverTrigger::FOCUS))
+                {
+                    return;
+                }
+                if !core.is_open() {
+                    core.request_open(OpenCause::User);
+                }
+                if core.is_open() {
+                    core.focus_panel();
+                }
+            });
+            return true;
+        }
+        false
+    }
+
+    pub(crate) fn panel_keydown(&self, key: zenui_runtime::Key) -> bool {
+        if key != zenui_runtime::Key::Escape {
+            return false;
+        }
+        self.with_core(PopoverCore::sync_from_source);
+        let Some(open) = self.core.try_borrow().ok().map(|core| core.is_open()) else {
+            return false;
+        };
+        if !open {
+            return false;
+        }
+        self.with_core(|core| core.dispatch(PopupEvent::Escape));
+        true
+    }
+
+    pub(crate) fn trigger_pointer_enter(&self) {
+        self.with_core(PopoverCore::pointer_enter_trigger);
+    }
+
+    pub(crate) fn trigger_pointer_leave(&self) {
+        self.with_core(PopoverCore::pointer_leave_trigger);
+    }
+
+    pub(crate) fn panel_pointer_enter(&self) {
+        self.with_core(PopoverCore::pointer_enter_panel);
+    }
+
+    pub(crate) fn panel_pointer_leave(&self) {
+        self.with_core(PopoverCore::pointer_leave_panel);
+    }
+
+    pub(crate) fn trigger_focused(&self) {
+        self.with_core(|core| {
+            core.sync_from_source();
+            if !core
+                .options
+                .triggers
+                .contains(super::options::PopoverTrigger::FOCUS)
+                || core.is_open()
+            {
+                return;
+            }
+            core.request_open(OpenCause::User);
+        });
+    }
+
+    pub(crate) fn outside_press(&self) {
+        self.with_core(|core| {
+            if !core.options.dismisses_on_outside_press() {
+                return;
+            }
+            core.sync_from_source();
+            core.hover_open = false;
+            core.dispatch(PopupEvent::OutsidePress { hit: None });
+        });
+    }
+
+    fn with_core(&self, f: impl FnOnce(&mut PopoverCore)) {
+        if let Ok(mut core) = self.core.try_borrow_mut() {
+            f(&mut core);
+        }
+    }
+}
+
+impl Clone for PopoverController {
+    fn clone(&self) -> Self {
+        Self {
+            core: Rc::clone(&self.core),
+        }
+    }
+}
+
+impl std::fmt::Debug for PopoverController {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // 打开状态读取受控 signal，需要安装的 runtime；Debug 不能因为日志
+        // 调用而 panic。
+        f.debug_struct("PopoverController").finish_non_exhaustive()
+    }
+}
+
+impl PopoverCore {
+    fn is_open(&self) -> bool {
+        if self.open_signal.is_some() {
+            // 非受控模式的弹层栈是打开状态的权威；本地 signal 只服务视图
+            // 绑定，写入被阶段检查拒绝时不能改写状态事实。
+            return self.stack.is_open(self.id);
+        }
+        self.open_read
+            .clone()
+            .read_once()
+            .unwrap_or_else(|_| self.stack.is_open(self.id))
+    }
+
+    fn toggle_from_click(&mut self) {
+        let triggers = self.options.triggers;
+        self.sync_from_source();
+        if triggers.contains(super::options::PopoverTrigger::CLICK) {
+            if self.hover_open && self.stack.is_open(self.id) {
+                // 悬停已经打开时，点击是“固定”而不是立即关闭；随后指针
+                // 离开不再触发悬停关闭。
+                self.hover_open = false;
+                return;
+            }
+            if self.stack.is_open(self.id) || self.is_open() {
+                self.hover_open = false;
+                self.request_close();
+            } else {
+                self.request_open(OpenCause::User);
+            }
+            return;
+        }
+        // 只有 focus 触发器时，按下已经由 focus 打开；click 不能再把它
+        // 立即切回关闭。
+        if triggers.contains(super::options::PopoverTrigger::FOCUS) && !self.is_open() {
+            self.request_open(OpenCause::User);
+        }
+    }
+
+    fn request_open(&mut self, cause: OpenCause) {
+        self.sync_from_source();
+        if self.stack.is_open(self.id) {
+            return;
+        }
+        self.cause = cause;
+        self.hover_open = cause == OpenCause::Hover;
+        let id = self.id;
+        self.dispatch(PopupEvent::RequestOpen { id });
+    }
+
+    fn request_close(&mut self) {
+        self.sync_from_source();
+        if !self.stack.is_open(self.id) {
+            return;
+        }
+        let id = self.id;
+        self.dispatch(PopupEvent::RequestClose { id });
+    }
+
+    fn hover_close(&mut self) {
+        self.sync_from_source();
+        self.hover_open = false;
+        // C05 在当前基线上没有指针离开原因；外点关闭不恢复焦点，与悬停
+        // 关闭的焦点预期一致，且仍由弹层栈拥有唯一的关闭顺序。
+        self.dispatch(PopupEvent::OutsidePress { hit: None });
+    }
+
+    fn pointer_enter_trigger(&mut self) {
+        self.trigger_hover = true;
+        if !self
+            .options
+            .triggers
+            .contains(super::options::PopoverTrigger::HOVER)
+            || self.is_open()
+        {
+            return;
+        }
+        self.request_open(OpenCause::Hover);
+    }
+
+    fn pointer_leave_trigger(&mut self) {
+        self.trigger_hover = false;
+        if self.hover_open && !self.panel_hover {
+            self.hover_close();
+        }
+    }
+
+    fn pointer_enter_panel(&mut self) {
+        self.panel_hover = true;
+        // 指针从触发器直接移入面板时，同一次 move 先派发触发器 leave、
+        // 再派发面板 enter；leave 已经关闭时在这里把悬停打开补回来，净
+        // 状态仍是打开，不会提交一帧关闭。离开到页面时没有 panel enter，
+        // 关闭保持生效。
+        if self
+            .options
+            .triggers
+            .contains(super::options::PopoverTrigger::HOVER)
+            && !self.is_open()
+        {
+            self.request_open(OpenCause::Hover);
+        }
+    }
+
+    fn pointer_leave_panel(&mut self) {
+        self.panel_hover = false;
+        if self.hover_open && !self.trigger_hover {
+            self.hover_close();
+        }
+    }
+
+    fn sync_from_source(&mut self) {
+        if self.open_signal.is_some() {
+            return;
+        }
+        let Ok(desired) = self.open_read.clone().read_once() else {
+            // 读源失效时保留弹层栈的已提交状态，不把故障当作关闭意图。
+            return;
+        };
+        if self.stack.is_open(self.id) == desired {
+            return;
+        }
+        let id = self.id;
+        self.cause = OpenCause::User;
+        self.dispatch(PopupEvent::SetOpen { id, open: desired });
+    }
+
+    fn dispatch(&mut self, event: PopupEvent) {
+        let update = self.stack.apply(event);
+        self.after_update(update);
+    }
+
+    fn after_update(&mut self, update: PopupUpdate<PopoverZone>) {
+        if update.is_empty() {
+            return;
+        }
+        let (commands, changes) = update.into_parts();
+        if let Some(signal) = self.open_signal {
+            let open = self.stack.is_open(self.id);
+            if signal.get() != open {
+                signal.set(open);
+            }
+        }
+        for command in commands {
+            if let Command::Focus(zone) = command {
+                self.focus_zone(zone);
+            }
+        }
+        let mut needs_sync = false;
+        for change in changes {
+            match change {
+                PopupChange::Opened { .. } => {
+                    // 模态作用域在提交时自己保存当前焦点并选择初始焦点；
+                    // 组件先移入面板会让 B07 认为焦点原本就在作用域内，
+                    // 关闭时没有可恢复的触发者。
+                    if self.cause != OpenCause::Hover && !self.options.is_modal() {
+                        self.focus_panel();
+                    }
+                }
+                PopupChange::Closed { reason, .. } => {
+                    self.hover_open = false;
+                    // 受控模式下用户原因已经由 DismissRequested 通知父级；
+                    // 生命周期原因（锚点、窗口）强制关闭，不回写提案，这里
+                    // 补一次回调让父级可以同步自己的 open 值。
+                    if self.open_signal.is_none()
+                        && matches!(
+                            reason,
+                            zenui_behavior::popup::DismissReason::AnchorLost
+                                | zenui_behavior::popup::DismissReason::AnchorHidden
+                                | zenui_behavior::popup::DismissReason::WindowHidden
+                                | zenui_behavior::popup::DismissReason::WindowClosed
+                                | zenui_behavior::popup::DismissReason::TriggerUnmounted
+                        )
+                    {
+                        self.notify_change(false);
+                    }
+                    self.close_children();
+                }
+                PopupChange::OpenRequested { .. } => {
+                    self.notify_change(true);
+                    needs_sync = true;
+                }
+                PopupChange::DismissRequested { .. } => {
+                    self.notify_change(false);
+                    needs_sync = true;
+                }
+                _ => {}
+            }
+        }
+        self.cause = OpenCause::User;
+        if needs_sync {
+            self.sync_from_source();
+        }
+    }
+
+    fn notify_change(&mut self, open: bool) {
+        if let Some(handler) = self.options.on_open_change.clone() {
+            handler.call(open);
+        }
+    }
+
+    fn focus_zone(&self, zone: PopoverZone) {
+        let target = match zone {
+            PopoverZone::Trigger => self.trigger,
+            PopoverZone::Panel => self.panel,
+        };
+        if let Some(target) = target {
+            // 元素引用失效或不在处理器阶段时是显式错误；组件不把焦点错误
+            // 升级成业务失败，仍保持已提交的打开状态。
+            let _ = target.focus();
+        }
+    }
+
+    fn focus_panel(&self) {
+        if let Some(target) = self.initial_focus.or(self.panel) {
+            let _ = target.focus();
+        }
+    }
+
+    fn close_children(&mut self) {
+        let live: Vec<Rc<RefCell<PopoverCore>>> =
+            self.children.iter().filter_map(Weak::upgrade).collect();
+        self.children.retain(|child| child.strong_count() > 0);
+        for child in live {
+            if let Ok(mut child) = child.try_borrow_mut()
+                && child.stack.is_open(child.id)
+            {
+                // 父项消失后子项的锚点子树已不可见；锚点失效路径强制
+                // 关闭（包括受控子项），且不恢复焦点。
+                let id = child.id;
+                child.dispatch(PopupEvent::AnchorLost { id });
+            }
+        }
+    }
+}
