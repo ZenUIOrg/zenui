@@ -1,4 +1,4 @@
-//! 间距、圆角、字号、字重、行高、边框宽度与滚动条宽度 token。
+//! 间距、圆角、字号、字重、行高、边框宽度、滚动条宽度与断点 token。
 
 use super::{TokenDescriptor, TokenId, UnknownToken};
 
@@ -377,6 +377,54 @@ pub enum ScrollbarWidthToken {
     Thin,
     /// `scrollbar.width.default`：8 点。
     Default,
+}
+
+/// 视口与容器尺寸条件的断点 token；名称是 `breakpoint.<档位>`。
+///
+/// 阈值是逻辑点，按“最小尺寸”解释：视口或容器在查询轴上大于等于阈值时
+/// 条件成立。主题可以覆盖单个阈值，场景按当前主题解析；class 词表只暴露
+/// `sm`、`md`、`lg`、`xl` 四个档位，不接受自定义数值。
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum BreakpointToken {
+    /// `breakpoint.sm`：640 点。
+    Small,
+    /// `breakpoint.md`：768 点。
+    Medium,
+    /// `breakpoint.lg`：1024 点。
+    Large,
+    /// `breakpoint.xl`：1280 点。
+    XLarge,
+}
+
+impl BreakpointToken {
+    /// 按 canonical 名称查找断点 token。
+    ///
+    /// # Errors
+    ///
+    /// 名称未登记或属于其它类别时返回 [`UnknownToken`]。
+    pub fn from_name(name: &str) -> Result<Self, UnknownToken> {
+        match TokenId::from_name(name)? {
+            TokenId::Breakpoint(token) => Ok(token),
+            _ => Err(UnknownToken::new(name)),
+        }
+    }
+
+    /// 这个 token 的登记项。
+    ///
+    /// 每个 variant 在登记表中恰有一条记录；缺登记是 crate 内部错误。
+    pub fn descriptor(self) -> &'static TokenDescriptor {
+        TokenId::Breakpoint(self).descriptor()
+    }
+
+    /// canonical 名称。
+    pub fn name(self) -> &'static str {
+        self.descriptor().name()
+    }
+
+    /// 本类别的全部登记项，按登记顺序。
+    pub fn tokens() -> impl Iterator<Item = &'static TokenDescriptor> {
+        super::category_tokens(super::TokenKind::Breakpoint)
+    }
 }
 
 impl ScrollbarWidthToken {

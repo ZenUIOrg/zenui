@@ -80,6 +80,23 @@ pub enum SceneError {
     },
     /// 快照顶层直接包含裸文本；它没有 Node ID，不能成为场景元素。
     BareRootText,
+    /// 尺寸条件出现在无法解析的位置；不会静默当作不成立。
+    UnsupportedSizeCondition {
+        /// 携带该条件的元素。
+        node: NodeId,
+        /// 为什么不支持。
+        reason: &'static str,
+    },
+    /// container 尺寸条件在第二次布局后仍未到达固定点。
+    ///
+    /// 这表示条件依赖它自己控制的尺寸（例如查询的容器宽度随条件结果变化），
+    /// 继续布局会震荡；场景显式失败，而不是返回不稳定几何或迭代任意次数。
+    SizeConditionCycle {
+        /// 激活结果在两次解析之间变化的元素。
+        node: NodeId,
+        /// 该元素查询的最近声明容器；没有容器时为 `None`。
+        container: Option<NodeId>,
+    },
     /// overlay 的放置意图或放置相关属性无法解析。
     InvalidPlacement {
         /// 携带无效放置意图的 overlay 元素。
@@ -158,6 +175,19 @@ impl fmt::Display for SceneError {
             Self::BareRootText => {
                 f.write_str("a top-level text node has no Node ID and cannot enter a scene")
             }
+            Self::UnsupportedSizeCondition { node, reason } => {
+                write!(f, "{node:?} has an unsupported size condition: {reason}")
+            }
+            Self::SizeConditionCycle { node, container } => match container {
+                Some(container) => write!(
+                    f,
+                    "{node:?} does not reach a fixed point after the second layout pass: its size conditions depend on container {container:?}"
+                ),
+                None => write!(
+                    f,
+                    "{node:?} does not reach a fixed point after the second layout pass: its size conditions depend on the size they control"
+                ),
+            },
             Self::InvalidPlacement { node, reason } => {
                 write!(f, "{node:?} has an invalid overlay placement: {reason}")
             }

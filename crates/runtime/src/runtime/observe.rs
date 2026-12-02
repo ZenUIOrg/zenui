@@ -1093,9 +1093,10 @@ pub(super) fn collect_focusable(state: &State, nodes: &[MountedNode], order: &mu
 
 /// 收集窗口化 For 的行带元数据；窗口外行没有节点，几何全靠这条记录定位。
 ///
-/// `container` 是正在遍历的子树最近的垂直裁剪祖先元素。声明溢出是基础
-/// class 声明（状态变体只能设置绘制属性，宏与场景两侧都会拒绝），因此这里
-/// 读源码顺序的最后一条基础声明即可，不需要环境或主题。
+/// `container` 是正在遍历的子树最近的垂直裁剪祖先元素。这里只读基础 class
+/// 声明：状态变体只能设置绘制属性，宏与场景两侧都会拒绝；尺寸条件可以设置
+/// 溢出，但运行时没有视口或容器尺寸，无法在这里求值。场景的 `SceneRowBand`
+/// 按实际解析后的样式重新解析容器，场景几何才是权威。
 pub(super) fn collect_row_bands(
     state: &State,
     nodes: &[MountedNode],

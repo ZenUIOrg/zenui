@@ -1,6 +1,6 @@
 # 设计 token 与主题
 
-`zenui-style` 的 `token` 模块登记设计 token，`theme` 模块定义平台中立的 `Theme` 契约。class 词表把间距、圆角、字号、字重、行高、字距、边框宽度、滚动条宽度与颜色声明发射为 token 引用；场景构建时按 `SceneEnv` 携带的 `Theme` 解析成具体值。绘制调色板不再是独立的视觉权威：`RenderPalette::from_theme` 把颜色 token 映射成 intrinsic 视觉使用的颜色，场景构建时从同一主题派生并随场景交给绘制。迁移顺序见 [ADR-0045](../adr/0045-design-tokens-and-theming.md)。
+`zenui-style` 的 `token` 模块登记设计 token，`theme` 模块定义平台中立的 `Theme` 契约。class 词表把间距、圆角、字号、字重、行高、字距、边框宽度、滚动条宽度与颜色声明发射为 token 引用，尺寸条件把断点档位发射为断点 token；场景构建时按 `SceneEnv` 携带的 `Theme` 解析成具体值。绘制调色板不再是独立的视觉权威：`RenderPalette::from_theme` 把颜色 token 映射成 intrinsic 视觉使用的颜色，场景构建时从同一主题派生并随场景交给绘制。迁移顺序见 [ADR-0045](../adr/0045-design-tokens-and-theming.md)。
 
 ## Token 登记
 
@@ -21,6 +21,7 @@
 | 动效曲线 | `MotionEasingToken` | `motion.easing.` | 3 | 千分比三次贝塞尔控制点 |
 | z 层级 | `ZLayerToken` | `z.` | 7 | 相对层级整数 |
 | 滚动条宽度 | `ScrollbarWidthToken` | `scrollbar.width.` | 3 | 逻辑点；`0` 隐藏滚动条 |
+| 尺寸断点 | `BreakpointToken` | `breakpoint.` | 4 | 逻辑点；最小尺寸阈值 |
 
 值不含 `f32`：长度用逻辑点，行高用 1/64 定点倍数，字距用 1/64 em 定点值，曲线控制点用千分比整数，阴影几何用逻辑点并引用颜色 token。登记表的顺序是主题固定容量存储的下标，测试固定了每类别顺序与名称。
 
@@ -37,6 +38,7 @@
 - 动效：`motion.duration.instant`、`fast`、`normal`、`slow` 对应 0、100、200、300 毫秒；`motion.easing.standard`、`decelerate`、`accelerate` 是三条内建曲线。
 - z 层级：`z.base`、`z.raised`、`z.sticky`、`z.overlay`、`z.modal`、`z.toast`、`z.tooltip` 对应 0、10、20、30、40、50、60。
 - 滚动条宽度：`scrollbar.width.none`、`scrollbar.width.thin`、`scrollbar.width.default` 对应 0、4、8 逻辑点；`none` 只隐藏覆盖层，滚动仍可用。`scrollbar-none`、`scrollbar-thin`、`scrollbar-auto` 分别引用这三项。
+- 尺寸断点：`breakpoint.sm`、`breakpoint.md`、`breakpoint.lg`、`breakpoint.xl` 对应 640、768、1024、1280 逻辑点。class 的 `sm:`…`xl:`、`h-sm:`…`h-xl:`、`@sm:`…`@xl:` 与 `@h-sm:`…`@h-xl:` 按这些阈值做最小尺寸比较；主题覆盖阈值后，视口与 container 条件同时使用新值。
 
 ### 颜色角色
 
@@ -78,7 +80,7 @@
 - `Theme::high_contrast(HighContrastColors)` 用宿主采样的系统颜色替换全部颜色。
 - `Theme::empty()` 返回没有任何值的自定义主题。
 
-前三种主题覆盖全部 83 个 token；`empty` 需要应用逐项填入。`get` 与类型化访问器在缺失时返回 `MissingToken`，不会回退默认值；`set` 校验值形状，类别不匹配返回 `TokenValueMismatch` 且不改写主题。应用覆盖从内建主题出发改写个别 token，`mode` 保持不变；从 `empty` 开始填满则得到 `ThemeMode::Custom`。
+前三种主题覆盖全部 87 个 token；`empty` 需要应用逐项填入。`get` 与类型化访问器在缺失时返回 `MissingToken`，不会回退默认值；`set` 校验值形状，类别不匹配返回 `TokenValueMismatch` 且不改写主题。应用覆盖从内建主题出发改写个别 token，`mode` 保持不变；从 `empty` 开始填满则得到 `ThemeMode::Custom`。
 
 ```rust,ignore
 let mut theme = Theme::light();
@@ -180,7 +182,7 @@ class 词表是封闭的 token 名表：`bg-[#ff0000]`、`p-[7px]`、`rounded-[3
 
 单元测试固定了以下事实：每个 token 恰有一条登记并完成名称往返；登记名称唯一且按类别分组；未知、空与大小写不符的名称返回错误；各数值刻度单调递增，字距刻度关于 `normal` 对称；内建主题为每个 token 提供同类别值；缺失 token 与类别不匹配是显式错误；高对比度按上表映射系统颜色；每个既有 class utility 在浅色主题下解析成迁移前的默认值，深色主题只改变颜色 token；`inset-*`、`inset-x-*`、`inset-y-*` 与单边 inset 共用间距刻度，`static`、`relative`、`absolute`、`h-full`、`aspect-square`、`aspect-video` 是字面值，非法步长与未知比例在展开期报错；`z-*` 映射到 `z.*` token、状态变体被拒绝、主题覆盖值（含负值）进入场景顺序；`bg-[#ff0000]`、`p-[7px]`、`rounded-[3px]` 等硬编码值不是 class utility；内建 light/dark 主题派生的调色板逐字段等于迁移前的调色板，自定义主题按文档化的 alpha 派生 selection、caret 与滚动条；空主题缺少调色板颜色 token 是显式错误。
 
-场景与像素测试固定了主题的消费行为：`shadow-*` 解析成 token 几何与 `color.shadow` 颜色且只扩大绘制范围，`transition-*` 解析成毫秒与曲线并只在目标变化时产生中间帧，绘制变换按定档进入 `ResolvedStyle` 且不改变稳定几何；同一快照在浅色与深色主题下得到不同的颜色但相同几何；自定义主题覆盖间距 token 会改变布局；调色板完整但不含 class 引用 token 的主题是 `MissingStyleToken`；inline `Color::Token` 与 class 颜色一样按环境主题解析，缺失时是 `MissingStyleToken`；场景报告从环境主题派生的调色板，主题切换改变调色板与像素但保留几何；空主题缺少调色板颜色 token 是 `MissingThemeToken`；高对比度主题把清屏色与内建视觉改为系统颜色，且不修改环境主题。外轮廓与焦点环走同一条 token 路径：`outline-*`/`ring-*` 的宽度、间隙、颜色与圆角进入 `ResolvedStyle`，像素测试覆盖带宽、间隙、圆角与窗口 scale 以及 light/dark/高对比度取值；`focus-visible:ring` 只在键盘模态绘制，场景测试固定矩形、命中与 UIA 边界不变。
+场景与像素测试固定了主题的消费行为：`shadow-*` 解析成 token 几何与 `color.shadow` 颜色且只扩大绘制范围，`transition-*` 解析成毫秒与曲线并只在目标变化时产生中间帧，绘制变换按定档进入 `ResolvedStyle` 且不改变稳定几何；同一快照在浅色与深色主题下得到不同的颜色但相同几何；自定义主题覆盖间距 token 会改变布局；调色板完整但不含 class 引用 token 的主题是 `MissingStyleToken`；inline `Color::Token` 与 class 颜色一样按环境主题解析，缺失时是 `MissingStyleToken`；场景报告从环境主题派生的调色板，主题切换改变调色板与像素但保留几何；空主题缺少调色板颜色 token 是 `MissingThemeToken`；高对比度主题把清屏色与内建视觉改为系统颜色，且不修改环境主题。尺寸断点同样由主题提供：场景测试用覆盖后的 `breakpoint.*` 验证视口与 container 条件同时使用新阈值；缺失断点 token 是 `MissingStyleToken`。外轮廓与焦点环走同一条 token 路径：`outline-*`/`ring-*` 的宽度、间隙、颜色与圆角进入 `ResolvedStyle`，像素测试覆盖带宽、间隙、圆角与窗口 scale 以及 light/dark/高对比度取值；`focus-visible:ring` 只在键盘模态绘制，场景测试固定矩形、命中与 UIA 边界不变。
 
 ```sh,ignore
 cargo test -p zenui-style --locked

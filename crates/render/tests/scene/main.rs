@@ -20,6 +20,7 @@ mod presentation_view;
 mod retained;
 mod scene;
 mod segmentation;
+mod size_conditions;
 mod stacking;
 mod text_assets;
 mod text_layout;

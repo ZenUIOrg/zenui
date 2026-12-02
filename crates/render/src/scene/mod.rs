@@ -2,7 +2,8 @@
 //!
 //! 子模块按职责拆分：`build` 构建 Taffy 树与样式输入，`caret` 把多行输入的
 //! 视觉行导航映射到 caret stops，`layout` 完成重排并发射元素几何，`style`
-//! 解析 intrinsic 与声明，`motion` 持有确定性时钟、paint 过渡与 overlay 进出场，
+//! 解析 intrinsic 与声明，`conditions` 测量声明容器并完成 container 尺寸条件的
+//! 第二次布局，`motion` 持有确定性时钟、paint 过渡与 overlay 进出场，
 //! `overlay` 测量并放置 `overlay` intrinsic，`scroll` 推导每容器滚动范围与
 //! 覆盖层，`stacking` 决定同级 z 顺序与 overlay 层的提升，`interaction` 携带
 //! 宿主交互环境，`view` 跟踪每个树的呈现视图。
@@ -13,6 +14,7 @@
 
 mod build;
 mod caret;
+mod conditions;
 mod damage;
 mod error;
 mod interaction;
@@ -563,9 +565,10 @@ impl PaintEntry {
 /// 一次场景构建的布局计数（ADR-0042）。
 ///
 /// 计数是确定性的整数：`nodes_recomputed` 是本次构建失效缓存或新建的保留
-/// 布局节点数（元素与文本 leaf；合成根不计入），全量重建等于快照节点数；
-/// `full_rebuilds` 是丢弃保留布局的次数，0 或 1。测试与性能门禁经
-/// [`Scene::layout_stats`] 读取。
+/// 布局节点数（元素与文本 leaf；合成根不计入）。全量重建至少等于快照节点数；
+/// container 尺寸条件会让受影响的节点在第二次布局中再计数一次，因此可以
+/// 超过节点总数。`full_rebuilds` 是丢弃保留布局的次数，0 或 1。测试与性能
+/// 门禁经 [`Scene::layout_stats`] 读取。
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct LayoutStats {
     nodes_recomputed: u64,
@@ -599,6 +602,12 @@ impl LayoutStats {
 
     /// 把每次构建都会重新测量的 overlay 节点并入重算数。
     pub(super) const fn with_overlay_nodes(mut self, nodes: u64) -> Self {
+        self.nodes_recomputed += nodes;
+        self
+    }
+
+    /// 把尺寸条件第二次布局失效的节点并入重算数。
+    pub(super) const fn plus_nodes(mut self, nodes: u64) -> Self {
         self.nodes_recomputed += nodes;
         self
     }

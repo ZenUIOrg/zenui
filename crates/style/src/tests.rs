@@ -1,9 +1,9 @@
 use super::*;
 use crate::theme::Theme;
 use crate::token::{
-    BorderWidthToken, FontSizeToken, FontWeightToken, LetterSpacingToken, LineHeightToken,
-    MotionDurationToken, MotionEasingToken, RadiusToken, ScrollbarWidthToken, ShadowToken,
-    SpacingToken, TokenValue, ZLayerToken,
+    BorderWidthToken, BreakpointToken, FontSizeToken, FontWeightToken, LetterSpacingToken,
+    LineHeightToken, MotionDurationToken, MotionEasingToken, RadiusToken, ScrollbarWidthToken,
+    ShadowToken, SpacingToken, TokenId, TokenKind, TokenValue, ZLayerToken,
 };
 
 fn declaration(property: Property, value: StyleValue) -> StyleDeclaration {
@@ -1378,4 +1378,125 @@ fn grid_templates_and_spans_are_bounded_and_layout_only() {
     ] {
         assert!(!property.is_paint(), "{property:?} changes layout");
     }
+}
+
+#[test]
+fn viewport_and_container_conditions_parse_with_breakpoint_ranks() {
+    let parsed = parse_class_literal(
+        "sm:flex-row md:flex-row lg:flex-row xl:flex-row h-sm:h-full h-md:h-full @sm:flex-col @h-md:flex-col",
+    )
+    .expect("size conditions may set layout properties");
+    assert_eq!(
+        parsed
+            .iter()
+            .map(|declaration| declaration.condition())
+            .collect::<Vec<_>>(),
+        vec![
+            Condition::ViewportWidth(Breakpoint::Small),
+            Condition::ViewportWidth(Breakpoint::Medium),
+            Condition::ViewportWidth(Breakpoint::Large),
+            Condition::ViewportWidth(Breakpoint::XLarge),
+            Condition::ViewportHeight(Breakpoint::Small),
+            Condition::ViewportHeight(Breakpoint::Medium),
+            Condition::ContainerWidth(Breakpoint::Small),
+            Condition::ContainerHeight(Breakpoint::Medium),
+        ]
+    );
+    assert!(Condition::ViewportWidth(Breakpoint::Small).is_size());
+    assert!(Condition::ViewportWidth(Breakpoint::Small).is_viewport_size());
+    assert!(!Condition::ViewportWidth(Breakpoint::Small).is_state_variant());
+    assert!(Condition::ContainerHeight(Breakpoint::Medium).is_container_size());
+    assert!(!Condition::ContainerHeight(Breakpoint::Medium).is_state_variant());
+    assert!(!Condition::Hover.is_size());
+    assert!(Condition::Hover.is_state_variant());
+    assert_eq!(
+        Condition::ViewportWidth(Breakpoint::Small).rank(),
+        2,
+        "the smallest viewport breakpoint ranks above dark"
+    );
+    assert!(Condition::Dark.rank() < Condition::ViewportWidth(Breakpoint::Small).rank());
+    assert!(Condition::ViewportWidth(Breakpoint::XLarge).rank() < Condition::Hover.rank());
+    assert!(
+        Condition::ViewportWidth(Breakpoint::Small).rank()
+            < Condition::ContainerWidth(Breakpoint::Small).rank(),
+        "container conditions outrank viewport conditions at the same breakpoint"
+    );
+    assert!(
+        Condition::ContainerWidth(Breakpoint::Small).rank()
+            < Condition::ViewportWidth(Breakpoint::Medium).rank(),
+        "a larger breakpoint outranks a smaller one across query sources"
+    );
+    assert!(
+        Condition::ContainerWidth(Breakpoint::Small).rank()
+            < Condition::ContainerWidth(Breakpoint::Medium).rank(),
+        "larger breakpoints outrank smaller ones"
+    );
+}
+
+#[test]
+fn container_declarations_are_unconditional_and_size_conditions_are_closed() {
+    let parsed = parse_class_literal("container @sm:flex-row container-size").expect("parse");
+    assert_eq!(
+        parsed
+            .iter()
+            .map(|declaration| (declaration.property(), declaration.value()))
+            .collect::<Vec<_>>(),
+        vec![
+            (
+                Property::Container,
+                StyleValue::Container(ContainerType::InlineSize)
+            ),
+            (Property::FlexDirection, StyleValue::Row),
+            (
+                Property::Container,
+                StyleValue::Container(ContainerType::Size)
+            ),
+        ]
+    );
+    assert!(!Property::Container.is_paint());
+    let conditional = parse_class_literal("@sm:container").expect_err("conditional container");
+    assert_eq!(
+        conditional[0].message(),
+        "the container class is declared unconditionally"
+    );
+    let state = parse_class_literal("hover:@sm:flex-row").expect_err("compound condition");
+    assert_eq!(
+        state[0].message(),
+        "compound class conditions are not supported"
+    );
+    for class in [
+        "xxl:flex-row",
+        "h-xxl:flex-row",
+        "@xxl:flex-row",
+        "@h-xxl:flex-row",
+    ] {
+        let errors = parse_class_literal(class).expect_err("unknown breakpoint");
+        assert_eq!(errors[0].message(), "unknown class condition", "{class}");
+    }
+    assert_eq!(Breakpoint::from_name("sm"), Some(Breakpoint::Small));
+    assert_eq!(Breakpoint::from_name("xl"), Some(Breakpoint::XLarge));
+    assert_eq!(Breakpoint::from_name("xxl"), None);
+}
+
+#[test]
+fn breakpoint_tokens_carry_the_min_size_policy() {
+    let theme = Theme::light();
+    assert_eq!(theme.breakpoint(BreakpointToken::Small), Ok(640));
+    assert_eq!(theme.breakpoint(BreakpointToken::Medium), Ok(768));
+    assert_eq!(theme.breakpoint(BreakpointToken::Large), Ok(1024));
+    assert_eq!(theme.breakpoint(BreakpointToken::XLarge), Ok(1280));
+    assert_eq!(Breakpoint::Small.token(), BreakpointToken::Small);
+    assert_eq!(Breakpoint::ALL.len(), 4);
+    assert_eq!(
+        TokenId::from_name("breakpoint.md"),
+        Ok(TokenId::Breakpoint(BreakpointToken::Medium))
+    );
+    assert_eq!(
+        TokenId::Breakpoint(BreakpointToken::Large).name(),
+        "breakpoint.lg"
+    );
+    assert_eq!(
+        TokenId::Breakpoint(BreakpointToken::Large).kind(),
+        TokenKind::Breakpoint
+    );
 }

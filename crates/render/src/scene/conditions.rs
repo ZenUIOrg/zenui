@@ -1,0 +1,282 @@
+//! 尺寸条件的第二次布局：测量声明容器、重解析条件样式并校验固定点。
+//!
+//! 视口尺寸条件在第一次布局就按 [`Viewport`] 解析；container 条件需要先有
+//! 容器内容盒，因此第一次布局把它们当作不成立。测量后，带 container 条件的
+//! 元素按最近合格容器重新解析；Taffy 输入真正变化时只重排失效子树。第二次
+//! 布局结束后用同一组测量再解析一遍：若结果与已应用样式不同，说明条件依赖
+//! 它自己控制的尺寸，场景返回显式循环错误，而不是继续迭代或静默震荡。
+//!
+//! 条件只改变样式与几何，不改变 Node ID、快照或业务状态；resize 只是新的
+//! viewport 输入，保留布局按现有规则全量重建。
+
+use std::collections::{HashMap, HashSet};
+
+use taffy::NodeId as TaffyNodeId;
+use zenui_presentation::{
+    NodeId, PresentationKey, PresentationSnapshot, SnapshotElement, SnapshotNode,
+};
+use zenui_style::ContainerType;
+
+use crate::SceneError;
+use crate::layout::geometry::Viewport;
+use crate::layout::layout_error;
+use crate::text::TextShaper;
+
+use super::build::{Kind, element_layout, is_overlay_element};
+use super::interaction::{InteractionPaths, SceneEnv};
+use super::retained::{NodeMeta, RetainedLayout, SnapshotIndex, compute_layout};
+use super::style::{ResolvedStyle, SizeContext};
+
+/// 一个声明容器的内容盒测量；container 条件读取这两个值。
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) struct ContainerMeasure {
+    pub(super) width: f32,
+    pub(super) height: f32,
+}
+
+/// 快照里是否有 container 尺寸条件；没有时场景跳过整个第二次布局。
+pub(super) fn has_container_conditions(snapshot: &PresentationSnapshot) -> bool {
+    snapshot.elements().any(element_has_container_condition)
+}
+
+/// 单个元素是否声明了 container 尺寸条件。
+pub(super) fn element_has_container_condition(element: &SnapshotElement) -> bool {
+    element
+        .styles()
+        .iter()
+        .any(|declaration| declaration.condition().is_container_size())
+}
+
+/// 解析一个元素的尺寸环境：当前视口 + 最近合格容器的测量。
+///
+/// 宽度条件查询最近的 `container` 或 `container-size` 祖先；高度条件只查询
+/// 最近的 `container-size` 祖先。第一个合格祖先即使尚未测量也终止该轴的
+/// 查找：未测量表示条件不成立，而不是跳到一个更远的容器。
+pub(super) fn size_context(
+    nodes: &HashMap<PresentationKey, TaffyNodeId>,
+    meta: &HashMap<TaffyNodeId, NodeMeta>,
+    index: &SnapshotIndex<'_>,
+    key: PresentationKey,
+    viewport: Viewport,
+    measures: &HashMap<NodeId, ContainerMeasure>,
+) -> SizeContext {
+    let mut context = SizeContext::viewport(viewport.width(), viewport.height());
+    let mut width_resolved = false;
+    let mut height_resolved = false;
+    let mut current = index.parent(key);
+    while let Some(parent) = current {
+        if let Some(&node) = nodes.get(&parent)
+            && let Some(meta) = meta.get(&node)
+        {
+            let container = meta.resolved.and_then(ResolvedStyle::container);
+            if !width_resolved && container.is_some() {
+                width_resolved = true;
+                context.container_width =
+                    element_id(meta).and_then(|id| measures.get(&id).map(|measure| measure.width));
+            }
+            if !height_resolved && container == Some(ContainerType::Size) {
+                height_resolved = true;
+                context.container_height =
+                    element_id(meta).and_then(|id| measures.get(&id).map(|measure| measure.height));
+            }
+        }
+        if width_resolved && height_resolved {
+            break;
+        }
+        current = index.parent(parent);
+    }
+    context
+}
+
+fn element_id(meta: &NodeMeta) -> Option<NodeId> {
+    match meta.kind {
+        Kind::Element(id) => Some(id),
+        Kind::Text => None,
+    }
+}
+
+impl RetainedLayout {
+    /// 解析 container 尺寸条件并做有界的第二次布局。
+    ///
+    /// 返回本次因条件变化而失效的布局节点数。没有 container 条件时不解码
+    /// 任何声明；第一次布局已经是最终结果。
+    pub(super) fn resolve_size_conditions(
+        &mut self,
+        snapshot: &PresentationSnapshot,
+        viewport: Viewport,
+        env: &SceneEnv,
+        paths: &InteractionPaths,
+        shaper: &mut TextShaper,
+    ) -> Result<u64, SceneError> {
+        if !self.size_conditions {
+            return Ok(0);
+        }
+        reject_overlay_conditions(snapshot)?;
+        let index = SnapshotIndex::new(snapshot);
+        let measured = self.measure_containers(snapshot)?;
+        let mut invalidated: HashSet<TaffyNodeId> = HashSet::new();
+        let mut changed = false;
+        for element in snapshot.elements() {
+            if !element_has_container_condition(element) {
+                continue;
+            }
+            let context = size_context(
+                &self.nodes,
+                &self.meta,
+                &index,
+                element.key(),
+                viewport,
+                &measured,
+            );
+            let Some(&node) = self.nodes.get(&element.key()) else {
+                continue;
+            };
+            let Some(applied) = self.meta.get(&node).map(|meta| meta.size_context) else {
+                continue;
+            };
+            if applied == context {
+                continue;
+            }
+            self.refresh_element(snapshot, element, context, env, paths, &mut invalidated)?;
+            changed = true;
+        }
+        if !invalidated.is_empty() {
+            compute_layout(&mut self.tree, self.root, viewport, shaper)?;
+        }
+        if changed {
+            // 第二次布局后重新测量；条件若依赖它自己控制的尺寸，激活集合会
+            // 再次改变，这里显式拒绝，不进入无界迭代。
+            let settled = self.measure_containers(snapshot)?;
+            for element in snapshot.elements() {
+                if !element_has_container_condition(element) {
+                    continue;
+                }
+                let context = size_context(
+                    &self.nodes,
+                    &self.meta,
+                    &index,
+                    element.key(),
+                    viewport,
+                    &settled,
+                );
+                self.verify_condition(snapshot, element, context, env, paths, &index)?;
+            }
+            self.measures = settled;
+        } else {
+            self.measures = measured;
+        }
+        Ok(invalidated.len() as u64)
+    }
+
+    /// 第二次布局后的固定点校验；结果变化即条件循环。
+    fn verify_condition(
+        &mut self,
+        snapshot: &PresentationSnapshot,
+        element: &SnapshotElement,
+        context: SizeContext,
+        env: &SceneEnv,
+        paths: &InteractionPaths,
+        index: &SnapshotIndex<'_>,
+    ) -> Result<(), SceneError> {
+        let Some(&node) = self.nodes.get(&element.key()) else {
+            return Ok(());
+        };
+        let Some(meta) = self.meta.get(&node) else {
+            return Ok(());
+        };
+        let top_level = self.tree.parent(node) == Some(self.root);
+        let fresh = element_layout(snapshot, env, paths, element, top_level, context)?;
+        let stable =
+            meta.style.as_ref() == Some(&fresh.style) && meta.resolved == Some(fresh.resolved);
+        if stable {
+            return Ok(());
+        }
+        let container = nearest_container(&self.nodes, &self.meta, index, element.key());
+        // 上一次构建的状态不再是可信的固定点；下一次构建必须重新验算，
+        // 即使快照与环境都没有变化。
+        self.measures.clear();
+        Err(SceneError::SizeConditionCycle {
+            node: element.id(),
+            container,
+        })
+    }
+
+    /// 测量全部声明容器的内容盒，按 Node ID 索引。
+    fn measure_containers(
+        &self,
+        snapshot: &PresentationSnapshot,
+    ) -> Result<HashMap<NodeId, ContainerMeasure>, SceneError> {
+        let mut measures = HashMap::new();
+        for element in snapshot.elements() {
+            let Some(&node) = self.nodes.get(&element.key()) else {
+                continue;
+            };
+            let Some(meta) = self.meta.get(&node) else {
+                continue;
+            };
+            if meta.resolved.and_then(ResolvedStyle::container).is_none() {
+                continue;
+            }
+            let layout = self.tree.layout(node).map_err(layout_error)?;
+            let width = (layout.size.width
+                - layout.border.left
+                - layout.border.right
+                - layout.padding.left
+                - layout.padding.right)
+                .max(0.0);
+            let height = (layout.size.height
+                - layout.border.top
+                - layout.border.bottom
+                - layout.padding.top
+                - layout.padding.bottom)
+                .max(0.0);
+            measures.insert(element.id(), ContainerMeasure { width, height });
+        }
+        Ok(measures)
+    }
+}
+
+/// 循环错误里报告最近的声明容器；没有容器时返回 `None`。
+fn nearest_container(
+    nodes: &HashMap<PresentationKey, TaffyNodeId>,
+    meta: &HashMap<TaffyNodeId, NodeMeta>,
+    index: &SnapshotIndex<'_>,
+    key: PresentationKey,
+) -> Option<NodeId> {
+    let mut current = index.parent(key);
+    while let Some(parent) = current {
+        if let Some(&node) = nodes.get(&parent)
+            && let Some(meta) = meta.get(&node)
+            && meta.resolved.and_then(ResolvedStyle::container).is_some()
+        {
+            return element_id(meta);
+        }
+        current = index.parent(parent);
+    }
+    None
+}
+
+/// 拒绝 overlay 子树里的 container 条件：overlay 的尺寸由放置阶段独立测量，
+/// 无法参与页面布局的有界两次布局；显式报错而不是把条件当作不成立。
+fn reject_overlay_conditions(snapshot: &PresentationSnapshot) -> Result<(), SceneError> {
+    fn check(node: &SnapshotNode, inside_overlay: bool) -> Result<(), SceneError> {
+        let SnapshotNode::Element(element) = node else {
+            return Ok(());
+        };
+        let inside = inside_overlay || is_overlay_element(element);
+        if inside && element_has_container_condition(element) {
+            return Err(SceneError::UnsupportedSizeCondition {
+                node: element.id(),
+                reason: "container size conditions cannot resolve inside an overlay subtree",
+            });
+        }
+        for child in element.children() {
+            check(child, inside)?;
+        }
+        Ok(())
+    }
+    for root in snapshot.roots() {
+        check(root, false)?;
+    }
+    Ok(())
+}

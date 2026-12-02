@@ -356,8 +356,12 @@ _Avoid_: inline css, dynamic css
 _Avoid_: css class, utility string
 
 **Condition**:
-一条声明生效所需的已提交状态、应用外观或宿主瞬态，例如 `dark:`、`hover:`、`aria-pressed:`、`selected:`、`invalid:`、`drag-over:`；同属性冲突先比条件 rank，再比源码顺序。状态变体只能设置绘制属性。
-_Avoid_: pseudo-class, selector
+一条声明生效所需的已提交状态、应用外观、宿主瞬态或尺寸输入，例如 `dark:`、`hover:`、`aria-pressed:`、`selected:`、`invalid:`、`drag-over:`、`sm:`、`@md:`；同属性冲突先比条件 rank，再比源码顺序。状态变体只能设置绘制属性；尺寸条件可以设置布局属性，在场景构建期解析。
+_Avoid_: pseudo-class, selector, media query
+
+**Size condition**:
+class 中的视口或 container 尺寸条件：`sm:`…`xl:` 与 `h-sm:`…`h-xl:` 查询视口逻辑宽高，`@sm:`…`@xl:` 与 `@h-sm:`…`@h-xl:` 查询最近声明容器的内容盒；阈值来自 `breakpoint.*` token，按最小尺寸比较。container 条件需要显式 `container`/`container-size` 祖先，在场景构建期做一次有界第二次布局；第二次布局后仍不稳定是显式循环错误。尺寸条件只改变样式与几何，不改变 Node ID、快照、焦点或业务状态。
+_Avoid_: media query, breakpoint listener, resize signal
 
 **Focus ring**:
 由 `outline-*` 与 `ring-*` 词表绘制在元素边框盒之外的焦点或装饰轮廓；宽度、间隙、颜色与圆角进入绘制，但不参与布局、命中测试或 UIA 边界。`focus-visible:ring` 只在键盘模态下出现，环色由主题的 `color.ring` / `color.ring-border` 解析。
@@ -368,7 +372,7 @@ _Avoid_: border (when meaning the outer ring), box-shadow ring
 _Avoid_: theme (when meaning the OS mode), color scheme
 
 **Design token**:
-样式词表中的命名视觉值：颜色、间距、圆角、字号、字重、行高、边框宽度、阴影、动效与 z 层级。登记在 `zenui-style::token`，具体值由主题提供，组件不复制数值。class 解析把既有 utility 发射为 token 引用，场景按主题解析；绘制调色板也从同一主题派生。
+样式词表中的命名视觉值：颜色、间距、圆角、字号、字重、行高、边框宽度、滚动条宽度、尺寸断点、阴影、动效与 z 层级。登记在 `zenui-style::token`，具体值由主题提供，组件不复制数值。class 解析把既有 utility 发射为 token 引用，场景按主题解析；绘制调色板也从同一主题派生。
 _Avoid_: css variable, utility value
 
 **Theme**:

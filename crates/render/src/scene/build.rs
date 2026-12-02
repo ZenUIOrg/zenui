@@ -30,7 +30,7 @@ use crate::text::TextContext;
 use super::display_text;
 use super::interaction::{InteractionPaths, SceneEnv, hovered_path_contains, press_path_contains};
 use super::retained::NodeMeta;
-use super::style::{ElementState, Intrinsic, ResolvedStyle, resolve_style};
+use super::style::{ElementState, Intrinsic, ResolvedStyle, SizeContext, resolve_style};
 
 /// 快照发布的数据属性。class 与 style:* 不在其中：场景 seam 不理解它们，
 /// 因此显式报错而不是静默丢弃。角色、名称、状态、方向、层级、值范围与关系
@@ -94,6 +94,7 @@ pub(super) fn element_layout(
     paths: &InteractionPaths,
     element: &SnapshotElement,
     top_level: bool,
+    size: SizeContext,
 ) -> Result<ElementLayout, SceneError> {
     let intrinsic =
         Intrinsic::from_tag(element.tag()).ok_or_else(|| SceneError::UnsupportedTag {
@@ -167,6 +168,7 @@ pub(super) fn element_layout(
         read_only: state_flag(SnapshotState::ReadOnly),
         indeterminate: state_flag(SnapshotState::Indeterminate),
         invalid: state_flag(SnapshotState::Invalid),
+        size,
     };
     let (mut style, mut resolved, declared_cursor) = resolve_style(
         with_grow(base, top_level),
@@ -300,6 +302,8 @@ pub(super) struct Builder<'a> {
     pub(super) snapshot: &'a PresentationSnapshot,
     pub(super) env: &'a SceneEnv,
     pub(super) paths: &'a InteractionPaths,
+    /// 本次构建的视口；视口尺寸条件在第一次布局就解析。
+    viewport: Viewport,
     pub(super) tree: TaffyTree<TextContext>,
     /// key → Taffy 节点；文本与元素都登记。
     pub(super) nodes: HashMap<PresentationKey, TaffyNodeId>,
@@ -319,11 +323,13 @@ impl<'a> Builder<'a> {
         snapshot: &'a PresentationSnapshot,
         env: &'a SceneEnv,
         paths: &'a InteractionPaths,
+        viewport: Viewport,
     ) -> Self {
         Self {
             snapshot,
             env,
             paths,
+            viewport,
             tree: TaffyTree::new(),
             nodes: HashMap::new(),
             meta: HashMap::new(),
@@ -332,7 +338,8 @@ impl<'a> Builder<'a> {
     }
 
     /// 构建合成根及其顶层元素，返回合成根节点。
-    pub(super) fn build_roots(&mut self, viewport: Viewport) -> Result<TaffyNodeId, SceneError> {
+    pub(super) fn build_roots(&mut self) -> Result<TaffyNodeId, SceneError> {
+        let viewport = self.viewport;
         let mut roots = Vec::new();
         for root in self.snapshot.roots() {
             match root {
@@ -357,7 +364,17 @@ impl<'a> Builder<'a> {
         element: &SnapshotElement,
         top_level: bool,
     ) -> Result<TaffyNodeId, SceneError> {
-        let layout = element_layout(self.snapshot, self.env, self.paths, element, top_level)?;
+        // 第一次布局只有视口尺寸；container 条件在测量后由场景的第二次
+        // 布局解析，因此这里不激活任何容器条件。
+        let size = SizeContext::viewport(self.viewport.width(), self.viewport.height());
+        let layout = element_layout(
+            self.snapshot,
+            self.env,
+            self.paths,
+            element,
+            top_level,
+            size,
+        )?;
         let node = match layout.intrinsic {
             Intrinsic::TextInput => {
                 let display = layout.display_text.clone().unwrap_or_default();
@@ -396,6 +413,7 @@ impl<'a> Builder<'a> {
                 cursor: layout.cursor,
                 cursor_control: layout.cursor_control,
                 child_keys: element.children().map(SnapshotNode::key).collect(),
+                size_context: size,
             },
         );
         Ok(node)
@@ -456,6 +474,7 @@ impl<'a> Builder<'a> {
                 cursor: None,
                 cursor_control: false,
                 child_keys: Vec::new(),
+                size_context: SizeContext::viewport(self.viewport.width(), self.viewport.height()),
             },
         );
         Ok(node)
