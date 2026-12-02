@@ -68,6 +68,20 @@ impl Clone for ElementRef {
     }
 }
 
+impl PartialEq for ElementRef {
+    /// 两个句柄相等当且仅当它们描述同一 runtime 的同一槽位代际。
+    ///
+    /// 相等比较的是引用身份，不是当前绑定的元素：同一句柄重新绑定后仍是
+    /// 同一引用，两个不同句柄即使绑定到同一元素也不相等。
+    fn eq(&self, other: &Self) -> bool {
+        self.runtime == other.runtime
+            && self.slot == other.slot
+            && self.generation == other.generation
+    }
+}
+
+impl Eq for ElementRef {}
+
 impl ElementRef {
     pub(crate) const fn new(runtime: u32, slot: u32, generation: u32) -> Self {
         Self {

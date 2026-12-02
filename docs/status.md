@@ -2,7 +2,7 @@
 
 本页描述当前 `main` 上实际交付的能力，以及仍然开放的缺口。它不替代测试或验收记录：每一行都指向可执行的测试或历史验收页。历史验收页冻结在各自 baseline，不描述当前实现。
 
-核对基线：2026-12-02 · `e6f79011`。
+核对基线：2026-12-02 · `abcee9c8`。
 
 ## 平台
 
@@ -18,9 +18,10 @@
 | 能力 | 状态 | 证据 | 缺口 / 备注 |
 | --- | --- | --- | --- |
 | Headless Runtime、target API、行模型、事务、Owner、任务 | 已交付 | `crates/runtime/tests/`、`crates/zenui/tests/`、`crates/conformance/tests/public_sdk/` | — |
-| 组件与行为层入口（`zenui::ui`、内部 `zenui-ui`/`zenui-behavior`、可配置宏根） | 已交付 | `crates/zenui/tests/sdk.rs`、`crates/ui/src/lib.rs`、`crates/behavior/src/lib.rs`、`crates/zenui/tests/compile_fail/` | 组件层当前只有最小的 `Label` 证明；行为层已有内核、可按下行为、选择模型、roving/typeahead 行为、弹层模型与拖拽/滑块行为，其余具体行为与基础组件由后续票接管 |
+| 组件与行为层入口（`zenui::ui`、内部 `zenui-ui`/`zenui-behavior`、可配置宏根） | 已交付 | `crates/zenui/tests/sdk.rs`、`crates/ui/src/lib.rs`、`crates/behavior/src/lib.rs`、`crates/zenui/tests/compile_fail/` | 组件层当前只有最小的 `Label` 证明；行为层已有内核、可按下行为、字段与表单语义、选择模型、roving/typeahead 行为、弹层模型与拖拽/滑块行为，其余具体行为与基础组件由后续票接管 |
 | 行为内核（显式状态机、类型化命令、注入时钟、owner 生命周期） | 已交付 | `crates/behavior/tests/kernel/`、[行为内核](internals/行为内核.md)、[ADR-0053](adr/0053-behavior-kernel.md) | `zenui::ui::behavior::kernel` 提供行为定义、实例宿主、标准命令词表、假/宿主时钟与 cleanup 停止；`Activate`/`Open`/`Close`/`Select`/`Dismiss` 作为应用命令由组件适配器解释，元素引用 seam 对它们显式报告 `Unsupported` |
 | 可按下行为（指针/键盘激活、按压瞬态、焦点/捕获、禁用门与可切换语义） | 已交付 | `crates/behavior/src/pressable/`、`crates/behavior/tests/kernel/pressable/`、`crates/zenui/tests/ui/main.rs`、[可按下行为](internals/可按下行为.md) | 指针激活沿用运行时 click/tap 路由，行为不重复激活；组件适配器负责把 `Activate` 落到业务回调，组件层接入由后续基础组件票消费 |
+| 字段与表单语义（label/description/error 目标、required/invalid、禁用/只读、错误实时区域、表单提交合成） | 已交付 | `crates/behavior/src/field/`、`crates/behavior/tests/kernel/field/`、`crates/test/tests/test_host/field.rs`、`crates/windows/src/host/tests/accessibility.rs`、[字段与表单语义](internals/字段与表单.md) | `zenui::ui::behavior::field` 拒绝重复角色目标；未绑定关系不发布、不回退；错误经 `alert`/`status` 实时区域播报，UIA 发布 Name/HelpText/IsRequiredForForm/IsDataValidForForm；词汇表没有独立错误关系键；组件层字段组合由 D08 接入 |
 | 选择与 listbox 模型（单选/多选、active/anchor、范围、全选、禁用跳过、controlled/uncontrolled） | 已交付 | `crates/behavior/tests/selection/`、[选择与 listbox 模型](internals/选择模型.md) | `zenui::ui::behavior::selection` 以稳定项键保存 selected/active/anchor；重排/过滤保留选择，stale 键可查询且受控同步不丢键；组件选择控件由 D02/D05 等后续票接入 |
 | roving focus 与 typeahead 行为（单 tab stop、方向/Home/End、循环、禁用跳过、remembered/preferred、累积超时与重复字符循环） | 已交付 | `crates/behavior/tests/roving/`、[roving focus 与 typeahead 行为](internals/roving与typeahead.md) | `zenui::ui::behavior::roving` 组合 runtime 的 `RovingFocus`/`Typeahead` 与内核 `Command::Focus`；焦点落地、模态作用域与 tab stop 属性由适配器和 runtime 执行；组件由 D 轨道接入 |
 | 弹层行为（popup 栈、dismiss 原因矩阵、模态屏障、焦点恢复、受控 open） | 已交付 | `crates/behavior/tests/popup/`、`crates/windows/tests/hidden_smoke.rs`、[弹层行为](internals/弹层行为.md) | 模型消费 B03 已提交锚点可见性与 B07 模态作用域，产出 `Open`/`Close`/`Focus` 命令；嵌套关闭顺序、全部 dismiss 原因、受控提案与 stale 标识有 headless 与隐藏宿主覆盖；组件适配器负责把命令落到 `open` 信号，`ElementRef::dismiss()` 仍保留 |

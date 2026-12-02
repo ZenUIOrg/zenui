@@ -15,14 +15,15 @@ use windows::Win32::UI::Accessibility::{
     IRawElementProviderSimple, StructureChangeType_ChildAdded, StructureChangeType_ChildRemoved,
     StructureChangeType_ChildrenReordered, ToggleState_Off, ToggleState_On,
     UIA_AutomationFocusChangedEventId, UIA_ExpandCollapseExpandCollapseStatePropertyId,
-    UIA_IsEnabledPropertyId, UIA_LiveRegionChangedEventId, UIA_LiveSettingPropertyId,
-    UIA_MenuClosedEventId, UIA_MenuOpenedEventId, UIA_RangeValueIsReadOnlyPropertyId,
-    UIA_RangeValueLargeChangePropertyId, UIA_RangeValueMaximumPropertyId,
-    UIA_RangeValueMinimumPropertyId, UIA_RangeValueSmallChangePropertyId,
-    UIA_RangeValueValuePropertyId, UIA_ScrollHorizontalScrollPercentPropertyId,
-    UIA_ScrollHorizontallyScrollablePropertyId, UIA_ScrollVerticalScrollPercentPropertyId,
-    UIA_ScrollVerticallyScrollablePropertyId, UIA_Selection_InvalidatedEventId,
-    UIA_SelectionCanSelectMultiplePropertyId, UIA_SelectionIsSelectionRequiredPropertyId,
+    UIA_IsDataValidForFormPropertyId, UIA_IsEnabledPropertyId, UIA_LiveRegionChangedEventId,
+    UIA_LiveSettingPropertyId, UIA_MenuClosedEventId, UIA_MenuOpenedEventId,
+    UIA_RangeValueIsReadOnlyPropertyId, UIA_RangeValueLargeChangePropertyId,
+    UIA_RangeValueMaximumPropertyId, UIA_RangeValueMinimumPropertyId,
+    UIA_RangeValueSmallChangePropertyId, UIA_RangeValueValuePropertyId,
+    UIA_ScrollHorizontalScrollPercentPropertyId, UIA_ScrollHorizontallyScrollablePropertyId,
+    UIA_ScrollVerticalScrollPercentPropertyId, UIA_ScrollVerticallyScrollablePropertyId,
+    UIA_Selection_InvalidatedEventId, UIA_SelectionCanSelectMultiplePropertyId,
+    UIA_SelectionIsSelectionRequiredPropertyId,
     UIA_SelectionItem_ElementRemovedFromSelectionEventId, UIA_SelectionItem_ElementSelectedEventId,
     UIA_SelectionItemIsSelectedPropertyId, UIA_ToggleToggleStatePropertyId,
     UIA_ToolTipClosedEventId, UIA_ToolTipOpenedEventId, UIA_ValueValuePropertyId,
@@ -38,6 +39,10 @@ use super::{
     bool_variant, bstr_variant, expand_collapse_state, f64_variant, i32_variant,
     live_setting_value,
 };
+
+mod planner;
+
+use self::planner::{focused_runtime, plan_scroll, selected_children};
 
 /// 一次发布对某个节点属性造成的变化。
 ///
@@ -69,6 +74,11 @@ pub(super) enum PropertyChange {
     },
     /// 选择容器的 `required` 声明。
     IsSelectionRequired {
+        old: bool,
+        new: bool,
+    },
+    /// 字段的类型化 `invalid` 状态，按 UIA IsDataValidForForm 的正向语义比较。
+    FormValidity {
         old: bool,
         new: bool,
     },
@@ -517,6 +527,19 @@ pub(super) fn plan(
                 },
             });
         }
+        // 字段无效状态按 IsDataValidForForm 的正向语义比较：未声明 invalid
+        // 的节点保持有效默认值，状态的出现在一次发布内也通知客户端。
+        let old_valid = old.invalid() != Some(true);
+        let new_valid = node.invalid() != Some(true);
+        if old_valid != new_valid {
+            events.push(Event::Property {
+                target: Some(runtime_id),
+                change: PropertyChange::FormValidity {
+                    old: old_valid,
+                    new: new_valid,
+                },
+            });
+        }
     }
 
     // 滚动只投递属性事件；窗口根没有 provider 本地 runtime ID，目标为空。
@@ -633,80 +656,6 @@ fn overlay_kind(node: &AccessibleNode) -> Option<OverlayKind> {
     }
 }
 
-fn focused_runtime(tree: &AccessibilityTree) -> Option<i32> {
-    tree.iter()
-        .find(|node| node.focused)
-        .and_then(|node| node.runtime_id)
-}
-
-/// 规划滚动容器的可滚动性与百分比变化；翻转只投递可滚动性，`None` 表示该轴没有可滚动内容。
-fn plan_scroll(
-    old: Option<super::ScrollGeometry>,
-    new: Option<super::ScrollGeometry>,
-    target: Option<i32>,
-    events: &mut Vec<Event>,
-) {
-    if old.is_none() && new.is_none() {
-        return;
-    }
-    let old_vertical = old.is_some_and(|scroll| scroll.vertically_scrollable());
-    let new_vertical = new.is_some_and(|scroll| scroll.vertically_scrollable());
-    if old_vertical != new_vertical {
-        events.push(Event::Property {
-            target,
-            change: PropertyChange::VerticallyScrollable {
-                old: old_vertical,
-                new: new_vertical,
-            },
-        });
-    }
-    let old_horizontal = old.is_some_and(|scroll| scroll.horizontally_scrollable());
-    let new_horizontal = new.is_some_and(|scroll| scroll.horizontally_scrollable());
-    if old_horizontal != new_horizontal {
-        events.push(Event::Property {
-            target,
-            change: PropertyChange::HorizontallyScrollable {
-                old: old_horizontal,
-                new: new_horizontal,
-            },
-        });
-    }
-    if old_vertical
-        && new_vertical
-        && let (Some(old), Some(new)) = (
-            old.and_then(|scroll| scroll.vertical_scroll_percent()),
-            new.and_then(|scroll| scroll.vertical_scroll_percent()),
-        )
-        && old != new
-    {
-        events.push(Event::Property {
-            target,
-            change: PropertyChange::VerticalScrollPercent { old, new },
-        });
-    }
-    if old_horizontal
-        && new_horizontal
-        && let (Some(old), Some(new)) = (
-            old.and_then(|scroll| scroll.horizontal_scroll_percent()),
-            new.and_then(|scroll| scroll.horizontal_scroll_percent()),
-        )
-        && old != new
-    {
-        events.push(Event::Property {
-            target,
-            change: PropertyChange::HorizontalScrollPercent { old, new },
-        });
-    }
-}
-
-/// 容器直接子节点中已选中的 runtime ID，按呈现顺序。
-fn selected_children(tree: &AccessibilityTree, container: &AccessibleNode) -> Vec<i32> {
-    tree.children(container)
-        .filter(|child| child.selected() == Some(true))
-        .filter_map(AccessibleNode::runtime_id)
-        .collect()
-}
-
 /// 在发布线程上投递计划；单条事件失败不会阻止后续事件。
 ///
 /// 目标是本次刚发布的树中的节点；`tree` 与计划和发布在同一线程上产生，
@@ -772,6 +721,11 @@ pub(super) fn raise(window: &Arc<WindowAccessibility>, tree: &AccessibilityTree,
                     ),
                     PropertyChange::IsSelectionRequired { old, new } => (
                         UIA_SelectionIsSelectionRequiredPropertyId,
+                        bool_variant(*old),
+                        bool_variant(*new),
+                    ),
+                    PropertyChange::FormValidity { old, new } => (
+                        UIA_IsDataValidForFormPropertyId,
                         bool_variant(*old),
                         bool_variant(*new),
                     ),
@@ -1009,6 +963,8 @@ mod tests {
         range: Option<RangeValue>,
         multi_selectable: Option<bool>,
         required: bool,
+        invalid: Option<bool>,
+        help_text: Option<&'static str>,
         role: Option<Role>,
         modal: Option<bool>,
         live: Option<LiveRegion>,
@@ -1030,6 +986,8 @@ mod tests {
                 range: None,
                 multi_selectable: None,
                 required: false,
+                invalid: None,
+                help_text: None,
                 role: None,
                 modal: None,
                 live: None,
@@ -1130,6 +1088,13 @@ mod tests {
             }
         }
 
+        fn invalid(self, invalid: bool) -> Self {
+            Self {
+                invalid: Some(invalid),
+                ..self
+            }
+        }
+
         fn scrolling(self, scroll: super::super::ScrollGeometry) -> Self {
             Self {
                 scroll: Some(scroll),
@@ -1161,6 +1126,8 @@ mod tests {
             expanded: None,
             multi_selectable: None,
             required: false,
+            invalid: None,
+            help_text: None,
             range: None,
             selection_container: false,
             level: None,
@@ -1206,6 +1173,8 @@ mod tests {
                 expanded: spec.expanded,
                 multi_selectable: spec.multi_selectable,
                 required: spec.required,
+                invalid: spec.invalid,
+                help_text: spec.help_text.map(str::to_owned),
                 range: spec.range,
                 selection_container: false,
                 level: None,
@@ -1257,6 +1226,36 @@ mod tests {
         foreground: bool,
     ) -> Vec<Event> {
         plan(Some(previous), next, foreground).0
+    }
+
+    #[test]
+    fn form_validity_changes_report_the_positive_uia_property() {
+        let valid = tree(true, &[Spec::child(1)]);
+        let invalid = tree(true, &[Spec::child(1).invalid(true)]);
+        assert_eq!(
+            events(&valid, &invalid, true),
+            [Event::Property {
+                target: Some(1),
+                change: PropertyChange::FormValidity {
+                    old: true,
+                    new: false,
+                },
+            }]
+        );
+        assert_eq!(
+            events(&invalid, &valid, true),
+            [Event::Property {
+                target: Some(1),
+                change: PropertyChange::FormValidity {
+                    old: false,
+                    new: true,
+                },
+            }]
+        );
+        assert!(
+            events(&valid, &tree(true, &[Spec::child(1)]), true).is_empty(),
+            "nodes without an invalid state never report form validity changes"
+        );
     }
 
     #[test]

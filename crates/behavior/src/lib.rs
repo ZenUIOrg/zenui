@@ -20,6 +20,10 @@
 //! 指针捕获、禁用/inert 门与可切换语义。指针激活沿用运行时 click/tap 路由，
 //! 行为不自行合成第二次激活。
 //!
+//! [`field`] 统一字段语义：label/description/error 目标、required/invalid、
+//! disabled/read-only 与值状态；无效错误经实时区域契约播报。它的表单合成
+//! 模型按稳定字段键处理提交校验、取消/重置与 Enter 策略，没有全局表单状态。
+//!
 //! [`selection`] 是 listbox/select/tree/table 共享的选择模型：以稳定项键
 //! 保存 selected、active 与 anchor，覆盖单选/多选、范围、全选、禁用跳过与
 //! controlled/uncontrolled 值。
@@ -42,6 +46,7 @@
 #![doc(hidden)]
 
 pub mod drag;
+pub mod field;
 pub mod kernel;
 pub mod locale;
 pub mod popup;

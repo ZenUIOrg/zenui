@@ -14,12 +14,14 @@ use windows::Win32::UI::Accessibility::{
     ExpandCollapseState_Collapsed, ExpandCollapseState_Expanded, IExpandCollapseProvider,
     IGridItemProvider, IGridProvider, IRangeValueProvider, IScrollItemProvider,
     ISelectionItemProvider, ISelectionProvider, ITableItemProvider, ITableProvider,
-    IWindowProvider, UIA_ButtonControlTypeId, UIA_ControlTypePropertyId, UIA_DataItemControlTypeId,
+    IWindowProvider, UIA_AutomationIdPropertyId, UIA_ButtonControlTypeId,
+    UIA_ControlTypePropertyId, UIA_DataItemControlTypeId,
     UIA_ExpandCollapseExpandCollapseStatePropertyId, UIA_ExpandCollapsePatternId,
     UIA_GridColumnCountPropertyId, UIA_GridItemColumnPropertyId, UIA_GridItemColumnSpanPropertyId,
     UIA_GridItemPatternId, UIA_GridItemRowPropertyId, UIA_GridItemRowSpanPropertyId,
-    UIA_GridPatternId, UIA_GridRowCountPropertyId, UIA_HyperlinkControlTypeId,
-    UIA_IsDialogPropertyId, UIA_IsPasswordPropertyId, UIA_LevelPropertyId,
+    UIA_GridPatternId, UIA_GridRowCountPropertyId, UIA_HelpTextPropertyId,
+    UIA_HyperlinkControlTypeId, UIA_IsDataValidForFormPropertyId, UIA_IsDialogPropertyId,
+    UIA_IsPasswordPropertyId, UIA_IsRequiredForFormPropertyId, UIA_LevelPropertyId,
     UIA_LiveSettingPropertyId, UIA_MenuControlTypeId, UIA_MenuItemControlTypeId, UIA_PROPERTY_ID,
     UIA_PaneControlTypeId, UIA_PositionInSetPropertyId, UIA_RangeValueIsReadOnlyPropertyId,
     UIA_RangeValueLargeChangePropertyId, UIA_RangeValueMaximumPropertyId,
@@ -2421,6 +2423,44 @@ fn open_pattern_probe() -> Host {
     host
 }
 
+#[component]
+fn UiaFieldProbe() -> MountResult<MountPlan> {
+    let control = element_ref();
+    let label = element_ref();
+    let description = element_ref();
+    view! {
+        <view role="main">
+            <text ref={label}>"Email address"</text>
+            <text ref={description}>"We never share it."</text>
+            <text-input
+                ref={control}
+                id="field-control"
+                labelled-by={label}
+                described-by={description}
+                required={true}
+                invalid={true}
+            />
+            <text-input id="valid-control" />
+        </view>
+    }
+}
+
+fn open_field_probe() -> Host {
+    let mut runtime = Runtime::new();
+    runtime
+        .declare_windows(|catalog| {
+            catalog.window(WindowSpec::new(MAIN).primary().sized(320, 240), |_| {
+                view! { <UiaFieldProbe /> }
+            })?;
+            Ok(())
+        })
+        .expect("declare the field probe window");
+    runtime.show(MAIN).expect("show the field probe");
+    let mut host = Host::open(runtime, HostConfig::hidden()).expect("open the field host");
+    host.render().expect("render the field probe");
+    host
+}
+
 fn bool_property(provider: &IRawElementProviderSimple, id: UIA_PROPERTY_ID) -> bool {
     let variant = unsafe { provider.GetPropertyValue(id) }.expect("boolean property");
     // 安全：provider 把布尔属性返回为 VT_BOOL。
@@ -2608,6 +2648,51 @@ fn uia_patterns_derive_from_typed_semantics() {
     );
     let error = unsafe { disabled.Select() }.expect_err("disabled items reject writes");
     assert_eq!(error.code(), HRESULT(UIA_E_ELEMENTNOTAVAILABLE as i32));
+}
+
+#[test]
+fn field_relations_and_form_states_map_to_uia_properties() {
+    let mut host = open_field_probe();
+    let root = root_fragment(&mut host);
+    let tree = host.accessibility_tree(MAIN).expect("published tree");
+
+    let control = tree
+        .iter()
+        .find(|node| node.automation_id() == "field-control")
+        .expect("field control node");
+    assert_eq!(
+        control.name(),
+        "Email address",
+        "the labelled-by target names the control"
+    );
+    assert_eq!(
+        control.help_text(),
+        Some("We never share it."),
+        "the described-by target supplies help text"
+    );
+    assert!(control.required());
+    assert_eq!(control.invalid(), Some(true));
+
+    let provider = provider_by_automation_id(&root, "field-control");
+    assert_eq!(
+        bstr_property(&provider, UIA_NamePropertyId),
+        "Email address"
+    );
+    assert_eq!(
+        bstr_property(&provider, UIA_HelpTextPropertyId),
+        "We never share it."
+    );
+    assert!(bool_property(&provider, UIA_IsRequiredForFormPropertyId));
+    assert!(
+        !bool_property(&provider, UIA_IsDataValidForFormPropertyId),
+        "an invalid field reports IsDataValidForForm=false"
+    );
+
+    let valid = provider_by_automation_id(&root, "valid-control");
+    assert!(
+        bool_property(&valid, UIA_IsDataValidForFormPropertyId),
+        "a node without an invalid state keeps the valid default"
+    );
 }
 
 #[test]
@@ -3277,6 +3362,31 @@ fn provider_named(root: &IRawElementProviderFragment, name: &str) -> IRawElement
         None
     }
     walk(root, name).expect("a provider with the requested name")
+}
+
+/// 按 AutomationId 找 provider；同一 UIA 名称可能由 label 与控件共享。
+fn provider_by_automation_id(
+    root: &IRawElementProviderFragment,
+    automation_id: &str,
+) -> IRawElementProviderSimple {
+    fn walk(
+        fragment: &IRawElementProviderFragment,
+        automation_id: &str,
+    ) -> Option<IRawElementProviderSimple> {
+        let mut child = unsafe { fragment.Navigate(NavigateDirection_FirstChild) }.ok();
+        while let Some(child_fragment) = child {
+            let simple: IRawElementProviderSimple = child_fragment.cast().expect("simple provider");
+            if bstr_property(&simple, UIA_AutomationIdPropertyId) == automation_id {
+                return Some(simple);
+            }
+            if let Some(found) = walk(&child_fragment, automation_id) {
+                return Some(found);
+            }
+            child = unsafe { child_fragment.Navigate(NavigateDirection_NextSibling) }.ok();
+        }
+        None
+    }
+    walk(root, automation_id).expect("a provider with the requested automation id")
 }
 
 /// 取出 VT_UNKNOWN SAFEARRAY 的一个元素并销毁数组。

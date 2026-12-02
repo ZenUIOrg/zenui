@@ -197,6 +197,49 @@ fn popup_behavior_is_reachable_through_the_component_path() {
 }
 
 #[test]
+fn field_and_form_semantics_are_reachable_through_the_component_path() {
+    use zenui::ui::behavior::field::{
+        EnterPolicy, Field, FieldCommand, FieldEvent, FieldPoliteness, FieldTargets, FormEntry,
+        FormEvent, FormModel, FormOutcome,
+    };
+    use zenui::ui::behavior::kernel::{BehaviorHost, FakeClock};
+
+    let field = Field::new(
+        "control",
+        FieldTargets::new()
+            .label("label")
+            .description("description")
+            .error("error"),
+    )
+    .expect("distinct targets")
+    .required(true);
+    let entry =
+        FormEntry::from_field("control", &field.initial_state()).enter_policy(EnterPolicy::Submit);
+    let form = FormModel::with_entries([entry]);
+    assert_eq!(
+        form.apply(FormEvent::Submit),
+        FormOutcome::Rejected {
+            invalid: vec!["control"]
+        }
+    );
+
+    let mut host = BehaviorHost::new(FakeClock::new());
+    let key = host.start(field).expect("start field");
+    host.dispatch(&key, FieldEvent::SubmitAttempt);
+    let report = host.dispatch(&key, FieldEvent::SetInvalid(true));
+    assert!(report.commands().is_empty(), "the error is already visible");
+    assert_eq!(host.state(&key).map(|state| state.is_invalid()), Some(true));
+    assert_eq!(
+        FieldCommand::Announce {
+            target: "error",
+            politeness: FieldPoliteness::Assertive,
+        }
+        .target(),
+        &"error"
+    );
+}
+
+#[test]
 fn locale_provider_is_reachable_through_the_component_path() {
     // 组件与测试共用同一个 provider；这里经 facade 的规范路径构造。
     use zenui::ui::behavior::locale::{CivilDate, Locale, LocaleProvider};

@@ -87,6 +87,14 @@ _Avoid_: sleep, polling timer
 `zenui::ui::behavior::pressable` 的可按下行为：指针按下/抬起/取消维护按压瞬态，Enter/Space 与运行时已路由的 click/tap 产生一条 `Command::Activate`，按下可发出焦点与指针捕获命令，禁用/inert 门结束瞬态，可切换时维护 `aria_pressed`。激活归属（行为拥有或运行时路由）决定谁产生激活，指针抬起从不自行激活（[可按下行为](docs/internals/可按下行为.md)）。
 _Avoid_: button hook, click handler
 
+**Field behavior**:
+`zenui::ui::behavior::field` 的字段语义状态机：control、label、description 与 error 目标分开构造并拒绝重复角色；required、invalid、disabled、read-only 与空/已填写值状态派生无效与错误可见性，错误从不可见变为可见时输出一条 `FieldCommand::Announce`。label/description 投影为 `labelled-by`/`described-by`，错误经 `alert`/`status` 实时区域播报；目标未绑定时不发布关系、不回退（[字段与表单语义](docs/internals/字段与表单.md)）。
+_Avoid_: input wrapper, aria helper
+
+**Form model**:
+`zenui::ui::behavior::field::FormModel` 的表单合成模型：按稳定字段键保存必填/无效/值/禁用/Enter 策略摘要，提交返回 `Submitted` 或按登记顺序的 `Rejected`，重置与取消返回字段键，禁用字段不阻止提交。模型没有全局注册表或隐藏的表单状态（[字段与表单语义](docs/internals/字段与表单.md#表单合成)）。
+_Avoid_: form singleton, validation store
+
 **Selection model**:
 `zenui::ui::behavior::selection` 的 headless 选择状态机：以稳定项键保存 selected、active 与 anchor，支持单选/多选、范围扩展、全选、禁用跳过与 controlled/uncontrolled 值。项重排或过滤只重定位 active/anchor，不按下标改写选择；缺失键作为 stale 可查询（[选择与 listbox 模型](docs/internals/选择模型.md)）。
 _Avoid_: index selection, widget selection

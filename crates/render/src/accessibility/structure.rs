@@ -415,6 +415,8 @@ mod tests {
             multi_selectable: None,
             access_key: None,
             required: false,
+            invalid: None,
+            help_text: None,
             range: None,
             selection_container: false,
             level,
