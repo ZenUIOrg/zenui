@@ -52,7 +52,7 @@ date: 2026-12-02
 
 ## 边界
 
-- 本仓库的进程内 UIA client harness 能读取控件类型与元素属性，但取回 pattern 接口返回 `E_NOINTERFACE`；pattern 的方法调用由 provider 单元测试与 Inspect/进程外客户端覆盖。
-- 隐藏窗口不发布树也不投递事件；后台窗口只抑制聚焦事件，overlay 与实时区域事件仍按发布投递。
+- 本仓库的进程内 UIA client harness 能读取控件类型与元素属性，取回 pattern 接口并调用 Invoke/Toggle/Value/Selection/Scroll；隐藏窗口上的事件投递、前台聚焦与离屏边界见 [UIA client harness 与人工矩阵](../internals/UIA客户端harness.md)。真实朗读与现场操作仍由 Inspect/Narrator 覆盖。
+- 运行时隐藏（应用调用隐藏）的窗口不发布树也不投递事件；只是未经 `ShowWindow` 显示的宿主窗口仍按运行时显示状态发布树。后台窗口只抑制聚焦事件，结构、属性、overlay 与实时区域事件仍按发布投递。
 - 本协议不覆盖原生菜单栏、托盘菜单或 OS 文件对话框；它们不是窗口内 overlay。
 - 记录必须附 Inspect 截图/属性导出与 Narrator Recap 文本；未执行的条目写“待执行”，不能用 CI 通过代替。
