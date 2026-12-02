@@ -2580,7 +2580,10 @@ dependencies = [
  "zenui-core",
  "zenui-macro",
  "zenui-presentation",
+ "zenui-render",
  "zenui-runtime",
+ "zenui-style",
+ "zenui-view",
 ]
 
 [[package]]

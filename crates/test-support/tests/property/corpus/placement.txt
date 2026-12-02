@@ -1,0 +1,13 @@
+# overlay 放置用例；格式见 placement.rs 的 Case::decode。
+viewport=400x300 anchor=rect@100,100,50,30 popup=120x80 side=bottom align=start collision=flip offset=4 direction=ltr
+viewport=400x300 anchor=rect@100,250,50,30 popup=120x80 side=bottom align=start collision=flip offset=4 direction=ltr
+viewport=400x300 anchor=rect@300,100,100,30 popup=120x80 side=bottom align=start collision=flip offset=0 direction=ltr
+viewport=400x300 anchor=point@200,100 popup=120x80 side=top align=center collision=flip offset=5 direction=ltr
+viewport=400x300 anchor=rect@100,100,50,30 popup=60x40 side=left align=end collision=clamp offset=6 direction=ltr
+viewport=400x300 anchor=rect@100,100,50,30 popup=60x40 side=right align=start collision=flip offset=6 direction=ltr
+viewport=400x300 anchor=point@390,290 popup=500x400 side=bottom align=end collision=flip offset=0 direction=ltr
+viewport=400x300 anchor=point@200,150 popup=120x80 side=bottom align=start collision=none offset=0 direction=ltr
+viewport=400x300 anchor=point@-100,-100 popup=120x80 side=right align=center collision=flip offset=8 direction=ltr
+viewport=8x8 anchor=point@0,0 popup=120x80 side=bottom align=start collision=clamp offset=0 direction=ltr
+viewport=400x300 anchor=point@200,100 popup=120x80 side=bottom align=start collision=flip offset=0 direction=rtl
+viewport=0x0 anchor=point@0,0 popup=120x80 side=top align=center collision=clamp offset=0 direction=ltr

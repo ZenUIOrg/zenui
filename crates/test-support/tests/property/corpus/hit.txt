@@ -1,0 +1,11 @@
+# 命中用例；box 可重复，point 是探测点。
+viewport=400x300 box=10,10,100,50 point=20,20
+viewport=400x300 box=0,0,400,300 box=10,10,100,50 point=20,20
+viewport=400x300 box=0,0,400,300 box=50,50,100,100 box=100,100,100,100 point=120,120
+viewport=400x300 box=0,0,400,300 box=50,50,100,100 point=150,150
+viewport=400x300 box=0,0,400,300 box=50,50,100,100 point=150,50
+viewport=400x300 box=0,0,400,300 box=390,290,100,100 point=395,295
+viewport=400x300 box=0,0,400,300 point=400,300
+viewport=400x300 box=0,0,400,300 point=-1,10
+viewport=0x0 box=0,0,0,0 point=0,0
+viewport=400x300 box=-20,-20,80,80 box=300,200,150,150 point=390,290

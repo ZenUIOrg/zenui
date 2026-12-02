@@ -66,6 +66,7 @@
 - [工作区治理](internals/工作区治理.md)：成员继承、实测 MSRV、release profile 与尺寸基线。
 - [性能门禁](internals/性能门禁.md)：固定负载、基线文件、计数上限与时间噪声预算。
 - [测试架构](internals/测试架构.md)：测试金字塔、按层 target 预算、串行规则与证据边界。
+- [Fuzz 与 property 测试](internals/fuzz与property测试.md)：确定性 harness 的输入面、语料、seed 复现、最小化与冒烟预算。
 - [验证重点](internals/验证重点.md)：目标模型落地时需要验证的关键语义。
 - [门禁覆盖](internals/门禁覆盖.md)：正确性、性能、文档与 ADR 门禁到测试/页面的映射。
 - [架构总览](../ARCHITECTURE.md)：当前 workspace 的分层、依赖图、模块地图、不变量与公共 API 分层。

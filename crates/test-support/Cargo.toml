@@ -17,5 +17,11 @@ zenui-presentation.workspace = true
 # 已提交树快照，生产依赖图不包含本 crate。
 zenui-runtime = { workspace = true, features = ["test-support"] }
 
+[dev-dependencies]
+# property harness 只经公开契约读取 class 词表、场景几何与命中路径。
+zenui-render.workspace = true
+zenui-style.workspace = true
+zenui-view.workspace = true
+
 [lints]
 workspace = true

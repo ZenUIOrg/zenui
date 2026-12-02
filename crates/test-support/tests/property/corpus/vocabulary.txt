@@ -1,0 +1,33 @@
+# 类型化词汇名称；格式为 domain|name，name 可以为空。
+intrinsic|view
+intrinsic|text-input
+intrinsic|overlay
+role|button
+role|dialog
+role|scrollview
+role|main
+attr|label
+attr|aria:label
+attr|pressed
+attr|aria:pressed
+attr|anchor-x
+attr|side
+event|click
+event|pointerdown
+event|pointerdown_capture
+side|top
+side|bottom
+align|center
+collision|flip
+collision|none
+role|marquee
+role|
+role|Button
+role| button
+attr|aria:unknown
+event|clickBubble
+side|outside
+align|middle
+collision|push
+intrinsic|
+intrinsic|text_input
