@@ -18,6 +18,8 @@ use zenui_runtime::{ElementRef, ElementRefError};
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 #[non_exhaustive]
 pub enum CommandKind {
+    /// 激活目标。
+    Activate,
     /// 把焦点移到目标。
     Focus,
     /// 打开目标（popup/overlay 等内容宿主）。
@@ -40,6 +42,7 @@ impl CommandKind {
     /// 稳定的小写名称；用于日志与错误文本。
     pub const fn label(self) -> &'static str {
         match self {
+            Self::Activate => "activate",
             Self::Focus => "focus",
             Self::Open => "open",
             Self::Close => "close",
@@ -65,6 +68,8 @@ impl fmt::Display for CommandKind {
 #[derive(Clone, Debug, PartialEq)]
 #[non_exhaustive]
 pub enum Command<T> {
+    /// 激活目标：指针 click/tap 或键盘 Enter/Space 的语义动作。
+    Activate(T),
     /// 把焦点移到目标。
     Focus(T),
     /// 打开目标。
@@ -92,6 +97,7 @@ impl<T> Command<T> {
     /// 命令类别。
     pub fn kind(&self) -> CommandKind {
         match self {
+            Self::Activate(_) => CommandKind::Activate,
             Self::Focus(_) => CommandKind::Focus,
             Self::Open(_) => CommandKind::Open,
             Self::Close(_) => CommandKind::Close,
@@ -106,7 +112,8 @@ impl<T> Command<T> {
     /// 命令目标。
     pub fn target(&self) -> &T {
         match self {
-            Self::Focus(target)
+            Self::Activate(target)
+            | Self::Focus(target)
             | Self::Open(target)
             | Self::Close(target)
             | Self::ScrollIntoView(target)
@@ -130,6 +137,7 @@ impl<T> Command<T> {
         T: CommandTarget,
     {
         match self {
+            Self::Activate(target) => target.activate(),
             Self::Focus(target) => target.focus(),
             Self::Open(target) => target.open(),
             Self::Close(target) => target.close(),
@@ -148,6 +156,14 @@ impl<T> Command<T> {
 /// [`CommandError::Unsupported`]；适配器只覆盖自己真正支持的方法。这样
 /// “命令存在但落不了地”是显式错误，而不是静默无操作。
 pub trait CommandTarget {
+    /// 激活目标。
+    ///
+    /// 激活是应用语义：元素引用没有平台中立的激活能力，该命令由组件
+    /// 适配器落到业务回调或运行时 click 路由；默认实现显式报告不支持。
+    fn activate(&self) -> Result<(), CommandError> {
+        Err(CommandError::Unsupported(CommandKind::Activate))
+    }
+
     /// 把焦点移到目标。
     fn focus(&self) -> Result<(), CommandError> {
         Err(CommandError::Unsupported(CommandKind::Focus))
@@ -192,9 +208,10 @@ pub trait CommandTarget {
 /// 元素引用支持的命令。
 ///
 /// 焦点、滚动、指针捕获与释放映射到 runtime 的既有元素引用能力；打开、
-/// 关闭、选择与 dismiss 还没有平台中立的 runtime 命令，因此保留
+/// 关闭、选择、激活与 dismiss 没有平台中立的 runtime 命令，因此保留
 /// [`CommandTarget`] 的默认实现，返回
-/// [`CommandError::Unsupported`]。本层不新增第二套能力，也不静默跳过。
+/// [`CommandError::Unsupported`]。激活是组件语义（业务回调或 click 路由），
+/// 由看到命令的适配器落脚；本层不新增第二套能力，也不静默跳过。
 impl CommandTarget for ElementRef {
     fn focus(&self) -> Result<(), CommandError> {
         ElementRef::focus(*self).map_err(CommandError::Failed)
@@ -267,6 +284,10 @@ mod tests {
     }
 
     impl CommandTarget for RecordingTarget {
+        fn activate(&self) -> Result<(), CommandError> {
+            self.record("activate")
+        }
+
         fn focus(&self) -> Result<(), CommandError> {
             self.record("focus")
         }
@@ -279,6 +300,7 @@ mod tests {
     #[test]
     fn supported_commands_reach_the_target_in_order() {
         let target = RecordingTarget::new();
+        Command::Activate(target.clone()).apply().expect("activate");
         Command::Focus(target.clone()).apply().expect("focus");
         Command::Select {
             target: target.clone(),
@@ -286,7 +308,7 @@ mod tests {
         }
         .apply()
         .expect("select");
-        assert_eq!(*target.seen.borrow(), vec!["focus", "select:2"]);
+        assert_eq!(*target.seen.borrow(), vec!["activate", "focus", "select:2"]);
     }
 
     #[test]
@@ -299,6 +321,20 @@ mod tests {
             Err(CommandError::Unsupported(CommandKind::Dismiss))
         );
         assert!(target.seen.borrow().is_empty());
+    }
+
+    #[test]
+    fn activation_is_unsupported_by_default() {
+        // 元素引用没有平台中立的激活能力：适配器必须自己落地激活，
+        // 不能把应用语义偷偷变成元素命令。
+        #[derive(Clone, Copy)]
+        struct Bare;
+        impl CommandTarget for Bare {}
+        assert_eq!(
+            Command::Activate(Bare).apply(),
+            Err(CommandError::Unsupported(CommandKind::Activate))
+        );
+        assert_eq!(CommandKind::Activate.label(), "activate");
     }
 
     #[test]

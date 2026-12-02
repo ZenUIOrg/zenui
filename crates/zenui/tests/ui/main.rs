@@ -105,6 +105,33 @@ fn selection_model_is_reachable_through_the_component_path() {
 }
 
 #[test]
+fn pressable_behavior_is_reachable_through_the_component_path() {
+    use zenui::ui::behavior::kernel::{BehaviorHost, Command, FakeClock};
+    use zenui::ui::behavior::pressable::{ActivationKey, Pressable, PressableEvent};
+
+    let mut host = BehaviorHost::new(FakeClock::new());
+    let action = host.start(Pressable::new("button")).expect("start");
+    let report = host.dispatch(
+        &action,
+        PressableEvent::KeyDown {
+            key: ActivationKey::Enter,
+            repeat: false,
+        },
+    );
+    assert_eq!(report.commands(), &[Command::Activate("button")]);
+
+    let toggle = host
+        .start(Pressable::new("toggle").toggle(false))
+        .expect("start");
+    host.dispatch(&toggle, PressableEvent::Click);
+    assert!(
+        host.state(&toggle)
+            .is_some_and(|state| state.aria_pressed()),
+        "toggle activation flips the pressed semantics"
+    );
+}
+
+#[test]
 fn locale_provider_is_reachable_through_the_component_path() {
     // 组件与测试共用同一个 provider；这里经 facade 的规范路径构造。
     use zenui::ui::behavior::locale::{CivilDate, Locale, LocaleProvider};

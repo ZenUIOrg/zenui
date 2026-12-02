@@ -16,6 +16,10 @@
 //! 时钟与 owner 作用域生命周期。组件与行为都经它组织交互，不把一次性逻辑
 //! 写进事件闭包。
 //!
+//! [`pressable`] 是第一个标准行为：指针按压瞬态、Enter/Space 激活、焦点与
+//! 指针捕获、禁用/inert 门与可切换语义。指针激活沿用运行时 click/tap 路由，
+//! 行为不自行合成第二次激活。
+//!
 //! [`selection`] 是 listbox/select/tree/table 共享的选择模型：以稳定项键
 //! 保存 selected、active 与 anchor，覆盖单选/多选、范围、全选、禁用跳过与
 //! controlled/uncontrolled 值。
@@ -26,6 +30,7 @@
 
 pub mod kernel;
 pub mod locale;
+pub mod pressable;
 pub mod selection;
 
 #[cfg(test)]
