@@ -21,11 +21,11 @@ use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance};
 use windows::Win32::System::Ole::{OleInitialize, OleUninitialize};
 use windows::Win32::UI::Accessibility::{
     CUIAutomation, IUIAutomation, IUIAutomationElement, TreeScope_Descendants,
-    UIA_ButtonControlTypeId, UIA_ExpandCollapseExpandCollapseStatePropertyId,
-    UIA_IsDialogPropertyId, UIA_LiveSettingPropertyId, UIA_MenuControlTypeId,
-    UIA_MenuItemControlTypeId, UIA_PROPERTY_ID, UIA_PaneControlTypeId,
-    UIA_SelectionItemIsSelectedPropertyId, UIA_ToolTipControlTypeId, UIA_WindowControlTypeId,
-    UIA_WindowIsModalPropertyId, UIA_WindowIsTopmostPropertyId,
+    UIA_AcceleratorKeyPropertyId, UIA_AccessKeyPropertyId, UIA_ButtonControlTypeId,
+    UIA_ExpandCollapseExpandCollapseStatePropertyId, UIA_IsDialogPropertyId,
+    UIA_LiveSettingPropertyId, UIA_MenuControlTypeId, UIA_MenuItemControlTypeId, UIA_PROPERTY_ID,
+    UIA_PaneControlTypeId, UIA_SelectionItemIsSelectedPropertyId, UIA_ToolTipControlTypeId,
+    UIA_WindowControlTypeId, UIA_WindowIsModalPropertyId, UIA_WindowIsTopmostPropertyId,
 };
 use zenui_demo::open_todo_window;
 use zenui_macro::{component, view};
@@ -276,6 +276,79 @@ fn find_named(
         }
     }
     panic!("the UIA client finds a descendant named {name}");
+}
+
+#[component]
+fn AccessKeyClientProbe() -> MountResult<MountPlan> {
+    view! {
+        <view role="main">
+            <button aria:label="Save" access-key="s" on:click={|| {}}>"Save"</button>
+        </view>
+    }
+}
+
+#[test]
+fn a_uia_client_reads_access_key_and_accelerator_key() {
+    let (hwnd_tx, hwnd_rx) = mpsc::channel();
+    let (stop_tx, stop_rx) = mpsc::channel::<()>();
+    let pump = std::thread::spawn(move || {
+        let mut runtime = Runtime::new();
+        runtime
+            .declare_windows(|catalog| {
+                catalog.window(
+                    WindowSpec::new("main")
+                        .primary()
+                        .titled("ZenUI Access Keys")
+                        .sized(320, 160),
+                    |_| view! { <AccessKeyClientProbe /> },
+                )?;
+                Ok(())
+            })
+            .expect("declare the access key window");
+        runtime.show("main").expect("show the access key window");
+        let mut host = Host::open(runtime, HostConfig::hidden()).expect("open the hidden host");
+        host.pump().expect("process the first frame");
+        let hwnd = host.hwnd("main").expect("the access key window exists");
+        hwnd_tx.send(hwnd.0 as isize).expect("send the host window");
+        while stop_rx.try_recv().is_err() {
+            host.pump().expect("pump the host window");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    });
+
+    let hwnd = HWND(hwnd_rx.recv().expect("receive the host window") as *mut std::ffi::c_void);
+    // UIA client 需要 STA；初始化一次，测试结束后释放。
+    unsafe { OleInitialize(None) }.expect("initialize OLE for the UIA client");
+    let result = catch_unwind(AssertUnwindSafe(|| run_access_key(hwnd)));
+    unsafe { OleUninitialize() };
+    let _ = stop_tx.send(());
+    pump.join().expect("the host pump thread exits cleanly");
+    if let Err(payload) = result {
+        std::panic::resume_unwind(payload);
+    }
+}
+
+fn run_access_key(hwnd: HWND) {
+    // 安全：CUIAutomation 是进程内 COM 服务器，CLSCTX_INPROC_SERVER 不启动外部进程。
+    let automation: IUIAutomation =
+        unsafe { CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER) }
+            .expect("create the UIA client");
+    // 安全：ElementFromHandle 只读取窗口的辅助功能根；隐藏窗口仍需消息泵应答。
+    let root =
+        unsafe { automation.ElementFromHandle(hwnd) }.expect("UIA resolves the published window");
+    let save = find_named(&automation, &root, "Save");
+    assert_eq!(bstr_property(&save, UIA_AccessKeyPropertyId), "Alt+S");
+    assert_eq!(
+        bstr_property(&save, UIA_AcceleratorKeyPropertyId),
+        "Alt+S",
+        "ZenUI access keys report the same Alt combination for both properties"
+    );
+}
+
+fn bstr_property(element: &IUIAutomationElement, id: UIA_PROPERTY_ID) -> String {
+    let variant = unsafe { element.GetCurrentPropertyValue(id) }.expect("text property");
+    // 安全：provider 把文本属性返回为 VT_BSTR，由这个 VARIANT 持有。
+    unsafe { &variant.Anonymous.Anonymous.Anonymous.bstrVal }.to_string()
 }
 
 fn bool_property(element: &IUIAutomationElement, id: UIA_PROPERTY_ID) -> bool {

@@ -346,6 +346,7 @@ fn attr_key_tokens(key: AttrKey, root: &syn::Path) -> TokenStream {
         AttrKey::Password => quote! { Password },
         AttrKey::MaxLength => quote! { MaxLength },
         AttrKey::TabIndex => quote! { TabIndex },
+        AttrKey::AccessKey => quote! { AccessKey },
         AttrKey::Label => quote! { Label },
         AttrKey::Pressed => quote! { Pressed },
         AttrKey::Highlighted => quote! { Highlighted },
@@ -1431,6 +1432,7 @@ fn lower_semantic(
         | AttrKey::Password
         | AttrKey::MaxLength
         | AttrKey::TabIndex
+        | AttrKey::AccessKey
         | AttrKey::Open
         | AttrKey::Side
         | AttrKey::Align

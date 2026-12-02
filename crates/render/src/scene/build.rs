@@ -48,6 +48,7 @@ const SUPPORTED_ATTRS: &[&str] = &[
     "placeholder",
     "password",
     "max-length",
+    "access-key",
 ];
 
 /// 只有 `overlay` intrinsic 接受的数据属性；放置键落在快照属性列表里。

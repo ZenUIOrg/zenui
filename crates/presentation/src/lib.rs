@@ -18,7 +18,7 @@ use std::fmt;
 use std::num::NonZeroU64;
 use std::sync::Arc;
 
-use zenui_style::vocabulary::{AttrKey, Role};
+use zenui_style::vocabulary::{AttrKey, Role, access_key_character};
 use zenui_style::{Length, StyleDeclaration};
 
 mod editor;
@@ -1210,6 +1210,16 @@ impl SnapshotElement {
         self.attr("disabled").and_then(SnapshotAttr::as_bool) == Some(true)
     }
 
+    /// `access-key` 数据属性的已解析助记符；缺失或不是单个字符时为 `None`。
+    ///
+    /// 这是渲染下划线、runtime 激活与 UIA AccessKey 共用的唯一读取入口；
+    /// 解析规则见 [`zenui_style::vocabulary::access_key_character`]。
+    pub fn access_key(&self) -> Option<char> {
+        self.attr("access-key")
+            .and_then(SnapshotAttr::as_text)
+            .and_then(access_key_character)
+    }
+
     /// `checked` 属性的布尔值；复选框的本地勾选在快照构建时写入该数据属性。
     pub fn checked(&self) -> Option<bool> {
         self.attr("checked").and_then(SnapshotAttr::as_bool)
@@ -1475,6 +1485,7 @@ impl SnapshotSemantics {
             | AttrKey::Password
             | AttrKey::MaxLength
             | AttrKey::TabIndex
+            | AttrKey::AccessKey
             | AttrKey::Open
             | AttrKey::Side
             | AttrKey::Align

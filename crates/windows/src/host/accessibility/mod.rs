@@ -53,33 +53,33 @@ use windows::Win32::UI::Accessibility::{
     IValueProvider_Impl, NavigateDirection, NavigateDirection_FirstChild,
     NavigateDirection_LastChild, NavigateDirection_NextSibling, NavigateDirection_Parent,
     NavigateDirection_PreviousSibling, ProviderOptions, ProviderOptions_ServerSideProvider,
-    ToggleState, ToggleState_Off, ToggleState_On, UIA_AutomationIdPropertyId,
-    UIA_BoundingRectanglePropertyId, UIA_ButtonControlTypeId, UIA_CheckBoxControlTypeId,
-    UIA_ClassNamePropertyId, UIA_ComboBoxControlTypeId, UIA_ControlTypePropertyId,
-    UIA_CustomControlTypeId, UIA_DataItemControlTypeId, UIA_E_ELEMENTNOTAVAILABLE,
-    UIA_E_INVALIDOPERATION, UIA_E_NOTSUPPORTED, UIA_EditControlTypeId,
-    UIA_ExpandCollapseExpandCollapseStatePropertyId, UIA_ExpandCollapsePatternId,
-    UIA_FrameworkIdPropertyId, UIA_GroupControlTypeId, UIA_HasKeyboardFocusPropertyId,
-    UIA_HyperlinkControlTypeId, UIA_ImageControlTypeId, UIA_InvokePatternId,
-    UIA_IsContentElementPropertyId, UIA_IsControlElementPropertyId, UIA_IsDialogPropertyId,
-    UIA_IsEnabledPropertyId, UIA_IsKeyboardFocusablePropertyId, UIA_IsOffscreenPropertyId,
-    UIA_IsPasswordPropertyId, UIA_ListControlTypeId, UIA_ListItemControlTypeId,
-    UIA_LiveSettingPropertyId, UIA_MenuControlTypeId, UIA_MenuItemControlTypeId,
-    UIA_NamePropertyId, UIA_NativeWindowHandlePropertyId, UIA_PaneControlTypeId,
-    UIA_ProcessIdPropertyId, UIA_ProgressBarControlTypeId, UIA_ProviderDescriptionPropertyId,
-    UIA_RadioButtonControlTypeId, UIA_RangeValueIsReadOnlyPropertyId,
-    UIA_RangeValueLargeChangePropertyId, UIA_RangeValueMaximumPropertyId,
-    UIA_RangeValueMinimumPropertyId, UIA_RangeValuePatternId, UIA_RangeValueSmallChangePropertyId,
-    UIA_RangeValueValuePropertyId, UIA_ScrollItemPatternId, UIA_ScrollPatternId,
-    UIA_SelectionCanSelectMultiplePropertyId, UIA_SelectionIsSelectionRequiredPropertyId,
-    UIA_SelectionItemIsSelectedPropertyId, UIA_SelectionItemPatternId, UIA_SelectionPatternId,
-    UIA_SeparatorControlTypeId, UIA_SliderControlTypeId, UIA_StatusBarControlTypeId,
-    UIA_TabControlTypeId, UIA_TabItemControlTypeId, UIA_TableControlTypeId, UIA_TextControlTypeId,
-    UIA_TextPatternId, UIA_TogglePatternId, UIA_ToggleToggleStatePropertyId,
-    UIA_ToolBarControlTypeId, UIA_ToolTipControlTypeId, UIA_TreeControlTypeId,
-    UIA_TreeItemControlTypeId, UIA_ValuePatternId, UIA_WindowControlTypeId,
-    UIA_WindowIsModalPropertyId, UIA_WindowIsTopmostPropertyId, UIA_WindowPatternId,
-    UiaAppendRuntimeId, UiaHostProviderFromHwnd, UiaRect,
+    ToggleState, ToggleState_Off, ToggleState_On, UIA_AcceleratorKeyPropertyId,
+    UIA_AccessKeyPropertyId, UIA_AutomationIdPropertyId, UIA_BoundingRectanglePropertyId,
+    UIA_ButtonControlTypeId, UIA_CheckBoxControlTypeId, UIA_ClassNamePropertyId,
+    UIA_ComboBoxControlTypeId, UIA_ControlTypePropertyId, UIA_CustomControlTypeId,
+    UIA_DataItemControlTypeId, UIA_E_ELEMENTNOTAVAILABLE, UIA_E_INVALIDOPERATION,
+    UIA_E_NOTSUPPORTED, UIA_EditControlTypeId, UIA_ExpandCollapseExpandCollapseStatePropertyId,
+    UIA_ExpandCollapsePatternId, UIA_FrameworkIdPropertyId, UIA_GroupControlTypeId,
+    UIA_HasKeyboardFocusPropertyId, UIA_HyperlinkControlTypeId, UIA_ImageControlTypeId,
+    UIA_InvokePatternId, UIA_IsContentElementPropertyId, UIA_IsControlElementPropertyId,
+    UIA_IsDialogPropertyId, UIA_IsEnabledPropertyId, UIA_IsKeyboardFocusablePropertyId,
+    UIA_IsOffscreenPropertyId, UIA_IsPasswordPropertyId, UIA_ListControlTypeId,
+    UIA_ListItemControlTypeId, UIA_LiveSettingPropertyId, UIA_MenuControlTypeId,
+    UIA_MenuItemControlTypeId, UIA_NamePropertyId, UIA_NativeWindowHandlePropertyId,
+    UIA_PaneControlTypeId, UIA_ProcessIdPropertyId, UIA_ProgressBarControlTypeId,
+    UIA_ProviderDescriptionPropertyId, UIA_RadioButtonControlTypeId,
+    UIA_RangeValueIsReadOnlyPropertyId, UIA_RangeValueLargeChangePropertyId,
+    UIA_RangeValueMaximumPropertyId, UIA_RangeValueMinimumPropertyId, UIA_RangeValuePatternId,
+    UIA_RangeValueSmallChangePropertyId, UIA_RangeValueValuePropertyId, UIA_ScrollItemPatternId,
+    UIA_ScrollPatternId, UIA_SelectionCanSelectMultiplePropertyId,
+    UIA_SelectionIsSelectionRequiredPropertyId, UIA_SelectionItemIsSelectedPropertyId,
+    UIA_SelectionItemPatternId, UIA_SelectionPatternId, UIA_SeparatorControlTypeId,
+    UIA_SliderControlTypeId, UIA_StatusBarControlTypeId, UIA_TabControlTypeId,
+    UIA_TabItemControlTypeId, UIA_TableControlTypeId, UIA_TextControlTypeId, UIA_TextPatternId,
+    UIA_TogglePatternId, UIA_ToggleToggleStatePropertyId, UIA_ToolBarControlTypeId,
+    UIA_ToolTipControlTypeId, UIA_TreeControlTypeId, UIA_TreeItemControlTypeId, UIA_ValuePatternId,
+    UIA_WindowControlTypeId, UIA_WindowIsModalPropertyId, UIA_WindowIsTopmostPropertyId,
+    UIA_WindowPatternId, UiaAppendRuntimeId, UiaHostProviderFromHwnd, UiaRect,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::IsWindowEnabled;
 use windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow;
@@ -125,6 +125,7 @@ pub struct AccessibleNode {
     tag: &'static str,
     name: String,
     automation_id: String,
+    access_key: Option<char>,
     enabled: bool,
     focusable: bool,
     focused: bool,
@@ -339,6 +340,11 @@ impl AccessibleNode {
     /// `id` 属性映射的 AutomationId。
     pub fn automation_id(&self) -> &str {
         &self.automation_id
+    }
+
+    /// 已提交的 access key 字符；UIA AccessKey/AcceleratorKey 的文本来源。
+    pub const fn access_key(&self) -> Option<char> {
+        self.access_key
     }
 
     /// 元素与窗口都启用时为真。
@@ -1147,6 +1153,15 @@ impl IRawElementProviderSimple_Impl for ZenProvider_Impl {
         if propertyid == UIA_NamePropertyId {
             return Ok(bstr_variant(&node.name));
         }
+        // 助记符是静态元数据：禁用节点仍报告声明的键，只是不会被激活；
+        // 隐藏窗口没有发布树，关闭的 overlay 子树不在树里。
+        if propertyid == UIA_AccessKeyPropertyId || propertyid == UIA_AcceleratorKeyPropertyId {
+            return Ok(bstr_variant(
+                node.access_key
+                    .map_or_else(String::new, access_key_text)
+                    .as_str(),
+            ));
+        }
         if propertyid == UIA_AutomationIdPropertyId {
             return Ok(bstr_variant(&node.automation_id));
         }
@@ -1510,6 +1525,16 @@ fn physical_rect(rect: Rect, origin: (i32, i32), scale: f32) -> PhysicalRect {
     }
 }
 
+/// UIA 助记符文本：`Alt+` 加字符大写。
+///
+/// ZenUI 的 access key 没有独立于 Alt 的快捷键概念，AccessKey 与
+/// AcceleratorKey 因此报告同一个组合。
+fn access_key_text(character: char) -> String {
+    let mut text = String::from("Alt+");
+    text.extend(character.to_uppercase());
+    text
+}
+
 fn bstr_variant(value: &str) -> VARIANT {
     scalar_variant(
         VT_BSTR,
@@ -1601,6 +1626,7 @@ pub(crate) fn build_tree(
                 tag: node.tag(),
                 name: node.name().to_owned(),
                 automation_id: node.automation_id().to_owned(),
+                access_key: node.access_key(),
                 enabled: node.enabled(),
                 focusable: node.focusable(),
                 focused: node.focused(),

@@ -296,57 +296,6 @@ pub(super) fn event_kind(event: &Event) -> EventKind {
     }
 }
 
-pub(super) fn event_kind_name(kind: EventKind) -> &'static str {
-    match kind {
-        EventKind::Click => "click",
-        EventKind::ClickCapture => "click_capture",
-        EventKind::ClickBubble => "click_bubble",
-        EventKind::DblClick => "dblclick",
-        EventKind::ContextMenu => "contextmenu",
-        EventKind::ContextMenuCapture => "contextmenu_capture",
-        EventKind::ContextMenuBubble => "contextmenu_bubble",
-        EventKind::Input => "input",
-        EventKind::Change => "change",
-        EventKind::Submit => "submit",
-        EventKind::KeyDown => "keydown",
-        EventKind::KeyDownCapture => "keydown_capture",
-        EventKind::KeyDownBubble => "keydown_bubble",
-        EventKind::Focus => "focus",
-        EventKind::Blur => "blur",
-        EventKind::CompositionStart => "compositionstart",
-        EventKind::CompositionUpdate => "compositionupdate",
-        EventKind::CompositionEnd => "compositionend",
-        EventKind::CompositionCancel => "compositioncancel",
-        EventKind::PointerDown => "pointerdown",
-        EventKind::PointerDownCapture => "pointerdown_capture",
-        EventKind::PointerDownBubble => "pointerdown_bubble",
-        EventKind::PointerMove => "pointermove",
-        EventKind::PointerMoveCapture => "pointermove_capture",
-        EventKind::PointerMoveBubble => "pointermove_bubble",
-        EventKind::PointerUp => "pointerup",
-        EventKind::PointerUpCapture => "pointerup_capture",
-        EventKind::PointerUpBubble => "pointerup_bubble",
-        EventKind::PointerCancel => "pointercancel",
-        EventKind::PointerCancelCapture => "pointercancel_capture",
-        EventKind::PointerCancelBubble => "pointercancel_bubble",
-        EventKind::PointerEnter => "pointerenter",
-        EventKind::PointerLeave => "pointerleave",
-        EventKind::GestureTap => "tap",
-        EventKind::GestureLongPress => "longpress",
-        EventKind::GesturePanStart => "panstart",
-        EventKind::GesturePanMove => "panmove",
-        EventKind::GesturePanEnd => "panend",
-        EventKind::GesturePanCancel => "pancancel",
-        EventKind::GesturePinchStart => "pinchstart",
-        EventKind::GesturePinchMove => "pinchmove",
-        EventKind::GesturePinchEnd => "pinchend",
-        EventKind::GesturePinchCancel => "pinchcancel",
-        EventKind::Wheel => "wheel",
-        EventKind::WheelCapture => "wheel_capture",
-        EventKind::WheelBubble => "wheel_bubble",
-    }
-}
-
 /// 事件槽的 `take → catch → put`：handler panic 时槽位也必须回到运行时。
 ///
 /// 事件槽是所有元素事件处理器的统一入口，handler 预算在这里计数；超限后
@@ -1245,8 +1194,21 @@ impl Runtime {
             && !key_event.prevents_default()
             && !self.turn_budget_exceeded()
         {
-            turn_finalized =
-                self.apply_key_default(hit, window, key, modifiers, caret, &mut report)?;
+            // Alt 助记符：没有 Ctrl 的 Alt+字符先走作用域解析；repeat 只在
+            // 首次按下激活，Ctrl+Alt 是 AltGr 的宿主编码。没有命中时继续
+            // 普通按键默认。
+            if let Key::Character(character) = key
+                && modifiers.alt()
+                && !modifiers.control()
+                && !repeat
+                && let Some(finalized) =
+                    self.access_key_default(hit, window, character, &mut report)?
+            {
+                turn_finalized = finalized;
+            } else {
+                turn_finalized =
+                    self.apply_key_default(hit, window, key, modifiers, caret, &mut report)?;
+            }
         }
         report.extend_outcome(key_event.is_consumed(), key_event.prevents_default());
         with_state(|state| state.phase = Phase::Idle);

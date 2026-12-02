@@ -110,9 +110,9 @@ fn paint_item(
         let paint = match kind {
             DecorationKind::Selection => Some(palette.selection),
             DecorationKind::PreeditUnderline => Some(palette.accent),
-            DecorationKind::Underline | DecorationKind::Strikethrough => {
-                Some(text_paint(element, style, palette))
-            }
+            DecorationKind::Underline
+            | DecorationKind::Strikethrough
+            | DecorationKind::AccessKey => Some(text_paint(element, style, palette)),
             DecorationKind::Caret => None,
         };
         if let Some(paint) = paint {

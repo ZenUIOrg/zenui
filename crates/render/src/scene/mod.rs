@@ -478,6 +478,8 @@ pub enum DecorationKind {
     Selection,
     /// 组合中 preedit 的下划线。
     PreeditUnderline,
+    /// Alt 助记符字符的下划线；只在 `SceneEnv` 声明助记符可见时出现。
+    AccessKey,
     /// `underline` 声明的下划线。
     Underline,
     /// `line-through` 声明的删除线。

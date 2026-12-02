@@ -3066,6 +3066,157 @@ fn HostPressFlushWindow(runs: Rc<Cell<u32>>) -> MountResult<MountPlan> {
     }
 }
 
+#[component]
+fn AccessKeyProbe(clicks: Rc<Cell<u32>>) -> MountResult<MountPlan> {
+    let save = Rc::clone(&clicks);
+    let open = Rc::clone(&clicks);
+    view! {
+        <view>
+            <button
+                aria:label="Save"
+                access-key="s"
+                on:click={move || save.set(save.get() + 1)}
+            >"Save"</button>
+            <button
+                aria:label="Open"
+                access-key="o"
+                on:click={move || open.set(open.get() + 1)}
+            >"Open"</button>
+        </view>
+    }
+}
+
+fn open_access_key_probe() -> (Host, Rc<Cell<u32>>) {
+    let clicks = Rc::new(Cell::new(0));
+    let mut runtime = Runtime::new();
+    let probe = Rc::clone(&clicks);
+    runtime
+        .declare_windows(move |catalog| {
+            let probe = Rc::clone(&probe);
+            catalog.window(WindowSpec::new(MAIN).primary().sized(320, 160), move |_| {
+                let probe = Rc::clone(&probe);
+                view! { <AccessKeyProbe clicks={probe} /> }
+            })?;
+            Ok(())
+        })
+        .expect("declare the access key probe");
+    runtime.show(MAIN).expect("show the access key probe");
+    let mut host = Host::open(runtime, HostConfig::hidden()).expect("open the access key host");
+    host.render().expect("render the access key probe");
+    (host, clicks)
+}
+
+fn access_key_underlines(host: &Host) -> usize {
+    host.scene(MAIN)
+        .expect("scene")
+        .decorations()
+        .iter()
+        .filter(|decoration| decoration.kind() == DecorationKind::AccessKey)
+        .count()
+}
+
+fn send_menu_key(host: &mut Host, message: u32, key: VIRTUAL_KEY) {
+    send_msg(
+        host,
+        MSG {
+            message,
+            wParam: WPARAM(key.0 as usize),
+            ..Default::default()
+        },
+    );
+}
+
+#[test]
+fn alt_shows_and_hides_access_key_underlines_and_focus_loss_hides_them() {
+    use windows::Win32::UI::Input::KeyboardAndMouse::VK_MENU as ALTMENU;
+    let (mut host, _) = open_access_key_probe();
+    assert_eq!(access_key_underlines(&host), 0);
+
+    send_menu_key(&mut host, WM_SYSKEYDOWN, ALTMENU);
+    host.render().expect("alt-down frame");
+    assert!(
+        access_key_underlines(&host) >= 2,
+        "both declared access keys underline while Alt is held"
+    );
+    assert!(host.windows[MAIN].access_keys_visible);
+
+    send_menu_key(&mut host, WM_SYSKEYUP, ALTMENU);
+    host.render().expect("alt-up frame");
+    assert_eq!(access_key_underlines(&host), 0);
+    assert!(!host.windows[MAIN].access_keys_visible);
+
+    send_menu_key(&mut host, WM_SYSKEYDOWN, ALTMENU);
+    host.render().expect("alt-down frame");
+    assert!(host.windows[MAIN].access_keys_visible);
+    send_msg(
+        &mut host,
+        MSG {
+            message: WM_KILLFOCUS,
+            ..Default::default()
+        },
+    );
+    host.render().expect("focus-loss frame");
+    assert!(
+        !host.windows[MAIN].access_keys_visible,
+        "window blur ends the mnemonic display"
+    );
+    assert_eq!(access_key_underlines(&host), 0);
+}
+
+#[test]
+fn alt_letter_activates_a_window_access_key_through_the_keydown_path() {
+    use windows::Win32::UI::Input::KeyboardAndMouse::{VK_MENU as ALTMENU, VK_S as SYS_S};
+    let (mut host, clicks) = open_access_key_probe();
+    send_menu_key(&mut host, WM_SYSKEYDOWN, ALTMENU);
+    send_menu_key(&mut host, WM_SYSKEYDOWN, SYS_S);
+    assert_eq!(clicks.get(), 1, "Alt+S activates the Save button");
+    send_menu_key(&mut host, WM_SYSKEYUP, ALTMENU);
+    host.render().expect("settled frame");
+    assert_eq!(access_key_underlines(&host), 0);
+}
+
+#[test]
+fn a_native_menu_window_leaves_alt_to_the_os() {
+    use windows::Win32::UI::Input::KeyboardAndMouse::VK_MENU as ALTMENU;
+    let clicks = Rc::new(Cell::new(0));
+    let mut runtime = Runtime::new();
+    let probe = Rc::clone(&clicks);
+    runtime
+        .declare_windows(move |catalog| {
+            let probe = Rc::clone(&probe);
+            catalog.window(
+                WindowSpec::new(MAIN).primary().sized(320, 160),
+                move |window| {
+                    window.on_command("noop", |_| {}).expect("register noop");
+                    let probe = Rc::clone(&probe);
+                    view! { <AccessKeyProbe clicks={probe} /> }
+                },
+            )?;
+            catalog.menu(MAIN, MenuSpec::new().command("noop", "Noop"))?;
+            Ok(())
+        })
+        .expect("declare the menu probe");
+    runtime.show(MAIN).expect("show the menu probe");
+    let mut host = Host::open(runtime, HostConfig::hidden()).expect("open the menu host");
+    host.render().expect("render the menu probe");
+
+    let hwnd = host.hwnd(MAIN).expect("a live window");
+    assert!(
+        !host.claims_system_key(hwnd, WM_SYSKEYDOWN, WPARAM(ALTMENU.0 as usize)),
+        "a native menu owns Alt"
+    );
+    with_main(&mut host, |host, window| {
+        host.system_key_down_full(window, ALTMENU, false, false, false)?;
+        host.system_key_down_full(window, VK_S, false, false, false)?;
+        Ok(())
+    });
+    assert!(
+        !host.windows[MAIN].access_keys_visible,
+        "native menu windows do not show in-window mnemonics"
+    );
+    assert_eq!(clicks.get(), 0, "the native menu owns the Alt combination");
+}
+
 #[test]
 fn a_pointer_press_focus_flush_failure_is_a_diagnostic_and_the_loop_continues() {
     let runs = Rc::new(Cell::new(0));

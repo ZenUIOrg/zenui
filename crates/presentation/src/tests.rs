@@ -48,6 +48,25 @@ fn selected_text_slices_by_character_and_rejects_folded_ranges() {
 }
 
 #[test]
+fn access_key_reads_only_a_single_character_data_attribute() {
+    let access = |value: &str| {
+        element_with_attrs(
+            SnapshotSemantics::default(),
+            vec![SnapshotAttr::new(
+                "access-key",
+                SnapshotValue::Text(value.to_owned()),
+            )],
+        )
+        .access_key()
+    };
+    assert_eq!(access("s"), Some('s'));
+    assert_eq!(access("  S "), Some('S'));
+    assert_eq!(access("save"), None);
+    assert_eq!(access(""), None);
+    assert_eq!(element(SnapshotSemantics::default()).access_key(), None);
+}
+
+#[test]
 fn action_sets_compose_and_iterate_in_a_fixed_order() {
     let mut actions = SnapshotActions::default();
     assert!(actions.is_empty());

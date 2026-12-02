@@ -20,7 +20,7 @@ use std::sync::{Arc, RwLock};
 use zenui_core::model::{ChangeSet, FieldId, FilterId, Row, RowId, StoreError, StoreId};
 use zenui_core::{Counters, PanicInfo, RowSet, catch_panic};
 use zenui_presentation::{NodeRef, PresentationKey};
-use zenui_style::vocabulary::{AttrKey, Role};
+use zenui_style::vocabulary::{AttrKey, Role, access_key_character, access_key_matches};
 use zenui_style::{Color, Length, Opacity, Property, StyleValue};
 
 use crate::context::{self, ContextFault, DepKey, Phase, with_state};
@@ -66,6 +66,7 @@ pub use zenui_view::{ChangeSubject, EventSource, EventTarget, Modifiers};
 use zenui_view::WindowTarget;
 
 // 引擎核心按职责拆分；类型定义与共享常量保留在本模块。
+mod access_key;
 mod context_menu;
 mod diagnostics;
 mod element_query;
@@ -121,6 +122,10 @@ pub enum IntentPayload {
         caret: Option<usize>,
     },
     /// 一次键盘按下；目标可以是节点或窗口根。
+    ///
+    /// 没有 Ctrl 的 Alt+字符由 runtime 当作 access key：在目标树当前的
+    /// topmost 模态作用域内按前序解析并走普通 click 激活；`repeat` 为真时
+    /// 不激活。Ctrl+Alt（AltGr）与普通字符不触发。
     KeyDown {
         /// 逻辑键；组合键与字符映射由视图层解释。
         key: Key,

@@ -4,24 +4,26 @@
 // `zenui-macro` 展开使用 `::zenui::…` 绝对路径；把 runtime 暴露为 `zenui`。
 extern crate zenui_runtime as zenui;
 
+use std::cell::Cell;
 use std::collections::BTreeSet;
 use std::ffi::c_void;
+use std::rc::Rc;
 
 use windows::Win32::Foundation::{LPARAM, WPARAM};
 use windows::Win32::UI::Controls::WM_MOUSELEAVE;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    IsWindowEnabled, VIRTUAL_KEY, VK_BACK, VK_DELETE, VK_END, VK_ESCAPE, VK_HOME, VK_NEXT,
-    VK_PRIOR, VK_RETURN, VK_RIGHT, VK_TAB, VK_UP,
+    IsWindowEnabled, VIRTUAL_KEY, VK_BACK, VK_DELETE, VK_END, VK_ESCAPE, VK_HOME, VK_MENU, VK_NEXT,
+    VK_PRIOR, VK_RETURN, VK_RIGHT, VK_S, VK_TAB, VK_UP,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     PostMessageW, SPI_GETWHEELSCROLLLINES, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS,
     SystemParametersInfoW, WM_CHAR, WM_CLOSE, WM_KEYDOWN, WM_KILLFOCUS, WM_LBUTTONDOWN,
-    WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL,
+    WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_SYSKEYDOWN, WM_SYSKEYUP,
 };
 use zenui_macro::{component, view};
 use zenui_runtime::prelude::*;
 
-use zenui_render::{Point, SceneElement, Visual};
+use zenui_render::{DecorationKind, Point, SceneElement, Visual};
 use zenui_windows::accessibility::ControlType;
 use zenui_windows::{Host, HostConfig, HostError, SystemPreferences};
 
@@ -157,6 +159,15 @@ fn post_key(host: &Host, key: VIRTUAL_KEY) {
     unsafe {
         PostMessageW(Some(hwnd), WM_KEYDOWN, WPARAM(key.0 as usize), LPARAM(0))
             .expect("post the key");
+    }
+}
+
+fn post_sys_key(host: &Host, message: u32, key: VIRTUAL_KEY) {
+    let hwnd = host.hwnd(MAIN).expect("a live window");
+    // 安全：HWND 由 Host 持有，消息只排队，不跨线程解引用。
+    unsafe {
+        PostMessageW(Some(hwnd), message, WPARAM(key.0 as usize), LPARAM(0))
+            .expect("post the system key");
     }
 }
 
@@ -3406,4 +3417,88 @@ fn a_wic_decoded_image_renders_in_a_hidden_window() {
         node.control_type(),
         zenui_windows::accessibility::ControlType::Image
     );
+}
+
+#[component]
+fn AccessKeyProbe(clicks: Rc<Cell<u32>>) -> MountResult<MountPlan> {
+    let save = Rc::clone(&clicks);
+    view! {
+        <view>
+            <button
+                aria:label="Save"
+                access-key="s"
+                on:click={move || save.set(save.get() + 1)}
+            >"Save"</button>
+        </view>
+    }
+}
+
+fn open_access_key_host() -> (Host, Rc<Cell<u32>>) {
+    let clicks = Rc::new(Cell::new(0));
+    let mut runtime = zenui::Runtime::new();
+    let probe = Rc::clone(&clicks);
+    runtime
+        .declare_windows(move |catalog| {
+            let probe = Rc::clone(&probe);
+            catalog.window(
+                zenui::WindowSpec::new(MAIN).primary().sized(320, 160),
+                move |_| {
+                    let probe = Rc::clone(&probe);
+                    view! { <AccessKeyProbe clicks={probe} /> }
+                },
+            )?;
+            Ok(())
+        })
+        .expect("declare the access key probe");
+    runtime.show(MAIN).expect("show the access key probe");
+    let mut host = Host::open(runtime, HostConfig::hidden()).expect("open the access key host");
+    host.render().expect("render the access key probe");
+    (host, clicks)
+}
+
+fn access_key_underlines(host: &Host) -> usize {
+    host.scene(MAIN)
+        .expect("scene")
+        .decorations()
+        .iter()
+        .filter(|decoration| decoration.kind() == DecorationKind::AccessKey)
+        .count()
+}
+
+#[test]
+fn holding_alt_shows_access_key_underlines_and_releasing_hides_them() {
+    let (mut host, _) = open_access_key_host();
+    assert_eq!(access_key_underlines(&host), 0);
+    let tree = host.accessibility_tree(MAIN).expect("accessibility tree");
+    assert_eq!(
+        tree.find_name("Save").and_then(|node| node.access_key()),
+        Some('s'),
+        "the published tree carries the typed access key"
+    );
+
+    post_sys_key(&host, WM_SYSKEYDOWN, VK_MENU);
+    pump_until(&mut host, |host| access_key_underlines(host) > 0);
+    assert!(
+        host.scene(MAIN)
+            .expect("scene")
+            .decorations()
+            .iter()
+            .any(|decoration| decoration.kind() == DecorationKind::AccessKey),
+        "Alt down paints the mnemonic underline"
+    );
+
+    post_sys_key(&host, WM_SYSKEYUP, VK_MENU);
+    pump_until(&mut host, |host| access_key_underlines(host) == 0);
+}
+
+#[test]
+fn alt_s_activates_the_window_access_key_through_the_message_loop() {
+    let (mut host, clicks) = open_access_key_host();
+    post_sys_key(&host, WM_SYSKEYDOWN, VK_MENU);
+    post_sys_key(&host, WM_SYSKEYDOWN, VK_S);
+    pump_until(&mut host, |_| clicks.get() == 1);
+    assert_eq!(clicks.get(), 1, "Alt+S reaches the button exactly once");
+
+    post_sys_key(&host, WM_SYSKEYUP, VK_MENU);
+    pump_until(&mut host, |host| access_key_underlines(host) == 0);
 }

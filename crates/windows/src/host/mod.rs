@@ -68,8 +68,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
     WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEHWHEEL, WM_MOUSEMOVE, WM_MOUSEWHEEL,
     WM_NULL, WM_PAINT, WM_POINTERCAPTURECHANGED, WM_POINTERDOWN, WM_POINTERENTER, WM_POINTERHWHEEL,
     WM_POINTERLEAVE, WM_POINTERUP, WM_POINTERUPDATE, WM_POINTERWHEEL, WM_RBUTTONDOWN, WM_RBUTTONUP,
-    WM_SETCURSOR, WM_SETTINGCHANGE, WM_SIZE, WM_SYSCOMMAND, WM_SYSKEYDOWN, WM_TIMER, WNDCLASSEXW,
-    WS_OVERLAPPEDWINDOW, WS_POPUP,
+    WM_SETCURSOR, WM_SETTINGCHANGE, WM_SIZE, WM_SYSCOMMAND, WM_SYSKEYDOWN, WM_SYSKEYUP, WM_TIMER,
+    WNDCLASSEXW, WS_OVERLAPPEDWINDOW, WS_POPUP,
 };
 
 use windows::core::{HSTRING, PCWSTR, w};
@@ -465,6 +465,8 @@ struct WindowHost {
     release_capture: bool,
     tracking_leave: bool,
     keyboard_modality: bool,
+    /// Alt 按住时的助记符显示瞬态；与键盘 modality 一样只存在于宿主。
+    access_keys_visible: bool,
     pending_high_surrogate: Option<u16>,
     /// 被用户 keydown 消费/跳过默认后，等待丢弃的同一次按键的 WM_CHAR。
     char_suppression: Option<CharSuppression>,

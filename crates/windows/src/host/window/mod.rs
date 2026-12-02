@@ -13,6 +13,7 @@ use crate::host::gpu::{
     surface_configuration, target_config,
 };
 use crate::host::ime::{focused_composition, focused_input};
+use crate::host::input::host_key;
 use crate::host::menu_tray::context_menu::NativeContextMenuPresenter;
 use crate::host::menu_tray::{build_window_menu, complete_window_menu};
 use crate::host::preferences::{
@@ -639,12 +640,13 @@ impl Host {
                 | WM_POINTERUP
                 | WM_CHAR
                 | WM_KEYDOWN
+                | WM_SYSKEYDOWN
         ) && !window.caret_visible
         {
             window.caret_visible = true;
             window.paint_requested = true;
         }
-        if matches!(message, WM_CHAR | WM_KEYDOWN) {
+        if matches!(message, WM_CHAR | WM_KEYDOWN | WM_SYSKEYDOWN) {
             if !window.keyboard_modality {
                 window.keyboard_modality = true;
                 window.paint_requested = true;
@@ -680,6 +682,7 @@ impl Host {
                 | WM_POINTERHWHEEL
                 | WM_CHAR
                 | WM_KEYDOWN
+                | WM_SYSKEYDOWN
         ) {
             // 输入必须命中当前滚动偏移的场景；surface 被遮挡时渲染可能没有
             // 更新 `window.scene`，这里先补一次只重建、不呈现的同步。
@@ -722,6 +725,11 @@ impl Host {
             self.char_typed(window, wparam, lparam)
         } else if message == WM_KEYDOWN {
             self.key_down(window, wparam, lparam)
+        } else if message == WM_SYSKEYDOWN {
+            self.system_key_down(window, wparam, lparam)
+        } else if message == WM_SYSKEYUP {
+            self.system_key_up(window, wparam);
+            Ok(())
         } else if message == WM_IME_STARTCOMPOSITION {
             self.ime_start(window)
         } else if message == WM_IME_COMPOSITION {
@@ -959,6 +967,22 @@ impl Host {
 
     pub(super) fn key_for(&self, hwnd: HWND) -> Option<&'static str> {
         self.hwnds.get(&(hwnd.0 as isize)).copied()
+    }
+
+    /// 这条系统键消息是否属于窗口内 access key。
+    ///
+    /// 没有原生菜单时 Alt 本身与可打印的 Alt 组合由助记符拥有，窗口过程
+    /// 因此跳过 `DefWindowProc`，避免 Alt 单击或 Alt+字母进入系统菜单模式。
+    /// 有原生菜单的窗口、Alt+F4、Alt+Space 等非字符组合仍交给默认过程。
+    pub(super) fn claims_system_key(&self, hwnd: HWND, message: u32, wparam: WPARAM) -> bool {
+        let Some(window) = self.key_for(hwnd).and_then(|key| self.windows.get(key)) else {
+            return false;
+        };
+        if window.menu.is_some() {
+            return false;
+        }
+        let key = VIRTUAL_KEY(wparam.0 as u16);
+        key == VK_MENU || (message == WM_SYSKEYDOWN && matches!(host_key(key), Key::Character(_)))
     }
 
     pub(super) fn take_release_capture(&mut self, hwnd: HWND) -> bool {
@@ -1359,6 +1383,7 @@ impl WindowHost {
             release_capture: false,
             tracking_leave: false,
             keyboard_modality: false,
+            access_keys_visible: false,
             pending_high_surrogate: None,
             char_suppression: None,
             caret_visible: true,

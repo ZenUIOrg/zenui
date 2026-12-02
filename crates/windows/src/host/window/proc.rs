@@ -432,6 +432,36 @@ pub(super) unsafe extern "system" fn wndproc(
             }
             LRESULT(0)
         }
+        WM_SYSKEYDOWN | WM_SYSKEYUP => {
+            // 无原生菜单时 Alt 与可打印 Alt 组合属于窗口内助记符；认领的
+            // 消息跳过默认过程，避免 Alt 单击/组合进入系统菜单模式。
+            let mut claimed = false;
+            // 安全：派发期间不持有宿主引用，先只读判定归属。
+            unsafe {
+                with_host(hwnd, |host| {
+                    claimed = host.claims_system_key(hwnd, message, wparam);
+                });
+            }
+            if !claimed {
+                // 安全：默认窗口过程处理未认领的系统键（Alt+F4、系统菜单等）。
+                unsafe {
+                    let _ = DefWindowProcW(hwnd, message, wparam, lparam);
+                }
+            }
+            // 安全：默认过程已返回；窗口过程借出宿主处理这条消息。
+            unsafe {
+                with_host(hwnd, |host| {
+                    host.handle_message(hwnd, message, wparam, lparam);
+                });
+            }
+            if unsafe { take_capture_release(hwnd) } {
+                // 安全：释放本窗口的指针捕获；没有捕获时同样安全。
+                unsafe {
+                    let _ = ReleaseCapture();
+                }
+            }
+            LRESULT(0)
+        }
         _ => {
             // 安全：默认窗口过程。
             let result = unsafe { DefWindowProcW(hwnd, message, wparam, lparam) };

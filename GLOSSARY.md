@@ -47,6 +47,10 @@ _Avoid_: hit tree, retained path
 由指针下已提交元素的 `cursor-*` class、角色/固有默认、祖先继承与禁用状态解析出的语义光标（`zenui::style::Cursor`）；`Scene::cursor_at`/`cursor_for` 是唯一解析入口，宿主只把结果映射到系统光标。抓取在指针按下时投影为抓取中；捕获期间以捕获目标解析（[光标](docs/reference/光标.md)）。
 _Avoid_: mouse pointer, OS cursor (when meaning the semantic value)
 
+**Access key**:
+元素上的 `access-key` 数据属性声明的单个 Alt 助记符字符（`zenui::style::vocabulary::AttrKey::AccessKey`）。Alt 按住时，宿主把瞬态放进 `SceneEnv`，渲染器给元素直接文本中第一个匹配字符画下划线；Alt+字符在当前 topmost 焦点作用域内按前序注册顺序解析并走普通 click 激活，不需要焦点。它不是标签文本的 `&`/下划线推导，也不是原生菜单助记符（后者归 OS）（[焦点与作用域](docs/guide/焦点与作用域.md#access-key-与-alt-助记符)）。
+_Avoid_: mnemonic string, accelerator (when meaning a native menu shortcut), hotkey
+
 **ElementRef**:
 组件 setup 创建、`ref` 属性绑定到 intrinsic 元素的 `Copy` 槽位句柄；它不拥有界面状态，也不暴露 `NodeId`。元素挂载时绑定，属性与文本更新保持身份，卸载或 owner 释放后能力返回显式错误；组件经 focus、blur、scroll_into_view、anchor 与关系属性访问元素（[ADR-0046](docs/adr/0046-element-references-and-component-capabilities.md)、[元素引用与组件能力](docs/guide/元素引用与组件能力.md)）。
 _Avoid_: node id, element handle, dom ref

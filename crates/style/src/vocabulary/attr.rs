@@ -6,11 +6,11 @@ use super::{UnknownName, VocabularyEntry, VocabularyKind};
 ///
 /// [`AttrKey::is_data`] 的键留在呈现快照的属性列表里：`value`、`checked`、
 /// `disabled`、`id`、`type`、`name`、`alt`、编辑器配置键（`multiline`、
-/// `rows`、`placeholder`、`password`、`max-length`）、`tab-index` 与 overlay
-/// 放置键（`open`、`side`、`align`、`offset`、`collision`、`anchor-x`、
-/// `anchor-y`）。其余键是语义属性，只经类型化值进入 `SnapshotSemantics`；
-/// `label` 与 `pressed` 继续接受旧名 `aria:label`、`aria:pressed`，但旧名只
-/// 影响宏输入，不改变快照的属性列表。
+/// `rows`、`placeholder`、`password`、`max-length`）、`tab-index`、
+/// `access-key` 与 overlay 放置键（`open`、`side`、`align`、`offset`、
+/// `collision`、`anchor-x`、`anchor-y`）。其余键是语义属性，只经类型化值进入
+/// `SnapshotSemantics`；`label` 与 `pressed` 继续接受旧名 `aria:label`、
+/// `aria:pressed`，但旧名只影响宏输入，不改变快照的属性列表。
 ///
 /// 场景的 class 条件读取 `highlighted`、`indeterminate`、`selected`、
 /// `expanded`、`read-only` 与 `invalid` 投影出的类型化状态；其余语义键
@@ -57,6 +57,12 @@ pub enum AttrKey {
     /// 显式 Tab 顺序与跳过：文本整数按数值排在自然顺序之前，负值或
     /// `false` 跳过 Tab 遍历（仍可程序化聚焦）。
     TabIndex,
+    /// Alt 助记符：单个字符的 access key。
+    ///
+    /// 值经 [`access_key_character`] 规范化；只有单个非空白字符才产生
+    /// access key。它不是标签文本的解析结果：可见文本里没有下划线或
+    /// `&` 前缀，助记符只来自这个显式属性。
+    AccessKey,
     /// 辅助技术名称；旧名 `aria:label` 仍被接受。
     Label,
     /// 按下的语义状态；旧名 `aria:pressed` 仍被接受。
@@ -132,6 +138,7 @@ pub const ATTR_KEYS: &[VocabularyEntry<AttrKey>] = &[
     VocabularyEntry::new(AttrKey::Password, "password"),
     VocabularyEntry::new(AttrKey::MaxLength, "max-length"),
     VocabularyEntry::new(AttrKey::TabIndex, "tab-index"),
+    VocabularyEntry::new(AttrKey::AccessKey, "access-key"),
     VocabularyEntry::with_aliases(AttrKey::Label, "label", &["aria:label"]),
     VocabularyEntry::with_aliases(AttrKey::Pressed, "pressed", &["aria:pressed"]),
     VocabularyEntry::new(AttrKey::Highlighted, "highlighted"),
@@ -194,6 +201,7 @@ impl AttrKey {
                 | Self::Password
                 | Self::MaxLength
                 | Self::TabIndex
+                | Self::AccessKey
                 | Self::Open
                 | Self::Side
                 | Self::Align
@@ -229,4 +237,22 @@ impl AttrKey {
     pub fn aliases(self) -> &'static [&'static str] {
         self.descriptor().aliases()
     }
+}
+
+/// 规范化 `access-key` 文本：忽略前后空白，只接受单个字符。
+///
+/// 空串、纯空白与多字符文本都不产生 access key；这是声明、快照、渲染与
+/// UIA 共用的唯一解析规则。字符本身保留声明的大小写，匹配时再用
+/// [`access_key_matches`] 比较。
+pub fn access_key_character(value: &str) -> Option<char> {
+    let mut characters = value.trim().chars();
+    let key = characters.next()?;
+    characters.next().is_none().then_some(key)
+}
+
+/// 声明的 access key 是否命中一次按下的字符。
+///
+/// ASCII 字母不区分大小写；其它字符按精确相等匹配，不做 locale 折叠。
+pub fn access_key_matches(declared: char, pressed: char) -> bool {
+    declared.eq_ignore_ascii_case(&pressed)
 }
