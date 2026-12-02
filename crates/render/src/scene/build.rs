@@ -48,6 +48,7 @@ const SUPPORTED_ATTRS: &[&str] = &[
     "placeholder",
     "password",
     "max-length",
+    "tab-index",
     "access-key",
 ];
 

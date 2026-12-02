@@ -21,7 +21,7 @@ _Avoid_: mount tree, component protocol
 _Avoid_: platform backend, shell API
 
 **Direction**:
-窗口/应用级界面方向 `Ltr`/`Rtl`（`zenui::style::Direction`），作为场景环境输入驱动 flex 行顺序、`start`/`end` 逻辑对齐、文本起始对齐、滚动条侧与锚点逻辑侧；它不是组件参数，组件不自行翻转布局（[方向与 RTL](docs/reference/方向与RTL.md)）。
+窗口/应用级界面方向 `Ltr`/`Rtl`（`zenui::style::Direction`），作为场景环境输入驱动 flex 行顺序、`start`/`end` 逻辑对齐、文本起始对齐、滚动条侧与锚点逻辑侧；组件不自行翻转布局。把逻辑值映射到物理轨道的滑块在选项中接收同一方向，调用方负责让它与环境一致（[方向与 RTL](docs/reference/方向与RTL.md)）。
 _Avoid_: writing mode, locale (when meaning direction)
 
 **Grid layout**:
@@ -116,7 +116,10 @@ _Avoid_: global overlay manager, popup singleton
 _Avoid_: pointer grab (when meaning the session), resize state
 
 **Slider value mapping**:
-`SliderBehavior` 把轨道几何与指针位置映射成单值或一对不可交叉的端点：按显式步长量化并夹到 `[min, max]`，按下时的范围 thumb 取最近者，键盘只调整活动 thumb。只读与禁用不建立新会话，进行中的拖拽被取消且不回滚值（[拖拽与滑块模型](docs/internals/拖拽模型.md)）。
+`SliderBehavior` 把轨道几何与指针位置映射成单值或一对不可交叉的端点：按显式步长量化并夹到 `[min, max]`，按下时的范围 thumb 取最近者，键盘只调整活动 thumb。只读与禁用不建立新会话，进行中的拖拽被取消且不回滚值。受控同步与辅助技术写入经 `SetValues` 进入同一值状态（[拖拽与滑块模型](docs/internals/拖拽模型.md)）。
+
+**Slider component**:
+`zenui::ui::{Slider, RangeSlider}` 是 `SliderBehavior` 的组件适配层：接受 `f64`/`(f64, f64)` 的本地值或 `Signal`/`Memo` 外部权威值，发布 `role="slider"` 的 `value`/范围/方向/只读语义与 `input` 动作，并把捕获、键盘与辅助技术输入收束到同一条值提交路径。轨道容器是 `tab-index="-1"` 的焦点代理，辅助功能树只看到 thumb 与范围分组（[滑块组件](docs/reference/滑块组件.md)）。
 _Avoid_: range normalization, thumb index
 **Disclosure behavior**:
 `zenui::ui::behavior::disclosure` 的 headless 展开/折叠状态机：成员带目标与禁用标记，单开策略至多展开一项、多开各项独立；用户意图在禁用时被拒绝，受控模式的交互只记录待同步请求并产生 Open/Close 意图，父级经 `SetExpanded` 权威提交。单开的命令顺序是先关闭其他已展开项、再打开目标（[展开折叠行为](docs/internals/展开折叠行为.md)）。

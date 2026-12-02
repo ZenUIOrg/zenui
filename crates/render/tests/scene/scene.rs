@@ -661,6 +661,20 @@ fn unsupported_tags_and_attributes_are_explicit_errors() {
         other => panic!("expected UnsupportedAttribute for class, got {other:?}"),
     }
 
+    // `tab-index` 属于 runtime 的焦点顺序，不是场景输入；场景接受它且
+    // 不读取其值。
+    let mut app = Runtime::new();
+    app.open_window("main", |_| {
+        Ok(MountPlan::new(vec![zenui::view::element(
+            "view",
+            vec![zenui::view::attr("tab-index", "-1")],
+            Vec::new(),
+        )]))
+    })
+    .expect("window");
+    let snapshot = app.presentation().expect("snapshot");
+    Scene::build(&snapshot, viewport(800.0)).expect("tab-index is layout-neutral");
+
     assert!(matches!(
         Viewport::new(f32::NAN, 600.0, 1.0),
         Err(SceneError::InvalidViewport { .. })

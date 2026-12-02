@@ -2,7 +2,7 @@
 
 本页描述当前 `main` 上实际交付的能力，以及仍然开放的缺口。它不替代测试或验收记录：每一行都指向可执行的测试或历史验收页。历史验收页冻结在各自 baseline，不描述当前实现。
 
-核对基线：2026-12-02 · `fbc8f4ca`。
+核对基线：2026-12-03 · `d35ee13d`。
 
 ## 平台
 
@@ -18,14 +18,15 @@
 | 能力 | 状态 | 证据 | 缺口 / 备注 |
 | --- | --- | --- | --- |
 | Headless Runtime、target API、行模型、事务、Owner、任务 | 已交付 | `crates/runtime/tests/`、`crates/zenui/tests/`、`crates/conformance/tests/public_sdk/` | — |
-| 组件与行为层入口（`zenui::ui`、内部 `zenui-ui`/`zenui-behavior`、可配置宏根） | 已交付 | `crates/zenui/tests/sdk.rs`、`crates/ui/src/lib.rs`、`crates/behavior/src/lib.rs`、`crates/zenui/tests/compile_fail/` | 组件层当前只有最小的 `Label` 证明；行为层已有内核、可按下、字段与表单语义、选择、roving/typeahead、弹层、拖拽/滑块、disclosure/tabs/menu、toast 队列与 locale 行为，其余具体行为与基础组件由后续票接管 |
+| 组件与行为层入口（`zenui::ui`、内部 `zenui-ui`/`zenui-behavior`、可配置宏根） | 已交付 | `crates/zenui/tests/sdk.rs`、`crates/ui/src/lib.rs`、`crates/behavior/src/lib.rs`、`crates/zenui/tests/compile_fail/` | 组件层已有 `Label`、`Slider` 与 `RangeSlider`；行为层已有内核、可按下、字段与表单语义、选择、roving/typeahead、弹层、拖拽/滑块、disclosure/tabs/menu、toast 队列与 locale 行为，其余具体行为与基础组件由后续票接管 |
+| Slider 与 RangeSlider 组件（单/范围值、指针捕获与点击定位、键盘、RTL/垂直、刻度、格式化、受控收敛、UIA RangeValue） | 已交付 | `crates/ui/src/slider/`、`crates/zenui/tests/ui/slider.rs`、`crates/test/tests/test_host/slider.rs`、`crates/render/examples/slider_probe.rs`、[滑块组件](reference/滑块组件.md) | 值状态由拖拽/滑块行为拥有；组件只做适配与语义投射。gallery crate（A14）未交付，gallery 行待补；方向是显式选项且必须与环境一致；轨道长度是显式逻辑点选项；默认 thumb 名称是英文；没有可配置最小间距（相等即最小间距） |
 | 行为内核（显式状态机、类型化命令、注入时钟、owner 生命周期） | 已交付 | `crates/behavior/tests/kernel/`、[行为内核](internals/行为内核.md)、[ADR-0053](adr/0053-behavior-kernel.md) | `zenui::ui::behavior::kernel` 提供行为定义、实例宿主、标准命令词表、假/宿主时钟与 cleanup 停止；`Activate`/`Open`/`Close`/`Select`/`Dismiss` 作为应用命令由组件适配器解释，元素引用 seam 对它们显式报告 `Unsupported` |
 | 可按下行为（指针/键盘激活、按压瞬态、焦点/捕获、禁用门与可切换语义） | 已交付 | `crates/behavior/src/pressable/`、`crates/behavior/tests/kernel/pressable/`、`crates/zenui/tests/ui/main.rs`、[可按下行为](internals/可按下行为.md) | 指针激活沿用运行时 click/tap 路由，行为不重复激活；组件适配器负责把 `Activate` 落到业务回调，组件层接入由后续基础组件票消费 |
 | 字段与表单语义（label/description/error 目标、required/invalid、禁用/只读、错误实时区域、表单提交合成） | 已交付 | `crates/behavior/src/field/`、`crates/behavior/tests/kernel/field/`、`crates/test/tests/test_host/field.rs`、`crates/windows/src/host/tests/accessibility.rs`、[字段与表单语义](internals/字段与表单.md) | `zenui::ui::behavior::field` 拒绝重复角色目标；未绑定关系不发布、不回退；错误经 `alert`/`status` 实时区域播报，UIA 发布 Name/HelpText/IsRequiredForForm/IsDataValidForForm；词汇表没有独立错误关系键；组件层字段组合由 D08 接入 |
 | 选择与 listbox 模型（单选/多选、active/anchor、范围、全选、禁用跳过、controlled/uncontrolled） | 已交付 | `crates/behavior/tests/selection/`、[选择与 listbox 模型](internals/选择模型.md) | `zenui::ui::behavior::selection` 以稳定项键保存 selected/active/anchor；重排/过滤保留选择，stale 键可查询且受控同步不丢键；组件选择控件由 D02/D05 等后续票接入 |
 | roving focus 与 typeahead 行为（单 tab stop、方向/Home/End、循环、禁用跳过、remembered/preferred、累积超时与重复字符循环） | 已交付 | `crates/behavior/tests/roving/`、[roving focus 与 typeahead 行为](internals/roving与typeahead.md) | `zenui::ui::behavior::roving` 组合 runtime 的 `RovingFocus`/`Typeahead` 与内核 `Command::Focus`；焦点落地、模态作用域与 tab stop 属性由适配器和 runtime 执行；组件由 D 轨道接入 |
 | 弹层行为（popup 栈、dismiss 原因矩阵、模态屏障、焦点恢复、受控 open） | 已交付 | `crates/behavior/tests/popup/`、`crates/windows/tests/hidden_smoke.rs`、[弹层行为](internals/弹层行为.md) | 模型消费 B03 已提交锚点可见性与 B07 模态作用域，产出 `Open`/`Close`/`Focus` 命令；嵌套关闭顺序、全部 dismiss 原因、受控提案与 stale 标识有 headless 与隐藏宿主覆盖；组件适配器负责把命令落到 `open` 信号，`ElementRef::dismiss()` 仍保留 |
-| 拖拽与滑块行为（捕获、阈值、提交/取消、单/范围值映射、键盘、auto-scroll、预览） | 已交付 | `crates/behavior/tests/drag/`、`crates/windows/tests/hidden_smoke.rs`、[拖拽与滑块模型](internals/拖拽模型.md) | `zenui::ui::behavior::drag` 提供共享指针拖拽会话与滑块值映射；取消收束到终态并释放捕获，值不回滚；组件层滑块、分栏与拖拽重排由 D07/D18 接入，auto-scroll 需要适配器送入已提交滚动几何 |
+| 拖拽与滑块行为（捕获、阈值、提交/取消、单/范围值映射、键盘、auto-scroll、预览） | 已交付 | `crates/behavior/tests/drag/`、`crates/windows/tests/hidden_smoke.rs`、[拖拽与滑块模型](internals/拖拽模型.md) | `zenui::ui::behavior::drag` 提供共享指针拖拽会话与滑块值映射；取消收束到终态并释放捕获，值不回滚；组件层滑块由 `Slider`/`RangeSlider` 接入，分栏与拖拽重排由 D18 接入，auto-scroll 需要适配器送入已提交滚动几何 |
 | disclosure、tabs 与 menu 行为（展开/折叠、单开/多开、tab roving/选择与自动/手动激活、菜单子菜单/typeahead/复选单选/Escape/焦点还原） | 已交付 | `crates/behavior/tests/disclosure/`、`crates/behavior/tests/tabs/`、`crates/behavior/tests/menu/`、[展开折叠行为](internals/展开折叠行为.md)、[选项卡行为](internals/选项卡行为.md)、[菜单导航行为](internals/菜单导航行为.md) | `zenui::ui::behavior::{disclosure,tabs,menu}`；tabs 组合 roving 与 selection 模型，menu 每层组合 roving；受控展开/选择/根值只提案，禁用门与 typeahead 在行为内闭合；焦点还原可独立使用，也可交给 popup 的 `FocusRestore::Trigger`；组件适配器与 D 轨道组件后续接入 |
 | toast 队列与计时行为（入队、可见上限、优先级准入与驱逐、同键去重、自动消失、悬停/焦点暂停、窗口生命周期） | 已交付 | `crates/behavior/tests/toast/`、`crates/zenui/tests/ui/main.rs`、[toast 队列与计时](internals/toast与计时.md) | `zenui::ui::behavior::toast` 以内核注入时钟与一次性计时器驱动自动消失；悬停与焦点独立暂停并按剩余时间恢复；窗口隐藏/关闭与 owner cleanup 取消计时器；关闭原因与弹层共享 `DismissReason`；实时区域由适配器按 `status`/`alert` 投射，toast 组件由 D11 接入 |
 | Windows 窗口、输入、IME、DPI、隐藏 smoke | 已交付 | `crates/windows/tests/hidden_smoke.rs`、[stage-two 验收](acceptance/stage-two-验收.md) | 混合 DPI 见上 |

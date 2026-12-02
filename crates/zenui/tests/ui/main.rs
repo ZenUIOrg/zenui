@@ -6,6 +6,8 @@
 
 #![allow(unused_braces)]
 
+mod slider;
+
 use zenui::prelude::*;
 use zenui::ui::Label;
 

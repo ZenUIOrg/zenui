@@ -1,7 +1,8 @@
 //! 值映射：单/范围端点、步长、方向、轨道退化与禁用。
 
 use zenui_behavior::drag::{
-    DragAxis, DragPhase, SliderBehavior, SliderEvent, SliderState, SliderThumb, TrackGeometry,
+    DragAxis, DragPhase, SliderBehavior, SliderEvent, SliderState, SliderThumb, SliderValues,
+    TrackGeometry,
 };
 use zenui_behavior::kernel::Command;
 
@@ -343,5 +344,67 @@ fn a_drag_behavior_and_a_slider_keep_independent_states() {
         host.state(&drag).expect("drag state").phase(),
         DragPhase::Pending,
         "ending the slider gesture does not end the drag gesture"
+    );
+}
+
+#[test]
+fn external_values_snap_and_clamp_through_the_same_range() {
+    let mut host = new_host();
+    let key = host
+        .start(SliderBehavior::single("target", range(0.0, 10.0, 3.0), 0.0))
+        .expect("slider");
+
+    // 外部写入与指针映射共用一份量化规则：越过端点夹取，中间取最近倍数。
+    host.dispatch(&key, SliderEvent::SetValues(SliderValues::Single(14.0)));
+    assert_eq!(slider_state(&host, &key).lower(), 10.0);
+    host.dispatch(&key, SliderEvent::SetValues(SliderValues::Single(4.4)));
+    assert_eq!(slider_state(&host, &key).lower(), 3.0);
+    host.dispatch(&key, SliderEvent::SetValues(SliderValues::Single(-2.0)));
+    assert_eq!(slider_state(&host, &key).lower(), 0.0);
+
+    let unchanged = host.dispatch(&key, SliderEvent::SetValues(SliderValues::Single(0.0)));
+    assert!(!unchanged.state_changed(), "equal writes stay");
+}
+
+#[test]
+fn external_range_values_keep_endpoint_order_and_do_not_cancel_the_gesture() {
+    let mut host = new_host();
+    let key = start_range_slider(&mut host, 20.0, 80.0);
+    host.dispatch(&key, SliderEvent::SetTrack(horizontal_track(0.0, 100.0)));
+    press(&mut host, &key, 30.0, 0.0);
+    drag_to(&mut host, &key, 40.0, 0.0);
+    assert_eq!(
+        slider_state(&host, &key).drag().phase(),
+        DragPhase::Dragging
+    );
+
+    // 倒序输入被排序，活动会话与活动 thumb 保持。
+    host.dispatch(
+        &key,
+        SliderEvent::SetValues(SliderValues::Range {
+            lower: 90.0,
+            upper: 10.0,
+        }),
+    );
+    let state = slider_state(&host, &key);
+    assert_eq!((state.lower(), state.upper()), (10.0, 90.0));
+    assert_eq!(state.drag().phase(), DragPhase::Dragging);
+    assert_eq!(state.active_thumb(), SliderThumb::Lower);
+
+    // 后续指针移动仍从新值继续映射，并保持端点不交叉。
+    drag_to(&mut host, &key, 95.0, 0.0);
+    assert_eq!(slider_state(&host, &key).lower(), 90.0);
+}
+
+#[test]
+fn external_writes_are_not_blocked_by_read_only() {
+    let mut host = new_host();
+    let key = start_slider(&mut host, 10.0);
+    host.dispatch(&key, SliderEvent::SetReadOnly(true));
+    host.dispatch(&key, SliderEvent::SetValues(SliderValues::Single(70.0)));
+    assert_eq!(
+        slider_state(&host, &key).lower(),
+        70.0,
+        "the external authority can still publish a value"
     );
 }
