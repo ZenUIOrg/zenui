@@ -23,6 +23,11 @@
 //! [`selection`] 是 listbox/select/tree/table 共享的选择模型：以稳定项键
 //! 保存 selected、active 与 anchor，覆盖单选/多选、范围、全选、禁用跳过与
 //! controlled/uncontrolled 值。
+//!
+//! [`roving`] 是 tabs/radio group/toolbar/menu/listbox 共享的 roving focus
+//! 与 typeahead 行为：组内唯一 tab stop、方向键/Home/End、循环与禁用跳过、
+//! 记忆/首选 stop，以及经注入时钟结算的 typeahead 累积与重复字符循环。
+//! 它组合 runtime 的确定性 roving 模型与内核命令，不拥有渲染或焦点作用域。
 
 #![forbid(unsafe_code)]
 #![deny(missing_docs)]
@@ -31,6 +36,7 @@
 pub mod kernel;
 pub mod locale;
 pub mod pressable;
+pub mod roving;
 pub mod selection;
 
 #[cfg(test)]

@@ -66,6 +66,7 @@
 - [行为内核](internals/行为内核.md)：显式状态机、类型化命令、注入时钟、owner 生命周期与组合契约。
 - [可按下行为](internals/可按下行为.md)：按压瞬态、Enter/Space 激活、焦点/捕获、禁用门与可切换语义。
 - [选择与 listbox 模型](internals/选择模型.md)：以稳定项键保存 selected/active/anchor，覆盖单选/多选、范围、全选、禁用跳过与 controlled/uncontrolled 值。
+- [roving focus 与 typeahead 行为](internals/roving与typeahead.md)：组内唯一 tab stop、方向/Home/End、循环与禁用跳过、remembered/preferred stop，以及 typeahead 累积、超时与重复字符循环。
 - [渲染与平台](internals/渲染与平台.md)：布局、文本、绘制、内容接入和宿主能力。
 - [词汇登记](internals/词汇登记.md)：intrinsic、Role、属性键与事件键的类型化登记、快照语义边界与从字符串 role/aria 的迁移规则。
 - [设计 token 与主题](internals/token与主题.md)：颜色、间距、圆角、字体、阴影、动效与 z 层级 token，以及 light/dark/高对比度主题契约。
