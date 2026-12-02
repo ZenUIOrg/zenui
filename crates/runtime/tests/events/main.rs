@@ -12,6 +12,7 @@ mod file_drop;
 mod focus;
 mod focus_recycling;
 mod focus_scope;
+mod gesture;
 mod intent;
 mod keyboard;
 mod press;

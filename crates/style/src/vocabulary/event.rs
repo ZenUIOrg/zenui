@@ -74,6 +74,26 @@ pub enum EventKey {
     PointerEnter,
     /// 指针离开元素；不冒泡。
     PointerLeave,
+    /// 笔/触控短按；与 click 二选一。
+    Tap,
+    /// 长按；默认触发上下文菜单。
+    LongPress,
+    /// 平移开始。
+    PanStart,
+    /// 平移移动。
+    PanMove,
+    /// 平移结束。
+    PanEnd,
+    /// 平移取消。
+    PanCancel,
+    /// 双指缩放/旋转开始。
+    PinchStart,
+    /// 双指缩放/旋转更新。
+    PinchMove,
+    /// 双指缩放/旋转结束。
+    PinchEnd,
+    /// 双指缩放/旋转取消。
+    PinchCancel,
     /// 滚轮；路由到指针下的元素。
     Wheel,
     /// 捕获阶段的滚轮。
@@ -117,6 +137,16 @@ pub const EVENT_KEYS: &[VocabularyEntry<EventKey>] = &[
     VocabularyEntry::new(EventKey::PointerCancelBubble, "pointercancel_bubble"),
     VocabularyEntry::new(EventKey::PointerEnter, "pointerenter"),
     VocabularyEntry::new(EventKey::PointerLeave, "pointerleave"),
+    VocabularyEntry::new(EventKey::Tap, "tap"),
+    VocabularyEntry::new(EventKey::LongPress, "longpress"),
+    VocabularyEntry::new(EventKey::PanStart, "panstart"),
+    VocabularyEntry::new(EventKey::PanMove, "panmove"),
+    VocabularyEntry::new(EventKey::PanEnd, "panend"),
+    VocabularyEntry::new(EventKey::PanCancel, "pancancel"),
+    VocabularyEntry::new(EventKey::PinchStart, "pinchstart"),
+    VocabularyEntry::new(EventKey::PinchMove, "pinchmove"),
+    VocabularyEntry::new(EventKey::PinchEnd, "pinchend"),
+    VocabularyEntry::new(EventKey::PinchCancel, "pinchcancel"),
     VocabularyEntry::new(EventKey::Wheel, "wheel"),
     VocabularyEntry::new(EventKey::WheelCapture, "wheel_capture"),
     VocabularyEntry::new(EventKey::WheelBubble, "wheel_bubble"),

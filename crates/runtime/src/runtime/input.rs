@@ -251,6 +251,16 @@ pub(super) fn event_kind(event: &Event) -> EventKind {
         Event::PointerCancelBubble(_) => EventKind::PointerCancelBubble,
         Event::PointerEnter(_) => EventKind::PointerEnter,
         Event::PointerLeave(_) => EventKind::PointerLeave,
+        Event::GestureTap(_) => EventKind::GestureTap,
+        Event::GestureLongPress(_) => EventKind::GestureLongPress,
+        Event::GesturePanStart(_) => EventKind::GesturePanStart,
+        Event::GesturePanMove(_) => EventKind::GesturePanMove,
+        Event::GesturePanEnd(_) => EventKind::GesturePanEnd,
+        Event::GesturePanCancel(_) => EventKind::GesturePanCancel,
+        Event::GesturePinchStart(_) => EventKind::GesturePinchStart,
+        Event::GesturePinchMove(_) => EventKind::GesturePinchMove,
+        Event::GesturePinchEnd(_) => EventKind::GesturePinchEnd,
+        Event::GesturePinchCancel(_) => EventKind::GesturePinchCancel,
         Event::Wheel(_) => EventKind::Wheel,
         Event::WheelCapture(_) => EventKind::WheelCapture,
         Event::WheelBubble(_) => EventKind::WheelBubble,
@@ -292,6 +302,16 @@ pub(super) fn event_kind_name(kind: EventKind) -> &'static str {
         EventKind::PointerCancelBubble => "pointercancel_bubble",
         EventKind::PointerEnter => "pointerenter",
         EventKind::PointerLeave => "pointerleave",
+        EventKind::GestureTap => "tap",
+        EventKind::GestureLongPress => "longpress",
+        EventKind::GesturePanStart => "panstart",
+        EventKind::GesturePanMove => "panmove",
+        EventKind::GesturePanEnd => "panend",
+        EventKind::GesturePanCancel => "pancancel",
+        EventKind::GesturePinchStart => "pinchstart",
+        EventKind::GesturePinchMove => "pinchmove",
+        EventKind::GesturePinchEnd => "pinchend",
+        EventKind::GesturePinchCancel => "pinchcancel",
         EventKind::Wheel => "wheel",
         EventKind::WheelCapture => "wheel_capture",
         EventKind::WheelBubble => "wheel_bubble",
@@ -391,6 +411,27 @@ pub(super) fn invoke_pointer_event(
         | Event::PointerCancelBubble(handler)
         | Event::PointerEnter(handler)
         | Event::PointerLeave(handler) => handler(pointer),
+        _ => HandlerOutcome::Ok,
+    })
+}
+
+/// 手势槽统一入口；tap、long-press、pan 与 pinch 共享同一份 payload。
+pub(super) fn invoke_gesture_event(
+    event_id: usize,
+    event: Event,
+    gesture: &mut zenui_view::GestureEvent,
+) -> Result<HandlerOutcome, PanicInfo> {
+    invoke_event(event_id, event, |event| match event {
+        Event::GestureTap(handler)
+        | Event::GestureLongPress(handler)
+        | Event::GesturePanStart(handler)
+        | Event::GesturePanMove(handler)
+        | Event::GesturePanEnd(handler)
+        | Event::GesturePanCancel(handler)
+        | Event::GesturePinchStart(handler)
+        | Event::GesturePinchMove(handler)
+        | Event::GesturePinchEnd(handler)
+        | Event::GesturePinchCancel(handler) => handler(gesture),
         _ => HandlerOutcome::Ok,
     })
 }

@@ -52,9 +52,10 @@ pub use roving::{
 };
 pub use runtime::{
     ChangeSubject, ContextMenuError, ContextMenuReport, EventSource, EventTarget, FocusInfo,
-    Intent, IntentPayload, MemoryReport, Modifiers, NON_WINDOWED_FOR_WARN_ROWS,
-    NodeContextMenuRequest, PointerSettings, ReactiveError, RefreshReport, RowWindow, Runtime,
-    RuntimeDiagnostic, StorageReport, TurnBudget, TurnError, TurnOutcome, TurnReport,
+    GestureSettings, Intent, IntentPayload, LongPressMenuRequest, MemoryReport, Modifiers,
+    NON_WINDOWED_FOR_WARN_ROWS, NodeContextMenuRequest, PointerSettings, ReactiveError,
+    RefreshReport, RowWindow, Runtime, RuntimeDiagnostic, StorageReport, TurnBudget, TurnError,
+    TurnOutcome, TurnReport,
 };
 pub use session::{SessionCtx, SessionError, SessionPolicy};
 pub use signal::{
@@ -82,10 +83,11 @@ pub use zenui_view as view;
 pub use zenui_view::{
     BlurEvent, ChangeEvent, Children, ChildrenFactory, ClickEvent, Code, CompositionEvent,
     CompositionPhase, ContextMenuEvent, EventFlow, FocusCause, FocusEvent, For, ForSource,
-    ForStore, HandlerError, HandlerOutcome, HitLevel, HitPath, InputEvent, IntoForSource,
-    IntoHandlerOutcome, Key, KeyEvent, MountError, MountPlan, MountResult, MouseButton, Point,
-    PointerButtons, PointerEvent, PointerEventKind, PointerInput, PointerType, Read, ReadFault,
-    ReadValue, Rect, RowView, SubmitEvent, WheelDelta, WheelEvent, WheelInput, WindowTarget,
+    ForStore, GestureEvent, GestureEventKind, HandlerError, HandlerOutcome, HitLevel, HitPath,
+    InputEvent, IntoForSource, IntoHandlerOutcome, Key, KeyEvent, MountError, MountPlan,
+    MountResult, MouseButton, Point, PointerButtons, PointerEvent, PointerEventKind, PointerInput,
+    PointerType, Read, ReadFault, ReadValue, Rect, RowView, SubmitEvent, WheelDelta, WheelEvent,
+    WheelInput, WindowTarget,
 };
 
 #[cfg(test)]
@@ -106,20 +108,20 @@ pub mod prelude {
         ElementRef, ElementRefError, EventFlow, EventSource, EventTarget, Field, FieldError,
         FileDialogError, FileDialogKind, FileDialogOptions, FileDialogOutcome, FileDialogRequest,
         FileDialogRequestError, FileFilter, FocusCause, FocusEvent, FocusInfo, For, ForSource,
-        ForStore, HandlerError, HandlerOutcome, HitLevel, HitPath, InputEvent, Intent,
-        IntentPayload, IntoForSource, IntoHandlerOutcome, Key, KeyEvent, Memo, MemoCompute,
-        MemoryReport, MenuCommand, MenuCommandState, MenuItem, MenuShortcut, MenuSpec,
-        MenuStateError, Modifiers, MountCx, MountError, MountPlan, MountResult, MouseButton,
-        NodeContextMenuRequest, NodeOperation, Once, Owner, Phase, Point, PointerButtons,
-        PointerEvent, PointerEventKind, PointerInput, PointerSettings, PointerType, ReactiveError,
-        ReactiveValue, Read, ReadFault, ReadValue, Rect, RefreshReport, RowField, RowStoreField,
-        RowView, RowWindow, Runtime, ScrollRequest, SessionCtx, SessionError, SessionPolicy,
-        ShortcutError, ShortcutKey, Signal, StorageReport, Store, Submenu, SubmitEvent, Task,
-        TaskError, TaskScope, TaskStatus, TaskToken, TodoId, TodoRow, Transaction, TrayError,
-        TraySpec, TurnBudget, TurnError, TurnOutcome, TurnReport, WheelDelta, WheelEvent,
-        WheelInput, WindowCatalog, WindowCtx, WindowError, WindowInfo, WindowRole, WindowSpec,
-        WindowTarget, WriteError, WriteOp, element_ref, element_ref_in, memo, memo_in, mount_cx,
-        on_cleanup, once, signal, signal_in,
+        ForStore, GestureEvent, GestureEventKind, GestureSettings, HandlerError, HandlerOutcome,
+        HitLevel, HitPath, InputEvent, Intent, IntentPayload, IntoForSource, IntoHandlerOutcome,
+        Key, KeyEvent, LongPressMenuRequest, Memo, MemoCompute, MemoryReport, MenuCommand,
+        MenuCommandState, MenuItem, MenuShortcut, MenuSpec, MenuStateError, Modifiers, MountCx,
+        MountError, MountPlan, MountResult, MouseButton, NodeContextMenuRequest, NodeOperation,
+        Once, Owner, Phase, Point, PointerButtons, PointerEvent, PointerEventKind, PointerInput,
+        PointerSettings, PointerType, ReactiveError, ReactiveValue, Read, ReadFault, ReadValue,
+        Rect, RefreshReport, RowField, RowStoreField, RowView, RowWindow, Runtime, ScrollRequest,
+        SessionCtx, SessionError, SessionPolicy, ShortcutError, ShortcutKey, Signal, StorageReport,
+        Store, Submenu, SubmitEvent, Task, TaskError, TaskScope, TaskStatus, TaskToken, TodoId,
+        TodoRow, Transaction, TrayError, TraySpec, TurnBudget, TurnError, TurnOutcome, TurnReport,
+        WheelDelta, WheelEvent, WheelInput, WindowCatalog, WindowCtx, WindowError, WindowInfo,
+        WindowRole, WindowSpec, WindowTarget, WriteError, WriteOp, element_ref, element_ref_in,
+        memo, memo_in, mount_cx, on_cleanup, once, signal, signal_in,
     };
     #[cfg(test)]
     pub use crate::{component, view};

@@ -55,6 +55,7 @@
 - [图像](reference/图像.md)：`image` 叶节点、固有尺寸、fit/对齐、圆角裁剪、占位/错误、WIC 解码、GPU 纹理代际与辅助功能语义。
 - [滚动与裁剪](reference/滚动与裁剪.md)：逐轴 overflow、每容器偏移、嵌套裁剪、滚轮链、覆盖式滚动条与 UIA 滚动。
 - [光标](reference/光标.md)：`cursor-*` 词表、角色/固有默认、禁用与抓取瞬态、命中/捕获生命周期与 Windows 宿主映射。
+- [手势](reference/手势.md)：tap、long-press、pan 与 pinch/rotate 的识别矩阵、阈值、事件载荷、取消与 long-press 菜单。
 
 ## 实现
 

@@ -989,6 +989,16 @@ fn lower_attribute(attribute: &NodeAttribute, root: &syn::Path) -> syn::Result<T
                 quote! { on_composition_cancel_value }
             }
             "compositioncancel" => quote! { on_composition_cancel },
+            "tap" => quote! { on_tap },
+            "longpress" => quote! { on_long_press },
+            "panstart" => quote! { on_pan_start },
+            "panmove" => quote! { on_pan_move },
+            "panend" => quote! { on_pan_end },
+            "pancancel" => quote! { on_pan_cancel },
+            "pinchstart" => quote! { on_pinch_start },
+            "pinchmove" => quote! { on_pinch_move },
+            "pinchend" => quote! { on_pinch_end },
+            "pinchcancel" => quote! { on_pinch_cancel },
             // 指针与滚轮构造器名由事件名机械派生：`pointerdown` →
             // `on_pointer_down`，`wheel_capture` → `on_wheel_capture`。
             other if other.starts_with("pointer") => {
@@ -1379,6 +1389,10 @@ fn event_payload(event: &str, root: &syn::Path) -> TokenStream {
         "blur" => quote! { #root::view::BlurEvent },
         "compositionstart" | "compositionupdate" | "compositionend" | "compositioncancel" => {
             quote! { #root::view::CompositionEvent }
+        }
+        "tap" | "longpress" | "panstart" | "panmove" | "panend" | "pancancel" | "pinchstart"
+        | "pinchmove" | "pinchend" | "pinchcancel" => {
+            quote! { #root::view::GestureEvent }
         }
         event if event.starts_with("pointer") => quote! { #root::view::PointerEvent },
         event if event.starts_with("wheel") => quote! { #root::view::WheelEvent },

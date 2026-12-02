@@ -13,6 +13,7 @@
 
 mod error;
 mod event;
+mod gesture;
 mod handler;
 mod plan;
 mod pointer;
@@ -32,6 +33,10 @@ pub use event::{
     on_composition_update, on_composition_update_value, on_contextmenu, on_contextmenu_bubble,
     on_contextmenu_capture, on_dblclick, on_focus, on_focus_value, on_input, on_input_string,
     on_keydown, on_keydown_bubble, on_keydown_capture, on_submit,
+};
+pub use gesture::{
+    GestureEvent, GestureEventKind, on_long_press, on_pan_cancel, on_pan_end, on_pan_move,
+    on_pan_start, on_pinch_cancel, on_pinch_end, on_pinch_move, on_pinch_start, on_tap,
 };
 pub use handler::{HandlerError, HandlerOutcome, IntoHandlerOutcome, IntoHandlerPayload};
 pub use plan::{

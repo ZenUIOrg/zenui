@@ -749,6 +749,8 @@ impl Host {
             self.menu_loop_entered(window)
         } else if message == WM_TIMER && Some(wparam.0) == window.blink_timer {
             self.blink_caret(window)
+        } else if message == WM_TIMER && Some(wparam.0) == window.pointer_timer {
+            self.pointer_timer_tick(window)
         } else {
             Ok(())
         }
@@ -1361,6 +1363,7 @@ impl WindowHost {
             char_suppression: None,
             caret_visible: true,
             blink_timer,
+            pointer_timer: None,
             close_requested: false,
             enabled: true,
             scroll_offset: 0,
@@ -1388,11 +1391,42 @@ impl WindowHost {
             foreground: None,
             #[cfg(test)]
             test_pointer: None,
+            #[cfg(test)]
+            test_pointer_time: None,
         }
+    }
+
+    /// 指针采样与手势截止时间共用的单调时刻。
+    ///
+    /// 所有窗口共享同一个进程级原点：runtime 的截止时刻只有一套时间基准，
+    /// 某个窗口的定时器结算另一窗口的长按也不会错位。
+    pub(super) fn pointer_time(&self) -> Duration {
+        #[cfg(test)]
+        if let Some(fake) = self.test_pointer_time {
+            return fake;
+        }
+        static START: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
+        START.get_or_init(Instant::now).elapsed()
     }
 
     pub(super) fn kill_timer(&self) {
         if let Some(timer) = self.blink_timer {
+            // 安全：定时器属于本窗口；重复销毁安全。
+            unsafe {
+                let _ = KillTimer(Some(self.hwnd()), timer);
+            }
+        }
+        if let Some(timer) = self.pointer_timer {
+            // 安全：定时器属于本窗口；重复销毁安全。
+            unsafe {
+                let _ = KillTimer(Some(self.hwnd()), timer);
+            }
+        }
+    }
+
+    /// 停止 long-press 截止定时器；没有运行时状态改变。
+    pub(super) fn stop_pointer_timer(&mut self) {
+        if let Some(timer) = self.pointer_timer.take() {
             // 安全：定时器属于本窗口；重复销毁安全。
             unsafe {
                 let _ = KillTimer(Some(self.hwnd()), timer);
@@ -1418,6 +1452,8 @@ impl WindowHost {
 /// caret 闪烁定时器；OS 原生编辑控件的缺省周期约为 530ms。
 pub(super) const CARET_BLINK_TIMER: usize = 1;
 pub(super) const CARET_BLINK_MS: u32 = 530;
+/// long-press 截止定时器；与 caret 定时器使用不同 id。
+pub(super) const POINTER_TIMER: usize = 2;
 
 /// 一次闪烁后的 caret 可见性：只有聚焦输入、非组合且窗口在前台时才翻转；
 /// 其他情况保持可见，避免 caret 停在该隐藏的状态。

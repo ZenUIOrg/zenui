@@ -7,6 +7,7 @@
 use std::collections::BTreeMap;
 use std::time::{Duration, Instant};
 
+use super::gesture::GestureState;
 use super::input::*;
 use super::turn::*;
 use super::*;
@@ -72,6 +73,8 @@ pub(crate) struct PointerState {
     last_click: Option<LastClick>,
     /// 正在派发的指针；能力命令在这里校验捕获目标。
     active: Option<ActivePointer>,
+    /// 手势识别状态；与捕获、按压序列共享同一生命周期。
+    pub(crate) gesture: GestureState,
 }
 
 /// 一次指针捕获；目标与捕获时的几何一起保存。
@@ -231,10 +234,14 @@ impl State {
         {
             self.pointer.sequence = None;
         }
+        // 手势随捕获与按压序列取消：End 不再派发，之后的抬起也不能命中
+        // 已经结束的交互。
+        self.pointer.gesture.clear_tree(tree);
     }
 
     /// 一棵树关闭或隐藏时清理它的指针状态；捕获目标不再接收后续事件。
     pub(crate) fn release_pointer_tree(&mut self, tree: TreeSlot) {
+        self.pointer.gesture.clear_tree(tree);
         self.pointer.hover.remove(&tree);
         if self
             .pointer
@@ -317,6 +324,36 @@ impl Runtime {
     /// 当前 click 合成阈值。
     pub fn pointer_settings(&self) -> PointerSettings {
         self.state.borrow().pointer.settings
+    }
+
+    /// 手势占用一次按压序列后抑制抬起时的 click 合成。
+    ///
+    /// 序列按指针身份匹配；非主指针没有 click 序列时什么也不做。
+    pub(crate) fn suppress_pointer_click_sequence(&mut self, pointer_id: u32) {
+        with_state(|state| {
+            if let Some(sequence) = state.pointer.sequence.as_mut()
+                && sequence.pointer_id == pointer_id
+            {
+                sequence.suppress_click = true;
+            }
+            // 手势占用的交互不能成为下一次 click 的双击前序。
+            state.pointer.last_click = None;
+        });
+    }
+
+    /// 抑制指定树当前按压序列的 click 合成。
+    ///
+    /// 多指手势由会话的第一根指针拥有 click 序列；第二根手指加入时按树
+    /// 找到它，不误伤其它窗口里的按压序列。
+    pub(crate) fn suppress_pointer_click_sequence_in_tree(&mut self, tree: TreeSlot) {
+        with_state(|state| {
+            if let Some(sequence) = state.pointer.sequence.as_mut()
+                && sequence.tree == tree
+            {
+                sequence.suppress_click = true;
+            }
+            state.pointer.last_click = None;
+        });
     }
 
     /// 派发一次指针输入；返回本 turn 的报告。
@@ -471,6 +508,19 @@ impl Runtime {
             let writes_before = with_state(State::write_witness);
             let mut report = TurnReport::default();
             let _phase = self.enter_event_phase();
+            // 手势识别只看按下时的目标与之后同一次交互的采样；pointerdown
+            // 之外的类别由会话保存几何。tap 延后到 pointerup 路由之后派发。
+            let gesture_node = (kind == PointerEventKind::Down)
+                .then_some(hit_node)
+                .flatten()
+                .filter(|_| target_element.is_some());
+            let mut gesture_outcome = self.observe_pointer_gesture(
+                tree,
+                gesture_node,
+                input.hit_path(),
+                &input,
+                &mut report,
+            )?;
 
             // hover 只在非捕获时更新；捕获期间边界事件冻结在捕获目标上。
             if capture.is_none()
@@ -622,6 +672,15 @@ impl Runtime {
                         report.extend_outcome(event.is_consumed(), event.prevents_default());
                         suppressed = event.is_consumed() || event.prevents_default();
                     }
+                    // tap 是 pointerup 的 click 等价物：先运行 pointerup，
+                    // 再由 tap 处理器决定是否抑制同一次交互的 click。
+                    if kind == PointerEventKind::Up
+                        && report.is_ok()
+                        && let Some(tap) = gesture_outcome.tap.take()
+                    {
+                        suppressed |= self.dispatch_gesture_emit(tree, tap, &mut report)?;
+                    }
+                    suppressed |= gesture_outcome.suppress_click;
                     with_state(|state| {
                         if state
                             .pointer
