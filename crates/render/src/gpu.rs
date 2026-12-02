@@ -5,12 +5,14 @@
 //! 颜色来自场景携带的主题派生调色板（[`Scene::palette`]），渲染器不保存
 //! 第二份调色板。
 
+use std::collections::HashMap;
 use std::error::Error;
 use std::fmt;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use vello_gpu::{
     ClearSettings, RenderOptions, RenderSize, RenderTarget,
-    RenderTargetConfig as VelloTargetConfig, TargetInit, TextureBindings,
+    RenderTargetConfig as VelloTargetConfig, TargetInit, TextureBindings, TextureId,
 };
 use wgpu::{CommandEncoder, Device, Queue, TextureFormat, TextureView};
 use zenui_style::Color;
@@ -18,6 +20,8 @@ pub use zenui_style::theme::HighContrastColors;
 use zenui_style::theme::{MissingToken, Theme, ThemeMode};
 use zenui_style::token::ColorToken;
 
+use crate::image::{ImageAsset, ImageHandle};
+use crate::paint::PaintFrame;
 use crate::paint::{PaintCache, PaintStats};
 use crate::scene::Scene;
 
@@ -254,14 +258,59 @@ impl GpuContext {
     }
 }
 
+/// 一份图像内容上传到当前设备后的纹理。
+///
+/// 纹理与 `epoch` 绑定：渲染器实例拥有唯一的设备代际，条目只在同一代际内
+/// 复用；设备丢失后宿主重建渲染器与 device，旧纹理随之失效。
+struct CachedImageTexture {
+    epoch: u64,
+    view: TextureView,
+}
+
+/// 渲染器的图像纹理缓存计数；用于诊断与离屏回归。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ImageTextureStats {
+    epoch: u64,
+    uploads: u64,
+    resident: usize,
+}
+
+impl ImageTextureStats {
+    /// 当前渲染器的设备代际。
+    pub const fn epoch(self) -> u64 {
+        self.epoch
+    }
+
+    /// 本渲染器累计上传的图像纹理数；设备代际内每份内容只上传一次。
+    pub const fn uploads(self) -> u64 {
+        self.uploads
+    }
+
+    /// 当前仍驻留的纹理数。
+    pub const fn resident(self) -> usize {
+        self.resident
+    }
+}
+
+/// 进程内的设备代际计数器；每个 [`GpuRenderer`] 实例拿到唯一代际。
+static NEXT_DEVICE_EPOCH: AtomicU64 = AtomicU64::new(1);
+
 /// 持有 vello 资源与目标配置的渲染器；每次渲染完整重放 [`Scene`]。
 ///
-/// 绘制颜色来自场景携带的主题派生调色板，渲染器不保存独立调色板。
+/// 绘制颜色来自场景携带的主题派生调色板，渲染器不保存独立调色板。图像纹理
+/// 按内容身份缓存，并在本实例的设备代际内复用；设备丢失后宿主用新
+/// device/queue 构造新渲染器，纹理自然重建。
 pub struct GpuRenderer {
     renderer: vello_gpu::Renderer,
     resources: vello_gpu::Resources,
     depth: TextureView,
     config: RenderTargetConfig,
+    device: Device,
+    queue: Queue,
+    /// 本实例的设备代际；纹理缓存条目必须与它相同才可复用。
+    epoch: u64,
+    images: HashMap<u64, CachedImageTexture>,
+    image_uploads: u64,
 }
 
 impl GpuRenderer {
@@ -282,6 +331,11 @@ impl GpuRenderer {
             resources,
             depth,
             config,
+            device: device.clone(),
+            queue: queue.clone(),
+            epoch: NEXT_DEVICE_EPOCH.fetch_add(1, Ordering::Relaxed),
+            images: HashMap::new(),
+            image_uploads: 0,
         }
     }
 
@@ -330,6 +384,8 @@ impl GpuRenderer {
             message: String::from("the paint cache has no prepared frame"),
         })?;
         let palette = frame.palette;
+        // 绑定只包含本帧实际绘制的图像；占位与不可见元素不上传纹理。
+        let bindings = self.sync_image_textures(frame)?;
         let mut vello_scene = vello_gpu::Scene::new(self.config.width, self.config.height);
         crate::paint::encode(
             frame,
@@ -351,13 +407,124 @@ impl GpuRenderer {
                     view: target,
                     depth_view: Some(&self.depth),
                 },
-                &TextureBindings::new(),
+                &bindings,
                 options,
             )
             .map_err(|error| RenderError::Render {
                 message: error.to_string(),
             })?;
         Ok(stats)
+    }
+}
+
+impl GpuRenderer {
+    /// 当前渲染器的设备代际；重建渲染器会得到新代际。
+    pub const fn device_epoch(&self) -> u64 {
+        self.epoch
+    }
+
+    /// 本渲染器的图像纹理缓存计数。
+    pub fn image_texture_stats(&self) -> ImageTextureStats {
+        ImageTextureStats {
+            epoch: self.epoch,
+            uploads: self.image_uploads,
+            resident: self.images.len(),
+        }
+    }
+
+    /// 为这一帧绘制到的图像准备纹理，并返回 vello 的运行时绑定。
+    ///
+    /// 内容身份相同的多个元素共享一次上传；跨帧复用同一代际的纹理。条目
+    /// 代际与渲染器不一致时丢弃并重新上传——这是设备重建后的正常路径。
+    fn sync_image_textures(&mut self, frame: &PaintFrame) -> Result<TextureBindings, RenderError> {
+        let mut bindings = TextureBindings::new();
+        let mut seen: Vec<u64> = Vec::new();
+        for item in &frame.items {
+            let Some(image) = &item.element.image else {
+                continue;
+            };
+            if image.is_placeholder() {
+                continue;
+            }
+            let Some(asset) = image.asset() else {
+                continue;
+            };
+            let handle = asset.handle();
+            if seen.contains(&handle.id()) {
+                continue;
+            }
+            seen.push(handle.id());
+            let view = self.image_view(handle, asset)?;
+            bindings.insert(TextureId(handle.id()), view);
+        }
+        Ok(bindings)
+    }
+
+    /// 取当前代际内的图像纹理；缺失或代际过期时上传。
+    fn image_view(
+        &mut self,
+        handle: ImageHandle,
+        asset: &ImageAsset,
+    ) -> Result<TextureView, RenderError> {
+        if let Some(cached) = self.images.get(&handle.id())
+            && cached.epoch == self.epoch
+        {
+            return Ok(cached.view.clone());
+        }
+        // 代际过期或从未上传：旧条目属于已废弃的设备对象，先移除再重建。
+        self.images.remove(&handle.id());
+        self.upload_image(handle, asset)
+    }
+
+    fn upload_image(
+        &mut self,
+        handle: ImageHandle,
+        asset: &ImageAsset,
+    ) -> Result<TextureView, RenderError> {
+        let limit = self.device.limits().max_texture_dimension_2d;
+        if handle.width() > limit || handle.height() > limit {
+            return Err(RenderError::ImageTooLarge {
+                width: handle.width(),
+                height: handle.height(),
+                limit,
+            });
+        }
+        let size = wgpu::Extent3d {
+            width: handle.width(),
+            height: handle.height(),
+            depth_or_array_layers: 1,
+        };
+        let texture = self.device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("zenui image texture"),
+            size,
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba8Unorm,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+            view_formats: &[],
+        });
+        // 规范化像素是行紧凑的 RGBA8；`write_texture` 不要求 256 字节行对齐。
+        self.queue.write_texture(
+            texture.as_image_copy(),
+            asset.pixels(),
+            wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(handle.width() * 4),
+                rows_per_image: Some(handle.height()),
+            },
+            size,
+        );
+        let view = texture.create_view(&Default::default());
+        self.images.insert(
+            handle.id(),
+            CachedImageTexture {
+                epoch: self.epoch,
+                view: view.clone(),
+            },
+        );
+        self.image_uploads += 1;
+        Ok(view)
     }
 }
 
@@ -383,6 +550,15 @@ pub enum RenderError {
         /// 请求的物理高度。
         height: u16,
     },
+    /// 图像超出设备允许的 2D 纹理尺寸。
+    ImageTooLarge {
+        /// 图像像素宽度。
+        width: u32,
+        /// 图像像素高度。
+        height: u32,
+        /// 当前设备的最大 2D 纹理边长。
+        limit: u32,
+    },
     /// vello 或 glifo 渲染失败。
     Render {
         /// 底层错误描述。
@@ -404,6 +580,14 @@ impl fmt::Display for RenderError {
                     "render target size must be non-zero, got {width}x{height}"
                 )
             }
+            Self::ImageTooLarge {
+                width,
+                height,
+                limit,
+            } => write!(
+                f,
+                "image {width}x{height} exceeds the maximum texture size {limit}"
+            ),
             Self::Render { message } => write!(f, "GPU rendering failed: {message}"),
         }
     }

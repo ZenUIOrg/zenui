@@ -43,6 +43,7 @@ use zenui_style::{Cursor, Direction};
 use crate::assets::{TextAssetError, TextAssets};
 use crate::gpu::RenderPalette;
 use crate::icon::IconElement;
+use crate::image::ImageElement;
 use crate::layout::geometry::{Point, Rect, Viewport};
 use crate::paint::Scrollbar;
 use crate::text::{CharRange, TextShaper};
@@ -114,6 +115,7 @@ pub struct SceneElement {
     caret_stops: Option<Vec<CaretStop>>,
     placement: Option<ResolvedPlacement>,
     icon: Option<IconElement>,
+    image: Option<ImageElement>,
 }
 
 /// 显示文本的一个字符边界；`value_index` 已换算回编辑器的字符偏移。
@@ -238,6 +240,15 @@ impl SceneElement {
         self.icon.as_ref()
     }
 
+    /// 图像叶节点的内容盒、目标矩形与适配/对齐；其他元素返回 `None`。
+    ///
+    /// `image().content_rect()` 是去掉边框与内边距后的内容盒，绘制裁剪到它；
+    /// `image().rect()` 是按 fit 缩放后的目标矩形，`cover` 与 `none` 时可能
+    /// 超出内容盒。坐标系与 [`SceneElement::rect`] 相同（已按滚动偏移平移）。
+    pub fn image(&self) -> Option<&ImageElement> {
+        self.image.as_ref()
+    }
+
     /// 文本输入内离 `point` 最近的字符边界；其他元素返回 `None`。
     ///
     /// 组合中的 preedit 不属于 value，落在 preedit 内的点击夹到组合起点。
@@ -360,6 +371,8 @@ pub enum Visual {
     TextInput,
     /// `icon`；字形、内容盒与镜像标记见 [`SceneElement::icon`]。
     Icon,
+    /// `image`；内容盒、目标矩形与占位标记见 [`SceneElement::image`]。
+    Image,
 }
 
 /// 一个已整形的绝对坐标 glyph run。
@@ -500,6 +513,8 @@ pub(crate) struct PaintElement {
     pub(crate) caret: Option<Rect>,
     /// 图标字形与放置；内容坐标，滚动只改变编码时的平移。
     pub(crate) icon: Option<IconElement>,
+    /// 图像内容与放置；内容坐标，滚动只改变编码时的平移。
+    pub(crate) image: Option<ImageElement>,
 }
 
 /// 一个可见元素的绘制载荷：未平移内容坐标的记录、这一帧的内容→场景平移

@@ -191,6 +191,7 @@ fn element_signature(element: &zenui_render::SceneElement) -> Vec<u64> {
         zenui_render::Visual::Checkbox { checked } => 4 + u64::from(checked),
         zenui_render::Visual::TextInput => 6,
         zenui_render::Visual::Icon => 7,
+        zenui_render::Visual::Image => 8,
     });
     for flag in [
         element.disabled(),

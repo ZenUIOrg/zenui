@@ -324,6 +324,7 @@ fn intrinsic_tokens(intrinsic: Intrinsic, root: &syn::Path) -> TokenStream {
         Intrinsic::TextInput => quote! { TextInput },
         Intrinsic::Overlay => quote! { Overlay },
         Intrinsic::Icon => quote! { Icon },
+        Intrinsic::Image => quote! { Image },
     };
     quote! { #root::style::vocabulary::Intrinsic::#variant }
 }
@@ -338,6 +339,7 @@ fn attr_key_tokens(key: AttrKey, root: &syn::Path) -> TokenStream {
         AttrKey::Id => quote! { Id },
         AttrKey::Type => quote! { Type },
         AttrKey::Name => quote! { Name },
+        AttrKey::Alt => quote! { Alt },
         AttrKey::TabIndex => quote! { TabIndex },
         AttrKey::Label => quote! { Label },
         AttrKey::Pressed => quote! { Pressed },
@@ -627,6 +629,9 @@ fn property_tokens(property: Property) -> TokenStream {
         Property::OverflowWrap => quote! { OverflowWrap },
         Property::MirrorInRtl => quote! { MirrorInRtl },
         Property::IconStroke => quote! { IconStroke },
+        Property::ObjectFit => quote! { ObjectFit },
+        Property::ObjectPositionX => quote! { ObjectPositionX },
+        Property::ObjectPositionY => quote! { ObjectPositionY },
         Property::Cursor => quote! { Cursor },
     }
 }
@@ -787,6 +792,34 @@ fn style_value_tokens(value: StyleValue, root: &syn::Path) -> TokenStream {
             quote! { #root::style::StyleValue::BorderStyle(#root::style::BorderStyle::#value) }
         }
         StyleValue::MirrorInRtl => quote! { #root::style::StyleValue::MirrorInRtl },
+        StyleValue::ObjectFit(value) => {
+            let value = variant_tokens!(
+                value,
+                zenui_style::ObjectFit,
+                Contain,
+                Cover,
+                Fill,
+                None,
+                ScaleDown
+            );
+            quote! { #root::style::StyleValue::ObjectFit(#root::style::ObjectFit::#value) }
+        }
+        StyleValue::ImageAlignX(value) => {
+            let value = variant_tokens!(
+                value,
+                zenui_style::ImageAlignX,
+                Start,
+                Center,
+                End,
+                Left,
+                Right
+            );
+            quote! { #root::style::StyleValue::ImageAlignX(#root::style::ImageAlignX::#value) }
+        }
+        StyleValue::ImageAlignY(value) => {
+            let value = variant_tokens!(value, zenui_style::ImageAlignY, Start, Center, End);
+            quote! { #root::style::StyleValue::ImageAlignY(#root::style::ImageAlignY::#value) }
+        }
         StyleValue::Cursor(value) => {
             let value = cursor_tokens(value);
             quote! { #root::style::StyleValue::Cursor(#root::style::Cursor::#value) }
@@ -1201,6 +1234,7 @@ fn lower_semantic(
         | AttrKey::Id
         | AttrKey::Type
         | AttrKey::Name
+        | AttrKey::Alt
         | AttrKey::TabIndex
         | AttrKey::Open
         | AttrKey::Side

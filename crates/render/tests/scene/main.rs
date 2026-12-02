@@ -8,6 +8,7 @@
 mod cursor;
 mod damage;
 mod icons;
+mod images;
 mod layout;
 mod nested_scroll;
 mod outline;

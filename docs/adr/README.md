@@ -60,7 +60,7 @@
 | [0056](0056-component-api-conventions.md) | 组件 API 约定 | proposed | 2026-12-01 | - |
 | [0057](0057-test-architecture-and-budgets.md) | 测试架构、预算与确定性验证 | accepted | 2026-12-01 | - |
 | [0058](0058-direction-rtl-and-locale.md) | 方向、RTL 与 locale 约定 | proposed | 2026-12-01 | - |
-| [0059](0059-image-content-leaf.md) | 2D 图像内容叶与图像管线 | proposed | 2026-12-01 | - |
+| [0059](0059-image-content-leaf.md) | 2D 图像内容叶与图像管线 | accepted | 2026-12-01 | - |
 | [0060](0060-grid-and-size-conditions.md) | Grid 布局模式与尺寸条件 | proposed | 2026-12-01 | - |
 | [0061](0061-color-glyphs-and-emoji-fallback.md) | 彩色字形与 Emoji 回退 | proposed | 2026-12-01 | - |
 | 0023 | （未使用） | - | - | 编号保留，不复用 |

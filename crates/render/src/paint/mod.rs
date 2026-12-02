@@ -12,17 +12,21 @@ pub use scrollbar::Scrollbar;
 
 use vello_gpu::color::{AlphaColor, Srgb};
 use vello_gpu::kurbo::{
-    BezPath, Point as KurboPoint, Rect as KurboRect, RoundedRect, Shape, Stroke,
+    Affine, BezPath, Point as KurboPoint, Rect as KurboRect, RoundedRect, Shape, Stroke,
 };
+use vello_gpu::peniko::ImageBrush;
+use vello_gpu::{ImageSource, TextureId, TextureRegion};
 
 use zenui_style::BorderStyle;
 
 use crate::gpu::{RenderError, RenderPalette, resolve_color};
 use crate::icon::{IconCommand, IconElement};
+use crate::image::ImageElement;
 use crate::layout::geometry::{Point, Rect};
 use crate::scene::{DecorationKind, PaintElement, ResolvedStyle, TextRun, Visual};
 
-use self::records::{PaintFrame, PaintItem};
+pub(crate) use self::records::PaintFrame;
+use self::records::PaintItem;
 use self::scrollbar::RADIUS;
 
 pub(crate) fn encode(
@@ -103,6 +107,9 @@ fn paint_item(
             scale,
         );
     }
+    if let Some(image) = &element.image {
+        paint_image(target, image, style, palette, item.translation, scale);
+    }
     for (kind, decoration) in &element.decorations {
         let paint = match kind {
             DecorationKind::Selection => Some(palette.selection),
@@ -177,7 +184,7 @@ fn paint_background(
     };
     let intrinsic = match visual {
         Visual::Container => Some(palette.surface),
-        Visual::Text | Visual::Icon => None,
+        Visual::Text | Visual::Icon | Visual::Image => None,
         Visual::Button { pressed: true } => Some(if element.pointer_pressed {
             palette.accent_pressed
         } else if element.hovered {
@@ -225,7 +232,7 @@ fn paint_border(
     }
     let default = match visual {
         Visual::Button { .. } | Visual::Checkbox { .. } | Visual::TextInput => 1.0,
-        Visual::Container | Visual::Text | Visual::Icon => 0.0,
+        Visual::Container | Visual::Text | Visual::Icon | Visual::Image => 0.0,
     };
     let widths = style.border_widths().map(|width| width.unwrap_or(default));
     let [top, right, bottom, left] = widths;
@@ -402,6 +409,84 @@ fn paint_icon(
         }
     }
     target.pop_clip();
+}
+
+/// 绘制一个图像叶节点：内容裁剪到内容盒与元素圆角，目标矩形按 fit/对齐
+/// 从纹理像素坐标映射到逻辑坐标。
+///
+/// 占位在内容盒内画中性控件底色与一圈边框，不读取资产像素；`invalid` 与
+/// “尚未加载”共享同一视觉，尺寸仍来自元素布局。图像与图标一样裁剪到内容盒，
+/// damage 的保守范围因此只需内容盒。
+fn paint_image(
+    target: &mut vello_gpu::Scene,
+    image: &ImageElement,
+    style: ResolvedStyle,
+    palette: RenderPalette,
+    translation: Point,
+    scale: f32,
+) {
+    let content = translated_by(image.content_rect(), translation);
+    let clip = physical_rect(content, scale);
+    let radius = corner_radius(style, clip, scale);
+    if radius > 0.0 {
+        target.push_clip_path(&rounded_path(clip, radius, scale));
+    } else {
+        target.push_clip_rect(&clip);
+    }
+    if let Some(asset) = image.asset()
+        && !image.is_placeholder()
+    {
+        let handle = asset.handle();
+        let dest = translated_by(image.rect(), translation);
+        let geometry = intersect_rect(dest, content);
+        if geometry.width > 0.0 && geometry.height > 0.0 {
+            let dpi = f64::from(scale);
+            let transform = Affine::translate((f64::from(dest.x) * dpi, f64::from(dest.y) * dpi))
+                * Affine::scale_non_uniform(
+                    f64::from(dest.width) * dpi / f64::from(handle.width()),
+                    f64::from(dest.height) * dpi / f64::from(handle.height()),
+                );
+            let sampler = vello_gpu::peniko::ImageSampler {
+                alpha: style.opacity(),
+                ..Default::default()
+            };
+            target.set_paint_transform(transform);
+            target.set_paint(ImageBrush {
+                image: ImageSource::external_texture(
+                    TextureId(handle.id()),
+                    TextureRegion::Full,
+                    asset.has_transparency(),
+                ),
+                sampler,
+            });
+            target.fill_rect(&physical_rect(geometry, scale));
+            target.reset_paint_transform();
+        }
+    } else {
+        let paint = with_opacity(palette.control, style.opacity());
+        if radius > 0.0 {
+            target.set_paint(color(paint));
+            target.fill_path(&rounded_path(clip, radius, scale));
+        } else {
+            fill(target, clip, paint);
+        }
+        target.set_paint(color(with_opacity(palette.border, style.opacity())));
+        target.set_stroke(Stroke::new(f64::from(scale)));
+        if radius > 0.0 {
+            target.stroke_path(&rounded_path(clip, radius, scale));
+        } else {
+            target.stroke_rect(&clip);
+        }
+    }
+    target.pop_clip();
+}
+
+fn intersect_rect(left: Rect, right: Rect) -> Rect {
+    let x = left.x.max(right.x);
+    let y = left.y.max(right.y);
+    let right_edge = left.right().min(right.right());
+    let bottom = left.bottom().min(right.bottom());
+    Rect::new(x, y, (right_edge - x).max(0.0), (bottom - y).max(0.0))
 }
 
 fn glyphs(

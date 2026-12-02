@@ -50,7 +50,7 @@ pub enum SceneError {
         /// 缺失的主题 token。
         token: TokenId,
     },
-    /// leaf intrinsic（`checkbox` / `text-input` / `icon`）带有子节点。
+    /// leaf intrinsic（`checkbox` / `text-input` / `icon` / `image`）带有子节点。
     UnsupportedContent {
         /// 携带子节点的元素。
         node: NodeId,
@@ -65,6 +65,15 @@ pub enum SceneError {
     /// `icon` 的名称既不是内建图标，也没有在当前环境的注册表中登记。
     UnknownIcon {
         /// 引用未知名称的图标元素。
+        node: NodeId,
+        /// 快照给出的名称。
+        name: String,
+    },
+    /// `image` 的 `name` 有效，但没有在当前环境的注册表中登记。
+    ///
+    /// 没有名称或带 `invalid` 状态的图像是占位，不会产生本错误。
+    UnknownImage {
+        /// 引用未知名称的图像元素。
         node: NodeId,
         /// 快照给出的名称。
         name: String,
@@ -142,6 +151,9 @@ impl fmt::Display for SceneError {
                     f,
                     "{node:?} names icon `{name}` but it is neither built in nor registered"
                 )
+            }
+            Self::UnknownImage { node, name } => {
+                write!(f, "{node:?} names image `{name}` but it is not registered")
             }
             Self::BareRootText => {
                 f.write_str("a top-level text node has no Node ID and cannot enter a scene")

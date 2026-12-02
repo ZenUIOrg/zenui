@@ -5,10 +5,11 @@ use super::{UnknownName, VocabularyEntry, VocabularyKind};
 /// 元素的数据与语义属性键。
 ///
 /// [`AttrKey::is_data`] 的键留在呈现快照的属性列表里：`value`、`checked`、
-/// `disabled`、`id`、`type`、`name`、`tab-index` 与 `overlay` 放置键（`open`、
-/// `side`、`align`、`offset`、`collision`、`anchor-x`、`anchor-y`）。其余键是
-/// 语义属性，只经类型化值进入 `SnapshotSemantics`；`label` 与 `pressed` 继续
-/// 接受旧名 `aria:label`、`aria:pressed`，但旧名只影响宏输入，不改变快照的属性列表。
+/// `disabled`、`id`、`type`、`name`、`alt`、`tab-index` 与 `overlay` 放置键
+/// （`open`、`side`、`align`、`offset`、`collision`、`anchor-x`、`anchor-y`）。
+/// 其余键是语义属性，只经类型化值进入 `SnapshotSemantics`；`label` 与 `pressed`
+/// 继续接受旧名 `aria:label`、`aria:pressed`，但旧名只影响宏输入，不改变快照的
+/// 属性列表。
 ///
 /// 场景的 class 条件读取 `highlighted`、`indeterminate`、`selected`、
 /// `expanded`、`read-only` 与 `invalid` 投影出的类型化状态；其余语义键
@@ -31,11 +32,17 @@ pub enum AttrKey {
     Id,
     /// 控件类型提示；按钮的 `submit` 当前参与表单提交。
     Type,
-    /// intrinsic 的名称；`icon` 用它选择内建或注册图标。
+    /// intrinsic 的内容名称；`icon` 用它选择内建或注册图标，`image` 用它
+    /// 选择已注册图像。
     ///
     /// 只有 `name` 是这个键的规范拼写；它不承担辅助技术名称，后者是
     /// [`AttrKey::Label`] 的 `label`。
     Name,
+    /// 图像的替代文本；辅助技术名称的第二来源（`label` 优先）。
+    ///
+    /// 空字符串表示装饰性图像；没有名称、动作与显式角色的 `image` 不进入
+    /// 辅助功能树。`alt` 与 `name` 是不同来源：`name` 选择图像内容。
+    Alt,
     /// 显式 Tab 顺序与跳过：文本整数按数值排在自然顺序之前，负值或
     /// `false` 跳过 Tab 遍历（仍可程序化聚焦）。
     TabIndex,
@@ -107,6 +114,7 @@ pub const ATTR_KEYS: &[VocabularyEntry<AttrKey>] = &[
     VocabularyEntry::new(AttrKey::Id, "id"),
     VocabularyEntry::new(AttrKey::Type, "type"),
     VocabularyEntry::new(AttrKey::Name, "name"),
+    VocabularyEntry::new(AttrKey::Alt, "alt"),
     VocabularyEntry::new(AttrKey::TabIndex, "tab-index"),
     VocabularyEntry::with_aliases(AttrKey::Label, "label", &["aria:label"]),
     VocabularyEntry::with_aliases(AttrKey::Pressed, "pressed", &["aria:pressed"]),
@@ -149,7 +157,7 @@ impl AttrKey {
         super::lookup(ATTR_KEYS, VocabularyKind::Attribute, name)
     }
 
-    /// 数据属性：通用数据键、`name` 与 overlay 放置键。
+    /// 数据属性：通用数据键、`name`、`alt` 与 overlay 放置键。
     ///
     /// 数据属性按源码拼写留在呈现快照的属性列表里，由运行时与渲染器读取。
     /// overlay 放置键只由 `overlay` intrinsic 消费，场景拒绝其他元素上的
@@ -163,6 +171,7 @@ impl AttrKey {
                 | Self::Id
                 | Self::Type
                 | Self::Name
+                | Self::Alt
                 | Self::TabIndex
                 | Self::Open
                 | Self::Side

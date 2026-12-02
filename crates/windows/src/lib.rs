@@ -27,6 +27,8 @@ mod host;
 #[cfg(windows)]
 mod host_id;
 #[cfg(windows)]
+pub mod image;
+#[cfg(windows)]
 mod ole;
 #[cfg(windows)]
 mod shortcuts;
@@ -54,6 +56,8 @@ pub use host::{
     DeviceLostError, Frame, GpuAdapterInfo, Host, HostConfig, HostDiagnostic, HostDiagnosticKind,
     HostError,
 };
+#[cfg(windows)]
+pub use image::{ImageDecodeError, decode_image, decode_image_file};
 #[cfg(windows)]
 pub use startup::show_startup_error;
 // 平台中立的宿主能力契约；宿主实现这些 trait，嵌入方与测试也可以注入。

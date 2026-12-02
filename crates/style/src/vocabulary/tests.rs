@@ -12,6 +12,7 @@ const CURRENT_INTRINSICS: &[&str] = &[
     "text-input",
     "overlay",
     "icon",
+    "image",
 ];
 
 /// 本战役要求登记的角色。
@@ -61,6 +62,7 @@ const CURRENT_ATTRS: &[&str] = &[
     "id",
     "type",
     "name",
+    "alt",
     "tab-index",
     "label",
     "pressed",
@@ -189,7 +191,12 @@ fn intrinsic_content_matches_the_scene_leaf_set() {
         .collect::<Vec<_>>();
     assert_eq!(
         leaves,
-        [Intrinsic::Checkbox, Intrinsic::TextInput, Intrinsic::Icon]
+        [
+            Intrinsic::Checkbox,
+            Intrinsic::TextInput,
+            Intrinsic::Icon,
+            Intrinsic::Image
+        ]
     );
     for entry in INTRINSICS {
         let intrinsic = entry.intrinsic();
@@ -240,6 +247,7 @@ fn data_and_semantic_attribute_keys_partition_the_registry() {
         "id",
         "type",
         "name",
+        "alt",
         "tab-index",
         "open",
         "side",

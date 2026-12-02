@@ -9,8 +9,8 @@ use zenui::WindowCtx;
 use zenui::presentation::NodeId;
 use zenui_host::{ClipboardError, ClipboardProvider, SystemPreferences};
 use zenui_render::{
-    AccessibilitySnapshot, Direction, IconRegistry, Scene, SceneCache, SceneKey, ScrollOffset,
-    Viewport,
+    AccessibilitySnapshot, Direction, IconRegistry, ImageRegistry, Scene, SceneCache, SceneKey,
+    ScrollOffset, Viewport,
 };
 
 /// 测试宿主。
@@ -22,6 +22,7 @@ pub struct TestHost {
     preferences: SystemPreferences,
     direction: Direction,
     icons: IconRegistry,
+    images: ImageRegistry,
     trees: BTreeMap<TreeId, TreeHostState>,
 }
 
@@ -99,6 +100,21 @@ impl TestHost {
     /// 替换自定义图标登记表；场景环境读取它，并推进所有树的环境代际。
     pub fn set_icons(&mut self, icons: IconRegistry) {
         self.icons = icons;
+        for state in self.trees.values_mut() {
+            state.env_generation += 1;
+        }
+    }
+
+    /// 当前测试宿主登记的图像；默认没有。
+    ///
+    /// 场景用它解析 `image` 元素的 `name`。没有注册表时命名图像是构建错误。
+    pub const fn images(&self) -> &ImageRegistry {
+        &self.images
+    }
+
+    /// 替换图像登记表；场景环境读取它，并推进所有树的环境代际。
+    pub fn set_images(&mut self, images: ImageRegistry) {
+        self.images = images;
         for state in self.trees.values_mut() {
             state.env_generation += 1;
         }

@@ -9,7 +9,8 @@ use zenui::{Runtime, WindowSpec, view};
 use zenui_demo::open_todo_window;
 use zenui_render::{Cursor, Point};
 use zenui_test::{
-    BuiltinIcon, ControlType, IconCommand, IconPath, IconRegistry, IconShape, TestApp,
+    BuiltinIcon, ControlType, IconCommand, IconPath, IconRegistry, IconShape, ImageAlphaMode,
+    ImageAsset, ImageInfo, ImageRegistry, TestApp,
 };
 
 fn counter_window(_: WindowCtx) -> MountResult<MountPlan> {
@@ -222,6 +223,61 @@ fn icons_resolve_through_the_macro_and_the_test_host_registry() {
         tree.iter().filter(|node| node.tag() == "icon").count(),
         1,
         "only the labelled icon survives as an accessible node"
+    );
+}
+
+fn image_window(_: Option<WindowCtx>) -> MountResult<MountPlan> {
+    view! {
+        <view class="flex-row gap-2">
+            <image name="logo" class="w-8 h-8" alt="Company logo" />
+            <image name="logo" class="w-8 h-8" />
+        </view>
+    }
+}
+
+#[test]
+fn images_resolve_through_the_macro_and_the_test_host_registry() {
+    let mut app = TestApp::new();
+    app.mount_headless(|| image_window(None)).expect("mount");
+    let logo = ImageAsset::from_pixels(
+        ImageInfo::new(4, 2)
+            .expect("valid dimensions")
+            .with_alpha(ImageAlphaMode::Straight),
+        [255u8, 0, 0, 255].repeat(8),
+    )
+    .expect("valid pixels");
+    app.host_mut()
+        .set_images(ImageRegistry::new().with("logo", logo.clone()));
+    let mut root = app.root();
+    let snapshot = root.snapshot().expect("snapshot");
+    let images = snapshot
+        .elements()
+        .filter(|element| element.tag() == "image")
+        .map(SnapshotElement::id)
+        .collect::<Vec<_>>();
+    assert_eq!(images.len(), 2);
+    {
+        let scene = root.scene().expect("scene");
+        for id in &images {
+            let element = scene.node(*id).expect("image element");
+            assert_eq!(
+                element.image().expect("placement").handle(),
+                Some(logo.handle())
+            );
+            assert_eq!(
+                (element.rect().width, element.rect().height),
+                (32.0, 32.0),
+                "w-8 h-8 sizes the content box"
+            );
+        }
+    }
+    let tree = root.a11y().expect("accessibility tree");
+    let named = tree.find_name("Company logo").expect("alt name");
+    assert_eq!(named.control_type(), ControlType::Image);
+    assert_eq!(
+        tree.iter().filter(|node| node.tag() == "image").count(),
+        1,
+        "an image without alt, label or action is decorative"
     );
 }
 

@@ -18,10 +18,11 @@ use zenui_style::vocabulary::Role;
 
 use crate::SceneError;
 use crate::icon::IconShape;
+use crate::image::ResolvedImage;
 use crate::layout::geometry::Viewport;
 use crate::layout::{
-    button_style, checkbox_style, container_style, icon_style, input_style, layout_error,
-    overlay_style, root_style, text_container_style, text_leaf_style, with_grow,
+    button_style, checkbox_style, container_style, icon_style, image_style, input_style,
+    layout_error, overlay_style, root_style, text_container_style, text_leaf_style, with_grow,
 };
 use crate::text::TextContext;
 
@@ -33,7 +34,7 @@ use super::style::{ElementState, Intrinsic, ResolvedStyle, resolve_style};
 /// 快照发布的数据属性。class 与 style:* 不在其中：场景 seam 不理解它们，
 /// 因此显式报错而不是静默丢弃。角色、名称、状态、方向、层级、值范围与关系
 /// 不进入属性列表，场景从 `SnapshotSemantics` 读取。
-const SUPPORTED_ATTRS: &[&str] = &["value", "checked", "disabled", "id", "type", "name"];
+const SUPPORTED_ATTRS: &[&str] = &["value", "checked", "disabled", "id", "type", "name", "alt"];
 
 /// 只有 `overlay` intrinsic 接受的数据属性；放置键落在快照属性列表里。
 pub(super) const OVERLAY_ATTRS: &[&str] = &[
@@ -61,6 +62,8 @@ pub(super) struct ElementLayout {
     pub(super) display_text: Option<String>,
     /// `icon` 已解析的字形；其他 intrinsic 或解析失败前为 `None`。
     pub(super) icon: Option<IconShape>,
+    /// `image` 已解析的内容；其他 intrinsic 或解析失败前为 `None`。
+    pub(super) image: Option<ResolvedImage>,
     /// 元素自身声明的光标或角色/固有默认；`None` 表示沿用祖先解析值。
     pub(super) cursor: Option<Cursor>,
     /// 元素是否是禁用时显示 `not-allowed` 的交互控件。
@@ -106,10 +109,22 @@ pub(super) fn element_layout(
     let row = intrinsic == Intrinsic::Form
         || matches!(role, Some(Role::Group | Role::Toolbar | Role::ListItem));
     let main = role == Some(Role::Main);
+    // 图像内容必须先解析再决定默认尺寸：命名资产按固有像素尺寸布局，
+    // 占位使用 64×64 的逻辑点盒子。两者都可以被宽高声明覆盖。
+    let image = (intrinsic == Intrinsic::Image)
+        .then(|| resolve_image(element, env))
+        .transpose()?;
+    let (image_width, image_height) = image
+        .as_ref()
+        .and_then(ResolvedImage::size)
+        .map_or((64.0, 64.0), |(width, height)| {
+            (width as f32, height as f32)
+        });
     let base = match intrinsic {
         Intrinsic::TextInput => input_style(),
         Intrinsic::Checkbox => checkbox_style(),
         Intrinsic::Icon => icon_style(),
+        Intrinsic::Image => image_style(image_width, image_height),
         Intrinsic::Button => button_style(),
         Intrinsic::Text => text_container_style(),
         Intrinsic::View | Intrinsic::Form => container_style(row, main),
@@ -170,6 +185,7 @@ pub(super) fn element_layout(
         resolved,
         display_text,
         icon,
+        image,
         cursor,
         cursor_control,
     })
@@ -197,7 +213,33 @@ const fn cursor_intrinsic(intrinsic: Intrinsic) -> zenui_style::vocabulary::Intr
         Intrinsic::TextInput => Vocabulary::TextInput,
         Intrinsic::Overlay => Vocabulary::Overlay,
         Intrinsic::Icon => Vocabulary::Icon,
+        Intrinsic::Image => Vocabulary::Image,
     }
+}
+
+/// 解析 `image` 的 `name` 与占位状态。
+///
+/// 没有名称或带 `invalid` 状态的图像是占位：没有名称时是“尚未加载”，
+/// `invalid` 是解码/加载失败。名称存在且状态有效却查不到资产是显式错误，
+/// 把拼写错误留到构建期；`invalid` 时不解析未知名称，失败状态不能反过来
+/// 让整棵场景构建失败。
+fn resolve_image(element: &SnapshotElement, env: &SceneEnv) -> Result<ResolvedImage, SceneError> {
+    let name = element
+        .attr("name")
+        .and_then(SnapshotAttr::as_text)
+        .filter(|name| !name.is_empty());
+    let asset = name.and_then(|name| env.images().get(name)).cloned();
+    let invalid = element.semantics().state(SnapshotState::Invalid) == Some(true);
+    if invalid || name.is_none() {
+        return Ok(ResolvedImage::placeholder(asset));
+    }
+    let Some(asset) = asset else {
+        return Err(SceneError::UnknownImage {
+            node: element.id(),
+            name: name.expect("a checked name is present").to_owned(),
+        });
+    };
+    Ok(ResolvedImage::ready(asset))
 }
 
 /// 解析 `icon` 的 `name`：自定义登记项优先，其次内建集合；缺失与未知都显式报错。
@@ -288,7 +330,7 @@ impl<'a> Builder<'a> {
                     .new_leaf_with_context(layout.style.clone(), context)
                     .map_err(layout_error)?
             }
-            Intrinsic::Checkbox | Intrinsic::Icon => self
+            Intrinsic::Checkbox | Intrinsic::Icon | Intrinsic::Image => self
                 .tree
                 .new_leaf(layout.style.clone())
                 .map_err(layout_error)?,
@@ -314,6 +356,7 @@ impl<'a> Builder<'a> {
                 text,
                 resolved: Some(layout.resolved),
                 icon: layout.icon,
+                image: layout.image,
                 cursor: layout.cursor,
                 cursor_control: layout.cursor_control,
                 child_keys: element.children().map(SnapshotNode::key).collect(),
@@ -373,6 +416,7 @@ impl<'a> Builder<'a> {
                 text: Some(context),
                 resolved: None,
                 icon: None,
+                image: None,
                 cursor: None,
                 cursor_control: false,
                 child_keys: Vec::new(),

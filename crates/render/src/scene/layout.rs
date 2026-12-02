@@ -25,6 +25,7 @@ use zenui_style::{Cursor, TextDecoration};
 
 use crate::SceneError;
 use crate::icon::IconElement;
+use crate::image::ImageElement;
 use crate::layout::geometry::{Point, Rect, Viewport, intersects, viewport_intersects};
 use crate::layout::{content_box, content_box_rect, layout_error, measure_leaf};
 use crate::text::{CharRange, ShapedText, TextShaper, TextStyle, line_geometry};
@@ -521,6 +522,21 @@ impl Emitter<'_> {
         let scene_icon = content_icon
             .clone()
             .map(|icon| icon.translated(translation));
+        // 图像与图标一样按内容盒放置；内容坐标进入绘制记录，场景坐标副本
+        // 与其余公开几何共享滚动平移。占位也带内容盒，供裁剪、命中与 UIA。
+        let content_image = meta.image.as_ref().map(|content| {
+            ImageElement::new(
+                content,
+                content_box_rect(content_rect, layout),
+                resolved.object_fit(),
+                resolved.image_align_x(),
+                resolved.image_align_y(),
+                self.env.direction(),
+            )
+        });
+        let scene_image = content_image
+            .clone()
+            .map(|image| image.translated(translation));
         let hovered = hovered_self(self.env, self.paths, id);
         let pointer_pressed = pressed_self(self.env, self.paths, id);
         // 禁用沿已提交祖先链生效，与运行时输入仲裁一致：禁用控件自身与
@@ -582,6 +598,7 @@ impl Emitter<'_> {
             text: content_runs,
             caret,
             icon: content_icon,
+            image: content_image,
         };
         scene.elements.push(SceneElement {
             id,
@@ -602,6 +619,7 @@ impl Emitter<'_> {
             caret_stops: scene_stops,
             placement: None,
             icon: scene_icon,
+            image: scene_image,
         });
         // 可见性只取决于平移后的边框盒与 viewport、以及有效裁剪；公开索引
         // 与绘制记录使用同一谓词。

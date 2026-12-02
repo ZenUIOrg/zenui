@@ -9,9 +9,9 @@ use crate::token::{
     LineHeightToken, RadiusToken, ScrollbarWidthToken, SpacingToken, TokenId, ZLayerToken,
 };
 use crate::{
-    AlignSelf, AspectRatio, BorderStyle, Condition, Cursor, Overflow, OverflowWrap, Position,
-    Property, StyleDeclaration, StyleValue, TextAlign, TextDecoration, TextOverflow, TextWrapMode,
-    WordBreak,
+    AlignSelf, AspectRatio, BorderStyle, Condition, Cursor, ImageAlignX, ImageAlignY, ObjectFit,
+    Overflow, OverflowWrap, Position, Property, StyleDeclaration, StyleValue, TextAlign,
+    TextDecoration, TextOverflow, TextWrapMode, WordBreak,
 };
 
 /// 一个无法解析的 class token。`offset` 是 token 在字面量中的字符偏移。
@@ -214,6 +214,53 @@ fn parse_token(token: &str) -> Result<Vec<StyleDeclaration>, &'static str> {
             StyleValue::TextDecoration(TextDecoration::None),
         ),
         "mirror-rtl" => push(Property::MirrorInRtl, StyleValue::MirrorInRtl),
+        "object-contain" => push(
+            Property::ObjectFit,
+            StyleValue::ObjectFit(ObjectFit::Contain),
+        ),
+        "object-cover" => push(Property::ObjectFit, StyleValue::ObjectFit(ObjectFit::Cover)),
+        "object-fill" => push(Property::ObjectFit, StyleValue::ObjectFit(ObjectFit::Fill)),
+        "object-none" => push(Property::ObjectFit, StyleValue::ObjectFit(ObjectFit::None)),
+        "object-scale-down" => push(
+            Property::ObjectFit,
+            StyleValue::ObjectFit(ObjectFit::ScaleDown),
+        ),
+        // `object-center` 同时重置两个轴；`object-left` 等只改一个轴，后面的
+        // token 覆盖前面的同属性声明。
+        "object-center" => {
+            push(
+                Property::ObjectPositionX,
+                StyleValue::ImageAlignX(ImageAlignX::Center),
+            );
+            push(
+                Property::ObjectPositionY,
+                StyleValue::ImageAlignY(ImageAlignY::Center),
+            );
+        }
+        "object-start" => push(
+            Property::ObjectPositionX,
+            StyleValue::ImageAlignX(ImageAlignX::Start),
+        ),
+        "object-end" => push(
+            Property::ObjectPositionX,
+            StyleValue::ImageAlignX(ImageAlignX::End),
+        ),
+        "object-left" => push(
+            Property::ObjectPositionX,
+            StyleValue::ImageAlignX(ImageAlignX::Left),
+        ),
+        "object-right" => push(
+            Property::ObjectPositionX,
+            StyleValue::ImageAlignX(ImageAlignX::Right),
+        ),
+        "object-top" => push(
+            Property::ObjectPositionY,
+            StyleValue::ImageAlignY(ImageAlignY::Start),
+        ),
+        "object-bottom" => push(
+            Property::ObjectPositionY,
+            StyleValue::ImageAlignY(ImageAlignY::End),
+        ),
         "stroke" => push_stroke(&mut push, BorderWidthToken::Thin),
         "stroke-0" => push_stroke(&mut push, BorderWidthToken::None),
         "stroke-2" => push_stroke(&mut push, BorderWidthToken::Thick),

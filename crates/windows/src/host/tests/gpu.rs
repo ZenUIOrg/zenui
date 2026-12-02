@@ -1604,3 +1604,50 @@ fn damage_marks_and_clears_the_system_update_region() {
     assert!(!window.paint_region, "a successful present clears the mark");
     assert!(!window.paint_requested);
 }
+
+#[test]
+fn device_loss_rebuilds_image_textures_in_a_new_epoch() {
+    let mut host = open_image_host();
+    host.render().expect("render the image window");
+    let before = host.renderer.image_texture_stats();
+    assert_eq!(before.uploads(), 1, "the first frame uploads the image");
+    assert_eq!(before.resident(), 1);
+    let scene = host.scene(MAIN).expect("image scene");
+    let rect = scene
+        .elements()
+        .iter()
+        .find(|element| element.visual() == Visual::Image)
+        .expect("image element")
+        .rect();
+    let center = (
+        (rect.x + rect.width / 2.0) as u32,
+        (rect.y + rect.height / 2.0) as u32,
+    );
+    let frame = host.read_frame(MAIN).expect("frame before the loss");
+    assert_eq!(
+        frame.pixel(center.0, center.1),
+        Some([0, 0, 255, 255]),
+        "the red image paints in BGRA"
+    );
+
+    host.surface_lost().expect("mark the loss");
+    host.recover_device().expect("rebuild device and surfaces");
+    host.render().expect("render after the rebuilt device");
+    let after = host.renderer.image_texture_stats();
+    assert_ne!(
+        after.epoch(),
+        before.epoch(),
+        "the rebuilt renderer owns a new device epoch"
+    );
+    assert_eq!(
+        after.uploads(),
+        1,
+        "the new epoch uploads its own texture attachment"
+    );
+    let frame = host.read_frame(MAIN).expect("frame after recovery");
+    assert_eq!(
+        frame.pixel(center.0, center.1),
+        Some([0, 0, 255, 255]),
+        "the image survives device recovery"
+    );
+}

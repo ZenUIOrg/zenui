@@ -1,8 +1,35 @@
 //! 测试模块树共享的 helper：宿主构造、消息派发与查询探针。
 
 use super::*;
+use zenui_render::{ImageAlphaMode, ImageAsset, ImageInfo};
 
 pub(super) const MAIN: &str = "main";
+
+/// 一个 1×1 的不透明红色图像与渲染它的窗口；用于 GPU 纹理与设备重建。
+pub(super) fn open_image_host() -> Host {
+    let mut runtime = Runtime::new();
+    runtime
+        .declare_windows(|catalog| {
+            catalog.window(WindowSpec::new(MAIN).primary().sized(120, 120), |_| {
+                view! {
+                    <view>
+                        <image name="probe" class="w-10 h-10 object-fill" />
+                    </view>
+                }
+            })?;
+            Ok(())
+        })
+        .expect("declare the image window");
+    let image = ImageAsset::from_pixels(
+        ImageInfo::new(1, 1)
+            .expect("valid dimensions")
+            .with_alpha(ImageAlphaMode::Straight),
+        vec![255, 0, 0, 255],
+    )
+    .expect("valid pixels");
+    let registry = ImageRegistry::new().with("probe", image);
+    Host::open(runtime, HostConfig::hidden().with_images(registry)).expect("open the image host")
+}
 
 pub(super) fn wheel(lines: WheelLines) -> WheelScroll {
     WheelScroll {
