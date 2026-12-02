@@ -12,6 +12,11 @@
 #![deny(missing_docs)]
 #![doc(hidden)]
 
+mod disclosure;
+mod props;
+mod slider;
+mod tabs;
+
 use zenui_macro::{component, view};
 use zenui_runtime::once;
 // 组件签名在展开期被宏改写成配置根下的同名类型；这里的导入只服务源码
@@ -22,12 +27,15 @@ use zenui_runtime::once;
 )]
 use zenui_view::{MountPlan, MountResult};
 
-mod slider;
-
+pub use disclosure::{
+    Accordion, AccordionExpansion, AccordionHandler, AccordionItem, AccordionOptions,
+    AccordionPolicy, Collapsible, CollapsibleHandler, CollapsibleOpen, CollapsibleOptions,
+};
 pub use slider::{
     RangeSlider, RangeSliderHandler, RangeSliderValue, Slider, SliderFlag, SliderHandler,
     SliderOptions, SliderOrientation, SliderValue,
 };
+pub use tabs::{TabEntry, Tabs, TabsHandler, TabsOptions, TabsSelection};
 pub use zenui_behavior as behavior;
 
 /// 最小的文本组件：把一段文本渲染为 `text` 元素。
