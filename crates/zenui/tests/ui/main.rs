@@ -7,6 +7,7 @@
 #![allow(unused_braces)]
 
 mod feedback;
+mod menu;
 mod navigation;
 mod popover_toast;
 mod selection_controls;

@@ -138,12 +138,16 @@ _Avoid_: accordion hook, collapse handler
 _Avoid_: tab index manager, tab widget state
 
 **Menu navigation behavior**:
-`zenui::ui::behavior::menu` 的窗口内菜单状态机：每个打开层级组合一个垂直 roving 组，自身拥有根开合、子菜单路径、RTL 左右开合、typeahead、复选/单选组、Escape 逐层关闭与焦点还原。激活产生 `Activate`；根关闭按最深子菜单到根的顺序产生 `Close`；受控模式只拥有根打开值与勾选值（[菜单导航行为](docs/internals/菜单导航行为.md)）。
+`zenui::ui::behavior::menu` 的窗口内菜单状态机：每个打开层级组合一个垂直 roving 组，自身拥有根开合、子菜单路径、RTL 左右开合、typeahead、复选/单选组、Escape 逐层关闭与焦点还原。激活产生 `Activate`；根关闭按最深子菜单到根的顺序产生 `Close`；受控模式只拥有根打开值与勾选值。指针用完整路径的 `Hover`/`ActivatePath` 进入任意已打开层级；`initially_open` 在 `initial()` 建立根层而不产生命令（[菜单导航行为](docs/internals/菜单导航行为.md)）。
 _Avoid_: dropdown hook, context menu model
 
 **Tooltip behavior**:
 `zenui::ui::behavior::tooltip` 的悬停提示与 hover card 状态机：锚点悬停/焦点按打开延迟安排一次性计时器，指针离开或失焦使用关闭宽限；交互内容上的指针/焦点进入取消待关闭。打开/关闭阶段与 dismiss 原因由内嵌的 `PopupStack` 拥有，指针离开以 `PointerLeave` 经 `RequestDismiss` 提交；行为从不发出 `Focus`，也没有焦点陷阱。放置、箭头与 UIA 分别由场景 `ResolvedPlacement`/`overlay_arrow` 与适配器的 `role="tooltip"`/`described-by` 投影（[悬停提示行为](docs/internals/悬停提示行为.md)）。
 _Avoid_: hover handler, popover state
+
+**Dropdown menu component**:
+`zenui::ui::{Menu, DropdownMenu}` 的窗口内菜单组件：`Menu` 是嵌入外层 overlay 的面板，`DropdownMenu` 组合按钮式 trigger、锚定根 overlay 与面板。项的稳定键是 `on_select`、受控勾选值与 `MenuHandle` 查询的身份；根 overlay 的 Escape/外点/焦点离开/锚点与窗口原因由 `PopupStack` 决定，子菜单开合与 Escape 顺序属于菜单行为（[菜单与下拉菜单](docs/reference/菜单与下拉菜单.md)）。
+_Avoid_: native menu, OS dropdown
 
 **Macro root**:
 `view!` 与 `component` 展开时生成的路径前缀；默认是 `::zenui` facade，内部 crate 用 `root = <path>;` 或 `#[component(root = <path>)]` 指向 `::zenui_runtime`，不需要 `extern crate … as zenui` 别名（[facade 规范路径](docs/internals/facade-规范路径.md#宏契约)）。

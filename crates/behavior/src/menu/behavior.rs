@@ -372,6 +372,11 @@ impl<T: Clone + 'static> MenuBehavior<T> {
         let Some(index) = level.active() else {
             return Transition::stay();
         };
+        self.open_submenu_at(state, index)
+    }
+
+    /// 打开当前层第 `index` 项的子菜单并聚焦第一个可聚焦子项。
+    fn open_submenu_at(&self, state: &MenuState<T>, index: usize) -> MenuTransition<T> {
         let Some(current) = items_at_level(&state.items, &state.path) else {
             return Transition::stay();
         };
@@ -396,6 +401,123 @@ impl<T: Clone + 'static> MenuBehavior<T> {
         let mut commands = vec![Command::Open(submenu)];
         commands.extend(child_commands);
         Transition::to(next).with_commands(commands)
+    }
+
+    /// 关闭比 `keep` 更深的子菜单，命令按最深到浅排列。
+    ///
+    /// 活动项在每层关闭后回到对应的父项；这里只写导航状态，不产生每层的
+    /// 还焦点命令——调用方随后只聚焦它真正要聚焦的项。
+    fn close_to_depth(&self, state: &MenuState<T>, keep: usize) -> (MenuState<T>, Vec<Command<T>>) {
+        let mut next = state.clone();
+        let mut commands = Vec::new();
+        while next.path.len() > keep {
+            let Some(&parent_index) = next.path.last() else {
+                break;
+            };
+            let parent_path = &next.path[..next.path.len() - 1];
+            let target = items_at_level(&next.items, parent_path)
+                .and_then(|level| level.get(parent_index))
+                .and_then(MenuItem::submenu_target)
+                .cloned();
+            next.path.pop();
+            next.levels.pop();
+            if let Some(target) = target {
+                commands.push(Command::Close(target));
+            }
+            self.focus_level_item(&mut next, parent_index);
+        }
+        (next, commands)
+    }
+
+    /// 指针悬停：在完整路径上移动活动项，并按需开合子菜单。
+    fn hover(&self, state: &MenuState<T>, path: Vec<usize>) -> MenuTransition<T> {
+        if !self.interactive(state) {
+            return Transition::stay();
+        }
+        let Some(item) = item_at(&state.items, &path) else {
+            return Transition::stay();
+        };
+        if item.is_disabled() {
+            return Transition::stay();
+        }
+        let Some(&index) = path.last() else {
+            return Transition::stay();
+        };
+        let item_level = path.len() - 1;
+        if item_level > state.depth() {
+            // 目标项在仍未打开的子菜单里，指针不可能真正命中它。
+            return Transition::stay();
+        }
+        let target = item.target().clone();
+        let is_submenu = item.submenu_target().is_some();
+        let parent_of_open_chain = state.path.get(item_level) == Some(&index);
+        let mut next = state.clone();
+        let mut commands = Vec::new();
+        if item_level < state.depth() {
+            let keep = if parent_of_open_chain {
+                item_level + 1
+            } else {
+                item_level
+            };
+            let (truncated, mut closes) = self.close_to_depth(&next, keep);
+            next = truncated;
+            commands.append(&mut closes);
+            if parent_of_open_chain {
+                // 指针回到已打开子菜单的父项：保留该子菜单，不把焦点移进
+                // 已悬停的那一层之外。
+                self.reset_level_typeahead(&mut next);
+                self.focus_level_item(&mut next, index);
+                commands.push(Command::Focus(target));
+                return Transition::to(next).with_commands(commands);
+            }
+        }
+        self.reset_level_typeahead(&mut next);
+        if is_submenu {
+            let opened = self.open_submenu_at(&next, index);
+            let (state, mut open_commands, _timers) = opened.into_parts();
+            commands.append(&mut open_commands);
+            let next = state.unwrap_or(next);
+            return Transition::to(next).with_commands(commands);
+        }
+        self.focus_level_item(&mut next, index);
+        commands.push(Command::Focus(target));
+        Transition::to(next).with_commands(commands)
+    }
+
+    /// 完整路径激活：先收起目标项下面的子菜单，再按所在层激活。
+    fn activate_path(&self, state: &MenuState<T>, path: Vec<usize>) -> MenuTransition<T> {
+        if !self.interactive(state) {
+            return Transition::stay();
+        }
+        let Some(item) = item_at(&state.items, &path) else {
+            return Transition::stay();
+        };
+        if item.is_disabled() {
+            return Transition::stay();
+        }
+        let Some(&index) = path.last() else {
+            return Transition::stay();
+        };
+        let item_level = path.len() - 1;
+        if item_level > state.depth() {
+            return Transition::stay();
+        }
+        if item_level == state.depth() {
+            return self.activate_at(state, index);
+        }
+        let target = item.target().clone();
+        if state.path.get(item_level) == Some(&index) {
+            // 父项自身：关闭更深层，聚焦父项，不重复展开已打开的子菜单。
+            let (mut next, mut commands) = self.close_to_depth(state, item_level + 1);
+            self.focus_level_item(&mut next, index);
+            commands.push(Command::Focus(target));
+            return Transition::to(next).with_commands(commands);
+        }
+        let (next, mut closes) = self.close_to_depth(state, item_level);
+        let activated = self.activate_at(&next, index);
+        let (state, mut commands, _timers) = activated.into_parts();
+        closes.append(&mut commands);
+        Transition::to(state.unwrap_or(next)).with_commands(closes)
     }
 
     fn close_submenu(&self, state: &MenuState<T>) -> MenuTransition<T> {
@@ -597,7 +719,7 @@ impl<T: Clone + 'static> Behavior for MenuBehavior<T> {
     type Command = Command<T>;
 
     fn initial(&self) -> Self::State {
-        MenuState {
+        let mut state = MenuState {
             root: self.root.clone(),
             trigger: self.trigger.clone(),
             items: self.items.clone(),
@@ -605,7 +727,13 @@ impl<T: Clone + 'static> Behavior for MenuBehavior<T> {
             path: Vec::new(),
             levels: Vec::new(),
             pending_open: None,
+        };
+        if self.config.initially_open {
+            let (level, _commands) = self.fresh_level(&state.items);
+            state.open = true;
+            state.levels = vec![level];
         }
+        state
     }
 
     fn transition(&self, state: &Self::State, event: Self::Event) -> MenuTransition<T> {
@@ -616,6 +744,8 @@ impl<T: Clone + 'static> Behavior for MenuBehavior<T> {
             MenuEvent::Key(key) => self.key(state, key),
             MenuEvent::Text { text, now } => self.text(state, text, now),
             MenuEvent::Activate(index) => self.activate_at(state, index),
+            MenuEvent::Hover { path } => self.hover(state, path),
+            MenuEvent::ActivatePath { path } => self.activate_path(state, path),
             MenuEvent::FocusLost => self.focus_lost(state),
             MenuEvent::SetOpen(open) => self.set_open(state, open),
             MenuEvent::SetChecked { path, checked } => self.set_checked(state, path, checked),

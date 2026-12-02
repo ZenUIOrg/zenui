@@ -45,10 +45,15 @@ pub struct MenuConfig {
     pub focus_return: bool,
     /// 激活动作/复选/单选项后是否关闭整棵菜单。
     pub close_on_activate: bool,
+    /// 初始状态是否已打开：为真时 `initial()` 建立根层并把第一个启用项设为
+    /// 活动项，不产生命令。它服务随挂载即可见的面板与已打开的下拉菜单；
+    /// 初始打开不发 `Open`，适配器把 overlay 的初始 `open` 直接对齐到该状态。
+    pub initially_open: bool,
 }
 
 impl MenuConfig {
-    /// 非受控、LTR、循环、默认 typeahead 超时、关闭时还焦点、激活后关闭。
+    /// 非受控、LTR、循环、默认 typeahead 超时、初始关闭、关闭时还焦点、
+    /// 激活后关闭。
     pub const fn new() -> Self {
         Self {
             direction: RovingDirection::Ltr,
@@ -57,6 +62,7 @@ impl MenuConfig {
             ownership: MenuOwnership::Uncontrolled,
             focus_return: true,
             close_on_activate: true,
+            initially_open: false,
         }
     }
 
@@ -99,6 +105,13 @@ impl MenuConfig {
     #[must_use]
     pub const fn close_on_activate(mut self, close: bool) -> Self {
         self.close_on_activate = close;
+        self
+    }
+
+    /// 替换初始打开状态；初始打开不产生命令，只建立根层与活动项。
+    #[must_use]
+    pub const fn initially_open(mut self, open: bool) -> Self {
+        self.initially_open = open;
         self
     }
 

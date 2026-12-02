@@ -2,6 +2,7 @@
 
 mod element_ref;
 mod field;
+mod menu;
 mod pointer;
 mod popover_toast;
 mod scene;
