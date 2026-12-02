@@ -15,6 +15,10 @@
 //! [`kernel`] 是显式状态机内核：行为定义、实例宿主、类型化命令词表、注入
 //! 时钟与 owner 作用域生命周期。组件与行为都经它组织交互，不把一次性逻辑
 //! 写进事件闭包。
+//!
+//! [`selection`] 是 listbox/select/tree/table 共享的选择模型：以稳定项键
+//! 保存 selected、active 与 anchor，覆盖单选/多选、范围、全选、禁用跳过与
+//! controlled/uncontrolled 值。
 
 #![forbid(unsafe_code)]
 #![deny(missing_docs)]
@@ -22,6 +26,7 @@
 
 pub mod kernel;
 pub mod locale;
+pub mod selection;
 
 #[cfg(test)]
 mod tests {

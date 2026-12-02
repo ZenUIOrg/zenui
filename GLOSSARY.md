@@ -79,6 +79,10 @@ _Avoid_: widget id, handler handle
 行为过渡返回的一次性计时器命令（`TimerCommand::Set`/`Cancel`）：host 以“实例 + `TimerId`”为键，在注入时钟到期时派发类型化事件；重复 Set 替换，停止或卸载后取消（[行为内核](docs/internals/行为内核.md)）。
 _Avoid_: sleep, polling timer
 
+**Selection model**:
+`zenui::ui::behavior::selection` 的 headless 选择状态机：以稳定项键保存 selected、active 与 anchor，支持单选/多选、范围扩展、全选、禁用跳过与 controlled/uncontrolled 值。项重排或过滤只重定位 active/anchor，不按下标改写选择；缺失键作为 stale 可查询（[选择与 listbox 模型](docs/internals/选择模型.md)）。
+_Avoid_: index selection, widget selection
+
 **Macro root**:
 `view!` 与 `component` 展开时生成的路径前缀；默认是 `::zenui` facade，内部 crate 用 `root = <path>;` 或 `#[component(root = <path>)]` 指向 `::zenui_runtime`，不需要 `extern crate … as zenui` 别名（[facade 规范路径](docs/internals/facade-规范路径.md#宏契约)）。
 _Avoid_: facade alias, extern crate hack
