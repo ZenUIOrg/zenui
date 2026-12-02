@@ -19,7 +19,9 @@ use windows::Win32::UI::Accessibility::{
     UIA_MenuClosedEventId, UIA_MenuOpenedEventId, UIA_RangeValueIsReadOnlyPropertyId,
     UIA_RangeValueLargeChangePropertyId, UIA_RangeValueMaximumPropertyId,
     UIA_RangeValueMinimumPropertyId, UIA_RangeValueSmallChangePropertyId,
-    UIA_RangeValueValuePropertyId, UIA_Selection_InvalidatedEventId,
+    UIA_RangeValueValuePropertyId, UIA_ScrollHorizontalScrollPercentPropertyId,
+    UIA_ScrollHorizontallyScrollablePropertyId, UIA_ScrollVerticalScrollPercentPropertyId,
+    UIA_ScrollVerticallyScrollablePropertyId, UIA_Selection_InvalidatedEventId,
     UIA_SelectionCanSelectMultiplePropertyId, UIA_SelectionIsSelectionRequiredPropertyId,
     UIA_SelectionItem_ElementRemovedFromSelectionEventId, UIA_SelectionItem_ElementSelectedEventId,
     UIA_SelectionItemIsSelectedPropertyId, UIA_ToggleToggleStatePropertyId,
@@ -108,6 +110,26 @@ pub(super) enum PropertyChange {
     LiveSetting {
         old: LiveRegion,
         new: LiveRegion,
+    },
+    /// 滚动容器垂直偏移占最大偏移的百分比。
+    VerticalScrollPercent {
+        old: f64,
+        new: f64,
+    },
+    /// 滚动容器水平偏移占最大偏移的百分比。
+    HorizontalScrollPercent {
+        old: f64,
+        new: f64,
+    },
+    /// 垂直轴从不可滚动变为可滚动，或反向。
+    VerticallyScrollable {
+        old: bool,
+        new: bool,
+    },
+    /// 水平轴从不可滚动变为可滚动，或反向。
+    HorizontallyScrollable {
+        old: bool,
+        new: bool,
     },
 }
 
@@ -497,6 +519,23 @@ pub(super) fn plan(
         }
     }
 
+    // 滚动只投递属性事件；窗口根没有 provider 本地 runtime ID，目标为空。
+    plan_scroll(
+        previous.root().scroll,
+        next.root().scroll,
+        None,
+        &mut events,
+    );
+    for node in next.iter() {
+        let Some(runtime_id) = node.runtime_id else {
+            continue;
+        };
+        let Some(old) = previous_by_runtime.get(&runtime_id).copied() else {
+            continue;
+        };
+        plan_scroll(old.scroll, node.scroll, Some(runtime_id), &mut events);
+    }
+
     // 容器的选中集合变化：每个容器在一次发布中至多一条 Invalidate，
     // 直接把客户端引向 GetSelection，而不是为每个子项推断增删。
     for node in next.iter() {
@@ -598,6 +637,66 @@ fn focused_runtime(tree: &AccessibilityTree) -> Option<i32> {
     tree.iter()
         .find(|node| node.focused)
         .and_then(|node| node.runtime_id)
+}
+
+/// 规划滚动容器的可滚动性与百分比变化；翻转只投递可滚动性，`None` 表示该轴没有可滚动内容。
+fn plan_scroll(
+    old: Option<super::ScrollGeometry>,
+    new: Option<super::ScrollGeometry>,
+    target: Option<i32>,
+    events: &mut Vec<Event>,
+) {
+    if old.is_none() && new.is_none() {
+        return;
+    }
+    let old_vertical = old.is_some_and(|scroll| scroll.vertically_scrollable());
+    let new_vertical = new.is_some_and(|scroll| scroll.vertically_scrollable());
+    if old_vertical != new_vertical {
+        events.push(Event::Property {
+            target,
+            change: PropertyChange::VerticallyScrollable {
+                old: old_vertical,
+                new: new_vertical,
+            },
+        });
+    }
+    let old_horizontal = old.is_some_and(|scroll| scroll.horizontally_scrollable());
+    let new_horizontal = new.is_some_and(|scroll| scroll.horizontally_scrollable());
+    if old_horizontal != new_horizontal {
+        events.push(Event::Property {
+            target,
+            change: PropertyChange::HorizontallyScrollable {
+                old: old_horizontal,
+                new: new_horizontal,
+            },
+        });
+    }
+    if old_vertical
+        && new_vertical
+        && let (Some(old), Some(new)) = (
+            old.and_then(|scroll| scroll.vertical_scroll_percent()),
+            new.and_then(|scroll| scroll.vertical_scroll_percent()),
+        )
+        && old != new
+    {
+        events.push(Event::Property {
+            target,
+            change: PropertyChange::VerticalScrollPercent { old, new },
+        });
+    }
+    if old_horizontal
+        && new_horizontal
+        && let (Some(old), Some(new)) = (
+            old.and_then(|scroll| scroll.horizontal_scroll_percent()),
+            new.and_then(|scroll| scroll.horizontal_scroll_percent()),
+        )
+        && old != new
+    {
+        events.push(Event::Property {
+            target,
+            change: PropertyChange::HorizontalScrollPercent { old, new },
+        });
+    }
 }
 
 /// 容器直接子节点中已选中的 runtime ID，按呈现顺序。
@@ -720,6 +819,26 @@ pub(super) fn raise(window: &Arc<WindowAccessibility>, tree: &AccessibilityTree,
                         UIA_LiveSettingPropertyId,
                         i32_variant(live_setting_value(*old)),
                         i32_variant(live_setting_value(*new)),
+                    ),
+                    PropertyChange::VerticalScrollPercent { old, new } => (
+                        UIA_ScrollVerticalScrollPercentPropertyId,
+                        f64_variant(*old),
+                        f64_variant(*new),
+                    ),
+                    PropertyChange::HorizontalScrollPercent { old, new } => (
+                        UIA_ScrollHorizontalScrollPercentPropertyId,
+                        f64_variant(*old),
+                        f64_variant(*new),
+                    ),
+                    PropertyChange::VerticallyScrollable { old, new } => (
+                        UIA_ScrollVerticallyScrollablePropertyId,
+                        bool_variant(*old),
+                        bool_variant(*new),
+                    ),
+                    PropertyChange::HorizontallyScrollable { old, new } => (
+                        UIA_ScrollHorizontallyScrollablePropertyId,
+                        bool_variant(*old),
+                        bool_variant(*new),
                     ),
                 };
                 // 安全：两个 VARIANT 在调用期间存活；UIA 复制事件参数。
@@ -894,6 +1013,7 @@ mod tests {
         modal: Option<bool>,
         live: Option<LiveRegion>,
         live_text: &'static str,
+        scroll: Option<super::super::ScrollGeometry>,
     }
 
     impl Spec {
@@ -914,6 +1034,7 @@ mod tests {
                 modal: None,
                 live: None,
                 live_text: "",
+                scroll: None,
             }
         }
 
@@ -1008,6 +1129,13 @@ mod tests {
                 ..self
             }
         }
+
+        fn scrolling(self, scroll: super::super::ScrollGeometry) -> Self {
+            Self {
+                scroll: Some(scroll),
+                ..self
+            }
+        }
     }
 
     /// 合成树只用于纯规划测试：节点身份是 runtime ID，不构造 NodeId。
@@ -1035,6 +1163,14 @@ mod tests {
             required: false,
             range: None,
             selection_container: false,
+            level: None,
+            position_in_set: None,
+            size_of_set: None,
+            orientation: None,
+            grid: None,
+            grid_item: None,
+            table: None,
+            table_item: None,
             actions: SnapshotActions::default(),
             value: None,
             composing: false,
@@ -1072,13 +1208,21 @@ mod tests {
                 required: spec.required,
                 range: spec.range,
                 selection_container: false,
+                level: None,
+                position_in_set: None,
+                size_of_set: None,
+                orientation: None,
+                grid: None,
+                grid_item: None,
+                table: None,
+                table_item: None,
                 actions: SnapshotActions::default(),
                 value: spec.value.map(str::to_owned),
                 composing: false,
                 password: false,
                 read_only: false,
                 text: None,
-                scroll: None,
+                scroll: spec.scroll,
                 rect: Rect::new(0.0, 0.0, 10.0, 10.0),
                 parent: Some(parent),
                 children: Vec::new(),
@@ -1715,6 +1859,115 @@ mod tests {
             [Event::LiveRegionChanged { node: 2 }],
             "the outer region does not repeat the inner announcement"
         );
+    }
+
+    #[test]
+    fn scroll_offset_and_scrollability_changes_emit_one_property_event_each() {
+        use crate::host::accessibility::ScrollGeometry;
+
+        let scrolled = |offset: i32, max: i32| ScrollGeometry::new(100.0, 400.0, offset, max);
+        let old = tree(true, &[Spec::child(1).scrolling(scrolled(0, 300))]);
+        let next = tree(true, &[Spec::child(1).scrolling(scrolled(100, 300))]);
+        assert_eq!(
+            events(&old, &next, true),
+            [Event::Property {
+                target: Some(1),
+                change: PropertyChange::VerticalScrollPercent {
+                    old: 0.0,
+                    new: 100.0 / 300.0 * 100.0,
+                },
+            }],
+            "one publication reports each changed scroll property once"
+        );
+        assert!(
+            events(&next, &next, true).is_empty(),
+            "an unchanged offset repeats nothing"
+        );
+
+        // 从不可滚动变为可滚动只投递可滚动性；百分比在可滚动前不存在。
+        let hidden = tree(true, &[Spec::child(1).scrolling(scrolled(0, 0))]);
+        assert_eq!(
+            events(&hidden, &next, true),
+            [Event::Property {
+                target: Some(1),
+                change: PropertyChange::VerticallyScrollable {
+                    old: false,
+                    new: true,
+                },
+            }]
+        );
+    }
+
+    #[test]
+    fn a_scrolled_virtual_row_window_reports_structure_then_scroll_once() {
+        use crate::host::accessibility::ScrollGeometry;
+
+        let scrolled = |offset: i32| ScrollGeometry::new(120.0, 600.0, offset, 480);
+        let old = tree(
+            true,
+            &[
+                Spec::child(99).scrolling(scrolled(0)),
+                Spec::child(10),
+                Spec::child(11),
+                Spec::child(12),
+            ],
+        );
+        let next = tree(
+            true,
+            &[
+                Spec::child(99).scrolling(scrolled(20)),
+                Spec::child(11),
+                Spec::child(12),
+                Spec::child(13),
+            ],
+        );
+        assert_eq!(
+            events(&old, &next, true),
+            [
+                Event::ChildRemoved {
+                    parent: None,
+                    child: 10,
+                },
+                Event::ChildAdded { child: 13 },
+                Event::Property {
+                    target: Some(99),
+                    change: PropertyChange::VerticalScrollPercent {
+                        old: 0.0,
+                        new: 20.0 / 480.0 * 100.0,
+                    },
+                },
+            ],
+            "the entering row, leaving row and offset each report once"
+        );
+    }
+
+    #[test]
+    fn root_scroll_changes_target_the_window_provider() {
+        use crate::host::accessibility::ScrollGeometry;
+
+        let root = |offset: i32| ScrollGeometry::new(100.0, 400.0, offset, 300);
+        let old = tree_with_root_scroll(true, root(0));
+        let next = tree_with_root_scroll(true, root(150));
+        assert_eq!(
+            events(&old, &next, true),
+            [Event::Property {
+                target: None,
+                change: PropertyChange::VerticalScrollPercent {
+                    old: 0.0,
+                    new: 50.0,
+                },
+            }]
+        );
+    }
+
+    /// 带窗口根滚动几何的合成树；其它节点与 `tree` 一致。
+    fn tree_with_root_scroll(
+        enabled: bool,
+        scroll: crate::host::accessibility::ScrollGeometry,
+    ) -> AccessibilityTree {
+        let mut tree = tree(enabled, &[]);
+        tree.nodes[0].scroll = Some(scroll);
+        tree
     }
 
     #[test]

@@ -36,8 +36,8 @@ mod scene;
 mod text;
 
 pub use accessibility::{
-    AccessibilitySnapshot, AccessibleNode, ControlType, LiveRegion, ScrollGeometry, TextGeometry,
-    role_control_type,
+    AccessibilitySnapshot, AccessibleNode, ControlType, GridInfo, GridItemInfo, LiveRegion,
+    RangeValue, ScrollGeometry, TableInfo, TableItemInfo, TextGeometry, role_control_type,
 };
 pub use assets::{FontAsset, TextAssetError, TextAssets};
 pub use gpu::{

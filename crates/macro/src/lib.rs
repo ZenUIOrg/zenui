@@ -1518,6 +1518,8 @@ fn vocabulary_role_tokens(role: Role, root: &syn::Path) -> TokenStream {
         Role::Table => quote! { Table },
         Role::Row => quote! { Row },
         Role::Cell => quote! { Cell },
+        Role::RowHeader => quote! { RowHeader },
+        Role::ColumnHeader => quote! { ColumnHeader },
         Role::ScrollView => quote! { ScrollView },
         Role::Image => quote! { Image },
         Role::Link => quote! { Link },

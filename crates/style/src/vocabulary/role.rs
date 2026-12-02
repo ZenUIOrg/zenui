@@ -10,8 +10,9 @@ use super::{UnknownName, VocabularyEntry, VocabularyKind};
 ///
 /// 刻意省略没有消费者或没有 UIA 契约的角色：地标 `navigation`、`banner`、
 /// `contentinfo`、`complementary`、`region`、`search`、`form`；`grid` 家族
-/// （现用 `table`、`row`、`cell`）；`menubar`、`radiogroup`；以及 `presentation`
-/// 的同义词 `none`。新增角色需要同时补齐 UIA 映射与测试。
+/// （现用 `table`、`row`、`cell` 承载 Grid 与 GridItem pattern）；`menubar`、
+/// `radiogroup`；以及 `presentation` 的同义词 `none`。新增角色需要同时补齐
+/// UIA 映射与测试。
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Role {
     /// 装饰性容器；辅助技术忽略该节点自身，或把语义让给子节点。
@@ -70,6 +71,10 @@ pub enum Role {
     Row,
     /// 表格或网格中的一个单元格。
     Cell,
+    /// 表格中代表一行的表头单元格。
+    RowHeader,
+    /// 表格或网格中代表一列的表头单元格。
+    ColumnHeader,
     /// 拥有独立滚动位置的视口。
     ScrollView,
     /// 图像；名称由 `label` 属性提供。
@@ -116,6 +121,8 @@ pub const ROLES: &[VocabularyEntry<Role>] = &[
     VocabularyEntry::new(Role::Table, "table"),
     VocabularyEntry::new(Role::Row, "row"),
     VocabularyEntry::new(Role::Cell, "cell"),
+    VocabularyEntry::new(Role::RowHeader, "rowheader"),
+    VocabularyEntry::new(Role::ColumnHeader, "columnheader"),
     VocabularyEntry::new(Role::ScrollView, "scrollview"),
     VocabularyEntry::new(Role::Image, "image"),
     VocabularyEntry::new(Role::Link, "link"),

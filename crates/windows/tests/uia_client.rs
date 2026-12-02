@@ -22,10 +22,15 @@ use windows::Win32::System::Ole::{OleInitialize, OleUninitialize};
 use windows::Win32::UI::Accessibility::{
     CUIAutomation, IUIAutomation, IUIAutomationElement, TreeScope_Descendants,
     UIA_AcceleratorKeyPropertyId, UIA_AccessKeyPropertyId, UIA_ButtonControlTypeId,
-    UIA_ExpandCollapseExpandCollapseStatePropertyId, UIA_IsDialogPropertyId,
+    UIA_DataItemControlTypeId, UIA_ExpandCollapseExpandCollapseStatePropertyId,
+    UIA_GridColumnCountPropertyId, UIA_GridItemColumnPropertyId, UIA_GridItemColumnSpanPropertyId,
+    UIA_GridItemRowPropertyId, UIA_GridItemRowSpanPropertyId, UIA_GridRowCountPropertyId,
+    UIA_HeaderItemControlTypeId, UIA_IsDialogPropertyId, UIA_LevelPropertyId,
     UIA_LiveSettingPropertyId, UIA_MenuControlTypeId, UIA_MenuItemControlTypeId, UIA_PROPERTY_ID,
-    UIA_PaneControlTypeId, UIA_SelectionItemIsSelectedPropertyId, UIA_ToolTipControlTypeId,
-    UIA_WindowControlTypeId, UIA_WindowIsModalPropertyId, UIA_WindowIsTopmostPropertyId,
+    UIA_PaneControlTypeId, UIA_PositionInSetPropertyId, UIA_SelectionItemIsSelectedPropertyId,
+    UIA_SizeOfSetPropertyId, UIA_TableControlTypeId, UIA_TableRowOrColumnMajorPropertyId,
+    UIA_ToolTipControlTypeId, UIA_TreeItemControlTypeId, UIA_WindowControlTypeId,
+    UIA_WindowIsModalPropertyId, UIA_WindowIsTopmostPropertyId,
 };
 use zenui_demo::open_todo_window;
 use zenui_macro::{component, view};
@@ -361,4 +366,151 @@ fn i32_property(element: &IUIAutomationElement, id: UIA_PROPERTY_ID) -> i32 {
     let variant = unsafe { element.GetCurrentPropertyValue(id) }.expect("integer property");
     // 安全：provider 把 LiveSetting 返回为 VT_I4。
     unsafe { variant.Anonymous.Anonymous.Anonymous.lVal }
+}
+
+#[test]
+fn a_uia_client_reads_grid_table_and_tree_structure_properties() {
+    let (hwnd_tx, hwnd_rx) = mpsc::channel();
+    let (stop_tx, stop_rx) = mpsc::channel::<()>();
+    let pump = std::thread::spawn(move || {
+        let mut runtime = Runtime::new();
+        runtime
+            .declare_windows(|catalog| {
+                catalog.window(
+                    WindowSpec::new("main")
+                        .primary()
+                        .titled("ZenUI Structures")
+                        .sized(480, 360),
+                    |_| view! { <StructureClientProbe /> },
+                )?;
+                Ok(())
+            })
+            .expect("declare the structure window");
+        runtime.show("main").expect("show the structure window");
+        let mut host = Host::open(runtime, HostConfig::hidden()).expect("open the hidden host");
+        host.pump().expect("process the first frame");
+        let hwnd = host.hwnd("main").expect("the structure window exists");
+        hwnd_tx.send(hwnd.0 as isize).expect("send the host window");
+        while stop_rx.try_recv().is_err() {
+            host.pump().expect("pump the host window");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    });
+
+    let hwnd = HWND(hwnd_rx.recv().expect("receive the host window") as *mut std::ffi::c_void);
+    // UIA client 需要 STA；初始化一次，测试结束后释放。
+    unsafe { OleInitialize(None) }.expect("initialize OLE for the UIA client");
+    let result = catch_unwind(AssertUnwindSafe(|| run_structures(hwnd)));
+    unsafe { OleUninitialize() };
+    let _ = stop_tx.send(());
+    pump.join().expect("the host pump thread exits cleanly");
+    if let Err(payload) = result {
+        std::panic::resume_unwind(payload);
+    }
+}
+
+#[component]
+fn StructureClientProbe() -> MountResult<MountPlan> {
+    view! {
+        <view role="main">
+            <view role="table" aria:label="Scores table">
+                <view role="row" aria:label="Header row">
+                    <view role="columnheader" aria:label="Player" />
+                    <view role="columnheader" aria:label="Points" />
+                </view>
+                <view role="row" aria:label="Ada row">
+                    <view role="rowheader" aria:label="Ada" />
+                    <view role="cell" aria:label="Ada points" />
+                </view>
+            </view>
+            <view role="tree" aria:label="Files">
+                <view
+                    role="treeitem"
+                    aria:label="src"
+                    expanded={false}
+                    on:change={move |_expanded: bool| {}}
+                >
+                    <view role="treeitem" aria:label="main.rs" />
+                </view>
+                <view
+                    role="treeitem"
+                    aria:label="README"
+                    selected={false}
+                    on:change={move |_selected: bool| {}}
+                />
+            </view>
+        </view>
+    }
+}
+
+fn run_structures(hwnd: HWND) {
+    // 安全：CUIAutomation 是进程内 COM 服务器，CLSCTX_INPROC_SERVER 不启动外部进程。
+    let automation: IUIAutomation =
+        unsafe { CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER) }
+            .expect("create the UIA client");
+    // 安全：ElementFromHandle 只读取窗口的辅助功能根；隐藏窗口仍需消息泵应答。
+    let root =
+        unsafe { automation.ElementFromHandle(hwnd) }.expect("UIA resolves the published window");
+
+    let table = find_named(&automation, &root, "Scores table");
+    assert_eq!(
+        unsafe { table.CurrentControlType() }.expect("table type").0,
+        UIA_TableControlTypeId.0
+    );
+    assert_eq!(
+        i32_property(&table, UIA_GridRowCountPropertyId),
+        2,
+        "the client reads the committed grid row count"
+    );
+    assert_eq!(
+        i32_property(&table, UIA_GridColumnCountPropertyId),
+        2,
+        "the client reads the committed grid column count"
+    );
+    assert_eq!(
+        i32_property(&table, UIA_TableRowOrColumnMajorPropertyId),
+        0,
+        "tables report row-major order"
+    );
+
+    let header = find_named(&automation, &root, "Player");
+    assert_eq!(
+        unsafe { header.CurrentControlType() }
+            .expect("header type")
+            .0,
+        UIA_HeaderItemControlTypeId.0,
+        "header cells use the HeaderItem control type"
+    );
+    let cell = find_named(&automation, &root, "Ada points");
+    assert_eq!(
+        unsafe { cell.CurrentControlType() }.expect("cell type").0,
+        UIA_DataItemControlTypeId.0
+    );
+    assert_eq!(i32_property(&cell, UIA_GridItemRowPropertyId), 1);
+    assert_eq!(i32_property(&cell, UIA_GridItemColumnPropertyId), 1);
+    assert_eq!(i32_property(&cell, UIA_GridItemRowSpanPropertyId), 1);
+    assert_eq!(i32_property(&cell, UIA_GridItemColumnSpanPropertyId), 1);
+
+    let src = find_named(&automation, &root, "src");
+    assert_eq!(
+        unsafe { src.CurrentControlType() }.expect("src type").0,
+        UIA_TreeItemControlTypeId.0
+    );
+    assert_eq!(i32_property(&src, UIA_LevelPropertyId), 1);
+    assert_eq!(i32_property(&src, UIA_PositionInSetPropertyId), 1);
+    assert_eq!(i32_property(&src, UIA_SizeOfSetPropertyId), 2);
+    assert_eq!(
+        i32_property(&src, UIA_ExpandCollapseExpandCollapseStatePropertyId),
+        0,
+        "the tree item reports its committed collapsed state"
+    );
+    let nested = find_named(&automation, &root, "main.rs");
+    assert_eq!(i32_property(&nested, UIA_LevelPropertyId), 2);
+    assert_eq!(i32_property(&nested, UIA_PositionInSetPropertyId), 1);
+    assert_eq!(i32_property(&nested, UIA_SizeOfSetPropertyId), 1);
+    let readme = find_named(&automation, &root, "README");
+    assert!(
+        !bool_property(&readme, UIA_SelectionItemIsSelectedPropertyId),
+        "the client reads the committed tree selection state"
+    );
 }

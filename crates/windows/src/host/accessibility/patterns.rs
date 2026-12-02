@@ -348,7 +348,7 @@ impl IRangeValueProvider_Impl for RangeValuePattern_Impl {
 ///
 /// `SafeArrayPutElement` 对接口指针增加引用计数，数组交给 UIA 后由它释放；
 /// 本地 `Vec` 的引用在返回时正常归还。
-fn safe_array_unknown(values: &[IUnknown]) -> WinResult<*mut SAFEARRAY> {
+pub(super) fn safe_array_unknown(values: &[IUnknown]) -> WinResult<*mut SAFEARRAY> {
     // 安全：数组与索引都是本地值；创建的 SAFEARRAY 交给 UIA 持有。
     unsafe {
         let array = SafeArrayCreateVector(VT_UNKNOWN, 0, values.len() as u32);

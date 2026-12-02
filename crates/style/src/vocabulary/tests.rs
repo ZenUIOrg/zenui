@@ -45,6 +45,8 @@ const REQUIRED_ROLES: &[&str] = &[
     "table",
     "row",
     "cell",
+    "rowheader",
+    "columnheader",
     "scrollview",
     "image",
     "link",
