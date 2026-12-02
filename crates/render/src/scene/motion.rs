@@ -18,7 +18,7 @@ use std::time::Duration;
 
 use taffy::NodeId as TaffyNodeId;
 use zenui_presentation::NodeId;
-use zenui_style::PaintTransform;
+use zenui_style::{LoopAnimation, LoopFrame, PaintTransform};
 
 use crate::layout::geometry::{Point, Rect};
 
@@ -310,6 +310,8 @@ pub(super) struct Motion {
     /// 与 z/逻辑顺序一致且跨运行确定。
     current_roots: Vec<NodeId>,
     touched: HashSet<NodeId>,
+    /// 本帧是否有元素采样了循环动画；它决定 `is_animating` 与帧间隔。
+    looping: bool,
     seen_build: bool,
 }
 
@@ -323,6 +325,7 @@ impl Motion {
             exits: Vec::new(),
             current_roots: Vec::new(),
             touched: HashSet::new(),
+            looping: false,
             seen_build: false,
         }
     }
@@ -348,6 +351,8 @@ impl Motion {
     ) {
         let now = self.ticker.now_millis();
         let enabled = animations_allowed(env);
+        // 循环动画的采样发生在本次构建的发射阶段；先清空上一帧的活动标记。
+        self.looping = false;
         let current: Vec<NodeId> = roots.iter().map(|(id, _)| *id).collect();
         let previous = std::mem::replace(&mut self.current_roots, current);
         if !enabled {
@@ -452,6 +457,22 @@ impl Motion {
             },
         );
         current
+    }
+
+    /// 采样一个元素的循环动画。
+    ///
+    /// 返回本次构建的附加旋转与不透明度系数。减少动态或高对比度时不采样：
+    /// 元素直接使用声明值与静止不透明度，同时不参与帧调度。
+    pub(super) fn loop_frame(
+        &mut self,
+        animation: LoopAnimation,
+        env: &SceneEnv,
+    ) -> Option<LoopFrame> {
+        if !animation.is_running() || !animations_allowed(env) {
+            return None;
+        }
+        self.looping = true;
+        Some(animation.sample(self.ticker.now()))
     }
 
     /// overlay 根的进入状态；不在进入中或已经完成时返回 `None`。
@@ -560,6 +581,13 @@ impl Motion {
             let remaining = Duration::from_millis(end.saturating_sub(now));
             remaining.min(MOTION_FRAME_INTERVAL)
         });
+        // 循环动画没有结束时刻：只要本帧有元素采样，就按帧间隔持续调度。
+        if self.looping {
+            scene.animating = true;
+            scene.frame_delay = Some(scene.frame_delay.map_or(MOTION_FRAME_INTERVAL, |delay| {
+                delay.min(MOTION_FRAME_INTERVAL)
+            }));
+        }
     }
 }
 

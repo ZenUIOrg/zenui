@@ -601,84 +601,10 @@ fn breakpoint_tokens(breakpoint: zenui_style::Breakpoint) -> TokenStream {
     }
 }
 
+/// 属性到同名 token 标识符的映射：每个 `Property` 变体与它生成的标识符同名。
 fn property_tokens(property: Property) -> TokenStream {
-    match property {
-        Property::PaddingX => quote! { PaddingX },
-        Property::PaddingY => quote! { PaddingY },
-        Property::PaddingTop => quote! { PaddingTop },
-        Property::PaddingRight => quote! { PaddingRight },
-        Property::PaddingBottom => quote! { PaddingBottom },
-        Property::PaddingLeft => quote! { PaddingLeft },
-        Property::Gap => quote! { Gap },
-        Property::RowGap => quote! { RowGap },
-        Property::ColumnGap => quote! { ColumnGap },
-        Property::Display => quote! { Display },
-        Property::GridTemplateColumns => quote! { GridTemplateColumns },
-        Property::GridTemplateRows => quote! { GridTemplateRows },
-        Property::GridAutoColumns => quote! { GridAutoColumns },
-        Property::GridAutoRows => quote! { GridAutoRows },
-        Property::GridAutoFlow => quote! { GridAutoFlow },
-        Property::GridColumn => quote! { GridColumn },
-        Property::GridRow => quote! { GridRow },
-        Property::FlexDirection => quote! { FlexDirection },
-        Property::FlexWrap => quote! { FlexWrap },
-        Property::AlignItems => quote! { AlignItems },
-        Property::AlignSelf => quote! { AlignSelf },
-        Property::JustifyContent => quote! { JustifyContent },
-        Property::Width => quote! { Width },
-        Property::Height => quote! { Height },
-        Property::MinWidth => quote! { MinWidth },
-        Property::MinHeight => quote! { MinHeight },
-        Property::MaxWidth => quote! { MaxWidth },
-        Property::MaxHeight => quote! { MaxHeight },
-        Property::Position => quote! { Position },
-        Property::OverflowX => quote! { OverflowX },
-        Property::OverflowY => quote! { OverflowY },
-        Property::ScrollbarWidth => quote! { ScrollbarWidth },
-        Property::InsetTop => quote! { InsetTop },
-        Property::InsetRight => quote! { InsetRight },
-        Property::InsetBottom => quote! { InsetBottom },
-        Property::InsetLeft => quote! { InsetLeft },
-        Property::AspectRatio => quote! { AspectRatio },
-        Property::FlexGrow => quote! { FlexGrow },
-        Property::ZIndex => quote! { ZIndex },
-        Property::Background => quote! { Background },
-        Property::TextColor => quote! { TextColor },
-        Property::BorderColor => quote! { BorderColor },
-        Property::BorderWidth => quote! { BorderWidth },
-        Property::BorderTop => quote! { BorderTop },
-        Property::BorderRight => quote! { BorderRight },
-        Property::BorderBottom => quote! { BorderBottom },
-        Property::BorderLeft => quote! { BorderLeft },
-        Property::BorderStyle => quote! { BorderStyle },
-        Property::OutlineWidth => quote! { OutlineWidth },
-        Property::OutlineColor => quote! { OutlineColor },
-        Property::OutlineOffset => quote! { OutlineOffset },
-        Property::OutlineRadius => quote! { OutlineRadius },
-        Property::Radius => quote! { Radius },
-        Property::Opacity => quote! { Opacity },
-        Property::FontSize => quote! { FontSize },
-        Property::FontWeight => quote! { FontWeight },
-        Property::LineHeight => quote! { LineHeight },
-        Property::TextAlign => quote! { TextAlign },
-        Property::TextDecoration => quote! { TextDecoration },
-        Property::TextOverflow => quote! { TextOverflow },
-        Property::LineClamp => quote! { LineClamp },
-        Property::LetterSpacing => quote! { LetterSpacing },
-        Property::WordBreak => quote! { WordBreak },
-        Property::TextWrap => quote! { TextWrap },
-        Property::OverflowWrap => quote! { OverflowWrap },
-        Property::MirrorInRtl => quote! { MirrorInRtl },
-        Property::IconStroke => quote! { IconStroke },
-        Property::ObjectFit => quote! { ObjectFit },
-        Property::ObjectPositionX => quote! { ObjectPositionX },
-        Property::ObjectPositionY => quote! { ObjectPositionY },
-        Property::Container => quote! { Container },
-        Property::Cursor => quote! { Cursor },
-        Property::Shadow => quote! { Shadow },
-        Property::Transform => quote! { Transform },
-        Property::Transition => quote! { Transition },
-    }
+    let variant = format_ident!("{property:?}");
+    quote! { #variant }
 }
 
 /// 枚举值到同名 token 标识符的映射；所有列出的变体名与 token 名一致。
@@ -728,6 +654,7 @@ fn style_value_tokens(value: StyleValue, root: &syn::Path) -> TokenStream {
         StyleValue::Wrap => quote! { #root::style::StyleValue::Wrap },
         StyleValue::CenterItems => quote! { #root::style::StyleValue::CenterItems },
         StyleValue::SpaceBetween => quote! { #root::style::StyleValue::SpaceBetween },
+        StyleValue::Center => quote! { #root::style::StyleValue::Center },
         StyleValue::FullWidth => quote! { #root::style::StyleValue::FullWidth },
         StyleValue::FullHeight => quote! { #root::style::StyleValue::FullHeight },
         StyleValue::Display(display) => {
@@ -998,6 +925,14 @@ fn style_value_tokens(value: StyleValue, root: &syn::Path) -> TokenStream {
                 )
             }
         }
+        StyleValue::Animation(value) => {
+            let variant = variant_tokens!(value, zenui_style::LoopAnimation, None, Spin, Pulse);
+            quote! {
+                #root::style::StyleValue::Animation(
+                    #root::style::LoopAnimation::#variant
+                )
+            }
+        }
     }
 }
 
@@ -1086,6 +1021,7 @@ fn length_unit_tokens(unit: zenui_style::LengthUnit) -> TokenStream {
     match unit {
         zenui_style::LengthUnit::Points => quote! { Points },
         zenui_style::LengthUnit::Em => quote! { Em },
+        zenui_style::LengthUnit::Percent => quote! { Percent },
     }
 }
 

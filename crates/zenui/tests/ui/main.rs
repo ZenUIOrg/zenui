@@ -6,6 +6,7 @@
 
 #![allow(unused_braces)]
 
+mod feedback;
 mod navigation;
 mod popover_toast;
 mod slider;

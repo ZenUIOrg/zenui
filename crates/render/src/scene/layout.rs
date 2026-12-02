@@ -691,7 +691,16 @@ impl Emitter<'_> {
         // 祖先变换先于自身变换，最后才是内容坐标到场景坐标的滚动平移。
         let transform_origin = transform_origin
             .unwrap_or_else(|| Point::new(rect.x + rect.width / 2.0, rect.y + rect.height / 2.0));
-        let own = PaintMatrix::from_transform(resolved.transform(), transform_origin);
+        let mut own = PaintMatrix::from_transform(resolved.transform(), transform_origin);
+        // 循环动画叠加在声明变换之外：先应用元素自己的缩放/旋转，再绕同一
+        // 原点追加循环旋转；脉冲只乘元素自身不透明度。两者都只改绘制载荷，
+        // 矩形、裁剪、命中与辅助功能边界读取上面已确定的稳定几何。
+        if let Some(frame) = self.motion.loop_frame(resolved.animation(), self.env) {
+            if let Some(rotation) = frame.rotation() {
+                own = own.then(PaintMatrix::from_transform(rotation, transform_origin));
+            }
+            resolved = resolved.with_opacity(resolved.opacity() * frame.opacity());
+        }
         let world = ancestor
             .then(own)
             .then(PaintMatrix::translate(translation.x, translation.y));

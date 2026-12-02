@@ -1,8 +1,14 @@
-//! 绘制变换与 paint 过渡的类型化取值。
+//! 绘制变换、paint 过渡与循环动画的类型化取值。
 //!
-//! 两者都只影响绘制：布局、命中测试、焦点显露与辅助功能边界读取稳定几何，
+//! 三者都只影响绘制：布局、命中测试、焦点显露与辅助功能边界读取稳定几何，
 //! 不读取这里的值。数值用定点整数存储，快照与生成代码不出现 `f32`；场景在
 //! 绘制阶段把平移、缩放与旋转合成到当前元素的绘制变换上。
+//!
+//! 循环动画是封闭集合，只有旋转与不透明度两种效果；采样是注入时钟的纯函数，
+//! 相同的时间读数产生相同的帧。系统减少动态或高对比度由场景决定是否采样，
+//! 这里不读取任何宿主状态。
+
+use std::time::Duration;
 
 use crate::token::{MotionDurationToken, MotionEasingToken};
 
@@ -179,9 +185,93 @@ impl Transition {
     }
 }
 
+/// 循环绘制动画的封闭集合。
+///
+/// 动画只改绘制：旋转作用在元素自身的绘制变换上，脉冲只改元素自身的不透明度。
+/// 矩阵、命中与辅助功能边界始终读取稳定几何。场景在减少动态或高对比度下
+/// 不采样循环帧，直接使用静止值。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum LoopAnimation {
+    /// 不循环；静止值。
+    #[default]
+    None,
+    /// 绕元素边框盒中心匀速旋转；每秒一圈。
+    Spin,
+    /// 不透明度在 1 与 0.5 之间按余弦往复；每次往复 1.6 秒。
+    Pulse,
+}
+
+/// 循环动画在某个时钟读数上的绘制值。
+///
+/// `rotation` 是叠加在元素声明变换之上的附加旋转；`opacity` 是乘到元素
+/// 自身不透明度上的系数（0–1）。静止帧两者都不改变目标值。
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct LoopFrame {
+    rotation: Option<PaintTransform>,
+    opacity: f32,
+}
+
+impl LoopFrame {
+    /// 静止帧：无附加旋转，不透明度系数为 1。
+    pub const STATIC: Self = Self {
+        rotation: None,
+        opacity: 1.0,
+    };
+
+    /// 附加的绘制旋转；`None` 表示只有元素的声明变换。
+    pub const fn rotation(self) -> Option<PaintTransform> {
+        self.rotation
+    }
+
+    /// 不透明度系数；与元素自身不透明度相乘。
+    pub const fn opacity(self) -> f32 {
+        self.opacity
+    }
+}
+
+impl LoopAnimation {
+    /// 旋转一圈的时长。
+    pub const SPIN_PERIOD: Duration = Duration::from_millis(1_000);
+    /// 脉冲往复一次的时长。
+    pub const PULSE_PERIOD: Duration = Duration::from_millis(1_600);
+
+    /// 是否是需要持续帧调度的循环。
+    pub const fn is_running(self) -> bool {
+        !matches!(self, Self::None)
+    }
+
+    /// 按注入时钟的读数采样一帧。
+    ///
+    /// 时长按各自的周期取模：时钟回退或跨越大间隔都不会 panic；同一读数
+    /// 总是产生同一帧。
+    pub fn sample(self, elapsed: Duration) -> LoopFrame {
+        match self {
+            Self::None => LoopFrame::STATIC,
+            Self::Spin => {
+                let period = Self::SPIN_PERIOD.as_millis();
+                let offset = elapsed.as_millis() % period;
+                let degrees = (offset as f64 / period as f64 * 360.0) as f32;
+                LoopFrame {
+                    rotation: Some(PaintTransform::rotate(degrees)),
+                    opacity: 1.0,
+                }
+            }
+            Self::Pulse => {
+                let period = Self::PULSE_PERIOD.as_millis();
+                let offset = elapsed.as_millis() % period;
+                let progress = (offset as f64 / period as f64 * std::f64::consts::TAU) as f32;
+                LoopFrame {
+                    rotation: None,
+                    opacity: 0.75 + 0.25 * progress.cos(),
+                }
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{PaintTransform, Transition};
+    use super::{LoopAnimation, LoopFrame, PaintTransform, Transition};
     use crate::token::{MotionDurationToken, MotionEasingToken};
 
     #[test]
@@ -224,5 +314,51 @@ mod tests {
         assert_eq!(transition.easing(), MotionEasingToken::Decelerate);
         assert_eq!(Transition::NORMAL.duration(), MotionDurationToken::Normal);
         assert_eq!(Transition::NORMAL.easing(), MotionEasingToken::Standard);
+    }
+
+    #[test]
+    fn spin_samples_a_full_turn_per_period_and_wraps() {
+        let spin = LoopAnimation::Spin;
+        assert!(spin.is_running());
+        let quarter = spin.sample(std::time::Duration::from_millis(250));
+        assert_eq!(
+            quarter.rotation(),
+            Some(PaintTransform::rotate(90.0)),
+            "a quarter of the period is a quarter turn"
+        );
+        assert_eq!(quarter.opacity(), 1.0);
+        let half = spin.sample(std::time::Duration::from_millis(500));
+        assert_eq!(half.rotation(), Some(PaintTransform::rotate(180.0)));
+        let full = spin.sample(LoopAnimation::SPIN_PERIOD);
+        assert_eq!(
+            full.rotation(),
+            Some(PaintTransform::rotate(0.0)),
+            "a full period is the identity rotation"
+        );
+        let wrapped = spin.sample(std::time::Duration::from_millis(1_250));
+        assert_eq!(wrapped.rotation(), Some(PaintTransform::rotate(90.0)));
+    }
+
+    #[test]
+    fn pulse_oscillates_between_full_and_half_opacity() {
+        let pulse = LoopAnimation::Pulse;
+        let start = pulse.sample(std::time::Duration::ZERO);
+        assert_eq!(start.rotation(), None);
+        assert_eq!(start.opacity(), 1.0);
+        let middle = pulse.sample(std::time::Duration::from_millis(800));
+        assert!((middle.opacity() - 0.5).abs() < 0.001, "{middle:?}");
+        let end = pulse.sample(LoopAnimation::PULSE_PERIOD);
+        assert!((end.opacity() - 1.0).abs() < 0.001);
+    }
+
+    #[test]
+    fn no_animation_samples_the_static_frame() {
+        assert!(!LoopAnimation::None.is_running());
+        assert_eq!(
+            LoopAnimation::None.sample(LoopAnimation::SPIN_PERIOD),
+            LoopFrame::STATIC
+        );
+        assert_eq!(LoopFrame::STATIC.rotation(), None);
+        assert_eq!(LoopFrame::STATIC.opacity(), 1.0);
     }
 }

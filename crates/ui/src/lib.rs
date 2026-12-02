@@ -13,6 +13,7 @@
 #![doc(hidden)]
 
 mod disclosure;
+mod feedback;
 mod props;
 mod slider;
 mod tabs;
@@ -36,6 +37,13 @@ pub use slider::{
     SliderOptions, SliderOrientation, SliderValue,
 };
 pub use tabs::{TabEntry, Tabs, TabsHandler, TabsOptions, TabsSelection};
+
+pub use feedback::{
+    Avatar, AvatarFit, AvatarOptions, AvatarSize, Badge, BadgeContent, BadgeOptions, BadgeTone,
+    CountProp, NumberProp, Progress, ProgressOptions, ProgressSize, ProgressTone, ProgressValue,
+    Separator, SeparatorOptions, SeparatorOrientation, Skeleton, SkeletonOptions, SkeletonShape,
+    Spinner, SpinnerOptions, SpinnerSize, SpinnerTone,
+};
 pub use zenui_behavior as behavior;
 
 mod popover;

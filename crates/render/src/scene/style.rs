@@ -16,9 +16,10 @@ use zenui_style::theme::Theme;
 use zenui_style::token::{CubicBezier, LineHeight, RadiusValue, TokenId, TokenValue};
 use zenui_style::{
     AlignSelf, BorderStyle, Breakpoint, Color, Condition, ContainerType, Cursor, Direction,
-    Display, GridAutoFlow, GridSpan, GridTemplate, GridTrack, ImageAlignX, ImageAlignY, ObjectFit,
-    Overflow, OverflowWrap, PaintTransform, Position, Property, StyleDeclaration, StyleOrigin,
-    StyleValue, TextAlign, TextDecoration, TextOverflow, TextWrapMode, WordBreak,
+    Display, GridAutoFlow, GridSpan, GridTemplate, GridTrack, ImageAlignX, ImageAlignY, Length,
+    LoopAnimation, ObjectFit, Overflow, OverflowWrap, PaintTransform, Position, Property,
+    StyleDeclaration, StyleOrigin, StyleValue, TextAlign, TextDecoration, TextOverflow,
+    TextWrapMode, WordBreak,
 };
 
 use crate::SceneError;
@@ -109,6 +110,8 @@ pub struct ResolvedStyle {
     transform: PaintTransform,
     /// 声明并解析后的 paint 过渡；`None` 表示直接跳到目标值。
     transition: Option<PaintTransition>,
+    /// 声明的循环绘制动画；静止值表示不循环。
+    animation: LoopAnimation,
     /// 元素是否声明为尺寸条件的查询容器。
     container: Option<ContainerType>,
     text: text::TextStyle,
@@ -298,6 +301,7 @@ impl ResolvedStyle {
             shadow: None,
             transform: PaintTransform::IDENTITY,
             transition: None,
+            animation: LoopAnimation::None,
             container: None,
             text: text::TextStyle::DEFAULT,
         }
@@ -397,6 +401,13 @@ impl ResolvedStyle {
     /// 声明并解析后的 paint 过渡；`None` 表示绘制属性变化直接跳到最终值。
     pub const fn transition(self) -> Option<PaintTransition> {
         self.transition
+    }
+
+    /// 声明的循环绘制动画；静止值表示不循环。
+    ///
+    /// 是否实际采样由场景环境决定：减少动态与高对比度下直接使用静止值。
+    pub const fn animation(self) -> LoopAnimation {
+        self.animation
     }
 
     /// 覆盖不透明度；overlay 进出场把整体透明度乘到每个元素上。
@@ -757,12 +768,23 @@ pub(super) fn resolve_style(
     // 因此要等这里缩放之后再解析。
     resolved.text.size *= f32::from(text_scale_percent) / 100.0;
     if let Some(width) = width {
-        style.size.width = length(width.resolve(resolved.text.size));
+        style.size.width = extent_dimension(width, resolved.text.size);
     }
     if let Some(height) = height {
-        style.size.height = length(height.resolve(resolved.text.size));
+        style.size.height = extent_dimension(height, resolved.text.size);
     }
     Ok((style, resolved, cursor))
+}
+
+/// 动态宽度/高度的 Taffy 尺寸：百分比相对包含块，其余单位解析成逻辑点。
+///
+/// `Length::resolve` 对百分比返回 0，因此百分比必须在布局入口单独映射，
+/// 不能先经过逻辑点换算。
+fn extent_dimension(extent: Length, font_size: f32) -> taffy::prelude::Dimension {
+    match extent.percent_value() {
+        Some(percent_value) => percent(percent_value / 100.0),
+        None => length(extent.resolve(font_size)),
+    }
 }
 
 /// 把一条声明里的 token 引用换成主题给出的具体值。
@@ -967,6 +989,9 @@ fn apply_declaration(
         }
         (Property::JustifyContent, StyleValue::SpaceBetween) => {
             style.justify_content = JustifyContent::SPACE_BETWEEN;
+        }
+        (Property::JustifyContent, StyleValue::Center) => {
+            style.justify_content = JustifyContent::CENTER;
         }
         (Property::Width, StyleValue::FullWidth) => {
             style.size.width = percent(1.0);
@@ -1184,6 +1209,9 @@ fn apply_declaration(
                     token: missing.token(),
                 })?;
             resolved.transition = (duration > 0).then(|| PaintTransition::new(duration, easing));
+        }
+        (Property::Animation, StyleValue::Animation(animation)) => {
+            resolved.animation = animation;
         }
         (Property::Container, StyleValue::Container(container)) => {
             resolved.container = Some(container);

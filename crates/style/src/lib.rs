@@ -35,7 +35,7 @@ pub mod vocabulary;
 
 pub use class::{ClassError, MAX_GRID_TRACK_COUNT, MAX_LINE_CLAMP, parse_class_literal};
 pub use cursor::Cursor;
-pub use motion::{PaintTransform, Transition};
+pub use motion::{LoopAnimation, LoopFrame, PaintTransform, Transition};
 
 use crate::token::{ColorToken, LineHeight, RadiusValue, ShadowValue, TokenId};
 
@@ -220,6 +220,11 @@ pub enum Property {
     ///
     /// 过渡本身不是绘制值，只允许基础声明；未声明过渡的元素直接跳到最终值。
     Transition,
+    /// 循环绘制动画：旋转或脉冲。
+    ///
+    /// 动画只改绘制变换与不透明度，不改变布局、命中或辅助功能几何；取值是
+    /// 封闭集合 [`LoopAnimation`]。与 [`Self::Transition`] 一样只允许基础声明。
+    Animation,
 }
 
 impl Property {
@@ -860,9 +865,11 @@ pub enum LengthUnit {
     Points,
     /// 相对元素字号的倍数。
     Em,
+    /// 相对包含块尺寸的百分比，取值 0–100；只在宽度与高度上有意义。
+    Percent,
 }
 
-/// 动态长度；以 1/64 逻辑点定点存储，快照不出现 `f32`。
+/// 动态长度；以 1/64 单位定点存储，快照不出现 `f32`。
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct Length {
     value: i32,
@@ -880,6 +887,19 @@ impl Length {
         Self::scaled(value, LengthUnit::Em)
     }
 
+    /// 相对包含块宽/高的百分比；非有限值按 0 处理，超出范围夹到 0–100。
+    ///
+    /// 百分比只用于宽度与高度：布局按包含块尺寸解析；其它消费方没有包含块
+    /// 可参照，[`Length::resolve`] 对百分比返回 0。
+    pub fn percent(value: f32) -> Self {
+        let clamped = if value.is_finite() {
+            value.clamp(0.0, 100.0)
+        } else {
+            0.0
+        };
+        Self::scaled(clamped, LengthUnit::Percent)
+    }
+
     fn scaled(value: f32, unit: LengthUnit) -> Self {
         let fixed = if value.is_finite() {
             (value * 64.0).round() as i32
@@ -889,12 +909,12 @@ impl Length {
         Self::from_fixed(fixed, unit)
     }
 
-    /// 用 1/64 逻辑点定点值构造，生成的代码与快照共用这个表示。
+    /// 用 1/64 单位定点值构造，生成的代码与快照共用这个表示。
     pub const fn from_fixed(value: i32, unit: LengthUnit) -> Self {
         Self { value, unit }
     }
 
-    /// 1/64 逻辑点定点值。
+    /// 1/64 单位的定点值：逻辑点、em 或百分比。
     pub const fn fixed(self) -> i32 {
         self.value
     }
@@ -904,12 +924,18 @@ impl Length {
         self.unit
     }
 
-    /// 解析成逻辑点；`em` 按给定字号换算。
+    /// 百分比数值；其它单位返回 `None`。
+    pub fn percent_value(self) -> Option<f32> {
+        (self.unit == LengthUnit::Percent).then(|| self.value as f32 / 64.0)
+    }
+
+    /// 解析成逻辑点；`em` 按给定字号换算，百分比没有逻辑点等价物，返回 0。
     pub fn resolve(self, font_size: f32) -> f32 {
         let points = self.value as f32 / 64.0;
         match self.unit {
             LengthUnit::Points => points,
             LengthUnit::Em => points * font_size,
+            LengthUnit::Percent => 0.0,
         }
     }
 }
@@ -974,6 +1000,8 @@ pub enum StyleValue {
     CenterItems,
     /// 主轴两端对齐。
     SpaceBetween,
+    /// 主轴居中。
+    Center,
     /// 占满可用宽度。
     FullWidth,
     /// 占满可用高度。
@@ -1040,6 +1068,8 @@ pub enum StyleValue {
     Transform(PaintTransform),
     /// paint 过渡的时长与曲线。
     Transition(Transition),
+    /// 循环绘制动画。
+    Animation(LoopAnimation),
 }
 
 /// 一条已解析的 class 声明。
