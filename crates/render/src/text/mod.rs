@@ -1,5 +1,10 @@
 //! Parley 文本整形、测量与 caret/selection 几何。
 
+mod color;
+
+pub use color::ColorGlyphFormat;
+pub(crate) use color::{ColorGlyphCapabilities, classify as classify_color_glyphs};
+
 use std::borrow::Cow;
 use std::collections::HashMap;
 use std::sync::Arc;

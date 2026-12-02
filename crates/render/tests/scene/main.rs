@@ -5,6 +5,7 @@
 
 #![allow(dead_code, unused_braces)]
 
+mod color_glyphs;
 mod cursor;
 mod damage;
 mod grid;

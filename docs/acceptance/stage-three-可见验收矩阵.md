@@ -39,6 +39,7 @@ CI 通过、隐藏 smoke 或 renderer 测试都不能单独升级为 A 级证据
 | 3 | 拖放 | [stage-three 文件拖放验收](stage-three-文件拖放-验收.md) | A | 已记录 |
 | 3 | 多窗口 | [stage-three 多窗口验收](stage-three-多窗口-验收.md) | A | 已记录 |
 | 3 | 系统偏好 / 高对比度 / 文本缩放 | [系统偏好](stage-three-系统偏好-验收.md)、[高对比度](stage-three-高对比度-验收.md)、[文本缩放](stage-three-文本缩放-验收.md) | A | 已记录 |
+| 3 | 彩色字形 / Emoji | [stage-three 彩色字形与 Emoji 验收](stage-three-彩色字形-验收.md) | A | 已记录（100%，应用交付的合成 COLR 字体；真实系统 Emoji 字体组合待人工） |
 | 3 | checkbox / submit | [stage-two 验收](stage-two-验收.md)、`crates/zenui/tests/app_flow/submit.rs` | A / C | 可见 Todo 运行已覆盖 checkbox；本轮 submit 计数由 headless 测试固定 |
 | 3 | Delivery | [stage-three 会话验收](stage-three-会话-验收.md)、[stage-three 长运行验收](stage-three-长运行-验收.md) | A | 已记录（任务交付与长跑） |
 | 4 | 100% / 150% 滚动 | [stage-three 宿主滚动验收](stage-three-宿主滚动-验收.md)、[滚动总验收](stage-three-滚动总验收.md) | A | 已记录 |

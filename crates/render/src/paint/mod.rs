@@ -35,7 +35,7 @@ pub(crate) fn encode(
     palette: RenderPalette,
     target: &mut vello_gpu::Scene,
     resources: &mut vello_gpu::Resources,
-) -> Result<(), RenderError> {
+) -> Result<u64, RenderError> {
     // 目标尺寸已经是物理像素；`physical_rect` 才把逻辑坐标乘以 scale。
     let viewport_clip = KurboRect::new(
         0.0,
@@ -43,6 +43,7 @@ pub(crate) fn encode(
         f64::from(target.width()),
         f64::from(target.height()),
     );
+    let mut glyph_fallbacks = 0;
     for item in &frame.items {
         // 裁剪在场景坐标中保持稳定；绘制变换只作用于内容本身。
         let clip = physical_rect(item.clip, scale);
@@ -51,7 +52,14 @@ pub(crate) fn encode(
             target.push_clip_rect(&clip);
         }
         set_item_transform(target, item, scale);
-        paint_item(target, item, palette, resources)?;
+        paint_item(
+            target,
+            item,
+            palette,
+            resources,
+            &mut glyph_fallbacks,
+            glyph_scale(item, scale),
+        )?;
         target.reset_transform();
         if clipped {
             target.pop_clip();
@@ -84,7 +92,16 @@ pub(crate) fn encode(
         paint_scrollbar(target, *bar, scale, palette);
         target.pop_clip();
     }
-    Ok(())
+    Ok(glyph_fallbacks)
+}
+
+/// glifo 会把无斜切的等比正缩放吸收进字号；彩色字形的能力判断使用同一
+/// 个有效字号，图集上限与位图选择才不会在 DPI 缩放下错位。
+fn glyph_scale(item: &PaintItem, window_scale: f32) -> f32 {
+    let [a, b, c, d, _, _] = item.transform.components();
+    let uniform =
+        a > 0.0 && (a - d).abs() < f32::EPSILON && b.abs() < f32::EPSILON && c.abs() < f32::EPSILON;
+    if uniform { a * window_scale } else { 1.0 }
 }
 
 fn paint_item(
@@ -92,6 +109,8 @@ fn paint_item(
     item: &PaintItem,
     palette: RenderPalette,
     resources: &mut vello_gpu::Resources,
+    glyph_fallbacks: &mut u64,
+    glyph_scale: f32,
 ) -> Result<(), RenderError> {
     let element = &item.element;
     let rect = logical_rect(element.rect);
@@ -127,7 +146,7 @@ fn paint_item(
         let paint = text_paint(element, style, palette);
         target.set_paint(color(with_opacity(paint, style.opacity())));
         for run in &element.text {
-            glyphs(target, resources, run)?;
+            glyphs(target, resources, run, glyph_fallbacks, glyph_scale);
         }
     }
     Ok(())
@@ -531,25 +550,109 @@ fn intersect_rect(left: Rect, right: Rect) -> Rect {
     Rect::new(x, y, (right_edge - x).max(0.0), (bottom - y).max(0.0))
 }
 
+/// 绘制一个字形 run，并把无法绘制的字形替换成确定性标记。
+///
+/// 单色 run 先整条绘制；失败时 glifo 已画出其余字形，这里只给第一个被跳过
+/// 的字形补标记。彩色 run 逐字形绘制：只有这样才能区分“该字形没有可绘制
+/// 表示”与“其余字形正常”，既不整帧失败，也不把可绘制字形重绘一遍。COLR
+/// 与位图分支的保存/恢复由 glifo 负责，当前文本色在每次调用后保持不变。
+///
+/// 彩色 run 开启 glifo 的字形图集：COLR 与 PNG 位图在其中按
+/// 字体身份、字号、variation、上下文颜色与位图格式缓存，图集属于当前
+/// [`vello_gpu::Resources`]，因此设备代际天然隔离。Vello GPU 不支持直接
+/// 绘制 `Pixmap`；PNG 位图必须经过图集，超出图集字号上限或只有不支持的
+/// 原始位图且无轮廓的字形使用替换标记。
 fn glyphs(
     target: &mut vello_gpu::Scene,
     resources: &mut vello_gpu::Resources,
     run: &TextRun,
-) -> Result<(), RenderError> {
-    let glyphs = run.glyphs().iter().map(|glyph| glifo::Glyph {
+    glyph_fallbacks: &mut u64,
+    glyph_scale: f32,
+) {
+    let positioned = |glyph: &crate::scene::PositionedGlyph| glifo::Glyph {
         id: glyph.id,
         x: glyph.x,
         y: glyph.y,
-    });
+    };
+    let format = run.color_glyph_format();
+    if format == crate::ColorGlyphFormat::Monochrome {
+        let glyphs = run.glyphs().iter().map(positioned);
+        if let Err(error) = fill_glyphs(target, resources, run, glyphs, false) {
+            if let Some(glyph) = run.glyphs().get(error.first_skipped.index) {
+                paint_glyph_fallback(target, run, *glyph);
+            }
+            *glyph_fallbacks += error.skipped_count as u64;
+        }
+        return;
+    }
+    let capabilities =
+        crate::text::ColorGlyphCapabilities::new(run.font(), run.font_size() * glyph_scale);
+    for glyph in run.glyphs() {
+        if let Some(capabilities) = capabilities.as_ref()
+            && capabilities.replace_with_marker(glyph.id)
+        {
+            paint_glyph_fallback(target, run, *glyph);
+            *glyph_fallbacks += 1;
+            continue;
+        }
+        let single = std::iter::once(positioned(glyph));
+        if fill_glyphs(target, resources, run, single, true).is_err() {
+            paint_glyph_fallback(target, run, *glyph);
+            *glyph_fallbacks += 1;
+        }
+    }
+}
+
+fn fill_glyphs<Glyphs>(
+    target: &mut vello_gpu::Scene,
+    resources: &mut vello_gpu::Resources,
+    run: &TextRun,
+    glyphs: Glyphs,
+    atlas_cache: bool,
+) -> Result<(), glifo::GlyphRenderError>
+where
+    Glyphs: Iterator<Item = glifo::Glyph> + Clone,
+{
     target
         .glyph_run(resources, run.font())
         .font_size(run.font_size())
         .normalized_coords(run.normalized_coords())
-        .atlas_cache(false)
+        .atlas_cache(atlas_cache)
         .fill_glyphs(glyphs)
-        .map_err(|error| RenderError::Render {
-            message: error.to_string(),
-        })
+}
+
+/// 字形没有任何可绘制表示时的替换标记。
+///
+/// 标记占字形前进宽度的大部分、位于基线上方的 em 盒内：一个描边矩形加一条
+/// 对角线。它使用当前文本色与不透明度，因此禁用、深色主题与 selection 上的
+/// 对比度与其他文本一致；几何只用于绘制，不进入 caret、命中或 UIA。
+fn paint_glyph_fallback(
+    target: &mut vello_gpu::Scene,
+    run: &TextRun,
+    glyph: crate::scene::PositionedGlyph,
+) {
+    let size = run.font_size().max(1.0);
+    let advance = glyph.advance.max(size * 0.25);
+    let inset = (advance * 0.12).min(size * 0.12);
+    let left = glyph.x + inset;
+    let right = glyph.x + advance - inset;
+    let top = run.baseline() - size * 0.72;
+    let bottom = run.baseline() + size * 0.12;
+    if right <= left || bottom <= top {
+        return;
+    }
+    let rect = KurboRect::new(
+        f64::from(left),
+        f64::from(top),
+        f64::from(right),
+        f64::from(bottom),
+    );
+    target.set_stroke(Stroke::new(f64::from((size * 0.08).clamp(1.0, 2.0))));
+    target.stroke_rect(&rect);
+    let mut diagonal = BezPath::new();
+    diagonal.move_to((rect.x0, rect.y1));
+    diagonal.line_to((rect.x1, rect.y0));
+    target.stroke_path(&diagonal);
 }
 
 fn fill(target: &mut vello_gpu::Scene, rect: KurboRect, paint: [u8; 4]) {

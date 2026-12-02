@@ -10,12 +10,13 @@
 //! 不改变快照或 Node ID。重复构建复用 [`SceneCache`] 的文本 layout 与保留
 //! 布局；场景不持有闭包、平台句柄或第二棵可修改界面树，也不读取运行时内部。
 //!
-//! 本 crate 只依赖 `zenui-presentation` 与 `zenui-style`；Taffy、Parley、glifo
-//! 与 vello_gpu 只在这里接入，`wgpu` 由设备层与宿主 surface 共用。它不依赖
+//! 本 crate 只依赖 `zenui-presentation` 与 `zenui-style`；Taffy、Parley、glifo、
+//! skrifa 与 vello_gpu 只在这里接入，`wgpu` 由设备层与宿主 surface 共用。它不依赖
 //! runtime、host、windows 或 facade；`scene` 是替换渲染后端的 seam。
 //!
-//! 模块按职责拆分：`layout` 是 Taffy 布局与几何，`text` 是整形与测量，
-//! `assets` 是应用文本资产，`scene` 是场景构建、层叠顺序、overlay 放置与
+//! 模块按职责拆分：`layout` 是 Taffy 布局与几何，`text` 是整形、测量与彩色
+//! 字形格式识别，`assets` 是应用文本资产，`scene` 是场景构建、层叠顺序、
+//! overlay 放置与
 //! 交互环境，`paint` 是绘制入口与滚动条几何，`gpu` 是 wgpu/vello 设备与
 //! 渲染器。公共类型在 crate 根 re-export；`gpu` 是唯一公开子模块。
 //!
@@ -62,6 +63,7 @@ pub use scene::{
     SceneKey, SceneLayer, SceneRowBand, ScrollAxis, ScrollContainer, ScrollOffset, Shadow, TextRun,
     Ticker, Visual,
 };
+pub use text::ColorGlyphFormat;
 pub use wgpu;
 pub use zenui_style::theme::Theme;
 pub use zenui_style::{Cursor, Direction};

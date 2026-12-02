@@ -379,7 +379,7 @@ impl GpuRenderer {
         target: &TextureView,
         encoder: &mut CommandEncoder,
     ) -> Result<PaintStats, RenderError> {
-        let stats = paint.prepare(scene);
+        let mut stats = paint.prepare(scene);
         let frame = paint.frame().ok_or_else(|| RenderError::Render {
             message: String::from("the paint cache has no prepared frame"),
         })?;
@@ -387,13 +387,14 @@ impl GpuRenderer {
         // 绑定只包含本帧实际绘制的图像；占位与不可见元素不上传纹理。
         let bindings = self.sync_image_textures(frame)?;
         let mut vello_scene = vello_gpu::Scene::new(self.config.width, self.config.height);
-        crate::paint::encode(
+        let glyph_fallbacks = crate::paint::encode(
             frame,
             scene.viewport().scale(),
             palette,
             &mut vello_scene,
             &mut self.resources,
         )?;
+        stats.set_glyph_fallbacks(glyph_fallbacks);
         let mut options = RenderOptions::default();
         options.target_init = TargetInit::Clear(ClearSettings::Viewport {
             color: crate::paint::color(palette.background),

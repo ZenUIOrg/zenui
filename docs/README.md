@@ -50,6 +50,7 @@
 - [视图语法参考](reference/视图语法参考.md)：`view!` 的标签、属性、事件、数据位与条件语法。
 - [布局参考](reference/布局参考.md)：flex、二维网格、尺寸与约束、绝对定位、包含块与 aspect-ratio 的当前行为。
 - [文本排版参考](reference/文本排版参考.md)：truncate、line-clamp、装饰线、字距与断行规则，以及 caret/selection/UIA 的显示映射。
+- [彩色字形与 Emoji](reference/彩色字形与Emoji.md)：COLR/CPAL 与 CBDT/CBLC 的格式识别、应用交付字体、显式替换、缓存身份与 UIA 边界。
 - [方向与 RTL](reference/方向与RTL.md)：方向环境、逻辑对齐、文本镜像、滚动条侧、锚点 side 与方向性图标规则。
 - [区域设置与格式化](reference/区域设置与格式化.md)：locale 表、标签回退、日期/时间模式、数字分组与解析、周起始、固定偏移与显式错误。
 - [图标](reference/图标.md)：`icon` 叶节点、内建矢量图标集、尺寸/颜色/描边、RTL 镜像、自定义注册与辅助功能语义。

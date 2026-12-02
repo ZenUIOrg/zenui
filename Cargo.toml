@@ -57,12 +57,15 @@ zenui-view = { path = "crates/view" }
 zenui-windows = { path = "crates/windows" }
 
 glifo = "=0.5.0"
+# 与 parley/glifo 使用的版本相同；render 直接读取颜色与轮廓表能力，
+# 不引入新的依赖图节点。
+skrifa = "=0.49.0"
 parley = { version = "=0.13.0", features = ["complex-scripts"] }
 parley_engine = { version = "=0.13.0", features = ["complex-scripts"] }
 pollster = "=0.4.0"
 taffy = "=0.15.1"
-# 探针只使用 CPU 光栅与 glyph run；关闭默认的 png feature，避免把图像
-# 解码链带进主锁文件。
+# 探针只使用 CPU 光栅与 glyph run；默认的 png feature 保持关闭。生产
+# 文本路径通过 glifo 的 png feature 解码 CBDT/CBLC 位图字形（见 zenui-render）。
 vello_cpu = { version = "=0.4.0", default-features = false, features = [
     "std",
     "text",

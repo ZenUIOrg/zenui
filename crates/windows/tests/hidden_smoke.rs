@@ -28,7 +28,8 @@ use zenui_behavior::popup::{FocusRestore, PopupConfig, PopupEvent, PopupStack, P
 use zenui_macro::{component, view};
 use zenui_runtime::prelude::*;
 
-use zenui_render::{DecorationKind, Point, SceneElement, Visual};
+use zenui_render::{DecorationKind, FontAsset, Point, SceneElement, TextAssets, Visual};
+use zenui_test_support::COLOR_EMOJI_COLR;
 use zenui_windows::accessibility::ControlType;
 use zenui_windows::{Host, HostConfig, HostError, SystemPreferences};
 
@@ -417,6 +418,59 @@ fn a_hidden_window_configures_a_surface_and_reads_back_a_frame() {
         distinct.len() > 3,
         "the frame contains control and text pixels, got {distinct:?}"
     );
+}
+
+fn open_color_glyph_host() -> Host {
+    let mut runtime = zenui::Runtime::new();
+    runtime
+        .declare_windows(|catalog| {
+            catalog.window(
+                zenui::WindowSpec::new(MAIN).primary().sized(320, 160),
+                |_| {
+                    let value = signal(String::from("A\u{1F600}"));
+                    view! {
+                        <view role="main" class="flex-col p-4 gap-2">
+                            <text-input
+                                aria:label="Emoji"
+                                value={value}
+                                on:input={move |next: String| value.set(next)}
+                            />
+                            <text aria:label="Banner" class="text-2xl">"A\u{1F600}"</text>
+                        </view>
+                    }
+                },
+            )?;
+            Ok(())
+        })
+        .expect("declare the color glyph window");
+    let assets = TextAssets::new("ZenUI Color Colr").with_font(FontAsset::new(COLOR_EMOJI_COLR));
+    Host::open(runtime, HostConfig::hidden().with_text_assets(assets))
+        .expect("open the color glyph host")
+}
+
+#[test]
+fn app_delivered_color_glyphs_render_in_the_real_host() {
+    let mut host = open_color_glyph_host();
+    let frame = host.read_frame(MAIN).expect("read the color frame");
+    let distinct: BTreeSet<[u8; 4]> = frame.pixels().as_chunks::<4>().0.iter().copied().collect();
+    assert!(
+        distinct.contains(&[0, 0, 255, 255]),
+        "the red COLR layer reaches the real surface, got {distinct:?}"
+    );
+    assert!(
+        distinct.contains(&[0, 255, 0, 255]),
+        "the green COLR layer reaches the real surface"
+    );
+    let tree = host.accessibility_tree(MAIN).expect("published tree");
+    let node = tree.find_name("Emoji").expect("the input is exposed");
+    assert_eq!(
+        node.value(),
+        Some("A\u{1F600}"),
+        "UIA publishes the exact scalar text regardless of color glyphs"
+    );
+
+    post_close(&host);
+    host.run().expect("process the close");
 }
 
 #[test]

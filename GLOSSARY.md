@@ -406,8 +406,12 @@ GPU 层的一张目标纹理及其格式与物理像素尺寸；窗口呈现时�
 _Avoid_: surface (when meaning the texture target)
 
 **Text run**:
-场景中同一字体、字号与 shaping 结果的一段文本，携带绝对字形位置；不是平台文本句柄。
+场景中同一字体、字号与 shaping 结果的一段文本，携带绝对字形位置与字体声明的 `ColorGlyphFormat`；不是平台文本句柄。
 _Avoid_: glyph line, paragraph
+
+**Color glyph format**:
+文本 run 的字体表目录报告的彩色表示：`Colr`（COLR/CPAL）、`Bitmap`（CBDT/CBLC 或 sbix）或 `Monochrome`。它只决定绘制来源，不改变整形、caret、selection 或 UIA 偏移；没有可绘制表示的字形画替换标记（[彩色字形与 Emoji](docs/reference/彩色字形与Emoji.md)）。
+_Avoid_: emoji font flag, glyph version
 
 **Surface**:
 一个顶层窗口的呈现目标；随窗口尺寸、DPI 或设备代际变化重建。
