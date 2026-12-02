@@ -1,9 +1,10 @@
 //! 工作区维护命令。
 //!
-//! `size-report` 读取 `cargo metadata` 与成员目录，报告生产文件行数热点与
-//! 顶层集成测试目标数；`check-architecture` 校验依赖边、unsafe 边界、文件与
-//! 测试目标预算，并编译一个只依赖公共 facade 的最小 consumer；`check-docs`
-//! 校验文档链接、索引、ADR/验收元数据、证据引用、架构表与注释引用。
+//! `size-report` 读取 `cargo metadata` 与成员目录，报告生产文件行数热点、
+//! 按层分配的顶层集成测试目标与上限；`check-architecture` 校验依赖边、
+//! unsafe 边界、文件与分层测试目标预算，并编译一个只依赖公共 facade 的最小
+//! consumer；`check-docs` 校验文档链接、索引、ADR/验收元数据、证据引用、
+//! 架构表与注释引用。
 //!
 //! 所有命令都以构建本 xtask 的 workspace manifest 为准，从任意工作目录运行
 //! 都检查同一张依赖图。本 crate 只依赖 `serde_json`，不依赖任何 SDK crate；

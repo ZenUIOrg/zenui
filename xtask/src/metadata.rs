@@ -16,8 +16,9 @@ pub struct Package {
     pub dependencies: Vec<Dependency>,
 }
 
-/// 一个 Cargo 构建目标；预算只关心它的 `kind`。
+/// 一个 Cargo 构建目标；测试预算按 `name` 核对层分配，`kind` 区分目标类别。
 pub struct Target {
+    pub name: String,
     pub kind: Vec<String>,
 }
 
@@ -155,6 +156,7 @@ pub fn load() -> Result<Workspace, String> {
             .iter()
             .map(|target| {
                 Ok(Target {
+                    name: target["name"].as_str().ok_or("目标缺少 name")?.to_owned(),
                     kind: target["kind"]
                         .as_array()
                         .ok_or("目标缺少 kind")?

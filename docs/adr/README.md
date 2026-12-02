@@ -58,7 +58,7 @@
 | [0054](0054-uia-contract-matrix.md) | UIA 契约矩阵与真实性 | proposed | 2026-12-01 | - |
 | [0055](0055-ui-crate-and-facade.md) | UI crate、facade 与宏根路径 | accepted | 2026-12-01 | supersedes [0032](0032-public-api-tiers.md) |
 | [0056](0056-component-api-conventions.md) | 组件 API 约定 | proposed | 2026-12-01 | - |
-| [0057](0057-test-architecture-and-budgets.md) | 测试架构、预算与确定性验证 | proposed | 2026-12-01 | - |
+| [0057](0057-test-architecture-and-budgets.md) | 测试架构、预算与确定性验证 | accepted | 2026-12-01 | - |
 | [0058](0058-direction-rtl-and-locale.md) | 方向、RTL 与 locale 约定 | proposed | 2026-12-01 | - |
 | [0059](0059-image-content-leaf.md) | 2D 图像内容叶与图像管线 | proposed | 2026-12-01 | - |
 | [0060](0060-grid-and-size-conditions.md) | Grid 布局模式与尺寸条件 | proposed | 2026-12-01 | - |

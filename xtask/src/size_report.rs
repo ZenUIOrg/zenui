@@ -1,4 +1,4 @@
-//! `size-report`：生产文件热点与测试目标计数。
+//! `size-report`：生产文件热点与分层测试目标占用。
 //!
 //! 报告与预算判定使用同一份数据；预算只约束 SDK crate，验证 crate 的大文件
 //! 单独列出，便于审阅但不属于硬上限。
@@ -35,25 +35,12 @@ pub fn run() -> Result<(), String> {
         }
     }
 
-    let test_total: usize = workspace
-        .packages
-        .iter()
-        .map(|package| {
-            package
-                .targets
-                .iter()
-                .filter(|target| target.kind.iter().any(|kind| kind == "test"))
-                .count()
-        })
-        .sum();
-    println!("测试目标：{test_total} 个");
-    for package in &workspace.packages {
-        let count = package
-            .targets
-            .iter()
-            .filter(|target| target.kind.iter().any(|kind| kind == "test"))
-            .count();
-        println!("  {:<18} {count}", package.name);
+    println!(
+        "测试目标：{} 个（按层上限 {}，见下方预算）",
+        report.test_plan.total, report.test_plan.total_limit
+    );
+    for (package, count) in &report.test_targets {
+        println!("  {package:<18} {count}");
     }
 
     println!("预算：");
