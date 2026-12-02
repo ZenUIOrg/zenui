@@ -11,11 +11,12 @@ use zenui_presentation::{
     NodeRef, PresentationSnapshot, SnapshotElement, SnapshotNode, SnapshotSemantics, SnapshotText,
 };
 use zenui_render::{
-    BuiltinIcon, Damage, DecorationKind, GpuContext, GpuRenderer, HighContrastColors, IconCommand,
-    IconPath, IconRegistry, IconShape, InteractionPaths, PaintCache, PaintStats, RenderError,
-    RenderPalette, RenderTargetConfig, Scene, SceneCache, SceneElement, SceneEnv, Viewport, Visual,
-    wgpu,
+    BuiltinIcon, ColorGlyphFormat, Damage, DecorationKind, FontAsset, GpuContext, GpuRenderer,
+    HighContrastColors, IconCommand, IconPath, IconRegistry, IconShape, InteractionPaths,
+    PaintCache, PaintStats, RenderError, RenderPalette, RenderTargetConfig, Scene, SceneCache,
+    SceneElement, SceneEnv, TextAssets, Viewport, Visual, wgpu,
 };
+use zenui_test_support::{COLOR_EMOJI_CBDT, COLOR_EMOJI_COLR, COLOR_EMOJI_UNSUPPORTED, TUFFY};
 
 /// 测试主题的颜色取值：0/255 分量在 Unorm 与 sRGB 目标下写出相同字节。
 ///
@@ -292,6 +293,7 @@ impl Pixels {
     }
 }
 
+#[derive(Clone, Copy)]
 struct RectLike {
     x: f32,
     y: f32,
@@ -2074,5 +2076,584 @@ fn a_paint_transform_moves_pixels_without_moving_geometry() {
         scene.hit_test(zenui_render::Point::new(rect.x + 4.0, rect.bottom() + 4.0)),
         Some(moved.id()),
         "the translated pixels are not hit-testable"
+    );
+}
+
+// ── 彩色字形与 Emoji 回退的离屏像素回归 ──────────────────────────────
+//
+// 夹具是 `zenui-test-support` 里检入的合成字体：COLR 图层的左半红、右半
+// 绿，另有一条 50% alpha 的蓝色竖条；CBDT PNG 左红右绿、中心黄色；
+// Unsupported 字形声明了原始 BGRA 位图但没有轮廓。测试主题把 surface 改成
+// 蓝色，三种颜色互不混淆。
+
+/// 彩色字形用例的测试主题：蓝色 surface。
+fn color_theme() -> Theme {
+    let mut theme = test_theme();
+    theme
+        .set(
+            TokenId::Color(ColorToken::Surface),
+            TokenValue::Color([0, 0, 255, 255]),
+        )
+        .expect("a color value fits a color token");
+    theme
+}
+
+fn color_text_snapshot(text: &str, size: i32) -> (PresentationSnapshot, NodeId) {
+    let id = NodeId::mint(1, NodeRef::new(1, 1).expect("a nonzero generation"));
+    let key = NodeId::mint(1, NodeRef::new(2, 1).expect("a nonzero generation")).presentation_key();
+    let mut styles = parse_class_literal("").expect("registered classes");
+    styles.push(StyleDeclaration::inline(
+        Property::FontSize,
+        StyleValue::Points(size),
+    ));
+    styles.push(StyleDeclaration::inline(
+        Property::Width,
+        StyleValue::Length(px(400.0)),
+    ));
+    let text_node = SnapshotNode::Element(SnapshotElement::new(
+        id,
+        "text",
+        Vec::new(),
+        Cow::Owned(styles),
+        None,
+        SnapshotSemantics::default(),
+        vec![SnapshotNode::Text(SnapshotText::new(key, text.to_owned()))],
+    ));
+    let root = SnapshotNode::Element(SnapshotElement::new(
+        NodeId::mint(1, NodeRef::new(9, 1).expect("a nonzero generation")),
+        "view",
+        Vec::new(),
+        Cow::Owned(parse_class_literal("").expect("registered classes")),
+        None,
+        SnapshotSemantics::default(),
+        vec![text_node],
+    ));
+    (
+        PresentationSnapshot::new(vec![root], None, Appearance::Light, Vec::new(), 1),
+        id,
+    )
+}
+
+fn color_scene(
+    cache: &mut SceneCache,
+    snapshot: &PresentationSnapshot,
+    width: f32,
+    height: f32,
+    scale: f32,
+) -> Scene {
+    Scene::build_cached(
+        snapshot,
+        Viewport::new(width, height, scale).expect("viewport"),
+        &SceneEnv::default().with_theme(color_theme()),
+        &InteractionPaths::default(),
+        cache,
+    )
+    .expect("color scene")
+}
+
+fn fixture_assets(family: &str, font: &[u8]) -> TextAssets {
+    TextAssets::new(family).with_font(FontAsset::new(font))
+}
+
+/// 指定格式 run 的首个字形：绝对 x、基线、前进与字号。
+fn color_glyph(scene: &Scene, id: NodeId, format: ColorGlyphFormat) -> (f32, f32, f32, f32) {
+    let run = scene
+        .node(id)
+        .expect("text element")
+        .text()
+        .iter()
+        .find(|run| run.color_glyph_format() == format)
+        .unwrap_or_else(|| panic!("no {format:?} run"));
+    let glyph = run.glyphs().first().expect("a positioned glyph");
+    (glyph.x, run.baseline(), glyph.advance, run.font_size())
+}
+
+fn scaled(rect: RectLike, scale: f32) -> RectLike {
+    RectLike {
+        x: rect.x * scale,
+        y: rect.y * scale,
+        width: rect.width * scale,
+        height: rect.height * scale,
+    }
+}
+
+/// 字形盒内某一相对位置的小探针。
+fn glyph_probe(x: f32, baseline: f32, size: f32, fx: f32, fy: f32) -> RectLike {
+    RectLike {
+        x: x + fx,
+        y: baseline - size * fy,
+        width: 4.0,
+        height: 4.0,
+    }
+}
+
+fn is_ink(pixel: [u8; 4]) -> bool {
+    pixel[0] < 90 && pixel[1] < 90 && pixel[2] < 90
+}
+
+#[test]
+fn colr_layers_paint_color_and_alpha_at_100_and_150_percent() {
+    let Some(context) = context() else {
+        return;
+    };
+    let format = wgpu::TextureFormat::Bgra8Unorm;
+    let (snapshot, id) = color_text_snapshot("\u{1F600}", 64);
+    let mut cache =
+        SceneCache::with_text_assets(fixture_assets("ZenUI Color Colr", COLOR_EMOJI_COLR))
+            .expect("the COLR fixture registers");
+    for scale in [1.0_f32, 1.5] {
+        let scene = color_scene(&mut cache, &snapshot, 300.0, 160.0, scale);
+        let element = scene.node(id).expect("text element");
+        assert_eq!(
+            element.text()[0].color_glyph_format(),
+            ColorGlyphFormat::Colr
+        );
+        let (x, baseline, advance, size) = color_glyph(&scene, id, ColorGlyphFormat::Colr);
+        let width = (300.0 * scale).round() as u16;
+        let height = (160.0 * scale).round() as u16;
+        let mut renderer = GpuRenderer::new(
+            &context,
+            RenderTargetConfig::new(format, width, height).expect("target config"),
+        );
+        let mut paint = PaintCache::new();
+        let (pixels, stats) = render_records(
+            &context,
+            &mut renderer,
+            &scene,
+            &mut paint,
+            format,
+            width,
+            height,
+        );
+        assert_eq!(stats.glyph_fallbacks(), 0, "COLR glyphs are drawable");
+        let probe = |fx: f32| {
+            scaled(
+                glyph_probe(x + advance * fx - 2.0, baseline, size, 0.0, 0.45),
+                scale,
+            )
+        };
+        assert!(
+            pixels.any_in(probe(0.25), |pixel| pixel == RED_BGRA),
+            "the left COLR layer paints red at {scale}x"
+        );
+        assert!(
+            pixels.any_in(probe(0.75), |pixel| pixel == GREEN_BGRA),
+            "the right COLR layer paints green at {scale}x"
+        );
+        let outside = scaled(
+            RectLike {
+                x: x - 10.0,
+                y: baseline - size * 0.45,
+                width: 4.0,
+                height: 4.0,
+            },
+            scale,
+        );
+        assert!(
+            !pixels.any_in(outside, |pixel| pixel != BLUE_BGRA),
+            "the COLR glyph does not paint left of its advance box at {scale}x"
+        );
+        // 第三层是 50% alpha 的蓝色竖条，横跨红/绿两半；调色板 alpha 必须
+        // 与底层混合，而不是覆盖。
+        let strip = |fx: f32| {
+            scaled(
+                glyph_probe(x + advance * fx - 2.0, baseline, size, 0.0, 0.45),
+                scale,
+            )
+        };
+        assert!(
+            pixels.any_in(strip(0.45), |pixel| {
+                pixel[0] > 80 && pixel[1] < 40 && pixel[2] > 80 && pixel[3] == 255
+            }),
+            "the translucent layer blends over red at {scale}x"
+        );
+        assert!(
+            pixels.any_in(strip(0.55), |pixel| {
+                pixel[0] > 80 && pixel[1] > 80 && pixel[2] < 40 && pixel[3] == 255
+            }),
+            "the translucent layer blends over green at {scale}x"
+        );
+    }
+}
+
+#[test]
+fn cbdt_png_strike_paints_color_pixels() {
+    let Some(context) = context() else {
+        return;
+    };
+    let format = wgpu::TextureFormat::Bgra8Unorm;
+    let (snapshot, id) = color_text_snapshot("\u{1F600}", 32);
+    let mut cache =
+        SceneCache::with_text_assets(fixture_assets("ZenUI Color Cbdt", COLOR_EMOJI_CBDT))
+            .expect("the CBDT fixture registers");
+    let scene = color_scene(&mut cache, &snapshot, 300.0, 160.0, 1.0);
+    let element = scene.node(id).expect("text element");
+    assert_eq!(
+        element.text()[0].color_glyph_format(),
+        ColorGlyphFormat::Bitmap
+    );
+    let (x, baseline, advance, size) = color_glyph(&scene, id, ColorGlyphFormat::Bitmap);
+    let mut renderer = GpuRenderer::new(
+        &context,
+        RenderTargetConfig::new(format, 300, 160).expect("target config"),
+    );
+    let mut paint = PaintCache::new();
+    let (pixels, stats) = render_records(
+        &context,
+        &mut renderer,
+        &scene,
+        &mut paint,
+        format,
+        300,
+        160,
+    );
+    assert_eq!(stats.glyph_fallbacks(), 0);
+    let probe = |fx: f32| glyph_probe(x + advance * fx - 2.0, baseline, size, 0.0, 0.5);
+    assert!(
+        pixels.any_in(probe(0.25), |pixel| pixel == RED_BGRA),
+        "the PNG strike's left half is red"
+    );
+    assert!(
+        pixels.any_in(probe(0.75), |pixel| pixel == GREEN_BGRA),
+        "the PNG strike's right half is green"
+    );
+    // 中心是一块黄色不透明方块，与左右两半和页面底色都不同。
+    const YELLOW_BGRA: [u8; 4] = [0, 255, 255, 255];
+    let center = RectLike {
+        x: x + advance * 0.5 - 2.0,
+        y: baseline - size * 0.5 - 2.0,
+        width: 4.0,
+        height: 4.0,
+    };
+    assert!(
+        pixels.any_in(center, |pixel| pixel == YELLOW_BGRA),
+        "the PNG strike paints its center pixels"
+    );
+}
+
+#[test]
+fn unsupported_color_glyph_paints_a_marker_and_keeps_other_glyphs() {
+    let Some(context) = context() else {
+        return;
+    };
+    let format = wgpu::TextureFormat::Bgra8Unorm;
+    let (snapshot, id) = color_text_snapshot("A\u{1F600}", 64);
+    let mut cache = SceneCache::with_text_assets(fixture_assets(
+        "ZenUI Color Unsupported",
+        COLOR_EMOJI_UNSUPPORTED,
+    ))
+    .expect("the unsupported fixture registers");
+    let scene = color_scene(&mut cache, &snapshot, 300.0, 160.0, 1.0);
+    let element = scene.node(id).expect("text element");
+    assert_eq!(
+        element.text()[0].color_glyph_format(),
+        ColorGlyphFormat::Bitmap,
+        "the font still declares a bitmap format"
+    );
+    let run = &element.text()[0];
+    assert_eq!(run.glyphs().len(), 2, "A and the emoji shape in one run");
+    let (_, baseline, _, size) = color_glyph(&scene, id, ColorGlyphFormat::Bitmap);
+    let a = run.glyphs()[0];
+    let emoji = run.glyphs()[1];
+    let mut renderer = GpuRenderer::new(
+        &context,
+        RenderTargetConfig::new(format, 300, 160).expect("target config"),
+    );
+    let mut paint = PaintCache::new();
+    let (pixels, stats) = render_records(
+        &context,
+        &mut renderer,
+        &scene,
+        &mut paint,
+        format,
+        300,
+        160,
+    );
+    assert_eq!(
+        stats.glyph_fallbacks(),
+        1,
+        "the glyph without an outline is reported explicitly"
+    );
+    assert!(
+        pixels.any_in(
+            glyph_probe(a.x + a.advance * 0.3, baseline, size, 0.0, 0.4),
+            is_ink
+        ),
+        "the surrounding glyph still paints its outline"
+    );
+    assert!(
+        pixels.any_in(
+            glyph_probe(emoji.x + emoji.advance * 0.5, baseline, size, 0.0, 0.72),
+            is_ink
+        ),
+        "the unsupported glyph leaves a replacement marker at its position"
+    );
+}
+
+#[test]
+fn bitmap_glyphs_above_the_atlas_limit_use_markers_without_panicking() {
+    let Some(context) = context() else {
+        return;
+    };
+    let format = wgpu::TextureFormat::Bgra8Unorm;
+    // 图集只缓存 128 ppem 以内的字形；更大的 PNG 位图如果进入 glifo 的
+    // 直接绘制路径会触碰 Vello GPU 不支持的 Pixmap 图像源。
+    let (snapshot, id) = color_text_snapshot("\u{1F600}", 200);
+    let mut cache =
+        SceneCache::with_text_assets(fixture_assets("ZenUI Color Cbdt", COLOR_EMOJI_CBDT))
+            .expect("the CBDT fixture registers");
+    let scene = color_scene(&mut cache, &snapshot, 320.0, 240.0, 1.0);
+    let (_, baseline, _, size) = color_glyph(&scene, id, ColorGlyphFormat::Bitmap);
+    let emoji = scene.node(id).expect("text element").text()[0].glyphs()[0];
+    let mut renderer = GpuRenderer::new(
+        &context,
+        RenderTargetConfig::new(format, 320, 240).expect("target config"),
+    );
+    let mut paint = PaintCache::new();
+    let (pixels, stats) = render_records(
+        &context,
+        &mut renderer,
+        &scene,
+        &mut paint,
+        format,
+        320,
+        240,
+    );
+    assert_eq!(
+        stats.glyph_fallbacks(),
+        1,
+        "the oversized bitmap glyph is replaced explicitly"
+    );
+    assert!(
+        pixels.any_in(
+            glyph_probe(emoji.x + emoji.advance * 0.5, baseline, size, 0.0, 0.72),
+            is_ink
+        ),
+        "the replacement marker paints at the glyph position"
+    );
+}
+
+#[test]
+fn bitmap_atlas_limit_follows_the_absorbed_scale() {
+    let Some(context) = context() else {
+        return;
+    };
+    let format = wgpu::TextureFormat::Bgra8Unorm;
+    // glifo 把 DPI 缩放吸收进字号；图集上限必须按 100×1.5=150 ppem 判断，
+    // 而不是只看逻辑字号 100。
+    let (snapshot, id) = color_text_snapshot("\u{1F600}", 100);
+    let mut cache =
+        SceneCache::with_text_assets(fixture_assets("ZenUI Color Cbdt", COLOR_EMOJI_CBDT))
+            .expect("the CBDT fixture registers");
+
+    let plain = color_scene(&mut cache, &snapshot, 320.0, 240.0, 1.0);
+    let (x, baseline, advance, size) = color_glyph(&plain, id, ColorGlyphFormat::Bitmap);
+    let mut renderer = GpuRenderer::new(
+        &context,
+        RenderTargetConfig::new(format, 320, 240).expect("target config"),
+    );
+    let mut paint = PaintCache::new();
+    let (pixels, stats) = render_records(
+        &context,
+        &mut renderer,
+        &plain,
+        &mut paint,
+        format,
+        320,
+        240,
+    );
+    assert_eq!(stats.glyph_fallbacks(), 0, "100 ppem fits the atlas");
+    assert!(
+        pixels.any_in(
+            glyph_probe(x + advance * 0.25 - 2.0, baseline, size, 0.0, 0.5),
+            |pixel| pixel == RED_BGRA
+        ),
+        "the bitmap paints at 100 ppem"
+    );
+
+    let scaled_scene = color_scene(&mut cache, &snapshot, 320.0, 240.0, 1.5);
+    let mut renderer = GpuRenderer::new(
+        &context,
+        RenderTargetConfig::new(format, 480, 360).expect("target config"),
+    );
+    let mut paint = PaintCache::new();
+    let (pixels, stats) = render_records(
+        &context,
+        &mut renderer,
+        &scaled_scene,
+        &mut paint,
+        format,
+        480,
+        360,
+    );
+    assert_eq!(
+        stats.glyph_fallbacks(),
+        1,
+        "the absorbed 150 ppem exceeds the atlas and uses a marker"
+    );
+    let (x, baseline, _, size) = color_glyph(&scaled_scene, id, ColorGlyphFormat::Bitmap);
+    assert!(
+        pixels.any_in(
+            scaled(
+                glyph_probe(x + advance * 0.5, baseline, size, 0.0, 0.72),
+                1.5
+            ),
+            is_ink
+        ),
+        "the marker is visible at the scaled glyph position"
+    );
+}
+
+#[test]
+fn unsupported_bitmap_data_falls_back_to_the_monochrome_outline() {
+    let Some(context) = context() else {
+        return;
+    };
+    let format = wgpu::TextureFormat::Bgra8Unorm;
+    // U+1F602 映射到 `fallback`：同样带不支持的原始 BGRA 位图，但有轮廓。
+    let (snapshot, id) = color_text_snapshot("\u{1F602}", 64);
+    let mut cache = SceneCache::with_text_assets(fixture_assets(
+        "ZenUI Color Unsupported",
+        COLOR_EMOJI_UNSUPPORTED,
+    ))
+    .expect("the unsupported fixture registers");
+    let scene = color_scene(&mut cache, &snapshot, 300.0, 160.0, 1.0);
+    let (x, baseline, advance, size) = color_glyph(&scene, id, ColorGlyphFormat::Bitmap);
+    let mut renderer = GpuRenderer::new(
+        &context,
+        RenderTargetConfig::new(format, 300, 160).expect("target config"),
+    );
+    let mut paint = PaintCache::new();
+    let (pixels, stats) = render_records(
+        &context,
+        &mut renderer,
+        &scene,
+        &mut paint,
+        format,
+        300,
+        160,
+    );
+    assert_eq!(stats.glyph_fallbacks(), 0, "the outline is drawable");
+    for fx in [0.25_f32, 0.75] {
+        assert!(
+            pixels.any_in(
+                glyph_probe(x + advance * fx - 2.0, baseline, size, 0.0, 0.4),
+                is_ink
+            ),
+            "the monochrome outline paints at {fx}"
+        );
+    }
+    assert!(
+        !pixels.any_in(
+            glyph_probe(x + advance * 0.5, baseline, size, 0.0, 0.4),
+            |pixel| pixel == RED_BGRA || pixel == GREEN_BGRA
+        ),
+        "the unsupported raw bitmap data is never decoded as color"
+    );
+}
+
+#[test]
+fn mixed_monochrome_and_color_runs_paint_both_fonts() {
+    let Some(context) = context() else {
+        return;
+    };
+    let format = wgpu::TextureFormat::Bgra8Unorm;
+    let (snapshot, id) = color_text_snapshot("A\u{1F600}", 64);
+    let mut cache = SceneCache::with_text_assets(
+        fixture_assets("Tuffy", TUFFY)
+            .with_font(FontAsset::new(COLOR_EMOJI_COLR))
+            .with_fallback_family("ZenUI Color Colr"),
+    )
+    .expect("both families register");
+    let scene = color_scene(&mut cache, &snapshot, 300.0, 160.0, 1.0);
+    let element = scene.node(id).expect("text element");
+    assert!(element.text().iter().any(|run| {
+        run.color_glyph_format() == ColorGlyphFormat::Monochrome
+            && run.font().data.as_ref() == TUFFY
+    }));
+    let (x, baseline, advance, size) = color_glyph(&scene, id, ColorGlyphFormat::Colr);
+    let mono = element
+        .text()
+        .iter()
+        .find(|run| run.color_glyph_format() == ColorGlyphFormat::Monochrome)
+        .expect("the Latin run");
+    let latin = mono.glyphs().first().expect("the A glyph");
+    let mut renderer = GpuRenderer::new(
+        &context,
+        RenderTargetConfig::new(format, 300, 160).expect("target config"),
+    );
+    let mut paint = PaintCache::new();
+    let (pixels, stats) = render_records(
+        &context,
+        &mut renderer,
+        &scene,
+        &mut paint,
+        format,
+        300,
+        160,
+    );
+    assert_eq!(stats.glyph_fallbacks(), 0);
+    assert!(
+        pixels.any_in(
+            glyph_probe(latin.x + latin.advance * 0.3, baseline, size, 0.0, 0.4),
+            is_ink
+        ),
+        "the monochrome run paints in the text color"
+    );
+    assert!(
+        pixels.any_in(
+            glyph_probe(x + advance * 0.25 - 2.0, baseline, size, 0.0, 0.45),
+            |pixel| pixel == RED_BGRA
+        ),
+        "the color run paints its left layer"
+    );
+    assert!(
+        pixels.any_in(
+            glyph_probe(x + advance * 0.75 - 2.0, baseline, size, 0.0, 0.45),
+            |pixel| pixel == GREEN_BGRA
+        ),
+        "the color run paints its right layer"
+    );
+}
+
+#[test]
+fn color_glyph_pixels_survive_renderer_rebuild_and_repeat() {
+    let Some(context) = context() else {
+        return;
+    };
+    let format = wgpu::TextureFormat::Bgra8Unorm;
+    let (snapshot, _) = color_text_snapshot("\u{1F600}", 64);
+    let mut cache =
+        SceneCache::with_text_assets(fixture_assets("ZenUI Color Colr", COLOR_EMOJI_COLR))
+            .expect("the COLR fixture registers");
+    let scene = color_scene(&mut cache, &snapshot, 300.0, 160.0, 1.0);
+    let config = RenderTargetConfig::new(format, 300, 160).expect("target config");
+    let mut first = GpuRenderer::new(&context, config);
+    let mut paint = PaintCache::new();
+    let (baseline, stats) =
+        render_records(&context, &mut first, &scene, &mut paint, format, 300, 160);
+    assert_eq!(stats.glyph_fallbacks(), 0);
+    paint.commit();
+    let (again, _) = render_records(&context, &mut first, &scene, &mut paint, format, 300, 160);
+    assert_eq!(
+        again.differing(&baseline),
+        Vec::new(),
+        "the same device epoch reuses glyph resources without changing pixels"
+    );
+
+    let mut rebuilt = GpuRenderer::new(&context, config);
+    assert_ne!(
+        rebuilt.device_epoch(),
+        first.device_epoch(),
+        "a rebuilt renderer gets a new device epoch"
+    );
+    let mut fresh = PaintCache::new();
+    let (pixels, stats) =
+        render_records(&context, &mut rebuilt, &scene, &mut fresh, format, 300, 160);
+    assert_eq!(stats.glyph_fallbacks(), 0);
+    assert_eq!(
+        pixels.differing(&baseline),
+        Vec::new(),
+        "color glyphs render identically after a device rebuild"
     );
 }

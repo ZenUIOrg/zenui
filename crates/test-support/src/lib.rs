@@ -22,5 +22,26 @@ extern crate zenui_runtime as zenui;
 /// 上游声明见 `assets/Tuffy-LICENSE.txt`。
 pub const TUFFY: &[u8] = include_bytes!("../assets/Tuffy.ttf");
 
+/// 合成的 COLR/CPAL v0 彩色字体；U+1F600 的左半层为红色、右半层为绿色，
+/// 中间一条 50% alpha 的蓝色层横跨两半。
+///
+/// 生成脚本与公有领域声明见 `assets/color-glyphs/`。
+pub const COLOR_EMOJI_COLR: &[u8] = include_bytes!("../assets/color-glyphs/ColorEmoji-Colr.ttf");
+
+/// 合成的 CBDT/CBLC 位图字体；U+1F600 使用一张 32×32 PNG 位图。
+///
+/// PNG 左半为红色、右半为绿色，中心 8×8 是黄色方块。
+pub const COLOR_EMOJI_CBDT: &[u8] = include_bytes!("../assets/color-glyphs/ColorEmoji-Cbdt.ttf");
+
+/// 合成的“声明了彩色格式但不可绘制”的字体。
+///
+/// U+1F600 没有轮廓，只有 glifo 不支持的原始 BGRA 位图，应使用显式替换标记；
+/// U+1F602 有轮廓，同一份不支持的位图数据应回退到单色轮廓。
+pub const COLOR_EMOJI_UNSUPPORTED: &[u8] =
+    include_bytes!("../assets/color-glyphs/ColorEmoji-Unsupported.ttf");
+
+/// 与上面的彩色夹具同形的单色字体；U+1F600 只有轮廓，没有彩色表。
+pub const COLOR_EMOJI_MONO: &[u8] = include_bytes!("../assets/color-glyphs/ColorEmoji-Mono.ttf");
+
 pub mod fuzz;
 pub mod oracle;

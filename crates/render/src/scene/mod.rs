@@ -406,7 +406,9 @@ pub enum Visual {
 /// 一个已整形的绝对坐标 glyph run。
 ///
 /// 相等性用于绘制记录复用：未变化的 run 必须逐位相同，因此字体句柄、
-/// 字号、variation、baseline 与每个字形位置都参与比较。
+/// 字号、variation、baseline、彩色格式与每个字形位置都参与比较。彩色格式
+/// 由字体表目录派生，同一个字体缓存内不会变化；它进入 run 身份是为了让
+/// 绘制记录不会跨不同字体资产复用，并在调试与测试中显式报告绘制路径。
 #[derive(Clone, Debug, PartialEq)]
 pub struct TextRun {
     font: parley::FontData,
@@ -414,6 +416,7 @@ pub struct TextRun {
     normalized_coords: Vec<i16>,
     baseline: f32,
     glyphs: Vec<PositionedGlyph>,
+    color_format: crate::text::ColorGlyphFormat,
 }
 
 impl TextRun {
@@ -424,12 +427,14 @@ impl TextRun {
         baseline: f32,
         glyphs: Vec<PositionedGlyph>,
     ) -> Self {
+        let color_format = crate::text::classify_color_glyphs(&font);
         Self {
             font,
             font_size,
             normalized_coords,
             baseline,
             glyphs,
+            color_format,
         }
     }
 
@@ -456,6 +461,14 @@ impl TextRun {
     /// 绝对坐标下的已定位字形。
     pub fn glyphs(&self) -> &[PositionedGlyph] {
         &self.glyphs
+    }
+
+    /// 该 run 的字体声明的彩色字形格式。
+    ///
+    /// 分类只读字体表目录；它不改变 run 的字形、位置、caret、selection 或
+    /// 辅助功能偏移，只决定绘制层尝试 COLR、位图还是轮廓。
+    pub const fn color_glyph_format(&self) -> crate::text::ColorGlyphFormat {
+        self.color_format
     }
 }
 

@@ -76,6 +76,7 @@ pub struct PaintStats {
     damaged_elements: u64,
     damage_area: u64,
     full_rebuild: bool,
+    glyph_fallbacks: u64,
 }
 
 impl PaintStats {
@@ -102,6 +103,19 @@ impl PaintStats {
     /// 本帧是否走了整客户区回退。
     pub fn full_rebuild(&self) -> bool {
         self.full_rebuild
+    }
+
+    /// 本帧以替换标记绘制的字形数。
+    ///
+    /// 字形没有任何可绘制表示时（例如彩色字体只带不支持的原始位图数据、
+    /// 且没有轮廓），绘制层在字形位置画一个确定性标记而不是失败或留白；
+    /// 计数来自最近一次 [`crate::GpuRenderer::render_prepared`] 的编码。
+    pub fn glyph_fallbacks(&self) -> u64 {
+        self.glyph_fallbacks
+    }
+
+    pub(crate) fn set_glyph_fallbacks(&mut self, glyph_fallbacks: u64) {
+        self.glyph_fallbacks = glyph_fallbacks;
     }
 }
 
@@ -144,6 +158,7 @@ impl PaintCache {
                 damaged_elements: 0,
                 damage_area: 0,
                 full_rebuild: false,
+                glyph_fallbacks: 0,
             },
             prepared: None,
         }
@@ -217,6 +232,7 @@ impl PaintCache {
             damaged_elements: 0,
             damage_area: 0,
             full_rebuild: false,
+            glyph_fallbacks: 0,
         };
     }
 
@@ -256,6 +272,7 @@ impl PaintCache {
             damaged_elements,
             damage_area,
             full_rebuild: full,
+            glyph_fallbacks: 0,
         };
         self.frame = Some(PaintFrame {
             items,

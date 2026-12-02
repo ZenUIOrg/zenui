@@ -28,6 +28,7 @@
 | [Stage-three 文件选择器与导入验收（实机记录）](stage-three-文件对话框-验收.md) | record | historical | 2026-11-22 | `f6ad947` | [evidence](evidence/) |
 | [stage-three 文件拖放验收](stage-three-文件拖放-验收.md) | record | historical | 2026-11-25 | `3cb3cdb` | - |
 | [Stage-three 文本编辑历史验收（实机）](stage-three-文本编辑历史-验收.md) | record | historical | 2026-11-24 | `ae7cd74` | [evidence](evidence/) |
+| [Stage-three 彩色字形与 Emoji 验收（实机）](stage-three-彩色字形-验收.md) | record | historical | 2026-12-03 | `abcee9c8` | [evidence](evidence/) |
 | [Stage-three 辅助功能文本缩放验收（实机）](stage-three-文本缩放-验收.md) | record | historical | 2026-11-26 | `2718b48` | [evidence](evidence/) |
 | [Stage-three 最终跨方向验收](stage-three-最终跨方向-验收.md) | record | historical | 2026-11-25 | `ad7538d` | [evidence](evidence/) |
 | [Stage-three 滚动总验收（实机汇总）](stage-three-滚动总验收.md) | record | historical | 2026-11-23 | `663ddb6` | [evidence](evidence/) |
