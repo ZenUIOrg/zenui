@@ -2,7 +2,7 @@
 
 本页描述当前 `main` 上实际交付的能力，以及仍然开放的缺口。它不替代测试或验收记录：每一行都指向可执行的测试或历史验收页。历史验收页冻结在各自 baseline，不描述当前实现。
 
-核对基线：2026-12-02 · `7b2fb461`。
+核对基线：2026-12-02 · `e6f79011`。
 
 ## 平台
 
@@ -18,12 +18,13 @@
 | 能力 | 状态 | 证据 | 缺口 / 备注 |
 | --- | --- | --- | --- |
 | Headless Runtime、target API、行模型、事务、Owner、任务 | 已交付 | `crates/runtime/tests/`、`crates/zenui/tests/`、`crates/conformance/tests/public_sdk/` | — |
-| 组件与行为层入口（`zenui::ui`、内部 `zenui-ui`/`zenui-behavior`、可配置宏根） | 已交付 | `crates/zenui/tests/sdk.rs`、`crates/ui/src/lib.rs`、`crates/behavior/src/lib.rs`、`crates/zenui/tests/compile_fail/` | 组件层当前只有最小的 `Label` 证明；行为层已有内核、可按下行为、选择模型、roving/typeahead 行为与弹层模型，其余具体行为与基础组件由后续票接管 |
+| 组件与行为层入口（`zenui::ui`、内部 `zenui-ui`/`zenui-behavior`、可配置宏根） | 已交付 | `crates/zenui/tests/sdk.rs`、`crates/ui/src/lib.rs`、`crates/behavior/src/lib.rs`、`crates/zenui/tests/compile_fail/` | 组件层当前只有最小的 `Label` 证明；行为层已有内核、可按下行为、选择模型、roving/typeahead 行为、弹层模型与拖拽/滑块行为，其余具体行为与基础组件由后续票接管 |
 | 行为内核（显式状态机、类型化命令、注入时钟、owner 生命周期） | 已交付 | `crates/behavior/tests/kernel/`、[行为内核](internals/行为内核.md)、[ADR-0053](adr/0053-behavior-kernel.md) | `zenui::ui::behavior::kernel` 提供行为定义、实例宿主、标准命令词表、假/宿主时钟与 cleanup 停止；`Activate`/`Open`/`Close`/`Select`/`Dismiss` 作为应用命令由组件适配器解释，元素引用 seam 对它们显式报告 `Unsupported` |
 | 可按下行为（指针/键盘激活、按压瞬态、焦点/捕获、禁用门与可切换语义） | 已交付 | `crates/behavior/src/pressable/`、`crates/behavior/tests/kernel/pressable/`、`crates/zenui/tests/ui/main.rs`、[可按下行为](internals/可按下行为.md) | 指针激活沿用运行时 click/tap 路由，行为不重复激活；组件适配器负责把 `Activate` 落到业务回调，组件层接入由后续基础组件票消费 |
 | 选择与 listbox 模型（单选/多选、active/anchor、范围、全选、禁用跳过、controlled/uncontrolled） | 已交付 | `crates/behavior/tests/selection/`、[选择与 listbox 模型](internals/选择模型.md) | `zenui::ui::behavior::selection` 以稳定项键保存 selected/active/anchor；重排/过滤保留选择，stale 键可查询且受控同步不丢键；组件选择控件由 D02/D05 等后续票接入 |
 | roving focus 与 typeahead 行为（单 tab stop、方向/Home/End、循环、禁用跳过、remembered/preferred、累积超时与重复字符循环） | 已交付 | `crates/behavior/tests/roving/`、[roving focus 与 typeahead 行为](internals/roving与typeahead.md) | `zenui::ui::behavior::roving` 组合 runtime 的 `RovingFocus`/`Typeahead` 与内核 `Command::Focus`；焦点落地、模态作用域与 tab stop 属性由适配器和 runtime 执行；组件由 D 轨道接入 |
 | 弹层行为（popup 栈、dismiss 原因矩阵、模态屏障、焦点恢复、受控 open） | 已交付 | `crates/behavior/tests/popup/`、`crates/windows/tests/hidden_smoke.rs`、[弹层行为](internals/弹层行为.md) | 模型消费 B03 已提交锚点可见性与 B07 模态作用域，产出 `Open`/`Close`/`Focus` 命令；嵌套关闭顺序、全部 dismiss 原因、受控提案与 stale 标识有 headless 与隐藏宿主覆盖；组件适配器负责把命令落到 `open` 信号，`ElementRef::dismiss()` 仍保留 |
+| 拖拽与滑块行为（捕获、阈值、提交/取消、单/范围值映射、键盘、auto-scroll、预览） | 已交付 | `crates/behavior/tests/drag/`、`crates/windows/tests/hidden_smoke.rs`、[拖拽与滑块模型](internals/拖拽模型.md) | `zenui::ui::behavior::drag` 提供共享指针拖拽会话与滑块值映射；取消收束到终态并释放捕获，值不回滚；组件层滑块、分栏与拖拽重排由 D07/D18 接入，auto-scroll 需要适配器送入已提交滚动几何 |
 | Windows 窗口、输入、IME、DPI、隐藏 smoke | 已交付 | `crates/windows/tests/hidden_smoke.rs`、[stage-two 验收](acceptance/stage-two-验收.md) | 混合 DPI 见上 |
 | 多窗口、显示/隐藏、关闭/重开、关闭确认、应用会话 | 已交付 | `crates/runtime/tests/windows/close_confirmation.rs`、`window_visibility.rs`、`session.rs`、[多窗口验收](acceptance/stage-three-多窗口-验收.md)、[会话验收](acceptance/stage-three-会话-验收.md) | — |
 | 原生打开/保存/文件夹对话框、宿主任务 | 已交付 | `crates/windows/tests/file_dialog.rs`、[文件对话框验收](acceptance/stage-three-文件对话框-验收.md)、[保存与文件夹验收](acceptance/stage-three-保存与文件夹-验收.md) | — |

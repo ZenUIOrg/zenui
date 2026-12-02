@@ -65,8 +65,8 @@ pub struct TestTarget {
 pub const TEST_LAYERS: &[TestLayer] = &[
     TestLayer {
         name: "behavior",
-        limit: 5,
-        rationale: "行为状态机按控件族拆分集成目标（kernel 承载内核与 pressable 的 host/runtime 集成，locale、selection、roving/typeahead、popup 各自成目标）；纯状态单元测试留在 crate 内，不占顶层预算。",
+        limit: 6,
+        rationale: "行为状态机按控件族拆分集成目标（kernel 承载内核与 pressable 的 host/runtime 集成，locale、selection、roving/typeahead、popup、drag 各自成目标）；纯状态单元测试留在 crate 内，不占顶层预算。",
     },
     TestLayer {
         name: "scene",
@@ -120,6 +120,11 @@ pub const TEST_TARGETS: &[TestTarget] = &[
     TestTarget {
         package: "zenui-behavior",
         target: "kernel",
+        layer: "behavior",
+    },
+    TestTarget {
+        package: "zenui-behavior",
+        target: "drag",
         layer: "behavior",
     },
     TestTarget {

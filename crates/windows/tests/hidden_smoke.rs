@@ -17,10 +17,13 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     PostMessageW, SPI_GETWHEELSCROLLLINES, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS,
-    SystemParametersInfoW, WM_CHAR, WM_CLOSE, WM_KEYDOWN, WM_KILLFOCUS, WM_LBUTTONDOWN,
-    WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_SYSKEYDOWN, WM_SYSKEYUP,
+    SystemParametersInfoW, WM_CAPTURECHANGED, WM_CHAR, WM_CLOSE, WM_KEYDOWN, WM_KILLFOCUS,
+    WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_SYSKEYDOWN, WM_SYSKEYUP,
 };
-use zenui_behavior::kernel::Command;
+use zenui_behavior::drag::{
+    DragAxis, DragEvent, SliderBehavior, SliderEvent, TrackGeometry, ValueRange,
+};
+use zenui_behavior::kernel::{BehaviorHost, BehaviorKey, Command, HostClock};
 use zenui_behavior::popup::{FocusRestore, PopupConfig, PopupEvent, PopupStack, PopupUpdate};
 use zenui_macro::{component, view};
 use zenui_runtime::prelude::*;
@@ -3162,6 +3165,185 @@ fn pointer_log(host: &Host) -> String {
         .unwrap_or_default()
 }
 
+fn label_text(host: &Host, label: &str) -> String {
+    host.presentation(MAIN)
+        .expect("snapshot")
+        .find_label(label)
+        .map(|element| element.text())
+        .unwrap_or_default()
+}
+
+fn label_rect(host: &Host, label: &str) -> (f32, f32, f32, f32, f32) {
+    let snapshot = host.presentation(MAIN).expect("snapshot");
+    let id = snapshot.find_label(label).expect("labelled element").id();
+    let scene = host.scene(MAIN).expect("a rendered scene");
+    let rect = scene.node(id).expect("element").rect();
+    (
+        rect.x,
+        rect.y,
+        rect.width,
+        rect.height,
+        scene.viewport().scale(),
+    )
+}
+
+type DragSliderHost = BehaviorHost<Command<ElementRef>, HostClock>;
+
+fn apply_slider(
+    host: &Rc<RefCell<DragSliderHost>>,
+    key: &BehaviorKey<SliderBehavior<ElementRef>>,
+    event: SliderEvent,
+    value: Signal<String>,
+    phase: Signal<String>,
+) {
+    let mut host = host.borrow_mut();
+    let report = host.dispatch(key, event);
+    if let Some(state) = host.state(key).copied() {
+        value.set(format!("{:.0}", state.lower()));
+        phase.set(format!("{:?}", state.drag().phase()));
+    }
+    for command in report.into_commands() {
+        let _ = command.apply();
+    }
+}
+
+#[component]
+fn DragSliderProbe() -> MountResult<MountPlan> {
+    let track = element_ref();
+    let value = signal(String::from("0"));
+    let phase = signal(String::from("Idle"));
+    let mut cx = mount_cx().map_err(MountError::Creation)?;
+    let mut host: DragSliderHost =
+        BehaviorHost::mount(&mut cx, HostClock::new()).map_err(MountError::Creation)?;
+    let key = host
+        .start(SliderBehavior::single(
+            track,
+            ValueRange::new(0.0, 100.0, 1.0).expect("valid slider range"),
+            0.0,
+        ))
+        .map_err(|_| MountError::Setup("start the slider behavior"))?;
+    let host = Rc::new(RefCell::new(host));
+
+    let down_host = Rc::clone(&host);
+    let down_key = key.clone();
+    let down_value = value;
+    let down_phase = phase;
+    let move_host = Rc::clone(&host);
+    let move_key = key.clone();
+    let move_value = value;
+    let move_phase = phase;
+    let up_host = Rc::clone(&host);
+    let up_key = key.clone();
+    let up_value = value;
+    let up_phase = phase;
+    let cancel_host = Rc::clone(&host);
+    let cancel_key = key;
+    let cancel_value = value;
+    let cancel_phase = phase;
+
+    view! {
+        <view role="main">
+            <view
+                ref={track}
+                aria:label="drag-track"
+                style:height={once(px(40.0))}
+                on:click={move || {}}
+                on:pointerdown={move |event: &mut PointerEvent| {
+                    let rect = event.target_rect();
+                    apply_slider(
+                        &down_host,
+                        &down_key,
+                        SliderEvent::SetTrack(TrackGeometry::new(
+                            DragAxis::Horizontal,
+                            rect.x(),
+                            rect.right(),
+                        )),
+                        down_value,
+                        down_phase,
+                    );
+                    apply_slider(
+                        &down_host,
+                        &down_key,
+                        SliderEvent::Drag(DragEvent::PointerDown {
+                            pointer_id: event.pointer_id(),
+                            primary: event.is_primary()
+                                && (event.button() == Some(MouseButton::Primary)
+                                    || event.pointer_type() != PointerType::Mouse),
+                            position: event.position(),
+                        }),
+                        down_value,
+                        down_phase,
+                    );
+                    event.consume();
+                }}
+                on:pointermove={move |event: &mut PointerEvent| {
+                    apply_slider(
+                        &move_host,
+                        &move_key,
+                        SliderEvent::Drag(DragEvent::PointerMove {
+                            pointer_id: event.pointer_id(),
+                            position: event.position(),
+                        }),
+                        move_value,
+                        move_phase,
+                    );
+                    event.consume();
+                }}
+                on:pointerup={move |event: &mut PointerEvent| {
+                    apply_slider(
+                        &up_host,
+                        &up_key,
+                        SliderEvent::Drag(DragEvent::PointerUp {
+                            pointer_id: event.pointer_id(),
+                        }),
+                        up_value,
+                        up_phase,
+                    );
+                    event.consume();
+                }}
+                on:pointercancel={move |event: &mut PointerEvent| {
+                    apply_slider(
+                        &cancel_host,
+                        &cancel_key,
+                        SliderEvent::Drag(DragEvent::PointerCancel {
+                            pointer_id: event.pointer_id(),
+                        }),
+                        cancel_value,
+                        cancel_phase,
+                    );
+                    event.consume();
+                }}
+            />
+            <view aria:label="drag-outside" style:height={once(px(120.0))}>"Outside"</view>
+            <text aria:label="drag-value">{value}</text>
+            <text aria:label="drag-phase">{phase}</text>
+        </view>
+    }
+}
+
+fn open_drag_slider_host() -> Host {
+    let mut runtime = zenui::Runtime::new();
+    runtime
+        .declare_windows(|catalog| {
+            catalog.window(
+                zenui::WindowSpec::new(MAIN).primary().sized(320, 240),
+                |_| view! { <DragSliderProbe /> },
+            )?;
+            Ok(())
+        })
+        .expect("declare the drag slider probe window");
+    Host::open(runtime, HostConfig::hidden()).expect("open the drag slider probe host")
+}
+
+fn post_capture_changed(host: &Host) {
+    let hwnd = host.hwnd(MAIN).expect("a live window");
+    // 安全：HWND 由 Host 持有，消息只排队，不跨线程解引用。
+    unsafe {
+        PostMessageW(Some(hwnd), WM_CAPTURECHANGED, WPARAM(0), LPARAM(0))
+            .expect("post capture loss");
+    }
+}
+
 /// 在窗口逻辑坐标处投递一个滚轮消息；WM_MOUSEWHEEL 使用屏幕坐标。
 fn post_wheel_at(host: &Host, point: Point, scale: f32, delta: i16) {
     let hwnd = host.hwnd(MAIN).expect("a live window");
@@ -3309,6 +3491,65 @@ fn pointer_capture_keeps_moves_on_the_pressed_row_in_a_hidden_window() {
     assert!(
         !log.contains("leave;"),
         "captured moves do not send hover leave: {log}"
+    );
+}
+
+#[test]
+fn slider_drag_captures_maps_and_commits_in_a_hidden_window() {
+    let mut host = open_drag_slider_host();
+    host.render().expect("render the drag slider probe");
+    let (tx, ty, tw, th, scale) = label_rect(&host, "drag-track");
+    let (_, oy, _, oh, _) = label_rect(&host, "drag-outside");
+
+    let pressed = Point::new(tx + tw * 0.25, ty + th / 2.0);
+    post_down(&host, pressed, scale);
+    host.pump().expect("process the slider down");
+    let expected = ((pressed.x - tx) / tw * 100.0).round();
+    assert_eq!(label_text(&host, "drag-value"), format!("{expected:.0}"));
+
+    // 移出轨道、落在下方空白区域；捕获把位置继续送到滑块。
+    let outside = Point::new(tx + tw * 0.75, oy + oh / 2.0);
+    post_move(&host, outside, scale);
+    host.pump().expect("process the captured slider move");
+    let expected = ((outside.x - tx) / tw * 100.0).round();
+    assert_eq!(label_text(&host, "drag-value"), format!("{expected:.0}"));
+    assert_eq!(label_text(&host, "drag-phase"), "Dragging");
+
+    post_up(&host, outside, scale);
+    host.pump().expect("process the slider up");
+    assert_eq!(label_text(&host, "drag-value"), format!("{expected:.0}"));
+    assert_eq!(label_text(&host, "drag-phase"), "Committed");
+}
+
+#[test]
+fn capture_loss_cancels_a_slider_drag_without_rolling_back_the_value() {
+    let mut host = open_drag_slider_host();
+    host.render().expect("render the drag slider probe");
+    let (tx, ty, tw, th, scale) = label_rect(&host, "drag-track");
+    let (_, oy, _, oh, _) = label_rect(&host, "drag-outside");
+
+    post_down(&host, Point::new(tx + tw * 0.25, ty + th / 2.0), scale);
+    host.pump().expect("process the slider down");
+    post_move(&host, Point::new(tx + tw * 0.5, ty + th / 2.0), scale);
+    host.pump().expect("process the slider move");
+    assert_eq!(label_text(&host, "drag-phase"), "Dragging");
+    let value = label_text(&host, "drag-value");
+
+    post_capture_changed(&host);
+    host.pump().expect("process the capture loss");
+    assert_eq!(label_text(&host, "drag-phase"), "Cancelled");
+    assert_eq!(
+        label_text(&host, "drag-value"),
+        value,
+        "cancellation keeps the last mapped value"
+    );
+
+    post_move(&host, Point::new(tx + tw * 0.9, oy + oh / 2.0), scale);
+    host.pump().expect("process a move after cancellation");
+    assert_eq!(
+        label_text(&host, "drag-value"),
+        value,
+        "capture is released, so later moves do not reach the slider"
     );
 }
 

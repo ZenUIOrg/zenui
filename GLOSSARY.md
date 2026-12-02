@@ -103,6 +103,14 @@ _Avoid_: autocomplete input, search field
 组件挂载拥有的 overlay 行为栈（`zenui::ui::behavior::popup`）：每个 popup 以稳定 `PopupId` 注册，打开顺序即层叠顺序，父项关闭先关闭仍在打开的子项；dismiss 原因互斥且按优先级收敛，受控模式只产生打开/关闭提案。放置、模态焦点作用域与进出场动画分别属于 B03、B07 与 B09，模型不复制它们（[弹层行为](docs/internals/弹层行为.md)）。
 _Avoid_: global overlay manager, popup singleton
 
+**Drag session**:
+`zenui::ui::behavior::drag` 的共享指针会话：按下捕获并进入待定，位移达到阈值后拖拽，抬起提交；`pointercancel`、捕获丢失、失焦、隐藏、关闭、禁用与显式取消都收束到取消并释放捕获。会话只消费已提交指针位置、轨道与滚动几何，不读取宿主或 renderer（[拖拽与滑块模型](docs/internals/拖拽模型.md)）。
+_Avoid_: pointer grab (when meaning the session), resize state
+
+**Slider value mapping**:
+`SliderBehavior` 把轨道几何与指针位置映射成单值或一对不可交叉的端点：按显式步长量化并夹到 `[min, max]`，按下时的范围 thumb 取最近者，键盘只调整活动 thumb。只读与禁用不建立新会话，进行中的拖拽被取消且不回滚值（[拖拽与滑块模型](docs/internals/拖拽模型.md)）。
+_Avoid_: range normalization, thumb index
+
 **Macro root**:
 `view!` 与 `component` 展开时生成的路径前缀；默认是 `::zenui` facade，内部 crate 用 `root = <path>;` 或 `#[component(root = <path>)]` 指向 `::zenui_runtime`，不需要 `extern crate … as zenui` 别名（[facade 规范路径](docs/internals/facade-规范路径.md#宏契约)）。
 _Avoid_: facade alias, extern crate hack
