@@ -37,6 +37,56 @@ fn the_behavior_layer_stays_below_the_component_path() {
 }
 
 #[test]
+fn behavior_kernel_is_reachable_through_the_component_path() {
+    use std::time::Duration;
+
+    use zenui::ui::behavior::kernel::{
+        Behavior, BehaviorHost, Command, FakeClock, TimerId, Transition,
+    };
+
+    struct Armed;
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum Event {
+        Arm,
+        Fire,
+    }
+    impl Behavior for Armed {
+        type State = bool;
+        type Event = Event;
+        type Command = Command<&'static str>;
+
+        fn initial(&self) -> Self::State {
+            false
+        }
+
+        fn transition(
+            &self,
+            _state: &Self::State,
+            event: Self::Event,
+        ) -> Transition<Self::State, Self::Command, Self::Event> {
+            match event {
+                Event::Arm => Transition::to(true).set_timer(
+                    TimerId::new(1),
+                    Duration::from_millis(5),
+                    Event::Fire,
+                ),
+                Event::Fire => Transition::to(false).with_command(Command::Focus("timer")),
+            }
+        }
+    }
+
+    let clock = FakeClock::new();
+    let mut host = BehaviorHost::new(clock.clone());
+    let key = host.start(Armed).expect("start");
+    host.dispatch(&key, Event::Arm);
+    clock.advance(Duration::from_millis(5));
+    let report = host.poll_timers().expect("poll");
+    assert_eq!(report.fired(), 1);
+    assert_eq!(report.commands(), &[Command::Focus("timer")]);
+    assert_eq!(host.state(&key), Some(&false));
+}
+
+#[test]
 fn locale_provider_is_reachable_through_the_component_path() {
     // 组件与测试共用同一个 provider；这里经 facade 的规范路径构造。
     use zenui::ui::behavior::locale::{CivilDate, Locale, LocaleProvider};

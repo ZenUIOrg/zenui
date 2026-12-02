@@ -1,0 +1,26 @@
+//! 行为内核：显式状态机、类型化命令、注入时钟与 owner 生命周期。
+//!
+//! 行为是纯过渡：`state + event -> next state + commands + timer commands`。
+//! [`BehaviorHost`] 按实例持有状态、把事件路由给对应行为，并用注入的
+//! [`Clock`] 结算计时器。内核不依赖 renderer、host 或平台类型；行为只经
+//! 公共 runtime 契约使用本地 signal 与元素引用。
+//!
+//! 组合在 host 层完成：一个组件启动多个行为，持有各自类型化的
+//! [`BehaviorKey`]，只经公开状态与命令协作，不读取彼此的内部字段。同一
+//! host 的行为共享应用命令类型，通常就是 [`Command`] 词表。
+//!
+//! 生命周期随挂载 owner：[`BehaviorCx`] 提供 owner 作用域的 signal、元素
+//! 引用与 cleanup；[`BehaviorHost::mount`] 在 owner 释放时把 host 置为停止，
+//! 之后的派发按 stale 忽略、计时器不再轮询。没有全局单例或进程级注册表。
+
+mod behavior;
+mod clock;
+mod command;
+mod context;
+mod host;
+
+pub use behavior::{Behavior, TimerCommand, TimerId, Transition};
+pub use clock::{Clock, FakeClock, HostClock};
+pub use command::{Command, CommandError, CommandKind, CommandTarget};
+pub use context::BehaviorCx;
+pub use host::{BehaviorHost, BehaviorKey, DispatchReport, HostError, TimerReport};

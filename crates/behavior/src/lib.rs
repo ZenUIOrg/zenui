@@ -11,11 +11,16 @@
 //! [`locale`] 是组件与行为共享的 locale/格式化契约：签入的 locale 表、
 //! 显式模式与数字格式、日期/时间/数字的解析与格式化，以及固定偏移下的
 //! 瞬时时间换算。它没有状态，也不读取系统 locale 或时区。
+//!
+//! [`kernel`] 是显式状态机内核：行为定义、实例宿主、类型化命令词表、注入
+//! 时钟与 owner 作用域生命周期。组件与行为都经它组织交互，不把一次性逻辑
+//! 写进事件闭包。
 
 #![forbid(unsafe_code)]
 #![deny(missing_docs)]
 #![doc(hidden)]
 
+pub mod kernel;
 pub mod locale;
 
 #[cfg(test)]
