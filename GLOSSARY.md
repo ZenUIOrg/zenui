@@ -118,6 +118,17 @@ _Avoid_: pointer grab (when meaning the session), resize state
 **Slider value mapping**:
 `SliderBehavior` 把轨道几何与指针位置映射成单值或一对不可交叉的端点：按显式步长量化并夹到 `[min, max]`，按下时的范围 thumb 取最近者，键盘只调整活动 thumb。只读与禁用不建立新会话，进行中的拖拽被取消且不回滚值（[拖拽与滑块模型](docs/internals/拖拽模型.md)）。
 _Avoid_: range normalization, thumb index
+**Disclosure behavior**:
+`zenui::ui::behavior::disclosure` 的 headless 展开/折叠状态机：成员带目标与禁用标记，单开策略至多展开一项、多开各项独立；用户意图在禁用时被拒绝，受控模式的交互只记录待同步请求并产生 Open/Close 意图，父级经 `SetExpanded` 权威提交。单开的命令顺序是先关闭其他已展开项、再打开目标（[展开折叠行为](docs/internals/展开折叠行为.md)）。
+_Avoid_: accordion hook, collapse handler
+
+**Tabs behavior**:
+`zenui::ui::behavior::tabs` 的 tablist 状态机：导航委托 roving（唯一 tab stop、方向/Home/End、RTL、循环、禁用跳过、typeahead），选择委托单选模型；自动激活在焦点移动后选择，手动激活只在 Enter/Space 或指针激活时选择。移动产生 `Focus`，选择边沿产生 `Select`，受控选择只提案（[选项卡行为](docs/internals/选项卡行为.md)）。
+_Avoid_: tab index manager, tab widget state
+
+**Menu navigation behavior**:
+`zenui::ui::behavior::menu` 的窗口内菜单状态机：每个打开层级组合一个垂直 roving 组，自身拥有根开合、子菜单路径、RTL 左右开合、typeahead、复选/单选组、Escape 逐层关闭与焦点还原。激活产生 `Activate`；根关闭按最深子菜单到根的顺序产生 `Close`；受控模式只拥有根打开值与勾选值（[菜单导航行为](docs/internals/菜单导航行为.md)）。
+_Avoid_: dropdown hook, context menu model
 
 **Macro root**:
 `view!` 与 `component` 展开时生成的路径前缀；默认是 `::zenui` facade，内部 crate 用 `root = <path>;` 或 `#[component(root = <path>)]` 指向 `::zenui_runtime`，不需要 `extern crate … as zenui` 别名（[facade 规范路径](docs/internals/facade-规范路径.md#宏契约)）。

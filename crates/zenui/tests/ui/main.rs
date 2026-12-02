@@ -292,3 +292,72 @@ fn drag_and_slider_behaviors_are_reachable_through_the_component_path() {
     host.dispatch(&slider, SliderEvent::Key(Key::ArrowRight));
     assert_eq!(host.state(&slider).expect("slider state").lower(), 1.0);
 }
+
+#[test]
+fn disclosure_behavior_is_reachable_through_the_component_path() {
+    use zenui::ui::behavior::disclosure::{
+        DisclosureBehavior, DisclosureConfig, DisclosureEvent, DisclosureItem,
+    };
+    use zenui::ui::behavior::kernel::{BehaviorHost, Command, FakeClock};
+
+    let mut host = BehaviorHost::new(FakeClock::new());
+    let key = host
+        .start(DisclosureBehavior::new(
+            DisclosureConfig::single(),
+            [DisclosureItem::new("panel")],
+        ))
+        .expect("start");
+    let report = host.dispatch(&key, DisclosureEvent::Toggle(0));
+    assert_eq!(report.commands(), &[Command::Open("panel")]);
+    assert!(host.state(&key).expect("state").is_open(0));
+}
+
+#[test]
+fn tabs_behavior_is_reachable_through_the_component_path() {
+    use zenui::ui::behavior::kernel::{BehaviorHost, Command, FakeClock};
+    use zenui::ui::behavior::roving::RovingItem;
+    use zenui::ui::behavior::tabs::{TabsBehavior, TabsConfig, TabsEvent};
+    use zenui::view::Key;
+
+    let mut host = BehaviorHost::<Command<&'static str>, _>::new(FakeClock::new());
+    let key = host
+        .start(TabsBehavior::new(
+            TabsConfig::automatic(),
+            [RovingItem::new("a", "Alpha"), RovingItem::new("b", "Beta")],
+        ))
+        .expect("start");
+    host.dispatch(&key, TabsEvent::Focus(0));
+    let report = host.dispatch(&key, TabsEvent::Key(Key::ArrowRight));
+    assert_eq!(
+        report.commands(),
+        &[
+            Command::Focus("b"),
+            Command::Select {
+                target: "b",
+                index: 1,
+            },
+        ]
+    );
+    assert_eq!(host.state(&key).and_then(|state| state.selected()), Some(1));
+}
+
+#[test]
+fn menu_behavior_is_reachable_through_the_component_path() {
+    use zenui::ui::behavior::kernel::{BehaviorHost, Command, FakeClock};
+    use zenui::ui::behavior::menu::{MenuBehavior, MenuEvent, MenuItem};
+
+    let mut host = BehaviorHost::<Command<&'static str>, _>::new(FakeClock::new());
+    let key = host
+        .start(MenuBehavior::new("menu", [MenuItem::action("a", "Alpha")]).trigger("trigger"))
+        .expect("start");
+    let report = host.dispatch(&key, MenuEvent::Open);
+    assert_eq!(
+        report.commands(),
+        &[Command::Open("menu"), Command::Focus("a")]
+    );
+    let report = host.dispatch(&key, MenuEvent::Close);
+    assert_eq!(
+        report.commands(),
+        &[Command::Close("menu"), Command::Focus("trigger")]
+    );
+}

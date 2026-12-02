@@ -40,19 +40,31 @@
 //! [`drag`] 是滑块、范围滑块、分栏与拖拽重排共享的指针拖拽会话：捕获、
 //! 阈值、提交/取消、拖拽预览、auto-scroll，以及按显式步长量化并夹到
 //! `[min, max]` 的单/范围值映射与键盘调整。
+//!
+//! [`disclosure`] 是 disclosure/accordion 的展开状态机：单开/多开策略、
+//! 禁用门、受控展开值与“先关后开”的命令顺序。
+//!
+//! [`tabs`] 组合 roving 导航与 selection 模型，提供 tablist 的自动/手动
+//! 激活、RTL 方向、Home/End、禁用跳过与受控选择。
+//!
+//! [`menu`] 组合每层 roving 导航，提供菜单根开合、子菜单层级、RTL 左右
+//! 语义、typeahead、复选/单选项、Escape 关闭顺序与焦点还原。
 
 #![forbid(unsafe_code)]
 #![deny(missing_docs)]
 #![doc(hidden)]
 
+pub mod disclosure;
 pub mod drag;
 pub mod field;
 pub mod kernel;
 pub mod locale;
+pub mod menu;
 pub mod popup;
 pub mod pressable;
 pub mod roving;
 pub mod selection;
+pub mod tabs;
 
 #[cfg(test)]
 mod tests {
