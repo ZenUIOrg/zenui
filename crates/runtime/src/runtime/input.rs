@@ -679,7 +679,8 @@ impl Runtime {
                 return Ok(false);
             };
             let id = with_state(|state| state.elements[element].id);
-            let (changed, finalized) = self.change_node_inner(id, next, source)?;
+            let (changed, finalized) =
+                self.change_node_inner(id, next, ChangeSubject::Toggle, source)?;
             report.absorb(changed);
             return Ok(finalized);
         }
@@ -1544,14 +1545,37 @@ impl Runtime {
         )
     }
 
-    /// 按 Node ID 派发一次复选框 change。
+    /// 按 Node ID 派发一次布尔状态变化。
     ///
     /// `on:change` 先运行，本地值只在 handler 未 panic 后应用；受控 checkbox
     /// 在 flush 后按 `checked` 绑定对齐，非受控的本地值由呈现层继续报告。
-    /// 自身或祖先禁用时整次派发为空操作。
+    /// 非 checkbox 元素只要挂载了 `change` 处理器就同样派发，`proposed` 是
+    /// 目标布尔状态（例如 `selected` 或 `expanded`）；它没有本地默认。自身
+    /// 或祖先禁用时整次派发为空操作。
     pub fn change_node(&mut self, node: NodeId, value: bool) -> Result<TurnReport, DispatchError> {
         let _turn = self.begin_direct_turn()?;
-        self.change_node_inner(node, value, EventSource::Accessibility)
+        self.change_node_inner(
+            node,
+            value,
+            ChangeSubject::Toggle,
+            EventSource::Accessibility,
+        )
+        .map(|(report, _)| report)
+    }
+
+    /// 按 Node ID 派发一次带目标状态的布尔变化。
+    ///
+    /// 与 [`Self::change_node`] 相同，但 `ChangeEvent::subject` 报告这次变化
+    /// 针对的类型化状态。辅助功能的选择与展开写动作使用本入口，同时声明
+    /// `selected` 与 `expanded` 的元素据此区分目标。
+    pub fn change_node_with_subject(
+        &mut self,
+        node: NodeId,
+        value: bool,
+        subject: ChangeSubject,
+    ) -> Result<TurnReport, DispatchError> {
+        let _turn = self.begin_direct_turn()?;
+        self.change_node_inner(node, value, subject, EventSource::Accessibility)
             .map(|(report, _)| report)
     }
 
@@ -1564,6 +1588,7 @@ impl Runtime {
         &mut self,
         node: NodeId,
         value: bool,
+        subject: ChangeSubject,
         source: EventSource,
     ) -> Result<(TurnReport, bool), DispatchError> {
         let state = self.state.clone();
@@ -1577,16 +1602,19 @@ impl Runtime {
             // 未绑定输入的文本编辑）；派发前的本地帧不是宿主看到的上一次
             // 提交，changed/reveal 都与 turn 开始时的已提交影子比较。
             let frames = CommittedFrameBaseline::capture();
-            if with_state(|state| {
-                !matches!(state.element_local(element), LocalState::Checkbox { .. })
-            }) {
+            // checkbox 自带本地默认；其他元素必须真的挂载了 change 处理器，
+            // 否则没有可派发的目标语义。
+            let is_checkbox = with_state(|state| {
+                matches!(state.element_local(element), LocalState::Checkbox { .. })
+            });
+            let event = with_state(|state| state.take_element_event(element, EventKind::Change));
+            if !is_checkbox && event.is_none() {
                 return Err(DispatchError::WrongKind {
                     node,
                     operation: NodeOperation::Change,
                 });
             }
-            let event = with_state(|state| state.take_element_event(element, EventKind::Change));
-            let mut change = ChangeEvent::new(source, node, value);
+            let mut change = ChangeEvent::new_with_subject(source, node, value, subject);
             let mut report = TurnReport::default();
             let mut writes_before = None;
             if let Some((event_id, event)) = event {
@@ -1628,6 +1656,62 @@ impl Runtime {
             }
             report.merge_reveal(diff.reveal);
             Ok((report, true))
+        })
+    }
+
+    /// 按 Node ID 派发一次外部值变更（UIA RangeValue 写入）。
+    ///
+    /// 只运行元素自己的 `input` 处理器，`value` 是已经量化并格式化的文本；
+    /// 不修改文本编辑器的本地值、caret 或撤销历史。`text-input` 使用
+    /// [`Self::replace_text_node`]，本命令拒绝它。目标必须挂载 `input`
+    /// 处理器，否则返回 [`DispatchError::WrongKind`]；自身或祖先禁用时整次
+    /// 派发为空操作。处理器的 `Err`/panic 进入返回的 [`TurnReport`]。
+    pub fn set_value_node(
+        &mut self,
+        node: NodeId,
+        value: &str,
+    ) -> Result<TurnReport, DispatchError> {
+        let _turn = self.begin_direct_turn()?;
+        let state = self.state.clone();
+        context::install(&state, || {
+            let element = with_state(|state| state.element_for_node(node))?;
+            if with_state(|state| state.element_effectively_disabled(element)) {
+                return Ok(TurnReport::default());
+            }
+            let tree = with_state(|state| state.tree_for_element(element));
+            let frames = CommittedFrameBaseline::capture();
+            // 文本输入有自己的整体替换原语；本命令只服务非文本的值表面，
+            // 避免派发 input 却不更新编辑器本地状态。
+            if with_state(|state| matches!(state.element_local(element), LocalState::TextInput(_)))
+            {
+                return Err(DispatchError::WrongKind {
+                    node,
+                    operation: NodeOperation::SetValue,
+                });
+            }
+            let event = with_state(|state| state.take_element_event(element, EventKind::Input));
+            let Some((event_id, event)) = event else {
+                return Err(DispatchError::WrongKind {
+                    node,
+                    operation: NodeOperation::SetValue,
+                });
+            };
+            let mut input = InputEvent::new(EventSource::Accessibility, node, value.to_owned());
+            let writes_before = with_state(State::write_witness);
+            let mut report = TurnReport::default();
+            let _phase = self.enter_event_phase();
+            let outcome = invoke_input_event(event_id, event, &mut input);
+            record_handler_stop(outcome, &mut report);
+            report.set_outcome(input.is_consumed(), input.prevents_default());
+            with_state(|state| state.phase = Phase::Idle);
+            let committed = self.finish_turn_committed(&mut report);
+            let handler_wrote = with_state(State::write_witness) != writes_before;
+            let diff = frames.diff_since(tree);
+            if diff.moved || (committed && handler_wrote) {
+                report.mark_changed();
+            }
+            report.merge_reveal(diff.reveal);
+            Ok(report)
         })
     }
 

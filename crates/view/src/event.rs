@@ -502,6 +502,21 @@ impl InputEvent {
     }
 }
 
+/// `change` 事件驱动的类型化布尔状态。
+///
+/// 同一次事件只表达一个状态：复选框等 intrinsic 的本地切换是 [`Self::Toggle`]，
+/// 辅助功能写动作会显式给出 `Selected` 或 `Expanded`，让同时声明两个状态的
+/// 元素（例如树项）能区分目标。
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub enum ChangeSubject {
+    /// intrinsic 的布尔切换：复选框勾选或按下状态。
+    Toggle,
+    /// 类型化 `selected` 状态。
+    Selected,
+    /// 类型化 `expanded` 状态。
+    Expanded,
+}
+
 /// checkbox 等布尔控件的 change 载荷。
 ///
 /// `proposed` 是处理器运行前建议的新值；处理器可消费或跳过默认来阻止
@@ -512,19 +527,37 @@ pub struct ChangeEvent {
     target: NodeId,
     current_target: NodeId,
     proposed: bool,
+    subject: ChangeSubject,
     flow: EventFlow,
 }
 
 impl ChangeEvent {
     #[doc(hidden)]
     pub fn new(source: EventSource, target: NodeId, proposed: bool) -> Self {
+        Self::new_with_subject(source, target, proposed, ChangeSubject::Toggle)
+    }
+
+    /// 带类型化目标状态的 change 事件；辅助功能 action 使用。
+    #[doc(hidden)]
+    pub fn new_with_subject(
+        source: EventSource,
+        target: NodeId,
+        proposed: bool,
+        subject: ChangeSubject,
+    ) -> Self {
         Self {
             source,
             target,
             current_target: target,
             proposed,
+            subject,
             flow: EventFlow::NONE,
         }
+    }
+
+    /// 本次变化针对的布尔状态。
+    pub const fn subject(&self) -> ChangeSubject {
+        self.subject
     }
 
     /// 触发这次切换的来源。

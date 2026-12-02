@@ -4,20 +4,21 @@
 //! 宏契约路径；`zenui-view` 的计划求值 seam 不在 facade 重新导出。
 
 pub use zenui_view::{
-    Attr, AttrValue, BlurEvent, ChangeEvent, Children, ChildrenFactory, ClickEvent, Code,
-    ComponentPlan, CompositionEvent, CompositionPhase, ContextMenuEvent, ElementPlan, ElementRefId,
-    Event, EventFlow, FocusCause, FocusEvent, For, ForPlan, ForSource, ForStore, HandlerError,
-    HandlerOutcome, HitLevel, HitPath, InlineStyle, InputEvent, IntoAttr, IntoElementRef,
-    IntoForSource, IntoHandlerOutcome, IntoHandlerPayload, IntoNode, IntoRelationTarget,
-    IntoRoleRead, IntoStateRead, IntoText, Key, KeyEvent, MountError, MountPlan, MountResult,
-    MouseButton, PlanNode, Point, PointerButtons, PointerEvent, PointerEventKind, PointerInput,
-    PointerType, Read, ReadFault, ReadValue, Rect, RowView, SemanticsValue, ShowPlan, StyleSlot,
-    SubmitEvent, WheelDelta, WheelEvent, WheelInput, attr, child, component, element,
-    element_with_ref, for_each, for_each_windowed, for_source, intrinsic_element,
-    intrinsic_element_with_ref, intrinsic_styled_element, intrinsic_styled_element_with_ref,
-    keyed_attr, semantic_label, semantic_relation, semantic_role, semantic_state, semantic_text,
-    show, style_background, style_border_color, style_color, style_height, style_opacity,
-    style_width, styled_element, styled_element_with_ref, text_static,
+    Attr, AttrValue, BlurEvent, ChangeEvent, ChangeSubject, Children, ChildrenFactory, ClickEvent,
+    Code, ComponentPlan, CompositionEvent, CompositionPhase, ContextMenuEvent, ElementPlan,
+    ElementRefId, Event, EventFlow, FocusCause, FocusEvent, For, ForPlan, ForSource, ForStore,
+    HandlerError, HandlerOutcome, HitLevel, HitPath, InlineStyle, InputEvent, IntoAttr,
+    IntoElementRef, IntoForSource, IntoHandlerOutcome, IntoHandlerPayload, IntoNode,
+    IntoRelationTarget, IntoRoleRead, IntoStateRead, IntoText, Key, KeyEvent, MountError,
+    MountPlan, MountResult, MouseButton, PlanNode, Point, PointerButtons, PointerEvent,
+    PointerEventKind, PointerInput, PointerType, Read, ReadFault, ReadValue, Rect, RowView,
+    SemanticsValue, ShowPlan, StyleSlot, SubmitEvent, WheelDelta, WheelEvent, WheelInput, attr,
+    child, component, element, element_with_ref, for_each, for_each_windowed, for_source,
+    intrinsic_element, intrinsic_element_with_ref, intrinsic_styled_element,
+    intrinsic_styled_element_with_ref, keyed_attr, semantic_label, semantic_relation,
+    semantic_role, semantic_state, semantic_text, show, style_background, style_border_color,
+    style_color, style_height, style_opacity, style_width, styled_element, styled_element_with_ref,
+    text_static,
 };
 // 拆分层：按值 payload 的旧适配器仍属于既有公开面。
 #[allow(deprecated)]

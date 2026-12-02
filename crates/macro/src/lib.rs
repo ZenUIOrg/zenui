@@ -344,12 +344,14 @@ fn attr_key_tokens(key: AttrKey, root: &syn::Path) -> TokenStream {
         AttrKey::Highlighted => quote! { Highlighted },
         AttrKey::Indeterminate => quote! { Indeterminate },
         AttrKey::Selected => quote! { Selected },
+        AttrKey::MultiSelectable => quote! { MultiSelectable },
         AttrKey::Expanded => quote! { Expanded },
         AttrKey::ReadOnly => quote! { ReadOnly },
         AttrKey::Required => quote! { Required },
         AttrKey::Invalid => quote! { Invalid },
         AttrKey::ValueMin => quote! { ValueMin },
         AttrKey::ValueMax => quote! { ValueMax },
+        AttrKey::ValueStep => quote! { ValueStep },
         AttrKey::Level => quote! { Level },
         AttrKey::Orientation => quote! { Orientation },
         AttrKey::LabelledBy => quote! { LabelledBy },
@@ -1122,6 +1124,7 @@ fn lower_semantic(
         | AttrKey::Highlighted
         | AttrKey::Indeterminate
         | AttrKey::Selected
+        | AttrKey::MultiSelectable
         | AttrKey::Expanded
         | AttrKey::ReadOnly
         | AttrKey::Required
@@ -1179,7 +1182,11 @@ fn lower_semantic(
                 #root::view::semantic_relation(#key_tokens, #value)
             })
         }
-        AttrKey::Orientation | AttrKey::Level | AttrKey::ValueMin | AttrKey::ValueMax => {
+        AttrKey::Orientation
+        | AttrKey::Level
+        | AttrKey::ValueMin
+        | AttrKey::ValueMax
+        | AttrKey::ValueStep => {
             reject_non_text_literal(key, expression)?;
             let key_tokens = attr_key_tokens(key, root);
             let value = semantic_value(expression, key, root)?;

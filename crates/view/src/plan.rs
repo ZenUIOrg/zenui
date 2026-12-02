@@ -651,6 +651,7 @@ impl SemanticsValue {
                     | AttrKey::Level
                     | AttrKey::ValueMin
                     | AttrKey::ValueMax
+                    | AttrKey::ValueStep
             ),
             Self::Bool(_) => matches!(
                 key,
@@ -658,6 +659,7 @@ impl SemanticsValue {
                     | AttrKey::Highlighted
                     | AttrKey::Indeterminate
                     | AttrKey::Selected
+                    | AttrKey::MultiSelectable
                     | AttrKey::Expanded
                     | AttrKey::ReadOnly
                     | AttrKey::Required

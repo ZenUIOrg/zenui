@@ -14,18 +14,27 @@ use windows::Win32::System::Variant::VARIANT;
 use windows::Win32::UI::Accessibility::{
     IRawElementProviderSimple, StructureChangeType_ChildAdded, StructureChangeType_ChildRemoved,
     StructureChangeType_ChildrenReordered, ToggleState_Off, ToggleState_On,
-    UIA_AutomationFocusChangedEventId, UIA_IsEnabledPropertyId, UIA_ToggleToggleStatePropertyId,
+    UIA_AutomationFocusChangedEventId, UIA_ExpandCollapseExpandCollapseStatePropertyId,
+    UIA_IsEnabledPropertyId, UIA_RangeValueIsReadOnlyPropertyId,
+    UIA_RangeValueLargeChangePropertyId, UIA_RangeValueMaximumPropertyId,
+    UIA_RangeValueMinimumPropertyId, UIA_RangeValueSmallChangePropertyId,
+    UIA_RangeValueValuePropertyId, UIA_Selection_InvalidatedEventId,
+    UIA_SelectionCanSelectMultiplePropertyId, UIA_SelectionIsSelectionRequiredPropertyId,
+    UIA_SelectionItem_ElementRemovedFromSelectionEventId, UIA_SelectionItem_ElementSelectedEventId,
+    UIA_SelectionItemIsSelectedPropertyId, UIA_ToggleToggleStatePropertyId,
     UIA_ValueValuePropertyId, UiaAppendRuntimeId, UiaRaiseAutomationEvent,
     UiaRaiseAutomationPropertyChangedEvent, UiaRaiseStructureChangedEvent,
 };
 
 use super::{
     AccessibilityTree, AccessibleNode, ProviderKey, WindowAccessibility, ZenProvider, bool_variant,
-    bstr_variant, i32_variant,
+    bstr_variant, expand_collapse_state, f64_variant, i32_variant,
 };
 
 /// 一次发布对某个节点属性造成的变化。
-#[derive(Debug, PartialEq, Eq)]
+///
+/// 数值属性用 `f64`，因此只实现 `PartialEq`；发布时已过滤非有限值。
+#[derive(Debug, PartialEq)]
 pub(super) enum PropertyChange {
     Enabled {
         old: bool,
@@ -40,13 +49,57 @@ pub(super) enum PropertyChange {
         old: String,
         new: String,
     },
+    /// 类型化 `selected` 状态。
+    IsSelected {
+        old: bool,
+        new: bool,
+    },
+    /// 选择容器的 `multi-selectable` 声明。
+    CanSelectMultiple {
+        old: bool,
+        new: bool,
+    },
+    /// 选择容器的 `required` 声明。
+    IsSelectionRequired {
+        old: bool,
+        new: bool,
+    },
+    /// 类型化 `expanded` 状态。
+    ExpandCollapseState {
+        old: bool,
+        new: bool,
+    },
+    RangeValue {
+        old: f64,
+        new: f64,
+    },
+    RangeMinimum {
+        old: f64,
+        new: f64,
+    },
+    RangeMaximum {
+        old: f64,
+        new: f64,
+    },
+    RangeSmallChange {
+        old: f64,
+        new: f64,
+    },
+    RangeLargeChange {
+        old: f64,
+        new: f64,
+    },
+    RangeReadOnly {
+        old: bool,
+        new: bool,
+    },
 }
 
 /// 一条待投递的 UIA 事件。
 ///
 /// 节点目标使用 runtime ID；`None` 表示窗口根。根没有 provider 本地 runtime ID，
 /// 由宿主窗口的默认运行时 ID 标识。
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug, PartialEq)]
 pub(super) enum Event {
     Focus {
         node: i32,
@@ -64,6 +117,18 @@ pub(super) enum Event {
     },
     ChildrenReordered {
         parent: Option<i32>,
+    },
+    /// SelectionItem 从未选中变为选中。
+    ElementSelected {
+        node: i32,
+    },
+    /// SelectionItem 从选中变为未选中。
+    ElementRemovedFromSelection {
+        node: i32,
+    },
+    /// 容器的选中集合发生变化，客户端应重新调用 GetSelection。
+    SelectionInvalidated {
+        container: i32,
     },
 }
 
@@ -201,6 +266,135 @@ pub(super) fn plan(
                 },
             });
         }
+        if let (Some(old_selected), Some(new_selected)) = (old.selected, node.selected)
+            && old_selected != new_selected
+        {
+            events.push(Event::Property {
+                target: Some(runtime_id),
+                change: PropertyChange::IsSelected {
+                    old: old_selected,
+                    new: new_selected,
+                },
+            });
+            // ElementSelected/Removed 与属性变化成对投递：客户端可以选择
+            // 监听事件或轮询属性，两者描述同一次提交。
+            if new_selected {
+                events.push(Event::ElementSelected { node: runtime_id });
+            } else {
+                events.push(Event::ElementRemovedFromSelection { node: runtime_id });
+            }
+        }
+        if old.is_selection_container() && node.is_selection_container() {
+            let old_multiple = old.multi_selectable == Some(true);
+            let new_multiple = node.multi_selectable == Some(true);
+            if old_multiple != new_multiple {
+                events.push(Event::Property {
+                    target: Some(runtime_id),
+                    change: PropertyChange::CanSelectMultiple {
+                        old: old_multiple,
+                        new: new_multiple,
+                    },
+                });
+            }
+            if old.required != node.required {
+                events.push(Event::Property {
+                    target: Some(runtime_id),
+                    change: PropertyChange::IsSelectionRequired {
+                        old: old.required,
+                        new: node.required,
+                    },
+                });
+            }
+        }
+        if let (Some(old_expanded), Some(new_expanded)) = (old.expanded, node.expanded)
+            && old_expanded != new_expanded
+        {
+            events.push(Event::Property {
+                target: Some(runtime_id),
+                change: PropertyChange::ExpandCollapseState {
+                    old: old_expanded,
+                    new: new_expanded,
+                },
+            });
+        }
+        if let (Some(old_range), Some(new_range)) = (old.range, node.range) {
+            if old_range.value() != new_range.value() {
+                events.push(Event::Property {
+                    target: Some(runtime_id),
+                    change: PropertyChange::RangeValue {
+                        old: old_range.value(),
+                        new: new_range.value(),
+                    },
+                });
+            }
+            if old_range.min() != new_range.min() {
+                events.push(Event::Property {
+                    target: Some(runtime_id),
+                    change: PropertyChange::RangeMinimum {
+                        old: old_range.min(),
+                        new: new_range.min(),
+                    },
+                });
+            }
+            if old_range.max() != new_range.max() {
+                events.push(Event::Property {
+                    target: Some(runtime_id),
+                    change: PropertyChange::RangeMaximum {
+                        old: old_range.max(),
+                        new: new_range.max(),
+                    },
+                });
+            }
+            if old_range.small_change() != new_range.small_change() {
+                events.push(Event::Property {
+                    target: Some(runtime_id),
+                    change: PropertyChange::RangeSmallChange {
+                        old: old_range.small_change(),
+                        new: new_range.small_change(),
+                    },
+                });
+            }
+            if old_range.large_change() != new_range.large_change() {
+                events.push(Event::Property {
+                    target: Some(runtime_id),
+                    change: PropertyChange::RangeLargeChange {
+                        old: old_range.large_change(),
+                        new: new_range.large_change(),
+                    },
+                });
+            }
+            if old_range.read_only() != new_range.read_only() {
+                events.push(Event::Property {
+                    target: Some(runtime_id),
+                    change: PropertyChange::RangeReadOnly {
+                        old: old_range.read_only(),
+                        new: new_range.read_only(),
+                    },
+                });
+            }
+        }
+    }
+
+    // 容器的选中集合变化：每个容器在一次发布中至多一条 Invalidate，
+    // 直接把客户端引向 GetSelection，而不是为每个子项推断增删。
+    for node in next.iter() {
+        let Some(runtime_id) = node.runtime_id else {
+            continue;
+        };
+        if !node.is_selection_container() {
+            continue;
+        }
+        let Some(old) = previous_by_runtime.get(&runtime_id).copied() else {
+            continue;
+        };
+        if !old.is_selection_container() {
+            continue;
+        }
+        if selected_children(previous, old) != selected_children(next, node) {
+            events.push(Event::SelectionInvalidated {
+                container: runtime_id,
+            });
+        }
     }
 
     // 焦点最后投递：客户端先看到结构变化，再按新节点定位焦点。
@@ -221,6 +415,14 @@ fn focused_runtime(tree: &AccessibilityTree) -> Option<i32> {
     tree.iter()
         .find(|node| node.focused)
         .and_then(|node| node.runtime_id)
+}
+
+/// 容器直接子节点中已选中的 runtime ID，按呈现顺序。
+fn selected_children(tree: &AccessibilityTree, container: &AccessibleNode) -> Vec<i32> {
+    tree.children(container)
+        .filter(|child| child.selected() == Some(true))
+        .filter_map(AccessibleNode::runtime_id)
+        .collect()
 }
 
 /// 在发布线程上投递计划；单条事件失败不会阻止后续事件。
@@ -258,6 +460,56 @@ pub(super) fn raise(window: &Arc<WindowAccessibility>, tree: &AccessibilityTree,
                         UIA_ValueValuePropertyId,
                         bstr_variant(old),
                         bstr_variant(new),
+                    ),
+                    PropertyChange::IsSelected { old, new } => (
+                        UIA_SelectionItemIsSelectedPropertyId,
+                        bool_variant(*old),
+                        bool_variant(*new),
+                    ),
+                    PropertyChange::CanSelectMultiple { old, new } => (
+                        UIA_SelectionCanSelectMultiplePropertyId,
+                        bool_variant(*old),
+                        bool_variant(*new),
+                    ),
+                    PropertyChange::IsSelectionRequired { old, new } => (
+                        UIA_SelectionIsSelectionRequiredPropertyId,
+                        bool_variant(*old),
+                        bool_variant(*new),
+                    ),
+                    PropertyChange::ExpandCollapseState { old, new } => (
+                        UIA_ExpandCollapseExpandCollapseStatePropertyId,
+                        i32_variant(expand_collapse_state(*old).0),
+                        i32_variant(expand_collapse_state(*new).0),
+                    ),
+                    PropertyChange::RangeValue { old, new } => (
+                        UIA_RangeValueValuePropertyId,
+                        f64_variant(*old),
+                        f64_variant(*new),
+                    ),
+                    PropertyChange::RangeMinimum { old, new } => (
+                        UIA_RangeValueMinimumPropertyId,
+                        f64_variant(*old),
+                        f64_variant(*new),
+                    ),
+                    PropertyChange::RangeMaximum { old, new } => (
+                        UIA_RangeValueMaximumPropertyId,
+                        f64_variant(*old),
+                        f64_variant(*new),
+                    ),
+                    PropertyChange::RangeSmallChange { old, new } => (
+                        UIA_RangeValueSmallChangePropertyId,
+                        f64_variant(*old),
+                        f64_variant(*new),
+                    ),
+                    PropertyChange::RangeLargeChange { old, new } => (
+                        UIA_RangeValueLargeChangePropertyId,
+                        f64_variant(*old),
+                        f64_variant(*new),
+                    ),
+                    PropertyChange::RangeReadOnly { old, new } => (
+                        UIA_RangeValueIsReadOnlyPropertyId,
+                        bool_variant(*old),
+                        bool_variant(*new),
                     ),
                 };
                 // 安全：两个 VARIANT 在调用期间存活；UIA 复制事件参数。
@@ -309,6 +561,35 @@ pub(super) fn raise(window: &Arc<WindowAccessibility>, tree: &AccessibilityTree,
                     )
                 };
             }
+            Event::ElementSelected { node } => {
+                let Some(provider) = provider_for(window, tree, Some(*node)) else {
+                    continue;
+                };
+                // 安全：provider 在一次调用期间有效；UIA 只读取它并转发事件。
+                let _ = unsafe {
+                    UiaRaiseAutomationEvent(&provider, UIA_SelectionItem_ElementSelectedEventId)
+                };
+            }
+            Event::ElementRemovedFromSelection { node } => {
+                let Some(provider) = provider_for(window, tree, Some(*node)) else {
+                    continue;
+                };
+                // 安全：同上。
+                let _ = unsafe {
+                    UiaRaiseAutomationEvent(
+                        &provider,
+                        UIA_SelectionItem_ElementRemovedFromSelectionEventId,
+                    )
+                };
+            }
+            Event::SelectionInvalidated { container } => {
+                let Some(provider) = provider_for(window, tree, Some(*container)) else {
+                    continue;
+                };
+                // 安全：同上。
+                let _ =
+                    unsafe { UiaRaiseAutomationEvent(&provider, UIA_Selection_InvalidatedEventId) };
+            }
         }
     }
 }
@@ -348,7 +629,7 @@ fn toggle_variant(value: bool) -> VARIANT {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::host::accessibility::ControlType;
+    use crate::host::accessibility::{ControlType, RangeValue};
     use zenui_presentation::SnapshotActions;
     use zenui_render::Rect;
 
@@ -360,6 +641,11 @@ mod tests {
         focused: bool,
         toggle: Option<bool>,
         value: Option<&'static str>,
+        selected: Option<bool>,
+        expanded: Option<bool>,
+        range: Option<RangeValue>,
+        multi_selectable: Option<bool>,
+        required: bool,
     }
 
     impl Spec {
@@ -371,6 +657,11 @@ mod tests {
                 focused: false,
                 toggle: None,
                 value: None,
+                selected: None,
+                expanded: None,
+                range: None,
+                multi_selectable: None,
+                required: false,
             }
         }
 
@@ -408,6 +699,41 @@ mod tests {
                 ..self
             }
         }
+
+        fn selected(self, selected: bool) -> Self {
+            Self {
+                selected: Some(selected),
+                ..self
+            }
+        }
+
+        fn expanded(self, expanded: bool) -> Self {
+            Self {
+                expanded: Some(expanded),
+                ..self
+            }
+        }
+
+        fn ranged(self, range: RangeValue) -> Self {
+            Self {
+                range: Some(range),
+                ..self
+            }
+        }
+
+        fn multi(self, multi_selectable: bool) -> Self {
+            Self {
+                multi_selectable: Some(multi_selectable),
+                ..self
+            }
+        }
+
+        fn required(self) -> Self {
+            Self {
+                required: true,
+                ..self
+            }
+        }
     }
 
     /// 合成树只用于纯规划测试：节点身份是 runtime ID，不构造 NodeId。
@@ -424,6 +750,12 @@ mod tests {
             focused: false,
             offscreen: false,
             toggle_state: None,
+            selected: None,
+            expanded: None,
+            multi_selectable: None,
+            required: false,
+            range: None,
+            selection_container: false,
             actions: SnapshotActions::default(),
             value: None,
             composing: false,
@@ -448,6 +780,12 @@ mod tests {
                 focused: spec.focused,
                 offscreen: false,
                 toggle_state: spec.toggle,
+                selected: spec.selected,
+                expanded: spec.expanded,
+                multi_selectable: spec.multi_selectable,
+                required: spec.required,
+                range: spec.range,
+                selection_container: false,
                 actions: SnapshotActions::default(),
                 value: spec.value.map(str::to_owned),
                 composing: false,
@@ -458,6 +796,21 @@ mod tests {
                 children: Vec::new(),
             });
             nodes[parent].children.push(index);
+        }
+        // 与真实派生一致：非根节点只要有直接子节点声明 selected 就是容器。
+        let containers: Vec<bool> = nodes
+            .iter()
+            .enumerate()
+            .map(|(index, node)| {
+                index > 0
+                    && node
+                        .children
+                        .iter()
+                        .any(|child| nodes[*child].selected.is_some())
+            })
+            .collect();
+        for (node, container) in nodes.iter_mut().zip(containers) {
+            node.selection_container = container;
         }
         AccessibilityTree {
             nodes,
@@ -701,6 +1054,179 @@ mod tests {
             &[Spec::child(1).valued("a"), Spec::child(2).valued("b")],
         );
         assert_eq!(events(&old, &next, true), [Event::ChildAdded { child: 2 }]);
+    }
+
+    #[test]
+    fn selection_expand_and_range_changes_emit_one_event_each_in_order() {
+        let range = |value: f64, max: f64, step: f64, read_only: bool| {
+            RangeValue::new(value, 0.0, max, Some(step), read_only)
+        };
+        let old = tree(
+            true,
+            &[
+                Spec::child(1),
+                Spec::under(2, 0).selected(false),
+                Spec::under(3, 0).selected(true),
+                Spec::child(4).expanded(false),
+                Spec::child(5).ranged(range(1.0, 10.0, 1.0, false)),
+            ],
+        );
+        let next = tree(
+            true,
+            &[
+                Spec::child(1),
+                Spec::under(2, 0).selected(true),
+                Spec::under(3, 0).selected(false),
+                Spec::child(4).expanded(true),
+                Spec::child(5).ranged(range(3.0, 20.0, 2.0, true)),
+            ],
+        );
+        assert_eq!(
+            events(&old, &next, true),
+            [
+                Event::Property {
+                    target: Some(2),
+                    change: PropertyChange::IsSelected {
+                        old: false,
+                        new: true,
+                    },
+                },
+                Event::ElementSelected { node: 2 },
+                Event::Property {
+                    target: Some(3),
+                    change: PropertyChange::IsSelected {
+                        old: true,
+                        new: false,
+                    },
+                },
+                Event::ElementRemovedFromSelection { node: 3 },
+                Event::Property {
+                    target: Some(4),
+                    change: PropertyChange::ExpandCollapseState {
+                        old: false,
+                        new: true,
+                    },
+                },
+                Event::Property {
+                    target: Some(5),
+                    change: PropertyChange::RangeValue { old: 1.0, new: 3.0 },
+                },
+                Event::Property {
+                    target: Some(5),
+                    change: PropertyChange::RangeMaximum {
+                        old: 10.0,
+                        new: 20.0,
+                    },
+                },
+                Event::Property {
+                    target: Some(5),
+                    change: PropertyChange::RangeSmallChange { old: 1.0, new: 2.0 },
+                },
+                Event::Property {
+                    target: Some(5),
+                    change: PropertyChange::RangeLargeChange { old: 1.0, new: 2.0 },
+                },
+                Event::Property {
+                    target: Some(5),
+                    change: PropertyChange::RangeReadOnly {
+                        old: false,
+                        new: true,
+                    },
+                },
+                Event::SelectionInvalidated { container: 1 },
+            ]
+        );
+    }
+
+    #[test]
+    fn selection_events_need_a_change_and_coalesce_per_publication() {
+        let old = tree(
+            true,
+            &[
+                Spec::child(1),
+                Spec::under(2, 0).selected(true),
+                Spec::under(3, 0).selected(false),
+            ],
+        );
+        // 相同选择与相同展开/范围不产生任何事件。
+        let next = tree(
+            true,
+            &[
+                Spec::child(1),
+                Spec::under(2, 0).selected(true),
+                Spec::under(3, 0).selected(false),
+            ],
+        );
+        assert!(events(&old, &next, true).is_empty());
+
+        // 多个项同时变化时，每个项各一条属性与选择事件，容器只失效一次。
+        let next = tree(
+            true,
+            &[
+                Spec::child(1),
+                Spec::under(2, 0).selected(false),
+                Spec::under(3, 0).selected(true),
+            ],
+        );
+        assert_eq!(
+            events(&old, &next, true),
+            [
+                Event::Property {
+                    target: Some(2),
+                    change: PropertyChange::IsSelected {
+                        old: true,
+                        new: false,
+                    },
+                },
+                Event::ElementRemovedFromSelection { node: 2 },
+                Event::Property {
+                    target: Some(3),
+                    change: PropertyChange::IsSelected {
+                        old: false,
+                        new: true,
+                    },
+                },
+                Event::ElementSelected { node: 3 },
+                Event::SelectionInvalidated { container: 1 },
+            ]
+        );
+    }
+
+    #[test]
+    fn selection_container_capability_changes_emit_property_events() {
+        let old = tree(
+            true,
+            &[
+                Spec::child(1).multi(false),
+                Spec::under(2, 0).selected(true),
+            ],
+        );
+        let next = tree(
+            true,
+            &[
+                Spec::child(1).multi(true).required(),
+                Spec::under(2, 0).selected(true),
+            ],
+        );
+        assert_eq!(
+            events(&old, &next, true),
+            [
+                Event::Property {
+                    target: Some(1),
+                    change: PropertyChange::CanSelectMultiple {
+                        old: false,
+                        new: true,
+                    },
+                },
+                Event::Property {
+                    target: Some(1),
+                    change: PropertyChange::IsSelectionRequired {
+                        old: false,
+                        new: true,
+                    },
+                },
+            ]
+        );
     }
 
     #[test]

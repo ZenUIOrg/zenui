@@ -14,6 +14,8 @@ fn build(pressed: Signal<bool>, role: Signal<Role>) -> MountResult<MountPlan> {
                 orientation="vertical"
                 value-min="-1"
                 value-max="10"
+                value-step="0.5"
+                multi-selectable={false}
                 labelled-by={target}
                 controls={target}
             >
