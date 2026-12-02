@@ -1,0 +1,28 @@
+[package]
+name = "zenui-gallery"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+repository.workspace = true
+readme.workspace = true
+rust-version.workspace = true
+description = "Interactive validation gallery and deterministic offscreen paint-record goldens"
+
+[dependencies]
+zenui.workspace = true
+zenui-render.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+zenui-windows.workspace = true
+
+[lints]
+workspace = true
+
+[[bin]]
+name = "zenui-gallery"
+path = "src/bin/zenui-gallery.rs"
+
+[[bin]]
+name = "update-goldens"
+path = "src/bin/update_goldens.rs"

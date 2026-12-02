@@ -2559,6 +2559,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "zenui-gallery"
+version = "0.1.0"
+dependencies = [
+ "zenui",
+ "zenui-render",
+ "zenui-windows",
+]
+
+[[package]]
 name = "zenui-host"
 version = "0.1.0"
 dependencies = [

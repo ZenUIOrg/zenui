@@ -77,6 +77,7 @@ const ALLOWED: &[(&str, &[&str])] = &[
     ("zenui-app", &["zenui-core"]),
     ("zenui-conformance", &["zenui", "zenui-windows"]),
     ("zenui-demo", &["zenui-macro", "zenui-runtime"]),
+    ("zenui-gallery", &["zenui", "zenui-render", "zenui-windows"]),
     (
         "zenui-perf",
         &["zenui-macro", "zenui-render", "zenui-runtime"],

@@ -3,6 +3,11 @@
 # 只登记 Win32 常量与宿主代码里的既有标识符；它们不是英文单词，也不是拼写
 # 错误。新增拼写错误应在源码或文档处修正，而不是扩大这里的列表。
 
+# 黄金文件由 `update-goldens` 生成，包含字体/图标/图像身份哈希；十六进制串
+# 不是自然语言，拼写检查在这里只产生噪声。源码与文档仍参与检查。
+[files]
+extend-exclude = ["crates/gallery/goldens"]
+
 [default.extend-identifiers]
 FALT = "FALT"
 ptd = "ptd"

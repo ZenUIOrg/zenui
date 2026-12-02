@@ -101,7 +101,7 @@ pub const TEST_LAYERS: &[TestLayer] = &[
     TestLayer {
         name: "gallery",
         limit: 3,
-        rationale: "gallery 可见验收与确定性离屏回归的容量；crate 未加入 workspace 时该层占用为 0。",
+        rationale: "gallery 可见验收与确定性离屏回归的容量；当前离屏矩阵占用一个 goldens 目标，其余额度留给后续可见验收。",
     },
     TestLayer {
         name: "perf",
@@ -241,6 +241,11 @@ pub const TEST_TARGETS: &[TestTarget] = &[
         package: "zenui-windows",
         target: "hidden_smoke",
         layer: "windows",
+    },
+    TestTarget {
+        package: "zenui-gallery",
+        target: "goldens",
+        layer: "gallery",
     },
     TestTarget {
         package: "zenui-perf",
