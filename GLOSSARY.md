@@ -83,6 +83,10 @@ _Avoid_: widget id, handler handle
 行为过渡返回的一次性计时器命令（`TimerCommand::Set`/`Cancel`）：host 以“实例 + `TimerId`”为键，在注入时钟到期时派发类型化事件；重复 Set 替换，停止或卸载后取消（[行为内核](docs/internals/行为内核.md)）。
 _Avoid_: sleep, polling timer
 
+**Pressable**:
+`zenui::ui::behavior::pressable` 的可按下行为：指针按下/抬起/取消维护按压瞬态，Enter/Space 与运行时已路由的 click/tap 产生一条 `Command::Activate`，按下可发出焦点与指针捕获命令，禁用/inert 门结束瞬态，可切换时维护 `aria_pressed`。激活归属（行为拥有或运行时路由）决定谁产生激活，指针抬起从不自行激活（[可按下行为](docs/internals/可按下行为.md)）。
+_Avoid_: button hook, click handler
+
 **Selection model**:
 `zenui::ui::behavior::selection` 的 headless 选择状态机：以稳定项键保存 selected、active 与 anchor，支持单选/多选、范围扩展、全选、禁用跳过与 controlled/uncontrolled 值。项重排或过滤只重定位 active/anchor，不按下标改写选择；缺失键作为 stale 可查询（[选择与 listbox 模型](docs/internals/选择模型.md)）。
 _Avoid_: index selection, widget selection
