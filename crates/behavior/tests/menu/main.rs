@@ -8,6 +8,7 @@ mod checkable;
 mod controlled;
 mod direction;
 mod host;
+mod hover;
 mod navigation;
 mod submenu;
 mod support;

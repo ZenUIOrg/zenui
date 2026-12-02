@@ -18,6 +18,7 @@
 
 mod disclosure;
 mod feedback;
+pub mod menu;
 mod props;
 mod slider;
 mod tabs;
@@ -42,6 +43,11 @@ pub use control::{BoolChange, BoolProp, IndexChange, ToggleControlConfig};
 pub use disclosure::{
     Accordion, AccordionExpansion, AccordionHandler, AccordionItem, AccordionOptions,
     AccordionPolicy, Collapsible, CollapsibleHandler, CollapsibleOpen, CollapsibleOptions,
+};
+pub use menu::{
+    DropdownMenu, DropdownMenuOptions, Menu, MenuActivate, MenuCheckboxItem, MenuChecked,
+    MenuCheckedChange, MenuDismiss, MenuEntry, MenuGroup, MenuHandle, MenuItem, MenuOpen,
+    MenuOpenChange, MenuOptions, MenuRadioItem, MenuSelection, MenuSubmenu,
 };
 pub use radio::{RadioGroup, RadioGroupConfig, RadioItem, RadioSelection};
 pub use slider::{

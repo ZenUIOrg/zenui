@@ -1,6 +1,6 @@
 //! 根开合、层内方向键、Home/End、循环、禁用、typeahead 与激活。
 
-use zenui_behavior::kernel::Command;
+use zenui_behavior::kernel::{Behavior, Command};
 use zenui_behavior::menu::{MenuConfig, MenuEvent, MenuItem};
 use zenui_view::Key;
 
@@ -270,4 +270,24 @@ fn activation_can_keep_the_menu_open() {
     assert!(out.state.is_open());
     assert_eq!(out.state.active(), Some(2));
     assert_eq!(out.commands, vec![Command::Activate("c")]);
+}
+
+#[test]
+fn an_initially_open_menu_builds_its_root_level_without_commands() {
+    let (behavior, _) = start(MenuConfig::new().initially_open(true), disabled_middle());
+    let state = behavior.initial();
+    assert!(state.is_open());
+    assert_eq!(state.depth(), 0);
+    assert_eq!(state.active(), Some(0), "the first enabled item is active");
+
+    let out = apply(&behavior, &state, MenuEvent::Open);
+    assert!(!out.changed, "the existing open state is not re-opened");
+    assert!(out.commands.is_empty());
+
+    let out = apply(&behavior, &state, MenuEvent::Close);
+    assert!(!out.state.is_open());
+    assert_eq!(
+        out.commands,
+        vec![Command::Close("menu"), Command::Focus("trigger")]
+    );
 }
