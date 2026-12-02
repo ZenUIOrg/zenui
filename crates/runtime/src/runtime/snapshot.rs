@@ -211,7 +211,7 @@ impl State {
             Some(previous) if !full && !track.row_bands_dirty => previous.row_bands().to_vec(),
             _ => {
                 let mut row_bands = Vec::new();
-                collect_row_bands(self, &tree.nodes, &mut row_bands);
+                collect_row_bands(self, &tree.nodes, None, &mut row_bands);
                 row_bands
             }
         };

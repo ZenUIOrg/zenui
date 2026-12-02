@@ -9,8 +9,8 @@ use std::time::{Duration, Instant};
 
 use crate::zenui::prelude::*;
 use zenui_render::{
-    InteractionPaths, LayoutStats, PaintCache, PaintStats, Scene, SceneCache, SceneEnv, Theme,
-    Viewport,
+    InteractionPaths, LayoutStats, PaintCache, PaintStats, Scene, SceneCache, SceneEnv,
+    ScrollOffset, Theme, Viewport,
 };
 
 use crate::alloc;
@@ -254,6 +254,19 @@ impl WindowHarness {
     /// 设置环境滚动偏移；不触发运行时 turn。
     pub fn set_scroll_offset(&mut self, offset: i32) {
         self.env = self.env.clone().with_scroll_offset(offset);
+    }
+
+    /// 设置一个元素滚动容器的环境偏移；不触发运行时 turn。
+    ///
+    /// 场景构建时逐容器夹到内容范围。负载在样本之间保持请求稳定，因此
+    /// 采用值与请求值的差别不会进入计数。
+    pub fn set_container_scroll(&mut self, container: NodeId, offset: ScrollOffset) {
+        let mut offsets = self.env.scroll_offsets().to_vec();
+        match offsets.iter_mut().find(|(node, _)| *node == container) {
+            Some(entry) => entry.1 = offset,
+            None => offsets.push((container, offset)),
+        }
+        self.env = self.env.clone().with_scroll_offsets(offsets);
     }
 
     /// 在计时区外结算一次状态恢复：刷新、发布并更新场景基线。

@@ -79,8 +79,10 @@ pub struct TestSceneNode {
 pub struct TestSceneBand {
     /// 行带键。
     pub key: u64,
-    /// 行带顶端内容的场景坐标（四分之一像素）。
+    /// 行带顶端内容的未平移内容坐标（四分之一像素）。
     pub top: i32,
+    /// 场景解析出的所属滚动容器结构路径；窗口根为 `None`。
+    pub container: Option<String>,
     /// 统一行高（四分之一像素）。
     pub row_height: i32,
     /// 当前挂载起始行。
@@ -156,6 +158,9 @@ impl SceneSummary {
                 .map(|band| TestSceneBand {
                     key: band.key(),
                     top: quantize(band.top()),
+                    container: band
+                        .container()
+                        .and_then(|container| paths.get(&container).cloned()),
                     row_height: quantize(band.row_height()),
                     first_row: band.first_row(),
                     total_rows: band.total_rows(),

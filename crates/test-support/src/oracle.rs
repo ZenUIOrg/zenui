@@ -1408,8 +1408,9 @@ fn observed(snapshot: &PresentationSnapshot) -> Observed {
             .iter()
             .map(|band| {
                 format!(
-                    "{}:{:?}:{}:{}",
+                    "{}:{:?}:{:?}:{}:{}",
                     band.key(),
+                    band.container(),
                     band.row_height(),
                     band.first_row(),
                     band.total_rows()

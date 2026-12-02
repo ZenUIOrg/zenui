@@ -1092,24 +1092,35 @@ pub(super) fn collect_focusable(state: &State, nodes: &[MountedNode], order: &mu
 }
 
 /// 收集窗口化 For 的行带元数据；窗口外行没有节点，几何全靠这条记录定位。
+///
+/// `container` 是正在遍历的子树最近的垂直裁剪祖先元素。声明溢出是基础
+/// class 声明（状态变体只能设置绘制属性，宏与场景两侧都会拒绝），因此这里
+/// 读源码顺序的最后一条基础声明即可，不需要环境或主题。
 pub(super) fn collect_row_bands(
     state: &State,
     nodes: &[MountedNode],
+    container: Option<NodeId>,
     out: &mut Vec<SnapshotRowBand>,
 ) {
     for node in nodes {
         match node {
             MountedNode::Text(_) => {}
-            MountedNode::Element(id) => {
-                collect_row_bands(state, &state.elements[*id].children, out);
+            MountedNode::Element(element) => {
+                let id = state.elements[*element].id;
+                let container = if element_clips_vertically(state, *element) {
+                    Some(id)
+                } else {
+                    container
+                };
+                collect_row_bands(state, &state.elements[*element].children, container, out);
             }
             MountedNode::Component(id) => {
-                collect_row_bands(state, &state.components[*id].children, out);
+                collect_row_bands(state, &state.components[*id].children, container, out);
             }
             MountedNode::Show(payload) => {
                 let show = state.nodes.show(*payload);
                 if let Some(branch) = &show.active {
-                    collect_row_bands(state, &branch.children, out);
+                    collect_row_bands(state, &branch.children, container, out);
                 }
             }
             MountedNode::For(payload) => {
@@ -1118,6 +1129,7 @@ pub(super) fn collect_row_bands(
                     out.push(SnapshotRowBand::new(
                         for_node.band,
                         state.elements[top].id,
+                        container,
                         row_height,
                         for_node.first_row,
                         for_node.total_rows,
@@ -1125,12 +1137,36 @@ pub(super) fn collect_row_bands(
                 }
                 for key in &for_node.order {
                     if let Some(item) = for_node.items.get(key) {
-                        collect_row_bands(state, &item.children, out);
+                        collect_row_bands(state, &item.children, container, out);
                     }
                 }
             }
         }
     }
+}
+
+/// 元素按声明溢出是否在垂直轴上裁剪。
+///
+/// 任一轴非 `visible` 时两轴都生效（`visible` 轴按 CSS 规则变成 `auto`），
+/// 因此垂直裁剪等价于“至少一个轴不是 `visible`”。
+fn element_clips_vertically(state: &State, element: usize) -> bool {
+    let mut overflow_x = zenui_style::Overflow::Visible;
+    let mut overflow_y = zenui_style::Overflow::Visible;
+    for declaration in state.element_class_styles(element) {
+        if declaration.condition() != zenui_style::Condition::Base {
+            continue;
+        }
+        let zenui_style::StyleValue::Overflow(value) = declaration.value() else {
+            continue;
+        };
+        match declaration.property() {
+            zenui_style::Property::OverflowX => overflow_x = value,
+            zenui_style::Property::OverflowY => overflow_y = value,
+            _ => {}
+        }
+    }
+    !matches!(overflow_x, zenui_style::Overflow::Visible)
+        || !matches!(overflow_y, zenui_style::Overflow::Visible)
 }
 
 pub(super) fn snapshot_edit(local: &LocalState) -> Option<TextEditState> {

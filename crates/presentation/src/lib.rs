@@ -214,15 +214,16 @@ pub struct PresentationSnapshot {
     pub(crate) root: Arc<SnapshotRoot>,
 }
 
-/// 一个窗口化 `For` 的行带元数据；宿主据此把滚动偏移换算成行窗口。
+/// 一个窗口化 `For` 的行带元数据；宿主据此把容器滚动偏移换算成行窗口。
 ///
-/// `top` 是行带起点处的 spacer 元素，`first_row` 是当前已挂载的起始行，
-/// `total_rows` 是完整行数。行高是已声明的外层行槽高度；几何在场景构建
-/// 时才解析成逻辑点。
+/// `top` 是行带起点处的 spacer 元素，`container` 是行带所属的滚动容器，
+/// `first_row` 是当前已挂载的起始行，`total_rows` 是完整行数。行高是已
+/// 声明的外层行槽高度；几何在场景构建时才解析成逻辑点。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct SnapshotRowBand {
     pub(crate) key: u64,
     pub(crate) top: NodeId,
+    pub(crate) container: Option<NodeId>,
     pub(crate) row_height: Length,
     pub(crate) first_row: usize,
     pub(crate) total_rows: usize,
@@ -234,6 +235,7 @@ impl SnapshotRowBand {
     pub const fn new(
         key: u64,
         top: NodeId,
+        container: Option<NodeId>,
         row_height: Length,
         first_row: usize,
         total_rows: usize,
@@ -241,6 +243,7 @@ impl SnapshotRowBand {
         Self {
             key,
             top,
+            container,
             row_height,
             first_row,
             total_rows,
@@ -255,6 +258,14 @@ impl SnapshotRowBand {
     /// 行带内容起点处的 spacer 元素。
     pub const fn top(self) -> NodeId {
         self.top
+    }
+
+    /// 行带所属的滚动容器元素；窗口根为 `None`。
+    ///
+    /// runtime 按已挂载祖先的声明溢出解析到最近的垂直裁剪元素。场景在
+    /// 布局后的祖先链上复核，并以 `SceneRowBand` 报告实际视口的几何。
+    pub const fn container(self) -> Option<NodeId> {
+        self.container
     }
 
     /// 声明的统一行槽高度。

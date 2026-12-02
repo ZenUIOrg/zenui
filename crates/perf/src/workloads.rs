@@ -9,6 +9,7 @@ use std::collections::BTreeMap;
 use std::time::Instant;
 
 use zenui_macro::{component, view};
+use zenui_render::ScrollOffset;
 
 use crate::baseline::Timing;
 use crate::harness::{
@@ -87,6 +88,10 @@ pub const WORKLOADS: &[Workload] = &[
     Workload {
         name: "scroll_10k_cross_row",
         run: scroll_10k_cross_row,
+    },
+    Workload {
+        name: "scroll_10k_nested",
+        run: scroll_10k_nested,
     },
     Workload {
         name: "theme_switch",
@@ -184,6 +189,54 @@ fn BenchWindow(store: Store, rows: usize) -> MountResult<MountPlan> {
     }
 }
 
+/// 与 [`BenchWindow`] 相同的 10k 行窗口化列表，放在固定高度的滚动容器里。
+///
+/// 行带所属容器是列表本身；`gap-0` 内容视图保持两段 spacer 的声明高度，
+/// 因此内容范围恒为 `10k × 行高`，与挂载窗口无关。
+#[component]
+fn NestedBenchWindow(store: Store, rows: usize) -> MountResult<MountPlan> {
+    let visible = memo(move || store.rows(Filter::All));
+
+    view! {
+        <view>
+            <button
+                aria:label="seed"
+                on:click={move || {
+                    let mut transaction = Transaction::new();
+                    for index in 0..rows {
+                        transaction = transaction.write(store.insert(format!("row {index:05}")));
+                    }
+                    let _ = transaction.finish();
+                }}
+            >"Seed"</button>
+            <view
+                aria:label="list"
+                class="overflow-y-auto"
+                style:height={once(px(320.0))}
+            >
+                <view class="gap-0">
+                    <For
+                        each={visible}
+                        store={store}
+                        key={|row: &TodoRow| row.id}
+                        row-height={px(ROW_HEIGHT_PX)}
+                    >
+                        {move |row: RowView<TodoRow>| {
+                            let completed = store.completed(row.key());
+                            view! {
+                                <view style:height={once(px(ROW_HEIGHT_PX))}>
+                                    <text>{once(row.get().title.clone())}</text>
+                                    <checkbox checked={completed} />
+                                </view>
+                            }
+                        }}
+                    </For>
+                </view>
+            </view>
+        </view>
+    }
+}
+
 #[component]
 fn DirectRows(store: Store, rows: usize, shared: Signal<String>) -> MountResult<MountPlan> {
     let visible = memo(move || store.rows(Filter::All));
@@ -238,6 +291,21 @@ fn single(rows: usize) -> PerfResult<(Runtime, WindowCtx)> {
     let window = app
         .open_window("main", move |_| {
             view! { <BenchWindow store={store} rows={rows} /> }
+        })
+        .map_err(|error| fail(error.to_string()))?;
+    app.click_label("seed")
+        .map_err(|error| fail(error.to_string()))?;
+    Ok((app, window))
+}
+
+fn nested(rows: usize) -> PerfResult<(Runtime, WindowCtx)> {
+    let mut app = Runtime::new();
+    let store = app
+        .setup(Store::new)
+        .map_err(|error| fail(error.to_string()))?;
+    let window = app
+        .open_window("main", move |_| {
+            view! { <NestedBenchWindow store={store} rows={rows} /> }
         })
         .map_err(|error| fail(error.to_string()))?;
     app.click_label("seed")
@@ -571,6 +639,62 @@ fn scroll_10k_cross_row() -> PerfResult<Measurement> {
         clock_ns: samples.clock_ns,
         notes: vec![String::from(
             "crossing one row mounts/unmounts one row; at most one structure turn and one scene build",
+        )],
+    })
+}
+
+/// 行窗口由元素滚动容器的偏移驱动：容器滚到第 250 行，跨一行移动窗口。
+///
+/// 场景元素数、布局重算与 damage 都必须只随挂载窗口变化，与 10k 行总数
+/// 和容器偏移大小无关。
+fn scroll_10k_nested() -> PerfResult<Measurement> {
+    let (app, window) = nested(ROWS)?;
+    let mut harness = WindowHarness::new(app, window, true)?;
+    let list = harness.labeled_node("list")?;
+    let band = row_band(&harness.app, harness.window)?;
+    let first_row = 250_i32;
+    harness.set_container_scroll(list, ScrollOffset::new(0, first_row * ROW_HEIGHT_PX as i32));
+    let mut first = first_row as usize;
+    let samples = SampleSet::run(|| {
+        repeat(32, || {
+            first = if first == first_row as usize {
+                first_row as usize + 1
+            } else {
+                first_row as usize
+            };
+            harness.measure(|app| {
+                turn_clean(app.set_row_window(window, band, first, WINDOW_ROWS))?;
+                Ok(())
+            })
+        })
+    })?;
+    Ok(Measurement {
+        counters: samples.max,
+        limits: limits(&[
+            ("changed_turns", 1),
+            ("bindings_evaluated", 8),
+            ("memo_recomputed", 0),
+            ("snapshot_roots_built", 1),
+            ("snapshot_nodes_rebuilt", 32),
+            ("delta_full_roots", 0),
+            ("layout_roots", 1),
+            ("scene_builds", 2),
+            ("revision_advanced", 1),
+            ("scene_elements", 160),
+            ("snapshot_nodes_copied", 32),
+            // For 子树（挂载行与 spacer）加祖先路径。
+            ("layout_nodes_recomputed", 200),
+            ("layout_full_rebuilds", 0),
+            ("paint_elements_rebuilt", 160),
+            ("damage_elements", 160),
+            ("damage_area", 630_000),
+            ("allocations", 2_500),
+        ]),
+        times_ns: samples.times_ns,
+        repeats: 32,
+        clock_ns: samples.clock_ns,
+        notes: vec![String::from(
+            "a 10k-row windowed list inside a 320-point scroll container; one row crosses the window",
         )],
     })
 }

@@ -1076,3 +1076,245 @@ fn closing_and_reopening_starts_container_offsets_at_zero() {
         "close releases the activation and its container offsets"
     );
 }
+
+/// 嵌套滚动容器里的 10k 行窗口化列表：每行一个固定 24 点高的按钮。
+///
+/// 滚动容器固定 320 点高，`gap-0` 内容视图保持 spacer 的声明高度；滚动
+/// 只改变容器偏移，行夹具与业务行集不变。
+#[component]
+fn VirtualizedNestedRows(store: Store) -> MountResult<MountPlan> {
+    let visible = memo(move || store.rows(Filter::All));
+    view! {
+        <view>
+            <button aria:label="seed" on:click={move || -> Result<(), WriteError> {
+                let mut transaction = Transaction::new();
+                for index in 0..10_000 {
+                    transaction = transaction.write(store.insert(format!("row {index:05}")));
+                }
+                transaction.finish()
+            }}>"Seed"</button>
+            <button aria:label="reverse" on:click={move || {
+                let ids: Vec<TodoId> = store.keys(Filter::All);
+                let reversed: Vec<TodoId> = ids.into_iter().rev().collect();
+                let _ = Transaction::new().write(store.reorder(&reversed)).finish();
+            }}>"Reverse"</button>
+            <view
+                aria:label="list"
+                class="overflow-y-auto"
+                style:height={once(px(320.0))}
+            >
+                <view class="gap-0">
+                    <For
+                        each={visible}
+                        store={store}
+                        key={|row: &TodoRow| row.id}
+                        row-height={px(24.0)}
+                    >
+                        {move |row: RowView<TodoRow>| {
+                            let title = store.title(row.key()).read_once()?;
+                            view! {
+                                <button
+                                    aria:label={once(format!("row {title}"))}
+                                    style:height={once(px(24.0))}
+                                >"row"</button>
+                            }
+                        }}
+                    </For>
+                </view>
+            </view>
+        </view>
+    }
+}
+
+fn nested_virtual_host() -> Host {
+    let mut runtime = Runtime::new();
+    let store = runtime.setup(Store::new).expect("the row store");
+    runtime
+        .declare_windows(move |catalog| {
+            catalog.window(WindowSpec::new(MAIN).primary().sized(480, 360), move |_| {
+                view! { <VirtualizedNestedRows store={store} /> }
+            })?;
+            Ok(())
+        })
+        .expect("declare the virtualized window");
+    runtime.show(MAIN).expect("show the window");
+    runtime.click_label("seed").expect("seed ten thousand rows");
+    let mut host = Host::open(runtime, HostConfig::hidden()).expect("open the nested host");
+    host.render().expect("render the virtualized list");
+    host
+}
+
+#[test]
+fn scrolling_a_nested_container_advances_the_row_window() {
+    let mut host = nested_virtual_host();
+    let list = labelled(&host, "list");
+    let initial = host.presentation(MAIN).expect("snapshot");
+    let band = initial.row_bands()[0];
+    assert_eq!(
+        band.container(),
+        Some(list),
+        "the list is the band viewport"
+    );
+    assert_eq!(band.total_rows(), 10_000);
+    assert_eq!(band.first_row(), 0);
+    assert!(
+        initial.elements().count() < 300,
+        "only the mounted window is committed"
+    );
+    let first_row = initial
+        .find_label("row row 00000")
+        .expect("the first row")
+        .id();
+
+    with_main(&mut host, |_, window| {
+        window
+            .container_offsets
+            .insert(list, ScrollOffset::new(0, 240));
+        Ok(())
+    });
+    host.render().expect("render the scrolled container");
+
+    let scene = host.scene(MAIN).expect("scene");
+    assert_eq!(
+        scene.row_bands()[0].first_row(),
+        10,
+        "240 points of 24-point rows advance ten rows"
+    );
+    let snapshot = host.presentation(MAIN).expect("snapshot");
+    let band = snapshot.row_bands()[0];
+    assert_eq!(band.first_row(), 10);
+    assert_eq!(band.total_rows(), 10_000, "the declared extent stays whole");
+    assert!(
+        snapshot.find_label("row row 00000").is_none(),
+        "the row above the window is unmounted"
+    );
+    assert!(
+        snapshot.find_label("row row 00010").is_some(),
+        "the first row of the new window is mounted"
+    );
+    assert!(
+        snapshot.elements().count() < 300,
+        "the scrolled window stays bounded"
+    );
+    assert_eq!(
+        host.runtime.node_status(first_row),
+        NodeStatus::Stale,
+        "the unmounted row's Node ID is stale"
+    );
+
+    with_main(&mut host, |_, window| {
+        window.container_offsets.insert(list, ScrollOffset::ZERO);
+        Ok(())
+    });
+    host.render().expect("render the restored top");
+    let restored = host.presentation(MAIN).expect("snapshot");
+    let remounted = restored
+        .find_label("row row 00000")
+        .expect("the first row is mounted again")
+        .id();
+    assert_ne!(
+        remounted, first_row,
+        "a re-entering row mounts with a fresh Node ID"
+    );
+}
+
+#[test]
+fn a_nested_row_window_keeps_a_focused_row_within_one_row_of_grace() {
+    let mut host = nested_virtual_host();
+    let list = labelled(&host, "list");
+    host.runtime
+        .focus("row row 00000")
+        .expect("focus the first row");
+    host.render().expect("render the focused row");
+    let focused = host
+        .presentation(MAIN)
+        .expect("snapshot")
+        .find_label("row row 00000")
+        .expect("the focused row")
+        .id();
+
+    // 前移一行：请求窗口从第 1 行开始，聚焦行在窗口外恰好一行。
+    with_main(&mut host, |_, window| {
+        window
+            .container_offsets
+            .insert(list, ScrollOffset::new(0, 24));
+        Ok(())
+    });
+    host.render().expect("render the grace frame");
+    let snapshot = host.presentation(MAIN).expect("snapshot");
+    assert_eq!(
+        snapshot.row_bands()[0].first_row(),
+        0,
+        "the runtime expands the window by one row to keep the focus mounted"
+    );
+    assert_eq!(
+        snapshot.focus(),
+        Some(focused),
+        "one row of grace keeps the focused row mounted"
+    );
+
+    // 再前移一行：聚焦行离开两行，宿主先 blur，再应用窗口。
+    with_main(&mut host, |_, window| {
+        window
+            .container_offsets
+            .insert(list, ScrollOffset::new(0, 48));
+        Ok(())
+    });
+    host.render().expect("render the blurring frame");
+    let snapshot = host.presentation(MAIN).expect("snapshot");
+    assert_eq!(
+        snapshot.row_bands()[0].first_row(),
+        2,
+        "the requested window applies once the focus leaves"
+    );
+    assert_eq!(
+        snapshot.focus(),
+        None,
+        "a row outside the grace window is dropped instead of reassigned"
+    );
+    assert_eq!(
+        host.runtime.node_status(focused),
+        NodeStatus::Stale,
+        "the blurred row unmounts with the old window"
+    );
+}
+
+#[test]
+fn reordering_after_a_nested_scroll_rewindows_without_duplicate_keys() {
+    let mut host = nested_virtual_host();
+    let list = labelled(&host, "list");
+    with_main(&mut host, |_, window| {
+        window
+            .container_offsets
+            .insert(list, ScrollOffset::new(0, 240));
+        Ok(())
+    });
+    host.render().expect("render the scrolled container");
+    let before = host.presentation(MAIN).expect("snapshot");
+    assert_eq!(before.row_bands()[0].first_row(), 10);
+
+    host.runtime
+        .click_label("reverse")
+        .expect("reverse the rows");
+    host.render().expect("render the reversed list");
+    let snapshot = host.presentation(MAIN).expect("snapshot");
+    let band = snapshot.row_bands()[0];
+    assert_eq!(band.total_rows(), 10_000, "reordering keeps the row set");
+    assert_eq!(
+        band.first_row(),
+        10,
+        "the mounted row window survives a keyed reorder"
+    );
+    assert!(
+        snapshot.find_label("row row 00010").is_none(),
+        "the old tenth row moved to the tail"
+    );
+    assert!(
+        snapshot.find_label("row row 09989").is_some(),
+        "the reversed tenth row is mounted"
+    );
+    assert!(
+        snapshot.elements().count() < 300,
+        "the reordered window stays bounded"
+    );
+}
