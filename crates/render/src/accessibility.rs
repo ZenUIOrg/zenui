@@ -8,12 +8,16 @@ use std::collections::HashMap;
 
 use zenui_presentation::{
     NodeId, PresentationSnapshot, SnapshotAction, SnapshotActions, SnapshotAttr, SnapshotElement,
-    SnapshotNode, SnapshotState,
+    SnapshotNode, SnapshotOrientation, SnapshotState,
 };
 use zenui_style::vocabulary::Role;
 
 use crate::layout::geometry::{Rect, Viewport};
 use crate::scene::{DecorationKind, Scene};
+
+mod structure;
+
+use self::structure::{band_parents, derive_structure};
 
 /// 实时区域的播报优先级。
 ///
@@ -79,6 +83,8 @@ pub enum ControlType {
     Table,
     /// 表格或网格中的一行。
     DataItem,
+    /// 表格的行头或列头单元格。
+    HeaderItem,
     /// 导航链接。
     Hyperlink,
     /// 菜单容器。
@@ -131,6 +137,7 @@ pub fn role_control_type(role: Role) -> ControlType {
         Role::Table => ControlType::Table,
         Role::Row => ControlType::DataItem,
         Role::Cell => ControlType::DataItem,
+        Role::RowHeader | Role::ColumnHeader => ControlType::HeaderItem,
         Role::ScrollView => ControlType::Pane,
         Role::Image => ControlType::Image,
         Role::Link => ControlType::Hyperlink,
@@ -173,6 +180,14 @@ pub struct AccessibleNode {
     required: bool,
     range: Option<RangeValue>,
     selection_container: bool,
+    level: Option<u8>,
+    position_in_set: Option<i32>,
+    size_of_set: Option<i32>,
+    orientation: Option<SnapshotOrientation>,
+    grid: Option<GridInfo>,
+    grid_item: Option<GridItemInfo>,
+    table: Option<TableInfo>,
+    table_item: Option<TableItemInfo>,
     actions: SnapshotActions,
     value: Option<String>,
     composing: bool,
@@ -299,6 +314,179 @@ pub fn range_value_of(element: &SnapshotElement) -> Option<RangeValue> {
         step,
         read_only,
     })
+}
+
+/// 网格或表格容器的已提交结构。
+///
+/// 行列计数在发布时从结构派生一次：`table` 子树里的 `row` 是行，
+/// `cell`/`rowheader`/`columnheader` 是单元格。窗口化 `For` 的行带把行数
+/// 扩展成声明的总行数，虚拟窗口外的行没有节点。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct GridInfo {
+    row_count: i32,
+    column_count: i32,
+}
+
+impl GridInfo {
+    /// 从行列计数构造；只供派生路径与测试使用。
+    pub const fn new(row_count: i32, column_count: i32) -> Self {
+        Self {
+            row_count,
+            column_count,
+        }
+    }
+
+    /// 行数；窗口化表格是声明的总行数。
+    pub const fn row_count(self) -> i32 {
+        self.row_count
+    }
+
+    /// 列数；取已挂载行中最多的单元格数。
+    pub const fn column_count(self) -> i32 {
+        self.column_count
+    }
+}
+
+/// 单元格在网格中的位置。
+///
+/// 跨度固定为 1：一份已提交单元格就是一个格子，布局跨 span 不进入 UIA。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct GridItemInfo {
+    row: i32,
+    column: i32,
+    grid: NodeId,
+}
+
+impl GridItemInfo {
+    /// 从零基行列与所属容器构造。
+    pub const fn new(row: i32, column: i32, grid: NodeId) -> Self {
+        Self { row, column, grid }
+    }
+
+    /// 零基行号；窗口化行使用声明的逻辑行号。
+    pub const fn row(self) -> i32 {
+        self.row
+    }
+
+    /// 零基列号。
+    pub const fn column(self) -> i32 {
+        self.column
+    }
+
+    /// 行跨度；框架固定为 1。
+    pub const fn row_span(self) -> i32 {
+        1
+    }
+
+    /// 列跨度；框架固定为 1。
+    pub const fn column_span(self) -> i32 {
+        1
+    }
+
+    /// 所属网格容器。
+    pub const fn grid(self) -> NodeId {
+        self.grid
+    }
+}
+
+/// 表格容器的已提交结构与表头。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TableInfo {
+    row_count: i32,
+    column_count: i32,
+    row_headers: Vec<NodeId>,
+    column_headers: Vec<NodeId>,
+}
+
+impl TableInfo {
+    /// 从计数与已提交表头构造。
+    pub fn new(
+        row_count: i32,
+        column_count: i32,
+        row_headers: Vec<NodeId>,
+        column_headers: Vec<NodeId>,
+    ) -> Self {
+        Self {
+            row_count,
+            column_count,
+            row_headers,
+            column_headers,
+        }
+    }
+
+    /// 行数；窗口化表格是声明的总行数。
+    pub const fn row_count(&self) -> i32 {
+        self.row_count
+    }
+
+    /// 列数。
+    pub const fn column_count(&self) -> i32 {
+        self.column_count
+    }
+
+    /// 行头单元格，按行优先顺序。
+    pub fn row_headers(&self) -> &[NodeId] {
+        &self.row_headers
+    }
+
+    /// 列头单元格，按行优先顺序。
+    pub fn column_headers(&self) -> &[NodeId] {
+        &self.column_headers
+    }
+}
+
+/// 单元格作为表格项时的位置与关联表头。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TableItemInfo {
+    row: i32,
+    column: i32,
+    row_headers: Vec<NodeId>,
+    column_headers: Vec<NodeId>,
+    table: NodeId,
+}
+
+impl TableItemInfo {
+    /// 从位置、关联表头与所属表格构造。
+    pub fn new(
+        row: i32,
+        column: i32,
+        row_headers: Vec<NodeId>,
+        column_headers: Vec<NodeId>,
+        table: NodeId,
+    ) -> Self {
+        Self {
+            row,
+            column,
+            row_headers,
+            column_headers,
+            table,
+        }
+    }
+
+    /// 零基行号。
+    pub const fn row(&self) -> i32 {
+        self.row
+    }
+
+    /// 零基列号。
+    pub const fn column(&self) -> i32 {
+        self.column
+    }
+
+    /// 同一行里的行头单元格。
+    pub fn row_headers(&self) -> &[NodeId] {
+        &self.row_headers
+    }
+
+    /// 同一列里的列头单元格。
+    pub fn column_headers(&self) -> &[NodeId] {
+        &self.column_headers
+    }
+
+    /// 所属表格容器。
+    pub const fn table(&self) -> NodeId {
+        self.table
+    }
 }
 
 /// 文本输入的选区与字符几何。
@@ -634,6 +822,46 @@ impl AccessibleNode {
         self.range.is_some()
     }
 
+    /// 显式或结构派生的层级；树项的层级按树深度派生。
+    pub const fn level(&self) -> Option<u8> {
+        self.level
+    }
+
+    /// 在同类兄弟集合中的一基位置；列表项、树项与表格行有值。
+    pub const fn position_in_set(&self) -> Option<i32> {
+        self.position_in_set
+    }
+
+    /// 同类兄弟集合的大小；与 [`Self::position_in_set`] 成对。
+    pub const fn size_of_set(&self) -> Option<i32> {
+        self.size_of_set
+    }
+
+    /// 已提交的方向语义。
+    pub const fn orientation(&self) -> Option<SnapshotOrientation> {
+        self.orientation
+    }
+
+    /// 网格/表格容器的行列结构；普通节点为 `None`。
+    pub const fn grid(&self) -> Option<GridInfo> {
+        self.grid
+    }
+
+    /// 单元格在网格中的位置；只有表格结构里的单元格有值。
+    pub const fn grid_item(&self) -> Option<GridItemInfo> {
+        self.grid_item
+    }
+
+    /// 表格容器的结构与表头；只有 `table` 角色节点有值。
+    pub fn table(&self) -> Option<&TableInfo> {
+        self.table.as_ref()
+    }
+
+    /// 单元格作为表格项的位置与关联表头。
+    pub fn table_item(&self) -> Option<&TableItemInfo> {
+        self.table_item.as_ref()
+    }
+
     /// 快照声明的用户动作。
     pub const fn actions(&self) -> SnapshotActions {
         self.actions
@@ -739,6 +967,14 @@ pub fn build(
         required: false,
         range: None,
         selection_container: false,
+        level: None,
+        position_in_set: None,
+        size_of_set: None,
+        orientation: None,
+        grid: None,
+        grid_item: None,
+        table: None,
+        table_item: None,
         actions: SnapshotActions::default(),
         value: None,
         composing: false,
@@ -773,6 +1009,13 @@ pub fn build(
     for (node, container) in builder.nodes.iter_mut().zip(containers) {
         node.selection_container = container;
     }
+    // 结构语义在全部节点生成后按已提交形状派生一次：树层级、集合位置与
+    // 表格行列/表头。行带只扩展行数的逻辑范围，虚拟窗口外的行没有节点，
+    // 因此这里不保存第二份行状态。
+    //
+    // 行带顶端是 `role=spacer` 的元素，树构建会跳过它；把行带挂到它的
+    // 父节点上，派生扫描在遍历该父节点的子节点时应用已声明的起始行与总行数。
+    derive_structure(&mut builder.nodes, &band_parents(snapshot));
     AccessibilitySnapshot {
         nodes: builder.nodes,
         by_node: builder.by_node,
@@ -880,6 +1123,14 @@ impl TreeBuilder<'_> {
             required: semantics.state(SnapshotState::Required) == Some(true),
             range: range_value_of(element),
             selection_container: false,
+            level: semantics.level(),
+            position_in_set: None,
+            size_of_set: None,
+            orientation: semantics.orientation(),
+            grid: None,
+            grid_item: None,
+            table: None,
+            table_item: None,
             actions: semantics.actions(),
             value,
             composing,
@@ -1095,6 +1346,8 @@ mod tests {
         (Role::Table, ControlType::Table),
         (Role::Row, ControlType::DataItem),
         (Role::Cell, ControlType::DataItem),
+        (Role::RowHeader, ControlType::HeaderItem),
+        (Role::ColumnHeader, ControlType::HeaderItem),
         (Role::ScrollView, ControlType::Pane),
         (Role::Image, ControlType::Image),
         (Role::Link, ControlType::Hyperlink),

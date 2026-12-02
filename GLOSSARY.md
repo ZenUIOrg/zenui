@@ -448,7 +448,7 @@ Provider action 的 Node 载荷：Invoke、Toggle、ReplaceValue、SetSelection�
 _Avoid_: UIA command (when meaning the Node payload), native click
 
 **Accessibility event**:
-相邻两次已发布 UIA 树按 runtime ID 比较后产生、在发布线程投递的一次通知；顺序为关闭、出现、结构、属性、播报、焦点。关闭（Window/Menu/ToolTip）在发布替换前按旧树投递，其余事件在替换后按新树投递。UIA 整树发布并比较相邻发布，`PresentationDelta` 只给 renderer，不参与事件派生。只有前台窗口投递焦点事件，后台焦点变化不在激活时补发；焦点清空以 `GetFocus` 为空表达，没有单独事件。hover/press 与滚动几何不进入树，因此不产生事件。
+相邻两次已发布 UIA 树按 runtime ID 比较后产生、在发布线程投递的一次通知；顺序为关闭、出现、结构、属性、播报、焦点。关闭（Window/Menu/ToolTip）在发布替换前按旧树投递，其余事件在替换后按新树投递。UIA 整树发布并比较相邻发布，`PresentationDelta` 只给 renderer，不参与事件派生。只有前台窗口投递焦点事件，后台焦点变化不在激活时补发；焦点清空以 `GetFocus` 为空表达，没有单独事件。hover/press 不进入树，因此不产生事件；滚动偏移与可滚动性变化各投递一条滚动属性事件，但不产生结构或选择事件。
 _Avoid_: accessibility notification (when meaning transient UI changes), screen reader message
 
 **In-window dialog**:

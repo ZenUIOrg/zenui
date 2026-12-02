@@ -24,6 +24,7 @@
 
 mod bridge;
 mod events;
+mod grid;
 mod overlays;
 mod patterns;
 mod scroll;
@@ -52,21 +53,26 @@ use windows::Win32::UI::Accessibility::{
     IScrollItemProvider_Impl, IToggleProvider, IToggleProvider_Impl, IValueProvider,
     IValueProvider_Impl, NavigateDirection, NavigateDirection_FirstChild,
     NavigateDirection_LastChild, NavigateDirection_NextSibling, NavigateDirection_Parent,
-    NavigateDirection_PreviousSibling, ProviderOptions, ProviderOptions_ServerSideProvider,
-    ToggleState, ToggleState_Off, ToggleState_On, UIA_AcceleratorKeyPropertyId,
-    UIA_AccessKeyPropertyId, UIA_AutomationIdPropertyId, UIA_BoundingRectanglePropertyId,
-    UIA_ButtonControlTypeId, UIA_CheckBoxControlTypeId, UIA_ClassNamePropertyId,
-    UIA_ComboBoxControlTypeId, UIA_ControlTypePropertyId, UIA_CustomControlTypeId,
-    UIA_DataItemControlTypeId, UIA_E_ELEMENTNOTAVAILABLE, UIA_E_INVALIDOPERATION,
-    UIA_E_NOTSUPPORTED, UIA_EditControlTypeId, UIA_ExpandCollapseExpandCollapseStatePropertyId,
-    UIA_ExpandCollapsePatternId, UIA_FrameworkIdPropertyId, UIA_GroupControlTypeId,
-    UIA_HasKeyboardFocusPropertyId, UIA_HyperlinkControlTypeId, UIA_ImageControlTypeId,
-    UIA_InvokePatternId, UIA_IsContentElementPropertyId, UIA_IsControlElementPropertyId,
-    UIA_IsDialogPropertyId, UIA_IsEnabledPropertyId, UIA_IsKeyboardFocusablePropertyId,
-    UIA_IsOffscreenPropertyId, UIA_IsPasswordPropertyId, UIA_ListControlTypeId,
-    UIA_ListItemControlTypeId, UIA_LiveSettingPropertyId, UIA_MenuControlTypeId,
-    UIA_MenuItemControlTypeId, UIA_NamePropertyId, UIA_NativeWindowHandlePropertyId,
-    UIA_PaneControlTypeId, UIA_ProcessIdPropertyId, UIA_ProgressBarControlTypeId,
+    NavigateDirection_PreviousSibling, OrientationType_Horizontal, OrientationType_Vertical,
+    ProviderOptions, ProviderOptions_ServerSideProvider, RowOrColumnMajor_RowMajor, ToggleState,
+    ToggleState_Off, ToggleState_On, UIA_AcceleratorKeyPropertyId, UIA_AccessKeyPropertyId,
+    UIA_AutomationIdPropertyId, UIA_BoundingRectanglePropertyId, UIA_ButtonControlTypeId,
+    UIA_CheckBoxControlTypeId, UIA_ClassNamePropertyId, UIA_ComboBoxControlTypeId,
+    UIA_ControlTypePropertyId, UIA_CustomControlTypeId, UIA_DataItemControlTypeId,
+    UIA_E_ELEMENTNOTAVAILABLE, UIA_E_INVALIDOPERATION, UIA_E_NOTSUPPORTED, UIA_EditControlTypeId,
+    UIA_ExpandCollapseExpandCollapseStatePropertyId, UIA_ExpandCollapsePatternId,
+    UIA_FrameworkIdPropertyId, UIA_GridColumnCountPropertyId, UIA_GridItemColumnPropertyId,
+    UIA_GridItemColumnSpanPropertyId, UIA_GridItemPatternId, UIA_GridItemRowPropertyId,
+    UIA_GridItemRowSpanPropertyId, UIA_GridPatternId, UIA_GridRowCountPropertyId,
+    UIA_GroupControlTypeId, UIA_HasKeyboardFocusPropertyId, UIA_HeaderItemControlTypeId,
+    UIA_HyperlinkControlTypeId, UIA_ImageControlTypeId, UIA_InvokePatternId,
+    UIA_IsContentElementPropertyId, UIA_IsControlElementPropertyId, UIA_IsDialogPropertyId,
+    UIA_IsEnabledPropertyId, UIA_IsKeyboardFocusablePropertyId, UIA_IsOffscreenPropertyId,
+    UIA_IsPasswordPropertyId, UIA_IsRequiredForFormPropertyId, UIA_LevelPropertyId,
+    UIA_ListControlTypeId, UIA_ListItemControlTypeId, UIA_LiveSettingPropertyId,
+    UIA_MenuControlTypeId, UIA_MenuItemControlTypeId, UIA_NamePropertyId,
+    UIA_NativeWindowHandlePropertyId, UIA_OrientationPropertyId, UIA_PaneControlTypeId,
+    UIA_PositionInSetPropertyId, UIA_ProcessIdPropertyId, UIA_ProgressBarControlTypeId,
     UIA_ProviderDescriptionPropertyId, UIA_RadioButtonControlTypeId,
     UIA_RangeValueIsReadOnlyPropertyId, UIA_RangeValueLargeChangePropertyId,
     UIA_RangeValueMaximumPropertyId, UIA_RangeValueMinimumPropertyId, UIA_RangeValuePatternId,
@@ -74,22 +80,26 @@ use windows::Win32::UI::Accessibility::{
     UIA_ScrollPatternId, UIA_SelectionCanSelectMultiplePropertyId,
     UIA_SelectionIsSelectionRequiredPropertyId, UIA_SelectionItemIsSelectedPropertyId,
     UIA_SelectionItemPatternId, UIA_SelectionPatternId, UIA_SeparatorControlTypeId,
-    UIA_SliderControlTypeId, UIA_StatusBarControlTypeId, UIA_TabControlTypeId,
-    UIA_TabItemControlTypeId, UIA_TableControlTypeId, UIA_TextControlTypeId, UIA_TextPatternId,
-    UIA_TogglePatternId, UIA_ToggleToggleStatePropertyId, UIA_ToolBarControlTypeId,
-    UIA_ToolTipControlTypeId, UIA_TreeControlTypeId, UIA_TreeItemControlTypeId, UIA_ValuePatternId,
-    UIA_WindowControlTypeId, UIA_WindowIsModalPropertyId, UIA_WindowIsTopmostPropertyId,
-    UIA_WindowPatternId, UiaAppendRuntimeId, UiaHostProviderFromHwnd, UiaRect,
+    UIA_SizeOfSetPropertyId, UIA_SliderControlTypeId, UIA_StatusBarControlTypeId,
+    UIA_TabControlTypeId, UIA_TabItemControlTypeId, UIA_TableControlTypeId, UIA_TableItemPatternId,
+    UIA_TablePatternId, UIA_TableRowOrColumnMajorPropertyId, UIA_TextControlTypeId,
+    UIA_TextPatternId, UIA_TogglePatternId, UIA_ToggleToggleStatePropertyId,
+    UIA_ToolBarControlTypeId, UIA_ToolTipControlTypeId, UIA_TreeControlTypeId,
+    UIA_TreeItemControlTypeId, UIA_ValuePatternId, UIA_WindowControlTypeId,
+    UIA_WindowIsModalPropertyId, UIA_WindowIsTopmostPropertyId, UIA_WindowPatternId,
+    UiaAppendRuntimeId, UiaHostProviderFromHwnd, UiaRect,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::IsWindowEnabled;
 use windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow;
 use windows::core::{BOOL, BSTR, Error, HRESULT, PCWSTR, Result as WinResult, implement};
 use zenui_presentation::{
-    NodeId, PresentationSnapshot, SnapshotAction, SnapshotActions, SnapshotState,
+    NodeId, PresentationSnapshot, SnapshotAction, SnapshotActions, SnapshotOrientation,
+    SnapshotState,
 };
 use zenui_render::accessibility;
 pub use zenui_render::accessibility::{
-    ControlType, LiveRegion, RangeValue, ScrollGeometry, TextGeometry,
+    ControlType, GridInfo, GridItemInfo, LiveRegion, RangeValue, ScrollGeometry, TableInfo,
+    TableItemInfo, TextGeometry,
 };
 use zenui_render::{Rect, Scene};
 use zenui_runtime::ActivationId;
@@ -137,6 +147,14 @@ pub struct AccessibleNode {
     required: bool,
     range: Option<RangeValue>,
     selection_container: bool,
+    level: Option<u8>,
+    position_in_set: Option<i32>,
+    size_of_set: Option<i32>,
+    orientation: Option<SnapshotOrientation>,
+    grid: Option<GridInfo>,
+    grid_item: Option<GridItemInfo>,
+    table: Option<TableInfo>,
+    table_item: Option<TableItemInfo>,
     actions: SnapshotActions,
     value: Option<String>,
     composing: bool,
@@ -284,6 +302,18 @@ impl AccessibilityTree {
             .iter()
             .position(|node| node.focused && node.node_id.is_some())
     }
+
+    /// 表格中指定零基行列的已挂载单元格。
+    ///
+    /// 虚拟窗口外的行没有节点，返回 `None`；调用方按元素不可用报告，
+    /// 不伪造未挂载的 provider。
+    fn cell_at(&self, table: NodeId, row: i32, column: i32) -> Option<&AccessibleNode> {
+        self.nodes.iter().find(|node| {
+            node.grid_item.is_some_and(|item| {
+                item.grid() == table && item.row() == row && item.column() == column
+            })
+        })
+    }
 }
 
 impl AccessibleNode {
@@ -415,6 +445,46 @@ impl AccessibleNode {
     /// 节点是否暴露 RangeValue。
     pub const fn is_range_value(&self) -> bool {
         self.range.is_some()
+    }
+
+    /// 显式或结构派生的层级。
+    pub const fn level(&self) -> Option<u8> {
+        self.level
+    }
+
+    /// 在同类兄弟集合中的一基位置。
+    pub const fn position_in_set(&self) -> Option<i32> {
+        self.position_in_set
+    }
+
+    /// 同类兄弟集合的大小。
+    pub const fn size_of_set(&self) -> Option<i32> {
+        self.size_of_set
+    }
+
+    /// 已提交的方向语义。
+    pub const fn orientation(&self) -> Option<SnapshotOrientation> {
+        self.orientation
+    }
+
+    /// 网格/表格容器的行列结构。
+    pub const fn grid(&self) -> Option<GridInfo> {
+        self.grid
+    }
+
+    /// 单元格在网格中的位置。
+    pub const fn grid_item(&self) -> Option<GridItemInfo> {
+        self.grid_item
+    }
+
+    /// 表格容器的结构与表头。
+    pub fn table(&self) -> Option<&TableInfo> {
+        self.table.as_ref()
+    }
+
+    /// 单元格作为表格项的位置与关联表头。
+    pub fn table_item(&self) -> Option<&TableItemInfo> {
+        self.table_item.as_ref()
     }
 
     /// 快照声明的用户动作；provider 据此决定 pattern 是否存在。
@@ -1132,6 +1202,22 @@ impl IRawElementProviderSimple_Impl for ZenProvider_Impl {
             let id = node.node_id().ok_or_else(element_not_available)?;
             return Ok(patterns::range_value_provider(self.window.clone(), id).into());
         }
+        if patternid == UIA_GridPatternId && node.grid().is_some() {
+            let id = node.node_id().ok_or_else(element_not_available)?;
+            return Ok(grid::grid_provider(self.window.clone(), id).into());
+        }
+        if patternid == UIA_GridItemPatternId && node.grid_item().is_some() {
+            let id = node.node_id().ok_or_else(element_not_available)?;
+            return Ok(grid::grid_item_provider(self.window.clone(), id).into());
+        }
+        if patternid == UIA_TablePatternId && node.table().is_some() {
+            let id = node.node_id().ok_or_else(element_not_available)?;
+            return Ok(grid::table_provider(self.window.clone(), id).into());
+        }
+        if patternid == UIA_TableItemPatternId && node.table_item().is_some() {
+            let id = node.node_id().ok_or_else(element_not_available)?;
+            return Ok(grid::table_item_provider(self.window.clone(), id).into());
+        }
         if patternid == UIA_TextPatternId
             && node.control_type() == ControlType::Edit
             && node.value().is_some()
@@ -1268,6 +1354,63 @@ impl IRawElementProviderSimple_Impl for ZenProvider_Impl {
             if propertyid == UIA_RangeValueIsReadOnlyPropertyId {
                 return Ok(bool_variant(range.read_only()));
             }
+        }
+        // Grid/Table 的分量与行列位置同时按元素属性发布：进程内 client
+        // harness 取回 pattern 接口会返回 E_NOINTERFACE，但仍能读取这些
+        // 已提交结构；表头集合只在 pattern 方法里发布。
+        if let Some(grid) = node.grid {
+            if propertyid == UIA_GridRowCountPropertyId {
+                return Ok(i32_variant(grid.row_count()));
+            }
+            if propertyid == UIA_GridColumnCountPropertyId {
+                return Ok(i32_variant(grid.column_count()));
+            }
+        }
+        if let Some(item) = node.grid_item {
+            if propertyid == UIA_GridItemRowPropertyId {
+                return Ok(i32_variant(item.row()));
+            }
+            if propertyid == UIA_GridItemColumnPropertyId {
+                return Ok(i32_variant(item.column()));
+            }
+            if propertyid == UIA_GridItemRowSpanPropertyId {
+                return Ok(i32_variant(item.row_span()));
+            }
+            if propertyid == UIA_GridItemColumnSpanPropertyId {
+                return Ok(i32_variant(item.column_span()));
+            }
+        }
+        if propertyid == UIA_TableRowOrColumnMajorPropertyId && node.table().is_some() {
+            return Ok(i32_variant(RowOrColumnMajor_RowMajor.0));
+        }
+        if propertyid == UIA_LevelPropertyId
+            && let Some(level) = node.level
+        {
+            return Ok(i32_variant(i32::from(level)));
+        }
+        if propertyid == UIA_PositionInSetPropertyId
+            && let Some(position) = node.position_in_set
+        {
+            return Ok(i32_variant(position));
+        }
+        if propertyid == UIA_SizeOfSetPropertyId
+            && let Some(size) = node.size_of_set
+        {
+            return Ok(i32_variant(size));
+        }
+        if propertyid == UIA_OrientationPropertyId {
+            return Ok(node
+                .orientation
+                .map_or_else(VARIANT::default, |orientation| {
+                    let orientation = match orientation {
+                        SnapshotOrientation::Horizontal => OrientationType_Horizontal,
+                        SnapshotOrientation::Vertical => OrientationType_Vertical,
+                    };
+                    i32_variant(orientation.0)
+                }));
+        }
+        if propertyid == UIA_IsRequiredForFormPropertyId {
+            return Ok(bool_variant(node.required));
         }
         if propertyid == UIA_BoundingRectanglePropertyId {
             let bounds = self.window_bounds(&window, &tree, node);
@@ -1454,6 +1597,7 @@ fn uia_id(control: ControlType) -> i32 {
         ControlType::TreeItem => UIA_TreeItemControlTypeId,
         ControlType::Table => UIA_TableControlTypeId,
         ControlType::DataItem => UIA_DataItemControlTypeId,
+        ControlType::HeaderItem => UIA_HeaderItemControlTypeId,
         ControlType::Hyperlink => UIA_HyperlinkControlTypeId,
         ControlType::Menu => UIA_MenuControlTypeId,
         ControlType::MenuItem => UIA_MenuItemControlTypeId,
@@ -1638,6 +1782,14 @@ pub(crate) fn build_tree(
                 required: node.required(),
                 range: node.range_value(),
                 selection_container: node.is_selection_container(),
+                level: node.level(),
+                position_in_set: node.position_in_set(),
+                size_of_set: node.size_of_set(),
+                orientation: node.orientation(),
+                grid: node.grid(),
+                grid_item: node.grid_item(),
+                table: node.table().cloned(),
+                table_item: node.table_item().cloned(),
                 actions: node.actions(),
                 value: node.value().map(ToOwned::to_owned),
                 composing: node.composing(),
@@ -1738,6 +1890,7 @@ mod tests {
             (ControlType::TreeItem, UIA_TreeItemControlTypeId),
             (ControlType::Table, UIA_TableControlTypeId),
             (ControlType::DataItem, UIA_DataItemControlTypeId),
+            (ControlType::HeaderItem, UIA_HeaderItemControlTypeId),
             (ControlType::Hyperlink, UIA_HyperlinkControlTypeId),
             (ControlType::Menu, UIA_MenuControlTypeId),
             (ControlType::MenuItem, UIA_MenuItemControlTypeId),
@@ -1747,7 +1900,7 @@ mod tests {
         ];
         assert_eq!(
             mappings.len(),
-            28,
+            29,
             "each ControlType has exactly one UIA id"
         );
         for (control, expected) in mappings {

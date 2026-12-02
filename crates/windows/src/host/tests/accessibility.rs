@@ -7,21 +7,28 @@ use crate::host::accessibility::ScrollStep;
 use crate::host::accessibility::commit_scene;
 use crate::host::scroll::{page_step, step_delta};
 use std::ffi::c_void;
+use zenui_render::ScrollOffset;
 
 use windows::Win32::Foundation::E_INVALIDARG;
 use windows::Win32::UI::Accessibility::{
-    IExpandCollapseProvider, IRangeValueProvider, IScrollItemProvider, ISelectionItemProvider,
-    ISelectionProvider, IWindowProvider, UIA_ButtonControlTypeId, UIA_ControlTypePropertyId,
-    UIA_DataItemControlTypeId, UIA_ExpandCollapseExpandCollapseStatePropertyId,
-    UIA_ExpandCollapsePatternId, UIA_HyperlinkControlTypeId, UIA_IsDialogPropertyId,
-    UIA_IsPasswordPropertyId, UIA_LiveSettingPropertyId, UIA_MenuControlTypeId,
-    UIA_MenuItemControlTypeId, UIA_PROPERTY_ID, UIA_PaneControlTypeId,
-    UIA_RangeValueIsReadOnlyPropertyId, UIA_RangeValueLargeChangePropertyId,
-    UIA_RangeValueMaximumPropertyId, UIA_RangeValueMinimumPropertyId, UIA_RangeValuePatternId,
-    UIA_RangeValueSmallChangePropertyId, UIA_RangeValueValuePropertyId,
-    UIA_SelectionCanSelectMultiplePropertyId, UIA_SelectionIsSelectionRequiredPropertyId,
-    UIA_SelectionItemIsSelectedPropertyId, UIA_SelectionItemPatternId, UIA_SelectionPatternId,
-    UIA_TabItemControlTypeId, UIA_TreeItemControlTypeId, UIA_WindowPatternId,
+    ExpandCollapseState_Collapsed, ExpandCollapseState_Expanded, IExpandCollapseProvider,
+    IGridItemProvider, IGridProvider, IRangeValueProvider, IScrollItemProvider,
+    ISelectionItemProvider, ISelectionProvider, ITableItemProvider, ITableProvider,
+    IWindowProvider, UIA_ButtonControlTypeId, UIA_ControlTypePropertyId, UIA_DataItemControlTypeId,
+    UIA_ExpandCollapseExpandCollapseStatePropertyId, UIA_ExpandCollapsePatternId,
+    UIA_GridColumnCountPropertyId, UIA_GridItemColumnPropertyId, UIA_GridItemColumnSpanPropertyId,
+    UIA_GridItemPatternId, UIA_GridItemRowPropertyId, UIA_GridItemRowSpanPropertyId,
+    UIA_GridPatternId, UIA_GridRowCountPropertyId, UIA_HyperlinkControlTypeId,
+    UIA_IsDialogPropertyId, UIA_IsPasswordPropertyId, UIA_LevelPropertyId,
+    UIA_LiveSettingPropertyId, UIA_MenuControlTypeId, UIA_MenuItemControlTypeId, UIA_PROPERTY_ID,
+    UIA_PaneControlTypeId, UIA_PositionInSetPropertyId, UIA_RangeValueIsReadOnlyPropertyId,
+    UIA_RangeValueLargeChangePropertyId, UIA_RangeValueMaximumPropertyId,
+    UIA_RangeValueMinimumPropertyId, UIA_RangeValuePatternId, UIA_RangeValueSmallChangePropertyId,
+    UIA_RangeValueValuePropertyId, UIA_SelectionCanSelectMultiplePropertyId,
+    UIA_SelectionIsSelectionRequiredPropertyId, UIA_SelectionItemIsSelectedPropertyId,
+    UIA_SelectionItemPatternId, UIA_SelectionPatternId, UIA_SizeOfSetPropertyId,
+    UIA_TabItemControlTypeId, UIA_TableItemPatternId, UIA_TablePatternId,
+    UIA_TableRowOrColumnMajorPropertyId, UIA_TreeItemControlTypeId, UIA_WindowPatternId,
     WindowInteractionState_BlockedByModalWindow, WindowInteractionState_ReadyForUserInteraction,
     WindowVisualState_Normal,
 };
@@ -3495,6 +3502,62 @@ fn AccessKeyUiaProbe() -> MountResult<MountPlan> {
     }
 }
 
+/// 结构模式探针：表格（列头/行头/数据单元格）与树（嵌套、展开、选择）。
+#[component]
+fn UiaStructureProbe() -> MountResult<MountPlan> {
+    let points_selected = signal(false);
+    let src_expanded = signal(false);
+    let readme_selected = signal(false);
+    view! {
+        <view role="main">
+            <view role="table" aria:label="Scores">
+                <view role="row" aria:label="Header row">
+                    <view role="columnheader" aria:label="Player" />
+                    <view role="columnheader" aria:label="Points" />
+                </view>
+                <view role="row" aria:label="Ada row">
+                    <view role="rowheader" aria:label="Ada" />
+                    <view
+                        role="cell"
+                        aria:label="Ada points"
+                        selected={points_selected}
+                        on:change={move |selected: bool| points_selected.set(selected)}
+                    />
+                </view>
+                <view role="row" aria:label="Grace row">
+                    <view role="rowheader" aria:label="Grace" />
+                    <view role="cell" aria:label="Grace points" />
+                </view>
+            </view>
+            <view
+                aria:label="file view"
+                class="overflow-y-auto"
+                style:height={once(px(80.0))}
+            >
+                <view role="tree" aria:label="Files">
+                    <view
+                        role="treeitem"
+                        aria:label="src"
+                        expanded={src_expanded}
+                        style:height={once(px(40.0))}
+                        on:change={move |expanded: bool| src_expanded.set(expanded)}
+                    >
+                        <view role="treeitem" aria:label="main.rs" style:height={once(px(40.0))} />
+                    </view>
+                    <view
+                        role="treeitem"
+                        aria:label="README"
+                        selected={readme_selected}
+                        style:height={once(px(40.0))}
+                        on:change={move |selected: bool| readme_selected.set(selected)}
+                    />
+                </view>
+                <view style:height={once(px(300.0))} />
+            </view>
+        </view>
+    }
+}
+
 fn open_access_key_uia_probe() -> Host {
     let mut runtime = Runtime::new();
     runtime
@@ -3538,4 +3601,436 @@ fn access_key_and_accelerator_key_publish_the_alt_combination() {
     let plain = provider_named(&root, "Plain");
     assert_eq!(bstr_property(&plain, UIA_AccessKeyPropertyId), "");
     assert_eq!(bstr_property(&plain, UIA_AcceleratorKeyPropertyId), "");
+}
+
+fn open_structure_probe() -> Host {
+    let mut runtime = Runtime::new();
+    runtime
+        .declare_windows(|catalog| {
+            catalog.window(WindowSpec::new(MAIN).primary().sized(480, 360), |_| {
+                view! { <UiaStructureProbe /> }
+            })?;
+            Ok(())
+        })
+        .expect("declare the structure probe window");
+    runtime.show(MAIN).expect("show the structure probe");
+    let mut host = Host::open(runtime, HostConfig::hidden()).expect("open the structure host");
+    host.render().expect("render the structure probe");
+    host
+}
+
+/// 读取 provider SAFEARRAY 的名称并销毁数组。
+fn provider_array_names(array: *mut SAFEARRAY) -> Vec<String> {
+    assert!(!array.is_null(), "provider arrays are never NULL");
+    let lower = unsafe { SafeArrayGetLBound(array, 1) }.expect("lower bound");
+    let upper = unsafe { SafeArrayGetUBound(array, 1) }.expect("upper bound");
+    let mut names = Vec::new();
+    for index in lower..=upper {
+        let mut raw: *mut c_void = std::ptr::null_mut();
+        // 安全：raw 是本地输出缓冲；索引由数组边界确定。
+        unsafe { SafeArrayGetElement(array, &index, (&mut raw as *mut *mut c_void).cast()) }
+            .expect("a provider element");
+        // 安全：GetElement 增加引用；元素以 IUnknown 存储，必须 QI 后再读取。
+        let unknown = unsafe { windows::core::IUnknown::from_raw(raw) };
+        let provider = unknown
+            .cast::<IRawElementProviderSimple>()
+            .expect("an element provider");
+        names.push(provider_name(&provider));
+    }
+    let _ = unsafe { SafeArrayDestroy(array) };
+    names
+}
+
+#[test]
+fn uia_grid_table_and_tree_patterns_derive_from_committed_structure() {
+    let mut host = open_structure_probe();
+    let root = root_fragment(&mut host);
+    let tree = host.accessibility_tree(MAIN).expect("published tree");
+
+    let table = tree.find_name("Scores").expect("the table");
+    assert_eq!(table.control_type(), ControlType::Table);
+    let grid = table.grid().expect("the table exposes Grid");
+    assert_eq!((grid.row_count(), grid.column_count()), (3, 2));
+    let info = table.table().expect("the table exposes Table");
+    assert_eq!(info.row_headers().len(), 2);
+    assert_eq!(info.column_headers().len(), 2);
+    assert_eq!(
+        tree.find_name("Player").map(|node| node.control_type()),
+        Some(ControlType::HeaderItem)
+    );
+
+    let table_provider = provider_named(&root, "Scores");
+    let grid_pattern: IGridProvider = pattern(&table_provider, UIA_GridPatternId);
+    assert_eq!(unsafe { grid_pattern.RowCount() }.expect("row count"), 3);
+    assert_eq!(
+        unsafe { grid_pattern.ColumnCount() }.expect("column count"),
+        2
+    );
+    assert_eq!(
+        provider_name(&unsafe { grid_pattern.GetItem(1, 1) }.expect("Ada points")),
+        "Ada points"
+    );
+    assert_eq!(
+        provider_name(&unsafe { grid_pattern.GetItem(0, 0) }.expect("Player header")),
+        "Player",
+        "header cells are grid items too"
+    );
+    assert_invalid_operation(unsafe { grid_pattern.GetItem(3, 0) }.expect_err("out of range row"));
+    assert_invalid_operation(
+        unsafe { grid_pattern.GetItem(0, 2) }.expect_err("out of range column"),
+    );
+    assert_invalid_operation(unsafe { grid_pattern.GetItem(-1, 0) }.expect_err("negative row"));
+
+    let table_pattern: ITableProvider = pattern(&table_provider, UIA_TablePatternId);
+    assert_eq!(
+        provider_array_names(unsafe { table_pattern.GetRowHeaders() }.expect("row headers")),
+        ["Ada", "Grace"]
+    );
+    assert_eq!(
+        provider_array_names(unsafe { table_pattern.GetColumnHeaders() }.expect("column headers")),
+        ["Player", "Points"]
+    );
+    assert_eq!(
+        unsafe { table_pattern.RowOrColumnMajor() }
+            .expect("row major")
+            .0,
+        0
+    );
+
+    let cell = provider_named(&root, "Ada points");
+    let grid_item: IGridItemProvider = pattern(&cell, UIA_GridItemPatternId);
+    assert_eq!(unsafe { grid_item.Row() }.expect("row"), 1);
+    assert_eq!(unsafe { grid_item.Column() }.expect("column"), 1);
+    assert_eq!(unsafe { grid_item.RowSpan() }.expect("row span"), 1);
+    assert_eq!(unsafe { grid_item.ColumnSpan() }.expect("column span"), 1);
+    assert_eq!(
+        provider_name(&unsafe { grid_item.ContainingGrid() }.expect("containing grid")),
+        "Scores"
+    );
+    let table_item: ITableItemProvider = pattern(&cell, UIA_TableItemPatternId);
+    assert_eq!(
+        provider_array_names(unsafe { table_item.GetRowHeaderItems() }.expect("row header items")),
+        ["Ada"]
+    );
+    assert_eq!(
+        provider_array_names(
+            unsafe { table_item.GetColumnHeaderItems() }.expect("column header items")
+        ),
+        ["Points"]
+    );
+
+    // 标量结构同时以元素属性发布，进程内 client harness 只能读属性。
+    assert_eq!(i32_property(&table_provider, UIA_GridRowCountPropertyId), 3);
+    assert_eq!(
+        i32_property(&table_provider, UIA_GridColumnCountPropertyId),
+        2
+    );
+    assert_eq!(
+        i32_property(&table_provider, UIA_TableRowOrColumnMajorPropertyId),
+        0
+    );
+    assert_eq!(i32_property(&cell, UIA_GridItemRowPropertyId), 1);
+    assert_eq!(i32_property(&cell, UIA_GridItemColumnPropertyId), 1);
+    assert_eq!(i32_property(&cell, UIA_GridItemRowSpanPropertyId), 1);
+    assert_eq!(i32_property(&cell, UIA_GridItemColumnSpanPropertyId), 1);
+
+    let src = tree.find_name("src").expect("the src tree item");
+    assert_eq!(src.level(), Some(1));
+    assert_eq!(src.position_in_set(), Some(1));
+    assert_eq!(src.size_of_set(), Some(2));
+    let main = tree.find_name("main.rs").expect("the nested tree item");
+    assert_eq!(main.level(), Some(2));
+    assert_eq!(main.position_in_set(), Some(1));
+    assert_eq!(main.size_of_set(), Some(1));
+    let src_provider = provider_named(&root, "src");
+    assert_eq!(i32_property(&src_provider, UIA_LevelPropertyId), 1);
+    assert_eq!(i32_property(&src_provider, UIA_PositionInSetPropertyId), 1);
+    assert_eq!(i32_property(&src_provider, UIA_SizeOfSetPropertyId), 2);
+    let expand: IExpandCollapseProvider = pattern(&src_provider, UIA_ExpandCollapsePatternId);
+    assert_eq!(
+        unsafe { expand.ExpandCollapseState() }.expect("state").0,
+        ExpandCollapseState_Collapsed.0
+    );
+
+    // 不承载表格结构的节点不暴露 Grid/Table pattern。
+    assert!(
+        unsafe { provider_named(&root, "README").GetPatternProvider(UIA_GridItemPatternId) }
+            .is_err()
+    );
+}
+
+#[test]
+fn uia_structure_selection_expand_and_scroll_item_actions_round_trip() {
+    let mut host = open_structure_probe();
+    let root = root_fragment(&mut host);
+
+    let cell: ISelectionItemProvider = pattern(
+        &provider_named(&root, "Ada points"),
+        UIA_SelectionItemPatternId,
+    );
+    unsafe { cell.Select() }.expect("queue the cell selection");
+    host.pump().expect("drain the cell selection");
+    assert_eq!(
+        host.accessibility_tree(MAIN)
+            .expect("republished tree")
+            .find_name("Ada points")
+            .and_then(|node| node.selected()),
+        Some(true)
+    );
+
+    let src: IExpandCollapseProvider =
+        pattern(&provider_named(&root, "src"), UIA_ExpandCollapsePatternId);
+    unsafe { src.Expand() }.expect("queue the expand");
+    host.pump().expect("drain the expand");
+    assert_eq!(
+        host.accessibility_tree(MAIN)
+            .expect("republished tree")
+            .find_name("src")
+            .and_then(|node| node.expanded()),
+        Some(true)
+    );
+    assert_eq!(
+        unsafe { src.ExpandCollapseState() }
+            .expect("expanded state")
+            .0,
+        ExpandCollapseState_Expanded.0,
+        "the provider re-reads the republished state"
+    );
+
+    let readme: ISelectionItemProvider =
+        pattern(&provider_named(&root, "README"), UIA_SelectionItemPatternId);
+    unsafe { readme.Select() }.expect("queue the tree selection");
+    host.pump().expect("drain the tree selection");
+    let selection: ISelectionProvider =
+        pattern(&provider_named(&root, "Files"), UIA_SelectionPatternId);
+    assert_eq!(
+        selected_providers(&selection)
+            .iter()
+            .map(provider_name)
+            .collect::<Vec<_>>(),
+        ["README"],
+        "the tree container reports the committed selection"
+    );
+
+    let scroll_item: IScrollItemProvider =
+        pattern(&provider_named(&root, "README"), UIA_ScrollItemPatternId);
+    unsafe { scroll_item.ScrollIntoView() }.expect("queue the reveal");
+    host.pump().expect("drain the reveal");
+    let tree = host.accessibility_tree(MAIN).expect("republished tree");
+    let container = tree.find_name("file view").expect("the scroll container");
+    let offset = host
+        .scene(MAIN)
+        .expect("scene")
+        .scroll_container(container.node_id())
+        .expect("container metrics")
+        .offset()
+        .y();
+    assert!(
+        offset > 0,
+        "ScrollItem reveals the tree item inside its nearest scroll container"
+    );
+    assert_eq!(
+        host.windows[MAIN].scroll_offset, 0,
+        "the window root does not move"
+    );
+}
+
+/// 窗口化表格探针：表头行 + 1000 行数据，只挂载滚动窗口内的行。
+#[component]
+fn UiaVirtualTableProbe() -> MountResult<MountPlan> {
+    let store = Store::new();
+    let rows = memo(move || store.rows(Filter::All));
+    view! {
+        <view role="main">
+            <button aria:label="Seed" on:click={move || {
+                let mut transaction = Transaction::new();
+                for index in 0..1_000 {
+                    transaction = transaction.write(store.insert(format!("event {index:04}")));
+                }
+                let _ = transaction.finish();
+            }}>"Seed"</button>
+            <view role="table" aria:label="Log">
+                <view role="row" aria:label="Log header">
+                    <view role="columnheader" aria:label="Event" />
+                    <view role="columnheader" aria:label="Time" />
+                </view>
+                <view
+                    aria:label="Log view"
+                    class="overflow-y-auto"
+                    style:height={once(px(120.0))}
+                >
+                    <view class="gap-0">
+                        <For
+                            each={rows}
+                            store={store}
+                            key={|row: &TodoRow| row.id}
+                            row-height={px(20.0)}
+                        >
+                            {move |row: RowView<TodoRow>| {
+                                let title = store.title(row.key()).read_once()?;
+                                let row_label = format!("{title} row");
+                                let name_label = format!("{title} name");
+                                let time_label = format!("{title} time");
+                                view! {
+                                    <view
+                                        role="row"
+                                        aria:label={once(row_label)}
+                                        style:height={once(px(20.0))}
+                                    >
+                                        <view role="cell" aria:label={once(name_label)} />
+                                        <view role="cell" aria:label={once(time_label)} />
+                                    </view>
+                                }
+                            }}
+                        </For>
+                    </view>
+                </view>
+            </view>
+        </view>
+    }
+}
+
+fn open_virtual_table_probe() -> Host {
+    let mut runtime = Runtime::new();
+    runtime
+        .declare_windows(|catalog| {
+            catalog.window(WindowSpec::new(MAIN).primary().sized(480, 360), |_| {
+                view! { <UiaVirtualTableProbe /> }
+            })?;
+            Ok(())
+        })
+        .expect("declare the virtual table window");
+    runtime.show(MAIN).expect("show the virtual table window");
+    let mut host = Host::open(runtime, HostConfig::hidden()).expect("open the virtual table host");
+    host.runtime.click_text("Seed").expect("seed the log rows");
+    host.render().expect("render the seeded log");
+    host
+}
+
+fn first_row_of(host: &Host) -> usize {
+    host.runtime
+        .presentation_of(host.windows[MAIN].ctx)
+        .expect("the published snapshot")
+        .row_bands()
+        .first()
+        .expect("a windowed row band")
+        .first_row()
+}
+
+#[test]
+fn uia_virtualized_table_reports_logical_rows_and_only_mounted_items() {
+    let mut host = open_virtual_table_probe();
+    let first = first_row_of(&host);
+    assert_eq!(first, 0, "the seeded log starts at the top");
+    let root = root_fragment(&mut host);
+    let tree = host.accessibility_tree(MAIN).expect("published tree");
+    let table = tree.find_name("Log").expect("the log table");
+    let grid = table.grid().expect("the log exposes Grid");
+    assert_eq!(
+        grid.row_count(),
+        1_001,
+        "the header row plus all declared data rows"
+    );
+    assert_eq!(grid.column_count(), 2);
+
+    let table_provider = provider_named(&root, "Log");
+    let grid_pattern: IGridProvider = pattern(&table_provider, UIA_GridPatternId);
+    assert_eq!(
+        unsafe { grid_pattern.RowCount() }.expect("row count"),
+        1_001
+    );
+    assert_eq!(
+        provider_name(&unsafe { grid_pattern.GetItem(0, 0) }.expect("the column header")),
+        "Event"
+    );
+
+    let row_name = format!("event {first:04} row");
+    let cell_name = format!("event {first:04} name");
+    assert!(
+        tree.find_name(&row_name).is_some(),
+        "the first mounted row is in the tree"
+    );
+    let cell = provider_named(&root, &cell_name);
+    let grid_item: IGridItemProvider = pattern(&cell, UIA_GridItemPatternId);
+    assert_eq!(
+        unsafe { grid_item.Row() }.expect("row"),
+        (first + 1) as i32,
+        "the logical row includes the static header row"
+    );
+    assert_eq!(unsafe { grid_item.Column() }.expect("column"), 0);
+    assert_eq!(
+        provider_name(&unsafe { grid_pattern.GetItem(first as i32 + 1, 0) }.expect("mounted row")),
+        cell_name,
+        "GetItem resolves mounted rows by their logical position"
+    );
+    let unmounted = unsafe { grid_pattern.GetItem(first as i32 + 900, 0) }
+        .expect_err("virtual rows outside the window have no provider");
+    assert_eq!(unmounted.code(), HRESULT(UIA_E_ELEMENTNOTAVAILABLE as i32));
+
+    // 滚动一行：幸存行的 runtime ID 不变，离开窗口的行卸载。
+    let container = tree.find_name("Log view").expect("the log viewport");
+    let container_id = container.node_id().expect("a container node");
+    let max = host
+        .scene(MAIN)
+        .expect("scene")
+        .scroll_container(Some(container_id))
+        .expect("container metrics")
+        .max_offset()
+        .y();
+    assert!(max > 0, "the virtual log overflows its viewport");
+    with_main(&mut host, |host, window| {
+        host.scroll_container_to(window, Some(container_id), ScrollOffset::new(0, 20));
+        Ok(())
+    });
+    host.render().expect("render the scrolled log");
+    let next_first = first_row_of(&host);
+    assert_eq!(
+        next_first,
+        first + 1,
+        "one row height advances the mounted window"
+    );
+    let before = tree
+        .find_name("event 0001 row")
+        .and_then(|node| node.runtime_id());
+    let after_tree = host.accessibility_tree(MAIN).expect("republished tree");
+    let after = after_tree
+        .find_name("event 0001 row")
+        .and_then(|node| node.runtime_id());
+    assert_eq!(
+        before, after,
+        "a surviving virtual row keeps its provider runtime ID"
+    );
+    assert!(
+        after_tree.find_name("event 0000 row").is_none(),
+        "a row outside the window is unmounted"
+    );
+    let after_table = after_tree.find_name("Log").expect("the log table");
+    assert_eq!(
+        after_table.grid().expect("grid").row_count(),
+        1_001,
+        "the declared row count does not shrink with the mounted window"
+    );
+
+    // 滚到中部：逻辑行号跟随行带起点，而不是挂载次序。
+    let middle = max / 2;
+    with_main(&mut host, |host, window| {
+        host.scroll_container_to(window, Some(container_id), ScrollOffset::new(0, middle));
+        Ok(())
+    });
+    host.render().expect("render the middle of the log");
+    let middle_first = first_row_of(&host);
+    assert!(middle_first > 1, "the row window advanced");
+    let tree = host.accessibility_tree(MAIN).expect("republished tree");
+    let middle_cell_name = format!("event {middle_first:04} name");
+    let middle_cell = provider_named(&root, &middle_cell_name);
+    let middle_item: IGridItemProvider = pattern(&middle_cell, UIA_GridItemPatternId);
+    assert_eq!(
+        unsafe { middle_item.Row() }.expect("row"),
+        (middle_first + 1) as i32
+    );
+    let row = tree
+        .find_name(&format!("event {middle_first:04} row"))
+        .expect("the first mounted row");
+    assert_eq!(row.position_in_set(), Some((middle_first + 2) as i32));
+    assert_eq!(row.size_of_set(), Some(1_001));
 }
