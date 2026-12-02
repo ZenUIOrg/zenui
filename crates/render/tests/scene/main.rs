@@ -8,10 +8,12 @@
 mod color_glyphs;
 mod cursor;
 mod damage;
+mod feedback_semantics;
 mod grid;
 mod icons;
 mod images;
 mod layout;
+mod loop_motion;
 mod motion;
 mod multiline;
 mod nested_scroll;

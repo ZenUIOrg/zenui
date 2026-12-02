@@ -11,9 +11,9 @@ use crate::token::{
 };
 use crate::{
     AlignSelf, AspectRatio, BorderStyle, Breakpoint, Condition, ContainerType, Cursor, Display,
-    GridAutoFlow, GridSpan, GridTemplate, GridTrack, ImageAlignX, ImageAlignY, ObjectFit, Overflow,
-    OverflowWrap, PaintTransform, Position, Property, StyleDeclaration, StyleValue, TextAlign,
-    TextDecoration, TextOverflow, TextWrapMode, Transition, WordBreak,
+    GridAutoFlow, GridSpan, GridTemplate, GridTrack, ImageAlignX, ImageAlignY, LoopAnimation,
+    ObjectFit, Overflow, OverflowWrap, PaintTransform, Position, Property, StyleDeclaration,
+    StyleValue, TextAlign, TextDecoration, TextOverflow, TextWrapMode, Transition, WordBreak,
 };
 
 /// 一个无法解析的 class token。`offset` 是 token 在字面量中的字符偏移。
@@ -119,6 +119,7 @@ fn parse_token(token: &str) -> Result<Vec<StyleDeclaration>, &'static str> {
         "flex-wrap" => push(Property::FlexWrap, StyleValue::Wrap),
         "items-center" => push(Property::AlignItems, StyleValue::CenterItems),
         "justify-between" => push(Property::JustifyContent, StyleValue::SpaceBetween),
+        "justify-center" => push(Property::JustifyContent, StyleValue::Center),
         "w-full" => push(Property::Width, StyleValue::FullWidth),
         "h-full" => push(Property::Height, StyleValue::FullHeight),
         "overflow-visible" => push_overflow(&mut push, Overflow::Visible, (true, true)),
@@ -438,6 +439,20 @@ fn parse_token(token: &str) -> Result<Vec<StyleDeclaration>, &'static str> {
         "transition-slow" => push(
             Property::Transition,
             StyleValue::Transition(Transition::SLOW),
+        ),
+        // 循环动画是封闭集合；与过渡一样只允许基础声明，状态变体会因为
+        // 非绘制属性被展开期拒绝。
+        "animate-none" => push(
+            Property::Animation,
+            StyleValue::Animation(LoopAnimation::None),
+        ),
+        "animate-spin" => push(
+            Property::Animation,
+            StyleValue::Animation(LoopAnimation::Spin),
+        ),
+        "animate-pulse" => push(
+            Property::Animation,
+            StyleValue::Animation(LoopAnimation::Pulse),
         ),
         "translate-x-1" => push(Property::Transform, transform_translate(4.0, 0.0)),
         "translate-x-2" => push(Property::Transform, transform_translate(8.0, 0.0)),

@@ -46,6 +46,8 @@ pub enum BuiltinIcon {
     MoreHorizontal,
     /// 两列三行的拖拽手柄。
     DragHandle,
+    /// 带缺口的不完整圆环；旋转时表示进行中。
+    Loader,
 }
 
 impl BuiltinIcon {
@@ -68,6 +70,7 @@ impl BuiltinIcon {
         Self::Menu,
         Self::MoreHorizontal,
         Self::DragHandle,
+        Self::Loader,
     ];
 
     /// 按 canonical 名称查找内建字形；区分大小写。
@@ -95,6 +98,7 @@ impl BuiltinIcon {
             Self::Menu => "menu",
             Self::MoreHorizontal => "more-horizontal",
             Self::DragHandle => "drag-handle",
+            Self::Loader => "loader",
         }
     }
 
@@ -125,6 +129,7 @@ impl BuiltinIcon {
             Self::Menu => menu(),
             Self::MoreHorizontal => more_horizontal(),
             Self::DragHandle => drag_handle(),
+            Self::Loader => loader(),
         }
     }
 }
@@ -305,4 +310,14 @@ fn drag_handle() -> IconShape {
         dot(9.0, 18.5, 1.3),
         dot(15.0, 18.5, 1.3),
     ])
+}
+
+/// 从顶部顺时针四分之三圈的圆环；缺口让旋转可见。
+fn loader() -> IconShape {
+    shape([IconPath::stroked([
+        IconCommand::move_to(12.0, 4.0),
+        IconCommand::cubic_to(16.418, 4.0, 20.0, 7.582, 20.0, 12.0),
+        IconCommand::cubic_to(20.0, 16.418, 16.418, 20.0, 12.0, 20.0),
+        IconCommand::cubic_to(7.582, 20.0, 4.0, 16.418, 4.0, 12.0),
+    ])])
 }

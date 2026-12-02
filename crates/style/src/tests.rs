@@ -68,7 +68,7 @@ fn spacing_shorthands_expand_to_per_side_longhands() {
 #[test]
 fn layout_utilities_map_to_their_properties() {
     let parsed = parse_class_literal(
-        "flex-row flex-col flex-wrap items-center justify-between w-full flex-1",
+        "flex-row flex-col flex-wrap items-center justify-between justify-center w-full flex-1",
     )
     .expect("parse");
     assert_eq!(
@@ -79,6 +79,7 @@ fn layout_utilities_map_to_their_properties() {
             declaration(Property::FlexWrap, StyleValue::Wrap),
             declaration(Property::AlignItems, StyleValue::CenterItems),
             declaration(Property::JustifyContent, StyleValue::SpaceBetween),
+            declaration(Property::JustifyContent, StyleValue::Center),
             declaration(Property::Width, StyleValue::FullWidth),
             declaration(Property::FlexGrow, StyleValue::Grow),
         ]
@@ -967,6 +968,17 @@ fn dynamic_lengths_are_fixed_point_and_resolve_against_the_font_size() {
     assert!((em(2.0).resolve(14.0) - 28.0).abs() < 0.01);
     assert_eq!(px(1.0).unit(), LengthUnit::Points);
     assert_eq!(em(1.0).unit(), LengthUnit::Em);
+    assert_eq!(px(1.0).percent_value(), None);
+    // 百分比只由布局按包含块解析；resolve 没有包含块可参照。
+    assert_eq!(Length::percent(42.5).resolve(14.0), 0.0);
+    assert_eq!(Length::percent(42.5).percent_value(), Some(42.5));
+    assert_eq!(Length::percent(150.0).percent_value(), Some(100.0));
+    assert_eq!(Length::percent(-3.0).percent_value(), Some(0.0));
+    assert_eq!(
+        Length::percent(f32::NAN).percent_value(),
+        Some(0.0),
+        "a non-finite percent degrades to zero instead of trapping"
+    );
     assert_eq!(Opacity::percent(50).value(), 50);
     assert_eq!(Opacity::percent(150).value(), 100, "opacity clamps to 100");
     assert_eq!(
@@ -1046,6 +1058,33 @@ fn transition_utilities_are_base_only_paint_declarations() {
         state[0].message(),
         "state variants may only set paint properties"
     );
+}
+
+#[test]
+fn loop_animation_utilities_are_base_only_closed_classes() {
+    let parsed = parse_class_literal("animate-none animate-spin animate-pulse").expect("parse");
+    assert_eq!(
+        parsed,
+        [
+            LoopAnimation::None,
+            LoopAnimation::Spin,
+            LoopAnimation::Pulse
+        ]
+        .into_iter()
+        .map(|animation| { declaration(Property::Animation, StyleValue::Animation(animation),) })
+        .collect::<Vec<_>>()
+    );
+    assert!(
+        !Property::Animation.is_paint(),
+        "a loop animation declaration describes motion, not a paint value"
+    );
+    let state = parse_class_literal("hover:animate-spin").expect_err("base only");
+    assert_eq!(
+        state[0].message(),
+        "state variants may only set paint properties"
+    );
+    let unknown = parse_class_literal("animate-bounce").expect_err("closed set");
+    assert_eq!(unknown[0].message(), "unknown class token");
 }
 
 #[test]
