@@ -8,7 +8,7 @@ use std::collections::HashMap;
 
 use zenui_presentation::{
     NodeId, PresentationSnapshot, SnapshotAction, SnapshotActions, SnapshotAttr, SnapshotElement,
-    SnapshotNode,
+    SnapshotNode, SnapshotState,
 };
 use zenui_style::vocabulary::Role;
 
@@ -149,6 +149,12 @@ pub struct AccessibleNode {
     focused: bool,
     offscreen: bool,
     toggle_state: Option<bool>,
+    selected: Option<bool>,
+    expanded: Option<bool>,
+    multi_selectable: Option<bool>,
+    required: bool,
+    range: Option<RangeValue>,
+    selection_container: bool,
     actions: SnapshotActions,
     value: Option<String>,
     composing: bool,
@@ -157,6 +163,120 @@ pub struct AccessibleNode {
     rect: Rect,
     parent: Option<usize>,
     children: Vec<usize>,
+}
+
+/// RangeValue 的已提交数值、边界与步长。
+///
+/// 值来自快照 `value` 数据位，边界与步长来自类型化语义；它在发布时量化并
+/// 夹取一次，之后不可变。UIA provider 与 UI 线程重验共用 [`RangeValue::snap`]。
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct RangeValue {
+    value: f64,
+    min: f64,
+    max: f64,
+    step: Option<f64>,
+    read_only: bool,
+}
+
+impl RangeValue {
+    /// 由数值、边界、步长与只读状态构造。
+    ///
+    /// 发布路径使用 [`range_value_of`]；本构造器供测试与下游检查器搭建
+    /// 已知几何，不执行量化或校验。
+    pub const fn new(value: f64, min: f64, max: f64, step: Option<f64>, read_only: bool) -> Self {
+        Self {
+            value,
+            min,
+            max,
+            step,
+            read_only,
+        }
+    }
+
+    /// 已提交数值，已夹取到 `[min, max]`。
+    pub const fn value(&self) -> f64 {
+        self.value
+    }
+
+    /// 下界。
+    pub const fn min(&self) -> f64 {
+        self.min
+    }
+
+    /// 上界。
+    pub const fn max(&self) -> f64 {
+        self.max
+    }
+
+    /// 步长；没有声明或不是正数时为 `None`。
+    pub const fn step(&self) -> Option<f64> {
+        self.step
+    }
+
+    /// UIA SmallChange：没有步长时为 0，表示不支持小增量。
+    pub const fn small_change(&self) -> f64 {
+        match self.step {
+            Some(step) => step,
+            None => 0.0,
+        }
+    }
+
+    /// UIA LargeChange；框架只有一个类型化步长，大小增量一致。
+    pub const fn large_change(&self) -> f64 {
+        self.small_change()
+    }
+
+    /// 值是否只读：只读语义或没有接受输入的动作。
+    pub const fn read_only(&self) -> bool {
+        self.read_only
+    }
+
+    /// 把输入量化到步长并夹取到区间；非有限值返回 `None`。
+    ///
+    /// 量化以 `min` 为原点、四舍五入到最近的步长倍数，再夹取。provider
+    /// 排队前与 UI 线程重验时都调用本方法，保证两处结果一致。
+    pub fn snap(&self, value: f64) -> Option<f64> {
+        if !value.is_finite() {
+            return None;
+        }
+        let snapped = match self.step {
+            Some(step) => self.min + ((value - self.min) / step).round() * step,
+            None => value,
+        };
+        Some(snapped.clamp(self.min, self.max))
+    }
+}
+
+/// 从已提交元素派生 RangeValue；边界必须成对且非递减，数值必须可解析。
+///
+/// 这是 provider 发布与 UI 线程重验共用的唯一派生入口。
+pub fn range_value_of(element: &SnapshotElement) -> Option<RangeValue> {
+    // 文本输入拥有 Value/Text pattern 与整体替换语义；RangeValue 写入只
+    // 派发 `on:input`，不能让同一元素出现两个互相竞争的值写入口。
+    if element.tag() == "text-input" {
+        return None;
+    }
+    let range = element.semantics().value_range()?;
+    let min = range.min()?;
+    let max = range.max()?;
+    if !min.is_finite() || !max.is_finite() || min > max {
+        return None;
+    }
+    let value = element.text_value()?.trim().parse::<f64>().ok()?;
+    if !value.is_finite() {
+        return None;
+    }
+    let step = range.step().filter(|step| step.is_finite() && *step > 0.0);
+    let sem = element.semantics();
+    let read_only =
+        sem.state(SnapshotState::ReadOnly) == Some(true) || !sem.has_action(SnapshotAction::Input);
+    Some(RangeValue {
+        value: value.clamp(min, max),
+        min,
+        max,
+        step,
+        read_only,
+    })
 }
 
 /// 文本输入的选区与字符几何。
@@ -404,6 +524,51 @@ impl AccessibleNode {
         self.toggle_state
     }
 
+    /// 类型化 `selected` 状态；声明了该状态的节点是 SelectionItem。
+    pub const fn selected(&self) -> Option<bool> {
+        self.selected
+    }
+
+    /// 类型化 `expanded` 状态；声明了该状态的节点暴露 ExpandCollapse。
+    pub const fn expanded(&self) -> Option<bool> {
+        self.expanded
+    }
+
+    /// 容器的类型化 `multi-selectable` 状态。
+    pub const fn multi_selectable(&self) -> Option<bool> {
+        self.multi_selectable
+    }
+
+    /// 容器的类型化 `required` 状态；Selection 的 IsSelectionRequired。
+    pub const fn required(&self) -> bool {
+        self.required
+    }
+
+    /// 已提交的数值范围；存在时暴露 RangeValue。
+    pub const fn range_value(&self) -> Option<RangeValue> {
+        self.range
+    }
+
+    /// 节点是否是选择容器：至少一个直接子节点声明了 `selected` 状态。
+    pub const fn is_selection_container(&self) -> bool {
+        self.selection_container
+    }
+
+    /// 节点是否暴露 SelectionItem：自身声明了 `selected` 状态。
+    pub const fn is_selection_item(&self) -> bool {
+        self.selected.is_some()
+    }
+
+    /// 节点是否暴露 ExpandCollapse：自身声明了 `expanded` 状态。
+    pub const fn is_expandable(&self) -> bool {
+        self.expanded.is_some()
+    }
+
+    /// 节点是否暴露 RangeValue。
+    pub const fn is_range_value(&self) -> bool {
+        self.range.is_some()
+    }
+
     /// 快照声明的用户动作。
     pub const fn actions(&self) -> SnapshotActions {
         self.actions
@@ -485,6 +650,12 @@ pub fn build(
         focused: false,
         offscreen: false,
         toggle_state: None,
+        selected: None,
+        expanded: None,
+        multi_selectable: None,
+        required: false,
+        range: None,
+        selection_container: false,
         actions: SnapshotActions::default(),
         value: None,
         composing: false,
@@ -498,6 +669,24 @@ pub fn build(
         if let SnapshotNode::Element(element) = node {
             builder.push_element(element, 0);
         }
+    }
+    // 选择容器由已提交子节点派生：直接子节点声明 `selected` 才让容器暴露
+    // Selection。它在子节点全部生成后计算一次，不引入第二份状态。窗口根
+    // （下标 0）不是内容容器，不参与选择。
+    let containers: Vec<bool> = builder
+        .nodes
+        .iter()
+        .enumerate()
+        .map(|(index, node)| {
+            index > 0
+                && node
+                    .children
+                    .iter()
+                    .any(|child| builder.nodes[*child].selected.is_some())
+        })
+        .collect();
+    for (node, container) in builder.nodes.iter_mut().zip(containers) {
+        node.selection_container = container;
     }
     AccessibilitySnapshot {
         nodes: builder.nodes,
@@ -561,6 +750,7 @@ impl TreeBuilder<'_> {
                     .collect(),
             }
         });
+        let semantics = element.semantics();
         let index = self.nodes.len();
         self.nodes.push(AccessibleNode {
             node_id: Some(id),
@@ -573,13 +763,17 @@ impl TreeBuilder<'_> {
                 .unwrap_or_default()
                 .to_owned(),
             enabled: !element.disabled() && self.window_enabled,
-            focusable: element.semantics().focusable()
-                && !element.disabled()
-                && self.window_enabled,
+            focusable: semantics.focusable() && !element.disabled() && self.window_enabled,
             focused: self.focus == Some(id),
             offscreen: self.offscreen(rect),
             toggle_state: element.toggle_state(),
-            actions: element.semantics().actions(),
+            selected: semantics.state(SnapshotState::Selected),
+            expanded: semantics.state(SnapshotState::Expanded),
+            multi_selectable: semantics.state(SnapshotState::MultiSelectable),
+            required: semantics.state(SnapshotState::Required) == Some(true),
+            range: range_value_of(element),
+            selection_container: false,
+            actions: semantics.actions(),
             value,
             composing,
             text,
@@ -662,11 +856,12 @@ mod tests {
     use std::borrow::Cow;
 
     use zenui_presentation::{
-        NodeId, NodeRef, SnapshotAttr, SnapshotElement, SnapshotSemantics, SnapshotValue,
+        NodeId, NodeRef, SnapshotAction, SnapshotActions, SnapshotAttr, SnapshotElement,
+        SnapshotSemantics, SnapshotValue,
     };
-    use zenui_style::vocabulary::{ROLES, Role};
+    use zenui_style::vocabulary::{AttrKey, ROLES, Role};
 
-    use super::{ControlType, control_type, role_control_type};
+    use super::{ControlType, RangeValue, control_type, range_value_of, role_control_type};
 
     fn element(
         tag: &'static str,
@@ -821,5 +1016,84 @@ mod tests {
         assert_eq!(role_control_type(Role::Spacer), ControlType::Custom);
         let spacer = element("view", Vec::new(), role_semantics(Role::Spacer));
         assert_eq!(spacer.semantics().role(), Some(Role::Spacer));
+    }
+
+    fn ranged_semantics(actions: SnapshotActions) -> SnapshotSemantics {
+        let mut semantics = SnapshotSemantics::new(false, actions);
+        for (key, text) in [
+            (AttrKey::ValueMin, "0"),
+            (AttrKey::ValueMax, "10"),
+            (AttrKey::ValueStep, "1"),
+        ] {
+            semantics.apply_attr(key, &SnapshotValue::Text(String::from(text)));
+        }
+        semantics
+    }
+
+    fn value_attr(text: &str) -> SnapshotAttr {
+        SnapshotAttr::new("value", SnapshotValue::Text(String::from(text)))
+    }
+
+    #[test]
+    fn range_value_requires_bounds_and_a_numeric_committed_value() {
+        let mut actions = SnapshotActions::default();
+        actions.insert(SnapshotAction::Input);
+        let slider = element("view", vec![value_attr("5")], ranged_semantics(actions));
+        let range = range_value_of(&slider).expect("a typed range");
+        assert_eq!(range.value(), 5.0);
+        assert_eq!(range.step(), Some(1.0));
+        assert!(!range.read_only());
+
+        let missing_max = {
+            let mut semantics = SnapshotSemantics::new(false, SnapshotActions::default());
+            semantics.apply_attr(AttrKey::ValueMin, &SnapshotValue::Text(String::from("0")));
+            element("view", vec![value_attr("5")], semantics)
+        };
+        assert!(range_value_of(&missing_max).is_none());
+
+        let non_numeric = element(
+            "view",
+            vec![value_attr("five")],
+            ranged_semantics(SnapshotActions::default()),
+        );
+        assert!(range_value_of(&non_numeric).is_none());
+
+        let text_input = element(
+            "text-input",
+            vec![value_attr("5")],
+            ranged_semantics(SnapshotActions::default()),
+        );
+        assert!(
+            range_value_of(&text_input).is_none(),
+            "text inputs keep Value/TextPattern as their single value surface"
+        );
+
+        let no_input = element(
+            "view",
+            vec![value_attr("5")],
+            ranged_semantics(SnapshotActions::default()),
+        );
+        assert!(
+            range_value_of(&no_input).expect("read range").read_only(),
+            "no input handler means a read-only range"
+        );
+    }
+
+    #[test]
+    fn range_values_snap_to_the_step_origin_and_clamp() {
+        let range = RangeValue::new(2.0, -1.0, 9.0, Some(2.0), false);
+        // 原点是 min=-1：-1 + 2n。
+        assert_eq!(range.snap(-1.0), Some(-1.0));
+        assert_eq!(range.snap(1.0), Some(1.0));
+        assert_eq!(range.snap(2.0), Some(3.0));
+        assert_eq!(range.snap(9.0), Some(9.0));
+        assert_eq!(range.snap(100.0), Some(9.0));
+        assert_eq!(range.snap(-100.0), Some(-1.0));
+        assert_eq!(range.snap(f64::NAN), None);
+        assert_eq!(range.snap(f64::INFINITY), None);
+
+        let continuous = RangeValue::new(0.0, 0.0, 1.0, None, false);
+        assert_eq!(continuous.snap(0.25), Some(0.25));
+        assert_eq!(continuous.small_change(), 0.0);
     }
 }

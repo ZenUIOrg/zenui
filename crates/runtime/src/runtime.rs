@@ -61,7 +61,7 @@ use zenui_view::{
 };
 
 /// 事件来源、目标与修饰键定义位于 `zenui-view`；这里保持 `crate::runtime::*` 路径。
-pub use zenui_view::{EventSource, EventTarget, Modifiers};
+pub use zenui_view::{ChangeSubject, EventSource, EventTarget, Modifiers};
 
 use zenui_view::WindowTarget;
 

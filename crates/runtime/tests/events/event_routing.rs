@@ -1805,3 +1805,40 @@ fn zero_argument_event_handlers_run_on_every_public_slot() {
         .expect("the zero-argument submit");
     assert_eq!(count("submit"), 1, "the form submits exactly once");
 }
+
+#[component]
+fn ChangeSubjectProbe(seen: Rc<Cell<Option<ChangeSubject>>>) -> MountResult<MountPlan> {
+    view! {
+        <view
+            aria:label="subject-item"
+            selected={false}
+            on:change={move |event: &mut ChangeEvent| {
+                seen.set(Some(event.subject()));
+            }}
+        />
+    }
+}
+
+#[test]
+fn change_node_with_subject_reports_the_typed_state() {
+    let seen = Rc::new(Cell::new(None));
+    let mut app = Runtime::new();
+    app.mount({
+        let seen = seen.clone();
+        move || view! { <ChangeSubjectProbe seen={seen} /> }
+    })
+    .expect("mount the subject probe");
+    let item = node(&app, "subject-item");
+
+    app.change_node_with_subject(item, true, ChangeSubject::Selected)
+        .expect("dispatch a selected change");
+    assert_eq!(seen.get(), Some(ChangeSubject::Selected));
+
+    app.change_node(item, true)
+        .expect("dispatch an intrinsic toggle");
+    assert_eq!(
+        seen.get(),
+        Some(ChangeSubject::Toggle),
+        "the plain change primitive keeps the intrinsic subject"
+    );
+}

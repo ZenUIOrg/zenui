@@ -9,18 +9,22 @@
 //! 旧 provider 能看到滚动后的边界；已卸载的 Node ID 返回
 //! `UIA_E_ELEMENTNOTAVAILABLE`。隐藏窗口与关闭中的窗口不发布树。
 //!
-//! 写操作只经排队通道：Invoke、Toggle、Value、SetSelection、SetFocus 与 Scroll
-//! 在 provider 线程上检查当前树与启用状态后把 `ProviderAction` 入队并
-//! 唤醒窗口；UI 线程再按最新快照或当前场景重验。前五者走 Runtime 命令路径，
-//! Scroll 只改宿主呈现偏移，不进入 Runtime。provider 线程从不直接修改 Runtime；
-//! `UIA_ACTION` 消息只负责唤醒，具体动作以队列顺序为准。
+//! 写操作只经排队通道：Invoke、Toggle、Value、SetSelection、SetFocus、
+//! SelectItem、ExpandCollapse、SetRangeValue 与 Scroll 在 provider 线程上
+//! 检查当前树与启用状态后把 `ProviderAction` 入队并唤醒窗口；UI 线程再按
+//! 最新快照或当前场景重验。前七者走 Runtime 命令路径（选择与展开派发
+//! `change`，范围写入派发 `input`），Scroll 只改宿主呈现偏移，不进入
+//! Runtime。provider 线程从不直接修改 Runtime；`UIA_ACTION` 消息只负责
+//! 唤醒，具体动作以队列顺序为准。
 //!
-//! 相邻两次发布还会按 runtime ID 比较：聚焦、启用、开关状态、值与子节点的
-//! 增删/重排各产生一条事件。事件在发布线程上、发布锁释放后投递；后台窗口的
-//! 焦点变化不投递聚焦事件，指针 hover/press 等呈现瞬态不改变树，因此不产生事件。
+//! 相邻两次发布还会按 runtime ID 比较：聚焦、启用、开关状态、值、选择、
+//! 展开、范围与子节点的增删/重排各产生一条事件。事件在发布线程上、发布锁
+//! 释放后投递；后台窗口的焦点变化不投递聚焦事件，指针 hover/press 等呈现
+//! 瞬态不改变树，因此不产生事件。
 
 mod bridge;
 mod events;
+mod patterns;
 mod scroll;
 mod text;
 
@@ -37,21 +41,23 @@ use windows::Win32::System::Com::SAFEARRAY;
 use windows::Win32::System::Ole::{SafeArrayCreateVector, SafeArrayDestroy, SafeArrayPutElement};
 use windows::Win32::System::Variant::{
     InitVariantFromDoubleArray, VARENUM, VARIANT, VARIANT_0, VARIANT_0_0, VARIANT_0_0_0, VT_BOOL,
-    VT_BSTR, VT_I4,
+    VT_BSTR, VT_I4, VT_R8,
 };
 use windows::Win32::UI::Accessibility::{
-    IInvokeProvider, IInvokeProvider_Impl, IRawElementProviderFragment,
-    IRawElementProviderFragment_Impl, IRawElementProviderFragmentRoot,
-    IRawElementProviderFragmentRoot_Impl, IRawElementProviderSimple,
-    IRawElementProviderSimple_Impl, IScrollItemProvider, IScrollItemProvider_Impl, IToggleProvider,
-    IToggleProvider_Impl, IValueProvider, IValueProvider_Impl, NavigateDirection,
-    NavigateDirection_FirstChild, NavigateDirection_LastChild, NavigateDirection_NextSibling,
-    NavigateDirection_Parent, NavigateDirection_PreviousSibling, ProviderOptions,
-    ProviderOptions_ServerSideProvider, ToggleState, ToggleState_Off, ToggleState_On,
-    UIA_AutomationIdPropertyId, UIA_BoundingRectanglePropertyId, UIA_ButtonControlTypeId,
-    UIA_CheckBoxControlTypeId, UIA_ClassNamePropertyId, UIA_ComboBoxControlTypeId,
-    UIA_ControlTypePropertyId, UIA_CustomControlTypeId, UIA_DataItemControlTypeId,
-    UIA_E_ELEMENTNOTAVAILABLE, UIA_E_INVALIDOPERATION, UIA_E_NOTSUPPORTED, UIA_EditControlTypeId,
+    ExpandCollapseState_Collapsed, ExpandCollapseState_Expanded, IInvokeProvider,
+    IInvokeProvider_Impl, IRawElementProviderFragment, IRawElementProviderFragment_Impl,
+    IRawElementProviderFragmentRoot, IRawElementProviderFragmentRoot_Impl,
+    IRawElementProviderSimple, IRawElementProviderSimple_Impl, IScrollItemProvider,
+    IScrollItemProvider_Impl, IToggleProvider, IToggleProvider_Impl, IValueProvider,
+    IValueProvider_Impl, NavigateDirection, NavigateDirection_FirstChild,
+    NavigateDirection_LastChild, NavigateDirection_NextSibling, NavigateDirection_Parent,
+    NavigateDirection_PreviousSibling, ProviderOptions, ProviderOptions_ServerSideProvider,
+    ToggleState, ToggleState_Off, ToggleState_On, UIA_AutomationIdPropertyId,
+    UIA_BoundingRectanglePropertyId, UIA_ButtonControlTypeId, UIA_CheckBoxControlTypeId,
+    UIA_ClassNamePropertyId, UIA_ComboBoxControlTypeId, UIA_ControlTypePropertyId,
+    UIA_CustomControlTypeId, UIA_DataItemControlTypeId, UIA_E_ELEMENTNOTAVAILABLE,
+    UIA_E_INVALIDOPERATION, UIA_E_NOTSUPPORTED, UIA_EditControlTypeId,
+    UIA_ExpandCollapseExpandCollapseStatePropertyId, UIA_ExpandCollapsePatternId,
     UIA_FrameworkIdPropertyId, UIA_GroupControlTypeId, UIA_HasKeyboardFocusPropertyId,
     UIA_HyperlinkControlTypeId, UIA_ImageControlTypeId, UIA_InvokePatternId,
     UIA_IsContentElementPropertyId, UIA_IsControlElementPropertyId, UIA_IsEnabledPropertyId,
@@ -59,7 +65,12 @@ use windows::Win32::UI::Accessibility::{
     UIA_ListItemControlTypeId, UIA_MenuControlTypeId, UIA_MenuItemControlTypeId,
     UIA_NamePropertyId, UIA_NativeWindowHandlePropertyId, UIA_PaneControlTypeId,
     UIA_ProcessIdPropertyId, UIA_ProgressBarControlTypeId, UIA_ProviderDescriptionPropertyId,
-    UIA_RadioButtonControlTypeId, UIA_ScrollItemPatternId, UIA_ScrollPatternId,
+    UIA_RadioButtonControlTypeId, UIA_RangeValueIsReadOnlyPropertyId,
+    UIA_RangeValueLargeChangePropertyId, UIA_RangeValueMaximumPropertyId,
+    UIA_RangeValueMinimumPropertyId, UIA_RangeValuePatternId, UIA_RangeValueSmallChangePropertyId,
+    UIA_RangeValueValuePropertyId, UIA_ScrollItemPatternId, UIA_ScrollPatternId,
+    UIA_SelectionCanSelectMultiplePropertyId, UIA_SelectionIsSelectionRequiredPropertyId,
+    UIA_SelectionItemIsSelectedPropertyId, UIA_SelectionItemPatternId, UIA_SelectionPatternId,
     UIA_SeparatorControlTypeId, UIA_SliderControlTypeId, UIA_StatusBarControlTypeId,
     UIA_TabControlTypeId, UIA_TabItemControlTypeId, UIA_TableControlTypeId, UIA_TextControlTypeId,
     UIA_TextPatternId, UIA_TogglePatternId, UIA_ToggleToggleStatePropertyId,
@@ -70,9 +81,11 @@ use windows::Win32::UI::Accessibility::{
 use windows::Win32::UI::Input::KeyboardAndMouse::IsWindowEnabled;
 use windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow;
 use windows::core::{BOOL, BSTR, Error, HRESULT, PCWSTR, Result as WinResult, implement};
-use zenui_presentation::{NodeId, PresentationSnapshot, SnapshotAction, SnapshotActions};
+use zenui_presentation::{
+    NodeId, PresentationSnapshot, SnapshotAction, SnapshotActions, SnapshotState,
+};
 use zenui_render::accessibility;
-pub use zenui_render::accessibility::{ControlType, ScrollGeometry, TextGeometry};
+pub use zenui_render::accessibility::{ControlType, RangeValue, ScrollGeometry, TextGeometry};
 use zenui_render::{Rect, Scene};
 use zenui_runtime::ActivationId;
 
@@ -107,6 +120,12 @@ pub struct AccessibleNode {
     focused: bool,
     offscreen: bool,
     toggle_state: Option<bool>,
+    selected: Option<bool>,
+    expanded: Option<bool>,
+    multi_selectable: Option<bool>,
+    required: bool,
+    range: Option<RangeValue>,
+    selection_container: bool,
     actions: SnapshotActions,
     value: Option<String>,
     composing: bool,
@@ -288,6 +307,51 @@ impl AccessibleNode {
         self.toggle_state
     }
 
+    /// 类型化 `selected` 状态；声明了该状态的节点是 SelectionItem。
+    pub const fn selected(&self) -> Option<bool> {
+        self.selected
+    }
+
+    /// 类型化 `expanded` 状态；声明了该状态的节点暴露 ExpandCollapse。
+    pub const fn expanded(&self) -> Option<bool> {
+        self.expanded
+    }
+
+    /// 容器的类型化 `multi-selectable` 状态。
+    pub const fn multi_selectable(&self) -> Option<bool> {
+        self.multi_selectable
+    }
+
+    /// 容器的类型化 `required` 状态；Selection 的 IsSelectionRequired。
+    pub const fn required(&self) -> bool {
+        self.required
+    }
+
+    /// 已提交的数值范围；存在时暴露 RangeValue。
+    pub const fn range_value(&self) -> Option<RangeValue> {
+        self.range
+    }
+
+    /// 节点是否是选择容器：至少一个直接子节点声明了 `selected` 状态。
+    pub const fn is_selection_container(&self) -> bool {
+        self.selection_container
+    }
+
+    /// 节点是否暴露 SelectionItem。
+    pub const fn is_selection_item(&self) -> bool {
+        self.selected.is_some()
+    }
+
+    /// 节点是否暴露 ExpandCollapse。
+    pub const fn is_expandable(&self) -> bool {
+        self.expanded.is_some()
+    }
+
+    /// 节点是否暴露 RangeValue。
+    pub const fn is_range_value(&self) -> bool {
+        self.range.is_some()
+    }
+
     /// 快照声明的用户动作；provider 据此决定 pattern 是否存在。
     pub const fn has_action(&self, action: SnapshotAction) -> bool {
         self.actions.contains(action)
@@ -348,6 +412,29 @@ impl AccessibilityIds {
     }
 }
 
+/// SelectionItem 的写入方向。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum SelectionOperation {
+    /// 选中目标，并让容器按单/多选规则处理其余项。
+    Select,
+    /// 在保留现有选择的前提下加入目标。
+    Add,
+    /// 从当前选择中移除目标。
+    Remove,
+}
+
+impl SelectionOperation {
+    /// 目标项应被报告/派发的布尔状态。
+    pub(crate) const fn desired(self) -> bool {
+        !matches!(self, Self::Remove)
+    }
+
+    /// 方法是否要求容器声明 `multi-selectable`。
+    pub(crate) const fn needs_multiple(self) -> bool {
+        !matches!(self, Self::Select)
+    }
+}
+
 /// provider 线程构造的 typed UIA 命令；目标 NodeId 携带 runtime 身份。
 pub(crate) enum UiAction {
     Invoke {
@@ -368,6 +455,20 @@ pub(crate) enum UiAction {
     SetFocus {
         node: NodeId,
     },
+    SelectItem {
+        node: NodeId,
+        /// provider 解析出的直接选择容器；UI 线程重验其多选声明。
+        container: Option<NodeId>,
+        operation: SelectionOperation,
+    },
+    ExpandCollapse {
+        node: NodeId,
+        expanded: bool,
+    },
+    SetRangeValue {
+        node: NodeId,
+        value: f64,
+    },
 }
 
 impl UiAction {
@@ -377,7 +478,10 @@ impl UiAction {
             | Self::Toggle { node }
             | Self::ReplaceValue { node, .. }
             | Self::SetSelection { node, .. }
-            | Self::SetFocus { node } => *node,
+            | Self::SetFocus { node }
+            | Self::SelectItem { node, .. }
+            | Self::ExpandCollapse { node, .. }
+            | Self::SetRangeValue { node, .. } => *node,
         }
     }
 }
@@ -919,6 +1023,22 @@ impl IRawElementProviderSimple_Impl for ZenProvider_Impl {
             }
             .into());
         }
+        if patternid == UIA_SelectionItemPatternId && node.is_selection_item() {
+            let id = node.node_id().ok_or_else(element_not_available)?;
+            return Ok(patterns::selection_item_provider(self.window.clone(), id).into());
+        }
+        if patternid == UIA_SelectionPatternId && node.is_selection_container() {
+            let id = node.node_id().ok_or_else(element_not_available)?;
+            return Ok(patterns::selection_provider(self.window.clone(), id).into());
+        }
+        if patternid == UIA_ExpandCollapsePatternId && node.is_expandable() {
+            let id = node.node_id().ok_or_else(element_not_available)?;
+            return Ok(patterns::expand_collapse_provider(self.window.clone(), id).into());
+        }
+        if patternid == UIA_RangeValuePatternId && node.is_range_value() {
+            let id = node.node_id().ok_or_else(element_not_available)?;
+            return Ok(patterns::range_value_provider(self.window.clone(), id).into());
+        }
         if patternid == UIA_TextPatternId
             && node.control_type() == ControlType::Edit
             && node.value().is_some()
@@ -986,6 +1106,44 @@ impl IRawElementProviderSimple_Impl for ZenProvider_Impl {
                 ToggleState_Off
             };
             return Ok(i32_variant(state.0));
+        }
+        if propertyid == UIA_SelectionItemIsSelectedPropertyId
+            && let Some(selected) = node.selected
+        {
+            return Ok(bool_variant(selected));
+        }
+        if node.is_selection_container() {
+            if propertyid == UIA_SelectionCanSelectMultiplePropertyId {
+                return Ok(bool_variant(node.multi_selectable == Some(true)));
+            }
+            if propertyid == UIA_SelectionIsSelectionRequiredPropertyId {
+                return Ok(bool_variant(node.required));
+            }
+        }
+        if propertyid == UIA_ExpandCollapseExpandCollapseStatePropertyId
+            && let Some(expanded) = node.expanded
+        {
+            return Ok(i32_variant(expand_collapse_state(expanded).0));
+        }
+        if let Some(range) = node.range {
+            if propertyid == UIA_RangeValueValuePropertyId {
+                return Ok(f64_variant(range.value()));
+            }
+            if propertyid == UIA_RangeValueMinimumPropertyId {
+                return Ok(f64_variant(range.min()));
+            }
+            if propertyid == UIA_RangeValueMaximumPropertyId {
+                return Ok(f64_variant(range.max()));
+            }
+            if propertyid == UIA_RangeValueSmallChangePropertyId {
+                return Ok(f64_variant(range.small_change()));
+            }
+            if propertyid == UIA_RangeValueLargeChangePropertyId {
+                return Ok(f64_variant(range.large_change()));
+            }
+            if propertyid == UIA_RangeValueIsReadOnlyPropertyId {
+                return Ok(bool_variant(range.read_only()));
+            }
         }
         if propertyid == UIA_BoundingRectanglePropertyId {
             let bounds = self.window_bounds(&window, &tree, node);
@@ -1182,6 +1340,19 @@ fn uia_id(control: ControlType) -> i32 {
     id.0
 }
 
+/// 已提交布尔展开状态到 UIA ExpandCollapseState 的映射。
+///
+/// 类型化语义只有展开/折叠两态；没有部分展开或叶子节点的独立声明。
+pub(crate) fn expand_collapse_state(
+    expanded: bool,
+) -> windows::Win32::UI::Accessibility::ExpandCollapseState {
+    if expanded {
+        ExpandCollapseState_Expanded
+    } else {
+        ExpandCollapseState_Collapsed
+    }
+}
+
 fn element_not_available() -> Error {
     Error::from_hresult(HRESULT(UIA_E_ELEMENTNOTAVAILABLE as i32))
 }
@@ -1243,6 +1414,10 @@ fn bool_variant(value: bool) -> VARIANT {
 
 fn i32_variant(value: i32) -> VARIANT {
     scalar_variant(VT_I4, VARIANT_0_0_0 { lVal: value })
+}
+
+fn f64_variant(value: f64) -> VARIANT {
+    scalar_variant(VT_R8, VARIANT_0_0_0 { dblVal: value })
 }
 
 fn scalar_variant(vt: VARENUM, value: VARIANT_0_0_0) -> VARIANT {
@@ -1307,6 +1482,12 @@ pub(crate) fn build_tree(
                 focused: node.focused(),
                 offscreen: node.offscreen(),
                 toggle_state: node.toggle_state(),
+                selected: node.selected(),
+                expanded: node.expanded(),
+                multi_selectable: node.multi_selectable(),
+                required: node.required(),
+                range: node.range_value(),
+                selection_container: node.is_selection_container(),
                 actions: node.actions(),
                 value: node.value().map(ToOwned::to_owned),
                 composing: node.composing(),

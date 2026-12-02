@@ -12,7 +12,8 @@ use super::{UnknownName, VocabularyEntry, VocabularyKind};
 ///
 /// 场景的 class 条件读取 `highlighted`、`indeterminate`、`selected`、
 /// `expanded`、`read-only` 与 `invalid` 投影出的类型化状态；其余语义键
-/// 投影为类型化语义，class 条件当前不读取它们。
+/// 投影为类型化语义，class 条件当前不读取它们。`multi-selectable` 与
+/// `value-step` 只供辅助功能的选择与范围派生使用。
 ///
 /// `class`、`style:*`、组件 props 与 `on:*` 事件不属于属性键：class 有独立的 token
 /// 词表，`style:*` 由宏按属性名类型检查，事件由 [`EventKey`](super::EventKey) 登记。
@@ -48,6 +49,8 @@ pub enum AttrKey {
     Indeterminate,
     /// 选中状态；用于列表项、标签等复合控件。
     Selected,
+    /// 选择容器是否支持多选；只影响容器的 UIA Selection 能力。
+    MultiSelectable,
     /// 展开状态；用于树项、菜单与折叠区域。
     Expanded,
     /// 只读状态；值可读取但不可编辑。
@@ -60,6 +63,8 @@ pub enum AttrKey {
     ValueMin,
     /// 值范围上界。
     ValueMax,
+    /// 值范围的步长；用于 UIA RangeValue 的小/大增量与写入取整。
+    ValueStep,
     /// 层级；标题与树项的深度。
     Level,
     /// 方向；水平或垂直。
@@ -108,12 +113,14 @@ pub const ATTR_KEYS: &[VocabularyEntry<AttrKey>] = &[
     VocabularyEntry::new(AttrKey::Highlighted, "highlighted"),
     VocabularyEntry::new(AttrKey::Indeterminate, "indeterminate"),
     VocabularyEntry::new(AttrKey::Selected, "selected"),
+    VocabularyEntry::new(AttrKey::MultiSelectable, "multi-selectable"),
     VocabularyEntry::new(AttrKey::Expanded, "expanded"),
     VocabularyEntry::new(AttrKey::ReadOnly, "read-only"),
     VocabularyEntry::new(AttrKey::Invalid, "invalid"),
     VocabularyEntry::new(AttrKey::Required, "required"),
     VocabularyEntry::new(AttrKey::ValueMin, "value-min"),
     VocabularyEntry::new(AttrKey::ValueMax, "value-max"),
+    VocabularyEntry::new(AttrKey::ValueStep, "value-step"),
     VocabularyEntry::new(AttrKey::Level, "level"),
     VocabularyEntry::new(AttrKey::Orientation, "orientation"),
     VocabularyEntry::new(AttrKey::LabelledBy, "labelled-by"),

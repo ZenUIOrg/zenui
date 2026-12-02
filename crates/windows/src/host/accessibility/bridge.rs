@@ -7,6 +7,9 @@
 
 use windows::Win32::Foundation::{LPARAM, WPARAM};
 use windows::Win32::UI::WindowsAndMessaging::PostMessageW;
+use zenui_presentation::SnapshotNode;
+use zenui_render::accessibility::range_value_of;
+use zenui_runtime::ChangeSubject;
 
 use super::*;
 
@@ -237,6 +240,110 @@ impl Host {
                         }
                         self.runtime.focus_node(node)
                     }
+                    UiAction::SelectItem {
+                        container,
+                        operation,
+                        ..
+                    } => {
+                        // 选择是应用持有的类型化状态：目标必须仍声明 selected
+                        // 且挂载 change；多选方法还要求容器仍声明多选。
+                        let Some(selected) = element.semantics().state(SnapshotState::Selected)
+                        else {
+                            return Ok(());
+                        };
+                        if !element.semantics().has_action(SnapshotAction::Change) {
+                            return Ok(());
+                        }
+                        if operation.needs_multiple() {
+                            let Some(container) = container else {
+                                return Ok(());
+                            };
+                            let multi = snapshot.node(container).and_then(|node| {
+                                node.semantics().state(SnapshotState::MultiSelectable)
+                            }) == Some(true);
+                            if !multi {
+                                return Ok(());
+                            }
+                        }
+                        // Select 的 UIA 语义是排他选择：先让容器里其它仍选中
+                        // 且可写的兄弟项走各自的 change handler 取消选中。
+                        // 容器关系必须仍是当前快照里的直接父子，否则不清理
+                        // 可能已改挂到别的容器的旧兄弟。
+                        if operation == SelectionOperation::Select
+                            && let Some(container) = container
+                            && snapshot_direct_child(&snapshot, container, node)
+                            && let Some(parent) = snapshot.node(container)
+                        {
+                            for child in parent.children() {
+                                let SnapshotNode::Element(child) = child else {
+                                    continue;
+                                };
+                                if child.id() == node
+                                    || child.disabled()
+                                    || child.semantics().state(SnapshotState::Selected)
+                                        != Some(true)
+                                    || !child.semantics().has_action(SnapshotAction::Change)
+                                {
+                                    continue;
+                                }
+                                // 兄弟项被竞态拒绝是正常的；继续清理其余项。
+                                if self
+                                    .runtime
+                                    .change_node_with_subject(
+                                        child.id(),
+                                        false,
+                                        ChangeSubject::Selected,
+                                    )
+                                    .is_err()
+                                {
+                                    break;
+                                }
+                            }
+                        }
+                        if selected == operation.desired() {
+                            return Ok(());
+                        }
+                        self.runtime.change_node_with_subject(
+                            node,
+                            operation.desired(),
+                            ChangeSubject::Selected,
+                        )
+                    }
+                    UiAction::ExpandCollapse { expanded, .. } => {
+                        // 目标是显式状态而不是 toggle：最新状态已成立时成功
+                        // 返回，不再派发反向变化。
+                        let Some(current) = element.semantics().state(SnapshotState::Expanded)
+                        else {
+                            return Ok(());
+                        };
+                        if !element.semantics().has_action(SnapshotAction::Change) {
+                            return Ok(());
+                        }
+                        if current == expanded {
+                            return Ok(());
+                        }
+                        self.runtime.change_node_with_subject(
+                            node,
+                            expanded,
+                            ChangeSubject::Expanded,
+                        )
+                    }
+                    UiAction::SetRangeValue { value, .. } => {
+                        // 重验使用与发布相同的派生：目标可能已经改成只读、
+                        // 移除范围或缩小边界。
+                        let Some(range) = range_value_of(element) else {
+                            return Ok(());
+                        };
+                        if range.read_only()
+                            || !element.semantics().has_action(SnapshotAction::Input)
+                        {
+                            return Ok(());
+                        }
+                        let Some(value) = range.snap(value) else {
+                            return Ok(());
+                        };
+                        self.runtime.set_value_node(node, &value.to_string())
+                    }
                 };
                 match dispatched {
                     Ok(report) => {
@@ -265,4 +372,16 @@ impl Host {
         let (runtime, activation) = window.accessibility.identity();
         request.runtime == runtime && request.activation == activation
     }
+}
+
+/// 目标是否仍是容器的直接子元素。
+///
+/// 排队到执行之间元素可能已被重新挂载到别的容器；旧的容器 Node ID 仍在
+/// 快照里时不清理它的其它子项。被拒绝的动作按竞态丢弃。
+fn snapshot_direct_child(snapshot: &PresentationSnapshot, container: NodeId, node: NodeId) -> bool {
+    snapshot.node(container).is_some_and(|parent| {
+        parent
+            .children()
+            .any(|child| matches!(child, SnapshotNode::Element(element) if element.id() == node))
+    })
 }

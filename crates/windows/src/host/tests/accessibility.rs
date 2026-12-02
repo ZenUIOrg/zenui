@@ -5,9 +5,19 @@ use super::*;
 use crate::host::accessibility::ScrollStep;
 use crate::host::accessibility::commit_scene;
 use crate::host::scroll::{page_step, step_delta};
+use std::ffi::c_void;
+
+use windows::Win32::Foundation::E_INVALIDARG;
 use windows::Win32::UI::Accessibility::{
-    IScrollItemProvider, UIA_ButtonControlTypeId, UIA_ControlTypePropertyId,
-    UIA_DataItemControlTypeId, UIA_HyperlinkControlTypeId, UIA_PaneControlTypeId,
+    IExpandCollapseProvider, IRangeValueProvider, IScrollItemProvider, ISelectionItemProvider,
+    ISelectionProvider, UIA_ButtonControlTypeId, UIA_ControlTypePropertyId,
+    UIA_DataItemControlTypeId, UIA_ExpandCollapseExpandCollapseStatePropertyId,
+    UIA_ExpandCollapsePatternId, UIA_HyperlinkControlTypeId, UIA_PROPERTY_ID,
+    UIA_PaneControlTypeId, UIA_RangeValueIsReadOnlyPropertyId, UIA_RangeValueLargeChangePropertyId,
+    UIA_RangeValueMaximumPropertyId, UIA_RangeValueMinimumPropertyId, UIA_RangeValuePatternId,
+    UIA_RangeValueSmallChangePropertyId, UIA_RangeValueValuePropertyId,
+    UIA_SelectionCanSelectMultiplePropertyId, UIA_SelectionIsSelectionRequiredPropertyId,
+    UIA_SelectionItemIsSelectedPropertyId, UIA_SelectionItemPatternId, UIA_SelectionPatternId,
     UIA_TabItemControlTypeId, UIA_TreeItemControlTypeId,
 };
 
@@ -2280,6 +2290,584 @@ fn provider_name(simple: &IRawElementProviderSimple) -> String {
     let variant = unsafe { simple.GetPropertyValue(UIA_NamePropertyId) }.expect("element name");
     // 安全：provider 返回的 VT_BSTR 由这个 VARIANT 持有。
     unsafe { &variant.Anonymous.Anonymous.Anonymous.bstrVal }.to_string()
+}
+
+#[component]
+fn UiaPatternProbe() -> MountResult<MountPlan> {
+    let apples = signal(true);
+    let bananas = signal(false);
+    let tag_a = signal(false);
+    let tag_b = signal(true);
+    let details = signal(false);
+    let volume = signal(String::from("5"));
+    view! {
+        <view role="main">
+            <view role="list" aria:label="fruit list" multi-selectable={false}>
+                <view
+                    role="listitem"
+                    aria:label="Apples"
+                    selected={apples}
+                    on:change={move |selected: bool| {
+                        apples.set(selected);
+                        if selected {
+                            bananas.set(false);
+                        }
+                    }}
+                />
+                <view
+                    role="listitem"
+                    aria:label="Bananas"
+                    selected={bananas}
+                    on:change={move |selected: bool| {
+                        bananas.set(selected);
+                        if selected {
+                            apples.set(false);
+                        }
+                    }}
+                />
+            </view>
+            <view role="list" aria:label="tag list" multi-selectable={true} required={true}>
+                <view
+                    role="listitem"
+                    aria:label="Tag A"
+                    selected={tag_a}
+                    on:change={move |selected: bool| tag_a.set(selected)}
+                />
+                <view
+                    role="listitem"
+                    aria:label="Tag B"
+                    selected={tag_b}
+                    on:change={move |selected: bool| tag_b.set(selected)}
+                />
+            </view>
+            <view
+                role="button"
+                aria:label="Details"
+                expanded={details}
+                on:change={move |expanded: bool| details.set(expanded)}
+            />
+            <view role="button" aria:label="Static details" expanded={true} />
+            <view
+                role="slider"
+                aria:label="Volume"
+                value={volume}
+                value-min="0"
+                value-max="10"
+                value-step="1"
+                on:input={move |text: String| {
+                    if text.parse::<f64>().is_ok() {
+                        volume.set(text);
+                    }
+                }}
+            />
+            <view
+                role="slider"
+                aria:label="Locked"
+                value="2"
+                value-min="0"
+                value-max="5"
+                read-only={true}
+                on:input={move |_text: String| {}}
+            />
+            <view
+                role="progressbar"
+                aria:label="Progress"
+                value="30"
+                value-min="0"
+                value-max="100"
+            />
+            <view role="list" aria:label="disabled list">
+                <view
+                    role="listitem"
+                    aria:label="Disabled fruit"
+                    selected={false}
+                    disabled={true}
+                    on:change={move |_selected: bool| {}}
+                />
+            </view>
+        </view>
+    }
+}
+
+fn open_pattern_probe() -> Host {
+    let mut runtime = Runtime::new();
+    runtime
+        .declare_windows(|catalog| {
+            catalog.window(WindowSpec::new(MAIN).primary().sized(480, 360), |_| {
+                view! { <UiaPatternProbe /> }
+            })?;
+            Ok(())
+        })
+        .expect("declare the pattern probe window");
+    runtime.show(MAIN).expect("show the pattern probe");
+    let mut host = Host::open(runtime, HostConfig::hidden()).expect("open the pattern host");
+    host.render().expect("render the pattern probe");
+    host
+}
+
+fn bool_property(provider: &IRawElementProviderSimple, id: UIA_PROPERTY_ID) -> bool {
+    let variant = unsafe { provider.GetPropertyValue(id) }.expect("boolean property");
+    // 安全：provider 把布尔属性返回为 VT_BOOL。
+    unsafe { variant.Anonymous.Anonymous.Anonymous.boolVal }.0 != 0
+}
+
+fn i32_property(provider: &IRawElementProviderSimple, id: UIA_PROPERTY_ID) -> i32 {
+    let variant = unsafe { provider.GetPropertyValue(id) }.expect("integer property");
+    // 安全：provider 把状态属性返回为 VT_I4。
+    unsafe { variant.Anonymous.Anonymous.Anonymous.lVal }
+}
+
+fn f64_property(provider: &IRawElementProviderSimple, id: UIA_PROPERTY_ID) -> f64 {
+    let variant = unsafe { provider.GetPropertyValue(id) }.expect("numeric property");
+    // 安全：provider 把范围属性返回为 VT_R8。
+    unsafe { variant.Anonymous.Anonymous.Anonymous.dblVal }
+}
+
+/// 读取 Selection.GetSelection 并销毁数组。
+fn selected_providers(selection: &ISelectionProvider) -> Vec<IRawElementProviderSimple> {
+    let array = unsafe { selection.GetSelection() }.expect("selection array");
+    assert!(!array.is_null(), "GetSelection returns an array, not NULL");
+    let lower = unsafe { SafeArrayGetLBound(array, 1) }.expect("lower bound");
+    let upper = unsafe { SafeArrayGetUBound(array, 1) }.expect("upper bound");
+    let mut providers = Vec::new();
+    for index in lower..=upper {
+        let mut raw: *mut c_void = std::ptr::null_mut();
+        // 安全：raw 是本地输出缓冲；索引由数组边界确定。
+        unsafe { SafeArrayGetElement(array, &index, (&mut raw as *mut *mut c_void).cast()) }
+            .expect("a selected provider");
+        // 安全：GetElement 对接口元素增加引用；数组元素是 IUnknown，
+        // 必须经 QueryInterface 解析成目标接口，不能重解释指针。
+        let unknown = unsafe { windows::core::IUnknown::from_raw(raw) };
+        providers.push(
+            unknown
+                .cast::<IRawElementProviderSimple>()
+                .expect("provider interface"),
+        );
+    }
+    let _ = unsafe { SafeArrayDestroy(array) };
+    providers
+}
+
+#[test]
+fn uia_patterns_derive_from_typed_semantics() {
+    let mut host = open_pattern_probe();
+    let root = root_fragment(&mut host);
+    let tree = host.accessibility_tree(MAIN).expect("published tree");
+
+    let fruit = tree.find_name("fruit list").expect("fruit list");
+    assert!(fruit.is_selection_container());
+    assert_eq!(fruit.multi_selectable(), Some(false));
+    let apples = tree.find_name("Apples").expect("Apples");
+    assert!(apples.is_selection_item());
+    assert_eq!(apples.selected(), Some(true));
+    let tags = tree.find_name("tag list").expect("tag list");
+    assert!(tags.is_selection_container());
+    assert_eq!(tags.multi_selectable(), Some(true));
+    assert!(tags.required());
+    let details = tree.find_name("Details").expect("Details");
+    assert!(details.is_expandable());
+    assert_eq!(details.expanded(), Some(false));
+    let volume = tree.find_name("Volume").expect("Volume");
+    let range = volume.range_value().expect("Volume range");
+    assert_eq!(range.value(), 5.0);
+    assert_eq!(range.min(), 0.0);
+    assert_eq!(range.max(), 10.0);
+    assert_eq!(range.step(), Some(1.0));
+    assert!(!range.read_only());
+    let progress = tree.find_name("Progress").expect("Progress");
+    assert!(
+        progress.range_value().expect("Progress range").read_only(),
+        "a node without an input handler is read-only"
+    );
+
+    let fruit_provider = provider_named(&root, "fruit list");
+    let item: ISelectionItemProvider =
+        pattern(&provider_named(&root, "Apples"), UIA_SelectionItemPatternId);
+    assert!(unsafe { item.IsSelected() }.expect("selected").as_bool());
+    let container = unsafe { item.SelectionContainer() }.expect("selection container");
+    assert_eq!(provider_name(&container), "fruit list");
+    let selection: ISelectionProvider = pattern(&fruit_provider, UIA_SelectionPatternId);
+    assert!(
+        !unsafe { selection.CanSelectMultiple() }
+            .expect("multiple")
+            .as_bool()
+    );
+    assert!(
+        !unsafe { selection.IsSelectionRequired() }
+            .expect("required")
+            .as_bool()
+    );
+    assert!(!bool_property(
+        &fruit_provider,
+        UIA_SelectionCanSelectMultiplePropertyId
+    ));
+    assert!(!bool_property(
+        &fruit_provider,
+        UIA_SelectionIsSelectionRequiredPropertyId
+    ));
+    assert!(bool_property(
+        &provider_named(&root, "Apples"),
+        UIA_SelectionItemIsSelectedPropertyId
+    ));
+    let selected = selected_providers(&selection);
+    assert_eq!(
+        selected.iter().map(provider_name).collect::<Vec<_>>(),
+        ["Apples"]
+    );
+
+    let tag_provider = provider_named(&root, "tag list");
+    let tag_selection: ISelectionProvider = pattern(&tag_provider, UIA_SelectionPatternId);
+    assert!(
+        unsafe { tag_selection.CanSelectMultiple() }
+            .expect("multiple")
+            .as_bool()
+    );
+    assert!(
+        unsafe { tag_selection.IsSelectionRequired() }
+            .expect("required")
+            .as_bool()
+    );
+    // 空选择返回长度为 0 的数组，而不是 NULL。
+    let empty_provider = provider_named(&root, "disabled list");
+    let empty_selection: ISelectionProvider = pattern(&empty_provider, UIA_SelectionPatternId);
+    assert!(selected_providers(&empty_selection).is_empty());
+
+    let details_provider = provider_named(&root, "Details");
+    assert_eq!(
+        i32_property(
+            &details_provider,
+            UIA_ExpandCollapseExpandCollapseStatePropertyId
+        ),
+        0,
+        "collapsed"
+    );
+    let volume_provider = provider_named(&root, "Volume");
+    assert_eq!(
+        f64_property(&volume_provider, UIA_RangeValueValuePropertyId),
+        5.0
+    );
+    assert_eq!(
+        f64_property(&volume_provider, UIA_RangeValueMinimumPropertyId),
+        0.0
+    );
+    assert_eq!(
+        f64_property(&volume_provider, UIA_RangeValueMaximumPropertyId),
+        10.0
+    );
+    assert_eq!(
+        f64_property(&volume_provider, UIA_RangeValueSmallChangePropertyId),
+        1.0
+    );
+    assert_eq!(
+        f64_property(&volume_provider, UIA_RangeValueLargeChangePropertyId),
+        1.0
+    );
+    assert!(!bool_property(
+        &volume_provider,
+        UIA_RangeValueIsReadOnlyPropertyId
+    ));
+    let progress_provider = provider_named(&root, "Progress");
+    assert!(bool_property(
+        &progress_provider,
+        UIA_RangeValueIsReadOnlyPropertyId
+    ));
+
+    // 不支持的 pattern 返回空 provider，而不是暴露后调用失败。
+    assert!(
+        unsafe { provider_named(&root, "Volume").GetPatternProvider(UIA_InvokePatternId) }.is_err()
+    );
+    assert!(
+        unsafe { provider_named(&root, "Apples").GetPatternProvider(UIA_ScrollPatternId) }.is_err()
+    );
+
+    // 禁用目标可读，但写方法报告元素不可用。
+    let disabled: ISelectionItemProvider = pattern(
+        &provider_named(&root, "Disabled fruit"),
+        UIA_SelectionItemPatternId,
+    );
+    assert!(
+        !unsafe { disabled.IsSelected() }
+            .expect("disabled state")
+            .as_bool()
+    );
+    let error = unsafe { disabled.Select() }.expect_err("disabled items reject writes");
+    assert_eq!(error.code(), HRESULT(UIA_E_ELEMENTNOTAVAILABLE as i32));
+}
+
+#[test]
+fn uia_selection_actions_round_trip_single_and_multiple() {
+    let mut host = open_pattern_probe();
+    let root = root_fragment(&mut host);
+    let bananas: ISelectionItemProvider = pattern(
+        &provider_named(&root, "Bananas"),
+        UIA_SelectionItemPatternId,
+    );
+    unsafe { bananas.Select() }.expect("queue the single select");
+    host.pump().expect("drain the selection");
+
+    let tree = host.accessibility_tree(MAIN).expect("republished tree");
+    assert_eq!(
+        tree.find_name("Apples").and_then(|node| node.selected()),
+        Some(false),
+        "single selection replaces the previous item"
+    );
+    assert_eq!(
+        tree.find_name("Bananas").and_then(|node| node.selected()),
+        Some(true)
+    );
+    // 重复 Select 是成功空操作，不会把项切回未选中。
+    unsafe { bananas.Select() }.expect("already selected");
+    host.pump().expect("drain the no-op");
+    let tree = host.accessibility_tree(MAIN).expect("republished tree");
+    assert_eq!(
+        tree.find_name("Bananas").and_then(|node| node.selected()),
+        Some(true)
+    );
+
+    let tag_a: ISelectionItemProvider =
+        pattern(&provider_named(&root, "Tag A"), UIA_SelectionItemPatternId);
+    let tag_b: ISelectionItemProvider =
+        pattern(&provider_named(&root, "Tag B"), UIA_SelectionItemPatternId);
+    unsafe { tag_a.AddToSelection() }.expect("queue add");
+    host.pump().expect("drain the add");
+    let tree = host.accessibility_tree(MAIN).expect("republished tree");
+    assert_eq!(
+        tree.find_name("Tag A").and_then(|node| node.selected()),
+        Some(true)
+    );
+    assert_eq!(
+        tree.find_name("Tag B").and_then(|node| node.selected()),
+        Some(true),
+        "a multi-select add keeps the other selected items"
+    );
+
+    unsafe { tag_b.RemoveFromSelection() }.expect("queue remove");
+    host.pump().expect("drain the remove");
+    let tree = host.accessibility_tree(MAIN).expect("republished tree");
+    assert_eq!(
+        tree.find_name("Tag B").and_then(|node| node.selected()),
+        Some(false)
+    );
+    assert_eq!(
+        tree.find_name("Tag A").and_then(|node| node.selected()),
+        Some(true)
+    );
+    let tag_selection: ISelectionProvider =
+        pattern(&provider_named(&root, "tag list"), UIA_SelectionPatternId);
+    assert_eq!(
+        selected_providers(&tag_selection)
+            .iter()
+            .map(provider_name)
+            .collect::<Vec<_>>(),
+        ["Tag A"],
+        "GetSelection reads the republished state"
+    );
+
+    // Select 在容器内是排他的：即使目标已经选中，也会取消其它选中项。
+    unsafe { tag_b.AddToSelection() }.expect("re-add tag b");
+    host.pump().expect("drain the second add");
+    let tree = host.accessibility_tree(MAIN).expect("republished tree");
+    assert_eq!(
+        tree.find_name("Tag B").and_then(|node| node.selected()),
+        Some(true)
+    );
+    unsafe { tag_a.Select() }.expect("queue the exclusive select");
+    host.pump().expect("drain the exclusive select");
+    let tree = host.accessibility_tree(MAIN).expect("republished tree");
+    assert_eq!(
+        tree.find_name("Tag A").and_then(|node| node.selected()),
+        Some(true)
+    );
+    assert_eq!(
+        tree.find_name("Tag B").and_then(|node| node.selected()),
+        Some(false),
+        "Select clears the container's other selected items"
+    );
+
+    // 单选容器拒绝多选方法。
+    let apples: ISelectionItemProvider =
+        pattern(&provider_named(&root, "Apples"), UIA_SelectionItemPatternId);
+    let error = unsafe { apples.AddToSelection() }.expect_err("single selection rejects add");
+    assert_eq!(error.code(), HRESULT(UIA_E_NOTSUPPORTED as i32));
+    let error =
+        unsafe { apples.RemoveFromSelection() }.expect_err("single selection rejects remove");
+    assert_eq!(error.code(), HRESULT(UIA_E_NOTSUPPORTED as i32));
+}
+
+#[test]
+fn uia_expand_collapse_transitions_follow_the_target_state() {
+    let mut host = open_pattern_probe();
+    let root = root_fragment(&mut host);
+    let details: IExpandCollapseProvider = pattern(
+        &provider_named(&root, "Details"),
+        UIA_ExpandCollapsePatternId,
+    );
+    unsafe { details.Expand() }.expect("queue expand");
+    host.pump().expect("drain the expand");
+    let tree = host.accessibility_tree(MAIN).expect("republished tree");
+    assert_eq!(
+        tree.find_name("Details").and_then(|node| node.expanded()),
+        Some(true)
+    );
+    assert_eq!(
+        unsafe { details.ExpandCollapseState() }.expect("state").0,
+        1,
+        "expanded"
+    );
+
+    // 目标状态已经成立：成功空操作，不会把项切回折叠。
+    unsafe { details.Expand() }.expect("already expanded");
+    host.pump().expect("drain the no-op");
+    let tree = host.accessibility_tree(MAIN).expect("republished tree");
+    assert_eq!(
+        tree.find_name("Details").and_then(|node| node.expanded()),
+        Some(true)
+    );
+
+    unsafe { details.Collapse() }.expect("queue collapse");
+    host.pump().expect("drain the collapse");
+    let tree = host.accessibility_tree(MAIN).expect("republished tree");
+    assert_eq!(
+        tree.find_name("Details").and_then(|node| node.expanded()),
+        Some(false)
+    );
+
+    // 没有 change 处理器的展开节点可读，但写入返回不支持。
+    let static_details: IExpandCollapseProvider = pattern(
+        &provider_named(&root, "Static details"),
+        UIA_ExpandCollapsePatternId,
+    );
+    let error = unsafe { static_details.Collapse() }.expect_err("no handler");
+    assert_eq!(error.code(), HRESULT(UIA_E_NOTSUPPORTED as i32));
+}
+
+#[test]
+fn uia_range_value_writes_clamp_quantize_and_respect_read_only() {
+    let mut host = open_pattern_probe();
+    let root = root_fragment(&mut host);
+    let volume: IRangeValueProvider =
+        pattern(&provider_named(&root, "Volume"), UIA_RangeValuePatternId);
+    unsafe { volume.SetValue(3.4) }.expect("queue a stepped value");
+    host.pump().expect("drain the value");
+    let tree = host.accessibility_tree(MAIN).expect("republished tree");
+    assert_eq!(
+        tree.find_name("Volume")
+            .and_then(|node| node.range_value())
+            .map(|range| range.value()),
+        Some(3.0),
+        "the value is quantized to the step origin"
+    );
+
+    unsafe { volume.SetValue(99.0) }.expect("queue an oversized value");
+    host.pump().expect("drain the clamp");
+    let tree = host.accessibility_tree(MAIN).expect("republished tree");
+    assert_eq!(
+        tree.find_name("Volume")
+            .and_then(|node| node.range_value())
+            .map(|range| range.value()),
+        Some(10.0)
+    );
+
+    unsafe { volume.SetValue(-4.0) }.expect("queue an undersized value");
+    host.pump().expect("drain the lower clamp");
+    let tree = host.accessibility_tree(MAIN).expect("republished tree");
+    assert_eq!(
+        tree.find_name("Volume")
+            .and_then(|node| node.range_value())
+            .map(|range| range.value()),
+        Some(0.0)
+    );
+
+    let error = unsafe { volume.SetValue(f64::NAN) }.expect_err("NaN is not a value");
+    assert_eq!(error.code(), HRESULT(E_INVALIDARG.0));
+
+    let locked: IRangeValueProvider =
+        pattern(&provider_named(&root, "Locked"), UIA_RangeValuePatternId);
+    let error = unsafe { locked.SetValue(1.0) }.expect_err("read-only rejects writes");
+    assert_eq!(error.code(), HRESULT(UIA_E_NOTSUPPORTED as i32));
+    let progress: IRangeValueProvider =
+        pattern(&provider_named(&root, "Progress"), UIA_RangeValuePatternId);
+    let error = unsafe { progress.SetValue(40.0) }.expect_err("progress is read-only");
+    assert_eq!(error.code(), HRESULT(UIA_E_NOTSUPPORTED as i32));
+    assert_eq!(
+        f64_property(
+            &provider_named(&root, "Progress"),
+            UIA_RangeValueValuePropertyId
+        ),
+        30.0,
+        "a rejected write leaves the committed value"
+    );
+}
+
+#[component]
+fn UiaModalPatternProbe() -> MountResult<MountPlan> {
+    let background = signal(false);
+    let inside = signal(false);
+    view! {
+        <view role="main">
+            <view role="list" aria:label="background list">
+                <view
+                    role="listitem"
+                    aria:label="Background"
+                    selected={background}
+                    on:change={move |selected: bool| background.set(selected)}
+                />
+            </view>
+            <view role="dialog" aria:label="Sheet" modal={true}>
+                <view role="list" aria:label="dialog list">
+                    <view
+                        role="listitem"
+                        aria:label="Inside"
+                        selected={inside}
+                        on:change={move |selected: bool| inside.set(selected)}
+                    />
+                </view>
+            </view>
+        </view>
+    }
+}
+
+#[test]
+fn uia_pattern_writes_reject_inert_and_disabled_targets() {
+    let mut runtime = Runtime::new();
+    runtime
+        .declare_windows(|catalog| {
+            catalog.window(WindowSpec::new(MAIN).primary().sized(480, 360), |_| {
+                view! { <UiaModalPatternProbe /> }
+            })?;
+            Ok(())
+        })
+        .expect("declare the modal probe window");
+    runtime.show(MAIN).expect("show the modal probe");
+    let mut host = Host::open(runtime, HostConfig::hidden()).expect("open the modal host");
+    host.render().expect("render the modal probe");
+    assert!(host.runtime.has_modal_scope());
+
+    let root = root_fragment(&mut host);
+    let background: ISelectionItemProvider = pattern(
+        &provider_named(&root, "Background"),
+        UIA_SelectionItemPatternId,
+    );
+    unsafe { background.Select() }.expect("the queue accepts the write");
+    host.pump().expect("drain the inert selection");
+    let tree = host.accessibility_tree(MAIN).expect("republished tree");
+    assert_eq!(
+        tree.find_name("Background")
+            .and_then(|node| node.selected()),
+        Some(false),
+        "the modal background is inert for selection writes"
+    );
+
+    let inside: ISelectionItemProvider =
+        pattern(&provider_named(&root, "Inside"), UIA_SelectionItemPatternId);
+    unsafe { inside.Select() }.expect("queue the dialog selection");
+    host.pump().expect("drain the dialog selection");
+    let tree = host.accessibility_tree(MAIN).expect("republished tree");
+    assert_eq!(
+        tree.find_name("Inside").and_then(|node| node.selected()),
+        Some(true),
+        "the topmost modal scope accepts writes"
+    );
 }
 
 /// 从根开始按 UIA 导航查找名称匹配的元素 provider。

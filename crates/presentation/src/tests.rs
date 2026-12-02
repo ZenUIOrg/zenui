@@ -312,8 +312,10 @@ fn typed_semantics_project_registered_attributes() {
     semantics.apply_attr(AttrKey::Highlighted, &SnapshotValue::Bool(true));
     semantics.apply_attr(AttrKey::Indeterminate, &SnapshotValue::Bool(true));
     semantics.apply_attr(AttrKey::Selected, &SnapshotValue::Bool(true));
+    semantics.apply_attr(AttrKey::MultiSelectable, &SnapshotValue::Bool(true));
     semantics.apply_attr(AttrKey::Expanded, &SnapshotValue::Bool(false));
     semantics.apply_attr(AttrKey::ReadOnly, &SnapshotValue::Bool(true));
+    semantics.apply_attr(AttrKey::Required, &SnapshotValue::Bool(true));
     semantics.apply_attr(
         AttrKey::Orientation,
         &SnapshotValue::Text(String::from("vertical")),
@@ -324,6 +326,10 @@ fn typed_semantics_project_registered_attributes() {
         &SnapshotValue::Text(String::from("-5.5")),
     );
     semantics.apply_attr(AttrKey::ValueMax, &SnapshotValue::Text(String::from("10")));
+    semantics.apply_attr(
+        AttrKey::ValueStep,
+        &SnapshotValue::Text(String::from("0.5")),
+    );
     let title = super::NodeId::mint(1, super::NodeRef::new(4, 1).expect("title node"));
     let body = super::NodeId::mint(1, super::NodeRef::new(5, 1).expect("body node"));
     semantics.apply_relation_node(AttrKey::LabelledBy, title);
@@ -336,15 +342,17 @@ fn typed_semantics_project_registered_attributes() {
     assert_eq!(semantics.state(SnapshotState::Highlighted), Some(true));
     assert_eq!(semantics.state(SnapshotState::Indeterminate), Some(true));
     assert_eq!(semantics.state(SnapshotState::Selected), Some(true));
+    assert_eq!(semantics.state(SnapshotState::MultiSelectable), Some(true));
     assert_eq!(semantics.state(SnapshotState::Expanded), Some(false));
     assert_eq!(semantics.state(SnapshotState::ReadOnly), Some(true));
-    assert_eq!(semantics.state(SnapshotState::Required), None);
+    assert_eq!(semantics.state(SnapshotState::Required), Some(true));
     assert_eq!(semantics.state(SnapshotState::Invalid), None);
     assert_eq!(semantics.orientation(), Some(SnapshotOrientation::Vertical));
     assert_eq!(semantics.level(), Some(3));
     let range = semantics.value_range().expect("typed range");
     assert_eq!(range.min(), Some(-5.5));
     assert_eq!(range.max(), Some(10.0));
+    assert_eq!(range.step(), Some(0.5));
     // 文本关系没有身份含义：即使直接调用投影也不会产生关系目标。
     semantics.apply_attr(
         AttrKey::DescribedBy,
@@ -372,6 +380,7 @@ fn malformed_semantic_text_produces_no_typed_value_and_no_role_path() {
     );
     semantics.apply_attr(AttrKey::Level, &SnapshotValue::Text(String::from("0")));
     semantics.apply_attr(AttrKey::ValueMin, &SnapshotValue::Text(String::from("NaN")));
+    semantics.apply_attr(AttrKey::ValueStep, &SnapshotValue::Text(String::from("0")));
     semantics.apply_attr(AttrKey::Pressed, &SnapshotValue::Text(String::from("true")));
 
     assert_eq!(semantics.role(), None);

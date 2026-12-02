@@ -1379,7 +1379,7 @@ impl SnapshotSemantics {
         self.rich.as_deref().and_then(|rich| rich.level)
     }
 
-    /// 数值范围语义；两端都缺失时为 `None`。
+    /// 数值范围语义；下界、上界与步长都缺失时为 `None`。
     pub fn value_range(&self) -> Option<SnapshotValueRange> {
         self.rich.as_deref().and_then(|rich| rich.value_range)
     }
@@ -1411,6 +1411,7 @@ impl SnapshotSemantics {
             AttrKey::Highlighted => self.set_state(SnapshotState::Highlighted, value),
             AttrKey::Indeterminate => self.set_state(SnapshotState::Indeterminate, value),
             AttrKey::Selected => self.set_state(SnapshotState::Selected, value),
+            AttrKey::MultiSelectable => self.set_state(SnapshotState::MultiSelectable, value),
             AttrKey::Expanded => self.set_state(SnapshotState::Expanded, value),
             AttrKey::ReadOnly => self.set_state(SnapshotState::ReadOnly, value),
             AttrKey::Required => self.set_state(SnapshotState::Required, value),
@@ -1435,7 +1436,9 @@ impl SnapshotSemantics {
                     self.rich_mut().level = Some(level);
                 }
             }
-            AttrKey::ValueMin | AttrKey::ValueMax => self.set_value_bound(key, value),
+            AttrKey::ValueMin | AttrKey::ValueMax | AttrKey::ValueStep => {
+                self.set_value_bound(key, value);
+            }
             // 关系只经 `apply_relation_node` 发布已解析的元素身份；文本值
             // 不是关系来源，和未知形状一样被忽略。
             AttrKey::LabelledBy
@@ -1509,11 +1512,18 @@ impl SnapshotSemantics {
         let Some(parsed) = parsed else {
             return;
         };
+        // 非正步长无法量化取值，按缺失处理而不是制造零增量；无效输入也
+        // 不分配空的范围语义。
+        if key == AttrKey::ValueStep && parsed <= 0.0 {
+            return;
+        }
         let rich = self.rich_mut();
         let mut range = rich.value_range.unwrap_or_default();
         match key {
             AttrKey::ValueMin => range.min = Some(parsed),
-            _ => range.max = Some(parsed),
+            AttrKey::ValueMax => range.max = Some(parsed),
+            AttrKey::ValueStep => range.step = Some(parsed),
+            _ => return,
         }
         rich.value_range = Some(range);
     }
@@ -1542,6 +1552,8 @@ impl SnapshotRichSemantics {
 pub enum SnapshotState {
     /// 选中状态；列表项、标签等复合控件使用。
     Selected,
+    /// 选择容器是否支持多选；只影响容器的 Selection 能力。
+    MultiSelectable,
     /// 展开状态；树项、菜单与折叠区域使用。
     Expanded,
     /// 按下状态；宏的 `pressed`（旧名 `aria:pressed`）投影到这里。
@@ -1566,22 +1578,23 @@ impl SnapshotState {
     const fn index(self) -> usize {
         match self {
             Self::Selected => 0,
-            Self::Expanded => 1,
-            Self::Pressed => 2,
-            Self::Checked => 3,
-            Self::Highlighted => 4,
-            Self::Indeterminate => 5,
-            Self::ReadOnly => 6,
-            Self::Required => 7,
-            Self::Invalid => 8,
-            Self::Modal => 9,
+            Self::MultiSelectable => 1,
+            Self::Expanded => 2,
+            Self::Pressed => 3,
+            Self::Checked => 4,
+            Self::Highlighted => 5,
+            Self::Indeterminate => 6,
+            Self::ReadOnly => 7,
+            Self::Required => 8,
+            Self::Invalid => 9,
+            Self::Modal => 10,
         }
     }
 }
 
 /// 三态状态的存储；每项独立，缺省与 `Some(false)` 不同。
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-struct SnapshotStates([Option<bool>; 10]);
+struct SnapshotStates([Option<bool>; 11]);
 
 impl SnapshotStates {
     fn get(self, state: SnapshotState) -> Option<bool> {
@@ -1602,7 +1615,7 @@ pub enum SnapshotOrientation {
     Vertical,
 }
 
-/// 数值范围语义：`min` 与 `max` 任一端可缺失。
+/// 数值范围语义：`min`、`max` 与 `step` 都可缺失。
 ///
 /// 相等性按 IEEE 754 位模式比较，因此快照差分把 NaN 视为与自身相等，
 /// 并把 `-0.0` 与 `0.0` 视为不同。
@@ -1610,12 +1623,17 @@ pub enum SnapshotOrientation {
 pub struct SnapshotValueRange {
     min: Option<f64>,
     max: Option<f64>,
+    step: Option<f64>,
 }
 
 impl SnapshotValueRange {
-    /// 由可缺失的下界与上界构造。
+    /// 由可缺失的下界与上界构造；没有步长。
     pub const fn new(min: Option<f64>, max: Option<f64>) -> Self {
-        Self { min, max }
+        Self {
+            min,
+            max,
+            step: None,
+        }
     }
 
     /// 下界。
@@ -1627,12 +1645,18 @@ impl SnapshotValueRange {
     pub const fn max(self) -> Option<f64> {
         self.max
     }
+
+    /// 步长；只有正数会发布。
+    pub const fn step(self) -> Option<f64> {
+        self.step
+    }
 }
 
 impl PartialEq for SnapshotValueRange {
     fn eq(&self, other: &Self) -> bool {
         self.min.map(f64::to_bits) == other.min.map(f64::to_bits)
             && self.max.map(f64::to_bits) == other.max.map(f64::to_bits)
+            && self.step.map(f64::to_bits) == other.step.map(f64::to_bits)
     }
 }
 
