@@ -6,12 +6,13 @@
 
 use crate::token::{
     BorderWidthToken, ColorToken, FontSizeToken, FontWeightToken, LetterSpacingToken,
-    LineHeightToken, RadiusToken, ScrollbarWidthToken, SpacingToken, TokenId, ZLayerToken,
+    LineHeightToken, MotionDurationToken, MotionEasingToken, RadiusToken, ScrollbarWidthToken,
+    ShadowToken, SpacingToken, TokenId, ZLayerToken,
 };
 use crate::{
     AlignSelf, AspectRatio, BorderStyle, Condition, Cursor, ImageAlignX, ImageAlignY, ObjectFit,
-    Overflow, OverflowWrap, Position, Property, StyleDeclaration, StyleValue, TextAlign,
-    TextDecoration, TextOverflow, TextWrapMode, WordBreak,
+    Overflow, OverflowWrap, PaintTransform, Position, Property, StyleDeclaration, StyleValue,
+    TextAlign, TextDecoration, TextOverflow, TextWrapMode, Transition, WordBreak,
 };
 
 /// 一个无法解析的 class token。`offset` 是 token 在字面量中的字符偏移。
@@ -394,6 +395,39 @@ fn parse_token(token: &str) -> Result<Vec<StyleDeclaration>, &'static str> {
         "opacity-50" => push(Property::Opacity, StyleValue::Opacity(50)),
         "opacity-75" => push(Property::Opacity, StyleValue::Opacity(75)),
         "opacity-100" => push(Property::Opacity, StyleValue::Opacity(100)),
+        "shadow-none" => push_shadow(&mut push, ShadowToken::None),
+        "shadow-sm" => push_shadow(&mut push, ShadowToken::Small),
+        "shadow-md" => push_shadow(&mut push, ShadowToken::Medium),
+        "shadow-lg" => push_shadow(&mut push, ShadowToken::Large),
+        "transition-none" => push(
+            Property::Transition,
+            StyleValue::Transition(Transition::new(
+                MotionDurationToken::Instant,
+                MotionEasingToken::Standard,
+            )),
+        ),
+        "transition-fast" => push(
+            Property::Transition,
+            StyleValue::Transition(Transition::FAST),
+        ),
+        "transition" => push(
+            Property::Transition,
+            StyleValue::Transition(Transition::NORMAL),
+        ),
+        "transition-slow" => push(
+            Property::Transition,
+            StyleValue::Transition(Transition::SLOW),
+        ),
+        "translate-x-1" => push(Property::Transform, transform_translate(4.0, 0.0)),
+        "translate-x-2" => push(Property::Transform, transform_translate(8.0, 0.0)),
+        "translate-y-1" => push(Property::Transform, transform_translate(0.0, 4.0)),
+        "translate-y-2" => push(Property::Transform, transform_translate(0.0, 8.0)),
+        "scale-95" => push(Property::Transform, transform_scale(0.95)),
+        "scale-100" => push(Property::Transform, transform_scale(1.0)),
+        "scale-105" => push(Property::Transform, transform_scale(1.05)),
+        "rotate-90" => push(Property::Transform, transform_rotate(90.0)),
+        "rotate-180" => push(Property::Transform, transform_rotate(180.0)),
+        "rotate-270" => push(Property::Transform, transform_rotate(270.0)),
         _ => {
             if let Some(cursor) = Cursor::from_class_token(token) {
                 push(Property::Cursor, StyleValue::Cursor(cursor));
@@ -542,6 +576,22 @@ fn outline_radius(token: &str) -> Result<Option<RadiusToken>, &'static str> {
 
 fn push_layer(push: &mut impl FnMut(Property, StyleValue), token: ZLayerToken) {
     push_token(push, Property::ZIndex, TokenId::ZLayer(token));
+}
+
+fn push_shadow(push: &mut impl FnMut(Property, StyleValue), token: ShadowToken) {
+    push_token(push, Property::Shadow, TokenId::Shadow(token));
+}
+
+fn transform_translate(x: f32, y: f32) -> StyleValue {
+    StyleValue::Transform(PaintTransform::translate(x, y))
+}
+
+fn transform_scale(factor: f32) -> StyleValue {
+    StyleValue::Transform(PaintTransform::scale(factor))
+}
+
+fn transform_rotate(degrees: f32) -> StyleValue {
+    StyleValue::Transform(PaintTransform::rotate(degrees))
 }
 
 fn push_leading(push: &mut impl FnMut(Property, StyleValue), token: LineHeightToken) {

@@ -1971,3 +1971,108 @@ fn images_scale_with_the_viewport_dpi() {
         "the surface outside the image stays background"
     );
 }
+
+#[test]
+fn a_box_shadow_paints_outside_the_box() {
+    let Some(context) = context() else {
+        return;
+    };
+    let mut app = Runtime::new();
+    app.mount(|| {
+        view! {
+            <view class="p-8">
+                <view aria:label="card" class="w-10 h-10 shadow-lg bg-accent" />
+            </view>
+        }
+    })
+    .expect("mount the shadow fixture");
+    let snapshot = app.presentation().expect("snapshot");
+    let scene = scene(&snapshot, 160.0, 160.0, 1.0);
+    let card = scene
+        .node(snapshot.find_label("card").expect("card").id())
+        .expect("card geometry");
+    let rect = card.rect();
+    let pixels = render(&context, &scene, wgpu::TextureFormat::Bgra8Unorm, 160, 160);
+
+    assert_eq!(
+        pixels.at(
+            (rect.x + rect.width / 2.0) as u32,
+            (rect.y + rect.height / 2.0) as u32
+        ),
+        bgra(TEST_PALETTE.accent),
+        "the box itself keeps its background"
+    );
+    let below = RectLike {
+        x: rect.x + 8.0,
+        y: rect.bottom() + 1.0,
+        width: rect.width - 16.0,
+        height: 8.0,
+    };
+    assert!(
+        pixels.any_in(below, |pixel| pixel != GREEN_BGRA),
+        "shadow-lg paints below the box"
+    );
+    assert_eq!(
+        pixels.at((rect.x + rect.width / 2.0) as u32, (rect.y - 14.0) as u32),
+        GREEN_BGRA,
+        "the downward shadow does not paint far above the box"
+    );
+    assert_ne!(
+        scene.hit_test(zenui_render::Point::new(
+            rect.x + rect.width / 2.0,
+            rect.bottom() + 4.0
+        )),
+        Some(card.id()),
+        "the shadow is not a hit target"
+    );
+}
+
+#[test]
+fn a_paint_transform_moves_pixels_without_moving_geometry() {
+    let Some(context) = context() else {
+        return;
+    };
+    let mut app = Runtime::new();
+    app.mount(|| {
+        view! {
+            <view class="p-8 flex-row">
+                <view aria:label="moved" class="w-10 h-10 bg-accent translate-y-2" />
+                <view aria:label="beside" class="w-10 h-10 bg-control" />
+            </view>
+        }
+    })
+    .expect("mount the transform fixture");
+    let snapshot = app.presentation().expect("snapshot");
+    let scene = scene(&snapshot, 160.0, 160.0, 1.0);
+    let moved = scene
+        .node(snapshot.find_label("moved").expect("moved").id())
+        .expect("moved geometry");
+    let rect = moved.rect();
+    assert_eq!(
+        moved.resolved_style().transform().translate_y(),
+        8.0,
+        "translate-y-2 is eight logical points"
+    );
+    let pixels = render(&context, &scene, wgpu::TextureFormat::Bgra8Unorm, 160, 160);
+    let x = (rect.x + rect.width / 2.0) as u32;
+    assert_eq!(
+        pixels.at(x, (rect.y + 2.0) as u32),
+        GREEN_BGRA,
+        "the stable box top is no longer painted"
+    );
+    assert_eq!(
+        pixels.at(x, (rect.bottom() + 4.0) as u32),
+        bgra(TEST_PALETTE.accent),
+        "the translated pixels appear below the stable box"
+    );
+    assert_eq!(
+        scene.hit_test(zenui_render::Point::new(rect.x + 4.0, rect.y + 2.0)),
+        Some(moved.id()),
+        "hit testing keeps the stable rect"
+    );
+    assert_ne!(
+        scene.hit_test(zenui_render::Point::new(rect.x + 4.0, rect.bottom() + 4.0)),
+        Some(moved.id()),
+        "the translated pixels are not hit-testable"
+    );
+}

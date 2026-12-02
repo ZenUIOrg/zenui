@@ -9,11 +9,11 @@ use taffy::prelude::{
 use taffy::style::Direction as TaffyDirection;
 use zenui_presentation::{NodeId, SnapshotElement};
 use zenui_style::theme::Theme;
-use zenui_style::token::{LineHeight, RadiusValue, TokenValue};
+use zenui_style::token::{CubicBezier, LineHeight, RadiusValue, TokenValue};
 use zenui_style::{
     AlignSelf, BorderStyle, Color, Condition, Cursor, Direction, ImageAlignX, ImageAlignY,
-    ObjectFit, Overflow, OverflowWrap, Position, Property, StyleDeclaration, StyleOrigin,
-    StyleValue, TextAlign, TextDecoration, TextOverflow, TextWrapMode, WordBreak,
+    ObjectFit, Overflow, OverflowWrap, PaintTransform, Position, Property, StyleDeclaration,
+    StyleOrigin, StyleValue, TextAlign, TextDecoration, TextOverflow, TextWrapMode, WordBreak,
 };
 
 use crate::SceneError;
@@ -98,11 +98,167 @@ pub struct ResolvedStyle {
     image_align_x: ImageAlignX,
     /// 图像垂直放置。
     image_align_y: ImageAlignY,
+    /// 主题解析后的绘制阴影；`None` 表示不绘制。
+    shadow: Option<Shadow>,
+    /// 绘制变换；只影响像素位置与 damage。
+    transform: PaintTransform,
+    /// 声明并解析后的 paint 过渡；`None` 表示直接跳到目标值。
+    transition: Option<PaintTransition>,
     text: text::TextStyle,
 }
 
 /// 未声明 `stroke-*` 时图标使用的设计单位描边宽度。
 const DEFAULT_ICON_STROKE: f32 = 2.0;
+
+/// 主题 `shadow.*` token 解析后的绘制阴影。
+///
+/// 几何以逻辑点表示；颜色是主题 `color.shadow` 解析后的 RGBA 字节。阴影画在
+/// 元素边框盒之下，不进入布局、命中或辅助功能边界。
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Shadow {
+    offset_x: f32,
+    offset_y: f32,
+    blur: f32,
+    spread: f32,
+    color: [u8; 4],
+}
+
+impl Shadow {
+    /// 以逻辑点几何与 RGBA 颜色构造。
+    pub const fn new(offset_x: f32, offset_y: f32, blur: f32, spread: f32, color: [u8; 4]) -> Self {
+        Self {
+            offset_x,
+            offset_y,
+            blur,
+            spread,
+            color,
+        }
+    }
+
+    /// 水平偏移（逻辑点）。
+    pub const fn offset_x(self) -> f32 {
+        self.offset_x
+    }
+
+    /// 垂直偏移（逻辑点）。
+    pub const fn offset_y(self) -> f32 {
+        self.offset_y
+    }
+
+    /// 模糊半径（逻辑点）；0 表示硬边。
+    pub const fn blur(self) -> f32 {
+        self.blur
+    }
+
+    /// 扩散半径（逻辑点）；负值收缩。
+    pub const fn spread(self) -> f32 {
+        self.spread
+    }
+
+    /// 阴影颜色（RGBA 字节）。
+    pub const fn color(self) -> [u8; 4] {
+        self.color
+    }
+
+    /// 两个可选阴影之间的插值；`None` 按同几何的透明阴影处理。
+    pub(super) fn lerp(from: Option<Self>, to: Option<Self>, progress: f32) -> Option<Self> {
+        let transparent = |shadow: Self| {
+            Self::new(
+                shadow.offset_x,
+                shadow.offset_y,
+                shadow.blur,
+                shadow.spread,
+                [shadow.color[0], shadow.color[1], shadow.color[2], 0],
+            )
+        };
+        match (from, to) {
+            (None, None) => None,
+            (Some(from), Some(to)) => Some(Self::new(
+                lerp(from.offset_x, to.offset_x, progress),
+                lerp(from.offset_y, to.offset_y, progress),
+                lerp(from.blur, to.blur, progress),
+                lerp(from.spread, to.spread, progress),
+                lerp_color(from.color, to.color, progress),
+            )),
+            (None, Some(to)) => {
+                let from = transparent(to);
+                Some(Self::new(
+                    to.offset_x,
+                    to.offset_y,
+                    to.blur,
+                    to.spread,
+                    lerp_color(from.color, to.color, progress),
+                ))
+            }
+            (Some(from), None) => {
+                let to = transparent(from);
+                Some(Self::new(
+                    from.offset_x,
+                    from.offset_y,
+                    from.blur,
+                    from.spread,
+                    lerp_color(from.color, to.color, progress),
+                ))
+            }
+        }
+    }
+}
+
+/// 一条已解析的 paint 过渡：毫秒时长与缓动曲线。
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct PaintTransition {
+    duration_ms: u16,
+    easing: CubicBezier,
+}
+
+impl PaintTransition {
+    /// 以毫秒时长与曲线构造。
+    pub const fn new(duration_ms: u16, easing: CubicBezier) -> Self {
+        Self {
+            duration_ms,
+            easing,
+        }
+    }
+
+    /// 动画时长（毫秒）；0 表示没有中间帧。
+    pub const fn duration_ms(self) -> u16 {
+        self.duration_ms
+    }
+
+    /// 缓动曲线。
+    pub const fn easing(self) -> CubicBezier {
+        self.easing
+    }
+}
+
+fn lerp(from: f32, to: f32, progress: f32) -> f32 {
+    from + (to - from) * progress
+}
+
+fn lerp_color(from: [u8; 4], to: [u8; 4], progress: f32) -> [u8; 4] {
+    let channel = |from: u8, to: u8| {
+        lerp(f32::from(from), f32::from(to), progress)
+            .round()
+            .clamp(0.0, 255.0) as u8
+    };
+    [
+        channel(from[0], to[0]),
+        channel(from[1], to[1]),
+        channel(from[2], to[2]),
+        channel(from[3], to[3]),
+    ]
+}
+
+/// 声明颜色之间的插值；任一端未声明时跳到目标值。
+///
+/// 未声明的颜色由 intrinsic 视觉与调色板在绘制阶段决定，场景值无法表达
+/// 它的中间帧，因此不猜测起点。
+fn lerp_declared_color(from: Option<Color>, to: Option<Color>, progress: f32) -> Option<Color> {
+    let (Some(Color::Literal(from)), Some(Color::Literal(to))) = (from, to) else {
+        return to;
+    };
+    Some(Color::Literal(lerp_color(from, to, progress)))
+}
 
 impl ResolvedStyle {
     /// 没有任何声明的起点：颜色与边框未设置，圆角为 0，不透明度为 1，
@@ -132,6 +288,9 @@ impl ResolvedStyle {
             object_fit: ObjectFit::Contain,
             image_align_x: ImageAlignX::Center,
             image_align_y: ImageAlignY::Center,
+            shadow: None,
+            transform: PaintTransform::IDENTITY,
+            transition: None,
             text: text::TextStyle::DEFAULT,
         }
     }
@@ -215,6 +374,50 @@ impl ResolvedStyle {
     /// 元素自身绘制的不透明度（0–1）；不作用于子节点。
     pub const fn opacity(self) -> f32 {
         self.opacity
+    }
+
+    /// 主题解析后的绘制阴影；`None` 表示不绘制。
+    pub const fn shadow(self) -> Option<Shadow> {
+        self.shadow
+    }
+
+    /// 绘制变换；只影响绘制与 damage，不改变布局、命中或辅助功能几何。
+    pub const fn transform(self) -> PaintTransform {
+        self.transform
+    }
+
+    /// 声明并解析后的 paint 过渡；`None` 表示绘制属性变化直接跳到最终值。
+    pub const fn transition(self) -> Option<PaintTransition> {
+        self.transition
+    }
+
+    /// 覆盖不透明度；overlay 进出场把整体透明度乘到每个元素上。
+    pub(super) const fn with_opacity(mut self, opacity: f32) -> Self {
+        self.opacity = opacity;
+        self
+    }
+
+    /// 绘制属性在两个已解析样式之间的中间值。
+    ///
+    /// 只有颜色、不透明度、圆角、阴影与绘制变换参与插值；布局、排版与边框
+    /// 宽度始终取目标值。未声明的颜色没有可插值的起点，直接使用目标值。
+    pub(super) fn interpolate_paint(self, target: Self, progress: f32) -> Self {
+        let progress = progress.clamp(0.0, 1.0);
+        let mut result = target;
+        result.background = lerp_declared_color(self.background, target.background, progress);
+        result.text_color = lerp_declared_color(self.text_color, target.text_color, progress);
+        result.border_color = lerp_declared_color(self.border_color, target.border_color, progress);
+        result.outline_color =
+            lerp_declared_color(self.outline_color, target.outline_color, progress);
+        result.opacity = lerp(self.opacity, target.opacity, progress).clamp(0.0, 1.0);
+        result.radius = if self.radius_full == target.radius_full {
+            lerp(self.radius, target.radius, progress)
+        } else {
+            target.radius
+        };
+        result.shadow = Shadow::lerp(self.shadow, target.shadow, progress);
+        result.transform = self.transform.lerp(target.transform, progress);
+        result
     }
 
     /// 声明的同级绘制顺序；`None` 表示未声明，参与同级 0 层。
@@ -459,6 +662,7 @@ pub(super) fn resolve_style(
             node,
             declaration.property(),
             value,
+            theme,
         )? {
             cursor = Some(value);
         }
@@ -546,6 +750,7 @@ fn resolve_token(
             | Property::OutlineColor,
             TokenValue::Color(color),
         ) => StyleValue::Color(Color::Literal(color)),
+        (Property::Shadow, TokenValue::Shadow(shadow)) => StyleValue::Shadow(shadow),
         _ => {
             return Err(SceneError::UnsupportedStyle {
                 node,
@@ -578,6 +783,7 @@ fn resolve_color_token(
     Ok(StyleValue::Color(Color::Literal(rgba)))
 }
 
+#[allow(clippy::too_many_arguments)]
 fn apply_declaration(
     style: &mut Style,
     resolved: &mut ResolvedStyle,
@@ -586,6 +792,7 @@ fn apply_declaration(
     node: NodeId,
     property: Property,
     value: StyleValue,
+    theme: &Theme,
 ) -> Result<Option<Cursor>, SceneError> {
     match (property, value) {
         (Property::PaddingX, StyleValue::Points(points)) => {
@@ -806,6 +1013,48 @@ fn apply_declaration(
         }
         (Property::ObjectPositionY, StyleValue::ImageAlignY(align)) => {
             resolved.image_align_y = align;
+        }
+        (Property::Shadow, StyleValue::Shadow(value)) => {
+            let color =
+                theme
+                    .color(value.color())
+                    .map_err(|missing| SceneError::MissingStyleToken {
+                        node,
+                        token: missing.token(),
+                    })?;
+            resolved.shadow = Some(Shadow::new(
+                value.offset_x() as f32,
+                value.offset_y() as f32,
+                value.blur() as f32,
+                value.spread() as f32,
+                color,
+            ));
+        }
+        (Property::Shadow, StyleValue::Token(_)) => {
+            // token 已在 `resolve_token` 中换成具体阴影；到这里说明类别不匹配。
+            return Err(SceneError::UnsupportedStyle {
+                node,
+                property,
+                value,
+            });
+        }
+        (Property::Transform, StyleValue::Transform(transform)) => {
+            resolved.transform = transform;
+        }
+        (Property::Transition, StyleValue::Transition(transition)) => {
+            let duration = theme
+                .motion_duration(transition.duration())
+                .map_err(|missing| SceneError::MissingStyleToken {
+                    node,
+                    token: missing.token(),
+                })?;
+            let easing = theme
+                .motion_easing(transition.easing())
+                .map_err(|missing| SceneError::MissingStyleToken {
+                    node,
+                    token: missing.token(),
+                })?;
+            resolved.transition = (duration > 0).then(|| PaintTransition::new(duration, easing));
         }
         // 光标不是绘制值：命中目标、角色默认与禁用/抓取瞬态由场景发射阶段
         // 解析，绘制记录与 damage 不因光标变化而失效。

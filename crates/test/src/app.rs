@@ -313,6 +313,7 @@ impl TestApp {
             .with_scroll_offsets(container_offsets)
             .with_text_scale_percent(preferences.text_scale_percent())
             .with_high_contrast(preferences.high_contrast())
+            .with_reduced_motion(preferences.reduced_motion())
             .with_env_generation(env_generation)
             .with_theme(theme);
         let paths = InteractionPaths::default();

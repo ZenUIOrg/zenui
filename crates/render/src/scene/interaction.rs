@@ -1,6 +1,7 @@
 //! 场景的交互环境与逐帧命中路径。
 //!
-//! [`SceneEnv`] 是宿主拥有的呈现环境（指针瞬态、滚动偏移、文本缩放与高对比度）；
+//! [`SceneEnv`] 是宿主拥有的呈现环境（指针瞬态、滚动偏移、文本缩放、高对比度
+//! 与减少动态）；
 //! [`InteractionPaths`] 把最深命中节点到根的路径带进样式条件。两者都不进入快照。
 
 use std::sync::Arc;
@@ -35,6 +36,7 @@ pub struct SceneEnv {
     scroll_offsets: Arc<[(NodeId, ScrollOffset)]>,
     text_scale_percent: u16,
     high_contrast: bool,
+    reduced_motion: bool,
     env_generation: u64,
     overlay_roots: Arc<[NodeId]>,
     direction: Direction,
@@ -56,6 +58,7 @@ impl Default for SceneEnv {
             scroll_offsets: Arc::default(),
             text_scale_percent: 100,
             high_contrast: false,
+            reduced_motion: false,
             env_generation: 0,
             overlay_roots: Arc::default(),
             direction: Direction::Ltr,
@@ -219,6 +222,20 @@ impl SceneEnv {
     /// 本窗口的系统高对比度状态。
     pub const fn high_contrast(&self) -> bool {
         self.high_contrast
+    }
+
+    /// 系统是否要求减少动态效果（prefers-reduced-motion）。
+    ///
+    /// 开启时场景跳过全部 paint 过渡与 overlay 进出场，直接使用最终值；
+    /// 组件的最终状态不变。
+    pub const fn with_reduced_motion(mut self, reduced: bool) -> Self {
+        self.reduced_motion = reduced;
+        self
+    }
+
+    /// 本窗口的减少动态效果偏好。
+    pub const fn reduced_motion(&self) -> bool {
+        self.reduced_motion
     }
 
     /// 每个窗口独立的环境代际；系统偏好、DPI、滚动或焦点 modality 变化时

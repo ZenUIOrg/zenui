@@ -633,6 +633,9 @@ fn property_tokens(property: Property) -> TokenStream {
         Property::ObjectPositionX => quote! { ObjectPositionX },
         Property::ObjectPositionY => quote! { ObjectPositionY },
         Property::Cursor => quote! { Cursor },
+        Property::Shadow => quote! { Shadow },
+        Property::Transform => quote! { Transform },
+        Property::Transition => quote! { Transition },
     }
 }
 
@@ -824,7 +827,74 @@ fn style_value_tokens(value: StyleValue, root: &syn::Path) -> TokenStream {
             let value = cursor_tokens(value);
             quote! { #root::style::StyleValue::Cursor(#root::style::Cursor::#value) }
         }
+        StyleValue::Shadow(value) => {
+            let offset_x = value.offset_x();
+            let offset_y = value.offset_y();
+            let blur = value.blur();
+            let spread = value.spread();
+            let color = color_token_tokens(value.color(), root);
+            quote! {
+                #root::style::StyleValue::Shadow(
+                    #root::style::token::ShadowValue::new(
+                        #offset_x,
+                        #offset_y,
+                        #blur,
+                        #spread,
+                        #color,
+                    )
+                )
+            }
+        }
+        StyleValue::Transform(value) => {
+            let translate_x = (value.translate_x() * 64.0).round() as i32;
+            let translate_y = (value.translate_y() * 64.0).round() as i32;
+            let scale_x = (value.scale_x() * 1_000.0).round() as i16;
+            let scale_y = (value.scale_y() * 1_000.0).round() as i16;
+            let rotate = (value.rotate_degrees() * 64.0).round() as i32;
+            quote! {
+                #root::style::StyleValue::Transform(
+                    #root::style::PaintTransform::from_fixed(
+                        #translate_x,
+                        #translate_y,
+                        #scale_x,
+                        #scale_y,
+                        #rotate,
+                    )
+                )
+            }
+        }
+        StyleValue::Transition(value) => {
+            let duration = variant_tokens!(
+                value.duration(),
+                zenui_style::token::MotionDurationToken,
+                Instant,
+                Fast,
+                Normal,
+                Slow
+            );
+            let easing = variant_tokens!(
+                value.easing(),
+                zenui_style::token::MotionEasingToken,
+                Standard,
+                Decelerate,
+                Accelerate
+            );
+            quote! {
+                #root::style::StyleValue::Transition(
+                    #root::style::Transition::new(
+                        #root::style::token::MotionDurationToken::#duration,
+                        #root::style::token::MotionEasingToken::#easing,
+                    )
+                )
+            }
+        }
     }
+}
+
+/// 颜色来源 token 的标识符路径；class 词表只产生主题 token 引用。
+fn color_token_tokens(color: zenui_style::token::ColorToken, root: &syn::Path) -> TokenStream {
+    let variant = format_ident!("{color:?}");
+    quote! { #root::style::token::ColorToken::#variant }
 }
 
 fn cursor_tokens(value: zenui_style::Cursor) -> TokenStream {

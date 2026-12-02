@@ -22,6 +22,7 @@ use crate::layout::layout_error;
 
 use super::build::Kind;
 use super::interaction::SceneEnv;
+use super::motion::PaintMatrix;
 use super::overlay::OverlaySpec;
 use super::retained::RetainedLayout;
 
@@ -44,6 +45,8 @@ pub(super) struct PendingOverlay {
     pub(super) parent: Option<NodeId>,
     /// 提升前实际生效的祖先裁剪；环境标记的 overlay 根保持页面裁剪。
     pub(super) clip: Rect,
+    /// 提升前已合成的祖先绘制变换；提升只改变发射顺序，不丢弃绘制效果。
+    pub(super) ancestor: PaintMatrix,
 }
 
 /// overlay 层里的一个发射单元；嵌套单元在父单元之后发射。
@@ -124,6 +127,7 @@ impl Stacking {
         content_origin: Point,
         id: NodeId,
         clip: Rect,
+        ancestor: PaintMatrix,
     ) {
         self.pending.push(PendingOverlay {
             id,
@@ -132,12 +136,33 @@ impl Stacking {
             content_origin,
             parent: None,
             clip,
+            ancestor,
         });
     }
 
     /// 取出本次构建的 overlay 栈。
     pub(super) fn take_units(&mut self) -> Vec<LiftedRoot> {
         std::mem::take(&mut self.units)
+    }
+
+    /// 本次构建实际打开的全部 intrinsic overlay 根及其布局节点。
+    ///
+    /// 只包含 `overlay` intrinsic；环境标记的页面根是页面子树，不参与进出场
+    /// 动画。嵌套 overlay 按父单元之后收集，与发射顺序一致。
+    pub(super) fn intrinsic_roots(&self) -> Vec<(NodeId, TaffyNodeId)> {
+        fn collect(unit: &LiftedRoot, out: &mut Vec<(NodeId, TaffyNodeId)>) {
+            if unit.intrinsic {
+                out.push((unit.id, unit.node));
+            }
+            for child in &unit.children {
+                collect(child, out);
+            }
+        }
+        let mut roots = Vec::new();
+        for unit in &self.units {
+            collect(unit, &mut roots);
+        }
+        roots
     }
 
     /// 取出页面内容里被推迟的环境 overlay 根，供发射阶段查回原点。

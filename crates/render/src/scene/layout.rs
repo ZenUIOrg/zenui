@@ -32,6 +32,7 @@ use crate::text::{CharRange, ShapedText, TextShaper, TextStyle, line_geometry};
 
 use super::build::Kind;
 use super::interaction::{InteractionPaths, SceneEnv, hovered_self, pressed_self};
+use super::motion::{Motion, PaintMatrix};
 use super::overlay::{OverlaySpec, ResolvedPlacement, place};
 use super::retained::{RetainedLayout, count_nodes};
 use super::scroll::{
@@ -60,6 +61,8 @@ struct EditView<'a> {
 struct Emitter<'a> {
     /// overlay 放置会重排断开的子树，因此发射阶段持有可变布局。
     layout: &'a mut RetainedLayout,
+    /// 本帧的 paint 过渡与 overlay 进出场状态。
+    motion: &'a mut Motion,
     /// 发射前的滚动计划；overlay 放置后按最终布局补算其子树。
     plan: ScrollPlan,
     snapshot: &'a PresentationSnapshot,
@@ -102,6 +105,7 @@ impl SceneCache {
         let mut layout = self.layout.take().expect("a layout state after building");
         let result = emit(
             &mut layout,
+            &mut self.motion,
             snapshot,
             viewport,
             env,
@@ -118,6 +122,7 @@ impl SceneCache {
 #[allow(clippy::too_many_arguments)]
 fn emit(
     layout: &mut RetainedLayout,
+    motion: &mut Motion,
     snapshot: &PresentationSnapshot,
     viewport: Viewport,
     env: &SceneEnv,
@@ -158,6 +163,9 @@ fn emit(
         decorations: Vec::new(),
         caret_visible: true,
         layout_stats: stats,
+        animating: false,
+        frame_delay: None,
+        exiting_overlay_roots: Vec::new(),
     };
     // 窗口根本身是一个隐式垂直滚动容器：padding box 是视口，水平轴裁剪
     // 但不可滚动（整页水平滚动不在当前契约内）。
@@ -192,8 +200,10 @@ fn emit(
     let origin = Point::new(0.0, 0.0 - scroll_offset as f32);
     let root = layout.root;
     let stacking = Stacking::new(snapshot, env, layout)?;
+    motion.begin(env, &stacking.intrinsic_roots(), layout);
     let mut emitter = Emitter {
         layout,
+        motion,
         plan,
         snapshot,
         env,
@@ -215,6 +225,9 @@ fn emit(
         viewport_rect,
         Cursor::Default,
         false,
+        PaintMatrix::IDENTITY,
+        1.0,
+        None,
         shaper,
         &mut scene,
         SceneLayer::Content,
@@ -234,6 +247,11 @@ fn emit(
         emitter.emit_unit(unit, &pending, shaper, &mut scene, &mut overlay_nodes)?;
     }
     scene.layout_stats = scene.layout_stats.with_overlay_nodes(overlay_nodes);
+    // 退出记录来自本帧仍打开的 overlay 绘制记录；先保留再追加退出条目，
+    // 退出条目只有绘制载荷，不进入元素、命中或辅助功能树。
+    motion.retain(&scene);
+    motion.append_exits(&mut scene);
+    motion.finish(&mut scene);
     // 与 GPU 剔除谓词一致：视口与有效裁剪内的点只可能命中这份索引里的元素。
     scene.visible = scene
         .elements
@@ -353,6 +371,9 @@ impl Emitter<'_> {
         clip: Rect,
         inherited_cursor: Cursor,
         inherited_disabled: bool,
+        ancestor: PaintMatrix,
+        enter_opacity: f32,
+        transform_origin: Option<Point>,
         shaper: &mut TextShaper,
         scene: &mut Scene,
         layer: SceneLayer,
@@ -390,6 +411,8 @@ impl Emitter<'_> {
                     clip,
                     inherited_cursor,
                     inherited_disabled,
+                    ancestor,
+                    enter_opacity,
                     shaper,
                     scene,
                     layer,
@@ -414,9 +437,18 @@ impl Emitter<'_> {
             .ok_or_else(|| SceneError::Layout {
                 message: String::from("the snapshot lost a laid-out element"),
             })?;
-        let resolved = meta.resolved.ok_or_else(|| SceneError::Layout {
+        let target_style = meta.resolved.ok_or_else(|| SceneError::Layout {
             message: String::from("a laid-out element has no resolved style"),
         })?;
+        let icon_shape = meta.icon.clone();
+        let declared_cursor = meta.cursor;
+        let cursor_control = meta.cursor_control;
+        // 中间帧只替换绘制值；`meta.resolved` 保留目标值，下一次构建继续与
+        // 目标比较。进入中的 overlay 把整体透明度乘到自身与全部后代。
+        let mut resolved = self.motion.style(id, target_style, self.env);
+        if enter_opacity < 1.0 {
+            resolved = resolved.with_opacity(resolved.opacity() * enter_opacity);
+        }
         let container = self.plan.container(node);
         let own_offset = container.map_or(ScrollOffset::ZERO, |plan| plan.offset);
         // 元素自身的平移只来自祖先滚动；它自己的偏移只作用于子内容。
@@ -511,7 +543,7 @@ impl Emitter<'_> {
         let visual = visual(intrinsic, element);
         // 图标按内容盒放置：边框与内边距缩小字形；内容坐标进入绘制记录，
         // 场景坐标副本与其余公开几何共享滚动平移。
-        let content_icon = meta.icon.clone().map(|shape| {
+        let content_icon = icon_shape.map(|shape| {
             IconElement::new(
                 shape,
                 content_box_rect(content_rect, layout),
@@ -542,8 +574,8 @@ impl Emitter<'_> {
         // 禁用沿已提交祖先链生效，与运行时输入仲裁一致：禁用控件自身与
         // 整棵子树显示禁止光标；非控件容器不因自身禁用改变光标。
         let effective_disabled = inherited_disabled || element.disabled();
-        let mut cursor = meta.cursor.unwrap_or(inherited_cursor);
-        if effective_disabled && (meta.cursor_control || inherited_cursor == Cursor::NotAllowed) {
+        let mut cursor = declared_cursor.unwrap_or(inherited_cursor);
+        if effective_disabled && (cursor_control || inherited_cursor == Cursor::NotAllowed) {
             cursor = Cursor::NotAllowed;
         }
         let scene_runs = translated_runs(&content_runs, translation);
@@ -578,17 +610,27 @@ impl Emitter<'_> {
         } else {
             0.0
         };
+        let local_bounds = paint_bounds(
+            content_rect,
+            &content_runs,
+            &content_decorations,
+            caret,
+            content_icon.as_ref(),
+            outline_extent,
+            resolved.shadow(),
+        );
+        // 元素自身的绘制变换绕边框盒中心（overlay 根使用放置给出的原点）；
+        // 祖先变换先于自身变换，最后才是内容坐标到场景坐标的滚动平移。
+        let transform_origin = transform_origin
+            .unwrap_or_else(|| Point::new(rect.x + rect.width / 2.0, rect.y + rect.height / 2.0));
+        let own = PaintMatrix::from_transform(resolved.transform(), transform_origin);
+        let world = ancestor
+            .then(own)
+            .then(PaintMatrix::translate(translation.x, translation.y));
         let paint = PaintElement {
             id,
             rect: content_rect,
-            bounds: paint_bounds(
-                content_rect,
-                &content_runs,
-                &content_decorations,
-                caret,
-                content_icon.as_ref(),
-                outline_extent,
-            ),
+            bounds: local_bounds,
             visual,
             resolved,
             disabled: element.disabled(),
@@ -620,19 +662,21 @@ impl Emitter<'_> {
             placement: None,
             icon: scene_icon,
             image: scene_image,
+            paint_bounds: world.map_rect(local_bounds),
         });
         // 可见性只取决于平移后的边框盒与 viewport、以及有效裁剪；公开索引
         // 与绘制记录使用同一谓词。
         if viewport_intersects(rect, self.viewport) && overlaps_clip(rect, clip) {
             scene.paint.push(PaintEntry {
                 element: paint,
-                translation,
+                transform: world,
                 clip,
             });
             scene.visible.push((scene.elements.len() - 1) as u32);
         }
         self.emit_scroll_container(scene, id, rect, layout, clip, container, layer);
 
+        let child_ancestor = ancestor.then(own);
         for child in paint_children(self.layout, node)? {
             self.emit_child(
                 child,
@@ -642,6 +686,8 @@ impl Emitter<'_> {
                 content_clip,
                 cursor,
                 effective_disabled,
+                child_ancestor,
+                enter_opacity,
                 shaper,
                 scene,
                 layer,
@@ -736,6 +782,8 @@ impl Emitter<'_> {
         clip: Rect,
         inherited_cursor: Cursor,
         inherited_disabled: bool,
+        ancestor: PaintMatrix,
+        enter_opacity: f32,
         shaper: &mut TextShaper,
         scene: &mut Scene,
         layer: SceneLayer,
@@ -745,7 +793,8 @@ impl Emitter<'_> {
         if layer == SceneLayer::Content
             && let Some(id) = self.overlay_root_id(child)
         {
-            self.stacking.defer(child, origin, content_origin, id, clip);
+            self.stacking
+                .defer(child, origin, content_origin, id, clip, ancestor);
             return Ok(());
         }
         self.emit_node(
@@ -756,6 +805,9 @@ impl Emitter<'_> {
             clip,
             inherited_cursor,
             inherited_disabled,
+            ancestor,
+            enter_opacity,
+            None,
             shaper,
             scene,
             layer,
@@ -831,6 +883,15 @@ impl Emitter<'_> {
             let content_origin = Point::new(origin.x + scroll, origin.y + scroll);
             let viewport = Rect::new(0.0, 0.0, self.viewport.width(), self.viewport.height());
             let clip = intersect_rect(viewport, rect);
+            // 变换原点来自放置结果；进入动画绕同一原点缩放。
+            let transform_origin = Point::new(
+                rect.x + placement.transform_origin().x,
+                rect.y + placement.transform_origin().y,
+            );
+            let enter = self.motion.enter(unit.id, transform_origin);
+            let (ancestor, enter_opacity) = enter.map_or((PaintMatrix::IDENTITY, 1.0), |enter| {
+                (enter.matrix, enter.opacity)
+            });
             self.emit_node(
                 unit.node,
                 origin,
@@ -839,6 +900,9 @@ impl Emitter<'_> {
                 clip,
                 Cursor::Default,
                 false,
+                ancestor,
+                enter_opacity,
+                Some(transform_origin),
                 shaper,
                 scene,
                 SceneLayer::Overlay,
@@ -862,6 +926,9 @@ impl Emitter<'_> {
                 deferred.clip,
                 Cursor::Default,
                 false,
+                deferred.ancestor,
+                1.0,
+                None,
                 shaper,
                 scene,
                 SceneLayer::Overlay,
@@ -1057,6 +1124,7 @@ fn paint_bounds(
     caret: Option<Rect>,
     icon: Option<&IconElement>,
     outline_extent: f32,
+    shadow: Option<super::style::Shadow>,
 ) -> Rect {
     let mut left = rect.x;
     let mut top = rect.y;
@@ -1093,6 +1161,17 @@ fn paint_bounds(
     }
     if let Some(caret) = caret {
         include(caret);
+    }
+    if let Some(shadow) = shadow {
+        // 模糊在约 2.5σ 之外不可见；σ 取 blur/2，这里按 2×blur 保守外扩，
+        // 与扩散一起并入记录范围，damage 才能覆盖越出边框盒的阴影像素。
+        let reach = shadow.blur().max(0.0) * 2.0 + shadow.spread();
+        include(Rect::new(
+            rect.x + shadow.offset_x() - reach,
+            rect.y + shadow.offset_y() - reach,
+            rect.width + reach * 2.0,
+            rect.height + reach * 2.0,
+        ));
     }
     let margin = icon.map_or(0.0, |icon| icon.stroke_width() / 2.0) + 1.0 + outline_extent;
     Rect::new(

@@ -8,5 +8,8 @@ fn main() {
         <view class="cursor-default cursor-text cursor-pointer cursor-grab cursor-grabbing cursor-col-resize cursor-row-resize cursor-not-allowed">
             "Cursors"
         </view>
+        <view class="shadow-none shadow-sm shadow-md shadow-lg transition-none transition-fast transition transition-slow translate-x-1 translate-y-2 scale-95 scale-100 scale-105 rotate-90 rotate-180 rotate-270 hover:shadow-lg hover:translate-y-2 hover:scale-105">
+            "Effects"
+        </view>
     };
 }
