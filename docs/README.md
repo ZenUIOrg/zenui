@@ -65,6 +65,7 @@
 - [响应式与呈现](internals/响应式与呈现.md)：事件路由、turn、读源、提交管线、行身份与快照发布的当前契约。
 - [行为内核](internals/行为内核.md)：显式状态机、类型化命令、注入时钟、owner 生命周期与组合契约。
 - [可按下行为](internals/可按下行为.md)：按压瞬态、Enter/Space 激活、焦点/捕获、禁用门与可切换语义。
+- [字段与表单语义](internals/字段与表单.md)：label/description/error 目标、required/invalid、禁用/只读、错误实时区域与表单提交合成。
 - [选择与 listbox 模型](internals/选择模型.md)：以稳定项键保存 selected/active/anchor，覆盖单选/多选、范围、全选、禁用跳过与 controlled/uncontrolled 值。
 - [roving focus 与 typeahead 行为](internals/roving与typeahead.md)：组内唯一 tab stop、方向/Home/End、循环与禁用跳过、remembered/preferred stop，以及 typeahead 累积、超时与重复字符循环。
 - [弹层行为](internals/弹层行为.md)：popup 栈、打开/关闭阶段、dismiss 原因矩阵、焦点恢复与受控 open。

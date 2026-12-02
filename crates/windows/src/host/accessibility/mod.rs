@@ -65,29 +65,29 @@ use windows::Win32::UI::Accessibility::{
     UIA_GridItemColumnSpanPropertyId, UIA_GridItemPatternId, UIA_GridItemRowPropertyId,
     UIA_GridItemRowSpanPropertyId, UIA_GridPatternId, UIA_GridRowCountPropertyId,
     UIA_GroupControlTypeId, UIA_HasKeyboardFocusPropertyId, UIA_HeaderItemControlTypeId,
-    UIA_HyperlinkControlTypeId, UIA_ImageControlTypeId, UIA_InvokePatternId,
-    UIA_IsContentElementPropertyId, UIA_IsControlElementPropertyId, UIA_IsDialogPropertyId,
-    UIA_IsEnabledPropertyId, UIA_IsKeyboardFocusablePropertyId, UIA_IsOffscreenPropertyId,
-    UIA_IsPasswordPropertyId, UIA_IsRequiredForFormPropertyId, UIA_LevelPropertyId,
-    UIA_ListControlTypeId, UIA_ListItemControlTypeId, UIA_LiveSettingPropertyId,
-    UIA_MenuControlTypeId, UIA_MenuItemControlTypeId, UIA_NamePropertyId,
-    UIA_NativeWindowHandlePropertyId, UIA_OrientationPropertyId, UIA_PaneControlTypeId,
-    UIA_PositionInSetPropertyId, UIA_ProcessIdPropertyId, UIA_ProgressBarControlTypeId,
-    UIA_ProviderDescriptionPropertyId, UIA_RadioButtonControlTypeId,
-    UIA_RangeValueIsReadOnlyPropertyId, UIA_RangeValueLargeChangePropertyId,
-    UIA_RangeValueMaximumPropertyId, UIA_RangeValueMinimumPropertyId, UIA_RangeValuePatternId,
-    UIA_RangeValueSmallChangePropertyId, UIA_RangeValueValuePropertyId, UIA_ScrollItemPatternId,
-    UIA_ScrollPatternId, UIA_SelectionCanSelectMultiplePropertyId,
-    UIA_SelectionIsSelectionRequiredPropertyId, UIA_SelectionItemIsSelectedPropertyId,
-    UIA_SelectionItemPatternId, UIA_SelectionPatternId, UIA_SeparatorControlTypeId,
-    UIA_SizeOfSetPropertyId, UIA_SliderControlTypeId, UIA_StatusBarControlTypeId,
-    UIA_TabControlTypeId, UIA_TabItemControlTypeId, UIA_TableControlTypeId, UIA_TableItemPatternId,
-    UIA_TablePatternId, UIA_TableRowOrColumnMajorPropertyId, UIA_TextControlTypeId,
-    UIA_TextPatternId, UIA_TogglePatternId, UIA_ToggleToggleStatePropertyId,
-    UIA_ToolBarControlTypeId, UIA_ToolTipControlTypeId, UIA_TreeControlTypeId,
-    UIA_TreeItemControlTypeId, UIA_ValuePatternId, UIA_WindowControlTypeId,
-    UIA_WindowIsModalPropertyId, UIA_WindowIsTopmostPropertyId, UIA_WindowPatternId,
-    UiaAppendRuntimeId, UiaHostProviderFromHwnd, UiaRect,
+    UIA_HelpTextPropertyId, UIA_HyperlinkControlTypeId, UIA_ImageControlTypeId,
+    UIA_InvokePatternId, UIA_IsContentElementPropertyId, UIA_IsControlElementPropertyId,
+    UIA_IsDataValidForFormPropertyId, UIA_IsDialogPropertyId, UIA_IsEnabledPropertyId,
+    UIA_IsKeyboardFocusablePropertyId, UIA_IsOffscreenPropertyId, UIA_IsPasswordPropertyId,
+    UIA_IsRequiredForFormPropertyId, UIA_LevelPropertyId, UIA_ListControlTypeId,
+    UIA_ListItemControlTypeId, UIA_LiveSettingPropertyId, UIA_MenuControlTypeId,
+    UIA_MenuItemControlTypeId, UIA_NamePropertyId, UIA_NativeWindowHandlePropertyId,
+    UIA_OrientationPropertyId, UIA_PaneControlTypeId, UIA_PositionInSetPropertyId,
+    UIA_ProcessIdPropertyId, UIA_ProgressBarControlTypeId, UIA_ProviderDescriptionPropertyId,
+    UIA_RadioButtonControlTypeId, UIA_RangeValueIsReadOnlyPropertyId,
+    UIA_RangeValueLargeChangePropertyId, UIA_RangeValueMaximumPropertyId,
+    UIA_RangeValueMinimumPropertyId, UIA_RangeValuePatternId, UIA_RangeValueSmallChangePropertyId,
+    UIA_RangeValueValuePropertyId, UIA_ScrollItemPatternId, UIA_ScrollPatternId,
+    UIA_SelectionCanSelectMultiplePropertyId, UIA_SelectionIsSelectionRequiredPropertyId,
+    UIA_SelectionItemIsSelectedPropertyId, UIA_SelectionItemPatternId, UIA_SelectionPatternId,
+    UIA_SeparatorControlTypeId, UIA_SizeOfSetPropertyId, UIA_SliderControlTypeId,
+    UIA_StatusBarControlTypeId, UIA_TabControlTypeId, UIA_TabItemControlTypeId,
+    UIA_TableControlTypeId, UIA_TableItemPatternId, UIA_TablePatternId,
+    UIA_TableRowOrColumnMajorPropertyId, UIA_TextControlTypeId, UIA_TextPatternId,
+    UIA_TogglePatternId, UIA_ToggleToggleStatePropertyId, UIA_ToolBarControlTypeId,
+    UIA_ToolTipControlTypeId, UIA_TreeControlTypeId, UIA_TreeItemControlTypeId, UIA_ValuePatternId,
+    UIA_WindowControlTypeId, UIA_WindowIsModalPropertyId, UIA_WindowIsTopmostPropertyId,
+    UIA_WindowPatternId, UiaAppendRuntimeId, UiaHostProviderFromHwnd, UiaRect,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::IsWindowEnabled;
 use windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow;
@@ -145,6 +145,8 @@ pub struct AccessibleNode {
     expanded: Option<bool>,
     multi_selectable: Option<bool>,
     required: bool,
+    invalid: Option<bool>,
+    help_text: Option<String>,
     range: Option<RangeValue>,
     selection_container: bool,
     level: Option<u8>,
@@ -420,6 +422,16 @@ impl AccessibleNode {
     /// 容器的类型化 `required` 状态；Selection 的 IsSelectionRequired。
     pub const fn required(&self) -> bool {
         self.required
+    }
+
+    /// 字段的类型化 `invalid` 状态；UIA IsDataValidForForm 取反发布。
+    pub const fn invalid(&self) -> Option<bool> {
+        self.invalid
+    }
+
+    /// `described-by` 目标提供的文本；UIA HelpText。
+    pub fn help_text(&self) -> Option<&str> {
+        self.help_text.as_deref()
     }
 
     /// 已提交的数值范围；存在时暴露 RangeValue。
@@ -1239,6 +1251,10 @@ impl IRawElementProviderSimple_Impl for ZenProvider_Impl {
         if propertyid == UIA_NamePropertyId {
             return Ok(bstr_variant(&node.name));
         }
+        // 描述来自 `described-by` 目标的已提交文本；没有描述关系时属性为空。
+        if propertyid == UIA_HelpTextPropertyId {
+            return Ok(bstr_variant(node.help_text().unwrap_or_default()));
+        }
         // 助记符是静态元数据：禁用节点仍报告声明的键，只是不会被激活；
         // 隐藏窗口没有发布树，关闭的 overlay 子树不在树里。
         if propertyid == UIA_AccessKeyPropertyId || propertyid == UIA_AcceleratorKeyPropertyId {
@@ -1411,6 +1427,11 @@ impl IRawElementProviderSimple_Impl for ZenProvider_Impl {
         }
         if propertyid == UIA_IsRequiredForFormPropertyId {
             return Ok(bool_variant(node.required));
+        }
+        // UIA 的 IsDataValidForForm 是“有效”的正向属性；未声明 invalid 状态的
+        // 节点保持有效默认值。
+        if propertyid == UIA_IsDataValidForFormPropertyId {
+            return Ok(bool_variant(node.invalid() != Some(true)));
         }
         if propertyid == UIA_BoundingRectanglePropertyId {
             let bounds = self.window_bounds(&window, &tree, node);
@@ -1780,6 +1801,8 @@ pub(crate) fn build_tree(
                 expanded: node.expanded(),
                 multi_selectable: node.multi_selectable(),
                 required: node.required(),
+                invalid: node.invalid(),
+                help_text: node.help_text().map(ToOwned::to_owned),
                 range: node.range_value(),
                 selection_container: node.is_selection_container(),
                 level: node.level(),
