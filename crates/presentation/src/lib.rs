@@ -1457,13 +1457,14 @@ impl SnapshotSemantics {
             | AttrKey::Controls
             | AttrKey::ActiveDescendant
             | AttrKey::Anchor => {}
-            // 数据属性不产生语义；overlay 放置键、图标名称与 tab 顺序由
-            // 消费者读取快照属性列表。
+            // 数据属性不产生语义；overlay 放置键、图标/图像名称、替代文本与
+            // tab 顺序由消费者读取快照属性列表。
             AttrKey::Value
             | AttrKey::Disabled
             | AttrKey::Id
             | AttrKey::Type
             | AttrKey::Name
+            | AttrKey::Alt
             | AttrKey::TabIndex
             | AttrKey::Open
             | AttrKey::Side

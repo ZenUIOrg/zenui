@@ -29,6 +29,7 @@ pub mod accessibility;
 mod assets;
 pub mod gpu;
 mod icon;
+mod image;
 mod layout;
 mod paint;
 mod scene;
@@ -45,6 +46,10 @@ pub use gpu::{
 pub use icon::{
     BuiltinIcon, ICON_DESIGN_SIZE, IconCommand, IconElement, IconPath, IconPoint, IconRegistry,
     IconShape,
+};
+pub use image::{
+    ImageAlphaMode, ImageAsset, ImageColorSpace, ImageElement, ImageError, ImageFormat,
+    ImageHandle, ImageInfo, ImageRegistry, MAX_IMAGE_DIMENSION,
 };
 pub use layout::geometry::{Point, Rect, Viewport};
 pub use paint::{PaintCache, PaintStats, Scrollbar};

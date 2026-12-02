@@ -267,6 +267,69 @@ fn icon_size_and_stroke_utilities_use_tokens() {
 }
 
 #[test]
+fn object_fit_and_position_utilities_map_to_typed_values() {
+    let parsed = parse_class_literal(
+        "object-contain object-cover object-fill object-none object-scale-down \
+         object-center object-start object-end object-left object-right object-top object-bottom",
+    )
+    .expect("parse");
+    assert_eq!(
+        parsed,
+        vec![
+            declaration(
+                Property::ObjectFit,
+                StyleValue::ObjectFit(ObjectFit::Contain)
+            ),
+            declaration(Property::ObjectFit, StyleValue::ObjectFit(ObjectFit::Cover)),
+            declaration(Property::ObjectFit, StyleValue::ObjectFit(ObjectFit::Fill)),
+            declaration(Property::ObjectFit, StyleValue::ObjectFit(ObjectFit::None)),
+            declaration(
+                Property::ObjectFit,
+                StyleValue::ObjectFit(ObjectFit::ScaleDown)
+            ),
+            declaration(
+                Property::ObjectPositionX,
+                StyleValue::ImageAlignX(ImageAlignX::Center)
+            ),
+            declaration(
+                Property::ObjectPositionY,
+                StyleValue::ImageAlignY(ImageAlignY::Center)
+            ),
+            declaration(
+                Property::ObjectPositionX,
+                StyleValue::ImageAlignX(ImageAlignX::Start)
+            ),
+            declaration(
+                Property::ObjectPositionX,
+                StyleValue::ImageAlignX(ImageAlignX::End)
+            ),
+            declaration(
+                Property::ObjectPositionX,
+                StyleValue::ImageAlignX(ImageAlignX::Left)
+            ),
+            declaration(
+                Property::ObjectPositionX,
+                StyleValue::ImageAlignX(ImageAlignX::Right)
+            ),
+            declaration(
+                Property::ObjectPositionY,
+                StyleValue::ImageAlignY(ImageAlignY::Start)
+            ),
+            declaration(
+                Property::ObjectPositionY,
+                StyleValue::ImageAlignY(ImageAlignY::End)
+            ),
+        ]
+    );
+    let overridden = parse_class_literal("object-center object-top object-left").expect("parse");
+    assert_eq!(
+        overridden.len(),
+        4,
+        "center expands to both axes; later tokens override one axis"
+    );
+}
+
+#[test]
 fn outline_and_ring_utilities_map_to_tokens() {
     let parsed = parse_class_literal(
         "outline outline-0 outline-2 outline-default outline-accent outline-ring \

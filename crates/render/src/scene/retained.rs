@@ -22,6 +22,7 @@ use zenui_style::theme::Theme;
 
 use crate::SceneError;
 use crate::icon::{IconRegistry, IconShape};
+use crate::image::{ImageRegistry, ResolvedImage};
 use crate::layout::geometry::Viewport;
 use crate::layout::{layout_error, measure_leaf, text_leaf_style};
 use crate::text::{TextContext, TextShaper, TextStyle};
@@ -47,6 +48,8 @@ pub(super) struct NodeMeta {
     pub(super) resolved: Option<ResolvedStyle>,
     /// `icon` 已解析的字形；变化只影响绘制，不弄脏布局。
     pub(super) icon: Option<IconShape>,
+    /// `image` 已解析的内容；资产变化只影响绘制与纹理上传。
+    pub(super) image: Option<ResolvedImage>,
     /// 元素自身声明的光标或角色/固有默认；变化只影响宿主光标。
     pub(super) cursor: Option<Cursor>,
     /// 元素是否是禁用时显示 `not-allowed` 的交互控件。
@@ -75,6 +78,8 @@ pub(super) struct RetainedLayout {
     theme: Theme,
     /// 自定义图标登记表；变化时重解析全部元素（形状是绘制输入）。
     icons: IconRegistry,
+    /// 图像登记表；变化时重解析全部元素（内容身份是绘制输入）。
+    images: ImageRegistry,
     /// 顶层元素的 key 顺序；根序列变化走全量重建。
     root_keys: Vec<PresentationKey>,
     /// 合成根；它不进入 `meta`，也不计入重算节点数。
@@ -155,6 +160,7 @@ impl RetainedLayout {
             drag_over: env.drag_over(),
             theme: env.theme().clone(),
             icons: env.icons().clone(),
+            images: env.images().clone(),
             hover_path: paths.hover_path().to_vec(),
             press_path: paths.press_path().to_vec(),
             root_keys: snapshot.roots().iter().map(SnapshotNode::key).collect(),
@@ -209,6 +215,9 @@ impl RetainedLayout {
         if self.icons != *env.icons() {
             self.icons = env.icons().clone();
         }
+        if self.images != *env.images() {
+            self.images = env.images().clone();
+        }
     }
 
     /// 重解析由外观、焦点与交互路径驱动的样式。
@@ -222,11 +231,13 @@ impl RetainedLayout {
         paths: &InteractionPaths,
         invalidated: &mut HashSet<TaffyNodeId>,
     ) -> Result<(), SceneError> {
-        // 外观驱动 `dark:`，主题驱动 token 取值，图标登记表驱动字形解析；
-        // 三者都可能改变已解析结果，因此都触发全量重解析。
+        // 外观驱动 `dark:`，主题驱动 token 取值，图标登记表驱动字形解析，
+        // 图像登记表驱动内容解析；这些输入都可能改变已解析结果，因此都触发
+        // 全量重解析。
         if self.snapshot.appearance() != snapshot.appearance()
             || self.theme != *env.theme()
             || self.icons != *env.icons()
+            || self.images != *env.images()
         {
             for element in snapshot.elements() {
                 self.refresh_element(snapshot, element, env, paths, invalidated)?;
@@ -358,6 +369,7 @@ impl RetainedLayout {
             meta.style = Some(new_style);
             meta.resolved = Some(fresh.resolved);
             meta.icon = fresh.icon;
+            meta.image = fresh.image;
         }
         Ok(())
     }
@@ -623,6 +635,7 @@ impl RetainedLayout {
         meta.style = Some(fresh.style);
         meta.resolved = Some(fresh.resolved);
         meta.icon = fresh.icon;
+        meta.image = fresh.image;
         meta.cursor = fresh.cursor;
         meta.cursor_control = fresh.cursor_control;
         if let Some(display) = fresh.display_text {
@@ -766,7 +779,7 @@ impl RetainedLayout {
                             .new_leaf_with_context(layout.style.clone(), context)
                             .map_err(layout_error)?
                     }
-                    Intrinsic::Checkbox | Intrinsic::Icon => self
+                    Intrinsic::Checkbox | Intrinsic::Icon | Intrinsic::Image => self
                         .tree
                         .new_leaf(layout.style.clone())
                         .map_err(layout_error)?,
@@ -814,6 +827,7 @@ impl RetainedLayout {
                         text,
                         resolved: Some(layout.resolved),
                         icon: layout.icon,
+                        image: layout.image,
                         cursor: layout.cursor,
                         cursor_control: layout.cursor_control,
                         child_keys: element.children().map(SnapshotNode::key).collect(),
@@ -839,6 +853,7 @@ impl RetainedLayout {
                         text: Some(context),
                         resolved: None,
                         icon: None,
+                        image: None,
                         cursor: None,
                         cursor_control: false,
                         child_keys: Vec::new(),

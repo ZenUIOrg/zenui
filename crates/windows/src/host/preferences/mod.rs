@@ -10,7 +10,7 @@ use windows::Win32::System::SystemServices::{
     LANG_ARABIC, LANG_CENTRAL_KURDISH, LANG_DARI, LANG_DIVEHI, LANG_HEBREW, LANG_KASHMIRI,
     LANG_PASHTO, LANG_PERSIAN, LANG_SINDHI, LANG_SYRIAC, LANG_UIGHUR, LANG_URDU,
 };
-use zenui_render::IconRegistry;
+use zenui_render::{IconRegistry, ImageRegistry};
 use zenui_style::Direction;
 use zenui_style::theme::Theme;
 
@@ -233,6 +233,7 @@ pub(super) fn scene_env(
     window: &WindowHost,
     direction: Direction,
     icons: &Arc<IconRegistry>,
+    images: &Arc<ImageRegistry>,
     preferences: SystemPreferences,
     appearance: Appearance,
     colors: impl FnOnce() -> HighContrastColors,
@@ -240,6 +241,7 @@ pub(super) fn scene_env(
     SceneEnv::default()
         .with_direction(direction)
         .with_icons(Arc::clone(icons))
+        .with_images(Arc::clone(images))
         .with_hovered(window.hovered)
         .with_pressed(window.pressed)
         .with_focus_visible(window.keyboard_modality)

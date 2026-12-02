@@ -1638,3 +1638,336 @@ fn the_outline_follows_light_dark_and_high_contrast_themes() {
         );
     }
 }
+
+/// 用给定场景环境构建带图像登记表的场景。
+fn image_scene(snapshot: &PresentationSnapshot, env: &SceneEnv, width: f32, height: f32) -> Scene {
+    let viewport = Viewport::new(width, height, 1.0).expect("viewport");
+    Scene::build_with(snapshot, viewport, env, &InteractionPaths::default()).expect("image scene")
+}
+
+fn solid_image(
+    width: u32,
+    height: u32,
+    rgba: [u8; 4],
+    alpha: zenui_render::ImageAlphaMode,
+) -> zenui_render::ImageAsset {
+    let pixels = (0..width * height).flat_map(|_| rgba).collect::<Vec<_>>();
+    let info = zenui_render::ImageInfo::new(width, height)
+        .expect("valid dimensions")
+        .with_alpha(alpha);
+    zenui_render::ImageAsset::from_pixels(info, pixels).expect("valid pixels")
+}
+
+fn image_nodes(scene: &Scene) -> Vec<&zenui_render::SceneElement> {
+    scene
+        .elements()
+        .iter()
+        .filter(|element| element.visual() == Visual::Image)
+        .collect()
+}
+
+#[test]
+fn images_render_fit_modes_and_rounded_clipping() {
+    let Some(context) = context() else {
+        return;
+    };
+    let mut app = Runtime::new();
+    app.mount(|| {
+        view! {
+            <view class="flex-col">
+                <image name="dot" class="w-20 h-10 object-fill" />
+                <image name="dot" class="w-20 h-10 object-contain object-left" />
+                <image name="dot" class="w-10 h-10 object-fill rounded-full" />
+            </view>
+        }
+    })
+    .expect("mount the image fixture");
+    let snapshot = app.presentation().expect("snapshot");
+    let dot = solid_image(
+        1,
+        1,
+        [255, 0, 0, 255],
+        zenui_render::ImageAlphaMode::Straight,
+    );
+    let env = test_env().with_images(zenui_render::ImageRegistry::new().with("dot", dot));
+    let scene = image_scene(&snapshot, &env, 200.0, 200.0);
+    let pixels = render(&context, &scene, wgpu::TextureFormat::Bgra8Unorm, 200, 200);
+    let images = image_nodes(&scene);
+    assert_eq!(images.len(), 3, "three image leaves");
+
+    let fill = images[0].rect();
+    assert_eq!(
+        pixels.at((fill.x + 40.0) as u32, (fill.y + 20.0) as u32),
+        RED_BGRA,
+        "object-fill stretches the image across the content box"
+    );
+    assert_eq!(
+        pixels.at(fill.x as u32, fill.y as u32),
+        RED_BGRA,
+        "fill also paints the content-box corner"
+    );
+
+    let contain = images[1].rect();
+    let left = pixels.at(
+        (contain.x + 10.0) as u32,
+        (contain.y + contain.height / 2.0) as u32,
+    );
+    assert_eq!(left, RED_BGRA, "contain draws the 40x40 image at the left");
+    assert_eq!(
+        pixels.at(
+            (contain.x + 70.0) as u32,
+            (contain.y + contain.height / 2.0) as u32
+        ),
+        GREEN_BGRA,
+        "contain leaves the uncovered half showing the surface"
+    );
+
+    let round = images[2].rect();
+    assert_eq!(
+        pixels.at(round.x as u32, round.y as u32),
+        GREEN_BGRA,
+        "rounded-full clips the image corner"
+    );
+    assert_eq!(
+        pixels.at(
+            (round.x + round.width / 2.0) as u32,
+            (round.y + round.height / 2.0) as u32
+        ),
+        RED_BGRA,
+        "the rounded image center stays painted"
+    );
+}
+
+#[test]
+fn cover_crops_the_image_to_the_content_box() {
+    let Some(context) = context() else {
+        return;
+    };
+    let mut app = Runtime::new();
+    app.mount(|| {
+        view! {
+            <view>
+                <image name="pair" class="w-20 h-10 object-cover" />
+            </view>
+        }
+    })
+    .expect("mount the cover fixture");
+    let snapshot = app.presentation().expect("snapshot");
+    // 2x1 图像：左半红、右半蓝；cover 把它铺成 80x40，左右半保持。
+    let pair = zenui_render::ImageAsset::from_pixels(
+        zenui_render::ImageInfo::new(2, 1).expect("valid dimensions"),
+        vec![255, 0, 0, 255, 0, 0, 255, 255],
+    )
+    .expect("valid pixels");
+    let env = test_env().with_images(zenui_render::ImageRegistry::new().with("pair", pair));
+    let scene = image_scene(&snapshot, &env, 200.0, 200.0);
+    let pixels = render(&context, &scene, wgpu::TextureFormat::Bgra8Unorm, 200, 200);
+    let rect = image_nodes(&scene)[0].rect();
+    assert_eq!(
+        pixels.at((rect.x + 10.0) as u32, (rect.y + rect.height / 2.0) as u32),
+        RED_BGRA,
+        "the left texel stays on the left"
+    );
+    assert_eq!(
+        pixels.at((rect.x + 70.0) as u32, (rect.y + rect.height / 2.0) as u32),
+        BLUE_BGRA,
+        "the right texel stays on the right"
+    );
+}
+
+#[test]
+fn translucent_images_blend_and_honor_opacity() {
+    let Some(context) = context() else {
+        return;
+    };
+    let mut app = Runtime::new();
+    app.mount(|| {
+        view! {
+            <view class="flex-col">
+                <image name="ghost" class="w-20 h-10 object-fill" />
+                <image name="ghost" class="w-20 h-10 object-fill opacity-50" />
+                <image name="clear" class="w-20 h-10 object-fill" />
+            </view>
+        }
+    })
+    .expect("mount the translucent fixture");
+    let snapshot = app.presentation().expect("snapshot");
+    let ghost = solid_image(
+        1,
+        1,
+        [255, 0, 0, 128],
+        zenui_render::ImageAlphaMode::Straight,
+    );
+    let clear = solid_image(1, 1, [0, 0, 0, 0], zenui_render::ImageAlphaMode::Straight);
+    let env = test_env().with_images(
+        zenui_render::ImageRegistry::new()
+            .with("ghost", ghost)
+            .with("clear", clear),
+    );
+    let scene = image_scene(&snapshot, &env, 200.0, 200.0);
+    let pixels = render(&context, &scene, wgpu::TextureFormat::Bgra8Unorm, 200, 200);
+    let images = image_nodes(&scene);
+    let probe = |element: &zenui_render::SceneElement| {
+        pixels.at(
+            (element.rect().x + 40.0) as u32,
+            (element.rect().y + 20.0) as u32,
+        )
+    };
+    // BGRA：红通道在 [2]，绿通道在 [1]。
+    let full = probe(images[0]);
+    let faded = probe(images[1]);
+    assert!(
+        full[2] > 100 && full[1] < 200,
+        "a 50% alpha red image blends over the green surface: {full:?}"
+    );
+    assert!(
+        faded[1] > full[1] && faded[2] < full[2],
+        "opacity-50 fades the image toward the surface: {full:?} -> {faded:?}"
+    );
+    assert_eq!(
+        probe(images[2]),
+        GREEN_BGRA,
+        "a fully transparent image leaves the surface untouched"
+    );
+}
+
+#[test]
+fn image_textures_follow_the_device_epoch_and_are_shared_per_content() {
+    let Some(context) = context() else {
+        return;
+    };
+    let mut app = Runtime::new();
+    app.mount(|| {
+        view! {
+            <view class="flex-col">
+                <image name="dot" class="w-4 h-4 object-fill" />
+                <image name="dot" class="w-4 h-4 object-fill" />
+            </view>
+        }
+    })
+    .expect("mount the shared image fixture");
+    let snapshot = app.presentation().expect("snapshot");
+    let dot = solid_image(
+        1,
+        1,
+        [255, 0, 0, 255],
+        zenui_render::ImageAlphaMode::Straight,
+    );
+    let env = test_env().with_images(zenui_render::ImageRegistry::new().with("dot", dot));
+    let scene = image_scene(&snapshot, &env, 100.0, 100.0);
+    let format = wgpu::TextureFormat::Bgra8Unorm;
+    let config = RenderTargetConfig::new(format, 100, 100).expect("target config");
+    let mut first = GpuRenderer::new(&context, config);
+    let before = first.image_texture_stats();
+    assert_eq!((before.uploads(), before.resident()), (0, 0));
+    let pixels = render_into(&context, &mut first, &scene, format, 100, 100);
+    assert_eq!(
+        image_nodes(&scene)[0].rect().width,
+        16.0,
+        "the fixture renders image leaves"
+    );
+    let stats = first.image_texture_stats();
+    assert_eq!(stats.uploads(), 1, "two leaves share one content texture");
+    assert_eq!(stats.resident(), 1);
+    let again = render_into(&context, &mut first, &scene, format, 100, 100);
+    assert_eq!(
+        first.image_texture_stats().uploads(),
+        1,
+        "the same epoch reuses the uploaded texture"
+    );
+    assert_eq!(again.differing(&pixels), Vec::new());
+
+    let mut second = GpuRenderer::new(&context, config);
+    let epoch = second.device_epoch();
+    assert_ne!(epoch, first.device_epoch(), "a rebuild gets a new epoch");
+    let rebuilt = render_into(&context, &mut second, &scene, format, 100, 100);
+    assert_eq!(
+        second.image_texture_stats().uploads(),
+        1,
+        "the new epoch uploads its own attachment"
+    );
+    assert_eq!(second.image_texture_stats().epoch(), epoch);
+    assert_eq!(rebuilt.differing(&pixels), Vec::new());
+}
+
+#[test]
+fn image_sampling_matches_solid_color_painting_for_midtones() {
+    let Some(context) = context() else {
+        return;
+    };
+    let mut app = Runtime::new();
+    app.mount(|| {
+        view! {
+            <view class="flex-col">
+                <view
+                    class="w-20 h-10"
+                    style:background={once(Color::Literal([128, 128, 128, 255]))}
+                />
+                <image name="gray" class="w-20 h-10 object-fill" />
+            </view>
+        }
+    })
+    .expect("mount the midtone fixture");
+    let snapshot = app.presentation().expect("snapshot");
+    let gray = solid_image(
+        1,
+        1,
+        [128, 128, 128, 255],
+        zenui_render::ImageAlphaMode::Straight,
+    );
+    let env = test_env().with_images(zenui_render::ImageRegistry::new().with("gray", gray));
+    let scene = image_scene(&snapshot, &env, 200.0, 200.0);
+    let pixels = render(&context, &scene, wgpu::TextureFormat::Bgra8Unorm, 200, 200);
+    let rect = image_nodes(&scene)[0].rect();
+    let solid = scene
+        .elements()
+        .iter()
+        .find(|element| element.resolved_style().background().is_some())
+        .expect("solid rectangle")
+        .rect();
+    assert_eq!(
+        pixels.at((rect.x + 40.0) as u32, (rect.y + 20.0) as u32),
+        pixels.at((solid.x + 40.0) as u32, (solid.y + 20.0) as u32),
+        "image texels and solid paint use the same color interpretation"
+    );
+}
+
+#[test]
+fn images_scale_with_the_viewport_dpi() {
+    let Some(context) = context() else {
+        return;
+    };
+    let mut app = Runtime::new();
+    app.mount(|| {
+        view! {
+            <view>
+                <image name="dot" class="w-20 h-10 object-fill" />
+            </view>
+        }
+    })
+    .expect("mount the dpi image fixture");
+    let snapshot = app.presentation().expect("snapshot");
+    let dot = solid_image(
+        1,
+        1,
+        [255, 0, 0, 255],
+        zenui_render::ImageAlphaMode::Straight,
+    );
+    let env = test_env().with_images(zenui_render::ImageRegistry::new().with("dot", dot));
+    let viewport = Viewport::new(100.0, 100.0, 2.0).expect("viewport");
+    let scene = Scene::build_with(&snapshot, viewport, &env, &InteractionPaths::default())
+        .expect("image scene");
+    let pixels = render(&context, &scene, wgpu::TextureFormat::Bgra8Unorm, 200, 200);
+    let rect = image_nodes(&scene)[0].rect();
+    assert_eq!((rect.width, rect.height), (80.0, 40.0));
+    assert_eq!(
+        pixels.at(80, 40),
+        RED_BGRA,
+        "the 80x40 logical image covers 160x80 physical pixels"
+    );
+    assert_eq!(
+        pixels.at(170, 10),
+        GREEN_BGRA,
+        "the surface outside the image stays background"
+    );
+}

@@ -1,0 +1,557 @@
+#![allow(unused_braces)]
+
+//! 验收：`image` 叶节点的词汇、布局、fit/对齐、占位、damage 与 UIA。
+
+use std::borrow::Cow;
+
+use zenui::prelude::*;
+use zenui::style::vocabulary::Role;
+use zenui_presentation::{
+    NodeRef, PresentationDelta, PresentationSnapshot, SnapshotAction, SnapshotActions,
+    SnapshotAttr, SnapshotSemantics, SnapshotValue,
+};
+use zenui_render::{
+    ImageAlphaMode, ImageAsset, ImageInfo, ImageRegistry, InteractionPaths, PaintCache, Point,
+    Scene, SceneCache, SceneEnv, SceneError, Viewport, Visual, accessibility,
+};
+
+fn viewport() -> Viewport {
+    Viewport::new(400.0, 300.0, 1.0).expect("viewport")
+}
+
+fn node(slot: u32) -> NodeId {
+    NodeId::mint(1, NodeRef::new(slot, 1).expect("a nonzero generation"))
+}
+
+fn classes(text: &str) -> Vec<StyleDeclaration> {
+    zenui::style::parse_class_literal(text).expect("registered class tokens")
+}
+
+fn element(
+    slot: u32,
+    tag: &'static str,
+    attrs: Vec<SnapshotAttr>,
+    styles: Vec<StyleDeclaration>,
+    semantics: SnapshotSemantics,
+    children: Vec<SnapshotNode>,
+) -> SnapshotNode {
+    SnapshotNode::Element(SnapshotElement::new(
+        node(slot),
+        tag,
+        attrs,
+        Cow::Owned(styles),
+        None,
+        semantics,
+        children,
+    ))
+}
+
+fn text_attr(name: &'static str, value: &str) -> SnapshotAttr {
+    SnapshotAttr::new(name, SnapshotValue::Text(value.to_owned()))
+}
+
+fn image(
+    slot: u32,
+    name: Option<&str>,
+    alt: Option<&str>,
+    styles: Vec<StyleDeclaration>,
+    semantics: SnapshotSemantics,
+) -> SnapshotNode {
+    let mut attrs = Vec::new();
+    if let Some(name) = name {
+        attrs.push(text_attr("name", name));
+    }
+    if let Some(alt) = alt {
+        attrs.push(text_attr("alt", alt));
+    }
+    element(slot, "image", attrs, styles, semantics, Vec::new())
+}
+
+fn view(children: Vec<SnapshotNode>) -> SnapshotNode {
+    element(
+        1,
+        "view",
+        Vec::new(),
+        Vec::new(),
+        SnapshotSemantics::default(),
+        children,
+    )
+}
+
+fn snapshot(revision: u64, roots: Vec<SnapshotNode>) -> PresentationSnapshot {
+    PresentationSnapshot::new(roots, None, Appearance::Light, Vec::new(), revision)
+}
+
+fn solid(width: u32, height: u32, rgba: [u8; 4]) -> ImageAsset {
+    let pixels = (0..width * height).flat_map(|_| rgba).collect::<Vec<_>>();
+    let info = ImageInfo::new(width, height)
+        .expect("valid dimensions")
+        .with_alpha(ImageAlphaMode::Straight);
+    ImageAsset::from_pixels(info, pixels).expect("valid pixels")
+}
+
+fn registry(name: &str, asset: &ImageAsset) -> ImageRegistry {
+    ImageRegistry::new().with(name, asset.clone())
+}
+
+fn build(snapshot: &PresentationSnapshot, env: &SceneEnv) -> Result<Scene, SceneError> {
+    Scene::build_with(snapshot, viewport(), env, &InteractionPaths::default())
+}
+
+fn scene_image(scene: &Scene, slot: u32) -> zenui_render::ImageElement {
+    scene
+        .node(node(slot))
+        .expect("scene element")
+        .image()
+        .expect("image placement")
+        .clone()
+}
+
+/// 目标矩形相对内容盒左上角的偏移与尺寸。
+fn relative(image: &zenui_render::ImageElement) -> (f32, f32, f32, f32) {
+    let content = image.content_rect();
+    let rect = image.rect();
+    (
+        rect.x - content.x,
+        rect.y - content.y,
+        rect.width,
+        rect.height,
+    )
+}
+
+#[test]
+fn a_named_image_uses_its_intrinsic_size_and_center_contains() {
+    let logo = solid(40, 20, [255, 0, 0, 255]);
+    let snapshot = snapshot(
+        1,
+        vec![view(vec![image(
+            2,
+            Some("logo"),
+            None,
+            Vec::new(),
+            SnapshotSemantics::default(),
+        )])],
+    );
+    let scene = build(
+        &snapshot,
+        &SceneEnv::default().with_images(registry("logo", &logo)),
+    )
+    .expect("image scene");
+    let element = scene.node(node(2)).expect("image element");
+    assert_eq!(element.visual(), Visual::Image);
+    assert_eq!(element.rect().width, 40.0);
+    assert_eq!(element.rect().height, 20.0);
+    let placed = scene_image(&scene, 2);
+    assert_eq!(placed.handle(), Some(logo.handle()));
+    assert!(!placed.is_placeholder());
+    assert_eq!(relative(&placed), (0.0, 0.0, 40.0, 20.0));
+}
+
+#[test]
+fn width_and_height_classes_override_the_intrinsic_size() {
+    let logo = solid(40, 20, [255, 0, 0, 255]);
+    let snapshot = snapshot(
+        1,
+        vec![view(vec![image(
+            2,
+            Some("logo"),
+            None,
+            classes("w-20 h-10"),
+            SnapshotSemantics::default(),
+        )])],
+    );
+    let scene = build(
+        &snapshot,
+        &SceneEnv::default().with_images(registry("logo", &logo)),
+    )
+    .expect("image scene");
+    let element = scene.node(node(2)).expect("image element");
+    assert_eq!((element.rect().width, element.rect().height), (80.0, 40.0));
+    assert_eq!(relative(&scene_image(&scene, 2)), (0.0, 0.0, 80.0, 40.0));
+}
+
+#[test]
+fn fit_modes_place_the_destination_rect() {
+    let dot = solid(1, 1, [255, 0, 0, 255]);
+    let env = SceneEnv::default().with_images(registry("dot", &dot));
+    let cases = [
+        ("object-contain", (20.0, 0.0, 40.0, 40.0)),
+        ("object-fill", (0.0, 0.0, 80.0, 40.0)),
+        ("object-cover", (0.0, -20.0, 80.0, 80.0)),
+        ("object-none", (39.5, 19.5, 1.0, 1.0)),
+        ("object-scale-down", (39.5, 19.5, 1.0, 1.0)),
+    ];
+    for (class, expected) in cases {
+        let snapshot = snapshot(
+            1,
+            vec![view(vec![image(
+                2,
+                Some("dot"),
+                None,
+                classes(&format!("w-20 h-10 {class}")),
+                SnapshotSemantics::default(),
+            )])],
+        );
+        let scene = build(&snapshot, &env).expect("image scene");
+        let placed = scene_image(&scene, 2);
+        let (x, y, width, height) = relative(&placed);
+        assert!(
+            (x - expected.0).abs() < 0.01
+                && (y - expected.1).abs() < 0.01
+                && (width - expected.2).abs() < 0.01
+                && (height - expected.3).abs() < 0.01,
+            "{class}: got {x} {y} {width} {height}, expected {expected:?}"
+        );
+    }
+}
+
+#[test]
+fn object_position_aligns_logically_and_physically() {
+    let dot = solid(1, 1, [255, 0, 0, 255]);
+    let images = registry("dot", &dot);
+    let cases = [
+        ("object-left object-top", Direction::Ltr, (0.0, 0.0)),
+        ("object-right object-bottom", Direction::Ltr, (40.0, 0.0)),
+        ("object-start", Direction::Ltr, (0.0, 0.0)),
+        ("object-start", Direction::Rtl, (40.0, 0.0)),
+        ("object-end", Direction::Rtl, (0.0, 0.0)),
+        ("object-left", Direction::Rtl, (0.0, 0.0)),
+    ];
+    for (class, direction, expected) in cases {
+        let snapshot = snapshot(
+            1,
+            vec![view(vec![image(
+                2,
+                Some("dot"),
+                None,
+                classes(&format!("w-20 h-10 object-contain {class}")),
+                SnapshotSemantics::default(),
+            )])],
+        );
+        let scene = build(
+            &snapshot,
+            &SceneEnv::default()
+                .with_images(images.clone())
+                .with_direction(direction),
+        )
+        .expect("image scene");
+        let placed = scene_image(&scene, 2);
+        let (x, y, width, height) = relative(&placed);
+        assert_eq!((width, height), (40.0, 40.0), "{class} {direction:?}");
+        assert!(
+            (x - expected.0).abs() < 0.01,
+            "{class} {direction:?}: x={x}, expected {}",
+            expected.0
+        );
+        if expected.1 == 0.0 {
+            assert!((y - expected.1).abs() < 0.01, "{class}: y={y}");
+        }
+    }
+}
+
+#[test]
+fn a_missing_name_or_invalid_state_is_a_placeholder() {
+    let logo = solid(40, 20, [255, 0, 0, 255]);
+    let images = registry("logo", &logo);
+    let empty = snapshot(
+        1,
+        vec![view(vec![image(
+            2,
+            None,
+            None,
+            classes("w-4 h-4"),
+            SnapshotSemantics::default(),
+        )])],
+    );
+    let scene =
+        build(&empty, &SceneEnv::default().with_images(images.clone())).expect("placeholder scene");
+    let placed = scene_image(&scene, 2);
+    assert!(placed.is_placeholder());
+    assert_eq!(placed.handle(), None);
+    assert_eq!(relative(&placed), (0.0, 0.0, 16.0, 16.0));
+
+    let invalid = snapshot(
+        1,
+        vec![view(vec![image(
+            2,
+            Some("logo"),
+            None,
+            classes("w-20 h-10"),
+            SnapshotSemantics::default().with_state(SnapshotState::Invalid, true),
+        )])],
+    );
+    let scene = build(&invalid, &SceneEnv::default().with_images(images))
+        .expect("invalid placeholder scene");
+    let placed = scene_image(&scene, 2);
+    assert!(placed.is_placeholder());
+    assert_eq!(
+        placed.handle(),
+        Some(logo.handle()),
+        "the failed image keeps its size for a stable placeholder"
+    );
+    assert_eq!(relative(&placed), (0.0, 0.0, 80.0, 40.0));
+
+    let invalid_unknown = snapshot(
+        1,
+        vec![view(vec![
+            image(
+                2,
+                Some("missing"),
+                None,
+                Vec::new(),
+                SnapshotSemantics::default().with_state(SnapshotState::Invalid, true),
+            ),
+            image(3, None, None, Vec::new(), SnapshotSemantics::default()),
+        ])],
+    );
+    let scene = build(&invalid_unknown, &SceneEnv::default()).expect("invalid does not fail");
+    assert!(scene_image(&scene, 2).is_placeholder());
+    let placeholder = scene_image(&scene, 3);
+    assert_eq!(
+        relative(&placeholder),
+        (0.0, 0.0, 64.0, 64.0),
+        "an unloaded placeholder defaults to a 64x64 box"
+    );
+    let content = placeholder.content_rect();
+    assert_eq!(
+        scene.hit_test(Point::new(content.x + 4.0, content.y + 4.0)),
+        Some(node(3))
+    );
+}
+
+#[test]
+fn an_unknown_name_is_a_build_error() {
+    let snapshot = snapshot(
+        1,
+        vec![view(vec![image(
+            2,
+            Some("missing"),
+            None,
+            Vec::new(),
+            SnapshotSemantics::default(),
+        )])],
+    );
+    assert_eq!(
+        build(&snapshot, &SceneEnv::default()).expect_err("unknown image"),
+        SceneError::UnknownImage {
+            node: node(2),
+            name: String::from("missing"),
+        }
+    );
+}
+
+#[test]
+fn the_image_leaf_participates_in_hit_testing() {
+    let logo = solid(8, 8, [255, 0, 0, 255]);
+    let snapshot = snapshot(
+        1,
+        vec![view(vec![image(
+            2,
+            Some("logo"),
+            None,
+            classes("w-4 h-4"),
+            SnapshotSemantics::default(),
+        )])],
+    );
+    let scene = build(
+        &snapshot,
+        &SceneEnv::default().with_images(registry("logo", &logo)),
+    )
+    .expect("image scene");
+    let rect = scene.node(node(2)).expect("image").rect();
+    assert_eq!(
+        scene.hit_test(Point::new(rect.x + 2.0, rect.y + 2.0)),
+        Some(node(2))
+    );
+}
+
+#[test]
+fn uia_names_images_from_alt_and_label_and_skips_decorative_ones() {
+    let logo = solid(4, 4, [255, 0, 0, 255]);
+    let mut actions = SnapshotActions::default();
+    actions.insert(SnapshotAction::Click);
+    let snapshot = snapshot(
+        1,
+        vec![view(vec![
+            image(
+                2,
+                Some("logo"),
+                None,
+                Vec::new(),
+                SnapshotSemantics::default(),
+            ),
+            image(
+                3,
+                Some("logo"),
+                Some("A red square"),
+                Vec::new(),
+                SnapshotSemantics::default(),
+            ),
+            image(
+                4,
+                Some("logo"),
+                Some("ignored alt"),
+                Vec::new(),
+                SnapshotSemantics::default().with_label("Chosen"),
+            ),
+            image(
+                5,
+                Some("logo"),
+                None,
+                Vec::new(),
+                SnapshotSemantics::new(false, actions),
+            ),
+            image(
+                6,
+                Some("logo"),
+                None,
+                Vec::new(),
+                SnapshotSemantics::default().with_role(Role::Presentation),
+            ),
+            image(7, None, None, Vec::new(), SnapshotSemantics::default()),
+            image(
+                8,
+                None,
+                Some("Loading preview"),
+                Vec::new(),
+                SnapshotSemantics::default(),
+            ),
+        ])],
+    );
+    let scene = build(
+        &snapshot,
+        &SceneEnv::default().with_images(registry("logo", &logo)),
+    )
+    .expect("image scene");
+    let tree = accessibility::build(&snapshot, &scene, "Images", true);
+    assert!(
+        tree.node(node(2)).is_none(),
+        "an alt-less image is decorative"
+    );
+    let alt = tree.node(node(3)).expect("alt names the image");
+    assert_eq!(alt.control_type(), zenui_render::ControlType::Image);
+    assert_eq!(alt.name(), "A red square");
+    assert_eq!(
+        tree.node(node(4)).expect("labeled image").name(),
+        "Chosen",
+        "label wins over alt"
+    );
+    assert_eq!(
+        tree.node(node(5))
+            .expect("interactive image")
+            .control_type(),
+        zenui_render::ControlType::Image,
+        "an action keeps the node even without a name"
+    );
+    assert!(
+        tree.node(node(6)).is_none(),
+        "role=presentation is an explicit decorative marker"
+    );
+    assert!(
+        tree.node(node(7)).is_none(),
+        "a loading placeholder is decorative"
+    );
+    let placeholder = tree
+        .node(node(8))
+        .expect("a placeholder with alt stays in the tree");
+    assert_eq!(placeholder.control_type(), zenui_render::ControlType::Image);
+    assert_eq!(placeholder.name(), "Loading preview");
+}
+
+#[test]
+fn changing_the_registered_image_rebuilds_only_its_paint_record() {
+    let red = solid(8, 8, [255, 0, 0, 255]);
+    let green = solid(8, 8, [0, 255, 0, 255]);
+    let first = snapshot(
+        1,
+        vec![view(vec![
+            image(
+                2,
+                Some("logo"),
+                None,
+                classes("w-4 h-4"),
+                SnapshotSemantics::default(),
+            ),
+            image(
+                3,
+                Some("dot"),
+                None,
+                classes("w-4 h-4"),
+                SnapshotSemantics::default(),
+            ),
+        ])],
+    );
+    let second = snapshot(
+        2,
+        vec![view(vec![
+            image(
+                2,
+                Some("logo"),
+                None,
+                classes("w-4 h-4"),
+                SnapshotSemantics::default(),
+            ),
+            image(
+                3,
+                Some("dot"),
+                None,
+                classes("w-4 h-4"),
+                SnapshotSemantics::default(),
+            ),
+        ])],
+    );
+    let first_images = ImageRegistry::new()
+        .with("logo", red.clone())
+        .with("dot", green.clone());
+    let second_images = ImageRegistry::new()
+        .with("logo", green.clone())
+        .with("dot", green);
+    let env = SceneEnv::default().with_images(first_images);
+    let paths = InteractionPaths::default();
+    let mut cache = SceneCache::new();
+    let mut paint = PaintCache::new();
+
+    let applied = Scene::build_cached(&first, viewport(), &env, &paths, &mut cache)
+        .expect("first image scene");
+    paint.prepare(&applied);
+    paint.commit();
+
+    let changed_env = SceneEnv::default()
+        .with_images(second_images)
+        .with_env_generation(1);
+    let delta = PresentationDelta::from_build(
+        1,
+        2,
+        vec![node(2).presentation_key()],
+        Vec::new(),
+        Vec::new(),
+        Vec::new(),
+        Vec::new(),
+        false,
+        false,
+        false,
+    );
+    let changed = Scene::build_cached_with_delta(
+        &second,
+        Some(&delta),
+        viewport(),
+        &changed_env,
+        &paths,
+        &mut cache,
+    )
+    .expect("changed image scene");
+    assert_eq!(changed.layout_stats().full_rebuilds(), 0);
+    let stats = paint.prepare(&changed);
+    assert_eq!(stats.elements_rebuilt(), 1, "only the changed image record");
+    let rect = changed.node(node(2)).expect("image").rect();
+    assert!(
+        stats.damage().intersects(rect),
+        "damage covers the changed image: {:?}",
+        stats.damage().rects()
+    );
+
+    paint.commit();
+    let again = paint.prepare(&changed);
+    assert_eq!(again.elements_rebuilt(), 0);
+    assert!(again.damage().is_empty());
+}

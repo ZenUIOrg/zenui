@@ -24,6 +24,8 @@ pub enum Intrinsic {
     Overlay,
     /// 矢量图标叶子；`name` 选择内建或环境注册表中的图标。
     Icon,
+    /// 2D 图像叶子；`name` 选择环境注册表中的已解码图像。
+    Image,
 }
 
 /// intrinsic 的子节点模型。
@@ -90,6 +92,7 @@ pub const INTRINSICS: &[IntrinsicDescriptor] = &[
     IntrinsicDescriptor::new(Intrinsic::TextInput, "text-input", IntrinsicContent::Leaf),
     IntrinsicDescriptor::new(Intrinsic::Overlay, "overlay", IntrinsicContent::Container),
     IntrinsicDescriptor::new(Intrinsic::Icon, "icon", IntrinsicContent::Leaf),
+    IntrinsicDescriptor::new(Intrinsic::Image, "image", IntrinsicContent::Leaf),
 ];
 
 impl Intrinsic {

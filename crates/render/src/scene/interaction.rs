@@ -10,6 +10,7 @@ use zenui_style::Direction;
 use zenui_style::theme::Theme;
 
 use crate::icon::IconRegistry;
+use crate::image::ImageRegistry;
 
 use super::scroll::ScrollOffset;
 
@@ -40,6 +41,8 @@ pub struct SceneEnv {
     theme: Theme,
     /// 自定义图标登记表按引用共享：宿主每帧构造环境时不复制条目。
     icons: Arc<IconRegistry>,
+    /// 应用提供的图像登记表；与图标一样按引用共享。
+    images: Arc<ImageRegistry>,
 }
 
 impl Default for SceneEnv {
@@ -58,6 +61,7 @@ impl Default for SceneEnv {
             direction: Direction::Ltr,
             theme: Theme::light(),
             icons: Arc::new(IconRegistry::new()),
+            images: Arc::new(ImageRegistry::new()),
         }
     }
 }
@@ -247,6 +251,20 @@ impl SceneEnv {
     /// 当前环境的自定义图标登记表。
     pub fn icons(&self) -> &IconRegistry {
         self.icons.as_ref()
+    }
+
+    /// `image` 元素解析 `name` 时使用的图像登记表。
+    ///
+    /// 登记表是环境输入：替换它时宿主应像主题变化一样推进
+    /// [`SceneEnv::with_env_generation`]，让场景缓存失效。
+    pub fn with_images(mut self, images: impl Into<Arc<ImageRegistry>>) -> Self {
+        self.images = images.into();
+        self
+    }
+
+    /// 当前环境的图像登记表。
+    pub fn images(&self) -> &ImageRegistry {
+        self.images.as_ref()
     }
 }
 

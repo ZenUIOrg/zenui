@@ -11,9 +11,9 @@ use zenui_presentation::{NodeId, SnapshotElement};
 use zenui_style::theme::Theme;
 use zenui_style::token::{LineHeight, RadiusValue, TokenValue};
 use zenui_style::{
-    AlignSelf, BorderStyle, Color, Condition, Cursor, Direction, Overflow, OverflowWrap, Position,
-    Property, StyleDeclaration, StyleOrigin, StyleValue, TextAlign, TextDecoration, TextOverflow,
-    TextWrapMode, WordBreak,
+    AlignSelf, BorderStyle, Color, Condition, Cursor, Direction, ImageAlignX, ImageAlignY,
+    ObjectFit, Overflow, OverflowWrap, Position, Property, StyleDeclaration, StyleOrigin,
+    StyleValue, TextAlign, TextDecoration, TextOverflow, TextWrapMode, WordBreak,
 };
 
 use crate::SceneError;
@@ -32,6 +32,7 @@ pub(super) enum Intrinsic {
     TextInput,
     Overlay,
     Icon,
+    Image,
 }
 
 impl Intrinsic {
@@ -45,12 +46,16 @@ impl Intrinsic {
             "text-input" => Some(Self::TextInput),
             "overlay" => Some(Self::Overlay),
             "icon" => Some(Self::Icon),
+            "image" => Some(Self::Image),
             _ => None,
         }
     }
 
     pub(super) const fn is_leaf(self) -> bool {
-        matches!(self, Self::Checkbox | Self::TextInput | Self::Icon)
+        matches!(
+            self,
+            Self::Checkbox | Self::TextInput | Self::Icon | Self::Image
+        )
     }
 }
 
@@ -87,6 +92,12 @@ pub struct ResolvedStyle {
     mirrored: bool,
     /// 图标描边宽度；单位是图标 24 单位设计坐标。
     icon_stroke: f32,
+    /// 图像适配方式；只影响图像绘制。
+    object_fit: ObjectFit,
+    /// 图像水平放置；`start`/`end` 在布局时按环境方向解析。
+    image_align_x: ImageAlignX,
+    /// 图像垂直放置。
+    image_align_y: ImageAlignY,
     text: text::TextStyle,
 }
 
@@ -118,6 +129,9 @@ impl ResolvedStyle {
             scrollbar_width: None,
             mirrored: false,
             icon_stroke: DEFAULT_ICON_STROKE,
+            object_fit: ObjectFit::Contain,
+            image_align_x: ImageAlignX::Center,
+            image_align_y: ImageAlignY::Center,
             text: text::TextStyle::DEFAULT,
         }
     }
@@ -260,6 +274,21 @@ impl ResolvedStyle {
     /// 图标描边宽度，单位是 24 单位设计坐标；默认 2。
     pub const fn icon_stroke(self) -> f32 {
         self.icon_stroke
+    }
+
+    /// 图像在内容盒内的适配方式；默认 `contain`。
+    pub const fn object_fit(self) -> ObjectFit {
+        self.object_fit
+    }
+
+    /// 图像水平放置；逻辑 `start`/`end` 在放置时按环境方向取物理边。
+    pub const fn image_align_x(self) -> ImageAlignX {
+        self.image_align_x
+    }
+
+    /// 图像垂直放置。
+    pub const fn image_align_y(self) -> ImageAlignY {
+        self.image_align_y
     }
 
     /// 文本字号（逻辑点）。
@@ -769,6 +798,15 @@ fn apply_declaration(
         (Property::IconStroke, StyleValue::Points(points)) => {
             resolved.icon_stroke = points as f32;
         }
+        (Property::ObjectFit, StyleValue::ObjectFit(fit)) => {
+            resolved.object_fit = fit;
+        }
+        (Property::ObjectPositionX, StyleValue::ImageAlignX(align)) => {
+            resolved.image_align_x = align;
+        }
+        (Property::ObjectPositionY, StyleValue::ImageAlignY(align)) => {
+            resolved.image_align_y = align;
+        }
         // 光标不是绘制值：命中目标、角色默认与禁用/抓取瞬态由场景发射阶段
         // 解析，绘制记录与 damage 不因光标变化而失效。
         (Property::Cursor, StyleValue::Cursor(cursor)) => return Ok(Some(cursor)),
@@ -822,6 +860,7 @@ pub(super) fn visual(intrinsic: Intrinsic, element: &SnapshotElement) -> Visual 
         },
         Intrinsic::TextInput => Visual::TextInput,
         Intrinsic::Icon => Visual::Icon,
+        Intrinsic::Image => Visual::Image,
         Intrinsic::View | Intrinsic::Form | Intrinsic::Overlay => Visual::Container,
     }
 }

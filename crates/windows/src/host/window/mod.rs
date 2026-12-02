@@ -191,6 +191,7 @@ impl Host {
             system_preferences,
             direction,
             icons: Arc::new(config.icons),
+            images: Arc::new(config.images),
             cursors: CursorResources::load(),
             preferences_provider: Box::new(NativeSystemPreferencesProvider),
             #[cfg(test)]

@@ -89,9 +89,10 @@ use crate::file_dialog::NativeFileDialog;
 use crate::ole::{OleApartment, OleError};
 use crate::shortcuts::{EditorAction, accelerator_is_shadowed, editor_shortcut};
 use zenui_render::{
-    Cursor, Direction, GpuRenderer, HighContrastColors, IconRegistry, InteractionPaths, PaintCache,
-    PaintStats, Point, Rect, RenderTargetConfig, Scene, SceneCache, SceneEnv, SceneRowBand,
-    ScrollAxis, ScrollContainer, ScrollOffset, Scrollbar, TextAssets, Viewport, Visual, wgpu,
+    Cursor, Direction, GpuRenderer, HighContrastColors, IconRegistry, ImageRegistry,
+    InteractionPaths, PaintCache, PaintStats, Point, Rect, RenderTargetConfig, Scene, SceneCache,
+    SceneEnv, SceneRowBand, ScrollAxis, ScrollContainer, ScrollOffset, Scrollbar, TextAssets,
+    Viewport, Visual, wgpu,
 };
 
 pub mod accessibility;
@@ -256,6 +257,8 @@ pub struct HostConfig {
     pub direction: Option<Direction>,
     /// `icon` 名称解析使用的自定义图标；内建字形始终可以解析。
     pub icons: IconRegistry,
+    /// `image` 名称解析使用的图像；默认没有。
+    pub images: ImageRegistry,
 }
 
 impl HostConfig {
@@ -268,6 +271,7 @@ impl HostConfig {
             system_preferences: None,
             direction: None,
             icons: IconRegistry::new(),
+            images: ImageRegistry::new(),
         }
     }
 
@@ -280,6 +284,7 @@ impl HostConfig {
             system_preferences: None,
             direction: None,
             icons: IconRegistry::new(),
+            images: ImageRegistry::new(),
         }
     }
 
@@ -317,6 +322,17 @@ impl HostConfig {
     #[must_use]
     pub fn with_icons(mut self, icons: IconRegistry) -> Self {
         self.icons = icons;
+        self
+    }
+
+    /// 提供 `image` 使用的已解码图像；同名条目整体替换。
+    ///
+    /// 登记表在宿主打开时复制到共享场景环境，所有窗口看到同一份名称解析。
+    /// 像素解码发生在应用侧（Windows 可用 `decode_image`），宿主只消费
+    /// 平台无关的 [`ImageRegistry`]。
+    #[must_use]
+    pub fn with_images(mut self, images: ImageRegistry) -> Self {
+        self.images = images;
         self
     }
 }
@@ -589,6 +605,8 @@ pub struct Host {
     direction: Direction,
     /// 所有窗口共用的自定义图标登记表；环境构造按引用共享。
     icons: Arc<IconRegistry>,
+    /// 所有窗口共用的图像登记表；环境构造按引用共享。
+    images: Arc<ImageRegistry>,
     /// 进程内标准光标句柄；所有窗口共用。
     cursors: CursorResources,
     /// 系统偏好采样 seam；默认是原生实现，测试与嵌入方可以替换。

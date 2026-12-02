@@ -160,6 +160,14 @@ pub enum Property {
     /// 取值按图标 24 单位设计坐标解释，与图标矩形一起缩放；class 的
     /// `stroke`、`stroke-0`、`stroke-2` 从边框宽度 token 取值。
     IconStroke,
+    /// 图像内容在内容盒内的适配方式。
+    ///
+    /// 只改变绘制与图像放置，不参与布局或测量；内容盒仍由宽高与内边距决定。
+    ObjectFit,
+    /// 图像适配后剩余空间（或 `cover` 裁掉的区域）的水平对齐。
+    ObjectPositionX,
+    /// 图像适配后剩余空间（或 `cover` 裁掉的区域）的垂直对齐。
+    ObjectPositionY,
     /// 指针悬停元素时显示的语义光标。
     ///
     /// 光标不参与布局或绘制；状态变体不能设置它，禁用与抓取中的变化由
@@ -193,6 +201,9 @@ impl Property {
                 | Self::TextDecoration
                 | Self::MirrorInRtl
                 | Self::IconStroke
+                | Self::ObjectFit
+                | Self::ObjectPositionX
+                | Self::ObjectPositionY
         )
     }
 }
@@ -208,6 +219,55 @@ pub enum AlignSelf {
     End,
     /// 拉伸填满交叉轴。
     Stretch,
+}
+
+/// 图像内容在内容盒内的适配方式；对应 CSS `object-fit`。
+///
+/// 只决定绘制时的缩放与裁剪，不改变元素几何。默认 [`ObjectFit::Contain`]：
+/// 图像等比缩放并完整落在内容盒内，避免默认拉伸变形。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum ObjectFit {
+    /// 等比缩放，完整放入内容盒；剩余空间按位置对齐留空。
+    #[default]
+    Contain,
+    /// 等比缩放，铺满内容盒；溢出的部分裁剪。
+    Cover,
+    /// 拉伸到内容盒的宽高，不保持宽高比。
+    Fill,
+    /// 不缩放；超出内容盒的部分裁剪。
+    None,
+    /// 比内容盒小时保持自然尺寸，否则等同 `Contain`。
+    ScaleDown,
+}
+
+/// `object-fit` 之后的水平放置：逻辑起点/终点或显式物理边。
+///
+/// `Start` 与 `End` 随界面方向翻转；`Left` 与 `Right` 始终是物理边。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum ImageAlignX {
+    /// 行内起点：LTR 左、RTL 右。
+    Start,
+    /// 水平居中。
+    #[default]
+    Center,
+    /// 行内终点：LTR 右、RTL 左。
+    End,
+    /// 物理左边。
+    Left,
+    /// 物理右边。
+    Right,
+}
+
+/// `object-fit` 之后的垂直放置：逻辑起点/终点或居中。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum ImageAlignY {
+    /// 顶部。
+    Start,
+    /// 垂直居中。
+    #[default]
+    Center,
+    /// 底部。
+    End,
 }
 
 /// 元素的定位方式。
@@ -691,6 +751,12 @@ pub enum StyleValue {
     BorderStyle(BorderStyle),
     /// 方向性图形在 RTL 中镜像；显式 opt-in，不适用于普通图形。
     MirrorInRtl,
+    /// 图像适配方式。
+    ObjectFit(ObjectFit),
+    /// 图像水平放置。
+    ImageAlignX(ImageAlignX),
+    /// 图像垂直放置。
+    ImageAlignY(ImageAlignY),
     /// 语义光标。
     Cursor(Cursor),
 }

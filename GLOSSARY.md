@@ -296,6 +296,10 @@ _Avoid_: item height, row extent
 `icon` intrinsic 叶节点：按 `name` 解析一个 24 单位设计坐标中的矢量字形（内建 `BuiltinIcon` 或 `IconRegistry` 注册项），内容盒内等比缩放并居中；颜色来自文本色，`stroke-*` 控制描边，`mirror-rtl` 在 RTL 中水平镜像。装饰图标默认不进入辅助功能树，`label` 把它提升为 Image（[图标](docs/reference/图标.md)）。
 _Avoid_: font glyph, bitmap icon, emoji icon
 
+**Image content leaf**:
+`image` intrinsic 叶节点：按 `name` 解析应用注册的已解码图像，用固有像素尺寸参与布局，按 `object-fit` 与 `object-*` 对齐放置、按圆角裁剪，以预乘 alpha 采样；缺失内容或 `invalid` 显示占位。内容身份是 Copy 的 `ImageHandle`，GPU 纹理按设备代际创建（[图像](docs/reference/图像.md)）。
+_Avoid_: DOM img, native picture control, raw texture handle in the view tree
+
 **Scene**:
 `zenui-render` 根据 presentation snapshot 产出的布局几何、文本 run 与绘制指令；与 GPU 后端无关。
 _Avoid_: display list, frame

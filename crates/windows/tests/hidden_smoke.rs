@@ -3005,3 +3005,200 @@ fn pointer_capture_keeps_moves_on_the_pressed_row_in_a_hidden_window() {
         "captured moves do not send hover leave: {log}"
     );
 }
+
+// --- 图像与 WIC -----------------------------------------------------------
+
+/// PNG chunk：长度、类型、数据与 CRC32。
+fn png_chunk(out: &mut Vec<u8>, kind: &[u8; 4], data: &[u8]) {
+    out.extend_from_slice(&(data.len() as u32).to_be_bytes());
+    out.extend_from_slice(kind);
+    out.extend_from_slice(data);
+    let mut crc_bytes = Vec::with_capacity(4 + data.len());
+    crc_bytes.extend_from_slice(kind);
+    crc_bytes.extend_from_slice(data);
+    out.extend_from_slice(&crc32(&crc_bytes).to_be_bytes());
+}
+
+fn crc32(bytes: &[u8]) -> u32 {
+    let mut crc = 0xFFFF_FFFF_u32;
+    for &byte in bytes {
+        crc ^= u32::from(byte);
+        for _ in 0..8 {
+            crc = if crc & 1 != 0 {
+                (crc >> 1) ^ 0xEDB8_8320
+            } else {
+                crc >> 1
+            };
+        }
+    }
+    !crc
+}
+
+fn adler32(bytes: &[u8]) -> u32 {
+    let (mut a, mut b) = (1_u32, 0_u32);
+    for &byte in bytes {
+        a = (a + u32::from(byte)) % 65_521;
+        b = (b + a) % 65_521;
+    }
+    (b << 16) | a
+}
+
+/// 单块 stored-deflate zlib 流；测试只生成很小的图像。
+fn zlib_stored(bytes: &[u8]) -> Vec<u8> {
+    assert!(bytes.len() <= 65_535, "one stored block");
+    let mut out = vec![0x78, 0x01, 0x01];
+    out.extend_from_slice(&(bytes.len() as u16).to_le_bytes());
+    out.extend_from_slice(&(!(bytes.len() as u16)).to_le_bytes());
+    out.extend_from_slice(bytes);
+    out.extend_from_slice(&adler32(bytes).to_be_bytes());
+    out
+}
+
+/// 一个 8 位 RGBA PNG。
+fn png(width: u32, height: u32, pixels: &[[u8; 4]]) -> Vec<u8> {
+    assert_eq!(pixels.len(), (width * height) as usize);
+    let mut raw = Vec::with_capacity(pixels.len() * 4 + height as usize);
+    for row in pixels.chunks(width as usize) {
+        raw.push(0);
+        for pixel in row {
+            raw.extend_from_slice(pixel);
+        }
+    }
+    let mut header = Vec::new();
+    header.extend_from_slice(&width.to_be_bytes());
+    header.extend_from_slice(&height.to_be_bytes());
+    header.extend_from_slice(&[8, 6, 0, 0, 0]);
+    let mut out = b"\x89PNG\r\n\x1a\n".to_vec();
+    png_chunk(&mut out, b"IHDR", &header);
+    png_chunk(&mut out, b"IDAT", &zlib_stored(&raw));
+    png_chunk(&mut out, b"IEND", &[]);
+    out
+}
+
+/// 一个 24bpp BI_RGB BMP；行按 4 字节对齐。
+fn bmp(width: u32, height: u32, pixels: &[[u8; 4]]) -> Vec<u8> {
+    assert_eq!(pixels.len(), (width * height) as usize);
+    let row = ((width * 3 + 3) & !3) as usize;
+    let pixel_bytes = row * height as usize;
+    let mut out = Vec::with_capacity(54 + pixel_bytes);
+    out.extend_from_slice(b"BM");
+    out.extend_from_slice(&((54 + pixel_bytes) as u32).to_le_bytes());
+    out.extend_from_slice(&[0; 4]);
+    out.extend_from_slice(&54_u32.to_le_bytes());
+    out.extend_from_slice(&40_u32.to_le_bytes());
+    out.extend_from_slice(&(width as i32).to_le_bytes());
+    out.extend_from_slice(&(height as i32).to_le_bytes());
+    out.extend_from_slice(&1_u16.to_le_bytes());
+    out.extend_from_slice(&24_u16.to_le_bytes());
+    out.extend_from_slice(&0_u32.to_le_bytes());
+    out.extend_from_slice(&0_u32.to_le_bytes());
+    out.extend_from_slice(&[0; 16]);
+    let mut rows = vec![0_u8; pixel_bytes];
+    for (index, pixel) in pixels.iter().enumerate() {
+        let (x, y) = (index % width as usize, index / width as usize);
+        // 正高度表示自下而上；测试图像按顶部行给出。
+        let row_start = (height as usize - 1 - y) * row;
+        let offset = row_start + x * 3;
+        rows[offset..offset + 3].copy_from_slice(&[pixel[2], pixel[1], pixel[0]]);
+    }
+    out.extend_from_slice(&rows);
+    out
+}
+
+#[test]
+fn wic_decodes_png_alpha_and_bmp_pixels() {
+    use zenui_render::{ImageAlphaMode, ImageColorSpace, ImageFormat};
+    use zenui_windows::ImageDecodeError;
+
+    let png = png(
+        2,
+        2,
+        &[
+            [255, 0, 0, 255],
+            [0, 255, 0, 128],
+            [0, 0, 255, 0],
+            [10, 20, 30, 255],
+        ],
+    );
+    let image = zenui_windows::decode_image(&png).expect("decode png");
+    assert_eq!((image.width(), image.height()), (2, 2));
+    assert_eq!(image.handle().format(), ImageFormat::Rgba8);
+    assert_eq!(image.handle().alpha(), ImageAlphaMode::Premultiplied);
+    assert_eq!(image.handle().color_space(), ImageColorSpace::Srgb);
+    assert!(image.has_transparency());
+    assert_eq!(
+        image.pixels(),
+        &[
+            255, 0, 0, 255, // opaque red
+            0, 128, 0, 128, // straight green at 50% premultiplied
+            0, 0, 0, 0, // fully transparent
+            10, 20, 30, 255,
+        ],
+        "WIC RGBA output is premultiplied by the asset constructor"
+    );
+
+    let bmp = bmp(2, 1, &[[255, 0, 0, 255], [0, 0, 255, 255]]);
+    let image = zenui_windows::decode_image(&bmp).expect("decode bmp");
+    assert_eq!((image.width(), image.height()), (2, 1));
+    assert!(!image.has_transparency(), "24bpp BMP decodes opaque");
+    assert_eq!(image.pixels(), &[255, 0, 0, 255, 0, 0, 255, 255]);
+
+    assert_eq!(
+        zenui_windows::decode_image(&[]),
+        Err(ImageDecodeError::Empty)
+    );
+    assert!(
+        matches!(
+            zenui_windows::decode_image(&png[..24]),
+            Err(ImageDecodeError::Decode { .. })
+        ),
+        "a truncated container is a decode error"
+    );
+    assert!(matches!(
+        zenui_windows::decode_image_file(std::env::temp_dir().join("zenui-596-missing.png")),
+        Err(ImageDecodeError::Io { .. })
+    ));
+}
+
+#[test]
+fn a_wic_decoded_image_renders_in_a_hidden_window() {
+    let png = png(1, 1, &[[255, 0, 0, 255]]);
+    let image = zenui_windows::decode_image(&png).expect("decode png");
+    let registry = zenui_render::ImageRegistry::new().with("probe", image);
+    let mut runtime = zenui::Runtime::new();
+    runtime
+        .declare_windows(|catalog| {
+            catalog.window(zenui::WindowSpec::new(MAIN).primary().sized(120, 120), |_| {
+                view! { <image name="probe" class="w-10 h-10 object-fill" alt="Decoded probe" /> }
+            })?;
+            Ok(())
+        })
+        .expect("declare the image window");
+    let mut host = Host::open(runtime, HostConfig::hidden().with_images(registry))
+        .expect("open the image host");
+    host.render().expect("render the decoded image");
+    let scene = host.scene(MAIN).expect("scene");
+    let rect = scene
+        .elements()
+        .iter()
+        .find(|element| element.visual() == Visual::Image)
+        .expect("image element")
+        .rect();
+    let frame = host.read_frame(MAIN).expect("frame");
+    assert_eq!(
+        frame.pixel(
+            (rect.x + rect.width / 2.0) as u32,
+            (rect.y + rect.height / 2.0) as u32
+        ),
+        Some([0, 0, 255, 255]),
+        "the WIC-decoded red image paints through the GPU"
+    );
+    let tree = host.accessibility_tree(MAIN).expect("accessibility tree");
+    let node = tree
+        .find_name("Decoded probe")
+        .expect("the alt text reaches UIA");
+    assert_eq!(
+        node.control_type(),
+        zenui_windows::accessibility::ControlType::Image
+    );
+}

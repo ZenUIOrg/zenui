@@ -37,6 +37,8 @@ host.set_direction(Direction::Rtl);
 
 ## 文本对齐
 
+图像 class 的 `object-start`/`object-end` 同样按环境方向解析水平放置，`object-left`/`object-right` 保持物理边；fit 与垂直放置不随方向改变（[图像](图像.md)）。
+
 文本 class 提供 `text-start`、`text-left`、`text-center`、`text-right`、`text-end`。`text-start`/`text-end` 按环境方向解析：LTR 中分别是左/右，RTL 中分别是右/左；`text-left`/`text-right` 始终是物理边。未声明时的默认对齐等于 `text-start`。
 
 方向只决定文本行在文本盒内的对齐边；文本自身的 bidi 顺序、字形整形与断行仍由 Parley 处理，阿拉伯文/希伯来文与混排文本不会因为界面方向被重新排序。`ResolvedStyle::text_align()` 报告场景解析后的物理对齐。截断与行数限制在两种方向下使用同一份行几何：省略号跟随最后一条可见行的视觉末端，caret 与 UIA 偏移仍按源文本字符计算；完整映射见[文本排版参考](文本排版参考.md)。
@@ -75,6 +77,7 @@ assert_eq!(
 
 - `crates/render/tests/scene/layout.rs`：LTR/RTL 行顺序、`self-start`/`self-end`、文本 start/end 与物理 left/right、滚动条侧、镜像标记、方向切换的全量重排、锚点六种 side 与对齐。
 - `crates/render/tests/scene/icons.rs` 与 `crates/render/tests/gpu.rs`：带 `mirror-rtl` 的方向性图标翻转放置点与像素，未标记图标不镜像。
+- `crates/render/tests/scene/images.rs`：`object-start`/`object-end` 在 LTR/RTL 中落到相反物理边，`object-left`/`object-right` 不翻转。
 - `crates/render/src/scene/placement.rs`：逻辑 side/align 的单元测试。
 - `crates/test/tests/test_host/scene.rs`：测试宿主切换方向后场景与滚动条镜像。
 - `crates/windows/src/host/tests/preferences.rs`：语言 ID 到方向的映射，注入方向的隐藏宿主场景与运行时切换。

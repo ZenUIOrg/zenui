@@ -240,6 +240,22 @@ pub(crate) fn icon_style() -> Style {
     }
 }
 
+/// `image` 的默认样式：按内容固有像素尺寸（一个图像像素一个逻辑点）布局。
+///
+/// 没有可解析内容时调用方传入 64×64 的占位尺寸；`w-*`、`h-*`、`style:width`
+/// 与 `style:height` 可以在声明合并时覆盖任一轴。不适配的图像不随 flex
+/// 收缩：内容盒由声明决定，fit 只改变绘制。
+pub(crate) fn image_style(width: f32, height: f32) -> Style {
+    Style {
+        size: TaffySize {
+            width: length(width),
+            height: length(height),
+        },
+        flex_shrink: 0.0,
+        ..Style::default()
+    }
+}
+
 /// `text-input` 的默认样式。
 pub(crate) fn input_style() -> Style {
     Style {

@@ -710,9 +710,10 @@ impl TreeBuilder<'_> {
             self.push_children(element, parent);
             return;
         }
-        // 装饰图标不产生可访问节点：没有名称、动作或显式角色的图标只是视觉
-        // 细节。`label` 把图标提升为 Image，动作或显式角色同样保留节点。
-        if is_decorative_icon(element) {
+        // 装饰图标与图像不产生可访问节点：没有名称、替代文本、动作或显式
+        // 角色的内容叶只是视觉细节。`label` 或 `alt` 把叶提升为 Image，
+        // 动作或显式角色同样保留节点。
+        if is_decorative_content(element) {
             return;
         }
         let id = element.id();
@@ -805,11 +806,16 @@ impl TreeBuilder<'_> {
     }
 }
 
-/// 纯装饰图标是否应跳过：没有动作、没有非空名称，也没有除展示之外的显式角色。
-fn is_decorative_icon(element: &SnapshotElement) -> bool {
-    element.tag() == "icon"
+/// 纯装饰内容叶是否应跳过：没有动作、没有非空名称或替代文本，也没有除
+/// 展示之外的显式角色。`alt=""` 与 `role="presentation"` 是显式装饰标记。
+fn is_decorative_content(element: &SnapshotElement) -> bool {
+    matches!(element.tag(), "icon" | "image")
         && element.semantics().actions().is_empty()
         && element.label().is_none_or(|label| label.trim().is_empty())
+        && element
+            .attr("alt")
+            .and_then(SnapshotAttr::as_text)
+            .is_none_or(|alt| alt.trim().is_empty())
         && matches!(element.semantics().role(), None | Some(Role::Presentation))
 }
 
@@ -827,7 +833,19 @@ fn accessible_name(element: &SnapshotElement) -> String {
             return label.to_owned();
         }
     }
-    element.text().trim().to_owned()
+    let text = element.text();
+    let text = text.trim();
+    if !text.is_empty() {
+        return text.to_owned();
+    }
+    // 图像的 Name 优先来自 `label`，其次是替代文本 `alt`；两者都不存在时
+    // 节点通常已被装饰规则跳过。
+    element
+        .attr("alt")
+        .and_then(SnapshotAttr::as_text)
+        .map(str::trim)
+        .unwrap_or_default()
+        .to_owned()
 }
 
 /// 元素的控制类型：显式类型化角色优先，intrinsic 标签提供默认值。
@@ -844,7 +862,7 @@ fn intrinsic_control_type(tag: &str) -> ControlType {
         "button" => ControlType::Button,
         "checkbox" => ControlType::CheckBox,
         "text-input" => ControlType::Edit,
-        "icon" => ControlType::Image,
+        "icon" | "image" => ControlType::Image,
         "text" => ControlType::Text,
         "form" | "view" | "overlay" => ControlType::Group,
         _ => ControlType::Custom,
@@ -952,6 +970,7 @@ mod tests {
             ("checkbox", ControlType::CheckBox),
             ("text-input", ControlType::Edit),
             ("icon", ControlType::Image),
+            ("image", ControlType::Image),
             ("text", ControlType::Text),
             ("form", ControlType::Group),
             ("view", ControlType::Group),

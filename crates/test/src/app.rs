@@ -308,6 +308,7 @@ impl TestApp {
         let env = SceneEnv::default()
             .with_direction(self.host.direction())
             .with_icons(self.host.icons().clone())
+            .with_images(self.host.images().clone())
             .with_scroll_offset(scroll)
             .with_scroll_offsets(container_offsets)
             .with_text_scale_percent(preferences.text_scale_percent())
