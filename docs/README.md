@@ -91,6 +91,7 @@
 - [性能门禁](internals/性能门禁.md)：固定负载、基线文件、计数上限与时间噪声预算。
 - [测试架构](internals/测试架构.md)：测试金字塔、按层 target 预算、串行规则与证据边界。
 - [UIA client harness 与人工矩阵](internals/UIA客户端harness.md)：隐藏窗口的树、属性、pattern 与事件断言，组件新增 UIA 行的步骤，以及人工 Narrator/Inspect 矩阵和证据边界。
+- [Gallery 与黄金回归](internals/gallery与黄金回归.md)：验证页面、确定性离屏绘制记录矩阵、黄金更新、量化与证据边界。
 - [Fuzz 与 property 测试](internals/fuzz与property测试.md)：确定性 harness 的输入面、语料、seed 复现、最小化与冒烟预算。
 - [验证重点](internals/验证重点.md)：目标模型落地时需要验证的关键语义。
 - [门禁覆盖](internals/门禁覆盖.md)：正确性、性能、文档与 ADR 门禁到测试/页面的映射。

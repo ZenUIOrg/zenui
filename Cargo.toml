@@ -16,6 +16,7 @@ members = [
     "crates/test-support",
     "crates/windows",
     "crates/demo",
+    "crates/gallery",
     "crates/perf",
     "crates/platform-tests",
     "crates/conformance",

@@ -6,3 +6,5 @@
 # the compared text without any source change.
 * text=auto eol=lf
 *.trace text eol=lf
+# The gallery compares paint-record goldens byte for byte; keep them LF too.
+crates/gallery/goldens/*.golden text eol=lf
