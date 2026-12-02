@@ -74,6 +74,11 @@ pub const TEST_LAYERS: &[TestLayer] = &[
         rationale: "场景几何、放置与滚动各自可成目标，GPU 与参考探针同层；GPU 目标必须串行。",
     },
     TestLayer {
+        name: "property",
+        limit: 1,
+        rationale: "确定性 fuzz/property harness 用固定种子与语料覆盖 class 词表、语义词汇、overlay 放置、滚动几何与命中路径；CPU-only，失败可最小化复现。",
+    },
+    TestLayer {
         name: "ui",
         limit: 4,
         rationale: "组件公共 API 经 facade 的 `zenui::ui` 与宏根验证；每个组件族可有独立目标。",
@@ -161,6 +166,11 @@ pub const TEST_TARGETS: &[TestTarget] = &[
         package: "zenui-test",
         target: "test_host",
         layer: "sdk",
+    },
+    TestTarget {
+        package: "zenui-test-support",
+        target: "property",
+        layer: "property",
     },
     TestTarget {
         package: "zenui-windows",

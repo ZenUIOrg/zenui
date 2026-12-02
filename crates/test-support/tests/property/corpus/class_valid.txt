@@ -1,0 +1,35 @@
+# 合法 class 字面量；每行是一个完整输入，空白与制表符原样保留。
+flex-row items-center justify-between gap-2 p-4
+flex-col flex-wrap w-full h-full
+overflow-hidden overflow-x-auto scrollbar-thin
+relative absolute static z-raised
+aspect-square aspect-video flex-1
+self-start self-center self-end self-stretch
+text-start text-left text-center text-right text-end mirror-rtl
+text-xs text-sm text-base text-lg text-xl text-2xl
+font-normal font-medium font-semibold font-bold
+leading-tight leading-normal leading-relaxed leading-loose
+bg-surface bg-control bg-control-hover bg-control-pressed
+bg-accent bg-accent-hover bg-accent-pressed bg-danger bg-danger-hover
+text-default text-muted text-inverse text-disabled
+border border-0 border-2 border-solid border-none border-default border-accent
+outline outline-0 outline-2 outline-default outline-accent outline-ring outline-ring-border
+ring ring-0 ring-2 ring-border
+rounded-none rounded-sm rounded-md rounded-lg rounded-xl rounded-full
+opacity-25 opacity-50 opacity-75 opacity-100
+stroke stroke-0 stroke-2 scrollbar-auto scrollbar-none
+border-t border-r-0 border-b-2 border-l-2
+px-2 py-3 pt-4 pr-6 pb-8 pl-10 p-0 gap-6
+w-4 h-6 min-w-4 min-h-6 max-w-8 max-h-12
+inset-x-2 inset-y-4 inset-0 top-1 right-2 bottom-3 left-4
+outline-offset-2 ring-offset-1 outline-radius-md outline-radius-full
+cursor-default cursor-text cursor-pointer cursor-grab cursor-grabbing
+cursor-col-resize cursor-row-resize cursor-not-allowed
+hover:bg-accent active:bg-control-pressed focus-visible:ring checked:bg-accent
+disabled:text-disabled dark:bg-surface drag-over:bg-accent selected:bg-accent open:bg-surface
+highlighted:bg-control placeholder:text-muted read-only:bg-control
+indeterminate:bg-control invalid:outline-accent aria-pressed:bg-control focus:outline-accent
+z-base z-raised z-sticky z-overlay z-modal z-toast z-tooltip
+w-full	h-full  gap-4
+flex-row　items-center　gap-2
+ hover:bg-accent-hover

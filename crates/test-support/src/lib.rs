@@ -22,4 +22,5 @@ extern crate zenui_runtime as zenui;
 /// 上游声明见 `assets/Tuffy-LICENSE.txt`。
 pub const TUFFY: &[u8] = include_bytes!("../assets/Tuffy.ttf");
 
+pub mod fuzz;
 pub mod oracle;

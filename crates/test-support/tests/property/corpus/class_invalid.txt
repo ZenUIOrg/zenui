@@ -1,0 +1,17 @@
+# 每个输入至少包含一个坏 token；合法 token 混排时错误仍逐项报告。
+w-full nope
+hover:flex-row
+hover:bg-accent:focus
+p-5
+m-4
+border-x-2
+outline-radius-2xl
+aspect-4-3
+ring-3
+w-5
+hover:
+:bg-accent
+text-
+w-full  中文  p-4
+flex-row broken items-center missing
+nope nope

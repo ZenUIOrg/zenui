@@ -1,0 +1,11 @@
+# 滚动几何用例；格式见 scroll.rs 的 Case::decode。
+viewport=400x300 container=200x150 content=500x700 overflow_x=auto overflow_y=auto requested=40,60
+viewport=400x300 container=200x150 content=100x80 overflow_x=auto overflow_y=auto requested=40,60
+viewport=400x300 container=200x150 content=500x700 overflow_x=hidden overflow_y=auto requested=-5,1000
+viewport=400x300 container=200x150 content=500x700 overflow_x=auto overflow_y=hidden requested=1000,-5
+viewport=400x300 container=200x150 content=500x700 overflow_x=hidden overflow_y=hidden requested=40,60
+viewport=400x300 container=0x0 content=100x100 overflow_x=scroll overflow_y=scroll requested=7,9
+viewport=0x0 container=200x150 content=500x700 overflow_x=auto overflow_y=auto requested=10,20
+viewport=400x300 container=200x150 content=500x700 overflow_x=scroll overflow_y=auto requested=-2147483648,2147483647
+viewport=400x300 container=400x300 content=0x0 overflow_x=auto overflow_y=auto requested=0,0
+viewport=400x300 container=200x150 content=500x700 overflow_x=visible overflow_y=auto requested=20,30
