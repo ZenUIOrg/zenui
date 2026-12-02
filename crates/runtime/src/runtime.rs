@@ -27,7 +27,7 @@ use crate::context::{self, ContextFault, DepKey, Phase, with_state};
 use crate::dispatch::{DispatchError, NodeOperation};
 use crate::menu::{
     CommandError, CommandEvent, CommandHandler, CommandSource, MenuCommand, MenuCommandState,
-    MenuSpec, MenuStateError, MenuStateHandler,
+    MenuSpec, MenuStateError, MenuStateHandler, TextMenuCommand,
 };
 use crate::node::{
     AttrListId, AuxHandles, BindingList, BindingListId, BindingPart, BindingPatchLog,
@@ -93,6 +93,7 @@ mod state;
 mod task;
 mod text;
 mod text_nav;
+mod text_pointer;
 mod tray;
 mod turn;
 mod window;
@@ -100,6 +101,7 @@ mod window;
 pub(crate) use state::{drain_disposals, observe_store_commits};
 
 pub use context_menu::{ContextMenuError, ContextMenuReport, NodeContextMenuRequest};
+pub use text_pointer::{TextKeyHint, TextPressHint};
 
 /// 类型化载荷；后续切片的键盘、菜单等 intent 在此扩展。
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -116,10 +118,10 @@ pub enum IntentPayload {
     /// 激活一个窗口目标或应用自身；runtime 只校验目标仍然可用，原生激活
     /// 由宿主执行。
     Activate,
-    /// 指针按下；宿主已算好 text-input 的字符偏移。
+    /// 指针按下；宿主已算好 text-input 的字符偏移与词/行区间。
     Press {
-        /// 指针位置对应的字符偏移；不在文本上时为 `None`。
-        caret: Option<usize>,
+        /// 按下位置与多击选择提示；不在文本上时各字段为空。
+        hint: TextPressHint,
     },
     /// 一次键盘按下；目标可以是节点或窗口根。
     ///
@@ -135,11 +137,11 @@ pub enum IntentPayload {
         modifiers: Modifiers,
         /// 是否为按住产生的重复事件；处理器可据此跳过重复动作。
         repeat: bool,
-        /// 宿主按场景 caret 几何算好的视觉行导航目标（字符偏移）。
+        /// 宿主按场景 caret 与分词几何算好的移动/删除提示。
         ///
-        /// 只有多行输入的 Home/End 与 Up/Down/PageUp/PageDown 默认读取它；
-        /// runtime 不依赖 renderer，单行与没有几何的调用保持 `None`。
-        caret: Option<usize>,
+        /// 只有文本输入的默认动作读取它；runtime 不依赖 renderer，没有
+        /// 几何的调用保持空提示，词级操作退回字素边界。
+        hint: TextKeyHint,
     },
     /// 一次节点上下文菜单请求；位置缺失表示键盘调用。
     ContextMenu {

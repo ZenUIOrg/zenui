@@ -518,3 +518,58 @@ fn rtl_line_edges_follow_the_direction() {
     let end_x = element.caret_at_value(end).expect("end caret").x;
     assert!(home_x > end_x, "RTL start is the visual right edge");
 }
+
+#[test]
+fn word_boundaries_follow_the_scene_segmentation_for_latin_and_cjk() {
+    let input = Input::new("Hello world 你好世界")
+        .caret(8)
+        .focused()
+        .node(2);
+    let snapshot = snapshot(page(input), Some(node(2)));
+    let scene = scene_of(&snapshot);
+
+    // 拉丁词按空白切分；空白本身不是停止点。
+    assert_eq!(scene.word_range(node(2), 2), Some((0, 5)));
+    assert_eq!(scene.word_range(node(2), 8), Some((6, 11)));
+    assert_eq!(scene.word_before(node(2), 8), Some(6));
+    assert_eq!(scene.word_after(node(2), 8), Some(11));
+    assert_eq!(
+        scene.word_after(node(2), 11),
+        Some(14),
+        "Ctrl+Right from a word end skips the whitespace"
+    );
+    assert_eq!(scene.word_before(node(2), 6), Some(0));
+    assert_eq!(scene.word_before(node(2), 0), None);
+    assert_eq!(scene.word_after(node(2), 16), None);
+
+    // 中文使用同一份分词语料：编译词典把四个字切成两个词。
+    assert_eq!(scene.word_range(node(2), 12), Some((12, 14)));
+    assert_eq!(scene.word_range(node(2), 15), Some((14, 16)));
+    assert_eq!(scene.word_before(node(2), 14), Some(12));
+    assert_eq!(scene.word_after(node(2), 14), Some(16));
+    assert_eq!(
+        scene.word_range(node(2), 16),
+        Some((14, 16)),
+        "the document end selects the last word"
+    );
+}
+
+#[test]
+fn triple_click_line_ranges_follow_visual_lines_and_exclude_the_newline() {
+    let input = Input::new("ab\ncd\nef")
+        .attr("multiline", SnapshotValue::Bool(true))
+        .attr("rows", SnapshotValue::Text(String::from("3")))
+        .focused()
+        .node(2);
+    let snapshot = snapshot(page(input), Some(node(2)));
+    let scene = scene_of(&snapshot);
+
+    assert_eq!(scene.line_range(node(2), 1), Some((0, 2)));
+    assert_eq!(
+        scene.line_range(node(2), 2),
+        Some((0, 2)),
+        "the newline end belongs to the first visual line"
+    );
+    assert_eq!(scene.line_range(node(2), 4), Some((3, 5)));
+    assert_eq!(scene.line_range(node(2), 7), Some((6, 8)));
+}

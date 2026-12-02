@@ -73,6 +73,105 @@ impl Line {
 }
 
 impl Scene {
+    /// 包含 `caret` 的词区间（值字符偏移，半开）。
+    ///
+    /// 词区间来自整形所用的分词语料：应用词典存在时按词典切分中文等复杂
+    /// 脚本。caret 落在词首时选择该词；落在词间空白时选择下一个词；
+    /// 落在文档末尾时选择最后一个词。空值、占位符或没有词时返回 `None`。
+    pub fn word_range(&self, node: NodeId, caret: usize) -> Option<(usize, usize)> {
+        let ranges = self.word_ranges(node)?;
+        let length = ranges.last()?.1;
+        let caret = caret.min(length);
+        if let Some(range) = ranges
+            .iter()
+            .find(|(start, end)| *start <= caret && caret < *end)
+        {
+            return Some(*range);
+        }
+        if let Some(range) = ranges.iter().find(|(start, _)| *start >= caret) {
+            return Some(*range);
+        }
+        ranges.last().copied()
+    }
+
+    /// 光标前一个词起点；已在文档开头且不在词内时返回 `None`。
+    ///
+    /// caret 位于词内（含词尾）时返回该词起点，位于词首或词间空白时返回
+    /// 前一个词的起点。
+    pub fn word_before(&self, node: NodeId, caret: usize) -> Option<usize> {
+        let ranges = self.word_ranges(node)?;
+        let length = ranges.last()?.1;
+        let caret = caret.min(length);
+        if let Some((start, _)) = ranges
+            .iter()
+            .find(|(start, end)| *start < caret && caret <= *end)
+        {
+            return Some(*start);
+        }
+        ranges
+            .iter()
+            .rev()
+            .find(|(start, _)| *start < caret)
+            .map(|(start, _)| *start)
+    }
+
+    /// 光标后一个词的终点；已在文档末尾时返回 `None`。
+    ///
+    /// caret 位于词内时返回该词终点；位于词尾或词间空白时返回下一个词的
+    /// 终点，因此 Ctrl+Right 会跨过空白。
+    pub fn word_after(&self, node: NodeId, caret: usize) -> Option<usize> {
+        let ranges = self.word_ranges(node)?;
+        let length = ranges.last()?.1;
+        let caret = caret.min(length);
+        if let Some((_, end)) = ranges
+            .iter()
+            .find(|(start, end)| *start <= caret && caret < *end)
+        {
+            return Some(*end);
+        }
+        ranges
+            .iter()
+            .find(|(start, _)| *start > caret)
+            .map(|(_, end)| *end)
+    }
+
+    /// 包含 `caret` 的视觉行区间（值字符偏移，半开）。
+    ///
+    /// 行由与绘制、命中、UIA 相同的 caret stops 按行顶分组；软换行与硬
+    /// 换行都产生新的视觉行。区间不含行尾的硬换行字符（它属于换行前的
+    /// caret 位置，但三击选行只选择可见文本）。空值或占位符返回 `None`。
+    pub fn line_range(&self, node: NodeId, caret: usize) -> Option<(usize, usize)> {
+        let element = self.node(node)?;
+        let stops = element.caret_stops.as_ref()?;
+        if stops.is_empty() {
+            return None;
+        }
+        let caret = caret.min(stops.iter().map(|stop| stop.value_index).max()?);
+        let current = stops
+            .iter()
+            .filter(|stop| stop.value_index == caret)
+            .min_by(|left, right| left.caret.x.total_cmp(&right.caret.x))
+            .or_else(|| {
+                stops.iter().min_by(|left, right| {
+                    left.value_index
+                        .abs_diff(caret)
+                        .cmp(&right.value_index.abs_diff(caret))
+                })
+            })?;
+        let y = current.caret.y;
+        let (start, end) = stops
+            .iter()
+            .filter(|stop| (stop.caret.y - y).abs() <= 0.5)
+            .fold((usize::MAX, 0usize), |(start, end), stop| {
+                (start.min(stop.value_index), end.max(stop.value_index))
+            });
+        (start < end).then_some((start, end))
+    }
+
+    fn word_ranges(&self, node: NodeId) -> Option<&[(usize, usize)]> {
+        self.node(node)?.word_ranges.as_deref()
+    }
+
     /// 文本输入从 `caret` 出发按视觉行移动的目标值偏移。
     ///
     /// 目标不存在（第一行上移、最后一行下移、空行端点已重合）时返回

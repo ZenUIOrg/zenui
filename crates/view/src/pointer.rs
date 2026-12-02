@@ -586,6 +586,7 @@ pub struct PointerInput {
     time: Duration,
     hit_path: Option<HitPath>,
     window: Option<crate::WindowTarget>,
+    caret: Option<usize>,
 }
 
 impl PointerInput {
@@ -609,6 +610,7 @@ impl PointerInput {
             time: Duration::ZERO,
             hit_path: None,
             window: None,
+            caret: None,
         }
     }
 
@@ -662,10 +664,24 @@ impl PointerInput {
         self
     }
 
+    /// 设置宿主按已提交场景算出的字符偏移。
+    ///
+    /// 只用于按住指针拖选文本：runtime 在按下进入文本输入后保存 anchor，
+    /// 后续移动按这个偏移扩展 selection。其它指针输入省略它。
+    pub const fn with_caret(mut self, caret: Option<usize>) -> Self {
+        self.caret = caret;
+        self
+    }
+
     /// 设置主指针标志。
     pub const fn with_primary(mut self, primary: bool) -> Self {
         self.primary = primary;
         self
+    }
+
+    /// 宿主算出的拖选字符偏移；不在文本拖选中时为空。
+    pub const fn caret(&self) -> Option<usize> {
+        self.caret
     }
 
     /// 事件类别。

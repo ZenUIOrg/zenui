@@ -125,6 +125,95 @@ impl Runtime {
         state.catalog.get(window.key)?.context_menu.clone()
     }
 
+    /// 构建一个文本输入的编辑菜单。
+    ///
+    /// 菜单项使用 [`TextMenuCommand`] 的稳定 id；宿主或组件展示后把选择
+    /// 交给 [`Runtime::text_menu_command`]（撤销、重做、全选）或宿主自己的
+    /// 剪贴板能力（剪切、复制、粘贴）。启用状态来自已提交的编辑器状态：
+    /// 只读输入禁用撤销/重做/剪切/粘贴；密码输入禁用剪切/复制以保护明文；
+    /// 空 selection 禁用剪切/复制，空值禁用全选。
+    ///
+    /// # Errors
+    ///
+    /// 目标不是仍挂载的文本输入时返回 [`DispatchError::WrongKind`]；自身
+    /// 或祖先禁用时返回 [`DispatchError::Rejected`]。
+    pub fn text_menu(&self, node: NodeId) -> Result<MenuSpec, DispatchError> {
+        let state = self.state.borrow();
+        let element = state.element_for_node(node)?;
+        if state.element_tag(element) != "text-input" {
+            return Err(DispatchError::WrongKind {
+                node,
+                operation: NodeOperation::ContextMenu,
+            });
+        }
+        if state.element_effectively_disabled(element) {
+            return Err(DispatchError::Rejected {
+                node,
+                operation: NodeOperation::ContextMenu,
+                reason: "disabled text inputs have no edit menu",
+            });
+        }
+        let LocalState::TextInput(editor) = state.element_local(element) else {
+            return Err(DispatchError::WrongKind {
+                node,
+                operation: NodeOperation::ContextMenu,
+            });
+        };
+        let read_only = editor.config.read_only;
+        let password = state
+            .element_attr_bool(element, "password")
+            .unwrap_or(false);
+        let has_selection = editor.selection.is_some_and(|(start, end)| start != end);
+        let command = |command: TextMenuCommand, enabled: bool| {
+            MenuCommand::new(command.id(), command.label()).enabled(enabled)
+        };
+        Ok(MenuSpec::new()
+            .item(command(
+                TextMenuCommand::Undo,
+                !read_only && editor.history.can_undo(),
+            ))
+            .item(command(
+                TextMenuCommand::Redo,
+                !read_only && editor.history.can_redo(),
+            ))
+            .separator()
+            .item(command(
+                TextMenuCommand::Cut,
+                !read_only && !password && has_selection,
+            ))
+            .item(command(TextMenuCommand::Copy, !password && has_selection))
+            .item(command(TextMenuCommand::Paste, !read_only))
+            .separator()
+            .item(command(
+                TextMenuCommand::SelectAll,
+                !editor.value.is_empty(),
+            )))
+    }
+
+    /// 运行一个内建文本菜单命令。
+    ///
+    /// 撤销、重做与全选与直接原语完全一致；剪切、复制、粘贴是宿主剪贴板
+    /// 能力，runtime 返回 [`DispatchError::Rejected`]。菜单展示方应先按
+    /// [`Runtime::text_menu`] 的启用状态过滤，本入口仍独立校验目标。
+    pub fn text_menu_command(
+        &mut self,
+        node: NodeId,
+        command: TextMenuCommand,
+    ) -> Result<TurnReport, DispatchError> {
+        match command {
+            TextMenuCommand::Undo => self.undo_node(node),
+            TextMenuCommand::Redo => self.redo_node(node),
+            TextMenuCommand::SelectAll => self.select_all_node(node),
+            TextMenuCommand::Cut | TextMenuCommand::Copy | TextMenuCommand::Paste => {
+                Err(DispatchError::Rejected {
+                    node,
+                    operation: NodeOperation::ContextMenu,
+                    reason: "clipboard commands are host capabilities",
+                })
+            }
+        }
+    }
+
     /// 在只读作用域内求值窗口的菜单状态回调。
     ///
     /// 没有注册回调时返回 `Ok(None)`，宿主使用命令的声明默认状态。回调内的

@@ -334,6 +334,51 @@ impl ShapedText {
         caret_at_byte(&self.layout, origin, self.byte_of_source(source_char))
     }
 
+    /// 整形文本中的词区间（源字符偏移，半开）。
+    ///
+    /// Parley 的分词来自同一份分词语料：应用通过 `TextAssets` 提供词典时，
+    /// 中文等复杂脚本按词典切词；未提供时使用编译进二进制的 ICU4X 词典。
+    /// 区间按逻辑顺序给出，已折叠到可见前缀——截断后的隐藏后缀不产生词。
+    /// 分隔空白与硬换行不属于任何词，因此 Ctrl+Left/Right 会跨过它们落到
+    /// 相邻词；双击选择也不会把行尾空白算进词内。
+    pub(crate) fn word_ranges(&self) -> Vec<(usize, usize)> {
+        let mut clusters: Vec<(usize, usize, bool, bool)> = Vec::new();
+        for line in self.layout.lines() {
+            for run in line.runs() {
+                for cluster in run.clusters() {
+                    let range = cluster.text_range();
+                    let start = self.shaped_text[..range.start].chars().count();
+                    let end = self.shaped_text[..range.end].chars().count();
+                    clusters.push((
+                        start.min(self.visible),
+                        end.min(self.visible),
+                        cluster.is_word_boundary(),
+                        cluster.is_space_or_nbsp() || cluster.is_hard_line_break(),
+                    ));
+                }
+            }
+        }
+        // 行与 run 的遍历顺序不承诺逻辑顺序；按源字符偏移排序后，词尾就是
+        // 下一条边界或空白簇的起点。
+        clusters.sort_unstable_by_key(|cluster| cluster.0);
+        clusters.dedup_by_key(|cluster| cluster.0);
+        let mut ranges = Vec::new();
+        for (index, cluster) in clusters.iter().enumerate() {
+            let (start, _, boundary, separator) = *cluster;
+            if !boundary || separator {
+                continue;
+            }
+            let end = clusters[index + 1..]
+                .iter()
+                .find(|next| next.2 || next.3)
+                .map_or(self.visible, |next| next.0);
+            if start < end {
+                ranges.push((start, end));
+            }
+        }
+        ranges
+    }
+
     /// 源文本每个字符边界（含两端）的 caret，索引是源字符偏移。
     pub(crate) fn caret_stops(&self, origin: Point) -> Vec<(usize, Rect)> {
         // 先一次收集整形文本的字节边界；隐藏索引直接复用可见前缀末尾的边界，

@@ -115,6 +115,10 @@ trybuild = "1.0"
 icu_provider = { version = "2.3.0", default-features = false }
 icu_segmenter = { version = "~2.3.0", default-features = false, features = ["compiled_data"] }
 
+# 编辑器的字素边界：Backspace/Delete 与左右移动按扩展 grapheme 集群，
+# 不切开代理对、组合字符或 ZWJ emoji。词边界仍由场景的分词语料提供。
+unicode-segmentation = "1"
+
 # 共享 lint 只放所有成员都适用的规则。`unsafe_code` 与 unsafe 块相关规则
 # 不在这里：`zenui-windows` 是唯一允许 unsafe 的 crate，其安全策略由 crate
 # 自身属性声明，避免 workspace 继承覆盖本地策略或产生冲突。

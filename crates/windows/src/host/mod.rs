@@ -460,6 +460,8 @@ struct WindowHost {
     pointer_type: zenui_runtime::PointerType,
     hovered: Option<NodeId>,
     pressed: Option<NodeId>,
+    /// 正在拖选的文本输入；按下文本输入时建立，抬起/取消时清除。
+    text_drag: Option<NodeId>,
     /// 最近一次应用的光标；隐藏、关闭与瞬态清理时回到默认。
     cursor: Cursor,
     release_capture: bool,

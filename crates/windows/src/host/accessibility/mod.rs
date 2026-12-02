@@ -525,7 +525,10 @@ impl AccessibleNode {
     }
 
     /// 文本输入的选区与场景几何；只有 `text-input` 节点有值。
-    pub(crate) const fn text_geometry(&self) -> Option<&TextGeometry> {
+    ///
+    /// 这是 UIA `TextPattern` 读取的同一份几何：caret、selection 与
+    /// selection 矩形都来自已提交场景，宿主与测试不保留第二份位置。
+    pub const fn text_geometry(&self) -> Option<&TextGeometry> {
         self.text.as_ref()
     }
 

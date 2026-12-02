@@ -125,6 +125,9 @@ pub struct SceneElement {
     cursor: Cursor,
     text: Vec<TextRun>,
     caret_stops: Option<Vec<CaretStop>>,
+    /// 显示映射下的词区间（值字符偏移，半开、按逻辑顺序）。空白与硬换行
+    /// 不属于任何词；截断后的隐藏后缀不产生词。非文本输入或空值时为 `None`。
+    word_ranges: Option<Box<[(usize, usize)]>>,
     placement: Option<ResolvedPlacement>,
     icon: Option<IconElement>,
     image: Option<ImageElement>,

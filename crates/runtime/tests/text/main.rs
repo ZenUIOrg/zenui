@@ -10,3 +10,5 @@ mod ime;
 mod multiline;
 mod text_edit;
 mod text_history;
+mod text_menu;
+mod word_interactions;

@@ -5,7 +5,9 @@
 
 use zenui::presentation::{NodeId, PresentationSnapshot};
 use zenui::view::{Code, Key};
-use zenui::{CommandSource, Intent, Modifiers, RowWindow, TurnReport, WindowCtx};
+use zenui::{
+    CommandSource, Intent, Modifiers, RowWindow, TextKeyHint, TextPressHint, TurnReport, WindowCtx,
+};
 use zenui_host::{ClipboardProvider, multiline_text, single_line_text};
 use zenui_render::{CaretMotion, Point, Scene};
 
@@ -89,11 +91,37 @@ impl<'a> TestWindow<'a> {
     ///
     /// click 由 runtime 在 pointerup 后合成，与真实宿主走同一路径。
     pub fn click_at(&mut self, x: f32, y: f32) -> Result<TurnReport, TestError> {
-        let node = {
+        self.click_at_with(x, y, Modifiers::default())
+    }
+
+    /// 带修饰键的点击；`Shift` 在文本输入已聚焦时扩展 selection。
+    ///
+    /// 与真实宿主相同：按下时从已提交场景算好 caret、词区间与视觉行区间，
+    /// 抬起后的 click 合成按点击次数选择词或行。
+    pub fn click_at_with(
+        &mut self,
+        x: f32,
+        y: f32,
+        modifiers: Modifiers,
+    ) -> Result<TurnReport, TestError> {
+        let hit = {
             let scene = self.app.scene_for(self.window_ctx())?;
-            scene.hit_test(Point::new(x, y))
+            let point = Point::new(x, y);
+            scene.hit_test(point).map(|node| {
+                let caret = scene
+                    .node(node)
+                    .and_then(|element| element.caret_index(point));
+                (
+                    node,
+                    TextPressHint::new(
+                        caret,
+                        caret.and_then(|caret| scene.word_range(node, caret)),
+                        caret.and_then(|caret| scene.line_range(node, caret)),
+                    ),
+                )
+            })
         };
-        let Some(node) = node else {
+        let Some((node, hint)) = hit else {
             return Err(TestError::NoHit { x, y });
         };
         let path = self.hit_path(x, y)?;
@@ -109,7 +137,7 @@ impl<'a> TestWindow<'a> {
         )?;
         self.app
             .runtime_mut()
-            .dispatch_intent(Intent::press(node, None))?;
+            .dispatch_intent(Intent::press_hinted(node, hint, modifiers))?;
         let report = self.pointer_dispatch(
             zenui::view::PointerEventKind::Up,
             zenui::view::PointerType::Mouse,
@@ -505,8 +533,42 @@ impl<'a> TestWindow<'a> {
     ///
     /// 多行输入的 Home/End、Up/Down 与 PageUp/PageDown 与真实宿主相同：
     /// 测试宿主按场景 caret 几何算出视觉行目标，随 keydown 提示带回运行时。
+    /// `Ctrl+Left/Right` 与 `Ctrl+Backspace/Delete` 的词边界同样来自当前场景
+    /// 的分词语料。
     pub fn key(&mut self, key: Key, modifiers: Modifiers) -> Result<TurnReport, TestError> {
         let snapshot = self.snapshot()?;
+        if modifiers.control()
+            && let Some(node) = snapshot.focus()
+            && let Some(caret) = snapshot
+                .node(node)
+                .and_then(|element| element.edit())
+                .map(|edit| edit.caret())
+        {
+            let hint = {
+                let scene = self.app.scene_for(self.window_ctx())?;
+                match key {
+                    Key::ArrowLeft => scene
+                        .word_before(node, caret)
+                        .map(|target| TextKeyHint::new(Some(target), None)),
+                    Key::ArrowRight => scene
+                        .word_after(node, caret)
+                        .map(|target| TextKeyHint::new(Some(target), None)),
+                    Key::Backspace => scene
+                        .word_before(node, caret)
+                        .map(|start| TextKeyHint::new(None, Some((start, caret)))),
+                    Key::Delete => scene
+                        .word_after(node, caret)
+                        .map(|end| TextKeyHint::new(None, Some((caret, end)))),
+                    _ => None,
+                }
+            };
+            if let Some(hint) = hint {
+                let intent =
+                    Intent::keydown_with_hint(node, key, Code::Other(0), modifiers, false, hint);
+                let report = self.app.runtime_mut().dispatch_intent(intent);
+                return self.finish(report);
+            }
+        }
         if !modifiers.control()
             && let Some(node) = snapshot.focus()
             && let Some(element) = snapshot.node(node)

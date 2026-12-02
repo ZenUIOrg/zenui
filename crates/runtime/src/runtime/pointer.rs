@@ -73,8 +73,29 @@ pub(crate) struct PointerState {
     last_click: Option<LastClick>,
     /// 正在派发的指针；能力命令在这里校验捕获目标。
     active: Option<ActivePointer>,
+    /// 最近一次按下在文本输入上的提示；抬起合成点击时按次数取用，
+    /// 移动时按保存的 anchor 扩展 selection。
+    pub(crate) text_press: Option<TextPress>,
     /// 手势识别状态；与捕获、按压序列共享同一生命周期。
     pub(crate) gesture: GestureState,
+}
+
+/// 一次文本输入按下保存的编辑提示；不进入快照。
+///
+/// `caret` 是按下位置，`anchor` 是这次按下之后的 selection 锚点（Shift
+/// 扩展时保留原 anchor）。`word`/`line` 由宿主按已提交场景算好；拖选把
+/// `dragged` 置位，让抬起时不再用多击区间覆盖拖选结果。
+#[derive(Clone, Copy)]
+pub(crate) struct TextPress {
+    /// 按下序列的指针身份；没有指针序列（直接 Press intent）时为空。
+    pub(crate) pointer_id: Option<u32>,
+    pub(crate) node: NodeId,
+    pub(crate) element: usize,
+    pub(crate) caret: usize,
+    pub(crate) anchor: usize,
+    pub(crate) word: Option<(usize, usize)>,
+    pub(crate) line: Option<(usize, usize)>,
+    pub(crate) dragged: bool,
 }
 
 /// 一次指针捕获；目标与捕获时的几何一起保存。
@@ -235,8 +256,9 @@ impl State {
             self.pointer.sequence = None;
         }
         // 手势随捕获与按压序列取消：End 不再派发，之后的抬起也不能命中
-        // 已经结束的交互。
+        // 已经结束的交互。文本拖选提示与按压序列共享生命周期。
         self.pointer.gesture.clear_tree(tree);
+        self.clear_text_press_in_tree(tree);
     }
 
     /// 一棵树关闭或隐藏时清理它的指针状态；捕获目标不再接收后续事件。
@@ -267,11 +289,30 @@ impl State {
         {
             self.pointer.last_click = None;
         }
+        self.clear_text_press_in_tree(tree);
+    }
+
+    /// 树失焦、隐藏或关闭时丢弃它的文本拖选/多击提示。
+    fn clear_text_press_in_tree(&mut self, tree: TreeSlot) {
+        if self.pointer.text_press.is_some_and(|press| {
+            !self.element_is_current(press.element, press.node)
+                || self.tree_for_element(press.element) == Some(tree)
+        }) {
+            self.pointer.text_press = None;
+        }
     }
 
     /// 当前是否有指针正在派发；捕获能力只在按键序列内可用。
     pub(crate) fn pointer_is_active(&self) -> bool {
         self.pointer.active.is_some()
+    }
+
+    /// 当前按压序列的指针身份；没有进行中的按下时为空。
+    pub(crate) fn sequence_pointer_id(&self) -> Option<u32> {
+        self.pointer
+            .sequence
+            .as_ref()
+            .map(|sequence| sequence.pointer_id)
     }
 
     /// 结算一次捕获能力；目标不在当前按键序列的树内时忽略。
@@ -506,6 +547,10 @@ impl Runtime {
             let _active = ActivePointerGuard;
 
             let writes_before = with_state(State::write_witness);
+            // 拖选会提交 selection 的树 revision；turn 开始时的已提交影子
+            // 是 changed/reveal 的比较基线。
+            let frames = CommittedFrameBaseline::capture();
+            let mut text_drag = false;
             let mut report = TurnReport::default();
             let _phase = self.enter_event_phase();
             // 手势识别只看按下时的目标与之后同一次交互的采样；pointerdown
@@ -545,6 +590,9 @@ impl Runtime {
             match kind {
                 PointerEventKind::Enter | PointerEventKind::Leave => {}
                 PointerEventKind::Down => {
+                    // 新的按下取代上一次的多击/拖选提示；Press intent 在
+                    // 这次 down 之后重新写入。
+                    with_state(|state| state.pointer.text_press = None);
                     if let (Some(node), Some(element)) = (hit_node, target_element) {
                         // 新的按下序列只取代同一指针的旧序列与捕获；并发的
                         // 第二个触点保留第一个指针的捕获与 click 合成状态。
@@ -622,6 +670,12 @@ impl Runtime {
                             &mut report,
                         )?;
                         report.extend_outcome(event.is_consumed(), event.prevents_default());
+                        if !event.prevents_default() && report.is_ok() {
+                            text_drag |= self.extend_text_drag(&input);
+                        }
+                    } else if report.is_ok() {
+                        // 指针离开元素/窗口后仍由捕获或宿主提示维持拖选。
+                        text_drag |= self.extend_text_drag(&input);
                     }
                 }
                 PointerEventKind::Up | PointerEventKind::Cancel => {
@@ -694,6 +748,7 @@ impl Runtime {
                     if kind == PointerEventKind::Up {
                         self.synthesize_pointer_click(
                             &input,
+                            hit_element,
                             up_click,
                             up_dblclick,
                             suppressed,
@@ -715,9 +770,20 @@ impl Runtime {
             }
             with_state(|state| state.phase = Phase::Idle);
             let committed = self.finish_turn_committed(&mut report);
+            // 抬起/取消结束这次文本交互；合成 click 的排队 turn 已经在
+            // finish 的 drain 里取走了多击提示。
+            if matches!(kind, PointerEventKind::Up | PointerEventKind::Cancel) {
+                with_state(|state| state.pointer.text_press = None);
+            }
             let handler_wrote = with_state(State::write_witness) != writes_before;
-            if committed && handler_wrote {
+            let diff = frames.diff_since(Some(tree));
+            if diff.moved || (committed && handler_wrote) {
                 report.mark_changed();
+            }
+            // 拖选的 selection 提交发生在本次 pointer turn 里；宿主据此
+            // 显露拖选活动端（内部滚动容器与页面偏移共用 B05 路径）。
+            if text_drag {
+                report.merge_reveal(diff.reveal);
             }
             Ok(report)
         })
@@ -984,9 +1050,13 @@ impl Runtime {
     }
 
     /// 松开后合成 click/dblclick；计数与目标在同一序列内匹配才派发。
+    ///
+    /// 文本输入即使没有 click/dblclick 处理器也会在抬起时合成点击：多击
+    /// 选择走同一条 click 路由，双击处理器仍可消费事件阻止选择。
     fn synthesize_pointer_click(
         &mut self,
         input: &PointerInput,
+        up_element: Option<usize>,
         up_click: Option<NodeId>,
         up_dblclick: Option<NodeId>,
         suppressed: bool,
@@ -1016,12 +1086,29 @@ impl Runtime {
             },
             _ => (None, false),
         };
-        let Some(target) = target else {
+        // 多击选择的目标：释放仍落在按下元素上，且按下保存了文本提示。
+        // 提示按指针身份校验，第二个触点不会借用第一根手指的多击区间。
+        let text = with_state(|state| {
+            let press = state.pointer.text_press?;
+            if press.pointer_id.is_some_and(|id| id != input.pointer_id()) {
+                return None;
+            }
+            let released = up_element?;
+            state
+                .element_path(released)
+                .contains(&press.element)
+                .then_some(press.node)
+        });
+        let Some(count_node) = target.or(text) else {
             return Ok(());
         };
-        let count = self.next_pointer_click_count(target, sequence.tree, input.position());
+        let count = self.next_pointer_click_count(count_node, sequence.tree, input.position());
         // 只有 dblclick 目标的元素在单击时没有可激活对象；第一次按下不派发。
         if fallback_dbl && count < 2 {
+            return Ok(());
+        }
+        // 没有 click 目标时只有多击文本选择需要一次 click 路由。
+        if target.is_none() && count < 2 {
             return Ok(());
         }
         if !with_state(|state| state.element_is_current(sequence.element, sequence.hit)) {

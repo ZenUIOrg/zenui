@@ -101,6 +101,7 @@ impl Host {
             sample.physical.1 as f32 / scale,
         );
         window.pressed = None;
+        window.text_drag = None;
         // 一次指针按下只属于一个窗口；其它窗口的按压瞬态立即结束。
         self.clear_pressed_except(window.ctx.key());
         window.char_suppression = None;
@@ -144,7 +145,14 @@ impl Host {
         let hit = window.scene.as_ref().and_then(|scene| {
             let node = scene.hit_test(point)?;
             let element = scene.node(node)?;
-            Some((node, element.visual(), element.caret_index(point)))
+            let caret = element.caret_index(point);
+            let word = caret.and_then(|caret| scene.word_range(node, caret));
+            let line = caret.and_then(|caret| scene.line_range(node, caret));
+            Some((
+                node,
+                element.visual(),
+                TextPressHint::new(caret, word, line),
+            ))
         });
         let hit = hit.filter(|(node, _, _)| {
             !self
@@ -152,7 +160,7 @@ impl Host {
                 .node_effectively_disabled(*node)
                 .unwrap_or(true)
         });
-        let Some((node, visual, caret)) = hit else {
+        let Some((node, visual, hint)) = hit else {
             window.hovered = None;
             let report = self
                 .runtime
@@ -166,7 +174,9 @@ impl Host {
         if focus {
             // 按下与 headless 共用 Press Intent：最近可聚焦祖先获得焦点，
             // text-input 使用场景算出的字符偏移放置 caret；禁用目标不会走到这里。
-            let press = self.runtime.dispatch_intent(Intent::press(node, caret));
+            let press =
+                self.runtime
+                    .dispatch_intent(Intent::press_hinted(node, hint, pointer_modifiers()));
             let press_reveal = press
                 .as_ref()
                 .is_ok_and(|report| report.reveal().needs_reveal());
@@ -174,6 +184,9 @@ impl Host {
             ignore_expected_dispatch(press)?;
             if visual == Visual::TextInput {
                 window.reveal_requested |= press_reveal;
+                // 文本输入按下后进入拖选：后续同主键移动按场景 caret
+                // 扩展 selection，抬起/取消清除。
+                window.text_drag = Some(node);
             }
             // 按压目标是路由后的最近 click 元素，而不是命中的内层子节点；
             // 松开时 runtime 按同一目标合成 click。
@@ -214,11 +227,21 @@ impl Host {
             self.refresh_cursor(window);
             return self.drag_scrollbar(window, point);
         }
+        // 拖选的 caret 必须来自最新已提交场景：按下/上一次移动可能已推进
+        // 编辑器位置，而窗口尚未重绘。
+        if window.text_drag.is_some() {
+            self.refresh_input_scene(window)?;
+        }
 
         let input = pointer_input(window, &sample, point);
         let report = self.runtime.dispatch_pointer(input);
+        let reveal = report
+            .as_ref()
+            .is_ok_and(|report| report.reveal().needs_reveal());
         self.surface_turn_report(Some(window.ctx.key()), &report);
         ignore_expected_dispatch(report)?;
+        window.reveal_requested |= reveal;
+        window.paint_requested |= reveal;
 
         let hovered = window
             .scene
@@ -339,6 +362,7 @@ impl Host {
         window.release_capture = true;
         window.paint_requested = true;
         window.pressed = None;
+        window.text_drag = None;
         window.hovered = window
             .scene
             .as_ref()
@@ -379,6 +403,7 @@ impl Host {
         self.surface_turn_report(Some(window.ctx.key()), &report);
         ignore_expected_dispatch(report)?;
         window.pressed = None;
+        window.text_drag = None;
         window.pointer_buttons = PointerButtons::NONE;
         window.release_capture = true;
         window.paint_requested = true;
@@ -1087,6 +1112,21 @@ impl Host {
         if composing {
             return Ok(TurnReport::default());
         }
+        // Ctrl+Left/Right 的词移动与 Ctrl+Backspace/Delete 的词删除使用
+        // 已提交场景的分词语料（应用词典）；提示随 keydown 交给 runtime。
+        if control && let Some(hint) = self.word_key_hint(window, focused, key)? {
+            let report = self.dispatch_key_intent_with_hint(
+                window,
+                host_key(key),
+                code,
+                repeat,
+                modifiers,
+                hint,
+            )?;
+            window.reveal_requested |= report.reveal().needs_reveal();
+            window.paint_requested = true;
+            return Ok(report);
+        }
         if let Some(action) = editor_shortcut(key, control, true, composing) {
             match action {
                 EditorAction::SelectAll => {
@@ -1151,10 +1191,30 @@ impl Host {
         modifiers: Modifiers,
         caret: Option<usize>,
     ) -> Result<TurnReport, HostError> {
+        self.dispatch_key_intent_with_hint(
+            window,
+            key,
+            code,
+            repeat,
+            modifiers,
+            TextKeyHint::new(caret, None),
+        )
+    }
+
+    /// 带词移动/删除提示的 keydown；错误与目标级拒绝的映射同直接 keydown。
+    fn dispatch_key_intent_with_hint(
+        &mut self,
+        window: &WindowHost,
+        key: Key,
+        code: Code,
+        repeat: bool,
+        modifiers: Modifiers,
+        hint: TextKeyHint,
+    ) -> Result<TurnReport, HostError> {
         match self
             .runtime
-            .dispatch_intent(Intent::keydown_window_with_caret(
-                window.ctx, key, code, modifiers, repeat, caret,
+            .dispatch_intent(Intent::keydown_window_with_hint(
+                window.ctx, key, code, modifiers, repeat, hint,
             )) {
             Ok(report) => {
                 self.surface_report(Some(window.ctx.key()), &report);
@@ -1170,6 +1230,61 @@ impl Host {
             ) => Ok(TurnReport::default()),
             Err(error) => Err(HostError::Input(error)),
         }
+    }
+
+    /// Ctrl+Left/Right 与 Ctrl+Backspace/Delete 的已提交场景提示。
+    ///
+    /// 词边界来自整形使用的分词语料；场景尚未就绪、焦点输入没有编辑
+    /// 状态或已在文档端点时返回 `None`，按键退回 runtime 的字素默认。
+    fn word_key_hint(
+        &mut self,
+        window: &mut WindowHost,
+        node: NodeId,
+        key: VIRTUAL_KEY,
+    ) -> Result<Option<TextKeyHint>, HostError> {
+        let backward = key == VK_LEFT || key == VK_BACK;
+        let forward = key == VK_RIGHT || key == VK_DELETE;
+        if !backward && !forward {
+            return Ok(None);
+        }
+        self.refresh_input_scene(window)?;
+        let Some(scene) = window.scene.as_ref() else {
+            return Ok(None);
+        };
+        let Some(caret) = self
+            .runtime
+            .presentation_of(window.ctx)
+            .ok()
+            .and_then(|snapshot| {
+                snapshot
+                    .node(node)
+                    .and_then(|element| element.edit())
+                    .map(|edit| edit.caret())
+            })
+        else {
+            return Ok(None);
+        };
+        let delete = key == VK_BACK || key == VK_DELETE;
+        let hint = if delete {
+            if backward {
+                scene
+                    .word_before(node, caret)
+                    .map(|start| TextKeyHint::new(None, Some((start, caret))))
+            } else {
+                scene
+                    .word_after(node, caret)
+                    .map(|end| TextKeyHint::new(None, Some((caret, end))))
+            }
+        } else if backward {
+            scene
+                .word_before(node, caret)
+                .map(|target| TextKeyHint::new(Some(target), None))
+        } else {
+            scene
+                .word_after(node, caret)
+                .map(|target| TextKeyHint::new(Some(target), None))
+        };
+        Ok(hint)
     }
 
     /// 多行输入的视觉行目标：先把场景推进到最新已提交帧，再按已提交 caret
@@ -1583,6 +1698,10 @@ pub(super) fn pointer_hit_path(
 }
 
 fn pointer_input(window: &WindowHost, sample: &PointerSample, point: Point) -> PointerInput {
+    let caret = (sample.kind == PointerEventKind::Move)
+        .then_some(window.text_drag)
+        .flatten()
+        .and_then(|node| window.scene.as_ref()?.node(node)?.caret_index(point));
     PointerInput::new(
         sample.kind,
         sample.id,
@@ -1593,6 +1712,7 @@ fn pointer_input(window: &WindowHost, sample: &PointerSample, point: Point) -> P
     .with_buttons(sample.buttons)
     .with_pressure(sample.pressure)
     .with_primary(sample.primary)
+    .with_caret(caret)
     .with_modifiers(pointer_modifiers())
     .with_time(window.pointer_time())
     .with_hit_path(pointer_hit_path(window, point))

@@ -545,6 +545,7 @@ impl Emitter<'_> {
         let focused = self.snapshot.focus() == Some(id);
         let mut caret = None;
         let mut caret_stops = None;
+        let mut word_ranges = None;
         if intrinsic == Intrinsic::TextInput && intersects(rect, clip) {
             let (content, width) = content_box(content_rect, layout);
             // 输入自己的滚动偏移只作用于它自己的内容：文本、caret、selection
@@ -585,6 +586,26 @@ impl Emitter<'_> {
                     })
                     .collect(),
             );
+            if !view.placeholder {
+                // 词区间使用与整形相同的显示文本：preedit 偏移按同一映射
+                // 折回值空间，密码掩码保持逐字符对应。
+                let value_chars = element.text_value().unwrap_or_default().chars().count();
+                let mut ranges: Vec<(usize, usize)> = view
+                    .shaped
+                    .word_ranges()
+                    .into_iter()
+                    .map(|(start, end)| {
+                        (
+                            value_index(start, view.preedit, view.composition).min(value_chars),
+                            value_index(end, view.preedit, view.composition).min(value_chars),
+                        )
+                    })
+                    .filter(|(start, end)| start < end)
+                    .collect();
+                ranges.sort_unstable();
+                ranges.dedup();
+                word_ranges = Some(ranges.into_boxed_slice());
+            }
         }
 
         let visual = visual(intrinsic, element);
@@ -706,6 +727,7 @@ impl Emitter<'_> {
             cursor,
             text: scene_runs,
             caret_stops: scene_stops,
+            word_ranges,
             placement: None,
             icon: scene_icon,
             image: scene_image,
