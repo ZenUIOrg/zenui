@@ -10,10 +10,10 @@ use crate::token::{
     ShadowToken, SpacingToken, TokenId, ZLayerToken,
 };
 use crate::{
-    AlignSelf, AspectRatio, BorderStyle, Condition, Cursor, Display, GridAutoFlow, GridSpan,
-    GridTemplate, GridTrack, ImageAlignX, ImageAlignY, ObjectFit, Overflow, OverflowWrap,
-    PaintTransform, Position, Property, StyleDeclaration, StyleValue, TextAlign, TextDecoration,
-    TextOverflow, TextWrapMode, Transition, WordBreak,
+    AlignSelf, AspectRatio, BorderStyle, Breakpoint, Condition, ContainerType, Cursor, Display,
+    GridAutoFlow, GridSpan, GridTemplate, GridTrack, ImageAlignX, ImageAlignY, ObjectFit, Overflow,
+    OverflowWrap, PaintTransform, Position, Property, StyleDeclaration, StyleValue, TextAlign,
+    TextDecoration, TextOverflow, TextWrapMode, Transition, WordBreak,
 };
 
 /// 一个无法解析的 class token。`offset` 是 token 在字面量中的字符偏移。
@@ -61,10 +61,18 @@ pub fn parse_class_literal(text: &str) -> Result<Vec<StyleDeclaration>, Vec<Clas
         match parse_token(token) {
             Ok(parsed)
                 if parsed.iter().any(|declaration| {
-                    declaration.condition() != Condition::Base && !declaration.property().is_paint()
+                    declaration.condition().is_state_variant() && !declaration.property().is_paint()
                 }) =>
             {
                 error("state variants may only set paint properties");
+            }
+            Ok(parsed)
+                if parsed.iter().any(|declaration| {
+                    declaration.property() == Property::Container
+                        && declaration.condition() != Condition::Base
+                }) =>
+            {
+                error("the container class is declared unconditionally");
             }
             Ok(mut parsed) => declarations.append(&mut parsed),
             Err(message) => error(message),
@@ -128,6 +136,16 @@ fn parse_token(token: &str) -> Result<Vec<StyleDeclaration>, &'static str> {
         "scrollbar-auto" => push_scrollbar_width(&mut push, ScrollbarWidthToken::Default),
         "scrollbar-thin" => push_scrollbar_width(&mut push, ScrollbarWidthToken::Thin),
         "scrollbar-none" => push_scrollbar_width(&mut push, ScrollbarWidthToken::None),
+        // 尺寸条件的查询容器：`container` 只响应宽度条件，`container-size`
+        // 同时响应宽度与高度条件。容器声明是基础样式，条件变体在展开期拒绝。
+        "container" => push(
+            Property::Container,
+            StyleValue::Container(ContainerType::InlineSize),
+        ),
+        "container-size" => push(
+            Property::Container,
+            StyleValue::Container(ContainerType::Size),
+        ),
         "static" => push(Property::Position, StyleValue::Position(Position::Static)),
         "relative" => push(Property::Position, StyleValue::Position(Position::Relative)),
         "absolute" => push(Property::Position, StyleValue::Position(Position::Absolute)),
@@ -770,6 +788,11 @@ fn border_side(token: &str) -> Result<Option<(Property, BorderWidthToken)>, &'st
 }
 
 /// 把 `[condition:]utility` 拆成条件与 utility。
+///
+/// 尺寸条件的写法：`sm:`/`md:`/`lg:`/`xl:` 是视口最小宽度；`h-sm:` 等是
+/// 视口最小高度；`@sm:` 等是最近的 `container` 祖先宽度；`@h-sm:` 等是
+/// 最近的 `container-size` 祖先高度。前缀与 utility 之间只允许一个冒号，
+/// 复合条件（如 `hover:sm:`）是展开期错误。
 fn split_condition(token: &str) -> Result<(Condition, &str), &'static str> {
     let Some((condition, utility)) = token.split_once(':') else {
         return Ok((Condition::Base, token));
@@ -794,9 +817,29 @@ fn split_condition(token: &str) -> Result<(Condition, &str), &'static str> {
         "read-only" => Condition::ReadOnly,
         "indeterminate" => Condition::Indeterminate,
         "invalid" => Condition::Invalid,
-        _ => return Err("unknown class condition"),
+        _ => {
+            if let Some(condition) = size_condition(condition) {
+                condition
+            } else {
+                return Err("unknown class condition");
+            }
+        }
     };
     Ok((condition, utility))
+}
+
+/// 解析视口与 container 尺寸条件前缀；不是尺寸前缀时返回 `None`。
+fn size_condition(token: &str) -> Option<Condition> {
+    if let Some(step) = token.strip_prefix("@h-") {
+        return Breakpoint::from_name(step).map(Condition::ContainerHeight);
+    }
+    if let Some(step) = token.strip_prefix('@') {
+        return Breakpoint::from_name(step).map(Condition::ContainerWidth);
+    }
+    if let Some(step) = token.strip_prefix("h-") {
+        return Breakpoint::from_name(step).map(Condition::ViewportHeight);
+    }
+    Breakpoint::from_name(token).map(Condition::ViewportWidth)
 }
 
 /// 解析 `<前缀><步长>`；步长在 token 刻度里查找。不是该前缀时返回 `Ok(None)`。

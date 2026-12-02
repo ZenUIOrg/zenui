@@ -5,12 +5,13 @@
 //! [`ColorToken`]）提供同类别的类型化查找与迭代。查找区分大小写，未知名称返回
 //! [`UnknownToken`]，不回退到默认 token 或默认值。
 //!
-//! 登记项带一个基础值：间距、圆角、字体、边框、滚动条宽度、阴影、动效与 z 层级在
-//! light/dark/高对比度之间相同，颜色的基础值是浅色外观。主题按模式覆盖颜色，
-//! 值由 [`Theme`](crate::theme::Theme) 解析；本模块不保存运行时状态。
+//! 登记项带一个基础值：间距、圆角、字体、边框、滚动条宽度、断点、阴影、动效与
+//! z 层级在 light/dark/高对比度之间相同，颜色的基础值是浅色外观。主题按模式
+//! 覆盖颜色，值由 [`Theme`](crate::theme::Theme) 解析；本模块不保存运行时状态。
 //!
 //! class 解析把间距、圆角、字体、行高、边框宽度与颜色 utility 发射为本模块的
-//! [`TokenId`] 引用，场景按主题解析。渲染调色板尚未读取登记。
+//! [`TokenId`] 引用，尺寸条件把断点名称发射为断点 token，场景按主题解析。
+//! 渲染调色板尚未读取登记。
 //!
 //! ```
 //! use zenui_style::token::{ColorToken, SpacingToken, TokenId};
@@ -34,8 +35,8 @@ pub use effects::{
     CubicBezier, MotionDurationToken, MotionEasingToken, ShadowToken, ShadowValue, ZLayerToken,
 };
 pub use scale::{
-    BorderWidthToken, FontSizeToken, FontWeightToken, LetterSpacingToken, LineHeight,
-    LineHeightToken, RadiusToken, RadiusValue, ScrollbarWidthToken, SpacingToken,
+    BorderWidthToken, BreakpointToken, FontSizeToken, FontWeightToken, LetterSpacingToken,
+    LineHeight, LineHeightToken, RadiusToken, RadiusValue, ScrollbarWidthToken, SpacingToken,
 };
 
 use crate::LetterSpacing;
@@ -69,6 +70,8 @@ pub enum TokenKind {
     ZLayer,
     /// 覆盖式滚动条宽度。
     ScrollbarWidth,
+    /// 尺寸条件断点。
+    Breakpoint,
 }
 
 impl fmt::Display for TokenKind {
@@ -87,6 +90,7 @@ impl fmt::Display for TokenKind {
             Self::MotionEasing => "motion-easing",
             Self::ZLayer => "z-layer",
             Self::ScrollbarWidth => "scrollbar-width",
+            Self::Breakpoint => "breakpoint",
         };
         formatter.write_str(name)
     }
@@ -124,6 +128,8 @@ pub enum TokenId {
     ZLayer(ZLayerToken),
     /// 覆盖式滚动条宽度 token。
     ScrollbarWidth(ScrollbarWidthToken),
+    /// 尺寸条件断点 token。
+    Breakpoint(BreakpointToken),
 }
 
 impl TokenId {
@@ -172,6 +178,7 @@ impl TokenId {
             Self::MotionEasing(_) => TokenKind::MotionEasing,
             Self::ZLayer(_) => TokenKind::ZLayer,
             Self::ScrollbarWidth(_) => TokenKind::ScrollbarWidth,
+            Self::Breakpoint(_) => TokenKind::Breakpoint,
         }
     }
 
@@ -252,6 +259,8 @@ pub enum TokenValue {
     ZLayer(i16),
     /// 覆盖式滚动条宽度的逻辑点值；`0` 隐藏滚动条。
     ScrollbarWidth(i32),
+    /// 尺寸条件的断点阈值（逻辑点，最小尺寸）。
+    Breakpoint(i32),
 }
 
 impl TokenValue {
@@ -271,6 +280,7 @@ impl TokenValue {
             Self::MotionEasing(_) => TokenKind::MotionEasing,
             Self::ZLayer(_) => TokenKind::ZLayer,
             Self::ScrollbarWidth(_) => TokenKind::ScrollbarWidth,
+            Self::Breakpoint(_) => TokenKind::Breakpoint,
         }
     }
 }
@@ -724,10 +734,30 @@ pub const TOKENS: &[TokenDescriptor] = &[
         "scrollbar.width.default",
         TokenValue::ScrollbarWidth(8),
     ),
+    TokenDescriptor::new(
+        TokenId::Breakpoint(BreakpointToken::Small),
+        "breakpoint.sm",
+        TokenValue::Breakpoint(640),
+    ),
+    TokenDescriptor::new(
+        TokenId::Breakpoint(BreakpointToken::Medium),
+        "breakpoint.md",
+        TokenValue::Breakpoint(768),
+    ),
+    TokenDescriptor::new(
+        TokenId::Breakpoint(BreakpointToken::Large),
+        "breakpoint.lg",
+        TokenValue::Breakpoint(1024),
+    ),
+    TokenDescriptor::new(
+        TokenId::Breakpoint(BreakpointToken::XLarge),
+        "breakpoint.xl",
+        TokenValue::Breakpoint(1280),
+    ),
 ];
 
 /// 登记中的 token 总数；`Theme` 用它确定固定容量。
-pub const TOKEN_COUNT: usize = 83;
+pub const TOKEN_COUNT: usize = 87;
 
 /// 迭代某一类别的登记项；类别枚举的 `tokens` 使用它。
 pub(crate) fn category_tokens(kind: TokenKind) -> impl Iterator<Item = &'static TokenDescriptor> {

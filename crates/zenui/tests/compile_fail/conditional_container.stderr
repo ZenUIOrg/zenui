@@ -1,0 +1,7 @@
+error: the container class is declared unconditionally `@sm:container` at 0-based character offset 0 in the class string
+         @sm:container
+         ^^^^^^^^^^^^^
+ --> tests/compile_fail/conditional_container.rs:4:57
+  |
+4 |     let _: MountResult<MountPlan> = view! { <view class="@sm:container">"Bad"</view> };
+  |                                                         ^^^^^^^^^^^^^^^

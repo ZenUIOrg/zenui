@@ -8,6 +8,10 @@
 //! inline `style:` 的颜色可以引用颜色 token（[`Color::Token`]），由同一主题
 //! 解析；[`Color::Literal`] 是绕过主题的显式字面值。
 //!
+//! 尺寸条件把断点档位（[`Breakpoint`]）与查询来源（视口或声明容器）编成
+//! [`Condition`] 的变体；阈值是 `breakpoint.*` token，场景构建期按主题解析。
+//! container 条件只查询 [`ContainerType`] 祖先的内容盒，本 crate 不执行布局。
+//!
 //! [`vocabulary`] 登记 intrinsic 标签、语义角色、属性键与事件键，供宏、呈现、
 //! 场景与辅助技术共用；宏按它校验展开，呈现快照把语义键投影成类型化状态，
 //! 场景与辅助功能树读取同一份状态。
@@ -193,6 +197,11 @@ pub enum Property {
     ObjectPositionX,
     /// 图像适配后剩余空间（或 `cover` 裁掉的区域）的垂直对齐。
     ObjectPositionY,
+    /// 元素是否声明为尺寸条件的查询容器，以及查询覆盖的轴。
+    ///
+    /// 容器声明是基础样式：它决定后代 container 条件的查询目标，因此不允许
+    /// 出现在任何条件变体里，避免查询拓扑随状态或尺寸变化。
+    Container,
     /// 指针悬停元素时显示的语义光标。
     ///
     /// 光标不参与布局或绘制；状态变体不能设置它，禁用与抓取中的变化由
@@ -216,8 +225,10 @@ pub enum Property {
 impl Property {
     /// 绘制属性不参与布局；状态变体只允许设置这些属性。
     ///
-    /// 层叠顺序（[`Self::ZIndex`]）虽然是绘制输入，但为了交互期顺序稳定，
-    /// 它也只允许基础声明：`hover:z-modal` 与布局属性一样在展开期拒绝。
+    /// 尺寸条件（[`Condition::is_size`]）不受这条限制：它们在场景构建期
+    /// 解析，可以改变布局。层叠顺序（[`Self::ZIndex`]）虽然是绘制输入，但为了
+    /// 交互期顺序稳定，它也只允许基础声明：`hover:z-modal` 与布局属性一样在
+    /// 展开期拒绝。
     pub const fn is_paint(self) -> bool {
         matches!(
             self,
@@ -646,7 +657,78 @@ pub enum BorderStyle {
     None,
 }
 
-/// 一条声明生效的状态条件。
+/// 尺寸条件的断点档位。
+///
+/// 档位只给出名称；阈值是 `breakpoint.*` token，由主题解析，按最小尺寸
+/// 比较：视口或容器在查询轴上大于等于阈值时条件成立。`sm` 是最小档位，
+/// 也是所有更大档位的子集；同一属性被多个档位设置时，更大的档位优先。
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Breakpoint {
+    /// `sm` 档。
+    Small,
+    /// `md` 档。
+    Medium,
+    /// `lg` 档。
+    Large,
+    /// `xl` 档。
+    XLarge,
+}
+
+impl Breakpoint {
+    /// 全部档位，按从小到大排列。
+    pub const ALL: [Self; 4] = [Self::Small, Self::Medium, Self::Large, Self::XLarge];
+
+    /// 档位在 `ALL` 中的下标；0 是最小档。
+    pub const fn index(self) -> u8 {
+        match self {
+            Self::Small => 0,
+            Self::Medium => 1,
+            Self::Large => 2,
+            Self::XLarge => 3,
+        }
+    }
+
+    /// 对应的断点 token。
+    pub const fn token(self) -> crate::token::BreakpointToken {
+        use crate::token::BreakpointToken;
+        match self {
+            Self::Small => BreakpointToken::Small,
+            Self::Medium => BreakpointToken::Medium,
+            Self::Large => BreakpointToken::Large,
+            Self::XLarge => BreakpointToken::XLarge,
+        }
+    }
+
+    /// 按 class 词表里的档位名查找；`sm`、`md`、`lg`、`xl`。
+    pub fn from_name(name: &str) -> Option<Self> {
+        match name {
+            "sm" => Some(Self::Small),
+            "md" => Some(Self::Medium),
+            "lg" => Some(Self::Large),
+            "xl" => Some(Self::XLarge),
+            _ => None,
+        }
+    }
+}
+
+/// 一个元素声明为尺寸条件容器时覆盖的轴。
+///
+/// 容器尺寸取内容盒；后代条件查询最近的合格祖先。`InlineSize` 只响应
+/// inline 轴（宽度）条件，块轴（高度）条件继续向外找 `Size` 容器；`Size`
+/// 同时响应两个轴。
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum ContainerType {
+    /// 只查询 inline 轴；对应 `container` class。
+    InlineSize,
+    /// 同时查询 inline 与块轴；对应 `container-size` class。
+    Size,
+}
+
+/// 一条声明生效的条件。
+///
+/// 条件分三类：状态变体（`hover:`、`dark:` 等）只允许绘制属性，避免交互或
+/// 外观变化改变几何；尺寸条件（`sm:`、`@md:` 等）可以设置布局属性，在场景
+/// 构建期解析，不进入业务状态；`Base` 无条件参与。
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Condition {
     /// 无条件，按源码顺序参与。
@@ -683,37 +765,78 @@ pub enum Condition {
     Indeterminate,
     /// 输入值无效，来自 `invalid` 属性。
     Invalid,
+    /// 视口宽度至少达到断点（min-width）。
+    ViewportWidth(Breakpoint),
+    /// 视口高度至少达到断点（min-height）。
+    ViewportHeight(Breakpoint),
+    /// 最近的 inline-size 容器宽度至少达到断点。
+    ContainerWidth(Breakpoint),
+    /// 最近的 size 容器高度至少达到断点。
+    ContainerHeight(Breakpoint),
 }
 
 impl Condition {
     /// 同一属性被多条活动声明设置时的优先级；数值大者胜出，相同数值用更晚的源码顺序。
     ///
-    /// 顺序是：环境（`dark`）最低；指针与键盘瞬态（`hover`、`focus`、
-    /// `focus-visible`、`active`、`drag-over`）其次；`disabled` 高于瞬态；
-    /// 切换与选择语义（`checked`、`aria-pressed`、`selected`、`open`、
-    /// `highlighted`）再次；输入状态（`placeholder`、`read-only`、
-    /// `indeterminate`、`invalid`）最高，其中 `invalid` 胜出，保证错误样式
-    /// 不会被其它状态覆盖。
+    /// 顺序是：环境（`dark`）最低；尺寸条件其次，先按断点档位递增，同一档位
+    /// 下 container 高于视口（容器比视口更接近组件）；指针与键盘瞬态
+    /// （`hover`、`focus`、`focus-visible`、`active`、`drag-over`）再次；
+    /// `disabled` 高于瞬态；切换与选择语义（`checked`、`aria-pressed`、
+    /// `selected`、`open`、`highlighted`）再次；输入状态（`placeholder`、
+    /// `read-only`、`indeterminate`、`invalid`）最高，其中 `invalid` 胜出，
+    /// 保证错误样式不会被其它状态覆盖。
     pub const fn rank(self) -> u8 {
         match self {
             Self::Base => 0,
             Self::Dark => 1,
-            Self::Hover => 2,
-            Self::Focus => 3,
-            Self::FocusVisible => 4,
-            Self::Active => 5,
-            Self::DragOver => 6,
-            Self::Disabled => 7,
-            Self::Checked => 8,
-            Self::AriaPressed => 9,
-            Self::Selected => 10,
-            Self::Open => 11,
-            Self::Highlighted => 12,
-            Self::Placeholder => 13,
-            Self::ReadOnly => 14,
-            Self::Indeterminate => 15,
-            Self::Invalid => 16,
+            Self::ViewportWidth(bp) | Self::ViewportHeight(bp) => 2 + 2 * bp.index(),
+            Self::ContainerWidth(bp) | Self::ContainerHeight(bp) => 3 + 2 * bp.index(),
+            Self::Hover => 10,
+            Self::Focus => 11,
+            Self::FocusVisible => 12,
+            Self::Active => 13,
+            Self::DragOver => 14,
+            Self::Disabled => 15,
+            Self::Checked => 16,
+            Self::AriaPressed => 17,
+            Self::Selected => 18,
+            Self::Open => 19,
+            Self::Highlighted => 20,
+            Self::Placeholder => 21,
+            Self::ReadOnly => 22,
+            Self::Indeterminate => 23,
+            Self::Invalid => 24,
         }
+    }
+
+    /// 是否是状态变体；状态变体只允许设置绘制属性。
+    ///
+    /// `Base` 与尺寸条件返回 `false`。`Dark` 是环境条件，但与状态一样只
+    /// 允许绘制属性，因为外观切换不应改变几何。
+    pub const fn is_state_variant(self) -> bool {
+        !matches!(
+            self,
+            Self::Base
+                | Self::ViewportWidth(_)
+                | Self::ViewportHeight(_)
+                | Self::ContainerWidth(_)
+                | Self::ContainerHeight(_)
+        )
+    }
+
+    /// 是否是视口尺寸条件。
+    pub const fn is_viewport_size(self) -> bool {
+        matches!(self, Self::ViewportWidth(_) | Self::ViewportHeight(_))
+    }
+
+    /// 是否是 container 尺寸条件；这类条件需要第二次布局。
+    pub const fn is_container_size(self) -> bool {
+        matches!(self, Self::ContainerWidth(_) | Self::ContainerHeight(_))
+    }
+
+    /// 是否是尺寸条件（视口或 container）。
+    pub const fn is_size(self) -> bool {
+        self.is_viewport_size() || self.is_container_size()
     }
 }
 
@@ -907,6 +1030,8 @@ pub enum StyleValue {
     ImageAlignX(ImageAlignX),
     /// 图像垂直放置。
     ImageAlignY(ImageAlignY),
+    /// 查询容器的声明。
+    Container(ContainerType),
     /// 语义光标。
     Cursor(Cursor),
     /// 阴影 token 解析后的偏移、模糊、扩散与颜色来源。

@@ -543,35 +543,60 @@ fn class_snippet(text: &str, errors: &[zenui_style::ClassError]) -> String {
 fn declaration_tokens(declaration: &StyleDeclaration, root: &syn::Path) -> TokenStream {
     let property = property_tokens(declaration.property());
     let value = style_value_tokens(declaration.value(), root);
-    let condition = condition_tokens(declaration.condition());
+    let condition = condition_tokens(declaration.condition(), root);
     quote! {
         #root::style::StyleDeclaration::new(
             #root::style::Property::#property,
             #value,
-            #root::style::Condition::#condition,
+            #condition,
         )
     }
 }
 
-fn condition_tokens(condition: Condition) -> TokenStream {
+fn condition_tokens(condition: Condition, root: &syn::Path) -> TokenStream {
     match condition {
-        Condition::Base => quote! { Base },
-        Condition::Dark => quote! { Dark },
-        Condition::Hover => quote! { Hover },
-        Condition::Focus => quote! { Focus },
-        Condition::FocusVisible => quote! { FocusVisible },
-        Condition::Active => quote! { Active },
-        Condition::Disabled => quote! { Disabled },
-        Condition::Checked => quote! { Checked },
-        Condition::AriaPressed => quote! { AriaPressed },
-        Condition::DragOver => quote! { DragOver },
-        Condition::Selected => quote! { Selected },
-        Condition::Open => quote! { Open },
-        Condition::Highlighted => quote! { Highlighted },
-        Condition::Placeholder => quote! { Placeholder },
-        Condition::ReadOnly => quote! { ReadOnly },
-        Condition::Indeterminate => quote! { Indeterminate },
-        Condition::Invalid => quote! { Invalid },
+        Condition::Base => quote! { #root::style::Condition::Base },
+        Condition::Dark => quote! { #root::style::Condition::Dark },
+        Condition::Hover => quote! { #root::style::Condition::Hover },
+        Condition::Focus => quote! { #root::style::Condition::Focus },
+        Condition::FocusVisible => quote! { #root::style::Condition::FocusVisible },
+        Condition::Active => quote! { #root::style::Condition::Active },
+        Condition::Disabled => quote! { #root::style::Condition::Disabled },
+        Condition::Checked => quote! { #root::style::Condition::Checked },
+        Condition::AriaPressed => quote! { #root::style::Condition::AriaPressed },
+        Condition::DragOver => quote! { #root::style::Condition::DragOver },
+        Condition::Selected => quote! { #root::style::Condition::Selected },
+        Condition::Open => quote! { #root::style::Condition::Open },
+        Condition::Highlighted => quote! { #root::style::Condition::Highlighted },
+        Condition::Placeholder => quote! { #root::style::Condition::Placeholder },
+        Condition::ReadOnly => quote! { #root::style::Condition::ReadOnly },
+        Condition::Indeterminate => quote! { #root::style::Condition::Indeterminate },
+        Condition::Invalid => quote! { #root::style::Condition::Invalid },
+        Condition::ViewportWidth(bp) => {
+            let bp = breakpoint_tokens(bp);
+            quote! { #root::style::Condition::ViewportWidth(#root::style::Breakpoint::#bp) }
+        }
+        Condition::ViewportHeight(bp) => {
+            let bp = breakpoint_tokens(bp);
+            quote! { #root::style::Condition::ViewportHeight(#root::style::Breakpoint::#bp) }
+        }
+        Condition::ContainerWidth(bp) => {
+            let bp = breakpoint_tokens(bp);
+            quote! { #root::style::Condition::ContainerWidth(#root::style::Breakpoint::#bp) }
+        }
+        Condition::ContainerHeight(bp) => {
+            let bp = breakpoint_tokens(bp);
+            quote! { #root::style::Condition::ContainerHeight(#root::style::Breakpoint::#bp) }
+        }
+    }
+}
+
+fn breakpoint_tokens(breakpoint: zenui_style::Breakpoint) -> TokenStream {
+    match breakpoint {
+        zenui_style::Breakpoint::Small => quote! { Small },
+        zenui_style::Breakpoint::Medium => quote! { Medium },
+        zenui_style::Breakpoint::Large => quote! { Large },
+        zenui_style::Breakpoint::XLarge => quote! { XLarge },
     }
 }
 
@@ -647,6 +672,7 @@ fn property_tokens(property: Property) -> TokenStream {
         Property::ObjectFit => quote! { ObjectFit },
         Property::ObjectPositionX => quote! { ObjectPositionX },
         Property::ObjectPositionY => quote! { ObjectPositionY },
+        Property::Container => quote! { Container },
         Property::Cursor => quote! { Cursor },
         Property::Shadow => quote! { Shadow },
         Property::Transform => quote! { Transform },
@@ -902,6 +928,10 @@ fn style_value_tokens(value: StyleValue, root: &syn::Path) -> TokenStream {
             let value = variant_tokens!(value, zenui_style::ImageAlignY, Start, Center, End);
             quote! { #root::style::StyleValue::ImageAlignY(#root::style::ImageAlignY::#value) }
         }
+        StyleValue::Container(value) => {
+            let value = variant_tokens!(value, zenui_style::ContainerType, InlineSize, Size);
+            quote! { #root::style::StyleValue::Container(#root::style::ContainerType::#value) }
+        }
         StyleValue::Cursor(value) => {
             let value = cursor_tokens(value);
             quote! { #root::style::StyleValue::Cursor(#root::style::Cursor::#value) }
@@ -1036,6 +1066,7 @@ fn token_tokens(token: zenui_style::token::TokenId, root: &syn::Path) -> TokenSt
         TokenId::MotionEasing(token) => ("MotionEasingToken", format!("{token:?}")),
         TokenId::ZLayer(token) => ("ZLayerToken", format!("{token:?}")),
         TokenId::ScrollbarWidth(token) => ("ScrollbarWidthToken", format!("{token:?}")),
+        TokenId::Breakpoint(token) => ("BreakpointToken", format!("{token:?}")),
     };
     let variant_of_id = category
         .strip_suffix("Token")

@@ -1,0 +1,7 @@
+error: compound class conditions are not supported `hover:md:flex-row` at 0-based character offset 0 in the class string
+         hover:md:flex-row
+         ^^^^^^^^^^^^^^^^^
+ --> tests/compile_fail/compound_size_condition.rs:4:57
+  |
+4 |     let _: MountResult<MountPlan> = view! { <view class="hover:md:flex-row">"Bad"</view> };
+  |                                                         ^^^^^^^^^^^^^^^^^^^

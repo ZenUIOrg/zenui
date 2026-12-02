@@ -13,12 +13,12 @@ use taffy::style::{
 };
 use zenui_presentation::{NodeId, SnapshotElement};
 use zenui_style::theme::Theme;
-use zenui_style::token::{CubicBezier, LineHeight, RadiusValue, TokenValue};
+use zenui_style::token::{CubicBezier, LineHeight, RadiusValue, TokenId, TokenValue};
 use zenui_style::{
-    AlignSelf, BorderStyle, Color, Condition, Cursor, Direction, Display, GridAutoFlow, GridSpan,
-    GridTemplate, GridTrack, ImageAlignX, ImageAlignY, ObjectFit, Overflow, OverflowWrap,
-    PaintTransform, Position, Property, StyleDeclaration, StyleOrigin, StyleValue, TextAlign,
-    TextDecoration, TextOverflow, TextWrapMode, WordBreak,
+    AlignSelf, BorderStyle, Breakpoint, Color, Condition, ContainerType, Cursor, Direction,
+    Display, GridAutoFlow, GridSpan, GridTemplate, GridTrack, ImageAlignX, ImageAlignY, ObjectFit,
+    Overflow, OverflowWrap, PaintTransform, Position, Property, StyleDeclaration, StyleOrigin,
+    StyleValue, TextAlign, TextDecoration, TextOverflow, TextWrapMode, WordBreak,
 };
 
 use crate::SceneError;
@@ -109,6 +109,8 @@ pub struct ResolvedStyle {
     transform: PaintTransform,
     /// 声明并解析后的 paint 过渡；`None` 表示直接跳到目标值。
     transition: Option<PaintTransition>,
+    /// 元素是否声明为尺寸条件的查询容器。
+    container: Option<ContainerType>,
     text: text::TextStyle,
 }
 
@@ -296,6 +298,7 @@ impl ResolvedStyle {
             shadow: None,
             transform: PaintTransform::IDENTITY,
             transition: None,
+            container: None,
             text: text::TextStyle::DEFAULT,
         }
     }
@@ -504,6 +507,14 @@ impl ResolvedStyle {
         self.image_align_y
     }
 
+    /// 元素声明为尺寸条件查询容器时的轴；`None` 表示不是容器。
+    ///
+    /// 后代条件查询最近的合格祖先：宽度条件接受两种容器，高度条件只接受
+    /// [`ContainerType::Size`]。容器尺寸取内容盒。
+    pub const fn container(self) -> Option<ContainerType> {
+        self.container
+    }
+
     /// 文本字号（逻辑点）。
     pub const fn font_size(self) -> f32 {
         self.text.size
@@ -568,9 +579,36 @@ impl ResolvedStyle {
     }
 }
 
+/// 尺寸条件解析时的环境尺寸。
+///
+/// 视口尺寸在每次构建时已知；container 尺寸来自最近合格祖先的内容盒，
+/// 第一次布局时还没有测量值，因此是 `None`，所有 container 条件都不成立。
+/// 这些值是解析输入，不进入快照、Node ID 或业务状态。
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub(super) struct SizeContext {
+    pub(super) viewport_width: f32,
+    pub(super) viewport_height: f32,
+    /// 最近 inline-size 容器的内容宽度。
+    pub(super) container_width: Option<f32>,
+    /// 最近 size 容器的内容高度。
+    pub(super) container_height: Option<f32>,
+}
+
+impl SizeContext {
+    /// 只有视口尺寸、没有容器测量的上下文；第一次布局使用它。
+    pub(super) const fn viewport(width: f32, height: f32) -> Self {
+        Self {
+            viewport_width: width,
+            viewport_height: height,
+            container_width: None,
+            container_height: None,
+        }
+    }
+}
+
 /// 一条声明在解析时能看到的控件状态：语义字段来自已提交的快照，
 /// hover/press/drag-over 来自宿主交互路径，placeholder 由控件类型与已提交
-/// 文本派生。
+/// 文本派生；尺寸条件读取 [`SizeContext`]。
 #[derive(Clone, Copy, Debug, Default)]
 pub(super) struct ElementState {
     pub(super) dark: bool,
@@ -589,11 +627,24 @@ pub(super) struct ElementState {
     pub(super) read_only: bool,
     pub(super) indeterminate: bool,
     pub(super) invalid: bool,
+    pub(super) size: SizeContext,
 }
 
 impl ElementState {
-    const fn active(self, condition: Condition) -> bool {
-        match condition {
+    /// 条件是否成立。尺寸条件读取主题里的断点阈值；缺失 token 是显式错误。
+    fn active(self, condition: Condition, theme: &Theme, node: NodeId) -> Result<bool, SceneError> {
+        let at_least = |value: f32, breakpoint: Breakpoint| -> Result<bool, SceneError> {
+            let token = TokenId::Breakpoint(breakpoint.token());
+            let threshold = match theme
+                .get(token)
+                .map_err(|_| SceneError::MissingStyleToken { node, token })?
+            {
+                TokenValue::Breakpoint(points) => points as f32,
+                _ => unreachable!("theme values are kind-checked on insert"),
+            };
+            Ok(value >= threshold)
+        };
+        let active = match condition {
             Condition::Base => true,
             Condition::Dark => self.dark,
             Condition::Hover => self.hovered,
@@ -611,7 +662,20 @@ impl ElementState {
             Condition::ReadOnly => self.read_only,
             Condition::Indeterminate => self.indeterminate,
             Condition::Invalid => self.invalid,
-        }
+            Condition::ViewportWidth(breakpoint) => at_least(self.size.viewport_width, breakpoint)?,
+            Condition::ViewportHeight(breakpoint) => {
+                at_least(self.size.viewport_height, breakpoint)?
+            }
+            Condition::ContainerWidth(breakpoint) => match self.size.container_width {
+                Some(width) => at_least(width, breakpoint)?,
+                None => false,
+            },
+            Condition::ContainerHeight(breakpoint) => match self.size.container_height {
+                Some(height) => at_least(height, breakpoint)?,
+                None => false,
+            },
+        };
+        Ok(active)
     }
 }
 
@@ -638,15 +702,23 @@ pub(super) fn resolve_style(
     for declaration in declarations {
         let condition = declaration.condition();
         // 宏在展开期就拒绝状态变体里的布局属性；手工构造的快照必须由场景
-        // 守同一规则，否则一次 hover 会改变几何。
-        if condition != Condition::Base && !declaration.property().is_paint() {
+        // 守同一规则，否则一次 hover 会改变几何。容器声明决定后代条件的
+        // 查询目标，任何条件变体都会让拓扑随环境漂移，同样只允许基础声明。
+        if condition.is_state_variant() && !declaration.property().is_paint() {
             return Err(SceneError::UnsupportedStyle {
                 node,
                 property: declaration.property(),
                 value: declaration.value(),
             });
         }
-        if !state.active(condition) {
+        if declaration.property() == Property::Container && condition != Condition::Base {
+            return Err(SceneError::UnsupportedStyle {
+                node,
+                property: declaration.property(),
+                value: declaration.value(),
+            });
+        }
+        if !state.active(condition, theme, node)? {
             continue;
         }
         let origin = declaration.origin();
@@ -1112,6 +1184,9 @@ fn apply_declaration(
                     token: missing.token(),
                 })?;
             resolved.transition = (duration > 0).then(|| PaintTransition::new(duration, easing));
+        }
+        (Property::Container, StyleValue::Container(container)) => {
+            resolved.container = Some(container);
         }
         // 光标不是绘制值：命中目标、角色默认与禁用/抓取瞬态由场景发射阶段
         // 解析，绘制记录与 damage 不因光标变化而失效。

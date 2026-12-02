@@ -105,17 +105,23 @@ impl SceneCache {
         // overlay 放置会重排断开的 overlay 子树，因此发射阶段需要可变布局；
         // 无论成功或失败都把保留状态放回缓存，下一次构建仍能复用页面布局。
         let mut layout = self.layout.take().expect("a layout state after building");
-        let result = emit(
-            &mut layout,
-            &mut self.motion,
-            snapshot,
-            viewport,
-            env,
-            paths,
-            &mut self.shaper,
-            stats,
-            palette,
-        );
+        // container 尺寸条件需要先测量容器内容盒，再对受影响子树做第二次
+        // 布局；没有 container 条件时这一步是空操作。
+        let result = layout
+            .resolve_size_conditions(snapshot, viewport, env, paths, &mut self.shaper)
+            .and_then(|conditional| {
+                emit(
+                    &mut layout,
+                    &mut self.motion,
+                    snapshot,
+                    viewport,
+                    env,
+                    paths,
+                    &mut self.shaper,
+                    stats.plus_nodes(conditional),
+                    palette,
+                )
+            });
         self.layout = Some(layout);
         result
     }

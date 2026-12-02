@@ -99,6 +99,14 @@ const SCROLLBAR_WIDTH_TOKENS: &[(&str, ScrollbarWidthToken)] = &[
     ("scrollbar.width.default", ScrollbarWidthToken::Default),
 ];
 
+/// 尺寸条件断点 token，按登记顺序。
+const BREAKPOINT_TOKENS: &[(&str, BreakpointToken)] = &[
+    ("breakpoint.sm", BreakpointToken::Small),
+    ("breakpoint.md", BreakpointToken::Medium),
+    ("breakpoint.lg", BreakpointToken::Large),
+    ("breakpoint.xl", BreakpointToken::XLarge),
+];
+
 /// 边框宽度 token，按登记顺序。
 const BORDER_WIDTH_TOKENS: &[(&str, BorderWidthToken)] = &[
     ("border-width.none", BorderWidthToken::None),
@@ -311,6 +319,7 @@ fn category_iterators_cover_their_whole_category() {
         ScrollbarWidthToken::tokens().count(),
         SCROLLBAR_WIDTH_TOKENS.len()
     );
+    assert_eq!(BreakpointToken::tokens().count(), BREAKPOINT_TOKENS.len());
 }
 
 #[test]
@@ -329,6 +338,7 @@ fn registry_names_are_unique_and_grouped_by_category() {
     expected.extend(MOTION_EASING_TOKENS.iter().map(|&(name, _)| name));
     expected.extend(Z_LAYER_TOKENS.iter().map(|&(name, _)| name));
     expected.extend(SCROLLBAR_WIDTH_TOKENS.iter().map(|&(name, _)| name));
+    expected.extend(BREAKPOINT_TOKENS.iter().map(|&(name, _)| name));
     let registered = TOKENS
         .iter()
         .map(|descriptor| descriptor.name())

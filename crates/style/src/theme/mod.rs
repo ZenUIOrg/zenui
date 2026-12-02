@@ -27,10 +27,10 @@ use std::fmt;
 
 use crate::LetterSpacing;
 use crate::token::{
-    BorderWidthToken, ColorToken, CubicBezier, FontSizeToken, FontWeightToken, LetterSpacingToken,
-    LineHeight, LineHeightToken, MotionDurationToken, MotionEasingToken, RadiusToken, RadiusValue,
-    ScrollbarWidthToken, ShadowToken, ShadowValue, SpacingToken, TOKEN_COUNT, TOKENS, TokenId,
-    TokenKind, TokenValue, ZLayerToken,
+    BorderWidthToken, BreakpointToken, ColorToken, CubicBezier, FontSizeToken, FontWeightToken,
+    LetterSpacingToken, LineHeight, LineHeightToken, MotionDurationToken, MotionEasingToken,
+    RadiusToken, RadiusValue, ScrollbarWidthToken, ShadowToken, ShadowValue, SpacingToken,
+    TOKEN_COUNT, TOKENS, TokenId, TokenKind, TokenValue, ZLayerToken,
 };
 
 #[cfg(test)]
@@ -343,6 +343,18 @@ impl Theme {
     pub fn z_layer(&self, token: ZLayerToken) -> Result<i16, MissingToken> {
         match self.get(TokenId::ZLayer(token))? {
             TokenValue::ZLayer(value) => Ok(value),
+            _ => unreachable!("theme values are kind-checked on insert"),
+        }
+    }
+
+    /// 尺寸条件断点的阈值（逻辑点，最小尺寸）。
+    ///
+    /// # Errors
+    ///
+    /// 主题没有该 token 的值时返回 [`MissingToken`]。
+    pub fn breakpoint(&self, token: BreakpointToken) -> Result<i32, MissingToken> {
+        match self.get(TokenId::Breakpoint(token))? {
+            TokenValue::Breakpoint(value) => Ok(value),
             _ => unreachable!("theme values are kind-checked on insert"),
         }
     }

@@ -218,9 +218,11 @@ pub struct PresentationSnapshot {
 
 /// 一个窗口化 `For` 的行带元数据；宿主据此把容器滚动偏移换算成行窗口。
 ///
-/// `top` 是行带起点处的 spacer 元素，`container` 是行带所属的滚动容器，
-/// `first_row` 是当前已挂载的起始行，`total_rows` 是完整行数。行高是已
-/// 声明的外层行槽高度；几何在场景构建时才解析成逻辑点。
+/// `top` 是行带起点处的 spacer 元素，`container` 是按基础声明推导的滚动
+/// 容器（尺寸条件可以按环境设置溢出，运行时无法求值；场景发布的
+/// `SceneRowBand` 按解析后的样式重新解析容器），`first_row` 是当前已挂载的
+/// 起始行，`total_rows` 是完整行数。行高是已声明的外层行槽高度；几何在场景
+/// 构建时才解析成逻辑点。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct SnapshotRowBand {
     pub(crate) key: u64,
