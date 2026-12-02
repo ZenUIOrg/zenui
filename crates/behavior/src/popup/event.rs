@@ -16,6 +16,12 @@ pub enum DismissReason {
     Escape,
     /// 焦点移出了该项的 overlay 子树。
     FocusLost,
+    /// 指针离开了悬停锚点。
+    ///
+    /// 弹层栈自身不会产生该原因；tooltip 与 hover card 的悬停生命周期经
+    /// [`PopupEvent::RequestDismiss`] 提交它。指针离开是用户输入，但弱于
+    /// 外点：外点同时移动焦点，关闭原因仍应记录外点。
+    PointerLeave,
     /// 锚点滚出 viewport；来自已提交场景的 `anchor_visible() == false`。
     AnchorHidden,
     /// 锚点身份失效：关系不再发布或目标元素已卸载。
@@ -44,19 +50,20 @@ impl DismissReason {
     ///
     /// 受控模式下同一项可能收到多个提案，模型保留最强的一个并在最终关闭时
     /// 报告它。结构性与几何原因强于用户输入，用户输入强于焦点离开这类副
-    /// 产物：外点会移动焦点，关闭原因仍应是外点。`Timeout`/`Overflow` 只由
-    /// toast 队列产生，在弹层受控收敛中没有提案可竞争，取值 0。数值不承诺
-    /// 跨版本稳定。
+    /// 产物：外点会移动焦点，关闭原因仍应是外点。指针离开锚点弱于外点但强于
+    /// 焦点离开。`Timeout`/`Overflow` 只由 toast 队列产生，在弹层受控收敛中
+    /// 没有提案可竞争，取值 0。数值不承诺跨版本稳定。
     pub const fn priority(self) -> u8 {
         match self {
-            Self::Explicit => 9,
-            Self::TriggerUnmounted => 8,
-            Self::WindowClosed => 7,
-            Self::WindowHidden => 6,
-            Self::AnchorLost => 5,
-            Self::AnchorHidden => 4,
-            Self::Escape => 3,
-            Self::OutsidePress => 2,
+            Self::Explicit => 10,
+            Self::TriggerUnmounted => 9,
+            Self::WindowClosed => 8,
+            Self::WindowHidden => 7,
+            Self::AnchorLost => 6,
+            Self::AnchorHidden => 5,
+            Self::Escape => 4,
+            Self::OutsidePress => 3,
+            Self::PointerLeave => 2,
             Self::FocusLost => 1,
             Self::Timeout | Self::Overflow => 0,
         }
@@ -64,8 +71,8 @@ impl DismissReason {
 
     /// 关闭原因是否触发 `FocusRestore::Trigger`。
     ///
-    /// 只有 Escape 与显式关闭恢复：指针外点与焦点离开已经让焦点有了新的
-    /// 归属，锚点、窗口与 trigger 原因下恢复目标不可达或已被清除。
+    /// 只有 Escape 与显式关闭恢复：外点、指针离开与焦点离开已经让焦点有了
+    /// 新的归属，锚点、窗口与 trigger 原因下恢复目标不可达或已被清除。
     pub(crate) const fn restores_focus(self) -> bool {
         matches!(self, Self::Explicit | Self::Escape)
     }
@@ -87,6 +94,19 @@ pub enum PopupEvent {
     RequestClose {
         /// 目标项。
         id: PopupId,
+    },
+    /// 行为拥有的关闭请求，携带明确的关闭原因。
+    ///
+    /// tooltip 的指针离开用 [`DismissReason::PointerLeave`] 走这条路径；它
+    /// 与 [`PopupEvent::RequestClose`] 共享阶段、ownership 与单次 `Close`
+    /// 语义，只是不改写原因。受控模式下它与其他用户原因一样只提案，并按
+    /// [`DismissReason::priority`] 收敛。`Timeout`/`Overflow` 只属于 toast
+    /// 队列，弹层栈不产生它们，但不会拒绝携带它们的请求。
+    RequestDismiss {
+        /// 目标项。
+        id: PopupId,
+        /// 关闭原因。
+        reason: DismissReason,
     },
     /// 父级同步最终的打开值。
     ///

@@ -395,3 +395,48 @@ fn menu_behavior_is_reachable_through_the_component_path() {
         &[Command::Close("menu"), Command::Focus("trigger")]
     );
 }
+
+#[test]
+fn tooltip_and_hover_card_behaviors_are_reachable_through_the_component_path() {
+    use std::time::Duration;
+
+    use zenui::ui::behavior::kernel::{BehaviorHost, Command, FakeClock};
+    use zenui::ui::behavior::popup::DismissReason;
+    use zenui::ui::behavior::tooltip::{
+        HoverCardBehavior, TooltipBehavior, TooltipEvent, TooltipState,
+    };
+
+    let clock = FakeClock::new();
+    let mut host = BehaviorHost::<Command<&'static str>, _>::new(clock.clone());
+    let key = host
+        .start(TooltipBehavior::tooltip("tip", "anchor"))
+        .expect("start the tooltip");
+    host.dispatch(&key, TooltipEvent::PointerEnterAnchor { now: clock.now() });
+    clock.advance(Duration::from_millis(500));
+    let opened = host.poll_timers().expect("poll the tooltip delay");
+    assert_eq!(opened.commands(), &[Command::Open("tip")]);
+    assert!(
+        !opened
+            .commands()
+            .iter()
+            .any(|command| matches!(command, Command::Focus(_))),
+        "a tooltip never steals focus"
+    );
+
+    let escaped = host.dispatch(&key, TooltipEvent::Escape);
+    assert_eq!(escaped.commands(), &[Command::Close("tip")]);
+    assert_eq!(
+        host.state(&key).and_then(|state| state.last_close()),
+        Some(DismissReason::Escape)
+    );
+
+    // hover card 与 tooltip 是同一个行为：交互内容预设只改变关闭宽限与
+    // 指针/焦点保持来源。
+    let hover_card = host
+        .start(HoverCardBehavior::hover_card("card", "anchor"))
+        .expect("start the hover card");
+    assert!(
+        host.state(&hover_card)
+            .is_some_and(TooltipState::is_interactive)
+    );
+}

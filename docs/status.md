@@ -2,7 +2,7 @@
 
 本页描述当前 `main` 上实际交付的能力，以及仍然开放的缺口。它不替代测试或验收记录：每一行都指向可执行的测试或历史验收页。历史验收页冻结在各自 baseline，不描述当前实现。
 
-核对基线：2026-12-03 · `d5d76590`。
+核对基线：2026-12-03 · `cc706706`。
 
 ## 平台
 
@@ -18,7 +18,7 @@
 | 能力 | 状态 | 证据 | 缺口 / 备注 |
 | --- | --- | --- | --- |
 | Headless Runtime、target API、行模型、事务、Owner、任务 | 已交付 | `crates/runtime/tests/`、`crates/zenui/tests/`、`crates/conformance/tests/public_sdk/` | — |
-| 组件与行为层入口（`zenui::ui`、内部 `zenui-ui`/`zenui-behavior`、可配置宏根） | 已交付 | `crates/zenui/tests/sdk.rs`、`crates/ui/src/lib.rs`、`crates/behavior/src/lib.rs`、`crates/zenui/tests/compile_fail/` | 组件层已有 `Label`、`Slider`/`RangeSlider`、`Tabs`/`Accordion`/`Collapsible`；行为层已有内核、可按下、字段与表单语义、选择、roving/typeahead、弹层、拖拽/滑块、disclosure/tabs/menu、toast 队列与 locale 行为，其余具体行为与基础组件由后续票接管 |
+| 组件与行为层入口（`zenui::ui`、内部 `zenui-ui`/`zenui-behavior`、可配置宏根） | 已交付 | `crates/zenui/tests/sdk.rs`、`crates/ui/src/lib.rs`、`crates/behavior/src/lib.rs`、`crates/zenui/tests/compile_fail/` | 组件层已有 `Label`、`Slider`/`RangeSlider`、`Tabs`/`Accordion`/`Collapsible`；行为层已有内核、可按下、字段与表单语义、选择、roving/typeahead、弹层、拖拽/滑块、disclosure/tabs/menu、toast 队列、tooltip/hover card 与 locale 行为，其余具体行为与基础组件由后续票接管 |
 | Slider 与 RangeSlider 组件（单/范围值、指针捕获与点击定位、键盘、RTL/垂直、刻度、格式化、受控收敛、UIA RangeValue） | 已交付 | `crates/ui/src/slider/`、`crates/zenui/tests/ui/slider.rs`、`crates/test/tests/test_host/slider.rs`、`crates/render/examples/slider_probe.rs`、[滑块组件](reference/滑块组件.md) | 值状态由拖拽/滑块行为拥有；组件只做适配与语义投射。gallery crate（A14）未交付，gallery 行待补；方向是显式选项且必须与环境一致；轨道长度是显式逻辑点选项；默认 thumb 名称是英文；没有可配置最小间距（相等即最小间距） |
 | 导航与折叠组件（Tabs、Accordion、Collapsible） | 已交付 | `crates/zenui/tests/ui/navigation/`、`crates/ui/src/tabs/`、`crates/ui/src/disclosure/`、[导航与折叠组件](reference/导航与折叠组件.md) | tablist/tab/tabpanel 与 roving、自动/手动激活、RTL、禁用、typeahead、受控选择；accordion 单开/多开、collapsible 受控展开、UIA Selection/ExpandCollapse；未选/收起内容不挂载。标签条溢出采用换行、没有溢出菜单；gallery crate（#541）不在本基线，可见验收随后续组件票 |
 | 行为内核（显式状态机、类型化命令、注入时钟、owner 生命周期） | 已交付 | `crates/behavior/tests/kernel/`、[行为内核](internals/行为内核.md)、[ADR-0053](adr/0053-behavior-kernel.md) | `zenui::ui::behavior::kernel` 提供行为定义、实例宿主、标准命令词表、假/宿主时钟与 cleanup 停止；`Activate`/`Open`/`Close`/`Select`/`Dismiss` 作为应用命令由组件适配器解释，元素引用 seam 对它们显式报告 `Unsupported` |
@@ -30,6 +30,7 @@
 | 拖拽与滑块行为（捕获、阈值、提交/取消、单/范围值映射、键盘、auto-scroll、预览） | 已交付 | `crates/behavior/tests/drag/`、`crates/windows/tests/hidden_smoke.rs`、[拖拽与滑块模型](internals/拖拽模型.md) | `zenui::ui::behavior::drag` 提供共享指针拖拽会话与滑块值映射；取消收束到终态并释放捕获，值不回滚；组件层滑块由 `Slider`/`RangeSlider` 接入，分栏与拖拽重排由 D18 接入，auto-scroll 需要适配器送入已提交滚动几何 |
 | disclosure、tabs 与 menu 行为（展开/折叠、单开/多开、tab roving/选择与自动/手动激活、菜单子菜单/typeahead/复选单选/Escape/焦点还原） | 已交付 | `crates/behavior/tests/disclosure/`、`crates/behavior/tests/tabs/`、`crates/behavior/tests/menu/`、[展开折叠行为](internals/展开折叠行为.md)、[选项卡行为](internals/选项卡行为.md)、[菜单导航行为](internals/菜单导航行为.md) | `zenui::ui::behavior::{disclosure,tabs,menu}`；tabs 组合 roving 与 selection 模型，menu 每层组合 roving；受控展开/选择/根值只提案，禁用门与 typeahead 在行为内闭合；焦点还原可独立使用，也可交给 popup 的 `FocusRestore::Trigger`；`Tabs`、`Accordion` 与 `Collapsible` 已消费 tabs/disclosure 适配器，menu 组件与其余组合由后续组件票接入 |
 | toast 队列与计时行为（入队、可见上限、优先级准入与驱逐、同键去重、自动消失、悬停/焦点暂停、窗口生命周期） | 已交付 | `crates/behavior/tests/toast/`、`crates/zenui/tests/ui/main.rs`、[toast 队列与计时](internals/toast与计时.md) | `zenui::ui::behavior::toast` 以内核注入时钟与一次性计时器驱动自动消失；悬停与焦点独立暂停并按剩余时间恢复；窗口隐藏/关闭与 owner cleanup 取消计时器；关闭原因与弹层共享 `DismissReason`；实时区域由适配器按 `status`/`alert` 投射，toast 组件由 D11 接入 |
+| 悬停提示与 hover card 行为（悬停/焦点打开延迟、关闭宽限、交互内容保持、dismiss 组合、禁用、箭头） | 已交付 | `crates/behavior/tests/tooltip/`、`crates/render/tests/scene/overlay.rs`、`crates/test/tests/test_host/scene.rs`、`crates/zenui/tests/ui/main.rs`、[悬停提示行为](internals/悬停提示行为.md) | `zenui::ui::behavior::tooltip` 以内核注入时钟驱动延迟，打开/关闭与原因由 popup 栈拥有，行为从不发出 `Focus`；箭头由 `Scene::overlay_arrow` 从 `ResolvedPlacement` 派生；打开时 UIA 投射 `role="tooltip"` 与 `described-by` HelpText；关闭的 overlay 子树不发布。可交互挂载组件与 gallery 行未随本切片交付：组件适配器需要宿主帧调度与 gallery crate（A14）；行为、场景箭头与公共测试宿主已覆盖 |
 | Windows 窗口、输入、IME、DPI、隐藏 smoke | 已交付 | `crates/windows/tests/hidden_smoke.rs`、[stage-two 验收](acceptance/stage-two-验收.md) | 混合 DPI 见上 |
 | 多窗口、显示/隐藏、关闭/重开、关闭确认、应用会话 | 已交付 | `crates/runtime/tests/windows/close_confirmation.rs`、`window_visibility.rs`、`session.rs`、[多窗口验收](acceptance/stage-three-多窗口-验收.md)、[会话验收](acceptance/stage-three-会话-验收.md) | — |
 | 原生打开/保存/文件夹对话框、宿主任务 | 已交付 | `crates/windows/tests/file_dialog.rs`、[文件对话框验收](acceptance/stage-three-文件对话框-验收.md)、[保存与文件夹验收](acceptance/stage-three-保存与文件夹-验收.md) | — |

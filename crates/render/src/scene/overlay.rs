@@ -211,6 +211,78 @@ impl ResolvedPlacement {
     }
 }
 
+/// 锚定 overlay 的箭头几何。
+///
+/// 箭头基部中心位于朝向锚点的 overlay 边缘：`Bottom`/`Top` 使用水平边，
+/// `Right`/`Left` 使用竖直边。中心瞄准锚点矩形中心并夹在边缘内，因此
+/// 翻转与交叉轴夹取之后箭头仍指向锚点。箭头只服务绘制：不参与布局、命中
+/// 或辅助功能边界。
+///
+/// 由 [`Scene::overlay_arrow`](crate::Scene::overlay_arrow) 从已提交场景派生；
+/// 组件不读取锚点几何，也不自行计算翻转。
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct PlacementArrow {
+    side: PlacementSide,
+    center: Point,
+}
+
+impl PlacementArrow {
+    pub(super) const fn new(side: PlacementSide, center: Point) -> Self {
+        Self { side, center }
+    }
+
+    /// `ResolvedPlacement::side()` 的最终放置边；箭头位于它的对侧边缘。
+    pub const fn side(self) -> PlacementSide {
+        self.side
+    }
+
+    /// 箭头基部中心，场景坐标。
+    pub const fn center(self) -> Point {
+        self.center
+    }
+}
+
+/// 箭头基部中心；箭头沿边缘瞄准锚点中心并夹在 `[start + size/2,
+/// end - size/2]` 内。宽度不足以容纳箭头时取边缘中点。
+pub(super) fn arrow_center(
+    side: PlacementSide,
+    rect: Rect,
+    anchor: Rect,
+    size: f32,
+) -> Option<Point> {
+    if !size.is_finite() || size < 0.0 {
+        return None;
+    }
+    let half = size / 2.0;
+    let point = match side {
+        PlacementSide::Bottom => Point::new(
+            clamp_along(anchor.x + anchor.width / 2.0, rect.x, rect.width, half),
+            rect.y,
+        ),
+        PlacementSide::Top => Point::new(
+            clamp_along(anchor.x + anchor.width / 2.0, rect.x, rect.width, half),
+            rect.bottom(),
+        ),
+        PlacementSide::Right => Point::new(
+            rect.x,
+            clamp_along(anchor.y + anchor.height / 2.0, rect.y, rect.height, half),
+        ),
+        PlacementSide::Left => Point::new(
+            rect.right(),
+            clamp_along(anchor.y + anchor.height / 2.0, rect.y, rect.height, half),
+        ),
+    };
+    Some(point)
+}
+
+fn clamp_along(desired: f32, start: f32, extent: f32, half: f32) -> f32 {
+    if extent <= half * 2.0 {
+        start + extent / 2.0
+    } else {
+        desired.clamp(start + half, start + extent - half)
+    }
+}
+
 /// 两阶段放置：先测量 intrinsics 尺寸，再按边、翻转、shift 与 clamp 解析。
 ///
 /// `measure` 以可选的最大宽高重新测量 overlay 内容；场景实现把限制写入

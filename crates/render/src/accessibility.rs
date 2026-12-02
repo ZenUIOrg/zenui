@@ -4,7 +4,7 @@
 //! 焦点/离屏、toggle、动作、值、组合状态及文本几何。它不分配 UIA provider
 //! id，也不接触 COM；Windows 宿主在它之上附加 provider 身份与物理坐标。
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use zenui_presentation::{
     NodeId, PresentationSnapshot, SnapshotAction, SnapshotActions, SnapshotAttr, SnapshotElement,
@@ -958,10 +958,16 @@ pub fn build(
     let viewport = scene.viewport();
     // 关系目标的名称与描述在同一棵已提交快照里解析一次：`labelled-by` 的
     // 名称与 `described-by` 的 HelpText 都读取目标节点，而不是字符串 id 或
-    // 结构位置。目标不在当前快照里时不发布名称/描述。
+    // 结构位置。目标还必须出现在已提交场景里：关闭的 overlay 子树不在场景
+    // 中，它的文本不能经关系读取暴露给辅助技术。
+    let visible: HashSet<NodeId> = scene
+        .elements()
+        .iter()
+        .map(|element| element.id())
+        .collect();
     let mut name_sources = HashMap::new();
     for node in snapshot.roots() {
-        collect_name_sources(node, &mut name_sources);
+        collect_name_sources(node, &visible, &mut name_sources);
     }
     let mut builder = TreeBuilder {
         nodes: Vec::new(),
@@ -1233,15 +1239,23 @@ fn relation_text(element: &SnapshotElement) -> Option<String> {
     (!text.trim().is_empty()).then(|| text.trim().to_owned())
 }
 
-fn collect_name_sources(node: &SnapshotNode, sources: &mut HashMap<NodeId, String>) {
+fn collect_name_sources(
+    node: &SnapshotNode,
+    visible: &HashSet<NodeId>,
+    sources: &mut HashMap<NodeId, String>,
+) {
     let SnapshotNode::Element(element) = node else {
         return;
     };
+    if !visible.contains(&element.id()) {
+        // 关闭的 overlay 子树整棵不在场景里，后代同样不可见。
+        return;
+    }
     if let Some(text) = relation_text(element) {
         sources.insert(element.id(), text);
     }
     for child in element.children() {
-        collect_name_sources(child, sources);
+        collect_name_sources(child, visible, sources);
     }
 }
 
@@ -1360,7 +1374,7 @@ fn intrinsic_control_type(tag: &str) -> ControlType {
 #[cfg(test)]
 mod tests {
     use std::borrow::Cow;
-    use std::collections::HashMap;
+    use std::collections::{HashMap, HashSet};
 
     use zenui_presentation::{
         NodeId, NodeRef, PresentationKey, SnapshotAction, SnapshotActions, SnapshotAttr,
@@ -1369,8 +1383,8 @@ mod tests {
     use zenui_style::vocabulary::{AttrKey, ROLES, Role};
 
     use super::{
-        ControlType, LiveRegion, RangeValue, accessible_name, control_type, described_help,
-        live_region, live_text, range_value_of, relation_text, role_control_type,
+        ControlType, LiveRegion, RangeValue, accessible_name, collect_name_sources, control_type,
+        described_help, live_region, live_text, range_value_of, relation_text, role_control_type,
     };
 
     fn no_sources() -> HashMap<NodeId, String> {
@@ -1765,6 +1779,28 @@ mod tests {
         let undescribed =
             element_with_children("text-input", SnapshotSemantics::default(), Vec::new());
         assert_eq!(described_help(&undescribed, &sources), None);
+    }
+
+    #[test]
+    fn name_sources_skip_nodes_that_are_not_in_the_committed_scene() {
+        let element = element_with_children(
+            "view",
+            SnapshotSemantics::default().with_label("Hidden"),
+            Vec::new(),
+        );
+        let id = element.id();
+        let node = SnapshotNode::Element(element);
+        let mut sources = HashMap::new();
+        collect_name_sources(&node, &HashSet::new(), &mut sources);
+        assert!(
+            sources.is_empty(),
+            "a closed overlay subtree supplies no name or description text"
+        );
+
+        let mut visible = HashSet::new();
+        visible.insert(id);
+        collect_name_sources(&node, &visible, &mut sources);
+        assert_eq!(sources.get(&id).map(String::as_str), Some("Hidden"));
     }
 
     #[test]
