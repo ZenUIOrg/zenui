@@ -51,8 +51,8 @@ fn RowCount() -> MountResult<MountPlan> {
 
 #[test]
 fn the_ui_layer_is_reachable_through_the_facade() {
-    // 行为层的规范入口是 `zenui::ui::behavior`；当前没有导出项，路径本身
-    // 由这一导入固定。
+    // 行为层的规范入口是 `zenui::ui::behavior`；路径本身由这一导入固定，
+    // kernel 与 locale 的导出项再经子模块进入。
     use zenui::ui::behavior as _;
 
     let mut app = Runtime::new();

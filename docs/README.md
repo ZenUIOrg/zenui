@@ -63,6 +63,7 @@
 
 - [技术架构](internals/技术架构.md)：目标技术模型、身份、执行边界与研究借鉴。
 - [响应式与呈现](internals/响应式与呈现.md)：事件路由、turn、读源、提交管线、行身份与快照发布的当前契约。
+- [行为内核](internals/行为内核.md)：显式状态机、类型化命令、注入时钟、owner 生命周期与组合契约。
 - [渲染与平台](internals/渲染与平台.md)：布局、文本、绘制、内容接入和宿主能力。
 - [词汇登记](internals/词汇登记.md)：intrinsic、Role、属性键与事件键的类型化登记、快照语义边界与从字符串 role/aria 的迁移规则。
 - [设计 token 与主题](internals/token与主题.md)：颜色、间距、圆角、字体、阴影、动效与 z 层级 token，以及 light/dark/高对比度主题契约。

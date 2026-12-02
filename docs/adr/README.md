@@ -54,7 +54,7 @@
 | [0050](0050-focus-scopes-and-roving-focus.md) | 焦点作用域、模态语义与 roving focus | accepted | 2026-12-01 | - |
 | [0051](0051-text-editor-model.md) | 文本编辑器模型：多行、内部滚动与输入变体 | accepted | 2026-12-01 | - |
 | [0052](0052-renderer-owned-motion-and-paint-effects.md) | Renderer 拥有的动效、阴影与变换 | accepted | 2026-12-01 | - |
-| [0053](0053-behavior-kernel.md) | 行为内核：显式状态机与命令 | proposed | 2026-12-01 | - |
+| [0053](0053-behavior-kernel.md) | 行为内核：显式状态机与命令 | accepted | 2026-12-01 | - |
 | [0054](0054-uia-contract-matrix.md) | UIA 契约矩阵与真实性 | proposed | 2026-12-01 | - |
 | [0055](0055-ui-crate-and-facade.md) | UI crate、facade 与宏根路径 | accepted | 2026-12-01 | supersedes [0032](0032-public-api-tiers.md) |
 | [0056](0056-component-api-conventions.md) | 组件 API 约定 | proposed | 2026-12-01 | - |

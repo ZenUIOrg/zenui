@@ -67,6 +67,18 @@ _Avoid_: internal crates, hidden crates
 内部 crate `zenui-ui`（组件）与 `zenui-behavior`（行为）；组件是平台无关的挂载单元，行为是显式状态机与类型化命令。二者不依赖 renderer、host 或平台 crate，公共规范路径只有 facade 的 `zenui::ui`，行为经 `zenui::ui::behavior` 暴露（[ADR-0055](docs/adr/0055-ui-crate-and-facade.md)）。
 _Avoid_: widget crate, component facade
 
+**Behavior kernel**:
+`zenui::ui::behavior::kernel` 的显式状态机运行时：`Behavior` 定义封闭的状态/事件/命令，`BehaviorHost` 按实例持有状态并路由事件，注入 `Clock` 结算一次性计时器，过渡返回 `Transition`（下一状态、应用命令、计时器命令）。行为是纯过渡，不依赖 renderer、host 或平台（[ADR-0053](docs/adr/0053-behavior-kernel.md)、[行为内核](docs/internals/行为内核.md)）。
+_Avoid_: behavior runtime, state hooks
+
+**Behavior key**:
+`BehaviorHost::start` 返回的类型化实例句柄：绑定行为类型、槽位、代际与 host 身份。停止、槽位复用、跨 host 与 owner cleanup 之后的 key 都是 stale，事件被忽略（[行为内核](docs/internals/行为内核.md)）。
+_Avoid_: widget id, handler handle
+
+**Behavior timer**:
+行为过渡返回的一次性计时器命令（`TimerCommand::Set`/`Cancel`）：host 以“实例 + `TimerId`”为键，在注入时钟到期时派发类型化事件；重复 Set 替换，停止或卸载后取消（[行为内核](docs/internals/行为内核.md)）。
+_Avoid_: sleep, polling timer
+
 **Macro root**:
 `view!` 与 `component` 展开时生成的路径前缀；默认是 `::zenui` facade，内部 crate 用 `root = <path>;` 或 `#[component(root = <path>)]` 指向 `::zenui_runtime`，不需要 `extern crate … as zenui` 别名（[facade 规范路径](docs/internals/facade-规范路径.md#宏契约)）。
 _Avoid_: facade alias, extern crate hack
