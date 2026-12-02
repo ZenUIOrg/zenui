@@ -1220,3 +1220,162 @@ fn text_decoration_is_the_only_stateful_text_property() {
         );
     }
 }
+
+#[test]
+fn grid_display_templates_and_spans_map_to_the_closed_vocabulary() {
+    let parsed = parse_class_literal(
+        "grid flex grid-cols-none grid-cols-3 grid-rows-2 grid-cols-auto grid-cols-min \
+         grid-cols-max grid-rows-none grid-cols-fixed-4 grid-rows-fixed-2 \
+         col-span-2 row-span-3 col-span-full row-span-full",
+    )
+    .expect("parse");
+    assert_eq!(
+        parsed,
+        vec![
+            declaration(Property::Display, StyleValue::Display(Display::Grid)),
+            declaration(Property::Display, StyleValue::Display(Display::Flex)),
+            declaration(
+                Property::GridTemplateColumns,
+                StyleValue::GridTemplate(GridTemplate::none())
+            ),
+            declaration(
+                Property::GridTemplateColumns,
+                StyleValue::GridTemplate(GridTemplate::repeat(3, GridTrack::Fraction(1)))
+            ),
+            declaration(
+                Property::GridTemplateRows,
+                StyleValue::GridTemplate(GridTemplate::repeat(2, GridTrack::Fraction(1)))
+            ),
+            declaration(
+                Property::GridTemplateColumns,
+                StyleValue::GridTemplate(GridTemplate::single(GridTrack::Auto))
+            ),
+            declaration(
+                Property::GridTemplateColumns,
+                StyleValue::GridTemplate(GridTemplate::single(GridTrack::MinContent))
+            ),
+            declaration(
+                Property::GridTemplateColumns,
+                StyleValue::GridTemplate(GridTemplate::single(GridTrack::MaxContent))
+            ),
+            declaration(
+                Property::GridTemplateRows,
+                StyleValue::GridTemplate(GridTemplate::none())
+            ),
+            token(
+                Property::GridTemplateColumns,
+                TokenId::Spacing(SpacingToken::Step4)
+            ),
+            token(
+                Property::GridTemplateRows,
+                TokenId::Spacing(SpacingToken::Step2)
+            ),
+            declaration(
+                Property::GridColumn,
+                StyleValue::GridSpan(GridSpan::Tracks(2))
+            ),
+            declaration(Property::GridRow, StyleValue::GridSpan(GridSpan::Tracks(3))),
+            declaration(Property::GridColumn, StyleValue::GridSpan(GridSpan::Full)),
+            declaration(Property::GridRow, StyleValue::GridSpan(GridSpan::Full)),
+        ]
+    );
+    let theme = Theme::light();
+    assert_eq!(
+        resolve(parsed[9].value(), &theme),
+        StyleValue::Points(16),
+        "a fixed template carries the spacing token; the theme resolves it to 16 points"
+    );
+}
+
+#[test]
+fn grid_auto_tracks_flow_and_gaps_map_to_their_properties() {
+    let parsed = parse_class_literal(
+        "auto-cols-auto auto-cols-min auto-cols-max auto-cols-fr auto-rows-auto \
+         auto-rows-fr auto-cols-6 auto-rows-3 grid-flow-row grid-flow-col \
+         grid-flow-row-dense grid-flow-col-dense gap-x-2 gap-y-6 gap-4",
+    )
+    .expect("parse");
+    let track = |property, value| declaration(property, StyleValue::GridTrack(value));
+    assert_eq!(
+        parsed,
+        vec![
+            track(Property::GridAutoColumns, GridTrack::Auto),
+            track(Property::GridAutoColumns, GridTrack::MinContent),
+            track(Property::GridAutoColumns, GridTrack::MaxContent),
+            track(Property::GridAutoColumns, GridTrack::Fraction(1)),
+            track(Property::GridAutoRows, GridTrack::Auto),
+            track(Property::GridAutoRows, GridTrack::Fraction(1)),
+            token(
+                Property::GridAutoColumns,
+                TokenId::Spacing(SpacingToken::Step6)
+            ),
+            token(
+                Property::GridAutoRows,
+                TokenId::Spacing(SpacingToken::Step3)
+            ),
+            declaration(
+                Property::GridAutoFlow,
+                StyleValue::GridAutoFlow(GridAutoFlow::Row)
+            ),
+            declaration(
+                Property::GridAutoFlow,
+                StyleValue::GridAutoFlow(GridAutoFlow::Column)
+            ),
+            declaration(
+                Property::GridAutoFlow,
+                StyleValue::GridAutoFlow(GridAutoFlow::RowDense)
+            ),
+            declaration(
+                Property::GridAutoFlow,
+                StyleValue::GridAutoFlow(GridAutoFlow::ColumnDense)
+            ),
+            token(Property::ColumnGap, TokenId::Spacing(SpacingToken::Step2)),
+            token(Property::RowGap, TokenId::Spacing(SpacingToken::Step6)),
+            token(Property::Gap, TokenId::Spacing(SpacingToken::Step4)),
+        ]
+    );
+}
+
+#[test]
+fn grid_templates_and_spans_are_bounded_and_layout_only() {
+    for (bad, message) in [
+        ("grid-cols-0", "grid track count is outside 1..=12"),
+        ("grid-rows-13", "grid track count is outside 1..=12"),
+        ("grid-cols-many", "unknown grid track count"),
+        ("grid-cols-fixed-9", "unknown grid track step"),
+        ("col-span-0", "grid span is outside 1..=12"),
+        ("row-span-13", "grid span is outside 1..=12"),
+        ("col-span-many", "unknown grid span"),
+        ("gap-x-9", "unknown grid gap step"),
+        ("auto-rows-9", "unknown grid track step"),
+    ] {
+        let errors = parse_class_literal(bad).expect_err("invalid grid utility");
+        assert_eq!(errors[0].message(), message, "{bad}");
+    }
+    for class in [
+        "hover:grid",
+        "focus:grid-cols-2",
+        "active:col-span-2",
+        "checked:grid-flow-col",
+    ] {
+        let errors = parse_class_literal(class).expect_err("layout in a state variant");
+        assert_eq!(
+            errors[0].message(),
+            "state variants may only set paint properties"
+        );
+    }
+    for property in [
+        Property::Display,
+        Property::GridTemplateColumns,
+        Property::GridTemplateRows,
+        Property::GridAutoColumns,
+        Property::GridAutoRows,
+        Property::GridAutoFlow,
+        Property::GridColumn,
+        Property::GridRow,
+        Property::RowGap,
+        Property::ColumnGap,
+    ] {
+        assert!(!property.is_paint(), "{property:?} changes layout");
+    }
+}

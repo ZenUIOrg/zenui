@@ -10,9 +10,10 @@ use crate::token::{
     ShadowToken, SpacingToken, TokenId, ZLayerToken,
 };
 use crate::{
-    AlignSelf, AspectRatio, BorderStyle, Condition, Cursor, ImageAlignX, ImageAlignY, ObjectFit,
-    Overflow, OverflowWrap, PaintTransform, Position, Property, StyleDeclaration, StyleValue,
-    TextAlign, TextDecoration, TextOverflow, TextWrapMode, Transition, WordBreak,
+    AlignSelf, AspectRatio, BorderStyle, Condition, Cursor, Display, GridAutoFlow, GridSpan,
+    GridTemplate, GridTrack, ImageAlignX, ImageAlignY, ObjectFit, Overflow, OverflowWrap,
+    PaintTransform, Position, Property, StyleDeclaration, StyleValue, TextAlign, TextDecoration,
+    TextOverflow, TextWrapMode, Transition, WordBreak,
 };
 
 /// 一个无法解析的 class token。`offset` 是 token 在字面量中的字符偏移。
@@ -103,6 +104,8 @@ fn parse_token(token: &str) -> Result<Vec<StyleDeclaration>, &'static str> {
         declarations.push(StyleDeclaration::new(property, value, condition));
     };
     match token {
+        "flex" => push(Property::Display, StyleValue::Display(Display::Flex)),
+        "grid" => push(Property::Display, StyleValue::Display(Display::Grid)),
         "flex-row" => push(Property::FlexDirection, StyleValue::Row),
         "flex-col" => push(Property::FlexDirection, StyleValue::Column),
         "flex-wrap" => push(Property::FlexWrap, StyleValue::Wrap),
@@ -439,6 +442,22 @@ fn parse_token(token: &str) -> Result<Vec<StyleDeclaration>, &'static str> {
                 );
             } else if let Some((property, width)) = border_side(token)? {
                 push(property, token_value(TokenId::BorderWidth(width)));
+            } else if let Some(template) = grid_template(token, "grid-cols-")? {
+                push(Property::GridTemplateColumns, template);
+            } else if let Some(template) = grid_template(token, "grid-rows-")? {
+                push(Property::GridTemplateRows, template);
+            } else if let Some(track) = auto_track(token, "auto-cols-")? {
+                push(Property::GridAutoColumns, track);
+            } else if let Some(track) = auto_track(token, "auto-rows-")? {
+                push(Property::GridAutoRows, track);
+            } else if let Some(flow) = grid_auto_flow(token) {
+                push(Property::GridAutoFlow, StyleValue::GridAutoFlow(flow));
+            } else if let Some(span) = grid_span(token, "col-span-")? {
+                push(Property::GridColumn, span);
+            } else if let Some(span) = grid_span(token, "row-span-")? {
+                push(Property::GridRow, span);
+            } else if let Some((property, value)) = grid_gap(token)? {
+                push(property, value);
             } else if let Some(step) = spacing(token, "px-")? {
                 let value = token_value(TokenId::Spacing(step));
                 push(Property::PaddingLeft, value);
@@ -602,6 +621,105 @@ fn push_tracking(push: &mut impl FnMut(Property, StyleValue), token: LetterSpaci
     push_token(push, Property::LetterSpacing, TokenId::LetterSpacing(token));
 }
 
+/// class 词表允许的最大显式轨道数与跨度；超过它的模板是展开期错误。
+pub const MAX_GRID_TRACK_COUNT: u8 = 12;
+
+/// 解析 `grid-cols-*` / `grid-rows-*`；不是该前缀时返回 `Ok(None)`。
+///
+/// 数字后缀是等宽弹性轨道（`repeat(n, minmax(0, 1fr))`），`auto`、`min`、
+/// `max` 是单个内容尺寸轨道，`fixed-<步长>` 是单个固定轨道（间距 token
+/// 在场景构建时解析）。模板只覆盖显式轨道。
+fn grid_template(token: &str, prefix: &str) -> Result<Option<StyleValue>, &'static str> {
+    let Some(step) = token.strip_prefix(prefix) else {
+        return Ok(None);
+    };
+    let value = match step {
+        "none" => StyleValue::GridTemplate(GridTemplate::none()),
+        "auto" => StyleValue::GridTemplate(GridTemplate::single(GridTrack::Auto)),
+        "min" => StyleValue::GridTemplate(GridTemplate::single(GridTrack::MinContent)),
+        "max" => StyleValue::GridTemplate(GridTemplate::single(GridTrack::MaxContent)),
+        _ => {
+            if let Some(fixed) = step.strip_prefix("fixed-") {
+                let step = spacing_step(fixed).ok_or("unknown grid track step")?;
+                StyleValue::Token(TokenId::Spacing(step))
+            } else {
+                let count = grid_track_count(step)?;
+                StyleValue::GridTemplate(GridTemplate::repeat(count, GridTrack::Fraction(1)))
+            }
+        }
+    };
+    Ok(Some(value))
+}
+
+/// 解析 `auto-cols-*` / `auto-rows-*` 隐式轨道尺寸；不是该前缀时返回 `Ok(None)`。
+fn auto_track(token: &str, prefix: &str) -> Result<Option<StyleValue>, &'static str> {
+    let Some(step) = token.strip_prefix(prefix) else {
+        return Ok(None);
+    };
+    let track = match step {
+        "auto" => GridTrack::Auto,
+        "min" => GridTrack::MinContent,
+        "max" => GridTrack::MaxContent,
+        "fr" => GridTrack::Fraction(1),
+        other => {
+            let step = spacing_step(other).ok_or("unknown grid track step")?;
+            return Ok(Some(StyleValue::Token(TokenId::Spacing(step))));
+        }
+    };
+    Ok(Some(StyleValue::GridTrack(track)))
+}
+
+/// 解析 `grid-flow-*`；其它 token 返回 `None`。
+fn grid_auto_flow(token: &str) -> Option<GridAutoFlow> {
+    match token {
+        "grid-flow-row" => Some(GridAutoFlow::Row),
+        "grid-flow-col" => Some(GridAutoFlow::Column),
+        "grid-flow-row-dense" => Some(GridAutoFlow::RowDense),
+        "grid-flow-col-dense" => Some(GridAutoFlow::ColumnDense),
+        _ => None,
+    }
+}
+
+/// 解析 `col-span-*` / `row-span-*`；不是该前缀时返回 `Ok(None)`。
+fn grid_span(token: &str, prefix: &str) -> Result<Option<StyleValue>, &'static str> {
+    let Some(step) = token.strip_prefix(prefix) else {
+        return Ok(None);
+    };
+    if step == "full" {
+        return Ok(Some(StyleValue::GridSpan(GridSpan::Full)));
+    }
+    let count: u16 = step.parse().map_err(|_| "unknown grid span")?;
+    if !(1..=u16::from(MAX_GRID_TRACK_COUNT)).contains(&count) {
+        return Err("grid span is outside 1..=12");
+    }
+    Ok(Some(StyleValue::GridSpan(GridSpan::Tracks(count))))
+}
+
+/// 解析 `gap-x-*` / `gap-y-*`；其它 `gap-*` 由通用间距分支处理。
+fn grid_gap(token: &str) -> Result<Option<(Property, StyleValue)>, &'static str> {
+    let Some(rest) = token.strip_prefix("gap-") else {
+        return Ok(None);
+    };
+    let (property, step) = if let Some(step) = rest.strip_prefix("x-") {
+        (Property::ColumnGap, step)
+    } else if let Some(step) = rest.strip_prefix("y-") {
+        (Property::RowGap, step)
+    } else {
+        return Ok(None);
+    };
+    let step = spacing_step(step).ok_or("unknown grid gap step")?;
+    Ok(Some((property, StyleValue::Token(TokenId::Spacing(step)))))
+}
+
+/// 显式模板的数字后缀；只接受 1–12。
+fn grid_track_count(step: &str) -> Result<u8, &'static str> {
+    let count: u8 = step.parse().map_err(|_| "unknown grid track count")?;
+    if !(1..=MAX_GRID_TRACK_COUNT).contains(&count) {
+        return Err("grid track count is outside 1..=12");
+    }
+    Ok(count)
+}
+
 /// class 词表允许的最大行数；超过它的 `line-clamp-*` 是展开期错误。
 pub const MAX_LINE_CLAMP: u16 = 32;
 
@@ -686,7 +804,12 @@ fn spacing(token: &str, prefix: &str) -> Result<Option<SpacingToken>, &'static s
     let Some(step) = token.strip_prefix(prefix) else {
         return Ok(None);
     };
-    let token = match step {
+    spacing_step(step).map(Some).ok_or("unknown spacing step")
+}
+
+/// 一个间距步长的 token；不在刻度里时返回 `None`。
+fn spacing_step(step: &str) -> Option<SpacingToken> {
+    Some(match step {
         "0" => SpacingToken::Step0,
         "1" => SpacingToken::Step1,
         "2" => SpacingToken::Step2,
@@ -699,7 +822,6 @@ fn spacing(token: &str, prefix: &str) -> Result<Option<SpacingToken>, &'static s
         "16" => SpacingToken::Step16,
         "20" => SpacingToken::Step20,
         "24" => SpacingToken::Step24,
-        _ => return Err("unknown spacing step"),
-    };
-    Ok(Some(token))
+        _ => return None,
+    })
 }

@@ -24,6 +24,10 @@ _Avoid_: platform backend, shell API
 窗口/应用级界面方向 `Ltr`/`Rtl`（`zenui::style::Direction`），作为场景环境输入驱动 flex 行顺序、`start`/`end` 逻辑对齐、文本起始对齐、滚动条侧与锚点逻辑侧；它不是组件参数，组件不自行翻转布局（[方向与 RTL](docs/reference/方向与RTL.md)）。
 _Avoid_: writing mode, locale (when meaning direction)
 
+**Grid layout**:
+Taffy grid 的封闭布局词汇：`grid` 切换容器的内部算法，`grid-cols-*` / `grid-rows-*` 给出显式模板，`auto-cols-*` / `auto-rows-*` 给出隐式轨道，`col-span-*` / `row-span-*` 表达跨度，`grid-flow-*` 选择自动放置；场景只消费 Taffy 输出的矩形，命中、damage 与 UIA 与 flex/绝对定位使用同一份几何（[布局参考](docs/reference/布局参考.md#网格布局)）。
+_Avoid_: CSS grid string, arbitrary track list
+
 **Pointer event**:
 down、move、up、cancel、enter、leave 六类 typed 输入事件；鼠标、笔与触控共享同一载荷：窗口逻辑坐标、目标局部坐标与矩形、命中路径、`PointerType`、指针 id、changed button、buttons、归一化压力与修饰键。down/move/up/cancel 走 capture/target/bubble，enter/leave 由命中路径变化派生且不冒泡；runtime 在松开时合成 click/dblclick（[ADR-0047](docs/adr/0047-unified-pointer-input.md)）。
 _Avoid_: mouse event, touch event (when meaning the unified contract)

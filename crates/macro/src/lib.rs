@@ -579,6 +579,16 @@ fn property_tokens(property: Property) -> TokenStream {
         Property::PaddingBottom => quote! { PaddingBottom },
         Property::PaddingLeft => quote! { PaddingLeft },
         Property::Gap => quote! { Gap },
+        Property::RowGap => quote! { RowGap },
+        Property::ColumnGap => quote! { ColumnGap },
+        Property::Display => quote! { Display },
+        Property::GridTemplateColumns => quote! { GridTemplateColumns },
+        Property::GridTemplateRows => quote! { GridTemplateRows },
+        Property::GridAutoColumns => quote! { GridAutoColumns },
+        Property::GridAutoRows => quote! { GridAutoRows },
+        Property::GridAutoFlow => quote! { GridAutoFlow },
+        Property::GridColumn => quote! { GridColumn },
+        Property::GridRow => quote! { GridRow },
         Property::FlexDirection => quote! { FlexDirection },
         Property::FlexWrap => quote! { FlexWrap },
         Property::AlignItems => quote! { AlignItems },
@@ -648,6 +658,36 @@ macro_rules! variant_tokens {
     };
 }
 
+/// 网格模板到同值构造调用；`const` 块里可求值。
+fn grid_template_tokens(template: zenui_style::GridTemplate, root: &syn::Path) -> TokenStream {
+    match template {
+        zenui_style::GridTemplate::None => quote! { #root::style::GridTemplate::none() },
+        zenui_style::GridTemplate::Single(track) => {
+            let track = grid_track_tokens(track, root);
+            quote! { #root::style::GridTemplate::single(#track) }
+        }
+        zenui_style::GridTemplate::Repeat { count, track } => {
+            let track = grid_track_tokens(track, root);
+            quote! { #root::style::GridTemplate::repeat(#count, #track) }
+        }
+    }
+}
+
+/// 网格轨道尺寸到同值枚举构造；`const` 块里可求值。
+fn grid_track_tokens(track: zenui_style::GridTrack, root: &syn::Path) -> TokenStream {
+    match track {
+        zenui_style::GridTrack::Auto => quote! { #root::style::GridTrack::Auto },
+        zenui_style::GridTrack::MinContent => quote! { #root::style::GridTrack::MinContent },
+        zenui_style::GridTrack::MaxContent => quote! { #root::style::GridTrack::MaxContent },
+        zenui_style::GridTrack::Fixed(points) => {
+            quote! { #root::style::GridTrack::Fixed(#points) }
+        }
+        zenui_style::GridTrack::Fraction(fraction) => {
+            quote! { #root::style::GridTrack::Fraction(#fraction) }
+        }
+    }
+}
+
 fn style_value_tokens(value: StyleValue, root: &syn::Path) -> TokenStream {
     match value {
         StyleValue::Points(points) => quote! { #root::style::StyleValue::Points(#points) },
@@ -658,6 +698,40 @@ fn style_value_tokens(value: StyleValue, root: &syn::Path) -> TokenStream {
         StyleValue::SpaceBetween => quote! { #root::style::StyleValue::SpaceBetween },
         StyleValue::FullWidth => quote! { #root::style::StyleValue::FullWidth },
         StyleValue::FullHeight => quote! { #root::style::StyleValue::FullHeight },
+        StyleValue::Display(display) => {
+            let display = variant_tokens!(display, zenui_style::Display, Flex, Grid);
+            quote! { #root::style::StyleValue::Display(#root::style::Display::#display) }
+        }
+        StyleValue::GridTemplate(template) => {
+            let template = grid_template_tokens(template, root);
+            quote! { #root::style::StyleValue::GridTemplate(#template) }
+        }
+        StyleValue::GridTrack(track) => {
+            let track = grid_track_tokens(track, root);
+            quote! { #root::style::StyleValue::GridTrack(#track) }
+        }
+        StyleValue::GridAutoFlow(flow) => {
+            let flow = variant_tokens!(
+                flow,
+                zenui_style::GridAutoFlow,
+                Row,
+                Column,
+                RowDense,
+                ColumnDense
+            );
+            quote! {
+                #root::style::StyleValue::GridAutoFlow(#root::style::GridAutoFlow::#flow)
+            }
+        }
+        StyleValue::GridSpan(span) => {
+            let span = match span {
+                zenui_style::GridSpan::Tracks(tracks) => {
+                    quote! { #root::style::GridSpan::Tracks(#tracks) }
+                }
+                zenui_style::GridSpan::Full => quote! { #root::style::GridSpan::Full },
+            };
+            quote! { #root::style::StyleValue::GridSpan(#span) }
+        }
         StyleValue::Position(position) => {
             let position = position_tokens(position);
             quote! { #root::style::StyleValue::Position(#root::style::Position::#position) }
