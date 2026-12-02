@@ -111,6 +111,14 @@ _Avoid_: autocomplete input, search field
 组件挂载拥有的 overlay 行为栈（`zenui::ui::behavior::popup`）：每个 popup 以稳定 `PopupId` 注册，打开顺序即层叠顺序，父项关闭先关闭仍在打开的子项；dismiss 原因互斥且按优先级收敛，受控模式只产生打开/关闭提案。放置、模态焦点作用域与进出场动画分别属于 B03、B07 与 B09，模型不复制它们（[弹层行为](docs/internals/弹层行为.md)）。
 _Avoid_: global overlay manager, popup singleton
 
+**Popover controller**:
+`zenui::ui::PopoverController`：一次 popover 挂载与 C05 弹层栈之间的共享适配句柄。它把触发器、悬停、Escape、外点 dismiss 层与宿主送入的锚点可见性/焦点事件翻译成弹层事件，把 `Open`/`Close`/`Focus` 命令落到打开信号与元素引用；受控来源的用户意图只产生提案。它不实现第二套 overlay 栈、焦点作用域或放置几何（[浮层组件](docs/reference/浮层组件.md)）。
+_Avoid_: popover singleton, overlay manager
+
+**Toast lane**:
+`ToastHost` 中一条可见 toast 固定占用的渲染槽位。存活的 toast 在生命周期内不移动 lane，关闭后的空 lane 由下一条晋升 toast 接管；这样实时区域节点身份保持稳定，堆叠位置变化不会重复播报同一段文本。lane 数由可见上限决定（[浮层组件](docs/reference/浮层组件.md)）。
+_Avoid_: toast index, live region slot
+
 **Drag session**:
 `zenui::ui::behavior::drag` 的共享指针会话：按下捕获并进入待定，位移达到阈值后拖拽，抬起提交；`pointercancel`、捕获丢失、失焦、隐藏、关闭、禁用与显式取消都收束到取消并释放捕获。会话只消费已提交指针位置、轨道与滚动几何，不读取宿主或 renderer（[拖拽与滑块模型](docs/internals/拖拽模型.md)）。
 _Avoid_: pointer grab (when meaning the session), resize state

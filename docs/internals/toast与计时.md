@@ -121,6 +121,10 @@ cargo test -p zenui --test ui --locked
 cargo run -p xtask --locked -- check-docs
 ```
 
+## 组件适配
+
+`zenui::ui::ToastHost` 与 `ToastQueue` 的组件契约（固定 lane、注入时钟的调用阶段、实时区域身份、动作与关闭按钮）见[浮层组件](../reference/浮层组件.md)。组件不读系统时间；队列的 `advance` 与应用帧/输入时钟的接线由应用负责。
+
 ## 相关文档
 
 - [行为内核](行为内核.md)：显式状态机、类型化命令、注入时钟与 owner 生命周期。

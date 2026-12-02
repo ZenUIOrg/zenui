@@ -1,0 +1,405 @@
+//! popover 控制器与组件的单元测试。
+
+#![allow(unused_braces)]
+
+use std::cell::RefCell;
+use std::rc::Rc;
+
+use zenui_macro::view;
+use zenui_presentation::{SnapshotAttr, SnapshotState};
+use zenui_runtime::{Intent, Key, MountPlan, MountResult, Runtime, Signal, signal};
+
+use super::*;
+
+fn trigger_plan(label: &'static str) -> impl Fn() -> MountResult<MountPlan> + 'static {
+    move || {
+        view! {
+            root = ::zenui_runtime;
+            <text>{label}</text>
+        }
+    }
+}
+
+fn mount_popover(options: PopoverOptions) -> (Runtime, PopoverController) {
+    let slot = Rc::new(RefCell::new(None));
+    let capture = Rc::clone(&slot);
+    let mut runtime = Runtime::new();
+    runtime
+        .mount(move || {
+            let controller = PopoverController::new(options)?;
+            *capture.borrow_mut() = Some(controller.clone());
+            let close = controller.clone();
+            let open = controller.clone();
+            let anchor = controller.clone();
+            let focus_lost = controller.clone();
+            let focus_inside = controller.clone();
+            view! {
+                root = ::zenui_runtime;
+                <view>
+                    <button aria:label="Open" on:click={move |_| open.open()}>"Open"</button>
+                    <button aria:label="Close" on:click={move |_| close.close()}>"Close"</button>
+                    <button
+                        aria:label="Anchor hidden"
+                        on:click={move |_| anchor.anchor_visible(false)}
+                    >
+                        "Anchor hidden"
+                    </button>
+                    <button
+                        aria:label="Focus lost"
+                        on:click={move |_| focus_lost.focus_changed(false)}
+                    >
+                        "Focus lost"
+                    </button>
+                    <button
+                        aria:label="Focus inside"
+                        on:click={move |_| focus_inside.focus_changed(true)}
+                    >
+                        "Focus inside"
+                    </button>
+                    <Popover
+                        label="Settings"
+                        trigger_label="Open settings"
+                        controller={controller}
+                        trigger={trigger_plan("Trigger text")}
+                    >
+                        <text>"Panel body"</text>
+                    </Popover>
+                </view>
+            }
+        })
+        .expect("mount popover");
+    let controller = slot.borrow().clone().expect("controller");
+    (runtime, controller)
+}
+
+fn overlay_open(runtime: &Runtime) -> Option<bool> {
+    runtime
+        .presentation()
+        .expect("snapshot")
+        .elements()
+        .find(|element| element.tag() == "overlay")
+        .and_then(|element| element.attr("open"))
+        .and_then(SnapshotAttr::as_bool)
+}
+
+#[test]
+fn options_defaults_are_stable() {
+    let options = PopoverOptions::default();
+    assert_eq!(
+        options.side_value(),
+        zenui_style::vocabulary::PlacementSide::Bottom
+    );
+    assert_eq!(
+        options.align_value(),
+        zenui_style::vocabulary::PlacementAlign::Start
+    );
+    assert!(options.dismisses_on_outside_press());
+    assert!(options.dismisses_on_escape());
+    assert!(!options.dismisses_on_focus_loss());
+    assert_eq!(options.triggers_value(), PopoverTrigger::CLICK);
+    assert!(!options.is_modal());
+}
+
+#[test]
+fn a_programmatic_open_publishes_the_overlay_and_expanded_state() {
+    let (mut runtime, _) = mount_popover(PopoverOptions::default());
+    assert_eq!(overlay_open(&runtime), Some(false));
+    runtime.click_label("Open").expect("click open");
+    assert_eq!(overlay_open(&runtime), Some(true));
+    let snapshot = runtime.presentation().expect("snapshot");
+    let trigger = snapshot.find_label("Open settings").expect("trigger label");
+    assert_eq!(
+        trigger.semantics().state(SnapshotState::Expanded),
+        Some(true)
+    );
+    runtime.click_label("Close").expect("click close");
+    assert_eq!(overlay_open(&runtime), Some(false));
+}
+
+#[test]
+fn a_visible_anchor_stays_open_and_a_hidden_anchor_closes() {
+    let (mut runtime, controller) = mount_popover(PopoverOptions::default());
+    runtime.click_label("Open").expect("open");
+    controller.anchor_visible(true);
+    assert!(controller.is_open());
+    runtime.click_label("Anchor hidden").expect("anchor hidden");
+    assert!(!controller.is_open());
+    assert_eq!(overlay_open(&runtime), Some(false));
+}
+
+#[test]
+fn focus_loss_closes_only_when_the_option_is_enabled() {
+    let (mut runtime, controller) = mount_popover(PopoverOptions::default());
+    runtime.click_label("Open").expect("open");
+    runtime.click_label("Focus lost").expect("focus lost");
+    assert!(
+        controller.is_open(),
+        "focus-loss dismissal is off by default"
+    );
+
+    let (mut runtime, controller) =
+        mount_popover(PopoverOptions::default().focus_loss_dismiss(true));
+    runtime.click_label("Open").expect("open");
+    runtime.click_label("Focus inside").expect("inside");
+    assert!(controller.is_open(), "focus inside the panel keeps it open");
+    runtime.click_label("Focus lost").expect("focus lost");
+    assert!(!controller.is_open());
+}
+
+#[test]
+fn an_arrow_reserves_the_requested_side_and_implies_clamp() {
+    let (runtime, _) = mount_popover(PopoverOptions::default().arrow(true));
+    let snapshot = runtime.presentation().expect("snapshot");
+    let overlay = snapshot
+        .elements()
+        .find(|element| element.tag() == "overlay")
+        .expect("overlay");
+    assert_eq!(
+        overlay.attr("collision").and_then(SnapshotAttr::as_text),
+        Some("clamp")
+    );
+    assert!(
+        snapshot.elements().any(|element| {
+            element.tag() == "icon"
+                && element.attr("name").and_then(SnapshotAttr::as_text) == Some("chevron-up")
+        }),
+        "a bottom popover points its arrow up"
+    );
+}
+
+#[test]
+fn a_trigger_click_toggles_between_open_and_closed() {
+    let (mut runtime, controller) = mount_popover(PopoverOptions::default());
+    let trigger = runtime
+        .presentation()
+        .expect("snapshot")
+        .find_label("Open settings")
+        .expect("trigger")
+        .id();
+    runtime
+        .dispatch_intent(Intent::click(trigger))
+        .expect("click");
+    assert!(controller.is_open());
+    runtime
+        .dispatch_intent(Intent::click(trigger))
+        .expect("click");
+    assert!(!controller.is_open());
+}
+
+#[test]
+fn escape_closes_an_open_popover() {
+    let (mut runtime, controller) = mount_popover(PopoverOptions::default());
+    runtime.click_label("Open").expect("click open");
+    assert!(controller.is_open());
+    let panel = runtime
+        .presentation()
+        .expect("snapshot")
+        .find_label("Settings")
+        .expect("panel")
+        .id();
+    runtime.focus_node(panel).expect("focus panel");
+    runtime
+        .dispatch_intent(Intent::keydown_with(
+            panel,
+            Key::Escape,
+            zenui_runtime::Code::Other(0),
+            zenui_runtime::Modifiers::new(false, false, false, false),
+            false,
+        ))
+        .expect("escape");
+    assert!(!controller.is_open());
+}
+
+#[test]
+fn a_controlled_source_only_opens_after_the_parent_writes_the_signal() {
+    let slot = Rc::new(RefCell::new(None::<(PopoverController, Signal<bool>)>));
+    let capture = Rc::clone(&slot);
+    let mut runtime = Runtime::new();
+    runtime
+        .mount(move || {
+            let open = signal(false);
+            let write = open;
+            let controller = PopoverController::new(
+                PopoverOptions::default()
+                    .open(PopoverOpen::Controlled(open))
+                    .on_open_change(move |value| write.set(value)),
+            )?;
+            *capture.borrow_mut() = Some((controller.clone(), open));
+            let toggle = controller.clone();
+            view! {
+                root = ::zenui_runtime;
+                <view>
+                    <button aria:label="Toggle" on:click={move |_| toggle.toggle()}>"Toggle"</button>
+                    <Popover
+                        label="Settings"
+                        trigger_label="Open settings"
+                        controller={controller}
+                        trigger={trigger_plan("Trigger text")}
+                    >
+                        <text>"Panel body"</text>
+                    </Popover>
+                </view>
+            }
+        })
+        .expect("mount popover");
+    let (_controller, _open) = slot.borrow().clone().expect("controller");
+    runtime.click_label("Toggle").expect("toggle");
+    assert_eq!(
+        overlay_open(&runtime),
+        Some(true),
+        "the parent wrote the controlled signal and the view converged"
+    );
+}
+
+#[test]
+fn a_controlled_close_waits_for_the_parent_and_converges() {
+    let slot = Rc::new(RefCell::new(None::<(PopoverController, Signal<bool>)>));
+    let capture = Rc::clone(&slot);
+    let mut runtime = Runtime::new();
+    runtime
+        .mount(move || {
+            let open = signal(true);
+            let write = open;
+            let controller = PopoverController::new(
+                PopoverOptions::default()
+                    .open(PopoverOpen::Controlled(open))
+                    .on_open_change(move |value| write.set(value)),
+            )?;
+            *capture.borrow_mut() = Some((controller.clone(), open));
+            let close = controller.clone();
+            let sync = controller.clone();
+            let write_false = open;
+            view! {
+                root = ::zenui_runtime;
+                <view>
+                    <button aria:label="Close" on:click={move |_| close.close()}>"Close"</button>
+                    <button aria:label="Sync" on:click={move |_| sync.sync()}>"Sync"</button>
+                    <button
+                        aria:label="Write false"
+                        on:click={move |_| write_false.set(false)}
+                    >
+                        "Write false"
+                    </button>
+                    <Popover
+                        label="Settings"
+                        trigger_label="Open settings"
+                        controller={controller}
+                        trigger={trigger_plan("Trigger text")}
+                    >
+                        <text>"Panel body"</text>
+                    </Popover>
+                </view>
+            }
+        })
+        .expect("mount popover");
+    let (_controller, _open) = slot.borrow().clone().expect("controller");
+    assert_eq!(overlay_open(&runtime), Some(true));
+    runtime.click_label("Close").expect("close proposal");
+    assert_eq!(
+        overlay_open(&runtime),
+        Some(false),
+        "the proposal was written by the parent and the view converged"
+    );
+
+    // 外部直接写入后，显式 sync 让弹层栈收敛。
+    runtime.click_label("Write false").expect("write false");
+    runtime.click_label("Sync").expect("sync");
+    assert_eq!(overlay_open(&runtime), Some(false));
+}
+
+#[test]
+fn a_controlled_lifecycle_close_notifies_the_parent() {
+    let mut runtime = Runtime::new();
+    runtime
+        .mount(move || {
+            let open = signal(true);
+            let write = open;
+            let controller = PopoverController::new(
+                PopoverOptions::default()
+                    .open(PopoverOpen::Controlled(open))
+                    .on_open_change(move |value| write.set(value)),
+            )?;
+            let anchor = controller.clone();
+            view! {
+                root = ::zenui_runtime;
+                <view>
+                    <button
+                        aria:label="Anchor hidden"
+                        on:click={move |_| anchor.anchor_visible(false)}
+                    >
+                        "Anchor hidden"
+                    </button>
+                    <Popover
+                        label="Settings"
+                        trigger_label="Open settings"
+                        controller={controller}
+                        trigger={trigger_plan("Trigger text")}
+                    >
+                        <text>"Panel body"</text>
+                    </Popover>
+                </view>
+            }
+        })
+        .expect("mount popover");
+    assert_eq!(overlay_open(&runtime), Some(true));
+    runtime.click_label("Anchor hidden").expect("anchor hidden");
+    assert_eq!(
+        overlay_open(&runtime),
+        Some(false),
+        "the lifecycle close writes the controlled source false"
+    );
+}
+
+#[test]
+fn a_parent_close_cascades_to_nested_controllers() {
+    let slot = Rc::new(RefCell::new(None::<(PopoverController, PopoverController)>));
+    let capture = Rc::clone(&slot);
+    let mut runtime = Runtime::new();
+    runtime
+        .mount(move || {
+            let parent = PopoverController::new(PopoverOptions::default())?;
+            let child = PopoverController::child_of(&parent, PopoverOptions::default())?;
+            *capture.borrow_mut() = Some((parent.clone(), child.clone()));
+            let open_parent = parent.clone();
+            let open_child = child.clone();
+            let close_parent = parent.clone();
+            view! {
+                root = ::zenui_runtime;
+                <view>
+                    <button aria:label="Open parent" on:click={move |_| open_parent.open()}>
+                        "Open parent"
+                    </button>
+                    <button aria:label="Open child" on:click={move |_| open_child.open()}>
+                        "Open child"
+                    </button>
+                    <button aria:label="Close parent" on:click={move |_| close_parent.close()}>
+                        "Close parent"
+                    </button>
+                    <Popover
+                        label="Outer"
+                        trigger_label="Outer trigger"
+                        controller={parent}
+                        trigger={trigger_plan("Outer trigger")}
+                    >
+                        <Popover
+                            label="Inner"
+                            trigger_label="Inner trigger"
+                            controller={child}
+                            trigger={trigger_plan("Inner trigger")}
+                        >
+                            <text>"Inner body"</text>
+                        </Popover>
+                    </Popover>
+                </view>
+            }
+        })
+        .expect("mount nested popovers");
+    let (parent, child) = slot.borrow().clone().expect("controllers");
+    runtime.click_label("Open parent").expect("open parent");
+    runtime.click_label("Open child").expect("open child");
+    assert!(parent.is_open());
+    assert!(child.is_open());
+    runtime.click_label("Close parent").expect("close parent");
+    assert!(!parent.is_open());
+    assert!(!child.is_open(), "the parent close cascades");
+}

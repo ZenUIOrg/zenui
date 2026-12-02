@@ -1,0 +1,554 @@
+//! toast 队列控制器：C09 队列/计时行为与固定 lane 的组件状态。
+//!
+//! 每条可见 toast 占用一个固定 lane，lane 在 toast 生命周期内不移动；关闭
+//! 后的空 lane 由下一条晋升 toast 接管。这样存活 toast 的 live region 节点
+//! 身份保持不变，关闭与新建不会让同一段文本被重复播报。
+//!
+//! 时间只经注入时钟：控制器保存最近一次 [`ToastQueue::advance`] 的读数，所有
+//! 用户事件都携带同一读数。调用这些方法的位置与写 `Signal` 相同，必须是
+//! 事件或交付处理器；应用可以把自己的帧/输入时刻传进来。
+
+use std::cell::{Cell, RefCell};
+use std::collections::{HashMap, HashSet};
+use std::rc::Rc;
+use std::time::Duration;
+
+use zenui_behavior::kernel::{BehaviorHost, BehaviorKey, Clock, Command};
+use zenui_behavior::popup::DismissReason;
+use zenui_behavior::toast::{
+    ToastBehavior, ToastConfig, ToastEvent, ToastId, ToastPhase, ToastPoliteness, ToastState,
+};
+use zenui_runtime::{Memo, MountResult, Read, Signal, mount_cx};
+
+use super::options::{ToastAction, ToastOptions, ToastRequest, ToastVariant};
+
+/// 队列内部的命令目标；与 `ToastId` 一一对应，但入队前就要有句柄。
+pub(crate) type ToastKey = u64;
+
+/// 一个 lane 的显示快照。
+///
+/// 快照只包含可呈现数据；动作处理器与超时等队列策略留在控制器内部。存储
+/// 在 lane 的 `Signal` 里，同一条 toast 的文本更新（同键替换）走值更新，
+/// 不重建节点。
+#[derive(Clone, Debug, PartialEq)]
+pub struct ToastSlot {
+    id: ToastId,
+    title: String,
+    description: Option<String>,
+    variant: ToastVariant,
+    politeness: ToastPoliteness,
+    action_label: Option<String>,
+}
+
+impl ToastSlot {
+    /// toast 标识；关闭与动作使用它。
+    pub const fn id(&self) -> ToastId {
+        self.id
+    }
+
+    /// 标题。
+    pub fn title(&self) -> &str {
+        &self.title
+    }
+
+    /// 描述。
+    pub fn description(&self) -> Option<&str> {
+        self.description.as_deref()
+    }
+
+    /// 状态变体。
+    pub const fn variant(&self) -> ToastVariant {
+        self.variant
+    }
+
+    /// 实时区域礼貌级别；`status` 或 `alert`。
+    pub const fn politeness(&self) -> ToastPoliteness {
+        self.politeness
+    }
+
+    /// 动作按钮文本；没有动作时为 `None`。
+    pub fn action_label(&self) -> Option<&str> {
+        self.action_label.as_deref()
+    }
+}
+
+/// 一条 toast 最近一次离开可见的记录。
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct ToastClosed {
+    id: ToastId,
+    reason: DismissReason,
+}
+
+impl ToastClosed {
+    /// 关闭的 toast。
+    pub const fn id(self) -> ToastId {
+        self.id
+    }
+
+    /// 关闭原因；`Timeout`、`Overflow`、`Explicit` 或窗口生命周期原因。
+    pub const fn reason(self) -> DismissReason {
+        self.reason
+    }
+}
+
+/// 未取走的关闭记录保留上限；诊断不随会话长度无界增长。
+const RETAINED_CLOSES: usize = 64;
+
+/// 注入时钟：控制器在每次 `advance` 时写入读数。
+struct ManualClock {
+    now: Rc<Cell<Duration>>,
+}
+
+impl Clock for ManualClock {
+    fn now(&self) -> Duration {
+        self.now.get()
+    }
+}
+
+/// 队列与组件共享的 toast 控制器。
+///
+/// 在挂载期（组件 setup 或窗口 factory）创建；`Clone` 共享同一份队列。
+/// 一个队列只应挂载一个 `ToastHost`：每个 lane 是一个实时区域，重复挂载
+/// 会重复公告。
+pub struct ToastQueue {
+    core: Rc<RefCell<ToastCore>>,
+}
+
+struct ToastCore {
+    host: BehaviorHost<Command<ToastKey>, ManualClock>,
+    key: BehaviorKey<ToastBehavior<ToastKey>>,
+    options: ToastOptions,
+    lanes: Vec<Signal<Option<ToastSlot>>>,
+    any_visible: Memo<bool>,
+    contents: HashMap<ToastKey, ToastContent>,
+    actions: HashMap<ToastKey, ToastAction>,
+    next_key: ToastKey,
+    closed: Vec<ToastClosed>,
+}
+
+#[derive(Clone, Debug)]
+struct ToastContent {
+    title: String,
+    description: Option<String>,
+    variant: ToastVariant,
+    politeness: ToastPoliteness,
+    action_label: Option<String>,
+}
+
+impl ToastQueue {
+    /// 用队列选项创建控制器；必须在挂载期调用。
+    ///
+    /// # Errors
+    ///
+    /// 没有挂载上下文、owner 拒绝 signal/memo 创建或行为实例启动失败时返回
+    /// 挂载错误。
+    pub fn new(options: ToastOptions) -> MountResult<Self> {
+        let mut cx = mount_cx()?;
+        let now = Rc::new(Cell::new(Duration::ZERO));
+        let mut host = BehaviorHost::mount(
+            &mut cx,
+            ManualClock {
+                now: Rc::clone(&now),
+            },
+        )?;
+        let key = host
+            .start(ToastBehavior::new(options.queue_config()))
+            .map_err(|_| zenui_runtime::MountError::Component("ToastHost"))?;
+        let mut lanes = Vec::with_capacity(options.max_visible());
+        for _ in 0..options.max_visible() {
+            lanes.push(cx.signal(None)?);
+        }
+        let any_visible = {
+            let lanes = lanes.clone();
+            cx.memo(move || lanes.iter().any(|lane| lane.get().is_some()))?
+        };
+        Ok(Self {
+            core: Rc::new(RefCell::new(ToastCore {
+                host,
+                key,
+                options,
+                lanes,
+                any_visible,
+                contents: HashMap::new(),
+                actions: HashMap::new(),
+                next_key: 1,
+                closed: Vec::new(),
+            })),
+        })
+    }
+
+    /// 入队一条 toast；返回分配的标识。
+    ///
+    /// 标题为空、控制器正在被重入、标识空间耗尽或行为宿主已停止时返回
+    /// `None`。
+    pub fn push(&self, request: ToastRequest) -> Option<ToastId> {
+        let mut core = self.core.try_borrow_mut().ok()?;
+        core.push(request)
+    }
+
+    /// 显式关闭一条 toast；排队中的条目直接丢弃。
+    pub fn dismiss(&self, id: ToastId) {
+        self.with_core(|core| core.dismiss(id));
+    }
+
+    /// 指针进入/离开一条可见 toast。
+    pub fn hover(&self, id: ToastId, entered: bool) {
+        self.with_core(|core| core.pause(id, entered, Pause::Pointer));
+    }
+
+    /// 焦点进入/离开一条可见 toast。
+    pub fn focus(&self, id: ToastId, entered: bool) {
+        self.with_core(|core| core.pause(id, entered, Pause::Focus));
+    }
+
+    /// 把注入时钟推进到 `now` 并结算到期计时器。
+    ///
+    /// 时间可以倒退；仍在未来的计时器不会提前触发，已经移除的条目对应的
+    /// 到期事件是 stale。
+    pub fn advance(&self, now: Duration) {
+        self.with_core(|core| core.advance(now));
+    }
+
+    /// 窗口隐藏：关闭全部可见 toast、丢弃排队项并取消计时器。
+    pub fn window_hidden(&self) {
+        self.with_core(|core| {
+            let report = core.host.dispatch(&core.key, ToastEvent::WindowHidden);
+            core.reconcile(report.state_changed());
+        });
+    }
+
+    /// 窗口关闭：原因记为 `WindowClosed`，其余同隐藏。
+    pub fn window_closed(&self) {
+        self.with_core(|core| {
+            let report = core.host.dispatch(&core.key, ToastEvent::WindowClosed);
+            core.reconcile(report.state_changed());
+        });
+    }
+
+    /// 取走最近一次状态替换产生的关闭记录，按 `Close` 命令顺序。
+    ///
+    /// 未取走的记录最多保留 64 条；更早的记录被丢弃，避免长会话里诊断
+    /// 缓冲无界增长。
+    pub fn take_closed(&self) -> Vec<ToastClosed> {
+        self.core
+            .try_borrow_mut()
+            .map(|mut core| std::mem::take(&mut core.closed))
+            .unwrap_or_default()
+    }
+
+    /// 当前可见条目，按队列顺序。
+    pub fn visible(&self) -> Vec<ToastId> {
+        self.core
+            .try_borrow()
+            .ok()
+            .map(|core| core.visible_ids())
+            .unwrap_or_default()
+    }
+
+    /// 一条 toast 是否正在显示。
+    pub fn is_visible(&self, id: ToastId) -> bool {
+        self.core
+            .try_borrow()
+            .is_ok_and(|core| core.phase(id) == Some(ToastPhase::Visible))
+    }
+
+    /// 一条 toast 是否被悬停或焦点暂停；未知标识返回 `None`。
+    pub fn is_paused(&self, id: ToastId) -> Option<bool> {
+        self.core.try_borrow().ok().and_then(|core| {
+            core.host
+                .state(&core.key)
+                .and_then(|state| state.paused(id))
+        })
+    }
+
+    /// 存活条目数（可见加排队）。
+    pub fn len(&self) -> usize {
+        self.core
+            .try_borrow()
+            .ok()
+            .and_then(|core| core.host.state(&core.key).map(ToastState::len))
+            .unwrap_or(0)
+    }
+
+    /// 是否没有存活条目。
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    /// 队列选项。
+    pub fn options(&self) -> ToastOptions {
+        self.core
+            .try_borrow()
+            .map(|core| core.options)
+            .unwrap_or_default()
+    }
+
+    pub(crate) fn slots(&self) -> Vec<Signal<Option<ToastSlot>>> {
+        self.core
+            .try_borrow()
+            .map(|core| core.lanes.clone())
+            .unwrap_or_default()
+    }
+
+    pub(crate) fn any_visible_read(&self) -> Read<bool> {
+        self.core
+            .try_borrow()
+            .map(|core| Read::from(core.any_visible))
+            .unwrap_or(Read::Static(false))
+    }
+
+    /// 调用一次条目的动作处理器；未知或已关闭条目是无操作。
+    pub(crate) fn invoke_action(&self, id: ToastId) {
+        let action = self.core.try_borrow().ok().and_then(|core| {
+            let state = core.host.state(&core.key)?;
+            let target = state
+                .entries()
+                .find(|(entry, _)| *entry == id)
+                .map(|(_, config)| *config.target())?;
+            core.actions.get(&target).cloned()
+        });
+        if let Some(action) = action {
+            action.call();
+        }
+    }
+
+    fn with_core(&self, f: impl FnOnce(&mut ToastCore)) {
+        if let Ok(mut core) = self.core.try_borrow_mut() {
+            f(&mut core);
+        }
+    }
+}
+
+impl Clone for ToastQueue {
+    fn clone(&self) -> Self {
+        Self {
+            core: Rc::clone(&self.core),
+        }
+    }
+}
+
+impl std::fmt::Debug for ToastQueue {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ToastQueue")
+            .field("visible", &self.visible().len())
+            .field("len", &self.len())
+            .finish_non_exhaustive()
+    }
+}
+
+#[derive(Clone, Copy)]
+enum Pause {
+    Pointer,
+    Focus,
+}
+
+impl ToastCore {
+    fn push(&mut self, request: ToastRequest) -> Option<ToastId> {
+        if request.title.trim().is_empty() {
+            return None;
+        }
+        let politeness = request
+            .politeness
+            .unwrap_or_else(|| request.variant.default_politeness());
+        let content = ToastContent {
+            title: request.title.clone(),
+            description: request.description.clone(),
+            variant: request.variant,
+            politeness,
+            action_label: request
+                .action
+                .as_ref()
+                .map(|action| action.label().to_owned()),
+        };
+        let now = self.host.now();
+        let existing = self.host.state(&self.key).and_then(|state| {
+            let dedupe = request.dedupe.as_deref()?;
+            state
+                .entries()
+                .find(|(_, config)| config.dedupe() == Some(dedupe))
+                .map(|(id, config)| (id, *config.target()))
+        });
+        if let Some((id, target)) = existing {
+            // C09 的同键替换保留既有标识与目标；内容也写到旧目标下。
+            self.contents.insert(target, content);
+            match &request.action {
+                Some(action) => {
+                    self.actions.insert(target, action.clone());
+                }
+                None => {
+                    self.actions.remove(&target);
+                }
+            }
+            let changed = self.enqueue_config(target, &request, politeness, now);
+            self.reconcile(changed);
+            return Some(id);
+        }
+        if self.next_key == 0 {
+            return None;
+        }
+        let target = self.next_key;
+        self.next_key = self.next_key.wrapping_add(1);
+        self.contents.insert(target, content);
+        if let Some(action) = &request.action {
+            self.actions.insert(target, action.clone());
+        } else {
+            self.actions.remove(&target);
+        }
+        let changed = self.enqueue_config(target, &request, politeness, now);
+        self.reconcile(changed);
+        self.host.state(&self.key).and_then(|state| {
+            state
+                .entries()
+                .find(|(_, config)| *config.target() == target)
+                .map(|(id, _)| id)
+        })
+    }
+
+    fn enqueue_config(
+        &mut self,
+        target: ToastKey,
+        request: &ToastRequest,
+        politeness: ToastPoliteness,
+        now: Duration,
+    ) -> bool {
+        let mut config = ToastConfig::new(target)
+            .with_priority(request.priority)
+            .with_politeness(politeness);
+        config = match request.timeout {
+            Some(timeout) => config.with_timeout(timeout),
+            None => config.persistent(),
+        };
+        if let Some(dedupe) = &request.dedupe {
+            config = config.with_dedupe(dedupe.clone());
+        }
+        self.host
+            .dispatch(&self.key, ToastEvent::Enqueue { toast: config, now })
+            .state_changed()
+    }
+
+    fn dismiss(&mut self, id: ToastId) {
+        let now = self.host.now();
+        let report = self.host.dispatch(&self.key, ToastEvent::Close { id, now });
+        self.reconcile(report.state_changed());
+    }
+
+    fn pause(&mut self, id: ToastId, entered: bool, source: Pause) {
+        let now = self.host.now();
+        let event = match (source, entered) {
+            (Pause::Pointer, true) => ToastEvent::PointerEnter { id, now },
+            (Pause::Pointer, false) => ToastEvent::PointerLeave { id, now },
+            (Pause::Focus, true) => ToastEvent::FocusIn { id, now },
+            (Pause::Focus, false) => ToastEvent::FocusOut { id, now },
+        };
+        let _ = self.host.dispatch(&self.key, event);
+    }
+
+    fn advance(&mut self, now: Duration) {
+        self.host.clock().now.set(now);
+        if let Ok(report) = self.host.poll_timers() {
+            // 被取消、已关闭或暂停的条目不会触发关闭；`fired` 只用于
+            // 诊断，队列状态仍是唯一事实。
+            let changed = report.state_changes() > 0;
+            self.reconcile(changed);
+        }
+    }
+
+    fn phase(&self, id: ToastId) -> Option<ToastPhase> {
+        self.host.state(&self.key).and_then(|state| state.phase(id))
+    }
+
+    fn visible_ids(&self) -> Vec<ToastId> {
+        self.host
+            .state(&self.key)
+            .map(|state| state.visible().collect())
+            .unwrap_or_default()
+    }
+
+    /// 把 lane 与 C09 队列状态对齐。
+    ///
+    /// 存活 lane 不移动：消失的条目清空 lane，新晋升条目占用第一个空 lane。
+    /// 可见条目的内容快照每次都对账，同键替换因此原地更新文本而不重建节点。
+    fn reconcile(&mut self, state_changed: bool) {
+        let Some(state) = self.host.state(&self.key) else {
+            return;
+        };
+        let mut desired: HashMap<ToastId, ToastSlot> = HashMap::new();
+        let mut order: Vec<ToastId> = Vec::new();
+        for (id, config) in state.entries() {
+            if !state.is_visible(id) {
+                continue;
+            }
+            let target = *config.target();
+            let Some(content) = self.contents.get(&target) else {
+                continue;
+            };
+            desired.insert(
+                id,
+                ToastSlot {
+                    id,
+                    title: content.title.clone(),
+                    description: content.description.clone(),
+                    variant: content.variant,
+                    politeness: content.politeness,
+                    action_label: content.action_label.clone(),
+                },
+            );
+            order.push(id);
+        }
+        let alive: HashSet<ToastId> = order.iter().copied().collect();
+        for lane in &self.lanes {
+            if let Some(slot) = lane.get()
+                && !alive.contains(&slot.id)
+            {
+                lane.set(None);
+            }
+        }
+        for lane in &self.lanes {
+            if let Some(slot) = lane.get()
+                && let Some(next) = desired.get(&slot.id)
+                && *next != slot
+            {
+                lane.set(Some(next.clone()));
+            }
+        }
+        let mut assigned: HashSet<ToastId> = self
+            .lanes
+            .iter()
+            .filter_map(|lane| lane.get().map(|slot| slot.id))
+            .collect();
+        for id in order {
+            if assigned.contains(&id) {
+                continue;
+            }
+            let Some(slot) = desired.get(&id).cloned() else {
+                continue;
+            };
+            if let Some(lane) = self.lanes.iter().find(|lane| lane.get().is_none()) {
+                lane.set(Some(slot));
+                assigned.insert(id);
+            }
+        }
+        // 关闭记录来自最近一次状态替换；只在状态确实替换时消费，避免把
+        // 上一次的关闭重复报告。
+        if state_changed {
+            for close in state.closed() {
+                self.closed.push(ToastClosed {
+                    id: close.id(),
+                    reason: close.reason(),
+                });
+            }
+            if self.closed.len() > RETAINED_CLOSES {
+                let excess = self.closed.len() - RETAINED_CLOSES;
+                self.closed.drain(..excess);
+            }
+        }
+        let alive_targets: HashSet<ToastKey> = state
+            .entries()
+            .map(|(_, config)| *config.target())
+            .collect();
+        self.contents
+            .retain(|target, _| alive_targets.contains(target));
+        self.actions
+            .retain(|target, _| alive_targets.contains(target));
+    }
+}
