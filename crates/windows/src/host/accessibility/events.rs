@@ -15,20 +15,26 @@ use windows::Win32::UI::Accessibility::{
     IRawElementProviderSimple, StructureChangeType_ChildAdded, StructureChangeType_ChildRemoved,
     StructureChangeType_ChildrenReordered, ToggleState_Off, ToggleState_On,
     UIA_AutomationFocusChangedEventId, UIA_ExpandCollapseExpandCollapseStatePropertyId,
-    UIA_IsEnabledPropertyId, UIA_RangeValueIsReadOnlyPropertyId,
+    UIA_IsEnabledPropertyId, UIA_LiveRegionChangedEventId, UIA_LiveSettingPropertyId,
+    UIA_MenuClosedEventId, UIA_MenuOpenedEventId, UIA_RangeValueIsReadOnlyPropertyId,
     UIA_RangeValueLargeChangePropertyId, UIA_RangeValueMaximumPropertyId,
     UIA_RangeValueMinimumPropertyId, UIA_RangeValueSmallChangePropertyId,
     UIA_RangeValueValuePropertyId, UIA_Selection_InvalidatedEventId,
     UIA_SelectionCanSelectMultiplePropertyId, UIA_SelectionIsSelectionRequiredPropertyId,
     UIA_SelectionItem_ElementRemovedFromSelectionEventId, UIA_SelectionItem_ElementSelectedEventId,
     UIA_SelectionItemIsSelectedPropertyId, UIA_ToggleToggleStatePropertyId,
-    UIA_ValueValuePropertyId, UiaAppendRuntimeId, UiaRaiseAutomationEvent,
-    UiaRaiseAutomationPropertyChangedEvent, UiaRaiseStructureChangedEvent,
+    UIA_ToolTipClosedEventId, UIA_ToolTipOpenedEventId, UIA_ValueValuePropertyId,
+    UIA_Window_WindowClosedEventId, UIA_Window_WindowOpenedEventId, UIA_WindowIsModalPropertyId,
+    UiaAppendRuntimeId, UiaRaiseAutomationEvent, UiaRaiseAutomationPropertyChangedEvent,
+    UiaRaiseStructureChangedEvent,
 };
 
+use zenui_style::vocabulary::Role;
+
 use super::{
-    AccessibilityTree, AccessibleNode, ProviderKey, WindowAccessibility, ZenProvider, bool_variant,
-    bstr_variant, expand_collapse_state, f64_variant, i32_variant,
+    AccessibilityTree, AccessibleNode, LiveRegion, ProviderKey, WindowAccessibility, ZenProvider,
+    bool_variant, bstr_variant, expand_collapse_state, f64_variant, i32_variant,
+    live_setting_value,
 };
 
 /// 一次发布对某个节点属性造成的变化。
@@ -93,6 +99,16 @@ pub(super) enum PropertyChange {
         old: bool,
         new: bool,
     },
+    /// 对话框已提交的 `modal` 状态；两侧都仍是对话框时才比较。
+    IsModal {
+        old: bool,
+        new: bool,
+    },
+    /// 实时区域的播报优先级；`status` 与 `alert` 之间的角色变化。
+    LiveSetting {
+        old: LiveRegion,
+        new: LiveRegion,
+    },
 }
 
 /// 一条待投递的 UIA 事件。
@@ -101,6 +117,34 @@ pub(super) enum PropertyChange {
 /// 由宿主窗口的默认运行时 ID 标识。
 #[derive(Debug, PartialEq)]
 pub(super) enum Event {
+    /// 窗口内对话框出现；在发布替换后投递。
+    WindowOpened {
+        node: i32,
+    },
+    /// 窗口内对话框消失；在发布替换前按旧树投递。
+    WindowClosed {
+        node: i32,
+    },
+    /// 菜单出现。
+    MenuOpened {
+        node: i32,
+    },
+    /// 菜单消失；在发布替换前按旧树投递。
+    MenuClosed {
+        node: i32,
+    },
+    /// 提示气泡出现。
+    ToolTipOpened {
+        node: i32,
+    },
+    /// 提示气泡消失；在发布替换前按旧树投递。
+    ToolTipClosed {
+        node: i32,
+    },
+    /// 实时区域的播报文本变化或区域新出现。
+    LiveRegionChanged {
+        node: i32,
+    },
     Focus {
         node: i32,
     },
@@ -152,6 +196,56 @@ pub(super) fn plan(
         .iter()
         .filter_map(|node| node.runtime_id.map(|id| (id, node)))
         .collect();
+    let next_by_runtime: HashMap<i32, &AccessibleNode> = next
+        .iter()
+        .filter_map(|node| node.runtime_id.map(|id| (id, node)))
+        .collect();
+
+    // 关闭事件先于其它事件规划，并留给发布路径在替换树之前按旧树投递：
+    // 元素已经消失后 provider 无法再解析它的 runtime ID。倒序前序遍历让
+    // 子层 overlay（例如菜单）先于外层对话框关闭。
+    for node in previous.nodes.iter().rev() {
+        let Some(kind) = overlay_kind(node) else {
+            continue;
+        };
+        let Some(runtime_id) = node.runtime_id else {
+            continue;
+        };
+        let still_present = next_by_runtime
+            .get(&runtime_id)
+            .and_then(|node| overlay_kind(node))
+            == Some(kind);
+        if still_present {
+            continue;
+        }
+        events.push(match kind {
+            OverlayKind::Window => Event::WindowClosed { node: runtime_id },
+            OverlayKind::Menu => Event::MenuClosed { node: runtime_id },
+            OverlayKind::ToolTip => Event::ToolTipClosed { node: runtime_id },
+        });
+    }
+
+    // 打开事件按前序投递：外层对话框先于其内部菜单/提示出现。
+    for node in next.iter() {
+        let Some(kind) = overlay_kind(node) else {
+            continue;
+        };
+        let Some(runtime_id) = node.runtime_id else {
+            continue;
+        };
+        let was_present = previous_by_runtime
+            .get(&runtime_id)
+            .and_then(|node| overlay_kind(node))
+            == Some(kind);
+        if was_present {
+            continue;
+        }
+        events.push(match kind {
+            OverlayKind::Window => Event::WindowOpened { node: runtime_id },
+            OverlayKind::Menu => Event::MenuOpened { node: runtime_id },
+            OverlayKind::ToolTip => Event::ToolTipOpened { node: runtime_id },
+        });
+    }
 
     // 结构：按前序遍历本次树的父节点。新子树只在本层产生一条 ChildAdded；
     // 其内部子节点由客户端在收到事件后重新读取。已移除的子树同理。
@@ -373,6 +467,34 @@ pub(super) fn plan(
                 });
             }
         }
+        // 对话框在两次发布之间切换 `modal` 时通知 WindowPattern.IsModal。
+        // 对话框新出现或消失由 WindowOpened/WindowClosed 表达。
+        if old.is_dialog() && node.is_dialog() {
+            let old_modal = old.modal() == Some(true);
+            let new_modal = node.modal() == Some(true);
+            if old_modal != new_modal {
+                events.push(Event::Property {
+                    target: Some(runtime_id),
+                    change: PropertyChange::IsModal {
+                        old: old_modal,
+                        new: new_modal,
+                    },
+                });
+            }
+        }
+        // 实时区域在 `status` 与 `alert` 之间切换时通知 LiveSetting；
+        // 从非实时区域变为实时区域由播报事件表达。
+        if let (Some(old_live), Some(new_live)) = (old.live_region(), node.live_region())
+            && old_live != new_live
+        {
+            events.push(Event::Property {
+                target: Some(runtime_id),
+                change: PropertyChange::LiveSetting {
+                    old: old_live,
+                    new: new_live,
+                },
+            });
+        }
     }
 
     // 容器的选中集合变化：每个容器在一次发布中至多一条 Invalidate，
@@ -397,6 +519,49 @@ pub(super) fn plan(
         }
     }
 
+    // 实时区域播报：一次发布每个区域至多一条；文本没有变化时不重复播报。
+    // 新出现的区域立即播报（toast 在插入的同一份提交里就带有文本）。
+    let mut changed: Vec<(usize, i32)> = Vec::new();
+    for (index, node) in next.nodes.iter().enumerate() {
+        if node.live_region().is_none() {
+            continue;
+        }
+        let Some(text) = node.live_text() else {
+            continue;
+        };
+        if text.is_empty() {
+            continue;
+        }
+        let Some(runtime_id) = node.runtime_id else {
+            continue;
+        };
+        let announce = match previous_by_runtime.get(&runtime_id) {
+            None => true,
+            Some(old) => match old.live_region() {
+                None => true,
+                Some(_) => old.live_text() != node.live_text(),
+            },
+        };
+        if announce {
+            changed.push((index, runtime_id));
+        }
+    }
+    // 子树文本变化会同时改变嵌套的实时区域；同一路径只播报最内层，避免
+    // 同一段文本被外层与内层各读一次。
+    let mut covered = HashSet::new();
+    for (index, _) in &changed {
+        let mut parent = next.parent_index(*index);
+        while let Some(ancestor) = parent {
+            covered.insert(ancestor);
+            parent = next.parent_index(ancestor);
+        }
+    }
+    for (index, runtime_id) in changed {
+        if !covered.contains(&index) {
+            events.push(Event::LiveRegionChanged { node: runtime_id });
+        }
+    }
+
     // 焦点最后投递：客户端先看到结构变化，再按新节点定位焦点。
     if foreground {
         let old_focus = focused_runtime(previous);
@@ -409,6 +574,24 @@ pub(super) fn plan(
     }
 
     EventPlan(events)
+}
+
+/// 会改变 UIA 控件生命周期事件的 overlay 角色。
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum OverlayKind {
+    Window,
+    Menu,
+    ToolTip,
+}
+
+/// 角色到 overlay 生命周期类别的映射；其它角色不产生打开/关闭事件。
+fn overlay_kind(node: &AccessibleNode) -> Option<OverlayKind> {
+    match node.role()? {
+        Role::Dialog | Role::AlertDialog => Some(OverlayKind::Window),
+        Role::Menu => Some(OverlayKind::Menu),
+        Role::Tooltip => Some(OverlayKind::ToolTip),
+        _ => None,
+    }
 }
 
 fn focused_runtime(tree: &AccessibilityTree) -> Option<i32> {
@@ -432,6 +615,23 @@ fn selected_children(tree: &AccessibilityTree, container: &AccessibleNode) -> Ve
 pub(super) fn raise(window: &Arc<WindowAccessibility>, tree: &AccessibilityTree, plan: &EventPlan) {
     for event in &plan.0 {
         match event {
+            // 关闭事件目标已经离开本次发布，由 `raise_closed` 在替换树之前
+            // 按旧树投递；这里不能重复投递。
+            Event::WindowClosed { .. } | Event::MenuClosed { .. } | Event::ToolTipClosed { .. } => {
+                continue;
+            }
+            Event::WindowOpened { node } => {
+                raise_automation_event(window, tree, *node, UIA_Window_WindowOpenedEventId);
+            }
+            Event::MenuOpened { node } => {
+                raise_automation_event(window, tree, *node, UIA_MenuOpenedEventId);
+            }
+            Event::ToolTipOpened { node } => {
+                raise_automation_event(window, tree, *node, UIA_ToolTipOpenedEventId);
+            }
+            Event::LiveRegionChanged { node } => {
+                raise_automation_event(window, tree, *node, UIA_LiveRegionChangedEventId);
+            }
             Event::Focus { node } => {
                 let Some(provider) = provider_for(window, tree, Some(*node)) else {
                     continue;
@@ -510,6 +710,16 @@ pub(super) fn raise(window: &Arc<WindowAccessibility>, tree: &AccessibilityTree,
                         UIA_RangeValueIsReadOnlyPropertyId,
                         bool_variant(*old),
                         bool_variant(*new),
+                    ),
+                    PropertyChange::IsModal { old, new } => (
+                        UIA_WindowIsModalPropertyId,
+                        bool_variant(*old),
+                        bool_variant(*new),
+                    ),
+                    PropertyChange::LiveSetting { old, new } => (
+                        UIA_LiveSettingPropertyId,
+                        i32_variant(live_setting_value(*old)),
+                        i32_variant(live_setting_value(*new)),
                     ),
                 };
                 // 安全：两个 VARIANT 在调用期间存活；UIA 复制事件参数。
@@ -594,6 +804,39 @@ pub(super) fn raise(window: &Arc<WindowAccessibility>, tree: &AccessibilityTree,
     }
 }
 
+/// 在替换发布树之前投递关闭事件。
+///
+/// `tree` 是即将被替换的旧树；此时窗口仍发布着它，provider 能解析目标。
+/// 只处理关闭事件，其它事件由 [`raise`] 在替换之后按新树投递。
+pub(super) fn raise_closed(
+    window: &Arc<WindowAccessibility>,
+    tree: &AccessibilityTree,
+    plan: &EventPlan,
+) {
+    for event in &plan.0 {
+        let (node, event_id) = match event {
+            Event::WindowClosed { node } => (*node, UIA_Window_WindowClosedEventId),
+            Event::MenuClosed { node } => (*node, UIA_MenuClosedEventId),
+            Event::ToolTipClosed { node } => (*node, UIA_ToolTipClosedEventId),
+            _ => continue,
+        };
+        raise_automation_event(window, tree, node, event_id);
+    }
+}
+
+fn raise_automation_event(
+    window: &Arc<WindowAccessibility>,
+    tree: &AccessibilityTree,
+    node: i32,
+    event_id: windows::Win32::UI::Accessibility::UIA_EVENT_ID,
+) {
+    let Some(provider) = provider_for(window, tree, Some(node)) else {
+        return;
+    };
+    // 安全：provider 在一次调用期间有效；UIA 只读取它并转发事件。
+    let _ = unsafe { UiaRaiseAutomationEvent(&provider, event_id) };
+}
+
 fn provider_for(
     window: &Arc<WindowAccessibility>,
     tree: &AccessibilityTree,
@@ -629,9 +872,10 @@ fn toggle_variant(value: bool) -> VARIANT {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::host::accessibility::{ControlType, RangeValue};
+    use crate::host::accessibility::{ControlType, LiveRegion, RangeValue};
     use zenui_presentation::SnapshotActions;
     use zenui_render::Rect;
+    use zenui_style::vocabulary::Role;
 
     #[derive(Clone, Copy)]
     struct Spec {
@@ -646,6 +890,10 @@ mod tests {
         range: Option<RangeValue>,
         multi_selectable: Option<bool>,
         required: bool,
+        role: Option<Role>,
+        modal: Option<bool>,
+        live: Option<LiveRegion>,
+        live_text: &'static str,
     }
 
     impl Spec {
@@ -662,6 +910,32 @@ mod tests {
                 range: None,
                 multi_selectable: None,
                 required: false,
+                role: None,
+                modal: None,
+                live: None,
+                live_text: "",
+            }
+        }
+
+        fn role(self, role: Role) -> Self {
+            Self {
+                role: Some(role),
+                ..self
+            }
+        }
+
+        fn modal(self, modal: bool) -> Self {
+            Self {
+                modal: Some(modal),
+                ..self
+            }
+        }
+
+        fn live(self, live: LiveRegion, text: &'static str) -> Self {
+            Self {
+                live: Some(live),
+                live_text: text,
+                ..self
             }
         }
 
@@ -742,6 +1016,10 @@ mod tests {
             node_id: None,
             runtime_id: None,
             control_type: ControlType::Window,
+            role: None,
+            modal: None,
+            live: None,
+            live_text: String::new(),
             tag: "test",
             name: String::new(),
             automation_id: String::new(),
@@ -772,6 +1050,10 @@ mod tests {
                 node_id: None,
                 runtime_id: Some(spec.runtime),
                 control_type: ControlType::Custom,
+                role: spec.role,
+                modal: spec.modal,
+                live: spec.live,
+                live_text: spec.live_text.to_owned(),
                 tag: "test",
                 name: String::new(),
                 automation_id: String::new(),
@@ -1243,6 +1525,215 @@ mod tests {
                 Event::ChildAdded { child: 2 },
                 Event::Focus { node: 2 },
             ]
+        );
+    }
+
+    #[test]
+    fn dialog_open_and_close_are_reported_once_on_appearance_and_removal() {
+        let old = tree(true, &[Spec::child(1)]);
+        let next = tree(
+            true,
+            &[
+                Spec::child(1),
+                Spec::child(2).role(Role::Dialog).modal(true),
+            ],
+        );
+        assert_eq!(
+            events(&old, &next, true),
+            [
+                Event::WindowOpened { node: 2 },
+                Event::ChildAdded { child: 2 },
+            ]
+        );
+        // 关闭事件排在结构事件之前，由发布路径按旧树投递。
+        assert_eq!(
+            events(&next, &old, true),
+            [
+                Event::WindowClosed { node: 2 },
+                Event::ChildRemoved {
+                    parent: None,
+                    child: 2,
+                },
+            ]
+        );
+        // 同一份提交里没有变化时不重复投递。
+        assert!(events(&next, &next, true).is_empty());
+    }
+
+    #[test]
+    fn nested_overlays_close_inside_out_and_open_outside_in() {
+        let old = tree(
+            true,
+            &[
+                Spec::child(1).role(Role::Dialog).modal(true),
+                Spec::under(2, 0).role(Role::Menu),
+                Spec::under(3, 0).role(Role::Tooltip),
+            ],
+        );
+        let next = tree(true, &[Spec::child(1)]);
+        assert_eq!(
+            events(&old, &next, true),
+            [
+                Event::ToolTipClosed { node: 3 },
+                Event::MenuClosed { node: 2 },
+                Event::WindowClosed { node: 1 },
+                Event::ChildRemoved {
+                    parent: Some(1),
+                    child: 2,
+                },
+                Event::ChildRemoved {
+                    parent: Some(1),
+                    child: 3,
+                },
+            ],
+            "nested lifecycle events close children before their dialog"
+        );
+
+        let reopened = tree(
+            true,
+            &[
+                Spec::child(1).role(Role::Dialog).modal(true),
+                Spec::under(2, 0).role(Role::Menu),
+            ],
+        );
+        assert_eq!(
+            events(&next, &reopened, true),
+            [
+                Event::WindowOpened { node: 1 },
+                Event::MenuOpened { node: 2 },
+                Event::ChildAdded { child: 2 },
+            ]
+        );
+    }
+
+    #[test]
+    fn role_changes_close_the_old_overlay_kind_and_open_the_new_one() {
+        let old = tree(true, &[Spec::child(1).role(Role::Menu)]);
+        let next = tree(true, &[Spec::child(1).role(Role::Tooltip)]);
+        assert_eq!(
+            events(&old, &next, true),
+            [
+                Event::MenuClosed { node: 1 },
+                Event::ToolTipOpened { node: 1 },
+            ]
+        );
+    }
+
+    #[test]
+    fn modal_changes_emit_one_property_event_while_the_dialog_stays_open() {
+        let old = tree(true, &[Spec::child(1).role(Role::Dialog).modal(false)]);
+        let next = tree(true, &[Spec::child(1).role(Role::Dialog).modal(true)]);
+        assert_eq!(
+            events(&old, &next, true),
+            [Event::Property {
+                target: Some(1),
+                change: PropertyChange::IsModal {
+                    old: false,
+                    new: true,
+                },
+            }]
+        );
+        assert!(events(&next, &next, true).is_empty());
+    }
+
+    #[test]
+    fn live_regions_announce_new_and_changed_text_without_duplicates() {
+        let old = tree(true, &[Spec::child(1).live(LiveRegion::Polite, "Saved")]);
+        let same = tree(true, &[Spec::child(1).live(LiveRegion::Polite, "Saved")]);
+        assert!(
+            events(&old, &same, true).is_empty(),
+            "an unchanged announcement is not repeated"
+        );
+
+        let changed = tree(true, &[Spec::child(1).live(LiveRegion::Polite, "Saved 2")]);
+        assert_eq!(
+            events(&old, &changed, true),
+            [Event::LiveRegionChanged { node: 1 }]
+        );
+
+        let empty = tree(true, &[Spec::child(1).live(LiveRegion::Polite, "")]);
+        assert!(
+            events(&old, &empty, true).is_empty(),
+            "an empty live region has nothing to announce"
+        );
+
+        let plain = tree(true, &[Spec::child(1)]);
+        assert!(
+            events(&old, &plain, true).is_empty(),
+            "leaving a live region is a property change, not an announcement"
+        );
+
+        // 新插入的 toast 在同一份提交里已经带文本：结构事件之后播报一次。
+        let inserted = tree(
+            true,
+            &[
+                Spec::child(1),
+                Spec::child(2).live(LiveRegion::Polite, "Sent"),
+            ],
+        );
+        assert_eq!(
+            events(&old, &inserted, true),
+            [
+                Event::ChildAdded { child: 2 },
+                Event::LiveRegionChanged { node: 2 },
+            ]
+        );
+    }
+
+    #[test]
+    fn nested_live_regions_announce_only_the_innermost_change() {
+        let old = tree(
+            true,
+            &[
+                Spec::child(1)
+                    .role(Role::Status)
+                    .live(LiveRegion::Polite, "Old"),
+                Spec::under(2, 0)
+                    .role(Role::Alert)
+                    .live(LiveRegion::Assertive, "Old"),
+            ],
+        );
+        let next = tree(
+            true,
+            &[
+                Spec::child(1)
+                    .role(Role::Status)
+                    .live(LiveRegion::Polite, "New"),
+                Spec::under(2, 0)
+                    .role(Role::Alert)
+                    .live(LiveRegion::Assertive, "New"),
+            ],
+        );
+        assert_eq!(
+            events(&old, &next, true),
+            [Event::LiveRegionChanged { node: 2 }],
+            "the outer region does not repeat the inner announcement"
+        );
+    }
+
+    #[test]
+    fn live_setting_changes_between_status_and_alert_emit_one_property_event() {
+        let old = tree(
+            true,
+            &[Spec::child(1)
+                .role(Role::Status)
+                .live(LiveRegion::Polite, "Note")],
+        );
+        let next = tree(
+            true,
+            &[Spec::child(1)
+                .role(Role::Alert)
+                .live(LiveRegion::Assertive, "Note")],
+        );
+        assert_eq!(
+            events(&old, &next, true),
+            [Event::Property {
+                target: Some(1),
+                change: PropertyChange::LiveSetting {
+                    old: LiveRegion::Polite,
+                    new: LiveRegion::Assertive,
+                },
+            }]
         );
     }
 }

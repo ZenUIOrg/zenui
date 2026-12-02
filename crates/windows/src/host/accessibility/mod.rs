@@ -24,6 +24,7 @@
 
 mod bridge;
 mod events;
+mod overlays;
 mod patterns;
 mod scroll;
 mod text;
@@ -60,23 +61,24 @@ use windows::Win32::UI::Accessibility::{
     UIA_ExpandCollapseExpandCollapseStatePropertyId, UIA_ExpandCollapsePatternId,
     UIA_FrameworkIdPropertyId, UIA_GroupControlTypeId, UIA_HasKeyboardFocusPropertyId,
     UIA_HyperlinkControlTypeId, UIA_ImageControlTypeId, UIA_InvokePatternId,
-    UIA_IsContentElementPropertyId, UIA_IsControlElementPropertyId, UIA_IsEnabledPropertyId,
-    UIA_IsKeyboardFocusablePropertyId, UIA_IsOffscreenPropertyId, UIA_ListControlTypeId,
-    UIA_ListItemControlTypeId, UIA_MenuControlTypeId, UIA_MenuItemControlTypeId,
-    UIA_NamePropertyId, UIA_NativeWindowHandlePropertyId, UIA_PaneControlTypeId,
-    UIA_ProcessIdPropertyId, UIA_ProgressBarControlTypeId, UIA_ProviderDescriptionPropertyId,
-    UIA_RadioButtonControlTypeId, UIA_RangeValueIsReadOnlyPropertyId,
-    UIA_RangeValueLargeChangePropertyId, UIA_RangeValueMaximumPropertyId,
-    UIA_RangeValueMinimumPropertyId, UIA_RangeValuePatternId, UIA_RangeValueSmallChangePropertyId,
-    UIA_RangeValueValuePropertyId, UIA_ScrollItemPatternId, UIA_ScrollPatternId,
-    UIA_SelectionCanSelectMultiplePropertyId, UIA_SelectionIsSelectionRequiredPropertyId,
-    UIA_SelectionItemIsSelectedPropertyId, UIA_SelectionItemPatternId, UIA_SelectionPatternId,
-    UIA_SeparatorControlTypeId, UIA_SliderControlTypeId, UIA_StatusBarControlTypeId,
-    UIA_TabControlTypeId, UIA_TabItemControlTypeId, UIA_TableControlTypeId, UIA_TextControlTypeId,
-    UIA_TextPatternId, UIA_TogglePatternId, UIA_ToggleToggleStatePropertyId,
-    UIA_ToolBarControlTypeId, UIA_ToolTipControlTypeId, UIA_TreeControlTypeId,
-    UIA_TreeItemControlTypeId, UIA_ValuePatternId, UIA_WindowControlTypeId, UiaAppendRuntimeId,
-    UiaHostProviderFromHwnd, UiaRect,
+    UIA_IsContentElementPropertyId, UIA_IsControlElementPropertyId, UIA_IsDialogPropertyId,
+    UIA_IsEnabledPropertyId, UIA_IsKeyboardFocusablePropertyId, UIA_IsOffscreenPropertyId,
+    UIA_ListControlTypeId, UIA_ListItemControlTypeId, UIA_LiveSettingPropertyId,
+    UIA_MenuControlTypeId, UIA_MenuItemControlTypeId, UIA_NamePropertyId,
+    UIA_NativeWindowHandlePropertyId, UIA_PaneControlTypeId, UIA_ProcessIdPropertyId,
+    UIA_ProgressBarControlTypeId, UIA_ProviderDescriptionPropertyId, UIA_RadioButtonControlTypeId,
+    UIA_RangeValueIsReadOnlyPropertyId, UIA_RangeValueLargeChangePropertyId,
+    UIA_RangeValueMaximumPropertyId, UIA_RangeValueMinimumPropertyId, UIA_RangeValuePatternId,
+    UIA_RangeValueSmallChangePropertyId, UIA_RangeValueValuePropertyId, UIA_ScrollItemPatternId,
+    UIA_ScrollPatternId, UIA_SelectionCanSelectMultiplePropertyId,
+    UIA_SelectionIsSelectionRequiredPropertyId, UIA_SelectionItemIsSelectedPropertyId,
+    UIA_SelectionItemPatternId, UIA_SelectionPatternId, UIA_SeparatorControlTypeId,
+    UIA_SliderControlTypeId, UIA_StatusBarControlTypeId, UIA_TabControlTypeId,
+    UIA_TabItemControlTypeId, UIA_TableControlTypeId, UIA_TextControlTypeId, UIA_TextPatternId,
+    UIA_TogglePatternId, UIA_ToggleToggleStatePropertyId, UIA_ToolBarControlTypeId,
+    UIA_ToolTipControlTypeId, UIA_TreeControlTypeId, UIA_TreeItemControlTypeId, UIA_ValuePatternId,
+    UIA_WindowControlTypeId, UIA_WindowIsModalPropertyId, UIA_WindowIsTopmostPropertyId,
+    UIA_WindowPatternId, UiaAppendRuntimeId, UiaHostProviderFromHwnd, UiaRect,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::IsWindowEnabled;
 use windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow;
@@ -85,9 +87,12 @@ use zenui_presentation::{
     NodeId, PresentationSnapshot, SnapshotAction, SnapshotActions, SnapshotState,
 };
 use zenui_render::accessibility;
-pub use zenui_render::accessibility::{ControlType, RangeValue, ScrollGeometry, TextGeometry};
+pub use zenui_render::accessibility::{
+    ControlType, LiveRegion, RangeValue, ScrollGeometry, TextGeometry,
+};
 use zenui_render::{Rect, Scene};
 use zenui_runtime::ActivationId;
+use zenui_style::vocabulary::Role;
 
 pub(in crate::host) use self::bridge::commit_scene;
 use self::bridge::post_uia_action;
@@ -112,6 +117,10 @@ pub struct AccessibleNode {
     node_id: Option<NodeId>,
     runtime_id: Option<i32>,
     control_type: ControlType,
+    role: Option<Role>,
+    modal: Option<bool>,
+    live: Option<LiveRegion>,
+    live_text: String,
     tag: &'static str,
     name: String,
     automation_id: String,
@@ -218,6 +227,28 @@ impl AccessibilityTree {
         node.rect
     }
 
+    /// topmost 模态作用域根的下标；没有活动的模态对话框时为 `None`。
+    ///
+    /// 模态根必须同时声明 `dialog`/`alertdialog` 角色与 `modal={true}`，
+    /// 与运行时焦点作用域读取同一份已提交语义；前序最后的根是 topmost。
+    pub(crate) fn topmost_modal_root(&self) -> Option<usize> {
+        self.nodes
+            .iter()
+            .rposition(|node| node.is_dialog() && node.modal() == Some(true))
+    }
+
+    /// `index` 是否等于 `ancestor` 或位于它的子树里。
+    pub(crate) fn is_in_subtree(&self, index: usize, ancestor: usize) -> bool {
+        let mut current = Some(index);
+        while let Some(index) = current {
+            if index == ancestor {
+                return true;
+            }
+            current = self.parent_index(index);
+        }
+        false
+    }
+
     /// 节点在屏幕坐标中的物理边界；`node` 应来自本树。
     pub fn bounds(&self, node: &AccessibleNode, origin: (i32, i32)) -> PhysicalRect {
         physical_rect(node.rect, origin, self.scale)
@@ -265,6 +296,31 @@ impl AccessibleNode {
     /// UIA 控制类型。
     pub const fn control_type(&self) -> ControlType {
         self.control_type
+    }
+
+    /// 已提交的类型化语义角色；根节点与没有角色的元素为 `None`。
+    pub const fn role(&self) -> Option<Role> {
+        self.role
+    }
+
+    /// 类型化 `modal` 状态；只有显式声明时有值。
+    pub const fn modal(&self) -> Option<bool> {
+        self.modal
+    }
+
+    /// 实时区域播报优先级；`status` 与 `alert` 角色派生。
+    pub const fn live_region(&self) -> Option<LiveRegion> {
+        self.live
+    }
+
+    /// 实时区域的播报文本；不是实时区域时为 `None`。
+    pub fn live_text(&self) -> Option<&str> {
+        self.live.map(|_| self.live_text.as_str())
+    }
+
+    /// 节点是否是窗口内对话框（`dialog` 或 `alertdialog`）。
+    pub(crate) fn is_dialog(&self) -> bool {
+        matches!(self.role, Some(Role::Dialog | Role::AlertDialog))
     }
 
     /// intrinsic 标签；根节点为宿主窗口类名。
@@ -582,23 +638,33 @@ impl WindowAccessibility {
     /// 整体替换发布树，并按与上一棵树的差异投递 UIA 事件。
     ///
     /// 差异在发布锁释放后规划与投递：UIA 可能在事件回调中同步查询 provider，
-    /// 持锁投递会与属性读取互相等待。首次发布没有上一棵树，不产生事件。
+    /// 持锁投递会与属性读取互相等待。关闭事件在替换之前按旧树投递，让
+    /// 对话框/菜单/提示的目标 provider 仍能解析；其余事件在替换之后按新树
+    /// 投递。首次发布没有上一棵树，不产生事件。
     pub(crate) fn publish(self: &Arc<Self>, tree: AccessibilityTree, revision: u64) {
         self.last_published_revision
             .store(revision, Ordering::Relaxed);
         let next = Arc::new(tree);
-        let previous = {
-            let mut slot = self
-                .published
-                .write()
-                .unwrap_or_else(PoisonError::into_inner);
-            slot.replace(Arc::clone(&next))
-        };
+        let previous = self
+            .published
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone();
         let plan = events::plan(
             previous.as_deref(),
             &next,
             window_is_foreground(self.hwnd()),
         );
+        if let Some(previous) = previous.as_deref() {
+            events::raise_closed(self, previous, &plan);
+        }
+        {
+            let mut slot = self
+                .published
+                .write()
+                .unwrap_or_else(PoisonError::into_inner);
+            slot.replace(Arc::clone(&next));
+        }
         events::raise(self, &next, &plan);
     }
 
@@ -996,6 +1062,12 @@ impl IRawElementProviderSimple_Impl for ZenProvider_Impl {
             }
             .into());
         }
+        if patternid == UIA_WindowPatternId && node.is_dialog() {
+            // 窗口内对话框没有独立 HWND，控制类型保持 Pane；WindowPattern
+            // 只报告已提交的模态/置顶状态，Close 与视觉状态没有契约。
+            let id = node.node_id().ok_or_else(element_not_available)?;
+            return Ok(overlays::window_provider(self.window.clone(), id).into());
+        }
         if patternid == UIA_InvokePatternId && node.has_action(SnapshotAction::Click) {
             let id = node.node_id().ok_or_else(element_not_available)?;
             return Ok(InvokePattern {
@@ -1096,6 +1168,25 @@ impl IRawElementProviderSimple_Impl for ZenProvider_Impl {
             || propertyid == UIA_IsContentElementPropertyId
         {
             return Ok(bool_variant(true));
+        }
+        if propertyid == UIA_IsDialogPropertyId {
+            return Ok(bool_variant(node.is_dialog()));
+        }
+        // WindowPattern 的读取属性同时按元素属性发布：本仓库的进程内 UIA
+        // client harness 取回 provider 的 pattern 接口会返回 E_NOINTERFACE，
+        // 但仍能读取这两个已提交语义。
+        if propertyid == UIA_WindowIsModalPropertyId {
+            return Ok(bool_variant(node.is_dialog() && node.modal() == Some(true)));
+        }
+        if propertyid == UIA_WindowIsTopmostPropertyId {
+            return Ok(bool_variant(
+                node.is_dialog() && tree.topmost_modal_root() == Some(index),
+            ));
+        }
+        if propertyid == UIA_LiveSettingPropertyId
+            && let Some(region) = node.live_region()
+        {
+            return Ok(i32_variant(live_setting_value(region)));
         }
         if propertyid == UIA_ToggleToggleStatePropertyId
             && let Some(value) = node.toggle_state
@@ -1353,6 +1444,17 @@ pub(crate) fn expand_collapse_state(
     }
 }
 
+/// 实时区域优先级到 UIA LiveSetting 数值的映射。
+///
+/// UIA 的 LiveSetting 是 `Off = 0`、`Polite = 1`、`Assertive = 2`；本框架
+/// 只为实际会播报的区域暴露该属性，因此 `Off` 不出现。
+pub(crate) const fn live_setting_value(region: LiveRegion) -> i32 {
+    match region {
+        LiveRegion::Polite => 1,
+        LiveRegion::Assertive => 2,
+    }
+}
+
 fn element_not_available() -> Error {
     Error::from_hresult(HRESULT(UIA_E_ELEMENTNOTAVAILABLE as i32))
 }
@@ -1474,6 +1576,10 @@ pub(crate) fn build_tree(
                 node_id,
                 runtime_id: node_id.map(|id| ids.id_for(id)),
                 control_type: node.control_type(),
+                role: node.role(),
+                modal: node.modal(),
+                live: node.live_region(),
+                live_text: node.live_text().unwrap_or_default().to_owned(),
                 tag: node.tag(),
                 name: node.name().to_owned(),
                 automation_id: node.automation_id().to_owned(),
