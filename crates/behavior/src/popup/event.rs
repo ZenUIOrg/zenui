@@ -28,6 +28,15 @@ pub enum DismissReason {
     TriggerUnmounted,
     /// 显式关闭：程序化请求或受控 `open` 提交为 `false` 且没有更强的提案。
     Explicit,
+    /// 自动消失：toast 队列的计时器到期。
+    ///
+    /// 弹层栈自身不会产生该原因；它与 toast 共享同一关闭词表与单次 `Close`
+    /// 语义，但不参与弹层受控模式的提案收敛。
+    Timeout,
+    /// 可见名额驱逐：toast 队列用更强的新条目替换最弱的可见项。
+    ///
+    /// 弹层栈自身不会产生该原因；它不参与受控模式的提案收敛。
+    Overflow,
 }
 
 impl DismissReason {
@@ -35,7 +44,9 @@ impl DismissReason {
     ///
     /// 受控模式下同一项可能收到多个提案，模型保留最强的一个并在最终关闭时
     /// 报告它。结构性与几何原因强于用户输入，用户输入强于焦点离开这类副
-    /// 产物：外点会移动焦点，关闭原因仍应是外点。数值不承诺跨版本稳定。
+    /// 产物：外点会移动焦点，关闭原因仍应是外点。`Timeout`/`Overflow` 只由
+    /// toast 队列产生，在弹层受控收敛中没有提案可竞争，取值 0。数值不承诺
+    /// 跨版本稳定。
     pub const fn priority(self) -> u8 {
         match self {
             Self::Explicit => 9,
@@ -47,6 +58,7 @@ impl DismissReason {
             Self::Escape => 3,
             Self::OutsidePress => 2,
             Self::FocusLost => 1,
+            Self::Timeout | Self::Overflow => 0,
         }
     }
 

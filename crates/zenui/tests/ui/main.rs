@@ -240,6 +240,37 @@ fn field_and_form_semantics_are_reachable_through_the_component_path() {
 }
 
 #[test]
+fn toast_behavior_is_reachable_through_the_component_path() {
+    use std::time::Duration;
+
+    use zenui::ui::behavior::kernel::{BehaviorHost, Command, FakeClock};
+    use zenui::ui::behavior::popup::DismissReason;
+    use zenui::ui::behavior::toast::{ToastBehavior, ToastConfig, ToastEvent, ToastQueueConfig};
+
+    let clock = FakeClock::new();
+    let mut host = BehaviorHost::<Command<&'static str>, FakeClock>::new(clock.clone());
+    let key = host
+        .start(ToastBehavior::<&'static str>::new(ToastQueueConfig::new(2)))
+        .expect("start");
+    let shown = host.dispatch(
+        &key,
+        ToastEvent::Enqueue {
+            toast: ToastConfig::new("saved").with_dedupe("save"),
+            now: clock.now(),
+        },
+    );
+    assert_eq!(shown.commands(), &[Command::Open("saved")]);
+
+    clock.advance(Duration::from_secs(5));
+    let expired = host.poll_timers().expect("poll");
+    assert_eq!(expired.commands(), &[Command::Close("saved")]);
+    assert_eq!(
+        host.state(&key).map(|state| state.closed()[0].reason()),
+        Some(DismissReason::Timeout)
+    );
+}
+
+#[test]
 fn locale_provider_is_reachable_through_the_component_path() {
     // 组件与测试共用同一个 provider；这里经 facade 的规范路径构造。
     use zenui::ui::behavior::locale::{CivilDate, Locale, LocaleProvider};

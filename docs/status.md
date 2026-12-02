@@ -2,7 +2,7 @@
 
 本页描述当前 `main` 上实际交付的能力，以及仍然开放的缺口。它不替代测试或验收记录：每一行都指向可执行的测试或历史验收页。历史验收页冻结在各自 baseline，不描述当前实现。
 
-核对基线：2026-12-02 · `93ad2061`。
+核对基线：2026-12-02 · `fbc8f4ca`。
 
 ## 平台
 
@@ -18,7 +18,7 @@
 | 能力 | 状态 | 证据 | 缺口 / 备注 |
 | --- | --- | --- | --- |
 | Headless Runtime、target API、行模型、事务、Owner、任务 | 已交付 | `crates/runtime/tests/`、`crates/zenui/tests/`、`crates/conformance/tests/public_sdk/` | — |
-| 组件与行为层入口（`zenui::ui`、内部 `zenui-ui`/`zenui-behavior`、可配置宏根） | 已交付 | `crates/zenui/tests/sdk.rs`、`crates/ui/src/lib.rs`、`crates/behavior/src/lib.rs`、`crates/zenui/tests/compile_fail/` | 组件层当前只有最小的 `Label` 证明；行为层已有内核、可按下、字段与表单语义、选择、roving/typeahead、弹层、拖拽/滑块、disclosure/tabs/menu 与 locale 行为，其余具体行为与基础组件由后续票接管 |
+| 组件与行为层入口（`zenui::ui`、内部 `zenui-ui`/`zenui-behavior`、可配置宏根） | 已交付 | `crates/zenui/tests/sdk.rs`、`crates/ui/src/lib.rs`、`crates/behavior/src/lib.rs`、`crates/zenui/tests/compile_fail/` | 组件层当前只有最小的 `Label` 证明；行为层已有内核、可按下、字段与表单语义、选择、roving/typeahead、弹层、拖拽/滑块、disclosure/tabs/menu、toast 队列与 locale 行为，其余具体行为与基础组件由后续票接管 |
 | 行为内核（显式状态机、类型化命令、注入时钟、owner 生命周期） | 已交付 | `crates/behavior/tests/kernel/`、[行为内核](internals/行为内核.md)、[ADR-0053](adr/0053-behavior-kernel.md) | `zenui::ui::behavior::kernel` 提供行为定义、实例宿主、标准命令词表、假/宿主时钟与 cleanup 停止；`Activate`/`Open`/`Close`/`Select`/`Dismiss` 作为应用命令由组件适配器解释，元素引用 seam 对它们显式报告 `Unsupported` |
 | 可按下行为（指针/键盘激活、按压瞬态、焦点/捕获、禁用门与可切换语义） | 已交付 | `crates/behavior/src/pressable/`、`crates/behavior/tests/kernel/pressable/`、`crates/zenui/tests/ui/main.rs`、[可按下行为](internals/可按下行为.md) | 指针激活沿用运行时 click/tap 路由，行为不重复激活；组件适配器负责把 `Activate` 落到业务回调，组件层接入由后续基础组件票消费 |
 | 字段与表单语义（label/description/error 目标、required/invalid、禁用/只读、错误实时区域、表单提交合成） | 已交付 | `crates/behavior/src/field/`、`crates/behavior/tests/kernel/field/`、`crates/test/tests/test_host/field.rs`、`crates/windows/src/host/tests/accessibility.rs`、[字段与表单语义](internals/字段与表单.md) | `zenui::ui::behavior::field` 拒绝重复角色目标；未绑定关系不发布、不回退；错误经 `alert`/`status` 实时区域播报，UIA 发布 Name/HelpText/IsRequiredForForm/IsDataValidForForm；词汇表没有独立错误关系键；组件层字段组合由 D08 接入 |
@@ -27,6 +27,7 @@
 | 弹层行为（popup 栈、dismiss 原因矩阵、模态屏障、焦点恢复、受控 open） | 已交付 | `crates/behavior/tests/popup/`、`crates/windows/tests/hidden_smoke.rs`、[弹层行为](internals/弹层行为.md) | 模型消费 B03 已提交锚点可见性与 B07 模态作用域，产出 `Open`/`Close`/`Focus` 命令；嵌套关闭顺序、全部 dismiss 原因、受控提案与 stale 标识有 headless 与隐藏宿主覆盖；组件适配器负责把命令落到 `open` 信号，`ElementRef::dismiss()` 仍保留 |
 | 拖拽与滑块行为（捕获、阈值、提交/取消、单/范围值映射、键盘、auto-scroll、预览） | 已交付 | `crates/behavior/tests/drag/`、`crates/windows/tests/hidden_smoke.rs`、[拖拽与滑块模型](internals/拖拽模型.md) | `zenui::ui::behavior::drag` 提供共享指针拖拽会话与滑块值映射；取消收束到终态并释放捕获，值不回滚；组件层滑块、分栏与拖拽重排由 D07/D18 接入，auto-scroll 需要适配器送入已提交滚动几何 |
 | disclosure、tabs 与 menu 行为（展开/折叠、单开/多开、tab roving/选择与自动/手动激活、菜单子菜单/typeahead/复选单选/Escape/焦点还原） | 已交付 | `crates/behavior/tests/disclosure/`、`crates/behavior/tests/tabs/`、`crates/behavior/tests/menu/`、[展开折叠行为](internals/展开折叠行为.md)、[选项卡行为](internals/选项卡行为.md)、[菜单导航行为](internals/菜单导航行为.md) | `zenui::ui::behavior::{disclosure,tabs,menu}`；tabs 组合 roving 与 selection 模型，menu 每层组合 roving；受控展开/选择/根值只提案，禁用门与 typeahead 在行为内闭合；焦点还原可独立使用，也可交给 popup 的 `FocusRestore::Trigger`；组件适配器与 D 轨道组件后续接入 |
+| toast 队列与计时行为（入队、可见上限、优先级准入与驱逐、同键去重、自动消失、悬停/焦点暂停、窗口生命周期） | 已交付 | `crates/behavior/tests/toast/`、`crates/zenui/tests/ui/main.rs`、[toast 队列与计时](internals/toast与计时.md) | `zenui::ui::behavior::toast` 以内核注入时钟与一次性计时器驱动自动消失；悬停与焦点独立暂停并按剩余时间恢复；窗口隐藏/关闭与 owner cleanup 取消计时器；关闭原因与弹层共享 `DismissReason`；实时区域由适配器按 `status`/`alert` 投射，toast 组件由 D11 接入 |
 | Windows 窗口、输入、IME、DPI、隐藏 smoke | 已交付 | `crates/windows/tests/hidden_smoke.rs`、[stage-two 验收](acceptance/stage-two-验收.md) | 混合 DPI 见上 |
 | 多窗口、显示/隐藏、关闭/重开、关闭确认、应用会话 | 已交付 | `crates/runtime/tests/windows/close_confirmation.rs`、`window_visibility.rs`、`session.rs`、[多窗口验收](acceptance/stage-three-多窗口-验收.md)、[会话验收](acceptance/stage-three-会话-验收.md) | — |
 | 原生打开/保存/文件夹对话框、宿主任务 | 已交付 | `crates/windows/tests/file_dialog.rs`、[文件对话框验收](acceptance/stage-three-文件对话框-验收.md)、[保存与文件夹验收](acceptance/stage-three-保存与文件夹-验收.md) | — |
@@ -52,7 +53,7 @@
 | 长运行、空闲重绘、性能/内存门禁 | 部分 | [长运行验收](acceptance/stage-three-长运行-验收.md)、[空闲重绘验收](acceptance/stage-three-空闲重绘-验收.md)、[性能门禁](internals/性能门禁.md) | 固定 `perf-windows` runner 尚未登记 |
 | 统一指针输入（pointer down/move/up/cancel/enter/leave、捕获、hover、滚轮、click 合成）与光标语义 | 已交付 | `crates/runtime/src/runtime/tests/interaction/pointer_tests.rs`、`crates/test/tests/test_host/pointer.rs`、`crates/windows/src/host/tests/pointer.rs`、`crates/render/tests/scene/cursor.rs`、`crates/windows/src/host/tests/cursor.rs`、`crates/windows/tests/hidden_smoke.rs`、[光标](reference/光标.md)、[ADR-0047](adr/0047-unified-pointer-input.md) | 鼠标/笔/触控共享同一语义；光标由命中语义与样式投影（disabled、只读、抓取、分栏与宿主生命周期）；文本拖选仍开放（B23） |
 | 手势识别（tap、long-press、pan、双指 pinch/rotate）与 long-press 上下文菜单 | 已交付 | `crates/runtime/src/runtime/gesture.rs`、`crates/runtime/tests/events/gesture.rs`、`crates/windows/src/host/tests/gesture.rs`、`crates/windows/tests/hidden_smoke.rs`、[手势](reference/手势.md) | 显式阈值与注入时钟；一次交互最多一类手势，tap 处理器与 click 二选一；捕获丢失/失焦/隐藏/关闭取消 |
-| 元素引用与组件能力（`ElementRef`、`ref` 绑定、focus/blur/scroll/anchor、引用关系） | 已交付 | `crates/runtime/src/runtime/tests/engine/element_ref_tests.rs`、`crates/test/tests/test_host/element_ref.rs`、[ADR-0046](adr/0046-element-references-and-component-capabilities.md) | focus/blur/scroll 在事件与交付处理器中排队结算；关系属性只接受 `ElementRef`，快照发布已提交 `NodeId`，失效/跨 runtime 引用让挂载显式失败；重排、卸载与窗口关闭的焦点/锚点/关系生命周期有 headless 覆盖；`dismiss`/`set_timer` 保留为 `Unsupported`：dismiss 语义由行为层弹层栈提供（#560），timer 由 #564 接管；滚动请求由宿主消费，Windows 宿主在场景构建时显露 |
+| 元素引用与组件能力（`ElementRef`、`ref` 绑定、focus/blur/scroll/anchor、引用关系） | 已交付 | `crates/runtime/src/runtime/tests/engine/element_ref_tests.rs`、`crates/test/tests/test_host/element_ref.rs`、[ADR-0046](adr/0046-element-references-and-component-capabilities.md) | focus/blur/scroll 在事件与交付处理器中排队结算；关系属性只接受 `ElementRef`，快照发布已提交 `NodeId`，失效/跨 runtime 引用让挂载显式失败；重排、卸载与窗口关闭的焦点/锚点/关系生命周期有 headless 覆盖；`dismiss`/`set_timer` 保留为 `Unsupported`：dismiss 语义由行为层弹层栈提供（#560），计时由行为内核的注入时钟与一次性计时器承担（toast 队列与 roving typeahead）；滚动请求由宿主消费，Windows 宿主在场景构建时显露 |
 | 焦点作用域、模态、roving 与 active descendant | 已交付 | `crates/runtime/tests/events/focus_scope.rs`、`crates/runtime/src/roving.rs`、[焦点与作用域](guide/焦点与作用域.md)、[ADR-0050](adr/0050-focus-scopes-and-roving-focus.md) | 模态只由 `dialog`/`alertdialog` + `modal` 语义声明；背景 inert 覆盖焦点、指针、键盘、UIA 动作与窗口级滚动；roving/typeahead 模型与 roving 行为状态机已交付；UIA Dialog/Modal 属性与 pattern 已交付，组件由 D 轨道接入 |
 | Access key 与 Alt 助记符 | 已交付 | `crates/runtime/tests/events/access_key.rs`、`crates/render/tests/scene/text_layout.rs`、`crates/windows/src/host/tests/input.rs`、`crates/windows/tests/hidden_smoke.rs`、`crates/windows/tests/uia_client.rs`、[焦点与作用域](guide/焦点与作用域.md#access-key-与-alt-助记符) | 显示瞬态在 `SceneEnv`；作用域内按前序解决冲突；UIA `AccessKey`/`AcceleratorKey` 报告 `Alt+X`；原生菜单助记符仍归 OS |
 | 公共测试宿主 `zenui-test` | 已交付 | `crates/test/tests/test_host/`、[使用指南](guide/用zenui-test测试应用.md)、[测试架构](internals/测试架构.md) | headless/窗口注入、结构投影、场景摘要、滚动行窗口与引用滚动请求、无障碍树、内存剪贴板与命令/对话框入口；顶层目标按层登记并受 `check-architecture` 预算约束 |

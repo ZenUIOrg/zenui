@@ -49,6 +49,10 @@
 //!
 //! [`menu`] 组合每层 roving 导航，提供菜单根开合、子菜单层级、RTL 左右
 //! 语义、typeahead、复选/单选项、Escape 关闭顺序与焦点还原。
+//!
+//! [`toast`] 是短时通知的队列与计时行为：入队、可见上限、优先级准入与驱逐、
+//! 同键去重、注入时钟驱动的自动消失、悬停/焦点暂停以及窗口生命周期关闭。
+//! 关闭原因与弹层共享词表；实时区域角色由礼貌级别投射，行为不写辅助功能树。
 
 #![forbid(unsafe_code)]
 #![deny(missing_docs)]
@@ -65,6 +69,7 @@ pub mod pressable;
 pub mod roving;
 pub mod selection;
 pub mod tabs;
+pub mod toast;
 
 #[cfg(test)]
 mod tests {
