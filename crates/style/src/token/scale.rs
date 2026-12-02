@@ -258,6 +258,51 @@ impl LineHeightToken {
     }
 }
 
+/// 字距 token；名称是 `font.letter-spacing.<档位>`，值相对字号以 1/64 em 表示。
+///
+/// `tight` 收紧、`wide` 放宽，刻度关于 `normal` 对称。值的最终逻辑点由
+/// [`crate::LetterSpacing::resolve`] 按元素字号换算。
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum LetterSpacingToken {
+    /// `font.letter-spacing.tight`：-2/64 em。
+    Tight,
+    /// `font.letter-spacing.normal`：0。
+    Normal,
+    /// `font.letter-spacing.wide`：2/64 em。
+    Wide,
+}
+
+impl LetterSpacingToken {
+    /// 按 canonical 名称查找字距 token。
+    ///
+    /// # Errors
+    ///
+    /// 名称未登记或属于其它类别时返回 [`UnknownToken`]。
+    pub fn from_name(name: &str) -> Result<Self, UnknownToken> {
+        match TokenId::from_name(name)? {
+            TokenId::LetterSpacing(token) => Ok(token),
+            _ => Err(UnknownToken::new(name)),
+        }
+    }
+
+    /// 这个 token 的登记项。
+    ///
+    /// 每个 variant 在登记表中恰有一条记录；缺登记是 crate 内部错误。
+    pub fn descriptor(self) -> &'static TokenDescriptor {
+        TokenId::LetterSpacing(self).descriptor()
+    }
+
+    /// canonical 名称。
+    pub fn name(self) -> &'static str {
+        self.descriptor().name()
+    }
+
+    /// 本类别的全部登记项，按登记顺序。
+    pub fn tokens() -> impl Iterator<Item = &'static TokenDescriptor> {
+        super::category_tokens(super::TokenKind::LetterSpacing)
+    }
+}
+
 /// 行高倍数；以 1/64 定点存储，快照不出现 `f32`。
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct LineHeight(i32);

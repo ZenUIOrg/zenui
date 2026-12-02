@@ -5,12 +5,16 @@ use std::borrow::Cow;
 use zenui::prelude::*;
 use zenui::style::theme::Theme;
 use zenui::style::token::{ColorToken, TokenId, TokenValue};
+use zenui::style::{parse_class_literal, px};
 use zenui_demo::*;
-use zenui_presentation::{NodeRef, PresentationSnapshot};
+use zenui_presentation::{
+    NodeRef, PresentationSnapshot, SnapshotElement, SnapshotNode, SnapshotSemantics, SnapshotText,
+};
 use zenui_render::{
-    BuiltinIcon, Damage, GpuContext, GpuRenderer, HighContrastColors, IconCommand, IconPath,
-    IconRegistry, IconShape, InteractionPaths, PaintCache, PaintStats, RenderError, RenderPalette,
-    RenderTargetConfig, Scene, SceneCache, SceneElement, SceneEnv, Viewport, Visual, wgpu,
+    BuiltinIcon, Damage, DecorationKind, GpuContext, GpuRenderer, HighContrastColors, IconCommand,
+    IconPath, IconRegistry, IconShape, InteractionPaths, PaintCache, PaintStats, RenderError,
+    RenderPalette, RenderTargetConfig, Scene, SceneCache, SceneElement, SceneEnv, Viewport, Visual,
+    wgpu,
 };
 
 /// 测试主题的颜色取值：0/255 分量在 Unorm 与 sRGB 目标下写出相同字节。
@@ -314,6 +318,87 @@ impl From<zenui_render::Rect> for RectLike {
             height: rect.height,
         }
     }
+}
+
+/// 一个顶层 `text` 元素；宽度固定为 90 逻辑点，内容是一段会溢出的拉丁文本。
+fn overflowing_text_snapshot(class: &str) -> (PresentationSnapshot, NodeId) {
+    let id = NodeId::mint(1, NodeRef::new(1, 1).expect("a nonzero generation"));
+    let mut styles = parse_class_literal(class).expect("registered class tokens");
+    styles.push(StyleDeclaration::inline(
+        Property::Width,
+        StyleValue::Length(px(90.0)),
+    ));
+    let text_key =
+        NodeId::mint(1, NodeRef::new(2, 1).expect("a nonzero generation")).presentation_key();
+    let text = SnapshotNode::Element(SnapshotElement::new(
+        id,
+        "text",
+        Vec::new(),
+        Cow::Owned(styles),
+        None,
+        SnapshotSemantics::default(),
+        vec![SnapshotNode::Text(SnapshotText::new(
+            text_key,
+            String::from("the quick brown fox jumps over the lazy dog"),
+        ))],
+    ));
+    let snapshot = PresentationSnapshot::new(vec![text], None, Appearance::Light, Vec::new(), 1);
+    (snapshot, id)
+}
+
+#[test]
+fn truncated_text_and_its_decoration_stay_inside_the_box() {
+    let Some(context) = context() else {
+        return;
+    };
+    let format = wgpu::TextureFormat::Bgra8Unorm;
+
+    let (snapshot, id) = overflowing_text_snapshot("truncate underline");
+    let truncated_scene = scene(&snapshot, 240.0, 90.0, 1.0);
+    let pixels = render(&context, &truncated_scene, format, 240, 90);
+    let rect = truncated_scene.node(id).expect("scene text").rect();
+    let background = pixels.at(235, 85);
+    let overflow = RectLike {
+        x: rect.right() + 2.0,
+        y: rect.y,
+        width: 240.0 - rect.right() - 3.0,
+        height: 40.0,
+    };
+    assert!(
+        !pixels.any_in(overflow, |pixel| pixel != background),
+        "truncated glyphs never paint past the text box"
+    );
+    let underline = truncated_scene
+        .decorations()
+        .iter()
+        .find(|decoration| {
+            decoration.node() == id && decoration.kind() == DecorationKind::Underline
+        })
+        .expect("underline geometry")
+        .rect();
+    assert!(
+        pixels.any_in(underline.into(), |pixel| pixel != background),
+        "the underline paints at its scene geometry"
+    );
+
+    // 相同的文本在不换行、无省略号时确实溢出盒外；这条对照证明上面的
+    // 像素断言衡量的是截断，而不是字体没有绘制。
+    let (plain_snapshot, plain_id) = overflowing_text_snapshot("whitespace-nowrap underline");
+    let plain_scene = scene(&plain_snapshot, 240.0, 90.0, 1.0);
+    let plain_pixels = render(&context, &plain_scene, format, 240, 90);
+    let plain_rect = plain_scene.node(plain_id).expect("scene text").rect();
+    assert!(
+        plain_pixels.any_in(
+            RectLike {
+                x: plain_rect.right() + 2.0,
+                y: plain_rect.y,
+                width: 240.0 - plain_rect.right() - 3.0,
+                height: 40.0,
+            },
+            |pixel| pixel != background,
+        ),
+        "without the ellipsis policy the same text overflows"
+    );
 }
 
 #[test]

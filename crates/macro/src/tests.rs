@@ -398,6 +398,42 @@ fn outline_and_ring_classes_lower_to_paint_declarations() {
 }
 
 #[test]
+fn text_layout_classes_lower_to_typed_declarations() {
+    let expanded = expand(quote! {
+        <text class="truncate line-clamp-2 underline tracking-wide break-words break-all whitespace-nowrap" />
+    })
+    .expect("text layout classes lower");
+    let tokens = expanded.to_string();
+    for expected in [
+        "TextWrap",
+        "TextOverflow",
+        "LineClamp",
+        "TextDecoration",
+        "LetterSpacing",
+        "LetterSpacingToken :: Wide",
+        "OverflowWrap",
+        "WordBreak",
+        "TextWrapMode :: NoWrap",
+    ] {
+        assert!(tokens.contains(expected), "missing {expected}: {tokens}");
+    }
+}
+
+#[test]
+fn bad_line_clamps_report_their_diagnostic() {
+    let error = expand(quote! { <text class="line-clamp-0" /> }).unwrap_err();
+    assert!(
+        error.to_string().contains("line clamp is outside 1..=32"),
+        "{error}"
+    );
+    let error = expand(quote! { <text class="line-clamp-many" /> }).unwrap_err();
+    assert!(
+        error.to_string().contains("line clamp is a whole number"),
+        "{error}"
+    );
+}
+
+#[test]
 fn bad_outline_steps_report_their_diagnostic() {
     let error = expand(quote! { <view class="outline-offset-5" /> }).unwrap_err();
     assert!(

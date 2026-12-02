@@ -21,13 +21,13 @@ use taffy::prelude::AvailableSpace;
 use taffy::prelude::Layout as TaffyLayout;
 use taffy::style::{ExpandedLengthPercentageAuto, LengthPercentageAuto};
 use zenui_presentation::{NodeId, PresentationDelta, PresentationSnapshot, SnapshotElement};
-use zenui_style::Cursor;
+use zenui_style::{Cursor, TextDecoration};
 
 use crate::SceneError;
 use crate::icon::IconElement;
 use crate::layout::geometry::{Point, Rect, Viewport, intersects, viewport_intersects};
 use crate::layout::{content_box, content_box_rect, layout_error, measure_leaf};
-use crate::text::{CharRange, TextShaper};
+use crate::text::{CharRange, ShapedText, TextShaper, TextStyle, line_geometry};
 
 use super::build::Kind;
 use super::interaction::{InteractionPaths, SceneEnv, hovered_self, pressed_self};
@@ -50,10 +50,9 @@ use super::{
 /// 坐标统一平移得到。
 struct EditView<'a> {
     element: &'a SnapshotElement,
-    display: String,
     preedit: Option<CharRange>,
     composition: Option<(usize, usize)>,
-    layout: parley::Layout<()>,
+    shaped: ShapedText,
     origin: Point,
 }
 
@@ -364,6 +363,7 @@ impl Emitter<'_> {
         let children = self.layout.tree.children(node).map_err(layout_error)?;
         // 文本 run 直接以内容坐标整形：滚动偏移不参与 shaping，也不进入记录。
         let mut content_runs: Vec<TextRun> = Vec::new();
+        let mut content_decorations: Vec<(DecorationKind, Rect)> = Vec::new();
         for child in &children {
             if self.layout.meta.get(child).map(|meta| meta.kind) != Some(Kind::Text) {
                 continue;
@@ -392,10 +392,9 @@ impl Emitter<'_> {
                         message: String::from("a text leaf has no content"),
                     })?;
             let shaped = shaper.shape(&context.text, child_content.width, context.style);
-            content_runs.extend(crate::text::runs(
-                &shaped,
-                Point::new(child_content.x, child_content.y),
-            ));
+            let origin = Point::new(child_content.x, child_content.y);
+            content_runs.extend(crate::text::runs(&shaped, origin));
+            content_decorations.extend(text_decorations(context.style, &shaped, origin));
         }
 
         let intrinsic =
@@ -404,25 +403,29 @@ impl Emitter<'_> {
                 tag: element.tag(),
             })?;
         let focused = self.snapshot.focus() == Some(id);
-        let mut content_decorations: Vec<(DecorationKind, Rect)> = Vec::new();
         let mut caret = None;
         let mut caret_stops = None;
         if intrinsic == Intrinsic::TextInput && intersects(rect, clip) {
             let (content, width) = content_box(content_rect, layout);
             let (display, preedit, composition) = display_text(element);
-            let text_layout = shaper.shape(&display, width, resolved.text_style());
+            let shaped = shaper.shape(&display, width, resolved.text_style());
             let view = EditView {
                 element,
-                display,
                 preedit,
                 composition,
-                layout: text_layout,
+                shaped,
                 origin: content,
             };
-            content_runs.extend(crate::text::runs(&view.layout, content));
+            content_runs.extend(crate::text::runs(&view.shaped, content));
+            content_decorations.extend(text_decorations(
+                resolved.text_style(),
+                &view.shaped,
+                content,
+            ));
             add_edit_decorations(&view, focused, &mut content_decorations, &mut caret);
             caret_stops = Some(
-                crate::text::caret_stops(&view.layout, view.origin, &view.display)
+                view.shaped
+                    .caret_stops(view.origin)
                     .into_iter()
                     .map(|(display_index, stop)| CaretStop {
                         value_index: value_index(display_index, view.preedit, view.composition),
@@ -1020,17 +1023,15 @@ fn add_edit_decorations(
         return;
     };
     if let Some(selection) = edit.selection() {
-        for rect in crate::text::selection(
-            &view.layout,
-            view.origin,
-            &view.display,
-            CharRange::new(selection.0, selection.1),
-        ) {
+        for rect in view
+            .shaped
+            .selection(view.origin, CharRange::new(selection.0, selection.1))
+        {
             out.push((DecorationKind::Selection, rect));
         }
     }
     if let Some(preedit) = view.preedit {
-        for rect in crate::text::selection(&view.layout, view.origin, &view.display, preedit) {
+        for rect in view.shaped.selection(view.origin, preedit) {
             out.push((
                 DecorationKind::PreeditUnderline,
                 Rect::new(rect.x, rect.bottom() - 1.0, rect.width, 1.0),
@@ -1038,11 +1039,36 @@ fn add_edit_decorations(
         }
     }
     if focused {
-        *caret = Some(crate::text::caret(
-            &view.layout,
-            view.origin,
-            &view.display,
-            edit.caret(),
-        ));
+        *caret = Some(view.shaped.caret(view.origin, edit.caret()));
     }
+}
+
+/// 文本装饰线的绘制矩形；行范围来自与字形相同的已接受布局。
+///
+/// 下划线落在基线下方一个字号的十分之一处，删除线在基线之上
+/// 0.3 个字号处；厚度至少一个逻辑点。装饰不参与测量、caret 或 selection。
+fn text_decorations(
+    style: TextStyle,
+    shaped: &ShapedText,
+    origin: Point,
+) -> Vec<(DecorationKind, Rect)> {
+    let kind = match style.decoration {
+        TextDecoration::None => return Vec::new(),
+        TextDecoration::Underline => DecorationKind::Underline,
+        TextDecoration::LineThrough => DecorationKind::Strikethrough,
+    };
+    let thickness = (style.size * 0.08).max(1.0);
+    line_geometry(shaped.layout(), origin)
+        .into_iter()
+        .map(|line| {
+            let y = match kind {
+                DecorationKind::Underline => line.baseline + (style.size * 0.1).max(1.0),
+                _ => line.baseline - style.size * 0.3,
+            };
+            (
+                kind,
+                Rect::new(line.left, y, line.right - line.left, thickness),
+            )
+        })
+        .collect()
 }

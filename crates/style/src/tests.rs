@@ -1,6 +1,9 @@
 use super::*;
 use crate::theme::Theme;
-use crate::token::TokenValue;
+use crate::token::{
+    BorderWidthToken, FontSizeToken, FontWeightToken, LetterSpacingToken, LineHeightToken,
+    RadiusToken, ScrollbarWidthToken, SpacingToken, TokenValue, ZLayerToken,
+};
 
 fn declaration(property: Property, value: StyleValue) -> StyleDeclaration {
     StyleDeclaration::new(property, value, Condition::Base)
@@ -22,6 +25,7 @@ fn resolve(value: StyleValue, theme: &Theme) -> StyleValue {
         TokenValue::FontSize(points) => StyleValue::Points(points),
         TokenValue::FontWeight(weight) => StyleValue::Weight(weight),
         TokenValue::LineHeight(line) => StyleValue::LineHeight(line),
+        TokenValue::LetterSpacing(spacing) => StyleValue::LetterSpacing(spacing),
         TokenValue::BorderWidth(points) => StyleValue::Points(points),
         TokenValue::ZLayer(layer) => StyleValue::ZIndex(layer),
         other => panic!("class tokens never resolve to {other:?}"),
@@ -955,4 +959,116 @@ fn cursor_utilities_map_to_the_closed_vocabulary_and_are_base_only() {
     );
     let unknown = parse_class_literal("cursor-wait").expect_err("unknown cursor");
     assert_eq!(unknown[0].message(), "unknown class token");
+}
+
+#[test]
+fn text_layout_utilities_map_to_the_new_properties() {
+    let parsed = parse_class_literal(
+        "truncate line-clamp-2 underline line-through no-underline tracking-wide \
+         whitespace-nowrap break-all break-words break-normal",
+    )
+    .expect("parse");
+    let decoration =
+        |value| declaration(Property::TextDecoration, StyleValue::TextDecoration(value));
+    assert_eq!(
+        parsed,
+        vec![
+            declaration(
+                Property::TextWrap,
+                StyleValue::TextWrap(TextWrapMode::NoWrap)
+            ),
+            declaration(
+                Property::TextOverflow,
+                StyleValue::TextOverflow(TextOverflow::Ellipsis)
+            ),
+            declaration(Property::LineClamp, StyleValue::LineClamp(2)),
+            declaration(
+                Property::TextOverflow,
+                StyleValue::TextOverflow(TextOverflow::Ellipsis)
+            ),
+            decoration(TextDecoration::Underline),
+            decoration(TextDecoration::LineThrough),
+            decoration(TextDecoration::None),
+            token(
+                Property::LetterSpacing,
+                TokenId::LetterSpacing(LetterSpacingToken::Wide)
+            ),
+            declaration(
+                Property::TextWrap,
+                StyleValue::TextWrap(TextWrapMode::NoWrap)
+            ),
+            declaration(
+                Property::WordBreak,
+                StyleValue::WordBreak(WordBreak::BreakAll)
+            ),
+            declaration(
+                Property::OverflowWrap,
+                StyleValue::OverflowWrap(OverflowWrap::BreakWord)
+            ),
+            declaration(
+                Property::WordBreak,
+                StyleValue::WordBreak(WordBreak::Normal)
+            ),
+        ]
+    );
+    let theme = Theme::light();
+    assert_eq!(
+        resolve(parsed[7].value(), &theme),
+        StyleValue::LetterSpacing(LetterSpacing::from_fixed(2)),
+        "tracking reads the letter-spacing token scale"
+    );
+}
+
+#[test]
+fn line_clamp_is_bounded_and_ellipsis_is_a_paint_free_marker() {
+    assert_eq!(
+        parse_class_literal("line-clamp-1").expect("parse"),
+        vec![
+            declaration(Property::LineClamp, StyleValue::LineClamp(1)),
+            declaration(
+                Property::TextOverflow,
+                StyleValue::TextOverflow(TextOverflow::Ellipsis)
+            ),
+        ]
+    );
+    for bad in ["line-clamp-0", "line-clamp-33", "line-clamp-many"] {
+        let errors = parse_class_literal(bad).expect_err("invalid clamp");
+        assert_eq!(
+            errors[0].message(),
+            match bad {
+                "line-clamp-0" | "line-clamp-33" => "line clamp is outside 1..=32",
+                _ => "line clamp is a whole number",
+            }
+        );
+    }
+    assert!(Property::TextDecoration.is_paint());
+    for property in [
+        Property::TextOverflow,
+        Property::LineClamp,
+        Property::LetterSpacing,
+        Property::WordBreak,
+        Property::TextWrap,
+        Property::OverflowWrap,
+    ] {
+        assert!(!property.is_paint(), "{property:?} changes layout");
+    }
+}
+
+#[test]
+fn text_decoration_is_the_only_stateful_text_property() {
+    assert!(
+        parse_class_literal("hover:underline focus-visible:line-through").is_ok(),
+        "decoration changes paint only"
+    );
+    for class in [
+        "hover:truncate",
+        "focus:line-clamp-2",
+        "active:tracking-wide",
+    ] {
+        let errors = parse_class_literal(class).expect_err("layout in a state variant");
+        assert_eq!(
+            errors[0].message(),
+            "state variants may only set paint properties"
+        );
+    }
 }

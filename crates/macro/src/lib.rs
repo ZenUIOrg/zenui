@@ -616,6 +616,13 @@ fn property_tokens(property: Property) -> TokenStream {
         Property::FontWeight => quote! { FontWeight },
         Property::LineHeight => quote! { LineHeight },
         Property::TextAlign => quote! { TextAlign },
+        Property::TextDecoration => quote! { TextDecoration },
+        Property::TextOverflow => quote! { TextOverflow },
+        Property::LineClamp => quote! { LineClamp },
+        Property::LetterSpacing => quote! { LetterSpacing },
+        Property::WordBreak => quote! { WordBreak },
+        Property::TextWrap => quote! { TextWrap },
+        Property::OverflowWrap => quote! { OverflowWrap },
         Property::MirrorInRtl => quote! { MirrorInRtl },
         Property::IconStroke => quote! { IconStroke },
         Property::Cursor => quote! { Cursor },
@@ -722,6 +729,57 @@ fn style_value_tokens(value: StyleValue, root: &syn::Path) -> TokenStream {
             let value = text_align_tokens(value);
             quote! { #root::style::StyleValue::TextAlign(#root::style::TextAlign::#value) }
         }
+        StyleValue::TextDecoration(value) => {
+            let value = variant_tokens!(
+                value,
+                zenui_style::TextDecoration,
+                None,
+                Underline,
+                LineThrough
+            );
+            quote! {
+                #root::style::StyleValue::TextDecoration(#root::style::TextDecoration::#value)
+            }
+        }
+        StyleValue::TextOverflow(value) => {
+            let value = variant_tokens!(value, zenui_style::TextOverflow, Clip, Ellipsis);
+            quote! {
+                #root::style::StyleValue::TextOverflow(#root::style::TextOverflow::#value)
+            }
+        }
+        StyleValue::LineClamp(lines) => {
+            quote! { #root::style::StyleValue::LineClamp(#lines) }
+        }
+        StyleValue::LetterSpacing(value) => {
+            let fixed = value.fixed();
+            quote! {
+                #root::style::StyleValue::LetterSpacing(
+                    #root::style::LetterSpacing::from_fixed(#fixed)
+                )
+            }
+        }
+        StyleValue::WordBreak(value) => {
+            let value = variant_tokens!(value, zenui_style::WordBreak, Normal, BreakAll, KeepAll);
+            quote! { #root::style::StyleValue::WordBreak(#root::style::WordBreak::#value) }
+        }
+        StyleValue::TextWrap(value) => {
+            let value = variant_tokens!(value, zenui_style::TextWrapMode, Wrap, NoWrap);
+            quote! {
+                #root::style::StyleValue::TextWrap(#root::style::TextWrapMode::#value)
+            }
+        }
+        StyleValue::OverflowWrap(value) => {
+            let value = variant_tokens!(
+                value,
+                zenui_style::OverflowWrap,
+                Normal,
+                BreakWord,
+                Anywhere
+            );
+            quote! {
+                #root::style::StyleValue::OverflowWrap(#root::style::OverflowWrap::#value)
+            }
+        }
         StyleValue::BorderStyle(value) => {
             let value = border_style_tokens(value);
             quote! { #root::style::StyleValue::BorderStyle(#root::style::BorderStyle::#value) }
@@ -787,6 +845,7 @@ fn token_tokens(token: zenui_style::token::TokenId, root: &syn::Path) -> TokenSt
         TokenId::FontSize(token) => ("FontSizeToken", format!("{token:?}")),
         TokenId::FontWeight(token) => ("FontWeightToken", format!("{token:?}")),
         TokenId::LineHeight(token) => ("LineHeightToken", format!("{token:?}")),
+        TokenId::LetterSpacing(token) => ("LetterSpacingToken", format!("{token:?}")),
         TokenId::BorderWidth(token) => ("BorderWidthToken", format!("{token:?}")),
         TokenId::Shadow(token) => ("ShadowToken", format!("{token:?}")),
         TokenId::MotionDuration(token) => ("MotionDurationToken", format!("{token:?}")),

@@ -11,8 +11,9 @@ use zenui_presentation::{NodeId, SnapshotElement};
 use zenui_style::theme::Theme;
 use zenui_style::token::{LineHeight, RadiusValue, TokenValue};
 use zenui_style::{
-    AlignSelf, BorderStyle, Color, Condition, Cursor, Direction, Overflow, Position, Property,
-    StyleDeclaration, StyleOrigin, StyleValue, TextAlign,
+    AlignSelf, BorderStyle, Color, Condition, Cursor, Direction, Overflow, OverflowWrap, Position,
+    Property, StyleDeclaration, StyleOrigin, StyleValue, TextAlign, TextDecoration, TextOverflow,
+    TextWrapMode, WordBreak,
 };
 
 use crate::SceneError;
@@ -284,6 +285,41 @@ impl ResolvedStyle {
         self.text.align
     }
 
+    /// 文本装饰线。
+    pub const fn text_decoration(self) -> TextDecoration {
+        self.text.decoration
+    }
+
+    /// 解析后的字距（逻辑点）；已按文本缩放后的字号换算。
+    pub fn letter_spacing(self) -> f32 {
+        self.text.letter_spacing.resolve(self.text.size)
+    }
+
+    /// 单行溢出的收尾方式。
+    pub const fn text_overflow(self) -> TextOverflow {
+        self.text.text_overflow
+    }
+
+    /// 声明的最大行数；`None` 表示没有行数限制。
+    pub const fn line_clamp(self) -> Option<u16> {
+        self.text.line_clamp
+    }
+
+    /// 软换行开关。
+    pub const fn text_wrap(self) -> TextWrapMode {
+        self.text.text_wrap
+    }
+
+    /// 单词内部断行规则。
+    pub const fn word_break(self) -> WordBreak {
+        self.text.word_break
+    }
+
+    /// 长词的紧急断行策略。
+    pub const fn overflow_wrap(self) -> OverflowWrap {
+        self.text.overflow_wrap
+    }
+
     /// 场景构建使用的文本整形样式；不属于公共绘制值。
     pub(super) const fn text_style(self) -> text::TextStyle {
         self.text
@@ -461,6 +497,9 @@ fn resolve_token(
         (Property::FontSize, TokenValue::FontSize(points)) => StyleValue::Points(points),
         (Property::FontWeight, TokenValue::FontWeight(weight)) => StyleValue::Weight(weight),
         (Property::LineHeight, TokenValue::LineHeight(value)) => StyleValue::LineHeight(value),
+        (Property::LetterSpacing, TokenValue::LetterSpacing(value)) => {
+            StyleValue::LetterSpacing(value)
+        }
         (
             Property::BorderWidth
             | Property::BorderTop
@@ -701,6 +740,28 @@ fn apply_declaration(
         }
         (Property::TextAlign, StyleValue::TextAlign(align)) => {
             resolved.text.align = align;
+        }
+        (Property::TextDecoration, StyleValue::TextDecoration(decoration)) => {
+            resolved.text.decoration = decoration;
+        }
+        (Property::TextOverflow, StyleValue::TextOverflow(overflow)) => {
+            resolved.text.text_overflow = overflow;
+        }
+        (Property::LineClamp, StyleValue::LineClamp(lines)) => {
+            // 0 只可能来自手工构造的声明；按一行处理，避免退化成“无限制”。
+            resolved.text.line_clamp = Some(lines.max(1));
+        }
+        (Property::LetterSpacing, StyleValue::LetterSpacing(spacing)) => {
+            resolved.text.letter_spacing = spacing;
+        }
+        (Property::WordBreak, StyleValue::WordBreak(word_break)) => {
+            resolved.text.word_break = word_break;
+        }
+        (Property::TextWrap, StyleValue::TextWrap(text_wrap)) => {
+            resolved.text.text_wrap = text_wrap;
+        }
+        (Property::OverflowWrap, StyleValue::OverflowWrap(overflow_wrap)) => {
+            resolved.text.overflow_wrap = overflow_wrap;
         }
         (Property::MirrorInRtl, StyleValue::MirrorInRtl) => {
             resolved.mirrored = true;

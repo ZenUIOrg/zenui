@@ -22,17 +22,16 @@
 #![forbid(unsafe_code)]
 #![deny(missing_docs)]
 
+mod class;
 mod cursor;
 pub mod theme;
 pub mod token;
 pub mod vocabulary;
 
+pub use class::{ClassError, MAX_LINE_CLAMP, parse_class_literal};
 pub use cursor::Cursor;
 
-use crate::token::{
-    BorderWidthToken, ColorToken, FontSizeToken, FontWeightToken, LineHeight, LineHeightToken,
-    RadiusToken, RadiusValue, ScrollbarWidthToken, SpacingToken, TokenId, ZLayerToken,
-};
+use crate::token::{ColorToken, LineHeight, RadiusValue, TokenId};
 
 /// class 声明影响的属性。简写在解析时展开到这些长手属性。
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -137,6 +136,20 @@ pub enum Property {
     LineHeight,
     /// 文本行在文本盒内的水平对齐。
     TextAlign,
+    /// 文本装饰线：无、下划线或删除线。
+    TextDecoration,
+    /// 单行溢出且不换行时的收尾方式：裁剪或省略号。
+    TextOverflow,
+    /// 最大显示行数；超出部分按 [`Self::TextOverflow`] 收尾。
+    LineClamp,
+    /// 字距；相对元素字号的倍数。
+    LetterSpacing,
+    /// 单词内部是否允许断行。
+    WordBreak,
+    /// 软换行开关。
+    TextWrap,
+    /// 长词的紧急断行策略。
+    OverflowWrap,
     /// 方向性图形（chevron、arrow 等）是否在 RTL 中镜像。
     ///
     /// 这是图标叶节点的显式 opt-in 标记，不是对所有图形生效的通用变换；
@@ -177,6 +190,7 @@ impl Property {
                 | Self::OutlineRadius
                 | Self::Radius
                 | Self::Opacity
+                | Self::TextDecoration
                 | Self::MirrorInRtl
                 | Self::IconStroke
         )
@@ -332,6 +346,95 @@ pub enum TextAlign {
     Right,
     /// 方向相关的末端边。
     End,
+}
+
+/// 文本装饰线。
+///
+/// 装饰线只影响绘制：它不改字形位置、布局尺寸、命中测试或辅助功能文本，
+/// 因此可以出现在 `hover:` 等状态变体里。下划线与删除线各自按文本行发射
+/// 一条装饰矩形，颜色跟随元素文本色与不透明度。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum TextDecoration {
+    /// 不绘制装饰线。
+    #[default]
+    None,
+    /// 下划线；绘制在基线下方。
+    Underline,
+    /// 删除线；绘制在基线略上方，穿过字形中部。
+    LineThrough,
+}
+
+/// 文本溢出并需要收尾时使用的方式。
+///
+/// `Ellipsis` 只在存在行数限制时生效：显式 `LineClamp`，或
+/// `TextOverflow::Ellipsis` 与 [`TextWrapMode::NoWrap`] 同时声明（`truncate`
+/// class 的写法）。省略号按实际字体宽度测量，只占据可见文本之后的位置，
+/// 不计入源文本的字符偏移。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum TextOverflow {
+    /// 直接裁掉溢出的文本，不添加省略号。
+    #[default]
+    Clip,
+    /// 在可见前缀之后追加 U+2026 省略号。
+    Ellipsis,
+}
+
+/// 软换行开关。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum TextWrapMode {
+    /// 按断行规则换行；默认值。
+    #[default]
+    Wrap,
+    /// 不在软换行机会处换行；显式换行符仍然有效。
+    NoWrap,
+}
+
+/// 单词内部的断行规则。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum WordBreak {
+    /// 按语言的通常规则断行；默认值。
+    #[default]
+    Normal,
+    /// 允许在单词内部任意字符之间断行。
+    BreakAll,
+    /// 禁止在单词内部断行；CJK 连续文本仍按 Unicode 规则处理。
+    KeepAll,
+}
+
+/// 长词超出可用宽度时的紧急断行策略。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum OverflowWrap {
+    /// 只在 [`WordBreak`] 允许的位置断行；默认值。
+    #[default]
+    Normal,
+    /// 单词无法放入一行时允许在任意位置紧急断行。
+    BreakWord,
+    /// 与 `BreakWord` 相同，但按 CSS 语义影响 min-content 的测量。
+    Anywhere,
+}
+
+/// 字距；以 1/64 em 定点存储，相对元素字号解析。
+///
+/// 负值收紧、正值放宽。定点表示让 class 声明、快照与缓存键不出现 `f32`；
+/// [`Self::resolve`] 在整形前按最终字号（含文本缩放）换算成逻辑点。
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct LetterSpacing(i16);
+
+impl LetterSpacing {
+    /// 用 1/64 em 定点值构造；64 表示 1em。
+    pub const fn from_fixed(value: i16) -> Self {
+        Self(value)
+    }
+
+    /// 1/64 em 定点值。
+    pub const fn fixed(self) -> i16 {
+        self.0
+    }
+
+    /// 按字号（逻辑点）换算成逻辑点字距。
+    pub fn resolve(self, font_size: f32) -> f32 {
+        f32::from(self.0) / 64.0 * font_size
+    }
 }
 
 /// 边框绘制样式；渲染器当前只绘制实线。
@@ -570,6 +673,20 @@ pub enum StyleValue {
     AlignSelf(AlignSelf),
     /// 文本水平对齐。
     TextAlign(TextAlign),
+    /// 文本装饰线。
+    TextDecoration(TextDecoration),
+    /// 溢出收尾方式。
+    TextOverflow(TextOverflow),
+    /// 最大显示行数；1..=32。
+    LineClamp(u16),
+    /// 字距。
+    LetterSpacing(LetterSpacing),
+    /// 单词内的断行规则。
+    WordBreak(WordBreak),
+    /// 软换行开关。
+    TextWrap(TextWrapMode),
+    /// 长词的紧急断行策略。
+    OverflowWrap(OverflowWrap),
     /// 边框绘制样式。
     BorderStyle(BorderStyle),
     /// 方向性图形在 RTL 中镜像；显式 opt-in，不适用于普通图形。
@@ -627,519 +744,6 @@ impl StyleDeclaration {
     pub const fn origin(self) -> StyleOrigin {
         self.origin
     }
-}
-
-/// 一个无法解析的 class token。`offset` 是 token 在字面量中的字符偏移。
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct ClassError {
-    token: String,
-    offset: usize,
-    message: &'static str,
-}
-
-impl ClassError {
-    /// 无法解析的 token 文本。
-    pub fn token(&self) -> &str {
-        &self.token
-    }
-
-    /// token 在字面量中的字符偏移。
-    pub const fn offset(&self) -> usize {
-        self.offset
-    }
-
-    /// 稳定的诊断文本，不带 token 与偏移。
-    pub const fn message(&self) -> &'static str {
-        self.message
-    }
-}
-
-/// 把 class 字面量解析为有顺序的类型化声明。
-///
-/// # Errors
-///
-/// 返回字面量中的全部坏 token；顺序与它们在字面量中出现的顺序一致。
-/// 未登记或复合条件，以及状态变体里的非绘制属性都是错误。
-pub fn parse_class_literal(text: &str) -> Result<Vec<StyleDeclaration>, Vec<ClassError>> {
-    let mut declarations = Vec::new();
-    let mut errors = Vec::new();
-    for (token, offset) in tokens(text) {
-        let mut error = |message| {
-            errors.push(ClassError {
-                token: token.to_owned(),
-                offset,
-                message,
-            });
-        };
-        match parse_token(token) {
-            Ok(parsed)
-                if parsed.iter().any(|declaration| {
-                    declaration.condition() != Condition::Base && !declaration.property().is_paint()
-                }) =>
-            {
-                error("state variants may only set paint properties");
-            }
-            Ok(mut parsed) => declarations.append(&mut parsed),
-            Err(message) => error(message),
-        }
-    }
-    if errors.is_empty() {
-        Ok(declarations)
-    } else {
-        Err(errors)
-    }
-}
-
-/// 按字符遍历，保留每个 token 的文本与字符偏移。class 字面量很小，
-/// 不需要更复杂的词法分析。
-fn tokens(text: &str) -> Vec<(&str, usize)> {
-    let mut tokens = Vec::new();
-    let mut start: Option<(usize, usize)> = None;
-    for (char_offset, (byte, character)) in text.char_indices().enumerate() {
-        if character.is_whitespace() {
-            if let Some((start_byte, start_char)) = start.take() {
-                tokens.push((&text[start_byte..byte], start_char));
-            }
-        } else if start.is_none() {
-            start = Some((byte, char_offset));
-        }
-    }
-    if let Some((start_byte, start_char)) = start {
-        tokens.push((&text[start_byte..], start_char));
-    }
-    tokens
-}
-
-fn parse_token(token: &str) -> Result<Vec<StyleDeclaration>, &'static str> {
-    let (condition, token) = split_condition(token)?;
-    let mut declarations = Vec::new();
-    let mut push = |property, value| {
-        declarations.push(StyleDeclaration::new(property, value, condition));
-    };
-    match token {
-        "flex-row" => push(Property::FlexDirection, StyleValue::Row),
-        "flex-col" => push(Property::FlexDirection, StyleValue::Column),
-        "flex-wrap" => push(Property::FlexWrap, StyleValue::Wrap),
-        "items-center" => push(Property::AlignItems, StyleValue::CenterItems),
-        "justify-between" => push(Property::JustifyContent, StyleValue::SpaceBetween),
-        "w-full" => push(Property::Width, StyleValue::FullWidth),
-        "h-full" => push(Property::Height, StyleValue::FullHeight),
-        "overflow-visible" => push_overflow(&mut push, Overflow::Visible, (true, true)),
-        "overflow-hidden" => push_overflow(&mut push, Overflow::Hidden, (true, true)),
-        "overflow-scroll" => push_overflow(&mut push, Overflow::Scroll, (true, true)),
-        "overflow-auto" => push_overflow(&mut push, Overflow::Auto, (true, true)),
-        "overflow-x-visible" => push_overflow(&mut push, Overflow::Visible, (true, false)),
-        "overflow-x-hidden" => push_overflow(&mut push, Overflow::Hidden, (true, false)),
-        "overflow-x-scroll" => push_overflow(&mut push, Overflow::Scroll, (true, false)),
-        "overflow-x-auto" => push_overflow(&mut push, Overflow::Auto, (true, false)),
-        "overflow-y-visible" => push_overflow(&mut push, Overflow::Visible, (false, true)),
-        "overflow-y-hidden" => push_overflow(&mut push, Overflow::Hidden, (false, true)),
-        "overflow-y-scroll" => push_overflow(&mut push, Overflow::Scroll, (false, true)),
-        "overflow-y-auto" => push_overflow(&mut push, Overflow::Auto, (false, true)),
-        "scrollbar-auto" => push_scrollbar_width(&mut push, ScrollbarWidthToken::Default),
-        "scrollbar-thin" => push_scrollbar_width(&mut push, ScrollbarWidthToken::Thin),
-        "scrollbar-none" => push_scrollbar_width(&mut push, ScrollbarWidthToken::None),
-        "static" => push(Property::Position, StyleValue::Position(Position::Static)),
-        "relative" => push(Property::Position, StyleValue::Position(Position::Relative)),
-        "absolute" => push(Property::Position, StyleValue::Position(Position::Absolute)),
-        "z-base" => push_layer(&mut push, ZLayerToken::Base),
-        "z-raised" => push_layer(&mut push, ZLayerToken::Raised),
-        "z-sticky" => push_layer(&mut push, ZLayerToken::Sticky),
-        "z-overlay" => push_layer(&mut push, ZLayerToken::Overlay),
-        "z-modal" => push_layer(&mut push, ZLayerToken::Modal),
-        "z-toast" => push_layer(&mut push, ZLayerToken::Toast),
-        "z-tooltip" => push_layer(&mut push, ZLayerToken::Tooltip),
-        "aspect-square" => push(
-            Property::AspectRatio,
-            StyleValue::AspectRatio(AspectRatio::new(1, 1)),
-        ),
-        "aspect-video" => push(
-            Property::AspectRatio,
-            StyleValue::AspectRatio(AspectRatio::new(16, 9)),
-        ),
-        "flex-1" => push(Property::FlexGrow, StyleValue::Grow),
-        "self-start" => push(Property::AlignSelf, StyleValue::AlignSelf(AlignSelf::Start)),
-        "self-center" => push(
-            Property::AlignSelf,
-            StyleValue::AlignSelf(AlignSelf::Center),
-        ),
-        "self-end" => push(Property::AlignSelf, StyleValue::AlignSelf(AlignSelf::End)),
-        "self-stretch" => push(
-            Property::AlignSelf,
-            StyleValue::AlignSelf(AlignSelf::Stretch),
-        ),
-        "text-start" => push(Property::TextAlign, StyleValue::TextAlign(TextAlign::Start)),
-        "text-left" => push(Property::TextAlign, StyleValue::TextAlign(TextAlign::Left)),
-        "text-center" => push(
-            Property::TextAlign,
-            StyleValue::TextAlign(TextAlign::Center),
-        ),
-        "text-right" => push(Property::TextAlign, StyleValue::TextAlign(TextAlign::Right)),
-        "text-end" => push(Property::TextAlign, StyleValue::TextAlign(TextAlign::End)),
-        "mirror-rtl" => push(Property::MirrorInRtl, StyleValue::MirrorInRtl),
-        "stroke" => push_stroke(&mut push, BorderWidthToken::Thin),
-        "stroke-0" => push_stroke(&mut push, BorderWidthToken::None),
-        "stroke-2" => push_stroke(&mut push, BorderWidthToken::Thick),
-        "bg-surface" => push_color(&mut push, Property::Background, ColorToken::Surface),
-        "bg-control" => push_color(&mut push, Property::Background, ColorToken::Muted),
-        "bg-control-hover" => push_color(&mut push, Property::Background, ColorToken::MutedHover),
-        "bg-control-pressed" => {
-            push_color(&mut push, Property::Background, ColorToken::MutedPressed)
-        }
-        "bg-accent" => push_color(&mut push, Property::Background, ColorToken::Primary),
-        "bg-accent-hover" => push_color(&mut push, Property::Background, ColorToken::PrimaryHover),
-        "bg-accent-pressed" => {
-            push_color(&mut push, Property::Background, ColorToken::PrimaryPressed)
-        }
-        "bg-danger" => push_color(&mut push, Property::Background, ColorToken::Destructive),
-        "bg-danger-hover" => push_color(
-            &mut push,
-            Property::Background,
-            ColorToken::DestructiveHover,
-        ),
-        "text-default" => push_color(&mut push, Property::TextColor, ColorToken::Foreground),
-        "text-muted" => push_color(&mut push, Property::TextColor, ColorToken::MutedForeground),
-        "text-inverse" => push_color(
-            &mut push,
-            Property::TextColor,
-            ColorToken::PrimaryForeground,
-        ),
-        "text-disabled" => push_color(
-            &mut push,
-            Property::TextColor,
-            ColorToken::DisabledForeground,
-        ),
-        "border" => push_border(&mut push, BorderWidthToken::Thin),
-        "border-0" => push_border(&mut push, BorderWidthToken::None),
-        "border-2" => push_border(&mut push, BorderWidthToken::Thick),
-        "border-solid" => push(
-            Property::BorderStyle,
-            StyleValue::BorderStyle(BorderStyle::Solid),
-        ),
-        "border-none" => push(
-            Property::BorderStyle,
-            StyleValue::BorderStyle(BorderStyle::None),
-        ),
-        "border-default" => push_color(&mut push, Property::BorderColor, ColorToken::Border),
-        "border-accent" => push_color(&mut push, Property::BorderColor, ColorToken::Primary),
-        "outline" => push_outline_width(&mut push, BorderWidthToken::Thin),
-        "outline-0" => push_outline_width(&mut push, BorderWidthToken::None),
-        "outline-2" => push_outline_width(&mut push, BorderWidthToken::Thick),
-        "outline-default" => push_color(&mut push, Property::OutlineColor, ColorToken::Border),
-        "outline-accent" => push_color(&mut push, Property::OutlineColor, ColorToken::Primary),
-        "outline-ring" => push_color(&mut push, Property::OutlineColor, ColorToken::Ring),
-        "outline-ring-border" => {
-            push_color(&mut push, Property::OutlineColor, ColorToken::RingBorder)
-        }
-        // `ring` 是焦点环的便利写法：一次给出环宽与主题 ring 颜色，
-        // `focus-visible:ring` 因此不需要再配一条颜色声明。
-        "ring" => {
-            push_outline_width(&mut push, BorderWidthToken::Thin);
-            push_color(&mut push, Property::OutlineColor, ColorToken::Ring);
-        }
-        "ring-0" => push_outline_width(&mut push, BorderWidthToken::None),
-        "ring-2" => {
-            push_outline_width(&mut push, BorderWidthToken::Thick);
-            push_color(&mut push, Property::OutlineColor, ColorToken::Ring);
-        }
-        "ring-border" => push_color(&mut push, Property::OutlineColor, ColorToken::RingBorder),
-        "rounded-none" => push_radius(&mut push, RadiusToken::None),
-        "rounded-sm" => push_radius(&mut push, RadiusToken::Small),
-        "rounded-md" => push_radius(&mut push, RadiusToken::Medium),
-        "rounded-lg" => push_radius(&mut push, RadiusToken::Large),
-        "rounded-xl" => push_radius(&mut push, RadiusToken::XLarge),
-        "rounded-full" => push_radius(&mut push, RadiusToken::Full),
-        "text-xs" => push_token(
-            &mut push,
-            Property::FontSize,
-            TokenId::FontSize(FontSizeToken::XSmall),
-        ),
-        "text-sm" => push_token(
-            &mut push,
-            Property::FontSize,
-            TokenId::FontSize(FontSizeToken::Small),
-        ),
-        "text-base" => push_token(
-            &mut push,
-            Property::FontSize,
-            TokenId::FontSize(FontSizeToken::Base),
-        ),
-        "text-lg" => push_token(
-            &mut push,
-            Property::FontSize,
-            TokenId::FontSize(FontSizeToken::Large),
-        ),
-        "text-xl" => push_token(
-            &mut push,
-            Property::FontSize,
-            TokenId::FontSize(FontSizeToken::XLarge),
-        ),
-        "text-2xl" => push_token(
-            &mut push,
-            Property::FontSize,
-            TokenId::FontSize(FontSizeToken::XXLarge),
-        ),
-        "font-normal" => push_token(
-            &mut push,
-            Property::FontWeight,
-            TokenId::FontWeight(FontWeightToken::Normal),
-        ),
-        "font-medium" => push_token(
-            &mut push,
-            Property::FontWeight,
-            TokenId::FontWeight(FontWeightToken::Medium),
-        ),
-        "font-semibold" => push_token(
-            &mut push,
-            Property::FontWeight,
-            TokenId::FontWeight(FontWeightToken::Semibold),
-        ),
-        "font-bold" => push_token(
-            &mut push,
-            Property::FontWeight,
-            TokenId::FontWeight(FontWeightToken::Bold),
-        ),
-        "leading-tight" => push_leading(&mut push, LineHeightToken::Tight),
-        "leading-normal" => push_leading(&mut push, LineHeightToken::Normal),
-        "leading-relaxed" => push_leading(&mut push, LineHeightToken::Relaxed),
-        "leading-loose" => push_leading(&mut push, LineHeightToken::Loose),
-        "opacity-25" => push(Property::Opacity, StyleValue::Opacity(25)),
-        "opacity-50" => push(Property::Opacity, StyleValue::Opacity(50)),
-        "opacity-75" => push(Property::Opacity, StyleValue::Opacity(75)),
-        "opacity-100" => push(Property::Opacity, StyleValue::Opacity(100)),
-        _ => {
-            if let Some(cursor) = Cursor::from_class_token(token) {
-                push(Property::Cursor, StyleValue::Cursor(cursor));
-            } else if let Some((property, width)) = border_side(token)? {
-                push(property, token_value(TokenId::BorderWidth(width)));
-            } else if let Some(step) = spacing(token, "px-")? {
-                let value = token_value(TokenId::Spacing(step));
-                push(Property::PaddingLeft, value);
-                push(Property::PaddingRight, value);
-            } else if let Some(step) = spacing(token, "py-")? {
-                let value = token_value(TokenId::Spacing(step));
-                push(Property::PaddingTop, value);
-                push(Property::PaddingBottom, value);
-            } else if let Some(step) = spacing(token, "pt-")? {
-                push(Property::PaddingTop, token_value(TokenId::Spacing(step)));
-            } else if let Some(step) = spacing(token, "pr-")? {
-                push(Property::PaddingRight, token_value(TokenId::Spacing(step)));
-            } else if let Some(step) = spacing(token, "pb-")? {
-                push(Property::PaddingBottom, token_value(TokenId::Spacing(step)));
-            } else if let Some(step) = spacing(token, "pl-")? {
-                push(Property::PaddingLeft, token_value(TokenId::Spacing(step)));
-            } else if let Some(step) = spacing(token, "p-")? {
-                let value = token_value(TokenId::Spacing(step));
-                push(Property::PaddingTop, value);
-                push(Property::PaddingRight, value);
-                push(Property::PaddingBottom, value);
-                push(Property::PaddingLeft, value);
-            } else if let Some(step) = spacing(token, "gap-")? {
-                push(Property::Gap, token_value(TokenId::Spacing(step)));
-            } else if let Some(step) = spacing(token, "w-")? {
-                push(Property::Width, token_value(TokenId::Spacing(step)));
-            } else if let Some(step) = spacing(token, "h-")? {
-                push(Property::Height, token_value(TokenId::Spacing(step)));
-            } else if let Some(step) = spacing(token, "min-w-")? {
-                push(Property::MinWidth, token_value(TokenId::Spacing(step)));
-            } else if let Some(step) = spacing(token, "min-h-")? {
-                push(Property::MinHeight, token_value(TokenId::Spacing(step)));
-            } else if let Some(step) = spacing(token, "max-w-")? {
-                push(Property::MaxWidth, token_value(TokenId::Spacing(step)));
-            } else if let Some(step) = spacing(token, "max-h-")? {
-                push(Property::MaxHeight, token_value(TokenId::Spacing(step)));
-            } else if let Some(step) = spacing(token, "inset-x-")? {
-                let value = token_value(TokenId::Spacing(step));
-                push(Property::InsetLeft, value);
-                push(Property::InsetRight, value);
-            } else if let Some(step) = spacing(token, "inset-y-")? {
-                let value = token_value(TokenId::Spacing(step));
-                push(Property::InsetTop, value);
-                push(Property::InsetBottom, value);
-            } else if let Some(step) = spacing(token, "inset-")? {
-                let value = token_value(TokenId::Spacing(step));
-                push(Property::InsetTop, value);
-                push(Property::InsetRight, value);
-                push(Property::InsetBottom, value);
-                push(Property::InsetLeft, value);
-            } else if let Some(step) = spacing(token, "top-")? {
-                push(Property::InsetTop, token_value(TokenId::Spacing(step)));
-            } else if let Some(step) = spacing(token, "right-")? {
-                push(Property::InsetRight, token_value(TokenId::Spacing(step)));
-            } else if let Some(step) = spacing(token, "bottom-")? {
-                push(Property::InsetBottom, token_value(TokenId::Spacing(step)));
-            } else if let Some(step) = spacing(token, "left-")? {
-                push(Property::InsetLeft, token_value(TokenId::Spacing(step)));
-            } else if let Some(step) = spacing(token, "outline-offset-")? {
-                push(Property::OutlineOffset, token_value(TokenId::Spacing(step)));
-            } else if let Some(step) = spacing(token, "ring-offset-")? {
-                push(Property::OutlineOffset, token_value(TokenId::Spacing(step)));
-            } else if let Some(radius) = outline_radius(token)? {
-                push_token(&mut push, Property::OutlineRadius, TokenId::Radius(radius));
-            } else {
-                return Err("unknown class token");
-            }
-        }
-    }
-    Ok(declarations)
-}
-
-fn token_value(token: TokenId) -> StyleValue {
-    StyleValue::Token(token)
-}
-
-/// 溢出简写在两个轴或单轴上展开；`axes` 分别选择水平与垂直轴。
-fn push_overflow(
-    push: &mut impl FnMut(Property, StyleValue),
-    overflow: Overflow,
-    axes: (bool, bool),
-) {
-    let (x_axis, y_axis) = axes;
-    if x_axis {
-        push(Property::OverflowX, StyleValue::Overflow(overflow));
-    }
-    if y_axis {
-        push(Property::OverflowY, StyleValue::Overflow(overflow));
-    }
-}
-
-fn push_scrollbar_width(push: &mut impl FnMut(Property, StyleValue), token: ScrollbarWidthToken) {
-    push(
-        Property::ScrollbarWidth,
-        token_value(TokenId::ScrollbarWidth(token)),
-    );
-}
-
-fn push_token(push: &mut impl FnMut(Property, StyleValue), property: Property, token: TokenId) {
-    push(property, token_value(token));
-}
-
-fn push_color(push: &mut impl FnMut(Property, StyleValue), property: Property, token: ColorToken) {
-    push_token(push, property, TokenId::Color(token));
-}
-
-fn push_radius(push: &mut impl FnMut(Property, StyleValue), token: RadiusToken) {
-    push_token(push, Property::Radius, TokenId::Radius(token));
-}
-
-fn push_stroke(push: &mut impl FnMut(Property, StyleValue), token: BorderWidthToken) {
-    push_token(push, Property::IconStroke, TokenId::BorderWidth(token));
-}
-
-fn push_outline_width(push: &mut impl FnMut(Property, StyleValue), token: BorderWidthToken) {
-    push_token(push, Property::OutlineWidth, TokenId::BorderWidth(token));
-}
-
-/// 解析 `outline-radius-<step>`；半径刻度与元素圆角共用。
-fn outline_radius(token: &str) -> Result<Option<RadiusToken>, &'static str> {
-    let Some(step) = token.strip_prefix("outline-radius-") else {
-        return Ok(None);
-    };
-    let token = match step {
-        "none" => RadiusToken::None,
-        "sm" => RadiusToken::Small,
-        "md" => RadiusToken::Medium,
-        "lg" => RadiusToken::Large,
-        "xl" => RadiusToken::XLarge,
-        "full" => RadiusToken::Full,
-        _ => return Err("unknown outline radius step"),
-    };
-    Ok(Some(token))
-}
-
-fn push_layer(push: &mut impl FnMut(Property, StyleValue), token: ZLayerToken) {
-    push_token(push, Property::ZIndex, TokenId::ZLayer(token));
-}
-
-fn push_leading(push: &mut impl FnMut(Property, StyleValue), token: LineHeightToken) {
-    push_token(push, Property::LineHeight, TokenId::LineHeight(token));
-}
-
-/// 四边统一的边框简写；展开到每个副作用边，源码顺序在混合写法下保持成立。
-fn push_border(push: &mut impl FnMut(Property, StyleValue), token: BorderWidthToken) {
-    let value = token_value(TokenId::BorderWidth(token));
-    push(Property::BorderTop, value);
-    push(Property::BorderRight, value);
-    push(Property::BorderBottom, value);
-    push(Property::BorderLeft, value);
-}
-
-/// 解析 `border-<side>` 与 `border-<side>-<width>`。
-fn border_side(token: &str) -> Result<Option<(Property, BorderWidthToken)>, &'static str> {
-    let Some(rest) = token.strip_prefix("border-") else {
-        return Ok(None);
-    };
-    let (side, width) = match rest.split_once('-') {
-        Some((side, width)) => (side, Some(width)),
-        None => (rest, None),
-    };
-    let property = match side {
-        "t" => Property::BorderTop,
-        "r" => Property::BorderRight,
-        "b" => Property::BorderBottom,
-        "l" => Property::BorderLeft,
-        _ => return Ok(None),
-    };
-    let width = match width {
-        None => BorderWidthToken::Thin,
-        Some("0") => BorderWidthToken::None,
-        Some("2") => BorderWidthToken::Thick,
-        Some(_) => return Err("unknown border width step"),
-    };
-    Ok(Some((property, width)))
-}
-
-/// 把 `[condition:]utility` 拆成条件与 utility。
-fn split_condition(token: &str) -> Result<(Condition, &str), &'static str> {
-    let Some((condition, utility)) = token.split_once(':') else {
-        return Ok((Condition::Base, token));
-    };
-    if utility.contains(':') {
-        return Err("compound class conditions are not supported");
-    }
-    let condition = match condition {
-        "hover" => Condition::Hover,
-        "focus" => Condition::Focus,
-        "focus-visible" => Condition::FocusVisible,
-        "active" => Condition::Active,
-        "disabled" => Condition::Disabled,
-        "checked" => Condition::Checked,
-        "aria-pressed" => Condition::AriaPressed,
-        "dark" => Condition::Dark,
-        "drag-over" => Condition::DragOver,
-        "selected" => Condition::Selected,
-        "open" => Condition::Open,
-        "highlighted" => Condition::Highlighted,
-        "placeholder" => Condition::Placeholder,
-        "read-only" => Condition::ReadOnly,
-        "indeterminate" => Condition::Indeterminate,
-        "invalid" => Condition::Invalid,
-        _ => return Err("unknown class condition"),
-    };
-    Ok((condition, utility))
-}
-
-/// 解析 `<前缀><步长>`；步长在 token 刻度里查找。不是该前缀时返回 `Ok(None)`。
-fn spacing(token: &str, prefix: &str) -> Result<Option<SpacingToken>, &'static str> {
-    let Some(step) = token.strip_prefix(prefix) else {
-        return Ok(None);
-    };
-    let token = match step {
-        "0" => SpacingToken::Step0,
-        "1" => SpacingToken::Step1,
-        "2" => SpacingToken::Step2,
-        "3" => SpacingToken::Step3,
-        "4" => SpacingToken::Step4,
-        "6" => SpacingToken::Step6,
-        "8" => SpacingToken::Step8,
-        "10" => SpacingToken::Step10,
-        "12" => SpacingToken::Step12,
-        "16" => SpacingToken::Step16,
-        "20" => SpacingToken::Step20,
-        "24" => SpacingToken::Step24,
-        _ => return Err("unknown spacing step"),
-    };
-    Ok(Some(token))
 }
 
 #[cfg(test)]
