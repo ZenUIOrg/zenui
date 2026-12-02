@@ -6,6 +6,7 @@
 
 #![allow(unused_braces)]
 
+mod action;
 mod feedback;
 mod menu;
 mod navigation;

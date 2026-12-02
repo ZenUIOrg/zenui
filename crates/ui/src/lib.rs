@@ -16,11 +16,16 @@
 )]
 #![doc(hidden)]
 
+mod action;
+mod checkbox;
+mod control;
 mod disclosure;
 mod feedback;
 pub mod menu;
 mod props;
+mod radio;
 mod slider;
+mod switch;
 mod tabs;
 
 use zenui_macro::{component, view};
@@ -33,11 +38,10 @@ use zenui_runtime::once;
 )]
 use zenui_view::{MountPlan, MountResult};
 
-mod checkbox;
-mod control;
-mod radio;
-mod switch;
-
+pub use action::{
+    ActivateHandler, Button, ButtonOptions, ButtonSize, ButtonVariant, IconButton,
+    IconButtonOptions, IconPosition, Link, LinkOptions, ToggleButton, ToggleHandler, TogglePressed,
+};
 pub use checkbox::{Checkbox, CheckboxValue};
 pub use control::{BoolChange, BoolProp, IndexChange, ToggleControlConfig};
 pub use disclosure::{
