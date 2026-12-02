@@ -32,6 +32,7 @@ pub struct SceneEnv {
     pressed: Option<NodeId>,
     drag_over: Option<NodeId>,
     focus_visible: bool,
+    access_keys_visible: bool,
     scroll_offset: i32,
     scroll_offsets: Arc<[(NodeId, ScrollOffset)]>,
     text_scale_percent: u16,
@@ -54,6 +55,7 @@ impl Default for SceneEnv {
             pressed: None,
             drag_over: None,
             focus_visible: false,
+            access_keys_visible: false,
             scroll_offset: 0,
             scroll_offsets: Arc::default(),
             text_scale_percent: 100,
@@ -94,6 +96,15 @@ impl SceneEnv {
         self
     }
 
+    /// Alt 是否按住；为真时带 `access-key` 的元素给自己的助记符字符画下划线。
+    ///
+    /// 这是宿主输入瞬态，与焦点 modality 一样不进入快照或应用状态；场景
+    /// 只在构建时读取它，节点几何、命中与 UIA 不受影响。
+    pub const fn with_access_keys_visible(mut self, visible: bool) -> Self {
+        self.access_keys_visible = visible;
+        self
+    }
+
     /// 宿主请求的逻辑像素滚动偏移；正值让内容向上移动。
     ///
     /// 场景构建时把它夹到 `[0, max_scroll_offset]`，并通过
@@ -120,6 +131,11 @@ impl SceneEnv {
     /// 元素容器的宿主偏移；顺序与宿主给出的顺序一致。
     pub fn scroll_offsets(&self) -> &[(NodeId, ScrollOffset)] {
         &self.scroll_offsets
+    }
+
+    /// Alt 助记符下划线是否可见。
+    pub const fn access_keys_visible(&self) -> bool {
+        self.access_keys_visible
     }
 
     /// 元素容器偏移的查找表；重复 NodeId 时后出现的项胜出。

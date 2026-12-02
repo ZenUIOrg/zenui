@@ -264,6 +264,7 @@ pub(super) fn scene_env(
         .with_hovered(window.hovered)
         .with_pressed(window.pressed)
         .with_focus_visible(window.keyboard_modality)
+        .with_access_keys_visible(window.access_keys_visible)
         .with_scroll_offset(window.scroll_offset)
         .with_scroll_offsets(
             window

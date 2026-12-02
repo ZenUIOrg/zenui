@@ -161,6 +161,7 @@ pub struct AccessibleNode {
     tag: &'static str,
     name: String,
     automation_id: String,
+    access_key: Option<char>,
     enabled: bool,
     focusable: bool,
     focused: bool,
@@ -555,6 +556,14 @@ impl AccessibleNode {
         &self.automation_id
     }
 
+    /// 已提交 `access-key` 的单个字符；没有声明时为 `None`。
+    ///
+    /// 它不区分启用状态：禁用节点仍报告声明的助记符，只是不会被激活。
+    /// 宿主把它映射为 UIA AccessKey/AcceleratorKey 文本。
+    pub const fn access_key(&self) -> Option<char> {
+        self.access_key
+    }
+
     /// 元素与窗口都启用时为真。
     pub const fn enabled(&self) -> bool {
         self.enabled
@@ -718,6 +727,7 @@ pub fn build(
         tag: "ZenUIHostWindow",
         name: title.to_owned(),
         automation_id: String::new(),
+        access_key: None,
         enabled: window_enabled,
         focusable: false,
         focused: false,
@@ -858,6 +868,7 @@ impl TreeBuilder<'_> {
                 .and_then(SnapshotAttr::as_text)
                 .unwrap_or_default()
                 .to_owned(),
+            access_key: element.access_key(),
             enabled: !element.disabled() && self.window_enabled,
             focusable: semantics.focusable() && !element.disabled() && self.window_enabled,
             focused: self.focus == Some(id),

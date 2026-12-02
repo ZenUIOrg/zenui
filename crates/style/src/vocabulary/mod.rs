@@ -23,7 +23,7 @@ mod intrinsic;
 mod placement;
 mod role;
 
-pub use attr::{ATTR_KEYS, AttrKey};
+pub use attr::{ATTR_KEYS, AttrKey, access_key_character, access_key_matches};
 pub use event::{EVENT_KEYS, EventKey};
 pub use intrinsic::{INTRINSICS, Intrinsic, IntrinsicContent, IntrinsicDescriptor};
 pub use placement::{

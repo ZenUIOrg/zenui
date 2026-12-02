@@ -21,6 +21,7 @@ use taffy::prelude::AvailableSpace;
 use taffy::prelude::Layout as TaffyLayout;
 use taffy::style::{ExpandedLengthPercentageAuto, LengthPercentageAuto};
 use zenui_presentation::{NodeId, PresentationDelta, PresentationSnapshot, SnapshotElement};
+use zenui_style::vocabulary::access_key_matches;
 use zenui_style::{Cursor, TextDecoration};
 
 use crate::SceneError;
@@ -477,6 +478,14 @@ impl Emitter<'_> {
         // 文本 run 直接以内容坐标整形：滚动偏移不参与 shaping，也不进入记录。
         let mut content_runs: Vec<TextRun> = Vec::new();
         let mut content_decorations: Vec<(DecorationKind, Rect)> = Vec::new();
+        // Alt 助记符只画元素自己直接文本里的第一次命中；嵌套元素的文本由
+        // 它自己的发射循环负责。char 范围来自与字形相同的整形结果。
+        let access_key = self
+            .env
+            .access_keys_visible()
+            .then(|| element.access_key())
+            .flatten();
+        let mut access_key_underlined = false;
         for child in &children {
             if self.layout.meta.get(child).map(|meta| meta.kind) != Some(Kind::Text) {
                 continue;
@@ -508,6 +517,24 @@ impl Emitter<'_> {
             let origin = Point::new(child_content.x, child_content.y);
             content_runs.extend(crate::text::runs(&shaped, origin));
             content_decorations.extend(text_decorations(context.style, &shaped, origin));
+            if !access_key_underlined
+                && let Some(declared) = access_key
+                && let Some(index) = context
+                    .text
+                    .chars()
+                    .position(|candidate| access_key_matches(declared, candidate))
+            {
+                let before = content_decorations.len();
+                for rect in shaped.selection(origin, CharRange::new(index, index + 1)) {
+                    // 与 preedit 下划线相同的厚度与落点；截断隐藏的字符
+                    // 折叠为空几何，不画幻影。
+                    content_decorations.push((
+                        DecorationKind::AccessKey,
+                        Rect::new(rect.x, rect.bottom() - 1.0, rect.width, 1.0),
+                    ));
+                }
+                access_key_underlined = content_decorations.len() > before;
+            }
         }
 
         let intrinsic =

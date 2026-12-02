@@ -69,6 +69,7 @@ const CURRENT_ATTRS: &[&str] = &[
     "password",
     "max-length",
     "tab-index",
+    "access-key",
     "label",
     "pressed",
     "highlighted",
@@ -269,6 +270,7 @@ fn data_and_semantic_attribute_keys_partition_the_registry() {
         "password",
         "max-length",
         "tab-index",
+        "access-key",
         "open",
         "side",
         "align",
@@ -328,6 +330,19 @@ fn legacy_attribute_names_resolve_to_their_typed_key() {
     assert_eq!(AttrKey::Pressed.aliases(), ["aria:pressed"].as_slice());
     assert!(AttrKey::from_name("aria:checked").is_err());
     assert!(AttrKey::from_name("aria:").is_err());
+}
+
+#[test]
+fn access_key_text_normalizes_to_one_character_and_matches_ascii_case_insensitively() {
+    assert_eq!(access_key_character("s"), Some('s'));
+    assert_eq!(access_key_character("  S "), Some('S'));
+    assert_eq!(access_key_character(""), None);
+    assert_eq!(access_key_character("   "), None);
+    assert_eq!(access_key_character("save"), None);
+    assert!(access_key_matches('S', 's'));
+    assert!(access_key_matches('1', '1'));
+    assert!(!access_key_matches('s', 't'));
+    assert!(!access_key_matches('é', 'É'), "non-ASCII is exact");
 }
 
 #[test]

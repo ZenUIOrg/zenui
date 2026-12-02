@@ -678,6 +678,12 @@ impl Host {
     /// 焦点丢失：清除按住瞬态、thumb 拖动与组合，并让下一帧不再绘制按下状态。
     pub(super) fn focus_lost(&mut self, window: &mut WindowHost) -> Result<(), HostError> {
         window.char_suppression = None;
+        // 失焦后 Alt 的按下状态不再可信；助记符不能停在显示状态。
+        if window.access_keys_visible {
+            window.access_keys_visible = false;
+            window.paint_requested = true;
+            bump_env_generation(window);
+        }
         let was_dragging = window.scrollbar_drag.take().is_some();
         let was_pressed = window.pressed.take().is_some();
         if was_pressed || was_dragging {
@@ -864,6 +870,89 @@ impl Host {
             });
         }
         Ok(())
+    }
+
+    /// 一次 `WM_SYSKEYDOWN`：Alt 瞬态、Alt 助记符与原生菜单的边界。
+    ///
+    /// 有原生菜单的窗口把 Alt 组合留给系统菜单；没有菜单时 Alt 是窗口内
+    /// 助记符修饰键。Ctrl+Alt（AltGr）与 IME 组合期间不路由助记符。
+    pub(super) fn system_key_down(
+        &mut self,
+        window: &mut WindowHost,
+        wparam: WPARAM,
+        lparam: LPARAM,
+    ) -> Result<(), HostError> {
+        let key = VIRTUAL_KEY(wparam.0 as u16);
+        // 安全：GetKeyState 只查询本线程最近一条键盘消息的修饰键状态。
+        let shift = unsafe { GetKeyState(i32::from(VK_SHIFT.0)) } < 0;
+        let control = unsafe { GetKeyState(i32::from(VK_CONTROL.0)) } < 0;
+        let repeat = lparam.0 & (1 << 30) != 0;
+        let report = self.system_key_down_full(window, key, shift, control, repeat)?;
+        if let Some(report) = report {
+            window.reveal_requested |= report.reveal().needs_reveal();
+            window.paint_requested = true;
+        }
+        Ok(())
+    }
+
+    /// `WM_SYSKEYUP`：松开 Alt 时结束助记符显示；其余系统键不在这里处理。
+    pub(super) fn system_key_up(&mut self, window: &mut WindowHost, wparam: WPARAM) {
+        if VIRTUAL_KEY(wparam.0 as u16) == VK_MENU {
+            self.set_access_keys_visible(window, false);
+        }
+    }
+
+    /// 系统键映射本体；测试用它注入修饰键与 repeat 状态。
+    pub(super) fn system_key_down_full(
+        &mut self,
+        window: &mut WindowHost,
+        key: VIRTUAL_KEY,
+        shift: bool,
+        control: bool,
+        repeat: bool,
+    ) -> Result<Option<TurnReport>, HostError> {
+        if key == VK_MENU {
+            self.set_access_keys_visible(window, true);
+            return Ok(None);
+        }
+        // IME 已消费该键；有原生菜单的窗口由 `TranslateAccelerator` 与
+        // DefWindowProc 拥有 Alt 组合，窗口内助记符不参与。
+        if key == VK_PROCESSKEY || window.menu.is_some() {
+            return Ok(None);
+        }
+        // AltGr 在 Windows 上表现为 Ctrl+Alt；它的字符由 WM_CHAR 输入。
+        if control {
+            return Ok(None);
+        }
+        if !matches!(host_key(key), Key::Character(_)) {
+            return Ok(None);
+        }
+        // 组合期间按键归 IME；助记符在组合结束后恢复。
+        let snapshot = self
+            .runtime
+            .presentation_of(window.ctx)
+            .map_err(HostError::Snapshot)?;
+        if any_composition(&snapshot) {
+            return Ok(None);
+        }
+        let modifiers = Modifiers::new(shift, false, true, false);
+        let report =
+            self.dispatch_key_intent(window, host_key(key), host_code(key), repeat, modifiers)?;
+        Ok(Some(report))
+    }
+
+    /// 设置 Alt 助记符显示瞬态；变化时推进环境代际并请求重绘。
+    fn set_access_keys_visible(&mut self, window: &mut WindowHost, visible: bool) {
+        if window.access_keys_visible == visible {
+            return;
+        }
+        // 原生菜单窗口的 Alt 归系统菜单；帧内助记符不显示。
+        if visible && window.menu.is_some() {
+            return;
+        }
+        window.access_keys_visible = visible;
+        window.paint_requested = true;
+        bump_env_generation(window);
     }
 
     /// 键盘映射本体：runtime keydown turn 之前的宿主层（组合/IME、编辑快捷键）

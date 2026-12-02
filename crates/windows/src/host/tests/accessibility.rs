@@ -2291,10 +2291,14 @@ fn open_read_only_probe() -> Host {
     host
 }
 
-fn provider_name(simple: &IRawElementProviderSimple) -> String {
-    let variant = unsafe { simple.GetPropertyValue(UIA_NamePropertyId) }.expect("element name");
+fn bstr_property(simple: &IRawElementProviderSimple, id: UIA_PROPERTY_ID) -> String {
+    let variant = unsafe { simple.GetPropertyValue(id) }.expect("text property");
     // 安全：provider 返回的 VT_BSTR 由这个 VARIANT 持有。
     unsafe { &variant.Anonymous.Anonymous.Anonymous.bstrVal }.to_string()
+}
+
+fn provider_name(simple: &IRawElementProviderSimple) -> String {
+    bstr_property(simple, UIA_NamePropertyId)
 }
 
 #[component]
@@ -3473,4 +3477,65 @@ fn multiline_and_password_inputs_publish_scroll_text_and_password_contracts() {
         error.code(),
         windows::core::HRESULT(UIA_E_ELEMENTNOTAVAILABLE as i32)
     );
+}
+
+#[component]
+fn AccessKeyUiaProbe() -> MountResult<MountPlan> {
+    view! {
+        <view>
+            <button aria:label="Save" access-key="s" on:click={|| {}}>"Save"</button>
+            <button
+                aria:label="Disabled"
+                access-key="d"
+                disabled={true}
+                on:click={|| {}}
+            >"Disabled"</button>
+            <button aria:label="Plain" on:click={|| {}}>"Plain"</button>
+        </view>
+    }
+}
+
+fn open_access_key_uia_probe() -> Host {
+    let mut runtime = Runtime::new();
+    runtime
+        .declare_windows(|catalog| {
+            catalog.window(WindowSpec::new(MAIN).primary().sized(320, 160), |_| {
+                view! { <AccessKeyUiaProbe /> }
+            })?;
+            Ok(())
+        })
+        .expect("declare the access key UIA probe");
+    runtime.show(MAIN).expect("show the access key UIA probe");
+    let mut host = Host::open(runtime, HostConfig::hidden()).expect("open the UIA probe host");
+    host.render().expect("render the access key UIA probe");
+    host
+}
+
+#[test]
+fn access_key_and_accelerator_key_publish_the_alt_combination() {
+    use windows::Win32::UI::Accessibility::{
+        UIA_AcceleratorKeyPropertyId, UIA_AccessKeyPropertyId, UIA_IsEnabledPropertyId,
+    };
+    let mut host = open_access_key_uia_probe();
+    let tree = host.accessibility_tree(MAIN).expect("published tree");
+    assert_eq!(
+        tree.find_name("Save").and_then(|node| node.access_key()),
+        Some('s'),
+        "the portable tree carries the typed access key"
+    );
+
+    let root = root_fragment(&mut host);
+    let save = provider_named(&root, "Save");
+    assert_eq!(bstr_property(&save, UIA_AccessKeyPropertyId), "Alt+S");
+    assert_eq!(bstr_property(&save, UIA_AcceleratorKeyPropertyId), "Alt+S");
+    assert!(bool_property(&save, UIA_IsEnabledPropertyId));
+
+    // 助记符是静态元数据；禁用节点仍报告它，但 IsEnabled 为 false。
+    let disabled = provider_named(&root, "Disabled");
+    assert_eq!(bstr_property(&disabled, UIA_AccessKeyPropertyId), "Alt+D");
+    assert!(!bool_property(&disabled, UIA_IsEnabledPropertyId));
+
+    let plain = provider_named(&root, "Plain");
+    assert_eq!(bstr_property(&plain, UIA_AccessKeyPropertyId), "");
+    assert_eq!(bstr_property(&plain, UIA_AcceleratorKeyPropertyId), "");
 }

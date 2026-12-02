@@ -504,6 +504,146 @@ fn caret_selection_and_uia_ranges_share_one_truncated_display_mapping() {
     );
 }
 
+fn access_element(slot: u32, text_slot: u32, key: &str, value: &str) -> SnapshotNode {
+    SnapshotNode::Element(SnapshotElement::new(
+        node(slot),
+        "button",
+        vec![SnapshotAttr::new(
+            "access-key",
+            SnapshotValue::Text(key.to_owned()),
+        )],
+        Cow::Owned(classes("")),
+        None,
+        SnapshotSemantics::default().with_label(value),
+        vec![SnapshotNode::Text(SnapshotText::new(
+            node(text_slot).presentation_key(),
+            value.to_owned(),
+        ))],
+    ))
+}
+
+fn build_with_env(snapshot: &PresentationSnapshot, env: &SceneEnv) -> Scene {
+    Scene::build_with(
+        snapshot,
+        viewport(400.0, 300.0),
+        env,
+        &InteractionPaths::default(),
+    )
+    .expect("scene")
+}
+
+fn access_decorations(scene: &Scene, slot: u32) -> Vec<zenui_render::Decoration> {
+    scene
+        .decorations()
+        .iter()
+        .filter(|decoration| {
+            decoration.node() == node(slot) && decoration.kind() == DecorationKind::AccessKey
+        })
+        .copied()
+        .collect()
+}
+
+#[test]
+fn access_key_underline_appears_only_while_mnemonics_are_visible() {
+    let snapshot = snapshot(1, vec![access_element(1, 2, "s", "Save")]);
+
+    let hidden = build_with_env(&snapshot, &SceneEnv::default());
+    assert!(
+        access_decorations(&hidden, 1).is_empty(),
+        "no mnemonic underline without the host transient"
+    );
+
+    let visible = build_with_env(
+        &snapshot,
+        &SceneEnv::default().with_access_keys_visible(true),
+    );
+    let decorations = access_decorations(&visible, 1);
+    assert_eq!(decorations.len(), 1, "one underline for the first match");
+    let underline = decorations[0].rect();
+    let rect = scene_element(&visible, 1).rect();
+    assert!(underline.width > 0.0 && underline.height >= 1.0);
+    assert!(
+        underline.x >= rect.x - 0.5 && underline.right() <= rect.right() + 0.5,
+        "the underline stays inside the text box"
+    );
+
+    // 同一个字符的首个字形与下划线共享起点；下划线只覆盖该字符。
+    let first = glyphs(&visible, 1).first().copied().expect("a glyph");
+    assert!((underline.x - first.x).abs() < 0.5);
+    assert!((underline.width - first.advance).abs() < 0.5);
+}
+
+#[test]
+fn access_key_underline_matches_ascii_case_insensitively() {
+    let snapshot = snapshot(1, vec![access_element(1, 2, "V", "value")]);
+    let scene = build_with_env(
+        &snapshot,
+        &SceneEnv::default().with_access_keys_visible(true),
+    );
+    let underline = access_decorations(&scene, 1)[0].rect();
+    let first = glyphs(&scene, 1).first().copied().expect("a glyph");
+    assert!((underline.x - first.x).abs() < 0.5);
+    assert!((underline.width - first.advance).abs() < 0.5);
+}
+
+#[test]
+fn access_key_underline_requires_a_visible_single_character() {
+    let missing = snapshot(1, vec![access_element(1, 2, "z", "Save")]);
+    let scene = build_with_env(
+        &missing,
+        &SceneEnv::default().with_access_keys_visible(true),
+    );
+    assert!(
+        access_decorations(&scene, 1).is_empty(),
+        "a character absent from the text has no underline"
+    );
+
+    let invalid = snapshot(2, vec![access_element(1, 2, "save", "Save")]);
+    let scene = build_with_env(
+        &invalid,
+        &SceneEnv::default().with_access_keys_visible(true),
+    );
+    assert!(
+        access_decorations(&scene, 1).is_empty(),
+        "multi-character access keys are not mnemonics"
+    );
+
+    let label_only = SnapshotNode::Element(SnapshotElement::new(
+        node(1),
+        "button",
+        vec![SnapshotAttr::new(
+            "access-key",
+            SnapshotValue::Text(String::from("l")),
+        )],
+        Cow::Owned(classes("")),
+        None,
+        SnapshotSemantics::default().with_label("label without text"),
+        Vec::new(),
+    ));
+    let scene = build_with_env(
+        &snapshot(3, vec![label_only]),
+        &SceneEnv::default().with_access_keys_visible(true),
+    );
+    assert!(
+        access_decorations(&scene, 1).is_empty(),
+        "a label attribute has no visual text to underline"
+    );
+}
+
+#[test]
+fn access_key_underline_survives_rtl_layout() {
+    let snapshot = snapshot(1, vec![access_element(1, 2, "s", "Save")]);
+    let scene = build_with_env(
+        &snapshot,
+        &SceneEnv::default()
+            .with_direction(Direction::Rtl)
+            .with_access_keys_visible(true),
+    );
+    let underline = access_decorations(&scene, 1);
+    assert_eq!(underline.len(), 1);
+    assert!(underline[0].rect().width > 0.0);
+}
+
 #[test]
 fn resizing_reclamps_text_without_moving_caret_or_uia_offsets() {
     let value = LONG_LATIN;
