@@ -72,10 +72,12 @@ mod element_query;
 mod element_ref;
 mod focus;
 mod focus_scope;
+mod gesture;
 mod input;
 mod mount_attr;
 mod spacers;
 pub(crate) use element_ref::{CapabilityCommand, ElementRefLookup};
+pub use gesture::{GestureSettings, LongPressMenuRequest};
 pub(crate) use mount_attr::{push_mounted_attr, push_relation_attr};
 pub use pointer::PointerSettings;
 pub(crate) use spacers::{ensure_spacers, set_spacer_height};
@@ -1534,6 +1536,16 @@ enum EventKind {
     PointerCancelBubble,
     PointerEnter,
     PointerLeave,
+    GestureTap,
+    GestureLongPress,
+    GesturePanStart,
+    GesturePanMove,
+    GesturePanEnd,
+    GesturePanCancel,
+    GesturePinchStart,
+    GesturePinchMove,
+    GesturePinchEnd,
+    GesturePinchCancel,
     Wheel,
     WheelCapture,
     WheelBubble,

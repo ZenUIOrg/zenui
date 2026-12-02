@@ -470,6 +470,8 @@ struct WindowHost {
     char_suppression: Option<CharSuppression>,
     caret_visible: bool,
     blink_timer: Option<usize>,
+    /// 当前 long-press 截止定时器；没有等待中的长按时为 `None`。
+    pointer_timer: Option<usize>,
     close_requested: bool,
     /// 原生 HWND 是否启用；待决关闭的父窗口保持禁用，直到 Deny。
     enabled: bool,
@@ -545,6 +547,9 @@ struct WindowHost {
     /// 测试期代替 `GetPointerInfo`；合成指针消息没有真实设备状态。
     #[cfg(test)]
     test_pointer: Option<TestPointer>,
+    /// 测试期代替单调时钟；长按 timer 用确定的时间线验证。
+    #[cfg(test)]
+    test_pointer_time: Option<Duration>,
 }
 
 /// 测试注入的指针样本；消息类别仍由窗口消息决定。

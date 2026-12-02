@@ -682,6 +682,26 @@ pub enum Event {
     PointerEnter(Box<dyn FnMut(&mut crate::PointerEvent) -> HandlerOutcome>),
     /// 元素离开命中路径；只在该元素上运行一次，不冒泡。
     PointerLeave(Box<dyn FnMut(&mut crate::PointerEvent) -> HandlerOutcome>),
+    /// closest-wins 选出的 tap 处理器；笔/触控短按识别。
+    GestureTap(Box<dyn FnMut(&mut crate::GestureEvent) -> HandlerOutcome>),
+    /// closest-wins 选出的 long-press 处理器；未消费时默认打开上下文菜单。
+    GestureLongPress(Box<dyn FnMut(&mut crate::GestureEvent) -> HandlerOutcome>),
+    /// closest-wins 选出的 pan 开始处理器。
+    GesturePanStart(Box<dyn FnMut(&mut crate::GestureEvent) -> HandlerOutcome>),
+    /// closest-wins 选出的 pan 移动处理器。
+    GesturePanMove(Box<dyn FnMut(&mut crate::GestureEvent) -> HandlerOutcome>),
+    /// closest-wins 选出的 pan 结束处理器。
+    GesturePanEnd(Box<dyn FnMut(&mut crate::GestureEvent) -> HandlerOutcome>),
+    /// closest-wins 选出的 pan 取消处理器。
+    GesturePanCancel(Box<dyn FnMut(&mut crate::GestureEvent) -> HandlerOutcome>),
+    /// closest-wins 选出的 pinch/rotate 开始处理器。
+    GesturePinchStart(Box<dyn FnMut(&mut crate::GestureEvent) -> HandlerOutcome>),
+    /// closest-wins 选出的 pinch/rotate 更新处理器。
+    GesturePinchMove(Box<dyn FnMut(&mut crate::GestureEvent) -> HandlerOutcome>),
+    /// closest-wins 选出的 pinch/rotate 结束处理器。
+    GesturePinchEnd(Box<dyn FnMut(&mut crate::GestureEvent) -> HandlerOutcome>),
+    /// closest-wins 选出的 pinch/rotate 取消处理器。
+    GesturePinchCancel(Box<dyn FnMut(&mut crate::GestureEvent) -> HandlerOutcome>),
     /// closest-wins 选出的 wheel 处理器。
     Wheel(Box<dyn FnMut(&mut crate::WheelEvent) -> HandlerOutcome>),
     /// 捕获阶段 wheel。

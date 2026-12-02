@@ -1,5 +1,5 @@
 use zenui::prelude::*;
 
 fn main() {
-    let _ = view! { <button on:tap={move || {}}>"Add"</button> };
+    let _ = view! { <button on:swipe={move || {}}>"Add"</button> };
 }

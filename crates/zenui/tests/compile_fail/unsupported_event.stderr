@@ -1,5 +1,5 @@
-error: unknown event `tap`
+error: unknown event `swipe`
  --> tests/compile_fail/unsupported_event.rs:4:29
   |
-4 |     let _ = view! { <button on:tap={move || {}}>"Add"</button> };
-  |                             ^^^^^^
+4 |     let _ = view! { <button on:swipe={move || {}}>"Add"</button> };
+  |                             ^^^^^^^^

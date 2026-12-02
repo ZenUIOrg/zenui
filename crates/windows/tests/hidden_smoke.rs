@@ -2943,6 +2943,74 @@ fn post_wheel_at(host: &Host, point: Point, scale: f32, delta: i16) {
     }
 }
 
+thread_local! {
+    static GESTURE_LOG: std::cell::RefCell<Vec<&'static str>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
+#[component]
+fn GestureProbe() -> MountResult<MountPlan> {
+    view! {
+        <view
+            aria:label="gesture-row"
+            style:height={once(px(120.0))}
+            on:panstart={move |_event: &mut GestureEvent| {
+                GESTURE_LOG.with(|log| log.borrow_mut().push("panstart"));
+            }}
+            on:panmove={move |_event: &mut GestureEvent| {
+                GESTURE_LOG.with(|log| log.borrow_mut().push("panmove"));
+            }}
+            on:panend={move |_event: &mut GestureEvent| {
+                GESTURE_LOG.with(|log| log.borrow_mut().push("panend"));
+            }}
+            on:click={move || {
+                GESTURE_LOG.with(|log| log.borrow_mut().push("click"));
+            }}
+        >"Gesture row"</view>
+    }
+}
+
+fn open_gesture_host() -> Host {
+    let mut runtime = zenui::Runtime::new();
+    runtime
+        .declare_windows(|catalog| {
+            catalog.window(
+                zenui::WindowSpec::new(MAIN).primary().sized(320, 240),
+                |_| view! { <GestureProbe /> },
+            )?;
+            Ok(())
+        })
+        .expect("declare the gesture probe window");
+    Host::open(runtime, HostConfig::hidden()).expect("open the gesture probe host")
+}
+
+#[test]
+fn a_mouse_drag_pans_and_never_clicks_in_a_hidden_window() {
+    GESTURE_LOG.with(|log| log.borrow_mut().clear());
+    let mut host = open_gesture_host();
+    host.render().expect("render the gesture probe");
+
+    let (row, scale) = label_center(&host, "gesture-row");
+    post_down(&host, row, scale);
+    host.pump().expect("process the down");
+    let moved = Point::new(row.x + 20.0, row.y + 5.0);
+    post_move(&host, moved, scale);
+    host.pump().expect("process the pan move");
+    let released = Point::new(row.x + 32.0, row.y + 6.0);
+    post_move(&host, released, scale);
+    host.pump().expect("process the second pan move");
+    post_up(&host, released, scale);
+    host.pump().expect("process the release");
+
+    GESTURE_LOG.with(|log| {
+        assert_eq!(
+            log.borrow().as_slice(),
+            ["panstart", "panmove", "panend"],
+            "the mouse drag pans and does not synthesize a click"
+        );
+    });
+}
+
 #[test]
 fn pointer_hover_wheel_and_leave_reach_element_handlers() {
     let mut host = open_pointer_host();

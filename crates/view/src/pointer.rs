@@ -9,6 +9,8 @@
 //! 已提交元素树上执行 capture/target/bubble 阶段，并派生 enter/leave、维护
 //! 指针捕获与 click/dblclick 合成。输入描述本身不携带 runtime 状态。
 
+use std::time::Duration;
+
 use zenui_presentation::NodeId;
 
 use crate::{Attr, Event, EventFlow, IntoHandlerOutcome, Modifiers, MouseButton, Point};
@@ -568,6 +570,8 @@ impl WheelEvent {
 ///
 /// `hit_path` 为 `None` 表示指针下没有元素；`window` 标记输入所属的目录
 /// 窗口，用于没有命中时的 hover 清理与 enter/leave；headless 根树省略它。
+/// `time` 是宿主单调时钟给出的采样时刻，tap、long-press 与 pan 的持续时间
+/// 都基于它；省略时为 0，headless 测试据此注入确定的时间线。
 #[derive(Clone, Debug, PartialEq)]
 pub struct PointerInput {
     kind: PointerEventKind,
@@ -579,6 +583,7 @@ pub struct PointerInput {
     buttons: PointerButtons,
     pressure: f32,
     modifiers: Modifiers,
+    time: Duration,
     hit_path: Option<HitPath>,
     window: Option<crate::WindowTarget>,
 }
@@ -601,9 +606,24 @@ impl PointerInput {
             buttons: PointerButtons::NONE,
             pressure: 0.0,
             modifiers: Modifiers::new(false, false, false, false),
+            time: Duration::ZERO,
             hit_path: None,
             window: None,
         }
+    }
+
+    /// 设置宿主单调时钟的采样时刻。
+    ///
+    /// 所有指针输入应使用同一时间原点；手势持续时间与长按截止时间按它
+    /// 比较，混用不同原点会让识别结果失去意义。
+    pub const fn with_time(mut self, time: Duration) -> Self {
+        self.time = time;
+        self
+    }
+
+    /// 采样时刻。
+    pub const fn time(&self) -> Duration {
+        self.time
     }
 
     /// 设置本次变化的按键。
