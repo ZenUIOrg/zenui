@@ -87,6 +87,24 @@ fn behavior_kernel_is_reachable_through_the_component_path() {
 }
 
 #[test]
+fn selection_model_is_reachable_through_the_component_path() {
+    use zenui::ui::behavior::selection::{
+        SelectionEvent, SelectionItem, SelectionMode, SelectionModel,
+    };
+
+    let mut model = SelectionModel::with_items(
+        SelectionMode::Multiple,
+        [SelectionItem::new("a"), SelectionItem::new("b")],
+    );
+    model.apply(SelectionEvent::Pointer {
+        key: "b",
+        modifiers: Modifiers::new(false, false, false, false),
+    });
+    assert!(model.is_selected(&"b"));
+    assert_eq!(model.active(), Some(&"b"));
+}
+
+#[test]
 fn locale_provider_is_reachable_through_the_component_path() {
     // 组件与测试共用同一个 provider；这里经 facade 的规范路径构造。
     use zenui::ui::behavior::locale::{CivilDate, Locale, LocaleProvider};
