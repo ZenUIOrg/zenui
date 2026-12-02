@@ -132,6 +132,39 @@ fn pressable_behavior_is_reachable_through_the_component_path() {
 }
 
 #[test]
+fn roving_behavior_is_reachable_through_the_component_path() {
+    use std::time::Duration;
+
+    use zenui::ui::behavior::kernel::{BehaviorHost, Command, FakeClock};
+    use zenui::ui::behavior::roving::{RovingBehavior, RovingConfig, RovingEvent, RovingItem};
+    use zenui::view::Key;
+
+    let clock = FakeClock::new();
+    let mut host = BehaviorHost::<Command<&'static str>, _>::new(clock);
+    let behavior = RovingBehavior::new(
+        RovingConfig::horizontal(),
+        [
+            RovingItem::new("tab-a", "Alpha"),
+            RovingItem::new("tab-b", "Beta"),
+        ],
+    );
+    let key = host.start(behavior).expect("start");
+    host.dispatch(&key, RovingEvent::Focus(0));
+    let report = host.dispatch(&key, RovingEvent::Key(Key::ArrowRight));
+    assert_eq!(report.commands(), &[Command::Focus("tab-b")]);
+
+    let report = host.dispatch(
+        &key,
+        RovingEvent::Text {
+            text: "a".to_owned(),
+            now: Duration::ZERO,
+        },
+    );
+    assert_eq!(report.commands(), &[Command::Focus("tab-a")]);
+    assert_eq!(host.state(&key).and_then(|state| state.tab_stop()), Some(0));
+}
+
+#[test]
 fn locale_provider_is_reachable_through_the_component_path() {
     // 组件与测试共用同一个 provider；这里经 facade 的规范路径构造。
     use zenui::ui::behavior::locale::{CivilDate, Locale, LocaleProvider};

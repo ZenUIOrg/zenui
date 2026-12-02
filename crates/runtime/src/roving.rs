@@ -110,6 +110,14 @@ impl RovingFocus {
         self.preferred
     }
 
+    /// 替换首选成员；越界下标视为没有首选成员。
+    ///
+    /// 首选只影响 `Preferred` 记忆策略与 `Remembered` 策略的禁用回退；
+    /// 不移动当前活动成员。受控值变化时组件用它同步首选 stop。
+    pub fn set_preferred(&mut self, preferred: Option<usize>) {
+        self.preferred = preferred.filter(|index| *index < self.len);
+    }
+
     /// tab stop 记忆策略。
     pub const fn memory(self) -> RovingMemory {
         self.memory
@@ -487,6 +495,26 @@ mod tests {
         group.set_len(5);
         assert!(group.remember(4));
         assert_eq!(group.active(), Some(4));
+    }
+
+    #[test]
+    fn setting_preferred_replaces_it_without_moving_the_stop() {
+        let mut group = RovingFocus::new(3, Some(0), RovingMemory::Preferred);
+        assert!(group.remember(2));
+        group.set_preferred(Some(1));
+        assert_eq!(group.preferred(), Some(1));
+        assert_eq!(group.active(), Some(2), "the setter leaves active alone");
+        assert_eq!(group.tab_stop(|_| false), Some(1));
+    }
+
+    #[test]
+    fn setting_an_out_of_range_preferred_clears_it() {
+        let mut group = RovingFocus::new(3, Some(0), RovingMemory::Preferred);
+        group.set_preferred(Some(3));
+        assert_eq!(group.preferred(), None);
+        group.set_preferred(Some(2));
+        group.set_preferred(None);
+        assert_eq!(group.preferred(), None);
     }
 
     fn items<'a>(labels: &'a [&'a str], enabled: &'a [bool]) -> Vec<TypeaheadItem<'a>> {

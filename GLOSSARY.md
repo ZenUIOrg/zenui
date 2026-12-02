@@ -91,6 +91,14 @@ _Avoid_: button hook, click handler
 `zenui::ui::behavior::selection` 的 headless 选择状态机：以稳定项键保存 selected、active 与 anchor，支持单选/多选、范围扩展、全选、禁用跳过与 controlled/uncontrolled 值。项重排或过滤只重定位 active/anchor，不按下标改写选择；缺失键作为 stale 可查询（[选择与 listbox 模型](docs/internals/选择模型.md)）。
 _Avoid_: index selection, widget selection
 
+**Roving behavior**:
+`zenui::ui::behavior::roving` 的 headless roving focus 状态机：成员以目标、显示文本与禁用标记的有序列表表示，组内只有一个 tab stop，方向键与 Home/End 移动并跳过禁用成员，`Remembered`/`Preferred` 决定记忆策略，移动产生 `Command::Focus(target)`。它只拥有导航状态，不渲染，也不复制模态作用域与 inert 判定（[roving focus 与 typeahead 行为](docs/internals/roving与typeahead.md)）。
+_Avoid_: focus group state, tab index manager
+
+**Typeahead**:
+行为内的字符累积与匹配：已提交文本按注入时钟累积，达到重置间隔后重新开始；大小写不敏感地匹配启用成员的前缀，重复字符在匹配成员之间循环。IME preedit 不进入累积，组合提交后的文本才作为一段查询（[roving focus 与 typeahead 行为](docs/internals/roving与typeahead.md)）。
+_Avoid_: autocomplete input, search field
+
 **Macro root**:
 `view!` 与 `component` 展开时生成的路径前缀；默认是 `::zenui` facade，内部 crate 用 `root = <path>;` 或 `#[component(root = <path>)]` 指向 `::zenui_runtime`，不需要 `extern crate … as zenui` 别名（[facade 规范路径](docs/internals/facade-规范路径.md#宏契约)）。
 _Avoid_: facade alias, extern crate hack
