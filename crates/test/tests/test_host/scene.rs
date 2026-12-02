@@ -476,6 +476,115 @@ fn an_overlay_intrinsic_publishes_its_attributes_and_placement() {
     );
 }
 
+fn tooltip_window(_: WindowCtx) -> MountResult<MountPlan> {
+    let anchor = element_ref();
+    let tip = element_ref();
+    let open = signal(false);
+    view! {
+        <view>
+            <button
+                ref={anchor}
+                aria:label="Save"
+                described-by={tip}
+                on:click={move || open.set(!open.get())}
+            >"Save"</button>
+            <overlay
+                ref={tip}
+                anchor={anchor}
+                open={open}
+                role="tooltip"
+                aria:label="Saves the file"
+                side="bottom"
+                align="center"
+                offset="6"
+            >
+                <text>"Saves the file"</text>
+            </overlay>
+        </view>
+    }
+}
+
+#[test]
+fn tooltip_content_and_geometry_are_published_only_while_open() {
+    let mut app = TestApp::new();
+    app.declare_windows(|catalog| {
+        catalog.window(WindowSpec::new("main").primary(), tooltip_window)?;
+        Ok(())
+    })
+    .expect("catalog");
+    let window = app.show("main").expect("show");
+    let mut win = app.window(window).expect("view");
+
+    let overlay_id = win
+        .snapshot()
+        .expect("snapshot")
+        .elements()
+        .find(|element| element.tag() == "overlay")
+        .expect("the tooltip overlay")
+        .id();
+
+    {
+        let tree = win.a11y().expect("accessibility");
+        assert!(
+            tree.find_name("Saves the file").is_none(),
+            "closed tooltip content is not published"
+        );
+        assert_eq!(
+            tree.find_name("Save").and_then(|node| node.help_text()),
+            None,
+            "a closed overlay subtree supplies no description text"
+        );
+    }
+    assert!(
+        win.scene().expect("scene").placement(overlay_id).is_none(),
+        "the closed overlay has no committed geometry"
+    );
+
+    win.click("Save").expect("open the tooltip");
+    {
+        let tree = win.a11y().expect("accessibility");
+        assert_eq!(
+            tree.find_name("Saves the file")
+                .map(|node| node.control_type()),
+            Some(ControlType::ToolTip)
+        );
+        assert_eq!(
+            tree.find_name("Save").and_then(|node| node.help_text()),
+            Some("Saves the file"),
+            "described-by projects the open tooltip as HelpText"
+        );
+    }
+    let scene = win.scene().expect("scene");
+    let placement = scene
+        .placement(overlay_id)
+        .expect("the open overlay is placed");
+    assert_eq!(placement.side(), PlacementSide::Bottom);
+    let arrow = scene
+        .overlay_arrow(overlay_id, 8.0)
+        .expect("the anchored tooltip has an arrow");
+    let rect = scene.node(overlay_id).expect("geometry").rect();
+    assert_eq!(arrow.center().y, rect.y, "the arrow faces the anchor above");
+    assert!(arrow.center().x >= rect.x && arrow.center().x <= rect.right());
+
+    win.click("Save").expect("close the tooltip");
+    {
+        let tree = win.a11y().expect("accessibility");
+        assert!(
+            tree.find_name("Saves the file").is_none(),
+            "closing removes the tooltip from the publication"
+        );
+        assert_eq!(
+            tree.find_name("Save").and_then(|node| node.help_text()),
+            None,
+            "HelpText disappears with the closed description target"
+        );
+    }
+    assert!(
+        win.scene().expect("scene").placement(overlay_id).is_none(),
+        "the closed overlay is no longer placed"
+    );
+}
+
 fn cursor_window(_: WindowCtx) -> MountResult<MountPlan> {
     view! {
         <view>

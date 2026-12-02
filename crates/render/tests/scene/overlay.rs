@@ -1080,3 +1080,201 @@ fn declared_max_size_constrains_the_overlay_measurement() {
     assert_eq!(rect.height, 32.0, "max-h-8 caps the measured height");
     assert_eq!(placement_of(&scene, 3).side(), PlacementSide::Bottom);
 }
+
+/// 虚拟锚点的 overlay；`panel` 宽高由调用方给出。
+fn virtual_overlay(
+    side: &str,
+    align: &str,
+    offset: f32,
+    x: f32,
+    y: f32,
+    width: f32,
+    height: f32,
+) -> SnapshotNode {
+    let mut attrs = placement_attrs(side, align, offset);
+    attrs.push(text_attr("anchor-x", &format!("{x}")));
+    attrs.push(text_attr("anchor-y", &format!("{y}")));
+    overlay(3, None, attrs, vec![panel(4, width, height)])
+}
+
+#[test]
+fn an_arrow_sits_on_the_overlay_edge_facing_the_anchor_center() {
+    for (side, expected_side, edge) in [
+        ("bottom", PlacementSide::Bottom, "top"),
+        ("top", PlacementSide::Top, "bottom"),
+        ("right", PlacementSide::Right, "left"),
+        ("left", PlacementSide::Left, "right"),
+    ] {
+        let snapshot = snapshot(vec![page(
+            2,
+            "trigger",
+            Vec::new(),
+            vec![virtual_overlay(
+                side, "center", 0.0, 200.0, 150.0, 60.0, 40.0,
+            )],
+        )]);
+        let scene = build(&snapshot);
+        let rect = rect_of(&scene, 3);
+        let arrow = scene
+            .overlay_arrow(node(3), 10.0)
+            .unwrap_or_else(|| panic!("{side} has an arrow"));
+        assert_eq!(arrow.side(), expected_side);
+        let center = arrow.center();
+        match edge {
+            "top" => {
+                assert_eq!(center.y, rect.y);
+                assert_eq!(center.x, 200.0, "the arrow aims at the virtual anchor");
+            }
+            "bottom" => {
+                assert_eq!(center.y, rect.bottom());
+                assert_eq!(center.x, 200.0);
+            }
+            "left" => {
+                assert_eq!(center.x, rect.x);
+                assert_eq!(center.y, 150.0);
+            }
+            "right" => {
+                assert_eq!(center.x, rect.right());
+                assert_eq!(center.y, 150.0);
+            }
+            other => panic!("unexpected edge {other}"),
+        }
+    }
+}
+
+#[test]
+fn the_arrow_stays_on_the_overlay_edge_across_the_offset_gap() {
+    let snapshot = snapshot(vec![page(
+        2,
+        "trigger",
+        Vec::new(),
+        vec![virtual_overlay(
+            "bottom", "center", 6.0, 200.0, 150.0, 60.0, 40.0,
+        )],
+    )]);
+    let scene = build(&snapshot);
+    let rect = rect_of(&scene, 3);
+    assert_eq!(
+        rect.y, 156.0,
+        "the offset separates the overlay from the anchor"
+    );
+    let arrow = scene.overlay_arrow(node(3), 10.0).expect("arrow");
+    assert_eq!(arrow.center().y, rect.y);
+    assert_eq!(arrow.center().x, 200.0);
+}
+
+#[test]
+fn the_arrow_center_is_clamped_inside_a_shifted_overlay() {
+    let snapshot = snapshot(vec![page(
+        2,
+        "trigger",
+        Vec::new(),
+        vec![virtual_overlay(
+            "bottom", "start", 0.0, 2.0, 150.0, 60.0, 40.0,
+        )],
+    )]);
+    let scene = build(&snapshot);
+    let rect = rect_of(&scene, 3);
+    assert_eq!(rect.x, 8.0, "the overlay is clamped to the safe margin");
+    let arrow = scene.overlay_arrow(node(3), 10.0).expect("arrow");
+    assert_eq!(
+        arrow.center().x,
+        rect.x + 5.0,
+        "half the arrow width keeps the base inside the edge"
+    );
+    assert_eq!(arrow.center().y, rect.y);
+}
+
+#[test]
+fn flipping_keeps_the_arrow_on_the_edge_that_faces_the_anchor() {
+    let snapshot = snapshot(vec![page(
+        2,
+        "trigger",
+        Vec::new(),
+        vec![virtual_overlay(
+            "bottom", "center", 0.0, 200.0, 290.0, 60.0, 40.0,
+        )],
+    )]);
+    let scene = build(&snapshot);
+    let placement = placement_of(&scene, 3);
+    assert_eq!(placement.side(), PlacementSide::Top);
+    assert!(placement.flipped());
+    let rect = rect_of(&scene, 3);
+    let arrow = scene.overlay_arrow(node(3), 10.0).expect("arrow");
+    assert_eq!(arrow.side(), PlacementSide::Top);
+    assert_eq!(arrow.center().y, rect.bottom());
+    assert_eq!(arrow.center().x, 200.0);
+}
+
+#[test]
+fn an_arrow_wider_than_the_overlay_uses_the_edge_midpoint() {
+    let snapshot = snapshot(vec![page(
+        2,
+        "trigger",
+        Vec::new(),
+        vec![virtual_overlay(
+            "bottom", "start", 0.0, 200.0, 150.0, 4.0, 4.0,
+        )],
+    )]);
+    let scene = build(&snapshot);
+    let rect = rect_of(&scene, 3);
+    let arrow = scene.overlay_arrow(node(3), 20.0).expect("arrow");
+    assert_eq!(arrow.center().x, rect.x + rect.width / 2.0);
+    assert_eq!(arrow.center().y, rect.y);
+}
+
+#[test]
+fn arrows_are_absent_without_a_visible_anchor_or_valid_size() {
+    let unanchored = snapshot(vec![page(
+        2,
+        "trigger",
+        Vec::new(),
+        vec![overlay(
+            3,
+            None,
+            placement_attrs("bottom", "start", 0.0),
+            vec![panel(4, 60.0, 40.0)],
+        )],
+    )]);
+    let scene = build(&unanchored);
+    assert!(
+        scene.overlay_arrow(node(3), 8.0).is_none(),
+        "a static floating panel has no anchor and no arrow"
+    );
+    assert!(
+        scene.overlay_arrow(node(2), 8.0).is_none(),
+        "not an overlay"
+    );
+
+    let anchored = snapshot(vec![element(
+        1,
+        "view",
+        "wrapper",
+        "relative",
+        vec![
+            StyleDeclaration::inline(Property::Width, StyleValue::Length(px(400.0))),
+            StyleDeclaration::inline(Property::Height, StyleValue::Length(px(600.0))),
+        ],
+        Vec::new(),
+        vec![
+            boxed(2, "trigger", "", 100.0, 30.0, Vec::new()),
+            overlay(
+                3,
+                Some(2),
+                placement_attrs("bottom", "start", 0.0),
+                vec![panel(4, 60.0, 40.0)],
+            ),
+        ],
+    )]);
+    let scrolled = build_env(&anchored, SceneEnv::default().with_scroll_offset(100_000));
+    assert!(!placement_of(&scrolled, 3).anchor_visible());
+    assert!(
+        scrolled.overlay_arrow(node(3), 8.0).is_none(),
+        "a hidden anchor has no arrow"
+    );
+
+    let visible = build(&anchored);
+    assert!(visible.overlay_arrow(node(3), f32::NAN).is_none());
+    assert!(visible.overlay_arrow(node(3), -1.0).is_none());
+    assert!(visible.overlay_arrow(node(3), 0.0).is_some());
+}

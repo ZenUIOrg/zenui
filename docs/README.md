@@ -77,6 +77,7 @@
 - [选项卡行为](internals/选项卡行为.md)：组合 roving 导航与单选模型的 tablist、自动/手动激活、RTL 与受控选择。
 - [菜单导航行为](internals/菜单导航行为.md)：菜单根开合、子菜单层级、RTL 左右语义、typeahead、复选/单选项与关闭顺序。
 - [toast 队列与计时](internals/toast与计时.md)：入队、可见上限、优先级准入与驱逐、同键去重、自动消失、悬停/焦点暂停与窗口生命周期关闭。
+- [悬停提示行为](internals/悬停提示行为.md)：tooltip/hover card 的悬停与焦点打开延迟、关闭宽限、交互内容保持、dismiss 组合、箭头与 UIA 描述语义。
 - [渲染与平台](internals/渲染与平台.md)：布局、文本、绘制、内容接入和宿主能力。
 - [词汇登记](internals/词汇登记.md)：intrinsic、Role、属性键与事件键的类型化登记、快照语义边界与从字符串 role/aria 的迁移规则。
 - [设计 token 与主题](internals/token与主题.md)：颜色、间距、圆角、字体、阴影、动效与 z 层级 token，以及 light/dark/高对比度主题契约。

@@ -95,6 +95,7 @@ impl std::fmt::Display for PopupError {
 
 impl std::error::Error for PopupError {}
 
+#[derive(Clone, Debug, PartialEq)]
 struct Entry<T> {
     id: PopupId,
     config: PopupConfig<T>,
@@ -124,6 +125,7 @@ struct Entry<T> {
 ///     // 适配器把 Open/Close 落到 overlay 的 open 信号，把 Focus 交给元素引用。
 /// }
 /// ```
+#[derive(Clone, Debug, PartialEq)]
 pub struct PopupStack<T> {
     entries: Vec<Entry<T>>,
     /// 逻辑打开的项，自底向上；只含 `Opening` 与 `Open`。
@@ -289,6 +291,11 @@ impl<T: Clone> PopupStack<T> {
             PopupEvent::RequestClose { id } => {
                 if let Some(index) = self.index_of(id) {
                     self.dismiss_at(index, DismissReason::Explicit, false, &mut update);
+                }
+            }
+            PopupEvent::RequestDismiss { id, reason } => {
+                if let Some(index) = self.index_of(id) {
+                    self.dismiss_at(index, reason, false, &mut update);
                 }
             }
             PopupEvent::SetOpen { id, open } => {

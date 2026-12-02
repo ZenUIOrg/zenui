@@ -425,9 +425,76 @@ fn controlled_proposals_keep_the_strongest_reason() {
 }
 
 #[test]
+fn request_dismiss_commits_the_behavior_supplied_reason() {
+    let mut stack = stack();
+    let id = register(&mut stack, panel("tip"));
+    request_open(&mut stack, id);
+
+    let update = stack.apply(PopupEvent::RequestDismiss {
+        id,
+        reason: DismissReason::PointerLeave,
+    });
+    assert_eq!(update.commands(), &[close_command("tip")]);
+    assert_eq!(update.changes(), &[closed(id, DismissReason::PointerLeave)]);
+    assert_phase(&stack, id, PopupPhase::Closed);
+}
+
+#[test]
+fn request_dismiss_is_a_controlled_proposal_like_other_user_causes() {
+    let mut stack = stack();
+    let id = register(
+        &mut stack,
+        panel("tip").with_ownership(PopupOwnership::Controlled),
+    );
+    set_open(&mut stack, id, true);
+
+    let proposed = stack.apply(PopupEvent::RequestDismiss {
+        id,
+        reason: DismissReason::PointerLeave,
+    });
+    assert_eq!(
+        proposed.changes(),
+        &[dismiss_requested(id, DismissReason::PointerLeave)]
+    );
+    assert_phase(&stack, id, PopupPhase::Open);
+
+    let escaped = stack.apply(PopupEvent::Escape);
+    assert_eq!(
+        escaped.changes(),
+        &[dismiss_requested(id, DismissReason::Escape)],
+        "escape outranks pointer leave"
+    );
+    let weaker = stack.apply(PopupEvent::RequestDismiss {
+        id,
+        reason: DismissReason::PointerLeave,
+    });
+    assert!(weaker.is_empty(), "a weaker cause never downgrades");
+
+    let closed_update = set_open(&mut stack, id, false);
+    assert_eq!(closed_update.commands(), &[close_command("tip")]);
+    assert_eq!(
+        closed_update.changes(),
+        &[closed(id, DismissReason::Escape)]
+    );
+}
+
+#[test]
+fn request_dismiss_on_an_unopened_entry_is_stale() {
+    let mut stack = stack();
+    let id = register(&mut stack, panel("tip"));
+    let update = stack.apply(PopupEvent::RequestDismiss {
+        id,
+        reason: DismissReason::PointerLeave,
+    });
+    assert!(update.is_empty());
+    assert_phase(&stack, id, PopupPhase::Closed);
+}
+
+#[test]
 fn reason_priority_is_documented_and_ordered() {
     let ordered = [
         DismissReason::FocusLost,
+        DismissReason::PointerLeave,
         DismissReason::OutsidePress,
         DismissReason::Escape,
         DismissReason::AnchorHidden,

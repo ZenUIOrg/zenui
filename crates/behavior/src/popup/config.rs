@@ -70,9 +70,10 @@ pub enum FocusRestore {
 /// - 菜单/popover：`FocusRestore::Trigger`，进出场动画按声明打开；
 /// - 模态 dialog：`with_modal(true)`、`FocusRestore::Runtime`，通常关闭
 ///   `dismiss_on_focus_loss`，由 B07 把焦点锁在作用域内；
-/// - tooltip：`FocusRestore::None`，关闭外点与焦点离开关闭，由适配器按
-///   hover 生命周期驱动。
-#[derive(Clone, Debug)]
+/// - tooltip：`FocusRestore::None`；指针离开经 `RequestDismiss` 报告
+///   `PointerLeave`，外点与焦点离开仍按各自的策略关闭，由适配器按 hover
+///   生命周期驱动。
+#[derive(Clone, Debug, PartialEq)]
 pub struct PopupConfig<T> {
     pub(crate) target: T,
     pub(crate) trigger: Option<T>,

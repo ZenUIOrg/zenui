@@ -33,7 +33,7 @@ pub use damage::Damage;
 pub use error::SceneError;
 pub use interaction::{InteractionPaths, SceneEnv};
 pub use motion::{MOTION_FRAME_INTERVAL, Ticker};
-pub use overlay::ResolvedPlacement;
+pub use overlay::{PlacementArrow, ResolvedPlacement};
 pub use placement::{AnchorAlign, AnchorSide, PhysicalAlign, PhysicalSide};
 pub use scroll::{ScrollAxis, ScrollContainer, ScrollOffset};
 pub use stacking::SceneLayer;
@@ -1201,6 +1201,23 @@ impl Scene {
     /// 某个 overlay 根的解析放置；其他节点或关闭的 overlay 返回 `None`。
     pub fn placement(&self, id: NodeId) -> Option<ResolvedPlacement> {
         self.node(id).and_then(SceneElement::placement)
+    }
+
+    /// 锚定 overlay 的箭头几何；`size` 是箭头沿边缘的宽度。
+    ///
+    /// 箭头基部中心挂在朝向锚点的最终边缘上，瞄准锚点矩形中心并被夹在
+    /// 边缘内；翻转与交叉轴 clamp 之后仍指向锚点。未锚定的静态浮层、锚点
+    /// 已滚出 viewport、非 overlay 节点或无效尺寸返回 `None`。箭头只服务
+    /// 绘制，不参与布局、命中、damage 或 UIA 边界。
+    pub fn overlay_arrow(&self, id: NodeId, size: f32) -> Option<PlacementArrow> {
+        let element = self.node(id)?;
+        let placement = element.placement()?;
+        if !placement.anchor_visible() {
+            return None;
+        }
+        let anchor = placement.anchor_rect()?;
+        let center = overlay::arrow_center(placement.side(), element.rect(), anchor, size)?;
+        Some(PlacementArrow::new(placement.side(), center))
     }
 
     /// 与视口相交的元素，按与 [`Scene::elements`] 相同的绘制顺序。

@@ -53,6 +53,10 @@
 //! [`toast`] 是短时通知的队列与计时行为：入队、可见上限、优先级准入与驱逐、
 //! 同键去重、注入时钟驱动的自动消失、悬停/焦点暂停以及窗口生命周期关闭。
 //! 关闭原因与弹层共享词表；实时区域角色由礼貌级别投射，行为不写辅助功能树。
+//!
+//! [`tooltip`] 是悬停提示与 hover card 行为：悬停/焦点打开延迟、跨间隙关闭
+//! 宽限、交互内容的悬停意图，以及指针离开、Escape、焦点离开与锚点失效的
+//! dismiss 组合。打开/关闭阶段与原因由弹层栈拥有；行为从不夺取焦点。
 
 #![forbid(unsafe_code)]
 #![deny(missing_docs)]
@@ -70,6 +74,7 @@ pub mod roving;
 pub mod selection;
 pub mod tabs;
 pub mod toast;
+pub mod tooltip;
 
 #[cfg(test)]
 mod tests {
