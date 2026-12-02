@@ -206,10 +206,16 @@ impl Host {
                         let Some(checked) = element.toggle_state() else {
                             return Ok(());
                         };
-                        if !element.semantics().has_action(SnapshotAction::Change) {
+                        if !element.semantics().has_action(SnapshotAction::Change)
+                            || element.read_only()
+                        {
                             return Ok(());
                         }
-                        self.runtime.change_node(node, !checked)
+                        // 部分选中的下一个状态是开启，而不是布尔取反。
+                        let indeterminate =
+                            element.semantics().state(SnapshotState::Indeterminate) == Some(true);
+                        let next = indeterminate || !checked;
+                        self.runtime.change_node(node, next)
                     }
                     UiAction::ReplaceValue { text, .. } => {
                         // 组合中的输入可读但拒绝整体替换，也不取消组合。
@@ -251,7 +257,9 @@ impl Host {
                         else {
                             return Ok(());
                         };
-                        if !element.semantics().has_action(SnapshotAction::Change) {
+                        if !element.semantics().has_action(SnapshotAction::Change)
+                            || element.read_only()
+                        {
                             return Ok(());
                         }
                         if operation.needs_multiple() {

@@ -54,6 +54,7 @@
 - [彩色字形与 Emoji](reference/彩色字形与Emoji.md)：COLR/CPAL 与 CBDT/CBLC 的格式识别、应用交付字体、显式替换、缓存身份与 UIA 边界。
 - [方向与 RTL](reference/方向与RTL.md)：方向环境、逻辑对齐、文本镜像、滚动条侧、锚点 side 与方向性图标规则。
 - [区域设置与格式化](reference/区域设置与格式化.md)：locale 表、标签回退、日期/时间模式、数字分组与解析、周起始、固定偏移与显式错误。
+- [选择控件](reference/选择控件.md)：`Checkbox`、`Switch` 与 `RadioGroup` 的 props、受控/非受控、键盘矩阵、UIA Toggle/Selection 契约与验证入口。
 - [图标](reference/图标.md)：`icon` 叶节点、内建矢量图标集、尺寸/颜色/描边、RTL 镜像、自定义注册与辅助功能语义。
 - [图像](reference/图像.md)：`image` 叶节点、固有尺寸、fit/对齐、圆角裁剪、占位/错误、WIC 解码、GPU 纹理代际与辅助功能语义。
 - [滚动与裁剪](reference/滚动与裁剪.md)：逐轴 overflow、每容器偏移、嵌套裁剪、滚轮链、覆盖式滚动条与 UIA 滚动。
@@ -78,6 +79,7 @@
 - [展开折叠行为](internals/展开折叠行为.md)：disclosure/accordion 的展开值、单开/多开、禁用门与受控请求同步。
 - [选项卡行为](internals/选项卡行为.md)：组合 roving 导航与单选模型的 tablist、自动/手动激活、RTL 与受控选择。
 - [菜单导航行为](internals/菜单导航行为.md)：菜单根开合、子菜单层级、RTL 左右语义、typeahead、复选/单选项与关闭顺序。
+- [选择控件行为](internals/选择控件行为.md)：勾选三态与单选组的显式状态机、受控提案、禁用/只读门与组件适配器职责。
 - [toast 队列与计时](internals/toast与计时.md)：入队、可见上限、优先级准入与驱逐、同键去重、自动消失、悬停/焦点暂停与窗口生命周期关闭。
 - [悬停提示行为](internals/悬停提示行为.md)：tooltip/hover card 的悬停与焦点打开延迟、关闭宽限、交互内容保持、dismiss 组合、箭头与 UIA 描述语义。
 - [渲染与平台](internals/渲染与平台.md)：布局、文本、绘制、内容接入和宿主能力。

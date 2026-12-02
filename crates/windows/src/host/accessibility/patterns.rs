@@ -106,7 +106,8 @@ fn enqueue_selection(
 ) -> WinResult<()> {
     let (window, tree, index) = available_node(window, node_id)?;
     let node = tree.node_at(index).ok_or_else(element_not_available)?;
-    if node.selected().is_none() || !node.has_action(SnapshotAction::Change) {
+    if node.selected().is_none() || !node.has_action(SnapshotAction::Change) || node.is_read_only()
+    {
         return Err(not_supported());
     }
     if operation.needs_multiple() && !parent_multi_selectable(&tree, index) {

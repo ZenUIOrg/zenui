@@ -114,6 +114,7 @@ pub fn role_control_type(role: Role) -> ControlType {
         Role::Checkbox => ControlType::CheckBox,
         Role::Radio => ControlType::RadioButton,
         Role::Switch => ControlType::Button,
+        Role::RadioGroup => ControlType::Group,
         Role::Combobox => ControlType::ComboBox,
         Role::List => ControlType::List,
         Role::ListItem => ControlType::ListItem,
@@ -174,6 +175,7 @@ pub struct AccessibleNode {
     focused: bool,
     offscreen: bool,
     toggle_state: Option<bool>,
+    indeterminate: Option<bool>,
     selected: Option<bool>,
     expanded: Option<bool>,
     multi_selectable: Option<bool>,
@@ -195,7 +197,7 @@ pub struct AccessibleNode {
     composing: bool,
     /// 密码模式：值已逐字符掩码，`GetText`/ValuePattern 不暴露明文。
     password: bool,
-    /// 只读编辑器：值可读取与选择，但不能通过 ValuePattern 或编辑写入。
+    /// 类型化只读语义：编辑器值可读不可写，选择控件拒绝选择写动作。
     read_only: bool,
     text: Option<TextGeometry>,
     scroll: Option<ScrollGeometry>,
@@ -779,6 +781,11 @@ impl AccessibleNode {
         self.toggle_state
     }
 
+    /// 类型化 `indeterminate` 状态；复用 UIA ToggleState 的第三态。
+    pub const fn indeterminate(&self) -> Option<bool> {
+        self.indeterminate
+    }
+
     /// 类型化 `selected` 状态；声明了该状态的节点是 SelectionItem。
     pub const fn selected(&self) -> Option<bool> {
         self.selected
@@ -994,6 +1001,7 @@ pub fn build(
         focused: false,
         offscreen: false,
         toggle_state: None,
+        indeterminate: None,
         selected: None,
         expanded: None,
         multi_selectable: None,
@@ -1154,6 +1162,7 @@ impl TreeBuilder<'_> {
             focused: self.focus == Some(id),
             offscreen: self.offscreen(rect),
             toggle_state: element.toggle_state(),
+            indeterminate: semantics.state(SnapshotState::Indeterminate),
             selected: semantics.state(SnapshotState::Selected),
             expanded: semantics.state(SnapshotState::Expanded),
             multi_selectable: semantics.state(SnapshotState::MultiSelectable),
@@ -1174,7 +1183,7 @@ impl TreeBuilder<'_> {
             value,
             composing,
             password: text_input && element.password(),
-            read_only: text_input && element.read_only(),
+            read_only: element.read_only(),
             text,
             scroll: scroll_geometry(self.scene, Some(id)),
             rect,
@@ -1427,6 +1436,7 @@ mod tests {
         (Role::Checkbox, ControlType::CheckBox),
         (Role::Radio, ControlType::RadioButton),
         (Role::Switch, ControlType::Button),
+        (Role::RadioGroup, ControlType::Group),
         (Role::Combobox, ControlType::ComboBox),
         (Role::List, ControlType::List),
         (Role::ListItem, ControlType::ListItem),

@@ -22,6 +22,7 @@ const REQUIRED_ROLES: &[&str] = &[
     "checkbox",
     "radio",
     "switch",
+    "radiogroup",
     "combobox",
     "list",
     "listitem",

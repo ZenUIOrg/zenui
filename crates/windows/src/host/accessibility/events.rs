@@ -13,17 +13,17 @@ use std::sync::Arc;
 use windows::Win32::System::Variant::VARIANT;
 use windows::Win32::UI::Accessibility::{
     IRawElementProviderSimple, StructureChangeType_ChildAdded, StructureChangeType_ChildRemoved,
-    StructureChangeType_ChildrenReordered, ToggleState_Off, ToggleState_On,
-    UIA_AutomationFocusChangedEventId, UIA_ExpandCollapseExpandCollapseStatePropertyId,
-    UIA_IsDataValidForFormPropertyId, UIA_IsEnabledPropertyId, UIA_LiveRegionChangedEventId,
-    UIA_LiveSettingPropertyId, UIA_MenuClosedEventId, UIA_MenuOpenedEventId,
-    UIA_RangeValueIsReadOnlyPropertyId, UIA_RangeValueLargeChangePropertyId,
-    UIA_RangeValueMaximumPropertyId, UIA_RangeValueMinimumPropertyId,
-    UIA_RangeValueSmallChangePropertyId, UIA_RangeValueValuePropertyId,
-    UIA_ScrollHorizontalScrollPercentPropertyId, UIA_ScrollHorizontallyScrollablePropertyId,
-    UIA_ScrollVerticalScrollPercentPropertyId, UIA_ScrollVerticallyScrollablePropertyId,
-    UIA_Selection_InvalidatedEventId, UIA_SelectionCanSelectMultiplePropertyId,
-    UIA_SelectionIsSelectionRequiredPropertyId,
+    StructureChangeType_ChildrenReordered, ToggleState_Indeterminate, ToggleState_Off,
+    ToggleState_On, UIA_AutomationFocusChangedEventId,
+    UIA_ExpandCollapseExpandCollapseStatePropertyId, UIA_IsDataValidForFormPropertyId,
+    UIA_IsEnabledPropertyId, UIA_LiveRegionChangedEventId, UIA_LiveSettingPropertyId,
+    UIA_MenuClosedEventId, UIA_MenuOpenedEventId, UIA_RangeValueIsReadOnlyPropertyId,
+    UIA_RangeValueLargeChangePropertyId, UIA_RangeValueMaximumPropertyId,
+    UIA_RangeValueMinimumPropertyId, UIA_RangeValueSmallChangePropertyId,
+    UIA_RangeValueValuePropertyId, UIA_ScrollHorizontalScrollPercentPropertyId,
+    UIA_ScrollHorizontallyScrollablePropertyId, UIA_ScrollVerticalScrollPercentPropertyId,
+    UIA_ScrollVerticallyScrollablePropertyId, UIA_Selection_InvalidatedEventId,
+    UIA_SelectionCanSelectMultiplePropertyId, UIA_SelectionIsSelectionRequiredPropertyId,
     UIA_SelectionItem_ElementRemovedFromSelectionEventId, UIA_SelectionItem_ElementSelectedEventId,
     UIA_SelectionItemIsSelectedPropertyId, UIA_ToggleToggleStatePropertyId,
     UIA_ToolTipClosedEventId, UIA_ToolTipOpenedEventId, UIA_ValueValuePropertyId,
@@ -35,113 +35,16 @@ use windows::Win32::UI::Accessibility::{
 use zenui_style::vocabulary::Role;
 
 use super::{
-    AccessibilityTree, AccessibleNode, LiveRegion, ProviderKey, WindowAccessibility, ZenProvider,
-    bool_variant, bstr_variant, expand_collapse_state, f64_variant, i32_variant,
-    live_setting_value,
+    AccessibilityTree, AccessibleNode, ProviderKey, WindowAccessibility, ZenProvider, bool_variant,
+    bstr_variant, expand_collapse_state, f64_variant, i32_variant, live_setting_value,
 };
 
 mod planner;
 
-use self::planner::{focused_runtime, plan_scroll, selected_children};
+mod change;
 
-/// 一次发布对某个节点属性造成的变化。
-///
-/// 数值属性用 `f64`，因此只实现 `PartialEq`；发布时已过滤非有限值。
-#[derive(Debug, PartialEq)]
-pub(super) enum PropertyChange {
-    Enabled {
-        old: bool,
-        new: bool,
-    },
-    /// `checked` 数据属性与类型化按下状态共用 UIA 的 ToggleState 属性。
-    ToggleState {
-        old: bool,
-        new: bool,
-    },
-    Value {
-        old: String,
-        new: String,
-    },
-    /// 类型化 `selected` 状态。
-    IsSelected {
-        old: bool,
-        new: bool,
-    },
-    /// 选择容器的 `multi-selectable` 声明。
-    CanSelectMultiple {
-        old: bool,
-        new: bool,
-    },
-    /// 选择容器的 `required` 声明。
-    IsSelectionRequired {
-        old: bool,
-        new: bool,
-    },
-    /// 字段的类型化 `invalid` 状态，按 UIA IsDataValidForForm 的正向语义比较。
-    FormValidity {
-        old: bool,
-        new: bool,
-    },
-    /// 类型化 `expanded` 状态。
-    ExpandCollapseState {
-        old: bool,
-        new: bool,
-    },
-    RangeValue {
-        old: f64,
-        new: f64,
-    },
-    RangeMinimum {
-        old: f64,
-        new: f64,
-    },
-    RangeMaximum {
-        old: f64,
-        new: f64,
-    },
-    RangeSmallChange {
-        old: f64,
-        new: f64,
-    },
-    RangeLargeChange {
-        old: f64,
-        new: f64,
-    },
-    RangeReadOnly {
-        old: bool,
-        new: bool,
-    },
-    /// 对话框已提交的 `modal` 状态；两侧都仍是对话框时才比较。
-    IsModal {
-        old: bool,
-        new: bool,
-    },
-    /// 实时区域的播报优先级；`status` 与 `alert` 之间的角色变化。
-    LiveSetting {
-        old: LiveRegion,
-        new: LiveRegion,
-    },
-    /// 滚动容器垂直偏移占最大偏移的百分比。
-    VerticalScrollPercent {
-        old: f64,
-        new: f64,
-    },
-    /// 滚动容器水平偏移占最大偏移的百分比。
-    HorizontalScrollPercent {
-        old: f64,
-        new: f64,
-    },
-    /// 垂直轴从不可滚动变为可滚动，或反向。
-    VerticallyScrollable {
-        old: bool,
-        new: bool,
-    },
-    /// 水平轴从不可滚动变为可滚动，或反向。
-    HorizontallyScrollable {
-        old: bool,
-        new: bool,
-    },
-}
+use self::change::{PropertyChange, ToggleValue, toggle_value};
+use self::planner::{focused_runtime, plan_scroll, selected_children};
 
 /// 一条待投递的 UIA 事件。
 ///
@@ -370,8 +273,10 @@ pub(super) fn plan(
                 },
             });
         }
-        if let (Some(old_state), Some(new_state)) = (old.toggle_state, node.toggle_state)
-            && old_state != new_state
+        if let (Some(old_state), Some(new_state)) = (
+            toggle_value(old.toggle_state, old.indeterminate),
+            toggle_value(node.toggle_state, node.indeterminate),
+        ) && old_state != new_state
         {
             events.push(Event::Property {
                 target: Some(runtime_id),
@@ -933,11 +838,11 @@ fn provider_for(
     )
 }
 
-fn toggle_variant(value: bool) -> VARIANT {
-    let state = if value {
-        ToggleState_On
-    } else {
-        ToggleState_Off
+fn toggle_variant(value: ToggleValue) -> VARIANT {
+    let state = match value {
+        ToggleValue::Off => ToggleState_Off,
+        ToggleValue::On => ToggleState_On,
+        ToggleValue::Indeterminate => ToggleState_Indeterminate,
     };
     i32_variant(state.0)
 }
@@ -957,6 +862,7 @@ mod tests {
         enabled: bool,
         focused: bool,
         toggle: Option<bool>,
+        indeterminate: Option<bool>,
         value: Option<&'static str>,
         selected: Option<bool>,
         expanded: Option<bool>,
@@ -980,6 +886,7 @@ mod tests {
                 enabled: true,
                 focused: false,
                 toggle: None,
+                indeterminate: None,
                 value: None,
                 selected: None,
                 expanded: None,
@@ -1042,6 +949,13 @@ mod tests {
         fn toggled(self, state: bool) -> Self {
             Self {
                 toggle: Some(state),
+                ..self
+            }
+        }
+
+        fn indeterminate(self, indeterminate: bool) -> Self {
+            Self {
+                indeterminate: Some(indeterminate),
                 ..self
             }
         }
@@ -1122,6 +1036,7 @@ mod tests {
             focused: false,
             offscreen: false,
             toggle_state: None,
+            indeterminate: None,
             selected: None,
             expanded: None,
             multi_selectable: None,
@@ -1169,6 +1084,7 @@ mod tests {
                 focused: spec.focused,
                 offscreen: false,
                 toggle_state: spec.toggle,
+                indeterminate: spec.indeterminate,
                 selected: spec.selected,
                 expanded: spec.expanded,
                 multi_selectable: spec.multi_selectable,
@@ -1319,8 +1235,8 @@ mod tests {
                 Event::Property {
                     target: Some(1),
                     change: PropertyChange::ToggleState {
-                        old: false,
-                        new: true,
+                        old: ToggleValue::Off,
+                        new: ToggleValue::On,
                     },
                 },
                 Event::Property {
@@ -1331,6 +1247,34 @@ mod tests {
                     },
                 },
             ]
+        );
+    }
+
+    #[test]
+    fn indeterminate_reports_a_toggle_state_transition_of_its_own() {
+        let off = tree(true, &[Spec::child(1).toggled(false)]);
+        let mixed = tree(true, &[Spec::child(1).toggled(false).indeterminate(true)]);
+        assert_eq!(
+            events(&off, &mixed, true),
+            [Event::Property {
+                target: Some(1),
+                change: PropertyChange::ToggleState {
+                    old: ToggleValue::Off,
+                    new: ToggleValue::Indeterminate,
+                },
+            }]
+        );
+
+        let on = tree(true, &[Spec::child(1).toggled(true).indeterminate(false)]);
+        assert_eq!(
+            events(&mixed, &on, true),
+            [Event::Property {
+                target: Some(1),
+                change: PropertyChange::ToggleState {
+                    old: ToggleValue::Indeterminate,
+                    new: ToggleValue::On,
+                },
+            }]
         );
     }
 
@@ -1468,8 +1412,8 @@ mod tests {
                 Event::Property {
                     target: Some(2),
                     change: PropertyChange::ToggleState {
-                        old: false,
-                        new: true,
+                        old: ToggleValue::Off,
+                        new: ToggleValue::On,
                     },
                 },
                 Event::Focus { node: 3 },

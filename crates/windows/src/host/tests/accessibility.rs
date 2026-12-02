@@ -953,6 +953,36 @@ fn invoke_and_toggle_patterns_enqueue_one_command_each_in_order() {
 }
 
 #[test]
+fn a_mixed_toggle_reports_indeterminate_and_proposes_on() {
+    let (mut host, probe) = open_uia_probe();
+    let root = root_fragment(&mut host);
+    let mixed = provider_named(&root, "Mixed");
+    let toggle: IToggleProvider = pattern(&mixed, UIA_TogglePatternId);
+    assert_eq!(
+        unsafe { toggle.ToggleState() }.expect("mixed state"),
+        ToggleState_Indeterminate,
+        "the Toggle pattern exposes the third state"
+    );
+    assert_eq!(
+        i32_property(&mixed, UIA_ToggleToggleStatePropertyId),
+        ToggleState_Indeterminate.0,
+        "the property and the pattern read the same state"
+    );
+
+    unsafe { toggle.Toggle() }.expect("queue toggle");
+    assert!(
+        probe.changes.lock().expect("changes").is_empty(),
+        "provider calls only enqueue"
+    );
+    host.pump().expect("drain the queued action");
+    assert_eq!(
+        *probe.changes.lock().expect("changes"),
+        [true],
+        "a mixed control activates to on"
+    );
+}
+
+#[test]
 fn actions_report_unavailable_for_disabled_stale_and_hidden_targets() {
     // 静态禁用的控件：provider 在调用线程上直接报告不可用。
     let mut disabled_host = open_disabled_probe();
@@ -2199,6 +2229,15 @@ fn open_uia_probe() -> (Host, UiaProbe) {
                                 checked.set(next);
                             }}
                         />
+                        <view
+                            role="checkbox"
+                            aria:label="Mixed"
+                            checked={true}
+                            indeterminate={true}
+                            on:change={move |next: bool| {
+                                changes.lock().expect("changes").push(next);
+                            }}
+                        />
                         <text-input
                             aria:label="Field"
                             value={value}
@@ -2394,6 +2433,15 @@ fn UiaPatternProbe() -> MountResult<MountPlan> {
                 value-min="0"
                 value-max="100"
             />
+            <view role="list" aria:label="readonly list">
+                <view
+                    role="listitem"
+                    aria:label="Readonly fruit"
+                    selected={true}
+                    read-only={true}
+                    on:change={move |_selected: bool| {}}
+                />
+            </view>
             <view role="list" aria:label="disabled list">
                 <view
                     role="listitem"
@@ -2784,6 +2832,14 @@ fn uia_selection_actions_round_trip_single_and_multiple() {
         Some(false),
         "Select clears the container's other selected items"
     );
+
+    // 只读项拒绝选择写动作，状态读取仍然可用。
+    let readonly: ISelectionItemProvider = pattern(
+        &provider_named(&root, "Readonly fruit"),
+        UIA_SelectionItemPatternId,
+    );
+    let error = unsafe { readonly.Select() }.expect_err("read-only selection is unsupported");
+    assert_eq!(error.code(), HRESULT(UIA_E_NOTSUPPORTED as i32));
 
     // 单选容器拒绝多选方法。
     let apples: ISelectionItemProvider =
