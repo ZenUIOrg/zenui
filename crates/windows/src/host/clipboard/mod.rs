@@ -150,6 +150,18 @@ impl Host {
         let _ = self.write_selection(snapshot, focused);
     }
 
+    /// 读取 provider 的文本；没有 provider、读取失败或 panic 都返回 `None`。
+    ///
+    /// 右键菜单与 Ctrl+V 共用同一条读取路径：失败是静默无操作，不会让
+    /// 菜单命令变成宿主错误。
+    pub(super) fn read_clipboard_text(&mut self) -> Option<String> {
+        let provider = self.clipboard.as_mut()?;
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| provider.read_text()))
+            .ok()
+            .and_then(Result::ok)
+            .flatten()
+    }
+
     /// 写入聚焦输入的已提交选区；provider 确认成功时返回 `true`。
     ///
     /// 折叠 selection、没有 provider、provider 失败或 panic 都返回 `false`，

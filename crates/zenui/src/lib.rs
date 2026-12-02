@@ -54,10 +54,11 @@ pub use zenui_runtime::{
     RovingMemory, RovingMove, RovingOrientation, RowField, RowStoreField, RowWindow, Runtime,
     RuntimeDiagnostic, ScrollRequest, SessionCtx, SessionError, SessionPolicy, ShortcutError,
     ShortcutKey, Signal, StorageReport, Store, Submenu, Task, TaskError, TaskScope, TaskStatus,
-    TaskToken, TodoId, TodoRow, Transaction, TrayError, TraySpec, TurnBudget, TurnError,
-    TurnOutcome, TurnReport, Typeahead, TypeaheadItem, WindowCatalog, WindowCtx, WindowError,
-    WindowInfo, WindowRole, WindowSpec, WindowTarget, WriteError, WriteOp, element_ref,
-    element_ref_in, memo, memo_in, mount_cx, on_cleanup, once, signal_in,
+    TaskToken, TextKeyHint, TextMenuCommand, TextPressHint, TodoId, TodoRow, Transaction,
+    TrayError, TraySpec, TurnBudget, TurnError, TurnOutcome, TurnReport, Typeahead, TypeaheadItem,
+    WindowCatalog, WindowCtx, WindowError, WindowInfo, WindowRole, WindowSpec, WindowTarget,
+    WriteError, WriteOp, element_ref, element_ref_in, memo, memo_in, mount_cx, on_cleanup, once,
+    signal_in,
 };
 // `zenui_runtime::signal` 同时命名模块与函数；只取函数，模块不进入 facade。
 pub use zenui_runtime::signal::signal;
@@ -105,10 +106,11 @@ pub mod prelude {
         NodeContextMenuRequest, NodeOperation, Once, Owner, PanicInfo, Phase, PointerSettings,
         ReactiveError, ReactiveValue, RefreshReport, RowField, RowStoreField, RowWindow, Runtime,
         ScrollRequest, SessionCtx, SessionError, SessionPolicy, ShortcutError, ShortcutKey, Signal,
-        StorageReport, Store, Submenu, Task, TaskError, TaskScope, TaskStatus, TaskToken, TodoId,
-        TodoRow, Transaction, TrayError, TraySpec, TurnBudget, TurnError, TurnOutcome, TurnReport,
-        WindowCatalog, WindowCtx, WindowError, WindowInfo, WindowRole, WindowSpec, WindowTarget,
-        WriteError, WriteOp, component, element_ref, element_ref_in, memo, memo_in, mount_cx,
-        on_cleanup, once, signal, signal_in, view,
+        StorageReport, Store, Submenu, Task, TaskError, TaskScope, TaskStatus, TaskToken,
+        TextKeyHint, TextMenuCommand, TextPressHint, TodoId, TodoRow, Transaction, TrayError,
+        TraySpec, TurnBudget, TurnError, TurnOutcome, TurnReport, WindowCatalog, WindowCtx,
+        WindowError, WindowInfo, WindowRole, WindowSpec, WindowTarget, WriteError, WriteOp,
+        component, element_ref, element_ref_in, memo, memo_in, mount_cx, on_cleanup, once, signal,
+        signal_in, view,
     };
 }

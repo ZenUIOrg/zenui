@@ -116,11 +116,23 @@ impl Intent {
 
     /// 指针按下；`caret` 是宿主从场景算出的字符偏移，runtime 不依赖 render。
     pub const fn press(target: NodeId, caret: Option<usize>) -> Self {
+        Self::press_hinted(
+            target,
+            TextPressHint::with_caret(caret),
+            Modifiers::new(false, false, false, false),
+        )
+    }
+
+    /// 带多击选择提示与修饰键的指针按下。
+    ///
+    /// 宿主在按下时用已提交场景算出 caret、词区间与视觉行区间；`Shift`
+    /// 在输入已聚焦时保留 anchor，形成 Shift+click 扩展。
+    pub const fn press_hinted(target: NodeId, hint: TextPressHint, modifiers: Modifiers) -> Self {
         Self::new(
             EventSource::Pointer,
             EventTarget::Node(target),
-            IntentPayload::Press { caret },
-            Modifiers::new(false, false, false, false),
+            IntentPayload::Press { hint },
+            modifiers,
         )
     }
 
@@ -152,6 +164,28 @@ impl Intent {
         repeat: bool,
         caret: Option<usize>,
     ) -> Self {
+        Self::keydown_with_hint(
+            target,
+            key,
+            code,
+            modifiers,
+            repeat,
+            TextKeyHint::new(caret, None),
+        )
+    }
+
+    /// 带词移动目标与词删除区间的节点 keydown。
+    ///
+    /// `hint` 由宿主从已提交场景的分词语料算出；没有提示时词级操作退回
+    /// 单个字素，单行与多行编辑器共享同一条默认路径。
+    pub const fn keydown_with_hint(
+        target: NodeId,
+        key: Key,
+        code: Code,
+        modifiers: Modifiers,
+        repeat: bool,
+        hint: TextKeyHint,
+    ) -> Self {
         Self::new(
             EventSource::Keyboard,
             EventTarget::Node(target),
@@ -160,7 +194,7 @@ impl Intent {
                 code,
                 modifiers,
                 repeat,
-                caret,
+                hint,
             },
             modifiers,
         )
@@ -191,6 +225,25 @@ impl Intent {
         repeat: bool,
         caret: Option<usize>,
     ) -> Self {
+        Self::keydown_window_with_hint(
+            window,
+            key,
+            code,
+            modifiers,
+            repeat,
+            TextKeyHint::new(caret, None),
+        )
+    }
+
+    /// 带词移动目标与词删除区间的窗口根 keydown。
+    pub const fn keydown_window_with_hint(
+        window: WindowCtx,
+        key: Key,
+        code: Code,
+        modifiers: Modifiers,
+        repeat: bool,
+        hint: TextKeyHint,
+    ) -> Self {
         Self::new(
             EventSource::Keyboard,
             EventTarget::Window(WindowTarget::new(
@@ -202,7 +255,7 @@ impl Intent {
                 code,
                 modifiers,
                 repeat,
-                caret,
+                hint,
             },
             modifiers,
         )
@@ -485,6 +538,7 @@ impl Runtime {
                     element,
                     false,
                     EventSource::Accessibility,
+                    1,
                     &mut report,
                 )?;
             }
@@ -603,14 +657,22 @@ impl Runtime {
                 }
             }
             let mut nested_finalized = false;
+            // 文本输入没有 click handler 时 normal 为空；多击选择仍然走
+            // 同一个节点默认，双击处理器可以消费事件阻止它。
+            let default_target = normal.or_else(|| {
+                (click_count >= 2
+                    && with_state(|state| state.element_tag(hit_element) == "text-input"))
+                .then_some(hit_element)
+            });
             if !stopped
                 && !click.is_consumed()
                 && !click.prevents_default()
                 && report.is_ok()
                 && !self.turn_budget_exceeded()
-                && let Some(element) = normal
+                && let Some(element) = default_target
             {
-                nested_finalized = self.apply_click_default(element, true, source, &mut report)?;
+                nested_finalized =
+                    self.apply_click_default(element, true, source, click_count, &mut report)?;
             }
             report.extend_outcome(click.is_consumed(), click.prevents_default());
             with_state(|state| state.phase = Phase::Idle);
@@ -660,7 +722,8 @@ impl Runtime {
         Ok(Some(stop))
     }
 
-    /// 内建 click 默认：复选框切换；`allow_submit` 为 false 时不触发表单提交。
+    /// 内建 click 默认：文本多击选择、复选框切换；`allow_submit` 为 false
+    /// 时不触发表单提交。
     ///
     /// 返回值表示嵌套的 change/submit 是否已经结束本 turn 的收尾（刷新是否
     /// 已经运行）；外层 route_click/keydown 据此跳过自己的收尾，避免失败
@@ -670,9 +733,14 @@ impl Runtime {
         element: usize,
         allow_submit: bool,
         source: EventSource,
+        click_count: u8,
         report: &mut TurnReport,
     ) -> Result<bool, DispatchError> {
-        if with_state(|state| state.element_tag(element) == "checkbox") {
+        if with_state(|state| state.element_tag(element)) == "text-input" {
+            let _ = self.apply_text_click_default(element, click_count);
+            return Ok(false);
+        }
+        if with_state(|state| state.element_tag(element)) == "checkbox" {
             let next = with_state(|state| match state.element_local(element) {
                 LocalState::Checkbox { checked } => Some(!checked),
                 _ => None,
@@ -735,7 +803,7 @@ impl Runtime {
                 code,
                 modifiers,
                 repeat,
-                caret,
+                hint,
             } => {
                 return self.dispatch_keydown_intent(
                     intent.target(),
@@ -743,11 +811,11 @@ impl Runtime {
                     code,
                     modifiers,
                     repeat,
-                    caret,
+                    hint,
                 );
             }
-            IntentPayload::Press { caret } => {
-                return self.dispatch_press_intent(intent.target(), caret);
+            IntentPayload::Press { hint } => {
+                return self.dispatch_press_intent(intent.target(), hint, intent.modifiers());
             }
             IntentPayload::Click {
                 position,
@@ -817,123 +885,6 @@ impl Runtime {
         self.dispatch_intent(Intent::click(node))
     }
 
-    /// Press turn：最近可聚焦祖先获得焦点，text-input 按宿主偏移放置 caret。
-    ///
-    /// 禁用目标（含禁用祖先）不改变焦点；隐藏或挂起窗口由目标校验拒绝。
-    pub(super) fn dispatch_press_intent(
-        &mut self,
-        target: EventTarget,
-        caret: Option<usize>,
-    ) -> Result<TurnReport, DispatchError> {
-        let EventTarget::Node(node) = target else {
-            return Ok(TurnReport::default());
-        };
-        let state = self.state.clone();
-        context::install(&state, || {
-            let element = with_state(|state| state.element_for_node(node))?;
-            let path = with_state(|state| state.element_path(element));
-            if path
-                .iter()
-                .any(|element| with_state(|state| state.element_is_disabled(*element)))
-            {
-                return Ok(TurnReport::default());
-            }
-            let focusable = path
-                .iter()
-                .rev()
-                .copied()
-                .find(|element| with_state(|state| state.is_focusable(*element)));
-            let focus_node =
-                focusable.map(|element| with_state(|state| state.elements[element].id));
-            let tree = with_state(|state| state.tree_for_element(element))
-                .ok_or(DispatchError::StaleNode(node))?;
-            // 收尾 flush 可能发布早先失败 turn 保留的帧；turn 开始时的已提交
-            // 影子才是宿主看到的上一次提交。
-            let frames = CommittedFrameBaseline::capture();
-            // 焦点/blur 处理器的可见写入可能落在别的树；写入证据只在本次
-            // turn 确实提交过任何树时计入，不能只看被按压树的 revision。
-            let revision_before = with_state(|state| state.next_tree_revision);
-            let writes_before = with_state(State::write_witness);
-            let baseline = self.focus_baseline(tree, focusable);
-            let mut report = TurnReport::default();
-            // 焦点移动的收尾 flush 失败属于本 turn；按压入口返回报告，宿主
-            // 记录诊断后继续处理后续消息，不再升级成命令派发错误。
-            let moved = with_state(|state| state.focused_in(tree)) != focusable;
-            let mut caret_eligible = true;
-            let mut finalize = None;
-            if moved {
-                let result = self.move_focus(tree, focusable);
-                caret_eligible = result.is_ok();
-                finalize = Some(result);
-            }
-            if caret_eligible {
-                // focus handler 可能写入并重挂载；caret 只落在 flush 后仍然聚焦、
-                // 仍是同一个 text-input 的目标上。失败的 flush 没有补发刷新，
-                // caret 不能落在未发布的树上。
-                if let (Some(focus_node), Some(caret)) = (focus_node, caret)
-                    && let Some(focusable) =
-                        with_state(|state| state.element_for_node(focus_node).ok())
-                    && with_state(|state| state.focused_in(tree)) == Some(focusable)
-                    && with_state(|state| state.element_tag(focusable)) == "text-input"
-                {
-                    let length = with_state(|state| text_length(state.element_local(focusable)));
-                    let offset = caret.min(length);
-                    let changed = with_state(|state| {
-                        let LocalState::TextInput(editor) = state.element_local_mut(focusable)
-                        else {
-                            return false;
-                        };
-                        if editor.is_composing() {
-                            return false;
-                        }
-                        let changed = editor.caret != offset
-                            || editor.anchor != offset
-                            || editor.selection != Some((offset, offset));
-                        editor.caret = offset;
-                        editor.anchor = offset;
-                        editor.selection = Some((offset, offset));
-                        editor.history.break_run();
-                        if changed {
-                            state.mark_element_changed(focusable);
-                        }
-                        changed
-                    });
-                    if changed {
-                        // caret 落位先提交，让收尾的对账以它为基线；这次
-                        // 提交是否构成呈现变化由 turn 开始时的已提交影子
-                        // 判定，本地 caret 的移动本身不是证据。
-                        if let Some(key) = with_state(|state| state.tree_for_element(focusable)) {
-                            with_state(|state| state.commit_tree_revision(key));
-                        }
-                    }
-                }
-            }
-            if let Some(result) = finalize {
-                // 收尾恰好一次，且在 caret 之后：排队 Intent 在 caret 落位后
-                // 才 drain，多树的其余失败也仍归属本 turn 的报告。
-                self.finish_focus_turn(&mut report, result, baseline);
-            } else {
-                self.finish_turn_plain(&mut report);
-            }
-            // 刷新已经运行并失败时 `refresh_tree_once` 仍提交焦点/caret
-            // 所在的树；刷新之前的失败（settle/fault）没有新快照，宿主的
-            // 已提交帧仍是旧的。提交之后才报错的收尾同样算这次提交。
-            // caret 只在 flush 成功时落位，失败路径没有额外的 caret 变化。
-            let turn_committed = with_state(|state| state.next_tree_revision) != revision_before;
-            let handler_wrote = with_state(State::write_witness) != writes_before;
-            // 同一收尾在任一树里发布的保留帧也是呈现变化；处理器写入是
-            // 等值提交的补充证据，只在本次 turn 确实提交过时计入。reveal
-            // 只取已提交帧：caret 落位已由上面的提交进入影子，本地 caret
-            // 的移动不另置位。
-            let diff = frames.diff_since(Some(tree));
-            if diff.moved || (turn_committed && handler_wrote) {
-                report.mark_changed();
-            }
-            report.merge_reveal(diff.reveal);
-            Ok(report)
-        })
-    }
-
     /// 一个 keydown turn：capture → closest 普通 handler → bubble → L4 默认。
     pub(super) fn dispatch_keydown_intent(
         &mut self,
@@ -942,7 +893,7 @@ impl Runtime {
         code: Code,
         modifiers: Modifiers,
         repeat: bool,
-        caret: Option<usize>,
+        hint: TextKeyHint,
     ) -> Result<TurnReport, DispatchError> {
         let state = self.state.clone();
         context::install(&state, || {
@@ -969,7 +920,7 @@ impl Runtime {
                             modifiers,
                             repeat,
                             target,
-                            caret,
+                            hint,
                         )?;
                         (report, Some(frame))
                     }
@@ -1010,7 +961,7 @@ impl Runtime {
                             modifiers,
                             repeat,
                             event_target,
-                            caret,
+                            hint,
                         )?;
                         (report, Some(frame))
                     }
@@ -1042,7 +993,7 @@ impl Runtime {
         modifiers: Modifiers,
         repeat: bool,
         target: EventTarget,
-        caret: Option<usize>,
+        hint: TextKeyHint,
     ) -> Result<(TurnReport, RoutedKeyFrame), DispatchError> {
         // 禁用子树整次不派发：capture、target、bubble 与 L4 默认都属于派发。
         // 节点目标与窗口目标共用 `hit`（窗口目标是呈现焦点），同一规则优先于
@@ -1207,7 +1158,7 @@ impl Runtime {
                 turn_finalized = finalized;
             } else {
                 turn_finalized =
-                    self.apply_key_default(hit, window, key, modifiers, caret, &mut report)?;
+                    self.apply_key_default(hit, window, key, modifiers, hint, &mut report)?;
             }
         }
         report.extend_outcome(key_event.is_consumed(), key_event.prevents_default());
@@ -1392,7 +1343,7 @@ impl Runtime {
         window: Option<WindowCtx>,
         key: Key,
         modifiers: Modifiers,
-        caret: Option<usize>,
+        hint: TextKeyHint,
         report: &mut TurnReport,
     ) -> Result<bool, DispatchError> {
         // 模态作用域阻止窗口级滚动：PageUp/PageDown/Home/End 在非文本
@@ -1470,9 +1421,9 @@ impl Runtime {
                 }
                 let id = with_state(|state| state.elements[element].id);
                 let (edited, finalized) = if key == Key::Backspace {
-                    self.backspace_node_inner(id, false)?
+                    self.backspace_node_inner(id, false, hint.word())?
                 } else {
-                    self.delete_forward_node_inner(id, false)?
+                    self.delete_forward_node_inner(id, false, hint.word())?
                 };
                 // 归约器没有可删除内容时不派发、也不提交；`changed` 只来自
                 // 这次编辑实际提交的 revision（`absorb` 会合并它）。
@@ -1490,7 +1441,7 @@ impl Runtime {
                 let Some(element) = hit else {
                     return Ok(false);
                 };
-                self.text_caret_default(element, key, modifiers, caret)?;
+                self.text_caret_default(element, key, modifiers, hint)?;
             }
             _ => {}
         }

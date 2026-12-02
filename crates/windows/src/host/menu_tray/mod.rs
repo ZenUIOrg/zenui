@@ -9,6 +9,7 @@ use super::*;
 
 use crate::host::input::pointer_modifiers;
 use crate::host_id::to_anchor;
+use zenui_presentation::SnapshotElement;
 
 use self::menus::{MenuError, NativeAccelerator, NativeMenu};
 use self::tray::NativeTrayPresenter;
@@ -59,6 +60,7 @@ enum NodeContextMenuDispatch {
     NotAttempted,
     /// 事件已派发；报告决定请求与回退，键盘锚点来自目标几何。
     Dispatched {
+        target: NodeId,
         anchor: Option<(i32, i32)>,
         report: ContextMenuReport,
     },
@@ -418,7 +420,12 @@ impl Host {
         let outcome = self.with_window(key, |host, window| {
             host.dispatch_node_context_menu(window, invocation)
         })?;
-        let NodeContextMenuDispatch::Dispatched { anchor, report } = outcome else {
+        let NodeContextMenuDispatch::Dispatched {
+            target,
+            anchor,
+            report,
+        } = outcome
+        else {
             return Ok(self.window_fallback_plan(ctx, hwnd, invocation));
         };
         // 处理器可以排队隐藏或关闭；结算之后的窗口状态才决定请求是否仍可展示。
@@ -451,6 +458,24 @@ impl Host {
                     None
                 }
             });
+        }
+        // 文本输入没有自己的 contextmenu 处理器时提供内建编辑菜单入口：
+        // 用户注册的处理器（包括请求节点菜单）优先，未处理才回退到内建
+        // 菜单；内建菜单也先于窗口级回退菜单。
+        if !report.handled()
+            && let Ok(menu) = self.runtime.text_menu(target)
+        {
+            let anchor = match invocation {
+                ContextMenuInvocation::Pointer { x, y } => (x, y),
+                ContextMenuInvocation::Keyboard => {
+                    anchor.unwrap_or_else(|| invocation.fallback_point(hwnd))
+                }
+            };
+            return Ok(Some(ContextMenuPlan::Node {
+                target,
+                anchor,
+                menu,
+            }));
         }
         if report.allows_window_fallback() {
             Ok(self.window_fallback_plan(ctx, hwnd, invocation))
@@ -521,7 +546,11 @@ impl Host {
                 let reveal = report.report().reveal().needs_reveal();
                 window.reveal_requested |= reveal;
                 window.paint_requested |= report.report().changed() || reveal;
-                Ok(NodeContextMenuDispatch::Dispatched { anchor, report })
+                Ok(NodeContextMenuDispatch::Dispatched {
+                    target,
+                    anchor,
+                    report,
+                })
             }
             // 目标在派发前失效是正常竞态：不展示节点菜单，回退由目录声明决定。
             Err(
@@ -577,7 +606,85 @@ impl Host {
         if !self.runtime.window_accepts_input(window) {
             return Ok(());
         }
+        // 内建文本菜单的 id 是保留前缀；撤销/重做/全选回到运行时编辑
+        // 原语，剪切/复制/粘贴仍走宿主剪贴板能力。应用注册的处理器
+        // 不能占用这些 id（文档声明为保留），因此不需要先查命令表。
+        if let Some(target) = target
+            && let Some(command) = TextMenuCommand::from_id(id)
+        {
+            return self.finish_text_menu_command(window, target, command);
+        }
         self.dispatch_menu_command_on(window, id, CommandSource::ContextMenu, target)
+    }
+
+    /// 结算一次内建文本菜单选择。
+    ///
+    /// 剪贴板命令与 Ctrl+C/X/V 共用同一组实现：复制只读已提交选区，剪切
+    /// 在 provider 成功后才删除，粘贴经过同一份控制字符过滤。撤销/重做/
+    /// 全选回到运行时编辑原语。目标在菜单打开期间卸载时静默丢弃。
+    fn finish_text_menu_command(
+        &mut self,
+        window: WindowCtx,
+        target: NodeId,
+        command: TextMenuCommand,
+    ) -> Result<(), HostError> {
+        let snapshot = self
+            .runtime
+            .presentation_of(window)
+            .map_err(HostError::Snapshot)?;
+        let mut reveal = false;
+        let mut paint = false;
+        match command {
+            TextMenuCommand::Copy => self.copy_selection(&snapshot, target),
+            TextMenuCommand::Cut => {
+                if self.write_selection(&snapshot, target) {
+                    let report = self.runtime.backspace_node(target);
+                    reveal = report
+                        .as_ref()
+                        .is_ok_and(|report| report.reveal().needs_reveal());
+                    self.surface_turn_report(Some(window.key()), &report);
+                    ignore_expected_dispatch(report)?;
+                    paint = true;
+                }
+            }
+            TextMenuCommand::Paste => {
+                let Some(text) = self.read_clipboard_text() else {
+                    return Ok(());
+                };
+                let multiline = snapshot
+                    .node(target)
+                    .is_some_and(SnapshotElement::multiline);
+                let filtered = if multiline {
+                    crate::host::clipboard::multiline_text(&text)
+                } else {
+                    crate::host::clipboard::single_line_text(&text)
+                };
+                if filtered.is_empty() {
+                    return Ok(());
+                }
+                let report = self.runtime.type_text_node(target, &filtered);
+                reveal = report
+                    .as_ref()
+                    .is_ok_and(|report| report.reveal().needs_reveal());
+                self.surface_turn_report(Some(window.key()), &report);
+                ignore_expected_dispatch(report)?;
+                paint = true;
+            }
+            TextMenuCommand::Undo | TextMenuCommand::Redo | TextMenuCommand::SelectAll => {
+                let report = self.runtime.text_menu_command(target, command);
+                reveal = report
+                    .as_ref()
+                    .is_ok_and(|report| report.reveal().needs_reveal());
+                self.surface_turn_report(Some(window.key()), &report);
+                ignore_expected_dispatch(report)?;
+                paint = true;
+            }
+        }
+        if let Some(entry) = self.windows.get_mut(window.key()) {
+            entry.reveal_requested |= reveal;
+            entry.paint_requested |= paint;
+        }
+        Ok(())
     }
 
     /// 派发窗口级菜单命令；窗口状态的竞态是正常交互结果，其余错误交给消息循环。

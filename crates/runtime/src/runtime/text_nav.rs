@@ -20,7 +20,7 @@ impl State {
         key: Key,
         shift: bool,
         control: bool,
-        caret_hint: Option<usize>,
+        hint: TextKeyHint,
     ) -> bool {
         let LocalState::TextInput(editor) = self.element_local_mut(element) else {
             return false;
@@ -37,7 +37,7 @@ impl State {
         // 单行端点不需要几何。
         let line_target = match key {
             Key::Home => Some(if multiline && !control {
-                match caret_hint {
+                match hint.caret() {
                     Some(target) => target.min(length),
                     None => return false,
                 }
@@ -45,7 +45,7 @@ impl State {
                 0
             }),
             Key::End => Some(if multiline && !control {
-                match caret_hint {
+                match hint.caret() {
                     Some(target) => target.min(length),
                     None => return false,
                 }
@@ -53,7 +53,7 @@ impl State {
                 length
             }),
             Key::ArrowUp | Key::ArrowDown | Key::PageUp | Key::PageDown if multiline => {
-                match caret_hint {
+                match hint.caret() {
                     Some(target) => Some(target.min(length)),
                     None => return false,
                 }
@@ -76,7 +76,15 @@ impl State {
                 Key::ArrowLeft => match (shift, selection) {
                     (false, Some((start, _))) => (start, start, None),
                     _ => {
-                        let next = caret.saturating_sub(1);
+                        // Ctrl 的词目标由宿主按已提交场景的分词语料给出；
+                        // 没有提示时退回一个 grapheme，不切开代理对或 ZWJ。
+                        let next = if control {
+                            hint.caret()
+                                .map(|target| target.min(length))
+                                .unwrap_or_else(|| text_edit::grapheme_before(&editor.value, caret))
+                        } else {
+                            text_edit::grapheme_before(&editor.value, caret)
+                        };
                         if shift {
                             (next, anchor, Some((anchor.min(next), anchor.max(next))))
                         } else {
@@ -87,7 +95,13 @@ impl State {
                 Key::ArrowRight => match (shift, selection) {
                     (false, Some((_, end))) => (end, end, None),
                     _ => {
-                        let next = (caret + 1).min(length);
+                        let next = if control {
+                            hint.caret()
+                                .map(|target| target.min(length))
+                                .unwrap_or_else(|| text_edit::grapheme_after(&editor.value, caret))
+                        } else {
+                            text_edit::grapheme_after(&editor.value, caret)
+                        };
                         if shift {
                             (next, anchor, Some((anchor.min(next), anchor.max(next))))
                         } else {
@@ -168,7 +182,7 @@ impl Runtime {
         element: usize,
         key: Key,
         modifiers: Modifiers,
-        caret: Option<usize>,
+        hint: TextKeyHint,
     ) -> Result<(), DispatchError> {
         if with_state(|state| state.element_tag(element)) != "text-input"
             || with_state(|state| state.element_effectively_disabled(element))
@@ -176,7 +190,7 @@ impl Runtime {
             return Ok(());
         }
         if with_state(|state| {
-            state.move_text_caret(element, key, modifiers.shift(), modifiers.control(), caret)
+            state.move_text_caret(element, key, modifiers.shift(), modifiers.control(), hint)
         }) {
             with_state(|state| state.mark_element_changed(element));
         }

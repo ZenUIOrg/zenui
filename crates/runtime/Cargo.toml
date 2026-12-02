@@ -14,6 +14,7 @@ zenui-core.workspace = true
 zenui-presentation.workspace = true
 zenui-style.workspace = true
 zenui-view.workspace = true
+unicode-segmentation.workspace = true
 
 [dev-dependencies]
 zenui-macro.workspace = true

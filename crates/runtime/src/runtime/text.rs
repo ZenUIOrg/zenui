@@ -392,26 +392,32 @@ impl Runtime {
     /// 删除 selection，或 caret 前一个字符；没有可删除内容时是不派发事件的无操作。
     pub fn backspace_node(&mut self, node: NodeId) -> Result<TurnReport, DispatchError> {
         let _turn = self.begin_direct_turn()?;
-        self.backspace_node_inner(node, true)
+        self.backspace_node_inner(node, true, None)
             .map(|(report, _)| report)
     }
 
     /// Backspace 默认在 Event 阶段复用；重入门禁由外层原语负责。只有公开
     /// 原语在收尾后 drain 排队 Intent，routed keydown 的默认把 drain 留给
     /// 外层 keydown turn。返回值附带本次编辑是否已经运行 turn 收尾。
+    ///
+    /// `word` 是宿主算好的词级删除区间；有非空 selection 时仍先删除选区，
+    /// 没有区间时按一个 grapheme 删除。
     pub(super) fn backspace_node_inner(
         &mut self,
         node: NodeId,
         drain_intents: bool,
+        word: Option<(usize, usize)>,
     ) -> Result<(TurnReport, bool), DispatchError> {
         let state = self.state.clone();
         context::install(&state, || {
             let element = with_state(|state| state.element_for_node(node))?;
+            let edit = with_state(|state| word_delete_edit(state.element_local(element), word))
+                .unwrap_or(Edit::Backspace);
             self.apply_text_edit(
                 node,
                 element,
                 NodeOperation::Backspace,
-                Edit::Backspace,
+                edit,
                 EventSource::Keyboard,
                 drain_intents,
             )
@@ -421,26 +427,31 @@ impl Runtime {
     /// 删除 selection，或 caret 后一个字符；没有可删除内容时是不派发事件的无操作。
     pub fn delete_forward_node(&mut self, node: NodeId) -> Result<TurnReport, DispatchError> {
         let _turn = self.begin_direct_turn()?;
-        self.delete_forward_node_inner(node, true)
+        self.delete_forward_node_inner(node, true, None)
             .map(|(report, _)| report)
     }
 
     /// Delete 默认在 Event 阶段复用；重入门禁由外层原语负责。只有公开
     /// 原语在收尾后 drain 排队 Intent，routed keydown 的默认把 drain 留给
     /// 外层 keydown turn。返回值附带本次编辑是否已经运行 turn 收尾。
+    ///
+    /// `word` 是宿主算好的词级删除区间；有非空 selection 时仍先删除选区。
     pub(super) fn delete_forward_node_inner(
         &mut self,
         node: NodeId,
         drain_intents: bool,
+        word: Option<(usize, usize)>,
     ) -> Result<(TurnReport, bool), DispatchError> {
         let state = self.state.clone();
         context::install(&state, || {
             let element = with_state(|state| state.element_for_node(node))?;
+            let edit = with_state(|state| word_delete_edit(state.element_local(element), word))
+                .unwrap_or(Edit::DeleteForward);
             self.apply_text_edit(
                 node,
                 element,
                 NodeOperation::DeleteForward,
-                Edit::DeleteForward,
+                edit,
                 EventSource::Keyboard,
                 drain_intents,
             )
@@ -579,7 +590,9 @@ impl Runtime {
                     _ => EditKind::Boundary,
                 }
             }
-            Edit::Replace(_) | Edit::Backspace | Edit::DeleteForward => EditKind::Boundary,
+            Edit::Replace(_) | Edit::Backspace | Edit::DeleteForward | Edit::DeleteRange(_, _) => {
+                EditKind::Boundary
+            }
         };
         let Some(outcome) = text_edit::apply(&before.value, caret, selection, edit, config) else {
             // 归约器判定为无操作：本地帧与已提交帧都不动，不请求显露。
@@ -1388,6 +1401,19 @@ impl Runtime {
     }
 }
 
+/// 词级删除把宿主给的区间变成一次编辑；有非空 selection 时返回 `None`，
+/// 让调用方继续使用普通的 Backspace/DeleteForward（先删除选区）。
+fn word_delete_edit(local: &LocalState, word: Option<(usize, usize)>) -> Option<Edit<'static>> {
+    let LocalState::TextInput(editor) = local else {
+        return None;
+    };
+    if editor.selection.is_some_and(|(start, end)| start != end) {
+        return None;
+    }
+    let (start, end) = word?;
+    (start < end).then_some(Edit::DeleteRange(start, end))
+}
+
 pub(super) fn text_length(local: &LocalState) -> usize {
     match local {
         LocalState::TextInput(editor) => editor.value.chars().count(),
@@ -1761,6 +1787,16 @@ impl TextEntry {
 }
 
 impl TextHistory {
+    /// 是否有可撤销的已提交编辑。
+    pub(super) fn can_undo(&self) -> bool {
+        !self.undo.is_empty()
+    }
+
+    /// 是否有可重做的已撤销编辑。
+    pub(super) fn can_redo(&self) -> bool {
+        !self.redo.is_empty()
+    }
+
     pub(super) fn clear(&mut self) {
         self.undo.clear();
         self.redo.clear();

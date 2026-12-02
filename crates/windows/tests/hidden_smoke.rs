@@ -3884,3 +3884,209 @@ fn a_popup_opens_on_a_pointer_click_and_escape_restores_focus() {
         "Escape dismisses the popup and restores focus to the trigger"
     );
 }
+
+/// 词/行选择探针窗口：一个把值固定为短句的文本输入。
+#[component]
+fn WordProbe() -> MountResult<MountPlan> {
+    view! {
+        <view>
+            <text-input
+                aria:label="words"
+                value={once(String::from("alpha beta 你好世界"))}
+            />
+        </view>
+    }
+}
+
+fn open_word_probe_host() -> Host {
+    let mut runtime = zenui::Runtime::new();
+    runtime
+        .declare_windows(|catalog| {
+            catalog.window(
+                zenui::WindowSpec::new(MAIN).primary().sized(420, 160),
+                |_| {
+                    view! { <WordProbe /> }
+                },
+            )?;
+            Ok(())
+        })
+        .expect("declare the word probe window");
+    let mut host = Host::open(runtime, HostConfig::hidden()).expect("open the word probe host");
+    host.render().expect("render the word probe");
+    host
+}
+
+fn words_node(host: &Host) -> NodeId {
+    host.presentation(MAIN)
+        .expect("window snapshot")
+        .find_label("words")
+        .expect("the words input")
+        .id()
+}
+
+fn word_edit(host: &Host, node: NodeId) -> (usize, Option<(usize, usize)>) {
+    let snapshot = host.presentation(MAIN).expect("window snapshot");
+    let edit = snapshot
+        .node(node)
+        .expect("the words input")
+        .edit()
+        .expect("edit state");
+    (edit.caret(), edit.selection())
+}
+
+fn point_at_value(host: &Host, node: NodeId, offset: usize) -> (Point, f32) {
+    let scene = host.scene(MAIN).expect("a rendered scene");
+    let caret = scene
+        .node(node)
+        .expect("the words input")
+        .caret_at_value(offset)
+        .expect("caret geometry");
+    (
+        Point::new(caret.x + 1.0, caret.y + caret.height / 2.0),
+        scene.viewport().scale(),
+    )
+}
+
+#[test]
+fn double_click_selects_the_word_triple_click_the_line_and_uia_sees_it() {
+    let mut host = open_word_probe_host();
+    let node = words_node(&host);
+    let (point, scale) = point_at_value(&host, node, 2);
+
+    post_click(&host, point, scale);
+    host.pump().expect("process the first click");
+    assert_eq!(word_edit(&host, node).1, Some((2, 2)));
+
+    post_click(&host, point, scale);
+    host.pump().expect("process the double click");
+    assert_eq!(
+        word_edit(&host, node),
+        (5, Some((0, 5))),
+        "double-click selects the Latin word under the pointer"
+    );
+    let tree = host.accessibility_tree(MAIN).expect("accessibility tree");
+    let accessible = tree.find_name("words").expect("the words input");
+    assert_eq!(
+        accessible
+            .text_geometry()
+            .expect("text geometry")
+            .selection(),
+        Some((0, 5)),
+        "the UIA text range exposes the same selection"
+    );
+
+    post_click(&host, point, scale);
+    host.pump().expect("process the triple click");
+    assert_eq!(
+        word_edit(&host, node),
+        (15, Some((0, 15))),
+        "triple-click selects the whole visual line"
+    );
+
+    post_close(&host);
+    host.run().expect("process the close");
+}
+
+#[test]
+fn double_click_uses_the_dictionary_word_boundaries_for_cjk() {
+    let mut host = open_word_probe_host();
+    let node = words_node(&host);
+    // “你好世界”从 11 开始；点在“好”上，词边界把两个词分开。
+    let (point, scale) = point_at_value(&host, node, 12);
+
+    post_click(&host, point, scale);
+    host.pump().expect("process the first click");
+    post_click(&host, point, scale);
+    host.pump().expect("process the double click");
+    assert_eq!(
+        word_edit(&host, node).1,
+        Some((11, 13)),
+        "double-click selects 你好, not the whole CJK run"
+    );
+
+    post_close(&host);
+    host.run().expect("process the close");
+}
+
+/// 多行拖选探针：两行高、但内容远超可见高度，拖到盒子下方需要显露滚动。
+#[component]
+fn LineDragProbe() -> MountResult<MountPlan> {
+    view! {
+        <view>
+            <text-input
+                aria:label="lines"
+                multiline={true}
+                rows={2}
+                class="max-h-16"
+                value={once(String::from("one\ntwo\nthree\nfour\nfive\nsix\nseven\neight"))}
+            />
+        </view>
+    }
+}
+
+fn open_line_drag_host() -> Host {
+    let mut runtime = zenui::Runtime::new();
+    runtime
+        .declare_windows(|catalog| {
+            catalog.window(
+                zenui::WindowSpec::new(MAIN).primary().sized(320, 200),
+                |_| {
+                    view! { <LineDragProbe /> }
+                },
+            )?;
+            Ok(())
+        })
+        .expect("declare the line drag window");
+    let mut host = Host::open(runtime, HostConfig::hidden()).expect("open the line drag host");
+    host.render().expect("render the line drag");
+    host
+}
+
+#[test]
+fn dragging_a_multiline_selection_below_the_box_scrolls_to_reveal_it() {
+    let mut host = open_line_drag_host();
+    let node = host
+        .presentation(MAIN)
+        .expect("window snapshot")
+        .find_label("lines")
+        .expect("the lines input")
+        .id();
+    let (point, scale) = point_at_value(&host, node, 1);
+    post_down(&host, point, scale);
+    host.pump().expect("process the press");
+
+    let rect = host
+        .scene(MAIN)
+        .expect("scene")
+        .node(node)
+        .expect("the lines input")
+        .rect();
+    let below = Point::new(rect.x + 8.0, rect.y + rect.height + 40.0);
+    post_move(&host, below, scale);
+    host.pump().expect("process the drag below the box");
+    post_up(&host, below, scale);
+    host.pump().expect("process the release");
+    // 隐藏窗口不呈现：显式重建一次场景，让待决显露按拖选终点滚动内部容器。
+    host.render().expect("render the dragged selection");
+
+    let (_, selection) = word_edit(&host, node);
+    let selection = selection.expect("the drag selected text");
+    assert!(
+        selection.1 > 1,
+        "the selection extends beyond the first line"
+    );
+    let offset = host
+        .scene(MAIN)
+        .expect("scene")
+        .scroll_container(Some(node))
+        .expect("the editor's internal scroll container")
+        .offset()
+        .y();
+    assert!(
+        offset > 0,
+        "dragging below the box reveals the drag end inside the editor: {offset}"
+    );
+
+    post_close(&host);
+    host.run().expect("process the close");
+}

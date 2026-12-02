@@ -30,6 +30,78 @@ pub(crate) enum Edit<'a> {
     Replace(&'a str),
     Backspace,
     DeleteForward,
+    /// 删除一段字符区间（词级删除）；端点按字符夹取。
+    DeleteRange(usize, usize),
+}
+
+/// 一次 grapheme 边界；字符偏移，半开区间。
+type Grapheme = (usize, usize);
+
+/// 值文本的 grapheme 边界，按字符偏移给出。
+fn graphemes(value: &str) -> Vec<Grapheme> {
+    use unicode_segmentation::UnicodeSegmentation;
+    let mut ranges = Vec::new();
+    let mut start = 0;
+    for grapheme in value.graphemes(true) {
+        let end = start + grapheme.chars().count();
+        ranges.push((start, end));
+        start = end;
+    }
+    ranges
+}
+
+/// `offset` 之前最近的 grapheme 起点；没有更早的边界时返回原本位置。
+pub(crate) fn grapheme_before(value: &str, offset: usize) -> usize {
+    let offset = offset.min(value.chars().count());
+    graphemes(value)
+        .into_iter()
+        .map(|(start, _)| start)
+        .take_while(|start| *start < offset)
+        .last()
+        .unwrap_or(offset)
+}
+
+/// `offset` 之后最近的 grapheme 终点；没有更晚的边界时返回文本长度。
+pub(crate) fn grapheme_after(value: &str, offset: usize) -> usize {
+    let length = value.chars().count();
+    let offset = offset.min(length);
+    graphemes(value)
+        .into_iter()
+        .map(|(_, end)| end)
+        .find(|end| *end > offset)
+        .unwrap_or(length)
+}
+
+/// 删除 caret 前一个 grapheme 的区间；caret 在区间内部时删除整个区间。
+///
+/// 偏移始终按字符计；代理对、组合字符与 ZWJ emoji 不会被拆开。
+fn grapheme_delete_before(value: &str, offset: usize) -> Option<Grapheme> {
+    let offset = offset.min(value.chars().count());
+    if offset == 0 {
+        return None;
+    }
+    let ranges = graphemes(value);
+    if let Some((start, end)) = ranges
+        .iter()
+        .rev()
+        .find(|(start, end)| *start < offset && offset <= *end)
+    {
+        return Some((*start, *end));
+    }
+    ranges.iter().rev().find(|(_, end)| *end <= offset).copied()
+}
+
+/// 删除 caret 后一个 grapheme 的区间；caret 在区间内部时删除整个区间。
+fn grapheme_delete_after(value: &str, offset: usize) -> Option<Grapheme> {
+    let length = value.chars().count();
+    let offset = offset.min(length);
+    if offset >= length {
+        return None;
+    }
+    let ranges = graphemes(value);
+    ranges
+        .into_iter()
+        .find(|(start, end)| *start <= offset && offset < *end)
 }
 
 /// caret / selection 的移动；不改变文本。
@@ -172,7 +244,7 @@ pub(crate) fn apply(
             let (start, end) = if start != end {
                 (start, end)
             } else {
-                (start.checked_sub(1)?, start)
+                grapheme_delete_before(value, start)?
             };
             let (value, caret) = replace_range(value, start, end, "");
             Some(EditOutcome { value, caret })
@@ -180,12 +252,18 @@ pub(crate) fn apply(
         Edit::DeleteForward => {
             let (start, end) = if start != end {
                 (start, end)
-            } else if start < length {
-                (start, start + 1)
             } else {
-                return None;
+                grapheme_delete_after(value, start)?
             };
             let (value, caret) = replace_range(value, start, end, "");
+            Some(EditOutcome { value, caret })
+        }
+        Edit::DeleteRange(range_start, range_end) => {
+            let (range_start, range_end) = normalized_range(range_start, range_end, length);
+            if range_start == range_end {
+                return None;
+            }
+            let (value, caret) = replace_range(value, range_start, range_end, "");
             Some(EditOutcome { value, caret })
         }
     }

@@ -2552,6 +2552,7 @@ dependencies = [
 name = "zenui-runtime"
 version = "0.1.0"
 dependencies = [
+ "unicode-segmentation",
  "zenui-core",
  "zenui-macro",
  "zenui-presentation",

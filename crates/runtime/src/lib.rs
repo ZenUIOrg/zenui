@@ -44,7 +44,7 @@ pub use file_dialog::{
 };
 pub use menu::{
     CommandError, CommandEvent, CommandSource, MenuCommand, MenuCommandState, MenuItem,
-    MenuShortcut, MenuSpec, MenuStateError, ShortcutError, ShortcutKey, Submenu,
+    MenuShortcut, MenuSpec, MenuStateError, ShortcutError, ShortcutKey, Submenu, TextMenuCommand,
 };
 pub use owner::{CreationError, MountCx, Owner, mount_cx};
 pub use roving::{
@@ -54,8 +54,8 @@ pub use runtime::{
     ChangeSubject, ContextMenuError, ContextMenuReport, EventSource, EventTarget, FocusInfo,
     GestureSettings, Intent, IntentPayload, LongPressMenuRequest, MemoryReport, Modifiers,
     NON_WINDOWED_FOR_WARN_ROWS, NodeContextMenuRequest, PointerSettings, ReactiveError,
-    RefreshReport, RowWindow, Runtime, RuntimeDiagnostic, StorageReport, TurnBudget, TurnError,
-    TurnOutcome, TurnReport,
+    RefreshReport, RowWindow, Runtime, RuntimeDiagnostic, StorageReport, TextKeyHint,
+    TextPressHint, TurnBudget, TurnError, TurnOutcome, TurnReport,
 };
 pub use session::{SessionCtx, SessionError, SessionPolicy};
 pub use signal::{
@@ -117,11 +117,12 @@ pub mod prelude {
         PointerSettings, PointerType, ReactiveError, ReactiveValue, Read, ReadFault, ReadValue,
         Rect, RefreshReport, RowField, RowStoreField, RowView, RowWindow, Runtime, ScrollRequest,
         SessionCtx, SessionError, SessionPolicy, ShortcutError, ShortcutKey, Signal, StorageReport,
-        Store, Submenu, SubmitEvent, Task, TaskError, TaskScope, TaskStatus, TaskToken, TodoId,
-        TodoRow, Transaction, TrayError, TraySpec, TurnBudget, TurnError, TurnOutcome, TurnReport,
-        WheelDelta, WheelEvent, WheelInput, WindowCatalog, WindowCtx, WindowError, WindowInfo,
-        WindowRole, WindowSpec, WindowTarget, WriteError, WriteOp, element_ref, element_ref_in,
-        memo, memo_in, mount_cx, on_cleanup, once, signal, signal_in,
+        Store, Submenu, SubmitEvent, Task, TaskError, TaskScope, TaskStatus, TaskToken,
+        TextKeyHint, TextMenuCommand, TextPressHint, TodoId, TodoRow, Transaction, TrayError,
+        TraySpec, TurnBudget, TurnError, TurnOutcome, TurnReport, WheelDelta, WheelEvent,
+        WheelInput, WindowCatalog, WindowCtx, WindowError, WindowInfo, WindowRole, WindowSpec,
+        WindowTarget, WriteError, WriteOp, element_ref, element_ref_in, memo, memo_in, mount_cx,
+        on_cleanup, once, signal, signal_in,
     };
     #[cfg(test)]
     pub use crate::{component, view};

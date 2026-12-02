@@ -813,3 +813,226 @@ fn a_hidden_host_still_dispatches_the_node_menu_through_the_fake_presenter() {
     assert_eq!(records.borrow().len(), 1);
     assert_eq!(runs.borrow().len(), 1);
 }
+
+/// 无 contextmenu 处理器的文本输入：右键应打开内建编辑菜单而不是窗口回退。
+#[component]
+fn EditableNote() -> MountResult<MountPlan> {
+    let text = signal(String::from("alpha beta"));
+    view! {
+        <view>
+            <text-input
+                aria:label="words"
+                value={text}
+                on:input={move |next: String| text.set(next)}
+            />
+        </view>
+    }
+}
+
+type SharedClipboard = Rc<RefCell<Option<String>>>;
+
+struct TextClipboard(SharedClipboard);
+
+impl ClipboardProvider for TextClipboard {
+    fn read_text(&mut self) -> Result<Option<String>, zenui_host::ClipboardError> {
+        Ok(self.0.borrow().clone())
+    }
+
+    fn write_text(&mut self, text: &str) -> Result<(), zenui_host::ClipboardError> {
+        *self.0.borrow_mut() = Some(text.to_owned());
+        Ok(())
+    }
+}
+
+fn open_text_menu_host(result: Option<&'static str>) -> (NodeMenuHarness, SharedClipboard) {
+    let mut runtime = Runtime::new();
+    runtime
+        .declare_windows(|catalog| {
+            catalog.window(WindowSpec::new(MAIN).primary(), |window| {
+                window
+                    .on_command("edit.copy", |_| {})
+                    .expect("register the fallback command");
+                view! { <EditableNote /> }
+            })?;
+            // 窗口级回退存在，但文本输入的内建菜单应优先。
+            catalog.context_menu(MAIN, window_menu())?;
+            Ok(())
+        })
+        .expect("declare the text menu host");
+    let mut host = Host::open(runtime, HostConfig::hidden()).expect("open the text menu host");
+    host.render().expect("render the text menu host");
+    let clipboard: SharedClipboard = Rc::new(RefCell::new(None));
+    host.set_clipboard_provider(TextClipboard(clipboard.clone()));
+    let records = Rc::new(RefCell::new(Vec::new()));
+    install_presenter(&mut host, records.clone(), result, false, None);
+    let runs = Rc::new(RefCell::new(Vec::new()));
+    (
+        NodeMenuHarness {
+            host,
+            records,
+            runs,
+        },
+        clipboard,
+    )
+}
+
+fn words_edit(host: &Host) -> (usize, Option<(usize, usize)>, String) {
+    let snapshot = host.presentation(MAIN).expect("snapshot");
+    let element = snapshot.find_label("words").expect("the words input");
+    let edit = element.edit().expect("edit state");
+    (
+        edit.caret(),
+        edit.selection(),
+        element.text_value().unwrap_or_default().to_owned(),
+    )
+}
+
+#[test]
+fn a_text_input_without_a_handler_gets_the_builtin_edit_menu() {
+    let (
+        NodeMenuHarness {
+            mut host, records, ..
+        },
+        _,
+    ) = open_text_menu_host(Some("zenui.text.select-all"));
+    let target = node_for(&host, MAIN, "words");
+    let point = label_center_screen(&host, MAIN, "words");
+
+    assert!(send_context_menu(&mut host, MAIN, Some(point)).is_none());
+
+    let records = records.borrow();
+    assert_eq!(records.len(), 1, "the built-in menu opens once");
+    assert_eq!(records[0].target, Some(target));
+    assert_eq!(
+        records[0]
+            .menu
+            .items()
+            .iter()
+            .filter_map(MenuItem::command_id)
+            .collect::<Vec<_>>(),
+        [
+            "zenui.text.undo",
+            "zenui.text.redo",
+            "zenui.text.cut",
+            "zenui.text.copy",
+            "zenui.text.paste",
+            "zenui.text.select-all",
+        ],
+        "the built-in edit menu replaces the window fallback"
+    );
+    drop(records);
+    assert_eq!(
+        words_edit(&host),
+        (10, Some((0, 10)), String::from("alpha beta")),
+        "select-all runs against the text input"
+    );
+}
+
+#[test]
+fn builtin_text_menu_copy_cut_and_paste_use_the_host_clipboard() {
+    // 复制：先建立选区，菜单返回 copy。
+    let (
+        NodeMenuHarness {
+            mut host, records, ..
+        },
+        clipboard,
+    ) = open_text_menu_host(Some("zenui.text.copy"));
+    let target = node_for(&host, MAIN, "words");
+    host.runtime
+        .set_selection_node(target, 0, 5)
+        .expect("select alpha");
+    host.render().expect("render the selection");
+    let point = label_center_screen(&host, MAIN, "words");
+    assert!(send_context_menu(&mut host, MAIN, Some(point)).is_none());
+    assert_eq!(
+        clipboard.borrow().as_deref(),
+        Some("alpha"),
+        "Copy writes the selection through the host provider"
+    );
+    assert_eq!(
+        words_edit(&host),
+        (5, Some((0, 5)), String::from("alpha beta")),
+        "copy never edits the input"
+    );
+    records.borrow_mut().clear();
+
+    // 剪切：provider 成功后按 Backspace 语义删除选区。
+    drop(host);
+    let (
+        NodeMenuHarness {
+            mut host, records, ..
+        },
+        clipboard,
+    ) = open_text_menu_host(Some("zenui.text.cut"));
+    let target = node_for(&host, MAIN, "words");
+    host.runtime
+        .set_caret_node(target, 5)
+        .expect("caret after alpha");
+    host.runtime
+        .set_selection_node(target, 0, 5)
+        .expect("select alpha");
+    host.render().expect("render the selection");
+    let point = label_center_screen(&host, MAIN, "words");
+    assert!(send_context_menu(&mut host, MAIN, Some(point)).is_none());
+    assert_eq!(clipboard.borrow().as_deref(), Some("alpha"));
+    assert_eq!(
+        words_edit(&host),
+        (0, None, String::from(" beta")),
+        "Cut deletes the committed selection after the write succeeds"
+    );
+    records.borrow_mut().clear();
+
+    // 粘贴：菜单命令读 provider 并插入到 caret。
+    let (
+        NodeMenuHarness {
+            mut host, records, ..
+        },
+        clipboard,
+    ) = open_text_menu_host(Some("zenui.text.paste"));
+    *clipboard.borrow_mut() = Some(String::from("X"));
+    let target = node_for(&host, MAIN, "words");
+    host.runtime
+        .set_selection_node(target, 0, 5)
+        .expect("select alpha");
+    host.render().expect("render the selection");
+    let point = label_center_screen(&host, MAIN, "words");
+    assert!(send_context_menu(&mut host, MAIN, Some(point)).is_none());
+    assert_eq!(
+        words_edit(&host),
+        (1, None, String::from("X beta")),
+        "Paste replaces the selection through the editor reducer"
+    );
+    records.borrow_mut().clear();
+
+    // 用户处理器优先：有 on:contextmenu 时不再提供内建菜单。
+    let mut runtime = Runtime::new();
+    runtime
+        .declare_windows(|catalog| {
+            catalog.window(WindowSpec::new(MAIN).primary(), |window| {
+                view! {
+                    <text-input
+                        aria:label="words"
+                        value={once(String::from("alpha beta"))}
+                        on:contextmenu={move |event: &mut ContextMenuEvent| {
+                            window
+                                .show_context_menu(event.target(), cell_menu())
+                                .expect("queue the input menu");
+                        }}
+                    />
+                }
+            })?;
+            Ok(())
+        })
+        .expect("declare the handler host");
+    let mut host = Host::open(runtime, HostConfig::hidden()).expect("open the handler host");
+    host.render().expect("render the handler host");
+    let records = Rc::new(RefCell::new(Vec::new()));
+    install_presenter(&mut host, records.clone(), None, false, None);
+    let point = label_center_screen(&host, MAIN, "words");
+    assert!(send_context_menu(&mut host, MAIN, Some(point)).is_none());
+    assert_eq!(
+        records.borrow()[0].menu,
+        cell_menu(),
+        "a user contextmenu handler keeps its own node menu"
+    );
+}

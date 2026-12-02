@@ -436,3 +436,79 @@ fn test_host_enforces_max_length_and_read_only() {
         Some("fixed")
     );
 }
+
+/// 词交互探针：一个包含拉丁与 CJK 词的输入，供真实场景几何驱动点击与按键。
+fn word_window(_: WindowCtx) -> MountResult<MountPlan> {
+    let value = signal(String::from("alpha beta 你好世界"));
+    view! {
+        <view>
+            <text-input
+                aria:label="Words"
+                value={value}
+                on:input={move |next: String| value.set(next)}
+            />
+        </view>
+    }
+}
+
+fn edit_state(
+    win: &mut zenui_test::TestWindow<'_>,
+    label: &str,
+) -> (usize, Option<(usize, usize)>) {
+    let snapshot = win.snapshot().expect("snapshot");
+    let edit = snapshot
+        .find_label(label)
+        .expect("the labelled input")
+        .edit()
+        .expect("edit state");
+    (edit.caret(), edit.selection())
+}
+
+#[test]
+fn test_host_word_navigation_multi_click_and_drag_use_the_scene() {
+    let mut app = TestApp::new();
+    app.declare_windows(|catalog| {
+        catalog.window(WindowSpec::new("main").primary(), word_window)?;
+        Ok(())
+    })
+    .expect("catalog");
+    let window = app.show("main").expect("show");
+    let mut win = app.window(window).expect("view");
+    win.focus("Words").expect("focus");
+
+    // 双击选词：caret 几何来自场景，词边界来自分词语料。
+    win.select("Words", 4, 4).expect("caret inside alpha");
+    let caret = win.scene_summary().expect("scene").caret.expect("caret");
+    let point_x = caret.x as f32 / 4.0 + 0.5;
+    let point_y = (caret.y + caret.height / 2) as f32 / 4.0;
+    win.click_at(point_x, point_y).expect("first click");
+    win.click_at(point_x, point_y).expect("double click");
+    assert_eq!(edit_state(&mut win, "Words").1, Some((0, 5)));
+
+    // Ctrl+Left 从词尾回到词首；Ctrl+Right 跨过空白落到下一个词尾。
+    win.key(Key::ArrowLeft, Modifiers::new(false, true, false, false))
+        .expect("ctrl left");
+    assert_eq!(edit_state(&mut win, "Words").0, 0);
+    win.key(Key::ArrowRight, Modifiers::new(false, true, false, false))
+        .expect("ctrl right");
+    assert_eq!(edit_state(&mut win, "Words").0, 5);
+
+    // CJK 词边界：从“世界”中间回到“你好”开头。
+    win.select("Words", 13, 13).expect("caret inside 世界");
+    win.key(Key::ArrowLeft, Modifiers::new(false, true, false, false))
+        .expect("ctrl left cjk");
+    assert_eq!(edit_state(&mut win, "Words").0, 11);
+    win.key(Key::ArrowRight, Modifiers::new(false, true, false, false))
+        .expect("ctrl right cjk");
+    assert_eq!(edit_state(&mut win, "Words").0, 13);
+
+    // Ctrl+Backspace 删除整个词。
+    win.select("Words", 5, 5).expect("caret at the word end");
+    win.key(Key::Backspace, Modifiers::new(false, true, false, false))
+        .expect("ctrl backspace");
+    assert_eq!(
+        win.value("Words").expect("value").as_deref(),
+        Some(" beta 你好世界")
+    );
+    assert_eq!(edit_state(&mut win, "Words").0, 0);
+}

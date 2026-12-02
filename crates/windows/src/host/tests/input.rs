@@ -1437,6 +1437,48 @@ fn ctrl_a_selects_all_and_shift_left_shrinks_from_the_right() {
 }
 
 #[test]
+fn ctrl_word_motion_and_deletion_use_the_committed_scene_segmentation() {
+    let mut host = open_host();
+    host.render().expect("render the editor");
+    host.runtime.focus("Edit Write tests").expect("focus");
+    let node = editor_node(&host);
+
+    // 文档 "Write tests"：词区间 [0,5) 与 [6,11)。
+    host.runtime.set_caret_node(node, 11).expect("caret at end");
+    with_main(&mut host, |host, window| {
+        host.key_down_with(window, VK_LEFT, false, true)
+    });
+    let edit = |host: &Host| {
+        let snapshot = host.runtime.presentation().expect("snapshot");
+        let edit = snapshot.node(node).expect("editor").edit().expect("edit");
+        (edit.caret(), edit.selection())
+    };
+    assert_eq!(edit(&host), (6, None), "Ctrl+Left enters the word");
+    with_main(&mut host, |host, window| {
+        host.key_down_with(window, VK_LEFT, false, true)
+    });
+    assert_eq!(edit(&host), (0, None), "Ctrl+Left reaches the start");
+
+    // Ctrl+Shift+Right 选到词尾；Ctrl+Backspace 从词尾删除整个词。
+    with_main(&mut host, |host, window| {
+        host.key_down_with(window, VK_RIGHT, true, true)
+    });
+    assert_eq!(
+        edit(&host),
+        (5, Some((0, 5))),
+        "Ctrl+Shift+Right extends by word"
+    );
+    host.runtime.set_caret_node(node, 11).expect("caret at end");
+    with_main(&mut host, |host, window| {
+        host.key_down_with(window, VK_BACK, false, true)
+    });
+    let snapshot = host.runtime.presentation().expect("snapshot");
+    let element = snapshot.node(node).expect("editor");
+    assert_eq!(element.text_value(), Some("Write "));
+    assert_eq!(element.edit().expect("edit").caret(), 6);
+}
+
+#[test]
 fn typing_replaces_the_selection() {
     let mut host = open_host();
     host.runtime.focus("Edit Write tests").expect("focus");

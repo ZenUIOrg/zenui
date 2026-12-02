@@ -37,6 +37,67 @@ pub enum CommandSource {
     Tray,
 }
 
+/// 文本编辑右键菜单的内建命令。
+///
+/// 宿主用 [`TextMenuCommand::from_id`] 识别
+/// [`Runtime::text_menu`](crate::Runtime::text_menu) 生成的菜单项；撤销、
+/// 重做与全选由 runtime 直接结算，剪切/复制/粘贴仍是宿主剪贴板能力。
+/// id 以 `zenui.text.` 为保留前缀，应用不应复用。
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum TextMenuCommand {
+    /// 撤销该输入最近一次已提交编辑。
+    Undo,
+    /// 重做该输入最近一次被撤销的编辑。
+    Redo,
+    /// 剪切当前 selection 到剪贴板。
+    Cut,
+    /// 复制当前 selection 到剪贴板。
+    Copy,
+    /// 用剪贴板文本替换 selection 或插入 caret。
+    Paste,
+    /// 选中该输入的全部文本。
+    SelectAll,
+}
+
+impl TextMenuCommand {
+    /// 菜单项的稳定命令 id。
+    pub const fn id(self) -> &'static str {
+        match self {
+            Self::Undo => "zenui.text.undo",
+            Self::Redo => "zenui.text.redo",
+            Self::Cut => "zenui.text.cut",
+            Self::Copy => "zenui.text.copy",
+            Self::Paste => "zenui.text.paste",
+            Self::SelectAll => "zenui.text.select-all",
+        }
+    }
+
+    /// 从 id 解析内建命令；未知 id 返回 `None`。
+    pub fn from_id(id: &str) -> Option<Self> {
+        match id {
+            "zenui.text.undo" => Some(Self::Undo),
+            "zenui.text.redo" => Some(Self::Redo),
+            "zenui.text.cut" => Some(Self::Cut),
+            "zenui.text.copy" => Some(Self::Copy),
+            "zenui.text.paste" => Some(Self::Paste),
+            "zenui.text.select-all" => Some(Self::SelectAll),
+            _ => None,
+        }
+    }
+
+    /// 菜单项标签；内建菜单不本地化，组件可以构建自己的菜单替换它。
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Undo => "Undo",
+            Self::Redo => "Redo",
+            Self::Cut => "Cut",
+            Self::Copy => "Copy",
+            Self::Paste => "Paste",
+            Self::SelectAll => "Select All",
+        }
+    }
+}
+
 /// 一次命令派发的负载：来源、可选目标节点与可选目标窗口。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct CommandEvent {
