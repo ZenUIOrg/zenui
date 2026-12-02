@@ -1307,9 +1307,8 @@ impl IRawElementProviderSimple_Impl for ZenProvider_Impl {
         if propertyid == UIA_IsDialogPropertyId {
             return Ok(bool_variant(node.is_dialog()));
         }
-        // WindowPattern 的读取属性同时按元素属性发布：本仓库的进程内 UIA
-        // client harness 取回 provider 的 pattern 接口会返回 E_NOINTERFACE，
-        // 但仍能读取这两个已提交语义。
+        // WindowPattern 的读取属性同时按元素属性发布：客户端无需取回 pattern
+        // 就能读取这两个已提交语义；写方法仍只由 WindowPattern 提供。
         if propertyid == UIA_WindowIsModalPropertyId {
             return Ok(bool_variant(node.is_dialog() && node.modal() == Some(true)));
         }
@@ -1371,9 +1370,8 @@ impl IRawElementProviderSimple_Impl for ZenProvider_Impl {
                 return Ok(bool_variant(range.read_only()));
             }
         }
-        // Grid/Table 的分量与行列位置同时按元素属性发布：进程内 client
-        // harness 取回 pattern 接口会返回 E_NOINTERFACE，但仍能读取这些
-        // 已提交结构；表头集合只在 pattern 方法里发布。
+        // Grid/Table 的分量与行列位置同时按元素属性发布：客户端无需取回
+        // pattern 就能读取这些已提交结构；表头集合只在 pattern 方法里发布。
         if let Some(grid) = node.grid {
             if propertyid == UIA_GridRowCountPropertyId {
                 return Ok(i32_variant(grid.row_count()));

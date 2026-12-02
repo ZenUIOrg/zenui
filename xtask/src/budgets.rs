@@ -91,7 +91,7 @@ pub const TEST_LAYERS: &[TestLayer] = &[
     TestLayer {
         name: "uia",
         limit: 2,
-        rationale: "UIA client 与 provider 契约分开；真实 Narrator/Inspect 验收不属于自动化目标。",
+        rationale: "进程内 UIA 客户端的树/属性/pattern/事件矩阵；provider 契约与 client 协议分开，真实 Narrator/Inspect 验收不属于自动化目标。",
     },
     TestLayer {
         name: "windows",

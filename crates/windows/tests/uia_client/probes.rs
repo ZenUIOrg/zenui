@@ -1,0 +1,157 @@
+//! 探针组件：只使用公共 `view!` 语义，让 harness 断言已提交的 provider 表面。
+//!
+//! 每个组件把处理器调用次数记录到 `&'static` 状态里；测试线程读取这些计数，
+//! 证明 pattern 动作恰好派发一次，而不是 provider 或客户端伪造状态。
+
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+use zenui_macro::{component, view};
+use zenui_runtime::prelude::*;
+
+/// Invoke/Toggle/Value/Selection 探针的共享状态。
+#[derive(Default)]
+pub struct PatternState {
+    pub clicks: AtomicUsize,
+    pub locked_clicks: AtomicUsize,
+    pub changes: AtomicUsize,
+    pub inputs: Mutex<Vec<String>>,
+}
+
+/// 事件探针的共享状态；`barrier` 只用于证明队列已排空。
+#[derive(Default)]
+pub struct EventState {
+    pub toggles: AtomicUsize,
+}
+
+#[component]
+pub fn PatternsProbe(state: &'static PatternState) -> MountResult<MountPlan> {
+    let checked = signal(false);
+    let value = signal(String::from("seed"));
+    let alpha = signal(true);
+    let beta = signal(false);
+    view! {
+        <view role="main">
+            <button aria:label="Act" on:click={move || {
+                state.clicks.fetch_add(1, Ordering::SeqCst);
+            }}>"Act"</button>
+            <button aria:label="Locked" disabled={true} on:click={move || {
+                state.locked_clicks.fetch_add(1, Ordering::SeqCst);
+            }}>"Locked"</button>
+            <checkbox
+                id="flag"
+                aria:label="Flag"
+                checked={checked}
+                on:change={move |next: bool| {
+                    state.changes.fetch_add(1, Ordering::SeqCst);
+                    checked.set(next);
+                }}
+            />
+            <text-input
+                id="note"
+                aria:label="Note"
+                value={value}
+                on:input={move |next: String| {
+                    state.inputs.lock().expect("inputs").push(next.clone());
+                    value.set(next);
+                }}
+            />
+            <text aria:label="Caption">"Caption"</text>
+            <view role="list" aria:label="Choices">
+                <view
+                    role="listitem"
+                    aria:label="Alpha"
+                    selected={alpha}
+                    on:change={move |next: bool| {
+                        alpha.set(next);
+                        if next {
+                            beta.set(false);
+                        }
+                    }}
+                />
+                <view
+                    role="listitem"
+                    aria:label="Beta"
+                    selected={beta}
+                    on:change={move |next: bool| {
+                        beta.set(next);
+                        if next {
+                            alpha.set(false);
+                        }
+                    }}
+                />
+            </view>
+        </view>
+    }
+}
+
+#[component]
+pub fn ScrollProbe() -> MountResult<MountPlan> {
+    view! {
+        <view role="main">
+            <view style:height={once(px(1000.0))}>
+                <view style:height={once(px(30.0))}>
+                    <text aria:label="Top row">"Top row"</text>
+                </view>
+                <view style:height={once(px(940.0))} />
+                <view style:height={once(px(30.0))}>
+                    <text aria:label="Bottom row">"Bottom row"</text>
+                </view>
+            </view>
+        </view>
+    }
+}
+
+#[component]
+pub fn EventsProbe(state: &'static EventState) -> MountResult<MountPlan> {
+    let visible = signal(false);
+    let flavor = signal(false);
+    let comment = signal(String::from("initial"));
+    let first = signal(true);
+    let second = signal(false);
+    view! {
+        <view role="main">
+            <button aria:label="Toggle child" on:click={move || {
+                state.toggles.fetch_add(1, Ordering::SeqCst);
+                visible.set(!visible.get());
+            }}>"Toggle child"</button>
+            <Show when={memo(move || visible.get())}>
+                <text aria:label="Ephemeral">"Ephemeral"</text>
+            </Show>
+            <checkbox
+                aria:label="Flavor"
+                checked={flavor}
+                on:change={move |next: bool| flavor.set(next)}
+            />
+            <text-input
+                aria:label="Comment"
+                value={comment}
+                on:input={move |next: String| comment.set(next)}
+            />
+            <view role="list" aria:label="Letters">
+                <view
+                    role="listitem"
+                    aria:label="First"
+                    selected={first}
+                    on:change={move |next: bool| {
+                        first.set(next);
+                        if next {
+                            second.set(false);
+                        }
+                    }}
+                />
+                <view
+                    role="listitem"
+                    aria:label="Second"
+                    selected={second}
+                    on:change={move |next: bool| {
+                        second.set(next);
+                        if next {
+                            first.set(false);
+                        }
+                    }}
+                />
+            </view>
+        </view>
+    }
+}
