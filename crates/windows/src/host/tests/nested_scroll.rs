@@ -503,3 +503,576 @@ fn rtl_horizontal_track_paging_and_drag_follow_the_mirrored_thumb() {
 fn key_default_blocked(report: &TurnReport) -> bool {
     report.outcome().consumed() || report.outcome().prevent_default()
 }
+
+/// 内外两层垂直滚动容器：内层位于外层内容顶部 48，两者内容都溢出。
+///
+/// “Bottom”按钮在内层底部之下、外层视口底部之外，一次显露必须同时移动
+/// 内层与外层；“Top”按钮用于反向显露。
+#[component]
+fn RevealScrollHost() -> MountResult<MountPlan> {
+    view! {
+        <view>
+            <view
+                aria:label="reveal-outer"
+                class="absolute left-0 top-0 overflow-y-auto"
+                style:width={once(px(200.0))}
+                style:height={once(px(120.0))}
+            >
+                <view
+                    aria:label="reveal-outer-filler"
+                    class="absolute left-0 top-0"
+                    style:width={once(px(100.0))}
+                    style:height={once(px(500.0))}
+                />
+                <view
+                    aria:label="reveal-inner"
+                    class="absolute left-0 top-12 overflow-y-auto"
+                    style:width={once(px(160.0))}
+                    style:height={once(px(100.0))}
+                >
+                    <view
+                        aria:label="reveal-inner-filler"
+                        class="absolute left-0 top-0"
+                        style:width={once(px(100.0))}
+                        style:height={once(px(300.0))}
+                    />
+                    <button
+                        aria:label="reveal-top"
+                        class="absolute left-0 top-0"
+                        on:click={move || {}}
+                    >"Top"</button>
+                    <button
+                        aria:label="reveal-bottom"
+                        class="absolute left-0 top-24"
+                        on:click={move || {}}
+                    >"Bottom"</button>
+                </view>
+            </view>
+        </view>
+    }
+}
+
+fn reveal_host() -> Host {
+    let mut runtime = Runtime::new();
+    runtime
+        .declare_windows(|catalog| {
+            catalog.window(WindowSpec::new(MAIN).primary().sized(320, 240), |_| {
+                view! { <RevealScrollHost /> }
+            })?;
+            Ok(())
+        })
+        .expect("declare the reveal window");
+    let mut host = Host::open(runtime, HostConfig::hidden()).expect("open the reveal host");
+    host.render().expect("render the reveal scene");
+    host
+}
+
+/// 聚焦并请求一次显露；返回应用后的场景。
+fn focus_and_reveal(host: &mut Host, node: NodeId) {
+    host.runtime
+        .focus_node(node)
+        .expect("focus the reveal target");
+    host.render().expect("render the focused snapshot");
+    with_main(host, |_, window| {
+        window.reveal_requested = true;
+        Ok(())
+    });
+    host.render().expect("render the revealed scene");
+}
+
+#[test]
+fn focus_reveal_scrolls_the_nested_chain_from_inside_out() {
+    let mut host = reveal_host();
+    let inner = labelled(&host, "reveal-inner");
+    let outer = labelled(&host, "reveal-outer");
+    let bottom = labelled(&host, "reveal-bottom");
+    focus_and_reveal(&mut host, bottom);
+
+    assert!(
+        container_offset(&host, inner).y() > 0,
+        "the nearest container reveals the button first"
+    );
+    assert!(
+        container_offset(&host, outer).y() > 0,
+        "the outer container then reveals the inner viewport"
+    );
+    assert_eq!(
+        host.windows[MAIN].scroll_offset, 0,
+        "the page root behind the containers never moves"
+    );
+    let scene = host.scene(MAIN).expect("scene");
+    let rect = scene.node(bottom).expect("the focused button").rect();
+    for target in [Some(inner), Some(outer)] {
+        let padding = scene
+            .scroll_container(target)
+            .expect("container metrics")
+            .padding_box();
+        assert!(
+            rect.y >= padding.y && rect.bottom() <= padding.bottom(),
+            "the button is fully visible inside {target:?}: {rect:?} in {padding:?}"
+        );
+    }
+    assert_eq!(
+        host.runtime.presentation().expect("snapshot").focus(),
+        Some(bottom),
+        "the reveal keeps the focus target"
+    );
+
+    // 反向：把内层滚到按钮上方，显露回到零。
+    with_main(&mut host, |_, window| {
+        window
+            .container_offsets
+            .insert(inner, ScrollOffset::new(0, 200));
+        window.container_offsets.insert(outer, ScrollOffset::ZERO);
+        Ok(())
+    });
+    host.render().expect("render the reseeded containers");
+    let top = labelled(&host, "reveal-top");
+    focus_and_reveal(&mut host, top);
+    assert_eq!(
+        container_offset(&host, inner),
+        ScrollOffset::ZERO,
+        "a target above the container aligns the container top"
+    );
+    assert_eq!(container_offset(&host, outer), ScrollOffset::ZERO);
+}
+
+/// 单轴水平容器：左右两个按钮都超出视口。
+#[component]
+fn HorizontalRevealHost() -> MountResult<MountPlan> {
+    view! {
+        <view>
+            <view
+                aria:label="hbox-scroll"
+                class="absolute left-0 top-0 overflow-x-auto"
+                style:width={once(px(150.0))}
+                style:height={once(px(100.0))}
+            >
+                <view
+                    aria:label="hbox-filler"
+                    class="absolute left-0 top-0"
+                    style:width={once(px(400.0))}
+                    style:height={once(px(80.0))}
+                />
+                <button
+                    aria:label="hbox-left"
+                    class="absolute left-0 top-0"
+                    on:click={move || {}}
+                >"Left"</button>
+                <button
+                    aria:label="hbox-right"
+                    class="absolute left-24 top-0"
+                    style:width={once(px(200.0))}
+                    on:click={move || {}}
+                >"Right"</button>
+            </view>
+        </view>
+    }
+}
+
+fn horizontal_reveal_host(direction: Direction) -> Host {
+    let mut runtime = Runtime::new();
+    runtime
+        .declare_windows(|catalog| {
+            catalog.window(WindowSpec::new(MAIN).primary().sized(320, 240), |_| {
+                view! { <HorizontalRevealHost /> }
+            })?;
+            Ok(())
+        })
+        .expect("declare the horizontal reveal window");
+    let mut host = Host::open(runtime, HostConfig::hidden().with_direction(direction))
+        .expect("open the horizontal reveal host");
+    host.render().expect("render the horizontal scene");
+    host
+}
+
+#[test]
+fn focus_reveal_moves_horizontal_containers_in_both_directions() {
+    for direction in [Direction::Ltr, Direction::Rtl] {
+        let mut host = horizontal_reveal_host(direction);
+        let container = labelled(&host, "hbox-scroll");
+        let right = labelled(&host, "hbox-right");
+        focus_and_reveal(&mut host, right);
+        let offset = container_offset(&host, container);
+        assert!(
+            offset.x() > 0,
+            "a target beyond the inline end scrolls the container forward ({direction:?})"
+        );
+        assert_eq!(offset.y(), 0);
+        assert_eq!(host.windows[MAIN].scroll_offset, 0);
+
+        let left = labelled(&host, "hbox-left");
+        focus_and_reveal(&mut host, left);
+        assert_eq!(
+            container_offset(&host, container),
+            ScrollOffset::ZERO,
+            "a target beyond the inline start scrolls back to zero ({direction:?})"
+        );
+    }
+}
+
+/// 带内边距的文本输入：caret 在容器视口下方，但元素盒顶部可见。
+#[component]
+fn CaretRevealHost() -> MountResult<MountPlan> {
+    let value = signal(String::from("abcdefghij"));
+    view! {
+        <view>
+            <view
+                aria:label="caret-box"
+                class="absolute left-0 top-0 overflow-y-auto"
+                style:width={once(px(200.0))}
+                style:height={once(px(96.0))}
+            >
+                <text-input
+                    aria:label="caret-editor"
+                    value={value}
+                    class="absolute left-0 top-0 pt-24"
+                    style:width={once(px(180.0))}
+                    style:height={once(px(160.0))}
+                />
+            </view>
+        </view>
+    }
+}
+
+fn caret_host() -> Host {
+    let mut runtime = Runtime::new();
+    runtime
+        .declare_windows(|catalog| {
+            catalog.window(WindowSpec::new(MAIN).primary().sized(320, 240), |_| {
+                view! { <CaretRevealHost /> }
+            })?;
+            Ok(())
+        })
+        .expect("declare the caret window");
+    let mut host = Host::open(runtime, HostConfig::hidden()).expect("open the caret host");
+    host.render().expect("render the caret scene");
+    host
+}
+
+/// caret 的显露落点：容器 padding box 底部到 caret 底部的向上取整，夹到最大偏移。
+fn expected_caret_offset(scene: &Scene, box_node: NodeId, caret: Rect) -> i32 {
+    let container = scene
+        .scroll_container(Some(box_node))
+        .expect("the caret box scrolls");
+    ((caret.bottom() - container.padding_box().bottom()).ceil() as i32)
+        .clamp(0, container.max_offset().y())
+}
+
+#[test]
+fn caret_reveal_moves_only_the_distance_the_caret_needs() {
+    let mut host = caret_host();
+    let box_node = labelled(&host, "caret-box");
+    let editor = labelled(&host, "caret-editor");
+    host.runtime
+        .set_caret_node(editor, 5)
+        .expect("place the caret");
+    host.runtime.focus_node(editor).expect("focus the editor");
+    host.render().expect("render the focused editor");
+    let expected = {
+        let scene = host.scene(MAIN).expect("scene");
+        let caret = scene.caret(editor).expect("the focused caret is shaped");
+        expected_caret_offset(scene, box_node, caret)
+    };
+    assert!(
+        expected > 0,
+        "the caret starts below the container viewport"
+    );
+    with_main(&mut host, |_, window| {
+        window.reveal_requested = true;
+        Ok(())
+    });
+    host.render().expect("render the caret reveal");
+    assert_eq!(
+        container_offset(&host, box_node),
+        ScrollOffset::new(0, expected),
+        "the container reveals exactly the caret"
+    );
+    let scene = host.scene(MAIN).expect("scene");
+    let padding = scene
+        .scroll_container(Some(box_node))
+        .expect("metrics")
+        .padding_box();
+    let revealed = scene.caret(editor).expect("the caret survives the reveal");
+    assert!(
+        revealed.bottom() <= padding.bottom() + 1.0,
+        "the caret is visible after the reveal"
+    );
+    assert_eq!(host.windows[MAIN].scroll_offset, 0);
+}
+
+#[test]
+fn selection_without_a_caret_reveals_the_selection_union() {
+    let mut host = caret_host();
+    let box_node = labelled(&host, "caret-box");
+    let editor = labelled(&host, "caret-editor");
+    host.runtime
+        .set_selection_node(editor, 6, 2)
+        .expect("select a range on the unfocused input");
+    host.render().expect("render the selection");
+    let expected = {
+        let scene = host.scene(MAIN).expect("scene");
+        assert!(scene.caret(editor).is_none(), "the input is not focused");
+        let mut selection: Option<Rect> = None;
+        for decoration in scene.decorations().iter().filter(|decoration| {
+            decoration.node() == editor && decoration.kind() == DecorationKind::Selection
+        }) {
+            let rect = decoration.rect();
+            selection = Some(match selection {
+                None => rect,
+                Some(previous) => Rect::new(
+                    previous.x.min(rect.x),
+                    previous.y.min(rect.y),
+                    previous.right().max(rect.right()) - previous.x.min(rect.x),
+                    previous.bottom().max(rect.bottom()) - previous.y.min(rect.y),
+                ),
+            });
+        }
+        let selection = selection.expect("the selection decorations exist");
+        expected_caret_offset(scene, box_node, selection)
+    };
+    assert!(expected > 0, "the selection starts below the viewport");
+    with_main(&mut host, |host, window| {
+        host.scroll_item_into_view(window, editor);
+        Ok(())
+    });
+    host.render().expect("render the selection reveal");
+    assert_eq!(
+        container_offset(&host, box_node),
+        ScrollOffset::new(0, expected),
+        "an unfocused selection reveals its union"
+    );
+}
+
+/// 页面滚动容器内有一个非 overlay 的模态 dialog；dialog 自己也是滚动容器。
+///
+/// dialog 位于页面视口下缘之外；显露 dialog 内部目标时，有模态作用域则
+/// 页面容器保持不动，没有作用域才继续滚动页面。
+#[component]
+fn ModalRevealHost() -> MountResult<MountPlan> {
+    let open = signal(true);
+    view! {
+        <view>
+            <view
+                aria:label="modal-page"
+                class="absolute left-0 top-0 overflow-y-auto"
+                style:width={once(px(300.0))}
+                style:height={once(px(96.0))}
+            >
+                <view
+                    aria:label="modal-page-filler"
+                    class="absolute left-0 top-0"
+                    style:width={once(px(100.0))}
+                    style:height={once(px(500.0))}
+                />
+                <view
+                    role="dialog"
+                    modal={open}
+                    aria:label="modal-dialog"
+                    class="absolute left-0 top-24 overflow-y-auto"
+                    style:width={once(px(250.0))}
+                    style:height={once(px(50.0))}
+                >
+                    <button
+                        aria:label="close-modal"
+                        class="absolute left-0 top-0"
+                        on:click={move || open.set(false)}
+                    >"Close"</button>
+                    <view
+                        aria:label="modal-dialog-filler"
+                        class="absolute left-0 top-0"
+                        style:width={once(px(100.0))}
+                        style:height={once(px(400.0))}
+                    />
+                    <button
+                        aria:label="modal-target"
+                        class="absolute left-0 top-24"
+                        on:click={move || {}}
+                    >"Target"</button>
+                </view>
+            </view>
+        </view>
+    }
+}
+
+fn modal_reveal_host() -> Host {
+    let mut runtime = Runtime::new();
+    runtime
+        .declare_windows(|catalog| {
+            catalog.window(WindowSpec::new(MAIN).primary().sized(320, 240), |_| {
+                view! { <ModalRevealHost /> }
+            })?;
+            Ok(())
+        })
+        .expect("declare the modal reveal window");
+    let mut host = Host::open(runtime, HostConfig::hidden()).expect("open the modal host");
+    host.render().expect("render the modal scene");
+    host
+}
+
+/// 聚焦并请求显露；目标位于模态 dialog 内，返回 dialog 元素。
+fn focus_modal_target(host: &mut Host) -> NodeId {
+    let dialog = labelled(host, "modal-dialog");
+    let target = labelled(host, "modal-target");
+    focus_and_reveal(host, target);
+    dialog
+}
+
+#[test]
+fn reveal_stops_at_the_topmost_modal_scope_and_ignores_the_background() {
+    let mut host = modal_reveal_host();
+    let page = labelled(&host, "modal-page");
+    let dialog = focus_modal_target(&mut host);
+
+    assert!(
+        container_offset(&host, dialog).y() > 0,
+        "the dialog's own container reveals the focused target"
+    );
+    assert_eq!(
+        container_offset(&host, page),
+        ScrollOffset::ZERO,
+        "the background page container is inert and never scrolls"
+    );
+    assert_eq!(
+        host.windows[MAIN].scroll_offset, 0,
+        "the window root behind the modal never moves"
+    );
+
+    // 背景目标的显式滚动请求同样被忽略。
+    let page_filler = labelled(&host, "modal-page-filler");
+    with_main(&mut host, |host, window| {
+        host.scroll_item_into_view(window, page_filler);
+        Ok(())
+    });
+    host.render().expect("render after the inert request");
+    assert_eq!(container_offset(&host, page), ScrollOffset::ZERO);
+
+    // 关闭模态后，同一背景请求恢复正常滚动。
+    let close = labelled(&host, "close-modal");
+    host.runtime
+        .click_node(close)
+        .expect("close the modal scope");
+    host.render().expect("render without the modal scope");
+    assert!(
+        !host
+            .runtime
+            .has_modal_scope_in(host.windows[MAIN].ctx)
+            .expect("scope query")
+    );
+    with_main(&mut host, |host, window| {
+        host.scroll_item_into_view(window, page_filler);
+        Ok(())
+    });
+    host.render().expect("render the background reveal");
+    assert!(
+        container_offset(&host, page).y() > 0,
+        "without a modal scope the background container scrolls again"
+    );
+    assert!(
+        container_offset(&host, dialog).y() > 0,
+        "the dialog container keeps the offset the modal reveal applied"
+    );
+}
+
+#[test]
+fn a_hidden_window_defers_reveal_until_it_is_shown_again() {
+    let mut host = nested_host();
+    let inner = labelled(&host, "inner");
+    let content = labelled(&host, "inner-content");
+    host.hide(MAIN).expect("hide the window");
+    with_main(&mut host, |host, window| {
+        host.scroll_item_into_view(window, content);
+        Ok(())
+    });
+    assert_eq!(
+        container_offset(&host, inner),
+        ScrollOffset::ZERO,
+        "a hidden window ignores reveal requests"
+    );
+    host.show(MAIN).expect("show the window");
+    host.render().expect("render the restored window");
+    with_main(&mut host, |host, window| {
+        host.scroll_item_into_view(window, content);
+        Ok(())
+    });
+    host.render().expect("render the reveal");
+    assert_eq!(
+        container_offset(&host, inner),
+        ScrollOffset::new(0, 376),
+        "showing the window re-enables the shared reveal path"
+    );
+}
+
+#[test]
+fn reveal_restores_a_focused_row_at_the_mounted_window_edge() {
+    let mut host = open_host();
+    for index in 0..100 {
+        host.runtime
+            .input("What needs to be done?", &format!("Task {index}"))
+            .expect("fill the draft");
+        host.runtime.submit("Add task").expect("add a row");
+    }
+    host.render().expect("render the windowed list");
+    host.runtime
+        .focus("Edit Task 0")
+        .expect("focus the first row input");
+    host.render().expect("render the focused row");
+    let node = host
+        .runtime
+        .presentation()
+        .expect("snapshot")
+        .find_label("Edit Task 0")
+        .expect("row input")
+        .id();
+    let away = {
+        let scene = host.scene(MAIN).expect("scene");
+        let band = scene.row_bands()[0];
+        let content_y =
+            scene.node(node).expect("row input geometry").rect().y + scene.scroll_offset() as f32;
+        (content_y + band.row_height() + 10.0) as i32
+    };
+    with_main(&mut host, |_, window| {
+        window.scroll_offset = away;
+        window.reveal_requested = true;
+        Ok(())
+    });
+    host.render().expect("render the reveal");
+    assert_eq!(
+        host.runtime.presentation().expect("snapshot").focus(),
+        Some(node),
+        "the focused row keeps its identity across the reveal"
+    );
+    let scene = host.scene(MAIN).expect("scene");
+    let rect = scene.node(node).expect("the focused row is mounted").rect();
+    assert!(
+        rect.y >= 0.0 && rect.bottom() <= scene.viewport().height(),
+        "the reveal brings the focused window edge row back into view"
+    );
+    assert!(
+        scene.scroll_offset() < away,
+        "the reveal moves the window root instead of unmounting the row"
+    );
+}
+
+#[test]
+fn closing_and_reopening_starts_container_offsets_at_zero() {
+    let mut host = nested_host();
+    let inner = labelled(&host, "inner");
+    with_main(&mut host, |_, window| {
+        window
+            .container_offsets
+            .insert(inner, ScrollOffset::new(0, 120));
+        Ok(())
+    });
+    host.render().expect("render the seeded offset");
+    assert_eq!(container_offset(&host, inner), ScrollOffset::new(0, 120));
+    host.close(MAIN).expect("close the window");
+    host.show(MAIN).expect("reopen the catalog window");
+    host.render().expect("render the reopened window");
+    let reopened = labelled(&host, "inner");
+    assert_eq!(
+        container_offset(&host, reopened),
+        ScrollOffset::ZERO,
+        "close releases the activation and its container offsets"
+    );
+}

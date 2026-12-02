@@ -61,7 +61,7 @@ fn a_click_updates_the_window() -> Result<(), zenui_test::TestError> {
 - `focus(label)`、`copy()`、`cut()`、`paste()`、`command(id, source)`。
 - `scroll_offset()`：当前测试宿主持有的滚动偏移。
 
-每个产生 turn 的注入在返回前结算窗口请求、会话请求与元素引用排队的滚动请求；滚动请求按场景的 `reveal_offset_for` 更新测试宿主的偏移，读取方法不会推进 turn。处理器里的 `ElementRef::focus` / `blur` 与真实宿主一样在 turn 收尾结算。任务交付与文件对话框保持显式：
+每个产生 turn 的注入在返回前结算窗口请求、会话请求与元素引用排队的滚动请求；滚动请求按场景的逐容器显露计算（`scroll_offsets_to_reveal_within`）更新窗口根与元素容器的偏移，读取方法不会推进 turn。处理器里的 `ElementRef::focus` / `blur` 与真实宿主一样在 turn 收尾结算。任务交付与文件对话框保持显式：
 
 ```rust,ignore
 for request in app.take_file_dialog_requests() {

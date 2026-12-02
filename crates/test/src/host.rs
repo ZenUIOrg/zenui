@@ -6,9 +6,11 @@
 use std::collections::BTreeMap;
 
 use zenui::WindowCtx;
+use zenui::presentation::NodeId;
 use zenui_host::{ClipboardError, ClipboardProvider, SystemPreferences};
 use zenui_render::{
-    AccessibilitySnapshot, Direction, IconRegistry, Scene, SceneCache, SceneKey, Viewport,
+    AccessibilitySnapshot, Direction, IconRegistry, Scene, SceneCache, SceneKey, ScrollOffset,
+    Viewport,
 };
 
 /// 测试宿主。
@@ -49,6 +51,8 @@ pub(crate) struct TreeHostState {
     pub(crate) scene_cache: Option<SceneCache>,
     pub(crate) viewport: Viewport,
     pub(crate) scroll: i32,
+    /// 元素滚动容器的呈现偏移；与真实宿主一样按 NodeId 持久，不进入快照。
+    pub(crate) container_offsets: BTreeMap<NodeId, ScrollOffset>,
     pub(crate) env_generation: u64,
     pub(crate) scene: Option<Scene>,
     pub(crate) scene_key: Option<SceneKey>,
@@ -125,6 +129,7 @@ impl TestHost {
             viewport: Viewport::new(width as f32, height as f32, 1.0)
                 .unwrap_or_else(|_| Viewport::new(1.0, 1.0, 1.0).expect("valid fallback viewport")),
             scroll: 0,
+            container_offsets: BTreeMap::new(),
             env_generation: 0,
             scene: None,
             scene_key: None,
@@ -142,6 +147,7 @@ impl TestHost {
             scene_cache: None,
             viewport: Viewport::new(1.0, 1.0, 1.0).expect("valid fallback viewport"),
             scroll: 0,
+            container_offsets: BTreeMap::new(),
             env_generation: 0,
             scene: None,
             scene_key: None,

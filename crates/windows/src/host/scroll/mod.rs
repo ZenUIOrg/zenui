@@ -686,17 +686,64 @@ impl Host {
     }
 
     /// UIA ScrollItem：把元素逐层滚进最近的可滚动祖先。
+    ///
+    /// 模态作用域打开时以 topmost 根为显露上界；背景目标是 inert，不滚动
+    /// 页面容器。目标已卸载时场景返回空变化，静默丢弃。
     pub(super) fn scroll_item_into_view(&mut self, window: &mut WindowHost, node: NodeId) {
         if !self.window_accepts_host_input(window) {
             return;
         }
+        let boundary = self
+            .runtime
+            .topmost_modal_root_in(window.ctx)
+            .ok()
+            .flatten();
         let changes = match window.scene.as_ref() {
-            Some(scene) => scene.scroll_offsets_to_reveal(node),
+            Some(scene) => scene.scroll_offsets_to_reveal_within(node, boundary),
             None => return,
         };
+        self.apply_reveal_offsets(window, changes);
+    }
+
+    /// 应用显露计算出的偏移变化；有变化时丢弃滚轮 residue 并请求重绘。
+    ///
+    /// 偏移已由场景按当前几何逐容器夹取。窗口根目标直接写宿主偏移，因为
+    /// 它已经按最新场景夹取，旧场景的最大偏移不再参与判断；元素容器写入
+    /// 每容器映射并推进环境代际，让下一次构建的缓存键跟随平移。
+    pub(super) fn apply_reveal_offsets(
+        &mut self,
+        window: &mut WindowHost,
+        changes: Vec<(Option<NodeId>, ScrollOffset)>,
+    ) -> bool {
+        let mut changed = false;
         for (target, offset) in changes {
-            self.scroll_container_to(window, target, offset);
+            let Some(node) = target else {
+                if window.scroll_offset != offset.y() {
+                    set_scroll_offset(window, offset.y());
+                    changed = true;
+                }
+                continue;
+            };
+            let current = window
+                .container_offsets
+                .get(&node)
+                .copied()
+                .unwrap_or(ScrollOffset::ZERO);
+            if current != offset {
+                window.container_offsets.insert(node, offset);
+                bump_env_generation(window);
+                changed = true;
+            }
         }
+        if changed {
+            // 显露不是滚轮输入：它改变偏移时丢弃尚未应用的滚轮距离，
+            // 与键盘滚动和内容重新夹取遵循同一条规则。
+            window.wheel.reset();
+            window.reveal_requested = false;
+            window.reveal_node = None;
+            window.paint_requested = true;
+        }
+        changed
     }
 }
 
@@ -831,14 +878,6 @@ impl WheelScroll {
     pub(super) fn line_step(&self, page: i32) -> i32 {
         i32::try_from(self.lines.notch_pixels(page)).unwrap_or(i32::MAX)
     }
-}
-
-/// 聚焦元素的显露目标：优先 caret 几何，否则用元素边框。
-///
-/// 返回新的偏移；`None` 表示不需要移动。几何已经是场景坐标（已按当前偏移
-/// 平移）。
-pub(super) fn reveal_target(scene: &Scene, focused: NodeId) -> Option<i32> {
-    scene.reveal_offset_for(focused)
 }
 
 /// ADR-0010 的翻页步长：保留 24 逻辑像素重叠，至少 1 像素。

@@ -11,7 +11,6 @@ use crate::host::ime::focused_composition;
 use crate::host::input::refresh_interaction_paths;
 use crate::host::scroll::{
     PendingRowWindows, adopt_container_offsets, adopt_scroll_offset, pending_row_windows,
-    reveal_target, set_scroll_offset,
 };
 
 impl Host {
@@ -1038,10 +1037,13 @@ impl Host {
         Ok(scene)
     }
 
-    /// 构建场景，并在需要时按 ADR-0010 把聚焦元素或 caret 显露到视口内。
+    /// 构建场景，并在需要时把聚焦元素、caret 或 selection 显露到视口内。
     ///
-    /// 先在当前偏移构建一次；需要移动时重建一次，只有第一遍用了元素边框且
-    /// 重建后出现 caret 几何时才做第二遍。显露本身最多两次重建。
+    /// 先在当前偏移构建一次，再从这份已提交场景取显露目标：caret 优先于
+    /// selection，selection 优先于元素边框盒；容器链由内到外、逐轴最小移动，
+    /// 夹到各自内容范围。第一遍用了元素边框且重建后出现 caret 几何时才做
+    /// 第二遍，最多两次重建。模态作用域打开时以 topmost 根为上界；背景目标
+    /// 不产生变化。显露不是滚轮输入，改变偏移时丢弃滚轮 residue。
     pub(super) fn build_scene_with_reveal(
         &mut self,
         window: &mut WindowHost,
@@ -1064,23 +1066,22 @@ impl Host {
         let Some(target) = target else {
             return Ok(scene);
         };
-        let before = window.scroll_offset;
+        let boundary = self
+            .runtime
+            .topmost_modal_root_in(window.ctx)
+            .ok()
+            .flatten();
         let used_caret = scene.caret(target).is_some();
-        if let Some(target_offset) = reveal_target(&scene, target) {
-            set_scroll_offset(window, target_offset);
-            scene = self.build_scene(window, snapshot, None, width, height, false)?;
-            if !used_caret
-                && scene.caret(target).is_some()
-                && let Some(target_offset) = reveal_target(&scene, target)
-            {
-                set_scroll_offset(window, target_offset);
+        let changes = scene.scroll_offsets_to_reveal_within(target, boundary);
+        if !self.apply_reveal_offsets(window, changes) {
+            return Ok(scene);
+        }
+        scene = self.build_scene(window, snapshot, None, width, height, false)?;
+        if !used_caret && scene.caret(target).is_some() {
+            let changes = scene.scroll_offsets_to_reveal_within(target, boundary);
+            if self.apply_reveal_offsets(window, changes) {
                 scene = self.build_scene(window, snapshot, None, width, height, false)?;
             }
-        }
-        // 显露不是滚轮输入：它改变偏移时丢弃尚未应用的滚轮距离，
-        // 与键盘滚动和内容重新夹取遵循同一条 ADR-0010 规则。
-        if window.scroll_offset != before {
-            window.wheel.reset();
         }
         Ok(scene)
     }

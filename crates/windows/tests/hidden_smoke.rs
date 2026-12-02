@@ -2415,6 +2415,116 @@ fn an_edit_after_wheel_scrolling_reveals_the_focused_input() {
     assert_eq!(focused_id(&host), Some(input), "the editor keeps focus");
 }
 
+/// 两个嵌套滚动容器；深处的按钮在两层视口之外。
+#[component]
+fn NestedRevealSmoke() -> MountResult<MountPlan> {
+    view! {
+        <view>
+            <button aria:label="reveal-start" on:click={move || {}}>"Start"</button>
+            <view
+                aria:label="smoke-outer"
+                class="absolute left-0 top-0 overflow-y-auto"
+                style:width={once(px(200.0))}
+                style:height={once(px(120.0))}
+            >
+                <view
+                    aria:label="smoke-outer-filler"
+                    class="absolute left-0 top-0"
+                    style:width={once(px(100.0))}
+                    style:height={once(px(500.0))}
+                />
+                <view
+                    aria:label="smoke-inner"
+                    class="absolute left-0 top-24 overflow-y-auto"
+                    style:width={once(px(160.0))}
+                    style:height={once(px(48.0))}
+                >
+                    <view
+                        aria:label="smoke-inner-filler"
+                        class="absolute left-0 top-0"
+                        style:width={once(px(100.0))}
+                        style:height={once(px(300.0))}
+                    />
+                    <button
+                        aria:label="smoke-deep"
+                        class="absolute left-0 top-24"
+                        on:click={move || {}}
+                    >"Deep"</button>
+                </view>
+            </view>
+        </view>
+    }
+}
+
+fn open_nested_reveal_host() -> Host {
+    let mut runtime = zenui::Runtime::new();
+    runtime
+        .declare_windows(|catalog| {
+            catalog.window(
+                zenui::WindowSpec::new(MAIN).primary().sized(320, 240),
+                |_| {
+                    view! { <NestedRevealSmoke /> }
+                },
+            )?;
+            Ok(())
+        })
+        .expect("declare the nested reveal window");
+    runtime.show(MAIN).expect("show the nested reveal window");
+    Host::open(runtime, HostConfig::hidden()).expect("open the nested reveal host")
+}
+
+#[test]
+fn tab_reveals_a_deep_focus_target_through_nested_containers() {
+    let mut host = open_nested_reveal_host();
+    host.render().expect("initial render");
+    post_key(&host, VK_TAB);
+    host.pump().expect("focus the first control");
+    post_key(&host, VK_TAB);
+    host.pump().expect("focus the deep button");
+
+    let snapshot = host.presentation(MAIN).expect("snapshot");
+    let deep = snapshot.find_label("smoke-deep").expect("deep button").id();
+    let inner = snapshot.find_label("smoke-inner").expect("inner box").id();
+    let outer = snapshot.find_label("smoke-outer").expect("outer box").id();
+    assert_eq!(focused_id(&host), Some(deep), "Tab reaches the deep button");
+
+    let scene = host.scene(MAIN).expect("scene");
+    assert!(
+        scene
+            .scroll_container(Some(inner))
+            .expect("inner metrics")
+            .offset()
+            .y()
+            > 0,
+        "the nearest container scrolls to the focused button"
+    );
+    assert!(
+        scene
+            .scroll_container(Some(outer))
+            .expect("outer metrics")
+            .offset()
+            .y()
+            > 0,
+        "the outer container finishes the nested reveal"
+    );
+    assert_eq!(
+        scene.scroll_offset(),
+        0,
+        "the window root behind the containers does not move"
+    );
+    let rect = scene.node(deep).expect("deep button geometry").rect();
+    for container in [inner, outer] {
+        let padding = scene
+            .scroll_container(Some(container))
+            .expect("container metrics")
+            .padding_box();
+        assert!(
+            rect.y >= padding.y && rect.bottom() <= padding.bottom(),
+            "the focused button is visible inside its container"
+        );
+    }
+}
+
 #[test]
 fn dragging_the_scrollbar_thumb_scrolls_the_shared_offset_and_clamps() {
     let mut host = open_tall_host(100);
