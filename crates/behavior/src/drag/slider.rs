@@ -141,7 +141,8 @@ impl SliderState {
 /// 滑块默认阈值为 0：按下即映射值，移动连续跟随指针；阈值是点击与拖拽
 /// 的仲裁，而滑块没有“点击激活”动作。键盘方向键、Home/End 与
 /// PageUp/PageDown 只修改活动 thumb；Home/End 移到该 thumb 允许的最近
-/// 端点。
+/// 端点。受控值同步与辅助技术的范围写入经 [`SliderEvent::SetValues`] 进入
+/// 同一状态；它同样量化、夹取并保持端点顺序，但不建立或取消指针会话。
 #[derive(Clone, Debug)]
 pub struct SliderBehavior<T> {
     drag: DragBehavior<T>,
@@ -250,6 +251,14 @@ impl<T: Clone + 'static> Behavior for SliderBehavior<T> {
             SliderEvent::Drag(event) => self.drag_event(state, event),
             SliderEvent::Key(key) => self.key(state, key),
             SliderEvent::SetActiveThumb(thumb) => self.set_active_thumb(state, thumb),
+            SliderEvent::SetValues(values) => {
+                let values = normalize_values(self.range, self.mode, values);
+                if values == state.values {
+                    Transition::stay()
+                } else {
+                    Transition::to(SliderState { values, ..*state })
+                }
+            }
             SliderEvent::SetReadOnly(read_only) => self.set_read_only(state, read_only),
             SliderEvent::SetTrack(track) => {
                 if state.track == Some(track) {

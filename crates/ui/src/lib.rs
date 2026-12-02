@@ -22,6 +22,12 @@ use zenui_runtime::once;
 )]
 use zenui_view::{MountPlan, MountResult};
 
+mod slider;
+
+pub use slider::{
+    RangeSlider, RangeSliderHandler, RangeSliderValue, Slider, SliderFlag, SliderHandler,
+    SliderOptions, SliderOrientation, SliderValue,
+};
 pub use zenui_behavior as behavior;
 
 /// 最小的文本组件：把一段文本渲染为 `text` 元素。

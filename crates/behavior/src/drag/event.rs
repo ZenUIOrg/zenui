@@ -7,7 +7,7 @@
 use zenui_view::{Key, Point};
 
 use super::auto_scroll::ScrollViewport;
-use super::value::{SliderThumb, TrackGeometry};
+use super::value::{SliderThumb, SliderValues, TrackGeometry};
 
 /// 取消一次拖拽会话的原因。
 ///
@@ -94,7 +94,7 @@ pub enum DragEvent {
 ///
 /// 指针输入复用 [`DragEvent`]，因此同一套捕获、阈值与取消语义同时服务
 /// 滑块、分栏与拖拽重排。键盘输入只使用方向键、Home/End 与 PageUp/PageDown；
-/// 轨道与活动 thumb 变化经显式事件进入状态。
+/// 轨道、外部值与活动 thumb 变化经显式事件进入状态。
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum SliderEvent {
     /// 指针拖拽输入。
@@ -103,6 +103,11 @@ pub enum SliderEvent {
     Key(Key),
     /// 切换键盘活动的 thumb；单选滑块始终使用 lower。
     SetActiveThumb(SliderThumb),
+    /// 外部写入值：受控 prop 同步或辅助技术的范围写入。
+    ///
+    /// 值按范围量化、夹取并保持范围端点顺序后生效；它不建立或取消指针
+    /// 会话，也不受只读门限制——外部权威值在只读时仍可更新。
+    SetValues(SliderValues),
     /// 进入或离开只读；进入只读会取消进行中的拖拽。
     SetReadOnly(bool),
     /// 更新滑块轨道几何（窗口逻辑坐标下最小/最大值的物理位置）。
