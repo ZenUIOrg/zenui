@@ -214,3 +214,38 @@ fn locale_provider_is_reachable_through_the_component_path() {
         1_234_567.5
     );
 }
+
+#[test]
+fn drag_and_slider_behaviors_are_reachable_through_the_component_path() {
+    use zenui::ui::behavior::drag::{
+        DragAxis, DragBehavior, DragEvent, SliderBehavior, SliderEvent, TrackGeometry, ValueRange,
+    };
+    use zenui::ui::behavior::kernel::{BehaviorHost, Command, FakeClock};
+
+    let mut host: BehaviorHost<Command<&'static str>, FakeClock> =
+        BehaviorHost::new(FakeClock::new());
+    let drag = host.start(DragBehavior::new("drag")).expect("drag");
+    host.dispatch(
+        &drag,
+        DragEvent::PointerDown {
+            pointer_id: 1,
+            primary: true,
+            position: Point::new(0.0, 0.0),
+        },
+    );
+    assert_eq!(host.state(&drag).expect("drag state").pointer_id(), Some(1));
+
+    let slider = host
+        .start(SliderBehavior::single(
+            "slider",
+            ValueRange::new(0.0, 10.0, 1.0).expect("range"),
+            0.0,
+        ))
+        .expect("slider");
+    host.dispatch(
+        &slider,
+        SliderEvent::SetTrack(TrackGeometry::new(DragAxis::Horizontal, 0.0, 100.0)),
+    );
+    host.dispatch(&slider, SliderEvent::Key(Key::ArrowRight));
+    assert_eq!(host.state(&slider).expect("slider state").lower(), 1.0);
+}

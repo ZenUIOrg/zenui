@@ -32,11 +32,16 @@
 //! [`popup`] 是 popover、tooltip、select、dialog、menu 与 toast 共享的
 //! overlay 栈：打开/关闭阶段、嵌套关闭顺序、dismiss 原因矩阵、焦点恢复与
 //! 受控 open 提案。它只读事件、产出命令，不读取几何或实现第二套焦点作用域。
+//!
+//! [`drag`] 是滑块、范围滑块、分栏与拖拽重排共享的指针拖拽会话：捕获、
+//! 阈值、提交/取消、拖拽预览、auto-scroll，以及按显式步长量化并夹到
+//! `[min, max]` 的单/范围值映射与键盘调整。
 
 #![forbid(unsafe_code)]
 #![deny(missing_docs)]
 #![doc(hidden)]
 
+pub mod drag;
 pub mod kernel;
 pub mod locale;
 pub mod popup;
