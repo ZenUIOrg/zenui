@@ -258,8 +258,9 @@ jobs:
           cache-on-failure: "true"
           save-if: ${{ github.ref == 'refs/heads/main' }}
 
-      # `cargo test --workspace` 也运行文档测试；平台无关 crate 与 facade 的
-      # headless 场景都在这里验收。
+      # `cargo test --workspace` 也运行文档测试；平台无关 crate、facade 的
+      # headless 场景与按层登记的 behavior/ui/scene/sdk/engine/perf 目标都在
+      # 这里验收；原生 GPU/UIA/隐藏窗口的串行批次在 windows-host。
       - name: Test
         run: cargo test --workspace --locked
 
@@ -537,10 +538,11 @@ jobs:
           save-if: ${{ github.ref == 'refs/heads/main' }}
 
       # 隐藏窗口、surface、GPU 与 UIA 用例都在 zenui-windows；hidden smoke 与
-      # conformance 的原生场景覆盖相同的宿主生命周期。串行执行避免多个测试
-      # 同时持有显示与合成资源。
+      # conformance 的原生场景覆盖相同的宿主生命周期，uia_client 经 UIA 客户端
+      # 协议读取已发布根元素，zenui-platform-tests 经公共 facade 打开隐藏窗口。
+      # 串行执行避免多个测试同时持有显示与合成资源。
       - name: Host tests (serial GPU/UIA)
-        run: cargo test -p zenui-windows -p zenui-render -p zenui-conformance --locked -- --test-threads=1
+        run: cargo test -p zenui-windows -p zenui-render -p zenui-conformance -p zenui-platform-tests --locked -- --test-threads=1
 
   windows-template-lint:
     name: windows-template-lint (blacksmith-4vcpu-windows-2025)
