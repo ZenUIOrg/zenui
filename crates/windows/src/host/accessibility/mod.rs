@@ -63,22 +63,23 @@ use windows::Win32::UI::Accessibility::{
     UIA_HyperlinkControlTypeId, UIA_ImageControlTypeId, UIA_InvokePatternId,
     UIA_IsContentElementPropertyId, UIA_IsControlElementPropertyId, UIA_IsDialogPropertyId,
     UIA_IsEnabledPropertyId, UIA_IsKeyboardFocusablePropertyId, UIA_IsOffscreenPropertyId,
-    UIA_ListControlTypeId, UIA_ListItemControlTypeId, UIA_LiveSettingPropertyId,
-    UIA_MenuControlTypeId, UIA_MenuItemControlTypeId, UIA_NamePropertyId,
-    UIA_NativeWindowHandlePropertyId, UIA_PaneControlTypeId, UIA_ProcessIdPropertyId,
-    UIA_ProgressBarControlTypeId, UIA_ProviderDescriptionPropertyId, UIA_RadioButtonControlTypeId,
-    UIA_RangeValueIsReadOnlyPropertyId, UIA_RangeValueLargeChangePropertyId,
-    UIA_RangeValueMaximumPropertyId, UIA_RangeValueMinimumPropertyId, UIA_RangeValuePatternId,
-    UIA_RangeValueSmallChangePropertyId, UIA_RangeValueValuePropertyId, UIA_ScrollItemPatternId,
-    UIA_ScrollPatternId, UIA_SelectionCanSelectMultiplePropertyId,
-    UIA_SelectionIsSelectionRequiredPropertyId, UIA_SelectionItemIsSelectedPropertyId,
-    UIA_SelectionItemPatternId, UIA_SelectionPatternId, UIA_SeparatorControlTypeId,
-    UIA_SliderControlTypeId, UIA_StatusBarControlTypeId, UIA_TabControlTypeId,
-    UIA_TabItemControlTypeId, UIA_TableControlTypeId, UIA_TextControlTypeId, UIA_TextPatternId,
-    UIA_TogglePatternId, UIA_ToggleToggleStatePropertyId, UIA_ToolBarControlTypeId,
-    UIA_ToolTipControlTypeId, UIA_TreeControlTypeId, UIA_TreeItemControlTypeId, UIA_ValuePatternId,
-    UIA_WindowControlTypeId, UIA_WindowIsModalPropertyId, UIA_WindowIsTopmostPropertyId,
-    UIA_WindowPatternId, UiaAppendRuntimeId, UiaHostProviderFromHwnd, UiaRect,
+    UIA_IsPasswordPropertyId, UIA_ListControlTypeId, UIA_ListItemControlTypeId,
+    UIA_LiveSettingPropertyId, UIA_MenuControlTypeId, UIA_MenuItemControlTypeId,
+    UIA_NamePropertyId, UIA_NativeWindowHandlePropertyId, UIA_PaneControlTypeId,
+    UIA_ProcessIdPropertyId, UIA_ProgressBarControlTypeId, UIA_ProviderDescriptionPropertyId,
+    UIA_RadioButtonControlTypeId, UIA_RangeValueIsReadOnlyPropertyId,
+    UIA_RangeValueLargeChangePropertyId, UIA_RangeValueMaximumPropertyId,
+    UIA_RangeValueMinimumPropertyId, UIA_RangeValuePatternId, UIA_RangeValueSmallChangePropertyId,
+    UIA_RangeValueValuePropertyId, UIA_ScrollItemPatternId, UIA_ScrollPatternId,
+    UIA_SelectionCanSelectMultiplePropertyId, UIA_SelectionIsSelectionRequiredPropertyId,
+    UIA_SelectionItemIsSelectedPropertyId, UIA_SelectionItemPatternId, UIA_SelectionPatternId,
+    UIA_SeparatorControlTypeId, UIA_SliderControlTypeId, UIA_StatusBarControlTypeId,
+    UIA_TabControlTypeId, UIA_TabItemControlTypeId, UIA_TableControlTypeId, UIA_TextControlTypeId,
+    UIA_TextPatternId, UIA_TogglePatternId, UIA_ToggleToggleStatePropertyId,
+    UIA_ToolBarControlTypeId, UIA_ToolTipControlTypeId, UIA_TreeControlTypeId,
+    UIA_TreeItemControlTypeId, UIA_ValuePatternId, UIA_WindowControlTypeId,
+    UIA_WindowIsModalPropertyId, UIA_WindowIsTopmostPropertyId, UIA_WindowPatternId,
+    UiaAppendRuntimeId, UiaHostProviderFromHwnd, UiaRect,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::IsWindowEnabled;
 use windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow;
@@ -138,6 +139,8 @@ pub struct AccessibleNode {
     actions: SnapshotActions,
     value: Option<String>,
     composing: bool,
+    password: bool,
+    read_only: bool,
     text: Option<TextGeometry>,
     scroll: Option<ScrollGeometry>,
     rect: Rect,
@@ -421,6 +424,16 @@ impl AccessibleNode {
     /// 文本输入当前是否处于 IME 组合中。
     pub const fn composing(&self) -> bool {
         self.composing
+    }
+
+    /// 密码模式；`value()` 已是逐字符掩码。
+    pub const fn is_password(&self) -> bool {
+        self.password
+    }
+
+    /// 只读编辑器；值可读取与选择，但不能写入。
+    pub const fn is_read_only(&self) -> bool {
+        self.read_only
     }
 
     /// 文本输入的选区与场景几何；只有 `text-input` 节点有值。
@@ -928,6 +941,7 @@ impl IValueProvider_Impl for ValuePattern_Impl {
         let value = unsafe { val.to_string() }.map_err(|_| Error::from_hresult(E_INVALIDARG))?;
         if node.has_action(SnapshotAction::Input)
             && !node.composing
+            && !node.is_read_only()
             && window.enqueue_node(UiAction::ReplaceValue {
                 node: self.node,
                 text: value,
@@ -951,7 +965,8 @@ impl IValueProvider_Impl for ValuePattern_Impl {
         let node = tree.node_at(index).ok_or_else(element_not_available)?;
         let writable = node_enabled(&window, node)
             && node.has_action(SnapshotAction::Input)
-            && !node.composing;
+            && !node.composing
+            && !node.is_read_only();
         Ok(BOOL::from(!writable))
     }
 }
@@ -1163,6 +1178,9 @@ impl IRawElementProviderSimple_Impl for ZenProvider_Impl {
         }
         if propertyid == UIA_IsOffscreenPropertyId {
             return Ok(bool_variant(node.offscreen));
+        }
+        if propertyid == UIA_IsPasswordPropertyId {
+            return Ok(bool_variant(node.is_password()));
         }
         if propertyid == UIA_IsControlElementPropertyId
             || propertyid == UIA_IsContentElementPropertyId
@@ -1597,6 +1615,8 @@ pub(crate) fn build_tree(
                 actions: node.actions(),
                 value: node.value().map(ToOwned::to_owned),
                 composing: node.composing(),
+                password: node.is_password(),
+                read_only: node.is_read_only(),
                 text: node.text_geometry().cloned(),
                 scroll: node.scroll_geometry(),
                 rect: node.rect(),

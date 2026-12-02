@@ -175,6 +175,10 @@ pub struct AccessibleNode {
     actions: SnapshotActions,
     value: Option<String>,
     composing: bool,
+    /// 密码模式：值已逐字符掩码，`GetText`/ValuePattern 不暴露明文。
+    password: bool,
+    /// 只读编辑器：值可读取与选择，但不能通过 ValuePattern 或编辑写入。
+    read_only: bool,
     text: Option<TextGeometry>,
     scroll: Option<ScrollGeometry>,
     rect: Rect,
@@ -438,6 +442,19 @@ fn view_size(viewport: f32, content: f32) -> f64 {
     (f64::from(viewport) / f64::from(content) * 100.0).clamp(0.0, 100.0)
 }
 
+/// 密码模式的辅助功能文本：每个值字符一个掩码字形，字符数与值一致。
+///
+/// 换行保留为换行，多行密码文档仍有行结构；其余字符一律掩码。
+fn masked_value(value: &str) -> String {
+    value
+        .chars()
+        .map(|scalar| match scalar {
+            '\n' | '\r' => scalar,
+            _ => '\u{2022}',
+        })
+        .collect()
+}
+
 /// 偏移占最大偏移的百分比；不可滚动时为 `None`。
 fn scroll_percent(offset: i32, max: i32) -> Option<f64> {
     (max > 0).then(|| (f64::from(offset) / f64::from(max) * 100.0).clamp(0.0, 100.0))
@@ -628,6 +645,19 @@ impl AccessibleNode {
         self.composing
     }
 
+    /// 文本输入是否处于密码模式。
+    ///
+    /// 密码节点的 `value()` 是逐字符掩码；客户端应据 UIA `IsPassword`
+    /// 隐藏值，而不是把它当明文。
+    pub const fn is_password(&self) -> bool {
+        self.password
+    }
+
+    /// 文本输入是否只读；只读节点仍可选择与读取值。
+    pub const fn is_read_only(&self) -> bool {
+        self.read_only
+    }
+
     /// 文本输入的字符几何；只有 `text-input` 有值。
     pub const fn text_geometry(&self) -> Option<&TextGeometry> {
         self.text.as_ref()
@@ -702,6 +732,8 @@ pub fn build(
         actions: SnapshotActions::default(),
         value: None,
         composing: false,
+        password: false,
+        read_only: false,
         text: None,
         scroll: scroll_geometry(scene, None),
         rect: Rect::new(0.0, 0.0, viewport.width(), viewport.height()),
@@ -767,7 +799,16 @@ impl TreeBuilder<'_> {
         let text_input = element.tag() == "text-input";
         let control_type = control_type(element);
         let rect = scene_element.clipped_rect();
-        let value = text_input.then(|| element.text_value().unwrap_or_default().to_owned());
+        // 密码模式对辅助功能发布逐字符掩码：偏移长度与值一致，
+        // ValuePattern/TextPattern 与 UIA 客户端都拿不到明文。
+        let value = text_input.then(|| {
+            let value = element.text_value().unwrap_or_default();
+            if element.password() {
+                masked_value(value)
+            } else {
+                value.to_owned()
+            }
+        });
         let composing = element
             .edit()
             .is_some_and(|edit| edit.composition().is_some());
@@ -831,6 +872,8 @@ impl TreeBuilder<'_> {
             actions: semantics.actions(),
             value,
             composing,
+            password: text_input && element.password(),
+            read_only: text_input && element.read_only(),
             text,
             scroll: scroll_geometry(self.scene, Some(id)),
             rect,

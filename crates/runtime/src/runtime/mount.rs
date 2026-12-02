@@ -2166,6 +2166,11 @@ impl Runtime {
                 }
                 *state.element_attrs_mut(id) = attrs;
                 *state.element_inline_styles_mut(id) = styles;
+                // 编辑配置跟随已提交属性；只读/多行/上限变化在下一帧生效。
+                let config = state.editor_config(id);
+                if let LocalState::TextInput(editor) = state.element_local_mut(id) {
+                    editor.set_config(config);
+                }
                 let turn = state.current_turn_epoch();
                 match state.element_local_mut(id) {
                     // 没有 `value` 源的输入是非受控控件：本地文本是唯一权威，

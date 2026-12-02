@@ -12,6 +12,7 @@ mod icons;
 mod images;
 mod layout;
 mod motion;
+mod multiline;
 mod nested_scroll;
 mod outline;
 mod overlay;

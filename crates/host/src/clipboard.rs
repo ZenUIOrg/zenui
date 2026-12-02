@@ -43,6 +43,16 @@ pub fn single_line_text(text: &str) -> String {
         .collect()
 }
 
+/// 多行输入接受的剪贴板文本：保留换行与制表符，丢弃其它控制字符。
+///
+/// 换行交给编辑器归约器归一：CRLF 与孤立 CR 都变成 LF。单行输入继续使用
+/// [`single_line_text`]，两处过滤规则不同，不能互相替代。
+pub fn multiline_text(text: &str) -> String {
+    text.chars()
+        .filter(|character| !character.is_control() || matches!(character, '\r' | '\n' | '\t'))
+        .collect()
+}
+
 /// 宿主剪贴板读写 seam。
 ///
 /// 可见宿主默认安装原生实现；隐藏宿主没有 provider，因此复制、剪切与粘贴

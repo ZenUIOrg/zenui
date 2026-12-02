@@ -217,3 +217,222 @@ fn a_closed_window_view_is_rejected() {
     }
     assert!(matches!(app.window(window), Err(TestError::Closed("main"))));
 }
+
+fn multiline_window(_: WindowCtx) -> MountResult<MountPlan> {
+    let value = signal(String::from("hello world"));
+    let submits = signal(0_i32);
+    view! {
+        <view>
+            <form on:submit={move |_event: &mut SubmitEvent| submits.set(submits.get() + 1)}>
+                <text-input
+                    aria:label="Body"
+                    value={value}
+                    multiline={true}
+                    rows={2}
+                    on:input={move |next: String| value.set(next)}
+                />
+                <text-input
+                    aria:label="Single"
+                    value={once(String::from("one"))}
+                />
+            </form>
+            <text aria:label="Submits">{move || submits.get().to_string()}</text>
+        </view>
+    }
+}
+
+fn caret(win: &mut zenui_test::TestWindow<'_>, label: &str) -> usize {
+    win.snapshot()
+        .expect("snapshot")
+        .find_label(label)
+        .expect("input")
+        .edit()
+        .expect("edit state")
+        .caret()
+}
+
+fn app_with_multiline() -> TestApp {
+    let mut app = TestApp::new();
+    app.declare_windows(|catalog| {
+        catalog.window(WindowSpec::new("main").primary(), multiline_window)?;
+        Ok(())
+    })
+    .expect("catalog");
+    app
+}
+
+#[test]
+fn test_host_navigates_multiline_visual_lines_and_enter_inserts_a_newline() {
+    let mut app = app_with_multiline();
+    let window = app.show("main").expect("show");
+    let mut win = app.window(window).expect("view");
+    win.focus("Body").expect("focus");
+
+    win.key(Key::End, Modifiers::default()).expect("line end");
+    win.key(Key::Enter, Modifiers::default()).expect("newline");
+    assert_eq!(
+        win.value("Body").expect("value").as_deref(),
+        Some("hello world\n")
+    );
+    assert_eq!(win.text("Submits").expect("submits"), "0");
+
+    win.type_text("Body", "second").expect("typing");
+    assert_eq!(
+        win.value("Body").expect("value").as_deref(),
+        Some("hello world\nsecond")
+    );
+
+    win.key(Key::Home, Modifiers::default())
+        .expect("line start");
+    assert_eq!(caret(&mut win, "Body"), 12, "Home goes to the line start");
+    win.key(Key::End, Modifiers::default()).expect("line end");
+    assert_eq!(caret(&mut win, "Body"), 18, "End goes to the line end");
+    win.key(Key::ArrowUp, Modifiers::default()).expect("up");
+    let up = caret(&mut win, "Body");
+    assert!((1..12).contains(&up), "Up keeps the visual column: {up}");
+    win.key(Key::ArrowDown, Modifiers::default()).expect("down");
+    assert_eq!(
+        caret(&mut win, "Body"),
+        18,
+        "Down returns to the same column"
+    );
+
+    win.key(Key::Home, Modifiers::new(false, true, false, false))
+        .expect("ctrl home");
+    win.key(Key::End, Modifiers::new(true, false, false, false))
+        .expect("shift end");
+    let snapshot = win.snapshot().expect("snapshot");
+    let edit = snapshot
+        .find_label("Body")
+        .and_then(|element| element.edit())
+        .expect("edit state");
+    assert_eq!(
+        edit.selection(),
+        Some((0, 11)),
+        "Shift+End selects the first visual line"
+    );
+
+    // 单行输入的 Enter 仍然提交表单。
+    win.focus("Single").expect("focus");
+    win.key(Key::Enter, Modifiers::default())
+        .expect("single enter");
+    assert_eq!(win.text("Submits").expect("submits"), "1");
+}
+
+#[test]
+fn test_host_shows_masked_password_values_and_blocks_clipboard_copy() {
+    fn password_window(_: WindowCtx) -> MountResult<MountPlan> {
+        let value = signal(String::from("secret"));
+        view! {
+            <view>
+                <text-input
+                    aria:label="Secret"
+                    value={value}
+                    password={true}
+                    on:input={move |next: String| value.set(next)}
+                />
+            </view>
+        }
+    }
+    let mut app = TestApp::new();
+    app.declare_windows(|catalog| {
+        catalog.window(WindowSpec::new("main").primary(), password_window)?;
+        Ok(())
+    })
+    .expect("catalog");
+    let window = app.show("main").expect("show");
+    {
+        let mut win = app.window(window).expect("view");
+        win.focus("Secret").expect("focus");
+        let snapshot = win.snapshot().expect("snapshot");
+        let node = snapshot.find_label("Secret").expect("input").id();
+        let a11y = win.a11y().expect("accessibility tree");
+        let accessible = a11y.node(node).expect("accessible input");
+        assert!(accessible.is_password());
+        assert_eq!(
+            accessible.value(),
+            Some("\u{2022}\u{2022}\u{2022}\u{2022}\u{2022}\u{2022}")
+        );
+        assert!(
+            !accessible
+                .value()
+                .is_some_and(|value| value.contains("secret")),
+            "plaintext never reaches accessibility"
+        );
+
+        // 全选后复制不写剪贴板。
+        win.key(Key::Home, Modifiers::new(false, true, false, false))
+            .expect("ctrl home");
+        win.key(Key::End, Modifiers::new(true, true, false, false))
+            .expect("ctrl shift end");
+        win.copy().expect("copy");
+    }
+    assert_eq!(app.host().clipboard().text(), None);
+    {
+        let mut win = app.window(window).expect("view");
+        win.focus("Secret").expect("focus");
+        win.key(Key::Home, Modifiers::new(false, true, false, false))
+            .expect("ctrl home");
+        win.key(Key::End, Modifiers::new(true, true, false, false))
+            .expect("ctrl shift end");
+        // 剪切的剪贴板写入失败，不删除文本。
+        win.cut().expect("cut is a password no-op");
+        assert_eq!(
+            win.value("Secret").expect("value").as_deref(),
+            Some("secret")
+        );
+    }
+}
+
+#[test]
+fn test_host_enforces_max_length_and_read_only() {
+    fn limited_window(_: WindowCtx) -> MountResult<MountPlan> {
+        let limited = signal(String::from("ab"));
+        let locked = signal(String::from("fixed"));
+        view! {
+            <view>
+                <text-input
+                    aria:label="Limited"
+                    value={limited}
+                    max-length={4}
+                    on:input={move |next: String| limited.set(next)}
+                />
+                <text-input
+                    aria:label="Locked"
+                    value={locked}
+                    read-only={true}
+                    on:input={move |next: String| locked.set(next)}
+                />
+            </view>
+        }
+    }
+    let mut app = TestApp::new();
+    app.declare_windows(|catalog| {
+        catalog.window(WindowSpec::new("main").primary(), limited_window)?;
+        Ok(())
+    })
+    .expect("catalog");
+    let window = app.show("main").expect("show");
+    let mut win = app.window(window).expect("view");
+
+    win.focus("Limited").expect("focus");
+    win.key(Key::End, Modifiers::default())
+        .expect("caret at the end");
+    win.type_text("Limited", "wxyz").expect("typing");
+    assert_eq!(
+        win.value("Limited").expect("value").as_deref(),
+        Some("abwx")
+    );
+    win.type_text("Limited", "q").expect("no room");
+    assert_eq!(
+        win.value("Limited").expect("value").as_deref(),
+        Some("abwx")
+    );
+
+    win.focus("Locked").expect("focus");
+    assert!(win.type_text("Locked", "x").is_err());
+    assert_eq!(
+        win.value("Locked").expect("value").as_deref(),
+        Some("fixed")
+    );
+}

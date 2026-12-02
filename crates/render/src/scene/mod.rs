@@ -1,16 +1,18 @@
 //! 从 presentation snapshot 构建平台无关的场景。
 //!
-//! 子模块按职责拆分：`build` 构建 Taffy 树与样式输入，`layout` 完成重排并发射
-//! 元素几何，`style` 解析 intrinsic 与声明，`motion` 持有确定性时钟、paint
-//! 过渡与 overlay 进出场，`overlay` 测量并放置 `overlay` intrinsic，`scroll`
-//! 推导每容器滚动范围与覆盖层，`stacking` 决定同级 z 顺序与 overlay 层的
-//! 提升，`interaction` 携带宿主交互环境，`view` 跟踪每个树的呈现视图。
+//! 子模块按职责拆分：`build` 构建 Taffy 树与样式输入，`caret` 把多行输入的
+//! 视觉行导航映射到 caret stops，`layout` 完成重排并发射元素几何，`style`
+//! 解析 intrinsic 与声明，`motion` 持有确定性时钟、paint 过渡与 overlay 进出场，
+//! `overlay` 测量并放置 `overlay` intrinsic，`scroll` 推导每容器滚动范围与
+//! 覆盖层，`stacking` 决定同级 z 顺序与 overlay 层的提升，`interaction` 携带
+//! 宿主交互环境，`view` 跟踪每个树的呈现视图。
 //!
 //! 场景元素按绘制顺序排列：页面内容层在前，由 z-index 排序的子树在后；
 //! 窗口 overlay 层最后发射，因此绘制覆盖页面内容、反向命中先于页面内容。
 //! 辅助功能树仍按快照的逻辑顺序发布，两者共享同一份几何。
 
 mod build;
+mod caret;
 mod damage;
 mod error;
 mod interaction;
@@ -24,6 +26,7 @@ mod stacking;
 mod style;
 mod view;
 
+pub use caret::CaretMotion;
 pub use damage::Damage;
 pub use error::SceneError;
 pub use interaction::{InteractionPaths, SceneEnv};
@@ -1068,6 +1071,25 @@ impl Scene {
         let mut rect = self.reveal_rect_for(node).unwrap_or_else(|| element.rect());
         let overlay = element.layer() == SceneLayer::Overlay;
         let mut changes = Vec::new();
+        // 文本输入的文本是它自己的滚动内容：caret/selection 先在输入自己的
+        // 容器里显露，再沿祖先链继续。普通元素不把自身边框盒当作自己的滚动
+        // 目标，只有编辑位置才算。
+        if self.is_edit_reveal_target(node)
+            && let Some(container) = self.scroll_container(Some(node))
+        {
+            let next = reveal_container(container, rect);
+            if next.offset() != container.offset() {
+                let delta_x = next.offset().x() - container.offset().x();
+                let delta_y = next.offset().y() - container.offset().y();
+                changes.push((Some(node), next.offset()));
+                rect = Rect::new(
+                    rect.x - delta_x as f32,
+                    rect.y - delta_y as f32,
+                    rect.width,
+                    rect.height,
+                );
+            }
+        }
         let mut current = element.parent();
         while let Some(id) = current {
             let Some(parent) = self.node(id) else {
@@ -1108,6 +1130,16 @@ impl Scene {
             }
         }
         changes
+    }
+
+    /// 节点的显露目标是编辑位置（caret 或非折叠 selection）。
+    ///
+    /// 只有编辑位置允许滚动元素自己的内部容器；元素边框盒显露仍只看祖先。
+    fn is_edit_reveal_target(&self, node: NodeId) -> bool {
+        self.caret(node).is_some()
+            || self.decorations.iter().any(|decoration| {
+                decoration.node == node && decoration.kind == DecorationKind::Selection
+            })
     }
 
     /// 是否绘制 caret；几何在 `decorations` 中保留，供 IME 定位使用。
@@ -1408,32 +1440,89 @@ fn value_index(
     }
 }
 
+/// 文本输入这一帧的显示文本与显示映射。
+pub(super) struct EditDisplay {
+    /// 实际整形的文本：值 + preedit，密码模式按字符掩码，值空时是占位符。
+    pub(super) text: String,
+    /// preedit 在显示文本中的字符范围。
+    pub(super) preedit: Option<CharRange>,
+    /// 组合替换的值区间；与 `preedit` 一起把显示下标映射回值下标。
+    pub(super) composition: Option<(usize, usize)>,
+    /// 显示文本是占位符：它与值没有字符对应关系，所有 caret stop 回到 0。
+    pub(super) placeholder: bool,
+}
+
+/// 密码掩码字符：每个源字符对应一个字形，显示下标与值下标保持一一对应。
+const PASSWORD_MASK: char = '\u{2022}';
+
+/// 按字符替换为密码掩码；preedit 与值以相同方式掩码，字符数不变。
+///
+/// 换行保留为换行：多行密码框仍按视觉行显示与滚动，caret 偏移也不变。
+fn masked(text: &str) -> String {
+    text.chars()
+        .map(|scalar| match scalar {
+            '\n' | '\r' => scalar,
+            _ => PASSWORD_MASK,
+        })
+        .collect()
+}
+
 /// 组合中的显示文本在 value 的 base range 插入 preedit；运行时让 caret
 /// 落在 preedit 末尾，因此起点由 caret 反推。
-fn display_text(element: &SnapshotElement) -> (String, Option<CharRange>, Option<(usize, usize)>) {
+///
+/// 密码模式的掩码逐字符替换、不改变字符数，caret/selection 与 UIA 的字符
+/// 偏移仍与值一致；占位符不属于值，只在值空且没有组合时显示。
+fn display_text(element: &SnapshotElement) -> EditDisplay {
     let value = element.text_value().unwrap_or("");
+    let password = element.password();
+    let shown_value = if password {
+        masked(value)
+    } else {
+        value.to_owned()
+    };
     let Some(edit) = element.edit() else {
-        return (value.to_owned(), None, None);
+        return EditDisplay {
+            text: shown_value,
+            preedit: None,
+            composition: None,
+            placeholder: false,
+        };
     };
     let Some(preedit) = edit.preedit() else {
-        return (value.to_owned(), None, None);
+        let placeholder = value.is_empty() && element.placeholder().is_some();
+        return EditDisplay {
+            text: if placeholder {
+                element.placeholder().unwrap_or_default().to_owned()
+            } else {
+                shown_value
+            },
+            preedit: None,
+            composition: None,
+            placeholder,
+        };
     };
     let chars = value.chars().count();
-    let preedit_chars = preedit.chars().count();
+    let shown_preedit = if password {
+        masked(preedit)
+    } else {
+        preedit.to_owned()
+    };
+    let preedit_chars = shown_preedit.chars().count();
     let (start, end) = edit
         .composition()
         .unwrap_or((edit.caret().saturating_sub(preedit_chars), edit.caret()));
     let start = start.min(chars);
     let end = end.max(start).min(chars);
-    let mut display = String::with_capacity(value.len() + preedit.len());
-    display.push_str(&value[..byte_at(value, start)]);
-    display.push_str(preedit);
-    display.push_str(&value[byte_at(value, end)..]);
-    (
-        display,
-        Some(CharRange::new(start, start + preedit_chars)),
-        Some((start, end)),
-    )
+    let mut display = String::with_capacity(shown_value.len() + shown_preedit.len());
+    display.push_str(&shown_value[..byte_at(&shown_value, start)]);
+    display.push_str(&shown_preedit);
+    display.push_str(&shown_value[byte_at(&shown_value, end)..]);
+    EditDisplay {
+        text: display,
+        preedit: Some(CharRange::new(start, start + preedit_chars)),
+        composition: Some((start, end)),
+        placeholder: false,
+    }
 }
 
 fn byte_at(value: &str, char_offset: usize) -> usize {

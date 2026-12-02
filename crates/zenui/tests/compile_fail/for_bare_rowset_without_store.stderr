@@ -58,7 +58,7 @@ help: the following other types implement trait `IntoForSource`
   | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ `ForSource<R>`
 ...
   | impl<R: Row, F: FilterSpec<R>> IntoForSource for Rows<R, F> {
-  | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ `Rows<R, F>`
+  | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ `zenui::model::Rows<R, F>`
 note: required by a bound in `zenui::view::for_each`
  --> $WORKSPACE/crates/view/src/plan.rs
   |

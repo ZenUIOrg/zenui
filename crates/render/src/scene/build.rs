@@ -8,7 +8,8 @@
 use std::collections::HashMap;
 
 use taffy::NodeId as TaffyNodeId;
-use taffy::prelude::{Style, TaffyTree};
+use taffy::ResolveOrZero;
+use taffy::prelude::{Style, TaffyTree, length};
 use zenui_presentation::{
     Appearance, NodeId, PresentationKey, PresentationSnapshot, SnapshotAttr, SnapshotElement,
     SnapshotNode, SnapshotOrientation, SnapshotState,
@@ -34,7 +35,20 @@ use super::style::{ElementState, Intrinsic, ResolvedStyle, resolve_style};
 /// 快照发布的数据属性。class 与 style:* 不在其中：场景 seam 不理解它们，
 /// 因此显式报错而不是静默丢弃。角色、名称、状态、方向、层级、值范围与关系
 /// 不进入属性列表，场景从 `SnapshotSemantics` 读取。
-const SUPPORTED_ATTRS: &[&str] = &["value", "checked", "disabled", "id", "type", "name", "alt"];
+const SUPPORTED_ATTRS: &[&str] = &[
+    "value",
+    "checked",
+    "disabled",
+    "id",
+    "type",
+    "name",
+    "alt",
+    "multiline",
+    "rows",
+    "placeholder",
+    "password",
+    "max-length",
+];
 
 /// 只有 `overlay` intrinsic 接受的数据属性；放置键落在快照属性列表里。
 pub(super) const OVERLAY_ATTRS: &[&str] = &[
@@ -154,7 +168,7 @@ pub(super) fn element_layout(
         indeterminate: state_flag(SnapshotState::Indeterminate),
         invalid: state_flag(SnapshotState::Invalid),
     };
-    let (style, resolved, declared_cursor) = resolve_style(
+    let (mut style, mut resolved, declared_cursor) = resolve_style(
         with_grow(base, top_level),
         element.id(),
         element.styles(),
@@ -163,6 +177,28 @@ pub(super) fn element_layout(
         env.text_scale_percent(),
         env.direction(),
     )?;
+    // 多行编辑器拥有内部滚动：默认高度由行数决定，垂直轴默认 overflow auto。
+    // 显式高度与溢出声明仍由作者赢；默认只补在两者都缺席时。
+    if intrinsic == Intrinsic::TextInput && element.multiline() {
+        let declared = |property| {
+            element
+                .styles()
+                .iter()
+                .any(|declaration| declaration.property() == property)
+        };
+        if !declared(zenui_style::Property::Height) {
+            let padding = style.padding.resolve_or_zero(None, |_, _| 0.0);
+            let border = style.border.resolve_or_zero(None, |_, _| 0.0);
+            let line_height = resolved.font_size() * resolved.line_height();
+            let rows = f32::from(element.rows().unwrap_or(3).max(1));
+            style.size.height = length(
+                rows * line_height + padding.top + padding.bottom + border.top + border.bottom,
+            );
+        }
+        if !declared(zenui_style::Property::OverflowY) {
+            resolved.set_overflow_y(zenui_style::Overflow::Auto);
+        }
+    }
     // 声明值覆盖默认；分隔条按语义方向细化默认，方向环境不参与。
     let vocabulary_intrinsic = cursor_intrinsic(intrinsic);
     let cursor = declared_cursor.or_else(|| {
@@ -175,7 +211,7 @@ pub(super) fn element_layout(
         }
     });
     let cursor_control = Cursor::is_control(vocabulary_intrinsic, role);
-    let display_text = (intrinsic == Intrinsic::TextInput).then(|| display_text(element).0);
+    let display_text = (intrinsic == Intrinsic::TextInput).then(|| display_text(element).text);
     let icon = (intrinsic == Intrinsic::Icon)
         .then(|| resolve_icon(element, env))
         .transpose()?;

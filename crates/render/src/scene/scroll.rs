@@ -20,9 +20,11 @@ use zenui_style::{Direction, Overflow};
 
 use crate::layout::geometry::{Point, Rect, Viewport};
 use crate::paint::Scrollbar;
+use crate::text::TextShaper;
 
 use super::retained::RetainedLayout;
 use super::stacking::SceneLayer;
+use super::style::Intrinsic;
 
 /// 覆盖式滚动条的默认厚度（逻辑像素）。
 pub(super) const DEFAULT_SCROLLBAR_WIDTH: f32 = 8.0;
@@ -287,6 +289,7 @@ pub(super) fn plan(
     viewport: Viewport,
     env: &super::SceneEnv,
     bases: &HashMap<TaffyNodeId, TaffyNodeId>,
+    shaper: &mut TextShaper,
 ) -> ScrollPlan {
     let requested = env.scroll_offset_map();
     let root_layout = layout
@@ -314,6 +317,7 @@ pub(super) fn plan(
         &origins,
         &extents,
         &requested,
+        shaper,
         &mut containers,
     );
     ScrollPlan {
@@ -333,6 +337,7 @@ pub(super) fn plan_subtree(
     root: TaffyNodeId,
     env: &super::SceneEnv,
     bases: &HashMap<TaffyNodeId, TaffyNodeId>,
+    shaper: &mut TextShaper,
     containers: &mut HashMap<TaffyNodeId, ContainerPlan>,
 ) {
     let requested = env.scroll_offset_map();
@@ -341,7 +346,7 @@ pub(super) fn plan_subtree(
     let mut extents = HashMap::new();
     measure(layout, root, bases, &origins, &mut extents);
     collect_containers(
-        layout, root, bases, &origins, &extents, &requested, containers,
+        layout, root, bases, &origins, &extents, &requested, shaper, containers,
     );
 }
 
@@ -467,6 +472,7 @@ fn resolved_overflow(layout: &RetainedLayout, node: TaffyNodeId) -> (Overflow, O
 }
 
 /// 记录每个可滚动元素容器的内容范围与夹取后的偏移。
+#[allow(clippy::too_many_arguments)]
 fn collect_containers(
     layout: &RetainedLayout,
     node: TaffyNodeId,
@@ -474,6 +480,7 @@ fn collect_containers(
     origins: &HashMap<TaffyNodeId, Point>,
     extents: &HashMap<TaffyNodeId, Extent>,
     requested: &HashMap<NodeId, ScrollOffset>,
+    shaper: &mut TextShaper,
     containers: &mut HashMap<TaffyNodeId, ContainerPlan>,
 ) {
     if let Some(meta) = layout.meta.get(&node)
@@ -515,6 +522,17 @@ fn collect_containers(
                     child_bottom = child_bottom.max(extent.bottom);
                 }
             }
+            // 文本输入没有子节点：它自己整形的多行文本是滚动内容。用与
+            // 发射相同的整形缓存测量自然尺寸，只读布局，不改变任何节点。
+            if meta.intrinsic == Some(Intrinsic::TextInput)
+                && let Some(context) = layout.tree.get_node_context(node)
+            {
+                let (content_origin, content_width) =
+                    crate::layout::content_box(border_box, node_layout);
+                let shaped = shaper.shape(&context.text, content_width, context.style);
+                child_right = child_right.max(content_origin.x + shaped.layout().width());
+                child_bottom = child_bottom.max(content_origin.y + shaped.layout().height());
+            }
             let content_width = (child_right - padding_box.x).max(padding_box.width);
             let content_height = (child_bottom - padding_box.y).max(padding_box.height);
             let max_x = if overflow_x.is_scrollable() {
@@ -554,7 +572,7 @@ fn collect_containers(
         .unwrap_or_default();
     for child in children {
         collect_containers(
-            layout, child, bases, origins, extents, requested, containers,
+            layout, child, bases, origins, extents, requested, shaper, containers,
         );
     }
 }

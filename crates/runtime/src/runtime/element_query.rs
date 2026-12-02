@@ -1,6 +1,7 @@
 //! 元素属性、样式、事件、绑定表与语义的只读访问器。
 
 use super::*;
+use crate::text_edit::EditorConfig;
 
 impl State {
     pub(crate) fn element_tag(&self, element: usize) -> &'static str {
@@ -107,6 +108,40 @@ impl State {
             .find(|attr| attr.name == name)
             .and_then(|attr| attr.binding)?;
         self.element_binding_table(element)?.text_current(binding)
+    }
+
+    /// 已提交的布尔数据属性。
+    pub(crate) fn element_attr_bool(&self, element: usize, name: &str) -> Option<bool> {
+        let binding = self
+            .element_attrs(element)
+            .iter()
+            .find(|attr| attr.name == name)
+            .and_then(|attr| attr.binding)?;
+        self.element_binding_table(element)?.bool_current(binding)
+    }
+
+    /// 文本输入当前的编辑器配置。
+    ///
+    /// 配置来自已提交的数据与语义属性；值阶段每次刷新后重新读取，绑定驱动
+    /// 的 `multiline`、`read-only` 与 `max-length` 因此在下一帧生效。非文本
+    /// 输入返回默认配置，调用方只对文本输入使用它。
+    pub(crate) fn editor_config(&self, element: usize) -> EditorConfig {
+        let read_only = self
+            .element_attrs(element)
+            .iter()
+            .find(|attr| attr.key == Some(AttrKey::ReadOnly))
+            .and_then(|attr| attr.binding)
+            .and_then(|binding| self.element_binding_table(element)?.bool_current(binding))
+            .unwrap_or(false);
+        EditorConfig {
+            multiline: self
+                .element_attr_bool(element, "multiline")
+                .unwrap_or(false),
+            max_length: self
+                .element_attr_text(element, "max-length")
+                .and_then(|text| text.parse().ok()),
+            read_only,
+        }
     }
 
     /// 元素所属树的绑定表；元素已释放时返回 `None`。

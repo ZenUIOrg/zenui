@@ -23,7 +23,7 @@ mod preferences;
 mod tray;
 mod window;
 
-pub use clipboard::{ClipboardError, ClipboardProvider, single_line_text};
+pub use clipboard::{ClipboardError, ClipboardProvider, multiline_text, single_line_text};
 pub use context_menu::{ContextMenuPresenter, ContextMenuRequest};
 pub use dialog::FileDialogPresenter;
 pub use error::ProviderError;

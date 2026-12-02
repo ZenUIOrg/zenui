@@ -635,15 +635,15 @@ fn unsupported_tags_and_attributes_are_explicit_errors() {
     app.open_window("main", |_| {
         Ok(MountPlan::new(vec![zenui::view::element(
             "text-input",
-            vec![zenui::view::attr("placeholder", "type here")],
+            vec![zenui::view::attr("spellcheck", "true")],
             Vec::new(),
         )]))
     })
     .expect("window");
     let snapshot = app.presentation().expect("snapshot");
     match Scene::build(&snapshot, viewport(800.0)) {
-        Err(SceneError::UnsupportedAttribute { name, .. }) => assert_eq!(name, "placeholder"),
-        other => panic!("expected UnsupportedAttribute for placeholder, got {other:?}"),
+        Err(SceneError::UnsupportedAttribute { name, .. }) => assert_eq!(name, "spellcheck"),
+        other => panic!("expected UnsupportedAttribute for spellcheck, got {other:?}"),
     }
 
     let mut app = Runtime::new();

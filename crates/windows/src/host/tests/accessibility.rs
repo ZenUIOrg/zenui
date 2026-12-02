@@ -14,8 +14,9 @@ use windows::Win32::UI::Accessibility::{
     ISelectionProvider, IWindowProvider, UIA_ButtonControlTypeId, UIA_ControlTypePropertyId,
     UIA_DataItemControlTypeId, UIA_ExpandCollapseExpandCollapseStatePropertyId,
     UIA_ExpandCollapsePatternId, UIA_HyperlinkControlTypeId, UIA_IsDialogPropertyId,
-    UIA_LiveSettingPropertyId, UIA_MenuControlTypeId, UIA_MenuItemControlTypeId, UIA_PROPERTY_ID,
-    UIA_PaneControlTypeId, UIA_RangeValueIsReadOnlyPropertyId, UIA_RangeValueLargeChangePropertyId,
+    UIA_IsPasswordPropertyId, UIA_LiveSettingPropertyId, UIA_MenuControlTypeId,
+    UIA_MenuItemControlTypeId, UIA_PROPERTY_ID, UIA_PaneControlTypeId,
+    UIA_RangeValueIsReadOnlyPropertyId, UIA_RangeValueLargeChangePropertyId,
     UIA_RangeValueMaximumPropertyId, UIA_RangeValueMinimumPropertyId, UIA_RangeValuePatternId,
     UIA_RangeValueSmallChangePropertyId, UIA_RangeValueValuePropertyId,
     UIA_SelectionCanSelectMultiplePropertyId, UIA_SelectionIsSelectionRequiredPropertyId,
@@ -3342,4 +3343,134 @@ fn assert_not_supported(error: windows::core::Error) {
 
 fn assert_invalid_operation(error: windows::core::Error) {
     assert_eq!(error.code(), HRESULT(UIA_E_INVALIDOPERATION as i32));
+}
+
+fn open_editor_variants_probe() -> Host {
+    let mut runtime = Runtime::new();
+    runtime
+        .declare_windows(|catalog| {
+            catalog.window(WindowSpec::new(MAIN).primary().sized(320, 100), |_| {
+                let body = signal(String::from("one\n两\nthree\nfour"));
+                let secret = signal(String::from("hunter2"));
+                let locked = signal(String::from("fixed"));
+                view! {
+                    <view>
+                        <text-input
+                            aria:label="Body"
+                            value={body}
+                            multiline={true}
+                            rows={2}
+                            on:input={move |next: String| body.set(next)}
+                        />
+                        <text-input
+                            aria:label="Secret"
+                            value={secret}
+                            password={true}
+                            on:input={move |next: String| secret.set(next)}
+                        />
+                        <text-input
+                            aria:label="Locked"
+                            value={locked}
+                            read-only={true}
+                            on:input={move |next: String| locked.set(next)}
+                        />
+                    </view>
+                }
+            })?;
+            Ok(())
+        })
+        .expect("declare the editor variants window");
+    runtime.show(MAIN).expect("show the editor variants window");
+    let mut host =
+        Host::open(runtime, HostConfig::hidden()).expect("open the editor variants host");
+    host.render().expect("render the editor variants");
+    host
+}
+
+#[test]
+fn multiline_and_password_inputs_publish_scroll_text_and_password_contracts() {
+    let mut host = open_editor_variants_probe();
+    let root = root_fragment(&mut host);
+
+    // 多行输入拥有内部滚动：内容溢出时暴露 ScrollPattern。
+    let body = provider_named(&root, "Body");
+    let _: IScrollProvider = pattern(&body, UIA_ScrollPatternId);
+    let text: ITextProvider = pattern(&body, UIA_TextPatternId);
+    let document = unsafe { text.DocumentRange() }.expect("document range");
+    assert_eq!(
+        range_text(&document),
+        "one\n两\nthree\nfour",
+        "TextPattern covers the committed multi-line value"
+    );
+
+    // 跨行 selection 的 UTF-16 范围与运行时字符偏移一致。
+    let body_id = host
+        .presentation(MAIN)
+        .expect("snapshot")
+        .find_label("Body")
+        .expect("body input")
+        .id();
+    host.runtime
+        .set_selection_node(body_id, 2, 5)
+        .expect("select across the first newline");
+    host.render().expect("render the cross-line selection");
+    let ranges = unsafe { text.GetSelection() }.expect("selection");
+    let selected = text_range_at(ranges, 0);
+    assert_eq!(
+        range_text(&selected),
+        "e\n两",
+        "the UTF-16 range spans the newline"
+    );
+
+    // 密码输入暴露 IsPassword，文档与 Value 都是逐字符掩码。
+    let secret = provider_named(&root, "Secret");
+    assert!(
+        bool_property(&secret, UIA_IsPasswordPropertyId),
+        "UIA reports IsPassword"
+    );
+    let text: ITextProvider = pattern(&secret, UIA_TextPatternId);
+    let document = unsafe { text.DocumentRange() }.expect("document range");
+    assert_eq!(
+        range_text(&document),
+        "\u{2022}\u{2022}\u{2022}\u{2022}\u{2022}\u{2022}\u{2022}",
+        "TextPattern returns the masked document"
+    );
+    let value: IValueProvider = pattern(&secret, UIA_ValuePatternId);
+    let published = unsafe { value.Value() }.expect("value");
+    assert_eq!(
+        published.to_string(),
+        "\u{2022}\u{2022}\u{2022}\u{2022}\u{2022}\u{2022}\u{2022}",
+        "ValuePattern never returns the password plaintext"
+    );
+    let secret_id = host
+        .presentation(MAIN)
+        .expect("snapshot")
+        .find_label("Secret")
+        .expect("password input")
+        .id();
+    host.runtime
+        .set_selection_node(secret_id, 0, 3)
+        .expect("select masked characters");
+    host.render().expect("render the password selection");
+    let ranges = unsafe { text.GetSelection() }.expect("selection");
+    let selected = text_range_at(ranges, 0);
+    assert_eq!(
+        range_text(&selected),
+        "\u{2022}\u{2022}\u{2022}",
+        "password selections stay masked"
+    );
+
+    // 只读输入仍然可读，但 ValuePattern 报告只读并拒绝写入。
+    let locked = provider_named(&root, "Locked");
+    assert!(
+        !bool_property(&locked, UIA_IsPasswordPropertyId),
+        "a plain input is not a password field"
+    );
+    let value: IValueProvider = pattern(&locked, UIA_ValuePatternId);
+    assert_eq!(unsafe { value.IsReadOnly() }.expect("read-only").0, 1);
+    let error = unsafe { value.SetValue(w!("changed")) }.expect_err("read-only rejects writes");
+    assert_eq!(
+        error.code(),
+        windows::core::HRESULT(UIA_E_ELEMENTNOTAVAILABLE as i32)
+    );
 }
