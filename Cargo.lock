@@ -2616,6 +2616,7 @@ dependencies = [
  "wgpu",
  "windows",
  "windows-core",
+ "zenui-behavior",
  "zenui-demo",
  "zenui-host",
  "zenui-macro",

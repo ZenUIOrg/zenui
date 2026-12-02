@@ -99,6 +99,10 @@ _Avoid_: focus group state, tab index manager
 行为内的字符累积与匹配：已提交文本按注入时钟累积，达到重置间隔后重新开始；大小写不敏感地匹配启用成员的前缀，重复字符在匹配成员之间循环。IME preedit 不进入累积，组合提交后的文本才作为一段查询（[roving focus 与 typeahead 行为](docs/internals/roving与typeahead.md)）。
 _Avoid_: autocomplete input, search field
 
+**Popup stack**:
+组件挂载拥有的 overlay 行为栈（`zenui::ui::behavior::popup`）：每个 popup 以稳定 `PopupId` 注册，打开顺序即层叠顺序，父项关闭先关闭仍在打开的子项；dismiss 原因互斥且按优先级收敛，受控模式只产生打开/关闭提案。放置、模态焦点作用域与进出场动画分别属于 B03、B07 与 B09，模型不复制它们（[弹层行为](docs/internals/弹层行为.md)）。
+_Avoid_: global overlay manager, popup singleton
+
 **Macro root**:
 `view!` 与 `component` 展开时生成的路径前缀；默认是 `::zenui` facade，内部 crate 用 `root = <path>;` 或 `#[component(root = <path>)]` 指向 `::zenui_runtime`，不需要 `extern crate … as zenui` 别名（[facade 规范路径](docs/internals/facade-规范路径.md#宏契约)）。
 _Avoid_: facade alias, extern crate hack

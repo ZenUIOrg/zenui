@@ -165,6 +165,38 @@ fn roving_behavior_is_reachable_through_the_component_path() {
 }
 
 #[test]
+fn popup_behavior_is_reachable_through_the_component_path() {
+    use zenui::ui::behavior::kernel::Command;
+    use zenui::ui::behavior::popup::{
+        DismissReason, FocusRestore, PopupChange, PopupConfig, PopupEvent, PopupStack,
+    };
+
+    let mut stack = PopupStack::<&'static str>::new();
+    let panel = stack
+        .register(
+            PopupConfig::new("panel")
+                .with_trigger("trigger")
+                .with_focus_restore(FocusRestore::Trigger),
+        )
+        .expect("register");
+    let opened = stack.apply(PopupEvent::RequestOpen { id: panel });
+    assert_eq!(opened.commands(), &[Command::Open("panel")]);
+
+    let closed = stack.apply(PopupEvent::Escape);
+    assert_eq!(
+        closed.commands(),
+        &[Command::Close("panel"), Command::Focus("trigger")]
+    );
+    assert_eq!(
+        closed.changes(),
+        &[PopupChange::Closed {
+            id: panel,
+            reason: DismissReason::Escape,
+        }]
+    );
+}
+
+#[test]
 fn locale_provider_is_reachable_through_the_component_path() {
     // 组件与测试共用同一个 provider；这里经 facade 的规范路径构造。
     use zenui::ui::behavior::locale::{CivilDate, Locale, LocaleProvider};
