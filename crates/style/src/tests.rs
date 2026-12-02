@@ -924,3 +924,35 @@ fn inline_declarations_carry_the_inline_origin() {
 fn an_empty_literal_has_no_declarations() {
     assert!(parse_class_literal("   ").expect("parse").is_empty());
 }
+
+#[test]
+fn cursor_utilities_map_to_the_closed_vocabulary_and_are_base_only() {
+    let parsed = parse_class_literal(
+        "cursor-default cursor-text cursor-pointer cursor-grab cursor-grabbing \
+         cursor-col-resize cursor-row-resize cursor-not-allowed",
+    )
+    .expect("parse");
+    assert_eq!(
+        parsed,
+        [
+            Cursor::Default,
+            Cursor::Text,
+            Cursor::Pointer,
+            Cursor::Grab,
+            Cursor::Grabbing,
+            Cursor::ResizeHorizontal,
+            Cursor::ResizeVertical,
+            Cursor::NotAllowed,
+        ]
+        .into_iter()
+        .map(|cursor| declaration(Property::Cursor, StyleValue::Cursor(cursor)))
+        .collect::<Vec<_>>()
+    );
+    let state = parse_class_literal("hover:cursor-pointer").expect_err("cursor is not paint");
+    assert_eq!(
+        state[0].message(),
+        "state variants may only set paint properties"
+    );
+    let unknown = parse_class_literal("cursor-wait").expect_err("unknown cursor");
+    assert_eq!(unknown[0].message(), "unknown class token");
+}

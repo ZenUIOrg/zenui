@@ -7,6 +7,7 @@ use zenui::style::Direction;
 use zenui::style::vocabulary::{PlacementAlign, PlacementSide};
 use zenui::{Runtime, WindowSpec, view};
 use zenui_demo::open_todo_window;
+use zenui_render::{Cursor, Point};
 use zenui_test::{
     BuiltinIcon, ControlType, IconCommand, IconPath, IconRegistry, IconShape, TestApp,
 };
@@ -416,5 +417,65 @@ fn an_overlay_intrinsic_publishes_its_attributes_and_placement() {
         tree.find_name("Popup").map(|node| node.control_type()),
         Some(ControlType::Group),
         "overlay content keeps its logical parentage and UIA bounds"
+    );
+}
+
+fn cursor_window(_: WindowCtx) -> MountResult<MountPlan> {
+    view! {
+        <view>
+            <text-input aria:label="editor" />
+            <button aria:label="disabled" disabled={true}>"Disabled"</button>
+            <view
+                aria:label="handle"
+                class="cursor-grab"
+                style:height={once(px(40.0))}
+            />
+            <view
+                aria:label="split"
+                role="separator"
+                orientation="vertical"
+                style:height={once(px(8.0))}
+            />
+        </view>
+    }
+}
+
+#[test]
+fn the_headless_scene_projects_cursor_semantics() {
+    let mut app = TestApp::new();
+    app.declare_windows(|catalog| {
+        catalog.window(WindowSpec::new("main").primary(), cursor_window)?;
+        Ok(())
+    })
+    .expect("catalog");
+    let window = app.show("main").expect("show");
+    let mut win = app.window(window).expect("view");
+    let snapshot = win.snapshot().expect("snapshot");
+    let scene = win.scene().expect("scene");
+    let id = |label| snapshot.find_label(label).expect("label").id();
+    let center = |node| {
+        let rect = scene.node(node).expect("element").rect();
+        Point::new(rect.x + rect.width / 2.0, rect.y + rect.height / 2.0)
+    };
+    assert_eq!(
+        scene.cursor_at(center(id("editor")), false),
+        Cursor::Text,
+        "editors use the text cursor"
+    );
+    assert_eq!(
+        scene.cursor_at(center(id("disabled")), false),
+        Cursor::NotAllowed,
+        "disabled controls reject the pointer"
+    );
+    assert_eq!(scene.cursor_at(center(id("handle")), false), Cursor::Grab);
+    assert_eq!(
+        scene.cursor_at(center(id("handle")), true),
+        Cursor::Grabbing,
+        "the pressed projection does not mutate the scene"
+    );
+    assert_eq!(
+        scene.cursor_at(center(id("split")), false),
+        Cursor::ResizeHorizontal,
+        "a vertical separator resizes columns"
     );
 }

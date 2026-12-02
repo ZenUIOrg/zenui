@@ -380,6 +380,24 @@ pub(super) unsafe extern "system" fn wndproc(
             }
             LRESULT(1)
         }
+        WM_SETCURSOR => {
+            // 客户区光标由场景投影决定；非客户区（边框、标题栏）保留系统
+            // 默认的缩放/移动光标。认领时必须返回 TRUE，否则默认过程会覆盖。
+            let hit = (lparam.0 as usize & 0xFFFF) as u32;
+            if hit != HTCLIENT {
+                return unsafe { DefWindowProcW(hwnd, message, wparam, lparam) };
+            }
+            let mut claimed = false;
+            // 安全：派发期间不持有宿主引用，窗口过程借出一次。
+            unsafe {
+                with_host(hwnd, |host| claimed = host.set_cursor_for_hwnd(hwnd));
+            }
+            if claimed {
+                LRESULT(1)
+            } else {
+                unsafe { DefWindowProcW(hwnd, message, wparam, lparam) }
+            }
+        }
         WM_DPICHANGED => {
             let suggested = lparam.0 as *const RECT;
             if !suggested.is_null() {

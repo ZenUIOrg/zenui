@@ -53,12 +53,13 @@ use windows::Win32::UI::WindowsAndMessaging::{
     CS_DBLCLKS, CS_HREDRAW, CS_VREDRAW, CW_USEDEFAULT, CheckMenuItem, CreateWindowExW,
     DefWindowProcW, DestroyWindow, DispatchMessageW, EnableMenuItem, GWLP_USERDATA, GetClientRect,
     GetCursorPos, GetForegroundWindow, GetMenu, GetMenuItemCount, GetMenuItemID, GetMessageW,
-    GetSystemMetrics, GetWindowLongPtrW, HACCEL, HICON, HMENU, IDC_ARROW, IDI_APPLICATION,
-    IsIconic, IsZoomed, KillTimer, LoadCursorW, LoadIconW, MF_BYCOMMAND, MF_CHECKED, MF_ENABLED,
-    MF_GRAYED, MF_UNCHECKED, MSG, PM_REMOVE, PT_PEN, PT_TOUCH, PeekMessageW, PostMessageW,
-    RegisterClassExW, RegisterWindowMessageW, SC_CLOSE, SM_CXDOUBLECLK, SPI_GETHIGHCONTRAST,
-    SPI_GETWHEELSCROLLLINES, SW_HIDE, SW_RESTORE, SW_SHOW, SWP_NOACTIVATE, SWP_NOMOVE,
-    SWP_NOZORDER, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, SetForegroundWindow, SetTimer,
+    GetSystemMetrics, GetWindowLongPtrW, HACCEL, HCURSOR, HICON, HMENU, HTCLIENT, IDC_ARROW,
+    IDC_HAND, IDC_IBEAM, IDC_NO, IDC_SIZEALL, IDC_SIZENS, IDC_SIZEWE, IDI_APPLICATION, IsIconic,
+    IsZoomed, KillTimer, LoadCursorW, LoadIconW, MF_BYCOMMAND, MF_CHECKED, MF_ENABLED, MF_GRAYED,
+    MF_UNCHECKED, MSG, PM_REMOVE, PT_PEN, PT_TOUCH, PeekMessageW, PostMessageW, RegisterClassExW,
+    RegisterWindowMessageW, SC_CLOSE, SM_CXDOUBLECLK, SPI_GETHIGHCONTRAST, SPI_GETWHEELSCROLLLINES,
+    SW_HIDE, SW_RESTORE, SW_SHOW, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOZORDER,
+    SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, SetCursor, SetForegroundWindow, SetTimer,
     SetWindowLongPtrW, SetWindowPos, ShowWindow, SystemParametersInfoW, TranslateAcceleratorW,
     TranslateMessage, WINDOW_EX_STYLE, WM_CAPTURECHANGED, WM_CHAR, WM_CLOSE, WM_COMMAND,
     WM_CONTEXTMENU, WM_DESTROY, WM_DPICHANGED, WM_ENTERMENULOOP, WM_GETDPISCALEDSIZE, WM_GETOBJECT,
@@ -66,12 +67,12 @@ use windows::Win32::UI::WindowsAndMessaging::{
     WM_INITMENUPOPUP, WM_KEYDOWN, WM_KILLFOCUS, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP,
     WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEHWHEEL, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NULL, WM_PAINT,
     WM_POINTERCAPTURECHANGED, WM_POINTERDOWN, WM_POINTERENTER, WM_POINTERHWHEEL, WM_POINTERLEAVE,
-    WM_POINTERUP, WM_POINTERUPDATE, WM_POINTERWHEEL, WM_RBUTTONDOWN, WM_RBUTTONUP,
+    WM_POINTERUP, WM_POINTERUPDATE, WM_POINTERWHEEL, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SETCURSOR,
     WM_SETTINGCHANGE, WM_SIZE, WM_SYSCOMMAND, WM_SYSKEYDOWN, WM_TIMER, WNDCLASSEXW,
     WS_OVERLAPPEDWINDOW, WS_POPUP,
 };
 
-use windows::core::{HSTRING, w};
+use windows::core::{HSTRING, PCWSTR, w};
 use zenui_host::{
     ClipboardProvider, ContextMenuPresenter, ContextMenuRequest, FileDialogPresenter, HostWindowId,
     ProviderError, SystemPreferences, SystemPreferencesProvider, TrayIcon, TrayIconRequest,
@@ -88,13 +89,14 @@ use crate::file_dialog::NativeFileDialog;
 use crate::ole::{OleApartment, OleError};
 use crate::shortcuts::{EditorAction, accelerator_is_shadowed, editor_shortcut};
 use zenui_render::{
-    Direction, GpuRenderer, HighContrastColors, IconRegistry, InteractionPaths, PaintCache,
+    Cursor, Direction, GpuRenderer, HighContrastColors, IconRegistry, InteractionPaths, PaintCache,
     PaintStats, Point, Rect, RenderTargetConfig, Scene, SceneCache, SceneEnv, SceneRowBand,
     ScrollAxis, ScrollContainer, ScrollOffset, Scrollbar, TextAssets, Viewport, Visual, wgpu,
 };
 
 pub mod accessibility;
 pub mod clipboard;
+mod cursor;
 mod dialog;
 mod gpu;
 mod ime;
@@ -108,6 +110,7 @@ use crate::host::preferences::{
     bump_env_generation, high_contrast_colors, scene_env, system_wheel_lines,
 };
 
+use self::cursor::CursorResources;
 #[cfg(test)]
 use crate::host::dialog::file_dialog_ole_error;
 use crate::host::gpu::{DeviceLossSignal, LossPhase};
@@ -434,11 +437,15 @@ struct WindowHost {
     /// 这个窗口树自己的文本与保留布局缓存；随窗口树一起释放。
     scene_cache: SceneCache,
     pointer: Option<Point>,
+    /// 当前指针按键状态；只用于把抓取光标投影为抓取中。
+    pointer_buttons: zenui_runtime::PointerButtons,
     /// 当前按压的指针身份；捕获丢失时按同一 id 派发 pointercancel。
     pointer_id: u32,
     pointer_type: zenui_runtime::PointerType,
     hovered: Option<NodeId>,
     pressed: Option<NodeId>,
+    /// 最近一次应用的光标；隐藏、关闭与瞬态清理时回到默认。
+    cursor: Cursor,
     release_capture: bool,
     tracking_leave: bool,
     keyboard_modality: bool,
@@ -582,6 +589,8 @@ pub struct Host {
     direction: Direction,
     /// 所有窗口共用的自定义图标登记表；环境构造按引用共享。
     icons: Arc<IconRegistry>,
+    /// 进程内标准光标句柄；所有窗口共用。
+    cursors: CursorResources,
     /// 系统偏好采样 seam；默认是原生实现，测试与嵌入方可以替换。
     preferences_provider: Box<dyn SystemPreferencesProvider>,
     /// 测试注入的设置变化采样；真实宿主直接读取系统。

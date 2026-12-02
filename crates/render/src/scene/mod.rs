@@ -38,7 +38,7 @@ pub use view::{PresentationApply, PresentationView};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use zenui_presentation::{NodeId, PresentationDelta, PresentationSnapshot, SnapshotElement};
-use zenui_style::Direction;
+use zenui_style::{Cursor, Direction};
 
 use crate::assets::{TextAssetError, TextAssets};
 use crate::gpu::RenderPalette;
@@ -108,6 +108,8 @@ pub struct SceneElement {
     hovered: bool,
     pointer_pressed: bool,
     focused: bool,
+    /// 已解析的光标：声明值、角色/固有默认、祖先继承与禁用覆盖的结果。
+    cursor: Cursor,
     text: Vec<TextRun>,
     caret_stops: Option<Vec<CaretStop>>,
     placement: Option<ResolvedPlacement>,
@@ -206,6 +208,16 @@ impl SceneElement {
     /// 该元素是否是 `SceneEnv` 里当前按住的节点。
     pub const fn pointer_pressed(&self) -> bool {
         self.pointer_pressed
+    }
+
+    /// 指针悬停在该元素上时应显示的语义光标。
+    ///
+    /// 这是已提交状态的解析结果：显式 `cursor-*` class 优先于角色/固有默认；
+    /// 没有自身声明时沿用最近祖先的解析值。禁用控件及其子树解析为
+    /// [`Cursor::NotAllowed`]；`Grab` 是否显示为 `Grabbing` 由指针按键瞬态
+    /// 的投影决定，见 [`Scene::cursor_at`]。
+    pub const fn cursor(&self) -> Cursor {
+        self.cursor
     }
 
     /// 绘制在该元素盒内的文本 run，包含按钮标题等裸文本子节点。
@@ -1098,6 +1110,39 @@ impl Scene {
             current = element.parent;
         }
         Some(HitChain { levels })
+    }
+
+    /// 指针位置与按键瞬态下应显示的光标。
+    ///
+    /// 命中规则与 [`Scene::hit_test`] 相同：窗口 overlay 层先于页面内容，
+    /// 滚动条覆盖层不产生元素光标。`pointer_down` 为真时，抓取区域从
+    /// [`Cursor::Grab`] 投影为 [`Cursor::Grabbing`]；没有命中、指针在视口外
+    /// 或滚动条上时返回 [`Cursor::Default`]。
+    ///
+    /// 这是宿主唯一的光标解析入口：按键瞬态只是输入，解析仍只读取已提交的
+    /// 场景与语义。
+    pub fn cursor_at(&self, point: Point, pointer_down: bool) -> Cursor {
+        if self.scrollbars().iter().any(|bar| bar.hit(point)) {
+            return Cursor::Default;
+        }
+        self.hit_test(point)
+            .and_then(|node| self.cursor_for(node, pointer_down))
+            .unwrap_or_default()
+    }
+
+    /// 指定元素在指针按键瞬态下的光标；元素不在场景中时返回 `None`。
+    ///
+    /// 指针捕获期间宿主用捕获目标调用本方法，因此捕获目标在指针离开其
+    /// 矩形后仍保持同一光标；元素失效时宿主回退到 [`Scene::cursor_at`]。
+    pub fn cursor_for(&self, node: NodeId, pointer_down: bool) -> Option<Cursor> {
+        self.node(node).map(|element| {
+            let cursor = element.cursor();
+            if pointer_down {
+                cursor.pressed()
+            } else {
+                cursor
+            }
+        })
     }
 
     /// 按绘制顺序排列的文本编辑装饰。

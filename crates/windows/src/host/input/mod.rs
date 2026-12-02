@@ -101,6 +101,7 @@ impl Host {
         self.clear_pressed_except(window.ctx.key());
         window.char_suppression = None;
         window.pointer = Some(point);
+        window.pointer_buttons = sample.buttons;
         window.pointer_id = sample.id;
         window.pointer_type = sample.pointer_type;
         window.paint_requested = true;
@@ -113,6 +114,7 @@ impl Host {
             .and_then(|scene| scene.scrollbar_at(point))
         {
             window.hovered = None;
+            self.refresh_cursor(window);
             return self.scrollbar_pressed(window, bar, point);
         }
 
@@ -153,6 +155,7 @@ impl Host {
                 .blur_in(window.ctx)
                 .map_err(HostError::WindowState)?;
             self.surface_report(Some(window.ctx.key()), &report);
+            self.refresh_cursor(window);
             return Ok(());
         };
         window.hovered = Some(node);
@@ -172,6 +175,7 @@ impl Host {
             // 松开时 runtime 按同一目标合成 click。
             window.pressed = self.runtime.click_target(node).ok().flatten();
         }
+        self.refresh_cursor(window);
         Ok(())
     }
 
@@ -199,8 +203,10 @@ impl Host {
             sample.physical.1 as f32 / scale,
         );
         window.pointer = Some(point);
+        window.pointer_buttons = sample.buttons;
         self.arm_leave_tracking(window);
         if window.scrollbar_drag.is_some() {
+            self.refresh_cursor(window);
             return self.drag_scrollbar(window, point);
         }
 
@@ -232,6 +238,7 @@ impl Host {
         if changed {
             window.paint_requested = true;
         }
+        self.refresh_cursor(window);
         Ok(())
     }
 
@@ -254,9 +261,11 @@ impl Host {
         ignore_expected_dispatch(report)?;
         window.tracking_leave = false;
         window.pointer = None;
+        window.pointer_buttons = PointerButtons::NONE;
         if window.hovered.take().is_some() {
             window.paint_requested = true;
         }
+        self.refresh_cursor(window);
         Ok(())
     }
 
@@ -295,6 +304,7 @@ impl Host {
             sample.physical.1 as f32 / scale,
         );
         window.pointer = Some(point);
+        window.pointer_buttons = sample.buttons;
         if window.scrollbar_drag.take().is_some() {
             // 松开只结束拖动：不激活指针下的元素，也不改焦点。
             window.release_capture = true;
@@ -303,6 +313,7 @@ impl Host {
                 .as_ref()
                 .and_then(|scene| hover_at(scene, point));
             window.paint_requested = true;
+            self.refresh_cursor(window);
             return Ok(());
         }
         if sample.kind == PointerEventKind::Cancel {
@@ -331,6 +342,7 @@ impl Host {
                     .node_effectively_disabled(*node)
                     .unwrap_or(true)
             });
+        self.refresh_cursor(window);
         Ok(())
     }
 
@@ -357,8 +369,10 @@ impl Host {
         self.surface_turn_report(Some(window.ctx.key()), &report);
         ignore_expected_dispatch(report)?;
         window.pressed = None;
+        window.pointer_buttons = PointerButtons::NONE;
         window.release_capture = true;
         window.paint_requested = true;
+        self.refresh_cursor(window);
         Ok(())
     }
 
@@ -576,6 +590,7 @@ impl Host {
     pub(super) fn capture_lost(&mut self, window: &mut WindowHost) -> Result<(), HostError> {
         let drag = window.scrollbar_drag.take().is_some();
         let pressed = window.pressed.take().is_some();
+        window.pointer_buttons = PointerButtons::NONE;
         if pressed {
             let sample = PointerSample {
                 kind: PointerEventKind::Cancel,
@@ -593,6 +608,7 @@ impl Host {
         if pressed || drag {
             window.paint_requested = true;
         }
+        self.refresh_cursor(window);
         Ok(())
     }
 
@@ -605,10 +621,12 @@ impl Host {
             window.release_capture = true;
         }
         let _ = self.runtime.release_pointer_capture_of(window.ctx);
+        window.pointer_buttons = PointerButtons::NONE;
         let cancelled = self.cancel_compositions(window)?;
         if cancelled || was_pressed || was_dragging {
             window.paint_requested = true;
         }
+        self.refresh_cursor(window);
         Ok(())
     }
 

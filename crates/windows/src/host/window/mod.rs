@@ -191,6 +191,7 @@ impl Host {
             system_preferences,
             direction,
             icons: Arc::new(config.icons),
+            cursors: CursorResources::load(),
             preferences_provider: Box::new(NativeSystemPreferencesProvider),
             #[cfg(test)]
             settings_sample: None,
@@ -1138,11 +1139,16 @@ impl Host {
     /// 切换一个窗口的原生可见性；刷新期间清空 USERDATA，避免 ShowWindow
     /// 同步派发的焦点/尺寸消息重入正被借出的宿主。
     pub(super) fn set_native_visible(&mut self, key: &'static str, show: bool) {
-        let Some(window) = self.windows.get(key) else {
+        let Some(window) = self.windows.get_mut(key) else {
             return;
         };
         if window.native.shown == show {
             return;
+        }
+        if !show {
+            // 隐藏窗口不保留光标语义；实际系统光标由下一次进入其它窗口的
+            // `WM_SETCURSOR` 接管，这里只清除宿主缓存。
+            window.cursor = Cursor::Default;
         }
         let hwnd = window.hwnd();
         // ShowWindow 会同步派发激活/焦点消息给同进程的其它窗口；整个调用期间
@@ -1341,10 +1347,12 @@ impl WindowHost {
             #[cfg(test)]
             last_paint_region: None,
             pointer: None,
+            pointer_buttons: zenui_runtime::PointerButtons::NONE,
             pointer_id: 1,
             pointer_type: zenui_runtime::PointerType::Mouse,
             hovered: None,
             pressed: None,
+            cursor: Cursor::Default,
             release_capture: false,
             tracking_leave: false,
             keyboard_modality: false,
@@ -1394,10 +1402,12 @@ impl WindowHost {
     /// 指针瞬态在隐藏、禁用或销毁后不能残留。
     pub(super) fn clear_pointer_transients(&mut self) {
         self.pointer = None;
+        self.pointer_buttons = zenui_runtime::PointerButtons::NONE;
         self.pointer_id = 1;
         self.pointer_type = zenui_runtime::PointerType::Mouse;
         self.hovered = None;
         self.pressed = None;
+        self.cursor = Cursor::Default;
         self.scrollbar_drag = None;
         self.release_capture = false;
         self.tracking_leave = false;

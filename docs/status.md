@@ -2,7 +2,7 @@
 
 本页描述当前 `main` 上实际交付的能力，以及仍然开放的缺口。它不替代测试或验收记录：每一行都指向可执行的测试或历史验收页。历史验收页冻结在各自 baseline，不描述当前实现。
 
-核对基线：2026-12-01 · `3d6afec`。
+核对基线：2026-12-02 · `ddfc681c`。
 
 ## 平台
 
@@ -36,7 +36,7 @@
 | UIA 树、动作、事件、TextPattern、ScrollPattern | 已交付 | `crates/windows/src/host/tests/`、[辅助技术总验收](acceptance/stage-three-辅助技术总验收.md)、[辅助技术文本验收](acceptance/stage-three-辅助技术文本-验收.md)、[辅助技术滚动验收](acceptance/stage-three-辅助技术滚动-验收.md) | 真实 Narrator/第三方 IME 的组合矩阵仍靠残余人工检查 |
 | 高对比度、文本缩放、系统偏好 | 已交付 | [系统偏好验收](acceptance/stage-three-系统偏好-验收.md)、[高对比度验收](acceptance/stage-three-高对比度-验收.md)、[文本缩放验收](acceptance/stage-three-文本缩放-验收.md) | — |
 | 长运行、空闲重绘、性能/内存门禁 | 部分 | [长运行验收](acceptance/stage-three-长运行-验收.md)、[空闲重绘验收](acceptance/stage-three-空闲重绘-验收.md)、[性能门禁](internals/性能门禁.md) | 固定 `perf-windows` runner 尚未登记 |
-| 统一指针输入（pointer down/move/up/cancel/enter/leave、捕获、hover、滚轮、click 合成） | 已交付 | `crates/runtime/src/runtime/tests/interaction/pointer_tests.rs`、`crates/test/tests/test_host/pointer.rs`、`crates/windows/src/host/tests/pointer.rs`、`crates/windows/tests/hidden_smoke.rs`、[ADR-0047](adr/0047-unified-pointer-input.md) | 鼠标/笔/触控共享同一语义；手势、光标选择与文本拖选仍开放（B21/B15/B23） |
+| 统一指针输入（pointer down/move/up/cancel/enter/leave、捕获、hover、滚轮、click 合成）与光标语义 | 已交付 | `crates/runtime/src/runtime/tests/interaction/pointer_tests.rs`、`crates/test/tests/test_host/pointer.rs`、`crates/windows/src/host/tests/pointer.rs`、`crates/render/tests/scene/cursor.rs`、`crates/windows/src/host/tests/cursor.rs`、`crates/windows/tests/hidden_smoke.rs`、[光标](reference/光标.md)、[ADR-0047](adr/0047-unified-pointer-input.md) | 鼠标/笔/触控共享同一语义；光标由命中语义与样式投影（disabled、只读、抓取、分栏与宿主生命周期）；手势与文本拖选仍开放（B21/B23） |
 | 元素引用与组件能力（`ElementRef`、`ref` 绑定、focus/blur/scroll/anchor、引用关系） | 已交付 | `crates/runtime/src/runtime/tests/engine/element_ref_tests.rs`、`crates/test/tests/test_host/element_ref.rs`、[ADR-0046](adr/0046-element-references-and-component-capabilities.md) | focus/blur/scroll 在事件与交付处理器中排队结算；关系属性只接受 `ElementRef`，快照发布已提交 `NodeId`，失效/跨 runtime 引用让挂载显式失败；重排、卸载与窗口关闭的焦点/锚点/关系生命周期有 headless 覆盖；`dismiss`/`set_timer` 保留为 `Unsupported`（#560、#564）；滚动请求由宿主消费，Windows 宿主在场景构建时显露 |
 | 焦点作用域、模态、roving 与 active descendant | 已交付 | `crates/runtime/tests/events/focus_scope.rs`、`crates/runtime/src/roving.rs`、[焦点与作用域](guide/焦点与作用域.md)、[ADR-0050](adr/0050-focus-scopes-and-roving-focus.md) | 模态只由 `dialog`/`alertdialog` + `modal` 语义声明；背景 inert 覆盖焦点、指针、键盘、UIA 动作与窗口级滚动；roving/typeahead 是行为层模型，组件与 UIA Dialog/Modal 属性由 C03/B11 接管 |
 | 公共测试宿主 `zenui-test` | 已交付 | `crates/test/tests/test_host/`、[使用指南](guide/用zenui-test测试应用.md) | headless/窗口注入、结构投影、场景摘要、滚动行窗口与引用滚动请求、无障碍树、内存剪贴板与命令/对话框入口 |

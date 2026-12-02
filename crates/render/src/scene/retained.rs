@@ -17,6 +17,7 @@ use taffy::prelude::{AvailableSpace, Style, TaffyTree};
 use zenui_presentation::{
     NodeId, PresentationDelta, PresentationKey, PresentationSnapshot, SnapshotElement, SnapshotNode,
 };
+use zenui_style::Cursor;
 use zenui_style::theme::Theme;
 
 use crate::SceneError;
@@ -46,6 +47,10 @@ pub(super) struct NodeMeta {
     pub(super) resolved: Option<ResolvedStyle>,
     /// `icon` 已解析的字形；变化只影响绘制，不弄脏布局。
     pub(super) icon: Option<IconShape>,
+    /// 元素自身声明的光标或角色/固有默认；变化只影响宿主光标。
+    pub(super) cursor: Option<Cursor>,
+    /// 元素是否是禁用时显示 `not-allowed` 的交互控件。
+    pub(super) cursor_control: bool,
     /// 直接子节点的 key 顺序；元素节点使用。
     pub(super) child_keys: Vec<PresentationKey>,
 }
@@ -618,6 +623,8 @@ impl RetainedLayout {
         meta.style = Some(fresh.style);
         meta.resolved = Some(fresh.resolved);
         meta.icon = fresh.icon;
+        meta.cursor = fresh.cursor;
+        meta.cursor_control = fresh.cursor_control;
         if let Some(display) = fresh.display_text {
             meta.text = Some(TextContext::new(display, fresh.resolved.text_style()));
         }
@@ -807,6 +814,8 @@ impl RetainedLayout {
                         text,
                         resolved: Some(layout.resolved),
                         icon: layout.icon,
+                        cursor: layout.cursor,
+                        cursor_control: layout.cursor_control,
                         child_keys: element.children().map(SnapshotNode::key).collect(),
                     },
                 );
@@ -830,6 +839,8 @@ impl RetainedLayout {
                         text: Some(context),
                         resolved: None,
                         icon: None,
+                        cursor: None,
+                        cursor_control: false,
                         child_keys: Vec::new(),
                     },
                 );

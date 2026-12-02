@@ -22,9 +22,12 @@
 #![forbid(unsafe_code)]
 #![deny(missing_docs)]
 
+mod cursor;
 pub mod theme;
 pub mod token;
 pub mod vocabulary;
+
+pub use cursor::Cursor;
 
 use crate::token::{
     BorderWidthToken, ColorToken, FontSizeToken, FontWeightToken, LineHeight, LineHeightToken,
@@ -144,6 +147,11 @@ pub enum Property {
     /// 取值按图标 24 单位设计坐标解释，与图标矩形一起缩放；class 的
     /// `stroke`、`stroke-0`、`stroke-2` 从边框宽度 token 取值。
     IconStroke,
+    /// 指针悬停元素时显示的语义光标。
+    ///
+    /// 光标不参与布局或绘制；状态变体不能设置它，禁用与抓取中的变化由
+    /// 场景按已提交状态派生（[`Cursor`]）。
+    Cursor,
 }
 
 impl Property {
@@ -566,6 +574,8 @@ pub enum StyleValue {
     BorderStyle(BorderStyle),
     /// 方向性图形在 RTL 中镜像；显式 opt-in，不适用于普通图形。
     MirrorInRtl,
+    /// 语义光标。
+    Cursor(Cursor),
 }
 
 /// 一条已解析的 class 声明。
@@ -898,7 +908,9 @@ fn parse_token(token: &str) -> Result<Vec<StyleDeclaration>, &'static str> {
         "opacity-75" => push(Property::Opacity, StyleValue::Opacity(75)),
         "opacity-100" => push(Property::Opacity, StyleValue::Opacity(100)),
         _ => {
-            if let Some((property, width)) = border_side(token)? {
+            if let Some(cursor) = Cursor::from_class_token(token) {
+                push(Property::Cursor, StyleValue::Cursor(cursor));
+            } else if let Some((property, width)) = border_side(token)? {
                 push(property, token_value(TokenId::BorderWidth(width)));
             } else if let Some(step) = spacing(token, "px-")? {
                 let value = token_value(TokenId::Spacing(step));

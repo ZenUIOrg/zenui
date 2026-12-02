@@ -5,6 +5,7 @@
 
 #![allow(dead_code, unused_braces)]
 
+mod cursor;
 mod damage;
 mod icons;
 mod layout;
