@@ -2,6 +2,7 @@
 
 use super::support::*;
 use super::*;
+use crate::host::accessibility::LiveRegion;
 use crate::host::accessibility::ScrollStep;
 use crate::host::accessibility::commit_scene;
 use crate::host::scroll::{page_step, step_delta};
@@ -10,15 +11,18 @@ use std::ffi::c_void;
 use windows::Win32::Foundation::E_INVALIDARG;
 use windows::Win32::UI::Accessibility::{
     IExpandCollapseProvider, IRangeValueProvider, IScrollItemProvider, ISelectionItemProvider,
-    ISelectionProvider, UIA_ButtonControlTypeId, UIA_ControlTypePropertyId,
+    ISelectionProvider, IWindowProvider, UIA_ButtonControlTypeId, UIA_ControlTypePropertyId,
     UIA_DataItemControlTypeId, UIA_ExpandCollapseExpandCollapseStatePropertyId,
-    UIA_ExpandCollapsePatternId, UIA_HyperlinkControlTypeId, UIA_PROPERTY_ID,
+    UIA_ExpandCollapsePatternId, UIA_HyperlinkControlTypeId, UIA_IsDialogPropertyId,
+    UIA_LiveSettingPropertyId, UIA_MenuControlTypeId, UIA_MenuItemControlTypeId, UIA_PROPERTY_ID,
     UIA_PaneControlTypeId, UIA_RangeValueIsReadOnlyPropertyId, UIA_RangeValueLargeChangePropertyId,
     UIA_RangeValueMaximumPropertyId, UIA_RangeValueMinimumPropertyId, UIA_RangeValuePatternId,
     UIA_RangeValueSmallChangePropertyId, UIA_RangeValueValuePropertyId,
     UIA_SelectionCanSelectMultiplePropertyId, UIA_SelectionIsSelectionRequiredPropertyId,
     UIA_SelectionItemIsSelectedPropertyId, UIA_SelectionItemPatternId, UIA_SelectionPatternId,
-    UIA_TabItemControlTypeId, UIA_TreeItemControlTypeId,
+    UIA_TabItemControlTypeId, UIA_TreeItemControlTypeId, UIA_WindowPatternId,
+    WindowInteractionState_BlockedByModalWindow, WindowInteractionState_ReadyForUserInteraction,
+    WindowVisualState_Normal,
 };
 
 #[test]
@@ -2867,6 +2871,377 @@ fn uia_pattern_writes_reject_inert_and_disabled_targets() {
         tree.find_name("Inside").and_then(|node| node.selected()),
         Some(true),
         "the topmost modal scope accepts writes"
+    );
+}
+
+#[component]
+fn UiaOverlayProbe(clicks: &'static AtomicUsize) -> MountResult<MountPlan> {
+    let dialog_open = signal(false);
+    let menu_open = signal(true);
+    let tip_open = signal(false);
+    let compact = signal(false);
+    let comfort = signal(true);
+    let more = signal(false);
+    view! {
+        <view role="main">
+            <button
+                aria:label="Open dialog"
+                on:click={move || dialog_open.set(true)}
+            >"Open"</button>
+            <button
+                aria:label="Background action"
+                on:click={move || {
+                    clicks.fetch_add(1, Ordering::SeqCst);
+                }}
+            >"Background"</button>
+            <Show when={memo(move || dialog_open.get())}>
+                <view role="dialog" modal={true} aria:label="Probe dialog">
+                    <button
+                        aria:label="Dialog action"
+                        on:click={move || {
+                            clicks.fetch_add(1, Ordering::SeqCst);
+                        }}
+                    >"Dialog"</button>
+                    <button
+                        aria:label="Close dialog"
+                        on:click={move || dialog_open.set(false)}
+                    >"Close"</button>
+                </view>
+            </Show>
+            <view role="dialog" aria:label="Background dialog">
+                <button
+                    aria:label="Background dialog action"
+                    on:click={move || {
+                        clicks.fetch_add(1, Ordering::SeqCst);
+                    }}
+                >"Background dialog"</button>
+            </view>
+            <button
+                aria:label="Toggle tip"
+                on:click={move || tip_open.set(!tip_open.get())}
+            >"Tip"</button>
+            <Show when={memo(move || tip_open.get())}>
+                <view role="tooltip" aria:label="Tip text" />
+            </Show>
+            <button
+                aria:label="Toggle menu"
+                on:click={move || menu_open.set(!menu_open.get())}
+            >"Menu"</button>
+            <Show when={memo(move || menu_open.get())}>
+                <view role="menu" aria:label="Actions menu">
+                    <view
+                        role="menuitem"
+                        aria:label="Compact"
+                        selected={compact}
+                        on:change={move |selected: bool| compact.set(selected)}
+                    />
+                    <view
+                        role="menuitem"
+                        aria:label="Comfort"
+                        selected={comfort}
+                        on:change={move |selected: bool| comfort.set(selected)}
+                    />
+                    <view
+                        role="menuitem"
+                        aria:label="More"
+                        expanded={more}
+                        on:change={move |expanded: bool| more.set(expanded)}
+                    />
+                    <view
+                        role="menuitem"
+                        aria:label="Reset"
+                        on:click={move || {
+                            clicks.fetch_add(1, Ordering::SeqCst);
+                        }}
+                    />
+                </view>
+            </Show>
+            <view role="status"><text>"Saved 2 items"</text></view>
+            <view role="alert"><text>"Connection lost"</text></view>
+        </view>
+    }
+}
+
+fn open_overlay_probe() -> (Host, &'static AtomicUsize) {
+    let clicks = leak(AtomicUsize::new(0));
+    let mut runtime = Runtime::new();
+    runtime
+        .declare_windows(move |catalog| {
+            catalog.window(WindowSpec::new(MAIN).primary().sized(480, 360), move |_| {
+                view! { <UiaOverlayProbe clicks={clicks} /> }
+            })?;
+            Ok(())
+        })
+        .expect("declare the overlay probe window");
+    runtime.show(MAIN).expect("show the overlay probe");
+    let mut host = Host::open(runtime, HostConfig::hidden()).expect("open the overlay probe host");
+    host.render().expect("render the overlay probe");
+    (host, clicks)
+}
+
+#[test]
+fn dialog_roles_expose_is_dialog_and_window_pattern_states() {
+    let (mut host, _clicks) = open_overlay_probe();
+    let root = root_fragment(&mut host);
+    let background = provider_named(&root, "Background dialog");
+    assert!(bool_property(&background, UIA_IsDialogPropertyId));
+    assert!(
+        !bool_property(
+            &provider_named(&root, "Background action"),
+            UIA_IsDialogPropertyId
+        ),
+        "non-dialog elements report IsDialog=false, not an unsupported property"
+    );
+    assert_eq!(
+        i32_property(&background, UIA_ControlTypePropertyId),
+        UIA_PaneControlTypeId.0,
+        "in-window dialogs remain Pane; only the HWND root is Window"
+    );
+
+    let window: IWindowProvider = pattern(&background, UIA_WindowPatternId);
+    assert!(!unsafe { window.IsModal() }.expect("modal").as_bool());
+    assert!(!unsafe { window.IsTopmost() }.expect("topmost").as_bool());
+    assert!(!unsafe { window.CanMaximize() }.expect("maximize").as_bool());
+    assert!(!unsafe { window.CanMinimize() }.expect("minimize").as_bool());
+    assert!(
+        unsafe { window.WaitForInputIdle(0) }
+            .expect("input idle")
+            .as_bool()
+    );
+    assert_eq!(
+        unsafe { window.WindowVisualState() }.expect("visual state"),
+        WindowVisualState_Normal
+    );
+    assert_eq!(
+        unsafe { window.WindowInteractionState() }.expect("interaction"),
+        WindowInteractionState_ReadyForUserInteraction
+    );
+    let error = unsafe { window.Close() }.expect_err("closing is not a UIA action");
+    assert_eq!(error.code(), HRESULT(UIA_E_NOTSUPPORTED as i32));
+    let error = unsafe { window.SetVisualState(WindowVisualState_Normal) }
+        .expect_err("in-window visual state is application owned");
+    assert_eq!(error.code(), HRESULT(UIA_E_NOTSUPPORTED as i32));
+    assert!(
+        unsafe {
+            provider_named(&root, "Background action").GetPatternProvider(UIA_WindowPatternId)
+        }
+        .is_err(),
+        "only dialog roles expose WindowPattern"
+    );
+
+    // 打开模态对话框后，它是 topmost；对话框之外的对话框被阻塞。
+    let open: IInvokeProvider = pattern(&provider_named(&root, "Open dialog"), UIA_InvokePatternId);
+    unsafe { open.Invoke() }.expect("queue opening the dialog");
+    host.pump().expect("drain the open");
+    let root = root_fragment(&mut host);
+    let modal = provider_named(&root, "Probe dialog");
+    assert!(bool_property(&modal, UIA_IsDialogPropertyId));
+    let window: IWindowProvider = pattern(&modal, UIA_WindowPatternId);
+    assert!(unsafe { window.IsModal() }.expect("modal").as_bool());
+    assert!(unsafe { window.IsTopmost() }.expect("topmost").as_bool());
+    assert_eq!(
+        unsafe { window.WindowInteractionState() }.expect("interaction"),
+        WindowInteractionState_ReadyForUserInteraction
+    );
+    let background_window: IWindowProvider = pattern(
+        &provider_named(&root, "Background dialog"),
+        UIA_WindowPatternId,
+    );
+    assert!(
+        !unsafe { background_window.IsModal() }
+            .expect("modal")
+            .as_bool()
+    );
+    assert_eq!(
+        unsafe { background_window.WindowInteractionState() }.expect("interaction"),
+        WindowInteractionState_BlockedByModalWindow,
+        "dialogs outside the topmost modal scope are blocked"
+    );
+}
+
+#[test]
+fn menu_items_round_trip_selection_invoke_and_expand() {
+    let (mut host, clicks) = open_overlay_probe();
+    let root = root_fragment(&mut host);
+    let menu = provider_named(&root, "Actions menu");
+    assert_eq!(
+        i32_property(&menu, UIA_ControlTypePropertyId),
+        UIA_MenuControlTypeId.0
+    );
+    assert_eq!(
+        i32_property(&provider_named(&root, "Compact"), UIA_ControlTypePropertyId),
+        UIA_MenuItemControlTypeId.0
+    );
+    let selection: ISelectionProvider = pattern(&menu, UIA_SelectionPatternId);
+    assert!(
+        !unsafe { selection.CanSelectMultiple() }
+            .expect("multiple")
+            .as_bool()
+    );
+
+    let compact: ISelectionItemProvider = pattern(
+        &provider_named(&root, "Compact"),
+        UIA_SelectionItemPatternId,
+    );
+    unsafe { compact.Select() }.expect("queue the exclusive select");
+    host.pump().expect("drain the selection");
+    let tree = host.accessibility_tree(MAIN).expect("republished tree");
+    assert_eq!(
+        tree.find_name("Compact").and_then(|node| node.selected()),
+        Some(true)
+    );
+    assert_eq!(
+        tree.find_name("Comfort").and_then(|node| node.selected()),
+        Some(false),
+        "a menu selects one item at a time"
+    );
+
+    let more: IExpandCollapseProvider =
+        pattern(&provider_named(&root, "More"), UIA_ExpandCollapsePatternId);
+    unsafe { more.Expand() }.expect("queue the submenu expand");
+    host.pump().expect("drain the expand");
+    let tree = host.accessibility_tree(MAIN).expect("republished tree");
+    assert_eq!(
+        tree.find_name("More").and_then(|node| node.expanded()),
+        Some(true)
+    );
+
+    let reset: IInvokeProvider = pattern(&provider_named(&root, "Reset"), UIA_InvokePatternId);
+    unsafe { reset.Invoke() }.expect("queue the menu command");
+    host.pump().expect("drain the command");
+    assert_eq!(clicks.load(Ordering::SeqCst), 1);
+}
+
+#[test]
+fn status_and_alert_roles_expose_live_region_settings() {
+    let (mut host, _clicks) = open_overlay_probe();
+    let root = root_fragment(&mut host);
+    let tree = host.accessibility_tree(MAIN).expect("published tree");
+
+    let status = tree.find_name("Saved 2 items").expect("status content");
+    assert_eq!(status.control_type(), ControlType::StatusBar);
+    assert_eq!(status.live_region(), Some(LiveRegion::Polite));
+    assert_eq!(status.live_text(), Some("Saved 2 items"));
+    assert_eq!(
+        i32_property(
+            &provider_named(&root, "Saved 2 items"),
+            UIA_LiveSettingPropertyId
+        ),
+        1,
+        "status is polite"
+    );
+
+    let alert = tree.find_name("Connection lost").expect("alert content");
+    assert_eq!(alert.control_type(), ControlType::Pane);
+    assert_eq!(alert.live_region(), Some(LiveRegion::Assertive));
+    assert_eq!(alert.live_text(), Some("Connection lost"));
+    assert_eq!(
+        i32_property(
+            &provider_named(&root, "Connection lost"),
+            UIA_LiveSettingPropertyId
+        ),
+        2,
+        "alert is assertive"
+    );
+}
+
+#[test]
+fn a_modal_dialog_blocks_background_actions_and_restores_focus() {
+    let (mut host, clicks) = open_overlay_probe();
+    host.runtime
+        .focus("Open dialog")
+        .expect("focus the opener before the dialog exists");
+    host.render().expect("render the focused frame");
+
+    let root = root_fragment(&mut host);
+    let open: IInvokeProvider = pattern(&provider_named(&root, "Open dialog"), UIA_InvokePatternId);
+    unsafe { open.Invoke() }.expect("queue opening the dialog");
+    host.pump().expect("drain the open");
+    let tree = host.accessibility_tree(MAIN).expect("republished tree");
+    assert!(tree.find_name("Probe dialog").is_some());
+    assert_eq!(
+        tree.iter()
+            .find(|node| node.focused())
+            .map(|node| node.name()),
+        Some("Dialog action"),
+        "opening the modal scope moves focus into the dialog"
+    );
+
+    let root = root_fragment(&mut host);
+    let background: IInvokeProvider = pattern(
+        &provider_named(&root, "Background action"),
+        UIA_InvokePatternId,
+    );
+    unsafe { background.Invoke() }.expect("the provider accepts the queued action");
+    host.pump().expect("drain the inert action");
+    assert_eq!(
+        clicks.load(Ordering::SeqCst),
+        0,
+        "a background action is rejected on the UI thread behind the modal scope"
+    );
+
+    let dialog: IInvokeProvider =
+        pattern(&provider_named(&root, "Dialog action"), UIA_InvokePatternId);
+    unsafe { dialog.Invoke() }.expect("queue the in-dialog action");
+    host.pump().expect("drain the in-dialog action");
+    assert_eq!(clicks.load(Ordering::SeqCst), 1);
+
+    let root = root_fragment(&mut host);
+    let close: IInvokeProvider =
+        pattern(&provider_named(&root, "Close dialog"), UIA_InvokePatternId);
+    unsafe { close.Invoke() }.expect("queue closing the dialog");
+    host.pump().expect("drain the close");
+    let tree = host.accessibility_tree(MAIN).expect("republished tree");
+    assert!(tree.find_name("Probe dialog").is_none());
+    assert_eq!(
+        tree.iter()
+            .find(|node| node.focused())
+            .map(|node| node.name()),
+        Some("Open dialog"),
+        "closing the dialog restores the saved focus"
+    );
+
+    let root = root_fragment(&mut host);
+    let background: IInvokeProvider = pattern(
+        &provider_named(&root, "Background action"),
+        UIA_InvokePatternId,
+    );
+    unsafe { background.Invoke() }.expect("queue the background action again");
+    host.pump().expect("drain the background action");
+    assert_eq!(clicks.load(Ordering::SeqCst), 2);
+}
+
+#[test]
+fn tooltip_and_menu_publications_follow_the_committed_open_state() {
+    let (mut host, _clicks) = open_overlay_probe();
+    let tree = host.accessibility_tree(MAIN).expect("published tree");
+    assert!(tree.find_name("Tip text").is_none());
+
+    click_label_in(&mut host, MAIN, "Toggle tip");
+    let tree = host.accessibility_tree(MAIN).expect("republished tree");
+    let tooltip = tree.find_name("Tip text").expect("the open tooltip");
+    assert_eq!(tooltip.control_type(), ControlType::ToolTip);
+
+    click_label_in(&mut host, MAIN, "Toggle tip");
+    let tree = host.accessibility_tree(MAIN).expect("republished tree");
+    assert!(
+        tree.find_name("Tip text").is_none(),
+        "closing the tooltip removes it from the publication"
+    );
+
+    assert!(tree.find_name("Actions menu").is_some());
+    click_label_in(&mut host, MAIN, "Toggle menu");
+    let tree = host.accessibility_tree(MAIN).expect("republished tree");
+    assert!(
+        tree.find_name("Actions menu").is_none(),
+        "closing the menu removes it from the publication"
+    );
+    click_label_in(&mut host, MAIN, "Toggle menu");
+    let tree = host.accessibility_tree(MAIN).expect("republished tree");
+    assert_eq!(
+        tree.find_name("Actions menu")
+            .map(|node| node.control_type()),
+        Some(ControlType::Menu)
     );
 }
 

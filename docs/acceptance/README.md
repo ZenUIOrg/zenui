@@ -44,6 +44,7 @@
 | [Stage-three 辅助技术动作验收（实机）](stage-three-辅助技术动作-验收.md) | record | historical | 2026-11-23 | `ede7513` | [evidence](evidence/) |
 | [Stage-three 辅助技术合同与朗读验收（实机）](stage-three-辅助技术总验收.md) | record | historical | 2026-11-24 | `6d5aa13` | [evidence](evidence/) |
 | [Stage-three 辅助技术文本验收（实机）](stage-three-辅助技术文本-验收.md) | record | historical | 2026-11-24 | `714ee67` | [evidence](evidence/) |
+| [Stage-three 辅助技术 overlay 协议](stage-three-辅助技术-overlay-协议.md) | protocol | current | 2026-12-02 | - | - |
 | [Stage-three 辅助技术滚动验收（实机）](stage-three-辅助技术滚动-验收.md) | record | historical | 2026-11-24 | `0f19c42` | [evidence](evidence/) |
 | [Stage-three 长运行验收（实机）](stage-three-长运行-验收.md) | record | historical | 2026-11-26 | `8b7ccc7` | [evidence](evidence/) |
 | [Stage-three 系统高对比度验收（实机）](stage-three-高对比度-验收.md) | record | historical | 2026-11-26 | `ffdd62a` | [evidence](evidence/) |

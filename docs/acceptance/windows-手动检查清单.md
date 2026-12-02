@@ -51,6 +51,10 @@ date: 2026-11-28
 - [ ] 100% 与 150% 下分别重复一次输入、滚动、点击与焦点显露。
 - [ ] Inspect 打开 Todo 窗口：根是 Window，列表/按钮/复选/输入角色与名称正确；100%/150% 边界与场景一致。
 - [ ] Narrator 朗读 Todo：按钮名称、复选状态、输入值与 selection 正确；不重复朗读。
+- [ ] 窗口内模态 dialog：Inspect 读 Pane/`IsDialog`/`WindowPattern.IsModal`/`IsTopmost`；背景按钮的 Invoke/Select 不改变界面；关闭后焦点回到触发元素；Narrator 只朗读对话框标题与首个控件一次。
+- [ ] 窗口内菜单：Inspect 读 Menu/MenuItem，Selection/Expand/Invoke 与已提交状态一致；MenuOpened/MenuClosed 各一次；键盘浏览不重复播报。
+- [ ] status/alert 实时区域：Inspect 读 `LiveSetting` 1/2；Narrator 对新文本只朗读一次，清空或文本不变不重复朗读。
+- [ ] tooltip：Inspect 读 ToolTip；打开朗读一次，关闭后元素从树中消失。
 - [ ] 菜单栏、快捷键、右键上下文菜单、托盘菜单各触发一次；禁用项不运行。
 - [ ] 从资源管理器拖入单个文件、多个文件、Unicode 路径与文件夹；模态对话框/关闭确认期间拖放被拒绝。
 - [ ] 多窗口：显示/隐藏/重开/关闭确认；父窗口禁用、焦点恢复；窗口间模型共享。

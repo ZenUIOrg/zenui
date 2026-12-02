@@ -413,12 +413,24 @@ provider 线程排入、UI 线程按 FIFO 取出并重验的一条写请求：`N
 _Avoid_: UIA queue item, host action
 
 **UIA action**:
-Provider action 的 Node 载荷：Invoke、Toggle、ReplaceValue、SetSelection、SetFocus。UI 线程按最新快照重验 NodeId、窗口身份、启用、可见、挂起与组合状态后调用对应的 Runtime 命令；SetFocus 额外要求前台，ReplaceValue 与 SetSelection 在组合中拒绝。Scroll 不是 UIA action，由宿主在显式滚动路径执行。
+Provider action 的 Node 载荷：Invoke、Toggle、ReplaceValue、SetSelection、SelectItem、ExpandCollapse、SetRangeValue、SetFocus。UI 线程按最新快照重验 NodeId、窗口身份、启用、可见、挂起、组合与模态 inert 状态后调用对应的 Runtime 命令；SetFocus 额外要求前台，ReplaceValue 与 SetSelection 在组合中拒绝。Scroll 不是 UIA action，由宿主在显式滚动路径执行。
 _Avoid_: UIA command (when meaning the Node payload), native click
 
 **Accessibility event**:
-相邻两次已发布 UIA 树按 runtime ID 比较后产生、在发布线程投递的一次通知；顺序为结构、属性、焦点。UIA 整树发布并比较相邻发布，`PresentationDelta` 只给 renderer，不参与事件派生。只有前台窗口投递焦点事件，后台焦点变化不在激活时补发；焦点清空以 `GetFocus` 为空表达，没有单独事件。hover/press 与滚动几何不进入树，因此不产生事件。
+相邻两次已发布 UIA 树按 runtime ID 比较后产生、在发布线程投递的一次通知；顺序为关闭、出现、结构、属性、播报、焦点。关闭（Window/Menu/ToolTip）在发布替换前按旧树投递，其余事件在替换后按新树投递。UIA 整树发布并比较相邻发布，`PresentationDelta` 只给 renderer，不参与事件派生。只有前台窗口投递焦点事件，后台焦点变化不在激活时补发；焦点清空以 `GetFocus` 为空表达，没有单独事件。hover/press 与滚动几何不进入树，因此不产生事件。
 _Avoid_: accessibility notification (when meaning transient UI changes), screen reader message
+
+**In-window dialog**:
+`role="dialog"` 或 `role="alertdialog"` 的窗口内 overlay；没有独立 HWND，控制类型保持 `Pane`，`IsDialog=true`。`modal={true}` 时它是焦点作用域的模态根，UIA `WindowPattern` 报告 `IsModal`、`IsTopmost` 与 `WindowInteractionState`；`Close`/`SetVisualState` 没有已提交契约。出现与消失投递 WindowOpened/WindowClosed，模态变化投递 WindowIsModal 属性事件。
+_Avoid_: modal HWND, native dialog window
+
+**In-window menu**:
+`role="menu"`/`role="menuitem"` 的窗口内 overlay；Menu 与 MenuItem 控制类型、SelectionItem/Invoke/ExpandCollapse/Toggle 由已提交 `selected`、`expanded`、`checked` 与动作派生，出现/消失投递 MenuOpened/MenuClosed。它不是原生 `MenuSpec` 菜单栏、上下文菜单或托盘菜单。
+_Avoid_: native menu, OS menu bar
+
+**Live region**:
+`role="status"`（礼貌）或 `role="alert"`（立即）的窗口内播报区域；UIA `LiveSetting` 分别为 1/2。区域新出现或子树文本变化时投递一次 `LiveRegionChanged`，文本未变化不重复播报；嵌套实时区域只播报最内层变化；播报文本优先子树文本，空时回退到 `label`。当前词汇表没有独立的 `aria-live` 声明，优先级由角色决定。
+_Avoid_: aria-live attribute (when meaning the role-derived politeness), notification queue
 
 **ScrollPattern**:
 内容溢出的滚动容器（含窗口根）上的 UIA `IScrollProvider`：逐轴报告可滚动状态、view size（viewport 与 content 的百分比）、偏移百分比与 `Scroll`/`SetScrollPercent`；不可滚动的轴报告 `NoScroll`/`false`。窗口根只在整页内容溢出时暴露。`Scroll` 与 `SetScrollPercent` 派生带目标容器的 ScrollCommand 进入 provider action 队列，UI 线程按当前场景夹取后走宿主显式滚动路径；百分比按最近整数逻辑像素映射到 `[0, max]`（[ADR-0048](docs/adr/0048-nested-scroll-containers.md)）。

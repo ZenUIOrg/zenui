@@ -15,6 +15,19 @@ use zenui_style::vocabulary::Role;
 use crate::layout::geometry::{Rect, Viewport};
 use crate::scene::{DecorationKind, Scene};
 
+/// 实时区域的播报优先级。
+///
+/// 由已提交角色派生：`status` 是礼貌播报，`alert` 是立即播报。当前词汇表没有
+/// 独立的 `aria-live` 声明；组件用角色选择播报优先级，辅助技术通过 UIA
+/// LiveSetting 属性读取同一份值。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LiveRegion {
+    /// 等待读屏空闲后播报。
+    Polite,
+    /// 立即打断并播报。
+    Assertive,
+}
+
 /// UIA 控制类型中本框架使用的最小子集。
 ///
 /// Windows 宿主把每个 variant 一对一映射到同名的 `UIA_*ControlTypeId`；
@@ -141,6 +154,10 @@ pub struct AccessibilitySnapshot {
 pub struct AccessibleNode {
     node_id: Option<NodeId>,
     control_type: ControlType,
+    role: Option<Role>,
+    modal: Option<bool>,
+    live: Option<LiveRegion>,
+    live_text: String,
     tag: &'static str,
     name: String,
     automation_id: String,
@@ -484,6 +501,28 @@ impl AccessibleNode {
         self.control_type
     }
 
+    /// 已提交的类型化语义角色；根节点与没有角色的元素为 `None`。
+    pub const fn role(&self) -> Option<Role> {
+        self.role
+    }
+
+    /// 类型化 `modal` 状态；只有显式声明时有值。
+    pub const fn modal(&self) -> Option<bool> {
+        self.modal
+    }
+
+    /// 实时区域播报优先级；`status` 与 `alert` 角色派生。
+    pub const fn live_region(&self) -> Option<LiveRegion> {
+        self.live
+    }
+
+    /// 实时区域的播报文本：优先子树文本，空时回退到 `label`。
+    ///
+    /// 不是实时区域时为 `None`。
+    pub fn live_text(&self) -> Option<&str> {
+        self.live.map(|_| self.live_text.as_str())
+    }
+
     /// intrinsic 标签；根节点是宿主窗口类名。
     pub const fn tag(&self) -> &'static str {
         self.tag
@@ -642,6 +681,10 @@ pub fn build(
     builder.nodes.push(AccessibleNode {
         node_id: None,
         control_type: ControlType::Window,
+        role: None,
+        modal: None,
+        live: None,
+        live_text: String::new(),
         tag: "ZenUIHostWindow",
         name: title.to_owned(),
         automation_id: String::new(),
@@ -752,10 +795,21 @@ impl TreeBuilder<'_> {
             }
         });
         let semantics = element.semantics();
+        let role = semantics.role();
+        let live = live_region(role);
+        let live_text = if live.is_some() {
+            live_text(element)
+        } else {
+            String::new()
+        };
         let index = self.nodes.len();
         self.nodes.push(AccessibleNode {
             node_id: Some(id),
             control_type,
+            role,
+            modal: semantics.state(SnapshotState::Modal),
+            live,
+            live_text,
             tag: element.tag(),
             name: accessible_name(element),
             automation_id: element
@@ -833,6 +887,14 @@ fn accessible_name(element: &SnapshotElement) -> String {
             return label.to_owned();
         }
     }
+    // 实时区域的名称来自其内容：`status`/`alert` 通常只包含文本子节点，
+    // 名称是读屏收到 LiveRegionChanged 后朗读的主要属性。
+    if live_region(element.semantics().role()).is_some() {
+        let text = live_text(element);
+        if !text.is_empty() {
+            return text;
+        }
+    }
     let text = element.text();
     let text = text.trim();
     if !text.is_empty() {
@@ -846,6 +908,46 @@ fn accessible_name(element: &SnapshotElement) -> String {
         .map(str::trim)
         .unwrap_or_default()
         .to_owned()
+}
+
+/// 角色派生的实时区域优先级；没有实时语义的角色不产生 LiveSetting。
+fn live_region(role: Option<Role>) -> Option<LiveRegion> {
+    match role {
+        Some(Role::Status) => Some(LiveRegion::Polite),
+        Some(Role::Alert) => Some(LiveRegion::Assertive),
+        _ => None,
+    }
+}
+
+/// 实时区域的播报文本：子树全部文本按出现顺序以空格连接，空时回退到 label。
+///
+/// 读屏播报的是内容而不是名称；容器带 `label` 且没有文本内容时，label 是
+/// 唯一可播报的文本。
+fn live_text(element: &SnapshotElement) -> String {
+    let mut segments = Vec::new();
+    collect_live_text(element, &mut segments);
+    if segments.is_empty() {
+        return element
+            .label()
+            .map(str::trim)
+            .unwrap_or_default()
+            .to_owned();
+    }
+    segments.join(" ")
+}
+
+fn collect_live_text(element: &SnapshotElement, segments: &mut Vec<String>) {
+    for child in element.children() {
+        match child {
+            SnapshotNode::Text(text) => {
+                let trimmed = text.text().trim();
+                if !trimmed.is_empty() {
+                    segments.push(trimmed.to_owned());
+                }
+            }
+            SnapshotNode::Element(child) => collect_live_text(child, segments),
+        }
+    }
 }
 
 /// 元素的控制类型：显式类型化角色优先，intrinsic 标签提供默认值。
@@ -874,12 +976,15 @@ mod tests {
     use std::borrow::Cow;
 
     use zenui_presentation::{
-        NodeId, NodeRef, SnapshotAction, SnapshotActions, SnapshotAttr, SnapshotElement,
-        SnapshotSemantics, SnapshotValue,
+        NodeId, NodeRef, PresentationKey, SnapshotAction, SnapshotActions, SnapshotAttr,
+        SnapshotElement, SnapshotNode, SnapshotSemantics, SnapshotText, SnapshotValue,
     };
     use zenui_style::vocabulary::{AttrKey, ROLES, Role};
 
-    use super::{ControlType, RangeValue, control_type, range_value_of, role_control_type};
+    use super::{
+        ControlType, LiveRegion, RangeValue, accessible_name, control_type, live_region, live_text,
+        range_value_of, role_control_type,
+    };
 
     fn element(
         tag: &'static str,
@@ -1114,5 +1219,102 @@ mod tests {
         let continuous = RangeValue::new(0.0, 0.0, 1.0, None, false);
         assert_eq!(continuous.snap(0.25), Some(0.25));
         assert_eq!(continuous.small_change(), 0.0);
+    }
+
+    fn text_node(slot: u32, text: &str) -> SnapshotNode {
+        SnapshotNode::Text(SnapshotText::new(
+            PresentationKey::from_node(NodeRef::new(slot, 1).expect("test text node")),
+            text.to_owned(),
+        ))
+    }
+
+    fn text_element(slot: u32, text: &str) -> SnapshotNode {
+        SnapshotNode::Element(SnapshotElement::new(
+            NodeId::mint(1, NodeRef::new(slot, 1).expect("test text element")),
+            "text",
+            Vec::new(),
+            Cow::Borrowed(&[]),
+            None,
+            SnapshotSemantics::default(),
+            vec![text_node(slot + 1, text)],
+        ))
+    }
+
+    fn element_with_children(
+        tag: &'static str,
+        semantics: SnapshotSemantics,
+        children: Vec<SnapshotNode>,
+    ) -> SnapshotElement {
+        SnapshotElement::new(
+            NodeId::mint(1, NodeRef::new(0, 1).expect("test node")),
+            tag,
+            Vec::new(),
+            Cow::Borrowed(&[]),
+            None,
+            semantics,
+            children,
+        )
+    }
+
+    #[test]
+    fn live_regions_follow_status_and_alert_roles() {
+        assert_eq!(live_region(Some(Role::Status)), Some(LiveRegion::Polite));
+        assert_eq!(live_region(Some(Role::Alert)), Some(LiveRegion::Assertive));
+        assert_eq!(live_region(Some(Role::Dialog)), None);
+        assert_eq!(live_region(None), None);
+    }
+
+    #[test]
+    fn a_live_region_reads_descendant_text_and_falls_back_to_the_label() {
+        let status = element_with_children(
+            "view",
+            role_semantics(Role::Status),
+            vec![text_node(10, " Saved "), text_node(11, "2 items")],
+        );
+        assert_eq!(live_text(&status), "Saved 2 items");
+        assert_eq!(accessible_name(&status), "Saved 2 items");
+
+        let nested = element_with_children(
+            "view",
+            role_semantics(Role::Status),
+            vec![text_element(20, "Nested status")],
+        );
+        assert_eq!(
+            accessible_name(&nested),
+            "Nested status",
+            "live regions read descendant text, not only direct text children"
+        );
+        assert_eq!(live_text(&nested), "Nested status");
+
+        let plain = element_with_children(
+            "view",
+            SnapshotSemantics::default(),
+            vec![text_element(30, "nested")],
+        );
+        assert_eq!(
+            accessible_name(&plain),
+            "",
+            "other roles keep the direct-text name rule"
+        );
+
+        let labelled = element_with_children(
+            "view",
+            role_semantics(Role::Alert).with_label("Error"),
+            Vec::new(),
+        );
+        assert_eq!(live_text(&labelled), "Error");
+        assert_eq!(accessible_name(&labelled), "Error");
+
+        let labelled_with_text = element_with_children(
+            "view",
+            role_semantics(Role::Alert).with_label("Error"),
+            vec![text_node(40, "Connection lost")],
+        );
+        assert_eq!(
+            live_text(&labelled_with_text),
+            "Connection lost",
+            "the announcement text is the content, not the name"
+        );
+        assert_eq!(accessible_name(&labelled_with_text), "Error");
     }
 }
