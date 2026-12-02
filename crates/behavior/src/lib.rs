@@ -6,12 +6,17 @@
 //! 不承诺路径稳定。
 //!
 //! 行为只能用公共 SDK 能力实现：缺少能力时补 runtime/契约 crate，不绕过
-//! facade 契约另开内部通道。本 crate 当前只建立层入口与依赖边；状态机与
-//! 命令 API 不在当前导出面内。
+//! facade 契约另开内部通道。
+//!
+//! [`locale`] 是组件与行为共享的 locale/格式化契约：签入的 locale 表、
+//! 显式模式与数字格式、日期/时间/数字的解析与格式化，以及固定偏移下的
+//! 瞬时时间换算。它没有状态，也不读取系统 locale 或时区。
 
 #![forbid(unsafe_code)]
 #![deny(missing_docs)]
 #![doc(hidden)]
+
+pub mod locale;
 
 #[cfg(test)]
 mod tests {
