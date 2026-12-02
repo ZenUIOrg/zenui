@@ -8,4 +8,5 @@ mod popover_toast;
 mod scene;
 mod selection_controls;
 mod slider;
+mod text_fields;
 mod window;

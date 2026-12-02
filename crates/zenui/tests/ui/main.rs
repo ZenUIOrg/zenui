@@ -13,6 +13,7 @@ mod navigation;
 mod popover_toast;
 mod selection_controls;
 mod slider;
+mod text_fields;
 
 use zenui::prelude::*;
 use zenui::ui::Label;
