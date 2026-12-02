@@ -11,7 +11,7 @@ use zenui_presentation::{NodeId, SnapshotElement};
 use zenui_style::theme::Theme;
 use zenui_style::token::{LineHeight, RadiusValue, TokenValue};
 use zenui_style::{
-    AlignSelf, BorderStyle, Color, Condition, Direction, Overflow, Position, Property,
+    AlignSelf, BorderStyle, Color, Condition, Cursor, Direction, Overflow, Position, Property,
     StyleDeclaration, StyleOrigin, StyleValue, TextAlign,
 };
 
@@ -350,11 +350,12 @@ pub(super) fn resolve_style(
     theme: &Theme,
     text_scale_percent: u16,
     direction: Direction,
-) -> Result<(Style, ResolvedStyle), SceneError> {
+) -> Result<(Style, ResolvedStyle, Option<Cursor>), SceneError> {
     style.direction = taffy_direction(direction);
     let mut resolved = ResolvedStyle::initial();
     let mut width = None;
     let mut height = None;
+    let mut cursor = None;
     let mut winners: HashMap<Property, (StyleOrigin, Condition)> = HashMap::new();
     for declaration in declarations {
         let condition = declaration.condition();
@@ -385,7 +386,7 @@ pub(super) fn resolve_style(
         winners.insert(declaration.property(), (origin, condition));
         let value = resolve_token(declaration.property(), declaration.value(), theme, node)?;
         let value = resolve_color_token(value, theme, node)?;
-        apply_declaration(
+        if let Some(value) = apply_declaration(
             &mut style,
             &mut resolved,
             &mut width,
@@ -393,7 +394,9 @@ pub(super) fn resolve_style(
             node,
             declaration.property(),
             value,
-        )?;
+        )? {
+            cursor = Some(value);
+        }
     }
     // 逻辑文本对齐与方向性图形在声明合并完成后一次解析：环境方向是输入，
     // 显式 left/right 保持物理边；镜像标记只在 RTL 生效。
@@ -408,7 +411,7 @@ pub(super) fn resolve_style(
     if let Some(height) = height {
         style.size.height = length(height.resolve(resolved.text.size));
     }
-    Ok((style, resolved))
+    Ok((style, resolved, cursor))
 }
 
 /// 把一条声明里的 token 引用换成主题给出的具体值。
@@ -515,7 +518,7 @@ fn apply_declaration(
     node: NodeId,
     property: Property,
     value: StyleValue,
-) -> Result<(), SceneError> {
+) -> Result<Option<Cursor>, SceneError> {
     match (property, value) {
         (Property::PaddingX, StyleValue::Points(points)) => {
             let points = points as f32;
@@ -705,6 +708,9 @@ fn apply_declaration(
         (Property::IconStroke, StyleValue::Points(points)) => {
             resolved.icon_stroke = points as f32;
         }
+        // 光标不是绘制值：命中目标、角色默认与禁用/抓取瞬态由场景发射阶段
+        // 解析，绘制记录与 damage 不因光标变化而失效。
+        (Property::Cursor, StyleValue::Cursor(cursor)) => return Ok(Some(cursor)),
         _ => {
             return Err(SceneError::UnsupportedStyle {
                 node,
@@ -713,7 +719,7 @@ fn apply_declaration(
             });
         }
     }
-    Ok(())
+    Ok(None)
 }
 
 fn line_multiplier(line: LineHeight) -> f32 {

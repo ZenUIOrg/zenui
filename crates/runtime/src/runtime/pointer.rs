@@ -379,6 +379,21 @@ impl Runtime {
         Ok(())
     }
 
+    /// 指定窗口当前的指针捕获目标；没有捕获、窗口已不再存活或捕获属于
+    /// 另一棵树时返回 `None`。
+    ///
+    /// 宿主在捕获期间用捕获目标解析光标，因此指针离开目标矩形后仍保持同一
+    /// 语义；窗口失焦、隐藏、关闭或显式释放时运行时已经清理捕获，本查询
+    /// 只读取状态，不改变捕获。
+    pub fn pointer_capture_of(&self, window: crate::window::WindowCtx) -> Option<NodeId> {
+        let state = self.state.borrow();
+        if window.runtime != state.id || !state.window_live_in_tree(window) {
+            return None;
+        }
+        let capture = state.pointer.capture.as_ref()?;
+        (capture.tree == TreeSlot::Window(window.key())).then_some(capture.node)
+    }
+
     fn dispatch_pointer_now(&mut self, input: PointerInput) -> Result<TurnReport, DispatchError> {
         let state = self.state.clone();
         context::install(&state, || {

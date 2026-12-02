@@ -36,6 +36,10 @@ _Avoid_: mouse grab, sticky target
 宿主从当前已提交场景派生的“最深命中 → 根”瞬时元素路径；每级携带窗口逻辑矩形、实际裁剪与已应用滚动偏移，用于构造 pointer/wheel 载荷。它不是第二棵保留树，只在事件处理期间有效；runtime 不保存它（[ADR-0047](docs/adr/0047-unified-pointer-input.md)）。
 _Avoid_: hit tree, retained path
 
+**Cursor**:
+由指针下已提交元素的 `cursor-*` class、角色/固有默认、祖先继承与禁用状态解析出的语义光标（`zenui::style::Cursor`）；`Scene::cursor_at`/`cursor_for` 是唯一解析入口，宿主只把结果映射到系统光标。抓取在指针按下时投影为抓取中；捕获期间以捕获目标解析（[光标](docs/reference/光标.md)）。
+_Avoid_: mouse pointer, OS cursor (when meaning the semantic value)
+
 **ElementRef**:
 组件 setup 创建、`ref` 属性绑定到 intrinsic 元素的 `Copy` 槽位句柄；它不拥有界面状态，也不暴露 `NodeId`。元素挂载时绑定，属性与文本更新保持身份，卸载或 owner 释放后能力返回显式错误；组件经 focus、blur、scroll_into_view、anchor 与关系属性访问元素（[ADR-0046](docs/adr/0046-element-references-and-component-capabilities.md)、[元素引用与组件能力](docs/guide/元素引用与组件能力.md)）。
 _Avoid_: node id, element handle, dom ref

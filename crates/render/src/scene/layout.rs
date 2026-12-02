@@ -21,6 +21,7 @@ use taffy::prelude::AvailableSpace;
 use taffy::prelude::Layout as TaffyLayout;
 use taffy::style::{ExpandedLengthPercentageAuto, LengthPercentageAuto};
 use zenui_presentation::{NodeId, PresentationDelta, PresentationSnapshot, SnapshotElement};
+use zenui_style::Cursor;
 
 use crate::SceneError;
 use crate::icon::IconElement;
@@ -212,6 +213,8 @@ fn emit(
         Point::ZERO,
         None,
         viewport_rect,
+        Cursor::Default,
+        false,
         shaper,
         &mut scene,
         SceneLayer::Content,
@@ -276,6 +279,8 @@ impl Emitter<'_> {
         content_origin: Point,
         parent: Option<NodeId>,
         clip: Rect,
+        inherited_cursor: Cursor,
+        inherited_disabled: bool,
         shaper: &mut TextShaper,
         scene: &mut Scene,
         layer: SceneLayer,
@@ -311,6 +316,8 @@ impl Emitter<'_> {
                     content_border_origin,
                     parent,
                     clip,
+                    inherited_cursor,
+                    inherited_disabled,
                     shaper,
                     scene,
                     layer,
@@ -441,6 +448,13 @@ impl Emitter<'_> {
             .map(|icon| icon.translated(translation));
         let hovered = hovered_self(self.env, self.paths, id);
         let pointer_pressed = pressed_self(self.env, self.paths, id);
+        // 禁用沿已提交祖先链生效，与运行时输入仲裁一致：禁用控件自身与
+        // 整棵子树显示禁止光标；非控件容器不因自身禁用改变光标。
+        let effective_disabled = inherited_disabled || element.disabled();
+        let mut cursor = meta.cursor.unwrap_or(inherited_cursor);
+        if effective_disabled && (meta.cursor_control || inherited_cursor == Cursor::NotAllowed) {
+            cursor = Cursor::NotAllowed;
+        }
         let scene_runs = translated_runs(&content_runs, translation);
         let scene_stops = caret_stops.map(|stops: Vec<CaretStop>| {
             stops
@@ -508,6 +522,7 @@ impl Emitter<'_> {
             hovered,
             pointer_pressed,
             focused,
+            cursor,
             text: scene_runs,
             caret_stops: scene_stops,
             placement: None,
@@ -532,6 +547,8 @@ impl Emitter<'_> {
                 content_border_origin,
                 Some(id),
                 content_clip,
+                cursor,
+                effective_disabled,
                 shaper,
                 scene,
                 layer,
@@ -624,6 +641,8 @@ impl Emitter<'_> {
         parent_content_origin: Point,
         parent: Option<NodeId>,
         clip: Rect,
+        inherited_cursor: Cursor,
+        inherited_disabled: bool,
         shaper: &mut TextShaper,
         scene: &mut Scene,
         layer: SceneLayer,
@@ -642,6 +661,8 @@ impl Emitter<'_> {
             content_origin,
             parent,
             clip,
+            inherited_cursor,
+            inherited_disabled,
             shaper,
             scene,
             layer,
@@ -723,6 +744,8 @@ impl Emitter<'_> {
                 content_origin,
                 None,
                 clip,
+                Cursor::Default,
+                false,
                 shaper,
                 scene,
                 SceneLayer::Overlay,
@@ -744,6 +767,8 @@ impl Emitter<'_> {
                 deferred.content_origin,
                 deferred.parent,
                 deferred.clip,
+                Cursor::Default,
+                false,
                 shaper,
                 scene,
                 SceneLayer::Overlay,

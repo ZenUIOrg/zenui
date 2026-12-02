@@ -11,8 +11,9 @@ use taffy::NodeId as TaffyNodeId;
 use taffy::prelude::{Style, TaffyTree};
 use zenui_presentation::{
     Appearance, NodeId, PresentationKey, PresentationSnapshot, SnapshotAttr, SnapshotElement,
-    SnapshotNode, SnapshotState,
+    SnapshotNode, SnapshotOrientation, SnapshotState,
 };
+use zenui_style::Cursor;
 use zenui_style::vocabulary::Role;
 
 use crate::SceneError;
@@ -60,6 +61,10 @@ pub(super) struct ElementLayout {
     pub(super) display_text: Option<String>,
     /// `icon` 已解析的字形；其他 intrinsic 或解析失败前为 `None`。
     pub(super) icon: Option<IconShape>,
+    /// 元素自身声明的光标或角色/固有默认；`None` 表示沿用祖先解析值。
+    pub(super) cursor: Option<Cursor>,
+    /// 元素是否是禁用时显示 `not-allowed` 的交互控件。
+    pub(super) cursor_control: bool,
 }
 
 /// 解析一个元素；`top_level` 决定合成根下的元素是否占满交叉轴。
@@ -134,7 +139,7 @@ pub(super) fn element_layout(
         indeterminate: state_flag(SnapshotState::Indeterminate),
         invalid: state_flag(SnapshotState::Invalid),
     };
-    let (style, resolved) = resolve_style(
+    let (style, resolved, declared_cursor) = resolve_style(
         with_grow(base, top_level),
         element.id(),
         element.styles(),
@@ -143,6 +148,18 @@ pub(super) fn element_layout(
         env.text_scale_percent(),
         env.direction(),
     )?;
+    // 声明值覆盖默认；分隔条按语义方向细化默认，方向环境不参与。
+    let vocabulary_intrinsic = cursor_intrinsic(intrinsic);
+    let cursor = declared_cursor.or_else(|| {
+        if role == Some(Role::Separator) {
+            Some(Cursor::separator(
+                semantics.orientation() == Some(SnapshotOrientation::Vertical),
+            ))
+        } else {
+            Cursor::default_for(vocabulary_intrinsic, role)
+        }
+    });
+    let cursor_control = Cursor::is_control(vocabulary_intrinsic, role);
     let display_text = (intrinsic == Intrinsic::TextInput).then(|| display_text(element).0);
     let icon = (intrinsic == Intrinsic::Icon)
         .then(|| resolve_icon(element, env))
@@ -153,6 +170,8 @@ pub(super) fn element_layout(
         resolved,
         display_text,
         icon,
+        cursor,
+        cursor_control,
     })
 }
 
@@ -161,6 +180,24 @@ pub(super) fn element_layout(
 pub(super) struct OverlayRoot {
     pub(super) key: PresentationKey,
     pub(super) node: TaffyNodeId,
+}
+
+/// 场景内部 intrinsic 到类型化词汇登记 intrinsic 的映射。
+///
+/// 两个枚举一一对应；光标默认与控件判定读取词汇层，场景分类仍使用本地枚举，
+/// 避免渲染 seam 依赖调用方可见的标签名称。
+const fn cursor_intrinsic(intrinsic: Intrinsic) -> zenui_style::vocabulary::Intrinsic {
+    use zenui_style::vocabulary::Intrinsic as Vocabulary;
+    match intrinsic {
+        Intrinsic::View => Vocabulary::View,
+        Intrinsic::Form => Vocabulary::Form,
+        Intrinsic::Text => Vocabulary::Text,
+        Intrinsic::Button => Vocabulary::Button,
+        Intrinsic::Checkbox => Vocabulary::Checkbox,
+        Intrinsic::TextInput => Vocabulary::TextInput,
+        Intrinsic::Overlay => Vocabulary::Overlay,
+        Intrinsic::Icon => Vocabulary::Icon,
+    }
 }
 
 /// 解析 `icon` 的 `name`：自定义登记项优先，其次内建集合；缺失与未知都显式报错。
@@ -277,6 +314,8 @@ impl<'a> Builder<'a> {
                 text,
                 resolved: Some(layout.resolved),
                 icon: layout.icon,
+                cursor: layout.cursor,
+                cursor_control: layout.cursor_control,
                 child_keys: element.children().map(SnapshotNode::key).collect(),
             },
         );
@@ -334,6 +373,8 @@ impl<'a> Builder<'a> {
                 text: Some(context),
                 resolved: None,
                 icon: None,
+                cursor: None,
+                cursor_control: false,
                 child_keys: Vec::new(),
             },
         );

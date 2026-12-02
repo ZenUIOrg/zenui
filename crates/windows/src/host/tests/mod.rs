@@ -56,6 +56,7 @@ use zenui_render::{DecorationKind, FontAsset};
 use crate::host_id::to_hwnd;
 
 mod accessibility;
+mod cursor;
 mod gpu;
 mod ime;
 mod input;

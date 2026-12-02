@@ -48,6 +48,9 @@ pub(in crate::host) fn commit_scene(
         window.accessibility.publish(tree, snapshot.revision());
     }
     window.scene = Some(scene);
+    // 场景是光标语义的唯一来源；提交后就地刷新，禁用、命中路径或角色变化
+    // 不需要等到下一次鼠标移动。
+    host.refresh_cursor(window);
 }
 
 impl Host {

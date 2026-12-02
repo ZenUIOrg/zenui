@@ -618,6 +618,7 @@ fn property_tokens(property: Property) -> TokenStream {
         Property::TextAlign => quote! { TextAlign },
         Property::MirrorInRtl => quote! { MirrorInRtl },
         Property::IconStroke => quote! { IconStroke },
+        Property::Cursor => quote! { Cursor },
     }
 }
 
@@ -726,7 +727,26 @@ fn style_value_tokens(value: StyleValue, root: &syn::Path) -> TokenStream {
             quote! { #root::style::StyleValue::BorderStyle(#root::style::BorderStyle::#value) }
         }
         StyleValue::MirrorInRtl => quote! { #root::style::StyleValue::MirrorInRtl },
+        StyleValue::Cursor(value) => {
+            let value = cursor_tokens(value);
+            quote! { #root::style::StyleValue::Cursor(#root::style::Cursor::#value) }
+        }
     }
+}
+
+fn cursor_tokens(value: zenui_style::Cursor) -> TokenStream {
+    variant_tokens!(
+        value,
+        zenui_style::Cursor,
+        Default,
+        Text,
+        Pointer,
+        Grab,
+        Grabbing,
+        ResizeHorizontal,
+        ResizeVertical,
+        NotAllowed,
+    )
 }
 
 fn position_tokens(value: zenui_style::Position) -> TokenStream {
