@@ -1,0 +1,824 @@
+//! 动作组件共享的 props、按压适配器与 token 化样式。
+//!
+//! `Button`、`IconButton`、`ToggleButton` 与 `Link` 都是 C02 可按下行为的
+//! 组件适配器：组件创建 `ElementRef` 与 `BehaviorHost`，把视图事件喂给
+//! `Pressable`，再把 `Command::Activate` 落到业务回调、其余命令落到元素
+//! 能力。一次指针/键盘/助记符/UIA 激活只经过这一条路径，组件不自己合成
+//! 第二套 click。
+//!
+//! 视觉变体与尺寸映射到封闭 class 字面量：字面量在首次使用时经
+//! `parse_class_literal` 校验一次，之后按 `&'static` 声明复用。组件不接受
+//! 用户传入的 class 字符串；颜色、间距、圆角与焦点环全部来自主题 token。
+
+use std::cell::RefCell;
+use std::fmt;
+use std::rc::Rc;
+use std::sync::LazyLock;
+
+use zenui_behavior::kernel::{BehaviorHost, BehaviorKey, Command, HostClock};
+use zenui_behavior::pressable::{ActivationKey, Pressable, PressableEvent};
+use zenui_runtime::{
+    ElementRef, KeyEvent, Memo, MountError, MountPlan, MountResult, MouseButton, Once,
+    PointerEvent, PointerEventKind, PointerType, Read, Signal, element_ref, memo, mount_cx,
+};
+use zenui_style::vocabulary::{AttrKey, Role};
+use zenui_style::{Color, StyleDeclaration, parse_class_literal, token::ColorToken};
+use zenui_view::{
+    Attr, InlineStyle, PlanNode, attr, keyed_attr, on_blur, on_change_bool, on_click0, on_focus,
+    on_keydown, on_pointer_cancel, on_pointer_down, on_pointer_up, semantic_label, semantic_role,
+    semantic_state, style_color, styled_element, styled_element_with_ref,
+};
+
+mod button;
+mod link;
+mod toggle;
+
+pub use button::{Button, IconButton};
+pub use link::Link;
+pub use toggle::{ToggleButton, TogglePressed};
+
+/// 动作回调：指针、键盘、助记符或 UIA 激活时调用一次。
+///
+/// 回调的入参只有可选的新状态；挂载错误走 `MountResult`，动作错误由回调
+/// 自己的 handler outcome 承担。回调必须可重复调用（`Fn`），因为同一个
+/// 组件可以经历多次激活。
+#[derive(Clone)]
+pub struct ActivateHandler(Rc<dyn Fn()>);
+
+impl ActivateHandler {
+    /// 从可重复调用的闭包构造。
+    pub fn new(handler: impl Fn() + 'static) -> Self {
+        Self(Rc::new(handler))
+    }
+
+    /// 调用一次激活。
+    pub fn call(&self) {
+        (self.0)();
+    }
+}
+
+impl<F: Fn() + 'static> From<F> for ActivateHandler {
+    fn from(handler: F) -> Self {
+        Self::new(handler)
+    }
+}
+
+impl fmt::Debug for ActivateHandler {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("ActivateHandler")
+    }
+}
+
+/// 切换按钮的变化回调：接收这次激活之后的目标按下状态。
+///
+/// 受控模式下组件不写外部值，只把目标值交给回调；外部值是否跟随由应用
+/// 决定。非受控模式下组件先写入自己的 signal，再调用回调。
+#[derive(Clone)]
+pub struct ToggleHandler(Rc<dyn Fn(bool)>);
+
+impl ToggleHandler {
+    /// 从接收目标状态的闭包构造。
+    pub fn new(handler: impl Fn(bool) + 'static) -> Self {
+        Self(Rc::new(handler))
+    }
+
+    /// 调用一次变化回调。
+    pub fn call(&self, pressed: bool) {
+        (self.0)(pressed);
+    }
+}
+
+impl<F: Fn(bool) + 'static> From<F> for ToggleHandler {
+    fn from(handler: F) -> Self {
+        Self::new(handler)
+    }
+}
+
+impl fmt::Debug for ToggleHandler {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("ToggleHandler")
+    }
+}
+
+/// 按钮组件的布尔 prop 读源。
+///
+/// `disabled` 与 `loading` 接受静态 bool、`once`、`Signal<bool>`、
+/// `Memo<bool>` 或已有的 `Read<bool>`；裸值在构造时变成静态读源。
+/// `Signal`/`Memo` 句柄保留类型化读取，组件派生状态因此随它们失效并更新；
+/// 裸 `Read<bool>` 是挂载时的一次性读取，不建立后续更新依赖。读取失败时
+/// 按 `true`（禁用）处理，避免把状态未知的控件当作可激活。
+#[derive(Clone, Debug)]
+pub enum BoolProp {
+    /// 静态值或显式一次快照。
+    Static(bool),
+    /// 响应式 signal；读取注册依赖。
+    Signal(Signal<bool>),
+    /// 响应式 memo；读取注册依赖。
+    Memo(Memo<bool>),
+    /// 类型擦除读源；组件按挂载时值读取，不追踪后续更新。
+    Read(Read<bool>),
+}
+
+impl BoolProp {
+    /// 当前布尔值；失效读源按禁用保守处理。
+    fn get(&self) -> bool {
+        match self {
+            Self::Static(value) => *value,
+            Self::Signal(signal) => signal.get(),
+            Self::Memo(memo) => memo.get(),
+            Self::Read(read) => read.clone().read_once().unwrap_or(true),
+        }
+    }
+}
+
+impl Default for BoolProp {
+    fn default() -> Self {
+        Self::Static(false)
+    }
+}
+
+impl From<bool> for BoolProp {
+    fn from(value: bool) -> Self {
+        Self::Static(value)
+    }
+}
+
+impl From<Once<bool>> for BoolProp {
+    fn from(value: Once<bool>) -> Self {
+        Self::Static(value.into_inner())
+    }
+}
+
+impl From<Signal<bool>> for BoolProp {
+    fn from(value: Signal<bool>) -> Self {
+        Self::Signal(value)
+    }
+}
+
+impl From<Memo<bool>> for BoolProp {
+    fn from(value: Memo<bool>) -> Self {
+        Self::Memo(value)
+    }
+}
+
+impl From<Read<bool>> for BoolProp {
+    fn from(value: Read<bool>) -> Self {
+        Self::Read(value)
+    }
+}
+
+/// 按钮的视觉权重。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum ButtonVariant {
+    /// 主要操作：强调色底、反色文字。
+    Primary,
+    /// 次要操作：控件底色，可平移的悬浮与按下反馈。
+    #[default]
+    Secondary,
+    /// 低强调操作：表面底色且不画边框，悬浮时才出现控件底色。
+    Ghost,
+    /// 破坏性操作：危险色底、反色文字。
+    Destructive,
+}
+
+impl ButtonVariant {
+    const fn index(self) -> usize {
+        match self {
+            Self::Primary => 0,
+            Self::Secondary => 1,
+            Self::Ghost => 2,
+            Self::Destructive => 3,
+        }
+    }
+}
+
+/// 按钮尺寸：决定内边距与字号。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum ButtonSize {
+    /// 小号。
+    Small,
+    /// 中号，默认。
+    #[default]
+    Medium,
+    /// 大号。
+    Large,
+}
+
+impl ButtonSize {
+    const fn index(self) -> usize {
+        match self {
+            Self::Small => 0,
+            Self::Medium => 1,
+            Self::Large => 2,
+        }
+    }
+}
+
+/// 图标相对标签的逻辑位置。
+///
+/// 逻辑位置随窗口方向翻转：`flex-row` 在 RTL 中把 leading 放到右侧，组件
+/// 不按物理左右写死顺序。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum IconPosition {
+    /// 标签之前（LTR 左侧）。
+    #[default]
+    Leading,
+    /// 标签之后（LTR 右侧）。
+    Trailing,
+}
+
+/// `Button` 与 `ToggleButton` 的变体、尺寸与状态选项。
+///
+/// 用链式 setter 构造；未设置的字段取主题中立默认值。
+#[derive(Clone, Debug, Default)]
+pub struct ButtonOptions {
+    variant: ButtonVariant,
+    size: ButtonSize,
+    disabled: BoolProp,
+    loading: BoolProp,
+    access_key: Option<char>,
+    icon: Option<&'static str>,
+    icon_position: IconPosition,
+}
+
+impl ButtonOptions {
+    /// 全部使用默认值的选项。
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// 设置视觉权重。
+    #[must_use]
+    pub fn variant(mut self, variant: ButtonVariant) -> Self {
+        self.variant = variant;
+        self
+    }
+
+    /// 设置尺寸。
+    #[must_use]
+    pub fn size(mut self, size: ButtonSize) -> Self {
+        self.size = size;
+        self
+    }
+
+    /// 设置禁用读源；禁用时拒绝指针、键盘、助记符与 UIA 激活。
+    #[must_use]
+    pub fn disabled(mut self, disabled: impl Into<BoolProp>) -> Self {
+        self.disabled = disabled.into();
+        self
+    }
+
+    /// 设置加载读源；加载按禁用语义处理，不产生第二次激活。
+    ///
+    /// 外观沿用禁用状态（降低不透明度、使用禁用文字色），可访问名称不变。
+    #[must_use]
+    pub fn loading(mut self, loading: impl Into<BoolProp>) -> Self {
+        self.loading = loading.into();
+        self
+    }
+
+    /// 声明 Alt 助记符；只接受单个字符，运行时按前序解析冲突。
+    #[must_use]
+    pub fn access_key(mut self, key: char) -> Self {
+        self.access_key = Some(key);
+        self
+    }
+
+    /// 在标签前放置一个内建或已注册的图标名称；图标是装饰叶节点。
+    #[must_use]
+    pub fn icon(mut self, name: &'static str) -> Self {
+        self.icon = Some(name);
+        self
+    }
+
+    /// 设置图标相对标签的逻辑位置。
+    #[must_use]
+    pub fn icon_position(mut self, position: IconPosition) -> Self {
+        self.icon_position = position;
+        self
+    }
+
+    fn base(&self) -> BaseOptions {
+        BaseOptions {
+            disabled: self.disabled.clone(),
+            loading: self.loading.clone(),
+            access_key: self.access_key,
+        }
+    }
+}
+
+/// `IconButton` 的变体、尺寸与状态选项；图标本身是必需 prop。
+#[derive(Clone, Debug, Default)]
+pub struct IconButtonOptions {
+    variant: ButtonVariant,
+    size: ButtonSize,
+    disabled: BoolProp,
+    loading: BoolProp,
+    access_key: Option<char>,
+}
+
+impl IconButtonOptions {
+    /// 全部使用默认值的选项。
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// 设置视觉权重。
+    #[must_use]
+    pub fn variant(mut self, variant: ButtonVariant) -> Self {
+        self.variant = variant;
+        self
+    }
+
+    /// 设置尺寸。
+    #[must_use]
+    pub fn size(mut self, size: ButtonSize) -> Self {
+        self.size = size;
+        self
+    }
+
+    /// 设置禁用读源。
+    #[must_use]
+    pub fn disabled(mut self, disabled: impl Into<BoolProp>) -> Self {
+        self.disabled = disabled.into();
+        self
+    }
+
+    /// 设置加载读源；语义与 [`ButtonOptions::loading`] 相同。
+    #[must_use]
+    pub fn loading(mut self, loading: impl Into<BoolProp>) -> Self {
+        self.loading = loading.into();
+        self
+    }
+
+    /// 声明 Alt 助记符。
+    #[must_use]
+    pub fn access_key(mut self, key: char) -> Self {
+        self.access_key = Some(key);
+        self
+    }
+
+    fn base(&self) -> BaseOptions {
+        BaseOptions {
+            disabled: self.disabled.clone(),
+            loading: self.loading.clone(),
+            access_key: self.access_key,
+        }
+    }
+}
+
+/// `Link` 的禁用、已访问与助记符选项。
+#[derive(Clone, Debug, Default)]
+pub struct LinkOptions {
+    disabled: BoolProp,
+    visited: BoolProp,
+    access_key: Option<char>,
+}
+
+impl LinkOptions {
+    /// 全部使用默认值的选项。
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// 设置禁用读源；禁用链接离开焦点顺序并拒绝激活。
+    #[must_use]
+    pub fn disabled(mut self, disabled: impl Into<BoolProp>) -> Self {
+        self.disabled = disabled.into();
+        self
+    }
+
+    /// 设置已访问读源；已访问链接使用次要文字色，由应用维护导航历史。
+    #[must_use]
+    pub fn visited(mut self, visited: impl Into<BoolProp>) -> Self {
+        self.visited = visited.into();
+        self
+    }
+
+    /// 声明 Alt 助记符。
+    #[must_use]
+    pub fn access_key(mut self, key: char) -> Self {
+        self.access_key = Some(key);
+        self
+    }
+
+    fn base(&self) -> BaseOptions {
+        BaseOptions {
+            disabled: self.disabled.clone(),
+            loading: BoolProp::default(),
+            access_key: self.access_key,
+        }
+    }
+}
+
+/// 按下适配器共享的启用、加载与助记符输入。
+#[derive(Clone, Debug)]
+pub(crate) struct BaseOptions {
+    disabled: BoolProp,
+    loading: BoolProp,
+    access_key: Option<char>,
+}
+
+/// 一个组件实例的事件适配槽。
+type ActionSlot = Rc<RefCell<PressableAdapter>>;
+
+/// 把视图事件喂给 `Pressable` 并落地命令。
+struct PressableAdapter {
+    host: BehaviorHost<Command<ElementRef>, HostClock>,
+    key: BehaviorKey<Pressable<ElementRef>>,
+    activate: Rc<dyn Fn()>,
+    disabled: Memo<bool>,
+}
+
+impl PressableAdapter {
+    /// 以当前禁用状态同步行为门，再派发一个事件。
+    fn dispatch(&mut self, event: PressableEvent) {
+        let enabled = !self.disabled.get();
+        self.apply(PressableEvent::SetEnabled(enabled));
+        if !enabled {
+            return;
+        }
+        self.apply(event);
+    }
+
+    fn apply(&mut self, event: PressableEvent) {
+        let commands = self.host.dispatch(&self.key, event).into_commands();
+        for command in commands {
+            match command {
+                Command::Activate(_) => (self.activate)(),
+                other => {
+                    // 焦点与指针捕获落到元素能力；其余命令当前没有平台
+                    // 中立能力，显式忽略而不是静默改变业务状态。
+                    let _ = other.apply();
+                }
+            }
+        }
+    }
+}
+
+fn pointer_handler(slot: ActionSlot) -> impl FnMut(&mut PointerEvent) + 'static {
+    move |event: &mut PointerEvent| {
+        let press = match event.kind() {
+            PointerEventKind::Down => PressableEvent::PointerDown {
+                pointer_id: event.pointer_id(),
+                primary: primary_pointer(event),
+            },
+            PointerEventKind::Up => PressableEvent::PointerUp {
+                pointer_id: event.pointer_id(),
+            },
+            PointerEventKind::Cancel => PressableEvent::PointerCancel {
+                pointer_id: event.pointer_id(),
+            },
+            PointerEventKind::Move | PointerEventKind::Enter | PointerEventKind::Leave => return,
+        };
+        if let Ok(mut adapter) = slot.try_borrow_mut() {
+            adapter.dispatch(press);
+        }
+    }
+}
+
+/// 主指针 + 主键（触控/笔为主触点）；第二根触点不开始新的按压。
+fn primary_pointer(event: &PointerEvent) -> bool {
+    event.is_primary()
+        && match event.button() {
+            Some(MouseButton::Primary) => true,
+            None => matches!(event.pointer_type(), PointerType::Touch | PointerType::Pen),
+            Some(_) => false,
+        }
+}
+
+fn key_handler(slot: ActionSlot) -> impl FnMut(&mut KeyEvent) + 'static {
+    move |event: &mut KeyEvent| {
+        let Some(key) = ActivationKey::from_key(event.key()) else {
+            return;
+        };
+        let repeat = event.repeat();
+        if let Ok(mut adapter) = slot.try_borrow_mut() {
+            adapter.dispatch(PressableEvent::KeyDown { key, repeat });
+        }
+        // 行为拥有键盘激活：消费激活键，运行时原生按钮默认不再激活一次；
+        // 按住重复同样消费但不激活。
+        event.consume();
+    }
+}
+
+fn click_handler(slot: ActionSlot) -> impl FnMut() + 'static {
+    move || {
+        if let Ok(mut adapter) = slot.try_borrow_mut() {
+            adapter.dispatch(PressableEvent::Click);
+        }
+    }
+}
+
+fn blur_handler(slot: ActionSlot) -> impl FnMut(&mut zenui_view::BlurEvent) + 'static {
+    move |_event: &mut zenui_view::BlurEvent| {
+        if let Ok(mut adapter) = slot.try_borrow_mut() {
+            adapter.dispatch(PressableEvent::Blur);
+        }
+    }
+}
+
+/// 创建元素引用、行为宿主与共享适配槽，并返回适配器。
+///
+/// 禁用绑定使用同一个 `Memo<bool>`：事件的启用门与已提交 `disabled` 数据
+/// 属性读同一份值，加载因此自然复用禁用语义。
+fn mount_adapter(
+    base: &BaseOptions,
+    activate: Rc<dyn Fn()>,
+) -> MountResult<(ElementRef, ActionSlot, Memo<bool>)> {
+    let target = element_ref();
+    let mut cx = mount_cx()?;
+    let mut host = BehaviorHost::mount(&mut cx, HostClock::new())?;
+    let key = host
+        .start(Pressable::new(target))
+        .map_err(|_| MountError::Setup("pressable behavior host is stopped or exhausted"))?;
+    let disabled = {
+        let disabled = base.disabled.clone();
+        let loading = base.loading.clone();
+        memo(move || disabled.get() || loading.get())
+    };
+    let slot = Rc::new(RefCell::new(PressableAdapter {
+        host,
+        key,
+        activate,
+        disabled,
+    }));
+    Ok((target, slot, disabled))
+}
+
+/// 组合一个可按下元素：引用、禁用/助记符属性、事件与子节点。
+#[allow(
+    clippy::too_many_arguments,
+    reason = "the call sites are the four component constructors; grouping the last five into a struct would only move the same fields"
+)]
+pub(crate) fn mount_action(
+    base: BaseOptions,
+    activate: Rc<dyn Fn()>,
+    tag: &'static str,
+    class_styles: &'static [StyleDeclaration],
+    inline_styles: Vec<InlineStyle>,
+    extra_attrs: Vec<Attr>,
+    children: Vec<PlanNode>,
+) -> MountResult<MountPlan> {
+    let (target, slot, disabled) = mount_adapter(&base, activate)?;
+    let mut attrs = extra_attrs;
+    attrs.push(keyed_attr(
+        "disabled",
+        AttrKey::Disabled,
+        Read::from(disabled),
+    ));
+    if let Some(key) = base.access_key {
+        attrs.push(keyed_attr(
+            "access-key",
+            AttrKey::AccessKey,
+            Read::Static(key.to_string()),
+        ));
+    }
+    attrs.push(on_pointer_down(pointer_handler(Rc::clone(&slot))));
+    attrs.push(on_pointer_up(pointer_handler(Rc::clone(&slot))));
+    attrs.push(on_pointer_cancel(pointer_handler(Rc::clone(&slot))));
+    attrs.push(on_keydown(key_handler(Rc::clone(&slot))));
+    attrs.push(on_click0(click_handler(Rc::clone(&slot))));
+    attrs.push(on_blur(blur_handler(Rc::clone(&slot))));
+    let element =
+        styled_element_with_ref(tag, target, attrs, class_styles, inline_styles, children);
+    Ok(MountPlan::new(vec![element]))
+}
+
+/// 声明一个可访问名称；名称也能从可见文本推导，但显式名称在标签被截断
+/// 或替换时仍稳定。
+pub(crate) fn named(label: &str) -> Attr {
+    semantic_label(Read::Static(label.to_owned()))
+}
+
+/// 动作组件必须能导出可访问名称；空标签在挂载期拒绝，而不是发布无名控件。
+pub(crate) fn require_label(label: &str, component: &'static str) -> MountResult<()> {
+    if label.trim().is_empty() {
+        Err(MountError::Component(component))
+    } else {
+        Ok(())
+    }
+}
+
+/// 图标名称是场景的内容键；空名称在挂载期拒绝，而不是等场景构建失败。
+pub(crate) fn require_icon(icon: &str, component: &'static str) -> MountResult<()> {
+    if icon.trim().is_empty() {
+        Err(MountError::Component(component))
+    } else {
+        Ok(())
+    }
+}
+
+/// 空白字符不是可激活的助记符；声明了却永远读不到会误导 UIA 与用户。
+pub(crate) fn require_access_key(key: Option<char>, component: &'static str) -> MountResult<()> {
+    match key {
+        Some(key) if key.is_whitespace() => Err(MountError::Component(component)),
+        _ => Ok(()),
+    }
+}
+
+/// 构造标签文本子节点。
+fn label_node(label: String) -> PlanNode {
+    PlanNode::Text(Read::Static(label))
+}
+
+/// 构造装饰图标子节点；方向性箭头按 RTL 显式镜像。
+fn icon_node(name: &'static str) -> PlanNode {
+    let class_styles = if matches!(name, "chevron-left" | "chevron-right") {
+        ICON_MIRRORED_CLASSES.as_slice()
+    } else {
+        ICON_STYLES.as_slice()
+    };
+    styled_element(
+        "icon",
+        vec![attr("name", name)],
+        class_styles,
+        Vec::new(),
+        Vec::new(),
+    )
+}
+
+/// 按钮子节点：leading 图标在标签前，trailing 在标签后。
+pub(crate) fn button_children(
+    label: String,
+    icon: Option<&'static str>,
+    position: IconPosition,
+) -> Vec<PlanNode> {
+    let mut children = Vec::with_capacity(2);
+    if let Some(icon) = icon
+        && position == IconPosition::Leading
+    {
+        children.push(icon_node(icon));
+    }
+    children.push(label_node(label));
+    if let Some(icon) = icon
+        && position == IconPosition::Trailing
+    {
+        children.push(icon_node(icon));
+    }
+    children
+}
+
+/// 只含图标的子节点。
+pub(crate) fn icon_only_children(icon: &'static str) -> Vec<PlanNode> {
+    vec![icon_node(icon)]
+}
+
+const BUTTON_COMMON: &str = "gap-2 rounded-sm focus-visible:ring focus-visible:outline-offset-2 disabled:opacity-50 disabled:text-disabled aria-pressed:bg-accent aria-pressed:text-inverse";
+
+/// `(variant, size)` 的静态 class 字面量。
+///
+/// 行按 `ButtonVariant`，列按 `ButtonSize`。状态变体只设置绘制属性；间距、
+/// 字号与宽度是基础声明。`aria-pressed:` 只在组件发布了类型化按下状态时
+/// 命中，普通按钮因此共享同一份表。
+const BUTTON_CLASSES: [[&str; 3]; 4] = [
+    [
+        "px-2 py-1 text-sm bg-accent text-inverse border-0 hover:bg-accent-hover active:bg-accent-pressed",
+        "px-3 py-2 text-base bg-accent text-inverse border-0 hover:bg-accent-hover active:bg-accent-pressed",
+        "px-4 py-3 text-lg bg-accent text-inverse border-0 hover:bg-accent-hover active:bg-accent-pressed",
+    ],
+    [
+        "px-2 py-1 text-sm bg-control text-default hover:bg-control-hover active:bg-control-pressed",
+        "px-3 py-2 text-base bg-control text-default hover:bg-control-hover active:bg-control-pressed",
+        "px-4 py-3 text-lg bg-control text-default hover:bg-control-hover active:bg-control-pressed",
+    ],
+    [
+        "px-2 py-1 text-sm bg-surface text-default border-0 hover:bg-control active:bg-control-pressed",
+        "px-3 py-2 text-base bg-surface text-default border-0 hover:bg-control active:bg-control-pressed",
+        "px-4 py-3 text-lg bg-surface text-default border-0 hover:bg-control active:bg-control-pressed",
+    ],
+    [
+        "px-2 py-1 text-sm bg-danger text-inverse border-0 hover:bg-danger-hover active:bg-danger-hover",
+        "px-3 py-2 text-base bg-danger text-inverse border-0 hover:bg-danger-hover active:bg-danger-hover",
+        "px-4 py-3 text-lg bg-danger text-inverse border-0 hover:bg-danger-hover active:bg-danger-hover",
+    ],
+];
+
+/// 只有图标的方形控件；行列组织同上。
+const ICON_BUTTON_CLASSES: [[&str; 3]; 4] = [
+    [
+        "p-1 min-w-6 min-h-6 bg-accent text-inverse border-0 hover:bg-accent-hover active:bg-accent-pressed",
+        "p-2 min-w-8 min-h-8 bg-accent text-inverse border-0 hover:bg-accent-hover active:bg-accent-pressed",
+        "p-3 min-w-10 min-h-10 bg-accent text-inverse border-0 hover:bg-accent-hover active:bg-accent-pressed",
+    ],
+    [
+        "p-1 min-w-6 min-h-6 bg-control text-default hover:bg-control-hover active:bg-control-pressed",
+        "p-2 min-w-8 min-h-8 bg-control text-default hover:bg-control-hover active:bg-control-pressed",
+        "p-3 min-w-10 min-h-10 bg-control text-default hover:bg-control-hover active:bg-control-pressed",
+    ],
+    [
+        "p-1 min-w-6 min-h-6 bg-surface text-default border-0 hover:bg-control active:bg-control-pressed",
+        "p-2 min-w-8 min-h-8 bg-surface text-default border-0 hover:bg-control active:bg-control-pressed",
+        "p-3 min-w-10 min-h-10 bg-surface text-default border-0 hover:bg-control active:bg-control-pressed",
+    ],
+    [
+        "p-1 min-w-6 min-h-6 bg-danger text-inverse border-0 hover:bg-danger-hover active:bg-danger-hover",
+        "p-2 min-w-8 min-h-8 bg-danger text-inverse border-0 hover:bg-danger-hover active:bg-danger-hover",
+        "p-3 min-w-10 min-h-10 bg-danger text-inverse border-0 hover:bg-danger-hover active:bg-danger-hover",
+    ],
+];
+
+const LINK_CLASSES: &str = "underline hover:underline rounded-sm cursor-pointer focus-visible:ring focus-visible:outline-offset-2";
+
+const ICON_CLASSES_TEXT: &str = "w-4 h-4";
+const ICON_MIRRORED_CLASSES_TEXT: &str = "w-4 h-4 mirror-rtl";
+
+fn parsed_classes(classes: &'static str) -> Vec<StyleDeclaration> {
+    parse_class_literal(classes).unwrap_or_else(|errors| {
+        panic!("invalid internal component class literal {classes:?}: {errors:?}")
+    })
+}
+
+/// 把字面量表拆成每个 `(variant, size)` 一份声明切片。
+fn parse_button_table(
+    table: &'static [[&'static str; 3]; 4],
+    common: &'static str,
+) -> Vec<Vec<StyleDeclaration>> {
+    let common = parsed_classes(common);
+    table
+        .iter()
+        .flatten()
+        .map(|classes| {
+            let mut declarations = parsed_classes(classes);
+            declarations.extend_from_slice(&common);
+            declarations
+        })
+        .collect()
+}
+
+static BUTTON_STYLES: LazyLock<Vec<Vec<StyleDeclaration>>> =
+    LazyLock::new(|| parse_button_table(&BUTTON_CLASSES, BUTTON_COMMON));
+static ICON_BUTTON_STYLES: LazyLock<Vec<Vec<StyleDeclaration>>> =
+    LazyLock::new(|| parse_button_table(&ICON_BUTTON_CLASSES, BUTTON_COMMON));
+static ICON_STYLES: LazyLock<Vec<StyleDeclaration>> =
+    LazyLock::new(|| parsed_classes(ICON_CLASSES_TEXT));
+static ICON_MIRRORED_CLASSES: LazyLock<Vec<StyleDeclaration>> =
+    LazyLock::new(|| parsed_classes(ICON_MIRRORED_CLASSES_TEXT));
+static LINK_STYLES: LazyLock<Vec<StyleDeclaration>> =
+    LazyLock::new(|| parsed_classes(LINK_CLASSES));
+
+fn table_slice(
+    table: &'static LazyLock<Vec<Vec<StyleDeclaration>>>,
+    variant: ButtonVariant,
+    size: ButtonSize,
+) -> &'static [StyleDeclaration] {
+    let index = variant.index() * 3 + size.index();
+    table[index].as_slice()
+}
+
+pub(crate) fn button_styles(
+    variant: ButtonVariant,
+    size: ButtonSize,
+) -> &'static [StyleDeclaration] {
+    table_slice(&BUTTON_STYLES, variant, size)
+}
+
+pub(crate) fn icon_button_styles(
+    variant: ButtonVariant,
+    size: ButtonSize,
+) -> &'static [StyleDeclaration] {
+    table_slice(&ICON_BUTTON_STYLES, variant, size)
+}
+
+pub(crate) fn link_styles() -> &'static [StyleDeclaration] {
+    LINK_STYLES.as_slice()
+}
+
+/// 链接的颜色：禁用优先，其次已访问，最后主强调色。
+pub(crate) fn link_color(disabled: &BoolProp, visited: &BoolProp) -> Memo<Color> {
+    let disabled = disabled.clone();
+    let visited = visited.clone();
+    memo(move || {
+        if disabled.get() {
+            Color::Token(ColorToken::DisabledForeground)
+        } else if visited.get() {
+            Color::Token(ColorToken::MutedForeground)
+        } else {
+            Color::Token(ColorToken::Primary)
+        }
+    })
+}
+
+pub(crate) fn link_text_style(color: Memo<Color>) -> InlineStyle {
+    style_color(color)
+}
+
+/// 链接存在显式 focus handler：普通文本元素借此进入焦点顺序。
+pub(crate) fn focusable_attrs() -> Vec<Attr> {
+    vec![on_focus(|_event: &mut zenui_view::FocusEvent| {})]
+}
+
+pub(crate) fn link_role() -> Attr {
+    semantic_role(Role::Link)
+}
+
+pub(crate) fn pressed_attr(pressed: Read<bool>) -> Attr {
+    semantic_state(AttrKey::Pressed, pressed)
+}
+
+pub(crate) fn change_attr(handler: impl FnMut(bool) + 'static) -> Attr {
+    on_change_bool(handler)
+}
+
+#[cfg(test)]
+mod tests;

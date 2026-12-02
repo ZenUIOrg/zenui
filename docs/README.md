@@ -48,6 +48,7 @@
 ## 参考
 
 - [视图语法参考](reference/视图语法参考.md)：`view!` 的标签、属性、事件、数据位与条件语法。
+- [动作组件](reference/动作组件.md)：`Button`、`IconButton`、`ToggleButton` 与 `Link` 的 props、变体与尺寸、禁用/加载、切换值模型、键盘与 UIA。
 - [反馈与展示组件](reference/反馈与展示组件.md)：`Progress`、`Spinner`、`Separator`、`Badge`、`Avatar` 与 `Skeleton` 的 props、值夹取、动画与 UIA 映射。
 - [布局参考](reference/布局参考.md)：flex、二维网格、尺寸与约束、绝对定位、包含块与 aspect-ratio 的当前行为。
 - [文本排版参考](reference/文本排版参考.md)：truncate、line-clamp、装饰线、字距与断行规则，以及 caret/selection/UIA 的显示映射。
