@@ -25,9 +25,10 @@
 
 use std::fmt;
 
+use crate::LetterSpacing;
 use crate::token::{
-    BorderWidthToken, ColorToken, CubicBezier, FontSizeToken, FontWeightToken, LineHeight,
-    LineHeightToken, MotionDurationToken, MotionEasingToken, RadiusToken, RadiusValue,
+    BorderWidthToken, ColorToken, CubicBezier, FontSizeToken, FontWeightToken, LetterSpacingToken,
+    LineHeight, LineHeightToken, MotionDurationToken, MotionEasingToken, RadiusToken, RadiusValue,
     ScrollbarWidthToken, ShadowToken, ShadowValue, SpacingToken, TOKEN_COUNT, TOKENS, TokenId,
     TokenKind, TokenValue, ZLayerToken,
 };
@@ -270,6 +271,18 @@ impl Theme {
     pub fn line_height(&self, token: LineHeightToken) -> Result<LineHeight, MissingToken> {
         match self.get(TokenId::LineHeight(token))? {
             TokenValue::LineHeight(value) => Ok(value),
+            _ => unreachable!("theme values are kind-checked on insert"),
+        }
+    }
+
+    /// 字距 token 的值。
+    ///
+    /// # Errors
+    ///
+    /// 主题没有该 token 的值时返回 [`MissingToken`]。
+    pub fn letter_spacing(&self, token: LetterSpacingToken) -> Result<LetterSpacing, MissingToken> {
+        match self.get(TokenId::LetterSpacing(token))? {
+            TokenValue::LetterSpacing(value) => Ok(value),
             _ => unreachable!("theme values are kind-checked on insert"),
         }
     }

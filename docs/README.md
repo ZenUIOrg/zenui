@@ -49,6 +49,7 @@
 
 - [视图语法参考](reference/视图语法参考.md)：`view!` 的标签、属性、事件、数据位与条件语法。
 - [布局参考](reference/布局参考.md)：flex、尺寸与约束、绝对定位、包含块与 aspect-ratio 的当前行为。
+- [文本排版参考](reference/文本排版参考.md)：truncate、line-clamp、装饰线、字距与断行规则，以及 caret/selection/UIA 的显示映射。
 - [方向与 RTL](reference/方向与RTL.md)：方向环境、逻辑对齐、文本镜像、滚动条侧、锚点 side 与方向性图标规则。
 - [图标](reference/图标.md)：`icon` 叶节点、内建矢量图标集、尺寸/颜色/描边、RTL 镜像、自定义注册与辅助功能语义。
 - [滚动与裁剪](reference/滚动与裁剪.md)：逐轴 overflow、每容器偏移、嵌套裁剪、滚轮链、覆盖式滚动条与 UIA 滚动。

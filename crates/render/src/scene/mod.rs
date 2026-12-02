@@ -428,7 +428,7 @@ pub struct PositionedGlyph {
     pub advance: f32,
 }
 
-/// 本地文本编辑状态的几何装饰。
+/// 场景中的文本几何装饰：编辑状态与 `underline` / `line-through` 声明。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DecorationKind {
     /// 输入获得焦点时的 caret。
@@ -437,6 +437,10 @@ pub enum DecorationKind {
     Selection,
     /// 组合中 preedit 的下划线。
     PreeditUnderline,
+    /// `underline` 声明的下划线。
+    Underline,
+    /// `line-through` 声明的删除线。
+    Strikethrough,
 }
 
 /// caret、selection 或 preedit 下划线的一角。
@@ -1145,7 +1149,8 @@ impl Scene {
         })
     }
 
-    /// 按绘制顺序排列的文本编辑装饰。
+    /// 按绘制顺序排列的文本装饰：编辑 caret/selection/preedit 与
+    /// `underline` / `line-through` 的逐行几何。
     pub fn decorations(&self) -> &[Decoration] {
         &self.decorations
     }

@@ -85,6 +85,13 @@ const LINE_HEIGHT_TOKENS: &[(&str, LineHeightToken)] = &[
     ("font.line-height.loose", LineHeightToken::Loose),
 ];
 
+/// 字距 token，按登记顺序。
+const LETTER_SPACING_TOKENS: &[(&str, LetterSpacingToken)] = &[
+    ("font.letter-spacing.tight", LetterSpacingToken::Tight),
+    ("font.letter-spacing.normal", LetterSpacingToken::Normal),
+    ("font.letter-spacing.wide", LetterSpacingToken::Wide),
+];
+
 /// 滚动条宽度 token，按登记顺序。
 const SCROLLBAR_WIDTH_TOKENS: &[(&str, ScrollbarWidthToken)] = &[
     ("scrollbar.width.none", ScrollbarWidthToken::None),
@@ -283,6 +290,10 @@ fn category_iterators_cover_their_whole_category() {
     assert_eq!(FontWeightToken::tokens().count(), FONT_WEIGHT_TOKENS.len());
     assert_eq!(LineHeightToken::tokens().count(), LINE_HEIGHT_TOKENS.len());
     assert_eq!(
+        LetterSpacingToken::tokens().count(),
+        LETTER_SPACING_TOKENS.len()
+    );
+    assert_eq!(
         BorderWidthToken::tokens().count(),
         BORDER_WIDTH_TOKENS.len()
     );
@@ -311,6 +322,7 @@ fn registry_names_are_unique_and_grouped_by_category() {
     expected.extend(FONT_SIZE_TOKENS.iter().map(|&(name, _)| name));
     expected.extend(FONT_WEIGHT_TOKENS.iter().map(|&(name, _)| name));
     expected.extend(LINE_HEIGHT_TOKENS.iter().map(|&(name, _)| name));
+    expected.extend(LETTER_SPACING_TOKENS.iter().map(|&(name, _)| name));
     expected.extend(BORDER_WIDTH_TOKENS.iter().map(|&(name, _)| name));
     expected.extend(SHADOW_TOKENS.iter().map(|&(name, _)| name));
     expected.extend(MOTION_DURATION_TOKENS.iter().map(|&(name, _)| name));
@@ -387,6 +399,13 @@ fn line_heights(id: TokenId) -> LineHeight {
     match base(id) {
         TokenValue::LineHeight(height) => height,
         other => panic!("expected line height value, found {other:?}"),
+    }
+}
+
+fn letter_spacings(id: TokenId) -> crate::LetterSpacing {
+    match base(id) {
+        TokenValue::LetterSpacing(spacing) => spacing,
+        other => panic!("expected letter spacing value, found {other:?}"),
     }
 }
 
@@ -488,6 +507,20 @@ fn font_scales_are_strictly_monotonic() {
     assert_eq!(heights, [80, 96, 112, 128]);
     assert!(heights.windows(2).all(|pair| pair[0] < pair[1]));
     assert_eq!(LineHeight::from_fixed(96).resolve(14), 21);
+
+    let spacings = LETTER_SPACING_TOKENS
+        .iter()
+        .map(|&(_, token)| letter_spacings(TokenId::LetterSpacing(token)))
+        .collect::<Vec<_>>();
+    assert_eq!(
+        spacings
+            .iter()
+            .map(|spacing| spacing.fixed())
+            .collect::<Vec<_>>(),
+        [-2, 0, 2]
+    );
+    assert_eq!(spacings[0].resolve(16.0), -0.5);
+    assert_eq!(spacings[2].resolve(16.0), 0.5);
 }
 
 #[test]

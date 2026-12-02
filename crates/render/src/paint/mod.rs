@@ -107,6 +107,9 @@ fn paint_item(
         let paint = match kind {
             DecorationKind::Selection => Some(palette.selection),
             DecorationKind::PreeditUnderline => Some(palette.accent),
+            DecorationKind::Underline | DecorationKind::Strikethrough => {
+                Some(text_paint(element, style, palette))
+            }
             DecorationKind::Caret => None,
         };
         if let Some(paint) = paint {
@@ -118,14 +121,7 @@ fn paint_item(
         }
     }
     if !element.text.is_empty() {
-        let intrinsic = if element.disabled {
-            palette.text_disabled
-        } else if matches!(element.visual, Visual::Button { pressed: true }) {
-            palette.text_inverse
-        } else {
-            palette.text
-        };
-        let paint = style.text_color().map_or(intrinsic, resolve_color);
+        let paint = text_paint(element, style, palette);
         target.set_paint(color(with_opacity(paint, style.opacity())));
         for run in &element.text {
             glyphs(target, resources, run, item.translation, scale)?;
@@ -147,6 +143,19 @@ fn paint_scrollbar(
     let thumb = physical_rect(bar.thumb(), scale);
     target.set_paint(color(palette.scrollbar_thumb));
     target.fill_path(&rounded_path(thumb, RADIUS, scale));
+}
+
+/// 文本、文本装饰线与图标共用的绘制颜色：显式文本色优先，否则按 intrinsic
+/// 状态取调色板。装饰线与字形同色，禁用与按下状态保持一致。
+fn text_paint(element: &PaintElement, style: ResolvedStyle, palette: RenderPalette) -> [u8; 4] {
+    let intrinsic = if element.disabled {
+        palette.text_disabled
+    } else if matches!(element.visual, Visual::Button { pressed: true }) {
+        palette.text_inverse
+    } else {
+        palette.text
+    };
+    style.text_color().map_or(intrinsic, resolve_color)
 }
 
 /// intrinsic 的背景先铺，class 的 `bg-*` 覆盖它；checkbox 的勾选块始终是强调色。

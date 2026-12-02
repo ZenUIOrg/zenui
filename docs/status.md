@@ -2,7 +2,7 @@
 
 本页描述当前 `main` 上实际交付的能力，以及仍然开放的缺口。它不替代测试或验收记录：每一行都指向可执行的测试或历史验收页。历史验收页冻结在各自 baseline，不描述当前实现。
 
-核对基线：2026-12-02 · `ddfc681c`。
+核对基线：2026-12-02 · `75ae53b3`。
 
 ## 平台
 
@@ -33,6 +33,7 @@
 | 菜单栏、快捷键、窗口级上下文菜单、托盘 | 已交付 | `crates/runtime/tests/windows/menu_commands.rs`、`menu_context.rs`、`menu_shortcuts.rs`、`tray.rs`、[菜单栏验收](acceptance/stage-three-菜单栏-验收.md)、[托盘验收](acceptance/stage-three-托盘-验收.md) | — |
 | 节点级上下文菜单（运行时契约与 Windows 宿主） | 已交付 | `crates/runtime/tests/events/context_menu.rs`、`crates/runtime/tests/windows/menu_context.rs`、`crates/windows/src/host/tests/node_context_menu.rs`、[ADR-0043](adr/0043-node-level-context-menu-runtime.md) | `on:contextmenu` 路由、节点菜单请求结算与 `WM_CONTEXTMENU` 鼠标/键盘宿主集成已交付；100%/150% 现场可见验收见 [节点级上下文菜单验收](acceptance/stage-three-节点上下文菜单-验收.md)（未留存截图；删除目标行的可见变体待执行） |
 | 中文 IME、文本编辑历史、外部替换、剪贴板 | 已交付 | `crates/runtime/tests/text/`、`crates/runtime/tests/events/char_input.rs`、[文本编辑历史验收](acceptance/stage-three-文本编辑历史-验收.md)、[剪贴板验收](acceptance/stage-three-剪贴板-验收.md) | — |
+| 文本排版（truncate、line-clamp、装饰线、字距、断行） | 已交付 | `crates/render/tests/scene/text_layout.rs`、`crates/render/tests/gpu.rs`、`crates/render/src/text/mod.rs`、[文本排版参考](reference/文本排版参考.md) | 省略号按字体宽度测量；截断只隐藏源文本后缀，caret/selection/UIA 偏移不移动；富文本、内嵌图片与逐段样式仍不在范围内 |
 | UIA 树、动作、事件、TextPattern、ScrollPattern | 已交付 | `crates/windows/src/host/tests/`、`crates/windows/tests/uia_client.rs`、[辅助技术总验收](acceptance/stage-three-辅助技术总验收.md)、[辅助技术文本验收](acceptance/stage-three-辅助技术文本-验收.md)、[辅助技术滚动验收](acceptance/stage-three-辅助技术滚动-验收.md) | provider 契约与进程内 UIA client 协议已自动化；真实 Narrator/第三方 IME 的组合矩阵仍靠残余人工检查 |
 | 高对比度、文本缩放、系统偏好 | 已交付 | [系统偏好验收](acceptance/stage-three-系统偏好-验收.md)、[高对比度验收](acceptance/stage-three-高对比度-验收.md)、[文本缩放验收](acceptance/stage-three-文本缩放-验收.md) | — |
 | 长运行、空闲重绘、性能/内存门禁 | 部分 | [长运行验收](acceptance/stage-three-长运行-验收.md)、[空闲重绘验收](acceptance/stage-three-空闲重绘-验收.md)、[性能门禁](internals/性能门禁.md) | 固定 `perf-windows` runner 尚未登记 |

@@ -1,6 +1,6 @@
 # 设计 token 与主题
 
-`zenui-style` 的 `token` 模块登记设计 token，`theme` 模块定义平台中立的 `Theme` 契约。class 词表把间距、圆角、字号、字重、行高、边框宽度、滚动条宽度与颜色声明发射为 token 引用；场景构建时按 `SceneEnv` 携带的 `Theme` 解析成具体值。绘制调色板不再是独立的视觉权威：`RenderPalette::from_theme` 把颜色 token 映射成 intrinsic 视觉使用的颜色，场景构建时从同一主题派生并随场景交给绘制。迁移顺序见 [ADR-0045](../adr/0045-design-tokens-and-theming.md)。
+`zenui-style` 的 `token` 模块登记设计 token，`theme` 模块定义平台中立的 `Theme` 契约。class 词表把间距、圆角、字号、字重、行高、字距、边框宽度、滚动条宽度与颜色声明发射为 token 引用；场景构建时按 `SceneEnv` 携带的 `Theme` 解析成具体值。绘制调色板不再是独立的视觉权威：`RenderPalette::from_theme` 把颜色 token 映射成 intrinsic 视觉使用的颜色，场景构建时从同一主题派生并随场景交给绘制。迁移顺序见 [ADR-0045](../adr/0045-design-tokens-and-theming.md)。
 
 ## Token 登记
 
@@ -14,6 +14,7 @@
 | 字号 | `FontSizeToken` | `font.size.` | 6 | 逻辑点 |
 | 字重 | `FontWeightToken` | `font.weight.` | 4 | 整数 |
 | 行高 | `LineHeightToken` | `font.line-height.` | 4 | 1/64 定点倍数 |
+| 字距 | `LetterSpacingToken` | `font.letter-spacing.` | 3 | 1/64 em 定点值 |
 | 边框宽度 | `BorderWidthToken` | `border-width.` | 3 | 逻辑点 |
 | 阴影 | `ShadowToken` | `shadow.` | 4 | 偏移、模糊、扩散与颜色来源 |
 | 动效时长 | `MotionDurationToken` | `motion.duration.` | 4 | 毫秒 |
@@ -21,7 +22,7 @@
 | z 层级 | `ZLayerToken` | `z.` | 7 | 相对层级整数 |
 | 滚动条宽度 | `ScrollbarWidthToken` | `scrollbar.width.` | 3 | 逻辑点；`0` 隐藏滚动条 |
 
-值不含 `f32`：长度用逻辑点，行高用 1/64 定点倍数，曲线控制点用千分比整数，阴影几何用逻辑点并引用颜色 token。登记表的顺序是主题固定容量存储的下标，测试固定了每类别顺序与名称。
+值不含 `f32`：长度用逻辑点，行高用 1/64 定点倍数，字距用 1/64 em 定点值，曲线控制点用千分比整数，阴影几何用逻辑点并引用颜色 token。登记表的顺序是主题固定容量存储的下标，测试固定了每类别顺序与名称。
 
 ### 刻度
 
@@ -30,6 +31,7 @@
 - 字号：`font.size.xs`、`font.size.sm`、`font.size.base`、`font.size.lg`、`font.size.xl`、`font.size.2xl`，对应 11、12、14、16、20、24 逻辑点。
 - 字重：`font.weight.normal`、`font.weight.medium`、`font.weight.semibold`、`font.weight.bold`，对应 400、500、600、700。
 - 行高：`font.line-height.tight`、`font.line-height.normal`、`font.line-height.relaxed`、`font.line-height.loose`，对应 1.25、1.5、1.75、2.0。
+- 字距：`font.letter-spacing.tight`、`font.letter-spacing.normal`、`font.letter-spacing.wide`，对应 -2/64、0、2/64 em；消费方按最终字号换算成逻辑点。
 - 边框宽度：`border-width.none`、`border-width.thin`、`border-width.thick`，对应 0、1、2 逻辑点。
 - 阴影：`shadow.none`、`shadow.sm`、`shadow.md`、`shadow.lg`；颜色来源固定为 `color.shadow`。
 - 动效：`motion.duration.instant`、`fast`、`normal`、`slow` 对应 0、100、200、300 毫秒；`motion.easing.standard`、`decelerate`、`accelerate` 是三条内建曲线。
@@ -76,7 +78,7 @@
 - `Theme::high_contrast(HighContrastColors)` 用宿主采样的系统颜色替换全部颜色。
 - `Theme::empty()` 返回没有任何值的自定义主题。
 
-前三种主题覆盖全部 80 个 token；`empty` 需要应用逐项填入。`get` 与类型化访问器在缺失时返回 `MissingToken`，不会回退默认值；`set` 校验值形状，类别不匹配返回 `TokenValueMismatch` 且不改写主题。应用覆盖从内建主题出发改写个别 token，`mode` 保持不变；从 `empty` 开始填满则得到 `ThemeMode::Custom`。
+前三种主题覆盖全部 83 个 token；`empty` 需要应用逐项填入。`get` 与类型化访问器在缺失时返回 `MissingToken`，不会回退默认值；`set` 校验值形状，类别不匹配返回 `TokenValueMismatch` 且不改写主题。应用覆盖从内建主题出发改写个别 token，`mode` 保持不变；从 `empty` 开始填满则得到 `ThemeMode::Custom`。
 
 ```rust,ignore
 let mut theme = Theme::light();
@@ -136,12 +138,13 @@ class 词表是封闭的 token 名表，不是数值表：每条声明携带 `St
 | `text-xs/sm/base/lg/xl/2xl` | `font.size.*` | 字号 |
 | `font-normal/medium/semibold/bold` | `font.weight.*` | 字重 |
 | `leading-tight/normal/relaxed/loose` | `font.line-height.*` | 行高倍数 |
+| `tracking-tight/normal/wide` | `font.letter-spacing.*` | 字距；相对字号的 1/64 em 定点值 |
 | `p-*`、`px-*`、`py-*`、`pt-*`、`pr-*`、`pb-*`、`pl-*`、`gap-*`、`w-*`、`h-*`、`min-w-*`、`min-h-*`、`max-w-*`、`max-h-*` | `space.*` | 内边距、间距、元素尺寸与尺寸约束；步长取全部间距 token |
 | `inset-*`、`inset-x-*`、`inset-y-*`、`top-*`、`right-*`、`bottom-*`、`left-*` | `space.*` | inset 边距；步长取全部间距 token |
 | `z-base`、`z-raised`、`z-sticky`、`z-overlay`、`z-modal`、`z-toast`、`z-tooltip` | `z.*` | 同级绘制顺序；主题可覆盖取值（包括负值），只影响绘制与命中 |
 | `stroke`、`stroke-0`、`stroke-2` | `border-width.*` | 图标描边宽度；单位是图标 24 单位设计坐标，随字形缩放 |
 
-`static`、`relative`、`absolute`、`flex-*`、`items-center`、`justify-between`、`self-*`、`w-full`、`h-full`、`aspect-square`、`aspect-video`、`text-start/center/end/left/right`、`mirror-rtl`、`border-solid`、`border-none` 使用字面枚举值、百分比或固定比例，不是 token。
+`static`、`relative`、`absolute`、`flex-*`、`items-center`、`justify-between`、`self-*`、`w-full`、`h-full`、`aspect-square`、`aspect-video`、`text-start/center/end/left/right`、`mirror-rtl`、`border-solid`、`border-none` 使用字面枚举值、百分比或固定比例，不是 token。`truncate`、`line-clamp-*`、`text-ellipsis`、`text-clip`、`underline`、`line-through`、`no-underline`、`whitespace-*`、`break-*` 同样使用字面枚举值或整数；它们的整形与几何规则见[文本排版参考](../reference/文本排版参考.md)。
 
 外轮廓绘制在边框盒之外：环带内沿距边框盒 `outline-offset`，带宽 `outline-width`，圆角默认取元素圆角加间隙与半个带宽，也可由 `outline-radius-*` 覆盖。它不参与布局、命中测试或辅助功能边界，只受目标表面边界裁剪；`outline`/`ring` 系列是绘制属性，可以出现在 `focus-visible:` 等状态变体里。`ring`、`ring-2` 一次给出宽度与 `color.ring`，是 `focus-visible:ring` 的焦点环写法；`ring-0` 只清宽度。高对比度下 `color.ring` 与 `color.ring-border` 都映射到宿主高亮色，`dark` 主题使用深色取值。`opacity-*` 保留百分比字面量：token 登记没有不透明度类别。边框宽度可以逐边设置，边框颜色仍是一条声明、四条边共用；渲染器只绘制实线。布局词表、包含块与尺寸约束的当前行为见[布局参考](../reference/布局参考.md)；`z-*` 的同级排序、负值与 overlay 层行为见[渲染场景](../guide/渲染场景.md#层叠与-overlay-层)。状态变体不能设置 `z-*`：它虽是绘制输入，但与布局属性一样只允许基础声明。`text-start`/`text-end`、`mirror-rtl` 的环境方向规则见[方向与 RTL](../reference/方向与RTL.md)。
 
@@ -172,7 +175,7 @@ class 词表是封闭的 token 名表：`bg-[#ff0000]`、`p-[7px]`、`rounded-[3
 
 ## 验证
 
-单元测试固定了以下事实：每个 token 恰有一条登记并完成名称往返；登记名称唯一且按类别分组；未知、空与大小写不符的名称返回错误；各数值刻度单调递增；内建主题为每个 token 提供同类别值；缺失 token 与类别不匹配是显式错误；高对比度按上表映射系统颜色；每个既有 class utility 在浅色主题下解析成迁移前的默认值，深色主题只改变颜色 token；`inset-*`、`inset-x-*`、`inset-y-*` 与单边 inset 共用间距刻度，`static`、`relative`、`absolute`、`h-full`、`aspect-square`、`aspect-video` 是字面值，非法步长与未知比例在展开期报错；`z-*` 映射到 `z.*` token、状态变体被拒绝、主题覆盖值（含负值）进入场景顺序；`bg-[#ff0000]`、`p-[7px]`、`rounded-[3px]` 等硬编码值不是 class utility；内建 light/dark 主题派生的调色板逐字段等于迁移前的调色板，自定义主题按文档化的 alpha 派生 selection、caret 与滚动条；空主题缺少调色板颜色 token 是显式错误。
+单元测试固定了以下事实：每个 token 恰有一条登记并完成名称往返；登记名称唯一且按类别分组；未知、空与大小写不符的名称返回错误；各数值刻度单调递增，字距刻度关于 `normal` 对称；内建主题为每个 token 提供同类别值；缺失 token 与类别不匹配是显式错误；高对比度按上表映射系统颜色；每个既有 class utility 在浅色主题下解析成迁移前的默认值，深色主题只改变颜色 token；`inset-*`、`inset-x-*`、`inset-y-*` 与单边 inset 共用间距刻度，`static`、`relative`、`absolute`、`h-full`、`aspect-square`、`aspect-video` 是字面值，非法步长与未知比例在展开期报错；`z-*` 映射到 `z.*` token、状态变体被拒绝、主题覆盖值（含负值）进入场景顺序；`bg-[#ff0000]`、`p-[7px]`、`rounded-[3px]` 等硬编码值不是 class utility；内建 light/dark 主题派生的调色板逐字段等于迁移前的调色板，自定义主题按文档化的 alpha 派生 selection、caret 与滚动条；空主题缺少调色板颜色 token 是显式错误。
 
 场景与像素测试固定了主题的消费行为：同一快照在浅色与深色主题下得到不同的颜色但相同几何；自定义主题覆盖间距 token 会改变布局；调色板完整但不含 class 引用 token 的主题是 `MissingStyleToken`；inline `Color::Token` 与 class 颜色一样按环境主题解析，缺失时是 `MissingStyleToken`；场景报告从环境主题派生的调色板，主题切换改变调色板与像素但保留几何；空主题缺少调色板颜色 token 是 `MissingThemeToken`；高对比度主题把清屏色与内建视觉改为系统颜色，且不修改环境主题。外轮廓与焦点环走同一条 token 路径：`outline-*`/`ring-*` 的宽度、间隙、颜色与圆角进入 `ResolvedStyle`，像素测试覆盖带宽、间隙、圆角与窗口 scale 以及 light/dark/高对比度取值；`focus-visible:ring` 只在键盘模态绘制，场景测试固定矩形、命中与 UIA 边界不变。
 

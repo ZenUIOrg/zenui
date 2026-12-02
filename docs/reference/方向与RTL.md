@@ -39,7 +39,7 @@ host.set_direction(Direction::Rtl);
 
 文本 class 提供 `text-start`、`text-left`、`text-center`、`text-right`、`text-end`。`text-start`/`text-end` 按环境方向解析：LTR 中分别是左/右，RTL 中分别是右/左；`text-left`/`text-right` 始终是物理边。未声明时的默认对齐等于 `text-start`。
 
-方向只决定文本行在文本盒内的对齐边；文本自身的 bidi 顺序、字形整形与断行仍由 Parley 处理，阿拉伯文/希伯来文与混排文本不会因为界面方向被重新排序。`ResolvedStyle::text_align()` 报告场景解析后的物理对齐。
+方向只决定文本行在文本盒内的对齐边；文本自身的 bidi 顺序、字形整形与断行仍由 Parley 处理，阿拉伯文/希伯来文与混排文本不会因为界面方向被重新排序。`ResolvedStyle::text_align()` 报告场景解析后的物理对齐。截断与行数限制在两种方向下使用同一份行几何：省略号跟随最后一条可见行的视觉末端，caret 与 UIA 偏移仍按源文本字符计算；完整映射见[文本排版参考](文本排版参考.md)。
 
 ## 滚动条
 

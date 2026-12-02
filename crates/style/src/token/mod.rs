@@ -34,9 +34,11 @@ pub use effects::{
     CubicBezier, MotionDurationToken, MotionEasingToken, ShadowToken, ShadowValue, ZLayerToken,
 };
 pub use scale::{
-    BorderWidthToken, FontSizeToken, FontWeightToken, LineHeight, LineHeightToken, RadiusToken,
-    RadiusValue, ScrollbarWidthToken, SpacingToken,
+    BorderWidthToken, FontSizeToken, FontWeightToken, LetterSpacingToken, LineHeight,
+    LineHeightToken, RadiusToken, RadiusValue, ScrollbarWidthToken, SpacingToken,
 };
+
+use crate::LetterSpacing;
 
 /// 一个 token 的类别；类别决定主题值的形状。
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -53,6 +55,8 @@ pub enum TokenKind {
     FontWeight,
     /// 行高。
     LineHeight,
+    /// 字距。
+    LetterSpacing,
     /// 边框宽度。
     BorderWidth,
     /// 阴影。
@@ -76,6 +80,7 @@ impl fmt::Display for TokenKind {
             Self::FontSize => "font-size",
             Self::FontWeight => "font-weight",
             Self::LineHeight => "line-height",
+            Self::LetterSpacing => "letter-spacing",
             Self::BorderWidth => "border-width",
             Self::Shadow => "shadow",
             Self::MotionDuration => "motion-duration",
@@ -105,6 +110,8 @@ pub enum TokenId {
     FontWeight(FontWeightToken),
     /// 行高 token。
     LineHeight(LineHeightToken),
+    /// 字距 token。
+    LetterSpacing(LetterSpacingToken),
     /// 边框宽度 token。
     BorderWidth(BorderWidthToken),
     /// 阴影 token。
@@ -158,6 +165,7 @@ impl TokenId {
             Self::FontSize(_) => TokenKind::FontSize,
             Self::FontWeight(_) => TokenKind::FontWeight,
             Self::LineHeight(_) => TokenKind::LineHeight,
+            Self::LetterSpacing(_) => TokenKind::LetterSpacing,
             Self::BorderWidth(_) => TokenKind::BorderWidth,
             Self::Shadow(_) => TokenKind::Shadow,
             Self::MotionDuration(_) => TokenKind::MotionDuration,
@@ -230,6 +238,8 @@ pub enum TokenValue {
     FontWeight(u16),
     /// 行高倍数。
     LineHeight(LineHeight),
+    /// 字距；1/64 em 定点值。
+    LetterSpacing(LetterSpacing),
     /// 边框宽度的逻辑点值。
     BorderWidth(i32),
     /// 阴影的偏移、模糊、扩散与颜色来源。
@@ -254,6 +264,7 @@ impl TokenValue {
             Self::FontSize(_) => TokenKind::FontSize,
             Self::FontWeight(_) => TokenKind::FontWeight,
             Self::LineHeight(_) => TokenKind::LineHeight,
+            Self::LetterSpacing(_) => TokenKind::LetterSpacing,
             Self::BorderWidth(_) => TokenKind::BorderWidth,
             Self::Shadow(_) => TokenKind::Shadow,
             Self::MotionDuration(_) => TokenKind::MotionDuration,
@@ -579,6 +590,21 @@ pub const TOKENS: &[TokenDescriptor] = &[
         TokenValue::LineHeight(LineHeight::from_fixed(128)),
     ),
     TokenDescriptor::new(
+        TokenId::LetterSpacing(LetterSpacingToken::Tight),
+        "font.letter-spacing.tight",
+        TokenValue::LetterSpacing(LetterSpacing::from_fixed(-2)),
+    ),
+    TokenDescriptor::new(
+        TokenId::LetterSpacing(LetterSpacingToken::Normal),
+        "font.letter-spacing.normal",
+        TokenValue::LetterSpacing(LetterSpacing::from_fixed(0)),
+    ),
+    TokenDescriptor::new(
+        TokenId::LetterSpacing(LetterSpacingToken::Wide),
+        "font.letter-spacing.wide",
+        TokenValue::LetterSpacing(LetterSpacing::from_fixed(2)),
+    ),
+    TokenDescriptor::new(
         TokenId::BorderWidth(BorderWidthToken::None),
         "border-width.none",
         TokenValue::BorderWidth(0),
@@ -701,7 +727,7 @@ pub const TOKENS: &[TokenDescriptor] = &[
 ];
 
 /// 登记中的 token 总数；`Theme` 用它确定固定容量。
-pub const TOKEN_COUNT: usize = 80;
+pub const TOKEN_COUNT: usize = 83;
 
 /// 迭代某一类别的登记项；类别枚举的 `tokens` 使用它。
 pub(crate) fn category_tokens(kind: TokenKind) -> impl Iterator<Item = &'static TokenDescriptor> {

@@ -8,11 +8,15 @@ use parley::layout::ContentWidths;
 use parley::layout::PositionedLayoutItem;
 use parley::{
     Affinity, Alignment, AlignmentOptions, Cursor, DictionaryProvider, FontContext, FontFamily,
-    FontFamilyName, Layout, LayoutContext, Selection, StyleProperty,
+    FontFamilyName, Layout, LayoutContext, OverflowWrap as ParleyOverflowWrap, Selection,
+    StyleProperty, TextWrapMode as ParleyWrapMode, WordBreak as ParleyWordBreak,
 };
 use taffy::prelude::{AvailableSpace, Size as TaffySize};
 
-use zenui_style::TextAlign;
+use zenui_style::{
+    LetterSpacing as StyleLetterSpacing, OverflowWrap, TextAlign, TextDecoration, TextOverflow,
+    TextWrapMode, WordBreak,
+};
 
 use crate::assets::{TextAssetError, TextAssets};
 use crate::layout::geometry::{Point, Rect};
@@ -24,7 +28,11 @@ pub(crate) const FONT_SIZE: f32 = 14.0;
 pub(crate) const FONT_WEIGHT: u16 = 400;
 const LINE_HEIGHT: f32 = 1.35;
 
-/// 一次整形使用的字号、字重、行高与水平对齐。
+/// 一次整形使用的全部排版输入。
+///
+/// 字段同时参与整形、断行、测量与缓存键：字距与断行规则改变字形位置，
+/// 行数限制与省略号改变可见文本，装饰线只参与绘制但仍进入样式身份，
+/// 因此装饰变化不会错误复用另一种绘制结果的场景记录。
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct TextStyle {
     pub(crate) size: f32,
@@ -33,6 +41,20 @@ pub(crate) struct TextStyle {
     pub(crate) line_height: f32,
     /// 行在文本盒内的水平对齐。
     pub(crate) align: TextAlign,
+    /// 装饰线；只影响绘制。
+    pub(crate) decoration: TextDecoration,
+    /// 字距；按最终字号解析成逻辑点。
+    pub(crate) letter_spacing: StyleLetterSpacing,
+    /// 单词内部断行规则。
+    pub(crate) word_break: WordBreak,
+    /// 软换行开关。
+    pub(crate) text_wrap: TextWrapMode,
+    /// 长词的紧急断行策略。
+    pub(crate) overflow_wrap: OverflowWrap,
+    /// 最大显示行数；与溢出策略一起决定是否截断。
+    pub(crate) line_clamp: Option<u16>,
+    /// 溢出收尾方式。
+    pub(crate) text_overflow: TextOverflow,
 }
 
 impl TextStyle {
@@ -41,7 +63,31 @@ impl TextStyle {
         weight: FONT_WEIGHT,
         line_height: LINE_HEIGHT,
         align: TextAlign::Start,
+        decoration: TextDecoration::None,
+        letter_spacing: StyleLetterSpacing::from_fixed(0),
+        word_break: WordBreak::Normal,
+        text_wrap: TextWrapMode::Wrap,
+        overflow_wrap: OverflowWrap::Normal,
+        line_clamp: None,
+        text_overflow: TextOverflow::Clip,
     };
+
+    /// 生效的行数上限：显式 `line-clamp`，或 `truncate` 的“不换行 + 省略号”。
+    fn line_limit(self) -> Option<usize> {
+        if let Some(lines) = self.line_clamp {
+            return Some(usize::from(lines.max(1)));
+        }
+        (self.text_overflow == TextOverflow::Ellipsis && self.text_wrap == TextWrapMode::NoWrap)
+            .then_some(1)
+    }
+
+    /// 截断时的收尾文本；`Clip` 截断不追加任何字符。
+    const fn ellipsis(self) -> &'static str {
+        match self.text_overflow {
+            TextOverflow::Ellipsis => "\u{2026}",
+            TextOverflow::Clip => "",
+        }
+    }
 }
 
 fn alignment(align: TextAlign) -> Alignment {
@@ -53,6 +99,29 @@ fn alignment(align: TextAlign) -> Alignment {
         TextAlign::Center => Alignment::Center,
         TextAlign::Right => Alignment::Right,
         TextAlign::End => Alignment::End,
+    }
+}
+
+fn parley_word_break(word_break: WordBreak) -> ParleyWordBreak {
+    match word_break {
+        WordBreak::Normal => ParleyWordBreak::Normal,
+        WordBreak::BreakAll => ParleyWordBreak::BreakAll,
+        WordBreak::KeepAll => ParleyWordBreak::KeepAll,
+    }
+}
+
+fn parley_wrap(text_wrap: TextWrapMode) -> ParleyWrapMode {
+    match text_wrap {
+        TextWrapMode::Wrap => ParleyWrapMode::Wrap,
+        TextWrapMode::NoWrap => ParleyWrapMode::NoWrap,
+    }
+}
+
+fn parley_overflow_wrap(overflow_wrap: OverflowWrap) -> ParleyOverflowWrap {
+    match overflow_wrap {
+        OverflowWrap::Normal => ParleyOverflowWrap::Normal,
+        OverflowWrap::BreakWord => ParleyOverflowWrap::BreakWord,
+        OverflowWrap::Anywhere => ParleyOverflowWrap::Anywhere,
     }
 }
 
@@ -110,8 +179,8 @@ pub(crate) struct TextShaper {
     dictionary: Option<Arc<dyn DictionaryProvider>>,
     /// 未断行 layout 与内容宽度；键包含文本、字号与字重。
     metrics: HashMap<TextKey, TextMetrics>,
-    /// 已按宽度断行的 layout；重复场景构建直接克隆，不重新整形。
-    shaped: HashMap<ShapedKey, Layout<()>>,
+    /// 已按宽度断行并应用行数限制的 layout；重复场景构建直接克隆。
+    shaped: HashMap<ShapedKey, ShapedText>,
     /// Taffy 会对同一 text leaf 以相同输入重复测量；直接复用尺寸结果。
     measured: HashMap<MeasureKey, MeasureResult>,
 }
@@ -128,6 +197,13 @@ struct TextKey {
     weight: u16,
     line_height_bits: u32,
     align: TextAlign,
+    decoration: TextDecoration,
+    letter_spacing: i16,
+    word_break: WordBreak,
+    text_wrap: TextWrapMode,
+    overflow_wrap: OverflowWrap,
+    text_overflow: TextOverflow,
+    line_clamp: Option<u16>,
 }
 
 impl TextKey {
@@ -138,6 +214,13 @@ impl TextKey {
             weight: style.weight,
             line_height_bits: style.line_height.to_bits(),
             align: style.align,
+            decoration: style.decoration,
+            letter_spacing: style.letter_spacing.fixed(),
+            word_break: style.word_break,
+            text_wrap: style.text_wrap,
+            overflow_wrap: style.overflow_wrap,
+            text_overflow: style.text_overflow,
+            line_clamp: style.line_clamp,
         }
     }
 }
@@ -176,6 +259,162 @@ struct MeasureKey {
 struct MeasureResult {
     size: TaffySize<f32>,
     baseline: f32,
+}
+
+/// 一次已接受的显示文本整形结果。
+///
+/// `layout` 的源文本是 [`Self::shaped_text`]：可能比调用方给出的源文本短，
+/// 并在末尾带一个省略号。caret、selection 与命中都通过
+/// [`Self::source_to_shaped`] 映射，隐藏后缀折叠到可见前缀末尾；省略号
+/// 本身不是源文本字符，因此不会产生幻影偏移。
+#[derive(Clone)]
+pub(crate) struct ShapedText {
+    layout: Layout<()>,
+    /// 实际参与整形的文本；截断时是可见前缀加收尾省略号。
+    shaped_text: String,
+    /// 源文本中实际显示的字符数。
+    visible: usize,
+    /// 源文本字符总数。
+    source: usize,
+}
+
+impl ShapedText {
+    fn whole(layout: Layout<()>, text: &str) -> Self {
+        let source = text.chars().count();
+        Self {
+            layout,
+            shaped_text: text.to_owned(),
+            visible: source,
+            source,
+        }
+    }
+
+    fn truncated(layout: Layout<()>, shaped_text: String, source: usize, visible: usize) -> Self {
+        Self {
+            layout,
+            shaped_text,
+            visible,
+            source,
+        }
+    }
+
+    /// 已接受布局。
+    pub(crate) fn layout(&self) -> &Layout<()> {
+        &self.layout
+    }
+
+    /// 源文本字符总数。
+    pub(crate) fn source_chars(&self) -> usize {
+        self.source
+    }
+
+    /// 源文本中实际显示的字符数；截断前的边界。
+    pub(crate) fn visible_chars(&self) -> usize {
+        self.visible
+    }
+
+    /// 是否以省略号或裁剪丢弃了源文本后缀。
+    #[cfg(test)]
+    pub(crate) fn is_truncated(&self) -> bool {
+        self.visible < self.source
+    }
+
+    /// 源字符偏移到整形文本字符偏移：可见前缀之后折叠到前缀末尾。
+    fn source_to_shaped(&self, source_char: usize) -> usize {
+        source_char.min(self.visible_chars())
+    }
+
+    /// 源字符偏移处的整形文本字节偏移。
+    fn byte_of_source(&self, source_char: usize) -> usize {
+        byte_of_char(&self.shaped_text, self.source_to_shaped(source_char))
+    }
+
+    /// 源字符边界处的 caret 矩形；隐藏索引折叠到可见前缀末尾。
+    pub(crate) fn caret(&self, origin: Point, source_char: usize) -> Rect {
+        caret_at_byte(&self.layout, origin, self.byte_of_source(source_char))
+    }
+
+    /// 源文本每个字符边界（含两端）的 caret，索引是源字符偏移。
+    pub(crate) fn caret_stops(&self, origin: Point) -> Vec<(usize, Rect)> {
+        // 先一次收集整形文本的字节边界；隐藏索引直接复用可见前缀末尾的边界，
+        // 每次 caret 都不再线性扫描源文本。
+        let boundaries: Vec<usize> = self
+            .shaped_text
+            .char_indices()
+            .map(|(byte, _)| byte)
+            .chain(std::iter::once(self.shaped_text.len()))
+            .collect();
+        (0..=self.source_chars())
+            .map(|offset| {
+                let byte = boundaries[self.source_to_shaped(offset)];
+                (offset, caret_at_byte(&self.layout, origin, byte))
+            })
+            .collect()
+    }
+
+    /// 源字符范围对应的 selection 矩形；隐藏部分折叠到可见前缀后没有几何。
+    pub(crate) fn selection(&self, origin: Point, range: CharRange) -> Vec<Rect> {
+        if range.is_empty() {
+            return Vec::new();
+        }
+        let anchor = Cursor::from_byte_index(
+            &self.layout,
+            self.byte_of_source(range.start()),
+            Affinity::Downstream,
+        );
+        let focus = Cursor::from_byte_index(
+            &self.layout,
+            self.byte_of_source(range.end()),
+            Affinity::Downstream,
+        );
+        Selection::new(anchor, focus)
+            .geometry(&self.layout)
+            .into_iter()
+            .map(|(geometry, _line)| to_rect(geometry, origin))
+            .filter(|rect| rect.width > 0.0 && rect.height > 0.0)
+            .collect()
+    }
+}
+
+/// 一行已定位字形覆盖的视觉范围与基线。
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct LineGeometry {
+    /// 行基线（含原点的绝对 y）。
+    pub(crate) baseline: f32,
+    /// 行内字形的最小左缘（含原点）。
+    pub(crate) left: f32,
+    /// 行内字形的最大右缘（含原点）。
+    pub(crate) right: f32,
+}
+
+/// 每一非空文本行的视觉范围；装饰线按这些范围发射。
+pub(crate) fn line_geometry(layout: &Layout<()>, origin: Point) -> Vec<LineGeometry> {
+    let mut lines = Vec::new();
+    for line in layout.lines() {
+        let mut baseline = None;
+        let mut left = f32::MAX;
+        let mut right = f32::MIN;
+        for item in line.items() {
+            let PositionedLayoutItem::GlyphRun(glyph_run) = item else {
+                continue;
+            };
+            baseline.get_or_insert(origin.y + glyph_run.baseline());
+            for glyph in glyph_run.positioned_glyphs() {
+                left = left.min(origin.x + glyph.x);
+                right = right.max(origin.x + glyph.x + glyph.advance);
+            }
+        }
+        if let Some(baseline) = baseline
+            && left < right
+        {
+            lines.push(LineGeometry {
+                baseline,
+                left,
+                right,
+            });
+        }
+    }
+    lines
 }
 
 /// 每个缓存的条目都包含完整 glyph 数据；达到上限时整体清空，避免无界增长。
@@ -234,7 +473,25 @@ impl TextShaper {
             f32::from(style.weight),
         )));
         builder.push_default(parley::LineHeight::FontSizeRelative(style.line_height));
+        builder.push_default(StyleProperty::LetterSpacing(
+            style.letter_spacing.resolve(style.size),
+        ));
+        builder.push_default(StyleProperty::WordBreak(parley_word_break(
+            style.word_break,
+        )));
+        builder.push_default(StyleProperty::TextWrapMode(parley_wrap(style.text_wrap)));
+        builder.push_default(StyleProperty::OverflowWrap(parley_overflow_wrap(
+            style.overflow_wrap,
+        )));
         builder.build(text)
+    }
+
+    /// 用当前样式断行一段文本；截断候选使用它，不进入缓存。
+    fn break_text(&mut self, text: &str, width: f32, style: TextStyle) -> Layout<()> {
+        let mut layout = self.build(text, style);
+        layout.set_alignment(alignment(style.align), AlignmentOptions::default());
+        layout.break_all_lines(Some(width));
+        layout
     }
 
     fn metrics(&mut self, text: &str, style: TextStyle) -> (Layout<()>, ContentWidths) {
@@ -252,27 +509,77 @@ impl TextShaper {
         (metrics.layout.clone(), metrics.content)
     }
 
-    fn remember_shaped(&mut self, key: ShapedKey, layout: &Layout<()>) {
+    fn remember_shaped(&mut self, key: ShapedKey, shaped: &ShapedText) {
         if self.shaped.len() >= SHAPED_LIMIT {
             self.shaped.clear();
         }
-        self.shaped.insert(key, layout.clone());
+        self.shaped.insert(key, shaped.clone());
     }
 
-    pub(crate) fn shape(&mut self, text: &str, max_width: f32, style: TextStyle) -> Layout<()> {
+    /// 按宽度断行并应用行数限制；返回与 caret/selection 共用的显示映射。
+    pub(crate) fn shape(&mut self, text: &str, max_width: f32, style: TextStyle) -> ShapedText {
         let width = max_width.max(0.0);
         let key = ShapedKey {
             text: TextKey::new(text, style),
             width_bits: width.to_bits(),
         };
-        if let Some(layout) = self.shaped.get(&key) {
-            return layout.clone();
+        if let Some(shaped) = self.shaped.get(&key) {
+            return shaped.clone();
         }
-        let (mut layout, _) = self.metrics(text, style);
-        layout.set_alignment(alignment(style.align), AlignmentOptions::default());
-        layout.break_all_lines(Some(width));
-        self.remember_shaped(key, &layout);
-        layout
+        let shaped = self.clamp_shape(text, width, style);
+        self.remember_shaped(key, &shaped);
+        shaped
+    }
+
+    /// 断行完整文本；超出上限时只保留可见前缀，并按需要追加省略号。
+    ///
+    /// 候选前缀在最后一条可见行内二分查找：省略号本身按实际字体宽度测量，
+    /// 因此最后一行永远不超过可用宽度。找不到任何可显示的前缀时保留上一行
+    /// 之前的内容；可见字符数从映射中如实报告，隐藏字符不会产生幻影 caret。
+    fn clamp_shape(&mut self, text: &str, width: f32, style: TextStyle) -> ShapedText {
+        let source = text.chars().count();
+        let Some(max_lines) = style.line_limit() else {
+            let layout = self.break_text(text, width, style);
+            return ShapedText::whole(layout, text);
+        };
+        let layout = self.break_text(text, width, style);
+        if layout.len() <= max_lines && layout.width() <= width + WIDTH_EPSILON {
+            return ShapedText::whole(layout, text);
+        }
+        let last = layout.get(max_lines - 1);
+        let line_start = last.map_or(0, |line| line.text_range().start);
+        let line_end = last.map_or(text.len(), |line| line.text_range().end);
+        let suffix = style.ellipsis();
+        let mut boundaries: Vec<usize> = text[line_start..line_end]
+            .char_indices()
+            .map(|(offset, _)| line_start + offset)
+            .collect();
+        boundaries.push(line_end);
+        let mut best: Option<(usize, String, Layout<()>)> = None;
+        let mut low = 0;
+        let mut high = boundaries.len();
+        while low < high {
+            let middle = (low + high) / 2;
+            let end = boundaries[middle];
+            let mut candidate = String::with_capacity(end + suffix.len());
+            candidate.push_str(&text[..end]);
+            candidate.push_str(suffix);
+            let candidate_layout = self.break_text(&candidate, width, style);
+            if fits(&candidate_layout, width, max_lines) {
+                best = Some((end, candidate, candidate_layout));
+                low = middle + 1;
+            } else {
+                high = middle;
+            }
+        }
+        if let Some((end, shaped_text, layout)) = best {
+            let visible = text[..end].chars().count();
+            return ShapedText::truncated(layout, shaped_text, source, visible);
+        }
+        // 省略号连一行都放不下：保留上一条完整行之前的内容，不追加收尾。
+        let fallback = self.break_text(&text[..line_start], width, style);
+        let visible = text[..line_start].chars().count();
+        ShapedText::truncated(fallback, text[..line_start].to_owned(), source, visible)
     }
 
     /// 供 Taffy leaf 测量使用；返回边框盒尺寸与首行 baseline。
@@ -291,7 +598,7 @@ impl TextShaper {
         if let Some(result) = self.measured.get(&key) {
             return (result.size, result.baseline);
         }
-        let (mut layout, content) = self.metrics(text, style);
+        let (_, content) = self.metrics(text, style);
         let width = match available.width {
             AvailableSpace::MinContent => content.min,
             AvailableSpace::MaxContent => content.max,
@@ -299,14 +606,9 @@ impl TextShaper {
                 dimensions.width.unwrap_or(available_width)
             }
         };
-        layout.set_alignment(alignment(style.align), AlignmentOptions::default());
-        layout.break_all_lines(Some(width));
-        // emit 通常以最终布局宽度再次 shape；把这次断行结果留下。
-        let shaped_key = ShapedKey {
-            text: TextKey::new(text, style),
-            width_bits: width.to_bits(),
-        };
-        self.remember_shaped(shaped_key, &layout);
+        // 断行与截断只接受一次；测量与发射共用同一份显示映射。
+        let shaped = self.shape(text, width, style);
+        let layout = shaped.layout();
         let intrinsic_width = match available.width {
             AvailableSpace::MinContent => content.min,
             AvailableSpace::MaxContent => content.max,
@@ -335,10 +637,17 @@ impl TextShaper {
     }
 }
 
-/// 把已断行的段落转换成绝对坐标的 glyph run。
-pub(crate) fn runs(layout: &Layout<()>, origin: Point) -> Vec<TextRun> {
+/// 断行结果的容差：Parley 的 advance 是 `f32`，同一行可能在末位抖动。
+const WIDTH_EPSILON: f32 = 0.01;
+
+fn fits(layout: &Layout<()>, width: f32, max_lines: usize) -> bool {
+    layout.len() <= max_lines && layout.width() <= width + WIDTH_EPSILON
+}
+
+/// 把已断行的显示文本转换成绝对坐标的 glyph run。
+pub(crate) fn runs(shaped: &ShapedText, origin: Point) -> Vec<TextRun> {
     let mut runs = Vec::new();
-    for line in layout.lines() {
+    for line in shaped.layout.lines() {
         for item in line.items() {
             let PositionedLayoutItem::GlyphRun(glyph_run) = item else {
                 continue;
@@ -367,22 +676,6 @@ pub(crate) fn runs(layout: &Layout<()>, origin: Point) -> Vec<TextRun> {
     runs
 }
 
-/// caret 的字符偏移按显示文本计；Parley 的索引是 UTF-8 字节。
-pub(crate) fn caret(layout: &Layout<()>, origin: Point, text: &str, char_offset: usize) -> Rect {
-    caret_at_byte(layout, origin, byte_of_char(text, char_offset))
-}
-
-/// 显示文本每个字符边界（含两端）的 caret 矩形，索引是字符偏移。
-pub(crate) fn caret_stops(layout: &Layout<()>, origin: Point, text: &str) -> Vec<(usize, Rect)> {
-    let mut boundaries: Vec<usize> = text.char_indices().map(|(byte, _)| byte).collect();
-    boundaries.push(text.len());
-    boundaries
-        .into_iter()
-        .enumerate()
-        .map(|(offset, byte)| (offset, caret_at_byte(layout, origin, byte)))
-        .collect()
-}
-
 fn caret_at_byte(layout: &Layout<()>, origin: Point, byte: usize) -> Rect {
     let geometry =
         Cursor::from_byte_index(layout, byte, Affinity::Downstream).geometry(layout, 1.0);
@@ -392,31 +685,6 @@ fn caret_at_byte(layout: &Layout<()>, origin: Point, byte: usize) -> Rect {
     } else {
         fallback_caret(layout, origin)
     }
-}
-
-/// 一行或跨行的 selection 矩形；折叠的 selection 没有几何。
-pub(crate) fn selection(
-    layout: &Layout<()>,
-    origin: Point,
-    text: &str,
-    range: CharRange,
-) -> Vec<Rect> {
-    if range.is_empty() {
-        return Vec::new();
-    }
-    let anchor = Cursor::from_byte_index(
-        layout,
-        byte_of_char(text, range.start),
-        Affinity::Downstream,
-    );
-    let focus =
-        Cursor::from_byte_index(layout, byte_of_char(text, range.end), Affinity::Downstream);
-    Selection::new(anchor, focus)
-        .geometry(layout)
-        .into_iter()
-        .map(|(geometry, _line)| to_rect(geometry, origin))
-        .filter(|rect| rect.width > 0.0 && rect.height > 0.0)
-        .collect()
 }
 
 fn byte_of_char(text: &str, char_offset: usize) -> usize {
@@ -446,6 +714,24 @@ fn fallback_caret(layout: &Layout<()>, origin: Point) -> Rect {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    const LONG_LATIN: &str = "the quick brown fox jumps over the lazy dog";
+
+    fn truncate_style() -> TextStyle {
+        TextStyle {
+            text_wrap: TextWrapMode::NoWrap,
+            text_overflow: TextOverflow::Ellipsis,
+            ..TextStyle::DEFAULT
+        }
+    }
+
+    fn clamp_style(lines: u16) -> TextStyle {
+        TextStyle {
+            line_clamp: Some(lines),
+            text_overflow: TextOverflow::Ellipsis,
+            ..TextStyle::DEFAULT
+        }
+    }
 
     #[test]
     fn measured_widths_land_on_the_pixel_grid() {
@@ -477,15 +763,15 @@ mod tests {
     }
 
     #[test]
-    fn shaped_layouts_are_reused_for_the_same_text_width_and_style() {
+    fn shaped_layouts_are_reused_only_for_identical_layout_inputs() {
         let mut shaper = TextShaper::new();
         let first = shaper.shape("hello", 100.0, TextStyle::DEFAULT);
         assert_eq!(shaper.shaped.len(), 1);
         let cached = shaper.shape("hello", 100.0, TextStyle::DEFAULT);
         assert_eq!(shaper.shaped.len(), 1, "an identical shape is a cache hit");
         assert_eq!(
-            (first.width(), first.height()),
-            (cached.width(), cached.height())
+            (first.layout().width(), first.layout().height()),
+            (cached.layout().width(), cached.layout().height())
         );
 
         shaper.shape("hello", 90.0, TextStyle::DEFAULT);
@@ -499,6 +785,40 @@ mod tests {
             },
         );
         assert_eq!(shaper.shaped.len(), 3, "a different style is a new entry");
+
+        // 新增排版属性都进入缓存身份：装饰、字距、断行、换行与行数限制。
+        for (index, style) in [
+            TextStyle {
+                decoration: TextDecoration::Underline,
+                ..TextStyle::DEFAULT
+            },
+            TextStyle {
+                letter_spacing: StyleLetterSpacing::from_fixed(2),
+                ..TextStyle::DEFAULT
+            },
+            TextStyle {
+                word_break: WordBreak::BreakAll,
+                ..TextStyle::DEFAULT
+            },
+            TextStyle {
+                text_wrap: TextWrapMode::NoWrap,
+                ..TextStyle::DEFAULT
+            },
+            TextStyle {
+                line_clamp: Some(2),
+                ..TextStyle::DEFAULT
+            },
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            shaper.shape("hello", 100.0, style);
+            assert_eq!(
+                shaper.shaped.len(),
+                4 + index,
+                "a distinct layout input is a new entry"
+            );
+        }
     }
 
     #[test]
@@ -533,23 +853,285 @@ mod tests {
     #[test]
     fn a_non_collapsed_selection_produces_ordered_rects() {
         let mut shaper = TextShaper::new();
-        let layout = shaper.shape("hello world", 200.0, TextStyle::DEFAULT);
+        let shaped = shaper.shape("hello world", 200.0, TextStyle::DEFAULT);
         let origin = Point::new(10.0, 20.0);
-        let rects = selection(&layout, origin, "hello world", CharRange::new(1, 4));
+        let rects = shaped.selection(origin, CharRange::new(1, 4));
         assert!(!rects.is_empty(), "a selection has geometry");
         assert!(
             rects
                 .iter()
                 .all(|rect| rect.width > 0.0 && rect.height > 0.0)
         );
-        let caret = caret(&layout, origin, "hello world", 1);
+        let caret = shaped.caret(origin, 1);
         assert!(rects[0].x >= caret.x, "selection starts at its first char");
 
-        let reversed = selection(&layout, origin, "hello world", CharRange::new(4, 1));
+        let reversed = shaped.selection(origin, CharRange::new(4, 1));
         assert_eq!(rects, reversed, "the range is normalized");
         assert!(
-            selection(&layout, origin, "hello world", CharRange::new(2, 2)).is_empty(),
+            shaped.selection(origin, CharRange::new(2, 2)).is_empty(),
             "a collapsed selection has no highlight"
+        );
+    }
+
+    #[test]
+    fn single_line_truncation_fits_the_measured_ellipsis_and_folds_hidden_carets() {
+        let mut shaper = TextShaper::new();
+        let style = truncate_style();
+        let origin = Point::new(5.0, 15.0);
+        let shaped = shaper.shape(LONG_LATIN, 70.0, style);
+        assert!(shaped.is_truncated(), "the fixture overflows the width");
+        assert_eq!(shaped.source_chars(), LONG_LATIN.chars().count());
+        assert!(
+            shaped.visible_chars() < shaped.source_chars(),
+            "some characters are hidden"
+        );
+        assert_eq!(shaped.layout().len(), 1, "truncate keeps a single line");
+        assert!(
+            shaped.layout().width() <= 70.0 + WIDTH_EPSILON,
+            "the visible prefix plus ellipsis fits the measured width"
+        );
+        assert!(shaped.shaped_text.ends_with('\u{2026}'));
+
+        // 隐藏字符没有幻影位置：它们都折叠到可见前缀末尾。
+        let boundary = shaped.visible_chars();
+        let visible_caret = shaped.caret(origin, boundary);
+        let hidden_caret = shaped.caret(origin, shaped.source_chars());
+        assert_eq!(visible_caret, hidden_caret);
+        assert!(
+            shaped
+                .selection(origin, CharRange::new(boundary + 1, shaped.source_chars()))
+                .is_empty(),
+            "a fully hidden selection has no geometry"
+        );
+        let visible_selection = shaped.selection(origin, CharRange::new(1, boundary));
+        assert!(!visible_selection.is_empty());
+        assert!(visible_selection.iter().all(|rect| rect.right() <= 75.0));
+
+        // caret stops 与源文本一一对应，折叠后的重复位置稳定。
+        let stops = shaped.caret_stops(origin);
+        assert_eq!(stops.len(), shaped.source_chars() + 1);
+        assert_eq!(stops[boundary].1, stops[shaped.source_chars()].1);
+    }
+
+    #[test]
+    fn line_clamp_keeps_the_requested_line_count_for_one_two_and_many() {
+        let mut shaper = TextShaper::new();
+        let mut heights = Vec::new();
+        for lines in [1_u16, 2, 3] {
+            let shaped = shaper.shape(LONG_LATIN, 90.0, clamp_style(lines));
+            assert!(shaped.is_truncated());
+            assert!(
+                shaped.layout().len() <= usize::from(lines),
+                "{lines} lines are kept"
+            );
+            assert!(
+                shaped.layout().width() <= 90.0 + WIDTH_EPSILON,
+                "the last clamped line fits"
+            );
+            assert!(shaped.shaped_text.ends_with('\u{2026}'));
+            heights.push(shaped.layout().height());
+        }
+        assert!(
+            heights[0] < heights[1] && heights[1] < heights[2],
+            "more clamped lines are taller: {heights:?}"
+        );
+    }
+
+    #[test]
+    fn clamping_without_ellipsis_drops_lines_instead_of_appending_one() {
+        let mut shaper = TextShaper::new();
+        let style = TextStyle {
+            line_clamp: Some(2),
+            text_overflow: TextOverflow::Clip,
+            ..TextStyle::DEFAULT
+        };
+        let shaped = shaper.shape(LONG_LATIN, 90.0, style);
+        assert!(shaped.is_truncated());
+        assert!(!shaped.shaped_text.contains('\u{2026}'));
+        assert!(shaped.layout().len() <= 2);
+        assert!(shaped.visible_chars() < shaped.source_chars());
+    }
+
+    #[test]
+    fn text_that_fits_is_not_marked_truncated() {
+        let mut shaper = TextShaper::new();
+        let shaped = shaper.shape("hello", 200.0, clamp_style(2));
+        assert!(!shaped.is_truncated());
+        assert_eq!(shaped.visible_chars(), shaped.source_chars());
+        assert!(shaped.caret_stops(Point::ZERO).len() == shaped.source_chars() + 1);
+    }
+
+    #[test]
+    fn letter_spacing_widens_the_same_text() {
+        let mut shaper = TextShaper::new();
+        let base = shaper.shape("hello world", 1000.0, TextStyle::DEFAULT);
+        let wide = shaper.shape(
+            "hello world",
+            1000.0,
+            TextStyle {
+                letter_spacing: StyleLetterSpacing::from_fixed(8),
+                ..TextStyle::DEFAULT
+            },
+        );
+        assert!(wide.layout().width() > base.layout().width());
+        let tight = shaper.shape(
+            "hello world",
+            1000.0,
+            TextStyle {
+                letter_spacing: StyleLetterSpacing::from_fixed(-8),
+                ..TextStyle::DEFAULT
+            },
+        );
+        assert!(tight.layout().width() < base.layout().width());
+    }
+
+    #[test]
+    fn latin_words_wrap_only_when_break_rules_allow_it() {
+        let mut shaper = TextShaper::new();
+        let word = "abcdefghijklmnopqrstuvwxyz";
+        let normal = shaper.shape(word, 40.0, TextStyle::DEFAULT);
+        assert_eq!(
+            normal.layout().len(),
+            1,
+            "a long word stays on one line by default"
+        );
+        let broken = shaper.shape(
+            word,
+            40.0,
+            TextStyle {
+                word_break: WordBreak::BreakAll,
+                ..TextStyle::DEFAULT
+            },
+        );
+        assert!(broken.layout().len() > 1, "break-all splits the word");
+        let emergency = shaper.shape(
+            word,
+            40.0,
+            TextStyle {
+                overflow_wrap: OverflowWrap::BreakWord,
+                ..TextStyle::DEFAULT
+            },
+        );
+        assert!(
+            emergency.layout().len() > 1,
+            "break-words splits an unbreakable word"
+        );
+    }
+
+    #[test]
+    fn cjk_words_keep_together_only_under_keep_all() {
+        let mut shaper = TextShaper::new();
+        let text = "你好世界你好世界";
+        let normal = shaper.shape(text, 30.0, TextStyle::DEFAULT);
+        assert!(normal.layout().len() > 1, "CJK text breaks by default");
+        let kept = shaper.shape(
+            text,
+            30.0,
+            TextStyle {
+                word_break: WordBreak::KeepAll,
+                ..TextStyle::DEFAULT
+            },
+        );
+        assert_eq!(
+            kept.layout().len(),
+            1,
+            "keep-all forbids breaks inside the CJK run"
+        );
+    }
+
+    #[test]
+    fn wrapping_can_be_disabled_without_ellipsis() {
+        let mut shaper = TextShaper::new();
+        let shaped = shaper.shape(
+            LONG_LATIN,
+            60.0,
+            TextStyle {
+                text_wrap: TextWrapMode::NoWrap,
+                ..TextStyle::DEFAULT
+            },
+        );
+        assert_eq!(shaped.layout().len(), 1);
+        assert!(
+            !shaped.is_truncated(),
+            "clip is the default overflow policy"
+        );
+    }
+
+    #[test]
+    fn rtl_truncation_keeps_carets_inside_the_measured_line() {
+        let mut shaper = TextShaper::new();
+        let text = "שלום עולם שלום עולם";
+        let shaped = shaper.shape(text, 60.0, truncate_style());
+        assert!(shaped.is_truncated());
+        assert_eq!(shaped.layout().len(), 1);
+        assert!(shaped.layout().width() <= 60.0 + WIDTH_EPSILON);
+        let origin = Point::new(0.0, 0.0);
+        for (_, caret) in shaped.caret_stops(origin) {
+            assert!(caret.x >= -WIDTH_EPSILON && caret.right() <= 60.0 + 1.0);
+            assert!(caret.y.is_finite() && caret.height > 0.0);
+        }
+        let boundary = shaped.visible_chars();
+        assert_eq!(
+            shaped.caret(origin, boundary),
+            shaped.caret(origin, shaped.source_chars())
+        );
+    }
+
+    #[test]
+    fn line_geometry_reports_one_extent_per_visible_line() {
+        let mut shaper = TextShaper::new();
+        let shaped = shaper.shape(LONG_LATIN, 90.0, clamp_style(2));
+        let origin = Point::new(3.0, 7.0);
+        let lines = line_geometry(shaped.layout(), origin);
+        assert_eq!(lines.len(), shaped.layout().len());
+        let mut previous = f32::MIN;
+        for line in &lines {
+            assert!(line.left < line.right);
+            assert!(line.baseline > previous, "baselines advance down the block");
+            previous = line.baseline;
+        }
+    }
+
+    #[test]
+    fn hard_breaks_count_towards_the_clamp() {
+        let mut shaper = TextShaper::new();
+        let text = "alpha\nbravo\ncharlie\ndelta";
+        let shaped = shaper.shape(text, 200.0, clamp_style(2));
+        assert!(shaped.is_truncated());
+        assert!(shaped.layout().len() <= 2);
+        assert!(shaped.shaped_text.ends_with('\u{2026}'));
+        assert!(shaped.visible_chars() < shaped.source_chars());
+        let stops = shaped.caret_stops(Point::ZERO);
+        assert_eq!(stops.len(), shaped.source_chars() + 1);
+        assert_eq!(
+            stops[shaped.visible_chars()].1,
+            stops[shaped.source_chars()].1
+        );
+    }
+
+    #[test]
+    fn empty_and_fitting_text_are_never_truncated() {
+        let mut shaper = TextShaper::new();
+        let empty = shaper.shape("", 0.0, truncate_style());
+        assert!(!empty.is_truncated());
+        assert_eq!(empty.visible_chars(), 0);
+        assert_eq!(empty.caret_stops(Point::ZERO).len(), 1);
+
+        let short = shaper.shape("short", 200.0, truncate_style());
+        assert!(!short.is_truncated());
+        assert_eq!(short.visible_chars(), short.source_chars());
+    }
+
+    #[test]
+    fn a_zero_width_clamp_hides_everything_without_panicking() {
+        let mut shaper = TextShaper::new();
+        let shaped = shaper.shape(LONG_LATIN, 0.0, truncate_style());
+        assert_eq!(shaped.visible_chars(), 0);
+        assert!(shaped.layout().width() <= WIDTH_EPSILON);
+        let origin = Point::new(0.0, 0.0);
+        assert_eq!(
+            shaped.caret(origin, 0),
+            shaped.caret(origin, shaped.source_chars())
         );
     }
 }
