@@ -35,3 +35,22 @@ fn the_behavior_layer_stays_below_the_component_path() {
         .expect("mount");
     assert_eq!(runtime.texts(), vec!["nested"]);
 }
+
+#[test]
+fn locale_provider_is_reachable_through_the_component_path() {
+    // 组件与测试共用同一个 provider；这里经 facade 的规范路径构造。
+    use zenui::ui::behavior::locale::{CivilDate, Locale, LocaleProvider};
+
+    let provider = LocaleProvider::new(Locale::ZhCn);
+    let date = CivilDate::from_ymd(2026, 3, 8).expect("date");
+    assert_eq!(provider.format_date(date), "2026/3/8");
+    assert_eq!(provider.parse_date("2026/3/8"), Ok(date));
+    assert_eq!(
+        provider.format_number(1_234_567.5).expect("finite"),
+        "1,234,567.5"
+    );
+    assert_eq!(
+        provider.parse_number("1,234,567.5").expect("number"),
+        1_234_567.5
+    );
+}

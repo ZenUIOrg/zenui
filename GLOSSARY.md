@@ -27,6 +27,9 @@ _Avoid_: writing mode, locale (when meaning direction)
 **Grid layout**:
 Taffy grid 的封闭布局词汇：`grid` 切换容器的内部算法，`grid-cols-*` / `grid-rows-*` 给出显式模板，`auto-cols-*` / `auto-rows-*` 给出隐式轨道，`col-span-*` / `row-span-*` 表达跨度，`grid-flow-*` 选择自动放置；场景只消费 Taffy 输出的矩形，命中、damage 与 UIA 与 flex/绝对定位使用同一份几何（[布局参考](docs/reference/布局参考.md#网格布局)）。
 _Avoid_: CSS grid string, arbitrary track list
+**Locale provider**:
+组件与行为共享的日期、时间与数字格式化/解析入口 `LocaleProvider`（`zenui::ui::behavior::locale`）：签入的 locale 表、显式日期/时间模式、周起始、月名/星期名、数字分组与数字字形，以及固定 `UtcOffset` 下的瞬时时间换算。标签解析区分精确匹配与语言默认回退，未登记区域是显式错误；它不读取系统 locale 或时区（[区域设置与格式化](docs/reference/区域设置与格式化.md)）。
+_Avoid_: OS locale, i18n helper, format string
 
 **Pointer event**:
 down、move、up、cancel、enter、leave 六类 typed 输入事件；鼠标、笔与触控共享同一载荷：窗口逻辑坐标、目标局部坐标与矩形、命中路径、`PointerType`、指针 id、changed button、buttons、归一化压力与修饰键。down/move/up/cancel 走 capture/target/bubble，enter/leave 由命中路径变化派生且不冒泡；runtime 在松开时合成 click/dblclick（[ADR-0047](docs/adr/0047-unified-pointer-input.md)）。

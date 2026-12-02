@@ -123,6 +123,11 @@ pub const TEST_TARGETS: &[TestTarget] = &[
         layer: "behavior",
     },
     TestTarget {
+        package: "zenui-behavior",
+        target: "locale",
+        layer: "behavior",
+    },
+    TestTarget {
         package: "zenui-render",
         target: "gpu",
         layer: "scene",
