@@ -91,6 +91,7 @@ mod snapshot;
 mod state;
 mod task;
 mod text;
+mod text_nav;
 mod tray;
 mod turn;
 mod window;
@@ -129,6 +130,11 @@ pub enum IntentPayload {
         modifiers: Modifiers,
         /// 是否为按住产生的重复事件；处理器可据此跳过重复动作。
         repeat: bool,
+        /// 宿主按场景 caret 几何算好的视觉行导航目标（字符偏移）。
+        ///
+        /// 只有多行输入的 Home/End 与 Up/Down/PageUp/PageDown 默认读取它；
+        /// runtime 不依赖 renderer，单行与没有几何的调用保持 `None`。
+        caret: Option<usize>,
     },
     /// 一次节点上下文菜单请求；位置缺失表示键盘调用。
     ContextMenu {
@@ -1225,6 +1231,8 @@ pub(crate) struct TextEditing {
     /// 这个输入自己的撤销/重做历史；随元素卸载释放。
     history: TextHistory,
     lineage: EditLineage,
+    /// 已提交属性投影出的编辑配置；值阶段每次刷新后更新。
+    config: crate::text_edit::EditorConfig,
 }
 
 /// 一个文本输入的编辑谱系。
@@ -1563,6 +1571,23 @@ struct OwnerGuard {
 /// 进入一个阶段并在退出（包括 unwind）时恢复之前的阶段。
 struct PhaseGuard {
     previous: Phase,
+}
+
+impl PhaseGuard {
+    pub(super) fn enter(phase: Phase) -> Self {
+        let previous = with_state(|state| {
+            let previous = state.phase;
+            state.phase = phase;
+            previous
+        });
+        Self { previous }
+    }
+}
+
+impl Drop for PhaseGuard {
+    fn drop(&mut self) {
+        with_state(|state| state.phase = self.previous);
+    }
 }
 
 /// 显式结构 staging 作用域：覆盖 Show/For 的 factory、完整的

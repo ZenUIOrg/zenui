@@ -241,3 +241,23 @@ impl IntoAttr for Read<bool> {
         AttrValue::Bool(self)
     }
 }
+
+/// 整数数据位置按十进制静态文本发布；`rows` 与 `max-length` 等编辑器配置
+/// 在挂载时读取一次，不形成响应式绑定。
+impl IntoAttr for i32 {
+    fn into_attr(self) -> AttrValue {
+        AttrValue::Text(Read::Static(self.to_string()))
+    }
+}
+
+impl IntoAttr for u32 {
+    fn into_attr(self) -> AttrValue {
+        AttrValue::Text(Read::Static(self.to_string()))
+    }
+}
+
+impl IntoAttr for usize {
+    fn into_attr(self) -> AttrValue {
+        AttrValue::Text(Read::Static(self.to_string()))
+    }
+}

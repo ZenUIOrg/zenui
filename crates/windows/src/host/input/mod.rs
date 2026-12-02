@@ -12,6 +12,9 @@ use crate::host::gpu::PendingScene;
 use crate::host::ime::{any_composition, focused_input, is_composing};
 use crate::host::window::POINTER_TIMER;
 
+use zenui_presentation::SnapshotElement;
+use zenui_render::CaretMotion;
+
 impl Host {
     /// 输入前把场景推进到最终状态：纯构建之后，在构建调用栈之外应用行窗口。
     pub(super) fn refresh_input_scene(&mut self, window: &mut WindowHost) -> Result<(), HostError> {
@@ -923,6 +926,28 @@ impl Host {
             .runtime
             .presentation_of(window.ctx)
             .map_err(HostError::Snapshot)?;
+        // 多行编辑器的视觉行导航：宿主按场景 caret 几何算好目标偏移，随
+        // keydown 提示交给 runtime 的 L4 默认。翻页键不再滚动外部容器，
+        // 目标由输入自己的内部滚动显露之后跟随。
+        if !control
+            && let Some(node) = focused_input(&snapshot)
+            && snapshot.node(node).is_some_and(SnapshotElement::multiline)
+            && !is_composing(&snapshot, node)
+            && let Some(motion) = multiline_motion(key)
+        {
+            let target = self.multiline_caret_target(window, node, motion);
+            let report = self.dispatch_key_intent_with_caret(
+                window,
+                host_key(key),
+                code,
+                repeat,
+                modifiers,
+                target,
+            )?;
+            window.reveal_requested |= report.reveal().needs_reveal();
+            window.paint_requested = true;
+            return Ok(report);
+        }
         if matches!(key, VK_PRIOR | VK_NEXT) {
             let report =
                 self.dispatch_key_intent(window, host_key(key), code, repeat, modifiers)?;
@@ -1024,9 +1049,24 @@ impl Host {
         repeat: bool,
         modifiers: Modifiers,
     ) -> Result<TurnReport, HostError> {
-        match self.runtime.dispatch_intent(Intent::keydown_window_with(
-            window.ctx, key, code, modifiers, repeat,
-        )) {
+        self.dispatch_key_intent_with_caret(window, key, code, repeat, modifiers, None)
+    }
+
+    /// 带视觉行导航目标的 keydown；`caret` 只由多行输入的默认动作读取。
+    fn dispatch_key_intent_with_caret(
+        &mut self,
+        window: &WindowHost,
+        key: Key,
+        code: Code,
+        repeat: bool,
+        modifiers: Modifiers,
+        caret: Option<usize>,
+    ) -> Result<TurnReport, HostError> {
+        match self
+            .runtime
+            .dispatch_intent(Intent::keydown_window_with_caret(
+                window.ctx, key, code, modifiers, repeat, caret,
+            )) {
             Ok(report) => {
                 self.surface_report(Some(window.ctx.key()), &report);
                 Ok(report)
@@ -1041,6 +1081,25 @@ impl Host {
             ) => Ok(TurnReport::default()),
             Err(error) => Err(HostError::Input(error)),
         }
+    }
+
+    /// 多行输入的视觉行目标：先把场景推进到最新已提交帧，再按已提交 caret
+    /// 计算。目标偏移随后作为 keydown 提示进入同一 turn 的默认动作。
+    fn multiline_caret_target(
+        &mut self,
+        window: &mut WindowHost,
+        node: NodeId,
+        motion: CaretMotion,
+    ) -> Option<usize> {
+        self.refresh_input_scene(window).ok()?;
+        let caret = self
+            .runtime
+            .presentation_of(window.ctx)
+            .ok()?
+            .node(node)?
+            .edit()?
+            .caret();
+        window.scene.as_ref()?.caret_motion(node, caret, motion)
     }
 
     /// 用已构建的场景重新命中最后的指针位置；只刷新 hover。
@@ -1506,6 +1565,19 @@ pub(super) const fn host_key(key: VIRTUAL_KEY) -> Key {
         0x41..=0x5A => Key::Character((key.0 as u8 as char).to_ascii_lowercase()),
         0x70..=0x87 => Key::Function((key.0 - 0x6F) as u8),
         _ => Key::Other,
+    }
+}
+
+/// 多行输入的视觉行导航键；其它键保持普通 keydown 路径。
+const fn multiline_motion(key: VIRTUAL_KEY) -> Option<CaretMotion> {
+    match key.0 {
+        k if k == VK_UP.0 => Some(CaretMotion::Up),
+        k if k == VK_DOWN.0 => Some(CaretMotion::Down),
+        k if k == VK_PRIOR.0 => Some(CaretMotion::PageUp),
+        k if k == VK_NEXT.0 => Some(CaretMotion::PageDown),
+        k if k == VK_HOME.0 => Some(CaretMotion::LineStart),
+        k if k == VK_END.0 => Some(CaretMotion::LineEnd),
+        _ => None,
     }
 }
 

@@ -137,6 +137,21 @@ impl Intent {
         modifiers: Modifiers,
         repeat: bool,
     ) -> Self {
+        Self::keydown_with_caret(target, key, code, modifiers, repeat, None)
+    }
+
+    /// 带宿主算好的视觉行导航目标的节点 keydown。
+    ///
+    /// `caret` 只由多行文本输入的 Home/End 与 Up/Down/PageUp/PageDown 默认
+    /// 读取；其余键与单行编辑器忽略它。
+    pub const fn keydown_with_caret(
+        target: NodeId,
+        key: Key,
+        code: Code,
+        modifiers: Modifiers,
+        repeat: bool,
+        caret: Option<usize>,
+    ) -> Self {
         Self::new(
             EventSource::Keyboard,
             EventTarget::Node(target),
@@ -145,6 +160,7 @@ impl Intent {
                 code,
                 modifiers,
                 repeat,
+                caret,
             },
             modifiers,
         )
@@ -163,6 +179,18 @@ impl Intent {
         modifiers: Modifiers,
         repeat: bool,
     ) -> Self {
+        Self::keydown_window_with_caret(window, key, code, modifiers, repeat, None)
+    }
+
+    /// 带宿主算好的视觉行导航目标的窗口根 keydown。
+    pub const fn keydown_window_with_caret(
+        window: WindowCtx,
+        key: Key,
+        code: Code,
+        modifiers: Modifiers,
+        repeat: bool,
+        caret: Option<usize>,
+    ) -> Self {
         Self::new(
             EventSource::Keyboard,
             EventTarget::Window(WindowTarget::new(
@@ -174,6 +202,7 @@ impl Intent {
                 code,
                 modifiers,
                 repeat,
+                caret,
             },
             modifiers,
         )
@@ -315,23 +344,6 @@ pub(super) fn event_kind_name(kind: EventKind) -> &'static str {
         EventKind::Wheel => "wheel",
         EventKind::WheelCapture => "wheel_capture",
         EventKind::WheelBubble => "wheel_bubble",
-    }
-}
-
-impl PhaseGuard {
-    pub(super) fn enter(phase: Phase) -> Self {
-        let previous = with_state(|state| {
-            let previous = state.phase;
-            state.phase = phase;
-            previous
-        });
-        Self { previous }
-    }
-}
-
-impl Drop for PhaseGuard {
-    fn drop(&mut self) {
-        with_state(|state| state.phase = self.previous);
     }
 }
 
@@ -774,8 +786,16 @@ impl Runtime {
                 code,
                 modifiers,
                 repeat,
+                caret,
             } => {
-                return self.dispatch_keydown_intent(intent.target(), key, code, modifiers, repeat);
+                return self.dispatch_keydown_intent(
+                    intent.target(),
+                    key,
+                    code,
+                    modifiers,
+                    repeat,
+                    caret,
+                );
             }
             IntentPayload::Press { caret } => {
                 return self.dispatch_press_intent(intent.target(), caret);
@@ -973,6 +993,7 @@ impl Runtime {
         code: Code,
         modifiers: Modifiers,
         repeat: bool,
+        caret: Option<usize>,
     ) -> Result<TurnReport, DispatchError> {
         let state = self.state.clone();
         context::install(&state, || {
@@ -999,6 +1020,7 @@ impl Runtime {
                             modifiers,
                             repeat,
                             target,
+                            caret,
                         )?;
                         (report, Some(frame))
                     }
@@ -1039,6 +1061,7 @@ impl Runtime {
                             modifiers,
                             repeat,
                             event_target,
+                            caret,
                         )?;
                         (report, Some(frame))
                     }
@@ -1070,6 +1093,7 @@ impl Runtime {
         modifiers: Modifiers,
         repeat: bool,
         target: EventTarget,
+        caret: Option<usize>,
     ) -> Result<(TurnReport, RoutedKeyFrame), DispatchError> {
         // 禁用子树整次不派发：capture、target、bubble 与 L4 默认都属于派发。
         // 节点目标与窗口目标共用 `hit`（窗口目标是呈现焦点），同一规则优先于
@@ -1221,7 +1245,8 @@ impl Runtime {
             && !key_event.prevents_default()
             && !self.turn_budget_exceeded()
         {
-            turn_finalized = self.apply_key_default(hit, window, key, modifiers, &mut report)?;
+            turn_finalized =
+                self.apply_key_default(hit, window, key, modifiers, caret, &mut report)?;
         }
         report.extend_outcome(key_event.is_consumed(), key_event.prevents_default());
         with_state(|state| state.phase = Phase::Idle);
@@ -1405,6 +1430,7 @@ impl Runtime {
         window: Option<WindowCtx>,
         key: Key,
         modifiers: Modifiers,
+        caret: Option<usize>,
         report: &mut TurnReport,
     ) -> Result<bool, DispatchError> {
         // 模态作用域阻止窗口级滚动：PageUp/PageDown/Home/End 在非文本
@@ -1449,6 +1475,11 @@ impl Runtime {
                         finalized = done;
                     }
                     (Key::Enter, "text-input") => {
+                        // 多行编辑器的 Enter 是一次本地编辑：插入换行并且
+                        // 不提交最近的表单；显式提交走按钮或组件组合键。
+                        if let Some(done) = self.multiline_enter_default(element, report)? {
+                            return Ok(done);
+                        }
                         let form = with_state(|state| state.ancestor_form(element));
                         if let Some(form) = form {
                             let form_id = with_state(|state| state.elements[form].id);
@@ -1488,6 +1519,8 @@ impl Runtime {
             }
             Key::ArrowLeft
             | Key::ArrowRight
+            | Key::ArrowUp
+            | Key::ArrowDown
             | Key::Home
             | Key::End
             | Key::PageUp
@@ -1495,16 +1528,7 @@ impl Runtime {
                 let Some(element) = hit else {
                     return Ok(false);
                 };
-                if with_state(|state| state.element_tag(element)) != "text-input"
-                    || with_state(|state| state.element_effectively_disabled(element))
-                {
-                    return Ok(false);
-                }
-                // 只标脏元素；`changed` 由随后的收尾提交判定。刷新之前失败的
-                // 收尾不会发布 caret 帧，不能在这里提前置位。
-                if with_state(|state| state.move_text_caret(element, key, modifiers.shift())) {
-                    with_state(|state| state.mark_element_changed(element));
-                }
+                self.text_caret_default(element, key, modifiers, caret)?;
             }
             _ => {}
         }

@@ -21,6 +21,8 @@ use std::sync::Arc;
 use zenui_style::vocabulary::{AttrKey, Role};
 use zenui_style::{Length, StyleDeclaration};
 
+mod editor;
+
 /// 内部节点身份：32-bit slot + 32-bit generation，0 保留给 `Option`。
 ///
 /// runtime 的 arena 与快照契约共用这一编码：`NodeId` 携带 runtime 与
@@ -1465,6 +1467,11 @@ impl SnapshotSemantics {
             | AttrKey::Type
             | AttrKey::Name
             | AttrKey::Alt
+            | AttrKey::Multiline
+            | AttrKey::Rows
+            | AttrKey::Placeholder
+            | AttrKey::Password
+            | AttrKey::MaxLength
             | AttrKey::TabIndex
             | AttrKey::Open
             | AttrKey::Side

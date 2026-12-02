@@ -70,65 +70,6 @@ impl State {
         }
     }
 
-    /// 文本输入的 L4 caret/selection 默认；返回是否改变本地编辑状态。
-    pub(super) fn move_text_caret(&mut self, element: usize, key: Key, shift: bool) -> bool {
-        let LocalState::TextInput(editor) = self.element_local_mut(element) else {
-            return false;
-        };
-        let length = editor.value.chars().count();
-        let caret = editor.caret.min(length);
-        let anchor = editor.anchor.min(length);
-        let selection = editor
-            .selection
-            .filter(|(start, end)| start != end)
-            .map(|(start, end)| (start.min(length), end.min(length)));
-        let (caret, anchor, selection) = match key {
-            Key::ArrowLeft => match (shift, selection) {
-                (false, Some((start, _))) => (start, start, None),
-                _ => {
-                    let next = caret.saturating_sub(1);
-                    if shift {
-                        (next, anchor, Some((anchor.min(next), anchor.max(next))))
-                    } else {
-                        (next, next, None)
-                    }
-                }
-            },
-            Key::ArrowRight => match (shift, selection) {
-                (false, Some((_, end))) => (end, end, None),
-                _ => {
-                    let next = (caret + 1).min(length);
-                    if shift {
-                        (next, anchor, Some((anchor.min(next), anchor.max(next))))
-                    } else {
-                        (next, next, None)
-                    }
-                }
-            },
-            Key::Home => {
-                if shift {
-                    (0, anchor, Some((0, anchor)))
-                } else {
-                    (0, 0, None)
-                }
-            }
-            Key::End => {
-                if shift {
-                    (length, anchor, Some((anchor.min(length), length)))
-                } else {
-                    (length, length, None)
-                }
-            }
-            _ => return false,
-        };
-        let changed =
-            editor.caret != caret || editor.anchor != anchor || editor.selection != selection;
-        editor.caret = caret;
-        editor.anchor = anchor;
-        editor.selection = selection;
-        changed
-    }
-
     pub(super) fn set_text_input_caret(&mut self, target: &FindTarget, offset: usize) -> bool {
         let Some(element) = self.find_element(target) else {
             return false;
@@ -543,7 +484,7 @@ impl Runtime {
         let _turn = self.begin_direct_turn()?;
         let mut state = self.state.borrow_mut();
         let element = state.element_for_node(node)?;
-        state.require_editable_text_input(node, element, operation)?;
+        state.require_selectable_text_input(node, element, operation)?;
         let key = state.tree_for_element(element);
         let reveal_before = key.map(|key| state.reveal_probe(key));
         let length = text_length(state.element_local(element));
@@ -615,7 +556,7 @@ impl Runtime {
         // 提交影子才是宿主看到的上一次提交，也是 changed/reveal 的唯一
         // 比较基线；本地 turn 前帧只用于未提交收尾的恢复。
         let frames = CommittedFrameBaseline::capture();
-        let (before, caret, selection) = with_state(|state| {
+        let (before, caret, selection, config) = with_state(|state| {
             let LocalState::TextInput(editor) = state.element_local(element) else {
                 unreachable!("require_editable_text_input validated the input");
             };
@@ -625,7 +566,7 @@ impl Runtime {
                 anchor: editor.anchor,
                 selection: editor.selection,
             };
-            (before, editor.caret, editor.selection)
+            (before, editor.caret, editor.selection, editor.config)
         });
         // `dispatch_text_edit` 会标脏树与值节点；恢复本地帧的路径把树级
         // 标记一并回滚，值节点留给值阶段对账。
@@ -640,7 +581,7 @@ impl Runtime {
             }
             Edit::Replace(_) | Edit::Backspace | Edit::DeleteForward => EditKind::Boundary,
         };
-        let Some(outcome) = text_edit::apply(&before.value, caret, selection, edit) else {
+        let Some(outcome) = text_edit::apply(&before.value, caret, selection, edit, config) else {
             // 归约器判定为无操作：本地帧与已提交帧都不动，不请求显露。
             let mut report = TurnReport::default();
             self.drain_turn_state(&mut report);
@@ -977,7 +918,7 @@ impl Runtime {
         context::install(&state, || {
             let element = with_state(|state| state.element_for_node(node))?;
             with_state(|state| {
-                state.require_enabled_text_input(node, element, NodeOperation::CompositionStart)
+                state.require_composable_text_input(node, element, NodeOperation::CompositionStart)
             })?;
             let tree = with_state(|state| state.tree_for_element(element));
             // 收尾 flush 可能发布早先失败 turn 保留的帧；turn 开始时的已提交
@@ -1058,7 +999,7 @@ impl Runtime {
         context::install(&state, || {
             let element = with_state(|state| state.element_for_node(node))?;
             with_state(|state| {
-                state.require_enabled_text_input(node, element, NodeOperation::CompositionUpdate)
+                state.require_composable_text_input(node, element, NodeOperation::CompositionUpdate)
             })?;
             let tree = with_state(|state| state.tree_for_element(element));
             // 相同的 preedit 不标脏本元素；但收尾 flush 仍可能发布早先失败
@@ -1149,7 +1090,7 @@ impl Runtime {
         context::install(&state, || {
             let element = with_state(|state| state.element_for_node(node))?;
             with_state(|state| {
-                state.require_enabled_text_input(
+                state.require_composable_text_input(
                     node,
                     element,
                     NodeOperation::CompositionCommit,
@@ -1333,7 +1274,8 @@ impl Runtime {
                 selection: composition.base_selection,
             };
             let (start, end) = composition.base_range();
-            let (new_text, next_caret) = text_edit::replace_range(&current_text, start, end, text);
+            let (new_text, next_caret) =
+                text_edit::apply_composition(&current_text, start, end, text, editor.config);
             editor.caret = next_caret;
             editor.anchor = next_caret;
             editor.selection = None;
@@ -1497,7 +1439,17 @@ impl TextEditing {
             composition: None,
             history: TextHistory::default(),
             lineage: EditLineage::new(origin),
+            config: text_edit::EditorConfig::default(),
         }
+    }
+
+    /// 用最新已提交属性更新编辑配置；返回配置是否变化。
+    pub(super) fn set_config(&mut self, config: text_edit::EditorConfig) -> bool {
+        if self.config == config {
+            return false;
+        }
+        self.config = config;
+        true
     }
 
     pub(super) fn is_composing(&self) -> bool {

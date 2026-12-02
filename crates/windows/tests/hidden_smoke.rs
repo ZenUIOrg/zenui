@@ -11,7 +11,7 @@ use windows::Win32::Foundation::{LPARAM, WPARAM};
 use windows::Win32::UI::Controls::WM_MOUSELEAVE;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     IsWindowEnabled, VIRTUAL_KEY, VK_BACK, VK_DELETE, VK_END, VK_ESCAPE, VK_HOME, VK_NEXT,
-    VK_PRIOR, VK_RETURN, VK_RIGHT, VK_TAB,
+    VK_PRIOR, VK_RETURN, VK_RIGHT, VK_TAB, VK_UP,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     PostMessageW, SPI_GETWHEELSCROLLLINES, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS,
@@ -385,6 +385,143 @@ fn an_empty_client_area_renders_nothing_and_refuses_readback() {
         matches!(host.read_frame(MAIN), Err(HostError::Readback(_))),
         "readback of an empty client area reports a readback error"
     );
+}
+
+fn open_multiline_host() -> Host {
+    let mut runtime = zenui::Runtime::new();
+    runtime
+        .declare_windows(|catalog| {
+            catalog.window(
+                zenui::WindowSpec::new(MAIN).primary().sized(320, 160),
+                |_| {
+                    let body = signal(String::from("one\ntwo\nthree"));
+                    let submits = signal(0_i32);
+                    view! {
+                        <view role="main">
+                            <form on:submit={move |_event: &mut SubmitEvent| {
+                                submits.set(submits.get() + 1);
+                            }}>
+                                <view class="h-10 flex-col">
+                                    <text-input
+                                        aria:label="Body"
+                                        value={body}
+                                        multiline={true}
+                                        rows={2}
+                                        on:input={move |next: String| body.set(next)}
+                                    />
+                                </view>
+                            </form>
+                            <text>{move || submits.get().to_string()}</text>
+                        </view>
+                    }
+                },
+            )?;
+            Ok(())
+        })
+        .expect("declare the multiline window");
+    let mut host = Host::open(runtime, HostConfig::hidden()).expect("open the multiline host");
+    host.render().expect("render the multiline window");
+    host
+}
+
+#[test]
+fn a_multiline_input_scrolls_internally_and_enter_inserts_a_newline() {
+    let mut host = open_multiline_host();
+    let (id, _, scale) = center_of(&host, |element| {
+        matches!(element.visual(), Visual::TextInput) && !element.text().is_empty()
+    });
+    post_click(&host, point_in_text(&host, id, 0.9), scale);
+    host.pump().expect("focus the multiline input");
+
+    // Home 到当前视觉行行首，PageUp/PageDown 按视觉行翻页；末行显露时
+    // 输入自己的容器向下滚动。
+    post_key(&host, VK_HOME);
+    host.pump().expect("line start");
+    post_key(&host, VK_PRIOR);
+    host.pump().expect("page up");
+    let first_line = host
+        .presentation(MAIN)
+        .expect("snapshot")
+        .node(id)
+        .and_then(|element| element.edit())
+        .expect("edit state")
+        .caret();
+    assert_eq!(first_line, 0, "PageUp reaches the first visual line");
+    let start = host.scene(MAIN).expect("scene").scroll_container(Some(id));
+    assert_eq!(
+        start.map(|container| container.offset().y()),
+        Some(0),
+        "the first line needs no internal scroll"
+    );
+
+    post_key(&host, VK_NEXT);
+    host.pump().expect("page down");
+    let third_line = host
+        .presentation(MAIN)
+        .expect("snapshot")
+        .node(id)
+        .and_then(|element| element.edit())
+        .expect("edit state")
+        .caret();
+    assert!(
+        third_line > first_line,
+        "PageDown moves the caret downwards"
+    );
+    let offset = host
+        .scene(MAIN)
+        .expect("scene")
+        .scroll_container(Some(id))
+        .expect("the editor owns a scroll container")
+        .offset()
+        .y();
+    assert!(offset > 0, "the caret reveal scrolls the editor itself");
+
+    // Enter 插入换行，绝不提交最近的表单。
+    let before = host
+        .presentation(MAIN)
+        .expect("snapshot")
+        .node(id)
+        .and_then(|element| element.text_value())
+        .expect("value")
+        .to_owned();
+    post_key(&host, VK_RETURN);
+    host.pump().expect("insert the newline");
+    let snapshot = host.presentation(MAIN).expect("snapshot");
+    let after = snapshot
+        .node(id)
+        .and_then(|element| element.text_value())
+        .expect("value");
+    assert_eq!(after.chars().count(), before.chars().count() + 1);
+    assert_eq!(
+        after.matches('\n').count(),
+        before.matches('\n').count() + 1,
+        "Enter inserts exactly one newline"
+    );
+    let tree = host.accessibility_tree(MAIN).expect("published tree");
+    assert!(
+        tree.find_name("0").is_some(),
+        "multiline Enter never submits the form"
+    );
+
+    // 上移回到前一个视觉行，保持视觉列。
+    let caret = snapshot
+        .node(id)
+        .and_then(|element| element.edit())
+        .expect("edit")
+        .caret();
+    post_key(&host, VK_UP);
+    host.pump().expect("up");
+    let up = host
+        .presentation(MAIN)
+        .expect("snapshot")
+        .node(id)
+        .and_then(|element| element.edit())
+        .expect("edit state")
+        .caret();
+    assert!(up < caret, "Up moves to the previous visual line");
+
+    post_close(&host);
+    host.run().expect("process the close");
 }
 
 #[test]

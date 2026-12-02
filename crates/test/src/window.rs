@@ -4,10 +4,10 @@
 //! 快照取值，注入操作完成后结算窗口与会话请求。
 
 use zenui::presentation::{NodeId, PresentationSnapshot};
-use zenui::view::Key;
+use zenui::view::{Code, Key};
 use zenui::{CommandSource, Intent, Modifiers, RowWindow, TurnReport, WindowCtx};
-use zenui_host::{ClipboardProvider, single_line_text};
-use zenui_render::{Point, Scene};
+use zenui_host::{ClipboardProvider, multiline_text, single_line_text};
+use zenui_render::{CaretMotion, Point, Scene};
 
 use crate::scene_summary::SceneSummary;
 use crate::{LookupError, TestApp, TestError, TestNode, TestTree};
@@ -441,7 +441,7 @@ impl<'a> TestWindow<'a> {
         self.finish(report)
     }
 
-    /// 粘贴内存剪贴板文本；过滤控制字符，空文本是无操作。
+    /// 粘贴内存剪贴板文本；单行输入丢弃控制字符，多行输入保留换行。
     pub fn paste(&mut self) -> Result<TurnReport, TestError> {
         let text = self
             .app
@@ -449,13 +449,21 @@ impl<'a> TestWindow<'a> {
             .clipboard_mut()
             .read_text()?
             .unwrap_or_default();
-        let filtered = single_line_text(&text);
+        let snapshot = self.snapshot()?;
+        let Some(node) = snapshot.focus() else {
+            return Ok(TurnReport::default());
+        };
+        let multiline = snapshot
+            .node(node)
+            .is_some_and(|element| element.multiline());
+        let filtered = if multiline {
+            multiline_text(&text)
+        } else {
+            single_line_text(&text)
+        };
         if filtered.is_empty() {
             return Ok(TurnReport::default());
         }
-        let Some(node) = self.snapshot()?.focus() else {
-            return Ok(TurnReport::default());
-        };
         let report = self.app.runtime_mut().type_text_node(node, &filtered);
         self.finish(report)
     }
@@ -494,8 +502,30 @@ impl<'a> TestWindow<'a> {
     }
 
     /// 向当前焦点节点派发 keydown；没有焦点时窗口目标回退到窗口根。
+    ///
+    /// 多行输入的 Home/End、Up/Down 与 PageUp/PageDown 与真实宿主相同：
+    /// 测试宿主按场景 caret 几何算出视觉行目标，随 keydown 提示带回运行时。
     pub fn key(&mut self, key: Key, modifiers: Modifiers) -> Result<TurnReport, TestError> {
         let snapshot = self.snapshot()?;
+        if !modifiers.control()
+            && let Some(node) = snapshot.focus()
+            && let Some(element) = snapshot.node(node)
+            && element.multiline()
+            && !element
+                .edit()
+                .is_some_and(|edit| edit.composition().is_some())
+            && let Some(motion) = caret_motion(key)
+        {
+            let caret = element.edit().map(|edit| edit.caret());
+            let target = caret.and_then(|caret| {
+                let scene = self.app.scene_for(self.window_ctx()).ok()?;
+                scene.caret_motion(node, caret, motion)
+            });
+            let intent =
+                Intent::keydown_with_caret(node, key, Code::Other(0), modifiers, false, target);
+            let report = self.app.runtime_mut().dispatch_intent(intent);
+            return self.finish(report);
+        }
         let intent = match (self.target, snapshot.focus()) {
             (_, Some(node)) => Intent::keydown(node, key, modifiers),
             (TreeTarget::Window(window), None) => Intent::keydown_window(window, key, modifiers),
@@ -517,6 +547,10 @@ impl<'a> TestWindow<'a> {
         let Some(element) = snapshot.node(node) else {
             return Ok(None);
         };
+        // 密码模式的明文不进入剪贴板；复制与剪切因此都是无操作。
+        if element.password() {
+            return Ok(None);
+        }
         Ok(element.selected_text().map(|text| (node, text)))
     }
 
@@ -565,6 +599,19 @@ impl<'a> TestWindow<'a> {
         let report = report?;
         self.app.settle()?;
         Ok(report)
+    }
+}
+
+/// 逻辑键到视觉行导航；组合键与其它键保持普通 keydown。
+const fn caret_motion(key: Key) -> Option<CaretMotion> {
+    match key {
+        Key::ArrowUp => Some(CaretMotion::Up),
+        Key::ArrowDown => Some(CaretMotion::Down),
+        Key::PageUp => Some(CaretMotion::PageUp),
+        Key::PageDown => Some(CaretMotion::PageDown),
+        Key::Home => Some(CaretMotion::LineStart),
+        Key::End => Some(CaretMotion::LineEnd),
+        _ => None,
     }
 }
 

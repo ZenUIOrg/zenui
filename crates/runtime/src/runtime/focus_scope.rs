@@ -502,13 +502,4 @@ impl State {
         }
         true
     }
-
-    fn element_attr_bool(&self, element: usize, name: &str) -> Option<bool> {
-        let binding = self
-            .element_attrs(element)
-            .iter()
-            .find(|attr| attr.name == name)
-            .and_then(|attr| attr.binding)?;
-        self.element_binding_table(element)?.bool_current(binding)
-    }
 }

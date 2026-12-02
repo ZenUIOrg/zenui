@@ -2415,8 +2415,51 @@ impl State {
         Ok(())
     }
 
-    /// 可编辑的文本输入：文本输入、未禁用、未在组合中。
+    /// 可编辑的文本输入：文本输入、未禁用、未只读、未在组合中。
+    ///
+    /// 只阻止本地编辑；程序化整体替换（`input`）与外部值重置不受影响。
     pub(super) fn require_editable_text_input(
+        &self,
+        node: NodeId,
+        element: usize,
+        operation: NodeOperation,
+    ) -> Result<(), DispatchError> {
+        self.require_selectable_text_input(node, element, operation)?;
+        if self.editor_config(element).read_only {
+            return Err(DispatchError::Rejected {
+                node,
+                operation,
+                reason: "text input is read-only",
+            });
+        }
+        Ok(())
+    }
+
+    /// 可进入组合的文本输入：启用且未只读。
+    ///
+    /// 只读输入不接受 IME 组合；组合期间切换只读会让更新与提交被拒绝，
+    /// 已存在的 preedit 保持到下一次取消或焦点移动。
+    pub(super) fn require_composable_text_input(
+        &self,
+        node: NodeId,
+        element: usize,
+        operation: NodeOperation,
+    ) -> Result<(), DispatchError> {
+        self.require_enabled_text_input(node, element, operation)?;
+        if self.editor_config(element).read_only {
+            return Err(DispatchError::Rejected {
+                node,
+                operation,
+                reason: "text input is read-only",
+            });
+        }
+        Ok(())
+    }
+
+    /// 可放置 caret/selection 的文本输入：文本输入、未禁用、未在组合中。
+    ///
+    /// 只读输入仍可选择、复制与通过 UIA 读取，因此选择原语不走可编辑门禁。
+    pub(super) fn require_selectable_text_input(
         &self,
         node: NodeId,
         element: usize,

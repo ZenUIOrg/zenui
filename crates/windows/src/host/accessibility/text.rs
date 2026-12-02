@@ -283,6 +283,7 @@ impl ITextRangeProvider_Impl for TextRangeProvider_Impl {
         let (window, tree, index) = available_node(&self.window, self.node)?;
         let node = tree.node_at(index).ok_or_else(element_not_available)?;
         // 只读状态与 ValuePattern 一致按元素不可用报告；pattern 本身仍可读取。
+        // 只读编辑器带 `on:input` 时仍可选择；没有输入动作的静态输入不可选。
         if node.control_type() != ControlType::Edit
             || !node.has_action(SnapshotAction::Input)
             || node.composing()

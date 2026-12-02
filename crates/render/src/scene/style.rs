@@ -438,6 +438,11 @@ impl ResolvedStyle {
         self.overflow_x
     }
 
+    /// 设置垂直轴溢出；多行编辑器在没有显式声明时用它打开内部滚动。
+    pub(super) fn set_overflow_y(&mut self, overflow: Overflow) {
+        self.overflow_y = overflow;
+    }
+
     /// 垂直轴声明的溢出处理方式。
     pub const fn overflow_y(self) -> Overflow {
         self.overflow_y

@@ -7,5 +7,6 @@ extern crate zenui_runtime as zenui;
 
 mod external_reset;
 mod ime;
+mod multiline;
 mod text_edit;
 mod text_history;

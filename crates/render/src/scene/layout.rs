@@ -54,6 +54,8 @@ struct EditView<'a> {
     element: &'a SnapshotElement,
     preedit: Option<CharRange>,
     composition: Option<(usize, usize)>,
+    /// 显示的是占位符：它不属于值，caret 固定在值 0。
+    placeholder: bool,
     shaped: ShapedText,
     origin: Point,
 }
@@ -134,7 +136,7 @@ fn emit(
     let bases = super::scroll::hoisted_bases(layout)?;
     // 滚动计划只读页面布局；intrinsic overlay 子树与页面根断开，稍后按
     // 放置后的几何单独补算。
-    let plan = super::scroll::plan(layout, viewport, env, &bases);
+    let plan = super::scroll::plan(layout, viewport, env, &bases, shaper);
     // Taffy 把尺寸对齐到整像素；内容范围仍报告 viewport 的精确逻辑宽度，
     // 并把高度夹到不低于 viewport，保持公开不变式。
     let content_extent = Rect::new(0.0, 0.0, viewport.width(), plan.root_content_height);
@@ -512,20 +514,28 @@ impl Emitter<'_> {
         let mut caret_stops = None;
         if intrinsic == Intrinsic::TextInput && intersects(rect, clip) {
             let (content, width) = content_box(content_rect, layout);
-            let (display, preedit, composition) = display_text(element);
-            let shaped = shaper.shape(&display, width, resolved.text_style());
+            // 输入自己的滚动偏移只作用于它自己的内容：文本、caret、selection
+            // 与 caret stops 在内容坐标里先平移，再随场景统一平移；元素背景
+            // 与边框留在原处，裁剪是它自己的 padding box。
+            let text_origin = Point::new(
+                content.x - own_offset.x() as f32,
+                content.y - own_offset.y() as f32,
+            );
+            let display = display_text(element);
+            let shaped = shaper.shape(&display.text, width, resolved.text_style());
             let view = EditView {
                 element,
-                preedit,
-                composition,
+                preedit: display.preedit,
+                composition: display.composition,
+                placeholder: display.placeholder,
                 shaped,
-                origin: content,
+                origin: text_origin,
             };
-            content_runs.extend(crate::text::runs(&view.shaped, content));
+            content_runs.extend(crate::text::runs(&view.shaped, view.origin));
             content_decorations.extend(text_decorations(
                 resolved.text_style(),
                 &view.shaped,
-                content,
+                view.origin,
             ));
             add_edit_decorations(&view, focused, &mut content_decorations, &mut caret);
             caret_stops = Some(
@@ -533,7 +543,11 @@ impl Emitter<'_> {
                     .caret_stops(view.origin)
                     .into_iter()
                     .map(|(display_index, stop)| CaretStop {
-                        value_index: value_index(display_index, view.preedit, view.composition),
+                        value_index: if view.placeholder {
+                            0
+                        } else {
+                            value_index(display_index, view.preedit, view.composition)
+                        },
                         caret: stop,
                     })
                     .collect(),
@@ -869,7 +883,7 @@ impl Emitter<'_> {
             let anchor = self.resolve_anchor(&spec, scene)?;
             let (rect, placement, nodes) = self.place_overlay(unit.node, &spec, anchor, shaper)?;
             *overlay_nodes += nodes;
-            self.refresh_scroll_plan(unit.node);
+            self.refresh_scroll_plan(unit.node, shaper);
             let location = self
                 .layout
                 .tree
@@ -941,7 +955,7 @@ impl Emitter<'_> {
     }
 
     /// 放置后按当前 Taffy 几何补算 overlay 子树内的滚动容器。
-    fn refresh_scroll_plan(&mut self, root: TaffyNodeId) {
+    fn refresh_scroll_plan(&mut self, root: TaffyNodeId, shaper: &mut TextShaper) {
         let Emitter {
             layout,
             plan,
@@ -949,7 +963,7 @@ impl Emitter<'_> {
             bases,
             ..
         } = self;
-        super::scroll::plan_subtree(layout, root, env, bases, &mut plan.containers);
+        super::scroll::plan_subtree(layout, root, env, bases, shaper, &mut plan.containers);
     }
 
     /// 解析 overlay 的锚点矩形：虚拟点是零尺寸矩形，关系锚点读取已发射
@@ -1188,6 +1202,13 @@ fn add_edit_decorations(
     out: &mut Vec<(DecorationKind, Rect)>,
     caret: &mut Option<Rect>,
 ) {
+    // 占位符没有 selection、组合或可编辑位置：caret 只可能停在值 0。
+    if view.placeholder {
+        if focused {
+            *caret = Some(view.shaped.caret(view.origin, 0));
+        }
+        return;
+    }
     let Some(edit) = view.element.edit() else {
         return;
     };

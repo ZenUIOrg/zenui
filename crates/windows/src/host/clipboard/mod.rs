@@ -26,7 +26,7 @@ const OPEN_RETRY: Duration = Duration::from_millis(10);
 // 能力契约由 `zenui-host` 定义；这里保留同名 re-export，既有
 // `zenui_windows::ClipboardProvider` 与 crate 内 `crate::host::clipboard::*`
 // 路径保持有效，原生实现实现的是同一组 trait。
-pub use zenui_host::{ClipboardError, ClipboardProvider, single_line_text};
+pub use zenui_host::{ClipboardError, ClipboardProvider, multiline_text, single_line_text};
 
 fn decode_utf16(units: &[u16]) -> String {
     String::from_utf16_lossy(units)
@@ -162,6 +162,10 @@ impl Host {
         let Some(element) = snapshot.node(focused) else {
             return false;
         };
+        // 密码模式的明文不进入剪贴板；剪切因此也是无操作。
+        if element.password() {
+            return false;
+        }
         let Some(selected) = element.selected_text() else {
             return false;
         };
@@ -219,7 +223,18 @@ impl Host {
         let Some(text) = text else {
             return Ok(());
         };
-        let filtered = single_line_text(&text);
+        // 多行输入保留换行与制表符；单行输入继续丢弃控制字符。
+        let multiline = self
+            .runtime
+            .presentation_of(window.ctx)
+            .ok()
+            .and_then(|snapshot| snapshot.node(focused).map(|element| element.multiline()))
+            .unwrap_or(false);
+        let filtered = if multiline {
+            multiline_text(&text)
+        } else {
+            single_line_text(&text)
+        };
         if filtered.is_empty() {
             return Ok(());
         }
