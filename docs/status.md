@@ -2,7 +2,7 @@
 
 本页描述当前 `main` 上实际交付的能力，以及仍然开放的缺口。它不替代测试或验收记录：每一行都指向可执行的测试或历史验收页。历史验收页冻结在各自 baseline，不描述当前实现。
 
-核对基线：2026-12-02 · `ac452e5f`。
+核对基线：2026-12-02 · `6a860f52`。
 
 ## 平台
 
@@ -25,7 +25,7 @@
 | OLE 文件拖放 | 已交付 | `crates/runtime/tests/events/file_drop.rs`、[文件拖放验收](acceptance/stage-three-文件拖放-验收.md) | — |
 | 整页滚动、焦点显露、覆盖层滚动条 | 已交付 | `crates/runtime/tests/events/reveal.rs`、[滚动总验收](acceptance/stage-three-滚动总验收.md)、[滚动条验收](acceptance/stage-three-滚动条-验收.md) | — |
 | 嵌套滚动容器、逐层裁剪、每容器滚动条、UIA Scroll 与焦点/caret/selection 显露 | 已交付 | `crates/render/tests/scene/nested_scroll.rs`、`crates/windows/src/host/tests/nested_scroll.rs`、`crates/windows/tests/hidden_smoke.rs`、`crates/test/tests/test_host/element_ref.rs`、[滚动与裁剪](reference/滚动与裁剪.md) | 显露跨单层/多层容器、caret 优先于 selection 与元素盒、模态作用域上界、隐藏/重开与行窗口边缘；任意容器视口虚拟化由窗口化 `For` 承担 |
-| 基础布局词汇（flex、绝对定位、尺寸约束、aspect-ratio）、层叠（z-index、overlay 层）与锚点放置（overlay intrinsic、`ResolvedPlacement`） | 已交付 | `crates/render/tests/scene/layout.rs`、`crates/render/tests/scene/stacking.rs`、`crates/render/tests/scene/overlay.rs`、`crates/render/examples/overlay_probe.rs`、[布局参考](reference/布局参考.md)、[渲染场景](guide/渲染场景.md#层叠与-overlay-层) | overlay 内部滚动与逐层裁剪由嵌套滚动容器（#546）接管；grid（#598）与响应式尺寸条件（#595）仍开放 |
+| 基础布局词汇（flex、grid、绝对定位、尺寸约束、aspect-ratio）、层叠（z-index、overlay 层）与锚点放置（overlay intrinsic、`ResolvedPlacement`） | 已交付 | `crates/render/tests/scene/layout.rs`、`crates/render/tests/scene/grid.rs`、`crates/render/tests/scene/stacking.rs`、`crates/render/tests/scene/overlay.rs`、`crates/render/examples/grid_gallery.rs`、`crates/render/examples/overlay_probe.rs`、[布局参考](reference/布局参考.md)、[渲染场景](guide/渲染场景.md#层叠与-overlay-层) | grid 模板是统一轨道族，混合轨道由显式模板与隐式轨道组合表达；overlay 内部滚动与逐层裁剪由嵌套滚动容器（#546）接管；响应式尺寸条件（#595）仍开放 |
 | 方向与 RTL（行顺序、逻辑对齐、文本、滚动条、锚点 side、图标标记） | 已交付 | `crates/render/tests/scene/layout.rs`、`crates/test/tests/test_host/scene.rs`、`crates/windows/src/host/tests/preferences.rs`、[方向与 RTL](reference/方向与RTL.md) | 系统默认方向按用户 UI 语言采样；locale/format provider（#594）与 gallery crate（#541）仍开放 |
 | 图标 intrinsic 与内建矢量图标集 | 已交付 | `crates/render/tests/scene/icons.rs`、`crates/render/tests/gpu.rs`、`crates/test/tests/test_host/scene.rs`、[图标](reference/图标.md) | 17 个内建线性字形、token 尺寸/颜色/描边、RTL 镜像、自定义 `IconRegistry` 与装饰 UIA 语义；组件层图标按钮随后续组件票交付 |
 | 2D 图像内容叶与 GPU 纹理管线 | 已交付 | `crates/render/tests/scene/images.rs`、`crates/render/tests/gpu.rs`、`crates/test/tests/test_host/scene.rs`、`crates/windows/src/host/tests/gpu.rs`、`crates/windows/tests/hidden_smoke.rs`、[图像](reference/图像.md) | `image` intrinsic、`ImageRegistry`、WIC 解码、fit/对齐/圆角/占位、按设备代际的纹理缓存与 UIA Image；Image/Avatar 组件（#599）随后续组件票交付 |

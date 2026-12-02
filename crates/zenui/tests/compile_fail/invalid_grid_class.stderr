@@ -1,0 +1,9 @@
+error: grid track count is outside 1..=12 `grid-cols-13` at 0-based character offset 0 in the class string
+       grid span is outside 1..=12 `col-span-0` at 0-based character offset 13 in the class string
+       unknown grid gap step `gap-x-9` at 0-based character offset 24 in the class string
+         grid-cols-13 col-span-0 gap-x-9
+         ^^^^^^^^^^^^ ^^^^^^^^^^ ^^^^^^^
+ --> tests/compile_fail/invalid_grid_class.rs:5:21
+  |
+5 |         <view class="grid-cols-13 col-span-0 gap-x-9">"Bad"</view>
+  |                     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^

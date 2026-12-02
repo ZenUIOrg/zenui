@@ -7,6 +7,7 @@
 
 mod cursor;
 mod damage;
+mod grid;
 mod icons;
 mod images;
 mod layout;

@@ -29,7 +29,7 @@ pub mod theme;
 pub mod token;
 pub mod vocabulary;
 
-pub use class::{ClassError, MAX_LINE_CLAMP, parse_class_literal};
+pub use class::{ClassError, MAX_GRID_TRACK_COUNT, MAX_LINE_CLAMP, parse_class_literal};
 pub use cursor::Cursor;
 pub use motion::{PaintTransform, Transition};
 
@@ -50,8 +50,31 @@ pub enum Property {
     PaddingBottom,
     /// 左内边距。
     PaddingLeft,
-    /// 子节点之间的间距。
+    /// 子节点之间的间距；同时设置行列间距。
     Gap,
+    /// 网格的行间距；覆盖 [`Self::Gap`] 设置的垂直分量。
+    RowGap,
+    /// 网格的列间距；覆盖 [`Self::Gap`] 设置的水平分量。
+    ColumnGap,
+    /// 子布局模式：flexbox 或二维网格。
+    ///
+    /// 未声明时使用 intrinsic 的内建模式；`flex` 与 `grid` class 只替换
+    /// 布局算法，不改变其它内建样式。
+    Display,
+    /// 显式网格列模板。
+    GridTemplateColumns,
+    /// 显式网格行模板。
+    GridTemplateRows,
+    /// 隐式网格列的尺寸。
+    GridAutoColumns,
+    /// 隐式网格行的尺寸。
+    GridAutoRows,
+    /// 自动放置的方向与密集程度。
+    GridAutoFlow,
+    /// 元素在列轴上跨越的轨道数。
+    GridColumn,
+    /// 元素在行轴上跨越的轨道数。
+    GridRow,
     /// 主轴方向。
     FlexDirection,
     /// 子节点是否换行。
@@ -332,6 +355,106 @@ impl Overflow {
     pub const fn is_scrollable(self) -> bool {
         matches!(self, Self::Scroll | Self::Auto)
     }
+}
+
+/// 元素的子布局模式。
+///
+/// `Flex` 是未声明时的默认值；class 的 `flex` 与 `grid` 只替换布局算法，
+/// intrinsic 的内建间距、对齐与尺寸仍然生效。网格模式是 Taffy grid 的
+/// 封闭词汇映射，不引入 CSS 字符串、selector 或媒体查询。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum Display {
+    /// 单轴 flexbox。
+    #[default]
+    Flex,
+    /// 二维网格。
+    Grid,
+}
+
+/// 网格自动放置的方向与密集程度。
+///
+/// `Row` 按行填满后换行，`Column` 按列填满后换列；`Dense` 变体允许自动
+/// 放置回填前面留下的空单元。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum GridAutoFlow {
+    /// 逐行填充；默认值。
+    #[default]
+    Row,
+    /// 逐列填充。
+    Column,
+    /// 逐行填充并回填空单元。
+    RowDense,
+    /// 逐列填充并回填空单元。
+    ColumnDense,
+}
+
+/// 一个网格轨道的尺寸函数。
+///
+/// 词表只包含固定逻辑点、弹性份额与三个内容关键字；百分比、`calc()` 与
+/// 任意字符串不进入布局词汇。`Fraction` 映射为 `minmax(0, Nfr)`，即轨道
+/// 最小为 0、按份额分配剩余空间。
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum GridTrack {
+    /// 由内容与可用空间自动决定。
+    Auto,
+    /// 最小内容尺寸。
+    MinContent,
+    /// 最大内容尺寸。
+    MaxContent,
+    /// 固定逻辑点。
+    Fixed(i32),
+    /// 弹性份额；正整数，`0` 在布局时按 1 处理。
+    Fraction(u16),
+}
+
+/// 显式网格模板：无模板、单个轨道或同一轨道的重复。
+///
+/// 模板只描述显式轨道；放不下的自动放置项进入由 [`GridAutoFlow`] 与
+/// [`StyleValue::GridTrack`] 描述的隐式轨道。重复次数来自封闭词表的
+/// 1–12；手工构造的 0 次重复按无模板处理。
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum GridTemplate {
+    /// 没有显式轨道。
+    None,
+    /// 一个显式轨道。
+    Single(GridTrack),
+    /// 同一轨道重复 `count` 次。
+    Repeat {
+        /// 重复次数。
+        count: u8,
+        /// 重复的轨道尺寸。
+        track: GridTrack,
+    },
+}
+
+impl GridTemplate {
+    /// 没有显式轨道。
+    pub const fn none() -> Self {
+        Self::None
+    }
+
+    /// 一个显式轨道。
+    pub const fn single(track: GridTrack) -> Self {
+        Self::Single(track)
+    }
+
+    /// 同一轨道重复 `count` 次；词表只产生 1–12。
+    pub const fn repeat(count: u8, track: GridTrack) -> Self {
+        Self::Repeat { count, track }
+    }
+}
+
+/// 元素在一个网格轴上跨越的轨道数。
+///
+/// `Tracks` 从自动放置的位置开始跨过指定数量；`Full` 跨过整个显式网格
+/// （CSS 的 `1 / -1` 线上跨度）。逻辑方向由场景环境决定：RTL 下起始边在
+/// 右侧，跨度语义不变。
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum GridSpan {
+    /// 跨过指定数量的轨道；`0` 在布局时按自动放置处理。
+    Tracks(u16),
+    /// 跨过整个显式网格。
+    Full,
 }
 
 /// 宽高比；宽度除以高度。
@@ -712,6 +835,16 @@ pub enum StyleValue {
     Row,
     /// 主轴为垂直方向。
     Column,
+    /// 子布局模式。
+    Display(Display),
+    /// 显式网格模板。
+    GridTemplate(GridTemplate),
+    /// 一个隐式轨道的尺寸。
+    GridTrack(GridTrack),
+    /// 网格自动放置策略。
+    GridAutoFlow(GridAutoFlow),
+    /// 一个轴上的跨越轨道数。
+    GridSpan(GridSpan),
     /// 子节点换行。
     Wrap,
     /// 交叉轴居中。
