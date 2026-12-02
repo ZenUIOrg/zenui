@@ -78,6 +78,8 @@ pub struct TestBand {
     pub key: u64,
     /// 顶端 spacer 的结构路径。
     pub top: Option<String>,
+    /// 行带所属滚动容器的结构路径；窗口根为 `None`。
+    pub container: Option<String>,
     /// 声明的统一行槽高度。
     pub row_height: Length,
     /// 当前已挂载的起始行。
@@ -120,6 +122,9 @@ impl TestTree {
             .map(|band| TestBand {
                 key: band.key(),
                 top: paths.get(&band.top()).cloned(),
+                container: band
+                    .container()
+                    .and_then(|container| paths.get(&container).cloned()),
                 row_height: band.row_height(),
                 first_row: band.first_row(),
                 total_rows: band.total_rows(),

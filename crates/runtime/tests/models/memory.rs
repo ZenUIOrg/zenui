@@ -138,6 +138,114 @@ fn mounted_nodes_follow_the_window_while_the_rowset_follows_the_total() {
     );
 }
 
+/// 与 [`List`] 相同的 10k 行窗口化列表，放在固定高度的滚动容器里。
+#[component]
+fn NestedList(store: Store, rows: usize) -> MountResult<MountPlan> {
+    let visible = memo(move || store.rows(Filter::All));
+
+    view! {
+        <view>
+            <button
+                aria:label="seed"
+                on:click={move || {
+                    let mut transaction = Transaction::new();
+                    for index in 0..rows {
+                        transaction = transaction.write(store.insert(format!("row {index:05}")));
+                    }
+                    let _ = transaction.finish();
+                }}
+            >"Seed"</button>
+            <view
+                aria:label="list"
+                class="overflow-y-auto"
+                style:height={once(px(200.0))}
+            >
+                <view class="gap-0">
+                    <For
+                        each={visible}
+                        store={store}
+                        key={|row: &TodoRow| row.id}
+                        row-height={px(20.0)}
+                    >
+                        {move |row: RowView<TodoRow>| {
+                            let id = row.key();
+                            let completed = store.completed(id);
+                            view! {
+                                <view>
+                                    <text>{once(row.get().title.clone())}</text>
+                                    <checkbox
+                                        aria:label={once(format!("done {}", row.get().title))}
+                                        checked={completed}
+                                    />
+                                </view>
+                            }
+                        }}
+                    </For>
+                </view>
+            </view>
+        </view>
+    }
+}
+
+fn nested_fixture(rows: usize) -> (Runtime, WindowCtx) {
+    let mut app = Runtime::new();
+    let store = app.setup(Store::new).expect("application setup");
+    let window = app
+        .open_window(
+            "main",
+            move |_| view! { <NestedList store={store} rows={rows} /> },
+        )
+        .expect("open the nested list window");
+    app.click_label("seed").expect("seed the rows");
+    (app, window)
+}
+
+#[test]
+fn a_nested_scroll_container_keeps_the_mounted_set_at_window_size() {
+    let (mut app, window) = nested_fixture(10_000);
+    let snapshot = app.presentation_of(window).expect("window snapshot");
+    let band = snapshot.row_bands()[0];
+    let list = snapshot
+        .find_label("list")
+        .expect("the scroll container")
+        .id();
+    assert_eq!(band.container(), Some(list));
+    assert_eq!(band.total_rows(), 10_000);
+    let baseline = app.memory_report();
+    assert!(
+        baseline.rowset_bytes >= 10_000 * 8,
+        "the shared projection counts every row: {baseline:?}"
+    );
+
+    let report = app
+        .set_row_window(window, band.key(), 5_000, 32)
+        .expect("move the row window inside the container");
+    assert!(
+        report.is_ok(),
+        "the nested window turn reports no failure: {:?}",
+        report.errors()
+    );
+    let after = app.memory_report();
+    assert_eq!(
+        after.live_nodes, baseline.live_nodes,
+        "moving the window unmounts as many rows as it mounts: {baseline:?} -> {after:?}"
+    );
+    assert!(
+        after.for_bookkeeping_bytes <= baseline.for_bookkeeping_bytes + 4 * 1_024,
+        "For bookkeeping stays proportional to the mounted window: {baseline:?} -> {after:?}"
+    );
+    let snapshot = app.presentation_of(window).expect("window snapshot");
+    assert_eq!(
+        snapshot.row_bands()[0].first_row(),
+        5_000,
+        "the runtime owns the mounted window for the container's band"
+    );
+    assert!(
+        snapshot.elements().count() < 300,
+        "only the window is committed for a 10k-row list"
+    );
+}
+
 #[component]
 fn Payload() -> MountResult<MountPlan> {
     // 4000+ 字节的 owned 值：释放后必须从 `signal_memo_bytes` 消失。

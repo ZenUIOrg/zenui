@@ -159,7 +159,10 @@ impl SceneElement {
     }
 
     /// 未平移的内容坐标边框盒；滚动不改变它。
-    pub(crate) const fn content_rect(&self) -> Rect {
+    ///
+    /// 与 [`SceneRowBand::top`] 使用同一坐标系，宿主用它把元素对应到行带的
+    /// 行号，而不叠加窗口根的整页偏移。
+    pub const fn content_rect(&self) -> Rect {
         self.content_rect
     }
 
@@ -609,18 +612,26 @@ impl Default for SceneCache {
     }
 }
 
-/// 一个窗口化 `For` 的行带几何；宿主据此把滚动偏移换算成挂载窗口（ADR-0011）。
+/// 一个窗口化 `For` 的行带几何；宿主据此把所属容器的滚动偏移换算成挂载
+/// 窗口（ADR-0011、ADR-0048）。
 ///
-/// `top` 是行带内容顶端的场景布局坐标（不含滚动偏移），`row_height` 是
-/// 已解析的逻辑点行高。行带总高度恒为 `total_rows × row_height`，与当前
-/// 挂载了哪些行无关。
+/// `top` 是行带内容顶端的未平移内容坐标，`container` 是场景在布局祖先链上
+/// 解析出的视口：最近的、在垂直轴上裁剪的元素；窗口根为 `None`。行带总高度
+/// 恒为 `total_rows × row_height`，与当前挂载了哪些行无关。
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct SceneRowBand {
     key: u64,
+    container: Option<NodeId>,
     top: f32,
+    /// 行带顶端相对所属容器视口顶端的内容高度；窗口公式的起点。
+    local_top: f32,
     row_height: f32,
     first_row: usize,
     total_rows: usize,
+    /// 所属容器视口的高度（padding box）；窗口根是视口高度。
+    viewport_height: f32,
+    /// 所属容器已应用的垂直偏移；窗口根是整页偏移。
+    offset: i32,
 }
 
 impl SceneRowBand {
@@ -629,7 +640,16 @@ impl SceneRowBand {
         self.key
     }
 
-    /// 行带内容顶端的场景布局坐标；不随滚动偏移改变。
+    /// 行带所属的滚动容器元素；窗口根为 `None`。
+    ///
+    /// 这是场景解析后的视口：从顶端 spacer 的实际布局祖先链向上，第一个
+    /// 在垂直轴上裁剪（`overflow` 非 `visible`）的元素。它可能不消费用户
+    /// 滚动（`hidden`），此时偏移恒为零；场景仍按它的 padding box 报告窗口。
+    pub const fn container(self) -> Option<NodeId> {
+        self.container
+    }
+
+    /// 行带内容顶端的未平移内容坐标；不随任何滚动偏移改变。
     pub const fn top(self) -> f32 {
         self.top
     }
@@ -647,6 +667,16 @@ impl SceneRowBand {
     /// 完整行数。
     pub const fn total_rows(self) -> usize {
         self.total_rows
+    }
+
+    /// 所属容器视口的高度（padding box）；窗口根是视口高度。
+    pub const fn viewport_height(self) -> f32 {
+        self.viewport_height
+    }
+
+    /// 所属容器已应用的垂直偏移；窗口根是整页偏移。
+    pub const fn offset(self) -> i32 {
+        self.offset
     }
 }
 
@@ -1061,13 +1091,15 @@ impl Scene {
         &self.row_bands
     }
 
-    /// 行带在已应用偏移下的挂载窗口（ADR-0011）。
+    /// 行带在所属容器已应用偏移下的挂载窗口（ADR-0011、ADR-0048）。
     ///
-    /// `first` 是视口顶端所在行，`count` 覆盖视口内的完整/部分行；视口
-    /// 完全越过行带末尾时仍返回最后一行，给焦点与显露保留锚点。行带退化
-    /// （行高非正、总行数为零）返回 `None`。
+    /// 计算使用行带解析出的容器视口：元素滚动容器用自己的 padding box 高度与
+    /// 垂直偏移，窗口根用整页视口与整页偏移。`first` 是视口顶端所在行，
+    /// `count` 覆盖视口内的完整/部分行；视口完全越过行带末尾时仍返回最后
+    /// 一行，给焦点与显露保留锚点。行带退化（行高非正、总行数为零）返回
+    /// `None`。
     pub fn row_window_for(&self, band: SceneRowBand) -> Option<(usize, usize)> {
-        row_window_for(band, self.scroll_offset as f32, self.viewport.height())
+        row_window_for(band)
     }
 
     /// 最上层命中：窗口 overlay 层先于页面内容层，层内后绘制的元素优先。
@@ -1243,15 +1275,18 @@ fn reveal_axis(offset: i32, max: i32, start: f32, end: f32, rect_start: f32, rec
     offset.saturating_add(delta).clamp(0, max)
 }
 
-/// ADR-0011 的行窗口公式：视口顶端所在行与覆盖视口内完整/部分行的数量。
-fn row_window_for(band: SceneRowBand, offset: f32, viewport_height: f32) -> Option<(usize, usize)> {
+/// ADR-0011 的行窗口公式：所属容器视口顶端所在行与视口内完整/部分行数。
+///
+/// `band` 携带的偏移、视口高度与容器内起点都来自同一次布局；根行带的
+/// 偏移是整页偏移，元素行带是所属容器已应用并夹取后的偏移。
+fn row_window_for(band: SceneRowBand) -> Option<(usize, usize)> {
     let row_height = band.row_height();
     let total = band.total_rows();
     if !row_height.is_finite() || row_height <= 0.0 || total == 0 {
         return None;
     }
-    let local_top = offset - band.top();
-    let visible_end = local_top + viewport_height.max(0.0);
+    let local_top = band.offset() as f32 - band.local_top;
+    let visible_end = local_top + band.viewport_height().max(0.0);
     let total_f = total as f32;
     let first = (local_top / row_height).floor().clamp(0.0, total_f) as usize;
     let end = (visible_end / row_height).ceil().clamp(0.0, total_f) as usize;
@@ -1331,27 +1366,107 @@ mod tests {
     fn make_band(top: f32, row_height: f32, total_rows: usize) -> SceneRowBand {
         SceneRowBand {
             key: 1,
+            container: None,
             top,
+            local_top: top,
             row_height,
             first_row: 0,
             total_rows,
+            viewport_height: 700.0,
+            offset: 0,
         }
+    }
+
+    fn window(band: SceneRowBand) -> Option<(usize, usize)> {
+        row_window_for(band)
     }
 
     #[test]
     fn row_windows_cover_full_and_partial_rows_and_keep_an_anchor() {
         let band = make_band(0.0, 20.0, 100);
-        assert_eq!(row_window_for(band, 0.0, 700.0), Some((0, 35)));
-        assert_eq!(row_window_for(band, 10.0, 20.0), Some((0, 2)));
-        assert_eq!(row_window_for(band, 100.0, 700.0), Some((5, 35)));
+        assert_eq!(window(band), Some((0, 35)));
         assert_eq!(
-            row_window_for(band, 5000.0, 700.0),
+            window(SceneRowBand {
+                viewport_height: 20.0,
+                ..band
+            }),
+            Some((0, 1))
+        );
+        assert_eq!(
+            window(SceneRowBand {
+                offset: 10,
+                viewport_height: 20.0,
+                ..band
+            }),
+            Some((0, 2)),
+            "a partial first row and a partial second row stay inside the viewport"
+        );
+        assert_eq!(
+            window(SceneRowBand {
+                offset: 100,
+                ..band
+            }),
+            Some((5, 35))
+        );
+        assert_eq!(
+            window(SceneRowBand {
+                offset: 5000,
+                ..band
+            }),
             Some((99, 1)),
             "past the end keeps the last row as an anchor"
         );
-        assert_eq!(row_window_for(band, -50.0, 600.0), Some((0, 28)));
-        assert_eq!(row_window_for(make_band(0.0, 0.0, 10), 0.0, 700.0), None);
-        assert_eq!(row_window_for(make_band(0.0, 20.0, 0), 0.0, 700.0), None);
+        assert_eq!(
+            window(SceneRowBand {
+                offset: -50,
+                viewport_height: 600.0,
+                ..band
+            }),
+            Some((0, 28))
+        );
+        assert_eq!(window(make_band(0.0, 0.0, 10)), None);
+        assert_eq!(window(make_band(0.0, 20.0, 0)), None);
+    }
+
+    #[test]
+    fn a_nested_band_uses_its_containers_content_origin_and_offset() {
+        // 行带不是从容器视口顶端开始：视口顶端上方还有 1000 像素的头。
+        let band = SceneRowBand {
+            key: 2,
+            container: None,
+            top: 1000.0,
+            local_top: 1000.0,
+            row_height: 20.0,
+            first_row: 10,
+            total_rows: 100,
+            viewport_height: 200.0,
+            offset: 0,
+        };
+        assert_eq!(
+            window(band),
+            Some((0, 1)),
+            "a band below the container viewport keeps a one-row anchor"
+        );
+        // 容器滚动到行带顶端：视口显示前 10 行。
+        assert_eq!(
+            window(SceneRowBand {
+                offset: 1000,
+                ..band
+            }),
+            Some((0, 10)),
+            "the container viewport starts at the band"
+        );
+        // 容器滚动到行带内部 2100 像素处。
+        assert_eq!(
+            window(SceneRowBand {
+                offset: 2100,
+                ..band
+            }),
+            Some((55, 10))
+        );
+        // 同一行带的偏移是容器自己的偏移，不再是整页偏移。
+        assert_eq!(band.top(), 1000.0);
+        assert_eq!(band.viewport_height(), 200.0);
     }
 
     #[test]

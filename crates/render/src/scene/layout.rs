@@ -244,23 +244,95 @@ fn emit(
         })
         .map(|(index, _)| index as u32)
         .collect();
-    for band in snapshot.row_bands() {
-        let element = scene
-            .elements
-            .iter()
-            .find(|element| element.id() == band.top())
-            .ok_or_else(|| SceneError::Layout {
-                message: String::from("a row band lost its top spacer"),
-            })?;
-        scene.row_bands.push(SceneRowBand {
-            key: band.key(),
-            top: element.content_rect().y,
-            row_height: band.row_height().resolve(element.resolved.font_size()),
-            first_row: band.first_row(),
-            total_rows: band.total_rows(),
-        });
+    if !snapshot.row_bands().is_empty() {
+        // 行带视口从顶端 spacer 的实际布局祖先链解析：绝对定位节点按包含块
+        // 发射，祖先链与结构树可能不同，布局链才是裁剪与平移的真实来源。
+        let mut element_index = HashMap::new();
+        for (index, element) in scene.elements.iter().enumerate() {
+            element_index.insert(element.id(), index);
+        }
+        for band in snapshot.row_bands() {
+            let index = *element_index
+                .get(&band.top())
+                .ok_or_else(|| SceneError::Layout {
+                    message: String::from("a row band lost its top spacer"),
+                })?;
+            let element = &scene.elements[index];
+            let viewport = band_viewport(&scene, &element_index, element);
+            let content_top = element.content_rect().y;
+            scene.row_bands.push(SceneRowBand {
+                key: band.key(),
+                container: viewport.container,
+                top: content_top,
+                local_top: content_top - viewport.top,
+                row_height: band.row_height().resolve(element.resolved.font_size()),
+                first_row: band.first_row(),
+                total_rows: band.total_rows(),
+                viewport_height: viewport.height,
+                offset: viewport.offset,
+            });
+        }
     }
     Ok(scene)
+}
+
+/// 行带所属视口的已解析几何；坐标都是未平移的内容坐标。
+struct BandViewport {
+    /// 最近的垂直裁剪祖先元素；`None` 是窗口根。
+    container: Option<NodeId>,
+    /// 视口（padding box）顶端在内容坐标中的位置。
+    top: f32,
+    /// 视口高度；窗口公式的可见高度。
+    height: f32,
+    /// 该容器已应用的垂直偏移；窗口根是整页偏移。
+    offset: i32,
+}
+
+/// 从行带顶端 spacer 的实际布局祖先链解析视口。
+///
+/// 第一个在垂直轴上裁剪（`overflow` 非 `visible`）的祖先是视口；没有这样一个
+/// 祖先时是窗口根。`hidden` 容器不消费用户滚动，偏移因此恒为零，但它的
+/// padding box 仍是行带的可见范围。
+fn band_viewport(
+    scene: &Scene,
+    element_index: &HashMap<NodeId, usize>,
+    spacer: &SceneElement,
+) -> BandViewport {
+    let mut parent = spacer.parent();
+    while let Some(id) = parent {
+        let Some(&index) = element_index.get(&id) else {
+            break;
+        };
+        let element = &scene.elements[index];
+        if element.resolved_style().effective_overflow_y().clips() {
+            let content = element.content_rect();
+            if let Some(container) = scene.scroll_container(Some(id)) {
+                // padding box 在场景坐标中报告；减掉祖先平移得到内容坐标，
+                // 与行带顶端统一坐标系。可滚动容器的 padding box 可能与边框盒不同。
+                let translation = element.rect().y - content.y;
+                let padding = container.padding_box();
+                return BandViewport {
+                    container: Some(id),
+                    top: padding.y - translation,
+                    height: padding.height,
+                    offset: container.offset().y(),
+                };
+            }
+            return BandViewport {
+                container: Some(id),
+                top: content.y,
+                height: content.height,
+                offset: 0,
+            };
+        }
+        parent = element.parent();
+    }
+    BandViewport {
+        container: None,
+        top: 0.0,
+        height: scene.viewport().height(),
+        offset: scene.scroll_offset(),
+    }
 }
 
 impl Emitter<'_> {

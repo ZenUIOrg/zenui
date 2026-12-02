@@ -423,3 +423,116 @@ fn reorder_keeps_an_in_window_focused_row_and_drops_one_that_leaves() {
         "the window rewinds to the new head"
     );
 }
+
+/// 滚动容器 > 零间距内容视图 > `Show` > 窗口化 `For`。
+///
+/// 行带所属容器是最近的垂直裁剪祖先：普通视图与 `Show` 透传，不改变归属。
+#[component]
+fn NestedWindowedList() -> MountResult<MountPlan> {
+    let store = Store::new();
+    let visible = memo(move || store.rows(Filter::All));
+    let open = signal(true);
+    view! {
+        <view>
+            <button aria:label="Seed" on:click={move || -> Result<(), WriteError> {
+                let mut transaction = Transaction::new();
+                for index in 0..100 {
+                    transaction = transaction.write(store.insert(format!("r{index}")));
+                }
+                transaction.finish()
+            }}>"Seed"</button>
+            <view
+                aria:label="outer"
+                class="overflow-y-auto"
+                style:height={once(px(200.0))}
+            >
+                <view aria:label="content" class="gap-0">
+                    <Show when={open}>
+                        <For
+                            each={visible}
+                            store={store}
+                            key={|row: &TodoRow| row.id}
+                            row-height={px(20.0)}
+                        >
+                            {move |row: RowView<TodoRow>| view! {
+                                <text>{once(format!("Row {}", row.key().raw()))}</text>
+                            }}
+                        </For>
+                    </Show>
+                </view>
+            </view>
+        </view>
+    }
+}
+
+#[test]
+fn a_nested_windowed_for_reports_its_scroll_container() {
+    let mut app = Runtime::new();
+    app.mount(|| view! { <NestedWindowedList /> })
+        .expect("mount");
+    app.click_label("Seed").expect("seed one hundred rows");
+    let snapshot = app.presentation().expect("snapshot");
+    let band = snapshot.row_bands()[0];
+    let outer = snapshot
+        .find_label("outer")
+        .expect("the scroll container")
+        .id();
+    let content = snapshot
+        .find_label("content")
+        .expect("the content view")
+        .id();
+    assert_eq!(
+        band.container(),
+        Some(outer),
+        "the nearest clipping ancestor is the band's container"
+    );
+    assert_ne!(
+        band.container(),
+        Some(content),
+        "a non-clipping content view does not own the band"
+    );
+}
+
+#[test]
+fn a_batch_with_a_stale_nested_band_applies_none() {
+    let mut app = Runtime::new();
+    let window = app
+        .open_window("nested", |_| view! { <NestedWindowedList /> })
+        .expect("open the nested window");
+    app.click_label("Seed").expect("seed one hundred rows");
+    let band = app
+        .presentation_of(window)
+        .expect("window snapshot")
+        .row_bands()[0]
+        .key();
+    assert!(
+        matches!(
+            app.set_row_windows(
+                window,
+                &[
+                    (band, RowWindow::new(10, 5)),
+                    (band.wrapping_add(7), RowWindow::new(20, 5)),
+                ],
+            ),
+            Err(WindowError::Stale)
+        ),
+        "one stale key rejects the whole batch, including the live nested band"
+    );
+    let snapshot = app.presentation_of(window).expect("window snapshot");
+    assert_eq!(
+        snapshot.row_bands()[0].first_row(),
+        0,
+        "the rejected batch mounted no rows"
+    );
+}
+
+#[test]
+fn a_windowed_for_without_a_clipping_ancestor_belongs_to_the_window_root() {
+    let (app, window) = fixture();
+    let snapshot = app.presentation_of(window).expect("window snapshot");
+    assert_eq!(
+        snapshot.row_bands()[0].container(),
+        None,
+        "the root-hosted list keeps the window-root viewport"
+    );
+}

@@ -34,12 +34,13 @@ impl Host {
             return Ok(scene);
         }
         let focus_leaves = {
-            let offset = scene.scroll_offset() as f32;
             snapshot.focus().is_some_and(|focused| {
                 let Some(element) = scene.node(focused) else {
                     return false;
                 };
-                let content_y = element.rect().y + offset;
+                // 行带顶端与元素都使用未平移的内容坐标；叠加窗口根偏移会把
+                // 嵌套容器里的行带到错误的行号。
+                let content_y = element.content_rect().y;
                 row_windows.bands.iter().any(|(key, request)| {
                     let Some(band) = scene.row_bands().iter().find(|band| band.key() == *key)
                     else {
