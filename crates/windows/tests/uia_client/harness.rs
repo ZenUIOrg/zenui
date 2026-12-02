@@ -46,7 +46,11 @@ pub const MAIN: &str = "main";
 /// 首帧、GPU 与 COM 初始化的预算；CI 的软件适配器更慢。
 const SETUP_TIMEOUT: Duration = Duration::from_secs(30);
 /// 单条断言等待树或事件的上限；超时是失败而不是挂起。
-const SETTLE_TIMEOUT: Duration = Duration::from_secs(8);
+///
+/// UIA 核心在 CI 的负载下会把选择与属性事件异步排入客户端套间的消息队列，
+/// 8 秒预算在 `IsSelected` 这类多事件断言上会误报（本机与部分 CI 运行能通过）。
+/// 30 秒仍是有界等待：事件缺失依旧以失败和树诊断结束，断言与重复折叠语义不变。
+const SETTLE_TIMEOUT: Duration = Duration::from_secs(30);
 /// 反向事件断言的静默窗口：后台窗口不得在这段时间内投递聚焦事件。
 pub const QUIET_WINDOW: Duration = Duration::from_millis(500);
 
