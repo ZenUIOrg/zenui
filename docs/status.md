@@ -2,7 +2,7 @@
 
 本页描述当前 `main` 上实际交付的能力，以及仍然开放的缺口。它不替代测试或验收记录：每一行都指向可执行的测试或历史验收页。历史验收页冻结在各自 baseline，不描述当前实现。
 
-核对基线：2026-12-02 · `75ae53b3`。
+核对基线：2026-12-02 · `ac452e5f`。
 
 ## 平台
 
@@ -30,6 +30,7 @@
 | 图标 intrinsic 与内建矢量图标集 | 已交付 | `crates/render/tests/scene/icons.rs`、`crates/render/tests/gpu.rs`、`crates/test/tests/test_host/scene.rs`、[图标](reference/图标.md) | 17 个内建线性字形、token 尺寸/颜色/描边、RTL 镜像、自定义 `IconRegistry` 与装饰 UIA 语义；组件层图标按钮随后续组件票交付 |
 | 2D 图像内容叶与 GPU 纹理管线 | 已交付 | `crates/render/tests/scene/images.rs`、`crates/render/tests/gpu.rs`、`crates/test/tests/test_host/scene.rs`、`crates/windows/src/host/tests/gpu.rs`、`crates/windows/tests/hidden_smoke.rs`、[图像](reference/图像.md) | `image` intrinsic、`ImageRegistry`、WIC 解码、fit/对齐/圆角/占位、按设备代际的纹理缓存与 UIA Image；Image/Avatar 组件（#599）随后续组件票交付 |
 | Outline 与 focus ring | 已交付 | `crates/render/tests/scene/outline.rs`、`crates/render/tests/scene/damage.rs`、`crates/render/tests/gpu.rs`、`crates/render/examples/outline_gallery.rs`、[设计 token 与主题](internals/token与主题.md) | `outline-*`/`ring-*` 的宽度、颜色、间隙与圆角只参与绘制；`focus-visible:ring` 跟随键盘模态，light/dark/高对比度按主题解析，布局、命中与 UIA 边界不变；组件层默认焦点样式随后续组件票接入 |
+| 动效、阴影、绘制变换与 reduced motion | 已交付 | `crates/render/tests/scene/motion.rs`、`crates/render/tests/gpu.rs`、`crates/style/src/tests.rs`、[动效与绘制效果](reference/动效与绘制效果.md)、[ADR-0052](adr/0052-renderer-owned-motion-and-paint-effects.md) | 确定性时钟与帧调度、`transition-*` paint 过渡、overlay 进入/退出与延迟卸载、`shadow-*`、`translate/scale/rotate` 绘制变换；动画不改变布局、命中、滚动或 UIA 几何；减少动态由系统动画开关映射；组件与 Windows 宿主帧调度接入随后续组件票 |
 | 窗口化 `For`（10,000 行，窗口根与任意滚动容器视口） | 已交付 | `crates/runtime/tests/models/windowed_for.rs`、`crates/render/tests/scene/virtualized.rs`、`crates/windows/src/host/tests/nested_scroll.rs`、[窗口化 For 验收](acceptance/stage-three-窗口化-for-验收.md) | 行带按所属容器视口换算窗口；嵌套容器、双轴、容器尺寸变化、滚到末尾、焦点 grace、重排与失效 ID 有 headless/场景/隐藏宿主覆盖；探针 `crates/render/examples/virtualized_scroll_probe.rs` |
 | 菜单栏、快捷键、窗口级上下文菜单、托盘 | 已交付 | `crates/runtime/tests/windows/menu_commands.rs`、`menu_context.rs`、`menu_shortcuts.rs`、`tray.rs`、[菜单栏验收](acceptance/stage-three-菜单栏-验收.md)、[托盘验收](acceptance/stage-three-托盘-验收.md) | — |
 | 节点级上下文菜单（运行时契约与 Windows 宿主） | 已交付 | `crates/runtime/tests/events/context_menu.rs`、`crates/runtime/tests/windows/menu_context.rs`、`crates/windows/src/host/tests/node_context_menu.rs`、[ADR-0043](adr/0043-node-level-context-menu-runtime.md) | `on:contextmenu` 路由、节点菜单请求结算与 `WM_CONTEXTMENU` 鼠标/键盘宿主集成已交付；100%/150% 现场可见验收见 [节点级上下文菜单验收](acceptance/stage-three-节点上下文菜单-验收.md)（未留存截图；删除目标行的可见变体待执行） |

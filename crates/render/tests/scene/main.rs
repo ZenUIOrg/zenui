@@ -10,6 +10,7 @@ mod damage;
 mod icons;
 mod images;
 mod layout;
+mod motion;
 mod nested_scroll;
 mod outline;
 mod overlay;

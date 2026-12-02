@@ -2,7 +2,8 @@ use super::*;
 use crate::theme::Theme;
 use crate::token::{
     BorderWidthToken, FontSizeToken, FontWeightToken, LetterSpacingToken, LineHeightToken,
-    RadiusToken, ScrollbarWidthToken, SpacingToken, TokenValue, ZLayerToken,
+    MotionDurationToken, MotionEasingToken, RadiusToken, ScrollbarWidthToken, ShadowToken,
+    SpacingToken, TokenValue, ZLayerToken,
 };
 
 fn declaration(property: Property, value: StyleValue) -> StyleDeclaration {
@@ -990,6 +991,90 @@ fn inline_declarations_carry_the_inline_origin() {
 #[test]
 fn an_empty_literal_has_no_declarations() {
     assert!(parse_class_literal("   ").expect("parse").is_empty());
+}
+
+#[test]
+fn shadow_utilities_map_to_shadow_tokens_and_allow_state_variants() {
+    let parsed = parse_class_literal("shadow-none shadow-sm shadow-md shadow-lg hover:shadow-lg")
+        .expect("parse");
+    assert_eq!(
+        parsed,
+        [
+            ShadowToken::None,
+            ShadowToken::Small,
+            ShadowToken::Medium,
+            ShadowToken::Large,
+        ]
+        .into_iter()
+        .map(|shadow| token(Property::Shadow, TokenId::Shadow(shadow)))
+        .chain([StyleDeclaration::new(
+            Property::Shadow,
+            StyleValue::Token(TokenId::Shadow(ShadowToken::Large)),
+            Condition::Hover,
+        )])
+        .collect::<Vec<_>>()
+    );
+    assert!(Property::Shadow.is_paint());
+    assert_eq!(
+        parse_class_literal("shadow-xl").expect_err("unknown shadow")[0].message(),
+        "unknown class token"
+    );
+}
+
+#[test]
+fn transition_utilities_are_base_only_paint_declarations() {
+    let parsed = parse_class_literal("transition-none transition-fast transition transition-slow")
+        .expect("parse");
+    assert_eq!(
+        parsed,
+        [
+            Transition::new(MotionDurationToken::Instant, MotionEasingToken::Standard),
+            Transition::FAST,
+            Transition::NORMAL,
+            Transition::SLOW,
+        ]
+        .into_iter()
+        .map(|transition| declaration(Property::Transition, StyleValue::Transition(transition)))
+        .collect::<Vec<_>>()
+    );
+    assert!(
+        !Property::Transition.is_paint(),
+        "a transition declaration describes animation, not a paint value"
+    );
+    let state = parse_class_literal("hover:transition-fast").expect_err("base only");
+    assert_eq!(
+        state[0].message(),
+        "state variants may only set paint properties"
+    );
+}
+
+#[test]
+fn transform_utilities_map_to_literal_transforms_and_allow_state_variants() {
+    let parsed = parse_class_literal(
+        "translate-x-1 translate-y-2 scale-95 rotate-90 hover:scale-105 hover:rotate-180",
+    )
+    .expect("parse");
+    let transform = |transform: PaintTransform, condition: Condition| {
+        StyleDeclaration::new(
+            Property::Transform,
+            StyleValue::Transform(transform),
+            condition,
+        )
+    };
+    assert_eq!(
+        parsed,
+        vec![
+            transform(PaintTransform::translate(4.0, 0.0), Condition::Base),
+            transform(PaintTransform::translate(0.0, 8.0), Condition::Base),
+            transform(PaintTransform::scale(0.95), Condition::Base),
+            transform(PaintTransform::rotate(90.0), Condition::Base),
+            transform(PaintTransform::scale(1.05), Condition::Hover),
+            transform(PaintTransform::rotate(180.0), Condition::Hover),
+        ]
+    );
+    assert!(Property::Transform.is_paint());
+    let unknown = parse_class_literal("translate-z-1").expect_err("unknown transform");
+    assert_eq!(unknown[0].message(), "unknown class token");
 }
 
 #[test]

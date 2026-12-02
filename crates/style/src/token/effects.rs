@@ -226,6 +226,45 @@ impl CubicBezier {
     pub const fn y2(self) -> i16 {
         self.y2
     }
+
+    /// 按输入进度求曲线上的输出进度。
+    ///
+    /// `progress` 是时间轴上的线性进度（0–1）；先解出参数 `t` 使曲线的 `x(t)`
+    /// 等于该进度，再返回 `y(t)`。求值用固定迭代次数的二分，结果确定且不依赖
+    /// 平台数学函数的精度差异；两个端点精确返回 0 与 1。
+    pub fn sample(self, progress: f32) -> f32 {
+        let x = f64::from(progress.clamp(0.0, 1.0));
+        if x <= 0.0 {
+            return 0.0;
+        }
+        if x >= 1.0 {
+            return 1.0;
+        }
+        let x1 = f64::from(self.x1) / 1_000.0;
+        let y1 = f64::from(self.y1) / 1_000.0;
+        let x2 = f64::from(self.x2) / 1_000.0;
+        let y2 = f64::from(self.y2) / 1_000.0;
+        // 控制点的 x 都在 [0, 1]，曲线在 x 上单调；二分 32 次把区间收敛到
+        // 远小于一个像素对应的进度，固定次数保证结果可重复。
+        let curve = |t: f64| {
+            let inverse = 1.0 - t;
+            3.0 * inverse * inverse * t * x1 + 3.0 * inverse * t * t * x2 + t * t * t
+        };
+        let mut low = 0.0_f64;
+        let mut high = 1.0_f64;
+        for _ in 0..32 {
+            let middle = (low + high) / 2.0;
+            if curve(middle) < x {
+                low = middle;
+            } else {
+                high = middle;
+            }
+        }
+        let t = (low + high) / 2.0;
+        let inverse = 1.0 - t;
+        let value = 3.0 * inverse * inverse * t * y1 + 3.0 * inverse * t * t * y2 + t * t * t;
+        value as f32
+    }
 }
 
 /// 层叠层级 token；名称是 `z.<层>`。

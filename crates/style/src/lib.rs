@@ -24,14 +24,16 @@
 
 mod class;
 mod cursor;
+mod motion;
 pub mod theme;
 pub mod token;
 pub mod vocabulary;
 
 pub use class::{ClassError, MAX_LINE_CLAMP, parse_class_literal};
 pub use cursor::Cursor;
+pub use motion::{PaintTransform, Transition};
 
-use crate::token::{ColorToken, LineHeight, RadiusValue, TokenId};
+use crate::token::{ColorToken, LineHeight, RadiusValue, ShadowValue, TokenId};
 
 /// class 声明影响的属性。简写在解析时展开到这些长手属性。
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -173,6 +175,19 @@ pub enum Property {
     /// 光标不参与布局或绘制；状态变体不能设置它，禁用与抓取中的变化由
     /// 场景按已提交状态派生（[`Cursor`]）。
     Cursor,
+    /// 绘制阴影；取值是主题的 `shadow.*` token。
+    ///
+    /// 阴影画在元素边框盒之下，不占布局空间，也不改变命中或辅助功能边界。
+    Shadow,
+    /// 绘制变换：平移、缩放与旋转。
+    ///
+    /// 变换只作用于绘制与 damage；布局、命中、焦点显露与辅助功能边界读取
+    /// 稳定几何（[`PaintTransform`]）。
+    Transform,
+    /// paint 过渡：声明哪些绘制属性变化时产生中间帧以及时长与曲线。
+    ///
+    /// 过渡本身不是绘制值，只允许基础声明；未声明过渡的元素直接跳到最终值。
+    Transition,
 }
 
 impl Property {
@@ -204,6 +219,8 @@ impl Property {
                 | Self::ObjectFit
                 | Self::ObjectPositionX
                 | Self::ObjectPositionY
+                | Self::Shadow
+                | Self::Transform
         )
     }
 }
@@ -759,6 +776,12 @@ pub enum StyleValue {
     ImageAlignY(ImageAlignY),
     /// 语义光标。
     Cursor(Cursor),
+    /// 阴影 token 解析后的偏移、模糊、扩散与颜色来源。
+    Shadow(ShadowValue),
+    /// 绘制变换。
+    Transform(PaintTransform),
+    /// paint 过渡的时长与曲线。
+    Transition(Transition),
 }
 
 /// 一条已解析的 class 声明。

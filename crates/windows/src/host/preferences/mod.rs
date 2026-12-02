@@ -123,6 +123,25 @@ pub(super) fn wheel_lines_from(lines: u32) -> WheelLines {
 /// 采样当前 Windows 偏好；读取失败或值缺失时使用默认值。
 pub(super) fn sample_system_preferences() -> SystemPreferences {
     SystemPreferences::new(high_contrast_enabled(), text_scale_percent())
+        .with_reduced_motion(!client_area_animation_enabled())
+}
+
+/// 系统的客户端区域动画开关；读取失败按开启处理（不减少动态）。
+///
+/// 该开关对应“在 Windows 中显示动画”，是系统级的减少动态来源。返回值只在
+/// 读取成功且显式关闭时为 `false`。
+pub(super) fn client_area_animation_enabled() -> bool {
+    let mut enabled = 0u32;
+    // 安全：pvParam 指向本地 BOOL；SPI_GETCLIENTAREAANIMATION 只写入该值。
+    let result = unsafe {
+        SystemParametersInfoW(
+            SPI_GETCLIENTAREAANIMATION,
+            0,
+            Some((&raw mut enabled).cast::<c_void>()),
+            SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0),
+        )
+    };
+    result.is_err() || enabled != 0
 }
 
 /// 系统用户界面的方向；按用户默认 UI 语言的主语言 ID 判断。
@@ -255,6 +274,7 @@ pub(super) fn scene_env(
         )
         .with_text_scale_percent(preferences.text_scale_percent())
         .with_high_contrast(preferences.high_contrast())
+        .with_reduced_motion(preferences.reduced_motion())
         .with_env_generation(window.env_generation)
         .with_theme(theme_for(appearance, preferences, colors))
 }

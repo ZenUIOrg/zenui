@@ -22,16 +22,16 @@ use std::sync::Arc;
 use zenui_presentation::NodeId;
 
 use crate::gpu::RenderPalette;
-use crate::layout::geometry::{Point, Rect, Viewport};
-use crate::scene::{Damage, PaintElement, PaintEntry, Scene};
+use crate::layout::geometry::{Rect, Viewport};
+use crate::scene::{Damage, PaintElement, PaintEntry, PaintMatrix, Scene};
 
 use super::Scrollbar;
 
 /// 一帧待编码的绘制条目。
 pub(crate) struct PaintItem {
     pub(crate) element: Arc<PaintElement>,
-    /// 内容坐标到场景坐标的平移。
-    pub(crate) translation: Point,
+    /// 内容坐标到场景坐标的仿射变换（滚动平移、元素的自身与祖先绘制变换）。
+    pub(crate) transform: PaintMatrix,
     /// 该元素实际生效的裁剪（场景坐标）。
     pub(crate) clip: Rect,
 }
@@ -40,7 +40,7 @@ impl PaintItem {
     fn from_entry(entry: &PaintEntry) -> Self {
         Self {
             element: Arc::new(entry.element.clone()),
-            translation: entry.translation,
+            transform: entry.transform,
             clip: entry.clip,
         }
     }
@@ -49,12 +49,9 @@ impl PaintItem {
         self.element.id
     }
 
-    /// 条目的场景坐标绘制范围（内容 bounds 平移后与裁剪相交）。
+    /// 条目的场景坐标绘制范围：内容 bounds 经绘制变换后的包围盒与裁剪相交。
     fn damage_rect(&self) -> Rect {
-        clip_rect(
-            translated_by(self.element.bounds, self.translation),
-            self.clip,
-        )
+        clip_rect(self.transform.map_rect(self.element.bounds), self.clip)
     }
 }
 
@@ -230,9 +227,11 @@ impl PaintCache {
         let caret_visible = scene.caret_visible();
         let entries = scene.paint_elements();
         let revision = scene.cache_key().snapshot_revision();
+        // 退出中的 overlay 只有绘制载荷，因此条目数可能多于可见元素数；
+        // 少于可见数仍说明发射不完整。
         let mut full = self.applied.is_none()
             || scene.layout_stats().full_rebuilds() > 0
-            || entries.len() != scene.visible_count()
+            || entries.len() < scene.visible_count()
             || duplicate_ids(entries);
         if let Some(applied) = &self.applied {
             full |= applied.viewport != viewport
@@ -307,11 +306,11 @@ impl PaintCache {
             };
             let item = PaintItem {
                 element,
-                translation: entry.translation,
+                transform: entry.transform,
                 clip: entry.clip,
             };
             let pose_changed = previous.is_none_or(|previous| {
-                previous.translation != item.translation || previous.clip != item.clip
+                previous.transform != item.transform || previous.clip != item.clip
             });
             if content_changed || pose_changed {
                 if let Some(previous) = previous {
@@ -378,7 +377,7 @@ impl Default for PaintCache {
 fn clone_item(item: &PaintItem) -> PaintItem {
     PaintItem {
         element: Arc::clone(&item.element),
-        translation: item.translation,
+        transform: item.transform,
         clip: item.clip,
     }
 }
@@ -392,7 +391,7 @@ fn caret_rects(items: &[PaintItem], visible: bool) -> Vec<Rect> {
         .iter()
         .filter_map(|item| {
             let caret = item.element.caret?;
-            Some(clip_rect(translated_by(caret, item.translation), item.clip))
+            Some(clip_rect(item.transform.map_rect(caret), item.clip))
         })
         .filter(|rect| rect.width > 0.0 && rect.height > 0.0)
         .collect()
@@ -412,15 +411,6 @@ fn damaged_elements(scene: &Scene, damage: &Damage) -> u64 {
         .iter()
         .filter(|element| damage.intersects(element.clipped_rect()))
         .count() as u64
-}
-
-fn translated_by(rect: Rect, translation: Point) -> Rect {
-    Rect::new(
-        rect.x + translation.x,
-        rect.y + translation.y,
-        rect.width,
-        rect.height,
-    )
 }
 
 fn clip_rect(rect: Rect, clip: Rect) -> Rect {

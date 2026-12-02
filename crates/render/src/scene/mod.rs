@@ -1,10 +1,10 @@
 //! 从 presentation snapshot 构建平台无关的场景。
 //!
 //! 子模块按职责拆分：`build` 构建 Taffy 树与样式输入，`layout` 完成重排并发射
-//! 元素几何，`style` 解析 intrinsic 与声明，`overlay` 测量并放置 `overlay`
-//! intrinsic，`scroll` 推导每容器滚动范围与覆盖层，`stacking` 决定同级 z 顺序
-//! 与 overlay 层的提升，`interaction` 携带宿主交互环境，`view` 跟踪每个树的
-//! 呈现视图。
+//! 元素几何，`style` 解析 intrinsic 与声明，`motion` 持有确定性时钟、paint
+//! 过渡与 overlay 进出场，`overlay` 测量并放置 `overlay` intrinsic，`scroll`
+//! 推导每容器滚动范围与覆盖层，`stacking` 决定同级 z 顺序与 overlay 层的
+//! 提升，`interaction` 携带宿主交互环境，`view` 跟踪每个树的呈现视图。
 //!
 //! 场景元素按绘制顺序排列：页面内容层在前，由 z-index 排序的子树在后；
 //! 窗口 overlay 层最后发射，因此绘制覆盖页面内容、反向命中先于页面内容。
@@ -15,6 +15,7 @@ mod damage;
 mod error;
 mod interaction;
 mod layout;
+mod motion;
 mod overlay;
 mod placement;
 mod retained;
@@ -26,16 +27,20 @@ mod view;
 pub use damage::Damage;
 pub use error::SceneError;
 pub use interaction::{InteractionPaths, SceneEnv};
+pub use motion::{MOTION_FRAME_INTERVAL, Ticker};
 pub use overlay::ResolvedPlacement;
 pub use placement::{AnchorAlign, AnchorSide, PhysicalAlign, PhysicalSide};
 pub use scroll::{ScrollAxis, ScrollContainer, ScrollOffset};
 pub use stacking::SceneLayer;
-pub use style::ResolvedStyle;
+pub use style::{PaintTransition, ResolvedStyle, Shadow};
 pub use view::{PresentationApply, PresentationView};
+
+pub(crate) use motion::PaintMatrix;
 
 // `LayoutStats` 在场景模块内定义，与其他场景类型一起从 crate 根导出。
 
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
 
 use zenui_presentation::{NodeId, PresentationDelta, PresentationSnapshot, SnapshotElement};
 use zenui_style::{Cursor, Direction};
@@ -47,6 +52,8 @@ use crate::image::ImageElement;
 use crate::layout::geometry::{Point, Rect, Viewport};
 use crate::paint::Scrollbar;
 use crate::text::{CharRange, TextShaper};
+
+use self::motion::Motion;
 
 /// 场景缓存键：快照 revision、宿主环境代际与交互路径代际。
 ///
@@ -116,6 +123,11 @@ pub struct SceneElement {
     placement: Option<ResolvedPlacement>,
     icon: Option<IconElement>,
     image: Option<ImageElement>,
+    /// 绘制变换、阴影与外轮廓之后的保守可视范围（场景坐标）。
+    ///
+    /// 只服务 damage 与诊断：命中、辅助功能边界与滚动始终读取 [`Self::rect`]
+    /// 与 [`Self::clip`]。
+    paint_bounds: Rect,
 }
 
 /// 显示文本的一个字符边界；`value_index` 已换算回编辑器的字符偏移。
@@ -158,6 +170,14 @@ impl SceneElement {
     /// 与裁剪相交后的可见矩形；完全被裁掉时面积为 0。
     pub fn clipped_rect(&self) -> Rect {
         intersect_rect(self.rect, self.clip)
+    }
+
+    /// 绘制变换、阴影与外轮廓之后的保守可视范围（场景坐标）。
+    ///
+    /// damage 使用它覆盖旋转、缩放、平移与阴影越出边框盒的像素；命中、
+    /// 焦点显露、滚动与辅助功能边界仍读取 [`Self::rect`] 与 [`Self::clip`]。
+    pub const fn paint_bounds(&self) -> Rect {
+        self.paint_bounds
     }
 
     /// 未平移的内容坐标边框盒；滚动不改变它。
@@ -525,7 +545,9 @@ pub(crate) struct PaintElement {
 #[derive(Clone, Debug)]
 pub(crate) struct PaintEntry {
     pub(crate) element: PaintElement,
-    pub(crate) translation: Point,
+    /// 内容坐标到场景坐标的仿射变换；包含滚动平移、元素自身与祖先的绘制
+    /// 变换以及 overlay 进出场。
+    pub(crate) transform: PaintMatrix,
     pub(crate) clip: Rect,
 }
 
@@ -592,6 +614,8 @@ pub struct SceneCache {
     shaper: TextShaper,
     /// 最近一次构建的保留布局；`None` 时下一次构建是全量首帧。
     layout: Option<retained::RetainedLayout>,
+    /// 确定性动画时钟与每棵树的过渡/进出场状态。
+    motion: Motion,
 }
 
 impl SceneCache {
@@ -601,6 +625,7 @@ impl SceneCache {
         Self {
             shaper: TextShaper::new(),
             layout: None,
+            motion: Motion::new(),
         }
     }
 
@@ -617,7 +642,21 @@ impl SceneCache {
         Ok(Self {
             shaper: TextShaper::with_assets(assets)?,
             layout: None,
+            motion: Motion::new(),
         })
+    }
+
+    /// 本缓存的确定性动画时钟。
+    pub const fn ticker(&self) -> Ticker {
+        self.motion.ticker()
+    }
+
+    /// 推进动画时钟；宿主在两次场景构建之间调用。
+    ///
+    /// 时钟只影响动画中间帧：布局、命中、滚动与辅助功能几何不读取它。
+    /// 空闲时调用不产生任何变化，下一次构建报告 [`Scene::is_animating`] 为假。
+    pub fn advance(&mut self, delta: Duration) {
+        self.motion.advance(delta);
     }
 }
 
@@ -734,6 +773,12 @@ pub struct Scene {
     caret_visible: bool,
     /// 本次构建的布局计数；保留布局与全量重建共用同一份场景结构。
     layout_stats: LayoutStats,
+    /// 是否存在需要下一帧的动画（paint 过渡、overlay 进入或退出）。
+    animating: bool,
+    /// 有活动动画时的下一帧延迟；空闲时为 `None`。
+    frame_delay: Option<Duration>,
+    /// 正在退出、仍以绘制记录存在的 overlay 根；按退出开始顺序。
+    exiting_overlay_roots: Vec<NodeId>,
 }
 
 /// 进程内场景构建序号；只用于绘制记录缓存的准备结果匹配。
@@ -829,6 +874,30 @@ impl Scene {
     /// 构建该场景的 viewport；scale 未参与布局。
     pub const fn viewport(&self) -> Viewport {
         self.viewport
+    }
+
+    /// 是否存在需要后续帧的动画。
+    ///
+    /// 为真时宿主应推进 [`SceneCache::advance`] 并按 [`Scene::frame_delay`]
+    /// 安排下一帧；动画完成、减少动态或高对比度下为假，宿主可以停止调度。
+    pub const fn is_animating(&self) -> bool {
+        self.animating
+    }
+
+    /// 下一帧的延迟；空闲时为 `None`。
+    ///
+    /// 有活动动画时是帧间隔与最近完成时刻的较小值。宿主用它调度，不需要
+    /// 自行推导动画状态。
+    pub const fn frame_delay(&self) -> Option<Duration> {
+        self.frame_delay
+    }
+
+    /// 正在退出、仍以绘制记录存在的 overlay 根。
+    ///
+    /// 这些子树已经不在快照与元素列表中：不可命中，也不进入辅助功能树；
+    /// 退出完成后两侧都为空。
+    pub fn exiting_overlay_roots(&self) -> &[NodeId] {
+        &self.exiting_overlay_roots
     }
 
     /// 构建该场景的界面方向。

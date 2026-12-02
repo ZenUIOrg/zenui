@@ -496,6 +496,22 @@ _Avoid_: notification area widget, tray window, background app icon
 `TrayPresenter` 是宿主执行 `Shell_NotifyIconW` 与右键菜单的 seam。可见宿主安装原生 presenter；隐藏宿主默认没有，测试注入 fake 记录 add/update/remove/menu，CI 不触碰真实通知区域。
 _Avoid_: tray backend, shell hook
 
+**Paint transition**:
+`transition-*` class 声明的绘制过渡；目标绘制值变化时 renderer 用确定性时钟插值颜色、不透明度、圆角、阴影与绘制变换，布局、排版与边框宽度直接取目标值。只有声明了非零时长的元素产生中间帧，中断与反向从当前帧继续。
+_Avoid_: CSS transition, animation state in Signal
+
+**Paint transform**:
+`translate-*`/`scale-*`/`rotate-*` 声明的绘制变换，绕边框盒中心（overlay 根使用放置原点）作用于元素与其子树。布局、命中、滚动与辅助功能边界读取稳定几何，damage 使用变换后的包围盒。
+_Avoid_: layout transform, hit-test transform
+
+**Reduced motion**:
+系统减少动态偏好，是 Windows“显示动画”开关的反向；与高对比度一起让场景跳过 paint 过渡与 overlay 进出场，直接使用最终状态，不改变布局或语义。
+_Avoid_: animation off, disabled transitions
+
+**Overlay exit**:
+overlay 根关闭后、卸载前的绘制阶段：上一帧的绘制记录保留到过渡结束，只参与绘制与 damage，不进入元素、命中或辅助功能树；重新打开取消退出。
+_Avoid_: closing animation, unmount delay
+
 **Window scale**:
 窗口逻辑坐标到物理像素的缩放；布局始终使用逻辑像素。
 _Avoid_: DPI factor, zoom

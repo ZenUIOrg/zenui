@@ -52,7 +52,13 @@ fn preferences_clamp_out_of_range_scale() {
     );
     let preferences = SystemPreferences::new(true, 225);
     assert!(preferences.high_contrast());
+    assert!(!preferences.reduced_motion());
     assert_eq!(preferences.text_scale_percent(), 225);
+    assert!(
+        SystemPreferences::new(false, 100)
+            .with_reduced_motion(true)
+            .reduced_motion()
+    );
     assert_eq!(
         SystemPreferences::default(),
         SystemPreferences::new(false, 100)

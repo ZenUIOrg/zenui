@@ -22,8 +22,8 @@ use zenui_style::BorderStyle;
 use crate::gpu::{RenderError, RenderPalette, resolve_color};
 use crate::icon::{IconCommand, IconElement};
 use crate::image::ImageElement;
-use crate::layout::geometry::{Point, Rect};
-use crate::scene::{DecorationKind, PaintElement, ResolvedStyle, TextRun, Visual};
+use crate::layout::geometry::Rect;
+use crate::scene::{DecorationKind, PaintElement, ResolvedStyle, Shadow, TextRun, Visual};
 
 pub(crate) use self::records::PaintFrame;
 use self::records::PaintItem;
@@ -44,12 +44,15 @@ pub(crate) fn encode(
         f64::from(target.height()),
     );
     for item in &frame.items {
+        // 裁剪在场景坐标中保持稳定；绘制变换只作用于内容本身。
         let clip = physical_rect(item.clip, scale);
         let clipped = clip != viewport_clip;
         if clipped {
             target.push_clip_rect(&clip);
         }
-        paint_item(target, item, palette, scale, resources)?;
+        set_item_transform(target, item, scale);
+        paint_item(target, item, palette, resources)?;
+        target.reset_transform();
         if clipped {
             target.pop_clip();
         }
@@ -64,11 +67,13 @@ pub(crate) fn encode(
             if clipped {
                 target.push_clip_rect(&clip);
             }
+            set_item_transform(target, item, scale);
             fill(
                 target,
-                physical_rect(translated_by(caret, item.translation), scale),
+                logical_rect(caret),
                 with_opacity(palette.caret, item.element.resolved.opacity()),
             );
+            target.reset_transform();
             if clipped {
                 target.pop_clip();
             }
@@ -86,29 +91,20 @@ fn paint_item(
     target: &mut vello_gpu::Scene,
     item: &PaintItem,
     palette: RenderPalette,
-    scale: f32,
     resources: &mut vello_gpu::Resources,
 ) -> Result<(), RenderError> {
     let element = &item.element;
-    let logical = translated_by(element.rect, item.translation);
-    let rect = physical_rect(logical, scale);
+    let rect = logical_rect(element.rect);
     let style = element.resolved;
-    paint_background(target, rect, element, style, palette, scale);
-    paint_border(target, rect, element.visual, style, palette, scale);
-    paint_outline(target, rect, style, palette, scale);
+    paint_shadow(target, rect, style);
+    paint_background(target, rect, element, style, palette);
+    paint_border(target, rect, element.visual, style, palette);
+    paint_outline(target, rect, style, palette);
     if let Some(icon) = &element.icon {
-        paint_icon(
-            target,
-            icon,
-            element,
-            style,
-            palette,
-            item.translation,
-            scale,
-        );
+        paint_icon(target, icon, element, style, palette);
     }
     if let Some(image) = &element.image {
-        paint_image(target, image, style, palette, item.translation, scale);
+        paint_image(target, image, style, palette);
     }
     for (kind, decoration) in &element.decorations {
         let paint = match kind {
@@ -122,7 +118,7 @@ fn paint_item(
         if let Some(paint) = paint {
             fill(
                 target,
-                physical_rect(translated_by(*decoration, item.translation), scale),
+                logical_rect(*decoration),
                 with_opacity(paint, style.opacity()),
             );
         }
@@ -131,10 +127,74 @@ fn paint_item(
         let paint = text_paint(element, style, palette);
         target.set_paint(color(with_opacity(paint, style.opacity())));
         for run in &element.text {
-            glyphs(target, resources, run, item.translation, scale)?;
+            glyphs(target, resources, run)?;
         }
     }
     Ok(())
+}
+
+/// 把条目的内容坐标变换编码成 vello 变换（逻辑坐标乘窗口 scale）。
+fn set_item_transform(target: &mut vello_gpu::Scene, item: &PaintItem, scale: f32) {
+    if item.transform.is_identity() && (scale - 1.0).abs() < f32::EPSILON {
+        target.reset_transform();
+        return;
+    }
+    let [a, b, c, d, tx, ty] = item.transform.components();
+    target.set_transform(Affine::new([
+        f64::from(a) * f64::from(scale),
+        f64::from(b) * f64::from(scale),
+        f64::from(c) * f64::from(scale),
+        f64::from(d) * f64::from(scale),
+        f64::from(tx) * f64::from(scale),
+        f64::from(ty) * f64::from(scale),
+    ]));
+}
+
+/// 绘制主题解析后的阴影；模糊半径换算成高斯标准差（σ = blur / 2）。
+fn paint_shadow(target: &mut vello_gpu::Scene, rect: KurboRect, style: ResolvedStyle) {
+    let Some(shadow) = style.shadow() else {
+        return;
+    };
+    paint_shadow_value(target, rect, style, shadow);
+}
+
+fn paint_shadow_value(
+    target: &mut vello_gpu::Scene,
+    rect: KurboRect,
+    style: ResolvedStyle,
+    shadow: Shadow,
+) {
+    let offset_x = f64::from(shadow.offset_x());
+    let offset_y = f64::from(shadow.offset_y());
+    let spread = f64::from(shadow.spread());
+    let blur = shadow.blur().max(0.0);
+    if offset_x == 0.0 && offset_y == 0.0 && spread == 0.0 && blur == 0.0 {
+        return;
+    }
+    let paint = with_opacity(shadow.color(), style.opacity());
+    if paint[3] == 0 {
+        return;
+    }
+    let shadow_rect = KurboRect::new(
+        rect.x0 + offset_x - spread,
+        rect.y0 + offset_y - spread,
+        rect.x1 + offset_x + spread,
+        rect.y1 + offset_y + spread,
+    );
+    if shadow_rect.width() <= 0.0 || shadow_rect.height() <= 0.0 {
+        // 负扩散大于盒的一半时阴影没有面积。
+        return;
+    }
+    let radius = (corner_radius(style, rect) + spread as f32).max(0.0);
+    let radius = radius.min((shadow_rect.width().min(shadow_rect.height()) / 2.0) as f32);
+    target.set_paint(color(paint));
+    if blur > 0.0 {
+        target.fill_blurred_rounded_rect(&shadow_rect, radius, blur / 2.0);
+    } else if radius > 0.0 {
+        target.fill_path(&rounded_path(shadow_rect, radius));
+    } else {
+        target.fill_rect(&shadow_rect);
+    }
 }
 
 /// 滚动条覆盖层画在内容与 caret 之上，轨道与 thumb 消费场景推导出的同一份几何。
@@ -146,10 +206,10 @@ fn paint_scrollbar(
 ) {
     let track = physical_rect(bar.track(), scale);
     target.set_paint(color(palette.scrollbar_track));
-    target.fill_path(&rounded_path(track, RADIUS, scale));
+    target.fill_path(&rounded_path(track, RADIUS * scale));
     let thumb = physical_rect(bar.thumb(), scale);
     target.set_paint(color(palette.scrollbar_thumb));
-    target.fill_path(&rounded_path(thumb, RADIUS, scale));
+    target.fill_path(&rounded_path(thumb, RADIUS * scale));
 }
 
 /// 文本、文本装饰线与图标共用的绘制颜色：显式文本色优先，否则按 intrinsic
@@ -172,7 +232,6 @@ fn paint_background(
     element: &PaintElement,
     style: ResolvedStyle,
     palette: RenderPalette,
-    scale: f32,
 ) {
     let visual = element.visual;
     let control = if element.pointer_pressed {
@@ -198,10 +257,10 @@ fn paint_background(
     };
     let background = style.background().map(resolve_color).or(intrinsic);
     if let Some(paint) = background {
-        fill_rounded(target, rect, paint, style, scale);
+        fill_rounded(target, rect, paint, style);
     }
     if let Visual::Checkbox { checked: true } = visual {
-        let inset = 4.0 * f64::from(scale);
+        let inset = 4.0;
         fill(
             target,
             KurboRect::new(
@@ -225,7 +284,6 @@ fn paint_border(
     visual: Visual,
     style: ResolvedStyle,
     palette: RenderPalette,
-    scale: f32,
 ) {
     if style.border_style() == BorderStyle::None {
         return;
@@ -241,7 +299,7 @@ fn paint_border(
     }
     let paint = style.border_color().map_or(palette.border, resolve_color);
     if top == right && right == bottom && bottom == left {
-        stroke_rounded(target, rect, paint, style, top * scale, scale);
+        stroke_rounded(target, rect, paint, style, top);
         return;
     }
     let opacity = style.opacity();
@@ -250,20 +308,19 @@ fn paint_border(
             fill(target, rect, with_opacity(paint, opacity));
         }
     };
-    let extent = f64::from(scale);
     // 先画满宽的上下边，再在两者之间画左右边，角部不会因半透明填充叠加而变深。
-    let inner_top = rect.y0 + f64::from(top) * extent;
-    let inner_bottom = rect.y1 - f64::from(bottom) * extent;
+    let inner_top = rect.y0 + f64::from(top);
+    let inner_bottom = rect.y1 - f64::from(bottom);
     band(KurboRect::new(rect.x0, rect.y0, rect.x1, inner_top));
     band(KurboRect::new(rect.x0, inner_bottom, rect.x1, rect.y1));
     band(KurboRect::new(
         rect.x0,
         inner_top,
-        rect.x0 + f64::from(left) * extent,
+        rect.x0 + f64::from(left),
         inner_bottom,
     ));
     band(KurboRect::new(
-        rect.x1 - f64::from(right) * extent,
+        rect.x1 - f64::from(right),
         inner_top,
         rect.x1,
         inner_bottom,
@@ -281,25 +338,24 @@ fn paint_outline(
     rect: KurboRect,
     style: ResolvedStyle,
     palette: RenderPalette,
-    scale: f32,
 ) {
     let width = style.outline_width();
     if width <= 0.0 {
         return;
     }
     let paint = style.outline_color().map_or(palette.ring, resolve_color);
-    let expand = f64::from(style.outline_offset() + width / 2.0) * f64::from(scale);
+    let expand = f64::from(style.outline_offset() + width / 2.0);
     let center = KurboRect::new(
         rect.x0 - expand,
         rect.y0 - expand,
         rect.x1 + expand,
         rect.y1 + expand,
     );
-    let radius = outline_center_radius(style, rect, center, scale);
+    let radius = outline_center_radius(style, rect, center);
     target.set_paint(color(with_opacity(paint, style.opacity())));
-    target.set_stroke(Stroke::new(f64::from(width) * f64::from(scale)));
+    target.set_stroke(Stroke::new(f64::from(width)));
     if radius > 0.0 {
-        target.stroke_path(&rounded_path(center, radius, scale));
+        target.stroke_path(&rounded_path(center, radius));
     } else {
         target.stroke_rect(&center);
     }
@@ -309,20 +365,14 @@ fn paint_outline(
 ///
 /// 显式 `outline-radius-*` 直接给出中心线半径；`full` 取环带短边的一半。
 /// 未声明时沿用元素圆角：胶囊圆角取边框盒短边的一半，再按间隙与半个带宽外扩。
-fn outline_center_radius(
-    style: ResolvedStyle,
-    border: KurboRect,
-    center: KurboRect,
-    scale: f32,
-) -> f32 {
-    let dpi = f64::from(scale);
-    let limit = (center.width().min(center.height()) / dpi / 2.0) as f32;
+fn outline_center_radius(style: ResolvedStyle, border: KurboRect, center: KurboRect) -> f32 {
+    let limit = (center.width().min(center.height()) / 2.0) as f32;
     let radius = if style.is_outline_radius_full() {
         limit
     } else if let Some(radius) = style.outline_radius() {
         radius
     } else if style.is_radius_full() {
-        (border.width().min(border.height()) / dpi / 2.0) as f32
+        (border.width().min(border.height()) / 2.0) as f32
             + style.outline_offset()
             + style.outline_width() / 2.0
     } else {
@@ -333,18 +383,15 @@ fn outline_center_radius(
 
 /// 绘制一个图标叶节点：路径按内容盒等比放置，颜色继承文本色与禁用调色板。
 ///
-/// 描边宽度是设计单位，与字形一起缩放；填充路径忽略描边宽度。条目平移
-/// 在编码时应用一次，绘制记录仍保留内容坐标。
+/// 描边宽度是设计单位，与字形一起缩放；填充路径忽略描边宽度。几何保持内容
+/// 坐标，滚动与绘制变换在编码时统一应用。
 fn paint_icon(
     target: &mut vello_gpu::Scene,
     icon: &IconElement,
     element: &PaintElement,
     style: ResolvedStyle,
     palette: RenderPalette,
-    translation: Point,
-    scale: f32,
 ) {
-    let placed = icon.clone().translated(translation);
     let intrinsic = if element.disabled {
         palette.text_disabled
     } else {
@@ -354,27 +401,23 @@ fn paint_icon(
         style.text_color().map_or(intrinsic, resolve_color),
         style.opacity(),
     );
-    let dpi = f64::from(scale);
-    let stroke_width = placed.stroke_width();
-    let stroke = f64::from(stroke_width * scale);
+    let stroke_width = icon.stroke_width();
+    let stroke = f64::from(stroke_width);
     let device = |point: crate::icon::IconPoint| {
-        let placed = placed.point(point);
-        KurboPoint::new(f64::from(placed.x) * dpi, f64::from(placed.y) * dpi)
+        let placed = icon.point(point);
+        KurboPoint::new(f64::from(placed.x), f64::from(placed.y))
     };
     // 图标是 24 单位设计坐标中的字形；裁剪到内容盒加半个描边，防止自定义
     // 路径越界绘制，也让 damage 的保守范围可以只按内容盒计算。
-    let rect = placed.rect();
+    let rect = icon.rect();
     let half = stroke_width / 2.0;
-    target.push_clip_rect(&physical_rect(
-        Rect::new(
-            rect.x - half,
-            rect.y - half,
-            rect.width + half * 2.0,
-            rect.height + half * 2.0,
-        ),
-        scale,
-    ));
-    for path in placed.shape().paths() {
+    target.push_clip_rect(&logical_rect(Rect::new(
+        rect.x - half,
+        rect.y - half,
+        rect.width + half * 2.0,
+        rect.height + half * 2.0,
+    )));
+    for path in icon.shape().paths() {
         let mut bezier = BezPath::new();
         // 第一个 MoveTo 之前的命令没有子路径起点，绘制时忽略。
         let mut started = false;
@@ -422,14 +465,12 @@ fn paint_image(
     image: &ImageElement,
     style: ResolvedStyle,
     palette: RenderPalette,
-    translation: Point,
-    scale: f32,
 ) {
-    let content = translated_by(image.content_rect(), translation);
-    let clip = physical_rect(content, scale);
-    let radius = corner_radius(style, clip, scale);
+    let content = image.content_rect();
+    let clip = logical_rect(content);
+    let radius = corner_radius(style, clip);
     if radius > 0.0 {
-        target.push_clip_path(&rounded_path(clip, radius, scale));
+        target.push_clip_path(&rounded_path(clip, radius));
     } else {
         target.push_clip_rect(&clip);
     }
@@ -437,14 +478,15 @@ fn paint_image(
         && !image.is_placeholder()
     {
         let handle = asset.handle();
-        let dest = translated_by(image.rect(), translation);
+        let dest = image.rect();
         let geometry = intersect_rect(dest, content);
         if geometry.width > 0.0 && geometry.height > 0.0 {
-            let dpi = f64::from(scale);
-            let transform = Affine::translate((f64::from(dest.x) * dpi, f64::from(dest.y) * dpi))
+            // 绘制变换已在场景坐标生效；paint 变换只需把纹理像素映射到逻辑
+            // 目标矩形，再由当前变换缩放到物理像素。
+            let transform = Affine::translate((f64::from(dest.x), f64::from(dest.y)))
                 * Affine::scale_non_uniform(
-                    f64::from(dest.width) * dpi / f64::from(handle.width()),
-                    f64::from(dest.height) * dpi / f64::from(handle.height()),
+                    f64::from(dest.width) / f64::from(handle.width()),
+                    f64::from(dest.height) / f64::from(handle.height()),
                 );
             let sampler = vello_gpu::peniko::ImageSampler {
                 alpha: style.opacity(),
@@ -459,21 +501,21 @@ fn paint_image(
                 ),
                 sampler,
             });
-            target.fill_rect(&physical_rect(geometry, scale));
+            target.fill_rect(&logical_rect(geometry));
             target.reset_paint_transform();
         }
     } else {
         let paint = with_opacity(palette.control, style.opacity());
         if radius > 0.0 {
             target.set_paint(color(paint));
-            target.fill_path(&rounded_path(clip, radius, scale));
+            target.fill_path(&rounded_path(clip, radius));
         } else {
             fill(target, clip, paint);
         }
         target.set_paint(color(with_opacity(palette.border, style.opacity())));
-        target.set_stroke(Stroke::new(f64::from(scale)));
+        target.set_stroke(Stroke::new(1.0));
         if radius > 0.0 {
-            target.stroke_path(&rounded_path(clip, radius, scale));
+            target.stroke_path(&rounded_path(clip, radius));
         } else {
             target.stroke_rect(&clip);
         }
@@ -493,17 +535,15 @@ fn glyphs(
     target: &mut vello_gpu::Scene,
     resources: &mut vello_gpu::Resources,
     run: &TextRun,
-    translation: Point,
-    scale: f32,
 ) -> Result<(), RenderError> {
     let glyphs = run.glyphs().iter().map(|glyph| glifo::Glyph {
         id: glyph.id,
-        x: (glyph.x + translation.x) * scale,
-        y: (glyph.y + translation.y) * scale,
+        x: glyph.x,
+        y: glyph.y,
     });
     target
         .glyph_run(resources, run.font())
-        .font_size(run.font_size() * scale)
+        .font_size(run.font_size())
         .normalized_coords(run.normalized_coords())
         .atlas_cache(false)
         .fill_glyphs(glyphs)
@@ -522,12 +562,11 @@ fn fill_rounded(
     rect: KurboRect,
     paint: [u8; 4],
     style: ResolvedStyle,
-    scale: f32,
 ) {
     target.set_paint(color(with_opacity(paint, style.opacity())));
-    let radius = corner_radius(style, rect, scale);
+    let radius = corner_radius(style, rect);
     if radius > 0.0 {
-        target.fill_path(&rounded_path(rect, radius, scale));
+        target.fill_path(&rounded_path(rect, radius));
     } else {
         target.fill_rect(&rect);
     }
@@ -539,30 +578,28 @@ fn stroke_rounded(
     paint: [u8; 4],
     style: ResolvedStyle,
     width: f32,
-    scale: f32,
 ) {
     target.set_paint(color(with_opacity(paint, style.opacity())));
     target.set_stroke(Stroke::new(f64::from(width)));
-    let radius = corner_radius(style, rect, scale);
+    let radius = corner_radius(style, rect);
     if radius > 0.0 {
-        target.stroke_path(&rounded_path(rect, radius, scale));
+        target.stroke_path(&rounded_path(rect, radius));
     } else {
         target.stroke_rect(&rect);
     }
 }
 
-/// 绘制使用的逻辑圆角；胶囊圆角按物理盒较短边的一半换算回逻辑点。
-fn corner_radius(style: ResolvedStyle, rect: KurboRect, scale: f32) -> f32 {
+/// 绘制使用的逻辑圆角；胶囊圆角取逻辑盒较短边的一半。
+fn corner_radius(style: ResolvedStyle, rect: KurboRect) -> f32 {
     if style.is_radius_full() {
-        let shorter = rect.width().min(rect.height());
-        (shorter / f64::from(scale) / 2.0) as f32
+        (rect.width().min(rect.height()) / 2.0) as f32
     } else {
         style.radius()
     }
 }
 
-fn rounded_path(rect: KurboRect, radius: f32, scale: f32) -> vello_gpu::kurbo::BezPath {
-    RoundedRect::from_rect(rect, f64::from(radius) * f64::from(scale)).to_path(0.1)
+fn rounded_path(rect: KurboRect, radius: f32) -> vello_gpu::kurbo::BezPath {
+    RoundedRect::from_rect(rect, f64::from(radius)).to_path(0.1)
 }
 
 fn with_opacity(paint: [u8; 4], opacity: f32) -> [u8; 4] {
@@ -580,12 +617,12 @@ fn physical_rect(rect: Rect, scale: f32) -> KurboRect {
     )
 }
 
-fn translated_by(rect: Rect, translation: Point) -> Rect {
-    Rect::new(
-        rect.x + translation.x,
-        rect.y + translation.y,
-        rect.width,
-        rect.height,
+fn logical_rect(rect: Rect) -> KurboRect {
+    KurboRect::new(
+        f64::from(rect.x),
+        f64::from(rect.y),
+        f64::from(rect.right()),
+        f64::from(rect.bottom()),
     )
 }
 
