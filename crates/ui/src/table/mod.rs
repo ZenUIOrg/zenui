@@ -48,8 +48,10 @@ mod entry;
 mod options;
 mod render;
 
-pub use entry::{TableColumn, TableColumnWidth, TableRow, TableRowKey};
+pub use entry::{TableColumn, TableColumnPin, TableColumnWidth, TableRow, TableRowKey};
 pub use options::{TableActivate, TableOptions, TableSelection, TableSelectionChange};
+
+pub(crate) use entry::{AllTableRows, CELLS_FIELD, DISABLED_FIELD, row_text};
 
 use zenui_macro::component;
 // 组件签名在展开期被宏改写成配置根下的同名类型；这里的导入只服务源码

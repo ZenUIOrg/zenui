@@ -275,11 +275,27 @@ impl<'a> TestWindow<'a> {
 
     /// 在逻辑坐标处派发一次滚轮；`delta_y` 以滚轮齿为单位，正值为向上。
     pub fn wheel(&mut self, x: f32, y: f32, delta_y: f32) -> Result<TurnReport, TestError> {
+        self.wheel_delta(x, y, 0.0, delta_y, Modifiers::default())
+    }
+
+    /// 以完整增量与修饰键派发滚轮事件。
+    ///
+    /// 水平滚轮（`delta_x`）与 Shift+滚轮使用这个入口；`wheel` 是
+    /// `wheel_delta(x, y, 0.0, delta_y, Modifiers::default())` 的简写。
+    pub fn wheel_delta(
+        &mut self,
+        x: f32,
+        y: f32,
+        delta_x: f32,
+        delta_y: f32,
+        modifiers: Modifiers,
+    ) -> Result<TurnReport, TestError> {
         let path = self.hit_path(x, y)?;
         let mut input = zenui::view::WheelInput::new(
-            zenui::view::WheelDelta::new(0.0, delta_y),
+            zenui::view::WheelDelta::new(delta_x, delta_y),
             zenui::view::Point::new(x, y),
-        );
+        )
+        .with_modifiers(modifiers);
         if let Some(path) = path {
             input = input.with_hit_path(Some(path));
         }

@@ -8,6 +8,10 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use zenui_macro::{component, view};
 use zenui_runtime::prelude::*;
+use zenui_ui::{
+    DataGrid, DataGridOptions, DataGridSort, TableColumn, TableRow, TableRowKey, TableSelection,
+    TableStore,
+};
 
 /// Invoke/Toggle/Value/Selection 探针的共享状态。
 #[derive(Default)]
@@ -134,6 +138,51 @@ pub fn ScrollProbe() -> MountResult<MountPlan> {
                     <text aria:label="Bottom row">"Bottom row"</text>
                 </view>
             </view>
+        </view>
+    }
+}
+
+/// 数据网格探针：真实 provider 上的 Grid、TableItem、Selection、Scroll 与
+/// 排序列头的 ItemStatus。挂载时带一个初始排序和一个已选行，客户端无需驱动
+/// 输入即可读取这些已提交语义。
+#[component]
+pub fn DataGridProbe() -> MountResult<MountPlan> {
+    let store = TableStore::new(TableRow::schema());
+    for (key, name, team, score) in [
+        (0_u64, "Alpha", "Blue", "30"),
+        (1, "Beta", "Green", "10"),
+        (2, "Gamma", "Red", "20"),
+    ] {
+        store
+            .insert(TableRow::new(
+                key,
+                [name.to_owned(), team.to_owned(), score.to_owned()],
+            ))
+            .expect("insert a data grid row");
+    }
+    let columns = vec![
+        TableColumn::new("name", "Name")
+            .width(px(100.0))
+            .row_header(true)
+            .sortable(true),
+        TableColumn::new("team", "Team").width(px(90.0)),
+        TableColumn::new("score", "Score")
+            .width(px(80.0))
+            .sortable(true),
+    ];
+    view! {
+        <view role="main">
+            <DataGrid
+                store={store}
+                columns={columns}
+                selected={TableSelection::from(vec![1_u64])}
+                label="Orders"
+                options={DataGridOptions::new()
+                    .sort(DataGridSort::ascending("score"))
+                    .body_max_height(px(80.0))}
+                on_select={move |_keys: Vec<TableRowKey>| {}}
+                on_row_activate={move |_key: TableRowKey| {}}
+            />
         </view>
     }
 }

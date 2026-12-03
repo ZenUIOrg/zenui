@@ -71,6 +71,7 @@
 - [文本字段组件](reference/文本字段组件.md)：`TextField`、`PasswordInput`、`Textarea`、`NumberInput` 与 `Field` 的值模型、字段组合、密码/数字/多行策略、助记符与 UIA 映射。
 - [日历、日期范围与时间选择器](reference/日历与日期选择器.md)：`Calendar`、`RangeCalendar`、`DatePicker`、`DateRangePicker` 与 `TimePicker` 的日期/月份/范围/时间值模型、六周网格、范围预览与两次提交、时间步进、文本提交策略、locale/RTL 与 UIA Grid/Selection/ExpandCollapse/Value。
 - [基础表格](reference/表格组件.md)：`Table` 的行 Store、列宽与对齐、选择与键盘、窗口化行、吸顶表头、空/加载状态、UIA Table/Grid 与 RTL。
+- [数据网格组件](reference/数据网格组件.md)：`DataGrid` 的排序与比较器、列宽/列序调整、固定列与水平列窗口、二维导航、单元格编辑、UIA ItemStatus 与 UIA 行列计数。
 - [树组件](reference/树组件.md)：`Tree` 的前序可见行、展开/选择/勾选所有权、单选/多选与可勾选三态、延迟子节点、键盘与 typeahead、滚动显露、辅助功能映射与规模/拖拽边界。
 - [动效与绘制效果](reference/动效与绘制效果.md)：确定性时钟与帧调度、paint 过渡、overlay 进出场、阴影、绘制变换与 reduced motion。
 - [导航与折叠组件](reference/导航与折叠组件.md)：`Tabs`、`Accordion`、`Collapsible`、`SegmentedControl`、`Toolbar` 与 `Pagination` 的属性、键盘与焦点、受控值收敛、UIA 与溢出/边界。

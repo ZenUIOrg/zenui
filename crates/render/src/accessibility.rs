@@ -8,7 +8,7 @@ use std::collections::{HashMap, HashSet};
 
 use zenui_presentation::{
     NodeId, PresentationSnapshot, SnapshotAction, SnapshotActions, SnapshotAttr, SnapshotElement,
-    SnapshotNode, SnapshotOrientation, SnapshotState,
+    SnapshotNode, SnapshotOrientation, SnapshotSortDirection, SnapshotState,
 };
 use zenui_style::vocabulary::Role;
 
@@ -188,6 +188,9 @@ pub struct AccessibleNode {
     position_in_set: Option<i32>,
     size_of_set: Option<i32>,
     orientation: Option<SnapshotOrientation>,
+    sort_direction: Option<SnapshotSortDirection>,
+    column_index: Option<u32>,
+    column_count: Option<u32>,
     grid: Option<GridInfo>,
     grid_item: Option<GridItemInfo>,
     table: Option<TableInfo>,
@@ -868,6 +871,21 @@ impl AccessibleNode {
         self.orientation
     }
 
+    /// 列头声明的排序方向；未声明或未排序时为 `None`。
+    pub const fn sort_direction(&self) -> Option<SnapshotSortDirection> {
+        self.sort_direction
+    }
+
+    /// 单元格声明的零基逻辑列号；未声明时为 `None`。
+    pub const fn column_index(&self) -> Option<u32> {
+        self.column_index
+    }
+
+    /// 表格声明的总列数；未声明时为 `None`。
+    pub const fn column_count(&self) -> Option<u32> {
+        self.column_count
+    }
+
     /// 网格/表格容器的行列结构；普通节点为 `None`。
     pub const fn grid(&self) -> Option<GridInfo> {
         self.grid
@@ -1015,6 +1033,9 @@ pub fn build(
         position_in_set: None,
         size_of_set: None,
         orientation: None,
+        sort_direction: None,
+        column_index: None,
+        column_count: None,
         grid: None,
         grid_item: None,
         table: None,
@@ -1185,6 +1206,9 @@ impl TreeBuilder<'_> {
             position_in_set: None,
             size_of_set: None,
             orientation: semantics.orientation(),
+            sort_direction: semantics.sort_direction(),
+            column_index: semantics.column_index(),
+            column_count: semantics.column_count(),
             grid: None,
             grid_item: None,
             table: None,

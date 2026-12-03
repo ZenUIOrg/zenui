@@ -139,6 +139,14 @@ pub enum AttrKey {
     /// 间隔也用它让背板或 dismiss 层接收外点。它只影响指针命中与光标，
     /// 不改变绘制、层叠或辅助功能边界。
     HitTransparent,
+    /// 单元格在表格视觉顺序中的零基列号；窗口化或重排后的列直接声明
+    /// 真实列位置，未声明时结构派生按已挂载单元格从左到右计数。
+    ColumnIndex,
+    /// 表格声明的总列数；窗口化只挂载部分列时，UIA Grid/Table 的列数用它
+    /// 覆盖已挂载单元格的最大列号。
+    ColumnCount,
+    /// 列头的排序方向；`ascending` 或 `descending`，缺失表示未排序。
+    Sort,
 }
 
 /// 当前属性键登记表；顺序即迭代顺序。
@@ -179,6 +187,9 @@ pub const ATTR_KEYS: &[VocabularyEntry<AttrKey>] = &[
     VocabularyEntry::new(AttrKey::ActiveDescendant, "active-descendant"),
     VocabularyEntry::new(AttrKey::Anchor, "anchor"),
     VocabularyEntry::new(AttrKey::Modal, "modal"),
+    VocabularyEntry::new(AttrKey::ColumnIndex, "column-index"),
+    VocabularyEntry::new(AttrKey::ColumnCount, "column-count"),
+    VocabularyEntry::new(AttrKey::Sort, "sort"),
     VocabularyEntry::new(AttrKey::Open, "open"),
     VocabularyEntry::new(AttrKey::Side, "side"),
     VocabularyEntry::new(AttrKey::Align, "align"),

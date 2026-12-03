@@ -1,6 +1,8 @@
 //! 状态页面：disabled、read-only、loading 与 invalid 的静态矩阵。
 
+use zenui::model::Store;
 use zenui::prelude::*;
+use zenui::style::TextAlign;
 use zenui::ui::ListSelection;
 use zenui::ui::autocomplete::{Autocomplete, AutocompleteHandle, AutocompleteOptions};
 use zenui::ui::behavior::locale::calendar::DateRange;
@@ -9,13 +11,14 @@ use zenui::ui::combobox::{Combobox, ComboboxHandle, ComboboxOptions, ComboboxTex
 use zenui::ui::listbox::{ListEntry, ListGroup, ListOption, Listbox, ListboxOptions};
 use zenui::ui::select::{Select, SelectHandle, SelectOptions};
 use zenui::ui::{
-    ButtonOptions, Calendar, CalendarOptions, CalendarValue, DatePicker, DatePickerOptions,
-    DateRangePicker, DateRangePickerOptions, DragReorder, DragReorderOptions, Pagination,
-    PaginationOptions, RangeCalendar, RangeCalendarOptions, ReorderItem, ReorderOrder,
-    ReorderSelection, ResizableSplit, SegmentEntry, SegmentedControl, SegmentedOptions,
-    SegmentedSelection, SplitOptions, Textarea, TextareaOptions, TextareaValue, TimePicker,
-    TimePickerOptions, Toolbar, ToolbarButton, ToolbarGroup, ToolbarOptions, ToolbarToggleButton,
-    Tree, TreeNode, TreeOptions, TreeSelection,
+    ButtonOptions, Calendar, CalendarOptions, CalendarValue, DataGrid, DataGridOptions,
+    DataGridSort, DatePicker, DatePickerOptions, DateRangePicker, DateRangePickerOptions,
+    DragReorder, DragReorderOptions, Pagination, PaginationOptions, RangeCalendar,
+    RangeCalendarOptions, ReorderItem, ReorderOrder, ReorderSelection, ResizableSplit,
+    SegmentEntry, SegmentedControl, SegmentedOptions, SegmentedSelection, SplitOptions,
+    TableColumn, TableRow, TableRowKey, TableSelection, TableStore, Textarea, TextareaOptions,
+    TextareaValue, TimePicker, TimePickerOptions, Toolbar, ToolbarButton, ToolbarGroup,
+    ToolbarOptions, ToolbarToggleButton, Tree, TreeNode, TreeOptions, TreeSelection,
 };
 
 fn project_tree() -> Vec<TreeNode> {
@@ -64,6 +67,9 @@ fn evening() -> TimeOfDay {
 #[component]
 pub(crate) fn StatesPage() -> MountResult<MountPlan> {
     let today = CivilDate::from_ymd(2026, 3, 14).expect("gallery date is in range");
+    let disabled_grid = state_grid_store();
+    let read_only_grid = state_grid_store();
+    let loading_grid = state_grid_store();
     view! {
         <view role="main" class="flex-col gap-4 p-6 bg-surface">
             <text class="text-xl font-bold">"States"</text>
@@ -83,6 +89,17 @@ pub(crate) fn StatesPage() -> MountResult<MountPlan> {
                         on_input={|_next: String| {}}
                         options={TextareaOptions::new().rows(2).disabled(true)}
                     />
+                    <DataGrid
+                        store={disabled_grid}
+                        columns={state_grid_columns()}
+                        selected={TableSelection::none()}
+                        label="Disabled grid"
+                        options={DataGridOptions::new()
+                            .disabled(true)
+                            .body_max_height(px(72.0))}
+                        on_select={move |_keys: Vec<TableRowKey>| {}}
+                        on_row_activate={move |_key: TableRowKey| {}}
+                    />
                 </view>
                 <view class="flex-col gap-2 p-3 bg-surface border rounded-md">
                     <text class="text-sm font-semibold">"Read-only"</text>
@@ -97,6 +114,18 @@ pub(crate) fn StatesPage() -> MountResult<MountPlan> {
                     <view class="flex-row gap-2 items-center">
                         <text class="text-xs text-muted">"Read-only keeps focus and selection."</text>
                     </view>
+                    <DataGrid
+                        store={read_only_grid}
+                        columns={state_grid_columns()}
+                        selected={TableSelection::from(vec![TableRowKey::new(2)])}
+                        label="Read-only grid"
+                        options={DataGridOptions::new()
+                            .read_only(true)
+                            .sort(DataGridSort::ascending("score"))
+                            .body_max_height(px(72.0))}
+                        on_select={move |_keys: Vec<TableRowKey>| {}}
+                        on_row_activate={move |_key: TableRowKey| {}}
+                    />
                 </view>
                 <view class="flex-col gap-2 p-3 bg-surface border rounded-md">
                     <text class="text-sm font-semibold">"Loading"</text>
@@ -106,6 +135,17 @@ pub(crate) fn StatesPage() -> MountResult<MountPlan> {
                         <text class="text-xs text-muted">"Fetching the next page"</text>
                     </view>
                     <view role="progressbar" label="Loading progress" value="35" value-min="0" value-max="100" class="w-full bg-control rounded-full" style:height={once(px(6.0))} />
+                    <DataGrid
+                        store={loading_grid}
+                        columns={state_grid_columns()}
+                        selected={TableSelection::none()}
+                        label="Loading grid"
+                        options={DataGridOptions::new()
+                            .loading(true)
+                            .body_max_height(px(72.0))}
+                        on_select={move |_keys: Vec<TableRowKey>| {}}
+                        on_row_activate={move |_key: TableRowKey| {}}
+                    />
                 </view>
                 <view class="flex-col gap-2 p-3 bg-surface border rounded-md">
                     <text class="text-sm font-semibold">"Invalid"</text>
@@ -355,6 +395,39 @@ fn reorder_items() -> Vec<ReorderItem> {
         ReorderItem::new("review", "Review").disabled(true),
         ReorderItem::new("done", "Done"),
     ]
+}
+
+/// 状态卡片里的数据网格列：一个固定起始列、一个可调整列与一个数值列。
+fn state_grid_columns() -> Vec<TableColumn> {
+    vec![
+        TableColumn::new("name", "Name")
+            .width(px(84.0))
+            .row_header(true)
+            .sortable(true)
+            .pin_start(),
+        TableColumn::new("team", "Team")
+            .width(px(96.0))
+            .resizable(true),
+        TableColumn::new("score", "Score")
+            .width(px(56.0))
+            .align(TextAlign::End)
+            .sortable(true),
+    ]
+}
+
+/// 状态卡片的数据网格行；每张卡片使用独立 Store，互不影响。
+fn state_grid_store() -> TableStore {
+    let store = Store::new(TableRow::schema());
+    for (key, name, team, score) in [
+        (1_u64, "Ada", "Blue", "310"),
+        (2, "Grace", "Green", "86"),
+        (3, "Linus", "Red", "1248"),
+    ] {
+        store
+            .insert(TableRow::new(key, [name, team, score]))
+            .expect("state grid rows are unique");
+    }
+    store
 }
 
 fn plan_items() -> Vec<ListEntry> {

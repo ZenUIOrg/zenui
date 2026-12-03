@@ -98,6 +98,9 @@ const SEMANTIC_ATTRS: &[&str] = &[
     "active-descendant",
     "anchor",
     "modal",
+    "column-index",
+    "column-count",
+    "sort",
 ];
 
 /// `overlay` intrinsic 的数据放置键，以及注册在它们之后的通用动效/命中键。
@@ -311,6 +314,9 @@ fn data_and_semantic_attribute_keys_partition_the_registry() {
         "active-descendant",
         "anchor",
         "modal",
+        "column-index",
+        "column-count",
+        "sort",
     ];
     for entry in ATTR_KEYS {
         let name = entry.name();

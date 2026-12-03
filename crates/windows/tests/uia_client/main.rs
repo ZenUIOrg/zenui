@@ -35,16 +35,16 @@ use windows::Win32::UI::Accessibility::{
     UIA_GridItemColumnPropertyId, UIA_GridItemColumnSpanPropertyId, UIA_GridItemRowPropertyId,
     UIA_GridItemRowSpanPropertyId, UIA_GridRowCountPropertyId, UIA_HeaderItemControlTypeId,
     UIA_HelpTextPropertyId, UIA_InvokePatternId, UIA_IsDataValidForFormPropertyId,
-    UIA_IsDialogPropertyId, UIA_IsRequiredForFormPropertyId, UIA_LevelPropertyId,
-    UIA_LiveSettingPropertyId, UIA_MenuControlTypeId, UIA_MenuItemControlTypeId,
-    UIA_PaneControlTypeId, UIA_PositionInSetPropertyId, UIA_ScrollItemPatternId,
-    UIA_ScrollPatternId, UIA_ScrollPatternNoScroll, UIA_SelectionItem_ElementSelectedEventId,
-    UIA_SelectionItemIsSelectedPropertyId, UIA_SelectionItemPatternId, UIA_SelectionPatternId,
-    UIA_SizeOfSetPropertyId, UIA_TableControlTypeId, UIA_TableRowOrColumnMajorPropertyId,
-    UIA_TextPatternId, UIA_TogglePatternId, UIA_ToggleToggleStatePropertyId,
-    UIA_ToolTipControlTypeId, UIA_TreeItemControlTypeId, UIA_ValuePatternId,
-    UIA_ValueValuePropertyId, UIA_WindowControlTypeId, UIA_WindowIsModalPropertyId,
-    UIA_WindowIsTopmostPropertyId,
+    UIA_IsDialogPropertyId, UIA_IsRequiredForFormPropertyId, UIA_ItemStatusPropertyId,
+    UIA_LevelPropertyId, UIA_LiveSettingPropertyId, UIA_MenuControlTypeId,
+    UIA_MenuItemControlTypeId, UIA_PaneControlTypeId, UIA_PositionInSetPropertyId,
+    UIA_ScrollItemPatternId, UIA_ScrollPatternId, UIA_ScrollPatternNoScroll,
+    UIA_SelectionItem_ElementSelectedEventId, UIA_SelectionItemIsSelectedPropertyId,
+    UIA_SelectionItemPatternId, UIA_SelectionPatternId, UIA_SizeOfSetPropertyId,
+    UIA_TableControlTypeId, UIA_TableRowOrColumnMajorPropertyId, UIA_TextPatternId,
+    UIA_TogglePatternId, UIA_ToggleToggleStatePropertyId, UIA_ToolTipControlTypeId,
+    UIA_TreeItemControlTypeId, UIA_ValuePatternId, UIA_ValueValuePropertyId,
+    UIA_WindowControlTypeId, UIA_WindowIsModalPropertyId, UIA_WindowIsTopmostPropertyId,
 };
 use windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow;
 use windows::core::BSTR;
@@ -58,7 +58,10 @@ use harness::{
     current_is_offscreen, current_rect, i32_property, name, native_client_rect, pattern,
     runtime_id, serial_guard,
 };
-use probes::{EventState, EventsProbe, MultilineProbe, PatternState, PatternsProbe, ScrollProbe};
+use probes::{
+    DataGridProbe, EventState, EventsProbe, MultilineProbe, PatternState, PatternsProbe,
+    ScrollProbe,
+};
 
 fn leak<T>(value: T) -> &'static T {
     Box::leak(Box::new(value))
@@ -1033,5 +1036,79 @@ fn a_uia_client_observes_structure_property_and_selection_events() {
     assert!(
         unsafe { ephemeral.CurrentName() }.is_err(),
         "a removed node reports an unavailable element, not stale data"
+    );
+}
+
+#[test]
+fn a_uia_client_reads_the_data_grid_advanced_semantics() {
+    let _serial = serial_guard();
+    let harness = UiaHarness::open(move |runtime| {
+        runtime
+            .declare_windows(|catalog| {
+                catalog.window(
+                    WindowSpec::new(MAIN)
+                        .primary()
+                        .titled("ZenUI DataGrid")
+                        .sized(480, 320),
+                    move |_| view! { <DataGridProbe /> },
+                )?;
+                Ok(())
+            })
+            .expect("declare the data grid window");
+        runtime.show(MAIN).expect("show the data grid window");
+    });
+
+    let grid = harness.find_named("Orders");
+    assert_eq!(control_type(&grid), UIA_TableControlTypeId.0);
+    assert_eq!(
+        i32_property(&grid, UIA_GridRowCountPropertyId),
+        4,
+        "one header row plus three data rows"
+    );
+    assert_eq!(i32_property(&grid, UIA_GridColumnCountPropertyId), 3);
+
+    let score = harness.find_named("Score");
+    assert_eq!(control_type(&score), UIA_HeaderItemControlTypeId.0);
+    assert_eq!(i32_property(&score, UIA_GridItemColumnPropertyId), 2);
+    assert_eq!(
+        bstr_property(&score, UIA_ItemStatusPropertyId),
+        "Ascending",
+        "the sorted header publishes its direction as ItemStatus"
+    );
+
+    let cell = harness.find_named("Blue");
+    assert_eq!(control_type(&cell), UIA_DataItemControlTypeId.0);
+    assert_eq!(i32_property(&cell, UIA_GridItemColumnPropertyId), 1);
+
+    let body = harness.find_named("Orders rows");
+    let scroll: IUIAutomationScrollPattern =
+        pattern(&body, UIA_ScrollPatternId).expect("the body exposes Scroll");
+    assert!(
+        unsafe { scroll.CurrentVerticallyScrollable() }
+            .expect("read vertically scrollable")
+            .as_bool()
+    );
+
+    let items = harness.find_all_control_type(UIA_DataItemControlTypeId.0);
+    assert!(
+        items
+            .iter()
+            .any(|item| bool_property(item, UIA_SelectionItemIsSelectedPropertyId)),
+        "the selected row exposes SelectionItem state"
+    );
+    let selection_container = harness
+        .descendants()
+        .into_iter()
+        .find(|element| {
+            pattern::<IUIAutomationSelectionPattern>(element, UIA_SelectionPatternId).is_ok()
+        })
+        .expect("the body content exposes Selection");
+    let selection: IUIAutomationSelectionPattern =
+        pattern(&selection_container, UIA_SelectionPatternId).expect("selection pattern");
+    assert!(
+        !unsafe { selection.CurrentCanSelectMultiple() }
+            .expect("read CanSelectMultiple")
+            .as_bool(),
+        "the grid is single-select by default"
     );
 }

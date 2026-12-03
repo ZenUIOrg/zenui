@@ -54,7 +54,8 @@ fn a_click_updates_the_window() -> Result<(), zenui_test::TestError> {
 - `click_at(x, y)`：用当前场景做命中测试，再派发 pointerdown + press + pointerup；click 由 runtime 合成，坐标是逻辑像素。
 - `pointer_down(x, y)` / `pointer_move(x, y)` / `pointer_up(x, y)` / `pointer_cancel(x, y)` / `pointer_leave(x, y)`：鼠标指针注入；命中路径由当前场景计算，没有命中时路径为空。
 - `pointer_down_as(pointer_type, pointer_id, x, y)` 等：指定 `PointerType::Mouse`/`Pen`/`Touch` 与指针 id，验证多指或笔输入；同一 id 的 down→up 共享捕获序列。
-- `wheel(x, y, delta_y)`：在逻辑坐标处派发滚轮事件，`delta_y` 以滚轮齿计。
+- `wheel(x, y, delta_y)`：在逻辑坐标处派发滚轮事件，`delta_y` 以滚轮齿计；等价于 `wheel_delta(x, y, 0.0, delta_y, Modifiers::default())`。
+- `wheel_delta(x, y, delta_x, delta_y, modifiers)`：带水平增量与修饰键的滚轮；水平滚轮与 Shift+滚轮使用这个入口。`DataGrid` 的列窗口推进就读取 `delta_x` 或 Shift 下的 `delta_y`。
 - `type_text(label, text)`：向文本输入插入一段文本，每次调用恰好一次 `on:input`。
 - `select(label, start, end)`：设置字符 selection，不派发事件。
 - `key(key, modifiers)`：发给当前焦点节点；窗口没有焦点时发给窗口根。
