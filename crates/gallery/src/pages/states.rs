@@ -7,9 +7,11 @@ use zenui::ui::listbox::{ListEntry, ListGroup, ListOption, Listbox, ListboxOptio
 use zenui::ui::select::{Select, SelectHandle, SelectOptions};
 use zenui::ui::{
     ButtonOptions, Calendar, CalendarOptions, CalendarValue, DatePicker, DatePickerOptions,
-    Pagination, PaginationOptions, SegmentEntry, SegmentedControl, SegmentedOptions,
-    SegmentedSelection, Textarea, TextareaOptions, TextareaValue, Toolbar, ToolbarButton,
-    ToolbarGroup, ToolbarOptions, ToolbarToggleButton, Tree, TreeNode, TreeOptions, TreeSelection,
+    DragReorder, DragReorderOptions, Pagination, PaginationOptions, ReorderItem, ReorderOrder,
+    ReorderSelection, ResizableSplit, SegmentEntry, SegmentedControl, SegmentedOptions,
+    SegmentedSelection, SplitOptions, Textarea, TextareaOptions, TextareaValue, Toolbar,
+    ToolbarButton, ToolbarGroup, ToolbarOptions, ToolbarToggleButton, Tree, TreeNode, TreeOptions,
+    TreeSelection,
 };
 
 fn project_tree() -> Vec<TreeNode> {
@@ -166,6 +168,27 @@ pub(crate) fn StatesPage() -> MountResult<MountPlan> {
                             options={PaginationOptions::default()}
                         />
                     </view>
+                    <view class="flex-1 flex-col gap-2 p-3 bg-surface border rounded-md">
+                        <text class="text-sm font-semibold">"Resizable and reorder"</text>
+                        <ResizableSplit
+                            label="Editor split"
+                            ratio={0.4}
+                            start={|| view! { <view class="p-2 bg-control rounded-sm"><text class="text-xs">"Start"</text></view> }}
+                            end={|| view! { <view class="p-2 bg-surface"><text class="text-xs">"End"</text></view> }}
+                            on_change={|_ratio: f32| {}}
+                            on_change_end={|_ratio: f32| {}}
+                            options={SplitOptions::new().height(px(64.0))}
+                        />
+                        <DragReorder
+                            items={reorder_items()}
+                            order={ReorderOrder::from(vec!["review", "draft", "done"])}
+                            selected={ReorderSelection::from("draft")}
+                            label="Workflow steps"
+                            on_reorder={|_order: Vec<String>| {}}
+                            on_select={|_key: Option<String>| {}}
+                            options={DragReorderOptions::new().row_height(20.0)}
+                        />
+                    </view>
                 </view>
                 <view class="flex-col gap-2 p-3 bg-surface border rounded-md">
                     <text class="text-sm font-semibold">"Select and listbox"</text>
@@ -208,6 +231,14 @@ pub(crate) fn StatesPage() -> MountResult<MountPlan> {
             </view>
         </view>
     }
+}
+
+fn reorder_items() -> Vec<ReorderItem> {
+    vec![
+        ReorderItem::new("draft", "Draft"),
+        ReorderItem::new("review", "Review").disabled(true),
+        ReorderItem::new("done", "Done"),
+    ]
 }
 
 fn plan_items() -> Vec<ListEntry> {

@@ -9,10 +9,12 @@
 mod action;
 mod calendar;
 mod dialog;
+mod drag_reorder;
 mod feedback;
 mod menu;
 mod navigation;
 mod popover_toast;
+mod resizable_split;
 mod scroll;
 mod select_listbox;
 mod selection_controls;

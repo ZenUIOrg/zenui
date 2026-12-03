@@ -23,6 +23,7 @@ mod control;
 mod date_picker;
 mod dialog;
 mod disclosure;
+mod drag_reorder;
 mod feedback;
 mod field;
 pub mod listbox;
@@ -31,6 +32,7 @@ mod number_input;
 mod pagination;
 mod props;
 mod radio;
+mod resizable_split;
 mod scroll_view;
 mod segmented;
 pub mod select;
@@ -74,6 +76,10 @@ pub use disclosure::{
     Accordion, AccordionExpansion, AccordionHandler, AccordionItem, AccordionOptions,
     AccordionPolicy, Collapsible, CollapsibleHandler, CollapsibleOpen, CollapsibleOptions,
 };
+pub use drag_reorder::{
+    DragReorder, DragReorderOptions, ReorderHandler, ReorderItem, ReorderOrder, ReorderSelection,
+    ReorderSelectionHandler,
+};
 pub use feedback::{
     Avatar, AvatarFit, AvatarOptions, AvatarSize, Badge, BadgeContent, BadgeOptions, BadgeTone,
     CountProp, NumberProp, Progress, ProgressOptions, ProgressSize, ProgressTone, ProgressValue,
@@ -92,6 +98,9 @@ pub use menu::{
 pub use number_input::{NumberInput, NumberInputHandler, NumberInputInitial, NumberInputOptions};
 pub use pagination::{Pagination, PaginationCurrent, PaginationHandler, PaginationOptions};
 pub use radio::{RadioGroup, RadioGroupConfig, RadioItem, RadioSelection};
+pub use resizable_split::{
+    ResizableSplit, SplitHandler, SplitOptions, SplitOrientation, SplitRatio,
+};
 pub use scroll_view::{ScrollView, ScrollViewAxes, ScrollViewOptions, ScrollViewScrollbar};
 pub use segmented::{
     SegmentEntry, SegmentedChange, SegmentedControl, SegmentedOptions, SegmentedSelection,
