@@ -67,9 +67,29 @@ pub(crate) fn content(inner: &Rc<ListboxInner>) -> Vec<PlanNode> {
         .collect()
 }
 
-/// 列表面板的 class 声明；Select 复用它构造 overlay 根。
+/// 列表面板的 class 声明；Select 与 Combobox 复用它构造 overlay 根。
 pub(crate) fn panel_styles() -> &'static [StyleDeclaration] {
     PANEL_STYLES.as_slice()
+}
+
+/// 选项行的 class 声明；组合框的弹层行复用同一套 token。
+pub(crate) fn row_styles() -> &'static [StyleDeclaration] {
+    ROW_STYLES.as_slice()
+}
+
+/// 空列表与加载提示的 class 声明。
+pub(crate) fn status_styles() -> &'static [StyleDeclaration] {
+    EMPTY_STYLES.as_slice()
+}
+
+/// 组标签节点；组合框与独立列表共用同一渲染。
+pub(crate) fn group_label_node(label: &str) -> PlanNode {
+    group_label(label)
+}
+
+/// 分隔线节点；组合框与独立列表共用同一渲染。
+pub(crate) fn separator_node() -> PlanNode {
+    separator()
 }
 
 /// 行的最大高度；超出后列表元素自身滚动。

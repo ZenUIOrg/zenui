@@ -98,13 +98,15 @@ pub(crate) struct ListboxInner {
     hooks: RefCell<Hooks>,
 }
 
-struct Built {
-    options: Vec<OptionSlot>,
-    render: Vec<RenderEntry>,
-    keys: HashMap<String, usize>,
+/// 扁平化后的列表描述；listbox 与 combobox 共用同一套校验与顺序。
+pub(crate) struct Built {
+    pub(crate) options: Vec<OptionSlot>,
+    pub(crate) render: Vec<RenderEntry>,
+    pub(crate) keys: HashMap<String, usize>,
 }
 
-fn build(entries: &[ListEntry]) -> Result<Built, MountError> {
+/// 把项描述扁平化为稳定键、选项槽与呈现项。
+pub(crate) fn build(entries: &[ListEntry]) -> Result<Built, MountError> {
     let mut built = Built {
         options: Vec::new(),
         render: Vec::new(),

@@ -37,7 +37,10 @@ pub use entry::{ListEntry, ListGroup, ListOption};
 pub use options::{ListSelection, ListSelectionChange, ListboxOptions};
 
 pub(crate) use controller::{Hooks, ListboxInner};
-pub(crate) use render::{content, list_attrs, max_height, panel_styles};
+pub(crate) use render::{
+    content, group_label_node, list_attrs, max_height, panel_styles, row_styles, separator_node,
+    status_styles,
+};
 
 use zenui_macro::component;
 // 组件签名在展开期被宏改写成配置根下的同名类型；这里的导入只服务源码

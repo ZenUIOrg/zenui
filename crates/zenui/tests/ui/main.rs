@@ -8,6 +8,7 @@
 
 mod action;
 mod calendar;
+mod combobox_autocomplete;
 mod dialog;
 mod drag_reorder;
 mod feedback;
