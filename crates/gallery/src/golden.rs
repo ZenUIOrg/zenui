@@ -1233,6 +1233,6 @@ mod tests {
         let headers: Vec<String> = all_cells().iter().map(|cell| cell.header()).collect();
         let unique: std::collections::BTreeSet<&String> = headers.iter().collect();
         assert_eq!(unique.len(), headers.len());
-        assert_eq!(headers.len(), 88);
+        assert_eq!(headers.len(), 94);
     }
 }

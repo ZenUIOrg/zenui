@@ -12,6 +12,7 @@ mod scene;
 mod scroll_view;
 mod select_listbox;
 mod selection_controls;
+mod sheet;
 mod slider;
 mod table;
 mod text_fields;

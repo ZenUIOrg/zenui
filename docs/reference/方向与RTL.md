@@ -73,6 +73,8 @@ assert_eq!(
 
 翻转、交叉轴 shift、视口 clamp 与最终 `ResolvedPlacement` 属于 overlay 放置本身；本页只定义逻辑 side/align 到物理边的映射。
 
+边缘面板的 `Start`/`End` 使用同一套逻辑边语义，但由框架内的行布局解析，而不是锚点放置：`End` 在 LTR 靠右、在 RTL 靠左，`slide-from="end"` 也从对应的物理侧滑入。`Left`/`Right`/`Top`/`Bottom` 是物理边，两种方向下指向同一侧。
+
 ## 方向性图标
 
 只有显式声明 `mirror-rtl` 的元素在 RTL 中镜像，普通图形、文字与容器不镜像。场景把该标记解析为 `ResolvedStyle::mirrored()`：LTR 为 `false`，RTL 为 `true`。标记不改变布局、测量、命中或文本 run；`icon` 叶节点据此围绕内容盒水平中线翻转路径点与曲线控制点。方向性内建字形是 `chevron-left` 与 `chevron-right`；组件按语义决定是否添加标记，镜像不按字形名称自动推断。图标集、自定义注册与辅助功能语义见[图标](图标.md)。
@@ -84,6 +86,7 @@ assert_eq!(
 - `crates/render/tests/scene/images.rs`：`object-start`/`object-end` 在 LTR/RTL 中落到相反物理边，`object-left`/`object-right` 不翻转。
 - `crates/render/src/scene/placement.rs`：逻辑 side/align 的单元测试。
 - `crates/test/tests/test_host/scene.rs`：测试宿主切换方向后场景与滚动条镜像。
+- `crates/test/tests/test_host/sheet.rs` 与 `crates/render/tests/scene/motion.rs`：Sheet/Drawer 的逻辑边贴靠与 `slide-from` 滑动方向在 LTR/RTL 下解析到相反物理侧。
 - `crates/windows/src/host/tests/preferences.rs`：语言 ID 到方向的映射，注入方向的隐藏宿主场景与运行时切换。
 - `crates/render/examples/rtl_gallery.rs` 打印同一 gallery 的 LTR/RTL 几何；`crates/render/examples/icon_gallery.rs` 打印全部图标在两种方向下的放置与镜像标记；`crates/windows/examples/rtl_todo.rs` 在真实宿主以 RTL 运行共享 Todo 组件树。
 

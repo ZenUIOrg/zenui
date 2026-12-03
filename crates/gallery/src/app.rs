@@ -4,7 +4,7 @@ use zenui::prelude::*;
 
 use crate::pages::{
     ActionsPage, DataPageHost, DisplayPage, FeedbackPage, FormsPage, HighContrastPage,
-    NavigationPage, OverlaysPage, Page, RtlPage, StatesPage, TextScalePage, ThemesPage,
+    NavigationPage, OverlaysPage, Page, PanelsPage, RtlPage, StatesPage, TextScalePage, ThemesPage,
 };
 
 /// 可见 gallery 的窗口目录键。
@@ -74,6 +74,12 @@ pub fn GalleryApp(window: WindowCtx) -> MountResult<MountPlan> {
                     pressed={memo(move || page.get() == Page::Overlays)}
                     on:click={move || page.set(Page::Overlays)}
                 >"Overlays"</button>
+                <button
+                    class="w-full text-start px-3 py-2 rounded-md bg-control aria-pressed:bg-accent aria-pressed:text-inverse"
+                    label="Panels page"
+                    pressed={memo(move || page.get() == Page::Panels)}
+                    on:click={move || page.set(Page::Panels)}
+                >"Panels"</button>
                 <button
                     class="w-full text-start px-3 py-2 rounded-md bg-control aria-pressed:bg-accent aria-pressed:text-inverse"
                     label="Navigation page"
@@ -149,6 +155,7 @@ fn PageBody(page: Signal<Page>) -> MountResult<MountPlan> {
     let actions = memo(move || page.get() == Page::Actions);
     let forms = memo(move || page.get() == Page::Forms);
     let overlays = memo(move || page.get() == Page::Overlays);
+    let panels = memo(move || page.get() == Page::Panels);
     let navigation = memo(move || page.get() == Page::Navigation);
     let feedback = memo(move || page.get() == Page::Feedback);
     let display = memo(move || page.get() == Page::Display);
@@ -162,6 +169,7 @@ fn PageBody(page: Signal<Page>) -> MountResult<MountPlan> {
         <Show when={actions} fallback={move || view! {
             <Show when={forms} fallback={move || view! {
                 <Show when={overlays} fallback={move || view! {
+                    <Show when={panels} fallback={move || view! {
                     <Show when={navigation} fallback={move || view! {
                         <Show when={feedback} fallback={move || view! {
                             <Show when={display} fallback={move || view! {
@@ -192,8 +200,11 @@ fn PageBody(page: Signal<Page>) -> MountResult<MountPlan> {
                         }}>
                             <FeedbackPage />
                         </Show>
+                        }}>
+                            <NavigationPage />
+                        </Show>
                     }}>
-                        <NavigationPage />
+                        <PanelsPage />
                     </Show>
                 }}>
                     <OverlaysPage />

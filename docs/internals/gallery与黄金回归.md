@@ -2,7 +2,7 @@
 
 本页是 `zenui-gallery` 验证应用、确定性离屏绘制记录矩阵、黄金更新策略与证据边界的 canonical home。页面与绘制记录的实现位于 `crates/gallery/`；测试层预算与执行规则见[测试架构](测试架构.md)，主题与 token 语义见[设计 token 与主题](token与主题.md)。
 
-`zenui-gallery` 不属于公共 SDK 面，也不发布。它把 intrinsic 控件、主题、方向、文本缩放与状态组合成十二个页面，离屏与可见 gallery 挂载同一份组件实现。
+`zenui-gallery` 不属于公共 SDK 面，也不发布。它把 intrinsic 控件、主题、方向、文本缩放与状态组合成十三个页面，离屏与可见 gallery 挂载同一份组件实现。
 
 ## 页面
 
@@ -11,6 +11,7 @@
 | actions | accent/中性/危险/选中/禁用/loading 按钮、图标动作、access key、表单提交 |
 | forms | 字段标签与 `labelled-by`、值、required/invalid、禁用/只读、password、`Textarea` 组件行、复选框与提交 |
 | overlays | 锚定菜单、tooltip、打开的 `Dialog` 与从对话框内打开的 `AlertDialog`；模态背景 inert、Tab 陷阱与确认/取消在页面单元测试与组件测试中验证 |
+| panels | 打开的模态 `Sheet` 与左侧非模态 `Drawer`；边缘锚定、滑入起始帧、焦点与页面交互在组件与公共测试宿主中验证 |
 | navigation | 面包屑、标签条、列表侧栏、菜单与工具栏 |
 | feedback | status/alert 实时区域、toast 视觉栈、进度、loading 与空状态 |
 | display | 排版阶梯、token 色块、阴影/圆角卡片、17 个内建图标、图像 fit/对齐、边框/焦点环、绘制变换与组件层 `Label` |
@@ -53,7 +54,7 @@ cargo run -p zenui-gallery --locked --bin zenui-gallery
 | forms | light/100 下聚焦 `Email` 字段，覆盖 caret 与焦点几何 |
 | overlays | light/100 下点击对话框内的 `Delete file`，覆盖嵌套 `AlertDialog` 的破坏性强调与堆叠模态层 |
 
-因此矩阵共 88 个单元。方向、文本缩放与交互瞬态只扩展对应页面，不把全部组合相乘。交互单元按固定顺序应用：focus、click，再读取悬停/按下路径。
+因此矩阵共 94 个单元。方向、文本缩放与交互瞬态只扩展对应页面，不把全部组合相乘。交互单元按固定顺序应用：focus、click，再读取悬停/按下路径。
 
 ## 量化与容忍策略
 

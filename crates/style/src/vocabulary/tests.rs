@@ -100,7 +100,7 @@ const SEMANTIC_ATTRS: &[&str] = &[
     "modal",
 ];
 
-/// `overlay` intrinsic 的数据放置键。
+/// `overlay` intrinsic 的数据放置键，以及注册在它们之后的通用动效/命中键。
 const OVERLAY_ATTRS: &[&str] = &[
     "open",
     "side",
@@ -110,6 +110,8 @@ const OVERLAY_ATTRS: &[&str] = &[
     "anchor-x",
     "anchor-y",
     "frame",
+    "slide-from",
+    "hit-transparent",
 ];
 
 /// `view!` 当前登记的事件名，按登记表顺序。
@@ -283,6 +285,8 @@ fn data_and_semantic_attribute_keys_partition_the_registry() {
         "anchor-x",
         "anchor-y",
         "frame",
+        "slide-from",
+        "hit-transparent",
     ];
     let semantic = [
         "role",

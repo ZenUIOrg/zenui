@@ -29,6 +29,7 @@ use crate::text::TextContext;
 
 use super::display_text;
 use super::interaction::{InteractionPaths, SceneEnv, hovered_path_contains, press_path_contains};
+use super::motion::SlideSide;
 use super::retained::NodeMeta;
 use super::style::{ElementState, Intrinsic, ResolvedStyle, SizeContext, resolve_style};
 
@@ -50,6 +51,8 @@ const SUPPORTED_ATTRS: &[&str] = &[
     "max-length",
     "tab-index",
     "access-key",
+    "slide-from",
+    "hit-transparent",
 ];
 
 /// 只有 `overlay` intrinsic 接受的数据属性；放置键落在快照属性列表里。
@@ -85,6 +88,10 @@ pub(super) struct ElementLayout {
     pub(super) cursor: Option<Cursor>,
     /// 元素是否是禁用时显示 `not-allowed` 的交互控件。
     pub(super) cursor_control: bool,
+    /// `slide-from` 的解析结果；没有声明时为 `None`。
+    pub(super) slide: Option<SlideSide>,
+    /// `hit-transparent`：元素矩形不参与指针命中，子元素仍然命中。
+    pub(super) hit_transparent: bool,
 }
 
 /// 解析一个元素；`top_level` 决定合成根下的元素是否占满交叉轴。
@@ -220,6 +227,37 @@ pub(super) fn element_layout(
     let icon = (intrinsic == Intrinsic::Icon)
         .then(|| resolve_icon(element, env))
         .transpose()?;
+    let slide = match element.attr("slide-from") {
+        Some(attr) => {
+            let text = attr
+                .as_text()
+                .ok_or_else(|| SceneError::InvalidAttributeValue {
+                    node: element.id(),
+                    name: "slide-from",
+                    reason: String::from("expected text"),
+                })?;
+            Some(
+                SlideSide::parse(text).ok_or_else(|| SceneError::InvalidAttributeValue {
+                    node: element.id(),
+                    name: "slide-from",
+                    reason: format!(
+                        "expected start, end, left, right, top or bottom, found {text:?}"
+                    ),
+                })?,
+            )
+        }
+        None => None,
+    };
+    let hit_transparent = match element.attr("hit-transparent") {
+        Some(attr) => attr
+            .as_bool()
+            .ok_or_else(|| SceneError::InvalidAttributeValue {
+                node: element.id(),
+                name: "hit-transparent",
+                reason: String::from("expected a bool"),
+            })?,
+        None => false,
+    };
     Ok(ElementLayout {
         intrinsic,
         style,
@@ -229,6 +267,8 @@ pub(super) fn element_layout(
         image,
         cursor,
         cursor_control,
+        slide,
+        hit_transparent,
     })
 }
 
@@ -415,6 +455,8 @@ impl<'a> Builder<'a> {
                 image: layout.image,
                 cursor: layout.cursor,
                 cursor_control: layout.cursor_control,
+                slide: layout.slide,
+                hit_transparent: layout.hit_transparent,
                 child_keys: element.children().map(SnapshotNode::key).collect(),
                 size_context: size,
             },
@@ -476,6 +518,8 @@ impl<'a> Builder<'a> {
                 image: None,
                 cursor: None,
                 cursor_control: false,
+                slide: None,
+                hit_transparent: false,
                 child_keys: Vec::new(),
                 size_context: SizeContext::viewport(self.viewport.width(), self.viewport.height()),
             },

@@ -1493,7 +1493,9 @@ impl SnapshotSemantics {
             | AttrKey::Collision
             | AttrKey::AnchorX
             | AttrKey::AnchorY
-            | AttrKey::Frame => {}
+            | AttrKey::Frame
+            | AttrKey::SlideFrom
+            | AttrKey::HitTransparent => {}
         }
     }
 

@@ -1386,3 +1386,101 @@ fn arrows_are_absent_without_a_visible_anchor_or_valid_size() {
     assert!(visible.overlay_arrow(node(3), -1.0).is_none());
     assert!(visible.overlay_arrow(node(3), 0.0).is_some());
 }
+
+#[test]
+fn a_hit_transparent_window_frame_leaves_page_content_hittable() {
+    let frame = |hit_transparent: bool| {
+        let mut attrs = vec![text_attr("frame", "window")];
+        if hit_transparent {
+            attrs.push(bool_attr("hit-transparent", true));
+        }
+        snapshot(vec![page(
+            2,
+            "trigger",
+            Vec::new(),
+            vec![
+                element(
+                    6,
+                    "view",
+                    "surface",
+                    "",
+                    vec![width(400.0), height(300.0)],
+                    Vec::new(),
+                    Vec::new(),
+                ),
+                element(
+                    3,
+                    "overlay",
+                    "frame",
+                    "relative",
+                    Vec::new(),
+                    attrs,
+                    vec![element(
+                        4,
+                        "view",
+                        "panel",
+                        "absolute top-0 bottom-0 right-0",
+                        vec![width(100.0), height(300.0)],
+                        Vec::new(),
+                        Vec::new(),
+                    )],
+                ),
+            ],
+        )])
+    };
+    let opaque = build(&frame(false));
+    assert_eq!(
+        hit_slot(&opaque, Point::new(50.0, 50.0)),
+        Some(3),
+        "the window frame is a hit target by default"
+    );
+    assert_eq!(hit_slot(&opaque, Point::new(350.0, 50.0)), Some(4));
+
+    let transparent = build(&frame(true));
+    assert_eq!(
+        hit_slot(&transparent, Point::new(50.0, 50.0)),
+        Some(6),
+        "the transparent frame falls through to the page content"
+    );
+    assert_eq!(
+        hit_slot(&transparent, Point::new(350.0, 50.0)),
+        Some(4),
+        "the panel subtree still hits"
+    );
+    assert!(
+        transparent
+            .node(node(3))
+            .expect("the frame stays painted")
+            .hit_transparent()
+    );
+}
+
+#[test]
+fn hit_transparent_requires_a_bool() {
+    let snapshot = snapshot(vec![page(
+        2,
+        "trigger",
+        Vec::new(),
+        vec![element(
+            3,
+            "overlay",
+            "frame",
+            "relative",
+            Vec::new(),
+            vec![
+                text_attr("frame", "window"),
+                text_attr("hit-transparent", "yes"),
+            ],
+            vec![panel(4, 10.0, 10.0)],
+        )],
+    )]);
+    let error = Scene::build(&snapshot, viewport()).expect_err("a text hit-transparent");
+    assert!(
+        matches!(
+            error,
+            SceneError::InvalidAttributeValue { node, name, .. }
+                if node == self::node(3) && name == "hit-transparent"
+        ),
+        "unexpected error: {error:?}"
+    );
+}

@@ -129,6 +129,8 @@ pub struct SceneElement {
     /// 不属于任何词；截断后的隐藏后缀不产生词。非文本输入或空值时为 `None`。
     word_ranges: Option<Box<[(usize, usize)]>>,
     placement: Option<ResolvedPlacement>,
+    /// 元素矩形不参与指针命中；子元素仍然正常命中。
+    hit_transparent: bool,
     icon: Option<IconElement>,
     image: Option<ImageElement>,
     /// 绘制变换、阴影与外轮廓之后的保守可视范围（场景坐标）。
@@ -221,6 +223,14 @@ impl SceneElement {
 
     pub(super) const fn set_placement(&mut self, placement: ResolvedPlacement) {
         self.placement = Some(placement);
+    }
+
+    /// 元素是否只让子树参与指针命中；`hit-transparent` 的已提交结果。
+    ///
+    /// 为 `true` 时元素自身的矩形不是命中目标，指针继续查找更早绘制的
+    /// 内容；子元素仍然正常命中。绘制、层叠与辅助功能边界不受影响。
+    pub const fn hit_transparent(&self) -> bool {
+        self.hit_transparent
     }
 
     /// 该元素在快照中是否 disabled。
@@ -1278,7 +1288,11 @@ impl Scene {
             .iter()
             .rev()
             .map(|index| &self.elements[*index as usize])
-            .find(|element| element.rect.contains(point) && element.clip.contains(point))
+            .find(|element| {
+                !element.hit_transparent
+                    && element.rect.contains(point)
+                    && element.clip.contains(point)
+            })
             .map(SceneElement::id)
     }
 
