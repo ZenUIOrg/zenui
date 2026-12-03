@@ -518,8 +518,12 @@ _Avoid_: UIA command (when meaning the Node payload), native click
 _Avoid_: accessibility notification (when meaning transient UI changes), screen reader message
 
 **In-window dialog**:
-`role="dialog"` 或 `role="alertdialog"` 的窗口内 overlay；没有独立 HWND，控制类型保持 `Pane`，`IsDialog=true`。`modal={true}` 时它是焦点作用域的模态根，UIA `WindowPattern` 报告 `IsModal`、`IsTopmost` 与 `WindowInteractionState`；`Close`/`SetVisualState` 没有已提交契约。出现与消失投递 WindowOpened/WindowClosed，模态变化投递 WindowIsModal 属性事件。
+`role="dialog"` 或 `role="alertdialog"` 的窗口内 overlay；没有独立 HWND，控制类型保持 `Pane`，`IsDialog=true`。`modal={true}` 时它是焦点作用域的模态根，UIA `WindowPattern` 报告 `IsModal`、`IsTopmost` 与 `WindowInteractionState`；`Close`/`SetVisualState` 没有已提交契约。出现与消失投递 WindowOpened/WindowClosed，模态变化投递 WindowIsModal 属性事件。组件层的 `Dialog`/`AlertDialog` 用 `frame="window"` 的 overlay 框架承载背板与居中面板，因此对话框的 UIA 边界是窗口客户区（[对话框组件](docs/reference/对话框组件.md)）。
 _Avoid_: modal HWND, native dialog window
+
+**Dialog controller**:
+`zenui::ui::DialogController`：一次对话框挂载与 C05 弹层栈之间的共享适配句柄。它持有打开信号、受控提案、关闭回调与 dismiss 策略，把 `Open`/`Close` 阶段落到框架的 `open` 属性；焦点陷阱与恢复交给 B07，组件不实现第二套作用域。`Dialog` 与 `AlertDialog` 共用同一控制器类型（[对话框组件](docs/reference/对话框组件.md)）。
+_Avoid_: modal manager, global dialog stack
 
 **In-window menu**:
 `role="menu"`/`role="menuitem"` 的窗口内 overlay；Menu 与 MenuItem 控制类型、SelectionItem/Invoke/ExpandCollapse/Toggle 由已提交 `selected`、`expanded`、`checked` 与动作派生，出现/消失投递 MenuOpened/MenuClosed。它不是原生 `MenuSpec` 菜单栏、上下文菜单或托盘菜单。

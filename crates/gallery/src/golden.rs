@@ -98,13 +98,15 @@ pub struct Cell {
     pub pressed: Option<&'static str>,
     /// 获得焦点的节点 `label`；只用于代表性交互单元。
     pub focus: Option<&'static str>,
+    /// 挂载后点击的节点 `label`；只用于代表性交互单元。
+    pub click: Option<&'static str>,
 }
 
 impl Cell {
     /// 单元头文本；字段顺序固定。
     pub fn header(self) -> String {
         format!(
-            "cell page={} theme={} scale={} direction={} text-scale={} hover={} pressed={} focus={}",
+            "cell page={} theme={} scale={} direction={} text-scale={} hover={} pressed={} focus={} click={}",
             self.page.name(),
             self.theme.name(),
             self.window_scale_percent,
@@ -113,6 +115,7 @@ impl Cell {
             option(self.hover),
             option(self.pressed),
             option(self.focus),
+            option(self.click),
         )
     }
 }
@@ -131,6 +134,7 @@ pub fn cells(page: Page) -> Vec<Cell> {
                 hover: None,
                 pressed: None,
                 focus: None,
+                click: None,
             });
         }
     }
@@ -147,6 +151,7 @@ pub fn cells(page: Page) -> Vec<Cell> {
                         hover: None,
                         pressed: None,
                         focus: None,
+                        click: None,
                     });
                 }
             }
@@ -163,6 +168,7 @@ pub fn cells(page: Page) -> Vec<Cell> {
                         hover: None,
                         pressed: None,
                         focus: None,
+                        click: None,
                     });
                 }
             }
@@ -177,6 +183,7 @@ pub fn cells(page: Page) -> Vec<Cell> {
                 hover: Some("Secondary action"),
                 pressed: None,
                 focus: None,
+                click: None,
             });
             cells.push(Cell {
                 page,
@@ -187,6 +194,7 @@ pub fn cells(page: Page) -> Vec<Cell> {
                 hover: None,
                 pressed: Some("Primary action"),
                 focus: None,
+                click: None,
             });
         }
         Page::Forms => {
@@ -199,6 +207,22 @@ pub fn cells(page: Page) -> Vec<Cell> {
                 hover: None,
                 pressed: None,
                 focus: Some("Email"),
+                click: None,
+            });
+        }
+        Page::Overlays => {
+            // 基础单元显示默认打开的 Dialog；这个单元从对话框内打开
+            // AlertDialog，覆盖确认流的破坏性强调与嵌套模态层。
+            cells.push(Cell {
+                page,
+                theme: ThemeKind::Light,
+                window_scale_percent: 100,
+                direction: Direction::Ltr,
+                text_scale_percent: 100,
+                hover: None,
+                pressed: None,
+                focus: None,
+                click: Some("Delete file"),
             });
         }
         _ => {}
@@ -235,6 +259,11 @@ pub fn render_cell(cell: Cell) -> Result<String, GoldenError> {
         runtime
             .focus_node(node)
             .map_err(|error| GoldenError::new(format!("focus `{label}`: {error}")))?;
+    }
+    if let Some(label) = cell.click {
+        runtime
+            .click_label(label)
+            .map_err(|error| GoldenError::new(format!("click `{label}`: {error}")))?;
     }
     let snapshot = runtime
         .presentation()
@@ -1204,6 +1233,6 @@ mod tests {
         let headers: Vec<String> = all_cells().iter().map(|cell| cell.header()).collect();
         let unique: std::collections::BTreeSet<&String> = headers.iter().collect();
         assert_eq!(unique.len(), headers.len());
-        assert_eq!(headers.len(), 87);
+        assert_eq!(headers.len(), 88);
     }
 }

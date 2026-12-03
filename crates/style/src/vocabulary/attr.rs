@@ -8,7 +8,7 @@ use super::{UnknownName, VocabularyEntry, VocabularyKind};
 /// `disabled`、`id`、`type`、`name`、`alt`、编辑器配置键（`multiline`、
 /// `rows`、`placeholder`、`password`、`max-length`）、`tab-index`、
 /// `access-key` 与 overlay 放置键（`open`、`side`、`align`、`offset`、
-/// `collision`、`anchor-x`、`anchor-y`）。其余键是语义属性，只经类型化值进入
+/// `collision`、`anchor-x`、`anchor-y`、`frame`）。其余键是语义属性，只经类型化值进入
 /// `SnapshotSemantics`；`label` 与 `pressed` 继续接受旧名 `aria:label`、
 /// `aria:pressed`，但旧名只影响宏输入，不改变快照的属性列表。
 ///
@@ -120,6 +120,11 @@ pub enum AttrKey {
     AnchorX,
     /// 虚拟锚点的窗口逻辑 y 坐标。
     AnchorY,
+    /// overlay 的放置框架；当前只有 `window`，让它铺满窗口客户区。
+    ///
+    /// 窗口框架用于模态层：子树按视口尺寸布局，内容自行居中或贴边；
+    /// 它与锚点放置互斥，服务 dialog、sheet 一类窗口级浮层。
+    Frame,
 }
 
 /// 当前属性键登记表；顺序即迭代顺序。
@@ -167,6 +172,7 @@ pub const ATTR_KEYS: &[VocabularyEntry<AttrKey>] = &[
     VocabularyEntry::new(AttrKey::Collision, "collision"),
     VocabularyEntry::new(AttrKey::AnchorX, "anchor-x"),
     VocabularyEntry::new(AttrKey::AnchorY, "anchor-y"),
+    VocabularyEntry::new(AttrKey::Frame, "frame"),
 ];
 
 impl AttrKey {
@@ -183,8 +189,8 @@ impl AttrKey {
     /// 数据属性：通用数据键、`name`、`alt` 与 overlay 放置键。
     ///
     /// 数据属性按源码拼写留在呈现快照的属性列表里，由运行时与渲染器读取。
-    /// overlay 放置键只由 `overlay` intrinsic 消费，场景拒绝其他元素上的
-    /// 这些属性。
+    /// overlay 放置键（含 `frame`）只由 `overlay` intrinsic 消费，场景拒绝
+    /// 其他元素上的这些属性。
     pub const fn is_data(self) -> bool {
         matches!(
             self,
@@ -209,6 +215,7 @@ impl AttrKey {
                 | Self::Collision
                 | Self::AnchorX
                 | Self::AnchorY
+                | Self::Frame
         )
     }
 

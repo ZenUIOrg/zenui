@@ -2,7 +2,7 @@
 # units: rects and lengths are quarter logical pixels; scalars are 1/1000; coordinates are content-space unless a line says scene-space.
 # page high-contrast
 
-cell page=high-contrast theme=light scale=100 direction=ltr text-scale=100 hover=- pressed=- focus=-
+cell page=high-contrast theme=light scale=100 direction=ltr text-scale=100 hover=- pressed=- focus=- click=-
 viewport width=960 height=720 scale=1000
 palette background=#f4f4f5ff surface=#ffffffff control=#e4e4e7ff control-hover=#d4d4d8ff control-pressed=#a1a1aaff text=#18181bff text-muted=#52525bff text-inverse=#ffffffff text-disabled=#a1a1aaff border=#a1a1aaff accent=#2563ebff accent-hover=#1d4ed8ff accent-pressed=#1e40afff danger=#dc2626ff danger-hover=#b91c1cff ring=#2563ebff ring-border=#93c5fdff selection=#2563eb50 caret=#18181bff scrollbar-track=#18181b1c scrollbar-thumb=#52525bbe
 scroll offset=0 max=0 content=0,0,3840,2880 caret-visible=true
@@ -86,7 +86,7 @@ node path=0/3/1 tag=text visual=text layer=content rect=224,1120,1028,64 clip=0,
 style bg=- fg=- border-color=- border-width=auto border-style=Solid radius=0 radius-full=false opacity=1000 shadow=none outline=none z=- mirrored=false icon-stroke=8 transform=identity object=Contain/center/center
 text font=172324/0/86345fcae4a5bbae size=48 baseline=1164 coords=[] glyphs=44@224,1164,10;70@234,1164,22;82@256,1164,25;81@281,1164,25;86@306,1164,22;3@327,1164,14;70@342,1164,22;82@363,1164,25;81@388,1164,25;86@413,1164,22;88@434,1164,25;80@459,1164,36;72@495,1164,24;3@519,1164,14;87@534,1164,16;75@550,1164,25;72@575,1164,24;3@599,1164,14;86@613,1164,22;68@635,1164,23;80@658,1164,36;72@694,1164,24;3@717,1164,14;83@732,1164,24;68@756,1164,23;79@780,1164,10;72@790,1164,23;87@812,1164,16;87@829,1164,16;72@845,1164,24;16@869,1164,20;71@889,1164,24;72@913,1164,24;85@937,1164,16;76@953,1164,10;89@963,1164,24;72@987,1164,24;71@1011,1164,24;3@1035,1164,14;87@1050,1164,16;72@1066,1164,24;91@1090,1164,21;87@1111,1164,16;3@1127,1164,14;70@1142,1164,22;82@1163,1164,25;79@1188,1164,10;82@1198,1164,25;85@1223,1164,16;17@1239,1164,9;
 
-cell page=high-contrast theme=light scale=150 direction=ltr text-scale=100 hover=- pressed=- focus=-
+cell page=high-contrast theme=light scale=150 direction=ltr text-scale=100 hover=- pressed=- focus=- click=-
 viewport width=960 height=720 scale=1500
 palette background=#f4f4f5ff surface=#ffffffff control=#e4e4e7ff control-hover=#d4d4d8ff control-pressed=#a1a1aaff text=#18181bff text-muted=#52525bff text-inverse=#ffffffff text-disabled=#a1a1aaff border=#a1a1aaff accent=#2563ebff accent-hover=#1d4ed8ff accent-pressed=#1e40afff danger=#dc2626ff danger-hover=#b91c1cff ring=#2563ebff ring-border=#93c5fdff selection=#2563eb50 caret=#18181bff scrollbar-track=#18181b1c scrollbar-thumb=#52525bbe
 scroll offset=0 max=0 content=0,0,5760,4320 caret-visible=true
@@ -170,7 +170,7 @@ node path=0/3/1 tag=text visual=text layer=content rect=336,1680,1542,96 clip=0,
 style bg=- fg=- border-color=- border-width=auto border-style=Solid radius=0 radius-full=false opacity=1000 shadow=none outline=none z=- mirrored=false icon-stroke=8 transform=identity object=Contain/center/center
 text font=172324/0/86345fcae4a5bbae size=72 baseline=1746 coords=[] glyphs=44@336,1746,16;70@352,1746,32;82@384,1746,37;81@421,1746,37;86@458,1746,32;3@491,1746,22;70@512,1746,32;82@545,1746,37;81@582,1746,37;86@619,1746,32;88@652,1746,37;80@689,1746,54;72@743,1746,36;3@779,1746,22;87@800,1746,24;75@825,1746,37;72@862,1746,36;3@898,1746,22;86@919,1746,32;68@952,1746,35;80@987,1746,54;72@1041,1746,36;3@1076,1746,22;83@1098,1746,37;68@1135,1746,35;79@1169,1746,15;72@1185,1746,35;87@1218,1746,24;87@1243,1746,24;72@1267,1746,36;16@1303,1746,30;71@1333,1746,37;72@1370,1746,36;85@1406,1746,24;76@1430,1746,15;89@1445,1746,36;72@1481,1746,36;71@1517,1746,37;3@1553,1746,22;87@1575,1746,24;72@1599,1746,36;91@1635,1746,32;87@1667,1746,24;3@1691,1746,22;70@1713,1746,32;82@1745,1746,37;79@1782,1746,15;82@1797,1746,37;85@1834,1746,24;17@1858,1746,14;
 
-cell page=high-contrast theme=dark scale=100 direction=ltr text-scale=100 hover=- pressed=- focus=-
+cell page=high-contrast theme=dark scale=100 direction=ltr text-scale=100 hover=- pressed=- focus=- click=-
 viewport width=960 height=720 scale=1000
 palette background=#09090bff surface=#18181bff control=#27272aff control-hover=#3f3f46ff control-pressed=#52525bff text=#fafafaff text-muted=#a1a1aaff text-inverse=#18181bff text-disabled=#52525bff border=#3f3f46ff accent=#60a5faff accent-hover=#3b82f6ff accent-pressed=#2563ebff danger=#f87171ff danger-hover=#ef4444ff ring=#60a5faff ring-border=#1e40afff selection=#60a5fa50 caret=#fafafaff scrollbar-track=#fafafa20 scrollbar-thumb=#a1a1aabe
 scroll offset=0 max=0 content=0,0,3840,2880 caret-visible=true
@@ -254,7 +254,7 @@ node path=0/3/1 tag=text visual=text layer=content rect=224,1120,1028,64 clip=0,
 style bg=- fg=- border-color=- border-width=auto border-style=Solid radius=0 radius-full=false opacity=1000 shadow=none outline=none z=- mirrored=false icon-stroke=8 transform=identity object=Contain/center/center
 text font=172324/0/86345fcae4a5bbae size=48 baseline=1164 coords=[] glyphs=44@224,1164,10;70@234,1164,22;82@256,1164,25;81@281,1164,25;86@306,1164,22;3@327,1164,14;70@342,1164,22;82@363,1164,25;81@388,1164,25;86@413,1164,22;88@434,1164,25;80@459,1164,36;72@495,1164,24;3@519,1164,14;87@534,1164,16;75@550,1164,25;72@575,1164,24;3@599,1164,14;86@613,1164,22;68@635,1164,23;80@658,1164,36;72@694,1164,24;3@717,1164,14;83@732,1164,24;68@756,1164,23;79@780,1164,10;72@790,1164,23;87@812,1164,16;87@829,1164,16;72@845,1164,24;16@869,1164,20;71@889,1164,24;72@913,1164,24;85@937,1164,16;76@953,1164,10;89@963,1164,24;72@987,1164,24;71@1011,1164,24;3@1035,1164,14;87@1050,1164,16;72@1066,1164,24;91@1090,1164,21;87@1111,1164,16;3@1127,1164,14;70@1142,1164,22;82@1163,1164,25;79@1188,1164,10;82@1198,1164,25;85@1223,1164,16;17@1239,1164,9;
 
-cell page=high-contrast theme=dark scale=150 direction=ltr text-scale=100 hover=- pressed=- focus=-
+cell page=high-contrast theme=dark scale=150 direction=ltr text-scale=100 hover=- pressed=- focus=- click=-
 viewport width=960 height=720 scale=1500
 palette background=#09090bff surface=#18181bff control=#27272aff control-hover=#3f3f46ff control-pressed=#52525bff text=#fafafaff text-muted=#a1a1aaff text-inverse=#18181bff text-disabled=#52525bff border=#3f3f46ff accent=#60a5faff accent-hover=#3b82f6ff accent-pressed=#2563ebff danger=#f87171ff danger-hover=#ef4444ff ring=#60a5faff ring-border=#1e40afff selection=#60a5fa50 caret=#fafafaff scrollbar-track=#fafafa20 scrollbar-thumb=#a1a1aabe
 scroll offset=0 max=0 content=0,0,5760,4320 caret-visible=true
@@ -338,7 +338,7 @@ node path=0/3/1 tag=text visual=text layer=content rect=336,1680,1542,96 clip=0,
 style bg=- fg=- border-color=- border-width=auto border-style=Solid radius=0 radius-full=false opacity=1000 shadow=none outline=none z=- mirrored=false icon-stroke=8 transform=identity object=Contain/center/center
 text font=172324/0/86345fcae4a5bbae size=72 baseline=1746 coords=[] glyphs=44@336,1746,16;70@352,1746,32;82@384,1746,37;81@421,1746,37;86@458,1746,32;3@491,1746,22;70@512,1746,32;82@545,1746,37;81@582,1746,37;86@619,1746,32;88@652,1746,37;80@689,1746,54;72@743,1746,36;3@779,1746,22;87@800,1746,24;75@825,1746,37;72@862,1746,36;3@898,1746,22;86@919,1746,32;68@952,1746,35;80@987,1746,54;72@1041,1746,36;3@1076,1746,22;83@1098,1746,37;68@1135,1746,35;79@1169,1746,15;72@1185,1746,35;87@1218,1746,24;87@1243,1746,24;72@1267,1746,36;16@1303,1746,30;71@1333,1746,37;72@1370,1746,36;85@1406,1746,24;76@1430,1746,15;89@1445,1746,36;72@1481,1746,36;71@1517,1746,37;3@1553,1746,22;87@1575,1746,24;72@1599,1746,36;91@1635,1746,32;87@1667,1746,24;3@1691,1746,22;70@1713,1746,32;82@1745,1746,37;79@1782,1746,15;82@1797,1746,37;85@1834,1746,24;17@1858,1746,14;
 
-cell page=high-contrast theme=high-contrast scale=100 direction=ltr text-scale=100 hover=- pressed=- focus=-
+cell page=high-contrast theme=high-contrast scale=100 direction=ltr text-scale=100 hover=- pressed=- focus=- click=-
 viewport width=960 height=720 scale=1000
 palette background=#000000ff surface=#000000ff control=#000000ff control-hover=#1e1e1eff control-pressed=#3c3c3cff text=#ffffffff text-muted=#a0a0a0ff text-inverse=#000000ff text-disabled=#a0a0a0ff border=#ffffffff accent=#ffff00ff accent-hover=#ffff00ff accent-pressed=#ffff00ff danger=#ffff00ff danger-hover=#ffff00ff ring=#ffff00ff ring-border=#ffff00ff selection=#ffff0050 caret=#ffffffff scrollbar-track=#000000ff scrollbar-thumb=#ffffffff
 scroll offset=0 max=0 content=0,0,3840,2880 caret-visible=true
@@ -422,7 +422,7 @@ node path=0/3/1 tag=text visual=text layer=content rect=224,1120,1028,64 clip=0,
 style bg=- fg=- border-color=- border-width=auto border-style=Solid radius=0 radius-full=false opacity=1000 shadow=none outline=none z=- mirrored=false icon-stroke=8 transform=identity object=Contain/center/center
 text font=172324/0/86345fcae4a5bbae size=48 baseline=1164 coords=[] glyphs=44@224,1164,10;70@234,1164,22;82@256,1164,25;81@281,1164,25;86@306,1164,22;3@327,1164,14;70@342,1164,22;82@363,1164,25;81@388,1164,25;86@413,1164,22;88@434,1164,25;80@459,1164,36;72@495,1164,24;3@519,1164,14;87@534,1164,16;75@550,1164,25;72@575,1164,24;3@599,1164,14;86@613,1164,22;68@635,1164,23;80@658,1164,36;72@694,1164,24;3@717,1164,14;83@732,1164,24;68@756,1164,23;79@780,1164,10;72@790,1164,23;87@812,1164,16;87@829,1164,16;72@845,1164,24;16@869,1164,20;71@889,1164,24;72@913,1164,24;85@937,1164,16;76@953,1164,10;89@963,1164,24;72@987,1164,24;71@1011,1164,24;3@1035,1164,14;87@1050,1164,16;72@1066,1164,24;91@1090,1164,21;87@1111,1164,16;3@1127,1164,14;70@1142,1164,22;82@1163,1164,25;79@1188,1164,10;82@1198,1164,25;85@1223,1164,16;17@1239,1164,9;
 
-cell page=high-contrast theme=high-contrast scale=150 direction=ltr text-scale=100 hover=- pressed=- focus=-
+cell page=high-contrast theme=high-contrast scale=150 direction=ltr text-scale=100 hover=- pressed=- focus=- click=-
 viewport width=960 height=720 scale=1500
 palette background=#000000ff surface=#000000ff control=#000000ff control-hover=#1e1e1eff control-pressed=#3c3c3cff text=#ffffffff text-muted=#a0a0a0ff text-inverse=#000000ff text-disabled=#a0a0a0ff border=#ffffffff accent=#ffff00ff accent-hover=#ffff00ff accent-pressed=#ffff00ff danger=#ffff00ff danger-hover=#ffff00ff ring=#ffff00ff ring-border=#ffff00ff selection=#ffff0050 caret=#ffffffff scrollbar-track=#000000ff scrollbar-thumb=#ffffffff
 scroll offset=0 max=0 content=0,0,5760,4320 caret-visible=true
