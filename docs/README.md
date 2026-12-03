@@ -58,6 +58,7 @@
 - [选择控件](reference/选择控件.md)：`Checkbox`、`Switch` 与 `RadioGroup` 的 props、受控/非受控、键盘矩阵、UIA Toggle/Selection 契约与验证入口。
 - [选择与列表组件](reference/选择与列表组件.md)：`Listbox` 与 `Select` 的项/分组、选择与 typeahead、锚定弹层、dismiss 与焦点恢复、UIA 投影与已知边界。
 - [组合框与自动完成](reference/组合框与自动完成.md)：`Combobox` 与 `Autocomplete` 的文本/选择分离、过滤与异步结果契约、键盘/指针矩阵、提交与取消策略、UIA 与 IME。
+- [命令面板](reference/命令面板.md)：`CommandPalette` 的命令目录、查询/过滤与外部竞态、键盘与执行路径、活动结果与已执行选择、模态焦点、UIA 与已知边界。
 - [图标](reference/图标.md)：`icon` 叶节点、内建矢量图标集、尺寸/颜色/描边、RTL 镜像、自定义注册与辅助功能语义。
 - [图像](reference/图像.md)：`image` 叶节点、固有尺寸、fit/对齐、圆角裁剪、占位/错误、WIC 解码、GPU 纹理代际与辅助功能语义。
 - [滚动与裁剪](reference/滚动与裁剪.md)：逐轴 overflow、每容器偏移、嵌套裁剪、滚轮链、覆盖式滚动条与 UIA 滚动。

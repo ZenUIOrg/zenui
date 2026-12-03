@@ -2,7 +2,7 @@
 
 本页是 `zenui-gallery` 验证应用、确定性离屏绘制记录矩阵、黄金更新策略与证据边界的 canonical home。页面与绘制记录的实现位于 `crates/gallery/`；测试层预算与执行规则见[测试架构](测试架构.md)，主题与 token 语义见[设计 token 与主题](token与主题.md)。
 
-`zenui-gallery` 不属于公共 SDK 面，也不发布。它把 intrinsic 控件、主题、方向、文本缩放与状态组合成十三个页面，离屏与可见 gallery 挂载同一份组件实现。
+`zenui-gallery` 不属于公共 SDK 面，也不发布。它把 intrinsic 控件、主题、方向、文本缩放与状态组合成十四个页面，离屏与可见 gallery 挂载同一份组件实现。
 
 ## 页面
 
@@ -21,6 +21,7 @@
 | rtl | 逻辑对齐、行序与 `mirror-rtl` 方向性图标；矩阵同时渲染 LTR 与 RTL |
 | text-scale | `px` 与 `em` 的差异；矩阵同时渲染 100% 与 150% 文本缩放 |
 | high-contrast | 边框、焦点环与对比样本；高对比度单元使用固定样例系统配色 |
+| commands | 打开的命令面板、分组标签、快捷键列、禁用行与最近命令高亮 |
 
 可见 gallery 提供页面导航与 light/dark 外观切换；页面内的按钮、输入、复选框与浮层都可交互。可见窗口只用于人工检查，不进入自动门禁。
 
@@ -54,7 +55,7 @@ cargo run -p zenui-gallery --locked --bin zenui-gallery
 | forms | light/100 下聚焦 `Email` 字段，覆盖 caret 与焦点几何 |
 | overlays | light/100 下点击对话框内的 `Delete file`，覆盖嵌套 `AlertDialog` 的破坏性强调与堆叠模态层 |
 
-因此矩阵共 94 个单元。方向、文本缩放与交互瞬态只扩展对应页面，不把全部组合相乘。交互单元按固定顺序应用：focus、click，再读取悬停/按下路径。
+因此矩阵共 100 个单元。方向、文本缩放与交互瞬态只扩展对应页面，不把全部组合相乘。交互单元按固定顺序应用：focus、click，再读取悬停/按下路径。
 
 ## 量化与容忍策略
 

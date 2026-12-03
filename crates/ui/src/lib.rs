@@ -21,6 +21,7 @@ pub mod autocomplete;
 mod calendar;
 mod checkbox;
 pub mod combobox;
+mod command_palette;
 mod control;
 mod date_picker;
 mod date_range;
@@ -76,6 +77,12 @@ pub use combobox::{
     Combobox, ComboboxExternal, ComboboxFilter, ComboboxHandle, ComboboxInputHandler,
     ComboboxMatches, ComboboxMatchesSource, ComboboxOpen, ComboboxOpenChange, ComboboxOptions,
     ComboboxSelectHandler, ComboboxText,
+};
+pub use command_palette::{
+    CommandEntry, CommandExternal, CommandFilter, CommandMatches, CommandMatchesSource,
+    CommandPalette, CommandPaletteController, CommandPaletteOpen, CommandPaletteOpenChange,
+    CommandPaletteOptions, CommandPaletteQuery, CommandPaletteQueryChange,
+    CommandPaletteSelectHandler, CommandRecents,
 };
 pub use control::{BoolChange, BoolProp, IndexChange, ToggleControlConfig};
 pub use date_picker::{
