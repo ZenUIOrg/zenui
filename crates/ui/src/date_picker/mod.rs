@@ -16,7 +16,7 @@
 
 mod mount;
 mod options;
-mod policy;
+pub(crate) mod policy;
 
 #[cfg(test)]
 mod tests;

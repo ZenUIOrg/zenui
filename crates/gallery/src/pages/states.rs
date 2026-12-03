@@ -3,17 +3,19 @@
 use zenui::prelude::*;
 use zenui::ui::ListSelection;
 use zenui::ui::autocomplete::{Autocomplete, AutocompleteHandle, AutocompleteOptions};
-use zenui::ui::behavior::locale::CivilDate;
+use zenui::ui::behavior::locale::calendar::DateRange;
+use zenui::ui::behavior::locale::{CivilDate, TimeOfDay};
 use zenui::ui::combobox::{Combobox, ComboboxHandle, ComboboxOptions, ComboboxText};
 use zenui::ui::listbox::{ListEntry, ListGroup, ListOption, Listbox, ListboxOptions};
 use zenui::ui::select::{Select, SelectHandle, SelectOptions};
 use zenui::ui::{
     ButtonOptions, Calendar, CalendarOptions, CalendarValue, DatePicker, DatePickerOptions,
-    DragReorder, DragReorderOptions, Pagination, PaginationOptions, ReorderItem, ReorderOrder,
+    DateRangePicker, DateRangePickerOptions, DragReorder, DragReorderOptions, Pagination,
+    PaginationOptions, RangeCalendar, RangeCalendarOptions, ReorderItem, ReorderOrder,
     ReorderSelection, ResizableSplit, SegmentEntry, SegmentedControl, SegmentedOptions,
-    SegmentedSelection, SplitOptions, Textarea, TextareaOptions, TextareaValue, Toolbar,
-    ToolbarButton, ToolbarGroup, ToolbarOptions, ToolbarToggleButton, Tree, TreeNode, TreeOptions,
-    TreeSelection,
+    SegmentedSelection, SplitOptions, Textarea, TextareaOptions, TextareaValue, TimePicker,
+    TimePickerOptions, Toolbar, ToolbarButton, ToolbarGroup, ToolbarOptions, ToolbarToggleButton,
+    Tree, TreeNode, TreeOptions, TreeSelection,
 };
 
 fn project_tree() -> Vec<TreeNode> {
@@ -28,6 +30,34 @@ fn project_tree() -> Vec<TreeNode> {
         ]),
         TreeNode::new("readme", "README").icon("check"),
     ]
+}
+
+fn checkable_tree() -> Vec<TreeNode> {
+    vec![
+        TreeNode::new("src", "src").checkable(true).children([
+            TreeNode::new("lib", "lib")
+                .checkable(true)
+                .child(TreeNode::new("main", "main.rs").checkable(true)),
+            TreeNode::new("assets", "assets").checkable(true),
+        ]),
+        TreeNode::new("readme", "README").checkable(true),
+    ]
+}
+
+fn range_start() -> CivilDate {
+    CivilDate::from_ymd(2026, 3, 10).expect("gallery date is in range")
+}
+
+fn range_end() -> CivilDate {
+    CivilDate::from_ymd(2026, 3, 14).expect("gallery date is in range")
+}
+
+fn noon() -> TimeOfDay {
+    TimeOfDay::new(12, 0, 0).expect("noon is a valid time")
+}
+
+fn evening() -> TimeOfDay {
+    TimeOfDay::new(18, 0, 0).expect("18:00 is a valid time")
 }
 
 /// 控件状态矩阵。
@@ -226,7 +256,7 @@ pub(crate) fn StatesPage() -> MountResult<MountPlan> {
                         label="Project files"
                         options={TreeOptions::default().row_height(px(24.0)).max_height(px(144.0))}
                         on_expand={|_: &[String]| {}}
-                        on_select={|_: Option<String>| {}}
+                        on_select={|_: Vec<String>| {}}
                     />
                     <text class="text-xs text-muted">"Expanded rows, one disabled node and one selected leaf."</text>
                 </view>
@@ -264,6 +294,55 @@ pub(crate) fn StatesPage() -> MountResult<MountPlan> {
                             .max_height(px(120.0))}
                         handle={AutocompleteHandle::new()}
                     />
+                </view>
+                <view class="col-span-3 flex-row gap-4">
+                    <view class="flex-col gap-2 p-3 bg-surface border rounded-md">
+                        <text class="text-sm font-semibold">"Checkable and multi-select tree"</text>
+                        <Tree
+                            nodes={checkable_tree()}
+                            expanded={vec![String::from("src"), String::from("lib")]}
+                            selected={vec![String::from("src"), String::from("readme")]}
+                            label="Checked project files"
+                            options={TreeOptions::default()
+                                .multiple(true)
+                                .checked(vec![String::from("main")])
+                                .row_height(px(24.0))
+                                .max_height(px(144.0))}
+                            on_expand={|_: &[String]| {}}
+                            on_select={|_: Vec<String>| {}}
+                        />
+                        <text class="text-xs text-muted">
+                            "One checked leaf makes src and lib partial; two rows stay selected."
+                        </text>
+                    </view>
+                    <view class="flex-col gap-2 p-3 bg-surface border rounded-md">
+                        <text class="text-sm font-semibold">"Range calendar"</text>
+                        <RangeCalendar
+                            range={DateRange::new(range_start(), range_end())}
+                            on_change={|_range: Option<DateRange>| {}}
+                            options={RangeCalendarOptions::new().today(range_end())}
+                        />
+                    </view>
+                    <view class="flex-col gap-3 p-3 bg-surface border rounded-md">
+                        <text class="text-sm font-semibold">"Date range and time"</text>
+                        <DateRangePicker
+                            label="Report period"
+                            range={DateRange::new(range_start(), range_end())}
+                            on_change={|_range: Option<DateRange>| {}}
+                            options={DateRangePickerOptions::new().today(range_end())}
+                        />
+                        <TimePicker
+                            label="Starts at"
+                            time={noon()}
+                            on_change={|_time: Option<TimeOfDay>| {}}
+                            options={TimePickerOptions::new()
+                                .min(TimeOfDay::new(8, 0, 0).expect("08:00"))
+                                .max(evening())}
+                        />
+                        <text class="text-xs text-muted">
+                            "Ranges order and clamp their endpoints; time entry accepts the locale pattern or HH:MM."
+                        </text>
+                    </view>
                 </view>
             </view>
         </view>

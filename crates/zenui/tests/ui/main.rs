@@ -9,6 +9,7 @@
 mod action;
 mod calendar;
 mod combobox_autocomplete;
+mod date_range;
 mod dialog;
 mod drag_reorder;
 mod feedback;
@@ -24,7 +25,9 @@ mod slider;
 mod table;
 mod text_fields;
 mod textarea;
+mod time_picker;
 mod tree;
+mod tree_advanced;
 
 use zenui::prelude::*;
 use zenui::ui::Label;

@@ -18,6 +18,7 @@
 
 pub(crate) mod controller;
 mod options;
+mod range;
 mod render;
 
 #[cfg(test)]
@@ -26,6 +27,8 @@ mod tests;
 pub use options::{
     CalendarHandler, CalendarMonth, CalendarMonthHandler, CalendarOptions, CalendarValue,
 };
+pub(crate) use range::mount_range_calendar;
+pub use range::{DateRangeHandler, DateRangeValue, RangeCalendar, RangeCalendarOptions};
 
 use zenui_behavior::locale::calendar::{MonthGrid, YearMonth};
 use zenui_macro::component;

@@ -408,7 +408,11 @@ fn nav_disabled(view: CalendarView, delta: i64) -> zenui_runtime::Memo<bool> {
 }
 
 /// 标题：locale 月名 + locale 数字字形的年份（不分组）。
-fn month_title(locale: &LocaleProvider, year: i32, month: zenui_behavior::locale::Month) -> String {
+pub(super) fn month_title(
+    locale: &LocaleProvider,
+    year: i32,
+    month: zenui_behavior::locale::Month,
+) -> String {
     format!(
         "{} {}",
         locale.month_name(month),
@@ -422,7 +426,7 @@ fn day_number(locale: &LocaleProvider, date: CivilDate) -> String {
 }
 
 /// 格子的辅助技术名称：完整星期名 + locale 日期。
-fn accessible_date_label(locale: &LocaleProvider, date: CivilDate) -> String {
+pub(super) fn accessible_date_label(locale: &LocaleProvider, date: CivilDate) -> String {
     format!(
         "{}, {}",
         locale.weekday_name(date.weekday()),

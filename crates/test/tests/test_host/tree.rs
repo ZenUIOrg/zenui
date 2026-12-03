@@ -53,7 +53,7 @@ fn TreeProbe(
                 label="Files"
                 options={options}
                 on_expand={|_: &[String]| {}}
-                on_select={|_: Option<String>| {}}
+                on_select={|_: Vec<String>| {}}
             />
         </view>
     }
@@ -64,6 +64,7 @@ fn shown(nodes: Vec<TreeNode>, expanded: Vec<&str>, options: TreeOptions) -> (Te
         TreeExpansion::Uncontrolled(expanded.iter().map(|key| (*key).to_owned()).collect());
     let nodes = std::rc::Rc::new(nodes);
     let expansion = std::rc::Rc::new(expansion);
+    let options = std::rc::Rc::new(options);
     let mut app = TestApp::new();
     app.declare_windows(move |catalog| {
         catalog.window(
@@ -71,6 +72,7 @@ fn shown(nodes: Vec<TreeNode>, expanded: Vec<&str>, options: TreeOptions) -> (Te
             move |_| {
                 let nodes = (*nodes).clone();
                 let expansion = (*expansion).clone();
+                let options = (*options).clone();
                 view! {
                     <TreeProbe
                         nodes={nodes}

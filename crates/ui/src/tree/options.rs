@@ -1,10 +1,11 @@
-//! `Tree` 的展开/选择所有权、布局选项与回调类型。
+//! `Tree` 的展开/选择/勾选所有权、布局选项与回调类型。
 //!
-//! 展开键与选择键都以节点的稳定键保存。非受控来源只提供初值，组件在
-//! 手势后提交本地状态并回调；受控来源是唯一权威，组件从不写父级 signal，
-//! 手势只产生一次提案。同一类型同时表达两种所有权，使组件签名不随受控
-//! 与否改变。
+//! 展开键、选择键与勾选键都以节点的稳定键保存。非受控来源只提供初值，
+//! 组件在手势后提交本地状态并回调；受控来源是唯一权威，组件从不写父级
+//! signal，手势只产生一次提案。同一类型同时表达两种所有权，使组件签名
+//! 不随受控与否改变。
 
+use std::cell::RefCell;
 use std::fmt;
 use std::rc::Rc;
 use std::time::Duration;
@@ -106,72 +107,124 @@ impl TreeExpansionRead {
 
 /// 选中键的所有权模型。
 ///
-/// 树是单选控件：`None` 表示没有选择。非受控来源只提供初值；受控来源是
-/// 唯一权威，指针、键盘、类型查找与辅助技术 `SelectionItem.Select` 只产生
-/// 一次 `on_select` 提案。清空选择只经辅助技术的取消选择写入产生。
+/// 选择值是键列表：单选树至多一个键，多选树（`TreeOptions::multiple`）
+/// 可以同时选中多个。非受控来源只提供初值；受控来源是唯一权威，指针、
+/// 键盘、类型查找与辅助技术 SelectionItem 写入只产生一次 `on_select`
+/// 提案。多选树的清空只经辅助技术的取消选择写入产生；单选树的排他清理
+/// 依赖对 `selected=false` 的清空响应。
 #[derive(Clone, Debug)]
-#[non_exhaustive]
-pub enum TreeSelection {
-    /// 组件拥有选择值，括号内是初始选中键。
-    Uncontrolled(Option<String>),
-    /// 父级 signal 拥有选择值。
-    Controlled(Signal<Option<String>>),
-    /// 父级 memo 拥有选择值。
-    ControlledMemo(Memo<Option<String>>),
+pub struct TreeSelection {
+    source: TreeSelectionSource,
 }
 
-impl Default for TreeSelection {
-    fn default() -> Self {
-        Self::Uncontrolled(None)
-    }
-}
-
-impl From<Option<String>> for TreeSelection {
-    fn from(value: Option<String>) -> Self {
-        Self::Uncontrolled(value)
-    }
-}
-
-impl From<String> for TreeSelection {
-    fn from(value: String) -> Self {
-        Self::Uncontrolled(Some(value))
-    }
-}
-
-impl From<&str> for TreeSelection {
-    fn from(value: &str) -> Self {
-        Self::Uncontrolled(Some(value.to_owned()))
-    }
-}
-
-impl From<Signal<Option<String>>> for TreeSelection {
-    fn from(value: Signal<Option<String>>) -> Self {
-        Self::Controlled(value)
-    }
-}
-
-impl From<Memo<Option<String>>> for TreeSelection {
-    fn from(value: Memo<Option<String>>) -> Self {
-        Self::ControlledMemo(value)
-    }
+#[derive(Clone, Debug)]
+enum TreeSelectionSource {
+    Uncontrolled(Vec<String>),
+    Controlled(Signal<Vec<String>>),
+    ControlledMemo(Memo<Vec<String>>),
 }
 
 impl TreeSelection {
-    /// 挂载时的选择初值。
-    pub(crate) fn initial(&self) -> Option<String> {
-        match self {
-            Self::Uncontrolled(value) => value.clone(),
-            Self::Controlled(signal) => signal.get(),
-            Self::ControlledMemo(source) => source.get(),
+    /// 没有选择的非受控初值。
+    pub const fn none() -> Self {
+        Self {
+            source: TreeSelectionSource::Uncontrolled(Vec::new()),
+        }
+    }
+
+    /// 单选值：一个键。
+    pub fn single(key: impl Into<String>) -> Self {
+        Self {
+            source: TreeSelectionSource::Uncontrolled(vec![key.into()]),
+        }
+    }
+
+    pub(crate) fn initial(&self) -> Vec<String> {
+        match &self.source {
+            TreeSelectionSource::Uncontrolled(keys) => keys.clone(),
+            TreeSelectionSource::Controlled(signal) => signal.get(),
+            TreeSelectionSource::ControlledMemo(source) => source.get(),
         }
     }
 
     /// 归一后的读源；非受控值在挂载期转成组件持有的镜像 signal。
-    pub(crate) fn read(self, projection: Signal<Option<String>>) -> TreeSelectionRead {
-        match self {
-            Self::Uncontrolled(_) => TreeSelectionRead::Projection(projection),
-            Self::Controlled(signal) => TreeSelectionRead::Controlled(signal),
-            Self::ControlledMemo(source) => TreeSelectionRead::ControlledMemo(source),
+    pub(crate) fn read(self, projection: Signal<Vec<String>>) -> TreeSelectionRead {
+        match self.source {
+            TreeSelectionSource::Uncontrolled(_) => TreeSelectionRead::Projection(projection),
+            TreeSelectionSource::Controlled(signal) => TreeSelectionRead::Controlled(signal),
+            TreeSelectionSource::ControlledMemo(source) => {
+                TreeSelectionRead::ControlledMemo(source)
+            }
+        }
+    }
+}
+
+impl Default for TreeSelection {
+    fn default() -> Self {
+        Self::none()
+    }
+}
+
+impl From<Vec<String>> for TreeSelection {
+    fn from(keys: Vec<String>) -> Self {
+        Self {
+            source: TreeSelectionSource::Uncontrolled(keys),
+        }
+    }
+}
+
+impl From<Vec<&str>> for TreeSelection {
+    fn from(keys: Vec<&str>) -> Self {
+        Self {
+            source: TreeSelectionSource::Uncontrolled(
+                keys.into_iter().map(str::to_owned).collect(),
+            ),
+        }
+    }
+}
+
+impl<const N: usize> From<[&str; N]> for TreeSelection {
+    fn from(keys: [&str; N]) -> Self {
+        Self {
+            source: TreeSelectionSource::Uncontrolled(
+                keys.into_iter().map(str::to_owned).collect(),
+            ),
+        }
+    }
+}
+
+impl From<String> for TreeSelection {
+    fn from(key: String) -> Self {
+        Self::single(key)
+    }
+}
+
+impl From<&str> for TreeSelection {
+    fn from(key: &str) -> Self {
+        Self::single(key)
+    }
+}
+
+impl From<Option<String>> for TreeSelection {
+    fn from(key: Option<String>) -> Self {
+        Self {
+            source: TreeSelectionSource::Uncontrolled(key.into_iter().collect()),
+        }
+    }
+}
+
+impl From<Signal<Vec<String>>> for TreeSelection {
+    fn from(signal: Signal<Vec<String>>) -> Self {
+        Self {
+            source: TreeSelectionSource::Controlled(signal),
+        }
+    }
+}
+
+impl From<Memo<Vec<String>>> for TreeSelection {
+    fn from(source: Memo<Vec<String>>) -> Self {
+        Self {
+            source: TreeSelectionSource::ControlledMemo(source),
         }
     }
 }
@@ -180,16 +233,16 @@ impl TreeSelection {
 #[derive(Clone, Copy, Debug)]
 pub(crate) enum TreeSelectionRead {
     /// 非受控镜像；选择提交后由适配器写回。
-    Projection(Signal<Option<String>>),
+    Projection(Signal<Vec<String>>),
     /// 受控 signal。
-    Controlled(Signal<Option<String>>),
+    Controlled(Signal<Vec<String>>),
     /// 受控 memo。
-    ControlledMemo(Memo<Option<String>>),
+    ControlledMemo(Memo<Vec<String>>),
 }
 
 impl TreeSelectionRead {
     /// 当前父级或镜像值。
-    pub(crate) fn current(self) -> Option<String> {
+    pub(crate) fn current(self) -> Vec<String> {
         match self {
             Self::Projection(signal) => signal.get(),
             Self::Controlled(signal) => signal.get(),
@@ -198,7 +251,7 @@ impl TreeSelectionRead {
     }
 
     /// 受控模式下返回父级值；非受控返回 `None`。
-    pub(crate) fn controlled_value(self) -> Option<Option<String>> {
+    pub(crate) fn controlled_value(self) -> Option<Vec<String>> {
         match self {
             Self::Projection(_) => None,
             Self::Controlled(_) | Self::ControlledMemo(_) => Some(self.current()),
@@ -211,16 +264,128 @@ impl TreeSelectionRead {
     }
 }
 
-/// `Tree` 的布局与交互选项。
+/// 已勾选键集合的所有权模型。
+///
+/// 值只包含可勾选节点，按前序排列。父节点的勾选状态由可勾选子树派生；
+/// 受控值里只给父键也会沿子树向下生效。受控模式只产生提案，非受控模式
+/// 由组件提交并在每次变化后回调一次。
+#[derive(Clone, Debug)]
+#[non_exhaustive]
+pub enum TreeChecked {
+    /// 组件拥有勾选值，括号内是初始已勾选键。
+    Uncontrolled(Vec<String>),
+    /// 父级 signal 拥有勾选值。
+    Controlled(Signal<Vec<String>>),
+    /// 父级 memo 拥有勾选值。
+    ControlledMemo(Memo<Vec<String>>),
+}
+
+impl Default for TreeChecked {
+    fn default() -> Self {
+        Self::Uncontrolled(Vec::new())
+    }
+}
+
+impl From<Vec<String>> for TreeChecked {
+    fn from(value: Vec<String>) -> Self {
+        Self::Uncontrolled(value)
+    }
+}
+
+impl From<Vec<&str>> for TreeChecked {
+    fn from(value: Vec<&str>) -> Self {
+        Self::Uncontrolled(value.into_iter().map(str::to_owned).collect())
+    }
+}
+
+impl<const N: usize> From<[&str; N]> for TreeChecked {
+    fn from(value: [&str; N]) -> Self {
+        Self::Uncontrolled(value.into_iter().map(str::to_owned).collect())
+    }
+}
+
+impl From<Signal<Vec<String>>> for TreeChecked {
+    fn from(value: Signal<Vec<String>>) -> Self {
+        Self::Controlled(value)
+    }
+}
+
+impl From<Memo<Vec<String>>> for TreeChecked {
+    fn from(value: Memo<Vec<String>>) -> Self {
+        Self::ControlledMemo(value)
+    }
+}
+
+impl TreeChecked {
+    /// 集合是否由父级拥有。
+    pub(crate) const fn is_controlled(&self) -> bool {
+        !matches!(self, Self::Uncontrolled(_))
+    }
+
+    /// 挂载时的集合初值。
+    pub(crate) fn initial(&self) -> Vec<String> {
+        match self {
+            Self::Uncontrolled(keys) => keys.clone(),
+            Self::Controlled(signal) => signal.get(),
+            Self::ControlledMemo(source) => source.get(),
+        }
+    }
+
+    /// 归一后的读源；非受控值在挂载期转成组件持有的镜像 signal。
+    pub(crate) fn read(self, projection: Signal<Vec<String>>) -> TreeCheckedRead {
+        match self {
+            Self::Uncontrolled(_) => TreeCheckedRead::Projection(projection),
+            Self::Controlled(signal) => TreeCheckedRead::Controlled(signal),
+            Self::ControlledMemo(source) => TreeCheckedRead::ControlledMemo(source),
+        }
+    }
+}
+
+/// 组件内部使用的勾选值读源。
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum TreeCheckedRead {
+    /// 非受控镜像；提交后由适配器写回。
+    Projection(Signal<Vec<String>>),
+    /// 受控 signal。
+    Controlled(Signal<Vec<String>>),
+    /// 受控 memo。
+    ControlledMemo(Memo<Vec<String>>),
+}
+
+impl TreeCheckedRead {
+    /// 当前父级或镜像值。
+    pub(crate) fn current(self) -> Vec<String> {
+        match self {
+            Self::Projection(signal) => signal.get(),
+            Self::Controlled(signal) => signal.get(),
+            Self::ControlledMemo(source) => source.get(),
+        }
+    }
+
+    /// 是否由父级拥有。
+    pub(crate) const fn is_controlled(self) -> bool {
+        !matches!(self, Self::Projection(_))
+    }
+}
+
+/// `Tree` 的布局、交互与勾选选项。
 ///
 /// 默认行高 `1.5em`（随文本缩放）、视口上限 320 逻辑点、typeahead 累积
-/// 间隔 500ms。树始终是有界视口的滚动容器：可见行超出视口时由引擎滚动，
-/// 焦点与选中行经 `scroll_into_view` 显露。
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// 间隔 500ms、单选、没有勾选。树始终是有界视口的滚动容器：可见行超出
+/// 视口时由引擎滚动，焦点与选中行经 `scroll_into_view` 显露。
+/// `multiple(true)` 把选择模型切到多选：Ctrl/Meta 点击切换、Shift 扩展、
+/// Ctrl+A 全选；单选树保持“选择跟随焦点”。勾选值与勾选回调也随选项传入，
+/// 与 `CalendarOptions` 的月份/回调同构，让组件签名保持稳定。
+#[derive(Clone, Debug)]
 pub struct TreeOptions {
     pub(crate) row_height: Length,
     pub(crate) max_height: Length,
     pub(crate) typeahead_timeout: Duration,
+    pub(crate) multiple: bool,
+    pub(crate) loading_text: String,
+    pub(crate) error_text: String,
+    pub(crate) checked: TreeChecked,
+    pub(crate) on_check: TreeCheckHandler,
 }
 
 impl TreeOptions {
@@ -249,6 +414,41 @@ impl TreeOptions {
         self.typeahead_timeout = timeout;
         self
     }
+
+    /// 切换多选；默认单选。
+    #[must_use]
+    pub const fn multiple(mut self, multiple: bool) -> Self {
+        self.multiple = multiple;
+        self
+    }
+
+    /// 替换延迟节点的加载状态文本。
+    #[must_use]
+    pub fn loading_text(mut self, text: impl Into<String>) -> Self {
+        self.loading_text = text.into();
+        self
+    }
+
+    /// 替换延迟节点失败且文本为空时使用的错误文本。
+    #[must_use]
+    pub fn error_text(mut self, text: impl Into<String>) -> Self {
+        self.error_text = text.into();
+        self
+    }
+
+    /// 设置已勾选键集合的来源。
+    #[must_use]
+    pub fn checked(mut self, checked: impl Into<TreeChecked>) -> Self {
+        self.checked = checked.into();
+        self
+    }
+
+    /// 设置勾选集合的变化回调。
+    #[must_use]
+    pub fn on_check(mut self, handler: impl Into<TreeCheckHandler>) -> Self {
+        self.on_check = handler.into();
+        self
+    }
 }
 
 impl Default for TreeOptions {
@@ -257,6 +457,11 @@ impl Default for TreeOptions {
             row_height: Length::em(1.5),
             max_height: Length::px(320.0),
             typeahead_timeout: Duration::from_millis(500),
+            multiple: false,
+            loading_text: String::from("Loading…"),
+            error_text: String::from("Could not load children."),
+            checked: TreeChecked::default(),
+            on_check: TreeCheckHandler::new(|_: Vec<String>| {}),
         }
     }
 }
@@ -294,28 +499,29 @@ impl fmt::Debug for TreeExpandHandler {
     }
 }
 
-/// 选择值的变化回调：收到新的选中键，或辅助技术取消选择时的 `None`。
+/// 选择值的变化回调：收到新的已选键集合。
 ///
 /// 受控模式只收到一次提案；父级回写后组件在下一次手势前收敛。非受控
-/// 模式收到已提交的选择。
-type SelectCallback = dyn Fn(Option<String>);
+/// 模式收到已提交的选择。纯 active 移动与类型查找在多选树中不改变
+/// 选择，因此不调用回调。
+type SelectCallback = dyn FnMut(Vec<String>);
 
 #[derive(Clone)]
-pub struct TreeSelectHandler(Rc<SelectCallback>);
+pub struct TreeSelectHandler(Rc<RefCell<SelectCallback>>);
 
 impl TreeSelectHandler {
     /// 从可重复调用的闭包构造。
-    pub fn new(handler: impl Fn(Option<String>) + 'static) -> Self {
-        Self(Rc::new(handler))
+    pub fn new(handler: impl FnMut(Vec<String>) + 'static) -> Self {
+        Self(Rc::new(RefCell::new(handler)))
     }
 
     /// 调用一次变化回调。
-    pub(crate) fn call(&self, key: Option<String>) {
-        (self.0)(key);
+    pub(crate) fn call(&self, keys: Vec<String>) {
+        (self.0.borrow_mut())(keys);
     }
 }
 
-impl<F: Fn(Option<String>) + 'static> From<F> for TreeSelectHandler {
+impl<F: FnMut(Vec<String>) + 'static> From<F> for TreeSelectHandler {
     fn from(handler: F) -> Self {
         Self::new(handler)
     }
@@ -324,5 +530,38 @@ impl<F: Fn(Option<String>) + 'static> From<F> for TreeSelectHandler {
 impl fmt::Debug for TreeSelectHandler {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str("TreeSelectHandler")
+    }
+}
+
+/// 勾选集合的变化回调：收到前序排列的已勾选键。
+///
+/// 父节点只有在可勾选子树全部选中时出现在集合里；部分选中是派生的显示
+/// 状态，不是已勾选值。
+type CheckCallback = dyn Fn(Vec<String>);
+
+#[derive(Clone)]
+pub struct TreeCheckHandler(Rc<CheckCallback>);
+
+impl TreeCheckHandler {
+    /// 从可重复调用的闭包构造。
+    pub fn new(handler: impl Fn(Vec<String>) + 'static) -> Self {
+        Self(Rc::new(handler))
+    }
+
+    /// 调用一次变化回调。
+    pub(crate) fn call(&self, keys: Vec<String>) {
+        (self.0)(keys);
+    }
+}
+
+impl<F: Fn(Vec<String>) + 'static> From<F> for TreeCheckHandler {
+    fn from(handler: F) -> Self {
+        Self::new(handler)
+    }
+}
+
+impl fmt::Debug for TreeCheckHandler {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("TreeCheckHandler")
     }
 }

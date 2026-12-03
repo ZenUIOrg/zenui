@@ -61,9 +61,10 @@ use zenui_macro::component;
 )]
 use zenui_runtime::{MountPlan, MountResult, Read};
 
-pub use node::TreeNode;
+pub use node::{TreeChildren, TreeNode};
 pub use options::{
-    TreeExpandHandler, TreeExpansion, TreeOptions, TreeSelectHandler, TreeSelection,
+    TreeCheckHandler, TreeChecked, TreeExpandHandler, TreeExpansion, TreeOptions,
+    TreeSelectHandler, TreeSelection,
 };
 
 /// 一棵可见行驱动的层级树。
