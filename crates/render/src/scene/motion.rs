@@ -18,7 +18,7 @@ use std::time::Duration;
 
 use taffy::NodeId as TaffyNodeId;
 use zenui_presentation::NodeId;
-use zenui_style::{LoopAnimation, LoopFrame, PaintTransform};
+use zenui_style::{Direction, LoopAnimation, LoopFrame, PaintTransform};
 
 use crate::layout::geometry::{Point, Rect};
 
@@ -215,6 +215,53 @@ pub(super) struct EnterPaint {
     pub(super) opacity: f32,
 }
 
+/// `slide-from` 的解析结果：元素从哪条边滑入与滑出。
+///
+/// `Start`/`End` 是行内逻辑边，按环境方向解析；其余是物理边。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum SlideSide {
+    Start,
+    End,
+    Left,
+    Right,
+    Top,
+    Bottom,
+}
+
+impl SlideSide {
+    /// 按 canonical 名称解析；未知名称返回 `None`。
+    pub(super) fn parse(value: &str) -> Option<Self> {
+        match value {
+            "start" => Some(Self::Start),
+            "end" => Some(Self::End),
+            "left" => Some(Self::Left),
+            "right" => Some(Self::Right),
+            "top" => Some(Self::Top),
+            "bottom" => Some(Self::Bottom),
+            _ => None,
+        }
+    }
+
+    /// 进入起点相对最终位置的绘制平移。
+    ///
+    /// 距离是元素自身的边框盒宽或高：面板因此完整地从边缘外滑入。逻辑边
+    /// 在 RTL 中指向另一侧。
+    pub(super) fn offset(self, rect: Rect, direction: Direction) -> Point {
+        let width = rect.width;
+        let height = rect.height;
+        match self {
+            Self::Start if direction.is_rtl() => Point::new(width, 0.0),
+            Self::Start => Point::new(-width, 0.0),
+            Self::End if direction.is_rtl() => Point::new(-width, 0.0),
+            Self::End => Point::new(width, 0.0),
+            Self::Left => Point::new(-width, 0.0),
+            Self::Right => Point::new(width, 0.0),
+            Self::Top => Point::new(0.0, -height),
+            Self::Bottom => Point::new(0.0, height),
+        }
+    }
+}
+
 /// 一个元素的 paint 过渡状态。
 struct StyleTrack {
     from: ResolvedStyle,
@@ -287,6 +334,10 @@ struct OverlayRetention {
     origin: Point,
     transition: Option<PaintTransition>,
     entries: Vec<PaintEntry>,
+    /// 与 `entries` 平行的逐条滑动偏移；没有 `slide-from` 祖先时为 0。
+    slides: Vec<Point>,
+    /// 子树至少有一个非零滑动偏移；退出时跳过整根缩放。
+    slide: bool,
 }
 
 /// 一个正在退出的 overlay。
@@ -295,6 +346,9 @@ struct OverlayExit {
     origin: Point,
     animation: OverlayAnimation,
     entries: Vec<PaintEntry>,
+    slides: Vec<Point>,
+    /// 源 overlay 子树有滑动标记；退出只淡出，不缩放。
+    slide: bool,
 }
 
 /// 每棵树的动画状态：时钟、paint 过渡与 overlay 生命周期。
@@ -306,6 +360,11 @@ pub(super) struct Motion {
     retention: HashMap<NodeId, OverlayRetention>,
     entering: HashMap<NodeId, OverlayAnimation>,
     exits: Vec<OverlayExit>,
+    /// 本帧每个带 `slide-from` 的元素在最终几何上的出场偏移。
+    ///
+    /// 发射时记录，`retain` 用祖先链把偏移展开到每条绘制记录，退出阶段
+    /// 因此不需要重新读取快照或布局。
+    slide_offsets: HashMap<NodeId, Point>,
     /// 本帧打开的 intrinsic overlay 根；保持发射顺序，退出与保留顺序因此
     /// 与 z/逻辑顺序一致且跨运行确定。
     current_roots: Vec<NodeId>,
@@ -323,6 +382,7 @@ impl Motion {
             retention: HashMap::new(),
             entering: HashMap::new(),
             exits: Vec::new(),
+            slide_offsets: HashMap::new(),
             current_roots: Vec::new(),
             touched: HashSet::new(),
             looping: false,
@@ -353,6 +413,8 @@ impl Motion {
         let enabled = animations_allowed(env);
         // 循环动画的采样发生在本次构建的发射阶段；先清空上一帧的活动标记。
         self.looping = false;
+        // 发射阶段重新记录；退出保留只读本帧的偏移。
+        self.slide_offsets.clear();
         let current: Vec<NodeId> = roots.iter().map(|(id, _)| *id).collect();
         let previous = std::mem::replace(&mut self.current_roots, current);
         if !enabled {
@@ -406,6 +468,8 @@ impl Motion {
                         easing: transition.easing(),
                     },
                     entries: retention.entries,
+                    slides: retention.slides,
+                    slide: retention.slide,
                 });
             }
         }
@@ -476,7 +540,10 @@ impl Motion {
     }
 
     /// overlay 根的进入状态；不在进入中或已经完成时返回 `None`。
-    pub(super) fn enter(&mut self, root: NodeId, origin: Point) -> Option<EnterPaint> {
+    ///
+    /// `slide` 为真时根只淡入、不缩放：平移由标记子树自己完成，整根缩放
+    /// 会把滑入起点拉回视口内，破坏边缘滑入。
+    pub(super) fn enter(&mut self, root: NodeId, origin: Point, slide: bool) -> Option<EnterPaint> {
         let animation = *self.entering.get(&root)?;
         let now = self.ticker.now_millis();
         if !animation.is_running(now) {
@@ -484,7 +551,11 @@ impl Motion {
         }
         let progress = animation.progress(now);
         Some(EnterPaint {
-            matrix: PaintMatrix::overlay_enter(origin, progress),
+            matrix: if slide {
+                PaintMatrix::IDENTITY
+            } else {
+                PaintMatrix::overlay_enter(origin, progress)
+            },
             opacity: progress,
         })
     }
@@ -497,14 +568,29 @@ impl Motion {
         self.exits.retain(|exit| exit.animation.is_running(now));
         for exit in &self.exits {
             let progress = exit.animation.progress(now);
-            let matrix = PaintMatrix::overlay_exit(exit.origin, progress);
-            for entry in &exit.entries {
+            let exit_matrix = if exit.slide {
+                PaintMatrix::IDENTITY
+            } else {
+                PaintMatrix::overlay_exit(exit.origin, progress)
+            };
+            for (index, entry) in exit.entries.iter().enumerate() {
                 let mut entry = entry.clone();
                 let opacity = entry.element.resolved.opacity();
                 entry.element.resolved = entry
                     .element
                     .resolved
                     .with_opacity(opacity * (1.0 - progress));
+                let slide = exit
+                    .slides
+                    .get(index)
+                    .copied()
+                    .unwrap_or(Point::new(0.0, 0.0));
+                // 退出时元素滑回进入边，再叠加整根的退出矩阵；滑动根的
+                // 退出矩阵是恒等，整根只淡出。
+                let matrix = exit_matrix.then(PaintMatrix::translate(
+                    slide.x * progress,
+                    slide.y * progress,
+                ));
                 entry.transform = matrix.then(entry.transform);
                 scene.paint.push(entry);
             }
@@ -532,21 +618,35 @@ impl Motion {
                     )
                 },
             );
-            let entries = scene
+            let mut entries = Vec::new();
+            let mut slides = Vec::new();
+            for entry in scene
                 .paint_elements()
                 .iter()
                 .filter(|entry| is_within(scene, entry.id(), *root))
-                .cloned()
-                .collect();
+            {
+                entries.push(entry.clone());
+                slides.push(slide_offset(scene, &self.slide_offsets, entry.id()));
+            }
+            let slide = slides
+                .iter()
+                .any(|offset| offset.x != 0.0 || offset.y != 0.0);
             self.retention.insert(
                 *root,
                 OverlayRetention {
                     origin,
                     transition: element.resolved_style().transition(),
                     entries,
+                    slides,
+                    slide,
                 },
             );
         }
+    }
+
+    /// 记录一个带 `slide-from` 的元素在最终几何上的出场偏移。
+    pub(super) fn record_slide(&mut self, id: NodeId, offset: Point) {
+        self.slide_offsets.insert(id, offset);
     }
 
     /// 结束一次构建：清理轨迹并报告活动动画与下一帧时间。
@@ -596,6 +696,24 @@ fn animations_allowed(env: &SceneEnv) -> bool {
     !env.reduced_motion() && !env.high_contrast()
 }
 
+/// 一条绘制记录沿祖先链累计的滑动偏移。
+///
+/// 多个 `slide-from` 祖先的组合与进入阶段的绘制变换一致：每一层都把自身
+/// 尺寸的位移加到整棵子树上。
+fn slide_offset(scene: &Scene, offsets: &HashMap<NodeId, Point>, id: NodeId) -> Point {
+    let mut x = 0.0;
+    let mut y = 0.0;
+    let mut current = Some(id);
+    while let Some(node) = current {
+        if let Some(offset) = offsets.get(&node) {
+            x += offset.x;
+            y += offset.y;
+        }
+        current = scene.node(node).and_then(|element| element.parent());
+    }
+    Point::new(x, y)
+}
+
 /// 元素是否属于 `root` 的绘制子树（含根本身）。
 fn is_within(scene: &Scene, node: NodeId, root: NodeId) -> bool {
     let mut current = Some(node);
@@ -613,9 +731,9 @@ fn is_within(scene: &Scene, node: NodeId, root: NodeId) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::{PaintMatrix, Ticker};
+    use super::{PaintMatrix, SlideSide, Ticker};
     use crate::layout::geometry::{Point, Rect};
-    use zenui_style::PaintTransform;
+    use zenui_style::{Direction, PaintTransform};
 
     #[test]
     fn the_ticker_starts_at_zero_and_advances_monotonically() {
@@ -638,6 +756,46 @@ mod tests {
         let mapped = matrix.map_rect(Rect::new(40.0, 40.0, 20.0, 20.0));
         assert_eq!((mapped.x, mapped.y), (31.0, 30.0));
         assert_eq!((mapped.width, mapped.height), (40.0, 40.0));
+    }
+
+    #[test]
+    fn slide_sides_resolve_logical_edges_against_direction() {
+        let rect = Rect::new(300.0, 0.0, 100.0, 240.0);
+        assert_eq!(SlideSide::parse("start"), Some(SlideSide::Start));
+        assert_eq!(SlideSide::parse("diagonal"), None);
+        assert_eq!(
+            SlideSide::Start.offset(rect, Direction::Ltr),
+            Point::new(-100.0, 0.0)
+        );
+        assert_eq!(
+            SlideSide::Start.offset(rect, Direction::Rtl),
+            Point::new(100.0, 0.0)
+        );
+        assert_eq!(
+            SlideSide::End.offset(rect, Direction::Ltr),
+            Point::new(100.0, 0.0)
+        );
+        assert_eq!(
+            SlideSide::End.offset(rect, Direction::Rtl),
+            Point::new(-100.0, 0.0)
+        );
+        assert_eq!(
+            SlideSide::Left.offset(rect, Direction::Rtl),
+            Point::new(-100.0, 0.0),
+            "physical edges do not flip"
+        );
+        assert_eq!(
+            SlideSide::Right.offset(rect, Direction::Rtl),
+            Point::new(100.0, 0.0)
+        );
+        assert_eq!(
+            SlideSide::Top.offset(rect, Direction::Ltr),
+            Point::new(0.0, -240.0)
+        );
+        assert_eq!(
+            SlideSide::Bottom.offset(rect, Direction::Ltr),
+            Point::new(0.0, 240.0)
+        );
     }
 
     #[test]

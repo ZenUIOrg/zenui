@@ -934,3 +934,172 @@ fn scroll_geometry_is_untouched_by_paint_transforms() {
         vec![Some(node(2)), None]
     );
 }
+
+/// 一个窗口框架内的贴边面板；`slide` 是面板的 `slide-from` 值。
+fn sheet_frame(open: bool, slide: &str) -> SnapshotNode {
+    element(
+        3,
+        "overlay",
+        "frame",
+        "relative transition-fast",
+        Vec::new(),
+        vec![
+            SnapshotAttr::new("frame", SnapshotValue::Text(String::from("window"))),
+            SnapshotAttr::new("open", SnapshotValue::Bool(open)),
+        ],
+        vec![
+            element(
+                5,
+                "view",
+                "backdrop",
+                "absolute inset-0",
+                Vec::new(),
+                Vec::new(),
+                Vec::new(),
+            ),
+            element(
+                4,
+                "view",
+                "panel",
+                "absolute top-0 bottom-0 right-0",
+                size(100.0, 300.0),
+                vec![SnapshotAttr::new(
+                    "slide-from",
+                    SnapshotValue::Text(String::from(slide)),
+                )],
+                Vec::new(),
+            ),
+        ],
+    )
+}
+
+#[test]
+fn slide_from_translates_the_marked_panel_only_during_the_overlay_enter() {
+    let closed = snapshot(1, vec![page(vec![sheet_frame(false, "end")])]);
+    let open = snapshot(2, vec![page(vec![sheet_frame(true, "end")])]);
+    let mut cache = SceneCache::new();
+    let env = SceneEnv::default();
+    build(&mut cache, &closed, &env);
+
+    let entering = build(&mut cache, &open, &env);
+    let panel = entering.node(node(4)).expect("the entering panel");
+    let rect = panel.rect();
+    assert_eq!(rect, Rect::new(300.0, 0.0, 100.0, 300.0));
+    assert!(
+        entering.is_animating(),
+        "the declared frame transition runs"
+    );
+    assert!(
+        (panel.paint_bounds().x - 399.0).abs() < 1.5,
+        "the slide starts fully outside the panel's final right edge: {:?}",
+        panel.paint_bounds()
+    );
+    assert!(
+        (panel.paint_bounds().width - (rect.width + 2.0)).abs() < 0.5,
+        "the slide is a translation, not a resize"
+    );
+    assert!(
+        panel.resolved_style().opacity() < 0.001,
+        "the whole frame fades in while the panel slides"
+    );
+    let backdrop = entering.node(node(5)).expect("the backdrop");
+    let backdrop_bounds = backdrop.paint_bounds();
+    assert!(
+        (backdrop_bounds.x + 1.0).abs() < 0.5
+            && (backdrop_bounds.y + 1.0).abs() < 0.5
+            && (backdrop_bounds.width - 402.0).abs() < 0.5
+            && (backdrop_bounds.height - 302.0).abs() < 0.5,
+        "the backdrop does not slide: {backdrop_bounds:?}"
+    );
+    assert!(
+        backdrop.resolved_style().opacity() < 0.001,
+        "the backdrop fades instead of moving"
+    );
+
+    cache.advance(Duration::from_millis(50));
+    let middle = build(&mut cache, &open, &env);
+    let panel = middle.node(node(4)).expect("the sliding panel");
+    assert_eq!(panel.rect(), rect, "hit geometry stays stable");
+    assert!(
+        panel.paint_bounds().x > rect.x + 10.0,
+        "the panel is still sliding in at the midpoint: {:?}",
+        panel.paint_bounds()
+    );
+
+    cache.advance(Duration::from_millis(70));
+    let done = build(&mut cache, &open, &env);
+    let panel = done.node(node(4)).expect("the settled panel");
+    assert_eq!(panel.rect(), rect);
+    assert!(
+        (panel.paint_bounds().x - (rect.x - 1.0)).abs() < 0.5
+            && (panel.paint_bounds().width - (rect.width + 2.0)).abs() < 0.5,
+        "the settled panel paints on its final rect: {:?}",
+        panel.paint_bounds()
+    );
+    assert!((panel.resolved_style().opacity() - 1.0).abs() < 0.001);
+    assert!(!done.is_animating());
+}
+
+#[test]
+fn slide_from_resolves_logical_edges_against_the_environment_direction() {
+    let closed = snapshot(1, vec![page(vec![sheet_frame(false, "start")])]);
+    let open = snapshot(2, vec![page(vec![sheet_frame(true, "start")])]);
+    let mut cache = SceneCache::new();
+    let env = SceneEnv::default().with_direction(zenui::style::Direction::Rtl);
+    build(&mut cache, &closed, &env);
+    let entering = build(&mut cache, &open, &env);
+    let panel = entering.node(node(4)).expect("the entering panel");
+    assert_eq!(
+        panel.rect().x,
+        300.0,
+        "the panel is on the physical right in RTL"
+    );
+    assert!(
+        (panel.paint_bounds().x - 399.0).abs() < 1.5,
+        "logical start slides in from the RTL start edge: {:?}",
+        panel.paint_bounds()
+    );
+}
+
+#[test]
+fn reduced_motion_skips_the_slide_and_presents_the_final_rect() {
+    let closed = snapshot(1, vec![page(vec![sheet_frame(false, "end")])]);
+    let open = snapshot(2, vec![page(vec![sheet_frame(true, "end")])]);
+    let mut cache = SceneCache::new();
+    let env = SceneEnv::default().with_reduced_motion(true);
+    build(&mut cache, &closed, &env);
+    let scene = build(&mut cache, &open, &env);
+    let panel = scene.node(node(4)).expect("the panel");
+    assert_eq!(panel.rect(), Rect::new(300.0, 0.0, 100.0, 300.0));
+    assert!(
+        (panel.paint_bounds().x - 299.0).abs() < 0.5
+            && (panel.paint_bounds().width - 102.0).abs() < 0.5,
+        "reduced motion paints the final rect with the damage margin: {:?}",
+        panel.paint_bounds()
+    );
+    assert!(!scene.is_animating());
+}
+
+#[test]
+fn slide_from_rejects_unknown_edges() {
+    let snapshot = snapshot(
+        1,
+        vec![page(vec![element(
+            2,
+            "view",
+            "bad slide",
+            "",
+            size(10.0, 10.0),
+            vec![SnapshotAttr::new(
+                "slide-from",
+                SnapshotValue::Text(String::from("diagonal")),
+            )],
+            Vec::new(),
+        )])],
+    );
+    let error = Scene::build(&snapshot, viewport()).expect_err("an unknown slide edge");
+    assert!(
+        matches!(error, zenui_render::SceneError::InvalidAttributeValue { node, .. } if node == self::node(2)),
+        "unexpected error: {error:?}"
+    );
+}

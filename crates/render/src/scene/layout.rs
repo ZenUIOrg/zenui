@@ -452,6 +452,7 @@ impl Emitter<'_> {
         let icon_shape = meta.icon.clone();
         let declared_cursor = meta.cursor;
         let cursor_control = meta.cursor_control;
+        let slide = meta.slide;
         // 中间帧只替换绘制值；`meta.resolved` 保留目标值，下一次构建继续与
         // 目标比较。进入中的 overlay 把整体透明度乘到自身与全部后代。
         let mut resolved = self.motion.style(id, target_style, self.env);
@@ -701,6 +702,17 @@ impl Emitter<'_> {
             }
             resolved = resolved.with_opacity(resolved.opacity() * frame.opacity());
         }
+        // `slide-from` 只改绘制：进入中的 overlay 让标记子树从声明边滑入，
+        // 稳定矩形、命中与辅助功能边界仍读最终几何。偏移同时记入动画状态，
+        // 退出保留据此让同一子树滑出。
+        if let Some(side) = slide {
+            let offset = side.offset(rect, self.env.direction());
+            self.motion.record_slide(id, offset);
+            if enter_opacity < 1.0 {
+                let reveal = 1.0 - enter_opacity;
+                own = PaintMatrix::translate(offset.x * reveal, offset.y * reveal).then(own);
+            }
+        }
         let world = ancestor
             .then(own)
             .then(PaintMatrix::translate(translation.x, translation.y));
@@ -738,6 +750,7 @@ impl Emitter<'_> {
             caret_stops: scene_stops,
             word_ranges,
             placement: None,
+            hit_transparent: meta.hit_transparent,
             icon: scene_icon,
             image: scene_image,
             paint_bounds: world.map_rect(local_bounds),
@@ -966,7 +979,7 @@ impl Emitter<'_> {
                 rect.x + placement.transform_origin().x,
                 rect.y + placement.transform_origin().y,
             );
-            let enter = self.motion.enter(unit.id, transform_origin);
+            let enter = self.motion.enter(unit.id, transform_origin, spec.slide);
             let (ancestor, enter_opacity) = enter.map_or((PaintMatrix::IDENTITY, 1.0), |enter| {
                 (enter.matrix, enter.opacity)
             });

@@ -55,6 +55,10 @@ pub(super) struct NodeMeta {
     pub(super) cursor: Option<Cursor>,
     /// 元素是否是禁用时显示 `not-allowed` 的交互控件。
     pub(super) cursor_control: bool,
+    /// `slide-from` 的解析结果；只影响 overlay 进出场的绘制平移。
+    pub(super) slide: Option<crate::scene::motion::SlideSide>,
+    /// 元素矩形不参与指针命中。
+    pub(super) hit_transparent: bool,
     /// 直接子节点的 key 顺序；元素节点使用。
     pub(super) child_keys: Vec<PresentationKey>,
     /// 解析这条样式时使用的尺寸环境；container 条件是它的函数。
@@ -674,6 +678,8 @@ impl RetainedLayout {
         meta.image = fresh.image;
         meta.cursor = fresh.cursor;
         meta.cursor_control = fresh.cursor_control;
+        meta.slide = fresh.slide;
+        meta.hit_transparent = fresh.hit_transparent;
         meta.size_context = size;
         if let Some(display) = fresh.display_text {
             meta.text = Some(TextContext::new(display, fresh.resolved.text_style()));
@@ -877,6 +883,8 @@ impl RetainedLayout {
                         image: layout.image,
                         cursor: layout.cursor,
                         cursor_control: layout.cursor_control,
+                        slide: layout.slide,
+                        hit_transparent: layout.hit_transparent,
                         child_keys: element.children().map(SnapshotNode::key).collect(),
                         size_context: size,
                     },
@@ -904,6 +912,8 @@ impl RetainedLayout {
                         image: None,
                         cursor: None,
                         cursor_control: false,
+                        slide: None,
+                        hit_transparent: false,
                         child_keys: Vec::new(),
                         size_context: SizeContext::viewport(viewport.width(), viewport.height()),
                     },

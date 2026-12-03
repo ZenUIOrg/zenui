@@ -19,6 +19,7 @@ mod resizable_split;
 mod scroll;
 mod select_listbox;
 mod selection_controls;
+mod sheet;
 mod slider;
 mod table;
 mod text_fields;

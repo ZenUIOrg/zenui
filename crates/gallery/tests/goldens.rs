@@ -75,7 +75,7 @@ fn golden_files_match_the_page_index() {
 
 #[test]
 fn the_matrix_covers_pages_themes_scales_and_states() {
-    assert_eq!(golden::all_cells().len(), 88);
+    assert_eq!(golden::all_cells().len(), 94);
     assert_eq!(golden::cells(Page::Rtl).len(), 12);
     assert_eq!(golden::cells(Page::TextScale).len(), 12);
     assert_eq!(golden::cells(Page::Actions).len(), 8);

@@ -13,7 +13,7 @@
 //! 子树按视口尺寸布局，服务需要背板铺满窗口的模态层（dialog、sheet）。它
 //! 不接受锚点或 side 放置键；最终矩形是视口，动画原点是视口中心。
 
-use zenui_presentation::{NodeId, SnapshotAttr, SnapshotElement};
+use zenui_presentation::{NodeId, SnapshotAttr, SnapshotElement, SnapshotNode};
 use zenui_style::vocabulary::{CollisionPolicy, PlacementAlign, PlacementSide};
 
 use crate::SceneError;
@@ -41,6 +41,9 @@ pub(super) struct OverlaySpec {
     pub(super) anchor: Option<NodeId>,
     pub(super) point: Option<Point>,
     pub(super) frame: OverlayFrame,
+    /// 子树里有元素声明 `slide-from`；根进出场改用纯淡入淡出，平移交给
+    /// 标记子树，避免整根缩放破坏边缘滑入。
+    pub(super) slide: bool,
 }
 
 impl OverlaySpec {
@@ -123,6 +126,7 @@ impl OverlaySpec {
                 None => return Err(invalid(node, "frame must be text")),
             },
         };
+        let slide = subtree_has_slide(element);
         if frame == OverlayFrame::Window {
             if anchor.is_some() || point.is_some() {
                 return Err(invalid(
@@ -149,6 +153,7 @@ impl OverlaySpec {
             anchor,
             point,
             frame,
+            slide,
         })
     }
 }
@@ -158,6 +163,20 @@ fn invalid(node: NodeId, reason: &str) -> SceneError {
         node,
         reason: reason.to_owned(),
     }
+}
+
+/// 子树（含根）是否声明了 `slide-from`。
+///
+/// 只用它决定窗口框架的进出场是否退化为纯淡入淡出；滑动本身由标记元素
+/// 按自己的最终矩形计算，根不需要知道具体边。
+fn subtree_has_slide(element: &SnapshotElement) -> bool {
+    if element.attr("slide-from").is_some() {
+        return true;
+    }
+    element.children().any(|child| match child {
+        SnapshotNode::Element(child) => subtree_has_slide(child),
+        SnapshotNode::Text(_) => false,
+    })
 }
 
 fn number_attr(

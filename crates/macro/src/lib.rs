@@ -376,6 +376,8 @@ fn attr_key_tokens(key: AttrKey, root: &syn::Path) -> TokenStream {
         AttrKey::AnchorX => quote! { AnchorX },
         AttrKey::AnchorY => quote! { AnchorY },
         AttrKey::Frame => quote! { Frame },
+        AttrKey::SlideFrom => quote! { SlideFrom },
+        AttrKey::HitTransparent => quote! { HitTransparent },
     };
     quote! { #root::style::vocabulary::AttrKey::#variant }
 }
@@ -1377,7 +1379,9 @@ fn lower_semantic(
         | AttrKey::Collision
         | AttrKey::AnchorX
         | AttrKey::AnchorY
-        | AttrKey::Frame => unreachable!("data and role keys have dedicated paths"),
+        | AttrKey::Frame
+        | AttrKey::SlideFrom
+        | AttrKey::HitTransparent => unreachable!("data and role keys have dedicated paths"),
     }
 }
 

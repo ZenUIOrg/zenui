@@ -12,6 +12,7 @@ mod forms;
 mod high_contrast;
 mod navigation;
 mod overlays;
+mod panels;
 mod rtl;
 mod states;
 mod text_scale;
@@ -27,6 +28,7 @@ pub(crate) use forms::FormsPage;
 pub(crate) use high_contrast::HighContrastPage;
 pub(crate) use navigation::NavigationPage;
 pub(crate) use overlays::OverlaysPage;
+pub(crate) use panels::PanelsPage;
 pub(crate) use rtl::RtlPage;
 pub(crate) use states::StatesPage;
 pub(crate) use text_scale::TextScalePage;
@@ -41,6 +43,8 @@ pub enum Page {
     Forms,
     /// 锚点浮层、提示与模态对话框。
     Overlays,
+    /// 模态 Sheet 与非模态 Drawer 的边缘面板。
+    Panels,
     /// 标签条、面包屑、列表侧栏、菜单与工具栏。
     Navigation,
     /// 状态区、警报、toast 视觉、进度与空状态。
@@ -63,10 +67,11 @@ pub enum Page {
 
 impl Page {
     /// 全部页面，按黄金文件的固定顺序。
-    pub const ALL: [Self; 12] = [
+    pub const ALL: [Self; 13] = [
         Self::Actions,
         Self::Forms,
         Self::Overlays,
+        Self::Panels,
         Self::Navigation,
         Self::Feedback,
         Self::Display,
@@ -84,6 +89,7 @@ impl Page {
             Self::Actions => "actions",
             Self::Forms => "forms",
             Self::Overlays => "overlays",
+            Self::Panels => "panels",
             Self::Navigation => "navigation",
             Self::Feedback => "feedback",
             Self::Display => "display",
@@ -102,6 +108,7 @@ impl Page {
             Self::Actions => "Actions",
             Self::Forms => "Forms",
             Self::Overlays => "Overlays",
+            Self::Panels => "Panels",
             Self::Navigation => "Navigation",
             Self::Feedback => "Feedback",
             Self::Display => "Display",
@@ -120,6 +127,7 @@ impl Page {
             Self::Actions => view! { <ActionsPage /> },
             Self::Forms => view! { <FormsPage /> },
             Self::Overlays => view! { <OverlaysPage /> },
+            Self::Panels => view! { <PanelsPage /> },
             Self::Navigation => view! { <NavigationPage /> },
             Self::Feedback => view! { <FeedbackPage /> },
             Self::Display => view! { <DisplayPage /> },

@@ -38,6 +38,7 @@ mod resizable_split;
 mod scroll_view;
 mod segmented;
 pub mod select;
+mod sheet;
 mod slider;
 mod switch;
 mod table;
@@ -116,6 +117,10 @@ pub use segmented::{
     SegmentEntry, SegmentedChange, SegmentedControl, SegmentedOptions, SegmentedSelection,
 };
 pub use select::{Select, SelectHandle, SelectOpen, SelectOpenChange, SelectOptions};
+pub use sheet::{
+    Drawer, DrawerController, Sheet, SheetChangeHandler, SheetCloseHandler, SheetController,
+    SheetOpen, SheetOptions, SheetSide,
+};
 pub use slider::{
     RangeSlider, RangeSliderHandler, RangeSliderValue, Slider, SliderFlag, SliderHandler,
     SliderOptions, SliderOrientation, SliderValue,

@@ -7,8 +7,9 @@ use super::{UnknownName, VocabularyEntry, VocabularyKind};
 /// [`AttrKey::is_data`] 的键留在呈现快照的属性列表里：`value`、`checked`、
 /// `disabled`、`id`、`type`、`name`、`alt`、编辑器配置键（`multiline`、
 /// `rows`、`placeholder`、`password`、`max-length`）、`tab-index`、
-/// `access-key` 与 overlay 放置键（`open`、`side`、`align`、`offset`、
-/// `collision`、`anchor-x`、`anchor-y`、`frame`）。其余键是语义属性，只经类型化值进入
+/// `access-key`、动效/命中键 `slide-from` 与 `hit-transparent`，以及 overlay
+/// 数据键（`open`、`side`、`align`、`offset`、`collision`、`anchor-x`、
+/// `anchor-y`、`frame`）。其余键是语义属性，只经类型化值进入
 /// `SnapshotSemantics`；`label` 与 `pressed` 继续接受旧名 `aria:label`、
 /// `aria:pressed`，但旧名只影响宏输入，不改变快照的属性列表。
 ///
@@ -126,6 +127,18 @@ pub enum AttrKey {
     /// 窗口框架用于模态层：子树按视口尺寸布局，内容自行居中或贴边；
     /// 它与锚点放置互斥，服务 dialog、sheet 一类窗口级浮层。
     Frame,
+    /// 进出场滑动方向：`start`、`end`、`left`、`right`、`top` 或 `bottom`。
+    ///
+    /// 只改变所属 overlay 进入/退出时的绘制平移：元素沿声明边从自身尺寸的
+    /// 位移滑入或滑出，稳定几何、命中与辅助功能边界不变。`start`/`end`
+    /// 按环境方向解析。没有 overlay 动画时是静默无操作。
+    SlideFrom,
+    /// 元素自身矩形是否不参与指针命中；子元素仍然命中。
+    ///
+    /// 非模态浮层用它让面板之外的页面继续接收指针输入，边缘面板的逻辑
+    /// 间隔也用它让背板或 dismiss 层接收外点。它只影响指针命中与光标，
+    /// 不改变绘制、层叠或辅助功能边界。
+    HitTransparent,
 }
 
 /// 当前属性键登记表；顺序即迭代顺序。
@@ -174,6 +187,8 @@ pub const ATTR_KEYS: &[VocabularyEntry<AttrKey>] = &[
     VocabularyEntry::new(AttrKey::AnchorX, "anchor-x"),
     VocabularyEntry::new(AttrKey::AnchorY, "anchor-y"),
     VocabularyEntry::new(AttrKey::Frame, "frame"),
+    VocabularyEntry::new(AttrKey::SlideFrom, "slide-from"),
+    VocabularyEntry::new(AttrKey::HitTransparent, "hit-transparent"),
 ];
 
 impl AttrKey {
@@ -187,11 +202,12 @@ impl AttrKey {
         super::lookup(ATTR_KEYS, VocabularyKind::Attribute, name)
     }
 
-    /// 数据属性：通用数据键、`name`、`alt` 与 overlay 放置键。
+    /// 数据属性：通用数据键、`name`、`alt`、动效/命中键与 overlay 数据键。
     ///
     /// 数据属性按源码拼写留在呈现快照的属性列表里，由运行时与渲染器读取。
-    /// overlay 放置键（含 `frame`）只由 `overlay` intrinsic 消费，场景拒绝
-    /// 其他元素上的这些属性。
+    /// overlay 数据键（含 `frame`）只由 `overlay` intrinsic 消费，场景拒绝
+    /// 其他元素上的这些属性；`slide-from` 与 `hit-transparent` 可用于任意
+    /// 元素。
     pub const fn is_data(self) -> bool {
         matches!(
             self,
@@ -217,6 +233,8 @@ impl AttrKey {
                 | Self::AnchorX
                 | Self::AnchorY
                 | Self::Frame
+                | Self::SlideFrom
+                | Self::HitTransparent
         )
     }
 

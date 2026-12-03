@@ -104,6 +104,15 @@ pub enum SceneError {
         /// 具体拒绝原因。
         reason: String,
     },
+    /// 数据属性的取值无法解析。
+    InvalidAttributeValue {
+        /// 携带无效属性的元素。
+        node: NodeId,
+        /// 属性名。
+        name: &'static str,
+        /// 具体拒绝原因。
+        reason: String,
+    },
     /// overlay 声明的锚点不是本场景里的已提交元素。
     ///
     /// 运行时构建快照时不会发布已卸载目标的锚点关系；手工快照或指向关闭
@@ -190,6 +199,9 @@ impl fmt::Display for SceneError {
             },
             Self::InvalidPlacement { node, reason } => {
                 write!(f, "{node:?} has an invalid overlay placement: {reason}")
+            }
+            Self::InvalidAttributeValue { node, name, reason } => {
+                write!(f, "{node:?} has an invalid {name:?} attribute: {reason}")
             }
             Self::MissingAnchor { node, anchor } => {
                 write!(
