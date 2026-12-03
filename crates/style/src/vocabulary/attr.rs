@@ -21,7 +21,8 @@ use super::{UnknownName, VocabularyEntry, VocabularyKind};
 /// 词表，`style:*` 由宏按属性名类型检查，事件由 [`EventKey`](super::EventKey) 登记。
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum AttrKey {
-    /// 控件的值；`text-input` 当前以字符串使用该键。
+    /// 控件的值；`text-input` 以已提交编辑文本使用该键，`combobox` 以显示
+    /// 文本投影为 UIA ValuePattern。
     Value,
     /// 勾选状态；`checkbox` 当前使用该键。
     Checked,

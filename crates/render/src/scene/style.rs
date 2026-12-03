@@ -9,7 +9,8 @@ use taffy::prelude::{
     TaffyMaxContent, TaffyMinContent, TaffyZero, TrackSizingFunction, length, percent,
 };
 use taffy::style::{
-    Direction as TaffyDirection, GridTemplateComponent, GridTemplateRepetition, RepetitionCount,
+    Direction as TaffyDirection, GridTemplateComponent, GridTemplateRepetition,
+    LengthPercentageAuto, RepetitionCount,
 };
 use zenui_presentation::{NodeId, SnapshotElement};
 use zenui_style::theme::Theme;
@@ -708,6 +709,7 @@ pub(super) fn resolve_style(
     let mut resolved = ResolvedStyle::initial();
     let mut width = None;
     let mut height = None;
+    let mut max_height = None;
     let mut cursor = None;
     let mut winners: HashMap<Property, (StyleOrigin, Condition)> = HashMap::new();
     for declaration in declarations {
@@ -752,6 +754,7 @@ pub(super) fn resolve_style(
             &mut resolved,
             &mut width,
             &mut height,
+            &mut max_height,
             node,
             declaration.property(),
             value,
@@ -773,6 +776,9 @@ pub(super) fn resolve_style(
     if let Some(height) = height {
         style.size.height = extent_dimension(height, resolved.text.size);
     }
+    if let Some(height) = max_height {
+        style.max_size.height = extent_auto(height, resolved.text.size);
+    }
     Ok((style, resolved, cursor))
 }
 
@@ -784,6 +790,14 @@ fn extent_dimension(extent: Length, font_size: f32) -> taffy::prelude::Dimension
     match extent.percent_value() {
         Some(percent_value) => percent(percent_value / 100.0),
         None => length(extent.resolve(font_size)),
+    }
+}
+
+/// 动态最大尺寸与 `size` 使用不同的 Taffy 类型；`auto` 是合法值。
+fn extent_auto(extent: Length, font_size: f32) -> LengthPercentageAuto {
+    match extent.percent_value() {
+        Some(percent_value) => LengthPercentageAuto::percent(percent_value / 100.0),
+        None => LengthPercentageAuto::length(extent.resolve(font_size)),
     }
 }
 
@@ -902,6 +916,7 @@ fn apply_declaration(
     resolved: &mut ResolvedStyle,
     width: &mut Option<zenui_style::Length>,
     height: &mut Option<zenui_style::Length>,
+    max_height: &mut Option<zenui_style::Length>,
     node: NodeId,
     property: Property,
     value: StyleValue,
@@ -1011,6 +1026,7 @@ fn apply_declaration(
         }
         (Property::Width, StyleValue::Length(extent)) => *width = Some(extent),
         (Property::Height, StyleValue::Length(extent)) => *height = Some(extent),
+        (Property::MaxHeight, StyleValue::Length(extent)) => *max_height = Some(extent),
         (Property::MinWidth, StyleValue::Points(points)) => {
             style.min_size.width = length(points as f32);
         }
@@ -1022,6 +1038,7 @@ fn apply_declaration(
         }
         (Property::MaxHeight, StyleValue::Points(points)) => {
             style.max_size.height = length(points as f32);
+            *max_height = None;
         }
         (Property::Position, StyleValue::Position(position)) => {
             style.position = match position {

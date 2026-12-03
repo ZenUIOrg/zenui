@@ -23,10 +23,12 @@ mod dialog;
 mod disclosure;
 mod feedback;
 mod field;
+pub mod listbox;
 pub mod menu;
 mod number_input;
 mod props;
 mod radio;
+pub mod select;
 mod slider;
 mod switch;
 mod tabs;
@@ -64,6 +66,9 @@ pub use feedback::{
     Spinner, SpinnerOptions, SpinnerSize, SpinnerTone,
 };
 pub use field::{Field, FieldContext, FieldControl, FieldFlag, FieldOptions, FieldSubmitHandler};
+pub use listbox::{
+    ListEntry, ListGroup, ListOption, ListSelection, ListSelectionChange, Listbox, ListboxOptions,
+};
 pub use menu::{
     DropdownMenu, DropdownMenuOptions, Menu, MenuActivate, MenuCheckboxItem, MenuChecked,
     MenuCheckedChange, MenuDismiss, MenuEntry, MenuGroup, MenuHandle, MenuItem, MenuOpen,
@@ -71,6 +76,7 @@ pub use menu::{
 };
 pub use number_input::{NumberInput, NumberInputHandler, NumberInputInitial, NumberInputOptions};
 pub use radio::{RadioGroup, RadioGroupConfig, RadioItem, RadioSelection};
+pub use select::{Select, SelectHandle, SelectOpen, SelectOpenChange, SelectOptions};
 pub use slider::{
     RangeSlider, RangeSliderHandler, RangeSliderValue, Slider, SliderFlag, SliderHandler,
     SliderOptions, SliderOrientation, SliderValue,

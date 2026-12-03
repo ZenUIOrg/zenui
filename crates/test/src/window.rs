@@ -97,7 +97,9 @@ impl<'a> TestWindow<'a> {
     /// 带修饰键的点击；`Shift` 在文本输入已聚焦时扩展 selection。
     ///
     /// 与真实宿主相同：按下时从已提交场景算好 caret、词区间与视觉行区间，
-    /// 抬起后的 click 合成按点击次数选择词或行。
+    /// 抬起后的 click 合成按点击次数选择词或行。修饰键同时进入指针输入与
+    /// 合成 click 的 `ClickEvent::modifiers()`，组件可用它实现 Ctrl 切换与
+    /// Shift 范围选择。
     pub fn click_at_with(
         &mut self,
         x: f32,
@@ -134,6 +136,7 @@ impl<'a> TestWindow<'a> {
             Some(zenui::view::MouseButton::Primary),
             zenui::view::PointerButtons::new(true, false, false),
             path.clone(),
+            modifiers,
         )?;
         self.app
             .runtime_mut()
@@ -147,6 +150,7 @@ impl<'a> TestWindow<'a> {
             Some(zenui::view::MouseButton::Primary),
             zenui::view::PointerButtons::NONE,
             path,
+            modifiers,
         )?;
         Ok(report)
     }
@@ -179,6 +183,7 @@ impl<'a> TestWindow<'a> {
                 zenui::view::PointerButtons::NONE
             },
             path,
+            Modifiers::default(),
         )
     }
 
@@ -205,6 +210,7 @@ impl<'a> TestWindow<'a> {
             None,
             zenui::view::PointerButtons::NONE,
             path,
+            Modifiers::default(),
         )
     }
 
@@ -232,6 +238,7 @@ impl<'a> TestWindow<'a> {
             primary.then_some(zenui::view::MouseButton::Primary),
             zenui::view::PointerButtons::NONE,
             path,
+            Modifiers::default(),
         )
     }
 
@@ -247,6 +254,7 @@ impl<'a> TestWindow<'a> {
             None,
             zenui::view::PointerButtons::NONE,
             path,
+            Modifiers::default(),
         )
     }
 
@@ -261,6 +269,7 @@ impl<'a> TestWindow<'a> {
             None,
             zenui::view::PointerButtons::NONE,
             None,
+            Modifiers::default(),
         )
     }
 
@@ -296,6 +305,7 @@ impl<'a> TestWindow<'a> {
         button: Option<zenui::view::MouseButton>,
         buttons: zenui::view::PointerButtons,
         path: Option<zenui::view::HitPath>,
+        modifiers: Modifiers,
     ) -> Result<TurnReport, TestError> {
         let mut input = zenui::view::PointerInput::new(
             kind,
@@ -305,6 +315,7 @@ impl<'a> TestWindow<'a> {
         )
         .with_button(button)
         .with_buttons(buttons)
+        .with_modifiers(modifiers)
         .with_pressure(if buttons.is_empty() { 0.0 } else { 1.0 });
         if let Some(path) = path {
             input = input.with_hit_path(Some(path));

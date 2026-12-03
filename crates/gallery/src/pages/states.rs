@@ -2,6 +2,9 @@
 
 use zenui::prelude::*;
 use zenui::ui::{Textarea, TextareaOptions, TextareaValue};
+use zenui::ui::ListSelection;
+use zenui::ui::listbox::{ListEntry, ListGroup, ListOption, Listbox, ListboxOptions};
+use zenui::ui::select::{Select, SelectHandle, SelectOptions};
 
 /// 控件状态矩阵。
 #[component]
@@ -87,7 +90,51 @@ pub(crate) fn StatesPage() -> MountResult<MountPlan> {
                     </view>
                     <text class="text-xs text-muted">"Disabled siblings block input without changing layout."</text>
                 </view>
+                <view class="flex-col gap-2 p-3 bg-surface border rounded-md">
+                    <text class="text-sm font-semibold">"Select and listbox"</text>
+                    <Select
+                        items={plan_items()}
+                        selected={ListSelection::single("pro")}
+                        label="Plan"
+                        on_change={|_keys: Vec<String>| {}}
+                        options={SelectOptions::new().placeholder("Choose a plan")}
+                        handle={SelectHandle::new()}
+                    />
+                    <Listbox
+                        items={language_items()}
+                        selected={vec!["rust".to_owned(), "go".to_owned()]}
+                        label="Languages"
+                        options={ListboxOptions::new().multiple(true)}
+                        on_change={|_keys: Vec<String>| {}}
+                    />
+                    <Listbox
+                        items={language_items()}
+                        selected={vec![] as Vec<String>}
+                        label="Disabled languages"
+                        options={ListboxOptions::new().multiple(true).disabled(true)}
+                        on_change={|_keys: Vec<String>| {}}
+                    />
+                </view>
             </view>
         </view>
     }
+}
+
+fn plan_items() -> Vec<ListEntry> {
+    vec![
+        ListEntry::option(ListOption::new("free", "Free")),
+        ListEntry::option(ListOption::new("pro", "Pro")),
+        ListEntry::option(ListOption::new("enterprise", "Enterprise").disabled(true)),
+    ]
+}
+
+fn language_items() -> Vec<ListEntry> {
+    vec![
+        ListEntry::group(ListGroup::new(
+            "Systems",
+            [ListOption::new("rust", "Rust"), ListOption::new("go", "Go")],
+        )),
+        ListEntry::separator(),
+        ListEntry::option(ListOption::new("ts", "TypeScript")),
+    ]
 }
