@@ -32,6 +32,7 @@ mod scroll_view;
 pub mod select;
 mod slider;
 mod switch;
+mod table;
 mod tabs;
 mod text_field;
 mod textarea;
@@ -84,6 +85,10 @@ pub use slider::{
     SliderOptions, SliderOrientation, SliderValue,
 };
 pub use switch::{Switch, SwitchValue};
+pub use table::{
+    Table, TableActivate, TableColumn, TableColumnWidth, TableOptions, TableRow, TableRowKey,
+    TableSelection, TableSelectionChange, TableStore,
+};
 pub use tabs::{TabEntry, Tabs, TabsHandler, TabsOptions, TabsSelection};
 pub use text_field::{
     PasswordInput, TextField, TextFieldHandler, TextFieldOptions, TextFieldValue,

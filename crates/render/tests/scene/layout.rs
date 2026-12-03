@@ -337,6 +337,54 @@ fn a_static_positioned_element_does_not_establish_a_containing_block() {
 }
 
 #[test]
+fn dynamic_inline_min_and_max_lengths_constrain_layout() {
+    let snapshot = snapshot(
+        1,
+        vec![element(
+            1,
+            "row",
+            "flex-row",
+            Vec::new(),
+            vec![
+                element(
+                    2,
+                    "min-width",
+                    "",
+                    vec![
+                        StyleDeclaration::inline(Property::MinWidth, StyleValue::Length(px(180.0))),
+                        width(40.0),
+                        height(10.0),
+                    ],
+                    Vec::new(),
+                ),
+                element(
+                    3,
+                    "max-height",
+                    "",
+                    vec![
+                        StyleDeclaration::inline(Property::MaxHeight, StyleValue::Length(px(30.0))),
+                        width(50.0),
+                        height(100.0),
+                    ],
+                    Vec::new(),
+                ),
+            ],
+        )],
+    );
+    let scene = build(&snapshot);
+    assert_eq!(
+        scene.node(node(2)).expect("min-width node").rect().width,
+        180.0,
+        "a dynamic inline min-width keeps the flex item from shrinking"
+    );
+    assert_eq!(
+        scene.node(node(3)).expect("max-height node").rect().height,
+        30.0,
+        "a dynamic inline max-height clamps the box"
+    );
+}
+
+#[test]
 fn min_and_max_constraints_clamp_the_absolute_box() {
     let snapshot = snapshot(
         1,
