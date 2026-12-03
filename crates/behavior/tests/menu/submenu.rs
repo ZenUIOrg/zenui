@@ -149,6 +149,45 @@ fn right_on_an_action_item_and_left_at_the_root_are_no_ops() {
 }
 
 #[test]
+fn a_disabled_submenu_is_skipped_and_cannot_be_opened() {
+    let items = vec![
+        MenuItem::action("before", "Before"),
+        MenuItem::submenu(
+            "locked",
+            "locked-sub",
+            "Locked",
+            vec![MenuItem::action("inside", "Inside")],
+        )
+        .with_disabled(true),
+        MenuItem::action("after", "After"),
+    ];
+    let (behavior, state) = start(MenuConfig::new(), items);
+    let out = opened(&behavior, &state);
+    assert_eq!(out.state.active(), Some(0));
+
+    let out = apply(&behavior, &out.state, MenuEvent::Key(Key::ArrowDown));
+    assert_eq!(
+        out.state.active(),
+        Some(2),
+        "navigation skips the disabled submenu"
+    );
+
+    let out = apply(&behavior, &out.state, MenuEvent::Key(Key::ArrowUp));
+    assert_eq!(out.state.active(), Some(0));
+    let out = apply(&behavior, &out.state, MenuEvent::Key(Key::ArrowRight));
+    assert!(!out.changed);
+    assert!(out.commands.is_empty());
+
+    let out = apply(&behavior, &out.state, super::support::text("l", 0));
+    assert_eq!(
+        out.state.active(),
+        Some(0),
+        "typeahead never targets a disabled item"
+    );
+    assert!(out.commands.is_empty(), "no focus command is emitted");
+}
+
+#[test]
 fn an_empty_submenu_opens_without_a_focus_command() {
     let items = vec![MenuItem::submenu("file", "file-sub", "File", Vec::new())];
     let (behavior, state) = start(MenuConfig::new(), items);

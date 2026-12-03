@@ -20,6 +20,12 @@ const ICON: &str = "w-4 h-4 text-muted";
 
 const CHEVRON: &str = "w-4 h-4 text-muted mirror-rtl";
 
+const CHECKBOX: &str = "w-4 h-4 flex-row items-center justify-center rounded-sm border border-default bg-surface checked:bg-accent checked:border-accent indeterminate:bg-accent indeterminate:border-accent disabled:opacity-50";
+
+const CHECKBOX_MARK: &str = "w-3 h-3 text-inverse";
+
+const STATUS: &str = "flex flex-row items-center gap-2 px-2 overflow-hidden text-sm text-muted";
+
 /// 树容器：有界视口的纵向滚动容器与辅助功能 Tree 根。
 pub(crate) fn panel_styles() -> &'static [StyleDeclaration] {
     static STYLES: LazyLock<Vec<StyleDeclaration>> = LazyLock::new(|| parse(PANEL));
@@ -41,6 +47,24 @@ pub(crate) fn icon_styles() -> &'static [StyleDeclaration] {
 /// 展开箭头：方向性图标在 RTL 中随行内方向镜像。
 pub(crate) fn chevron_styles() -> &'static [StyleDeclaration] {
     static STYLES: LazyLock<Vec<StyleDeclaration>> = LazyLock::new(|| parse(CHEVRON));
+    STYLES.as_slice()
+}
+
+/// 可勾选行的复选框：选中与部分选中都从 accent token 取色。
+pub(crate) fn checkbox_styles() -> &'static [StyleDeclaration] {
+    static STYLES: LazyLock<Vec<StyleDeclaration>> = LazyLock::new(|| parse(CHECKBOX));
+    STYLES.as_slice()
+}
+
+/// 复选框内的对勾/减号：前景色由 inverse token 提供。
+pub(crate) fn checkbox_mark_styles() -> &'static [StyleDeclaration] {
+    static STYLES: LazyLock<Vec<StyleDeclaration>> = LazyLock::new(|| parse(CHECKBOX_MARK));
+    STYLES.as_slice()
+}
+
+/// 延迟节点的加载/错误状态行：只读文本，不进入焦点或选择。
+pub(crate) fn status_styles() -> &'static [StyleDeclaration] {
+    static STYLES: LazyLock<Vec<StyleDeclaration>> = LazyLock::new(|| parse(STATUS));
     STYLES.as_slice()
 }
 

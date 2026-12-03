@@ -68,9 +68,9 @@
 - [滑块组件](reference/滑块组件.md)：`Slider` 与 `RangeSlider` 的 props、值模型、指针/键盘矩阵、方向与 RTL、刻度、禁用/只读与 UIA RangeValue。
 - [菜单与下拉菜单](reference/菜单与下拉菜单.md)：`Menu`/`DropdownMenu` 组件、项与选项、键盘/指针/typeahead、勾选值、dismiss 所有权、UIA 与 RTL。
 - [文本字段组件](reference/文本字段组件.md)：`TextField`、`PasswordInput`、`Textarea`、`NumberInput` 与 `Field` 的值模型、字段组合、密码/数字/多行策略、助记符与 UIA 映射。
-- [日历与日期选择器](reference/日历与日期选择器.md)：`Calendar` 与 `DatePicker` 的日期/月份值模型、六周网格、键盘矩阵、文本提交策略、locale/RTL 与 UIA Grid/Selection/ExpandCollapse。
+- [日历、日期范围与时间选择器](reference/日历与日期选择器.md)：`Calendar`、`RangeCalendar`、`DatePicker`、`DateRangePicker` 与 `TimePicker` 的日期/月份/范围/时间值模型、六周网格、范围预览与两次提交、时间步进、文本提交策略、locale/RTL 与 UIA Grid/Selection/ExpandCollapse/Value。
 - [基础表格](reference/表格组件.md)：`Table` 的行 Store、列宽与对齐、选择与键盘、窗口化行、吸顶表头、空/加载状态、UIA Table/Grid 与 RTL。
-- [树组件](reference/树组件.md)：`Tree` 的前序可见行、展开/选择所有权、键盘与 typeahead、滚动显露、辅助功能映射与规模边界。
+- [树组件](reference/树组件.md)：`Tree` 的前序可见行、展开/选择/勾选所有权、单选/多选与可勾选三态、延迟子节点、键盘与 typeahead、滚动显露、辅助功能映射与规模/拖拽边界。
 - [动效与绘制效果](reference/动效与绘制效果.md)：确定性时钟与帧调度、paint 过渡、overlay 进出场、阴影、绘制变换与 reduced motion。
 - [导航与折叠组件](reference/导航与折叠组件.md)：`Tabs`、`Accordion`、`Collapsible`、`SegmentedControl`、`Toolbar` 与 `Pagination` 的属性、键盘与焦点、受控值收敛、UIA 与溢出/边界。
 - [浮层组件](reference/浮层组件.md)：`Popover`/`Popconfirm`/`ToastHost` 的触发器与 dismiss 矩阵、受控打开、焦点、toast lane、实时区域与已知边界。

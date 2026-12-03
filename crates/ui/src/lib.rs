@@ -23,6 +23,7 @@ mod checkbox;
 pub mod combobox;
 mod control;
 mod date_picker;
+mod date_range;
 mod dialog;
 mod disclosure;
 mod drag_reorder;
@@ -45,6 +46,7 @@ mod table;
 mod tabs;
 mod text_field;
 mod textarea;
+mod time_picker;
 mod toolbar;
 mod tree;
 
@@ -67,6 +69,7 @@ pub use autocomplete::{
 };
 pub use calendar::{
     Calendar, CalendarHandler, CalendarMonth, CalendarMonthHandler, CalendarOptions, CalendarValue,
+    DateRangeHandler, DateRangeValue, RangeCalendar, RangeCalendarOptions,
 };
 pub use checkbox::{Checkbox, CheckboxValue};
 pub use combobox::{
@@ -79,6 +82,7 @@ pub use date_picker::{
     DatePicker, DatePickerHandler, DatePickerOpen, DatePickerOpenChange, DatePickerOptions,
     DatePickerValue,
 };
+pub use date_range::{DateRangePicker, DateRangePickerOptions};
 pub use dialog::{
     AlertDialog, AlertDialogOptions, Dialog, DialogActionHandler, DialogChangeHandler,
     DialogCloseHandler, DialogController, DialogOpen, DialogOptions,
@@ -135,12 +139,14 @@ pub use text_field::{
     PasswordInput, TextField, TextFieldHandler, TextFieldOptions, TextFieldValue,
 };
 pub use textarea::{Textarea, TextareaHandler, TextareaOptions, TextareaValue};
+pub use time_picker::{TimePicker, TimePickerHandler, TimePickerOptions, TimePickerValue};
 pub use toolbar::{
     Toolbar, ToolbarButton, ToolbarFocus, ToolbarGroup, ToolbarIconButton, ToolbarItem,
     ToolbarOptions, ToolbarToggleButton,
 };
 pub use tree::{
-    Tree, TreeExpandHandler, TreeExpansion, TreeNode, TreeOptions, TreeSelectHandler, TreeSelection,
+    Tree, TreeCheckHandler, TreeChecked, TreeChildren, TreeExpandHandler, TreeExpansion, TreeNode,
+    TreeOptions, TreeSelectHandler, TreeSelection,
 };
 pub use zenui_behavior as behavior;
 

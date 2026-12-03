@@ -1,6 +1,7 @@
 //! `zenui-test` 的公共面测试。
 
 mod calendar;
+mod calendar_time;
 mod combobox_autocomplete;
 mod dialog;
 mod element_ref;
@@ -18,4 +19,5 @@ mod table;
 mod text_fields;
 mod textarea;
 mod tree;
+mod tree_advanced;
 mod window;

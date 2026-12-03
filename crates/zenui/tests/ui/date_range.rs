@@ -1,0 +1,339 @@
+//! `DateRangePicker` 的公共入口矩阵：两个日期输入、有序提交、弹层日历与
+//! 边界裁剪。范围日历本身的键盘与预览矩阵在 `zenui-ui` 的内部目标里覆盖；
+//! 这里验证组件组合与 UIA 投影。
+
+#![allow(unused_braces)]
+
+use std::cell::RefCell;
+use std::rc::Rc;
+
+use zenui::prelude::*;
+use zenui::presentation::{SnapshotAttr, SnapshotState};
+use zenui::style::vocabulary::Role;
+use zenui::ui::behavior::locale::CivilDate;
+use zenui::ui::behavior::locale::calendar::DateRange;
+use zenui::ui::{DateRangePicker, DateRangePickerOptions, DateRangeValue};
+
+type Log = Rc<RefCell<Vec<Option<DateRange>>>>;
+
+fn date(year: i32, month: u8, day: u8) -> CivilDate {
+    CivilDate::from_ymd(year, month, day).expect("test date")
+}
+
+fn mods() -> Modifiers {
+    Modifiers::new(false, false, false, false)
+}
+
+fn node_id(runtime: &Runtime, label: &str) -> NodeId {
+    runtime
+        .presentation()
+        .expect("snapshot")
+        .find_label(label)
+        .unwrap_or_else(|| panic!("element labelled `{label}`"))
+        .id()
+}
+
+fn input_value(runtime: &Runtime, label: &str) -> Option<String> {
+    runtime
+        .presentation()
+        .expect("snapshot")
+        .find_label(label)
+        .and_then(|element| element.text_value().map(str::to_owned))
+}
+
+fn invalid_text(runtime: &Runtime, text: &str) -> bool {
+    runtime
+        .presentation()
+        .expect("snapshot")
+        .elements()
+        .any(|element| element.semantics().role() == Some(Role::Alert) && element.text() == text)
+}
+
+fn overlay_open(runtime: &Runtime) -> Option<bool> {
+    runtime
+        .presentation()
+        .expect("snapshot")
+        .elements()
+        .find(|element| element.tag() == "overlay")
+        .and_then(|element| element.attr("open"))
+        .and_then(SnapshotAttr::as_bool)
+}
+
+fn expanded(runtime: &Runtime) -> Option<bool> {
+    runtime
+        .presentation()
+        .expect("snapshot")
+        .find_label("Open range calendar")
+        .and_then(|element| element.semantics().state(SnapshotState::Expanded))
+}
+
+fn focused_label(runtime: &Runtime) -> Option<String> {
+    let snapshot = runtime.presentation().expect("snapshot");
+    let id = snapshot.focus()?;
+    snapshot.node(id)?.label().map(str::to_owned)
+}
+
+fn replace_input(runtime: &mut Runtime, label: &str, text: &str) {
+    let id = node_id(runtime, label);
+    runtime.focus_node(id).expect("focus input");
+    runtime.select_all_node(id).expect("select all");
+    runtime.insert_text_node(id, text).expect("type text");
+}
+
+fn press(runtime: &mut Runtime, key: Key) {
+    let target = runtime
+        .presentation()
+        .expect("snapshot")
+        .focus()
+        .expect("a focused node");
+    runtime
+        .dispatch_intent(Intent::keydown_with(
+            target,
+            key,
+            Code::Other(0),
+            mods(),
+            false,
+        ))
+        .expect("keydown");
+}
+
+fn mount(range: DateRangeValue, options: DateRangePickerOptions) -> (Runtime, Log) {
+    let log: Log = Rc::new(RefCell::new(Vec::new()));
+    let capture = Rc::clone(&log);
+    let mut runtime = Runtime::new();
+    runtime
+        .mount(move || {
+            view! {
+                <DateRangePicker
+                    label="Report period"
+                    range={range.clone()}
+                    on_change={move |next: Option<DateRange>| {
+                        capture.borrow_mut().push(next)
+                    }}
+                    options={options.clone()}
+                />
+            }
+        })
+        .expect("mount date range picker");
+    (runtime, log)
+}
+
+fn bounded() -> DateRangePickerOptions {
+    DateRangePickerOptions::new()
+        .today(date(2026, 3, 14))
+        .min(date(2026, 3, 10))
+        .max(date(2026, 3, 20))
+}
+
+#[test]
+fn both_inputs_show_the_committed_range_in_the_locale_pattern() {
+    let initial = DateRange::new(date(2026, 3, 10), date(2026, 3, 14));
+    let (runtime, log) = mount(initial.into(), bounded());
+    assert_eq!(
+        input_value(&runtime, "Start date").as_deref(),
+        Some("3/10/2026")
+    );
+    assert_eq!(
+        input_value(&runtime, "End date").as_deref(),
+        Some("3/14/2026")
+    );
+    assert!(log.borrow().is_empty());
+    assert_eq!(overlay_open(&runtime), Some(false));
+    assert_eq!(expanded(&runtime), Some(false));
+}
+
+#[test]
+fn editing_one_endpoint_clamps_the_other_and_keeps_the_range_ordered() {
+    let initial = DateRange::new(date(2026, 3, 10), date(2026, 3, 14));
+    let (mut runtime, log) = mount(initial.into(), bounded());
+
+    // 先放宽结束端点，再移动起始端点：范围保持有序且两端都收敛。
+    replace_input(&mut runtime, "End date", "3/20/2026");
+    press(&mut runtime, Key::Enter);
+    assert_eq!(
+        log.borrow().last().cloned(),
+        Some(Some(DateRange::new(date(2026, 3, 10), date(2026, 3, 20))))
+    );
+    replace_input(&mut runtime, "Start date", "3/15/2026");
+    press(&mut runtime, Key::Enter);
+    assert_eq!(
+        log.borrow().last().cloned(),
+        Some(Some(DateRange::new(date(2026, 3, 15), date(2026, 3, 20))))
+    );
+    assert_eq!(
+        input_value(&runtime, "Start date").as_deref(),
+        Some("3/15/2026")
+    );
+    assert_eq!(
+        input_value(&runtime, "End date").as_deref(),
+        Some("3/20/2026")
+    );
+}
+
+#[test]
+fn a_start_beyond_the_end_clamps_the_end_to_the_start() {
+    let initial = DateRange::new(date(2026, 3, 10), date(2026, 3, 14));
+    let (mut runtime, log) = mount(initial.into(), bounded());
+    replace_input(&mut runtime, "Start date", "3/18/2026");
+    press(&mut runtime, Key::Enter);
+    assert_eq!(
+        log.borrow().last().cloned(),
+        Some(Some(DateRange::new(date(2026, 3, 18), date(2026, 3, 18)))),
+        "a start beyond the end lifts the end instead of producing a reversed range"
+    );
+    assert_eq!(
+        input_value(&runtime, "End date").as_deref(),
+        Some("3/18/2026")
+    );
+
+    // 终点早于起点时把起点压到终点。
+    replace_input(&mut runtime, "End date", "3/12/2026");
+    press(&mut runtime, Key::Enter);
+    assert_eq!(
+        log.borrow().last().cloned(),
+        Some(Some(DateRange::new(date(2026, 3, 12), date(2026, 3, 12))))
+    );
+    assert_eq!(
+        input_value(&runtime, "Start date").as_deref(),
+        Some("3/12/2026")
+    );
+}
+
+#[test]
+fn simultaneous_drafts_are_sorted_at_commit() {
+    let initial = DateRange::new(date(2026, 3, 10), date(2026, 3, 14));
+    let (mut runtime, log) = mount(initial.into(), bounded());
+    let start = node_id(&runtime, "Start date");
+    let end = node_id(&runtime, "End date");
+    runtime.focus_node(start).expect("focus start");
+    runtime.select_all_node(start).expect("select all");
+    runtime
+        .insert_text_node(start, "3/20/2026")
+        .expect("start draft");
+    runtime.select_all_node(end).expect("select end");
+    runtime
+        .insert_text_node(end, "3/15/2026")
+        .expect("end draft");
+    runtime.focus_node(start).expect("focus start again");
+    press(&mut runtime, Key::Enter);
+    assert_eq!(
+        log.borrow().last().cloned(),
+        Some(Some(DateRange::new(date(2026, 3, 15), date(2026, 3, 20)))),
+        "two pending drafts are ordered at the type boundary"
+    );
+    assert_eq!(
+        input_value(&runtime, "Start date").as_deref(),
+        Some("3/15/2026")
+    );
+    assert_eq!(
+        input_value(&runtime, "End date").as_deref(),
+        Some("3/20/2026")
+    );
+}
+
+#[test]
+fn a_single_endpoint_or_an_out_of_bounds_endpoint_is_rejected() {
+    let initial = DateRange::new(date(2026, 3, 10), date(2026, 3, 14));
+    let (mut runtime, log) = mount(initial.into(), bounded());
+
+    replace_input(&mut runtime, "End date", "");
+    press(&mut runtime, Key::Enter);
+    assert!(invalid_text(&runtime, "Enter each date as YYYY-MM-DD."));
+    assert_eq!(input_value(&runtime, "End date").as_deref(), Some(""));
+    assert!(log.borrow().is_empty(), "a half range is not committed");
+
+    replace_input(&mut runtime, "End date", "3/25/2026");
+    press(&mut runtime, Key::Enter);
+    assert!(invalid_text(&runtime, "Enter each date as YYYY-MM-DD."));
+    assert!(
+        log.borrow().is_empty(),
+        "an endpoint outside min/max is rejected"
+    );
+
+    replace_input(&mut runtime, "End date", "tomorrow");
+    press(&mut runtime, Key::Enter);
+    assert!(invalid_text(&runtime, "Enter each date as YYYY-MM-DD."));
+    assert_eq!(
+        input_value(&runtime, "End date").as_deref(),
+        Some("tomorrow")
+    );
+
+    replace_input(&mut runtime, "End date", "3/18/2026");
+    press(&mut runtime, Key::Enter);
+    assert!(!invalid_text(&runtime, "Enter each date as YYYY-MM-DD."));
+    assert_eq!(
+        log.borrow().last().cloned(),
+        Some(Some(DateRange::new(date(2026, 3, 10), date(2026, 3, 18))))
+    );
+}
+
+#[test]
+fn the_trigger_opens_the_range_calendar_and_escape_restores_focus() {
+    let initial = DateRange::new(date(2026, 3, 10), date(2026, 3, 14));
+    let (mut runtime, _) = mount(initial.into(), bounded());
+
+    let trigger = node_id(&runtime, "Open range calendar");
+    runtime.click_node(trigger).expect("open the calendar");
+    assert_eq!(overlay_open(&runtime), Some(true));
+    assert_eq!(expanded(&runtime), Some(true));
+
+    let presenting = runtime.presentation().expect("snapshot");
+    let table = presenting
+        .elements()
+        .find(|element| element.semantics().role() == Some(Role::Table))
+        .expect("the range grid");
+    assert_eq!(
+        table.semantics().state(SnapshotState::MultiSelectable),
+        Some(true)
+    );
+    let selected = presenting
+        .elements()
+        .filter(|element| {
+            element.semantics().role() == Some(Role::Cell)
+                && element.semantics().state(SnapshotState::Selected) == Some(true)
+        })
+        .count();
+    assert_eq!(selected, 5);
+
+    press(&mut runtime, Key::Escape);
+    assert_eq!(overlay_open(&runtime), Some(false));
+    assert_eq!(expanded(&runtime), Some(false));
+    assert_eq!(
+        focused_label(&runtime).as_deref(),
+        Some("Start date"),
+        "Escape restores focus to the attached input"
+    );
+}
+
+#[test]
+fn an_uncontrolled_initial_range_is_clamped_to_the_bounds() {
+    let initial = DateRange::new(date(2026, 3, 1), date(2026, 3, 25));
+    let (runtime, _) = mount(initial.into(), bounded());
+    assert_eq!(
+        input_value(&runtime, "Start date").as_deref(),
+        Some("3/10/2026")
+    );
+    assert_eq!(
+        input_value(&runtime, "End date").as_deref(),
+        Some("3/20/2026")
+    );
+}
+
+#[test]
+fn alt_down_opens_from_the_start_input() {
+    let initial = DateRange::new(date(2026, 3, 10), date(2026, 3, 14));
+    let (mut runtime, _) = mount(initial.into(), bounded());
+    let start = node_id(&runtime, "Start date");
+    runtime.focus_node(start).expect("focus start");
+    let alt_down = Modifiers::new(false, false, true, false);
+    runtime
+        .dispatch_intent(Intent::keydown_with(
+            start,
+            Key::ArrowDown,
+            Code::Other(0),
+            alt_down,
+            false,
+        ))
+        .expect("alt+down");
+    assert_eq!(overlay_open(&runtime), Some(true));
+}

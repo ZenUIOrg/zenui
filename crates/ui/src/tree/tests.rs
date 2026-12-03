@@ -1,4 +1,4 @@
-//! `Tree` 的纯数据单元测试：输入校验、前序扁平化与禁用传播。
+//! `Tree` 的纯数据单元测试：输入校验、前序扁平化、禁用传播与延迟状态行。
 //!
 //! 交互、辅助功能与滚动行为在 `zenui` 与 `zenui-test` 的公共入口目标中
 //! 验证；这里只固定不依赖 runtime 的派生规则。
@@ -8,7 +8,16 @@ use std::collections::BTreeSet;
 use zenui_runtime::MountError;
 
 use super::controller::{VisibleRows, build, normalize_expanded};
-use super::node::TreeNode;
+use super::node::{TreeChildren, TreeNode};
+
+fn build_tree(
+    nodes: Vec<TreeNode>,
+) -> (
+    Vec<super::controller::NodeSlot>,
+    std::collections::HashMap<String, usize>,
+) {
+    build(nodes, "Loading…", "Could not load children.").expect("valid tree")
+}
 
 fn sample() -> Vec<TreeNode> {
     vec![
@@ -37,7 +46,7 @@ fn labels(slots: &[super::controller::NodeSlot], rows: &VisibleRows) -> Vec<Stri
 
 #[test]
 fn flattening_is_preorder_and_stops_at_collapsed_nodes() {
-    let (slots, _) = build(sample()).expect("valid tree");
+    let (slots, _) = build_tree(sample());
 
     let collapsed = VisibleRows::derive(&slots, &BTreeSet::new());
     assert_eq!(labels(&slots, &collapsed), ["A", "B"]);
@@ -62,7 +71,7 @@ fn levels_and_effective_disabled_follow_the_ancestor_chain() {
         TreeNode::new("b", "B").disabled(true),
         TreeNode::new("c", "C"),
     ];
-    let (slots, index) = build(tree).expect("valid tree");
+    let (slots, index) = build_tree(tree);
     assert_eq!(slots[index["a"]].level, 1);
     assert_eq!(slots[index["a1"]].level, 2);
     assert_eq!(slots[index["a1x"]].level, 3);
@@ -78,7 +87,7 @@ fn levels_and_effective_disabled_follow_the_ancestor_chain() {
 
 #[test]
 fn expansion_normalization_drops_duplicates_and_leaves() {
-    let (slots, _) = build(sample()).expect("valid tree");
+    let (slots, _) = build_tree(sample());
     let expandable: BTreeSet<String> = slots
         .iter()
         .filter(|slot| slot.has_children())
@@ -95,28 +104,65 @@ fn invalid_inputs_are_rejected_before_mounting_rows() {
         TreeNode::new("same", "Second"),
     ];
     assert!(matches!(
-        build(duplicate),
+        build(duplicate, "Loading…", "Failed"),
         Err(MountError::Setup("tree node keys must be unique"))
     ));
 
     let empty_key = vec![TreeNode::new("  ", "Label")];
     assert!(matches!(
-        build(empty_key),
+        build(empty_key, "Loading…", "Failed"),
         Err(MountError::Setup("a tree node key must not be empty"))
     ));
 
     let empty_label = vec![TreeNode::new("key", "  ")];
     assert!(matches!(
-        build(empty_label),
+        build(empty_label, "Loading…", "Failed"),
         Err(MountError::Setup("a tree node label must not be empty"))
     ));
 
     let nested_duplicate =
         vec![TreeNode::new("root", "Root").child(TreeNode::new("root", "Again"))];
     assert!(matches!(
-        build(nested_duplicate),
+        build(nested_duplicate, "Loading…", "Failed"),
         Err(MountError::Setup("tree node keys must be unique"))
     ));
+}
+
+#[test]
+fn lazy_status_rows_are_disabled_and_only_visible_when_expanded() {
+    let nodes = vec![
+        TreeNode::new("idle", "Idle").lazy(TreeChildren::Loading),
+        TreeNode::new("failed", "Failed").lazy(TreeChildren::Failed("Boom".to_owned())),
+        TreeNode::new("ready", "Ready").lazy(vec![TreeNode::new("child", "Child")]),
+    ];
+    let (slots, index) = build_tree(nodes);
+
+    let idle = index["idle"];
+    assert!(slots[idle].has_children(), "a loading node is expandable");
+    let status = slots[idle].children[0];
+    assert!(slots[status].is_status());
+    assert!(slots[status].disabled);
+    assert!(!slots[status].checkable);
+
+    let collapsed = VisibleRows::derive(&slots, &BTreeSet::new());
+    assert_eq!(labels(&slots, &collapsed), ["Idle", "Failed", "Ready"]);
+
+    let loading = VisibleRows::derive(&slots, &expanded(&["idle"]));
+    assert_eq!(
+        labels(&slots, &loading),
+        ["Idle", "Loading…", "Failed", "Ready"]
+    );
+    assert!(
+        loading.set.contains(&status),
+        "the status row is a visible row"
+    );
+
+    let failed = VisibleRows::derive(&slots, &expanded(&["failed"]));
+    assert_eq!(labels(&slots, &failed), ["Idle", "Failed", "Boom", "Ready"]);
+
+    let ready = VisibleRows::derive(&slots, &expanded(&["ready"]));
+    assert_eq!(labels(&slots, &ready), ["Idle", "Failed", "Ready", "Child"]);
+    assert!(!slots[index["ready"]].children.is_empty());
 }
 
 #[test]
@@ -126,7 +172,7 @@ fn deep_chains_build_and_flatten_without_recursion() {
     for index in (0..DEPTH - 1).rev() {
         chain = TreeNode::new(format!("n{index}"), format!("N{}", index + 1)).child(chain);
     }
-    let (slots, _) = build(vec![chain]).expect("valid deep chain");
+    let (slots, _) = build_tree(vec![chain]);
     assert_eq!(slots.len(), DEPTH);
     assert_eq!(slots[DEPTH - 1].level as usize, DEPTH);
 

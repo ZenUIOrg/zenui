@@ -6,13 +6,21 @@
 //! 指针、键盘、焦点与辅助技术写入翻译成这三类事件，并把命令落到元素引用、
 //! 显露与业务回调。
 //!
-//! 受控展开与受控选择都以父级读源为唯一权威：手势前先按父级值对齐行为，
-//! 手势只产生一次回调提案，父级同步回写后在同一手势内收敛。可见行与行
-//! 属性直接读父级读源，因此父级在其它 turn 的写入也会更新展开语义与行
-//! 可见性；行为的焦点顺序在下一个输入边界收敛。
+//! 选择与勾选是两条独立的状态轴：
+//!
+//! - 选择值按稳定键保存；单选树至多一个键，多选树可以同时选中多个。
+//!   指针按修饰键折叠成替换/切换/范围，键盘 Space/Enter 走同一选择模型。
+//! - 勾选只作用于 `TreeNode::checkable` 节点。父节点的显示状态由可勾选
+//!   子树派生：全部选中为选中、部分选中为部分选中、没有选中为未选中；
+//!   提交值只包含“完整选中”的节点，按前序排列。勾选与选择互不移动。
+//!
+//! 受控展开、选择与勾选都以父级读源为唯一权威：手势前先按父级值对齐
+//! 行为，手势只产生一次回调提案，父级同步回写后在同一手势内收敛。可见
+//! 行与行属性直接读父级读源，因此父级在其它 turn 的写入也会更新展开语义
+//! 与行可见性；行为的焦点顺序在下一个输入边界收敛。
 
 use std::cell::{Cell, RefCell};
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::rc::Rc;
 use std::sync::Arc;
 
@@ -31,17 +39,18 @@ use zenui_runtime::{
 use zenui_style::Length;
 use zenui_view::{ChangeSubject, Modifiers};
 
-use super::node::TreeNode;
+use super::node::{TreeChildren, TreeNode};
 use super::options::{
-    TreeExpandHandler, TreeExpansion, TreeExpansionRead, TreeOptions, TreeSelectHandler,
-    TreeSelection, TreeSelectionRead,
+    TreeCheckHandler, TreeCheckedRead, TreeExpandHandler, TreeExpansion, TreeExpansionRead,
+    TreeOptions, TreeSelectHandler, TreeSelection, TreeSelectionRead,
 };
 
 /// 前序展开后的一个静态槽位。
 ///
 /// `disabled` 是沿祖先链合成的有效禁用：禁用一个节点同时禁用它的子树，
 /// 与运行时对祖先禁用元素的激活门保持同一结果。`level` 是一基层级，
-/// 作为显式层级语义发布给辅助功能树。
+/// 作为显式层级语义发布给辅助功能树。`status` 是延迟节点的加载/错误行，
+/// 不是业务节点：它不可选择、不可勾选、不参与 typeahead。
 pub(crate) struct NodeSlot {
     pub(crate) key: String,
     pub(crate) label: String,
@@ -50,11 +59,26 @@ pub(crate) struct NodeSlot {
     pub(crate) parent: Option<usize>,
     pub(crate) children: Vec<usize>,
     pub(crate) disabled: bool,
+    pub(crate) checkable: bool,
+    pub(crate) status: Option<StatusKind>,
+}
+
+/// 延迟节点的状态行种类。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum StatusKind {
+    /// 子节点正在加载。
+    Loading,
+    /// 子节点加载失败。
+    Failed,
 }
 
 impl NodeSlot {
     pub(crate) const fn has_children(&self) -> bool {
         !self.children.is_empty()
+    }
+
+    pub(crate) const fn is_status(&self) -> bool {
+        self.status.is_some()
     }
 }
 
@@ -96,9 +120,12 @@ impl VisibleRows {
 /// 把挂载输入展开成前序静态槽位。
 ///
 /// 迭代实现：深链不会递归。空键、空标签与重复键在挂载任何行之前拒绝，
-/// 错误信息指向具体约束，而不是留下半挂载的树。
+/// 错误信息指向具体约束，而不是留下半挂载的树。延迟节点在加载中/失败时
+/// 追加一行禁用的状态槽位；它没有业务键，不进入键索引。
 pub(crate) fn build(
     nodes: Vec<TreeNode>,
+    loading_text: &str,
+    error_text: &str,
 ) -> Result<(Vec<NodeSlot>, HashMap<String, usize>), MountError> {
     struct Pending {
         node: TreeNode,
@@ -106,6 +133,8 @@ pub(crate) fn build(
         level: u16,
     }
 
+    let loading_label = fallback_text(loading_text, "Loading…");
+    let error_fallback = fallback_text(error_text, "Could not load children.");
     let mut slots: Vec<NodeSlot> = Vec::new();
     let mut index: HashMap<String, usize> = HashMap::new();
     let mut stack: Vec<Pending> = Vec::new();
@@ -146,6 +175,8 @@ pub(crate) fn build(
             parent,
             children: Vec::new(),
             disabled,
+            checkable: node.checkable,
+            status: None,
         });
         for child in node.children.into_iter().rev() {
             stack.push(Pending {
@@ -154,8 +185,51 @@ pub(crate) fn build(
                 level: level.saturating_add(1),
             });
         }
+        match node.lazy {
+            Some(TreeChildren::Loading) => {
+                let status_index = slots.len();
+                slots[slot_index].children.push(status_index);
+                slots.push(NodeSlot {
+                    key: String::new(),
+                    label: loading_label.to_owned(),
+                    icon: Some(String::from("loader")),
+                    level: level.saturating_add(1),
+                    parent: Some(slot_index),
+                    children: Vec::new(),
+                    disabled: true,
+                    checkable: false,
+                    status: Some(StatusKind::Loading),
+                });
+            }
+            Some(TreeChildren::Failed(message)) => {
+                let label = fallback_text(&message, error_fallback).to_owned();
+                let status_index = slots.len();
+                slots[slot_index].children.push(status_index);
+                slots.push(NodeSlot {
+                    key: String::new(),
+                    label,
+                    icon: Some(String::from("x")),
+                    level: level.saturating_add(1),
+                    parent: Some(slot_index),
+                    children: Vec::new(),
+                    disabled: true,
+                    checkable: false,
+                    status: Some(StatusKind::Failed),
+                });
+            }
+            Some(TreeChildren::Ready(_)) | None => {}
+        }
     }
     Ok((slots, index))
+}
+
+/// 空白文本的回退值。
+fn fallback_text<'a>(text: &'a str, fallback: &'a str) -> &'a str {
+    if text.trim().is_empty() {
+        fallback
+    } else {
+        text
+    }
 }
 
 /// 归一展开键：去重、丢弃没有子节点的键；结果是成员集合。
@@ -166,6 +240,114 @@ pub(crate) fn normalize_expanded(
     keys.into_iter()
         .filter(|key| expandable.contains(key))
         .collect()
+}
+
+/// 可勾选节点之间的父子关系与子树成员。
+///
+/// `nodes` 是按前序排列的可勾选槽位；`children` 是每个可勾选节点的最近
+/// 可勾选后代（隔过非可勾选节点）；`subtree` 是包含自身的全部可勾选后代。
+pub(crate) struct CheckPlan {
+    pub(crate) nodes: Vec<usize>,
+    children: Vec<Vec<usize>>,
+    subtree: Vec<Vec<usize>>,
+}
+
+impl CheckPlan {
+    /// 从槽位派生可勾选关系；没有可勾选节点时全部为空。
+    pub(crate) fn derive(slots: &[NodeSlot]) -> Self {
+        let nodes: Vec<usize> = slots
+            .iter()
+            .enumerate()
+            .filter_map(|(index, slot)| (slot.checkable && !slot.is_status()).then_some(index))
+            .collect();
+        let mut children = vec![Vec::new(); slots.len()];
+        let mut subtree = vec![Vec::new(); slots.len()];
+        for &node in &nodes {
+            // 沿父链找最近的可勾选祖先，并把这枚节点登记进沿途每个可勾选
+            // 祖先的子树；深度由树结构决定，和可见行派生一样不递归。
+            let mut ancestor = slots[node].parent;
+            let mut nearest = true;
+            while let Some(current) = ancestor {
+                if slots[current].checkable && !slots[current].is_status() {
+                    subtree[current].push(node);
+                    if nearest {
+                        children[current].push(node);
+                        nearest = false;
+                    }
+                }
+                ancestor = slots[current].parent;
+            }
+        }
+        Self {
+            nodes,
+            children,
+            subtree,
+        }
+    }
+
+    /// 可勾选节点的子树成员，包含自身。
+    fn subtree_of(&self, node: usize) -> &[usize] {
+        &self.subtree[node]
+    }
+}
+
+/// 一次派生得到的勾选状态。
+///
+/// `checked_order` 与 `checked` 是同一集合的两种投影：前者按前序排列，
+/// 供回调与比较；后者供行级成员查询。
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct CheckState {
+    pub(crate) checked: BTreeSet<String>,
+    pub(crate) checked_order: Vec<String>,
+    pub(crate) indeterminate: BTreeSet<String>,
+}
+
+/// 从原始勾选键派生完整、部分选中集合。
+///
+/// 原始值的父键沿子树向下生效；可勾选父节点的显示状态由“最近可勾选
+/// 后代”自底向上派生。输出只包含完整选中的节点，按前序排列。
+pub(crate) fn derive_checked(slots: &[NodeSlot], plan: &CheckPlan, raw: &[String]) -> CheckState {
+    let checkable_keys: HashSet<&str> = plan
+        .nodes
+        .iter()
+        .map(|node| slots[*node].key.as_str())
+        .collect();
+    let raw: HashSet<&str> = raw
+        .iter()
+        .map(String::as_str)
+        .filter(|key| checkable_keys.contains(key))
+        .collect();
+    let mut inherited = vec![false; slots.len()];
+    for (index, slot) in slots.iter().enumerate() {
+        let parent = slot.parent.is_some_and(|parent| inherited[parent]);
+        inherited[index] =
+            parent || (slot.checkable && !slot.is_status() && raw.contains(slot.key.as_str()));
+    }
+    let mut checked = vec![false; slots.len()];
+    let mut indeterminate = vec![false; slots.len()];
+    for &node in plan.nodes.iter().rev() {
+        if plan.children[node].is_empty() {
+            checked[node] = inherited[node];
+            continue;
+        }
+        let all = plan.children[node].iter().all(|child| checked[*child]);
+        let any = plan.children[node]
+            .iter()
+            .any(|child| checked[*child] || indeterminate[*child]);
+        checked[node] = all;
+        indeterminate[node] = !all && any;
+    }
+    let mut state = CheckState::default();
+    for &node in &plan.nodes {
+        let key = slots[node].key.clone();
+        if checked[node] {
+            state.checked.insert(key.clone());
+            state.checked_order.push(key);
+        } else if indeterminate[node] {
+            state.indeterminate.insert(key);
+        }
+    }
+    state
 }
 
 /// 树实例的共享状态；行 factory 与事件处理器都经同一份状态读写。
@@ -181,7 +363,11 @@ pub(crate) struct TreeInner {
     expansion: TreeExpansionRead,
     expansion_projection: Signal<Vec<String>>,
     selection: TreeSelectionRead,
-    selected_projection: Signal<Option<String>>,
+    selected_projection: Signal<Vec<String>>,
+    checked: TreeCheckedRead,
+    checked_projection: Signal<Vec<String>>,
+    check_plan: CheckPlan,
+    checked_state: Memo<Arc<CheckState>>,
     pub(crate) tab_stop: Signal<Option<usize>>,
     model: RefCell<SelectionModel<String>>,
     host: RefCell<BehaviorHost<Command<usize>, HostClock>>,
@@ -192,13 +378,16 @@ pub(crate) struct TreeInner {
     last_visible: RefCell<Option<Arc<VisibleRows>>>,
     on_expand: TreeExpandHandler,
     on_select: TreeSelectHandler,
+    on_check: TreeCheckHandler,
     pub(crate) label: Read<String>,
     pub(crate) row_height: Length,
     pub(crate) max_height: Length,
+    pub(crate) multiple: bool,
 }
 
 impl TreeInner {
     /// 构建槽位、启动行为并派生初始可见行。
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn mount(
         nodes: Vec<TreeNode>,
         expansion: TreeExpansion,
@@ -208,7 +397,17 @@ impl TreeInner {
         on_expand: TreeExpandHandler,
         on_select: TreeSelectHandler,
     ) -> Result<Rc<Self>, MountError> {
-        let (slots, key_index) = build(nodes)?;
+        let TreeOptions {
+            row_height,
+            max_height,
+            typeahead_timeout,
+            multiple,
+            loading_text,
+            error_text,
+            checked,
+            on_check,
+        } = options;
+        let (slots, key_index) = build(nodes, &loading_text, &error_text)?;
         let slots = Rc::new(slots);
         let expandable: Vec<usize> = slots
             .iter()
@@ -227,19 +426,31 @@ impl TreeInner {
         }
 
         let initial_expanded = normalize_expanded(expansion.initial(), &expandable_keys);
-        let initial_selected = selection.initial();
+        let mut seen_selected = HashSet::new();
+        let initial_selected: Vec<String> = selection
+            .initial()
+            .into_iter()
+            .filter(|key| seen_selected.insert(key.clone()))
+            .collect();
+        if !multiple && initial_selected.len() > 1 {
+            return Err(MountError::Setup(
+                "a single-select tree accepts at most one selected key",
+            ));
+        }
         let initial_visible = VisibleRows::derive(&slots, &initial_expanded);
+        let initial_interactive = interactive_rows(&slots, &initial_visible);
 
         let mut cx = mount_cx()?;
         let mut host = BehaviorHost::mount(&mut cx, HostClock::new())?;
 
-        let preferred = initial_selected
-            .as_ref()
+        let selected_node = initial_selected
+            .first()
             .and_then(|key| key_index.get(key).copied())
-            .filter(|node| !slots[*node].disabled)
+            .filter(|node| !slots[*node].disabled);
+        let preferred = selected_node
+            .filter(|node| initial_visible.set.contains(node))
             .and_then(|node| {
-                initial_visible
-                    .order
+                initial_interactive
                     .iter()
                     .position(|candidate| *candidate == node)
             });
@@ -249,10 +460,10 @@ impl TreeInner {
                     axis: RovingAxis::Vertical,
                     wrap: false,
                     preferred,
-                    typeahead_timeout: options.typeahead_timeout,
+                    typeahead_timeout,
                     ..RovingConfig::vertical()
                 },
-                initial_visible.order.iter().map(|node| {
+                initial_interactive.iter().map(|node| {
                     let slot = &slots[*node];
                     RovingItem::with_disabled(*node, slot.label.clone(), slot.disabled)
                 }),
@@ -310,39 +521,53 @@ impl TreeInner {
         };
         let initial_visible = visible_set.get();
 
-        let mut model = if selection_read.is_controlled() {
-            SelectionModel::controlled(SelectionMode::Single)
+        let check_plan = CheckPlan::derive(&slots);
+        let checked_controlled = checked.is_controlled();
+        // 非受控初值在挂载期归一成派生结果（父键展开、部分选中移出），
+        // 之后每次提交都保持同一形状；Setup 期写 signal 是被拒绝的，所以
+        // 归一发生在建 signal 之前。
+        let initial_checked = if checked_controlled {
+            Vec::new()
         } else {
-            SelectionModel::new(SelectionMode::Single)
+            derive_checked(&slots, &check_plan, &checked.initial()).checked_order
         };
-        model.set_items(initial_visible.order.iter().map(|node| {
-            let slot = &slots[*node];
-            SelectionItem::with_disabled(slot.key.clone(), slot.disabled)
-        }));
+        let checked_projection = signal(initial_checked);
+        let checked_read = checked.read(checked_projection);
+        let checked_state = {
+            let slots = Rc::clone(&slots);
+            let plan = CheckPlan::derive(&slots);
+            memo(move || Arc::new(derive_checked(&slots, &plan, &checked_read.current())))
+        };
+
+        let mut model = if selection_read.is_controlled() {
+            SelectionModel::controlled(if multiple {
+                SelectionMode::Multiple
+            } else {
+                SelectionMode::Single
+            })
+        } else {
+            SelectionModel::new(if multiple {
+                SelectionMode::Multiple
+            } else {
+                SelectionMode::Single
+            })
+        };
+        model.set_items(selection_items(&slots, &initial_visible));
         let _ = model.set_selected(initial_selected.clone());
 
         let fallback = {
             let state = host.state(&roving);
             state
                 .and_then(|state| state.tab_stop())
-                .and_then(|position| initial_visible.order.get(position).copied())
+                .and_then(|position| initial_interactive.get(position).copied())
         };
-        let initial_active = initial_selected
-            .as_ref()
-            .and_then(|key| key_index.get(key).copied())
+        let initial_active = selected_node
             .filter(|node| initial_visible.set.contains(node) && !slots[*node].disabled)
             .or(fallback)
-            .or_else(|| {
-                initial_visible
-                    .order
-                    .iter()
-                    .copied()
-                    .find(|node| !slots[*node].disabled)
-            });
+            .or_else(|| first_enabled(&slots, &initial_visible));
         if let Some(node) = initial_active {
             model.set_active(slots[node].key.clone());
-            if let Some(position) = initial_visible
-                .order
+            if let Some(position) = initial_interactive
                 .iter()
                 .position(|candidate| *candidate == node)
             {
@@ -353,7 +578,7 @@ impl TreeInner {
             let state = host.state(&roving);
             state
                 .and_then(|state| state.tab_stop())
-                .and_then(|position| initial_visible.order.get(position).copied())
+                .and_then(|position| initial_interactive.get(position).copied())
         };
         let tab_stop = signal(tab_stop_node);
 
@@ -376,6 +601,10 @@ impl TreeInner {
             expansion_projection,
             selection: selection_read,
             selected_projection: selection_projection,
+            checked: checked_read,
+            checked_projection,
+            check_plan,
+            checked_state,
             tab_stop,
             model: RefCell::new(model),
             host: RefCell::new(host),
@@ -386,9 +615,11 @@ impl TreeInner {
             last_visible: RefCell::new(Some(initial_visible)),
             on_expand,
             on_select,
+            on_check,
             label,
-            row_height: options.row_height,
-            max_height: options.max_height,
+            row_height,
+            max_height,
+            multiple,
         }))
     }
 
@@ -405,7 +636,19 @@ impl TreeInner {
     /// 该行是否被选中的派生读源。
     pub(crate) fn selected_bool(&self, key: String) -> Memo<bool> {
         let selection = self.selection;
-        memo(move || selection.current().as_deref() == Some(key.as_str()))
+        memo(move || selection.current().iter().any(|selected| selected == &key))
+    }
+
+    /// 该可勾选行是否完整选中的派生读源。
+    pub(crate) fn checked_bool(&self, key: String) -> Memo<bool> {
+        let checked = self.checked_state;
+        memo(move || checked.get().checked.contains(&key))
+    }
+
+    /// 该可勾选行是否部分选中的派生读源。
+    pub(crate) fn indeterminate_bool(&self, key: String) -> Memo<bool> {
+        let checked = self.checked_state;
+        memo(move || checked.get().indeterminate.contains(&key))
     }
 
     /// 该行是否是组内唯一 tab stop 的派生读源。
@@ -422,13 +665,7 @@ impl TreeInner {
             let stored = tab_stop
                 .get()
                 .filter(|node| visible.set.contains(node) && !slots[*node].disabled);
-            let resolved = stored.or_else(|| {
-                visible
-                    .order
-                    .iter()
-                    .copied()
-                    .find(|node| !slots[*node].disabled)
-            });
+            let resolved = stored.or_else(|| first_enabled(&slots, &visible));
             resolved == Some(index)
         })
     }
@@ -469,7 +706,8 @@ impl TreeInner {
     ///
     /// `Arc` 指针相同表示 memo 没有产生新值，跳过整批更新；重算只在展开
     /// 集合真实变化时发生。模型按稳定键重定位 active，roving 再按模型的
-    /// active 对齐位置，两个行为不会各自猜身份。
+    /// active 对齐位置，两个行为不会各自猜身份。加载状态行不是业务节点，
+    /// 不进入选择模型与 roving 成员。
     fn refresh_visible(&self) -> Arc<VisibleRows> {
         let visible = self.current_visible();
         let stale = self
@@ -480,10 +718,7 @@ impl TreeInner {
         if stale {
             {
                 let mut model = self.model.borrow_mut();
-                model.set_items(visible.order.iter().map(|node| {
-                    let slot = &self.slots[*node];
-                    SelectionItem::with_disabled(slot.key.clone(), slot.disabled)
-                }));
+                model.set_items(selection_items(&self.slots, &visible));
             }
             self.sync_roving_items(&visible);
             self.sync_roving_focus(&visible);
@@ -493,12 +728,11 @@ impl TreeInner {
     }
 
     fn sync_roving_items(&self, visible: &VisibleRows) {
-        let items: Vec<RovingItem<usize>> = visible
-            .order
-            .iter()
+        let items: Vec<RovingItem<usize>> = interactive_rows(&self.slots, visible)
+            .into_iter()
             .map(|node| {
-                let slot = &self.slots[*node];
-                RovingItem::with_disabled(*node, slot.label.clone(), slot.disabled)
+                let slot = &self.slots[node];
+                RovingItem::with_disabled(node, slot.label.clone(), slot.disabled)
             })
             .collect();
         let _ = self
@@ -508,13 +742,11 @@ impl TreeInner {
     }
 
     fn sync_roving_focus(&self, visible: &VisibleRows) {
+        let interactive = interactive_rows(&self.slots, visible);
         let active = self.active_node();
-        if let Some(position) = active.and_then(|node| {
-            visible
-                .order
-                .iter()
-                .position(|candidate| *candidate == node)
-        }) {
+        if let Some(position) =
+            active.and_then(|node| interactive.iter().position(|candidate| *candidate == node))
+        {
             let _ = self
                 .host
                 .borrow_mut()
@@ -526,7 +758,7 @@ impl TreeInner {
         let tab_stop_node = self.host.borrow().state(&self.roving).and_then(|state| {
             state
                 .tab_stop()
-                .and_then(|position| visible.order.get(position).copied())
+                .and_then(|position| interactive.get(position).copied())
         });
         if active.is_none()
             && let Some(node) = tab_stop_node
@@ -637,33 +869,39 @@ impl TreeInner {
         self.after_expansion_change(node);
     }
 
-    /// 展开集合提交或收敛之后：收敛可见行、把被隐藏的 active/选择移到
-    /// 折叠节点，并把失去所属行的焦点交给该节点。
+    /// 展开集合提交或收敛之后：收敛可见行、剪掉被隐藏的选中键，并把被
+    /// 隐藏的 active/焦点移到折叠节点。
     fn after_expansion_change(&self, anchor: usize) {
-        // 隐藏判定必须用手势前的 active/选择：`refresh_visible` 会按新项列表
+        // 隐藏判定必须用手势前的 active：`refresh_visible` 会按新项列表
         // 重定位 active，之后再看只能看到重定位结果，永远“仍然可见”。
-        let selected_before = {
-            let model = self.model.borrow();
-            model
-                .selected()
-                .first()
-                .and_then(|key| self.key_index.get(key).copied())
-        };
         let active_before = self.active_node();
         let visible = self.refresh_visible();
+        self.prune_hidden_selection(&visible, anchor);
         let anchor_enabled = !self.slots[anchor].disabled;
-        let selection_hidden = selected_before.is_some_and(|node| !visible.set.contains(&node));
         let active_hidden = active_before.is_some_and(|node| !visible.set.contains(&node));
+        // 单选树保持“选择跟随焦点”：焦点从被收起的子树移回折叠节点时，
+        // 选择也跟着落过去。多选树只剪掉隐藏键，不替用户改变其余选择。
+        if !self.multiple && anchor_enabled && active_hidden {
+            let next = vec![self.slots[anchor].key.clone()];
+            let update = self.model.borrow_mut().set_selected(next);
+            self.publish_selection(&update);
+        }
         let focused_hidden = self
             .focused
             .get()
             .is_some_and(|node| !visible.set.contains(&node));
-        if anchor_enabled && (selection_hidden || active_hidden) {
-            let update = {
-                let mut model = self.model.borrow_mut();
-                model.apply(SelectionEvent::Replace(self.slots[anchor].key.clone()))
+        if active_hidden {
+            let target = if anchor_enabled {
+                Some(anchor)
+            } else {
+                first_enabled(&self.slots, &visible)
             };
-            self.publish_selection(&update);
+            if let Some(node) = target {
+                let _ = self
+                    .model
+                    .borrow_mut()
+                    .set_active(self.slots[node].key.clone());
+            }
         }
         let visible = self.current_visible();
         self.sync_roving_focus(&visible);
@@ -679,13 +917,39 @@ impl TreeInner {
         }
     }
 
+    /// 收起子树后，选择值只保留仍然可见的键。
+    ///
+    /// 多选树保留其余可见选中键；全部被隐藏且折叠节点可用时，选择落到
+    /// 折叠节点上（单选时代价与旧行为相同）。没有可用落点时选择清空，
+    /// 不把不可见的键留在已提交值里。
+    fn prune_hidden_selection(&self, visible: &VisibleRows, anchor: usize) {
+        let selected = self.model.borrow().selected().to_vec();
+        let live: Vec<String> = selected
+            .iter()
+            .filter(|key| {
+                self.key_index.get(*key).is_some_and(|node| {
+                    visible.set.contains(node) && !self.slots[*node].is_status()
+                })
+            })
+            .cloned()
+            .collect();
+        if live.len() == selected.len() {
+            return;
+        }
+        let mut next = live;
+        if next.is_empty() && !self.slots[anchor].disabled && !self.slots[anchor].is_status() {
+            next.push(self.slots[anchor].key.clone());
+        }
+        let update = self.model.borrow_mut().set_selected(next);
+        self.publish_selection(&update);
+    }
+
     /// 手势前把受控选择值同步给模型；非受控模式没有外部权威。
     fn sync_controlled_selection(&self) {
         let Some(value) = self.selection.controlled_value() else {
             return;
         };
-        let keys: Vec<String> = value.into_iter().collect();
-        let _ = self.model.borrow_mut().set_selected(keys);
+        let _ = self.model.borrow_mut().set_selected(value);
     }
 
     /// 发布一次选择过渡：对齐 roving、按所有权回调并投影。
@@ -694,7 +958,7 @@ impl TreeInner {
         if !update.selection_changed() {
             return;
         }
-        let proposal = update.selection().first().cloned();
+        let proposal = update.selection().to_vec();
         if self.selection.is_controlled() {
             self.on_select.call(proposal);
             self.sync_controlled_selection();
@@ -741,16 +1005,18 @@ impl TreeInner {
         }
     }
 
-    fn select_and_focus(&self, node: usize) {
-        if self.slots[node].disabled {
-            return;
+    /// 焦点移到父节点：多选只移动 active，单选让选择跟随。
+    fn focus_parent(&self, node: usize) {
+        if self.multiple {
+            self.apply_selection(SelectionEvent::SetActive(self.slots[node].key.clone()));
+        } else {
+            self.apply_selection(SelectionEvent::Replace(self.slots[node].key.clone()));
         }
-        self.apply_selection(SelectionEvent::Replace(self.slots[node].key.clone()));
         self.focus_node(node);
     }
 
     fn activate(&self, index: usize, modifiers: Modifiers) {
-        if self.slots[index].disabled {
+        if self.slots[index].disabled || self.slots[index].is_status() {
             return;
         }
         self.apply_selection(SelectionEvent::Keyboard {
@@ -774,16 +1040,16 @@ impl TreeInner {
         }) else {
             return;
         };
-        if self.slots.get(target).is_none() {
+        if self.slots.get(target).is_none_or(NodeSlot::is_status) {
             return;
         }
-        self.refresh_visible();
-        self.sync_controlled_selection();
-        let update = {
-            let mut model = self.model.borrow_mut();
-            model.apply(SelectionEvent::Replace(self.slots[target].key.clone()))
-        };
-        self.publish_selection(&update);
+        if self.multiple {
+            // 多选树里类型查找只移动 active；选择由 Space/Enter 或指针
+            // 修饰键决定，避免打字意外清空已有选择。
+            self.apply_selection(SelectionEvent::SetActive(self.slots[target].key.clone()));
+        } else {
+            self.apply_selection(SelectionEvent::Replace(self.slots[target].key.clone()));
+        }
         self.focus_node(target);
     }
 
@@ -810,12 +1076,13 @@ impl TreeInner {
         if has_children && self.is_expanded(index) {
             self.set_expanded(index, false);
         } else if let Some(parent) = self.slots[index].parent {
-            self.select_and_focus(parent);
+            self.focus_parent(parent);
         }
     }
 
-    /// 行的按键矩阵：方向键移动/展开/收起，Home/End 到首尾，Enter/Space
-    /// 激活，可打印字符参与可见行的 typeahead。
+    /// 行的按键矩阵：方向键移动/展开/收起，Home/End 到首尾，Enter 选择，
+    /// Space 在可勾选行上切换勾选、否则选择，Ctrl+A 在全选树里全选，
+    /// 可打印字符参与可见行的 typeahead。
     pub(crate) fn handle_key(&self, event: &mut KeyEvent, index: usize) {
         let modifiers = event.modifiers();
         match event.key() {
@@ -843,14 +1110,31 @@ impl TreeInner {
                 event.consume();
                 self.collapse_from_key(index);
             }
-            Key::Space | Key::Enter => {
+            Key::Space => {
+                event.consume();
+                if !event.repeat() {
+                    if self.slots[index].checkable {
+                        self.toggle_check(index);
+                    } else {
+                        self.activate(index, modifiers);
+                    }
+                }
+            }
+            Key::Enter => {
                 event.consume();
                 if !event.repeat() {
                     self.activate(index, modifiers);
                 }
             }
             Key::Character(character) => {
-                if modifiers.control() || modifiers.meta() || modifiers.alt() {
+                if modifiers.meta() || modifiers.alt() {
+                    return;
+                }
+                if modifiers.control() {
+                    if self.multiple && character.eq_ignore_ascii_case(&'a') {
+                        event.consume();
+                        self.apply_selection(SelectionEvent::SelectAll);
+                    }
                     return;
                 }
                 event.consume();
@@ -860,13 +1144,13 @@ impl TreeInner {
         }
     }
 
-    /// 指针按下-抬起合成的 click。单击选择并把焦点落到行；双击（宿主提供
-    /// 的 click count ≥ 2）再切换展开，与键盘策略一致。
+    /// 指针按下-抬起合成的 click。单击按修饰键选择并把焦点落到行；双击
+    /// （宿主提供的 click count ≥ 2）再切换展开，与键盘策略一致。
     pub(crate) fn handle_click(&self, event: &mut ClickEvent, index: usize) {
         let Some(slot) = self.slots.get(index) else {
             return;
         };
-        if slot.disabled {
+        if slot.disabled || slot.is_status() {
             return;
         }
         let key = slot.key.clone();
@@ -880,10 +1164,18 @@ impl TreeInner {
         }
     }
 
-    /// 辅助技术写入：`Expanded` 显式设置展开值，`Selected` 选择或清空。
-    ///
-    /// provider 的单选排他清理会对其它已选兄弟发送 `selected=false`，因此
-    /// 这里必须响应取消选择；否则单选中会出现两个已选行。清空不移动焦点。
+    /// 复选框的指针点击：只切换勾选，不移动选择。
+    pub(crate) fn handle_check_click(&self, event: &mut ClickEvent, index: usize) {
+        event.consume();
+        if self.slots.get(index).is_none_or(|slot| slot.disabled) {
+            return;
+        }
+        self.toggle_check(index);
+        self.focus_node(index);
+    }
+
+    /// 辅助技术写入：`Expanded` 显式设置展开值，`Selected` 选择/取消，
+    /// `Toggle` 切换可勾选节点的勾选。
     pub(crate) fn handle_change(&self, event: &mut ChangeEvent, index: usize) {
         match event.subject() {
             ChangeSubject::Expanded => {
@@ -893,31 +1185,47 @@ impl TreeInner {
             }
             ChangeSubject::Selected => {
                 event.consume();
+                if self
+                    .slots
+                    .get(index)
+                    .is_none_or(|slot| slot.disabled || slot.is_status())
+                {
+                    return;
+                }
+                let key = self.slots[index].key.clone();
                 if event.proposed() {
-                    if self.slots.get(index).is_none_or(|slot| slot.disabled) {
-                        return;
+                    if self.multiple {
+                        if !self.model.borrow().is_selected(&key) {
+                            self.apply_selection(SelectionEvent::Toggle(key));
+                        }
+                    } else {
+                        self.apply_selection(SelectionEvent::Replace(key));
                     }
-                    self.apply_selection(SelectionEvent::Replace(self.slots[index].key.clone()));
                     self.reveal_node(index);
-                } else {
-                    let selected = self
-                        .model
-                        .borrow()
-                        .selected()
-                        .first()
-                        .and_then(|key| self.key_index.get(key).copied());
-                    if selected == Some(index) {
+                } else if self.model.borrow().is_selected(&key) {
+                    if self.multiple {
+                        self.apply_selection(SelectionEvent::Toggle(key));
+                    } else {
                         self.apply_selection(SelectionEvent::Clear);
                     }
                 }
             }
-            ChangeSubject::Toggle => {}
+            ChangeSubject::Toggle => {
+                event.consume();
+                if self.slots.get(index).is_some_and(|slot| slot.checkable) {
+                    self.set_check(index, event.proposed());
+                }
+            }
         }
     }
 
     /// 行获得焦点：记住 roving 位置与选择模型的 active，不改变选择。
     pub(crate) fn handle_focus(&self, _event: &mut FocusEvent, index: usize) {
-        if self.slots.get(index).is_none_or(|slot| slot.disabled) {
+        if self
+            .slots
+            .get(index)
+            .is_none_or(|slot| slot.disabled || slot.is_status())
+        {
             return;
         }
         self.focused.set(Some(index));
@@ -935,5 +1243,236 @@ impl TreeInner {
         if self.focused.get() == Some(index) {
             self.focused.set(None);
         }
+    }
+
+    /// 切换一个可勾选节点的完整状态。
+    ///
+    /// 选中/部分选中都变成取消，未选中变成选中；选中时子树全部选中，
+    /// 取消时子树全部取消。输出重新按可勾选子树派生，因此祖先在部分
+    /// 选中时自动移出已勾选值。
+    fn toggle_check(&self, index: usize) {
+        if self
+            .slots
+            .get(index)
+            .is_none_or(|slot| !slot.checkable || slot.disabled || slot.is_status())
+        {
+            return;
+        }
+        let state = self.checked_state.get();
+        let desired = !state.checked.contains(&self.slots[index].key);
+        self.set_check(index, desired);
+    }
+
+    /// 显式设置勾选值（复选框点击、Space 与辅助技术 Toggle）。
+    fn set_check(&self, index: usize, checked: bool) {
+        if self
+            .slots
+            .get(index)
+            .is_none_or(|slot| !slot.checkable || slot.disabled || slot.is_status())
+        {
+            return;
+        }
+        let before = self.checked_state.get();
+        // 切换以“已勾选的叶子”为原始值：父键在派生里只表示“子树全选”，
+        // 如果把它留在原始值里，取消任一子节点都会被父键重新级联选中。
+        // 从叶子出发重新派生能得到与当前显示相同的状态，再施加这次切换。
+        let mut raw: BTreeSet<String> = self
+            .check_plan
+            .nodes
+            .iter()
+            .filter(|node| {
+                self.check_plan.children[**node].is_empty()
+                    && before.checked.contains(&self.slots[**node].key)
+            })
+            .map(|node| self.slots[*node].key.clone())
+            .collect();
+        let keys: Vec<String> = std::iter::once(index)
+            .chain(self.check_plan.subtree_of(index).iter().copied())
+            .map(|node| self.slots[node].key.clone())
+            .collect();
+        for key in keys {
+            if checked {
+                raw.insert(key);
+            } else {
+                raw.remove(&key);
+            }
+        }
+        let next = derive_checked(
+            &self.slots,
+            &self.check_plan,
+            &raw.into_iter().collect::<Vec<_>>(),
+        );
+        let proposal = next.checked_order;
+        if proposal == before.checked_order {
+            return;
+        }
+        if self.checked.is_controlled() {
+            self.on_check.call(proposal);
+        } else {
+            self.checked_projection.set(proposal.clone());
+            self.on_check.call(proposal);
+        }
+    }
+}
+
+/// 可见行中的业务行（去掉加载/错误状态行）。
+///
+/// roving 位置与选择模型下标都针对这份列表；渲染仍按完整可见行迭代。
+fn interactive_rows(slots: &[NodeSlot], visible: &VisibleRows) -> Vec<usize> {
+    visible
+        .order
+        .iter()
+        .copied()
+        .filter(|node| !slots[*node].is_status())
+        .collect()
+}
+
+/// 选择模型项：只包含可见的业务行；加载状态行不可选。
+fn selection_items(slots: &[NodeSlot], visible: &VisibleRows) -> Vec<SelectionItem<String>> {
+    visible
+        .order
+        .iter()
+        .filter(|node| !slots[**node].is_status())
+        .map(|node| {
+            let slot = &slots[*node];
+            SelectionItem::with_disabled(slot.key.clone(), slot.disabled)
+        })
+        .collect()
+}
+
+/// 可见行中第一条启用的业务行。
+fn first_enabled(slots: &[NodeSlot], visible: &VisibleRows) -> Option<usize> {
+    visible
+        .order
+        .iter()
+        .copied()
+        .find(|node| !slots[*node].disabled && !slots[*node].is_status())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{CheckPlan, CheckState, VisibleRows, build, derive_checked, normalize_expanded};
+    use crate::tree::node::{TreeChildren, TreeNode};
+    use std::collections::BTreeSet;
+
+    fn build_default(nodes: Vec<TreeNode>) -> Vec<super::NodeSlot> {
+        build(nodes, "Loading…", "Failed").expect("valid tree").0
+    }
+
+    fn checked_keys(slots: &[super::NodeSlot], raw: &[&str]) -> CheckState {
+        let plan = CheckPlan::derive(slots);
+        let raw: Vec<String> = raw.iter().map(|key| (*key).to_owned()).collect();
+        derive_checked(slots, &plan, &raw)
+    }
+
+    fn checkable_sample() -> Vec<TreeNode> {
+        vec![TreeNode::new("root", "Root").checkable(true).children([
+            TreeNode::new("a", "A").checkable(true),
+            TreeNode::new("group", "Group").checkable(true).children([
+                TreeNode::new("b", "B").checkable(true),
+                TreeNode::new("c", "C").checkable(true),
+            ]),
+            TreeNode::new("plain", "Plain"),
+        ])]
+    }
+
+    #[test]
+    fn checking_a_parent_cascades_and_unchecking_a_child_makes_it_partial() {
+        let slots = build_default(checkable_sample());
+        let state = checked_keys(&slots, &["root"]);
+        assert_eq!(
+            state.checked_order,
+            ["root", "a", "group", "b", "c"],
+            "a parent key cascades down and derives fully checked ancestors"
+        );
+        assert!(state.indeterminate.is_empty());
+
+        let state = checked_keys(&slots, &["a", "b"]);
+        assert_eq!(
+            state.checked_order,
+            ["a", "b"],
+            "the parent and group leave the checked set"
+        );
+        assert_eq!(
+            state.indeterminate.iter().cloned().collect::<Vec<_>>(),
+            ["group", "root"]
+        );
+
+        let state = checked_keys(&slots, &["b"]);
+        assert_eq!(state.checked_order, ["b"]);
+        assert_eq!(
+            state.indeterminate.iter().cloned().collect::<Vec<_>>(),
+            ["group", "root"]
+        );
+    }
+
+    #[test]
+    fn unchecked_leaves_and_non_checkable_nodes_do_not_participate() {
+        let slots = build_default(checkable_sample());
+        let state = checked_keys(&slots, &["plain", "missing"]);
+        assert!(state.checked.is_empty());
+        assert!(state.indeterminate.is_empty());
+    }
+
+    #[test]
+    fn lazy_children_mount_loading_and_error_status_rows() {
+        let nodes = vec![
+            TreeNode::new("loading", "Loading").lazy(TreeChildren::Loading),
+            TreeNode::new("failed", "Failed").lazy(TreeChildren::Failed(String::new())),
+            TreeNode::new("ready", "Ready").lazy(vec![TreeNode::new("child", "Child")]),
+        ];
+        let (slots, index) = build(nodes, "Please wait", "Broken").expect("valid lazy tree");
+        let loading = index["loading"];
+        assert_eq!(slots[loading].children.len(), 1);
+        let status = slots[loading].children[0];
+        assert!(slots[status].is_status());
+        assert_eq!(slots[status].label, "Please wait");
+        assert!(slots[status].disabled);
+        let failed = index["failed"];
+        assert_eq!(slots[slots[failed].children[0]].label, "Broken");
+        let ready = index["ready"];
+        assert_eq!(slots[ready].children.len(), 1);
+        assert!(!slots[slots[ready].children[0]].is_status());
+
+        let expanded = BTreeSet::from([String::from("loading")]);
+        let visible = VisibleRows::derive(&slots, &expanded);
+        assert_eq!(
+            visible.order.len(),
+            4,
+            "loading adds its status row to the three roots"
+        );
+        assert_eq!(
+            slots[visible.order[1]].label, "Please wait",
+            "the status row follows its owner in pre-order"
+        );
+    }
+
+    #[test]
+    fn deep_lazy_chains_build_without_recursion() {
+        const DEPTH: usize = 2_000;
+        let mut chain = TreeNode::new(format!("n{}", DEPTH - 1), format!("N{DEPTH}"));
+        for index in (0..DEPTH - 1).rev() {
+            chain = TreeNode::new(format!("n{index}"), format!("N{}", index + 1)).child(chain);
+        }
+        let (slots, _) = build(vec![chain], "Loading…", "Failed").expect("valid chain");
+        assert_eq!(slots.len(), DEPTH);
+    }
+
+    #[test]
+    fn expansion_normalization_drops_status_and_leaf_keys() {
+        let slots = build_default(vec![
+            TreeNode::new("a", "A").child(TreeNode::new("a1", "A1")),
+            TreeNode::new("b", "B"),
+        ]);
+        let expandable: BTreeSet<String> = slots
+            .iter()
+            .filter(|slot| slot.has_children())
+            .map(|slot| slot.key.clone())
+            .collect();
+        let normalized = normalize_expanded(
+            vec![String::from("a"), String::from("a"), String::new()],
+            &expandable,
+        );
+        assert_eq!(normalized, BTreeSet::from([String::from("a")]));
     }
 }

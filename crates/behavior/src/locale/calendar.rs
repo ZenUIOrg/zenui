@@ -209,6 +209,81 @@ impl MonthGrid {
     }
 }
 
+/// 一段闭区间日期范围，始终满足 `start <= end`。
+///
+/// 构造与夹取是纯日期运算：不读时钟、不采 locale、不依赖时区。端点按公历
+/// 日序比较；反向输入在构造时交换端点，因此任何来源（受控值、文本输入、
+/// 指针手势）经过类型边界后都只有一种顺序。
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct DateRange {
+    start: CivilDate,
+    end: CivilDate,
+}
+
+impl DateRange {
+    /// 由两个端点构造；端点反向时自动交换。
+    pub fn new(first: CivilDate, second: CivilDate) -> Self {
+        if first <= second {
+            Self {
+                start: first,
+                end: second,
+            }
+        } else {
+            Self {
+                start: second,
+                end: first,
+            }
+        }
+    }
+
+    /// 单日范围。
+    pub const fn single(date: CivilDate) -> Self {
+        Self {
+            start: date,
+            end: date,
+        }
+    }
+
+    /// 较早端点。
+    pub const fn start(self) -> CivilDate {
+        self.start
+    }
+
+    /// 较晚端点。
+    pub const fn end(self) -> CivilDate {
+        self.end
+    }
+
+    /// 端点相同。
+    pub const fn is_single_day(self) -> bool {
+        self.start.day() == self.end.day()
+            && self.start.month().number() == self.end.month().number()
+            && self.start.year() == self.end.year()
+    }
+
+    /// 日期是否落在闭区间内。
+    pub const fn contains(self, date: CivilDate) -> bool {
+        let day = date.to_epoch_days();
+        day >= self.start.to_epoch_days() && day <= self.end.to_epoch_days()
+    }
+
+    /// 两端包含的日历天数；单日范围是 1。
+    pub fn days(self) -> u32 {
+        let span = self.end.to_epoch_days() - self.start.to_epoch_days();
+        u32::try_from(span + 1).unwrap_or(u32::MAX)
+    }
+
+    /// 与 `[min, max]` 的交集；完全落在边界外时返回 `None`。
+    ///
+    /// `min`/`max` 为空表示该侧不设界。空交集不是错误：调用方据此隐藏
+    /// 选中高亮，而不是伪造一个空范围。
+    pub fn clamped_to(self, min: Option<CivilDate>, max: Option<CivilDate>) -> Option<Self> {
+        let start = min.map_or(self.start, |min| self.start.max(min));
+        let end = max.map_or(self.end, |max| self.end.min(max));
+        (start <= end).then_some(Self { start, end })
+    }
+}
+
 /// ISO 8601 周编号。
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct IsoWeek {
@@ -266,7 +341,7 @@ pub fn iso_week(date: CivilDate) -> Option<IsoWeek> {
 
 #[cfg(test)]
 mod tests {
-    use super::{IsoWeek, MonthGrid, YearMonth, iso_week};
+    use super::{DateRange, IsoWeek, MonthGrid, YearMonth, iso_week};
     use crate::locale::civil::{CivilDate, Month, Weekday};
 
     fn date(year: i32, month: u8, day: u8) -> CivilDate {
@@ -456,5 +531,65 @@ mod tests {
         assert!(YearMonth::new(0, Month::January).is_err());
         assert!(YearMonth::new(10_000, Month::January).is_err());
         assert!(YearMonth::from_ym(2026, 13).is_err());
+    }
+
+    #[test]
+    fn date_ranges_are_ordered_at_construction() {
+        let forward = DateRange::new(date(2026, 3, 1), date(2026, 3, 31));
+        let backward = DateRange::new(date(2026, 3, 31), date(2026, 3, 1));
+        assert_eq!(forward, backward);
+        assert_eq!(forward.start(), date(2026, 3, 1));
+        assert_eq!(forward.end(), date(2026, 3, 31));
+        assert_eq!(forward.days(), 31);
+        assert!(!forward.is_single_day());
+
+        let single = DateRange::new(date(2026, 3, 14), date(2026, 3, 14));
+        assert!(single.is_single_day());
+        assert_eq!(single.days(), 1);
+        assert_eq!(DateRange::single(date(2026, 3, 14)), single);
+    }
+
+    #[test]
+    fn date_ranges_contain_both_endpoints_only() {
+        let range = DateRange::new(date(2026, 3, 10), date(2026, 3, 20));
+        assert!(range.contains(date(2026, 3, 10)));
+        assert!(range.contains(date(2026, 3, 15)));
+        assert!(range.contains(date(2026, 3, 20)));
+        assert!(!range.contains(date(2026, 3, 9)));
+        assert!(!range.contains(date(2026, 3, 21)));
+        assert!(!range.contains(date(2026, 2, 28)));
+    }
+
+    #[test]
+    fn date_ranges_clamp_to_open_and_closed_bounds() {
+        let range = DateRange::new(date(2026, 3, 10), date(2026, 3, 20));
+        assert_eq!(
+            range.clamped_to(Some(date(2026, 3, 15)), None),
+            Some(DateRange::new(date(2026, 3, 15), date(2026, 3, 20)))
+        );
+        assert_eq!(
+            range.clamped_to(None, Some(date(2026, 3, 12))),
+            Some(DateRange::new(date(2026, 3, 10), date(2026, 3, 12)))
+        );
+        assert_eq!(
+            range.clamped_to(Some(date(2026, 3, 1)), Some(date(2026, 3, 31))),
+            Some(range),
+            "a range inside the bounds is unchanged"
+        );
+        assert_eq!(
+            range.clamped_to(Some(date(2026, 4, 1)), None),
+            None,
+            "a range wholly after the lower bound has no intersection"
+        );
+        assert_eq!(
+            range.clamped_to(None, Some(date(2026, 3, 1))),
+            None,
+            "a range wholly before the upper bound has no intersection"
+        );
+        assert_eq!(
+            range.clamped_to(None, None),
+            Some(range),
+            "no bounds preserve the range"
+        );
     }
 }

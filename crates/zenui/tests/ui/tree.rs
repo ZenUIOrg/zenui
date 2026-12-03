@@ -84,7 +84,7 @@ fn type_char(runtime: &mut Runtime, node: NodeId, character: char) {
 }
 
 type ExpandLog = Rc<RefCell<Vec<Vec<String>>>>;
-type SelectLog = Rc<RefCell<Vec<Option<String>>>>;
+type SelectLog = Rc<RefCell<Vec<Vec<String>>>>;
 
 fn logs() -> (ExpandLog, SelectLog) {
     (
@@ -107,7 +107,7 @@ fn mount(expansion: TreeExpansion, selection: TreeSelection) -> (Runtime, Expand
                 };
                 let on_select = {
                     let log = Rc::clone(&select_log);
-                    move |key: Option<String>| log.borrow_mut().push(key)
+                    move |keys: Vec<String>| log.borrow_mut().push(keys)
                 };
                 view! {
                     <Tree
@@ -209,7 +209,7 @@ fn keyboard_moves_selection_expands_collapses_and_finds_ends() {
     );
     assert_eq!(
         *select_log.borrow(),
-        [Some(String::from("a1"))],
+        [vec![String::from("a1")]],
         "navigation publishes one selection proposal"
     );
 
@@ -272,7 +272,7 @@ fn enter_selects_without_changing_expansion_and_pointer_selects() {
     let beta = label_id(&runtime, "Beta");
     runtime.focus_node(beta).expect("focus Beta");
     key(&mut runtime, beta, Key::Enter);
-    assert_eq!(*select_log.borrow(), [Some(String::from("b"))]);
+    assert_eq!(*select_log.borrow(), [vec![String::from("b")]]);
     assert!(expand_log.borrow().is_empty(), "Enter does not expand");
 
     runtime
@@ -298,7 +298,7 @@ fn enter_selects_without_changing_expansion_and_pointer_selects() {
     );
     assert_eq!(
         *select_log.borrow(),
-        [Some(String::from("b")), Some(String::from("a"))]
+        [vec![String::from("b")], vec![String::from("a")]]
     );
 }
 
@@ -321,7 +321,7 @@ fn assistive_writes_expand_select_and_clear_exclusively() {
     runtime
         .change_node_with_subject(beta, true, ChangeSubject::Selected)
         .expect("select Beta");
-    assert_eq!(*select_log.borrow(), [Some(String::from("b"))]);
+    assert_eq!(*select_log.borrow(), [vec![String::from("b")]]);
 
     // provider 的单选排他清理会对已选兄弟发送 selected=false。
     runtime
@@ -329,7 +329,7 @@ fn assistive_writes_expand_select_and_clear_exclusively() {
         .expect("clear Beta");
     assert_eq!(
         *select_log.borrow(),
-        [Some(String::from("b")), None],
+        [vec![String::from("b")], Vec::new()],
         "a deselect write clears the single selection"
     );
     assert_eq!(
@@ -366,8 +366,8 @@ fn collapsing_a_subtree_with_focus_moves_focus_and_selection_to_the_anchor() {
         "focus lands on the collapsed node instead of disappearing"
     );
     assert_eq!(
-        select_log.borrow().last().cloned().flatten().as_deref(),
-        Some("a"),
+        select_log.borrow().last().cloned().unwrap_or_default(),
+        [String::from("a")],
         "the selection follows the focus out of the hidden subtree"
     );
 }
@@ -391,7 +391,7 @@ fn disabled_nodes_and_their_subtrees_are_not_reachable() {
                     label="Files"
                     options={options()}
                     on_expand={|_: &[String]| {}}
-                    on_select={|_: Option<String>| {}}
+                    on_select={|_: Vec<String>| {}}
                 />
             }
         })
@@ -453,7 +453,7 @@ fn typeahead_matches_all_visible_rows_and_cjk_labels() {
                     label="菜单"
                     options={options()}
                     on_expand={|_: &[String]| {}}
-                    on_select={|_: Option<String>| {}}
+                    on_select={|_: Vec<String>| {}}
                 />
             }
         })
@@ -495,7 +495,7 @@ fn externally_collapsed_focus_falls_back_to_the_first_visible_tab_stop() {
 #[component]
 fn ControlledTree(apply: bool) -> MountResult<MountPlan> {
     let expanded = signal(Vec::<String>::new());
-    let selected = signal(None::<String>);
+    let selected = signal(Vec::<String>::new());
     view! {
         <view>
             <button
@@ -520,7 +520,7 @@ fn ControlledTree(apply: bool) -> MountResult<MountPlan> {
             </button>
             <button
                 aria:label="Select programmatically"
-                on:click={move || selected.set(Some(String::from("b")))}
+                on:click={move || selected.set(vec![String::from("b")])}
             >
                 "select"
             </button>
@@ -535,9 +535,9 @@ fn ControlledTree(apply: bool) -> MountResult<MountPlan> {
                         expanded.set(keys.to_vec());
                     }
                 }}
-                on_select={move |key: Option<String>| {
+                on_select={move |keys: Vec<String>| {
                     if apply {
-                        selected.set(key);
+                        selected.set(keys);
                     }
                 }}
             />
