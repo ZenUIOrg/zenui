@@ -69,6 +69,7 @@
 - [滑块组件](reference/滑块组件.md)：`Slider` 与 `RangeSlider` 的 props、值模型、指针/键盘矩阵、方向与 RTL、刻度、禁用/只读与 UIA RangeValue。
 - [菜单与下拉菜单](reference/菜单与下拉菜单.md)：`Menu`/`DropdownMenu` 组件、项与选项、键盘/指针/typeahead、勾选值、dismiss 所有权、UIA 与 RTL。
 - [文本字段组件](reference/文本字段组件.md)：`TextField`、`PasswordInput`、`SearchInput`、`Textarea`、`NumberInput` 与 `Field` 的值模型、字段组合、密码/搜索/数字/多行策略、助记符与 UIA 映射。
+- [文件选择、拖放与表单组件](reference/文件选择拖放与表单.md)：`FilePicker`、`DropZone` 与 `Form` 的对话框家族、任务归属、OLE 拖放接受策略、字段登记、提交/取消/重置、错误摘要与 UIA 映射。
 - [日历、日期范围与时间选择器](reference/日历与日期选择器.md)：`Calendar`、`RangeCalendar`、`DatePicker`、`DateRangePicker` 与 `TimePicker` 的日期/月份/范围/时间值模型、六周网格、范围预览与两次提交、时间步进、文本提交策略、locale/RTL 与 UIA Grid/Selection/ExpandCollapse/Value。
 - [基础表格](reference/表格组件.md)：`Table` 的行 Store、列宽与对齐、选择与键盘、窗口化行、吸顶表头、空/加载状态、UIA Table/Grid 与 RTL。
 - [数据网格组件](reference/数据网格组件.md)：`DataGrid` 的排序与比较器、列宽/列序调整、固定列与水平列窗口、二维导航、单元格编辑、UIA ItemStatus 与 UIA 行列计数。

@@ -3295,3 +3295,96 @@ fn a_pointer_press_focus_flush_failure_is_a_diagnostic_and_the_loop_continues() 
     assert_eq!(runs.get(), 1, "the next message reaches its handler");
     assert!(host.hwnd(MAIN).is_some(), "the window stays alive");
 }
+
+#[component]
+fn DragOverTarget() -> MountResult<MountPlan> {
+    view! {
+        <view
+            aria:label="zone"
+            class="bg-surface drag-over:bg-accent"
+            style:width={once(px(160.0))}
+            style:height={once(px(80.0))}
+        />
+    }
+}
+
+#[test]
+fn ole_drag_hover_marks_the_hit_element_and_expires() {
+    use zenui_style::theme::Theme;
+    use zenui_style::token::ColorToken;
+
+    let mut runtime = Runtime::new();
+    runtime
+        .declare_windows(|catalog| {
+            catalog.window(WindowSpec::new(MAIN).primary().sized(300, 200), |_| {
+                view! { <DragOverTarget /> }
+            })?;
+            Ok(())
+        })
+        .expect("declare the drag-over window");
+    runtime.show(MAIN).expect("show the window");
+    let mut host = Host::open(runtime, HostConfig::hidden()).expect("open the host");
+    host.render().expect("the first frame");
+    let zone = host
+        .runtime
+        .presentation()
+        .expect("snapshot")
+        .find_label("zone")
+        .expect("zone")
+        .id();
+    let rect = host
+        .scene(MAIN)
+        .expect("scene")
+        .node(zone)
+        .expect("zone geometry")
+        .rect();
+    let mut point = POINT {
+        x: (rect.x + rect.width / 2.0) as i32,
+        y: (rect.y + rect.height / 2.0) as i32,
+    };
+    let hwnd = host.hwnd(MAIN).expect("window handle");
+    assert!(
+        unsafe { ClientToScreen(hwnd, &mut point) }.as_bool(),
+        "client point converts to screen coordinates"
+    );
+
+    {
+        let window = host.windows.get_mut(MAIN).expect("window");
+        crate::host::input::apply_drag_hover(window, Some((point.x, point.y)));
+        assert_eq!(window.drag_over, Some(zone), "the OLE point hits the zone");
+    }
+    host.render().expect("the drag-over frame");
+    let accent = Theme::light()
+        .color(ColorToken::Primary)
+        .expect("primary token");
+    assert_eq!(
+        host.scene(MAIN)
+            .expect("drag-over scene")
+            .node(zone)
+            .expect("zone")
+            .resolved_style()
+            .background(),
+        Some(Color::Literal(accent)),
+        "drag-over: styles the hit element"
+    );
+
+    {
+        let window = host.windows.get_mut(MAIN).expect("window");
+        crate::host::input::apply_drag_hover(window, None);
+        assert_eq!(window.drag_over, None, "leaving clears the transient");
+    }
+    host.render().expect("the cleared frame");
+    let surface = Theme::light()
+        .color(ColorToken::Surface)
+        .expect("surface token");
+    assert_eq!(
+        host.scene(MAIN)
+            .expect("cleared scene")
+            .node(zone)
+            .expect("zone")
+            .resolved_style()
+            .background(),
+        Some(Color::Literal(surface)),
+        "clearing the transient restores the base paint"
+    );
+}

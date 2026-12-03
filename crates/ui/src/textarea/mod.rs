@@ -30,6 +30,7 @@ use zenui_macro::component;
 use zenui_runtime::{MountPlan, MountResult, Once, Signal};
 
 use crate::field::{FieldFlag, FieldOptions};
+use crate::form::FormField;
 
 pub(crate) use mount::mount_textarea;
 
@@ -222,6 +223,15 @@ impl TextareaOptions {
     #[must_use]
     pub fn on_submit(mut self, handler: impl Fn() + 'static) -> Self {
         self.field = self.field.on_submit(handler);
+        self
+    }
+
+    /// 把字段登记到父 [`Form`](crate::Form) 的字段句柄。
+    ///
+    /// 多行字段在父表单里的 Enter 策略是“忽略”：Enter 仍插入换行。
+    #[must_use]
+    pub fn form_field(mut self, field: FormField) -> Self {
+        self.field = self.field.form_field(field);
         self
     }
 

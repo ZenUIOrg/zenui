@@ -15,6 +15,7 @@ mod date_range;
 mod dialog;
 mod drag_reorder;
 mod feedback;
+mod file_form;
 mod menu;
 mod navigation;
 mod popover_toast;

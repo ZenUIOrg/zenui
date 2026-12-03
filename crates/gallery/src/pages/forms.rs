@@ -1,11 +1,13 @@
-//! 表单页面：文本字段族、选择控件、字段组合、禁用/只读/无效与提交。
+//! 表单页面：文本字段族、选择控件、字段组合、禁用/只读/无效与提交，以及
+//! `Form`、`FilePicker` 与 `DropZone` 的静态组合行。
 
 use zenui::prelude::*;
 use zenui::ui::{
-    Checkbox, CheckboxValue, Field, FieldContext, FieldOptions, NumberInput, NumberInputOptions,
-    PasswordInput, RadioGroup, RadioGroupConfig, RadioItem, SearchInput, SearchInputOptions,
-    Switch, TextField, TextFieldOptions, TextFieldValue, Textarea, TextareaOptions,
-    ToggleControlConfig,
+    Checkbox, CheckboxValue, DropZone, DropZoneController, DropZoneOptions, Field, FieldContext,
+    FieldOptions, FilePicker, FilePickerController, FilePickerOptions, Form, FormController,
+    FormOptions, NumberInput, NumberInputOptions, PasswordInput, RadioGroup, RadioGroupConfig,
+    RadioItem, SearchInput, SearchInputOptions, Switch, TextField, TextFieldOptions,
+    TextFieldValue, Textarea, TextareaOptions, TextareaValue, ToggleControlConfig,
 };
 
 /// 文本输入、搜索、选择控件、字段组合与表单提交。
@@ -20,6 +22,33 @@ pub(crate) fn FormsPage() -> MountResult<MountPlan> {
     let size = signal(Some(1_usize));
     let field_query = signal(String::from("layout"));
     let submitted = signal(0_i32);
+
+    // Form 组合：字段登记到控制器，提交/重置/取消由表单渲染；文件选择与
+    // 拖放行只做静态呈现（gallery 页面没有窗口上下文，选择器报告
+    // UnsupportedHost，拖放区域未绑定窗口处理器）。
+    let account_form = FormController::new(
+        FormOptions::new()
+            .submit_label("Save account")
+            .reset_label("Reset account")
+            .cancel_label("Cancel account")
+            .summary("Fix the highlighted fields")
+            .on_submit(|_fields: &[String]| {}),
+    )?;
+    let account_name = account_form.field("name");
+    let account_bio = account_form.field("bio");
+    let account_name_value = signal(String::from("Ada Lovelace"));
+    let account_bio_value = signal(String::from("Writes deterministic notes."));
+    let attachment_picker = FilePickerController::new(
+        FilePickerOptions::open_files()
+            .titled("Choose attachments")
+            .filter("Text files", ["txt", "md"]),
+    )?;
+    let import_zone = DropZoneController::new(
+        DropZoneOptions::new()
+            .accept_extensions(["txt", "md"])
+            .on_drop(|_report: &zenui::ui::DropZoneReport| {}),
+    )?;
+
     view! {
         <view role="main" class="flex-col gap-4 p-6 bg-surface">
             <text class="text-xl font-bold">"Forms"</text>
@@ -36,6 +65,37 @@ pub(crate) fn FormsPage() -> MountResult<MountPlan> {
                         .access_key('f')
                         .on_search(move || submitted.set(submitted.get() + 1))}
                 />
+            </view>
+            <view class="flex-col gap-2 p-3 bg-control rounded-md">
+                <text class="text-sm font-medium">"Form composition"</text>
+                <Form label="Account form" controller={account_form}>
+                    <TextField
+                        label="Account name"
+                        value={TextFieldValue::Controlled(account_name_value)}
+                        on_input={move |next: String| account_name_value.set(next)}
+                        options={TextFieldOptions::new()
+                            .required(true)
+                            .description("Shown on your profile.")
+                            .error("Enter an account name")
+                            .form_field(account_name)}
+                    />
+                    <Textarea
+                        label="Account bio"
+                        value={TextareaValue::Controlled(account_bio_value)}
+                        on_input={move |next: String| account_bio_value.set(next)}
+                        options={TextareaOptions::new().rows(2).form_field(account_bio)}
+                    />
+                </Form>
+            </view>
+            <view class="flex-row gap-3 items-center">
+                <FilePicker label="Choose attachments" controller={attachment_picker} />
+                <view class="flex-col gap-1" style:width={once(px(320.0))}>
+                    <DropZone
+                        label="Drop files here"
+                        description="Text and Markdown files."
+                        controller={import_zone}
+                    />
+                </view>
             </view>
             <form
                 class="flex-col gap-3"

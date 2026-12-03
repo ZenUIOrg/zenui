@@ -262,6 +262,7 @@ pub(super) fn scene_env(
         .with_icons(Arc::clone(icons))
         .with_images(Arc::clone(images))
         .with_hovered(window.hovered)
+        .with_drag_over(window.drag_over)
         .with_pressed(window.pressed)
         .with_focus_visible(window.keyboard_modality)
         .with_access_keys_visible(window.access_keys_visible)

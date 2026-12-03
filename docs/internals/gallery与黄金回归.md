@@ -9,7 +9,7 @@
 | 页面 | 覆盖 |
 | --- | --- |
 | actions | `Button` 的 primary/secondary/ghost/destructive 变体与三档尺寸、`IconButton`、`ToggleButton`、`Link`、access key、禁用/loading 与表单提交 |
-| forms | `SearchInput`、`TextField`、`PasswordInput`、`NumberInput`、`Field` 组合、required/invalid/禁用/只读、`Checkbox` 三态、`Switch`、`RadioGroup`、`Textarea` 与提交 |
+| forms | `SearchInput`、`TextField`、`PasswordInput`、`NumberInput`、`Field` 组合、required/invalid/禁用/只读、`Checkbox` 三态、`Switch`、`RadioGroup`、`Textarea` 与提交；`Form` 字段登记、`FilePicker` 静态度量（无宿主 presenter）与 `DropZone` 静态度量（未绑定窗口） |
 | overlays | 锚定 tooltip、打开的 `Dialog` 与从对话框内打开的 `AlertDialog`；模态背景 inert、Tab 陷阱与确认/取消在页面单元测试与组件测试中验证 |
 | panels | 打开的模态 `Sheet`、左侧非模态 `Drawer` 与 sheet 内打开的 `Popconfirm`；边缘锚定、滑入起始帧、焦点与页面交互在组件与公共测试宿主中验证 |
 | navigation | `Breadcrumb` 的完整与折叠路径、`Tabs`、`Accordion`、`Collapsible`、`DropdownMenu` 与默认打开的 `Popover` |
