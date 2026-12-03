@@ -1,13 +1,14 @@
 //! 表单页面：字段标签、值、禁用/只读/无效状态、复选框与提交。
 
 use zenui::prelude::*;
-use zenui::ui::{Textarea, TextareaOptions};
+use zenui::ui::{SearchInput, SearchInputOptions, TextFieldValue, Textarea, TextareaOptions};
 
-/// 文本输入、多行输入、复选框与表单提交。
+/// 文本输入、搜索、多行输入、复选框与表单提交。
 #[component]
 pub(crate) fn FormsPage() -> MountResult<MountPlan> {
     let email_label = element_ref();
     let email = signal(String::from("ada@example.com"));
+    let search = signal(String::from("components"));
     let notes = signal(String::from("Deterministic layout notes."));
     let subscribe = signal(true);
     let submitted = signal(0_i32);
@@ -15,8 +16,19 @@ pub(crate) fn FormsPage() -> MountResult<MountPlan> {
         <view role="main" class="flex-col gap-4 p-6 bg-surface">
             <text class="text-xl font-bold">"Forms"</text>
             <text class="text-sm text-muted">
-                "Fields cover labels, values, required, invalid, disabled, read-only, password and multiline."
+                "Fields cover labels, values, required, invalid, disabled, read-only, password, search and multiline."
             </text>
+            <view class="flex-col gap-1" style:width={once(px(360.0))}>
+                <SearchInput
+                    label="Search components"
+                    value={TextFieldValue::Controlled(search)}
+                    on_input={move |next: String| search.set(next)}
+                    options={SearchInputOptions::new()
+                        .placeholder("Search the gallery")
+                        .access_key('f')
+                        .on_search(move || submitted.set(submitted.get() + 1))}
+                />
+            </view>
             <form
                 class="flex-col gap-3"
                 on:submit={move |_event: &mut SubmitEvent| submitted.set(submitted.get() + 1)}

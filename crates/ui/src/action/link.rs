@@ -1,18 +1,13 @@
 //! `Link`：可访问的文本导航动作。
 
-use std::rc::Rc;
-
 use zenui_macro::component;
 #[allow(
     unused_imports,
     reason = "the component macro rewrites the signature to the configured macro root"
 )]
-use zenui_runtime::{MountPlan, MountResult};
+use zenui_runtime::{MountPlan, MountResult, element_ref};
 
-use super::{
-    ActivateHandler, LinkOptions, focusable_attrs, link_color, link_role, link_styles,
-    link_text_style, mount_action, named, require_access_key, require_label,
-};
+use super::{ActivateHandler, LinkOptions, link_node};
 
 /// 文本导航动作。
 ///
@@ -30,21 +25,6 @@ pub fn Link(
     on_click: ActivateHandler,
     options: LinkOptions,
 ) -> MountResult<MountPlan> {
-    let label = label.into();
-    require_label(&label, "Link")?;
-    require_access_key(options.access_key, "Link")?;
-    let color = link_color(&options.disabled, &options.visited);
-    let mut attrs = focusable_attrs();
-    attrs.push(named(&label));
-    attrs.push(link_role());
-    let activate = Rc::new(move || on_click.call());
-    mount_action(
-        options.base(),
-        activate,
-        "text",
-        link_styles(),
-        vec![link_text_style(color)],
-        attrs,
-        vec![zenui_view::PlanNode::Text(zenui_view::Read::Static(label))],
-    )
+    let element = link_node(element_ref(), label.into(), on_click, options)?;
+    Ok(MountPlan::new(vec![element]))
 }

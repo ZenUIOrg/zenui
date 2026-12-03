@@ -1,9 +1,11 @@
 //! 反馈与展示组件共享的取值归一、校验与 token 化样式。
 //!
-//! `Progress`、`Spinner`、`Separator`、`Badge`、`Avatar` 与 `Skeleton` 都是
-//! 无交互的展示单元：它们不拥有全局状态、不派发事件，也不启动计时器。进度值
-//! 与徽标计数以显式读源进入组件，组件只派生展示文本与宽度；循环动画由
-//! renderer 的确定性时钟采样，组件只声明 `animate-*` class。
+//! `Progress`、`Meter`、`Alert`、`Spinner`、`Separator`、`Badge`、`Avatar` 与
+//! `Skeleton` 都是展示单元：它们不拥有全局状态，也不启动计时器。`Alert` 是
+//! 唯一的可选动作例外——提供关闭回调时挂载一个走可按下行为的图标按钮；
+//! 其余组件不派发事件。进度值与测量值以显式读源进入组件，组件只派生展示
+//! 文本、宽度与区段颜色；循环动画由 renderer 的确定性时钟采样，组件只
+//! 声明 `animate-*` class。
 //!
 //! 视觉映射到封闭 class 字面量：颜色、间距、圆角与字号全部引用主题 token，
 //! 组件不接受用户传入的 class 字符串。装饰性内容不建立可访问节点；有名称的
@@ -12,15 +14,19 @@
 use zenui_runtime::{Memo, Read, Signal};
 use zenui_style::{StyleDeclaration, parse_class_literal};
 
+mod alert;
 mod avatar;
 mod badge;
+mod meter;
 mod progress;
 mod separator;
 mod skeleton;
 mod spinner;
 
+pub use alert::{Alert, AlertOptions, AlertVariant};
 pub use avatar::{Avatar, AvatarFit, AvatarOptions, AvatarSize};
 pub use badge::{Badge, BadgeContent, BadgeOptions, BadgeTone};
+pub use meter::{Meter, MeterOptions};
 pub use progress::{Progress, ProgressOptions, ProgressSize, ProgressTone, ProgressValue};
 pub use separator::{Separator, SeparatorOptions, SeparatorOrientation};
 pub use skeleton::{Skeleton, SkeletonOptions, SkeletonShape};

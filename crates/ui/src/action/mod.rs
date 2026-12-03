@@ -18,8 +18,8 @@ use std::sync::LazyLock;
 use zenui_behavior::kernel::{BehaviorHost, BehaviorKey, Command, HostClock};
 use zenui_behavior::pressable::{ActivationKey, Pressable, PressableEvent};
 use zenui_runtime::{
-    ElementRef, KeyEvent, Memo, MountError, MountPlan, MountResult, MouseButton, Once,
-    PointerEvent, PointerEventKind, PointerType, Read, Signal, element_ref, memo, mount_cx,
+    ElementRef, KeyEvent, Memo, MountError, MountResult, MouseButton, Once, PointerEvent,
+    PointerEventKind, PointerType, Read, Signal, memo, mount_cx,
 };
 use zenui_style::vocabulary::{AttrKey, Role};
 use zenui_style::{Color, StyleDeclaration, parse_class_literal, token::ColorToken};
@@ -408,6 +408,36 @@ impl IconButtonOptions {
     }
 }
 
+/// 以调用方提供的引用挂载一个导航链接；组合控件用它保持成员顺序。
+///
+/// 视觉、按下语义与辅助功能投影与公开 [`Link`] 相同：焦点、Enter/Space、
+/// 助记符与指针激活都走同一个 [`Pressable`](zenui_behavior::pressable)。
+pub(crate) fn link_node(
+    target: ElementRef,
+    label: String,
+    on_click: ActivateHandler,
+    options: LinkOptions,
+) -> MountResult<PlanNode> {
+    require_label(&label, "Link")?;
+    require_access_key(options.access_key, "Link")?;
+    let color = link_color(&options.disabled, &options.visited);
+    let mut attrs = focusable_attrs();
+    attrs.push(named(&label));
+    attrs.push(link_role());
+    let activate = Rc::new(move || on_click.call());
+    mount_action_element(
+        target,
+        &options.base(),
+        activate,
+        "text",
+        link_styles(),
+        vec![link_text_style(color)],
+        attrs,
+        vec![PlanNode::Text(Read::Static(label))],
+        None,
+    )
+}
+
 /// `Link` 的禁用、已访问与助记符选项。
 #[derive(Clone, Debug, Default)]
 pub struct LinkOptions {
@@ -613,35 +643,6 @@ fn mount_adapter(
         disabled,
     }));
     Ok((target, slot, disabled))
-}
-
-/// 组合一个可按下元素：引用、禁用/助记符属性、事件与子节点。
-#[allow(
-    clippy::too_many_arguments,
-    reason = "the call sites are the component constructors; grouping the last five into a struct would only move the same fields"
-)]
-pub(crate) fn mount_action(
-    base: BaseOptions,
-    activate: Rc<dyn Fn()>,
-    tag: &'static str,
-    class_styles: &'static [StyleDeclaration],
-    inline_styles: Vec<InlineStyle>,
-    extra_attrs: Vec<Attr>,
-    children: Vec<PlanNode>,
-) -> MountResult<MountPlan> {
-    let target = element_ref();
-    let element = mount_action_element(
-        target,
-        &base,
-        activate,
-        tag,
-        class_styles,
-        inline_styles,
-        extra_attrs,
-        children,
-        None,
-    )?;
-    Ok(MountPlan::new(vec![element]))
 }
 
 /// 以调用方提供的元素引用挂载一个可按下元素。

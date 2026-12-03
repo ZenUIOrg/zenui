@@ -11,6 +11,7 @@ mod field;
 mod menu;
 mod pointer;
 mod popover_toast;
+mod primitives;
 mod scene;
 mod scroll_view;
 mod select_listbox;

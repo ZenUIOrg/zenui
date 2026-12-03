@@ -20,6 +20,7 @@ mod navigation;
 mod popover_toast;
 mod resizable_split;
 mod scroll;
+mod search_input;
 mod select_listbox;
 mod selection_controls;
 mod sheet;

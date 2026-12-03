@@ -1,15 +1,18 @@
-//! 反馈页面：状态区、警报、toast、进度与空状态。
+//! 反馈页面：状态区、警报、toast、进度、测量与空状态。
 
 use zenui::prelude::*;
+use zenui::ui::{
+    Alert, AlertOptions, AlertVariant, Kbd, KbdKeys, Meter, MeterOptions, VisuallyHidden,
+};
 
-/// 状态、警报、toast 视觉、进度与空状态。
+/// 状态、警报、toast 视觉、进度、测量与空状态。
 #[component]
 pub(crate) fn FeedbackPage() -> MountResult<MountPlan> {
     view! {
         <view role="main" class="flex-col gap-4 p-6 bg-surface">
             <text class="text-xl font-bold">"Feedback"</text>
             <text class="text-sm text-muted">
-                "Live regions, banners, toast visuals, progress and empty states share the same tokens."
+                "Live regions, banners, toast visuals, progress, meters and empty states share the same tokens."
             </text>
             <view role="status" label="Saved status" class="flex-row gap-2 items-center p-3 bg-control rounded-md">
                 <icon name="check" class="w-4 h-4" />
@@ -18,6 +21,52 @@ pub(crate) fn FeedbackPage() -> MountResult<MountPlan> {
             <view role="alert" label="Sync failed" class="flex-row gap-2 items-center p-3 bg-danger text-inverse rounded-md">
                 <icon name="x" class="w-4 h-4" />
                 <text class="text-sm">"Sync failed. The local copy is unchanged."</text>
+            </view>
+            <view class="flex-col gap-2">
+                <text class="text-xs text-muted">"Alerts"</text>
+                <Alert
+                    title="Information"
+                    description="The workspace syncs automatically."
+                    options={AlertOptions::new().variant(AlertVariant::Info)}
+                />
+                <Alert
+                    title="Saved"
+                    description="All changes are on disk."
+                    options={AlertOptions::new().variant(AlertVariant::Success).icon("check")}
+                />
+                <Alert
+                    title="Warning"
+                    description="This action cannot be undone."
+                    options={AlertOptions::new()
+                        .variant(AlertVariant::Warning)
+                        .on_dismiss(|| {})}
+                />
+                <Alert
+                    title="Upload failed"
+                    description="Check the connection and retry."
+                    options={AlertOptions::new().variant(AlertVariant::Error).icon("x")}
+                />
+            </view>
+            <view class="flex-col gap-2">
+                <text class="text-xs text-muted">"Meters"</text>
+                <Meter
+                    label="Disk usage"
+                    value={72.0}
+                    options={MeterOptions::new().show_value(true)}
+                />
+                <Meter
+                    label="Response time"
+                    value={82.0}
+                    options={MeterOptions::new()
+                        .thresholds(30.0, 70.0, 50.0)
+                        .show_value(true)}
+                />
+            </view>
+            <view class="flex-row gap-3 items-center">
+                <text class="text-xs text-muted">"Keys"</text>
+                <Kbd keys="Ctrl+Shift+P" />
+                <Kbd keys={KbdKeys::keys(["Alt", "Enter"])} />
+                <VisuallyHidden text="Keyboard shortcuts are displayed as keycaps." />
             </view>
             <view class="flex-col gap-2">
                 <text class="text-xs text-muted">"Toast stack"</text>

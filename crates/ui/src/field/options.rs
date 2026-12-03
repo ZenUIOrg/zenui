@@ -395,6 +395,16 @@ impl FieldContext {
     pub(crate) const fn invalid_memo(&self) -> Memo<bool> {
         self.invalid
     }
+
+    /// 禁用状态；组合控件在自己的派生 memo 里保持响应式。
+    pub(crate) const fn disabled_memo(&self) -> Memo<bool> {
+        self.disabled
+    }
+
+    /// 只读状态；组合控件在自己的派生 memo 里保持响应式。
+    pub(crate) const fn read_only_memo(&self) -> Memo<bool> {
+        self.read_only
+    }
 }
 
 impl fmt::Debug for FieldContext {

@@ -47,6 +47,9 @@ pub enum Role {
     Tooltip,
     /// 任务进度的只读显示。
     ProgressBar,
+    /// 已知范围内标量测量的只读显示；与任务进度语义不同，UIA 归入
+    /// ProgressBar 控制类型并暴露只读 RangeValue。
+    Meter,
     /// 在范围内取值的滑块。
     Slider,
     /// 分隔视觉或语义区域。
@@ -57,6 +60,10 @@ pub enum Role {
     Toolbar,
     /// 纯文本。
     Text,
+    /// 键盘按键或快捷键组合的展示文本；UIA 归入 Text 控制类型。
+    Kbd,
+    /// 搜索输入；UIA 归入 Edit 控制类型，值由文本编辑器发布。
+    SearchBox,
     /// 标题；层级由 `level` 属性表达。
     Heading,
     /// 可被辅助技术播报的状态区。
@@ -111,11 +118,14 @@ pub const ROLES: &[VocabularyEntry<Role>] = &[
     VocabularyEntry::new(Role::AlertDialog, "alertdialog"),
     VocabularyEntry::new(Role::Tooltip, "tooltip"),
     VocabularyEntry::new(Role::ProgressBar, "progressbar"),
+    VocabularyEntry::new(Role::Meter, "meter"),
     VocabularyEntry::new(Role::Slider, "slider"),
     VocabularyEntry::new(Role::Separator, "separator"),
     VocabularyEntry::new(Role::Group, "group"),
     VocabularyEntry::new(Role::Toolbar, "toolbar"),
     VocabularyEntry::new(Role::Text, "text"),
+    VocabularyEntry::new(Role::Kbd, "kbd"),
+    VocabularyEntry::new(Role::SearchBox, "searchbox"),
     VocabularyEntry::new(Role::Heading, "heading"),
     VocabularyEntry::new(Role::Status, "status"),
     VocabularyEntry::new(Role::Alert, "alert"),

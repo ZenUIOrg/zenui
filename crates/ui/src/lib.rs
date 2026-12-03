@@ -18,6 +18,7 @@
 
 mod action;
 pub mod autocomplete;
+mod breadcrumb;
 mod calendar;
 mod checkbox;
 pub mod combobox;
@@ -31,6 +32,7 @@ mod disclosure;
 mod drag_reorder;
 mod feedback;
 mod field;
+mod kbd;
 pub mod listbox;
 pub mod menu;
 mod number_input;
@@ -39,6 +41,7 @@ mod props;
 mod radio;
 mod resizable_split;
 mod scroll_view;
+mod search_input;
 mod segmented;
 pub mod select;
 mod sheet;
@@ -51,6 +54,7 @@ mod textarea;
 mod time_picker;
 mod toolbar;
 mod tree;
+mod visually_hidden;
 
 use zenui_macro::{component, view};
 use zenui_runtime::once;
@@ -69,6 +73,7 @@ pub use action::{
 pub use autocomplete::{
     Autocomplete, AutocompleteHandle, AutocompleteOptions, AutocompleteSelectHandler,
 };
+pub use breadcrumb::{Breadcrumb, BreadcrumbItem, BreadcrumbOptions};
 pub use calendar::{
     Calendar, CalendarHandler, CalendarMonth, CalendarMonthHandler, CalendarOptions, CalendarValue,
     DateRangeHandler, DateRangeValue, RangeCalendar, RangeCalendarOptions,
@@ -110,12 +115,14 @@ pub use drag_reorder::{
     ReorderSelectionHandler,
 };
 pub use feedback::{
-    Avatar, AvatarFit, AvatarOptions, AvatarSize, Badge, BadgeContent, BadgeOptions, BadgeTone,
-    CountProp, NumberProp, Progress, ProgressOptions, ProgressSize, ProgressTone, ProgressValue,
-    Separator, SeparatorOptions, SeparatorOrientation, Skeleton, SkeletonOptions, SkeletonShape,
-    Spinner, SpinnerOptions, SpinnerSize, SpinnerTone,
+    Alert, AlertOptions, AlertVariant, Avatar, AvatarFit, AvatarOptions, AvatarSize, Badge,
+    BadgeContent, BadgeOptions, BadgeTone, CountProp, Meter, MeterOptions, NumberProp, Progress,
+    ProgressOptions, ProgressSize, ProgressTone, ProgressValue, Separator, SeparatorOptions,
+    SeparatorOrientation, Skeleton, SkeletonOptions, SkeletonShape, Spinner, SpinnerOptions,
+    SpinnerSize, SpinnerTone,
 };
 pub use field::{Field, FieldContext, FieldControl, FieldFlag, FieldOptions, FieldSubmitHandler};
+pub use kbd::{Kbd, KbdKeys};
 pub use listbox::{
     ListEntry, ListGroup, ListOption, ListSelection, ListSelectionChange, Listbox, ListboxOptions,
 };
@@ -131,6 +138,7 @@ pub use resizable_split::{
     ResizableSplit, SplitHandler, SplitOptions, SplitOrientation, SplitRatio,
 };
 pub use scroll_view::{ScrollView, ScrollViewAxes, ScrollViewOptions, ScrollViewScrollbar};
+pub use search_input::{SearchInput, SearchInputOptions};
 pub use segmented::{
     SegmentEntry, SegmentedChange, SegmentedControl, SegmentedOptions, SegmentedSelection,
 };
@@ -162,6 +170,7 @@ pub use tree::{
     Tree, TreeCheckHandler, TreeChecked, TreeChildren, TreeExpandHandler, TreeExpansion, TreeNode,
     TreeOptions, TreeSelectHandler, TreeSelection,
 };
+pub use visually_hidden::VisuallyHidden;
 pub use zenui_behavior as behavior;
 
 mod popover;

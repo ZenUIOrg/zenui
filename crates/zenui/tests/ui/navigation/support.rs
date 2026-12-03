@@ -154,6 +154,14 @@ pub(super) fn state(element: &SnapshotElement, state: SnapshotState) -> Option<b
     element.semantics().state(state)
 }
 
+/// 元素是否显式选择在 RTL 中镜像。
+pub(super) fn mirrors_rtl(element: &SnapshotElement) -> bool {
+    element
+        .styles()
+        .iter()
+        .any(|declaration| declaration.property() == zenui::style::Property::MirrorInRtl)
+}
+
 /// 直接子图标叶的已提交名称。
 pub(super) fn child_icon_name(element: &SnapshotElement) -> Option<String> {
     element.children().find_map(|child| {

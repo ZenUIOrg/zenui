@@ -324,6 +324,9 @@ fn UiaControlTypeProbe() -> MountResult<MountPlan> {
             <view role="link" aria:label="Link row" />
             <view role="switch" aria:label="Switch row" />
             <view role="progressbar" aria:label="Progress row" />
+            <view role="meter" aria:label="Meter row" value="42" value-min="0" value-max="100" />
+            <view role="searchbox" aria:label="Search row" />
+            <text role="kbd" aria:label="Kbd row">"Ctrl"</text>
             <view role="separator" aria:label="Separator row" />
             <view role="scrollview" aria:label="Scroll row" />
         </view>
@@ -362,6 +365,9 @@ fn typed_roles_map_to_uia_control_types_through_providers() {
         ("Link row", ControlType::Hyperlink),
         ("Switch row", ControlType::Button),
         ("Progress row", ControlType::ProgressBar),
+        ("Meter row", ControlType::ProgressBar),
+        ("Search row", ControlType::Edit),
+        ("Kbd row", ControlType::Text),
         ("Separator row", ControlType::Separator),
         ("Scroll row", ControlType::Pane),
     ] {
@@ -371,6 +377,16 @@ fn typed_roles_map_to_uia_control_types_through_providers() {
             "{name}"
         );
     }
+
+    let meter = tree.find_name("Meter row").expect("meter row");
+    let range = meter.range_value().expect("the meter exposes a range");
+    assert_eq!(range.value(), 42.0);
+    assert_eq!(range.min(), 0.0);
+    assert_eq!(range.max(), 100.0);
+    assert!(
+        range.read_only(),
+        "a meter without an input action is read-only"
+    );
 
     let root = root_fragment(&mut host);
     for (name, expected) in [

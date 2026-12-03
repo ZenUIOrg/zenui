@@ -267,12 +267,20 @@ pub(super) fn percent_of(value: f64, max: f64) -> f64 {
     clamp_progress(value, max) / max * 100.0
 }
 
-fn number_text(value: f64) -> String {
+pub(super) fn number_text(value: f64) -> String {
     format!("{value}")
 }
 
-fn track_styles(size: ProgressSize) -> &'static [StyleDeclaration] {
+pub(super) fn track_styles(size: ProgressSize) -> &'static [StyleDeclaration] {
     TRACK_STYLES[size.index()].as_slice()
+}
+
+pub(super) fn container_styles() -> &'static [StyleDeclaration] {
+    CONTAINER_STYLES.as_slice()
+}
+
+pub(super) fn value_text_styles() -> &'static [StyleDeclaration] {
+    VALUE_TEXT.as_slice()
 }
 
 fn fill_styles(tone: ProgressTone, animation: usize) -> &'static [StyleDeclaration] {
@@ -286,7 +294,7 @@ const TRACK_COMMON: &str = "w-full overflow-hidden rounded-full bg-control";
 /// 行按尺寸；列只是三项高度字面量，与 [`ProgressSize`] 顺序一致。
 const TRACK_TABLE: [[&str; 3]; 1] = [["h-1", "h-2", "h-3"]];
 
-const FILL_COMMON: &str = "h-full rounded-full";
+pub(super) const FILL_COMMON: &str = "h-full rounded-full";
 
 /// 行按 [`ProgressTone`]，列按确定值/不确定值；不确定值随脉冲呼吸。
 const FILL_TABLE: [[&str; 2]; 3] = [
