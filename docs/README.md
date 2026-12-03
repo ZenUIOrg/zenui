@@ -49,7 +49,7 @@
 
 - [视图语法参考](reference/视图语法参考.md)：`view!` 的标签、属性、事件、数据位与条件语法。
 - [动作组件](reference/动作组件.md)：`Button`、`IconButton`、`ToggleButton` 与 `Link` 的 props、变体与尺寸、禁用/加载、切换值模型、键盘与 UIA。
-- [反馈与展示组件](reference/反馈与展示组件.md)：`Progress`、`Spinner`、`Separator`、`Badge`、`Avatar` 与 `Skeleton` 的 props、值夹取、动画与 UIA 映射。
+- [反馈与展示组件](reference/反馈与展示组件.md)：`Progress`、`Meter`、`Alert`、`Spinner`、`Separator`、`Badge`、`Avatar`、`Skeleton`、`Kbd` 与 `VisuallyHidden` 的 props、值夹取、阈值语义色、实时区域、动画与 UIA 映射。
 - [布局参考](reference/布局参考.md)：flex、二维网格、尺寸与约束、绝对定位、包含块与 aspect-ratio 的当前行为。
 - [文本排版参考](reference/文本排版参考.md)：truncate、line-clamp、装饰线、字距与断行规则，以及 caret/selection/UIA 的显示映射。
 - [彩色字形与 Emoji](reference/彩色字形与Emoji.md)：COLR/CPAL 与 CBDT/CBLC 的格式识别、应用交付字体、显式替换、缓存身份与 UIA 边界。
@@ -68,13 +68,13 @@
 - [手势](reference/手势.md)：tap、long-press、pan 与 pinch/rotate 的识别矩阵、阈值、事件载荷、取消与 long-press 菜单。
 - [滑块组件](reference/滑块组件.md)：`Slider` 与 `RangeSlider` 的 props、值模型、指针/键盘矩阵、方向与 RTL、刻度、禁用/只读与 UIA RangeValue。
 - [菜单与下拉菜单](reference/菜单与下拉菜单.md)：`Menu`/`DropdownMenu` 组件、项与选项、键盘/指针/typeahead、勾选值、dismiss 所有权、UIA 与 RTL。
-- [文本字段组件](reference/文本字段组件.md)：`TextField`、`PasswordInput`、`Textarea`、`NumberInput` 与 `Field` 的值模型、字段组合、密码/数字/多行策略、助记符与 UIA 映射。
+- [文本字段组件](reference/文本字段组件.md)：`TextField`、`PasswordInput`、`SearchInput`、`Textarea`、`NumberInput` 与 `Field` 的值模型、字段组合、密码/搜索/数字/多行策略、助记符与 UIA 映射。
 - [日历、日期范围与时间选择器](reference/日历与日期选择器.md)：`Calendar`、`RangeCalendar`、`DatePicker`、`DateRangePicker` 与 `TimePicker` 的日期/月份/范围/时间值模型、六周网格、范围预览与两次提交、时间步进、文本提交策略、locale/RTL 与 UIA Grid/Selection/ExpandCollapse/Value。
 - [基础表格](reference/表格组件.md)：`Table` 的行 Store、列宽与对齐、选择与键盘、窗口化行、吸顶表头、空/加载状态、UIA Table/Grid 与 RTL。
 - [数据网格组件](reference/数据网格组件.md)：`DataGrid` 的排序与比较器、列宽/列序调整、固定列与水平列窗口、二维导航、单元格编辑、UIA ItemStatus 与 UIA 行列计数。
 - [树组件](reference/树组件.md)：`Tree` 的前序可见行、展开/选择/勾选所有权、单选/多选与可勾选三态、延迟子节点、键盘与 typeahead、滚动显露、辅助功能映射与规模/拖拽边界。
 - [动效与绘制效果](reference/动效与绘制效果.md)：确定性时钟与帧调度、paint 过渡、overlay 进出场、阴影、绘制变换与 reduced motion。
-- [导航与折叠组件](reference/导航与折叠组件.md)：`Tabs`、`Accordion`、`Collapsible`、`SegmentedControl`、`Toolbar` 与 `Pagination` 的属性、键盘与焦点、受控值收敛、UIA 与溢出/边界。
+- [导航与折叠组件](reference/导航与折叠组件.md)：`Tabs`、`Accordion`、`Collapsible`、`SegmentedControl`、`Toolbar`、`Pagination` 与 `Breadcrumb` 的属性、键盘与焦点、受控值收敛、UIA 与溢出/边界。
 - [浮层组件](reference/浮层组件.md)：`Popover`/`Popconfirm`/`ToastHost` 的触发器与 dismiss 矩阵、受控打开、焦点、toast lane、实时区域与已知边界。
 - [对话框组件](reference/对话框组件.md)：`Dialog`/`AlertDialog` 的窗口框架、打开与受控收敛、焦点与 dismiss 矩阵、UIA 映射与已知边界。
 - [Sheet 与 Drawer](reference/Sheet与Drawer.md)：边缘面板的贴边方向与 RTL、尺寸、模态/非模态、dismiss 矩阵、焦点、滑入滑出与 UIA 映射。

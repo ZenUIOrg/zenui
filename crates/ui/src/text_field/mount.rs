@@ -11,9 +11,10 @@
 
 use zenui_runtime::{MountPlan, MountResult, Read, Signal, memo, signal};
 use zenui_style::vocabulary::AttrKey;
-use zenui_view::{InputEvent, keyed_attr, on_input as on_input_attr};
+use zenui_view::{Attr, InputEvent, PlanNode, keyed_attr, on_input as on_input_attr};
 
 use super::{TextFieldHandler, TextFieldOptions, TextFieldValue};
+use crate::field::FieldContext;
 use crate::field::FieldFlag;
 use crate::field::FieldOptions;
 use crate::field::mount::{FieldSpec, mount_field, require_label, text_input_plan};
@@ -28,6 +29,13 @@ pub(crate) enum TextInputMode {
     /// 多行文本：允许换行、拥有内部滚动容器，高度默认取 `rows` 行。
     Multiline { rows: u16 },
 }
+
+/// 组合控件在文本输入之外补充的控件装饰。
+///
+/// 闭包拿到已构建的输入节点与字段上下文，返回最终控件节点；搜索输入用它
+/// 把清除动作放进同一个字段控制区，而不复制值绑定与编辑器装配。闭包只在
+/// 挂载期运行一次，因此 `FnOnce` 足够。
+pub(crate) type ControlDecorator = Box<dyn FnOnce(PlanNode, FieldContext) -> MountResult<PlanNode>>;
 
 /// 一次文本输入挂载的输入；由各组件从公开选项构造。
 pub(crate) struct TextInputSpec {
@@ -47,6 +55,10 @@ pub(crate) struct TextInputSpec {
     pub(crate) max_length: Option<usize>,
     /// 单行、密码或多行编辑器。
     pub(crate) mode: TextInputMode,
+    /// 搜索等组合控件追加在文本输入上的语义或数据属性。
+    pub(crate) extra_attrs: Vec<Attr>,
+    /// 把文本输入包装成最终控件节点；没有装饰时控件就是输入本身。
+    pub(crate) decorate: Option<ControlDecorator>,
 }
 
 /// 挂载一个文本输入；调用方负责把公开选项拆成字段与编辑器输入。
@@ -63,6 +75,8 @@ pub(crate) fn mount_text_input(
         placeholder,
         max_length,
         mode,
+        extra_attrs,
+        decorate,
     } = spec;
     require_label(&label, name)?;
     // 必填的空值判定只看文本是否为空；空白文本仍算已填写。多行值里的
@@ -70,7 +84,8 @@ pub(crate) fn mount_text_input(
     let filled = memo(move || !text.get().is_empty());
     let spec = FieldSpec::new(name, label, &field_options).with_filled(FieldFlag::Memo(filled));
     mount_field(spec, move |context| {
-        let mut attrs = Vec::with_capacity(7);
+        let mut attrs = extra_attrs;
+        attrs.reserve(7);
         attrs.push(keyed_attr(
             "value",
             AttrKey::Value,
@@ -113,11 +128,12 @@ pub(crate) fn mount_text_input(
             }
             on_input(next);
         }));
-        Ok(MountPlan::new(vec![text_input_plan(
-            &context,
-            attrs,
-            Vec::new(),
-        )]))
+        let input = text_input_plan(&context, attrs, Vec::new());
+        let control = match decorate {
+            Some(decorate) => decorate(input, context)?,
+            None => input,
+        };
+        Ok(MountPlan::new(vec![control]))
     })
 }
 
@@ -149,6 +165,8 @@ pub(crate) fn mount_text_field(
             placeholder: options.placeholder_text().to_owned(),
             max_length: options.max_length_value(),
             mode,
+            extra_attrs: Vec::new(),
+            decorate: None,
         },
         move |next| on_input.call(next),
     )

@@ -35,6 +35,8 @@ pub(crate) fn mount_textarea(
             placeholder: options.placeholder_text().to_owned(),
             max_length: options.max_length_value(),
             mode: TextInputMode::Multiline { rows },
+            extra_attrs: Vec::new(),
+            decorate: None,
         },
         move |next| on_input.call(next),
     )

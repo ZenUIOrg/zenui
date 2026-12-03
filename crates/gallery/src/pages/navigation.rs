@@ -1,27 +1,39 @@
 //! 导航页面：标签条、面包屑、列表侧栏、菜单与工具栏。
 
 use zenui::prelude::*;
+use zenui::ui::{Breadcrumb, BreadcrumbItem, BreadcrumbOptions};
 
 /// 标签条、面包屑、侧栏列表、菜单与工具栏。
 #[component]
 pub(crate) fn NavigationPage() -> MountResult<MountPlan> {
     let active = signal(0_u8);
+    let breadcrumb = vec![
+        BreadcrumbItem::link("Home", move || active.set(0)),
+        BreadcrumbItem::link("Projects", move || active.set(1)),
+        BreadcrumbItem::current("Gallery"),
+    ];
+    let collapsed = vec![
+        BreadcrumbItem::link("Home", move || active.set(0)),
+        BreadcrumbItem::link("Projects", move || active.set(1)),
+        BreadcrumbItem::link("Design", move || active.set(2)),
+        BreadcrumbItem::link("Components", move || active.set(3)),
+        BreadcrumbItem::current("Gallery"),
+    ];
     view! {
         <view role="main" class="flex-col gap-4 p-6 bg-surface">
             <text role="heading" level="1" class="text-xl font-bold">"Navigation"</text>
             <view class="flex-col gap-2">
                 <text class="text-xs text-muted">"Breadcrumb"</text>
-                <view class="flex-row gap-2 items-center">
-                    <view role="link" label="Home" class="px-2 py-1 rounded-sm hover:bg-control">
-                        <text class="text-sm">"Home"</text>
-                    </view>
-                    <icon name="chevron-right" class="w-4 h-4 text-muted" />
-                    <view role="link" label="Projects" class="px-2 py-1 rounded-sm hover:bg-control">
-                        <text class="text-sm">"Projects"</text>
-                    </view>
-                    <icon name="chevron-right" class="w-4 h-4 text-muted" />
-                    <text class="text-sm text-muted">"Gallery"</text>
-                </view>
+                <Breadcrumb
+                    label="Breadcrumb"
+                    items={breadcrumb}
+                    options={BreadcrumbOptions::default()}
+                />
+                <Breadcrumb
+                    label="Collapsed breadcrumb"
+                    items={collapsed}
+                    options={BreadcrumbOptions::new().max_items(3)}
+                />
             </view>
             <view class="flex-col gap-2">
                 <text class="text-xs text-muted">"Tabs"</text>
