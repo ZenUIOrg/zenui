@@ -5,7 +5,7 @@ use super::{UnknownName, VocabularyEntry, VocabularyKind};
 /// 元素的数据与语义属性键。
 ///
 /// [`AttrKey::is_data`] 的键留在呈现快照的属性列表里：`value`、`checked`、
-/// `disabled`、`id`、`type`、`name`、`alt`、编辑器配置键（`multiline`、
+/// `disabled`、`id`、`type`、`name`、`alt`、`handle`、编辑器配置键（`multiline`、
 /// `rows`、`placeholder`、`password`、`max-length`）、`tab-index`、
 /// `access-key`、动效/命中键 `slide-from` 与 `hit-transparent`，以及 overlay
 /// 数据键（`open`、`side`、`align`、`offset`、`collision`、`anchor-x`、
@@ -46,6 +46,12 @@ pub enum AttrKey {
     /// 空字符串表示装饰性图像；没有名称、动作与显式角色的 `image` 不进入
     /// 辅助功能树。`alt` 与 `name` 是不同来源：`name` 选择图像内容。
     Alt,
+    /// 图像内容身份数值；十进制文本，取自解码资产 Copy handle 的 `id`。
+    ///
+    /// 与 [`AttrKey::Name`] 二选一：`name` 按注册表名称选择内容，`handle` 按
+    /// 解码资产的内容身份选择。`handle` 只是一份 Copy 身份，不携带像素、
+    /// 平台句柄或文件路径，因此可以安全进入呈现快照。
+    Handle,
     /// 多行编辑器模式；`text-input` 在多行模式下允许换行并拥有内部滚动。
     Multiline,
     /// 多行编辑器的可见行数；只影响默认高度，显式高度声明优先。
@@ -159,6 +165,7 @@ pub const ATTR_KEYS: &[VocabularyEntry<AttrKey>] = &[
     VocabularyEntry::new(AttrKey::Type, "type"),
     VocabularyEntry::new(AttrKey::Name, "name"),
     VocabularyEntry::new(AttrKey::Alt, "alt"),
+    VocabularyEntry::new(AttrKey::Handle, "handle"),
     VocabularyEntry::new(AttrKey::Multiline, "multiline"),
     VocabularyEntry::new(AttrKey::Rows, "rows"),
     VocabularyEntry::new(AttrKey::Placeholder, "placeholder"),
@@ -229,6 +236,7 @@ impl AttrKey {
                 | Self::Type
                 | Self::Name
                 | Self::Alt
+                | Self::Handle
                 | Self::Multiline
                 | Self::Rows
                 | Self::Placeholder

@@ -5,7 +5,9 @@
 use std::borrow::Cow;
 
 use zenui::prelude::*;
+use zenui::style::ObjectFit;
 use zenui::style::vocabulary::Role;
+use zenui::ui::{Image, ImageOptions, ImageSource};
 use zenui_presentation::{
     NodeRef, PresentationDelta, PresentationSnapshot, SnapshotAction, SnapshotActions,
     SnapshotAttr, SnapshotSemantics, SnapshotValue,
@@ -554,4 +556,208 @@ fn changing_the_registered_image_rebuilds_only_its_paint_record() {
     let again = paint.prepare(&changed);
     assert_eq!(again.elements_rebuilt(), 0);
     assert!(again.damage().is_empty());
+}
+
+#[test]
+fn a_handle_attribute_selects_the_registered_content_identity() {
+    let logo = solid(40, 20, [255, 0, 0, 255]);
+    let handle = text_attr("handle", &logo.handle().id().to_string());
+    let snapshot = snapshot(
+        1,
+        vec![view(vec![element(
+            2,
+            "image",
+            vec![handle],
+            Vec::new(),
+            SnapshotSemantics::default(),
+            Vec::new(),
+        )])],
+    );
+    let scene = build(
+        &snapshot,
+        &SceneEnv::default().with_images(registry("logo", &logo)),
+    )
+    .expect("handle image scene");
+    let placed = scene_image(&scene, 2);
+    assert_eq!(placed.handle(), Some(logo.handle()));
+    assert!(!placed.is_placeholder());
+    assert_eq!(relative(&placed), (0.0, 0.0, 40.0, 20.0));
+}
+
+#[test]
+fn unknown_or_malformed_handles_are_explicit_and_invalid_keeps_a_placeholder() {
+    let logo = solid(8, 8, [255, 0, 0, 255]);
+    let images = registry("logo", &logo);
+    let unknown = snapshot(
+        1,
+        vec![view(vec![element(
+            2,
+            "image",
+            vec![text_attr("handle", "999999")],
+            Vec::new(),
+            SnapshotSemantics::default(),
+            Vec::new(),
+        )])],
+    );
+    assert_eq!(
+        build(&unknown, &SceneEnv::default().with_images(images.clone()))
+            .expect_err("unknown handle"),
+        SceneError::UnknownImageHandle {
+            node: node(2),
+            id: 999_999,
+        }
+    );
+
+    let invalid_unknown = snapshot(
+        1,
+        vec![view(vec![element(
+            2,
+            "image",
+            vec![text_attr("handle", "999999")],
+            Vec::new(),
+            SnapshotSemantics::default().with_state(SnapshotState::Invalid, true),
+            Vec::new(),
+        )])],
+    );
+    let scene = build(
+        &invalid_unknown,
+        &SceneEnv::default().with_images(images.clone()),
+    )
+    .expect("a failure state does not fail the build");
+    assert!(scene_image(&scene, 2).is_placeholder());
+
+    let malformed = snapshot(
+        1,
+        vec![view(vec![element(
+            2,
+            "image",
+            vec![text_attr("handle", "logo")],
+            Vec::new(),
+            SnapshotSemantics::default(),
+            Vec::new(),
+        )])],
+    );
+    assert!(matches!(
+        build(&malformed, &SceneEnv::default().with_images(images.clone())),
+        Err(SceneError::InvalidAttributeValue {
+            node,
+            name: "handle",
+            ..
+        }) if node == self::node(2)
+    ));
+
+    let both = snapshot(
+        1,
+        vec![view(vec![element(
+            2,
+            "image",
+            vec![text_attr("name", "logo"), text_attr("handle", "1")],
+            Vec::new(),
+            SnapshotSemantics::default(),
+            Vec::new(),
+        )])],
+    );
+    assert!(matches!(
+        build(&both, &SceneEnv::default().with_images(images)),
+        Err(SceneError::InvalidAttributeValue { name: "handle", .. })
+    ));
+}
+
+fn component_scene(snapshot: &PresentationSnapshot, env: &SceneEnv, scale: f32) -> Scene {
+    Scene::build_with(
+        snapshot,
+        Viewport::new(400.0, 300.0, scale).expect("viewport"),
+        env,
+        &InteractionPaths::default(),
+    )
+    .expect("component image scene")
+}
+
+#[test]
+fn the_image_component_keeps_logical_fit_geometry_at_fractional_dpi() {
+    let mut runtime = Runtime::new();
+    runtime
+        .mount(|| {
+            view! {
+                <Image
+                    source="logo"
+                    alt="Logo"
+                    options={ImageOptions::default()
+                        .fit(ObjectFit::Contain)
+                        .width(px(101.0))
+                        .height(px(63.0))}
+                />
+            }
+        })
+        .expect("mount");
+    let presenting = runtime.presentation().expect("snapshot");
+    let logo = solid(40, 20, [255, 0, 0, 255]);
+    let env = SceneEnv::default().with_images(registry("logo", &logo));
+    let exact = component_scene(&presenting, &env, 1.0);
+    let scaled = component_scene(&presenting, &env, 1.5);
+    let (element, image) = exact
+        .elements()
+        .iter()
+        .find_map(|element| element.image().map(|image| (element, image)))
+        .expect("image placement");
+    let (scaled_element, scaled_image) = scaled
+        .elements()
+        .iter()
+        .find_map(|element| element.image().map(|image| (element, image)))
+        .expect("image placement");
+    assert_eq!(element.rect(), scaled_element.rect(), "layout is logical");
+    assert_eq!(image.rect(), scaled_image.rect(), "fit is logical");
+    assert_eq!(image.content_rect(), scaled_image.content_rect());
+    assert_eq!(image.rect().width, 101.0);
+    assert_eq!(image.rect().height, 50.5);
+    assert_eq!(image.content_rect(), element.rect());
+    let expected_height = image.content_rect().width / 2.0;
+    assert_eq!(image.rect().height, expected_height, "contain keeps 2:1");
+    assert_eq!(
+        image.rect().y,
+        image.content_rect().y + (image.content_rect().height - expected_height) / 2.0,
+        "center placement is computed once in logical space"
+    );
+}
+
+#[test]
+fn the_image_component_reserves_its_box_while_loading_ready_and_failed() {
+    let logo = solid(8, 8, [255, 0, 0, 255]);
+    let env = SceneEnv::default().with_images(registry("logo", &logo));
+    let states = [("", false), ("logo", false), ("logo", true)];
+    let mut boxes = Vec::new();
+    for (source, failed) in states {
+        let mut runtime = Runtime::new();
+        let source = source.to_owned();
+        runtime
+            .mount(move || {
+                view! {
+                    <Image
+                        source={ImageSource::name(once(source))}
+                        alt="Logo"
+                        options={ImageOptions::default()
+                            .width(px(48.0))
+                            .height(px(32.0))
+                            .failed(failed)}
+                    />
+                }
+            })
+            .expect("mount");
+        let presenting = runtime.presentation().expect("snapshot");
+        let scene = component_scene(&presenting, &env, 1.0);
+        let element = scene
+            .elements()
+            .iter()
+            .find(|element| element.visual() == Visual::Image)
+            .expect("image element");
+        boxes.push((
+            element.rect(),
+            element.image().expect("placement").is_placeholder(),
+        ));
+    }
+    assert_eq!(boxes[0].0, boxes[1].0, "loading → ready keeps the box");
+    assert_eq!(boxes[1].0, boxes[2].0, "ready → failed keeps the box");
+    assert!(boxes[0].1, "an empty source is a placeholder");
+    assert!(!boxes[1].1, "a registered source draws pixels");
+    assert!(boxes[2].1, "a failed source draws the placeholder");
 }

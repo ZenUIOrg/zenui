@@ -5,6 +5,7 @@
 use zenui::prelude::*;
 use zenui::style::Direction;
 use zenui::style::vocabulary::{PlacementAlign, PlacementSide};
+use zenui::ui::{Image, ImageOptions, ImageSource};
 use zenui::{Runtime, WindowSpec, view};
 use zenui_demo::open_todo_window;
 use zenui_render::{Cursor, Point};
@@ -642,5 +643,77 @@ fn the_headless_scene_projects_cursor_semantics() {
         scene.cursor_at(center(id("split")), false),
         Cursor::ResizeHorizontal,
         "a vertical separator resizes columns"
+    );
+}
+
+fn component_image_window(_: Option<WindowCtx>) -> MountResult<MountPlan> {
+    let source = signal(String::new());
+    let load = source;
+    view! {
+        <view class="flex-row gap-2">
+            <Image
+                source={ImageSource::name(source)}
+                alt="Company logo"
+                options={ImageOptions::default()
+                    .width(px(48.0))
+                    .height(px(32.0))}
+            />
+            <button aria:label="load" on:click={move || load.set(String::from("logo"))}>"load"</button>
+        </view>
+    }
+}
+
+#[test]
+fn the_image_component_swaps_from_placeholder_to_registered_pixels_in_place() {
+    let mut app = TestApp::new();
+    app.declare_windows(|catalog| {
+        catalog.window(WindowSpec::new("main").primary(), |_| {
+            component_image_window(None)
+        })?;
+        Ok(())
+    })
+    .expect("catalog");
+    let logo = ImageAsset::from_pixels(
+        ImageInfo::new(4, 2)
+            .expect("valid dimensions")
+            .with_alpha(ImageAlphaMode::Straight),
+        [255u8, 0, 0, 255].repeat(8),
+    )
+    .expect("valid pixels");
+    app.host_mut()
+        .set_images(ImageRegistry::new().with("logo", logo.clone()));
+    let window = app.show("main").expect("show");
+    let mut win = app.window(window).expect("view");
+    let id = win
+        .snapshot()
+        .expect("snapshot")
+        .elements()
+        .find(|element| element.tag() == "image")
+        .map(SnapshotElement::id)
+        .expect("image leaf");
+    {
+        let scene = win.scene().expect("scene");
+        let element = scene.node(id).expect("image element");
+        assert!(element.image().expect("placement").is_placeholder());
+        assert_eq!((element.rect().width, element.rect().height), (48.0, 32.0));
+    }
+    let tree = win.a11y().expect("accessibility tree");
+    assert_eq!(
+        tree.find_name("Company logo")
+            .expect("alt name while loading")
+            .control_type(),
+        ControlType::Image
+    );
+
+    win.click("load").expect("load the image");
+    let scene = win.scene().expect("scene");
+    let element = scene.node(id).expect("image element");
+    let placed = element.image().expect("placement");
+    assert!(!placed.is_placeholder());
+    assert_eq!(placed.handle(), Some(logo.handle()));
+    assert_eq!(
+        (element.rect().width, element.rect().height),
+        (48.0, 32.0),
+        "the declared box survives the swap"
     );
 }

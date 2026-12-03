@@ -1387,6 +1387,7 @@ impl SnapshotSemantics {
             | AttrKey::Type
             | AttrKey::Name
             | AttrKey::Alt
+            | AttrKey::Handle
             | AttrKey::Multiline
             | AttrKey::Rows
             | AttrKey::Placeholder

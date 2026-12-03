@@ -8,8 +8,9 @@
 use zenui::prelude::*;
 use zenui::presentation::SnapshotOrientation;
 use zenui::ui::{
-    Avatar, AvatarOptions, Badge, BadgeContent, BadgeOptions, Progress, ProgressOptions, Separator,
-    SeparatorOptions, SeparatorOrientation, Skeleton, SkeletonOptions, Spinner, SpinnerOptions,
+    Avatar, AvatarImageState, AvatarOptions, Badge, BadgeContent, BadgeOptions, Image,
+    ImageOptions, Progress, ProgressOptions, Separator, SeparatorOptions, SeparatorOrientation,
+    Skeleton, SkeletonOptions, Spinner, SpinnerOptions,
 };
 use zenui_render::{
     InteractionPaths, Scene, SceneCache, SceneEnv, Viewport, accessibility,
@@ -115,5 +116,80 @@ fn feedback_components_publish_named_controls_and_skip_decoration() {
         percentage.node_id(),
         upload.node_id(),
         "the visible percentage is a separate text node, not the bar's name"
+    );
+}
+
+#[test]
+fn image_and_avatar_images_publish_names_without_exposing_content() {
+    let mut runtime = Runtime::new();
+    runtime
+        .mount(|| {
+            view! {
+                <view>
+                    <Image
+                        source="logo"
+                        alt="Company logo"
+                        options={ImageOptions::default()
+                            .width(px(32.0))
+                            .height(px(32.0))}
+                    />
+                    <Image
+                        source="logo"
+                        alt=""
+                        options={ImageOptions::default().decorative()}
+                    />
+                    <Avatar name="Ada Lovelace" options={AvatarOptions::default().image("logo")} />
+                    <Avatar
+                        name="Loading Ada"
+                        options={AvatarOptions::default()
+                            .image("logo")
+                            .image_state(AvatarImageState::Loading)}
+                    />
+                    <Avatar
+                        name="Failed Ada"
+                        options={AvatarOptions::default()
+                            .image("logo")
+                            .image_state(AvatarImageState::Failed)}
+                    />
+                </view>
+            }
+        })
+        .expect("mount");
+    let snapshot = runtime.presentation().expect("snapshot");
+    let info = zenui_render::ImageInfo::new(4, 2)
+        .expect("valid dimensions")
+        .with_alpha(zenui_render::ImageAlphaMode::Straight);
+    let asset = zenui_render::ImageAsset::from_pixels(info, [255u8, 0, 0, 255].repeat(8))
+        .expect("valid pixels");
+    let env =
+        SceneEnv::default().with_images(zenui_render::ImageRegistry::new().with("logo", asset));
+    let scene = Scene::build_cached(
+        &snapshot,
+        viewport(),
+        &env,
+        &InteractionPaths::default(),
+        &mut SceneCache::new(),
+    )
+    .expect("scene");
+    let tree = accessibility::build(&snapshot, &scene, "Images", true);
+
+    let named = tree.find_name("Company logo").expect("alt names the image");
+    assert_eq!(named.control_type(), ControlType::Image);
+    for name in ["Ada Lovelace", "Loading Ada", "Failed Ada"] {
+        let avatar = tree.find_name(name).expect("avatar name");
+        assert_eq!(avatar.control_type(), ControlType::Image);
+    }
+    let images = tree
+        .iter()
+        .filter(|node| node.control_type() == ControlType::Image)
+        .collect::<Vec<_>>();
+    assert_eq!(
+        images.len(),
+        4,
+        "the decorative image is skipped and avatar leaves stay decorative"
+    );
+    assert!(
+        tree.find_name("logo").is_none(),
+        "the registry key is content selection, not an accessible name"
     );
 }

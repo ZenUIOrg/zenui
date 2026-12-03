@@ -78,6 +78,16 @@ pub enum SceneError {
         /// 快照给出的名称。
         name: String,
     },
+    /// `image` 的 `handle` 有效，但没有在当前环境的注册表中登记该内容身份。
+    ///
+    /// 没有选择器或带 `invalid` 状态的图像是占位，不会产生本错误。内容身份
+    /// 随资产构造发布；注册表替换同名条目后旧身份不再命中。
+    UnknownImageHandle {
+        /// 引用未知内容身份的图像元素。
+        node: NodeId,
+        /// 快照给出的内容身份数值。
+        id: u64,
+    },
     /// 快照顶层直接包含裸文本；它没有 Node ID，不能成为场景元素。
     BareRootText,
     /// 尺寸条件出现在无法解析的位置；不会静默当作不成立。
@@ -180,6 +190,12 @@ impl fmt::Display for SceneError {
             }
             Self::UnknownImage { node, name } => {
                 write!(f, "{node:?} names image `{name}` but it is not registered")
+            }
+            Self::UnknownImageHandle { node, id } => {
+                write!(
+                    f,
+                    "{node:?} references image handle {id} but no registered asset owns it"
+                )
             }
             Self::BareRootText => {
                 f.write_str("a top-level text node has no Node ID and cannot enter a scene")

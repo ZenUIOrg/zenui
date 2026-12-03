@@ -115,8 +115,9 @@ pub use drag_reorder::{
     ReorderSelectionHandler,
 };
 pub use feedback::{
-    Alert, AlertOptions, AlertVariant, Avatar, AvatarFit, AvatarOptions, AvatarSize, Badge,
-    BadgeContent, BadgeOptions, BadgeTone, CountProp, Meter, MeterOptions, NumberProp, Progress,
+    Alert, AlertOptions, AlertVariant, Avatar, AvatarFit, AvatarImageState, AvatarImageStateProp,
+    AvatarOptions, AvatarSize, Badge, BadgeContent, BadgeOptions, BadgeTone, CountProp, Image,
+    ImageOptions, ImageRadius, ImageSource, Meter, MeterOptions, NumberProp, Progress,
     ProgressOptions, ProgressSize, ProgressTone, ProgressValue, Separator, SeparatorOptions,
     SeparatorOrientation, Skeleton, SkeletonOptions, SkeletonShape, Spinner, SpinnerOptions,
     SpinnerSize, SpinnerTone,
