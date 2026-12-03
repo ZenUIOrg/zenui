@@ -28,6 +28,7 @@ pub mod menu;
 mod number_input;
 mod props;
 mod radio;
+mod scroll_view;
 pub mod select;
 mod slider;
 mod switch;
@@ -76,6 +77,7 @@ pub use menu::{
 };
 pub use number_input::{NumberInput, NumberInputHandler, NumberInputInitial, NumberInputOptions};
 pub use radio::{RadioGroup, RadioGroupConfig, RadioItem, RadioSelection};
+pub use scroll_view::{ScrollView, ScrollViewAxes, ScrollViewOptions, ScrollViewScrollbar};
 pub use select::{Select, SelectHandle, SelectOpen, SelectOpenChange, SelectOptions};
 pub use slider::{
     RangeSlider, RangeSliderHandler, RangeSliderValue, Slider, SliderFlag, SliderHandler,

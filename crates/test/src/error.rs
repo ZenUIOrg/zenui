@@ -2,6 +2,7 @@
 
 use std::fmt;
 
+use zenui::presentation::NodeId;
 use zenui::{
     CatalogError, CommandError, DispatchError, FileDialogRequestError, MountError, SessionError,
     WindowError,
@@ -38,6 +39,8 @@ pub enum TestError {
     },
     /// 场景构建或视口构造失败。
     Scene(SceneError),
+    /// 目标节点不是当前场景里的可滚动容器。
+    NotScrollContainer(NodeId),
     /// 随包字体或应用字体资产无效。
     TextAssets(TextAssetError),
     /// 标签查找失败。
@@ -65,6 +68,9 @@ impl fmt::Display for TestError {
             Self::FileDialog(error) => write!(formatter, "file dialog error: {error}"),
             Self::NoHit { x, y } => write!(formatter, "no scene element is at ({x}, {y})"),
             Self::Scene(error) => write!(formatter, "scene error: {error}"),
+            Self::NotScrollContainer(node) => {
+                write!(formatter, "the node {node:?} is not a scroll container")
+            }
             Self::TextAssets(error) => write!(formatter, "text asset error: {error}"),
             Self::Lookup(error) => error.fmt(formatter),
             Self::NotAWindow => formatter.write_str("the operation requires a window target"),
@@ -88,6 +94,7 @@ impl std::error::Error for TestError {
             Self::FileDialog(error) => Some(error),
             Self::NoHit { .. } => None,
             Self::Scene(error) => Some(error),
+            Self::NotScrollContainer(_) => None,
             Self::TextAssets(error) => Some(error),
             Self::Lookup(error) => Some(error),
             Self::NotAWindow | Self::Closed(_) | Self::NoFocus | Self::NoInterface => None,

@@ -8,6 +8,7 @@ use super::*;
 
 use crate::host::accessibility::{ScrollCommand, ScrollStep};
 use crate::host::gpu::PendingScene;
+use zenui_runtime::ScrollRequestKind;
 
 impl Host {
     /// 在第一遍场景之后应用批量行窗口，返回最终要呈现的场景。
@@ -300,10 +301,12 @@ impl Host {
         true
     }
 
-    /// 接收组件能力的滚动请求：最后一个目标成为下一次场景构建的显露目标。
+    /// 接收组件能力的滚动请求。
     ///
-    /// 目标必须属于该窗口；请求由运行时按树保存，取走即清空。宿主只记录
-    /// 意图，偏移仍在场景构建时按当前几何计算。
+    /// 显露请求成为下一次场景构建的显露目标；`To`/`By` 请求按上一帧场景的
+    /// 容器范围夹取后立即写入宿主偏移。请求由运行时按树保存，取走即清空；
+    /// 目标不属于该窗口、已卸载或不是滚动容器时静默丢弃。显式请求优先于
+    /// 同一 turn 的自动焦点显露与滚轮 residue。
     pub(super) fn accept_scroll_requests(&mut self, key: &'static str) {
         let Some(ctx) = self.windows.get(key).map(|window| window.ctx) else {
             return;
@@ -311,16 +314,87 @@ impl Host {
         let Ok(requests) = self.runtime.take_scroll_requests_of(ctx) else {
             return;
         };
-        let Some(target) = requests.last().map(|request| request.target()) else {
+        if requests.is_empty() {
             return;
-        };
+        }
         let Some(window) = self.windows.get_mut(key) else {
             return;
         };
-        window.reveal_node = Some(target);
-        // 显式请求优先于自动焦点显露：只做一次显露，不叠加两次滚动。
-        window.reveal_requested = false;
+        for request in requests {
+            let target = request.target();
+            match request.kind() {
+                ScrollRequestKind::Reveal => {
+                    window.reveal_node = Some(target);
+                    window.reveal_requested = false;
+                }
+                ScrollRequestKind::To { x, y } => {
+                    Self::apply_ref_scroll(window, target, ScrollOffset::new(x, y), None);
+                }
+                ScrollRequestKind::By { dx, dy } => {
+                    Self::apply_ref_scroll(window, target, ScrollOffset::ZERO, Some((dx, dy)));
+                }
+                // 未来意图由新宿主按同一条 seam 扩展；旧宿主静默忽略。
+                _ => {}
+            }
+        }
         window.paint_requested = true;
+    }
+
+    /// 结算排队中的滚动请求；窗口从借出状态回到映射后调用。
+    ///
+    /// `surface_report` 在 `with_window` 借出当前窗口期间运行，此时按窗口
+    /// 遍历映射会漏掉产生请求的窗口；请求标记延后到这里统一取走。
+    pub(super) fn drain_scroll_requests(&mut self) {
+        if !std::mem::take(&mut self.scroll_requests_pending) {
+            return;
+        }
+        let keys: Vec<&'static str> = self.windows.keys().copied().collect();
+        for key in keys {
+            self.accept_scroll_requests(key);
+        }
+    }
+
+    /// 把引用滚动命令落到元素容器：`To` 使用给定落点，`By` 相对当前偏移。
+    ///
+    /// 目标不是当前场景里的滚动容器时静默丢弃；落点按容器最大偏移逐轴夹取。
+    /// 还没有任何场景时（首次绘制前）先写入请求偏移，下一次场景构建按真实
+    /// 容器范围夹取，非容器目标随后被偏移表的存活项清理丢弃。
+    fn apply_ref_scroll(
+        window: &mut WindowHost,
+        target: NodeId,
+        destination: ScrollOffset,
+        delta: Option<(i32, i32)>,
+    ) {
+        let (current, max) = match window
+            .scene
+            .as_ref()
+            .and_then(|scene| scene.scroll_container(Some(target)))
+        {
+            Some(container) => (
+                current_container_offset(window, Some(target), container),
+                container.max_offset(),
+            ),
+            None if window.scene.is_none() => (
+                window
+                    .container_offsets
+                    .get(&target)
+                    .copied()
+                    .unwrap_or(ScrollOffset::ZERO),
+                ScrollOffset::new(i32::MAX, i32::MAX),
+            ),
+            None => return,
+        };
+        let wanted = match delta {
+            Some((dx, dy)) => ScrollOffset::new(
+                current.x().saturating_add(dx),
+                current.y().saturating_add(dy),
+            ),
+            None => destination,
+        };
+        let offset = ScrollOffset::new(wanted.x().clamp(0, max.x()), wanted.y().clamp(0, max.y()));
+        if offset != current {
+            Self::apply_container_offset(window, Some(target), offset, true);
+        }
     }
 
     /// 显式滚动落点：丢弃待决显露与滚轮 residue，保留 capture-based 按压目标。
@@ -349,11 +423,10 @@ impl Host {
         target: Option<NodeId>,
         offset: ScrollOffset,
     ) {
-        self.scroll_container_to_inner(window, target, offset, true);
+        Self::apply_container_offset(window, target, offset, true);
     }
 
-    fn scroll_container_to_inner(
-        &mut self,
+    fn apply_container_offset(
         window: &mut WindowHost,
         target: Option<NodeId>,
         offset: ScrollOffset,
@@ -491,7 +564,7 @@ impl Host {
         }
         let fully_applied = remaining == 0;
         for (target, offset) in changes {
-            self.scroll_container_to_inner(window, target, offset, false);
+            Self::apply_container_offset(window, target, offset, false);
         }
         if !fully_applied {
             window.wheel.reset();
@@ -545,7 +618,7 @@ impl Host {
         }
         let fully_applied = remaining == 0;
         for (target, offset) in changes {
-            self.scroll_container_to_inner(window, target, offset, false);
+            Self::apply_container_offset(window, target, offset, false);
         }
         if !fully_applied {
             window.wheel.reset();

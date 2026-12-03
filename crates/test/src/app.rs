@@ -3,7 +3,7 @@
 use zenui::presentation::{Appearance, NodeId, PresentationSnapshot};
 use zenui::{
     CatalogError, DeliveryReport, FileDialogOutcome, FileDialogRequest, MountError, MountPlan,
-    MountResult, Runtime, WindowCatalog, WindowCtx, WindowError,
+    MountResult, Runtime, ScrollRequest, ScrollRequestKind, WindowCatalog, WindowCtx, WindowError,
 };
 use zenui_render::accessibility::{self, AccessibilitySnapshot};
 use zenui_render::{
@@ -156,7 +156,7 @@ impl TestApp {
     /// 应用运行时排队的滚动请求；目标在场景里不可见时忽略。
     fn apply_scroll_requests(&mut self) -> Result<(), TestError> {
         for request in self.runtime.take_scroll_requests() {
-            self.reveal(None, request.target())?;
+            self.apply_scroll_request(None, request)?;
         }
         let windows: Vec<WindowCtx> = self
             .runtime
@@ -170,10 +170,61 @@ impl TestApp {
             }
             let requests = self.runtime.take_scroll_requests_of(window)?;
             for request in requests {
-                self.reveal(Some(window), request.target())?;
+                self.apply_scroll_request(Some(window), request)?;
             }
         }
         Ok(())
+    }
+
+    /// 按意图应用一条滚动请求：显露走场景计算，偏移命令写宿主容器状态。
+    fn apply_scroll_request(
+        &mut self,
+        target: Option<WindowCtx>,
+        request: ScrollRequest,
+    ) -> Result<(), TestError> {
+        match request.kind() {
+            ScrollRequestKind::Reveal => self.reveal(target, request.target()),
+            ScrollRequestKind::To { x, y } => {
+                self.scroll_container_to_request(target, request.target(), (x, y), None);
+                Ok(())
+            }
+            ScrollRequestKind::By { dx, dy } => {
+                self.scroll_container_to_request(target, request.target(), (0, 0), Some((dx, dy)));
+                Ok(())
+            }
+            // 未来意图由新宿主按同一条 seam 扩展；测试宿主静默忽略。
+            _ => Ok(()),
+        }
+    }
+
+    /// 引用滚动命令：按当前场景的容器范围夹取后写入测试宿主偏移。
+    fn scroll_container_to_request(
+        &mut self,
+        target: Option<WindowCtx>,
+        node: NodeId,
+        destination: (i32, i32),
+        delta: Option<(i32, i32)>,
+    ) {
+        let Some(container) = ({
+            let scene = match self.scene_for(target) {
+                Ok(scene) => scene,
+                Err(_) => return,
+            };
+            scene.scroll_container(Some(node)).copied()
+        }) else {
+            return;
+        };
+        let current = container.offset();
+        let wanted = match delta {
+            Some((dx, dy)) => ScrollOffset::new(
+                current.x().saturating_add(dx),
+                current.y().saturating_add(dy),
+            ),
+            None => ScrollOffset::new(destination.0, destination.1),
+        };
+        let max = container.max_offset();
+        let offset = ScrollOffset::new(wanted.x().clamp(0, max.x()), wanted.y().clamp(0, max.y()));
+        self.set_container_scroll(target, Some(node), offset);
     }
 
     fn reveal(

@@ -709,6 +709,7 @@ pub(super) fn resolve_style(
     let mut resolved = ResolvedStyle::initial();
     let mut width = None;
     let mut height = None;
+    let mut max_width = None;
     let mut max_height = None;
     let mut cursor = None;
     let mut winners: HashMap<Property, (StyleOrigin, Condition)> = HashMap::new();
@@ -754,6 +755,7 @@ pub(super) fn resolve_style(
             &mut resolved,
             &mut width,
             &mut height,
+            &mut max_width,
             &mut max_height,
             node,
             declaration.property(),
@@ -776,8 +778,11 @@ pub(super) fn resolve_style(
     if let Some(height) = height {
         style.size.height = extent_dimension(height, resolved.text.size);
     }
-    if let Some(height) = max_height {
-        style.max_size.height = extent_auto(height, resolved.text.size);
+    if let Some(max_width) = max_width {
+        style.max_size.width = extent_auto(max_width, resolved.text.size);
+    }
+    if let Some(max_height) = max_height {
+        style.max_size.height = extent_auto(max_height, resolved.text.size);
     }
     Ok((style, resolved, cursor))
 }
@@ -916,6 +921,7 @@ fn apply_declaration(
     resolved: &mut ResolvedStyle,
     width: &mut Option<zenui_style::Length>,
     height: &mut Option<zenui_style::Length>,
+    max_width: &mut Option<zenui_style::Length>,
     max_height: &mut Option<zenui_style::Length>,
     node: NodeId,
     property: Property,
@@ -1040,6 +1046,7 @@ fn apply_declaration(
             style.max_size.height = length(points as f32);
             *max_height = None;
         }
+        (Property::MaxWidth, StyleValue::Length(extent)) => *max_width = Some(extent),
         (Property::Position, StyleValue::Position(position)) => {
             style.position = match position {
                 Position::Static => TaffyPosition::Static,
@@ -1079,6 +1086,7 @@ fn apply_declaration(
             style.flex_shrink = 1.0;
             style.flex_basis = length(0.0);
         }
+        (Property::FlexShrink, StyleValue::Shrink) => style.flex_shrink = 0.0,
         (Property::Background, StyleValue::Color(color)) => resolved.background = Some(color),
         (Property::TextColor, StyleValue::Color(color)) => resolved.text_color = Some(color),
         (Property::BorderColor, StyleValue::Color(color)) => resolved.border_color = Some(color),

@@ -130,6 +130,9 @@ impl Host {
     /// 任一窗口的 surface、场景或绘制失败时返回对应错误。
     pub fn render(&mut self) -> Result<(), HostError> {
         self.reject_latched_loss()?;
+        // 直接驱动 runtime 的调用方（例如测试）不会经过窗口过程；在绘制前
+        // 结算上一回合排队的引用滚动请求。
+        self.drain_scroll_requests();
         for key in self.windows.keys().copied().collect::<Vec<_>>() {
             self.render_key(key)?;
         }

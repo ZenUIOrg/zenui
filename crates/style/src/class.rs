@@ -166,6 +166,7 @@ fn parse_token(token: &str) -> Result<Vec<StyleDeclaration>, &'static str> {
             StyleValue::AspectRatio(AspectRatio::new(16, 9)),
         ),
         "flex-1" => push(Property::FlexGrow, StyleValue::Grow),
+        "shrink-0" => push(Property::FlexShrink, StyleValue::Shrink),
         "self-start" => push(Property::AlignSelf, StyleValue::AlignSelf(AlignSelf::Start)),
         "self-center" => push(
             Property::AlignSelf,

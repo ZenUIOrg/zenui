@@ -14,7 +14,7 @@
 | navigation | 面包屑、标签条、列表侧栏、菜单与工具栏 |
 | feedback | status/alert 实时区域、toast 视觉栈、进度、loading 与空状态 |
 | display | 排版阶梯、token 色块、阴影/圆角卡片、17 个内建图标、图像 fit/对齐、边框/焦点环、绘制变换与组件层 `Label` |
-| data | table/row/cell 角色、数据列表、截断、数值与状态徽标 |
+| data | table/row/cell 角色、数据列表、截断、数值与状态徽标；`ScrollView` 固定高度视口、覆盖式滚动条与裁剪 |
 | states | disabled、read-only、loading、invalid 与选中/按下的静态矩阵，以及 Select 与单选/多选/禁用 listbox 行；loading 是禁用动作与进度的组合，SDK 没有独立 loading 语义；`Textarea` 的禁用/只读/无效行展示字段错误区域 |
 | themes | 24 个颜色角色中的主要样本、文本角色与调色板控件 |
 | rtl | 逻辑对齐、行序与 `mirror-rtl` 方向性图标；矩阵同时渲染 LTR 与 RTL |

@@ -68,7 +68,7 @@ fn spacing_shorthands_expand_to_per_side_longhands() {
 #[test]
 fn layout_utilities_map_to_their_properties() {
     let parsed = parse_class_literal(
-        "flex-row flex-col flex-wrap items-center justify-between justify-center w-full flex-1",
+        "flex-row flex-col flex-wrap items-center justify-between justify-center w-full flex-1 shrink-0",
     )
     .expect("parse");
     assert_eq!(
@@ -82,6 +82,7 @@ fn layout_utilities_map_to_their_properties() {
             declaration(Property::JustifyContent, StyleValue::Center),
             declaration(Property::Width, StyleValue::FullWidth),
             declaration(Property::FlexGrow, StyleValue::Grow),
+            declaration(Property::FlexShrink, StyleValue::Shrink),
         ]
     );
 }

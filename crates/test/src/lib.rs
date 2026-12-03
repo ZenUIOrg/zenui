@@ -37,4 +37,5 @@ pub use window::TestWindow;
 pub use zenui_render::{
     AccessibilitySnapshot, AccessibleNode, BuiltinIcon, ControlType, IconCommand, IconPath,
     IconPoint, IconRegistry, IconShape, ImageAlphaMode, ImageAsset, ImageInfo, ImageRegistry,
+    ScrollOffset,
 };

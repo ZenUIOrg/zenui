@@ -199,6 +199,7 @@ impl Host {
             settings_sample: None,
             dispatching: None,
             routing_suppressed: false,
+            scroll_requests_pending: false,
             recovering: false,
             loss,
             loss_phase: LossPhase::Clear,
@@ -885,6 +886,7 @@ impl Host {
         let hwnd = window.hwnd();
         let result = self.without_routing(Some(hwnd), |host| action(host, &mut window));
         self.windows.insert(key, window);
+        self.drain_scroll_requests();
         // 窗口 turn 结束：运行时在这个回合记录的开发诊断在窗口重新入表后
         // 排进公开 sink，并关联到产生它们的窗口。
         self.drain_runtime_diagnostics(Some(key));

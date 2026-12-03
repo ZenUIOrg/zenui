@@ -370,6 +370,24 @@ fn style_literals_name_the_expected_type_and_constructor() {
 }
 
 #[test]
+fn max_size_styles_lower_to_typed_constructors() {
+    let expanded = expand(quote! {
+        <view style:max-height={px(120.0)} style:max-width={px(240.0)} />
+    })
+    .expect("max-size styles lower");
+    let tokens = expanded.to_string();
+    assert!(tokens.contains("style_max_height"), "{tokens}");
+    assert!(tokens.contains("style_max_width"), "{tokens}");
+
+    let error = expand(quote! { <view style:max-height="tall" /> }).unwrap_err();
+    let message = error.to_string();
+    assert!(
+        message.contains("style:max-height expects a Length, not a string literal"),
+        "{message}"
+    );
+}
+
+#[test]
 fn stacking_classes_lower_to_z_layer_declarations() {
     let expanded =
         expand(quote! { <view class="absolute z-overlay" /> }).expect("stacking classes lower");
