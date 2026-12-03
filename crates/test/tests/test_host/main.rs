@@ -15,4 +15,5 @@ mod slider;
 mod table;
 mod text_fields;
 mod textarea;
+mod tree;
 mod window;
