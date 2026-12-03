@@ -11,6 +11,7 @@ mod scroll_view;
 mod select_listbox;
 mod selection_controls;
 mod slider;
+mod table;
 mod text_fields;
 mod textarea;
 mod window;

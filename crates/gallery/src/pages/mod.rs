@@ -20,7 +20,7 @@ mod themes;
 use zenui::prelude::*;
 
 pub(crate) use actions::ActionsPage;
-pub(crate) use data::DataPage;
+pub(crate) use data::{DataPage, DataPageHost, prepare_demo_store, sample_table_store};
 pub(crate) use display::DisplayPage;
 pub(crate) use feedback::FeedbackPage;
 pub(crate) use forms::FormsPage;
@@ -123,7 +123,10 @@ impl Page {
             Self::Navigation => view! { <NavigationPage /> },
             Self::Feedback => view! { <FeedbackPage /> },
             Self::Display => view! { <DisplayPage /> },
-            Self::Data => view! { <DataPage /> },
+            Self::Data => {
+                let store = sample_table_store();
+                view! { <DataPage store={store} /> }
+            }
             Self::States => view! { <StatesPage /> },
             Self::Themes => view! { <ThemesPage /> },
             Self::Rtl => view! { <RtlPage /> },

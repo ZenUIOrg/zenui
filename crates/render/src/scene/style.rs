@@ -709,6 +709,8 @@ pub(super) fn resolve_style(
     let mut resolved = ResolvedStyle::initial();
     let mut width = None;
     let mut height = None;
+    let mut min_width = None;
+    let mut min_height = None;
     let mut max_width = None;
     let mut max_height = None;
     let mut cursor = None;
@@ -755,6 +757,8 @@ pub(super) fn resolve_style(
             &mut resolved,
             &mut width,
             &mut height,
+            &mut min_width,
+            &mut min_height,
             &mut max_width,
             &mut max_height,
             node,
@@ -778,11 +782,17 @@ pub(super) fn resolve_style(
     if let Some(height) = height {
         style.size.height = extent_dimension(height, resolved.text.size);
     }
+    if let Some(min_width) = min_width {
+        style.min_size.width = extent_limit(min_width, resolved.text.size);
+    }
+    if let Some(min_height) = min_height {
+        style.min_size.height = extent_limit(min_height, resolved.text.size);
+    }
     if let Some(max_width) = max_width {
-        style.max_size.width = extent_auto(max_width, resolved.text.size);
+        style.max_size.width = extent_limit(max_width, resolved.text.size);
     }
     if let Some(max_height) = max_height {
-        style.max_size.height = extent_auto(max_height, resolved.text.size);
+        style.max_size.height = extent_limit(max_height, resolved.text.size);
     }
     Ok((style, resolved, cursor))
 }
@@ -798,11 +808,13 @@ fn extent_dimension(extent: Length, font_size: f32) -> taffy::prelude::Dimension
     }
 }
 
-/// 动态最大尺寸与 `size` 使用不同的 Taffy 类型；`auto` 是合法值。
-fn extent_auto(extent: Length, font_size: f32) -> LengthPercentageAuto {
+/// 动态最小/最大尺寸的 Taffy 尺寸；百分比相对包含块，其余单位按文本缩放
+/// 后的字号解析成逻辑点。与 [`extent_dimension`] 的区别只是目标类型：
+/// 最小/最大尺寸接受 `auto` 之外的同一组长度。
+fn extent_limit(extent: Length, font_size: f32) -> LengthPercentageAuto {
     match extent.percent_value() {
-        Some(percent_value) => LengthPercentageAuto::percent(percent_value / 100.0),
-        None => LengthPercentageAuto::length(extent.resolve(font_size)),
+        Some(percent_value) => percent(percent_value / 100.0),
+        None => length(extent.resolve(font_size)),
     }
 }
 
@@ -921,6 +933,8 @@ fn apply_declaration(
     resolved: &mut ResolvedStyle,
     width: &mut Option<zenui_style::Length>,
     height: &mut Option<zenui_style::Length>,
+    min_width: &mut Option<zenui_style::Length>,
+    min_height: &mut Option<zenui_style::Length>,
     max_width: &mut Option<zenui_style::Length>,
     max_height: &mut Option<zenui_style::Length>,
     node: NodeId,
@@ -1039,6 +1053,8 @@ fn apply_declaration(
         (Property::MinHeight, StyleValue::Points(points)) => {
             style.min_size.height = length(points as f32);
         }
+        (Property::MinWidth, StyleValue::Length(extent)) => *min_width = Some(extent),
+        (Property::MinHeight, StyleValue::Length(extent)) => *min_height = Some(extent),
         (Property::MaxWidth, StyleValue::Points(points)) => {
             style.max_size.width = length(points as f32);
         }

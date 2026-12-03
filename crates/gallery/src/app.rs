@@ -3,8 +3,8 @@
 use zenui::prelude::*;
 
 use crate::pages::{
-    ActionsPage, DataPage, DisplayPage, FeedbackPage, FormsPage, HighContrastPage, NavigationPage,
-    OverlaysPage, Page, RtlPage, StatesPage, TextScalePage, ThemesPage,
+    ActionsPage, DataPageHost, DisplayPage, FeedbackPage, FormsPage, HighContrastPage,
+    NavigationPage, OverlaysPage, Page, RtlPage, StatesPage, TextScalePage, ThemesPage,
 };
 
 /// 可见 gallery 的窗口目录键。
@@ -16,6 +16,8 @@ pub const GALLERY_WINDOW: &str = "gallery";
 ///
 /// 目录声明失败或 primary 窗口无法打开时返回 [`WindowError`]。
 pub fn open_gallery_window(runtime: &mut Runtime) -> Result<WindowCtx, WindowError> {
+    // 数据页的 Store 在结构 staging 之外准备；页面挂载时只读。
+    crate::pages::prepare_demo_store();
     runtime.declare_windows(|catalog| {
         catalog.window(
             WindowSpec::new(GALLERY_WINDOW)
@@ -182,7 +184,7 @@ fn PageBody(page: Signal<Page>) -> MountResult<MountPlan> {
                                         <StatesPage />
                                     </Show>
                                 }}>
-                                    <DataPage />
+                                    <DataPageHost />
                                 </Show>
                             }}>
                                 <DisplayPage />
