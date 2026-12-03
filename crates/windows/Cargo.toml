@@ -32,6 +32,8 @@ zenui-behavior.workspace = true
 zenui-demo.workspace = true
 zenui-macro.workspace = true
 zenui-test-support.workspace = true
+# UIA 客户端验收通过真实宿主挂载数据网格，断言高级表格语义。
+zenui-ui.workspace = true
 
 [lints]
 workspace = true

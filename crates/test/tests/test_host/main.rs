@@ -4,6 +4,7 @@ mod calendar;
 mod calendar_time;
 mod combobox_autocomplete;
 mod command_palette;
+mod data_grid;
 mod dialog;
 mod element_ref;
 mod field;

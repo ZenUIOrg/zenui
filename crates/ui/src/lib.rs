@@ -23,6 +23,7 @@ mod checkbox;
 pub mod combobox;
 mod command_palette;
 mod control;
+mod data_grid;
 mod date_picker;
 mod date_range;
 mod dialog;
@@ -85,6 +86,12 @@ pub use command_palette::{
     CommandPaletteSelectHandler, CommandRecents,
 };
 pub use control::{BoolChange, BoolProp, IndexChange, ToggleControlConfig};
+pub use data_grid::{
+    DataGrid, DataGridCellEdit, DataGridColumnOrder, DataGridColumnWidths, DataGridCompare,
+    DataGridEditHandler, DataGridEditMode, DataGridOptions, DataGridOrderChange, DataGridRowKey,
+    DataGridSort, DataGridSortChange, DataGridSortDirection, DataGridSortKey, DataGridWidthChange,
+    DataGridWidths,
+};
 pub use date_picker::{
     DatePicker, DatePickerHandler, DatePickerOpen, DatePickerOpenChange, DatePickerOptions,
     DatePickerValue,

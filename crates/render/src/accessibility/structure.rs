@@ -243,6 +243,9 @@ fn derive_tables(nodes: &mut [AccessibleNode], bands: &HashMap<NodeId, Vec<BandS
         scan_table_rows(nodes, table_index, &mut scan);
 
         // (单元格下标, 行, 列)；没有行的表格把直接单元格当作第 0 行。
+        // 单元格可以声明 `column-index`：窗口化列只挂载一部分列时，声明的
+        // 逻辑列号保持 UIA 列位置与视觉顺序一致；未声明的单元格继续按已
+        // 挂载顺序计数。
         let mut cells: Vec<(usize, i32, i32)> = Vec::new();
         for (row_index, logical) in &scan.rows {
             let mut column = 0i32;
@@ -250,8 +253,12 @@ fn derive_tables(nodes: &mut [AccessibleNode], bands: &HashMap<NodeId, Vec<BandS
                 if !is_cell_role(nodes[*child].role) {
                     continue;
                 }
-                cells.push((*child, *logical, column));
-                column = column.saturating_add(1);
+                let index = nodes[*child]
+                    .column_index
+                    .and_then(|index| i32::try_from(index).ok())
+                    .unwrap_or(column);
+                cells.push((*child, *logical, index));
+                column = index.saturating_add(1);
             }
         }
         if scan.rows.is_empty() {
@@ -260,8 +267,12 @@ fn derive_tables(nodes: &mut [AccessibleNode], bands: &HashMap<NodeId, Vec<BandS
                 if !is_cell_role(nodes[*child].role) {
                     continue;
                 }
-                cells.push((*child, 0, column));
-                column = column.saturating_add(1);
+                let index = nodes[*child]
+                    .column_index
+                    .and_then(|index| i32::try_from(index).ok())
+                    .unwrap_or(column);
+                cells.push((*child, 0, index));
+                column = index.saturating_add(1);
             }
         }
         let implicit_row = scan.rows.is_empty() && !cells.is_empty();
@@ -287,11 +298,18 @@ fn derive_tables(nodes: &mut [AccessibleNode], bands: &HashMap<NodeId, Vec<BandS
             sizes[*row_index] = Some(row_count_i32);
         }
 
+        // 容器声明的 `column-count` 覆盖已挂载单元格的最大列号：列窗口化
+        // 只挂载部分列时，Grid/Table 的列数仍是整张表的逻辑列数。
+        let declared_columns = nodes[table_index]
+            .column_count
+            .and_then(|count| i32::try_from(count).ok())
+            .unwrap_or(0);
         let column_count = cells
             .iter()
             .map(|(_, _, column)| column.saturating_add(1))
             .max()
-            .unwrap_or(0);
+            .unwrap_or(0)
+            .max(declared_columns);
         let row_headers: Vec<NodeId> = cells
             .iter()
             .filter(|(index, _, _)| nodes[*index].role == Some(Role::RowHeader))
@@ -454,6 +472,9 @@ mod tests {
             position_in_set: None,
             size_of_set: None,
             orientation: None,
+            sort_direction: None,
+            column_index: None,
+            column_count: None,
             grid: None,
             grid_item: None,
             table: None,

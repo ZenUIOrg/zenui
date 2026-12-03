@@ -60,10 +60,38 @@ pub enum TableColumnWidth {
     Fixed(Length),
 }
 
+/// 一列在数据网格中的固定侧。
+///
+/// 固定列在视觉顺序中总在未固定列之前（`Start`）或之后（`End`），且不随
+/// 列窗口的水平虚拟化卸载；基础表格忽略该标记。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum TableColumnPin {
+    /// 不固定；随列顺序与水平窗口移动。
+    #[default]
+    None,
+    /// 固定在视觉起始边。
+    Start,
+    /// 固定在视觉结束边。
+    End,
+}
+
+impl TableColumnPin {
+    /// 是否未固定（随水平列窗口移动）。
+    pub const fn is_middle(self) -> bool {
+        matches!(self, Self::None)
+    }
+
+    /// 是否固定在某一侧。
+    pub const fn is_pinned(self) -> bool {
+        !self.is_middle()
+    }
+}
+
 /// 一列的定义。
 ///
 /// `key` 是列的业务身份，必须在表内唯一；`label` 同时是表头文本与
-/// 列头单元的辅助技术名称。默认填充、起始边对齐、不是行头列。
+/// 列头单元的辅助技术名称。默认填充、起始边对齐、不是行头列；排序、
+/// 列宽调整、编辑与固定只由数据网格（`DataGrid`）消费，基础表格忽略它们。
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TableColumn {
     key: String,
@@ -71,6 +99,12 @@ pub struct TableColumn {
     width: TableColumnWidth,
     align: TextAlign,
     row_header: bool,
+    sortable: bool,
+    resizable: bool,
+    editable: bool,
+    pin: TableColumnPin,
+    min_width: Option<Length>,
+    max_width: Option<Length>,
 }
 
 impl TableColumn {
@@ -82,6 +116,12 @@ impl TableColumn {
             width: TableColumnWidth::Fill,
             align: TextAlign::Start,
             row_header: false,
+            sortable: false,
+            resizable: false,
+            editable: false,
+            pin: TableColumnPin::None,
+            min_width: None,
+            max_width: None,
         }
     }
 
@@ -114,8 +154,88 @@ impl TableColumn {
         self
     }
 
+    /// 允许按这一列排序；数据网格把表头激活转换为排序循环。
+    #[must_use]
+    pub fn sortable(mut self, sortable: bool) -> Self {
+        self.sortable = sortable;
+        self
+    }
+
+    /// 允许用指针拖动表头尾部分隔条或键盘调整列宽；要求固定宽度。
+    #[must_use]
+    pub fn resizable(mut self, resizable: bool) -> Self {
+        self.resizable = resizable;
+        self
+    }
+
+    /// 允许在数据网格中编辑这一列的单元格。
+    #[must_use]
+    pub fn editable(mut self, editable: bool) -> Self {
+        self.editable = editable;
+        self
+    }
+
+    /// 固定在视觉起始边；固定列不随水平列窗口卸载。
+    #[must_use]
+    pub fn pin_start(mut self) -> Self {
+        self.pin = TableColumnPin::Start;
+        self
+    }
+
+    /// 固定在视觉结束边；固定列不随水平列窗口卸载。
+    #[must_use]
+    pub fn pin_end(mut self) -> Self {
+        self.pin = TableColumnPin::End;
+        self
+    }
+
+    /// 设置固定侧；`None` 取消固定。
+    #[must_use]
+    pub fn pin(mut self, pin: TableColumnPin) -> Self {
+        self.pin = pin;
+        self
+    }
+
+    /// 设置列宽调整的下界；缺省时取初始宽度与 `32px` 的较小者。
+    #[must_use]
+    pub fn min_width(mut self, min_width: Length) -> Self {
+        self.min_width = Some(min_width);
+        self
+    }
+
+    /// 设置列宽调整的上界；缺省时取初始宽度与 `1440px` 的较大者。
+    #[must_use]
+    pub fn max_width(mut self, max_width: Length) -> Self {
+        self.max_width = Some(max_width);
+        self
+    }
+
     pub(crate) fn key(&self) -> &str {
         &self.key
+    }
+
+    pub(crate) const fn is_sortable(&self) -> bool {
+        self.sortable
+    }
+
+    pub(crate) const fn is_resizable(&self) -> bool {
+        self.resizable
+    }
+
+    pub(crate) const fn is_editable(&self) -> bool {
+        self.editable
+    }
+
+    pub(crate) const fn pin_side(&self) -> TableColumnPin {
+        self.pin
+    }
+
+    pub(crate) const fn min_width_limit(&self) -> Option<Length> {
+        self.min_width
+    }
+
+    pub(crate) const fn max_width_limit(&self) -> Option<Length> {
+        self.max_width
     }
 
     pub(crate) fn label(&self) -> &str {

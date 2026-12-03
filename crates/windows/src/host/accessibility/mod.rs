@@ -29,6 +29,7 @@ mod overlays;
 mod patterns;
 mod scroll;
 mod text;
+mod tree;
 
 use std::collections::{HashMap, VecDeque};
 use std::mem::ManuallyDrop;
@@ -69,12 +70,12 @@ use windows::Win32::UI::Accessibility::{
     UIA_ImageControlTypeId, UIA_InvokePatternId, UIA_IsContentElementPropertyId,
     UIA_IsControlElementPropertyId, UIA_IsDataValidForFormPropertyId, UIA_IsDialogPropertyId,
     UIA_IsEnabledPropertyId, UIA_IsKeyboardFocusablePropertyId, UIA_IsOffscreenPropertyId,
-    UIA_IsPasswordPropertyId, UIA_IsRequiredForFormPropertyId, UIA_LevelPropertyId,
-    UIA_ListControlTypeId, UIA_ListItemControlTypeId, UIA_LiveSettingPropertyId,
-    UIA_MenuControlTypeId, UIA_MenuItemControlTypeId, UIA_NamePropertyId,
-    UIA_NativeWindowHandlePropertyId, UIA_OrientationPropertyId, UIA_PaneControlTypeId,
-    UIA_PositionInSetPropertyId, UIA_ProcessIdPropertyId, UIA_ProgressBarControlTypeId,
-    UIA_ProviderDescriptionPropertyId, UIA_RadioButtonControlTypeId,
+    UIA_IsPasswordPropertyId, UIA_IsRequiredForFormPropertyId, UIA_ItemStatusPropertyId,
+    UIA_LevelPropertyId, UIA_ListControlTypeId, UIA_ListItemControlTypeId,
+    UIA_LiveSettingPropertyId, UIA_MenuControlTypeId, UIA_MenuItemControlTypeId,
+    UIA_NamePropertyId, UIA_NativeWindowHandlePropertyId, UIA_OrientationPropertyId,
+    UIA_PaneControlTypeId, UIA_PositionInSetPropertyId, UIA_ProcessIdPropertyId,
+    UIA_ProgressBarControlTypeId, UIA_ProviderDescriptionPropertyId, UIA_RadioButtonControlTypeId,
     UIA_RangeValueIsReadOnlyPropertyId, UIA_RangeValueLargeChangePropertyId,
     UIA_RangeValueMaximumPropertyId, UIA_RangeValueMinimumPropertyId, UIA_RangeValuePatternId,
     UIA_RangeValueSmallChangePropertyId, UIA_RangeValueValuePropertyId, UIA_ScrollItemPatternId,
@@ -108,6 +109,7 @@ use zenui_style::vocabulary::Role;
 
 pub(in crate::host) use self::bridge::commit_scene;
 use self::bridge::post_uia_action;
+pub(crate) use self::tree::build_tree;
 
 /// 一个已提交窗口的只读辅助功能树。
 ///
@@ -155,6 +157,9 @@ pub struct AccessibleNode {
     position_in_set: Option<i32>,
     size_of_set: Option<i32>,
     orientation: Option<SnapshotOrientation>,
+    sort_direction: Option<zenui_presentation::SnapshotSortDirection>,
+    column_index: Option<u32>,
+    column_count: Option<u32>,
     grid: Option<GridInfo>,
     grid_item: Option<GridItemInfo>,
     table: Option<TableInfo>,
@@ -536,6 +541,21 @@ impl AccessibleNode {
     /// 已提交的方向语义。
     pub const fn orientation(&self) -> Option<SnapshotOrientation> {
         self.orientation
+    }
+
+    /// 列头的已提交排序方向；`None` 表示未排序。
+    pub const fn sort_direction(&self) -> Option<zenui_presentation::SnapshotSortDirection> {
+        self.sort_direction
+    }
+
+    /// 单元格声明的逻辑列号；未声明时为 `None`。
+    pub const fn column_index(&self) -> Option<u32> {
+        self.column_index
+    }
+
+    /// 表格声明的总列数；未声明时为 `None`。
+    pub const fn column_count(&self) -> Option<u32> {
+        self.column_count
     }
 
     /// 网格/表格容器的行列结构。
@@ -1326,6 +1346,17 @@ impl IRawElementProviderSimple_Impl for ZenProvider_Impl {
         if propertyid == UIA_HelpTextPropertyId {
             return Ok(bstr_variant(node.help_text().unwrap_or_default()));
         }
+        // UIA 没有独立的 SortDirection 属性；排序列头按平台惯例把方向写进
+        // ItemStatus，读屏与 Inspect 读取同一份已提交语义。
+        if propertyid == UIA_ItemStatusPropertyId {
+            return Ok(bstr_variant(node.sort_direction().map_or(
+                "",
+                |direction| match direction {
+                    zenui_presentation::SnapshotSortDirection::Ascending => "Ascending",
+                    zenui_presentation::SnapshotSortDirection::Descending => "Descending",
+                },
+            )));
+        }
         // 助记符是静态元数据：禁用节点仍报告声明的键，只是不会被激活；
         // 隐藏窗口没有发布树，关闭的 overlay 子树不在树里。
         if propertyid == UIA_AccessKeyPropertyId || propertyid == UIA_AcceleratorKeyPropertyId {
@@ -1823,79 +1854,6 @@ fn safe_array_i32(values: &[i32]) -> WinResult<*mut SAFEARRAY> {
             }
         }
         Ok(array)
-    }
-}
-
-/// 从快照与场景派生一棵只读树，并附加 provider 本地运行时 ID。
-pub(crate) fn build_tree(
-    snapshot: &PresentationSnapshot,
-    scene: &Scene,
-    title: &str,
-    window_enabled: bool,
-    ids: &mut AccessibilityIds,
-) -> AccessibilityTree {
-    let neutral = accessibility::build(snapshot, scene, title, window_enabled);
-    let mut by_node = HashMap::with_capacity(neutral.node_count());
-    let nodes: Vec<AccessibleNode> = neutral
-        .iter()
-        .enumerate()
-        .map(|(index, node)| {
-            let node_id = node.node_id();
-            if let Some(id) = node_id {
-                by_node.insert(id, index);
-            }
-            AccessibleNode {
-                node_id,
-                runtime_id: node_id.map(|id| ids.id_for(id)),
-                control_type: node.control_type(),
-                role: node.role(),
-                modal: node.modal(),
-                live: node.live_region(),
-                live_text: node.live_text().unwrap_or_default().to_owned(),
-                tag: node.tag(),
-                name: node.name().to_owned(),
-                automation_id: node.automation_id().to_owned(),
-                access_key: node.access_key(),
-                enabled: node.enabled(),
-                focusable: node.focusable(),
-                focused: node.focused(),
-                offscreen: node.offscreen(),
-                toggle_state: node.toggle_state(),
-                indeterminate: node.indeterminate(),
-                selected: node.selected(),
-                expanded: node.expanded(),
-                multi_selectable: node.multi_selectable(),
-                required: node.required(),
-                invalid: node.invalid(),
-                help_text: node.help_text().map(ToOwned::to_owned),
-                range: node.range_value(),
-                selection_container: node.is_selection_container(),
-                level: node.level(),
-                position_in_set: node.position_in_set(),
-                size_of_set: node.size_of_set(),
-                orientation: node.orientation(),
-                grid: node.grid(),
-                grid_item: node.grid_item(),
-                table: node.table().cloned(),
-                table_item: node.table_item().cloned(),
-                actions: node.actions(),
-                value: node.value().map(ToOwned::to_owned),
-                composing: node.composing(),
-                password: node.is_password(),
-                read_only: node.is_read_only(),
-                text: node.text_geometry().cloned(),
-                scroll: node.scroll_geometry(),
-                rect: node.rect(),
-                parent: node.parent_index(),
-                children: node.child_indices().to_vec(),
-            }
-        })
-        .collect();
-    ids.retain(&by_node);
-    AccessibilityTree {
-        nodes,
-        by_node,
-        scale: scene.viewport().scale(),
     }
 }
 

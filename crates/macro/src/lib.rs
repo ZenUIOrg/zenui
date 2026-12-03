@@ -378,6 +378,9 @@ fn attr_key_tokens(key: AttrKey, root: &syn::Path) -> TokenStream {
         AttrKey::Frame => quote! { Frame },
         AttrKey::SlideFrom => quote! { SlideFrom },
         AttrKey::HitTransparent => quote! { HitTransparent },
+        AttrKey::ColumnIndex => quote! { ColumnIndex },
+        AttrKey::ColumnCount => quote! { ColumnCount },
+        AttrKey::Sort => quote! { Sort },
     };
     quote! { #root::style::vocabulary::AttrKey::#variant }
 }
@@ -1349,7 +1352,10 @@ fn lower_semantic(
         | AttrKey::Level
         | AttrKey::ValueMin
         | AttrKey::ValueMax
-        | AttrKey::ValueStep => {
+        | AttrKey::ValueStep
+        | AttrKey::ColumnIndex
+        | AttrKey::ColumnCount
+        | AttrKey::Sort => {
             reject_non_text_literal(key, expression)?;
             let key_tokens = attr_key_tokens(key, root);
             let value = semantic_value(expression, key, root)?;

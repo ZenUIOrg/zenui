@@ -669,6 +669,9 @@ impl SemanticsValue {
                     | AttrKey::ValueMin
                     | AttrKey::ValueMax
                     | AttrKey::ValueStep
+                    | AttrKey::ColumnIndex
+                    | AttrKey::ColumnCount
+                    | AttrKey::Sort
             ),
             Self::Bool(_) => matches!(
                 key,
