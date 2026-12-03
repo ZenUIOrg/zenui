@@ -21,12 +21,15 @@ mod checkbox;
 mod control;
 mod disclosure;
 mod feedback;
+mod field;
 pub mod menu;
+mod number_input;
 mod props;
 mod radio;
 mod slider;
 mod switch;
 mod tabs;
+mod text_field;
 
 use zenui_macro::{component, view};
 use zenui_runtime::once;
@@ -48,11 +51,19 @@ pub use disclosure::{
     Accordion, AccordionExpansion, AccordionHandler, AccordionItem, AccordionOptions,
     AccordionPolicy, Collapsible, CollapsibleHandler, CollapsibleOpen, CollapsibleOptions,
 };
+pub use feedback::{
+    Avatar, AvatarFit, AvatarOptions, AvatarSize, Badge, BadgeContent, BadgeOptions, BadgeTone,
+    CountProp, NumberProp, Progress, ProgressOptions, ProgressSize, ProgressTone, ProgressValue,
+    Separator, SeparatorOptions, SeparatorOrientation, Skeleton, SkeletonOptions, SkeletonShape,
+    Spinner, SpinnerOptions, SpinnerSize, SpinnerTone,
+};
+pub use field::{Field, FieldContext, FieldControl, FieldFlag, FieldOptions, FieldSubmitHandler};
 pub use menu::{
     DropdownMenu, DropdownMenuOptions, Menu, MenuActivate, MenuCheckboxItem, MenuChecked,
     MenuCheckedChange, MenuDismiss, MenuEntry, MenuGroup, MenuHandle, MenuItem, MenuOpen,
     MenuOpenChange, MenuOptions, MenuRadioItem, MenuSelection, MenuSubmenu,
 };
+pub use number_input::{NumberInput, NumberInputHandler, NumberInputInitial, NumberInputOptions};
 pub use radio::{RadioGroup, RadioGroupConfig, RadioItem, RadioSelection};
 pub use slider::{
     RangeSlider, RangeSliderHandler, RangeSliderValue, Slider, SliderFlag, SliderHandler,
@@ -60,12 +71,8 @@ pub use slider::{
 };
 pub use switch::{Switch, SwitchValue};
 pub use tabs::{TabEntry, Tabs, TabsHandler, TabsOptions, TabsSelection};
-
-pub use feedback::{
-    Avatar, AvatarFit, AvatarOptions, AvatarSize, Badge, BadgeContent, BadgeOptions, BadgeTone,
-    CountProp, NumberProp, Progress, ProgressOptions, ProgressSize, ProgressTone, ProgressValue,
-    Separator, SeparatorOptions, SeparatorOrientation, Skeleton, SkeletonOptions, SkeletonShape,
-    Spinner, SpinnerOptions, SpinnerSize, SpinnerTone,
+pub use text_field::{
+    PasswordInput, TextField, TextFieldHandler, TextFieldOptions, TextFieldValue,
 };
 pub use zenui_behavior as behavior;
 
