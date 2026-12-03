@@ -333,6 +333,13 @@ impl SelectInner {
         if open {
             self.suppress_reopen.set(false);
         }
+        // 受控打开请求在收敛前先提案。若父级仍持有旧的 true，`sync_open`
+        // 会直接以 SetOpen 重开；这条提案保证父级仍收到每一次显式请求。
+        if open && !self.is_open() && self.open_source.controlled().is_some() {
+            self.notify_change(true);
+            self.sync_open();
+            return;
+        }
         self.sync_open();
         if open == self.is_open() {
             return;
