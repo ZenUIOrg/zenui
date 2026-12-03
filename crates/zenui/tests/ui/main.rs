@@ -20,6 +20,7 @@ mod slider;
 mod table;
 mod text_fields;
 mod textarea;
+mod tree;
 
 use zenui::prelude::*;
 use zenui::ui::Label;

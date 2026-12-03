@@ -38,6 +38,7 @@ mod table;
 mod tabs;
 mod text_field;
 mod textarea;
+mod tree;
 
 use zenui_macro::{component, view};
 use zenui_runtime::once;
@@ -103,6 +104,9 @@ pub use text_field::{
     PasswordInput, TextField, TextFieldHandler, TextFieldOptions, TextFieldValue,
 };
 pub use textarea::{Textarea, TextareaHandler, TextareaOptions, TextareaValue};
+pub use tree::{
+    Tree, TreeExpandHandler, TreeExpansion, TreeNode, TreeOptions, TreeSelectHandler, TreeSelection,
+};
 pub use zenui_behavior as behavior;
 
 mod popover;

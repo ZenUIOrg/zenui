@@ -1407,3 +1407,32 @@ fn anchor_sides_and_alignment_resolve_in_logical_order() {
         PhysicalAlign::Bottom
     );
 }
+
+#[test]
+fn inline_length_max_constraints_resolve_like_explicit_sizes() {
+    let snapshot = snapshot(
+        1,
+        vec![element(
+            1,
+            "bounded",
+            "flex-col",
+            vec![
+                StyleDeclaration::inline(Property::MaxWidth, StyleValue::Length(px(50.0))),
+                StyleDeclaration::inline(Property::MaxHeight, StyleValue::Length(em(2.0))),
+            ],
+            vec![element(
+                2,
+                "content",
+                "",
+                vec![width(200.0), height(200.0)],
+                Vec::new(),
+            )],
+        )],
+    );
+    let scene = build(&snapshot);
+    assert_eq!(
+        rect(&scene, 1),
+        Rect::new(0.0, 0.0, 50.0, 28.0),
+        "inline max-width/max-height clamp the auto-sized box; em resolves against the intrinsic font size"
+    );
+}

@@ -7,8 +7,22 @@ use zenui::ui::listbox::{ListEntry, ListGroup, ListOption, Listbox, ListboxOptio
 use zenui::ui::select::{Select, SelectHandle, SelectOptions};
 use zenui::ui::{
     Calendar, CalendarOptions, CalendarValue, DatePicker, DatePickerOptions, Textarea,
-    TextareaOptions, TextareaValue,
+    TextareaOptions, TextareaValue, Tree, TreeNode, TreeOptions, TreeSelection,
 };
+
+fn project_tree() -> Vec<TreeNode> {
+    vec![
+        TreeNode::new("src", "src").icon("search").children([
+            TreeNode::new("lib", "lib")
+                .icon("search")
+                .child(TreeNode::new("main", "main.rs").icon("check")),
+            TreeNode::new("assets", "assets")
+                .icon("search")
+                .disabled(true),
+        ]),
+        TreeNode::new("readme", "README").icon("check"),
+    ]
+}
 
 /// 控件状态矩阵。
 #[component]
@@ -139,6 +153,19 @@ pub(crate) fn StatesPage() -> MountResult<MountPlan> {
                         options={ListboxOptions::new().multiple(true).disabled(true)}
                         on_change={|_keys: Vec<String>| {}}
                     />
+                </view>
+                <view class="flex-col gap-2 p-3 bg-surface border rounded-md">
+                    <text class="text-sm font-semibold">"Tree"</text>
+                    <Tree
+                        nodes={project_tree()}
+                        expanded={vec![String::from("src"), String::from("lib")]}
+                        selected={TreeSelection::from("main")}
+                        label="Project files"
+                        options={TreeOptions::default().row_height(px(24.0)).max_height(px(144.0))}
+                        on_expand={|_: &[String]| {}}
+                        on_select={|_: Option<String>| {}}
+                    />
+                    <text class="text-xs text-muted">"Expanded rows, one disabled node and one selected leaf."</text>
                 </view>
             </view>
         </view>
