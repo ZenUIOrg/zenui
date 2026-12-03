@@ -16,7 +16,8 @@ const DESCRIPTION: &str = "text-sm text-muted";
 
 const ERROR: &str = "text-sm";
 
-const CONTROL: &str =
+/// 文本输入控件的 class 字面量；组合框在它之上追加自己的内边距。
+pub(crate) const CONTROL_CLASSES: &str =
     "w-full px-3 py-2 rounded-sm text-sm focus-visible:ring outline-offset-2 disabled:opacity-50";
 
 /// 字段根：标签、描述、控件与错误纵向排列。
@@ -45,7 +46,7 @@ pub(crate) fn error_styles() -> &'static [StyleDeclaration] {
 
 /// 输入控件：占满字段宽度，保留焦点环与禁用外观。
 pub(crate) fn control_styles() -> &'static [StyleDeclaration] {
-    static STYLES: LazyLock<Vec<StyleDeclaration>> = LazyLock::new(|| parse(CONTROL));
+    static STYLES: LazyLock<Vec<StyleDeclaration>> = LazyLock::new(|| parse(CONTROL_CLASSES));
     STYLES.as_slice()
 }
 

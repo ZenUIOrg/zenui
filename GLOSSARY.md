@@ -157,6 +157,14 @@ _Avoid_: virtual list, dropdown
 `zenui::ui::Select` 的按钮式 trigger 与锚定 listbox 弹层：选择复用 Listbox，打开/关闭、dismiss 原因与焦点恢复由 C05 弹层栈拥有；trigger 发布 combobox、Expanded、Controls 与 Value，单选激活默认关闭，多选保持打开并显示摘要（[选择与列表组件](docs/reference/选择与列表组件.md)）。
 _Avoid_: native select, combo box widget
 
+**Combobox component**:
+`zenui::ui::Combobox` 的可编辑输入与锚定 listbox 弹层：输入文本与已提交选择是两份状态，键入只形成过滤查询，Enter/指针/辅助技术选择才提交；过滤视图、C03 roving、C04 选择与 C05 弹层栈各自拥有自己的状态，动态 active descendant 指向可见 active 行。外部过滤结果按查询文本丢弃迟到结果，选项全集在挂载时固定（[组合框与自动完成](docs/reference/组合框与自动完成.md)）。
+_Avoid_: native combo box, autocomplete (when meaning a committed selection), editable select
+
+**Autocomplete component**:
+`zenui::ui::Autocomplete` 的自由文本输入与建议列表：文本始终是唯一值，建议只是候选；Enter 采纳 active 建议并替换文本，Escape/Tab/外点只关闭列表，不存在已提交选择或选项选中语义（[组合框与自动完成](docs/reference/组合框与自动完成.md)）。
+_Avoid_: combobox (when meaning free text), search suggestions widget
+
 **Macro root**:
 `view!` 与 `component` 展开时生成的路径前缀；默认是 `::zenui` facade，内部 crate 用 `root = <path>;` 或 `#[component(root = <path>)]` 指向 `::zenui_runtime`，不需要 `extern crate … as zenui` 别名（[facade 规范路径](docs/internals/facade-规范路径.md#宏契约)）。
 _Avoid_: facade alias, extern crate hack

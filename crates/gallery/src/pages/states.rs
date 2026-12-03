@@ -2,7 +2,9 @@
 
 use zenui::prelude::*;
 use zenui::ui::ListSelection;
+use zenui::ui::autocomplete::{Autocomplete, AutocompleteHandle, AutocompleteOptions};
 use zenui::ui::behavior::locale::CivilDate;
+use zenui::ui::combobox::{Combobox, ComboboxHandle, ComboboxOptions, ComboboxText};
 use zenui::ui::listbox::{ListEntry, ListGroup, ListOption, Listbox, ListboxOptions};
 use zenui::ui::select::{Select, SelectHandle, SelectOptions};
 use zenui::ui::{
@@ -228,6 +230,41 @@ pub(crate) fn StatesPage() -> MountResult<MountPlan> {
                     />
                     <text class="text-xs text-muted">"Expanded rows, one disabled node and one selected leaf."</text>
                 </view>
+                <view class="flex-col gap-2 p-3 bg-surface border rounded-md">
+                    <text class="text-sm font-semibold">"Combobox and autocomplete"</text>
+                    <Combobox
+                        label="Fruit"
+                        value={ComboboxText::Uncontrolled(String::from("Apricot"))}
+                        selected={ListSelection::single("apricot")}
+                        items={fruit_items()}
+                        on_input={|_next: String| {}}
+                        on_select={|_key: Option<String>| {}}
+                        options={ComboboxOptions::new().placeholder("Pick a fruit")}
+                        handle={ComboboxHandle::new()}
+                    />
+                    <Combobox
+                        label="Disabled fruit"
+                        value={ComboboxText::Uncontrolled(String::from("Apricot"))}
+                        selected={ListSelection::single("apricot")}
+                        items={fruit_items()}
+                        on_input={|_next: String| {}}
+                        on_select={|_key: Option<String>| {}}
+                        options={ComboboxOptions::new().disabled(true)}
+                        handle={ComboboxHandle::new()}
+                    />
+                    <Autocomplete
+                        label="Fruit search"
+                        value={ComboboxText::Uncontrolled(String::from("Ap"))}
+                        items={fruit_items()}
+                        on_input={|_next: String| {}}
+                        on_select={|_key: String| {}}
+                        options={AutocompleteOptions::new()
+                            .placeholder("Search fruit")
+                            .open(true)
+                            .max_height(px(120.0))}
+                        handle={AutocompleteHandle::new()}
+                    />
+                </view>
             </view>
         </view>
     }
@@ -246,6 +283,15 @@ fn plan_items() -> Vec<ListEntry> {
         ListEntry::option(ListOption::new("free", "Free")),
         ListEntry::option(ListOption::new("pro", "Pro")),
         ListEntry::option(ListOption::new("enterprise", "Enterprise").disabled(true)),
+    ]
+}
+
+fn fruit_items() -> Vec<ListEntry> {
+    vec![
+        ListEntry::option(ListOption::new("apple", "Apple")),
+        ListEntry::option(ListOption::new("apricot", "Apricot")),
+        ListEntry::option(ListOption::new("banana", "Banana")),
+        ListEntry::option(ListOption::new("cherry", "Cherry")),
     ]
 }
 

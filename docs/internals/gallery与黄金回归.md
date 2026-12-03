@@ -15,7 +15,7 @@
 | feedback | status/alert 实时区域、toast 视觉栈、进度、loading 与空状态 |
 | display | 排版阶梯、token 色块、阴影/圆角卡片、17 个内建图标、图像 fit/对齐、边框/焦点环、绘制变换与组件层 `Label` |
 | data | 基础表格（吸顶表头、窗口化正文行、斑马纹、选中与禁用行）、table/row/cell 角色、数据列表、截断、数值与状态徽标；`ScrollView` 固定高度视口、覆盖式滚动条与裁剪 |
-| states | disabled、read-only、loading、invalid、选中/按下、Select 与单选/多选/禁用 listbox、`SegmentedControl`、`Toolbar` 与 `Pagination`、`Textarea` 的禁用/只读/无效行，以及 Calendar/DatePicker、Tree 的静态矩阵和 `ResizableSplit` 的水平分栏、`DragReorder` 的选中/禁用行；loading 是禁用动作与进度的组合，SDK 没有独立 loading 语义 |
+| states | disabled、read-only、loading、invalid、选中/按下、Select 与单选/多选/禁用 listbox、`SegmentedControl`、`Toolbar` 与 `Pagination`、`Textarea` 的禁用/只读/无效行，以及 Calendar/DatePicker、Tree、组合框与建议列表的静态矩阵和 `ResizableSplit` 的水平分栏、`DragReorder` 的选中/禁用行；loading 是禁用动作与进度的组合，SDK 没有独立 loading 语义 |
 | themes | 24 个颜色角色中的主要样本、文本角色与调色板控件 |
 | rtl | 逻辑对齐、行序与 `mirror-rtl` 方向性图标；矩阵同时渲染 LTR 与 RTL |
 | text-scale | `px` 与 `em` 的差异；矩阵同时渲染 100% 与 150% 文本缩放 |

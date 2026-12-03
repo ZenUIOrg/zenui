@@ -17,8 +17,10 @@
 #![doc(hidden)]
 
 mod action;
+pub mod autocomplete;
 mod calendar;
 mod checkbox;
+pub mod combobox;
 mod control;
 mod date_picker;
 mod dialog;
@@ -59,10 +61,18 @@ pub use action::{
     ActivateHandler, Button, ButtonOptions, ButtonSize, ButtonVariant, IconButton,
     IconButtonOptions, IconPosition, Link, LinkOptions, ToggleButton, ToggleHandler, TogglePressed,
 };
+pub use autocomplete::{
+    Autocomplete, AutocompleteHandle, AutocompleteOptions, AutocompleteSelectHandler,
+};
 pub use calendar::{
     Calendar, CalendarHandler, CalendarMonth, CalendarMonthHandler, CalendarOptions, CalendarValue,
 };
 pub use checkbox::{Checkbox, CheckboxValue};
+pub use combobox::{
+    Combobox, ComboboxExternal, ComboboxFilter, ComboboxHandle, ComboboxInputHandler,
+    ComboboxMatches, ComboboxMatchesSource, ComboboxOpen, ComboboxOpenChange, ComboboxOptions,
+    ComboboxSelectHandler, ComboboxText,
+};
 pub use control::{BoolChange, BoolProp, IndexChange, ToggleControlConfig};
 pub use date_picker::{
     DatePicker, DatePickerHandler, DatePickerOpen, DatePickerOpenChange, DatePickerOptions,

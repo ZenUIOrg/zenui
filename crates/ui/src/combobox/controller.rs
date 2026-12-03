@@ -1,0 +1,1276 @@
+//! combobox 适配器：可编辑输入、过滤视图与锚定 listbox 弹层的组合点。
+//!
+//! 文本编辑仍属于运行时的 `text-input` 编辑器；可见项、active 与已提交
+//! 选择分别属于过滤视图、C03 roving 与 C04 选择模型；打开/关闭阶段、
+//! dismiss 原因与焦点恢复属于 C05 的 `PopupStack`。适配器只把输入、行与
+//! 弹层事件翻译成这些行为事件，并在事件边界收敛受控文本、受控选择与受控
+//! 打开值。它不渲染，也不读取几何。
+
+use std::cell::{Cell, RefCell};
+use std::collections::HashMap;
+use std::rc::{Rc, Weak};
+
+use zenui_behavior::kernel::{BehaviorHost, BehaviorKey, Command, HostClock};
+use zenui_behavior::popup::{
+    DismissReason, FocusRestore, PopupChange, PopupConfig, PopupEvent, PopupId, PopupOwnership,
+    PopupStack, PopupUpdate,
+};
+use zenui_behavior::roving::{
+    RovingAxis, RovingBehavior, RovingConfig, RovingDirection, RovingEvent, RovingItem,
+};
+use zenui_behavior::selection::{
+    SelectionEvent, SelectionItem, SelectionMode, SelectionModel, SelectionMove, SelectionOutcome,
+};
+use zenui_runtime::{
+    ChangeEvent, ClickEvent, ElementRef, InputEvent, Key, KeyEvent, Memo, MountError, Read, Signal,
+    Typeahead, element_ref, memo, mount_cx, signal,
+};
+use zenui_style::Length;
+use zenui_view::{ChangeSubject, Modifiers};
+
+use super::options::{
+    ComboboxFilter, ComboboxInputHandler, ComboboxMatches, ComboboxOpen, ComboboxOpenChange,
+    ComboboxOptions, ComboboxSelectHandler,
+};
+use crate::field::FieldContext;
+use crate::listbox::controller::{Built, OptionSlot, RenderEntry, build};
+use crate::listbox::{ListEntry, ListSelection};
+
+/// 弹层栈里的两个命令目标。
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum Zone {
+    /// 输入框；关闭时的焦点恢复目标。
+    Input,
+    /// 弹层列表。
+    Panel,
+}
+
+/// 一次提交把文本当作自由值还是选项选择。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum CommitPolicy {
+    /// 组合框：提交改变选择键，文本随已提交选择收敛。
+    Selection,
+    /// 自动完成：提交只把建议标签写回文本，不维护选择。
+    Text,
+}
+
+/// 过滤后的可见项。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Visible {
+    /// 可见选项的原始下标，按项顺序排列。
+    pub(crate) options: Vec<usize>,
+    /// 与 [`RenderEntry`] 对齐的呈现可见性；空分组与孤立分隔线被隐藏。
+    pub(crate) entries: Vec<bool>,
+    /// 外部过滤正在等待当前查询的结果；此时没有可见项。
+    pub(crate) pending: bool,
+}
+
+/// 渲染读取的轻量视图；只在小字段上建立响应式依赖。
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct ComboboxView {
+    pub(crate) active: Option<usize>,
+    pub(crate) selected: Vec<bool>,
+}
+
+impl ComboboxView {
+    pub(crate) fn is_selected(&self, index: usize) -> bool {
+        self.selected.get(index).copied().unwrap_or(false)
+    }
+}
+
+/// 组合框实例的组合根。
+pub(crate) struct ComboboxInner {
+    pub(crate) input: ElementRef,
+    pub(crate) panel: ElementRef,
+    pub(crate) options: Vec<OptionSlot>,
+    pub(crate) render: Vec<RenderEntry>,
+    pub(crate) refs: Vec<ElementRef>,
+    pub(crate) view: Signal<ComboboxView>,
+    pub(crate) visible: Memo<Visible>,
+    pub(crate) open: Signal<bool>,
+    pub(crate) label: Read<String>,
+    pub(crate) list_label: Read<String>,
+    pub(crate) empty_text: Read<String>,
+    pub(crate) loading_text: Read<String>,
+    pub(crate) loading: crate::control::BoolProp,
+    pub(crate) clearable: bool,
+    pub(crate) direction: RovingDirection,
+    pub(crate) access_key: Option<char>,
+    pub(crate) policy: CommitPolicy,
+    pub(crate) max_height: Length,
+    snapshot: RefCell<ComboboxView>,
+    visible_snapshot: RefCell<Visible>,
+    model: RefCell<SelectionModel<String>>,
+    host: RefCell<BehaviorHost<Command<usize>, HostClock>>,
+    key: BehaviorKey<RovingBehavior<usize>>,
+    key_index: HashMap<String, usize>,
+    pub(crate) text: Signal<String>,
+    /// 用户输入形成的过滤查询；与显示文本分开，已提交标签不是查询。
+    query: Signal<String>,
+    text_controlled: bool,
+    selection_source: ListSelection,
+    on_input: ComboboxInputHandler,
+    on_select: ComboboxSelectHandler,
+    allow_custom: bool,
+    min_length: usize,
+    page_size: usize,
+    stack: RefCell<PopupStack<Zone>>,
+    id: PopupId,
+    open_source: ComboboxOpen,
+    open_snapshot: Cell<bool>,
+    /// 挂载期初始打开：弹层栈需要同步阶段，但信号写入只在 Setup 之外允许。
+    initializing: Cell<bool>,
+    suppress_reopen: Cell<bool>,
+    on_open_change: Option<ComboboxOpenChange>,
+    disabled_read: Read<bool>,
+    read_only_read: Read<bool>,
+}
+
+/// 句柄槽：公开句柄只持有弱引用，卸载后所有方法静默无操作。
+pub(crate) type HandleSlot = Rc<RefCell<Option<Weak<ComboboxInner>>>>;
+
+/// 对已绑定实例运行一次只读操作。
+pub(crate) fn with_inner<R>(slot: &HandleSlot, run: impl FnOnce(&ComboboxInner) -> R) -> Option<R> {
+    let inner = slot.borrow().as_ref().and_then(Weak::upgrade)?;
+    Some(run(&inner))
+}
+
+/// 外点关闭；自动完成句柄与组合框句柄共用同一条弹层路径。
+pub(crate) fn handle_outside_press(slot: &HandleSlot) {
+    with_inner(slot, |inner| {
+        inner.dispatch(PopupEvent::OutsidePress { hit: None }, true);
+    });
+}
+
+/// 焦点离开关闭。
+pub(crate) fn handle_focus_left(slot: &HandleSlot) {
+    with_inner(slot, |inner| {
+        inner.dispatch(PopupEvent::FocusChanged { to: None }, true);
+    });
+}
+
+/// 锚点可见性同步。
+pub(crate) fn handle_anchor_visibility(slot: &HandleSlot, visible: bool) {
+    with_inner(slot, |inner| {
+        let id = inner.id;
+        inner.dispatch(PopupEvent::AnchorVisibility { id, visible }, true);
+    });
+}
+
+/// 窗口隐藏。
+pub(crate) fn handle_window_hidden(slot: &HandleSlot) {
+    with_inner(slot, |inner| {
+        inner.dispatch(PopupEvent::WindowHidden, true);
+    });
+}
+
+/// 窗口关闭。
+pub(crate) fn handle_window_closed(slot: &HandleSlot) {
+    with_inner(slot, |inner| {
+        inner.dispatch(PopupEvent::WindowClosed, true);
+    });
+}
+
+fn dedupe(keys: Vec<String>) -> Vec<String> {
+    let mut seen = std::collections::HashSet::new();
+    keys.into_iter()
+        .filter(|key| seen.insert(key.clone()))
+        .collect()
+}
+
+/// 由文本、过滤模式与外部结果计算可见项。
+fn compute_visible(
+    text: String,
+    filter: &ComboboxFilter,
+    min_length: usize,
+    slots: &[OptionSlot],
+    render: &[RenderEntry],
+    matches: Option<&ComboboxMatches>,
+) -> Visible {
+    let eligible = text.chars().count() >= min_length;
+    let query = if eligible { text.as_str() } else { "" };
+    let mut matched = vec![false; slots.len()];
+    let mut pending = false;
+    if query.is_empty() {
+        matched.fill(true);
+    } else {
+        match filter {
+            ComboboxFilter::Prefix | ComboboxFilter::Contains => {
+                let needle = query.to_lowercase();
+                let prefix = matches!(filter, ComboboxFilter::Prefix);
+                for (index, slot) in slots.iter().enumerate() {
+                    let label = slot.label.to_lowercase();
+                    matched[index] = if prefix {
+                        label.starts_with(&needle)
+                    } else {
+                        label.contains(&needle)
+                    };
+                }
+            }
+            ComboboxFilter::None => matched.fill(true),
+            ComboboxFilter::External(_) => match matches {
+                Some(matches) if matches.query() == query => {
+                    let selected: std::collections::HashSet<&str> =
+                        matches.keys().iter().map(String::as_str).collect();
+                    for (index, slot) in slots.iter().enumerate() {
+                        matched[index] = selected.contains(slot.key.as_str());
+                    }
+                }
+                // 结果未就绪或属于旧查询：把当前查询视为等待中，迟到的结果
+                // 不会覆盖新查询。
+                _ => pending = true,
+            },
+        }
+    }
+    let options: Vec<usize> = matched
+        .iter()
+        .enumerate()
+        .filter_map(|(index, visible)| visible.then_some(index))
+        .collect();
+    let mut entries = vec![false; render.len()];
+    for (position, entry) in render.iter().enumerate() {
+        match entry {
+            RenderEntry::Option(index) => entries[position] = matched[*index],
+            RenderEntry::GroupLabel(_) => {
+                // 组标签只在组内至少有一个可见选项时出现；组内选项连续，
+                // 遇到下一个非选项条目即结束。
+                let mut any = false;
+                for entry in &render[position + 1..] {
+                    match entry {
+                        RenderEntry::Option(index) => any |= matched[*index],
+                        RenderEntry::GroupLabel(_) | RenderEntry::Separator => break,
+                    }
+                }
+                entries[position] = any;
+            }
+            RenderEntry::Separator => {
+                let visible = |entry: &RenderEntry| matches!(entry, RenderEntry::Option(index) if matched[*index]);
+                entries[position] = render[..position].iter().any(visible)
+                    && render[position + 1..].iter().any(visible);
+            }
+        }
+    }
+    Visible {
+        options,
+        entries,
+        pending,
+    }
+}
+
+fn items_for(visible: &Visible, slots: &[OptionSlot]) -> Vec<SelectionItem<String>> {
+    visible
+        .options
+        .iter()
+        .map(|index| {
+            let slot = &slots[*index];
+            SelectionItem::with_disabled(slot.key.clone(), slot.disabled)
+        })
+        .collect()
+}
+
+fn roving_items(visible: &Visible, slots: &[OptionSlot]) -> Vec<RovingItem<usize>> {
+    visible
+        .options
+        .iter()
+        .map(|index| {
+            let slot = &slots[*index];
+            RovingItem::with_disabled(*index, slot.label.clone(), slot.disabled)
+        })
+        .collect()
+}
+
+fn selection_flags(model: &SelectionModel<String>, slots: &[OptionSlot]) -> Vec<bool> {
+    slots
+        .iter()
+        .map(|slot| model.is_selected(&slot.key))
+        .collect()
+}
+
+/// 首选 active：已提交选择仍可见时沿用它，否则取第一个启用可见项。
+fn resolve_active(
+    model: &SelectionModel<String>,
+    visible: &Visible,
+    slots: &[OptionSlot],
+) -> Option<usize> {
+    let selected = model.selected().first().and_then(|key| {
+        visible
+            .options
+            .iter()
+            .copied()
+            .find(|index| &slots[*index].key == key && !slots[*index].disabled)
+    });
+    selected.or_else(|| {
+        visible
+            .options
+            .iter()
+            .copied()
+            .find(|index| !slots[*index].disabled)
+    })
+}
+
+/// 构建组合框实例。
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn mount(
+    entries: Vec<ListEntry>,
+    text: Signal<String>,
+    text_controlled: bool,
+    selected: ListSelection,
+    on_input: ComboboxInputHandler,
+    on_select: ComboboxSelectHandler,
+    options: ComboboxOptions,
+    policy: CommitPolicy,
+    label: Read<String>,
+    context: &FieldContext,
+    handle: &HandleSlot,
+) -> Result<Rc<ComboboxInner>, MountError> {
+    let Built {
+        options: slots,
+        render,
+        keys,
+    } = build(&entries)?;
+    let initial = dedupe(selected.initial());
+    if initial.len() > 1 {
+        return Err(MountError::Setup(
+            "a combobox accepts at most one selected key",
+        ));
+    }
+    if options
+        .access_key
+        .is_some_and(|character| character.is_whitespace())
+    {
+        return Err(MountError::Setup(
+            "a combobox access key must not be whitespace",
+        ));
+    }
+    let list_label = options.list_label.clone().unwrap_or_else(|| {
+        let trigger = label
+            .clone()
+            .read_once()
+            .unwrap_or_else(|_| String::from("Options"));
+        Read::Static(format!("{trigger} options"))
+    });
+    let filter = options.filter.clone();
+    let min_length = options.min_length;
+    let filter_slots = slots.clone();
+    let filter_render = render.clone();
+    // 查询从空开始：非受控组合框的初始文本可能是已提交标签，不应把列表
+    // 过滤成只有它自己。自动完成的自由文本从挂载起就是查询。
+    let initial_text = text.get();
+    let initial_label = initial
+        .first()
+        .and_then(|key| keys.get(key))
+        .map(|index| slots[*index].label.clone());
+    let initial_query = if policy == CommitPolicy::Text {
+        initial_text.clone()
+    } else if initial_text.is_empty() || Some(&initial_text) == initial_label.as_ref() {
+        String::new()
+    } else {
+        initial_text
+    };
+    let query = signal(initial_query);
+    // 外部过滤的最近一次有效结果：迟到结果不覆盖它，新查询在结果就绪前
+    // 保持等待状态。
+    let accepted = RefCell::new(None::<ComboboxMatches>);
+    let visible = memo(move || {
+        let current_text = query.get();
+        let matches = match &filter {
+            ComboboxFilter::External(external) => {
+                let current = external.matches().current();
+                match current {
+                    Some(matches) => {
+                        if matches.query() == current_text {
+                            *accepted.borrow_mut() = Some(matches.clone());
+                        }
+                    }
+                    None => *accepted.borrow_mut() = None,
+                }
+                accepted.borrow().clone()
+            }
+            _ => None,
+        };
+        compute_visible(
+            current_text,
+            &filter,
+            min_length,
+            &filter_slots,
+            &filter_render,
+            matches.as_ref(),
+        )
+    });
+    let initial_visible = visible.get();
+    let mut model = if selected.controlled().is_some() {
+        SelectionModel::controlled(SelectionMode::Single)
+    } else {
+        SelectionModel::new(SelectionMode::Single)
+    };
+    model.set_items(items_for(&initial_visible, &slots));
+    let outcome = model.set_selected(initial);
+    if outcome.outcome() == SelectionOutcome::Unsupported {
+        return Err(MountError::Setup(
+            "a combobox accepts at most one selected key",
+        ));
+    }
+    let active = resolve_active(&model, &initial_visible, &slots);
+    if let Some(index) = active {
+        model.set_active(slots[index].key.clone());
+    } else {
+        model.clear_active();
+    }
+    let active_position = active.and_then(|index| {
+        initial_visible
+            .options
+            .iter()
+            .position(|candidate| *candidate == index)
+    });
+    let behavior = RovingBehavior::new(
+        RovingConfig {
+            preferred: active_position,
+            wrap: options.wrap,
+            typeahead_timeout: Typeahead::DEFAULT_TIMEOUT,
+            ..RovingConfig::with_axis(RovingAxis::Vertical)
+        },
+        roving_items(&initial_visible, &slots),
+    );
+    let mut cx = mount_cx()?;
+    let mut host = BehaviorHost::mount(&mut cx, HostClock::new())?;
+    let key = host
+        .start(behavior)
+        .map_err(|_| MountError::Setup("combobox behavior host is stopped or exhausted"))?;
+    if let Some(position) = active_position {
+        let _ = host.dispatch(&key, RovingEvent::Focus(position));
+    }
+    let captured = ComboboxView {
+        active,
+        selected: selection_flags(&model, &slots),
+    };
+    let view = signal(captured.clone());
+    let refs = slots.iter().map(|_| element_ref()).collect();
+    let input = context.control();
+    let panel = element_ref();
+    let mut stack = PopupStack::new();
+    let ownership = if options.open.controlled().is_some() {
+        PopupOwnership::Controlled
+    } else {
+        PopupOwnership::Uncontrolled
+    };
+    let id = stack
+        .register(
+            PopupConfig::new(Zone::Panel)
+                .with_trigger(Zone::Input)
+                .with_ownership(ownership)
+                .with_focus_restore(FocusRestore::Trigger),
+        )
+        .map_err(|_| MountError::Setup("the combobox popup registration is exhausted"))?;
+    let initial_open = options.open.initial();
+    let open = signal(initial_open);
+    let inner = Rc::new(ComboboxInner {
+        input,
+        panel,
+        options: slots,
+        render,
+        refs,
+        view,
+        visible,
+        open,
+        label: label.clone(),
+        list_label,
+        empty_text: options.empty_text.clone(),
+        loading_text: options.loading_text.clone(),
+        loading: options.loading.clone(),
+        clearable: options.clearable,
+        direction: options.direction,
+        access_key: options.access_key,
+        policy,
+        max_height: options.max_height,
+        snapshot: RefCell::new(captured),
+        visible_snapshot: RefCell::new(initial_visible),
+        model: RefCell::new(model),
+        host: RefCell::new(host),
+        key,
+        key_index: keys,
+        text,
+        query,
+        text_controlled,
+        selection_source: selected,
+        on_input,
+        on_select,
+        allow_custom: options.allow_custom_value,
+        min_length,
+        page_size: options.page_size.max(1),
+        stack: RefCell::new(stack),
+        id,
+        open_source: options.open,
+        open_snapshot: Cell::new(initial_open),
+        initializing: Cell::new(true),
+        suppress_reopen: Cell::new(false),
+        on_open_change: options.on_open_change,
+        disabled_read: context.disabled(),
+        read_only_read: context.read_only(),
+    });
+    *handle.borrow_mut() = Some(Rc::downgrade(&inner));
+    if initial_open {
+        inner.dispatch_set_open(true);
+    }
+    inner.initializing.set(false);
+    Ok(inner)
+}
+
+/// 支撑身份或几何已经失效的关闭原因；它们强制关闭且不等待父级同步。
+fn lifecycle_close(reason: DismissReason) -> bool {
+    matches!(
+        reason,
+        DismissReason::TriggerUnmounted
+            | DismissReason::WindowClosed
+            | DismissReason::WindowHidden
+            | DismissReason::AnchorLost
+            | DismissReason::AnchorHidden
+    )
+}
+
+/// 用户取消语义的关闭来源；组合框据此恢复未提交文本。
+fn cancels_text(reason: DismissReason) -> bool {
+    matches!(
+        reason,
+        DismissReason::Escape | DismissReason::OutsidePress | DismissReason::FocusLost
+    )
+}
+
+impl ComboboxInner {
+    pub(crate) fn is_disabled(&self) -> bool {
+        self.disabled_read.clone().read_once().unwrap_or(true)
+    }
+
+    pub(crate) fn is_read_only(&self) -> bool {
+        self.read_only_read.clone().read_once().unwrap_or(true)
+    }
+
+    pub(crate) fn read_only_read(&self) -> Read<bool> {
+        self.read_only_read.clone()
+    }
+
+    pub(crate) fn disabled_read(&self) -> Read<bool> {
+        self.disabled_read.clone()
+    }
+
+    pub(crate) fn text_value(&self) -> String {
+        self.text.get()
+    }
+
+    pub(crate) fn selected_keys(&self) -> Vec<String> {
+        self.model.borrow().selected().to_vec()
+    }
+
+    fn active_index(&self) -> Option<usize> {
+        let model = self.model.borrow();
+        model
+            .active()
+            .and_then(|key| self.key_index.get(key).copied())
+    }
+
+    fn selected_label(&self) -> Option<String> {
+        let model = self.model.borrow();
+        model.selected().first().and_then(|key| {
+            self.key_index
+                .get(key)
+                .map(|index| self.options[*index].label.clone())
+        })
+    }
+
+    fn refresh(&self) {
+        let model = self.model.borrow();
+        let next = ComboboxView {
+            active: model
+                .active()
+                .and_then(|key| self.key_index.get(key).copied()),
+            selected: selection_flags(&model, &self.options),
+        };
+        drop(model);
+        let mut snapshot = self.snapshot.borrow_mut();
+        if *snapshot != next {
+            *snapshot = next.clone();
+            self.view.set(next);
+        }
+    }
+
+    /// 把模型、roving 与渲染视图同步到当前过滤结果；返回是否有变化。
+    fn sync_visible(&self) -> bool {
+        let next = self.visible.get();
+        if *self.visible_snapshot.borrow() == next {
+            return false;
+        }
+        {
+            let mut model = self.model.borrow_mut();
+            model.set_items(items_for(&next, &self.options));
+            let desired = resolve_active(&model, &next, &self.options);
+            match desired {
+                Some(index) => {
+                    model.set_active(self.options[index].key.clone());
+                }
+                None => model.clear_active(),
+            }
+        }
+        let position = self.active_index().and_then(|index| {
+            next.options
+                .iter()
+                .position(|candidate| *candidate == index)
+        });
+        {
+            let mut host = self.host.borrow_mut();
+            let items = roving_items(&next, &self.options);
+            let _ = host.dispatch(&self.key, RovingEvent::ItemsChanged(items));
+            if let Some(position) = position {
+                let _ = host.dispatch(&self.key, RovingEvent::Focus(position));
+            }
+        }
+        *self.visible_snapshot.borrow_mut() = next;
+        self.refresh();
+        true
+    }
+
+    /// 把 active 行显露出来，并让输入框的 active descendant 指向它。
+    fn reveal_active(&self) {
+        if !self.is_open() {
+            return;
+        }
+        match self.active_index() {
+            Some(index) => {
+                if let Some(reference) = self.refs.get(index) {
+                    let _ = reference.scroll_into_view();
+                    let _ = self.input.set_active_descendant(*reference);
+                }
+            }
+            None => {
+                let _ = self.input.clear_active_descendant();
+            }
+        }
+    }
+
+    pub(crate) fn is_open(&self) -> bool {
+        self.open_snapshot.get()
+    }
+
+    fn notify_change(&self, open: bool) {
+        if let Some(handler) = &self.on_open_change {
+            handler.call(open);
+        }
+    }
+
+    fn dispatch(&self, event: PopupEvent, notify: bool) {
+        let update = self.stack.borrow_mut().apply(event);
+        self.apply(update, notify);
+    }
+
+    fn dispatch_set_open(&self, open: bool) {
+        let id = self.id;
+        self.dispatch(PopupEvent::SetOpen { id, open }, false);
+    }
+
+    fn apply(&self, update: PopupUpdate<Zone>, notify: bool) {
+        if update.is_empty() {
+            return;
+        }
+        let (commands, changes) = update.into_parts();
+        let open = self.stack.borrow().is_open(self.id);
+        if self.open_snapshot.replace(open) != open {
+            self.open.set(open);
+        }
+        for command in commands {
+            if let Command::Focus(Zone::Input) = command {
+                let _ = self.input.focus();
+            }
+        }
+        for change in changes {
+            match change {
+                PopupChange::Opened { .. } => {
+                    if notify && self.open_source.controlled().is_none() {
+                        self.notify_change(true);
+                    }
+                    if !self.initializing.get() {
+                        // 初始查询在挂载期已由文本与选择派生；Setup 阶段不写
+                        // 信号。
+                        self.adopt_text_query();
+                    }
+                    self.sync_visible();
+                    self.reveal_active();
+                }
+                PopupChange::Closed { reason, .. } => {
+                    let lifecycle = lifecycle_close(reason);
+                    if lifecycle {
+                        self.suppress_reopen.set(true);
+                    }
+                    if notify && (self.open_source.controlled().is_none() || lifecycle) {
+                        self.notify_change(false);
+                    }
+                    let _ = self.input.clear_active_descendant();
+                    if cancels_text(reason) {
+                        self.cancel_pending();
+                    }
+                }
+                PopupChange::OpenRequested { .. } => {
+                    self.notify_change(true);
+                    self.sync_open();
+                }
+                PopupChange::DismissRequested { .. } => {
+                    self.notify_change(false);
+                    self.sync_open();
+                }
+                _ => {}
+            }
+        }
+    }
+
+    fn sync_open(&self) {
+        let Some(signal) = self.open_source.controlled() else {
+            return;
+        };
+        let desired = signal.get();
+        if self.suppress_reopen.get() {
+            if !desired {
+                self.suppress_reopen.set(false);
+            }
+            return;
+        }
+        if desired != self.is_open() {
+            self.dispatch_set_open(desired);
+        }
+    }
+
+    pub(crate) fn request_open(&self, open: bool) {
+        if self.is_disabled() {
+            return;
+        }
+        if open {
+            self.suppress_reopen.set(false);
+        }
+        if open && !self.is_open() && self.open_source.controlled().is_some() {
+            self.notify_change(true);
+            self.sync_open();
+            return;
+        }
+        self.sync_open();
+        if open == self.is_open() {
+            return;
+        }
+        let id = self.id;
+        if open {
+            self.dispatch(PopupEvent::RequestOpen { id }, true);
+        } else {
+            self.dispatch(PopupEvent::RequestClose { id }, true);
+        }
+    }
+
+    pub(crate) fn toggle(&self) {
+        if self.is_open() {
+            self.cancel_pending();
+        }
+        self.request_open(!self.is_open());
+    }
+
+    fn sync_controlled_selection(&self) {
+        let Some(signal) = self.selection_source.controlled() else {
+            return;
+        };
+        let update = self.model.borrow_mut().set_selected(signal.get());
+        if update.changed() {
+            self.refresh();
+        }
+    }
+
+    /// 文本提案：非受控模式先写本地信号，受控模式只通知应用。
+    fn propose_text(&self, next: String) {
+        if !self.text_controlled {
+            self.text.set(next.clone());
+        }
+        self.on_input.call(next);
+    }
+
+    fn propose_text_if_changed(&self, next: String) {
+        if self.text.get() != next {
+            self.propose_text(next);
+        }
+    }
+
+    /// 打开时把程序化写入的自由文本当作查询；已提交标签仍从空查询开始。
+    fn adopt_text_query(&self) {
+        let text = self.text.get();
+        if text.is_empty() {
+            return;
+        }
+        let committed = self.selected_label();
+        if self.policy == CommitPolicy::Text || committed.as_deref() != Some(text.as_str()) {
+            self.query.set(text);
+        }
+    }
+
+    /// 取消未提交文本：只影响不允许自定义值且不是自动完成的组合框。
+    fn cancel_pending(&self) {
+        if self.policy != CommitPolicy::Selection || self.allow_custom || self.is_read_only() {
+            return;
+        }
+        let label = self.selected_label().unwrap_or_default();
+        self.query.set(String::new());
+        self.propose_text_if_changed(label);
+    }
+
+    /// 输入框上的本地编辑；过滤与自动打开都发生在编辑提交之后。
+    pub(crate) fn handle_input(&self, event: &mut InputEvent) {
+        let next = event.value().to_owned();
+        if !self.text_controlled {
+            self.text.set(next.clone());
+        }
+        self.on_input.call(next.clone());
+        if self.is_disabled() || self.is_read_only() {
+            return;
+        }
+        // 受控文本以应用写回的值为准；被拒绝的本地编辑不成为查询。
+        let query = if self.text_controlled {
+            self.text.get()
+        } else {
+            next
+        };
+        self.query.set(query.clone());
+        self.sync_visible();
+        if query.chars().count() < self.min_length {
+            return;
+        }
+        if !self.is_open() {
+            self.request_open(true);
+        }
+    }
+
+    pub(crate) fn input_click(&self, event: &mut ClickEvent) {
+        event.consume();
+        if self.is_disabled() {
+            return;
+        }
+        self.sync_open();
+        if !self.is_open() {
+            self.request_open(true);
+        }
+    }
+
+    pub(crate) fn input_change(&self, event: &mut ChangeEvent) {
+        if event.subject() != ChangeSubject::Expanded {
+            return;
+        }
+        event.consume();
+        if self.is_disabled() {
+            return;
+        }
+        let proposed = event.proposed();
+        self.sync_open();
+        if proposed != self.is_open() {
+            if !proposed {
+                self.cancel_pending();
+            }
+            self.request_open(proposed);
+        }
+    }
+
+    pub(crate) fn input_key(&self, event: &mut KeyEvent) {
+        if self.is_disabled() {
+            return;
+        }
+        let modifiers = event.modifiers();
+        let repeat = event.repeat();
+        if modifiers.control() || modifiers.meta() {
+            return;
+        }
+        if modifiers.alt() {
+            match event.key() {
+                Key::ArrowDown => {
+                    event.consume();
+                    if !self.is_open() {
+                        self.request_open(true);
+                    }
+                }
+                Key::ArrowUp => {
+                    event.consume();
+                    if self.is_open() {
+                        self.cancel_pending();
+                        self.request_open(false);
+                    }
+                }
+                _ => {}
+            }
+            return;
+        }
+        match event.key() {
+            Key::ArrowDown => {
+                event.consume();
+                if self.is_open() {
+                    self.move_active(SelectionMove::Next, 1);
+                } else {
+                    self.request_open(true);
+                }
+            }
+            Key::ArrowUp => {
+                event.consume();
+                if self.is_open() {
+                    self.move_active(SelectionMove::Previous, 1);
+                } else {
+                    let had_selection = !self.model.borrow().selected().is_empty();
+                    self.request_open(true);
+                    if self.is_open() {
+                        // 关闭状态下 ArrowUp 打开弹层：有已提交选择时停在它
+                        // 前面，否则从末尾开始浏览。
+                        if had_selection {
+                            self.move_active(SelectionMove::Previous, 1);
+                        } else {
+                            self.move_active(SelectionMove::Last, 1);
+                        }
+                    }
+                }
+            }
+            Key::Home | Key::End if self.is_open() => {
+                event.consume();
+                if !repeat {
+                    let motion = if event.key() == Key::Home {
+                        SelectionMove::First
+                    } else {
+                        SelectionMove::Last
+                    };
+                    self.move_active(motion, 1);
+                }
+            }
+            Key::PageUp | Key::PageDown if self.is_open() => {
+                event.consume();
+                if !repeat {
+                    let motion = if event.key() == Key::PageUp {
+                        SelectionMove::Previous
+                    } else {
+                        SelectionMove::Next
+                    };
+                    self.move_active(motion, self.page_size);
+                }
+            }
+            Key::Enter if self.is_open() => {
+                event.consume();
+                if !repeat {
+                    self.commit_active();
+                }
+            }
+            Key::Escape if self.is_open() => {
+                event.consume();
+                if !repeat {
+                    self.dispatch(PopupEvent::Escape, true);
+                }
+            }
+            Key::Tab if self.is_open() => {
+                self.dispatch(PopupEvent::FocusChanged { to: None }, true);
+            }
+            _ => {}
+        }
+    }
+
+    fn move_active(&self, motion: SelectionMove, steps: usize) {
+        if self.is_disabled() {
+            return;
+        }
+        self.sync_visible();
+        let key = match motion {
+            SelectionMove::Next => Key::ArrowDown,
+            SelectionMove::Previous => Key::ArrowUp,
+            SelectionMove::First => Key::Home,
+            SelectionMove::Last => Key::End,
+            _ => return,
+        };
+        let mut target = None;
+        {
+            let mut host = self.host.borrow_mut();
+            for _ in 0..steps {
+                let report = host.dispatch(&self.key, RovingEvent::Key(key));
+                for command in report.into_commands() {
+                    if let Command::Focus(index) = command {
+                        target = Some(index);
+                    }
+                }
+            }
+        }
+        let Some(index) = target else {
+            return;
+        };
+        let Some(slot) = self.options.get(index) else {
+            return;
+        };
+        self.model.borrow_mut().set_active(slot.key.clone());
+        self.refresh();
+        self.reveal_active();
+    }
+
+    pub(crate) fn row_focus(&self, index: usize) {
+        let visible = self.visible.get();
+        if !visible.options.contains(&index) {
+            return;
+        }
+        let Some(slot) = self.options.get(index) else {
+            return;
+        };
+        if slot.disabled {
+            return;
+        }
+        if let Some(position) = visible
+            .options
+            .iter()
+            .position(|candidate| *candidate == index)
+        {
+            let _ = self
+                .host
+                .borrow_mut()
+                .dispatch(&self.key, RovingEvent::Focus(position));
+        }
+        self.model.borrow_mut().set_active(slot.key.clone());
+        self.refresh();
+    }
+
+    pub(crate) fn row_click(&self, event: &mut ClickEvent, index: usize) {
+        event.consume();
+        if self.is_disabled() || self.is_read_only() {
+            return;
+        }
+        self.sync_visible();
+        if !self.visible.get().options.contains(&index) {
+            return;
+        }
+        self.commit_index(index);
+    }
+
+    pub(crate) fn row_change(&self, event: &mut ChangeEvent, index: usize) {
+        event.consume();
+        if self.is_disabled() || self.is_read_only() {
+            return;
+        }
+        if event.proposed() {
+            self.sync_visible();
+            if self.visible.get().options.contains(&index) {
+                self.commit_index(index);
+            }
+        } else {
+            self.clear_selection(true);
+        }
+    }
+
+    fn commit_index(&self, index: usize) {
+        let Some(slot) = self.options.get(index) else {
+            return;
+        };
+        if slot.disabled {
+            return;
+        }
+        match self.policy {
+            CommitPolicy::Selection => {
+                let key = slot.key.clone();
+                let update = self.model.borrow_mut().apply(SelectionEvent::Keyboard {
+                    key: key.clone(),
+                    modifiers: Modifiers::new(false, false, false, false),
+                });
+                self.refresh();
+                if update.selection_changed() {
+                    self.on_select.call(Some(key));
+                    self.sync_controlled_selection();
+                    self.refresh();
+                }
+                let label = self.selected_label().unwrap_or_else(|| slot.label.clone());
+                self.query.set(String::new());
+                self.propose_text_if_changed(label);
+                self.request_open(false);
+            }
+            CommitPolicy::Text => {
+                self.query.set(String::new());
+                self.propose_text_if_changed(slot.label.clone());
+                self.on_select.call(Some(slot.key.clone()));
+                self.request_open(false);
+            }
+        }
+    }
+
+    fn commit_active(&self) {
+        if self.is_disabled() || self.is_read_only() {
+            return;
+        }
+        self.sync_visible();
+        if let Some(index) = self.active_index() {
+            self.commit_index(index);
+            return;
+        }
+        match self.policy {
+            CommitPolicy::Selection if self.allow_custom => {
+                self.clear_selection(true);
+                self.request_open(false);
+            }
+            CommitPolicy::Selection => {
+                self.cancel_pending();
+                self.request_open(false);
+            }
+            CommitPolicy::Text => {
+                self.request_open(false);
+            }
+        }
+    }
+
+    fn clear_selection(&self, notify: bool) {
+        if self.is_disabled() || self.is_read_only() {
+            return;
+        }
+        self.sync_controlled_selection();
+        let had = !self.model.borrow().selected().is_empty();
+        if !had {
+            return;
+        }
+        self.model.borrow_mut().clear();
+        self.refresh();
+        if notify {
+            self.on_select.call(None);
+        }
+        self.sync_controlled_selection();
+        self.refresh();
+    }
+
+    /// 清空按钮：同时清空文本与选择，不改变打开值。
+    pub(crate) fn clear(&self) {
+        if self.is_disabled() || self.is_read_only() {
+            return;
+        }
+        self.clear_selection(true);
+        self.query.set(String::new());
+        self.propose_text_if_changed(String::new());
+        let _ = self.input.focus();
+    }
+
+    pub(crate) fn can_clear(&self) -> bool {
+        self.clearable
+            && !self.is_disabled()
+            && !self.is_read_only()
+            && (!self.text.get().is_empty() || self.view.get().selected.iter().any(|flag| *flag))
+    }
+
+    pub(crate) fn row_visibility(&self, entry: usize) -> Read<bool> {
+        let visible = self.visible;
+        Read::from(memo(move || {
+            visible.get().entries.get(entry).copied().unwrap_or(false)
+        }))
+    }
+}
+
+/// 组合框句柄：把宿主拥有的 dismiss 路由与查询接到已挂载实例。
+#[derive(Clone, Default)]
+pub struct ComboboxHandle {
+    slot: HandleSlot,
+}
+
+impl ComboboxHandle {
+    /// 创建未绑定句柄；组件挂载时绑定。
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub(crate) fn slot(&self) -> &HandleSlot {
+        &self.slot
+    }
+
+    /// 程序化打开；受控打开值仍以父级 signal 为准。
+    pub fn open(&self) {
+        with_inner(&self.slot, |inner| inner.request_open(true));
+    }
+
+    /// 程序化关闭；受控打开值仍以父级 signal 为准。
+    pub fn close(&self) {
+        with_inner(&self.slot, |inner| inner.request_open(false));
+    }
+
+    /// 弹层是否已提交为打开。
+    pub fn is_open(&self) -> bool {
+        with_inner(&self.slot, ComboboxInner::is_open).unwrap_or(false)
+    }
+
+    /// 指针按下落在输入框与弹层之外。
+    pub fn outside_press(&self) {
+        with_inner(&self.slot, |inner| {
+            inner.dispatch(PopupEvent::OutsidePress { hit: None }, true);
+        });
+    }
+
+    /// 焦点移动到输入框与弹层之外。
+    pub fn focus_left(&self) {
+        with_inner(&self.slot, |inner| {
+            inner.dispatch(PopupEvent::FocusChanged { to: None }, true);
+        });
+    }
+
+    /// 锚点在已提交场景里的可见性；`false` 按锚点隐藏关闭。
+    pub fn anchor_visibility(&self, visible: bool) {
+        with_inner(&self.slot, |inner| {
+            let id = inner.id;
+            inner.dispatch(PopupEvent::AnchorVisibility { id, visible }, true);
+        });
+    }
+
+    /// 窗口隐藏：生命周期原因强制关闭，受控值不会把它重新打开。
+    pub fn window_hidden(&self) {
+        with_inner(&self.slot, |inner| {
+            inner.dispatch(PopupEvent::WindowHidden, true);
+        });
+    }
+
+    /// 窗口关闭：生命周期原因强制关闭。
+    pub fn window_closed(&self) {
+        with_inner(&self.slot, |inner| {
+            inner.dispatch(PopupEvent::WindowClosed, true);
+        });
+    }
+
+    /// 已提交的选择键；组合框至多一个。
+    pub fn selected_keys(&self) -> Vec<String> {
+        with_inner(&self.slot, ComboboxInner::selected_keys).unwrap_or_default()
+    }
+
+    /// 当前输入文本。
+    pub fn text(&self) -> String {
+        with_inner(&self.slot, ComboboxInner::text_value).unwrap_or_default()
+    }
+}
+
+impl std::fmt::Debug for ComboboxHandle {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("ComboboxHandle")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::listbox::{ListGroup, ListOption};
+
+    fn built() -> Built {
+        build(&[
+            ListEntry::option(ListOption::new("alpha", "Alpha")),
+            ListEntry::option(ListOption::new("beta", "Beta")),
+            ListEntry::group(ListGroup::new("CJK", [ListOption::new("xin", "新建")])),
+        ])
+        .expect("build")
+    }
+
+    #[test]
+    fn visible_matches_labels_and_keeps_entries_consistent() {
+        let built = built();
+        let all = compute_visible(
+            String::new(),
+            &ComboboxFilter::Prefix,
+            1,
+            &built.options,
+            &built.render,
+            None,
+        );
+        assert_eq!(all.options, vec![0, 1, 2]);
+        assert!(all.entries.iter().all(|visible| *visible));
+        let filtered = compute_visible(
+            String::from("al"),
+            &ComboboxFilter::Prefix,
+            1,
+            &built.options,
+            &built.render,
+            None,
+        );
+        assert_eq!(filtered.options, vec![0]);
+    }
+}
