@@ -2,7 +2,7 @@
 # units: rects and lengths are quarter logical pixels; scalars are 1/1000; coordinates are content-space unless a line says scene-space.
 # page rtl
 
-cell page=rtl theme=light scale=100 direction=ltr text-scale=100 hover=- pressed=- focus=-
+cell page=rtl theme=light scale=100 direction=ltr text-scale=100 hover=- pressed=- focus=- click=-
 viewport width=960 height=720 scale=1000
 palette background=#f4f4f5ff surface=#ffffffff control=#e4e4e7ff control-hover=#d4d4d8ff control-pressed=#a1a1aaff text=#18181bff text-muted=#52525bff text-inverse=#ffffffff text-disabled=#a1a1aaff border=#a1a1aaff accent=#2563ebff accent-hover=#1d4ed8ff accent-pressed=#1e40afff danger=#dc2626ff danger-hover=#b91c1cff ring=#2563ebff ring-border=#93c5fdff selection=#2563eb50 caret=#18181bff scrollbar-track=#18181b1c scrollbar-thumb=#52525bbe
 scroll offset=0 max=0 content=0,0,3840,2880 caret-visible=true
@@ -79,7 +79,7 @@ node path=0/6/1/0 tag=text visual=text layer=content rect=780,1440,184,68 clip=0
 style bg=- fg=- border-color=- border-width=auto border-style=Solid radius=0 radius-full=false opacity=1000 shadow=none outline=none z=- mirrored=false icon-stroke=8 transform=identity object=Contain/center/center
 text font=172324/0/86345fcae4a5bbae size=48 baseline=1484 coords=[] glyphs=83@780,1484,24;79@804,1484,10;16@815,1484,20;23@835,1484,27;3@861,1484,14;83@876,1484,24;85@900,1484,16;16@916,1484,20;21@937,1484,27;
 
-cell page=rtl theme=light scale=150 direction=ltr text-scale=100 hover=- pressed=- focus=-
+cell page=rtl theme=light scale=150 direction=ltr text-scale=100 hover=- pressed=- focus=- click=-
 viewport width=960 height=720 scale=1500
 palette background=#f4f4f5ff surface=#ffffffff control=#e4e4e7ff control-hover=#d4d4d8ff control-pressed=#a1a1aaff text=#18181bff text-muted=#52525bff text-inverse=#ffffffff text-disabled=#a1a1aaff border=#a1a1aaff accent=#2563ebff accent-hover=#1d4ed8ff accent-pressed=#1e40afff danger=#dc2626ff danger-hover=#b91c1cff ring=#2563ebff ring-border=#93c5fdff selection=#2563eb50 caret=#18181bff scrollbar-track=#18181b1c scrollbar-thumb=#52525bbe
 scroll offset=0 max=0 content=0,0,5760,4320 caret-visible=true
@@ -156,7 +156,7 @@ node path=0/6/1/0 tag=text visual=text layer=content rect=1170,2160,276,102 clip
 style bg=- fg=- border-color=- border-width=auto border-style=Solid radius=0 radius-full=false opacity=1000 shadow=none outline=none z=- mirrored=false icon-stroke=8 transform=identity object=Contain/center/center
 text font=172324/0/86345fcae4a5bbae size=72 baseline=2226 coords=[] glyphs=83@1170,2226,37;79@1207,2226,15;16@1222,2226,30;23@1252,2226,40;3@1292,2226,22;83@1314,2226,37;85@1351,2226,24;16@1375,2226,30;21@1405,2226,40;
 
-cell page=rtl theme=dark scale=100 direction=ltr text-scale=100 hover=- pressed=- focus=-
+cell page=rtl theme=dark scale=100 direction=ltr text-scale=100 hover=- pressed=- focus=- click=-
 viewport width=960 height=720 scale=1000
 palette background=#09090bff surface=#18181bff control=#27272aff control-hover=#3f3f46ff control-pressed=#52525bff text=#fafafaff text-muted=#a1a1aaff text-inverse=#18181bff text-disabled=#52525bff border=#3f3f46ff accent=#60a5faff accent-hover=#3b82f6ff accent-pressed=#2563ebff danger=#f87171ff danger-hover=#ef4444ff ring=#60a5faff ring-border=#1e40afff selection=#60a5fa50 caret=#fafafaff scrollbar-track=#fafafa20 scrollbar-thumb=#a1a1aabe
 scroll offset=0 max=0 content=0,0,3840,2880 caret-visible=true
@@ -233,7 +233,7 @@ node path=0/6/1/0 tag=text visual=text layer=content rect=780,1440,184,68 clip=0
 style bg=- fg=- border-color=- border-width=auto border-style=Solid radius=0 radius-full=false opacity=1000 shadow=none outline=none z=- mirrored=false icon-stroke=8 transform=identity object=Contain/center/center
 text font=172324/0/86345fcae4a5bbae size=48 baseline=1484 coords=[] glyphs=83@780,1484,24;79@804,1484,10;16@815,1484,20;23@835,1484,27;3@861,1484,14;83@876,1484,24;85@900,1484,16;16@916,1484,20;21@937,1484,27;
 
-cell page=rtl theme=dark scale=150 direction=ltr text-scale=100 hover=- pressed=- focus=-
+cell page=rtl theme=dark scale=150 direction=ltr text-scale=100 hover=- pressed=- focus=- click=-
 viewport width=960 height=720 scale=1500
 palette background=#09090bff surface=#18181bff control=#27272aff control-hover=#3f3f46ff control-pressed=#52525bff text=#fafafaff text-muted=#a1a1aaff text-inverse=#18181bff text-disabled=#52525bff border=#3f3f46ff accent=#60a5faff accent-hover=#3b82f6ff accent-pressed=#2563ebff danger=#f87171ff danger-hover=#ef4444ff ring=#60a5faff ring-border=#1e40afff selection=#60a5fa50 caret=#fafafaff scrollbar-track=#fafafa20 scrollbar-thumb=#a1a1aabe
 scroll offset=0 max=0 content=0,0,5760,4320 caret-visible=true
@@ -310,7 +310,7 @@ node path=0/6/1/0 tag=text visual=text layer=content rect=1170,2160,276,102 clip
 style bg=- fg=- border-color=- border-width=auto border-style=Solid radius=0 radius-full=false opacity=1000 shadow=none outline=none z=- mirrored=false icon-stroke=8 transform=identity object=Contain/center/center
 text font=172324/0/86345fcae4a5bbae size=72 baseline=2226 coords=[] glyphs=83@1170,2226,37;79@1207,2226,15;16@1222,2226,30;23@1252,2226,40;3@1292,2226,22;83@1314,2226,37;85@1351,2226,24;16@1375,2226,30;21@1405,2226,40;
 
-cell page=rtl theme=high-contrast scale=100 direction=ltr text-scale=100 hover=- pressed=- focus=-
+cell page=rtl theme=high-contrast scale=100 direction=ltr text-scale=100 hover=- pressed=- focus=- click=-
 viewport width=960 height=720 scale=1000
 palette background=#000000ff surface=#000000ff control=#000000ff control-hover=#1e1e1eff control-pressed=#3c3c3cff text=#ffffffff text-muted=#a0a0a0ff text-inverse=#000000ff text-disabled=#a0a0a0ff border=#ffffffff accent=#ffff00ff accent-hover=#ffff00ff accent-pressed=#ffff00ff danger=#ffff00ff danger-hover=#ffff00ff ring=#ffff00ff ring-border=#ffff00ff selection=#ffff0050 caret=#ffffffff scrollbar-track=#000000ff scrollbar-thumb=#ffffffff
 scroll offset=0 max=0 content=0,0,3840,2880 caret-visible=true
@@ -387,7 +387,7 @@ node path=0/6/1/0 tag=text visual=text layer=content rect=780,1440,184,68 clip=0
 style bg=- fg=- border-color=- border-width=auto border-style=Solid radius=0 radius-full=false opacity=1000 shadow=none outline=none z=- mirrored=false icon-stroke=8 transform=identity object=Contain/center/center
 text font=172324/0/86345fcae4a5bbae size=48 baseline=1484 coords=[] glyphs=83@780,1484,24;79@804,1484,10;16@815,1484,20;23@835,1484,27;3@861,1484,14;83@876,1484,24;85@900,1484,16;16@916,1484,20;21@937,1484,27;
 
-cell page=rtl theme=high-contrast scale=150 direction=ltr text-scale=100 hover=- pressed=- focus=-
+cell page=rtl theme=high-contrast scale=150 direction=ltr text-scale=100 hover=- pressed=- focus=- click=-
 viewport width=960 height=720 scale=1500
 palette background=#000000ff surface=#000000ff control=#000000ff control-hover=#1e1e1eff control-pressed=#3c3c3cff text=#ffffffff text-muted=#a0a0a0ff text-inverse=#000000ff text-disabled=#a0a0a0ff border=#ffffffff accent=#ffff00ff accent-hover=#ffff00ff accent-pressed=#ffff00ff danger=#ffff00ff danger-hover=#ffff00ff ring=#ffff00ff ring-border=#ffff00ff selection=#ffff0050 caret=#ffffffff scrollbar-track=#000000ff scrollbar-thumb=#ffffffff
 scroll offset=0 max=0 content=0,0,5760,4320 caret-visible=true
@@ -464,7 +464,7 @@ node path=0/6/1/0 tag=text visual=text layer=content rect=1170,2160,276,102 clip
 style bg=- fg=- border-color=- border-width=auto border-style=Solid radius=0 radius-full=false opacity=1000 shadow=none outline=none z=- mirrored=false icon-stroke=8 transform=identity object=Contain/center/center
 text font=172324/0/86345fcae4a5bbae size=72 baseline=2226 coords=[] glyphs=83@1170,2226,37;79@1207,2226,15;16@1222,2226,30;23@1252,2226,40;3@1292,2226,22;83@1314,2226,37;85@1351,2226,24;16@1375,2226,30;21@1405,2226,40;
 
-cell page=rtl theme=light scale=100 direction=rtl text-scale=100 hover=- pressed=- focus=-
+cell page=rtl theme=light scale=100 direction=rtl text-scale=100 hover=- pressed=- focus=- click=-
 viewport width=960 height=720 scale=1000
 palette background=#f4f4f5ff surface=#ffffffff control=#e4e4e7ff control-hover=#d4d4d8ff control-pressed=#a1a1aaff text=#18181bff text-muted=#52525bff text-inverse=#ffffffff text-disabled=#a1a1aaff border=#a1a1aaff accent=#2563ebff accent-hover=#1d4ed8ff accent-pressed=#1e40afff danger=#dc2626ff danger-hover=#b91c1cff ring=#2563ebff ring-border=#93c5fdff selection=#2563eb50 caret=#18181bff scrollbar-track=#18181b1c scrollbar-thumb=#52525bbe
 scroll offset=0 max=0 content=0,0,3840,2880 caret-visible=true
@@ -541,7 +541,7 @@ node path=0/6/1/0 tag=text visual=text layer=content rect=2908,1440,184,68 clip=
 style bg=- fg=- border-color=- border-width=auto border-style=Solid radius=0 radius-full=false opacity=1000 shadow=none outline=none z=- mirrored=false icon-stroke=8 transform=identity object=Contain/center/center
 text font=172324/0/86345fcae4a5bbae size=48 baseline=1484 coords=[] glyphs=83@2909,1484,24;79@2933,1484,10;16@2943,1484,20;23@2963,1484,27;3@2990,1484,14;83@3005,1484,24;85@3029,1484,16;16@3045,1484,20;21@3065,1484,27;
 
-cell page=rtl theme=light scale=150 direction=rtl text-scale=100 hover=- pressed=- focus=-
+cell page=rtl theme=light scale=150 direction=rtl text-scale=100 hover=- pressed=- focus=- click=-
 viewport width=960 height=720 scale=1500
 palette background=#f4f4f5ff surface=#ffffffff control=#e4e4e7ff control-hover=#d4d4d8ff control-pressed=#a1a1aaff text=#18181bff text-muted=#52525bff text-inverse=#ffffffff text-disabled=#a1a1aaff border=#a1a1aaff accent=#2563ebff accent-hover=#1d4ed8ff accent-pressed=#1e40afff danger=#dc2626ff danger-hover=#b91c1cff ring=#2563ebff ring-border=#93c5fdff selection=#2563eb50 caret=#18181bff scrollbar-track=#18181b1c scrollbar-thumb=#52525bbe
 scroll offset=0 max=0 content=0,0,5760,4320 caret-visible=true
@@ -618,7 +618,7 @@ node path=0/6/1/0 tag=text visual=text layer=content rect=4362,2160,276,102 clip
 style bg=- fg=- border-color=- border-width=auto border-style=Solid radius=0 radius-full=false opacity=1000 shadow=none outline=none z=- mirrored=false icon-stroke=8 transform=identity object=Contain/center/center
 text font=172324/0/86345fcae4a5bbae size=72 baseline=2226 coords=[] glyphs=83@4363,2226,37;79@4400,2226,15;16@4415,2226,30;23@4445,2226,40;3@4485,2226,22;83@4507,2226,37;85@4544,2226,24;16@4568,2226,30;21@4598,2226,40;
 
-cell page=rtl theme=dark scale=100 direction=rtl text-scale=100 hover=- pressed=- focus=-
+cell page=rtl theme=dark scale=100 direction=rtl text-scale=100 hover=- pressed=- focus=- click=-
 viewport width=960 height=720 scale=1000
 palette background=#09090bff surface=#18181bff control=#27272aff control-hover=#3f3f46ff control-pressed=#52525bff text=#fafafaff text-muted=#a1a1aaff text-inverse=#18181bff text-disabled=#52525bff border=#3f3f46ff accent=#60a5faff accent-hover=#3b82f6ff accent-pressed=#2563ebff danger=#f87171ff danger-hover=#ef4444ff ring=#60a5faff ring-border=#1e40afff selection=#60a5fa50 caret=#fafafaff scrollbar-track=#fafafa20 scrollbar-thumb=#a1a1aabe
 scroll offset=0 max=0 content=0,0,3840,2880 caret-visible=true
@@ -695,7 +695,7 @@ node path=0/6/1/0 tag=text visual=text layer=content rect=2908,1440,184,68 clip=
 style bg=- fg=- border-color=- border-width=auto border-style=Solid radius=0 radius-full=false opacity=1000 shadow=none outline=none z=- mirrored=false icon-stroke=8 transform=identity object=Contain/center/center
 text font=172324/0/86345fcae4a5bbae size=48 baseline=1484 coords=[] glyphs=83@2909,1484,24;79@2933,1484,10;16@2943,1484,20;23@2963,1484,27;3@2990,1484,14;83@3005,1484,24;85@3029,1484,16;16@3045,1484,20;21@3065,1484,27;
 
-cell page=rtl theme=dark scale=150 direction=rtl text-scale=100 hover=- pressed=- focus=-
+cell page=rtl theme=dark scale=150 direction=rtl text-scale=100 hover=- pressed=- focus=- click=-
 viewport width=960 height=720 scale=1500
 palette background=#09090bff surface=#18181bff control=#27272aff control-hover=#3f3f46ff control-pressed=#52525bff text=#fafafaff text-muted=#a1a1aaff text-inverse=#18181bff text-disabled=#52525bff border=#3f3f46ff accent=#60a5faff accent-hover=#3b82f6ff accent-pressed=#2563ebff danger=#f87171ff danger-hover=#ef4444ff ring=#60a5faff ring-border=#1e40afff selection=#60a5fa50 caret=#fafafaff scrollbar-track=#fafafa20 scrollbar-thumb=#a1a1aabe
 scroll offset=0 max=0 content=0,0,5760,4320 caret-visible=true
@@ -772,7 +772,7 @@ node path=0/6/1/0 tag=text visual=text layer=content rect=4362,2160,276,102 clip
 style bg=- fg=- border-color=- border-width=auto border-style=Solid radius=0 radius-full=false opacity=1000 shadow=none outline=none z=- mirrored=false icon-stroke=8 transform=identity object=Contain/center/center
 text font=172324/0/86345fcae4a5bbae size=72 baseline=2226 coords=[] glyphs=83@4363,2226,37;79@4400,2226,15;16@4415,2226,30;23@4445,2226,40;3@4485,2226,22;83@4507,2226,37;85@4544,2226,24;16@4568,2226,30;21@4598,2226,40;
 
-cell page=rtl theme=high-contrast scale=100 direction=rtl text-scale=100 hover=- pressed=- focus=-
+cell page=rtl theme=high-contrast scale=100 direction=rtl text-scale=100 hover=- pressed=- focus=- click=-
 viewport width=960 height=720 scale=1000
 palette background=#000000ff surface=#000000ff control=#000000ff control-hover=#1e1e1eff control-pressed=#3c3c3cff text=#ffffffff text-muted=#a0a0a0ff text-inverse=#000000ff text-disabled=#a0a0a0ff border=#ffffffff accent=#ffff00ff accent-hover=#ffff00ff accent-pressed=#ffff00ff danger=#ffff00ff danger-hover=#ffff00ff ring=#ffff00ff ring-border=#ffff00ff selection=#ffff0050 caret=#ffffffff scrollbar-track=#000000ff scrollbar-thumb=#ffffffff
 scroll offset=0 max=0 content=0,0,3840,2880 caret-visible=true
@@ -849,7 +849,7 @@ node path=0/6/1/0 tag=text visual=text layer=content rect=2908,1440,184,68 clip=
 style bg=- fg=- border-color=- border-width=auto border-style=Solid radius=0 radius-full=false opacity=1000 shadow=none outline=none z=- mirrored=false icon-stroke=8 transform=identity object=Contain/center/center
 text font=172324/0/86345fcae4a5bbae size=48 baseline=1484 coords=[] glyphs=83@2909,1484,24;79@2933,1484,10;16@2943,1484,20;23@2963,1484,27;3@2990,1484,14;83@3005,1484,24;85@3029,1484,16;16@3045,1484,20;21@3065,1484,27;
 
-cell page=rtl theme=high-contrast scale=150 direction=rtl text-scale=100 hover=- pressed=- focus=-
+cell page=rtl theme=high-contrast scale=150 direction=rtl text-scale=100 hover=- pressed=- focus=- click=-
 viewport width=960 height=720 scale=1500
 palette background=#000000ff surface=#000000ff control=#000000ff control-hover=#1e1e1eff control-pressed=#3c3c3cff text=#ffffffff text-muted=#a0a0a0ff text-inverse=#000000ff text-disabled=#a0a0a0ff border=#ffffffff accent=#ffff00ff accent-hover=#ffff00ff accent-pressed=#ffff00ff danger=#ffff00ff danger-hover=#ffff00ff ring=#ffff00ff ring-border=#ffff00ff selection=#ffff0050 caret=#ffffffff scrollbar-track=#000000ff scrollbar-thumb=#ffffffff
 scroll offset=0 max=0 content=0,0,5760,4320 caret-visible=true

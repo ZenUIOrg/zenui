@@ -10,7 +10,7 @@
 | --- | --- |
 | actions | accent/中性/危险/选中/禁用/loading 按钮、图标动作、access key、表单提交 |
 | forms | 字段标签与 `labelled-by`、值、required/invalid、禁用/只读、password、多行输入、复选框与提交 |
-| overlays | 锚定菜单、tooltip、虚拟锚点上的模态对话框；模态背景 inert 与对话框按钮关闭在页面单元测试中验证 |
+| overlays | 锚定菜单、tooltip、打开的 `Dialog` 与从对话框内打开的 `AlertDialog`；模态背景 inert、Tab 陷阱与确认/取消在页面单元测试与组件测试中验证 |
 | navigation | 面包屑、标签条、列表侧栏、菜单与工具栏 |
 | feedback | status/alert 实时区域、toast 视觉栈、进度、loading 与空状态 |
 | display | 排版阶梯、token 色块、阴影/圆角卡片、17 个内建图标、图像 fit/对齐、边框/焦点环、绘制变换与组件层 `Label` |
@@ -51,8 +51,9 @@ cargo run -p zenui-gallery --locked --bin zenui-gallery
 | text-scale | 同样的 3×2 组合再以 150% 文本缩放渲染一次 |
 | actions | light/100 下分别悬停次要按钮、按下主按钮各一个单元 |
 | forms | light/100 下聚焦 `Email` 字段，覆盖 caret 与焦点几何 |
+| overlays | light/100 下点击对话框内的 `Delete file`，覆盖嵌套 `AlertDialog` 的破坏性强调与堆叠模态层 |
 
-因此矩阵共 87 个单元。方向、文本缩放与交互瞬态只扩展对应页面，不把全部组合相乘。
+因此矩阵共 88 个单元。方向、文本缩放与交互瞬态只扩展对应页面，不把全部组合相乘。交互单元按固定顺序应用：focus、click，再读取悬停/按下路径。
 
 ## 量化与容忍策略
 

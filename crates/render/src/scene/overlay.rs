@@ -8,6 +8,10 @@
 //! 放置结果同时供绘制、命中、damage 与辅助功能使用：场景元素矩形就是最终
 //! 矩形，`Scene::placement` 给出解析后的边、对齐、锚点矩形、可用尺寸与
 //! transform origin。
+//!
+//! `frame="window"` 是锚点放置之外的第二种框架：overlay 根铺满窗口客户区，
+//! 子树按视口尺寸布局，服务需要背板铺满窗口的模态层（dialog、sheet）。它
+//! 不接受锚点或 side 放置键；最终矩形是视口，动画原点是视口中心。
 
 use zenui_presentation::{NodeId, SnapshotAttr, SnapshotElement};
 use zenui_style::vocabulary::{CollisionPolicy, PlacementAlign, PlacementSide};
@@ -18,6 +22,15 @@ use crate::layout::geometry::{Point, Rect, Viewport};
 /// overlay 与 viewport 边缘之间的安全边距（逻辑点）。
 pub(super) const SAFE_MARGIN: f32 = 8.0;
 
+/// overlay 的放置框架。
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(super) enum OverlayFrame {
+    /// 按锚点或虚拟点放置；无锚点时是安全边距内的静态浮层。
+    Anchored,
+    /// 铺满窗口客户区；不接受锚点与 side 放置键。
+    Window,
+}
+
 /// 一个 overlay 元素的已解析放置意图。
 pub(super) struct OverlaySpec {
     pub(super) node: NodeId,
@@ -27,6 +40,7 @@ pub(super) struct OverlaySpec {
     pub(super) collision: CollisionPolicy,
     pub(super) anchor: Option<NodeId>,
     pub(super) point: Option<Point>,
+    pub(super) frame: OverlayFrame,
 }
 
 impl OverlaySpec {
@@ -101,6 +115,31 @@ impl OverlaySpec {
                 "an overlay cannot have both an anchor relation and anchor-x/anchor-y",
             ));
         }
+        let frame = match element.attr("frame") {
+            None => OverlayFrame::Anchored,
+            Some(attr) => match attr.as_text() {
+                Some("window") => OverlayFrame::Window,
+                Some(_) => return Err(invalid(node, "frame must be window")),
+                None => return Err(invalid(node, "frame must be text")),
+            },
+        };
+        if frame == OverlayFrame::Window {
+            if anchor.is_some() || point.is_some() {
+                return Err(invalid(
+                    node,
+                    "a window frame cannot have an anchor relation or anchor-x/anchor-y",
+                ));
+            }
+            if ["side", "align", "offset", "collision"]
+                .iter()
+                .any(|key| element.attr(key).is_some())
+            {
+                return Err(invalid(
+                    node,
+                    "a window frame cannot declare side, align, offset or collision",
+                ));
+            }
+        }
         Ok(Self {
             node,
             side,
@@ -109,6 +148,7 @@ impl OverlaySpec {
             collision,
             anchor,
             point,
+            frame,
         })
     }
 }
@@ -208,6 +248,21 @@ impl ResolvedPlacement {
     /// 是否因碰撞处理限制或移动了最终矩形。
     pub const fn clamped(self) -> bool {
         self.clamped
+    }
+
+    /// 窗口框架的放置结果：矩形是视口，没有锚点，动画原点是视口中心。
+    pub(super) fn window_frame(viewport: Viewport) -> Self {
+        Self {
+            side: PlacementSide::Bottom,
+            align: PlacementAlign::Start,
+            anchor_rect: None,
+            available_width: viewport.width(),
+            available_height: viewport.height(),
+            transform_origin: Point::new(viewport.width() / 2.0, viewport.height() / 2.0),
+            anchor_visible: true,
+            flipped: false,
+            clamped: false,
+        }
     }
 }
 

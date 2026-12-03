@@ -63,6 +63,7 @@
 | [0059](0059-image-content-leaf.md) | 2D 图像内容叶与图像管线 | accepted | 2026-12-01 | - |
 | [0060](0060-grid-and-size-conditions.md) | Grid 布局模式与尺寸条件 | proposed | 2026-12-01 | - |
 | [0061](0061-color-glyphs-and-emoji-fallback.md) | 彩色字形与 Emoji 回退 | accepted | 2026-12-01 | - |
+| [0062](0062-window-framed-overlays.md) | 窗口框架 overlay 与模态层 | accepted | 2026-12-03 | - |
 | 0023 | （未使用） | - | - | 编号保留，不复用 |
 | 0024 | （未使用） | - | - | 编号保留，不复用 |
 | 0025 | （未使用） | - | - | 编号保留，不复用 |

@@ -579,6 +579,118 @@ fn a_virtual_anchor_uses_window_logical_coordinates() {
 }
 
 #[test]
+fn a_window_frame_fills_the_viewport_and_centers_its_content() {
+    let attrs = vec![text_attr("frame", "window")];
+    let snapshot = snapshot(vec![page(
+        2,
+        "trigger",
+        Vec::new(),
+        vec![element(
+            3,
+            "overlay",
+            "frame",
+            "items-center justify-center",
+            Vec::new(),
+            attrs,
+            vec![
+                element(
+                    5,
+                    "view",
+                    "backdrop",
+                    "absolute inset-0",
+                    Vec::new(),
+                    Vec::new(),
+                    Vec::new(),
+                ),
+                panel(4, 120.0, 80.0),
+            ],
+        )],
+    )]);
+    let scene = build(&snapshot);
+    assert_eq!(rect_of(&scene, 3), Rect::new(0.0, 0.0, 400.0, 300.0));
+    assert_eq!(rect_of(&scene, 5), Rect::new(0.0, 0.0, 400.0, 300.0));
+    assert_eq!(rect_of(&scene, 4), Rect::new(140.0, 110.0, 120.0, 80.0));
+    assert_eq!(
+        scene.node(node(3)).expect("frame").clip(),
+        Rect::new(0.0, 0.0, 400.0, 300.0)
+    );
+    let placement = placement_of(&scene, 3);
+    assert_eq!(placement.anchor_rect(), None);
+    assert_eq!(placement.available_width(), 400.0);
+    assert_eq!(placement.available_height(), 300.0);
+    assert_eq!(placement.transform_origin(), Point::new(200.0, 150.0));
+    assert!(placement.anchor_visible());
+    assert!(!placement.flipped());
+    assert!(!placement.clamped());
+    assert_eq!(layer_of(&scene, 3), SceneLayer::Overlay);
+    assert_eq!(layer_of(&scene, 5), SceneLayer::Overlay);
+    assert_eq!(hit_slot(&scene, Point::new(10.0, 10.0)), Some(5));
+    assert_eq!(hit_slot(&scene, Point::new(200.0, 150.0)), Some(4));
+}
+
+#[test]
+fn a_window_frame_rejects_anchor_and_side_placement_keys() {
+    let frame_error = |attrs: Vec<SnapshotAttr>| {
+        let snapshot = snapshot(vec![page(
+            2,
+            "trigger",
+            Vec::new(),
+            vec![element(
+                3,
+                "overlay",
+                "frame",
+                "items-center justify-center",
+                Vec::new(),
+                attrs,
+                vec![panel(4, 10.0, 10.0)],
+            )],
+        )]);
+        Scene::build(&snapshot, viewport()).expect_err("invalid window frame")
+    };
+    for attrs in [
+        vec![text_attr("frame", "window"), text_attr("side", "top")],
+        vec![text_attr("frame", "window"), text_attr("align", "center")],
+        vec![text_attr("frame", "window"), text_attr("offset", "4")],
+        vec![text_attr("frame", "window"), text_attr("collision", "none")],
+        vec![
+            text_attr("frame", "window"),
+            text_attr("anchor-x", "10"),
+            text_attr("anchor-y", "10"),
+        ],
+        vec![text_attr("frame", "diagonal")],
+    ] {
+        let error = frame_error(attrs);
+        assert!(
+            matches!(error, SceneError::InvalidPlacement { node, .. } if node == self::node(3)),
+            "unexpected error: {error:?}"
+        );
+    }
+
+    // 带锚点关系的 overlay 不能声明窗口框架。
+    let mut semantics = semantics("frame");
+    semantics.apply_relation_node(AttrKey::Anchor, node(2));
+    let snapshot = snapshot(vec![page(
+        2,
+        "trigger",
+        Vec::new(),
+        vec![SnapshotNode::Element(SnapshotElement::new(
+            node(3),
+            "overlay",
+            vec![text_attr("frame", "window")],
+            Cow::Owned(classes("items-center justify-center")),
+            None,
+            semantics,
+            vec![panel(4, 10.0, 10.0)],
+        ))],
+    )]);
+    let error = Scene::build(&snapshot, viewport()).expect_err("a frame with an anchor");
+    assert!(
+        matches!(error, SceneError::InvalidPlacement { node, .. } if node == self::node(3)),
+        "unexpected error: {error:?}"
+    );
+}
+
+#[test]
 fn an_overlay_follows_its_anchor_across_scroll_and_reports_visibility() {
     let snapshot = snapshot(vec![element(
         1,
@@ -770,30 +882,26 @@ fn invalid_placement_inputs_fail_explicitly() {
     );
 
     // 放置键只属于 overlay；其他 intrinsic 上的同名属性仍是显式错误。
-    let attrs = vec![text_attr("side", "top")];
-    let snapshot = snapshot(vec![element(
-        1,
-        "view",
-        "wrapper",
-        "relative",
-        vec![
-            StyleDeclaration::inline(Property::Width, StyleValue::Length(px(400.0))),
-            StyleDeclaration::inline(Property::Height, StyleValue::Length(px(300.0))),
-        ],
-        attrs,
-        Vec::new(),
-    )]);
-    let error = Scene::build(&snapshot, viewport()).expect_err("side on a view");
-    assert!(
-        matches!(
-            error,
-            SceneError::UnsupportedAttribute {
-                node: _,
-                name: "side"
-            }
-        ),
-        "unexpected error: {error:?}"
-    );
+    for name in ["side", "frame"] {
+        let attrs = vec![text_attr(name, "top")];
+        let snapshot = snapshot(vec![element(
+            1,
+            "view",
+            "wrapper",
+            "relative",
+            vec![
+                StyleDeclaration::inline(Property::Width, StyleValue::Length(px(400.0))),
+                StyleDeclaration::inline(Property::Height, StyleValue::Length(px(300.0))),
+            ],
+            attrs,
+            Vec::new(),
+        )]);
+        let error = Scene::build(&snapshot, viewport()).expect_err("a placement key on a view");
+        assert!(
+            matches!(error, SceneError::UnsupportedAttribute { name: actual, .. } if actual == name),
+            "unexpected error: {error:?}"
+        );
+    }
 }
 
 #[test]

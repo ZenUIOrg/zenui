@@ -1492,7 +1492,8 @@ impl SnapshotSemantics {
             | AttrKey::Offset
             | AttrKey::Collision
             | AttrKey::AnchorX
-            | AttrKey::AnchorY => {}
+            | AttrKey::AnchorY
+            | AttrKey::Frame => {}
         }
     }
 

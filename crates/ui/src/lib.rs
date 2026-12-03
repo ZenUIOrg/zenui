@@ -19,6 +19,7 @@
 mod action;
 mod checkbox;
 mod control;
+mod dialog;
 mod disclosure;
 mod feedback;
 mod field;
@@ -47,6 +48,10 @@ pub use action::{
 };
 pub use checkbox::{Checkbox, CheckboxValue};
 pub use control::{BoolChange, BoolProp, IndexChange, ToggleControlConfig};
+pub use dialog::{
+    AlertDialog, AlertDialogOptions, Dialog, DialogActionHandler, DialogChangeHandler,
+    DialogCloseHandler, DialogController, DialogOpen, DialogOptions,
+};
 pub use disclosure::{
     Accordion, AccordionExpansion, AccordionHandler, AccordionItem, AccordionOptions,
     AccordionPolicy, Collapsible, CollapsibleHandler, CollapsibleOpen, CollapsibleOptions,

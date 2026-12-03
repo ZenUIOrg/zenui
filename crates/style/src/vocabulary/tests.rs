@@ -109,6 +109,7 @@ const OVERLAY_ATTRS: &[&str] = &[
     "collision",
     "anchor-x",
     "anchor-y",
+    "frame",
 ];
 
 /// `view!` 当前登记的事件名，按登记表顺序。
@@ -281,6 +282,7 @@ fn data_and_semantic_attribute_keys_partition_the_registry() {
         "collision",
         "anchor-x",
         "anchor-y",
+        "frame",
     ];
     let semantic = [
         "role",

@@ -61,6 +61,7 @@ pub(super) const OVERLAY_ATTRS: &[&str] = &[
     "collision",
     "anchor-x",
     "anchor-y",
+    "frame",
 ];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

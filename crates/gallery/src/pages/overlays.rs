@@ -1,15 +1,27 @@
-//! 浮层页面：锚定菜单、提示与模态对话框。
+//! 浮层页面：锚定菜单、提示、模态对话框与确认对话框。
 
 use zenui::prelude::*;
+use zenui::ui::{
+    AlertDialog, AlertDialogOptions, Dialog, DialogController, DialogOpen, DialogOptions,
+};
 
-/// 锚点浮层、tooltip 与模态对话框。
+/// 锚点浮层、tooltip、模态 Dialog 与嵌套的 AlertDialog。
 #[component]
 pub(crate) fn OverlaysPage() -> MountResult<MountPlan> {
     let menu_trigger = element_ref();
     let help_trigger = element_ref();
     let menu_open = signal(true);
-    let dialog_open = signal(true);
     let last = signal(String::from("none"));
+    let dialog =
+        DialogController::new(DialogOptions::default().open(DialogOpen::Uncontrolled(true)))?;
+    let open_dialog = dialog.clone();
+    let cancel_dialog = dialog.clone();
+    let rename_dialog = dialog.clone();
+    let alert = DialogController::new(DialogOptions::default())?;
+    let open_alert = alert.clone();
+    let last_rename = last;
+    let last_delete = last;
+    let last_confirm = last;
     view! {
         <view role="main" class="flex-col gap-4 p-6 bg-surface">
             <text class="text-xl font-bold">"Overlays"</text>
@@ -31,7 +43,7 @@ pub(crate) fn OverlaysPage() -> MountResult<MountPlan> {
                 <button
                     class="bg-control rounded-md px-3 py-1"
                     label="Open dialog"
-                    on:click={move || dialog_open.set(!dialog_open.get())}
+                    on:click={move || open_dialog.open()}
                 >"Open dialog"</button>
             </view>
             <view class="flex-col gap-2 p-4 bg-control rounded-md" style:height={once(px(240.0))}>
@@ -54,7 +66,7 @@ pub(crate) fn OverlaysPage() -> MountResult<MountPlan> {
                         class="px-3 py-1 rounded-sm hover:bg-control"
                         on:click={move || {
                             menu_open.set(false);
-                            last.set(String::from("cut"));
+                            last_delete.set(String::from("cut"));
                         }}
                     >"Cut"</view>
                     <view
@@ -63,7 +75,7 @@ pub(crate) fn OverlaysPage() -> MountResult<MountPlan> {
                         class="px-3 py-1 rounded-sm hover:bg-control"
                         on:click={move || {
                             menu_open.set(false);
-                            last.set(String::from("copy"));
+                            last_delete.set(String::from("copy"));
                         }}
                     >"Copy"</view>
                     <view
@@ -72,7 +84,7 @@ pub(crate) fn OverlaysPage() -> MountResult<MountPlan> {
                         class="px-3 py-1 rounded-sm hover:bg-control"
                         on:click={move || {
                             menu_open.set(false);
-                            last.set(String::from("paste"));
+                            last_delete.set(String::from("paste"));
                         }}
                     >"Paste"</view>
                     <view role="separator" class="border-t" />
@@ -82,7 +94,7 @@ pub(crate) fn OverlaysPage() -> MountResult<MountPlan> {
                         class="px-3 py-1 rounded-sm text-muted"
                         on:click={move || {
                             menu_open.set(false);
-                            last.set(String::from("delete"));
+                            last_delete.set(String::from("delete"));
                         }}
                     >"Delete"</view>
                 </view>
@@ -99,44 +111,50 @@ pub(crate) fn OverlaysPage() -> MountResult<MountPlan> {
                     <text class="text-xs">"Opens the help topic."</text>
                 </view>
             </overlay>
-            <overlay
-                label="Dialog overlay"
-                anchor-x="480"
-                anchor-y="260"
-                side="bottom"
-                align="center"
-                offset="8"
-                open={dialog_open}
+            <Dialog
+                title="Rename this file?"
+                description="The modal scope blocks focus and pointer input behind it."
+                controller={dialog}
             >
-                <view
-                    role="dialog"
-                    label="Confirm rename"
-                    modal={true}
-                    class="flex-col gap-3 p-4 bg-surface border rounded-lg shadow-lg"
-                    style:width={once(px(320.0))}
-                >
-                    <text class="text-base font-semibold">"Rename this file?"</text>
-                    <text class="text-sm text-muted">"The modal scope blocks focus and pointer input behind it."</text>
-                    <view class="flex-row justify-between items-center">
+                <text class="text-sm text-muted">
+                    "Choose an action; the dialog traps focus until it closes."
+                </text>
+                <view class="flex-row justify-between items-center gap-2">
+                    <button
+                        class="bg-control rounded-md px-3 py-1"
+                        label="Cancel rename"
+                        on:click={move || {
+                            cancel_dialog.close();
+                            last_rename.set(String::from("dialog cancelled"));
+                        }}
+                    >"Cancel"</button>
+                    <view class="flex-row gap-2">
                         <button
                             class="bg-control rounded-md px-3 py-1"
-                            label="Cancel rename"
-                            on:click={move || {
-                                dialog_open.set(false);
-                                last.set(String::from("dialog cancelled"));
-                            }}
-                        >"Cancel"</button>
+                            label="Delete file"
+                            on:click={move || open_alert.open()}
+                        >"Delete…"</button>
                         <button
                             class="bg-accent text-inverse rounded-md px-3 py-1"
-                            label="Confirm rename action"
+                            label="Rename file"
                             on:click={move || {
-                                dialog_open.set(false);
-                                last.set(String::from("dialog confirmed"));
+                                rename_dialog.close();
+                                last_rename.set(String::from("renamed"));
                             }}
                         >"Rename"</button>
                     </view>
                 </view>
-            </overlay>
+            </Dialog>
+            <AlertDialog
+                title="Delete this file?"
+                message="This action cannot be undone."
+                on_confirm={move || last_confirm.set(String::from("file deleted"))}
+                controller={alert}
+                options={AlertDialogOptions::default()
+                    .danger(true)
+                    .confirm_label("Delete permanently")
+                    .cancel_label("Keep file")}
+            />
         </view>
     }
 }
@@ -144,75 +162,75 @@ pub(crate) fn OverlaysPage() -> MountResult<MountPlan> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use zenui::style::vocabulary::Role;
 
-    fn overlay_open(runtime: &Runtime, label: &str) -> Option<bool> {
+    fn overlay_open(runtime: &Runtime, role: Role) -> Option<bool> {
         runtime
             .presentation()
             .ok()?
             .elements()
-            .find(|element| element.tag() == "overlay" && element.label() == Some(label))
+            .find(|element| element.tag() == "overlay" && element.semantics().role() == Some(role))
             .and_then(|element| element.attr("open"))
             .and_then(|attr| attr.as_bool())
     }
 
     #[test]
-    fn the_dialog_buttons_close_the_modal_overlay() {
+    fn the_dialog_starts_open_and_closes_from_its_own_action() {
         let mut runtime = Runtime::new();
         runtime
             .mount(|| view! { <OverlaysPage /> })
             .expect("mount overlays");
-        assert_eq!(overlay_open(&runtime, "Dialog overlay"), Some(true));
+        assert_eq!(overlay_open(&runtime, Role::Dialog), Some(true));
+        let error = runtime
+            .click_label("Copy")
+            .expect_err("the modal dialog blocks the menu");
+        assert!(
+            format!("{error}").contains("inert"),
+            "unexpected error: {error}"
+        );
+
         let report = runtime
             .click_label("Cancel rename")
-            .expect("dismiss the dialog");
+            .expect("cancel the dialog");
         assert!(report.is_ok(), "{:?}", report.errors());
+        assert_eq!(overlay_open(&runtime, Role::Dialog), Some(false));
         let texts = runtime.texts();
-        assert!(
-            texts.iter().any(|text| text.contains("dialog cancelled")),
-            "handler did not run: {texts:?}"
-        );
-        assert_eq!(
-            overlay_open(&runtime, "Dialog overlay"),
-            Some(false),
-            "the dialog's own button closes the overlay"
-        );
+        assert!(texts.iter().any(|text| text.contains("dialog cancelled")));
+
+        let report = runtime.click_label("Copy").expect("activate a menu item");
+        assert!(report.is_ok(), "{:?}", report.errors());
     }
 
     #[test]
-    fn the_modal_dialog_makes_the_menu_inert_until_it_closes() {
+    fn the_alert_dialog_stacks_over_the_dialog_and_keeps_it_open() {
         let mut runtime = Runtime::new();
         runtime
             .mount(|| view! { <OverlaysPage /> })
             .expect("mount overlays");
-        let error = runtime
-            .click_label("Copy")
-            .expect_err("the modal dialog must block the menu");
-        assert!(
-            matches!(&error, MountError::Component(message) if message.contains("inert")),
-            "unexpected error: {error:?}"
+        runtime.click_label("Delete file").expect("open the alert");
+        assert_eq!(overlay_open(&runtime, Role::Dialog), Some(true));
+        assert_eq!(overlay_open(&runtime, Role::AlertDialog), Some(true));
+
+        runtime.click_label("Keep file").expect("cancel the alert");
+        assert_eq!(
+            overlay_open(&runtime, Role::AlertDialog),
+            Some(false),
+            "cancel closes only the alert"
+        );
+        assert_eq!(
+            overlay_open(&runtime, Role::Dialog),
+            Some(true),
+            "the dialog below stays open"
         );
 
         runtime
-            .click_label("Cancel rename")
-            .expect("close the modal dialog");
-        let report = runtime
-            .click_label("Copy")
-            .expect("activate a menu item after the dialog closes");
-        assert!(report.is_ok(), "{:?}", report.errors());
+            .click_label("Delete file")
+            .expect("reopen the alert");
+        runtime
+            .click_label("Delete permanently")
+            .expect("confirm the deletion");
+        assert_eq!(overlay_open(&runtime, Role::AlertDialog), Some(false));
         let texts = runtime.texts();
-        assert!(
-            texts.iter().any(|text| text.contains("copy")),
-            "handler did not run: {texts:?}"
-        );
-        assert_eq!(
-            overlay_open(&runtime, "Row menu overlay"),
-            Some(false),
-            "the menu item closes the menu"
-        );
-        assert_eq!(
-            overlay_open(&runtime, "Help tip overlay"),
-            Some(true),
-            "an unanchored tooltip stays open"
-        );
+        assert!(texts.iter().any(|text| text.contains("file deleted")));
     }
 }

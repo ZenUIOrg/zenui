@@ -1,5 +1,6 @@
 //! `zenui-test` 的公共面测试。
 
+mod dialog;
 mod element_ref;
 mod field;
 mod menu;
