@@ -251,20 +251,29 @@ impl State {
         true
     }
 
-    /// 记录一个待宿主应用的滚动请求；同一目标只保留一次。
-    pub(crate) fn queue_scroll_request(&mut self, tree: TreeSlot, node: NodeId) {
+    /// 记录一个待宿主应用的滚动请求；同一目标只保留最后一个意图。
+    pub(crate) fn queue_scroll_request(
+        &mut self,
+        tree: TreeSlot,
+        node: NodeId,
+        kind: crate::element_ref::ScrollRequestKind,
+    ) {
         let requests = self.pending_scroll_requests.entry(tree).or_default();
-        if requests.contains(&node) {
+        if let Some(entry) = requests.iter_mut().find(|(target, _)| *target == node) {
+            *entry = (node, kind);
             return;
         }
         if requests.len() >= MAX_SCROLL_REQUESTS {
             requests.remove(0);
         }
-        requests.push(node);
+        requests.push((node, kind));
     }
 
     /// 取走一棵树的滚动请求；宿主在 turn 结算后调用。
-    pub(crate) fn take_scroll_requests(&mut self, tree: TreeSlot) -> Vec<NodeId> {
+    pub(crate) fn take_scroll_requests(
+        &mut self,
+        tree: TreeSlot,
+    ) -> Vec<(NodeId, crate::element_ref::ScrollRequestKind)> {
         self.pending_scroll_requests
             .remove(&tree)
             .unwrap_or_default()
@@ -286,14 +295,14 @@ impl Runtime {
 
     /// 取走 headless 根树的滚动请求。
     ///
-    /// 宿主在 turn 结算后调用；请求只携带目标元素身份，偏移由宿主自己的
-    /// 滚动模型计算。没有请求时返回空列表。
+    /// 宿主在 turn 结算后调用；请求携带目标元素身份与意图，落点或增量由
+    /// 宿主按自己的滚动模型夹取。没有请求时返回空列表。
     pub fn take_scroll_requests(&mut self) -> Vec<crate::element_ref::ScrollRequest> {
         self.state
             .borrow_mut()
             .take_scroll_requests(TreeSlot::Root)
             .into_iter()
-            .map(crate::element_ref::ScrollRequest::new)
+            .map(|(target, kind)| crate::element_ref::ScrollRequest::new(target, kind))
             .collect()
     }
 
@@ -317,7 +326,7 @@ impl Runtime {
         Ok(state
             .take_scroll_requests(TreeSlot::Window(window.key))
             .into_iter()
-            .map(crate::element_ref::ScrollRequest::new)
+            .map(|(target, kind)| crate::element_ref::ScrollRequest::new(target, kind))
             .collect())
     }
 }

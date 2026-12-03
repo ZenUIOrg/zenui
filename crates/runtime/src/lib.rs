@@ -36,7 +36,8 @@ pub mod window;
 pub use context::Phase;
 pub use dispatch::{DispatchError, NodeOperation};
 pub use element_ref::{
-    ElementAnchor, ElementRef, ElementRefError, ScrollRequest, element_ref, element_ref_in,
+    ElementAnchor, ElementRef, ElementRefError, ScrollRequest, ScrollRequestKind, element_ref,
+    element_ref_in,
 };
 pub use file_dialog::{
     FileDialogError, FileDialogKind, FileDialogOptions, FileDialogOutcome, FileDialogRequest,
@@ -116,13 +117,13 @@ pub mod prelude {
         Once, Owner, Phase, Point, PointerButtons, PointerEvent, PointerEventKind, PointerInput,
         PointerSettings, PointerType, ReactiveError, ReactiveValue, Read, ReadFault, ReadValue,
         Rect, RefreshReport, RowField, RowStoreField, RowView, RowWindow, Runtime, ScrollRequest,
-        SessionCtx, SessionError, SessionPolicy, ShortcutError, ShortcutKey, Signal, StorageReport,
-        Store, Submenu, SubmitEvent, Task, TaskError, TaskScope, TaskStatus, TaskToken,
-        TextKeyHint, TextMenuCommand, TextPressHint, TodoId, TodoRow, Transaction, TrayError,
-        TraySpec, TurnBudget, TurnError, TurnOutcome, TurnReport, WheelDelta, WheelEvent,
-        WheelInput, WindowCatalog, WindowCtx, WindowError, WindowInfo, WindowRole, WindowSpec,
-        WindowTarget, WriteError, WriteOp, element_ref, element_ref_in, memo, memo_in, mount_cx,
-        on_cleanup, once, signal, signal_in,
+        ScrollRequestKind, SessionCtx, SessionError, SessionPolicy, ShortcutError, ShortcutKey,
+        Signal, StorageReport, Store, Submenu, SubmitEvent, Task, TaskError, TaskScope, TaskStatus,
+        TaskToken, TextKeyHint, TextMenuCommand, TextPressHint, TodoId, TodoRow, Transaction,
+        TrayError, TraySpec, TurnBudget, TurnError, TurnOutcome, TurnReport, WheelDelta,
+        WheelEvent, WheelInput, WindowCatalog, WindowCtx, WindowError, WindowInfo, WindowRole,
+        WindowSpec, WindowTarget, WriteError, WriteOp, element_ref, element_ref_in, memo, memo_in,
+        mount_cx, on_cleanup, once, signal, signal_in,
     };
     #[cfg(test)]
     pub use crate::{component, view};

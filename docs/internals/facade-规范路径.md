@@ -20,7 +20,7 @@ facade 只有七类入口。除 `prelude` 是便利汇总外，每个公开类�
 
 根路径按用途分三组：
 
-- runtime 引擎类型：`Runtime`、`Signal`、`Memo`、`Once`、`Field`、`Store`、`Transaction`、`Owner`、`MountCx`、`ElementRef`、`ElementRefError`、`ElementAnchor`、`ScrollRequest`、窗口/会话/菜单/托盘/任务/文件对话框词汇，以及 `memo`、`once`、`signal`、`signal_in`、`element_ref`、`element_ref_in`、`mount_cx`、`on_cleanup` 函数。
+- runtime 引擎类型：`Runtime`、`Signal`、`Memo`、`Once`、`Field`、`Store`、`Transaction`、`Owner`、`MountCx`、`ElementRef`、`ElementRefError`、`ElementAnchor`、`ScrollRequest`、`ScrollRequestKind`、窗口/会话/菜单/托盘/任务/文件对话框词汇，以及 `memo`、`once`、`signal`、`signal_in`、`element_ref`、`element_ref_in`、`mount_cx`、`on_cleanup` 函数。
 - runtime 与输入契约共享的词汇：`ActivationId`、`EventSource`、`EventTarget`、`Modifiers`、`WindowTarget`、`Phase`、`CreationError`、`FieldError`、`WriteError`。它们定义在 `zenui-view`，但由 runtime 的公开 API 直接返回或接收，因此在根固定。
 - 核心词汇：`PanicInfo` 与查询过滤 `Filter`。`Filter` 是 `Store::rows`/`keys`/`is_empty` 的参数类型。
 

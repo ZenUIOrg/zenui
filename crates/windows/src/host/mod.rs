@@ -627,6 +627,8 @@ pub struct Host {
     dispatching: Option<*mut Host>,
     /// 宿主正在执行借出动作；此时的同步窗口消息不得再次进入窗口过程。
     routing_suppressed: bool,
+    /// 有一次 turn 结算排队了元素引用的滚动请求，等待窗口回到映射后处理。
+    scroll_requests_pending: bool,
     /// 设备丢失后的一次恢复正在进行，避免递归重建。
     recovering: bool,
     /// 当前设备代的丢失信号；wgpu 回调与宿主之间只通过它通信。
@@ -913,12 +915,9 @@ impl Host {
             }
         }
         // 组件能力的滚动请求在 turn 结算后交给宿主；命令可能指向另一个
-        // 窗口的引用，因此按窗口各取自己的请求。请求只改显露目标，快照与
-        // 节点身份保持不变。
-        let keys: Vec<&'static str> = self.windows.keys().copied().collect();
-        for key in keys {
-            self.accept_scroll_requests(key);
-        }
+        // 窗口的引用。当前窗口在 `with_window` 期间暂时借出映射，因此这里
+        // 只记标记，等窗口回到映射后由 `drain_scroll_requests` 统一结算。
+        self.scroll_requests_pending = true;
     }
 
     /// 运行一个直接原语并读取它的 turn 报告；target 级竞态按既有规则忽略。

@@ -459,6 +459,55 @@ fn a_dynamic_inline_max_height_clamps_the_box() {
 }
 
 #[test]
+fn an_inline_max_height_caps_an_auto_height_box_and_creates_overflow() {
+    use zenui::style::Overflow;
+
+    let snapshot = snapshot(
+        1,
+        vec![element(
+            1,
+            "viewport",
+            "",
+            vec![
+                StyleDeclaration::inline(Property::MaxHeight, StyleValue::Length(px(100.0))),
+                StyleDeclaration::inline(
+                    Property::OverflowX,
+                    StyleValue::Overflow(Overflow::Hidden),
+                ),
+                StyleDeclaration::inline(Property::OverflowY, StyleValue::Overflow(Overflow::Auto)),
+            ],
+            vec![element(
+                2,
+                "content-view",
+                "shrink-0",
+                Vec::new(),
+                vec![element(3, "content", "", vec![height(300.0)], Vec::new())],
+            )],
+        )],
+    );
+    let scene = build(&snapshot);
+    assert_eq!(
+        rect(&scene, 1).height,
+        100.0,
+        "the auto-height box shrinks to its max-height"
+    );
+    assert_eq!(
+        rect(&scene, 2).height,
+        300.0,
+        "the shrink-0 content view keeps its declared extent"
+    );
+    let container = scene
+        .scroll_container(Some(node(1)))
+        .expect("the capped box is a scroll container");
+    assert_eq!(container.max_offset().y(), 200);
+    assert_eq!(container.offset().y(), 0);
+    assert!(
+        container.accepts_vertical(),
+        "the capped content stays reachable"
+    );
+}
+
+#[test]
 fn aspect_ratio_derives_the_missing_dimension() {
     let snapshot = snapshot(
         1,

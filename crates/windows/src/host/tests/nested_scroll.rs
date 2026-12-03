@@ -1318,3 +1318,88 @@ fn reordering_after_a_nested_scroll_rewindows_without_duplicate_keys() {
         "the reordered window stays bounded"
     );
 }
+
+/// 引用滚动命令的目标视口；内容 400 点高，视口 100 点高。
+#[component]
+fn RefScrollHost() -> MountResult<MountPlan> {
+    let viewport = element_ref();
+    view! {
+        <view>
+            <view
+                ref={viewport}
+                aria:label="viewport"
+                class="absolute left-0 top-0 overflow-y-auto"
+                style:width={once(px(200.0))}
+                style:height={once(px(100.0))}
+            >
+                <view
+                    class="absolute left-0 top-0"
+                    style:width={once(px(100.0))}
+                    style:height={once(px(400.0))}
+                />
+            </view>
+            <button
+                aria:label="to"
+                class="absolute left-0 top-12"
+                on:click={move || {
+                    let _ = viewport.scroll_to(0, 10_000);
+                }}
+            >"To"</button>
+            <button
+                aria:label="by"
+                class="absolute left-0 top-16"
+                on:click={move || {
+                    let _ = viewport.scroll_by(0, -40);
+                }}
+            >"By"</button>
+            <button
+                aria:label="negative"
+                class="absolute left-0 top-20"
+                on:click={move || {
+                    let _ = viewport.scroll_to(0, -50);
+                }}
+            >"Negative"</button>
+        </view>
+    }
+}
+
+#[test]
+fn reference_scroll_commands_clamp_and_apply_on_the_host() {
+    let mut runtime = Runtime::new();
+    runtime
+        .declare_windows(|catalog| {
+            catalog.window(WindowSpec::new(MAIN).primary().sized(320, 240), |_| {
+                view! { <RefScrollHost /> }
+            })?;
+            Ok(())
+        })
+        .expect("declare the reference scroll window");
+    let mut host = Host::open(runtime, HostConfig::hidden()).expect("open the host");
+    host.render().expect("render the first scene");
+    let viewport = labelled(&host, "viewport");
+    assert_eq!(container_offset(&host, viewport), ScrollOffset::ZERO);
+
+    click_label_in(&mut host, MAIN, "to");
+    host.render().expect("render after the To command");
+    assert_eq!(
+        container_offset(&host, viewport).y(),
+        300,
+        "an out-of-range destination clamps to the content range"
+    );
+
+    click_label_in(&mut host, MAIN, "by");
+    host.render().expect("render after the By command");
+    assert_eq!(
+        container_offset(&host, viewport).y(),
+        260,
+        "the delta is applied on the host-owned offset"
+    );
+
+    click_label_in(&mut host, MAIN, "negative");
+    host.render().expect("render after the negative command");
+    assert_eq!(
+        container_offset(&host, viewport).y(),
+        0,
+        "the host clamps the lower bound"
+    );
+}

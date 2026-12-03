@@ -115,7 +115,8 @@ pub enum StyleSlot {
     /// 颜色读源；`style_background`、`style_color` 与 `style_border_color`
     /// 产出它。
     Color(Read<Color>),
-    /// 长度读源；`style_width`、`style_height` 与直接构造的最大高度产出它。
+    /// 长度读源；`style_width`、`style_height`、`style_max_width` 与
+    /// `style_max_height` 产出它。
     Length(Read<Length>),
     /// 透明度读源；`style_opacity` 产出它。
     Opacity(Read<Opacity>),
@@ -173,6 +174,22 @@ pub fn style_width(value: impl Into<Read<Length>>) -> InlineStyle {
 pub fn style_height(value: impl Into<Read<Length>>) -> InlineStyle {
     InlineStyle {
         property: Property::Height,
+        slot: StyleSlot::Length(value.into()),
+    }
+}
+
+/// `style:max-width` 的类型化值。
+pub fn style_max_width(value: impl Into<Read<Length>>) -> InlineStyle {
+    InlineStyle {
+        property: Property::MaxWidth,
+        slot: StyleSlot::Length(value.into()),
+    }
+}
+
+/// `style:max-height` 的类型化值。
+pub fn style_max_height(value: impl Into<Read<Length>>) -> InlineStyle {
+    InlineStyle {
+        property: Property::MaxHeight,
         slot: StyleSlot::Length(value.into()),
     }
 }

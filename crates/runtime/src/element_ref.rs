@@ -281,13 +281,44 @@ impl ElementRef {
     ///
     /// 运行时记录一个 [`ScrollRequest`] 队列条目；宿主在 turn 结算后取走并
     /// 按自己的滚动模型应用。滚动偏移仍由宿主持有，本调用不改变快照、
-    /// 焦点或元素身份。同一目标在一次结算内只保留一次。
+    /// 焦点或元素身份。同一目标在一次结算内只保留最后一个请求。
     ///
     /// # Errors
     ///
     /// 元素未绑定、已卸载或所在窗口隐藏/挂起时返回显式错误；在事件/交付
     /// 处理器之外调用返回 [`ElementRefError::Reentrant`]。
     pub fn scroll_into_view(self) -> Result<(), ElementRefError> {
+        self.queue_scroll(ScrollRequestKind::Reveal)
+    }
+
+    /// 请求宿主把引用元素作为滚动容器移到给定偏移。
+    ///
+    /// 偏移按逻辑点解释，正值把内容向物理负方向平移（向上、向左）。宿主在
+    /// turn 结算后按最新的已提交容器范围逐轴夹取；目标不是滚动容器、未绑定
+    /// 或已卸载时请求被静默丢弃。偏移仍由宿主持有：本调用不改变快照、焦点
+    /// 或元素身份，也不提供偏移回读。同一目标在一次结算内只保留最后一个
+    /// 请求。
+    ///
+    /// # Errors
+    ///
+    /// 与 [`ElementRef::scroll_into_view`] 相同。
+    pub fn scroll_to(self, x: i32, y: i32) -> Result<(), ElementRefError> {
+        self.queue_scroll(ScrollRequestKind::To { x, y })
+    }
+
+    /// 请求宿主把引用元素作为滚动容器按增量滚动。
+    ///
+    /// 增量相对宿主当前已应用的偏移；内容收缩后的旧偏移先按新范围夹取，
+    /// 再叠加增量并再次夹取。其它规则同 [`ElementRef::scroll_to`]。
+    ///
+    /// # Errors
+    ///
+    /// 与 [`ElementRef::scroll_into_view`] 相同。
+    pub fn scroll_by(self, dx: i32, dy: i32) -> Result<(), ElementRefError> {
+        self.queue_scroll(ScrollRequestKind::By { dx, dy })
+    }
+
+    fn queue_scroll(self, kind: ScrollRequestKind) -> Result<(), ElementRefError> {
         self.with_element(|state, id| {
             require_handler_phase(state)?;
             let element = state
@@ -296,7 +327,7 @@ impl ElementRef {
             let tree = state
                 .tree_for_element(element)
                 .ok_or(ElementRefError::Stale)?;
-            state.queue_scroll_request(tree, id);
+            state.queue_scroll_request(tree, id, kind);
             Ok(())
         })
     }
@@ -463,24 +494,55 @@ impl fmt::Debug for ElementAnchor {
     }
 }
 
+/// 滚动请求的意图。
+///
+/// 偏移都是逻辑点；正 `x` / `y` 把内容向物理负方向（左、上）平移。宿主持有
+/// 实际偏移与夹取后的值。
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[non_exhaustive]
+pub enum ScrollRequestKind {
+    /// 把目标元素显露到最近的滚动祖先内。
+    Reveal,
+    /// 把目标元素（必须是滚动容器）移到给定偏移。
+    To {
+        /// 目标水平偏移。
+        x: i32,
+        /// 目标垂直偏移。
+        y: i32,
+    },
+    /// 把目标元素（必须是滚动容器）按增量滚动。
+    By {
+        /// 水平增量。
+        dx: i32,
+        /// 垂直增量。
+        dy: i32,
+    },
+}
+
 /// 一次待宿主应用的滚动请求。
 ///
-/// 运行时只记录目标身份；宿主在 turn 结算后用 [`crate::Runtime::take_scroll_requests`]
+/// 运行时只记录目标身份与意图；宿主在 turn 结算后用 [`crate::Runtime::take_scroll_requests`]
 /// 或 [`crate::Runtime::take_scroll_requests_of`] 取走，并按自己的滚动模型
 /// 计算偏移。请求不改变快照、焦点或元素身份。
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct ScrollRequest {
     target: NodeId,
+    kind: ScrollRequestKind,
 }
 
 impl ScrollRequest {
-    pub(crate) const fn new(target: NodeId) -> Self {
-        Self { target }
+    pub(crate) const fn new(target: NodeId, kind: ScrollRequestKind) -> Self {
+        Self { target, kind }
     }
 
-    /// 需要显露的已提交元素。
+    /// 请求的目标元素；显露请求是待显露元素，偏移请求是滚动容器。
     pub const fn target(self) -> NodeId {
         self.target
+    }
+
+    /// 请求意图与目标偏移/增量。
+    pub const fn kind(self) -> ScrollRequestKind {
+        self.kind
     }
 }
 

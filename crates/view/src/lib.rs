@@ -48,8 +48,8 @@ pub use plan::{
     for_source, intrinsic_element, intrinsic_element_with_ref, intrinsic_styled_element,
     intrinsic_styled_element_with_ref, keyed_attr, semantic_label, semantic_relation,
     semantic_role, semantic_state, semantic_text, show, style_background, style_border_color,
-    style_color, style_height, style_opacity, style_width, styled_element, styled_element_with_ref,
-    text_static,
+    style_color, style_height, style_max_height, style_max_width, style_opacity, style_width,
+    styled_element, styled_element_with_ref, text_static,
 };
 pub use pointer::{
     HitLevel, HitPath, PointerButtons, PointerEvent, PointerEventKind, PointerInput, PointerType,

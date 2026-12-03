@@ -9,7 +9,7 @@ use zenui::{
     CommandSource, Intent, Modifiers, RowWindow, TextKeyHint, TextPressHint, TurnReport, WindowCtx,
 };
 use zenui_host::{ClipboardProvider, multiline_text, single_line_text};
-use zenui_render::{CaretMotion, Point, Scene};
+use zenui_render::{CaretMotion, Point, Scene, ScrollOffset};
 
 use crate::scene_summary::SceneSummary;
 use crate::{LookupError, TestApp, TestError, TestNode, TestTree};
@@ -361,7 +361,7 @@ impl<'a> TestWindow<'a> {
         self.app.host().tree(id).map_or(0, |state| state.scroll)
     }
 
-    /// 设置滚动偏移并按新场景批量更新行窗口；返回结构 turn 的报告。
+    /// 设置窗口根滚动偏移并按新场景批量更新行窗口；返回结构 turn 的报告。
     pub fn scroll_to(&mut self, offset: i32) -> Result<TurnReport, TestError> {
         let max = {
             let scene = self.app.scene_for(self.window_ctx())?;
@@ -369,6 +369,35 @@ impl<'a> TestWindow<'a> {
         };
         let offset = offset.clamp(0, max);
         self.app.set_scroll(self.window_ctx(), offset);
+        self.sync_row_windows()
+    }
+
+    /// 把当前窗口里的一个元素滚动容器移到给定呈现偏移。
+    ///
+    /// 偏移按当前场景的容器内容范围逐轴夹取，与真实宿主的显式滚动路径
+    /// 一致；写入后按新场景批量更新行窗口并结算窗口/会话/滚动请求。偏移
+    /// 是宿主状态，不进入快照。`node` 不是场景中的滚动容器时返回
+    /// [`TestError::NotScrollContainer`]。
+    pub fn scroll_container_to(
+        &mut self,
+        node: NodeId,
+        offset: ScrollOffset,
+    ) -> Result<TurnReport, TestError> {
+        let clamped = {
+            let scene = self.app.scene_for(self.window_ctx())?;
+            let container = scene
+                .scroll_container(Some(node))
+                .ok_or(TestError::NotScrollContainer(node))?;
+            let max = container.max_offset();
+            ScrollOffset::new(offset.x().clamp(0, max.x()), offset.y().clamp(0, max.y()))
+        };
+        self.app
+            .set_container_scroll(self.window_ctx(), Some(node), clamped);
+        self.sync_row_windows()
+    }
+
+    /// 用当前场景的行带窗口刷新运行时挂载窗口；没有行带时是空操作。
+    fn sync_row_windows(&mut self) -> Result<TurnReport, TestError> {
         let bands = {
             let scene = self.app.scene_for(self.window_ctx())?;
             scene

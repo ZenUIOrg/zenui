@@ -1,6 +1,7 @@
 //! 数据页面：表格、数据列表、截断、数值与状态徽标。
 
 use zenui::prelude::*;
+use zenui::ui::{ScrollView, ScrollViewOptions, ScrollViewScrollbar};
 
 /// 表格、数据列表、截断与状态徽标。
 #[component]
@@ -91,6 +92,50 @@ pub(crate) fn DataPage() -> MountResult<MountPlan> {
                     <text class="line-clamp-2 text-sm">"Two lines are allowed here, and the remainder is clipped with an ellipsis once the second line is full."</text>
                     <text class="break-all text-sm">"averylongunbrokenidentifierthatexceedstheavailablewidth"</text>
                 </view>
+            </view>
+            <view class="flex-col gap-2" style:width={once(px(420.0))}>
+                <text class="text-xs text-muted">"Scroll viewport"</text>
+                <ScrollView
+                    label="Scrollable activity"
+                    options={ScrollViewOptions::default()
+                        .height(px(120.0))
+                        .scrollbar(ScrollViewScrollbar::Thin)}
+                >
+                    <view class="flex-col gap-0">
+                        <view class="flex-row items-center justify-between px-2 bg-control" style:height={once(px(26.0))}>
+                            <text class="text-sm">"Worker restarted"</text>
+                            <text class="text-xs text-muted">"09:12"</text>
+                        </view>
+                        <view class="flex-row items-center justify-between px-2" style:height={once(px(26.0))}>
+                            <text class="text-sm">"Cache warmed"</text>
+                            <text class="text-xs text-muted">"09:10"</text>
+                        </view>
+                        <view class="flex-row items-center justify-between px-2 bg-control" style:height={once(px(26.0))}>
+                            <text class="text-sm">"Index rebuilt"</text>
+                            <text class="text-xs text-muted">"09:04"</text>
+                        </view>
+                        <view class="flex-row items-center justify-between px-2" style:height={once(px(26.0))}>
+                            <text class="text-sm">"Backup verified"</text>
+                            <text class="text-xs text-muted">"08:58"</text>
+                        </view>
+                        <view class="flex-row items-center justify-between px-2 bg-control" style:height={once(px(26.0))}>
+                            <text class="text-sm">"Deploy promoted"</text>
+                            <text class="text-xs text-muted">"08:47"</text>
+                        </view>
+                        <view class="flex-row items-center justify-between px-2" style:height={once(px(26.0))}>
+                            <text class="text-sm">"Schema migrated"</text>
+                            <text class="text-xs text-muted">"08:31"</text>
+                        </view>
+                        <view class="flex-row items-center justify-between px-2 bg-control" style:height={once(px(26.0))}>
+                            <text class="text-sm">"Invite accepted"</text>
+                            <text class="text-xs text-muted">"08:22"</text>
+                        </view>
+                        <view class="flex-row items-center justify-between px-2" style:height={once(px(26.0))}>
+                            <text class="text-sm">"Session expired"</text>
+                            <text class="text-xs text-muted">"08:05"</text>
+                        </view>
+                    </view>
+                </ScrollView>
             </view>
             <view class="flex-row gap-3 items-center">
                 <text class="text-xs text-muted">"Badges"</text>

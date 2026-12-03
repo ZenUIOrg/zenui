@@ -12,6 +12,7 @@ mod feedback;
 mod menu;
 mod navigation;
 mod popover_toast;
+mod scroll;
 mod select_listbox;
 mod selection_controls;
 mod slider;

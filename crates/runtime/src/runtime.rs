@@ -826,7 +826,8 @@ pub(crate) struct State {
     /// 本次最外层 turn 已结算的能力命令数；用于有界结算。
     pub(crate) settlement_capabilities: u32,
     /// 宿主尚未取走的滚动请求，按树保存；同一目标只保留一次。
-    pub(crate) pending_scroll_requests: BTreeMap<TreeSlot, Vec<NodeId>>,
+    pub(crate) pending_scroll_requests:
+        BTreeMap<TreeSlot, Vec<(NodeId, crate::element_ref::ScrollRequestKind)>>,
     /// 每棵树按已提交 revision 缓存的模态作用域根；焦点遍历、inert 与
     /// 作用域同步读同一份结果。
     modal_cache: RefCell<BTreeMap<TreeSlot, ModalRootCache>>,

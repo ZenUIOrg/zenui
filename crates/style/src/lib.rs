@@ -121,6 +121,8 @@ pub enum Property {
     AspectRatio,
     /// 剩余空间中的增长权重。
     FlexGrow,
+    /// 主轴空间不足时的收缩权重；`0` 保持声明尺寸，不参与压缩。
+    FlexShrink,
     /// 同级绘制顺序；只影响绘制与命中，不影响布局。
     ZIndex,
     /// 背景颜色。
@@ -1016,6 +1018,8 @@ pub enum StyleValue {
     AspectRatio(AspectRatio),
     /// 占据剩余空间。
     Grow,
+    /// 不参与主轴收缩；滚动内容用它保住声明尺寸。
+    Shrink,
     /// 语义角色或显式颜色。
     Color(Color),
     /// 动态长度。

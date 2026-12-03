@@ -407,16 +407,15 @@ fn lower_style(
             "an Opacity",
             "`Opacity::percent(50)`",
         ),
-        "style:width" => (
-            quote! { style_width },
-            "a Length",
-            "`px(12.0)` or `em(1.5)`",
-        ),
-        "style:height" => (
-            quote! { style_height },
-            "a Length",
-            "`px(12.0)` or `em(1.5)`",
-        ),
+        "style:width" | "style:height" | "style:max-width" | "style:max-height" => {
+            let constructor = match key {
+                "style:width" => quote! { style_width },
+                "style:height" => quote! { style_height },
+                "style:max-width" => quote! { style_max_width },
+                _ => quote! { style_max_height },
+            };
+            (constructor, "a Length", "`px(12.0)` or `em(1.5)`")
+        }
         other => {
             return Err(syn::Error::new_spanned(
                 &attribute.key,
@@ -720,6 +719,7 @@ fn style_value_tokens(value: StyleValue, root: &syn::Path) -> TokenStream {
             }
         }
         StyleValue::Grow => quote! { #root::style::StyleValue::Grow },
+        StyleValue::Shrink => quote! { #root::style::StyleValue::Shrink },
         StyleValue::Color(color) => {
             let color = color_tokens(color, root);
             quote! { #root::style::StyleValue::Color(#color) }

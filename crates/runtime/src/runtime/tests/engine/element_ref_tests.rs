@@ -393,11 +393,14 @@ fn scroll_dismiss_timer_and_close_report_typed_results() {
                 <button
                     aria:label="scroll"
                     on:click={move || {
-                        // 同一目标重复请求在一次结算内只保留一次。
+                        // 同一目标重复请求在一次结算内只保留最后一个意图。
                         let first = target.scroll_into_view();
-                        let second = target.scroll_into_view();
-                        if first.is_err() || second.is_err() {
-                            scroll_errors.borrow_mut().push(first.err().or(second.err()).unwrap());
+                        let second = target.scroll_to(0, 40);
+                        let third = target.scroll_by(0, -10);
+                        if first.is_err() || second.is_err() || third.is_err() {
+                            scroll_errors
+                                .borrow_mut()
+                                .push(first.err().or(second.err()).or(third.err()).unwrap());
                         }
                     }}
                 >"Scroll"</button>
@@ -427,6 +430,11 @@ fn scroll_dismiss_timer_and_close_report_typed_results() {
     let requests = app.take_scroll_requests();
     assert_eq!(requests.len(), 1, "duplicate targets are coalesced");
     assert_eq!(requests[0].target(), target);
+    assert_eq!(
+        requests[0].kind(),
+        ScrollRequestKind::By { dx: 0, dy: -10 },
+        "the last intent for a target wins"
+    );
 
     let capabilities = labelled(&app.presentation().expect("snapshot"), "capabilities");
     app.activate_node(capabilities).expect("capability click");
@@ -438,6 +446,46 @@ fn scroll_dismiss_timer_and_close_report_typed_results() {
             ElementRefError::NotInWindow,
         ]
     );
+}
+
+#[test]
+fn scroll_commands_carry_their_kind_to_the_host() {
+    let mut app = Runtime::new();
+    app.mount(|| {
+        let target = element_ref();
+        view! {
+            <view>
+                <view ref={target} aria:label="target" />
+                <button
+                    aria:label="to"
+                    on:click={move || {
+                        let _ = target.scroll_to(4, 8);
+                    }}
+                >"To"</button>
+                <button
+                    aria:label="by"
+                    on:click={move || {
+                        let _ = target.scroll_by(-2, 3);
+                    }}
+                >"By"</button>
+            </view>
+        }
+    })
+    .expect("mount");
+    let snapshot = app.presentation().expect("snapshot");
+    let target = labelled(&snapshot, "target");
+    let to = labelled(&snapshot, "to");
+    app.activate_node(to).expect("to click");
+    let requests = app.take_scroll_requests();
+    assert_eq!(requests.len(), 1);
+    assert_eq!(requests[0].target(), target);
+    assert_eq!(requests[0].kind(), ScrollRequestKind::To { x: 4, y: 8 });
+
+    let by = labelled(&app.presentation().expect("snapshot"), "by");
+    app.activate_node(by).expect("by click");
+    let requests = app.take_scroll_requests();
+    assert_eq!(requests.len(), 1);
+    assert_eq!(requests[0].kind(), ScrollRequestKind::By { dx: -2, dy: 3 });
 }
 
 #[test]

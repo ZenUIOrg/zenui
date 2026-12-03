@@ -59,7 +59,10 @@ fn a_click_updates_the_window() -> Result<(), zenui_test::TestError> {
 - `select(label, start, end)`：设置字符 selection，不派发事件。
 - `key(key, modifiers)`：发给当前焦点节点；窗口没有焦点时发给窗口根。
 - `focus(label)`、`copy()`、`cut()`、`paste()`、`command(id, source)`。
-- `scroll_offset()`：当前测试宿主持有的滚动偏移。
+- `scroll_offset()`：当前测试宿主持有的窗口根滚动偏移。
+- `scroll_to(offset)` / `scroll_container_to(node, offset)`：把窗口根或某个元素滚动容器移到给定呈现偏移；按当前场景夹取后批量更新行窗口。目标不是滚动容器时返回 `TestError::NotScrollContainer`。
+
+`wheel` 与 `key` 只派发 runtime 的 typed 事件，不模拟宿主的默认滚动动作；滚轮链、键盘翻页与滚动条拖动在 `zenui-windows` 的容器级测试中覆盖。
 
 每个产生 turn 的注入在返回前结算窗口请求、会话请求与元素引用排队的滚动请求；滚动请求按场景的逐容器显露计算（`scroll_offsets_to_reveal_within`）更新窗口根与元素容器的偏移，读取方法不会推进 turn。处理器里的 `ElementRef::focus` / `blur` 与真实宿主一样在 turn 收尾结算。任务交付与文件对话框保持显式：
 
