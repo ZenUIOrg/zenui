@@ -111,7 +111,10 @@ pub fn ToastHost(controller: ToastQueue) -> MountResult<MountPlan> {
             keyed_attr(
                 "align",
                 AttrKey::Align,
-                options.placement_value().align().name(),
+                options
+                    .placement_value()
+                    .align(options.direction_value())
+                    .name(),
             ),
             keyed_attr("offset", AttrKey::Offset, Read::Static(String::from("0"))),
             keyed_attr("collision", AttrKey::Collision, "clamp"),

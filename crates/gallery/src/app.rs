@@ -1,10 +1,12 @@
 //! 可见 gallery：页面导航、主题切换与全部页面组件。
 
 use zenui::prelude::*;
+use zenui::ui::{ScrollView, ScrollViewOptions, ScrollViewScrollbar};
 
 use crate::pages::{
-    ActionsPage, DataPageHost, DisplayPage, FeedbackPage, FormsPage, HighContrastPage,
-    NavigationPage, OverlaysPage, Page, PanelsPage, RtlPage, StatesPage, TextScalePage, ThemesPage,
+    ActionsPage, CommandsPage, DataPageHost, DisplayPage, FeedbackPage, FormsPage,
+    HighContrastPage, NavigationPage, OverlaysPage, Page, PanelsPage, RtlPage, StatesPage,
+    TextScalePage, ThemesPage,
 };
 
 /// 可见 gallery 的窗口目录键。
@@ -134,6 +136,12 @@ pub fn GalleryApp(window: WindowCtx) -> MountResult<MountPlan> {
                     pressed={memo(move || page.get() == Page::HighContrast)}
                     on:click={move || page.set(Page::HighContrast)}
                 >"High contrast"</button>
+                <button
+                    class="w-full text-start px-3 py-2 rounded-md bg-control aria-pressed:bg-accent aria-pressed:text-inverse"
+                    label="Commands page"
+                    pressed={memo(move || page.get() == Page::Commands)}
+                    on:click={move || page.set(Page::Commands)}
+                >"Commands"</button>
             </view>
             <view class="flex-col gap-3" style:width={once(px(872.0))}>
                 <view class="flex-row justify-between items-center">
@@ -144,7 +152,14 @@ pub fn GalleryApp(window: WindowCtx) -> MountResult<MountPlan> {
                         on:click={move || toggle_theme()}
                     >"Toggle theme"</button>
                 </view>
-                <PageBody page={page} />
+                <ScrollView
+                    label="Page content"
+                    options={ScrollViewOptions::default()
+                        .height(px(648.0))
+                        .scrollbar(ScrollViewScrollbar::Auto)}
+                >
+                    <PageBody page={page} />
+                </ScrollView>
             </view>
         </view>
     }
@@ -164,6 +179,7 @@ fn PageBody(page: Signal<Page>) -> MountResult<MountPlan> {
     let themes = memo(move || page.get() == Page::Themes);
     let rtl = memo(move || page.get() == Page::Rtl);
     let text_scale = memo(move || page.get() == Page::TextScale);
+    let commands = memo(move || page.get() == Page::Commands);
     view! {
 
         <Show when={actions} fallback={move || view! {
@@ -178,7 +194,11 @@ fn PageBody(page: Signal<Page>) -> MountResult<MountPlan> {
                                         <Show when={themes} fallback={move || view! {
                                             <Show when={rtl} fallback={move || view! {
                                                 <Show when={text_scale} fallback={move || view! {
-                                                    <HighContrastPage />
+                                                    <Show when={commands} fallback={move || view! {
+                                                        <HighContrastPage />
+                                                    }}>
+                                                        <CommandsPage />
+                                                    </Show>
                                                 }}>
                                                     <TextScalePage />
                                                 </Show>
@@ -268,7 +288,16 @@ mod tests {
             "the modal dialog's own buttons can close it"
         );
         runtime
-            .click_label("Copy")
-            .expect("the menu is interactive again after the dialog closes");
+            .click_label("Show help")
+            .expect("the page is interactive again after the dialog closes");
+
+        runtime
+            .click_label("Commands page")
+            .expect("switch to commands");
+        let snapshot = runtime.presentation_of(window).expect("commands snapshot");
+        assert!(
+            snapshot.find_label("Command palette").is_some(),
+            "the command palette page replaces the overlays page"
+        );
     }
 }

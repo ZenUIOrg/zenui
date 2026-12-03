@@ -3,6 +3,10 @@
 //! 页面不读取系统偏好；高对比度单元由矩阵的固定主题与 `SceneEnv` 标志提供。
 
 use zenui::prelude::*;
+use zenui::ui::{
+    Button, ButtonOptions, ButtonVariant, Checkbox, TextField, TextFieldOptions, TextFieldValue,
+    ToggleControlConfig,
+};
 
 /// 高对比度主题下的边框、焦点环与对比样本。
 #[component]
@@ -41,12 +45,30 @@ pub(crate) fn HighContrastPage() -> MountResult<MountPlan> {
                 <view class="flex-col gap-2 p-3 bg-surface border rounded-md" style:width={once(px(260.0))}>
                     <text class="text-sm font-semibold">"Controls"</text>
                     <view class="flex-row gap-2 items-center">
-                        <button class="bg-accent text-inverse rounded-md px-3 py-1" label="Contrast action">"Action"</button>
-                        <button class="bg-control rounded-md px-3 py-1" label="Contrast secondary">"Secondary"</button>
+                        <Button
+                            label="Contrast action"
+                            on_click={|| {}}
+                            options={ButtonOptions::default().variant(ButtonVariant::Primary)}
+                        />
+                        <Button
+                            label="Contrast secondary"
+                            on_click={|| {}}
+                            options={ButtonOptions::default()}
+                        />
                     </view>
                     <view class="flex-row gap-2 items-center">
-                        <checkbox label="Contrast checked" checked={true} />
-                        <text-input label="Contrast input" placeholder="Input" />
+                        <Checkbox
+                            checked={true}
+                            label="Contrast checked"
+                            config={ToggleControlConfig::default()}
+                            on_change={|_next: bool| {}}
+                        />
+                        <TextField
+                            label="Contrast input"
+                            value={TextFieldValue::Uncontrolled(String::new())}
+                            on_input={|_next: String| {}}
+                            options={TextFieldOptions::new().placeholder("Input")}
+                        />
                     </view>
                 </view>
             </view>

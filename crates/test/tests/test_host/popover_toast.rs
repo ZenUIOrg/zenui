@@ -10,6 +10,7 @@ use zenui::Modifiers;
 use zenui::WindowSpec;
 use zenui::prelude::*;
 use zenui::presentation::SnapshotAttr;
+use zenui::style::Direction;
 use zenui::style::vocabulary::{PlacementAlign, PlacementSide, Role};
 use zenui::ui::{
     Popconfirm, PopconfirmOptions, Popover, PopoverController, PopoverOptions, PopoverTrigger,
@@ -42,6 +43,65 @@ fn popover_window(_: WindowCtx) -> MountResult<MountPlan> {
             <button aria:label="Behind">"Behind"</button>
         </view>
     }
+}
+
+fn arrow_popover_window(_: WindowCtx) -> MountResult<MountPlan> {
+    let controller = PopoverController::new(
+        PopoverOptions::default()
+            .side(PlacementSide::Right)
+            .arrow(true),
+    )?;
+    view! {
+        <view class="w-full h-full">
+            <Popover
+                label="Settings"
+                trigger_label="Open settings"
+                controller={controller}
+                trigger={trigger("Open settings")}
+            >
+                <text aria:label="Panel body">"Panel body"</text>
+            </Popover>
+        </view>
+    }
+}
+
+#[test]
+fn the_arrow_stays_on_the_panels_physical_anchor_edge_in_rtl() {
+    let mut app = TestApp::new();
+    app.declare_windows(|catalog| {
+        catalog.window(WindowSpec::new("main").primary(), arrow_popover_window)?;
+        Ok(())
+    })
+    .expect("catalog");
+    app.host_mut().set_direction(Direction::Rtl);
+    let window = app.show("main").expect("show");
+    let mut win = app.window(window).expect("view");
+    win.click("Open settings").expect("open the popover");
+
+    let (panel_rect, arrow_rect) = {
+        let snapshot = win.snapshot().expect("snapshot");
+        let panel = snapshot
+            .elements()
+            .find(|element| element.label() == Some("Settings"))
+            .expect("the panel");
+        let arrow = snapshot
+            .elements()
+            .find(|element| element.tag() == "icon")
+            .expect("the arrow");
+        let scene = win.scene().expect("scene");
+        (
+            scene.node(panel.id()).expect("panel rect").rect(),
+            scene.node(arrow.id()).expect("arrow rect").rect(),
+        )
+    };
+    assert!(
+        arrow_rect.x >= panel_rect.x,
+        "the arrow stays inside the panel: {arrow_rect:?} vs {panel_rect:?}"
+    );
+    assert!(
+        arrow_rect.x - panel_rect.x < 16.0,
+        "the right-side popover keeps its arrow on the physical left edge in RTL: {arrow_rect:?} vs {panel_rect:?}"
+    );
 }
 
 fn focused_label(win: &mut zenui_test::TestWindow<'_>) -> Option<String> {
@@ -683,6 +743,47 @@ fn toasts_stack_in_the_requested_corner_and_announce_through_a_live_region() {
             .elements()
             .any(|element| element.text() == "Saved"),
         "the expired toast left the tree"
+    );
+}
+
+#[test]
+fn rtl_keeps_the_physical_bottom_right_toast_corner() {
+    let mut app = TestApp::new();
+    app.host_mut().set_direction(Direction::Rtl);
+    let queue = app
+        .setup(|| {
+            ToastQueue::new(
+                ToastOptions::new(1, ToastPlacement::BottomRight).direction(Direction::Rtl),
+            )
+        })
+        .expect("setup")
+        .expect("queue");
+    let clock = Rc::new(Cell::new(Duration::ZERO));
+    let factory_queue = queue.clone();
+    let factory_clock = Rc::clone(&clock);
+    app.declare_windows(|catalog| {
+        catalog.window(
+            WindowSpec::new("main").primary(),
+            toast_window(factory_queue, factory_clock),
+        )?;
+        Ok(())
+    })
+    .expect("catalog");
+    let window = app.show("main").expect("show");
+    let mut win = app.window(window).expect("view");
+    win.click("Push").expect("push");
+
+    let overlay = overlay_id(&mut win);
+    let (rect, viewport_width) = {
+        let scene = win.scene().expect("scene");
+        (
+            scene.node(overlay).expect("overlay").rect(),
+            scene.viewport().width(),
+        )
+    };
+    assert!(
+        rect.x > viewport_width / 2.0,
+        "the bottom-right corner stays on the physical right in RTL: {rect:?}"
     );
 }
 

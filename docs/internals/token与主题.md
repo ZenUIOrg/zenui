@@ -166,6 +166,22 @@ class 词表是封闭的 token 名表，不是数值表：每条声明携带 `St
 
 内建主题之外，应用可以从 `Theme::light()`/`dark()` 出发覆盖个别 token；覆盖后的主题只改变被改写的取值。`Theme::empty()` 或不完整的自定义主题在场景构建时报告缺失 token：class 或 inline `Color::Token` 引用缺失值返回 `MissingStyleToken`，绘制调色板缺失颜色 token 返回 `MissingThemeToken`。
 
+## 组件消费与覆盖
+
+组件层不保存颜色常量，也不接受用户传入的 class 字符串。每个组件的静态样式表在首次使用时由 `parse_class_literal` 解析成 token 引用；少量需要按变体选择 token 的视觉（例如 toast 的 info/success/warning/destructive 强调条）通过 inline `style_background(Color::Token(...))` 引用同一套颜色 token。两者都只在场景构建时按环境主题解析，高对比度与自定义主题因此自动生效。
+
+| 组件族 | 主要 token 类别 | 说明 |
+| --- | --- | --- |
+| 动作组件（`Button`/`IconButton`/`ToggleButton`/`Link`） | 颜色、间距、圆角、字号、字重、焦点环 | 变体只选择封闭 token 组合；`Link` 的默认/已访问/禁用色分别读取 foreground/primary/muted/disabled 角色 |
+| 选择控件与列表（`Checkbox`/`Switch`/`RadioGroup`/`Listbox`/`Select`） | 颜色、间距、圆角、焦点环、z 层级 | 选中/部分选中只切换 token 组合，不写死指示器颜色 |
+| 文本字段族 | 颜色、间距、圆角、字号、边框宽度 | 标签、描述与错误文本读取 foreground/muted/destructive；无效边框使用 destructive token |
+| 导航与折叠（`Tabs`/`Accordion`/`Collapsible`/`SegmentedControl`/`Toolbar`/`Pagination`） | 颜色、间距、字号、动效 | 选中态与焦点环来自颜色 token；展开/切换声明 `transition-fast` |
+| 浮层与面板（`Popover`/`Popconfirm`/`ToastHost`/`Dialog`/`Sheet`/`Drawer`/`Menu`） | 颜色、间距、圆角、阴影、z 层级、动效 | 表面、边框与阴影全部来自 token；模态遮罩使用 `color.overlay`；进入/退出沿用 `motion.*` token |
+| 反馈与展示（`Progress`/`Spinner`/`Separator`/`Badge`/`Avatar`/`Skeleton`） | 颜色、间距、圆角、字号、尺寸 | 色调只选择 accent/destructive/中性或状态 token；循环动画只声明 `animate-*` |
+| 表格、树与滑块 | 颜色、间距、圆角、字号、z 层级、动效 | 行状态（选中/禁用/斑马纹）来自 token；滑块轨道与 thumb 只使用控件/强调色 token |
+
+gallery 的 themes 页渲染全部 24 个颜色角色，数据表页、高对比度页与 RTL 页各自覆盖组件在不同主题与方向下的替换值；离屏黄金矩阵对每个页面渲染 light/dark/高对比度 × 100%/150% 组合。高对比度把每个颜色角色映射到宿主采样的系统颜色，组件不需要单独分支。
+
 ## 迁移边界
 
 - `RenderPalette` 只由 `from_theme` 构造；没有内建 light/dark/高对比度构造，也没有 `Default`。`Scene::palette()` 是绘制路径唯一读取的那份，类型不提供任何独立于主题的取值来源。
@@ -184,8 +200,11 @@ class 词表是封闭的 token 名表：`bg-[#ff0000]`、`p-[7px]`、`rounded-[3
 
 场景与像素测试固定了主题的消费行为：`shadow-*` 解析成 token 几何与 `color.shadow` 颜色且只扩大绘制范围，`transition-*` 解析成毫秒与曲线并只在目标变化时产生中间帧，绘制变换按定档进入 `ResolvedStyle` 且不改变稳定几何；同一快照在浅色与深色主题下得到不同的颜色但相同几何；自定义主题覆盖间距 token 会改变布局；调色板完整但不含 class 引用 token 的主题是 `MissingStyleToken`；inline `Color::Token` 与 class 颜色一样按环境主题解析，缺失时是 `MissingStyleToken`；场景报告从环境主题派生的调色板，主题切换改变调色板与像素但保留几何；空主题缺少调色板颜色 token 是 `MissingThemeToken`；高对比度主题把清屏色与内建视觉改为系统颜色，且不修改环境主题。尺寸断点同样由主题提供：场景测试用覆盖后的 `breakpoint.*` 验证视口与 container 条件同时使用新阈值；缺失断点 token 是 `MissingStyleToken`。外轮廓与焦点环走同一条 token 路径：`outline-*`/`ring-*` 的宽度、间隙、颜色与圆角进入 `ResolvedStyle`，像素测试覆盖带宽、间隙、圆角与窗口 scale 以及 light/dark/高对比度取值；`focus-visible:ring` 只在键盘模态绘制，场景测试固定矩形、命中与 UIA 边界不变。
 
+gallery 的 themes 页渲染全部 24 个颜色角色并列出名称；13 个页面的离屏矩阵在 light/dark/高对比度 × 100%/150% 下解析同一套 token。组件样式表的颜色、间距、圆角、阴影与动效声明都来自 token 或 intrinsic 调色板，组件代码不包含 RGBA 字面值；`cargo test -p zenui-ui --locked` 与各组件入口测试固定变体到 token 的映射。
+
 ```sh,ignore
 cargo test -p zenui-style --locked
+cargo test -p zenui-gallery --locked
 ```
 
 ## 相关文档

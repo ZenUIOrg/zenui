@@ -1,9 +1,14 @@
-//! 表单页面：字段标签、值、禁用/只读/无效状态、复选框与提交。
+//! 表单页面：文本字段族、选择控件、字段组合、禁用/只读/无效与提交。
 
 use zenui::prelude::*;
-use zenui::ui::{SearchInput, SearchInputOptions, TextFieldValue, Textarea, TextareaOptions};
+use zenui::ui::{
+    Checkbox, CheckboxValue, Field, FieldContext, FieldOptions, NumberInput, NumberInputOptions,
+    PasswordInput, RadioGroup, RadioGroupConfig, RadioItem, SearchInput, SearchInputOptions,
+    Switch, TextField, TextFieldOptions, TextFieldValue, Textarea, TextareaOptions,
+    ToggleControlConfig,
+};
 
-/// 文本输入、搜索、多行输入、复选框与表单提交。
+/// 文本输入、搜索、选择控件、字段组合与表单提交。
 #[component]
 pub(crate) fn FormsPage() -> MountResult<MountPlan> {
     let email_label = element_ref();
@@ -11,12 +16,15 @@ pub(crate) fn FormsPage() -> MountResult<MountPlan> {
     let search = signal(String::from("components"));
     let notes = signal(String::from("Deterministic layout notes."));
     let subscribe = signal(true);
+    let wifi = signal(true);
+    let size = signal(Some(1_usize));
+    let field_query = signal(String::from("layout"));
     let submitted = signal(0_i32);
     view! {
         <view role="main" class="flex-col gap-4 p-6 bg-surface">
             <text class="text-xl font-bold">"Forms"</text>
             <text class="text-sm text-muted">
-                "Fields cover labels, values, required, invalid, disabled, read-only, password, search and multiline."
+                "Fields cover labels, values, required, invalid, disabled, read-only, password, search and multiline; the Field composition owns label, description and error relations."
             </text>
             <view class="flex-col gap-1" style:width={once(px(360.0))}>
                 <SearchInput
@@ -45,17 +53,15 @@ pub(crate) fn FormsPage() -> MountResult<MountPlan> {
                     />
                 </view>
                 <view class="flex-col gap-1">
-                    <text class="text-sm font-medium">"Recovery email"</text>
-                    <text-input
+                    <TextField
                         label="Recovery email"
-                        class="invalid:border-accent"
-                        value="not-an-address"
-                        required={true}
-                        invalid={true}
+                        value={TextFieldValue::Uncontrolled(String::from("not-an-address"))}
+                        on_input={|_next: String| {}}
+                        options={TextFieldOptions::new()
+                            .required(true)
+                            .invalid(true)
+                            .error("Enter a valid email address.")}
                     />
-                    <text role="alert" label="Email error" class="text-xs text-muted">
-                        "Enter a valid email address."
-                    </text>
                 </view>
                 <view class="flex-row gap-4">
                     <view class="flex-col gap-1" style:width={once(px(280.0))}>
@@ -71,31 +77,96 @@ pub(crate) fn FormsPage() -> MountResult<MountPlan> {
                         />
                     </view>
                     <view class="flex-col gap-2">
-                        <checkbox
-                            label="Subscribe"
+                        <Checkbox
                             checked={subscribe}
-                            on:change={move |next: bool| subscribe.set(next)}
+                            label="Subscribe"
+                            config={ToggleControlConfig::default()}
+                            on_change={move |next: bool| subscribe.set(next)}
                         />
-                        <checkbox label="Checked by default" checked={true} />
-                        <checkbox label="Indeterminate" checked={false} indeterminate={true} />
-                        <checkbox label="Disabled checked" checked={true} disabled={true} />
+                        <Checkbox
+                            checked={CheckboxValue::mixed()}
+                            label="Indeterminate"
+                            config={ToggleControlConfig::default()}
+                            on_change={|_next: bool| {}}
+                        />
+                        <Checkbox
+                            checked={true}
+                            label="Disabled checked"
+                            config={ToggleControlConfig::default().disabled(true)}
+                            on_change={|_next: bool| {}}
+                        />
+                        <Switch
+                            checked={wifi}
+                            label="Wi-Fi"
+                            config={ToggleControlConfig::default().access_key('w')}
+                            on_change={move |next: bool| wifi.set(next)}
+                        />
+                        <Switch
+                            checked={false}
+                            label="Locked switch"
+                            config={ToggleControlConfig::default().read_only(true)}
+                            on_change={|_next: bool| {}}
+                        />
+                    </view>
+                    <view class="flex-col gap-2">
+                        <RadioGroup
+                            items={vec![
+                                RadioItem::new("Small"),
+                                RadioItem::new("Medium"),
+                                RadioItem::new("Large").disabled(true),
+                            ]}
+                            selected={size}
+                            label="Size"
+                            config={RadioGroupConfig::horizontal().description("Pick one")}
+                            on_change={move |index: usize| size.set(Some(index))}
+                        />
+                        <text class="text-xs text-muted">"Read-only keeps focus and UIA selection."</text>
                     </view>
                 </view>
                 <view class="flex-row gap-3">
                     <view class="flex-col gap-1">
-                        <text class="text-sm font-medium">"Password"</text>
-                        <text-input label="Password" value="secret" password={true} />
+                        <PasswordInput
+                            label="Password"
+                            value={TextFieldValue::Uncontrolled(String::from("secret"))}
+                            on_input={|_next: String| {}}
+                            options={TextFieldOptions::new().description("At least 8 characters.")}
+                        />
                     </view>
-                    <view class="flex-col gap-1">
-                        <text class="text-sm font-medium">"Locked"</text>
-                        <text-input label="Locked value" value="Read only" read-only={true} />
-                    </view>
-                    <view class="flex-col gap-1">
-                        <text class="text-sm font-medium">"Unavailable"</text>
-                        <text-input label="Disabled value" value="Disabled" disabled={true} />
+                    <view class="flex-col gap-1" style:width={once(px(160.0))}>
+                        <NumberInput
+                            label="Quantity"
+                            value={Some(3.0_f64)}
+                            on_change={|_next: Option<f64>| {}}
+                            options={NumberInputOptions::new()
+                                .min(0.0)
+                                .max(99.0)
+                                .step(1.0)}
+                        />
                     </view>
                 </view>
-                <view class="flex-row gap-3 items-center">
+                <view class="flex-row gap-4 items-center">
+                    <view class="flex-col gap-1" style:width={once(px(280.0))}>
+                        <Field
+                            label="Search"
+                            options={FieldOptions::new()
+                                .description("Filters the table below.")
+                                .required(true)
+                                .error("Enter a query")}
+                            control={move |field: FieldContext| view! {
+                                <text-input
+                                    ref={field.control()}
+                                    labelled-by={field.label()}
+                                    described-by={field.description()}
+                                    required={field.required()}
+                                    invalid={field.invalid()}
+                                    read-only={field.read_only()}
+                                    disabled={field.disabled()}
+                                    value={field_query}
+                                    on:input={move |next: String| field_query.set(next)}
+                                />
+                            }}
+                        />
+                    </view>
                     <button
                         type="submit"
                         class="bg-accent text-inverse rounded-md px-4 py-2 font-semibold"

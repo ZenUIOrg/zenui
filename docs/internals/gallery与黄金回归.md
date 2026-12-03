@@ -2,28 +2,28 @@
 
 本页是 `zenui-gallery` 验证应用、确定性离屏绘制记录矩阵、黄金更新策略与证据边界的 canonical home。页面与绘制记录的实现位于 `crates/gallery/`；测试层预算与执行规则见[测试架构](测试架构.md)，主题与 token 语义见[设计 token 与主题](token与主题.md)。
 
-`zenui-gallery` 不属于公共 SDK 面，也不发布。它把 intrinsic 控件、主题、方向、文本缩放与状态组合成十四个页面，离屏与可见 gallery 挂载同一份组件实现。
+`zenui-gallery` 不属于公共 SDK 面，也不发布。它把组件、主题、方向、文本缩放与状态组合成十四个页面，离屏与可见 gallery 挂载同一份实现。
 
 ## 页面
 
 | 页面 | 覆盖 |
 | --- | --- |
-| actions | accent/中性/危险/选中/禁用/loading 按钮、图标动作、access key、表单提交 |
-| forms | 字段标签与 `labelled-by`、值、required/invalid、禁用/只读、password、`SearchInput` 与 `Textarea` 组件行、复选框与提交 |
-| overlays | 锚定菜单、tooltip、打开的 `Dialog` 与从对话框内打开的 `AlertDialog`；模态背景 inert、Tab 陷阱与确认/取消在页面单元测试与组件测试中验证 |
-| panels | 打开的模态 `Sheet` 与左侧非模态 `Drawer`；边缘锚定、滑入起始帧、焦点与页面交互在组件与公共测试宿主中验证 |
-| navigation | `Breadcrumb` 的完整与折叠路径、标签条、列表侧栏、菜单与工具栏 |
-| feedback | status/alert 实时区域、`Meter` 阈值测量、四种 `Alert` 变体、`Kbd` 组合与 `VisuallyHidden`、toast 视觉栈、进度、loading 与空状态 |
-| display | 排版阶梯、token 色块、阴影/圆角卡片、17 个内建图标、`Image` 的 fit/圆角/加载/失败行与 `Avatar` 的首字母/图像/加载/失败行、边框/焦点环、绘制变换与组件层 `Label` |
-| data | 基础表格（吸顶表头、窗口化正文行、斑马纹、选中与禁用行）、table/row/cell 角色、数据列表、截断、数值与状态徽标；`ScrollView` 固定高度视口、覆盖式滚动条与裁剪 |
-| states | disabled、read-only、loading、invalid、选中/按下、Select 与单选/多选/禁用 listbox、`SegmentedControl`、`Toolbar` 与 `Pagination`、`Textarea` 的禁用/只读/无效行、`DataGrid` 的禁用/只读/加载行、Calendar/DatePicker、单选与可勾选多选树、RangeCalendar 范围选中状态，以及 DateRangePicker/TimePicker、组合框与建议列表的静态矩阵和 `ResizableSplit` 的水平分栏、`DragReorder` 的选中/禁用行；loading 是禁用动作与进度的组合，SDK 没有独立 loading 语义 |
-| themes | 24 个颜色角色中的主要样本、文本角色与调色板控件 |
-| rtl | 逻辑对齐、行序与 `mirror-rtl` 方向性图标；矩阵同时渲染 LTR 与 RTL |
-| text-scale | `px` 与 `em` 的差异；矩阵同时渲染 100% 与 150% 文本缩放 |
-| high-contrast | 边框、焦点环与对比样本；高对比度单元使用固定样例系统配色 |
+| actions | `Button` 的 primary/secondary/ghost/destructive 变体与三档尺寸、`IconButton`、`ToggleButton`、`Link`、access key、禁用/loading 与表单提交 |
+| forms | `SearchInput`、`TextField`、`PasswordInput`、`NumberInput`、`Field` 组合、required/invalid/禁用/只读、`Checkbox` 三态、`Switch`、`RadioGroup`、`Textarea` 与提交 |
+| overlays | 锚定 tooltip、打开的 `Dialog` 与从对话框内打开的 `AlertDialog`；模态背景 inert、Tab 陷阱与确认/取消在页面单元测试与组件测试中验证 |
+| panels | 打开的模态 `Sheet`、左侧非模态 `Drawer` 与 sheet 内打开的 `Popconfirm`；边缘锚定、滑入起始帧、焦点与页面交互在组件与公共测试宿主中验证 |
+| navigation | `Breadcrumb` 的完整与折叠路径、`Tabs`、`Accordion`、`Collapsible`、`DropdownMenu` 与默认打开的 `Popover` |
+| feedback | status/alert 实时区域、四种 `Alert` 变体、`Meter` 阈值测量、`Kbd` 与 `VisuallyHidden`、`ToastHost` 队列（页内按钮入队成功与危险 toast）、确定/不确定 `Progress`、`Spinner`、`Separator`、`Badge`、`Avatar`、`Skeleton` 与空状态 |
+| display | 排版阶梯、阴影/圆角卡片、9 个内建图标、`Image` 的 fit/圆角/加载/失败行与 `Avatar` 的首字母/图像/加载/失败行、边框/焦点环、绘制变换与组件层 `Label` |
+| data | 基础表格（吸顶表头、窗口化正文行、斑马纹、选中与禁用行）、table/row/cell 角色、数据列表、截断、组件层 `Badge`；`ScrollView` 固定高度视口、覆盖式滚动条与裁剪 |
+| states | disabled、read-only、loading、invalid 与选中/按下状态的静态矩阵；`DataGrid` 的禁用/只读/加载行、Select 与单选/多选/禁用 listbox、`SegmentedControl`、`Toolbar`、`Pagination`、`Slider`/`RangeSlider`、Calendar/DatePicker、单选与可勾选多选 `Tree`、`RangeCalendar`、`DateRangePicker`/`TimePicker`、组合框与建议列表、`Textarea` 的无效/只读行，以及 `ResizableSplit`/`DragReorder` 的静态行；loading 是禁用动作与进度的组合，SDK 没有独立 loading 语义 |
+| themes | 全部 24 个颜色角色的色带与名称清单、文本角色 |
+| rtl | 逻辑对齐、行序、`mirror-rtl` 方向性图标、`Button` 图标位置与 `Tabs` 标签条；矩阵同时渲染 LTR 与 RTL |
+| text-scale | `px` 与 `em` 的差异、`TextField` 与 `Checkbox`；矩阵同时渲染 100% 与 150% 文本缩放 |
+| high-contrast | 边框、焦点环与对比样本，以及 `Button`/`Checkbox`/`TextField` 的高对比度取值；高对比度单元使用固定样例系统配色 |
 | commands | 打开的命令面板、分组标签、快捷键列、禁用行与最近命令高亮 |
 
-可见 gallery 提供页面导航与 light/dark 外观切换；页面内的按钮、输入、复选框与浮层都可交互。可见窗口只用于人工检查，不进入自动门禁。
+可见 gallery 提供页面导航与 light/dark 外观切换；页面内的按钮、输入、复选框与浮层都可交互。长页面在可见外壳中放进一个 `ScrollView`，全部行都能滚动到达；离屏矩阵直接挂载页面组件，不受外壳滚动影响。可见窗口只用于人工检查，不进入自动门禁。
 
 ```sh,ignore
 cargo run -p zenui-gallery --locked --bin zenui-gallery
@@ -84,11 +84,11 @@ cargo run -p zenui-gallery --locked --bin update-goldens
 - `<page>.actual.golden`：本次生成的完整记录；
 - `<page>.diff.txt`：首个差异行、前后各两行上下文与总行数。
 
-预算：全部黄金不超过 4 MiB，单个文件不超过 1 MiB。黄金文件不进入 `docs/acceptance/evidence/`；它们是可重新生成的门禁输入，不是冻结的验收截图。
+预算：全部黄金不超过 4 MiB，单个文件不超过 1 MiB；当前约 4.0 MiB。黄金文件不进入 `docs/acceptance/evidence/`；它们是可重新生成的门禁输入，不是冻结的验收截图。
 
 ## 证据边界
 
-绘制记录证明场景输出的稳定输入：布局几何、解析后的样式与颜色、文本整形结果（字体身份、字号、字形 id 与位置）、图标/图像身份、装饰、滚动几何与主题调色板在主题、DPI、方向与文本缩放组合下不漂移。
+绘制记录证明场景输出的稳定输入：布局几何、解析后的样式与颜色、文本整形结果（字体身份、字号、字形 id 与位置）、图标/图像身份、装饰、滚动几何与主题调色板在主题、DPI、方向与文本缩放组合下不漂移。每个单元记录的是 960×720 逻辑视口内可见的绘制记录；页面在视口之外的行仍由可见 gallery 的滚动外壳承载，不在该单元的黄金里，也不影响元素身份或布局测试。
 
 它不证明：
 

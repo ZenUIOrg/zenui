@@ -34,22 +34,36 @@ const PANEL_CLASSES: &str =
     "flex-col gap-2 bg-surface text-default border border-default rounded-md shadow-lg p-3";
 const PANEL_MODAL_CLASSES: &str =
     "flex-col gap-2 bg-surface text-default border border-default rounded-lg shadow-lg p-4";
+// 左/右放置的箭头贴物理边，不能使用逻辑 `self-start`/`self-end`：列容器的
+// 逻辑交叉轴在 RTL 中会翻到另一侧。面板因此建立包含块，并为箭头预留顶部
+// 内边距。
+const PANEL_ARROW_CLASSES: &str = "relative flex-col gap-2 bg-surface text-default border border-default rounded-md shadow-lg p-3 pt-8";
+const PANEL_MODAL_ARROW_CLASSES: &str = "relative flex-col gap-2 bg-surface text-default border border-default rounded-lg shadow-lg p-4 pt-8";
 const DISMISS_CLASSES: &str = "absolute inset-0 z-overlay";
 const OVERLAY_CLASSES: &str = "z-overlay transition-fast";
+// 声明关闭进出场时根不携带过渡，场景据此直接呈现最终状态；与 Sheet 的
+// `transition-none` 变体使用同一条路径。
+const OVERLAY_STILL_CLASSES: &str = "z-overlay transition-none";
 const ARROW_VERTICAL: &str = "w-4 h-4 text-muted self-center";
-const ARROW_START: &str = "w-4 h-4 text-muted self-start";
-const ARROW_END: &str = "w-4 h-4 text-muted self-end";
+const ARROW_LEFT: &str = "absolute top-2 left-2 w-4 h-4 text-muted";
+const ARROW_RIGHT: &str = "absolute top-2 right-2 w-4 h-4 text-muted";
 
 static TRIGGER_STYLES: LazyLock<Vec<StyleDeclaration>> = LazyLock::new(|| parsed(TRIGGER_CLASSES));
 static PANEL_STYLES: LazyLock<Vec<StyleDeclaration>> = LazyLock::new(|| parsed(PANEL_CLASSES));
 static PANEL_MODAL_STYLES: LazyLock<Vec<StyleDeclaration>> =
     LazyLock::new(|| parsed(PANEL_MODAL_CLASSES));
+static PANEL_ARROW_STYLES: LazyLock<Vec<StyleDeclaration>> =
+    LazyLock::new(|| parsed(PANEL_ARROW_CLASSES));
+static PANEL_MODAL_ARROW_STYLES: LazyLock<Vec<StyleDeclaration>> =
+    LazyLock::new(|| parsed(PANEL_MODAL_ARROW_CLASSES));
 static DISMISS_STYLES: LazyLock<Vec<StyleDeclaration>> = LazyLock::new(|| parsed(DISMISS_CLASSES));
 static OVERLAY_STYLES: LazyLock<Vec<StyleDeclaration>> = LazyLock::new(|| parsed(OVERLAY_CLASSES));
+static OVERLAY_STILL_STYLES: LazyLock<Vec<StyleDeclaration>> =
+    LazyLock::new(|| parsed(OVERLAY_STILL_CLASSES));
 static ARROW_VERTICAL_STYLES: LazyLock<Vec<StyleDeclaration>> =
     LazyLock::new(|| parsed(ARROW_VERTICAL));
-static ARROW_START_STYLES: LazyLock<Vec<StyleDeclaration>> = LazyLock::new(|| parsed(ARROW_START));
-static ARROW_END_STYLES: LazyLock<Vec<StyleDeclaration>> = LazyLock::new(|| parsed(ARROW_END));
+static ARROW_LEFT_STYLES: LazyLock<Vec<StyleDeclaration>> = LazyLock::new(|| parsed(ARROW_LEFT));
+static ARROW_RIGHT_STYLES: LazyLock<Vec<StyleDeclaration>> = LazyLock::new(|| parsed(ARROW_RIGHT));
 
 fn parsed(classes: &'static str) -> Vec<StyleDeclaration> {
     parse_class_literal(classes).unwrap_or_else(|errors| {
@@ -336,10 +350,14 @@ fn build_panel(
         panel_children.push(arrow_node(options.side_value()));
     }
     panel_children.push(child(children));
-    let panel_styles = if options.is_modal() {
-        PANEL_MODAL_STYLES.as_slice()
-    } else {
-        PANEL_STYLES.as_slice()
+    let side = options.side_value();
+    let horizontal_arrow =
+        options.has_arrow() && matches!(side, PlacementSide::Left | PlacementSide::Right);
+    let panel_styles = match (options.is_modal(), horizontal_arrow) {
+        (true, true) => PANEL_MODAL_ARROW_STYLES.as_slice(),
+        (true, false) => PANEL_MODAL_STYLES.as_slice(),
+        (false, true) => PANEL_ARROW_STYLES.as_slice(),
+        (false, false) => PANEL_STYLES.as_slice(),
     };
     let panel = styled_element_with_ref(
         "view",
@@ -349,22 +367,24 @@ fn build_panel(
         Vec::new(),
         panel_children,
     );
-    styled_element(
-        "overlay",
-        attrs,
-        OVERLAY_STYLES.as_slice(),
-        Vec::new(),
-        vec![panel],
-    )
+    // 进入与退出共用一个根过渡；两个方向都关闭时根不声明过渡。
+    let overlay_styles = if options.has_enter_motion() || options.has_exit_motion() {
+        OVERLAY_STYLES.as_slice()
+    } else {
+        OVERLAY_STILL_STYLES.as_slice()
+    };
+    styled_element("overlay", attrs, overlay_styles, Vec::new(), vec![panel])
 }
 
 /// 面板内的方向指示箭头；声明箭头时碰撞策略是 `clamp`，请求边保持稳定。
 fn arrow_node(side: PlacementSide) -> PlanNode {
+    // 放置边是物理边，箭头因此也贴物理边；左右放置的箭头用绝对定位，
+    // RTL 不改变它的物理侧。
     let (name, styles) = match side {
         PlacementSide::Bottom => ("chevron-up", ARROW_VERTICAL_STYLES.as_slice()),
         PlacementSide::Top => ("chevron-down", ARROW_VERTICAL_STYLES.as_slice()),
-        PlacementSide::Right => ("chevron-left", ARROW_START_STYLES.as_slice()),
-        PlacementSide::Left => ("chevron-right", ARROW_END_STYLES.as_slice()),
+        PlacementSide::Right => ("chevron-left", ARROW_LEFT_STYLES.as_slice()),
+        PlacementSide::Left => ("chevron-right", ARROW_RIGHT_STYLES.as_slice()),
     };
     styled_element(
         "icon",

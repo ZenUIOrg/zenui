@@ -149,6 +149,9 @@ impl PopoverController {
             panel_hover: false,
             children: Vec::new(),
         };
+        // 初始打开值与 Dialog/Sheet 一样在创建时提交进弹层栈：只在 signal
+        // 里置真会让 close/dismiss 因栈仍处于 Closed 而被忽略。
+        core.commit_initial_open();
         core.sync_from_source();
         Ok(Self {
             core: Rc::new(RefCell::new(core)),
@@ -491,6 +494,21 @@ impl PopoverCore {
         if self.hover_open && !self.trigger_hover {
             self.hover_close();
         }
+    }
+
+    /// 把创建时的打开值提交给弹层栈。
+    ///
+    /// 非受控初始值已经写进本地 signal，但弹层栈仍是 `Closed`；不提交会
+    /// 让首帧显示为打开、后续 `close`/dismiss 却被栈当成未打开而忽略。
+    fn commit_initial_open(&mut self) {
+        let Ok(desired) = self.open_read.clone().read_once() else {
+            return;
+        };
+        if !desired || self.stack.is_open(self.id) {
+            return;
+        }
+        let id = self.id;
+        self.dispatch(PopupEvent::SetOpen { id, open: true });
     }
 
     fn sync_from_source(&mut self) {

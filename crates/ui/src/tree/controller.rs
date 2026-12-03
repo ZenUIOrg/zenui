@@ -28,7 +28,9 @@ use zenui_behavior::disclosure::{
     DisclosureBehavior, DisclosureConfig, DisclosureEvent, DisclosureItem, DisclosureOwnership,
 };
 use zenui_behavior::kernel::{BehaviorHost, BehaviorKey, Command, HostClock};
-use zenui_behavior::roving::{RovingAxis, RovingBehavior, RovingConfig, RovingEvent, RovingItem};
+use zenui_behavior::roving::{
+    RovingAxis, RovingBehavior, RovingConfig, RovingDirection, RovingEvent, RovingItem,
+};
 use zenui_behavior::selection::{
     SelectionEvent, SelectionItem, SelectionMode, SelectionModel, SelectionMove, SelectionUpdate,
 };
@@ -383,6 +385,7 @@ pub(crate) struct TreeInner {
     pub(crate) row_height: Length,
     pub(crate) max_height: Length,
     pub(crate) multiple: bool,
+    direction: RovingDirection,
 }
 
 impl TreeInner {
@@ -401,6 +404,7 @@ impl TreeInner {
             row_height,
             max_height,
             typeahead_timeout,
+            direction,
             multiple,
             loading_text,
             error_text,
@@ -620,6 +624,7 @@ impl TreeInner {
             row_height,
             max_height,
             multiple,
+            direction,
         }))
     }
 
@@ -1102,13 +1107,22 @@ impl TreeInner {
                 event.consume();
                 self.move_active(SelectionMove::Last);
             }
+            // 逻辑行尾方向展开、行首方向收起；物理左右键随方向环境交换。
             Key::ArrowRight => {
                 event.consume();
-                self.expand_from_key(index);
+                if self.direction == RovingDirection::Rtl {
+                    self.collapse_from_key(index);
+                } else {
+                    self.expand_from_key(index);
+                }
             }
             Key::ArrowLeft => {
                 event.consume();
-                self.collapse_from_key(index);
+                if self.direction == RovingDirection::Rtl {
+                    self.expand_from_key(index);
+                } else {
+                    self.collapse_from_key(index);
+                }
             }
             Key::Space => {
                 event.consume();

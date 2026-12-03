@@ -81,6 +81,8 @@ fn the_matrix_covers_pages_themes_scales_and_states() {
     assert_eq!(golden::cells(Page::Actions).len(), 8);
     assert_eq!(golden::cells(Page::Forms).len(), 7);
     assert_eq!(golden::cells(Page::Overlays).len(), 7);
+    assert_eq!(golden::cells(Page::Navigation).len(), 6);
+    assert_eq!(golden::cells(Page::Feedback).len(), 6);
     for page in Page::ALL {
         let cells = golden::cells(page);
         assert!(cells.len() >= 6, "{} lost its base matrix", page.name());

@@ -2,7 +2,6 @@
 
 use zenui::prelude::*;
 use zenui::style::ObjectFit;
-use zenui::style::token::ColorToken;
 use zenui::ui::{
     Avatar, AvatarImageState, AvatarOptions, AvatarSize, Image, ImageOptions, ImageRadius, Label,
 };
@@ -10,17 +9,11 @@ use zenui::ui::{
 /// 排版、颜色、卡片、图标、图像、边框、阴影与绘制变换。
 #[component]
 pub(crate) fn DisplayPage() -> MountResult<MountPlan> {
-    let primary = Color::Token(ColorToken::Primary);
-    let surface = Color::Token(ColorToken::Surface);
-    let muted = Color::Token(ColorToken::Muted);
-    let success = Color::Token(ColorToken::Success);
-    let warning = Color::Token(ColorToken::Warning);
-    let info = Color::Token(ColorToken::Info);
     view! {
         <view role="main" class="flex-col gap-4 p-6 bg-surface">
             <text class="text-xl font-bold">"Display"</text>
             <text class="text-sm text-muted">
-                "Typography, token colors, elevation, vector icons, images, borders and paint transforms."
+                "Typography, elevation, vector icons, images, borders and paint transforms."
             </text>
             <view class="flex-col gap-1 p-3 bg-surface border rounded-md">
                 <text class="text-xs text-muted">"Component layer"</text>
@@ -48,26 +41,13 @@ pub(crate) fn DisplayPage() -> MountResult<MountPlan> {
                     />
                 </view>
             </view>
-            <view class="flex-row gap-6">
-                <view class="flex-col gap-1">
-                    <text class="text-xs text-muted">"Typography"</text>
-                    <text class="text-xl font-bold">"Extra large bold"</text>
-                    <text class="text-lg font-semibold">"Large semibold"</text>
-                    <text class="text-base">"Base regular text"</text>
-                    <text class="text-sm text-muted">"Small muted text"</text>
-                    <text class="text-xs text-muted">"Extra small muted text"</text>
-                </view>
-                <view class="flex-col gap-2">
-                    <text class="text-xs text-muted">"Token colors"</text>
-                    <view class="flex-row gap-2">
-                        <Swatch label="Primary" color={primary} />
-                        <Swatch label="Surface" color={surface} />
-                        <Swatch label="Muted" color={muted} />
-                        <Swatch label="Success" color={success} />
-                        <Swatch label="Warning" color={warning} />
-                        <Swatch label="Info" color={info} />
-                    </view>
-                </view>
+            <view class="flex-col gap-1">
+                <text class="text-xs text-muted">"Typography"</text>
+                <text class="text-xl font-bold">"Extra large bold"</text>
+                <text class="text-lg font-semibold">"Large semibold"</text>
+                <text class="text-base">"Base regular text"</text>
+                <text class="text-sm text-muted">"Small muted text"</text>
+                <text class="text-xs text-muted">"Extra small muted text"</text>
             </view>
             <view class="flex-row gap-4">
                 <view class="flex-col gap-1 p-4 bg-surface border rounded-md shadow-sm" style:width={once(px(220.0))}>
@@ -85,39 +65,16 @@ pub(crate) fn DisplayPage() -> MountResult<MountPlan> {
             </view>
             <view class="flex-col gap-2">
                 <text class="text-xs text-muted">"Vector icons"</text>
-                <view class="grid grid-cols-4 gap-2">
-                    <view class="flex-row gap-2 items-center p-2 bg-surface border rounded-md">
-                        <icon name="check" class="w-6 h-6" />
-                        <text class="text-xs">"check"</text>
-                    </view>
-                    <view class="flex-row gap-2 items-center p-2 bg-surface border rounded-md">
-                        <icon name="chevron-down" class="w-6 h-6" />
-                        <text class="text-xs">"chevron-down"</text>
-                    </view>
-                    <view class="flex-row gap-2 items-center p-2 bg-surface border rounded-md">
-                        <icon name="x" class="w-6 h-6" />
-                        <text class="text-xs">"x"</text>
-                    </view>
-                    <view class="flex-row gap-2 items-center p-2 bg-surface border rounded-md">
-                        <icon name="search" class="w-6 h-6" />
-                        <text class="text-xs">"search"</text>
-                    </view>
-                    <view class="flex-row gap-2 items-center p-2 bg-surface border rounded-md">
-                        <icon name="calendar" class="w-6 h-6" />
-                        <text class="text-xs">"calendar"</text>
-                    </view>
-                    <view class="flex-row gap-2 items-center p-2 bg-surface border rounded-md">
-                        <icon name="star" class="w-6 h-6" />
-                        <text class="text-xs">"star"</text>
-                    </view>
-                    <view class="flex-row gap-2 items-center p-2 bg-surface border rounded-md">
-                        <icon name="eye" class="w-6 h-6" />
-                        <text class="text-xs">"eye"</text>
-                    </view>
-                    <view class="flex-row gap-2 items-center p-2 bg-surface border rounded-md">
-                        <icon name="drag-handle" class="w-6 h-6" />
-                        <text class="text-xs">"drag-handle"</text>
-                    </view>
+                <view class="grid grid-cols-9 gap-2">
+                    <icon name="check" class="w-6 h-6" />
+                    <icon name="chevron-down" class="w-6 h-6" />
+                    <icon name="x" class="w-6 h-6" />
+                    <icon name="plus" class="w-6 h-6" />
+                    <icon name="eye" class="w-6 h-6" />
+                    <icon name="calendar" class="w-6 h-6" />
+                    <icon name="star" class="w-6 h-6" />
+                    <icon name="search" class="w-6 h-6" />
+                    <icon name="loader" class="w-6 h-6" />
                 </view>
             </view>
             <view class="flex-row gap-4 items-center">
@@ -204,17 +161,6 @@ pub(crate) fn DisplayPage() -> MountResult<MountPlan> {
                     <text class="text-xs">"rotate-90"</text>
                 </view>
             </view>
-        </view>
-    }
-}
-
-/// 一个 token 颜色样本：色块与名称。
-#[component]
-fn Swatch(label: &'static str, color: Color) -> MountResult<MountPlan> {
-    view! {
-        <view class="flex-col gap-1" style:width={once(px(72.0))}>
-            <view class="h-8 rounded-md border" style:background={once(color)} />
-            <text class="text-xs text-muted">{label}</text>
         </view>
     }
 }

@@ -1,18 +1,24 @@
-//! 反馈页面：状态区、警报、toast、进度、测量与空状态。
+//! 反馈页面：实时区域、警报、toast 队列、进度、测量、循环动画与空状态。
 
 use zenui::prelude::*;
 use zenui::ui::{
-    Alert, AlertOptions, AlertVariant, Kbd, KbdKeys, Meter, MeterOptions, VisuallyHidden,
+    Alert, AlertOptions, AlertVariant, Avatar, AvatarOptions, Badge, BadgeContent, BadgeOptions,
+    Kbd, KbdKeys, Meter, MeterOptions, Progress, ProgressOptions, ProgressValue, Separator,
+    SeparatorOptions, SeparatorOrientation, Skeleton, SkeletonOptions, SkeletonShape, Spinner,
+    SpinnerOptions, ToastHost, ToastOptions, ToastPlacement, ToastQueue, ToastRequest,
+    ToastVariant, VisuallyHidden,
 };
 
-/// 状态、警报、toast 视觉、进度、测量与空状态。
+/// 状态、警报、toast、进度、测量、循环动画与空状态。
 #[component]
 pub(crate) fn FeedbackPage() -> MountResult<MountPlan> {
+    let queue = ToastQueue::new(ToastOptions::new(2, ToastPlacement::BottomRight))?;
+    let saved_queue = queue.clone();
     view! {
         <view role="main" class="flex-col gap-4 p-6 bg-surface">
             <text class="text-xl font-bold">"Feedback"</text>
             <text class="text-sm text-muted">
-                "Live regions, banners, toast visuals, progress, meters and empty states share the same tokens."
+                "Live regions, banners, queued toasts, progress, meters and looping indicators share the same tokens; reduced motion samples the static frame."
             </text>
             <view role="status" label="Saved status" class="flex-row gap-2 items-center p-3 bg-control rounded-md">
                 <icon name="check" class="w-4 h-4" />
@@ -68,45 +74,84 @@ pub(crate) fn FeedbackPage() -> MountResult<MountPlan> {
                 <Kbd keys={KbdKeys::keys(["Alt", "Enter"])} />
                 <VisuallyHidden text="Keyboard shortcuts are displayed as keycaps." />
             </view>
-            <view class="flex-col gap-2">
-                <text class="text-xs text-muted">"Toast stack"</text>
-                <view class="flex-col gap-2" style:width={once(px(420.0))}>
-                    <view role="status" label="Toast saved" class="flex-row justify-between items-center p-3 bg-surface border rounded-md shadow-md">
-                        <text class="text-sm">"Draft saved"</text>
-                        <icon name="x" class="w-4 h-4 text-muted" />
-                    </view>
-                    <view role="alert" label="Toast error" class="flex-row justify-between items-center p-3 bg-surface border rounded-md shadow-md">
-                        <text class="text-sm">"Upload failed"</text>
-                        <icon name="x" class="w-4 h-4 text-muted" />
-                    </view>
-                    <view role="status" label="Toast info" class="flex-row justify-between items-center p-3 bg-accent text-inverse rounded-md shadow-lg">
-                        <text class="text-sm">"Three files imported"</text>
-                        <icon name="chevron-right" class="w-4 h-4" />
-                    </view>
-                </view>
+            <view class="flex-row gap-4 items-center">
+                <button
+                    class="bg-control rounded-md px-3 py-1"
+                    label="Show toast"
+                    on:click={move || {
+                        let _ = saved_queue.push(
+                            ToastRequest::new("Draft saved")
+                                .description("Stored locally")
+                                .variant(ToastVariant::Success),
+                        );
+                        let _ = saved_queue.push(
+                            ToastRequest::new("Upload failed")
+                                .description("Retry from the queue")
+                                .variant(ToastVariant::Danger),
+                        );
+                    }}
+                >"Show toast"</button>
+                <text class="text-xs text-muted">"ToastHost renders the fixed lanes and live regions."</text>
+                <ToastHost controller={queue} />
             </view>
             <view class="flex-col gap-1">
                 <view class="flex-row justify-between items-center">
                     <text class="text-sm font-medium">"Upload progress"</text>
                     <text class="text-xs text-muted">"60%"</text>
                 </view>
-                <view
-                    role="progressbar"
+                <Progress
                     label="Upload progress"
-                    value="60"
-                    value-min="0"
-                    value-max="100"
-                    class="w-full bg-control rounded-full"
-                    style:height={once(px(8.0))}
-                >
-                    <view class="bg-accent rounded-full" style:width={once(px(540.0))} style:height={once(px(8.0))} />
+                    value={60.0}
+                    options={ProgressOptions::default().show_value(true)}
+                />
+                <Progress
+                    label="Waiting for server"
+                    value={ProgressValue::indeterminate()}
+                    options={ProgressOptions::default()}
+                />
+            </view>
+            <Separator options={SeparatorOptions::default()} />
+            <view class="flex-row gap-4 items-center" style:height={once(px(48.0))}>
+                <view class="flex-row gap-2 items-center">
+                    <Spinner label="Loading workspace" options={SpinnerOptions::default()} />
+                    <text class="text-sm">"Loading workspace"</text>
+                </view>
+                <Separator options={SeparatorOptions::default().orientation(SeparatorOrientation::Vertical)} />
+                <view class="flex-row gap-2 items-center">
+                    <Badge content="New" options={BadgeOptions::default()} />
+                    <Badge
+                        content={BadgeContent::count(7)}
+                        options={BadgeOptions::default().max(5).label("7 unread")}
+                    />
+                    <Badge
+                        content={BadgeContent::dot()}
+                        options={BadgeOptions::default().label("Live status")}
+                    />
                 </view>
             </view>
-            <view class="flex-row gap-3 items-center p-3 bg-control rounded-md" style:height={once(px(120.0))}>
-                <icon name="more-horizontal" class="w-6 h-6 text-muted" />
-                <view class="flex-col gap-1">
-                    <text class="text-sm font-medium">"Loading workspace"</text>
-                    <text class="text-xs text-muted">"The same glyph renders at every window scale."</text>
+            <view class="flex-row gap-4 items-center">
+                <Avatar name="Ada Lovelace" options={AvatarOptions::default()} />
+                <Avatar
+                    name="Grace Hopper"
+                    options={AvatarOptions::default().image("checker")}
+                />
+                <Avatar name="Team" options={AvatarOptions::default().fallback_icon("eye")} />
+                <view class="flex-col gap-2 flex-1">
+                    <Skeleton options={SkeletonOptions::default()} />
+                    <Skeleton
+                        options={SkeletonOptions::default()
+                            .shape(SkeletonShape::Rectangle)
+                            .width(Length::percent(60.0))
+                            .height(px(12.0))}
+                    />
+                    <view class="flex-row gap-2 items-center">
+                        <Skeleton
+                            options={SkeletonOptions::default()
+                                .shape(SkeletonShape::Circle)
+                                .static_placeholder()}
+                        />
+                        <text class="text-xs text-muted">"Static circular placeholder"</text>
+                    </view>
                 </view>
             </view>
             <view class="flex-col items-center justify-between gap-2 p-6 bg-surface border rounded-md">

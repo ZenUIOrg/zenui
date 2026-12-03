@@ -14,11 +14,11 @@ use zenui::ui::{
     ButtonOptions, Calendar, CalendarOptions, CalendarValue, DataGrid, DataGridOptions,
     DataGridSort, DatePicker, DatePickerOptions, DateRangePicker, DateRangePickerOptions,
     DragReorder, DragReorderOptions, Pagination, PaginationOptions, RangeCalendar,
-    RangeCalendarOptions, ReorderItem, ReorderOrder, ReorderSelection, ResizableSplit,
-    SegmentEntry, SegmentedControl, SegmentedOptions, SegmentedSelection, SplitOptions,
-    TableColumn, TableRow, TableRowKey, TableSelection, TableStore, Textarea, TextareaOptions,
-    TextareaValue, TimePicker, TimePickerOptions, Toolbar, ToolbarButton, ToolbarGroup,
-    ToolbarOptions, ToolbarToggleButton, Tree, TreeNode, TreeOptions, TreeSelection,
+    RangeCalendarOptions, RangeSlider, ReorderItem, ReorderOrder, ReorderSelection, ResizableSplit,
+    SegmentEntry, SegmentedControl, SegmentedOptions, SegmentedSelection, Slider, SliderOptions,
+    SplitOptions, TableColumn, TableRow, TableRowKey, TableSelection, TableStore, Textarea,
+    TextareaOptions, TextareaValue, TimePicker, TimePickerOptions, Toolbar, ToolbarButton,
+    ToolbarGroup, ToolbarOptions, ToolbarToggleButton, Tree, TreeNode, TreeOptions, TreeSelection,
 };
 
 fn project_tree() -> Vec<TreeNode> {
@@ -74,7 +74,7 @@ pub(crate) fn StatesPage() -> MountResult<MountPlan> {
         <view role="main" class="flex-col gap-4 p-6 bg-surface">
             <text class="text-xl font-bold">"States"</text>
             <text class="text-sm text-muted">
-                "Disabled, read-only, loading and invalid are semantic states; paint follows the same tokens."
+                "Disabled, read-only and invalid are semantic states; loading, progress and spinners live on the feedback page."
             </text>
             <view class="grid grid-cols-3 gap-4">
                 <view class="flex-col gap-2 p-3 bg-surface border rounded-md">
@@ -129,12 +129,6 @@ pub(crate) fn StatesPage() -> MountResult<MountPlan> {
                 </view>
                 <view class="flex-col gap-2 p-3 bg-surface border rounded-md">
                     <text class="text-sm font-semibold">"Loading"</text>
-                    <button class="bg-control rounded-md px-3 py-1" label="Loading action" disabled={true}>"Loading..."</button>
-                    <view class="flex-row gap-2 items-center">
-                        <icon name="more-horizontal" class="w-4 h-4 text-muted" />
-                        <text class="text-xs text-muted">"Fetching the next page"</text>
-                    </view>
-                    <view role="progressbar" label="Loading progress" value="35" value-min="0" value-max="100" class="w-full bg-control rounded-full" style:height={once(px(6.0))} />
                     <DataGrid
                         store={loading_grid}
                         columns={state_grid_columns()}
@@ -176,14 +170,6 @@ pub(crate) fn StatesPage() -> MountResult<MountPlan> {
                     <view role="tab" label="Selected tab" selected={true} class="px-3 py-1 rounded-md bg-control selected:bg-accent selected:text-inverse">
                         <text class="text-sm">"Selected tab"</text>
                     </view>
-                </view>
-                <view class="flex-col gap-2 p-3 bg-surface border rounded-md">
-                    <text class="text-sm font-semibold">"Mixed controls"</text>
-                    <view class="flex-row gap-2 items-center">
-                        <button class="bg-accent text-inverse rounded-md px-3 py-1" label="Enabled action">"Enabled"</button>
-                        <button class="bg-control rounded-md px-3 py-1" label="Disabled neighbour" disabled={true}>"Disabled"</button>
-                    </view>
-                    <text class="text-xs text-muted">"Disabled siblings block input without changing layout."</text>
                 </view>
                 <view class="col-span-3 flex-row gap-4">
                     <view class="flex-col gap-2 p-3 bg-surface border rounded-md">
@@ -299,6 +285,49 @@ pub(crate) fn StatesPage() -> MountResult<MountPlan> {
                         on_select={|_: Vec<String>| {}}
                     />
                     <text class="text-xs text-muted">"Expanded rows, one disabled node and one selected leaf."</text>
+                </view>
+                <view class="flex-col gap-3 p-3 bg-surface border rounded-md">
+                    <text class="text-sm font-semibold">"Slider and range"</text>
+                    <Slider
+                        label="Volume"
+                        value={35.0}
+                        min={0.0}
+                        max={100.0}
+                        step={1.0}
+                        on_change={|_value: f64| {}}
+                        on_change_end={|_value: f64| {}}
+                        options={SliderOptions::default().ticks(5)}
+                    />
+                    <RangeSlider
+                        label="Price"
+                        value={(20.0, 80.0)}
+                        min={0.0}
+                        max={100.0}
+                        step={5.0}
+                        on_change={|_low: f64, _high: f64| {}}
+                        on_change_end={|_low: f64, _high: f64| {}}
+                        options={SliderOptions::default()}
+                    />
+                    <Slider
+                        label="Locked volume"
+                        value={60.0}
+                        min={0.0}
+                        max={100.0}
+                        step={1.0}
+                        on_change={|_value: f64| {}}
+                        on_change_end={|_value: f64| {}}
+                        options={SliderOptions::default().read_only(true)}
+                    />
+                    <Slider
+                        label="Muted volume"
+                        value={10.0}
+                        min={0.0}
+                        max={100.0}
+                        step={1.0}
+                        on_change={|_value: f64| {}}
+                        on_change_end={|_value: f64| {}}
+                        options={SliderOptions::default().disabled(true)}
+                    />
                 </view>
                 <view class="flex-col gap-2 p-3 bg-surface border rounded-md">
                     <text class="text-sm font-semibold">"Combobox and autocomplete"</text>

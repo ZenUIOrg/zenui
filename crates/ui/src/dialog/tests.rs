@@ -9,6 +9,8 @@ use zenui_behavior::popup::DismissReason;
 use zenui_macro::view;
 use zenui_presentation::{SnapshotAttr, SnapshotState};
 use zenui_runtime::{Intent, Key, Runtime, Signal, signal};
+use zenui_style::Property;
+use zenui_style::token::MotionDurationToken;
 
 use super::*;
 
@@ -28,6 +30,26 @@ fn frame_role(runtime: &Runtime) -> Option<Role> {
         .elements()
         .find(|element| element.tag() == "overlay")
         .and_then(|element| element.semantics().role())
+}
+
+/// 窗口框架声明的过渡时长；没有过渡声明时返回 `None`。
+fn frame_transition(runtime: &Runtime) -> Option<MotionDurationToken> {
+    runtime
+        .presentation()
+        .expect("snapshot")
+        .elements()
+        .find(|element| element.tag() == "overlay")
+        .and_then(|element| {
+            element.styles().iter().find_map(|declaration| {
+                if declaration.property() != Property::Transition {
+                    return None;
+                }
+                match declaration.value() {
+                    zenui_style::StyleValue::Transition(transition) => Some(transition.duration()),
+                    _ => None,
+                }
+            })
+        })
 }
 
 fn mount_dialog(options: DialogOptions) -> (Runtime, DialogController) {
@@ -79,6 +101,34 @@ fn options_defaults_are_stable() {
     assert_eq!(alert.confirm_label_value(), "Confirm");
     assert_eq!(alert.cancel_label_value(), "Cancel");
     assert!(!alert.is_danger());
+}
+
+#[test]
+fn motion_options_switch_the_frame_between_animated_and_still() {
+    let (runtime, _) = mount_dialog(DialogOptions::default());
+    assert_eq!(
+        frame_transition(&runtime),
+        Some(MotionDurationToken::Fast),
+        "the default dialog frame animates"
+    );
+
+    let (runtime, _) = mount_dialog(
+        DialogOptions::default()
+            .enter_motion(false)
+            .exit_motion(false),
+    );
+    assert_eq!(
+        frame_transition(&runtime),
+        Some(MotionDurationToken::Instant),
+        "disabling both directions leaves no entrance or exit frame"
+    );
+
+    let (runtime, _) = mount_dialog(DialogOptions::default().exit_motion(false));
+    assert_eq!(
+        frame_transition(&runtime),
+        Some(MotionDurationToken::Fast),
+        "one enabled direction keeps the shared root transition"
+    );
 }
 
 #[test]
