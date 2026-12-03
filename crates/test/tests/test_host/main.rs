@@ -7,6 +7,7 @@ mod menu;
 mod pointer;
 mod popover_toast;
 mod scene;
+mod select_listbox;
 mod selection_controls;
 mod slider;
 mod text_fields;

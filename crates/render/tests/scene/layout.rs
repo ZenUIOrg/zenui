@@ -411,6 +411,54 @@ fn min_and_max_constraints_clamp_the_absolute_box() {
 }
 
 #[test]
+fn a_dynamic_inline_max_height_clamps_the_box() {
+    let max_height =
+        |value: Length| StyleDeclaration::inline(Property::MaxHeight, StyleValue::Length(value));
+    let snapshot = snapshot(
+        1,
+        vec![element(
+            1,
+            "column",
+            "",
+            Vec::new(),
+            vec![element(
+                2,
+                "parent",
+                "",
+                vec![width(200.0), height(200.0)],
+                vec![
+                    element(
+                        3,
+                        "pixel-cap",
+                        "",
+                        vec![height(100.0), max_height(px(40.0))],
+                        Vec::new(),
+                    ),
+                    element(
+                        4,
+                        "percent-cap",
+                        "",
+                        vec![height(100.0), max_height(Length::percent(25.0))],
+                        Vec::new(),
+                    ),
+                ],
+            )],
+        )],
+    );
+    let scene = build(&snapshot);
+    assert_eq!(
+        rect(&scene, 3).height,
+        40.0,
+        "a dynamic px max height clamps an explicit 100"
+    );
+    assert_eq!(
+        rect(&scene, 4).height,
+        50.0,
+        "a dynamic percent max height resolves against the containing block"
+    );
+}
+
+#[test]
 fn aspect_ratio_derives_the_missing_dimension() {
     let snapshot = snapshot(
         1,

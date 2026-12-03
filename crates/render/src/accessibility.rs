@@ -898,7 +898,8 @@ impl AccessibleNode {
         self.actions.contains(action)
     }
 
-    /// 文本输入已提交值；其他节点为 `None`。
+    /// `ValuePattern` 的已提交值：文本输入是编辑值，组合框是 `value`
+    /// 数据位；其他节点为 `None`。
     pub fn value(&self) -> Option<&str> {
         self.value.as_deref()
     }
@@ -1099,14 +1100,23 @@ impl TreeBuilder<'_> {
         let rect = scene_element.clipped_rect();
         // 密码模式对辅助功能发布逐字符掩码：偏移长度与值一致，
         // ValuePattern/TextPattern 与 UIA 客户端都拿不到明文。
-        let value = text_input.then(|| {
+        let value = if text_input {
             let value = element.text_value().unwrap_or_default();
-            if element.password() {
+            Some(if element.password() {
                 masked_value(value)
             } else {
                 value.to_owned()
-            }
-        });
+            })
+        } else if element.semantics().role() == Some(Role::Combobox) {
+            // 组合框的 Value 是已提交选择的显示文本；它与 Selection 的
+            // 选项集合分开，客户端可以只读取摘要而不展开列表。
+            element
+                .attr("value")
+                .and_then(SnapshotAttr::as_text)
+                .map(str::to_owned)
+        } else {
+            None
+        };
         let composing = element
             .edit()
             .is_some_and(|edit| edit.composition().is_some());

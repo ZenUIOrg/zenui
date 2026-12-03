@@ -889,8 +889,8 @@ impl Length {
 
     /// 相对包含块宽/高的百分比；非有限值按 0 处理，超出范围夹到 0–100。
     ///
-    /// 百分比只用于宽度与高度：布局按包含块尺寸解析；其它消费方没有包含块
-    /// 可参照，[`Length::resolve`] 对百分比返回 0。
+    /// 百分比只用于宽度、高度与最大高度：布局按包含块尺寸解析；其它消费方
+    /// 没有包含块可参照，[`Length::resolve`] 对百分比返回 0。
     pub fn percent(value: f32) -> Self {
         let clamped = if value.is_finite() {
             value.clamp(0.0, 100.0)

@@ -149,6 +149,14 @@ _Avoid_: hover handler, popover state
 `zenui::ui::{Menu, DropdownMenu}` 的窗口内菜单组件：`Menu` 是嵌入外层 overlay 的面板，`DropdownMenu` 组合按钮式 trigger、锚定根 overlay 与面板。项的稳定键是 `on_select`、受控勾选值与 `MenuHandle` 查询的身份；根 overlay 的 Escape/外点/焦点离开/锚点与窗口原因由 `PopupStack` 决定，子菜单开合与 Escape 顺序属于菜单行为（[菜单与下拉菜单](docs/reference/菜单与下拉菜单.md)）。
 _Avoid_: native menu, OS dropdown
 
+**Listbox component**:
+`zenui::ui::Listbox` 的内联列表：选项以稳定键保存，C04 选择模型拥有 selected/active/anchor，C03 roving/typeahead 拥有组内唯一 tab stop 与字符查找；列表元素是唯一的 UIA List/Selection 容器，分组标签与分隔线同层渲染。长列表在自身滚动容器内显露 active 行，这一层不是窗口化虚拟列表（[选择与列表组件](docs/reference/选择与列表组件.md)）。
+_Avoid_: virtual list, dropdown
+
+**Select component**:
+`zenui::ui::Select` 的按钮式 trigger 与锚定 listbox 弹层：选择复用 Listbox，打开/关闭、dismiss 原因与焦点恢复由 C05 弹层栈拥有；trigger 发布 combobox、Expanded、Controls 与 Value，单选激活默认关闭，多选保持打开并显示摘要（[选择与列表组件](docs/reference/选择与列表组件.md)）。
+_Avoid_: native select, combo box widget
+
 **Macro root**:
 `view!` 与 `component` 展开时生成的路径前缀；默认是 `::zenui` facade，内部 crate 用 `root = <path>;` 或 `#[component(root = <path>)]` 指向 `::zenui_runtime`，不需要 `extern crate … as zenui` 别名（[facade 规范路径](docs/internals/facade-规范路径.md#宏契约)）。
 _Avoid_: facade alias, extern crate hack

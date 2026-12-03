@@ -115,7 +115,7 @@ pub enum StyleSlot {
     /// 颜色读源；`style_background`、`style_color` 与 `style_border_color`
     /// 产出它。
     Color(Read<Color>),
-    /// 长度读源；`style_width` 与 `style_height` 产出它。
+    /// 长度读源；`style_width`、`style_height` 与直接构造的最大高度产出它。
     Length(Read<Length>),
     /// 透明度读源；`style_opacity` 产出它。
     Opacity(Read<Opacity>),
