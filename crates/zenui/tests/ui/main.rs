@@ -9,6 +9,7 @@
 mod action;
 mod calendar;
 mod combobox_autocomplete;
+mod command_palette;
 mod date_range;
 mod dialog;
 mod drag_reorder;

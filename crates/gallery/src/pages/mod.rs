@@ -5,6 +5,7 @@
 //! 改名会让旧文件成为孤儿并被检查拒绝。
 
 mod actions;
+mod commands;
 mod data;
 mod display;
 mod feedback;
@@ -21,6 +22,7 @@ mod themes;
 use zenui::prelude::*;
 
 pub(crate) use actions::ActionsPage;
+pub(crate) use commands::CommandsPage;
 pub(crate) use data::{DataPage, DataPageHost, prepare_demo_store, sample_table_store};
 pub(crate) use display::DisplayPage;
 pub(crate) use feedback::FeedbackPage;
@@ -63,11 +65,13 @@ pub enum Page {
     TextScale,
     /// 高对比度主题下的边框、焦点环与对比样本。
     HighContrast,
+    /// 打开的命令面板：分组、快捷键与禁用行。
+    Commands,
 }
 
 impl Page {
     /// 全部页面，按黄金文件的固定顺序。
-    pub const ALL: [Self; 13] = [
+    pub const ALL: [Self; 14] = [
         Self::Actions,
         Self::Forms,
         Self::Overlays,
@@ -81,6 +85,7 @@ impl Page {
         Self::Rtl,
         Self::TextScale,
         Self::HighContrast,
+        Self::Commands,
     ];
 
     /// 稳定页面键；用于黄金文件与报告。
@@ -99,6 +104,7 @@ impl Page {
             Self::Rtl => "rtl",
             Self::TextScale => "text-scale",
             Self::HighContrast => "high-contrast",
+            Self::Commands => "commands",
         }
     }
 
@@ -118,6 +124,7 @@ impl Page {
             Self::Rtl => "RTL",
             Self::TextScale => "Text scale",
             Self::HighContrast => "High contrast",
+            Self::Commands => "Commands",
         }
     }
 
@@ -140,6 +147,7 @@ impl Page {
             Self::Rtl => view! { <RtlPage /> },
             Self::TextScale => view! { <TextScalePage /> },
             Self::HighContrast => view! { <HighContrastPage /> },
+            Self::Commands => view! { <CommandsPage /> },
         }
     }
 }
