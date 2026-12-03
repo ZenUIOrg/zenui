@@ -44,7 +44,7 @@ mod planner;
 mod change;
 
 use self::change::{PropertyChange, ToggleValue, toggle_value};
-use self::planner::{focused_runtime, plan_scroll, selected_children};
+use self::planner::{focused_runtime, plan_scroll, selected_items};
 
 /// 一条待投递的 UIA 事件。
 ///
@@ -479,7 +479,7 @@ pub(super) fn plan(
         if !old.is_selection_container() {
             continue;
         }
-        if selected_children(previous, old) != selected_children(next, node) {
+        if selected_items(previous, old) != selected_items(next, node) {
             events.push(Event::SelectionInvalidated {
                 container: runtime_id,
             });

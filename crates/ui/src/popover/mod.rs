@@ -21,4 +21,5 @@ mod tests;
 pub use confirm::{Popconfirm, PopconfirmHandler, PopconfirmOptions};
 pub use controller::PopoverController;
 pub use mount::Popover;
+pub(crate) use mount::outside_press_layer;
 pub use options::{PopoverChangeHandler, PopoverOpen, PopoverOptions, PopoverTrigger};

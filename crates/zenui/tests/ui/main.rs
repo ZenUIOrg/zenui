@@ -7,6 +7,7 @@
 #![allow(unused_braces)]
 
 mod action;
+mod calendar;
 mod dialog;
 mod feedback;
 mod menu;

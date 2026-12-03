@@ -17,8 +17,10 @@
 #![doc(hidden)]
 
 mod action;
+mod calendar;
 mod checkbox;
 mod control;
+mod date_picker;
 mod dialog;
 mod disclosure;
 mod feedback;
@@ -51,8 +53,15 @@ pub use action::{
     ActivateHandler, Button, ButtonOptions, ButtonSize, ButtonVariant, IconButton,
     IconButtonOptions, IconPosition, Link, LinkOptions, ToggleButton, ToggleHandler, TogglePressed,
 };
+pub use calendar::{
+    Calendar, CalendarHandler, CalendarMonth, CalendarMonthHandler, CalendarOptions, CalendarValue,
+};
 pub use checkbox::{Checkbox, CheckboxValue};
 pub use control::{BoolChange, BoolProp, IndexChange, ToggleControlConfig};
+pub use date_picker::{
+    DatePicker, DatePickerHandler, DatePickerOpen, DatePickerOpenChange, DatePickerOptions,
+    DatePickerValue,
+};
 pub use dialog::{
     AlertDialog, AlertDialogOptions, Dialog, DialogActionHandler, DialogChangeHandler,
     DialogCloseHandler, DialogController, DialogOpen, DialogOptions,

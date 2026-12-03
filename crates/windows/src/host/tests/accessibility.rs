@@ -3672,6 +3672,7 @@ fn AccessKeyUiaProbe() -> MountResult<MountPlan> {
 #[component]
 fn UiaStructureProbe() -> MountResult<MountPlan> {
     let points_selected = signal(false);
+    let grace_selected = signal(false);
     let src_expanded = signal(false);
     let readme_selected = signal(false);
     view! {
@@ -3692,7 +3693,12 @@ fn UiaStructureProbe() -> MountResult<MountPlan> {
                 </view>
                 <view role="row" aria:label="Grace row">
                     <view role="rowheader" aria:label="Grace" />
-                    <view role="cell" aria:label="Grace points" />
+                    <view
+                        role="cell"
+                        aria:label="Grace points"
+                        selected={grace_selected}
+                        on:change={move |selected: bool| grace_selected.set(selected)}
+                    />
                 </view>
             </view>
             <view
@@ -3820,6 +3826,17 @@ fn uia_grid_table_and_tree_patterns_derive_from_committed_structure() {
     let info = table.table().expect("the table exposes Table");
     assert_eq!(info.row_headers().len(), 2);
     assert_eq!(info.column_headers().len(), 2);
+    assert!(
+        table.is_selection_container(),
+        "selected cells make the grid a selection container"
+    );
+    assert!(
+        !tree
+            .find_name("Ada row")
+            .expect("Ada row")
+            .is_selection_container(),
+        "table rows defer selection to the grid"
+    );
     assert_eq!(
         tree.find_name("Player").map(|node| node.control_type()),
         Some(ControlType::HeaderItem)
@@ -3934,6 +3951,12 @@ fn uia_structure_selection_expand_and_scroll_item_actions_round_trip() {
         &provider_named(&root, "Ada points"),
         UIA_SelectionItemPatternId,
     );
+    let container = unsafe { cell.SelectionContainer() }.expect("the grid container");
+    assert_eq!(
+        provider_name(&container),
+        "Scores",
+        "a cell reaches the grid through its row"
+    );
     unsafe { cell.Select() }.expect("queue the cell selection");
     host.pump().expect("drain the cell selection");
     assert_eq!(
@@ -3942,6 +3965,42 @@ fn uia_structure_selection_expand_and_scroll_item_actions_round_trip() {
             .find_name("Ada points")
             .and_then(|node| node.selected()),
         Some(true)
+    );
+    let selection: ISelectionProvider =
+        pattern(&provider_named(&root, "Scores"), UIA_SelectionPatternId);
+    assert_eq!(
+        selected_providers(&selection)
+            .iter()
+            .map(provider_name)
+            .collect::<Vec<_>>(),
+        ["Ada points"],
+        "the grid reports its row-nested selection items"
+    );
+
+    let grace: ISelectionItemProvider = pattern(
+        &provider_named(&root, "Grace points"),
+        UIA_SelectionItemPatternId,
+    );
+    unsafe { grace.Select() }.expect("queue the exclusive cell selection");
+    host.pump().expect("drain the exclusive selection");
+    let tree = host.accessibility_tree(MAIN).expect("republished tree");
+    assert_eq!(
+        tree.find_name("Ada points")
+            .and_then(|node| node.selected()),
+        Some(false),
+        "Select clears the other selected cell in the grid"
+    );
+    assert_eq!(
+        tree.find_name("Grace points")
+            .and_then(|node| node.selected()),
+        Some(true)
+    );
+    assert_eq!(
+        selected_providers(&selection)
+            .iter()
+            .map(provider_name)
+            .collect::<Vec<_>>(),
+        ["Grace points"]
     );
 
     let src: IExpandCollapseProvider =

@@ -225,6 +225,11 @@ fn derive_tables(nodes: &mut [AccessibleNode], bands: &HashMap<NodeId, Vec<BandS
     let mut table_items = vec![None; nodes.len()];
     let mut positions = vec![None; nodes.len()];
     let mut sizes = vec![None; nodes.len()];
+    // 带 `selected` 单元格的网格把选择项放在行下面；若只按直接子节点派生，
+    // 行会成为选择容器，UIA Selection pattern 会在行与单元格之间错一层。
+    // 此时行让位、由表格承担容器。按行选择的表格不受影响：直接拥有已选行
+    // 的普通容器（例如表格正文内容视图）仍是 Selection 容器。
+    let mut selection_overrides: Vec<Option<bool>> = vec![None; nodes.len()];
 
     for table_index in tables {
         let Some(table_id) = nodes[table_index].node_id else {
@@ -260,6 +265,15 @@ fn derive_tables(nodes: &mut [AccessibleNode], bands: &HashMap<NodeId, Vec<BandS
             }
         }
         let implicit_row = scan.rows.is_empty() && !cells.is_empty();
+        let has_selected_cells = cells
+            .iter()
+            .any(|(index, _, _)| nodes[*index].selected.is_some());
+        if has_selected_cells {
+            for (row_index, _) in &scan.rows {
+                selection_overrides[*row_index] = Some(false);
+            }
+            selection_overrides[table_index] = Some(true);
+        }
 
         // 一基位置用于行；单元格位置由 GridItem 的行列表达。直接单元格
         // 构成的隐式行同样计入 RowCount。
@@ -328,6 +342,9 @@ fn derive_tables(nodes: &mut [AccessibleNode], bands: &HashMap<NodeId, Vec<BandS
         node.grid_item = grid_items[index];
         node.table = table_infos[index].take();
         node.table_item = table_items[index].take();
+        if let Some(container) = selection_overrides[index] {
+            node.selection_container = container;
+        }
         node.position_in_set = positions[index].or(node.position_in_set);
         node.size_of_set = sizes[index].or(node.size_of_set);
     }
@@ -350,6 +367,7 @@ mod tests {
     struct StructureSpec {
         role: Option<Role>,
         level: Option<u8>,
+        selected: Option<bool>,
         bands: Vec<(usize, usize, usize)>,
         children: Vec<StructureSpec>,
     }
@@ -359,6 +377,7 @@ mod tests {
             Self {
                 role: Some(role),
                 level: None,
+                selected: None,
                 bands: Vec::new(),
                 children: Vec::new(),
             }
@@ -368,6 +387,7 @@ mod tests {
             Self {
                 role: None,
                 level: None,
+                selected: None,
                 bands: Vec::new(),
                 children: Vec::new(),
             }
@@ -375,6 +395,11 @@ mod tests {
 
         fn level(mut self, level: u8) -> Self {
             self.level = Some(level);
+            self
+        }
+
+        fn selected(mut self, selected: bool) -> Self {
+            self.selected = Some(selected);
             self
         }
 
@@ -394,7 +419,12 @@ mod tests {
         }
     }
 
-    fn structure_node(id: Option<NodeId>, role: Option<Role>, level: Option<u8>) -> AccessibleNode {
+    fn structure_node(
+        id: Option<NodeId>,
+        role: Option<Role>,
+        level: Option<u8>,
+        selected: Option<bool>,
+    ) -> AccessibleNode {
         AccessibleNode {
             node_id: id,
             control_type: role.map_or(ControlType::Custom, role_control_type),
@@ -411,7 +441,7 @@ mod tests {
             offscreen: false,
             toggle_state: None,
             indeterminate: None,
-            selected: None,
+            selected,
             expanded: None,
             multi_selectable: None,
             access_key: None,
@@ -455,7 +485,12 @@ mod tests {
             let id = NodeId::mint(1, NodeRef::new(*slot, 1).expect("structure node"));
             *slot += 1;
             let index = nodes.len();
-            nodes.push(structure_node(Some(id), spec.role, spec.level));
+            nodes.push(structure_node(
+                Some(id),
+                spec.role,
+                spec.level,
+                spec.selected,
+            ));
             nodes[index].parent = Some(parent);
             nodes[parent].children.push(index);
             for (from_row, first_row, total_rows) in &spec.bands {
@@ -470,7 +505,7 @@ mod tests {
             }
         }
 
-        let mut nodes = vec![structure_node(None, None, None)];
+        let mut nodes = vec![structure_node(None, None, None, None)];
         let mut bands = HashMap::new();
         let mut slot = 1;
         for root in roots {
@@ -656,6 +691,54 @@ mod tests {
         assert_eq!(nodes[5].position_in_set(), Some(42));
         assert_eq!(nodes[8].position_in_set(), Some(43));
         assert_eq!(nodes[5].size_of_set(), Some(1_001));
+    }
+
+    #[test]
+    fn a_table_with_selected_cells_is_a_selection_container() {
+        let table = StructureSpec::role(Role::Table)
+            .child(
+                StructureSpec::role(Role::Row)
+                    .child(StructureSpec::role(Role::ColumnHeader))
+                    .child(StructureSpec::role(Role::Cell).selected(true)),
+            )
+            .child(
+                StructureSpec::role(Role::Row)
+                    .child(StructureSpec::role(Role::Cell).selected(false)),
+            );
+        let (mut nodes, bands) = structure_nodes(&[table]);
+        derive_structure(&mut nodes, &bands);
+        assert!(
+            nodes[1].is_selection_container(),
+            "the grid exposes Selection even though its cells sit under rows"
+        );
+        assert!(
+            !nodes[2].is_selection_container() && !nodes[5].is_selection_container(),
+            "table rows defer selection to the grid"
+        );
+        assert!(nodes[4].is_selection_item());
+        assert!(nodes[6].is_selection_item());
+
+        let plain = StructureSpec::role(Role::Table)
+            .child(StructureSpec::role(Role::Row).child(StructureSpec::role(Role::Cell)));
+        let (mut nodes, bands) = structure_nodes(&[plain]);
+        derive_structure(&mut nodes, &bands);
+        assert!(
+            !nodes[1].is_selection_container(),
+            "a table without selected cells does not claim Selection"
+        );
+    }
+
+    #[test]
+    fn a_row_selected_table_does_not_override_selection_ownership() {
+        let table =
+            StructureSpec::role(Role::Table).child(StructureSpec::role(Role::Row).selected(true));
+        let (mut nodes, bands) = structure_nodes(&[table]);
+        derive_structure(&mut nodes, &bands);
+        assert!(
+            !nodes[1].is_selection_container(),
+            "row selection keeps the table's structural default"
+        );
+        assert!(nodes[2].is_selection_item());
     }
 
     #[test]

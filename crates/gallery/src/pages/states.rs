@@ -2,13 +2,18 @@
 
 use zenui::prelude::*;
 use zenui::ui::ListSelection;
+use zenui::ui::behavior::locale::CivilDate;
 use zenui::ui::listbox::{ListEntry, ListGroup, ListOption, Listbox, ListboxOptions};
 use zenui::ui::select::{Select, SelectHandle, SelectOptions};
-use zenui::ui::{Textarea, TextareaOptions, TextareaValue};
+use zenui::ui::{
+    Calendar, CalendarOptions, CalendarValue, DatePicker, DatePickerOptions, Textarea,
+    TextareaOptions, TextareaValue,
+};
 
 /// 控件状态矩阵。
 #[component]
 pub(crate) fn StatesPage() -> MountResult<MountPlan> {
+    let today = CivilDate::from_ymd(2026, 3, 14).expect("gallery date is in range");
     view! {
         <view role="main" class="flex-col gap-4 p-6 bg-surface">
             <text class="text-xl font-bold">"States"</text>
@@ -89,6 +94,26 @@ pub(crate) fn StatesPage() -> MountResult<MountPlan> {
                         <button class="bg-control rounded-md px-3 py-1" label="Disabled neighbour" disabled={true}>"Disabled"</button>
                     </view>
                     <text class="text-xs text-muted">"Disabled siblings block input without changing layout."</text>
+                </view>
+                <view class="col-span-3 flex-row gap-4">
+                    <view class="flex-col gap-2 p-3 bg-surface border rounded-md">
+                        <text class="text-sm font-semibold">"Calendar"</text>
+                        <Calendar
+                            selected={CalendarValue::Uncontrolled(Some(today))}
+                            on_change={|_date: Option<CivilDate>| {}}
+                            options={CalendarOptions::new().today(today)}
+                        />
+                    </view>
+                    <view class="flex-col gap-3 p-3 bg-surface border rounded-md">
+                        <text class="text-sm font-semibold">"Date picker"</text>
+                        <DatePicker
+                            label="Release date"
+                            date={Some(today)}
+                            on_change={|_date: Option<CivilDate>| {}}
+                            options={DatePickerOptions::new().today(today)}
+                        />
+                        <text class="text-xs text-muted">"Typed dates accept the locale pattern or YYYY-MM-DD."</text>
+                    </view>
                 </view>
                 <view class="flex-col gap-2 p-3 bg-surface border rounded-md">
                     <text class="text-sm font-semibold">"Select and listbox"</text>
