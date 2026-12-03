@@ -7,11 +7,14 @@ use zenui_macro::component;
     unused_imports,
     reason = "the component macro rewrites the signature to the configured macro root"
 )]
-use zenui_runtime::{Memo, MountPlan, MountResult, Once, Read, Signal, signal};
+use zenui_runtime::{
+    ElementRef, Memo, MountPlan, MountResult, Once, Read, Signal, element_ref, signal,
+};
+use zenui_view::{Attr, PlanNode};
 
 use super::{
-    ButtonOptions, ToggleHandler, button_children, button_styles, change_attr, mount_action, named,
-    pressed_attr, require_access_key, require_icon, require_label,
+    ActionKeyHook, ButtonOptions, ToggleHandler, button_children, button_styles, change_attr,
+    mount_action_element, named, pressed_attr, require_access_key, require_icon, require_label,
 };
 
 /// 切换按钮的值模型。
@@ -102,7 +105,28 @@ pub fn ToggleButton(
     on_change: ToggleHandler,
     options: ButtonOptions,
 ) -> MountResult<MountPlan> {
-    let label = label.into();
+    let element = toggle_button_node(
+        element_ref(),
+        label.into(),
+        pressed,
+        on_change,
+        options,
+        Vec::new(),
+        None,
+    )?;
+    Ok(MountPlan::new(vec![element]))
+}
+
+/// 组合控件版本的 [`ToggleButton`]；切换值模型与视觉同公开组件。
+pub(crate) fn toggle_button_node(
+    target: ElementRef,
+    label: String,
+    pressed: TogglePressed,
+    on_change: ToggleHandler,
+    options: ButtonOptions,
+    extra_attrs: Vec<Attr>,
+    key_hook: Option<ActionKeyHook>,
+) -> MountResult<PlanNode> {
     require_label(&label, "ToggleButton")?;
     if let Some(icon) = options.icon {
         require_icon(icon, "ToggleButton")?;
@@ -129,17 +153,19 @@ pub fn ToggleButton(
     };
 
     let children = button_children(label.clone(), options.icon, options.icon_position);
-    mount_action(
-        options.base(),
+    let mut attrs = extra_attrs;
+    attrs.push(named(&label));
+    attrs.push(pressed_attr(pressed_read));
+    attrs.push(change_attr(change));
+    mount_action_element(
+        target,
+        &options.base(),
         activate,
         "button",
         button_styles(options.variant, options.size),
         Vec::new(),
-        vec![
-            named(&label),
-            pressed_attr(pressed_read),
-            change_attr(change),
-        ],
+        attrs,
         children,
+        key_hook,
     )
 }
