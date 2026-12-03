@@ -85,6 +85,42 @@ pub fn PatternsProbe(state: &'static PatternState) -> MountResult<MountPlan> {
     }
 }
 
+/// 多行编辑器探针：固定高度的内部视口与整段 TextPattern 文档。
+///
+/// 用显式高度而不是 `rows`，窗口根不作为滚动容器，最终只有编辑器自己的
+/// 视口可滚动；`ScrollPattern` 因此必须落在 `text-input` 节点上。
+#[component]
+pub fn MultilineProbe() -> MountResult<MountPlan> {
+    let notes = signal(String::from("line1\nline2\nline3\nline4\nline5\nline6"));
+    let help = element_ref();
+    view! {
+        <view role="main">
+            <view class="flex-col gap-2">
+                <text ref={help} class="text-xs">"Shared with the team."</text>
+                <text-input
+                    id="notes"
+                    aria:label="Notes"
+                    described-by={help}
+                    required={true}
+                    invalid={true}
+                    value={notes}
+                    multiline={true}
+                    style:height={once(px(52.0))}
+                    on:input={move |next: String| notes.set(next)}
+                />
+                <text-input
+                    id="locked-notes"
+                    aria:label="Locked notes"
+                    value="read only\ntext"
+                    multiline={true}
+                    read-only={true}
+                    style:height={once(px(52.0))}
+                />
+            </view>
+        </view>
+    }
+}
+
 #[component]
 pub fn ScrollProbe() -> MountResult<MountPlan> {
     view! {

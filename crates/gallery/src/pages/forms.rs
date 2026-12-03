@@ -1,6 +1,7 @@
 //! 表单页面：字段标签、值、禁用/只读/无效状态、复选框与提交。
 
 use zenui::prelude::*;
+use zenui::ui::{Textarea, TextareaOptions};
 
 /// 文本输入、多行输入、复选框与表单提交。
 #[component]
@@ -46,15 +47,15 @@ pub(crate) fn FormsPage() -> MountResult<MountPlan> {
                 </view>
                 <view class="flex-row gap-4">
                     <view class="flex-col gap-1" style:width={once(px(280.0))}>
-                        <text class="text-sm font-medium">"Notes"</text>
-                        <text-input
+                        <Textarea
                             label="Notes"
                             value={notes}
-                            multiline={true}
-                            rows={3}
-                            max-length={120}
-                            placeholder="Write a note"
-                            on:input={move |next: String| notes.set(next)}
+                            on_input={move |next: String| notes.set(next)}
+                            options={TextareaOptions::new()
+                                .rows(3)
+                                .max_length(120)
+                                .placeholder("Write a note")
+                                .description("Visible to reviewers.")}
                         />
                     </view>
                     <view class="flex-col gap-2">

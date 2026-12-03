@@ -1,40 +1,76 @@
-//! 单行文本与密码字段的挂载。
+//! 单行、密码与多行文本输入的共用挂载。
 //!
 //! 值绑定、编辑器配置与输入回调都落在同一个 `text-input` 叶子；字段关系、
 //! 状态与错误区域由 [`crate::field::mount`] 组装。非受控模式把本地编辑
 //! 结算到组件自己的 signal，再通知应用；受控模式只把整段新文本交给应用，
 //! 外部 signal 的刷新由运行时按 origin/revision 契约完成。
+//!
+//! 三个变体只通过 [`TextInputMode`] 区分：单行、密码与多行（行数）。多行
+//! 模式增加 `multiline` 与 `rows` 数据属性，Enter、视觉行导航、内部滚动与
+//! UIA Scroll 都由运行时和场景按这两个属性接管，组件不复制编辑器状态。
 
-use zenui_runtime::{MountPlan, MountResult, Read, memo, signal};
+use zenui_runtime::{MountPlan, MountResult, Read, Signal, memo, signal};
 use zenui_style::vocabulary::AttrKey;
 use zenui_view::{InputEvent, keyed_attr, on_input as on_input_attr};
 
 use super::{TextFieldHandler, TextFieldOptions, TextFieldValue};
 use crate::field::FieldFlag;
+use crate::field::FieldOptions;
 use crate::field::mount::{FieldSpec, mount_field, require_label, text_input_plan};
 
-/// 挂载一个文本字段；`password` 只切换编辑器的密码模式。
-pub(crate) fn mount_text_field(
-    name: &'static str,
-    label: String,
-    value: TextFieldValue,
-    on_input: TextFieldHandler,
-    options: TextFieldOptions,
-    password: bool,
+/// 文本输入的编辑器变体。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum TextInputMode {
+    /// 单行文本。
+    SingleLine,
+    /// 单行密码：显示与辅助功能文本逐字符掩码。
+    Password,
+    /// 多行文本：允许换行、拥有内部滚动容器，高度默认取 `rows` 行。
+    Multiline { rows: u16 },
+}
+
+/// 一次文本输入挂载的输入；由各组件从公开选项构造。
+pub(crate) struct TextInputSpec {
+    /// 组件名；挂载错误的标签。
+    pub(crate) name: &'static str,
+    /// 可见标签；已由组件拼好。
+    pub(crate) label: String,
+    /// 值绑定；非受控时是组件自己的 signal。
+    pub(crate) text: Signal<String>,
+    /// `text` 是否来自应用 signal。
+    pub(crate) controlled: bool,
+    /// 字段关系与状态配置。
+    pub(crate) field_options: FieldOptions,
+    /// 值空时显示的占位文本。
+    pub(crate) placeholder: String,
+    /// 本地编辑的最大字符数。
+    pub(crate) max_length: Option<usize>,
+    /// 单行、密码或多行编辑器。
+    pub(crate) mode: TextInputMode,
+}
+
+/// 挂载一个文本输入；调用方负责把公开选项拆成字段与编辑器输入。
+pub(crate) fn mount_text_input(
+    spec: TextInputSpec,
+    on_input: impl Fn(String) + 'static,
 ) -> MountResult<MountPlan> {
+    let TextInputSpec {
+        name,
+        label,
+        text,
+        controlled,
+        field_options,
+        placeholder,
+        max_length,
+        mode,
+    } = spec;
     require_label(&label, name)?;
-    let (text, controlled) = match value {
-        TextFieldValue::Uncontrolled(text) => (signal(text), false),
-        TextFieldValue::Controlled(signal) => (signal, true),
-    };
-    // 必填的空值判定只看文本是否为空；空白文本仍算已填写。
+    // 必填的空值判定只看文本是否为空；空白文本仍算已填写。多行值里的
+    // 换行也是内容，不做额外归一。
     let filled = memo(move || !text.get().is_empty());
-    let spec =
-        FieldSpec::new(name, label, options.field_options()).with_filled(FieldFlag::Memo(filled));
-    let placeholder = options.placeholder_text().to_owned();
-    let max_length = options.max_length_value();
+    let spec = FieldSpec::new(name, label, &field_options).with_filled(FieldFlag::Memo(filled));
     mount_field(spec, move |context| {
-        let mut attrs = Vec::with_capacity(6);
+        let mut attrs = Vec::with_capacity(7);
         attrs.push(keyed_attr(
             "value",
             AttrKey::Value,
@@ -50,12 +86,23 @@ pub(crate) fn mount_text_field(
         if let Some(max_length) = max_length {
             attrs.push(keyed_attr("max-length", AttrKey::MaxLength, max_length));
         }
-        if password {
-            attrs.push(keyed_attr(
+        match mode {
+            TextInputMode::SingleLine => {}
+            TextInputMode::Password => attrs.push(keyed_attr(
                 "password",
                 AttrKey::Password,
                 Read::<bool>::Static(true),
-            ));
+            )),
+            TextInputMode::Multiline { rows } => {
+                attrs.push(keyed_attr(
+                    "multiline",
+                    AttrKey::Multiline,
+                    Read::<bool>::Static(true),
+                ));
+                // 渲染器按 `rows` 决定没有显式高度时的高度；零行在组件
+                // 挂载期已被拒绝，这里只做无损转换。
+                attrs.push(keyed_attr("rows", AttrKey::Rows, usize::from(rows)));
+            }
         }
         attrs.push(on_input_attr(move |event: &mut InputEvent| {
             let next = event.value().to_owned();
@@ -64,7 +111,7 @@ pub(crate) fn mount_text_field(
                 // 由应用在回调里写外部 signal，组件不写第二份权威。
                 text.set(next.clone());
             }
-            on_input.call(next);
+            on_input(next);
         }));
         Ok(MountPlan::new(vec![text_input_plan(
             &context,
@@ -72,4 +119,37 @@ pub(crate) fn mount_text_field(
             Vec::new(),
         )]))
     })
+}
+
+/// 挂载一个单行文本或密码字段；`password` 只切换编辑器的密码模式。
+pub(crate) fn mount_text_field(
+    name: &'static str,
+    label: String,
+    value: TextFieldValue,
+    on_input: TextFieldHandler,
+    options: TextFieldOptions,
+    password: bool,
+) -> MountResult<MountPlan> {
+    let (text, controlled) = match value {
+        TextFieldValue::Uncontrolled(text) => (signal(text), false),
+        TextFieldValue::Controlled(signal) => (signal, true),
+    };
+    let mode = if password {
+        TextInputMode::Password
+    } else {
+        TextInputMode::SingleLine
+    };
+    mount_text_input(
+        TextInputSpec {
+            name,
+            label,
+            text,
+            controlled,
+            field_options: options.field_options().clone(),
+            placeholder: options.placeholder_text().to_owned(),
+            max_length: options.max_length_value(),
+            mode,
+        },
+        move |next| on_input.call(next),
+    )
 }

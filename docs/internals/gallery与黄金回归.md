@@ -9,13 +9,13 @@
 | 页面 | 覆盖 |
 | --- | --- |
 | actions | accent/中性/危险/选中/禁用/loading 按钮、图标动作、access key、表单提交 |
-| forms | 字段标签与 `labelled-by`、值、required/invalid、禁用/只读、password、多行输入、复选框与提交 |
+| forms | 字段标签与 `labelled-by`、值、required/invalid、禁用/只读、password、`Textarea` 组件行、复选框与提交 |
 | overlays | 锚定菜单、tooltip、打开的 `Dialog` 与从对话框内打开的 `AlertDialog`；模态背景 inert、Tab 陷阱与确认/取消在页面单元测试与组件测试中验证 |
 | navigation | 面包屑、标签条、列表侧栏、菜单与工具栏 |
 | feedback | status/alert 实时区域、toast 视觉栈、进度、loading 与空状态 |
 | display | 排版阶梯、token 色块、阴影/圆角卡片、17 个内建图标、图像 fit/对齐、边框/焦点环、绘制变换与组件层 `Label` |
 | data | table/row/cell 角色、数据列表、截断、数值与状态徽标 |
-| states | disabled、read-only、loading、invalid 与选中/按下的静态矩阵；loading 是禁用动作与进度的组合，SDK 没有独立 loading 语义 |
+| states | disabled、read-only、loading、invalid 与选中/按下的静态矩阵；loading 是禁用动作与进度的组合，SDK 没有独立 loading 语义；`Textarea` 的禁用/只读/无效行展示字段错误区域 |
 | themes | 24 个颜色角色中的主要样本、文本角色与调色板控件 |
 | rtl | 逻辑对齐、行序与 `mirror-rtl` 方向性图标；矩阵同时渲染 LTR 与 RTL |
 | text-scale | `px` 与 `em` 的差异；矩阵同时渲染 100% 与 150% 文本缩放 |

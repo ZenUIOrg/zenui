@@ -31,6 +31,7 @@ mod slider;
 mod switch;
 mod tabs;
 mod text_field;
+mod textarea;
 
 use zenui_macro::{component, view};
 use zenui_runtime::once;
@@ -79,6 +80,7 @@ pub use tabs::{TabEntry, Tabs, TabsHandler, TabsOptions, TabsSelection};
 pub use text_field::{
     PasswordInput, TextField, TextFieldHandler, TextFieldOptions, TextFieldValue,
 };
+pub use textarea::{Textarea, TextareaHandler, TextareaOptions, TextareaValue};
 pub use zenui_behavior as behavior;
 
 mod popover;

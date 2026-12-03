@@ -25,7 +25,7 @@ use zenui_runtime::{MountPlan, MountResult, Once, Signal};
 
 use crate::field::{FieldFlag, FieldOptions};
 
-pub(crate) use mount::mount_text_field;
+pub(crate) use mount::{TextInputMode, TextInputSpec, mount_text_field, mount_text_input};
 
 /// 单行文本值来源。
 ///
