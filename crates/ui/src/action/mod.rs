@@ -37,6 +37,9 @@ pub use button::{Button, IconButton};
 pub use link::Link;
 pub use toggle::{ToggleButton, TogglePressed};
 
+pub(crate) use button::{button_node, icon_button_node};
+pub(crate) use toggle::toggle_button_node;
+
 /// 动作回调：指针、键盘、助记符或 UIA 激活时调用一次。
 ///
 /// 回调的入参只有可选的新状态；挂载错误走 `MountResult`，动作错误由回调
@@ -121,7 +124,7 @@ pub enum BoolProp {
 
 impl BoolProp {
     /// 当前布尔值；失效读源按禁用保守处理。
-    fn get(&self) -> bool {
+    pub(crate) fn get(&self) -> bool {
         match self {
             Self::Static(value) => *value,
             Self::Signal(signal) => signal.get(),
@@ -305,6 +308,25 @@ impl ButtonOptions {
             access_key: self.access_key,
         }
     }
+
+    /// 工具栏成员在挂载时固化启用状态：roving 成员列表不随读源变化，
+    /// 动态值因此只按挂载时快照处理，加载折叠为同一禁用门。
+    pub(crate) fn into_static_item(mut self, disabled: bool) -> Self {
+        let frozen = self.static_disabled(disabled);
+        self.disabled = BoolProp::Static(frozen);
+        self.loading = BoolProp::Static(false);
+        self
+    }
+
+    /// 挂载时快照的禁用状态；工具栏用它决定成员是否参与 roving。
+    pub(crate) fn static_disabled(&self, disabled: bool) -> bool {
+        self.disabled.get() || self.loading.get() || disabled
+    }
+
+    /// 声明的 Alt 助记符；组合控件在挂载期校验前读取。
+    pub(crate) fn access_key_value(&self) -> Option<char> {
+        self.access_key
+    }
 }
 
 /// `IconButton` 的变体、尺寸与状态选项；图标本身是必需 prop。
@@ -365,6 +387,25 @@ impl IconButtonOptions {
             access_key: self.access_key,
         }
     }
+
+    /// 工具栏成员在挂载时固化启用状态；语义与
+    /// [`ButtonOptions::into_static_item`] 相同。
+    pub(crate) fn into_static_item(mut self, disabled: bool) -> Self {
+        let frozen = self.static_disabled(disabled);
+        self.disabled = BoolProp::Static(frozen);
+        self.loading = BoolProp::Static(false);
+        self
+    }
+
+    /// 挂载时快照的禁用状态；工具栏用它决定成员是否参与 roving。
+    pub(crate) fn static_disabled(&self, disabled: bool) -> bool {
+        self.disabled.get() || self.loading.get() || disabled
+    }
+
+    /// 声明的 Alt 助记符；组合控件在挂载期校验前读取。
+    pub(crate) fn access_key_value(&self) -> Option<char> {
+        self.access_key
+    }
 }
 
 /// `Link` 的禁用、已访问与助记符选项。
@@ -414,9 +455,20 @@ impl LinkOptions {
 /// 按下适配器共享的启用、加载与助记符输入。
 #[derive(Clone, Debug)]
 pub(crate) struct BaseOptions {
-    disabled: BoolProp,
-    loading: BoolProp,
-    access_key: Option<char>,
+    pub(crate) disabled: BoolProp,
+    pub(crate) loading: BoolProp,
+    pub(crate) access_key: Option<char>,
+}
+
+impl BaseOptions {
+    /// 只带静态状态的输入；工具栏与分段控件要求成员在挂载时固定。
+    pub(crate) fn static_state(disabled: bool, access_key: Option<char>) -> Self {
+        Self {
+            disabled: BoolProp::Static(disabled),
+            loading: BoolProp::Static(false),
+            access_key,
+        }
+    }
 }
 
 /// 一个组件实例的事件适配槽。
@@ -487,8 +539,25 @@ fn primary_pointer(event: &PointerEvent) -> bool {
         }
 }
 
-fn key_handler(slot: ActionSlot) -> impl FnMut(&mut KeyEvent) + 'static {
+/// 组合控件安装在动作元素上的导航键钩子。
+///
+/// 钩子先于可按下行为的 Enter/Space 处理运行；返回 `true` 表示它已消费
+/// 该键（方向移动、Home/End、typeahead），可按下行为不再看到它。返回
+/// `false` 的事件继续进入激活路径，因此一次按键只有一条归属。
+pub(crate) type ActionKeyHook = Rc<RefCell<dyn FnMut(&mut KeyEvent) -> bool>>;
+
+fn key_handler(
+    slot: ActionSlot,
+    hook: Option<ActionKeyHook>,
+) -> impl FnMut(&mut KeyEvent) + 'static {
     move |event: &mut KeyEvent| {
+        if let Some(hook) = &hook {
+            let handled = hook.try_borrow_mut().is_ok_and(|mut hook| hook(event));
+            if handled {
+                event.consume();
+                return;
+            }
+        }
         let Some(key) = ActivationKey::from_key(event.key()) else {
             return;
         };
@@ -525,8 +594,8 @@ fn blur_handler(slot: ActionSlot) -> impl FnMut(&mut zenui_view::BlurEvent) + 's
 fn mount_adapter(
     base: &BaseOptions,
     activate: Rc<dyn Fn()>,
+    target: ElementRef,
 ) -> MountResult<(ElementRef, ActionSlot, Memo<bool>)> {
-    let target = element_ref();
     let mut cx = mount_cx()?;
     let mut host = BehaviorHost::mount(&mut cx, HostClock::new())?;
     let key = host
@@ -549,7 +618,7 @@ fn mount_adapter(
 /// 组合一个可按下元素：引用、禁用/助记符属性、事件与子节点。
 #[allow(
     clippy::too_many_arguments,
-    reason = "the call sites are the four component constructors; grouping the last five into a struct would only move the same fields"
+    reason = "the call sites are the component constructors; grouping the last five into a struct would only move the same fields"
 )]
 pub(crate) fn mount_action(
     base: BaseOptions,
@@ -560,7 +629,43 @@ pub(crate) fn mount_action(
     extra_attrs: Vec<Attr>,
     children: Vec<PlanNode>,
 ) -> MountResult<MountPlan> {
-    let (target, slot, disabled) = mount_adapter(&base, activate)?;
+    let target = element_ref();
+    let element = mount_action_element(
+        target,
+        &base,
+        activate,
+        tag,
+        class_styles,
+        inline_styles,
+        extra_attrs,
+        children,
+        None,
+    )?;
+    Ok(MountPlan::new(vec![element]))
+}
+
+/// 以调用方提供的元素引用挂载一个可按下元素。
+///
+/// 组合控件自己拥有成员引用以便把 roving 焦点命令落到它们；按下瞬态、
+/// Enter/Space、焦点与指针捕获仍只由 [`Pressable`](zenui_behavior::pressable)
+/// 产生，组合层不合成第二套 click。`key_hook` 只叠加导航键，激活键仍由
+/// 可按下行为消费。
+#[allow(
+    clippy::too_many_arguments,
+    reason = "the call sites are the composed controls; naming the positional values would only move the same fields"
+)]
+pub(crate) fn mount_action_element(
+    target: ElementRef,
+    base: &BaseOptions,
+    activate: Rc<dyn Fn()>,
+    tag: &'static str,
+    class_styles: &'static [StyleDeclaration],
+    inline_styles: Vec<InlineStyle>,
+    extra_attrs: Vec<Attr>,
+    children: Vec<PlanNode>,
+    key_hook: Option<ActionKeyHook>,
+) -> MountResult<PlanNode> {
+    let (target, slot, disabled) = mount_adapter(base, activate, target)?;
     let mut attrs = extra_attrs;
     attrs.push(keyed_attr(
         "disabled",
@@ -577,12 +682,17 @@ pub(crate) fn mount_action(
     attrs.push(on_pointer_down(pointer_handler(Rc::clone(&slot))));
     attrs.push(on_pointer_up(pointer_handler(Rc::clone(&slot))));
     attrs.push(on_pointer_cancel(pointer_handler(Rc::clone(&slot))));
-    attrs.push(on_keydown(key_handler(Rc::clone(&slot))));
+    attrs.push(on_keydown(key_handler(Rc::clone(&slot), key_hook)));
     attrs.push(on_click0(click_handler(Rc::clone(&slot))));
     attrs.push(on_blur(blur_handler(Rc::clone(&slot))));
-    let element =
-        styled_element_with_ref(tag, target, attrs, class_styles, inline_styles, children);
-    Ok(MountPlan::new(vec![element]))
+    Ok(styled_element_with_ref(
+        tag,
+        target,
+        attrs,
+        class_styles,
+        inline_styles,
+        children,
+    ))
 }
 
 /// 声明一个可访问名称；名称也能从可见文本推导，但显式名称在标签被截断
@@ -623,7 +733,7 @@ fn label_node(label: String) -> PlanNode {
 }
 
 /// 构造装饰图标子节点；方向性箭头按 RTL 显式镜像。
-fn icon_node(name: &'static str) -> PlanNode {
+pub(crate) fn icon_node(name: &'static str) -> PlanNode {
     let class_styles = if matches!(name, "chevron-left" | "chevron-right") {
         ICON_MIRRORED_CLASSES.as_slice()
     } else {

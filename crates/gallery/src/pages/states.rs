@@ -6,8 +6,10 @@ use zenui::ui::behavior::locale::CivilDate;
 use zenui::ui::listbox::{ListEntry, ListGroup, ListOption, Listbox, ListboxOptions};
 use zenui::ui::select::{Select, SelectHandle, SelectOptions};
 use zenui::ui::{
-    Calendar, CalendarOptions, CalendarValue, DatePicker, DatePickerOptions, Textarea,
-    TextareaOptions, TextareaValue, Tree, TreeNode, TreeOptions, TreeSelection,
+    ButtonOptions, Calendar, CalendarOptions, CalendarValue, DatePicker, DatePickerOptions,
+    Pagination, PaginationOptions, SegmentEntry, SegmentedControl, SegmentedOptions,
+    SegmentedSelection, Textarea, TextareaOptions, TextareaValue, Toolbar, ToolbarButton,
+    ToolbarGroup, ToolbarOptions, ToolbarToggleButton, Tree, TreeNode, TreeOptions, TreeSelection,
 };
 
 fn project_tree() -> Vec<TreeNode> {
@@ -127,6 +129,42 @@ pub(crate) fn StatesPage() -> MountResult<MountPlan> {
                             options={DatePickerOptions::new().today(today)}
                         />
                         <text class="text-xs text-muted">"Typed dates accept the locale pattern or YYYY-MM-DD."</text>
+                    </view>
+                    <view class="flex-col gap-1 p-2 bg-surface border rounded-md">
+                        <text class="text-sm font-semibold">"Segmented, toolbar and pagination"</text>
+                        <SegmentedControl
+                            segments={vec![
+                                SegmentEntry::new("list", "List"),
+                                SegmentEntry::new("board", "Board"),
+                                SegmentEntry::new("timeline", "Timeline").disabled(true),
+                            ]}
+                            selected={SegmentedSelection::single("board")}
+                            label="Layout"
+                            on_change={|_keys: Vec<String>| {}}
+                            options={SegmentedOptions::default()}
+                        />
+                        <Toolbar
+                            groups={vec![
+                                ToolbarGroup::labeled("Format", vec![
+                                    ToolbarButton::new("Bold", || {})
+                                        .options(ButtonOptions::default()),
+                                    ToolbarButton::new("Italic", || {}),
+                                    ToolbarButton::new("Underline", || {}).disabled(true),
+                                ]),
+                                ToolbarGroup::new(vec![
+                                    ToolbarToggleButton::new("Pin", true, |_pressed: bool| {}),
+                                ]),
+                            ]}
+                            label="Editor"
+                            options={ToolbarOptions::default()}
+                        />
+                        <Pagination
+                            current={2_usize}
+                            total_pages={6usize}
+                            label="Results"
+                            on_change={|_page: usize| {}}
+                            options={PaginationOptions::default()}
+                        />
                     </view>
                 </view>
                 <view class="flex-col gap-2 p-3 bg-surface border rounded-md">

@@ -7,12 +7,13 @@ use zenui_macro::component;
     unused_imports,
     reason = "the component macro rewrites the signature to the configured macro root"
 )]
-use zenui_runtime::{MountPlan, MountResult};
+use zenui_runtime::{ElementRef, MountPlan, MountResult, element_ref};
+use zenui_view::{Attr, PlanNode};
 
 use super::{
-    ActivateHandler, ButtonOptions, IconButtonOptions, button_children, button_styles,
-    icon_button_styles, icon_only_children, mount_action, named, require_access_key, require_icon,
-    require_label,
+    ActionKeyHook, ActivateHandler, ButtonOptions, IconButtonOptions, button_children,
+    button_styles, icon_button_styles, icon_only_children, mount_action_element, named,
+    require_access_key, require_icon, require_label,
 };
 
 /// 文本动作按钮，带可选的装饰图标。
@@ -31,7 +32,29 @@ pub fn Button(
     on_click: ActivateHandler,
     options: ButtonOptions,
 ) -> MountResult<MountPlan> {
-    let label = label.into();
+    let element = button_node(
+        element_ref(),
+        label.into(),
+        on_click,
+        options,
+        Vec::new(),
+        None,
+    )?;
+    Ok(MountPlan::new(vec![element]))
+}
+
+/// 以组合控件提供的引用、额外属性与导航键钩子挂载一个文本按钮。
+///
+/// 公开组件与工具栏/分页共享这一份按下适配：一次指针、键盘、助记符或
+/// 辅助技术激活仍只经过 [`Pressable`](zenui_behavior::pressable)。
+pub(crate) fn button_node(
+    target: ElementRef,
+    label: String,
+    on_click: ActivateHandler,
+    options: ButtonOptions,
+    extra_attrs: Vec<Attr>,
+    key_hook: Option<ActionKeyHook>,
+) -> MountResult<PlanNode> {
     require_label(&label, "Button")?;
     if let Some(icon) = options.icon {
         require_icon(icon, "Button")?;
@@ -39,14 +62,18 @@ pub fn Button(
     require_access_key(options.access_key, "Button")?;
     let children = button_children(label.clone(), options.icon, options.icon_position);
     let activate = Rc::new(move || on_click.call());
-    mount_action(
-        options.base(),
+    let mut attrs = extra_attrs;
+    attrs.push(named(&label));
+    mount_action_element(
+        target,
+        &options.base(),
         activate,
         "button",
         button_styles(options.variant, options.size),
         Vec::new(),
-        vec![named(&label)],
+        attrs,
         children,
+        key_hook,
     )
 }
 
@@ -61,18 +88,43 @@ pub fn IconButton(
     on_click: ActivateHandler,
     options: IconButtonOptions,
 ) -> MountResult<MountPlan> {
-    let label = label.into();
+    let element = icon_button_node(
+        element_ref(),
+        label.into(),
+        icon,
+        on_click,
+        options,
+        Vec::new(),
+        None,
+    )?;
+    Ok(MountPlan::new(vec![element]))
+}
+
+/// 组合控件版本的 [`IconButton`]；视觉与按下语义同公开组件。
+pub(crate) fn icon_button_node(
+    target: ElementRef,
+    label: String,
+    icon: &'static str,
+    on_click: ActivateHandler,
+    options: IconButtonOptions,
+    extra_attrs: Vec<Attr>,
+    key_hook: Option<ActionKeyHook>,
+) -> MountResult<PlanNode> {
     require_label(&label, "IconButton")?;
     require_icon(icon, "IconButton")?;
     require_access_key(options.access_key, "IconButton")?;
     let activate = Rc::new(move || on_click.call());
-    mount_action(
-        options.base(),
+    let mut attrs = extra_attrs;
+    attrs.push(named(&label));
+    mount_action_element(
+        target,
+        &options.base(),
         activate,
         "button",
         icon_button_styles(options.variant, options.size),
         Vec::new(),
-        vec![named(&label)],
+        attrs,
         icon_only_children(icon),
+        key_hook,
     )
 }

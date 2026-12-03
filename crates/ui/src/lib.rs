@@ -28,9 +28,11 @@ mod field;
 pub mod listbox;
 pub mod menu;
 mod number_input;
+mod pagination;
 mod props;
 mod radio;
 mod scroll_view;
+mod segmented;
 pub mod select;
 mod slider;
 mod switch;
@@ -38,6 +40,7 @@ mod table;
 mod tabs;
 mod text_field;
 mod textarea;
+mod toolbar;
 mod tree;
 
 use zenui_macro::{component, view};
@@ -87,8 +90,12 @@ pub use menu::{
     MenuOpenChange, MenuOptions, MenuRadioItem, MenuSelection, MenuSubmenu,
 };
 pub use number_input::{NumberInput, NumberInputHandler, NumberInputInitial, NumberInputOptions};
+pub use pagination::{Pagination, PaginationCurrent, PaginationHandler, PaginationOptions};
 pub use radio::{RadioGroup, RadioGroupConfig, RadioItem, RadioSelection};
 pub use scroll_view::{ScrollView, ScrollViewAxes, ScrollViewOptions, ScrollViewScrollbar};
+pub use segmented::{
+    SegmentEntry, SegmentedChange, SegmentedControl, SegmentedOptions, SegmentedSelection,
+};
 pub use select::{Select, SelectHandle, SelectOpen, SelectOpenChange, SelectOptions};
 pub use slider::{
     RangeSlider, RangeSliderHandler, RangeSliderValue, Slider, SliderFlag, SliderHandler,
@@ -104,6 +111,10 @@ pub use text_field::{
     PasswordInput, TextField, TextFieldHandler, TextFieldOptions, TextFieldValue,
 };
 pub use textarea::{Textarea, TextareaHandler, TextareaOptions, TextareaValue};
+pub use toolbar::{
+    Toolbar, ToolbarButton, ToolbarFocus, ToolbarGroup, ToolbarIconButton, ToolbarItem,
+    ToolbarOptions, ToolbarToggleButton,
+};
 pub use tree::{
     Tree, TreeExpandHandler, TreeExpansion, TreeNode, TreeOptions, TreeSelectHandler, TreeSelection,
 };
