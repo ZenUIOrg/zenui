@@ -61,6 +61,7 @@
 - [图像](reference/图像.md)：`image` 叶节点、固有尺寸、fit/对齐、圆角裁剪、占位/错误、WIC 解码、GPU 纹理代际与辅助功能语义。
 - [滚动与裁剪](reference/滚动与裁剪.md)：逐轴 overflow、每容器偏移、嵌套裁剪、滚轮链、覆盖式滚动条与 UIA 滚动。
 - [滚动视图组件](reference/滚动视图组件.md)：`ScrollView` 的轴、视口尺寸、滚动条档位、焦点与键盘、嵌套显露、UIA Scroll 与虚拟化组合。
+- [分栏与拖拽重排](reference/分栏与拖拽重排.md)：`ResizableSplit` 与 `DragReorder` 的比例/顺序模型、指针与键盘、取消与受控收敛、auto-scroll、拖拽预览边界与 UIA 映射。
 - [光标](reference/光标.md)：`cursor-*` 词表、角色/固有默认、禁用与抓取瞬态、命中/捕获生命周期与 Windows 宿主映射。
 - [手势](reference/手势.md)：tap、long-press、pan 与 pinch/rotate 的识别矩阵、阈值、事件载荷、取消与 long-press 菜单。
 - [滑块组件](reference/滑块组件.md)：`Slider` 与 `RangeSlider` 的 props、值模型、指针/键盘矩阵、方向与 RTL、刻度、禁用/只读与 UIA RangeValue。
