@@ -44,6 +44,7 @@ const SUPPORTED_ATTRS: &[&str] = &[
     "type",
     "name",
     "alt",
+    "handle",
     "multiline",
     "rows",
     "placeholder",
@@ -298,26 +299,65 @@ const fn cursor_intrinsic(intrinsic: Intrinsic) -> zenui_style::vocabulary::Intr
     }
 }
 
-/// 解析 `image` 的 `name` 与占位状态。
+/// 解析 `image` 的内容选择器（`name` 或 `handle`）与占位状态。
 ///
-/// 没有名称或带 `invalid` 状态的图像是占位：没有名称时是“尚未加载”，
-/// `invalid` 是解码/加载失败。名称存在且状态有效却查不到资产是显式错误，
-/// 把拼写错误留到构建期；`invalid` 时不解析未知名称，失败状态不能反过来
-/// 让整棵场景构建失败。
+/// 没有选择器或带 `invalid` 状态的图像是占位：没有选择器时是“尚未加载”，
+/// `invalid` 是解码/加载失败。选择器存在且状态有效却查不到资产是显式错误，
+/// 把拼写错误留到构建期；`invalid` 时仍尽量解析资产以便用固有尺寸占位，
+/// 但未知选择器不会反过来让整棵场景构建失败。
+///
+/// `name` 与 `handle` 互斥：前者按注册表名称选择，后者按 Copy 内容身份选择。
+/// `handle` 只能是十进制 `u64`；两种选择器同时出现或数值无法解析是输入错误，
+/// 即使处在 `invalid` 状态也显式报告。
 fn resolve_image(element: &SnapshotElement, env: &SceneEnv) -> Result<ResolvedImage, SceneError> {
     let name = element
         .attr("name")
         .and_then(SnapshotAttr::as_text)
         .filter(|name| !name.is_empty());
-    let asset = name.and_then(|name| env.images().get(name)).cloned();
+    let handle_id = element
+        .attr("handle")
+        .and_then(SnapshotAttr::as_text)
+        .filter(|handle| !handle.is_empty())
+        .map(|handle| {
+            handle
+                .parse::<u64>()
+                .map_err(|_| SceneError::InvalidAttributeValue {
+                    node: element.id(),
+                    name: "handle",
+                    reason: String::from("the image handle must be a decimal content id"),
+                })
+        })
+        .transpose()?;
+    if name.is_some() && handle_id.is_some() {
+        return Err(SceneError::InvalidAttributeValue {
+            node: element.id(),
+            name: "handle",
+            reason: String::from("an image selects content by name or by handle, not both"),
+        });
+    }
     let invalid = element.semantics().state(SnapshotState::Invalid) == Some(true);
-    if invalid || name.is_none() {
+    let asset = match (name, handle_id) {
+        (Some(name), _) => env.images().get(name).cloned(),
+        (_, Some(id)) => env.images().get_by_handle_id(id).cloned(),
+        _ => None,
+    };
+    if invalid || (name.is_none() && handle_id.is_none()) {
         return Ok(ResolvedImage::placeholder(asset));
     }
+    if let Some(name) = name {
+        let Some(asset) = asset else {
+            return Err(SceneError::UnknownImage {
+                node: element.id(),
+                name: name.to_owned(),
+            });
+        };
+        return Ok(ResolvedImage::ready(asset));
+    }
+    let id = handle_id.expect("a checked handle is present");
     let Some(asset) = asset else {
-        return Err(SceneError::UnknownImage {
+        return Err(SceneError::UnknownImageHandle {
             node: element.id(),
-            name: name.expect("a checked name is present").to_owned(),
+            id,
         });
     };
     Ok(ResolvedImage::ready(asset))

@@ -1,8 +1,11 @@
 //! 展示页面：排版、颜色、卡片、图标、图像、边框、阴影与绘制变换。
 
 use zenui::prelude::*;
+use zenui::style::ObjectFit;
 use zenui::style::token::ColorToken;
-use zenui::ui::Label;
+use zenui::ui::{
+    Avatar, AvatarImageState, AvatarOptions, AvatarSize, Image, ImageOptions, ImageRadius, Label,
+};
 
 /// 排版、颜色、卡片、图标、图像、边框、阴影与绘制变换。
 #[component]
@@ -22,6 +25,28 @@ pub(crate) fn DisplayPage() -> MountResult<MountPlan> {
             <view class="flex-col gap-1 p-3 bg-surface border rounded-md">
                 <text class="text-xs text-muted">"Component layer"</text>
                 <Label text="Label component from zenui::ui" />
+                <view class="flex-row gap-2 items-center">
+                    <Avatar name="Ada Lovelace" options={AvatarOptions::default()} />
+                    <Avatar
+                        name="Grace Hopper"
+                        options={AvatarOptions::default()
+                            .image("checker")
+                            .size(AvatarSize::Large)}
+                    />
+                    <Avatar
+                        name="Loading Ada"
+                        options={AvatarOptions::default()
+                            .image("checker")
+                            .image_state(AvatarImageState::Loading)}
+                    />
+                    <Avatar
+                        name="Failed Ada"
+                        options={AvatarOptions::default()
+                            .image("checker")
+                            .fallback_icon("eye")
+                            .image_state(AvatarImageState::Failed)}
+                    />
+                </view>
             </view>
             <view class="flex-row gap-6">
                 <view class="flex-col gap-1">
@@ -98,32 +123,59 @@ pub(crate) fn DisplayPage() -> MountResult<MountPlan> {
             <view class="flex-row gap-4 items-center">
                 <view class="flex-col gap-1 items-center">
                     <text class="text-xs text-muted">"contain"</text>
-                    <image
-                        name="checker"
+                    <Image
+                        source="checker"
                         alt="Checkerboard contained"
-                        class="bg-control rounded-sm object-contain"
-                        style:width={once(px(96.0))}
-                        style:height={once(px(64.0))}
+                        options={ImageOptions::default()
+                            .fit(ObjectFit::Contain)
+                            .radius(ImageRadius::Small)
+                            .width(px(96.0))
+                            .height(px(64.0))}
                     />
                 </view>
                 <view class="flex-col gap-1 items-center">
                     <text class="text-xs text-muted">"cover"</text>
-                    <image
-                        name="checker"
+                    <Image
+                        source="checker"
                         alt="Checkerboard cropped"
-                        class="rounded-full object-cover"
-                        style:width={once(px(72.0))}
-                        style:height={once(px(72.0))}
+                        options={ImageOptions::default()
+                            .fit(ObjectFit::Cover)
+                            .radius(ImageRadius::Full)
+                            .width(px(72.0))
+                            .height(px(72.0))}
                     />
                 </view>
                 <view class="flex-col gap-1 items-center">
                     <text class="text-xs text-muted">"none"</text>
-                    <image
-                        name="checker"
-                        alt="Checkerboard at natural size"
-                        class="bg-control object-none"
-                        style:width={once(px(40.0))}
-                        style:height={once(px(40.0))}
+                    <Image
+                        source="checker"
+                        alt=""
+                        options={ImageOptions::default()
+                            .fit(ObjectFit::None)
+                            .width(px(40.0))
+                            .height(px(40.0))
+                            .decorative()}
+                    />
+                </view>
+                <view class="flex-col gap-1 items-center">
+                    <text class="text-xs text-muted">"loading"</text>
+                    <Image
+                        source=""
+                        alt="Checkerboard loading"
+                        options={ImageOptions::default()
+                            .width(px(72.0))
+                            .height(px(40.0))}
+                    />
+                </view>
+                <view class="flex-col gap-1 items-center">
+                    <text class="text-xs text-muted">"failed"</text>
+                    <Image
+                        source="checker"
+                        alt="Checkerboard failed"
+                        options={ImageOptions::default()
+                            .failed(true)
+                            .width(px(72.0))
+                            .height(px(40.0))}
                     />
                 </view>
             </view>

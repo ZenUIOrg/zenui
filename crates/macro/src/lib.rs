@@ -340,6 +340,7 @@ fn attr_key_tokens(key: AttrKey, root: &syn::Path) -> TokenStream {
         AttrKey::Type => quote! { Type },
         AttrKey::Name => quote! { Name },
         AttrKey::Alt => quote! { Alt },
+        AttrKey::Handle => quote! { Handle },
         AttrKey::Multiline => quote! { Multiline },
         AttrKey::Rows => quote! { Rows },
         AttrKey::Placeholder => quote! { Placeholder },
@@ -1371,6 +1372,7 @@ fn lower_semantic(
         | AttrKey::Type
         | AttrKey::Name
         | AttrKey::Alt
+        | AttrKey::Handle
         | AttrKey::Multiline
         | AttrKey::Rows
         | AttrKey::Placeholder

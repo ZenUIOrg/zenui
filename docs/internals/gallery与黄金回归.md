@@ -14,7 +14,7 @@
 | panels | 打开的模态 `Sheet` 与左侧非模态 `Drawer`；边缘锚定、滑入起始帧、焦点与页面交互在组件与公共测试宿主中验证 |
 | navigation | `Breadcrumb` 的完整与折叠路径、标签条、列表侧栏、菜单与工具栏 |
 | feedback | status/alert 实时区域、`Meter` 阈值测量、四种 `Alert` 变体、`Kbd` 组合与 `VisuallyHidden`、toast 视觉栈、进度、loading 与空状态 |
-| display | 排版阶梯、token 色块、阴影/圆角卡片、17 个内建图标、图像 fit/对齐、边框/焦点环、绘制变换与组件层 `Label` |
+| display | 排版阶梯、token 色块、阴影/圆角卡片、17 个内建图标、`Image` 的 fit/圆角/加载/失败行与 `Avatar` 的首字母/图像/加载/失败行、边框/焦点环、绘制变换与组件层 `Label` |
 | data | 基础表格（吸顶表头、窗口化正文行、斑马纹、选中与禁用行）、table/row/cell 角色、数据列表、截断、数值与状态徽标；`ScrollView` 固定高度视口、覆盖式滚动条与裁剪 |
 | states | disabled、read-only、loading、invalid、选中/按下、Select 与单选/多选/禁用 listbox、`SegmentedControl`、`Toolbar` 与 `Pagination`、`Textarea` 的禁用/只读/无效行、`DataGrid` 的禁用/只读/加载行、Calendar/DatePicker、单选与可勾选多选树、RangeCalendar 范围选中状态，以及 DateRangePicker/TimePicker、组合框与建议列表的静态矩阵和 `ResizableSplit` 的水平分栏、`DragReorder` 的选中/禁用行；loading 是禁用动作与进度的组合，SDK 没有独立 loading 语义 |
 | themes | 24 个颜色角色中的主要样本、文本角色与调色板控件 |

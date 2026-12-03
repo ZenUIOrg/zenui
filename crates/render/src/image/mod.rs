@@ -457,6 +457,17 @@ impl ImageRegistry {
             .map(|entry| &entry.1)
     }
 
+    /// 按内容身份查找图像。
+    ///
+    /// `image` 元素的 `handle` 属性携带的正是这个数值；同名替换后旧身份
+    /// 不再命中。身份只是一份 Copy 描述，不暴露像素或平台句柄。
+    pub fn get_by_handle_id(&self, id: u64) -> Option<&ImageAsset> {
+        self.entries
+            .iter()
+            .find(|entry| entry.1.handle().id() == id)
+            .map(|entry| &entry.1)
+    }
+
     /// 已登记的名称，按登记顺序。
     pub fn names(&self) -> impl Iterator<Item = &str> {
         self.entries.iter().map(|entry| entry.0.as_str())

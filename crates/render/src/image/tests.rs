@@ -269,3 +269,26 @@ fn resolved_images_distinguish_ready_and_placeholder_sizes() {
     assert!(element.is_placeholder());
     assert_eq!(element.rect(), content, "placeholders fill the content box");
 }
+
+#[test]
+fn handle_lookup_tracks_content_identity_and_replaced_entries() {
+    let first = rgba_asset([255, 0, 0, 255]);
+    let second = rgba_asset([0, 255, 0, 255]);
+    let mut registry = ImageRegistry::new().with("logo", first.clone());
+    assert_eq!(
+        registry.get_by_handle_id(first.handle().id()),
+        Some(&first),
+        "an app that only holds the Copy handle can find its pixels"
+    );
+    assert_eq!(registry.get_by_handle_id(0), None);
+    registry.register("logo", second.clone());
+    assert_eq!(
+        registry.get_by_handle_id(first.handle().id()),
+        None,
+        "a replaced entry no longer answers to the old content identity"
+    );
+    assert_eq!(
+        registry.get_by_handle_id(second.handle().id()),
+        Some(&second)
+    );
+}
