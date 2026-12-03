@@ -1,7 +1,10 @@
 //! 面板页面：模态 Sheet 与非模态 Drawer 的边缘锚定。
 
 use zenui::prelude::*;
-use zenui::ui::{Drawer, Sheet, SheetController, SheetOpen, SheetOptions, SheetSide};
+use zenui::ui::{
+    Drawer, Popconfirm, PopconfirmOptions, PopoverController, PopoverOpen, PopoverOptions, Sheet,
+    SheetController, SheetOpen, SheetOptions, SheetSide,
+};
 
 /// 边缘面板：右侧模态 Sheet 高于左侧非模态 Drawer。
 #[component]
@@ -18,9 +21,18 @@ pub(crate) fn PanelsPage() -> MountResult<MountPlan> {
             .side(SheetSide::Start)
             .size(Length::px(220.0)),
     )?;
+    // 退出动画关闭：面板随 sheet 的动作立即收起，headless 断言不必等待
+    // 场景的 ExitFinished 事件。
+    let discard = PopoverController::new(
+        PopoverOptions::default()
+            .open(PopoverOpen::Uncontrolled(true))
+            .exit_motion(false),
+    )?;
     let open_sheet = sheet.clone();
     let cancel_sheet = sheet.clone();
     let apply_sheet = sheet.clone();
+    let cancel_discard = discard.clone();
+    let apply_discard = discard.clone();
     let close_drawer = drawer.clone();
     let inbox_close = drawer.clone();
     let last = signal(String::from("none"));
@@ -78,11 +90,21 @@ pub(crate) fn PanelsPage() -> MountResult<MountPlan> {
                 <text class="text-sm text-muted">
                     "Edge anchoring follows the inline direction; the slide is renderer-owned."
                 </text>
+                <Popconfirm
+                    label="Discard draft?"
+                    trigger_label="Discard filters"
+                    message="The draft and its unsaved filters are removed."
+                    on_confirm={|| {}}
+                    controller={discard}
+                    trigger={move || view! { <text class="text-sm">"Discard filters"</text> }}
+                    options={PopconfirmOptions::default().danger(true)}
+                />
                 <view class="flex-row justify-between items-center gap-2">
                     <button
                         class="bg-control rounded-md px-3 py-1"
                         label="Cancel filters"
                         on:click={move || {
+                            cancel_discard.close();
                             cancel_sheet.close();
                             last_sheet.set(String::from("filters cancelled"));
                         }}
@@ -91,6 +113,7 @@ pub(crate) fn PanelsPage() -> MountResult<MountPlan> {
                         class="bg-accent text-inverse rounded-md px-3 py-1"
                         label="Apply filters"
                         on:click={move || {
+                            apply_discard.close();
                             apply_sheet.close();
                             last_apply.set(String::from("filters applied"));
                         }}
@@ -121,18 +144,20 @@ mod tests {
         runtime
             .mount(|| view! { <PanelsPage /> })
             .expect("mount panels");
-        assert_eq!(overlay_states(&runtime), vec![true, true]);
+        // 打开的 sheet、打开的 drawer 与 sheet 内打开的 Popconfirm。
+        assert_eq!(overlay_states(&runtime), vec![true, true, true]);
 
         runtime
             .click_label("Cancel filters")
             .expect("cancel the sheet");
-        assert_eq!(overlay_states(&runtime), vec![true, false]);
+        // Sheet 与其内部的 Popconfirm 一起关闭；抽屉保持打开。
+        assert_eq!(overlay_states(&runtime), vec![true, false, false]);
         let texts = runtime.texts();
         assert!(texts.iter().any(|text| text.contains("filters cancelled")));
 
         // 非模态抽屉在 sheet 关闭后仍可交互。
         runtime.click_label("Inbox").expect("activate the drawer");
-        assert_eq!(overlay_states(&runtime), vec![false, false]);
+        assert_eq!(overlay_states(&runtime), vec![false, false, false]);
         let texts = runtime.texts();
         assert!(texts.iter().any(|text| text.contains("inbox")));
     }

@@ -96,7 +96,7 @@ Tier 是稳定性与发布承诺，分层是依赖方向；二者不一一对应
 - `zenui-app`：`TodoApp`、`UiState`、`Snapshot` 与确定性场景；只依赖 `zenui-core`。
 - `zenui-conformance`：只承载 `tests/public_sdk/main.rs` 一个领域 harness，不实现库逻辑；全工作区唯一的 trybuild harness 在 `crates/zenui/tests/compile_fail.rs`。
 - `zenui-demo`：共享 Todo 组件树与 `seed`；宏的 `::zenui::…` 绝对路径由 `extern crate zenui_runtime as zenui` 满足，不引入 facade。
-- `zenui-gallery`：`pages`（actions、forms、overlays、navigation、feedback、display、data、states、themes、RTL、文本缩放、高对比度）、`golden`（矩阵、canonical 绘制记录、检查、更新与失败产物）、`app`（可见窗口外壳）与 `assets`（固定字体、棋盘图像与高对比度样例）；离屏入口是 `tests/goldens.rs`，可见宿主只在 Windows 二进制中使用。
+- `zenui-gallery`：`pages`（actions、forms、overlays、panels、navigation、feedback、display、data、states、themes、RTL、文本缩放、高对比度、commands）、`golden`（矩阵、canonical 绘制记录、检查、更新与失败产物）、`app`（可见窗口外壳）与 `assets`（固定字体、棋盘图像与高对比度样例）；离屏入口是 `tests/goldens.rs`，可见宿主只在 Windows 二进制中使用。
 - `zenui-perf`：二进制入口与 `alloc`/`baseline`/`fingerprint`/`harness`/`workloads`。
 - `zenui-test-support`：`oracle` 与差分重放夹具。
 - `zenui-platform-tests`：只有 `tests/windows_e2e/` 一个领域 harness；`src/lib.rs` 只承载 crate 边界与 unsafe 禁止声明。
@@ -113,7 +113,7 @@ Tier 是稳定性与发布承诺，分层是依赖方向；二者不一一对应
 7. **契约方向**（[ADR-0028](docs/adr/0028-virtual-workspace-and-facade.md)、[ADR-0029](docs/adr/0029-presentation-contract.md)、[ADR-0030](docs/adr/0030-view-contract.md)、[ADR-0031](docs/adr/0031-host-contract.md)）：presentation 是纯数据，不含几何、闭包、句柄或运行时状态；view 不依赖 runtime，也不携带 runtime 句柄；host 不含 Win32 类型、不调用 OS；facade 不依赖 render、host 或 windows；runtime 不依赖 renderer、host 或平台 crate。
 8. **唯一公共路径**（[ADR-0032](docs/adr/0032-public-api-tiers.md)、[ADR-0055](docs/adr/0055-ui-crate-and-facade.md)、[facade 规范路径](docs/internals/facade-规范路径.md)）：每个公共类型只有一个 canonical path；`zenui::model`、`zenui::style`、`zenui::view`、`zenui::presentation`、`zenui::ui`、`zenui::prelude` 是模块入口；宏默认生成 `::zenui::view::*`、`::zenui::style::*` 与 facade 根类型/函数，内部 crate 用显式宏根把同一组路径指向 `::zenui_runtime`；`zenui::ui` 是内部组件/行为 crate 的唯一公共路径。根上的 `MountPlan`/`MountError`/`MountResult` 是宏输出冻结的别名，不对应第二个规范路径。
 9. **稳定性与发布**（[ADR-0032](docs/adr/0032-public-api-tiers.md)）：Tier 1/2/3 按 crate 划分；公共报告/诊断类型优先 `#[non_exhaustive]`；sealed trait 只用于明确不允许下游实现的内部扩展点；`doc(hidden)` 不是可见性或 semver 边界；1.0 前全部 crate `publish = false`。
-10. **测试与尺寸预算**：生产文件目标区间 500–1,500 行；SDK 生产文件硬上限 2,000 行，D13 引擎例外上限 3,000 行（当前 3 个：`crates/runtime/src/runtime/mount.rs` 2,973、`crates/runtime/src/runtime/state.rs` 2,927、`crates/core/src/txn.rs` 2,621）。顶层集成测试目标按层分配：behavior 11、scene 5、property 1、ui 4、sdk 6、uia 2、windows 5、gallery 3、perf 2、engine 10，合计上限 49（当前 36 个）；每个目标必须在 `xtask` 的 `TEST_TARGETS` 登记所属层，未登记目标、失效登记项与超过层上限都让 `check-architecture` 失败。GPU、UIA 与 hidden smoke 在同一串行批次执行（`--test-threads=1`，不并行共享显示与合成资源）；`zenui-test-support` 只允许出现在 dev-dependencies。`size-report` 报告行数热点、每层目标占用与上限；`check-architecture` 同时编译只依赖公共 facade 的最小 consumer。当前 SDK 生产文件 422 个、172,672 行，20 个超过 1,500 行。
+10. **测试与尺寸预算**：生产文件目标区间 500–1,500 行；SDK 生产文件硬上限 2,000 行，D13 引擎例外上限 3,000 行（当前 3 个：`crates/runtime/src/runtime/mount.rs` 2,973、`crates/runtime/src/runtime/state.rs` 2,927、`crates/core/src/txn.rs` 2,621）。顶层集成测试目标按层分配：behavior 11、scene 5、property 1、ui 4、sdk 6、uia 2、windows 5、gallery 3、perf 2、engine 10，合计上限 49（当前 36 个）；每个目标必须在 `xtask` 的 `TEST_TARGETS` 登记所属层，未登记目标、失效登记项与超过层上限都让 `check-architecture` 失败。GPU、UIA 与 hidden smoke 在同一串行批次执行（`--test-threads=1`，不并行共享显示与合成资源）；`zenui-test-support` 只允许出现在 dev-dependencies。`size-report` 报告行数热点、每层目标占用与上限；`check-architecture` 同时编译只依赖公共 facade 的最小 consumer。当前 SDK 生产文件 422 个、172,943 行，20 个超过 1,500 行。
 
 ## 刻意不存在
 

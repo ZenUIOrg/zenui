@@ -10,11 +10,13 @@ use std::rc::Rc;
 use std::time::Duration;
 
 use zenui_behavior::toast::{ToastConfig, ToastPoliteness, ToastPriority, ToastQueueConfig};
+use zenui_style::Direction;
 
 /// toast 堆叠的物理角位。
 ///
-/// 角位是物理方向；RTL 下不会自动镜像。需要另一侧的布局时显式选择左侧或
-/// 右侧角位。
+/// 角位是物理方向；RTL 下不会自动镜像。`ToastOptions::direction` 决定
+/// 逻辑 `start`/`end` 对齐如何落到物理角上，调用方必须让它与窗口方向一致；
+/// 需要另一侧的布局时显式选择左侧或右侧角位。
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, Default)]
 pub enum ToastPlacement {
     /// 左上。
@@ -37,11 +39,18 @@ impl ToastPlacement {
         }
     }
 
-    /// overlay 的交叉轴对齐：堆叠贴着窗口的左/右角。
-    pub(crate) const fn align(self) -> zenui_style::vocabulary::PlacementAlign {
-        match self {
-            Self::TopLeft | Self::BottomLeft => zenui_style::vocabulary::PlacementAlign::Start,
-            Self::TopRight | Self::BottomRight => zenui_style::vocabulary::PlacementAlign::End,
+    /// overlay 的交叉轴对齐：堆叠贴着窗口的物理左/右角。
+    ///
+    /// `Start`/`End` 是逻辑对齐，RTL 下会翻到另一侧；这里按 `direction`
+    /// 取反，让命名中的物理角位在两种方向下保持不变。
+    pub(crate) const fn align(
+        self,
+        direction: Direction,
+    ) -> zenui_style::vocabulary::PlacementAlign {
+        let left = matches!(self, Self::TopLeft | Self::BottomLeft);
+        match (left, direction.is_rtl()) {
+            (true, false) | (false, true) => zenui_style::vocabulary::PlacementAlign::Start,
+            _ => zenui_style::vocabulary::PlacementAlign::End,
         }
     }
 }
@@ -222,6 +231,7 @@ impl ToastRequest {
 pub struct ToastOptions {
     max_visible: usize,
     placement: ToastPlacement,
+    direction: Direction,
 }
 
 impl ToastOptions {
@@ -242,6 +252,7 @@ impl ToastOptions {
                 max_visible
             },
             placement,
+            direction: Direction::Ltr,
         }
     }
 
@@ -250,6 +261,21 @@ impl ToastOptions {
     pub const fn placement(mut self, placement: ToastPlacement) -> Self {
         self.placement = placement;
         self
+    }
+
+    /// 设置逻辑方向；必须与窗口方向一致。
+    ///
+    /// 它只影响命名中的物理角位映射到逻辑 `start`/`end` 对齐，不改变
+    /// 角位本身。
+    #[must_use]
+    pub const fn direction(mut self, direction: Direction) -> Self {
+        self.direction = direction;
+        self
+    }
+
+    /// 逻辑方向。
+    pub const fn direction_value(self) -> Direction {
+        self.direction
     }
 
     /// 可见上限。

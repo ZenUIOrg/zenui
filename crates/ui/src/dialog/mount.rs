@@ -22,6 +22,9 @@ use super::DialogController;
 use super::options::AlertDialogOptions;
 
 const FRAME_CLASSES: &str = "flex-col items-center justify-center z-modal transition-fast";
+// 声明关闭进出场时根不携带过渡：场景据此跳过进入/退出帧，与 Sheet 的
+// `transition-none` 变体保持同一条路径。
+const FRAME_STILL_CLASSES: &str = "flex-col items-center justify-center z-modal transition-none";
 const BACKDROP_CLASSES: &str = "absolute inset-0";
 const PANEL_CLASSES: &str =
     "flex-col gap-3 bg-surface text-default border border-default rounded-lg shadow-lg p-4";
@@ -36,6 +39,8 @@ const CONFIRM_DANGER_CLASSES: &str =
     "px-2 py-1 rounded-sm bg-danger text-inverse border-0 hover:bg-danger-hover focus-visible:ring";
 
 static FRAME_STYLES: LazyLock<Vec<StyleDeclaration>> = LazyLock::new(|| parsed(FRAME_CLASSES));
+static FRAME_STILL_STYLES: LazyLock<Vec<StyleDeclaration>> =
+    LazyLock::new(|| parsed(FRAME_STILL_CLASSES));
 static BACKDROP_STYLES: LazyLock<Vec<StyleDeclaration>> =
     LazyLock::new(|| parsed(BACKDROP_CLASSES));
 static PANEL_STYLES: LazyLock<Vec<StyleDeclaration>> = LazyLock::new(|| parsed(PANEL_CLASSES));
@@ -88,6 +93,7 @@ pub(crate) fn mount_dialog(
         outside_dismiss,
         body,
     } = spec;
+    let options = controller.options();
     let open = controller.open_read();
     let title_ref = element_ref();
     let description_ref = description.as_ref().map(|_| element_ref());
@@ -159,10 +165,17 @@ pub(crate) fn mount_dialog(
         panel_children,
     );
 
+    // 进入与退出共用一个根过渡；任一方向声明动画时保留 `transition-fast`，
+    // 两个方向都关闭时根不声明过渡，场景因此既不进入也不退出。
+    let frame_styles = if options.has_enter_motion() || options.has_exit_motion() {
+        FRAME_STYLES.as_slice()
+    } else {
+        FRAME_STILL_STYLES.as_slice()
+    };
     let frame = styled_element(
         "overlay",
         frame_attrs,
-        FRAME_STYLES.as_slice(),
+        frame_styles,
         Vec::new(),
         vec![backdrop, panel],
     );

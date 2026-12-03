@@ -1,6 +1,7 @@
 //! 文本缩放页面：px 与 em 在 100%/150% 辅助功能缩放下的差异。
 
 use zenui::prelude::*;
+use zenui::ui::{Checkbox, TextField, TextFieldOptions, TextFieldValue, ToggleControlConfig};
 
 /// px 与 em 的缩放差异。
 #[component]
@@ -28,10 +29,20 @@ pub(crate) fn TextScalePage() -> MountResult<MountPlan> {
                 <text class="text-lg">"text-lg: sixteen points"</text>
                 <text class="text-xl">"text-xl: twenty points"</text>
             </view>
-            <text-input label="Scaled editor" placeholder="Every text size follows the scale" />
+            <TextField
+                label="Scaled editor"
+                value={TextFieldValue::Uncontrolled(String::new())}
+                on_input={|_next: String| {}}
+                options={TextFieldOptions::new().placeholder("Every text size follows the scale")}
+            />
             <view class="flex-row gap-2 items-center">
                 <button class="bg-accent text-inverse rounded-md px-3 py-1" label="Scaled action">"Scaled action"</button>
-                <checkbox label="Scaled checkbox" checked={true} />
+                <Checkbox
+                    checked={true}
+                    label="Scaled checkbox"
+                    config={ToggleControlConfig::default()}
+                    on_change={|_next: bool| {}}
+                />
             </view>
         </view>
     }

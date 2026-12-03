@@ -6,8 +6,9 @@ use zenui::model::Store;
 use zenui::prelude::*;
 use zenui::style::TextAlign;
 use zenui::ui::{
-    ScrollView, ScrollViewOptions, ScrollViewScrollbar, Table, TableColumn, TableOptions, TableRow,
-    TableRowKey, TableSelection, TableStore,
+    Badge, BadgeContent, BadgeOptions, BadgeTone, ScrollView, ScrollViewOptions,
+    ScrollViewScrollbar, Table, TableColumn, TableOptions, TableRow, TableRowKey, TableSelection,
+    TableStore,
 };
 
 thread_local! {
@@ -135,10 +136,19 @@ pub(crate) fn DataPage(store: TableStore) -> MountResult<MountPlan> {
             </view>
             <view class="flex-row gap-3 items-center">
                 <text class="text-xs text-muted">"Badges"</text>
-                <Badge label="Paid" tone="accent" />
-                <Badge label="Pending" tone="muted" />
-                <Badge label="Overdue" tone="danger" />
-                <text class="text-sm">"Count: 3"</text>
+                <Badge content="Paid" options={BadgeOptions::default()} />
+                <Badge
+                    content="Pending"
+                    options={BadgeOptions::default().tone(BadgeTone::Neutral)}
+                />
+                <Badge
+                    content="Overdue"
+                    options={BadgeOptions::default().tone(BadgeTone::Danger)}
+                />
+                <Badge
+                    content={BadgeContent::count(3)}
+                    options={BadgeOptions::default().tone(BadgeTone::Subtle).label("3 invoices")}
+                />
                 <text class="text-sm">"Rate: 12.5%"</text>
             </view>
         </view>
@@ -172,26 +182,4 @@ pub(crate) fn sample_table_store() -> TableStore {
         store.insert(row).expect("gallery table rows are unique");
     }
     store
-}
-
-/// 一个小状态徽标；`tone` 选择强调、中性或危险底色。
-#[component]
-fn Badge(label: &'static str, tone: &'static str) -> MountResult<MountPlan> {
-    match tone {
-        "accent" => view! {
-            <view class="px-2 py-1 bg-accent text-inverse rounded-full">
-                <text class="text-xs font-medium">{label}</text>
-            </view>
-        },
-        "danger" => view! {
-            <view class="px-2 py-1 bg-danger text-inverse rounded-full">
-                <text class="text-xs font-medium">{label}</text>
-            </view>
-        },
-        _ => view! {
-            <view class="px-2 py-1 bg-control rounded-full">
-                <text class="text-xs font-medium">{label}</text>
-            </view>
-        },
-    }
 }

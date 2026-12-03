@@ -1,78 +1,112 @@
-//! 动作页面：按钮变体、语义选中、图标动作与表单提交。
+//! 动作页面：组件层的按钮变体、尺寸、图标、切换、链接与表单提交。
 
 use zenui::prelude::*;
+use zenui::ui::{
+    Button, ButtonOptions, ButtonSize, ButtonVariant, IconButton, IconButtonOptions, Link,
+    LinkOptions, TextField, TextFieldOptions, TextFieldValue, ToggleButton,
+};
 
-/// 按钮、图标与提交动作。
+/// 按钮、图标、切换、链接与提交动作。
 #[component]
 pub(crate) fn ActionsPage() -> MountResult<MountPlan> {
     let last = signal(String::from("none"));
+    let pinned = signal(true);
+    let visited = signal(false);
     view! {
         <view role="main" class="flex-col gap-4 p-6 bg-surface">
             <text class="text-xl font-bold">"Actions"</text>
             <text class="text-sm text-muted">
-                "Buttons cover accent, neutral, destructive, selected, disabled and submit states."
+                "Button covers primary, secondary, ghost and destructive variants; sizes, icons, toggles and links share the same pressable behavior."
             </text>
             <view class="flex-row flex-wrap gap-3 items-center">
-                <button
-                    class="bg-accent text-inverse rounded-md px-4 py-2 font-semibold hover:bg-accent-hover active:bg-accent-pressed"
+                <Button
                     label="Primary action"
-                    access-key="p"
-                    on:click={move || last.set(String::from("primary"))}
-                >"Primary"</button>
-                <button
-                    class="bg-control rounded-md px-4 py-2 font-medium hover:bg-control-hover active:bg-control-pressed"
+                    on_click={move || last.set(String::from("primary"))}
+                    options={ButtonOptions::default()
+                        .variant(ButtonVariant::Primary)
+                        .access_key('p')}
+                />
+                <Button
                     label="Secondary action"
-                    on:click={move || last.set(String::from("secondary"))}
-                >"Secondary"</button>
-                <button
-                    class="bg-danger text-inverse rounded-md px-4 py-2 font-medium"
+                    on_click={move || last.set(String::from("secondary"))}
+                    options={ButtonOptions::default()}
+                />
+                <Button
+                    label="Ghost action"
+                    on_click={move || last.set(String::from("ghost"))}
+                    options={ButtonOptions::default().variant(ButtonVariant::Ghost)}
+                />
+                <Button
                     label="Danger action"
-                    on:click={move || last.set(String::from("danger"))}
-                >"Delete"</button>
-                <button
-                    class="bg-control aria-pressed:bg-accent aria-pressed:text-inverse rounded-md px-4 py-2"
+                    on_click={move || last.set(String::from("danger"))}
+                    options={ButtonOptions::default().variant(ButtonVariant::Destructive)}
+                />
+                <ToggleButton
                     label="Selected action"
-                    pressed={true}
-                >"Selected"</button>
-                <button
-                    class="bg-control rounded-md px-4 py-2"
+                    pressed={pinned}
+                    on_change={move |next: bool| {
+                        pinned.set(next);
+                        last.set(String::from("selected"));
+                    }}
+                    options={ButtonOptions::default()}
+                />
+                <Button
                     label="Disabled action"
-                    disabled={true}
-                >"Disabled"</button>
-                <button
-                    class="bg-control text-disabled rounded-md px-4 py-2"
+                    on_click={|| {}}
+                    options={ButtonOptions::default().disabled(true)}
+                />
+                <Button
                     label="Saving action"
-                    disabled={true}
-                >"Saving..."</button>
+                    on_click={|| {}}
+                    options={ButtonOptions::default().loading(true)}
+                />
             </view>
-            <view class="flex-row gap-3 items-center">
-                <view
-                    role="button"
+            <view class="flex-row flex-wrap gap-3 items-center">
+                <Button
+                    label="Small action"
+                    on_click={move || last.set(String::from("small"))}
+                    options={ButtonOptions::default().size(ButtonSize::Small)}
+                />
+                <Button
+                    label="Large action"
+                    on_click={move || last.set(String::from("large"))}
+                    options={ButtonOptions::default().size(ButtonSize::Large)}
+                />
+                <Button
                     label="Search"
-                    class="flex-row gap-2 items-center px-3 py-2 bg-control rounded-md"
-                    on:click={move || last.set(String::from("search"))}
-                >
-                    <icon name="search" class="w-4 h-4" />
-                    <text class="text-sm">"Search"</text>
-                </view>
-                <view
-                    role="button"
+                    on_click={move || last.set(String::from("search"))}
+                    options={ButtonOptions::default().icon("search")}
+                />
+                <IconButton
                     label="Add item"
-                    class="flex-row gap-2 items-center px-3 py-2 bg-accent text-inverse rounded-md"
-                    on:click={move || last.set(String::from("add"))}
-                >
-                    <icon name="plus" class="w-4 h-4" />
-                    <text class="text-sm">"Add item"</text>
-                </view>
+                    icon="plus"
+                    on_click={move || last.set(String::from("add"))}
+                    options={IconButtonOptions::default()}
+                />
+                <IconButton
+                    label="Remove item"
+                    icon="x"
+                    on_click={move || last.set(String::from("remove"))}
+                    options={IconButtonOptions::default().variant(ButtonVariant::Destructive)}
+                />
+                <Link
+                    label="Read the docs"
+                    on_click={move || {
+                        visited.set(true);
+                        last.set(String::from("docs"));
+                    }}
+                    options={LinkOptions::default().visited(visited).access_key('d')}
+                />
             </view>
             <form
                 class="flex-row gap-2 items-center p-3 bg-control rounded-md"
                 on:submit={move |_event: &mut SubmitEvent| last.set(String::from("submit"))}
             >
-                <text-input
-                    class="bg-surface rounded-sm px-2 py-1"
+                <TextField
                     label="Command"
-                    placeholder="Type a command"
+                    value={TextFieldValue::Uncontrolled(String::new())}
+                    on_input={|_next: String| {}}
+                    options={TextFieldOptions::new().placeholder("Type a command")}
                 />
                 <button
                     type="submit"

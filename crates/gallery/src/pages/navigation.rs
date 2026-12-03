@@ -1,9 +1,15 @@
-//! 导航页面：标签条、面包屑、列表侧栏、菜单与工具栏。
+//! 导航页面：标签条、折叠区、下拉菜单、锚点浮层与面包屑。
 
 use zenui::prelude::*;
-use zenui::ui::{Breadcrumb, BreadcrumbItem, BreadcrumbOptions};
+use zenui::ui::{
+    Accordion, AccordionExpansion, AccordionItem, AccordionOptions, AccordionPolicy, Breadcrumb,
+    BreadcrumbItem, BreadcrumbOptions, Collapsible, CollapsibleOpen, CollapsibleOptions,
+    DropdownMenu, DropdownMenuOptions, MenuCheckboxItem, MenuEntry, MenuGroup, MenuHandle,
+    MenuItem, MenuRadioItem, MenuSelection, MenuSubmenu, Popover, PopoverController, PopoverOpen,
+    PopoverOptions, TabEntry, Tabs, TabsOptions,
+};
 
-/// 标签条、面包屑、侧栏列表、菜单与工具栏。
+/// 标签条、折叠区、菜单、浮层与面包屑。
 #[component]
 pub(crate) fn NavigationPage() -> MountResult<MountPlan> {
     let active = signal(0_u8);
@@ -19,6 +25,11 @@ pub(crate) fn NavigationPage() -> MountResult<MountPlan> {
         BreadcrumbItem::link("Components", move || active.set(3)),
         BreadcrumbItem::current("Gallery"),
     ];
+    let tab = signal(Some(0_usize));
+    let help =
+        PopoverController::new(PopoverOptions::default().open(PopoverOpen::Uncontrolled(true)))?;
+    let menu = MenuHandle::new();
+    let selected = signal(String::from("none"));
     view! {
         <view role="main" class="flex-col gap-4 p-6 bg-surface">
             <text role="heading" level="1" class="text-xl font-bold">"Navigation"</text>
@@ -35,77 +46,107 @@ pub(crate) fn NavigationPage() -> MountResult<MountPlan> {
                     options={BreadcrumbOptions::new().max_items(3)}
                 />
             </view>
-            <view class="flex-col gap-2">
-                <text class="text-xs text-muted">"Tabs"</text>
-                <view role="tablist" label="Gallery sections" class="flex-row gap-2">
-                    <view
-                        role="tab"
-                        label="Overview tab"
-                        selected={true}
-                        class="px-3 py-1 rounded-md bg-control selected:bg-accent selected:text-inverse"
-                    >
-                        <text class="text-sm">"Overview"</text>
-                    </view>
-                    <view
-                        role="tab"
-                        label="Activity tab"
-                        selected={false}
-                        class="px-3 py-1 rounded-md bg-control selected:bg-accent selected:text-inverse"
-                    >
-                        <text class="text-sm">"Activity"</text>
-                    </view>
-                    <view
-                        role="tab"
-                        label="Settings tab"
-                        selected={false}
-                        class="px-3 py-1 rounded-md bg-control selected:bg-accent selected:text-inverse"
-                    >
-                        <text class="text-sm">"Settings"</text>
-                    </view>
-                </view>
-            </view>
             <view class="flex-row gap-4">
-                <view role="list" label="Sections" class="flex-col gap-1 p-2 bg-control rounded-md" style:width={once(px(220.0))}>
-                    <view class="px-2 py-1 rounded-sm bg-accent text-inverse" on:click={move || active.set(0)}>
-                        <text class="text-sm">"Inbox"</text>
+                <view class="flex-col gap-3 flex-1">
+                    <view class="flex-col gap-1">
+                        <text class="text-xs text-muted">"Tabs"</text>
+                        <Tabs
+                            tabs={vec![
+                                TabEntry::new("Overview")
+                                    .access_key('o')
+                                    .content(|| -> MountResult<MountPlan> {
+                                        view! { <text class="text-sm">"Overview keeps the current selection and panel identity."</text> }
+                                    }),
+                                TabEntry::new("Activity")
+                                    .content(|| -> MountResult<MountPlan> {
+                                        view! { <text class="text-sm">"Activity panels mount only while selected."</text> }
+                                    }),
+                                TabEntry::new("Settings")
+                                    .disabled(true)
+                                    .content(|| -> MountResult<MountPlan> {
+                                        view! { <text class="text-sm">"Disabled tab"</text> }
+                                    }),
+                            ]}
+                            selected={tab}
+                            on_change={move |index: usize| tab.set(Some(index))}
+                            options={TabsOptions::default()}
+                        />
                     </view>
-                    <view class="px-2 py-1 rounded-sm hover:bg-surface" on:click={move || active.set(1)}>
-                        <text class="text-sm">"Drafts"</text>
-                    </view>
-                    <view class="px-2 py-1 rounded-sm hover:bg-surface" on:click={move || active.set(2)}>
-                        <text class="text-sm">"Archive"</text>
+                    <view class="flex-col gap-1">
+                        <text class="text-xs text-muted">"Accordion and collapsible"</text>
+                        <Accordion
+                            items={vec![
+                                AccordionItem::new("General").content(|| -> MountResult<MountPlan> {
+                                    view! { <text class="text-sm">"General settings are expanded on mount."</text> }
+                                }),
+                                AccordionItem::new("Advanced").content(|| -> MountResult<MountPlan> {
+                                    view! { <text class="text-sm">"Advanced settings stay collapsed."</text> }
+                                }),
+                            ]}
+                            expanded={AccordionExpansion::from(vec![0_usize])}
+                            on_change={|_open: &[usize]| {}}
+                            options={AccordionOptions::default().policy(AccordionPolicy::Single)}
+                        />
+                        <Collapsible
+                            label="Details"
+                            open={CollapsibleOpen::from(true)}
+                            on_change={|_open: bool| {}}
+                            options={CollapsibleOptions::default().access_key('d')}
+                            content={|| -> MountResult<MountPlan> {
+                                view! { <text class="text-sm">"Collapsible content shares the disclosure behavior."</text> }
+                            }}
+                        />
                     </view>
                 </view>
-                <view role="menu" label="Actions menu" class="flex-col gap-1 p-2 bg-surface border rounded-md" style:width={once(px(260.0))}>
-                    <view role="menuitem" label="New file" class="flex-row justify-between items-center px-2 py-1 rounded-sm hover:bg-control">
-                        <text class="text-sm">"New file"</text>
-                        <text class="text-xs text-muted">"Ctrl+N"</text>
+                <view class="flex-col gap-3 flex-1">
+                    <view class="flex-row gap-3 items-center">
+                        <DropdownMenu
+                            trigger="More actions"
+                            items={menu_items()}
+                            on_select={move |selection: MenuSelection| {
+                                selected.set(selection.key().to_owned());
+                            }}
+                            options={DropdownMenuOptions::new().label("More actions")}
+                            handle={menu}
+                        />
+                        <Popover
+                            label="Help"
+                            trigger_label="Show help"
+                            controller={help}
+                            trigger={move || view! {
+                                <view class="flex-row gap-2 items-center px-3 py-1 rounded-sm bg-control">
+                                    <icon name="search" class="w-4 h-4" />
+                                    <text class="text-sm">"Show help"</text>
+                                </view>
+                            }}
+                        >
+                            <text class="text-sm">"The popover is anchored to its trigger."</text>
+                            <text class="text-xs text-muted">"Outside press and Escape dismiss it."</text>
+                        </Popover>
                     </view>
-                    <view role="menuitem" label="Open folder" class="flex-row justify-between items-center px-2 py-1 rounded-sm hover:bg-control">
-                        <text class="text-sm">"Open folder"</text>
-                        <text class="text-xs text-muted">"Ctrl+O"</text>
-                    </view>
-                    <view role="separator" class="border-t" />
-                    <view role="menuitem" label="Settings item" class="flex-row justify-between items-center px-2 py-1 rounded-sm hover:bg-control">
-                        <text class="text-sm">"Settings"</text>
-                        <icon name="chevron-right" class="w-4 h-4 text-muted" />
-                    </view>
                 </view>
-            </view>
-            <view role="toolbar" label="Editor toolbar" class="flex-row gap-2 items-center p-2 bg-control rounded-md">
-                <view role="button" label="Bold" class="px-3 py-1 rounded-sm bg-surface" on:click={move || active.set(3)}>
-                    <text class="text-sm font-semibold">"Bold"</text>
-                </view>
-                <view role="button" label="Italic" class="px-3 py-1 rounded-sm bg-surface" on:click={move || active.set(4)}>
-                    <text class="text-sm">"Italic"</text>
-                </view>
-                <view role="separator" orientation="vertical" class="border-l" style:height={once(px(24.0))} />
-                <view role="button" label="Link" class="flex-row gap-1 items-center px-3 py-1 rounded-sm bg-surface" on:click={move || active.set(5)}>
-                    <icon name="chevron-right" class="w-4 h-4" />
-                    <text class="text-sm">"Link"</text>
-                </view>
-                <text class="text-xs text-muted">{move || format!("Selected section {}", active.get())}</text>
             </view>
         </view>
     }
+}
+
+fn menu_items() -> Vec<MenuEntry> {
+    vec![
+        MenuEntry::action(MenuItem::new("new", "New file").shortcut("Ctrl+N")),
+        MenuEntry::action(MenuItem::new("open", "Open folder").disabled(true)),
+        MenuEntry::separator(),
+        MenuEntry::checkbox(MenuCheckboxItem::new("wrap", "Word wrap", true)),
+        MenuEntry::group(MenuGroup::new(
+            "Alignment",
+            [
+                MenuEntry::radio(MenuRadioItem::new("left", "Left", "align", true)),
+                MenuEntry::radio(MenuRadioItem::new("right", "Right", "align", false)),
+            ],
+        )),
+        MenuEntry::submenu(MenuSubmenu::new(
+            "format",
+            "Format",
+            [MenuEntry::action(MenuItem::new("export", "Export"))],
+        )),
+    ]
 }

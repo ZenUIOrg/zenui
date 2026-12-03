@@ -10,6 +10,7 @@ use std::fmt;
 use std::rc::Rc;
 use std::time::Duration;
 
+use zenui_behavior::roving::RovingDirection;
 use zenui_runtime::{Memo, Signal};
 use zenui_style::Length;
 
@@ -381,6 +382,7 @@ pub struct TreeOptions {
     pub(crate) row_height: Length,
     pub(crate) max_height: Length,
     pub(crate) typeahead_timeout: Duration,
+    pub(crate) direction: RovingDirection,
     pub(crate) multiple: bool,
     pub(crate) loading_text: String,
     pub(crate) error_text: String,
@@ -412,6 +414,16 @@ impl TreeOptions {
     #[must_use]
     pub const fn typeahead_timeout(mut self, timeout: Duration) -> Self {
         self.typeahead_timeout = timeout;
+        self
+    }
+
+    /// 设置逻辑方向；`Rtl` 交换左右键的展开/收起语义。
+    ///
+    /// 组件层没有窗口环境查询，调用方必须让它与窗口方向一致；可见行的
+    /// 逻辑缩进与方向性箭头由布局方向自动镜像。
+    #[must_use]
+    pub const fn direction(mut self, direction: RovingDirection) -> Self {
+        self.direction = direction;
         self
     }
 
@@ -457,6 +469,7 @@ impl Default for TreeOptions {
             row_height: Length::em(1.5),
             max_height: Length::px(320.0),
             typeahead_timeout: Duration::from_millis(500),
+            direction: RovingDirection::Ltr,
             multiple: false,
             loading_text: String::from("Loading…"),
             error_text: String::from("Could not load children."),

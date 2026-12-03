@@ -39,31 +39,31 @@ pub(crate) use themes::ThemesPage;
 /// 一个 gallery 页面。
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Page {
-    /// 按钮、图标按钮、提交与选中状态。
+    /// 动作组件的变体/尺寸、图标、切换、链接与表单提交。
     Actions,
-    /// 文本输入、多行输入、复选框、字段状态与表单提交。
+    /// 文本字段族、选择控件、字段组合与表单提交。
     Forms,
     /// 锚点浮层、提示与模态对话框。
     Overlays,
     /// 模态 Sheet 与非模态 Drawer 的边缘面板。
     Panels,
-    /// 标签条、面包屑、列表侧栏、菜单与工具栏。
+    /// 标签条、折叠区、菜单、浮层与面包屑。
     Navigation,
-    /// 状态区、警报、toast 视觉、进度与空状态。
+    /// 实时区域、toast 队列、进度/循环动画、徽标与空状态。
     Feedback,
-    /// 排版、颜色、卡片、图标、图像、边框、阴影与绘制变换。
+    /// 排版、卡片、内建图标、图像、边框、阴影与绘制变换。
     Display,
     /// 表格、数据列表、截断、数值与徽标。
     Data,
-    /// disabled、read-only、loading 与 invalid 的静态矩阵。
+    /// disabled、read-only、invalid 与选中状态的静态矩阵。
     States,
-    /// light/dark/高对比度都会改变的 token 样本。
+    /// 全部 24 个颜色角色与 light/dark/高对比度取值。
     Themes,
-    /// 逻辑对齐、行序与方向性图标；矩阵同时渲染 LTR 与 RTL。
+    /// 逻辑对齐、行序、方向性图标与 Tabs；矩阵同时渲染 LTR 与 RTL。
     Rtl,
     /// px 与 em 在 100%/150% 文本缩放下的差异。
     TextScale,
-    /// 高对比度主题下的边框、焦点环与对比样本。
+    /// 高对比度主题下的边框、焦点环、组件与对比样本。
     HighContrast,
     /// 打开的命令面板：分组、快捷键与禁用行。
     Commands,

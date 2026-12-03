@@ -75,6 +75,27 @@ assert_eq!(
 
 边缘面板的 `Start`/`End` 使用同一套逻辑边语义，但由框架内的行布局解析，而不是锚点放置：`End` 在 LTR 靠右、在 RTL 靠左，`slide-from="end"` 也从对应的物理侧滑入。`Left`/`Right`/`Top`/`Bottom` 是物理边，两种方向下指向同一侧。
 
+## 组件方向契约
+
+组件层没有窗口环境查询，需要方向的组件把方向作为显式选项；应用必须让它与 `SceneEnv`/宿主的窗口方向一致。布局镜像仍由环境完成，选项只影响输入映射与物理边选择。
+
+| 组件 | 方向来源 | RTL 下的行为 |
+| --- | --- | --- |
+| `Slider`/`RangeSlider` | `SliderOptions::direction` | 左右键增减与指针位置到值的映射交换；可见行顺序由布局镜像 |
+| `ResizableSplit` | `SplitOptions::direction` | 水平分栏的键盘步进方向交换；指针比例由已提交矩形计算 |
+| `RadioGroup` | `RadioGroupConfig::direction` | 左右方向键交换；Home/End 与上下键保持逻辑顺序 |
+| `Tabs`/`SegmentedControl`/`Toolbar` | `TabsOptions`/`SegmentedOptions`/`ToolbarOptions` 的方向 | 左右方向键交换，成员声明顺序不变 |
+| `Menu`/`DropdownMenu` | `MenuOptions`/`DropdownMenuOptions::direction` | 左右键打开/关闭子菜单的方向交换；子菜单贴物理行尾，方向性箭头镜像 |
+| `Tree` | `TreeOptions::direction` | `ArrowRight` 与 `ArrowLeft` 的展开/收起语义交换；行缩进是逻辑首子元素，方向性箭头镜像 |
+| `Calendar`/`DatePicker` | `CalendarOptions`/`DatePickerOptions::direction` | 左右键按天移动的方向交换；周/月布局由 locale 与布局方向决定 |
+| `Popover`/`Popconfirm` | 无方向选项；`side` 是物理边，`align` 是逻辑对齐 | 面板贴请求的物理 side；左右放置的箭头用物理 inset，不使用逻辑 `self-start`/`self-end`；`align` 的 start/end 随环境翻转 |
+| `ToastHost` | `ToastOptions::direction` | 角位名是物理方向；选项把左/右角映射到逻辑 `start`/`end`，RTL 下物理角不变 |
+| `Pagination` | 无方向选项 | 首/上一页/下一页/末页的方向性图标声明 `mirror-rtl`，RTL 下指向阅读方向 |
+| `Table` | 无方向选项 | 列的 `Start`/`End` 对齐随环境翻转；显式 `Left`/`Right` 保持物理边 |
+| `DataGrid` | `DataGridOptions::direction` | `Start`/`End` 对齐随环境翻转；方向键、列宽调整、固定列重排与水平列窗口推进在 RTL 下镜像 |
+
+gallery 的 RTL 页面在同一棵树上渲染 LTR 与 RTL 单元，覆盖行序、逻辑对齐、方向性图标与 `Tabs` 标签条；其余组件的方向键盘矩阵由组件入口测试与 test host 用例覆盖（见下方验证列表）。
+
 ## 方向性图标
 
 只有显式声明 `mirror-rtl` 的元素在 RTL 中镜像，普通图形、文字与容器不镜像。场景把该标记解析为 `ResolvedStyle::mirrored()`：LTR 为 `false`，RTL 为 `true`。标记不改变布局、测量、命中或文本 run；`icon` 叶节点据此围绕内容盒水平中线翻转路径点与曲线控制点。方向性内建字形是 `chevron-left` 与 `chevron-right`；组件按语义决定是否添加标记，镜像不按字形名称自动推断。图标集、自定义注册与辅助功能语义见[图标](图标.md)。
@@ -87,6 +108,9 @@ assert_eq!(
 - `crates/render/src/scene/placement.rs`：逻辑 side/align 的单元测试。
 - `crates/test/tests/test_host/scene.rs`：测试宿主切换方向后场景与滚动条镜像。
 - `crates/test/tests/test_host/sheet.rs` 与 `crates/render/tests/scene/motion.rs`：Sheet/Drawer 的逻辑边贴靠与 `slide-from` 滑动方向在 LTR/RTL 下解析到相反物理侧。
+- `crates/test/tests/test_host/popover_toast.rs`：右侧 popover 的箭头在 RTL 下仍贴物理左缘；`BottomRight` toast 在 RTL 下仍落在物理右下角。
+- `crates/zenui/tests/ui/tree.rs`：`TreeOptions::direction(Rtl)` 交换左右键的展开/收起语义。
+- `crates/zenui/tests/ui/navigation/`、`selection_controls.rs` 与 `slider.rs`：tabs/segmented/toolbar/menu/radio/slider 的方向键矩阵与管理顺序。
 - `crates/windows/src/host/tests/preferences.rs`：语言 ID 到方向的映射，注入方向的隐藏宿主场景与运行时切换。
 - `crates/render/examples/rtl_gallery.rs` 打印同一 gallery 的 LTR/RTL 几何；`crates/render/examples/icon_gallery.rs` 打印全部图标在两种方向下的放置与镜像标记；`crates/windows/examples/rtl_todo.rs` 在真实宿主以 RTL 运行共享 Todo 组件树。
 

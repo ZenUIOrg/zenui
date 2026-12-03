@@ -8,6 +8,8 @@ use std::rc::Rc;
 use zenui_macro::view;
 use zenui_presentation::{SnapshotAttr, SnapshotState};
 use zenui_runtime::{Intent, Key, MountPlan, MountResult, Runtime, Signal, signal};
+use zenui_style::Property;
+use zenui_style::token::MotionDurationToken;
 
 use super::*;
 
@@ -80,6 +82,104 @@ fn overlay_open(runtime: &Runtime) -> Option<bool> {
         .find(|element| element.tag() == "overlay")
         .and_then(|element| element.attr("open"))
         .and_then(SnapshotAttr::as_bool)
+}
+
+/// 根 overlay 声明的过渡时长；没有过渡声明时返回 `None`。
+fn overlay_transition(runtime: &Runtime) -> Option<MotionDurationToken> {
+    runtime
+        .presentation()
+        .expect("snapshot")
+        .elements()
+        .find(|element| element.tag() == "overlay")
+        .and_then(|element| {
+            element.styles().iter().find_map(|declaration| {
+                if declaration.property() != Property::Transition {
+                    return None;
+                }
+                match declaration.value() {
+                    zenui_style::StyleValue::Transition(transition) => Some(transition.duration()),
+                    _ => None,
+                }
+            })
+        })
+}
+
+#[test]
+fn horizontal_arrows_attach_to_the_physical_anchor_side() {
+    use zenui_style::vocabulary::PlacementSide;
+
+    for (side, edge) in [
+        (PlacementSide::Right, Property::InsetLeft),
+        (PlacementSide::Left, Property::InsetRight),
+    ] {
+        let (runtime, _) = mount_popover(PopoverOptions::default().side(side).arrow(true));
+        let presenting = runtime.presentation().expect("snapshot");
+        let arrow = presenting
+            .elements()
+            .find(|element| {
+                element.tag() == "icon"
+                    && element
+                        .styles()
+                        .iter()
+                        .any(|declaration| declaration.property() == edge)
+            })
+            .unwrap_or_else(|| panic!("the {side:?} arrow uses the physical anchor edge"));
+        assert!(
+            arrow.attr("name").is_some(),
+            "the arrow keeps its icon name"
+        );
+        let panel = presenting
+            .elements()
+            .find(|element| element.label() == Some("Settings"))
+            .expect("the panel");
+        assert!(
+            panel.styles().iter().any(|declaration| {
+                declaration.property() == Property::Position
+                    && matches!(
+                        declaration.value(),
+                        zenui_style::StyleValue::Position(zenui_style::Position::Relative)
+                    )
+            }),
+            "the panel is the containing block for the physical arrow"
+        );
+    }
+}
+
+#[test]
+fn an_initially_open_popover_is_registered_with_the_popup_stack() {
+    let (mut runtime, _) =
+        mount_popover(PopoverOptions::default().open(PopoverOpen::Uncontrolled(true)));
+    assert_eq!(overlay_open(&runtime), Some(true));
+
+    runtime
+        .click_label("Close")
+        .expect("close the initially open popover");
+    assert_eq!(
+        overlay_open(&runtime),
+        Some(false),
+        "the initial open value is part of the popup stack, not only the local signal"
+    );
+}
+
+#[test]
+fn motion_options_switch_the_overlay_between_animated_and_still() {
+    let (runtime, _) = mount_popover(PopoverOptions::default());
+    assert_eq!(
+        overlay_transition(&runtime),
+        Some(MotionDurationToken::Fast),
+        "the default popover root animates"
+    );
+
+    let (runtime, _) = mount_popover(
+        PopoverOptions::default()
+            .enter_motion(false)
+            .exit_motion(false),
+    );
+    assert_eq!(
+        overlay_transition(&runtime),
+        Some(MotionDurationToken::Instant),
+        "disabling both directions leaves no entrance or exit frame"
+    );
 }
 
 #[test]

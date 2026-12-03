@@ -205,8 +205,18 @@ fn placements_map_to_the_window_corners() {
         ),
     ] {
         assert_eq!(placement.side(), side);
-        assert_eq!(placement.align(), align);
+        assert_eq!(placement.align(zenui_style::Direction::Ltr), align);
     }
+
+    // 角位是物理方向：RTL 下逻辑 start/end 交换，命名角位不变。
+    assert_eq!(
+        ToastPlacement::BottomRight.align(zenui_style::Direction::Rtl),
+        PlacementAlign::Start
+    );
+    assert_eq!(
+        ToastPlacement::TopLeft.align(zenui_style::Direction::Rtl),
+        PlacementAlign::End
+    );
 }
 
 #[test]

@@ -94,6 +94,14 @@ fn logs() -> (ExpandLog, SelectLog) {
 }
 
 fn mount(expansion: TreeExpansion, selection: TreeSelection) -> (Runtime, ExpandLog, SelectLog) {
+    mount_with(expansion, selection, options())
+}
+
+fn mount_with(
+    expansion: TreeExpansion,
+    selection: TreeSelection,
+    tree_options: TreeOptions,
+) -> (Runtime, ExpandLog, SelectLog) {
     let (expand_log, select_log) = logs();
     let mut runtime = Runtime::new();
     runtime
@@ -115,7 +123,7 @@ fn mount(expansion: TreeExpansion, selection: TreeSelection) -> (Runtime, Expand
                         expanded={expansion.clone()}
                         selected={selection.clone()}
                         label="Files"
-                        options={options()}
+                        options={tree_options}
                         on_expand={on_expand}
                         on_select={on_select}
                     />
@@ -263,6 +271,39 @@ fn keyboard_moves_selection_expands_collapses_and_finds_ends() {
     let beta = label_id(&runtime, "Beta");
     key(&mut runtime, beta, Key::Home);
     assert_eq!(focused_label(&runtime).as_deref(), Some("Alpha"));
+}
+
+#[test]
+fn rtl_swaps_the_expand_and_collapse_arrows() {
+    use zenui::ui::behavior::roving::RovingDirection;
+
+    let (mut runtime, expand_log, _) = mount_with(
+        TreeExpansion::default(),
+        TreeSelection::default(),
+        options().direction(RovingDirection::Rtl),
+    );
+    let alpha = label_id(&runtime, "Alpha");
+    runtime.focus_node(alpha).expect("focus Alpha");
+
+    // RTL 中行尾是左侧：Left 展开，Right 收起或移到父节点。
+    key(&mut runtime, alpha, Key::ArrowLeft);
+    assert_eq!(
+        labels(&runtime),
+        ["Alpha", "Alpha One", "Alpha Two", "Beta"]
+    );
+    assert_eq!(*expand_log.borrow(), [vec![String::from("a")]]);
+
+    key(&mut runtime, alpha, Key::ArrowLeft);
+    assert_eq!(focused_label(&runtime).as_deref(), Some("Alpha One"));
+    key(&mut runtime, alpha, Key::ArrowRight);
+    assert_eq!(focused_label(&runtime).as_deref(), Some("Alpha"));
+    key(&mut runtime, alpha, Key::ArrowRight);
+    assert_eq!(labels(&runtime), ["Alpha", "Beta"]);
+    assert_eq!(
+        *expand_log.borrow(),
+        [vec![String::from("a")], Vec::new()],
+        "RTL 的收起仍发布一次逻辑键集合"
+    );
 }
 
 #[test]

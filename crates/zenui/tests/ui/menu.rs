@@ -119,6 +119,21 @@ fn a_dropdown_menu_mounts_closed_with_an_expandable_trigger() {
         Some(false)
     );
     assert!(!handle.is_open(), "the dropdown starts closed");
+    let overlay = snapshot
+        .elements()
+        .find(|element| element.tag() == "overlay")
+        .expect("the dropdown owns an overlay");
+    assert!(
+        overlay.styles().iter().any(|declaration| {
+            declaration.property() == zenui::style::Property::Transition
+                && matches!(
+                    declaration.value(),
+                    zenui::style::StyleValue::Transition(transition)
+                        if transition.duration() == zenui::style::token::MotionDurationToken::Fast
+                )
+        }),
+        "the menu root declares the shared fast overlay transition"
+    );
     let menu = snapshot
         .elements()
         .find(|element| element.label() == Some("Actions menu"))

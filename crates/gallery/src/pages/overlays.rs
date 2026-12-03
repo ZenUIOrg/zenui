@@ -1,16 +1,14 @@
-//! 浮层页面：锚定菜单、提示、模态对话框与确认对话框。
+//! 浮层页面：提示、模态对话框与确认对话框。
 
 use zenui::prelude::*;
 use zenui::ui::{
     AlertDialog, AlertDialogOptions, Dialog, DialogController, DialogOpen, DialogOptions,
 };
 
-/// 锚点浮层、tooltip、模态 Dialog 与嵌套的 AlertDialog。
+/// 锚点 tooltip、模态 Dialog 与嵌套的 AlertDialog。
 #[component]
 pub(crate) fn OverlaysPage() -> MountResult<MountPlan> {
-    let menu_trigger = element_ref();
     let help_trigger = element_ref();
-    let menu_open = signal(true);
     let last = signal(String::from("none"));
     let dialog =
         DialogController::new(DialogOptions::default().open(DialogOpen::Uncontrolled(true)))?;
@@ -20,21 +18,14 @@ pub(crate) fn OverlaysPage() -> MountResult<MountPlan> {
     let alert = DialogController::new(DialogOptions::default())?;
     let open_alert = alert.clone();
     let last_rename = last;
-    let last_delete = last;
     let last_confirm = last;
     view! {
         <view role="main" class="flex-col gap-4 p-6 bg-surface">
             <text class="text-xl font-bold">"Overlays"</text>
             <text class="text-sm text-muted">
-                "Anchored menus flip inside the viewport; the dialog is a modal focus scope."
+                "The tooltip is anchored and flipped inside the viewport; the dialog is a modal focus scope."
             </text>
             <view class="flex-row gap-3 items-center">
-                <button
-                    ref={menu_trigger}
-                    class="bg-control rounded-md px-3 py-1"
-                    label="Open menu"
-                    on:click={move || menu_open.set(!menu_open.get())}
-                >"Open menu"</button>
                 <button
                     ref={help_trigger}
                     class="bg-control rounded-md px-3 py-1"
@@ -48,57 +39,9 @@ pub(crate) fn OverlaysPage() -> MountResult<MountPlan> {
             </view>
             <view class="flex-col gap-2 p-4 bg-control rounded-md" style:height={once(px(240.0))}>
                 <text class="text-sm text-muted">"Page content stays painted under the overlay layer."</text>
-                <text class="text-sm">"Use the buttons above to toggle the menu and the dialog."</text>
+                <text class="text-sm">"Use the buttons above to open the dialog."</text>
                 <text class="text-xs text-muted">{move || format!("Last overlay action: {}", last.get())}</text>
             </view>
-            <overlay
-                label="Row menu overlay"
-                anchor={menu_trigger}
-                side="bottom"
-                align="start"
-                offset="6"
-                open={menu_open}
-            >
-                <view role="menu" label="Row menu" class="flex-col gap-1 p-2 bg-surface border rounded-md shadow-md">
-                    <view
-                        role="menuitem"
-                        label="Cut"
-                        class="px-3 py-1 rounded-sm hover:bg-control"
-                        on:click={move || {
-                            menu_open.set(false);
-                            last_delete.set(String::from("cut"));
-                        }}
-                    >"Cut"</view>
-                    <view
-                        role="menuitem"
-                        label="Copy"
-                        class="px-3 py-1 rounded-sm hover:bg-control"
-                        on:click={move || {
-                            menu_open.set(false);
-                            last_delete.set(String::from("copy"));
-                        }}
-                    >"Copy"</view>
-                    <view
-                        role="menuitem"
-                        label="Paste"
-                        class="px-3 py-1 rounded-sm hover:bg-control"
-                        on:click={move || {
-                            menu_open.set(false);
-                            last_delete.set(String::from("paste"));
-                        }}
-                    >"Paste"</view>
-                    <view role="separator" class="border-t" />
-                    <view
-                        role="menuitem"
-                        label="Delete"
-                        class="px-3 py-1 rounded-sm text-muted"
-                        on:click={move || {
-                            menu_open.set(false);
-                            last_delete.set(String::from("delete"));
-                        }}
-                    >"Delete"</view>
-                </view>
-            </overlay>
             <overlay
                 label="Help tip overlay"
                 anchor={help_trigger}
@@ -182,8 +125,8 @@ mod tests {
             .expect("mount overlays");
         assert_eq!(overlay_open(&runtime, Role::Dialog), Some(true));
         let error = runtime
-            .click_label("Copy")
-            .expect_err("the modal dialog blocks the menu");
+            .click_label("Show help")
+            .expect_err("the modal dialog blocks the page");
         assert!(
             format!("{error}").contains("inert"),
             "unexpected error: {error}"
@@ -197,7 +140,9 @@ mod tests {
         let texts = runtime.texts();
         assert!(texts.iter().any(|text| text.contains("dialog cancelled")));
 
-        let report = runtime.click_label("Copy").expect("activate a menu item");
+        let report = runtime
+            .click_label("Show help")
+            .expect("the page is interactive again");
         assert!(report.is_ok(), "{:?}", report.errors());
     }
 

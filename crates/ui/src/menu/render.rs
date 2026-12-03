@@ -93,7 +93,7 @@ pub(crate) fn dropdown(
             attr("offset", "4"),
             keyed_attr("open", AttrKey::Open, open),
         ],
-        &[],
+        OVERLAY_STYLES.as_slice(),
         Vec::new(),
         vec![root_panel(inner)],
     );
@@ -277,7 +277,7 @@ fn submenu_overlay(inner: &std::rc::Rc<MenuInner>, id: usize, expanded: Read<boo
             attr("offset", "4"),
             keyed_attr("open", AttrKey::Open, expanded),
         ],
-        &[],
+        OVERLAY_STYLES.as_slice(),
         Vec::new(),
         vec![panel],
     )
@@ -341,6 +341,10 @@ fn parsed(classes: &'static str) -> Vec<StyleDeclaration> {
     })
 }
 
+// 菜单根与子菜单共用的 overlay 根过渡：进入/退出沿用 `motion.duration.fast`
+// 与标准曲线；场景在 reduced motion 或高对比度下直接使用最终值。
+static OVERLAY_STYLES: LazyLock<Vec<StyleDeclaration>> =
+    LazyLock::new(|| parsed("transition-fast"));
 static PANEL_STYLES: LazyLock<Vec<StyleDeclaration>> = LazyLock::new(|| {
     parsed("flex-col gap-1 p-1 bg-surface rounded-md shadow-md border border-default min-w-24")
 });
