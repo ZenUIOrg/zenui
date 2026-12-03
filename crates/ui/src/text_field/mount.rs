@@ -9,6 +9,7 @@
 //! 模式增加 `multiline` 与 `rows` 数据属性，Enter、视觉行导航、内部滚动与
 //! UIA Scroll 都由运行时和场景按这两个属性接管，组件不复制编辑器状态。
 
+use zenui_behavior::field::EnterPolicy;
 use zenui_runtime::{MountPlan, MountResult, Read, Signal, memo, signal};
 use zenui_style::vocabulary::AttrKey;
 use zenui_view::{Attr, InputEvent, PlanNode, keyed_attr, on_input as on_input_attr};
@@ -82,7 +83,12 @@ pub(crate) fn mount_text_input(
     // 必填的空值判定只看文本是否为空；空白文本仍算已填写。多行值里的
     // 换行也是内容，不做额外归一。
     let filled = memo(move || !text.get().is_empty());
-    let spec = FieldSpec::new(name, label, &field_options).with_filled(FieldFlag::Memo(filled));
+    let mut spec = FieldSpec::new(name, label, &field_options).with_filled(FieldFlag::Memo(filled));
+    if matches!(mode, TextInputMode::Multiline { .. }) {
+        // 多行 Enter 是编辑器自己的换行，不进入表单提交；策略随登记进入
+        // 父表单，但提交本身仍只由运行时的唯一 `<form>` 路径触发。
+        spec = spec.with_enter_policy(EnterPolicy::Ignore);
+    }
     mount_field(spec, move |context| {
         let mut attrs = extra_attrs;
         attrs.reserve(7);

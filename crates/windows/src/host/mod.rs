@@ -459,6 +459,8 @@ struct WindowHost {
     pointer_id: u32,
     pointer_type: zenui_runtime::PointerType,
     hovered: Option<NodeId>,
+    /// OLE 拖放悬停命中的元素；`drag-over:` 条件只对它与命中路径解析。
+    drag_over: Option<NodeId>,
     pressed: Option<NodeId>,
     /// 正在拖选的文本输入；按下文本输入时建立，抬起/取消时清除。
     text_drag: Option<NodeId>,

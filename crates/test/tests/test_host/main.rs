@@ -8,6 +8,7 @@ mod data_grid;
 mod dialog;
 mod element_ref;
 mod field;
+mod file_form;
 mod menu;
 mod pointer;
 mod popover_toast;

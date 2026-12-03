@@ -95,6 +95,43 @@ impl DropRegistration {
     pub(crate) fn take_pending(&self) -> Option<Vec<PathBuf>> {
         self.queue.borrow_mut().pending.take()
     }
+
+    /// 取走本轮排队的拖放悬停变化；`None` 表示没有变化。
+    ///
+    /// 外层 `Some(None)` 表示拖放离开或结束，宿主应清除悬停元素。
+    pub(crate) fn take_hover(&self) -> Option<Option<(i32, i32)>> {
+        self.queue.borrow_mut().take_hover()
+    }
+}
+
+impl DropQueue {
+    /// 取走排队的悬停变化；拖放期间的移动只保留最新点。
+    fn take_hover(&mut self) -> Option<Option<(i32, i32)>> {
+        self.hover_posted = false;
+        if self.hover_dirty {
+            self.hover_dirty = false;
+            Some(self.hover)
+        } else {
+            None
+        }
+    }
+}
+
+/// 更新拖放悬停点并向窗口投递一次 drain；移动合并到一条消息。
+fn update_hover(hwnd: HWND, queue: &Rc<RefCell<DropQueue>>, hover: Option<(i32, i32)>) {
+    let mut state = queue.borrow_mut();
+    if state.hover != hover {
+        state.hover = hover;
+        state.hover_dirty = true;
+    }
+    if state.hover_dirty && !state.hover_posted {
+        state.hover_posted = true;
+        drop(state);
+        // 投递失败时保留可再次投递的资格；下一次拖动移动会重试。
+        if !crate::host::post_drop_drain(hwnd) {
+            queue.borrow_mut().hover_posted = false;
+        }
+    }
 }
 
 impl Drop for DropRegistration {
@@ -110,6 +147,13 @@ impl Drop for DropRegistration {
 struct DropQueue {
     accepting: bool,
     pending: Option<Vec<PathBuf>>,
+    /// 最近一次被接受的拖放悬停点（屏幕物理坐标）。宿主在消息循环里
+    /// 把它换算成场景逻辑坐标并命中元素；它不进入运行时状态。
+    hover: Option<(i32, i32)>,
+    hover_dirty: bool,
+    /// 一条 DROP 消息已经为本轮悬停排队；拖动期间的重复移动合并到
+    /// 同一帧，宿主下次 drain 读取最新点。
+    hover_posted: bool,
 }
 
 #[implement(IDropTarget)]
@@ -123,7 +167,7 @@ impl IDropTarget_Impl for DropTarget_Impl {
         &self,
         data: Ref<IDataObject>,
         _keys: MODIFIERKEYS_FLAGS,
-        _point: &POINTL,
+        point: &POINTL,
         effect: *mut DROPEFFECT,
     ) -> WinResult<()> {
         let accepted = drag_accepts(
@@ -132,6 +176,11 @@ impl IDropTarget_Impl for DropTarget_Impl {
             window_accepts_drop(self.hwnd),
         );
         self.queue.borrow_mut().accepting = accepted;
+        update_hover(
+            self.hwnd,
+            &self.queue,
+            accepted.then_some((point.x, point.y)),
+        );
         set_effect(effect, accepted);
         Ok(())
     }
@@ -139,16 +188,22 @@ impl IDropTarget_Impl for DropTarget_Impl {
     fn DragOver(
         &self,
         _keys: MODIFIERKEYS_FLAGS,
-        _point: &POINTL,
+        point: &POINTL,
         effect: *mut DROPEFFECT,
     ) -> WinResult<()> {
         let accepted = self.queue.borrow().accepting && window_accepts_drop(self.hwnd);
+        update_hover(
+            self.hwnd,
+            &self.queue,
+            accepted.then_some((point.x, point.y)),
+        );
         set_effect(effect, accepted);
         Ok(())
     }
 
     fn DragLeave(&self) -> WinResult<()> {
         self.queue.borrow_mut().accepting = false;
+        update_hover(self.hwnd, &self.queue, None);
         Ok(())
     }
 
@@ -159,6 +214,7 @@ impl IDropTarget_Impl for DropTarget_Impl {
         _point: &POINTL,
         effect: *mut DROPEFFECT,
     ) -> WinResult<()> {
+        update_hover(self.hwnd, &self.queue, None);
         let ready =
             window_accepts_drop(self.hwnd) && effect_value(effect).contains(DROPEFFECT_COPY);
         let paths = ready.then(|| collect_paths(data.as_ref())).flatten();
@@ -494,6 +550,40 @@ mod tests {
         assert!(!should_register(false, true, true));
         assert!(!should_register(true, false, true));
         assert!(!should_register(true, true, false));
+    }
+
+    #[test]
+    fn drag_hover_updates_coalesce_to_the_latest_point_until_drained() {
+        let queue = Rc::new(RefCell::new(DropQueue::default()));
+        // 空 HWND 只让投递失败；队列变化与去重不依赖真实窗口。
+        let hwnd = HWND(std::ptr::null_mut());
+        update_hover(hwnd, &queue, Some((10, 20)));
+        assert_eq!(
+            queue.borrow_mut().take_hover(),
+            Some(Some((10, 20))),
+            "the first hover is queued"
+        );
+        assert_eq!(
+            queue.borrow_mut().take_hover(),
+            None,
+            "no change after drain"
+        );
+
+        update_hover(hwnd, &queue, Some((10, 20)));
+        assert_eq!(
+            queue.borrow_mut().take_hover(),
+            None,
+            "the same point does not queue a second change"
+        );
+
+        update_hover(hwnd, &queue, Some((30, 40)));
+        update_hover(hwnd, &queue, Some((50, 60)));
+        update_hover(hwnd, &queue, None);
+        assert_eq!(
+            queue.borrow_mut().take_hover(),
+            Some(None),
+            "the latest state wins while the host is busy"
+        );
     }
 
     #[test]

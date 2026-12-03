@@ -10,6 +10,8 @@ use std::rc::Rc;
 use zenui_behavior::field::FieldPoliteness;
 use zenui_runtime::{ElementRef, Memo, MountPlan, MountResult, Once, Read, Signal};
 
+use crate::form::FormField;
+
 /// 字段布尔事实的响应式来源。
 ///
 /// `required`、`invalid`、`read-only`、`disabled` 与 `filled` 接受静态
@@ -133,6 +135,7 @@ pub struct FieldOptions {
     access_key: Option<char>,
     politeness: FieldPoliteness,
     on_submit: Option<FieldSubmitHandler>,
+    form_field: Option<FormField>,
 }
 
 impl Default for FieldOptions {
@@ -155,6 +158,7 @@ impl FieldOptions {
             access_key: None,
             politeness: FieldPoliteness::default(),
             on_submit: None,
+            form_field: None,
         }
     }
 
@@ -229,10 +233,22 @@ impl FieldOptions {
     ///
     /// 设置后组件把字段包在 `form` 中；聚焦控件的 Enter 走运行时唯一的
     /// 表单提交路径，校验通过才调用回调。未设置时组件不创建表单，Enter
-    /// 仍由最近的祖先表单处理。
+    /// 仍由最近的祖先表单处理。字段已登记到 [`Form`](crate::Form) 时不要
+    /// 再设置本入口：父表单已经是唯一的提交路径。
     #[must_use]
     pub fn on_submit(mut self, handler: impl Fn() + 'static) -> Self {
         self.on_submit = Some(FieldSubmitHandler::new(handler));
+        self
+    }
+
+    /// 把字段登记到父 [`Form`](crate::Form) 的字段句柄。
+    ///
+    /// 登记让父表单在提交时读取该字段的必填、无效、值状态与控件引用；
+    /// 字段自身的错误区域、必填派生与焦点仍是唯一来源，父表单不复制它们。
+    /// 同一表单内两个同时挂载的字段不能使用相同键。
+    #[must_use]
+    pub fn form_field(mut self, field: FormField) -> Self {
+        self.form_field = Some(field);
         self
     }
 
@@ -275,6 +291,10 @@ impl FieldOptions {
     pub(crate) fn submit_handler(&self) -> Option<&FieldSubmitHandler> {
         self.on_submit.as_ref()
     }
+
+    pub(crate) fn form_field_handle(&self) -> Option<&FormField> {
+        self.form_field.as_ref()
+    }
 }
 
 impl fmt::Debug for FieldOptions {
@@ -291,6 +311,7 @@ impl fmt::Debug for FieldOptions {
             .field("access_key", &self.access_key)
             .field("politeness", &self.politeness)
             .field("on_submit", &self.on_submit.is_some())
+            .field("form_field", &self.form_field)
             .finish()
     }
 }

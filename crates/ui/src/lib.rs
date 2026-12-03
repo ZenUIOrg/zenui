@@ -30,8 +30,11 @@ mod date_range;
 mod dialog;
 mod disclosure;
 mod drag_reorder;
+mod drop_zone;
 mod feedback;
 mod field;
+mod file_picker;
+mod form;
 mod kbd;
 pub mod listbox;
 pub mod menu;
@@ -114,6 +117,9 @@ pub use drag_reorder::{
     DragReorder, DragReorderOptions, ReorderHandler, ReorderItem, ReorderOrder, ReorderSelection,
     ReorderSelectionHandler,
 };
+pub use drop_zone::{
+    DropZone, DropZoneAccept, DropZoneController, DropZoneHandler, DropZoneOptions, DropZoneReport,
+};
 pub use feedback::{
     Alert, AlertOptions, AlertVariant, Avatar, AvatarFit, AvatarImageState, AvatarImageStateProp,
     AvatarOptions, AvatarSize, Badge, BadgeContent, BadgeOptions, BadgeTone, CountProp, Image,
@@ -123,6 +129,14 @@ pub use feedback::{
     SpinnerSize, SpinnerTone,
 };
 pub use field::{Field, FieldContext, FieldControl, FieldFlag, FieldOptions, FieldSubmitHandler};
+pub use file_picker::{
+    FilePicker, FilePickerController, FilePickerError, FilePickerOptions, FilePickerPresenter,
+    FilePickerResult, FilePickerResultHandler, FilePickerScope, FilePickerStatus,
+};
+pub use form::{
+    Form, FormCancelHandler, FormController, FormField, FormOptions, FormRejectHandler,
+    FormResetHandler, FormSubmitHandler,
+};
 pub use kbd::{Kbd, KbdKeys};
 pub use listbox::{
     ListEntry, ListGroup, ListOption, ListSelection, ListSelectionChange, Listbox, ListboxOptions,

@@ -10,12 +10,13 @@
 //! 必填空值进入无效并显露错误；接受时调用应用回调。
 
 use zenui_behavior::field::{
-    Field as FieldBehavior, FieldEvent, FieldPoliteness, FieldState, FieldTargets, FieldValueState,
-    FormEntry, FormEvent, FormModel, FormOutcome,
+    EnterPolicy, Field as FieldBehavior, FieldEvent, FieldPoliteness, FieldState, FieldTargets,
+    FieldValueState, FormEntry, FormEvent, FormModel, FormOutcome,
 };
 use zenui_behavior::kernel::Behavior;
 use zenui_runtime::{
-    ElementRef, Memo, MountError, MountPlan, MountResult, Read, Signal, element_ref, memo, signal,
+    ElementRef, Memo, MountError, MountPlan, MountResult, Read, Signal, element_ref, memo,
+    mount_cx, signal,
 };
 use zenui_style::Color;
 use zenui_style::token::ColorToken;
@@ -29,6 +30,7 @@ use zenui_view::{
 use super::options::{FieldContext, FieldFlag, FieldSubmitHandler};
 pub(crate) use super::styles::CONTROL_CLASSES;
 use super::styles::{control_styles, description_styles, error_styles, label_styles, root_styles};
+use crate::form::{FormField, FormFieldRegistration};
 
 /// 字段组合的挂载输入；由组件从公开选项构造。
 pub(crate) struct FieldSpec {
@@ -56,6 +58,10 @@ pub(crate) struct FieldSpec {
     pub(crate) filled: FieldFlag,
     /// 单字段提交入口。
     pub(crate) on_submit: Option<FieldSubmitHandler>,
+    /// 父表单的字段登记句柄；没有登记时为 `None`。
+    pub(crate) form_field: Option<FormField>,
+    /// 该字段在父表单里的 Enter 策略。
+    pub(crate) enter: EnterPolicy,
 }
 
 impl FieldSpec {
@@ -77,12 +83,20 @@ impl FieldSpec {
             disabled: options.disabled_flag().clone(),
             filled: options.filled_flag().clone(),
             on_submit: options.submit_handler().cloned(),
+            form_field: options.form_field_handle().cloned(),
+            enter: EnterPolicy::Submit,
         }
     }
 
     /// 用控件自己的“值是否已填写”事实替换选项默认值。
     pub(crate) fn with_filled(mut self, filled: FieldFlag) -> Self {
         self.filled = filled;
+        self
+    }
+
+    /// 设置字段在父表单里的 Enter 策略；多行编辑器使用 `Ignore`。
+    pub(crate) fn with_enter_policy(mut self, enter: EnterPolicy) -> Self {
+        self.enter = enter;
         self
     }
 
@@ -194,6 +208,29 @@ pub(crate) fn mount_field(
             state: state.derive(attempted.get()),
         })
     };
+    // 父表单登记只保存字段自己的投影读取入口：必填、无效、值与禁用仍在
+    // C07 派生里，表单不复制第二份状态。登记在控件挂载之前完成，因此父表单
+    // 提交时一定能看到本字段。
+    if let Some(field) = spec.form_field.clone() {
+        let key = field.key().to_owned();
+        let entry_key = key.clone();
+        let enter = spec.enter;
+        let entry = std::rc::Rc::new(move || {
+            FormEntry::from_field(entry_key.clone(), &projection.get().state()).enter_policy(enter)
+        });
+        let attempt = std::rc::Rc::new(move || attempted.set(true));
+        let reset = std::rc::Rc::new(move || attempted.set(false));
+        let token = field.attach(FormFieldRegistration {
+            key,
+            label: spec.label.clone(),
+            entry,
+            attempt,
+            reset,
+            focus: control_ref,
+        })?;
+        let mut cx = mount_cx()?;
+        cx.on_cleanup(move || field.detach(&token))?;
+    }
     let required = memo(move || projection.get().state.required());
     let invalid = memo(move || projection.get().state.is_invalid());
     let read_only = memo(move || projection.get().state.is_read_only());

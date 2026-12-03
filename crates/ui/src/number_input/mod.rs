@@ -32,6 +32,7 @@ use zenui_macro::component;
 use zenui_runtime::{MountPlan, MountResult, Once};
 
 use crate::field::{FieldFlag, FieldOptions};
+use crate::form::FormField;
 
 pub(crate) use mount::mount_number_input;
 
@@ -216,6 +217,13 @@ impl NumberInputOptions {
     #[must_use]
     pub fn on_submit(mut self, handler: impl Fn() + 'static) -> Self {
         self.field = self.field.on_submit(handler);
+        self
+    }
+
+    /// 把字段登记到父 [`Form`](crate::Form) 的字段句柄。
+    #[must_use]
+    pub fn form_field(mut self, field: FormField) -> Self {
+        self.field = self.field.form_field(field);
         self
     }
 

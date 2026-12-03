@@ -1380,6 +1380,7 @@ impl WindowHost {
             pointer_id: 1,
             pointer_type: zenui_runtime::PointerType::Mouse,
             hovered: None,
+            drag_over: None,
             pressed: None,
             text_drag: None,
             cursor: Cursor::Default,

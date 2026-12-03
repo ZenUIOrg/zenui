@@ -1393,6 +1393,7 @@ impl Host {
         if !self.show_windows {
             for window in self.windows.values_mut() {
                 window.drop_target = None;
+                clear_drag_hover(window);
             }
             return Ok(());
         }
@@ -1415,6 +1416,7 @@ impl Host {
             if !should {
                 if let Some(window) = self.windows.get_mut(key) {
                     window.drop_target = None;
+                    clear_drag_hover(window);
                 }
                 continue;
             }
@@ -1452,12 +1454,16 @@ impl Host {
         }
     }
 
-    /// 取走 OLE target 排队的路径并交给运行时；一次 drop 只运行一次处理器。
+    /// 取走 OLE target 排队的悬停与路径；悬停只更新呈现瞬态，一次 drop
+    /// 只运行一次处理器。
     pub(super) fn drain_drop(&mut self, window: &mut WindowHost) -> Result<(), HostError> {
-        let paths = window
-            .drop_target
-            .as_ref()
-            .and_then(DropRegistration::take_pending);
+        let (hover, paths) = match window.drop_target.as_ref() {
+            Some(target) => (target.take_hover(), target.take_pending()),
+            None => (None, None),
+        };
+        if let Some(hover) = hover {
+            apply_drag_hover(window, hover);
+        }
         let Some(paths) = paths else {
             return Ok(());
         };
@@ -1479,6 +1485,38 @@ impl Host {
         }
         window.paint_requested = true;
         Ok(())
+    }
+}
+
+/// 把 OLE 拖放悬停点换算成场景命中的元素；节点变化推进环境代际并重绘。
+///
+/// OLE 点是屏幕物理坐标；场景命中使用窗口逻辑坐标。命中排除覆盖式
+/// 滚动条与禁用元素，和普通 hover 一致。
+pub(super) fn apply_drag_hover(window: &mut WindowHost, hover: Option<(i32, i32)>) {
+    let target = hover.and_then(|(x, y)| {
+        let scene = window.scene.as_ref()?;
+        let scale = scene.viewport().scale();
+        let mut point = POINT { x, y };
+        // 安全：hwnd 由窗口条目持有；point 是本地缓冲。
+        if !unsafe { ScreenToClient(window.hwnd(), &mut point) }.as_bool() {
+            return None;
+        }
+        let point = Point::new(point.x as f32 / scale, point.y as f32 / scale);
+        hover_at(scene, point)
+    });
+    if window.drag_over == target {
+        return;
+    }
+    window.drag_over = target;
+    bump_env_generation(window);
+    window.paint_requested = true;
+}
+
+/// 撤销拖放目标时清除悬停瞬态，避免隐藏后的旧高亮留在场景里。
+fn clear_drag_hover(window: &mut WindowHost) {
+    if window.drag_over.take().is_some() {
+        bump_env_generation(window);
+        window.paint_requested = true;
     }
 }
 
