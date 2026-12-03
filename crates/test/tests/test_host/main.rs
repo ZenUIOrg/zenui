@@ -10,4 +10,5 @@ mod scene;
 mod selection_controls;
 mod slider;
 mod text_fields;
+mod textarea;
 mod window;

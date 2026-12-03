@@ -41,6 +41,7 @@ cargo test -p zenui-windows -p zenui-render -p zenui-conformance -p zenui-platfo
 | `a_uia_client_reads_access_key_and_accelerator_key` | `AccessKey` 与 `AcceleratorKey` 报告 `Alt+S` | 只验证静态元数据 |
 | `a_uia_client_reads_grid_table_and_tree_structure_properties` | Grid/Table/Tree 的行列计数、Level、PositionInSet、SizeOfSet 与选择状态 | 结构属性读取 |
 | `a_uia_client_invokes_toggles_values_and_selects_through_patterns` | Invoke 恰好一次、runtime ID 跨发布稳定、禁用目标返回不可用、Toggle、Value/TextPattern、SelectionItem 排他与单选约束、缺失 pattern | 动作经 provider 队列异步结算 |
+| `a_uia_client_reads_a_multiline_document_and_scrolls_its_internal_viewport` | 多行 Edit 的 Name/HelpText/IsRequiredForForm/IsDataValidForForm、整段 TextPattern 文档（换行保留）、text-input 节点自身的 ScrollPattern 几何与百分比写入、滚动后文档不变、只读多行的 Value 只读面 | 隐藏窗口不显示像素；真实 IME 不覆盖 |
 | `a_uia_client_scrolls_the_root_and_reveals_offscreen_items` | 根 ScrollPattern 几何/百分比、IsOffscreen 迁移、ScrollItem 显露、Large 增量、水平写入拒绝 | 隐藏窗口不显示像素 |
 | `a_uia_client_observes_structure_property_and_selection_events` | ChildAdded/ChildRemoved、ToggleState/Value/IsSelected 属性事件、ElementSelected、前台/后台聚焦分支、移除节点不可用 | 见「证据边界」 |
 

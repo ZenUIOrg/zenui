@@ -30,10 +30,12 @@ use windows::Win32::UI::Accessibility::{
     ScrollAmount_LargeIncrement, ScrollAmount_NoAmount, StructureChangeType_ChildAdded,
     StructureChangeType_ChildRemoved, ToggleState_Off, ToggleState_On,
     UIA_AcceleratorKeyPropertyId, UIA_AccessKeyPropertyId, UIA_ButtonControlTypeId,
-    UIA_DataItemControlTypeId, UIA_ExpandCollapseExpandCollapseStatePropertyId,
-    UIA_GridColumnCountPropertyId, UIA_GridItemColumnPropertyId, UIA_GridItemColumnSpanPropertyId,
-    UIA_GridItemRowPropertyId, UIA_GridItemRowSpanPropertyId, UIA_GridRowCountPropertyId,
-    UIA_HeaderItemControlTypeId, UIA_InvokePatternId, UIA_IsDialogPropertyId, UIA_LevelPropertyId,
+    UIA_DataItemControlTypeId, UIA_EditControlTypeId,
+    UIA_ExpandCollapseExpandCollapseStatePropertyId, UIA_GridColumnCountPropertyId,
+    UIA_GridItemColumnPropertyId, UIA_GridItemColumnSpanPropertyId, UIA_GridItemRowPropertyId,
+    UIA_GridItemRowSpanPropertyId, UIA_GridRowCountPropertyId, UIA_HeaderItemControlTypeId,
+    UIA_HelpTextPropertyId, UIA_InvokePatternId, UIA_IsDataValidForFormPropertyId,
+    UIA_IsDialogPropertyId, UIA_IsRequiredForFormPropertyId, UIA_LevelPropertyId,
     UIA_LiveSettingPropertyId, UIA_MenuControlTypeId, UIA_MenuItemControlTypeId,
     UIA_PaneControlTypeId, UIA_PositionInSetPropertyId, UIA_ScrollItemPatternId,
     UIA_ScrollPatternId, UIA_ScrollPatternNoScroll, UIA_SelectionItem_ElementSelectedEventId,
@@ -56,7 +58,7 @@ use harness::{
     current_is_offscreen, current_rect, i32_property, name, native_client_rect, pattern,
     runtime_id, serial_guard,
 };
-use probes::{EventState, EventsProbe, PatternState, PatternsProbe, ScrollProbe};
+use probes::{EventState, EventsProbe, MultilineProbe, PatternState, PatternsProbe, ScrollProbe};
 
 fn leak<T>(value: T) -> &'static T {
     Box::leak(Box::new(value))
@@ -612,6 +614,118 @@ fn a_uia_client_invokes_toggles_values_and_selects_through_patterns() {
     assert!(
         pattern::<IUIAutomationTogglePattern>(&act, UIA_TogglePatternId).is_err(),
         "a plain button has no Toggle pattern"
+    );
+}
+
+#[test]
+fn a_uia_client_reads_a_multiline_document_and_scrolls_its_internal_viewport() {
+    let _serial = serial_guard();
+    let harness = UiaHarness::open(|runtime| {
+        runtime
+            .declare_windows(|catalog| {
+                catalog.window(
+                    WindowSpec::new(MAIN)
+                        .primary()
+                        .titled("ZenUI Multiline")
+                        .sized(480, 360),
+                    |_| view! { <MultilineProbe /> },
+                )?;
+                Ok(())
+            })
+            .expect("declare the multiline window");
+        runtime.show(MAIN).expect("show the multiline window");
+    });
+
+    let notes = harness.find_by_automation_id("notes");
+    assert_eq!(control_type(&notes), UIA_EditControlTypeId.0);
+    assert_eq!(name(&notes), "Notes");
+    assert_eq!(
+        bstr_property(&notes, UIA_HelpTextPropertyId),
+        "Shared with the team.",
+        "described-by supplies HelpText"
+    );
+    assert!(
+        bool_property(&notes, UIA_IsRequiredForFormPropertyId),
+        "required maps to IsRequiredForForm"
+    );
+    assert!(
+        !bool_property(&notes, UIA_IsDataValidForFormPropertyId),
+        "invalid maps to IsDataValidForForm=false"
+    );
+    let expected = "line1\nline2\nline3\nline4\nline5\nline6";
+
+    // TextPattern 的文档是已提交的整段值，换行保留。
+    let text: IUIAutomationTextPattern =
+        pattern(&notes, UIA_TextPatternId).expect("the multiline Edit exposes TextPattern");
+    let document = unsafe { text.DocumentRange() }.expect("the document range");
+    assert_eq!(
+        unsafe { document.GetText(-1) }
+            .expect("read the document text")
+            .to_string(),
+        expected
+    );
+
+    // 内部视口自己暴露 ScrollPattern；窗口根没有可滚动内容。
+    assert!(
+        pattern::<IUIAutomationScrollPattern>(&harness.root(), UIA_ScrollPatternId).is_err(),
+        "a window whose content fits does not expose ScrollPattern"
+    );
+    let scroll: IUIAutomationScrollPattern =
+        pattern(&notes, UIA_ScrollPatternId).expect("the multiline viewport exposes Scroll");
+    assert!(
+        unsafe { scroll.CurrentVerticallyScrollable() }
+            .expect("read vertically scrollable")
+            .as_bool()
+    );
+    assert!(
+        !unsafe { scroll.CurrentHorizontallyScrollable() }
+            .expect("read horizontally scrollable")
+            .as_bool()
+    );
+    let view_size = unsafe { scroll.CurrentVerticalViewSize() }.expect("read the view size");
+    assert!(
+        (0.0..100.0).contains(&view_size),
+        "the visible portion is smaller than the document: {view_size}"
+    );
+    assert_eq!(
+        unsafe { scroll.CurrentVerticalScrollPercent() }.expect("read the initial percent"),
+        0.0
+    );
+    unsafe { scroll.SetScrollPercent(UIA_ScrollPatternNoScroll, 100.0) }
+        .expect("scroll to the end");
+    harness.wait("the multiline viewport scrolls to the end", || {
+        unsafe { scroll.CurrentVerticalScrollPercent() }
+            .map(|percent| (percent - 100.0).abs() < 0.5)
+            .unwrap_or(false)
+    });
+
+    // 滚动只改变呈现偏移，TextPattern 文档保持完整。
+    let document = unsafe { text.DocumentRange() }.expect("the document range after scrolling");
+    assert_eq!(
+        unsafe { document.GetText(-1) }
+            .expect("read the document after scrolling")
+            .to_string(),
+        expected
+    );
+
+    // 只读多行仍可读取文档，Value 面报告只读。
+    let locked = harness.find_by_automation_id("locked-notes");
+    assert_eq!(name(&locked), "Locked notes");
+    let value: IUIAutomationValuePattern =
+        pattern(&locked, UIA_ValuePatternId).expect("read-only multiline exposes Value");
+    assert!(
+        unsafe { value.CurrentIsReadOnly() }
+            .expect("read the read-only flag")
+            .as_bool()
+    );
+    let locked_text: IUIAutomationTextPattern =
+        pattern(&locked, UIA_TextPatternId).expect("read-only multiline exposes TextPattern");
+    let locked_document = unsafe { locked_text.DocumentRange() }.expect("the read-only document");
+    assert_eq!(
+        unsafe { locked_document.GetText(-1) }
+            .expect("read the read-only document")
+            .to_string(),
+        "read only\ntext"
     );
 }
 

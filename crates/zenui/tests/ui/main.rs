@@ -15,6 +15,7 @@ mod popover_toast;
 mod selection_controls;
 mod slider;
 mod text_fields;
+mod textarea;
 
 use zenui::prelude::*;
 use zenui::ui::Label;

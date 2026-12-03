@@ -6,8 +6,8 @@
 /// 一个已挂载文本输入的编辑配置。
 ///
 /// `multiline` 决定换行是否是可插入字符；`max_length` 按字符（不是 UTF-16
-/// code unit 或字节）限制本地编辑后的长度；`read_only` 只阻止本地编辑，
-/// 程序化整体替换、撤销/重做与历史恢复不受影响。
+/// code unit 或字节）限制本地编辑后的长度，裁剪只发生在 grapheme 边界；
+/// `read_only` 只阻止本地编辑，程序化整体替换、撤销/重做与历史恢复不受影响。
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
 pub(crate) struct EditorConfig {
     pub(crate) multiline: bool,
@@ -196,12 +196,29 @@ pub(crate) fn normalized_insert(text: &str, multiline: bool) -> String {
 /// 让插入文本落在 `max_length` 之内；`base` 是这次编辑之后保留的字符数。
 ///
 /// 上限只限制增长：删除、替换选区与已有的超限外部值都不会被拒绝。
+/// 裁剪停在 grapheme 边界：代理对、组合字符与 ZWJ emoji 不会因为差一个
+/// 字符槽位而被拆成半个字形；放不下的整段组合直接丢弃。
 fn capped_insert(insert: String, base: usize, max_length: Option<usize>) -> String {
+    use unicode_segmentation::UnicodeSegmentation;
+
     let Some(max_length) = max_length else {
         return insert;
     };
     let allowed = max_length.saturating_sub(base);
-    insert.chars().take(allowed).collect()
+    if insert.chars().count() <= allowed {
+        return insert;
+    }
+    let mut kept = String::new();
+    let mut count = 0;
+    for grapheme in insert.graphemes(true) {
+        let width = grapheme.chars().count();
+        if count + width > allowed {
+            break;
+        }
+        count += width;
+        kept.push_str(grapheme);
+    }
+    kept
 }
 
 /// 应用一次编辑；没有可删除/插入的内容或配置只读时返回 `None`，不产生
@@ -504,6 +521,45 @@ mod tests {
                 "a selection replacement is still an edit"
             );
         }
+    }
+
+    #[test]
+    fn max_length_never_splits_a_grapheme_cluster() {
+        let one = EditorConfig {
+            max_length: Some(1),
+            ..EditorConfig::default()
+        };
+        // "a" + 组合尖音符是一个 grapheme、两个字符：放不进一个槽位时整段
+        // 拒绝，而不是留下一个视觉上不同的裸 "a"。
+        assert_eq!(apply("", 0, None, Edit::Insert("a\u{0301}"), one), None);
+        assert_eq!(
+            apply("x", 1, None, Edit::Insert("a\u{0301}"), one),
+            None,
+            "已有的前缀不改变 grapheme 的取舍"
+        );
+        let two = EditorConfig {
+            max_length: Some(2),
+            ..EditorConfig::default()
+        };
+        assert_eq!(
+            apply("", 0, None, Edit::Insert("a\u{0301}"), two),
+            Some(EditOutcome {
+                value: String::from("a\u{0301}"),
+                caret: 2,
+            })
+        );
+        // ZWJ 家庭 emoji 是一个 grapheme、五个字符。
+        let family = "\u{1F468}\u{200D}\u{1F469}\u{200D}\u{1F467}";
+        let four = EditorConfig {
+            max_length: Some(4),
+            ..EditorConfig::default()
+        };
+        assert_eq!(apply("", 0, None, Edit::Insert(family), four), None);
+        assert_eq!(
+            apply_composition("", 0, 0, family, four),
+            (String::new(), 0),
+            "组合提交使用同一条 grapheme 安全的上限"
+        );
     }
 
     #[test]

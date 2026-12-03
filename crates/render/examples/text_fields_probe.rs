@@ -11,7 +11,7 @@ use zenui::prelude::*;
 use zenui::ui::behavior::locale::{Locale, LocaleProvider};
 use zenui::ui::{
     Field, FieldContext, FieldOptions, NumberInput, NumberInputOptions, PasswordInput, TextField,
-    TextFieldOptions, TextFieldValue,
+    TextFieldOptions, TextFieldValue, Textarea, TextareaOptions, TextareaValue,
 };
 use zenui_render::{ControlType, Scene, Viewport, accessibility};
 
@@ -34,6 +34,18 @@ fn probe(_: Option<WindowCtx>) -> MountResult<MountPlan> {
                 value={TextFieldValue::Uncontrolled(String::from("s3cret"))}
                 on_input={|_next: String| {}}
                 options={TextFieldOptions::new().description("At least 8 characters.")}
+            />
+            <Textarea
+                label="Notes"
+                value={TextareaValue::Uncontrolled(String::from(
+                    "first line\nsecond line\nthird line\nfourth line\nfifth line",
+                ))}
+                on_input={|_next: String| {}}
+                options={TextareaOptions::new()
+                    .rows(3)
+                    .max_length(120)
+                    .placeholder("Write a note")
+                    .description("The textarea scrolls internally.")}
             />
             <NumberInput
                 label="Quantity"
@@ -84,7 +96,7 @@ fn main() {
     app.mount(|| probe(None))
         .expect("mount the text field probe");
     let snapshot = app.presentation().expect("snapshot");
-    let viewport = Viewport::new(520.0, 640.0, 1.0).expect("viewport");
+    let viewport = Viewport::new(520.0, 760.0, 1.0).expect("viewport");
     let scene = Scene::build(&snapshot, viewport).expect("scene");
     let tree = accessibility::build(&snapshot, &scene, "text-fields-probe", true);
 
