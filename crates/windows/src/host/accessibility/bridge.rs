@@ -7,7 +7,6 @@
 
 use windows::Win32::Foundation::{LPARAM, WPARAM};
 use windows::Win32::UI::WindowsAndMessaging::PostMessageW;
-use zenui_presentation::SnapshotNode;
 use zenui_render::accessibility::range_value_of;
 use zenui_runtime::ChangeSubject;
 
@@ -274,34 +273,31 @@ impl Host {
                             }
                         }
                         // Select 的 UIA 语义是排他选择：先让容器里其它仍选中
-                        // 且可写的兄弟项走各自的 change handler 取消选中。
-                        // 容器关系必须仍是当前快照里的直接父子，否则不清理
-                        // 可能已改挂到别的容器的旧兄弟。
+                        // 且可写的项走各自的 change handler 取消选中。容器拥有
+                        // 的选择项可以是行下的单元格（网格），因此按发布树解析
+                        // 归属，再逐项在当前快照里重验。
                         if operation == SelectionOperation::Select
                             && let Some(container) = container
-                            && snapshot_direct_child(&snapshot, container, node)
-                            && let Some(parent) = snapshot.node(container)
+                            && let Some(tree) = window.accessibility.tree()
                         {
-                            for child in parent.children() {
-                                let SnapshotNode::Element(child) = child else {
+                            for item in tree.selection_item_ids(container) {
+                                if item == node {
+                                    continue;
+                                }
+                                let Some(child) = snapshot.node(item) else {
                                     continue;
                                 };
-                                if child.id() == node
-                                    || child.disabled()
+                                if child.disabled()
                                     || child.semantics().state(SnapshotState::Selected)
                                         != Some(true)
                                     || !child.semantics().has_action(SnapshotAction::Change)
                                 {
                                     continue;
                                 }
-                                // 兄弟项被竞态拒绝是正常的；继续清理其余项。
+                                // 项被竞态拒绝是正常的；继续清理其余项。
                                 if self
                                     .runtime
-                                    .change_node_with_subject(
-                                        child.id(),
-                                        false,
-                                        ChangeSubject::Selected,
-                                    )
+                                    .change_node_with_subject(item, false, ChangeSubject::Selected)
                                     .is_err()
                                 {
                                     break;
@@ -380,16 +376,4 @@ impl Host {
         let (runtime, activation) = window.accessibility.identity();
         request.runtime == runtime && request.activation == activation
     }
-}
-
-/// 目标是否仍是容器的直接子元素。
-///
-/// 排队到执行之间元素可能已被重新挂载到别的容器；旧的容器 Node ID 仍在
-/// 快照里时不清理它的其它子项。被拒绝的动作按竞态丢弃。
-fn snapshot_direct_child(snapshot: &PresentationSnapshot, container: NodeId, node: NodeId) -> bool {
-    snapshot.node(container).is_some_and(|parent| {
-        parent
-            .children()
-            .any(|child| matches!(child, SnapshotNode::Element(element) if element.id() == node))
-    })
 }

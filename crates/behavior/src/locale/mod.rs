@@ -3,7 +3,8 @@
 //! DatePicker、Calendar 与 NumberInput 等组件通过同一个 [`LocaleProvider`]
 //! 获得默认模式、名称、周起始、数字分隔符与解析规则；组件不读取系统
 //! locale，也不在内部写死区域格式。公共规范路径是
-//! `zenui::ui::behavior::locale`。
+//! `zenui::ui::behavior::locale`。公历年月、六周日历网格与 ISO 周编号是
+//! 纯日期运算，位于 [`calendar`] 子模块，不读取 locale 或系统时钟。
 //!
 //! # 支持范围与回退
 //!
@@ -32,6 +33,7 @@
 //! 固定偏移下无歧义；回拨重复的小时由调用方决定采用哪个偏移，provider
 //! 不猜测。
 
+pub mod calendar;
 mod civil;
 mod data;
 mod number;
@@ -355,6 +357,14 @@ impl LocaleProvider {
     /// 星期的窄名称。
     pub fn weekday_narrow(&self, weekday: Weekday) -> &'static str {
         self.locale.weekday_narrow(weekday)
+    }
+
+    /// 把文本中的 ASCII 数字映射为该 locale 的数字字形；其它字符原样保留。
+    ///
+    /// 日历等按部分格式化数字的调用方用它保持与 [`Self::format_date`] 相同的
+    /// 字形，而不经过分组或小数规则。
+    pub fn localize_digits(&self, text: &str) -> String {
+        data::localize_digits(text, &data(self.locale).digits)
     }
 
     /// 按日期模式格式化日期，数字使用 locale 字形。

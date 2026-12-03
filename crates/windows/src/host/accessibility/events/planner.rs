@@ -71,10 +71,25 @@ pub(super) fn plan_scroll(
     }
 }
 
-/// 容器直接子节点中已选中的 runtime ID，按呈现顺序。
-pub(super) fn selected_children(tree: &AccessibilityTree, container: &AccessibleNode) -> Vec<i32> {
-    tree.children(container)
-        .filter(|child| child.selected() == Some(true))
-        .filter_map(AccessibleNode::runtime_id)
-        .collect()
+/// 容器拥有的已选中项 runtime ID，按前序。
+///
+/// 选择项可以是容器后代（表格行下的单元格）；嵌套选择容器拥有自己的项，
+/// 外层不再重复收集。声明 `selected` 的容器本身仍可以是外层容器的一项，
+/// 但它的内部项只归它自己。
+pub(super) fn selected_items(tree: &AccessibilityTree, container: &AccessibleNode) -> Vec<i32> {
+    fn collect(tree: &AccessibilityTree, node: &AccessibleNode, items: &mut Vec<i32>) {
+        for child in tree.children(node) {
+            if child.selected() == Some(true)
+                && let Some(runtime_id) = child.runtime_id
+            {
+                items.push(runtime_id);
+            }
+            if !child.is_selection_container() {
+                collect(tree, child, items);
+            }
+        }
+    }
+    let mut items = Vec::new();
+    collect(tree, container, &mut items);
+    items
 }

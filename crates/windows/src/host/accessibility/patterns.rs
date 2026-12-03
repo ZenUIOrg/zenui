@@ -7,8 +7,9 @@
 //! 从不修改界面，也不保存第二份选择或范围状态。
 //!
 //! 单选容器的 SelectionItem 支持 `Select`；`AddToSelection` 与
-//! `RemoveFromSelection` 只在直接父容器声明 `multi-selectable={true}` 时
-//! 可用，否则返回 `UIA_E_NOTSUPPORTED`。RangeValue 只有挂载 `input` 处理器
+//! `RemoveFromSelection` 只在最近的选择容器声明 `multi-selectable={true}`
+//! 时可用，否则返回 `UIA_E_NOTSUPPORTED`。表格把选择项放在行下的单元格里，
+//! 因此容器沿祖先链解析，选择集合收集容器拥有的后代项。RangeValue 只有挂载 `input` 处理器
 //! 且未声明 `read-only` 时才可写。
 
 use std::sync::Weak;
@@ -27,8 +28,9 @@ use windows::core::{BOOL, Error, IUnknown, Interface, Result as WinResult, imple
 use zenui_presentation::{NodeId, SnapshotAction};
 
 use super::{
-    AccessibilityTree, ProviderKey, SelectionOperation, UiAction, WindowAccessibility, ZenProvider,
-    available_node, element_not_available, expand_collapse_state, not_supported, resolve_node,
+    AccessibilityTree, AccessibleNode, ProviderKey, SelectionOperation, UiAction,
+    WindowAccessibility, ZenProvider, available_node, element_not_available, expand_collapse_state,
+    not_supported, resolve_node,
 };
 
 /// 构造 SelectionItem pattern provider。
@@ -63,39 +65,47 @@ pub(super) fn range_value_provider(
     RangeValuePattern { window, node }.into()
 }
 
-/// 直接父节点是选择容器时返回它的 Node ID。
-fn selection_container(tree: &AccessibilityTree, index: usize) -> Option<NodeId> {
-    let parent = tree.parent_index(index)?;
-    let container = tree.node_at(parent)?;
-    if container.is_selection_container() {
-        container.node_id()
-    } else {
-        None
+/// 最近的选择容器下标；单元格可以隔着表格行找到网格容器。
+fn selection_container_index(tree: &AccessibilityTree, index: usize) -> Option<usize> {
+    let mut current = tree.parent_index(index);
+    while let Some(parent) = current {
+        let node = tree.node_at(parent)?;
+        if node.is_selection_container() {
+            return Some(parent);
+        }
+        current = tree.parent_index(parent);
     }
+    None
 }
 
-/// 直接父容器是否声明了多选。
-fn parent_multi_selectable(tree: &AccessibilityTree, index: usize) -> bool {
-    selection_container(tree, index)
-        .and_then(|id| tree.node(id))
+/// 最近的选择容器 Node ID。
+fn selection_container(tree: &AccessibilityTree, index: usize) -> Option<NodeId> {
+    let index = selection_container_index(tree, index)?;
+    tree.node_at(index).and_then(AccessibleNode::node_id)
+}
+
+/// 最近的选择容器是否声明了多选。
+fn container_multi_selectable(tree: &AccessibilityTree, index: usize) -> bool {
+    selection_container_index(tree, index)
+        .and_then(|index| tree.node_at(index))
         .is_some_and(|container| container.multi_selectable() == Some(true))
 }
 
-/// 容器里除目标项外是否还有已选中的直接兄弟项。
+/// 容器里除目标项外是否还有已选中的项（含行下的单元格）。
 ///
 /// `Select` 在目标已选中时也要排队，才能执行排他清理。
-fn has_other_selected_sibling(tree: &AccessibilityTree, index: usize) -> bool {
-    let Some(parent) = tree.parent_index(index) else {
+fn has_other_selected_item(tree: &AccessibilityTree, index: usize) -> bool {
+    let Some(container) = selection_container_index(tree, index) else {
         return false;
     };
-    tree.child_indices(parent).is_some_and(|children| {
-        children.iter().any(|child| {
-            *child != index
+    tree.selection_item_indices(container)
+        .into_iter()
+        .any(|item| {
+            item != index
                 && tree
-                    .node_at(*child)
+                    .node_at(item)
                     .is_some_and(|node| node.selected() == Some(true))
         })
-    })
 }
 
 /// SelectionItem 的公共写前检查；不可写的 pattern 方法返回不支持。
@@ -110,13 +120,13 @@ fn enqueue_selection(
     {
         return Err(not_supported());
     }
-    if operation.needs_multiple() && !parent_multi_selectable(&tree, index) {
+    if operation.needs_multiple() && !container_multi_selectable(&tree, index) {
         return Err(not_supported());
     }
     if node.selected() == Some(operation.desired()) {
-        // 已选中的 Select 仍需排队：它要清掉容器里其它仍选中的兄弟项。
+        // 已选中的 Select 仍需排队：它要清掉容器里其它仍选中的项。
         let exclusive_clear =
-            operation == SelectionOperation::Select && has_other_selected_sibling(&tree, index);
+            operation == SelectionOperation::Select && has_other_selected_item(&tree, index);
         if !exclusive_clear {
             return Ok(());
         }
@@ -185,14 +195,14 @@ impl ISelectionProvider_Impl for SelectionPattern_Impl {
             return Err(not_supported());
         }
         let mut selected = Vec::new();
-        for child in tree.child_indices(index).unwrap_or_default() {
-            let Some(child) = tree.node_at(*child) else {
+        for item in tree.selection_item_indices(index) {
+            let Some(item) = tree.node_at(item) else {
                 continue;
             };
-            if child.selected() != Some(true) {
+            if item.selected() != Some(true) {
                 continue;
             }
-            let Some(id) = child.node_id() else {
+            let Some(id) = item.node_id() else {
                 continue;
             };
             let provider: IRawElementProviderSimple = ZenProvider {

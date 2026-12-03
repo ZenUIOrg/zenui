@@ -233,6 +233,52 @@ impl AccessibilityTree {
         self.root().scroll.as_ref()
     }
 
+    /// 容器拥有的选择项下标，按前序。
+    ///
+    /// 选择项是后代中声明 `selected` 的节点；嵌套选择容器拥有自己的项，
+    /// 外层不再重复收集。声明 `selected` 的容器本身仍可以是外层容器的一项，
+    /// 但它的内部项只归它自己。带 `selected` 单元格的表格因此收集行下的
+    /// 单元格，而按行选择的表格内容视图只收集行。
+    pub(crate) fn selection_item_indices(&self, container: usize) -> Vec<usize> {
+        fn collect(tree: &AccessibilityTree, index: usize, items: &mut Vec<usize>) {
+            let Some(node) = tree.nodes.get(index) else {
+                return;
+            };
+            for child in &node.children {
+                let Some(child_node) = tree.nodes.get(*child) else {
+                    continue;
+                };
+                if child_node.selected().is_some() {
+                    items.push(*child);
+                }
+                if !child_node.is_selection_container() {
+                    collect(tree, *child, items);
+                }
+            }
+        }
+        if !self
+            .nodes
+            .get(container)
+            .is_some_and(AccessibleNode::is_selection_container)
+        {
+            return Vec::new();
+        }
+        let mut items = Vec::new();
+        collect(self, container, &mut items);
+        items
+    }
+
+    /// 容器拥有的选择项 Node ID，按前序；未知容器为空。
+    pub(crate) fn selection_item_ids(&self, container: NodeId) -> Vec<NodeId> {
+        let Some(index) = self.by_node.get(&container).copied() else {
+            return Vec::new();
+        };
+        self.selection_item_indices(index)
+            .into_iter()
+            .filter_map(|index| self.nodes[index].node_id())
+            .collect()
+    }
+
     /// 指定节点祖先链中最近的可滚动容器（含窗口根）。
     pub(crate) fn scroll_ancestor(&self, index: usize) -> Option<usize> {
         let mut current = self.parent_index(index);

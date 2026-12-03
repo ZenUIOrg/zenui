@@ -90,6 +90,14 @@ impl FieldSpec {
         self.invalid = invalid;
         self
     }
+
+    /// 应用没有配置错误文本时使用控件自己的默认文本。
+    pub(crate) fn with_error_fallback(mut self, error: String) -> Self {
+        if self.error.is_empty() {
+            self.error = error;
+        }
+        self
+    }
 }
 
 /// 一次派生得到的字段投影；状态本身由 C07 行为给出。

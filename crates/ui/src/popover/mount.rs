@@ -238,6 +238,13 @@ fn build_trigger(
     )
 }
 
+/// 外点 dismiss 层：覆盖最近定位祖先的透明元素，按下即产生一次外点关闭。
+///
+/// 供复用弹层栈但自带触发器结构的组件（例如日期选择器）使用。
+pub(crate) fn outside_press_layer(controller: &PopoverController) -> PlanNode {
+    build_dismiss_layer(controller.clone())
+}
+
 fn build_dismiss_layer(controller: PopoverController) -> PlanNode {
     let attrs = vec![
         semantic_role(Role::Spacer),
