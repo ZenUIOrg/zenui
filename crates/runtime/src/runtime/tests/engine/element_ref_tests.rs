@@ -4,7 +4,6 @@
 
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
-use std::time::Duration;
 
 use crate::prelude::*;
 use crate::runtime::*;
@@ -379,7 +378,7 @@ fn BranchHandle() -> MountResult<MountPlan> {
 }
 
 #[test]
-fn scroll_dismiss_timer_and_close_report_typed_results() {
+fn scroll_and_close_report_typed_results() {
     let mut app = Runtime::new();
     let errors = Rc::new(RefCell::new(Vec::new()));
     let errors_for_mount = Rc::clone(&errors);
@@ -407,14 +406,8 @@ fn scroll_dismiss_timer_and_close_report_typed_results() {
                 <button
                     aria:label="capabilities"
                     on:click={move || {
-                        for result in [
-                            target.dismiss(),
-                            target.set_timer(Duration::from_millis(10), || {}),
-                            target.request_close(),
-                        ] {
-                            if let Err(error) = result {
-                                capability_errors.borrow_mut().push(error);
-                            }
+                        if let Err(error) = target.request_close() {
+                            capability_errors.borrow_mut().push(error);
                         }
                     }}
                 >"Capabilities"</button>
@@ -438,14 +431,7 @@ fn scroll_dismiss_timer_and_close_report_typed_results() {
 
     let capabilities = labelled(&app.presentation().expect("snapshot"), "capabilities");
     app.activate_node(capabilities).expect("capability click");
-    assert_eq!(
-        errors.borrow().as_slice(),
-        &[
-            ElementRefError::Unsupported("dismiss"),
-            ElementRefError::Unsupported("set_timer"),
-            ElementRefError::NotInWindow,
-        ]
-    );
+    assert_eq!(errors.borrow().as_slice(), &[ElementRefError::NotInWindow]);
 }
 
 #[test]

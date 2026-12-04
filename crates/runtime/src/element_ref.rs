@@ -9,7 +9,6 @@
 
 use std::fmt;
 use std::marker::PhantomData;
-use std::time::Duration;
 
 use crate::context::{self, Phase};
 use crate::dispatch::{DispatchError, NodeOperation};
@@ -346,35 +345,6 @@ impl ElementRef {
         })
     }
 
-    /// 关闭引用元素所在的 overlay（保留的组件能力）。
-    ///
-    /// 当前运行时没有 overlay 栈与 dismiss 命令，调用返回
-    /// [`ElementRefError::Unsupported`]；overlay 的创建与关闭顺序属于
-    /// overlay/focus 战役，不在元素引用层新增第二套关闭路径。存活引用仍先
-    /// 经过校验，失效引用返回 Stale/Unbound。
-    pub fn dismiss(self) -> Result<(), ElementRefError> {
-        self.with_element(|state, id| {
-            let _ = state.element_slot(id).ok_or(ElementRefError::Stale)?;
-            Err(ElementRefError::Unsupported("dismiss"))
-        })
-    }
-
-    /// 为引用元素安排一次性定时器（保留的组件能力）。
-    ///
-    /// 当前运行时没有平台中立的 timer 命令，回调不会被调用，调用返回
-    /// [`ElementRefError::Unsupported`]；定时器与假时钟属于行为内核的
-    /// clock 契约。这里不新增第二套 timer 机制。
-    pub fn set_timer(
-        self,
-        _duration: Duration,
-        _on_timer: impl FnOnce() + 'static,
-    ) -> Result<(), ElementRefError> {
-        self.with_element(|state, id| {
-            let _ = state.element_slot(id).ok_or(ElementRefError::Stale)?;
-            Err(ElementRefError::Unsupported("set_timer"))
-        })
-    }
-
     /// 请求关闭引用元素所在的窗口；遵循窗口目录的关闭策略。
     ///
     /// 这是窗口 `request_close` 的引用入口：与 [`crate::WindowCtx::request_close`]
@@ -570,8 +540,6 @@ pub enum ElementRefError {
     Dispatch(DispatchError),
     /// 窗口请求被拒绝；载荷保留原始 [`WindowError`]。
     Window(WindowError),
-    /// 该能力还没有平台中立的运行时命令；载荷是能力名。
-    Unsupported(&'static str),
 }
 
 impl fmt::Display for ElementRefError {
@@ -587,9 +555,6 @@ impl fmt::Display for ElementRefError {
             ),
             Self::Dispatch(error) => write!(f, "{error}"),
             Self::Window(error) => write!(f, "{error}"),
-            Self::Unsupported(capability) => {
-                write!(f, "`{capability}` is not available for element refs yet")
-            }
         }
     }
 }
