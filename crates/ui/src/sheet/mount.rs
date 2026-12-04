@@ -17,7 +17,8 @@ use zenui_runtime::{
 use zenui_style::vocabulary::{AttrKey, Role};
 use zenui_style::{Color, Length, StyleDeclaration, parse_class_literal, token::ColorToken};
 use zenui_view::{
-    InlineStyle, PlanNode, WindowClosedEvent, WindowHiddenEvent, keyed_attr, on_blur, on_focus,
+    EnterFinishedEvent, ExitFinishedEvent, InlineStyle, PlanNode, WindowClosedEvent,
+    WindowHiddenEvent, keyed_attr, on_blur, on_enter_finished, on_exit_finished, on_focus,
     on_keydown, on_keydown_bubble, on_pointer_down, on_window_closed, on_window_hidden,
     semantic_relation, semantic_role, semantic_state, style_background, style_height,
     style_max_height, style_max_width, style_width, styled_element, styled_element_with_ref,
@@ -135,6 +136,14 @@ pub(crate) fn mount_sheet(controller: &SheetController, spec: SheetSpec) -> Moun
         on_window_closed({
             let controller = controller.clone();
             move |_event: &mut WindowClosedEvent| controller.window_closed()
+        }),
+        on_enter_finished({
+            let controller = controller.clone();
+            move |_event: &mut EnterFinishedEvent| controller.enter_finished()
+        }),
+        on_exit_finished({
+            let controller = controller.clone();
+            move |_event: &mut ExitFinishedEvent| controller.exit_finished()
         }),
         on_keydown({
             let controller = controller.clone();

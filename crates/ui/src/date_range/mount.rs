@@ -16,14 +16,17 @@ use std::sync::LazyLock;
 
 use zenui_behavior::locale::calendar::{DateRange, YearMonth};
 use zenui_runtime::{
-    BlurEvent, InputEvent, Key, KeyEvent, MountError, MountPlan, MountResult, Read, Signal, memo,
-    signal,
+    AnchorLostEvent, AnchorVisibilityEvent, BlurEvent, EnterFinishedEvent, ExitFinishedEvent,
+    InputEvent, Key, KeyEvent, MountError, MountPlan, MountResult, Read, Signal, WindowClosedEvent,
+    WindowHiddenEvent, memo, signal,
 };
 use zenui_style::vocabulary::{AttrKey, Role};
 use zenui_style::{Color, StyleDeclaration, parse_class_literal, token::ColorToken};
 use zenui_view::{
-    keyed_attr, on_blur, on_click0, on_input, on_keydown, semantic_label, semantic_relation,
-    semantic_role, semantic_state, show, style_color, styled_element, styled_element_with_ref,
+    keyed_attr, on_anchor_lost, on_anchor_visibility, on_blur, on_click0, on_enter_finished,
+    on_exit_finished, on_input, on_keydown, on_window_closed, on_window_hidden, semantic_label,
+    semantic_relation, semantic_role, semantic_state, show, style_color, styled_element,
+    styled_element_with_ref,
 };
 
 use super::options::DateRangePickerOptions;
@@ -463,6 +466,15 @@ pub(crate) fn mount_date_range_picker(
             let handler = Rc::clone(&start_blur);
             move |event: &mut BlurEvent| handler(event)
         }),
+        // 起始输入框是始终存活的触发器；窗口事实槽挂在它上面。
+        on_window_hidden({
+            let controller = controller.clone();
+            move |_event: &mut WindowHiddenEvent| controller.window_hidden()
+        }),
+        on_window_closed({
+            let controller = controller.clone();
+            move |_event: &mut WindowClosedEvent| controller.window_closed()
+        }),
     ];
     if !placeholder.is_empty() {
         input_attrs.push(keyed_attr(
@@ -624,6 +636,22 @@ pub(crate) fn mount_date_range_picker(
             zenui_view::attr("align", align.name()),
             zenui_view::attr("offset", "4"),
             keyed_attr("open", AttrKey::Open, open_read),
+            on_anchor_visibility({
+                let controller = controller.clone();
+                move |event: &mut AnchorVisibilityEvent| controller.anchor_visible(event.visible())
+            }),
+            on_anchor_lost({
+                let controller = controller.clone();
+                move |_event: &mut AnchorLostEvent| controller.anchor_lost()
+            }),
+            on_enter_finished({
+                let controller = controller.clone();
+                move |_event: &mut EnterFinishedEvent| controller.enter_finished()
+            }),
+            on_exit_finished({
+                let controller = controller.clone();
+                move |_event: &mut ExitFinishedEvent| controller.exit_finished()
+            }),
         ],
         OVERLAY_STYLES.as_slice(),
         Vec::new(),

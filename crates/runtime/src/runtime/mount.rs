@@ -1127,11 +1127,10 @@ impl Runtime {
                     .iter()
                     .any(|kind| matches!(kind, EventKind::WindowHidden | EventKind::WindowClosed));
                 let anchor_ref = super::facts::anchor_relation_ref(&plan);
-                if let Some((slot, reason)) =
-                    anchor_slot.and_then(|slot| super::facts::anchor_fact_slot_reason(&plan, slot))
-                {
+                // 位置、必需槽与 overlay 进出场完成槽的统一校验。
+                if let Err(error) = super::facts::validate_fact_slots(&plan, &event_kinds) {
                     with_state(|state| state.dispose_owner(owner));
-                    return Err(MountError::FactSlot { slot, reason });
+                    return Err(error);
                 }
                 // 引用在展开子节点前校验：失效、跨 runtime 或绑定数超限的
                 // 引用让整次挂载失败，而不是绑定到一个永远不会生效的槽。

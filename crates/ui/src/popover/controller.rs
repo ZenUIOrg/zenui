@@ -240,6 +240,24 @@ impl PopoverController {
         });
     }
 
+    /// 已提交场景完成 overlay 进入动画；适配器从 `on:enterfinished` 送入。
+    pub fn enter_finished(&self) {
+        self.with_core(|core| {
+            core.sync_from_source();
+            let id = core.id;
+            core.dispatch(PopupEvent::EnterFinished { id });
+        });
+    }
+
+    /// 已提交场景完成 overlay 退出动画；适配器从 `on:exitfinished` 送入。
+    pub fn exit_finished(&self) {
+        self.with_core(|core| {
+            core.sync_from_source();
+            let id = core.id;
+            core.dispatch(PopupEvent::ExitFinished { id });
+        });
+    }
+
     /// 窗口隐藏；宿主在窗口失去可见性时调用。
     ///
     /// 按逐项策略关闭并直接结束仍在退出的阶段：隐藏窗口不再调度帧，等待

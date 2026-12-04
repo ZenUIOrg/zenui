@@ -25,11 +25,11 @@ use zenui_runtime::{
 use zenui_style::vocabulary::{AttrKey, CollisionPolicy, Role};
 use zenui_style::{StyleDeclaration, parse_class_literal};
 use zenui_view::{
-    AnchorLostEvent, AnchorVisibilityEvent, BlurEvent, PlanNode, WindowClosedEvent,
-    WindowHiddenEvent, child, keyed_attr, on_anchor_lost, on_anchor_visibility, on_blur, on_focus,
-    on_keydown, on_keydown_bubble, on_pointer_enter, on_pointer_leave, on_window_closed,
-    on_window_hidden, semantic_label, semantic_relation, semantic_role, styled_element,
-    styled_element_with_ref,
+    AnchorLostEvent, AnchorVisibilityEvent, BlurEvent, EnterFinishedEvent, ExitFinishedEvent,
+    PlanNode, WindowClosedEvent, WindowHiddenEvent, child, keyed_attr, on_anchor_lost,
+    on_anchor_visibility, on_blur, on_enter_finished, on_exit_finished, on_focus, on_keydown,
+    on_keydown_bubble, on_pointer_enter, on_pointer_leave, on_window_closed, on_window_hidden,
+    semantic_label, semantic_relation, semantic_role, styled_element, styled_element_with_ref,
 };
 
 use super::TooltipController;
@@ -170,7 +170,6 @@ fn mount_tooltip(controller: &TooltipController, spec: TooltipSpec) -> MountResu
     // 打开投影属于这次挂载：先登记来源并创建投影，再让视图绑定它。
     let token = controller.attach()?;
     let open = controller.open_read();
-    let closed = controller.closed_read();
     let cleanup = controller.clone();
     cx.on_cleanup(move || cleanup.detach(token))?;
 
@@ -182,7 +181,7 @@ fn mount_tooltip(controller: &TooltipController, spec: TooltipSpec) -> MountResu
         content_ref,
         disabled,
     );
-    let panel = build_panel(controller, &options, label, content_ref, closed, children);
+    let panel = build_panel(controller, &options, label, content_ref, children);
     let overlay = build_overlay(controller, &options, trigger_ref, open, panel);
     Ok(MountPlan::new(vec![trigger_node, overlay]))
 }
@@ -258,18 +257,15 @@ fn build_panel(
     options: &super::TooltipOptions,
     label: String,
     content_ref: zenui_runtime::ElementRef,
-    closed: Read<bool>,
     children: Children,
 ) -> PlanNode {
     let attrs = vec![
         semantic_label(Read::Static(label)),
         semantic_role(Role::Tooltip),
         // 面板根可被程序化聚焦以维持交互内容的保持来源，但不进入 Tab
-        // 顺序；tooltip 自身从不移动焦点。关闭时把整个面板标记为禁用：
-        // 运行时焦点顺序遍历挂载树，禁用子树退出 Tab 顺序，隐藏的内容
-        // 控件因此不会被键盘到达。
+        // 顺序；tooltip 自身从不移动焦点。关闭的 overlay 子树由运行时
+        // 焦点顺序按已提交 open 状态整体跳过，不需要额外的 disabled 标记。
         keyed_attr("tab-index", AttrKey::TabIndex, -1_i32),
-        keyed_attr("disabled", AttrKey::Disabled, closed),
         on_pointer_enter({
             let controller = controller.clone();
             move |_event: &mut PointerEvent| controller.pointer_enter_content()
@@ -360,6 +356,14 @@ fn build_overlay(
         on_anchor_lost({
             let controller = controller.clone();
             move |_event: &mut AnchorLostEvent| controller.anchor_lost()
+        }),
+        on_enter_finished({
+            let controller = controller.clone();
+            move |_event: &mut EnterFinishedEvent| controller.enter_finished()
+        }),
+        on_exit_finished({
+            let controller = controller.clone();
+            move |_event: &mut ExitFinishedEvent| controller.exit_finished()
         }),
     ];
     // 进入与退出共用一个根过渡；两个方向都关闭时根不声明过渡。

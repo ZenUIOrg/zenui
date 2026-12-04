@@ -55,6 +55,16 @@ pub enum TestError {
     NoInterface,
     /// 受控观察与锚点事实反馈未在有界轮数内收敛。
     FactFeedback,
+    /// 结算阶段收集到处理器错误；阶段名标识失败来源。
+    ///
+    /// 已提交阶段不回退：错误只表示某次观察或事实处理器失败，调用方可以
+    /// 继续读取报告中的其余阶段。
+    Report {
+        /// 产生报告的阶段，例如 `settle`。
+        phase: &'static str,
+        /// 按观察轮次与接收者顺序保留的错误。
+        errors: Vec<zenui::TurnError>,
+    },
 }
 
 impl fmt::Display for TestError {
@@ -82,6 +92,17 @@ impl fmt::Display for TestError {
             Self::FactFeedback => {
                 formatter.write_str("overlay observation/fact feedback did not converge")
             }
+            Self::Report { phase, errors } => {
+                write!(
+                    formatter,
+                    "{phase} reported {} handler error(s)",
+                    errors.len()
+                )?;
+                if let Some(first) = errors.first() {
+                    write!(formatter, "; first: {first}")?;
+                }
+                Ok(())
+            }
         }
     }
 }
@@ -106,7 +127,8 @@ impl std::error::Error for TestError {
             | Self::Closed(_)
             | Self::NoFocus
             | Self::NoInterface
-            | Self::FactFeedback => None,
+            | Self::FactFeedback
+            | Self::Report { .. } => None,
         }
     }
 }

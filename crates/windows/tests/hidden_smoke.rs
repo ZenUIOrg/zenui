@@ -172,7 +172,7 @@ fn PopupProbe() -> MountResult<MountPlan> {
                     apply_popup(update, open, panel, trigger);
                 }}
             >"Open popup"</button>
-            <overlay anchor={trigger} side="bottom" align="start" open={open}>
+            <overlay anchor={trigger} side="bottom" align="start" open={open} anchor-facts="none">
                 <view class="p-2">
                     <text-input ref={panel} aria:label="Popup field" />
                 </view>

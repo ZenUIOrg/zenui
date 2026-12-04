@@ -28,7 +28,7 @@ mod scene_summary;
 mod tree;
 mod window;
 
-pub use app::TestApp;
+pub use app::{SettleReport, TestApp};
 pub use error::{LookupError, TestError};
 pub use host::{MemoryClipboard, TestHost};
 pub use scene_summary::{SceneSummary, TestRect, TestSceneBand, TestSceneNode, TestSize};

@@ -19,9 +19,10 @@ use zenui_runtime::{
 use zenui_style::vocabulary::{AttrKey, Role};
 use zenui_style::{StyleDeclaration, parse_class_literal};
 use zenui_view::{
-    AnchorLostEvent, AnchorVisibilityEvent, BlurEvent, PlanNode, WindowClosedEvent,
-    WindowHiddenEvent, child, keyed_attr, on_anchor_lost, on_anchor_visibility, on_blur, on_click0,
-    on_focus, on_keydown, on_keydown_bubble, on_pointer_down, on_pointer_enter, on_pointer_leave,
+    AnchorLostEvent, AnchorVisibilityEvent, BlurEvent, EnterFinishedEvent, ExitFinishedEvent,
+    PlanNode, WindowClosedEvent, WindowHiddenEvent, child, keyed_attr, on_anchor_lost,
+    on_anchor_visibility, on_blur, on_click0, on_enter_finished, on_exit_finished, on_focus,
+    on_keydown, on_keydown_bubble, on_pointer_down, on_pointer_enter, on_pointer_leave,
     on_window_closed, on_window_hidden, semantic_label, semantic_relation, semantic_role,
     semantic_state, show, styled_element, styled_element_with_ref,
 };
@@ -316,6 +317,14 @@ fn build_panel(
         on_anchor_lost({
             let controller = controller.clone();
             move |_event: &mut AnchorLostEvent| controller.anchor_lost()
+        }),
+        on_enter_finished({
+            let controller = controller.clone();
+            move |_event: &mut EnterFinishedEvent| controller.enter_finished()
+        }),
+        on_exit_finished({
+            let controller = controller.clone();
+            move |_event: &mut ExitFinishedEvent| controller.exit_finished()
         }),
     ];
     attrs.shrink_to_fit();

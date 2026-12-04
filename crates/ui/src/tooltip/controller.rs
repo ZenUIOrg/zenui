@@ -19,8 +19,8 @@ use zenui_behavior::kernel::{BehaviorHost, BehaviorKey, Command, RuntimeClock, T
 use zenui_behavior::popup::DismissReason;
 use zenui_behavior::tooltip::{TooltipBehavior, TooltipConfig, TooltipEvent, TooltipState};
 use zenui_runtime::{
-    DeadlineRegistration, DeadlineSource, DeadlineSourceError, Key, Memo, MountResult,
-    PreparedDeadlines, Read, Signal, mount_cx,
+    DeadlineRegistration, DeadlineSource, DeadlineSourceError, Key, MountResult, PreparedDeadlines,
+    Read, Signal, mount_cx,
 };
 
 use super::options::TooltipOptions;
@@ -59,7 +59,6 @@ struct TooltipCore {
     /// `!open` 的派生读源：面板在关闭时标记 `disabled`，内容子树的
     /// 可聚焦后代因此退出 Tab 顺序。关闭的 overlay 子树不进入场景/UIA，
     /// 但运行时焦点顺序遍历挂载树，需要这一道门。
-    closed: Option<Memo<bool>>,
     /// 触发器 `disabled` 数据位的投影；与行为配置同步。
     disabled: Signal<bool>,
     /// 最近一次挂载登记的截止来源；卸载后旧登记句柄是无操作。
@@ -154,7 +153,6 @@ impl TooltipController {
                 options,
                 // 打开投影随组件挂载创建；组件尚未挂载时没有视图需要它。
                 open: None,
-                closed: None,
                 disabled,
                 registration: None,
                 attachment: 0,
@@ -233,16 +231,6 @@ impl TooltipController {
             .unwrap_or(Read::Static(false))
     }
 
-    /// 面板关闭门的投影；没有挂载时视为关闭。
-    pub(crate) fn closed_read(&self) -> Read<bool> {
-        self.core
-            .try_borrow()
-            .ok()
-            .and_then(|core| core.closed)
-            .map(Read::from)
-            .unwrap_or(Read::Static(true))
-    }
-
     /// 登记一次组件挂载的计时器来源并返回卸载令牌。
     ///
     /// 打开投影属于这次挂载：用行为已提交阶段初始化一份新的 signal。
@@ -263,7 +251,6 @@ impl TooltipController {
             core.state().is_some_and(TooltipState::is_open)
         };
         let projection = cx.signal(open)?;
-        let closed = cx.memo(move || !projection.get())?;
         let mut core = self
             .core
             .try_borrow_mut()
@@ -271,7 +258,6 @@ impl TooltipController {
         core.registration = Some(registration);
         core.attachment = core.attachment.wrapping_add(1).max(1);
         core.open = Some(projection);
-        core.closed = Some(closed);
         Ok(core.attachment)
     }
 
@@ -286,7 +272,6 @@ impl TooltipController {
         {
             core.attachment = 0;
             core.open = None;
-            core.closed = None;
             // cleanup 禁止写 signal；行为状态本身可以收尾。
             let key = core.key.clone();
             let _ = core.host.dispatch(&key, TooltipEvent::TriggerUnmounted);
@@ -381,6 +366,16 @@ impl TooltipController {
 
     pub(crate) fn window_closed(&self) {
         self.with_core(|core| core.dispatch(TooltipEvent::WindowClosed));
+    }
+
+    /// 已提交场景完成 overlay 进入动画；适配器从 `on:enterfinished` 送入。
+    pub(crate) fn enter_finished(&self) {
+        self.with_core(|core| core.dispatch(TooltipEvent::EnterFinished));
+    }
+
+    /// 已提交场景完成 overlay 退出动画；适配器从 `on:exitfinished` 送入。
+    pub(crate) fn exit_finished(&self) {
+        self.with_core(|core| core.dispatch(TooltipEvent::ExitFinished));
     }
 
     fn with_core<R>(&self, f: impl FnOnce(&mut TooltipCore) -> R) -> Option<R> {

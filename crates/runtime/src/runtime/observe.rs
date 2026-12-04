@@ -1418,5 +1418,7 @@ pub(super) fn event_kind_name(kind: EventKind) -> &'static str {
         EventKind::AnchorLost => "anchorlost",
         EventKind::WindowHidden => "windowhidden",
         EventKind::WindowClosed => "windowclosed",
+        EventKind::EnterFinished => "enterfinished",
+        EventKind::ExitFinished => "exitfinished",
     }
 }

@@ -270,6 +270,52 @@ fn an_explicit_focus_handler_makes_a_non_control_focusable() {
 }
 
 #[component]
+fn OverlayOrder() -> MountResult<MountPlan> {
+    let open = signal(false);
+    let trigger = element_ref();
+    view! {
+        <view>
+            <button aria:label="before">"Before"</button>
+            <button
+                ref={trigger}
+                aria:label="toggle"
+                on:click={move || open.set(true)}
+            >"Toggle"</button>
+            <overlay anchor={trigger} open={open} anchor-facts="none">
+                <view>
+                    <button aria:label="inside">"Inside"</button>
+                </view>
+            </overlay>
+            <button aria:label="after">"After"</button>
+        </view>
+    }
+}
+
+#[test]
+fn a_closed_overlay_panel_is_skipped_in_focus_order_and_an_open_one_is_entered() {
+    let mut app = Runtime::with_clock(FakeClock::new());
+    app.mount(|| view! { <OverlayOrder /> }).expect("mount");
+
+    app.focus("before").expect("focus before");
+    app.focus_next().expect("focus toggle");
+    app.focus_next().expect("focus after the closed overlay");
+    assert_eq!(
+        app.focused().and_then(|focus| focus.label).as_deref(),
+        Some("after"),
+        "the closed panel subtree is not a Tab stop"
+    );
+
+    app.click_label("toggle").expect("open the overlay");
+    app.focus("toggle").expect("focus the trigger again");
+    app.focus_next().expect("focus inside");
+    assert_eq!(
+        app.focused().and_then(|focus| focus.label).as_deref(),
+        Some("inside"),
+        "an open overlay panel is part of the focus order"
+    );
+}
+
+#[component]
 fn Inner() -> MountResult<MountPlan> {
     view! { <text-input aria:label="inner" value={signal(String::new())} /> }
 }

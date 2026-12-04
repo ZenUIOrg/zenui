@@ -352,7 +352,7 @@ impl<'a> TestWindow<'a> {
             ));
         }
         let report = self.app.runtime_mut().dispatch_wheel(input)?;
-        self.app.settle()?;
+        self.app.settle_checked()?;
         Ok(report)
     }
 
@@ -389,7 +389,7 @@ impl<'a> TestWindow<'a> {
             ));
         }
         let report = self.app.runtime_mut().dispatch_pointer(input)?;
-        self.app.settle()?;
+        self.app.settle_checked()?;
         Ok(report)
     }
 
@@ -478,7 +478,7 @@ impl<'a> TestWindow<'a> {
             }
             _ => TurnReport::default(),
         };
-        self.app.settle()?;
+        self.app.settle_checked()?;
         Ok(report)
     }
 
@@ -613,7 +613,7 @@ impl<'a> TestWindow<'a> {
             self.app.runtime_mut().dispatch_command(window, id, source)
         };
         let report = report?;
-        self.app.settle()?;
+        self.app.settle_checked()?;
         Ok(report)
     }
 
@@ -621,14 +621,14 @@ impl<'a> TestWindow<'a> {
     pub fn request_close(&mut self) -> Result<(), TestError> {
         let window = self.require_window()?;
         self.app.runtime_mut().request_close(window)?;
-        self.app.settle()
+        self.app.settle_checked()
     }
 
     /// 直接关闭当前窗口（不经过关闭确认），并结算窗口/会话请求。
     pub fn close_now(&mut self) -> Result<(), TestError> {
         let window = self.require_window()?;
         self.app.runtime_mut().close_window(window)?;
-        self.app.settle()
+        self.app.settle_checked()
     }
 
     /// 向当前焦点节点派发 keydown；没有焦点时窗口目标回退到窗口根。
@@ -761,7 +761,7 @@ impl<'a> TestWindow<'a> {
         report: Result<TurnReport, zenui::DispatchError>,
     ) -> Result<TurnReport, TestError> {
         let report = report?;
-        self.app.settle()?;
+        self.app.settle_checked()?;
         Ok(report)
     }
 }

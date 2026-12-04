@@ -14,8 +14,9 @@ use zenui_runtime::Read;
 use zenui_style::vocabulary::{AttrKey, Role};
 use zenui_style::{Color, StyleDeclaration, em, parse_class_literal, token::ColorToken};
 use zenui_view::{
-    ClickEvent, KeyEvent, MountPlan, PlanNode, WindowClosedEvent, WindowHiddenEvent, keyed_attr,
-    on_blur, on_change, on_click, on_focus, on_input, on_keydown, on_keydown_bubble,
+    ClickEvent, EnterFinishedEvent, ExitFinishedEvent, KeyEvent, MountPlan, PlanNode,
+    WindowClosedEvent, WindowHiddenEvent, keyed_attr, on_blur, on_change, on_click,
+    on_enter_finished, on_exit_finished, on_focus, on_input, on_keydown, on_keydown_bubble,
     on_pointer_down, on_window_closed, on_window_hidden, semantic_label, semantic_relation,
     semantic_role, semantic_state, show, style_background, style_width, styled_element,
     styled_element_with_ref,
@@ -44,6 +45,14 @@ fn frame(inner: &Rc<PaletteInner>, label: &str, placeholder: &str) -> PlanNode {
         on_window_closed({
             let inner = Rc::clone(inner);
             move |_event: &mut WindowClosedEvent| inner.controller.window_closed()
+        }),
+        on_enter_finished({
+            let inner = Rc::clone(inner);
+            move |_event: &mut EnterFinishedEvent| inner.controller.enter_finished()
+        }),
+        on_exit_finished({
+            let inner = Rc::clone(inner);
+            move |_event: &mut ExitFinishedEvent| inner.controller.exit_finished()
         }),
         on_keydown({
             let inner = Rc::clone(inner);

@@ -13,14 +13,17 @@ use std::sync::LazyLock;
 use zenui_behavior::locale::CivilDate;
 use zenui_behavior::locale::calendar::YearMonth;
 use zenui_runtime::{
-    BlurEvent, InputEvent, Key, KeyEvent, MountError, MountPlan, MountResult, Read, Signal, memo,
-    mount_cx, signal,
+    AnchorLostEvent, AnchorVisibilityEvent, BlurEvent, EnterFinishedEvent, ExitFinishedEvent,
+    InputEvent, Key, KeyEvent, MountError, MountPlan, MountResult, Read, Signal, WindowClosedEvent,
+    WindowHiddenEvent, memo, mount_cx, signal,
 };
 use zenui_style::vocabulary::{AttrKey, Role};
 use zenui_style::{StyleDeclaration, parse_class_literal};
 use zenui_view::{
-    keyed_attr, on_blur, on_click0, on_input, on_keydown, semantic_label, semantic_relation,
-    semantic_role, semantic_state, show, styled_element, styled_element_with_ref,
+    keyed_attr, on_anchor_lost, on_anchor_visibility, on_blur, on_click0, on_enter_finished,
+    on_exit_finished, on_input, on_keydown, on_window_closed, on_window_hidden, semantic_label,
+    semantic_relation, semantic_role, semantic_state, show, styled_element,
+    styled_element_with_ref,
 };
 
 use super::options::{DatePickerHandler, DatePickerOpen, DatePickerOptions, DatePickerValue};
@@ -376,6 +379,16 @@ pub(crate) fn mount_date_picker(
         }));
         input_attrs.push(on_keydown(input_keydown));
         input_attrs.push(on_blur(input_blur));
+        // 输入框是始终存活的触发器；窗口隐藏/关闭事实挂在它上面，和
+        // Popover 的触发器槽保持同一生命周期。
+        input_attrs.push(on_window_hidden({
+            let controller = controller.clone();
+            move |_event: &mut WindowHiddenEvent| controller.window_hidden()
+        }));
+        input_attrs.push(on_window_closed({
+            let controller = controller.clone();
+            move |_event: &mut WindowClosedEvent| controller.window_closed()
+        }));
         let input = text_input_plan(&context, input_attrs, Vec::new());
 
         let trigger = styled_element(
@@ -432,6 +445,24 @@ pub(crate) fn mount_date_picker(
                 zenui_view::attr("align", align.name()),
                 zenui_view::attr("offset", "4"),
                 keyed_attr("open", AttrKey::Open, open_read),
+                on_anchor_visibility({
+                    let controller = controller.clone();
+                    move |event: &mut AnchorVisibilityEvent| {
+                        controller.anchor_visible(event.visible())
+                    }
+                }),
+                on_anchor_lost({
+                    let controller = controller.clone();
+                    move |_event: &mut AnchorLostEvent| controller.anchor_lost()
+                }),
+                on_enter_finished({
+                    let controller = controller.clone();
+                    move |_event: &mut EnterFinishedEvent| controller.enter_finished()
+                }),
+                on_exit_finished({
+                    let controller = controller.clone();
+                    move |_event: &mut ExitFinishedEvent| controller.exit_finished()
+                }),
             ],
             OVERLAY_STYLES.as_slice(),
             Vec::new(),

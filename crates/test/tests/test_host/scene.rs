@@ -402,7 +402,14 @@ fn overlay_window(_: WindowCtx) -> MountResult<MountPlan> {
     view! {
         <view>
             <button ref={trigger} aria:label="Trigger">"Open"</button>
-            <overlay anchor={trigger} side="right" align="center" offset="6" open={true}>
+            <overlay
+                anchor={trigger}
+                side="right"
+                align="center"
+                offset="6"
+                open={true}
+                anchor-facts="none"
+            >
                 <view aria:label="Popup">"Popup"</view>
             </overlay>
         </view>
@@ -498,6 +505,7 @@ fn tooltip_window(_: WindowCtx) -> MountResult<MountPlan> {
                 side="bottom"
                 align="center"
                 offset="6"
+                anchor-facts="none"
             >
                 <text>"Saves the file"</text>
             </overlay>

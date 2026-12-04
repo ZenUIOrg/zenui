@@ -130,6 +130,9 @@ pub fn ToastHost(controller: ToastQueue) -> MountResult<MountPlan> {
             keyed_attr("offset", AttrKey::Offset, Read::Static(String::from("0"))),
             keyed_attr("collision", AttrKey::Collision, "clamp"),
             semantic_relation(AttrKey::Anchor, anchor_ref),
+            // Toast 的锚点是布局 lane，不是跟随目标；窗口隐藏由行为队列
+            // 自己取消计时，不需要锚点可见性或锚点丢失事实。
+            keyed_attr("anchor-facts", AttrKey::AnchorFacts, "none"),
         ],
         OVERLAY_STYLES.as_slice(),
         Vec::new(),
