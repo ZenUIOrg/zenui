@@ -3388,3 +3388,87 @@ fn ole_drag_hover_marks_the_hit_element_and_expires() {
         "clearing the transient restores the base paint"
     );
 }
+
+/// 触发器打开一个带进入过渡的锚定 overlay。
+#[component]
+fn OverlaySettleProbe() -> MountResult<MountPlan> {
+    let open = signal(false);
+    view! {
+        <view>
+            <button aria:label="Trigger" on:click={move || open.set(true)}>"Trigger"</button>
+            <overlay
+                class="transition-fast"
+                side="bottom"
+                open={memo(move || open.get())}
+            >
+                <view
+                    class="p-2 bg-surface"
+                    style:width={once(px(80.0))}
+                    style:height={once(px(40.0))}
+                >
+                    <text class="text-sm">"Menu"</text>
+                </view>
+            </overlay>
+        </view>
+    }
+}
+
+#[test]
+fn an_open_overlay_settles_while_the_pointer_rests_on_its_trigger() {
+    let mut runtime = Runtime::new();
+    runtime
+        .declare_windows(|catalog| {
+            catalog.window(WindowSpec::new(MAIN).primary().sized(320, 240), |_| {
+                view! { <OverlaySettleProbe /> }
+            })?;
+            Ok(())
+        })
+        .expect("declare the overlay settle window");
+    let mut host = Host::open(runtime, HostConfig::hidden()).expect("open the host");
+    host.render().expect("render the first frame");
+
+    click_label_in(&mut host, MAIN, "Trigger");
+    host.render().expect("render the opened overlay");
+    assert!(
+        host.scene(MAIN).expect("scene").is_animating(),
+        "opening an overlay starts its enter transition"
+    );
+
+    // 指针停在触发器上：悬停目标每帧重命中，进入过渡不得因此反复重启。
+    let trigger = host
+        .runtime
+        .presentation()
+        .expect("snapshot")
+        .find_label("Trigger")
+        .expect("trigger")
+        .id();
+    let rect = host
+        .scene(MAIN)
+        .expect("scene")
+        .node(trigger)
+        .expect("trigger geometry")
+        .rect();
+    let point = Point::new(rect.x + rect.width / 2.0, rect.y + rect.height / 2.0);
+    let window = host.windows.get_mut(MAIN).expect("window");
+    window.pointer = Some(point);
+    window.hovered = Some(trigger);
+    window.paint_requested = true;
+
+    let mut settled = false;
+    for _ in 0..20 {
+        host.windows
+            .get_mut(MAIN)
+            .expect("window")
+            .scene_cache
+            .advance(Duration::from_millis(50));
+        host.render().expect("render a motion frame");
+        if !host.scene(MAIN).expect("scene").is_animating() {
+            settled = true;
+            break;
+        }
+    }
+    assert!(
+        settled,
+        "the enter transition settles while the pointer rests on the trigger"
+    );
+}
