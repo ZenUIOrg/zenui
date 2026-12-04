@@ -487,6 +487,44 @@ impl State {
             .is_some_and(|entries| entries.iter().any(|entry| entry.id == id))
     }
 
+    /// 在调用观察回调前消费待交付标记。
+    ///
+    /// 先清 `dirty` 再由回调执行；回调内再次 `request()` 会把标记重新
+    /// 置真，下一次结算仍交付。
+    pub(super) fn prepare_observation_delivery(&mut self, tree: TreeSlot, id: u64) -> bool {
+        let Some(entry) = self
+            .observations
+            .get_mut(&tree)
+            .and_then(|entries| entries.iter_mut().find(|entry| entry.id == id))
+        else {
+            return false;
+        };
+        entry.dirty = false;
+        true
+    }
+
+    /// 回调已经运行（即使 panic）后推进值游标；`dirty` 保持回调内的结果。
+    pub(super) fn commit_observation_delivery(&mut self, tree: TreeSlot, id: u64, value: bool) {
+        if let Some(entry) = self
+            .observations
+            .get_mut(&tree)
+            .and_then(|entries| entries.iter_mut().find(|entry| entry.id == id))
+        {
+            entry.last = Some(value);
+        }
+    }
+
+    /// 预算推迟一次观察交付：保留值游标并保证下一轮重新收集。
+    pub(super) fn defer_observation_delivery(&mut self, tree: TreeSlot, id: u64) {
+        if let Some(entry) = self
+            .observations
+            .get_mut(&tree)
+            .and_then(|entries| entries.iter_mut().find(|entry| entry.id == id))
+        {
+            entry.dirty = true;
+        }
+    }
+
     pub(super) fn request_observation(&mut self, tree: TreeSlot, id: u64) -> bool {
         let Some(entries) = self.observations.get_mut(&tree) else {
             return false;
@@ -786,8 +824,9 @@ impl Runtime {
     ///
     /// 每个登记在只读阶段取一次值；成功值变化或显式请求才进入 Event turn
     /// 调用适配器。读取失败保留上一个成功值并记入报告，不把失败当 `false`。
-    /// 轮数有界（最多 8 轮）；超过上限停止本轮并报告
-    /// [`TurnError::BudgetExceeded`]。
+    /// 处理器预算耗尽的交付保留为待交付，下一轮重试；轮数有界（最多 8
+    /// 轮），超过上限停止本轮、报告 [`TurnError::BudgetExceeded`]，并保留
+    /// 待交付状态供下一次结算继续。
     ///
     /// # Errors
     ///
@@ -811,6 +850,9 @@ impl Runtime {
     }
 
     /// 在只读阶段收集下一次观察交付；返回值已经确认登记与 owner 存活。
+    ///
+    /// 这里只决定“本轮应交付什么”，不推进 `last`/`dirty`；游标由真正
+    /// 运行回调的批次提交，预算推迟时条目仍可被下一轮重新收集。
     fn collect_observation_deliveries(
         &mut self,
         report: &mut TurnReport,
@@ -865,8 +907,8 @@ impl Runtime {
                     entry.fault = None;
                     let changed = last != Some(value);
                     if changed || dirty {
-                        entry.last = Some(value);
-                        entry.dirty = false;
+                        // 游标只在回调真正运行后推进；预算推迟或回调借用
+                        // 失败时保留旧值，下一轮仍会重新收集。
                         deliveries.push((tree, id, Rc::clone(&callback), value));
                     }
                 }
@@ -903,25 +945,58 @@ impl Runtime {
         with_state(State::begin_turn);
         let _turn = TurnScopeGuard::adopt(Rc::clone(&state));
         let _phase = self.enter_event_phase();
-        for (tree, id, callback, value) in deliveries {
+        let mut budget_deferred = false;
+        let mut pending = deliveries.into_iter();
+        while let Some((tree, id, callback, value)) = pending.next() {
             let live = with_state(|state| state.observation_is_live(tree, id));
             if !live {
                 continue;
             }
             if self.charge_handler() {
-                continue;
-            }
-            let outcome = catch_panic(|| {
-                if let Ok(mut callback) = callback.try_borrow_mut() {
-                    callback(value);
+                // 预算耗尽：当前条目和本批剩余条目都还没有运行。保留
+                // 旧值并标脏，下一轮用同一交付值重试。
+                budget_deferred = true;
+                with_state(|state| state.defer_observation_delivery(tree, id));
+                for (tree, id, _, _) in pending.by_ref() {
+                    with_state(|state| state.defer_observation_delivery(tree, id));
                 }
-            });
-            if let Err(panic) = outcome {
-                report.push_error(TurnError::HandlerPanicked(panic));
                 break;
             }
+            if !with_state(|state| state.prepare_observation_delivery(tree, id)) {
+                continue;
+            }
+            let outcome = catch_panic(|| match callback.try_borrow_mut() {
+                Ok(mut callback) => {
+                    callback(value);
+                    true
+                }
+                Err(_) => false,
+            });
+            match outcome {
+                Ok(true) => {
+                    with_state(|state| state.commit_observation_delivery(tree, id, value));
+                }
+                Ok(false) => {
+                    // 回调被自己占用时没有运行；保留游标并留给下一轮。
+                    with_state(|state| state.defer_observation_delivery(tree, id));
+                    break;
+                }
+                Err(panic) => {
+                    // 回调已经进入并 panic；值游标照常推进，避免下一次
+                    // 结算重复触发同一个 panic。
+                    with_state(|state| state.commit_observation_delivery(tree, id, value));
+                    report.push_error(TurnError::HandlerPanicked(panic));
+                    break;
+                }
+            }
         }
-        with_state(|state| state.phase = Phase::Idle);
+        with_state(|state| {
+            state.phase = Phase::Idle;
+            if budget_deferred {
+                // 推迟不是最终超限：只有轮数耗尽才向调用方报告。
+                state.turn.budget_exceeded = false;
+            }
+        });
         let committed = self.finish_turn_committed(report);
         if committed {
             report.mark_changed();
@@ -941,8 +1016,8 @@ impl Runtime {
     ///
     /// 按逻辑子树后序（子先于祖先）交付；每个接收者执行前重验元素身份与
     /// 槽位。接收者失败不阻止其他独立接收者；失败以诊断形式归到该窗口，
-    /// 动作本身不回滚。批次按固定大小切分，每批一次 flush，批数不超过
-    /// 冻结集合大小。
+    /// 动作本身不回滚。批次按固定大小切分，每批一次 flush；预算耗尽时
+    /// 当前批未运行的接收者并入下一批，批数不超过冻结集合大小。
     pub(super) fn deliver_window_fact(
         &mut self,
         tree: TreeSlot,
@@ -975,12 +1050,20 @@ impl Runtime {
                 return;
             }
             let tree_id = fact_tree(&state.borrow(), tree);
-            for chunk in receivers.chunks(256) {
+            let max_turns = receivers.len();
+            let mut pending = receivers;
+            for _ in 0..max_turns {
+                if pending.is_empty() {
+                    break;
+                }
+                let take = pending.len().min(256);
+                let chunk: Vec<_> = pending.drain(..take).collect();
                 with_state(State::begin_turn);
                 let _turn = TurnScopeGuard::adopt(Rc::clone(&state));
                 let _phase = self.enter_event_phase();
                 let mut batch_failures = Vec::new();
-                for (slot, node) in chunk {
+                let mut retry_from = None;
+                for (index, (slot, node)) in chunk.iter().enumerate() {
                     let live = with_state(|state| {
                         state
                             .elements
@@ -1006,7 +1089,10 @@ impl Runtime {
                                 TurnError::HandlerFailed(error),
                             ));
                         }
-                        Ok(Ok(FactInvocation::Deferred)) => break,
+                        Ok(Ok(FactInvocation::Deferred)) => {
+                            retry_from = Some(index);
+                            break;
+                        }
                         Ok(Err(panic)) | Err(panic) => batch_failures.push(FactFailure::new(
                             Some(*node),
                             TurnError::HandlerPanicked(panic),
@@ -1020,6 +1106,17 @@ impl Runtime {
                 for error in report.into_errors() {
                     failures.push(FactFailure::new(None, error));
                 }
+                // 预算推迟的条目和它后面的同批条目都还没运行；下一批
+                // 从它开始，保留后序且不重复已经运行的接收者。
+                if let Some(index) = retry_from {
+                    pending.splice(0..0, chunk[index..].iter().copied());
+                }
+            }
+            if !pending.is_empty() {
+                failures.push(FactFailure::new(
+                    None,
+                    TurnError::BudgetExceeded(TurnBudget::DEFAULT),
+                ));
             }
         });
         failures

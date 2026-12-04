@@ -407,3 +407,63 @@ fn a_window_framed_or_virtual_anchor_overlay_cannot_receive_anchor_facts() {
         "unexpected error: {error:?}"
     );
 }
+
+#[component]
+fn ObservationBudgetProbe(
+    log: Rc<RefCell<Vec<(&'static str, bool)>>>,
+    exhaust: Rc<Cell<bool>>,
+) -> MountResult<MountPlan> {
+    let cx = mount_cx()?;
+    let first = signal(false);
+    let second = signal(false);
+    let third = signal(false);
+
+    let first_log = Rc::clone(&log);
+    let first_exhaust = Rc::clone(&exhaust);
+    cx.observe_open(Read::from(first), move |value| {
+        first_log.borrow_mut().push(("first", value));
+        if first_exhaust.get() {
+            first_exhaust.set(false);
+            crate::context::with_state(|state| {
+                state.turn.handlers = TurnBudget::DEFAULT.handlers;
+            });
+        }
+    })?;
+    let second_log = Rc::clone(&log);
+    cx.observe_open(Read::from(second), move |value| {
+        second_log.borrow_mut().push(("second", value));
+    })?;
+    let third_log = Rc::clone(&log);
+    cx.observe_open(Read::from(third), move |value| {
+        third_log.borrow_mut().push(("third", value));
+    })?;
+
+    view! { <view aria:label="observations"><text>"observe"</text></view> }
+}
+
+#[test]
+fn budget_deferred_observations_retry_without_losing_values() {
+    let log = Rc::new(RefCell::new(Vec::new()));
+    let exhaust = Rc::new(Cell::new(true));
+    let mut app = Runtime::with_clock(FakeClock::new());
+    app.mount({
+        let log = Rc::clone(&log);
+        let exhaust = Rc::clone(&exhaust);
+        move || view! { <ObservationBudgetProbe log={log} exhaust={exhaust} /> }
+    })
+    .expect("mount the observation probe");
+
+    let report = app.settle_observations().expect("settle observations");
+
+    assert!(
+        report.errors().is_empty(),
+        "a retried observation is not reported as a budget failure: {:?}",
+        report.errors()
+    );
+    assert_eq!(
+        *log.borrow(),
+        [("first", false), ("second", false), ("third", false)],
+        "the callback that exhausted the turn budget runs once, and later \
+         observations are deferred to a fresh turn instead of being dropped"
+    );
+}

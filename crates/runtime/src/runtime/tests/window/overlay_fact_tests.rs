@@ -2,7 +2,7 @@
 
 #![allow(unused_braces)]
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
 use crate::prelude::*;
@@ -303,5 +303,55 @@ fn allow_releases_the_group_and_quit_covers_every_live_activation() {
         other_closed.get(),
         1,
         "quit closes every remaining live activation"
+    );
+}
+
+#[test]
+fn a_budget_exhausted_close_fact_retries_the_remaining_receivers() {
+    let mut app = Runtime::with_clock(FakeClock::new());
+    let log: Rc<RefCell<Vec<&'static str>>> = Rc::new(RefCell::new(Vec::new()));
+    let exhaust = Rc::new(Cell::new(true));
+    let (outer_log, middle_log, inner_log) = (Rc::clone(&log), Rc::clone(&log), Rc::clone(&log));
+    let inner_exhaust = Rc::clone(&exhaust);
+    app.declare_windows(move |catalog| {
+        catalog.window(WindowSpec::new("main").primary(), move |_| {
+            let outer_view = Rc::clone(&outer_log);
+            let middle_view = Rc::clone(&middle_log);
+            let inner_view = Rc::clone(&inner_log);
+            let exhaust_view = Rc::clone(&inner_exhaust);
+            view! {
+                <view on:windowclosed={move || outer_view.borrow_mut().push("outer")}>
+                    <view on:windowclosed={move || middle_view.borrow_mut().push("middle")}>
+                        <view on:windowclosed={move || {
+                            inner_view.borrow_mut().push("inner");
+                            if exhaust_view.get() {
+                                exhaust_view.set(false);
+                                crate::context::with_state(|state| {
+                                    state.turn.handlers = TurnBudget::DEFAULT.handlers;
+                                });
+                            }
+                        }}>
+                            <text>"main"</text>
+                        </view>
+                    </view>
+                </view>
+            }
+        })?;
+        Ok(())
+    })
+    .expect("declare the window");
+    let main = app.show("main").expect("show main");
+
+    app.close_window(main).expect("close the window");
+
+    assert_eq!(
+        *log.borrow(),
+        ["inner", "middle", "outer"],
+        "the post-order receiver that exhausted the budget runs once, and \
+         the rest of its chunk is retried exactly once in a fresh turn"
+    );
+    assert!(
+        !app.window_alive(main),
+        "the retried facts finish before the activation is released"
     );
 }
