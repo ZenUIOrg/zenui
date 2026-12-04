@@ -730,6 +730,7 @@ impl Emitter<'_> {
             caret,
             icon: content_icon,
             image: content_image,
+            window_frame_overlay: false,
         };
         scene.elements.push(SceneElement {
             id,
@@ -1004,6 +1005,14 @@ impl Emitter<'_> {
                 .find(|element| element.id() == unit.id)
             {
                 element.set_placement(placement);
+            }
+            if spec.frame == OverlayFrame::Window
+                && let Some(entry) = scene
+                    .paint
+                    .iter_mut()
+                    .find(|entry| entry.element.id == unit.id)
+            {
+                entry.element.window_frame_overlay = true;
             }
         } else {
             let deferred = pending.get(&unit.id).ok_or_else(|| SceneError::Layout {

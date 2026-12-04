@@ -2657,3 +2657,50 @@ fn color_glyph_pixels_survive_renderer_rebuild_and_repeat() {
         "color glyphs render identically after a device rebuild"
     );
 }
+
+#[test]
+fn a_window_frame_overlay_leaves_the_page_visible() {
+    let Some(context) = context() else {
+        return;
+    };
+    let mut app = Runtime::new();
+    app.mount(|| {
+        view! {
+            <view>
+                <view
+                    aria:label="page-box"
+                    class="absolute left-0 top-0 bg-accent"
+                    style:width={once(px(40.0))}
+                    style:height={once(px(40.0))}
+                />
+                <overlay open={true} frame="window">
+                    <view
+                        aria:label="panel"
+                        class="absolute left-0 bottom-0 bg-control"
+                        style:width={once(px(20.0))}
+                        style:height={once(px(20.0))}
+                    />
+                </overlay>
+            </view>
+        }
+    })
+    .expect("mount");
+    let snapshot = app.presentation().expect("snapshot");
+    let scene = scene(&snapshot, 200.0, 200.0, 1.0);
+    let pixels = render(&context, &scene, wgpu::TextureFormat::Bgra8Unorm, 200, 200);
+
+    assert_eq!(
+        pixels.at(10, 10),
+        bgra(scene.palette().accent),
+        "a window-frame overlay is a positioning layer and must not paint the surface over the page"
+    );
+    let panel = scene
+        .node(snapshot.find_label("panel").expect("panel").id())
+        .expect("scene panel")
+        .rect();
+    assert_eq!(
+        pixels.at((panel.x + 4.0) as u32, (panel.y + 4.0) as u32),
+        bgra(scene.palette().control),
+        "the overlay's own panel still paints"
+    );
+}

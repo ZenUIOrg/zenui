@@ -568,6 +568,11 @@ pub(crate) struct PaintElement {
     pub(crate) icon: Option<IconElement>,
     /// 图像内容与放置；内容坐标，滚动只改变编码时的平移。
     pub(crate) image: Option<ImageElement>,
+    /// `frame="window"` 的 overlay 根：铺满客户区的定位层。
+    ///
+    /// 定位层不铺 intrinsic 容器表面色，否则会盖住整个页面；模态面板因此
+    /// 只剩背板压暗，非模态 drawer 直接挡住页面。
+    pub(crate) window_frame_overlay: bool,
 }
 
 /// 一个可见元素的绘制载荷：未平移内容坐标的记录、这一帧的内容→场景平移
