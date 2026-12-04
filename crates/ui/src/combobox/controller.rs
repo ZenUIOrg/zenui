@@ -1279,6 +1279,16 @@ impl std::fmt::Debug for ComboboxHandle {
     }
 }
 
+impl crate::overlay_shell::AnchoredFacts for Rc<ComboboxInner> {
+    fn anchor_visible(&self, visible: bool) {
+        self.handle_anchor_visibility(visible);
+    }
+
+    fn anchor_lost(&self) {
+        self.handle_anchor_lost();
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

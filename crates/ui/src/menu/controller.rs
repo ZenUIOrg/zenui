@@ -1255,3 +1255,13 @@ impl MenuInner {
         self.toggle();
     }
 }
+
+impl crate::overlay_shell::AnchoredFacts for Rc<MenuInner> {
+    fn anchor_visible(&self, visible: bool) {
+        self.handle_anchor_visibility(visible);
+    }
+
+    fn anchor_lost(&self) {
+        self.handle_anchor_lost();
+    }
+}

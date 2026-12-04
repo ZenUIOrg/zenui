@@ -1106,3 +1106,21 @@ impl PaletteInner {
             .dispatch(&self.key, RovingEvent::ItemsChanged(items));
     }
 }
+
+impl crate::overlay_shell::WindowFacts for CommandPaletteController {
+    fn window_hidden(&self) {
+        CommandPaletteController::window_hidden(self);
+    }
+
+    fn window_closed(&self) {
+        CommandPaletteController::window_closed(self);
+    }
+
+    fn enter_finished(&self) {
+        CommandPaletteController::enter_finished(self);
+    }
+
+    fn exit_finished(&self) {
+        CommandPaletteController::exit_finished(self);
+    }
+}

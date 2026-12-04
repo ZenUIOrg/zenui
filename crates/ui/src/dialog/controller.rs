@@ -352,3 +352,21 @@ impl DialogCore {
         }
     }
 }
+
+impl crate::overlay_shell::WindowFacts for DialogController {
+    fn window_hidden(&self) {
+        DialogController::window_hidden(self);
+    }
+
+    fn window_closed(&self) {
+        DialogController::window_closed(self);
+    }
+
+    fn enter_finished(&self) {
+        DialogController::enter_finished(self);
+    }
+
+    fn exit_finished(&self) {
+        DialogController::exit_finished(self);
+    }
+}

@@ -25,15 +25,14 @@ use zenui_runtime::{
 use zenui_style::vocabulary::{AttrKey, CollisionPolicy, Role};
 use zenui_style::{StyleDeclaration, parse_class_literal};
 use zenui_view::{
-    AnchorLostEvent, AnchorVisibilityEvent, BlurEvent, EnterFinishedEvent, ExitFinishedEvent,
-    PlanNode, WindowClosedEvent, WindowHiddenEvent, child, keyed_attr, on_anchor_lost,
-    on_anchor_visibility, on_blur, on_enter_finished, on_exit_finished, on_focus, on_keydown,
-    on_keydown_bubble, on_pointer_enter, on_pointer_leave, on_window_closed, on_window_hidden,
-    semantic_label, semantic_relation, semantic_role, styled_element, styled_element_with_ref,
+    BlurEvent, PlanNode, WindowClosedEvent, WindowHiddenEvent, child, keyed_attr, on_blur,
+    on_focus, on_keydown, on_keydown_bubble, on_pointer_enter, on_pointer_leave, on_window_closed,
+    on_window_hidden, semantic_label, semantic_relation, semantic_role, styled_element_with_ref,
 };
 
 use super::TooltipController;
-use crate::overlay_arrow::{arrow_node, uses_absolute_placement};
+use crate::overlay_arrow::uses_absolute_placement;
+use crate::overlay_shell::{AnchoredSurface, SurfacePanel};
 
 const TRIGGER_CLASSES: &str = "rounded-sm focus-visible:ring";
 const PANEL_CLASSES: &str =
@@ -258,68 +257,61 @@ fn build_panel(
     label: String,
     content_ref: zenui_runtime::ElementRef,
     children: Children,
-) -> PlanNode {
-    let attrs = vec![
-        semantic_label(Read::Static(label)),
-        semantic_role(Role::Tooltip),
-        // 面板根可被程序化聚焦以维持交互内容的保持来源，但不进入 Tab
-        // 顺序；tooltip 自身从不移动焦点。关闭的 overlay 子树由运行时
-        // 焦点顺序按已提交 open 状态整体跳过，不需要额外的 disabled 标记。
-        keyed_attr("tab-index", AttrKey::TabIndex, -1_i32),
-        on_pointer_enter({
-            let controller = controller.clone();
-            move |_event: &mut PointerEvent| controller.pointer_enter_content()
-        }),
-        on_pointer_leave({
-            let controller = controller.clone();
-            move |_event: &mut PointerEvent| controller.pointer_leave_content()
-        }),
-        on_focus({
-            let controller = controller.clone();
-            move |_event: &mut FocusEvent| controller.focus_content()
-        }),
-        on_blur({
-            let controller = controller.clone();
-            move |_event: &mut BlurEvent| controller.blur_content()
-        }),
-        // keydown 的节点处理器按 closest-wins 取目标路径上最近的注册元素，
-        // 面板根因此能收到内容子控件里的 Escape；bubble 处理覆盖内容控件
-        // 自己注册 keydown 的情形。
-        on_keydown({
-            let controller = controller.clone();
-            move |event: &mut KeyEvent| {
-                if controller.escape(event.key()) {
-                    event.consume();
-                }
-            }
-        }),
-        on_keydown_bubble({
-            let controller = controller.clone();
-            move |event: &mut KeyEvent| {
-                if controller.escape(event.key()) {
-                    event.consume();
-                }
-            }
-        }),
-    ];
-    let mut panel_children = Vec::new();
-    if options.has_arrow() {
-        panel_children.push(arrow_node(options.side_value()));
-    }
-    panel_children.push(child(children));
+) -> SurfacePanel {
     let panel_styles = if options.has_arrow() && uses_absolute_placement(options.side_value()) {
         PANEL_ARROW_STYLES.as_slice()
     } else {
         PANEL_STYLES.as_slice()
     };
-    styled_element_with_ref(
-        "view",
-        content_ref,
-        attrs,
-        panel_styles,
-        Vec::new(),
-        panel_children,
-    )
+    let panel = SurfacePanel::new(panel_styles)
+        .with_ref(content_ref)
+        .attr(semantic_label(Read::Static(label)))
+        .attr(semantic_role(Role::Tooltip))
+        // 面板根可被程序化聚焦以维持交互内容的保持来源，但不进入 Tab
+        // 顺序；tooltip 自身从不移动焦点。关闭的 overlay 子树由运行时
+        // 焦点顺序按已提交 open 状态整体跳过，不需要额外的 disabled 标记。
+        .focus_root()
+        .attr(on_pointer_enter({
+            let controller = controller.clone();
+            move |_event: &mut PointerEvent| controller.pointer_enter_content()
+        }))
+        .attr(on_pointer_leave({
+            let controller = controller.clone();
+            move |_event: &mut PointerEvent| controller.pointer_leave_content()
+        }))
+        .attr(on_focus({
+            let controller = controller.clone();
+            move |_event: &mut FocusEvent| controller.focus_content()
+        }))
+        .attr(on_blur({
+            let controller = controller.clone();
+            move |_event: &mut BlurEvent| controller.blur_content()
+        }))
+        // keydown 的节点处理器按 closest-wins 取目标路径上最近的注册元素，
+        // 面板根因此能收到内容子控件里的 Escape；bubble 处理覆盖内容控件
+        // 自己注册 keydown 的情形。
+        .attr(on_keydown({
+            let controller = controller.clone();
+            move |event: &mut KeyEvent| {
+                if controller.escape(event.key()) {
+                    event.consume();
+                }
+            }
+        }))
+        .attr(on_keydown_bubble({
+            let controller = controller.clone();
+            move |event: &mut KeyEvent| {
+                if controller.escape(event.key()) {
+                    event.consume();
+                }
+            }
+        }));
+    let panel = if options.has_arrow() {
+        panel.arrow(options.side_value())
+    } else {
+        panel
+    };
+    panel.child(child(children))
 }
 
 fn build_overlay(
@@ -327,7 +319,7 @@ fn build_overlay(
     options: &super::TooltipOptions,
     trigger_ref: zenui_runtime::ElementRef,
     open: Read<bool>,
-    panel: PlanNode,
+    panel: SurfacePanel,
 ) -> PlanNode {
     // 箭头不读取已解析的翻转结果；声明箭头时固定 clamp，让请求边保持稳定，
     // 箭头因此总贴解析后的锚点侧。关闭箭头才使用配置的碰撞策略。
@@ -336,41 +328,23 @@ fn build_overlay(
     } else {
         options.collision_value()
     };
-    let attrs = vec![
-        keyed_attr("open", AttrKey::Open, open),
-        keyed_attr("side", AttrKey::Side, options.side_value().name()),
-        keyed_attr("align", AttrKey::Align, options.align_value().name()),
-        keyed_attr(
-            "offset",
-            AttrKey::Offset,
-            Read::Static(format!("{}", options.offset_value())),
-        ),
-        keyed_attr("collision", AttrKey::Collision, collision.name()),
-        semantic_relation(AttrKey::Anchor, trigger_ref),
-        // 锚点事实槽挂在始终挂载的轻量 overlay 根上；关闭与等待打开时都要
-        // 能收到几何事实并取消延迟。
-        on_anchor_visibility({
-            let controller = controller.clone();
-            move |event: &mut AnchorVisibilityEvent| controller.anchor_visible(event.visible())
-        }),
-        on_anchor_lost({
-            let controller = controller.clone();
-            move |_event: &mut AnchorLostEvent| controller.anchor_lost()
-        }),
-        on_enter_finished({
-            let controller = controller.clone();
-            move |_event: &mut EnterFinishedEvent| controller.enter_finished()
-        }),
-        on_exit_finished({
-            let controller = controller.clone();
-            move |_event: &mut ExitFinishedEvent| controller.exit_finished()
-        }),
-    ];
     // 进入与退出共用一个根过渡；两个方向都关闭时根不声明过渡。
     let overlay_styles = if options.has_enter_motion() || options.has_exit_motion() {
         OVERLAY_STYLES.as_slice()
     } else {
         OVERLAY_STILL_STYLES.as_slice()
     };
-    styled_element("overlay", attrs, overlay_styles, Vec::new(), vec![panel])
+    // 锚点事实槽挂在始终挂载的轻量 overlay 根上；关闭与等待打开时都要
+    // 能收到几何事实并取消延迟。
+    AnchoredSurface::new(
+        controller.clone(),
+        trigger_ref,
+        open,
+        options.side_value(),
+        options.align_value(),
+        Read::Static(format!("{}", options.offset_value())),
+        Some(collision),
+        overlay_styles,
+    )
+    .overlay(panel)
 }

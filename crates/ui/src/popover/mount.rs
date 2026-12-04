@@ -19,17 +19,16 @@ use zenui_runtime::{
 use zenui_style::vocabulary::{AttrKey, Role};
 use zenui_style::{StyleDeclaration, parse_class_literal};
 use zenui_view::{
-    AnchorLostEvent, AnchorVisibilityEvent, BlurEvent, EnterFinishedEvent, ExitFinishedEvent,
-    PlanNode, WindowClosedEvent, WindowHiddenEvent, child, keyed_attr, on_anchor_lost,
-    on_anchor_visibility, on_blur, on_click0, on_enter_finished, on_exit_finished, on_focus,
-    on_keydown, on_keydown_bubble, on_pointer_down, on_pointer_enter, on_pointer_leave,
-    on_window_closed, on_window_hidden, semantic_label, semantic_relation, semantic_role,
-    semantic_state, show, styled_element, styled_element_with_ref,
+    BlurEvent, PlanNode, WindowClosedEvent, WindowHiddenEvent, child, keyed_attr, on_blur,
+    on_click0, on_focus, on_keydown, on_keydown_bubble, on_pointer_down, on_pointer_enter,
+    on_pointer_leave, on_window_closed, on_window_hidden, semantic_label, semantic_relation,
+    semantic_role, semantic_state, show, styled_element, styled_element_with_ref,
 };
 
 use super::PopoverController;
 use super::options::PopoverOptions;
-use crate::overlay_arrow::{arrow_node, uses_absolute_placement};
+use crate::overlay_arrow::uses_absolute_placement;
+use crate::overlay_shell::{AnchoredSurface, SurfacePanel};
 
 const TRIGGER_CLASSES: &str = "rounded-sm focus-visible:ring z-overlay";
 const PANEL_CLASSES: &str =
@@ -293,41 +292,6 @@ fn build_panel(
     role: Option<Role>,
     children: Children,
 ) -> PlanNode {
-    let mut attrs = vec![
-        keyed_attr("open", AttrKey::Open, open),
-        keyed_attr("side", AttrKey::Side, options.side_value().name()),
-        keyed_attr("align", AttrKey::Align, options.align_value().name()),
-        keyed_attr(
-            "offset",
-            AttrKey::Offset,
-            Read::Static(format!("{}", options.offset_value())),
-        ),
-        keyed_attr(
-            "collision",
-            AttrKey::Collision,
-            options.collision_value().name(),
-        ),
-        semantic_relation(AttrKey::Anchor, trigger_ref),
-        // 锚点事实槽必须挂在声明 anchor 关系的轻量 overlay 根上；根在
-        // `open=false` 时仍挂载，等待打开与关闭阶段都能收到事实。
-        on_anchor_visibility({
-            let controller = controller.clone();
-            move |event: &mut AnchorVisibilityEvent| controller.anchor_visible(event.visible())
-        }),
-        on_anchor_lost({
-            let controller = controller.clone();
-            move |_event: &mut AnchorLostEvent| controller.anchor_lost()
-        }),
-        on_enter_finished({
-            let controller = controller.clone();
-            move |_event: &mut EnterFinishedEvent| controller.enter_finished()
-        }),
-        on_exit_finished({
-            let controller = controller.clone();
-            move |_event: &mut ExitFinishedEvent| controller.exit_finished()
-        }),
-    ];
-    attrs.shrink_to_fit();
     let mut panel_attrs = vec![
         semantic_label(Read::Static(label.to_owned())),
         semantic_role(role.unwrap_or(if options.is_modal() {
@@ -366,11 +330,6 @@ fn build_panel(
     if options.is_modal() {
         panel_attrs.push(semantic_state(AttrKey::Modal, Read::Static(true)));
     }
-    let mut panel_children = Vec::new();
-    if options.has_arrow() {
-        panel_children.push(arrow_node(options.side_value()));
-    }
-    panel_children.push(child(children));
     let side = options.side_value();
     let horizontal_arrow = options.has_arrow() && uses_absolute_placement(side);
     let panel_styles = match (options.is_modal(), horizontal_arrow) {
@@ -379,19 +338,28 @@ fn build_panel(
         (false, true) => PANEL_ARROW_STYLES.as_slice(),
         (false, false) => PANEL_STYLES.as_slice(),
     };
-    let panel = styled_element_with_ref(
-        "view",
-        panel_ref,
-        panel_attrs,
-        panel_styles,
-        Vec::new(),
-        panel_children,
-    );
+    let mut panel = SurfacePanel::new(panel_styles)
+        .with_ref(panel_ref)
+        .attrs(panel_attrs)
+        .child(child(children));
+    if options.has_arrow() {
+        panel = panel.arrow(side);
+    }
     // 进入与退出共用一个根过渡；两个方向都关闭时根不声明过渡。
     let overlay_styles = if options.has_enter_motion() || options.has_exit_motion() {
         OVERLAY_STYLES.as_slice()
     } else {
         OVERLAY_STILL_STYLES.as_slice()
     };
-    styled_element("overlay", attrs, overlay_styles, Vec::new(), vec![panel])
+    AnchoredSurface::new(
+        controller.clone(),
+        trigger_ref,
+        open,
+        side,
+        options.align_value(),
+        Read::Static(format!("{}", options.offset_value())),
+        Some(options.collision_value()),
+        overlay_styles,
+    )
+    .overlay(panel)
 }

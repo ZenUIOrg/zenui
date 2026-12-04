@@ -14,10 +14,8 @@ use zenui_runtime::Read;
 use zenui_style::vocabulary::{AttrKey, Role};
 use zenui_style::{Color, StyleDeclaration, em, parse_class_literal, token::ColorToken};
 use zenui_view::{
-    ClickEvent, EnterFinishedEvent, ExitFinishedEvent, KeyEvent, MountPlan, PlanNode,
-    WindowClosedEvent, WindowHiddenEvent, keyed_attr, on_blur, on_change, on_click,
-    on_enter_finished, on_exit_finished, on_focus, on_input, on_keydown, on_keydown_bubble,
-    on_pointer_down, on_window_closed, on_window_hidden, semantic_label, semantic_relation,
+    ClickEvent, KeyEvent, MountPlan, PlanNode, keyed_attr, on_blur, on_change, on_click, on_focus,
+    on_input, on_keydown, on_keydown_bubble, on_pointer_down, semantic_label, semantic_relation,
     semantic_role, semantic_state, show, style_background, style_width, styled_element,
     styled_element_with_ref,
 };
@@ -25,6 +23,7 @@ use zenui_view::{
 use super::controller::{CommandRenderEntry, PaletteInner};
 use crate::field::mount::CONTROL_CLASSES;
 use crate::listbox;
+use crate::overlay_shell::WindowSurface;
 
 /// 面板根：窗口框架、背板与居中面板。
 pub(crate) fn root(inner: &Rc<PaletteInner>, label: &str, placeholder: &str) -> PlanNode {
@@ -32,54 +31,33 @@ pub(crate) fn root(inner: &Rc<PaletteInner>, label: &str, placeholder: &str) -> 
 }
 
 fn frame(inner: &Rc<PaletteInner>, label: &str, placeholder: &str) -> PlanNode {
-    let mut attrs = vec![
-        keyed_attr("open", AttrKey::Open, inner.controller.open_read()),
-        keyed_attr("frame", AttrKey::Frame, "window"),
-        semantic_role(Role::Dialog),
-        semantic_state(AttrKey::Modal, Read::Static(true)),
-        semantic_label(Read::Static(label.to_owned())),
-        on_window_hidden({
-            let inner = Rc::clone(inner);
-            move |_event: &mut WindowHiddenEvent| inner.controller.window_hidden()
-        }),
-        on_window_closed({
-            let inner = Rc::clone(inner);
-            move |_event: &mut WindowClosedEvent| inner.controller.window_closed()
-        }),
-        on_enter_finished({
-            let inner = Rc::clone(inner);
-            move |_event: &mut EnterFinishedEvent| inner.controller.enter_finished()
-        }),
-        on_exit_finished({
-            let inner = Rc::clone(inner);
-            move |_event: &mut ExitFinishedEvent| inner.controller.exit_finished()
-        }),
-        on_keydown({
-            let inner = Rc::clone(inner);
-            move |event: &mut KeyEvent| {
-                if event.key() == zenui_runtime::Key::Escape && inner.controller.escape() {
-                    event.consume();
-                }
-            }
-        }),
-        on_keydown_bubble({
-            let inner = Rc::clone(inner);
-            move |event: &mut KeyEvent| {
-                if event.key() == zenui_runtime::Key::Escape && inner.controller.escape() {
-                    event.consume();
-                }
-            }
-        }),
-    ];
-    attrs.shrink_to_fit();
     let backdrop = backdrop(inner);
-    styled_element(
-        "overlay",
-        attrs,
+    WindowSurface::new(
+        inner.controller.clone(),
+        inner.controller.open_read(),
         FRAME_STYLES.as_slice(),
-        Vec::new(),
-        vec![backdrop, panel(inner, placeholder)],
     )
+    .attr(semantic_role(Role::Dialog))
+    .attr(semantic_state(AttrKey::Modal, Read::Static(true)))
+    .attr(semantic_label(Read::Static(label.to_owned())))
+    .attr(on_keydown({
+        let inner = Rc::clone(inner);
+        move |event: &mut KeyEvent| {
+            if event.key() == zenui_runtime::Key::Escape && inner.controller.escape() {
+                event.consume();
+            }
+        }
+    }))
+    .attr(on_keydown_bubble({
+        let inner = Rc::clone(inner);
+        move |event: &mut KeyEvent| {
+            if event.key() == zenui_runtime::Key::Escape && inner.controller.escape() {
+                event.consume();
+            }
+        }
+    }))
+    .children([backdrop, panel(inner, placeholder)])
+    .into_node()
 }
 
 fn backdrop(inner: &Rc<PaletteInner>) -> PlanNode {

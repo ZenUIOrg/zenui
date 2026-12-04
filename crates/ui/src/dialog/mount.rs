@@ -13,15 +13,14 @@ use zenui_runtime::{
 use zenui_style::vocabulary::{AttrKey, Role};
 use zenui_style::{Color, StyleDeclaration, em, parse_class_literal, token::ColorToken};
 use zenui_view::{
-    EnterFinishedEvent, ExitFinishedEvent, PlanNode, WindowClosedEvent, WindowHiddenEvent,
-    keyed_attr, on_blur, on_click0, on_enter_finished, on_exit_finished, on_focus, on_keydown,
-    on_keydown_bubble, on_pointer_down, on_window_closed, on_window_hidden, semantic_label,
-    semantic_relation, semantic_role, semantic_state, style_background, style_width,
-    styled_element, styled_element_with_ref,
+    PlanNode, keyed_attr, on_blur, on_click0, on_focus, on_keydown, on_keydown_bubble,
+    on_pointer_down, semantic_label, semantic_relation, semantic_role, semantic_state,
+    style_background, style_width, styled_element, styled_element_with_ref,
 };
 
 use super::DialogController;
 use super::options::AlertDialogOptions;
+use crate::overlay_shell::WindowSurface;
 
 const FRAME_CLASSES: &str = "flex-col items-center justify-center z-modal transition-fast";
 // 声明关闭进出场时根不携带过渡：场景据此跳过进入/退出帧，与 Sheet 的
@@ -100,50 +99,37 @@ pub(crate) fn mount_dialog(
     let title_ref = element_ref();
     let description_ref = description.as_ref().map(|_| element_ref());
 
-    let mut frame_attrs = vec![
-        keyed_attr("open", AttrKey::Open, open),
-        keyed_attr("frame", AttrKey::Frame, "window"),
-        semantic_role(role),
-        semantic_state(AttrKey::Modal, Read::Static(true)),
-        semantic_relation(AttrKey::LabelledBy, title_ref),
-        // 窗口框架是始终挂载的稳定根；窗口事实不依赖面板当前是否打开。
-        on_window_hidden({
-            let controller = controller.clone();
-            move |_event: &mut WindowHiddenEvent| controller.window_hidden()
-        }),
-        on_window_closed({
-            let controller = controller.clone();
-            move |_event: &mut WindowClosedEvent| controller.window_closed()
-        }),
-        on_enter_finished({
-            let controller = controller.clone();
-            move |_event: &mut EnterFinishedEvent| controller.enter_finished()
-        }),
-        on_exit_finished({
-            let controller = controller.clone();
-            move |_event: &mut ExitFinishedEvent| controller.exit_finished()
-        }),
-        on_keydown({
+    // 进入与退出共用一个根过渡；任一方向声明动画时保留 `transition-fast`，
+    // 两个方向都关闭时根不声明过渡，场景因此既不进入也不退出。
+    let frame_styles = if options.has_enter_motion() || options.has_exit_motion() {
+        FRAME_STYLES.as_slice()
+    } else {
+        FRAME_STILL_STYLES.as_slice()
+    };
+    // 窗口框架是始终挂载的稳定根；窗口事实不依赖面板当前是否打开。
+    let mut frame = WindowSurface::new(controller.clone(), open, frame_styles)
+        .attr(semantic_role(role))
+        .attr(semantic_state(AttrKey::Modal, Read::Static(true)))
+        .attr(semantic_relation(AttrKey::LabelledBy, title_ref))
+        .attr(on_keydown({
             let controller = controller.clone();
             move |event: &mut KeyEvent| {
                 if event.key() == zenui_runtime::Key::Escape && controller.escape() {
                     event.consume();
                 }
             }
-        }),
-        on_keydown_bubble({
+        }))
+        .attr(on_keydown_bubble({
             let controller = controller.clone();
             move |event: &mut KeyEvent| {
                 if event.key() == zenui_runtime::Key::Escape && controller.escape() {
                     event.consume();
                 }
             }
-        }),
-    ];
+        }));
     if let Some(description_ref) = description_ref {
-        frame_attrs.push(semantic_relation(AttrKey::DescribedBy, description_ref));
+        frame = frame.attr(semantic_relation(AttrKey::DescribedBy, description_ref));
     }
-    frame_attrs.shrink_to_fit();
 
     let backdrop = build_backdrop(controller, outside_dismiss);
 
@@ -184,21 +170,9 @@ pub(crate) fn mount_dialog(
         panel_children,
     );
 
-    // 进入与退出共用一个根过渡；任一方向声明动画时保留 `transition-fast`，
-    // 两个方向都关闭时根不声明过渡，场景因此既不进入也不退出。
-    let frame_styles = if options.has_enter_motion() || options.has_exit_motion() {
-        FRAME_STYLES.as_slice()
-    } else {
-        FRAME_STILL_STYLES.as_slice()
-    };
-    let frame = styled_element(
-        "overlay",
-        frame_attrs,
-        frame_styles,
-        Vec::new(),
-        vec![backdrop, panel],
-    );
-    Ok(MountPlan::new(vec![frame]))
+    Ok(MountPlan::new(vec![
+        frame.children([backdrop, panel]).into_node(),
+    ]))
 }
 
 fn build_backdrop(controller: &DialogController, outside_dismiss: bool) -> PlanNode {

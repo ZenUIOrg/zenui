@@ -13,17 +13,14 @@ use std::sync::LazyLock;
 use zenui_behavior::locale::CivilDate;
 use zenui_behavior::locale::calendar::YearMonth;
 use zenui_runtime::{
-    AnchorLostEvent, AnchorVisibilityEvent, BlurEvent, EnterFinishedEvent, ExitFinishedEvent,
-    InputEvent, Key, KeyEvent, MountError, MountPlan, MountResult, Read, Signal, WindowClosedEvent,
-    WindowHiddenEvent, memo, mount_cx, signal,
+    BlurEvent, InputEvent, Key, KeyEvent, MountError, MountPlan, MountResult, Read, Signal,
+    WindowClosedEvent, WindowHiddenEvent, memo, mount_cx, signal,
 };
 use zenui_style::vocabulary::{AttrKey, Role};
 use zenui_style::{StyleDeclaration, parse_class_literal};
 use zenui_view::{
-    keyed_attr, on_anchor_lost, on_anchor_visibility, on_blur, on_click0, on_enter_finished,
-    on_exit_finished, on_input, on_keydown, on_window_closed, on_window_hidden, semantic_label,
-    semantic_relation, semantic_role, semantic_state, show, styled_element,
-    styled_element_with_ref,
+    keyed_attr, on_blur, on_click0, on_input, on_keydown, on_window_closed, on_window_hidden,
+    semantic_label, semantic_relation, semantic_role, semantic_state, show, styled_element,
 };
 
 use super::options::{DatePickerHandler, DatePickerOpen, DatePickerOptions, DatePickerValue};
@@ -34,6 +31,7 @@ use crate::calendar::{
 };
 use crate::field::FieldFlag;
 use crate::field::mount::{FieldSpec, mount_field, require_label, text_input_plan};
+use crate::overlay_shell::{AnchoredSurface, SurfacePanel};
 use crate::popover::{
     PopoverChangeHandler, PopoverController, PopoverOpen, PopoverOptions, PopoverTrigger,
 };
@@ -422,52 +420,28 @@ pub(crate) fn mount_date_picker(
             vec![input, trigger],
         );
 
-        let panel = styled_element_with_ref(
-            "view",
-            panel_ref,
-            vec![
-                semantic_role(Role::Group),
-                semantic_label(popup_label),
-                keyed_attr("tab-index", AttrKey::TabIndex, -1_i32),
-                zenui_view::on_focus(|_event: &mut zenui_runtime::FocusEvent| {}),
-                on_keydown(panel_key),
-                zenui_view::on_keydown_bubble(panel_key_bubble),
-            ],
-            PANEL_STYLES.as_slice(),
-            Vec::new(),
-            calendar_plan.into_nodes(),
-        );
-        let overlay = styled_element(
-            "overlay",
-            vec![
-                semantic_relation(AttrKey::Anchor, input_ref),
-                zenui_view::attr("side", side.name()),
-                zenui_view::attr("align", align.name()),
-                zenui_view::attr("offset", "4"),
-                keyed_attr("open", AttrKey::Open, open_read),
-                on_anchor_visibility({
-                    let controller = controller.clone();
-                    move |event: &mut AnchorVisibilityEvent| {
-                        controller.anchor_visible(event.visible())
-                    }
-                }),
-                on_anchor_lost({
-                    let controller = controller.clone();
-                    move |_event: &mut AnchorLostEvent| controller.anchor_lost()
-                }),
-                on_enter_finished({
-                    let controller = controller.clone();
-                    move |_event: &mut EnterFinishedEvent| controller.enter_finished()
-                }),
-                on_exit_finished({
-                    let controller = controller.clone();
-                    move |_event: &mut ExitFinishedEvent| controller.exit_finished()
-                }),
-            ],
+        let panel = SurfacePanel::new(PANEL_STYLES.as_slice())
+            .with_ref(panel_ref)
+            .attr(semantic_role(Role::Group))
+            .attr(semantic_label(popup_label))
+            .focus_root()
+            .attr(zenui_view::on_focus(
+                |_event: &mut zenui_runtime::FocusEvent| {},
+            ))
+            .attr(on_keydown(panel_key))
+            .attr(zenui_view::on_keydown_bubble(panel_key_bubble))
+            .children(calendar_plan.into_nodes());
+        let overlay = AnchoredSurface::new(
+            controller.clone(),
+            input_ref,
+            open_read,
+            side,
+            align,
+            Read::Static(String::from("4")),
+            None,
             OVERLAY_STYLES.as_slice(),
-            Vec::new(),
-            vec![panel],
-        );
+        )
+        .overlay(panel);
         Ok(MountPlan::new(vec![styled_element(
             "view",
             Vec::new(),
