@@ -467,3 +467,177 @@ fn budget_deferred_observations_retry_without_losing_values() {
          observations are deferred to a fresh turn instead of being dropped"
     );
 }
+
+#[test]
+fn a_deferred_receiver_unmounted_by_an_earlier_handler_is_skipped() {
+    let log: Rc<RefCell<Vec<&'static str>>> = Rc::new(RefCell::new(Vec::new()));
+    let mut app = Runtime::with_clock(FakeClock::new());
+    app.mount({
+        let log = Rc::clone(&log);
+        move || {
+            let show_b = signal(true);
+            let trigger_a = element_ref();
+            let trigger_b = element_ref();
+            let log_a = Rc::clone(&log);
+            let log_b = Rc::clone(&log);
+            view! {
+                <view>
+                    <button ref={trigger_a} aria:label="trigger-a">"A"</button>
+                    <button ref={trigger_b} aria:label="trigger-b">"B"</button>
+                    <overlay
+                        anchor={trigger_a}
+                        open={true}
+                        on:anchorvisibility={move |_event: &mut AnchorVisibilityEvent| {
+                            log_a.borrow_mut().push("a");
+                            show_b.set(false);
+                            crate::context::with_state(|state| {
+                                state.turn.handlers = TurnBudget::DEFAULT.handlers;
+                            });
+                        }}
+                    >
+                        <text>"A panel"</text>
+                    </overlay>
+                    <Show when={move || show_b.get()}>
+                        <overlay
+                            anchor={trigger_b}
+                            open={true}
+                            on:anchorvisibility={{
+                                // 分支 factory 必须可重跑：每次运行克隆共享日志，
+                                // 不能把 Rc 移进一次性闭包。
+                                let log = Rc::clone(&log_b);
+                                move |_event: &mut AnchorVisibilityEvent| {
+                                    log.borrow_mut().push("b");
+                                }
+                            }}
+                        >
+                            <text>"B panel"</text>
+                        </overlay>
+                    </Show>
+                </view>
+            }
+        }
+    })
+    .expect("mount the two receivers");
+
+    let subscriptions = app
+        .anchor_fact_subscriptions(None)
+        .expect("root subscriptions");
+    assert_eq!(subscriptions.len(), 2, "both anchored roots subscribe");
+    let facts: Vec<AnchorFact> = subscriptions
+        .iter()
+        .map(|subscription| {
+            AnchorFact::new(
+                subscription.receiver(),
+                subscription.anchor().expect("both anchors are bound"),
+                subscription.relation_revision(),
+                1,
+                true,
+            )
+        })
+        .collect();
+
+    let first = app.dispatch_anchor_facts(None, &facts).expect("dispatch");
+    assert!(
+        first
+            .errors()
+            .iter()
+            .all(|error| matches!(error, TurnError::BudgetExceeded(_))),
+        "the only report is the retryable budget marker: {:?}",
+        first.errors()
+    );
+    assert_eq!(
+        *log.borrow(),
+        ["a"],
+        "the first receiver runs and exhausts the turn budget"
+    );
+
+    // 第一批提交卸载了 B 的 overlay 子树；重试同一批事实时只跳过失效接收者。
+    let second = app.dispatch_anchor_facts(None, &facts).expect("retry");
+    assert!(
+        second.errors().is_empty(),
+        "an unmounted frozen receiver is stale, not a failure: {:?}",
+        second.errors()
+    );
+    assert_eq!(
+        *log.borrow(),
+        ["a"],
+        "the sibling unmounted before its deferred delivery is skipped"
+    );
+    let remaining = app
+        .anchor_fact_subscriptions(None)
+        .expect("remaining subscriptions");
+    assert_eq!(remaining.len(), 1, "only the surviving receiver subscribes");
+}
+
+#[test]
+fn a_failed_scene_build_leaves_subscriptions_and_evidence_unchanged() {
+    let mut app = Runtime::with_clock(FakeClock::new());
+    let visibility: VisibilityLog = Rc::new(RefCell::new(Vec::new()));
+    let visibility_for_mount = Rc::clone(&visibility);
+    app.mount(move || {
+        let trigger = element_ref();
+        let visibility = Rc::clone(&visibility_for_mount);
+        view! {
+            <view>
+                <button ref={trigger} aria:label="trigger">"Trigger"</button>
+                <overlay
+                    anchor={trigger}
+                    open={true}
+                    on:anchorvisibility={move |event: &mut AnchorVisibilityEvent| {
+                        visibility
+                            .borrow_mut()
+                            .push((event.visible(), event.scene_sequence()));
+                    }}
+                >
+                    <text>"panel"</text>
+                </overlay>
+            </view>
+        }
+    })
+    .expect("mount");
+
+    let before = app
+        .anchor_fact_subscriptions(None)
+        .expect("subscriptions")
+        .into_iter()
+        .next()
+        .expect("one receiver");
+    let receiver = before.receiver();
+    let anchor = before.anchor().expect("bound anchor");
+    let revision = before.relation_revision();
+    app.dispatch_anchor_facts(
+        None,
+        &[AnchorFact::new(receiver, anchor, revision, 10, false)],
+    )
+    .expect("first successful scene");
+    assert_eq!(*visibility.borrow(), vec![(false, 10)]);
+
+    // 场景构建失败不产生新提交：refresh 不推进关系修订，最后一次成功
+    // 读数的去重游标也不会被清空。
+    let after = app
+        .anchor_fact_subscriptions(None)
+        .expect("refresh without a committed scene");
+    let kept = after.into_iter().next().expect("one receiver");
+    assert_eq!(
+        kept.relation_revision(),
+        revision,
+        "a failed build does not invent a relation change"
+    );
+    app.dispatch_anchor_facts(
+        None,
+        &[AnchorFact::new(receiver, anchor, revision, 10, false)],
+    )
+    .expect("retry the last successful scene");
+    assert_eq!(
+        *visibility.borrow(),
+        vec![(false, 10)],
+        "the retained evidence deduplicates a repeated reading"
+    );
+
+    app.dispatch_anchor_facts(
+        None,
+        &[AnchorFact::new(receiver, anchor, revision, 11, true)],
+    )
+    .expect("next successful scene");
+    assert_eq!(*visibility.borrow(), vec![(false, 10), (true, 11)]);
+}
