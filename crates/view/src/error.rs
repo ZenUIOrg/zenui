@@ -45,6 +45,16 @@ pub enum MountError {
     /// 元素引用绑定被拒绝；载荷是固定的开发者消息，例如引用属于另一个
     /// runtime、已在挂载前释放，或已达单个引用的存活绑定上限。
     ElementRef(&'static str),
+    /// 生命周期事实槽的位置不合法；载荷是槽名与固定原因。
+    ///
+    /// 锚点槽只能位于声明了元素 `anchor` 关系的锚定 `overlay` 根；窗口框架、
+    /// 虚拟锚点、普通元素或缺少关系的根都在挂载时显式拒绝，不静默忽略。
+    FactSlot {
+        /// 槽名，例如 `anchorvisibility`。
+        slot: &'static str,
+        /// 固定的开发者原因。
+        reason: &'static str,
+    },
     /// 写事务或字段写入被拒；[`WriteError`] 区分值校验、上下文门与模型
     /// 拒绝。
     Write(WriteError),
@@ -121,6 +131,9 @@ impl fmt::Display for MountError {
                 "semantic attribute `{name}` has a value type that does not match its key"
             ),
             Self::ElementRef(message) => f.write_str(message),
+            Self::FactSlot { slot, reason } => {
+                write!(f, "`on:{slot}` cannot be placed here: {reason}")
+            }
             Self::Write(error) => write!(f, "{error}"),
             Self::Store(error) => write!(f, "{error}"),
             Self::Creation(error) => write!(f, "reactive creation rejected: {error}"),

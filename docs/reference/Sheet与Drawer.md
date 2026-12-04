@@ -81,8 +81,8 @@ view! {
 `SheetOpen` 决定打开状态来源：
 
 - `Uncontrolled(initial)`：控制器持有本地 signal；首帧打开状态与弹层栈在构造时对齐，Escape、背板与程序化关闭都从第一帧起可用。
-- `Controlled(Signal<bool>)` / `Computed(Memo<bool>)`：外部值是权威。用户意图只产生提案并经 `on_open_change` 回调通知；父级写入 signal 后，控制器在本次事件入口或显式 `sync()` 时把弹层栈收敛到最终值。
-- 生命周期原因（窗口隐藏/关闭）强制关闭受控项，并额外调用 `on_open_change(false)`。
+- `Controlled(Signal<bool>)` / `Computed(Memo<bool>)`：外部值是权威。用户意图只产生提案并经 `on_open_change` 回调通知；父级写入 signal 后，runtime 在下一次宿主结算的独立观察 turn 把已提交值交给控制器，控制器再把弹层栈收敛到最终值。`controller.sync()` 只请求一次重新观察。
+- 生命周期原因（窗口隐藏/关闭）强制关闭受控项，记录旧打开期望已失效，并额外调用 `on_open_change(false)`。父级保持旧 `true`、等值写入与被动观察不会复活面板；重开需要交付过 `false` 后的新 `true` 或一次新的显式打开意图。
 - `on_close` 在每次提交关闭时调用一次，参数是唯一的关闭原因（`Explicit`、`Escape`、`OutsidePress` 或生命周期原因）。
 
 打开与关闭只经 `SheetController::open`/`close`、面板内的动作按钮或受控父级写入；`Sheet` 与 `Drawer` 没有 trigger 参数，关闭后的焦点恢复依赖 B07 保存的打开前焦点身份。
@@ -94,7 +94,7 @@ view! {
 | `Escape` | 框架子树内的 keydown | 关闭 | 焦点在面板内时关闭 | 关闭 |
 | `OutsidePress` | 背板或 dismiss 层的 `pointerdown` | 按 `outside_press_dismiss` 关闭，默认开 | 默认不渲染外点层；显式开启后关闭 | 关闭，默认开 |
 | `Explicit` | `controller.close()`、动作按钮、受控父级写入 `false` | 关闭 | 关闭 | 关闭 |
-| `WindowHidden` / `WindowClosed` | 宿主调用 `controller.window_hidden()` / `window_closed()` | 关闭 | 关闭 | 关闭 |
+| `WindowHidden` / `WindowClosed` | runtime 生命周期事实经组件挂载的稳定窗口槽交付 | 关闭 | 关闭 | 关闭 |
 
 `SheetOptions::outside_press_dismiss` 未显式设置时跟随模态：模态默认开，非模态默认关。非模态面板默认不渲染 dismiss 层，面板之外的页面继续接收指针输入；显式打开后渲染一个覆盖窗口的透明层，第一次外点按下被它消费并关闭面板，页面交互在打开期间被阻断（与 `Popover` 的 dismiss 层一致）。
 

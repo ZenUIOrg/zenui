@@ -53,6 +53,8 @@ pub enum TestError {
     NoFocus,
     /// 当前没有可读取的已提交树。
     NoInterface,
+    /// 受控观察与锚点事实反馈未在有界轮数内收敛。
+    FactFeedback,
 }
 
 impl fmt::Display for TestError {
@@ -77,6 +79,9 @@ impl fmt::Display for TestError {
             Self::Closed(key) => write!(formatter, "the window `{key}` is closed"),
             Self::NoFocus => formatter.write_str("the headless root has no focused node"),
             Self::NoInterface => formatter.write_str("no committed interface is available"),
+            Self::FactFeedback => {
+                formatter.write_str("overlay observation/fact feedback did not converge")
+            }
         }
     }
 }
@@ -97,7 +102,11 @@ impl std::error::Error for TestError {
             Self::NotScrollContainer(_) => None,
             Self::TextAssets(error) => Some(error),
             Self::Lookup(error) => Some(error),
-            Self::NotAWindow | Self::Closed(_) | Self::NoFocus | Self::NoInterface => None,
+            Self::NotAWindow
+            | Self::Closed(_)
+            | Self::NoFocus
+            | Self::NoInterface
+            | Self::FactFeedback => None,
         }
     }
 }

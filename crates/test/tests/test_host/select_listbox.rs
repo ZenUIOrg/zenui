@@ -647,6 +647,7 @@ fn SelectProbe() -> MountResult<MountPlan> {
     let outside = handle.clone();
     let focus_left = handle.clone();
     let hidden = handle.clone();
+    let shown = handle.clone();
     let closed = handle.clone();
     view! {
         <view>
@@ -683,6 +684,13 @@ fn SelectProbe() -> MountResult<MountPlan> {
                     hidden.anchor_visibility(false);
                 }}
             >"Hide anchor"</button>
+            <button
+                aria:label="Show anchor"
+                on:click={move |event: &mut ClickEvent| {
+                    event.consume();
+                    shown.anchor_visibility(true);
+                }}
+            >"Show anchor"</button>
             <button
                 aria:label="Hide window"
                 on:click={move |event: &mut ClickEvent| {
@@ -952,8 +960,24 @@ fn outside_press_focus_loss_anchor_hidden_and_window_hidden_dismiss() {
             .iter()
             .all(|node| node.control_type() != ControlType::List)
     );
-
+    // 最新事实为不可见时，显式打开意图也被拒绝。
     select_open(&mut win);
+    assert!(
+        win.a11y()
+            .expect("accessibility")
+            .iter()
+            .all(|node| node.control_type() != ControlType::List),
+        "an invisible anchor blocks reopening"
+    );
+    win.click("Show anchor").expect("anchor visible again");
+    select_open(&mut win);
+    assert!(
+        win.a11y()
+            .expect("accessibility")
+            .iter()
+            .any(|node| node.control_type() == ControlType::List)
+    );
+
     win.click("Hide window").expect("window hidden");
     assert!(
         win.a11y()

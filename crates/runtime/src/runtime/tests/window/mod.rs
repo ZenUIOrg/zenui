@@ -2,3 +2,4 @@
 
 mod close_channel_tests;
 mod close_report_tests;
+mod overlay_fact_tests;

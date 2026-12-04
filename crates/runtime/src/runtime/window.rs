@@ -2,6 +2,7 @@
 //!
 //! 窗口层：目录、打开/关闭生命周期、close epoch、activation 投递与窗口化行带。
 
+use super::facts::WindowFactKind;
 use super::state::*;
 use super::turn::*;
 use super::*;
@@ -408,11 +409,6 @@ impl State {
             .map(|epoch| epoch.parent)
     }
 
-    /// 可见且没有待决关闭的窗口才接收输入。
-    pub(crate) fn window_accepts_input(&self, key: &'static str) -> bool {
-        self.window_is_visible(key) && !self.close_epochs.contains_key(key)
-    }
-
     /// 该 activation 是否有待决关闭；待决期间窗口所有权交付延迟到 epoch 解除。
     ///
     /// 只匹配同一 activation：旧 epoch 不会拦住重开后的新窗口。
@@ -562,6 +558,9 @@ impl Runtime {
         if self.state.borrow().session.quitting {
             return Err(WindowError::State("the application session has ended"));
         }
+        if self.state.borrow().terminating_windows.contains(key) {
+            return Err(WindowError::State("the window is terminating"));
+        }
         let factory = {
             let state = self.state.borrow();
             let entry = state
@@ -615,6 +614,9 @@ impl Runtime {
             if !with_state(|state| state.window_live_in_tree(window)) {
                 return Err(WindowError::Stale);
             }
+            if with_state(|state| state.terminating_windows.contains(window.key)) {
+                return Err(WindowError::State("the window is terminating"));
+            }
             // 隐藏任何参与待决关闭的窗口都先按 Deny 结算，绝不隐式丢弃编辑。
             // Deny 的 cleanup 错误不能阻止隐藏本身：错误在窗口已经按 Deny
             // 结算后返回给调用方，原生可见性仍与运行时状态同步。
@@ -637,10 +639,20 @@ impl Runtime {
                 first_error.get_or_insert(failure.error);
             }
             if with_state(|state| state.window_live_in_tree(window)) {
-                let mut state = state.borrow_mut();
-                state.hide_window(window.key);
-                if state.focused_window == Some(window.key) {
-                    state.focused_window = state.first_visible_window();
+                // 先标记隐藏并停止输入/截止参与，再在节点与 owner 存活时交付
+                // 一次 WindowHidden；重复 hide 不重复通知。
+                let was_visible = with_state(|state| state.window_is_visible(window.key));
+                {
+                    let mut state = state.borrow_mut();
+                    state.hide_window(window.key);
+                    if state.focused_window == Some(window.key) {
+                        state.focused_window = state.first_visible_window();
+                    }
+                }
+                if was_visible {
+                    let failures = self
+                        .deliver_window_fact(TreeSlot::Window(window.key), WindowFactKind::Hidden);
+                    self.record_fact_failures(failures);
                 }
             }
             match first_error {
@@ -876,6 +888,9 @@ impl Runtime {
         context::install(&state, || {
             if !with_state(|state| state.window_live_in_tree(window)) {
                 return Err(WindowError::Stale);
+            }
+            if with_state(|state| state.terminating_windows.contains(window.key)) {
+                return Err(WindowError::State("the window is terminating"));
             }
             if let Some(parent) =
                 with_state(|state| state.pending_parent_for_confirmation(window.key))
@@ -1619,6 +1634,17 @@ impl Runtime {
             if !with_state(|state| state.window_live_in_tree(window)) {
                 return Err(WindowError::Stale);
             }
+            if with_state(|state| state.terminating_windows.contains(window.key)) {
+                return Err(WindowError::State("the window is terminating"));
+            }
+            // 关闭决定已经生效：标记终止，在节点与 owner 仍存活时交付一次
+            // WindowClosed，提交收尾，然后才释放节点、owner 与原生资源。
+            with_state(|state| {
+                state.terminating_windows.insert(window.key);
+            });
+            let failures =
+                self.deliver_window_fact(TreeSlot::Window(window.key), WindowFactKind::Closed);
+            self.record_fact_failures(failures);
             let tree = with_state(|state| {
                 state
                     .modal_cache
@@ -1632,6 +1658,8 @@ impl Runtime {
             with_state(|state| {
                 state.cancel_window(window.key, window.activation);
                 state.release_pointer_tree(TreeSlot::Window(window.key));
+                // 通知与结构已经收尾；同一目录键之后的打开是新 activation。
+                state.terminating_windows.remove(window.key);
             });
             self.release_nodes(&mut nodes);
             let last_tree = with_state(|state| {

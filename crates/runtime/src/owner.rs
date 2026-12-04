@@ -5,11 +5,15 @@
 //! [`Owner`]，走 [`signal_in`]/[`memo_in`] 或 [`MountCx`]。失败返回
 //! [`CreationError`]，而不是 assert panic。
 
+use std::cell::RefCell;
 use std::fmt;
 use std::marker::PhantomData;
+use std::rc::Rc;
 
 use crate::context::Phase;
+use crate::runtime::facts::OpenObservation;
 use crate::signal::{Memo, ReactiveValue, Signal, memo_in, signal_in};
+use zenui_view::Read;
 
 /// 创建拒绝词汇定义位于 `zenui-view`；这里保持 `crate::owner::CreationError` 路径。
 pub use zenui_view::CreationError;
@@ -135,6 +139,43 @@ impl<'a> MountCx<'a> {
             return Err(CreationError::WrongRuntime);
         }
         Ok(state.clock.clone())
+    }
+
+    /// 登记一个受控打开来源的提交观察。
+    ///
+    /// 组件只把外部 `Read<bool>` 与一个适配器回调交给 runtime；观察在挂载
+    /// 树提交后由 runtime 的只读阶段求值，并在独立 Event turn 调用回调。
+    /// 首个成功值（包括 `false`）与之后的有效变化各交付一次；读取失败保持
+    /// 上一个成功值并报告 fault。回调不能在设置阶段直接读取或改写状态机。
+    ///
+    /// 登记属于当前挂载树与 owner：结构 staging 失败、owner 释放、窗口
+    /// 关闭或根树卸载都会移除它。返回的句柄可以在之后请求一次重新观察，
+    /// 但不会延长登记寿命。
+    ///
+    /// # Errors
+    ///
+    /// 没有安装 runtime、owner 属于另一个 runtime、没有正在挂载的树或
+    /// owner 已释放时返回 [`CreationError`]。
+    pub fn observe_open(
+        &self,
+        read: Read<bool>,
+        callback: impl FnMut(bool) + 'static,
+    ) -> Result<OpenObservation, CreationError> {
+        let state = crate::context::current_state().ok_or(CreationError::NoRuntime)?;
+        if state.borrow().id != self.owner.runtime_id() {
+            return Err(CreationError::WrongRuntime);
+        }
+        let callback: Rc<RefCell<dyn FnMut(bool)>> = Rc::new(RefCell::new(callback));
+        let (tree, id) =
+            state
+                .borrow_mut()
+                .register_open_observation(self.owner.slot(), read, callback)?;
+        Ok(OpenObservation::new(
+            self.owner.runtime_id(),
+            tree,
+            id,
+            Rc::clone(&state),
+        ))
     }
 
     /// 在 owner 上登记一个截止来源。

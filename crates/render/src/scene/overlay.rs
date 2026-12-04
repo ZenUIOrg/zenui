@@ -357,13 +357,65 @@ fn clamp_along(desired: f32, start: f32, extent: f32, half: f32) -> f32 {
     }
 }
 
+/// 一个已解析锚点：放置使用未裁剪矩形，可见性使用同一帧的有效裁剪。
+#[derive(Clone, Copy, Debug)]
+pub(super) struct AnchorGeometry {
+    pub(super) rect: Rect,
+    pub(super) visible: bool,
+}
+
+/// 已提交场景对一个元素锚点的可见性读数。
+///
+/// 只回答锚点是否仍在自己的有效裁剪内；paint transform、透明度、阴影、
+/// 其它窗口遮挡与同窗口更高层覆盖都不参与。宿主用它构造锚点事实，并据此
+/// 区分几何不可见、被关闭 overlay 子树隐藏与身份不存在。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AnchorVisibility {
+    /// 至少一部分锚点落在有效裁剪内。
+    Visible,
+    /// 锚点存在，但被 viewport 或祖先裁剪完全裁掉。
+    Clipped,
+    /// 锚点仍在已提交快照中，但位于关闭的 overlay 子树里；本帧未布局/绘制。
+    Hidden,
+    /// 场景里没有这个元素身份。
+    Missing,
+}
+
+impl AnchorVisibility {
+    /// 事实使用的布尔读数；`Visible` 为真，其余为假。
+    pub const fn is_visible(self) -> bool {
+        matches!(self, Self::Visible)
+    }
+}
+
+/// 锚点在有效裁剪内是否可见。
+///
+/// 正尺寸轴要求正长度交集；零尺寸轴按点落在非空裁剪内判断。部分可见即为
+/// 可见；裁剪为空时不可见。放置仍使用未裁剪锚点矩形，可见性只回答事实。
+pub(super) fn anchor_visible(rect: Rect, clip: Rect) -> bool {
+    if clip.width <= 0.0 || clip.height <= 0.0 {
+        return false;
+    }
+    let x_visible = if rect.width > 0.0 {
+        rect.x < clip.right() && rect.right() > clip.x
+    } else {
+        rect.x >= clip.x && rect.x <= clip.right()
+    };
+    let y_visible = if rect.height > 0.0 {
+        rect.y < clip.bottom() && rect.bottom() > clip.y
+    } else {
+        rect.y >= clip.y && rect.y <= clip.bottom()
+    };
+    x_visible && y_visible
+}
+
 /// 两阶段放置：先测量 intrinsics 尺寸，再按边、翻转、shift 与 clamp 解析。
 ///
 /// `measure` 以可选的最大宽高重新测量 overlay 内容；场景实现把限制写入
 /// overlay 根的 Taffy `max_size` 并重排。返回最终矩形与解析结果。
 pub(super) fn place(
     spec: &OverlaySpec,
-    anchor: Option<Rect>,
+    anchor: Option<AnchorGeometry>,
     viewport: Viewport,
     mut measure: impl FnMut(Option<f32>, Option<f32>) -> Result<(f32, f32), SceneError>,
 ) -> Result<(Rect, ResolvedPlacement), SceneError> {
@@ -398,8 +450,9 @@ pub(super) fn place(
         ));
     };
 
-    let viewport_rect = Rect::new(0.0, 0.0, width, height);
-    let anchor_visible = rect_visible(anchor, viewport_rect);
+    let geometry = anchor;
+    let anchor = geometry.rect;
+    let anchor_visible = geometry.visible;
     let (mut content_width, mut content_height) = if ignore {
         measure(None, None)?
     } else {
@@ -543,12 +596,4 @@ fn transform_origin(side: PlacementSide, align: PlacementAlign, width: f32, heig
         PlacementSide::Right => Point::new(0.0, y),
         PlacementSide::Left => Point::new(width, y),
     }
-}
-
-/// 锚点是否与 viewport 相交；零尺寸锚点也按边界包含处理。
-fn rect_visible(rect: Rect, viewport: Rect) -> bool {
-    rect.x <= viewport.right()
-        && rect.right() >= viewport.x
-        && rect.y <= viewport.bottom()
-        && rect.bottom() >= viewport.y
 }

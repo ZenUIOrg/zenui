@@ -13,9 +13,10 @@ use zenui_runtime::{
 use zenui_style::vocabulary::{AttrKey, Role};
 use zenui_style::{Color, StyleDeclaration, em, parse_class_literal, token::ColorToken};
 use zenui_view::{
-    PlanNode, keyed_attr, on_blur, on_click0, on_focus, on_keydown, on_keydown_bubble,
-    on_pointer_down, semantic_label, semantic_relation, semantic_role, semantic_state,
-    style_background, style_width, styled_element, styled_element_with_ref,
+    PlanNode, WindowClosedEvent, WindowHiddenEvent, keyed_attr, on_blur, on_click0, on_focus,
+    on_keydown, on_keydown_bubble, on_pointer_down, on_window_closed, on_window_hidden,
+    semantic_label, semantic_relation, semantic_role, semantic_state, style_background,
+    style_width, styled_element, styled_element_with_ref,
 };
 
 use super::DialogController;
@@ -104,6 +105,15 @@ pub(crate) fn mount_dialog(
         semantic_role(role),
         semantic_state(AttrKey::Modal, Read::Static(true)),
         semantic_relation(AttrKey::LabelledBy, title_ref),
+        // 窗口框架是始终挂载的稳定根；窗口事实不依赖面板当前是否打开。
+        on_window_hidden({
+            let controller = controller.clone();
+            move |_event: &mut WindowHiddenEvent| controller.window_hidden()
+        }),
+        on_window_closed({
+            let controller = controller.clone();
+            move |_event: &mut WindowClosedEvent| controller.window_closed()
+        }),
         on_keydown({
             let controller = controller.clone();
             move |event: &mut KeyEvent| {

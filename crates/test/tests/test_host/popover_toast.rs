@@ -802,27 +802,47 @@ fn hovering_a_toast_pauses_its_timer_and_releasing_resumes_the_remainder() {
 }
 
 #[test]
-fn hiding_the_window_suppresses_the_toast_timer_until_it_is_shown() {
+fn hiding_the_window_closes_live_toasts_and_cancels_their_timers() {
     let (mut app, queue) = toast_app(3, ToastPlacement::BottomRight);
     let window = app.show("main").expect("show");
     let mut win = app.window(window).expect("view");
     win.click("Push").expect("push");
+    assert_eq!(queue.len(), 1);
 
     win.hide().expect("hide the window");
-    assert!(win.set_time(Duration::from_secs(10)));
-    win.tick().expect("tick while hidden");
+    // 窗口隐藏事实关闭可见 lane、丢弃排队项并取消计时器；显示后旧计时器
+    // 不会把已经关闭的 toast 重新带回。
     assert_eq!(
         queue.len(),
-        1,
-        "a hidden window does not run its toast deadlines"
+        0,
+        "a hidden window closes its live toasts instead of suspending them"
     );
-    assert!(!queue.is_empty());
+    assert!(win.set_time(Duration::from_secs(10)));
+    win.tick().expect("tick while hidden");
+    assert_eq!(queue.len(), 0, "the canceled timer must not revive a toast");
 
     win.show().expect("show the window again");
     win.tick().expect("tick after showing");
     assert!(
         queue.is_empty(),
-        "the overdue toast expires once the window is visible"
+        "showing the window does not restore lifecycle-closed toasts"
+    );
+}
+
+#[test]
+fn closing_the_window_drops_visible_and_queued_toasts() {
+    let (mut app, queue) = toast_app(1, ToastPlacement::BottomRight);
+    let window = app.show("main").expect("show");
+    let mut win = app.window(window).expect("view");
+    win.click("Push").expect("push");
+    win.click("Push other").expect("queue another");
+    assert_eq!(queue.len(), 2, "one visible and one queued toast");
+    assert!(!queue.is_empty());
+
+    win.close_now().expect("close the window");
+    assert!(
+        queue.is_empty(),
+        "WindowClosed reaches the toast lane before the tree is released"
     );
 }
 

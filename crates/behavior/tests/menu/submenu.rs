@@ -95,6 +95,56 @@ fn escape_closes_from_the_deepest_level_to_the_root() {
 }
 
 #[test]
+fn an_anchor_fact_closes_only_the_submenus_at_or_below_the_reported_path() {
+    let (behavior, state) = start(MenuConfig::new(), nested());
+    let out = open_export(&behavior, &state);
+
+    let out = apply(
+        &behavior,
+        &out.state,
+        MenuEvent::CloseSubmenuPath { path: vec![0, 2] },
+    );
+    assert_eq!(out.state.path(), &[0], "only Export closes");
+    assert!(out.state.is_open(), "the root menu stays open");
+    assert_eq!(out.commands, vec![Command::Close("export-sub")]);
+
+    let mut out = apply(
+        &behavior,
+        &out.state,
+        MenuEvent::CloseSubmenuPath { path: vec![0, 2] },
+    );
+    assert!(!out.changed, "a path that is no longer open is stale");
+    assert!(out.commands.is_empty());
+
+    out = apply(
+        &behavior,
+        &out.state,
+        MenuEvent::CloseSubmenuPath { path: vec![] },
+    );
+    assert_eq!(out.state.path(), &[]);
+    assert!(out.state.is_open(), "closing all submenus keeps the root");
+    assert_eq!(out.commands, vec![Command::Close("file-sub")]);
+}
+
+#[test]
+fn an_empty_submenu_path_keeps_the_root_menu_and_closes_deepest_first() {
+    let (behavior, state) = start(MenuConfig::new(), nested());
+    let out = open_export(&behavior, &state);
+    let out = apply(
+        &behavior,
+        &out.state,
+        MenuEvent::CloseSubmenuPath { path: vec![] },
+    );
+    assert!(out.state.is_open());
+    assert!(out.state.path().is_empty());
+    assert_eq!(
+        out.commands,
+        vec![Command::Close("export-sub"), Command::Close("file-sub")],
+        "the root menu is not a submenu and is not closed by this fact"
+    );
+}
+
+#[test]
 fn closing_the_root_with_nested_submenus_closes_deepest_first() {
     let (behavior, state) = start(MenuConfig::new(), nested());
     let out = open_export(&behavior, &state);

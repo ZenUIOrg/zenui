@@ -5,7 +5,7 @@
 //! 行为事件，把行为/弹层命令落到元素引用与业务回调，以及在事件边界收敛
 //! 受控值。它不渲染、不读取几何，也不合成第二套关闭路径。
 
-use std::cell::{Cell, RefCell};
+use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::rc::{Rc, Weak};
 
@@ -20,8 +20,8 @@ use zenui_behavior::popup::{
 };
 use zenui_behavior::roving::RovingDirection;
 use zenui_runtime::{
-    ChangeEvent, ClickEvent, ElementRef, FocusEvent, Key, KeyEvent, MountError, PointerEvent, Read,
-    Signal, element_ref, mount_cx, signal,
+    ChangeEvent, ClickEvent, ElementRef, FocusEvent, Key, KeyEvent, MountError, OpenObservation,
+    PointerEvent, Read, Signal, element_ref, mount_cx, signal,
 };
 
 use super::entry::{MenuEntry, MenuGroup};
@@ -380,7 +380,7 @@ pub(crate) struct MenuInner {
     on_open_change: Option<MenuOpenChange>,
     on_dismiss: Option<MenuDismiss>,
     popup: Option<PopupWiring>,
-    suppress_reopen: Cell<bool>,
+    observation: RefCell<Option<OpenObservation>>,
 }
 
 /// 菜单句柄：把宿主拥有的 dismiss 路由与查询接到已挂载实例。
@@ -553,7 +553,7 @@ pub(crate) fn mount_menu(
         on_open_change: None,
         on_dismiss: options.on_dismiss.clone(),
         popup: None,
-        suppress_reopen: Cell::new(false),
+        observation: RefCell::new(None),
     });
     handle.wire(&inner);
     Ok(inner)
@@ -625,11 +625,22 @@ pub(crate) fn mount_dropdown(
             stack: RefCell::new(stack),
             id,
         }),
-        suppress_reopen: Cell::new(false),
+        observation: RefCell::new(None),
     });
     handle.wire(&inner);
     if initial_open {
-        inner.sync_popup(true);
+        // 初始打开是挂载声明而不是用户意图；受控弹层在初始状态没有失效
+        // 记忆，一次同步即可建立根层。
+        inner.sync_menu_open(true);
+    }
+    if let Some(signal) = inner.open.controlled() {
+        let weak = Rc::downgrade(&inner);
+        let observation = cx.observe_open(Read::from(signal), move |open| {
+            if let Some(inner) = weak.upgrade() {
+                inner.observed_source(open);
+            }
+        })?;
+        *inner.observation.borrow_mut() = Some(observation);
     }
     Ok(inner)
 }
@@ -637,6 +648,11 @@ pub(crate) fn mount_dropdown(
 impl MenuInner {
     pub(crate) fn trigger(&self) -> Option<ElementRef> {
         self.trigger
+    }
+
+    /// 是否有根 popup；裸 Menu 只渲染宿主 overlay 内的面板。
+    pub(crate) const fn has_root_popup(&self) -> bool {
+        self.popup.is_some()
     }
 
     fn state(&self) -> Option<MenuState<MenuId>> {
@@ -737,15 +753,28 @@ impl MenuInner {
             return;
         };
         let desired = signal.get();
-        if self.suppress_reopen.get() {
-            if !desired {
-                self.suppress_reopen.set(false);
-            }
-            return;
+        self.sync_menu_open(desired);
+    }
+
+    fn observed_source(&self, open: bool) {
+        self.sync_menu_open(open);
+    }
+
+    fn request_observation(&self) {
+        if let Ok(slot) = self.observation.try_borrow()
+            && let Some(observation) = slot.as_ref()
+        {
+            observation.request();
         }
-        if desired != self.is_open() {
-            self.apply_open(desired);
+    }
+
+    /// 用根弹层的有效状态收敛菜单行为；返回最终打开值。
+    fn sync_menu_open(&self, desired: bool) -> bool {
+        let effective = self.sync_popup(desired);
+        if effective != self.is_open() {
+            self.apply_menu_open(effective);
         }
+        effective
     }
 
     fn sync_checked(&self) {
@@ -761,38 +790,50 @@ impl MenuInner {
 
     /// 提交或提案一次打开值；受控模式先通知父级再按 signal 收敛。
     pub(crate) fn request_open(&self, open: bool) {
-        if open {
-            self.suppress_reopen.set(false);
-        }
         if let Some(handler) = &self.on_open_change {
             handler.call(open);
+        }
+        let controlled = self.open.controlled().is_some();
+        if open && let Some(popup) = &self.popup {
+            // 记录失效后的新意图；最终值仍由受控 signal 或本地值决定。
+            let id = popup.id;
+            popup
+                .stack
+                .borrow_mut()
+                .apply(PopupEvent::NoteOpenIntent { id });
         }
         let desired = match self.open.controlled() {
             Some(signal) => signal.get(),
             None => open,
         };
-        self.apply_open(desired);
+        self.sync_menu_open(desired);
+        if controlled {
+            self.request_observation();
+        }
     }
 
-    fn apply_open(&self, open: bool) {
+    /// 只更新菜单行为状态；根弹层的开合与失效记忆由 `sync_menu_open` 管理。
+    fn apply_menu_open(&self, open: bool) {
         if open != self.is_open() {
             self.dispatch_raw(MenuEvent::SetOpen(open));
             if open {
                 self.sync_checked();
             }
         }
-        self.sync_popup(open);
     }
 
-    fn sync_popup(&self, open: bool) {
+    /// 同步根弹层并返回它的有效打开值；窗口框架/裸菜单没有弹层时直接取
+    /// 期望值。
+    fn sync_popup(&self, open: bool) -> bool {
         let Some(popup) = &self.popup else {
-            return;
+            return open;
         };
         let update = popup
             .stack
             .borrow_mut()
-            .apply(PopupEvent::SetOpen { id: popup.id, open });
+            .apply(PopupEvent::SyncOpen { id: popup.id, open });
         self.apply_popup(update, false);
+        popup.stack.borrow().is_open(popup.id)
     }
 
     fn dismiss(&self, event: PopupEvent) {
@@ -801,6 +842,62 @@ impl MenuInner {
         };
         let update = popup.stack.borrow_mut().apply(event);
         self.apply_popup(update, true);
+    }
+
+    /// 窗口隐藏/关闭：有根弹层时交给弹层栈关闭根菜单；裸 Menu 只收束
+    /// 自身子菜单与瞬态，不改变宿主容器决定的内联可见性。
+    pub(crate) fn window_hidden(&self) {
+        if self.popup.is_some() {
+            self.dismiss(PopupEvent::WindowHidden);
+        } else {
+            self.collapse_submenus();
+        }
+    }
+
+    pub(crate) fn window_closed(&self) {
+        if self.popup.is_some() {
+            self.dismiss(PopupEvent::WindowClosed);
+        } else {
+            self.collapse_submenus();
+        }
+    }
+
+    fn collapse_submenus(&self) {
+        if !self.snapshot.borrow().path.is_empty() {
+            self.dispatch_raw(MenuEvent::CloseSubmenuPath { path: Vec::new() });
+        }
+    }
+
+    pub(crate) fn handle_anchor_visibility(&self, visible: bool) {
+        self.anchor_visibility(visible);
+    }
+
+    pub(crate) fn handle_anchor_lost(&self) {
+        if let Some(popup) = &self.popup {
+            let update = popup
+                .stack
+                .borrow_mut()
+                .apply(PopupEvent::AnchorLost { id: popup.id });
+            self.apply_popup(update, true);
+        }
+    }
+
+    /// 子菜单锚点不可见：关闭该层及后代，保持父层。
+    pub(crate) fn submenu_anchor_visibility(&self, id: MenuId, visible: bool) {
+        if visible {
+            return;
+        }
+        let path = self.slots.get(id).map(|slot| slot.path.clone());
+        if let Some(path) = path {
+            self.dispatch_raw(MenuEvent::CloseSubmenuPath { path });
+        }
+    }
+
+    pub(crate) fn submenu_anchor_lost(&self, id: MenuId) {
+        let path = self.slots.get(id).map(|slot| slot.path.clone());
+        if let Some(path) = path {
+            self.dispatch_raw(MenuEvent::CloseSubmenuPath { path });
+        }
     }
 
     fn anchor_visibility(&self, visible: bool) {
@@ -848,9 +945,6 @@ impl MenuInner {
                 | DismissReason::AnchorLost
                 | DismissReason::AnchorHidden
         );
-        if lifecycle {
-            self.suppress_reopen.set(true);
-        }
         if let Some(handler) = &self.on_open_change {
             handler.call(false);
         }
@@ -859,11 +953,12 @@ impl MenuInner {
             None => false,
         };
         if lifecycle || !desired {
-            self.apply_open(false);
+            self.apply_menu_open(false);
         } else {
             // 受控父级拒绝关闭：同一 gesture 内重新提交打开，并把焦点带回
             // 活动项；弹层的 Escape 还焦点命令已经执行。
-            self.apply_open(true);
+            self.sync_popup(true);
+            self.apply_menu_open(true);
             self.focus_active();
         }
     }

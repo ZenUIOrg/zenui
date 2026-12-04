@@ -54,10 +54,12 @@ use zenui_presentation::{
     SnapshotSemantics, SnapshotText, SnapshotValue, TextEditState,
 };
 use zenui_view::{
-    Attr, AttrValue, BlurEvent, ChangeEvent, ChildrenFactory, ClickEvent, Code, CompositionEvent,
-    CompositionPhase, ErasedRowView, ErasedStore, Event, FocusCause, FocusEvent, ForDriver,
-    ForRows, HandlerError, HandlerOutcome, InlineStyle, InputEvent, Key, KeyEvent, MountError,
-    MountPlan, MountResult, PlanNode, ReadFault, ReadValue, SemanticsValue, StyleSlot, SubmitEvent,
+    AnchorLostEvent, AnchorVisibilityEvent, Attr, AttrValue, BlurEvent, ChangeEvent,
+    ChildrenFactory, ClickEvent, Code, CompositionEvent, CompositionPhase, ElementRefId,
+    ErasedRowView, ErasedStore, Event, FactTree, FocusCause, FocusEvent, ForDriver, ForRows,
+    HandlerError, HandlerOutcome, InlineStyle, InputEvent, Key, KeyEvent, MountError, MountPlan,
+    MountResult, PlanNode, Read, ReadFault, ReadValue, SemanticsValue, StyleSlot, SubmitEvent,
+    WindowClosedEvent, WindowHiddenEvent,
 };
 
 /// 事件来源、目标与修饰键定义位于 `zenui-view`；这里保持 `crate::runtime::*` 路径。
@@ -74,6 +76,8 @@ mod context_menu;
 mod diagnostics;
 mod element_query;
 mod element_ref;
+pub(crate) mod facts;
+pub use self::facts::FactFailure;
 mod focus;
 mod focus_scope;
 mod gesture;
@@ -493,6 +497,8 @@ pub(crate) enum Resource {
     Node(NodeRef),
     /// 组件截止来源登记槽位与代际；释放后旧句柄与已冻结工作都失效。
     Deadline(u32, u64),
+    /// 受控打开来源的提交观察；挂载失败或 owner 释放时移除。
+    Observation(TreeSlot, u64),
 }
 
 /// 窗口根 keydown 处理器；调用时从 state 克隆 Rc，避免持有 State 借用。
@@ -591,6 +597,44 @@ static NEXT_RUNTIME: AtomicU32 = AtomicU32::new(1);
 pub(crate) enum TreeSlot {
     Root,
     Window(&'static str),
+}
+
+/// 一个登记了锚点事实的元素。
+///
+/// 关系修订只在目标真正改变时推进；`last_delivered` 与 `last_scene` 是
+/// runtime 的去重权威：同一关系同一值的重复场景不重复派发，旧场景序号
+/// 不覆盖新读数。关系从有到无只产生一次 `AnchorLost`。
+#[derive(Clone, Copy)]
+pub(crate) struct AnchorReceiver {
+    pub(crate) element: NodeRef,
+    pub(crate) anchor_ref: ElementRefId,
+    /// 最近一次解析出的锚点；关系失效后保留最后目标，供 `AnchorLost` 载荷。
+    pub(crate) anchor: Option<NodeRef>,
+    pub(crate) revision: u64,
+    /// 是否曾经解析出锚点；从未绑定的引用不产生 `AnchorLost`。
+    pub(crate) ever_bound: bool,
+    /// 当前关系是否已失效。
+    pub(crate) lost: bool,
+    pub(crate) lost_delivered: bool,
+    /// 最后一次实际派发的 `(关系修订, 可见性)`。
+    pub(crate) last_delivered: Option<(u64, bool)>,
+    /// 已接纳的最高场景发布序号。
+    pub(crate) last_scene: u64,
+}
+
+/// 一个受控打开来源的提交观察登记。
+///
+/// `read` 在原值阶段求值；成功值只有在变化或显式请求时才交付。读取失败保留
+/// 上一个成功值并报告 fault，不把失败当成 `false`。
+pub(crate) struct OpenObservationEntry {
+    pub(crate) id: u64,
+    pub(crate) owner: u32,
+    pub(crate) read: Read<bool>,
+    pub(crate) last: Option<bool>,
+    pub(crate) fault: Option<ReadFault>,
+    /// 下一次结算必须交付，即使值与上次相同（显式意图或 `sync()` 请求）。
+    pub(crate) dirty: bool,
+    pub(crate) callback: Rc<RefCell<dyn FnMut(bool)>>,
 }
 
 /// 一棵已提交界面，以及它拥有的 Owner、焦点与结算前序。
@@ -852,6 +896,29 @@ pub(crate) struct State {
     /// 每棵树按已提交 revision 缓存的模态作用域根；焦点遍历、inert 与
     /// 作用域同步读同一份结果。
     modal_cache: RefCell<BTreeMap<TreeSlot, ModalRootCache>>,
+    /// 登记了锚点事实的元素，按树保存；关系目标与去重游标属于这里的条目。
+    ///
+    /// 只有挂载成功才登记，元素卸载或 owner 释放时移除；宿主读到的订阅
+    /// 描述不会包含已经卸载的根。
+    pub(crate) anchor_receivers: BTreeMap<TreeSlot, Vec<AnchorReceiver>>,
+    /// 登记了窗口隐藏/最终关闭事实的元素槽位，按树保存。
+    ///
+    /// 槽位只在所属元素存活期间有效；卸载时从所有树移除，槽位复用不会让
+    /// 旧订阅命中新元素。
+    pub(crate) window_receivers: BTreeMap<TreeSlot, Vec<NodeRef>>,
+    /// headless 根树的挂载代际；根树重新挂载时推进，旧事实不命中新根。
+    pub(crate) root_generation: u64,
+    /// 关系修订分配器；建立、解绑或改向关系时递增且不复用。
+    pub(crate) next_relation_revision: u64,
+    /// 受控打开来源的提交观察登记，按树保存；由独立观察 turn 交付。
+    pub(crate) observations: BTreeMap<TreeSlot, Vec<OpenObservationEntry>>,
+    /// 观察登记标识分配器；注销后旧句柄不命中新登记。
+    pub(crate) next_observation: u64,
+    /// 关闭决定已生效、正在交付最终关闭事实的窗口键。
+    ///
+    /// 终止阶段拒绝新的直接 show/hide/close 重入，也不创建任务或恢复焦点；
+    /// 通知完成后窗口才释放。
+    pub(crate) terminating_windows: BTreeSet<&'static str>,
     /// 统一指针状态：hover 路径、捕获、按压序列与 click 合成设置。
     pub(crate) pointer: pointer::PointerState,
     /// memo 依赖条目；槽位只保存 24-bit 列表句柄，条目在这里连续存放。
@@ -1127,6 +1194,12 @@ pub enum RuntimeDiagnostic {
     /// 宿主聚合查询产生它；tick 中来源的同类失效进入 [`TurnReport::errors`]
     /// 的 [`TurnError::Schedule`]，不重复记入诊断。
     DeadlineFault(DeadlineFault),
+    /// 一个窗口生命周期事实接收槽失败（返回 `Err`、panic）或该批事实 turn
+    /// 的 flush 失败。
+    ///
+    /// 隐藏/最终关闭本身已经生效，其他独立接收者继续收到同一事实；这是一条
+    /// 可恢复诊断，宿主继续消息循环。
+    FactDeliveryFailed(FactFailure),
 }
 
 /// 一条待交付的开发诊断及其产生时的窗口归属。
@@ -1596,6 +1669,10 @@ enum EventKind {
     Wheel,
     WheelCapture,
     WheelBubble,
+    AnchorVisibility,
+    AnchorLost,
+    WindowHidden,
+    WindowClosed,
 }
 
 enum FindTarget {

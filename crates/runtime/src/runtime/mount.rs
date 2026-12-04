@@ -896,6 +896,8 @@ impl Runtime {
                 return Err(State::context_error(fault));
             }
             with_state(|state| {
+                // 每次成功挂载产生新根代际；旧根的事实不能命中新实例。
+                state.root_generation = state.root_generation.saturating_add(1);
                 state.put_tree(
                     TreeSlot::Root,
                     MountedTree {
@@ -1117,6 +1119,19 @@ impl Runtime {
                         }
                         _ => {}
                     }
+                }
+                // 锚点事实槽只服务声明了元素 anchor 关系的锚定 overlay 根；
+                // 窗口框架、虚拟锚点与普通元素不静默忽略而是显式拒绝。
+                let anchor_slot = super::facts::anchor_fact_slot(&event_kinds);
+                let window_slot = event_kinds
+                    .iter()
+                    .any(|kind| matches!(kind, EventKind::WindowHidden | EventKind::WindowClosed));
+                let anchor_ref = super::facts::anchor_relation_ref(&plan);
+                if let Some((slot, reason)) =
+                    anchor_slot.and_then(|slot| super::facts::anchor_fact_slot_reason(&plan, slot))
+                {
+                    with_state(|state| state.dispose_owner(owner));
+                    return Err(MountError::FactSlot { slot, reason });
                 }
                 // 引用在展开子节点前校验：失效、跨 runtime 或绑定数超限的
                 // 引用让整次挂载失败，而不是绑定到一个永远不会生效的槽。
@@ -1400,6 +1415,15 @@ impl Runtime {
                             active_descendant_dynamic: false,
                         },
                     );
+                    let fact_tree = state.building_tree.unwrap_or(TreeSlot::Root);
+                    if anchor_slot.is_some()
+                        && let Some(reference) = anchor_ref
+                    {
+                        state.register_anchor_receiver(fact_tree, element_node, reference);
+                    }
+                    if window_slot {
+                        state.register_window_receiver(fact_tree, element_node);
+                    }
                     // 只在挂载时记录一次；每次挂载都新建节点，刷新不会重新
                     // 发射，按值去重只是防御性措施。
                     if event_kinds.contains(&EventKind::Input)

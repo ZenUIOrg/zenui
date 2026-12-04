@@ -19,7 +19,7 @@ use zenui_behavior::roving::{RovingAxis, RovingBehavior, RovingConfig, RovingEve
 use zenui_behavior::selection::{SelectionItem, SelectionMode, SelectionModel};
 use zenui_runtime::{
     ChangeEvent, ClickEvent, ElementRef, InputEvent, Key, KeyEvent, Memo, MountError, MountResult,
-    Read, Signal, Typeahead, element_ref, memo, mount_cx, signal,
+    OpenObservation, Read, Signal, Typeahead, element_ref, memo, mount_cx, signal,
 };
 
 use super::options::{
@@ -290,8 +290,11 @@ struct PaletteCore {
     options: CommandPaletteOptions,
     /// 非受控模式的本地打开信号；受控模式为 `None`。
     open_signal: Option<Signal<bool>>,
-    /// 绑定到视图的打开读源；受控模式直接读取外部 signal/memo。
-    open_read: Read<bool>,
+    /// 视图绑定使用的唯一有效打开投影。
+    view_open: Signal<bool>,
+    /// 受控来源的原始读源。
+    source_read: Read<bool>,
+    observation: Option<OpenObservation>,
     /// 查询文本的权威 signal；受控模式是父级 signal。
     query_signal: Signal<String>,
     query_controlled: bool,
@@ -307,13 +310,17 @@ impl CommandPaletteController {
     /// 当前没有挂载上下文或创建本地 signal 被拒绝时返回挂载错误。
     pub fn new(options: CommandPaletteOptions) -> MountResult<Self> {
         let cx = mount_cx()?;
-        let (open_signal, open_read) = match &options.open {
+        let (open_signal, source_read) = match &options.open {
             CommandPaletteOpen::Uncontrolled(initial) => {
                 let signal = cx.signal(*initial)?;
                 (Some(signal), Read::from(signal))
             }
             CommandPaletteOpen::Controlled(signal) => (None, Read::from(*signal)),
             CommandPaletteOpen::Computed(memo) => (None, Read::from(*memo)),
+        };
+        let view_open = match open_signal {
+            Some(signal) => signal,
+            None => cx.signal(source_read.clone().read_once().unwrap_or(false))?,
         };
         let (query_signal, query_controlled) = match &options.query {
             super::options::CommandPaletteQuery::Uncontrolled(initial) => {
@@ -343,22 +350,36 @@ impl CommandPaletteController {
         let id = stack
             .register(config)
             .map_err(|_| MountError::Component("CommandPalette"))?;
+        let controlled = ownership == PopupOwnership::Controlled;
         let mut core = PaletteCore {
             stack,
             id,
             options,
             open_signal,
-            open_read,
+            view_open,
+            source_read,
+            observation: None,
             query_signal,
             query_controlled,
             initializing: true,
         };
         core.commit_initial_open();
         core.initializing = false;
-        Ok(Self {
-            core: Rc::new(RefCell::new(core)),
-            query_signal,
-        })
+        let core = Rc::new(RefCell::new(core));
+        if controlled {
+            let weak = Rc::downgrade(&core);
+            let read = core.borrow().source_read.clone();
+            let observation = cx.observe_open(read, move |open| {
+                if let Some(core) = weak.upgrade()
+                    && let Ok(mut core) = core.try_borrow_mut()
+                {
+                    let id = core.id;
+                    core.dispatch(PopupEvent::SyncOpen { id, open });
+                }
+            })?;
+            core.borrow_mut().observation = Some(observation);
+        }
+        Ok(Self { core, query_signal })
     }
 
     /// 当前打开状态；受控模式读取外部来源。
@@ -369,6 +390,12 @@ impl CommandPaletteController {
     /// 打开；受控模式只产生提案。
     pub fn open(&self) {
         self.with_core(|core| {
+            if core.open_signal.is_none() {
+                let id = core.id;
+                core.dispatch(PopupEvent::RequestOpen { id });
+                core.request_observation();
+                return;
+            }
             core.sync_from_source();
             if core.stack.is_open(core.id) {
                 return;
@@ -381,6 +408,14 @@ impl CommandPaletteController {
     /// 关闭；受控模式只产生提案。关闭原因记为 `Explicit`。
     pub fn close(&self) {
         self.with_core(|core| {
+            if core.open_signal.is_none() {
+                if core.stack.is_open(core.id) {
+                    let id = core.id;
+                    core.dispatch(PopupEvent::RequestClose { id });
+                }
+                core.request_observation();
+                return;
+            }
             core.sync_from_source();
             if !core.stack.is_open(core.id) {
                 return;
@@ -390,9 +425,9 @@ impl CommandPaletteController {
         });
     }
 
-    /// 把弹层栈收敛到当前受控来源；外部写入 signal 后调用。
+    /// 请求重新观察受控来源；不直接用未提交读数覆写状态机。
     pub fn sync(&self) {
-        self.with_core(PaletteCore::sync_from_source);
+        self.with_core(PaletteCore::request_observation);
     }
 
     /// 背板按下；`outside_press_dismiss(false)` 时是静默无操作。
@@ -449,7 +484,7 @@ impl CommandPaletteController {
     pub(crate) fn open_read(&self) -> Read<bool> {
         self.core
             .try_borrow()
-            .map(|core| core.open_read.clone())
+            .map(|core| Read::from(core.view_open))
             .unwrap_or(Read::Static(false))
     }
 
@@ -506,21 +541,19 @@ impl std::fmt::Debug for CommandPaletteController {
 
 impl PaletteCore {
     fn is_open(&self) -> bool {
-        if self.open_signal.is_some() {
-            // 非受控模式的弹层栈是打开状态的权威；本地 signal 只服务视图
-            // 绑定，写入被阶段检查拒绝时不能改写状态事实。
-            return self.stack.is_open(self.id);
+        self.stack.is_open(self.id)
+    }
+
+    fn request_observation(&mut self) {
+        if let Some(observation) = &self.observation {
+            observation.request();
         }
-        self.open_read
-            .clone()
-            .read_once()
-            .unwrap_or_else(|_| self.stack.is_open(self.id))
     }
 
     /// 首帧打开状态与弹层栈对齐：声明初始打开的控制器先提交一次
     /// `SetOpen(true)`，Escape、背板与焦点作用域因此从第一帧起就有效。
     fn commit_initial_open(&mut self) {
-        let Ok(desired) = self.open_read.clone().read_once() else {
+        let Ok(desired) = self.source_read.clone().read_once() else {
             return;
         };
         if !desired || self.stack.is_open(self.id) {
@@ -534,21 +567,12 @@ impl PaletteCore {
         if self.open_signal.is_some() {
             return;
         }
-        let Ok(desired) = self.open_read.clone().read_once() else {
+        let Ok(desired) = self.source_read.clone().read_once() else {
             // 读源失效时保留弹层栈的已提交状态，不把故障当作关闭意图。
             return;
         };
-        if self.stack.is_open(self.id) == desired {
-            if desired {
-                // 父级重新断言打开时撤销尚未同步的关闭提案；否则被拒绝的
-                // 提案会让之后同原因的用户意图不再回调父级。
-                let id = self.id;
-                self.dispatch(PopupEvent::SetOpen { id, open: true });
-            }
-            return;
-        }
         let id = self.id;
-        self.dispatch(PopupEvent::SetOpen { id, open: desired });
+        self.dispatch(PopupEvent::SyncOpen { id, open: desired });
     }
 
     /// 打开提交后重置查询：非受控写本地 signal，受控只提议空文本。
@@ -592,11 +616,9 @@ impl PaletteCore {
             return;
         }
         let (_, changes) = update.into_parts();
-        if let Some(signal) = self.open_signal {
-            let open = self.stack.is_open(self.id);
-            if signal.get() != open {
-                signal.set(open);
-            }
+        let open = self.stack.is_open(self.id);
+        if self.view_open.get() != open {
+            self.view_open.set(open);
         }
         let mut needs_sync = false;
         for change in changes {
@@ -620,10 +642,12 @@ impl PaletteCore {
                 PopupChange::OpenRequested { .. } => {
                     self.notify_change(true);
                     needs_sync = true;
+                    self.request_observation();
                 }
                 PopupChange::DismissRequested { .. } => {
                     self.notify_change(false);
                     needs_sync = true;
+                    self.request_observation();
                 }
                 _ => {}
             }

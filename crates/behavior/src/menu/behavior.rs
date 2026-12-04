@@ -520,6 +520,26 @@ impl<T: Clone + 'static> MenuBehavior<T> {
         Transition::to(state.unwrap_or(next)).with_commands(closes)
     }
 
+    /// 关闭一个仍打开的子菜单层及其后代，保持它的父层。
+    ///
+    /// 只接受当前打开路径的前缀；内容代际变化后旧下标路径不再命中新项。
+    fn close_submenu_path(&self, state: &MenuState<T>, path: &[usize]) -> MenuTransition<T> {
+        if state.path.len() < path.len()
+            || !state.path.starts_with(path)
+            || !self.interactive(state)
+            || (path.is_empty() && state.path.is_empty())
+        {
+            return Transition::stay();
+        }
+        let keep = path.len().saturating_sub(1);
+        let (next, commands) = self.close_to_depth(state, keep);
+        if commands.is_empty() {
+            Transition::stay()
+        } else {
+            Transition::to(next).with_commands(commands)
+        }
+    }
+
     fn close_submenu(&self, state: &MenuState<T>) -> MenuTransition<T> {
         let Some(&parent_index) = state.path.last() else {
             return Transition::stay();
@@ -747,6 +767,7 @@ impl<T: Clone + 'static> Behavior for MenuBehavior<T> {
             MenuEvent::Hover { path } => self.hover(state, path),
             MenuEvent::ActivatePath { path } => self.activate_path(state, path),
             MenuEvent::FocusLost => self.focus_lost(state),
+            MenuEvent::CloseSubmenuPath { path } => self.close_submenu_path(state, &path),
             MenuEvent::SetOpen(open) => self.set_open(state, open),
             MenuEvent::SetChecked { path, checked } => self.set_checked(state, path, checked),
             MenuEvent::ItemsChanged(items) => self.items_changed(state, items),

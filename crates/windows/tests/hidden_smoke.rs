@@ -27,6 +27,9 @@ use zenui_behavior::kernel::{BehaviorHost, BehaviorKey, Command, HostClock};
 use zenui_behavior::popup::{FocusRestore, PopupConfig, PopupEvent, PopupStack, PopupUpdate};
 use zenui_macro::{component, view};
 use zenui_runtime::prelude::*;
+use zenui_ui::{
+    Popover, PopoverController, PopoverOpen, PopoverOptions, ScrollView, ScrollViewOptions,
+};
 
 use zenui_render::{DecorationKind, FontAsset, Point, SceneElement, TextAssets, Visual};
 use zenui_test_support::COLOR_EMOJI_COLR;
@@ -190,6 +193,115 @@ fn open_popup_host() -> Host {
     Host::open(runtime, HostConfig::hidden()).expect("open the popup probe host")
 }
 
+/// 真实受控 Popover + 滚动容器：锚点事实与窗口事实走同一条组件路径。
+///
+/// 父级像真实应用一样接受打开提案；`closes` 统计父级观察到的关闭。
+#[component]
+fn FactPopoverProbe(closes: Rc<Cell<u32>>) -> MountResult<MountPlan> {
+    let open = signal(false);
+    let count = Rc::clone(&closes);
+    let controller = PopoverController::new(
+        PopoverOptions::default()
+            .open(PopoverOpen::Controlled(open))
+            .on_open_change(move |is_open: bool| {
+                if is_open {
+                    open.set(true);
+                } else {
+                    count.set(count.get().saturating_add(1));
+                }
+            }),
+    )?;
+    view! {
+        <view class="w-full h-full">
+            <ScrollView
+                label="Scroller"
+                options={ScrollViewOptions::default().max_height(px(120.0))}
+            >
+                <view style:height={once(px(20.0))} />
+                <Popover
+                    label="Settings"
+                    trigger_label="Open settings"
+                    controller={controller}
+                    trigger={|| view! { <text>"Open settings"</text> }}
+                >
+                    <text aria:label="Panel body">"Panel body"</text>
+                </Popover>
+                <view style:height={once(px(400.0))} />
+            </ScrollView>
+        </view>
+    }
+}
+
+fn open_fact_popover_host(closes: Rc<Cell<u32>>) -> Host {
+    let mut runtime = zenui::Runtime::new();
+    runtime
+        .declare_windows(|catalog| {
+            catalog.window(
+                zenui::WindowSpec::new(MAIN).primary().sized(320, 240),
+                move |_| {
+                    let closes = Rc::clone(&closes);
+                    view! { <FactPopoverProbe closes={closes} /> }
+                },
+            )?;
+            Ok(())
+        })
+        .expect("declare the fact popover probe window");
+    let mut host = Host::open(runtime, HostConfig::hidden()).expect("open the fact popover host");
+    host.render().expect("render the fact popover probe");
+    host
+}
+
+/// 可滚动的窗口根 + 真实受控 Popover：验证滚动默认动作之后的事实重绘。
+#[component]
+fn RootFactPopoverProbe(closes: Rc<Cell<u32>>) -> MountResult<MountPlan> {
+    let open = signal(false);
+    let count = Rc::clone(&closes);
+    let controller = PopoverController::new(
+        PopoverOptions::default()
+            .open(PopoverOpen::Controlled(open))
+            .on_open_change(move |is_open: bool| {
+                if is_open {
+                    open.set(true);
+                } else {
+                    count.set(count.get().saturating_add(1));
+                }
+            }),
+    )?;
+    view! {
+        <view style:height={once(px(600.0))}>
+            <view style:height={once(px(20.0))} />
+            <Popover
+                label="Settings"
+                trigger_label="Open settings"
+                controller={controller}
+                trigger={|| view! { <text>"Open settings"</text> }}
+            >
+                <text aria:label="Panel body">"Panel body"</text>
+            </Popover>
+            <view style:height={once(px(500.0))} />
+        </view>
+    }
+}
+
+fn open_root_fact_popover_host(closes: Rc<Cell<u32>>) -> Host {
+    let mut runtime = zenui::Runtime::new();
+    runtime
+        .declare_windows(|catalog| {
+            catalog.window(
+                zenui::WindowSpec::new(MAIN).primary().sized(320, 240),
+                move |_| {
+                    let closes = Rc::clone(&closes);
+                    view! { <RootFactPopoverProbe closes={closes} /> }
+                },
+            )?;
+            Ok(())
+        })
+        .expect("declare the root fact popover window");
+    let mut host = Host::open(runtime, HostConfig::hidden()).expect("open the root fact host");
+    host.render().expect("render the root fact probe");
+    host
+}
+
 fn pointer_lparam(point: Point, scale: f32) -> LPARAM {
     let x = (point.x * scale).round() as i16;
     let y = (point.y * scale).round() as i16;
@@ -215,6 +327,14 @@ fn post_up(host: &Host, point: Point, scale: f32) {
 
 fn post_move(host: &Host, point: Point, scale: f32) {
     post_pointer(host, WM_MOUSEMOVE, point, scale);
+}
+
+fn post_null(host: &Host) {
+    let hwnd = host.hwnd(MAIN).expect("a live window");
+    // 安全：HWND 由 Host 持有，消息只排队，不跨线程解引用。
+    unsafe {
+        PostMessageW(Some(hwnd), 0, WPARAM(0), LPARAM(0)).expect("post WM_NULL");
+    }
 }
 
 fn post_focus_lost(host: &Host) {
@@ -3936,6 +4056,135 @@ fn a_popup_opens_on_a_pointer_click_and_escape_restores_focus() {
         focused_id(&host),
         Some(trigger),
         "Escape dismisses the popup and restores focus to the trigger"
+    );
+}
+
+#[test]
+fn a_committed_scene_closes_a_popover_whose_anchor_scrolls_out_of_its_clip() {
+    let closes = Rc::new(Cell::new(0_u32));
+    let mut host = open_fact_popover_host(Rc::clone(&closes));
+    let (_, point, scale) = center_of(&host, |element| {
+        matches!(element.visual(), Visual::Button { .. })
+    });
+    post_click(&host, point, scale);
+    pump_until(&mut host, popup_visible);
+    assert_eq!(closes.get(), 0, "opening is not a lifecycle close");
+
+    let (scroller, scroll_point, scale) = {
+        let scroller = host
+            .presentation(MAIN)
+            .expect("a committed snapshot")
+            .find_label("Scroller")
+            .expect("the scroll viewport")
+            .id();
+        let scene = host.scene(MAIN).expect("a rendered scene");
+        let rect = scene
+            .node(scroller)
+            .expect("the scroll viewport geometry")
+            .rect();
+        (
+            scroller,
+            Point::new(rect.right() - 8.0, rect.bottom() - 8.0),
+            scene.viewport().scale(),
+        )
+    };
+    for _ in 0..3 {
+        post_wheel_at(&host, scroll_point, scale, -120);
+    }
+    host.pump().expect("scroll the anchor out of its clip");
+    let offset = host
+        .scene(MAIN)
+        .and_then(|scene| scene.scroll_container(Some(scroller)))
+        .map(|container| container.offset().y())
+        .unwrap_or(0);
+    assert!(
+        offset > 40,
+        "the wheel moved the anchor above the scroll clip: offset {offset}"
+    );
+
+    // 第一次绘制提交旧帧并交回锚点事实；事实处理器关闭面板后只请求下一次
+    // 重绘，第二次绘制才呈现关闭结果。
+    host.render().expect("commit the anchor fact");
+    host.render().expect("present the closed overlay");
+    assert!(
+        !popup_visible(&host),
+        "the committed scene closed the popover through AnchorHidden"
+    );
+    assert_eq!(
+        closes.get(),
+        1,
+        "the lifecycle close reached the real Popover controller once"
+    );
+
+    host.render().expect("render after the close");
+    assert_eq!(closes.get(), 1, "later commits do not replay the fact");
+}
+
+#[test]
+fn a_window_root_wheel_scroll_rebuilds_the_scene_after_anchor_facts() {
+    let closes = Rc::new(Cell::new(0_u32));
+    let mut host = open_root_fact_popover_host(Rc::clone(&closes));
+    let (_, point, scale) = center_of(&host, |element| {
+        matches!(element.visual(), Visual::Button { .. })
+    });
+    post_click(&host, point, scale);
+    pump_until(&mut host, popup_visible);
+    assert_eq!(closes.get(), 0, "opening is not a lifecycle close");
+
+    for _ in 0..12 {
+        post_wheel(&host, -120);
+        host.pump().expect("wheel the window root");
+    }
+    // 隐藏窗口没有系统 WM_PAINT；宿主的下一条普通消息驱动事实后的重建。
+    post_null(&host);
+    host.pump().expect("settle the fact feedback");
+    pump_until(&mut host, |host| !popup_visible(host));
+    assert_eq!(
+        closes.get(),
+        1,
+        "the scroll default schedules the follow-up frame that closes the popover"
+    );
+}
+
+#[test]
+fn hiding_and_closing_the_window_close_a_real_popover_before_release() {
+    let closes = Rc::new(Cell::new(0_u32));
+    let mut host = open_fact_popover_host(Rc::clone(&closes));
+    let open_popover = |host: &mut Host| {
+        let (_, point, scale) = center_of(host, |element| {
+            matches!(element.visual(), Visual::Button { .. })
+        });
+        post_click(host, point, scale);
+        pump_until(host, popup_visible);
+    };
+
+    open_popover(&mut host);
+    host.hide(MAIN).expect("hide the window");
+    assert_eq!(
+        closes.get(),
+        1,
+        "WindowHidden closed the popover while its nodes were alive"
+    );
+
+    host.show(MAIN).expect("show the window");
+    host.render().expect("render after showing");
+    assert!(
+        !popup_visible(&host),
+        "showing the window does not revive the hidden-close result"
+    );
+    assert_eq!(closes.get(), 1, "show does not replay WindowHidden");
+
+    open_popover(&mut host);
+    assert_eq!(closes.get(), 1, "reopening is not a lifecycle close");
+    host.close(MAIN).expect("close the window");
+    assert_eq!(
+        closes.get(),
+        2,
+        "WindowClosed reached the popover before the tree was released"
+    );
+    assert!(
+        host.hwnd(MAIN).is_none(),
+        "the native window is gone after the final close"
     );
 }
 

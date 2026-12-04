@@ -398,6 +398,20 @@ impl Motion {
         self.ticker.advance(delta);
     }
 
+    /// 丢弃 overlay 进入/退出记录与保留帧。
+    ///
+    /// 窗口隐藏或最终关闭后不会再有动画帧唤醒：继续保留退出记录会让重新
+    /// 显示的第一帧画出已经逻辑关闭的子树，保留的进入状态也会从旧进度继续。
+    /// 下一次构建按首次构建处理，直接呈现最终状态。
+    pub(super) fn clear_overlay_lifecycle(&mut self) {
+        self.entering.clear();
+        self.exits.clear();
+        self.retention.clear();
+        self.current_roots.clear();
+        self.slide_offsets.clear();
+        self.seen_build = false;
+    }
+
     /// 开始一次构建：根据上一帧的 open overlay 根决定进入/退出。
     ///
     /// 首帧不产生进入动画：已经打开的界面直接呈现最终状态。退出动画只覆盖

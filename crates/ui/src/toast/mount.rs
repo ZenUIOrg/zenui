@@ -18,9 +18,10 @@ use zenui_runtime::{
 use zenui_style::vocabulary::{AttrKey, Role};
 use zenui_style::{Color, StyleDeclaration, em, parse_class_literal, token::ColorToken};
 use zenui_view::{
-    BlurEvent, PlanNode, attr, keyed_attr, on_blur, on_click0, on_focus, on_pointer_enter,
-    on_pointer_leave, semantic_label, semantic_relation, semantic_role, show, style_background,
-    style_width, styled_element, styled_element_with_ref,
+    BlurEvent, PlanNode, WindowClosedEvent, WindowHiddenEvent, attr, keyed_attr, on_blur,
+    on_click0, on_focus, on_pointer_enter, on_pointer_leave, on_window_closed, on_window_hidden,
+    semantic_label, semantic_relation, semantic_role, show, style_background, style_width,
+    styled_element, styled_element_with_ref,
 };
 
 use super::ToastQueue;
@@ -81,10 +82,18 @@ pub fn ToastHost(controller: ToastQueue) -> MountResult<MountPlan> {
     let options = controller.options();
     let anchor_ref = element_ref();
     let mut nodes = Vec::with_capacity(2);
+    // 窗口事实挂在始终存活的角位宿主上：可见 lane、排队项与计时器都由
+    // 同一个队列收束，不把 Toast 注册成 popup。
+    let hidden_queue = controller.clone();
+    let closed_queue = controller.clone();
     nodes.push(styled_element_with_ref(
         "view",
         anchor_ref,
-        vec![semantic_role(Role::Spacer)],
+        vec![
+            semantic_role(Role::Spacer),
+            on_window_hidden(move |_event: &mut WindowHiddenEvent| hidden_queue.window_hidden()),
+            on_window_closed(move |_event: &mut WindowClosedEvent| closed_queue.window_closed()),
+        ],
         anchor_styles(options.placement_value()),
         Vec::new(),
         Vec::new(),

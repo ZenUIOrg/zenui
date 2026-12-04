@@ -14,8 +14,8 @@ use zenui_behavior::popup::{
     PopupStack, PopupUpdate,
 };
 use zenui_runtime::{
-    ChangeEvent, ClickEvent, ElementRef, Key, KeyEvent, MountError, Read, Signal, element_ref,
-    signal,
+    ChangeEvent, ClickEvent, ElementRef, Key, KeyEvent, MountError, OpenObservation, Read, Signal,
+    element_ref, mount_cx, signal,
 };
 use zenui_view::Modifiers;
 
@@ -42,7 +42,7 @@ pub(crate) struct SelectInner {
     open_source: SelectOpen,
     pub(crate) open: Signal<bool>,
     open_snapshot: Cell<bool>,
-    suppress_reopen: Cell<bool>,
+    observation: RefCell<Option<OpenObservation>>,
     on_open_change: Option<SelectOpenChange>,
     close_on_select: bool,
     pub(crate) clearable: bool,
@@ -118,6 +118,14 @@ impl SelectHandle {
         self.with(|inner| inner.dispatch(PopupEvent::WindowClosed, true));
     }
 
+    /// 已绑定锚点关系失效；由 runtime 事实交付。
+    pub fn anchor_lost(&self) {
+        self.with(|inner| {
+            let id = inner.id;
+            inner.dispatch(PopupEvent::AnchorLost { id }, true);
+        });
+    }
+
     /// 已提交的选择键，按选择顺序。
     pub fn selected_keys(&self) -> Vec<String> {
         self.with(|inner| inner.list.selected_keys())
@@ -182,7 +190,7 @@ pub(crate) fn mount(
         open_source: options.open,
         open,
         open_snapshot,
-        suppress_reopen: Cell::new(false),
+        observation: RefCell::new(None),
         on_open_change: options.on_open_change,
         close_on_select,
         clearable: options.clearable,
@@ -195,7 +203,23 @@ pub(crate) fn mount(
     if initial_open {
         inner.dispatch_set_open(true);
     }
+    if let Some(source) = options_controlled_read(&inner) {
+        let cx = mount_cx()?;
+        let weak = Rc::downgrade(&inner);
+        let observation = cx.observe_open(source, move |open| {
+            if let Some(inner) = weak.upgrade() {
+                inner.observed_source(open);
+            }
+        })?;
+        // 登记句柄只在请求重新观察时使用；弱引用回调不延长实例寿命。
+        inner.set_observation(observation);
+    }
     Ok(inner)
+}
+
+/// 受控打开来源的只读副本；非受控模式返回 `None`。
+fn options_controlled_read(inner: &SelectInner) -> Option<Read<bool>> {
+    inner.open_source.controlled().map(Read::from)
 }
 
 /// 支撑身份或几何已经失效的关闭原因；它们强制关闭且不等待父级同步。
@@ -247,6 +271,24 @@ impl SelectInner {
         self.trigger
     }
 
+    pub(crate) fn window_hidden(&self) {
+        self.dispatch(PopupEvent::WindowHidden, true);
+    }
+
+    pub(crate) fn window_closed(&self) {
+        self.dispatch(PopupEvent::WindowClosed, true);
+    }
+
+    pub(crate) fn handle_anchor_visibility(&self, visible: bool) {
+        let id = self.id;
+        self.dispatch(PopupEvent::AnchorVisibility { id, visible }, true);
+    }
+
+    pub(crate) fn handle_anchor_lost(&self) {
+        let id = self.id;
+        self.dispatch(PopupEvent::AnchorLost { id }, true);
+    }
+
     pub(crate) fn is_open(&self) -> bool {
         self.open_snapshot.get()
     }
@@ -255,6 +297,26 @@ impl SelectInner {
         if let Some(handler) = &self.on_open_change {
             handler.call(open);
         }
+    }
+
+    fn set_observation(&self, observation: OpenObservation) {
+        // 控制器共享一份状态；观察句柄只在这里登记一次。
+        if let Ok(mut slot) = self.observation.try_borrow_mut() {
+            *slot = Some(observation);
+        }
+    }
+
+    fn request_observation(&self) {
+        if let Ok(slot) = self.observation.try_borrow()
+            && let Some(observation) = slot.as_ref()
+        {
+            observation.request();
+        }
+    }
+
+    fn observed_source(&self, open: bool) {
+        let id = self.id;
+        self.dispatch(PopupEvent::SyncOpen { id, open }, false);
     }
 
     pub(crate) fn dispatch(&self, event: PopupEvent, notify: bool) {
@@ -291,9 +353,6 @@ impl SelectInner {
                 }
                 PopupChange::Closed { reason, .. } => {
                     let lifecycle = lifecycle_close(reason);
-                    if lifecycle {
-                        self.suppress_reopen.set(true);
-                    }
                     if notify && (self.open_source.controlled().is_none() || lifecycle) {
                         self.notify_change(false);
                     }
@@ -301,46 +360,45 @@ impl SelectInner {
                 PopupChange::OpenRequested { .. } => {
                     self.notify_change(true);
                     self.sync_open();
+                    self.request_observation();
                 }
                 PopupChange::DismissRequested { .. } => {
                     self.notify_change(false);
                     self.sync_open();
+                    self.request_observation();
                 }
                 _ => {}
             }
         }
     }
 
-    /// 把受控打开来源收敛到弹层栈；生命周期关闭后直到父级写回 `false`
-    /// 才允许再次打开。
+    /// 把受控打开来源的观察值收敛到弹层栈。
+    ///
+    /// 生命周期关闭后的旧 `true` 由弹层栈的失效记忆拒绝，不由适配器维护
+    /// 第二份 suppress 状态。
     fn sync_open(&self) {
         let Some(signal) = self.open_source.controlled() else {
             return;
         };
         let desired = signal.get();
-        if self.suppress_reopen.get() {
-            if !desired {
-                self.suppress_reopen.set(false);
-            }
-            return;
-        }
-        if desired != self.is_open() {
-            self.dispatch_set_open(desired);
-        }
+        let id = self.id;
+        self.dispatch(PopupEvent::SyncOpen { id, open: desired }, false);
     }
 
     pub(crate) fn request_open(&self, open: bool) {
-        if open {
-            self.suppress_reopen.set(false);
-        }
-        // 受控打开请求在收敛前先提案。若父级仍持有旧的 true，`sync_open`
-        // 会直接以 SetOpen 重开；这条提案保证父级仍收到每一次显式请求。
-        if open && !self.is_open() && self.open_source.controlled().is_some() {
-            self.notify_change(true);
-            self.sync_open();
+        let controlled = self.open_source.controlled().is_some();
+        if controlled {
+            // 显式意图先进入状态机（记录失效后的重开资格），再请求观察
+            // 最终受控值；等值意图也会让父级收到一次提案回调。
+            let id = self.id;
+            if open {
+                self.dispatch(PopupEvent::RequestOpen { id }, false);
+            } else if self.is_open() {
+                self.dispatch(PopupEvent::RequestClose { id }, false);
+            }
+            self.request_observation();
             return;
         }
-        self.sync_open();
         if open == self.is_open() {
             return;
         }

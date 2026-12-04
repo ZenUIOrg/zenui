@@ -63,6 +63,11 @@ pub(super) struct Stacking {
     overlay_roots: HashSet<NodeId>,
     pending: Vec<PendingOverlay>,
     units: Vec<LiftedRoot>,
+    /// 关闭的 `overlay` 子树里的全部元素身份。
+    ///
+    /// 这些元素仍在已提交快照里，但本帧不参与布局与绘制；锚点事实据此把
+    /// “存在但被关闭子树隐藏”和“节点身份不存在”区分开。
+    hidden: HashSet<NodeId>,
 }
 
 impl Stacking {
@@ -85,6 +90,7 @@ impl Stacking {
                 overlay_roots,
                 pending: Vec::new(),
                 units: Vec::new(),
+                hidden: HashSet::new(),
             });
         }
         let logical_order: HashMap<NodeId, u64> = snapshot
@@ -93,6 +99,7 @@ impl Stacking {
             .map(|(index, element)| (element.id(), index as u64))
             .collect();
         let mut units = Vec::new();
+        let mut hidden = HashSet::new();
         for root in snapshot.roots() {
             if let SnapshotNode::Element(element) = root {
                 collect(
@@ -103,6 +110,7 @@ impl Stacking {
                     layout,
                     &logical_order,
                     &mut units,
+                    &mut hidden,
                 )?;
             }
         }
@@ -111,7 +119,13 @@ impl Stacking {
             overlay_roots,
             pending: Vec::new(),
             units,
+            hidden,
         })
+    }
+
+    /// 关闭的 overlay 子树里的元素身份；事实取样用它区分隐藏与不存在。
+    pub(super) fn take_hidden(&mut self) -> HashSet<NodeId> {
+        std::mem::take(&mut self.hidden)
     }
 
     /// 元素是否是环境标记的 overlay 根；发射页面内容时据此推迟子树。
@@ -184,10 +198,12 @@ fn collect(
     layout: &RetainedLayout,
     logical_order: &HashMap<NodeId, u64>,
     out: &mut Vec<LiftedRoot>,
+    hidden: &mut HashSet<NodeId>,
 ) -> Result<(), SceneError> {
     if element.tag() == "overlay" {
         let open = ancestors_open && OverlaySpec::open_of(element)?;
         if !open {
+            collect_hidden(element, hidden);
             return Ok(());
         }
         let node = layout
@@ -206,6 +222,7 @@ fn collect(
                     layout,
                     logical_order,
                     &mut children,
+                    hidden,
                 )?;
             }
         }
@@ -235,6 +252,7 @@ fn collect(
                     layout,
                     logical_order,
                     &mut children,
+                    hidden,
                 )?;
             }
         }
@@ -257,10 +275,21 @@ fn collect(
                 layout,
                 logical_order,
                 out,
+                hidden,
             )?;
         }
     }
     Ok(())
+}
+
+/// 收集一个关闭 overlay 子树里的全部元素身份（含根）。
+fn collect_hidden(element: &zenui_presentation::SnapshotElement, hidden: &mut HashSet<NodeId>) {
+    hidden.insert(element.id());
+    for child in element.children() {
+        if let SnapshotNode::Element(child) = child {
+            collect_hidden(child, hidden);
+        }
+    }
 }
 
 fn sort_units(

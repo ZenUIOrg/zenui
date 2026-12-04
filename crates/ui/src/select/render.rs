@@ -11,9 +11,10 @@ use zenui_runtime::{MountPlan, Read, memo};
 use zenui_style::vocabulary::{AttrKey, Role};
 use zenui_style::{StyleDeclaration, parse_class_literal};
 use zenui_view::{
-    PlanNode, attr, keyed_attr, on_change, on_click, on_focus, on_keydown, semantic_label,
-    semantic_relation, semantic_role, semantic_state, show, styled_element,
-    styled_element_with_ref,
+    AnchorLostEvent, AnchorVisibilityEvent, PlanNode, WindowClosedEvent, WindowHiddenEvent, attr,
+    keyed_attr, on_anchor_lost, on_anchor_visibility, on_change, on_click, on_focus, on_keydown,
+    on_window_closed, on_window_hidden, semantic_label, semantic_relation, semantic_role,
+    semantic_state, show, styled_element, styled_element_with_ref,
 };
 
 use super::controller::SelectInner;
@@ -86,6 +87,14 @@ fn trigger(inner: &Rc<SelectInner>, label: Read<String>, placeholder: Read<Strin
         on_focus({
             let inner = Rc::clone(inner);
             move |event: &mut zenui_view::FocusEvent| inner.trigger_focus(event)
+        }),
+        on_window_hidden({
+            let inner = Rc::clone(inner);
+            move |_event: &mut WindowHiddenEvent| inner.window_hidden()
+        }),
+        on_window_closed({
+            let inner = Rc::clone(inner);
+            move |_event: &mut WindowClosedEvent| inner.window_closed()
         }),
     ];
     if let Some(character) = inner.access_key {
@@ -175,6 +184,14 @@ fn overlay(inner: &Rc<SelectInner>) -> PlanNode {
     ));
     attrs.push(attr("offset", "4"));
     attrs.push(keyed_attr("open", AttrKey::Open, Read::from(inner.open)));
+    attrs.push(on_anchor_visibility({
+        let inner = Rc::clone(inner);
+        move |event: &mut AnchorVisibilityEvent| inner.handle_anchor_visibility(event.visible())
+    }));
+    attrs.push(on_anchor_lost({
+        let inner = Rc::clone(inner);
+        move |_event: &mut AnchorLostEvent| inner.handle_anchor_lost()
+    }));
     styled_element_with_ref(
         "overlay",
         inner.panel,

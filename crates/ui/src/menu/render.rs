@@ -10,9 +10,11 @@ use zenui_runtime::{MountPlan, Read, memo};
 use zenui_style::vocabulary::{AttrKey, Role};
 use zenui_style::{Color, Length, StyleDeclaration, parse_class_literal, token::ColorToken};
 use zenui_view::{
-    PlanNode, attr, keyed_attr, on_change, on_click, on_focus, on_keydown, on_pointer_enter,
-    semantic_label, semantic_relation, semantic_role, semantic_state, semantic_text, show,
-    style_background, style_height, styled_element, styled_element_with_ref,
+    AnchorLostEvent, AnchorVisibilityEvent, PlanNode, WindowClosedEvent, WindowHiddenEvent, attr,
+    keyed_attr, on_anchor_lost, on_anchor_visibility, on_change, on_click, on_focus, on_keydown,
+    on_pointer_enter, on_window_closed, on_window_hidden, semantic_label, semantic_relation,
+    semantic_role, semantic_state, semantic_text, show, style_background, style_height,
+    styled_element, styled_element_with_ref,
 };
 
 use super::controller::{MenuInner, RenderEntry, SlotKind};
@@ -23,6 +25,18 @@ pub(crate) fn root_panel(inner: &std::rc::Rc<MenuInner>) -> PlanNode {
     let mut attrs = vec![semantic_role(Role::Menu)];
     if let Some(label) = &inner.label {
         attrs.push(semantic_label(label.clone()));
+    }
+    if !inner.has_root_popup() {
+        // 裸 Menu 没有根 popup：窗口事实只收束自身子菜单与瞬态，根的内联
+        // 可见性仍由包含它的宿主 overlay 决定。
+        let hidden = std::rc::Rc::clone(inner);
+        let closed = std::rc::Rc::clone(inner);
+        attrs.push(on_window_hidden(move |_event: &mut WindowHiddenEvent| {
+            hidden.window_hidden();
+        }));
+        attrs.push(on_window_closed(move |_event: &mut WindowClosedEvent| {
+            closed.window_closed();
+        }));
     }
     styled_element_with_ref(
         "view",
@@ -63,6 +77,14 @@ pub(crate) fn dropdown(
             let inner = std::rc::Rc::clone(inner);
             move |event: &mut zenui_view::KeyEvent| inner.trigger_key(event)
         }),
+        on_window_hidden({
+            let inner = std::rc::Rc::clone(inner);
+            move |_event: &mut WindowHiddenEvent| inner.window_hidden()
+        }),
+        on_window_closed({
+            let inner = std::rc::Rc::clone(inner);
+            move |_event: &mut WindowClosedEvent| inner.window_closed()
+        }),
     ];
     if let Some(key) = options.trigger_access_key {
         attrs.push(keyed_attr(
@@ -92,6 +114,16 @@ pub(crate) fn dropdown(
             attr("align", "start"),
             attr("offset", "4"),
             keyed_attr("open", AttrKey::Open, open),
+            on_anchor_visibility({
+                let inner = std::rc::Rc::clone(inner);
+                move |event: &mut AnchorVisibilityEvent| {
+                    inner.handle_anchor_visibility(event.visible());
+                }
+            }),
+            on_anchor_lost({
+                let inner = std::rc::Rc::clone(inner);
+                move |_event: &mut AnchorLostEvent| inner.handle_anchor_lost()
+            }),
         ],
         OVERLAY_STYLES.as_slice(),
         Vec::new(),
@@ -276,6 +308,16 @@ fn submenu_overlay(inner: &std::rc::Rc<MenuInner>, id: usize, expanded: Read<boo
             attr("align", "start"),
             attr("offset", "4"),
             keyed_attr("open", AttrKey::Open, expanded),
+            on_anchor_visibility({
+                let inner = std::rc::Rc::clone(inner);
+                move |event: &mut AnchorVisibilityEvent| {
+                    inner.submenu_anchor_visibility(id, event.visible());
+                }
+            }),
+            on_anchor_lost({
+                let inner = std::rc::Rc::clone(inner);
+                move |_event: &mut AnchorLostEvent| inner.submenu_anchor_lost(id)
+            }),
         ],
         OVERLAY_STYLES.as_slice(),
         Vec::new(),

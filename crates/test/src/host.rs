@@ -67,6 +67,22 @@ impl TestHost {
         Self::default()
     }
 
+    /// 丢弃一棵树的场景、无障碍投影与 overlay 退出记录。
+    ///
+    /// 隐藏窗口不再调度帧；保留旧场景会让事实取样或重新显示看到已经逻辑
+    /// 关闭的子树。下一次读取按当前已提交快照完整重建。
+    pub(crate) fn clear_tree_visuals(&mut self, id: TreeId) {
+        if let Some(state) = self.trees.get_mut(&id) {
+            state.scene = None;
+            state.scene_key = None;
+            state.a11y = None;
+            state.a11y_key = None;
+            if let Some(cache) = state.scene_cache.as_mut() {
+                cache.clear_overlay_animations();
+            }
+        }
+    }
+
     /// 内存剪贴板。
     pub fn clipboard(&self) -> &MemoryClipboard {
         &self.clipboard

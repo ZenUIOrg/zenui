@@ -1123,6 +1123,10 @@ fn lower_attribute(attribute: &NodeAttribute, root: &syn::Path) -> syn::Result<T
             "pinchmove" => quote! { on_pinch_move },
             "pinchend" => quote! { on_pinch_end },
             "pinchcancel" => quote! { on_pinch_cancel },
+            "anchorvisibility" => quote! { on_anchor_visibility },
+            "anchorlost" => quote! { on_anchor_lost },
+            "windowhidden" => quote! { on_window_hidden },
+            "windowclosed" => quote! { on_window_closed },
             // 指针与滚轮构造器名由事件名机械派生：`pointerdown` →
             // `on_pointer_down`，`wheel_capture` → `on_wheel_capture`。
             other if other.starts_with("pointer") => {
@@ -1537,6 +1541,10 @@ fn event_payload(event: &str, root: &syn::Path) -> TokenStream {
         | "pinchmove" | "pinchend" | "pinchcancel" => {
             quote! { #root::view::GestureEvent }
         }
+        "anchorvisibility" => quote! { #root::view::AnchorVisibilityEvent },
+        "anchorlost" => quote! { #root::view::AnchorLostEvent },
+        "windowhidden" => quote! { #root::view::WindowHiddenEvent },
+        "windowclosed" => quote! { #root::view::WindowClosedEvent },
         event if event.starts_with("pointer") => quote! { #root::view::PointerEvent },
         event if event.starts_with("wheel") => quote! { #root::view::WheelEvent },
         other => unreachable!("every supported event has a payload: {other}"),

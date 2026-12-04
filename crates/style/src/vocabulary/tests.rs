@@ -169,6 +169,10 @@ const CURRENT_EVENTS: &[&str] = &[
     "wheel",
     "wheel_capture",
     "wheel_bubble",
+    "anchorvisibility",
+    "anchorlost",
+    "windowhidden",
+    "windowclosed",
 ];
 
 fn names_of<T: Copy>(entries: &'static [VocabularyEntry<T>]) -> Vec<&'static str> {

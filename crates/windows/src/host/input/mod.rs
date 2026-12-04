@@ -8,7 +8,7 @@
 use super::*;
 
 use crate::host::accessibility::commit_scene;
-use crate::host::gpu::PendingScene;
+use crate::host::gpu::{PendingScene, request_repaint};
 use crate::host::ime::{any_composition, focused_input, is_composing};
 
 use zenui_presentation::SnapshotElement;
@@ -35,14 +35,25 @@ impl Host {
         let result = self.apply_row_windows(window, &mut snapshot, pending);
         match result {
             Ok(scene) => {
-                window.snapshot_revision = self
-                    .runtime
-                    .presentation_revision_of(window.ctx)
-                    .unwrap_or(window.snapshot_revision);
-                commit_scene(self, window, &snapshot, scene);
-                window.preserve_press_on_next_rebuild = false;
-                window.last_snapshot = Some(snapshot);
-                Ok(())
+                let facts_changed = commit_scene(self, window, &snapshot, scene);
+                if facts_changed {
+                    // 事实处理器在输入前场景上提交了新状态；渲染路径不能
+                    // 递归重入，只标记更新区域等下一次绘制。刚用的快照已经
+                    // 过期，不能写回缓存并标记成当前 revision。
+                    window.paint_requested = true;
+                    request_repaint(window);
+                    window.preserve_press_on_next_rebuild = false;
+                    window.last_snapshot = None;
+                    Ok(())
+                } else {
+                    window.snapshot_revision = self
+                        .runtime
+                        .presentation_revision_of(window.ctx)
+                        .unwrap_or(window.snapshot_revision);
+                    window.preserve_press_on_next_rebuild = false;
+                    window.last_snapshot = Some(snapshot);
+                    Ok(())
+                }
             }
             Err(error) => {
                 // 失败的批量 turn 可能已经推进过 revision（提交后再回滚）：
