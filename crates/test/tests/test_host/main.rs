@@ -23,6 +23,7 @@ mod slider;
 mod table;
 mod text_fields;
 mod textarea;
+mod tooltip;
 mod tree;
 mod tree_advanced;
 mod window;

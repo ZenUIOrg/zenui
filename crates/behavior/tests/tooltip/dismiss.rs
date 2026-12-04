@@ -66,8 +66,65 @@ fn anchor_hidden_closes_and_visibility_does_not_reopen() {
     );
 
     let shown = tooltip.anchor_visible(true);
-    assert!(shown.commands().is_empty());
-    assert!(!shown.state_changed(), "visibility alone never reopens");
+    assert!(
+        shown.commands().is_empty(),
+        "visibility alone never reopens"
+    );
+    assert!(!tooltip.state().is_open());
+    assert_eq!(
+        tooltip.state().anchor_visible(),
+        Some(true),
+        "the visible fact updates the reopen precondition"
+    );
+}
+
+#[test]
+fn visibility_restored_after_an_anchor_hidden_close_allows_the_next_hover() {
+    let mut tooltip = Harness::tooltip();
+    tooltip.open_after_delay();
+    tooltip.anchor_visible(false);
+    assert!(!tooltip.state().is_open());
+
+    // 可见事实只更新前提；同一次事实不自动重开。
+    tooltip.anchor_visible(true);
+    assert!(!tooltip.state().is_open());
+
+    // 新的悬停意图可以重新打开：popup 的最新事实不再是不可见。
+    tooltip.enter_anchor();
+    tooltip.advance(500);
+    let polled = tooltip.poll();
+    assert_eq!(polled.commands(), &[open(CONTENT)]);
+    assert!(tooltip.state().is_open());
+}
+
+#[test]
+fn anchor_loss_then_a_new_visible_fact_allows_reopen() {
+    let mut tooltip = Harness::tooltip();
+    tooltip.open_after_delay();
+    tooltip.anchor_lost();
+    assert!(!tooltip.state().is_open());
+    assert_eq!(tooltip.last_close(), Some(DismissReason::AnchorLost));
+
+    // 新关系交付一个与丢失前相同的可见事实；它必须解除 AnchorLost 留下的
+    // “不可见”前提，否则之后的悬停永远无法重开。
+    tooltip.anchor_visible(true);
+    assert!(!tooltip.state().is_open());
+    tooltip.enter_anchor();
+    tooltip.advance(500);
+    let polled = tooltip.poll();
+    assert_eq!(polled.commands(), &[open(CONTENT)]);
+    assert!(tooltip.state().is_open());
+}
+
+#[test]
+fn a_hidden_anchor_refuses_new_delayed_opens() {
+    let mut tooltip = Harness::tooltip();
+    tooltip.anchor_visible(false);
+    tooltip.enter_anchor();
+    assert!(!tooltip.state().is_pending_open());
+    assert_eq!(tooltip.timer_count(), 0);
+    tooltip.advance(1_000);
+    assert_eq!(tooltip.poll().fired(), 0);
     assert!(!tooltip.state().is_open());
 }
 

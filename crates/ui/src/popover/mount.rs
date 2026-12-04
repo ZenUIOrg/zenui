@@ -20,15 +20,15 @@ use zenui_style::vocabulary::{AttrKey, Role};
 use zenui_style::{StyleDeclaration, parse_class_literal};
 use zenui_view::{
     AnchorLostEvent, AnchorVisibilityEvent, BlurEvent, PlanNode, WindowClosedEvent,
-    WindowHiddenEvent, attr, child, keyed_attr, on_anchor_lost, on_anchor_visibility, on_blur,
-    on_click0, on_focus, on_keydown, on_keydown_bubble, on_pointer_down, on_pointer_enter,
-    on_pointer_leave, on_window_closed, on_window_hidden, semantic_label, semantic_relation,
-    semantic_role, semantic_state, show, styled_element, styled_element_with_ref,
+    WindowHiddenEvent, child, keyed_attr, on_anchor_lost, on_anchor_visibility, on_blur, on_click0,
+    on_focus, on_keydown, on_keydown_bubble, on_pointer_down, on_pointer_enter, on_pointer_leave,
+    on_window_closed, on_window_hidden, semantic_label, semantic_relation, semantic_role,
+    semantic_state, show, styled_element, styled_element_with_ref,
 };
 
 use super::PopoverController;
 use super::options::PopoverOptions;
-use zenui_style::vocabulary::PlacementSide;
+use crate::overlay_arrow::{arrow_node, uses_absolute_placement};
 
 const TRIGGER_CLASSES: &str = "rounded-sm focus-visible:ring z-overlay";
 const PANEL_CLASSES: &str =
@@ -45,10 +45,6 @@ const OVERLAY_CLASSES: &str = "z-overlay transition-fast";
 // 声明关闭进出场时根不携带过渡，场景据此直接呈现最终状态；与 Sheet 的
 // `transition-none` 变体使用同一条路径。
 const OVERLAY_STILL_CLASSES: &str = "z-overlay transition-none";
-const ARROW_VERTICAL: &str = "w-4 h-4 text-muted self-center";
-const ARROW_LEFT: &str = "absolute top-2 left-2 w-4 h-4 text-muted";
-const ARROW_RIGHT: &str = "absolute top-2 right-2 w-4 h-4 text-muted";
-
 static TRIGGER_STYLES: LazyLock<Vec<StyleDeclaration>> = LazyLock::new(|| parsed(TRIGGER_CLASSES));
 static PANEL_STYLES: LazyLock<Vec<StyleDeclaration>> = LazyLock::new(|| parsed(PANEL_CLASSES));
 static PANEL_MODAL_STYLES: LazyLock<Vec<StyleDeclaration>> =
@@ -61,10 +57,6 @@ static DISMISS_STYLES: LazyLock<Vec<StyleDeclaration>> = LazyLock::new(|| parsed
 static OVERLAY_STYLES: LazyLock<Vec<StyleDeclaration>> = LazyLock::new(|| parsed(OVERLAY_CLASSES));
 static OVERLAY_STILL_STYLES: LazyLock<Vec<StyleDeclaration>> =
     LazyLock::new(|| parsed(OVERLAY_STILL_CLASSES));
-static ARROW_VERTICAL_STYLES: LazyLock<Vec<StyleDeclaration>> =
-    LazyLock::new(|| parsed(ARROW_VERTICAL));
-static ARROW_LEFT_STYLES: LazyLock<Vec<StyleDeclaration>> = LazyLock::new(|| parsed(ARROW_LEFT));
-static ARROW_RIGHT_STYLES: LazyLock<Vec<StyleDeclaration>> = LazyLock::new(|| parsed(ARROW_RIGHT));
 
 fn parsed(classes: &'static str) -> Vec<StyleDeclaration> {
     parse_class_literal(classes).unwrap_or_else(|errors| {
@@ -371,8 +363,7 @@ fn build_panel(
     }
     panel_children.push(child(children));
     let side = options.side_value();
-    let horizontal_arrow =
-        options.has_arrow() && matches!(side, PlacementSide::Left | PlacementSide::Right);
+    let horizontal_arrow = options.has_arrow() && uses_absolute_placement(side);
     let panel_styles = match (options.is_modal(), horizontal_arrow) {
         (true, true) => PANEL_MODAL_ARROW_STYLES.as_slice(),
         (true, false) => PANEL_MODAL_STYLES.as_slice(),
@@ -394,23 +385,4 @@ fn build_panel(
         OVERLAY_STILL_STYLES.as_slice()
     };
     styled_element("overlay", attrs, overlay_styles, Vec::new(), vec![panel])
-}
-
-/// 面板内的方向指示箭头；声明箭头时碰撞策略是 `clamp`，请求边保持稳定。
-fn arrow_node(side: PlacementSide) -> PlanNode {
-    // 放置边是物理边，箭头因此也贴物理边；左右放置的箭头用绝对定位，
-    // RTL 不改变它的物理侧。
-    let (name, styles) = match side {
-        PlacementSide::Bottom => ("chevron-up", ARROW_VERTICAL_STYLES.as_slice()),
-        PlacementSide::Top => ("chevron-down", ARROW_VERTICAL_STYLES.as_slice()),
-        PlacementSide::Right => ("chevron-left", ARROW_LEFT_STYLES.as_slice()),
-        PlacementSide::Left => ("chevron-right", ARROW_RIGHT_STYLES.as_slice()),
-    };
-    styled_element(
-        "icon",
-        vec![attr("name", name)],
-        styles,
-        Vec::new(),
-        Vec::new(),
-    )
 }

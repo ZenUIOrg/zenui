@@ -30,6 +30,7 @@ mod table;
 mod text_fields;
 mod textarea;
 mod time_picker;
+mod tooltip_hover;
 mod tree;
 mod tree_advanced;
 
