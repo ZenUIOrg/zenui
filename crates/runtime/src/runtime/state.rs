@@ -656,6 +656,13 @@ pub(super) fn collect_slot_memo(slot: Option<ReadSlot>, live: &mut BTreeSet<u32>
     }
 }
 
+/// 声明提交语义的按钮：`type="submit"`。
+///
+/// 挂载期与已挂载元素共用这一条判定，避免两处各写一遍。
+pub(super) fn declares_submit(tag: &str, type_attr: Option<&str>) -> bool {
+    tag == "button" && type_attr == Some("submit")
+}
+
 /// 原生控件与显式 focus/blur 处理器决定元素的固有可聚焦性。
 pub(super) fn inherent_focusable(
     state: &State,
@@ -1458,8 +1465,10 @@ impl State {
 
     /// `type="submit"` 的按钮由 click/Enter 默认提交最近 form。
     pub(super) fn is_submit_button(&self, element: usize) -> bool {
-        self.element_tag(element) == "button"
-            && self.element_attr_text(element, "type") == Some("submit")
+        declares_submit(
+            self.element_tag(element),
+            self.element_attr_text(element, "type"),
+        )
     }
 
     /// 元素自己是否挂载了普通 click handler。

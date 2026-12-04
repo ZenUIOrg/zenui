@@ -504,7 +504,9 @@ impl Runtime {
             // 直接原语只接受自身有 click 处理器或节点内建默认的元素；
             // 普通容器需要完整路由，回到 activate_node。
             let handled = with_state(|state| {
-                state.has_click_handler(element) || state.element_tag(element) == "checkbox"
+                state.has_click_handler(element)
+                    || state.element_tag(element) == "checkbox"
+                    || state.is_submit_button(element)
             });
             if !handled {
                 return Err(DispatchError::WrongKind {
@@ -531,12 +533,13 @@ impl Runtime {
                 .run_click_event(element, EventKind::Click, &mut click, &mut report)?
                 .unwrap_or(false);
             // 直接原语只跳过路由，不改变默认动作的门：与路由激活一样，
-            // consume/prevent_default 都阻止节点默认。
+            // consume/prevent_default 都阻止节点默认。提交按钮的内建默认
+            // 同样放行，辅助技术的 Invoke 因此能提交表单。
             let mut nested_finalized = false;
             if !stop && !click.is_consumed() && !click.prevents_default() && report.is_ok() {
                 nested_finalized = self.apply_click_default(
                     element,
-                    false,
+                    true,
                     EventSource::Accessibility,
                     1,
                     &mut report,
