@@ -5,6 +5,7 @@
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
+use crate::WindowError;
 use crate::prelude::*;
 use crate::runtime::*;
 
@@ -353,5 +354,81 @@ fn a_budget_exhausted_close_fact_retries_the_remaining_receivers() {
     assert!(
         !app.window_alive(main),
         "the retried facts finish before the activation is released"
+    );
+}
+
+#[test]
+fn facts_from_a_previous_activation_are_rejected() {
+    let mut app = Runtime::with_clock(FakeClock::new());
+    let visibility = Rc::new(Cell::new(0_i32));
+    let count = Rc::clone(&visibility);
+    app.declare_windows(move |catalog| {
+        catalog.window(WindowSpec::new("main").primary(), move |_| {
+            let trigger = element_ref();
+            let count = Rc::clone(&count);
+            view! {
+                <view>
+                    <button ref={trigger} aria:label="trigger">"Trigger"</button>
+                    <overlay
+                        anchor={trigger}
+                        open={true}
+                        on:anchorvisibility={move |_event: &mut AnchorVisibilityEvent| {
+                            bump(&count);
+                        }}
+                    >
+                        <text>"panel"</text>
+                    </overlay>
+                </view>
+            }
+        })?;
+        Ok(())
+    })
+    .expect("declare the window");
+    let first = app.show("main").expect("show the first activation");
+    let first_subscriptions = app
+        .anchor_fact_subscriptions(Some(first))
+        .expect("first subscriptions");
+    assert_eq!(first_subscriptions.len(), 1);
+    app.close_window(first).expect("close the first activation");
+    let second = app.show("main").expect("show a new activation");
+    let _second_subscriptions = app
+        .anchor_fact_subscriptions(Some(second))
+        .expect("second subscriptions");
+
+    let stale = app.dispatch_anchor_facts(Some(first), &[]);
+    assert!(
+        matches!(stale, Err(WindowError::Stale)),
+        "an old activation never addresses the new instance: {stale:?}"
+    );
+    assert_eq!(
+        visibility.get(),
+        0,
+        "no receiver of either activation received a stale fact"
+    );
+}
+
+#[test]
+fn facts_from_another_runtime_are_rejected() {
+    let mut owner = Runtime::with_clock(FakeClock::new());
+    owner
+        .declare_windows(|catalog| {
+            catalog.window(WindowSpec::new("main").primary(), |_| {
+                view! { <text>"main"</text> }
+            })?;
+            Ok(())
+        })
+        .expect("declare the window");
+    let ctx = owner.show("main").expect("show the owner window");
+    let mut other = Runtime::with_clock(FakeClock::new());
+
+    let subscriptions = other.anchor_fact_subscriptions(Some(ctx));
+    assert!(
+        matches!(subscriptions, Err(WindowError::WrongRuntime)),
+        "a handle from another runtime is a typed entry error"
+    );
+    let dispatch = other.dispatch_anchor_facts(Some(ctx), &[]);
+    assert!(
+        matches!(dispatch, Err(WindowError::WrongRuntime)),
+        "facts never cross runtime identity either"
     );
 }
