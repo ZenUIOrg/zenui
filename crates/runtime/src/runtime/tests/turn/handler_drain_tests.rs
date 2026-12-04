@@ -45,7 +45,7 @@ fn DrainProbe(runs: Rc<Cell<u32>>, panic_input: Rc<Cell<bool>>) -> MountResult<M
 fn mounted_probe() -> (Runtime, Rc<Cell<u32>>, Rc<Cell<bool>>) {
     let runs = Rc::new(Cell::new(0));
     let panic_input = Rc::new(Cell::new(false));
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     app.mount({
         let runs = runs.clone();
         let panic_input = panic_input.clone();
@@ -194,7 +194,7 @@ fn compose_commit_drains_queued_intents() {
 
 #[test]
 fn a_windowless_command_entry_drains_queued_intents() {
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     app.on_app_command("noop", move |_| {})
         .expect("register the app command");
     let mut state = app.state.borrow_mut();
@@ -305,7 +305,7 @@ fn a_delivery_intent_does_not_claim_a_non_turn_pending_error() {
 
 #[test]
 fn a_close_panic_report_does_not_claim_a_non_turn_pending_error() {
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     app.declare_windows(|catalog| {
         catalog.window(
             WindowSpec::new("main")
@@ -398,7 +398,7 @@ fn Boom() -> MountResult<MountPlan> {
 
 fn mounted_flush_fault_probe() -> (Runtime, Rc<Cell<u32>>) {
     let runs = Rc::new(Cell::new(0));
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     app.mount({
         let runs = runs.clone();
         move || view! { <FlushFaultProbe runs={runs} /> }
@@ -558,7 +558,7 @@ fn RoutedBoom() -> MountResult<MountPlan> {
 #[test]
 fn routed_backspace_and_delete_noop_defaults_leave_draining_to_the_outer_turn() {
     for (key, caret) in [(Key::Backspace, 0), (Key::Delete, 3)] {
-        let mut app = Runtime::new();
+        let mut app = Runtime::with_clock(FakeClock::new());
         app.mount(|| view! { <RoutedDrainProbe /> })
             .expect("mount the routed drain probe");
         let editor = node_id(&app, "routed-editor");
@@ -643,7 +643,7 @@ fn EpochChainProbe(
 fn each_drained_intent_owns_its_own_turn_epoch() {
     let log = Rc::new(std::cell::RefCell::new(Vec::new()));
     let nodes = Rc::new(std::cell::RefCell::new(Vec::new()));
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     let state = app.state.clone();
     app.mount({
         let state = state.clone();
@@ -786,7 +786,7 @@ fn failed_history_entries_drain_queued_intents() {
         ),
     ] {
         let mode = Rc::new(Cell::new(HistoryFailure::Ok));
-        let mut app = Runtime::new();
+        let mut app = Runtime::with_clock(FakeClock::new());
         let state = app.state.clone();
         app.mount({
             let state = state.clone();
@@ -831,7 +831,7 @@ fn SuspensionReleaseProbe(state: Rc<RefCell<State>>) -> MountResult<MountPlan> {
 /// 解除主窗口挂起后，同一批次不能再报告旧快照。
 #[test]
 fn a_delivery_batch_re_snapshots_deferred_after_the_intent_drain() {
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     let state = app.state.clone();
     app.declare_windows(move |catalog| {
         catalog.window(
@@ -1018,7 +1018,7 @@ fn a_delivery_batch_maps_a_panicking_intent_to_handler_panicked() {
 
 #[test]
 fn the_delivery_finish_tail_reports_residual_flush_records() {
-    let app = Runtime::new();
+    let app = Runtime::with_clock(FakeClock::new());
     let mut state = app.state.borrow_mut();
     state
         .turn
@@ -1081,7 +1081,7 @@ fn RefreshedDrainHost(changes: Rc<Cell<u32>>) -> MountResult<MountPlan> {
 fn a_refreshed_focus_drain_does_not_retry_the_dirty_factory() {
     REFRESHED_DRAIN_FACTORY_RUNS.with(|runs| runs.set(0));
     let changes = Rc::new(Cell::new(0_u32));
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     app.declare_windows({
         let changes = Rc::clone(&changes);
         move |catalog| {

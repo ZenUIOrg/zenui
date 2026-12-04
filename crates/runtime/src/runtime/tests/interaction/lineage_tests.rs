@@ -61,7 +61,7 @@ fn Deferred() -> MountResult<MountPlan> {
 
 #[test]
 fn a_late_settlement_of_an_older_edit_is_ignored() {
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     app.mount(|| view! { <Deferred /> }).expect("mount");
     let input = input_id(&app, "deferred");
 
@@ -136,7 +136,7 @@ fn Capped() -> MountResult<MountPlan> {
 
 #[test]
 fn a_normalizing_handler_settles_with_the_committed_value() {
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     app.mount(|| view! { <Capped /> }).expect("mount");
     let input = input_id(&app, "cap");
 
@@ -184,7 +184,7 @@ fn CappedAtOne() -> MountResult<MountPlan> {
 
 #[test]
 fn a_handler_that_writes_the_old_value_settles_the_edit() {
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     app.mount(|| view! { <CappedAtOne /> }).expect("mount");
     let input = input_id(&app, "same");
 
@@ -253,7 +253,7 @@ fn StoreCappedAtOne() -> MountResult<MountPlan> {
 
 #[test]
 fn a_store_handler_that_writes_the_old_value_settles_the_edit() {
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     app.mount(|| view! { <StoreCappedAtOne /> }).expect("mount");
     app.click_label("seed").expect("seed the row");
     let input = app
@@ -313,7 +313,7 @@ fn Toggle() -> MountResult<MountPlan> {
 
 #[test]
 fn a_same_key_remount_starts_a_new_origin_and_revision() {
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     app.mount(|| view! { <Toggle /> }).expect("mount");
     let first = input_id(&app, "toggle");
     app.set_caret_node(first, 4).expect("caret");
@@ -375,7 +375,7 @@ fn a_same_key_remount_starts_a_new_origin_and_revision() {
 /// 最新编辑先结算后，旧 revision 的晚到值不能被当成新的当前结算。
 #[test]
 fn a_settled_edit_keeps_older_late_values_stale() {
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     app.mount(|| view! { <Deferred /> }).expect("mount");
     let input = input_id(&app, "deferred");
 
@@ -438,7 +438,7 @@ fn DeferredMemo() -> MountResult<MountPlan> {
 
 #[test]
 fn a_deferred_memo_write_does_not_roll_back_the_edit() {
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     app.mount(|| view! { <DeferredMemo /> }).expect("mount");
     let input = input_id(&app, "deferred-memo");
 
@@ -474,7 +474,7 @@ fn ImplicitMemoEqualWrite() -> MountResult<MountPlan> {
 
 #[test]
 fn an_equal_write_cannot_settle_an_implicit_memo_editor() {
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     app.mount(|| view! { <ImplicitMemoEqualWrite /> })
         .expect("mount");
     let diagnostics = app.take_diagnostics();
@@ -517,7 +517,7 @@ fn MemoIdentity() -> MountResult<MountPlan> {
 
 #[test]
 fn a_memo_value_binding_settles_a_changed_value() {
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     app.mount(|| view! { <MemoIdentity /> }).expect("mount");
     let input = input_id(&app, "memo-identity");
 
@@ -567,7 +567,7 @@ fn Resettable(calls: Rc<Cell<u32>>) -> MountResult<MountPlan> {
 #[test]
 fn an_external_reset_during_composition_traces_the_cancellation() {
     let calls = Rc::new(Cell::new(0));
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     app.mount({
         let calls = calls.clone();
         move || view! { <Resettable calls={calls} /> }

@@ -103,7 +103,7 @@ fn mount_with(
     tree_options: TreeOptions,
 ) -> (Runtime, ExpandLog, SelectLog) {
     let (expand_log, select_log) = logs();
-    let mut runtime = Runtime::new();
+    let mut runtime = Runtime::with_clock(FakeClock::new());
     runtime
         .mount({
             let expand_log = Rc::clone(&expand_log);
@@ -421,7 +421,7 @@ fn disabled_nodes_and_their_subtrees_are_not_reachable() {
             .child(TreeNode::new("d1", "Locked child")),
         TreeNode::new("e", "Enabled"),
     ];
-    let mut runtime = Runtime::new();
+    let mut runtime = Runtime::with_clock(FakeClock::new());
     runtime
         .mount(move || {
             view! {
@@ -483,7 +483,7 @@ fn typeahead_matches_all_visible_rows_and_cjk_labels() {
     );
 
     let cjk = vec![TreeNode::new("xin", "新建"), TreeNode::new("kai", "开始")];
-    let mut runtime = Runtime::new();
+    let mut runtime = Runtime::with_clock(FakeClock::new());
     runtime
         .mount(move || {
             view! {
@@ -587,7 +587,7 @@ fn ControlledTree(apply: bool) -> MountResult<MountPlan> {
 }
 
 fn mount_controlled(apply: bool) -> Runtime {
-    let mut runtime = Runtime::new();
+    let mut runtime = Runtime::with_clock(FakeClock::new());
     runtime
         .mount(move || view! { <ControlledTree apply={apply} /> })
         .expect("mount");

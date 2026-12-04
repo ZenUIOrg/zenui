@@ -131,7 +131,7 @@ fn mount_text_field(
     options: TextFieldOptions,
     log: Rc<RefCell<Vec<String>>>,
 ) -> Runtime {
-    let mut runtime = Runtime::new();
+    let mut runtime = Runtime::with_clock(FakeClock::new());
     runtime
         .mount(move || {
             let handler_log = Rc::clone(&log);
@@ -256,7 +256,7 @@ fn an_uncontrolled_field_keeps_its_own_value() {
 fn a_controlled_field_settles_app_writes_and_programmatic_replacements() {
     let log: Rc<RefCell<Vec<String>>> = Rc::new(RefCell::new(Vec::new()));
     let kept_log = Rc::clone(&log);
-    let mut runtime = Runtime::new();
+    let mut runtime = Runtime::with_clock(FakeClock::new());
     runtime
         .mount(move || {
             let draft = signal(String::from("a"));
@@ -292,7 +292,7 @@ fn a_controlled_field_settles_app_writes_and_programmatic_replacements() {
 
 #[test]
 fn a_normalizing_controlled_handler_settles_to_the_model_value() {
-    let mut runtime = Runtime::new();
+    let mut runtime = Runtime::with_clock(FakeClock::new());
     runtime
         .mount(move || {
             let draft = signal(String::new());
@@ -315,7 +315,7 @@ fn a_normalizing_controlled_handler_settles_to_the_model_value() {
 fn an_ignored_controlled_proposal_waits_for_the_next_external_value() {
     let calls = Rc::new(Cell::new(0));
     let kept_calls = Rc::clone(&calls);
-    let mut runtime = Runtime::new();
+    let mut runtime = Runtime::with_clock(FakeClock::new());
     runtime
         .mount(move || {
             let draft = signal(String::from("a"));
@@ -396,7 +396,7 @@ fn disabled_inputs_are_not_focusable_and_reject_edits() {
 #[test]
 fn invalid_state_displays_the_error_and_a_submit_attempt_reveals_required_errors() {
     let submits = Rc::new(Cell::new(0));
-    let mut runtime = Runtime::new();
+    let mut runtime = Runtime::with_clock(FakeClock::new());
     let kept_submits = Rc::clone(&submits);
     runtime
         .mount(move || {
@@ -443,7 +443,7 @@ fn invalid_state_displays_the_error_and_a_submit_attempt_reveals_required_errors
 
 #[test]
 fn an_app_reported_invalid_value_shows_the_error_without_a_submit() {
-    let mut runtime = Runtime::new();
+    let mut runtime = Runtime::with_clock(FakeClock::new());
     runtime
         .mount(move || {
             let invalid = signal(false);
@@ -568,7 +568,7 @@ fn word_navigation_and_the_builtin_menu_come_from_the_editor() {
 #[test]
 fn a_password_field_masks_accessibility_text_but_keeps_the_plain_value() {
     let log: Rc<RefCell<Vec<String>>> = Rc::new(RefCell::new(Vec::new()));
-    let mut runtime = Runtime::new();
+    let mut runtime = Runtime::with_clock(FakeClock::new());
     let kept_log = Rc::clone(&log);
     runtime
         .mount(move || {
@@ -607,7 +607,7 @@ fn mount_number(
     options: NumberInputOptions,
     changes: Rc<RefCell<Vec<Option<f64>>>>,
 ) -> Runtime {
-    let mut runtime = Runtime::new();
+    let mut runtime = Runtime::with_clock(FakeClock::new());
     runtime
         .mount(move || {
             let changes = Rc::clone(&changes);
@@ -777,7 +777,7 @@ fn a_required_number_field_rejects_an_empty_submit_and_commits_before_submitting
     let changes = Rc::new(RefCell::new(Vec::new()));
     let kept_submits = Rc::clone(&submits);
     let kept_changes = Rc::clone(&changes);
-    let mut runtime = Runtime::new();
+    let mut runtime = Runtime::with_clock(FakeClock::new());
     runtime
         .mount(move || {
             let changes = Rc::clone(&kept_changes);
@@ -842,7 +842,7 @@ fn number_read_only_and_disabled_never_change() {
 fn a_field_composes_arbitrary_controls() {
     let log: Rc<RefCell<Vec<String>>> = Rc::new(RefCell::new(Vec::new()));
     let submits = Rc::new(Cell::new(0));
-    let mut runtime = Runtime::new();
+    let mut runtime = Runtime::with_clock(FakeClock::new());
     let kept_log = Rc::clone(&log);
     let kept_submits = Rc::clone(&submits);
     runtime
@@ -917,7 +917,7 @@ fn a_field_composes_arbitrary_controls() {
 fn a_polite_error_uses_the_status_live_region_and_disabled_hides_it() {
     use zenui::ui::behavior::field::FieldPoliteness;
 
-    let mut runtime = Runtime::new();
+    let mut runtime = Runtime::with_clock(FakeClock::new());
     runtime
         .mount(move || {
             let disabled = signal(false);
@@ -976,7 +976,7 @@ fn a_disabled_field_never_activates_its_access_key() {
 
 #[test]
 fn a_number_input_accepts_a_bare_none_initial() {
-    let mut runtime = Runtime::new();
+    let mut runtime = Runtime::with_clock(FakeClock::new());
     runtime
         .mount(|| {
             view! {
@@ -1047,7 +1047,7 @@ fn an_unbounded_step_overflow_is_a_no_op() {
 
 #[test]
 fn a_field_propagates_read_only_and_disabled_to_arbitrary_controls() {
-    let mut runtime = Runtime::new();
+    let mut runtime = Runtime::with_clock(FakeClock::new());
     runtime
         .mount(|| {
             view! {
@@ -1089,7 +1089,7 @@ fn a_field_propagates_read_only_and_disabled_to_arbitrary_controls() {
 
 #[test]
 fn a_field_without_a_label_publishes_no_name_relation() {
-    let mut runtime = Runtime::new();
+    let mut runtime = Runtime::with_clock(FakeClock::new());
     runtime
         .mount(|| {
             view! {
@@ -1131,7 +1131,7 @@ fn a_field_without_a_label_publishes_no_name_relation() {
 
 #[test]
 fn text_field_mount_rejects_blank_labels_and_whitespace_mnemonics() {
-    let mut runtime = Runtime::new();
+    let mut runtime = Runtime::with_clock(FakeClock::new());
     let error = runtime
         .mount(|| {
             view! {
@@ -1146,7 +1146,7 @@ fn text_field_mount_rejects_blank_labels_and_whitespace_mnemonics() {
         .expect_err("blank label");
     assert!(matches!(error, MountError::Component("TextField")));
 
-    let mut runtime = Runtime::new();
+    let mut runtime = Runtime::with_clock(FakeClock::new());
     let error = runtime
         .mount(|| {
             view! {
@@ -1170,7 +1170,7 @@ fn number_input_mount_rejects_invalid_bounds_steps_and_initial_values() {
         NumberInputOptions::new().min(f64::NAN),
         NumberInputOptions::new().max(f64::INFINITY),
     ] {
-        let mut runtime = Runtime::new();
+        let mut runtime = Runtime::with_clock(FakeClock::new());
         let error = runtime
             .mount(move || {
                 view! {
@@ -1189,7 +1189,7 @@ fn number_input_mount_rejects_invalid_bounds_steps_and_initial_values() {
         );
     }
 
-    let mut runtime = Runtime::new();
+    let mut runtime = Runtime::with_clock(FakeClock::new());
     let error = runtime
         .mount(|| {
             view! {

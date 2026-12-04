@@ -249,7 +249,7 @@ fn open_kind_probe(app: &mut Runtime) -> (Pickers, Errors) {
 
 #[test]
 fn a_pick_queues_one_running_request() {
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     let (main, pickers, errors, _) = open_picker(&mut app, PickerScope::App);
     click_pick(&mut app, &pickers);
     assert!(errors.borrow().is_empty());
@@ -275,7 +275,7 @@ fn a_pick_queues_one_running_request() {
 
 #[test]
 fn a_pending_pick_survives_drive_and_settle() {
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     let (_, pickers, _, _) = open_picker(&mut app, PickerScope::App);
     click_pick(&mut app, &pickers);
     let task = last_task(&pickers);
@@ -308,7 +308,7 @@ fn a_pending_pick_survives_drive_and_settle() {
 
 #[test]
 fn completion_before_on_done_is_buffered() {
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     let (_, pickers, _, _) = open_picker(&mut app, PickerScope::App);
     click_pick(&mut app, &pickers);
     let task = last_task(&pickers);
@@ -329,7 +329,7 @@ fn completion_before_on_done_is_buffered() {
 
 #[test]
 fn a_window_owned_pick_is_cancelled_when_its_window_closes() {
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     let (main, pickers, _, _) = open_picker(&mut app, PickerScope::Window);
     click_pick(&mut app, &pickers);
     let task = last_task(&pickers);
@@ -349,7 +349,7 @@ fn a_window_owned_pick_is_cancelled_when_its_window_closes() {
 
 #[test]
 fn completing_a_window_owned_request_after_close_is_stale() {
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     let (main, pickers, _, _) = open_picker(&mut app, PickerScope::Window);
     click_pick(&mut app, &pickers);
     let task = last_task(&pickers);
@@ -372,7 +372,7 @@ fn completing_a_window_owned_request_after_close_is_stale() {
 
 #[test]
 fn an_app_owned_pick_delivers_after_the_anchor_closes() {
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     let (pickers, errors, _) = open_catalog_picker(&mut app, PickerScope::App);
     let main = app.show("main").expect("show the picker");
     click_pick(&mut app, &pickers);
@@ -409,7 +409,7 @@ fn an_app_owned_pick_delivers_after_the_anchor_closes() {
 
 #[test]
 fn an_app_owned_pick_queued_before_close_completes_with_anchor_closed() {
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     let (main, pickers, _, _) = open_picker(&mut app, PickerScope::App);
     click_pick(&mut app, &pickers);
     let task = last_task(&pickers);
@@ -430,7 +430,7 @@ fn an_app_owned_pick_queued_before_close_completes_with_anchor_closed() {
 
 #[test]
 fn a_hidden_anchor_is_rejected_from_a_delivery_handler() {
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     let (main, _, errors, _) = open_picker(&mut app, PickerScope::App);
     app.hide(main).expect("hide the picker window");
 
@@ -453,7 +453,7 @@ fn a_hidden_anchor_is_rejected_from_a_delivery_handler() {
 
 #[test]
 fn a_suspended_parent_rejects_a_picker() {
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     let main = zenui_demo::open_todo_window(&mut app).expect("open the demo");
     zenui_demo::seed(&mut app).expect("seed the demo");
     app.input("What needs to be done?", "draft")
@@ -503,7 +503,7 @@ fn PhaseProbe(window: WindowCtx, errors: Errors) -> MountResult<MountPlan> {
 
 #[test]
 fn factory_and_memo_phases_are_rejected() {
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     let errors: Errors = Rc::new(RefCell::new(Vec::new()));
     let factory_errors = errors.clone();
     app.open_window("main", move |window| {
@@ -532,10 +532,10 @@ fn factory_and_memo_phases_are_rejected() {
 
 #[test]
 fn a_foreign_runtime_picker_is_rejected_without_panicking() {
-    let mut first = Runtime::new();
+    let mut first = Runtime::with_clock(FakeClock::new());
     let (first_main, _, _, _) = open_picker(&mut first, PickerScope::App);
 
-    let mut second = Runtime::new();
+    let mut second = Runtime::with_clock(FakeClock::new());
     let errors: Errors = Rc::new(RefCell::new(Vec::new()));
     let factory_errors = errors.clone();
     second
@@ -556,7 +556,7 @@ fn a_foreign_runtime_picker_is_rejected_without_panicking() {
 
 #[test]
 fn a_scope_from_another_window_is_rejected() {
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     app.declare_windows(|catalog| {
         catalog.window(WindowSpec::new("main").primary(), |_| {
             view! { <text>"main"</text> }
@@ -593,7 +593,7 @@ fn a_scope_from_another_window_is_rejected() {
 
 #[test]
 fn a_stale_picker_handle_is_rejected() {
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     let (main, _, errors, _) = open_picker(&mut app, PickerScope::App);
     app.close_window(main).expect("close the picker window");
 
@@ -616,7 +616,7 @@ fn a_stale_picker_handle_is_rejected() {
 
 #[test]
 fn two_requests_are_independent_and_fifo() {
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     let (_, pickers, _, _) = open_picker(&mut app, PickerScope::App);
     app.click_label("Pick").expect("first pick");
     app.click_label("Pick").expect("second pick");
@@ -656,7 +656,7 @@ fn two_requests_are_independent_and_fifo() {
 
 #[test]
 fn a_continuation_can_queue_another_pick() {
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     let (_, pickers, errors, ctx) = open_picker(&mut app, PickerScope::App);
     click_pick(&mut app, &pickers);
     let first = last_task(&pickers);
@@ -709,7 +709,7 @@ fn a_continuation_can_queue_another_pick() {
 
 #[test]
 fn take_and_complete_are_safe_at_top_level() {
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     let (_, pickers, _, _) = open_picker(&mut app, PickerScope::App);
     click_pick(&mut app, &pickers);
     let task = last_task(&pickers);
@@ -732,7 +732,7 @@ fn take_and_complete_are_safe_at_top_level() {
 
 #[test]
 fn a_close_and_pick_in_one_turn_settles_the_picker() {
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     let pickers: Pickers = Rc::new(RefCell::new(Vec::new()));
     let errors: Errors = Rc::new(RefCell::new(Vec::new()));
     let factory_pickers = pickers.clone();
@@ -766,12 +766,12 @@ fn a_close_and_pick_in_one_turn_settles_the_picker() {
 
 #[test]
 fn completing_a_request_on_another_runtime_is_rejected() {
-    let mut first = Runtime::new();
+    let mut first = Runtime::with_clock(FakeClock::new());
     let (_, pickers, _, _) = open_picker(&mut first, PickerScope::App);
     click_pick(&mut first, &pickers);
     let request = take_one(&mut first);
 
-    let mut second = Runtime::new();
+    let mut second = Runtime::with_clock(FakeClock::new());
     assert_eq!(
         second.complete_file_dialog_request(request, FileDialogOutcome::Cancelled),
         Err(FileDialogRequestError::WrongRuntime)
@@ -780,7 +780,7 @@ fn completing_a_request_on_another_runtime_is_rejected() {
 
 #[test]
 fn dropping_a_runtime_with_a_pending_request_does_not_panic() {
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     let (_, pickers, _, _) = open_picker(&mut app, PickerScope::App);
     click_pick(&mut app, &pickers);
     let request = take_one(&mut app);
@@ -790,7 +790,7 @@ fn dropping_a_runtime_with_a_pending_request_does_not_panic() {
 
 #[test]
 fn mixed_kind_requests_keep_queued_options_and_fifo_order() {
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     let (pickers, errors) = open_kind_probe(&mut app);
     app.click_label("Open file").expect("single open request");
     app.click_label("Open files")
@@ -850,7 +850,7 @@ fn mixed_kind_requests_keep_queued_options_and_fifo_order() {
 
 #[test]
 fn save_and_folder_requests_survive_drive_and_settle() {
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     let (pickers, errors) = open_kind_probe(&mut app);
     app.click_label("Save").expect("save request");
     app.click_label("Folder").expect("folder request");

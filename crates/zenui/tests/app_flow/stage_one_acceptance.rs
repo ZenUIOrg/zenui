@@ -4,7 +4,7 @@ use zenui::prelude::*;
 use zenui_demo::*;
 
 fn runtime() -> Runtime {
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     open_todo_window(&mut app).expect("open window");
     app
 }

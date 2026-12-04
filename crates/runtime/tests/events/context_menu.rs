@@ -26,7 +26,7 @@ fn node_in(app: &Runtime, window: WindowCtx, label: &str) -> NodeId {
 fn a_static_handler_requests_a_node_menu_and_the_command_carries_the_target() {
     let seen = Rc::new(RefCell::new(Vec::new()));
     let handler_seen = seen.clone();
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     app.on_app_command("row.delete", move |event| {
         handler_seen
             .borrow_mut()
@@ -122,7 +122,7 @@ fn a_static_handler_requests_a_node_menu_and_the_command_carries_the_target() {
 fn context_menu_routing_runs_capture_then_closest_then_bubble() {
     let log: Rc<RefCell<Vec<&'static str>>> = Rc::new(RefCell::new(Vec::new()));
     let currents: Rc<RefCell<Vec<(&'static str, NodeId)>>> = Rc::new(RefCell::new(Vec::new()));
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     app.declare_windows({
         let log = log.clone();
         let currents = currents.clone();
@@ -229,7 +229,7 @@ fn context_menu_routing_runs_capture_then_closest_then_bubble() {
 #[test]
 fn a_consuming_capture_observer_stops_later_phases_and_suppresses_the_fallback() {
     let ran = Rc::new(Cell::new(0_u32));
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     app.declare_windows({
         let ran = ran.clone();
         move |catalog| {
@@ -273,7 +273,7 @@ fn a_consuming_capture_observer_stops_later_phases_and_suppresses_the_fallback()
 #[test]
 fn a_prevented_normal_handler_keeps_bubbling_and_suppresses_the_fallback() {
     let bubble_ran = Rc::new(Cell::new(0_u32));
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     app.declare_windows({
         let bubble_ran = bubble_ran.clone();
         move |catalog| {
@@ -315,7 +315,7 @@ fn a_prevented_normal_handler_keeps_bubbling_and_suppresses_the_fallback() {
 
 #[test]
 fn a_window_without_a_handler_reports_the_event_unhandled() {
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     app.declare_windows(|catalog| {
         catalog.window(WindowSpec::new("main").primary(), |_window| {
             view! { <view aria:label="plain">"plain"</view> }
@@ -347,7 +347,7 @@ fn a_window_without_a_handler_reports_the_event_unhandled() {
 #[test]
 fn a_second_request_in_one_turn_is_an_explicit_error() {
     let second = Rc::new(RefCell::new(None));
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     app.declare_windows({
         let second = second.clone();
         move |catalog| {
@@ -403,7 +403,7 @@ fn a_request_outside_the_event_phase_is_rejected() {
     let aux_node = Rc::new(RefCell::new(None));
     let cleanup_node = Rc::new(RefCell::new(None));
 
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     app.declare_windows({
         let factory_attempt = factory_attempt.clone();
         let cleanup_attempt = cleanup_attempt.clone();
@@ -455,7 +455,7 @@ fn a_request_outside_the_event_phase_is_rejected() {
 
 #[test]
 fn a_hidden_or_closed_window_drops_the_pending_request() {
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     app.declare_windows(|catalog| {
         catalog.window(WindowSpec::new("main").primary(), |window| {
             view! {
@@ -512,7 +512,7 @@ fn a_hidden_or_closed_window_drops_the_pending_request() {
 #[test]
 fn a_keyboard_invocation_has_no_pointer_position() {
     let seen = Rc::new(RefCell::new(Vec::new()));
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     app.declare_windows({
         let seen = seen.clone();
         move |catalog| {
@@ -563,7 +563,7 @@ fn a_keyboard_invocation_has_no_pointer_position() {
 
 #[test]
 fn a_target_unmounted_before_settlement_is_rejected_and_commands_do_not_retarget() {
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     let visible = app.setup(|| signal(true)).expect("application setup");
     app.on_app_command("row.act", |_event| {})
         .expect("register");
@@ -731,7 +731,7 @@ fn a_for_row_handler_builds_a_row_specific_menu_and_keeps_its_node_across_reorde
     let one = store.insert(note(1, "one")).expect("insert one").0;
     let two = store.insert(note(2, "two")).expect("insert two").0;
 
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     app.declare_windows({
         let store = store.clone();
         move |catalog| {

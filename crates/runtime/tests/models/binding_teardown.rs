@@ -130,7 +130,7 @@ fn TeardownWindow(store: Store) -> MountResult<MountPlan> {
 }
 
 fn teardown_fixture() -> (Runtime, WindowCtx) {
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     let store = app.setup(Store::new).expect("application setup");
     app.declare_windows(move |catalog| {
         catalog.window(
@@ -210,11 +210,11 @@ fn quitting_after_row_windows_and_removals_releases_every_slot() {
 
 #[test]
 fn a_window_whose_first_refresh_panics_releases_its_bindings() {
-    let fresh = Runtime::new();
+    let fresh = Runtime::with_clock(FakeClock::new());
     let fresh_memory = fresh.memory_report();
     let fresh_storage = fresh.storage_report();
 
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     let armed = std::rc::Rc::new(std::cell::Cell::new(true));
     {
         let armed = armed.clone();
@@ -366,7 +366,7 @@ fn RowsThenBroken(store: Store) -> MountResult<MountPlan> {
 
 #[test]
 fn a_window_mount_failure_after_spacers_releases_the_table() {
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     let store = app.setup(Store::new).expect("setup");
     app.declare_windows(move |catalog| {
         catalog.window(WindowSpec::new("main").primary(), move |_| {
@@ -399,7 +399,7 @@ fn ShowThenBroken() -> MountResult<MountPlan> {
 
 #[test]
 fn a_window_mount_failure_after_a_show_branch_releases_the_table() {
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     app.declare_windows(|catalog| {
         catalog.window(WindowSpec::new("main").primary(), |_| {
             view! { <ShowThenBroken /> }
@@ -415,7 +415,7 @@ fn a_window_mount_failure_after_a_show_branch_releases_the_table() {
 
 #[test]
 fn a_root_context_fault_with_structure_releases_the_table() {
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     let error = app
         .mount(|| {
             let store = Store::new();

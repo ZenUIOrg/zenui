@@ -26,7 +26,7 @@ fn entries() -> Vec<MenuEntry> {
 
 #[test]
 fn a_menu_panel_mounts_through_the_public_component_path() {
-    let mut runtime = Runtime::new();
+    let mut runtime = Runtime::with_clock(FakeClock::new());
     runtime
         .mount(|| {
             view! {
@@ -88,7 +88,7 @@ fn a_menu_panel_mounts_through_the_public_component_path() {
 #[test]
 fn a_dropdown_menu_mounts_closed_with_an_expandable_trigger() {
     let handle = MenuHandle::new();
-    let mut runtime = Runtime::new();
+    let mut runtime = Runtime::with_clock(FakeClock::new());
     runtime
         .mount({
             let handle = handle.clone();
@@ -148,7 +148,7 @@ fn a_dropdown_menu_mounts_closed_with_an_expandable_trigger() {
 fn key_repeat_never_activates_a_menu_item_twice() {
     let count = Rc::new(Cell::new(0u32));
     let handle = MenuHandle::new();
-    let mut runtime = Runtime::new();
+    let mut runtime = Runtime::with_clock(FakeClock::new());
     runtime
         .mount({
             let count = Rc::clone(&count);

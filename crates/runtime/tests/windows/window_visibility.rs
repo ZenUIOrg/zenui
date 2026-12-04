@@ -43,7 +43,7 @@ fn Editor(
 
 #[test]
 fn hide_preserves_state_and_rejects_input_until_show() {
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     let (shared, task_result) = app
         .setup(|| {
             (
@@ -211,7 +211,7 @@ fn hide_preserves_state_and_rejects_input_until_show() {
 
 #[test]
 fn hiding_one_window_keeps_the_other_visible_and_focus_independent() {
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     app.declare_windows(|catalog| {
         catalog.window(WindowSpec::new("a").primary(), |_| {
             let draft = signal(String::from("a-draft"));

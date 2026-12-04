@@ -53,7 +53,7 @@ fn PanickingCleanup() -> MountResult<MountPlan> {
 
 #[test]
 fn a_show_mounts_diagnostics_under_the_shown_window() {
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     let rows = app.setup(Store::new).expect("application setup");
     app.declare_windows(move |catalog| {
         catalog.window(WindowSpec::new("main").primary(), move |_| {
@@ -89,7 +89,7 @@ fn a_show_mounts_diagnostics_under_the_shown_window() {
 
 #[test]
 fn distinct_for_nodes_keep_distinct_non_windowed_diagnostics() {
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     let rows = app.setup(Store::new).expect("application setup");
     app.declare_windows(move |catalog| {
         catalog.window(WindowSpec::new("main").primary(), move |_| {
@@ -157,7 +157,7 @@ fn DeliveringRows(window: WindowCtx, rows: Store) -> MountResult<MountPlan> {
 
 #[test]
 fn a_delivery_batch_diagnostic_drains_without_a_window() {
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     let rows = app.setup(Store::new).expect("application setup");
     app.declare_windows(move |catalog| {
         catalog.window(WindowSpec::new("main").primary(), move |window| {
@@ -186,7 +186,7 @@ fn a_delivery_batch_diagnostic_drains_without_a_window() {
 
 #[test]
 fn identical_cleanup_panics_keep_their_window_attributions() {
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     app.declare_windows(|catalog| {
         catalog.window(WindowSpec::new("main").primary(), |_| {
             view! { <PanickingCleanup /> }
@@ -235,7 +235,7 @@ fn identical_cleanup_panics_keep_their_window_attributions() {
 
 #[test]
 fn take_with_windows_and_the_refresh_report_share_the_queue_exactly_once() {
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     let rows = app.setup(Store::new).expect("application setup");
     app.declare_windows(move |catalog| {
         catalog.window(WindowSpec::new("main").primary(), move |_| {
@@ -271,7 +271,7 @@ fn take_with_windows_and_the_refresh_report_share_the_queue_exactly_once() {
 
 #[test]
 fn a_close_attributes_cleanup_panics_to_the_closed_window() {
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     app.declare_windows(|catalog| {
         catalog.window(WindowSpec::new("main").primary(), |_| {
             view! { <PanickingCleanup /> }
@@ -311,7 +311,7 @@ fn SecondPanickingCleanup() -> MountResult<MountPlan> {
 
 #[test]
 fn identical_cleanup_panics_in_one_window_are_reported_once() {
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     app.declare_windows(|catalog| {
         catalog.window(WindowSpec::new("main").primary(), |_| {
             view! {
@@ -350,7 +350,7 @@ fn identical_cleanup_panics_in_one_window_are_reported_once() {
 
 #[test]
 fn distinct_cleanup_panics_in_one_window_all_survive() {
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     app.declare_windows(|catalog| {
         catalog.window(WindowSpec::new("main").primary(), |_| {
             view! {
@@ -407,7 +407,7 @@ fn StaleTextBindings(stale: Rc<RefCell<Option<Signal<String>>>>) -> MountResult<
 #[test]
 fn a_show_mount_stale_read_is_attributed_to_the_shown_window() {
     let stale: Rc<RefCell<Option<Signal<String>>>> = Rc::new(RefCell::new(None));
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     app.declare_windows({
         let stale = Rc::clone(&stale);
         move |catalog| {
@@ -447,7 +447,7 @@ fn a_show_mount_stale_read_is_attributed_to_the_shown_window() {
 #[test]
 fn identical_stale_sources_keep_their_windows() {
     let stale: Rc<RefCell<Option<Signal<String>>>> = Rc::new(RefCell::new(None));
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     app.declare_windows({
         let stale = Rc::clone(&stale);
         move |catalog| {
@@ -585,7 +585,7 @@ fn TwoMemoEditors() -> MountResult<MountPlan> {
 
 #[test]
 fn an_implicit_memo_value_binding_emits_the_signal_diagnostic() {
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     app.mount(|| view! { <ImplicitMemoEditor /> })
         .expect("mount");
     let input = app
@@ -616,7 +616,7 @@ fn an_implicit_memo_value_binding_emits_the_signal_diagnostic() {
 
 #[test]
 fn an_explicit_memo_value_binding_emits_the_signal_diagnostic() {
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     app.mount(|| view! { <ExplicitMemoEditor /> })
         .expect("mount");
     let input = app
@@ -635,7 +635,7 @@ fn an_explicit_memo_value_binding_emits_the_signal_diagnostic() {
 
 #[test]
 fn a_signal_value_binding_emits_no_diagnostic() {
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     app.mount(|| view! { <SignalEditor /> }).expect("mount");
     assert!(
         app.take_diagnostics().is_empty(),
@@ -645,7 +645,7 @@ fn a_signal_value_binding_emits_no_diagnostic() {
 
 #[test]
 fn a_memo_value_binding_without_input_emits_no_diagnostic() {
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     app.mount(|| view! { <MemoValueWithoutInput /> })
         .expect("mount");
     assert!(
@@ -656,7 +656,7 @@ fn a_memo_value_binding_without_input_emits_no_diagnostic() {
 
 #[test]
 fn memo_value_diagnostics_are_emitted_once_at_mount_and_not_per_refresh() {
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     app.mount(|| view! { <TwoMemoEditors /> }).expect("mount");
     let snapshot = app.presentation().expect("snapshot");
     let first = snapshot
@@ -706,7 +706,7 @@ fn MemoEqualWriteEditor() -> MountResult<MountPlan> {
 
 #[test]
 fn an_equal_write_cannot_settle_a_memo_backed_editor() {
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     app.mount(|| view! { <MemoEqualWriteEditor /> })
         .expect("mount");
     let input = app
@@ -760,7 +760,7 @@ fn SignalEqualWriteEditor() -> MountResult<MountPlan> {
 
 #[test]
 fn an_equal_write_settles_a_signal_backed_editor_without_a_diagnostic() {
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     app.mount(|| view! { <SignalEqualWriteEditor /> })
         .expect("mount");
     assert!(
@@ -850,7 +850,7 @@ fn a_field_value_binding_emits_no_memo_diagnostic() {
         .expect("insert the note")
         .0;
 
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     app.mount(move || {
         let field = store.field::<String>(row, DIAGNOSTIC_TEXT);
         view! { <FieldValueEditor field={field} /> }
@@ -885,7 +885,7 @@ fn ShowRemountedMemoEditor() -> MountResult<MountPlan> {
 
 #[test]
 fn a_show_remount_reports_one_memo_value_diagnostic_per_mount() {
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     app.mount(|| view! { <ShowRemountedMemoEditor /> })
         .expect("mount");
     let first = app
@@ -939,7 +939,7 @@ fn a_show_remount_reports_one_memo_value_diagnostic_per_mount() {
 /// 的修复建议与 `suggestion()` 共用同一来源。
 #[test]
 fn every_variant_displays_a_self_contained_developer_message() {
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     app.declare_windows(|catalog| {
         catalog.window(WindowSpec::new("main").primary(), |_| {
             view! { <button aria:label="display-anchor">"display"</button> }

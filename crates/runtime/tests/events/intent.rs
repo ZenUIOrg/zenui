@@ -15,7 +15,7 @@ fn record(log: &Log, entry: &'static str) {
 #[test]
 fn closest_wins_runs_one_normal_handler_and_stops_at_silent_controls() {
     let log: Log = Rc::new(RefCell::new(Vec::new()));
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     app.mount({
         let log = log.clone();
         move || {
@@ -56,7 +56,7 @@ fn closest_wins_runs_one_normal_handler_and_stops_at_silent_controls() {
 #[test]
 fn a_handler_error_is_reported_and_stops_the_turn() {
     let log: Log = Rc::new(RefCell::new(Vec::new()));
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     app.mount({
         let log = log.clone();
         move || {
@@ -91,7 +91,7 @@ fn a_handler_error_is_reported_and_stops_the_turn() {
 #[test]
 fn direct_click_keeps_its_own_target_semantics() {
     let log: Log = Rc::new(RefCell::new(Vec::new()));
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     app.mount({
         let log = log.clone();
         move || {
@@ -126,7 +126,7 @@ fn direct_click_keeps_its_own_target_semantics() {
 
 #[test]
 fn window_and_app_intents_validate_the_activation() {
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     app.declare_windows(|catalog| {
         catalog.window(WindowSpec::new("main").primary(), |_| {
             view! { <text>"main"</text> }
@@ -177,7 +177,7 @@ fn a_handler_may_return_a_write_op_and_it_runs_once() {
         }
     }
 
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     app.mount(|| view! { <Writes /> }).expect("mount");
     let report = app.click_label("add").expect("the write-op turn");
     assert!(

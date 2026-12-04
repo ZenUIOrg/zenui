@@ -9,7 +9,7 @@ use std::rc::Rc;
 use std::sync::LazyLock;
 
 use zenui_behavior::drag::{DragBehavior, DragSettings};
-use zenui_behavior::kernel::{BehaviorHost, HostClock};
+use zenui_behavior::kernel::BehaviorHost;
 use zenui_runtime::{
     MountError, MountPlan, MountResult, Read, element_ref, memo, mount_cx, signal,
 };
@@ -70,7 +70,8 @@ pub(super) fn mount_reorder(
     let active = signal(initial_active);
 
     let mut cx = mount_cx()?;
-    let mut host = BehaviorHost::mount(&mut cx, HostClock::new())?;
+    let clock = cx.clock()?;
+    let mut host = BehaviorHost::mount(&mut cx, clock)?;
     let mut behavior = DragBehavior::new(root).enabled(!disabled.current());
     if auto_scroll && options.get_edge_zone() > 0.0 && options.get_max_scroll_step() > 0.0 {
         behavior = behavior.with_settings(

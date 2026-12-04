@@ -8,7 +8,7 @@ use zenui::ui::{Meter, MeterOptions, ProgressSize};
 use super::support::{children, direct_text, element, label_id, snapshot, style, width};
 
 fn meter(value: f64, options: MeterOptions) -> Runtime {
-    let mut runtime = Runtime::new();
+    let mut runtime = Runtime::with_clock(FakeClock::new());
     runtime
         .mount(move || {
             view! {
@@ -154,7 +154,7 @@ fn LiveMeter() -> MountResult<MountPlan> {
 
 #[test]
 fn a_reactive_reading_updates_the_range_fraction_color_and_text() {
-    let mut runtime = Runtime::new();
+    let mut runtime = Runtime::with_clock(FakeClock::new());
     runtime.mount(|| view! { <LiveMeter /> }).expect("mount");
     let presenting = snapshot(&runtime);
     let meter = element(&presenting, "Storage");
@@ -200,7 +200,7 @@ fn invalid_ranges_and_thresholds_are_rejected_at_mount() {
         MeterOptions::default().thresholds(30.0, 70.0, 120.0),
         MeterOptions::default().thresholds(f64::NAN, 70.0, 50.0),
     ] {
-        let mut runtime = Runtime::new();
+        let mut runtime = Runtime::with_clock(FakeClock::new());
         let error = runtime
             .mount(move || {
                 view! {
@@ -211,7 +211,7 @@ fn invalid_ranges_and_thresholds_are_rejected_at_mount() {
         assert!(matches!(error, MountError::Component("Meter")), "{error:?}");
     }
 
-    let mut runtime = Runtime::new();
+    let mut runtime = Runtime::with_clock(FakeClock::new());
     let error = runtime
         .mount(|| {
             view! {

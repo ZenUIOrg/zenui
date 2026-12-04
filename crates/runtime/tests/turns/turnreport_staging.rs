@@ -57,7 +57,7 @@ fn NestedRowFactoryHost() -> MountResult<MountPlan> {
 
 #[test]
 fn a_nested_children_factory_write_in_a_for_row_is_rejected_before_publication() {
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     app.mount(|| view! { <NestedRowFactoryHost /> })
         .expect("mount");
     app.click_label("seed").expect("seed");
@@ -135,7 +135,7 @@ fn NestedShowFactoryHost() -> MountResult<MountPlan> {
 
 #[test]
 fn a_nested_children_factory_write_in_a_show_branch_is_rejected_before_publication() {
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     app.mount(|| view! { <NestedShowFactoryHost /> })
         .expect("mount");
     app.click_label("seed").expect("seed");
@@ -226,7 +226,7 @@ fn SetupWriteRowHost() -> MountResult<MountPlan> {
 
 #[test]
 fn a_nested_component_setup_write_in_a_for_row_is_a_structure_write() {
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     app.mount(|| view! { <SetupWriteRowHost /> })
         .expect("mount");
     app.click_label("seed").expect("seed");
@@ -296,7 +296,7 @@ fn SetupWriteShowHost() -> MountResult<MountPlan> {
 
 #[test]
 fn a_propagated_setup_write_in_a_show_branch_is_a_structure_write() {
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     app.mount(|| view! { <SetupWriteShowHost /> })
         .expect("mount");
     app.click_label("arm").expect("arm");
@@ -395,7 +395,7 @@ fn every_failing_tree_in_one_refresh_is_reported() {
     let store_b = note_store();
     let insert_a = store_a.clone();
     let insert_b = store_b.clone();
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     app.declare_windows(move |catalog| {
         let first = store_a.clone();
         catalog.window(WindowSpec::new("a").primary(), move |_| {
@@ -509,7 +509,7 @@ fn ResidualRowTree(
 /// factory 错误。
 #[test]
 fn a_public_turn_reports_every_failing_trees_residual_channels_in_tree_order() {
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     let (store, open) = app
         .setup(|| (Store::new(), signal(false)))
         .expect("application setup");
@@ -576,7 +576,7 @@ fn AppearanceFailingB(window: WindowCtx) -> MountResult<MountPlan> {
 
 #[test]
 fn set_appearance_reports_every_failing_tree() {
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     app.declare_windows(|catalog| {
         catalog.window(WindowSpec::new("a").primary(), |window| {
             view! { <AppearanceFailingA window={window} /> }
@@ -649,7 +649,7 @@ fn a_direct_primitive_early_return_does_not_strand_multi_tree_errors() {
     let store_b = note_store();
     let insert_a = store_a.clone();
     let insert_b = store_b.clone();
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     app.declare_windows(move |catalog| {
         let first = store_a.clone();
         catalog.window(WindowSpec::new("a").primary(), move |_| {
@@ -841,7 +841,7 @@ fn a_key_selector_write_does_not_leak_a_structure_marker_between_public_refreshe
     let store_b = note_store();
     let insert_a = store_a.clone();
     let insert_b = store_b.clone();
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     let armed = app.setup(|| signal(false)).expect("application setup");
     app.declare_windows(move |catalog| {
         let first = store_a.clone();
@@ -975,7 +975,7 @@ fn ForMountPlanErrorHost() -> MountResult<MountPlan> {
 
 #[test]
 fn a_mount_error_after_a_rejected_for_write_reports_the_rejection_first() {
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     app.mount(|| view! { <ForMountPlanErrorHost /> })
         .expect("mount");
     app.click_label("seed").expect("seed");
@@ -1036,7 +1036,7 @@ fn ShowMountPlanErrorHost() -> MountResult<MountPlan> {
 
 #[test]
 fn a_mount_error_after_a_rejected_show_write_reports_the_rejection_first() {
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     app.mount(|| view! { <ShowMountPlanErrorHost /> })
         .expect("mount");
     app.click_label("arm").expect("arm the nested write");
@@ -1113,7 +1113,7 @@ fn ComponentMountPlanErrorHost() -> MountResult<MountPlan> {
 
 #[test]
 fn a_mount_error_after_a_rejected_component_write_reports_the_rejection_first() {
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     app.mount(|| view! { <ComponentMountPlanErrorHost /> })
         .expect("mount");
     app.click_label("seed").expect("seed");
@@ -1174,7 +1174,7 @@ fn PanicShowWindow(broken: Signal<bool>) -> MountResult<MountPlan> {
 
 #[test]
 fn an_input_handler_panic_keeps_the_first_flush_failure_and_the_other_trees() {
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     let broken = app.setup(|| signal(false)).expect("application setup");
     app.declare_windows(move |catalog| {
         catalog.window(WindowSpec::new("a").primary(), move |_| {
@@ -1284,7 +1284,7 @@ fn WindowedMemoFault() -> MountResult<MountPlan> {
 
 #[test]
 fn a_row_window_turn_reports_its_binding_faults() {
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     app.declare_windows(|catalog| {
         catalog.window(WindowSpec::new("main").primary(), |_| {
             view! { <WindowedMemoFault /> }
@@ -1380,7 +1380,7 @@ fn ReadOnlyTransactionRowHost() -> MountResult<MountPlan> {
 
 #[test]
 fn a_read_only_transaction_write_in_a_for_row_factory_is_a_structure_write() {
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     app.mount(|| view! { <ReadOnlyTransactionRowHost /> })
         .expect("mount");
     app.click_label("seed").expect("seed");
@@ -1474,7 +1474,7 @@ fn ReadOnlySignalRowHost() -> MountResult<MountPlan> {
 
 #[test]
 fn a_read_only_signal_write_in_a_for_row_factory_is_a_structure_write() {
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     app.mount(|| view! { <ReadOnlySignalRowHost /> })
         .expect("mount");
     app.click_label("seed").expect("seed");
@@ -1586,7 +1586,7 @@ fn ConsecutiveWindowedMemoFault() -> MountResult<MountPlan> {
 
 #[test]
 fn consecutive_row_window_turns_report_the_same_fault_and_recover() {
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     app.declare_windows(|catalog| {
         catalog.window(WindowSpec::new("main").primary(), |_| {
             view! { <ConsecutiveWindowedMemoFault /> }
@@ -1698,7 +1698,7 @@ fn NestedForInWritingChildrenHost() -> MountResult<MountPlan> {
 
 #[test]
 fn a_nested_for_rejection_does_not_steal_the_enclosing_write_marker() {
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     app.mount(|| view! { <NestedForInWritingChildrenHost /> })
         .expect("mount");
     app.click_label("seed").expect("seed");
@@ -1755,7 +1755,7 @@ fn a_nested_for_rejection_does_not_steal_the_enclosing_write_marker() {
 
 #[test]
 fn a_healthy_nested_for_keeps_the_enclosing_write_rejection() {
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     app.mount(|| view! { <NestedForInWritingChildrenHost /> })
         .expect("mount");
     app.click_label("seed").expect("seed");
@@ -1837,7 +1837,7 @@ fn CommittedShowRowsHost() -> MountResult<MountPlan> {
 
 #[test]
 fn committed_rows_open_their_show_branches_when_the_for_projection_is_rejected() {
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     app.mount(|| view! { <CommittedShowRowsHost /> })
         .expect("mount");
     app.click_label("seed").expect("seed");
@@ -1923,7 +1923,7 @@ fn PanicAfterStagingWriteHost() -> MountResult<MountPlan> {
 
 #[test]
 fn a_staging_write_followed_by_a_panic_reports_only_the_panic() {
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     app.mount(|| view! { <PanicAfterStagingWriteHost /> })
         .expect("mount");
     app.click_label("seed").expect("seed");

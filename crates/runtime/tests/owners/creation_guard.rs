@@ -60,7 +60,7 @@ fn HandlerCreator(
 fn handler_creation_is_a_typed_error_while_the_explicit_owner_path_works() {
     let created = Rc::new(RefCell::new(None));
     let observed = Rc::new(Cell::new(-1));
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     app.mount({
         let created = Rc::clone(&created);
         let observed = Rc::clone(&observed);
@@ -141,7 +141,7 @@ fn ImplicitMemoCreator() -> MountResult<MountPlan> {
 
 #[test]
 fn memo_compute_rejects_implicit_creation_by_default() {
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     let error = app
         .mount(|| view! { <ImplicitMemoCreator /> })
         .expect_err("implicit creation in a memo compute is rejected");
@@ -166,7 +166,7 @@ fn FactoryMemoCreator() -> MountResult<MountPlan> {
 
 #[test]
 fn memo_compute_inside_a_mount_owner_names_the_forbidden_phase() {
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     let error = app
         .mount(|| view! { <FactoryMemoCreator /> })
         .expect_err("implicit creation in a memo compute is rejected");
@@ -257,7 +257,7 @@ fn memo_compute_creation_works_with_an_explicit_owner_and_outlives_the_branch() 
     let memo_slot = Rc::new(RefCell::new(None));
     let observed = Rc::new(Cell::new(-1));
     let observed_memo = Rc::new(Cell::new(-1));
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     let owner = app.app_owner();
     app.mount({
         let signal_slot = Rc::clone(&signal_slot);
@@ -347,7 +347,7 @@ fn CleanupHost(explicit: Rc<RefCell<Option<Result<(), CreationError>>>>) -> Moun
 #[test]
 fn cleanup_creation_is_typed_while_genuine_cleanup_panics_stay_contained() {
     let explicit = Rc::new(RefCell::new(None));
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     app.mount({
         let explicit = Rc::clone(&explicit);
         move || view! { <CleanupHost explicit={explicit} /> }
@@ -429,7 +429,7 @@ fn CloseCleanupBranch() -> MountResult<MountPlan> {
 
 #[test]
 fn window_close_cleanup_creation_is_a_typed_window_error() {
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     let window = app
         .open_window("main", |_| view! { <CloseCleanupBranch /> })
         .expect("open the window");
@@ -450,7 +450,7 @@ fn window_close_cleanup_creation_is_a_typed_window_error() {
 
 #[test]
 fn close_cleanup_write_fault_is_a_typed_window_error_and_is_consumed() {
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     app.declare_windows(|catalog| {
         catalog.window(WindowSpec::new("main").primary(), |_| {
             // setup 登记的合法资源在 cleanup 里变成非法写入；关闭入口必须
@@ -492,7 +492,7 @@ fn close_cleanup_write_fault_is_a_typed_window_error_and_is_consumed() {
 
 #[test]
 fn close_cleanup_transaction_write_is_a_typed_window_error_and_is_consumed() {
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     let store = app.setup(Store::new).expect("application setup");
     app.declare_windows(move |catalog| {
         catalog.window(WindowSpec::new("main").primary(), move |_| {
@@ -533,7 +533,7 @@ fn close_cleanup_transaction_write_is_a_typed_window_error_and_is_consumed() {
 
 #[test]
 fn close_cleanup_reports_creation_before_a_concurrent_write_fault() {
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     app.declare_windows(|catalog| {
         catalog.window(WindowSpec::new("main").primary(), |_| {
             let sink = signal(0_i32);
@@ -564,9 +564,9 @@ fn close_cleanup_reports_creation_before_a_concurrent_write_fault() {
 
 #[test]
 fn app_owner_is_stable_and_rejects_a_foreign_runtime_owner() {
-    let mut first = Runtime::new();
+    let mut first = Runtime::with_clock(FakeClock::new());
     let owner = first.app_owner();
-    let second = Runtime::new();
+    let second = Runtime::with_clock(FakeClock::new());
     assert_eq!(
         second.signal_in(owner, 1_i32).expect_err("foreign owner"),
         CreationError::WrongRuntime
@@ -587,7 +587,7 @@ fn app_owner_is_stable_and_rejects_a_foreign_runtime_owner() {
 
 #[test]
 fn setup_creation_rejection_is_a_mount_error_and_releases_setup_resources() {
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     let error = app
         .setup(|| {
             // setup 本身是挂载期；首次读取让 memo 在 Memo 阶段计算，
@@ -611,7 +611,7 @@ fn setup_creation_rejection_is_a_mount_error_and_releases_setup_resources() {
 
 #[test]
 fn delivery_creation_rejection_reaches_the_report_without_a_mounted_tree() {
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     let scope = app.task_scope();
     let task = app
         .spawn_task(scope, |_| 5_i32)
@@ -679,7 +679,7 @@ fn ConcurrentCreationAndWrite() -> MountResult<MountPlan> {
 
 #[test]
 fn a_memo_that_creates_and_writes_illegally_reports_both_errors() {
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     app.mount(|| view! { <ConcurrentCreationAndWrite /> })
         .expect("mount");
     let report = app
@@ -724,7 +724,7 @@ fn ConcurrentTransactionAndCreation() -> MountResult<MountPlan> {
 
 #[test]
 fn a_memo_transaction_and_creation_report_the_write_first_then_creation() {
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     app.mount(|| view! { <ConcurrentTransactionAndCreation /> })
         .expect("mount");
     let report = app
@@ -786,7 +786,7 @@ fn ConcurrentContextWriteAndCreation() -> MountResult<MountPlan> {
 
 #[test]
 fn a_memo_context_fault_defers_the_write_and_creation_in_order() {
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     app.mount(|| view! { <ConcurrentContextWriteAndCreation /> })
         .expect("mount");
     let report = app
@@ -852,7 +852,7 @@ fn MountCxPhaseProbe(
 fn mount_cx_is_only_available_during_mount_phases() {
     let slot = Rc::new(RefCell::new(None));
     let synchronous = Rc::new(RefCell::new(None));
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     app.mount({
         let slot = Rc::clone(&slot);
         let synchronous = Rc::clone(&synchronous);
@@ -913,7 +913,7 @@ fn MountCxHost(cleaned: Rc<Cell<bool>>) -> MountResult<MountPlan> {
 #[test]
 fn mount_cx_creates_signals_memos_and_registers_cleanup() {
     let cleaned = Rc::new(Cell::new(false));
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     app.mount({
         let cleaned = Rc::clone(&cleaned);
         move || view! { <MountCxHost cleaned={cleaned} /> }
@@ -985,7 +985,7 @@ fn BindingMountCxHost(
 fn mount_cx_in_a_binding_factory_creates_and_releases_branch_resources() {
     let captured: FactoryMountCxSlot = Rc::new(RefCell::new(None));
     let cleaned = Rc::new(Cell::new(false));
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     app.mount({
         let captured = Rc::clone(&captured);
         let cleaned = Rc::clone(&cleaned);
@@ -1054,7 +1054,7 @@ fn OwnerCapture(slot: Rc<RefCell<Option<Owner>>>) -> MountResult<MountPlan> {
 #[test]
 fn owner_from_a_window_becomes_stale_after_the_window_closes() {
     let slot = Rc::new(RefCell::new(None));
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     let window = app
         .open_window("main", {
             let slot = Rc::clone(&slot);
@@ -1145,7 +1145,7 @@ fn RejectedSentinelHost(state: RejectedHandles) -> MountResult<MountPlan> {
 #[test]
 fn rejected_sentinels_panic_on_read_fault_on_write_and_report_disposed_bindings() {
     let state = Rc::new(RefCell::new(None));
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     app.mount({
         let state = Rc::clone(&state);
         move || view! { <RejectedSentinelHost state={state} /> }
@@ -1245,7 +1245,7 @@ fn rejected_sentinels_panic_on_read_fault_on_write_and_report_disposed_bindings(
 
 #[test]
 fn free_explicit_creation_requires_an_installed_runtime() {
-    let app = Runtime::new();
+    let app = Runtime::with_clock(FakeClock::new());
     let owner = app.app_owner();
     assert_eq!(
         signal_in(owner, 1_i32).err(),
@@ -1264,7 +1264,7 @@ fn MenuStateCreator() -> MountResult<MountPlan> {
 
 #[test]
 fn menu_state_creation_rejection_is_typed() {
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     let window = app
         .open_window("main", |window| {
             window
@@ -1296,7 +1296,7 @@ fn menu_state_creation_rejection_is_typed() {
 
 #[test]
 fn close_handler_creation_keeps_the_window_open() {
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     app.declare_windows(|catalog| {
         catalog.window(
             WindowSpec::new("main")
@@ -1389,7 +1389,7 @@ fn FlakyStructureHost(fail_once: Rc<Cell<u32>>) -> MountResult<MountPlan> {
 #[test]
 fn a_failed_structure_refresh_does_not_reject_a_later_close() {
     let fail_once = Rc::new(Cell::new(0));
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     app.declare_windows({
         let fail_once = Rc::clone(&fail_once);
         move |catalog| {
@@ -1454,7 +1454,7 @@ fn a_failed_structure_refresh_does_not_reject_a_later_close() {
 
 #[test]
 fn a_failed_mount_keeps_app_owner_resources_created_before_it() {
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     let owner = app.app_owner();
     let kept = app
         .signal_in(owner, String::from("7"))
@@ -1492,7 +1492,7 @@ fn a_failed_mount_keeps_app_owner_resources_created_before_it() {
 
 #[test]
 fn a_failed_setup_keeps_app_owner_resources_created_before_it() {
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     let owner = app.app_owner();
     let kept = app.signal_in(owner, 4_i32).expect("create the app signal");
     let error = app
@@ -1516,7 +1516,7 @@ fn a_failed_setup_keeps_app_owner_resources_created_before_it() {
 
 #[test]
 fn a_failed_open_does_not_leak_cleanup_creation_into_the_next_refresh() {
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     let signals = app.live_signals();
     app.declare_windows(|catalog| {
         catalog.window(WindowSpec::new("main").primary(), |_| view! { <view /> })?;
@@ -1566,7 +1566,7 @@ fn SharedTriggerHost(trigger: Signal<bool>) -> MountResult<MountPlan> {
 
 #[test]
 fn every_tree_reports_its_creation_rejection_in_one_flush() {
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     let trigger = app.setup(|| signal(false)).expect("application setup");
     app.declare_windows({
         move |catalog| {
@@ -1614,7 +1614,7 @@ fn DeliveryMemoProbe(trigger: Signal<i32>) -> MountResult<MountPlan> {
 
 #[test]
 fn a_delivery_flush_reports_its_deferred_creation_in_the_same_report() {
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     let owner = app.app_owner();
     let trigger = app.signal_in(owner, 0_i32).expect("create the trigger");
     app.mount(move || view! { <DeliveryMemoProbe trigger={trigger} /> })
@@ -1650,7 +1650,7 @@ fn a_delivery_flush_reports_its_deferred_creation_in_the_same_report() {
 
 #[test]
 fn a_close_handler_reports_creation_first_and_consumes_the_write_fault() {
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     app.declare_windows(|catalog| {
         catalog.window(
             WindowSpec::new("main")
@@ -1711,7 +1711,7 @@ fn a_close_handler_reports_creation_first_and_consumes_the_write_fault() {
 
 #[test]
 fn a_close_handler_write_fault_is_a_typed_window_error_and_is_consumed() {
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     app.declare_windows(|catalog| {
         catalog.window(
             WindowSpec::new("main")
@@ -1774,7 +1774,7 @@ fn a_close_handler_write_fault_is_a_typed_window_error_and_is_consumed() {
 
 #[test]
 fn a_close_handler_transaction_write_is_a_typed_window_error_and_is_consumed() {
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     let store = app.setup(Store::new).expect("application setup");
     app.declare_windows(move |catalog| {
         catalog.window(
@@ -1835,7 +1835,7 @@ fn a_close_handler_transaction_write_is_a_typed_window_error_and_is_consumed() {
 
 #[test]
 fn menu_state_reports_creation_before_a_concurrent_write_fault() {
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     let sink = app.setup(|| signal(0_i32)).expect("application setup");
     let window = app
         .open_window("main", move |window| {
@@ -1885,7 +1885,7 @@ fn QuitCleanupBranch() -> MountResult<MountPlan> {
 #[test]
 fn quit_reports_cleanup_creation_and_closes_every_activation() {
     let close_runs = Rc::new(Cell::new(0));
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     app.declare_windows({
         let close_runs = Rc::clone(&close_runs);
         move |catalog| {
@@ -1954,7 +1954,7 @@ fn quit_reports_cleanup_creation_and_closes_every_activation() {
 
 #[test]
 fn quit_cleanup_write_fault_is_a_typed_session_error() {
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     app.open_window("main", |_| {
         let sink = signal(0_i32);
         on_cleanup(move || sink.set(1));
@@ -1977,7 +1977,7 @@ fn quit_cleanup_write_fault_is_a_typed_session_error() {
 
 #[test]
 fn quit_reports_only_the_first_activation_cleanup_error() {
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     app.declare_windows(|catalog| {
         // 字典序 "alpha" 在前：它的 cleanup fault 是 quit 报告的错误。
         catalog.window(WindowSpec::new("alpha").primary(), |_| {
@@ -2018,7 +2018,7 @@ fn quit_reports_only_the_first_activation_cleanup_error() {
 
 #[test]
 fn close_confirmation_replies_report_creating_cleanups_without_reviving_the_epoch() {
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     app.declare_windows(|catalog| {
         catalog.window(
             WindowSpec::new("main")
@@ -2144,7 +2144,7 @@ fn SettlementCreationProbe() -> MountResult<MountPlan> {
 
 #[test]
 fn focus_settlement_reports_its_creation_with_the_turn_and_does_not_poison_the_next_refresh() {
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     app.mount(|| view! { <SettlementCreationProbe /> })
         .expect("mount");
     app.focus("victim").expect("focus the victim");
@@ -2201,7 +2201,7 @@ fn DeferredRefreshHost() -> MountResult<MountPlan> {
 
 #[test]
 fn a_failed_open_preserves_errors_deferred_by_an_earlier_public_refresh() {
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     app.declare_windows(|catalog| {
         catalog.window(WindowSpec::new("main").primary(), |_| {
             view! { <DeferredRefreshHost /> }
@@ -2259,7 +2259,7 @@ fn a_failed_open_preserves_errors_deferred_by_an_earlier_public_refresh() {
 
 #[test]
 fn a_failed_mount_preserves_errors_deferred_by_an_earlier_public_refresh() {
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     app.declare_windows(|catalog| {
         catalog.window(WindowSpec::new("main").primary(), |_| {
             view! { <DeferredRefreshHost /> }
@@ -2303,7 +2303,7 @@ fn a_failed_mount_preserves_errors_deferred_by_an_earlier_public_refresh() {
 
 #[test]
 fn setup_rejects_store_transactions_as_a_typed_phase_error() {
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     let error = app
         .setup(|| {
             let store = Store::new();
@@ -2323,7 +2323,7 @@ fn setup_rejects_store_transactions_as_a_typed_phase_error() {
 
 #[test]
 fn a_rejected_close_flushes_the_handlers_committed_writes() {
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     let status = app
         .setup(|| signal(String::from("before")))
         .expect("create the status signal");
@@ -2379,7 +2379,7 @@ fn a_rejected_close_flushes_the_handlers_committed_writes() {
 /// 失败不残留到下一次 turn。
 #[test]
 fn a_rejected_close_drops_its_flush_error_without_poisoning_the_next_turn() {
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     app.declare_windows(|catalog| {
         catalog.window(
             WindowSpec::new("main")
@@ -2463,7 +2463,7 @@ fn a_rejected_close_drops_its_flush_error_without_poisoning_the_next_turn() {
 /// 非法 `Signal::set`（Context，入口错误）再隐式创建（Creation，次要错误）。
 #[test]
 fn a_context_primary_rejected_close_flush_keeps_its_creation_for_the_next_turn() {
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     app.declare_windows(|catalog| {
         catalog.window(
             WindowSpec::new("main")
@@ -2548,7 +2548,7 @@ fn a_context_primary_rejected_close_flush_keeps_its_creation_for_the_next_turn()
 /// 只返回 panic 而丢失。
 #[test]
 fn a_panicking_close_handler_reports_its_creation_rejection_in_the_close_turn() {
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     app.declare_windows(|catalog| {
         catalog.window(
             WindowSpec::new("main")
@@ -2609,7 +2609,7 @@ fn a_panicking_close_handler_reports_its_creation_rejection_in_the_close_turn() 
 
 #[test]
 fn hiding_a_parent_with_a_pending_confirmation_still_hides_after_a_deny_error() {
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     app.declare_windows(|catalog| {
         catalog.window(
             WindowSpec::new("main")

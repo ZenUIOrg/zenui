@@ -10,7 +10,7 @@ use super::support::{snapshot, style};
 
 #[test]
 fn a_horizontal_separator_is_a_one_point_semantic_line() {
-    let mut runtime = Runtime::new();
+    let mut runtime = Runtime::with_clock(FakeClock::new());
     runtime
         .mount(|| view! { <Separator options={SeparatorOptions::default()} /> })
         .expect("mount");
@@ -45,7 +45,7 @@ fn a_horizontal_separator_is_a_one_point_semantic_line() {
 
 #[test]
 fn a_vertical_separator_stretches_and_publishes_its_orientation() {
-    let mut runtime = Runtime::new();
+    let mut runtime = Runtime::with_clock(FakeClock::new());
     runtime
         .mount(|| {
             view! {
@@ -80,7 +80,7 @@ fn a_vertical_separator_stretches_and_publishes_its_orientation() {
 
 #[test]
 fn a_decorative_separator_is_skipped_by_the_accessible_tree() {
-    let mut runtime = Runtime::new();
+    let mut runtime = Runtime::with_clock(FakeClock::new());
     runtime
         .mount(|| {
             view! {

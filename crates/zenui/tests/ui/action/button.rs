@@ -18,7 +18,7 @@ fn counting_button(
     options: ButtonOptions,
 ) -> (Runtime, Rc<Cell<u32>>, NodeId) {
     let count = Rc::new(Cell::new(0u32));
-    let mut runtime = Runtime::new();
+    let mut runtime = Runtime::with_clock(FakeClock::new());
     runtime
         .mount({
             let count = Rc::clone(&count);
@@ -86,7 +86,7 @@ fn enter_space_and_key_repeat_never_double_activate() {
 fn access_keys_activate_once_and_resolve_conflicts_by_mount_order() {
     let save = Rc::new(Cell::new(0u32));
     let open = Rc::new(Cell::new(0u32));
-    let mut runtime = Runtime::new();
+    let mut runtime = Runtime::with_clock(FakeClock::new());
     runtime
         .mount({
             let save = Rc::clone(&save);
@@ -129,7 +129,7 @@ fn access_keys_activate_once_and_resolve_conflicts_by_mount_order() {
     // 冲突：前序注册的第一个元素拥有该键。
     let first = Rc::new(Cell::new(0u32));
     let second = Rc::new(Cell::new(0u32));
-    let mut conflicted = Runtime::new();
+    let mut conflicted = Runtime::with_clock(FakeClock::new());
     conflicted
         .mount({
             let first = Rc::clone(&first);
@@ -181,7 +181,7 @@ fn LoadingButton(count: Rc<Cell<u32>>) -> MountResult<MountPlan> {
 #[test]
 fn loading_reuses_disabled_semantics_and_blocks_a_mid_press_activation() {
     let count = Rc::new(Cell::new(0u32));
-    let mut runtime = Runtime::new();
+    let mut runtime = Runtime::with_clock(FakeClock::new());
     runtime
         .mount({
             let count = Rc::clone(&count);
@@ -260,7 +260,7 @@ fn variants_select_tokenized_backgrounds_and_sizes_keep_their_own_classes() {
 
 #[test]
 fn icon_placement_is_logical_and_directional_glyphs_mirror_in_rtl() {
-    let mut runtime = Runtime::new();
+    let mut runtime = Runtime::with_clock(FakeClock::new());
     runtime
         .mount(|| {
             view! {
@@ -327,7 +327,7 @@ fn icon_placement_is_logical_and_directional_glyphs_mirror_in_rtl() {
 
 #[test]
 fn an_empty_label_is_rejected_before_an_unnamed_control_is_published() {
-    let mut runtime = Runtime::new();
+    let mut runtime = Runtime::with_clock(FakeClock::new());
     let error = runtime
         .mount(|| {
             view! {
@@ -345,7 +345,7 @@ fn an_empty_label_is_rejected_before_an_unnamed_control_is_published() {
         "{error:?}"
     );
 
-    let mut runtime = Runtime::new();
+    let mut runtime = Runtime::with_clock(FakeClock::new());
     let error = runtime
         .mount(|| {
             view! {
@@ -362,7 +362,7 @@ fn an_empty_label_is_rejected_before_an_unnamed_control_is_published() {
         "{error:?}"
     );
 
-    let mut runtime = Runtime::new();
+    let mut runtime = Runtime::with_clock(FakeClock::new());
     let error = runtime
         .mount(|| {
             view! {
@@ -379,7 +379,7 @@ fn an_empty_label_is_rejected_before_an_unnamed_control_is_published() {
         "{error:?}"
     );
 
-    let mut runtime = Runtime::new();
+    let mut runtime = Runtime::with_clock(FakeClock::new());
     let error = runtime
         .mount(|| {
             view! {
@@ -400,7 +400,7 @@ fn an_empty_label_is_rejected_before_an_unnamed_control_is_published() {
 #[test]
 fn icon_button_keeps_a_required_name_and_a_decorative_icon() {
     let count = Rc::new(Cell::new(0u32));
-    let mut runtime = Runtime::new();
+    let mut runtime = Runtime::with_clock(FakeClock::new());
     runtime
         .mount({
             let count = Rc::clone(&count);

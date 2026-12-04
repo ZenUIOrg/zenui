@@ -21,7 +21,8 @@ impl RuntimeDiagnostic {
             | Self::CleanupPanicked(_)
             | Self::WindowRequestFailed(_)
             | Self::CloseConfirmationNotShown { .. }
-            | Self::FocusRestoreStale { .. } => None,
+            | Self::FocusRestoreStale { .. }
+            | Self::DeadlineFault(_) => None,
         }
     }
 }
@@ -54,6 +55,7 @@ impl fmt::Display for RuntimeDiagnostic {
                 "focus scope restore target {node:?} is no longer mounted; focus was not restored \
                  to a neighbouring element"
             ),
+            Self::DeadlineFault(fault) => write!(f, "{fault}"),
         }?;
         // 建议只有一份来源：Display 附加 suggestion() 的文本，不另写一份。
         if let Some(suggestion) = self.suggestion() {

@@ -75,7 +75,7 @@ type SeenPointer = (PointerType, u32, f32, Point, Rect, usize);
 fn mouse_pen_and_touch_share_the_pointer_payload() {
     let seen: Rc<RefCell<Vec<SeenPointer>>> = Rc::new(RefCell::new(Vec::new()));
     let record = Rc::clone(&seen);
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     app.mount(move || {
         let record = Rc::clone(&record);
         view! {
@@ -137,7 +137,7 @@ fn captured_target_receives_move_and_up_outside_its_own_hit_path() {
     let moves = Rc::new(Cell::new(0));
     let ups = Rc::new(Cell::new(0));
     let outside_moves = Rc::new(Cell::new(0));
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     app.mount({
         let moves = Rc::clone(&moves);
         let ups = Rc::clone(&ups);
@@ -202,7 +202,7 @@ fn captured_target_receives_move_and_up_outside_its_own_hit_path() {
 #[test]
 fn hover_enter_and_leave_follow_the_hit_path() {
     let events: Rc<RefCell<Vec<(&'static str, u32)>>> = Rc::new(RefCell::new(Vec::new()));
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     app.mount({
         let events = Rc::clone(&events);
         move || {
@@ -244,7 +244,7 @@ fn hover_enter_and_leave_follow_the_hit_path() {
 #[test]
 fn wheel_routes_to_the_hit_target_and_consumption_blocks_the_default() {
     let deltas = Rc::new(RefCell::new(Vec::new()));
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     app.mount({
         let deltas = Rc::clone(&deltas);
         move || {
@@ -277,7 +277,7 @@ fn wheel_routes_to_the_hit_target_and_consumption_blocks_the_default() {
 fn release_in_the_same_target_synthesizes_click_and_double_click() {
     let clicks = Rc::new(RefCell::new(Vec::new()));
     let doubles = Rc::new(Cell::new(0));
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     app.mount({
         let clicks = Rc::clone(&clicks);
         let doubles = Rc::clone(&doubles);
@@ -314,7 +314,7 @@ fn release_in_the_same_target_synthesizes_click_and_double_click() {
 #[test]
 fn consuming_pointer_down_suppresses_click_synthesis() {
     let clicks = Rc::new(Cell::new(0));
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     app.mount({
         let clicks = Rc::clone(&clicks);
         move || {
@@ -344,7 +344,7 @@ fn consuming_pointer_down_suppresses_click_synthesis() {
 fn disabled_subtrees_receive_no_pointer_events_and_release_hover() {
     let downs = Rc::new(Cell::new(0));
     let enters = Rc::new(Cell::new(0));
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     app.mount({
         let downs = Rc::clone(&downs);
         let enters = Rc::clone(&enters);
@@ -378,7 +378,7 @@ fn disabled_subtrees_receive_no_pointer_events_and_release_hover() {
 #[test]
 fn explicit_release_clears_capture_for_the_window() {
     let moves = Rc::new(Cell::new(0));
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     app.declare_windows({
         let moves = Rc::clone(&moves);
         move |catalog| {
@@ -445,7 +445,7 @@ fn explicit_release_clears_capture_for_the_window() {
 fn hiding_the_window_releases_capture_and_hover() {
     let moves = Rc::new(Cell::new(0));
     let enters = Rc::new(Cell::new(0));
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     app.declare_windows({
         let moves = Rc::clone(&moves);
         let enters = Rc::clone(&enters);

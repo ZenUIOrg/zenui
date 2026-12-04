@@ -16,7 +16,7 @@ fn image_element(presenting: &PresentationSnapshot) -> &SnapshotElement {
 
 #[test]
 fn a_named_image_publishes_one_leaf_with_alt_and_intrinsic_size() {
-    let mut runtime = Runtime::new();
+    let mut runtime = Runtime::with_clock(FakeClock::new());
     runtime
         .mount(|| {
             view! {
@@ -92,7 +92,7 @@ fn fit_alignment_and_radius_map_to_the_typed_style_vocabulary() {
         for align_x in aligns_x {
             for align_y in aligns_y {
                 for (radius, token) in radii {
-                    let mut runtime = Runtime::new();
+                    let mut runtime = Runtime::with_clock(FakeClock::new());
                     runtime
                         .mount(move || {
                             view! {
@@ -136,7 +136,7 @@ fn fit_alignment_and_radius_map_to_the_typed_style_vocabulary() {
 
 #[test]
 fn declared_width_and_height_override_the_intrinsic_size() {
-    let mut runtime = Runtime::new();
+    let mut runtime = Runtime::with_clock(FakeClock::new());
     runtime
         .mount(|| {
             view! {
@@ -161,7 +161,7 @@ fn declared_width_and_height_override_the_intrinsic_size() {
 
 #[test]
 fn decorative_images_publish_no_alt_and_reject_blank_alt_otherwise() {
-    let mut runtime = Runtime::new();
+    let mut runtime = Runtime::with_clock(FakeClock::new());
     runtime
         .mount(|| {
             view! {
@@ -175,7 +175,7 @@ fn decorative_images_publish_no_alt_and_reject_blank_alt_otherwise() {
     assert_eq!(image.label(), None);
     assert_eq!(image.semantics().role(), None);
 
-    let mut runtime = Runtime::new();
+    let mut runtime = Runtime::with_clock(FakeClock::new());
     runtime
         .mount(|| {
             view! {
@@ -190,7 +190,7 @@ fn decorative_images_publish_no_alt_and_reject_blank_alt_otherwise() {
         "decorative mode ignores alt rather than publishing it"
     );
 
-    let mut runtime = Runtime::new();
+    let mut runtime = Runtime::with_clock(FakeClock::new());
     let error = runtime
         .mount(|| {
             view! { <Image source="logo" alt="  " options={ImageOptions::default()} /> }
@@ -201,7 +201,7 @@ fn decorative_images_publish_no_alt_and_reject_blank_alt_otherwise() {
 
 #[test]
 fn a_decode_failure_marks_the_same_leaf_invalid_and_keeps_the_alt() {
-    let mut runtime = Runtime::new();
+    let mut runtime = Runtime::with_clock(FakeClock::new());
     runtime
         .mount(|| {
             view! {
@@ -250,7 +250,7 @@ fn an_empty_source_is_the_loading_placeholder_and_a_signal_fills_it() {
         }
     }
 
-    let mut runtime = Runtime::new();
+    let mut runtime = Runtime::with_clock(FakeClock::new());
     runtime.mount(|| view! { <LiveImage /> }).expect("mount");
     let presenting = snapshot(&runtime);
     let image = image_element(&presenting);
@@ -294,7 +294,7 @@ fn a_dynamic_failed_flag_updates_the_invalid_state() {
         }
     }
 
-    let mut runtime = Runtime::new();
+    let mut runtime = Runtime::with_clock(FakeClock::new());
     runtime.mount(|| view! { <FailingImage /> }).expect("mount");
     let presenting = snapshot(&runtime);
     assert_eq!(
@@ -315,7 +315,7 @@ fn a_dynamic_failed_flag_updates_the_invalid_state() {
 
 #[test]
 fn a_handle_source_publishes_the_copy_content_identity() {
-    let mut runtime = Runtime::new();
+    let mut runtime = Runtime::with_clock(FakeClock::new());
     runtime
         .mount(|| {
             view! {
@@ -342,7 +342,7 @@ fn a_handle_source_publishes_the_copy_content_identity() {
 
 #[test]
 fn the_handle_attribute_is_a_registered_macro_data_key() {
-    let mut runtime = Runtime::new();
+    let mut runtime = Runtime::with_clock(FakeClock::new());
     runtime
         .mount(|| {
             view! { <image handle="42" alt="Decoded photo" class="w-8 h-8" /> }

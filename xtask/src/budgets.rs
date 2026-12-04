@@ -284,6 +284,11 @@ pub const TEST_TARGETS: &[TestTarget] = &[
     },
     TestTarget {
         package: "zenui-runtime",
+        target: "schedule",
+        layer: "engine",
+    },
+    TestTarget {
+        package: "zenui-runtime",
         target: "text",
         layer: "engine",
     },

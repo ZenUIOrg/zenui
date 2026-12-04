@@ -2,8 +2,6 @@
 
 #![allow(unused_braces)]
 
-use std::cell::Cell;
-use std::rc::Rc;
 use std::time::Duration;
 
 use zenui::Modifiers;
@@ -647,16 +645,11 @@ fn reduced_motion_skips_the_popover_enter_animation() {
     );
 }
 
-fn toast_window(
-    queue: ToastQueue,
-    clock: Rc<Cell<Duration>>,
-) -> impl Fn(WindowCtx) -> MountResult<MountPlan> + 'static {
+fn toast_window(queue: ToastQueue) -> impl Fn(WindowCtx) -> MountResult<MountPlan> + 'static {
     move |_| {
         let push = queue.clone();
         let push_other = queue.clone();
         let close_first = queue.clone();
-        let tick = queue.clone();
-        let tick_clock = Rc::clone(&clock);
         let host = queue.clone();
         view! {
             <view class="w-full h-full">
@@ -671,41 +664,33 @@ fn toast_window(
                         close_first.dismiss(id);
                     }
                 }}>"Close first"</button>
-                <button aria:label="Tick" on:click={move |_| {
-                    tick.advance(tick_clock.get());
-                }}>"Tick"</button>
                 <ToastHost controller={host} />
             </view>
         }
     }
 }
 
-fn toast_app(
-    max_visible: usize,
-    placement: ToastPlacement,
-) -> (TestApp, ToastQueue, Rc<Cell<Duration>>) {
+fn toast_app(max_visible: usize, placement: ToastPlacement) -> (TestApp, ToastQueue) {
     let mut app = TestApp::new();
     let queue = app
         .setup(|| ToastQueue::new(ToastOptions::new(max_visible, placement)))
         .expect("setup")
         .expect("queue");
-    let clock = Rc::new(Cell::new(Duration::ZERO));
     let factory_queue = queue.clone();
-    let factory_clock = Rc::clone(&clock);
     app.declare_windows(|catalog| {
         catalog.window(
             WindowSpec::new("main").primary(),
-            toast_window(factory_queue, factory_clock),
+            toast_window(factory_queue),
         )?;
         Ok(())
     })
     .expect("catalog");
-    (app, queue, clock)
+    (app, queue)
 }
 
 #[test]
 fn toasts_stack_in_the_requested_corner_and_announce_through_a_live_region() {
-    let (mut app, queue, clock) = toast_app(3, ToastPlacement::BottomRight);
+    let (mut app, queue) = toast_app(3, ToastPlacement::BottomRight);
     let window = app.show("main").expect("show");
     let mut win = app.window(window).expect("view");
     assert!(queue.is_empty());
@@ -734,8 +719,8 @@ fn toasts_stack_in_the_requested_corner_and_announce_through_a_live_region() {
     assert_eq!(toast.live_region(), Some(LiveRegion::Polite));
     assert_eq!(toast.live_text(), Some("Saved"));
 
-    clock.set(Duration::from_secs(5));
-    win.click("Tick").expect("tick");
+    assert!(win.set_time(Duration::from_secs(5)));
+    win.tick().expect("tick");
     assert!(queue.is_empty());
     assert!(
         !win.snapshot()
@@ -758,13 +743,11 @@ fn rtl_keeps_the_physical_bottom_right_toast_corner() {
         })
         .expect("setup")
         .expect("queue");
-    let clock = Rc::new(Cell::new(Duration::ZERO));
     let factory_queue = queue.clone();
-    let factory_clock = Rc::clone(&clock);
     app.declare_windows(|catalog| {
         catalog.window(
             WindowSpec::new("main").primary(),
-            toast_window(factory_queue, factory_clock),
+            toast_window(factory_queue),
         )?;
         Ok(())
     })
@@ -789,7 +772,7 @@ fn rtl_keeps_the_physical_bottom_right_toast_corner() {
 
 #[test]
 fn hovering_a_toast_pauses_its_timer_and_releasing_resumes_the_remainder() {
-    let (mut app, queue, clock) = toast_app(3, ToastPlacement::BottomRight);
+    let (mut app, queue) = toast_app(3, ToastPlacement::BottomRight);
     let window = app.show("main").expect("show");
     let mut win = app.window(window).expect("view");
     win.click("Push").expect("push");
@@ -804,23 +787,48 @@ fn hovering_a_toast_pauses_its_timer_and_releasing_resumes_the_remainder() {
         let rect = scene.node(status.id()).expect("toast rect").rect();
         (rect.x + rect.width / 2.0, rect.y + rect.height / 2.0)
     };
-    clock.set(Duration::from_secs(3));
-    win.click("Tick").expect("early tick");
+    assert!(win.set_time(Duration::from_secs(3)));
+    win.tick().expect("tick");
     win.pointer_move(x, y).expect("hover the toast");
-    clock.set(Duration::from_secs(30));
-    win.click("Tick").expect("paused tick");
+    assert!(win.set_time(Duration::from_secs(30)));
+    win.tick().expect("tick");
     assert!(!queue.is_empty(), "hover pauses the expiry");
     assert_eq!(queue.is_paused(queue.visible()[0]), Some(true));
 
     win.pointer_move(10.0, 10.0).expect("leave the toast");
-    clock.set(Duration::from_secs(32));
-    win.click("Tick").expect("resumed tick");
+    assert!(win.set_time(Duration::from_secs(32)));
+    win.tick().expect("tick");
     assert!(queue.is_empty(), "the remaining two seconds elapsed");
 }
 
 #[test]
+fn hiding_the_window_suppresses_the_toast_timer_until_it_is_shown() {
+    let (mut app, queue) = toast_app(3, ToastPlacement::BottomRight);
+    let window = app.show("main").expect("show");
+    let mut win = app.window(window).expect("view");
+    win.click("Push").expect("push");
+
+    win.hide().expect("hide the window");
+    assert!(win.set_time(Duration::from_secs(10)));
+    win.tick().expect("tick while hidden");
+    assert_eq!(
+        queue.len(),
+        1,
+        "a hidden window does not run its toast deadlines"
+    );
+    assert!(!queue.is_empty());
+
+    win.show().expect("show the window again");
+    win.tick().expect("tick after showing");
+    assert!(
+        queue.is_empty(),
+        "the overdue toast expires once the window is visible"
+    );
+}
+
+#[test]
 fn closing_one_toast_keeps_the_remaining_live_region_identity() {
-    let (mut app, queue, _clock) = toast_app(3, ToastPlacement::BottomRight);
+    let (mut app, queue) = toast_app(3, ToastPlacement::BottomRight);
     let window = app.show("main").expect("show");
     let mut win = app.window(window).expect("view");
     win.click("Push").expect("first");
@@ -851,7 +859,7 @@ fn closing_one_toast_keeps_the_remaining_live_region_identity() {
 
 #[test]
 fn reduced_motion_skips_the_toast_enter_animation() {
-    let (mut app, _queue, _clock) = toast_app(3, ToastPlacement::BottomRight);
+    let (mut app, _queue) = toast_app(3, ToastPlacement::BottomRight);
     app.host_mut()
         .set_preferences(zenui_host::SystemPreferences::default().with_reduced_motion(true));
     let window = app.show("main").expect("show");

@@ -24,7 +24,7 @@ fn mount_collapsible(
     log: ChangeLog,
     runs: Rc<Cell<u32>>,
 ) -> Runtime {
-    let mut runtime = Runtime::new();
+    let mut runtime = Runtime::with_clock(FakeClock::new());
     runtime
         .mount(move || {
             let on_change = {
@@ -179,7 +179,7 @@ fn controlled_open_converges_after_the_parent_write_without_feedback() {
     let log = log();
     let runs = Rc::new(Cell::new(0));
     let holder: Rc<RefCell<Option<Signal<bool>>>> = Rc::new(RefCell::new(None));
-    let mut runtime = Runtime::new();
+    let mut runtime = Runtime::with_clock(FakeClock::new());
     runtime
         .mount({
             let log = Rc::clone(&log);
@@ -295,7 +295,7 @@ fn a_memo_open_stays_controlled_and_reactive() {
     let log = log();
     let runs = Rc::new(Cell::new(0));
     let holder: Rc<RefCell<Option<Signal<bool>>>> = Rc::new(RefCell::new(None));
-    let mut runtime = Runtime::new();
+    let mut runtime = Runtime::with_clock(FakeClock::new());
     runtime
         .mount({
             let log = Rc::clone(&log);

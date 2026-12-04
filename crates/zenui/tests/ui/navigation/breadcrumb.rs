@@ -27,7 +27,7 @@ fn counting_items() -> (Vec<BreadcrumbItem>, Rc<Cell<u32>>, Rc<Cell<u32>>) {
 }
 
 fn mount(items: Vec<BreadcrumbItem>, options: BreadcrumbOptions) -> Runtime {
-    let mut runtime = Runtime::new();
+    let mut runtime = Runtime::with_clock(FakeClock::new());
     runtime
         .mount(move || {
             view! {
@@ -175,7 +175,7 @@ fn invalid_trails_and_limits_are_rejected_at_mount() {
         ],
     ];
     for items in cases {
-        let mut runtime = Runtime::new();
+        let mut runtime = Runtime::with_clock(FakeClock::new());
         let error = runtime
             .mount(move || {
                 view! {
@@ -198,7 +198,7 @@ fn invalid_trails_and_limits_are_rejected_at_mount() {
         BreadcrumbOptions::new().max_items(3).overflow_label("  "),
     ] {
         let (items, _home, _projects) = counting_items();
-        let mut runtime = Runtime::new();
+        let mut runtime = Runtime::with_clock(FakeClock::new());
         let error = runtime
             .mount(move || {
                 view! {
@@ -212,7 +212,7 @@ fn invalid_trails_and_limits_are_rejected_at_mount() {
         );
     }
 
-    let mut runtime = Runtime::new();
+    let mut runtime = Runtime::with_clock(FakeClock::new());
     let error = runtime
         .mount(|| {
             view! {

@@ -12,7 +12,7 @@ use std::sync::LazyLock;
 use zenui_behavior::drag::{
     SliderBehavior, SliderConfig, SliderMode, SliderThumb, SliderValues, ValueRange,
 };
-use zenui_behavior::kernel::{Behavior, BehaviorHost, HostClock};
+use zenui_behavior::kernel::{Behavior, BehaviorHost};
 use zenui_runtime::{
     ElementRef, Memo, MountError, MountPlan, MountResult, Read, Signal, element_ref, memo,
     mount_cx, signal,
@@ -157,7 +157,8 @@ pub(super) fn mount_slider(spec: SliderSpec) -> MountResult<MountPlan> {
     };
 
     let mut cx = mount_cx()?;
-    let mut host = BehaviorHost::mount(&mut cx, HostClock::new())?;
+    let clock = cx.clock()?;
+    let mut host = BehaviorHost::mount(&mut cx, clock)?;
     let config = SliderConfig::new(axis, direction).with_page_steps(options.get_page_steps());
     let enabled = !disabled.value_or(true);
     let initial_read_only = read_only.value_or(true);

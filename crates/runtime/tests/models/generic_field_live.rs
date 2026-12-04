@@ -170,7 +170,7 @@ fn a_remote_field_update_reaches_a_mounted_editor_and_text_binding() {
     let row = insert(&store, note(1, "alpha"));
     let mounts = Rc::new(Cell::new(0));
 
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     app.mount({
         let store = store.clone();
         let mounts = Rc::clone(&mounts);
@@ -226,7 +226,7 @@ fn an_equal_write_from_on_input_settles_the_mounted_editor() {
     insert(&store, note(1, "alpha"));
     let mounts = Rc::new(Cell::new(0));
 
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     app.mount({
         let store = store.clone();
         let mounts = Rc::clone(&mounts);
@@ -274,7 +274,7 @@ fn assert_on_input_equal_write_settles_the_editor() {
     let store = note_store();
     insert(&store, note(1, "alpha"));
     let mounts = Rc::new(Cell::new(0));
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     app.mount({
         let store = store.clone();
         let mounts = Rc::clone(&mounts);
@@ -334,7 +334,7 @@ fn FixedNoteEditor(
 }
 
 fn mount_fixed(store: &RowStore<Note>, row: RowId) -> Runtime {
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     let store = store.clone();
     app.mount(move || {
         let field = store.field::<String>(row, TEXT);
@@ -439,7 +439,7 @@ fn PendingEditDeleteNotes(store: RowStore<Note>, row: RowId) -> MountResult<Moun
 fn a_deleted_rows_pending_edit_keeps_the_local_text_until_unmount() {
     let store = note_store();
     let row = insert(&store, note(1, "alpha"));
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     app.mount({
         let store = store.clone();
         move || view! { <PendingEditDeleteNotes store={store} row={row} /> }
@@ -589,7 +589,7 @@ fn a_structure_error_after_the_value_stage_settles_the_deletion() {
     let store = note_store();
     let row = insert(&store, note(1, "alpha"));
     let armed = Rc::new(Cell::new(false));
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     app.mount({
         let store = store.clone();
         let armed = Rc::clone(&armed);
@@ -658,7 +658,7 @@ fn a_structure_error_after_the_value_stage_settles_the_deletion() {
 fn a_failed_flush_before_the_value_stage_keeps_the_deletion_for_the_retry() {
     let store = note_store();
     let row = insert(&store, note(1, "alpha"));
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     app.mount({
         let store = store.clone();
         move || view! { <DeleteWithMemoFaultNotes store={store} row={row} /> }
@@ -765,7 +765,7 @@ fn PreValueStageFaultThenDelete(store: RowStore<Note>, row: RowId) -> MountResul
 fn a_later_turn_deletion_after_a_pre_value_stage_failure_keeps_the_local_text_until_unmount() {
     let store = note_store();
     let row = insert(&store, note(1, "alpha"));
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     app.mount({
         let store = store.clone();
         move || view! { <PreValueStageFaultThenDelete store={store} row={row} /> }
@@ -898,7 +898,7 @@ fn a_post_value_stage_command_failure_keeps_the_pending_edit() {
     let store = note_store();
     let row = insert(&store, note(1, "alpha"));
     let armed = Rc::new(Cell::new(false));
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     app.mount({
         let store = store.clone();
         let armed = Rc::clone(&armed);
@@ -1007,7 +1007,7 @@ fn ComposingPanicEditor(store: RowStore<Note>, row: RowId) -> MountResult<MountP
 fn a_panicking_composition_input_abandons_the_dispatch() {
     let store = note_store();
     let row = insert(&store, note(1, "alpha"));
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     app.mount({
         let store = store.clone();
         move || view! { <ComposingPanicEditor store={store} row={row} /> }
@@ -1110,7 +1110,7 @@ fn CompositionEndPanicEditor(store: RowStore<Note>, row: RowId) -> MountResult<M
 fn a_panicking_composition_end_abandons_the_dispatch() {
     let store = note_store();
     let row = insert(&store, note(1, "alpha"));
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     app.mount({
         let store = store.clone();
         move || view! { <CompositionEndPanicEditor store={store} row={row} /> }
@@ -1234,7 +1234,7 @@ fn OlderPendingEditThenCompositionPanic(
 fn a_panicking_composition_end_keeps_an_older_pending_edit() {
     let store = note_store();
     let row = insert(&store, note(1, "alpha"));
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     app.mount({
         let store = store.clone();
         move || view! { <OlderPendingEditThenCompositionPanic store={store} row={row} /> }
@@ -1342,7 +1342,7 @@ fn SameTurnDeleteEditor(store: RowStore<Note>, row: RowId) -> MountResult<MountP
 fn an_on_input_deletion_settles_the_edit_to_the_last_committed_value() {
     let store = note_store();
     let row = insert(&store, note(1, "alpha"));
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     app.mount({
         let store = store.clone();
         move || view! { <SameTurnDeleteEditor store={store} row={row} /> }
@@ -1422,7 +1422,7 @@ fn TwoEditorsOneField(store: RowStore<Note>, row: RowId) -> MountResult<MountPla
 fn releasing_one_of_two_editors_keeps_the_shared_field_epoch() {
     let store = note_store();
     let row = insert(&store, note(1, "alpha"));
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     app.mount({
         let store = store.clone();
         move || view! { <TwoEditorsOneField store={store} row={row} /> }
@@ -1523,7 +1523,7 @@ fn FailedFlushNotes(store: RowStore<Note>, row: RowId) -> MountResult<MountPlan>
 fn a_failed_flush_does_not_reapply_the_update_attempt() {
     let store = note_store();
     let row = insert(&store, note(1, "alpha"));
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     app.mount({
         let store = store.clone();
         move || view! { <FailedFlushNotes store={store} row={row} /> }
@@ -1622,7 +1622,7 @@ fn RetainedFieldReplayNotes(store: RowStore<Note>, row: RowId) -> MountResult<Mo
 fn a_retry_replays_retained_real_field_changes_before_settling_the_edit() {
     let store = note_store();
     let row = insert(&store, note(1, "alpha"));
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     app.mount({
         let store = store.clone();
         move || view! { <RetainedFieldReplayNotes store={store} row={row} /> }
@@ -1704,7 +1704,7 @@ fn RetainedRemovalReplayNotes(store: RowStore<Note>, row: RowId) -> MountResult<
 fn a_retry_replays_a_retained_removal_before_settling_the_edit() {
     let store = note_store();
     let row = insert(&store, note(1, "alpha"));
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     app.mount({
         let store = store.clone();
         move || view! { <RetainedRemovalReplayNotes store={store} row={row} /> }
@@ -1802,7 +1802,7 @@ fn PreStepFaultNotes(store: RowStore<Note>, row: RowId) -> MountResult<MountPlan
 fn a_turn_aborted_before_step_zero_does_not_settle_the_next_edit() {
     let store = note_store();
     let row = insert(&store, note(1, "alpha"));
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     app.mount({
         let store = store.clone();
         move || view! { <PreStepFaultNotes store={store} row={row} /> }
@@ -1863,7 +1863,7 @@ fn a_turn_aborted_before_step_zero_does_not_settle_the_next_edit() {
 fn a_refresh_before_the_next_turn_applies_a_leftover_attempt() {
     let store = note_store();
     let row = insert(&store, note(1, "alpha"));
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     app.mount({
         let store = store.clone();
         move || view! { <PreStepFaultNotes store={store} row={row} /> }
@@ -1968,7 +1968,7 @@ fn another_runtimes_equal_write_does_not_settle_this_runtimes_edit() {
     let store = note_store();
     let row = insert(&store, note(1, "alpha"));
 
-    let mut writer = Runtime::new();
+    let mut writer = Runtime::with_clock(FakeClock::new());
     writer
         .mount({
             let store = store.clone();
@@ -1979,7 +1979,7 @@ fn another_runtimes_equal_write_does_not_settle_this_runtimes_edit() {
 
     // 两个 runtime 同时观察同一个 RowStore：写入者的提交也会进入被观察者
     // 的 PendingChanges，但它不是被观察者当前 turn 的处理器写入。
-    let mut editor = Runtime::new();
+    let mut editor = Runtime::with_clock(FakeClock::new());
     editor
         .mount({
             let store = store.clone();
@@ -2061,7 +2061,7 @@ fn FlushWriteNotes(store: RowStore<Note>, row: RowId) -> MountResult<MountPlan> 
 fn a_flush_time_equal_write_does_not_settle_the_following_edit() {
     let store = note_store();
     let row = insert(&store, note(1, "alpha"));
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     app.mount({
         let store = store.clone();
         move || view! { <FlushWriteNotes store={store} row={row} /> }
@@ -2167,7 +2167,7 @@ fn a_cross_runtime_real_write_reaches_the_mounted_editor() {
     let store = note_store();
     let row = insert(&store, note(1, "alpha"));
 
-    let mut writer = Runtime::new();
+    let mut writer = Runtime::with_clock(FakeClock::new());
     writer
         .mount({
             let store = store.clone();
@@ -2176,7 +2176,7 @@ fn a_cross_runtime_real_write_reaches_the_mounted_editor() {
         .expect("mount the writer runtime");
     assert_eq!(text_of(&writer, "remote text 1"), "alpha");
 
-    let mut editor = Runtime::new();
+    let mut editor = Runtime::with_clock(FakeClock::new());
     editor
         .mount({
             let store = store.clone();
@@ -2246,7 +2246,7 @@ fn a_cross_runtime_real_write_reaches_the_mounted_editor() {
 fn a_direct_update_before_a_turn_reaches_the_mounted_editor() {
     let store = note_store();
     let row = insert(&store, note(1, "alpha"));
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     app.mount({
         let store = store.clone();
         move || view! { <SharedEditorHost store={store} /> }
@@ -2296,7 +2296,7 @@ fn a_direct_update_before_a_turn_reaches_the_mounted_editor() {
 fn a_direct_equal_write_and_refresh_keeps_the_leftover_local_text() {
     let store = note_store();
     let row = insert(&store, note(1, "alpha"));
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     app.mount({
         let store = store.clone();
         move || view! { <PassiveEditorNotes store={store} /> }
@@ -2384,7 +2384,7 @@ fn PreStepRealFaultNotes(store: RowStore<Note>, row: RowId) -> MountResult<Mount
 fn a_turn_faulting_before_step_zero_still_delivers_a_real_change() {
     let store = note_store();
     let row = insert(&store, note(1, "alpha"));
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     app.mount({
         let store = store.clone();
         move || view! { <PreStepRealFaultNotes store={store} row={row} /> }
@@ -2477,7 +2477,7 @@ fn FlushRealWriteNotes(store: RowStore<Note>, row: RowId) -> MountResult<MountPl
 fn a_flush_time_real_write_reaches_the_editor_on_the_next_turn() {
     let store = note_store();
     let row = insert(&store, note(1, "alpha"));
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     app.mount({
         let store = store.clone();
         move || view! { <FlushRealWriteNotes store={store} row={row} /> }
@@ -2535,7 +2535,7 @@ fn LoneNoteEditor(field: Field<String>) -> MountResult<MountPlan> {
 fn a_lone_mounted_editor_reports_a_deleted_row_and_keeps_its_value() {
     let store = note_store();
     let row = insert(&store, note(1, "alpha"));
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     {
         let store = store.clone();
         app.mount(move || {
@@ -2589,7 +2589,7 @@ fn MountedDeleteFault(store: RowStore<Note>, row: RowId) -> MountResult<MountPla
 fn a_mounted_generic_field_reports_one_exact_deletion_fault_and_stays_mounted() {
     let store = note_store();
     let row = insert(&store, note(1, "alpha"));
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     app.mount({
         let store = store.clone();
         move || view! { <MountedDeleteFault store={store} row={row} /> }
@@ -2684,7 +2684,7 @@ fn CrossFieldEditor(store: RowStore<Note>, row: RowId) -> MountResult<MountPlan>
 fn a_same_turn_update_of_another_field_settles_the_editor() {
     let store = note_store();
     let row = insert(&store, note(1, "alpha"));
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     app.mount({
         let store = store.clone();
         move || view! { <CrossFieldEditor store={store} row={row} /> }
@@ -2788,7 +2788,7 @@ fn keydown_write_app(write: KeydownWrite) -> (Runtime, RowStore<Note>, RowId, Ro
     let store = note_store();
     let row = insert(&store, note(1, "alpha"));
     let other = insert(&store, note(2, "omega"));
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     app.mount({
         let store = store.clone();
         move || view! { <KeydownWriteNotes store={store} row={row} other={other} write={write} /> }
@@ -2957,7 +2957,7 @@ fn KeydownDeleteEditor(store: RowStore<Note>, row: RowId) -> MountResult<MountPl
 fn a_pre_dispatch_deletion_still_settles_the_default_edit() {
     let store = note_store();
     let row = insert(&store, note(1, "alpha"));
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     app.mount({
         let store = store.clone();
         move || view! { <KeydownDeleteEditor store={store} row={row} /> }
@@ -3019,7 +3019,7 @@ fn ExternalStoreEditor(store: RowStore<Note>, row: RowId) -> MountResult<MountPl
 fn unmounting_the_last_editor_releases_the_attempt_entry() {
     let store = note_store();
     let row = insert(&store, note(1, "alpha"));
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     app.mount({
         // 测试持有 Store 句柄：编辑器卸载后 Store 仍然存活，回收只能来自
         // 最后一个消费者边消失，而不是 Store 析构。
@@ -3099,7 +3099,7 @@ fn ExternalStoreEditorWithText(store: RowStore<Note>, row: RowId) -> MountResult
 fn unmounting_the_editor_keeps_the_surviving_bindings_field_epoch() {
     let store = note_store();
     let row = insert(&store, note(1, "alpha"));
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     app.mount({
         let store = store.clone();
         move || view! { <ExternalStoreEditorWithText store={store} row={row} /> }
@@ -3227,7 +3227,7 @@ fn WindowEditor(store: RowStore<Note>, row: RowId) -> MountResult<MountPlan> {
 fn closing_the_last_window_releases_the_editors_field_attempts() {
     let store = note_store();
     let row = insert(&store, note(1, "alpha"));
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     let window = app
         .open_window("main", {
             let store = store.clone();
@@ -3308,7 +3308,7 @@ fn StoreEqualChangeWitness(store: RowStore<Note>, row: RowId) -> MountResult<Mou
 fn a_store_commit_from_a_change_handler_is_a_committed_visible_write() {
     let store = note_store();
     let row = insert(&store, note(1, "alpha"));
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     app.mount({
         let store = store.clone();
         move || view! { <StoreChangeWitness store={store} row={row} /> }
@@ -3344,7 +3344,7 @@ fn a_store_commit_from_a_change_handler_is_a_committed_visible_write() {
 fn an_equal_store_write_does_not_enter_the_handler_witness() {
     let store = note_store();
     let row = insert(&store, note(1, "alpha"));
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     app.mount({
         let store = store.clone();
         move || view! { <StoreEqualChangeWitness store={store} row={row} /> }

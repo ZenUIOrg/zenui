@@ -9,7 +9,7 @@ use super::support::{children, direct_text, element, snapshot, style};
 
 #[test]
 fn an_avatar_without_an_image_derives_initials_and_publishes_an_image_name() {
-    let mut runtime = Runtime::new();
+    let mut runtime = Runtime::with_clock(FakeClock::new());
     runtime
         .mount(|| {
             view! {
@@ -44,7 +44,7 @@ fn an_avatar_without_an_image_derives_initials_and_publishes_an_image_name() {
 
 #[test]
 fn an_image_avatar_composes_a_decorative_image_leaf_with_its_fit() {
-    let mut runtime = Runtime::new();
+    let mut runtime = Runtime::with_clock(FakeClock::new());
     runtime
         .mount(|| {
             view! {
@@ -76,7 +76,7 @@ fn an_image_avatar_composes_a_decorative_image_leaf_with_its_fit() {
 
 #[test]
 fn an_explicit_icon_fallback_replaces_initials() {
-    let mut runtime = Runtime::new();
+    let mut runtime = Runtime::with_clock(FakeClock::new());
     runtime
         .mount(|| {
             view! {
@@ -129,7 +129,7 @@ fn a_loading_image_avatar_shows_initials_and_swaps_to_the_image_when_ready() {
         }
     }
 
-    let mut runtime = Runtime::new();
+    let mut runtime = Runtime::with_clock(FakeClock::new());
     runtime
         .mount(|| view! { <SwappingAvatar /> })
         .expect("mount");
@@ -178,7 +178,7 @@ fn a_loading_image_avatar_shows_initials_and_swaps_to_the_image_when_ready() {
 
 #[test]
 fn a_failed_image_avatar_prefers_the_explicit_fallback_icon() {
-    let mut runtime = Runtime::new();
+    let mut runtime = Runtime::with_clock(FakeClock::new());
     runtime
         .mount(|| {
             view! {
@@ -206,7 +206,7 @@ fn a_failed_image_avatar_prefers_the_explicit_fallback_icon() {
 
 #[test]
 fn an_empty_name_or_empty_image_key_is_rejected() {
-    let mut runtime = Runtime::new();
+    let mut runtime = Runtime::with_clock(FakeClock::new());
     let error = runtime
         .mount(|| {
             view! { <Avatar name="  " options={AvatarOptions::default()} /> }
@@ -217,7 +217,7 @@ fn an_empty_name_or_empty_image_key_is_rejected() {
         "{error:?}"
     );
 
-    let mut runtime = Runtime::new();
+    let mut runtime = Runtime::with_clock(FakeClock::new());
     let error = runtime
         .mount(|| {
             view! {

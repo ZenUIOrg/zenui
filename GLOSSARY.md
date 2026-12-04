@@ -80,8 +80,16 @@ _Avoid_: behavior runtime, state hooks
 _Avoid_: widget id, handler handle
 
 **Behavior timer**:
-行为过渡返回的一次性计时器命令（`TimerCommand::Set`/`Cancel`）：host 以“实例 + `TimerId`”为键，在注入时钟到期时派发类型化事件；重复 Set 替换，停止或卸载后取消（[行为内核](docs/internals/行为内核.md)）。
+行为过渡返回的一次性计时器命令（`TimerCommand::Set`/`Cancel`）：host 以“实例 + `TimerId`”为键，在注入时钟到期时派发类型化事件；重复 Set 替换，停止或卸载后取消。`due_timers` 冻结带实例代际、标识与插入版本的 `TimerTicket`，`fire_timer` 重验后派发；新增、替换、取消或到期移除都通过 `timers_changed` 通知适配器推进调度修订号（[行为内核](docs/internals/行为内核.md)）。
 _Avoid_: sleep, polling timer
+
+**Injected runtime clock**:
+每个 `Runtime` 在构造时选择的唯一时钟来源：生产为单调 `Instant`，headless 为可推进的 `FakeClock`；挂载后不替换。`RuntimeClock` 是只读句柄，turn 内返回最外层 turn 的固定采样，turn 外返回来源当前值；所有处理器入口在最外层采样一次，行为 `now()`、计时器截止与事件载荷共用它。组件适配器不再自建 `HostClock::new()`（[ADR-0063](docs/adr/0063-runtime-deadline-scheduling.md)、[响应式与呈现](docs/internals/响应式与呈现.md#turn-与入口)）。
+_Avoid_: system clock, component clock
+
+**Deadline source**:
+登记到 runtime 的唤醒来源协议：`next_timeout` 只查询下一剩余时间，`prepare` 只冻结本轮到期身份，`execute_next` 在可写 Event turn 中逐项重验并执行。组件来源、长按与应用延迟任务是不同来源；runtime 聚合成一个 OS 截止定时器，失败或 panic 只把该登记标为 `Faulted`（[ADR-0063](docs/adr/0063-runtime-deadline-scheduling.md)、[行为内核](docs/internals/行为内核.md#时钟与计时器)）。
+_Avoid_: timer registry, global timer queue
 
 **Pressable**:
 `zenui::ui::behavior::pressable` 的可按下行为：指针按下/抬起/取消维护按压瞬态，Enter/Space 与运行时已路由的 click/tap 产生一条 `Command::Activate`，按下可发出焦点与指针捕获命令，禁用/inert 门结束瞬态，可切换时维护 `aria_pressed`。激活归属（行为拥有或运行时路由）决定谁产生激活，指针抬起从不自行激活（[可按下行为](docs/internals/可按下行为.md)）。
@@ -236,6 +244,10 @@ _Avoid_: file picker, host task, drag event (when meaning the SDK event), drop t
 **Host task**:
 由后端服务而不是 worker 线程完成的任务；任务记录没有结果通道，只能经 `Runtime` 的宿主完成入口以恰好一次的方式完成，并在 `Delivery` turn 交付。文件对话框是当前的宿主任务；它与 worker 共享 Task 句柄和 continuation，但不被 `settle_tasks` 等待。
 _Avoid_: host worker, UI task, dialog task, file drop
+
+**Scheduled task**:
+`TaskScope::spawn_after(after, job)` 登记的应用或窗口延迟任务。登记后处于 `TaskStatus::Scheduled`，不创建 worker、不占 sleep 线程；到期后由 `Runtime::dispatch_tick` 重验所有权与取消状态，启动一次 job 并进入 `Running`，结果继续经 `Completed` 与 Delivery 交付。取消幂等：等待中移除截止并释放 job，运行中置位协作取消令牌并阻止结果交付（[窗口与任务](docs/guide/窗口与任务.md)）。
+_Avoid_: sleep task, timer thread
 
 **Host**:
 拥有原生窗口、事件循环、DPI 与 surface，并驱动 target runtime 的平台层。

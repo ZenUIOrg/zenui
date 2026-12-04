@@ -80,7 +80,7 @@ fn note_store() -> RowStore<Note> {
 
 #[test]
 fn released_store_readers_leave_storage_accounting() {
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     app.mount(|| view! { <ReaderChurn /> }).expect("mount");
     // 运行时自己的 Todo Store 读取器常驻；其余条目跟随挂载。
     let baseline = app.storage_report();
@@ -140,7 +140,7 @@ fn released_store_readers_leave_storage_accounting() {
 
 #[test]
 fn a_live_store_keeps_its_reader_across_window_release() {
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     let initial = app.storage_report();
     let initial_memory = app.memory_report();
     let store = note_store();
@@ -250,7 +250,7 @@ fn BrokenRows() -> MountResult<MountPlan> {
 
 #[test]
 fn failed_opens_reclaim_their_store_readers() {
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     app.declare_windows(|catalog| {
         catalog.window(WindowSpec::new("bad").primary(), |_| {
             view! { <BrokenRows /> }
@@ -291,7 +291,7 @@ fn failed_opens_reclaim_their_store_readers() {
 
 #[test]
 fn failed_mounts_reclaim_their_store_readers() {
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     let baseline = app.storage_report();
     let baseline_memory = app.memory_report();
 
@@ -352,7 +352,7 @@ fn RefreshShowSlot(when: Memo<bool>, then: ChildrenFactory) -> MountResult<Mount
 
 #[test]
 fn failed_turns_reclaim_their_store_readers() {
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     app.mount(|| view! { <RefreshBrokenRowsHost /> })
         .expect("mount the failing branch host");
     let baseline = app.storage_report();
@@ -393,7 +393,7 @@ fn failed_turns_reclaim_their_store_readers() {
 /// 读取器映射。
 #[test]
 fn failed_public_refreshes_reclaim_their_store_readers() {
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     app.mount(|| view! { <RefreshBrokenRowsHost /> })
         .expect("mount the failing branch host");
     app.click_label("arm")

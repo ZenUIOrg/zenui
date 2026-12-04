@@ -112,7 +112,7 @@ fn RootShow() -> MountResult<MountPlan> {
 }
 
 fn mount_root(component: impl FnOnce() -> MountResult<MountPlan> + 'static) -> Runtime {
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     app.mount(component).expect("mount");
     let report = app.refresh().expect("drain the mount report");
     assert!(report.is_ok(), "mount: {:?}", report.errors());
@@ -305,7 +305,7 @@ fn for_insert_delete_and_reorder_publish_exact_deltas() {
 
 #[test]
 fn a_row_window_shift_shares_the_rows_that_stay_visible() {
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     let window = app
         .open_window("main", |_| view! { <WindowList /> })
         .expect("open the window");

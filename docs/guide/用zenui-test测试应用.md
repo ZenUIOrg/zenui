@@ -48,6 +48,8 @@ fn a_click_updates_the_window() -> Result<(), zenui_test::TestError> {
 
 `TestWindow` 按 `label`（旧名 `aria:label`）在**该棵树内**查找；同名标签在同一棵树中出现多次时返回 `LookupError::Ambiguous`，不会静默取第一个。重复标签确实需要时用 `win.nodes(label)?` 读取全部匹配。
 
+`TestWindow::hide()` / `show()` 模拟原生窗口被隐藏与重新显示：activation、树、焦点与本地编辑状态保留，隐藏期间不接收输入、不发布呈现，也不执行该窗口的组件截止来源；show 后未取消且已到期的工作在下一次 tick 执行一次。
+
 ## 注入输入
 
 - `click(label)`：完整路由（closest-wins），返回 `TurnReport`。
@@ -60,6 +62,8 @@ fn a_click_updates_the_window() -> Result<(), zenui_test::TestError> {
 - `select(label, start, end)`：设置字符 selection，不派发事件。
 - `key(key, modifiers)`：发给当前焦点节点；窗口没有焦点时发给窗口根。
 - `focus(label)`、`copy()`、`cut()`、`paste()`、`command(id, source)`。
+- `advance_time(delta)` / `set_time(now)`：推进或设置 runtime 假时钟，不自动结算；随后调用 `tick()`。
+- `tick()`：调用 `Runtime::dispatch_tick` 并结算窗口/会话请求。`TestWindow` 与 `TestApp` 都提供同一入口；toast、长按与应用延迟任务都经它到期。
 - `scroll_offset()`：当前测试宿主持有的窗口根滚动偏移。
 - `scroll_to(offset)` / `scroll_container_to(node, offset)`：把窗口根或某个元素滚动容器移到给定呈现偏移；按当前场景夹取后批量更新行窗口。目标不是滚动容器时返回 `TestError::NotScrollContainer`。
 
@@ -105,6 +109,6 @@ headless 根树与窗口不能同时挂载；这是 runtime 的既有约束，�
 
 ## 不承诺的能力
 
-- 没有 `TestClock`：任务使用真实 worker，`settle_tasks` 阻塞到批次完成。
-- 不模拟 device loss、COM、UIA provider、真实 IME 或像素帧。
+- 没有真实 OS 定时器或帧调度：`TestApp` 默认用 runtime 假时钟，时间只在 `advance_time`/`set_time` 后前进；组件截止必须显式 `tick`。任务仍使用真实 worker，`settle_tasks` 阻塞到批次完成，且不会启动等待中的 `Scheduled` 任务。
+- 不模拟 device loss、COM、UIA provider、真实 IME 或像素帧；`hide()`/`show()` 只改运行时可见性，不创建或隐藏 HWND。
 - 可见窗口的 DPI、OLE 拖放与 Narrator 仍由 `zenui-platform-tests` 或人工验收覆盖。

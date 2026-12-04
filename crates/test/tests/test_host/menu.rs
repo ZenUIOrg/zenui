@@ -1121,7 +1121,7 @@ fn DuplicateKeyProbe() -> MountResult<MountPlan> {
 
 #[test]
 fn duplicate_item_keys_are_rejected_at_mount() {
-    let mut runtime = Runtime::new();
+    let mut runtime = Runtime::with_clock(FakeClock::new());
     let error = runtime
         .mount(|| view! { <DuplicateKeyProbe /> })
         .expect_err("duplicate keys must fail the mount");

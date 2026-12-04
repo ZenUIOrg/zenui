@@ -148,7 +148,7 @@ fn open(app: &mut Runtime) -> WindowCtx {
 
 #[test]
 fn a_window_owned_task_delivers_inside_its_activation() {
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     let window = open(&mut app);
 
     app.click_text("Window task").expect("spawn");
@@ -166,7 +166,7 @@ fn a_window_owned_task_delivers_inside_its_activation() {
 
 #[test]
 fn drive_tasks_polls_ready_results_without_blocking() {
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     let window = open(&mut app);
 
     let task = app.spawn_task(window.task_scope(), |_| 9).expect("spawn");
@@ -187,7 +187,7 @@ fn drive_tasks_polls_ready_results_without_blocking() {
 
 #[test]
 fn an_app_continuation_writing_a_disposed_window_signal_is_rejected() {
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     let window = open(&mut app);
 
     app.click_text("Disposed app task").expect("spawn");
@@ -208,7 +208,7 @@ fn an_app_continuation_writing_a_disposed_window_signal_is_rejected() {
 
 #[test]
 fn a_panicking_read_scope_does_not_poison_later_delivery() {
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     let window = open(&mut app);
 
     app.click_text("With disposed app task").expect("spawn");
@@ -229,7 +229,7 @@ fn a_panicking_read_scope_does_not_poison_later_delivery() {
 
 #[test]
 fn a_panicking_worker_is_visible_and_never_delivers() {
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     let window = open(&mut app);
 
     let task = app
@@ -245,7 +245,7 @@ fn a_panicking_worker_is_visible_and_never_delivers() {
 
 #[test]
 fn a_panicking_continuation_is_reported_and_restores_the_context() {
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     let window = open(&mut app);
 
     let task = app.spawn_task(window.task_scope(), |_| 3).expect("spawn");
@@ -269,7 +269,7 @@ fn a_panicking_continuation_is_reported_and_restores_the_context() {
 
 #[test]
 fn completion_is_distinct_from_delivery_and_a_late_continuation_runs() {
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     let window = open(&mut app);
 
     let task = app.spawn_task(window.task_scope(), |_| 7).expect("spawn");
@@ -294,7 +294,7 @@ fn completion_is_distinct_from_delivery_and_a_late_continuation_runs() {
 
 #[test]
 fn closing_a_window_cancels_window_owned_delivery() {
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     let window = open(&mut app);
 
     app.click_text("Slow window task").expect("spawn");
@@ -317,7 +317,7 @@ fn closing_a_window_cancels_window_owned_delivery() {
 
 #[test]
 fn reopening_uses_a_new_activation_and_discards_the_old_delivery() {
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     let first = open(&mut app);
     let stale_scope = first.task_scope();
 
@@ -345,7 +345,7 @@ fn reopening_uses_a_new_activation_and_discards_the_old_delivery() {
 
 #[test]
 fn an_app_owned_task_commits_the_shared_model_after_the_window_closes() {
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     let first = open(&mut app);
 
     app.click_text("App task").expect("spawn");
@@ -364,7 +364,7 @@ fn an_app_owned_task_commits_the_shared_model_after_the_window_closes() {
 
 #[test]
 fn delivery_obeys_context_checks_and_later_delivery_recovers() {
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     let _window = open(&mut app);
 
     app.click_text("Bad app task").expect("spawn");
@@ -391,7 +391,7 @@ fn delivery_obeys_context_checks_and_later_delivery_recovers() {
 
 #[test]
 fn unsupported_abilities_and_stale_windows_are_clear_errors() {
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     let first = open(&mut app);
 
     assert!(matches!(
@@ -409,7 +409,7 @@ fn unsupported_abilities_and_stale_windows_are_clear_errors() {
 
 #[test]
 fn task_status_tracks_completion_and_delivery() {
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     let window = open(&mut app);
 
     let task = app.spawn_task(window.task_scope(), |_| 5).expect("spawn");
@@ -427,7 +427,7 @@ fn task_status_tracks_completion_and_delivery() {
 
 #[test]
 fn a_closed_window_cancels_status_and_rejects_late_registration() {
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     let window = open(&mut app);
 
     let task = app.spawn_task(window.task_scope(), |_| 5).expect("spawn");
@@ -445,8 +445,8 @@ fn a_closed_window_cancels_status_and_rejects_late_registration() {
 
 #[test]
 fn handles_from_another_runtime_are_clear_errors() {
-    let mut first = Runtime::new();
-    let mut second = Runtime::new();
+    let mut first = Runtime::with_clock(FakeClock::new());
+    let mut second = Runtime::with_clock(FakeClock::new());
     let first_window = open(&mut first);
     let second_window = open(&mut second);
 
@@ -498,7 +498,7 @@ fn handles_from_another_runtime_are_clear_errors() {
 
 #[test]
 fn a_failing_window_factory_releases_resources_and_can_retry() {
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
 
     let failure = app.open_window("main", |_| {
         let created = signal(1);
@@ -525,7 +525,7 @@ fn a_failing_window_factory_releases_resources_and_can_retry() {
 
 #[test]
 fn a_failing_child_mount_aborts_the_window_plan_and_can_retry() {
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
 
     let failure = app.open_window("main", |_| view! { <FailingInner /> });
     assert!(matches!(
@@ -542,7 +542,7 @@ fn a_failing_child_mount_aborts_the_window_plan_and_can_retry() {
 
 #[test]
 fn a_binding_fault_aborts_the_window_plan_and_can_retry() {
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
 
     let failure = app.open_window("main", |_| view! { <FaultingBinding /> });
     assert!(matches!(
@@ -565,7 +565,7 @@ fn a_failed_window_factory_cancels_tasks_started_in_its_setup() {
     use std::cell::Cell;
     use std::rc::Rc;
 
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     let started: Rc<Cell<Option<Task<()>>>> = Rc::new(Cell::new(None));
     let slot = Rc::clone(&started);
 
@@ -601,7 +601,7 @@ fn BatchProbe(value: Signal<u32>) -> MountResult<MountPlan> {
 
 #[test]
 fn one_delivery_batch_flushes_once_after_all_continuations() {
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     let value = app.setup(|| signal(0u32)).expect("application setup");
     app.open_window("main", move |_| view! { <BatchProbe value={value} /> })
         .expect("open the batch probe window");
@@ -650,7 +650,7 @@ fn TaskFailingB() -> MountResult<MountPlan> {
 
 #[test]
 fn a_delivery_batch_reports_every_failing_tree() {
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     let broken = app.setup(|| signal(false)).expect("application setup");
     app.declare_windows(move |catalog| {
         catalog.window(WindowSpec::new("a").primary(), move |_| {
@@ -690,7 +690,7 @@ fn a_delivery_batch_reports_every_failing_tree() {
 
 #[test]
 fn a_panicking_continuation_flushes_prior_writes_and_stops_the_batch() {
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     let value = app.setup(|| signal(0u32)).expect("application setup");
     app.open_window("main", move |_| view! { <BatchProbe value={value} /> })
         .expect("open the batch probe window");
@@ -745,7 +745,7 @@ struct CloseTaskHarness {
 }
 
 fn open_close_tasks() -> CloseTaskHarness {
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     let written = app.setup(|| signal(0u32)).expect("application setup");
     app.declare_windows(move |catalog| {
         catalog.window(
@@ -1213,7 +1213,7 @@ struct TwoEpochHarness {
 }
 
 fn open_two_close_tasks() -> TwoEpochHarness {
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     app.declare_windows(|catalog| {
         catalog.window(
             WindowSpec::new("main")
@@ -1420,7 +1420,7 @@ fn DeliveryBlurProbe(victim_gone: Signal<bool>) -> MountResult<MountPlan> {
 
 #[test]
 fn a_delivery_batch_reports_a_batch_end_blur_handler_error() {
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     let gone = app.setup(|| signal(false)).expect("application setup");
     app.open_window("main", move |_| {
         view! { <DeliveryBlurProbe victim_gone={gone} /> }
@@ -1481,7 +1481,7 @@ fn PanickingDeliveryBlurProbe(victim_gone: Signal<bool>) -> MountResult<MountPla
 
 #[test]
 fn a_delivery_batch_reports_a_panicking_batch_end_blur_handler() {
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     let gone = app.setup(|| signal(false)).expect("application setup");
     app.open_window("main", move |_| {
         view! { <PanickingDeliveryBlurProbe victim_gone={gone} /> }
@@ -1527,7 +1527,7 @@ fn a_delivery_batch_reports_a_panicking_batch_end_blur_handler() {
 
 #[test]
 fn a_delivery_batch_reports_request_budget_exhaustion_from_a_continuation() {
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     app.declare_windows(|catalog| {
         catalog.window(WindowSpec::new("main").primary(), |_| {
             view! { <view><text aria:label="main">"main"</text></view> }
@@ -1657,7 +1657,7 @@ fn a_non_turn_refresh_blur_error_is_not_claimed_by_a_later_delivery_batch() {
         .0;
 
     let blurs = Rc::new(Cell::new(0_u32));
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     app.mount({
         let store = store.clone();
         let blurs = Rc::clone(&blurs);
@@ -1766,7 +1766,7 @@ fn a_delivery_batch_reports_a_batch_end_field_fault() {
         })
         .expect("insert the row")
         .0;
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     let field_store = store.clone();
     let field = app
         .setup(move || field_store.field::<String>(row, BATCH_TEXT))
@@ -1813,7 +1813,7 @@ fn CleanupTailProbe(gone: Signal<bool>) -> MountResult<MountPlan> {
 /// 批次末结构 flush 卸载分支时运行的 cleanup panic 属于本批次报告。
 #[test]
 fn a_delivery_batch_reports_a_batch_end_cleanup_panic() {
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     let gone = app.setup(|| signal(true)).expect("application setup");
     app.open_window("main", move |_| view! { <CleanupTailProbe gone={gone} /> })
         .expect("open the cleanup probe window");

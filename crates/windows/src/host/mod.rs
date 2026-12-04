@@ -149,10 +149,20 @@ mod host_message {
     pub(super) const DROP: u32 = WM_APP + 5;
     /// 交付重驱动；一轮交付达到上限后把剩余就绪 step 交回消息循环。
     pub(super) const REDRIVE: u32 = WM_APP + 6;
+    /// 调度修订号变化；宿主重新核对唯一截止唤醒并重设定时器。
+    pub(super) const SCHEDULE: u32 = WM_APP + 7;
 
     /// 注册表全集；窗口过程与 `handle_message` 显式认领它们，保留值不会落入
     /// 窗口输入路由。
-    pub(super) const ALL: [u32; 6] = [WAKE, DEVICE_LOSS, UIA_ACTION, TRAY_CALLBACK, DROP, REDRIVE];
+    pub(super) const ALL: [u32; 7] = [
+        WAKE,
+        DEVICE_LOSS,
+        UIA_ACTION,
+        TRAY_CALLBACK,
+        DROP,
+        REDRIVE,
+        SCHEDULE,
+    ];
 }
 
 /// 一个宿主回合里最多交付的轮数。轮与轮之间结算请求；就绪状态由结算或
@@ -476,8 +486,6 @@ struct WindowHost {
     char_suppression: Option<CharSuppression>,
     caret_visible: bool,
     blink_timer: Option<usize>,
-    /// 当前 long-press 截止定时器；没有等待中的长按时为 `None`。
-    pointer_timer: Option<usize>,
     /// 下一动画帧的定时器；场景报告没有活动动画时为 `None`。
     motion_timer: Option<usize>,
     /// 上次同步场景动画时钟的时刻；空闲时为 `None`，避免空闲帧推进时钟。
@@ -557,9 +565,6 @@ struct WindowHost {
     /// 测试期代替 `GetPointerInfo`；合成指针消息没有真实设备状态。
     #[cfg(test)]
     test_pointer: Option<TestPointer>,
-    /// 测试期代替单调时钟；长按 timer 用确定的时间线验证。
-    #[cfg(test)]
-    test_pointer_time: Option<Duration>,
 }
 
 /// 测试注入的指针样本；消息类别仍由窗口消息决定。
@@ -607,6 +612,15 @@ pub struct Host {
     hinstance: HINSTANCE,
     /// runtime 只安装一个唤醒回调；合并标志与当前投递目标都属于整条交付通道。
     wake: Arc<WakeState>,
+    /// 承载唯一截止定时器的 HWND；窗口、隐藏窗口或常驻会话的托盘窗口。
+    ///
+    /// 定时器属于整个 runtime，不随单个窗口的输入门开关；承载窗口关闭时
+    /// 迁移到仍然存活的消息目标。
+    deadline_target: Option<HWND>,
+    /// 最近一次布置截止计划时看到的调度修订号。
+    deadline_revision: u64,
+    /// OS 定时器已触发或目标迁移；下一次同步必须重新布置，即使修订号未变。
+    deadline_force_sync: bool,
     windows: BTreeMap<&'static str, WindowHost>,
     /// HWND 值到目录键的路由表；窗口销毁时同步移除。
     hwnds: BTreeMap<isize, &'static str>,
@@ -948,6 +962,7 @@ impl Drop for Host {
         // 每个窗口的 activation。
         self.remove_tray_icon();
         self.wake.close();
+        self.stop_deadline_timer();
         for window in self.windows.values() {
             window.kill_timer();
         }

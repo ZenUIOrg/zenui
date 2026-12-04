@@ -80,7 +80,7 @@ fn MenuTargets() -> MountResult<MountPlan> {
 }
 
 fn targets() -> (Runtime, NodeId, NodeId, NodeId, NodeId) {
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     app.mount(|| view! { <MenuTargets /> }).expect("mount");
     let editor = node(&app, "editor");
     let locked = node(&app, "locked");

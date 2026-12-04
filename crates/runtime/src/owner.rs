@@ -123,6 +123,46 @@ impl<'a> MountCx<'a> {
     pub fn on_cleanup(&mut self, cleanup: impl FnOnce() + 'static) -> Result<(), CreationError> {
         crate::signal::push_cleanup_in(self.owner, Box::new(cleanup))
     }
+
+    /// 本 runtime 的只读时钟句柄；行为适配器用它代替私有 `HostClock`。
+    ///
+    /// 返回的句柄在 turn 内读取外层 turn 的固定读数，turn 外读取来源当前
+    /// 值。没有安装 runtime 或 owner 属于另一个 runtime 时返回 typed 错误。
+    pub fn clock(&self) -> Result<crate::RuntimeClock, CreationError> {
+        let state = crate::context::current_state().ok_or(CreationError::NoRuntime)?;
+        let state = state.borrow();
+        if state.id != self.owner.runtime_id() {
+            return Err(CreationError::WrongRuntime);
+        }
+        Ok(state.clock.clone())
+    }
+
+    /// 在 owner 上登记一个截止来源。
+    ///
+    /// 登记属于当前 owner：挂载失败、结构分支未提交、owner 释放、窗口最终
+    /// 关闭或 quit 都会注销它；外部控制器持有的登记句柄不延长寿命。结构
+    /// staging 中的登记与拟议结构一起回滚，只有发布后才会参与宿主调度。
+    /// 来源按创建时的挂载树决定窗口隐藏/待决关闭期间是否参与聚合。
+    pub fn register_deadline_source(
+        &self,
+        source: impl crate::runtime::DeadlineSource + 'static,
+    ) -> Result<crate::runtime::DeadlineRegistration, CreationError> {
+        let state = crate::context::current_state().ok_or(CreationError::NoRuntime)?;
+        if state.borrow().id != self.owner.runtime_id() {
+            return Err(CreationError::WrongRuntime);
+        }
+        let id = {
+            let mut borrowed = state.borrow_mut();
+            borrowed.register_deadline(self.owner, Box::new(source))?
+        };
+        crate::runtime::drain_disposals(&state);
+        Ok(crate::runtime::DeadlineRegistration::new(
+            id.runtime,
+            id.slot,
+            id.generation,
+            std::rc::Rc::downgrade(&state),
+        ))
+    }
 }
 
 impl fmt::Debug for MountCx<'_> {

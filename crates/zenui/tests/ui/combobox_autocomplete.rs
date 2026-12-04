@@ -51,7 +51,7 @@ fn items() -> Vec<ListEntry> {
 
 #[test]
 fn a_combobox_mounts_combobox_value_and_list_semantics() {
-    let mut runtime = Runtime::new();
+    let mut runtime = Runtime::with_clock(FakeClock::new());
     runtime
         .mount(|| {
             reset_log();
@@ -118,7 +118,7 @@ fn a_combobox_mounts_combobox_value_and_list_semantics() {
 
 #[test]
 fn ime_composition_filters_and_opens_only_after_commit() {
-    let mut runtime = Runtime::new();
+    let mut runtime = Runtime::with_clock(FakeClock::new());
     runtime
         .mount(|| {
             reset_log();
@@ -191,7 +191,7 @@ fn ime_composition_filters_and_opens_only_after_commit() {
 
 #[test]
 fn escape_during_composition_cancels_without_closing_the_popup() {
-    let mut runtime = Runtime::new();
+    let mut runtime = Runtime::with_clock(FakeClock::new());
     runtime
         .mount(|| {
             reset_log();
@@ -245,7 +245,7 @@ fn escape_during_composition_cancels_without_closing_the_popup() {
 
 #[test]
 fn an_autocomplete_mounts_combobox_semantics_without_selection() {
-    let mut runtime = Runtime::new();
+    let mut runtime = Runtime::with_clock(FakeClock::new());
     runtime
         .mount(|| {
             reset_log();
@@ -292,7 +292,7 @@ fn an_autocomplete_mounts_combobox_semantics_without_selection() {
 
 #[test]
 fn uia_expand_collapse_and_selection_writes_use_the_same_paths() {
-    let mut runtime = Runtime::new();
+    let mut runtime = Runtime::with_clock(FakeClock::new());
     runtime
         .mount(|| {
             reset_log();

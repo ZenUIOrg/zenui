@@ -1,5 +1,6 @@
 #![allow(unused_braces)]
 
+use crate::FakeClock;
 use crate::runtime::*;
 use crate::{component, memo, signal, view};
 
@@ -25,7 +26,7 @@ fn Toggle() -> MountResult<MountPlan> {
 
 #[test]
 fn unmounting_clears_the_history_snapshot_text() {
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     app.mount(|| view! { <Toggle /> }).expect("mount");
     let input = app
         .presentation()
@@ -69,7 +70,7 @@ fn replacing_the_value_dispatches_one_input_and_records_one_undo_entry() {
     let seen = Rc::new(RefCell::new(Vec::new()));
     let input_calls = Rc::clone(&calls);
     let input_seen = Rc::clone(&seen);
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     app.mount(move || {
         let draft = signal(String::from("old"));
         view! {

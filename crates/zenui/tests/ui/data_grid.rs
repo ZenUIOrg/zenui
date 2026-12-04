@@ -72,7 +72,7 @@ fn mount_grid(
 ) -> Harness {
     let log: SelectionLog = Rc::new(RefCell::new(Vec::new()));
     let activated: ActivationLog = Rc::new(RefCell::new(Vec::new()));
-    let mut runtime = Runtime::new();
+    let mut runtime = Runtime::with_clock(FakeClock::new());
     {
         let log = Rc::clone(&log);
         let activated = Rc::clone(&activated);
@@ -452,7 +452,7 @@ fn mount_sort_probe(
     accept: bool,
 ) -> (Runtime, Rc<RefCell<Vec<Vec<DataGridSortKey>>>>) {
     let log = Rc::new(RefCell::new(Vec::new()));
-    let mut runtime = Runtime::new();
+    let mut runtime = Runtime::with_clock(FakeClock::new());
     runtime
         .mount({
             let log = Rc::clone(&log);
@@ -579,7 +579,7 @@ fn ControlledOrderProbe(
 fn mount_order_probe(accept: bool) -> (Runtime, Rc<RefCell<Vec<Vec<String>>>>) {
     let store = sample_store(3);
     let log = Rc::new(RefCell::new(Vec::new()));
-    let mut runtime = Runtime::new();
+    let mut runtime = Runtime::with_clock(FakeClock::new());
     runtime
         .mount({
             let log = Rc::clone(&log);
@@ -713,7 +713,7 @@ fn ControlledWidthProbe(
 fn mount_width_probe(direction: Direction) -> (Runtime, WidthLog) {
     let store = sample_store(3);
     let log = Rc::new(RefCell::new(Vec::new()));
-    let mut runtime = Runtime::new();
+    let mut runtime = Runtime::with_clock(FakeClock::new());
     runtime
         .mount({
             let log = Rc::clone(&log);
@@ -780,7 +780,7 @@ fn invalid_column_definitions_are_rejected() {
         ],
     ] {
         let store = sample_store(1);
-        let mut runtime = Runtime::new();
+        let mut runtime = Runtime::with_clock(FakeClock::new());
         let mounted = runtime.mount(move || {
             view! {
                 <DataGrid

@@ -52,7 +52,7 @@ fn menu_specs_carry_stable_command_ids_and_static_defaults() {
 
 #[test]
 fn catalog_rejects_unknown_and_duplicate_menus() {
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     let error = app
         .declare_windows(|catalog| {
             catalog.window(WindowSpec::new("main").primary(), |_| view! { <view /> })?;
@@ -62,7 +62,7 @@ fn catalog_rejects_unknown_and_duplicate_menus() {
         .expect_err("a menu needs a declared window");
     assert_eq!(error, CatalogError::UnknownMenuWindow("missing"));
 
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     let error = app
         .declare_windows(|catalog| {
             catalog.window(WindowSpec::new("main").primary(), |_| view! { <view /> })?;
@@ -81,7 +81,7 @@ fn catalog_rejects_unknown_and_duplicate_menus() {
 
 #[test]
 fn catalog_rejects_duplicate_command_ids_in_one_menu_tree() {
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     let error = app
         .declare_windows(|catalog| {
             catalog.window(WindowSpec::new("main").primary(), |_| view! { <view /> })?;
@@ -115,7 +115,7 @@ fn catalog_limits_the_menu_tree_to_65535_items() {
         menu
     }
 
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     app.declare_windows(|catalog| {
         catalog.window(WindowSpec::new("main").primary(), |_| view! { <view /> })?;
         catalog.menu("main", menu_with(65_535))?;
@@ -123,7 +123,7 @@ fn catalog_limits_the_menu_tree_to_65535_items() {
     })
     .expect("65535 items fit the limit");
 
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     let error = app
         .declare_windows(|catalog| {
             catalog.window(WindowSpec::new("main").primary(), |_| view! { <view /> })?;
@@ -145,7 +145,7 @@ fn menu_and_window_declaration_order_does_not_matter() {
     for menu_first in [true, false] {
         let runs = Rc::new(Cell::new(0));
         let handler_runs = runs.clone();
-        let mut app = Runtime::new();
+        let mut app = Runtime::with_clock(FakeClock::new());
         app.declare_windows(move |catalog| {
             let menu = MenuSpec::new().command("file.new", "New");
             if menu_first {
@@ -179,7 +179,7 @@ fn menu_and_window_declaration_order_does_not_matter() {
 fn the_window_menu_is_readable_for_a_live_window_only() {
     let menu = MenuSpec::new().command("file.new", "New");
     let declaration = menu.clone();
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     app.declare_windows(move |catalog| {
         catalog.window(WindowSpec::new("main").primary(), |window| {
             window.on_command("file.new", |_| {}).expect("register");
@@ -203,7 +203,7 @@ fn the_window_menu_is_readable_for_a_live_window_only() {
         "a closed activation has no menu"
     );
 
-    let mut other = Runtime::new();
+    let mut other = Runtime::with_clock(FakeClock::new());
     let foreign = other
         .open_window("foreign", |_| view! { <view /> })
         .expect("foreign window");
@@ -219,7 +219,7 @@ fn the_window_menu_is_readable_for_a_live_window_only() {
 
 #[test]
 fn an_empty_menu_needs_no_handlers() {
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     app.declare_windows(|catalog| {
         catalog.window(WindowSpec::new("main").primary(), |_| view! { <view /> })?;
         catalog.menu("main", MenuSpec::new())?;
@@ -245,7 +245,7 @@ fn command_by_id(menu: &MenuSpec, id: &str) -> MenuCommand {
 
 #[test]
 fn menu_state_reads_committed_state_and_rejects_writes() {
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     let (checked, store) = app
         .setup(|| (signal(true), Store::new()))
         .expect("application setup");
@@ -406,7 +406,7 @@ fn menu_state_registration_is_per_activation_and_readable() {
     let menu = MenuSpec::new().command("act", "Act");
     let declaration = menu.clone();
 
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     app.declare_windows(move |catalog| {
         catalog.window(WindowSpec::new("main").primary(), move |window| {
             attempts_factory.set(attempts_factory.get() + 1);
@@ -479,7 +479,7 @@ fn menu_state_registration_is_per_activation_and_readable() {
         Ok(Some(MenuCommandState::new(true, true)))
     );
 
-    let mut other = Runtime::new();
+    let mut other = Runtime::with_clock(FakeClock::new());
     let foreign = other
         .open_window("foreign", |_| view! { <view /> })
         .expect("foreign window");
@@ -529,7 +529,7 @@ fn command_handlers_register_once_during_the_window_factory_only() {
     let nested_outcome: Rc<RefCell<Option<Result<(), WindowError>>>> = Rc::new(RefCell::new(None));
     let nested_factory = nested_outcome.clone();
 
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     app.declare_windows(move |catalog| {
         catalog.window(WindowSpec::new("main").primary(), move |window| {
             window
@@ -608,7 +608,7 @@ fn a_declared_command_without_a_handler_fails_the_open_explicitly() {
     let first_runs = Rc::new(Cell::new(0));
     let first_runs_probe = first_runs.clone();
 
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     app.declare_windows(move |catalog| {
         let first_runs = first_runs.clone();
         catalog.window(WindowSpec::new("main").primary(), move |window| {
@@ -676,7 +676,7 @@ fn text_of(app: &Runtime, window: WindowCtx, label: &str) -> String {
 }
 
 fn command_app() -> CommandApp {
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     let (status, row_count) = app
         .setup(|| {
             let store = Store::new();
@@ -850,7 +850,7 @@ fn dispatch_runs_the_handler_once_in_the_event_phase_and_settles_requests() {
 
 #[test]
 fn a_panicking_command_handler_is_contained() {
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     let status = app.setup(|| signal(String::from("idle"))).expect("setup");
     app.declare_windows(move |catalog| {
         catalog.window(WindowSpec::new("main").primary(), move |window| {
@@ -885,7 +885,7 @@ fn a_panicking_command_handler_is_contained() {
 
 #[test]
 fn a_command_handler_error_enters_the_turn_report() {
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     let status = app.setup(|| signal(String::from("idle"))).expect("setup");
     app.declare_windows(move |catalog| {
         catalog.window(WindowSpec::new("main").primary(), move |window| {
@@ -927,7 +927,7 @@ fn a_command_handler_error_enters_the_turn_report() {
 fn dispatch_validates_context_targets() {
     let seen: Rc<RefCell<Vec<CommandEvent>>> = Rc::new(RefCell::new(Vec::new()));
     let a_seen = seen.clone();
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     app.declare_windows(move |catalog| {
         catalog.window(WindowSpec::new("a").primary(), move |window| {
             let seen = a_seen.clone();
@@ -976,7 +976,7 @@ fn dispatch_validates_context_targets() {
         Err(CommandError::InvalidTarget(b_button))
     );
 
-    let mut other = Runtime::new();
+    let mut other = Runtime::with_clock(FakeClock::new());
     let foreign = other
         .open_window("foreign", |_| view! { <view /> })
         .expect("open a foreign window");
@@ -988,7 +988,7 @@ fn dispatch_validates_context_targets() {
 
 #[test]
 fn dispatch_rejects_a_window_awaiting_close_confirmation() {
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     app.declare_windows(|catalog| {
         catalog.window(
             WindowSpec::new("main")
@@ -1039,7 +1039,7 @@ fn closing_and_reopening_requires_fresh_command_handlers() {
     let reopened_runs = Rc::new(Cell::new(0));
     let reopened_probe = reopened_runs.clone();
 
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     app.declare_windows(move |catalog| {
         catalog.window(WindowSpec::new("main").primary(), move |window| {
             attempts.set(attempts.get() + 1);
@@ -1102,7 +1102,7 @@ fn closing_and_reopening_requires_fresh_command_handlers() {
 /// 菜单命令的 changed 来自已提交影子；等值重复命令保持沉默。
 #[test]
 fn a_menu_command_reports_the_committed_change_of_its_write() {
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     let status = app
         .setup(|| signal(String::from("idle")))
         .expect("create the status signal");

@@ -18,7 +18,7 @@ fn context_declaration() -> MenuSpec {
 
 #[test]
 fn catalog_rejects_unknown_and_duplicate_context_menus() {
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     let error = app
         .declare_windows(|catalog| {
             catalog.window(WindowSpec::new("main").primary(), |_| view! { <view /> })?;
@@ -28,7 +28,7 @@ fn catalog_rejects_unknown_and_duplicate_context_menus() {
         .expect_err("a context menu needs a declared window");
     assert_eq!(error, CatalogError::UnknownContextMenuWindow("missing"));
 
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     let error = app
         .declare_windows(|catalog| {
             catalog.window(WindowSpec::new("main").primary(), |_| view! { <view /> })?;
@@ -47,7 +47,7 @@ fn catalog_rejects_unknown_and_duplicate_context_menus() {
 
 #[test]
 fn catalog_rejects_repeated_and_shared_context_command_ids() {
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     let error = app
         .declare_windows(|catalog| {
             catalog.window(WindowSpec::new("main").primary(), |_| view! { <view /> })?;
@@ -68,7 +68,7 @@ fn catalog_rejects_repeated_and_shared_context_command_ids() {
         }
     );
 
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     let error = app
         .declare_windows(|catalog| {
             catalog.window(WindowSpec::new("main").primary(), |window| {
@@ -94,7 +94,7 @@ fn catalog_rejects_repeated_and_shared_context_command_ids() {
 
 #[test]
 fn context_menus_reject_shortcuts() {
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     let error = app
         .declare_windows(|catalog| {
             catalog.window(WindowSpec::new("main").primary(), |_| view! { <view /> })?;
@@ -127,7 +127,7 @@ fn catalog_limits_the_context_menu_tree_to_65535_items() {
         menu
     }
 
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     let error = app
         .declare_windows(|catalog| {
             catalog.window(WindowSpec::new("main").primary(), |_| view! { <view /> })?;
@@ -148,7 +148,7 @@ fn catalog_limits_the_context_menu_tree_to_65535_items() {
 fn the_window_context_menu_is_readable_for_a_live_window_only() {
     let menu = context_declaration();
     let declaration = menu.clone();
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     app.declare_windows(move |catalog| {
         catalog.window(WindowSpec::new("main").primary(), |window| {
             for id in ["edit.copy", "edit.select-all"] {
@@ -183,7 +183,7 @@ fn the_window_context_menu_is_readable_for_a_live_window_only() {
         "a closed activation has no context menu"
     );
 
-    let mut other = Runtime::new();
+    let mut other = Runtime::with_clock(FakeClock::new());
     let foreign = other
         .open_window("foreign", |_| view! { <view /> })
         .expect("foreign window");
@@ -203,7 +203,7 @@ fn context_menu_commands_register_and_dispatch_as_context_menu_source() {
     let sources = Rc::new(std::cell::RefCell::new(Vec::new()));
     let handler_runs = runs.clone();
     let handler_sources = sources.clone();
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     app.declare_windows(move |catalog| {
         catalog.window(WindowSpec::new("main").primary(), move |window| {
             let handler_runs = handler_runs.clone();
@@ -244,7 +244,7 @@ fn context_menu_commands_register_and_dispatch_as_context_menu_source() {
 
 #[test]
 fn a_context_menu_command_without_a_handler_fails_the_open_explicitly() {
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     app.declare_windows(|catalog| {
         catalog.window(WindowSpec::new("main").primary(), |window| {
             window
@@ -273,7 +273,7 @@ fn a_context_menu_command_without_a_handler_fails_the_open_explicitly() {
 #[test]
 fn a_window_level_context_menu_remains_the_fallback_without_a_node_handler() {
     let declaration = context_declaration();
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     app.declare_windows({
         let declaration = declaration.clone();
         move |catalog| {
@@ -322,7 +322,7 @@ fn a_window_level_context_menu_remains_the_fallback_without_a_node_handler() {
 fn a_consuming_node_handler_suppresses_the_window_level_fallback() {
     let declaration = context_declaration();
     let expected = declaration.clone();
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     app.declare_windows(move |catalog| {
         catalog.window(WindowSpec::new("main").primary(), |window| {
             for id in ["edit.copy", "edit.select-all"] {
@@ -368,7 +368,7 @@ fn context_menu_and_window_declaration_order_does_not_matter() {
     for menu_first in [true, false] {
         let runs = Rc::new(Cell::new(0));
         let handler_runs = runs.clone();
-        let mut app = Runtime::new();
+        let mut app = Runtime::with_clock(FakeClock::new());
         app.declare_windows(move |catalog| {
             let menu = context_declaration();
             if menu_first {

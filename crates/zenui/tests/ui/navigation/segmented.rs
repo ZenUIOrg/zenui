@@ -28,7 +28,7 @@ fn element<'a>(snapshot: &'a PresentationSnapshot, label: &str) -> &'a SnapshotE
 }
 
 fn mount(selection: SegmentedSelection, options: SegmentedOptions, log: ChangeLog) -> Runtime {
-    let mut runtime = Runtime::new();
+    let mut runtime = Runtime::with_clock(FakeClock::new());
     runtime
         .mount(move || {
             let on_change = {
@@ -334,7 +334,7 @@ fn multiple_selection_toggles_and_mirrors_uia_writes() {
 fn controlled_selection_waits_for_the_parent_and_never_feedback_emits() {
     let log = log();
     let holder: Rc<RefCell<Option<Signal<Vec<String>>>>> = Rc::new(RefCell::new(None));
-    let mut runtime = Runtime::new();
+    let mut runtime = Runtime::with_clock(FakeClock::new());
     runtime
         .mount({
             let log = Rc::clone(&log);
@@ -422,7 +422,7 @@ fn controlled_selection_waits_for_the_parent_and_never_feedback_emits() {
 #[test]
 fn a_single_controlled_parent_writing_multiple_keys_renders_one_selected_item() {
     let holder: Rc<RefCell<Option<Signal<Vec<String>>>>> = Rc::new(RefCell::new(None));
-    let mut runtime = Runtime::new();
+    let mut runtime = Runtime::with_clock(FakeClock::new());
     runtime
         .mount({
             let holder = Rc::clone(&holder);
@@ -489,7 +489,7 @@ fn an_out_of_range_initial_selection_leaves_no_segment_selected() {
 
 #[test]
 fn multiple_initial_values_are_rejected_in_single_mode() {
-    let mut runtime = Runtime::new();
+    let mut runtime = Runtime::with_clock(FakeClock::new());
     let error = runtime
         .mount(|| {
             view! {
@@ -522,7 +522,7 @@ fn invalid_entries_are_rejected_at_mount() {
         vec![SegmentEntry::new("key", "Label").icon(" ")],
     ];
     for segments in invalid {
-        let mut runtime = Runtime::new();
+        let mut runtime = Runtime::with_clock(FakeClock::new());
         let error = runtime
             .mount(move || {
                 view! {
@@ -545,7 +545,7 @@ fn invalid_entries_are_rejected_at_mount() {
         );
     }
 
-    let mut runtime = Runtime::new();
+    let mut runtime = Runtime::with_clock(FakeClock::new());
     let error = runtime
         .mount(|| {
             view! {

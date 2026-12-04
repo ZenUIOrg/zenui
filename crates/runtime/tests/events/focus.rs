@@ -48,7 +48,7 @@ fn TwoButtons(focuses: Rc<Cell<u32>>, blurs: Rc<Cell<u32>>) -> MountResult<Mount
 fn buttons() -> (Runtime, Rc<Cell<u32>>, Rc<Cell<u32>>) {
     let focuses = Rc::new(Cell::new(0));
     let blurs = Rc::new(Cell::new(0));
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     app.mount({
         let focuses = focuses.clone();
         let blurs = blurs.clone();
@@ -168,7 +168,7 @@ fn a_blur_reports_the_focus_it_clears() {
 
 #[test]
 fn a_window_blur_reports_the_focus_it_clears() {
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     app.declare_windows(|catalog| {
         catalog.window(WindowSpec::new("main").primary(), |_| {
             view! {
@@ -220,7 +220,7 @@ fn Writer() -> MountResult<MountPlan> {
 
 #[test]
 fn focus_handlers_run_as_event_turns_and_update_bindings() {
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     app.mount(|| view! { <Writer /> }).expect("mount");
     assert_eq!(app.texts(), vec!["idle", "Writer"]);
 
@@ -254,7 +254,7 @@ fn HandlerOnly() -> MountResult<MountPlan> {
 
 #[test]
 fn an_explicit_focus_handler_makes_a_non_control_focusable() {
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     app.mount(|| view! { <HandlerOnly /> }).expect("mount");
 
     app.focus("panel")
@@ -307,7 +307,7 @@ fn OrderFixture() -> MountResult<MountPlan> {
 
 #[test]
 fn tab_and_arrow_traversal_follow_the_mounted_order() {
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     app.mount(|| view! { <OrderFixture /> }).expect("mount");
     app.click_text("Seed").expect("seed two rows");
     let rows = labels_with_prefix(&app, "row ");
@@ -366,7 +366,7 @@ fn tab_and_arrow_traversal_follow_the_mounted_order() {
 
 #[test]
 fn disabled_and_plain_targets_do_not_take_focus() {
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     app.mount(|| view! { <OrderFixture /> }).expect("mount");
 
     assert_eq!(
@@ -419,7 +419,7 @@ fn Rows() -> MountResult<MountPlan> {
 
 #[test]
 fn reorder_keeps_focus_on_the_same_control() {
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     app.mount(|| view! { <Rows /> }).expect("mount");
     app.click_text("Seed").expect("seed");
     let before = labels_with_prefix(&app, "row ");
@@ -496,7 +496,7 @@ fn deleting_the_focused_row_settles_once_to_a_surviving_control() {
     let focuses = Rc::new(Cell::new(0));
     let blurs = Rc::new(Cell::new(0));
     let cause = Rc::new(Cell::new(None));
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     app.mount({
         let focuses = focuses.clone();
         let blurs = blurs.clone();
@@ -573,7 +573,7 @@ fn RemountTarget(toggle_blurs: Rc<Cell<u32>>) -> MountResult<MountPlan> {
 #[test]
 fn remounting_a_show_branch_never_targets_the_old_generation() {
     let toggle_blurs = Rc::new(Cell::new(0));
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     app.mount({
         let toggle_blurs = toggle_blurs.clone();
         move || view! { <RemountTarget toggle_blurs={toggle_blurs} /> }
@@ -647,7 +647,7 @@ fn DisableTarget(focuses: Rc<Cell<u32>>, blurs: Rc<Cell<u32>>) -> MountResult<Mo
 fn disabling_the_focused_control_blurs_it_and_settles() {
     let focuses = Rc::new(Cell::new(0));
     let blurs = Rc::new(Cell::new(0));
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     app.mount({
         let focuses = focuses.clone();
         let blurs = blurs.clone();
@@ -686,7 +686,7 @@ fn WindowButton(focuses: Rc<Cell<u32>>, blurs: Rc<Cell<u32>>) -> MountResult<Mou
 fn reopening_a_window_starts_without_focus() {
     let focuses = Rc::new(Cell::new(0));
     let blurs = Rc::new(Cell::new(0));
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     let first = app
         .open_window("main", {
             let focuses = focuses.clone();
@@ -763,7 +763,7 @@ fn ReenableNeighbour(focuses: Rc<Cell<u32>>, blurs: Rc<Cell<u32>>) -> MountResul
 fn settlement_chooses_a_survivor_the_frame_reenables() {
     let focuses = Rc::new(Cell::new(0));
     let blurs = Rc::new(Cell::new(0));
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     app.mount({
         let focuses = focuses.clone();
         let blurs = blurs.clone();
@@ -817,7 +817,7 @@ fn ReenableSurvivor(focuses: Rc<Cell<u32>>, blurs: Rc<Cell<u32>>) -> MountResult
 fn settlement_can_reuse_an_old_control_that_the_frame_reenables() {
     let focuses = Rc::new(Cell::new(0));
     let blurs = Rc::new(Cell::new(0));
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     app.mount({
         let focuses = focuses.clone();
         let blurs = blurs.clone();
@@ -885,7 +885,7 @@ fn FailedFrame(focuses: Rc<Cell<u32>>, blurs: Rc<Cell<u32>>) -> MountResult<Moun
 fn a_failed_frame_does_not_leave_a_disabled_target_focused() {
     let focuses = Rc::new(Cell::new(0));
     let blurs = Rc::new(Cell::new(0));
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     app.mount({
         let focuses = focuses.clone();
         let blurs = blurs.clone();
@@ -975,7 +975,7 @@ fn CascadingRows(
 fn cascade(rows: usize) -> (Runtime, Rc<Cell<u32>>, Rc<Cell<u32>>) {
     let last_focuses = Rc::new(Cell::new(0));
     let last_blurs = Rc::new(Cell::new(0));
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     app.mount({
         let last_focuses = last_focuses.clone();
         let last_blurs = last_blurs.clone();
@@ -1036,7 +1036,7 @@ fn a_panicking_focus_handler_restores_the_event_slot() {
         }
     }
 
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     app.mount(|| view! { <PanicOnFocus /> }).expect("mount");
 
     let report = app
@@ -1074,7 +1074,7 @@ fn focus_rejects_unknown_and_non_focusable_targets() {
         }
     }
 
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     app.mount(|| view! { <Plain /> }).expect("mount");
 
     assert_eq!(
@@ -1111,7 +1111,7 @@ fn FocusFlushFailure() -> MountResult<MountPlan> {
 
 #[test]
 fn a_focus_move_flush_failure_is_contained_in_the_turn_report() {
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     app.mount(|| view! { <FocusFlushFailure /> })
         .expect("mount");
     let victim = app
@@ -1177,7 +1177,7 @@ fn BlurFlushFailure() -> MountResult<MountPlan> {
 
 #[test]
 fn a_blur_move_flush_failure_is_contained_in_the_turn_report() {
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     app.mount(|| view! { <BlurFlushFailure /> }).expect("mount");
     app.focus("victim").expect("focus the victim");
 
@@ -1197,7 +1197,7 @@ fn a_blur_move_flush_failure_is_contained_in_the_turn_report() {
 
 #[test]
 fn a_traversal_focus_flush_failure_is_contained_in_the_turn_report() {
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     app.declare_windows(|catalog| {
         catalog.window(WindowSpec::new("main").primary(), |_| {
             view! { <FocusFlushFailure /> }
@@ -1235,7 +1235,7 @@ fn a_traversal_focus_flush_failure_is_contained_in_the_turn_report() {
 
 #[test]
 fn a_window_blur_flush_failure_is_reported_once() {
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     app.declare_windows(|catalog| {
         catalog.window(WindowSpec::new("main").primary(), |_| {
             view! { <BlurFlushFailure /> }
@@ -1301,7 +1301,7 @@ fn StalledRetryProbe() -> MountResult<MountPlan> {
 
 #[test]
 fn a_stalled_focus_retry_publishes_and_reports_changed() {
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     app.mount(|| view! { <StalledRetryProbe /> })
         .expect("mount");
 
@@ -1366,7 +1366,7 @@ fn StalledBlurFactoryProbe() -> MountResult<MountPlan> {
 
 #[test]
 fn a_stalled_blur_turn_finalizes_exactly_once() {
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     app.mount(|| view! { <StalledBlurFactoryProbe /> })
         .expect("mount");
     let victim = app
@@ -1410,7 +1410,7 @@ fn BlurNodeFlushFailure() -> MountResult<MountPlan> {
 
 #[test]
 fn a_blur_node_flush_failure_is_contained_in_the_turn_report() {
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     app.mount(|| view! { <BlurNodeFlushFailure /> })
         .expect("mount");
     let victim = app
@@ -1437,7 +1437,7 @@ fn a_blur_node_flush_failure_is_contained_in_the_turn_report() {
 
 #[test]
 fn a_root_blur_flush_failure_is_contained_in_the_turn_report() {
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     app.mount(|| view! { <BlurNodeFlushFailure /> })
         .expect("mount");
     app.focus("victim").expect("focus the victim");
@@ -1486,7 +1486,7 @@ fn RootTraversalFlushFailure() -> MountResult<MountPlan> {
 
 #[test]
 fn a_root_focus_next_flush_failure_is_contained_in_the_turn_report() {
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     app.mount(|| view! { <RootTraversalFlushFailure /> })
         .expect("mount");
 
@@ -1517,7 +1517,7 @@ fn a_root_focus_next_flush_failure_is_contained_in_the_turn_report() {
 
 #[test]
 fn a_root_focus_previous_flush_failure_is_contained_in_the_turn_report() {
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     app.mount(|| view! { <RootTraversalFlushFailure /> })
         .expect("mount");
 
@@ -1581,7 +1581,7 @@ fn ResidualFaultProbe() -> MountResult<MountPlan> {
 
 #[test]
 fn a_failed_focus_refresh_reports_its_memo_fault_in_the_same_turn() {
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     app.mount(|| view! { <ResidualFaultProbe /> })
         .expect("mount");
     let baseline = app.presentation().expect("snapshot");
@@ -1713,7 +1713,7 @@ fn a_refreshed_focus_turn_folds_a_lazy_memos_residual_channels() {
         ),
     ];
     for (mode, residuals) in cases {
-        let mut app = Runtime::new();
+        let mut app = Runtime::with_clock(FakeClock::new());
         app.mount(move || view! { <RefreshedLazyRowResiduals mode={mode} /> })
             .expect("mount the lazy residual host");
 
@@ -1761,7 +1761,7 @@ fn FocusOnceFault(armed: Rc<Cell<bool>>) -> MountResult<MountPlan> {
 #[test]
 fn a_failed_focus_move_restores_the_baseline_for_the_next_focus_turn() {
     let armed = Rc::new(Cell::new(true));
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     app.mount({
         let armed = armed.clone();
         move || view! { <FocusOnceFault armed={armed} /> }
@@ -1833,7 +1833,7 @@ fn a_failed_focus_move_restores_the_baseline_for_the_next_focus_turn() {
 #[test]
 fn a_failed_focus_move_in_a_window_restores_the_baseline_for_plain_turns() {
     let armed = Rc::new(Cell::new(true));
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     app.declare_windows({
         let armed = armed.clone();
         move |catalog| {
@@ -1975,7 +1975,7 @@ fn KeptEditFocusHost(armed: Rc<Cell<bool>>) -> MountResult<MountPlan> {
 /// 挂载 host 并留下一次未发布的编辑；`focused` 决定输入是否持有焦点。
 fn kept_focus_host(focused: bool) -> (Runtime, NodeId) {
     let armed = Rc::new(Cell::new(false));
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     app.mount({
         let armed = armed.clone();
         move || view! { <KeptEditFocusHost armed={armed.clone()} /> }
@@ -2140,7 +2140,7 @@ fn RealignKeptFocusHost(armed: Rc<Cell<bool>>) -> MountResult<MountPlan> {
 
 fn realign_kept_focus_host(focused: bool) -> (Runtime, Rc<Cell<bool>>, NodeId) {
     let armed = Rc::new(Cell::new(false));
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     app.mount({
         let armed = armed.clone();
         move || view! { <RealignKeptFocusHost armed={armed.clone()} /> }
@@ -2367,7 +2367,7 @@ fn ValueAdapterProbe() -> MountResult<MountPlan> {
 }
 
 fn value_adapter_probe() -> Runtime {
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     app.mount(|| view! { <ValueAdapterProbe /> })
         .expect("mount the value-adapter probe");
     app

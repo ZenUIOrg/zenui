@@ -52,6 +52,48 @@ impl<'a> TestWindow<'a> {
         }
     }
 
+    /// 推进 runtime 假时钟，不自动结算；随后调用 [`TestWindow::tick`]。
+    pub fn advance_time(&mut self, delta: std::time::Duration) -> bool {
+        self.app.advance_time(delta)
+    }
+
+    /// 把 runtime 假时钟设到 `now`；用于回溯与跨越大间隔的测试。
+    pub fn set_time(&mut self, now: std::time::Duration) -> bool {
+        self.app.set_time(now)
+    }
+
+    /// 驱动一次 runtime tick 并结算测试宿主请求。
+    pub fn tick(&mut self) -> Result<TurnReport, TestError> {
+        self.app.tick()
+    }
+
+    /// 模拟原生窗口被隐藏：保留 activation、树与本地编辑状态，只停止输入、
+    /// 呈现与截止工作。根树没有窗口可见性语义，返回 [`TestError::NotAWindow`]。
+    pub fn hide(&mut self) -> Result<(), TestError> {
+        match self.target {
+            TreeTarget::Root => Err(TestError::NotAWindow),
+            TreeTarget::Window(window) => self
+                .app
+                .runtime_mut()
+                .hide(window)
+                .map_err(TestError::Window),
+        }
+    }
+
+    /// 模拟隐藏窗口重新显示；已打开的窗口恢复可见且不重跑 factory。
+    ///
+    /// 根树没有窗口可见性语义，返回 [`TestError::NotAWindow`]。
+    pub fn show(&mut self) -> Result<(), TestError> {
+        match self.target {
+            TreeTarget::Root => Err(TestError::NotAWindow),
+            TreeTarget::Window(window) => self
+                .app
+                .show(window.key())
+                .map(|_| ())
+                .map_err(TestError::Window),
+        }
+    }
+
     /// 当前已提交快照。
     pub fn snapshot(&self) -> Result<PresentationSnapshot, TestError> {
         match self.target {

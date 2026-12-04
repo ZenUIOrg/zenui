@@ -76,7 +76,7 @@ fn open(runtime: &mut Runtime) {
 }
 
 fn mount(options: CommandPaletteOptions) -> Runtime {
-    let mut runtime = Runtime::new();
+    let mut runtime = Runtime::with_clock(FakeClock::new());
     runtime
         .mount(move || view! { <PaletteProbe options={options} /> })
         .expect("mount the command palette");

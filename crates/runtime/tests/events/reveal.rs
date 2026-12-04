@@ -4,7 +4,7 @@ use zenui_macro::view;
 use zenui_runtime::prelude::*;
 
 fn window_fixture() -> (Runtime, WindowCtx) {
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     app.declare_windows(|catalog| {
         catalog.window(WindowSpec::new("main").primary().sized(400, 300), |_| {
             let draft = signal(String::from("ab"));
@@ -23,7 +23,7 @@ fn window_fixture() -> (Runtime, WindowCtx) {
 }
 
 fn input_fixture() -> (Runtime, NodeId) {
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     app.mount(|| {
         let value = signal(String::from("ab"));
         view! {
@@ -48,7 +48,7 @@ fn input_fixture() -> (Runtime, NodeId) {
 
 /// 两个都未持有焦点的文本输入：已提交的文本帧包含它们的位置。
 fn unfocused_input_fixture() -> (Runtime, NodeId, NodeId) {
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     app.mount(|| {
         let draft = signal(String::from("ab"));
         let empty = signal(String::new());
@@ -373,7 +373,7 @@ fn empty_history_reports_no_reveal_and_an_undo_reports_its_caret_move() {
 
 /// 焦点草稿加一个删除按钮：click handler 卸载当前焦点。
 fn unmount_fixture() -> Runtime {
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     app.mount(|| {
         let shown = signal(true);
         let draft = signal(String::from("ab"));
@@ -395,7 +395,7 @@ fn unmount_fixture() -> Runtime {
 
 /// 提交或按键后卸载聚焦输入的表单：handler 让焦点结算到后面的按钮。
 fn submitting_fixture() -> (Runtime, NodeId, NodeId) {
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     app.mount(|| {
         let shown = signal(true);
         let draft = signal(String::from("ab"));
@@ -500,7 +500,7 @@ fn a_direct_keydown_reports_the_focus_it_settles() {
 
 /// 切换后禁用自身的复选框：change handler 让焦点结算到后面的按钮。
 fn self_disabling_fixture() -> (Runtime, NodeId, NodeId) {
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     app.mount(|| {
         let checked = signal(false);
         let disabled = signal(false);

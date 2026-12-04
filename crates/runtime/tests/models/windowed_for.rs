@@ -56,7 +56,7 @@ fn WindowedList(store: Store) -> MountResult<MountPlan> {
 }
 
 fn fixture() -> (Runtime, WindowCtx) {
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     let store = app.setup(Store::new).expect("application setup");
     app.declare_windows(move |catalog| {
         catalog.window(
@@ -112,7 +112,7 @@ fn NonWindowedList() -> MountResult<MountPlan> {
 
 #[test]
 fn a_non_windowed_for_over_the_threshold_reports_one_diagnostic_and_mounts_all() {
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     app.mount(|| view! { <NonWindowedList /> }).expect("mount");
     app.click_label("Seed").expect("seed the full list");
 
@@ -151,7 +151,7 @@ fn a_non_windowed_for_over_the_threshold_reports_one_diagnostic_and_mounts_all()
 
 #[test]
 fn take_diagnostics_drains_the_shared_queue_exactly_once() {
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     app.mount(|| view! { <NonWindowedList /> }).expect("mount");
     app.click_label("Seed").expect("seed the full list");
 
@@ -467,7 +467,7 @@ fn NestedWindowedList() -> MountResult<MountPlan> {
 
 #[test]
 fn a_nested_windowed_for_reports_its_scroll_container() {
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     app.mount(|| view! { <NestedWindowedList /> })
         .expect("mount");
     app.click_label("Seed").expect("seed one hundred rows");
@@ -495,7 +495,7 @@ fn a_nested_windowed_for_reports_its_scroll_container() {
 
 #[test]
 fn a_batch_with_a_stale_nested_band_applies_none() {
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     let window = app
         .open_window("nested", |_| view! { <NestedWindowedList /> })
         .expect("open the nested window");

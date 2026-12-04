@@ -8,7 +8,7 @@ use zenui_runtime::prelude::*;
 
 #[test]
 fn a_tray_declaration_validates_the_tooltip_and_menu() {
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     let long_tooltip = "😀".repeat(64);
     assert_eq!(
         app.declare_tray(TraySpec::new(long_tooltip)),
@@ -61,7 +61,7 @@ fn a_tray_menu_has_the_same_65535_item_limit() {
         menu
     }
 
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     assert_eq!(
         app.declare_tray(TraySpec::new("ZenUI").with_menu(menu_with(65_536))),
         Err(TrayError::MenuTooLarge { items: 65_536 })
@@ -70,7 +70,7 @@ fn a_tray_menu_has_the_same_65535_item_limit() {
 
 #[test]
 fn a_tray_menu_requires_an_application_handler_for_every_command() {
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     app.declare_tray(
         TraySpec::new("ZenUI").with_menu(
             MenuSpec::new()
@@ -92,7 +92,7 @@ fn a_tray_menu_requires_an_application_handler_for_every_command() {
 
 #[test]
 fn a_tray_must_be_declared_before_the_first_window_opens() {
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     app.declare_windows(|catalog| {
         catalog.window(WindowSpec::new("main").primary(), |_| view! { <view /> })?;
         Ok(())
@@ -110,7 +110,7 @@ fn a_tray_must_be_declared_before_the_first_window_opens() {
 fn tray_commands_run_the_application_handler_with_the_tray_source() {
     let seen = Rc::new(RefCell::new(Vec::new()));
     let handler_seen = seen.clone();
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     app.on_app_command("app.one", move |event| {
         handler_seen
             .borrow_mut()

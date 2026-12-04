@@ -18,7 +18,7 @@ fn text_of(app: &Runtime, window: WindowCtx, label: &str) -> String {
 fn a_tray_app_command_runs_with_zero_windows_and_commits_state() {
     let seen = Rc::new(RefCell::new(Vec::new()));
     let handler_seen = seen.clone();
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     let (status, store, rows) = app
         .setup(|| {
             let store = Store::new();
@@ -68,7 +68,7 @@ fn a_tray_app_command_runs_with_zero_windows_and_commits_state() {
 fn an_app_command_exposes_a_live_target_and_settles_requests() {
     let seen = Rc::new(RefCell::new(Vec::new()));
     let reveal_seen = seen.clone();
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     app.on_app_command("app.reveal", move |event| {
         reveal_seen.borrow_mut().push(*event);
         event
@@ -137,7 +137,7 @@ fn window_dispatch_falls_back_to_the_app_and_tray_skips_window_handlers() {
     let shared_app_runs = app_runs.clone();
     let shared_app_windows = app_windows.clone();
     let shared_app_targets = app_targets.clone();
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     app.on_app_command("local.act", move |_| {
         local_app_runs.set(local_app_runs.get() + 1)
     })
@@ -239,7 +239,7 @@ fn window_dispatch_falls_back_to_the_app_and_tray_skips_window_handlers() {
 #[test]
 fn declared_window_menu_commands_may_be_served_by_app_handlers() {
     let seen = Rc::new(RefCell::new(Vec::new()));
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     for (id, label) in [("shared.save", "save"), ("shared.copy", "copy")] {
         let seen = seen.clone();
         app.on_app_command(id, move |event| {
@@ -277,7 +277,7 @@ fn declared_window_menu_commands_may_be_served_by_app_handlers() {
 fn stale_targets_are_typed_errors_and_never_reach_a_reopened_activation() {
     let seen = Rc::new(RefCell::new(Vec::new()));
     let handler_seen = seen.clone();
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     app.on_app_command("app.ping", move |event| {
         handler_seen.borrow_mut().push(*event);
     })
@@ -303,7 +303,7 @@ fn stale_targets_are_typed_errors_and_never_reach_a_reopened_activation() {
     assert_eq!(seen.borrow().len(), 1);
     assert_eq!(seen.borrow()[0].window(), Some(second));
 
-    let mut other = Runtime::new();
+    let mut other = Runtime::with_clock(FakeClock::new());
     let foreign = other
         .open_window("foreign", |_| view! { <view /> })
         .expect("open a foreign window");
@@ -316,7 +316,7 @@ fn stale_targets_are_typed_errors_and_never_reach_a_reopened_activation() {
 
 #[test]
 fn registration_errors_and_panics_leave_the_app_usable() {
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     let (signal, store) = app
         .setup(|| (signal(String::from("idle")), Store::new()))
         .expect("application setup");
@@ -364,7 +364,7 @@ fn registration_errors_and_panics_leave_the_app_usable() {
 fn app_registration_may_follow_window_declaration_but_not_the_first_window() {
     let runs = Rc::new(Cell::new(0));
     let handler_runs = runs.clone();
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     app.declare_windows(|catalog| {
         catalog.window(WindowSpec::new("main").primary(), |_| view! { <view /> })?;
         Ok(())
@@ -382,7 +382,7 @@ fn app_registration_may_follow_window_declaration_but_not_the_first_window() {
 
 #[test]
 fn registration_is_closed_after_a_headless_root_mounts() {
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     app.mount(|| view! { <view /> })
         .expect("mount the headless root");
     assert_eq!(
@@ -395,7 +395,7 @@ fn registration_is_closed_after_a_headless_root_mounts() {
 fn app_handlers_survive_window_close_and_reopen() {
     let runs = Rc::new(Cell::new(0));
     let handler_runs = runs.clone();
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     app.on_app_command("app.count", move |_| {
         handler_runs.set(handler_runs.get() + 1);
     })
@@ -418,7 +418,7 @@ fn app_handlers_survive_window_close_and_reopen() {
         .expect("tray dispatch through a window");
     assert_eq!(runs.get(), 3);
 
-    let mut other = Runtime::new();
+    let mut other = Runtime::with_clock(FakeClock::new());
     other
         .on_app_command("app.count", |_| {})
         .expect("another runtime registers the same id");
@@ -428,7 +428,7 @@ fn app_handlers_survive_window_close_and_reopen() {
 fn hidden_and_suspended_targets_are_valid_for_app_commands() {
     let runs = Rc::new(Cell::new(0));
     let handler_runs = runs.clone();
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     app.on_app_command("app.ping", move |_| {
         handler_runs.set(handler_runs.get() + 1)
     })
@@ -483,7 +483,7 @@ fn hidden_and_suspended_targets_are_valid_for_app_commands() {
 /// 数量有界且不按行增长；删除行后不得留下任何字段级条目。
 #[test]
 fn a_windowless_todo_delete_releases_the_deferred_write_history() {
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     let store = app.setup(Store::new).expect("application setup");
     app.on_app_command("todos.seed", move |_| {
         Transaction::new()
@@ -535,7 +535,7 @@ fn a_windowless_todo_delete_releases_the_deferred_write_history() {
 /// 有挂载界面时，应用命令的 changed 来自已提交影子；等值重复命令保持沉默。
 #[test]
 fn a_windowed_app_command_reports_the_committed_change_and_no_reveal() {
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     let status = app
         .setup(|| signal(String::from("idle")))
         .expect("create the status signal");
@@ -576,7 +576,7 @@ fn a_windowed_app_command_reports_the_committed_change_and_no_reveal() {
 /// 打开窗口即可看到。
 #[test]
 fn a_windowless_app_command_reports_no_change_although_it_commits_state() {
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     let status = app
         .setup(|| signal(String::from("idle")))
         .expect("create the status signal");
@@ -622,7 +622,7 @@ fn a_windowless_app_command_reports_no_change_although_it_commits_state() {
 /// 来自已提交影子。
 #[test]
 fn a_windowed_app_command_that_moves_focus_reports_the_committed_focus_reveal() {
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     let (disabled, is_disabled) = app
         .setup(|| {
             let disabled = signal(false);

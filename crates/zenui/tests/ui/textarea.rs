@@ -155,7 +155,7 @@ fn mount_textarea(
     options: TextareaOptions,
     log: Rc<RefCell<Vec<String>>>,
 ) -> Runtime {
-    let mut runtime = Runtime::new();
+    let mut runtime = Runtime::with_clock(FakeClock::new());
     runtime
         .mount(move || {
             let handler_log = Rc::clone(&log);
@@ -225,7 +225,7 @@ fn a_textarea_projects_multiline_rows_relations_and_placeholder() {
 fn enter_inserts_a_newline_and_the_field_form_only_submits_explicitly() {
     let submits = Rc::new(Cell::new(0));
     let log: Rc<RefCell<Vec<String>>> = Rc::new(RefCell::new(Vec::new()));
-    let mut runtime = Runtime::new();
+    let mut runtime = Runtime::with_clock(FakeClock::new());
     let kept_submits = Rc::clone(&submits);
     let kept_log = Rc::clone(&log);
     runtime
@@ -441,7 +441,7 @@ fn max_length_keeps_graphemes_whole_and_caps_composition() {
 fn a_controlled_textarea_settles_proposals_without_double_emit() {
     let log: Rc<RefCell<Vec<String>>> = Rc::new(RefCell::new(Vec::new()));
     let kept_log = Rc::clone(&log);
-    let mut runtime = Runtime::new();
+    let mut runtime = Runtime::with_clock(FakeClock::new());
     runtime
         .mount(move || {
             let draft = signal(String::from("a"));
@@ -477,7 +477,7 @@ fn a_controlled_textarea_settles_proposals_without_double_emit() {
     // 应用忽略一次提案：编辑器保留本地文本，直到下一次外部替换。
     let calls = Rc::new(Cell::new(0));
     let kept_calls = Rc::clone(&calls);
-    let mut runtime = Runtime::new();
+    let mut runtime = Runtime::with_clock(FakeClock::new());
     runtime
         .mount(move || {
             let draft = signal(String::from("seed"));
@@ -566,7 +566,7 @@ fn read_only_and_disabled_textareas_never_edit() {
 fn invalid_and_required_textareas_reveal_field_errors_and_submit_attempts() {
     let submits = Rc::new(Cell::new(0));
     let kept_submits = Rc::clone(&submits);
-    let mut runtime = Runtime::new();
+    let mut runtime = Runtime::with_clock(FakeClock::new());
     runtime
         .mount(move || {
             let draft = signal(String::new());
@@ -615,7 +615,7 @@ fn invalid_and_required_textareas_reveal_field_errors_and_submit_attempts() {
 
 #[test]
 fn an_app_reported_invalid_textarea_shows_the_error_without_a_submit() {
-    let mut runtime = Runtime::new();
+    let mut runtime = Runtime::with_clock(FakeClock::new());
     runtime
         .mount(move || {
             let invalid = signal(false);
@@ -684,7 +684,7 @@ fn the_builtin_edit_menu_is_shared_with_the_multiline_editor() {
 
 #[test]
 fn textarea_mount_rejects_zero_rows_blank_labels_and_whitespace_mnemonics() {
-    let mut runtime = Runtime::new();
+    let mut runtime = Runtime::with_clock(FakeClock::new());
     let error = runtime
         .mount(|| {
             view! {
@@ -699,7 +699,7 @@ fn textarea_mount_rejects_zero_rows_blank_labels_and_whitespace_mnemonics() {
         .expect_err("zero rows");
     assert!(matches!(error, MountError::Component("Textarea")));
 
-    let mut runtime = Runtime::new();
+    let mut runtime = Runtime::with_clock(FakeClock::new());
     let error = runtime
         .mount(|| {
             view! {
@@ -714,7 +714,7 @@ fn textarea_mount_rejects_zero_rows_blank_labels_and_whitespace_mnemonics() {
         .expect_err("blank label");
     assert!(matches!(error, MountError::Component("Textarea")));
 
-    let mut runtime = Runtime::new();
+    let mut runtime = Runtime::with_clock(FakeClock::new());
     let error = runtime
         .mount(|| {
             view! {

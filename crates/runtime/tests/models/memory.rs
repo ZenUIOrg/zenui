@@ -75,7 +75,7 @@ fn List(store: Store, rows: usize) -> MountResult<MountPlan> {
 }
 
 fn fixture(rows: usize) -> (Runtime, WindowCtx) {
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     let store = app.setup(Store::new).expect("application setup");
     let window = app
         .open_window(
@@ -188,7 +188,7 @@ fn NestedList(store: Store, rows: usize) -> MountResult<MountPlan> {
 }
 
 fn nested_fixture(rows: usize) -> (Runtime, WindowCtx) {
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     let store = app.setup(Store::new).expect("application setup");
     let window = app
         .open_window(
@@ -269,7 +269,7 @@ fn ReactiveChurn() -> MountResult<MountPlan> {
 
 #[test]
 fn reactive_slots_recycle_and_release_owned_value_bytes() {
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     app.mount(|| view! { <ReactiveChurn /> }).expect("mount");
     let baseline = app.memory_report();
     let base_storage = app.storage_report();
@@ -336,7 +336,7 @@ fn reactive_slots_recycle_and_release_owned_value_bytes() {
 
 #[test]
 fn two_windows_share_one_rowset_projection() {
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     let store = app.setup(Store::new).expect("application setup");
     app.declare_windows(move |catalog| {
         catalog.window(WindowSpec::new("main").primary(), move |_| {
@@ -492,7 +492,7 @@ fn DepsHost() -> MountResult<MountPlan> {
 
 #[test]
 fn memo_dependency_arena_replaces_lists_without_growing_storage() {
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     app.mount(|| view! { <DepsHost /> }).expect("mount");
     // 按钮自身也有文本节点；用唯一数值判断 sum 的已提交内容。
     let texts = |app: &Runtime| app.texts();
@@ -640,7 +640,7 @@ fn PerRowResources(store: Store) -> MountResult<MountPlan> {
 
 #[test]
 fn per_row_signals_and_memos_follow_the_mounted_row_window() {
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     let store = app.setup(Store::new).expect("application setup");
     app.declare_windows(move |catalog| {
         catalog.window(WindowSpec::new("main").primary(), move |_| {

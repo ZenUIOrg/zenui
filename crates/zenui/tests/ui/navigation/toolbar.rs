@@ -31,7 +31,7 @@ fn element<'a>(snapshot: &'a PresentationSnapshot, label: &str) -> &'a SnapshotE
 }
 
 fn mount(options: ToolbarOptions, log: Log) -> Runtime {
-    let mut runtime = Runtime::new();
+    let mut runtime = Runtime::with_clock(FakeClock::new());
     runtime
         .mount(move || {
             let bold = {
@@ -350,7 +350,7 @@ fn invalid_toolbars_are_rejected_at_mount() {
         }),
     ];
     for case in cases {
-        let mut runtime = Runtime::new();
+        let mut runtime = Runtime::with_clock(FakeClock::new());
         let error = runtime
             .mount(case)
             .expect_err("invalid toolbar is rejected");

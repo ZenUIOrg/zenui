@@ -87,7 +87,7 @@ fn selected(runtime: &Runtime, label: &str) -> Option<bool> {
 #[test]
 fn multi_selection_follows_ctrl_toggle_shift_range_and_select_all() {
     let select_log = Rc::new(RefCell::new(Vec::<Vec<String>>::new()));
-    let mut runtime = Runtime::new();
+    let mut runtime = Runtime::with_clock(FakeClock::new());
     runtime
         .mount({
             let select_log = Rc::clone(&select_log);
@@ -172,7 +172,7 @@ fn checkable_rows_expose_tri_state_and_toggle_the_subtree() {
             TreeNode::new("c", "Charlie").checkable(true),
         ]),
     ])];
-    let mut runtime = Runtime::new();
+    let mut runtime = Runtime::with_clock(FakeClock::new());
     runtime
         .mount({
             let check_log = Rc::clone(&check_log);
@@ -267,7 +267,7 @@ fn space_toggles_checks_and_enter_selects_checkable_rows() {
     let check_log = Rc::new(RefCell::new(Vec::<Vec<String>>::new()));
     let select_log = Rc::new(RefCell::new(Vec::<Vec<String>>::new()));
     let nodes = vec![TreeNode::new("only", "Only").checkable(true)];
-    let mut runtime = Runtime::new();
+    let mut runtime = Runtime::with_clock(FakeClock::new());
     runtime
         .mount({
             let check_log = Rc::clone(&check_log);
@@ -314,7 +314,7 @@ fn lazy_children_render_loading_error_and_ready_rows() {
             .lazy(TreeChildren::Failed(String::from("Network error"))),
         TreeNode::new("ready", "Ready node").lazy(vec![TreeNode::new("child", "Loaded child")]),
     ];
-    let mut runtime = Runtime::new();
+    let mut runtime = Runtime::with_clock(FakeClock::new());
     runtime
         .mount(move || {
             view! {
@@ -366,7 +366,7 @@ fn collapsing_a_multi_selection_prunes_hidden_keys() {
         TreeNode::new("root", "Root")
             .children([TreeNode::new("a", "Alpha"), TreeNode::new("b", "Bravo")]),
     ];
-    let mut runtime = Runtime::new();
+    let mut runtime = Runtime::with_clock(FakeClock::new());
     runtime
         .mount({
             let select_log = Rc::clone(&select_log);

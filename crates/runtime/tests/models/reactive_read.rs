@@ -63,7 +63,7 @@ fn type_erased_equality_suppresses_an_equal_downstream_recompute() {
     }
 
     let runs = Rc::new(Counters::default());
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     app.mount({
         let runs = runs.clone();
         move || view! { <Probe runs={runs} /> }
@@ -141,7 +141,7 @@ fn three_level_chains_recompute_once_per_visible_change() {
     }
 
     let runs = Rc::new(Counters::default());
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     app.mount({
         let runs = runs.clone();
         move || view! { <Chain runs={runs} /> }
@@ -199,7 +199,7 @@ fn a_diamond_recomputes_the_join_once_per_turn() {
     }
 
     let runs = Rc::new(Counters::default());
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     app.mount({
         let runs = runs.clone();
         move || view! { <Diamond runs={runs} /> }
@@ -251,7 +251,7 @@ fn WindowB(source: Signal<u32>, doubled: Memo<String>) -> MountResult<MountPlan>
 
 #[test]
 fn a_shared_memo_publishes_to_two_windows() {
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     // 应用 owner 的句柄跨窗口存活；两个窗口只是同一 memo 图的两个消费者。
     let (source, doubled) = app
         .setup(|| {
@@ -332,7 +332,7 @@ fn once_is_a_mount_snapshot_without_a_dependency() {
         }
     }
 
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     app.mount(|| view! { <Snapshot /> }).expect("mount");
     assert_eq!(root_text(&app, "snapshot"), "1");
     assert_eq!(root_text(&app, "live"), "1");
@@ -416,7 +416,7 @@ fn a_missing_field_keeps_the_last_value_and_reports_a_typed_fault() {
     }
 
     let seen = Rc::new(Cell::new(None::<TodoId>));
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     app.mount({
         let seen = seen.clone();
         move || view! { <Host seen={seen} /> }
@@ -500,7 +500,7 @@ fn a_reported_context_fault_does_not_poison_the_next_refresh() {
         }
     }
 
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     app.mount(|| view! { <Probe /> }).expect("mount");
     let report = app.refresh().expect("drain the mount report");
     assert!(
@@ -579,7 +579,7 @@ fn a_dynamic_memo_cycle_terminates_without_spinning() {
         }
     }
 
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     app.mount(|| view! { <Cycle /> }).expect("mount");
     let report = app.refresh().expect("drain the mount report");
     assert!(
@@ -615,7 +615,7 @@ fn a_read_prop_setup_fault_is_a_typed_mount_error() {
         view! { <BadRead value={failing} /> }
     }
 
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     let failure = app
         .mount(|| view! { <BadHost /> })
         .expect_err("the setup read reports its fault");
@@ -637,7 +637,7 @@ fn a_store_write_from_a_memo_is_reported_after_settlement() {
         view! { <text>{bad}</text> }
     }
 
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     let failure = app
         .mount(|| view! { <BadModel /> })
         .expect_err("a memo write is rejected during settlement");
@@ -671,7 +671,7 @@ fn BorrowerWindow(shared: Disposable) -> MountResult<MountPlan> {
 #[test]
 fn a_disposed_signal_keeps_the_last_value_and_reports_a_typed_fault() {
     let shared: Disposable = Rc::new(RefCell::new(None));
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     app.declare_windows({
         let owner = shared.clone();
         let borrower = shared.clone();

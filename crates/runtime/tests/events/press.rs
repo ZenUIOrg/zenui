@@ -31,7 +31,7 @@ fn press_focuses_the_nearest_focusable_ancestor() {
     }
 
     let focused = Rc::new(Cell::new(0));
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     app.mount({
         let focused = focused.clone();
         move || view! { <Tree focused={focused} /> }
@@ -76,7 +76,7 @@ fn press_skips_disabled_targets_and_rejects_hidden_ones() {
         }
     }
 
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     app.declare_windows(|catalog| {
         catalog.window(WindowSpec::new("main").primary(), |_| {
             view! { <Tree /> }
@@ -130,7 +130,7 @@ fn press_places_the_caret_at_the_host_offset_including_non_bmp_text() {
         }
     }
 
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     app.mount(|| view! { <Editor /> }).expect("mount");
     let input = node_id(&app, "emoji");
 
@@ -199,7 +199,7 @@ fn controlled_checkboxes_align_to_the_binding_after_one_change() {
     }
 
     let calls = Rc::new(Cell::new(0));
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     app.mount({
         let calls = calls.clone();
         move || view! { <Controlled calls={calls} /> }
@@ -235,7 +235,7 @@ fn a_controlled_checkbox_realigns_when_the_handler_does_not_accept() {
         }
     }
 
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     app.mount(|| view! { <Controlled /> }).expect("mount");
     let checkbox = node_id(&app, "controlled");
 
@@ -250,7 +250,7 @@ fn a_controlled_checkbox_realigns_when_the_handler_does_not_accept() {
 
 #[test]
 fn an_uncontrolled_checkbox_toggles_without_a_handler() {
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     app.mount(|| view! { <checkbox aria:label="bare" /> })
         .expect("mount");
     let checkbox = node_id(&app, "bare");
@@ -269,7 +269,7 @@ fn a_controlled_checkbox_without_a_handler_does_not_toggle() {
         view! { <checkbox aria:label="controlled" checked={checked} /> }
     }
 
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     app.mount(|| view! { <Controlled /> }).expect("mount");
     let checkbox = node_id(&app, "controlled");
 
@@ -316,7 +316,7 @@ fn PressFlushFailure() -> MountResult<MountPlan> {
 
 #[test]
 fn a_press_focus_flush_failure_is_contained_in_the_turn_report() {
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     app.mount(|| view! { <PressFlushFailure /> })
         .expect("mount");
     let child = node_id(&app, "child");
@@ -380,7 +380,7 @@ fn PressBlurFlushFailure() -> MountResult<MountPlan> {
 
 #[test]
 fn a_press_blur_handler_failure_is_contained_in_the_turn_report() {
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     app.mount(|| view! { <PressBlurFlushFailure /> })
         .expect("mount");
     app.focus("first").expect("focus the first button");
@@ -433,7 +433,7 @@ fn PressCaretFlushFailure() -> MountResult<MountPlan> {
 
 #[test]
 fn a_press_flush_failure_does_not_place_the_caret() {
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     app.mount(|| view! { <PressCaretFlushFailure /> })
         .expect("mount");
     app.focus("before").expect("focus the before button");
@@ -491,7 +491,7 @@ fn PressStalledRetry() -> MountResult<MountPlan> {
 
 #[test]
 fn a_stalled_press_retry_publishes_and_reports_changed() {
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     app.mount(|| view! { <PressStalledRetry /> })
         .expect("mount");
     app.focus("before").expect("focus before");
@@ -563,7 +563,7 @@ fn PressPreRefreshFault() -> MountResult<MountPlan> {
 
 #[test]
 fn a_press_pre_refresh_failure_requests_no_reveal_for_the_unpublished_frame() {
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     app.mount(|| view! { <PressPreRefreshFault /> })
         .expect("mount");
     app.focus("before").expect("focus the before button");
@@ -626,7 +626,7 @@ fn PressFocusFault(armed: Rc<Cell<bool>>) -> MountResult<MountPlan> {
 #[test]
 fn a_press_after_a_failed_focus_move_reports_no_change() {
     let armed = Rc::new(Cell::new(true));
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     app.mount({
         let armed = armed.clone();
         move || view! { <PressFocusFault armed={armed.clone()} /> }
@@ -696,7 +696,7 @@ fn PressPublishesKeptEdit(armed: Rc<Cell<bool>>) -> MountResult<MountPlan> {
 #[test]
 fn a_press_reports_the_kept_text_frame_its_flush_publishes() {
     let armed = Rc::new(Cell::new(false));
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     app.mount({
         let armed = armed.clone();
         move || view! { <PressPublishesKeptEdit armed={armed.clone()} /> }
@@ -773,7 +773,7 @@ fn KeptCaretPress(mode: Rc<Cell<u8>>) -> MountResult<MountPlan> {
 #[test]
 fn a_press_publishes_a_kept_frame_then_a_repeat_reports_no_change() {
     let mode = Rc::new(Cell::new(0_u8));
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     app.mount({
         let mode = mode.clone();
         move || view! { <KeptCaretPress mode={mode.clone()} /> }

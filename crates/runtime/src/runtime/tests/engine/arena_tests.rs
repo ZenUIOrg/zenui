@@ -60,7 +60,7 @@ fn ArenaList(store: Store) -> MountResult<MountPlan> {
 }
 
 fn fixture() -> (Runtime, WindowCtx) {
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     let store = app.setup(Store::new).expect("application setup");
     app.declare_windows(move |catalog| {
         catalog.window(WindowSpec::new("main").primary(), move |_| {

@@ -58,7 +58,7 @@ fn StaleHost(stale: Rc<RefCell<Option<Signal<String>>>>) -> MountResult<MountPla
 #[test]
 fn a_stale_signal_handle_is_rejected_and_reported() {
     let stale: Rc<RefCell<Option<Signal<String>>>> = Rc::new(RefCell::new(None));
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     app.mount({
         let stale = Rc::clone(&stale);
         move || view! { <StaleHost stale={stale} /> }
@@ -162,7 +162,7 @@ fn CleanupHost(log: Rc<RefCell<Vec<String>>>) -> MountResult<MountPlan> {
 #[test]
 fn cleanups_run_in_reverse_order_and_contain_panics() {
     let log = Rc::new(RefCell::new(Vec::new()));
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     app.mount({
         let log = Rc::clone(&log);
         move || view! { <CleanupHost log={log} /> }
@@ -227,7 +227,7 @@ fn CleanupWriteHost(observed: Rc<Cell<i32>>) -> MountResult<MountPlan> {
 #[test]
 fn a_cleanup_write_is_a_typed_context_error() {
     let observed = Rc::new(Cell::new(-1));
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     app.mount({
         let observed = Rc::clone(&observed);
         move || view! { <CleanupWriteHost observed={observed} /> }
@@ -304,7 +304,7 @@ fn StaleMemoHost(stale: Rc<RefCell<Option<Memo<String>>>>) -> MountResult<MountP
 #[test]
 fn a_stale_memo_handle_is_rejected_and_its_arena_slot_stays_isolated() {
     let stale: Rc<RefCell<Option<Memo<String>>>> = Rc::new(RefCell::new(None));
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     app.mount({
         let stale = Rc::clone(&stale);
         move || view! { <StaleMemoHost stale={stale} /> }

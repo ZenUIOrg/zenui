@@ -7,7 +7,7 @@ use zenui_macro::{component, view};
 use zenui_runtime::prelude::*;
 
 fn mount(root: impl FnOnce() -> MountResult<MountPlan> + 'static) -> Runtime {
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     app.mount(root).expect("mount");
     app
 }
@@ -41,7 +41,7 @@ fn show_and_children_factories_stay_deferred_and_repeatable() {
     }
 
     let builds = Rc::new(Cell::new(0));
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     assert_eq!(builds.get(), 0, "factories are not evaluated before mount");
     app.mount({
         let builds = builds.clone();
@@ -441,7 +441,7 @@ fn a_setup_write_is_rejected_and_the_mount_can_retry() {
         view! { <text>"ok"</text> }
     }
 
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     let failure = app
         .mount(|| view! { <BadSetup /> })
         .expect_err("setup writes are rejected");
@@ -468,7 +468,7 @@ fn a_handle_cannot_cross_runtimes() {
     }
 
     let slot = Rc::new(RefCell::new(None));
-    let mut first = Runtime::new();
+    let mut first = Runtime::with_clock(FakeClock::new());
     first
         .mount({
             let slot = slot.clone();
@@ -477,7 +477,7 @@ fn a_handle_cannot_cross_runtimes() {
         .expect("first runtime");
     let leaked = slot.borrow().expect("a signal handle");
 
-    let mut second = Runtime::new();
+    let mut second = Runtime::with_clock(FakeClock::new());
     second
         .mount(move || {
             view! {
@@ -519,7 +519,7 @@ fn children_and_named_slots_take_their_own_factory_timing() {
     }
 
     let builds = Rc::new(Cell::new(0));
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     app.mount({
         let builds = builds.clone();
         move || {
@@ -551,7 +551,7 @@ fn a_store_cannot_write_across_runtimes() {
     }
 
     let slot = Rc::new(RefCell::new(None));
-    let mut first = Runtime::new();
+    let mut first = Runtime::with_clock(FakeClock::new());
     first
         .mount({
             let slot = slot.clone();
@@ -560,7 +560,7 @@ fn a_store_cannot_write_across_runtimes() {
         .expect("first runtime");
     let leaked = slot.borrow().expect("a store handle");
 
-    let mut second = Runtime::new();
+    let mut second = Runtime::with_clock(FakeClock::new());
     second
         .mount(move || {
             view! {
@@ -697,7 +697,7 @@ fn stale_field_and_write_errors_are_reported() {
 
 #[test]
 fn a_failing_root_plan_releases_its_setup_resources() {
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     let failure = app
         .mount(|| {
             let _root_signal = signal(1);

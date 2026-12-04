@@ -1035,7 +1035,7 @@ impl State {
         }
     }
 
-    pub(super) fn new() -> Self {
+    pub(super) fn new(source: crate::clock::ClockSource) -> Self {
         let todo_store = zenui_core::model::Store::new(crate::store::todo_schema());
         let mut store_readers = BTreeMap::new();
         store_readers.insert(todo_store.id(), StoreReader::of(todo_store.clone()));
@@ -1045,6 +1045,7 @@ impl State {
             OwnerRecord {
                 parent: None,
                 children: Vec::new(),
+                tree: None,
                 resources: Vec::new(),
                 elements: Vec::new(),
                 components: Vec::new(),
@@ -1052,8 +1053,12 @@ impl State {
                 disposed: false,
             },
         );
+        let id = NEXT_RUNTIME.fetch_add(1, Ordering::Relaxed);
+        let shared = crate::clock::ClockShared::new(source);
         Self {
-            id: NEXT_RUNTIME.fetch_add(1, Ordering::Relaxed),
+            id,
+            clock: crate::clock::RuntimeClock::new(id, shared),
+            deadline: schedule::DeadlineRegistry::default(),
             read_only: 0,
             disposing: 0,
             pending_disposals: Vec::new(),
@@ -1168,6 +1173,7 @@ impl State {
             next_task: 1,
             pending_file_dialogs: Vec::new(),
             wake_callback: Arc::new(RwLock::new(None)),
+            schedule_wake_callback: Arc::new(RwLock::new(None)),
             setup_counts: BTreeMap::new(),
             next_instance: 1,
             unmounts: 0,
@@ -2028,11 +2034,15 @@ impl State {
     pub(crate) fn create_owner(&mut self, parent: Option<u32>) -> u32 {
         let id = self.next_owner;
         self.next_owner += 1;
+        // 组件来源按创建时挂载的树决定隐藏/待决关闭时是否参与聚合；窗口根
+        // owner 在 factory 的窗口树上下文中创建，同样按该窗口门控。
+        let tree = self.building_tree;
         self.owners.insert(
             id,
             OwnerRecord {
                 parent,
                 children: Vec::new(),
+                tree,
                 resources: Vec::new(),
                 elements: Vec::new(),
                 components: Vec::new(),
@@ -2201,6 +2211,14 @@ impl State {
                     }
                 }
                 Resource::Node(node) => self.retire_node(node),
+                Resource::Deadline(slot, generation) => {
+                    // 代际不匹配说明槽位已经复用给新登记；旧资源项只丢弃
+                    // 自己的记录，不能移除新登记。
+                    if let Some(source) = self.deadline.remove(slot, generation) {
+                        self.pending_value_drops.push(Box::new(source));
+                        self.bump_deadline_revision();
+                    }
+                }
             }
         }
     }
@@ -2733,10 +2751,23 @@ pub(super) fn find_element(
 }
 
 impl Runtime {
-    /// 创建一个没有窗口、没有已挂载界面的运行时。
+    /// 创建一个没有窗口、没有已挂载界面的运行时；使用生产单调时钟。
     pub fn new() -> Self {
         Self {
-            state: Rc::new(RefCell::new(State::new())),
+            state: Rc::new(RefCell::new(State::new(crate::clock::ClockSource::real()))),
+        }
+    }
+
+    /// 用可推进的假时钟创建 runtime；headless 测试与确定性编排使用。
+    ///
+    /// 来源在构造时固定，挂载后不替换。调用方保留 [`crate::FakeClock`]
+    /// 句柄推进读数，再通过 [`Runtime::dispatch_tick`] 结算到期工作；所有
+    /// 行为适配器经 [`Runtime::clock`] 读到同一个来源。
+    pub fn with_clock(clock: crate::FakeClock) -> Self {
+        Self {
+            state: Rc::new(RefCell::new(State::new(crate::clock::ClockSource::fake(
+                clock,
+            )))),
         }
     }
 

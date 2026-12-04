@@ -98,7 +98,7 @@ fn cleanup_messages(app: &mut Runtime) -> Vec<String> {
 #[test]
 fn a_panicking_signal_value_drop_is_contained_during_close_window() {
     let armed = Rc::new(Cell::new(false));
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     let window = app
         .open_window("main", {
             let armed = Rc::clone(&armed);
@@ -167,7 +167,7 @@ fn a_panicking_signal_value_drop_is_contained_during_close_window() {
 #[test]
 fn an_event_handler_capture_with_a_panicking_drop_is_contained_on_close() {
     let armed = Rc::new(Cell::new(false));
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     let window = app
         .open_window("main", {
             let armed = Rc::clone(&armed);
@@ -205,7 +205,7 @@ fn an_event_handler_capture_with_a_panicking_drop_is_contained_on_close() {
 #[test]
 fn a_reentrant_signal_read_from_drop_is_contained() {
     let seen = Rc::new(Cell::new(0));
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     let owner = app.app_owner();
     let live = app.signal_in(owner, 41_i32).expect("app-owned signal");
     let window = app
@@ -240,7 +240,7 @@ fn a_reentrant_signal_read_from_drop_is_contained() {
 #[test]
 fn a_disposed_reentrant_read_from_drop_is_contained_without_a_borrow_panic() {
     let handle = Rc::new(Cell::new(None));
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     let window = app
         .open_window("main", {
             let handle = Rc::clone(&handle);
@@ -276,7 +276,7 @@ fn a_disposed_reentrant_read_from_drop_is_contained_without_a_borrow_panic() {
 fn an_application_owner_cleanup_runs_exactly_once_on_quit() {
     let runs = Rc::new(Cell::new(0));
     let seen = Rc::new(Cell::new(0));
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     let owner = app.app_owner();
     let _value = app
         .setup({
@@ -324,7 +324,7 @@ fn an_application_owner_cleanup_runs_exactly_once_on_quit() {
 fn a_root_mount_cleanup_runs_on_quit() {
     let runs = Rc::new(Cell::new(0));
     let seen = Rc::new(Cell::new(0));
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     app.mount({
         let runs = Rc::clone(&runs);
         let seen = Rc::clone(&seen);
@@ -365,7 +365,7 @@ fn a_root_mount_cleanup_runs_on_quit() {
 #[test]
 fn an_application_owner_cleanup_does_not_run_when_a_window_closes() {
     let runs = Rc::new(Cell::new(0));
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     app.setup({
         let runs = Rc::clone(&runs);
         move || {
@@ -392,7 +392,7 @@ fn an_application_owner_cleanup_does_not_run_when_a_window_closes() {
 fn a_failed_application_setup_runs_cleanups_registered_before_the_failure() {
     let runs = Rc::new(Cell::new(0));
     let seen = Rc::new(Cell::new(0));
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     let error = app
         .setup({
             let runs = Rc::clone(&runs);
@@ -441,7 +441,7 @@ fn a_failed_application_setup_runs_cleanups_registered_before_the_failure() {
 fn a_failed_root_mount_runs_cleanups_registered_before_the_failure() {
     let runs = Rc::new(Cell::new(0));
     let seen = Rc::new(Cell::new(0));
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     let error = app
         .mount({
             let runs = Rc::clone(&runs);
@@ -477,7 +477,7 @@ fn a_failed_root_mount_runs_cleanups_registered_before_the_failure() {
 #[test]
 fn a_panicking_application_value_drop_is_contained_during_quit() {
     let armed = Rc::new(Cell::new(false));
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     let _value = app
         .setup({
             let armed = Rc::clone(&armed);
@@ -513,7 +513,7 @@ fn a_panicking_application_value_drop_is_contained_during_quit() {
 #[test]
 fn a_panicking_continuation_capture_is_contained_during_close_window() {
     let armed = Rc::new(Cell::new(false));
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     let window = app
         .open_window("main", |_| view! { <view /> })
         .expect("open the window");
@@ -566,7 +566,7 @@ fn a_panicking_continuation_capture_is_contained_during_close_window() {
 fn a_panicking_continuation_capture_is_contained_during_quit() {
     let armed = Rc::new(Cell::new(false));
     let runs = Rc::new(Cell::new(0));
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     app.setup({
         let runs = Rc::clone(&runs);
         move || {
@@ -618,7 +618,7 @@ fn a_panicking_continuation_capture_is_contained_during_quit() {
 #[test]
 fn a_reentrant_signal_read_from_a_continuation_drop_is_contained() {
     let seen = Rc::new(Cell::new(0));
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     let owner = app.app_owner();
     let live = app.signal_in(owner, 41_i32).expect("app-owned signal");
     let window = app
@@ -660,7 +660,7 @@ fn a_reentrant_signal_read_from_a_continuation_drop_is_contained() {
 #[test]
 fn a_panicking_show_factory_capture_is_contained_on_close() {
     let armed = Rc::new(Cell::new(false));
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     let window = app
         .open_window("main", {
             let armed = Rc::clone(&armed);
@@ -707,7 +707,7 @@ fn a_panicking_show_factory_capture_is_contained_on_close() {
 #[test]
 fn a_panicking_for_factory_capture_is_contained_on_close() {
     let armed = Rc::new(Cell::new(false));
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     let window = app
         .open_window("main", {
             let armed = Rc::clone(&armed);
@@ -746,7 +746,7 @@ fn a_panicking_for_factory_capture_is_contained_on_close() {
 #[test]
 fn window_handler_captures_with_panicking_drops_are_contained_on_close() {
     let armed = Rc::new(Cell::new(false));
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     app.declare_windows({
         let armed = Rc::clone(&armed);
         move |catalog| {
@@ -826,7 +826,7 @@ fn window_handler_captures_with_panicking_drops_are_contained_on_close() {
 
 #[test]
 fn an_application_cleanup_contract_violation_is_a_single_session_error_on_quit() {
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     app.setup(|| {
         on_cleanup(|| {
             let _rejected = signal(1_i32);
@@ -848,7 +848,7 @@ fn an_application_cleanup_contract_violation_is_a_single_session_error_on_quit()
 
 #[test]
 fn a_failed_setup_consumes_rollback_cleanup_contract_violations() {
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     let error = app
         .setup(|| {
             on_cleanup(|| {

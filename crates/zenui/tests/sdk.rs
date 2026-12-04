@@ -18,7 +18,7 @@ fn Counter() -> MountResult<MountPlan> {
 
 #[test]
 fn a_component_mounts_once_and_updates_its_binding() {
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     app.mount(|| view! { <Counter /> }).expect("mount");
 
     assert_eq!(app.texts(), vec!["count=0", "Add"]);
@@ -55,7 +55,7 @@ fn the_ui_layer_is_reachable_through_the_facade() {
     // kernel 与 locale 的导出项再经子模块进入。
     use zenui::ui::behavior as _;
 
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     app.mount(|| view! { <Label text="Hello from ui" /> })
         .expect("mount");
     assert_eq!(app.texts(), vec!["Hello from ui"]);
@@ -63,7 +63,7 @@ fn the_ui_layer_is_reachable_through_the_facade() {
 
 #[test]
 fn a_rows_memo_sees_a_committed_insert() {
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     app.mount(|| view! { <RowCount /> }).expect("mount");
     assert_eq!(app.texts(), vec!["n=0", "Insert"]);
     app.click_text("Insert").expect("insert");

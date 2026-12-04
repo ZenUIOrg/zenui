@@ -24,7 +24,7 @@ fn overlay_open(runtime: &Runtime) -> Option<bool> {
 
 #[test]
 fn a_dialog_mounts_and_opens_through_the_public_component_path() {
-    let mut runtime = Runtime::new();
+    let mut runtime = Runtime::with_clock(FakeClock::new());
     runtime
         .mount(move || {
             let controller = DialogController::new(DialogOptions::default())?;
@@ -61,7 +61,7 @@ fn a_dialog_mounts_and_opens_through_the_public_component_path() {
 fn an_alert_dialog_confirms_through_the_public_component_path() {
     let confirms = Rc::new(Cell::new(0));
     let count = Rc::clone(&confirms);
-    let mut runtime = Runtime::new();
+    let mut runtime = Runtime::with_clock(FakeClock::new());
     runtime
         .mount(move || {
             let controller = DialogController::new(DialogOptions::default())?;

@@ -63,7 +63,7 @@ fn List(store: Store, rows: usize, shared: Signal<String>) -> MountResult<MountP
 }
 
 fn fixture(rows: usize) -> (Runtime, WindowCtx) {
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     let (store, shared) = app
         .setup(|| (Store::new(), signal(String::from("shared"))))
         .expect("application setup");

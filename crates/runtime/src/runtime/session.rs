@@ -169,6 +169,10 @@ impl Runtime {
                 self.release_nodes(&mut nodes);
                 with_state(|state| state.drop_tree_binding_table(TreeSlot::Root));
             }
+            // 显式 quit 取消全部任务：窗口关闭已经取消窗口所有权任务，
+            // 这里收走跨窗口存活的 app 任务与延迟任务；运行中的 worker 只
+            // 观察取消令牌，不强制终止线程。
+            with_state(State::cancel_all_tasks);
             // 应用 owner 随会话结束释放：`Runtime::setup`、根 factory 与
             // `app_owner()` 上登记的 cleanup 在这里恰好运行一次（quit
             // 幂等），并在 Signal/Memo 释放之前读取它们。

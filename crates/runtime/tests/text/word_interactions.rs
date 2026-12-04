@@ -70,7 +70,7 @@ fn Phrase(inputs: Rc<Cell<u32>>) -> MountResult<MountPlan> {
 
 fn phrase() -> (Runtime, Rc<Cell<u32>>, NodeId) {
     let inputs = Rc::new(Cell::new(0));
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     app.mount({
         let inputs = inputs.clone();
         move || view! { <Phrase inputs={inputs} /> }
@@ -234,7 +234,7 @@ fn grapheme_clusters_are_deleted_as_one_unit() {
             />
         }
     }
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     app.mount(|| view! { <Emoji /> }).expect("mount");
     let emoji = node(&app, "emoji");
     app.focus("emoji").expect("focus");
@@ -340,7 +340,7 @@ fn double_click_selects_the_word_and_triple_click_the_line() {
             />
         }
     }
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     app.mount(|| view! { <Consuming /> }).expect("mount");
     let editor = node(&app, "editor");
     let hint = TextPressHint::new(Some(8), Some((6, 11)), None);
@@ -487,7 +487,7 @@ fn read_only_and_disabled_inputs_follow_selection_and_edit_rules() {
             </view>
         }
     }
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     app.mount(|| view! { <Locked /> }).expect("mount");
     let locked = node(&app, "locked");
     let off = node(&app, "off");

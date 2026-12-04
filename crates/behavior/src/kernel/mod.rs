@@ -20,7 +20,12 @@ mod context;
 mod host;
 
 pub use behavior::{Behavior, TimerCommand, TimerId, Transition};
+// 组件适配器从运行时取得只读时钟句柄；行为层只把它适配成 `Clock`。
 pub use clock::{Clock, FakeClock, HostClock};
 pub use command::{Command, CommandError, CommandKind, CommandTarget};
 pub use context::BehaviorCx;
-pub use host::{BehaviorHost, BehaviorKey, DispatchReport, HostError, TimerReport};
+pub use host::{
+    BehaviorHost, BehaviorKey, DispatchReport, HostError, TimerDispatchReport, TimerReport,
+    TimerTicket,
+};
+pub use zenui_runtime::RuntimeClock;

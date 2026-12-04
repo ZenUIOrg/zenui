@@ -32,17 +32,30 @@ fn path(node: NodeId) -> HitPath {
     HitPath::new(vec![HitLevel::new(node, Rect::new(0.0, 0.0, 200.0, 40.0))])
 }
 
+fn at(app: &Runtime, millis: u64) {
+    // 指针输入不再携带时间；派发前把 runtime 假时钟设到测试时间线。
+    if let Some(clock) = app.fake_clock() {
+        clock.set(Duration::from_millis(millis));
+    }
+}
+
+fn deadline(app: &mut Runtime) -> Option<Duration> {
+    app.next_timeout().next_timeout()
+}
+
+fn tick_at(app: &mut Runtime, millis: u64) -> TurnReport {
+    at(app, millis);
+    app.dispatch_tick().expect("tick")
+}
+
 fn input(
     kind: PointerEventKind,
     pointer_type: PointerType,
     id: u32,
     position: Point,
-    time: u64,
     path: Option<HitPath>,
 ) -> PointerInput {
-    let mut input = PointerInput::new(kind, id, pointer_type, position)
-        .with_time(Duration::from_millis(time))
-        .with_hit_path(path);
+    let mut input = PointerInput::new(kind, id, pointer_type, position).with_hit_path(path);
     if pointer_type == PointerType::Mouse {
         let pressing = matches!(kind, PointerEventKind::Down | PointerEventKind::Up);
         input = input
@@ -64,12 +77,12 @@ fn down(
     position: Point,
     time: u64,
 ) {
+    at(app, time);
     app.dispatch_pointer(input(
         PointerEventKind::Down,
         pointer_type,
         id,
         position,
-        time,
         Some(path(node)),
     ))
     .expect("pointer down");
@@ -83,12 +96,12 @@ fn moved(
     position: Point,
     time: u64,
 ) {
+    at(app, time);
     app.dispatch_pointer(input(
         PointerEventKind::Move,
         pointer_type,
         id,
         position,
-        time,
         Some(path(node)),
     ))
     .expect("pointer move");
@@ -102,12 +115,12 @@ fn up(
     position: Point,
     time: u64,
 ) {
+    at(app, time);
     app.dispatch_pointer(input(
         PointerEventKind::Up,
         pointer_type,
         id,
         position,
-        time,
         Some(path(node)),
     ))
     .expect("pointer up");
@@ -121,12 +134,12 @@ fn cancel(
     position: Point,
     time: u64,
 ) {
+    at(app, time);
     app.dispatch_pointer(input(
         PointerEventKind::Cancel,
         pointer_type,
         id,
         position,
-        time,
         Some(path(node)),
     ))
     .expect("pointer cancel");
@@ -153,7 +166,7 @@ fn a_touch_tap_runs_the_gesture_handler_instead_of_click() {
         }
     }
 
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     app.mount(|| view! { <Probe /> }).expect("mount");
     let surface = node(&app, "surface");
     for (pointer_type, id) in [(PointerType::Touch, 7), (PointerType::Pen, 8)] {
@@ -187,7 +200,7 @@ fn a_touch_tap_runs_the_gesture_handler_instead_of_click() {
 fn a_touch_without_a_tap_handler_still_synthesizes_click() {
     let clicks = Rc::new(Cell::new(0));
     let handler = Rc::clone(&clicks);
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     app.mount(move || {
         let handler = Rc::clone(&handler);
         view! {
@@ -237,7 +250,7 @@ fn a_mouse_click_never_emits_tap() {
         }
     }
 
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     app.mount(|| view! { <Probe /> }).expect("mount");
     let surface = node(&app, "surface");
     down(
@@ -286,7 +299,7 @@ fn long_press_uses_the_injected_clock_and_requests_a_context_menu() {
         }
     }
 
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     app.declare_windows(|catalog| {
         catalog.window(WindowSpec::new("main").primary(), |window| {
             view! { <Probe window={window} /> }
@@ -306,18 +319,14 @@ fn long_press_uses_the_injected_clock_and_requests_a_context_menu() {
         1_000,
     );
     assert_eq!(
-        app.next_pointer_deadline(),
-        Some(Duration::from_millis(1_500)),
+        deadline(&mut app),
+        Some(Duration::from_millis(500)),
         "the host can schedule the long-press deadline"
     );
-    let early = app
-        .dispatch_pointer_tick(Duration::from_millis(1_499))
-        .expect("tick");
+    let early = tick_at(&mut app, 1_499);
     assert!(early.is_ok());
     assert_eq!(PRESSES.with(Cell::get), 0);
-    let report = app
-        .dispatch_pointer_tick(Duration::from_millis(1_500))
-        .expect("tick");
+    let report = tick_at(&mut app, 1_500);
     assert!(report.is_ok());
     assert_eq!(
         PRESSES.with(Cell::get),
@@ -325,7 +334,7 @@ fn long_press_uses_the_injected_clock_and_requests_a_context_menu() {
         "long-press fires at the deadline"
     );
     assert_eq!(MENUS.with(Cell::get), 0, "contextmenu waits for the host");
-    assert_eq!(app.next_pointer_deadline(), None);
+    assert_eq!(deadline(&mut app), None);
 
     let request = app
         .take_long_press_menu(main)
@@ -333,8 +342,7 @@ fn long_press_uses_the_injected_clock_and_requests_a_context_menu() {
     assert_eq!(request.target(), surface);
     assert_eq!(request.position(), Point::new(10.0, 10.0));
 
-    app.dispatch_pointer_tick(Duration::from_millis(1_600))
-        .expect("tick");
+    tick_at(&mut app, 1_600);
     assert_eq!(PRESSES.with(Cell::get), 1, "the deadline fires once");
 
     let outcome = app
@@ -358,13 +366,13 @@ fn long_press_uses_the_injected_clock_and_requests_a_context_menu() {
             .is_some()
     );
 
+    at(&app, 1_700);
     let report = {
         app.dispatch_pointer(input(
             PointerEventKind::Up,
             PointerType::Touch,
             9,
             Point::new(10.0, 10.0),
-            1_700,
             Some(path(surface)),
         ))
         .expect("pointer up")
@@ -395,7 +403,7 @@ fn long_press_prevent_default_skips_the_menu_request() {
         }
     }
 
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     app.declare_windows(|catalog| {
         catalog.window(WindowSpec::new("main").primary(), |_| {
             view! { <Probe /> }
@@ -413,9 +421,7 @@ fn long_press_prevent_default_skips_the_menu_request() {
         Point::new(10.0, 10.0),
         0,
     );
-    let report = app
-        .dispatch_pointer_tick(Duration::from_millis(500))
-        .expect("tick");
+    let report = tick_at(&mut app, 500);
     assert!(report.outcome().prevent_default());
     assert_eq!(PRESSES.with(Cell::get), 1);
     assert_eq!(app.take_long_press_menu(main), None);
@@ -446,7 +452,7 @@ fn pan_runs_start_move_end_and_suppresses_click() {
         }
     }
 
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     app.mount(|| view! { <Probe /> }).expect("mount");
     let surface = node(&app, "surface");
     down(
@@ -522,7 +528,7 @@ fn pointer_cancel_emits_pan_cancel_and_never_clicks() {
         }
     }
 
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     app.mount(|| view! { <Probe /> }).expect("mount");
     let surface = node(&app, "surface");
     down(
@@ -579,7 +585,7 @@ fn two_touch_pointers_drive_pinch_and_never_click() {
         }
     }
 
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     app.mount(|| view! { <Probe /> }).expect("mount");
     let surface = node(&app, "surface");
     down(
@@ -656,7 +662,7 @@ fn releasing_capture_drops_the_gesture_and_the_click() {
         }
     }
 
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     app.declare_windows(|catalog| {
         catalog.window(WindowSpec::new("main").primary(), |_| {
             view! { <Probe /> }
@@ -675,7 +681,7 @@ fn releasing_capture_drops_the_gesture_and_the_click() {
         0,
     );
     app.release_pointer_capture_of(main).expect("release");
-    assert_eq!(app.next_pointer_deadline(), None);
+    assert_eq!(deadline(&mut app), None);
     up(
         &mut app,
         surface,
@@ -709,7 +715,7 @@ fn hiding_the_window_cancels_a_pending_long_press() {
         }
     }
 
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     app.declare_windows(|catalog| {
         catalog.window(WindowSpec::new("main").primary(), |_| {
             view! { <Probe /> }
@@ -727,11 +733,10 @@ fn hiding_the_window_cancels_a_pending_long_press() {
         Point::new(0.0, 0.0),
         0,
     );
-    assert!(app.next_pointer_deadline().is_some());
+    assert!(deadline(&mut app).is_some());
     app.hide(main).expect("hide the window");
-    assert_eq!(app.next_pointer_deadline(), None);
-    app.dispatch_pointer_tick(Duration::from_millis(1_000))
-        .expect("tick after hide");
+    assert_eq!(deadline(&mut app), None);
+    tick_at(&mut app, 1_000);
     assert_eq!(PRESSES.with(Cell::get), 0, "hidden windows cancel gestures");
     assert_eq!(app.take_long_press_menu(main), None);
 }
@@ -765,7 +770,7 @@ fn disabled_and_inert_targets_never_start_gestures() {
         }
     }
 
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     app.declare_windows(|catalog| {
         catalog.window(WindowSpec::new("main").primary(), |_| {
             view! { <Probe /> }
@@ -814,4 +819,56 @@ fn disabled_and_inert_targets_never_start_gestures() {
         0,
         "disabled and inert subtrees never receive gestures"
     );
+}
+
+#[test]
+fn long_press_and_a_delayed_task_share_the_earliest_deadline() {
+    thread_local! {
+        static PRESSES: Cell<u32> = const { Cell::new(0) };
+    }
+    #[component]
+    fn Probe() -> MountResult<MountPlan> {
+        view! {
+            <view
+                aria:label="surface"
+                on:longpress={move |_event: &mut GestureEvent| {
+                    PRESSES.with(|presses| presses.set(presses.get() + 1));
+                }}
+            >"Surface"</view>
+        }
+    }
+
+    let mut app = Runtime::with_clock(FakeClock::new());
+    app.mount(|| view! { <Probe /> }).expect("mount");
+    let scope = app.task_scope();
+    let task = app
+        .spawn_task_after(scope, Duration::from_secs(5), |_| ())
+        .expect("schedule the app task");
+    let surface = node(&app, "surface");
+
+    down(
+        &mut app,
+        surface,
+        PointerType::Touch,
+        3,
+        Point::new(1.0, 1.0),
+        1_000,
+    );
+    assert_eq!(
+        deadline(&mut app),
+        Some(Duration::from_millis(500)),
+        "the long-press remainder is earlier than the app task"
+    );
+
+    let report = tick_at(&mut app, 1_600);
+    assert!(report.is_ok());
+    assert_eq!(PRESSES.with(Cell::get), 1);
+    assert_eq!(
+        deadline(&mut app),
+        Some(Duration::from_millis(3_400)),
+        "the app task keeps its absolute deadline after the long press fires"
+    );
+
+    app.cancel_task(task).expect("cancel the app task");
+    assert_eq!(deadline(&mut app), None);
 }

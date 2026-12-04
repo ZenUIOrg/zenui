@@ -11,7 +11,7 @@ use zenui_runtime::prelude::*;
 
 #[test]
 fn the_default_session_quits_on_the_last_close_and_is_declared_once() {
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     assert_eq!(app.session_policy(), SessionPolicy::QuitOnLastClose);
     app.declare_session(SessionPolicy::StayResident)
         .expect("declare the resident policy");
@@ -21,7 +21,7 @@ fn the_default_session_quits_on_the_last_close_and_is_declared_once() {
         Err(SessionError::AlreadyDeclared)
     );
 
-    let mut started = Runtime::new();
+    let mut started = Runtime::with_clock(FakeClock::new());
     started
         .declare_windows(|catalog| {
             catalog.window(WindowSpec::new("main").primary(), |_| view! { <view /> })?;
@@ -39,7 +39,7 @@ fn the_default_session_quits_on_the_last_close_and_is_declared_once() {
 fn an_app_command_can_quit_and_close_every_window() {
     let runs = Rc::new(Cell::new(0));
     let handler_runs = runs.clone();
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     let session = app.session();
     app.on_app_command("app.quit", move |_| {
         handler_runs.set(handler_runs.get() + 1);
@@ -73,7 +73,7 @@ fn an_app_command_can_quit_and_close_every_window() {
 
 #[test]
 fn a_session_show_reopens_the_last_closed_window() {
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     let session = app.session();
     app.on_app_command("app.show", move |_| {
         session.request_show("main").expect("queue the show");
@@ -99,7 +99,7 @@ fn a_session_show_reopens_the_last_closed_window() {
 
 #[test]
 fn a_session_show_reveals_a_hidden_window_without_remounting() {
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     let session = app.session();
     app.on_app_command("app.show", move |_| {
         session.request_show("main").expect("queue the show");
@@ -125,7 +125,7 @@ fn a_session_show_reveals_a_hidden_window_without_remounting() {
 fn a_session_show_rejects_an_unknown_key_at_queue_time() {
     let error = Rc::new(RefCell::new(None));
     let handler_error = error.clone();
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     let session = app.session();
     app.on_app_command("app.show", move |_| {
         *handler_error.borrow_mut() = Some(
@@ -146,7 +146,7 @@ fn a_session_show_rejects_an_unknown_key_at_queue_time() {
 
 #[test]
 fn a_session_show_factory_failure_is_a_typed_diagnostic_and_keeps_the_session_alive() {
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     let session = app.session();
     app.on_app_command("app.show_bad", move |_| {
         session.request_show("bad").expect("queue the session show");
@@ -192,7 +192,7 @@ fn a_session_show_factory_failure_is_a_typed_diagnostic_and_keeps_the_session_al
 
 #[test]
 fn a_quit_cleanup_failure_is_a_typed_diagnostic() {
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     let session = app.session();
     app.on_app_command("app.quit", move |_| {
         session.request_quit().expect("queue the quit");
@@ -241,7 +241,7 @@ fn a_quit_cleanup_failure_is_a_typed_diagnostic() {
 
 #[test]
 fn quit_closes_a_stage_one_window_and_rejects_later_opens() {
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     let window = app
         .open_window("main", |_| view! { <view /> })
         .expect("open the stage-one window");
@@ -258,7 +258,7 @@ fn quit_closes_a_stage_one_window_and_rejects_later_opens() {
 
 #[test]
 fn a_show_queued_after_quit_is_discarded_by_settlement() {
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     let session = app.session();
     app.on_app_command("app.quit_then_show", move |_| {
         session.request_quit().expect("queue the quit");
@@ -286,7 +286,7 @@ fn a_show_queued_after_quit_is_discarded_by_settlement() {
 fn direct_quit_discards_queued_window_requests() {
     let opened = Rc::new(Cell::new(0));
     let other_opens = opened.clone();
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     app.on_app_command("app.open_other", |event| {
         if let Some(window) = event.window() {
             window.request_show("other").expect("queue the show");
@@ -320,7 +320,7 @@ fn direct_quit_discards_queued_window_requests() {
 fn explicit_quit_releases_a_pending_close_confirmation() {
     let close_runs = Rc::new(Cell::new(0));
     let handler_runs = close_runs.clone();
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     let draft = app.setup(|| signal(String::new())).expect("app setup");
     app.declare_windows(move |catalog| {
         catalog.window(

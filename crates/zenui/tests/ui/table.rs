@@ -80,7 +80,7 @@ fn mount_window(
 ) -> (Runtime, WindowCtx, SelectionLog, ActivationLog) {
     let log = Rc::new(RefCell::new(Vec::new()));
     let activated = Rc::new(RefCell::new(Vec::new()));
-    let mut runtime = Runtime::new();
+    let mut runtime = Runtime::with_clock(FakeClock::new());
     let widget = table_widget(
         store,
         selection,
@@ -388,7 +388,7 @@ fn invalid_column_definitions_are_rejected_at_mount() {
         vec![TableColumn::new("name", "Name").width(px(-4.0))],
     ] {
         let store = sample_store(1);
-        let mut runtime = Runtime::new();
+        let mut runtime = Runtime::with_clock(FakeClock::new());
         let log = Rc::new(RefCell::new(Vec::new()));
         let activated = Rc::new(RefCell::new(Vec::new()));
         let mounted = runtime.mount(move || {
@@ -411,7 +411,7 @@ fn invalid_column_definitions_are_rejected_at_mount() {
 #[test]
 fn an_empty_label_is_rejected_at_mount() {
     let store = sample_store(1);
-    let mut runtime = Runtime::new();
+    let mut runtime = Runtime::with_clock(FakeClock::new());
     let mounted = runtime.mount(move || {
         view! {
             <Table
@@ -458,7 +458,7 @@ fn a_controlled_selection_only_converges_when_the_parent_adopts_the_proposal() {
     for apply in [true, false] {
         let store = sample_store(4);
         let log = Rc::new(RefCell::new(Vec::new()));
-        let mut runtime = Runtime::new();
+        let mut runtime = Runtime::with_clock(FakeClock::new());
         runtime
             .mount({
                 let log = Rc::clone(&log);

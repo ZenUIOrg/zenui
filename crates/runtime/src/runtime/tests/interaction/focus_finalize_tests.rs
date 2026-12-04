@@ -18,7 +18,7 @@ fn PressFinalizeProbe() -> MountResult<MountPlan> {
 /// `refresh_round` 多推进一轮（重复的整树刷新）。
 #[test]
 fn a_successful_focus_press_finalizes_the_turn_once() {
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     app.mount(|| view! { <PressFinalizeProbe /> })
         .expect("mount the press probe");
     app.focus("first").expect("focus the first button");
@@ -50,7 +50,7 @@ fn a_successful_focus_press_finalizes_the_turn_once() {
 /// 这里直接种入三个通道，固定折叠顺序与“不泄漏到下一轮”。
 #[test]
 fn a_refreshed_focus_turn_folds_every_residual_channel() {
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     app.mount(|| view! { <PressFinalizeProbe /> })
         .expect("mount the press probe");
     let _turn = app.begin_direct_turn().expect("begin the turn");

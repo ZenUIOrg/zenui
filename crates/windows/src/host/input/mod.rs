@@ -10,7 +10,6 @@ use super::*;
 use crate::host::accessibility::commit_scene;
 use crate::host::gpu::PendingScene;
 use crate::host::ime::{any_composition, focused_input, is_composing};
-use crate::host::window::POINTER_TIMER;
 
 use zenui_presentation::SnapshotElement;
 use zenui_render::CaretMotion;
@@ -192,7 +191,6 @@ impl Host {
             // 松开时 runtime 按同一目标合成 click。
             window.pressed = self.runtime.click_target(node).ok().flatten();
         }
-        self.arm_pointer_timer(window);
         self.refresh_cursor(window);
         Ok(())
     }
@@ -266,7 +264,6 @@ impl Host {
         if changed {
             window.paint_requested = true;
         }
-        self.arm_pointer_timer(window);
         self.forward_long_press_menu(window);
         self.refresh_cursor(window);
         Ok(())
@@ -373,7 +370,6 @@ impl Host {
                     .node_effectively_disabled(*node)
                     .unwrap_or(true)
             });
-        self.arm_pointer_timer(window);
         self.forward_long_press_menu(window);
         self.refresh_cursor(window);
         Ok(())
@@ -393,7 +389,6 @@ impl Host {
             zenui_runtime::Point::new(position.x, position.y),
         )
         .with_modifiers(pointer_modifiers())
-        .with_time(window.pointer_time())
         .with_hit_path(pointer_hit_path(window, position))
         .with_window(WindowTarget::new(
             window.ctx.runtime_id(),
@@ -407,26 +402,9 @@ impl Host {
         window.pointer_buttons = PointerButtons::NONE;
         window.release_capture = true;
         window.paint_requested = true;
-        self.arm_pointer_timer(window);
         self.forward_long_press_menu(window);
         self.refresh_cursor(window);
         Ok(())
-    }
-
-    /// 按运行时给出的最近 long-press 截止时刻布置一次定时器。
-    ///
-    /// 每次指针输入之后调用；没有等待中的长按时销毁定时器。时刻与输入
-    /// 采样共用 [`WindowHost::pointer_time`] 的单调原点。
-    pub(super) fn arm_pointer_timer(&mut self, window: &mut WindowHost) {
-        let Some(deadline) = self.runtime.next_pointer_deadline() else {
-            window.stop_pointer_timer();
-            return;
-        };
-        let remain = deadline.saturating_sub(window.pointer_time());
-        let millis = u32::try_from(remain.as_millis().max(1)).unwrap_or(u32::MAX);
-        // 安全：定时器属于本窗口的 HWND；重复设置只替换同一 id 的定时器。
-        let timer = unsafe { SetTimer(Some(window.hwnd()), POINTER_TIMER, millis, None) };
-        window.pointer_timer = (timer != 0).then_some(timer);
     }
 
     /// 把 long-press 默认动作排队的菜单锚点交回现有 `WM_CONTEXTMENU` 路径。
@@ -434,7 +412,7 @@ impl Host {
     /// 运行时只记录请求；这里补发一条带屏幕坐标的消息，节点菜单、窗口
     /// 回退与 presenter 仍由同一个窗口过程入口决定，不会重复派发
     /// contextmenu 处理器。
-    fn forward_long_press_menu(&mut self, window: &mut WindowHost) {
+    pub(super) fn forward_long_press_menu(&mut self, window: &mut WindowHost) {
         let Some(request) = self.runtime.take_long_press_menu(window.ctx) else {
             return;
         };
@@ -448,19 +426,6 @@ impl Host {
         );
         let screen = client_to_screen(window.hwnd(), physical);
         post_context_menu(window.hwnd(), screen);
-    }
-
-    /// long-press 定时器到达：结算截止的手势并重新布置下一次。
-    pub(super) fn pointer_timer_tick(&mut self, window: &mut WindowHost) -> Result<(), HostError> {
-        let now = window.pointer_time();
-        let report = self.runtime.dispatch_pointer_tick(now);
-        let changed = report.as_ref().is_ok_and(TurnReport::changed);
-        self.surface_turn_report(Some(window.ctx.key()), &report);
-        ignore_expected_dispatch(report)?;
-        self.forward_long_press_menu(window);
-        self.arm_pointer_timer(window);
-        window.paint_requested |= changed;
-        Ok(())
     }
 
     /// 一条 `WM_POINTER*` 消息：鼠标、笔与触控共享统一指针路径。
@@ -692,7 +657,6 @@ impl Host {
             let _ = self.pointer_cancelled(window, sample);
         }
         let _ = self.runtime.release_pointer_capture_of(window.ctx);
-        self.arm_pointer_timer(window);
         if pressed || drag {
             window.paint_requested = true;
         }
@@ -715,7 +679,6 @@ impl Host {
             window.release_capture = true;
         }
         let _ = self.runtime.release_pointer_capture_of(window.ctx);
-        self.arm_pointer_timer(window);
         window.pointer_buttons = PointerButtons::NONE;
         let cancelled = self.cancel_compositions(window)?;
         if cancelled || was_pressed || was_dragging {
@@ -1752,7 +1715,6 @@ fn pointer_input(window: &WindowHost, sample: &PointerSample, point: Point) -> P
     .with_primary(sample.primary)
     .with_caret(caret)
     .with_modifiers(pointer_modifiers())
-    .with_time(window.pointer_time())
     .with_hit_path(pointer_hit_path(window, point))
     .with_window(WindowTarget::new(
         window.ctx.runtime_id(),

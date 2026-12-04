@@ -21,7 +21,7 @@ use zenui_behavior::disclosure::{
     DisclosureBehavior, DisclosureConfig, DisclosureEvent, DisclosureItem, DisclosureOwnership,
     DisclosurePolicy,
 };
-use zenui_behavior::kernel::{BehaviorHost, BehaviorKey, Command, HostClock};
+use zenui_behavior::kernel::{BehaviorHost, BehaviorKey, Command, RuntimeClock};
 use zenui_runtime::{
     ElementRef, Memo, MountError, MountPlan, MountResult, Signal, element_ref, memo, mount_cx,
     signal,
@@ -149,7 +149,7 @@ fn normalize(mut indices: Vec<usize>, len: usize, policy: AccordionPolicy) -> Ve
 
 /// 一个展开组实例的事件适配槽。
 struct DisclosureAdapter {
-    host: BehaviorHost<Command<ElementRef>, HostClock>,
+    host: BehaviorHost<Command<ElementRef>, RuntimeClock>,
     key: BehaviorKey<DisclosureBehavior<ElementRef>>,
     targets: Vec<ElementRef>,
     expanded: Vec<BoolSource>,
@@ -378,7 +378,8 @@ pub(crate) fn mount_disclosure(
         .map(|(index, entry)| DisclosureItem::with_disabled(header_refs[index], entry.disabled))
         .collect();
     let mut cx = mount_cx()?;
-    let mut host = BehaviorHost::mount(&mut cx, HostClock::new())?;
+    let clock = cx.clock()?;
+    let mut host = BehaviorHost::mount(&mut cx, clock)?;
     let key = host
         .start(DisclosureBehavior::new(config, items))
         .map_err(|_| MountError::Setup("disclosure behavior host is stopped or exhausted"))?;

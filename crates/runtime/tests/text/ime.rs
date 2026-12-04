@@ -41,7 +41,7 @@ fn Editor(events: Rc<RefCell<Vec<CompositionEvent>>>) -> MountResult<MountPlan> 
 
 fn editor() -> (Runtime, Rc<RefCell<Vec<CompositionEvent>>>) {
     let events = Rc::new(RefCell::new(Vec::new()));
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     app.mount({
         let events = events.clone();
         move || view! { <Editor events={events} /> }
@@ -53,7 +53,7 @@ fn editor() -> (Runtime, Rc<RefCell<Vec<CompositionEvent>>>) {
 #[test]
 fn window_keydown_during_composition_is_consumed_without_defaults() {
     let events = Rc::new(RefCell::new(Vec::new()));
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     app.declare_windows({
         let events = events.clone();
         move |catalog| {
@@ -209,7 +209,7 @@ fn composition_requires_a_text_input_and_ordered_phases() {
         }
     }
 
-    let mut plain = Runtime::new();
+    let mut plain = Runtime::with_clock(FakeClock::new());
     plain.mount(|| view! { <Plain /> }).expect("mount");
     assert_eq!(
         plain
@@ -243,7 +243,7 @@ fn KeyEditor(keydowns: Rc<Cell<u32>>) -> MountResult<MountPlan> {
 #[test]
 fn candidate_enter_and_escape_are_consumed_before_the_key_handler() {
     let keydowns = Rc::new(Cell::new(0));
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     app.mount({
         let keydowns = keydowns.clone();
         move || view! { <KeyEditor keydowns={keydowns} /> }
@@ -322,7 +322,7 @@ fn ExternalReset() -> MountResult<MountPlan> {
 
 #[test]
 fn an_external_value_change_cancels_the_composition() {
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     app.mount(|| view! { <ExternalReset /> }).expect("mount");
     app.input("editor", "ab").expect("type the committed text");
     assert!(app.set_caret("editor", 2), "place the caret at the end");
@@ -459,7 +459,7 @@ fn a_panicking_composition_handler_enters_the_report_and_keeps_editing() {
         }
     }
 
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     app.mount(|| view! { <PanicComposition /> }).expect("mount");
 
     let report = app
@@ -506,7 +506,7 @@ fn CommitFlushFailure() -> MountResult<MountPlan> {
 
 #[test]
 fn compose_commit_keeps_the_composition_handler_report_when_the_flush_fails() {
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     app.mount(|| view! { <CommitFlushFailure /> })
         .expect("mount");
     app.focus("editor").expect("focus the editor");
@@ -561,7 +561,7 @@ fn CommitFlushOnlyFailure() -> MountResult<MountPlan> {
 
 #[test]
 fn compose_commit_contains_a_flush_failure_without_a_handler_error() {
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     app.mount(|| view! { <CommitFlushOnlyFailure /> })
         .expect("mount");
     app.focus("editor").expect("focus the editor");
@@ -660,7 +660,7 @@ fn CommitPanicWriter() -> MountResult<MountPlan> {
 
 #[test]
 fn a_committing_composition_that_panics_after_a_write_reports_the_committed_frame() {
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     app.mount(|| view! { <CommitPanicWriter /> })
         .expect("mount");
     app.focus("editor").expect("focus the editor");
@@ -707,7 +707,7 @@ fn SilentCommitPanic() -> MountResult<MountPlan> {
 
 #[test]
 fn a_committing_composition_that_panics_without_writes_still_reports_the_preedit_removal() {
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     app.mount(|| view! { <SilentCommitPanic /> })
         .expect("mount");
     app.focus("editor").expect("focus the editor");
@@ -779,7 +779,7 @@ fn CommitPanicFlushFailure() -> MountResult<MountPlan> {
 
 #[test]
 fn an_abandoned_commit_that_commits_then_errors_still_reports_the_frame() {
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     app.mount(|| view! { <CommitPanicFlushFailure /> })
         .expect("mount");
     app.focus("editor").expect("focus the editor");
@@ -817,7 +817,7 @@ fn an_abandoned_commit_that_commits_then_errors_still_reports_the_frame() {
 
 #[test]
 fn a_committing_composition_whose_flush_never_commits_reports_no_change() {
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     app.mount(|| view! { <FaultingCommitPanic /> })
         .expect("mount");
     app.focus("editor").expect("focus the editor");
@@ -906,7 +906,7 @@ fn CancelFault() -> MountResult<MountPlan> {
 
 #[test]
 fn a_cancelling_escape_whose_flush_never_commits_reports_no_change() {
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     app.mount(|| view! { <CancelFault /> }).expect("mount");
     app.focus("cancel-fault").expect("focus the input");
     app.compose_start("cancel-fault")
@@ -978,7 +978,7 @@ fn a_cancelling_escape_whose_flush_never_commits_reports_no_change() {
 /// 与节点目标共用这条路径。
 #[test]
 fn a_routed_composing_escape_whose_flush_never_commits_reports_no_reveal() {
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     app.mount(|| view! { <CancelFault /> }).expect("mount");
     app.focus("cancel-fault").expect("focus the input");
     app.compose_start("cancel-fault")
@@ -1058,7 +1058,7 @@ fn RetryableCommitPanic(armed: Rc<Cell<bool>>) -> MountResult<MountPlan> {
 #[test]
 fn a_failed_composition_commit_restores_the_preedit_for_the_retry() {
     let armed = Rc::new(Cell::new(true));
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     app.mount({
         let armed = armed.clone();
         move || view! { <RetryableCommitPanic armed={armed} /> }
@@ -1189,7 +1189,7 @@ fn a_repeated_identical_preedit_update_reports_no_change() {
 #[test]
 fn a_compose_update_after_a_failed_commit_reports_no_change() {
     let armed = Rc::new(Cell::new(true));
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     app.mount({
         let armed = armed.clone();
         move || view! { <RetryableCommitPanic armed={armed.clone()} /> }
@@ -1253,7 +1253,7 @@ fn CancelFaultWithSibling() -> MountResult<MountPlan> {
 
 /// 让一次失败的 Escape 取消把 preedit 留在本地：返回仍挂载的输入与按钮。
 fn failed_cancel_with_sibling() -> (Runtime, NodeId, NodeId) {
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     app.mount(|| view! { <CancelFaultWithSibling /> })
         .expect("mount");
     app.focus("cancel-sibling").expect("focus the input");
@@ -1411,7 +1411,7 @@ fn a_routed_keydown_on_the_input_reports_a_kept_preedit_removal() {
 
 #[test]
 fn a_sibling_keydown_reports_a_kept_preedit_without_focus() {
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     app.mount(|| view! { <CancelFaultWithSibling /> })
         .expect("mount");
     // 组合不需要焦点：被路由的兄弟按钮与未聚焦输入都没有可比较的焦点帧，
@@ -1491,7 +1491,7 @@ fn KeptComposeSibling(armed: Rc<Cell<bool>>) -> MountResult<MountPlan> {
 #[test]
 fn a_compose_update_reports_a_kept_sibling_text_frame() {
     let armed = Rc::new(Cell::new(false));
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     app.mount({
         let armed = armed.clone();
         move || view! { <KeptComposeSibling armed={armed.clone()} /> }
@@ -1569,7 +1569,7 @@ fn ComposeStartFault(armed: Rc<Cell<bool>>) -> MountResult<MountPlan> {
 #[test]
 fn a_failed_compose_start_does_not_leave_a_phantom_preedit_reveal() {
     let armed = Rc::new(Cell::new(true));
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     app.mount({
         let armed = armed.clone();
         move || view! { <ComposeStartFault armed={armed.clone()} /> }
@@ -1702,7 +1702,7 @@ fn CompositionValueProbe() -> MountResult<MountPlan> {
 
 #[test]
 fn by_value_composition_handlers_report_outcomes_and_execute_write_ops() {
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     app.mount(|| view! { <CompositionValueProbe /> })
         .expect("mount the composition value probe");
 
@@ -1738,7 +1738,7 @@ fn by_value_composition_handlers_report_outcomes_and_execute_write_ops() {
 
 #[test]
 fn by_value_composition_end_and_cancel_handlers_report_their_err() {
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     app.mount(|| view! { <CompositionValueProbe /> })
         .expect("mount the composition value probe");
 
@@ -1781,7 +1781,7 @@ fn value_rows(app: &Runtime) -> String {
 /// 按值组合适配器的 WriteOp 在 start/end/cancel 三个 phase 都立即执行一次。
 #[test]
 fn by_value_composition_write_ops_run_on_every_phase() {
-    let mut start = Runtime::new();
+    let mut start = Runtime::with_clock(FakeClock::new());
     start
         .mount(|| view! { <CompositionValueProbe /> })
         .expect("mount the composition value probe");
@@ -1798,7 +1798,7 @@ fn by_value_composition_write_ops_run_on_every_phase() {
         "the start handler's WriteOp runs exactly once"
     );
 
-    let mut end = Runtime::new();
+    let mut end = Runtime::with_clock(FakeClock::new());
     end.mount(|| view! { <CompositionValueProbe /> })
         .expect("mount the composition value probe");
     end.compose_start("value-end-write")
@@ -1818,7 +1818,7 @@ fn by_value_composition_write_ops_run_on_every_phase() {
         "the end handler's WriteOp runs exactly once"
     );
 
-    let mut cancel = Runtime::new();
+    let mut cancel = Runtime::with_clock(FakeClock::new());
     cancel
         .mount(|| view! { <CompositionValueProbe /> })
         .expect("mount the composition value probe");
@@ -1842,7 +1842,7 @@ fn by_value_composition_write_ops_run_on_every_phase() {
 /// 按值 update 适配器返回 Err：错误进入更新 turn 的报告，组合本地状态保留。
 #[test]
 fn a_by_value_composition_update_handler_reports_its_err() {
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     app.mount(|| view! { <CompositionValueProbe /> })
         .expect("mount the composition value probe");
     app.compose_start("value-update-refuse")

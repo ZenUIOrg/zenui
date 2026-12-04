@@ -9,7 +9,7 @@ use super::support::{animation, snapshot, style, width};
 
 #[test]
 fn a_text_skeleton_is_a_skipped_pulsing_placeholder() {
-    let mut runtime = Runtime::new();
+    let mut runtime = Runtime::with_clock(FakeClock::new());
     runtime
         .mount(|| view! { <Skeleton options={SkeletonOptions::default()} /> })
         .expect("mount");
@@ -39,7 +39,7 @@ fn a_text_skeleton_is_a_skipped_pulsing_placeholder() {
 
 #[test]
 fn the_view_macro_lowers_loop_animation_classes() {
-    let mut runtime = Runtime::new();
+    let mut runtime = Runtime::with_clock(FakeClock::new());
     runtime
         .mount(|| {
             view! {
@@ -54,7 +54,7 @@ fn the_view_macro_lowers_loop_animation_classes() {
 
 #[test]
 fn shape_and_static_mode_change_the_geometry_and_motion() {
-    let mut runtime = Runtime::new();
+    let mut runtime = Runtime::with_clock(FakeClock::new());
     runtime
         .mount(|| {
             view! {

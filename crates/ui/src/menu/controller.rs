@@ -9,7 +9,7 @@ use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
 use std::rc::{Rc, Weak};
 
-use zenui_behavior::kernel::{BehaviorHost, BehaviorKey, Command, HostClock};
+use zenui_behavior::kernel::{BehaviorHost, BehaviorKey, Command, RuntimeClock};
 use zenui_behavior::menu::{
     MenuBehavior, MenuConfig, MenuEvent, MenuItem as BehaviorMenuItem, MenuOwnership, MenuState,
     RadioGroup,
@@ -365,7 +365,7 @@ pub(crate) struct MenuInner {
     pub(crate) view: Signal<MenuView>,
     /// 事件阶段之外的查询镜像；信号只能在安装 runtime 时读取。
     snapshot: RefCell<MenuView>,
-    host: RefCell<BehaviorHost<Command<MenuId>, HostClock>>,
+    host: RefCell<BehaviorHost<Command<MenuId>, RuntimeClock>>,
     key: BehaviorKey<MenuBehavior<MenuId>>,
     pub(crate) slots: Vec<Slot>,
     pub(crate) roots: Vec<RenderEntry>,
@@ -475,7 +475,7 @@ impl MenuHandle {
 /// 初始打开的菜单没有后续事件可供边界收敛，必须在创建响应式视图之前把
 /// `SetChecked` 直接送进行为宿主；此时只改状态，不触发信号写入。
 fn seed_checked(
-    host: &mut BehaviorHost<Command<MenuId>, HostClock>,
+    host: &mut BehaviorHost<Command<MenuId>, RuntimeClock>,
     key: &BehaviorKey<MenuBehavior<MenuId>>,
     slots: &[Slot],
     checked: &MenuChecked,
@@ -524,7 +524,8 @@ pub(crate) fn mount_menu(
             .initially_open(true),
     );
     let mut cx = mount_cx()?;
-    let mut host = BehaviorHost::mount(&mut cx, HostClock::new())?;
+    let clock = cx.clock()?;
+    let mut host = BehaviorHost::mount(&mut cx, clock)?;
     let key = host
         .start(behavior)
         .map_err(|_| MountError::Setup("menu behavior host is stopped or exhausted"))?;
@@ -580,7 +581,8 @@ pub(crate) fn mount_dropdown(
             .initially_open(initial_open),
     );
     let mut cx = mount_cx()?;
-    let mut host = BehaviorHost::mount(&mut cx, HostClock::new())?;
+    let clock = cx.clock()?;
+    let mut host = BehaviorHost::mount(&mut cx, clock)?;
     let key = host
         .start(behavior)
         .map_err(|_| MountError::Setup("menu behavior host is stopped or exhausted"))?;

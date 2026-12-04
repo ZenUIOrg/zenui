@@ -10,7 +10,7 @@ use std::cell::{Cell, RefCell};
 use std::collections::HashSet;
 use std::rc::Rc;
 
-use zenui_behavior::kernel::{BehaviorHost, BehaviorKey, Command, HostClock};
+use zenui_behavior::kernel::{BehaviorHost, BehaviorKey, Command, RuntimeClock};
 use zenui_behavior::popup::{
     DismissReason, FocusRestore, PopupChange, PopupConfig, PopupEvent, PopupId, PopupOwnership,
     PopupStack, PopupUpdate,
@@ -654,7 +654,7 @@ pub(crate) struct PaletteInner {
     selected: Signal<Option<String>>,
     preferred: Signal<Option<String>>,
     model: RefCell<SelectionModel<String>>,
-    host: RefCell<BehaviorHost<Command<usize>, HostClock>>,
+    host: RefCell<BehaviorHost<Command<usize>, RuntimeClock>>,
     key: BehaviorKey<RovingBehavior<usize>>,
     roving_items: RefCell<Vec<usize>>,
     executing: Cell<bool>,
@@ -757,7 +757,8 @@ pub(crate) fn mount(
         roving_items(&initial_visible, &slots),
     );
     let mut cx = mount_cx()?;
-    let mut host = BehaviorHost::mount(&mut cx, HostClock::new())?;
+    let clock = cx.clock()?;
+    let mut host = BehaviorHost::mount(&mut cx, clock)?;
     let key = host
         .start(behavior)
         .map_err(|_| MountError::Setup("command palette behavior host is stopped or exhausted"))?;

@@ -9,7 +9,7 @@ use std::cell::RefCell;
 use std::rc::Rc;
 
 use zenui_behavior::drag::{DragAxis, DragBehavior, DragEvent, DragState, ScrollViewport};
-use zenui_behavior::kernel::{BehaviorHost, BehaviorKey, Command, HostClock};
+use zenui_behavior::kernel::{BehaviorHost, BehaviorKey, Command, RuntimeClock};
 use zenui_runtime::{
     BlurEvent, ClickEvent, ElementRef, FocusEvent, Key, KeyEvent, Modifiers, MouseButton,
     PointerEvent, PointerType, Signal,
@@ -34,7 +34,7 @@ struct DragSession {
 
 /// 行为宿主与视图事件的适配器。
 pub(super) struct ReorderAdapter {
-    host: BehaviorHost<Command<ElementRef>, HostClock>,
+    host: BehaviorHost<Command<ElementRef>, RuntimeClock>,
     key: BehaviorKey<DragBehavior<ElementRef>>,
     model: ReorderModel,
     root: ElementRef,
@@ -59,7 +59,7 @@ impl ReorderAdapter {
         reason = "the adapter is constructed once at mount; the fields are the complete dependency set"
     )]
     pub(super) fn new(
-        host: BehaviorHost<Command<ElementRef>, HostClock>,
+        host: BehaviorHost<Command<ElementRef>, RuntimeClock>,
         key: BehaviorKey<DragBehavior<ElementRef>>,
         model: ReorderModel,
         root: ElementRef,

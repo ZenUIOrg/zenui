@@ -11,7 +11,8 @@ use std::rc::Rc;
 use zenui::prelude::*;
 use zenui::presentation::SnapshotAttr;
 use zenui::ui::{
-    Popover, PopoverController, PopoverOptions, ToastHost, ToastOptions, ToastQueue, ToastRequest,
+    Button, ButtonOptions, Popover, PopoverController, PopoverOptions, ToastHost, ToastOptions,
+    ToastQueue, ToastRequest,
 };
 
 fn trigger(text: &'static str) -> impl Fn() -> MountResult<MountPlan> + 'static {
@@ -24,7 +25,7 @@ fn trigger(text: &'static str) -> impl Fn() -> MountResult<MountPlan> + 'static 
 
 #[test]
 fn a_popover_mounts_and_opens_through_the_public_component_path() {
-    let mut runtime = Runtime::new();
+    let mut runtime = Runtime::with_clock(FakeClock::new());
     runtime
         .mount(move || {
             let controller = PopoverController::new(PopoverOptions::default())?;
@@ -55,7 +56,7 @@ fn a_popover_mounts_and_opens_through_the_public_component_path() {
 
 #[test]
 fn toasts_mount_and_push_through_the_public_component_path() {
-    let mut runtime = Runtime::new();
+    let mut runtime = Runtime::with_clock(FakeClock::new());
     runtime
         .mount(move || {
             let queue = ToastQueue::new(ToastOptions::default())?;
@@ -76,10 +77,104 @@ fn toasts_mount_and_push_through_the_public_component_path() {
 }
 
 #[test]
+fn a_toast_pushed_by_keyboard_activation_expires_on_the_injected_clock() {
+    let mut runtime = Runtime::with_clock(FakeClock::new());
+    runtime
+        .mount(move || {
+            let queue = ToastQueue::new(ToastOptions::default())?;
+            let push = queue.clone();
+            let host = queue.clone();
+            view! {
+                <view>
+                    <Button
+                        label="Push"
+                        on_click={move || {
+                            push.push(ToastRequest::new("Keyed"));
+                        }}
+                        options={ButtonOptions::default()}
+                    />
+                    <ToastHost controller={host} />
+                </view>
+            }
+        })
+        .expect("mount toast host");
+    let button = runtime
+        .presentation()
+        .expect("snapshot")
+        .elements()
+        .find(|element| element.tag() == "button" && element.label() == Some("Push"))
+        .expect("the push button")
+        .id();
+    runtime.focus_node(button).expect("focus the button");
+    runtime
+        .keydown_node(button, Key::Enter)
+        .expect("activate the button");
+    assert!(runtime.texts().contains(&String::from("Keyed")));
+
+    let clock = runtime.fake_clock().expect("headless fake clock");
+    clock.set(std::time::Duration::from_secs(5));
+    runtime.dispatch_tick().expect("tick at the deadline");
+    assert!(
+        !runtime.texts().contains(&String::from("Keyed")),
+        "a keyboard-pushed toast uses the same injected clock"
+    );
+}
+
+#[test]
+fn a_toast_pushed_by_a_delayed_task_starts_its_timer_at_delivery() {
+    let slot: Rc<RefCell<Option<ToastQueue>>> = Rc::new(RefCell::new(None));
+    let capture = Rc::clone(&slot);
+    let mut runtime = Runtime::with_clock(FakeClock::new());
+    runtime
+        .mount(move || {
+            let queue = ToastQueue::new(ToastOptions::default())?;
+            *capture.borrow_mut() = Some(queue.clone());
+            let host = queue;
+            view! {
+                <view>
+                    <ToastHost controller={host} />
+                </view>
+            }
+        })
+        .expect("mount toast host");
+    let queue = slot.borrow().clone().expect("the queue was created");
+    let clock = runtime.fake_clock().expect("headless fake clock");
+
+    let scope = runtime.task_scope();
+    let task = runtime
+        .spawn_task_after(scope, std::time::Duration::from_secs(1), |_| ())
+        .expect("spawn the delayed push");
+    runtime
+        .task_done(task, move |_| {
+            queue.push(ToastRequest::new("Later"));
+            Ok(())
+        })
+        .expect("register the continuation");
+
+    clock.set(std::time::Duration::from_secs(1));
+    runtime.dispatch_tick().expect("start the delayed task");
+    runtime.settle_tasks().expect("deliver the push");
+    assert!(runtime.texts().contains(&String::from("Later")));
+
+    // 交付发生在 1s 读数；默认 5s 到期在 6s，而不是从登记时的 5s。
+    clock.set(std::time::Duration::from_secs(5));
+    runtime
+        .dispatch_tick()
+        .expect("tick before the toast deadline");
+    assert!(runtime.texts().contains(&String::from("Later")));
+    clock.set(std::time::Duration::from_secs(6));
+    runtime.dispatch_tick().expect("tick at the toast deadline");
+    assert!(
+        !runtime.texts().contains(&String::from("Later")),
+        "the toast timer starts at delivery, using the delivery turn's reading"
+    );
+}
+
+#[test]
 fn a_controller_can_be_created_and_cloned_before_mount() {
     let slot = Rc::new(RefCell::new(None));
     let capture = Rc::clone(&slot);
-    let mut runtime = Runtime::new();
+    let mut runtime = Runtime::with_clock(FakeClock::new());
     runtime
         .mount(move || {
             let controller = PopoverController::new(PopoverOptions::default())?;

@@ -30,7 +30,7 @@ fn mount(
     log: Log,
 ) -> Runtime {
     let current = current.into();
-    let mut runtime = Runtime::new();
+    let mut runtime = Runtime::with_clock(FakeClock::new());
     runtime
         .mount(move || {
             let on_change = {
@@ -175,7 +175,7 @@ fn keyboard_enter_and_space_activate_page_buttons() {
 fn controlled_values_wait_for_the_parent_and_clamp_on_read() {
     let log = log();
     let holder: Rc<RefCell<Option<Signal<usize>>>> = Rc::new(RefCell::new(None));
-    let mut runtime = Runtime::new();
+    let mut runtime = Runtime::with_clock(FakeClock::new());
     runtime
         .mount({
             let log = Rc::clone(&log);
@@ -381,7 +381,7 @@ fn page_slot_structure_keeps_buttons_as_direct_selection_items() {
 
 #[test]
 fn an_unnamed_pagination_is_rejected_at_mount() {
-    let mut runtime = Runtime::new();
+    let mut runtime = Runtime::with_clock(FakeClock::new());
     let error = runtime
         .mount(|| {
             view! {

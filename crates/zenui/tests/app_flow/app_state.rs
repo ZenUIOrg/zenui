@@ -9,7 +9,7 @@ use zenui_demo::{TodoApp, TodoState, open_todo_window};
 
 #[test]
 fn application_setup_shares_state_with_the_window_factory() {
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     let value = app
         .setup(|| signal(String::from("app-owned")))
         .expect("application setup");
@@ -43,7 +43,7 @@ fn application_setup_shares_state_with_the_window_factory() {
 
 #[test]
 fn application_setup_must_run_before_a_window_mounts() {
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     app.open_window("main", |_| view! { <view /> })
         .expect("window");
     let error = app
@@ -54,7 +54,7 @@ fn application_setup_must_run_before_a_window_mounts() {
 
 #[test]
 fn application_setup_is_refused_after_a_window_factory_ran() {
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     let window = app
         .open_window("main", |_| view! { <view /> })
         .expect("window");
@@ -64,7 +64,7 @@ fn application_setup_is_refused_after_a_window_factory_ran() {
         .expect_err("setup after a closed window must fail");
     assert!(matches!(error, MountError::Setup(_)));
 
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     let _ = app.open_window("main", |_| Err(MountError::Component("rejected")));
     let error = app
         .setup(|| ())
@@ -74,7 +74,7 @@ fn application_setup_is_refused_after_a_window_factory_ran() {
 
 #[test]
 fn application_setup_runs_once() {
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     app.setup(|| ()).expect("first setup");
     let error = app.setup(|| ()).expect_err("second setup must fail");
     assert!(matches!(error, MountError::Setup(_)));
@@ -82,7 +82,7 @@ fn application_setup_runs_once() {
 
 #[test]
 fn application_setup_rejects_a_later_headless_root_mount() {
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     app.setup(|| ()).expect("application setup");
     let error = app
         .mount(|| view! { <view /> })
@@ -94,7 +94,7 @@ fn application_setup_rejects_a_later_headless_root_mount() {
 fn failed_application_setup_releases_its_resources_and_can_retry() {
     let leaked = Rc::new(Cell::new(None));
     let created = leaked.clone();
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     let error = app
         .setup(move || {
             let value = signal(String::from("leaked"));
@@ -130,7 +130,7 @@ fn failed_application_setup_releases_its_resources_and_can_retry() {
 
 #[test]
 fn application_state_survives_window_close_and_reopen() {
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     let value = app
         .setup(|| signal(String::from("kept")))
         .expect("application setup");
@@ -156,7 +156,7 @@ fn application_state_survives_window_close_and_reopen() {
 
 #[test]
 fn todo_store_draft_and_filter_belong_to_the_application() {
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     let state = app.setup(TodoState::new).expect("application setup");
     let first = state;
     let window = app
@@ -200,7 +200,7 @@ fn todo_store_draft_and_filter_belong_to_the_application() {
 
 #[test]
 fn application_setup_and_the_window_share_the_committed_appearance() {
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     app.set_appearance(Appearance::Dark)
         .expect("set appearance before setup");
     open_todo_window(&mut app).expect("open window");

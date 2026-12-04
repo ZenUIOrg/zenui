@@ -13,7 +13,7 @@ use zenui_runtime::model::{FieldDef, FieldId, FilterId, FilterSpec, SchemaBuilde
 use zenui_runtime::prelude::*;
 
 fn mount(root: impl FnOnce() -> MountResult<MountPlan> + 'static) -> Runtime {
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     app.mount(root).expect("mount");
     app
 }
@@ -646,11 +646,11 @@ fn a_prebuilt_for_source_installs_the_commit_observer_at_mount() {
     let runs = Rc::new(Cell::new(0u32));
     let tick = Rc::new(RefCell::new(None::<Signal<u32>>));
 
-    // 在 Runtime::new() 之前构造来源与 For：观察者必须在 For 真正挂载时
+    // 在 Runtime::with_clock(FakeClock::new()) 之前构造来源与 For：观察者必须在 For 真正挂载时
     // 安装，否则删除行不会进入 PendingChanges。
     let prebuilt = prebuilt_plan(&store, target, &runs, &tick);
 
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     app.mount({
         let store = store.clone();
         let runs = Rc::clone(&runs);
@@ -687,7 +687,7 @@ fn two_runtimes_observe_one_store_without_stealing_commits() {
     let tick_a = Rc::new(RefCell::new(None::<Signal<u32>>));
     let tick_b = Rc::new(RefCell::new(None::<Signal<u32>>));
 
-    let mut first = Runtime::new();
+    let mut first = Runtime::with_clock(FakeClock::new());
     first
         .mount({
             let store = store.clone();
@@ -700,7 +700,7 @@ fn two_runtimes_observe_one_store_without_stealing_commits() {
         })
         .expect("mount the first runtime");
 
-    let mut second = Runtime::new();
+    let mut second = Runtime::with_clock(FakeClock::new());
     second
         .mount({
             let store = store.clone();
@@ -784,7 +784,7 @@ fn pending_changes_keep_every_commit_for_static_rows() {
         .expect("insert the second note")
         .0;
 
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     app.mount({
         let store = store.clone();
         move || view! { <StaticPendingHost store={store} first={first} second={second} /> }
@@ -882,7 +882,7 @@ fn an_error_flush_keeps_pending_changes_for_the_next_flush() {
         .expect("insert the note")
         .0;
 
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     app.mount({
         let store = store.clone();
         move || view! { <ErrorRetentionHost store={store} target={target} /> }
@@ -1004,7 +1004,7 @@ fn a_commit_from_inside_the_structural_pass_is_rejected() {
         })
         .expect("insert the second note");
 
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     app.mount({
         let store = store.clone();
         move || view! { <MidFlushForHost store={store} target={first} /> }
@@ -1248,7 +1248,7 @@ fn a_membership_change_stays_quarantined_across_a_failed_structure_retry() {
         .expect("insert the row")
         .0;
     let armed = Rc::new(Cell::new(false));
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     app.mount({
         let store = store.clone();
         let armed = Rc::clone(&armed);
@@ -1363,7 +1363,7 @@ fn a_contained_row_value_drop_still_settles_the_deletion() {
         .expect("insert the row")
         .0;
     let armed = Rc::new(Cell::new(false));
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     app.mount({
         let store = store.clone();
         let armed = Rc::clone(&armed);

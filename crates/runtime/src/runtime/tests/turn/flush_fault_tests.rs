@@ -1,3 +1,4 @@
+use crate::FakeClock;
 use crate::runtime::*;
 
 fn pending_mounts(state: &State) -> Vec<MountError> {
@@ -28,7 +29,7 @@ fn pending_mounts(state: &State) -> Vec<MountError> {
 /// flush 起点的阶梯行为与“取走后不阻塞下一轮”。
 #[test]
 fn structure_write_wins_and_the_rest_are_deferred_in_order() {
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     {
         let mut state = app.state.borrow_mut();
         state.structure_write = Some("Signal::set");

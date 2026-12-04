@@ -14,7 +14,7 @@ const WINDOW: &str = "conformance";
 
 #[test]
 fn a_hidden_host_renders_the_public_sdk_view() {
-    let mut runtime = Runtime::new();
+    let mut runtime = Runtime::with_clock(FakeClock::new());
     runtime
         .declare_windows(|catalog| {
             catalog.window(

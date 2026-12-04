@@ -20,7 +20,7 @@ fn mount_three(
     options: TabsOptions,
     log: Rc<RefCell<Vec<usize>>>,
 ) -> Runtime {
-    let mut runtime = Runtime::new();
+    let mut runtime = Runtime::with_clock(FakeClock::new());
     runtime
         .mount(move || {
             let on_change = {
@@ -293,7 +293,7 @@ fn arrows_stop_at_the_ends_when_wrapping_is_disabled() {
 fn a_memo_selection_stays_controlled_and_reactive() {
     let log = log();
     let holder: Rc<RefCell<Option<Signal<Option<usize>>>>> = Rc::new(RefCell::new(None));
-    let mut runtime = Runtime::new();
+    let mut runtime = Runtime::with_clock(FakeClock::new());
     runtime
         .mount({
             let log = Rc::clone(&log);
@@ -424,7 +424,7 @@ fn typeahead_matches_labels_and_alt_activates_the_declared_mnemonic() {
 fn controlled_selection_waits_for_the_parent_and_never_feedback_emits() {
     let log = log();
     let holder: Rc<RefCell<Option<Signal<Option<usize>>>>> = Rc::new(RefCell::new(None));
-    let mut runtime = Runtime::new();
+    let mut runtime = Runtime::with_clock(FakeClock::new());
     runtime
         .mount({
             let log = Rc::clone(&log);
@@ -583,7 +583,7 @@ fn an_out_of_range_initial_selection_leaves_no_tab_selected() {
 
 #[test]
 fn unnamed_tabs_and_blank_mnemonics_are_rejected_at_mount() {
-    let mut runtime = Runtime::new();
+    let mut runtime = Runtime::with_clock(FakeClock::new());
     let error = runtime
         .mount(|| {
             view! {
@@ -598,7 +598,7 @@ fn unnamed_tabs_and_blank_mnemonics_are_rejected_at_mount() {
         .expect_err("an unnamed tab cannot be published");
     assert!(matches!(error, MountError::Component("Tabs")), "{error:?}");
 
-    let mut runtime = Runtime::new();
+    let mut runtime = Runtime::with_clock(FakeClock::new());
     let error = runtime
         .mount(|| {
             view! {

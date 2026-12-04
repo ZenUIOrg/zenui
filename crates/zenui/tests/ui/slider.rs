@@ -30,15 +30,19 @@ fn hit(track: NodeId, rect: Rect) -> HitPath {
 }
 
 fn pointer_input(
+    runtime: &Runtime,
     kind: PointerEventKind,
     x: f32,
     y: f32,
     path: Option<HitPath>,
     time: u64,
 ) -> PointerInput {
-    let mut input = PointerInput::new(kind, 1, PointerType::Mouse, Point::new(x, y))
-        .with_time(Duration::from_millis(time))
-        .with_hit_path(path);
+    // 指针输入不再携带时间；派发前把 runtime 假时钟设到测试时间线。
+    if let Some(clock) = runtime.fake_clock() {
+        clock.set(Duration::from_millis(time));
+    }
+    let mut input =
+        PointerInput::new(kind, 1, PointerType::Mouse, Point::new(x, y)).with_hit_path(path);
     if matches!(kind, PointerEventKind::Down | PointerEventKind::Up) {
         input = input.with_button(Some(MouseButton::Primary)).with_buttons(
             if kind == PointerEventKind::Down {
@@ -59,9 +63,8 @@ fn send(
     path: Option<HitPath>,
     time: u64,
 ) {
-    runtime
-        .dispatch_pointer(pointer_input(kind, x, y, path, time))
-        .expect("pointer turn");
+    let input = pointer_input(runtime, kind, x, y, path, time);
+    runtime.dispatch_pointer(input).expect("pointer turn");
 }
 
 fn press(runtime: &mut Runtime, track: NodeId, x: f32, y: f32, time: u64) {
@@ -156,7 +159,7 @@ fn element<'a>(
 fn single(value: f64, options: SliderOptions) -> (Runtime, NumberLog, NumberLog) {
     let changes = Rc::new(RefCell::new(Vec::new()));
     let ends = Rc::new(RefCell::new(Vec::new()));
-    let mut runtime = Runtime::new();
+    let mut runtime = Runtime::with_clock(FakeClock::new());
     {
         let changes = Rc::clone(&changes);
         let ends = Rc::clone(&ends);
@@ -181,7 +184,7 @@ fn single(value: f64, options: SliderOptions) -> (Runtime, NumberLog, NumberLog)
 fn range(lower: f64, upper: f64, step: f64, options: SliderOptions) -> (Runtime, PairLog, PairLog) {
     let changes = Rc::new(RefCell::new(Vec::new()));
     let ends = Rc::new(RefCell::new(Vec::new()));
-    let mut runtime = Runtime::new();
+    let mut runtime = Runtime::with_clock(FakeClock::new());
     {
         let changes = Rc::clone(&changes);
         let ends = Rc::clone(&ends);
@@ -273,7 +276,7 @@ fn a_pointer_drag_snaps_clamps_and_ends_the_gesture_once() {
 #[test]
 fn a_slider_click_does_not_activate_an_ancestor_click() {
     let clicks = Rc::new(Cell::new(0u32));
-    let mut runtime = Runtime::new();
+    let mut runtime = Runtime::with_clock(FakeClock::new());
     {
         let clicks = Rc::clone(&clicks);
         runtime
@@ -445,7 +448,7 @@ fn FreezableSlider(changes: NumberLog) -> MountResult<MountPlan> {
 #[test]
 fn disabling_mid_drag_cancels_the_gesture_and_the_slider_recovers() {
     let changes: NumberLog = Rc::new(RefCell::new(Vec::new()));
-    let mut runtime = Runtime::new();
+    let mut runtime = Runtime::with_clock(FakeClock::new());
     {
         let changes = Rc::clone(&changes);
         runtime
@@ -531,7 +534,7 @@ fn ControlledSlider(proposals: NumberLog, converge: bool) -> MountResult<MountPl
 
 fn controlled(converge: bool) -> (Runtime, NumberLog) {
     let proposals: NumberLog = Rc::new(RefCell::new(Vec::new()));
-    let mut runtime = Runtime::new();
+    let mut runtime = Runtime::with_clock(FakeClock::new());
     {
         let proposals = Rc::clone(&proposals);
         runtime
@@ -609,7 +612,7 @@ fn RacingSlider(proposals: NumberLog) -> MountResult<MountPlan> {
 #[test]
 fn an_external_value_change_between_pointer_events_rebases_the_drag() {
     let proposals: NumberLog = Rc::new(RefCell::new(Vec::new()));
-    let mut runtime = Runtime::new();
+    let mut runtime = Runtime::with_clock(FakeClock::new());
     {
         let proposals = Rc::clone(&proposals);
         runtime
@@ -783,7 +786,7 @@ fn FocusableSlider(ends: NumberLog) -> MountResult<MountPlan> {
 #[test]
 fn losing_focus_mid_drag_cancels_without_a_gesture_end() {
     let ends: NumberLog = Rc::new(RefCell::new(Vec::new()));
-    let mut runtime = Runtime::new();
+    let mut runtime = Runtime::with_clock(FakeClock::new());
     {
         let ends = Rc::clone(&ends);
         runtime
@@ -896,7 +899,7 @@ fn ComputedSlider() -> MountResult<MountPlan> {
 
 #[test]
 fn a_computed_controlled_value_follows_its_dependencies() {
-    let mut runtime = Runtime::new();
+    let mut runtime = Runtime::with_clock(FakeClock::new());
     runtime
         .mount(|| view! { <ComputedSlider /> })
         .expect("mount");
@@ -942,7 +945,7 @@ fn ControlledRange(converge: bool, proposals: PairLog) -> MountResult<MountPlan>
 #[test]
 fn a_controlled_range_slider_accepts_pair_proposals() {
     let proposals: PairLog = Rc::new(RefCell::new(Vec::new()));
-    let mut runtime = Runtime::new();
+    let mut runtime = Runtime::with_clock(FakeClock::new());
     {
         let proposals = Rc::clone(&proposals);
         runtime

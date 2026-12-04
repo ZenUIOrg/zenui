@@ -32,7 +32,7 @@ fn text_and_aria_closures_follow_their_sources() {
         }
     }
 
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     app.mount(|| view! { <Counter /> }).expect("mount");
     assert_eq!(text_of(&app, "count"), "0 left");
     assert!(
@@ -84,7 +84,7 @@ fn disabled_show_and_branch_closures_follow_their_sources() {
     }
 
     let clicks = Rc::new(Cell::new(0));
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     app.mount({
         let clicks = clicks.clone();
         move || view! { <Gated clicks={clicks} /> }

@@ -24,7 +24,7 @@ fn Form(calls: Rc<Cell<u32>>) -> MountResult<MountPlan> {
 }
 
 fn form(calls: &Rc<Cell<u32>>) -> Runtime {
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     app.mount({
         let calls = calls.clone();
         move || view! { <Form calls={calls} /> }
@@ -94,7 +94,7 @@ fn enter_in_a_text_input_submits_once_unless_the_key_is_handled() {
 
     for (consume, prevent) in [(true, false), (false, true)] {
         let calls = Rc::new(Cell::new(0));
-        let mut app = Runtime::new();
+        let mut app = Runtime::with_clock(FakeClock::new());
         app.mount({
             let calls = calls.clone();
             move || view! { <Guarded consume={consume} prevent={prevent} calls={calls} /> }
@@ -131,7 +131,7 @@ fn submit_can_consume_and_prevent_default_has_no_extra_effect() {
     }
 
     let calls = Rc::new(Cell::new(0));
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     app.mount({
         let calls = calls.clone();
         move || view! { <Consuming mode={0_u32} calls={calls} /> }
@@ -142,7 +142,7 @@ fn submit_can_consume_and_prevent_default_has_no_extra_effect() {
     assert_eq!(calls.get(), 1, "the handler still runs exactly once");
 
     let calls = Rc::new(Cell::new(0));
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     app.mount({
         let calls = calls.clone();
         move || view! { <Consuming mode={1_u32} calls={calls} /> }
@@ -159,7 +159,7 @@ fn submit_can_consume_and_prevent_default_has_no_extra_effect() {
 
 #[test]
 fn the_headless_add_flow_submits_the_demo_form() {
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     zenui_demo::open_todo_window(&mut app).expect("open the todo window");
     app.input("What needs to be done?", "Via submit")
         .expect("fill the draft");
@@ -185,7 +185,7 @@ fn submit_reports_the_triggering_source() {
     }
 
     let seen = Rc::new(std::cell::RefCell::new(Vec::new()));
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     app.mount({
         let seen = seen.clone();
         move || view! { <SourceForm seen={seen} /> }
@@ -252,7 +252,7 @@ fn KeptSubmitSibling(armed: Rc<Cell<bool>>) -> MountResult<MountPlan> {
 #[test]
 fn a_submit_reports_the_kept_text_frame_its_flush_publishes() {
     let armed = Rc::new(Cell::new(false));
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     app.mount({
         let armed = armed.clone();
         move || view! { <KeptSubmitSibling armed={armed.clone()} /> }

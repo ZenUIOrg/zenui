@@ -72,10 +72,12 @@ fn parsed(classes: &'static str) -> Vec<StyleDeclaration> {
 ///
 /// 控制器创建一次队列，组件渲染固定 lane；把宿主挂到窗口根或全页定位容器
 /// 即可得到窗口级角位。一个队列只应挂载一个宿主：每个 lane 是一个实时区域，
-/// 重复挂载会让同一段文本被重复公告。计时由应用把注入时钟读数交给
-/// [`ToastQueue::advance`](super::ToastQueue::advance)，组件不读系统时间。
+/// 重复挂载会让同一段文本被重复公告。宿主挂载时把队列的计时器登记为当前
+/// owner 的 runtime 截止来源；自动消失由宿主 tick 驱动，组件不读系统时间，
+/// 也没有应用侧 `advance`。
 #[component(root = ::zenui_runtime)]
 pub fn ToastHost(controller: ToastQueue) -> MountResult<MountPlan> {
+    controller.register_timer_source()?;
     let options = controller.options();
     let anchor_ref = element_ref();
     let mut nodes = Vec::with_capacity(2);

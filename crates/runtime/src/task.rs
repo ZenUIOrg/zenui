@@ -1,10 +1,12 @@
-//! worker 任务：启动、取消、结果登记与 Delivery 批次。
+//! worker 任务：启动、延迟启动、取消、结果登记与 Delivery 批次。
 //!
-//! 任务由 [`TaskScope::spawn`] 在 worker 线程执行，只收到 [`TaskToken`]；
-//! UI 句柄不满足 `Send`，不会被捕获进 job。结果在
-//! [`Runtime::drive_tasks`](crate::Runtime::drive_tasks) 的 `Delivery` turn
-//! 中交给 [`Task::on_done`] 登记的 continuation。窗口所有权任务在
-//! activation 关闭时取消交付，应用所有权任务继续提交共享模型。
+//! 任务由 [`TaskScope::spawn`] 在 worker 线程执行，或由
+//! [`TaskScope::spawn_after`] 先登记为延迟任务、到期后由 runtime tick 启动
+//! worker；两者都只收到 [`TaskToken`]。UI 句柄不满足 `Send`，不会被捕获进
+//! job。结果在 [`Runtime::drive_tasks`](crate::Runtime::drive_tasks) 的
+//! `Delivery` turn 中交给 [`Task::on_done`] 登记的 continuation。窗口所有权
+//! 任务在 activation 关闭时取消交付，应用所有权任务继续提交共享模型；显式
+//! `quit` 取消全部任务。
 
 use std::any::Any;
 use std::error::Error;
@@ -12,9 +14,11 @@ use std::fmt;
 use std::marker::PhantomData;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::Arc;
+use std::sync::RwLock;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, Sender};
 use std::thread::JoinHandle;
+use std::time::Duration;
 
 use crate::context::{Phase, with_state_of};
 use crate::runtime::{ReactiveError, TurnError, TurnReport};
@@ -22,6 +26,40 @@ use crate::window::WindowCtx;
 use zenui_view::MountError;
 
 pub(crate) type WakeCallback = Arc<dyn Fn() + Send + Sync>;
+
+/// 延迟任务尚未启动时保存的 job；结果类型已擦除为 `Send` 值。
+pub(crate) type ScheduledJob = Box<dyn FnOnce(TaskToken) -> Box<dyn Any + Send> + Send + 'static>;
+
+/// 启动一个 worker 线程；失败返回创建错误，由调用方决定如何报告。
+///
+/// job 直接返回已擦除的结果值：延迟任务在登记时已经擦除，立即任务在这里
+/// 包装一次，两条路径共用同一套 `WorkerMessage` 与类型检查。
+pub(crate) fn spawn_worker(
+    sender: Sender<WorkerMessage>,
+    token: Arc<AtomicBool>,
+    job: impl FnOnce(TaskToken) -> Box<dyn Any + Send> + Send + 'static,
+    wake_callback: Arc<RwLock<Option<WakeCallback>>>,
+) -> std::io::Result<JoinHandle<()>> {
+    let cancellation = Arc::clone(&token);
+    std::thread::Builder::new()
+        .name(String::from("zenui-task"))
+        .spawn(move || {
+            let outcome = catch_unwind(AssertUnwindSafe(|| job(TaskToken { cancelled: token })));
+            let deliverable = outcome.is_ok();
+            let message = match outcome {
+                Ok(value) => WorkerMessage::Value(value),
+                Err(_) => WorkerMessage::Panicked,
+            };
+            let sent = sender.send(message).is_ok();
+            // 回调在结果入队之后、State 借用之外执行；已观察到取消或无法交付的结果不唤醒。
+            if deliverable && sent && !cancellation.load(Ordering::SeqCst) {
+                let wake = wake_callback.read().ok().and_then(|slot| slot.clone());
+                if let Some(wake) = wake {
+                    let _ = catch_unwind(AssertUnwindSafe(move || wake()));
+                }
+            }
+        })
+}
 
 /// 任务由 worker 线程完成，还是由宿主服务完成。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -133,24 +171,41 @@ impl TaskScope {
         let TaskStart { id, sender, token } =
             with_state_of(self.runtime, |state| state.begin_task(self.owner))?;
         let wake_callback = with_state_of(self.runtime, |state| Arc::clone(&state.wake_callback));
-        let cancellation = Arc::clone(&token);
-        let worker = std::thread::spawn(move || {
-            let outcome = catch_unwind(AssertUnwindSafe(|| job(TaskToken { cancelled: token })));
-            let deliverable = outcome.is_ok();
-            let message = match outcome {
-                Ok(value) => WorkerMessage::Value(Box::new(value)),
-                Err(_) => WorkerMessage::Panicked,
-            };
-            let sent = sender.send(message).is_ok();
-            // 回调在结果入队之后、State 借用之外执行；已观察到取消或无法交付的结果不唤醒。
-            if deliverable && sent && !cancellation.load(Ordering::SeqCst) {
-                let wake = wake_callback.read().ok().and_then(|slot| slot.clone());
-                if let Some(wake) = wake {
-                    let _ = catch_unwind(AssertUnwindSafe(move || wake()));
-                }
-            }
-        });
+        let worker = spawn_worker(
+            sender,
+            token,
+            move |token| Box::new(job(token)) as Box<dyn Any + Send>,
+            wake_callback,
+        )
+        .expect("the operating system refused a task worker thread");
         with_state_of(self.runtime, |state| state.attach_worker(id, worker));
+        Ok(Task {
+            runtime: self.runtime,
+            id,
+            _marker: PhantomData,
+            _not_send: PhantomData,
+        })
+    }
+
+    /// 登记一个延迟任务；到期后由 runtime tick 启动一次 worker。
+    ///
+    /// 延迟从成功登记所在 turn 的入口读数起算；零延迟也不会在登记调用内联
+    /// 执行，而是留给下一次 [`crate::Runtime::dispatch_tick`]。等待期间任务处于
+    /// [`TaskStatus::Scheduled`]，不创建 worker 或 sleep 线程，也不占用交付
+    /// 通道。结果仍经 [`Task::on_done`] 的 Delivery 路径交付。
+    pub fn spawn_after<T, F>(self, after: Duration, job: F) -> Result<Task<T>, TaskError>
+    where
+        T: Send + 'static,
+        F: FnOnce(TaskToken) -> T + Send + 'static,
+    {
+        if crate::context::installed_runtime().is_some_and(|current| current != self.runtime) {
+            return Err(TaskError::WrongRuntime);
+        }
+        let erased: ScheduledJob =
+            Box::new(move |token| Box::new(job(token)) as Box<dyn Any + Send>);
+        let id = with_state_of(self.runtime, |state| {
+            state.schedule_task(self.owner, after, erased)
+        })?;
         Ok(Task {
             runtime: self.runtime,
             id,
@@ -179,6 +234,8 @@ impl TaskToken {
 /// 一个任务记录的生命周期状态。
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum TaskStatus {
+    /// 延迟任务已登记，等待 runtime tick 到期启动；没有 worker 或 sleep 线程。
+    Scheduled,
     /// worker 尚未返回，宿主服务也还没有给出结果。
     Running,
     /// worker 已返回或宿主服务已给出结果，值等待 continuation 或交付检查。
@@ -331,6 +388,10 @@ fn delivery_error(error: TurnError) -> MountError {
             MountError::Delivery("a close confirmation was not shown")
         }
         TurnError::BudgetExceeded(_) => MountError::BudgetExceeded,
+        // 截止来源失效有自己的 typed 通道；批次通道只保留固定诊断消息。
+        TurnError::Schedule(_) => {
+            MountError::Delivery("a deadline source failed during a task turn")
+        }
     }
 }
 
@@ -378,6 +439,20 @@ impl<T> fmt::Debug for Task<T> {
     }
 }
 
+impl<T> Task<T> {
+    /// 取消任务；取消可重复调用，已交付任务不撤销业务结果。
+    ///
+    /// 等待中的延迟任务移除截止并释放 job；已经启动的任务设置取消令牌并
+    /// 阻止结果交付，不强制终止线程。在处理器内调用；headless 入口使用
+    /// [`crate::Runtime::cancel_task`]。
+    pub fn cancel(self) -> Result<(), TaskError> {
+        if crate::context::installed_runtime().is_some_and(|current| current != self.runtime) {
+            return Err(TaskError::WrongRuntime);
+        }
+        with_state_of(self.runtime, |state| state.cancel_task(self.id))
+    }
+}
+
 impl<T: Send + 'static> Task<T> {
     /// continuation 在 UI 线程的 delivery command turn 中运行；
     /// 它可以提交模型或写仍存活的 UI Signal，但不具有 worker 侧的类型入口。
@@ -413,6 +488,14 @@ pub(crate) struct TaskStart {
     pub(crate) token: Arc<AtomicBool>,
 }
 
+/// 一个已经到期的延迟任务：channel、令牌与 job 已从记录取出。
+pub(crate) struct TaskStartWithJob {
+    pub(crate) id: u32,
+    pub(crate) sender: Sender<WorkerMessage>,
+    pub(crate) token: Arc<AtomicBool>,
+    pub(crate) job: ScheduledJob,
+}
+
 pub(crate) struct TaskRecord {
     pub(crate) owner: TaskOwner,
     /// 宿主服务与 worker 使用同一交付机制，但完成入口不同。
@@ -425,6 +508,10 @@ pub(crate) struct TaskRecord {
     pub(crate) receiver: Option<Receiver<WorkerMessage>>,
     pub(crate) completion: Option<Box<dyn Any + Send>>,
     pub(crate) continuation: Option<Continuation>,
+    /// 延迟任务的 runtime 时钟域截止；启动、取消或非延迟任务为 `None`。
+    pub(crate) deadline: Option<Duration>,
+    /// 延迟任务尚未启动的 job；取消时在 State 借用之外析构。
+    pub(crate) job: Option<ScheduledJob>,
 }
 
 impl TaskRecord {
@@ -480,6 +567,7 @@ pub(crate) enum DeliveryStep {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::FakeClock;
     use crate::file_dialog::{FileDialogOutcome, FileDialogRequestError};
     use crate::menu::CommandSource;
     use crate::prelude::Filter;
@@ -517,7 +605,7 @@ mod tests {
     /// `!has_tree` 分支必须结算延迟清理，计数回到已删除后的基线。
     #[test]
     fn a_windowless_delivery_batch_purges_deleted_rows() {
-        let mut app = Runtime::new();
+        let mut app = Runtime::with_clock(FakeClock::new());
         let store = app.setup(Store::new).expect("application setup");
         app.on_app_command("seed", move |_| {
             Transaction::new()
@@ -581,7 +669,7 @@ mod tests {
     /// 句柄安装；没有观察者时这条日志根本不会产生，断言会退化成空转。
     #[test]
     fn a_windowless_delivery_batch_discards_the_observed_commit_log() {
-        let mut app = Runtime::new();
+        let mut app = Runtime::with_clock(FakeClock::new());
         let (store, row) = app
             .setup(|| {
                 let store = task_note_store();
@@ -650,7 +738,7 @@ mod tests {
 
     #[test]
     fn a_host_task_accepts_exactly_one_completion() {
-        let app = Runtime::new();
+        let app = Runtime::with_clock(FakeClock::new());
         let mut state = app.state.borrow_mut();
         let id = state
             .begin_host_task(TaskOwner::App, TaskKind::FileDialog)
@@ -677,7 +765,7 @@ mod tests {
 
     #[test]
     fn a_worker_task_cannot_be_completed_as_a_host_task() {
-        let app = Runtime::new();
+        let app = Runtime::with_clock(FakeClock::new());
         let mut state = app.state.borrow_mut();
         let worker = state.begin_task(TaskOwner::App).expect("begin the worker");
         assert_eq!(

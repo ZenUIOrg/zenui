@@ -32,7 +32,7 @@ fn assert_channels_empty(app: &Runtime) {
 
 #[test]
 fn begin_confirm_close_discards_stale_entry_errors() {
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     app.declare_windows(|catalog| {
         catalog.window(
             WindowSpec::new("main")
@@ -74,7 +74,7 @@ fn begin_confirm_close_discards_stale_entry_errors() {
 
 #[test]
 fn close_window_now_discards_stale_entry_errors() {
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     app.declare_windows(|catalog| {
         catalog.window(WindowSpec::new("main").primary(), |_| view! { <view /> })?;
         catalog.window(WindowSpec::new("other"), |_| view! { <view /> })?;
@@ -94,7 +94,7 @@ fn close_window_now_discards_stale_entry_errors() {
 
 #[test]
 fn quit_reports_the_first_activation_error_and_consumes_every_channel() {
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     app.declare_windows(|catalog| {
         // 字典序 "alpha" 在前：它的 cleanup fault 是 quit 报告的错误。
         catalog.window(WindowSpec::new("alpha").primary(), |_| {
@@ -130,7 +130,7 @@ fn quit_reports_the_first_activation_error_and_consumes_every_channel() {
 
 #[test]
 fn confirmation_settlement_consumes_every_cleanup_channel() {
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     app.declare_windows(|catalog| {
         catalog.window(
             WindowSpec::new("main")

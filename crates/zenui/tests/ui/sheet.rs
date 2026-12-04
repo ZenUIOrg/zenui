@@ -32,7 +32,7 @@ fn panel_attr(runtime: &Runtime, name: &str) -> Option<String> {
 
 #[test]
 fn a_sheet_mounts_and_opens_through_the_public_component_path() {
-    let mut runtime = Runtime::new();
+    let mut runtime = Runtime::with_clock(FakeClock::new());
     runtime
         .mount(move || {
             let controller = SheetController::new(
@@ -72,7 +72,7 @@ fn a_sheet_mounts_and_opens_through_the_public_component_path() {
 
 #[test]
 fn a_drawer_opens_non_modally_through_the_public_component_path() {
-    let mut runtime = Runtime::new();
+    let mut runtime = Runtime::with_clock(FakeClock::new());
     runtime
         .mount(move || {
             let controller = SheetController::new(

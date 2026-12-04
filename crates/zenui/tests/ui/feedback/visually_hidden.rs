@@ -9,7 +9,7 @@ use super::support::{snapshot, style};
 
 #[test]
 fn the_text_stays_in_the_tree_but_the_container_is_clipped_and_transparent() {
-    let mut runtime = Runtime::new();
+    let mut runtime = Runtime::with_clock(FakeClock::new());
     runtime
         .mount(|| view! { <VisuallyHidden text="Screen reader only" /> })
         .expect("mount");
@@ -49,7 +49,7 @@ fn the_text_stays_in_the_tree_but_the_container_is_clipped_and_transparent() {
 
 #[test]
 fn blank_hidden_text_is_rejected() {
-    let mut runtime = Runtime::new();
+    let mut runtime = Runtime::with_clock(FakeClock::new());
     let error = runtime
         .mount(|| view! { <VisuallyHidden text="   " /> })
         .expect_err("blank text");

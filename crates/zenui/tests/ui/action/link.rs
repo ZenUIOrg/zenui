@@ -13,7 +13,7 @@ use super::support::{alt_key, click_pointer, label_id, repeat_key, snapshot};
 
 fn counting_link(label: &'static str, options: LinkOptions) -> (Runtime, Rc<Cell<u32>>, NodeId) {
     let count = Rc::new(Cell::new(0u32));
-    let mut runtime = Runtime::new();
+    let mut runtime = Runtime::with_clock(FakeClock::new());
     runtime
         .mount({
             let count = Rc::clone(&count);
@@ -128,7 +128,7 @@ fn visited_and_disabled_links_use_only_theme_tokens() {
 
 #[test]
 fn a_link_never_traps_focus() {
-    let mut runtime = Runtime::new();
+    let mut runtime = Runtime::with_clock(FakeClock::new());
     runtime
         .mount(|| {
             view! {

@@ -10,7 +10,7 @@ use std::rc::Rc;
 use std::sync::LazyLock;
 
 use zenui_behavior::drag::DragBehavior;
-use zenui_behavior::kernel::{BehaviorHost, HostClock};
+use zenui_behavior::kernel::BehaviorHost;
 use zenui_runtime::{
     ChildrenFactory, MountError, MountPlan, MountResult, Read, element_ref, memo, mount_cx, signal,
 };
@@ -62,7 +62,8 @@ pub(super) fn mount_split(
 
     let divider = element_ref();
     let mut cx = mount_cx()?;
-    let mut host = BehaviorHost::mount(&mut cx, HostClock::new())?;
+    let clock = cx.clock()?;
+    let mut host = BehaviorHost::mount(&mut cx, clock)?;
     let behavior = DragBehavior::new(divider).enabled(!disabled.current());
     let key = host
         .start(behavior)

@@ -8,7 +8,7 @@ use zenui::ui::{Progress, ProgressOptions, ProgressTone, ProgressValue};
 use super::support::{animation, children, direct_text, element, label_id, snapshot, style, width};
 
 fn determinate(value: f64, options: ProgressOptions) -> Runtime {
-    let mut runtime = Runtime::new();
+    let mut runtime = Runtime::with_clock(FakeClock::new());
     runtime
         .mount(move || {
             view! {
@@ -20,7 +20,7 @@ fn determinate(value: f64, options: ProgressOptions) -> Runtime {
 }
 
 fn indeterminate(options: ProgressOptions) -> Runtime {
-    let mut runtime = Runtime::new();
+    let mut runtime = Runtime::with_clock(FakeClock::new());
     runtime
         .mount(move || {
             view! {
@@ -121,7 +121,7 @@ fn LiveProgress() -> MountResult<MountPlan> {
 
 #[test]
 fn a_reactive_value_updates_the_committed_range_and_fill() {
-    let mut runtime = Runtime::new();
+    let mut runtime = Runtime::with_clock(FakeClock::new());
     runtime.mount(|| view! { <LiveProgress /> }).expect("mount");
     let presenting = snapshot(&runtime);
     assert_eq!(
@@ -203,7 +203,7 @@ fn tones_select_theme_backgrounds() {
 
 #[test]
 fn invalid_max_and_empty_labels_are_rejected_at_mount() {
-    let mut runtime = Runtime::new();
+    let mut runtime = Runtime::with_clock(FakeClock::new());
     let error = runtime
         .mount(|| {
             view! {
@@ -220,7 +220,7 @@ fn invalid_max_and_empty_labels_are_rejected_at_mount() {
         "{error:?}"
     );
 
-    let mut runtime = Runtime::new();
+    let mut runtime = Runtime::with_clock(FakeClock::new());
     let error = runtime
         .mount(|| {
             view! {
