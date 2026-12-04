@@ -153,6 +153,14 @@ _Avoid_: dropdown hook, context menu model
 `zenui::ui::behavior::tooltip` 的悬停提示与 hover card 状态机：锚点悬停/焦点按打开延迟安排一次性计时器，指针离开或失焦使用关闭宽限；交互内容上的指针/焦点进入取消待关闭。打开/关闭阶段与 dismiss 原因由内嵌的 `PopupStack` 拥有，指针离开以 `PointerLeave` 经 `RequestDismiss` 提交；行为从不发出 `Focus`，也没有焦点陷阱。放置、箭头与 UIA 分别由场景 `ResolvedPlacement`/`overlay_arrow` 与适配器的 `role="tooltip"`/`described-by` 投影（[悬停提示行为](docs/internals/悬停提示行为.md)）。
 _Avoid_: hover handler, popover state
 
+**Tooltip component**:
+`zenui::ui::{Tooltip, TooltipController, TooltipOptions}` 的挂载组件：组件渲染按钮式触发器与始终挂载的锚定 `overlay` 根，控制器把 tooltip 行为的计时器登记为 runtime 截止来源，并把已提交阶段投影成唯一 `open`。悬停/焦点延迟、关闭宽限、Escape 与禁用由行为拥有；内容发布 `role="tooltip"`，触发器以 `described-by` 提供打开时的 HelpText（[浮层组件](docs/reference/浮层组件.md)）。
+_Avoid_: CSS tooltip, native tooltip
+
+**HoverCard component**:
+`zenui::ui::HoverCard` 的交互式悬停卡片：与 Tooltip 同一行为与结构，要求 `TooltipOptions::hover_card`（内容可交互、跨间隙关闭宽限 150 毫秒）。内容上的指针进入取消待关闭；没有焦点陷阱，也不夺取焦点（[悬停提示行为](docs/internals/悬停提示行为.md)）。
+_Avoid_: info popover, hover popup
+
 **Dropdown menu component**:
 `zenui::ui::{Menu, DropdownMenu}` 的窗口内菜单组件：`Menu` 是嵌入外层 overlay 的面板，`DropdownMenu` 组合按钮式 trigger、锚定根 overlay 与面板。项的稳定键是 `on_select`、受控勾选值与 `MenuHandle` 查询的身份；根 overlay 的 Escape/外点/焦点离开/锚点与窗口原因由 `PopupStack` 决定，子菜单开合与 Escape 顺序属于菜单行为（[菜单与下拉菜单](docs/reference/菜单与下拉菜单.md)）。
 _Avoid_: native menu, OS dropdown

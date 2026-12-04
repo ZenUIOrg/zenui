@@ -190,6 +190,7 @@ pub use zenui_behavior as behavior;
 
 mod popover;
 mod toast;
+mod tooltip;
 
 pub use popover::{
     Popconfirm, PopconfirmHandler, PopconfirmOptions, Popover, PopoverChangeHandler,
@@ -199,6 +200,7 @@ pub use toast::{
     ToastAction, ToastClosed, ToastHost, ToastOptions, ToastPlacement, ToastQueue, ToastRequest,
     ToastSlot, ToastVariant,
 };
+pub use tooltip::{HoverCard, Tooltip, TooltipController, TooltipOptions};
 
 /// 最小的文本组件：把一段文本渲染为 `text` 元素。
 ///

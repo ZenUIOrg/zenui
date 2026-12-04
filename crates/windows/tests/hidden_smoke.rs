@@ -8,6 +8,7 @@ use std::cell::{Cell, RefCell};
 use std::collections::BTreeSet;
 use std::ffi::c_void;
 use std::rc::Rc;
+use std::time::Duration;
 
 use windows::Win32::Foundation::{LPARAM, WPARAM};
 use windows::Win32::UI::Controls::WM_MOUSELEAVE;
@@ -28,7 +29,8 @@ use zenui_behavior::popup::{FocusRestore, PopupConfig, PopupEvent, PopupStack, P
 use zenui_macro::{component, view};
 use zenui_runtime::prelude::*;
 use zenui_ui::{
-    Popover, PopoverController, PopoverOpen, PopoverOptions, ScrollView, ScrollViewOptions,
+    HoverCard, Popover, PopoverController, PopoverOpen, PopoverOptions, ScrollView,
+    ScrollViewOptions, Tooltip, TooltipController, TooltipOptions,
 };
 
 use zenui_render::{DecorationKind, FontAsset, Point, SceneElement, TextAssets, Visual};
@@ -4392,4 +4394,212 @@ fn dragging_a_multiline_selection_below_the_box_scrolls_to_reveal_it() {
 
     post_close(&host);
     host.run().expect("process the close");
+}
+
+/// 真实 HWND 下的 tooltip / hover card 探针。
+///
+/// 40 毫秒打开延迟让隐藏宿主在一次 `pump_until` 预算内结算；hover card 用
+/// 120 毫秒关闭宽限覆盖跨间隙移动。
+#[component]
+fn TooltipProbe() -> MountResult<MountPlan> {
+    let tip =
+        TooltipController::new(TooltipOptions::default().open_delay(Duration::from_millis(40)))?;
+    let card = TooltipController::new(
+        TooltipOptions::hover_card()
+            .open_delay(Duration::from_millis(40))
+            .close_delay(Duration::from_millis(120)),
+    )?;
+    let locked = TooltipController::new(
+        TooltipOptions::default()
+            .open_delay(Duration::from_millis(40))
+            .disabled(true),
+    )?;
+    view! {
+        <view class="flex-col gap-3 p-4">
+            <Tooltip
+                label="Saves the file"
+                trigger_label="Save"
+                controller={tip}
+                trigger={move || view! { <text>"Save"</text> }}
+            >
+                <text>"Saves the file"</text>
+            </Tooltip>
+            <HoverCard
+                label="Account details"
+                trigger_label="Account"
+                controller={card}
+                trigger={move || view! { <text>"Account"</text> }}
+            >
+                <view class="flex-col gap-1">
+                    <text>"Ada Lovelace"</text>
+                    <button aria:label="Open settings">"Open settings"</button>
+                </view>
+            </HoverCard>
+            <Tooltip
+                label="Never opens"
+                trigger_label="Locked"
+                controller={locked}
+                trigger={move || view! { <text>"Locked"</text> }}
+            >
+                <text>"Never opens"</text>
+            </Tooltip>
+            <button aria:label="Elsewhere">"Elsewhere"</button>
+        </view>
+    }
+}
+
+fn open_tooltip_host() -> Host {
+    let mut runtime = zenui::Runtime::new();
+    runtime
+        .declare_windows(|catalog| {
+            catalog.window(
+                zenui::WindowSpec::new(MAIN).primary().sized(320, 240),
+                |_| view! { <TooltipProbe /> },
+            )?;
+            Ok(())
+        })
+        .expect("declare the tooltip probe window");
+    runtime.show(MAIN).expect("show the tooltip probe window");
+    Host::open(runtime, HostConfig::hidden()).expect("open the tooltip probe host")
+}
+
+fn tooltip_published(host: &Host, name: &str) -> bool {
+    host.accessibility_tree(MAIN).is_some_and(|tree| {
+        tree.find_name(name)
+            .is_some_and(|node| node.control_type() == ControlType::ToolTip)
+    })
+}
+
+fn help_text(host: &Host, name: &str) -> Option<String> {
+    host.accessibility_tree(MAIN).and_then(|tree| {
+        tree.find_name(name)
+            .and_then(|node| node.help_text().map(str::to_owned))
+    })
+}
+
+fn labeled_point(host: &Host, label: &str) -> (Point, f32) {
+    let node = host
+        .presentation(MAIN)
+        .expect("a committed snapshot")
+        .find_label(label)
+        .expect("a labelled element")
+        .id();
+    let scene = host.scene(MAIN).expect("a rendered scene");
+    let rect = scene.node(node).expect("geometry").rect();
+    (
+        Point::new(rect.x + rect.width / 2.0, rect.y + rect.height / 2.0),
+        scene.viewport().scale(),
+    )
+}
+
+fn open_panel_point(host: &Host) -> (Point, f32) {
+    let scene = host.scene(MAIN).expect("a rendered scene");
+    let element = scene
+        .elements()
+        .iter()
+        .find(|element| element.tag() == "overlay" && element.placement().is_some())
+        .expect("an open overlay");
+    let rect = element.rect();
+    (
+        Point::new(rect.x + rect.width / 2.0, rect.y + rect.height / 2.0),
+        scene.viewport().scale(),
+    )
+}
+
+/// 持续处理消息一段真实时间；用于确认宽限不会提前关闭。
+fn pump_for(host: &mut Host, duration: Duration) {
+    let start = std::time::Instant::now();
+    while start.elapsed() < duration {
+        assert!(
+            !host.pump().expect("process queued messages"),
+            "no close was posted"
+        );
+        std::thread::sleep(Duration::from_millis(1));
+    }
+}
+
+#[test]
+fn a_tooltip_opens_on_focus_and_escape_withdraws_its_uia_subtree() {
+    let mut host = open_tooltip_host();
+    host.render().expect("render the tooltip probe");
+    assert!(
+        !tooltip_published(&host, "Saves the file"),
+        "a closed tooltip is not in the accessibility tree"
+    );
+    assert_eq!(help_text(&host, "Save"), None);
+
+    post_key(&host, VK_TAB);
+    pump_until(&mut host, |host| tooltip_published(host, "Saves the file"));
+    assert_eq!(
+        help_text(&host, "Save").as_deref(),
+        Some("Saves the file"),
+        "described-by projects HelpText through the real UIA bridge"
+    );
+    assert!(
+        host.scene(MAIN).is_some_and(|scene| scene
+            .elements()
+            .iter()
+            .any(|element| { element.tag() == "overlay" && element.placement().is_some() })),
+        "the open tooltip is placed in the committed scene"
+    );
+
+    post_key(&host, VK_ESCAPE);
+    pump_until(&mut host, |host| !tooltip_published(host, "Saves the file"));
+    assert_eq!(help_text(&host, "Save"), None);
+    assert!(
+        !host.scene(MAIN).is_some_and(|scene| scene
+            .elements()
+            .iter()
+            .any(|element| { element.tag() == "overlay" && element.placement().is_some() })),
+        "the closed tooltip subtree leaves the scene"
+    );
+}
+
+#[test]
+fn a_tooltip_opens_on_real_hover_and_pointer_leave_closes_it() {
+    let mut host = open_tooltip_host();
+    host.render().expect("render");
+    let (point, scale) = labeled_point(&host, "Save");
+    post_move(&host, point, scale);
+    pump_until(&mut host, |host| tooltip_published(host, "Saves the file"));
+    assert_eq!(help_text(&host, "Save").as_deref(), Some("Saves the file"));
+
+    post_move(&host, Point::new(300.0, 220.0), scale);
+    pump_until(&mut host, |host| !tooltip_published(host, "Saves the file"));
+    assert_eq!(help_text(&host, "Save"), None);
+}
+
+#[test]
+fn a_hover_card_keeps_open_when_the_pointer_crosses_into_the_content() {
+    let mut host = open_tooltip_host();
+    host.render().expect("render");
+    let (trigger, scale) = labeled_point(&host, "Account");
+    post_move(&host, trigger, scale);
+    pump_until(&mut host, |host| tooltip_published(host, "Account details"));
+
+    let (content, scale) = open_panel_point(&host);
+    post_move(&host, content, scale);
+    pump_for(&mut host, Duration::from_millis(250));
+    assert!(
+        tooltip_published(&host, "Account details"),
+        "content pointer intent outlives the close grace"
+    );
+
+    post_move(&host, Point::new(300.0, 220.0), scale);
+    pump_until(&mut host, |host| {
+        !tooltip_published(host, "Account details")
+    });
+}
+
+#[test]
+fn a_disabled_trigger_never_opens_under_real_hover() {
+    let mut host = open_tooltip_host();
+    host.render().expect("render");
+    let (point, scale) = labeled_point(&host, "Locked");
+    post_move(&host, point, scale);
+    pump_for(&mut host, Duration::from_millis(250));
+    assert!(
+        !tooltip_published(&host, "Never opens"),
+        "a disabled trigger never schedules or shows a tooltip"
+    );
 }

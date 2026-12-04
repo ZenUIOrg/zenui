@@ -77,6 +77,8 @@ pub struct TooltipState<T> {
     focus_on_anchor: bool,
     focus_in_content: bool,
     last_close: Option<DismissReason>,
+    /// 最新锚点可见性事实；与 popup 内部的重新打开前置条件保持同步。
+    anchor_visible: Option<bool>,
 }
 
 impl<T: Clone> TooltipState<T> {
@@ -133,6 +135,14 @@ impl<T: Clone> TooltipState<T> {
     /// 最近一次关闭的原因；打开时清空。
     pub const fn last_close(&self) -> Option<DismissReason> {
         self.last_close
+    }
+
+    /// 最新锚点可见性事实；没有收到事实时为 `None`。
+    ///
+    /// `Some(false)` 期间不安排新的延迟打开；`Some(true)` 只更新重新打开的
+    /// 前置条件，不自动打开。
+    pub const fn anchor_visible(&self) -> Option<bool> {
+        self.anchor_visible
     }
 
     /// 内容是否可交互。
@@ -251,6 +261,7 @@ impl<T: Clone + 'static> Behavior for TooltipBehavior<T> {
             focus_on_anchor: false,
             focus_in_content: false,
             last_close: None,
+            anchor_visible: None,
         }
     }
 
@@ -451,26 +462,28 @@ impl<T: Clone> TooltipBehavior<T> {
     }
 
     fn anchor_visibility(state: &TooltipState<T>, visible: bool) -> TooltipTransition<T> {
-        if visible {
-            // 可见性恢复不重新打开；重新进入由适配器重新发布指针/焦点事件。
-            return Transition::stay();
-        }
-        if !state.is_popup_open() && !state.pending_open && state.pending_close.is_none() {
+        if state.anchor_visible == Some(visible) {
             return Transition::stay();
         }
         let mut next = state.clone();
         let mut emit = Emit::new();
-        cancel_pending(&mut next, &mut emit);
-        // 锚点可能在同一指针位置下滚回 viewport；没有新的 enter/focus 事件
-        // 时不应凭旧来源重新打开，因此把几何失效视作输入来源结束。
-        next.pointer_on_anchor = false;
-        next.pointer_in_content = false;
-        next.focus_on_anchor = false;
-        next.focus_in_content = false;
+        next.anchor_visible = Some(visible);
+        if !visible {
+            cancel_pending(&mut next, &mut emit);
+            // 锚点可能在同一指针位置下滚回 viewport；没有新的 enter/focus 事件
+            // 时不应凭旧来源重新打开，因此把几何失效视作输入来源结束。
+            next.pointer_on_anchor = false;
+            next.pointer_in_content = false;
+            next.focus_on_anchor = false;
+            next.focus_in_content = false;
+        }
         let id = next.id;
+        // 两个方向都要更新 popup 保存的最新事实：`true` 不打开已关闭的浮层，
+        // 但必须解除 `AnchorHidden` 关闭留下的“不可见”重开前提；否则锚点
+        // 滚回后新的显式打开意图会一直被栈拒绝。
         apply_popup(
             &mut next,
-            PopupEvent::AnchorVisibility { id, visible: false },
+            PopupEvent::AnchorVisibility { id, visible },
             &mut emit,
         );
         finish(state, next, emit)
@@ -517,6 +530,12 @@ impl<T: Clone> TooltipBehavior<T> {
         next.pointer_in_content = false;
         next.focus_on_anchor = false;
         next.focus_in_content = false;
+        if matches!(forced, Forced::AnchorLost) {
+            // AnchorLost 会把 popup 的最新锚点事实置为不可见。清空本地的
+            // 读数，让新关系交付的同值 `visible: true` 仍是一次事实更新，
+            // 而不是被同值短路丢掉、把栈永久留在“不可重开”状态。
+            next.anchor_visible = None;
+        }
         let id = next.id;
         let event = match forced {
             Forced::AnchorLost => PopupEvent::AnchorLost { id },
@@ -575,9 +594,14 @@ enum Forced {
     WindowClosed,
 }
 
-/// 打开或者幂等保持：只有尚未打开、未在延迟中且未禁用时才安排计时器。
+/// 打开或者幂等保持：只有尚未打开、未在延迟中、未禁用且锚点未被最新
+/// 事实判为不可见时才安排计时器。
 fn arm_open<T: Clone>(next: &mut TooltipState<T>, emit: &mut Emit<T>) {
-    if next.config.is_disabled() || next.is_popup_open() || next.pending_open {
+    if next.config.is_disabled()
+        || next.is_popup_open()
+        || next.pending_open
+        || next.anchor_visible == Some(false)
+    {
         return;
     }
     next.pending_open = true;
@@ -670,6 +694,7 @@ struct Signature {
     focus_on_anchor: bool,
     focus_in_content: bool,
     disabled: bool,
+    anchor_visible: Option<bool>,
 }
 
 fn signature<T: Clone>(state: &TooltipState<T>) -> Signature {
@@ -684,6 +709,7 @@ fn signature<T: Clone>(state: &TooltipState<T>) -> Signature {
         focus_on_anchor: state.focus_on_anchor,
         focus_in_content: state.focus_in_content,
         disabled: state.config.is_disabled(),
+        anchor_visible: state.anchor_visible,
     }
 }
 

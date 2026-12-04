@@ -76,7 +76,7 @@
 - [树组件](reference/树组件.md)：`Tree` 的前序可见行、展开/选择/勾选所有权、单选/多选与可勾选三态、延迟子节点、键盘与 typeahead、滚动显露、辅助功能映射与规模/拖拽边界。
 - [动效与绘制效果](reference/动效与绘制效果.md)：确定性时钟与帧调度、paint 过渡、overlay 进出场、阴影、绘制变换与 reduced motion。
 - [导航与折叠组件](reference/导航与折叠组件.md)：`Tabs`、`Accordion`、`Collapsible`、`SegmentedControl`、`Toolbar`、`Pagination` 与 `Breadcrumb` 的属性、键盘与焦点、受控值收敛、UIA 与溢出/边界。
-- [浮层组件](reference/浮层组件.md)：`Popover`/`Popconfirm`/`ToastHost` 的触发器与 dismiss 矩阵、受控打开、焦点、toast lane、runtime 计时、实时区域与已知边界。
+- [浮层组件](reference/浮层组件.md)：`Popover`/`Popconfirm`/`Tooltip`/`HoverCard`/`ToastHost` 的触发器与 dismiss 矩阵、悬停延迟与锚定投影、受控打开、焦点、toast lane、runtime 计时、实时区域与已知边界。
 - [对话框组件](reference/对话框组件.md)：`Dialog`/`AlertDialog` 的窗口框架、打开与受控收敛、焦点与 dismiss 矩阵、UIA 映射与已知边界。
 - [Sheet 与 Drawer](reference/Sheet与Drawer.md)：边缘面板的贴边方向与 RTL、尺寸、模态/非模态、dismiss 矩阵、焦点、滑入滑出与 UIA 映射。
 
