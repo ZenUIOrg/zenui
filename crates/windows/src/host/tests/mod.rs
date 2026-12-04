@@ -63,6 +63,7 @@ mod ime;
 mod input;
 mod lifecycle_window;
 mod menu_tray_dialog;
+mod motion;
 mod nested_scroll;
 mod node_context_menu;
 mod pointer;

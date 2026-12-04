@@ -110,6 +110,23 @@ impl State {
         self.element_binding_table(element)?.text_current(binding)
     }
 
+    /// 挂载期属性列表里的已提交文本属性。
+    ///
+    /// 元素的 aux 在语义构建之后才就位；挂载期需要按本轮收集的属性判断
+    /// 声明式语义时读这份列表。
+    pub(crate) fn mounted_attr_text<'a>(
+        &'a self,
+        tree: TreeKey,
+        attrs: &'a [MountedAttr],
+        name: &str,
+    ) -> Option<&'a str> {
+        let binding = attrs
+            .iter()
+            .find(|attr| attr.name == name)
+            .and_then(|attr| attr.binding)?;
+        self.nodes.binding_table(tree)?.text_current(binding)
+    }
+
     /// 已提交的布尔数据属性。
     pub(crate) fn element_attr_bool(&self, element: usize, name: &str) -> Option<bool> {
         let binding = self

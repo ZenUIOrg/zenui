@@ -259,8 +259,14 @@ pub(super) fn live_routed_frame(
 }
 
 /// 已挂载的用户动作集合；焦点/组合等运行时事件不在此投影里。
-pub(super) fn actions_for_events(state: &State, events: &[usize]) -> SnapshotActions {
+///
+/// `type="submit"` 的按钮没有 click 处理器也由内建默认激活；快照如实记录
+/// Click 动作，辅助技术才能 Invoke 提交。
+pub(super) fn actions_for_events(state: &State, events: &[usize], submit: bool) -> SnapshotActions {
     let mut actions = SnapshotActions::default();
+    if submit {
+        actions.insert(SnapshotAction::Click);
+    }
     for id in events {
         let Some(event) = state.events.get(*id).and_then(Option::as_ref) else {
             continue;

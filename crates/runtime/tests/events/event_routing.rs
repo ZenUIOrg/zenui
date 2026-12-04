@@ -895,6 +895,41 @@ fn a_click_handler_can_prevent_the_submit_default() {
 }
 
 #[test]
+fn a_submit_button_publishes_a_click_action_and_a_direct_click_submits() {
+    #[component]
+    fn PlainSubmit(submits: Rc<Cell<u32>>) -> MountResult<MountPlan> {
+        view! {
+            <form aria:label="form" on:submit={move |_event: &mut SubmitEvent| {
+                submits.set(submits.get() + 1);
+            }}>
+                <button aria:label="save" type="submit">"Save"</button>
+            </form>
+        }
+    }
+
+    let submits = Rc::new(Cell::new(0));
+    let mut app = Runtime::new();
+    app.mount({
+        let submits = submits.clone();
+        move || view! { <PlainSubmit submits={submits} /> }
+    })
+    .expect("mount");
+
+    // 提交按钮没有 click 处理器，内建默认仍然激活它；快照如实记录 Click
+    // 动作，辅助技术的 Invoke 才有可发布、可执行的语义。
+    let save = node(&app, "save");
+    let snapshot = app.presentation().expect("snapshot");
+    let element = snapshot.node(save).expect("the submit button");
+    assert!(
+        element.semantics().has_action(SnapshotAction::Click),
+        "a submit button publishes a click action"
+    );
+
+    app.click_node(save).expect("the direct click");
+    assert_eq!(submits.get(), 1, "the direct primitive submits the form");
+}
+
+#[test]
 fn label_clicks_route_to_the_closest_handler_while_node_clicks_run_only_the_target() {
     #[component]
     fn Row(clicks: Rc<Cell<u32>>) -> MountResult<MountPlan> {
