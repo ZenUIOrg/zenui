@@ -12,6 +12,7 @@ use crate::host::input::refresh_interaction_paths;
 use crate::host::scroll::{
     PendingRowWindows, adopt_container_offsets, adopt_scroll_offset, pending_row_windows,
 };
+use crate::host::window::MOTION_TIMER;
 
 impl Host {
     /// 当前 device 使用的适配器；用于日志、验收记录与设备丢失诊断。
@@ -403,6 +404,7 @@ impl Host {
             // 场景可能携带不改变像素的更新（例如焦点几何边界）；候选窗口
             // 位置仍按最新场景结算。
             self.position_ime(window, snapshot);
+            schedule_motion_frame(window);
             return Ok(true);
         }
         // damage 决定系统更新区域：只标记受影响范围，成功呈现后清除。像素
@@ -487,6 +489,7 @@ impl Host {
             window.preserve_press_on_next_rebuild = false;
             window.paint_requested = false;
             self.position_ime(window, snapshot);
+            schedule_motion_frame(window);
             return Ok(true);
         }
     }
@@ -980,6 +983,7 @@ impl Host {
         // 从当前可命中的节点重新开始，而不是沿用旧目标。
         self.rehit_hover(window);
         refresh_interaction_paths(snapshot, window);
+        sync_motion_clock(window);
         let requested = window.scroll_offset;
         let preserve_press = window.preserve_press_on_next_rebuild;
         let mut scene = Scene::build_cached_with_delta(
@@ -1263,6 +1267,51 @@ pub(super) enum LossPhase {
 /// 因为那意味着同一逻辑尺寸对应了不同的物理像素。
 pub(super) fn viewport_scale_changed(previous: Option<Viewport>, next: Viewport) -> bool {
     previous.is_none_or(|last| last.scale() != next.scale())
+}
+
+/// 把场景动画时钟推进到此刻。
+///
+/// 时钟只影响动画中间帧；空闲窗口不保留同步时刻，推进因此不改变任何绘制
+/// 属性。两次构建之间按真实经过时间推进，场景按真实时间呈现过渡与循环动画。
+fn sync_motion_clock(window: &mut WindowHost) {
+    let now = Instant::now();
+    if let Some(previous) = window.motion_clock {
+        window
+            .scene_cache
+            .advance(now.saturating_duration_since(previous));
+    }
+    window.motion_clock = Some(now);
+}
+
+/// 按已提交场景的动画状态安排或撤销下一帧。
+///
+/// 场景自己报告 `is_animating` 与 `frame_delay`：空闲时撤销定时器并停止同步
+/// 时钟，窗口因此不产生持续重绘。
+fn schedule_motion_frame(window: &mut WindowHost) {
+    let delay = window
+        .scene
+        .as_ref()
+        .filter(|scene| scene.is_animating())
+        .and_then(Scene::frame_delay);
+    let Some(delay) = delay else {
+        if let Some(timer) = window.motion_timer.take() {
+            // 安全：定时器属于本窗口；重复销毁安全。
+            unsafe {
+                let _ = KillTimer(Some(window.hwnd()), timer);
+            }
+        }
+        window.motion_clock = None;
+        return;
+    };
+    let millis = u32::try_from(delay.as_millis()).unwrap_or(u32::MAX).max(1);
+    // 安全：HWND 在窗口条目析构前有效；同一 id 重复设置替换现有定时器。
+    let timer = unsafe { SetTimer(Some(window.hwnd()), MOTION_TIMER, millis, None) };
+    if timer == 0 {
+        window.motion_timer = None;
+        window.motion_clock = None;
+        return;
+    }
+    window.motion_timer = Some(timer);
 }
 
 /// 当前 device 使用的适配器诊断信息。
