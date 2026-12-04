@@ -10,7 +10,7 @@ use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 
-use zenui_behavior::kernel::{BehaviorHost, BehaviorKey, Command, HostClock};
+use zenui_behavior::kernel::{BehaviorHost, BehaviorKey, Command, RuntimeClock};
 use zenui_behavior::roving::{RovingAxis, RovingBehavior, RovingConfig, RovingItem};
 use zenui_behavior::selection::{
     SelectionEvent, SelectionItem, SelectionMode, SelectionModel, SelectionOutcome,
@@ -34,7 +34,7 @@ use crate::props::BoolSource;
 
 /// 分段组的可观察投影：每个分段的选中标志与唯一 tab stop。
 struct SegmentedAdapter {
-    host: BehaviorHost<Command<ElementRef>, HostClock>,
+    host: BehaviorHost<Command<ElementRef>, RuntimeClock>,
     key: BehaviorKey<RovingBehavior<ElementRef>>,
     model: SelectionModel<String>,
     keys: Vec<String>,
@@ -305,7 +305,8 @@ pub(crate) fn mount_segmented(
         })
         .collect();
     let mut cx = mount_cx()?;
-    let mut host = BehaviorHost::mount(&mut cx, HostClock::new())?;
+    let clock = cx.clock()?;
+    let mut host = BehaviorHost::mount(&mut cx, clock)?;
     let key = host
         .start(RovingBehavior::new(config, items))
         .map_err(|_| {

@@ -10,7 +10,7 @@ use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::rc::{Rc, Weak};
 
-use zenui_behavior::kernel::{BehaviorHost, BehaviorKey, Command, HostClock};
+use zenui_behavior::kernel::{BehaviorHost, BehaviorKey, Command, RuntimeClock};
 use zenui_behavior::popup::{
     DismissReason, FocusRestore, PopupChange, PopupConfig, PopupEvent, PopupId, PopupOwnership,
     PopupStack, PopupUpdate,
@@ -101,7 +101,7 @@ pub(crate) struct ComboboxInner {
     snapshot: RefCell<ComboboxView>,
     visible_snapshot: RefCell<Visible>,
     model: RefCell<SelectionModel<String>>,
-    host: RefCell<BehaviorHost<Command<usize>, HostClock>>,
+    host: RefCell<BehaviorHost<Command<usize>, RuntimeClock>>,
     key: BehaviorKey<RovingBehavior<usize>>,
     key_index: HashMap<String, usize>,
     pub(crate) text: Signal<String>,
@@ -432,7 +432,8 @@ pub(crate) fn mount(
         roving_items(&initial_visible, &slots),
     );
     let mut cx = mount_cx()?;
-    let mut host = BehaviorHost::mount(&mut cx, HostClock::new())?;
+    let clock = cx.clock()?;
+    let mut host = BehaviorHost::mount(&mut cx, clock)?;
     let key = host
         .start(behavior)
         .map_err(|_| MountError::Setup("combobox behavior host is stopped or exhausted"))?;

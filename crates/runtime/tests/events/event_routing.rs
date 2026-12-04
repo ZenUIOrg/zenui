@@ -40,7 +40,7 @@ fn Guarded(clicks: Rc<Cell<u32>>, changes: Rc<Cell<u32>>) -> MountResult<MountPl
 fn guarded() -> (Runtime, Rc<Cell<u32>>, Rc<Cell<u32>>) {
     let clicks = Rc::new(Cell::new(0));
     let changes = Rc::new(Cell::new(0));
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     app.mount({
         let clicks = clicks.clone();
         let changes = changes.clone();
@@ -118,7 +118,7 @@ fn Checkboxes(changes: Rc<Cell<u32>>) -> MountResult<MountPlan> {
 #[test]
 fn enter_and_space_both_toggle_a_focused_checkbox() {
     let changes = Rc::new(Cell::new(0));
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     app.mount({
         let changes = changes.clone();
         move || view! { <Checkboxes changes={changes} /> }
@@ -150,7 +150,7 @@ fn PanickingChange() -> MountResult<MountPlan> {
 
 #[test]
 fn a_panicking_change_handler_does_not_apply_the_proposed_value() {
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     app.mount(|| view! { <PanickingChange /> }).expect("mount");
     let box_id = node(&app, "boom");
 
@@ -182,7 +182,7 @@ fn RejectingChange() -> MountResult<MountPlan> {
 
 #[test]
 fn a_rejected_change_handler_leaves_the_checkbox_unchecked() {
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     app.mount(|| view! { <RejectingChange /> }).expect("mount");
     let box_id = node(&app, "reject");
 
@@ -215,7 +215,7 @@ fn ChangeOnlyWriter() -> MountResult<MountPlan> {
 
 #[test]
 fn a_change_handler_write_without_the_default_reports_changed() {
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     app.mount(|| view! { <ChangeOnlyWriter /> }).expect("mount");
     let gate = node(&app, "gate");
 
@@ -235,7 +235,7 @@ fn a_change_handler_write_without_the_default_reports_changed() {
 
 #[test]
 fn a_change_to_the_current_value_reports_no_change() {
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     app.mount(|| view! { <checkbox aria:label="bare" /> })
         .expect("mount");
     let bare = node(&app, "bare");
@@ -275,7 +275,7 @@ fn NonConsumingChangeWriter() -> MountResult<MountPlan> {
 
 #[test]
 fn a_non_consuming_handler_write_on_a_controlled_checkbox_reports_changed() {
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     app.mount(|| view! { <NonConsumingChangeWriter /> })
         .expect("mount");
     let gate = node(&app, "gate");
@@ -296,7 +296,7 @@ fn a_non_consuming_handler_write_on_a_controlled_checkbox_reports_changed() {
 
 #[test]
 fn a_click_route_change_with_a_non_consuming_handler_write_reports_changed() {
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     app.mount(|| view! { <NonConsumingChangeWriter /> })
         .expect("mount");
 
@@ -331,7 +331,7 @@ fn ClickStatusWriter() -> MountResult<MountPlan> {
 
 #[test]
 fn a_click_handler_write_committed_by_the_checkbox_default_reports_changed() {
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     app.mount(|| view! { <ClickStatusWriter /> })
         .expect("mount");
 
@@ -389,7 +389,7 @@ fn ChainedChangeWriter(depth: u8) -> MountResult<MountPlan> {
 #[test]
 fn a_change_handler_write_through_two_and_three_memo_hops_reports_changed() {
     for depth in [2_u8, 3] {
-        let mut app = Runtime::new();
+        let mut app = Runtime::with_clock(FakeClock::new());
         app.mount({ move || view! { <ChainedChangeWriter depth={depth} /> } })
             .expect("mount");
         let gate = node(&app, "gate");
@@ -424,7 +424,7 @@ fn ChainedClickWriter(depth: u8) -> MountResult<MountPlan> {
 #[test]
 fn a_routed_click_write_through_two_and_three_memo_hops_reports_changed() {
     for depth in [2_u8, 3] {
-        let mut app = Runtime::new();
+        let mut app = Runtime::with_clock(FakeClock::new());
         app.mount({ move || view! { <ChainedClickWriter depth={depth} /> } })
             .expect("mount");
 
@@ -456,7 +456,7 @@ fn UnobservedChangeWriter() -> MountResult<MountPlan> {
 
 #[test]
 fn a_handler_write_with_no_mounted_consumer_reports_no_change() {
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     app.mount(|| view! { <UnobservedChangeWriter /> })
         .expect("mount");
     let gate = node(&app, "gate");
@@ -504,7 +504,7 @@ fn EqualMemoWriter() -> MountResult<MountPlan> {
 
 #[test]
 fn a_handler_write_that_a_memo_maps_to_the_same_value_reports_no_change() {
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     app.mount(|| view! { <EqualMemoWriter /> }).expect("mount");
     let gate = node(&app, "gate");
     let revision = app.presentation_revision();
@@ -573,7 +573,7 @@ fn SubmitFlushHost() -> MountResult<MountPlan> {
 
 #[test]
 fn a_submit_whose_finalize_commits_then_errors_reports_changed() {
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     app.mount(|| view! { <SubmitFlushHost /> }).expect("mount");
     let form = node(&app, "form");
 
@@ -603,7 +603,7 @@ fn a_submit_whose_finalize_commits_then_errors_reports_changed() {
 
 #[test]
 fn click_and_submit_report_changed_only_when_a_revision_advanced() {
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     app.mount(|| view! { <Writer /> }).expect("mount");
 
     let report = app.click_label("write").expect("write the value");
@@ -651,7 +651,7 @@ fn SubmitPublishesKeptEdit(armed: Rc<Cell<bool>>) -> MountResult<MountPlan> {
 #[test]
 fn a_submit_reports_the_kept_text_frame_its_flush_publishes() {
     let armed = Rc::new(Cell::new(false));
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     app.mount({
         let armed = armed.clone();
         move || view! { <SubmitPublishesKeptEdit armed={armed.clone()} /> }
@@ -710,7 +710,7 @@ fn a_submit_reports_the_kept_text_frame_its_flush_publishes() {
 
 #[test]
 fn tab_with_no_other_focusable_control_does_not_report_a_change() {
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     app.declare_windows(|catalog| {
         catalog.window(WindowSpec::new("main").primary(), |_| {
             view! { <button aria:label="only">"Only"</button> }
@@ -749,7 +749,7 @@ fn programmatic_duplicate_event_handlers_are_rejected_at_mount() {
         ],
         Vec::new(),
     );
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     let failure = app
         .mount(move || Ok(MountPlan::new(vec![plan])))
         .expect_err("the duplicate handler is rejected");
@@ -765,7 +765,7 @@ fn record(log: &Log, entry: &'static str) {
 #[test]
 fn click_capture_and_bubble_use_the_fixed_anchor_order() {
     let log: Log = Rc::new(RefCell::new(Vec::new()));
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     app.mount({
         let log = log.clone();
         move || {
@@ -824,7 +824,7 @@ fn click_capture_and_bubble_use_the_fixed_anchor_order() {
 fn a_double_click_runs_the_nearest_dblclick_handler_after_the_click_handler() {
     let log: Log = Rc::new(RefCell::new(Vec::new()));
     let counts = Rc::new(Cell::new(0_u8));
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     app.mount({
         let log = log.clone();
         let counts = counts.clone();
@@ -883,7 +883,7 @@ fn a_click_handler_can_prevent_the_submit_default() {
     }
 
     let submits = Rc::new(Cell::new(0));
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     app.mount({
         let submits = submits.clone();
         move || view! { <BlockedSubmit submits={submits} /> }
@@ -908,7 +908,7 @@ fn a_submit_button_publishes_a_click_action_and_a_direct_click_submits() {
     }
 
     let submits = Rc::new(Cell::new(0));
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     app.mount({
         let submits = submits.clone();
         move || view! { <PlainSubmit submits={submits} /> }
@@ -945,7 +945,7 @@ fn label_clicks_route_to_the_closest_handler_while_node_clicks_run_only_the_targ
     }
 
     let clicks = Rc::new(Cell::new(0));
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     app.mount({
         let clicks = clicks.clone();
         move || view! { <Row clicks={clicks} /> }
@@ -993,7 +993,7 @@ fn a_direct_click_honors_prevent_default_before_the_checkbox_toggle() {
 
     let clicks = Rc::new(Cell::new(0));
     let changes = Rc::new(Cell::new(0));
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     app.mount({
         let clicks = clicks.clone();
         let changes = changes.clone();
@@ -1071,7 +1071,7 @@ fn a_double_click_does_not_cross_a_nested_interactive_control() {
     let row_doubles = Rc::new(Cell::new(0));
     let nested_clicks = Rc::new(Cell::new(0));
     let inner_doubles = Rc::new(Cell::new(0));
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     app.mount({
         let row_clicks = row_clicks.clone();
         let row_doubles = row_doubles.clone();
@@ -1141,7 +1141,7 @@ fn a_double_click_does_not_cross_a_nested_interactive_control() {
 
 #[test]
 fn the_press_target_helpers_separate_click_and_dblclick_resolution() {
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     app.mount(|| {
         view! {
             <view
@@ -1231,7 +1231,7 @@ fn click_and_change_sources_distinguish_pointer_keyboard_and_uia() {
     }
 
     let seen = Rc::new(RefCell::new(Vec::new()));
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     app.mount({
         let seen = seen.clone();
         move || view! { <Sources seen={seen} /> }
@@ -1299,7 +1299,7 @@ fn FocusFaultThenForm(armed: Rc<Cell<bool>>, submits: Rc<Cell<u32>>) -> MountRes
 fn focus_fault_form() -> (Runtime, Rc<Cell<u32>>, NodeId) {
     let armed = Rc::new(Cell::new(true));
     let submits = Rc::new(Cell::new(0));
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     app.mount({
         let armed = armed.clone();
         let submits = submits.clone();
@@ -1406,7 +1406,7 @@ fn KeptEditThenControlledChange(armed: Rc<Cell<bool>>) -> MountResult<MountPlan>
 #[test]
 fn a_controlled_change_reports_the_kept_text_frame_it_publishes() {
     let armed = Rc::new(Cell::new(false));
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     app.mount({
         let armed = armed.clone();
         move || view! { <KeptEditThenControlledChange armed={armed.clone()} /> }
@@ -1542,7 +1542,7 @@ fn KeptControlledToggle(mode: Rc<Cell<u8>>) -> MountResult<MountPlan> {
 fn a_change_that_realigns_a_kept_toggle_reports_no_change() {
     for mode in [0_u8, 2] {
         let armed = Rc::new(Cell::new(1_u8));
-        let mut app = Runtime::new();
+        let mut app = Runtime::with_clock(FakeClock::new());
         app.mount({
             let armed = armed.clone();
             move || view! { <KeptControlledToggle mode={armed.clone()} /> }
@@ -1703,7 +1703,7 @@ fn KeptEditThenPlainButton(armed: Rc<Cell<bool>>) -> MountResult<MountPlan> {
 #[test]
 fn a_plain_click_reports_the_kept_text_frame_its_flush_publishes() {
     let armed = Rc::new(Cell::new(false));
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     app.mount({
         let armed = armed.clone();
         move || view! { <KeptEditThenPlainButton armed={armed.clone()} /> }
@@ -1787,7 +1787,7 @@ fn zero_argument_event_handlers_run_on_every_public_slot() {
     }
 
     let events = Rc::new(RefCell::new(Vec::new()));
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     app.mount({
         let events = events.clone();
         move || view! { <ZeroArguments events={events} /> }
@@ -1857,7 +1857,7 @@ fn ChangeSubjectProbe(seen: Rc<Cell<Option<ChangeSubject>>>) -> MountResult<Moun
 #[test]
 fn change_node_with_subject_reports_the_typed_state() {
     let seen = Rc::new(Cell::new(None));
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     app.mount({
         let seen = seen.clone();
         move || view! { <ChangeSubjectProbe seen={seen} /> }

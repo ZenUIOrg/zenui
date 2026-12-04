@@ -74,7 +74,7 @@ fn AccessApp() -> MountResult<MountPlan> {
 }
 
 fn mount_access_app() -> Runtime {
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     app.mount(|| view! { <AccessApp /> }).expect("mount");
     app
 }
@@ -162,7 +162,7 @@ fn ConflictApp() -> MountResult<MountPlan> {
 
 #[test]
 fn duplicate_access_keys_resolve_to_the_first_registered_element() {
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     app.mount(|| view! { <ConflictApp /> }).expect("mount");
     let second = label_id(&app, "second");
 
@@ -204,7 +204,7 @@ fn DisabledApp() -> MountResult<MountPlan> {
 
 #[test]
 fn disabled_elements_and_their_subtrees_are_skipped() {
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     app.mount(|| view! { <DisabledApp /> }).expect("mount");
     let enabled = label_id(&app, "enabled");
 
@@ -256,7 +256,7 @@ fn ScopeApp() -> MountResult<MountPlan> {
 
 #[test]
 fn access_keys_resolve_inside_the_topmost_modal_scope() {
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     app.mount(|| view! { <ScopeApp /> }).expect("mount");
     let launch = label_id(&app, "launch");
 
@@ -291,7 +291,7 @@ fn access_keys_resolve_inside_the_topmost_modal_scope() {
 
 #[test]
 fn a_consuming_keydown_handler_wins_over_the_mnemonic() {
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     app.mount(|| {
         view! {
             <view>

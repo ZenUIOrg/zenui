@@ -31,7 +31,7 @@ fn a_completed_flush_drains_pending_changes() {
     }
 
     let probe = Rc::new(Cell::new(0usize));
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     app.mount({
         let probe = Rc::clone(&probe);
         move || view! { <PendingHost probe={probe} /> }
@@ -72,7 +72,7 @@ fn PatchHost() -> MountResult<MountPlan> {
 
 #[test]
 fn a_turn_records_structure_patches_before_value_patches() {
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     app.mount(|| view! { <PatchHost /> }).expect("mount");
     app.click_label("go").expect("toggle the frame");
 
@@ -114,7 +114,7 @@ fn TwoValueHost() -> MountResult<MountPlan> {
 
 #[test]
 fn a_presentation_update_publishes_a_cumulative_delta_for_one_turn() {
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     app.mount(|| view! { <TwoValueHost /> }).expect("mount");
     let report = app.refresh().expect("drain the mount report");
     assert!(
@@ -161,7 +161,7 @@ fn SharedWindowText(shared: Signal<String>) -> MountResult<MountPlan> {
 
 #[test]
 fn a_hidden_window_publishes_a_full_root_after_show() {
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     let shared = app
         .setup(|| signal(String::from("initial")))
         .expect("application setup");
@@ -236,7 +236,7 @@ fn RootShowHost() -> MountResult<MountPlan> {
 
 #[test]
 fn a_root_list_change_publishes_a_full_root_instead_of_an_empty_delta() {
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     app.mount(|| view! { <RootShowHost /> }).expect("mount");
     let first = app.presentation_update().expect("the first publication");
     assert!(first.delta().is_none());
@@ -267,7 +267,7 @@ fn NestedToggleHost() -> MountResult<MountPlan> {
 
 #[test]
 fn a_nested_removal_publishes_removed_keys_and_flags() {
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     app.mount(|| view! { <NestedToggleHost /> }).expect("mount");
     let first = app.presentation_update().expect("the first publication");
     assert!(first.delta().is_none());
@@ -312,7 +312,7 @@ fn a_nested_removal_publishes_removed_keys_and_flags() {
 
 #[test]
 fn a_focus_change_publishes_its_flag() {
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     app.mount(|| view! { <NestedToggleHost /> }).expect("mount");
     let first = app.presentation_update().expect("the first publication");
     assert!(first.delta().is_none());
@@ -331,7 +331,7 @@ fn a_focus_change_publishes_its_flag() {
 
 #[test]
 fn an_appearance_change_publishes_its_flag() {
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     app.mount(|| view! { <NestedToggleHost /> }).expect("mount");
     let first = app.presentation_update().expect("the first publication");
     assert!(first.delta().is_none());
@@ -403,7 +403,7 @@ fn TwoTaskHost(window: WindowCtx) -> MountResult<MountPlan> {
 
 #[test]
 fn multiple_delivery_commits_publish_one_cumulative_delta() {
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     app.declare_windows(|catalog| {
         catalog.window(WindowSpec::new("main").primary(), |window| {
             view! { <TwoTaskHost window={window} /> }
@@ -469,7 +469,7 @@ fn NestedShowHost() -> MountResult<MountPlan> {
 
 #[test]
 fn a_nested_show_updates_while_the_outer_branch_stays_mounted() {
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     app.mount(|| view! { <NestedShowHost /> }).expect("mount");
     assert!(app.texts().iter().all(|text| text != "nested"));
 
@@ -511,7 +511,7 @@ fn ForNestedShowHost() -> MountResult<MountPlan> {
 
 #[test]
 fn a_show_inside_a_for_row_updates_with_the_row_mounted() {
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     app.mount(|| view! { <ForNestedShowHost /> })
         .expect("mount");
     app.click_label("seed").expect("seed a row");
@@ -527,7 +527,7 @@ fn a_show_inside_a_for_row_updates_with_the_row_mounted() {
 
 #[test]
 fn static_and_once_text_is_committed_at_mount_and_never_patched() {
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     app.mount(|| {
         view! {
             <view>
@@ -605,7 +605,7 @@ fn ToggleText() -> MountResult<MountPlan> {
 
 #[test]
 fn a_show_branch_switch_returns_its_binding_slots() {
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     app.mount(|| view! { <ToggleText /> }).expect("mount");
     let mounted = live_binding_slots(&app);
     assert!(mounted > 0);
@@ -632,7 +632,7 @@ fn a_show_branch_switch_returns_its_binding_slots() {
 
 #[test]
 fn closing_a_window_releases_every_binding_slot_and_list() {
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     app.declare_windows(|catalog| {
         catalog.window(WindowSpec::new("main").primary(), |_| {
             view! {
@@ -750,7 +750,7 @@ fn RejectHost() -> MountResult<MountPlan> {
 
 #[test]
 fn a_rejected_show_branch_rolls_back_its_pre_refresh_patches() {
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     app.mount(|| view! { <RejectHost /> }).expect("mount");
     let report = app.refresh().expect("drain the mount turn");
     assert!(
@@ -795,7 +795,7 @@ fn a_rejected_show_branch_rolls_back_its_pre_refresh_patches() {
 
 #[test]
 fn a_root_first_refresh_failure_rolls_back_the_committed_tree() {
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     let error = app
         .mount(|| view! { <PanicText /> })
         .expect_err("the first refresh evaluates the poisoned memo");
@@ -846,7 +846,7 @@ fn WriteThenPanicShow() -> MountResult<MountPlan> {
 
 #[test]
 fn a_failed_window_activation_discards_its_write_error() {
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     app.declare_windows(|catalog| {
         catalog.window(WindowSpec::new("a").primary(), |_| {
             view! { <text>"a"</text> }
@@ -887,7 +887,7 @@ fn LiveThenPanicText() -> MountResult<MountPlan> {
 
 #[test]
 fn a_failed_window_first_refresh_removes_its_released_patches() {
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     app.declare_windows(|catalog| {
         catalog.window(WindowSpec::new("main").primary(), |_| {
             view! { <LiveThenPanicText /> }
@@ -934,7 +934,7 @@ fn WindowedRowsHost() -> MountResult<MountPlan> {
 
 #[test]
 fn row_window_ticks_do_not_accumulate_stale_patches() {
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     app.declare_windows(|catalog| {
         catalog.window(WindowSpec::new("main").primary(), |_| {
             view! { <WindowedRowsHost /> }
@@ -1005,7 +1005,7 @@ fn ShowTextHost() -> MountResult<MountPlan> {
 
 #[test]
 fn a_show_mount_turn_evaluates_each_binding_once() {
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     app.mount(|| view! { <ShowTextHost /> }).expect("mount");
     let report = app.refresh().expect("drain the mount turn");
     assert!(
@@ -1043,7 +1043,7 @@ fn ForShowHost() -> MountResult<MountPlan> {
 
 #[test]
 fn a_for_row_mount_evaluates_nested_triggers_once() {
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     app.mount(|| view! { <ForShowHost /> }).expect("mount");
     let report = app.refresh().expect("drain the mount turn");
     assert!(
@@ -1090,7 +1090,7 @@ fn ForRejectHost() -> MountResult<MountPlan> {
 
 #[test]
 fn a_rejected_for_row_does_not_bump_the_tree_revision() {
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     app.mount(|| view! { <ForRejectHost /> }).expect("mount");
     let report = app.refresh().expect("drain the mount turn");
     assert!(
@@ -1147,7 +1147,7 @@ fn BrokenShowHost() -> MountResult<MountPlan> {
 
 #[test]
 fn a_rejected_branch_does_not_freeze_later_structure() {
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     app.mount(|| view! { <BrokenShowHost /> }).expect("mount");
     let report = app.refresh().expect("drain the mount turn");
     assert!(
@@ -1218,7 +1218,7 @@ fn status_text(app: &Runtime, window: WindowCtx) -> String {
 
 #[test]
 fn a_failing_window_does_not_freeze_other_windows() {
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     let store = app.setup(Store::new).expect("application setup");
     app.declare_windows(move |catalog| {
         catalog.window(WindowSpec::new("a").primary(), move |_| {
@@ -1294,7 +1294,7 @@ fn RowFaultWindow() -> MountResult<MountPlan> {
 
 #[test]
 fn a_failed_row_window_tick_keeps_the_revision_and_can_retry() {
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     app.declare_windows(|catalog| {
         catalog.window(WindowSpec::new("main").primary(), |_| {
             view! { <RowFaultWindow /> }
@@ -1389,7 +1389,7 @@ fn row_band_first(app: &Runtime, window: WindowCtx) -> usize {
 
 #[test]
 fn a_failed_batch_restores_the_committed_windows() {
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     app.declare_windows(|catalog| {
         catalog.window(WindowSpec::new("main").primary(), |_| {
             view! { <CommittedTickWindow /> }
@@ -1534,7 +1534,7 @@ fn RetainedRowStructureHost() -> MountResult<MountPlan> {
 
 #[test]
 fn a_failed_for_row_does_not_freeze_retained_row_structure() {
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     app.mount(|| view! { <RetainedRowStructureHost /> })
         .expect("mount");
     let report = app.refresh().expect("drain the mount turn");
@@ -1616,7 +1616,7 @@ fn RetainedFallbackStructureHost() -> MountResult<MountPlan> {
 
 #[test]
 fn a_failed_show_branch_does_not_freeze_the_retained_branch_structure() {
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     app.mount(|| view! { <RetainedFallbackStructureHost /> })
         .expect("mount");
     let report = app.refresh().expect("drain the mount turn");
@@ -1682,7 +1682,7 @@ fn RetainedThenStructureHost() -> MountResult<MountPlan> {
 
 #[test]
 fn a_failed_fallback_factory_does_not_freeze_the_retained_then_branch() {
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     app.mount(|| view! { <RetainedThenStructureHost /> })
         .expect("mount");
     let report = app.refresh().expect("drain the mount turn");
@@ -1745,7 +1745,7 @@ fn assert_no_row_window_batch_state(app: &Runtime) {
 
 #[test]
 fn row_window_batch_state_does_not_survive_or_accumulate() {
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     app.declare_windows(|catalog| {
         catalog.window(WindowSpec::new("main").primary(), |_| {
             view! { <WindowedForInShowHost /> }
@@ -1895,7 +1895,7 @@ fn GraceBandRows() -> MountResult<MountPlan> {
 
 #[test]
 fn a_failed_band_batch_keeps_the_focused_grace_row_and_its_caret() {
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     app.declare_windows(|catalog| {
         catalog.window(WindowSpec::new("main").primary(), |_| {
             view! { <GraceBandRows /> }
@@ -1999,7 +1999,7 @@ fn a_hidden_window_rejects_row_window_batches_before_any_structure_change() {
 /// 返回 `Pending`。epoch 完全由公开 `request_close` 建立，测试不注入
 /// `state.close_epochs`。
 fn two_band_confirm_fixture() -> (Runtime, WindowCtx, [u64; 2]) {
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     app.declare_windows(|catalog| {
         catalog.window(
             WindowSpec::new("main")
@@ -2120,7 +2120,7 @@ fn count_labels(app: &Runtime, window: WindowCtx, prefix: &str) -> usize {
 }
 
 fn two_band_fixture() -> (Runtime, WindowCtx, [u64; 2]) {
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     app.declare_windows(|catalog| {
         catalog.window(WindowSpec::new("main").primary(), |_| {
             view! { <TwoBandRows /> }
@@ -2251,7 +2251,7 @@ fn a_batch_with_one_stale_band_applies_none_of_its_bands() {
 
 #[test]
 fn a_batch_with_a_foreign_band_applies_none_of_its_bands() {
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     app.declare_windows(|catalog| {
         catalog.window(WindowSpec::new("main").primary(), |_| {
             view! { <TwoBandRows /> }
@@ -2337,7 +2337,7 @@ fn SharedFaultBands() -> MountResult<MountPlan> {
 
 #[test]
 fn a_failed_rollback_keeps_requests_describing_the_committed_windows() {
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     app.declare_windows(|catalog| {
         catalog.window(WindowSpec::new("main").primary(), |_| {
             view! { <SharedFaultBands /> }
@@ -2461,7 +2461,7 @@ fn NestedFaultBands() -> MountResult<MountPlan> {
 
 #[test]
 fn a_nested_applied_band_is_repaired_in_its_own_refresh_round() {
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     app.declare_windows(|catalog| {
         catalog.window(WindowSpec::new("main").primary(), |_| {
             view! { <NestedFaultBands /> }
@@ -2673,7 +2673,7 @@ fn NestedBandsHost() -> MountResult<MountPlan> {
 
 #[test]
 fn a_batch_applies_nested_bands_without_rejecting_unmounted_inner_bands() {
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     app.declare_windows(|catalog| {
         catalog.window(WindowSpec::new("main").primary(), |_| {
             view! { <NestedBandsHost /> }
@@ -2821,7 +2821,7 @@ fn PlainForHost() -> MountResult<MountPlan> {
 
 #[test]
 fn a_band_without_a_row_height_is_not_a_window() {
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     app.declare_windows(|catalog| {
         catalog.window(WindowSpec::new("main").primary(), |_| {
             view! { <PlainForHost /> }
@@ -2885,7 +2885,7 @@ fn EqualWriteHost() -> MountResult<MountPlan> {
 fn equal_store_writes_do_not_bump_field_or_row_dependencies() {
     use crate::context::filter_slot;
 
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     app.declare_windows(|catalog| {
         catalog.window(WindowSpec::new("main").primary(), |_| {
             view! { <EqualWriteHost /> }
@@ -3011,7 +3011,7 @@ fn WriteCountingHost() -> MountResult<MountPlan> {
 
 #[test]
 fn a_transaction_counts_each_effective_write() {
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     app.mount(|| view! { <WriteCountingHost /> })
         .expect("mount");
 
@@ -3068,7 +3068,7 @@ fn first_for(state: &State, nodes: &[MountedNode]) -> Option<u32> {
 
 #[test]
 fn duplicate_attribute_and_style_declarations_keep_one_live_slot() {
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     app.declare_windows(|catalog| {
         catalog.window(WindowSpec::new("main").primary(), |_| {
             Ok(MountPlan::new(vec![
@@ -3165,7 +3165,7 @@ fn PanicFor() -> MountResult<MountPlan> {
 
 #[test]
 fn a_show_factory_panic_at_mount_is_a_contained_mount_error() {
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     let error = app
         .mount(|| view! { <PanicShow /> })
         .expect_err("the factory panic fails the mount");
@@ -3185,7 +3185,7 @@ fn a_show_factory_panic_at_mount_is_a_contained_mount_error() {
 
 #[test]
 fn a_for_source_panic_at_mount_is_a_typed_fault() {
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     app.mount(|| view! { <PanicFor /> })
         .expect("the source fault does not fail the mount");
     let report = app.refresh().expect("refresh reports the source fault");
@@ -3212,7 +3212,7 @@ fn a_for_source_panic_at_mount_is_a_typed_fault() {
 
 #[test]
 fn a_root_mount_fault_releases_root_text_slots() {
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     let error = app
         .mount(|| {
             let value = signal(0u32);
@@ -3260,7 +3260,7 @@ fn PatchLeakHost() -> MountResult<MountPlan> {
 
 #[test]
 fn a_failed_mount_rolls_back_the_patches_of_its_mounted_siblings() {
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     let error = app
         .mount(|| view! { <PatchLeakHost /> })
         .expect_err("the sibling fails the mount");
@@ -3278,7 +3278,7 @@ fn a_failed_mount_rolls_back_the_patches_of_its_mounted_siblings() {
 
 #[test]
 fn a_failed_window_mount_rolls_back_its_patches() {
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     app.declare_windows(|catalog| {
         catalog.window(WindowSpec::new("main").primary(), |_| {
             view! { <PatchLeakHost /> }
@@ -3358,7 +3358,7 @@ fn dispose_width_source(app: &Runtime, clear_current: bool) {
 
 #[test]
 fn a_style_slot_keeps_its_last_committed_value_after_a_source_fault() {
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     app.mount(|| view! { <StyledFaultHost /> }).expect("mount");
     assert_eq!(
         styled_width(&app),
@@ -3390,7 +3390,7 @@ fn a_style_slot_keeps_its_last_committed_value_after_a_source_fault() {
 
 #[test]
 fn a_first_style_failure_uses_the_intrinsic_default() {
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     app.mount(|| view! { <StyledFaultHost /> }).expect("mount");
     dispose_width_source(&app, true);
 
@@ -3417,7 +3417,7 @@ fn a_first_style_failure_uses_the_intrinsic_default() {
 
 #[test]
 fn a_first_failed_for_evaluation_mounts_an_empty_row_set() {
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     app.mount(|| view! { <ForHost /> }).expect("mount");
     assert!(app.for_items().is_empty());
 
@@ -3476,7 +3476,7 @@ fn a_first_failed_for_evaluation_mounts_an_empty_row_set() {
 
 #[test]
 fn a_disposed_for_source_keeps_the_committed_rows() {
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     app.mount(|| view! { <ForHost /> }).expect("mount");
     app.click_label("Seed").expect("seed the rows");
     assert_eq!(app.for_items().len(), 2);
@@ -3531,7 +3531,7 @@ fn a_disposed_for_source_keeps_the_committed_rows() {
 
 #[test]
 fn a_faulting_for_source_keeps_the_committed_projection() {
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     app.mount(|| view! { <FaultFallbackHost /> })
         .expect("mount");
     app.click_label("seed").expect("seed a");

@@ -25,7 +25,7 @@ fn entries() -> Vec<ListEntry> {
 
 #[test]
 fn a_listbox_mounts_through_the_public_component_path() {
-    let mut runtime = Runtime::new();
+    let mut runtime = Runtime::with_clock(FakeClock::new());
     runtime
         .mount(|| {
             view! {
@@ -80,7 +80,7 @@ fn a_listbox_mounts_through_the_public_component_path() {
 
 #[test]
 fn a_select_mounts_with_combobox_list_and_value_semantics() {
-    let mut runtime = Runtime::new();
+    let mut runtime = Runtime::with_clock(FakeClock::new());
     runtime
         .mount(|| {
             view! {

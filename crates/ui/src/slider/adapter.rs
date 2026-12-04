@@ -12,7 +12,7 @@ use zenui_behavior::drag::{
     DragAxis, DragEvent, SliderBehavior, SliderEvent, SliderMode, SliderThumb, SliderValues,
     TrackGeometry, ValueRange,
 };
-use zenui_behavior::kernel::{BehaviorHost, BehaviorKey, Command, HostClock};
+use zenui_behavior::kernel::{BehaviorHost, BehaviorKey, Command, RuntimeClock};
 use zenui_runtime::{
     BlurEvent, ElementRef, FocusEvent, InputEvent, Key, KeyEvent, Memo, MouseButton, PointerEvent,
     PointerEventKind, PointerType, Signal,
@@ -150,7 +150,7 @@ enum GestureKind {
 
 /// 滑块行为宿主与视图事件的适配器。
 pub(super) struct SliderAdapter {
-    host: BehaviorHost<Command<ElementRef>, HostClock>,
+    host: BehaviorHost<Command<ElementRef>, RuntimeClock>,
     key: BehaviorKey<SliderBehavior<ElementRef>>,
     mode: SliderMode,
     range: ValueRange,
@@ -184,7 +184,7 @@ impl SliderAdapter {
         reason = "the adapter is constructed once at mount; the fields are the complete dependency set"
     )]
     pub(super) fn new(
-        host: BehaviorHost<Command<ElementRef>, HostClock>,
+        host: BehaviorHost<Command<ElementRef>, RuntimeClock>,
         key: BehaviorKey<SliderBehavior<ElementRef>>,
         mode: SliderMode,
         range: ValueRange,

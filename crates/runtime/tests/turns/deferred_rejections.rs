@@ -74,7 +74,7 @@ fn record(results: &Rc<RefCell<Vec<Result<(), WindowError>>>>, result: Result<()
 #[test]
 fn implicit_creation_rejection_drops_values_outside_the_borrow() {
     let reads = Rc::new(Cell::new(0));
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     let live = app
         .signal_in(app.app_owner(), 41_i32)
         .expect("app-owned live signal");
@@ -150,7 +150,7 @@ fn implicit_creation_rejection_drops_values_outside_the_borrow() {
 
 #[test]
 fn implicit_creation_rejection_drop_panics_are_contained() {
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     app.open_window("main", move |_| {
         view! {
             <view>
@@ -208,7 +208,7 @@ fn implicit_creation_rejection_drop_panics_are_contained() {
 fn explicit_creation_rejection_drops_arguments_outside_the_borrow() {
     let reads = Rc::new(Cell::new(0));
     let owner_slot: Rc<RefCell<Option<Owner>>> = Rc::new(RefCell::new(None));
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     let live = app
         .signal_in(app.app_owner(), 41_i32)
         .expect("app-owned live signal");
@@ -286,7 +286,7 @@ fn explicit_creation_rejection_drops_arguments_outside_the_borrow() {
 #[test]
 fn explicit_creation_rejection_drop_panics_are_contained() {
     let owner_slot: Rc<RefCell<Option<Owner>>> = Rc::new(RefCell::new(None));
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     let window = app
         .open_window("main", {
             let owner_slot = Rc::clone(&owner_slot);
@@ -348,7 +348,7 @@ fn explicit_creation_rejection_drop_panics_are_contained() {
 fn equal_signal_set_drops_the_incoming_value_outside_the_borrow() {
     let reads = Rc::new(Cell::new(0));
     let observed = Rc::new(Cell::new(0_u32));
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     let live = app
         .signal_in(app.app_owner(), 41_i32)
         .expect("app-owned live signal");
@@ -426,7 +426,7 @@ fn equal_signal_set_drops_the_incoming_value_outside_the_borrow() {
 #[test]
 fn equal_signal_set_drop_panic_is_contained() {
     let observed = Rc::new(Cell::new(0_u32));
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     app.open_window("main", {
         let observed = Rc::clone(&observed);
         move |_| {
@@ -494,7 +494,7 @@ fn equal_signal_set_drop_panic_is_contained() {
 fn rejected_signal_set_drops_the_value_outside_the_borrow() {
     let reads = Rc::new(Cell::new(0));
     let probe_slot: Rc<Cell<Option<Signal<ReadOnDrop>>>> = Rc::new(Cell::new(None));
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     let live = app
         .signal_in(app.app_owner(), 41_i32)
         .expect("app-owned live signal");
@@ -624,7 +624,7 @@ fn rejected_signal_set_drops_the_value_outside_the_borrow() {
 #[test]
 fn rejected_signal_set_drop_panics_are_contained() {
     let probe_slot: Rc<Cell<Option<Signal<PanicOnDrop>>>> = Rc::new(Cell::new(None));
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     let live = app
         .signal_in(app.app_owner(), 41_i32)
         .expect("app-owned live signal");
@@ -716,7 +716,7 @@ fn failed_handler_registrations_drop_handlers_outside_the_borrow() {
     let reads = Rc::new(Cell::new(0));
     let results: Rc<RefCell<Vec<Result<(), WindowError>>>> = Rc::new(RefCell::new(Vec::new()));
     let dropped = Rc::new(RefCell::new(Vec::new()));
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     let live = app
         .signal_in(app.app_owner(), 41_i32)
         .expect("app-owned live signal");
@@ -1024,7 +1024,7 @@ fn failed_handler_registrations_drop_handlers_outside_the_borrow() {
 fn failed_handler_registration_drop_panics_are_contained() {
     let results: Rc<RefCell<Vec<Result<(), WindowError>>>> = Rc::new(RefCell::new(Vec::new()));
     let dropped = Rc::new(RefCell::new(Vec::new()));
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     app.declare_windows({
         let results = Rc::clone(&results);
         let dropped = Rc::clone(&dropped);
@@ -1303,7 +1303,7 @@ fn failed_handler_registration_drop_panics_are_contained() {
 fn rejected_cleanup_registration_drops_the_cleanup_outside_the_borrow() {
     let reads = Rc::new(Cell::new(0));
     let result: Rc<RefCell<Option<Result<(), CreationError>>>> = Rc::new(RefCell::new(None));
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     let live = app
         .signal_in(app.app_owner(), 41_i32)
         .expect("app-owned live signal");
@@ -1369,7 +1369,7 @@ fn rejected_cleanup_registration_drops_the_cleanup_outside_the_borrow() {
 #[test]
 fn rejected_cleanup_registration_drop_panic_is_contained() {
     let result: Rc<RefCell<Option<Result<(), CreationError>>>> = Rc::new(RefCell::new(None));
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     let window = app
         .open_window("main", {
             let result = Rc::clone(&result);

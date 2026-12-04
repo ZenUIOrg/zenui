@@ -1,3 +1,4 @@
+use crate::FakeClock;
 use crate::runtime::*;
 
 /// 两个入口各自的既有覆盖：本模块的
@@ -8,7 +9,7 @@ use crate::runtime::*;
 /// `Phase::Binding` 移出合法集合都会失败。
 #[test]
 fn binding_is_a_mount_phase_for_both_entry_points() {
-    let app = Runtime::new();
+    let app = Runtime::with_clock(FakeClock::new());
     {
         let mut state = app.state.borrow_mut();
         state.current_owner = Some(0);
@@ -34,7 +35,7 @@ fn binding_is_a_mount_phase_for_both_entry_points() {
 
 #[test]
 fn mount_cx_requires_a_mount_phase_with_a_live_owner() {
-    let app = Runtime::new();
+    let app = Runtime::with_clock(FakeClock::new());
     assert_eq!(
         app.mount_cx().err(),
         Some(CreationError::NoOwner { phase: Phase::Idle }),

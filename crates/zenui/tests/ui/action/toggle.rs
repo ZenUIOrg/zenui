@@ -11,7 +11,7 @@ use super::support::{alt_key, click_pointer, label_id, repeat_key, snapshot};
 #[test]
 fn uncontrolled_toggle_flips_once_per_activation_and_exposes_toggle_semantics() {
     let log = Rc::new(RefCell::new(Vec::new()));
-    let mut runtime = Runtime::new();
+    let mut runtime = Runtime::with_clock(FakeClock::new());
     runtime
         .mount({
             let log = Rc::clone(&log);
@@ -88,7 +88,7 @@ fn ControlledToggle(proposals: Rc<RefCell<Vec<bool>>>, converge: bool) -> MountR
 
 fn controlled_proposals(converge: bool) -> (Runtime, Rc<RefCell<Vec<bool>>>, NodeId) {
     let proposals = Rc::new(RefCell::new(Vec::new()));
-    let mut runtime = Runtime::new();
+    let mut runtime = Runtime::with_clock(FakeClock::new());
     runtime
         .mount({
             let proposals = Rc::clone(&proposals);
@@ -140,7 +140,7 @@ fn a_controlled_toggle_ignoring_the_proposal_stays_at_the_external_value() {
 #[test]
 fn a_disabled_toggle_rejects_every_activation_path() {
     let calls = Rc::new(Cell::new(0u32));
-    let mut runtime = Runtime::new();
+    let mut runtime = Runtime::with_clock(FakeClock::new());
     runtime
         .mount({
             let calls = Rc::clone(&calls);
@@ -179,7 +179,7 @@ fn a_disabled_toggle_rejects_every_activation_path() {
 fn toggle_pressed_state_works_for_ghost_and_destructive_variants() {
     // 变体只改变 token 化外观，切换语义保持不变。
     for variant in [ButtonVariant::Ghost, ButtonVariant::Destructive] {
-        let mut runtime = Runtime::new();
+        let mut runtime = Runtime::with_clock(FakeClock::new());
         runtime
             .mount(move || {
                 view! {

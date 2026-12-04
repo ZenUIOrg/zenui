@@ -9,7 +9,7 @@ use zenui::style::{AlignSelf, AspectRatio, Position};
 use zenui_demo::*;
 
 fn runtime() -> Runtime {
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     open_todo_window(&mut app).expect("open window");
     app
 }
@@ -431,7 +431,7 @@ fn SemanticSwap() -> MountResult<MountPlan> {
 
 #[test]
 fn snapshot_semantics_report_focusability_and_mounted_actions() {
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     app.mount(|| view! { <SemanticProbe /> }).expect("mount");
 
     let snapshot = app.presentation().expect("snapshot");
@@ -513,7 +513,7 @@ fn snapshot_semantics_report_focusability_and_mounted_actions() {
 
 #[test]
 fn semantic_changes_are_snapshot_visible_and_bump_the_revision() {
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     app.mount(|| view! { <SemanticSwap /> }).expect("mount");
 
     let before = app.presentation().expect("snapshot");
@@ -550,7 +550,7 @@ fn semantic_changes_are_snapshot_visible_and_bump_the_revision() {
 
 #[test]
 fn local_checkbox_state_is_presented_without_a_bound_attribute() {
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     app.mount(|| view! { <BareCheckbox /> }).expect("mount");
 
     let initial = app.presentation().expect("snapshot");
@@ -601,7 +601,7 @@ fn Branchy() -> MountResult<MountPlan> {
 
 #[test]
 fn show_and_for_expose_only_committed_visible_nodes() {
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     app.mount(|| view! { <Branchy /> }).expect("mount");
 
     let initial = app.presentation().expect("snapshot");
@@ -675,7 +675,7 @@ fn assert_send_sync_static<T: Send + Sync + 'static>() {}
 #[test]
 fn snapshot_generation_runs_no_user_closures_and_changes_nothing() {
     let runs = Rc::new(Cell::new(0));
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     app.mount({
         let runs = runs.clone();
         move || view! { <Instrumented runs={runs} /> }
@@ -722,13 +722,13 @@ fn snapshot_generation_runs_no_user_closures_and_changes_nothing() {
 
 #[test]
 fn a_snapshot_requires_a_committed_interface() {
-    let app = Runtime::new();
+    let app = Runtime::with_clock(FakeClock::new());
     assert_eq!(
         app.presentation().expect_err("nothing is committed yet"),
         MountError::Component("presentation snapshot requires a visible committed interface")
     );
 
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     app.mount(|| view! { <text>"ok"</text> }).expect("mount");
     assert!(
         app.presentation().is_ok(),
@@ -767,7 +767,7 @@ fn without_node_numbers(printed: &str) -> String {
 
 #[test]
 fn the_snapshot_display_prints_the_committed_tree_for_inspection() {
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     app.mount(|| view! { <Printable /> }).expect("mount");
 
     let printed = app.presentation().expect("snapshot").to_string();
@@ -810,7 +810,7 @@ fn DeadButton() -> MountResult<MountPlan> {
 
 #[test]
 fn presentation_attributes_include_disabled() {
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     app.mount(|| view! { <DeadButton /> }).expect("mount");
 
     let snapshot = app.presentation().expect("snapshot");
@@ -845,7 +845,7 @@ fn DynamicStyles() -> MountResult<MountPlan> {
 
 #[test]
 fn typed_dynamic_styles_travel_through_the_snapshot_and_update_in_place() {
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     app.mount(|| view! { <DynamicStyles /> }).expect("mount");
 
     let before = app.presentation().expect("snapshot");
@@ -914,7 +914,7 @@ fn ThemeProbe(
 fn appearance_is_committed_state_and_only_theme_memos_recompute() {
     let themed = Rc::new(Cell::new(0));
     let plain = Rc::new(Cell::new(0));
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     app.open_window("main", {
         let themed = themed.clone();
         let plain = plain.clone();
@@ -982,7 +982,7 @@ fn the_demo_theme_toggle_keeps_focus_caret_and_selection() {
 
 #[test]
 fn class_literals_become_typed_declarations() {
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     app.mount(|| view! { <button class="px-3 py-2 flex-row bg-accent rounded-md">"Add"</button> })
         .expect("mount");
 
@@ -1035,7 +1035,7 @@ fn class_literals_become_typed_declarations() {
 
 #[test]
 fn layout_class_literals_become_typed_declarations() {
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     app.mount(|| {
         view! {
             <view
@@ -1211,7 +1211,7 @@ fn typed_semantics_follow_bound_states_and_leave_attrs_empty() {
     use zenui::presentation::SnapshotState;
     use zenui::style::vocabulary::Role;
 
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     app.mount(|| view! { <TypedSemanticProbe /> })
         .expect("mount");
     let first = app.presentation_update().expect("initial publication");
@@ -1291,7 +1291,7 @@ fn a_typed_dynamic_role_round_trips_through_the_snapshot() {
     use zenui::presentation::SnapshotState;
     use zenui::style::vocabulary::Role;
 
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     app.mount(|| view! { <DynamicRoleProbe /> }).expect("mount");
     let before = app.presentation().expect("initial snapshot");
     let button = before.find_label("dynamic-role").expect("button");
@@ -1315,7 +1315,7 @@ fn raw_semantic_attributes_are_rejected_at_mount() {
     use zenui::style::vocabulary::AttrKey;
     use zenui::view::{attr, element, semantic_state, semantic_text};
 
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     let error = app
         .mount(|| {
             Ok(MountPlan::new(vec![element(
@@ -1365,7 +1365,7 @@ fn raw_semantic_attributes_are_rejected_at_mount() {
 fn the_six_intrinsics_keep_their_data_attributes_and_semantics() {
     use zenui::presentation::SnapshotState;
 
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     app.mount(|| {
         view! {
             <view id="root" label="root">

@@ -64,7 +64,7 @@ impl WakeProbe {
 #[test]
 fn a_worker_result_wakes_from_its_worker_thread_and_delivers_once() {
     let main_thread = std::thread::current().id();
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     let probe = WakeProbe::install_tracking(&mut app, Some(main_thread));
 
     let task = app.spawn_task(app.task_scope(), |_| 42).expect("spawn");
@@ -94,7 +94,7 @@ fn a_worker_result_wakes_from_its_worker_thread_and_delivers_once() {
 
 #[test]
 fn the_runtime_does_not_coalesce_wakes() {
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     let probe = WakeProbe::install(&mut app);
 
     let first = app.spawn_task(app.task_scope(), |_| 1).expect("first");
@@ -139,7 +139,7 @@ fn BlockedTask(
 fn closing_the_activation_prevents_stale_wakes_and_delivery() {
     let release = Arc::new(Barrier::new(2));
     let delivered = Rc::new(Cell::new(0));
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     let probe = WakeProbe::install(&mut app);
 
     let window = app
@@ -194,7 +194,7 @@ fn a_panicking_wake_callback_does_not_lose_the_result() {
     let (wake_tx, wake_rx) = mpsc::channel();
     let delivered = Rc::new(Cell::new(String::new()));
 
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     app.set_wake_callback(move || {
         let _ = wake_tx.send(());
         panic!("wake callback panicked");
@@ -223,7 +223,7 @@ fn a_panicking_wake_callback_does_not_lose_the_result() {
 
 #[test]
 fn a_panicking_worker_does_not_wake_and_reports_panicked() {
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     let probe = WakeProbe::install(&mut app);
 
     let task = app

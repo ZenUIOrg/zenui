@@ -43,7 +43,7 @@ fn press_enter(runtime: &mut Runtime, node: NodeId) {
 fn the_input_publishes_search_semantics_and_an_uncontrolled_clear_path() {
     let log = Rc::new(RefCell::new(Vec::<String>::new()));
     let searches = Rc::new(Cell::new(0_u32));
-    let mut runtime = Runtime::new();
+    let mut runtime = Runtime::with_clock(FakeClock::new());
     let kept_log = Rc::clone(&log);
     let kept_searches = Rc::clone(&searches);
     runtime
@@ -137,7 +137,7 @@ fn ControlledSearch(log: Rc<RefCell<Vec<String>>>) -> MountResult<MountPlan> {
 #[test]
 fn a_controlled_clear_is_only_a_proposal_and_follows_the_external_authority() {
     let log = Rc::new(RefCell::new(Vec::<String>::new()));
-    let mut runtime = Runtime::new();
+    let mut runtime = Runtime::with_clock(FakeClock::new());
     let kept = Rc::clone(&log);
     runtime
         .mount(move || view! { <ControlledSearch log={kept} /> })
@@ -172,7 +172,7 @@ fn disabled_read_only_and_blank_labels_never_mount_a_clear_action() {
         SearchInputOptions::new().disabled(true),
         SearchInputOptions::new().read_only(true),
     ] {
-        let mut runtime = Runtime::new();
+        let mut runtime = Runtime::with_clock(FakeClock::new());
         runtime
             .mount(move || {
                 view! {
@@ -192,7 +192,7 @@ fn disabled_read_only_and_blank_labels_never_mount_a_clear_action() {
         );
     }
 
-    let mut runtime = Runtime::new();
+    let mut runtime = Runtime::with_clock(FakeClock::new());
     let error = runtime
         .mount(|| {
             view! {

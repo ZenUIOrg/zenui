@@ -100,7 +100,7 @@ fn press(runtime: &mut Runtime, key: Key) {
 fn mount(range: DateRangeValue, options: DateRangePickerOptions) -> (Runtime, Log) {
     let log: Log = Rc::new(RefCell::new(Vec::new()));
     let capture = Rc::clone(&log);
-    let mut runtime = Runtime::new();
+    let mut runtime = Runtime::with_clock(FakeClock::new());
     runtime
         .mount(move || {
             view! {

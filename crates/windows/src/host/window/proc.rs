@@ -85,6 +85,8 @@ pub(super) unsafe fn after_dispatch(host: *mut Host) -> Result<bool, HostError> 
         // 安全：派发已返回，重新借出宿主同步窗口并读取处理结果。
         let host = unsafe { &mut *host };
         host.sync_windows()?;
+        // 每条消息派发后同步唯一截止唤醒；计划未变时不会重置 OS 定时器。
+        host.sync_deadline_timer()?;
         if std::mem::take(&mut host.focus_after_sync) {
             host.focus_native_focused_window()?;
         }

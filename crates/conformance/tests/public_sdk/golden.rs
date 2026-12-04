@@ -102,7 +102,7 @@ fn record_trace_step(out: &mut String, name: &str, runtime: &Runtime) {
 }
 
 fn trace() -> String {
-    let mut runtime = Runtime::new();
+    let mut runtime = Runtime::with_clock(FakeClock::new());
     runtime
         .mount(|| view! { <GoldenTodo /> })
         .expect("mount the golden scenario");

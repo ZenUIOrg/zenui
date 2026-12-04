@@ -10,7 +10,7 @@ use std::collections::HashMap;
 use std::rc::Rc;
 use std::time::Duration;
 
-use zenui_behavior::kernel::{BehaviorHost, BehaviorKey, Command, HostClock};
+use zenui_behavior::kernel::{BehaviorHost, BehaviorKey, Command, RuntimeClock};
 use zenui_behavior::roving::{
     RovingAxis, RovingBehavior, RovingConfig, RovingEvent, RovingItem, RovingState,
 };
@@ -78,7 +78,7 @@ pub(crate) struct ListboxInner {
     pub(crate) view: Signal<ListboxView>,
     snapshot: RefCell<ListboxView>,
     model: RefCell<SelectionModel<String>>,
-    host: RefCell<BehaviorHost<Command<usize>, HostClock>>,
+    host: RefCell<BehaviorHost<Command<usize>, RuntimeClock>>,
     key: BehaviorKey<RovingBehavior<usize>>,
     pub(crate) options: Vec<OptionSlot>,
     pub(crate) render: Vec<RenderEntry>,
@@ -202,7 +202,8 @@ pub(crate) fn mount(
         }),
     );
     let mut cx = mount_cx()?;
-    let mut host = BehaviorHost::mount(&mut cx, HostClock::new())?;
+    let clock = cx.clock()?;
+    let mut host = BehaviorHost::mount(&mut cx, clock)?;
     let key = host
         .start(behavior)
         .map_err(|_| MountError::Setup("listbox behavior host is stopped or exhausted"))?;

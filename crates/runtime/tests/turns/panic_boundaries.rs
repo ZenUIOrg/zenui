@@ -72,7 +72,7 @@ fn a_panicking_click_handler_leaves_the_event_slot_reusable() {
 
     let armed = Rc::new(Cell::new(true));
     let clicks = Rc::new(Cell::new(0));
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     app.mount({
         let armed = armed.clone();
         let clicks = clicks.clone();
@@ -139,7 +139,7 @@ fn a_panicking_memo_keeps_its_last_value_until_a_dependency_changes() {
     }
 
     let armed = Rc::new(Cell::new(false));
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     app.mount({
         let armed = armed.clone();
         move || view! { <Derived armed={armed} /> }
@@ -222,7 +222,7 @@ fn a_panicking_show_factory_keeps_the_old_branch_and_releases_the_owner() {
     }
 
     let armed = Rc::new(Cell::new(true));
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     app.mount({
         let armed = armed.clone();
         move || view! { <Switch armed={armed} /> }
@@ -279,7 +279,7 @@ fn a_panicking_for_factory_keeps_old_rows_and_releases_the_proposed_owner() {
     }
 
     let armed = Rc::new(Cell::new(true));
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     app.mount({
         let armed = armed.clone();
         move || view! { <Rows armed={armed} /> }
@@ -320,7 +320,7 @@ fn a_panicking_component_setup_releases_resources_and_mount_can_retry() {
         view! { <text>"calm"</text> }
     }
 
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     assert_eq!(
         panic_message(
             app.mount(|| view! { <Bomb /> })
@@ -358,7 +358,7 @@ fn a_memo_cycle_becomes_a_graph_cycle_binding_fault() {
         view! { <text>{a}</text> }
     }
 
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     app.mount(|| view! { <Cycle /> }).expect("mount");
     let report = app.refresh().expect("the cycle is a binding fault");
     assert!(
@@ -400,7 +400,7 @@ fn a_virgin_memo_panic_becomes_a_binding_fault_instead_of_a_mount_panic() {
         }
     }
 
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     app.mount(|| view! { <Host /> }).expect("mount");
 
     app.click_text("Toggle")
@@ -429,7 +429,7 @@ fn a_virgin_memo_panic_becomes_a_binding_fault_instead_of_a_mount_panic() {
 #[test]
 fn a_panicking_window_factory_is_typed_and_the_activation_can_retry() {
     let armed = Rc::new(Cell::new(true));
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     {
         let armed = armed.clone();
         app.declare_windows(move |catalog| {
@@ -470,7 +470,7 @@ fn a_panicking_window_factory_is_typed_and_the_activation_can_retry() {
 fn a_panicking_input_payload_drop_is_contained_and_the_runtime_stays_usable() {
     let armed = Rc::new(Cell::new(true));
     let inputs = Rc::new(Cell::new(0_u32));
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     {
         let armed = Rc::clone(&armed);
         let inputs = Rc::clone(&inputs);
@@ -522,7 +522,7 @@ fn a_panicking_input_payload_drop_is_contained_and_the_runtime_stays_usable() {
 fn a_panicking_change_payload_drop_is_contained_and_the_runtime_stays_usable() {
     let armed = Rc::new(Cell::new(true));
     let changes = Rc::new(Cell::new(0_u32));
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     {
         let armed = Rc::clone(&armed);
         let changes = Rc::clone(&changes);
@@ -578,7 +578,7 @@ fn a_panicking_change_payload_drop_is_contained_and_the_runtime_stays_usable() {
 fn a_panicking_command_payload_drop_is_contained_and_the_runtime_stays_usable() {
     let armed = Rc::new(Cell::new(true));
     let runs = Rc::new(Cell::new(0_u32));
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     let status = app
         .setup(|| signal(String::from("idle")))
         .expect("application setup");
@@ -641,7 +641,7 @@ fn a_panicking_command_payload_drop_is_contained_and_the_runtime_stays_usable() 
 fn a_panicking_app_command_payload_drop_is_contained_without_a_tree() {
     let armed = Rc::new(Cell::new(true));
     let runs = Rc::new(Cell::new(0_u32));
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     {
         let armed = Rc::clone(&armed);
         let runs = Rc::clone(&runs);
@@ -684,7 +684,7 @@ fn a_panicking_app_command_payload_drop_is_contained_without_a_tree() {
 fn a_panicking_drop_payload_drop_is_contained_and_the_window_stays_usable() {
     let armed = Rc::new(Cell::new(true));
     let drops = Rc::new(Cell::new(0_u32));
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     {
         let armed = Rc::clone(&armed);
         let drops = Rc::clone(&drops);
@@ -735,7 +735,7 @@ fn a_panicking_drop_payload_drop_is_contained_and_the_window_stays_usable() {
 fn a_panicking_close_payload_drop_is_contained_and_the_window_stays_open() {
     let armed = Rc::new(Cell::new(true));
     let runs = Rc::new(Cell::new(0_u32));
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     {
         let armed = Rc::clone(&armed);
         let runs = Rc::clone(&runs);

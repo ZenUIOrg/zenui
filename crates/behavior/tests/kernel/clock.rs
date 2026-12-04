@@ -248,6 +248,127 @@ fn timers_never_cross_instances_with_the_same_id() {
 }
 
 #[test]
+fn a_normal_fire_reports_a_timer_change_for_the_host_deadline() {
+    let (mut host, _key, clock) = armed_host();
+    clock.advance(Duration::from_millis(10));
+    let report = host.poll_timers().expect("poll");
+    assert_eq!(report.fired(), 1);
+    assert!(
+        report.timers_changed(),
+        "removing the fired timer changes the next deadline even without a replacement"
+    );
+    assert_eq!(host.next_timeout(), None);
+}
+
+#[test]
+fn a_frozen_ticket_is_stale_after_its_timer_is_cancelled() {
+    let (mut host, key, clock) = armed_host();
+    clock.advance(Duration::from_millis(10));
+    let tickets = host.due_timers().expect("freeze the due timer");
+    assert_eq!(tickets.len(), 1);
+
+    host.dispatch(&key, TickEvent::Cancel { id: 1 });
+    assert!(
+        host.fire_timer(tickets[0])
+            .expect("fire the stale ticket")
+            .is_none(),
+        "the cancelled timer's frozen identity never runs"
+    );
+    assert_eq!(host.state(&key), Some(&Vec::<&'static str>::new()));
+}
+
+#[test]
+fn a_frozen_ticket_is_stale_after_the_same_id_is_replaced() {
+    let (mut host, key, clock) = armed_host();
+    clock.advance(Duration::from_millis(10));
+    let stale = host.due_timers().expect("freeze the original timer");
+    assert_eq!(stale.len(), 1);
+
+    let replacement = host.dispatch(
+        &key,
+        TickEvent::Arm {
+            id: 1,
+            after_ms: 0,
+            label: "replacement",
+        },
+    );
+    assert!(replacement.timers_changed());
+    assert!(
+        host.fire_timer(stale[0])
+            .expect("fire the stale ticket")
+            .is_none(),
+        "a replacement with the same timer id invalidates the frozen identity"
+    );
+
+    let fresh = host.due_timers().expect("freeze the replacement");
+    assert_eq!(fresh.len(), 1);
+    let fired = host
+        .fire_timer(fresh[0])
+        .expect("fire the replacement")
+        .expect("the replacement is live");
+    assert!(fired.timers_changed(), "the fired timer is removed");
+    assert_eq!(host.state(&key), Some(&vec!["replacement"]));
+}
+
+#[test]
+fn a_frozen_ticket_is_stale_after_its_instance_stops() {
+    let (mut host, key, clock) = armed_host();
+    clock.advance(Duration::from_millis(10));
+    let tickets = host.due_timers().expect("freeze the due timer");
+
+    assert!(host.stop(&key));
+    assert!(
+        host.fire_timer(tickets[0])
+            .expect("fire the stale ticket")
+            .is_none(),
+        "an event cannot run after its instance stopped"
+    );
+    assert_eq!(host.state(&key), None);
+}
+
+#[test]
+fn dispatch_reports_timer_changes_only_when_the_timer_set_changed() {
+    let (mut host, key, _clock) = armed_host();
+    let armed = host.dispatch(
+        &key,
+        TickEvent::Arm {
+            id: 2,
+            after_ms: 5,
+            label: "second",
+        },
+    );
+    assert!(
+        armed.timers_changed(),
+        "arming a timer changes the deadline"
+    );
+
+    let cancelled = host.dispatch(&key, TickEvent::Cancel { id: 1 });
+    assert!(
+        cancelled.timers_changed(),
+        "cancelling a timer changes the deadline"
+    );
+
+    let missing = host.dispatch(&key, TickEvent::Cancel { id: 99 });
+    assert!(
+        !missing.timers_changed(),
+        "cancelling an absent timer changes no deadline"
+    );
+
+    let replaced = host.dispatch(
+        &key,
+        TickEvent::Arm {
+            id: 2,
+            after_ms: 5,
+            label: "second",
+        },
+    );
+    assert!(
+        replaced.timers_changed(),
+        "re-arming the same id replaces its entry, so the deadline is recomputed"
+    );
+}
+
+#[test]
 fn the_default_host_clock_drives_zero_delay_timers() {
     let mut host = BehaviorHost::<TestCommand, HostClock>::new(HostClock::new());
     let key = host.start(Ticker).expect("start");

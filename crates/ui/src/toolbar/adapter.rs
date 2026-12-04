@@ -9,7 +9,7 @@
 use std::cell::RefCell;
 use std::rc::Rc;
 
-use zenui_behavior::kernel::{BehaviorHost, BehaviorKey, Command, HostClock};
+use zenui_behavior::kernel::{BehaviorHost, BehaviorKey, Command, RuntimeClock};
 use zenui_behavior::roving::{RovingAxis, RovingBehavior, RovingConfig, RovingItem};
 use zenui_runtime::{
     ElementRef, Key, KeyEvent, MountError, MountPlan, MountResult, Read, RovingMemory, Signal,
@@ -33,7 +33,7 @@ use crate::action::{
 
 /// 工具栏 roving 组的共享适配槽。
 pub(crate) struct ToolbarAdapter {
-    host: BehaviorHost<Command<ElementRef>, HostClock>,
+    host: BehaviorHost<Command<ElementRef>, RuntimeClock>,
     key: BehaviorKey<RovingBehavior<ElementRef>>,
     tab_stops: Vec<Signal<bool>>,
 }
@@ -45,7 +45,8 @@ impl ToolbarAdapter {
         items: Vec<RovingItem<ElementRef>>,
     ) -> Result<MountedAdapter, MountError> {
         let mut cx = mount_cx()?;
-        let mut host = BehaviorHost::mount(&mut cx, HostClock::new())?;
+        let clock = cx.clock()?;
+        let mut host = BehaviorHost::mount(&mut cx, clock)?;
         let key = host
             .start(RovingBehavior::new(config, items))
             .map_err(|_| MountError::Setup("toolbar behavior host is stopped or exhausted"))?;

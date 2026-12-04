@@ -15,7 +15,7 @@ use std::fmt;
 use std::rc::Rc;
 use std::sync::LazyLock;
 
-use zenui_behavior::kernel::{BehaviorHost, BehaviorKey, Command, HostClock};
+use zenui_behavior::kernel::{BehaviorHost, BehaviorKey, Command, RuntimeClock};
 use zenui_behavior::pressable::{ActivationKey, Pressable, PressableEvent};
 use zenui_runtime::{
     ElementRef, KeyEvent, Memo, MountError, MountResult, MouseButton, Once, PointerEvent,
@@ -506,7 +506,7 @@ type ActionSlot = Rc<RefCell<PressableAdapter>>;
 
 /// 把视图事件喂给 `Pressable` 并落地命令。
 struct PressableAdapter {
-    host: BehaviorHost<Command<ElementRef>, HostClock>,
+    host: BehaviorHost<Command<ElementRef>, RuntimeClock>,
     key: BehaviorKey<Pressable<ElementRef>>,
     activate: Rc<dyn Fn()>,
     disabled: Memo<bool>,
@@ -627,7 +627,8 @@ fn mount_adapter(
     target: ElementRef,
 ) -> MountResult<(ElementRef, ActionSlot, Memo<bool>)> {
     let mut cx = mount_cx()?;
-    let mut host = BehaviorHost::mount(&mut cx, HostClock::new())?;
+    let clock = cx.clock()?;
+    let mut host = BehaviorHost::mount(&mut cx, clock)?;
     let key = host
         .start(Pressable::new(target))
         .map_err(|_| MountError::Setup("pressable behavior host is stopped or exhausted"))?;

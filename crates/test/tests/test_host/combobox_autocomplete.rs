@@ -1473,7 +1473,7 @@ fn placement_flips_above_an_input_near_the_bottom_edge() {
 
 #[test]
 fn mount_validation_rejects_empty_labels_duplicate_keys_and_multiple_selection() {
-    let mut runtime = Runtime::new();
+    let mut runtime = Runtime::with_clock(FakeClock::new());
     let empty_label = runtime.mount(|| {
         view! {
             <Combobox
@@ -1490,7 +1490,7 @@ fn mount_validation_rejects_empty_labels_duplicate_keys_and_multiple_selection()
     });
     assert!(empty_label.is_err(), "an empty label is rejected");
 
-    let mut runtime = Runtime::new();
+    let mut runtime = Runtime::with_clock(FakeClock::new());
     let duplicate = runtime.mount(|| {
         view! {
             <Combobox
@@ -1510,7 +1510,7 @@ fn mount_validation_rejects_empty_labels_duplicate_keys_and_multiple_selection()
     });
     assert!(duplicate.is_err(), "duplicate keys are rejected");
 
-    let mut runtime = Runtime::new();
+    let mut runtime = Runtime::with_clock(FakeClock::new());
     let multiple = runtime.mount(|| {
         view! {
             <Combobox

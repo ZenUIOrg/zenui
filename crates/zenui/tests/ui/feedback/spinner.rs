@@ -9,7 +9,7 @@ use super::support::{animation, element, snapshot, style};
 
 #[test]
 fn a_labelled_spinner_is_a_named_progressbar_icon() {
-    let mut runtime = Runtime::new();
+    let mut runtime = Runtime::with_clock(FakeClock::new());
     runtime
         .mount(|| {
             view! {
@@ -41,7 +41,7 @@ fn a_labelled_spinner_is_a_named_progressbar_icon() {
 
 #[test]
 fn a_decorative_spinner_has_no_name_or_role() {
-    let mut runtime = Runtime::new();
+    let mut runtime = Runtime::with_clock(FakeClock::new());
     runtime
         .mount(|| {
             view! {
@@ -62,7 +62,7 @@ fn a_decorative_spinner_has_no_name_or_role() {
 
 #[test]
 fn sizes_and_tones_map_to_theme_tokens() {
-    let mut runtime = Runtime::new();
+    let mut runtime = Runtime::with_clock(FakeClock::new());
     runtime
         .mount(|| {
             view! {
@@ -110,7 +110,7 @@ fn sizes_and_tones_map_to_theme_tokens() {
 
 #[test]
 fn a_non_decorative_spinner_requires_a_name() {
-    let mut runtime = Runtime::new();
+    let mut runtime = Runtime::with_clock(FakeClock::new());
     let error = runtime
         .mount(|| {
             view! {

@@ -587,7 +587,7 @@ fn a_disabled_listbox_rejects_pointer_and_keyboard_selection() {
 
 #[test]
 fn single_select_rejects_multiple_initial_keys_at_mount() {
-    let mut runtime = Runtime::new();
+    let mut runtime = Runtime::with_clock(FakeClock::new());
     let result = runtime.mount(|| {
         view! {
             <Listbox
@@ -1531,7 +1531,7 @@ fn a_controlled_value_only_commits_when_accepted() {
 
 #[test]
 fn duplicate_and_empty_option_keys_are_rejected_at_mount() {
-    let mut runtime = Runtime::new();
+    let mut runtime = Runtime::with_clock(FakeClock::new());
     let duplicate = runtime.mount(|| {
         view! {
             <Listbox
@@ -1548,7 +1548,7 @@ fn duplicate_and_empty_option_keys_are_rejected_at_mount() {
     });
     assert!(duplicate.is_err(), "duplicate keys are rejected");
 
-    let mut runtime = Runtime::new();
+    let mut runtime = Runtime::with_clock(FakeClock::new());
     let empty = runtime.mount(|| {
         view! {
             <Listbox

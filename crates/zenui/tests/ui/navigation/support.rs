@@ -11,15 +11,9 @@ pub(super) fn hit(node: NodeId) -> HitPath {
     HitPath::new(vec![HitLevel::new(node, RECT)])
 }
 
-pub(super) fn pointer(
-    kind: PointerEventKind,
-    id: u32,
-    time: u64,
-    path: Option<HitPath>,
-) -> PointerInput {
-    let mut input = PointerInput::new(kind, id, PointerType::Mouse, Point::new(10.0, 10.0))
-        .with_time(std::time::Duration::from_millis(time))
-        .with_hit_path(path);
+pub(super) fn pointer(kind: PointerEventKind, id: u32, path: Option<HitPath>) -> PointerInput {
+    let mut input =
+        PointerInput::new(kind, id, PointerType::Mouse, Point::new(10.0, 10.0)).with_hit_path(path);
     if matches!(kind, PointerEventKind::Down | PointerEventKind::Up) {
         input = input.with_button(Some(MouseButton::Primary)).with_buttons(
             if kind == PointerEventKind::Down {
@@ -38,8 +32,11 @@ pub(super) fn mouse(
     path: Option<HitPath>,
     time: u64,
 ) {
+    if let Some(clock) = runtime.fake_clock() {
+        clock.set(std::time::Duration::from_millis(time));
+    }
     runtime
-        .dispatch_pointer(pointer(kind, 1, time, path))
+        .dispatch_pointer(pointer(kind, 1, path))
         .expect("pointer turn");
 }
 

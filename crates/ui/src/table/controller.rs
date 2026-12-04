@@ -14,7 +14,7 @@ use std::collections::HashMap;
 use std::rc::Rc;
 use std::time::Duration;
 
-use zenui_behavior::kernel::{BehaviorHost, BehaviorKey, Command, HostClock};
+use zenui_behavior::kernel::{BehaviorHost, BehaviorKey, Command, RuntimeClock};
 use zenui_behavior::roving::{RovingAxis, RovingBehavior, RovingConfig, RovingEvent, RovingItem};
 use zenui_behavior::selection::{
     SelectionEvent, SelectionItem, SelectionMode, SelectionModel, SelectionMove, SelectionOutcome,
@@ -75,7 +75,7 @@ pub(crate) struct TableInner {
     pub(crate) view: Signal<TableView>,
     snapshot: RefCell<TableView>,
     model: RefCell<SelectionModel<TableRowKey>>,
-    host: RefCell<BehaviorHost<Command<TableRowKey>, HostClock>>,
+    host: RefCell<BehaviorHost<Command<TableRowKey>, RuntimeClock>>,
     key: BehaviorKey<RovingBehavior<TableRowKey>>,
     pub(crate) store: TableStore,
     info: RefCell<Vec<RowInfo>>,
@@ -219,7 +219,8 @@ pub(crate) fn mount(
             .map(|row| RovingItem::with_disabled(row.key, row.label.clone(), row.disabled)),
     );
     let mut cx = mount_cx()?;
-    let mut host = BehaviorHost::mount(&mut cx, HostClock::new())?;
+    let clock = cx.clock()?;
+    let mut host = BehaviorHost::mount(&mut cx, clock)?;
     let key = host
         .start(behavior)
         .map_err(|_| MountError::Setup("table behavior host is stopped or exhausted"))?;

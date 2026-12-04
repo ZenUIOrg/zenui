@@ -12,7 +12,7 @@ fn path(value: &str) -> PathBuf {
 }
 
 fn drop_host() -> (Runtime, WindowCtx) {
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     app.declare_windows(|catalog| {
         catalog.window(WindowSpec::new("main").primary(), |window| {
             window
@@ -38,7 +38,7 @@ fn drop_handlers_register_once_during_the_window_factory_only() {
     let duplicate_factory = duplicate.clone();
     let late_factory = late.clone();
 
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     app.declare_windows(move |catalog| {
         catalog.window(WindowSpec::new("main").primary(), move |window| {
             window.on_drop(|_| {}).expect("register the first handler");
@@ -83,7 +83,7 @@ fn drop_files_delivers_one_ordered_event_and_runs_in_the_event_phase() {
     let done = Rc::new(RefCell::new(None));
     let done_factory = done.clone();
 
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     let (status, finished) = app
         .setup(|| (signal(String::new()), signal(String::new())))
         .expect("create the app signals");
@@ -167,7 +167,7 @@ fn drop_files_delivers_one_ordered_event_and_runs_in_the_event_phase() {
 fn drop_files_rejects_foreign_closed_hidden_suspended_empty_and_unhandled_targets() {
     let (mut app, main) = drop_host();
 
-    let mut foreign = Runtime::new();
+    let mut foreign = Runtime::with_clock(FakeClock::new());
     foreign
         .declare_windows(|catalog| {
             catalog.window(WindowSpec::new("foreign").primary(), |_window| {
@@ -211,7 +211,7 @@ fn drop_files_rejects_foreign_closed_hidden_suspended_empty_and_unhandled_target
 fn drop_files_rejects_suspended_windows_before_the_handler() {
     let runs = Rc::new(RefCell::new(0));
     let runs_factory = runs.clone();
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     app.declare_windows(move |catalog| {
         catalog.window(
             WindowSpec::new("main")
@@ -274,7 +274,7 @@ fn a_panicking_drop_handler_is_contained_and_the_runtime_stays_usable() {
     let events = Rc::new(RefCell::new(Vec::new()));
     let panicked_factory = panicked.clone();
     let events_factory = events.clone();
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     app.declare_windows(move |catalog| {
         catalog.window(WindowSpec::new("main").primary(), move |window| {
             let panicked = panicked_factory.clone();
@@ -310,7 +310,7 @@ fn a_panicking_drop_handler_is_contained_and_the_runtime_stays_usable() {
 fn a_drop_handler_error_enters_the_turn_report() {
     let events = Rc::new(RefCell::new(Vec::new()));
     let events_factory = events.clone();
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     app.declare_windows(move |catalog| {
         catalog.window(WindowSpec::new("main").primary(), move |window| {
             let events = events_factory.clone();
@@ -345,7 +345,7 @@ fn a_drop_handler_error_enters_the_turn_report() {
 fn closing_removes_the_drop_handler_and_reopening_requires_a_new_one() {
     let events = Rc::new(RefCell::new(Vec::new()));
     let events_factory = events.clone();
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     app.declare_windows(move |catalog| {
         catalog.window(WindowSpec::new("main").primary(), move |window| {
             let events = events_factory.clone();
@@ -382,7 +382,7 @@ fn closing_removes_the_drop_handler_and_reopening_requires_a_new_one() {
 /// 拖放 turn 的已提交帧判定：没有可见变化时报告不置位。
 #[test]
 fn a_drop_without_a_visible_change_reports_no_change() {
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     let (status,) = app
         .setup(|| (signal(String::from("idle")),))
         .expect("create the status signal");
@@ -421,7 +421,7 @@ fn a_drop_without_a_visible_change_reports_no_change() {
 /// reveal 都来自已提交影子，处理器没有写入。
 #[test]
 fn a_drop_publishes_a_kept_deferred_write_from_the_committed_shadow() {
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     let armed = Rc::new(Cell::new(false));
     let armed_memo = armed.clone();
     let (status, lazy) = app
@@ -506,7 +506,7 @@ fn a_drop_publishes_a_kept_deferred_write_from_the_committed_shadow() {
 /// Memo 阶段故障，收尾在值阶段之前失败，已提交帧不变，报告保持沉默。
 #[test]
 fn a_drop_after_a_failed_edit_keeps_the_committed_frame_and_reports_no_change() {
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     let (draft, generation, probe) = app
         .setup(|| {
             let draft = signal(String::from("alpha"));
@@ -611,7 +611,7 @@ fn a_drop_after_a_failed_edit_keeps_the_committed_frame_and_reports_no_change() 
 /// 已提交影子，caret/composition 不置位。
 #[test]
 fn a_drop_that_moves_focus_reports_the_committed_focus_reveal() {
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     let (disabled, is_disabled) = app
         .setup(|| {
             let disabled = signal(false);
@@ -672,7 +672,7 @@ fn a_drop_that_moves_focus_reports_the_committed_focus_reveal() {
 /// 收尾在值阶段之前失败的拖放不发布帧，也不从本地状态报告 reveal。
 #[test]
 fn a_failing_drop_finalize_publishes_and_reveals_nothing() {
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     let (disabled, poison, probe, is_disabled) = app
         .setup(|| {
             let disabled = signal(false);

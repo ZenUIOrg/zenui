@@ -5,13 +5,14 @@
 use std::sync::atomic::AtomicBool;
 use std::sync::mpsc::{TryRecvError, channel};
 use std::thread::JoinHandle;
+use std::time::Duration;
 
 use crate::file_dialog::{
     FileDialogError, FileDialogOutcome, FileDialogRequestError, PendingFileDialog,
 };
 use crate::task::{
-    Continuation, DeliveryReport, DeliveryStep, Task, TaskError, TaskKind, TaskOwner, TaskRecord,
-    TaskScope, TaskStart, TaskStatus, TaskToken,
+    Continuation, DeliveryReport, DeliveryStep, ScheduledJob, Task, TaskError, TaskKind, TaskOwner,
+    TaskRecord, TaskScope, TaskStart, TaskStartWithJob, TaskStatus, TaskToken, spawn_worker,
 };
 
 use super::*;
@@ -43,9 +44,53 @@ impl State {
                 receiver: Some(receiver),
                 completion: None,
                 continuation: None,
+                deadline: None,
+                job: None,
             },
         );
         Ok(TaskStart { id, sender, token })
+    }
+
+    /// 登记延迟任务；延迟从当前 turn 的固定时钟读数起算。
+    ///
+    /// 等待期间没有 worker、channel 或 sleep 线程。零延迟同样只在下一次 tick
+    /// 到期，不在登记调用内联执行。
+    pub(crate) fn schedule_task(
+        &mut self,
+        owner: TaskOwner,
+        after: Duration,
+        job: ScheduledJob,
+    ) -> Result<u32, TaskError> {
+        if matches!(self.phase, Phase::Binding | Phase::Memo) {
+            return Err(TaskError::Context {
+                operation: "TaskScope::spawn_after",
+                phase: self.phase,
+            });
+        }
+        if !self.task_target_live(owner) {
+            return Err(TaskError::TargetClosed);
+        }
+        let deadline = self.runtime_now().saturating_add(after);
+        let id = self.next_task;
+        self.next_task += 1;
+        self.tasks.insert(
+            id,
+            TaskRecord {
+                owner,
+                kind: TaskKind::Worker,
+                origin: self.current_owner,
+                status: TaskStatus::Scheduled,
+                token: Arc::new(AtomicBool::new(false)),
+                worker: None,
+                receiver: None,
+                completion: None,
+                continuation: None,
+                deadline: Some(deadline),
+                job: Some(job),
+            },
+        );
+        self.bump_deadline_revision();
+        Ok(id)
     }
 
     /// 创建一个由宿主服务完成的任务；没有 worker channel，因此不会被当成
@@ -78,6 +123,8 @@ impl State {
                 receiver: None,
                 completion: None,
                 continuation: None,
+                deadline: None,
+                job: None,
             },
         );
         Ok(id)
@@ -170,7 +217,12 @@ impl State {
         if !self.task_target_live(owner) {
             return Err(TaskError::TargetClosed);
         }
-        if registered || !matches!(status, TaskStatus::Running | TaskStatus::Completed) {
+        if registered
+            || !matches!(
+                status,
+                TaskStatus::Scheduled | TaskStatus::Running | TaskStatus::Completed
+            )
+        {
             return Err(TaskError::AlreadySettled);
         }
         self.tasks
@@ -180,26 +232,127 @@ impl State {
         Ok(())
     }
 
+    /// 取消一个任务；取消可重复调用，已交付任务不撤销业务结果。
+    pub(crate) fn cancel_task(&mut self, id: u32) -> Result<(), TaskError> {
+        let Some(status) = self.tasks.get(&id).map(|record| record.status) else {
+            return Err(TaskError::AlreadySettled);
+        };
+        match status {
+            TaskStatus::Scheduled | TaskStatus::Running | TaskStatus::Completed => {
+                let (job, continuation, completion) = {
+                    let record = self.tasks.get_mut(&id).expect("the task is registered");
+                    // 等待中的延迟任务没有 worker；运行中的 worker 只能观察
+                    // 令牌提前结束，不强制终止线程。取消值在借用之外析构。
+                    record.status = TaskStatus::Cancelled;
+                    record.token.store(true, Ordering::SeqCst);
+                    record.deadline = None;
+                    let job = record.job.take();
+                    let continuation = record.continuation.take();
+                    // 已完成但尚未交付：取消阻止交付，结果在这里退役。
+                    let completion = record.completion.take();
+                    if completion.is_some() {
+                        record.receiver = None;
+                    }
+                    (job, continuation, completion)
+                };
+                self.defer_value_drop(job.map(|job| Box::new(job) as Box<dyn Any>));
+                self.defer_value_drop(continuation);
+                self.defer_value_drop(completion);
+                self.bump_deadline_revision();
+                Ok(())
+            }
+            // 已经交付的业务结果不撤销；重复取消是幂等成功。
+            TaskStatus::Delivered
+            | TaskStatus::Cancelled
+            | TaskStatus::Stale
+            | TaskStatus::Panicked => Ok(()),
+        }
+    }
+
+    /// 取消全部任务；quit 在释放应用 owner 之前调用。
+    pub(crate) fn cancel_all_tasks(&mut self) {
+        let ids: Vec<u32> = self.tasks.keys().copied().collect();
+        for id in ids {
+            let _ = self.cancel_task(id);
+        }
+        self.pending_file_dialogs.clear();
+    }
+
+    /// 该任务当前是否参与延迟启动排序。
+    pub(crate) fn scheduled_task_timeout_at(&self, now: Duration) -> Option<Duration> {
+        self.tasks
+            .values()
+            .filter(|record| {
+                record.status == TaskStatus::Scheduled
+                    && self.task_target_live(record.owner)
+                    && record.deadline.is_some()
+            })
+            .filter_map(|record| record.deadline.map(|deadline| deadline.saturating_sub(now)))
+            .min()
+    }
+
+    /// 取下一个已经到期的延迟任务；启动前重验所有权、状态与截止。
+    ///
+    /// 返回 `None` 表示任务在 prepare 之后被取消、关闭或替换；它不再是本轮
+    /// 有效工作。成功时任务进入 `Running` 并保留 channel，worker 在 State
+    /// 借用之外启动。
+    pub(crate) fn take_scheduled_task(
+        &mut self,
+        id: u32,
+        now: Duration,
+    ) -> Option<TaskStartWithJob> {
+        let owner = self.tasks.get(&id)?.owner;
+        if !self.task_target_live(owner) {
+            return None;
+        }
+        let record = self.tasks.get_mut(&id)?;
+        if record.status != TaskStatus::Scheduled
+            || !record.deadline.is_some_and(|deadline| deadline <= now)
+        {
+            return None;
+        }
+        let job = record.job.take()?;
+        record.deadline = None;
+        record.status = TaskStatus::Running;
+        let (sender, receiver) = channel();
+        record.receiver = Some(receiver);
+        let token = Arc::clone(&record.token);
+        Some(TaskStartWithJob {
+            id,
+            sender,
+            token,
+            job,
+        })
+    }
+
     /// 失败的窗口计划会取消在它 setup 子树中启动的所有任务，包括 app 所有权任务。
     pub(crate) fn cancel_tasks_started_under(&mut self, ancestor: u32) {
         let ids: Vec<u32> = self.tasks.keys().copied().collect();
         let mut continuations: Vec<Option<Continuation>> = Vec::new();
+        let mut jobs: Vec<Option<ScheduledJob>> = Vec::new();
         for id in ids {
             let cancel = self.tasks.get(&id).is_some_and(|record| {
-                matches!(record.status, TaskStatus::Running | TaskStatus::Completed)
-                    && record
-                        .origin
-                        .is_some_and(|origin| self.owner_is_within(origin, ancestor))
+                matches!(
+                    record.status,
+                    TaskStatus::Scheduled | TaskStatus::Running | TaskStatus::Completed
+                ) && record
+                    .origin
+                    .is_some_and(|origin| self.owner_is_within(origin, ancestor))
             });
             if cancel {
                 let record = self.tasks.get_mut(&id).expect("task is registered");
                 record.status = TaskStatus::Cancelled;
                 record.token.store(true, Ordering::SeqCst);
+                record.deadline = None;
                 continuations.push(record.continuation.take());
+                jobs.push(record.job.take());
             }
         }
         for continuation in continuations {
             self.defer_value_drop(continuation);
+        }
+        for job in jobs {
+            self.defer_value_drop(job.map(|job| Box::new(job) as Box<dyn Any>));
         }
         let pending = std::mem::take(&mut self.pending_file_dialogs);
         let tasks = &self.tasks;
@@ -215,8 +368,12 @@ impl State {
 
     pub(crate) fn cancel_window_tasks(&mut self, key: &'static str, activation: u32) {
         let mut continuations: Vec<Option<Continuation>> = Vec::new();
+        let mut jobs: Vec<Option<ScheduledJob>> = Vec::new();
         for record in self.tasks.values_mut() {
-            if !matches!(record.status, TaskStatus::Running | TaskStatus::Completed) {
+            if !matches!(
+                record.status,
+                TaskStatus::Scheduled | TaskStatus::Running | TaskStatus::Completed
+            ) {
                 continue;
             }
             if let TaskOwner::Window(window) = record.owner
@@ -225,13 +382,18 @@ impl State {
             {
                 record.status = TaskStatus::Cancelled;
                 record.token.store(true, Ordering::SeqCst);
+                record.deadline = None;
                 continuations.push(record.continuation.take());
+                jobs.push(record.job.take());
             }
         }
-        // continuation 捕获用户值；析构必须发生在 State 借用之外，单条
-        // panic 不能穿过 close_window/quit。
+        // continuation 与 job 捕获用户值；析构必须发生在 State 借用之外，
+        // 单条 panic 不能穿过 close_window/quit。
         for continuation in continuations {
             self.defer_value_drop(continuation);
+        }
+        for job in jobs {
+            self.defer_value_drop(job.map(|job| Box::new(job) as Box<dyn Any>));
         }
         let pending = std::mem::take(&mut self.pending_file_dialogs);
         let mut kept = Vec::with_capacity(pending.len());
@@ -246,7 +408,7 @@ impl State {
         self.pending_file_dialogs = kept;
     }
 
-    fn task_target_live(&self, owner: TaskOwner) -> bool {
+    pub(crate) fn task_target_live(&self, owner: TaskOwner) -> bool {
         match owner {
             TaskOwner::App => true,
             TaskOwner::Window(window) => {
@@ -445,6 +607,20 @@ impl Runtime {
         *slot = Some(Arc::new(callback));
     }
 
+    /// 设置调度修订号变化时的宿主通知回调。
+    ///
+    /// 回调在 runtime 处理内部、持有状态借用时调用；必须线程安全，且不能
+    /// 访问本 runtime。它只应让宿主重新核对 [`Runtime::next_timeout`] 并
+    /// 重新安排唯一截止唤醒；它不交付 worker 结果，也不消费 worker 唤醒的
+    /// 合并标志。回调 panic 被捕获，不影响产生调度的 turn。
+    pub fn set_schedule_wake_callback(&mut self, callback: impl Fn() + Send + Sync + 'static) {
+        let slot = Arc::clone(&self.state.borrow().schedule_wake_callback);
+        let mut slot = slot
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        *slot = Some(Arc::new(callback));
+    }
+
     /// 任务当前的生命周期状态。
     ///
     /// 句柄属于另一个 Runtime 或任务记录已被回收时返回 `None`；查询不改变
@@ -468,6 +644,79 @@ impl Runtime {
             return Err(TaskError::WrongRuntime);
         }
         crate::context::install(&state, || scope.spawn(job))
+    }
+
+    /// headless 驱动入口：登记一个延迟任务；到期后由 [`Runtime::dispatch_tick`]
+    /// 启动一次 worker。
+    ///
+    /// 延迟从本次调用的采样读数起算；没有外层 turn 时这个入口自己建立采样
+    /// 作用域。零延迟也不会内联执行 job。
+    pub fn spawn_task_after<T, F>(
+        &mut self,
+        scope: TaskScope,
+        after: Duration,
+        job: F,
+    ) -> Result<Task<T>, TaskError>
+    where
+        T: Send + 'static,
+        F: FnOnce(TaskToken) -> T + Send + 'static,
+    {
+        let state = self.state.clone();
+        if scope.runtime != state.borrow().id {
+            return Err(TaskError::WrongRuntime);
+        }
+        let _sample = crate::clock::sample_runtime(&state);
+        crate::context::install(&state, || scope.spawn_after(after, job))
+    }
+
+    /// 取消一个任务；取消可重复调用，已交付任务不撤销业务结果。
+    ///
+    /// headless 入口；处理器内可以直接调用 [`Task::cancel`]。
+    pub fn cancel_task<T>(&mut self, task: Task<T>) -> Result<(), TaskError> {
+        let state = self.state.clone();
+        if task.runtime != state.borrow().id {
+            return Err(TaskError::WrongRuntime);
+        }
+        let result = {
+            let mut borrowed = state.borrow_mut();
+            borrowed.cancel_task(task.id)
+        };
+        crate::runtime::drain_disposals(&state);
+        result
+    }
+
+    /// 启动一个已经到期的延迟任务；worker 在 State 借用之外创建。
+    ///
+    /// `take_scheduled_task` 已经重验状态、所有权与截止；启动失败把任务记为
+    /// Panicked 并返回带来源身份的 typed 失效，tick 报告携带它。
+    pub(super) fn start_scheduled_task(
+        &mut self,
+        id: u32,
+    ) -> Result<(), crate::runtime::DeadlineFault> {
+        let now = with_state(|state| state.runtime_now());
+        let Some(start) = with_state(|state| state.take_scheduled_task(id, now)) else {
+            return Ok(());
+        };
+        let wake_callback = with_state(|state| std::sync::Arc::clone(&state.wake_callback));
+        match spawn_worker(start.sender, start.token, start.job, wake_callback) {
+            Ok(worker) => {
+                with_state(|state| state.attach_worker(start.id, worker));
+                Ok(())
+            }
+            Err(error) => {
+                with_state(|state| state.mark_panicked(start.id));
+                Err(crate::runtime::DeadlineFault::new(
+                    crate::runtime::DeadlineSourceId::ScheduledTasks,
+                    crate::runtime::DeadlinePhase::Execute,
+                    crate::runtime::DeadlineFaultKind::Source(
+                        crate::runtime::DeadlineSourceError::failed(
+                            "start scheduled task",
+                            error.to_string(),
+                        ),
+                    ),
+                ))
+            }
+        }
     }
 
     /// 为任务登记 continuation；headless 与宿主之外的入口使用。

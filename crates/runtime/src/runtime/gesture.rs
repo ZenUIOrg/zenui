@@ -10,12 +10,13 @@
 //! - 一次交互最多产生一类手势；pan、pinch 或 long-press 开始后不再产生 tap。
 //! - 手势拥有交互时 runtime 抑制同一次按下的 click 合成；tap 只有处理器
 //!   真正运行时才抑制 click，没有 tap 声明时 click 仍是笔/触控的激活事件。
-//! - long-press 在截止时刻由 [`Runtime::dispatch_pointer_tick`] 结算；输入
-//!   采样也检查截止时间，缺少 timer 也能在抬起时补发。
+//! - 指针采样使用 turn 的固定时钟读数；long-press 截止由
+//!   [`Runtime::dispatch_tick`] 冻结并结算。输入采样也检查截止时间，缺少
+//!   timer 也能在抬起时补发。
 //! - 捕获丢失、窗口失焦/隐藏/关闭与显式释放在 [`GestureState::clear_tree`]
 //!   丢弃会话，不派发 End，也不产生余下的 click。
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::time::Duration;
 
 use zenui_view::{
@@ -163,7 +164,7 @@ pub(crate) struct GestureEmit {
     target_rect: Rect,
     hit_path: HitPath,
     position: Point,
-    pointer_id: u32,
+    pub(crate) pointer_id: u32,
     pointer_type: PointerType,
     primary: bool,
     translation: Point,
@@ -202,6 +203,8 @@ pub(crate) struct GestureState {
     settings: GestureSettings,
     sessions: BTreeMap<TreeSlot, Session>,
     menus: BTreeMap<&'static str, LongPressMenuRequest>,
+    /// 已冻结、尚未执行的长按事件；预算耗尽时留到下一轮，不丢失已到期工作。
+    frozen: VecDeque<(TreeSlot, GestureEmit)>,
 }
 
 fn distance(left: Point, right: Point) -> f32 {
@@ -325,6 +328,9 @@ impl GestureState {
     }
 
     /// 最近的 long-press 截止时刻；没有等待中的长按时为 `None`。
+    ///
+    /// 只用于纯识别器测试；runtime 的宿主查询按 `now` 换算剩余时间。
+    #[cfg(test)]
     pub(crate) fn next_deadline(&self) -> Option<Duration> {
         self.sessions
             .values()
@@ -333,17 +339,73 @@ impl GestureState {
             .min()
     }
 
-    pub(crate) fn has_due(&self, now: Duration) -> bool {
-        self.sessions.values().any(|session| {
-            session.long_press_pending
-                && now >= session.first().down_time + self.settings.long_press_time
-        })
+    /// 参与聚合的树里的最近长按剩余时间；冻结项尚未执行时为 0。
+    ///
+    /// 隐藏或待决关闭的窗口不参与；它们的会话保留到重新显示后再结算一次。
+    pub(crate) fn next_timeout(
+        &self,
+        now: Duration,
+        allowed: &BTreeSet<TreeSlot>,
+    ) -> Option<Duration> {
+        if self.frozen.iter().any(|(tree, _)| allowed.contains(tree)) {
+            return Some(Duration::ZERO);
+        }
+        self.sessions
+            .iter()
+            .filter(|(tree, session)| session.long_press_pending && allowed.contains(tree))
+            .map(|(_, session)| {
+                session
+                    .first()
+                    .down_time
+                    .saturating_add(self.settings.long_press_time)
+                    .saturating_sub(now)
+            })
+            .min()
     }
 
-    /// 结算已经到期的 long-press；抬起与 timer 共用同一规则。
+    /// 冻结本轮到期的长按事件；返回冻结项数。
+    ///
+    /// 已有未执行的冻结项时直接返回它们：上一轮预算耗尽的工作仍在队列里，
+    /// 不能因为会话已经标记 fired 就丢失。`allowed` 过滤隐藏与待决关闭的树。
+    pub(crate) fn prepare_due(&mut self, now: Duration, allowed: &BTreeSet<TreeSlot>) -> u32 {
+        // 冻结后隐藏或进入关闭确认的树不再执行：丢弃它的冻结项，恢复可见
+        // 后也不能补发旧 long-press。其他树已经冻结的工作继续保留。
+        self.frozen.retain(|(tree, _)| allowed.contains(tree));
+        if !self.frozen.is_empty() {
+            return self.frozen.len() as u32;
+        }
+        for emit in self.due_long_presses_in(now, allowed) {
+            self.frozen.push_back(emit);
+        }
+        self.frozen.len() as u32
+    }
+
+    /// 取下一条冻结的长按事件。
+    pub(crate) fn execute_next(&mut self) -> Option<(TreeSlot, GestureEmit)> {
+        self.frozen.pop_front()
+    }
+
+    /// 结算已经到期的 long-press；纯识别器测试使用，所有会话都参与。
+    #[cfg(test)]
     pub(crate) fn due_long_presses(&mut self, now: Duration) -> Vec<(TreeSlot, GestureEmit)> {
+        let allowed: BTreeSet<TreeSlot> = self.sessions.keys().copied().collect();
+        self.due_long_presses_in(now, &allowed)
+    }
+
+    /// 结算参与聚合的树里已经到期的 long-press；抬起与 tick 共用同一规则。
+    ///
+    /// 隐藏或待决关闭的树不消费自己的截止：会话保持 pending，重新显示后
+    /// 下一次 tick 按已过期结算一次。
+    fn due_long_presses_in(
+        &mut self,
+        now: Duration,
+        allowed: &BTreeSet<TreeSlot>,
+    ) -> Vec<(TreeSlot, GestureEmit)> {
         let mut due = Vec::new();
         for (tree, session) in &mut self.sessions {
+            if !allowed.contains(tree) {
+                continue;
+            }
             if !session.long_press_pending
                 || now < session.first().down_time + self.settings.long_press_time
             {
@@ -738,50 +800,6 @@ impl Runtime {
         self.state.borrow().pointer.gesture.settings()
     }
 
-    /// 下一个 long-press 截止时刻；宿主据此设置一次定时器。
-    ///
-    /// 时刻与 [`zenui_view::PointerInput::time`] 使用同一单调原点；没有等待
-    /// 中的长按时返回 `None`。
-    pub fn next_pointer_deadline(&self) -> Option<Duration> {
-        self.state.borrow().pointer.gesture.next_deadline()
-    }
-
-    /// 结算所有已经到期的 long-press。
-    ///
-    /// 宿主在定时器回调中调用；headless 测试用假时间直接调用。没有到期项时
-    /// 不开启 turn，返回空报告。
-    ///
-    /// # Errors
-    ///
-    /// 在事件/交付处理器内调用返回 [`DispatchError::Reentrant`]。
-    pub fn dispatch_pointer_tick(&mut self, now: Duration) -> Result<TurnReport, DispatchError> {
-        if !self.state.borrow().pointer.gesture.has_due(now) {
-            return Ok(TurnReport::default());
-        }
-        let _turn = self.begin_direct_turn()?;
-        let state = self.state.clone();
-        context::install(&state, || {
-            let writes_before = with_state(State::write_witness);
-            let mut report = TurnReport::default();
-            let _phase = self.enter_event_phase();
-            let due = with_state(|state| state.pointer.gesture.due_long_presses(now));
-            for (tree, emit) in due {
-                if !with_state(|state| state.tree_is_visible(tree)) {
-                    continue;
-                }
-                self.suppress_pointer_click_sequence(emit.pointer_id);
-                self.dispatch_gesture_emit(tree, emit, &mut report)?;
-            }
-            with_state(|state| state.phase = Phase::Idle);
-            let committed = self.finish_turn_committed(&mut report);
-            let handler_wrote = with_state(State::write_witness) != writes_before;
-            if committed && handler_wrote {
-                report.mark_changed();
-            }
-            Ok(report)
-        })
-    }
-
     /// 取走该窗口由 long-press 默认动作排队的上下文菜单锚点。
     ///
     /// 窗口已关闭、隐藏或 activation 被替换时返回 `None`；节点可能在宿主
@@ -810,8 +828,10 @@ impl Runtime {
         node: Option<NodeId>,
         hit_path: Option<&HitPath>,
         input: &PointerInput,
+        now: Duration,
         report: &mut TurnReport,
     ) -> Result<GestureOutcome, DispatchError> {
+        // 识别器与时长比较使用 turn 的固定读数；输入不再携带第二个时间原点。
         let sample = GestureSample {
             kind: input.kind(),
             pointer_id: input.pointer_id(),
@@ -820,7 +840,7 @@ impl Runtime {
             position: input.position(),
             button: input.button(),
             modifiers: input.modifiers(),
-            time: input.time(),
+            time: now,
             node,
             hit_path,
         };

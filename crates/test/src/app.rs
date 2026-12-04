@@ -1,9 +1,12 @@
 //! 测试应用：唯一持有 `Runtime` 与宿主替身。
 
+use std::time::Duration;
+
 use zenui::presentation::{Appearance, NodeId, PresentationSnapshot};
 use zenui::{
-    CatalogError, DeliveryReport, FileDialogOutcome, FileDialogRequest, MountError, MountPlan,
-    MountResult, Runtime, ScrollRequest, ScrollRequestKind, WindowCatalog, WindowCtx, WindowError,
+    CatalogError, DeliveryReport, FakeClock, FileDialogOutcome, FileDialogRequest, MountError,
+    MountPlan, MountResult, Runtime, ScrollRequest, ScrollRequestKind, TurnReport, WindowCatalog,
+    WindowCtx, WindowError,
 };
 use zenui_render::accessibility::{self, AccessibilitySnapshot};
 use zenui_render::{
@@ -40,7 +43,7 @@ impl TestApp {
     /// 创建一个空的测试应用。
     pub fn new() -> Self {
         Self {
-            runtime: Runtime::new(),
+            runtime: Runtime::with_clock(FakeClock::new()),
             host: TestHost::new(),
             text_assets: bundled_assets(),
         }
@@ -51,7 +54,7 @@ impl TestApp {
         // 校验一次；每棵树随后按同一资产构造自己的缓存。
         SceneCache::with_text_assets(assets.clone())?;
         Ok(Self {
-            runtime: Runtime::new(),
+            runtime: Runtime::with_clock(FakeClock::new()),
             host: TestHost::new(),
             text_assets: assets,
         })
@@ -69,7 +72,7 @@ impl TestApp {
     /// 创建一个带宿主替身的空测试应用。
     pub fn with_host(host: TestHost) -> Self {
         Self {
-            runtime: Runtime::new(),
+            runtime: Runtime::with_clock(FakeClock::new()),
             host,
             text_assets: bundled_assets(),
         }
@@ -138,6 +141,40 @@ impl TestApp {
     /// 指定窗口的已提交快照。
     pub fn snapshot_of(&self, window: WindowCtx) -> Result<PresentationSnapshot, WindowError> {
         self.runtime.presentation_of(window)
+    }
+
+    /// 当前 runtime 的假时钟句柄；用生产时钟注入的测试应用返回 `None`。
+    pub fn clock(&self) -> Option<FakeClock> {
+        self.runtime.fake_clock()
+    }
+
+    /// 推进假时钟，不自动结算；随后调用 [`TestApp::tick`]。
+    ///
+    /// 返回是否推进了 headless 假时钟；生产时钟没有可推进入口。
+    pub fn advance_time(&mut self, delta: Duration) -> bool {
+        self.runtime.fake_clock().is_some_and(|clock| {
+            clock.advance(delta);
+            true
+        })
+    }
+
+    /// 把假时钟设到 `now`；用于回溯与跨越大间隔的测试。
+    pub fn set_time(&mut self, now: Duration) -> bool {
+        self.runtime.fake_clock().is_some_and(|clock| {
+            clock.set(now);
+            true
+        })
+    }
+
+    /// 驱动一次 runtime tick，再结算窗口、会话与滚动请求。
+    ///
+    /// 这是公共测试宿主的截止结算入口：测试先推进假时钟，再调用它；到期
+    /// 的组件计时器与应用延迟任务走真实 runtime 路径，不经过组件私有
+    /// `advance`。
+    pub fn tick(&mut self) -> Result<TurnReport, TestError> {
+        let report = self.runtime.dispatch_tick().map_err(TestError::Dispatch)?;
+        self.settle()?;
+        Ok(report)
     }
 
     /// 结算本 turn 排队的窗口、会话与滚动请求。

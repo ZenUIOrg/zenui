@@ -8,7 +8,7 @@ use zenui_runtime::prelude::*;
 use zenui_demo::{open_todo_window, seed};
 
 fn open() -> (Runtime, WindowCtx) {
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     let main = open_todo_window(&mut app).expect("open the demo windows");
     seed(&mut app).expect("seed the todo rows");
     (app, main)

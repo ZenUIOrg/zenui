@@ -12,7 +12,7 @@ use zenui_macro::{component, view};
 use zenui_runtime::prelude::*;
 
 fn mount(root: impl FnOnce() -> MountResult<MountPlan> + 'static) -> Runtime {
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     app.mount(root).expect("mount");
     app
 }

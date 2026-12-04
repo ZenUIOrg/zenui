@@ -31,7 +31,7 @@ fn mount_accordion(
     options: AccordionOptions,
     log: ChangeLog,
 ) -> Runtime {
-    let mut runtime = Runtime::new();
+    let mut runtime = Runtime::with_clock(FakeClock::new());
     runtime
         .mount(move || {
             let on_change = {
@@ -274,7 +274,7 @@ fn uia_expand_collapse_writes_use_the_change_action() {
 fn controlled_expansion_converges_after_the_parent_write_without_feedback() {
     let log = log();
     let holder: Rc<RefCell<Option<Signal<Vec<usize>>>>> = Rc::new(RefCell::new(None));
-    let mut runtime = Runtime::new();
+    let mut runtime = Runtime::with_clock(FakeClock::new());
     runtime
         .mount({
             let log = Rc::clone(&log);
@@ -381,7 +381,7 @@ fn controlled_expansion_converges_after_the_parent_write_without_feedback() {
 fn a_memo_expansion_stays_controlled_and_reactive() {
     let log = log();
     let holder: Rc<RefCell<Option<Signal<Vec<usize>>>>> = Rc::new(RefCell::new(None));
-    let mut runtime = Runtime::new();
+    let mut runtime = Runtime::with_clock(FakeClock::new());
     runtime
         .mount({
             let log = Rc::clone(&log);
@@ -523,7 +523,7 @@ fn expansion_uses_motion_token_paint_and_a_real_chevron_name() {
 
 #[test]
 fn blank_labels_and_mnemonics_are_rejected_at_mount() {
-    let mut runtime = Runtime::new();
+    let mut runtime = Runtime::with_clock(FakeClock::new());
     let actual = runtime
         .mount(|| {
             view! {
@@ -539,7 +539,7 @@ fn blank_labels_and_mnemonics_are_rejected_at_mount() {
         .expect_err("a blank trigger name is rejected");
     assert_eq!(actual, MountError::Component("Collapsible"));
 
-    let mut runtime = Runtime::new();
+    let mut runtime = Runtime::with_clock(FakeClock::new());
     let actual = runtime
         .mount(|| {
             view! {

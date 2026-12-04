@@ -18,7 +18,7 @@
 use std::cell::RefCell;
 use std::rc::Rc;
 
-use zenui_behavior::kernel::{BehaviorHost, BehaviorKey, Command, HostClock};
+use zenui_behavior::kernel::{BehaviorHost, BehaviorKey, Command, RuntimeClock};
 use zenui_behavior::roving::RovingItem;
 use zenui_behavior::selection::SelectionOwnership;
 use zenui_behavior::tabs::{TabsBehavior, TabsConfig, TabsEvent};
@@ -56,7 +56,7 @@ impl ExternalSelection {
 
 /// 一个 tablist 实例的事件适配槽。
 struct TabsAdapter {
-    host: BehaviorHost<Command<ElementRef>, HostClock>,
+    host: BehaviorHost<Command<ElementRef>, RuntimeClock>,
     key: BehaviorKey<TabsBehavior<ElementRef>>,
     targets: Vec<ElementRef>,
     tab_stops: Vec<Signal<bool>>,
@@ -352,7 +352,8 @@ pub(crate) fn mount_tabs(
         })
         .collect();
     let mut cx = mount_cx()?;
-    let mut host = BehaviorHost::mount(&mut cx, HostClock::new())?;
+    let clock = cx.clock()?;
+    let mut host = BehaviorHost::mount(&mut cx, clock)?;
     let key = host
         .start(TabsBehavior::new(config, items))
         .map_err(|_| MountError::Setup("tabs behavior host is stopped or exhausted"))?;

@@ -97,7 +97,7 @@ fn InFlushEqualEditor(store: RowStore<AttemptNote>, row: RowId) -> MountResult<M
 fn an_in_flush_equal_write_does_not_settle_a_later_turn_edit() {
     let store = attempt_store();
     let row = insert_note(&store, "alpha");
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     app.mount({
         let store = store.clone();
         move || view! { <InFlushEqualEditor store={store} row={row} /> }
@@ -187,7 +187,7 @@ fn FailedFlushEditor(store: RowStore<AttemptNote>, row: RowId) -> MountResult<Mo
 /// 并丢弃提交日志；否则窗口关闭后的行历史与等值提交会留到 runtime 结束。
 #[test]
 fn a_no_tree_refresh_internal_settles_the_deferred_deletion() {
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     let store = attempt_store();
     let row = insert_note(&store, "alpha");
     let key = attempt_key(&app, &store, row);
@@ -246,7 +246,7 @@ fn observed_windowless_store(app: &mut Runtime) -> (RowStore<AttemptNote>, RowId
 /// 观察者：没有观察者的等值写入根本不进入日志，断言会是空转。
 #[test]
 fn a_windowless_equal_command_discards_the_commit_log() {
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     let (store, row) = observed_windowless_store(&mut app);
     app.on_app_command("noop", move |_| {})
         .expect("register the noop command");
@@ -271,7 +271,7 @@ fn a_windowless_equal_command_discards_the_commit_log() {
 /// 丢弃日志；这条入口不经过 `refresh_internal` 的 step 0。
 #[test]
 fn a_windowless_refresh_discards_the_commit_log() {
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     let (store, row) = observed_windowless_store(&mut app);
     store
         .update(row, |note| note.text = note.text.clone())
@@ -291,7 +291,7 @@ fn a_windowless_refresh_discards_the_commit_log() {
 /// 无树的外观 turn 不进入刷新；它同样结算延迟清理并丢弃日志。
 #[test]
 fn a_windowless_appearance_turn_discards_the_commit_log() {
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     let (store, row) = observed_windowless_store(&mut app);
     store
         .update(row, |note| note.text = note.text.clone())
@@ -339,7 +339,7 @@ fn MemoFaultProbe() -> MountResult<MountPlan> {
 fn a_todo_removal_without_membership_is_recorded_in_the_persistent_quarantine() {
     let store = attempt_store();
     let row = insert_note(&store, "alpha");
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     app.mount(|| view! { <MemoFaultProbe /> })
         .expect("mount the memo fault probe");
     let todo = app.state.borrow().todo_store.id();
@@ -419,7 +419,7 @@ fn PreValueStageFaultEditor(store: RowStore<AttemptNote>, row: RowId) -> MountRe
 fn a_pre_value_stage_command_failure_keeps_the_dispatch_as_delivery_lag() {
     let store = attempt_store();
     let row = insert_note(&store, "alpha");
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     app.mount({
         let store = store.clone();
         move || view! { <PreValueStageFaultEditor store={store} row={row} /> }
@@ -492,7 +492,7 @@ fn a_pre_value_stage_command_failure_keeps_the_dispatch_as_delivery_lag() {
 /// `a_failed_open_keeps_the_commit_log_for_the_surviving_tree`。
 #[test]
 fn a_failed_open_as_the_last_tree_settles_the_commit_log() {
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     let (store, row) = observed_windowless_store(&mut app);
     // 失败的 flush 会留下这些延迟清理状态；无树入口必须立即结算。
     let key = attempt_key(&app, &store, row);
@@ -594,7 +594,7 @@ fn a_failed_open_as_the_last_tree_settles_the_commit_log() {
 fn closing_the_last_window_discards_the_commit_log() {
     let store = attempt_store();
     let row = insert_note(&store, "alpha");
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     let window = app
         .open_window("main", {
             let store = store.clone();
@@ -631,7 +631,7 @@ fn WindowFieldNote(store: RowStore<AttemptNote>, row: RowId) -> MountResult<Moun
 fn closing_one_of_two_windows_keeps_the_commit_log_for_the_remaining_tree() {
     let store = attempt_store();
     let row = insert_note(&store, "alpha");
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     app.declare_windows({
         let store = store.clone();
         move |catalog| {
@@ -685,7 +685,7 @@ fn closing_one_of_two_windows_keeps_the_commit_log_for_the_remaining_tree() {
 fn a_failed_open_keeps_the_commit_log_for_the_surviving_tree() {
     let store = attempt_store();
     let row = insert_note(&store, "alpha");
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     app.declare_windows({
         let store = store.clone();
         move |catalog| {
@@ -749,7 +749,7 @@ fn a_failed_open_keeps_the_commit_log_for_the_surviving_tree() {
 fn a_same_turn_flush_retry_does_not_advance_the_attempt_epoch_again() {
     let store = attempt_store();
     let row = insert_note(&store, "alpha");
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     app.mount({
         let store = store.clone();
         move || view! { <FailedFlushEditor store={store} row={row} /> }

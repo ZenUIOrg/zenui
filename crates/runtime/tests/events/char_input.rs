@@ -35,7 +35,7 @@ fn printable_text_runs_one_input_and_reports_the_change() {
     }
 
     let calls = Rc::new(Cell::new(0));
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     app.mount({
         let calls = calls.clone();
         move || view! { <Probe calls={calls} /> }
@@ -70,7 +70,7 @@ fn a_text_input_without_a_value_binding_publishes_its_local_edit() {
     }
 
     let seen = Rc::new(RefCell::new(Vec::new()));
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     app.mount({
         let seen = Rc::clone(&seen);
         move || view! { <Probe seen={seen} /> }
@@ -110,7 +110,7 @@ fn a_handler_error_is_reported_and_keeps_the_committed_edit() {
         }
     }
 
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     app.mount(|| view! { <Probe /> }).expect("mount");
     let input = app
         .presentation()
@@ -153,7 +153,7 @@ fn a_handler_panic_is_reported_and_the_editor_stays_usable() {
     }
 
     let first = Rc::new(Cell::new(true));
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     app.mount({
         let first = first.clone();
         move || view! { <Probe first={first} /> }

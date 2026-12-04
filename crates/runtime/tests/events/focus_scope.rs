@@ -110,7 +110,7 @@ fn open_modal(app: &mut Runtime) {
 
 #[test]
 fn opening_a_modal_moves_focus_and_closing_restores_the_trigger() {
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     let _window = show_window(&mut app);
 
     open_modal(&mut app);
@@ -160,7 +160,7 @@ fn opening_a_modal_moves_focus_and_closing_restores_the_trigger() {
 
 #[test]
 fn the_modal_background_is_inert_for_focus_pointer_and_uia_actions() {
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     let window = show_window(&mut app);
     open_modal(&mut app);
     let _ = take_log();
@@ -245,7 +245,7 @@ fn the_modal_background_is_inert_for_focus_pointer_and_uia_actions() {
 
 #[test]
 fn tab_index_orders_tab_stops_and_skip_keeps_programmatic_focus() {
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     app.declare_windows(|catalog| {
         catalog.window(WindowSpec::new("main").primary(), |_| {
             view! {
@@ -337,7 +337,7 @@ fn InnerDialog(inner: Signal<bool>) -> MountResult<MountPlan> {
 
 #[test]
 fn nested_scopes_lock_traversal_to_the_topmost_and_restore_in_order() {
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     app.declare_windows(|catalog| {
         catalog.window(WindowSpec::new("main").primary(), |_| {
             view! { <NestedApp /> }
@@ -440,7 +440,7 @@ fn StaleTriggerApp() -> MountResult<MountPlan> {
 
 #[test]
 fn a_stale_restore_target_is_an_explicit_diagnostic_without_fallback() {
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     app.mount(|| view! { <StaleTriggerApp /> })
         .expect("mount the stale trigger app");
     let launch = label_id(&app, "launch");
@@ -492,7 +492,7 @@ fn WindowDialog() -> MountResult<MountPlan> {
 
 #[test]
 fn closing_a_window_with_an_open_scope_drops_focus_without_events() {
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     app.declare_windows(|catalog| {
         catalog.window(WindowSpec::new("main").primary(), |_| {
             view! { <WindowModal /> }
@@ -569,7 +569,7 @@ fn active_descendant(app: &Runtime, label: &str) -> Option<NodeId> {
 
 #[test]
 fn active_descendant_is_published_in_the_snapshot_semantics() {
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     app.mount(|| view! { <Combo /> }).expect("mount the combo");
 
     let combo = label_id(&app, "combo");
@@ -626,7 +626,7 @@ fn OverlayModal() -> MountResult<MountPlan> {
 
 #[test]
 fn a_closed_overlay_opens_no_scope_and_restores_when_it_closes() {
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     app.mount(|| view! { <OverlayModal /> })
         .expect("mount the overlay modal");
 
@@ -652,7 +652,7 @@ fn a_closed_overlay_opens_no_scope_and_restores_when_it_closes() {
 
 #[test]
 fn a_scope_without_focusable_content_clears_the_background_focus() {
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     app.mount(|| {
         let open = signal(false);
         view! {

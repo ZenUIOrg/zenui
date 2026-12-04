@@ -23,7 +23,7 @@ fn PanicDropWindow(slot: Rc<RefCell<Option<Signal<PanicOnDrop>>>>) -> MountResul
 
 #[test]
 fn direct_primitives_reject_reentry_during_an_event_turn() {
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     app.mount(|| {
         view! {
             <view>
@@ -84,7 +84,7 @@ fn a_handler_loop_cannot_queue_more_than_the_request_budget() {
 
     let accepted = Rc::new(Cell::new(0));
     let rejected = Rc::new(Cell::new(0));
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     app.declare_windows({
         let accepted = accepted.clone();
         let rejected = rejected.clone();
@@ -136,7 +136,7 @@ fn nested_intents_run_after_the_outer_turn_in_fifo_order() {
     let root_log = log.clone();
     let a_log = log.clone();
     let b_log = log.clone();
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     app.mount(move || {
         let root_log = root_log.clone();
         let a_log = a_log.clone();
@@ -184,7 +184,7 @@ fn an_abandoned_direct_turn_keeps_intents_queued_by_an_earlier_delivery_batch() 
     let runs = Rc::new(Cell::new(0_u32));
     let click_runs = runs.clone();
 
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     app.mount(move || {
         view! {
             <view aria:label="container">
@@ -265,7 +265,7 @@ fn QueuedBombHost() -> MountResult<MountPlan> {
 
 #[test]
 fn a_queued_intent_reports_its_binding_faults_in_the_outer_turn() {
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     app.mount(|| view! { <QueuedBombHost /> }).expect("mount");
     assert!(app.texts().iter().any(|text| text == "ok"));
     let arm = app
@@ -299,7 +299,7 @@ fn a_queued_intent_reports_its_binding_faults_in_the_outer_turn() {
 #[test]
 fn a_contained_value_drop_restores_the_diagnostic_window() {
     let slot: Rc<RefCell<Option<Signal<PanicOnDrop>>>> = Rc::new(RefCell::new(None));
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     app.declare_windows({
         let slot = Rc::clone(&slot);
         move |catalog| {
@@ -339,7 +339,7 @@ fn a_contained_value_drop_restores_the_diagnostic_window() {
 /// 生命周期入口也要恢复诊断归属。
 #[test]
 fn a_close_cleanup_creation_error_restores_the_diagnostic_window() {
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     app.declare_windows(|catalog| {
         catalog.window(WindowSpec::new("main").primary(), |_| {
             on_cleanup(|| {

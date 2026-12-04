@@ -36,7 +36,7 @@ fn keycaps(presenting: &zenui::presentation::PresentationSnapshot) -> Vec<&Snaps
 
 #[test]
 fn a_combo_splits_into_keycaps_with_decorative_plus_separators() {
-    let mut runtime = Runtime::new();
+    let mut runtime = Runtime::with_clock(FakeClock::new());
     runtime
         .mount(|| view! { <Kbd keys="Ctrl+Shift+P" /> })
         .expect("mount");
@@ -65,7 +65,7 @@ fn a_combo_splits_into_keycaps_with_decorative_plus_separators() {
 
 #[test]
 fn explicit_keys_allow_a_literal_plus_key() {
-    let mut runtime = Runtime::new();
+    let mut runtime = Runtime::with_clock(FakeClock::new());
     runtime
         .mount(|| {
             view! {
@@ -87,7 +87,7 @@ fn empty_and_blank_keys_are_rejected() {
         KbdKeys::keys(Vec::<String>::new()),
         KbdKeys::combo("Ctrl++P"),
     ] {
-        let mut runtime = Runtime::new();
+        let mut runtime = Runtime::with_clock(FakeClock::new());
         let error = runtime
             .mount(move || {
                 view! {
@@ -101,7 +101,7 @@ fn empty_and_blank_keys_are_rejected() {
 
 #[test]
 fn a_blank_single_key_is_rejected() {
-    let mut runtime = Runtime::new();
+    let mut runtime = Runtime::with_clock(FakeClock::new());
     let error = runtime
         .mount(|| view! { <Kbd keys="   " /> })
         .expect_err("blank key");

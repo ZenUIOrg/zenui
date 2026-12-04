@@ -27,7 +27,7 @@ use std::sync::Arc;
 use zenui_behavior::disclosure::{
     DisclosureBehavior, DisclosureConfig, DisclosureEvent, DisclosureItem, DisclosureOwnership,
 };
-use zenui_behavior::kernel::{BehaviorHost, BehaviorKey, Command, HostClock};
+use zenui_behavior::kernel::{BehaviorHost, BehaviorKey, Command, RuntimeClock};
 use zenui_behavior::roving::{
     RovingAxis, RovingBehavior, RovingConfig, RovingDirection, RovingEvent, RovingItem,
 };
@@ -372,7 +372,7 @@ pub(crate) struct TreeInner {
     checked_state: Memo<Arc<CheckState>>,
     pub(crate) tab_stop: Signal<Option<usize>>,
     model: RefCell<SelectionModel<String>>,
-    host: RefCell<BehaviorHost<Command<usize>, HostClock>>,
+    host: RefCell<BehaviorHost<Command<usize>, RuntimeClock>>,
     roving: BehaviorKey<RovingBehavior<usize>>,
     disclosure: BehaviorKey<DisclosureBehavior<usize>>,
     pub(crate) refs: RefCell<Vec<Option<ElementRef>>>,
@@ -445,7 +445,8 @@ impl TreeInner {
         let initial_interactive = interactive_rows(&slots, &initial_visible);
 
         let mut cx = mount_cx()?;
-        let mut host = BehaviorHost::mount(&mut cx, HostClock::new())?;
+        let clock = cx.clock()?;
+        let mut host = BehaviorHost::mount(&mut cx, clock)?;
 
         let selected_node = initial_selected
             .first()

@@ -36,7 +36,7 @@ struct ConfirmHarness {
 }
 
 fn open(mode: HandlerMode) -> ConfirmHarness {
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     let draft = app.setup(|| signal(String::new())).expect("app setup");
     let close_runs = Rc::new(Cell::new(0));
     let last_request: Rc<RefCell<Option<CloseRequest>>> = Rc::new(RefCell::new(None));
@@ -204,7 +204,7 @@ fn catalog_rejects_invalid_confirmation_bindings() {
     fn declare(
         declare: impl FnOnce(&mut WindowCatalog) -> Result<(), CatalogError>,
     ) -> Result<(), CatalogError> {
-        Runtime::new().declare_windows(declare)
+        Runtime::with_clock(FakeClock::new()).declare_windows(declare)
     }
 
     let error = declare(|catalog| {
@@ -327,7 +327,7 @@ fn ConfirmationGroupCleanup(request: CloseRequest) -> MountResult<MountPlan> {
 
 #[test]
 fn allow_keeps_identical_cleanup_panics_for_both_group_windows() {
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     app.declare_windows(|catalog| {
         catalog.window(
             WindowSpec::new("main")
@@ -420,7 +420,7 @@ fn CloseGroupCleanupFault(fault: bool) -> MountResult<MountPlan> {
 /// `"confirm"`）。确认窗口提供 Allow、Deny 与 Escape 三个入口。
 fn open_group_cleanup_fault(fault: &'static str) -> (Runtime, WindowCtx) {
     assert!(matches!(fault, "main" | "confirm"), "unknown fault window");
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     let main_fault = fault == "main";
     let confirmation_fault = fault == "confirm";
     app.declare_windows(move |catalog| {
@@ -656,7 +656,7 @@ struct DenyFocusRestoreHarness {
 }
 
 fn open_deny_focus_restore_fault(confirmation_fault: bool) -> DenyFocusRestoreHarness {
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     let (armed, disabled, draft) = app
         .setup(|| (signal(false), signal(false), signal(String::new())))
         .expect("app setup");
@@ -1263,7 +1263,7 @@ fn a_pending_close_without_a_visible_confirmation_reports_a_typed_diagnostic() {
 
 #[test]
 fn a_queued_close_without_a_confirmation_reports_the_typed_failure() {
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     app.declare_windows(|catalog| {
         catalog.window(
             WindowSpec::new("main")
@@ -1368,7 +1368,7 @@ fn closing_the_parent_by_another_path_resolves_the_epoch() {
 
 #[test]
 fn immediate_policy_closes_without_invoking_the_handler() {
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     let runs = Rc::new(Cell::new(0));
     let counter = runs.clone();
     app.declare_windows(move |catalog| {
@@ -1393,7 +1393,7 @@ fn immediate_policy_closes_without_invoking_the_handler() {
 
 #[test]
 fn a_confirm_window_without_a_declared_confirmation_reports_it() {
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     app.declare_windows(|catalog| {
         catalog.window(
             WindowSpec::new("main")
@@ -1475,7 +1475,7 @@ fn a_panicking_handler_leaves_the_parent_open() {
 
 #[test]
 fn a_window_registers_one_close_handler_per_activation() {
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     let second: Rc<RefCell<Option<Result<(), WindowError>>>> = Rc::new(RefCell::new(None));
     let probe = second.clone();
     app.declare_windows(move |catalog| {
@@ -1523,7 +1523,7 @@ fn a_hidden_confirm_window_is_restored_before_prompting() {
 
 #[test]
 fn a_reply_after_another_path_closed_the_parent_is_stale() {
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     let pending: Rc<RefCell<Option<CloseRequest>>> = Rc::new(RefCell::new(None));
     let stale: Rc<RefCell<Option<CloseRequest>>> = Rc::new(RefCell::new(None));
     let stale_result: Rc<RefCell<Option<Result<(), WindowError>>>> = Rc::new(RefCell::new(None));
@@ -1643,7 +1643,7 @@ fn close_source_reflects_the_entry_point() {
 
 #[test]
 fn a_queued_close_with_a_failing_confirmation_factory_reports_once() {
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     app.declare_windows(|catalog| {
         catalog.window(
             WindowSpec::new("main")
@@ -1716,7 +1716,7 @@ fn a_queued_close_with_a_failing_confirmation_factory_reports_once() {
 fn a_nested_close_failure_is_attributed_only_to_the_nested_window() {
     let nested: Rc<RefCell<Option<WindowCtx>>> = Rc::new(RefCell::new(None));
     let main_nested = nested.clone();
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     app.declare_windows(move |catalog| {
         catalog.window(
             WindowSpec::new("main")
@@ -1813,7 +1813,7 @@ fn a_nested_close_failure_is_attributed_only_to_the_nested_window() {
 fn a_nested_close_failure_does_not_suppress_the_parent_fail_closed_report() {
     let nested: Rc<RefCell<Option<WindowCtx>>> = Rc::new(RefCell::new(None));
     let main_nested = nested.clone();
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     app.declare_windows(move |catalog| {
         catalog.window(
             WindowSpec::new("main")
@@ -1899,7 +1899,7 @@ fn a_nested_close_failure_does_not_suppress_the_parent_fail_closed_report() {
 
 #[test]
 fn a_queue_with_a_failing_show_and_close_reports_one_diagnostic_each() {
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     app.declare_windows(|catalog| {
         catalog.window(
             WindowSpec::new("main")
@@ -1977,7 +1977,7 @@ fn a_queue_with_a_failing_show_and_close_reports_one_diagnostic_each() {
 fn a_close_queued_from_a_command_handler_reports_the_command_source() {
     let source: Rc<RefCell<Option<CloseSource>>> = Rc::new(RefCell::new(None));
     let handler_source = source.clone();
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     app.on_app_command("app.close", move |event| {
         let window = event.window().expect("the app command has a target");
         window.request_close().expect("queue the close");
@@ -2093,7 +2093,7 @@ fn a_panicking_close_handler_reports_writes_and_every_failing_tree() {
         .expect("insert the second row")
         .0;
 
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     let status = app
         .setup(|| signal(String::from("idle")))
         .expect("application setup");
@@ -2168,7 +2168,7 @@ fn a_panicking_close_handler_reports_writes_and_every_failing_tree() {
 /// 的报告交付，不能被 `begin_turn` 清零后静默丢弃。
 #[test]
 fn a_panicking_close_handler_reports_a_request_budget_overflow() {
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     app.declare_windows(|catalog| {
         catalog.window(
             WindowSpec::new("main")
@@ -2230,7 +2230,7 @@ fn a_panicking_close_handler_reports_a_request_budget_overflow() {
 fn a_nested_close_panic_is_attributed_to_the_nested_window() {
     let nested: Rc<RefCell<Option<WindowCtx>>> = Rc::new(RefCell::new(None));
     let main_nested = nested.clone();
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     app.declare_windows(move |catalog| {
         catalog.window(
             WindowSpec::new("main")
@@ -2335,7 +2335,7 @@ fn CloseFlushResidualProbe(broken: Signal<bool>) -> MountResult<MountPlan> {
 /// `src/runtime.rs` 的 `close_report_tests` 固定。
 #[test]
 fn a_panicking_close_handler_reports_the_first_flush_failure() {
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     let broken = app.setup(|| signal(false)).expect("setup the branch");
     app.declare_windows(move |catalog| {
         catalog.window(
@@ -2386,7 +2386,7 @@ fn a_panicking_close_handler_reports_the_first_flush_failure() {
 /// 按固定顺序进入报告。
 #[test]
 fn a_panicking_close_handler_reports_handler_channels_and_budget() {
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     let (draft, other, store) = app
         .setup(|| (signal(0_u32), signal(0_u32), Store::new()))
         .expect("setup the channel signals and store");
@@ -2477,7 +2477,7 @@ fn CloseBlurProbe(disabled: Signal<bool>) -> MountResult<MountPlan> {
 /// pending 组交付，不能遗失在只能当作下一次普通 turn 的队列里。
 #[test]
 fn a_panicking_close_handler_reports_a_settlement_handler_result() {
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     let disabled = app.setup(|| signal(false)).expect("setup the flag");
     app.declare_windows(move |catalog| {
         catalog.window(
@@ -2540,7 +2540,7 @@ fn CloseCleanupProbe(gone: Signal<bool>) -> MountResult<MountPlan> {
 /// `CleanupPanicked` 组。
 #[test]
 fn a_panicking_close_handler_reports_a_cleanup_panic() {
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     let gone = app.setup(|| signal(true)).expect("setup the branch");
     app.declare_windows(move |catalog| {
         catalog.window(
@@ -2596,7 +2596,7 @@ fn CloseOtherBoom() -> MountResult<MountPlan> {
 /// `extra_flush_errors` 并入同一个关闭报告，顺序按树槽位。
 #[test]
 fn a_panicking_close_handler_reports_multi_tree_flush_extras() {
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     let (main_boom, other_boom) = app
         .setup(|| (signal(false), signal(false)))
         .expect("setup both boom signals");

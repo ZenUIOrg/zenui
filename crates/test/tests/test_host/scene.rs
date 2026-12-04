@@ -363,7 +363,7 @@ fn the_accessibility_tree_maps_typed_roles_to_control_types() {
 
 #[test]
 fn scrolling_moves_the_windowed_for_row_band() {
-    let mut runtime = Runtime::new();
+    let mut runtime = Runtime::with_clock(FakeClock::new());
     open_todo_window(&mut runtime).expect("open the todo window");
     for index in 0..100 {
         runtime

@@ -40,10 +40,10 @@
 - [元素引用与组件能力](guide/元素引用与组件能力.md)：`ElementRef` 的生命周期、`ref` 绑定、焦点/滚动/锚点能力、关系语义与失效错误。
 - [焦点与作用域](guide/焦点与作用域.md)：Tab 顺序与跳过、模态焦点作用域与背景 inert、焦点恢复、roving focus/typeahead 与 active descendant。
 - [数据与更新](guide/数据与更新.md)：Signal、Memo、Store、Field 和异步边界。
-- [窗口与任务](guide/窗口与任务.md)：窗口实例、关闭确认、对话框和任务归属。
+- [窗口与任务](guide/窗口与任务.md)：窗口实例、关闭确认、对话框、任务归属、runtime 截止调度与延迟任务。
 - [样式与输入](guide/样式与输入.md)：静态 class、typed style、文本编辑和 IME。
 - [渲染场景](guide/渲染场景.md)：布局、文本、绘制、内容接入和 GPU 渲染层。
-- [用 zenui-test 测试应用](guide/用zenui-test测试应用.md)：公共测试宿主、输入注入、结构/场景/无障碍断言与迁移。
+- [用 zenui-test 测试应用](guide/用zenui-test测试应用.md)：公共测试宿主、输入注入、假时钟与 tick、隐藏/显示、结构/场景/无障碍断言与迁移。
 
 ## 参考
 
@@ -65,7 +65,7 @@
 - [滚动视图组件](reference/滚动视图组件.md)：`ScrollView` 的轴、视口尺寸、滚动条档位、焦点与键盘、嵌套显露、UIA Scroll 与虚拟化组合。
 - [分栏与拖拽重排](reference/分栏与拖拽重排.md)：`ResizableSplit` 与 `DragReorder` 的比例/顺序模型、指针与键盘、取消与受控收敛、auto-scroll、拖拽预览边界与 UIA 映射。
 - [光标](reference/光标.md)：`cursor-*` 词表、角色/固有默认、禁用与抓取瞬态、命中/捕获生命周期与 Windows 宿主映射。
-- [手势](reference/手势.md)：tap、long-press、pan 与 pinch/rotate 的识别矩阵、阈值、事件载荷、取消与 long-press 菜单。
+- [手势](reference/手势.md)：tap、long-press、pan 与 pinch/rotate 的识别矩阵、阈值、事件载荷、取消、long-press 菜单与 runtime 截止接线。
 - [滑块组件](reference/滑块组件.md)：`Slider` 与 `RangeSlider` 的 props、值模型、指针/键盘矩阵、方向与 RTL、刻度、禁用/只读与 UIA RangeValue。
 - [菜单与下拉菜单](reference/菜单与下拉菜单.md)：`Menu`/`DropdownMenu` 组件、项与选项、键盘/指针/typeahead、勾选值、dismiss 所有权、UIA 与 RTL。
 - [文本字段组件](reference/文本字段组件.md)：`TextField`、`PasswordInput`、`SearchInput`、`Textarea`、`NumberInput` 与 `Field` 的值模型、字段组合、密码/搜索/数字/多行策略、助记符与 UIA 映射。
@@ -76,15 +76,15 @@
 - [树组件](reference/树组件.md)：`Tree` 的前序可见行、展开/选择/勾选所有权、单选/多选与可勾选三态、延迟子节点、键盘与 typeahead、滚动显露、辅助功能映射与规模/拖拽边界。
 - [动效与绘制效果](reference/动效与绘制效果.md)：确定性时钟与帧调度、paint 过渡、overlay 进出场、阴影、绘制变换与 reduced motion。
 - [导航与折叠组件](reference/导航与折叠组件.md)：`Tabs`、`Accordion`、`Collapsible`、`SegmentedControl`、`Toolbar`、`Pagination` 与 `Breadcrumb` 的属性、键盘与焦点、受控值收敛、UIA 与溢出/边界。
-- [浮层组件](reference/浮层组件.md)：`Popover`/`Popconfirm`/`ToastHost` 的触发器与 dismiss 矩阵、受控打开、焦点、toast lane、实时区域与已知边界。
+- [浮层组件](reference/浮层组件.md)：`Popover`/`Popconfirm`/`ToastHost` 的触发器与 dismiss 矩阵、受控打开、焦点、toast lane、runtime 计时、实时区域与已知边界。
 - [对话框组件](reference/对话框组件.md)：`Dialog`/`AlertDialog` 的窗口框架、打开与受控收敛、焦点与 dismiss 矩阵、UIA 映射与已知边界。
 - [Sheet 与 Drawer](reference/Sheet与Drawer.md)：边缘面板的贴边方向与 RTL、尺寸、模态/非模态、dismiss 矩阵、焦点、滑入滑出与 UIA 映射。
 
 ## 实现
 
 - [技术架构](internals/技术架构.md)：目标技术模型、身份、执行边界与研究借鉴。
-- [响应式与呈现](internals/响应式与呈现.md)：事件路由、turn、读源、提交管线、行身份与快照发布的当前契约。
-- [行为内核](internals/行为内核.md)：显式状态机、类型化命令、注入时钟、owner 生命周期与组合契约。
+- [响应式与呈现](internals/响应式与呈现.md)：事件路由、turn、固定时钟采样、读源、提交管线、行身份与快照发布的当前契约。
+- [行为内核](internals/行为内核.md)：显式状态机、类型化命令、runtime 注入时钟、冻结计时器身份、owner 生命周期与组合契约。
 - [可按下行为](internals/可按下行为.md)：按压瞬态、Enter/Space 激活、焦点/捕获、禁用门与可切换语义。
 - [字段与表单语义](internals/字段与表单.md)：label/description/error 目标、required/invalid、禁用/只读、错误实时区域与表单提交合成。
 - [选择与 listbox 模型](internals/选择模型.md)：以稳定项键保存 selected/active/anchor，覆盖单选/多选、范围、全选、禁用跳过与 controlled/uncontrolled 值。
@@ -95,7 +95,7 @@
 - [选项卡行为](internals/选项卡行为.md)：组合 roving 导航与单选模型的 tablist、自动/手动激活、RTL 与受控选择。
 - [菜单导航行为](internals/菜单导航行为.md)：菜单根开合、子菜单层级、RTL 左右语义、typeahead、复选/单选项与关闭顺序。
 - [选择控件行为](internals/选择控件行为.md)：勾选三态与单选组的显式状态机、受控提案、禁用/只读门与组件适配器职责。
-- [toast 队列与计时](internals/toast与计时.md)：入队、可见上限、优先级准入与驱逐、同键去重、自动消失、悬停/焦点暂停与窗口生命周期关闭。
+- [toast 队列与计时](internals/toast与计时.md)：入队、可见上限、优先级准入与驱逐、同键去重、runtime 截止来源驱动的自动消失、悬停/焦点暂停与窗口生命周期关闭。
 - [悬停提示行为](internals/悬停提示行为.md)：tooltip/hover card 的悬停与焦点打开延迟、关闭宽限、交互内容保持、dismiss 组合、箭头与 UIA 描述语义。
 - [渲染与平台](internals/渲染与平台.md)：布局、文本、绘制、内容接入和宿主能力。
 - [词汇登记](internals/词汇登记.md)：intrinsic、Role、属性键与事件键的类型化登记、快照语义边界与从字符串 role/aria 的迁移规则。

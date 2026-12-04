@@ -48,7 +48,7 @@ fn variants_pick_the_live_region_role_and_the_accent_token() {
         (AlertVariant::Warning, Role::Status, ColorToken::Warning),
         (AlertVariant::Error, Role::Alert, ColorToken::Destructive),
     ] {
-        let mut runtime = Runtime::new();
+        let mut runtime = Runtime::with_clock(FakeClock::new());
         runtime
             .mount(move || {
                 view! {
@@ -93,7 +93,7 @@ fn variants_pick_the_live_region_role_and_the_accent_token() {
 
 #[test]
 fn the_content_region_carries_the_title_and_description_text() {
-    let mut runtime = Runtime::new();
+    let mut runtime = Runtime::with_clock(FakeClock::new());
     runtime
         .mount(|| {
             view! {
@@ -118,7 +118,7 @@ fn the_content_region_carries_the_title_and_description_text() {
 fn the_dismiss_button_is_outside_the_live_region_and_fires_once() {
     let clicks = Rc::new(Cell::new(0_u32));
     let kept = Rc::clone(&clicks);
-    let mut runtime = Runtime::new();
+    let mut runtime = Runtime::with_clock(FakeClock::new());
     runtime
         .mount(move || {
             let clicks = Rc::clone(&kept);
@@ -154,7 +154,7 @@ fn the_dismiss_button_is_outside_the_live_region_and_fires_once() {
 
 #[test]
 fn without_a_handler_there_is_no_dismiss_button() {
-    let mut runtime = Runtime::new();
+    let mut runtime = Runtime::with_clock(FakeClock::new());
     runtime
         .mount(|| {
             view! {
@@ -168,7 +168,7 @@ fn without_a_handler_there_is_no_dismiss_button() {
 
 #[test]
 fn an_optional_icon_is_decorative_and_tokenized() {
-    let mut runtime = Runtime::new();
+    let mut runtime = Runtime::with_clock(FakeClock::new());
     runtime
         .mount(|| {
             view! {
@@ -196,7 +196,7 @@ fn an_optional_icon_is_decorative_and_tokenized() {
 
 #[test]
 fn blank_titles_labels_and_icons_are_rejected() {
-    let mut runtime = Runtime::new();
+    let mut runtime = Runtime::with_clock(FakeClock::new());
     let error = runtime
         .mount(|| {
             view! {
@@ -206,7 +206,7 @@ fn blank_titles_labels_and_icons_are_rejected() {
         .expect_err("blank title");
     assert!(matches!(error, MountError::Component("Alert")), "{error:?}");
 
-    let mut runtime = Runtime::new();
+    let mut runtime = Runtime::with_clock(FakeClock::new());
     let error = runtime
         .mount(|| {
             view! {
@@ -220,7 +220,7 @@ fn blank_titles_labels_and_icons_are_rejected() {
         .expect_err("blank dismiss label");
     assert!(matches!(error, MountError::Component("Alert")), "{error:?}");
 
-    let mut runtime = Runtime::new();
+    let mut runtime = Runtime::with_clock(FakeClock::new());
     let error = runtime
         .mount(|| {
             view! {

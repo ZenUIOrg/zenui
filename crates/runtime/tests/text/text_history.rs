@@ -25,7 +25,7 @@ fn HistoryEditor(inputs: Rc<Cell<u32>>) -> MountResult<MountPlan> {
 
 fn editor() -> (Runtime, Rc<Cell<u32>>, NodeId) {
     let inputs = Rc::new(Cell::new(0));
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     app.mount({
         let inputs = inputs.clone();
         move || view! { <HistoryEditor inputs={inputs} /> }
@@ -553,7 +553,7 @@ fn ExternalEditor(inputs: Rc<Cell<u32>>) -> MountResult<MountPlan> {
 #[test]
 fn external_value_changes_clear_both_stacks() {
     let inputs = Rc::new(Cell::new(0));
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     app.mount({
         let inputs = inputs.clone();
         move || view! { <ExternalEditor inputs={inputs} /> }
@@ -620,7 +620,7 @@ fn TwoEditors(inputs: Rc<Cell<u32>>) -> MountResult<MountPlan> {
 #[test]
 fn histories_are_per_input() {
     let inputs = Rc::new(Cell::new(0));
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     app.mount({
         let inputs = inputs.clone();
         move || view! { <TwoEditors inputs={inputs} /> }
@@ -647,7 +647,7 @@ fn a_shared_signal_edit_invalidates_the_other_windows_history() {
     let counts = Rc::new([Cell::new(0), Cell::new(0)]);
     let a_count = counts.clone();
     let b_count = counts.clone();
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     let shared = app
         .setup(|| signal(String::from("abcd")))
         .expect("application setup");
@@ -744,7 +744,7 @@ fn a_shared_signal_edit_invalidates_the_other_windows_history() {
 fn hidden_windows_keep_history_but_reject_dispatch() {
     let inputs = Rc::new(Cell::new(0));
     let count = inputs.clone();
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     app.declare_windows(move |catalog| {
         catalog.window(WindowSpec::new("main").primary(), move |_| {
             let draft = signal(String::from("abcd"));
@@ -805,7 +805,7 @@ fn ErrorKinds() -> MountResult<MountPlan> {
 #[test]
 fn undo_rejects_disabled_non_text_foreign_and_stale_targets() {
     let mut disabled = {
-        let mut app = Runtime::new();
+        let mut app = Runtime::with_clock(FakeClock::new());
         app.mount(|| view! { <ErrorKinds /> }).expect("mount");
         assert!(
             app.take_diagnostics().is_empty(),
@@ -839,7 +839,7 @@ fn undo_rejects_disabled_non_text_foreign_and_stale_targets() {
     );
 
     let (mut app, _inputs, _editor) = editor();
-    let mut other = Runtime::new();
+    let mut other = Runtime::with_clock(FakeClock::new());
     other
         .mount(|| view! { <HistoryEditor inputs={Rc::new(Cell::new(0))} /> })
         .expect("mount another runtime");
@@ -879,7 +879,7 @@ fn ToggleEditor() -> MountResult<MountPlan> {
 
 #[test]
 fn unmounting_an_input_drops_its_history() {
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     app.mount(|| view! { <ToggleEditor /> }).expect("mount");
 
     let first = node(&app, "toggle");
@@ -945,7 +945,7 @@ fn HandlerKinds(inputs: Rc<Cell<u32>>) -> MountResult<MountPlan> {
 
 fn handler_kinds() -> (Runtime, Rc<Cell<u32>>) {
     let inputs = Rc::new(Cell::new(0));
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     app.mount({
         let inputs = inputs.clone();
         move || view! { <HandlerKinds inputs={inputs} /> }
@@ -1023,7 +1023,7 @@ fn EntryCapEditor(inputs: Rc<Cell<u32>>) -> MountResult<MountPlan> {
 #[test]
 fn the_entry_cap_evicts_the_oldest_history() {
     let inputs = Rc::new(Cell::new(0));
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     app.mount({
         let inputs = inputs.clone();
         move || view! { <EntryCapEditor inputs={inputs} /> }
@@ -1093,7 +1093,7 @@ fn ByteCapEditor(inputs: Rc<Cell<u32>>) -> MountResult<MountPlan> {
 #[test]
 fn the_byte_cap_evicts_oldest_snapshots() {
     let inputs = Rc::new(Cell::new(0));
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     app.mount({
         let inputs = inputs.clone();
         move || view! { <ByteCapEditor inputs={inputs} /> }
@@ -1159,7 +1159,7 @@ fn repeated_undo_redo_cycles_do_not_inflate_the_byte_budget() {
 
 #[test]
 fn undo_rejects_a_window_awaiting_close_confirmation() {
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     app.declare_windows(|catalog| {
         catalog.window(
             WindowSpec::new("main")
@@ -1233,7 +1233,7 @@ fn rejecting_or_panicking_undo_keeps_the_history_and_the_committed_value() {
 
     let reject = Rc::new(Cell::new(false));
     let boom = Rc::new(Cell::new(false));
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     app.mount({
         let reject = reject.clone();
         let boom = boom.clone();
@@ -1330,7 +1330,7 @@ fn HistoryFailureWriter(mode: Rc<Cell<u8>>) -> MountResult<MountPlan> {
 }
 
 fn history_failure_app(mode: &Rc<Cell<u8>>) -> (Runtime, NodeId) {
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     let cell = mode.clone();
     app.mount(move || view! { <HistoryFailureWriter mode={cell} /> })
         .expect("mount");
@@ -1452,7 +1452,7 @@ fn HistoryFault(mode: Rc<Cell<u8>>) -> MountResult<MountPlan> {
 }
 
 fn history_fault_app(mode: &Rc<Cell<u8>>) -> (Runtime, NodeId) {
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     let cell = mode.clone();
     app.mount(move || view! { <HistoryFault mode={cell} /> })
         .expect("mount");
@@ -1580,7 +1580,7 @@ fn HistoryFaultNoWrite(mode: Rc<Cell<u8>>) -> MountResult<MountPlan> {
 #[test]
 fn an_empty_click_after_a_failed_undo_reports_no_change() {
     let mode = Rc::new(Cell::new(0_u8));
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     app.mount({
         let mode = mode.clone();
         move || view! { <HistoryFaultNoWrite mode={mode.clone()} /> }
@@ -1670,7 +1670,7 @@ fn KeptHistorySibling(mode: Rc<Cell<u8>>) -> MountResult<MountPlan> {
 #[test]
 fn undo_and_redo_report_kept_sibling_frames_their_flush_publishes() {
     let mode = Rc::new(Cell::new(0_u8));
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     app.mount({
         let mode = mode.clone();
         move || view! { <KeptHistorySibling mode={mode.clone()} /> }

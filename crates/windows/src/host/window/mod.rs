@@ -162,6 +162,24 @@ impl Host {
                 }
             });
         }
+        {
+            // 调度修订号变化只唤醒宿主重新核对唯一截止计划；它与 worker
+            // 就绪唤醒分开，不消费 `WakeState` 的合并标志。
+            let wake = Arc::clone(&wake);
+            runtime.set_schedule_wake_callback(move || {
+                if wake.is_closed() {
+                    return;
+                }
+                let Some(target) = wake.target() else {
+                    return;
+                };
+                // 安全：PostMessageW 线程安全；目标由宿主维护，销毁后的
+                // 句柄值只会让投递返回错误。
+                let _ = unsafe {
+                    PostMessageW(Some(target), host_message::SCHEDULE, WPARAM(0), LPARAM(0))
+                };
+            });
+        }
 
         // 系统双击设置换算成逻辑像素；多 DPI 窗口先用 primary 的 scale 近似。
         let primary_dpi = unsafe { GetDpiForWindow(hwnd) }.max(96) as f32 / 96.0;
@@ -185,6 +203,9 @@ impl Host {
             format,
             hinstance,
             wake,
+            deadline_target: None,
+            deadline_revision: 0,
+            deadline_force_sync: false,
             windows: BTreeMap::new(),
             hwnds: BTreeMap::new(),
             revision: 0,
@@ -268,6 +289,9 @@ impl Host {
         }
         host.update_wake_target();
         host.install_tray()?;
+        // 启动时的挂载/任务登记可能已经产生截止；在进入消息循环前布置
+        // 唯一唤醒。失败让 Host::open 显式失败，不静默退化成空闲。
+        host.sync_deadline_timer()?;
         Ok(host)
     }
 
@@ -422,6 +446,12 @@ impl Host {
         wparam: WPARAM,
         lparam: LPARAM,
     ) {
+        // 截止定时器属于整个 runtime，不经过窗口输入门：隐藏或关闭确认中的
+        // 承载窗口同样要结算延迟任务与其它窗口的行为来源。
+        if message == WM_TIMER && wparam.0 == DEADLINE_TIMER {
+            self.deadline_timer_fired();
+            return;
+        }
         if self.taskbar_created != 0 && message == self.taskbar_created {
             // Explorer 向所有顶层窗口广播；只有托盘 HWND 重新添加，避免每个
             // 窗口各添加一次。其它窗口直接认领，不落入普通输入路由。
@@ -449,6 +479,10 @@ impl Host {
                 && let Err(error) = self.drive_and_settle()
             {
                 // 重驱动不消费 worker 唤醒；剩余就绪 step 在这里继续交付。
+                self.deferred_error.get_or_insert(error);
+            } else if message == host_message::SCHEDULE
+                && let Err(error) = self.sync_deadline_timer()
+            {
                 self.deferred_error.get_or_insert(error);
             }
             return;
@@ -758,8 +792,6 @@ impl Host {
             self.menu_loop_entered(window)
         } else if message == WM_TIMER && Some(wparam.0) == window.blink_timer {
             self.blink_caret(window)
-        } else if message == WM_TIMER && Some(wparam.0) == window.pointer_timer {
-            self.pointer_timer_tick(window)
         } else if message == WM_TIMER && Some(wparam.0) == window.motion_timer {
             self.motion_frame(window)
         } else {
@@ -1308,6 +1340,114 @@ impl Host {
         }
     }
 
+    /// 一个仍可接收消息的宿主 HWND：存活窗口或常驻会话的托盘窗口。
+    fn is_message_hwnd_live(&self, hwnd: HWND) -> bool {
+        self.hwnds.contains_key(&(hwnd.0 as isize)) || self.is_tray_window(hwnd)
+    }
+
+    /// 唯一截止定时器的承载目标。
+    ///
+    /// 已布置的目标仍存活时保持不变，避免输入/窗口同步反复迁移；目标销毁
+    /// 后迁移到任一存活窗口，常驻会话在零窗口时迁移到托盘消息窗口。隐藏或
+    /// 等待关闭确认的窗口仍是有效消息目标，不能用输入门丢弃整个 runtime 的
+    /// tick。
+    fn deadline_target_hwnd(&self) -> Option<HWND> {
+        if let Some(target) = self.deadline_target
+            && self.is_message_hwnd_live(target)
+        {
+            return Some(target);
+        }
+        self.windows
+            .values()
+            .next()
+            .map(WindowHost::hwnd)
+            .or_else(|| self.tray.as_ref().map(|tray| tray.window.hwnd))
+    }
+
+    /// 撤销当前截止定时器；保留承载目标，后续计划可以复用。
+    pub(super) fn stop_deadline_timer(&self) {
+        if let Some(hwnd) = self.deadline_target {
+            // 安全：定时器属于宿主目标；重复销毁安全。
+            unsafe {
+                let _ = KillTimer(Some(hwnd), DEADLINE_TIMER);
+            }
+        }
+    }
+
+    /// 按 runtime 的调度修订号布置唯一截止定时器。
+    ///
+    /// 计划未变时不动已有 OS 定时器（连续输入不会推迟它）；更早或更晚的
+    /// 截止替换原计划，没有可执行截止时撤销。零延迟按 1ms 异步唤醒；其余
+    /// 按毫秒向上取整。设置失败显式返回，不静默改成空闲。
+    pub(super) fn sync_deadline_timer(&mut self) -> Result<(), HostError> {
+        let revision = self.runtime.schedule_revision();
+        let target = self.deadline_target_hwnd();
+        let target_changed = target != self.deadline_target;
+        if !self.deadline_force_sync && !target_changed && revision == self.deadline_revision {
+            return Ok(());
+        }
+        self.deadline_force_sync = false;
+        if target_changed {
+            self.stop_deadline_timer();
+            self.deadline_target = target;
+        }
+        let query = self.runtime.next_timeout();
+        for fault in query.faults() {
+            self.push_diagnostic(HostDiagnostic::runtime_diagnostic(
+                None,
+                RuntimeDiagnostic::DeadlineFault(fault.clone()),
+            ));
+        }
+        let Some(remaining) = query.next_timeout() else {
+            self.stop_deadline_timer();
+            self.deadline_revision = revision;
+            return Ok(());
+        };
+        let Some(hwnd) = target else {
+            self.deadline_revision = revision;
+            if self.session_running() {
+                return Err(HostError::Window(String::from(
+                    "no live message target for the runtime deadline timer",
+                )));
+            }
+            return Ok(());
+        };
+        // 平台定时器粒度是毫秒；非零截止向上取整，零延迟也至少 1ms，
+        // 让出当前消息后再唤醒。
+        let millis =
+            u32::try_from(remaining.as_nanos().div_ceil(1_000_000).max(1)).unwrap_or(u32::MAX);
+        // 安全：定时器属于本窗口或托盘消息 HWND；重复设置只替换同一 id。
+        let timer = unsafe { SetTimer(Some(hwnd), DEADLINE_TIMER, millis, None) };
+        if timer == 0 {
+            return Err(HostError::Window(String::from(
+                "SetTimer failed for the runtime deadline timer",
+            )));
+        }
+        self.deadline_revision = revision;
+        Ok(())
+    }
+
+    /// 截止定时器到达：先撤销一次性定时器，再让 runtime 重新核对并结算。
+    ///
+    /// 迟到、重复或旧目标上的消息只触发重新核对，不执行旧闭包；即时长按
+    /// 菜单在 tick 后交回现有 `WM_CONTEXTMENU` 路径。
+    pub(super) fn deadline_timer_fired(&mut self) {
+        self.stop_deadline_timer();
+        self.deadline_force_sync = true;
+        let result = self.runtime.dispatch_tick();
+        self.surface_turn_report(None, &result);
+        if let Err(error) = ignore_expected_dispatch(result) {
+            self.deferred_error.get_or_insert(error);
+        }
+        let keys: Vec<&'static str> = self.windows.keys().copied().collect();
+        for key in keys {
+            let _ = self.with_window(key, |host, window| {
+                host.forward_long_press_menu(window);
+                Ok(())
+            });
+        }
+    }
+
     /// 逐窗口比较最新快照与瞬时重绘请求；只重绘确有变化的窗口。
     ///
     /// 运行时呈现版本没有变化时复用缓存快照：滚动、hover、pressed 与 caret
@@ -1408,7 +1548,6 @@ impl WindowHost {
             char_suppression: None,
             caret_visible: true,
             blink_timer,
-            pointer_timer: None,
             motion_timer: None,
             motion_clock: None,
             close_requested: false,
@@ -1438,22 +1577,7 @@ impl WindowHost {
             foreground: None,
             #[cfg(test)]
             test_pointer: None,
-            #[cfg(test)]
-            test_pointer_time: None,
         }
-    }
-
-    /// 指针采样与手势截止时间共用的单调时刻。
-    ///
-    /// 所有窗口共享同一个进程级原点：runtime 的截止时刻只有一套时间基准，
-    /// 某个窗口的定时器结算另一窗口的长按也不会错位。
-    pub(super) fn pointer_time(&self) -> Duration {
-        #[cfg(test)]
-        if let Some(fake) = self.test_pointer_time {
-            return fake;
-        }
-        static START: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
-        START.get_or_init(Instant::now).elapsed()
     }
 
     pub(super) fn kill_timer(&self) {
@@ -1463,23 +1587,7 @@ impl WindowHost {
                 let _ = KillTimer(Some(self.hwnd()), timer);
             }
         }
-        if let Some(timer) = self.pointer_timer {
-            // 安全：定时器属于本窗口；重复销毁安全。
-            unsafe {
-                let _ = KillTimer(Some(self.hwnd()), timer);
-            }
-        }
         if let Some(timer) = self.motion_timer {
-            // 安全：定时器属于本窗口；重复销毁安全。
-            unsafe {
-                let _ = KillTimer(Some(self.hwnd()), timer);
-            }
-        }
-    }
-
-    /// 停止 long-press 截止定时器；没有运行时状态改变。
-    pub(super) fn stop_pointer_timer(&mut self) {
-        if let Some(timer) = self.pointer_timer.take() {
             // 安全：定时器属于本窗口；重复销毁安全。
             unsafe {
                 let _ = KillTimer(Some(self.hwnd()), timer);
@@ -1505,8 +1613,8 @@ impl WindowHost {
 /// caret 闪烁定时器；OS 原生编辑控件的缺省周期约为 530ms。
 pub(super) const CARET_BLINK_TIMER: usize = 1;
 pub(super) const CARET_BLINK_MS: u32 = 530;
-/// long-press 截止定时器；与 caret 定时器使用不同 id。
-pub(super) const POINTER_TIMER: usize = 2;
+/// runtime 唯一截止定时器；行为来源、延迟任务与长按共用一个。
+pub(super) const DEADLINE_TIMER: usize = 2;
 /// 动画帧定时器；场景报告 `frame_delay` 时按该间隔重绘。
 pub(super) const MOTION_TIMER: usize = 3;
 

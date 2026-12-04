@@ -48,7 +48,7 @@ fn ResetEditor(inputs: Rc<Cell<u32>>) -> MountResult<MountPlan> {
 
 fn editor() -> (Runtime, Rc<Cell<u32>>, NodeId) {
     let inputs = Rc::new(Cell::new(0));
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     app.mount({
         let inputs = inputs.clone();
         move || view! { <ResetEditor inputs={inputs} /> }
@@ -215,7 +215,7 @@ fn an_external_change_while_hidden_applies_on_show() {
     let counts = Rc::new([Cell::new(0), Cell::new(0)]);
     let a_count = counts.clone();
     let b_count = counts.clone();
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     let shared = app
         .setup(|| signal(String::from("abcd")))
         .expect("application setup");

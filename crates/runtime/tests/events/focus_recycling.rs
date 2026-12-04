@@ -105,7 +105,7 @@ fn SiblingFors(rows: usize, focus: Rc<Cell<u32>>, blur: Rc<Cell<u32>>) -> MountR
 fn sibling_fixture(rows: usize) -> (Runtime, Rc<Cell<u32>>, Rc<Cell<u32>>) {
     let focus = Rc::new(Cell::new(0));
     let blur = Rc::new(Cell::new(0));
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     app.mount({
         let focus = focus.clone();
         let blur = blur.clone();
@@ -270,7 +270,7 @@ fn WindowedPair(focus: Rc<Cell<u32>>, blur: Rc<Cell<u32>>) -> MountResult<MountP
 fn a_windowed_drop_clears_focus_before_a_sibling_reuses_the_slot() {
     let focus = Rc::new(Cell::new(0));
     let blur = Rc::new(Cell::new(0));
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     app.declare_windows({
         let focus = focus.clone();
         let blur = blur.clone();

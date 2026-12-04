@@ -38,7 +38,7 @@ fn form_rejects_an_empty_required_field_then_accepts_a_filled_submit() {
     let rejected: Rc<RefCell<Vec<Vec<String>>>> = Rc::new(RefCell::new(Vec::new()));
     let submit_log = Rc::clone(&submitted);
     let reject_log = Rc::clone(&rejected);
-    let mut runtime = Runtime::new();
+    let mut runtime = Runtime::with_clock(FakeClock::new());
     runtime
         .mount(move || {
             let controller = FormController::new(
@@ -86,7 +86,7 @@ fn file_picker_passes_options_to_the_injected_host_and_reports_picked_paths() {
     let seen = Rc::new(RefCell::new(Vec::new()));
     let results: Rc<RefCell<Vec<FilePickerResult>>> = Rc::new(RefCell::new(Vec::new()));
     let result_log = Rc::clone(&results);
-    let mut runtime = Runtime::new();
+    let mut runtime = Runtime::with_clock(FakeClock::new());
     let scope = runtime.task_scope();
     runtime
         .mount(move || {
@@ -127,7 +127,7 @@ fn file_picker_passes_options_to_the_injected_host_and_reports_picked_paths() {
 #[test]
 fn a_bound_drop_zone_receives_ordered_ole_paths() {
     let reports: DropLog = Rc::new(RefCell::new(Vec::new()));
-    let mut runtime = Runtime::new();
+    let mut runtime = Runtime::with_clock(FakeClock::new());
     let report_log = Rc::clone(&reports);
     runtime
         .declare_windows(move |catalog| {

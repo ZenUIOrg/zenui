@@ -9,7 +9,7 @@ use zenui_demo::{TodoApp, TodoState};
 
 #[test]
 fn catalog_declaration_validates_and_mounts_nothing() {
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
 
     let error = app
         .declare_windows(|catalog| {
@@ -72,7 +72,7 @@ fn catalog_declaration_validates_and_mounts_nothing() {
     let error = app.show("missing").expect_err("unknown window");
     assert_eq!(error, WindowError::UnknownWindow("missing"));
 
-    let mut adhoc = Runtime::new();
+    let mut adhoc = Runtime::with_clock(FakeClock::new());
     adhoc
         .open_window("adhoc", |_| view! { <view /> })
         .expect("open an ad-hoc window");
@@ -87,7 +87,7 @@ fn catalog_declaration_validates_and_mounts_nothing() {
 
 #[test]
 fn a_declared_catalog_rejects_the_ad_hoc_open_path() {
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     app.declare_windows(|catalog| {
         catalog.window(WindowSpec::new("main").primary(), |_| view! { <view /> })?;
         Ok(())
@@ -101,7 +101,7 @@ fn a_declared_catalog_rejects_the_ad_hoc_open_path() {
 
 #[test]
 fn show_retries_after_a_factory_failure() {
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     let attempts = Rc::new(Cell::new(0));
     let counter = attempts.clone();
     app.declare_windows(move |catalog| {
@@ -139,7 +139,7 @@ fn show_retries_after_a_factory_failure() {
 fn a_queued_show_factory_failure_is_a_typed_diagnostic_and_does_not_block_later_requests() {
     let opened = Rc::new(Cell::new(0));
     let opened_details = opened.clone();
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     app.declare_windows(move |catalog| {
         catalog.window(WindowSpec::new("main").primary(), |window| {
             view! {
@@ -213,7 +213,7 @@ fn a_queued_show_factory_failure_is_a_typed_diagnostic_and_does_not_block_later_
 
 #[test]
 fn show_rejects_a_mounted_headless_root() {
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     app.declare_windows(|catalog| {
         catalog.window(WindowSpec::new("main").primary(), |_| view! { <view /> })?;
         Ok(())
@@ -227,7 +227,7 @@ fn show_rejects_a_mounted_headless_root() {
 
 #[test]
 fn catalog_windows_get_runtime_global_activation_ids() {
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     app.declare_windows(|catalog| {
         catalog.window(WindowSpec::new("main").primary(), |_| {
             view! {
@@ -290,7 +290,7 @@ fn catalog_windows_get_runtime_global_activation_ids() {
 #[test]
 fn presentation_of_rejects_a_window_from_another_runtime() {
     fn shown() -> (Runtime, WindowCtx) {
-        let mut app = Runtime::new();
+        let mut app = Runtime::with_clock(FakeClock::new());
         app.declare_windows(|catalog| {
             catalog.window(WindowSpec::new("main").primary(), |_| view! { <view /> })?;
             Ok(())
@@ -310,7 +310,7 @@ fn presentation_of_rejects_a_window_from_another_runtime() {
 
 #[test]
 fn show_focuses_a_visible_window_and_reopen_uses_a_new_activation() {
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     let runs = Rc::new(RefCell::new(Vec::<&'static str>::new()));
     let main_runs = runs.clone();
     let details_runs = runs.clone();
@@ -369,7 +369,7 @@ fn show_focuses_a_visible_window_and_reopen_uses_a_new_activation() {
 
 #[test]
 fn two_windows_share_state_but_keep_their_own_focus_and_snapshot() {
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     let (shared, draft_a, draft_b) = app
         .setup(|| {
             (
@@ -477,7 +477,7 @@ fn two_windows_share_state_but_keep_their_own_focus_and_snapshot() {
 
 #[test]
 fn two_todo_windows_share_the_application_state() {
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     let state = app.setup(TodoState::new).expect("application setup");
     app.declare_windows(move |catalog| {
         let main_state = state;
@@ -531,7 +531,7 @@ fn two_todo_windows_share_the_application_state() {
 
 #[test]
 fn dispatch_and_tasks_belong_to_their_window() {
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     let (a_result, b_result, app_result) = app
         .setup(|| {
             (
@@ -659,7 +659,7 @@ fn specs_carry_titles_and_sizes_and_live_windows_are_enumerable() {
     assert_eq!(spec.size(), (640, 480));
     assert!(spec.is_primary());
 
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     app.declare_windows(|catalog| {
         catalog.window(spec, |_| view! { <text>"main"</text> })?;
         catalog.window(
@@ -699,7 +699,7 @@ fn specs_carry_titles_and_sizes_and_live_windows_are_enumerable() {
 
 #[test]
 fn window_revision_tracks_open_hide_show_and_close() {
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     assert_eq!(app.window_revision(), 0);
 
     app.declare_windows(|catalog| {
@@ -750,7 +750,7 @@ fn window_revision_tracks_open_hide_show_and_close() {
 
 #[test]
 fn focus_traversal_and_blur_are_scoped_to_the_window() {
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     app.declare_windows(|catalog| {
         catalog.window(WindowSpec::new("main").primary(), |_| {
             view! {
@@ -841,7 +841,7 @@ fn focus_traversal_and_blur_are_scoped_to_the_window() {
     app.close_window(main).expect("close main");
     assert_eq!(app.focus_next_in(main), Err(WindowError::Stale));
 
-    let mut other = Runtime::new();
+    let mut other = Runtime::with_clock(FakeClock::new());
     let foreign = other
         .open_window("foreign", |_| view! { <view /> })
         .expect("open a foreign window");
@@ -850,7 +850,7 @@ fn focus_traversal_and_blur_are_scoped_to_the_window() {
 
 #[test]
 fn window_requests_open_focus_hide_and_close_from_handlers() {
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     let runs = Rc::new(Cell::new(0));
     let details_ctx = Rc::new(Cell::new(None));
     let counter = runs.clone();
@@ -970,7 +970,7 @@ fn window_requests_open_focus_hide_and_close_from_handlers() {
 
 #[test]
 fn window_requests_check_phase_catalog_and_source_liveness() {
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     let setup_probe = Rc::new(RefCell::new(None));
     let setup_outcome = setup_probe.clone();
     let handler_probe = Rc::new(RefCell::new(None));
@@ -1076,7 +1076,7 @@ fn FaultingBlurWindow(slot: Rc<RefCell<Option<Signal<i32>>>>) -> MountResult<Mou
 #[test]
 fn a_blur_flush_fault_is_reported_and_the_window_stays_usable() {
     let slot: Rc<RefCell<Option<Signal<i32>>>> = Rc::new(RefCell::new(None));
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     app.declare_windows({
         let slot = Rc::clone(&slot);
         move |catalog| {
@@ -1159,7 +1159,7 @@ fn a_blur_flush_fault_is_reported_and_the_window_stays_usable() {
 #[test]
 fn a_change_in_one_window_reports_a_kept_frame_published_in_another() {
     let armed = Rc::new(Cell::new(false));
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     {
         let armed = armed.clone();
         app.declare_windows(move |catalog| {
@@ -1262,7 +1262,7 @@ fn focus_traversal_and_blur_report_kept_frames_published_in_another_window() {
     // 每一轮用独立的惰性 memo：第一次读取在 Memo 阶段写信号并留下故障，
     // 之后的轮次不能复用已缓存的 memo。
     let armed = Rc::new(Cell::new(0_u8));
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     {
         let armed = armed.clone();
         app.declare_windows(move |catalog| {
@@ -1420,7 +1420,7 @@ fn focus_traversal_and_blur_report_kept_frames_published_in_another_window() {
 #[test]
 fn a_blur_in_without_focus_reports_the_kept_frame_its_finalize_publishes() {
     let armed = Rc::new(Cell::new(false));
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     {
         let armed = armed.clone();
         app.declare_windows(move |catalog| {
@@ -1499,7 +1499,7 @@ fn a_blur_in_without_focus_reports_the_kept_frame_its_finalize_publishes() {
 #[test]
 fn a_single_control_focus_previous_in_reports_the_kept_frame_its_finalize_publishes() {
     let armed = Rc::new(Cell::new(false));
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     {
         let armed = armed.clone();
         app.declare_windows(move |catalog| {
@@ -1604,7 +1604,7 @@ fn WindowQueueHost(window: WindowCtx) -> MountResult<MountPlan> {
 #[test]
 fn handler_queued_window_requests_apply_in_fifo_order_after_the_turn() {
     let created = Rc::new(RefCell::new(Vec::new()));
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     app.declare_windows({
         let created = created.clone();
         move |catalog| {

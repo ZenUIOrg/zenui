@@ -39,7 +39,7 @@ fn Panel(
 
 #[test]
 fn a_single_window_keeps_its_identity_across_frames_focus_and_tasks() {
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     let (value, task_result) = app
         .setup(|| {
             (

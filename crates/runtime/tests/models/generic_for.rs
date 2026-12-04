@@ -393,7 +393,7 @@ fn a_second_model_mounts_rows_through_row_view() {
     let seen = Rc::new(RefCell::new(Vec::new()));
     let mounts = Rc::new(Cell::new(0));
 
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     app.mount({
         let store = store.clone();
         let seen = Rc::clone(&seen);
@@ -440,7 +440,7 @@ fn reordering_the_model_reorders_rows_without_remounting() {
     let two = insert(&store, note(2, "two"));
     let three = insert(&store, note(3, "three"));
 
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     app.mount({
         let store = store.clone();
         move || view! { <NoteList store={store} /> }
@@ -486,7 +486,7 @@ fn a_live_projection_tracks_field_updates() {
     let anchor = insert(&store, pinned_note(1, "anchor"));
     let later = insert(&store, note(2, "later"));
 
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     app.mount({
         let store = store.clone();
         move || view! { <PinnedList store={store} /> }
@@ -528,7 +528,7 @@ fn duplicate_keys_are_resolved_from_rows_before_any_factory_runs() {
     let seen = Rc::new(RefCell::new(Vec::new()));
     let mounts = Rc::new(Cell::new(0));
 
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     let failure = app
         .mount({
             let store = store.clone();
@@ -560,7 +560,7 @@ fn a_duplicate_key_in_a_new_projection_keeps_the_old_mapping() {
     let seen = Rc::new(RefCell::new(Vec::new()));
     let mounts = Rc::new(Cell::new(0));
 
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     app.mount({
         let store = store.clone();
         let seen = Rc::clone(&seen);
@@ -614,7 +614,7 @@ fn a_factory_error_keeps_the_old_mapping_until_the_row_heals() {
     let beta = insert(&store, note(2, "beta"));
     let armed = Rc::new(Cell::new(false));
 
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     app.mount({
         let store = store.clone();
         let armed = Rc::clone(&armed);
@@ -658,7 +658,7 @@ fn a_factory_panic_keeps_the_old_mapping() {
     let alpha = insert(&store, note(1, "alpha"));
     let armed = Rc::new(Cell::new(false));
 
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     app.mount({
         let store = store.clone();
         let armed = Rc::clone(&armed);
@@ -693,7 +693,7 @@ fn a_key_selector_panic_keeps_the_old_mapping() {
     let store = note_store();
     let safe = insert(&store, note(1, "safe"));
 
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     app.mount({
         let store = store.clone();
         move || view! { <BoomKeyList store={store} /> }
@@ -734,7 +734,7 @@ fn a_rowset_from_another_store_is_rejected() {
     let set = foreign.rowset(foreign.ids());
     let target = note_store();
 
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     let failure = app
         .mount({
             let target = target.clone();
@@ -758,7 +758,7 @@ fn a_static_rowset_is_a_snapshot_of_the_store_order() {
     let two = insert(&store, note(2, "two"));
     let set = store.rowset([one, two]);
 
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     app.mount({
         let store = store.clone();
         move || view! { <StaticList store={store} set={set.clone()} /> }
@@ -796,7 +796,7 @@ fn a_stale_static_rowset_mounts_and_drops_deleted_rows() {
         .remove(dead)
         .expect("delete the middle row after the snapshot");
 
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     app.mount({
         let store = store.clone();
         move || view! { <StaticList store={store} set={set.clone()} /> }
@@ -831,7 +831,7 @@ fn a_non_windowed_ghost_row_drop_leaves_the_committed_presentation_unchanged() {
     store.remove(ghost).expect("delete the never-mounted row");
     let next = store.rowset([one]);
 
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     app.mount({
         let store = store.clone();
         move || view! { <StaticGhostRows store={store} stale={stale.clone()} next={next.clone()} /> }
@@ -919,7 +919,7 @@ fn a_windowed_ghost_row_drop_reports_changed_and_a_band_delta() {
     store.remove(ghost).expect("delete the never-mounted row");
     let next = store.rowset([one]);
 
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     app.declare_windows({
         let store = store.clone();
         move |catalog| {
@@ -981,7 +981,7 @@ fn a_windowed_static_rowset_crosses_a_deleted_row_without_failing() {
         .collect();
     let set = store.rowset(ids.iter().copied());
 
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     app.declare_windows({
         let store = store.clone();
         let set = set.clone();
@@ -1065,7 +1065,7 @@ fn a_failed_repair_reconciles_the_window_span_not_the_mounted_count() {
     let first_fails = Rc::new(RefCell::new(Vec::new()));
     let second_fails = Rc::new(RefCell::new(Vec::new()));
 
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     app.declare_windows({
         let store = store.clone();
         let set = set.clone();
@@ -1388,7 +1388,7 @@ fn prime_two_band_failure(
         .collect();
     let set = store.rowset(ids.iter().copied());
 
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     app.declare_windows({
         let store = store.clone();
         let set = set.clone();
@@ -1652,7 +1652,7 @@ fn a_failed_batch_without_a_repair_keeps_its_eager_creation_rejection() {
     let set = store.rowset(ids.iter().copied());
     let armed = Rc::new(Cell::new(false));
 
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     app.declare_windows({
         let store = store.clone();
         let set = set.clone();
@@ -1728,7 +1728,7 @@ fn a_failed_batch_keeps_the_new_window_and_repair_creation_rejections() {
     let armed = Rc::new(Cell::new(false));
     let second_fails = Rc::new(RefCell::new(Vec::new()));
 
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     app.declare_windows({
         let store = store.clone();
         let set = set.clone();
@@ -1817,7 +1817,7 @@ fn todo_rows_still_mount_through_for_source_and_row_view() {
     let keys = Rc::new(RefCell::new(Vec::new()));
     let seen = Rc::new(RefCell::new(Vec::new()));
 
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     app.mount({
         let keys = Rc::clone(&keys);
         let seen = Rc::clone(&seen);
@@ -1903,7 +1903,7 @@ fn delete_and_reinsert_of_the_same_model_key_starts_a_fresh_row() {
     let old_row = insert(&store, note(1, "alpha"));
     let other = insert(&store, note(2, "beta"));
 
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     app.mount({
         let store = store.clone();
         move || view! { <EditableNotes store={store} /> }
@@ -1989,7 +1989,7 @@ fn deleting_and_reinserting_the_same_key_in_one_turn_mounts_a_fresh_row() {
     let old_row = insert(&store, note(1, "alpha"));
     let other = insert(&store, note(2, "beta"));
 
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     app.mount({
         let store = store.clone();
         move || view! { <EditableNotes store={store} /> }
@@ -2113,7 +2113,7 @@ fn row_view_field_updates_the_mounted_binding_without_a_remount() {
     let unknown = Rc::new(RefCell::new(None));
     let mounts = Rc::new(Cell::new(0));
 
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     app.mount({
         let store = store.clone();
         let fields = Rc::clone(&fields);
@@ -2182,7 +2182,7 @@ fn a_deleted_rows_field_keeps_its_identity_across_reinsertion() {
     let unknown = Rc::new(RefCell::new(None));
     let mounts = Rc::new(Cell::new(0));
 
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     app.mount({
         let store = store.clone();
         let fields = Rc::clone(&fields);

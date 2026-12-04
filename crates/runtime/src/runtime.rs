@@ -65,6 +65,9 @@ pub use zenui_view::{ChangeSubject, EventSource, EventTarget, Modifiers};
 
 use zenui_view::WindowTarget;
 
+#[cfg(test)]
+pub(crate) use crate::clock::FakeClock;
+
 // 引擎核心按职责拆分；类型定义与共享常量保留在本模块。
 mod access_key;
 mod context_menu;
@@ -81,12 +84,17 @@ pub(crate) use element_ref::{CapabilityCommand, ElementRefLookup};
 pub use gesture::{GestureSettings, LongPressMenuRequest};
 pub(crate) use mount_attr::{push_mounted_attr, push_relation_attr};
 pub use pointer::PointerSettings;
+pub use schedule::{
+    DeadlineFault, DeadlineFaultKind, DeadlinePhase, DeadlineRegistration, DeadlineSource,
+    DeadlineSourceError, DeadlineSourceId, PreparedDeadlines, ScheduleQuery,
+};
 pub(crate) use spacers::{ensure_spacers, set_spacer_height};
 pub(crate) mod memo_deps;
 mod menu;
 mod mount;
 mod observe;
 mod pointer;
+pub(crate) mod schedule;
 mod session;
 mod snapshot;
 mod state;
@@ -394,6 +402,9 @@ pub enum TurnError {
     },
     /// 本 turn 的处理器、窗口请求或结构结算预算耗尽；已执行写入保留。
     BudgetExceeded(TurnBudget),
+    /// 截止来源在查询、冻结或执行入口失败；该登记已标为 Faulted，其它来源
+    /// 继续，已消费工作不重放。
+    Schedule(DeadlineFault),
 }
 
 /// turn 内响应式或结构结算的 typed 失败。
@@ -480,6 +491,8 @@ pub(crate) enum Resource {
     Event(usize),
     /// 随 owner 释放的 arena 节点；保证文本/Show/For 等没有元素槽的节点也能回收。
     Node(NodeRef),
+    /// 组件截止来源登记槽位与代际；释放后旧句柄与已冻结工作都失效。
+    Deadline(u32, u64),
 }
 
 /// 窗口根 keydown 处理器；调用时从 state 克隆 Rc，避免持有 State 借用。
@@ -512,6 +525,10 @@ pub(crate) enum ModelFieldRead {
 pub(crate) struct OwnerRecord {
     parent: Option<u32>,
     children: Vec<u32>,
+    /// 创建该 owner 时正在挂载的树；组件来源按它决定窗口隐藏/待决关闭时
+    /// 是否参与截止聚合。应用 owner 没有树；窗口根 owner 捕获 factory 的
+    /// 窗口树。
+    tree: Option<TreeSlot>,
     resources: Vec<Resource>,
     /// 本 owner 直接创建的挂载元素槽位；析构时清空并归还。
     elements: Vec<usize>,
@@ -700,6 +717,10 @@ struct FlushScope {
 
 pub(crate) struct State {
     pub(crate) id: u32,
+    /// 构造时选定的唯一时钟来源；只读句柄共享它。
+    pub(crate) clock: crate::clock::RuntimeClock,
+    /// 组件截止来源登记表与调度修订号。
+    pub(crate) deadline: schedule::DeadlineRegistry,
     pub(crate) read_only: u32,
     /// 正在执行 owner cleanup；期间拒绝创建资源与写入。
     pub(crate) disposing: u32,
@@ -939,6 +960,11 @@ pub(crate) struct State {
     /// 已排队、等待宿主弹出的文件选择请求；任务本身在 `tasks` 中。
     pub(crate) pending_file_dialogs: Vec<crate::file_dialog::PendingFileDialog>,
     pub(crate) wake_callback: Arc<RwLock<Option<WakeCallback>>>,
+    /// 调度修订号变化时通知宿主重新核对唯一截止唤醒。
+    ///
+    /// 回调在 State 借用内调用，必须线程安全且不能访问本 runtime；生产宿主
+    /// 只投递一条私有消息。它与 worker 结果唤醒分开，不消费就绪合并标志。
+    pub(crate) schedule_wake_callback: Arc<RwLock<Option<WakeCallback>>>,
     setup_counts: BTreeMap<&'static str, u64>,
     next_instance: u64,
     unmounts: u64,
@@ -1096,6 +1122,11 @@ pub enum RuntimeDiagnostic {
         /// 打开作用域前保存的焦点身份；它已不是当前已提交元素。
         node: NodeId,
     },
+    /// 宿主截止查询中一个来源失败；登记已转为 Faulted，不再参与后续查询。
+    ///
+    /// 宿主聚合查询产生它；tick 中来源的同类失效进入 [`TurnReport::errors`]
+    /// 的 [`TurnError::Schedule`]，不重复记入诊断。
+    DeadlineFault(DeadlineFault),
 }
 
 /// 一条待交付的开发诊断及其产生时的窗口归属。

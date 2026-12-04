@@ -6,7 +6,7 @@
 
 - 行为是 headless 的：`state + event -> next state + commands + timer commands`。它不读时钟、不读几何、不查询元素、不派发事件，也不持有渲染或辅助功能状态。
 - 每个组件、每次挂载拥有一个行为实例；条目、标识与计时器都归 `BehaviorHost`。没有全局 toast 队列或进程级注册表。
-- 时间只经注入时钟进入行为：适配器在事件里携带 `now`（通常取自 `BehaviorHost::now()`），行为用内核一次性计时器安排 `Expire`。到期事件由 `poll_timers` 派发；行为不 sleep、不轮询系统时间。
+- 时间只经 runtime 注入时钟进入行为：适配器在事件里携带 `now`（取自 `BehaviorHost::now()`，其值来自 `RuntimeClock` 在外层 turn 的固定采样），行为用内核一次性计时器安排 `Expire`。`ToastHost` 挂载时把 host 的计时器登记为 runtime 截止来源，到期事件由 `Runtime::dispatch_tick` 冻结并逐条 `fire_timer`；行为不 sleep、不轮询系统时间。
 - 命令沿用弹层语义：`Command::Open` 表示一条 toast 变为可见，`Command::Close` 表示它离开可见。放置、层叠、进出场动画与聚焦由 B03/B09/B07 拥有；本轮模型只决定谁在队列里、何时关闭。
 - 实时区域由适配器投影：`ToastPoliteness::role()` 给出 `status`（礼貌）或 `alert`（立即），渲染器按角色派生 `LiveSetting` 并发出实时区域事件。行为不写辅助功能树，也不自行朗读。
 
@@ -23,7 +23,7 @@
 | 礼貌级别 | `Polite`（`status`） |
 | 去重键 | 无 |
 
-超时是 `Option<Duration>`：`None` 表示常驻，直到显式关闭或窗口生命周期事件；`Some(Duration::ZERO)` 是合法的零延迟，在安排后的下一次计时器轮询到期；`Duration::MAX` 饱和到时钟上限，到达该读数时到期。
+超时是 `Option<Duration>`：`None` 表示常驻，直到显式关闭或窗口生命周期事件；`Some(Duration::ZERO)` 是合法的零延迟，在安排后的下一次 runtime tick 到期；`Duration::MAX` 饱和到时钟上限，到达该读数时到期。
 
 `ToastQueueConfig` 决定队列容量与去重策略：可见上限默认 5（零按 1 处理），去重默认 `Replace`。配置在行为定义构造时固定。
 
@@ -64,7 +64,7 @@
 - 第一个来源进入时，行为用 `now` 计算已流逝时间，冻结剩余时间并取消计时器；第二个来源进入只增加暂停标记，不重复扣减。
 - 仍然有任一来源暂停时，离开一个来源不恢复计时。
 - 最后一个来源离开时，按冻结的剩余时间重新安排；多次暂停/恢复累积扣减，不会重置为完整超时。
-- 在到期时刻或之后到达的暂停事件被忽略：到期优先，下一次轮询仍然关闭该条目。
+- 在到期时刻或之后到达的暂停事件被忽略：到期优先，下一次 tick 仍然关闭该条目。
 - 排队项与常驻项的暂停事件是静默无操作。
 - 替换一个暂停中的条目会把它重置为完整剩余时间，但保持暂停；恢复时才重新安排。
 
@@ -90,7 +90,9 @@
 
 ## owner 生命周期
 
-组件在 setup 中用 `BehaviorCx` 与注入时钟构造行为，并经 `BehaviorHost::mount` 启动。owner 释放后 host 置为停止：派发返回 stale、`poll_timers` 返回 `HostError::Stopped`、未触发的计时器不再触发，`next_timeout` 返回 `None`。窗口隐藏/关闭事件在 owner 释放之前就取消计时器，因此重新显示窗口不会收到旧 toast 的到期事件。行为没有全局单例；两个挂载点之间不共享条目、标识或计时器。
+`ToastHost` 在组件 setup 中用 `MountCx::clock()` 的 `RuntimeClock` 构造行为，并经 `BehaviorHost::mount` 启动；随后用 `MountCx::register_deadline_source` 登记队列来源。来源只持队列弱引用，登记句柄属于宿主 owner：`ToastHost` 卸载、窗口最终关闭或 quit 都会注销它，旧代际的冻结 ticket 成为 stale。owner 释放后 host 置为停止：派发返回 stale、`poll_timers`/`due_timers`/`fire_timer` 返回 `HostError::Stopped`、未触发的计时器不再触发，`next_timeout` 返回 `None`。
+
+窗口隐藏或关闭确认 Pending 时，runtime 先停止该窗口 UI 来源参与聚合与执行：`ToastHost` 与行为都保留，队列状态与暂停标记不被冻结，只是到期不进入宿主计划；show 或 Deny 后仍未取消且已到期的工作下一 tick 执行一次。应用显式调用 `window_hidden()`/`window_closed()` 的事件仍在 owner 释放之前取消计时器并关闭条目。行为没有全局单例；两个挂载点之间不共享条目、标识或计时器。
 
 ## 实时区域
 
@@ -113,7 +115,10 @@
 | 集成 | `crates/behavior/tests/toast/priority.rs` | 优先级准入、驱逐选择、同优先级排队、晋升顺序、替换不重新准入 |
 | 集成 | `crates/behavior/tests/toast/dedupe.rs` | `Ignore`/`Replace`、身份与目标保留、暂停中替换、排队项匹配 |
 | 集成 | `crates/behavior/tests/toast/lifecycle.rs` | 窗口隐藏/关闭、逆序关闭、丢弃排队项、stale 事件、owner cleanup |
+| 来源协议 | `crates/runtime/tests/schedule/main.rs` | 来源登记/冻结/执行、tick 预算、故障隔离、隐藏与待决关闭抑制 |
 | 公共路径 | `crates/zenui/tests/ui/main.rs` | toast 经 facade `zenui::ui::behavior::toast` 可达 |
+| 公共组件 | `crates/zenui/tests/ui/popover_toast.rs` | 键盘与延迟任务入口的计时、运行时到期 |
+| 公共测试宿主 | `crates/test/tests/test_host/popover_toast.rs` | 隐藏窗口抑制、show 后到期、悬停暂停与剩余时间 |
 
 ```sh,run
 cargo test -p zenui-behavior --test toast --locked
@@ -123,7 +128,7 @@ cargo run -p xtask --locked -- check-docs
 
 ## 组件适配
 
-`zenui::ui::ToastHost` 与 `ToastQueue` 的组件契约（固定 lane、注入时钟的调用阶段、实时区域身份、动作与关闭按钮）见[浮层组件](../reference/浮层组件.md)。组件不读系统时间；队列的 `advance` 与应用帧/输入时钟的接线由应用负责。
+`zenui::ui::ToastHost` 与 `ToastQueue` 的组件契约（固定 lane、runtime 截止来源、实时区域身份、动作与关闭按钮）见[浮层组件](../reference/浮层组件.md)。组件不读系统时间，也没有应用 `advance`：测试与 headless 驱动推进 runtime 假时钟后调用 `Runtime::dispatch_tick`，原生宿主由唯一的 OS 截止定时器驱动同一入口。
 
 ## 相关文档
 

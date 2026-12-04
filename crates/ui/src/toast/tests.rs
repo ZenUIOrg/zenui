@@ -10,7 +10,7 @@ use zenui_behavior::popup::DismissReason;
 use zenui_behavior::toast::{ToastId, ToastPriority};
 use zenui_macro::view;
 use zenui_presentation::SnapshotAttr;
-use zenui_runtime::Runtime;
+use zenui_runtime::{FakeClock, Runtime};
 use zenui_style::vocabulary::Role;
 
 use super::*;
@@ -20,7 +20,7 @@ type IdLog = Rc<RefCell<Vec<Option<ToastId>>>>;
 struct Fixture {
     runtime: Runtime,
     queue: ToastQueue,
-    clock: Rc<Cell<Duration>>,
+    clock: FakeClock,
     pushed: IdLog,
 }
 
@@ -39,19 +39,15 @@ fn push_button(
 }
 
 fn mount(max_visible: usize, placement: ToastPlacement) -> Fixture {
-    let clock = Rc::new(Cell::new(Duration::ZERO));
     let pushed: IdLog = Rc::new(RefCell::new(Vec::new()));
     let slot = Rc::new(RefCell::new(None));
     let capture = Rc::clone(&slot);
-    let fixture_clock = Rc::clone(&clock);
     let fixture_pushed = Rc::clone(&pushed);
-    let mut runtime = Runtime::new();
+    let mut runtime = Runtime::with_clock(FakeClock::new());
     runtime
         .mount(move || {
             let queue = ToastQueue::new(ToastOptions::new(max_visible, placement))?;
             *capture.borrow_mut() = Some(queue.clone());
-            let tick_queue = queue.clone();
-            let tick_clock = Rc::clone(&fixture_clock);
             let hover_in = queue.clone();
             let hover_out = queue.clone();
             let close = queue.clone();
@@ -94,12 +90,6 @@ fn mount(max_visible: usize, placement: ToastPlacement) -> Fixture {
                     <button aria:label="Push danger" on:click={move |_| danger()}>"D"</button>
                     <button aria:label="Push action" on:click={move |_| action()}>"A"</button>
                     <button
-                        aria:label="Tick"
-                        on:click={move |_| tick_queue.advance(tick_clock.get())}
-                    >
-                        "Tick"
-                    </button>
-                    <button
                         aria:label="Hover in"
                         on:click={move |_| {
                             if let Some(id) = hover_in.visible().first().copied() {
@@ -135,6 +125,7 @@ fn mount(max_visible: usize, placement: ToastPlacement) -> Fixture {
         })
         .expect("mount toast host");
     let queue = slot.borrow().clone().expect("queue");
+    let clock = runtime.fake_clock().expect("fake runtime clock");
     Fixture {
         runtime,
         queue,
@@ -158,8 +149,9 @@ fn overlay_open(runtime: &Runtime) -> Option<bool> {
 }
 
 fn tick(fixture: &mut Fixture, millis: u64) {
+    // 到期由 runtime tick 结算；测试只推进注入时钟，不再调用组件 advance。
     fixture.clock.set(Duration::from_millis(millis));
-    fixture.runtime.click_label("Tick").expect("tick");
+    fixture.runtime.dispatch_tick().expect("tick");
 }
 
 #[test]

@@ -44,7 +44,7 @@ fn Editor(inputs: Rc<Cell<u32>>) -> MountResult<MountPlan> {
 
 fn editor() -> (Runtime, Rc<Cell<u32>>, NodeId) {
     let inputs = Rc::new(Cell::new(0));
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     app.mount({
         let inputs = inputs.clone();
         move || view! { <Editor inputs={inputs} /> }
@@ -125,7 +125,7 @@ fn SelfClosingEditor() -> MountResult<MountPlan> {
 
 #[test]
 fn an_input_unmounted_by_its_own_handler_keeps_the_next_editor_clean() {
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     app.mount(|| view! { <SelfClosingEditor /> })
         .expect("mount the self-closing editor");
     let draft = node(&app, "draft");
@@ -256,7 +256,7 @@ fn CjkEditor(inputs: Rc<Cell<u32>>) -> MountResult<MountPlan> {
 #[test]
 fn cjk_values_are_edited_at_character_boundaries() {
     let inputs = Rc::new(Cell::new(0));
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     app.mount({
         let inputs = inputs.clone();
         move || view! { <CjkEditor inputs={inputs} /> }
@@ -370,7 +370,7 @@ fn DisabledDuringComposition() -> MountResult<MountPlan> {
 
 #[test]
 fn a_composition_can_always_be_cancelled_even_if_the_input_becomes_disabled() {
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     app.mount(|| view! { <DisabledDuringComposition /> })
         .expect("mount");
     assert!(
@@ -560,7 +560,7 @@ fn FaultingInput() -> MountResult<MountPlan> {
 
 #[test]
 fn an_input_turn_whose_flush_commits_nothing_reports_no_change() {
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     app.mount(|| view! { <FaultingInput /> }).expect("mount");
     // 必须聚焦编辑器，reveal 探针才非空：失败的收尾留下未结算的本地替换与
     // caret，若错误地请求显露，caret/组合差异会在这里暴露。
@@ -602,7 +602,7 @@ fn an_input_turn_whose_flush_commits_nothing_reports_no_change() {
 
 #[test]
 fn a_failed_finalize_does_not_leave_a_stale_baseline_for_the_next_input() {
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     app.mount(|| view! { <FaultingInput /> }).expect("mount");
     app.focus("faulting").expect("focus the input");
 
@@ -636,7 +636,7 @@ fn a_failed_finalize_does_not_leave_a_stale_baseline_for_the_next_input() {
 
 #[test]
 fn a_text_edit_whose_flush_commits_nothing_reports_no_change() {
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     app.mount(|| view! { <FaultingInput /> }).expect("mount");
     let input = node(&app, "faulting");
     app.focus("faulting").expect("focus the input");
@@ -711,7 +711,7 @@ fn CommittingEditFlushFailure() -> MountResult<MountPlan> {
 
 #[test]
 fn a_text_edit_whose_finalize_commits_then_errors_reports_the_committed_change() {
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     app.mount(|| view! { <CommittingEditFlushFailure /> })
         .expect("mount");
     let editor = node(&app, "editor");
@@ -760,7 +760,7 @@ fn PanicWriter() -> MountResult<MountPlan> {
 
 #[test]
 fn a_panicking_input_handler_that_wrote_first_reports_its_committed_write_via_type_text() {
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     app.mount(|| view! { <PanicWriter /> }).expect("mount");
     let input = node(&app, "panic-write");
     app.focus("panic-write").expect("focus the input");
@@ -793,7 +793,7 @@ fn a_panicking_input_handler_that_wrote_first_reports_its_committed_write_via_ty
 
 #[test]
 fn a_panicking_input_handler_that_wrote_first_reports_its_committed_write_via_input() {
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     app.mount(|| view! { <PanicWriter /> }).expect("mount");
 
     let report = app.input("panic-write", "XYZ").expect("contained panic");
@@ -854,7 +854,7 @@ fn PanicChainWriter(depth: u8) -> MountResult<MountPlan> {
 #[test]
 fn a_panicking_text_edit_write_through_memo_hops_reports_changed() {
     for depth in [2_u8, 3] {
-        let mut app = Runtime::new();
+        let mut app = Runtime::with_clock(FakeClock::new());
         app.mount({ move || view! { <PanicChainWriter depth={depth} /> } })
             .expect("mount");
         let input = node(&app, "panic-chain");
@@ -886,7 +886,7 @@ fn a_panicking_text_edit_write_through_memo_hops_reports_changed() {
 #[test]
 fn a_panicking_input_write_through_memo_hops_reports_changed() {
     for depth in [2_u8, 3] {
-        let mut app = Runtime::new();
+        let mut app = Runtime::with_clock(FakeClock::new());
         app.mount({ move || view! { <PanicChainWriter depth={depth} /> } })
             .expect("mount");
         let input = node(&app, "panic-chain");
@@ -926,7 +926,7 @@ fn UnboundPanic() -> MountResult<MountPlan> {
 
 #[test]
 fn an_unbound_text_edit_panic_publishes_the_typed_text_and_reports_it() {
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     app.mount(|| view! { <UnboundPanic /> }).expect("mount");
     let input = node(&app, "unbound-panic");
     app.focus("unbound-panic").expect("focus the input");
@@ -951,7 +951,7 @@ fn an_unbound_text_edit_panic_publishes_the_typed_text_and_reports_it() {
 
 #[test]
 fn a_controlled_panic_edit_rolls_back_the_caret_it_never_committed() {
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     app.mount(|| view! { <SilentPanic /> }).expect("mount");
     let input = node(&app, "silent-panic");
     app.focus("silent-panic").expect("focus the input");
@@ -985,7 +985,7 @@ fn SilentPanic() -> MountResult<MountPlan> {
 
 #[test]
 fn a_handler_panic_without_a_committed_write_reports_no_change() {
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     app.mount(|| view! { <SilentPanic /> }).expect("mount");
     let input = node(&app, "silent-panic");
     app.focus("silent-panic").expect("focus the input");
@@ -1040,7 +1040,7 @@ fn UnboundInput() -> MountResult<MountPlan> {
 
 #[test]
 fn a_controlled_input_replacement_that_the_binding_discards_reports_its_caret() {
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     app.mount(|| view! { <IgnoringControlledInput /> })
         .expect("mount");
     app.focus("controlled").expect("focus the input");
@@ -1067,7 +1067,7 @@ fn a_controlled_input_replacement_that_the_binding_discards_reports_its_caret() 
 
 #[test]
 fn a_discarded_replacement_with_an_identical_committed_frame_reports_no_change() {
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     app.mount(|| view! { <IgnoringControlledInput /> })
         .expect("mount");
     app.focus("controlled").expect("focus the input");
@@ -1091,7 +1091,7 @@ fn a_discarded_replacement_with_an_identical_committed_frame_reports_no_change()
 
 #[test]
 fn a_silent_panic_input_replacement_that_the_binding_discards_reports_no_change() {
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     app.mount(|| view! { <SilentPanic /> }).expect("mount");
     app.focus("silent-panic").expect("focus the input");
     let input = node(&app, "silent-panic");
@@ -1116,7 +1116,7 @@ fn a_silent_panic_input_replacement_that_the_binding_discards_reports_no_change(
 
 #[test]
 fn a_controlled_input_replacement_that_the_binding_accepts_reports_the_change() {
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     app.mount(|| view! { <AcceptingControlledInput /> })
         .expect("mount");
     app.focus("accepted").expect("focus the input");
@@ -1135,7 +1135,7 @@ fn a_controlled_input_replacement_that_the_binding_accepts_reports_the_change() 
 
 #[test]
 fn an_unbound_input_replacement_reports_the_change() {
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     app.mount(|| view! { <UnboundInput /> }).expect("mount");
     app.focus("unbound").expect("focus the input");
 
@@ -1149,7 +1149,7 @@ fn an_unbound_input_replacement_reports_the_change() {
 
 #[test]
 fn an_equal_value_input_replacement_moves_the_caret_and_reports_it() {
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     app.mount(|| view! { <IgnoringControlledInput /> })
         .expect("mount");
     app.focus("controlled").expect("focus the input");
@@ -1172,7 +1172,7 @@ fn an_equal_value_input_replacement_moves_the_caret_and_reports_it() {
 
 #[test]
 fn an_equal_value_input_replacement_at_the_end_reports_no_change() {
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     app.mount(|| view! { <IgnoringControlledInput /> })
         .expect("mount");
     app.focus("controlled").expect("focus the input");
@@ -1226,7 +1226,7 @@ fn UndoFlushFailure() -> MountResult<MountPlan> {
 
 #[test]
 fn undo_and_redo_follow_the_committed_revision_when_the_flush_fails() {
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     app.mount(|| view! { <UndoFlushFailure /> }).expect("mount");
     let editor = node(&app, "editor");
     app.focus("editor").expect("focus the editor");
@@ -1284,7 +1284,7 @@ fn WriteBackInput() -> MountResult<MountPlan> {
 
 #[test]
 fn a_write_back_edit_with_an_identical_committed_frame_reports_no_change() {
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     app.mount(|| view! { <WriteBackInput /> }).expect("mount");
     let input = node(&app, "write-back");
     app.focus("write-back").expect("focus the input");
@@ -1318,7 +1318,7 @@ fn a_write_back_edit_with_an_identical_committed_frame_reports_no_change() {
 
 #[test]
 fn an_empty_click_after_a_failed_input_replacement_reports_no_change() {
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     app.mount(|| view! { <FaultingInput /> }).expect("mount");
     app.focus("faulting").expect("focus the input");
     let input = node(&app, "faulting");
@@ -1383,7 +1383,7 @@ fn PanicFaultInput(armed: Rc<Cell<bool>>) -> MountResult<MountPlan> {
 #[test]
 fn an_empty_click_after_a_failed_panicking_edit_reports_no_change() {
     let armed = Rc::new(Cell::new(true));
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     app.mount({
         let armed = armed.clone();
         move || view! { <PanicFaultInput armed={armed.clone()} /> }
@@ -1463,7 +1463,7 @@ fn KeptSiblingEdit(armed: Rc<Cell<bool>>) -> MountResult<MountPlan> {
 #[test]
 fn a_write_back_edit_reports_a_kept_sibling_text_frame() {
     let armed = Rc::new(Cell::new(false));
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     app.mount({
         let armed = armed.clone();
         move || view! { <KeptSiblingEdit armed={armed.clone()} /> }
@@ -1550,7 +1550,7 @@ fn KeptDiscardEditor(mode: Rc<Cell<u8>>) -> MountResult<MountPlan> {
 /// caret 3（收尾在值阶段之前读到 Memo 故障）。
 fn kept_discard_editor() -> (Runtime, Rc<Cell<u8>>, NodeId) {
     let mode = Rc::new(Cell::new(0_u8));
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     app.mount({
         let mode = mode.clone();
         move || view! { <KeptDiscardEditor mode={mode.clone()} /> }

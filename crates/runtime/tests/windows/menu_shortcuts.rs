@@ -59,7 +59,7 @@ fn a_command_exposes_its_shortcut_binding() {
 
 #[test]
 fn duplicate_normalized_shortcuts_are_a_catalog_error() {
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     let result = app.declare_windows(|catalog| {
         catalog.window(WindowSpec::new("main").primary(), |_| view! { <view /> })?;
         catalog.menu(
@@ -86,7 +86,7 @@ fn duplicate_normalized_shortcuts_are_a_catalog_error() {
 
 #[test]
 fn duplicate_shortcuts_across_submenus_are_rejected() {
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     let result = app.declare_windows(|catalog| {
         catalog.window(WindowSpec::new("main").primary(), |_| view! { <view /> })?;
         catalog.menu(
@@ -114,7 +114,7 @@ fn duplicate_shortcuts_across_submenus_are_rejected() {
 
 #[test]
 fn invalid_shortcut_text_becomes_a_catalog_error() {
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     let result = app.declare_windows(|catalog| {
         catalog.window(WindowSpec::new("main").primary(), |_| view! { <view /> })?;
         catalog.menu(
@@ -133,7 +133,7 @@ fn invalid_shortcut_text_becomes_a_catalog_error() {
 
 #[test]
 fn the_same_shortcut_is_allowed_in_different_windows() {
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     app.declare_windows(|catalog| {
         catalog.window(WindowSpec::new("main").primary(), |_| view! { <view /> })?;
         catalog.window(WindowSpec::new("details"), |_| view! { <view /> })?;

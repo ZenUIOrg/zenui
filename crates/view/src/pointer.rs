@@ -9,8 +9,6 @@
 //! 已提交元素树上执行 capture/target/bubble 阶段，并派生 enter/leave、维护
 //! 指针捕获与 click/dblclick 合成。输入描述本身不携带 runtime 状态。
 
-use std::time::Duration;
-
 use zenui_presentation::NodeId;
 
 use crate::{Attr, Event, EventFlow, IntoHandlerOutcome, Modifiers, MouseButton, Point};
@@ -583,7 +581,6 @@ pub struct PointerInput {
     buttons: PointerButtons,
     pressure: f32,
     modifiers: Modifiers,
-    time: Duration,
     hit_path: Option<HitPath>,
     window: Option<crate::WindowTarget>,
     caret: Option<usize>,
@@ -607,25 +604,10 @@ impl PointerInput {
             buttons: PointerButtons::NONE,
             pressure: 0.0,
             modifiers: Modifiers::new(false, false, false, false),
-            time: Duration::ZERO,
             hit_path: None,
             window: None,
             caret: None,
         }
-    }
-
-    /// 设置宿主单调时钟的采样时刻。
-    ///
-    /// 所有指针输入应使用同一时间原点；手势持续时间与长按截止时间按它
-    /// 比较，混用不同原点会让识别结果失去意义。
-    pub const fn with_time(mut self, time: Duration) -> Self {
-        self.time = time;
-        self
-    }
-
-    /// 采样时刻。
-    pub const fn time(&self) -> Duration {
-        self.time
     }
 
     /// 设置本次变化的按键。

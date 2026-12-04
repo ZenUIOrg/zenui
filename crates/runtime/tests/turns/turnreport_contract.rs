@@ -45,7 +45,7 @@ fn StagingWriteHost() -> MountResult<MountPlan> {
 
 #[test]
 fn a_for_factory_write_is_rejected_as_a_structure_write_and_keeps_the_tree() {
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     app.mount(|| view! { <StagingWriteHost /> }).expect("mount");
     app.click_label("seed").expect("seed");
     app.click_label("arm").expect("arm the staging write");
@@ -113,7 +113,7 @@ fn ShowSlot(when: Memo<bool>, branch: ChildrenFactory) -> MountResult<MountPlan>
 
 #[test]
 fn a_show_factory_write_is_rejected_as_a_structure_write() {
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     app.mount(|| view! { <ShowWriteHost /> }).expect("mount");
     let report = app.click_label("open").expect("the write is contained");
     assert_eq!(report.errors(), [TurnError::StructureWriteRejected]);
@@ -155,7 +155,7 @@ fn WindowB(broken: Signal<bool>) -> MountResult<MountPlan> {
 
 #[test]
 fn every_failing_tree_in_one_flush_is_reported() {
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     let broken = app.setup(|| signal(false)).expect("application setup");
     app.declare_windows(move |catalog| {
         catalog.window(WindowSpec::new("a").primary(), move |_| {
@@ -234,7 +234,7 @@ fn KeydownDeleteHost() -> MountResult<MountPlan> {
 
 #[test]
 fn a_keydown_read_of_a_deleted_rows_field_reports_field_fault() {
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     app.mount(|| view! { <KeydownDeleteHost /> })
         .expect("mount");
     app.click_label("seed").expect("seed");
@@ -303,7 +303,7 @@ fn CycleTurnHost() -> MountResult<MountPlan> {
 
 #[test]
 fn a_click_that_creates_a_memo_cycle_reports_field_fault() {
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     app.mount(|| view! { <CycleTurnHost /> }).expect("mount");
     assert_eq!(app.texts(), ["a", "arm"]);
 
@@ -347,7 +347,7 @@ fn DisposedBorrower(shared: Shared) -> MountResult<MountPlan> {
 #[test]
 fn a_click_after_owner_teardown_reports_field_fault_disposed() {
     let shared: Shared = Rc::new(RefCell::new(None));
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     app.declare_windows({
         let owner = shared.clone();
         let borrower = shared.clone();
@@ -453,7 +453,7 @@ fn DeferredContentHost(kind: DeferredContent, armed: Rc<Cell<bool>>) -> MountRes
 
 fn deferred_content_runtime(kind: DeferredContent) -> (Runtime, Rc<Cell<bool>>, NodeId) {
     let armed = Rc::new(Cell::new(false));
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     app.mount({
         let armed = armed.clone();
         move || view! { <DeferredContentHost kind={kind} armed={armed.clone()} /> }
@@ -713,7 +713,7 @@ fn PanicClassificationHost() -> MountResult<MountPlan> {
 
 #[test]
 fn factory_and_handler_panics_keep_distinct_exact_turn_error_vectors() {
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     app.mount(|| view! { <PanicClassificationHost /> })
         .expect("mount the panic classification host");
 

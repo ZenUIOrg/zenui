@@ -20,7 +20,7 @@ use std::rc::Rc;
 use std::time::Duration;
 
 use zenui_behavior::drag::{DragBehavior, DragEvent};
-use zenui_behavior::kernel::{BehaviorHost, BehaviorKey, Command, HostClock};
+use zenui_behavior::kernel::{BehaviorHost, BehaviorKey, Command, RuntimeClock};
 use zenui_behavior::roving::{RovingAxis, RovingBehavior, RovingConfig, RovingEvent, RovingItem};
 use zenui_behavior::selection::{
     SelectionEvent, SelectionItem, SelectionMode, SelectionModel, SelectionMove, SelectionOutcome,
@@ -120,7 +120,7 @@ pub(crate) struct GridInner {
     pub(crate) view: Signal<GridView>,
     snapshot: RefCell<GridView>,
     model: RefCell<SelectionModel<TableRowKey>>,
-    roving_host: RefCell<BehaviorHost<Command<TableRowKey>, HostClock>>,
+    roving_host: RefCell<BehaviorHost<Command<TableRowKey>, RuntimeClock>>,
     roving_key: BehaviorKey<RovingBehavior<TableRowKey>>,
     pub(crate) store: TableStore,
     info: RefCell<Vec<RowInfo>>,
@@ -163,7 +163,7 @@ pub(crate) struct GridInner {
     headers: Vec<ElementRef>,
     separators: Vec<ElementRef>,
     pub(crate) body: ElementRef,
-    drag_host: RefCell<BehaviorHost<Command<ElementRef>, HostClock>>,
+    drag_host: RefCell<BehaviorHost<Command<ElementRef>, RuntimeClock>>,
     header_drags: Vec<BehaviorKey<DragBehavior<ElementRef>>>,
     separator_drags: Vec<BehaviorKey<DragBehavior<ElementRef>>>,
     reorder: RefCell<Option<ReorderSession>>,
@@ -330,7 +330,8 @@ pub(crate) fn mount(
             .map(|row| RovingItem::with_disabled(row.key, row.label.clone(), row.disabled)),
     );
     let mut cx = mount_cx()?;
-    let mut roving_host = BehaviorHost::mount(&mut cx, HostClock::new())?;
+    let clock = cx.clock()?;
+    let mut roving_host = BehaviorHost::mount(&mut cx, clock)?;
     let roving_key = roving_host
         .start(roving)
         .map_err(|_| MountError::Setup("data grid behavior host is stopped or exhausted"))?;
@@ -392,7 +393,8 @@ pub(crate) fn mount(
     let headers: Vec<ElementRef> = (0..header_count).map(|_| element_ref()).collect();
     let separators: Vec<ElementRef> = (0..header_count).map(|_| element_ref()).collect();
     let body = element_ref();
-    let mut drag_host = BehaviorHost::mount(&mut cx, HostClock::new())?;
+    let clock = cx.clock()?;
+    let mut drag_host = BehaviorHost::mount(&mut cx, clock)?;
     let mut header_drags = Vec::with_capacity(header_count);
     for anchor in &headers {
         header_drags.push(

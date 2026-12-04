@@ -20,7 +20,7 @@ fn an_empty_click_does_not_bump_the_tree_revision() {
     }
 
     let clicks = Rc::new(Cell::new(0));
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     app.mount({
         let clicks = clicks.clone();
         move || view! { <Panel clicks={clicks} /> }
@@ -78,7 +78,7 @@ fn an_equal_signal_write_does_not_bump_the_tree_revision() {
         }
     }
 
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     app.mount(|| view! { <EqualWrite /> }).expect("mount");
     let report = app.refresh().expect("drain the mount report");
     assert!(
@@ -122,7 +122,7 @@ fn an_equal_signal_write_does_not_bump_the_tree_revision() {
 
 #[test]
 fn a_visible_change_bumps_only_the_owning_window_tree() {
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     app.declare_windows(|catalog| {
         catalog.window(WindowSpec::new("a").primary(), |_| {
             let value = signal(0_u32);
@@ -220,7 +220,7 @@ fn a_visible_change_bumps_only_the_owning_window_tree() {
 
 #[test]
 fn appearance_bumps_every_window_tree() {
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     app.declare_windows(|catalog| {
         catalog.window(WindowSpec::new("a").primary(), |_| {
             view! { <text>"a"</text> }

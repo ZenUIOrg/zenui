@@ -170,12 +170,11 @@ fn input(
     kind: PointerEventKind,
     pointer_type: PointerType,
     id: u32,
-    time: u64,
+    _time: u64,
     path: Option<HitPath>,
 ) -> PointerInput {
-    let mut input = PointerInput::new(kind, id, pointer_type, Point::new(10.0, 10.0))
-        .with_time(Duration::from_millis(time))
-        .with_hit_path(path);
+    let mut input =
+        PointerInput::new(kind, id, pointer_type, Point::new(10.0, 10.0)).with_hit_path(path);
     if pointer_type == PointerType::Mouse {
         let changing = matches!(kind, PointerEventKind::Down | PointerEventKind::Up);
         input = input
@@ -200,13 +199,16 @@ fn failures(slot: &Slot) -> u32 {
 }
 
 fn mouse(runtime: &mut Runtime, kind: PointerEventKind, path: Option<HitPath>, time: u64) {
+    if let Some(clock) = runtime.fake_clock() {
+        clock.set(Duration::from_millis(time));
+    }
     let pointer = input(kind, PointerType::Mouse, 1, time, path);
     runtime.dispatch_pointer(pointer).expect("pointer");
 }
 
 #[test]
 fn pointer_down_focuses_and_up_click_activates_exactly_once() {
-    let mut runtime = Runtime::new();
+    let mut runtime = Runtime::with_clock(zenui_runtime::FakeClock::new());
     let (slot, activations) = mount(&mut runtime, false);
     let node = labelled(&runtime);
 
@@ -233,7 +235,7 @@ fn pointer_down_focuses_and_up_click_activates_exactly_once() {
 
 #[test]
 fn release_outside_the_target_clears_the_press_without_activating() {
-    let mut runtime = Runtime::new();
+    let mut runtime = Runtime::with_clock(zenui_runtime::FakeClock::new());
     let (slot, activations) = mount(&mut runtime, false);
     let node = labelled(&runtime);
 
@@ -247,7 +249,7 @@ fn release_outside_the_target_clears_the_press_without_activating() {
 
 #[test]
 fn pointer_cancel_clears_the_press_without_activating() {
-    let mut runtime = Runtime::new();
+    let mut runtime = Runtime::with_clock(zenui_runtime::FakeClock::new());
     let (slot, activations) = mount(&mut runtime, false);
     let node = labelled(&runtime);
 
@@ -259,7 +261,7 @@ fn pointer_cancel_clears_the_press_without_activating() {
 
 #[test]
 fn keyboard_enter_and_space_activate_once_and_repeats_do_not() {
-    let mut runtime = Runtime::new();
+    let mut runtime = Runtime::with_clock(zenui_runtime::FakeClock::new());
     let (slot, activations) = mount(&mut runtime, false);
     let node = labelled(&runtime);
 
@@ -283,7 +285,7 @@ fn keyboard_enter_and_space_activate_once_and_repeats_do_not() {
 
 #[test]
 fn touch_tap_and_mouse_click_each_activate_once() {
-    let mut runtime = Runtime::new();
+    let mut runtime = Runtime::with_clock(zenui_runtime::FakeClock::new());
     let (_slot, activations) = mount(&mut runtime, false);
     let node = labelled(&runtime);
 
@@ -306,7 +308,7 @@ fn touch_tap_and_mouse_click_each_activate_once() {
 
 #[test]
 fn disabled_elements_receive_no_pointer_or_keyboard_activation() {
-    let mut runtime = Runtime::new();
+    let mut runtime = Runtime::with_clock(zenui_runtime::FakeClock::new());
     let (slot, activations) = mount(&mut runtime, true);
     let node = labelled(&runtime);
 
@@ -321,7 +323,7 @@ fn disabled_elements_receive_no_pointer_or_keyboard_activation() {
 
 #[test]
 fn blur_clears_an_in_flight_press() {
-    let mut runtime = Runtime::new();
+    let mut runtime = Runtime::with_clock(zenui_runtime::FakeClock::new());
     let (slot, activations) = mount(&mut runtime, false);
     let node = labelled(&runtime);
 

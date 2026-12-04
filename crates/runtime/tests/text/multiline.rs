@@ -85,7 +85,7 @@ fn Form(multiline: bool, submits: Rc<Cell<u32>>, inputs: Rc<Cell<u32>>) -> Mount
 fn form(multiline: bool) -> (Runtime, Rc<Cell<u32>>, Rc<Cell<u32>>) {
     let submits = Rc::new(Cell::new(0));
     let inputs = Rc::new(Cell::new(0));
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     app.mount({
         let submits = submits.clone();
         let inputs = inputs.clone();
@@ -148,7 +148,7 @@ fn a_read_only_multiline_enter_is_a_silent_no_op() {
             </form>
         }
     }
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     app.mount(|| view! { <ReadOnly /> }).expect("mount");
     let locked = node(&app, "locked");
     app.focus("locked").expect("focus");
@@ -251,7 +251,7 @@ fn max_length_caps_typing_paste_and_composition_commits() {
             />
         }
     }
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     app.mount(|| view! { <Limited /> }).expect("mount");
     let limited = node(&app, "limited");
     app.focus("limited").expect("focus");
@@ -297,7 +297,7 @@ fn read_only_blocks_edits_but_keeps_selection_and_external_replacement() {
             />
         }
     }
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     app.mount(|| view! { <Locked /> }).expect("mount");
     let locked = node(&app, "locked");
     app.focus("locked").expect("focus");
@@ -379,7 +379,7 @@ fn a_read_only_binding_takes_effect_on_the_next_committed_frame() {
             />
         }
     }
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     app.mount(|| view! { <Toggled /> }).expect("mount");
     let toggled = node(&app, "toggled");
     app.focus("toggled").expect("focus");

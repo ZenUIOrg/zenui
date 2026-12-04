@@ -776,7 +776,9 @@ impl Runtime {
             let window = WindowCtx::new(state.borrow().id, key, activation, owner, activation_id);
             let plan = with_owner(owner, || {
                 let _phase = PhaseGuard::enter(Phase::Setup);
-                catch_panic(|| factory(window))
+                // factory 及其根 owner 属于这扇窗口的树：在这里登记的截止来源
+                // 必须随窗口可见性/待决关闭门控，而不是被当成无树的应用来源。
+                with_tree_context(TreeSlot::Window(key), || catch_panic(|| factory(window)))
             });
             let plan = match plan {
                 Ok(Ok(plan)) => plan,

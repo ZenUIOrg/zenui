@@ -7,7 +7,9 @@
 //!
 //! 计时器事件也在同一 host 内派发：`poll_timers` 取到期快照、按截止时间与
 //! 插入顺序派发，然后应用行为新产生的计时器命令。轮询期间新安排的零延迟
-//! 计时器留到下一次轮询，避免无限级联。
+//! 计时器留到下一次轮询，避免无限级联。适配 runtime 截止调度时使用
+//! `due_timers` + `fire_timer`：前者只冻结身份，后者按代际重验并逐项派发，
+//! 已取消或替换的冻结项成为 stale。
 
 use std::any::Any;
 use std::cell::Cell;
@@ -172,6 +174,7 @@ pub struct DispatchReport<C> {
     delivered: bool,
     state_changed: bool,
     commands: Vec<C>,
+    timers_changed: bool,
 }
 
 impl<C> DispatchReport<C> {
@@ -180,14 +183,16 @@ impl<C> DispatchReport<C> {
             delivered: false,
             state_changed: false,
             commands: Vec::new(),
+            timers_changed: false,
         }
     }
 
-    fn delivered(state_changed: bool, commands: Vec<C>) -> Self {
+    fn delivered(state_changed: bool, commands: Vec<C>, timers_changed: bool) -> Self {
         Self {
             delivered: true,
             state_changed,
             commands,
+            timers_changed,
         }
     }
 
@@ -206,6 +211,14 @@ impl<C> DispatchReport<C> {
         &self.commands
     }
 
+    /// 本次派发是否新增、替换或取消了计时器。
+    ///
+    /// 适配器据此推进 runtime 的调度修订号：暂停/恢复等入口可能没有可见
+    /// 帧变化，但仍要更新宿主的唯一截止唤醒。
+    pub fn timers_changed(&self) -> bool {
+        self.timers_changed
+    }
+
     /// 取走应用命令。
     pub fn into_commands(self) -> Vec<C> {
         self.commands
@@ -219,6 +232,7 @@ pub struct TimerReport<C> {
     fired: usize,
     state_changes: usize,
     commands: Vec<C>,
+    timers_changed: bool,
 }
 
 impl<C> TimerReport<C> {
@@ -227,6 +241,7 @@ impl<C> TimerReport<C> {
             fired: 0,
             state_changes: 0,
             commands: Vec::new(),
+            timers_changed: false,
         }
     }
 
@@ -243,6 +258,59 @@ impl<C> TimerReport<C> {
     /// 计时器事件产生的应用命令，按到期顺序。
     pub fn commands(&self) -> &[C] {
         &self.commands
+    }
+
+    /// 本次轮询是否新增、替换或取消了计时器。
+    ///
+    /// 到期事件自身会移除计时器，因此正常触发也置位；适配器据此推进调度
+    /// 修订号，让宿主动态重新安排下一唤醒。
+    pub fn timers_changed(&self) -> bool {
+        self.timers_changed
+    }
+
+    /// 取走应用命令。
+    pub fn into_commands(self) -> Vec<C> {
+        self.commands
+    }
+}
+
+/// 一个已冻结的到期计时器身份。
+///
+/// 只由 [`BehaviorHost::due_timers`] 产生，交给 [`BehaviorHost::fire_timer`]。
+/// 冻结不派发事件；执行前按槽位、代际、计时器 id 与插入版本重验，已取消、
+/// 被替换或实例已停止的 ticket 不会触发旧事件。
+#[non_exhaustive]
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct TimerTicket {
+    slot: u32,
+    generation: u64,
+    id: TimerId,
+    sequence: u64,
+}
+
+/// 一次按冻结身份派发计时器的结果。
+#[non_exhaustive]
+#[derive(Debug)]
+pub struct TimerDispatchReport<C> {
+    state_changed: bool,
+    commands: Vec<C>,
+    timers_changed: bool,
+}
+
+impl<C> TimerDispatchReport<C> {
+    /// 本次计时器事件是否替换了状态。
+    pub fn state_changed(&self) -> bool {
+        self.state_changed
+    }
+
+    /// 计时器事件产生的应用命令。
+    pub fn commands(&self) -> &[C] {
+        &self.commands
+    }
+
+    /// 本次派发是否新增、替换或取消了其它计时器。
+    pub fn timers_changed(&self) -> bool {
+        self.timers_changed
     }
 
     /// 取走应用命令。
@@ -456,10 +524,11 @@ impl<C, Clk: Clock> BehaviorHost<C, Clk> {
         }
         let slot = key.slot;
         let generation = key.generation;
+        let mut timers_changed = false;
         for timer in timers {
-            self.apply_timer(slot, generation, timer);
+            timers_changed |= self.apply_timer(slot, generation, timer);
         }
-        DispatchReport::delivered(changed, commands)
+        DispatchReport::delivered(changed, commands, timers_changed)
     }
 
     /// 结算所有到期计时器。
@@ -473,61 +542,115 @@ impl<C, Clk: Clock> BehaviorHost<C, Clk> {
     /// 宿主已被 owner cleanup 停止时返回 [`HostError::Stopped`]，计时器不会
     /// 触发。
     pub fn poll_timers(&mut self) -> Result<TimerReport<C>, HostError> {
+        let tickets = self.due_timers()?;
+        let mut report = TimerReport::new();
+        for ticket in tickets {
+            let Some(fired) = self.fire_timer(ticket)? else {
+                continue;
+            };
+            report.fired += 1;
+            report.state_changes += usize::from(fired.state_changed);
+            report.commands.extend(fired.commands);
+            report.timers_changed |= fired.timers_changed;
+        }
+        Ok(report)
+    }
+
+    /// 冻结当前到期计时器的身份，不派发事件。
+    ///
+    /// 结果按 `(截止时间, 插入顺序)` 排序；调用方逐项交给
+    /// [`BehaviorHost::fire_timer`]。冻结后取消、替换或停止的计时器在执行时
+    /// 成为 stale，不会触发旧事件；冻结期间新安排的计时器不在本批内。
+    ///
+    /// # Errors
+    ///
+    /// 宿主已被 owner cleanup 停止时返回 [`HostError::Stopped`]。
+    pub fn due_timers(&self) -> Result<Vec<TimerTicket>, HostError> {
         if self.is_stopped() {
             return Err(HostError::Stopped);
         }
         let now = self.clock.now();
-        let mut due = Vec::new();
-        let mut remaining = Vec::with_capacity(self.timers.len());
-        for entry in self.timers.drain(..) {
-            if entry.deadline <= now {
-                due.push(entry);
-            } else {
-                remaining.push(entry);
-            }
-        }
-        self.timers = remaining;
+        let mut due: Vec<&TimerEntry> = self
+            .timers
+            .iter()
+            .filter(|entry| entry.deadline <= now)
+            .collect();
         due.sort_by_key(|entry| (entry.deadline, entry.sequence));
+        Ok(due
+            .into_iter()
+            .map(|entry| TimerTicket {
+                slot: entry.slot,
+                generation: entry.generation,
+                id: entry.id,
+                sequence: entry.sequence,
+            })
+            .collect())
+    }
 
-        let mut report = TimerReport::new();
-        for entry in due {
-            let TimerEntry {
-                slot,
-                generation,
-                event,
-                ..
-            } = entry;
-            let outcome = {
-                let Some(entry_slot) = self.slots.get_mut(slot as usize) else {
-                    continue;
-                };
-                if entry_slot.generation != generation {
-                    continue;
-                }
-                let Some(live) = entry_slot.live.as_mut() else {
-                    continue;
-                };
-                let Live { behavior, state } = live;
-                let mut event = event;
-                behavior.dispatch(state.as_mut(), event.as_mut())
-            };
-            let ErasedDispatch {
-                matched,
-                changed,
-                commands,
-                timers,
-            } = outcome;
-            if !matched {
-                continue;
-            }
-            report.fired += 1;
-            report.state_changes += usize::from(changed);
-            report.commands.extend(commands);
-            for timer in timers {
-                self.apply_timer(slot, generation, timer);
-            }
+    /// 按冻结身份重验并派发一个到期的计时器。
+    ///
+    /// 返回 `Ok(None)` 表示 ticket 已经 stale：计时器被取消、替换、实例已
+    /// 停止或已由更早的调用派发。命中时报文与应用命令与 `poll_timers` 相同，
+    /// 新安排的计时器即使零延迟也留到下一次轮询。
+    ///
+    /// # Errors
+    ///
+    /// 宿主已被 owner cleanup 停止时返回 [`HostError::Stopped`]。
+    pub fn fire_timer(
+        &mut self,
+        ticket: TimerTicket,
+    ) -> Result<Option<TimerDispatchReport<C>>, HostError> {
+        if self.is_stopped() {
+            return Err(HostError::Stopped);
         }
-        Ok(report)
+        let Some(index) = self.timers.iter().position(|entry| {
+            entry.slot == ticket.slot
+                && entry.generation == ticket.generation
+                && entry.id == ticket.id
+                && entry.sequence == ticket.sequence
+        }) else {
+            return Ok(None);
+        };
+        let TimerEntry {
+            slot,
+            generation,
+            event,
+            ..
+        } = self.timers.remove(index);
+        // 到期事件本身移除了一个计时器；即使过渡不再安排新计时器，宿主的
+        // 截止唤醒也必须重算。报告因此从命中起就置位。
+        let mut timers_changed = true;
+        let outcome = {
+            let Some(entry_slot) = self.slots.get_mut(slot as usize) else {
+                return Ok(None);
+            };
+            if entry_slot.generation != generation {
+                return Ok(None);
+            }
+            let Some(live) = entry_slot.live.as_mut() else {
+                return Ok(None);
+            };
+            let Live { behavior, state } = live;
+            let mut event = event;
+            behavior.dispatch(state.as_mut(), event.as_mut())
+        };
+        let ErasedDispatch {
+            matched,
+            changed,
+            commands,
+            timers,
+        } = outcome;
+        if !matched {
+            return Ok(None);
+        }
+        for timer in timers {
+            timers_changed |= self.apply_timer(slot, generation, timer);
+        }
+        Ok(Some(TimerDispatchReport {
+            state_changed: changed,
+            commands,
+            timers_changed,
+        }))
     }
 
     /// 距离下一个计时器到期的剩余时间；没有计时器或宿主已停止时返回
@@ -567,7 +690,8 @@ impl<C, Clk: Clock> BehaviorHost<C, Clk> {
         Some(index)
     }
 
-    fn apply_timer(&mut self, slot: u32, generation: u64, timer: ErasedTimerCommand) {
+    /// 应用一条计时器命令；返回计时器集合是否真的变化。
+    fn apply_timer(&mut self, slot: u32, generation: u64, timer: ErasedTimerCommand) -> bool {
         match timer {
             ErasedTimerCommand::Set { id, after, event } => {
                 let deadline = self.clock.now().saturating_add(after);
@@ -583,11 +707,14 @@ impl<C, Clk: Clock> BehaviorHost<C, Clk> {
                     sequence: self.sequence,
                     event,
                 });
+                true
             }
             ErasedTimerCommand::Cancel { id } => {
+                let before = self.timers.len();
                 self.timers.retain(|entry| {
                     !(entry.slot == slot && entry.generation == generation && entry.id == id)
                 });
+                self.timers.len() != before
             }
         }
     }

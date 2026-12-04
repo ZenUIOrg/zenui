@@ -37,7 +37,7 @@ fn style_of(runtime: &Runtime, label: &str, property: Property) -> Option<StyleV
 
 #[test]
 fn a_scroll_view_publishes_a_named_role_and_mounts_its_children() {
-    let mut runtime = Runtime::new();
+    let mut runtime = Runtime::with_clock(FakeClock::new());
     runtime
         .mount(|| {
             view! {
@@ -60,7 +60,7 @@ fn a_scroll_view_publishes_a_named_role_and_mounts_its_children() {
 
 #[test]
 fn the_viewport_can_be_focused_and_the_option_removes_the_tab_stop() {
-    let mut runtime = Runtime::new();
+    let mut runtime = Runtime::with_clock(FakeClock::new());
     runtime
         .mount(|| {
             view! {
@@ -77,7 +77,7 @@ fn the_viewport_can_be_focused_and_the_option_removes_the_tab_stop() {
         snapshot.find_label("Scroller").map(|element| element.id())
     );
 
-    let mut unfocusable = Runtime::new();
+    let mut unfocusable = Runtime::with_clock(FakeClock::new());
     unfocusable
         .mount(|| {
             view! {
@@ -104,7 +104,7 @@ fn the_viewport_can_be_focused_and_the_option_removes_the_tab_stop() {
 
 #[test]
 fn a_control_reference_focuses_the_viewport_from_a_handler() {
-    let mut runtime = Runtime::new();
+    let mut runtime = Runtime::with_clock(FakeClock::new());
     runtime
         .mount(|| {
             let control = element_ref();
@@ -138,7 +138,7 @@ fn a_control_reference_focuses_the_viewport_from_a_handler() {
 
 #[test]
 fn the_axis_option_maps_to_per_axis_overflow() {
-    let mut runtime = Runtime::new();
+    let mut runtime = Runtime::with_clock(FakeClock::new());
     runtime
         .mount(|| {
             view! {
@@ -196,7 +196,7 @@ fn the_axis_option_maps_to_per_axis_overflow() {
 
 #[test]
 fn scrollbar_and_size_options_reach_the_committed_styles() {
-    let mut runtime = Runtime::new();
+    let mut runtime = Runtime::with_clock(FakeClock::new());
     runtime
         .mount(|| {
             view! {
@@ -230,7 +230,7 @@ fn scrollbar_and_size_options_reach_the_committed_styles() {
 
 #[test]
 fn an_empty_label_is_rejected_at_mount() {
-    let mut runtime = Runtime::new();
+    let mut runtime = Runtime::with_clock(FakeClock::new());
     let result = runtime.mount(|| {
         view! {
             <ScrollView label="  " options={ScrollViewOptions::default()}>
@@ -243,7 +243,7 @@ fn an_empty_label_is_rejected_at_mount() {
 
 #[test]
 fn a_negative_size_is_rejected_at_mount() {
-    let mut runtime = Runtime::new();
+    let mut runtime = Runtime::with_clock(FakeClock::new());
     let result = runtime.mount(|| {
         view! {
             <ScrollView

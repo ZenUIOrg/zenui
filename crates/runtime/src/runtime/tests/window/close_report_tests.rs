@@ -51,7 +51,7 @@ fn declare_channel_windows(app: &mut Runtime, state: Rc<RefCell<State>>) {
 /// 的 Creation/Context/Write，并按同一优先级进入报告。
 #[test]
 fn a_panicking_close_handler_reports_pre_taken_channels_in_order() {
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     let state = app.state.clone();
     declare_channel_windows(&mut app, state);
     let main = app.show("main").expect("show the primary window");
@@ -137,7 +137,7 @@ fn CloseMainBoom() -> MountResult<MountPlan> {
 /// [panic, first, extra, Context, Write]。
 #[test]
 fn close_panic_residual_channels_precede_the_drain_group() {
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     let state = app.state.clone();
     let (main_broken, seed) = app
         .setup(|| (signal(false), signal(false)))
@@ -215,7 +215,7 @@ fn close_panic_residual_channels_precede_the_drain_group() {
 /// 承诺完整的预取顺序。
 #[test]
 fn a_close_panic_inside_an_outer_turn_folds_the_residual_write() {
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     let state = app.state.clone();
     declare_channel_windows(&mut app, state);
     let main = app.show("main").expect("show the primary window");

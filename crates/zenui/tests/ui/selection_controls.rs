@@ -67,7 +67,7 @@ fn CheckboxProbe(
 #[test]
 fn checkbox_toggles_once_per_pointer_keyboard_and_access_key_activation() {
     let log = Rc::new(RefCell::new(Vec::new()));
-    let mut runtime = Runtime::new();
+    let mut runtime = Runtime::with_clock(FakeClock::new());
     runtime
         .mount({
             let log = Rc::clone(&log);
@@ -146,7 +146,7 @@ fn MixedCheckboxProbe(log: Rc<RefCell<Vec<bool>>>) -> MountResult<MountPlan> {
 #[test]
 fn a_mixed_checkbox_activates_to_checked_and_clears_the_partial_state() {
     let log = Rc::new(RefCell::new(Vec::new()));
-    let mut runtime = Runtime::new();
+    let mut runtime = Runtime::with_clock(FakeClock::new());
     runtime
         .mount({
             let log = Rc::clone(&log);
@@ -187,7 +187,7 @@ fn disabled_and_read_only_checkboxes_never_change_state() {
         ToggleControlConfig::default().read_only(true),
     ] {
         let log = Rc::new(RefCell::new(Vec::new()));
-        let mut runtime = Runtime::new();
+        let mut runtime = Runtime::with_clock(FakeClock::new());
         runtime
             .mount({
                 let log = Rc::clone(&log);
@@ -268,7 +268,7 @@ fn UncontrolledMixedCheckboxProbe(log: Rc<RefCell<Vec<bool>>>) -> MountResult<Mo
 #[test]
 fn an_uncontrolled_checkbox_commits_locally_without_a_parent_signal() {
     let log = Rc::new(RefCell::new(Vec::new()));
-    let mut runtime = Runtime::new();
+    let mut runtime = Runtime::with_clock(FakeClock::new());
     runtime
         .mount({
             let log = Rc::clone(&log);
@@ -288,7 +288,7 @@ fn an_uncontrolled_checkbox_commits_locally_without_a_parent_signal() {
 #[test]
 fn an_uncontrolled_mixed_checkbox_starts_partial_and_activates_to_checked() {
     let log = Rc::new(RefCell::new(Vec::new()));
-    let mut runtime = Runtime::new();
+    let mut runtime = Runtime::with_clock(FakeClock::new());
     runtime
         .mount({
             let log = Rc::clone(&log);
@@ -332,7 +332,7 @@ fn UncontrolledSwitchProbe(log: Rc<RefCell<Vec<bool>>>) -> MountResult<MountPlan
 #[test]
 fn an_uncontrolled_switch_commits_locally() {
     let log = Rc::new(RefCell::new(Vec::new()));
-    let mut runtime = Runtime::new();
+    let mut runtime = Runtime::with_clock(FakeClock::new());
     runtime
         .mount({
             let log = Rc::clone(&log);
@@ -363,7 +363,7 @@ fn UncontrolledRadioProbe(log: Rc<RefCell<Vec<usize>>>) -> MountResult<MountPlan
 #[test]
 fn an_uncontrolled_radio_group_commits_locally() {
     let log = Rc::new(RefCell::new(Vec::new()));
-    let mut runtime = Runtime::new();
+    let mut runtime = Runtime::with_clock(FakeClock::new());
     runtime
         .mount({
             let log = Rc::clone(&log);
@@ -382,7 +382,7 @@ fn an_uncontrolled_radio_group_commits_locally() {
 fn a_controlled_checkbox_does_not_commit_locally_or_double_emit() {
     let log = Rc::new(RefCell::new(Vec::new()));
     let pending = Rc::new(Cell::new(None));
-    let mut runtime = Runtime::new();
+    let mut runtime = Runtime::with_clock(FakeClock::new());
     runtime
         .mount({
             let log = Rc::clone(&log);
@@ -435,7 +435,7 @@ fn SwitchProbe(log: Rc<RefCell<Vec<bool>>>) -> MountResult<MountPlan> {
 #[test]
 fn a_switch_uses_the_same_activation_but_keeps_switch_semantics() {
     let log = Rc::new(RefCell::new(Vec::new()));
-    let mut runtime = Runtime::new();
+    let mut runtime = Runtime::with_clock(FakeClock::new());
     runtime
         .mount({
             let log = Rc::clone(&log);
@@ -489,7 +489,7 @@ fn RadioProbe(log: Rc<RefCell<Vec<usize>>>, config: RadioGroupConfig) -> MountRe
 
 fn mount_radio(config: RadioGroupConfig) -> (Runtime, Rc<RefCell<Vec<usize>>>) {
     let log = Rc::new(RefCell::new(Vec::new()));
-    let mut runtime = Runtime::new();
+    let mut runtime = Runtime::with_clock(FakeClock::new());
     runtime
         .mount({
             let log = Rc::clone(&log);
@@ -631,7 +631,7 @@ fn ControlledRadioProbe(
 fn a_controlled_radio_group_waits_for_the_parent_and_does_not_double_emit() {
     let log = Rc::new(RefCell::new(Vec::new()));
     let pending = Rc::new(Cell::new(None));
-    let mut runtime = Runtime::new();
+    let mut runtime = Runtime::with_clock(FakeClock::new());
     runtime
         .mount({
             let log = Rc::clone(&log);

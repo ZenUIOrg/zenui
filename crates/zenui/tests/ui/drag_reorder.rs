@@ -91,15 +91,18 @@ fn selected_label(runtime: &Runtime) -> Option<String> {
 }
 
 fn pointer_input(
+    runtime: &Runtime,
     kind: PointerEventKind,
     x: f32,
     y: f32,
     path: Option<HitPath>,
     time: u64,
 ) -> PointerInput {
-    let mut input = PointerInput::new(kind, 1, PointerType::Mouse, Point::new(x, y))
-        .with_time(Duration::from_millis(time))
-        .with_hit_path(path);
+    if let Some(clock) = runtime.fake_clock() {
+        clock.set(Duration::from_millis(time));
+    }
+    let mut input =
+        PointerInput::new(kind, 1, PointerType::Mouse, Point::new(x, y)).with_hit_path(path);
     if matches!(kind, PointerEventKind::Down | PointerEventKind::Up) {
         input = input.with_button(Some(MouseButton::Primary)).with_buttons(
             if kind == PointerEventKind::Down {
@@ -126,15 +129,8 @@ fn press_handle(
         HitLevel::new(row, Rect::new(0.0, y - 16.0, 300.0, ROW_HEIGHT)),
         HitLevel::new(root, root_rect),
     ]);
-    runtime
-        .dispatch_pointer(pointer_input(
-            PointerEventKind::Down,
-            8.0,
-            y,
-            Some(path),
-            time,
-        ))
-        .expect("pointer down");
+    let input = pointer_input(runtime, PointerEventKind::Down, 8.0, y, Some(path), time);
+    runtime.dispatch_pointer(input).expect("pointer down");
     runtime
         .dispatch_intent(Intent::press(handle, None))
         .expect("press intent");
@@ -145,15 +141,8 @@ fn press_row(runtime: &mut Runtime, row: NodeId, root: NodeId, root_rect: Rect, 
         HitLevel::new(row, Rect::new(0.0, y - 16.0, 300.0, ROW_HEIGHT)),
         HitLevel::new(root, root_rect),
     ]);
-    runtime
-        .dispatch_pointer(pointer_input(
-            PointerEventKind::Down,
-            8.0,
-            y,
-            Some(path),
-            time,
-        ))
-        .expect("pointer down");
+    let input = pointer_input(runtime, PointerEventKind::Down, 8.0, y, Some(path), time);
+    runtime.dispatch_pointer(input).expect("pointer down");
     runtime
         .dispatch_intent(Intent::press(row, None))
         .expect("press intent");
@@ -171,33 +160,24 @@ fn release_on_row(
         HitLevel::new(row, Rect::new(0.0, y - 16.0, 300.0, ROW_HEIGHT)),
         HitLevel::new(root, root_rect),
     ]);
-    runtime
-        .dispatch_pointer(pointer_input(
-            PointerEventKind::Up,
-            8.0,
-            y,
-            Some(path),
-            time,
-        ))
-        .expect("pointer up");
+    let input = pointer_input(runtime, PointerEventKind::Up, 8.0, y, Some(path), time);
+    runtime.dispatch_pointer(input).expect("pointer up");
 }
 
 fn move_to(runtime: &mut Runtime, y: f32, time: u64) {
-    runtime
-        .dispatch_pointer(pointer_input(PointerEventKind::Move, 8.0, y, None, time))
-        .expect("pointer move");
+    let input = pointer_input(runtime, PointerEventKind::Move, 8.0, y, None, time);
+    runtime.dispatch_pointer(input).expect("pointer move");
 }
 
 fn release(runtime: &mut Runtime, y: f32, time: u64) {
-    runtime
-        .dispatch_pointer(pointer_input(PointerEventKind::Up, 8.0, y, None, time))
-        .expect("pointer up");
+    let input = pointer_input(runtime, PointerEventKind::Up, 8.0, y, None, time);
+    runtime.dispatch_pointer(input).expect("pointer up");
 }
 
 fn reorder(options: DragReorderOptions) -> (Runtime, OrderLog, SelectionLog) {
     let orders: OrderLog = Rc::new(RefCell::new(Vec::new()));
     let selections: SelectionLog = Rc::new(RefCell::new(Vec::new()));
-    let mut runtime = Runtime::new();
+    let mut runtime = Runtime::with_clock(FakeClock::new());
     {
         let orders = Rc::clone(&orders);
         let selections = Rc::clone(&selections);
@@ -357,7 +337,7 @@ fn cancelling_a_drag_restores_the_committed_order() {
 
 #[test]
 fn keyboard_moves_focus_reorders_and_skips_disabled_items() {
-    let mut runtime = Runtime::new();
+    let mut runtime = Runtime::with_clock(FakeClock::new());
     let orders: OrderLog = Rc::new(RefCell::new(Vec::new()));
     {
         let orders = Rc::clone(&orders);
@@ -485,7 +465,7 @@ fn a_controlled_order_accepts_or_ignores_reorder_proposals() {
 
     fn mount_controlled(converge: bool) -> (Runtime, OrderLog) {
         let orders: OrderLog = Rc::new(RefCell::new(Vec::new()));
-        let mut runtime = Runtime::new();
+        let mut runtime = Runtime::with_clock(FakeClock::new());
         {
             let orders = Rc::clone(&orders);
             runtime
@@ -569,7 +549,7 @@ fn controlled_selection_accepts_and_ignores_proposals() {
 
     fn mount_selection(converge: bool) -> (Runtime, SelectionLog) {
         let keys: SelectionLog = Rc::new(RefCell::new(Vec::new()));
-        let mut runtime = Runtime::new();
+        let mut runtime = Runtime::with_clock(FakeClock::new());
         {
             let keys = Rc::clone(&keys);
             runtime

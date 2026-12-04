@@ -70,6 +70,9 @@ pub(crate) fn install<R>(state: &Rc<RefCell<State>>, f: impl FnOnce() -> R) -> R
     let outermost = CURRENT.with(|current| current.borrow().is_empty());
     let _gate = outermost.then(|| zenui_core::model::install_write_gate(model_write_gate()));
     CURRENT.with(|current| current.borrow_mut().push(Rc::clone(state)));
+    // 最外层入口采样一次时钟，作为该 runtime 在整个 turn 内的固定读数；
+    // 嵌套 install 继承已有读数，退出（包括 unwind）时清除。
+    let _sample = crate::clock::sample_installed(state);
     let guard = Guard;
     let result = f();
     drop(guard);

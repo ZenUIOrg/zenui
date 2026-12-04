@@ -17,7 +17,7 @@ fn labelled(snapshot: &PresentationSnapshot, label: &str) -> NodeId {
 
 #[test]
 fn focus_and_blur_capabilities_settle_at_turn_end() {
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     let target_slot = Rc::new(Cell::new(None));
     let errors = Rc::new(RefCell::new(Vec::new()));
     let handle = Rc::clone(&target_slot);
@@ -77,7 +77,7 @@ fn focus_and_blur_capabilities_settle_at_turn_end() {
 fn direct_plan_construction_can_bind_a_reference() {
     use crate::view::{element_with_ref, text_static};
 
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     let reference = app
         .element_ref_in(app.app_owner())
         .expect("create a ref outside component setup");
@@ -99,7 +99,7 @@ fn direct_plan_construction_can_bind_a_reference() {
 
 #[test]
 fn capability_settlement_is_bounded_for_focus_ping_pong() {
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     app.mount(move || {
         let first = element_ref();
         let second = element_ref();
@@ -144,7 +144,7 @@ fn capability_settlement_is_bounded_for_focus_ping_pong() {
 
 #[test]
 fn a_bound_ref_keeps_its_element_across_value_updates() {
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     let owner = app.app_owner();
     let text = app
         .signal_in(owner, String::from("first"))
@@ -174,7 +174,7 @@ fn a_bound_ref_keeps_its_element_across_value_updates() {
 
 #[test]
 fn unbound_and_wrong_runtime_references_return_explicit_errors() {
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     let unbound = app
         .element_ref_in(app.app_owner())
         .expect("create an unbound ref");
@@ -187,7 +187,7 @@ fn unbound_and_wrong_runtime_references_return_explicit_errors() {
     .expect("mount");
     assert_eq!(*observed.borrow(), Some(Err(ElementRefError::Unbound)));
 
-    let mut other = Runtime::new();
+    let mut other = Runtime::with_clock(FakeClock::new());
     let observed = Rc::new(RefCell::new(None));
     let observed_for_mount = Rc::clone(&observed);
     let foreign = app
@@ -208,12 +208,12 @@ fn unbound_and_wrong_runtime_references_return_explicit_errors() {
 
 #[test]
 fn binding_a_foreign_reference_fails_the_mount() {
-    let first = Runtime::new();
+    let first = Runtime::with_clock(FakeClock::new());
     let foreign = first
         .element_ref_in(first.app_owner())
         .expect("create a ref in the first runtime");
 
-    let mut second = Runtime::new();
+    let mut second = Runtime::with_clock(FakeClock::new());
     let error = second
         .mount(move || view! { <button ref={foreign}>"Foreign"</button> })
         .expect_err("a foreign runtime reference is rejected");
@@ -225,7 +225,7 @@ fn binding_a_foreign_reference_fails_the_mount() {
 
 #[test]
 fn duplicate_bindings_resolve_to_the_latest_live_element() {
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     let target_slot = Rc::new(Cell::new(None));
     let errors = Rc::new(RefCell::new(Vec::new()));
     let handle = Rc::clone(&target_slot);
@@ -313,7 +313,7 @@ thread_local! {
 
 #[test]
 fn a_disposed_owner_makes_the_reference_stale() {
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     let errors = Rc::new(RefCell::new(Vec::new()));
     let fresh_results = Rc::new(RefCell::new(Vec::new()));
     let errors_for_mount = Rc::clone(&errors);
@@ -379,7 +379,7 @@ fn BranchHandle() -> MountResult<MountPlan> {
 
 #[test]
 fn scroll_and_close_report_typed_results() {
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     let errors = Rc::new(RefCell::new(Vec::new()));
     let errors_for_mount = Rc::clone(&errors);
     app.mount(move || {
@@ -436,7 +436,7 @@ fn scroll_and_close_report_typed_results() {
 
 #[test]
 fn scroll_commands_carry_their_kind_to_the_host() {
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     app.mount(|| {
         let target = element_ref();
         view! {
@@ -476,7 +476,7 @@ fn scroll_commands_carry_their_kind_to_the_host() {
 
 #[test]
 fn relations_publish_typed_targets_and_follow_rebinding() {
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     app.mount(move || {
         let title = element_ref();
         let caption = element_ref();
@@ -552,12 +552,12 @@ fn relations_publish_typed_targets_and_follow_rebinding() {
 
 #[test]
 fn a_foreign_relation_reference_fails_the_mount() {
-    let first = Runtime::new();
+    let first = Runtime::with_clock(FakeClock::new());
     let foreign = first
         .element_ref_in(first.app_owner())
         .expect("create a ref in the first runtime");
 
-    let mut second = Runtime::new();
+    let mut second = Runtime::with_clock(FakeClock::new());
     let error = second
         .mount(move || view! { <view labelled-by={foreign} /> })
         .expect_err("a foreign relation reference is rejected");
@@ -569,7 +569,7 @@ fn a_foreign_relation_reference_fails_the_mount() {
 
 #[test]
 fn a_stale_relation_reference_fails_the_window_mount() {
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     app.declare_windows(|catalog| {
         catalog.window(WindowSpec::new("main").primary(), |_window| {
             let shown = signal(true);
@@ -605,7 +605,7 @@ fn a_stale_relation_reference_fails_the_window_mount() {
 
 #[test]
 fn a_relation_follows_the_latest_live_duplicate_binding() {
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     app.mount(move || {
         let title = element_ref();
         let shown = signal(true);
@@ -722,7 +722,7 @@ fn row_labels(snapshot: &PresentationSnapshot) -> Vec<(NodeId, String)> {
 
 #[test]
 fn focus_and_anchor_keep_the_element_identity_across_reorder() {
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     app.mount(|| view! { <ReorderRows /> }).expect("mount");
     app.click_text("Seed").expect("seed");
     let before = row_labels(&app.presentation().expect("snapshot"));
@@ -819,7 +819,7 @@ fn RelationReorderRows() -> MountResult<MountPlan> {
 
 #[test]
 fn a_relation_follows_the_bound_element_across_reorder() {
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     app.mount(|| view! { <RelationReorderRows /> })
         .expect("mount");
     app.click_text("Seed").expect("seed");
@@ -882,7 +882,7 @@ fn UnmountableTarget() -> MountResult<MountPlan> {
 
 #[test]
 fn an_unmounted_focus_target_and_anchor_return_explicit_errors() {
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     app.mount(|| view! { <UnmountableTarget /> })
         .expect("mount");
 
@@ -914,7 +914,7 @@ fn an_unmounted_focus_target_and_anchor_return_explicit_errors() {
 
 #[test]
 fn closing_a_window_invalidates_its_ref_capabilities_and_anchors() {
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     app.declare_windows(|catalog| {
         catalog.window(WindowSpec::new("main").primary(), |_window| {
             let target = element_ref();
@@ -969,7 +969,7 @@ fn closing_a_window_invalidates_its_ref_capabilities_and_anchors() {
 
 #[test]
 fn implicit_creation_in_a_handler_is_rejected_and_leaves_a_stale_handle() {
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     let leaked = Rc::new(Cell::new(None));
     let stale = Rc::new(RefCell::new(None));
     let leaked_for_mount = Rc::clone(&leaked);

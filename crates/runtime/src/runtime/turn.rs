@@ -90,6 +90,7 @@ impl fmt::Display for TurnError {
                 "turn budget exceeded (handlers {}, window requests {}, structure rounds {})",
                 budget.handlers, budget.window_requests, budget.structure_rounds
             ),
+            Self::Schedule(fault) => write!(f, "{fault}"),
         }
     }
 }

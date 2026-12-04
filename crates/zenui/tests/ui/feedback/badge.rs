@@ -9,7 +9,7 @@ use super::support::{children, direct_text, element, snapshot, style};
 #[test]
 fn a_count_badge_caps_the_visible_text_and_keeps_a_short_name() {
     for (count, expected) in [(0, "0"), (5, "5"), (99, "99"), (100, "99+"), (1000, "99+")] {
-        let mut runtime = Runtime::new();
+        let mut runtime = Runtime::with_clock(FakeClock::new());
         runtime
             .mount(move || {
                 view! {
@@ -33,7 +33,7 @@ fn a_count_badge_caps_the_visible_text_and_keeps_a_short_name() {
 
 #[test]
 fn a_custom_max_changes_the_cap_and_a_label_overrides_the_name() {
-    let mut runtime = Runtime::new();
+    let mut runtime = Runtime::with_clock(FakeClock::new());
     runtime
         .mount(|| {
             view! {
@@ -52,7 +52,7 @@ fn a_custom_max_changes_the_cap_and_a_label_overrides_the_name() {
 
 #[test]
 fn a_text_badge_renders_its_text_and_a_dot_has_no_content() {
-    let mut runtime = Runtime::new();
+    let mut runtime = Runtime::with_clock(FakeClock::new());
     runtime
         .mount(|| {
             view! {
@@ -107,7 +107,7 @@ fn LiveBadge() -> MountResult<MountPlan> {
 
 #[test]
 fn a_reactive_count_updates_the_visible_cap_text() {
-    let mut runtime = Runtime::new();
+    let mut runtime = Runtime::with_clock(FakeClock::new());
     runtime.mount(|| view! { <LiveBadge /> }).expect("mount");
     let presenting = snapshot(&runtime);
     let badge = presenting
@@ -128,7 +128,7 @@ fn a_reactive_count_updates_the_visible_cap_text() {
 
 #[test]
 fn a_dot_without_a_name_and_a_zero_max_are_rejected() {
-    let mut runtime = Runtime::new();
+    let mut runtime = Runtime::with_clock(FakeClock::new());
     let error = runtime
         .mount(|| {
             view! { <Badge content={BadgeContent::dot()} options={BadgeOptions::default()} /> }
@@ -136,7 +136,7 @@ fn a_dot_without_a_name_and_a_zero_max_are_rejected() {
         .expect_err("an unnamed dot is not a usable control");
     assert!(matches!(error, MountError::Component("Badge")), "{error:?}");
 
-    let mut runtime = Runtime::new();
+    let mut runtime = Runtime::with_clock(FakeClock::new());
     let error = runtime
         .mount(|| {
             view! {

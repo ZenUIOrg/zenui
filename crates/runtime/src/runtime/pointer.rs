@@ -5,7 +5,7 @@
 //! 每个指针的捕获与 click/dblclick 计数。事件几何是瞬时值，不进入快照。
 
 use std::collections::BTreeMap;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use super::gesture::GestureState;
 use super::input::*;
@@ -121,7 +121,8 @@ struct PointerSequence {
 
 /// 最近一次释放产生的 click 计数。
 struct LastClick {
-    at: Instant,
+    /// runtime 时钟读数；与行为计时器共用同一来源，不使用进程级 `Instant`。
+    at: Duration,
     position: Point,
     count: u8,
     node: NodeId,
@@ -553,6 +554,8 @@ impl Runtime {
             let mut text_drag = false;
             let mut report = TurnReport::default();
             let _phase = self.enter_event_phase();
+            // 本 turn 全部分支共用入口采样；手势时长与多击计数都读它。
+            let now = with_state(|state| state.runtime_now());
             // 手势识别只看按下时的目标与之后同一次交互的采样；pointerdown
             // 之外的类别由会话保存几何。tap 延后到 pointerup 路由之后派发。
             let gesture_node = (kind == PointerEventKind::Down)
@@ -564,6 +567,7 @@ impl Runtime {
                 gesture_node,
                 input.hit_path(),
                 &input,
+                now,
                 &mut report,
             )?;
 
@@ -1139,12 +1143,12 @@ impl Runtime {
 
     fn next_pointer_click_count(&self, node: NodeId, tree: TreeSlot, position: Point) -> u8 {
         let settings = with_state(|state| state.pointer_settings());
-        let now = Instant::now();
+        let now = with_state(|state| state.runtime_now());
         let count = with_state(|state| match state.pointer.last_click.as_ref() {
             Some(last)
                 if last.node == node
                     && last.tree == tree
-                    && now.duration_since(last.at) <= settings.double_click_time()
+                    && now.saturating_sub(last.at) <= settings.double_click_time()
                     && distance(last.position, position) <= settings.double_click_distance() =>
             {
                 last.count.saturating_add(1).min(3)

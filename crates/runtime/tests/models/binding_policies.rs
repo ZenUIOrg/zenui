@@ -83,7 +83,7 @@ fn KeepHost() -> MountResult<MountPlan> {
 
 #[test]
 fn a_later_field_failure_keeps_the_last_text_attr_and_show_branch() {
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     app.mount(|| view! { <KeepHost /> }).expect("mount");
 
     app.click_label("seed").expect("seed a row");
@@ -170,7 +170,7 @@ fn a_later_field_failure_keeps_the_last_text_attr_and_show_branch() {
 
 #[test]
 fn a_first_field_failure_leaves_text_empty_and_the_boolean_attr_absent() {
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     app.mount(|| view! { <Host /> }).expect("mount");
 
     app.click_label("seed").expect("seed a row");

@@ -7,7 +7,7 @@ use zenui::prelude::*;
 use zenui_demo::*;
 
 fn runtime() -> Runtime {
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     open_todo_window(&mut app).expect("open window");
     app
 }
@@ -146,7 +146,7 @@ fn Controls(clicks: Rc<Cell<u32>>, keys: Rc<Cell<u32>>) -> MountResult<MountPlan
 fn controls() -> (Runtime, Rc<Cell<u32>>, Rc<Cell<u32>>) {
     let clicks = Rc::new(Cell::new(0));
     let keys = Rc::new(Cell::new(0));
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     app.mount({
         let clicks = clicks.clone();
         let keys = keys.clone();

@@ -14,7 +14,7 @@ fn date(year: i32, month: u8, day: u8) -> CivilDate {
 
 #[test]
 fn the_calendar_mounts_through_the_public_component_path() {
-    let mut runtime = Runtime::new();
+    let mut runtime = Runtime::with_clock(FakeClock::new());
     runtime
         .mount(|| {
             view! {
@@ -47,7 +47,7 @@ fn the_calendar_mounts_through_the_public_component_path() {
 
 #[test]
 fn the_date_picker_mounts_through_the_public_component_path() {
-    let mut runtime = Runtime::new();
+    let mut runtime = Runtime::with_clock(FakeClock::new());
     runtime
         .mount(|| {
             view! {

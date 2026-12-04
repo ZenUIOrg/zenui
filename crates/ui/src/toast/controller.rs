@@ -4,21 +4,25 @@
 //! 后的空 lane 由下一条晋升 toast 接管。这样存活 toast 的 live region 节点
 //! 身份保持不变，关闭与新建不会让同一段文本被重复播报。
 //!
-//! 时间只经注入时钟：控制器保存最近一次 [`ToastQueue::advance`] 的读数，所有
-//! 用户事件都携带同一读数。调用这些方法的位置与写 `Signal` 相同，必须是
-//! 事件或交付处理器；应用可以把自己的帧/输入时刻传进来。
+//! 时间只经 runtime 注入时钟：控制器的事件读数与计时器截止共用同一来源，
+//! 到期由 [`zenui_runtime::Runtime::dispatch_tick`] 结算；应用不再调用
+//! `advance`，也不需要给 Toast 补 Tick。托管来源在 `ToastHost` 挂载时登记，
+//! 悬停/焦点暂停只改变计时器集合，并推进调度修订号。
 
-use std::cell::{Cell, RefCell};
-use std::collections::{HashMap, HashSet};
-use std::rc::Rc;
+use std::cell::RefCell;
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::rc::{Rc, Weak};
 use std::time::Duration;
 
-use zenui_behavior::kernel::{BehaviorHost, BehaviorKey, Clock, Command};
+use zenui_behavior::kernel::{BehaviorHost, BehaviorKey, Command, RuntimeClock, TimerTicket};
 use zenui_behavior::popup::DismissReason;
 use zenui_behavior::toast::{
     ToastBehavior, ToastConfig, ToastEvent, ToastId, ToastPhase, ToastPoliteness, ToastState,
 };
-use zenui_runtime::{Memo, MountResult, Read, Signal, mount_cx};
+use zenui_runtime::{
+    DeadlineRegistration, DeadlineSource, DeadlineSourceError, Memo, MountResult,
+    PreparedDeadlines, Read, Signal, mount_cx,
+};
 
 use super::options::{ToastAction, ToastOptions, ToastRequest, ToastVariant};
 
@@ -94,17 +98,6 @@ impl ToastClosed {
 /// 未取走的关闭记录保留上限；诊断不随会话长度无界增长。
 const RETAINED_CLOSES: usize = 64;
 
-/// 注入时钟：控制器在每次 `advance` 时写入读数。
-struct ManualClock {
-    now: Rc<Cell<Duration>>,
-}
-
-impl Clock for ManualClock {
-    fn now(&self) -> Duration {
-        self.now.get()
-    }
-}
-
 /// 队列与组件共享的 toast 控制器。
 ///
 /// 在挂载期（组件 setup 或窗口 factory）创建；`Clone` 共享同一份队列。
@@ -115,7 +108,7 @@ pub struct ToastQueue {
 }
 
 struct ToastCore {
-    host: BehaviorHost<Command<ToastKey>, ManualClock>,
+    host: BehaviorHost<Command<ToastKey>, RuntimeClock>,
     key: BehaviorKey<ToastBehavior<ToastKey>>,
     options: ToastOptions,
     lanes: Vec<Signal<Option<ToastSlot>>>,
@@ -124,6 +117,71 @@ struct ToastCore {
     actions: HashMap<ToastKey, ToastAction>,
     next_key: ToastKey,
     closed: Vec<ToastClosed>,
+    /// 最近一次 `ToastHost` 挂载登记的来源；卸载后旧代际是无操作。
+    registration: Option<DeadlineRegistration>,
+}
+
+/// `ToastHost` 挂载时登记的截止来源。
+///
+/// 来源只持队列的弱引用：队列可以比宿主活得久，但登记寿命属于宿主 owner。
+/// 队列在 BehaviorHost 里保存计时器；`prepare` 冻结计时器身份，执行时逐项
+/// 重验，暂停/恢复/替换都表现为冻结项 stale 或新的下一截止。
+struct ToastDeadlineSource {
+    core: Weak<RefCell<ToastCore>>,
+    frozen: VecDeque<TimerTicket>,
+}
+
+impl DeadlineSource for ToastDeadlineSource {
+    fn next_timeout(&mut self) -> Result<Option<Duration>, DeadlineSourceError> {
+        let Some(core) = self.core.upgrade() else {
+            return Err(DeadlineSourceError::Stopped);
+        };
+        let core = core.try_borrow().map_err(|_| {
+            DeadlineSourceError::failed("query toast timers", "the toast queue is already borrowed")
+        })?;
+        Ok(core.host.next_timeout())
+    }
+
+    fn prepare(&mut self) -> Result<Option<PreparedDeadlines>, DeadlineSourceError> {
+        self.frozen.clear();
+        let Some(core) = self.core.upgrade() else {
+            return Err(DeadlineSourceError::Stopped);
+        };
+        let core = core.try_borrow().map_err(|_| {
+            DeadlineSourceError::failed(
+                "prepare toast timers",
+                "the toast queue is already borrowed",
+            )
+        })?;
+        let tickets = core.host.due_timers().map_err(|_| {
+            DeadlineSourceError::failed("prepare toast timers", "the behavior host is stopped")
+        })?;
+        let due = u32::try_from(tickets.len()).map_err(|_| {
+            DeadlineSourceError::failed("prepare toast timers", "too many due timers")
+        })?;
+        if due == 0 {
+            return Ok(None);
+        }
+        self.frozen.extend(tickets);
+        Ok(Some(PreparedDeadlines::new(due)))
+    }
+
+    fn execute_next(&mut self) -> Result<bool, DeadlineSourceError> {
+        let Some(ticket) = self.frozen.pop_front() else {
+            return Ok(false);
+        };
+        let Some(core) = self.core.upgrade() else {
+            return Err(DeadlineSourceError::Stopped);
+        };
+        let mut core = core.try_borrow_mut().map_err(|_| {
+            DeadlineSourceError::failed(
+                "execute toast timer",
+                "the toast queue is already borrowed",
+            )
+        })?;
+        core.fire_timer(ticket)?;
+        Ok(!self.frozen.is_empty())
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -144,13 +202,8 @@ impl ToastQueue {
     /// 挂载错误。
     pub fn new(options: ToastOptions) -> MountResult<Self> {
         let mut cx = mount_cx()?;
-        let now = Rc::new(Cell::new(Duration::ZERO));
-        let mut host = BehaviorHost::mount(
-            &mut cx,
-            ManualClock {
-                now: Rc::clone(&now),
-            },
-        )?;
+        let clock = cx.clock()?;
+        let mut host = BehaviorHost::mount(&mut cx, clock)?;
         let key = host
             .start(ToastBehavior::new(options.queue_config()))
             .map_err(|_| zenui_runtime::MountError::Component("ToastHost"))?;
@@ -173,6 +226,7 @@ impl ToastQueue {
                 actions: HashMap::new(),
                 next_key: 1,
                 closed: Vec::new(),
+                registration: None,
             })),
         })
     }
@@ -201,18 +255,11 @@ impl ToastQueue {
         self.with_core(|core| core.pause(id, entered, Pause::Focus));
     }
 
-    /// 把注入时钟推进到 `now` 并结算到期计时器。
-    ///
-    /// 时间可以倒退；仍在未来的计时器不会提前触发，已经移除的条目对应的
-    /// 到期事件是 stale。
-    pub fn advance(&self, now: Duration) {
-        self.with_core(|core| core.advance(now));
-    }
-
     /// 窗口隐藏：关闭全部可见 toast、丢弃排队项并取消计时器。
     pub fn window_hidden(&self) {
         self.with_core(|core| {
             let report = core.host.dispatch(&core.key, ToastEvent::WindowHidden);
+            core.schedule_tracked(report.timers_changed());
             core.reconcile(report.state_changed());
         });
     }
@@ -221,8 +268,28 @@ impl ToastQueue {
     pub fn window_closed(&self) {
         self.with_core(|core| {
             let report = core.host.dispatch(&core.key, ToastEvent::WindowClosed);
+            core.schedule_tracked(report.timers_changed());
             core.reconcile(report.state_changed());
         });
+    }
+
+    /// `ToastHost` 挂载时登记本队列的截止来源。
+    ///
+    /// 登记属于宿主 owner；卸载、窗口最终关闭或 quit 自动注销。重复挂载会
+    /// 用新登记替换控制器持有的句柄；一个队列仍只应挂载一个宿主。
+    pub(crate) fn register_timer_source(&self) -> MountResult<()> {
+        let cx = mount_cx()?;
+        let source = ToastDeadlineSource {
+            core: Rc::downgrade(&self.core),
+            frozen: VecDeque::new(),
+        };
+        let registration = cx.register_deadline_source(source)?;
+        let mut core = self
+            .core
+            .try_borrow_mut()
+            .map_err(|_| zenui_runtime::MountError::Component("ToastHost"))?;
+        core.registration = Some(registration);
+        Ok(())
     }
 
     /// 取走最近一次状态替换产生的关闭记录，按 `Close` 命令顺序。
@@ -421,14 +488,17 @@ impl ToastCore {
         if let Some(dedupe) = &request.dedupe {
             config = config.with_dedupe(dedupe.clone());
         }
-        self.host
-            .dispatch(&self.key, ToastEvent::Enqueue { toast: config, now })
-            .state_changed()
+        let report = self
+            .host
+            .dispatch(&self.key, ToastEvent::Enqueue { toast: config, now });
+        self.schedule_tracked(report.timers_changed());
+        report.state_changed()
     }
 
     fn dismiss(&mut self, id: ToastId) {
         let now = self.host.now();
         let report = self.host.dispatch(&self.key, ToastEvent::Close { id, now });
+        self.schedule_tracked(report.timers_changed());
         self.reconcile(report.state_changed());
     }
 
@@ -440,16 +510,35 @@ impl ToastCore {
             (Pause::Focus, true) => ToastEvent::FocusIn { id, now },
             (Pause::Focus, false) => ToastEvent::FocusOut { id, now },
         };
-        let _ = self.host.dispatch(&self.key, event);
+        let report = self.host.dispatch(&self.key, event);
+        // 暂停/恢复可能没有可见帧变化，但确实改变了下一次截止。
+        self.schedule_tracked(report.timers_changed());
     }
 
-    fn advance(&mut self, now: Duration) {
-        self.host.clock().now.set(now);
-        if let Ok(report) = self.host.poll_timers() {
-            // 被取消、已关闭或暂停的条目不会触发关闭；`fired` 只用于
-            // 诊断，队列状态仍是唯一事实。
-            let changed = report.state_changes() > 0;
-            self.reconcile(changed);
+    /// 按冻结身份派发一条到期计时器；返回该 ticket 是否被消费。
+    ///
+    /// 已被取消、替换或暂停的 ticket 是 stale：不关闭条目，也不重放旧事件。
+    fn fire_timer(&mut self, ticket: TimerTicket) -> Result<(), DeadlineSourceError> {
+        let report = match self.host.fire_timer(ticket) {
+            Ok(Some(report)) => report,
+            Ok(None) => return Ok(()),
+            Err(_) => return Err(DeadlineSourceError::Stopped),
+        };
+        self.schedule_tracked(report.timers_changed());
+        // 被取消、已关闭或暂停的条目不会触发关闭；队列状态仍是唯一事实。
+        self.reconcile(report.state_changed());
+        Ok(())
+    }
+
+    fn mark_schedule(&self) {
+        if let Some(registration) = &self.registration {
+            registration.note_schedule_changed();
+        }
+    }
+
+    fn schedule_tracked(&self, changed: bool) {
+        if changed {
+            self.mark_schedule();
         }
     }
 

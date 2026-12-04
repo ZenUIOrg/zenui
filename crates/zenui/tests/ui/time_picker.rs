@@ -87,7 +87,7 @@ fn press(runtime: &mut Runtime, key: Key) {
 fn mount(value: TimePickerValue, options: TimePickerOptions) -> (Runtime, Log) {
     let log: Log = Rc::new(RefCell::new(Vec::new()));
     let capture = Rc::clone(&log);
-    let mut runtime = Runtime::new();
+    let mut runtime = Runtime::with_clock(FakeClock::new());
     runtime
         .mount(move || {
             view! {
@@ -257,7 +257,7 @@ fn readonly_and_disabled_pickers_refuse_edits() {
 
 #[test]
 fn a_zero_step_or_inverted_bounds_is_a_mount_error() {
-    let mut runtime = Runtime::new();
+    let mut runtime = Runtime::with_clock(FakeClock::new());
     let zero = runtime.mount(|| {
         view! {
             <TimePicker
@@ -270,7 +270,7 @@ fn a_zero_step_or_inverted_bounds_is_a_mount_error() {
     });
     assert!(zero.is_err(), "a zero step is rejected");
 
-    let mut runtime = Runtime::new();
+    let mut runtime = Runtime::with_clock(FakeClock::new());
     let inverted = runtime.mount(|| {
         view! {
             <TimePicker
@@ -285,7 +285,7 @@ fn a_zero_step_or_inverted_bounds_is_a_mount_error() {
     });
     assert!(inverted.is_err(), "min > max is rejected");
 
-    let mut runtime = Runtime::new();
+    let mut runtime = Runtime::with_clock(FakeClock::new());
     let outside = runtime.mount(|| {
         view! {
             <TimePicker

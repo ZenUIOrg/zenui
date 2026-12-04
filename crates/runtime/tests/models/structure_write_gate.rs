@@ -148,7 +148,7 @@ fn gate_host(kind: u8) -> GateHost {
     store.insert(note(2, "B")).expect("insert B");
     let ids = store.ids();
     let seen = Rc::new(RefCell::new(Vec::new()));
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     app.mount({
         let store = store.clone();
         let seen = Rc::clone(&seen);
@@ -287,7 +287,7 @@ fn show_branch_store_writes_are_rejected_before_apply() {
     store.insert(note(1, "A")).expect("insert A");
     let before = store.ids();
     SHOW_STORE.with(|slot| *slot.borrow_mut() = Some(store.clone()));
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     app.mount(|| view! { <ShowGateHost /> })
         .expect("mount the show host");
 
@@ -340,7 +340,7 @@ fn ReadOnlyForHost(store: RowStore<Note>, target: RowId) -> MountResult<MountPla
 fn reads_during_staging_are_allowed() {
     let store = note_store();
     let first = store.insert(note(1, "A")).expect("insert A").0;
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     app.mount({
         let store = store.clone();
         move || view! { <ReadOnlyForHost store={store} target={first} /> }
@@ -394,7 +394,7 @@ fn EventHandlerHost(store: RowStore<Note>) -> MountResult<MountPlan> {
 fn event_handler_store_writes_are_not_gated() {
     let store = note_store();
     store.insert(note(1, "A")).expect("insert A");
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     app.mount({
         let store = store.clone();
         move || view! { <EventHandlerHost store={store} /> }
@@ -422,7 +422,7 @@ fn event_handler_store_writes_are_not_gated() {
 fn delivery_store_writes_are_not_gated() {
     let store = note_store();
     store.insert(note(1, "A")).expect("insert A");
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     let window_store = store.clone();
     app.declare_windows(move |catalog| {
         let view_store = window_store.clone();
@@ -505,7 +505,7 @@ fn mount_time_factory_store_writes_are_rejected() {
     let store = note_store();
     store.insert(note(1, "A")).expect("insert A");
     let before = store.ids();
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     let error = app
         .mount({
             let store = store.clone();

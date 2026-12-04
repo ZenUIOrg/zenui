@@ -36,7 +36,7 @@ fn LocalValue() -> MountResult<MountPlan> {
 
 #[test]
 fn reads_share_one_root_until_the_tree_revision_changes() {
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     app.mount(|| view! { <LocalValue /> })
         .expect("mount the value");
 
@@ -88,7 +88,7 @@ fn reads_share_one_root_until_the_tree_revision_changes() {
 
 #[test]
 fn a_hidden_window_defers_its_snapshot_while_flush_stays_synchronous() {
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     let shared = app
         .setup(|| signal(String::from("initial")))
         .expect("application setup");

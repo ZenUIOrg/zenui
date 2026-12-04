@@ -28,15 +28,18 @@ fn hit_path(divider: NodeId, divider_rect: Rect, root: NodeId, root_rect: Rect) 
 }
 
 fn pointer_input(
+    runtime: &Runtime,
     kind: PointerEventKind,
     x: f32,
     y: f32,
     path: Option<HitPath>,
     time: u64,
 ) -> PointerInput {
-    let mut input = PointerInput::new(kind, 1, PointerType::Mouse, Point::new(x, y))
-        .with_time(Duration::from_millis(time))
-        .with_hit_path(path);
+    if let Some(clock) = runtime.fake_clock() {
+        clock.set(Duration::from_millis(time));
+    }
+    let mut input =
+        PointerInput::new(kind, 1, PointerType::Mouse, Point::new(x, y)).with_hit_path(path);
     if matches!(kind, PointerEventKind::Down | PointerEventKind::Up) {
         input = input.with_button(Some(MouseButton::Primary)).with_buttons(
             if kind == PointerEventKind::Down {
@@ -106,15 +109,8 @@ fn press(
     time: u64,
 ) {
     let path = hit_path(divider, DIVIDER, root, rect);
-    runtime
-        .dispatch_pointer(pointer_input(
-            PointerEventKind::Down,
-            x,
-            y,
-            Some(path),
-            time,
-        ))
-        .expect("pointer down");
+    let input = pointer_input(runtime, PointerEventKind::Down, x, y, Some(path), time);
+    runtime.dispatch_pointer(input).expect("pointer down");
     runtime
         .dispatch_intent(Intent::press(divider, None))
         .expect("press intent");
@@ -122,34 +118,25 @@ fn press(
 
 fn press_vertical(runtime: &mut Runtime, divider: NodeId, root: NodeId, x: f32, y: f32, time: u64) {
     let path = hit_path(divider, VERTICAL_DIVIDER, root, VERTICAL_ROOT);
-    runtime
-        .dispatch_pointer(pointer_input(
-            PointerEventKind::Down,
-            x,
-            y,
-            Some(path),
-            time,
-        ))
-        .expect("pointer down");
+    let input = pointer_input(runtime, PointerEventKind::Down, x, y, Some(path), time);
+    runtime.dispatch_pointer(input).expect("pointer down");
     runtime
         .dispatch_intent(Intent::press(divider, None))
         .expect("press intent");
 }
 
 fn move_to(runtime: &mut Runtime, x: f32, y: f32, time: u64) {
-    runtime
-        .dispatch_pointer(pointer_input(PointerEventKind::Move, x, y, None, time))
-        .expect("pointer move");
+    let input = pointer_input(runtime, PointerEventKind::Move, x, y, None, time);
+    runtime.dispatch_pointer(input).expect("pointer move");
 }
 
 fn release(runtime: &mut Runtime, x: f32, y: f32, time: u64) {
-    runtime
-        .dispatch_pointer(pointer_input(PointerEventKind::Up, x, y, None, time))
-        .expect("pointer up");
+    let input = pointer_input(runtime, PointerEventKind::Up, x, y, None, time);
+    runtime.dispatch_pointer(input).expect("pointer up");
 }
 
 fn split(ratio: SplitRatio, options: SplitOptions, changes: NumberLog, ends: NumberLog) -> Runtime {
-    let mut runtime = Runtime::new();
+    let mut runtime = Runtime::with_clock(FakeClock::new());
     runtime
         .mount(move || {
             ResizableSplit::builder()
@@ -356,8 +343,9 @@ fn a_double_click_resets_to_the_configured_ratio() {
         (500, PointerEventKind::Down),
         (600, PointerEventKind::Up),
     ] {
+        let input = pointer_input(&runtime, kind, 200.0, 50.0, Some(path.clone()), time);
         runtime
-            .dispatch_pointer(pointer_input(kind, 200.0, 50.0, Some(path.clone()), time))
+            .dispatch_pointer(input)
             .expect("double click sequence");
     }
     assert_eq!(ratio_value(&runtime), 25.0);
@@ -402,7 +390,7 @@ fn ControlledSplit(converge: bool, proposals: NumberLog) -> MountResult<MountPla
 
 fn controlled(converge: bool) -> (Runtime, NumberLog) {
     let proposals: NumberLog = Rc::new(RefCell::new(Vec::new()));
-    let mut runtime = Runtime::new();
+    let mut runtime = Runtime::with_clock(FakeClock::new());
     {
         let proposals = Rc::clone(&proposals);
         runtime

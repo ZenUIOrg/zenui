@@ -15,7 +15,7 @@ fn record(log: &Log, entry: &'static str) {
 #[test]
 fn keydown_runs_capture_target_and_bubble_in_path_order() {
     let log: Log = Rc::new(RefCell::new(Vec::new()));
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     app.mount({
         let log = log.clone();
         move || {
@@ -80,7 +80,7 @@ fn keydown_runs_capture_target_and_bubble_in_path_order() {
 #[test]
 fn enter_and_space_activate_a_focused_button_through_the_default() {
     let clicks: Rc<RefCell<Vec<&'static str>>> = Rc::new(RefCell::new(Vec::new()));
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     app.mount({
         let clicks = clicks.clone();
         move || {
@@ -116,7 +116,7 @@ fn enter_and_space_activate_a_focused_button_through_the_default() {
 #[test]
 fn consuming_keydown_stops_the_default_action() {
     let clicks: Rc<RefCell<Vec<&'static str>>> = Rc::new(RefCell::new(Vec::new()));
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     app.mount({
         let clicks = clicks.clone();
         move || {
@@ -170,7 +170,7 @@ fn editing_keys_update_the_committed_text_input() {
         }
     }
 
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     app.mount(|| view! { <Draft /> }).expect("mount");
     let input = app
         .presentation()
@@ -232,7 +232,7 @@ fn ArrowFault() -> MountResult<MountPlan> {
 #[test]
 fn an_arrow_default_whose_flush_never_commits_reports_no_change() {
     for key in [Key::ArrowRight, Key::End] {
-        let mut app = Runtime::new();
+        let mut app = Runtime::with_clock(FakeClock::new());
         app.mount(|| view! { <ArrowFault /> }).expect("mount");
         let input = app
             .presentation()
@@ -292,7 +292,7 @@ fn an_arrow_default_whose_flush_never_commits_reports_no_change() {
 
 #[test]
 fn a_rejected_default_edit_restores_the_idle_phase() {
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     app.mount(|| {
         view! {
             <view>
@@ -346,7 +346,7 @@ fn a_rejected_default_edit_restores_the_idle_phase() {
 
 #[test]
 fn tab_traverses_focus_inside_the_window() {
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     app.declare_windows(|catalog| {
         catalog.window(WindowSpec::new("main").primary(), |_| {
             view! {
@@ -400,7 +400,7 @@ fn tab_traverses_focus_inside_the_window() {
 #[test]
 fn window_keydown_is_the_fallback_without_focus() {
     let log: Log = Rc::new(RefCell::new(Vec::new()));
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     app.declare_windows({
         let log = log.clone();
         move |catalog| {
@@ -446,7 +446,7 @@ fn window_keydown_is_the_fallback_without_focus() {
 #[test]
 fn a_window_keydown_panic_is_a_typed_turn_error_and_the_slot_stays_usable() {
     let calls = Rc::new(Cell::new(0));
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     app.declare_windows({
         let calls = calls.clone();
         move |catalog| {
@@ -485,7 +485,7 @@ fn a_window_keydown_panic_is_a_typed_turn_error_and_the_slot_stays_usable() {
 fn reopening_a_window_requires_fresh_keydown_registration() {
     let calls = Rc::new(Cell::new(0));
     let first = Rc::new(Cell::new(true));
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     app.declare_windows({
         let calls = calls.clone();
         let first = first.clone();
@@ -537,7 +537,7 @@ fn keydown_into_a_disabled_subtree_runs_no_stage_or_default() {
     let clicks = Rc::new(Cell::new(0));
     let inputs = Rc::new(Cell::new(0));
     let submits = Rc::new(Cell::new(0));
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     app.mount({
         let log = log.clone();
         let clicks = clicks.clone();
@@ -695,7 +695,7 @@ fn keydown_exposes_modifiers_physical_code_and_repeat() {
         }
     }
 
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     app.mount({
         let control = control.clone();
         let physical = physical.clone();
@@ -757,7 +757,7 @@ fn TabFlushFailure() -> MountResult<MountPlan> {
 
 #[test]
 fn tab_focus_flush_failure_is_reported_once_in_the_keydown_turn() {
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     app.declare_windows(|catalog| {
         catalog.window(WindowSpec::new("main").primary(), |_| {
             view! { <TabFlushFailure /> }
@@ -826,7 +826,7 @@ fn TabStalledRetry() -> MountResult<MountPlan> {
 
 #[test]
 fn a_stalled_tab_retry_reports_its_published_change() {
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     app.declare_windows(|catalog| {
         catalog.window(WindowSpec::new("main").primary(), |_| {
             view! { <TabStalledRetry /> }
@@ -885,7 +885,7 @@ fn count_text(app: &Runtime) -> String {
 
 #[test]
 fn a_keydown_handler_that_writes_visible_presentation_reports_changed() {
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     app.mount(|| view! { <KeyWriteHost /> }).expect("mount");
     let writer = app
         .presentation()
@@ -921,7 +921,7 @@ fn a_keydown_handler_that_writes_visible_presentation_reports_changed() {
 #[test]
 fn a_direct_keydown_reports_the_same_target_and_change_as_the_routed_path() {
     let target = Rc::new(Cell::new(None));
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     app.mount({
         let target = target.clone();
         move || view! { <KeyWriter target={target.clone()} /> }
@@ -989,7 +989,7 @@ fn KeyWriter(target: Rc<Cell<Option<EventTarget>>>) -> MountResult<MountPlan> {
 
 #[test]
 fn a_direct_keydown_without_writes_reports_no_change() {
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     app.mount(|| {
         view! {
             <view>
@@ -1020,7 +1020,7 @@ fn a_direct_keydown_without_writes_reports_no_change() {
 
 #[test]
 fn an_unhandled_keydown_reports_no_change() {
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     app.mount(|| view! { <view><button aria:label="plain">"Plain"</button></view> })
         .expect("mount");
     let plain = app
@@ -1040,7 +1040,7 @@ fn an_unhandled_keydown_reports_no_change() {
 #[test]
 fn a_window_keydown_with_focus_targets_the_focused_node() {
     let target = Rc::new(Cell::new(None));
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     app.declare_windows({
         let target = target.clone();
         move |catalog| {
@@ -1092,7 +1092,7 @@ fn a_window_keydown_with_focus_targets_the_focused_node() {
 #[test]
 fn a_window_keydown_without_focus_targets_the_window() {
     let target = Rc::new(Cell::new(None));
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     app.declare_windows({
         let target = target.clone();
         move |catalog| {
@@ -1129,7 +1129,7 @@ fn a_window_keydown_without_focus_targets_the_window() {
 
 #[test]
 fn a_window_tab_move_reports_changed_and_its_focus_reveal() {
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     app.declare_windows(|catalog| {
         catalog.window(WindowSpec::new("main").primary(), |_| {
             view! {
@@ -1190,7 +1190,7 @@ fn TabWriterHost() -> MountResult<MountPlan> {
 
 #[test]
 fn a_window_tab_that_keeps_focus_reports_the_committed_keydown_write() {
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     app.declare_windows(|catalog| {
         catalog.window(WindowSpec::new("main").primary(), |_| {
             view! { <TabWriterHost /> }
@@ -1242,7 +1242,7 @@ fn ControlledEnterWriter() -> MountResult<MountPlan> {
 
 #[test]
 fn an_enter_default_reports_the_keydown_handler_write_on_a_controlled_checkbox() {
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     app.mount(|| view! { <ControlledEnterWriter /> })
         .expect("mount");
     let gate = app
@@ -1266,7 +1266,7 @@ fn an_enter_default_reports_the_keydown_handler_write_on_a_controlled_checkbox()
         "the checked binding remains authoritative"
     );
 
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     app.declare_windows(|catalog| {
         catalog.window(WindowSpec::new("main").primary(), |_| {
             view! { <ControlledEnterWriter /> }
@@ -1319,7 +1319,7 @@ fn TabChainWriter(depth: u8) -> MountResult<MountPlan> {
 #[test]
 fn a_window_tab_write_through_two_and_three_memo_hops_reports_changed() {
     for depth in [2_u8, 3] {
-        let mut app = Runtime::new();
+        let mut app = Runtime::with_clock(FakeClock::new());
         app.declare_windows({
             move |catalog| {
                 catalog.window(WindowSpec::new("main").primary(), move |_| {
@@ -1363,7 +1363,7 @@ fn ControlledEnterUnobservedWriter() -> MountResult<MountPlan> {
 
 #[test]
 fn a_keydown_handler_write_with_no_mounted_consumer_reports_no_change() {
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     app.mount(|| view! { <ControlledEnterUnobservedWriter /> })
         .expect("mount");
     let gate = app
@@ -1407,7 +1407,7 @@ fn NodeTargetHost(target: Rc<Cell<Option<EventTarget>>>) -> MountResult<MountPla
 #[test]
 fn a_node_target_keydown_keeps_the_dispatched_node_when_another_node_has_focus() {
     let target = Rc::new(Cell::new(None));
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     app.mount({
         let target = target.clone();
         move || view! { <NodeTargetHost target={target.clone()} /> }
@@ -1459,7 +1459,7 @@ fn RoutedDraft() -> MountResult<MountPlan> {
 
 #[test]
 fn a_routed_no_op_backspace_and_delete_report_no_change() {
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     app.mount(|| view! { <RoutedDraft /> }).expect("mount");
     let input = app
         .presentation()
@@ -1530,7 +1530,7 @@ fn ArrowFaultOnce(armed: Rc<Cell<bool>>) -> MountResult<MountPlan> {
 #[test]
 fn a_failed_arrow_move_does_not_turn_the_caret_round_trip_into_a_change() {
     let armed = Rc::new(Cell::new(true));
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     app.mount({
         let armed = armed.clone();
         move || view! { <ArrowFaultOnce armed={armed} /> }
@@ -1607,7 +1607,7 @@ fn a_failed_arrow_move_does_not_turn_the_caret_round_trip_into_a_change() {
 #[test]
 fn a_direct_keydown_after_a_failed_arrow_move_reports_no_change() {
     let armed = Rc::new(Cell::new(true));
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     app.mount({
         let armed = armed.clone();
         move || view! { <ArrowFaultOnce armed={armed.clone()} /> }
@@ -1695,7 +1695,7 @@ fn DeferredModelWrite(armed: Rc<Cell<bool>>) -> MountResult<MountPlan> {
 #[test]
 fn a_routed_keydown_publishes_a_deferred_model_write_as_a_change() {
     let armed = Rc::new(Cell::new(true));
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     app.mount({
         let armed = armed.clone();
         move || view! { <DeferredModelWrite armed={armed.clone()} /> }
@@ -1780,7 +1780,7 @@ fn FocusedButtonAndRoutedInput() -> MountResult<MountPlan> {
 
 #[test]
 fn a_node_target_end_default_reports_the_routed_input_caret() {
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     app.mount(|| view! { <FocusedButtonAndRoutedInput /> })
         .expect("mount");
     let input = app
@@ -1853,7 +1853,7 @@ fn DeferredModelWriteSibling(armed: Rc<Cell<bool>>) -> MountResult<MountPlan> {
 #[test]
 fn a_sibling_routed_keydown_reports_the_deferred_value_publish() {
     let armed = Rc::new(Cell::new(true));
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     app.mount({
         let armed = armed.clone();
         move || view! { <DeferredModelWriteSibling armed={armed.clone()} /> }
@@ -1950,7 +1950,7 @@ fn KeptEditFault(armed: Rc<Cell<bool>>) -> MountResult<MountPlan> {
 #[test]
 fn a_sibling_routed_keydown_reports_a_kept_text_edit() {
     let armed = Rc::new(Cell::new(false));
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     app.mount({
         let armed = armed.clone();
         move || view! { <KeptEditFault armed={armed.clone()} /> }
@@ -2079,7 +2079,7 @@ fn FaultedShowRetry(armed: Rc<Cell<bool>>) -> MountResult<MountPlan> {
 #[test]
 fn a_sibling_routed_keydown_reports_a_retried_show_branch() {
     let armed = Rc::new(Cell::new(true));
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     app.mount({
         let armed = armed.clone();
         move || view! { <FaultedShowRetry armed={armed.clone()} /> }
@@ -2184,7 +2184,7 @@ fn KeptToggleFault(armed: Rc<Cell<bool>>) -> MountResult<MountPlan> {
 #[test]
 fn a_sibling_routed_keydown_reports_a_kept_checkbox_toggle() {
     let armed = Rc::new(Cell::new(true));
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     app.mount({
         let armed = armed.clone();
         move || view! { <KeptToggleFault armed={armed.clone()} /> }
@@ -2282,7 +2282,7 @@ fn CrossWindowDeferredInput(
 #[test]
 fn a_keydown_in_one_window_reports_a_deferred_publish_in_another() {
     let armed = Rc::new(Cell::new(true));
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     let value = app
         .setup(|| signal(String::from("ab")))
         .expect("application setup");
@@ -2422,7 +2422,7 @@ fn WindowedGrowFault(store: Store, armed: Rc<Cell<bool>>) -> MountResult<MountPl
 #[test]
 fn a_sibling_routed_keydown_reports_a_windowed_for_band_change() {
     let armed = Rc::new(Cell::new(true));
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     let store = app.setup(Store::new).expect("application setup");
     app.declare_windows({
         let armed = armed.clone();
@@ -2582,7 +2582,7 @@ fn enter_and_space_activation_defaults_finalize_the_turn_exactly_once() {
     for key in [Key::Enter, Key::Space] {
         ACTIVATION_BOMB_RUNS.with(|runs| runs.set(0));
         let activations = Rc::new(Cell::new(0));
-        let mut app = Runtime::new();
+        let mut app = Runtime::with_clock(FakeClock::new());
         app.mount({
             let activations = Rc::clone(&activations);
             move || view! { <ActivationBombHost activations={activations.clone()} /> }
@@ -2619,7 +2619,7 @@ fn enter_and_space_submit_defaults_finalize_the_turn_exactly_once() {
     for key in [Key::Enter, Key::Space] {
         ACTIVATION_BOMB_RUNS.with(|runs| runs.set(0));
         let submits = Rc::new(Cell::new(0));
-        let mut app = Runtime::new();
+        let mut app = Runtime::with_clock(FakeClock::new());
         app.mount({
             let submits = Rc::clone(&submits);
             move || view! { <SubmitBombHost submits={submits.clone()} /> }
@@ -2656,7 +2656,7 @@ fn enter_and_space_change_defaults_finalize_the_turn_exactly_once() {
     for key in [Key::Enter, Key::Space] {
         ACTIVATION_BOMB_RUNS.with(|runs| runs.set(0));
         let changes = Rc::new(Cell::new(0));
-        let mut app = Runtime::new();
+        let mut app = Runtime::with_clock(FakeClock::new());
         app.mount({
             let changes = Rc::clone(&changes);
             move || view! { <ChangeBombHost changes={changes.clone()} /> }

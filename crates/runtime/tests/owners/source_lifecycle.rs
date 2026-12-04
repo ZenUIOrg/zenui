@@ -81,7 +81,7 @@ fn Creator() -> MountResult<MountPlan> {
 
 #[test]
 fn signal_creation_outside_an_owner_is_a_typed_turn_error() {
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     app.mount(|| view! { <Creator /> }).expect("mount");
     let before = app.live_signals();
     let slots = app.storage_report().signal_slots;
@@ -113,7 +113,7 @@ fn signal_creation_outside_an_owner_is_a_typed_turn_error() {
 #[test]
 fn unmounting_a_branch_drops_signal_values_and_memo_edges() {
     let drops = Rc::new(Cell::new(0));
-    let mut app = Runtime::new();
+    let mut app = Runtime::with_clock(FakeClock::new());
     app.mount({
         let drops = drops.clone();
         move || view! { <Churn drops={drops} /> }

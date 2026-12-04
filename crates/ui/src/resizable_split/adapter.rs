@@ -9,7 +9,7 @@ use std::cell::RefCell;
 use std::rc::Rc;
 
 use zenui_behavior::drag::{DragBehavior, DragEvent, DragState};
-use zenui_behavior::kernel::{BehaviorHost, BehaviorKey, Command, HostClock};
+use zenui_behavior::kernel::{BehaviorHost, BehaviorKey, Command, RuntimeClock};
 use zenui_runtime::{
     BlurEvent, ElementRef, FocusEvent, InputEvent, Key, KeyEvent, Memo, MouseButton, PointerEvent,
     PointerEventKind, PointerType, Signal,
@@ -59,7 +59,7 @@ pub(super) struct Callbacks {
 
 /// 分栏行为宿主与视图事件的适配器。
 pub(super) struct SplitAdapter {
-    host: BehaviorHost<Command<ElementRef>, HostClock>,
+    host: BehaviorHost<Command<ElementRef>, RuntimeClock>,
     key: BehaviorKey<DragBehavior<ElementRef>>,
     model: RatioModel,
     orientation: SplitOrientation,
@@ -87,7 +87,7 @@ impl SplitAdapter {
         reason = "the adapter is constructed once at mount; the fields are the complete dependency set"
     )]
     pub(super) fn new(
-        host: BehaviorHost<Command<ElementRef>, HostClock>,
+        host: BehaviorHost<Command<ElementRef>, RuntimeClock>,
         key: BehaviorKey<DragBehavior<ElementRef>>,
         model: RatioModel,
         orientation: SplitOrientation,
