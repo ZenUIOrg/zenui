@@ -261,6 +261,7 @@ fn paint_background(
         palette.control
     };
     let intrinsic = match visual {
+        Visual::Container if element.window_frame_overlay => None,
         Visual::Container => Some(palette.surface),
         Visual::Text | Visual::Icon | Visual::Image => None,
         Visual::Button { pressed: true } => Some(if element.pointer_pressed {
