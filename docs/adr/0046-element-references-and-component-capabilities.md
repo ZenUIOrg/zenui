@@ -1,6 +1,7 @@
 ---
 status: accepted
 date: 2026-12-01
+superseded_by: [0063, 0064]
 ---
 
 # ElementRef 与组件能力
