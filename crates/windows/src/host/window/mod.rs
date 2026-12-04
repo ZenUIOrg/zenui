@@ -760,9 +760,25 @@ impl Host {
             self.blink_caret(window)
         } else if message == WM_TIMER && Some(wparam.0) == window.pointer_timer {
             self.pointer_timer_tick(window)
+        } else if message == WM_TIMER && Some(wparam.0) == window.motion_timer {
+            self.motion_frame(window)
         } else {
             Ok(())
         }
+    }
+
+    /// 动画帧：撤销重复定时器后按当前快照重绘。
+    ///
+    /// 定时器是重复的，先撤销再重绘，由本次重绘按场景动画状态决定是否重新
+    /// 安排；隐藏、关闭或呈现失败的窗口因此不会留下空转的定时器。
+    pub(super) fn motion_frame(&mut self, window: &mut WindowHost) -> Result<(), HostError> {
+        if let Some(timer) = window.motion_timer.take() {
+            // 安全：定时器属于本窗口；重复销毁安全。
+            unsafe {
+                let _ = KillTimer(Some(window.hwnd()), timer);
+            }
+        }
+        self.render_current(window)
     }
 
     /// `WM_PAINT` 的宿主处理；错误留给消息循环返回。
@@ -1393,6 +1409,8 @@ impl WindowHost {
             caret_visible: true,
             blink_timer,
             pointer_timer: None,
+            motion_timer: None,
+            motion_clock: None,
             close_requested: false,
             enabled: true,
             scroll_offset: 0,
@@ -1451,6 +1469,12 @@ impl WindowHost {
                 let _ = KillTimer(Some(self.hwnd()), timer);
             }
         }
+        if let Some(timer) = self.motion_timer {
+            // 安全：定时器属于本窗口；重复销毁安全。
+            unsafe {
+                let _ = KillTimer(Some(self.hwnd()), timer);
+            }
+        }
     }
 
     /// 停止 long-press 截止定时器；没有运行时状态改变。
@@ -1483,6 +1507,8 @@ pub(super) const CARET_BLINK_TIMER: usize = 1;
 pub(super) const CARET_BLINK_MS: u32 = 530;
 /// long-press 截止定时器；与 caret 定时器使用不同 id。
 pub(super) const POINTER_TIMER: usize = 2;
+/// 动画帧定时器；场景报告 `frame_delay` 时按该间隔重绘。
+pub(super) const MOTION_TIMER: usize = 3;
 
 /// 一次闪烁后的 caret 可见性：只有聚焦输入、非组合且窗口在前台时才翻转；
 /// 其他情况保持可见，避免 caret 停在该隐藏的状态。

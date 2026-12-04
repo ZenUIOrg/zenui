@@ -478,6 +478,10 @@ struct WindowHost {
     blink_timer: Option<usize>,
     /// 当前 long-press 截止定时器；没有等待中的长按时为 `None`。
     pointer_timer: Option<usize>,
+    /// 下一动画帧的定时器；场景报告没有活动动画时为 `None`。
+    motion_timer: Option<usize>,
+    /// 上次同步场景动画时钟的时刻；空闲时为 `None`，避免空闲帧推进时钟。
+    motion_clock: Option<Instant>,
     close_requested: bool,
     /// 原生 HWND 是否启用；待决关闭的父窗口保持禁用，直到 Deny。
     enabled: bool,
