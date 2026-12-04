@@ -22,8 +22,8 @@ use zenui_behavior::selection::{
     SelectionEvent, SelectionItem, SelectionMode, SelectionModel, SelectionMove, SelectionOutcome,
 };
 use zenui_runtime::{
-    ChangeEvent, ClickEvent, ElementRef, InputEvent, Key, KeyEvent, Memo, MountError, Read, Signal,
-    Typeahead, element_ref, memo, mount_cx, signal,
+    ChangeEvent, ClickEvent, ElementRef, InputEvent, Key, KeyEvent, Memo, MountError,
+    OpenObservation, Read, Signal, Typeahead, element_ref, memo, mount_cx, signal,
 };
 use zenui_style::Length;
 use zenui_view::{ChangeSubject, Modifiers};
@@ -120,7 +120,7 @@ pub(crate) struct ComboboxInner {
     open_snapshot: Cell<bool>,
     /// 挂载期初始打开：弹层栈需要同步阶段，但信号写入只在 Setup 之外允许。
     initializing: Cell<bool>,
-    suppress_reopen: Cell<bool>,
+    observation: RefCell<Option<OpenObservation>>,
     on_open_change: Option<ComboboxOpenChange>,
     disabled_read: Read<bool>,
     read_only_read: Read<bool>,
@@ -503,7 +503,7 @@ pub(crate) fn mount(
         open_source: options.open,
         open_snapshot: Cell::new(initial_open),
         initializing: Cell::new(true),
-        suppress_reopen: Cell::new(false),
+        observation: RefCell::new(None),
         on_open_change: options.on_open_change,
         disabled_read: context.disabled(),
         read_only_read: context.read_only(),
@@ -513,6 +513,16 @@ pub(crate) fn mount(
         inner.dispatch_set_open(true);
     }
     inner.initializing.set(false);
+    if let Some(source) = inner.open_source.controlled() {
+        let weak = Rc::downgrade(&inner);
+        let read = Read::from(source);
+        let observation = cx.observe_open(read, move |open| {
+            if let Some(inner) = weak.upgrade() {
+                inner.observed_source(open);
+            }
+        })?;
+        *inner.observation.borrow_mut() = Some(observation);
+    }
     Ok(inner)
 }
 
@@ -696,9 +706,6 @@ impl ComboboxInner {
                 }
                 PopupChange::Closed { reason, .. } => {
                     let lifecycle = lifecycle_close(reason);
-                    if lifecycle {
-                        self.suppress_reopen.set(true);
-                    }
                     if notify && (self.open_source.controlled().is_none() || lifecycle) {
                         self.notify_change(false);
                     }
@@ -710,10 +717,12 @@ impl ComboboxInner {
                 PopupChange::OpenRequested { .. } => {
                     self.notify_change(true);
                     self.sync_open();
+                    self.request_observation();
                 }
                 PopupChange::DismissRequested { .. } => {
                     self.notify_change(false);
                     self.sync_open();
+                    self.request_observation();
                 }
                 _ => {}
             }
@@ -725,30 +734,55 @@ impl ComboboxInner {
             return;
         };
         let desired = signal.get();
-        if self.suppress_reopen.get() {
-            if !desired {
-                self.suppress_reopen.set(false);
-            }
-            return;
+        let id = self.id;
+        self.dispatch(PopupEvent::SyncOpen { id, open: desired }, false);
+    }
+
+    pub(crate) fn window_hidden(&self) {
+        self.dispatch(PopupEvent::WindowHidden, true);
+    }
+
+    pub(crate) fn window_closed(&self) {
+        self.dispatch(PopupEvent::WindowClosed, true);
+    }
+
+    pub(crate) fn handle_anchor_visibility(&self, visible: bool) {
+        let id = self.id;
+        self.dispatch(PopupEvent::AnchorVisibility { id, visible }, true);
+    }
+
+    pub(crate) fn handle_anchor_lost(&self) {
+        let id = self.id;
+        self.dispatch(PopupEvent::AnchorLost { id }, true);
+    }
+
+    fn request_observation(&self) {
+        if let Ok(slot) = self.observation.try_borrow()
+            && let Some(observation) = slot.as_ref()
+        {
+            observation.request();
         }
-        if desired != self.is_open() {
-            self.dispatch_set_open(desired);
-        }
+    }
+
+    fn observed_source(&self, open: bool) {
+        let id = self.id;
+        self.dispatch(PopupEvent::SyncOpen { id, open }, false);
     }
 
     pub(crate) fn request_open(&self, open: bool) {
         if self.is_disabled() {
             return;
         }
-        if open {
-            self.suppress_reopen.set(false);
-        }
-        if open && !self.is_open() && self.open_source.controlled().is_some() {
-            self.notify_change(true);
-            self.sync_open();
+        if self.open_source.controlled().is_some() {
+            let id = self.id;
+            if open {
+                self.dispatch(PopupEvent::RequestOpen { id }, false);
+            } else if self.is_open() {
+                self.dispatch(PopupEvent::RequestClose { id }, false);
+            }
+            self.request_observation();
             return;
         }
-        self.sync_open();
         if open == self.is_open() {
             return;
         }
@@ -1217,6 +1251,14 @@ impl ComboboxHandle {
     pub fn window_closed(&self) {
         with_inner(&self.slot, |inner| {
             inner.dispatch(PopupEvent::WindowClosed, true);
+        });
+    }
+
+    /// 已绑定锚点关系失效；由 runtime 事实交付。
+    pub fn anchor_lost(&self) {
+        with_inner(&self.slot, |inner| {
+            let id = inner.id;
+            inner.dispatch(PopupEvent::AnchorLost { id }, true);
         });
     }
 

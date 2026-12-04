@@ -1414,5 +1414,9 @@ pub(super) fn event_kind_name(kind: EventKind) -> &'static str {
         EventKind::Wheel => "wheel",
         EventKind::WheelCapture => "wheel_capture",
         EventKind::WheelBubble => "wheel_bubble",
+        EventKind::AnchorVisibility => "anchorvisibility",
+        EventKind::AnchorLost => "anchorlost",
+        EventKind::WindowHidden => "windowhidden",
+        EventKind::WindowClosed => "windowclosed",
     }
 }

@@ -56,8 +56,8 @@ pub use layout::geometry::{Point, Rect, Viewport};
 pub use paint::{PaintCache, PaintStats, Scrollbar};
 pub use parley::FontData;
 pub use scene::{
-    AnchorAlign, AnchorSide, CaretMotion, Damage, Decoration, DecorationKind, HitChain,
-    HitChainLevel, InteractionPaths, LayoutStats, MOTION_FRAME_INTERVAL, PaintTransition,
+    AnchorAlign, AnchorSide, AnchorVisibility, CaretMotion, Damage, Decoration, DecorationKind,
+    HitChain, HitChainLevel, InteractionPaths, LayoutStats, MOTION_FRAME_INTERVAL, PaintTransition,
     PhysicalAlign, PhysicalSide, PlacementArrow, PositionedGlyph, PresentationApply,
     PresentationView, ResolvedPlacement, ResolvedStyle, Scene, SceneCache, SceneElement, SceneEnv,
     SceneError, SceneKey, SceneLayer, SceneRowBand, ScrollAxis, ScrollContainer, ScrollOffset,

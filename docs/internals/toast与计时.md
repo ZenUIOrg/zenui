@@ -92,7 +92,9 @@
 
 `ToastHost` 在组件 setup 中用 `MountCx::clock()` 的 `RuntimeClock` 构造行为，并经 `BehaviorHost::mount` 启动；随后用 `MountCx::register_deadline_source` 登记队列来源。来源只持队列弱引用，登记句柄属于宿主 owner：`ToastHost` 卸载、窗口最终关闭或 quit 都会注销它，旧代际的冻结 ticket 成为 stale。owner 释放后 host 置为停止：派发返回 stale、`poll_timers`/`due_timers`/`fire_timer` 返回 `HostError::Stopped`、未触发的计时器不再触发，`next_timeout` 返回 `None`。
 
-窗口隐藏或关闭确认 Pending 时，runtime 先停止该窗口 UI 来源参与聚合与执行：`ToastHost` 与行为都保留，队列状态与暂停标记不被冻结，只是到期不进入宿主计划；show 或 Deny 后仍未取消且已到期的工作下一 tick 执行一次。应用显式调用 `window_hidden()`/`window_closed()` 的事件仍在 owner 释放之前取消计时器并关闭条目。行为没有全局单例；两个挂载点之间不共享条目、标识或计时器。
+窗口隐藏或最终关闭时，runtime 在节点仍存活时向 `ToastHost` 的稳定 lane 元素交付 `WindowHidden`/`WindowClosed`；窗口槽按显示顺序逆序关闭全部可见项、丢弃排队项并取消全部计时器。show 不会恢复这些条目，旧计时器也不能把它们带回。应用仍可显式调用 `window_hidden()`/`window_closed()` 供自定义宿主复用同一入口，但内建 `ToastHost` 不再需要应用手动转接。
+
+关闭确认 Pending 不是隐藏或最终关闭：runtime 只停止该窗口 UI 来源参与聚合与执行，`ToastHost` 与行为都保留，队列状态与暂停标记不被冻结，只是到期不进入宿主计划；Deny 后仍未取消且已到期的工作下一 tick 执行一次。行为没有全局单例；两个挂载点之间不共享条目、标识或计时器。
 
 ## 实时区域
 
@@ -118,6 +120,7 @@
 | 来源协议 | `crates/runtime/tests/schedule/main.rs` | 来源登记/冻结/执行、tick 预算、故障隔离、隐藏与待决关闭抑制 |
 | 公共路径 | `crates/zenui/tests/ui/main.rs` | toast 经 facade `zenui::ui::behavior::toast` 可达 |
 | 公共组件 | `crates/zenui/tests/ui/popover_toast.rs` | 键盘与延迟任务入口的计时、运行时到期 |
+| 公共测试宿主 | `crates/test/tests/test_host/popover_toast.rs` | WindowHidden/WindowClosed 关闭可见项、丢弃排队项并阻止 show 后复活 |
 | 公共测试宿主 | `crates/test/tests/test_host/popover_toast.rs` | 隐藏窗口抑制、show 后到期、悬停暂停与剩余时间 |
 
 ```sh,run

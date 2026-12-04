@@ -243,11 +243,23 @@ fn build(case: &Case) -> Result<Scene, String> {
         .map_err(|error| error.to_string())
 }
 
+/// 与场景事实相同的可见性规则：空裁剪不可见；正尺寸轴要求正交集，
+/// 零尺寸轴按点包含。
 fn rect_visible(rect: Rect, viewport: Rect) -> bool {
-    rect.x <= viewport.right()
-        && rect.right() >= viewport.x
-        && rect.y <= viewport.bottom()
-        && rect.bottom() >= viewport.y
+    if viewport.width <= 0.0 || viewport.height <= 0.0 {
+        return false;
+    }
+    let x_visible = if rect.width > 0.0 {
+        rect.x < viewport.right() && rect.right() > viewport.x
+    } else {
+        rect.x >= viewport.x && rect.x <= viewport.right()
+    };
+    let y_visible = if rect.height > 0.0 {
+        rect.y < viewport.bottom() && rect.bottom() > viewport.y
+    } else {
+        rect.y >= viewport.y && rect.y <= viewport.bottom()
+    };
+    x_visible && y_visible
 }
 
 fn main_space(side: PlacementSide, anchor: Rect, viewport: Viewport, offset: f32) -> f32 {

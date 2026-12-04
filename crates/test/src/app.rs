@@ -177,17 +177,88 @@ impl TestApp {
         Ok(report)
     }
 
-    /// 结算本 turn 排队的窗口、会话与滚动请求。
+    /// 结算本 turn 排队的窗口、会话与滚动请求，并驱动受控观察与锚点事实。
     ///
-    /// 顺序固定为窗口请求、会话请求、滚动请求；任务交付与文件对话框保持
-    /// 显式调用，避免测试宿主吞掉待观察的请求。失败不回滚已经应用的部分。
-    /// 滚动请求与真实宿主相同：场景计算目标偏移，测试宿主只更新自己的
-    /// presentation 滚动值。
+    /// 顺序固定为窗口请求、会话请求、滚动请求，然后是有界收敛循环：结算
+    /// 受控打开来源的提交观察，为每个可见窗口与 headless 根树构建 CPU 场景，
+    /// 取样锚点事实并交回 runtime。事实处理器可能提交新的状态，循环因此
+    /// 有上限；超限返回显式错误而不是无限重绘。任务交付与文件对话框保持
+    /// 显式调用，避免测试宿主吞掉待观察的请求。
     pub fn settle(&mut self) -> Result<(), TestError> {
         self.runtime.apply_window_requests()?;
         self.runtime.apply_session_requests()?;
         self.apply_scroll_requests()?;
-        Ok(())
+        const MAX_FACT_ROUNDS: usize = 8;
+        for _ in 0..MAX_FACT_ROUNDS {
+            let observations = self
+                .runtime
+                .settle_observations()
+                .map_err(TestError::Mount)?;
+            let facts = self.settle_scene_facts()?;
+            if !observations.changed() && !facts {
+                return Ok(());
+            }
+        }
+        Err(TestError::FactFeedback)
+    }
+
+    /// 为可见树构建当前场景并交回锚点事实；返回是否有事实改变已提交帧。
+    ///
+    /// 读取 `scene`/UIA 不再是事实接线的必要条件：结算本身先构建场景，再
+    /// 采样每个已登记接收根。失败场景保留上一次成功证据并返回错误，不在
+    /// 失败帧上猜测 `false`。
+    fn settle_scene_facts(&mut self) -> Result<bool, TestError> {
+        let mut targets: Vec<Option<WindowCtx>> = Vec::new();
+        if self.runtime.root_mounted() {
+            targets.push(None);
+        }
+        for info in self.runtime.windows() {
+            if self.runtime.window_visible(info.window) {
+                targets.push(Some(info.window));
+            }
+        }
+        let mut changed = false;
+        for target in targets {
+            // 场景构建即使没有锚点订阅也执行：结算后的 `scene` 读取与事实
+            // 使用同一份已提交几何。
+            let scene_sequence = match self.scene_for(target) {
+                Ok(scene) => scene.sequence(),
+                Err(TestError::NoInterface) => continue,
+                Err(error) => return Err(error),
+            };
+            let subscriptions = self
+                .runtime
+                .anchor_fact_subscriptions(target)
+                .map_err(TestError::Window)?;
+            if subscriptions.is_empty() {
+                continue;
+            }
+            let mut facts = Vec::with_capacity(subscriptions.len());
+            for subscription in subscriptions {
+                let Some(anchor) = subscription.anchor() else {
+                    continue;
+                };
+                let scene = match self.scene_for(target) {
+                    Ok(scene) => scene,
+                    Err(TestError::NoInterface) => break,
+                    Err(error) => return Err(error),
+                };
+                let visible = scene.anchor_visibility(anchor).is_visible();
+                facts.push(zenui::AnchorFact::new(
+                    subscription.receiver(),
+                    anchor,
+                    subscription.relation_revision(),
+                    scene_sequence,
+                    visible,
+                ));
+            }
+            let report = self
+                .runtime
+                .dispatch_anchor_facts(target, &facts)
+                .map_err(TestError::Window)?;
+            changed |= report.changed();
+        }
+        Ok(changed)
     }
 
     /// 应用运行时排队的滚动请求；目标在场景里不可见时忽略。
@@ -508,6 +579,15 @@ impl TestApp {
             .tree(id)
             .and_then(|state| state.a11y.as_ref())
             .expect("the accessibility tree was just stored"))
+    }
+
+    /// 隐藏后丢弃场景与退出记录；重新显示时按完整根重建，不残留旧画面。
+    pub(crate) fn clear_tree_visuals(&mut self, target: Option<WindowCtx>) {
+        let id = match target {
+            Some(window) => TreeId::window(window),
+            None => TreeId::root(),
+        };
+        self.host.clear_tree_visuals(id);
     }
 
     pub(crate) fn set_scroll(&mut self, target: Option<WindowCtx>, offset: i32) {

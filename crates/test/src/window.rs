@@ -72,11 +72,15 @@ impl<'a> TestWindow<'a> {
     pub fn hide(&mut self) -> Result<(), TestError> {
         match self.target {
             TreeTarget::Root => Err(TestError::NotAWindow),
-            TreeTarget::Window(window) => self
-                .app
-                .runtime_mut()
-                .hide(window)
-                .map_err(TestError::Window),
+            TreeTarget::Window(window) => {
+                self.app
+                    .runtime_mut()
+                    .hide(window)
+                    .map_err(TestError::Window)?;
+                // 与真实宿主一致：隐藏后不再保留 overlay 退出记录与旧场景。
+                self.app.clear_tree_visuals(Some(window));
+                Ok(())
+            }
         }
     }
 

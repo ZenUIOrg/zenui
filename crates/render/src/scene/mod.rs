@@ -33,7 +33,7 @@ pub use damage::Damage;
 pub use error::SceneError;
 pub use interaction::{InteractionPaths, SceneEnv};
 pub use motion::{MOTION_FRAME_INTERVAL, Ticker};
-pub use overlay::{PlacementArrow, ResolvedPlacement};
+pub use overlay::{AnchorVisibility, PlacementArrow, ResolvedPlacement};
 pub use placement::{AnchorAlign, AnchorSide, PhysicalAlign, PhysicalSide};
 pub use scroll::{ScrollAxis, ScrollContainer, ScrollOffset};
 pub use stacking::SceneLayer;
@@ -44,6 +44,7 @@ pub(crate) use motion::PaintMatrix;
 
 // `LayoutStats` 在场景模块内定义，与其他场景类型一起从 crate 根导出。
 
+use std::collections::HashSet;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
@@ -59,6 +60,7 @@ use crate::paint::Scrollbar;
 use crate::text::{CharRange, TextShaper};
 
 use self::motion::Motion;
+use self::overlay::anchor_visible as compute_anchor_visible;
 
 /// 场景缓存键：快照 revision、宿主环境代际与交互路径代际。
 ///
@@ -703,6 +705,15 @@ impl SceneCache {
     pub fn advance(&mut self, delta: Duration) {
         self.motion.advance(delta);
     }
+
+    /// 丢弃 overlay 进入/退出记录与保留帧。
+    ///
+    /// 宿主在窗口隐藏或最终关闭时调用：被生命周期关闭的 overlay 不再等待
+    /// 动画帧，重新显示后的第一帧直接呈现最终状态，不画出旧退出记录或从
+    /// 旧进入进度继续。布局缓存与文本整形缓存不受影响。
+    pub fn clear_overlay_animations(&mut self) {
+        self.motion.clear_overlay_lifecycle();
+    }
 }
 
 impl Default for SceneCache {
@@ -824,6 +835,11 @@ pub struct Scene {
     frame_delay: Option<Duration>,
     /// 正在退出、仍以绘制记录存在的 overlay 根；按退出开始顺序。
     exiting_overlay_roots: Vec<NodeId>,
+    /// 位于关闭 `overlay` 子树中的元素身份。
+    ///
+    /// 这些元素仍在已提交快照中，但本帧没有布局、绘制或命中记录；锚点事实
+    /// 用它把“存在但被关闭子树隐藏”与“身份不存在”区分开。
+    hidden_overlay_nodes: HashSet<NodeId>,
 }
 
 /// 进程内场景构建序号；只用于绘制记录缓存的准备结果匹配。
@@ -1211,6 +1227,34 @@ impl Scene {
     /// 按 Node ID 查找场景元素；离屏元素同样可查询。
     pub fn node(&self, id: NodeId) -> Option<&SceneElement> {
         self.elements.iter().find(|element| element.id == id)
+    }
+
+    /// 本次场景发布的进程内序号；同一棵树的后续成功构建严格更大。
+    ///
+    /// 宿主把它随锚点事实一起提交；runtime 据此拒绝旧场景的迟到读数，
+    /// 不把上一帧的可见性应用给新的关系或内容。
+    pub const fn sequence(&self) -> u64 {
+        self.id
+    }
+
+    /// 已提交场景里一个元素锚点的可见性读数。
+    ///
+    /// 与 `ResolvedPlacement::anchor_visible()` 使用同一份有效裁剪与同一条
+    /// 轴规则：正尺寸轴要求正长度交集，零尺寸轴按点落在非空裁剪内。它只回答
+    /// 锚点是否仍在自己的有效视口内，不是通用像素可见性 API。
+    pub fn anchor_visibility(&self, anchor: NodeId) -> AnchorVisibility {
+        if let Some(element) = self.node(anchor) {
+            return if compute_anchor_visible(element.rect(), element.clip()) {
+                AnchorVisibility::Visible
+            } else {
+                AnchorVisibility::Clipped
+            };
+        }
+        if self.hidden_overlay_nodes.contains(&anchor) {
+            AnchorVisibility::Hidden
+        } else {
+            AnchorVisibility::Missing
+        }
     }
 
     /// 某个 overlay 根的解析放置；其他节点或关闭的 overlay 返回 `None`。

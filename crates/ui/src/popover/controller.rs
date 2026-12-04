@@ -18,7 +18,7 @@ use zenui_behavior::popup::{
     FocusRestore, PopupChange, PopupConfig, PopupEvent, PopupId, PopupOwnership, PopupStack,
     PopupUpdate,
 };
-use zenui_runtime::{ElementRef, MountResult, Read, Signal, mount_cx};
+use zenui_runtime::{ElementRef, MountResult, OpenObservation, Read, Signal, mount_cx};
 
 use super::options::{PopoverOpen, PopoverOptions};
 
@@ -55,8 +55,12 @@ struct PopoverCore {
     options: PopoverOptions,
     /// 非受控模式的本地打开信号；受控模式为 `None`。
     open_signal: Option<Signal<bool>>,
-    /// 绑定到视图的打开读源；受控模式直接读取外部 signal/memo。
-    open_read: Read<bool>,
+    /// 视图绑定使用的唯一有效打开投影；两类模式都从弹层栈收敛。
+    view_open: Signal<bool>,
+    /// 受控来源的原始读源；观察回调与事件边界同步都读它。
+    source_read: Read<bool>,
+    /// 受控来源的提交观察；显式意图与 `sync()` 请求它重新交付。
+    observation: Option<OpenObservation>,
     trigger: Option<ElementRef>,
     panel: Option<ElementRef>,
     initial_focus: Option<ElementRef>,
@@ -97,7 +101,7 @@ impl PopoverController {
 
     fn create(options: PopoverOptions) -> MountResult<Self> {
         let cx = mount_cx()?;
-        let (open_signal, open_read) = match &options.open {
+        let (open_signal, source_read) = match &options.open {
             PopoverOpen::Uncontrolled(initial) => {
                 let signal = cx.signal(*initial)?;
                 (Some(signal), Read::from(signal))
@@ -105,11 +109,17 @@ impl PopoverController {
             PopoverOpen::Controlled(signal) => (None, Read::from(*signal)),
             PopoverOpen::Computed(memo) => (None, Read::from(*memo)),
         };
+        // 视图只读有效投影；受控来源的旧 `true` 不能绕过生命周期关闭。
+        let view_open = match open_signal {
+            Some(signal) => signal,
+            None => cx.signal(source_read.clone().read_once().unwrap_or(false))?,
+        };
         let ownership = if matches!(options.open, PopoverOpen::Uncontrolled(_)) {
             PopupOwnership::Uncontrolled
         } else {
             PopupOwnership::Controlled
         };
+        let controlled = ownership == PopupOwnership::Controlled;
         let focus_restore = if options.is_modal() {
             // 模态作用域自己保存并恢复焦点，模型不再排入第二次恢复。
             FocusRestore::Runtime
@@ -138,7 +148,9 @@ impl PopoverController {
             id,
             options,
             open_signal,
-            open_read,
+            view_open,
+            source_read,
+            observation: None,
             trigger: None,
             panel: None,
             initial_focus: None,
@@ -153,9 +165,20 @@ impl PopoverController {
         // 里置真会让 close/dismiss 因栈仍处于 Closed 而被忽略。
         core.commit_initial_open();
         core.sync_from_source();
-        Ok(Self {
-            core: Rc::new(RefCell::new(core)),
-        })
+        let core = Rc::new(RefCell::new(core));
+        if controlled {
+            let weak = Rc::downgrade(&core);
+            let read = core.borrow().source_read.clone();
+            let observation = cx.observe_open(read, move |open| {
+                if let Some(core) = weak.upgrade()
+                    && let Ok(mut core) = core.try_borrow_mut()
+                {
+                    core.observed_source(open);
+                }
+            })?;
+            core.borrow_mut().observation = Some(observation);
+        }
+        Ok(Self { core })
     }
 
     /// 当前打开状态；受控模式读取外部来源。
@@ -179,9 +202,12 @@ impl PopoverController {
         self.with_core(PopoverCore::toggle_from_click);
     }
 
-    /// 把弹层栈收敛到当前受控来源；外部写入 signal 后调用。
+    /// 请求重新观察受控来源；不直接用未提交读数覆写状态机。
+    ///
+    /// 观察在 runtime 的下一次独立结算 turn 交付；显式打开/关闭意图即使
+    /// 来源值相等也会交付一次。
     pub fn sync(&self) {
-        self.with_core(PopoverCore::sync_from_source);
+        self.with_core(PopoverCore::request_observation);
     }
 
     /// 把焦点新位置送入模型：`inside` 表示焦点落在面板子树内。
@@ -202,6 +228,15 @@ impl PopoverController {
             core.sync_from_source();
             let id = core.id;
             core.dispatch(PopupEvent::AnchorVisibility { id, visible });
+        });
+    }
+
+    /// 已绑定锚点关系失效；关系不再发布时由 runtime 事实交付。
+    pub fn anchor_lost(&self) {
+        self.with_core(|core| {
+            core.sync_from_source();
+            let id = core.id;
+            core.dispatch(PopupEvent::AnchorLost { id });
         });
     }
 
@@ -229,7 +264,7 @@ impl PopoverController {
     pub(crate) fn open_read(&self) -> Read<bool> {
         self.core
             .try_borrow()
-            .map(|core| core.open_read.clone())
+            .map(|core| Read::from(core.view_open))
             .unwrap_or(Read::Static(false))
     }
 
@@ -389,15 +424,20 @@ impl std::fmt::Debug for PopoverController {
 
 impl PopoverCore {
     fn is_open(&self) -> bool {
-        if self.open_signal.is_some() {
-            // 非受控模式的弹层栈是打开状态的权威；本地 signal 只服务视图
-            // 绑定，写入被阶段检查拒绝时不能改写状态事实。
-            return self.stack.is_open(self.id);
+        // 弹层栈是唯一有效打开状态；外部来源只是受控期望。
+        self.stack.is_open(self.id)
+    }
+
+    fn request_observation(&mut self) {
+        if let Some(observation) = &self.observation {
+            observation.request();
         }
-        self.open_read
-            .clone()
-            .read_once()
-            .unwrap_or_else(|_| self.stack.is_open(self.id))
+    }
+
+    /// 交付一次观察到的受控来源值；等值显式意图也由栈决定是否交付。
+    fn observed_source(&mut self, open: bool) {
+        let id = self.id;
+        self.dispatch(PopupEvent::SyncOpen { id, open });
     }
 
     fn toggle_from_click(&mut self) {
@@ -427,12 +467,19 @@ impl PopoverCore {
 
     fn request_open(&mut self, cause: OpenCause) {
         self.sync_from_source();
-        if self.stack.is_open(self.id) {
-            return;
-        }
         self.cause = cause;
         self.hover_open = cause == OpenCause::Hover;
         let id = self.id;
+        if self.open_signal.is_none() {
+            // 受控模式：记录一次新的显式意图，即使当前已经打开也让父级
+            // 收到一次提案回调；最终值由随后的观察决定。
+            self.dispatch(PopupEvent::RequestOpen { id });
+            self.request_observation();
+            return;
+        }
+        if self.stack.is_open(id) {
+            return;
+        }
         self.dispatch(PopupEvent::RequestOpen { id });
     }
 
@@ -443,6 +490,9 @@ impl PopoverCore {
         }
         let id = self.id;
         self.dispatch(PopupEvent::RequestClose { id });
+        if self.open_signal.is_none() {
+            self.request_observation();
+        }
     }
 
     fn hover_close(&mut self) {
@@ -501,7 +551,7 @@ impl PopoverCore {
     /// 非受控初始值已经写进本地 signal，但弹层栈仍是 `Closed`；不提交会
     /// 让首帧显示为打开、后续 `close`/dismiss 却被栈当成未打开而忽略。
     fn commit_initial_open(&mut self) {
-        let Ok(desired) = self.open_read.clone().read_once() else {
+        let Ok(desired) = self.source_read.clone().read_once() else {
             return;
         };
         if !desired || self.stack.is_open(self.id) {
@@ -515,16 +565,13 @@ impl PopoverCore {
         if self.open_signal.is_some() {
             return;
         }
-        let Ok(desired) = self.open_read.clone().read_once() else {
+        let Ok(desired) = self.source_read.clone().read_once() else {
             // 读源失效时保留弹层栈的已提交状态，不把故障当作关闭意图。
             return;
         };
-        if self.stack.is_open(self.id) == desired {
-            return;
-        }
         let id = self.id;
         self.cause = OpenCause::User;
-        self.dispatch(PopupEvent::SetOpen { id, open: desired });
+        self.dispatch(PopupEvent::SyncOpen { id, open: desired });
     }
 
     fn dispatch(&mut self, event: PopupEvent) {
@@ -537,11 +584,9 @@ impl PopoverCore {
             return;
         }
         let (commands, changes) = update.into_parts();
-        if let Some(signal) = self.open_signal {
-            let open = self.stack.is_open(self.id);
-            if signal.get() != open {
-                signal.set(open);
-            }
+        let open = self.stack.is_open(self.id);
+        if self.view_open.get() != open {
+            self.view_open.set(open);
         }
         for command in commands {
             if let Command::Focus(zone) = command {
@@ -581,10 +626,12 @@ impl PopoverCore {
                 PopupChange::OpenRequested { .. } => {
                     self.notify_change(true);
                     needs_sync = true;
+                    self.request_observation();
                 }
                 PopupChange::DismissRequested { .. } => {
                     self.notify_change(false);
                     needs_sync = true;
+                    self.request_observation();
                 }
                 _ => {}
             }

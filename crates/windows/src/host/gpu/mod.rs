@@ -14,6 +14,14 @@ use crate::host::scroll::{
 };
 use crate::host::window::MOTION_TIMER;
 
+/// 请求下一条宿主回合重绘；事实处理器不能在渲染中递归构建下一帧。
+pub(in crate::host) fn request_repaint(window: &WindowHost) {
+    // 安全：HWND 由窗口条目持有；只标记更新区域，不直接重入渲染。
+    unsafe {
+        let _ = InvalidateRect(Some(window.hwnd()), None, false);
+    }
+}
+
 impl Host {
     /// 当前 device 使用的适配器；用于日志、验收记录与设备丢失诊断。
     ///
@@ -302,11 +310,7 @@ impl Host {
     ) -> Result<(), HostError> {
         let snapshot_changed = window.last_snapshot.as_ref() != Some(&snapshot);
         if self.render_snapshot(window, &mut snapshot, delta.as_ref(), snapshot_changed)? {
-            window.last_snapshot = Some(snapshot);
-            window.snapshot_revision = self
-                .runtime
-                .presentation_revision_of(window.ctx)
-                .unwrap_or(window.snapshot_revision);
+            self.adopt_rendered_snapshot(window, snapshot);
         }
         Ok(())
     }
@@ -320,14 +324,36 @@ impl Host {
             return Ok(());
         };
         let result = self.render_snapshot(window, &mut snapshot, None, false);
-        window.last_snapshot = Some(snapshot);
-        if result? {
-            window.snapshot_revision = self
-                .runtime
-                .presentation_revision_of(window.ctx)
-                .unwrap_or(window.snapshot_revision);
+        match result {
+            Ok(true) => self.adopt_rendered_snapshot(window, snapshot),
+            Ok(false) => window.last_snapshot = Some(snapshot),
+            Err(error) => {
+                window.last_snapshot = Some(snapshot);
+                return Err(error);
+            }
         }
         Ok(())
+    }
+
+    /// 渲染成功后采用本次使用的快照。
+    ///
+    /// 事实处理器在这次渲染的 `commit_scene` 中提交了新状态时，刚画出的快照
+    /// 已经过期：不能把它标记成当前版本，否则下一次重绘会从缓存重放旧场景。
+    /// 清掉快照基线，下一次重绘按运行时的新 revision 重建。
+    pub(super) fn adopt_rendered_snapshot(
+        &mut self,
+        window: &mut WindowHost,
+        snapshot: PresentationSnapshot,
+    ) {
+        if window.paint_requested {
+            window.last_snapshot = None;
+            return;
+        }
+        window.last_snapshot = Some(snapshot);
+        window.snapshot_revision = self
+            .runtime
+            .presentation_revision_of(window.ctx)
+            .unwrap_or(window.snapshot_revision);
     }
 
     /// 构建场景并呈现；返回本次是否成功呈现。
@@ -397,10 +423,16 @@ impl Host {
         let stats = window.paint.prepare(&scene);
         if stats.damage().is_empty() && !window.paint_region && self.idle_frame_presentable() {
             // 画面与已应用帧一致；场景仍然提交给输入、无障碍与命中使用。
-            commit_scene(self, window, snapshot, scene);
+            let facts_changed = commit_scene(self, window, snapshot, scene);
             window.paint.commit();
             window.preserve_press_on_next_rebuild = false;
             window.paint_requested = false;
+            if facts_changed {
+                // 事实处理器提交了新状态；只请求下一条宿主回合重绘，不在
+                // 渲染路径里递归重建场景。
+                window.paint_requested = true;
+                request_repaint(window);
+            }
             // 场景可能携带不改变像素的更新（例如焦点几何边界）；候选窗口
             // 位置仍按最新场景结算。
             self.position_ime(window, snapshot);
@@ -475,7 +507,7 @@ impl Host {
                 self.recovery_attempts = 0;
                 self.attempt_adapter = None;
             }
-            commit_scene(self, window, snapshot, scene);
+            let facts_changed = commit_scene(self, window, snapshot, scene);
             // 成功呈现把待编码记录换成已应用基线；系统更新区域由这一帧覆盖
             // 整个客户区，清除后不再产生一次冗余重绘。
             window.paint.commit();
@@ -487,7 +519,10 @@ impl Host {
             // 本帧的全部场景构建（首遍与行窗口第二遍）都已完成；按压保留
             // 只覆盖这一次滚动帧，不延续到之后的无关重建。
             window.preserve_press_on_next_rebuild = false;
-            window.paint_requested = false;
+            window.paint_requested = facts_changed;
+            if facts_changed {
+                request_repaint(window);
+            }
             self.position_ime(window, snapshot);
             schedule_motion_frame(window);
             return Ok(true);
@@ -799,12 +834,18 @@ impl Host {
         // 离屏读回不是呈现：不清除 damage，屏幕上仍是上一帧。场景与缓存
         // 同步供输入与后续绘制使用，避免下一次呈现把同一快照当成新快照
         // 并再次清空滚轮 residue。
-        commit_scene(self, window, &snapshot, scene);
-        window.snapshot_revision = self
-            .runtime
-            .presentation_revision_of(window.ctx)
-            .unwrap_or(window.snapshot_revision);
-        window.last_snapshot = Some(snapshot);
+        if commit_scene(self, window, &snapshot, scene) {
+            // 读回的是事实生效前构建的场景；处理器提交的新状态要用下一次
+            // 重建的帧交付，不能把这个快照标记成当前版本。
+            window.paint_requested = true;
+            window.last_snapshot = None;
+        } else {
+            window.snapshot_revision = self
+                .runtime
+                .presentation_revision_of(window.ctx)
+                .unwrap_or(window.snapshot_revision);
+            window.last_snapshot = Some(snapshot);
+        }
         if row_bands_changed {
             window.defer_row_window_sync = false;
         }

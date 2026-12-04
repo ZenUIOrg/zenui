@@ -100,6 +100,14 @@ pub enum EventKey {
     WheelCapture,
     /// 冒泡阶段的滚轮。
     WheelBubble,
+    /// 已提交场景的锚点可见性事实；只派发给声明它的 overlay 根，不冒泡。
+    AnchorVisibility,
+    /// 已绑定锚点关系失效；只派发给声明它的 overlay 根，不冒泡。
+    AnchorLost,
+    /// runtime 窗口隐藏事实；只派发给该 activation 的登记接收者。
+    WindowHidden,
+    /// runtime 窗口最终关闭事实；只派发给该 activation 的登记接收者。
+    WindowClosed,
 }
 
 /// 当前事件键登记表；顺序即迭代顺序。
@@ -150,6 +158,10 @@ pub const EVENT_KEYS: &[VocabularyEntry<EventKey>] = &[
     VocabularyEntry::new(EventKey::Wheel, "wheel"),
     VocabularyEntry::new(EventKey::WheelCapture, "wheel_capture"),
     VocabularyEntry::new(EventKey::WheelBubble, "wheel_bubble"),
+    VocabularyEntry::new(EventKey::AnchorVisibility, "anchorvisibility"),
+    VocabularyEntry::new(EventKey::AnchorLost, "anchorlost"),
+    VocabularyEntry::new(EventKey::WindowHidden, "windowhidden"),
+    VocabularyEntry::new(EventKey::WindowClosed, "windowclosed"),
 ];
 
 impl EventKey {

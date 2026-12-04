@@ -14,8 +14,9 @@ use zenui_runtime::Read;
 use zenui_style::vocabulary::{AttrKey, Role};
 use zenui_style::{Color, StyleDeclaration, em, parse_class_literal, token::ColorToken};
 use zenui_view::{
-    ClickEvent, KeyEvent, MountPlan, PlanNode, keyed_attr, on_blur, on_change, on_click, on_focus,
-    on_input, on_keydown, on_keydown_bubble, on_pointer_down, semantic_label, semantic_relation,
+    ClickEvent, KeyEvent, MountPlan, PlanNode, WindowClosedEvent, WindowHiddenEvent, keyed_attr,
+    on_blur, on_change, on_click, on_focus, on_input, on_keydown, on_keydown_bubble,
+    on_pointer_down, on_window_closed, on_window_hidden, semantic_label, semantic_relation,
     semantic_role, semantic_state, show, style_background, style_width, styled_element,
     styled_element_with_ref,
 };
@@ -36,6 +37,14 @@ fn frame(inner: &Rc<PaletteInner>, label: &str, placeholder: &str) -> PlanNode {
         semantic_role(Role::Dialog),
         semantic_state(AttrKey::Modal, Read::Static(true)),
         semantic_label(Read::Static(label.to_owned())),
+        on_window_hidden({
+            let inner = Rc::clone(inner);
+            move |_event: &mut WindowHiddenEvent| inner.controller.window_hidden()
+        }),
+        on_window_closed({
+            let inner = Rc::clone(inner);
+            move |_event: &mut WindowClosedEvent| inner.controller.window_closed()
+        }),
         on_keydown({
             let inner = Rc::clone(inner);
             move |event: &mut KeyEvent| {

@@ -298,6 +298,49 @@ impl State {
     }
 }
 
+/// 一次性事实派发的载荷；槽位取出后的 `Event` 与它配对调用。
+pub(super) enum FactPayload {
+    AnchorVisibility(AnchorVisibilityEvent),
+    AnchorLost(AnchorLostEvent),
+    WindowHidden(WindowHiddenEvent),
+    WindowClosed(WindowClosedEvent),
+}
+
+/// 运行一个已经取出的生命周期事实槽，并把槽放回。
+///
+/// 事实不读取 `EventFlow`：载荷没有可修改的传播位，返回值统一归一为
+/// [`HandlerOutcome`]。panic 被 contain，槽位与阶段恢复由调用方的 turn
+/// 作用域保证。
+/// 一次事实槽调用的结果。
+pub(super) enum FactInvocation {
+    /// 处理器已经运行，携带它的归一化结果。
+    Ran(HandlerOutcome),
+    /// 本 turn 的处理器预算已用尽；事件已放回元素，下一次宿主结算可重试。
+    Deferred,
+}
+
+pub(super) fn invoke_fact_event(
+    event_id: usize,
+    mut event: Event,
+    payload: &mut FactPayload,
+) -> Result<FactInvocation, zenui_core::PanicInfo> {
+    if charge_handler_slot() {
+        with_state(|state| state.put_event(event_id, event));
+        return Ok(FactInvocation::Deferred);
+    }
+    let outcome = catch_panic(|| match (&mut event, payload) {
+        (Event::AnchorVisibility(handler), FactPayload::AnchorVisibility(payload)) => {
+            handler(payload)
+        }
+        (Event::AnchorLost(handler), FactPayload::AnchorLost(payload)) => handler(payload),
+        (Event::WindowHidden(handler), FactPayload::WindowHidden(payload)) => handler(payload),
+        (Event::WindowClosed(handler), FactPayload::WindowClosed(payload)) => handler(payload),
+        _ => HandlerOutcome::Ok,
+    });
+    with_state(|state| state.put_event(event_id, event));
+    outcome.map(FactInvocation::Ran)
+}
+
 pub(super) fn event_kind(event: &Event) -> EventKind {
     match event {
         Event::Click(_) => EventKind::Click,
@@ -346,6 +389,10 @@ pub(super) fn event_kind(event: &Event) -> EventKind {
         Event::Wheel(_) => EventKind::Wheel,
         Event::WheelCapture(_) => EventKind::WheelCapture,
         Event::WheelBubble(_) => EventKind::WheelBubble,
+        Event::AnchorVisibility(_) => EventKind::AnchorVisibility,
+        Event::AnchorLost(_) => EventKind::AnchorLost,
+        Event::WindowHidden(_) => EventKind::WindowHidden,
+        Event::WindowClosed(_) => EventKind::WindowClosed,
     }
 }
 

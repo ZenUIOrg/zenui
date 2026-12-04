@@ -30,11 +30,11 @@ pub(crate) fn post_uia_action(hwnd: HWND) -> bool {
 /// 树与场景来自同一份快照，因此名称、状态和边界始终对应屏幕上这一帧。
 /// 所有呈现路径都经这里提交，避免新增路径只更新其中一个发布物。
 pub(in crate::host) fn commit_scene(
-    host: &Host,
+    host: &mut Host,
     window: &mut WindowHost,
     snapshot: &PresentationSnapshot,
     scene: Scene,
-) {
+) -> bool {
     // 隐藏或已请求关闭的窗口不发布可访问性树。守卫放在所有提交路径共用的
     // 这里，缓存重绘等路径不会在清除之后重新发布。
     if window.close_requested || !host.runtime.window_visible(window.ctx) {
@@ -53,6 +53,62 @@ pub(in crate::host) fn commit_scene(
     // 场景是光标语义的唯一来源；提交后就地刷新，禁用、命中路径或角色变化
     // 不需要等到下一次鼠标移动。
     host.refresh_cursor(window);
+    // 事实取样发生在成功提交之后、State 借用之外；处理器提交的新状态只
+    // 请求下一条宿主回合重绘，不从渲染路径递归重建。
+    dispatch_anchor_facts(host, window)
+}
+
+/// 把成功提交场景里的锚点读数交回 runtime；返回是否推进了已提交帧。
+fn dispatch_anchor_facts(host: &mut Host, window: &mut WindowHost) -> bool {
+    let key = window.ctx.key();
+    let subscriptions = match host.runtime.anchor_fact_subscriptions(Some(window.ctx)) {
+        Ok(subscriptions) => subscriptions,
+        // 关闭中的窗口不再有事实目标；这是正常的竞态，不是宿主错误。
+        Err(zenui_runtime::WindowError::Stale) | Err(zenui_runtime::WindowError::WrongRuntime) => {
+            return false;
+        }
+        Err(error) => {
+            host.note_window_diagnostic(key, format!("anchor fact query failed: {error}"));
+            return false;
+        }
+    };
+    if subscriptions.is_empty() {
+        return false;
+    }
+    let Some(scene) = window.scene.as_ref() else {
+        return false;
+    };
+    let sequence = scene.sequence();
+    let facts: Vec<zenui_runtime::AnchorFact> = subscriptions
+        .into_iter()
+        .filter_map(|subscription| {
+            let anchor = subscription.anchor()?;
+            let visible = scene.anchor_visibility(anchor).is_visible();
+            Some(zenui_runtime::AnchorFact::new(
+                subscription.receiver(),
+                anchor,
+                subscription.relation_revision(),
+                sequence,
+                visible,
+            ))
+        })
+        .collect();
+    match host.runtime.dispatch_anchor_facts(Some(window.ctx), &facts) {
+        Ok(report) => {
+            if !report.errors().is_empty() {
+                // 事实动作已经生效；处理器失败只进入诊断，不打断后续绘制。
+                host.note_window_diagnostic(
+                    key,
+                    format!("anchor fact delivery failed: {:?}", report.errors()),
+                );
+            }
+            report.changed()
+        }
+        Err(error) => {
+            host.note_window_diagnostic(key, format!("anchor fact delivery failed: {error}"));
+            false
+        }
+    }
 }
 
 impl Host {

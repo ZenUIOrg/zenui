@@ -34,7 +34,9 @@ use crate::text::{CharRange, ShapedText, TextShaper, TextStyle, line_geometry};
 use super::build::Kind;
 use super::interaction::{InteractionPaths, SceneEnv, hovered_self, pressed_self};
 use super::motion::{Motion, PaintMatrix};
-use super::overlay::{OverlayFrame, OverlaySpec, ResolvedPlacement, place};
+use super::overlay::{
+    AnchorGeometry, OverlayFrame, OverlaySpec, ResolvedPlacement, anchor_visible, place,
+};
 use super::retained::{RetainedLayout, count_nodes};
 use super::scroll::{
     ContainerPlan, DEFAULT_SCROLLBAR_WIDTH, ScrollAxis, ScrollContainer, ScrollOffset, ScrollPlan,
@@ -175,6 +177,7 @@ fn emit(
         animating: false,
         frame_delay: None,
         exiting_overlay_roots: Vec::new(),
+        hidden_overlay_nodes: std::collections::HashSet::new(),
     };
     // 窗口根本身是一个隐式垂直滚动容器：padding box 是视口，水平轴裁剪
     // 但不可滚动（整页水平滚动不在当前契约内）。
@@ -255,6 +258,9 @@ fn emit(
     for unit in units {
         emitter.emit_unit(unit, &pending, shaper, &mut scene, &mut overlay_nodes)?;
     }
+    // 关闭的 overlay 子树没有发射；保留它们的身份，供锚点事实区分隐藏与
+    // 不存在。它们不进入元素、命中或辅助功能树。
+    scene.hidden_overlay_nodes = emitter.stacking.take_hidden();
     scene.layout_stats = scene.layout_stats.with_overlay_nodes(overlay_nodes);
     // 退出记录来自本帧仍打开的 overlay 绘制记录；先保留再追加退出条目，
     // 退出条目只有绘制载荷，不进入元素、命中或辅助功能树。
@@ -1052,20 +1058,32 @@ impl Emitter<'_> {
         super::scroll::plan_subtree(layout, root, env, bases, shaper, &mut plan.containers);
     }
 
-    /// 解析 overlay 的锚点矩形：虚拟点是零尺寸矩形，关系锚点读取已发射
-    /// 元素的最终场景矩形。目标不在场景里是显式错误。
+    /// 解析 overlay 的锚点：虚拟点是零尺寸矩形，关系锚点读取已发射元素的
+    /// 最终场景矩形与同一帧的有效裁剪。目标不在场景里是显式错误。
+    ///
+    /// 放置使用未裁剪矩形；可见性与关闭事实共用
+    /// [`super::overlay::anchor_visible`]，因此内层滚动容器裁掉锚点时不会
+    /// 因为它在窗口 viewport 内而误报可见。
     fn resolve_anchor(
         &self,
         spec: &OverlaySpec,
         scene: &Scene,
-    ) -> Result<Option<Rect>, SceneError> {
+    ) -> Result<Option<AnchorGeometry>, SceneError> {
+        let viewport = Rect::new(0.0, 0.0, self.viewport.width(), self.viewport.height());
         if let Some(point) = spec.point {
-            return Ok(Some(Rect::new(point.x, point.y, 0.0, 0.0)));
+            let rect = Rect::new(point.x, point.y, 0.0, 0.0);
+            let visible = anchor_visible(rect, viewport);
+            return Ok(Some(AnchorGeometry { rect, visible }));
         }
         if let Some(anchor) = spec.anchor {
             return scene
                 .node(anchor)
-                .map(|element| Some(element.rect()))
+                .map(|element| {
+                    Some(AnchorGeometry {
+                        rect: element.rect(),
+                        visible: anchor_visible(element.rect(), element.clip()),
+                    })
+                })
                 .ok_or(SceneError::MissingAnchor {
                     node: spec.node,
                     anchor,
@@ -1082,7 +1100,7 @@ impl Emitter<'_> {
         &mut self,
         root: TaffyNodeId,
         spec: &OverlaySpec,
-        anchor: Option<Rect>,
+        anchor: Option<AnchorGeometry>,
         shaper: &mut TextShaper,
     ) -> Result<(Rect, ResolvedPlacement, u64), SceneError> {
         let layout = &mut *self.layout;

@@ -1,0 +1,409 @@
+//! 锚点事实的订阅、场景序号门、去重、丢失合成与槽位校验（ADR-0064）。
+
+#![allow(unused_braces)]
+
+use std::cell::{Cell, RefCell};
+use std::rc::Rc;
+
+use crate::AnchorFact;
+use crate::prelude::*;
+use crate::runtime::*;
+
+fn labelled(snapshot: &PresentationSnapshot, label: &str) -> NodeId {
+    snapshot
+        .find_label(label)
+        .unwrap_or_else(|| panic!("labelled element `{label}`"))
+        .id()
+}
+
+type VisibilityLog = Rc<RefCell<Vec<(bool, u64)>>>;
+
+#[test]
+fn anchor_readings_are_deduplicated_and_stale_scenes_are_rejected() {
+    let mut app = Runtime::with_clock(FakeClock::new());
+    let visibility: VisibilityLog = Rc::new(RefCell::new(Vec::new()));
+    let visibility_for_mount = Rc::clone(&visibility);
+    app.mount(move || {
+        let trigger = element_ref();
+        let visibility = Rc::clone(&visibility_for_mount);
+        view! {
+            <view>
+                <button ref={trigger} aria:label="trigger">"Trigger"</button>
+                <overlay
+                    anchor={trigger}
+                    side="bottom"
+                    align="start"
+                    open={true}
+                    on:anchorvisibility={move |event: &mut AnchorVisibilityEvent| {
+                        visibility
+                            .borrow_mut()
+                            .push((event.visible(), event.scene_sequence()));
+                    }}
+                >
+                    <view aria:label="panel">"Panel"</view>
+                </overlay>
+            </view>
+        }
+    })
+    .expect("mount");
+
+    let subscriptions = app
+        .anchor_fact_subscriptions(None)
+        .expect("root subscriptions");
+    assert_eq!(subscriptions.len(), 1, "the overlay root is the receiver");
+    let subscription = subscriptions[0];
+    assert!(
+        matches!(subscription.tree(), FactTree::Root { .. }),
+        "the headless root tree is the fact tree"
+    );
+    let receiver = subscription.receiver();
+    let anchor = subscription.anchor().expect("the trigger is bound");
+    let revision = subscription.relation_revision();
+    assert!(revision > 0, "a bound relation carries a nonzero revision");
+
+    let deliver = |app: &mut Runtime, sequence: u64, visible: bool| {
+        app.dispatch_anchor_facts(
+            None,
+            &[AnchorFact::new(
+                receiver, anchor, revision, sequence, visible,
+            )],
+        )
+        .expect("dispatch")
+    };
+
+    let report = deliver(&mut app, 10, true);
+    assert!(report.errors().is_empty(), "{:?}", report.errors());
+    assert_eq!(*visibility.borrow(), vec![(true, 10)]);
+
+    let duplicate = deliver(&mut app, 10, true);
+    assert!(duplicate.errors().is_empty());
+    assert_eq!(
+        *visibility.borrow(),
+        vec![(true, 10)],
+        "the same relation, scene and value is delivered once"
+    );
+
+    let stale = deliver(&mut app, 9, false);
+    assert!(stale.errors().is_empty());
+    assert_eq!(
+        *visibility.borrow(),
+        vec![(true, 10)],
+        "an older scene never overrides a newer reading"
+    );
+
+    let changed = deliver(&mut app, 11, false);
+    assert!(changed.errors().is_empty());
+    assert_eq!(*visibility.borrow(), vec![(true, 10), (false, 11)]);
+}
+
+#[test]
+fn a_lost_relation_is_synthesized_once_and_a_rebind_gets_a_new_revision() {
+    let mut app = Runtime::with_clock(FakeClock::new());
+    let visibility: VisibilityLog = Rc::new(RefCell::new(Vec::new()));
+    let lost_count = Rc::new(RefCell::new(0_i32));
+    let (visibility_for_mount, lost_for_mount) = (Rc::clone(&visibility), Rc::clone(&lost_count));
+    app.mount(move || {
+        let shown = signal(true);
+        let trigger = element_ref();
+        let visibility = Rc::clone(&visibility_for_mount);
+        let lost = Rc::clone(&lost_for_mount);
+        view! {
+            <view>
+                <Show when={move || shown.get()}>
+                    <button ref={trigger} aria:label="trigger">"Trigger"</button>
+                </Show>
+                <button aria:label="toggle" on:click={move || shown.set(!shown.get())}>
+                    "Toggle"
+                </button>
+                <overlay
+                    anchor={trigger}
+                    side="bottom"
+                    align="start"
+                    open={true}
+                    on:anchorvisibility={move |event: &mut AnchorVisibilityEvent| {
+                        visibility
+                            .borrow_mut()
+                            .push((event.visible(), event.scene_sequence()));
+                    }}
+                    on:anchorlost={move |_event: &mut AnchorLostEvent| {
+                        *lost.borrow_mut() += 1;
+                    }}
+                >
+                    <view aria:label="panel">"Panel"</view>
+                </overlay>
+            </view>
+        }
+    })
+    .expect("mount");
+
+    let first = app
+        .anchor_fact_subscriptions(None)
+        .expect("subscriptions")
+        .into_iter()
+        .next()
+        .expect("one receiver");
+    let receiver = first.receiver();
+    let first_anchor = first.anchor().expect("first trigger");
+    let first_revision = first.relation_revision();
+    app.dispatch_anchor_facts(
+        None,
+        &[AnchorFact::new(
+            receiver,
+            first_anchor,
+            first_revision,
+            1,
+            true,
+        )],
+    )
+    .expect("visible fact");
+    assert_eq!(*visibility.borrow(), vec![(true, 1)]);
+
+    let toggle = labelled(&app.presentation().expect("snapshot"), "toggle");
+    app.activate_node(toggle).expect("unmount the trigger");
+    let lost = app
+        .anchor_fact_subscriptions(None)
+        .expect("refresh relations");
+    assert_eq!(
+        lost[0].anchor(),
+        None,
+        "an unmounted relation target is not reported as bound"
+    );
+
+    // 空批次也会合成每个失效关系的一次 AnchorLost。
+    app.dispatch_anchor_facts(None, &[]).expect("lost dispatch");
+    assert_eq!(*lost_count.borrow(), 1, "lost is delivered exactly once");
+    app.dispatch_anchor_facts(None, &[])
+        .expect("repeat dispatch");
+    assert_eq!(*lost_count.borrow(), 1, "a repeated dispatch is silent");
+    assert_eq!(
+        *visibility.borrow(),
+        vec![(true, 1)],
+        "geometry facts are not invented from a lost relation"
+    );
+
+    let toggle = labelled(&app.presentation().expect("snapshot"), "toggle");
+    app.activate_node(toggle).expect("remount the trigger");
+    let rebound = app
+        .anchor_fact_subscriptions(None)
+        .expect("refresh relations");
+    let anchor = rebound[0].anchor().expect("a new trigger is bound");
+    let revision = rebound[0].relation_revision();
+    assert_ne!(anchor, first_anchor, "the remount creates a new identity");
+    assert!(
+        revision > first_revision,
+        "the rebind bumps the relation revision"
+    );
+
+    let stale = app
+        .dispatch_anchor_facts(
+            None,
+            &[AnchorFact::new(
+                receiver,
+                first_anchor,
+                first_revision,
+                2,
+                false,
+            )],
+        )
+        .expect("stale relation fact");
+    assert!(stale.errors().is_empty());
+    assert_eq!(
+        *visibility.borrow(),
+        vec![(true, 1)],
+        "a fact for the old relation revision is dropped"
+    );
+
+    app.dispatch_anchor_facts(
+        None,
+        &[AnchorFact::new(receiver, anchor, revision, 3, true)],
+    )
+    .expect("fresh relation fact");
+    assert_eq!(*visibility.borrow(), vec![(true, 1), (true, 3)]);
+}
+
+#[test]
+fn a_panicking_receiver_does_not_stop_independent_receivers() {
+    let mut app = Runtime::with_clock(FakeClock::new());
+    let later = Rc::new(Cell::new(0_i32));
+    let later_for_mount = Rc::clone(&later);
+    app.mount(move || {
+        let trigger = element_ref();
+        let later = Rc::clone(&later_for_mount);
+        view! {
+            <view>
+                <button ref={trigger} aria:label="trigger">"Trigger"</button>
+                <overlay
+                    anchor={trigger}
+                    open={true}
+                    on:anchorvisibility={move |_event: &mut AnchorVisibilityEvent| {
+                        panic!("the first receiver panics");
+                        #[allow(unreachable_code)]
+                        ()
+                    }}
+                >
+                    <text>"first"</text>
+                </overlay>
+                <overlay
+                    anchor={trigger}
+                    open={true}
+                    on:anchorvisibility={move |_event: &mut AnchorVisibilityEvent| {
+                        later.set(later.get().saturating_add(1));
+                    }}
+                >
+                    <text>"second"</text>
+                </overlay>
+            </view>
+        }
+    })
+    .expect("mount");
+
+    let subscriptions = app
+        .anchor_fact_subscriptions(None)
+        .expect("root subscriptions");
+    assert_eq!(subscriptions.len(), 2);
+    let facts: Vec<AnchorFact> = subscriptions
+        .iter()
+        .map(|subscription| {
+            AnchorFact::new(
+                subscription.receiver(),
+                subscription.anchor().expect("both relations are bound"),
+                subscription.relation_revision(),
+                1,
+                true,
+            )
+        })
+        .collect();
+    let report = app.dispatch_anchor_facts(None, &facts).expect("dispatch");
+    assert!(
+        report
+            .errors()
+            .iter()
+            .any(|error| matches!(error, TurnError::HandlerPanicked(_))),
+        "the panic is reported: {:?}",
+        report.errors()
+    );
+    assert_eq!(
+        later.get(),
+        1,
+        "the independent receiver runs after the panicking one"
+    );
+}
+
+fn mount_error(build: impl FnOnce() -> MountResult<MountPlan> + 'static) -> MountError {
+    Runtime::with_clock(FakeClock::new())
+        .mount(build)
+        .expect_err("the mount must be rejected")
+}
+
+#[test]
+fn an_anchor_slot_requires_an_anchored_overlay_root() {
+    let error = mount_error(|| {
+        let trigger = element_ref();
+        view! {
+            <view>
+                <button ref={trigger} aria:label="trigger">"Trigger"</button>
+                <view
+                    anchor={trigger}
+                    on:anchorvisibility={move |_event: &mut AnchorVisibilityEvent| {}}
+                />
+            </view>
+        }
+    });
+    assert!(
+        matches!(
+            error,
+            MountError::FactSlot {
+                slot: "anchorvisibility",
+                reason: "anchor facts require an `overlay` element"
+            }
+        ),
+        "unexpected error: {error:?}"
+    );
+
+    let error = mount_error(|| {
+        view! {
+            <view>
+                <view on:anchorlost={move |_event: &mut AnchorLostEvent| {}} />
+            </view>
+        }
+    });
+    assert!(
+        matches!(
+            error,
+            MountError::FactSlot {
+                slot: "anchorlost",
+                reason: "anchor facts require an `overlay` element"
+            }
+        ),
+        "a lone anchorlost slot reports its own name: {error:?}"
+    );
+
+    let error = mount_error(|| {
+        view! {
+            <view>
+                <overlay on:anchorvisibility={move |_event: &mut AnchorVisibilityEvent| {}} />
+            </view>
+        }
+    });
+    assert!(
+        matches!(
+            error,
+            MountError::FactSlot {
+                slot: "anchorvisibility",
+                reason: "the overlay root must declare an element `anchor` relation"
+            }
+        ),
+        "unexpected error: {error:?}"
+    );
+}
+
+#[test]
+fn a_window_framed_or_virtual_anchor_overlay_cannot_receive_anchor_facts() {
+    let error = mount_error(|| {
+        let trigger = element_ref();
+        view! {
+            <view>
+                <button ref={trigger} aria:label="trigger">"Trigger"</button>
+                <overlay
+                    frame={true}
+                    anchor={trigger}
+                    on:anchorvisibility={move |_event: &mut AnchorVisibilityEvent| {}}
+                />
+            </view>
+        }
+    });
+    assert!(
+        matches!(
+            error,
+            MountError::FactSlot {
+                slot: "anchorvisibility",
+                reason: "a window-framed overlay has no anchor facts"
+            }
+        ),
+        "unexpected error: {error:?}"
+    );
+
+    let error = mount_error(|| {
+        let trigger = element_ref();
+        view! {
+            <view>
+                <button ref={trigger} aria:label="trigger">"Trigger"</button>
+                <overlay
+                    anchor-x="12"
+                    anchor-y="24"
+                    on:anchorvisibility={move |_event: &mut AnchorVisibilityEvent| {}}
+                />
+            </view>
+        }
+    });
+    assert!(
+        matches!(
+            error,
+            MountError::FactSlot {
+                slot: "anchorvisibility",
+                reason: "a virtual anchor point has no anchor facts"
+            }
+        ),
+        "unexpected error: {error:?}"
+    );
+}

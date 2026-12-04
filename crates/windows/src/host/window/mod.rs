@@ -344,6 +344,14 @@ impl Host {
         // 失败路径同样排空：诊断在错误交给调用方之前进入公开队列。
         self.drain_runtime_diagnostics(Some(ctx.key()));
         result?;
+        // 隐藏后不再有动画帧唤醒：丢弃退出/保留记录，并丢掉快照基线。
+        // 已提交场景仍可读（隐藏诊断与滚动读数），但显示后的第一帧必须
+        // 从当前快照重建，不能复用隐藏前的退出记录或旧树。
+        if let Some(window) = self.windows.get_mut(ctx.key()) {
+            window.scene_cache.clear_overlay_animations();
+            window.last_snapshot = None;
+            window.paint_requested = true;
+        }
         self.redrive_deferred_deliveries()?;
         self.sync_windows()?;
         self.focus_native_focused_window()?;
@@ -554,6 +562,13 @@ impl Host {
                 first_error.get_or_insert(HostError::Session(error));
                 check_ready = true;
             }
+        }
+        // 受控打开来源的提交观察在独立 Event turn 里收敛到外部值。
+        // 观察回调只落入适配器的本地投影与弹层模型，不排队窗口请求；
+        // 失败记录为宿主诊断，消息循环继续。下一次 `repaint_changed_windows`
+        // 按新 revision 重建场景。
+        if let Err(error) = self.runtime.settle_observations() {
+            self.note_diagnostic(format!("controlled open observation failed: {error}"));
         }
         if applied > 0 {
             // 启用/禁用与焦点恢复要等消息循环同步 HWND 之后再执行。

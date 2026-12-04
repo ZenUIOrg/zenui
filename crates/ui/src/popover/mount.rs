@@ -19,10 +19,11 @@ use zenui_runtime::{
 use zenui_style::vocabulary::{AttrKey, Role};
 use zenui_style::{StyleDeclaration, parse_class_literal};
 use zenui_view::{
-    BlurEvent, PlanNode, attr, child, keyed_attr, on_blur, on_click0, on_focus, on_keydown,
-    on_keydown_bubble, on_pointer_down, on_pointer_enter, on_pointer_leave, semantic_label,
-    semantic_relation, semantic_role, semantic_state, show, styled_element,
-    styled_element_with_ref,
+    AnchorLostEvent, AnchorVisibilityEvent, BlurEvent, PlanNode, WindowClosedEvent,
+    WindowHiddenEvent, attr, child, keyed_attr, on_anchor_lost, on_anchor_visibility, on_blur,
+    on_click0, on_focus, on_keydown, on_keydown_bubble, on_pointer_down, on_pointer_enter,
+    on_pointer_leave, on_window_closed, on_window_hidden, semantic_label, semantic_relation,
+    semantic_role, semantic_state, show, styled_element, styled_element_with_ref,
 };
 
 use super::PopoverController;
@@ -240,6 +241,15 @@ fn build_trigger(
                 }
             }
         }),
+        // 窗口事实挂在始终存活的触发器上；面板可以处于关闭或等待打开。
+        on_window_hidden({
+            let controller = controller.clone();
+            move |_event: &mut WindowHiddenEvent| controller.window_hidden()
+        }),
+        on_window_closed({
+            let controller = controller.clone();
+            move |_event: &mut WindowClosedEvent| controller.window_closed()
+        }),
     ];
     attrs.shrink_to_fit();
     styled_element_with_ref(
@@ -305,6 +315,16 @@ fn build_panel(
             options.collision_value().name(),
         ),
         semantic_relation(AttrKey::Anchor, trigger_ref),
+        // 锚点事实槽必须挂在声明 anchor 关系的轻量 overlay 根上；根在
+        // `open=false` 时仍挂载，等待打开与关闭阶段都能收到事实。
+        on_anchor_visibility({
+            let controller = controller.clone();
+            move |event: &mut AnchorVisibilityEvent| controller.anchor_visible(event.visible())
+        }),
+        on_anchor_lost({
+            let controller = controller.clone();
+            move |_event: &mut AnchorLostEvent| controller.anchor_lost()
+        }),
     ];
     attrs.shrink_to_fit();
     let mut panel_attrs = vec![

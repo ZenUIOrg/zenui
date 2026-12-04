@@ -65,7 +65,7 @@
 | [0061](0061-color-glyphs-and-emoji-fallback.md) | 彩色字形与 Emoji 回退 | accepted | 2026-12-01 | - |
 | [0062](0062-window-framed-overlays.md) | 窗口框架 overlay 与模态层 | accepted | 2026-12-03 | - |
 | [0063](0063-runtime-deadline-scheduling.md) | 运行时截止调度与注入时钟 | accepted | 2026-12-04 | supersedes [0046](0046-element-references-and-component-capabilities.md) |
-| [0064](0064-overlay-facts-and-lifecycle.md) | Overlay 事实交付与生命周期关闭 | proposed | 2026-12-04 | supersedes [0046](0046-element-references-and-component-capabilities.md) |
+| [0064](0064-overlay-facts-and-lifecycle.md) | Overlay 事实交付与生命周期关闭 | accepted | 2026-12-04 | supersedes [0046](0046-element-references-and-component-capabilities.md) |
 | [0065](0065-element-ref-capability-surface.md) | ElementRef 能力面收口：移除 dismiss 与 set_timer | accepted | 2026-12-04 | supersedes [0046](0046-element-references-and-component-capabilities.md) |
 | 0023 | （未使用） | - | - | 编号保留，不复用 |
 | 0024 | （未使用） | - | - | 编号保留，不复用 |

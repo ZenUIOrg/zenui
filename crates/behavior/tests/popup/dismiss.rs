@@ -242,6 +242,11 @@ fn anchor_visibility_and_anchor_loss_close_with_distinct_reasons() {
         &[closed(anchored, DismissReason::AnchorHidden)]
     );
 
+    // 重新打开要求最新事实可见；`true` 本身不重开，但解除不可见前置条件。
+    stack.apply(PopupEvent::AnchorVisibility {
+        id: anchored,
+        visible: true,
+    });
     request_open(&mut stack, anchored);
     let lost = stack.apply(PopupEvent::AnchorLost { id: anchored });
     assert_eq!(lost.commands(), &[close_command("anchored")]);

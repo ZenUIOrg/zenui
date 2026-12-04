@@ -53,6 +53,7 @@ pub use owner::{CreationError, MountCx, Owner, mount_cx};
 pub use roving::{
     RovingFocus, RovingMemory, RovingMove, RovingOrientation, Typeahead, TypeaheadItem,
 };
+pub use runtime::facts::{AnchorFact, AnchorFactSubscription, OpenObservation};
 pub use runtime::{
     ChangeSubject, ContextMenuError, ContextMenuReport, EventSource, EventTarget, FocusInfo,
     GestureSettings, Intent, IntentPayload, LongPressMenuRequest, MemoryReport, Modifiers,
@@ -62,7 +63,7 @@ pub use runtime::{
 };
 pub use runtime::{
     DeadlineFault, DeadlineFaultKind, DeadlinePhase, DeadlineRegistration, DeadlineSource,
-    DeadlineSourceError, DeadlineSourceId, PreparedDeadlines, ScheduleQuery,
+    DeadlineSourceError, DeadlineSourceId, FactFailure, PreparedDeadlines, ScheduleQuery,
 };
 pub use session::{SessionCtx, SessionError, SessionPolicy};
 pub use signal::{
@@ -88,13 +89,14 @@ pub use zenui_presentation::{NodeId, PresentationKey};
 pub use zenui_style as style;
 pub use zenui_view as view;
 pub use zenui_view::{
-    BlurEvent, ChangeEvent, Children, ChildrenFactory, ClickEvent, Code, CompositionEvent,
-    CompositionPhase, ContextMenuEvent, EventFlow, FocusCause, FocusEvent, For, ForSource,
-    ForStore, GestureEvent, GestureEventKind, HandlerError, HandlerOutcome, HitLevel, HitPath,
-    InputEvent, IntoForSource, IntoHandlerOutcome, Key, KeyEvent, MountError, MountPlan,
-    MountResult, MouseButton, Point, PointerButtons, PointerEvent, PointerEventKind, PointerInput,
-    PointerType, Read, ReadFault, ReadValue, Rect, RowView, SubmitEvent, WheelDelta, WheelEvent,
-    WheelInput, WindowTarget,
+    AnchorLostEvent, AnchorVisibilityEvent, BlurEvent, ChangeEvent, Children, ChildrenFactory,
+    ClickEvent, Code, CompositionEvent, CompositionPhase, ContextMenuEvent, EventFlow, FactTree,
+    FocusCause, FocusEvent, For, ForSource, ForStore, GestureEvent, GestureEventKind, HandlerError,
+    HandlerOutcome, HitLevel, HitPath, InputEvent, IntoForSource, IntoHandlerOutcome, Key,
+    KeyEvent, MountError, MountPlan, MountResult, MouseButton, Point, PointerButtons, PointerEvent,
+    PointerEventKind, PointerInput, PointerType, Read, ReadFault, ReadValue, Rect, RowView,
+    SubmitEvent, WheelDelta, WheelEvent, WheelInput, WindowClosedEvent, WindowHiddenEvent,
+    WindowTarget,
 };
 
 #[cfg(test)]

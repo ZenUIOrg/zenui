@@ -87,6 +87,237 @@ impl fmt::Debug for WindowTarget {
     }
 }
 
+/// overlay 生命周期事实所属的已提交树。
+///
+/// 目录窗口使用 [`WindowTarget`]，携带 activation；headless 根树使用
+/// `Root`，携带该 runtime 的根挂载代际。根树不伪造窗口 activation，因此
+/// 旧根挂载或旧窗口激活的事实不能命中新实例。
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+pub enum FactTree {
+    /// 目录窗口的 activation。
+    Window(WindowTarget),
+    /// headless 根树及其挂载代际。
+    Root {
+        /// 所属 runtime。
+        runtime: u32,
+        /// 根树的挂载代际；重新挂载产生新值。
+        generation: u64,
+    },
+}
+
+impl FactTree {
+    /// runtime 身份。
+    pub const fn runtime_id(self) -> u32 {
+        match self {
+            Self::Window(window) => window.runtime_id(),
+            Self::Root { runtime, .. } => runtime,
+        }
+    }
+
+    /// 窗口树返回 activation；根树返回 `None`。
+    pub const fn window(self) -> Option<WindowTarget> {
+        match self {
+            Self::Window(window) => Some(window),
+            Self::Root { .. } => None,
+        }
+    }
+
+    /// 根树的挂载代际；窗口树返回 `None`。
+    pub const fn root_generation(self) -> Option<u64> {
+        match self {
+            Self::Window(_) => None,
+            Self::Root { generation, .. } => Some(generation),
+        }
+    }
+}
+
+impl fmt::Debug for FactTree {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Window(window) => write!(f, "FactTree::Window({window:?})"),
+            Self::Root {
+                runtime,
+                generation,
+            } => {
+                write!(f, "FactTree::Root({runtime}@{generation})")
+            }
+        }
+    }
+}
+
+/// 已提交场景的锚点可见性事实。
+///
+/// 载荷只描述一次成功提交的场景读数：锚点是否仍在自己的有效裁剪内。
+/// 它不提供 `consume`/`prevent_default`：事实不能由处理器撤销，事件也不
+/// 参与输入路由、冒泡或最近处理器选择。`relation_revision` 与
+/// `scene_sequence` 是输送身份，用于拒绝旧关系或旧场景的迟到读数。
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct AnchorVisibilityEvent {
+    tree: FactTree,
+    receiver: NodeId,
+    anchor: NodeId,
+    relation_revision: u64,
+    scene_sequence: u64,
+    visible: bool,
+}
+
+impl AnchorVisibilityEvent {
+    #[doc(hidden)]
+    pub const fn new(
+        tree: FactTree,
+        receiver: NodeId,
+        anchor: NodeId,
+        relation_revision: u64,
+        scene_sequence: u64,
+        visible: bool,
+    ) -> Self {
+        Self {
+            tree,
+            receiver,
+            anchor,
+            relation_revision,
+            scene_sequence,
+            visible,
+        }
+    }
+
+    /// 事实所属的已提交树。
+    pub const fn tree(self) -> FactTree {
+        self.tree
+    }
+
+    /// 接收这次事实的元素；与声明槽位的节点一致。
+    pub const fn receiver(self) -> NodeId {
+        self.receiver
+    }
+
+    /// 已提交关系解析出的锚点元素。
+    pub const fn anchor(self) -> NodeId {
+        self.anchor
+    }
+
+    /// 关系修订；改向或重新建立关系时单调推进。
+    pub const fn relation_revision(self) -> u64 {
+        self.relation_revision
+    }
+
+    /// 产出这次读数的场景发布序号；树内单调。
+    pub const fn scene_sequence(self) -> u64 {
+        self.scene_sequence
+    }
+
+    /// 锚点是否仍在有效裁剪内；部分可见即为可见。
+    pub const fn visible(self) -> bool {
+        self.visible
+    }
+}
+
+/// 已绑定锚点关系失效的事实。
+///
+/// 关系不再发布（引用解绑、目标卸载或跨树）时由 runtime 交付；它不是
+/// 几何不可见，几何不可见仍走 [`AnchorVisibilityEvent`]。载荷不参与路由，
+/// 也没有可撤销的传播控制。
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct AnchorLostEvent {
+    tree: FactTree,
+    receiver: NodeId,
+    anchor: NodeId,
+    relation_revision: u64,
+}
+
+impl AnchorLostEvent {
+    #[doc(hidden)]
+    pub const fn new(
+        tree: FactTree,
+        receiver: NodeId,
+        anchor: NodeId,
+        relation_revision: u64,
+    ) -> Self {
+        Self {
+            tree,
+            receiver,
+            anchor,
+            relation_revision,
+        }
+    }
+
+    /// 事实所属的已提交树。
+    pub const fn tree(self) -> FactTree {
+        self.tree
+    }
+
+    /// 接收这次事实的元素。
+    pub const fn receiver(self) -> NodeId {
+        self.receiver
+    }
+
+    /// 失效前最后发布的锚点元素。
+    pub const fn anchor(self) -> NodeId {
+        self.anchor
+    }
+
+    /// 失效关系的修订；与它建立时的可见性事实使用同一修订空间。
+    pub const fn relation_revision(self) -> u64 {
+        self.relation_revision
+    }
+}
+
+/// runtime 窗口隐藏的事实。
+///
+/// 窗口隐藏保留 activation、树与本地状态；该事实在节点与 owner 仍存活时
+/// 交付一次，用于关闭不残留的 overlay、取消计时与结束退出阶段。隐藏窗口
+/// 不再接收普通输入，但事实派发绕过 hidden/disabled/inert 输入门。
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct WindowHiddenEvent {
+    tree: FactTree,
+    receiver: NodeId,
+}
+
+impl WindowHiddenEvent {
+    #[doc(hidden)]
+    pub const fn new(tree: FactTree, receiver: NodeId) -> Self {
+        Self { tree, receiver }
+    }
+
+    /// 事实所属的窗口树。
+    pub const fn tree(self) -> FactTree {
+        self.tree
+    }
+
+    /// 接收这次事实的元素。
+    pub const fn receiver(self) -> NodeId {
+        self.receiver
+    }
+}
+
+/// runtime 窗口最终关闭的事实。
+///
+/// 关闭决定已经生效时、节点与 owner 释放之前交付一次；关闭请求、
+/// `Pending` 与 `Deny` 都不是这个事实。处理器仍可提交最后的信号写入与
+/// 日志，但不能复活 activation 或恢复指向它的焦点。
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct WindowClosedEvent {
+    tree: FactTree,
+    receiver: NodeId,
+}
+
+impl WindowClosedEvent {
+    #[doc(hidden)]
+    pub const fn new(tree: FactTree, receiver: NodeId) -> Self {
+        Self { tree, receiver }
+    }
+
+    /// 事实所属的窗口树。
+    pub const fn tree(self) -> FactTree {
+        self.tree
+    }
+
+    /// 接收这次事实的元素。
+    pub const fn receiver(self) -> NodeId {
+        self.receiver
+    }
+}
+
 /// 路由型输入的来源；指针、键盘、菜单等共享同一套目标校验与错误通道。
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum EventSource {
@@ -708,6 +939,17 @@ pub enum Event {
     WheelCapture(Box<dyn FnMut(&mut crate::WheelEvent) -> HandlerOutcome>),
     /// 冒泡阶段 wheel。
     WheelBubble(Box<dyn FnMut(&mut crate::WheelEvent) -> HandlerOutcome>),
+    /// 已提交场景的锚点可见性；只在该接收根上运行一次，不冒泡。
+    ///
+    /// 槽位只允许位于声明了元素 `anchor` 关系的锚定 `overlay` 根；挂载时
+    /// 校验位置，非法放置是 typed 挂载错误。
+    AnchorVisibility(Box<dyn FnMut(&mut AnchorVisibilityEvent) -> HandlerOutcome>),
+    /// 已绑定锚点关系失效；只在该接收根上运行一次，不冒泡。
+    AnchorLost(Box<dyn FnMut(&mut AnchorLostEvent) -> HandlerOutcome>),
+    /// runtime 窗口隐藏；只在该 activation 登记的接收元素上运行。
+    WindowHidden(Box<dyn FnMut(&mut WindowHiddenEvent) -> HandlerOutcome>),
+    /// runtime 窗口最终关闭；只在该 activation 登记的接收元素上运行。
+    WindowClosed(Box<dyn FnMut(&mut WindowClosedEvent) -> HandlerOutcome>),
 }
 
 /// 表单提交的 typed 载荷。
@@ -1535,6 +1777,59 @@ where
     R: IntoHandlerOutcome,
 {
     Attr::Event(Event::CompositionCancel(Box::new(move |event| {
+        handler(event).into_handler_outcome()
+    })))
+}
+
+/// 注册已提交场景的锚点可见性处理器。
+///
+/// 槽位只允许位于声明了元素 `anchor` 关系的锚定 `overlay` 根；该根在关闭
+/// 或等待打开时仍须挂载。事实不冒泡，也不能被 `consume` 或
+/// `prevent_default` 撤销；处理器结果只进入 turn 报告。
+pub fn on_anchor_visibility<R>(
+    mut handler: impl FnMut(&mut AnchorVisibilityEvent) -> R + 'static,
+) -> Attr
+where
+    R: IntoHandlerOutcome,
+{
+    Attr::Event(Event::AnchorVisibility(Box::new(move |event| {
+        handler(event).into_handler_outcome()
+    })))
+}
+
+/// 注册已绑定锚点关系失效的处理器；位置约束与
+/// [`on_anchor_visibility`] 相同。
+pub fn on_anchor_lost<R>(mut handler: impl FnMut(&mut AnchorLostEvent) -> R + 'static) -> Attr
+where
+    R: IntoHandlerOutcome,
+{
+    Attr::Event(Event::AnchorLost(Box::new(move |event| {
+        handler(event).into_handler_outcome()
+    })))
+}
+
+/// 注册 runtime 窗口隐藏处理器。
+///
+/// 可挂在任意 intrinsic 元素上；元素必须在窗口隐藏/关闭期间仍然挂载，
+/// 例如稳定的触发器、lane 容器或窗口框架。事实不经过隐藏/禁用/惰性输入门。
+pub fn on_window_hidden<R>(mut handler: impl FnMut(&mut WindowHiddenEvent) -> R + 'static) -> Attr
+where
+    R: IntoHandlerOutcome,
+{
+    Attr::Event(Event::WindowHidden(Box::new(move |event| {
+        handler(event).into_handler_outcome()
+    })))
+}
+
+/// 注册 runtime 窗口最终关闭处理器。
+///
+/// 交付发生在关闭决定生效之后、节点与 owner 释放之前；关闭请求与
+/// `Pending`/`Deny` 不产生这个事实。
+pub fn on_window_closed<R>(mut handler: impl FnMut(&mut WindowClosedEvent) -> R + 'static) -> Attr
+where
+    R: IntoHandlerOutcome,
+{
+    Attr::Event(Event::WindowClosed(Box::new(move |event| {
         handler(event).into_handler_outcome()
     })))
 }

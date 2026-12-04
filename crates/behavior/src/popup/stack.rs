@@ -103,6 +103,20 @@ struct Entry<T> {
     trigger: Option<T>,
     pending_open: bool,
     pending_dismiss: Option<DismissReason>,
+    /// 最新交付的锚点可见性；`None` 表示还没有事实。
+    ///
+    /// `Some(false)` 阻止新的打开意图，直到取得可见事实与新的显式意图。
+    anchor_visible: Option<bool>,
+    /// 生命周期强制关闭后“旧打开期望已失效”。
+    ///
+    /// 受控父级保持旧 `true`、等值写入或同值 Memo 重算都不解除；只有交付过
+    /// 的 `false` 之后观察到 `true`，或新的显式打开意图可以重开。这是模型
+    /// 内的唯一失效记忆，适配器不再各自维护第二份。
+    invalidated: bool,
+    /// 失效之后已经交付过 `false`；下一次 `SyncOpen(true)` 是新意图。
+    observed_false: bool,
+    /// 失效之后收到过显式打开意图；父级同步的最终值据此被接受。
+    reopen_intent: bool,
 }
 
 /// 一个组件拥有的 overlay 栈。
@@ -169,6 +183,10 @@ impl<T: Clone> PopupStack<T> {
             trigger,
             pending_open: false,
             pending_dismiss: None,
+            anchor_visible: None,
+            invalidated: false,
+            observed_false: false,
+            reopen_intent: false,
         });
         Ok(id)
     }
@@ -285,7 +303,7 @@ impl<T: Clone> PopupStack<T> {
         match event {
             PopupEvent::RequestOpen { id } => {
                 if let Some(index) = self.index_of(id) {
-                    self.request_open_at(index, false, &mut update);
+                    self.request_intent_at(index, &mut update);
                 }
             }
             PopupEvent::RequestClose { id } => {
@@ -300,19 +318,17 @@ impl<T: Clone> PopupStack<T> {
             }
             PopupEvent::SetOpen { id, open } => {
                 if let Some(index) = self.index_of(id) {
-                    if open {
-                        self.request_open_at(index, true, &mut update);
-                    } else {
-                        let reason = self.entries[index]
-                            .pending_dismiss
-                            .take()
-                            .unwrap_or(DismissReason::Explicit);
-                        if self.entries[index].phase.is_open() {
-                            self.commit_close_at(index, reason, true, &mut update);
-                        } else {
-                            self.entries[index].pending_open = false;
-                        }
-                    }
+                    self.sync_open_at(index, open, true, &mut update);
+                }
+            }
+            PopupEvent::NoteOpenIntent { id } => {
+                if let Some(index) = self.index_of(id) {
+                    self.entries[index].reopen_intent = true;
+                }
+            }
+            PopupEvent::SyncOpen { id, open } => {
+                if let Some(index) = self.index_of(id) {
+                    self.sync_open_at(index, open, false, &mut update);
                 }
             }
             PopupEvent::SetDisabled { id, disabled } => {
@@ -337,16 +353,22 @@ impl<T: Clone> PopupStack<T> {
             PopupEvent::OutsidePress { hit } => self.outside_press(hit, &mut update),
             PopupEvent::FocusChanged { to } => self.focus_changed(to, &mut update),
             PopupEvent::AnchorVisibility { id, visible } => {
-                if !visible
-                    && let Some(index) = self.index_of(id)
-                    && self.entries[index].phase.is_open()
-                    && self.entries[index].config.dismiss_on_anchor_hidden
-                {
-                    self.dismiss_at(index, DismissReason::AnchorHidden, true, &mut update);
+                if let Some(index) = self.index_of(id) {
+                    // 最新事实同时是重新打开的前置条件；`true` 本身不重开。
+                    self.entries[index].anchor_visible = Some(visible);
+                    if !visible
+                        && self.entries[index].phase.is_open()
+                        && self.entries[index].config.dismiss_on_anchor_hidden
+                    {
+                        self.dismiss_at(index, DismissReason::AnchorHidden, true, &mut update);
+                    }
                 }
             }
             PopupEvent::AnchorLost { id } => {
                 if let Some(index) = self.index_of(id) {
+                    // 关系失效不是“几何不可见”，但同样不能作为重开依据；
+                    // 新关系必须重新交付可见性事实。
+                    self.entries[index].anchor_visible = Some(false);
                     self.dismiss_at(index, DismissReason::AnchorLost, true, &mut update);
                 }
             }
@@ -396,9 +418,100 @@ impl<T: Clone> PopupStack<T> {
         update.finish()
     }
 
-    /// 打开或幂等保持：`commit` 为真表示 `SetOpen(true)` 的权威提交。
+    /// 显式打开意图：受控模式只提案，记录失效后的新意图。
+    ///
+    /// 锚点已被最新事实判为不可见、父项未打开或项被禁用时拒绝，不产生
+    /// 提案。受控项即使已经打开也会为这次显式意图发出一次 `OpenRequested`，
+    /// 父级据此重新观察最终值。
+    fn request_intent_at(&mut self, index: usize, update: &mut UpdateBuilder<T>) {
+        let id = self.entries[index].id;
+        if self.entries[index].anchor_visible == Some(false) {
+            return;
+        }
+        let controlled = self.entries[index].config.ownership == PopupOwnership::Controlled;
+        if controlled {
+            let parent_open = self.entries[index]
+                .config
+                .parent
+                .is_none_or(|parent| self.is_open(parent));
+            if !parent_open || self.entries[index].config.disabled {
+                return;
+            }
+            self.entries[index].reopen_intent = true;
+            if self.entries[index].phase.is_open() {
+                update.changes.push(PopupChange::OpenRequested { id });
+            } else if !self.entries[index].pending_open {
+                self.entries[index].pending_open = true;
+                update.changes.push(PopupChange::OpenRequested { id });
+            }
+            return;
+        }
+        if self.entries[index].phase.is_open() {
+            return;
+        }
+        self.entries[index].invalidated = false;
+        self.entries[index].observed_false = false;
+        self.request_open_at(index, false, update);
+    }
+
+    /// 同步受控来源的观察值或显式权威值。
+    ///
+    /// 被动同步（`explicit == false`）在生命周期强制关闭之后只接受两种
+    /// 重开依据：先交付过 `false` 再观察到 `true`，或先有显式打开意图。
+    /// 父级保持旧 `true`、等值写入与同值 Memo 重算因此不会复活旧期望。
+    fn sync_open_at(
+        &mut self,
+        index: usize,
+        open: bool,
+        explicit: bool,
+        update: &mut UpdateBuilder<T>,
+    ) {
+        if open {
+            let entry = &self.entries[index];
+            if !explicit && entry.invalidated && !(entry.observed_false || entry.reopen_intent) {
+                return;
+            }
+            if entry.anchor_visible == Some(false) {
+                return;
+            }
+            if explicit {
+                self.entries[index].invalidated = false;
+            }
+            self.entries[index].observed_false = false;
+            self.entries[index].reopen_intent = false;
+            if self.entries[index].phase.is_open() {
+                self.entries[index].pending_dismiss = None;
+                self.entries[index].pending_open = false;
+                return;
+            }
+            self.request_open_at(index, true, update);
+            return;
+        }
+        self.entries[index].reopen_intent = false;
+        if self.entries[index].invalidated {
+            // 交付过的 `false` 是规则 1 的唯一来源；未观察到它之前，
+            // 之后的 `true` 只是父级仍持有旧值。
+            self.entries[index].observed_false = true;
+        }
+        let reason = self.entries[index]
+            .pending_dismiss
+            .take()
+            .unwrap_or(DismissReason::Explicit);
+        if self.entries[index].phase.is_open() {
+            self.commit_close_at(index, reason, true, update);
+        } else {
+            self.entries[index].pending_open = false;
+        }
+    }
+
+    /// 打开或幂等保持：`commit` 为真表示权威提交。
     fn request_open_at(&mut self, index: usize, commit: bool, update: &mut UpdateBuilder<T>) {
         let id = self.entries[index].id;
+        // 锚点最新事实为不可见时，显式意图也不能打开；窗口框架没有锚点
+        // 事实（`None`），因此不受这条前置条件影响。
+        if self.entries[index].anchor_visible == Some(false) {
+            return;
+        }
         if self.entries[index].phase.is_open() {
             if commit {
                 // 父级明确要求保持打开时撤销尚未同步的关闭提案。
@@ -508,6 +621,16 @@ impl<T: Clone> PopupStack<T> {
             && self.entries[index].config.focus_restore == FocusRestore::Trigger
             && reason.restores_focus();
         let trigger = self.entries[index].trigger.clone();
+        // 生命周期强制关闭让旧打开期望失效；受控父级保持旧 `true` 也不会
+        // 在下一次被动同步时复活面板。显式关闭不是失效原因。
+        if lifecycle_reason(reason) {
+            // 两种所有权都记录失效：受控父级的旧 `true` 与适配器的本地
+            // signal 都不能把被生命周期关闭的项直接复活；下一次显式意图
+            // 或交付过的 false→true 才是重开依据。
+            self.entries[index].invalidated = true;
+            self.entries[index].observed_false = false;
+            self.entries[index].reopen_intent = false;
+        }
         self.entries[index].phase = if exit_motion {
             PopupPhase::Closing
         } else {
@@ -600,6 +723,18 @@ impl<T: Clone> PopupStack<T> {
     fn index_of(&self, id: PopupId) -> Option<usize> {
         self.entries.iter().position(|entry| entry.id == id)
     }
+}
+
+/// 强制关闭的支撑性原因；受控项因此记录旧期望失效。
+fn lifecycle_reason(reason: DismissReason) -> bool {
+    matches!(
+        reason,
+        DismissReason::TriggerUnmounted
+            | DismissReason::WindowClosed
+            | DismissReason::WindowHidden
+            | DismissReason::AnchorLost
+            | DismissReason::AnchorHidden
+    )
 }
 
 impl<T: Clone> Default for PopupStack<T> {

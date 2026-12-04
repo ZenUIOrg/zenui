@@ -404,6 +404,10 @@ fn a_controlled_open_only_reports_the_proposal() {
     runtime
         .dispatch_intent(Intent::click(write))
         .expect("write open");
+    // 直接使用 Runtime 的嵌入方与宿主一样显式驱动提交观察。
+    runtime
+        .settle_observations()
+        .expect("settle the controlled observation");
     assert_eq!(overlay_open(&runtime), Some(true));
     assert_eq!(expanded(&runtime), Some(true));
 }

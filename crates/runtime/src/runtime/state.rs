@@ -1110,6 +1110,13 @@ impl State {
             settlement_capabilities: 0,
             pending_scroll_requests: BTreeMap::new(),
             modal_cache: RefCell::new(BTreeMap::new()),
+            anchor_receivers: BTreeMap::new(),
+            window_receivers: BTreeMap::new(),
+            root_generation: 1,
+            next_relation_revision: 1,
+            observations: BTreeMap::new(),
+            next_observation: 1,
+            terminating_windows: BTreeSet::new(),
             pointer: pointer::PointerState::default(),
             memo_deps: crate::runtime::memo_deps::MemoDepsArena::new(),
             memo_panics: BTreeMap::new(),
@@ -1254,6 +1261,8 @@ impl State {
         if let Some((reference_slot, generation)) = element_ref {
             self.release_element_ref_binding(reference_slot, generation, id.node());
         }
+        // 事实订阅随元素卸载退订；槽位复用后旧登记不会命中新元素。
+        self.remove_fact_receivers(id.node());
         if let Some(element) = self.elements.get_mut(slot) {
             *element = MountedElement {
                 id,
@@ -2079,6 +2088,8 @@ impl State {
         let components = std::mem::take(&mut record.components);
         let cleanups = std::mem::take(&mut record.cleanups);
         let parent = record.parent;
+        // 观察登记属于 owner；释放后旧句柄不命中任何条目。
+        self.remove_owner_observations(id);
 
         // 随 owner 释放的行带请求不会再有宿主读取；同时丢弃，避免窗口化
         // For 反复挂载/卸载时累积失效请求。
@@ -2217,6 +2228,14 @@ impl State {
                     if let Some(source) = self.deadline.remove(slot, generation) {
                         self.pending_value_drops.push(Box::new(source));
                         self.bump_deadline_revision();
+                    }
+                }
+                Resource::Observation(tree, id) => {
+                    if let Some(entries) = self.observations.get_mut(&tree)
+                        && let Some(index) = entries.iter().position(|entry| entry.id == id)
+                    {
+                        let entry = entries.remove(index);
+                        self.pending_value_drops.push(Box::new(entry.callback));
                     }
                 }
             }

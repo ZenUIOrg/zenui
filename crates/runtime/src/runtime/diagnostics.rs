@@ -22,7 +22,8 @@ impl RuntimeDiagnostic {
             | Self::WindowRequestFailed(_)
             | Self::CloseConfirmationNotShown { .. }
             | Self::FocusRestoreStale { .. }
-            | Self::DeadlineFault(_) => None,
+            | Self::DeadlineFault(_)
+            | Self::FactDeliveryFailed(_) => None,
         }
     }
 }
@@ -56,6 +57,9 @@ impl fmt::Display for RuntimeDiagnostic {
                  to a neighbouring element"
             ),
             Self::DeadlineFault(fault) => write!(f, "{fault}"),
+            Self::FactDeliveryFailed(failure) => {
+                write!(f, "overlay lifecycle fact delivery failed: {failure}")
+            }
         }?;
         // 建议只有一份来源：Display 附加 suggestion() 的文本，不另写一份。
         if let Some(suggestion) = self.suggestion() {

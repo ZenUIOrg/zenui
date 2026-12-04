@@ -6,6 +6,7 @@
 
 mod controlled;
 mod dismiss;
+mod facts;
 mod lifecycle;
 mod nesting;
 mod stale;
