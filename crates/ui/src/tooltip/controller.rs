@@ -446,3 +446,21 @@ impl TooltipCore {
         Ok(())
     }
 }
+
+impl crate::overlay_shell::AnchoredFacts for TooltipController {
+    fn anchor_visible(&self, visible: bool) {
+        TooltipController::anchor_visible(self, visible);
+    }
+
+    fn anchor_lost(&self) {
+        TooltipController::anchor_lost(self);
+    }
+
+    fn enter_finished(&self) {
+        TooltipController::enter_finished(self);
+    }
+
+    fn exit_finished(&self) {
+        TooltipController::exit_finished(self);
+    }
+}

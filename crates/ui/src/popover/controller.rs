@@ -700,3 +700,21 @@ impl PopoverCore {
         }
     }
 }
+
+impl crate::overlay_shell::AnchoredFacts for PopoverController {
+    fn anchor_visible(&self, visible: bool) {
+        PopoverController::anchor_visible(self, visible);
+    }
+
+    fn anchor_lost(&self) {
+        PopoverController::anchor_lost(self);
+    }
+
+    fn enter_finished(&self) {
+        PopoverController::enter_finished(self);
+    }
+
+    fn exit_finished(&self) {
+        PopoverController::exit_finished(self);
+    }
+}

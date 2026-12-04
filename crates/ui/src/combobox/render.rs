@@ -9,20 +9,20 @@ use std::rc::Rc;
 use std::sync::LazyLock;
 
 use zenui_runtime::{Read, memo};
-use zenui_style::vocabulary::{AttrKey, Role};
+use zenui_style::vocabulary::{AttrKey, PlacementAlign, PlacementSide, Role};
 use zenui_style::{StyleDeclaration, parse_class_literal};
 use zenui_view::{
-    AnchorLostEvent, AnchorVisibilityEvent, ClickEvent, InputEvent, KeyEvent, MountPlan, PlanNode,
-    WindowClosedEvent, WindowHiddenEvent, attr, keyed_attr, on_anchor_lost, on_anchor_visibility,
-    on_change, on_click, on_focus, on_input, on_keydown, on_window_closed, on_window_hidden,
-    semantic_label, semantic_relation, semantic_role, semantic_state, show, styled_element,
-    styled_element_with_ref,
+    ClickEvent, InputEvent, KeyEvent, MountPlan, PlanNode, WindowClosedEvent, WindowHiddenEvent,
+    attr, keyed_attr, on_change, on_click, on_focus, on_input, on_keydown, on_window_closed,
+    on_window_hidden, semantic_label, semantic_relation, semantic_role, semantic_state, show,
+    styled_element, styled_element_with_ref,
 };
 
 use super::controller::{ComboboxInner, CommitPolicy};
 use crate::field::FieldContext;
 use crate::field::mount::{CONTROL_CLASSES, control_attrs, control_inline_styles};
 use crate::listbox;
+use crate::overlay_shell::AnchoredSurface;
 
 /// 组合框的根：输入行与锚定在它下面的弹层。
 pub(crate) fn root(
@@ -217,36 +217,27 @@ fn chevron_slot(inner: &Rc<ComboboxInner>) -> PlanNode {
 }
 
 fn overlay(inner: &Rc<ComboboxInner>) -> PlanNode {
-    let attrs = vec![
-        semantic_role(Role::List),
-        semantic_label(inner.list_label.clone()),
-        semantic_state(AttrKey::MultiSelectable, Read::<bool>::Static(false)),
-        semantic_relation(AttrKey::Anchor, inner.input),
-        attr("side", "bottom"),
-        attr(
-            "align",
-            match inner.direction {
-                zenui_behavior::roving::RovingDirection::Ltr => "start",
-                _ => "end",
-            },
-        ),
-        attr("offset", "4"),
-        keyed_attr("open", AttrKey::Open, Read::from(inner.open)),
-        on_anchor_visibility({
-            let inner = Rc::clone(inner);
-            move |event: &mut AnchorVisibilityEvent| {
-                inner.handle_anchor_visibility(event.visible());
-            }
-        }),
-        on_anchor_lost({
-            let inner = Rc::clone(inner);
-            move |_event: &mut AnchorLostEvent| inner.handle_anchor_lost()
-        }),
-    ];
-    styled_element_with_ref(
-        "overlay",
-        inner.panel,
-        attrs,
+    let align = match inner.direction {
+        zenui_behavior::roving::RovingDirection::Ltr => PlacementAlign::Start,
+        _ => PlacementAlign::End,
+    };
+    AnchoredSurface::new(
+        Rc::clone(inner),
+        inner.input,
+        Read::from(inner.open),
+        PlacementSide::Bottom,
+        align,
+        Read::Static(String::from("4")),
+        None,
+        listbox::panel_styles(),
+    )
+    .overlay_flat(
+        Some(inner.panel),
+        vec![
+            semantic_role(Role::List),
+            semantic_label(inner.list_label.clone()),
+            semantic_state(AttrKey::MultiSelectable, Read::<bool>::Static(false)),
+        ],
         listbox::panel_styles(),
         vec![listbox::max_height(inner.max_height)],
         content(inner),

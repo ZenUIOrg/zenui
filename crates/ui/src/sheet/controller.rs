@@ -381,3 +381,21 @@ impl SheetCore {
         }
     }
 }
+
+impl crate::overlay_shell::WindowFacts for SheetController {
+    fn window_hidden(&self) {
+        SheetController::window_hidden(self);
+    }
+
+    fn window_closed(&self) {
+        SheetController::window_closed(self);
+    }
+
+    fn enter_finished(&self) {
+        SheetController::enter_finished(self);
+    }
+
+    fn exit_finished(&self) {
+        SheetController::exit_finished(self);
+    }
+}

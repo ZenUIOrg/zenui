@@ -7,18 +7,18 @@
 use std::sync::LazyLock;
 
 use zenui_runtime::{MountPlan, Read, memo};
-use zenui_style::vocabulary::{AttrKey, Role};
+use zenui_style::vocabulary::{AttrKey, PlacementAlign, PlacementSide, Role};
 use zenui_style::{Color, Length, StyleDeclaration, parse_class_literal, token::ColorToken};
 use zenui_view::{
-    AnchorLostEvent, AnchorVisibilityEvent, PlanNode, WindowClosedEvent, WindowHiddenEvent, attr,
-    keyed_attr, on_anchor_lost, on_anchor_visibility, on_change, on_click, on_focus, on_keydown,
-    on_pointer_enter, on_window_closed, on_window_hidden, semantic_label, semantic_relation,
-    semantic_role, semantic_state, semantic_text, show, style_background, style_height,
-    styled_element, styled_element_with_ref,
+    PlanNode, WindowClosedEvent, WindowHiddenEvent, attr, keyed_attr, on_change, on_click,
+    on_focus, on_keydown, on_pointer_enter, on_window_closed, on_window_hidden, semantic_label,
+    semantic_relation, semantic_role, semantic_state, semantic_text, show, style_background,
+    style_height, styled_element, styled_element_with_ref,
 };
 
 use super::controller::{MenuInner, RenderEntry, SlotKind};
 use super::options::DropdownMenuOptions;
+use crate::overlay_shell::{AnchoredSurface, SurfacePanel};
 
 /// 根面板（含下拉菜单的根面板）。
 pub(crate) fn root_panel(inner: &std::rc::Rc<MenuInner>) -> PlanNode {
@@ -106,29 +106,17 @@ pub(crate) fn dropdown(
         Vec::new(),
         children,
     );
-    let overlay = styled_element(
-        "overlay",
-        vec![
-            semantic_relation(AttrKey::Anchor, trigger),
-            attr("side", "bottom"),
-            attr("align", "start"),
-            attr("offset", "4"),
-            keyed_attr("open", AttrKey::Open, open),
-            on_anchor_visibility({
-                let inner = std::rc::Rc::clone(inner);
-                move |event: &mut AnchorVisibilityEvent| {
-                    inner.handle_anchor_visibility(event.visible());
-                }
-            }),
-            on_anchor_lost({
-                let inner = std::rc::Rc::clone(inner);
-                move |_event: &mut AnchorLostEvent| inner.handle_anchor_lost()
-            }),
-        ],
+    let overlay = AnchoredSurface::new(
+        std::rc::Rc::clone(inner),
+        trigger,
+        open,
+        PlacementSide::Bottom,
+        PlacementAlign::Start,
+        Read::Static(String::from("4")),
+        None,
         OVERLAY_STYLES.as_slice(),
-        Vec::new(),
-        vec![root_panel(inner)],
-    );
+    )
+    .overlay_node(root_panel(inner));
     styled_element(
         "view",
         Vec::new(),
@@ -281,48 +269,52 @@ fn indicator(kind: SlotKind, checked: Read<bool>) -> PlanNode {
     styled_element("view", Vec::new(), styles, Vec::new(), vec![marker])
 }
 
+/// 子菜单事实路由：同一控制器的 `MenuId` 维度事实。
+#[derive(Clone)]
+struct SubmenuFacts {
+    inner: std::rc::Rc<MenuInner>,
+    id: usize,
+}
+
+impl crate::overlay_shell::AnchoredFacts for SubmenuFacts {
+    fn anchor_visible(&self, visible: bool) {
+        self.inner.submenu_anchor_visibility(self.id, visible);
+    }
+
+    fn anchor_lost(&self) {
+        self.inner.submenu_anchor_lost(self.id);
+    }
+}
+
 /// 子菜单 overlay：锚定到菜单项元素，沿逻辑行尾方向展开。
 fn submenu_overlay(inner: &std::rc::Rc<MenuInner>, id: usize, expanded: Read<bool>) -> PlanNode {
     let slot = &inner.slots[id];
     let side = match inner.direction {
-        zenui_behavior::roving::RovingDirection::Ltr => "right",
-        _ => "left",
+        zenui_behavior::roving::RovingDirection::Ltr => PlacementSide::Right,
+        _ => PlacementSide::Left,
     };
     // 子菜单面板是父项元素的逻辑子级；面板空白、分隔线与分组标签上的
     // 点击必须止于此，不能回落成父项的一次激活。
-    let panel = styled_element(
-        "view",
-        vec![
-            semantic_role(Role::Menu),
-            on_click(|event: &mut zenui_view::ClickEvent| event.consume()),
-        ],
-        PANEL_STYLES.as_slice(),
-        Vec::new(),
-        level_nodes(inner, &slot.children),
-    );
-    styled_element(
-        "overlay",
-        vec![
-            semantic_relation(AttrKey::Anchor, slot.element),
-            attr("side", side),
-            attr("align", "start"),
-            attr("offset", "4"),
-            keyed_attr("open", AttrKey::Open, expanded),
-            on_anchor_visibility({
-                let inner = std::rc::Rc::clone(inner);
-                move |event: &mut AnchorVisibilityEvent| {
-                    inner.submenu_anchor_visibility(id, event.visible());
-                }
-            }),
-            on_anchor_lost({
-                let inner = std::rc::Rc::clone(inner);
-                move |_event: &mut AnchorLostEvent| inner.submenu_anchor_lost(id)
-            }),
-        ],
+    let panel = SurfacePanel::new(PANEL_STYLES.as_slice())
+        .attr(semantic_role(Role::Menu))
+        .attr(on_click(|event: &mut zenui_view::ClickEvent| {
+            event.consume()
+        }))
+        .children(level_nodes(inner, &slot.children));
+    AnchoredSurface::new(
+        SubmenuFacts {
+            inner: std::rc::Rc::clone(inner),
+            id,
+        },
+        slot.element,
+        expanded,
+        side,
+        PlacementAlign::Start,
+        Read::Static(String::from("4")),
+        None,
         OVERLAY_STYLES.as_slice(),
-        Vec::new(),
-        vec![panel],
     )
+    .overlay(panel)
 }
 
 fn group(inner: &std::rc::Rc<MenuInner>, label: &str, entries: &[RenderEntry]) -> PlanNode {

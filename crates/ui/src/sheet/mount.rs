@@ -17,15 +17,15 @@ use zenui_runtime::{
 use zenui_style::vocabulary::{AttrKey, Role};
 use zenui_style::{Color, Length, StyleDeclaration, parse_class_literal, token::ColorToken};
 use zenui_view::{
-    EnterFinishedEvent, ExitFinishedEvent, InlineStyle, PlanNode, WindowClosedEvent,
-    WindowHiddenEvent, keyed_attr, on_blur, on_enter_finished, on_exit_finished, on_focus,
-    on_keydown, on_keydown_bubble, on_pointer_down, on_window_closed, on_window_hidden,
-    semantic_relation, semantic_role, semantic_state, style_background, style_height,
-    style_max_height, style_max_width, style_width, styled_element, styled_element_with_ref,
+    InlineStyle, PlanNode, keyed_attr, on_blur, on_focus, on_keydown, on_keydown_bubble,
+    on_pointer_down, semantic_relation, semantic_role, semantic_state, style_background,
+    style_height, style_max_height, style_max_width, style_width, styled_element,
+    styled_element_with_ref,
 };
 
 use super::SheetController;
 use super::options::SheetSide;
+use crate::overlay_shell::WindowSurface;
 
 const PANEL_LEFT: &str = "flex-col gap-3 bg-surface text-default border border-default shadow-lg \
                           p-4 overflow-y-auto shrink-0 absolute top-0 bottom-0 left-0";
@@ -123,58 +123,42 @@ pub(crate) fn mount_sheet(controller: &SheetController, spec: SheetSpec) -> Moun
     let title_ref = element_ref();
     let description_ref = description.as_ref().map(|_| element_ref());
 
-    let mut frame_attrs = vec![
-        keyed_attr("open", AttrKey::Open, open),
-        keyed_attr("frame", AttrKey::Frame, "window"),
-        semantic_role(Role::Dialog),
-        semantic_state(AttrKey::Modal, Read::Static(modal)),
-        semantic_relation(AttrKey::LabelledBy, title_ref),
-        on_window_hidden({
-            let controller = controller.clone();
-            move |_event: &mut WindowHiddenEvent| controller.window_hidden()
-        }),
-        on_window_closed({
-            let controller = controller.clone();
-            move |_event: &mut WindowClosedEvent| controller.window_closed()
-        }),
-        on_enter_finished({
-            let controller = controller.clone();
-            move |_event: &mut EnterFinishedEvent| controller.enter_finished()
-        }),
-        on_exit_finished({
-            let controller = controller.clone();
-            move |_event: &mut ExitFinishedEvent| controller.exit_finished()
-        }),
-        on_keydown({
-            let controller = controller.clone();
-            move |event: &mut KeyEvent| {
-                if event.key() == zenui_runtime::Key::Escape && controller.escape() {
-                    event.consume();
-                }
+    let mut frame = WindowSurface::new(
+        controller.clone(),
+        open,
+        frame_styles(modal, side, animated),
+    )
+    .attr(semantic_role(Role::Dialog))
+    .attr(semantic_state(AttrKey::Modal, Read::Static(modal)))
+    .attr(semantic_relation(AttrKey::LabelledBy, title_ref))
+    .attr(on_keydown({
+        let controller = controller.clone();
+        move |event: &mut KeyEvent| {
+            if event.key() == zenui_runtime::Key::Escape && controller.escape() {
+                event.consume();
             }
-        }),
-        on_keydown_bubble({
-            let controller = controller.clone();
-            move |event: &mut KeyEvent| {
-                if event.key() == zenui_runtime::Key::Escape && controller.escape() {
-                    event.consume();
-                }
+        }
+    }))
+    .attr(on_keydown_bubble({
+        let controller = controller.clone();
+        move |event: &mut KeyEvent| {
+            if event.key() == zenui_runtime::Key::Escape && controller.escape() {
+                event.consume();
             }
-        }),
-    ];
+        }
+    }));
     if !modal {
         // 非模态面板不阻断面板之外的页面指针输入；dismiss 层（若存在）自己
         // 是子元素，仍然命中并消费外点。
-        frame_attrs.push(keyed_attr(
+        frame = frame.attr(keyed_attr(
             "hit-transparent",
             AttrKey::HitTransparent,
             Read::Static(true),
         ));
     }
     if let Some(description_ref) = description_ref {
-        frame_attrs.push(semantic_relation(AttrKey::DescribedBy, description_ref));
+        frame = frame.attr(semantic_relation(AttrKey::DescribedBy, description_ref));
     }
-    frame_attrs.shrink_to_fit();
 
     let mut panel_attrs = vec![keyed_attr("slide-from", AttrKey::SlideFrom, side.name())];
     if modal {
@@ -245,14 +229,9 @@ pub(crate) fn mount_sheet(controller: &SheetController, spec: SheetSpec) -> Moun
         }
     }
 
-    let frame = styled_element(
-        "overlay",
-        frame_attrs,
-        frame_styles(modal, side, animated),
-        Vec::new(),
-        frame_children,
-    );
-    Ok(MountPlan::new(vec![frame]))
+    Ok(MountPlan::new(vec![
+        frame.children(frame_children).into_node(),
+    ]))
 }
 
 fn panel_styles(side: SheetSide) -> &'static [StyleDeclaration] {
