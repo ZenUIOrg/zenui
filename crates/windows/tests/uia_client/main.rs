@@ -995,7 +995,7 @@ fn a_uia_client_observes_structure_property_and_selection_events() {
             event.kind == EventKind::Automation(UIA_SelectionItem_ElementSelectedEventId.0)
         }) == 1
     });
-    harness.wait("the IsSelected property events", || {
+    harness.wait_with_events("the IsSelected property events", &properties, || {
         properties.distinct_count(|event| {
             matches!(
                 event.kind,

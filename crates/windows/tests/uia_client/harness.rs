@@ -373,6 +373,33 @@ impl UiaHarness {
         }
     }
 
+    /// 带事件记录的等待；超时时把已记录的原始事件一并打印，便于区分 OS 的
+    /// 重复投递与 provider 的重发。
+    pub fn wait_with_events(&self, what: &str, log: &EventLog, mut settled: impl FnMut() -> bool) {
+        let deadline = Instant::now() + SETTLE_TIMEOUT;
+        loop {
+            pump_client_messages();
+            if let Some(failure) = self.session.as_ref().and_then(HostSession::failure) {
+                panic!(
+                    "{what}: {failure}\n{}\nrecorded events: {:?}",
+                    self.dump_tree(),
+                    log.snapshot()
+                );
+            }
+            if settled() {
+                return;
+            }
+            if Instant::now() >= deadline {
+                panic!(
+                    "{what} did not settle within {SETTLE_TIMEOUT:?}\n{}\nrecorded events: {:?}",
+                    self.dump_tree(),
+                    log.snapshot()
+                );
+            }
+            std::thread::sleep(Duration::from_millis(2));
+        }
+    }
+
     /// 只泵消息，不改变状态；反向断言用它证明“没有发生”。
     pub fn quiet(&self, duration: Duration) {
         let deadline = Instant::now() + duration;
@@ -742,18 +769,26 @@ impl EventLog {
         self.lock().clear();
     }
 
-    /// 折叠相邻的重复投递。
+    /// 折叠 OS 的重复投递，读取客户端可见的逻辑事件序列。
     ///
     /// Windows 对进程内的 UIA 事件监听器把每个事件投递两次（一次来自
     /// `UIAutomationCore.dll`，一次来自 `RPCRT4.dll`）；进程外客户端只收到
-    /// 一次。provider 只投递一次由事件规划器单元测试与进程外验收固定；本
-    /// harness 用相邻折叠读取客户端可见的事件序列，不把 OS 的重复投递当成
-    /// provider 的重发。测试在每个阶段之间清空记录，避免跨阶段折叠。
+    /// 一次。两次投递不保证相邻：同一阶段里有两个逻辑事件时，客户端可能
+    /// 看到 `A B A B` 而不是 `A A B B`，只折叠相邻重复会把两个逻辑事件读成
+    /// 四条，等待“恰好两条”的断言因此永远不收敛。
+    ///
+    /// 这里折叠最近两条不同事件之内的重复身份：既容忍两个投递源交错，也
+    /// 保留对 provider 重发的可见性——重发如果出现在更长间隔之后仍然会被
+    /// 读出来。provider 只投递一次由事件规划器单元测试与进程外验收固定。
+    /// 测试在每个阶段之间清空记录，避免跨阶段折叠。
     pub fn distinct(&self) -> Vec<RecordedEvent> {
         let events = self.lock();
         let mut distinct: Vec<RecordedEvent> = Vec::new();
         for event in events.iter() {
-            if distinct.last() != Some(event) {
+            let len = distinct.len();
+            let repeated =
+                len >= 1 && distinct[len - 1] == *event || len >= 2 && distinct[len - 2] == *event;
+            if !repeated {
                 distinct.push(event.clone());
             }
         }
@@ -878,5 +913,61 @@ impl IUIAutomationFocusChangedEventHandler_Impl for FocusEventRecorder_Impl {
             }
         }));
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn property(id: i32, value: EventValue) -> RecordedEvent {
+        RecordedEvent {
+            kind: EventKind::Property(id, value),
+        }
+    }
+
+    fn log(events: &[RecordedEvent]) -> EventLog {
+        let log = EventLog::default();
+        for event in events {
+            log.push(event.clone());
+        }
+        log
+    }
+
+    #[test]
+    fn adjacent_duplicate_deliveries_fold_into_one_logical_event() {
+        let first = property(1, EventValue::Bool(false));
+        let second = property(1, EventValue::Bool(true));
+        let log = log(&[first.clone(), first.clone(), second.clone(), second.clone()]);
+        assert_eq!(
+            log.distinct(),
+            vec![first, second],
+            "A A B B reads as two logical events"
+        );
+    }
+
+    #[test]
+    fn interleaved_duplicate_deliveries_fold_into_the_same_sequence() {
+        let first = property(1, EventValue::Bool(false));
+        let second = property(1, EventValue::Bool(true));
+        let log = log(&[first.clone(), second.clone(), first.clone(), second.clone()]);
+        assert_eq!(
+            log.distinct(),
+            vec![first, second],
+            "A B A B reads as the same two logical events"
+        );
+    }
+
+    #[test]
+    fn a_resend_after_a_longer_gap_stays_visible() {
+        let first = property(1, EventValue::Bool(false));
+        let second = property(2, EventValue::Bool(true));
+        let third = property(3, EventValue::Bool(false));
+        let log = log(&[first.clone(), second.clone(), third.clone(), first.clone()]);
+        assert_eq!(
+            log.distinct().len(),
+            4,
+            "a repeat beyond the fold window is still reported"
+        );
     }
 }
