@@ -587,6 +587,21 @@ impl State {
         }
     }
 
+    /// 登记待决关闭 epoch 并推进调度修订号。
+    pub(super) fn insert_close_epoch(&mut self, parent: &'static str, epoch: CloseEpoch) {
+        self.close_epochs.insert(parent, epoch);
+        self.bump_deadline_revision();
+    }
+
+    /// 取出待决关闭 epoch；状态真实变化时推进调度修订号。
+    pub(super) fn take_close_epoch(&mut self, parent: &'static str) -> Option<CloseEpoch> {
+        let epoch = self.close_epochs.remove(parent);
+        if epoch.is_some() {
+            self.bump_deadline_revision();
+        }
+        epoch
+    }
+
     fn deadline_source_active(&self, entry: &DeadlineEntry) -> bool {
         match entry.tree {
             None => true,

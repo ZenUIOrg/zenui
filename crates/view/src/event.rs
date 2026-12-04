@@ -318,6 +318,60 @@ impl WindowClosedEvent {
     }
 }
 
+/// 场景报告一个 overlay 根完成进入动画的事实。
+///
+/// 根没有声明过渡、时长为零或系统减少动态时，首次成功构建直接交付本事实；
+/// 它只表示 renderer 已完成进入阶段，不改变打开状态本身。
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct EnterFinishedEvent {
+    tree: FactTree,
+    receiver: NodeId,
+}
+
+impl EnterFinishedEvent {
+    #[doc(hidden)]
+    pub const fn new(tree: FactTree, receiver: NodeId) -> Self {
+        Self { tree, receiver }
+    }
+
+    /// 事实所属的窗口树。
+    pub const fn tree(self) -> FactTree {
+        self.tree
+    }
+
+    /// 接收这次事实的 overlay 根。
+    pub const fn receiver(self) -> NodeId {
+        self.receiver
+    }
+}
+
+/// 场景报告一个 overlay 根完成退出动画的事实。
+///
+/// 根从快照移除后由上一帧的退出记录承载；设计上在退出结束的构建交付一次，
+/// 之后该根不再出现在场景中。
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct ExitFinishedEvent {
+    tree: FactTree,
+    receiver: NodeId,
+}
+
+impl ExitFinishedEvent {
+    #[doc(hidden)]
+    pub const fn new(tree: FactTree, receiver: NodeId) -> Self {
+        Self { tree, receiver }
+    }
+
+    /// 事实所属的窗口树。
+    pub const fn tree(self) -> FactTree {
+        self.tree
+    }
+
+    /// 接收这次事实的 overlay 根。
+    pub const fn receiver(self) -> NodeId {
+        self.receiver
+    }
+}
+
 /// 路由型输入的来源；指针、键盘、菜单等共享同一套目标校验与错误通道。
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum EventSource {
@@ -950,6 +1004,10 @@ pub enum Event {
     WindowHidden(Box<dyn FnMut(&mut WindowHiddenEvent) -> HandlerOutcome>),
     /// runtime 窗口最终关闭；只在该 activation 登记的接收元素上运行。
     WindowClosed(Box<dyn FnMut(&mut WindowClosedEvent) -> HandlerOutcome>),
+    /// 场景报告 overlay 根完成进入动画；只在该 overlay 根上运行一次。
+    EnterFinished(Box<dyn FnMut(&mut EnterFinishedEvent) -> HandlerOutcome>),
+    /// 场景报告 overlay 根完成退出动画；只在该 overlay 根上运行一次。
+    ExitFinished(Box<dyn FnMut(&mut ExitFinishedEvent) -> HandlerOutcome>),
 }
 
 /// 表单提交的 typed 载荷。
@@ -1830,6 +1888,33 @@ where
     R: IntoHandlerOutcome,
 {
     Attr::Event(Event::WindowClosed(Box::new(move |event| {
+        handler(event).into_handler_outcome()
+    })))
+}
+
+/// 注册 overlay 进入动画完成处理器。
+///
+/// 只允许挂在 intrinsics `overlay` 根上；场景在该根的进入动画完成（或没有
+/// 动画、直接呈现最终状态）的构建中交付一次。事实不冒泡，也不改变命中或
+/// 布局。
+pub fn on_enter_finished<R>(mut handler: impl FnMut(&mut EnterFinishedEvent) -> R + 'static) -> Attr
+where
+    R: IntoHandlerOutcome,
+{
+    Attr::Event(Event::EnterFinished(Box::new(move |event| {
+        handler(event).into_handler_outcome()
+    })))
+}
+
+/// 注册 overlay 退出动画完成处理器；位置约束与 [`on_enter_finished`] 相同。
+///
+/// 退出完成的 overlay 子树已经从快照移除；事实在该根的最后一次场景构建
+/// 交付一次，之后再无该根的场景记录。
+pub fn on_exit_finished<R>(mut handler: impl FnMut(&mut ExitFinishedEvent) -> R + 'static) -> Attr
+where
+    R: IntoHandlerOutcome,
+{
+    Attr::Event(Event::ExitFinished(Box::new(move |event| {
         handler(event).into_handler_outcome()
     })))
 }

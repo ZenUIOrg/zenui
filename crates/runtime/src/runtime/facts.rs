@@ -289,11 +289,28 @@ pub(super) fn anchor_fact_slot_reason(
     plan: &zenui_view::ElementPlan,
     slot: &'static str,
 ) -> Option<(&'static str, &'static str)> {
-    let window_frame = plan
-        .attrs
+    let reason = if plan.intrinsic != Some(Intrinsic::Overlay) {
+        Some("anchor facts require an `overlay` element")
+    } else if plan_has_window_frame(plan) {
+        Some("a window-framed overlay has no anchor facts")
+    } else if plan_has_virtual_anchor(plan) {
+        Some("a virtual anchor point has no anchor facts")
+    } else if !plan_has_anchor_relation(plan) {
+        Some("the overlay root must declare an element `anchor` relation")
+    } else {
+        None
+    };
+    reason.map(|reason| (slot, reason))
+}
+
+fn plan_has_window_frame(plan: &zenui_view::ElementPlan) -> bool {
+    plan.attrs
         .iter()
-        .any(|attr| matches!(attr, Attr::Value { name: "frame", .. }));
-    let virtual_point = plan.attrs.iter().any(|attr| {
+        .any(|attr| matches!(attr, Attr::Value { name: "frame", .. }))
+}
+
+fn plan_has_virtual_anchor(plan: &zenui_view::ElementPlan) -> bool {
+    plan.attrs.iter().any(|attr| {
         matches!(
             attr,
             Attr::Value {
@@ -301,8 +318,11 @@ pub(super) fn anchor_fact_slot_reason(
                 ..
             }
         )
-    });
-    let anchor_ref = plan.attrs.iter().any(|attr| {
+    })
+}
+
+fn plan_has_anchor_relation(plan: &zenui_view::ElementPlan) -> bool {
+    plan.attrs.iter().any(|attr| {
         matches!(
             attr,
             Attr::Semantics {
@@ -310,19 +330,101 @@ pub(super) fn anchor_fact_slot_reason(
                 value: SemanticsValue::Relation(_),
             }
         )
-    });
-    let reason = if plan.intrinsic != Some(Intrinsic::Overlay) {
-        Some("anchor facts require an `overlay` element")
-    } else if window_frame {
-        Some("a window-framed overlay has no anchor facts")
-    } else if virtual_point {
-        Some("a virtual anchor point has no anchor facts")
-    } else if !anchor_ref {
-        Some("the overlay root must declare an element `anchor` relation")
-    } else {
-        None
-    };
-    reason.map(|reason| (slot, reason))
+    })
+}
+
+/// 锚定 overlay 必须同时声明锚点可见性与锚点丢失事实槽。
+///
+/// 返回缺失的槽名与固定原因；窗口框架、虚拟锚点与普通元素没有这项要求。
+/// `anchor-facts="none"` 是显式 opt-out，只接受静态文本 `none`；动态值或
+/// 其它值在挂载时拒绝，避免“看起来 opt-out、实际仍要求槽位”的歧义。
+pub(super) fn missing_anchor_fact_slots(
+    plan: &zenui_view::ElementPlan,
+    has_visibility: bool,
+    has_lost: bool,
+) -> Option<(&'static str, &'static str)> {
+    if plan.intrinsic != Some(Intrinsic::Overlay)
+        || plan_has_window_frame(plan)
+        || plan_has_virtual_anchor(plan)
+        || !plan_has_anchor_relation(plan)
+    {
+        return None;
+    }
+    match anchor_facts_opt_out(plan) {
+        Ok(true) => None,
+        Ok(false) if !has_visibility => Some((
+            "anchorvisibility",
+            "an anchored overlay must declare both anchor fact slots; add `on:anchorvisibility` and `on:anchorlost`, or opt out with `anchor-facts=\"none\"`",
+        )),
+        Ok(false) if !has_lost => Some((
+            "anchorlost",
+            "an anchored overlay must declare both anchor fact slots; add `on:anchorvisibility` and `on:anchorlost`, or opt out with `anchor-facts=\"none\"`",
+        )),
+        Ok(false) => None,
+        Err((slot, reason)) => Some((slot, reason)),
+    }
+}
+
+/// 挂载期的全部元素事实槽校验。
+///
+/// 位置错误优先于漏接：非法位置报告 `FactSlot`，锚定 overlay 缺少必需槽
+/// 报告 `MissingFactSlots`，非 overlay 上的进出场完成槽报告 `FactSlot`。
+pub(super) fn validate_fact_slots(
+    plan: &zenui_view::ElementPlan,
+    event_kinds: &[EventKind],
+) -> Result<(), MountError> {
+    if let Some((slot, reason)) =
+        anchor_fact_slot(event_kinds).and_then(|slot| anchor_fact_slot_reason(plan, slot))
+    {
+        return Err(MountError::FactSlot { slot, reason });
+    }
+    let has_visibility = event_kinds.contains(&EventKind::AnchorVisibility);
+    let has_lost = event_kinds.contains(&EventKind::AnchorLost);
+    if let Some((slot, reason)) = missing_anchor_fact_slots(plan, has_visibility, has_lost) {
+        return Err(MountError::MissingFactSlots { slot, reason });
+    }
+    if let Some(kind) = event_kinds
+        .iter()
+        .find(|kind| matches!(kind, EventKind::EnterFinished | EventKind::ExitFinished))
+        && plan.intrinsic != Some(Intrinsic::Overlay)
+    {
+        let slot = match kind {
+            EventKind::EnterFinished => "enterfinished",
+            EventKind::ExitFinished => "exitfinished",
+            _ => unreachable!("only overlay motion kinds are selected"),
+        };
+        return Err(MountError::FactSlot {
+            slot,
+            reason: "overlay motion facts require an `overlay` root",
+        });
+    }
+    Ok(())
+}
+
+fn anchor_facts_opt_out(
+    plan: &zenui_view::ElementPlan,
+) -> Result<bool, (&'static str, &'static str)> {
+    for attr in &plan.attrs {
+        let Attr::Value {
+            name: "anchor-facts",
+            value,
+            ..
+        } = attr
+        else {
+            continue;
+        };
+        let AttrValue::Text(zenui_view::Read::Static(value)) = value else {
+            return Err((
+                "anchor-facts",
+                "`anchor-facts` must be the static text `none`",
+            ));
+        };
+        if value == "none" {
+            return Ok(true);
+        }
+        return Err(("anchor-facts", "`anchor-facts` only accepts `none`"));
+    }
+    Ok(false)
 }
 
 impl State {
@@ -1010,6 +1112,130 @@ impl Runtime {
                 state.push_diagnostic(RuntimeDiagnostic::FactDeliveryFailed(failure));
             });
         }
+    }
+
+    /// 把一个成功提交场景的 overlay 动画完成读数交回 runtime。
+    ///
+    /// `entered` 与 `exited` 是 renderer 本帧报告完成进入/退出动画的 overlay
+    /// 根。runtime 重验树/activation 与节点代际，只运行该根上的对应事实槽；
+    /// 没有槽位的根跳过。事实不冒泡，不经过 hidden/disabled 输入门。
+    ///
+    /// # Errors
+    ///
+    /// 窗口目标失效或不属于本 runtime 时返回窗口入口错误。
+    pub fn dispatch_overlay_motion(
+        &mut self,
+        window: Option<WindowCtx>,
+        entered: &[NodeId],
+        exited: &[NodeId],
+    ) -> Result<TurnReport, WindowError> {
+        let state = self.state.clone();
+        context::install(&state, || {
+            let tree = resolve_fact_tree(&state.borrow(), window)?;
+            let mut deliveries = Vec::new();
+            {
+                let borrowed = state.borrow();
+                for (kind, nodes) in [
+                    (EventKind::EnterFinished, entered),
+                    (EventKind::ExitFinished, exited),
+                ] {
+                    for &node in nodes {
+                        if node.runtime_id() != borrowed.id {
+                            continue;
+                        }
+                        let Some(slot) = borrowed.element_slot_for_node(node.node()) else {
+                            continue;
+                        };
+                        if borrowed.tree_for_element(slot) != Some(tree) {
+                            continue;
+                        }
+                        deliveries.push((slot, node, kind));
+                    }
+                }
+            }
+            if deliveries.is_empty() {
+                return Ok(TurnReport::default());
+            }
+            let tree_id = fact_tree(&state.borrow(), tree);
+            Ok(self.run_overlay_motion_turn(tree_id, deliveries))
+        })
+    }
+
+    /// 在独立 Event turn 中运行 overlay 动画完成槽。
+    ///
+    /// 预算耗尽时保留未运行的条目并在新 turn 重试；条目数即最大轮数。
+    fn run_overlay_motion_turn(
+        &mut self,
+        tree: FactTree,
+        mut pending: Vec<(usize, NodeId, EventKind)>,
+    ) -> TurnReport {
+        let state = self.state.clone();
+        let mut report = TurnReport::default();
+        let max_turns = pending.len();
+        for _ in 0..max_turns {
+            if pending.is_empty() {
+                break;
+            }
+            with_state(State::begin_turn);
+            let _turn = TurnScopeGuard::adopt(Rc::clone(&state));
+            let _phase = self.enter_event_phase();
+            let mut deferred = false;
+            while let Some(&(slot, node, kind)) = pending.first() {
+                let live = with_state(|state| {
+                    state
+                        .elements
+                        .get(slot)
+                        .is_some_and(|element| element.id == node)
+                });
+                if !live {
+                    pending.remove(0);
+                    continue;
+                }
+                let owner = with_state(|state| state.element_data(slot).owner);
+                let _owner_guard = OwnerGuard::enter(owner);
+                let Some((event_id, event)) =
+                    with_state(|state| state.take_element_event(slot, kind))
+                else {
+                    pending.remove(0);
+                    continue;
+                };
+                let mut payload = match kind {
+                    EventKind::EnterFinished => {
+                        FactPayload::EnterFinished(EnterFinishedEvent::new(tree, node))
+                    }
+                    EventKind::ExitFinished => {
+                        FactPayload::ExitFinished(ExitFinishedEvent::new(tree, node))
+                    }
+                    _ => unreachable!("only overlay motion kinds are queued"),
+                };
+                match catch_panic(|| invoke_fact_event(event_id, event, &mut payload)) {
+                    Ok(Ok(FactInvocation::Ran(HandlerOutcome::Ok))) => {
+                        pending.remove(0);
+                    }
+                    Ok(Ok(FactInvocation::Ran(HandlerOutcome::Err(error)))) => {
+                        report.push_error(TurnError::HandlerFailed(error));
+                        pending.remove(0);
+                    }
+                    Ok(Err(panic)) | Err(panic) => {
+                        report.push_error(TurnError::HandlerPanicked(panic));
+                        pending.remove(0);
+                    }
+                    Ok(Ok(FactInvocation::Deferred)) => {
+                        deferred = true;
+                        break;
+                    }
+                }
+            }
+            with_state(|state| state.phase = Phase::Idle);
+            self.finish_turn_committed(&mut report);
+            if !deferred {
+                break;
+            }
+        }
+        if !pending.is_empty() {
+            report.push_error(TurnError::BudgetExceeded(TurnBudget::DEFAULT));
+        }
+        report
     }
 
     /// 交付一个窗口生命周期事实；节点与 owner 仍存活。

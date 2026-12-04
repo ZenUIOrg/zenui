@@ -377,6 +377,7 @@ fn attr_key_tokens(key: AttrKey, root: &syn::Path) -> TokenStream {
         AttrKey::AnchorX => quote! { AnchorX },
         AttrKey::AnchorY => quote! { AnchorY },
         AttrKey::Frame => quote! { Frame },
+        AttrKey::AnchorFacts => quote! { AnchorFacts },
         AttrKey::SlideFrom => quote! { SlideFrom },
         AttrKey::HitTransparent => quote! { HitTransparent },
         AttrKey::ColumnIndex => quote! { ColumnIndex },
@@ -1125,6 +1126,8 @@ fn lower_attribute(attribute: &NodeAttribute, root: &syn::Path) -> syn::Result<T
             "pinchcancel" => quote! { on_pinch_cancel },
             "anchorvisibility" => quote! { on_anchor_visibility },
             "anchorlost" => quote! { on_anchor_lost },
+            "enterfinished" => quote! { on_enter_finished },
+            "exitfinished" => quote! { on_exit_finished },
             "windowhidden" => quote! { on_window_hidden },
             "windowclosed" => quote! { on_window_closed },
             // 指针与滚轮构造器名由事件名机械派生：`pointerdown` →
@@ -1393,7 +1396,8 @@ fn lower_semantic(
         | AttrKey::AnchorY
         | AttrKey::Frame
         | AttrKey::SlideFrom
-        | AttrKey::HitTransparent => unreachable!("data and role keys have dedicated paths"),
+        | AttrKey::HitTransparent
+        | AttrKey::AnchorFacts => unreachable!("data and role keys have dedicated paths"),
     }
 }
 

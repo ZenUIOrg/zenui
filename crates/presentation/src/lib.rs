@@ -1404,7 +1404,8 @@ impl SnapshotSemantics {
             | AttrKey::AnchorY
             | AttrKey::Frame
             | AttrKey::SlideFrom
-            | AttrKey::HitTransparent => {}
+            | AttrKey::HitTransparent
+            | AttrKey::AnchorFacts => {}
         }
     }
 

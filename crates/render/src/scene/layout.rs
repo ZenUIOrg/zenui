@@ -177,6 +177,8 @@ fn emit(
         animating: false,
         frame_delay: None,
         exiting_overlay_roots: Vec::new(),
+        entered_overlay_roots: Vec::new(),
+        exited_overlay_roots: Vec::new(),
         hidden_overlay_nodes: std::collections::HashSet::new(),
     };
     // 窗口根本身是一个隐式垂直滚动容器：padding box 是视口，水平轴裁剪

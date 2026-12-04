@@ -90,13 +90,13 @@ pub use zenui_style as style;
 pub use zenui_view as view;
 pub use zenui_view::{
     AnchorLostEvent, AnchorVisibilityEvent, BlurEvent, ChangeEvent, Children, ChildrenFactory,
-    ClickEvent, Code, CompositionEvent, CompositionPhase, ContextMenuEvent, EventFlow, FactTree,
-    FocusCause, FocusEvent, For, ForSource, ForStore, GestureEvent, GestureEventKind, HandlerError,
-    HandlerOutcome, HitLevel, HitPath, InputEvent, IntoForSource, IntoHandlerOutcome, Key,
-    KeyEvent, MountError, MountPlan, MountResult, MouseButton, Point, PointerButtons, PointerEvent,
-    PointerEventKind, PointerInput, PointerType, Read, ReadFault, ReadValue, Rect, RowView,
-    SubmitEvent, WheelDelta, WheelEvent, WheelInput, WindowClosedEvent, WindowHiddenEvent,
-    WindowTarget,
+    ClickEvent, Code, CompositionEvent, CompositionPhase, ContextMenuEvent, EnterFinishedEvent,
+    EventFlow, ExitFinishedEvent, FactTree, FocusCause, FocusEvent, For, ForSource, ForStore,
+    GestureEvent, GestureEventKind, HandlerError, HandlerOutcome, HitLevel, HitPath, InputEvent,
+    IntoForSource, IntoHandlerOutcome, Key, KeyEvent, MountError, MountPlan, MountResult,
+    MouseButton, Point, PointerButtons, PointerEvent, PointerEventKind, PointerInput, PointerType,
+    Read, ReadFault, ReadValue, Rect, RowView, SubmitEvent, WheelDelta, WheelEvent, WheelInput,
+    WindowClosedEvent, WindowHiddenEvent, WindowTarget,
 };
 
 #[cfg(test)]

@@ -108,7 +108,14 @@ impl State {
     /// 自然顺序；负数（或布尔 `false`）跳过 Tab，但仍可程序化聚焦。
     pub(super) fn focus_order(&self, key: TreeSlot) -> Vec<usize> {
         let mut entries: Vec<(usize, Option<i32>, usize)> = Vec::new();
-        for (document_index, element) in self.focus_candidates(key).into_iter().enumerate() {
+        // 关闭 overlay 的子树不在场景、命中或 UIA 里，也不能被 Tab 到达；
+        // 但已提交焦点保留在隐藏元素上时，结算不应据此猜测替代目标。
+        for (document_index, element) in self
+            .focus_candidates(key)
+            .into_iter()
+            .filter(|element| self.element_is_effectively_open(*element))
+            .enumerate()
+        {
             match self.element_tab_index(element) {
                 Some(value) if value < 0 => {}
                 Some(value) if value > 0 => {
@@ -492,7 +499,7 @@ impl State {
         (role, modal)
     }
 
-    fn element_is_effectively_open(&self, element: usize) -> bool {
+    pub(super) fn element_is_effectively_open(&self, element: usize) -> bool {
         for ancestor in self.element_path(element) {
             if self.element_tag(ancestor) == "overlay"
                 && self.element_attr_bool(ancestor, "open") == Some(false)

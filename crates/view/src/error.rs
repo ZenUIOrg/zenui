@@ -55,6 +55,16 @@ pub enum MountError {
         /// 固定的开发者原因。
         reason: &'static str,
     },
+    /// 锚定 overlay 漏接必需的锚点事实槽；载荷是槽名与固定原因。
+    ///
+    /// 锚定 overlay 根必须同时声明 `on:anchorvisibility` 与 `on:anchorlost`；
+    /// 确实不跟随锚点的装饰性浮层用 `anchor-facts="none"` 显式 opt-out。
+    MissingFactSlots {
+        /// 缺失的槽名，例如 `anchorvisibility`。
+        slot: &'static str,
+        /// 固定的开发者原因。
+        reason: &'static str,
+    },
     /// 写事务或字段写入被拒；[`WriteError`] 区分值校验、上下文门与模型
     /// 拒绝。
     Write(WriteError),
@@ -133,6 +143,9 @@ impl fmt::Display for MountError {
             Self::ElementRef(message) => f.write_str(message),
             Self::FactSlot { slot, reason } => {
                 write!(f, "`on:{slot}` cannot be placed here: {reason}")
+            }
+            Self::MissingFactSlots { slot, reason } => {
+                write!(f, "`on:{slot}` is required here: {reason}")
             }
             Self::Write(error) => write!(f, "{error}"),
             Self::Store(error) => write!(f, "{error}"),

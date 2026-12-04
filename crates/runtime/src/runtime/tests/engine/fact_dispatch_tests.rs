@@ -39,6 +39,7 @@ fn anchor_readings_are_deduplicated_and_stale_scenes_are_rejected() {
                             .borrow_mut()
                             .push((event.visible(), event.scene_sequence()));
                     }}
+                    on:anchorlost={move |_event: &mut AnchorLostEvent| {}}
                 >
                     <view aria:label="panel">"Panel"</view>
                 </overlay>
@@ -240,6 +241,7 @@ fn a_panicking_receiver_does_not_stop_independent_receivers() {
                         #[allow(unreachable_code)]
                         ()
                     }}
+                    on:anchorlost={move |_event: &mut AnchorLostEvent| {}}
                 >
                     <text>"first"</text>
                 </overlay>
@@ -249,6 +251,7 @@ fn a_panicking_receiver_does_not_stop_independent_receivers() {
                     on:anchorvisibility={move |_event: &mut AnchorVisibilityEvent| {
                         later.set(later.get().saturating_add(1));
                     }}
+                    on:anchorlost={move |_event: &mut AnchorLostEvent| {}}
                 >
                     <text>"second"</text>
                 </overlay>
@@ -354,6 +357,137 @@ fn an_anchor_slot_requires_an_anchored_overlay_root() {
             }
         ),
         "unexpected error: {error:?}"
+    );
+}
+
+#[test]
+fn overlay_motion_completion_reaches_the_root_slots() {
+    let entered = Rc::new(Cell::new(0_u32));
+    let exited = Rc::new(Cell::new(0_u32));
+    let (entered_slot, exited_slot) = (Rc::clone(&entered), Rc::clone(&exited));
+    let mut app = Runtime::with_clock(FakeClock::new());
+    app.mount(move || {
+        let trigger = element_ref();
+        view! {
+            <view>
+                <button ref={trigger} aria:label="trigger">"Trigger"</button>
+                <overlay
+                    aria:label="motion-root"
+                    anchor={trigger}
+                    open={true}
+                    on:anchorvisibility={move |_event: &mut AnchorVisibilityEvent| {}}
+                    on:anchorlost={move |_event: &mut AnchorLostEvent| {}}
+                    on:enterfinished={move |_event: &mut EnterFinishedEvent| {
+                        entered_slot.set(entered_slot.get() + 1);
+                    }}
+                    on:exitfinished={move |_event: &mut ExitFinishedEvent| {
+                        exited_slot.set(exited_slot.get() + 1);
+                    }}
+                >
+                    <text>"panel"</text>
+                </overlay>
+            </view>
+        }
+    })
+    .expect("mount");
+    let root = labelled(&app.presentation().expect("snapshot"), "motion-root");
+
+    let report = app
+        .dispatch_overlay_motion(None, &[root], &[])
+        .expect("deliver enter completion");
+    assert!(report.is_ok());
+    assert_eq!(entered.get(), 1, "the enter slot runs once");
+    assert_eq!(exited.get(), 0);
+
+    let report = app
+        .dispatch_overlay_motion(None, &[], &[root])
+        .expect("deliver exit completion");
+    assert!(report.is_ok());
+    assert_eq!(entered.get(), 1);
+    assert_eq!(exited.get(), 1, "the exit slot runs once");
+}
+
+#[test]
+fn an_anchored_overlay_must_declare_both_anchor_fact_slots() {
+    let error = mount_error(|| {
+        let trigger = element_ref();
+        view! {
+            <view>
+                <button ref={trigger} aria:label="trigger">"Trigger"</button>
+                <overlay anchor={trigger} open={true} />
+            </view>
+        }
+    });
+    assert!(
+        matches!(
+            error,
+            MountError::MissingFactSlots {
+                slot: "anchorvisibility",
+                ..
+            }
+        ),
+        "an anchored overlay without fact slots is rejected: {error:?}"
+    );
+
+    let error = mount_error(|| {
+        let trigger = element_ref();
+        view! {
+            <view>
+                <button ref={trigger} aria:label="trigger">"Trigger"</button>
+                <overlay
+                    anchor={trigger}
+                    open={true}
+                    on:anchorvisibility={move |_event: &mut AnchorVisibilityEvent| {}}
+                />
+            </view>
+        }
+    });
+    assert!(
+        matches!(
+            error,
+            MountError::MissingFactSlots {
+                slot: "anchorlost",
+                ..
+            }
+        ),
+        "the second missing slot is reported by name: {error:?}"
+    );
+}
+
+#[test]
+fn anchor_facts_none_opts_out_and_other_values_are_rejected() {
+    let mut app = Runtime::with_clock(FakeClock::new());
+    app.mount(|| {
+        let trigger = element_ref();
+        view! {
+            <view>
+                <button ref={trigger} aria:label="trigger">"Trigger"</button>
+                <overlay anchor={trigger} open={true} anchor-facts="none">
+                    <text>"panel"</text>
+                </overlay>
+            </view>
+        }
+    })
+    .expect("the explicit opt-out mounts without anchor fact slots");
+
+    let error = mount_error(|| {
+        let trigger = element_ref();
+        view! {
+            <view>
+                <button ref={trigger} aria:label="trigger">"Trigger"</button>
+                <overlay anchor={trigger} open={true} anchor-facts="all" />
+            </view>
+        }
+    });
+    assert!(
+        matches!(
+            error,
+            MountError::MissingFactSlots {
+                slot: "anchor-facts",
+                reason
+            } if reason.contains("only accepts `none`")
+        ),
+        "an unknown opt-out value is rejected explicitly: {error:?}"
     );
 }
 
@@ -494,6 +628,7 @@ fn a_deferred_receiver_unmounted_by_an_earlier_handler_is_skipped() {
                                 state.turn.handlers = TurnBudget::DEFAULT.handlers;
                             });
                         }}
+                        on:anchorlost={move |_event: &mut AnchorLostEvent| {}}
                     >
                         <text>"A panel"</text>
                     </overlay>
@@ -509,6 +644,7 @@ fn a_deferred_receiver_unmounted_by_an_earlier_handler_is_skipped() {
                                     log.borrow_mut().push("b");
                                 }
                             }}
+                            on:anchorlost={move |_event: &mut AnchorLostEvent| {}}
                         >
                             <text>"B panel"</text>
                         </overlay>
@@ -588,6 +724,7 @@ fn a_failed_scene_build_leaves_subscriptions_and_evidence_unchanged() {
                             .borrow_mut()
                             .push((event.visible(), event.scene_sequence()));
                     }}
+                    on:anchorlost={move |_event: &mut AnchorLostEvent| {}}
                 >
                     <text>"panel"</text>
                 </overlay>

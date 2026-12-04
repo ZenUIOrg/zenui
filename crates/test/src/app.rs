@@ -5,8 +5,8 @@ use std::time::Duration;
 use zenui::presentation::{Appearance, NodeId, PresentationSnapshot};
 use zenui::{
     CatalogError, DeliveryReport, FakeClock, FileDialogOutcome, FileDialogRequest, MountError,
-    MountPlan, MountResult, Runtime, ScrollRequest, ScrollRequestKind, TurnReport, WindowCatalog,
-    WindowCtx, WindowError,
+    MountPlan, MountResult, Runtime, ScrollRequest, ScrollRequestKind, TurnError, TurnReport,
+    WindowCatalog, WindowCtx, WindowError,
 };
 use zenui_render::accessibility::{self, AccessibilitySnapshot};
 use zenui_render::{
@@ -36,6 +36,77 @@ pub struct TestApp {
 impl Default for TestApp {
     fn default() -> Self {
         Self::new()
+    }
+}
+
+/// 一次 [`TestApp::settle`] 的阶段化结果。
+///
+/// 观察与锚点事实的处理器错误不再被丢弃：每个阶段保留自己的
+/// [`TurnReport`]，`changed` 与轮次供收敛断言使用。结算失败不会回退已经
+/// 提交的帧；报告只记录停止点与错误。
+#[derive(Clone, Debug, Default)]
+pub struct SettleReport {
+    rounds: usize,
+    window_requests: usize,
+    session_requests: usize,
+    observation_changed: bool,
+    anchor_facts_changed: bool,
+    observation_turns: Vec<TurnReport>,
+    anchor_fact_turns: Vec<TurnReport>,
+}
+
+impl SettleReport {
+    /// 实际运行的收敛轮数；零表示没有需要结算的观察或事实。
+    pub const fn rounds(&self) -> usize {
+        self.rounds
+    }
+
+    /// 本次结算应用的窗口请求数。
+    pub const fn window_requests(&self) -> usize {
+        self.window_requests
+    }
+
+    /// 本次结算应用的会话请求数。
+    pub const fn session_requests(&self) -> usize {
+        self.session_requests
+    }
+
+    /// 本阶段是否推进了已提交帧。
+    pub const fn changed(&self) -> bool {
+        self.observation_changed || self.anchor_facts_changed
+    }
+
+    /// 受控观察是否产生了提交。
+    pub const fn observation_changed(&self) -> bool {
+        self.observation_changed
+    }
+
+    /// 锚点事实是否产生了提交。
+    pub const fn anchor_facts_changed(&self) -> bool {
+        self.anchor_facts_changed
+    }
+
+    /// 每轮观察交付的原始报告。
+    pub fn observation_turns(&self) -> &[TurnReport] {
+        &self.observation_turns
+    }
+
+    /// 每个事实目标的原始报告。
+    pub fn anchor_fact_turns(&self) -> &[TurnReport] {
+        &self.anchor_fact_turns
+    }
+
+    /// 所有阶段的处理器错误，按交付顺序。
+    pub fn errors(&self) -> impl Iterator<Item = &TurnError> {
+        self.observation_turns
+            .iter()
+            .chain(self.anchor_fact_turns.iter())
+            .flat_map(TurnReport::errors)
+    }
+
+    /// 是否没有处理器错误。
+    pub fn is_ok(&self) -> bool {
+        self.errors().next().is_none()
     }
 }
 
@@ -173,8 +244,29 @@ impl TestApp {
     /// `advance`。
     pub fn tick(&mut self) -> Result<TurnReport, TestError> {
         let report = self.runtime.dispatch_tick().map_err(TestError::Dispatch)?;
-        self.settle()?;
+        self.settle_checked()?;
         Ok(report)
+    }
+
+    /// 结算并拒绝处理器错误；成功时不返回报告。
+    ///
+    /// 内部宿主入口（点击、键事件、关闭）使用本方法，保证观察或事实处理器
+    /// 的失败不会在下一次 API 调用前静默丢失。需要读取轮次与原始报告的
+    /// 测试直接调用 [`TestApp::settle`]。
+    ///
+    /// # Errors
+    ///
+    /// 收敛失败或任一阶段报告处理器错误。
+    pub fn settle_checked(&mut self) -> Result<(), TestError> {
+        let report = self.settle()?;
+        if report.is_ok() {
+            Ok(())
+        } else {
+            Err(TestError::Report {
+                phase: "settle",
+                errors: report.errors().cloned().collect(),
+            })
+        }
     }
 
     /// 结算本 turn 排队的窗口、会话与滚动请求，并驱动受控观察与锚点事实。
@@ -182,32 +274,50 @@ impl TestApp {
     /// 顺序固定为窗口请求、会话请求、滚动请求，然后是有界收敛循环：结算
     /// 受控打开来源的提交观察，为每个可见窗口与 headless 根树构建 CPU 场景，
     /// 取样锚点事实并交回 runtime。事实处理器可能提交新的状态，循环因此
-    /// 有上限；超限返回显式错误而不是无限重绘。任务交付与文件对话框保持
-    /// 显式调用，避免测试宿主吞掉待观察的请求。
-    pub fn settle(&mut self) -> Result<(), TestError> {
-        self.runtime.apply_window_requests()?;
-        self.runtime.apply_session_requests()?;
+    /// 有上限；超限返回显式错误而不是无限重绘。
+    ///
+    /// 与旧入口不同，观察与锚点事实的 [`TurnReport`] 保留在返回的
+    /// [`SettleReport`] 中，处理器错误不会因为只读取 `changed()` 而丢失。
+    /// 任务交付与文件对话框保持显式调用，避免测试宿主吞掉待观察的请求。
+    ///
+    /// # Errors
+    ///
+    /// 窗口/会话/滚动请求或场景构建失败；收敛超限返回
+    /// [`TestError::FactFeedback`]。处理器错误在成功返回的报告里。
+    pub fn settle(&mut self) -> Result<SettleReport, TestError> {
+        let mut report = SettleReport {
+            window_requests: self.runtime.apply_window_requests()?,
+            session_requests: self.runtime.apply_session_requests()?,
+            ..SettleReport::default()
+        };
         self.apply_scroll_requests()?;
         const MAX_FACT_ROUNDS: usize = 8;
-        for _ in 0..MAX_FACT_ROUNDS {
+        for round in 0..MAX_FACT_ROUNDS {
+            report.rounds = round + 1;
             let observations = self
                 .runtime
                 .settle_observations()
                 .map_err(TestError::Mount)?;
-            let facts = self.settle_scene_facts()?;
-            if !observations.changed() && !facts {
-                return Ok(());
+            let observation_changed = observations.changed();
+            report.observation_changed |= observation_changed;
+            report.observation_turns.push(observations);
+            let (facts_changed, fact_turns) = self.settle_scene_facts()?;
+            report.anchor_facts_changed |= facts_changed;
+            report.anchor_fact_turns.extend(fact_turns);
+            if !observation_changed && !facts_changed {
+                return Ok(report);
             }
         }
         Err(TestError::FactFeedback)
     }
 
-    /// 为可见树构建当前场景并交回锚点事实；返回是否有事实改变已提交帧。
+    /// 为可见树构建当前场景并交回锚点事实；返回是否有事实改变已提交帧，
+    /// 以及每个目标的原始 turn 报告。
     ///
     /// 读取 `scene`/UIA 不再是事实接线的必要条件：结算本身先构建场景，再
     /// 采样每个已登记接收根。失败场景保留上一次成功证据并返回错误，不在
     /// 失败帧上猜测 `false`。
-    fn settle_scene_facts(&mut self) -> Result<bool, TestError> {
+    fn settle_scene_facts(&mut self) -> Result<(bool, Vec<TurnReport>), TestError> {
         let mut targets: Vec<Option<WindowCtx>> = Vec::new();
         if self.runtime.root_mounted() {
             targets.push(None);
@@ -218,6 +328,7 @@ impl TestApp {
             }
         }
         let mut changed = false;
+        let mut turns = Vec::new();
         for target in targets {
             // 场景构建即使没有锚点订阅也执行：结算后的 `scene` 读取与事实
             // 使用同一份已提交几何。
@@ -257,8 +368,9 @@ impl TestApp {
                 .dispatch_anchor_facts(target, &facts)
                 .map_err(TestError::Window)?;
             changed |= report.changed();
+            turns.push(report);
         }
-        Ok(changed)
+        Ok((changed, turns))
     }
 
     /// 应用运行时排队的滚动请求；目标在场景里不可见时忽略。
@@ -372,7 +484,7 @@ impl TestApp {
         appearance: Appearance,
     ) -> Result<zenui::TurnReport, TestError> {
         let report = self.runtime.set_appearance(appearance)?;
-        self.settle()?;
+        self.settle_checked()?;
         Ok(report)
     }
 
@@ -525,7 +637,16 @@ impl TestApp {
             state.env_generation += 1;
         }
         state.scene_key = Some(key);
+        // 场景完成读数在提交后交给 runtime；处理器提交的新状态只让下一次
+        // 构建看到更新，不从场景构建路径递归重建。
+        let entered: Vec<NodeId> = scene.entered_overlay_roots().to_vec();
+        let exited: Vec<NodeId> = scene.exited_overlay_roots().to_vec();
         state.scene = Some(scene);
+        if !entered.is_empty() || !exited.is_empty() {
+            self.runtime
+                .dispatch_overlay_motion(target, &entered, &exited)
+                .map_err(TestError::Window)?;
+        }
         Ok(self
             .host
             .tree(id)

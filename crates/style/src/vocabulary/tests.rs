@@ -119,6 +119,7 @@ const OVERLAY_ATTRS: &[&str] = &[
     "frame",
     "slide-from",
     "hit-transparent",
+    "anchor-facts",
 ];
 
 /// `view!` 当前登记的事件名，按登记表顺序。
@@ -173,6 +174,8 @@ const CURRENT_EVENTS: &[&str] = &[
     "anchorlost",
     "windowhidden",
     "windowclosed",
+    "enterfinished",
+    "exitfinished",
 ];
 
 fn names_of<T: Copy>(entries: &'static [VocabularyEntry<T>]) -> Vec<&'static str> {
@@ -299,6 +302,7 @@ fn data_and_semantic_attribute_keys_partition_the_registry() {
         "frame",
         "slide-from",
         "hit-transparent",
+        "anchor-facts",
     ];
     let semantic = [
         "role",

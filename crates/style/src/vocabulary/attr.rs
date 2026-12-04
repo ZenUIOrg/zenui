@@ -145,6 +145,13 @@ pub enum AttrKey {
     /// 间隔也用它让背板或 dismiss 层接收外点。它只影响指针命中与光标，
     /// 不改变绘制、层叠或辅助功能边界。
     HitTransparent,
+    /// 锚定 overlay 的锚点事实 opt-out；当前唯一值是 `none`。
+    ///
+    /// 锚定 overlay 默认必须在 overlay 根声明 `anchorvisibility` 与
+    /// `anchorlost` 事实槽，漏接是挂载错误。确实不跟随锚点的装饰性浮层用
+    /// `anchor-facts="none"` 显式关闭这项校验；它不是“没有锚点关系”的
+    /// 替代，锚点关系仍由 `anchor` 声明。
+    AnchorFacts,
     /// 单元格在表格视觉顺序中的零基列号；窗口化或重排后的列直接声明
     /// 真实列位置，未声明时结构派生按已挂载单元格从左到右计数。
     ColumnIndex,
@@ -207,6 +214,7 @@ pub const ATTR_KEYS: &[VocabularyEntry<AttrKey>] = &[
     VocabularyEntry::new(AttrKey::Frame, "frame"),
     VocabularyEntry::new(AttrKey::SlideFrom, "slide-from"),
     VocabularyEntry::new(AttrKey::HitTransparent, "hit-transparent"),
+    VocabularyEntry::new(AttrKey::AnchorFacts, "anchor-facts"),
 ];
 
 impl AttrKey {
@@ -254,6 +262,7 @@ impl AttrKey {
                 | Self::Frame
                 | Self::SlideFrom
                 | Self::HitTransparent
+                | Self::AnchorFacts
         )
     }
 

@@ -835,6 +835,10 @@ pub struct Scene {
     frame_delay: Option<Duration>,
     /// 正在退出、仍以绘制记录存在的 overlay 根；按退出开始顺序。
     exiting_overlay_roots: Vec<NodeId>,
+    /// 本帧完成进入动画（或首次呈现时直接到达最终状态）的 overlay 根。
+    entered_overlay_roots: Vec<NodeId>,
+    /// 本帧完成退出动画的 overlay 根；每个根只出现一次。
+    exited_overlay_roots: Vec<NodeId>,
     /// 位于关闭 `overlay` 子树中的元素身份。
     ///
     /// 这些元素仍在已提交快照中，但本帧没有布局、绘制或命中记录；锚点事实
@@ -959,6 +963,22 @@ impl Scene {
     /// 退出完成后两侧都为空。
     pub fn exiting_overlay_roots(&self) -> &[NodeId] {
         &self.exiting_overlay_roots
+    }
+
+    /// 本帧完成进入动画的 overlay 根。
+    ///
+    /// 没有过渡声明、时长为零或系统减少动态时，首次成功构建即报告完成；
+    /// 每个根在它的进入阶段只出现一次。宿主把这些读数交给 runtime，后者
+    /// 运行 `on:enterfinished` 槽。
+    pub fn entered_overlay_roots(&self) -> &[NodeId] {
+        &self.entered_overlay_roots
+    }
+
+    /// 本帧完成退出动画的 overlay 根。
+    ///
+    /// 根已经不在快照与元素列表中；报告只出现一次，之后退出记录被丢弃。
+    pub fn exited_overlay_roots(&self) -> &[NodeId] {
+        &self.exited_overlay_roots
     }
 
     /// 构建该场景的界面方向。

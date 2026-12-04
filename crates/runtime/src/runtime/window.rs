@@ -74,6 +74,7 @@ impl State {
 
     pub(super) fn bump_window_revision(&mut self) {
         self.window_revision = self.window_revision.wrapping_add(1);
+        self.bump_deadline_revision();
     }
 
     /// 按事件目标解析当前 activation 的窗口句柄。
@@ -1202,7 +1203,7 @@ impl Runtime {
                 let focus = state
                     .focused_in(TreeSlot::Window(window.key))
                     .map(|element| state.elements[element].id);
-                state.close_epochs.insert(
+                state.insert_close_epoch(
                     window.key,
                     CloseEpoch {
                         id: epoch,
@@ -1487,7 +1488,7 @@ impl Runtime {
 
     pub(super) fn abort_close_epoch(&mut self, parent: &'static str, queued_before: usize) {
         with_state(|state| {
-            state.close_epochs.remove(parent);
+            let _ = state.take_close_epoch(parent);
             state.window_requests.truncate(queued_before);
         });
     }
@@ -1513,7 +1514,7 @@ impl Runtime {
     ) -> Result<(), CloseFailure> {
         let state = self.state.clone();
         context::install(&state, || {
-            let epoch = { self.state.borrow_mut().close_epochs.remove(parent) };
+            let epoch = with_state(|state| state.take_close_epoch(parent));
             let Some(epoch) = epoch else {
                 return Err(CloseFailure::at(parent, WindowError::Stale));
             };
@@ -1555,7 +1556,7 @@ impl Runtime {
     pub(super) fn deny_close_inner(&mut self, parent: WindowCtx) -> Result<(), CloseFailure> {
         let state = self.state.clone();
         context::install(&state, || {
-            let epoch = { self.state.borrow_mut().close_epochs.remove(parent.key) };
+            let epoch = with_state(|state| state.take_close_epoch(parent.key));
             let Some(epoch) = epoch else {
                 return Err(CloseFailure::at(parent.key(), WindowError::Stale));
             };

@@ -64,6 +64,7 @@ fn a_click_updates_the_window() -> Result<(), zenui_test::TestError> {
 - `focus(label)`、`copy()`、`cut()`、`paste()`、`command(id, source)`。
 - `advance_time(delta)` / `set_time(now)`：推进或设置 runtime 假时钟，不自动结算；随后调用 `tick()`。
 - `tick()`：调用 `Runtime::dispatch_tick` 并结算窗口/会话请求。`TestWindow` 与 `TestApp` 都提供同一入口；toast、长按与应用延迟任务都经它到期。
+- `settle()`：结算窗口/会话/滚动请求，并在有界循环中驱动受控观察、场景构建与锚点事实；返回 `SettleReport`，保留每轮观察与每个事实目标的 `TurnReport`、轮数与 `changed`。`errors()`/`is_ok()` 让事实处理器错误可见；`settle_checked()` 把非空错误映射为 `TestError::Report`，点击、键事件与关闭等内部入口使用它，因此错误不会在下一次调用前被静默丢弃。
 - `scroll_offset()`：当前测试宿主持有的窗口根滚动偏移。
 - `scroll_to(offset)` / `scroll_container_to(node, offset)`：把窗口根或某个元素滚动容器移到给定呈现偏移；按当前场景夹取后批量更新行窗口。目标不是滚动容器时返回 `TestError::NotScrollContainer`。
 

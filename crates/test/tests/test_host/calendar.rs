@@ -71,6 +71,21 @@ fn focused_tag(win: &TestWindow) -> Option<&'static str> {
 }
 
 #[test]
+fn hiding_the_window_closes_the_date_picker_popup() {
+    let (mut app, window) = app(true);
+    let mut win = app.window(window).expect("view");
+    assert_eq!(overlay_open(&win), Some(true), "the picker starts open");
+
+    win.hide().expect("hide the window");
+    win.show().expect("show the window again");
+    assert_eq!(
+        overlay_open(&win),
+        Some(false),
+        "WindowHidden reaches the date picker's popover controller"
+    );
+}
+
+#[test]
 fn a_date_picker_publishes_expand_value_grid_and_selection() {
     let (mut app, window) = app(true);
     let mut win = app.window(window).expect("view");

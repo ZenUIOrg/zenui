@@ -375,6 +375,7 @@ fn facts_from_a_previous_activation_are_rejected() {
                         on:anchorvisibility={move |_event: &mut AnchorVisibilityEvent| {
                             bump(&count);
                         }}
+                        on:anchorlost={move |_event: &mut AnchorLostEvent| {}}
                     >
                         <text>"panel"</text>
                     </overlay>

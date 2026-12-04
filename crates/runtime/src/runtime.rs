@@ -56,10 +56,10 @@ use zenui_presentation::{
 use zenui_view::{
     AnchorLostEvent, AnchorVisibilityEvent, Attr, AttrValue, BlurEvent, ChangeEvent,
     ChildrenFactory, ClickEvent, Code, CompositionEvent, CompositionPhase, ElementRefId,
-    ErasedRowView, ErasedStore, Event, FactTree, FocusCause, FocusEvent, ForDriver, ForRows,
-    HandlerError, HandlerOutcome, InlineStyle, InputEvent, Key, KeyEvent, MountError, MountPlan,
-    MountResult, PlanNode, Read, ReadFault, ReadValue, SemanticsValue, StyleSlot, SubmitEvent,
-    WindowClosedEvent, WindowHiddenEvent,
+    EnterFinishedEvent, ErasedRowView, ErasedStore, Event, ExitFinishedEvent, FactTree, FocusCause,
+    FocusEvent, ForDriver, ForRows, HandlerError, HandlerOutcome, InlineStyle, InputEvent, Key,
+    KeyEvent, MountError, MountPlan, MountResult, PlanNode, Read, ReadFault, ReadValue,
+    SemanticsValue, StyleSlot, SubmitEvent, WindowClosedEvent, WindowHiddenEvent,
 };
 
 /// 事件来源、目标与修饰键定义位于 `zenui-view`；这里保持 `crate::runtime::*` 路径。
@@ -1672,6 +1672,8 @@ enum EventKind {
     AnchorVisibility,
     AnchorLost,
     WindowHidden,
+    EnterFinished,
+    ExitFinished,
     WindowClosed,
 }
 

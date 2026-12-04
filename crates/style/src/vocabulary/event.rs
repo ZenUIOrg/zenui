@@ -108,6 +108,10 @@ pub enum EventKey {
     WindowHidden,
     /// runtime 窗口最终关闭事实；只派发给该 activation 的登记接收者。
     WindowClosed,
+    /// 场景报告一个 overlay 根完成进入动画；只派发给该根。
+    EnterFinished,
+    /// 场景报告一个 overlay 根完成退出动画；只派发给该根。
+    ExitFinished,
 }
 
 /// 当前事件键登记表；顺序即迭代顺序。
@@ -162,6 +166,8 @@ pub const EVENT_KEYS: &[VocabularyEntry<EventKey>] = &[
     VocabularyEntry::new(EventKey::AnchorLost, "anchorlost"),
     VocabularyEntry::new(EventKey::WindowHidden, "windowhidden"),
     VocabularyEntry::new(EventKey::WindowClosed, "windowclosed"),
+    VocabularyEntry::new(EventKey::EnterFinished, "enterfinished"),
+    VocabularyEntry::new(EventKey::ExitFinished, "exitfinished"),
 ];
 
 impl EventKey {

@@ -368,8 +368,13 @@ fn overlays_enter_with_a_transition_and_keep_stable_geometry() {
     let before = build(&mut cache, &closed, &env);
     assert!(before.node(node(3)).is_none());
     assert!(!before.is_animating());
+    assert!(before.entered_overlay_roots().is_empty());
 
     let entering = build(&mut cache, &open, &env);
+    assert!(
+        entering.entered_overlay_roots().is_empty(),
+        "the enter phase is not finished on its first frame"
+    );
     let root = entering.node(node(3)).expect("the opened overlay is live");
     assert!(
         entering.is_animating(),
@@ -412,6 +417,11 @@ fn overlays_enter_with_a_transition_and_keep_stable_geometry() {
     assert!(!done.is_animating());
     assert_eq!(done.frame_delay(), None);
     assert_eq!(done.node(node(3)).expect("overlay").rect(), rect);
+    assert_eq!(
+        done.entered_overlay_roots(),
+        [node(3)],
+        "the build after the last enter frame reports completion once"
+    );
 }
 
 #[test]
@@ -438,6 +448,11 @@ fn overlays_fade_out_after_closing_then_unmount() {
     assert!(
         !open_scene.is_animating(),
         "a first build shows an already-open overlay statically"
+    );
+    assert_eq!(
+        open_scene.entered_overlay_roots(),
+        [node(3)],
+        "a statically presented overlay still reports enter completion"
     );
     assert!((opacity(&open_scene, 3) - 1.0).abs() < 0.001);
     let rect = open_scene.node(node(3)).expect("open overlay").rect();
@@ -471,6 +486,11 @@ fn overlays_fade_out_after_closing_then_unmount() {
     assert!(unmounted.exiting_overlay_roots().is_empty());
     assert!(!unmounted.is_animating());
     assert_eq!(unmounted.frame_delay(), None);
+    assert_eq!(
+        unmounted.exited_overlay_roots(),
+        [node(3)],
+        "the build that drops the exit record reports completion once"
+    );
 }
 
 #[test]
@@ -512,6 +532,10 @@ fn reopening_an_overlay_cancels_its_exit() {
         scene.exiting_overlay_roots().is_empty(),
         "the stale exit is dropped"
     );
+    assert!(
+        scene.exited_overlay_roots().is_empty(),
+        "a cancelled exit is not reported as finished"
+    );
     assert!(scene.node(node(3)).is_some(), "the overlay is live again");
     assert!(
         (opacity(&scene, 3) - 0.0).abs() < 0.001,
@@ -544,10 +568,12 @@ fn reduced_motion_unmounts_overlays_without_enter_or_exit_frames() {
     let entered = build(&mut cache, &open, &env);
     assert!(!entered.is_animating());
     assert!((opacity(&entered, 3) - 1.0).abs() < 0.001);
+    assert_eq!(entered.entered_overlay_roots(), [node(3)]);
 
     let exited = build(&mut cache, &closed, &env);
     assert!(exited.exiting_overlay_roots().is_empty());
     assert!(!exited.is_animating());
+    assert_eq!(exited.exited_overlay_roots(), [node(3)]);
 }
 
 #[test]

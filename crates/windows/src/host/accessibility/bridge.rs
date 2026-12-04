@@ -55,7 +55,37 @@ pub(in crate::host) fn commit_scene(
     host.refresh_cursor(window);
     // 事实取样发生在成功提交之后、State 借用之外；处理器提交的新状态只
     // 请求下一条宿主回合重绘，不从渲染路径递归重建。
-    dispatch_anchor_facts(host, window)
+    let facts_changed = dispatch_anchor_facts(host, window);
+    let motion_changed = dispatch_overlay_motion(host, window);
+    facts_changed || motion_changed
+}
+
+/// 把场景本帧完成的 overlay 进入/退出读数交回 runtime。
+fn dispatch_overlay_motion(host: &mut Host, window: &WindowHost) -> bool {
+    let Some(scene) = window.scene.as_ref() else {
+        return false;
+    };
+    let entered: Vec<_> = scene.entered_overlay_roots().to_vec();
+    let exited: Vec<_> = scene.exited_overlay_roots().to_vec();
+    if entered.is_empty() && exited.is_empty() {
+        return false;
+    }
+    match host
+        .runtime
+        .dispatch_overlay_motion(Some(window.ctx), &entered, &exited)
+    {
+        Ok(report) => report.changed(),
+        Err(zenui_runtime::WindowError::Stale) | Err(zenui_runtime::WindowError::WrongRuntime) => {
+            false
+        }
+        Err(error) => {
+            host.note_window_diagnostic(
+                window.ctx.key(),
+                format!("overlay motion fact dispatch failed: {error}"),
+            );
+            false
+        }
+    }
 }
 
 /// 把成功提交场景里的锚点读数交回 runtime；返回是否推进了已提交帧。

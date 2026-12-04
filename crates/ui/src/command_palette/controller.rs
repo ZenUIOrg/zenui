@@ -458,6 +458,24 @@ impl CommandPaletteController {
         self.with_core(|core| core.dispatch(PopupEvent::WindowHidden));
     }
 
+    /// 已提交场景完成 overlay 进入动画；适配器从 `on:enterfinished` 送入。
+    pub fn enter_finished(&self) {
+        self.with_core(|core| {
+            core.sync_from_source();
+            let id = core.id;
+            core.dispatch(PopupEvent::EnterFinished { id });
+        });
+    }
+
+    /// 已提交场景完成 overlay 退出动画；适配器从 `on:exitfinished` 送入。
+    pub fn exit_finished(&self) {
+        self.with_core(|core| {
+            core.sync_from_source();
+            let id = core.id;
+            core.dispatch(PopupEvent::ExitFinished { id });
+        });
+    }
+
     /// 窗口关闭；宿主在窗口关闭时调用，关闭打开项。
     pub fn window_closed(&self) {
         self.with_core(|core| core.dispatch(PopupEvent::WindowClosed));

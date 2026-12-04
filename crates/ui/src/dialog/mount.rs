@@ -13,10 +13,11 @@ use zenui_runtime::{
 use zenui_style::vocabulary::{AttrKey, Role};
 use zenui_style::{Color, StyleDeclaration, em, parse_class_literal, token::ColorToken};
 use zenui_view::{
-    PlanNode, WindowClosedEvent, WindowHiddenEvent, keyed_attr, on_blur, on_click0, on_focus,
-    on_keydown, on_keydown_bubble, on_pointer_down, on_window_closed, on_window_hidden,
-    semantic_label, semantic_relation, semantic_role, semantic_state, style_background,
-    style_width, styled_element, styled_element_with_ref,
+    EnterFinishedEvent, ExitFinishedEvent, PlanNode, WindowClosedEvent, WindowHiddenEvent,
+    keyed_attr, on_blur, on_click0, on_enter_finished, on_exit_finished, on_focus, on_keydown,
+    on_keydown_bubble, on_pointer_down, on_window_closed, on_window_hidden, semantic_label,
+    semantic_relation, semantic_role, semantic_state, style_background, style_width,
+    styled_element, styled_element_with_ref,
 };
 
 use super::DialogController;
@@ -113,6 +114,14 @@ pub(crate) fn mount_dialog(
         on_window_closed({
             let controller = controller.clone();
             move |_event: &mut WindowClosedEvent| controller.window_closed()
+        }),
+        on_enter_finished({
+            let controller = controller.clone();
+            move |_event: &mut EnterFinishedEvent| controller.enter_finished()
+        }),
+        on_exit_finished({
+            let controller = controller.clone();
+            move |_event: &mut ExitFinishedEvent| controller.exit_finished()
         }),
         on_keydown({
             let controller = controller.clone();

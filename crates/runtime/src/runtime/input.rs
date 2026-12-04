@@ -304,6 +304,8 @@ pub(super) enum FactPayload {
     AnchorLost(AnchorLostEvent),
     WindowHidden(WindowHiddenEvent),
     WindowClosed(WindowClosedEvent),
+    EnterFinished(EnterFinishedEvent),
+    ExitFinished(ExitFinishedEvent),
 }
 
 /// 运行一个已经取出的生命周期事实槽，并把槽放回。
@@ -335,6 +337,8 @@ pub(super) fn invoke_fact_event(
         (Event::AnchorLost(handler), FactPayload::AnchorLost(payload)) => handler(payload),
         (Event::WindowHidden(handler), FactPayload::WindowHidden(payload)) => handler(payload),
         (Event::WindowClosed(handler), FactPayload::WindowClosed(payload)) => handler(payload),
+        (Event::EnterFinished(handler), FactPayload::EnterFinished(payload)) => handler(payload),
+        (Event::ExitFinished(handler), FactPayload::ExitFinished(payload)) => handler(payload),
         _ => HandlerOutcome::Ok,
     });
     with_state(|state| state.put_event(event_id, event));
@@ -393,6 +397,8 @@ pub(super) fn event_kind(event: &Event) -> EventKind {
         Event::AnchorLost(_) => EventKind::AnchorLost,
         Event::WindowHidden(_) => EventKind::WindowHidden,
         Event::WindowClosed(_) => EventKind::WindowClosed,
+        Event::EnterFinished(_) => EventKind::EnterFinished,
+        Event::ExitFinished(_) => EventKind::ExitFinished,
     }
 }
 

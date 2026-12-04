@@ -5,9 +5,10 @@
 
 #![allow(unused_braces)]
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
+use zenui::TurnError;
 use zenui::WindowSpec;
 use zenui::prelude::*;
 use zenui::ui::{
@@ -364,5 +365,112 @@ fn closing_the_window_delivers_window_closed_before_the_tree_is_released() {
     assert!(
         app.window(window).is_err(),
         "the activation is released after the fact"
+    );
+}
+
+#[test]
+fn scene_motion_completion_reaches_overlay_slots_through_the_test_host() {
+    let entered = Rc::new(Cell::new(0_u32));
+    let exited = Rc::new(Cell::new(0_u32));
+    let (entered_factory, exited_factory) = (Rc::clone(&entered), Rc::clone(&exited));
+    let mut app = TestApp::new();
+    app.declare_windows(move |catalog| {
+        let entered = Rc::clone(&entered_factory);
+        let exited = Rc::clone(&exited_factory);
+        catalog.window(WindowSpec::new("main").primary(), move |_| {
+            let open = signal(false);
+            let trigger = element_ref();
+            let entered = Rc::clone(&entered);
+            let exited = Rc::clone(&exited);
+            view! {
+                <view>
+                    <button
+                        ref={trigger}
+                        aria:label="toggle"
+                        on:click={move || open.set(!open.get())}
+                    >"Toggle"</button>
+                    <overlay
+                        anchor={trigger}
+                        open={open}
+                        on:anchorvisibility={move |_event: &mut AnchorVisibilityEvent| {}}
+                        on:anchorlost={move |_event: &mut AnchorLostEvent| {}}
+                        on:enterfinished={move |_event: &mut EnterFinishedEvent| {
+                            entered.set(entered.get() + 1);
+                        }}
+                        on:exitfinished={move |_event: &mut ExitFinishedEvent| {
+                            exited.set(exited.get() + 1);
+                        }}
+                    >
+                        <text>"panel"</text>
+                    </overlay>
+                </view>
+            }
+        })?;
+        Ok(())
+    })
+    .expect("catalog");
+    let window = app.show("main").expect("show");
+    let mut win = app.window(window).expect("view");
+
+    win.click("toggle").expect("open the overlay");
+    assert_eq!(
+        entered.get(),
+        1,
+        "the first scene after opening reports enter"
+    );
+    assert_eq!(exited.get(), 0);
+
+    win.click("toggle").expect("close the overlay");
+    assert_eq!(
+        exited.get(),
+        1,
+        "the first scene after closing reports exit"
+    );
+}
+
+#[test]
+fn settle_keeps_anchor_fact_handler_failures_in_its_report() {
+    let mut app = TestApp::new();
+    app.declare_windows(|catalog| {
+        catalog.window(WindowSpec::new("main").primary(), |_| {
+            let trigger = element_ref();
+            view! {
+                <view>
+                    <button ref={trigger} aria:label="trigger">"Trigger"</button>
+                    <overlay
+                        anchor={trigger}
+                        open={true}
+                        on:anchorvisibility={move |_event: &mut AnchorVisibilityEvent| {
+                            panic!("fact handler failed");
+                            #[allow(unreachable_code)]
+                            ()
+                        }}
+                        on:anchorlost={move |_event: &mut AnchorLostEvent| {}}
+                    >
+                        <text>"panel"</text>
+                    </overlay>
+                </view>
+            }
+        })?;
+        Ok(())
+    })
+    .expect("catalog");
+    let _window = app.show("main").expect("show");
+
+    let report = app.settle().expect("the settle itself completes");
+    assert!(
+        !report.is_ok(),
+        "a panicking fact handler is not silently dropped"
+    );
+    assert!(
+        report
+            .errors()
+            .any(|error| matches!(error, TurnError::HandlerPanicked(_))),
+        "the handler panic is preserved in the report: {report:?}"
+    );
+    assert_eq!(
+        report.rounds(),
+        1,
+        "the panic commits no new feedback round"
     );
 }

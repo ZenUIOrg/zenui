@@ -89,13 +89,14 @@ pub mod prelude {
         StyleOrigin, StyleValue, em, px,
     };
     pub use crate::view::{
-        BlurEvent, ChangeEvent, ChangeSubject, Children, ChildrenFactory, ClickEvent, Code,
-        CompositionEvent, CompositionPhase, ContextMenuEvent, EventFlow, FocusCause, FocusEvent,
-        For, ForSource, ForStore, GestureEvent, GestureEventKind, HandlerError, HandlerOutcome,
+        AnchorLostEvent, AnchorVisibilityEvent, BlurEvent, ChangeEvent, ChangeSubject, Children,
+        ChildrenFactory, ClickEvent, Code, CompositionEvent, CompositionPhase, ContextMenuEvent,
+        EnterFinishedEvent, EventFlow, ExitFinishedEvent, FactTree, FocusCause, FocusEvent, For,
+        ForSource, ForStore, GestureEvent, GestureEventKind, HandlerError, HandlerOutcome,
         HitLevel, HitPath, InputEvent, IntoForSource, IntoHandlerOutcome, Key, KeyEvent,
         MountError, MountPlan, MountResult, MouseButton, Point, PointerButtons, PointerEvent,
         PointerEventKind, PointerInput, PointerType, Read, ReadFault, ReadValue, Rect, RowView,
-        SubmitEvent, WheelDelta, WheelEvent, WheelInput,
+        SubmitEvent, WheelDelta, WheelEvent, WheelInput, WindowClosedEvent, WindowHiddenEvent,
     };
     pub use crate::{
         ActivationId, CatalogError, CloseError, CloseEvent, CloseOutcome, ClosePolicy,

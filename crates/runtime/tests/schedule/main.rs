@@ -836,7 +836,13 @@ fn executed(log: &WindowedLog, name: &str) -> usize {
 fn a_hidden_window_suppresses_its_source_until_it_is_shown_again() {
     let (mut app, _clock, window, log, slot) = windowed_probe();
     assert_eq!(app.next_timeout().next_timeout(), Some(Duration::ZERO));
+    let armed = app.schedule_revision();
     app.hide(window).expect("hide the window");
+    assert_ne!(
+        app.schedule_revision(),
+        armed,
+        "hiding changes which sources are active; the host must re-query"
+    );
 
     assert_eq!(
         app.next_timeout().next_timeout(),
@@ -852,7 +858,13 @@ fn a_hidden_window_suppresses_its_source_until_it_is_shown_again() {
             .is_some_and(DeadlineRegistration::is_live)
     );
 
+    let hidden = app.schedule_revision();
     app.show("main").expect("show the window again");
+    assert_ne!(
+        app.schedule_revision(),
+        hidden,
+        "showing re-publishes deadlines the host may have already cancelled"
+    );
     assert_eq!(
         app.next_timeout().next_timeout(),
         Some(Duration::ZERO),
@@ -905,8 +917,14 @@ fn a_close_pending_window_suppresses_its_source_until_the_epoch_resolves() {
     .expect("declare the confirm window");
     let window = app.show("main").expect("show the probe window");
 
+    let armed = app.schedule_revision();
     app.request_close(window)
         .expect("the close request creates a pending epoch");
+    assert_ne!(
+        app.schedule_revision(),
+        armed,
+        "entering close-pending changes the active deadline set"
+    );
     assert_eq!(
         app.next_timeout().next_timeout(),
         None,
@@ -922,8 +940,14 @@ fn a_close_pending_window_suppresses_its_source_until_the_epoch_resolves() {
         .find(|info| info.spec.key() == "confirm")
         .expect("the close handler showed the confirmation window")
         .window;
+    let pending = app.schedule_revision();
     app.request_close(confirmation)
         .expect("closing the confirmation denies the epoch");
+    assert_ne!(
+        app.schedule_revision(),
+        pending,
+        "resolving the epoch re-activates the parent's deadlines"
+    );
     assert!(app.window_accepts_input(window));
     assert_eq!(app.next_timeout().next_timeout(), Some(Duration::ZERO));
     let report = app.dispatch_tick().expect("tick after denying the close");

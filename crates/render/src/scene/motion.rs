@@ -372,6 +372,10 @@ pub(super) struct Motion {
     /// 本帧是否有元素采样了循环动画；它决定 `is_animating` 与帧间隔。
     looping: bool,
     seen_build: bool,
+    /// 本帧完成进入阶段的 overlay 根。
+    entered: Vec<NodeId>,
+    /// 本帧完成退出阶段的 overlay 根。
+    exited: Vec<NodeId>,
 }
 
 impl Motion {
@@ -387,6 +391,8 @@ impl Motion {
             touched: HashSet::new(),
             looping: false,
             seen_build: false,
+            entered: Vec::new(),
+            exited: Vec::new(),
         }
     }
 
@@ -409,6 +415,8 @@ impl Motion {
         self.retention.clear();
         self.current_roots.clear();
         self.slide_offsets.clear();
+        self.entered.clear();
+        self.exited.clear();
         self.seen_build = false;
     }
 
@@ -429,9 +437,25 @@ impl Motion {
         self.looping = false;
         // 发射阶段重新记录；退出保留只读本帧的偏移。
         self.slide_offsets.clear();
+        self.entered.clear();
+        self.exited.clear();
         let current: Vec<NodeId> = roots.iter().map(|(id, _)| *id).collect();
-        let previous = std::mem::replace(&mut self.current_roots, current);
+        let previous = std::mem::replace(&mut self.current_roots, current.clone());
         if !enabled {
+            // 系统偏好关闭动画：进行中的进入/退出直接完成，不留下一个
+            // 等待不会再到来的动画帧的阶段。
+            self.entered.extend(self.entering.keys().copied());
+            self.exited.extend(self.exits.iter().map(|exit| exit.root));
+            for root in &current {
+                if !previous.contains(root) {
+                    self.entered.push(*root);
+                }
+            }
+            for root in &previous {
+                if !current.contains(root) {
+                    self.exited.push(*root);
+                }
+            }
             self.entering.clear();
             self.exits.clear();
         } else if self.seen_build {
@@ -456,6 +480,9 @@ impl Motion {
                                 easing: transition.easing(),
                             },
                         );
+                    } else {
+                        // 没有过渡或时长为零：本帧就是最终状态。
+                        self.entered.push(*root);
                     }
                 }
             }
@@ -465,12 +492,16 @@ impl Motion {
                 }
                 self.entering.remove(&root);
                 let Some(retention) = self.retention.remove(&root) else {
+                    // 从未绘制过的根也报告一次完成，避免状态机停在 Closing。
+                    self.exited.push(root);
                     continue;
                 };
                 let Some(transition) = retention.transition else {
+                    self.exited.push(root);
                     continue;
                 };
                 if transition.duration_ms() == 0 {
+                    self.exited.push(root);
                     continue;
                 }
                 self.exits.push(OverlayExit {
@@ -486,12 +517,32 @@ impl Motion {
                     slide: retention.slide,
                 });
             }
+        } else {
+            // 首次构建：已经打开的根直接呈现最终状态，进入阶段立即完成。
+            self.entered.extend(self.current_roots.iter().copied());
         }
         self.seen_build = true;
         // 已经结束的退出不再参与绘制；持续中的退出保留到 `append_exits`。
-        self.exits.retain(|exit| exit.animation.is_running(now));
-        self.entering
-            .retain(|_, animation| animation.is_running(now));
+        let mut finished_exits = Vec::new();
+        self.exits.retain(|exit| {
+            if exit.animation.is_running(now) {
+                true
+            } else {
+                finished_exits.push(exit.root);
+                false
+            }
+        });
+        self.exited.extend(finished_exits);
+        let mut finished_enters = Vec::new();
+        self.entering.retain(|root, animation| {
+            if animation.is_running(now) {
+                true
+            } else {
+                finished_enters.push(*root);
+                false
+            }
+        });
+        self.entered.extend(finished_enters);
     }
 
     /// 解析一个元素本帧的绘制样式；目标变化时按新样式的过渡声明开始或跳变。
@@ -690,6 +741,8 @@ impl Motion {
             }
         }
         scene.exiting_overlay_roots = exiting;
+        scene.entered_overlay_roots = std::mem::take(&mut self.entered);
+        scene.exited_overlay_roots = std::mem::take(&mut self.exited);
         scene.animating = deadline.is_some();
         scene.frame_delay = deadline.map(|end| {
             let remaining = Duration::from_millis(end.saturating_sub(now));
