@@ -26,7 +26,9 @@ fn trigger(text: &'static str) -> impl Fn() -> MountResult<MountPlan> + 'static 
 
 fn tooltip_window(_: WindowCtx) -> MountResult<MountPlan> {
     let tip = TooltipController::new(TooltipOptions::default())?;
-    let card = TooltipController::new(TooltipOptions::hover_card())?;
+    // 卡片内容比提示高；在窗口顶部声明 arrow 时 clamp 会把面板压到很小，
+    // 这里让它向下方展开，保持内容可命中。
+    let card = TooltipController::new(TooltipOptions::hover_card().side(PlacementSide::Bottom))?;
     let locked = TooltipController::new(TooltipOptions::default().disabled(true))?;
     view! {
         <view class="flex-col gap-2 p-2">
@@ -281,10 +283,27 @@ fn a_disabled_trigger_ignores_the_pointer() {
 }
 
 fn flipping_window(_: WindowCtx) -> MountResult<MountPlan> {
-    let top = TooltipController::new(TooltipOptions::default().side(PlacementSide::Top))?;
-    let bottom = TooltipController::new(TooltipOptions::default().side(PlacementSide::Bottom))?;
-    let left = TooltipController::new(TooltipOptions::default().side(PlacementSide::Left))?;
-    let right = TooltipController::new(TooltipOptions::default().side(PlacementSide::Right))?;
+    // 关闭箭头才使用默认 flip；箭头版的四边在同一批边缘由单独的窗口覆盖。
+    let top = TooltipController::new(
+        TooltipOptions::default()
+            .side(PlacementSide::Top)
+            .arrow(false),
+    )?;
+    let bottom = TooltipController::new(
+        TooltipOptions::default()
+            .side(PlacementSide::Bottom)
+            .arrow(false),
+    )?;
+    let left = TooltipController::new(
+        TooltipOptions::default()
+            .side(PlacementSide::Left)
+            .arrow(false),
+    )?;
+    let right = TooltipController::new(
+        TooltipOptions::default()
+            .side(PlacementSide::Right)
+            .arrow(false),
+    )?;
     view! {
         <view class="relative">
             <view class="absolute top-0 left-20">
@@ -393,6 +412,203 @@ fn four_sides_flip_at_the_viewport_edges_and_the_arrow_follows_the_resolved_side
             PlacementSide::Right => assert_eq!(arrow.center().x, rect.x),
             PlacementSide::Left => assert_eq!(arrow.center().x, rect.right()),
         }
+    }
+}
+
+fn arrow_clamp_window(_: WindowCtx) -> MountResult<MountPlan> {
+    // 默认箭头让四边保持请求边；场景用 clamp 把面板夹回可用区域。
+    let top = TooltipController::new(TooltipOptions::default().side(PlacementSide::Top))?;
+    let bottom = TooltipController::new(TooltipOptions::default().side(PlacementSide::Bottom))?;
+    let left = TooltipController::new(TooltipOptions::default().side(PlacementSide::Left))?;
+    let right = TooltipController::new(TooltipOptions::default().side(PlacementSide::Right))?;
+    view! {
+        <view class="relative">
+            <view class="absolute top-20 left-20">
+                <Tooltip
+                    label="Arrow top"
+                    trigger_label="ArrowTop"
+                    controller={top}
+                    trigger={trigger("ArrowTop")}
+                >
+                    <view style:width={once(px(160.0))} style:height={once(px(120.0))} />
+                </Tooltip>
+            </view>
+            <view class="absolute bottom-20 left-20">
+                <Tooltip
+                    label="Arrow bottom"
+                    trigger_label="ArrowBottom"
+                    controller={bottom}
+                    trigger={trigger("ArrowBottom")}
+                >
+                    <view style:width={once(px(160.0))} style:height={once(px(120.0))} />
+                </Tooltip>
+            </view>
+            <view class="absolute left-10 top-10">
+                <Tooltip
+                    label="Arrow left"
+                    trigger_label="ArrowLeft"
+                    controller={left}
+                    trigger={trigger("ArrowLeft")}
+                >
+                    <view style:width={once(px(160.0))} style:height={once(px(120.0))} />
+                </Tooltip>
+            </view>
+            <view class="absolute right-10 top-10">
+                <Tooltip
+                    label="Arrow right"
+                    trigger_label="ArrowRight"
+                    controller={right}
+                    trigger={trigger("ArrowRight")}
+                >
+                    <view style:width={once(px(160.0))} style:height={once(px(120.0))} />
+                </Tooltip>
+            </view>
+        </view>
+    }
+}
+
+#[test]
+fn arrowed_tooltips_keep_the_requested_side_under_clamp_and_paint_on_the_anchor_edge() {
+    use zenui::presentation::SnapshotAttr;
+
+    let mut app = TestApp::new();
+    app.declare_windows(|catalog| {
+        catalog.window(
+            WindowSpec::new("main").primary().sized(320, 240),
+            arrow_clamp_window,
+        )?;
+        Ok(())
+    })
+    .expect("catalog");
+    let window = app.show("main").expect("show");
+    let mut win = app.window(window).expect("view");
+
+    let icon_count = |win: &mut zenui_test::TestWindow<'_>| {
+        win.scene()
+            .expect("scene")
+            .elements()
+            .iter()
+            .filter(|element| element.tag() == "icon")
+            .count()
+    };
+    assert_eq!(
+        icon_count(&mut win),
+        0,
+        "closed tooltip arrows leave the scene"
+    );
+
+    for (requested, trigger, name, chevron) in [
+        (PlacementSide::Top, "ArrowTop", "Arrow top", "chevron-down"),
+        (
+            PlacementSide::Bottom,
+            "ArrowBottom",
+            "Arrow bottom",
+            "chevron-up",
+        ),
+        (
+            PlacementSide::Left,
+            "ArrowLeft",
+            "Arrow left",
+            "chevron-right",
+        ),
+        (
+            PlacementSide::Right,
+            "ArrowRight",
+            "Arrow right",
+            "chevron-left",
+        ),
+    ] {
+        win.focus(trigger).expect("focus the edge trigger");
+        win.advance_time(Duration::from_millis(500));
+        win.tick().expect("open the tooltip");
+        assert!(tooltip_visible(&mut win, name), "{name} is open");
+
+        let overlay = placed_overlay(&mut win).expect("the tooltip is placed");
+        let (panel_rect, icon_rect, arrow_side, icon_id) = {
+            let scene = win.scene().expect("scene");
+            let placement = scene.placement(overlay).expect("resolved placement");
+            assert_eq!(
+                placement.side(),
+                requested,
+                "{requested:?} keeps the requested side under clamp"
+            );
+            assert!(
+                placement.clamped(),
+                "the oversized panel is clamped instead of flipping"
+            );
+            assert!(
+                !placement.flipped(),
+                "an arrowed tooltip never flips to the other side"
+            );
+            let arrow = scene.overlay_arrow(overlay, 8.0).expect("arrow geometry");
+            assert_eq!(
+                arrow.side(),
+                requested,
+                "the scene arrow follows the same resolved side"
+            );
+            let icons: Vec<_> = scene
+                .elements()
+                .iter()
+                .filter(|element| element.tag() == "icon")
+                .collect();
+            assert_eq!(icons.len(), 1, "the open panel paints exactly one chevron");
+            (
+                scene.node(overlay).expect("panel").rect(),
+                icons[0].rect(),
+                arrow.side(),
+                icons[0].id(),
+            )
+        };
+        assert_eq!(arrow_side, requested);
+        assert!(
+            icon_rect.x >= panel_rect.x
+                && icon_rect.y >= panel_rect.y
+                && icon_rect.x + icon_rect.width <= panel_rect.x + panel_rect.width
+                && icon_rect.y + icon_rect.height <= panel_rect.y + panel_rect.height,
+            "the chevron stays inside the panel: {icon_rect:?} in {panel_rect:?}"
+        );
+        match requested {
+            PlacementSide::Left => assert!(
+                icon_rect.x - panel_rect.x < 32.0,
+                "a left placement puts the chevron on the physical left edge"
+            ),
+            PlacementSide::Right => assert!(
+                panel_rect.x + panel_rect.width - (icon_rect.x + icon_rect.width) < 32.0,
+                "a right placement puts the chevron on the physical right edge"
+            ),
+            PlacementSide::Top | PlacementSide::Bottom => {
+                let panel_center = panel_rect.x + panel_rect.width / 2.0;
+                let icon_center = icon_rect.x + icon_rect.width / 2.0;
+                assert!(
+                    (panel_center - icon_center).abs() < 2.0,
+                    "the vertical chevron centers above the content"
+                );
+                assert!(
+                    icon_rect.y - panel_rect.y < 32.0,
+                    "the vertical chevron sits in the panel's leading edge"
+                );
+            }
+        }
+
+        let snapshot = win.snapshot().expect("snapshot");
+        let painted = snapshot
+            .elements()
+            .find(|element| element.id() == icon_id)
+            .expect("the painted chevron");
+        assert_eq!(
+            painted.attr("name").and_then(SnapshotAttr::as_text),
+            Some(chevron),
+            "{requested:?} points at the anchor"
+        );
+
+        win.key(Key::Escape, Modifiers::default())
+            .expect("escape closes the tooltip");
+        assert!(!tooltip_visible(&mut win, name));
+        assert_eq!(
+            icon_count(&mut win),
+            0,
+            "the chevron leaves the scene with the closed subtree"
+        );
     }
 }
 

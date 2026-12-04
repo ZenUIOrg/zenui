@@ -110,7 +110,15 @@ fn a_hover_card_uses_the_interactive_preset_through_the_public_path() {
     );
     assert_eq!(
         overlay.attr("collision").and_then(SnapshotAttr::as_text),
-        Some("flip")
+        Some("clamp"),
+        "the default arrow reserves the requested side"
+    );
+    assert!(
+        snapshot.elements().any(|element| {
+            element.tag() == "icon"
+                && element.attr("name").and_then(SnapshotAttr::as_text) == Some("chevron-down")
+        }),
+        "the hover card paints its arrow through the public path"
     );
 }
 

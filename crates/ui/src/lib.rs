@@ -39,6 +39,7 @@ mod kbd;
 pub mod listbox;
 pub mod menu;
 mod number_input;
+mod overlay_arrow;
 mod pagination;
 mod props;
 mod radio;

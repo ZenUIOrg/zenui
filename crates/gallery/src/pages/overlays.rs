@@ -13,10 +13,13 @@ use zenui::ui::{
 /// 与指针离开关闭；页面顶部的触发器贴近视口上缘，场景因此把它翻转到下方。
 #[component]
 pub(crate) fn OverlaysPage() -> MountResult<MountPlan> {
+    // 这个触发器贴视口上缘，刻意关闭箭头以演示 flip：声明箭头的提示会保持
+    // 请求边并 clamp，箭头才能与解析边一致。
     let edge_tip = TooltipController::new(
         TooltipOptions::default()
             .side(PlacementSide::Top)
-            .align(PlacementAlign::Start),
+            .align(PlacementAlign::Start)
+            .arrow(false),
     )?;
     let top_tip = TooltipController::new(TooltipOptions::default().side(PlacementSide::Top))?;
     let bottom_tip = TooltipController::new(TooltipOptions::default().side(PlacementSide::Bottom))?;
@@ -51,12 +54,12 @@ pub(crate) fn OverlaysPage() -> MountResult<MountPlan> {
                     </view>
                 </Tooltip>
                 <text class="text-xs text-muted">
-                    "This trigger sits at the top edge; the tooltip flips below it."
+                    "This trigger sits at the top edge; without an arrow the tooltip flips below it."
                 </text>
             </view>
             <text class="text-xl font-bold">"Overlays"</text>
             <text class="text-sm text-muted">
-                "Hover or focus a trigger: the tooltip opens after 500 ms. Escape closes it while focus is on the trigger or inside the tooltip; pointer leave also closes it. The hover card keeps interactive content open while the pointer is inside."
+                "Hover or focus a trigger: the tooltip opens after 500 ms. Arrowed tooltips keep the requested side and clamp inside the viewport; Escape closes them while focus is on the trigger or inside the tooltip, and pointer leave also closes them. The hover card keeps interactive content open while the pointer is inside."
             </text>
             <view class="flex-row justify-center gap-3 items-center">
                 <Tooltip
@@ -199,6 +202,23 @@ mod tests {
             .and_then(|attr| attr.as_bool())
     }
 
+    fn scene_of(runtime: &Runtime) -> zenui_render::Scene {
+        use zenui_render::{InteractionPaths, Scene, SceneCache, SceneEnv, Viewport};
+
+        let snapshot = runtime.presentation().expect("snapshot");
+        let viewport = Viewport::new(960.0, 720.0, 1.0).expect("viewport");
+        let mut cache =
+            SceneCache::with_text_assets(crate::assets::text_assets()).expect("text assets");
+        Scene::build_cached(
+            &snapshot,
+            viewport,
+            &SceneEnv::default(),
+            &InteractionPaths::default(),
+            &mut cache,
+        )
+        .expect("scene")
+    }
+
     #[test]
     fn the_dialog_starts_open_and_closes_from_its_own_action() {
         let mut runtime = Runtime::new();
@@ -328,6 +348,72 @@ mod tests {
         );
         let rect = scene.node(overlay).expect("geometry").rect();
         assert_eq!(arrow.center().y, rect.y);
+    }
+
+    #[test]
+    fn an_arrowed_tooltip_paints_its_chevron_on_the_anchor_facing_edge() {
+        use zenui::presentation::SnapshotAttr;
+
+        let clock = FakeClock::new();
+        let mut runtime = Runtime::with_clock(clock.clone());
+        runtime
+            .mount(|| view! { <OverlaysPage /> })
+            .expect("mount overlays");
+        runtime
+            .click_label("Cancel rename")
+            .expect("close the modal dialog first");
+        let trigger = runtime
+            .presentation()
+            .expect("snapshot")
+            .find_label("Show bottom tip")
+            .expect("the arrowed trigger")
+            .id();
+        runtime.focus_node(trigger).expect("focus the trigger");
+        clock.advance(std::time::Duration::from_millis(500));
+        runtime.dispatch_tick().expect("open the tooltip");
+
+        let snapshot = runtime.presentation().expect("snapshot");
+        let overlay = snapshot
+            .elements()
+            .find(|element| {
+                element.tag() == "overlay"
+                    && element.attr("open").and_then(|attr| attr.as_bool()) == Some(true)
+            })
+            .expect("the open tooltip root")
+            .id();
+        let scene = scene_of(&runtime);
+        let placement = scene.placement(overlay).expect("resolved placement");
+        assert_eq!(placement.side(), PlacementSide::Bottom);
+        assert!(!placement.flipped());
+        let arrow = scene
+            .overlay_arrow(overlay, 8.0)
+            .expect("the anchored tooltip has an arrow");
+        assert_eq!(arrow.side(), PlacementSide::Bottom);
+        let panel = scene.node(overlay).expect("panel geometry").rect();
+        assert_eq!(
+            arrow.center().y,
+            panel.y,
+            "the scene arrow sits on the anchor-facing top edge"
+        );
+
+        let icon = scene
+            .elements()
+            .iter()
+            .find(|element| element.tag() == "icon")
+            .expect("the panel paints a chevron");
+        assert_eq!(
+            snapshot
+                .elements()
+                .find(|element| element.id() == icon.id())
+                .and_then(|element| element.attr("name"))
+                .and_then(SnapshotAttr::as_text),
+            Some("chevron-up"),
+            "a bottom placement points at the trigger above"
+        );
+        assert!(
+            icon.rect().y - panel.y < 32.0,
+            "the chevron sits on the anchor-facing edge of the panel"
+        );
     }
 
     #[test]

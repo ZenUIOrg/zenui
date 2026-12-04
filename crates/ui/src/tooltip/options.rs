@@ -27,7 +27,8 @@ use zenui_style::vocabulary::{CollisionPolicy, PlacementAlign, PlacementSide};
 /// | 禁用 | `false` |
 /// | 放置边 / 对齐 | `top` / `center` |
 /// | 主轴间距 | 4 逻辑点 |
-/// | 碰撞策略 | `flip` |
+/// | 碰撞策略 | `flip`；声明箭头时挂载固定为 `clamp` |
+/// | 方向箭头 | 开 |
 /// | 进入/退出动画 | 开（renderer 在 reduced motion 时跳过） |
 #[derive(Clone, Debug, PartialEq)]
 pub struct TooltipOptions {
@@ -40,6 +41,7 @@ pub struct TooltipOptions {
     pub(crate) align: PlacementAlign,
     pub(crate) offset: f32,
     pub(crate) collision: CollisionPolicy,
+    pub(crate) arrow: bool,
     pub(crate) enter_motion: bool,
     pub(crate) exit_motion: bool,
 }
@@ -57,6 +59,7 @@ impl Default for TooltipOptions {
             align: PlacementAlign::Center,
             offset: 4.0,
             collision: CollisionPolicy::Flip,
+            arrow: true,
             enter_motion: true,
             exit_motion: true,
         }
@@ -148,9 +151,23 @@ impl TooltipOptions {
     }
 
     /// 设置空间不足时的碰撞策略；`flip` 在主轴空间不足时翻转到对侧。
+    ///
+    /// 声明箭头时挂载固定使用 `clamp`：箭头不读取已解析的翻转结果，请求
+    /// 边必须保持稳定。关闭箭头后这里配置的策略才生效。
     #[must_use]
     pub fn collision(mut self, collision: CollisionPolicy) -> Self {
         self.collision = collision;
+        self
+    }
+
+    /// 是否在面板内绘制指向锚点的方向箭头。
+    ///
+    /// 箭头是内容之前的装饰图标，贴物理锚点边，不读取锚点几何也不参与
+    /// 辅助功能语义。声明箭头时挂载把碰撞策略固定为 `clamp`，让请求的
+    /// 放置边就是解析后的边；需要翻转时关闭箭头。
+    #[must_use]
+    pub fn arrow(mut self, arrow: bool) -> Self {
+        self.arrow = arrow;
         self
     }
 
@@ -213,6 +230,11 @@ impl TooltipOptions {
         self.collision
     }
 
+    /// 是否绘制方向箭头。
+    pub const fn has_arrow(&self) -> bool {
+        self.arrow
+    }
+
     /// 是否声明进入动画。
     pub const fn has_enter_motion(&self) -> bool {
         self.enter_motion
@@ -240,6 +262,7 @@ mod tests {
         assert_eq!(options.align_value(), PlacementAlign::Center);
         assert_eq!(options.offset_value(), 4.0);
         assert_eq!(options.collision_value(), CollisionPolicy::Flip);
+        assert!(options.has_arrow());
         assert!(options.has_enter_motion());
         assert!(options.has_exit_motion());
     }
@@ -267,6 +290,7 @@ mod tests {
             .align(PlacementAlign::End)
             .offset(-4.0)
             .collision(CollisionPolicy::Clamp)
+            .arrow(false)
             .enter_motion(false)
             .exit_motion(false);
         assert_eq!(options.open_delay_value(), Duration::from_millis(20));
@@ -282,6 +306,7 @@ mod tests {
             "negative offsets clamp to zero"
         );
         assert_eq!(options.collision_value(), CollisionPolicy::Clamp);
+        assert!(!options.has_arrow());
         assert!(!options.has_enter_motion());
         assert!(!options.has_exit_motion());
     }

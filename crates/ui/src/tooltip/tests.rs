@@ -508,12 +508,14 @@ fn placement_options_are_projected_to_the_overlay() {
             CollisionPolicy::Flip,
         ),
     ] {
+        // 箭头默认开启时挂载固定 clamp；这里关闭箭头以验证碰撞策略投影。
         let fixture = mount(
             TooltipOptions::default()
                 .side(side)
                 .align(align)
                 .offset(9.0)
-                .collision(collision),
+                .collision(collision)
+                .arrow(false),
         );
         assert_eq!(
             overlay_attr(&fixture.runtime, "side").as_deref(),
@@ -535,12 +537,130 @@ fn placement_options_are_projected_to_the_overlay() {
 }
 
 #[test]
-fn the_default_collision_strategy_flips_instead_of_clamping() {
+fn the_default_arrow_paints_the_anchor_facing_chevron_and_keeps_the_requested_side() {
     let fixture = mount(TooltipOptions::default());
+    assert!(fixture.controller.options().has_arrow());
+    assert_eq!(
+        overlay_attr(&fixture.runtime, "collision").as_deref(),
+        Some("clamp"),
+        "an arrow cannot follow a flip, so the requested side stays stable"
+    );
+    let snapshot = fixture.runtime.presentation().expect("snapshot");
+    let arrow = snapshot
+        .elements()
+        .find(|element| element.tag() == "icon")
+        .expect("the default tooltip paints an arrow");
+    assert_eq!(
+        arrow.attr("name").and_then(SnapshotAttr::as_text),
+        Some("chevron-down"),
+        "the default top placement points down at the trigger"
+    );
+    assert!(
+        arrow.label().is_none(),
+        "the arrow is a decorative leaf, not an accessible target"
+    );
+}
+
+#[test]
+fn disabling_the_arrow_restores_flip_and_removes_the_chevron() {
+    let fixture = mount(TooltipOptions::default().arrow(false));
     assert_eq!(
         overlay_attr(&fixture.runtime, "collision").as_deref(),
         Some("flip")
     );
+    assert!(
+        fixture
+            .runtime
+            .presentation()
+            .expect("snapshot")
+            .elements()
+            .all(|element| element.tag() != "icon"),
+        "no arrow is mounted when the option is off"
+    );
+}
+
+#[test]
+fn each_side_paints_its_physical_chevron_on_the_panel() {
+    use zenui_style::vocabulary::PlacementSide;
+    use zenui_style::{AlignSelf, Position, StyleValue};
+
+    for (side, name, inset) in [
+        (PlacementSide::Top, "chevron-down", None),
+        (PlacementSide::Bottom, "chevron-up", None),
+        (
+            PlacementSide::Left,
+            "chevron-right",
+            Some(Property::InsetRight),
+        ),
+        (
+            PlacementSide::Right,
+            "chevron-left",
+            Some(Property::InsetLeft),
+        ),
+    ] {
+        let fixture = mount(TooltipOptions::default().side(side));
+        assert_eq!(
+            overlay_attr(&fixture.runtime, "collision").as_deref(),
+            Some("clamp")
+        );
+        let snapshot = fixture.runtime.presentation().expect("snapshot");
+        let arrow = snapshot
+            .elements()
+            .find(|element| element.tag() == "icon")
+            .unwrap_or_else(|| panic!("the {side:?} tooltip paints an arrow"));
+        assert_eq!(
+            arrow.attr("name").and_then(SnapshotAttr::as_text),
+            Some(name),
+            "{side:?} points at the anchor"
+        );
+        match inset {
+            Some(edge) => {
+                assert!(
+                    arrow
+                        .styles()
+                        .iter()
+                        .any(|declaration| declaration.property() == edge),
+                    "the {side:?} arrow sits on the physical anchor edge"
+                );
+                let panel = snapshot
+                    .elements()
+                    .find(|element| element.label() == Some("Saves the file"))
+                    .expect("the panel");
+                assert!(
+                    panel.styles().iter().any(|declaration| {
+                        declaration.property() == Property::Position
+                            && matches!(
+                                declaration.value(),
+                                StyleValue::Position(Position::Relative)
+                            )
+                    }),
+                    "the panel is the containing block for the absolute arrow"
+                );
+            }
+            None => {
+                assert!(
+                    arrow.styles().iter().any(|declaration| {
+                        declaration.property() == Property::AlignSelf
+                            && matches!(
+                                declaration.value(),
+                                StyleValue::AlignSelf(AlignSelf::Center)
+                            )
+                    }),
+                    "the vertical arrow centers above the content"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn the_hover_card_preset_also_paints_an_arrow() {
+    let fixture = mount(TooltipOptions::hover_card());
+    let snapshot = fixture.runtime.presentation().expect("snapshot");
+    assert!(snapshot.elements().any(|element| {
+        element.tag() == "icon"
+            && element.attr("name").and_then(SnapshotAttr::as_text) == Some("chevron-down")
+    }));
 }
 
 #[test]

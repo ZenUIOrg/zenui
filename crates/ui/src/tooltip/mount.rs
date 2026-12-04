@@ -22,7 +22,7 @@ use zenui_runtime::{
     Children, ChildrenFactory, FocusEvent, KeyEvent, MountPlan, MountResult, PointerEvent, Read,
     element_ref, mount_cx,
 };
-use zenui_style::vocabulary::{AttrKey, Role};
+use zenui_style::vocabulary::{AttrKey, CollisionPolicy, Role};
 use zenui_style::{StyleDeclaration, parse_class_literal};
 use zenui_view::{
     AnchorLostEvent, AnchorVisibilityEvent, BlurEvent, PlanNode, WindowClosedEvent,
@@ -33,16 +33,22 @@ use zenui_view::{
 };
 
 use super::TooltipController;
+use crate::overlay_arrow::{arrow_node, uses_absolute_placement};
 
 const TRIGGER_CLASSES: &str = "rounded-sm focus-visible:ring";
 const PANEL_CLASSES: &str =
     "flex-col gap-1 bg-surface text-default border border-default rounded-md shadow-md px-3 py-2";
+// 左右放置的箭头绝对定位在物理边，面板因此建立包含块并为箭头预留顶部
+// 内边距；上下放置的箭头是内容前的居中子节点，不需要额外内边距。
+const PANEL_ARROW_CLASSES: &str = "relative flex-col gap-1 bg-surface text-default border border-default rounded-md shadow-md px-3 py-2 pt-8";
 const OVERLAY_CLASSES: &str = "z-overlay transition-fast";
 // 两个方向都不声明动画时根不携带过渡，场景直接呈现最终状态。
 const OVERLAY_STILL_CLASSES: &str = "z-overlay transition-none";
 
 static TRIGGER_STYLES: LazyLock<Vec<StyleDeclaration>> = LazyLock::new(|| parsed(TRIGGER_CLASSES));
 static PANEL_STYLES: LazyLock<Vec<StyleDeclaration>> = LazyLock::new(|| parsed(PANEL_CLASSES));
+static PANEL_ARROW_STYLES: LazyLock<Vec<StyleDeclaration>> =
+    LazyLock::new(|| parsed(PANEL_ARROW_CLASSES));
 static OVERLAY_STYLES: LazyLock<Vec<StyleDeclaration>> = LazyLock::new(|| parsed(OVERLAY_CLASSES));
 static OVERLAY_STILL_STYLES: LazyLock<Vec<StyleDeclaration>> =
     LazyLock::new(|| parsed(OVERLAY_STILL_CLASSES));
@@ -176,7 +182,7 @@ fn mount_tooltip(controller: &TooltipController, spec: TooltipSpec) -> MountResu
         content_ref,
         disabled,
     );
-    let panel = build_panel(controller, label, content_ref, closed, children);
+    let panel = build_panel(controller, &options, label, content_ref, closed, children);
     let overlay = build_overlay(controller, &options, trigger_ref, open, panel);
     Ok(MountPlan::new(vec![trigger_node, overlay]))
 }
@@ -249,6 +255,7 @@ fn build_trigger(
 
 fn build_panel(
     controller: &TooltipController,
+    options: &super::TooltipOptions,
     label: String,
     content_ref: zenui_runtime::ElementRef,
     closed: Read<bool>,
@@ -299,13 +306,23 @@ fn build_panel(
             }
         }),
     ];
+    let mut panel_children = Vec::new();
+    if options.has_arrow() {
+        panel_children.push(arrow_node(options.side_value()));
+    }
+    panel_children.push(child(children));
+    let panel_styles = if options.has_arrow() && uses_absolute_placement(options.side_value()) {
+        PANEL_ARROW_STYLES.as_slice()
+    } else {
+        PANEL_STYLES.as_slice()
+    };
     styled_element_with_ref(
         "view",
         content_ref,
         attrs,
-        PANEL_STYLES.as_slice(),
+        panel_styles,
         Vec::new(),
-        vec![child(children)],
+        panel_children,
     )
 }
 
@@ -316,6 +333,13 @@ fn build_overlay(
     open: Read<bool>,
     panel: PlanNode,
 ) -> PlanNode {
+    // 箭头不读取已解析的翻转结果；声明箭头时固定 clamp，让请求边保持稳定，
+    // 箭头因此总贴解析后的锚点侧。关闭箭头才使用配置的碰撞策略。
+    let collision = if options.has_arrow() {
+        CollisionPolicy::Clamp
+    } else {
+        options.collision_value()
+    };
     let attrs = vec![
         keyed_attr("open", AttrKey::Open, open),
         keyed_attr("side", AttrKey::Side, options.side_value().name()),
@@ -325,11 +349,7 @@ fn build_overlay(
             AttrKey::Offset,
             Read::Static(format!("{}", options.offset_value())),
         ),
-        keyed_attr(
-            "collision",
-            AttrKey::Collision,
-            options.collision_value().name(),
-        ),
+        keyed_attr("collision", AttrKey::Collision, collision.name()),
         semantic_relation(AttrKey::Anchor, trigger_ref),
         // 锚点事实槽挂在始终挂载的轻量 overlay 根上；关闭与等待打开时都要
         // 能收到几何事实并取消延迟。
