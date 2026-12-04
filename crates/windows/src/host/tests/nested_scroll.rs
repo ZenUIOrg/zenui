@@ -1403,3 +1403,66 @@ fn reference_scroll_commands_clamp_and_apply_on_the_host() {
         "the host clamps the lower bound"
     );
 }
+
+/// 内容先不足视口、点击后增长到溢出；容器必须随之开始发布 ScrollPattern。
+#[component]
+fn GrowingScrollHost() -> MountResult<MountPlan> {
+    let tall = signal(false);
+    view! {
+        <view>
+            <button aria:label="Grow" on:click={move || tall.set(true)}>"Grow"</button>
+            <view
+                aria:label="viewport"
+                class="absolute left-0 top-0 overflow-y-auto"
+                style:width={once(px(160.0))}
+                style:height={once(px(120.0))}
+            >
+                <view
+                    aria:label="content"
+                    class="absolute left-0 top-0"
+                    style:width={once(px(120.0))}
+                    style:height={memo(move || if tall.get() { px(400.0) } else { px(40.0) })}
+                />
+            </view>
+        </view>
+    }
+}
+
+fn growing_host() -> Host {
+    let mut runtime = Runtime::new();
+    runtime
+        .declare_windows(|catalog| {
+            catalog.window(WindowSpec::new(MAIN).primary().sized(320, 240), |_| {
+                view! { <GrowingScrollHost /> }
+            })?;
+            Ok(())
+        })
+        .expect("declare the growing scroll window");
+    let mut host = Host::open(runtime, HostConfig::hidden()).expect("open the growing host");
+    host.render().expect("render the growing scene");
+    host
+}
+
+#[test]
+fn a_container_publishes_scroll_once_its_content_outgrows_the_viewport() {
+    let mut host = growing_host();
+    let root = root_fragment(&mut host);
+    let viewport = provider_named(&root, "viewport");
+    assert!(
+        unsafe { viewport.GetPatternProvider(UIA_ScrollPatternId) }.is_err(),
+        "content that fits the viewport exposes no scroll pattern"
+    );
+
+    click_label_in(&mut host, MAIN, "Grow");
+    host.render().expect("render after the content grew");
+
+    let root = root_fragment(&mut host);
+    let viewport = provider_named(&root, "viewport");
+    let scroll: IScrollProvider = pattern(&viewport, UIA_ScrollPatternId);
+    assert!(
+        unsafe { scroll.VerticallyScrollable() }
+            .expect("vertical")
+            .as_bool(),
+        "the grown container reports vertical scrollability"
+    );
+}

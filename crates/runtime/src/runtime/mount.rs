@@ -1322,9 +1322,11 @@ impl Runtime {
                     } else {
                         None
                     };
+                    let submit = intrinsic == Some(Intrinsic::Button)
+                        && declares_submit("button", state.mounted_attr_text(tree, &attrs, "type"));
                     let semantics = SnapshotSemantics::new(
                         inherent_focusable(state, intrinsic, &events),
-                        actions_for_events(state, &events),
+                        actions_for_events(state, &events, submit),
                     );
                     let aux = state.nodes.reserve_element_aux(AuxSeed {
                         attrs,

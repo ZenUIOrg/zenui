@@ -969,6 +969,49 @@ fn invoke_and_toggle_patterns_enqueue_one_command_each_in_order() {
 }
 
 #[test]
+fn a_submit_button_publishes_invoke_and_submits_the_form() {
+    let submits = leak(AtomicUsize::new(0));
+    let mut runtime = Runtime::new();
+    runtime
+        .declare_windows(move |catalog| {
+            catalog.window(WindowSpec::new(MAIN).primary().sized(320, 240), move |_| {
+                view! {
+                    <form
+                        aria:label="Form"
+                        on:submit={move |_event: &mut SubmitEvent| {
+                            submits.fetch_add(1, Ordering::SeqCst);
+                        }}
+                    >
+                        <button aria:label="Save" type="submit">"Save"</button>
+                    </form>
+                }
+            })?;
+            Ok(())
+        })
+        .expect("declare the submit window");
+    let mut host = Host::open(runtime, HostConfig::hidden()).expect("open the submit host");
+    host.render().expect("render");
+
+    let root = root_fragment(&mut host);
+    let save = provider_named(&root, "Save");
+    // 提交按钮没有 click 处理器，内建默认仍然激活它；provider 因此发布
+    // Invoke，辅助技术才能提交表单。
+    let invoke: IInvokeProvider = pattern(&save, UIA_InvokePatternId);
+    unsafe { invoke.Invoke() }.expect("queue invoke");
+    assert_eq!(
+        submits.load(Ordering::SeqCst),
+        0,
+        "provider calls only enqueue"
+    );
+    host.pump().expect("drain the queued action");
+    assert_eq!(
+        submits.load(Ordering::SeqCst),
+        1,
+        "invoking a submit button submits the form once"
+    );
+}
+
+#[test]
 fn a_mixed_toggle_reports_indeterminate_and_proposes_on() {
     let (mut host, probe) = open_uia_probe();
     let root = root_fragment(&mut host);
