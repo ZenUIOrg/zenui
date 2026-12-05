@@ -200,7 +200,7 @@ fn line_clamp_limits_visible_baselines_to_the_declared_count() {
                 StyleDeclaration::new(
                     Property::LineClamp,
                     StyleValue::LineClamp(lines),
-                    Condition::Base,
+                    Condition::BASE,
                 ),
                 width(90.0),
             ],

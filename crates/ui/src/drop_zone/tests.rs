@@ -227,7 +227,7 @@ fn an_all_rejected_drop_still_reports_once_to_the_application() {
 #[test]
 fn the_root_styles_carry_hover_and_drag_over_conditions() {
     let styles = super::render::root_styles();
-    for condition in [Condition::Hover, Condition::DragOver] {
+    for condition in [Condition::HOVER, Condition::DRAG_OVER] {
         assert!(
             styles.iter().any(|declaration| {
                 declaration.condition() == condition
@@ -237,7 +237,7 @@ fn the_root_styles_carry_hover_and_drag_over_conditions() {
         );
     }
     assert!(styles.iter().any(|declaration| {
-        declaration.condition() == Condition::DragOver
+        declaration.condition() == Condition::DRAG_OVER
             && declaration.property() == Property::BorderColor
     }));
 }

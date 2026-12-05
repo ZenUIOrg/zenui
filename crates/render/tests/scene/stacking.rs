@@ -211,9 +211,9 @@ fn a_state_variant_cannot_change_the_stacking_order() {
                 StyleDeclaration::new(
                     Property::Position,
                     StyleValue::Position(Position::Absolute),
-                    Condition::Base,
+                    Condition::BASE,
                 ),
-                StyleDeclaration::new(Property::ZIndex, StyleValue::ZIndex(30), Condition::Hover),
+                StyleDeclaration::new(Property::ZIndex, StyleValue::ZIndex(30), Condition::HOVER),
             ]),
             None,
             semantics("stateful z"),

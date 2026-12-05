@@ -68,8 +68,9 @@
 | [0064](0064-overlay-facts-and-lifecycle.md) | Overlay 事实交付与生命周期关闭 | accepted | 2026-12-04 | supersedes [0046](0046-element-references-and-component-capabilities.md) |
 | [0065](0065-element-ref-capability-surface.md) | ElementRef 能力面收口：移除 dismiss 与 set_timer | accepted | 2026-12-04 | supersedes [0046](0046-element-references-and-component-capabilities.md) |
 | [0066](0066-unstyled-primitives-and-part-model.md) | 原语去样式化与部件模型 | accepted | 2026-12-06 | supersedes [0056](0056-component-api-conventions.md) |
-| [0067](0067-bounded-relation-conditions-and-skin-as-data.md) | 有界关系条件与皮肤即数据 | accepted | 2026-12-06 | supersedes [0045](0045-design-tokens-and-theming.md) |
+| [0067](0067-bounded-relation-conditions-and-skin-as-data.md) | 有界关系条件与皮肤即数据 | superseded-in-part | 2026-12-06 | supersedes [0045](0045-design-tokens-and-theming.md); superseded by [0069](0069-condition-stacking.md) |
 | [0068](0068-shadcn-skin-crate-and-second-public-path.md) | zenui-shadcn 皮肤 crate 与第二条公共路径 | accepted | 2026-12-06 | - |
+| [0069](0069-condition-stacking.md) | 条件叠加表示与叠加 rank | accepted | 2026-12-06 | supersedes [0067](0067-bounded-relation-conditions-and-skin-as-data.md) |
 | 0023 | （未使用） | - | - | 编号保留，不复用 |
 | 0024 | （未使用） | - | - | 编号保留，不复用 |
 | 0025 | （未使用） | - | - | 编号保留，不复用 |

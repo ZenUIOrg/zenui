@@ -1,0 +1,7 @@
+error: unknown class condition `dark:pressed:bg-accent` at 0-based character offset 0 in the class string
+         dark:pressed:bg-accent
+         ^^^^^^^^^^^^^^^^^^^^^^
+ --> tests/compile_fail/unknown_stacked_layer.rs:4:57
+  |
+4 |     let _: MountResult<MountPlan> = view! { <view class="dark:pressed:bg-accent">"Bad"</view> };
+  |                                                         ^^^^^^^^^^^^^^^^^^^^^^^^

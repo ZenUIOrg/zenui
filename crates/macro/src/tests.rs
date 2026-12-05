@@ -409,10 +409,44 @@ fn outline_and_ring_classes_lower_to_paint_declarations() {
         "ColorToken :: Ring",
         "OutlineOffset",
         "OutlineRadius",
-        "Condition :: FocusVisible",
+        "Condition :: single",
+        "Layer :: FocusVisible",
     ] {
         assert!(tokens.contains(expected), "missing {expected}: {tokens}");
     }
+}
+
+#[test]
+fn stacked_classes_lower_to_an_ordered_layer_list() {
+    let expanded =
+        expand(quote! { <view class="dark:hover:bg-accent" /> }).expect("stacked conditions lower");
+    let tokens = expanded.to_string();
+    assert!(
+        tokens.contains("Condition :: from_layers ([:: zenui :: style :: Layer :: Dark , :: zenui :: style :: Layer :: Hover])"),
+        "{tokens}"
+    );
+}
+
+#[test]
+fn data_attribute_conditions_lower_to_typed_keys() {
+    let expanded = expand(quote! { <view class="data-[size=lg]:w-4" /> })
+        .expect("data attribute conditions lower");
+    let tokens = expanded.to_string();
+    for expected in [
+        "Layer :: Attr",
+        "DataKey :: Size",
+        "value : :: core :: option :: Option :: Some (\"lg\")",
+    ] {
+        assert!(tokens.contains(expected), "missing {expected}: {tokens}");
+    }
+}
+
+#[test]
+fn colons_inside_brackets_do_not_stack() {
+    let error = expand(quote! { <view class="data-[size=sm]:[--card-spacing:--spacing(3)]" /> })
+        .expect_err("arbitrary values are not in the vocabulary yet");
+    let message = error.to_string();
+    assert!(message.contains("unknown class token"), "{message}");
 }
 
 #[test]
@@ -644,7 +678,7 @@ fn data_conditions_lower_to_typed_data_keys() {
     let expanded = expand(quote! { <view class="data-[size=lg]:w-4 data-slot:w-2" /> })
         .expect("data conditions expand");
     let tokens = expanded.to_string();
-    assert!(tokens.contains("Condition :: Attr"), "{tokens}");
+    assert!(tokens.contains("Layer :: Attr"), "{tokens}");
     assert!(tokens.contains("DataKey :: Size"), "{tokens}");
     assert!(tokens.contains("DataKey :: Slot"), "{tokens}");
     assert!(tokens.contains("Some (\"lg\")"), "{tokens}");

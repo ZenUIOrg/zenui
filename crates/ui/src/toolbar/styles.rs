@@ -61,7 +61,7 @@ mod tests {
             for declaration in styles {
                 assert_eq!(
                     declaration.condition(),
-                    Condition::Base,
+                    Condition::BASE,
                     "container styles do not depend on interaction state"
                 );
                 if let zenui_style::StyleValue::Color(color) = declaration.value() {

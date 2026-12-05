@@ -105,7 +105,7 @@ mod tests {
     use crate::{Condition, Property, StyleValue};
 
     fn declaration(property: Property) -> StyleDeclaration {
-        StyleDeclaration::new(property, StyleValue::Opacity(50), Condition::Base)
+        StyleDeclaration::new(property, StyleValue::Opacity(50), Condition::BASE)
     }
 
     #[test]
@@ -113,7 +113,7 @@ mod tests {
         static RECIPE: &[StyleDeclaration] = &[StyleDeclaration::new(
             Property::Opacity,
             StyleValue::Opacity(100),
-            Condition::Base,
+            Condition::BASE,
         )];
         let list = StyleList::from_static(RECIPE);
         assert!(matches!(list, StyleList::Static(_)));

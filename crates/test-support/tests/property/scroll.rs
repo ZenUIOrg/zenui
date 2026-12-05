@@ -46,7 +46,7 @@ fn overflow_name(overflow: Overflow) -> &'static str {
 
 /// 一条溢出声明；用例直接按类型化取值构造，不经过 class 字面量。
 fn overflow_style(property: zenui_style::Property, overflow: Overflow) -> StyleDeclaration {
-    StyleDeclaration::new(property, StyleValue::Overflow(overflow), Condition::Base)
+    StyleDeclaration::new(property, StyleValue::Overflow(overflow), Condition::BASE)
 }
 
 fn overflow_from_name(name: &str) -> Result<Overflow, String> {

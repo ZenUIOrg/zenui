@@ -12,9 +12,10 @@ use crate::token::{
 use crate::vocabulary::DataKey;
 use crate::{
     AlignSelf, AspectRatio, BorderStyle, Breakpoint, Color, Condition, ContainerType, Cursor,
-    Display, GridAutoFlow, GridSpan, GridTemplate, GridTrack, ImageAlignX, ImageAlignY,
-    LoopAnimation, ObjectFit, Overflow, OverflowWrap, Position, Property, StyleDeclaration,
-    StyleValue, TextAlign, TextDecoration, TextOverflow, TextWrapMode, Transition, WordBreak,
+    Display, GridAutoFlow, GridSpan, GridTemplate, GridTrack, ImageAlignX, ImageAlignY, Layer,
+    LoopAnimation, MAX_LAYERS, ObjectFit, Overflow, OverflowWrap, Position, Property,
+    StyleDeclaration, StyleValue, TextAlign, TextDecoration, TextOverflow, TextWrapMode,
+    Transition, WordBreak,
 };
 
 /// 一个无法解析的 class token。`offset` 是 token 在字面量中的字符偏移。
@@ -51,7 +52,8 @@ impl ClassError {
 /// # Errors
 ///
 /// 返回字面量中的全部坏 token；顺序与它们在字面量中出现的顺序一致。
-/// 未登记或复合条件，以及状态变体里的非绘制属性都是错误。
+/// 未登记的条件、超过 [`MAX_LAYERS`] 的叠加，以及状态变体里的非绘制属性
+/// 都是错误。
 pub fn parse_class_literal(text: &'static str) -> Result<Vec<StyleDeclaration>, Vec<ClassError>> {
     let mut declarations = Vec::new();
     let mut errors = Vec::new();
@@ -74,7 +76,7 @@ pub fn parse_class_literal(text: &'static str) -> Result<Vec<StyleDeclaration>, 
             Ok(parsed)
                 if parsed.iter().any(|declaration| {
                     declaration.property() == Property::Container
-                        && declaration.condition() != Condition::Base
+                        && !declaration.condition().is_base()
                 }) =>
             {
                 error("the container class is declared unconditionally");
@@ -857,47 +859,81 @@ fn border_side(token: &str) -> Result<Option<(Property, BorderWidthToken)>, &'st
     Ok(Some((property, width)))
 }
 
-/// 把 `[condition:]utility` 拆成条件与 utility。
+/// 把 `[<条件>:]*utility` 拆成条件与 utility。
+///
+/// 切分只看括号外的冒号：`data-[size=sm]:[--card-spacing:--spacing(3)]` 的
+/// 第二个冒号在方括号内，不算叠加。条件按书写顺序叠成 [`Condition`]，每一层
+/// 取自封闭词表；层数超过 [`MAX_LAYERS`] 是展开期错误。
+fn split_condition(token: &'static str) -> Result<(Condition, &'static str), &'static str> {
+    let mut boundaries = Vec::new();
+    let mut depth = 0usize;
+    for (index, byte) in token.bytes().enumerate() {
+        match byte {
+            b'[' | b'(' => depth += 1,
+            b']' | b')' => {
+                depth = depth
+                    .checked_sub(1)
+                    .ok_or("unbalanced brackets in class token")?;
+            }
+            b':' if depth == 0 => boundaries.push(index),
+            _ => {}
+        }
+    }
+    if depth != 0 {
+        return Err("unbalanced brackets in class token");
+    }
+    if boundaries.is_empty() {
+        return Ok((Condition::BASE, token));
+    }
+    let mut layers = [Layer::Dark; MAX_LAYERS];
+    let mut count = 0;
+    let mut start = 0;
+    for boundary in boundaries {
+        if count == MAX_LAYERS {
+            return Err("too many stacked conditions");
+        }
+        layers[count] = layer_from_name(&token[start..boundary])?;
+        count += 1;
+        start = boundary + 1;
+    }
+    let condition = Condition::from_slice(&layers[..count]).ok_or("too many stacked conditions")?;
+    Ok((condition, &token[start..]))
+}
+
+/// 一层条件的写法。
 ///
 /// 尺寸条件的写法：`sm:`/`md:`/`lg:`/`xl:` 是视口最小宽度；`h-sm:` 等是
 /// 视口最小高度；`@sm:` 等是最近的 `container` 祖先宽度；`@h-sm:` 等是
-/// 最近的 `container-size` 祖先高度。前缀与 utility 之间只允许一个冒号，
-/// 复合条件（如 `hover:sm:`）是展开期错误。
-fn split_condition(token: &'static str) -> Result<(Condition, &'static str), &'static str> {
-    let Some((condition, utility)) = token.split_once(':') else {
-        return Ok((Condition::Base, token));
-    };
-    if utility.contains(':') {
-        return Err("compound class conditions are not supported");
-    }
-    let condition = match condition {
-        "hover" => Condition::Hover,
-        "focus" => Condition::Focus,
-        "focus-visible" => Condition::FocusVisible,
-        "active" => Condition::Active,
-        "disabled" => Condition::Disabled,
-        "checked" => Condition::Checked,
-        "aria-pressed" => Condition::AriaPressed,
-        "dark" => Condition::Dark,
-        "drag-over" => Condition::DragOver,
-        "selected" => Condition::Selected,
-        "open" => Condition::Open,
-        "highlighted" => Condition::Highlighted,
-        "placeholder" => Condition::Placeholder,
-        "read-only" => Condition::ReadOnly,
-        "indeterminate" => Condition::Indeterminate,
-        "invalid" => Condition::Invalid,
+/// 最近的 `container-size` 祖先高度。
+fn layer_from_name(name: &'static str) -> Result<Layer, &'static str> {
+    let layer = match name {
+        "hover" => Layer::Hover,
+        "focus" => Layer::Focus,
+        "focus-visible" => Layer::FocusVisible,
+        "active" => Layer::Active,
+        "disabled" => Layer::Disabled,
+        "checked" => Layer::Checked,
+        "aria-pressed" => Layer::AriaPressed,
+        "dark" => Layer::Dark,
+        "drag-over" => Layer::DragOver,
+        "selected" => Layer::Selected,
+        "open" => Layer::Open,
+        "highlighted" => Layer::Highlighted,
+        "placeholder" => Layer::Placeholder,
+        "read-only" => Layer::ReadOnly,
+        "indeterminate" => Layer::Indeterminate,
+        "invalid" => Layer::Invalid,
         _ => {
-            if let Some(condition) = data_condition(condition)? {
-                condition
-            } else if let Some(condition) = size_condition(condition) {
-                condition
+            if let Some(layer) = data_condition(name)? {
+                layer
+            } else if let Some(layer) = size_condition(name) {
+                layer
             } else {
                 return Err("unknown class condition");
             }
         }
     };
-    Ok((condition, utility))
+    Ok(layer)
 }
 
 /// 解析 `data-*` 条件前缀；不是 data 前缀时返回 `Ok(None)`。
@@ -905,7 +941,7 @@ fn split_condition(token: &'static str) -> Result<(Condition, &'static str), &'s
 /// 三种写法：`data-<键>`、`data-[<键>]` 与 `data-[<键>=<值>]`。类型化状态
 /// 键（open、checked、selected…）映射到状态条件，其余键查封闭的
 /// [`DataKey`] 词表。
-fn data_condition(name: &'static str) -> Result<Option<Condition>, &'static str> {
+fn data_condition(name: &'static str) -> Result<Option<Layer>, &'static str> {
     let Some(rest) = name.strip_prefix("data-") else {
         return Ok(None);
     };
@@ -922,58 +958,58 @@ fn data_condition(name: &'static str) -> Result<Option<Condition>, &'static str>
     if key.is_empty() {
         return Err("data conditions need a key");
     }
-    if let Some(condition) = state_data_condition(key, value)? {
-        return Ok(Some(condition));
+    if let Some(layer) = state_data_condition(key, value)? {
+        return Ok(Some(layer));
     }
     let attribute = format!("data-{key}");
     let key = DataKey::from_name(&attribute).map_err(|_| "unknown data attribute key")?;
-    Ok(Some(Condition::Attr { key, value }))
+    Ok(Some(Layer::Attr { key, value }))
 }
 
 /// 类型化状态键的条件映射；未登记的键返回 `Ok(None)`。
 ///
 /// 状态条件读已提交的类型化语义，不读属性文本，因此不接受值。
-fn state_data_condition(key: &str, value: Option<&str>) -> Result<Option<Condition>, &'static str> {
+fn state_data_condition(key: &str, value: Option<&str>) -> Result<Option<Layer>, &'static str> {
     if key == "state" {
         return Err(
             "state conditions read typed semantics; write data-open, data-checked or another typed state",
         );
     }
-    let condition = match key {
-        "open" | "expanded" => Some(Condition::Open),
-        "closed" => Some(Condition::Closed),
-        "checked" => Some(Condition::Checked),
-        "unchecked" => Some(Condition::Unchecked),
-        "indeterminate" => Some(Condition::Indeterminate),
-        "selected" => Some(Condition::Selected),
-        "highlighted" => Some(Condition::Highlighted),
-        "disabled" => Some(Condition::Disabled),
-        "invalid" => Some(Condition::Invalid),
-        "placeholder" => Some(Condition::Placeholder),
-        "read-only" => Some(Condition::ReadOnly),
-        "pressed" => Some(Condition::AriaPressed),
-        "focused" => Some(Condition::Focus),
-        "focus-visible" => Some(Condition::FocusVisible),
+    let layer = match key {
+        "open" | "expanded" => Some(Layer::Open),
+        "closed" => Some(Layer::Closed),
+        "checked" => Some(Layer::Checked),
+        "unchecked" => Some(Layer::Unchecked),
+        "indeterminate" => Some(Layer::Indeterminate),
+        "selected" => Some(Layer::Selected),
+        "highlighted" => Some(Layer::Highlighted),
+        "disabled" => Some(Layer::Disabled),
+        "invalid" => Some(Layer::Invalid),
+        "placeholder" => Some(Layer::Placeholder),
+        "read-only" => Some(Layer::ReadOnly),
+        "pressed" => Some(Layer::AriaPressed),
+        "focused" => Some(Layer::Focus),
+        "focus-visible" => Some(Layer::FocusVisible),
         _ => None,
     };
-    if condition.is_some() && value.is_some() {
+    if layer.is_some() && value.is_some() {
         return Err("state conditions read typed semantics and take no value");
     }
-    Ok(condition)
+    Ok(layer)
 }
 
 /// 解析视口与 container 尺寸条件前缀；不是尺寸前缀时返回 `None`。
-fn size_condition(token: &str) -> Option<Condition> {
+fn size_condition(token: &str) -> Option<Layer> {
     if let Some(step) = token.strip_prefix("@h-") {
-        return Breakpoint::from_name(step).map(Condition::ContainerHeight);
+        return Breakpoint::from_name(step).map(Layer::ContainerHeight);
     }
     if let Some(step) = token.strip_prefix('@') {
-        return Breakpoint::from_name(step).map(Condition::ContainerWidth);
+        return Breakpoint::from_name(step).map(Layer::ContainerWidth);
     }
     if let Some(step) = token.strip_prefix("h-") {
-        return Breakpoint::from_name(step).map(Condition::ViewportHeight);
+        return Breakpoint::from_name(step).map(Layer::ViewportHeight);
     }
-    Breakpoint::from_name(token).map(Condition::ViewportWidth)
+    Breakpoint::from_name(token).map(Layer::ViewportWidth)
 }
 
 /// 解析 `<前缀><步长>`；步长在 token 刻度里查找。不是该前缀时返回 `Ok(None)`。

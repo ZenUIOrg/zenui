@@ -19,7 +19,7 @@ fn base_background(styles: &[zenui_style::StyleDeclaration]) -> Option<ColorToke
         .iter()
         .find(|declaration| {
             declaration.property() == Property::Background
-                && declaration.condition() == Condition::Base
+                && declaration.condition() == Condition::BASE
         })
         .and_then(|declaration| match declaration.value() {
             StyleValue::Token(TokenId::Color(token)) => Some(token),
@@ -29,7 +29,7 @@ fn base_background(styles: &[zenui_style::StyleDeclaration]) -> Option<ColorToke
 
 fn has_pressed_background(styles: &[zenui_style::StyleDeclaration]) -> bool {
     styles.iter().any(|declaration| {
-        declaration.condition() == Condition::AriaPressed
+        declaration.condition() == Condition::ARIA_PRESSED
             && declaration.property() == Property::Background
             && declaration.value() == StyleValue::Token(TokenId::Color(ColorToken::Primary))
     })
@@ -37,14 +37,14 @@ fn has_pressed_background(styles: &[zenui_style::StyleDeclaration]) -> bool {
 
 fn has_focus_ring(styles: &[zenui_style::StyleDeclaration]) -> bool {
     styles.iter().any(|declaration| {
-        declaration.condition() == Condition::FocusVisible
+        declaration.condition() == Condition::FOCUS_VISIBLE
             && declaration.property() == Property::OutlineWidth
     })
 }
 
 fn has_disabled_paint(styles: &[zenui_style::StyleDeclaration]) -> bool {
     styles.iter().any(|declaration| {
-        declaration.condition() == Condition::Disabled
+        declaration.condition() == Condition::DISABLED
             && declaration.property() == Property::Opacity
     })
 }
@@ -102,7 +102,7 @@ fn link_styles_stay_paint_only_under_state_variants() {
     assert!(
         styles.iter().any(|declaration| {
             declaration.property() == Property::TextDecoration
-                && declaration.condition() == Condition::Base
+                && declaration.condition() == Condition::BASE
         }),
         "links are underlined by default"
     );

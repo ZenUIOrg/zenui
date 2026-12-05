@@ -1160,7 +1160,7 @@ fn element_clips_vertically(state: &State, element: usize) -> bool {
     let mut overflow_x = zenui_style::Overflow::Visible;
     let mut overflow_y = zenui_style::Overflow::Visible;
     for declaration in state.element_class_styles(element) {
-        if declaration.condition() != zenui_style::Condition::Base {
+        if declaration.condition() != zenui_style::Condition::BASE {
             continue;
         }
         let zenui_style::StyleValue::Overflow(value) = declaration.value() else {

@@ -71,19 +71,19 @@ mod tests {
     fn tab_paints_selected_focus_and_disabled_from_tokens() {
         let styles = tab_styles();
         assert!(
-            has_state_paint(styles, Condition::Selected),
+            has_state_paint(styles, Condition::SELECTED),
             "the selected tab paints its background from the control token"
         );
         assert!(
             styles.iter().any(|declaration| {
-                declaration.condition() == Condition::FocusVisible
+                declaration.condition() == Condition::FOCUS_VISIBLE
                     && declaration.property() == Property::OutlineWidth
             }),
             "keyboard focus keeps the ring"
         );
         assert!(
             styles.iter().any(|declaration| {
-                declaration.condition() == Condition::Disabled
+                declaration.condition() == Condition::DISABLED
                     && declaration.property() == Property::Opacity
             }),
             "disabled tabs lower opacity instead of removing layout"
@@ -121,7 +121,7 @@ mod tests {
             for declaration in styles {
                 assert_eq!(
                     declaration.condition(),
-                    Condition::Base,
+                    Condition::BASE,
                     "container styles do not depend on interaction state"
                 );
             }

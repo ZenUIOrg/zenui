@@ -78,7 +78,7 @@ mod tests {
         }
         assert!(
             control_styles().iter().any(|declaration| {
-                declaration.condition() == Condition::FocusVisible
+                declaration.condition() == Condition::FOCUS_VISIBLE
                     && declaration.property() == Property::OutlineWidth
             }),
             "keyboard focus keeps the ring"
@@ -94,7 +94,7 @@ mod tests {
                     declaration.property().is_paint(),
                     "the disabled label only lowers opacity"
                 );
-                assert_eq!(declaration.condition(), Condition::Disabled);
+                assert_eq!(declaration.condition(), Condition::DISABLED);
             }
         }
     }

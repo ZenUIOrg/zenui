@@ -58,7 +58,7 @@ mod tests {
         let styles = header_styles();
         assert!(
             styles.iter().any(|declaration| {
-                declaration.condition() == Condition::Open
+                declaration.condition() == Condition::OPEN
                     && declaration.property() == Property::Background
                     && matches!(
                         declaration.value(),
@@ -72,7 +72,7 @@ mod tests {
         assert!(
             styles.iter().any(|declaration| {
                 declaration.property() == Property::Transition
-                    && declaration.condition() == Condition::Base
+                    && declaration.condition() == Condition::BASE
             }),
             "state paint goes through the motion duration tokens"
         );

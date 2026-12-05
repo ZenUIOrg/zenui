@@ -997,33 +997,33 @@ fn class_literals_become_typed_declarations() {
             StyleDeclaration::new(
                 Property::PaddingLeft,
                 StyleValue::Token(TokenId::Spacing(SpacingToken::Step3)),
-                Condition::Base,
+                Condition::BASE,
             ),
             StyleDeclaration::new(
                 Property::PaddingRight,
                 StyleValue::Token(TokenId::Spacing(SpacingToken::Step3)),
-                Condition::Base,
+                Condition::BASE,
             ),
             StyleDeclaration::new(
                 Property::PaddingTop,
                 StyleValue::Token(TokenId::Spacing(SpacingToken::Step2)),
-                Condition::Base,
+                Condition::BASE,
             ),
             StyleDeclaration::new(
                 Property::PaddingBottom,
                 StyleValue::Token(TokenId::Spacing(SpacingToken::Step2)),
-                Condition::Base,
+                Condition::BASE,
             ),
-            StyleDeclaration::new(Property::FlexDirection, StyleValue::Row, Condition::Base),
+            StyleDeclaration::new(Property::FlexDirection, StyleValue::Row, Condition::BASE),
             StyleDeclaration::new(
                 Property::Background,
                 StyleValue::Token(TokenId::Color(ColorToken::Primary)),
-                Condition::Base,
+                Condition::BASE,
             ),
             StyleDeclaration::new(
                 Property::Radius,
                 StyleValue::Token(TokenId::Radius(RadiusToken::Medium)),
-                Condition::Base,
+                Condition::BASE,
             ),
         ]
     );
@@ -1048,7 +1048,7 @@ fn layout_class_literals_become_typed_declarations() {
 
     let snapshot = app.presentation().expect("snapshot");
     let element = snapshot.find_label("positioned").expect("positioned view");
-    let declaration = |property, value| StyleDeclaration::new(property, value, Condition::Base);
+    let declaration = |property, value| StyleDeclaration::new(property, value, Condition::BASE);
     assert_eq!(
         element.styles(),
         &[

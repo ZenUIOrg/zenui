@@ -1,7 +1,8 @@
 ---
-status: accepted
+status: superseded-in-part
 date: 2026-12-06
 supersedes: [0045]
+superseded_by: [0069]
 ---
 
 # 有界关系条件与皮肤即数据

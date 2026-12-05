@@ -99,11 +99,7 @@ mod tests {
             assert_eq!(orientation.as_str(), text);
             assert!(
                 separator_recipe(orientation).iter().any(|declaration| {
-                    declaration.condition()
-                        == Condition::Attr {
-                            key: DataKey::Orientation,
-                            value: Some(text),
-                        }
+                    declaration.condition() == Condition::attr(DataKey::Orientation, Some(text))
                 }),
                 "{orientation:?} 的变体 class 按 data-orientation 条件分支"
             );
@@ -115,13 +111,10 @@ mod tests {
         let recipe = separator_recipe(SeparatorOrientation::Vertical);
         let declarations = recipe.as_slice();
         assert_eq!(declarations[0].property(), Property::FlexShrink);
-        assert_eq!(declarations[0].condition(), Condition::Base);
+        assert_eq!(declarations[0].condition(), Condition::BASE);
         assert_eq!(
             declarations[1].condition(),
-            Condition::Attr {
-                key: DataKey::Orientation,
-                value: Some("vertical"),
-            },
+            Condition::attr(DataKey::Orientation, Some("vertical")),
             "变体声明在基础声明之后"
         );
     }
