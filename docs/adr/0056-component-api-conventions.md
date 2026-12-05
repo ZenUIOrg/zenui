@@ -1,6 +1,7 @@
 ---
-status: accepted
+status: superseded-in-part
 date: 2026-12-01
+superseded_by: [0066]
 ---
 
 # 组件 API 约定
