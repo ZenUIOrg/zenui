@@ -12,7 +12,7 @@ use taffy::style::{
     Direction as TaffyDirection, GridTemplateComponent, GridTemplateRepetition,
     LengthPercentageAuto, RepetitionCount,
 };
-use zenui_presentation::{NodeId, SnapshotElement};
+use zenui_presentation::{NodeId, SnapshotAttr, SnapshotElement};
 use zenui_style::theme::Theme;
 use zenui_style::token::{CubicBezier, LineHeight, RadiusValue, TokenId, TokenValue};
 use zenui_style::{
@@ -644,7 +644,16 @@ pub(super) struct ElementState {
 
 impl ElementState {
     /// 条件是否成立。尺寸条件读取主题里的断点阈值；缺失 token 是显式错误。
-    fn active(self, condition: Condition, theme: &Theme, node: NodeId) -> Result<bool, SceneError> {
+    ///
+    /// 数据属性条件读元素已提交的 `data-*` 属性：`data-[<键>]` 命中属性存在，
+    /// `data-[<键>=<值>]` 命中属性文本相等。
+    fn active(
+        self,
+        condition: Condition,
+        theme: &Theme,
+        node: NodeId,
+        attrs: &[SnapshotAttr],
+    ) -> Result<bool, SceneError> {
         let at_least = |value: f32, breakpoint: Breakpoint| -> Result<bool, SceneError> {
             let token = TokenId::Breakpoint(breakpoint.token());
             let threshold = match theme
@@ -686,6 +695,12 @@ impl ElementState {
                 Some(height) => at_least(height, breakpoint)?,
                 None => false,
             },
+            Condition::Attr { key, value } => attrs.iter().any(|attr| {
+                attr.name() == key.name()
+                    && value.is_none_or(|expected| attr.as_text() == Some(expected))
+            }),
+            Condition::Closed => !self.open,
+            Condition::Unchecked => !self.checked && !self.indeterminate,
         };
         Ok(active)
     }
@@ -696,10 +711,12 @@ impl ElementState {
 /// 高 rank 的条件胜出；相同 rank 时后出现的声明覆盖先出现的。class 的 token
 /// 引用与 inline [`Color::Token`] 都在这里按 `theme` 解析；主题缺少 token 是
 /// 显式错误，不回退默认值。
+#[allow(clippy::too_many_arguments)]
 pub(super) fn resolve_style(
     mut style: Style,
     node: NodeId,
     declarations: &[StyleDeclaration],
+    attrs: &[SnapshotAttr],
     state: ElementState,
     theme: &Theme,
     text_scale_percent: u16,
@@ -734,7 +751,7 @@ pub(super) fn resolve_style(
                 value: declaration.value(),
             });
         }
-        if !state.active(condition, theme, node)? {
+        if !state.active(condition, theme, node, attrs)? {
             continue;
         }
         let origin = declaration.origin();
@@ -917,16 +934,27 @@ fn resolve_color_token(
     theme: &Theme,
     node: NodeId,
 ) -> Result<StyleValue, SceneError> {
-    let StyleValue::Color(Color::Token(token)) = value else {
-        return Ok(value);
+    let (token, alpha) = match value {
+        StyleValue::Color(Color::Token(token)) => (token, None),
+        StyleValue::Color(Color::TokenAlpha(token, percent)) => (token, Some(percent)),
+        _ => return Ok(value),
     };
-    let rgba = theme
+    let mut rgba = theme
         .color(token)
         .map_err(|missing| SceneError::MissingStyleToken {
             node,
             token: missing.token(),
         })?;
+    if let Some(percent) = alpha {
+        rgba[3] = scale_alpha(rgba[3], percent);
+    }
     Ok(StyleValue::Color(Color::Literal(rgba)))
+}
+
+/// 把主题给出的 alpha 通道按百分比缩放；四舍五入，百分比是 0–100。
+fn scale_alpha(alpha: u8, percent: u8) -> u8 {
+    let scaled = (u32::from(alpha) * u32::from(percent) + 50) / 100;
+    u8::try_from(scaled).unwrap_or(u8::MAX)
 }
 
 #[allow(clippy::too_many_arguments)]

@@ -26,7 +26,7 @@ fn node(slot: u32) -> NodeId {
     NodeId::mint(1, NodeRef::new(slot, 1).expect("a nonzero generation"))
 }
 
-fn classes(text: &str) -> Vec<StyleDeclaration> {
+fn classes(text: &'static str) -> Vec<StyleDeclaration> {
     parse_class_literal(text).unwrap_or_else(|errors| panic!("{text:?}: {errors:?}"))
 }
 
@@ -41,7 +41,7 @@ fn height(value: f32) -> StyleDeclaration {
 /// 一个 `view` 元素；class 声明在前，inline 声明在后。
 fn element(
     slot: u32,
-    class: &str,
+    class: &'static str,
     inline_styles: Vec<StyleDeclaration>,
     children: Vec<SnapshotNode>,
 ) -> SnapshotNode {
@@ -76,7 +76,7 @@ fn rect(scene: &Scene, slot: u32) -> Rect {
 /// 两个 32×16 方块；父级方向决定它们横排还是纵排。
 fn two_boxes(
     parent_slot: u32,
-    parent_class: &str,
+    parent_class: &'static str,
     parent_inline: Vec<StyleDeclaration>,
 ) -> SnapshotNode {
     element(

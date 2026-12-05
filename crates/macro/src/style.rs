@@ -20,8 +20,11 @@ pub(crate) fn lower_class(
     let Some(text) = literal_string(attribute) else {
         return Ok(quote_spanned! {expression.span()=> #expression });
     };
-    let declarations = zenui_style::parse_class_literal(&text)
-        .map_err(|errors| class_errors(expression.span(), &text, &errors))?;
+    // 宏在编译期驻留字面量：展开后的数据属性条件值是 `&'static str`，驻留量
+    // 等于被编译单元里的 class 字面量数，不进入产物运行时。
+    let text: &'static str = Box::leak(text.into_boxed_str());
+    let declarations = zenui_style::parse_class_literal(text)
+        .map_err(|errors| class_errors(expression.span(), text, &errors))?;
     let declarations = declarations
         .iter()
         .map(|declaration| declaration_tokens(declaration, root));
@@ -94,6 +97,13 @@ fn declaration_tokens(declaration: &StyleDeclaration, root: &syn::Path) -> Token
     }
 }
 
+fn data_key_tokens(key: zenui_style::vocabulary::DataKey, root: &syn::Path) -> TokenStream {
+    // DataKey 的派发 Debug 名就是变体名；重命名会让生成的代码引用不存在的
+    // 变体而在编译期失败。
+    let variant = format_ident!("{key:?}");
+    quote! { #root::style::vocabulary::DataKey::#variant }
+}
+
 fn condition_tokens(condition: Condition, root: &syn::Path) -> TokenStream {
     match condition {
         Condition::Base => quote! { #root::style::Condition::Base },
@@ -113,6 +123,19 @@ fn condition_tokens(condition: Condition, root: &syn::Path) -> TokenStream {
         Condition::ReadOnly => quote! { #root::style::Condition::ReadOnly },
         Condition::Indeterminate => quote! { #root::style::Condition::Indeterminate },
         Condition::Invalid => quote! { #root::style::Condition::Invalid },
+        Condition::Closed => quote! { #root::style::Condition::Closed },
+        Condition::Unchecked => quote! { #root::style::Condition::Unchecked },
+        Condition::Attr { key, value } => {
+            let key = data_key_tokens(key, root);
+            match value {
+                Some(value) => quote! {
+                    #root::style::Condition::Attr { key: #key, value: Some(#value) }
+                },
+                None => quote! {
+                    #root::style::Condition::Attr { key: #key, value: None }
+                },
+            }
+        }
         Condition::ViewportWidth(bp) => {
             let bp = breakpoint_tokens(bp);
             quote! { #root::style::Condition::ViewportWidth(#root::style::Breakpoint::#bp) }
@@ -574,6 +597,15 @@ fn color_tokens(color: zenui_style::Color, root: &syn::Path) -> TokenStream {
             let variant = format_ident!("{token:?}");
             quote! {
                 #root::style::Color::Token(#root::style::token::ColorToken::#variant)
+            }
+        }
+        zenui_style::Color::TokenAlpha(token, percent) => {
+            let variant = format_ident!("{token:?}");
+            quote! {
+                #root::style::Color::TokenAlpha(
+                    #root::style::token::ColorToken::#variant,
+                    #percent,
+                )
             }
         }
         zenui_style::Color::Literal(bytes) => {

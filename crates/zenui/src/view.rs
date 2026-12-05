@@ -14,12 +14,13 @@ pub use zenui_view::{
     KeyEvent, MountError, MountPlan, MountResult, MouseButton, PlanNode, Point, PointerButtons,
     PointerEvent, PointerEventKind, PointerInput, PointerType, Read, ReadFault, ReadValue, Rect,
     RowView, SemanticsValue, ShowPlan, StyleSlot, SubmitEvent, WheelDelta, WheelEvent, WheelInput,
-    WindowClosedEvent, WindowHiddenEvent, attr, child, component, element, element_with_ref,
-    for_each, for_each_windowed, for_source, intrinsic_element, intrinsic_element_with_ref,
-    intrinsic_styled_element, intrinsic_styled_element_with_ref, keyed_attr, semantic_label,
-    semantic_relation, semantic_role, semantic_state, semantic_text, show, style_background,
-    style_border_color, style_color, style_height, style_max_height, style_max_width,
-    style_opacity, style_width, styled_element, styled_element_with_ref, text_static,
+    WindowClosedEvent, WindowHiddenEvent, attr, child, component, data_attr, element,
+    element_with_ref, for_each, for_each_windowed, for_source, intrinsic_element,
+    intrinsic_element_with_ref, intrinsic_styled_element, intrinsic_styled_element_with_ref,
+    keyed_attr, semantic_label, semantic_relation, semantic_role, semantic_state, semantic_text,
+    show, style_background, style_border_color, style_color, style_height, style_max_height,
+    style_max_width, style_opacity, style_width, styled_element, styled_element_with_ref,
+    text_static,
 };
 // 拆分层：按值 payload 的旧适配器仍属于既有公开面。
 #[allow(deprecated)]

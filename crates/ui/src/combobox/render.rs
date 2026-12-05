@@ -406,12 +406,8 @@ static ICON_STYLES: LazyLock<Vec<StyleDeclaration>> = LazyLock::new(|| parsed("w
 
 /// 输入文本给右侧（RTL 为左侧）的两个 16px affordance 留出空间。
 fn parsed_input(rtl: bool) -> Vec<StyleDeclaration> {
-    let classes = if rtl {
-        format!("{CONTROL_CLASSES} pl-12")
-    } else {
-        format!("{CONTROL_CLASSES} pr-12")
-    };
-    parse_class_literal(&classes).unwrap_or_else(|errors| {
-        panic!("invalid internal combobox input class literal {classes:?}: {errors:?}")
-    })
+    let padding = if rtl { "pl-12" } else { "pr-12" };
+    let mut declarations = parsed(CONTROL_CLASSES);
+    declarations.extend(parsed(padding));
+    declarations
 }

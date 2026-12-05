@@ -30,7 +30,7 @@ fn semantics(label: &'static str) -> SnapshotSemantics {
     SnapshotSemantics::default().with_label(label)
 }
 
-fn classes(text: &str) -> Vec<StyleDeclaration> {
+fn classes(text: &'static str) -> Vec<StyleDeclaration> {
     parse_class_literal(text).unwrap_or_else(|errors| panic!("{text:?}: {errors:?}"))
 }
 
@@ -50,7 +50,7 @@ fn inline(property: Property, value: f32) -> StyleDeclaration {
 fn element(
     slot: u32,
     label: &'static str,
-    class: &str,
+    class: &'static str,
     inline_styles: Vec<StyleDeclaration>,
     children: Vec<SnapshotNode>,
 ) -> SnapshotNode {
@@ -68,7 +68,7 @@ fn element(
 }
 
 /// 一个 100×100、与兄弟重叠的盒子，class 决定绝对定位与层叠。
-fn box_at(slot: u32, label: &'static str, class: &str) -> SnapshotNode {
+fn box_at(slot: u32, label: &'static str, class: &'static str) -> SnapshotNode {
     element(
         slot,
         label,

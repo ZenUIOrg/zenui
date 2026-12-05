@@ -1030,6 +1030,7 @@ fn color_option(value: Option<Color>) -> String {
         |value| match value {
             Color::Literal(rgba) => color(rgba),
             Color::Token(token) => format!("token:{}", token.name()),
+            Color::TokenAlpha(token, percent) => format!("token:{}/{percent}", token.name()),
         },
     )
 }

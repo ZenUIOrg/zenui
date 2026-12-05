@@ -27,7 +27,7 @@ fn semantics(label: &'static str) -> SnapshotSemantics {
     SnapshotSemantics::default().with_label(label)
 }
 
-fn classes(text: &str) -> Vec<StyleDeclaration> {
+fn classes(text: &'static str) -> Vec<StyleDeclaration> {
     parse_class_literal(text).unwrap_or_else(|errors| panic!("{text:?}: {errors:?}"))
 }
 
@@ -43,7 +43,7 @@ fn height(value: f32) -> StyleDeclaration {
 fn element(
     slot: u32,
     label: &'static str,
-    class: &str,
+    class: &'static str,
     inline_styles: Vec<StyleDeclaration>,
     children: Vec<SnapshotNode>,
 ) -> SnapshotNode {
@@ -64,7 +64,7 @@ fn element(
 fn text_element(
     slot: u32,
     text_slot: u32,
-    class: &str,
+    class: &'static str,
     inline_styles: Vec<StyleDeclaration>,
     value: &str,
 ) -> SnapshotNode {
@@ -120,7 +120,7 @@ fn assert_rect(scene: &Scene, slot: u32, expected: Rect) {
 /// 顶层 `wrapper` 内的一个 grid 容器；wrapper 的 p-6 给出 24 的固定原点。
 fn grid_snapshot(
     revision: u64,
-    grid_class: &str,
+    grid_class: &'static str,
     grid_inline: Vec<StyleDeclaration>,
     children: Vec<SnapshotNode>,
 ) -> PresentationSnapshot {
@@ -136,7 +136,7 @@ fn grid_snapshot(
     )
 }
 
-fn child(slot: u32, class: &str, inline: Vec<StyleDeclaration>) -> SnapshotNode {
+fn child(slot: u32, class: &'static str, inline: Vec<StyleDeclaration>) -> SnapshotNode {
     element(slot, "item", class, inline, Vec::new())
 }
 

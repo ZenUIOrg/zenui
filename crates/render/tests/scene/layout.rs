@@ -27,7 +27,7 @@ fn semantics(label: &'static str) -> SnapshotSemantics {
     SnapshotSemantics::default().with_label(label)
 }
 
-fn classes(text: &str) -> Vec<StyleDeclaration> {
+fn classes(text: &'static str) -> Vec<StyleDeclaration> {
     parse_class_literal(text).unwrap_or_else(|errors| panic!("{text:?}: {errors:?}"))
 }
 
@@ -47,7 +47,7 @@ fn inline(property: Property, value: f32) -> StyleDeclaration {
 fn element(
     slot: u32,
     label: &'static str,
-    class: &str,
+    class: &'static str,
     inline_styles: Vec<StyleDeclaration>,
     children: Vec<SnapshotNode>,
 ) -> SnapshotNode {
@@ -86,7 +86,7 @@ fn build_directed(snapshot: &PresentationSnapshot, direction: Direction) -> Scen
 fn text_element(
     slot: u32,
     text_slot: u32,
-    class: &str,
+    class: &'static str,
     inline_styles: Vec<StyleDeclaration>,
     value: &str,
 ) -> SnapshotNode {
@@ -135,9 +135,9 @@ fn assert_rect(scene: &Scene, slot: u32, expected: Rect) {
 /// 顶层的 `wrapper` 占满交叉轴；`parent` 是它的第一个子元素。
 fn parent_and_child(
     revision: u64,
-    parent_class: &str,
+    parent_class: &'static str,
     parent_inline: Vec<StyleDeclaration>,
-    child_class: &str,
+    child_class: &'static str,
     child_inline: Vec<StyleDeclaration>,
 ) -> PresentationSnapshot {
     snapshot(

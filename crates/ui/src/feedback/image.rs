@@ -342,7 +342,7 @@ fn fit_class(fit: ObjectFit) -> &'static str {
 }
 
 /// `object-center` 同时重置两轴；先它之后再用单轴 token 覆盖另一轴。
-fn align_classes(align_x: ImageAlignX, align_y: ImageAlignY) -> String {
+fn align_classes(align_x: ImageAlignX, align_y: ImageAlignY) -> Vec<&'static str> {
     let x = match align_x {
         ImageAlignX::Start => "object-start",
         ImageAlignX::Center => "",
@@ -355,12 +355,24 @@ fn align_classes(align_x: ImageAlignX, align_y: ImageAlignY) -> String {
         ImageAlignY::Center => "",
         ImageAlignY::End => "object-bottom",
     };
-    match (x.is_empty(), y.is_empty()) {
-        (true, true) => String::from("object-center"),
-        (true, false) => format!("object-center {y}"),
-        (false, true) => format!("object-center {x}"),
-        (false, false) => format!("{x} {y}"),
+    let mut classes = Vec::with_capacity(2);
+    if x.is_empty() || y.is_empty() {
+        classes.push("object-center");
     }
+    if !x.is_empty() {
+        classes.push(x);
+    }
+    if !y.is_empty() {
+        classes.push(y);
+    }
+    classes
+}
+
+/// 解析一个内部 class 片段；片段是 `'static` 字面量。
+fn parsed(classes: &'static str) -> Vec<StyleDeclaration> {
+    parse_class_literal(classes).unwrap_or_else(|errors| {
+        panic!("invalid internal image class literal {classes:?}: {errors:?}")
+    })
 }
 
 fn radius_class(radius: ImageRadius) -> &'static str {
@@ -378,13 +390,16 @@ static IMAGE_STYLES: LazyLock<Vec<Vec<StyleDeclaration>>> = LazyLock::new(|| {
     for fit in FITS {
         for align_x in ALIGNS_X {
             for align_y in ALIGNS_Y {
-                let align = align_classes(align_x, align_y);
-                let fit = fit_class(fit);
+                let fit_declarations = parsed(fit_class(fit));
+                let align_declarations: Vec<StyleDeclaration> = align_classes(align_x, align_y)
+                    .into_iter()
+                    .flat_map(parsed)
+                    .collect();
                 for radius in RADII {
-                    let classes = format!("{fit} {align} {}", radius_class(radius));
-                    rows.push(parse_class_literal(&classes).unwrap_or_else(|errors| {
-                        panic!("invalid internal image class literal {classes:?}: {errors:?}")
-                    }));
+                    let mut declarations = fit_declarations.clone();
+                    declarations.extend(align_declarations.iter().copied());
+                    declarations.extend(parsed(radius_class(radius)));
+                    rows.push(declarations);
                 }
             }
         }

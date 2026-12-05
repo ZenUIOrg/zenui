@@ -24,7 +24,14 @@ fn node(slot: u32) -> NodeId {
     NodeId::mint(1, NodeRef::new(slot, 1).expect("a nonzero generation"))
 }
 
-fn classes(text: &str) -> Vec<StyleDeclaration> {
+/// 解析两段静态 class 字面量并按顺序拼接。
+fn merged_classes(base: &'static str, extra: &'static str) -> Vec<StyleDeclaration> {
+    let mut declarations = classes(base);
+    declarations.extend(classes(extra));
+    declarations
+}
+
+fn classes(text: &'static str) -> Vec<StyleDeclaration> {
     zenui::style::parse_class_literal(text).expect("registered class tokens")
 }
 
@@ -189,7 +196,7 @@ fn fit_modes_place_the_destination_rect() {
                 2,
                 Some("dot"),
                 None,
-                classes(&format!("w-20 h-10 {class}")),
+                merged_classes("w-20 h-10", class),
                 SnapshotSemantics::default(),
             )])],
         );
@@ -225,7 +232,7 @@ fn object_position_aligns_logically_and_physically() {
                 2,
                 Some("dot"),
                 None,
-                classes(&format!("w-20 h-10 object-contain {class}")),
+                merged_classes("w-20 h-10 object-contain", class),
                 SnapshotSemantics::default(),
             )])],
         );

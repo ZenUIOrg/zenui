@@ -35,6 +35,9 @@ const ALPHABET: &[char] = &[
 ];
 
 fn parse(text: &str) -> Result<Result<Vec<StyleDeclaration>, Vec<ClassError>>, String> {
+    // 模糊用例是运行时生成的字符串，解析器要求 `'static` 字面量；测试在这里
+    // 驻留它，用例数有界。
+    let text: &'static str = Box::leak(text.to_owned().into_boxed_str());
     caught(|| parse_class_literal(text))
 }
 

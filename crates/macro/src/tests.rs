@@ -638,3 +638,23 @@ fn unknown_parameter_attributes_are_rejected() {
         "{error}"
     );
 }
+
+#[test]
+fn data_conditions_lower_to_typed_data_keys() {
+    let expanded = expand(quote! { <view class="data-[size=lg]:w-4 data-slot:w-2" /> })
+        .expect("data conditions expand");
+    let tokens = expanded.to_string();
+    assert!(tokens.contains("Condition :: Attr"), "{tokens}");
+    assert!(tokens.contains("DataKey :: Size"), "{tokens}");
+    assert!(tokens.contains("DataKey :: Slot"), "{tokens}");
+    assert!(tokens.contains("Some (\"lg\")"), "{tokens}");
+}
+
+#[test]
+fn unknown_data_conditions_are_rejected_at_expansion() {
+    let error = expand(quote! { <view class="data-[nope]:w-4" /> }).unwrap_err();
+    assert!(
+        error.to_string().contains("unknown data attribute key"),
+        "{error}"
+    );
+}

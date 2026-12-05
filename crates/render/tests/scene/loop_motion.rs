@@ -25,7 +25,7 @@ fn node(slot: u32) -> NodeId {
 
 fn view(
     slot: u32,
-    class: &str,
+    class: &'static str,
     width: f32,
     height: f32,
     children: Vec<SnapshotNode>,
@@ -50,7 +50,7 @@ fn view(
     ))
 }
 
-fn snapshot(class: &str) -> PresentationSnapshot {
+fn snapshot(class: &'static str) -> PresentationSnapshot {
     PresentationSnapshot::new(
         vec![view(
             1,

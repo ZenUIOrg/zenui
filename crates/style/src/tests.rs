@@ -518,7 +518,7 @@ fn stacking_utilities_map_to_z_layer_tokens() {
 #[test]
 fn z_index_resolves_through_the_theme_and_is_base_only() {
     let theme = Theme::light();
-    let resolved = |text: &str| {
+    let resolved = |text: &'static str| {
         parse_class_literal(text)
             .expect("parse")
             .into_iter()
@@ -539,7 +539,7 @@ fn z_index_resolves_through_the_theme_and_is_base_only() {
 #[test]
 fn inset_utilities_resolve_against_the_theme() {
     let theme = Theme::light();
-    let resolved = |text: &str| -> Vec<(Property, StyleValue)> {
+    let resolved = |text: &'static str| -> Vec<(Property, StyleValue)> {
         parse_class_literal(text)
             .expect("parse")
             .into_iter()
@@ -597,7 +597,7 @@ fn aspect_ratios_are_positive_fractions() {
 #[test]
 fn migrated_utilities_resolve_to_the_previous_defaults() {
     let theme = Theme::light();
-    let resolved = |text: &str| -> Vec<(Property, StyleValue)> {
+    let resolved = |text: &'static str| -> Vec<(Property, StyleValue)> {
         parse_class_literal(text)
             .expect("parse")
             .into_iter()
@@ -735,7 +735,7 @@ fn migrated_utilities_resolve_to_the_previous_defaults() {
 fn the_dark_theme_changes_only_color_tokens() {
     let light = Theme::light();
     let dark = Theme::dark();
-    let resolve_color = |text: &str, theme: &Theme| {
+    let resolve_color = |text: &'static str, theme: &Theme| {
         let declaration = parse_class_literal(text).expect("parse").remove(0);
         resolve(declaration.value(), theme)
     };
@@ -1600,4 +1600,111 @@ fn breakpoint_tokens_carry_the_min_size_policy() {
         TokenId::Breakpoint(BreakpointToken::Large).kind(),
         TokenKind::Breakpoint
     );
+}
+
+#[test]
+fn data_state_conditions_map_to_typed_state_conditions() {
+    let parsed = parse_class_literal("data-open:bg-accent data-closed:bg-surface")
+        .expect("state data conditions parse");
+    assert_eq!(parsed[0].condition(), Condition::Open);
+    assert_eq!(parsed[1].condition(), Condition::Closed);
+
+    let parsed = parse_class_literal("data-checked:bg-accent data-unchecked:bg-surface")
+        .expect("checkbox data conditions parse");
+    assert_eq!(parsed[0].condition(), Condition::Checked);
+    assert_eq!(parsed[1].condition(), Condition::Unchecked);
+
+    let parsed = parse_class_literal("data-pressed:bg-accent data-expanded:bg-surface")
+        .expect("pressed and expanded data conditions parse");
+    assert_eq!(parsed[0].condition(), Condition::AriaPressed);
+    assert_eq!(parsed[1].condition(), Condition::Open);
+}
+
+#[test]
+fn data_attribute_conditions_carry_the_key_and_optional_value() {
+    let parsed = parse_class_literal("data-[size=lg]:w-4 data-slot:w-2 data-[inset]:w-1")
+        .expect("data attribute conditions parse");
+    assert_eq!(
+        parsed[0].condition(),
+        Condition::Attr {
+            key: DataKey::Size,
+            value: Some("lg"),
+        }
+    );
+    assert_eq!(
+        parsed[1].condition(),
+        Condition::Attr {
+            key: DataKey::Slot,
+            value: None,
+        }
+    );
+    assert_eq!(
+        parsed[2].condition(),
+        Condition::Attr {
+            key: DataKey::Inset,
+            value: None,
+        }
+    );
+}
+
+#[test]
+fn data_conditions_reject_unknown_keys_and_state_values() {
+    let errors = parse_class_literal("data-[nope]:p-4").expect_err("unknown data key");
+    assert_eq!(errors[0].message(), "unknown data attribute key");
+
+    let errors = parse_class_literal("data-[state=open]:p-4").expect_err("state attribute");
+    assert!(
+        errors[0].message().contains("typed semantics"),
+        "{errors:?}"
+    );
+
+    let errors = parse_class_literal("data-[open=true]:p-4").expect_err("state with value");
+    assert!(errors[0].message().contains("take no value"), "{errors:?}");
+
+    let errors = parse_class_literal("data-[]:p-4").expect_err("empty key");
+    assert_eq!(errors[0].message(), "data conditions need a key");
+}
+
+#[test]
+fn data_attribute_conditions_may_set_layout_properties() {
+    let parsed = parse_class_literal("data-[size=lg]:p-4").expect("attribute condition parses");
+    assert!(
+        !parsed[0].condition().is_state_variant(),
+        "属性条件描述组件变体，可以改变几何"
+    );
+    assert!(
+        parsed[0].condition().rank() < Condition::Hover.rank(),
+        "属性条件低于交互瞬态"
+    );
+}
+
+#[test]
+fn alpha_modifiers_scale_the_color_token() {
+    let parsed = parse_class_literal("bg-accent/50 text-inverse/0").expect("alpha modifiers parse");
+    assert_eq!(
+        parsed[0].value(),
+        StyleValue::Color(Color::TokenAlpha(ColorToken::Primary, 50))
+    );
+    assert_eq!(
+        parsed[1].value(),
+        StyleValue::Color(Color::TokenAlpha(ColorToken::PrimaryForeground, 0))
+    );
+}
+
+#[test]
+fn alpha_modifiers_reject_non_colors_and_out_of_range_percentages() {
+    let errors = parse_class_literal("p-4/50").expect_err("alpha on a spacing token");
+    assert_eq!(
+        errors[0].message(),
+        "alpha modifiers apply to color utilities"
+    );
+
+    let errors = parse_class_literal("bg-accent/150").expect_err("percentage above 100");
+    assert_eq!(
+        errors[0].message(),
+        "alpha modifier expects a percentage between 0 and 100"
+    );
+
+    let errors = parse_class_literal("bg-accent/half").expect_err("non numeric percentage");
+    assert_eq!(errors[0].message(), "alpha modifier expects a percentage");
 }
