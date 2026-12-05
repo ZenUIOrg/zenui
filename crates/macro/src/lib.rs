@@ -989,11 +989,9 @@ fn border_style_tokens(value: zenui_style::BorderStyle) -> TokenStream {
     variant_tokens!(value, zenui_style::BorderStyle, Solid, None)
 }
 
-/// class 词表只产生布局、绘制、排版与层叠 token；其它类别不经过宏展开。
-///
-/// 类别枚举与变体名来自 token 类型派生的 `Debug`；生成的路径写回
-/// 配置宏根的 `style::token`，因此重命名 token 变体会让宏展开在编译期失败，而
-/// 不是静默生成旧名称。
+/// class 词表产生的 token 类别；类别枚举与变体名来自 token 类型派生的
+/// `Debug`。生成的路径写回配置宏根的 `style::token`，因此重命名 token 变体
+/// 会让宏展开在编译期失败，而不是静默生成旧名称。
 fn token_tokens(token: zenui_style::token::TokenId, root: &syn::Path) -> TokenStream {
     use zenui_style::token::TokenId;
     let (category, variant) = match token {
@@ -1011,6 +1009,8 @@ fn token_tokens(token: zenui_style::token::TokenId, root: &syn::Path) -> TokenSt
         TokenId::ZLayer(token) => ("ZLayerToken", format!("{token:?}")),
         TokenId::ScrollbarWidth(token) => ("ScrollbarWidthToken", format!("{token:?}")),
         TokenId::Breakpoint(token) => ("BreakpointToken", format!("{token:?}")),
+        TokenId::Opacity(token) => ("OpacityToken", format!("{token:?}")),
+        TokenId::Transform(token) => ("TransformToken", format!("{token:?}")),
     };
     let variant_of_id = category
         .strip_suffix("Token")

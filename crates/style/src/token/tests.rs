@@ -85,6 +85,28 @@ const LINE_HEIGHT_TOKENS: &[(&str, LineHeightToken)] = &[
     ("font.line-height.loose", LineHeightToken::Loose),
 ];
 
+/// 不透明度 token，按登记顺序。
+const OPACITY_TOKENS: &[(&str, OpacityToken)] = &[
+    ("opacity.25", OpacityToken::Quarter),
+    ("opacity.50", OpacityToken::Half),
+    ("opacity.75", OpacityToken::ThreeQuarters),
+    ("opacity.100", OpacityToken::Full),
+];
+
+/// 绘制变换 token，按登记顺序。
+const TRANSFORM_TOKENS: &[(&str, TransformToken)] = &[
+    ("transform.translate-x.1", TransformToken::TranslateX1),
+    ("transform.translate-x.2", TransformToken::TranslateX2),
+    ("transform.translate-y.1", TransformToken::TranslateY1),
+    ("transform.translate-y.2", TransformToken::TranslateY2),
+    ("transform.scale.95", TransformToken::Scale95),
+    ("transform.scale.100", TransformToken::Scale100),
+    ("transform.scale.105", TransformToken::Scale105),
+    ("transform.rotate.90", TransformToken::Rotate90),
+    ("transform.rotate.180", TransformToken::Rotate180),
+    ("transform.rotate.270", TransformToken::Rotate270),
+];
+
 /// 字距 token，按登记顺序。
 const LETTER_SPACING_TOKENS: &[(&str, LetterSpacingToken)] = &[
     ("font.letter-spacing.tight", LetterSpacingToken::Tight),
@@ -287,6 +309,22 @@ fn every_token_has_exactly_one_registry_entry() {
         ScrollbarWidthToken::descriptor,
         ScrollbarWidthToken::from_name,
     );
+    assert_category(
+        OPACITY_TOKENS,
+        TokenKind::Opacity,
+        TokenId::Opacity,
+        OpacityToken::name,
+        OpacityToken::descriptor,
+        OpacityToken::from_name,
+    );
+    assert_category(
+        TRANSFORM_TOKENS,
+        TokenKind::Transform,
+        TokenId::Transform,
+        TransformToken::name,
+        TransformToken::descriptor,
+        TransformToken::from_name,
+    );
 }
 
 #[test]
@@ -320,6 +358,8 @@ fn category_iterators_cover_their_whole_category() {
         SCROLLBAR_WIDTH_TOKENS.len()
     );
     assert_eq!(BreakpointToken::tokens().count(), BREAKPOINT_TOKENS.len());
+    assert_eq!(OpacityToken::tokens().count(), OPACITY_TOKENS.len());
+    assert_eq!(TransformToken::tokens().count(), TRANSFORM_TOKENS.len());
 }
 
 #[test]
@@ -339,6 +379,8 @@ fn registry_names_are_unique_and_grouped_by_category() {
     expected.extend(Z_LAYER_TOKENS.iter().map(|&(name, _)| name));
     expected.extend(SCROLLBAR_WIDTH_TOKENS.iter().map(|&(name, _)| name));
     expected.extend(BREAKPOINT_TOKENS.iter().map(|&(name, _)| name));
+    expected.extend(OPACITY_TOKENS.iter().map(|&(name, _)| name));
+    expected.extend(TRANSFORM_TOKENS.iter().map(|&(name, _)| name));
     let registered = TOKENS
         .iter()
         .map(|descriptor| descriptor.name())
