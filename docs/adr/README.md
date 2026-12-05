@@ -57,7 +57,7 @@
 | [0053](0053-behavior-kernel.md) | 行为内核：显式状态机与命令 | accepted | 2026-12-01 | - |
 | [0054](0054-uia-contract-matrix.md) | UIA 契约矩阵与真实性 | accepted | 2026-12-01 | - |
 | [0055](0055-ui-crate-and-facade.md) | UI crate、facade 与宏根路径 | accepted | 2026-12-01 | supersedes [0032](0032-public-api-tiers.md) |
-| [0056](0056-component-api-conventions.md) | 组件 API 约定 | accepted | 2026-12-01 | - |
+| [0056](0056-component-api-conventions.md) | 组件 API 约定 | superseded-in-part | 2026-12-01 | superseded by [0066](0066-unstyled-primitives-and-part-model.md) |
 | [0057](0057-test-architecture-and-budgets.md) | 测试架构、预算与确定性验证 | accepted | 2026-12-01 | - |
 | [0058](0058-direction-rtl-and-locale.md) | 方向、RTL 与 locale 约定 | accepted | 2026-12-01 | - |
 | [0059](0059-image-content-leaf.md) | 2D 图像内容叶与图像管线 | accepted | 2026-12-01 | - |
@@ -67,6 +67,7 @@
 | [0063](0063-runtime-deadline-scheduling.md) | 运行时截止调度与注入时钟 | accepted | 2026-12-04 | supersedes [0046](0046-element-references-and-component-capabilities.md) |
 | [0064](0064-overlay-facts-and-lifecycle.md) | Overlay 事实交付与生命周期关闭 | accepted | 2026-12-04 | supersedes [0046](0046-element-references-and-component-capabilities.md) |
 | [0065](0065-element-ref-capability-surface.md) | ElementRef 能力面收口：移除 dismiss 与 set_timer | accepted | 2026-12-04 | supersedes [0046](0046-element-references-and-component-capabilities.md) |
+| [0066](0066-unstyled-primitives-and-part-model.md) | 原语去样式化与部件模型 | accepted | 2026-12-06 | supersedes [0056](0056-component-api-conventions.md) |
 | 0023 | （未使用） | - | - | 编号保留，不复用 |
 | 0024 | （未使用） | - | - | 编号保留，不复用 |
 | 0025 | （未使用） | - | - | 编号保留，不复用 |
