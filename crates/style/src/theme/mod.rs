@@ -78,9 +78,9 @@ pub struct HighContrastColors {
     pub window_text: [u8; 4],
     /// 按钮与输入框底色。
     pub button_face: [u8; 4],
-    /// 按钮悬停底纹。
+    /// 按钮悬停底纹；没有颜色角色取它，宿主仍按系统颜色采样。
     pub button_highlight: [u8; 4],
-    /// 按钮按下底纹。
+    /// 按钮按下底纹；没有颜色角色取它，宿主仍按系统颜色采样。
     pub button_shadow: [u8; 4],
     /// 次要、禁用文本颜色。
     pub gray_text: [u8; 4],
@@ -133,6 +133,8 @@ impl Theme {
     /// 系统高对比度没有独立的破坏性、成功、警告与信息颜色：这些角色（含
     /// hover 变体）以及 `primary` 的 hover/pressed 变体都共用 `highlight`；
     /// `overlay` 使用 `window_text` 的 RGB 与 alpha 80，保留遮罩的半透明合成。
+    /// 次要控件的悬停与按下底色与静止底色相同：`button_highlight` 与
+    /// `button_shadow` 是按钮的边缘色，铺在 `window_text` 正文下面不可读。
     pub fn high_contrast(colors: HighContrastColors) -> Self {
         Self::from_colors(ThemeMode::HighContrast, |token| {
             high_contrast_color(colors, token)
@@ -463,12 +465,14 @@ const fn high_contrast_color(colors: HighContrastColors, token: ColorToken) -> [
         | ColorToken::SidebarForeground
         | ColorToken::SecondaryForeground
         | ColorToken::SidebarAccentForeground => colors.window_text,
+        // 两套系统高对比度主题里 `button_highlight` 与 `button_face` 互为反色：
+        // 悬停底色取它时，`window_text` 正文与底色同色。
         ColorToken::Muted
         | ColorToken::Secondary
         | ColorToken::CodeHighlight
-        | ColorToken::SidebarAccent => colors.button_face,
-        ColorToken::MutedHover => colors.button_highlight,
-        ColorToken::MutedPressed => colors.button_shadow,
+        | ColorToken::SidebarAccent
+        | ColorToken::MutedHover
+        | ColorToken::MutedPressed => colors.button_face,
         ColorToken::MutedForeground | ColorToken::DisabledForeground | ColorToken::CodeNumber => {
             colors.gray_text
         }

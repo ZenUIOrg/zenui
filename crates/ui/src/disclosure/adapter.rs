@@ -30,7 +30,7 @@ use zenui_style::vocabulary::{AttrKey, Role};
 use zenui_view::{
     ChangeEvent, ChangeSubject, ChildrenFactory, ClickEvent, FocusEvent, Key, KeyEvent, Modifiers,
     PlanNode, Read, keyed_attr, on_change, on_click, on_focus, on_keydown, semantic_label,
-    semantic_relation, semantic_role, semantic_state, show, styled_element,
+    semantic_relation, semantic_role, semantic_state, semantic_text, show, styled_element,
     styled_element_with_ref,
 };
 
@@ -350,6 +350,7 @@ pub(crate) fn mount_disclosure(
     policy: AccordionPolicy,
     on_change: ChangeCallback,
     component: &'static str,
+    heading_level: Option<u8>,
 ) -> MountResult<MountPlan> {
     for entry in &entries {
         validate_label(&entry.label, component)?;
@@ -439,6 +440,7 @@ pub(crate) fn mount_disclosure(
             panel_refs[index],
             expanded[index],
             &slot,
+            heading_level,
         ));
         root_children.push(panel_show(
             entry.content,
@@ -463,6 +465,7 @@ fn header_node(
     panel_ref: ElementRef,
     expanded: BoolSource,
     slot: &Rc<RefCell<DisclosureAdapter>>,
+    heading_level: Option<u8>,
 ) -> PlanNode {
     let mut attrs = vec![
         semantic_role(Role::Button),
@@ -497,14 +500,28 @@ fn header_node(
         Vec::new(),
         Vec::new(),
     );
-    styled_element_with_ref(
+    let button = styled_element_with_ref(
         "view",
         header_ref,
         attrs,
         header_styles(),
         Vec::new(),
         vec![icon, PlanNode::Text(Read::Static(entry.label.clone()))],
-    )
+    );
+    match heading_level {
+        // heading 里只有按钮：读屏按标题导航时直接落到可激活的按钮上。
+        Some(level) => styled_element(
+            "view",
+            vec![
+                semantic_role(Role::Heading),
+                semantic_text(AttrKey::Level, Read::<String>::Static(level.to_string())),
+            ],
+            Vec::new(),
+            Vec::new(),
+            vec![button],
+        ),
+        None => button,
+    }
 }
 
 /// 一个内容面板的条件挂载。

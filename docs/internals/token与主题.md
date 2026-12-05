@@ -52,8 +52,8 @@
 | `color.surface` | 卡片、表单与浮层的表面底色 | 窗口 |
 | `color.foreground` | 默认正文 | 窗口文本 |
 | `color.muted` | 次要区域与控件底色 | 按钮底色 |
-| `color.muted-hover` | 次要控件的悬停底色 | 按钮悬停底纹 |
-| `color.muted-pressed` | 次要控件的按下底色 | 按钮按下底纹 |
+| `color.muted-hover` | 次要控件的悬停底色 | 按钮底色 |
+| `color.muted-pressed` | 次要控件的按下底色 | 按钮底色 |
 | `color.muted-foreground` | 次要区域正文 | 次要文本 |
 | `color.disabled-foreground` | 禁用状态正文 | 次要文本 |
 | `color.border` | 默认边框 | 窗口边框 |
@@ -97,7 +97,7 @@
 | `color.selection` | 文本选区底色 | 高亮 |
 | `color.selection-foreground` | 文本选区上的正文 | 高亮文本 |
 
-系统高对比度没有独立的破坏性、成功、警告、信息与图表颜色，因此这些角色及其 hover 变体与 `primary`、`accent`、`selection`、`sidebar-primary` 共用高亮色，写在它们上面的正文取高亮文本；`overlay` 保留半透明合成。
+系统高对比度没有独立的破坏性、成功、警告、信息与图表颜色，因此这些角色及其 hover 变体与 `primary`、`accent`、`selection`、`sidebar-primary` 共用高亮色，写在它们上面的正文取高亮文本；`overlay` 保留半透明合成。次要控件的悬停与按下底色与静止底色相同：`button_highlight` 与 `button_shadow` 是按钮的边缘色，在两套系统高对比度主题里前者与 `button_face` 互为反色，铺在 `window_text` 正文下面时对比度是 1.00 与 3.95。高对比度下的悬停与按下状态因此不由填充表达。
 
 ### shadcn 变量映射
 
@@ -131,7 +131,7 @@ shadcn 的 `:root` 给出 40 个颜色变量与 `--radius`，`.dark` 给出同�
 
 ### 对比度
 
-主题承诺 13 组正文角色与所在表面在浅色、深色与高对比度下达到 WCAG AA（4.5:1）：每个 `*-foreground` 角色与它的表面，加上 `foreground` on `background` 与 `muted-foreground` on `background`。
+主题承诺 15 组正文角色与所在表面在浅色、深色与高对比度下达到 WCAG AA（4.5:1）：每个 `*-foreground` 角色与它的表面，加上 `foreground` on `background`、`muted-foreground` on `background` 与 `foreground` on `muted-hover`/`muted-pressed`。
 
 shadcn 自身的取值有三组低于 AA，读数固定在测试里：
 
@@ -141,7 +141,7 @@ shadcn 自身的取值有三组低于 AA，读数固定在测试里：
 | `destructive-foreground` on `destructive` | 4.47 | 1.66 |
 | `code-number` on `code` | 4.40 | 7.26 |
 
-这三组取值没有被调整；皮肤不应把它们用于正文。
+这三组取值按参考保留，没有调整。nova 皮肤在 kbd、头像回退等少数配方里把 `muted-foreground` 写在 `muted` 上（浅色 4.35）；另外两组没有配方使用。
 
 ## 主题
 
@@ -279,7 +279,7 @@ class 词表是封闭的 token 名表：`bg-[#ff0000]`、`p-[7px]`、`rounded-[3
 
 单元测试固定了以下事实：每个 token 恰有一条登记并完成名称往返；登记名称唯一且按类别分组；未知、空与大小写不符的名称返回错误；各数值刻度单调递增，字距刻度关于 `normal` 对称；内建主题为每个 token 提供同类别值；缺失 token 与类别不匹配是显式错误；高对比度按上表映射系统颜色；每个既有 class utility 在浅色主题下解析成迁移前的默认值，深色主题只改变颜色 token；`inset-*`、`inset-x-*`、`inset-y-*` 与单边 inset 共用间距刻度，`static`、`relative`、`absolute`、`h-full`、`aspect-square`、`aspect-video` 是字面值，非法步长与未知比例在展开期报错；`z-*` 映射到 `z.*` token、状态变体被拒绝、主题覆盖值（含负值）进入场景顺序；`bg-[#ff0000]`、`p-[7px]`、`rounded-[3px]` 等硬编码值不是 class utility；内建 light/dark 主题派生的调色板逐字段等于迁移前的调色板，自定义主题按文档化的 alpha 派生 selection、caret 与滚动条；空主题缺少调色板颜色 token 是显式错误。
 
-主题测试另外固定：oklch 转换的读数（白、黑、无彩色、四个调色板读数、alpha 取整与超色域收敛）；shadcn 的 40 个颜色源值在浅色与深色主题下逐个转换成登记值；专有角色按派生规则复算；没有 shadcn 变量的角色保持原值；13 组正文角色与表面在浅色、深色与高对比度样本下达到 AA，三组低于 AA 的读数保持不变。
+主题测试另外固定：oklch 转换的读数（白、黑、无彩色、四个调色板读数、alpha 取整与超色域收敛）；shadcn 的 40 个颜色源值在浅色与深色主题下逐个转换成登记值；专有角色按派生规则复算；没有 shadcn 变量的角色保持原值；15 组正文角色与表面在浅色、深色与高对比度样本下达到 AA，三组低于 AA 的读数保持不变。
 
 场景与像素测试固定了主题的消费行为：`shadow-*` 解析成 token 几何与 `color.shadow` 颜色且只扩大绘制范围，`transition-*` 解析成毫秒与曲线并只在目标变化时产生中间帧，`opacity-*` 与绘制变换按主题 token 进入 `ResolvedStyle` 且不改变稳定几何；同一快照在浅色与深色主题下得到不同的颜色但相同几何；自定义主题覆盖间距 token 会改变布局；调色板完整但不含 class 引用 token 的主题是 `MissingStyleToken`；inline `Color::Token` 与 class 颜色一样按环境主题解析，缺失时是 `MissingStyleToken`；新角色经 inline `Color::TokenAlpha` 先按主题解析再缩放 alpha；场景报告从环境主题派生的调色板，主题切换改变调色板与像素但保留几何；空主题缺少调色板颜色 token 是 `MissingThemeToken`；高对比度主题把清屏色与内建视觉改为系统颜色，且不修改环境主题。尺寸断点同样由主题提供：场景测试用覆盖后的 `breakpoint.*` 验证视口与 container 条件同时使用新阈值；缺失断点 token 是 `MissingStyleToken`。外轮廓与焦点环走同一条 token 路径：`outline-*`/`ring-*` 的宽度、间隙、颜色与圆角进入 `ResolvedStyle`，像素测试覆盖带宽、间隙、圆角与窗口 scale 以及 light/dark/高对比度取值；`focus-visible:ring` 只在键盘模态绘制，场景测试固定矩形、命中与 UIA 边界不变。
 

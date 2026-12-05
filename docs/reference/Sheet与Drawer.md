@@ -50,16 +50,24 @@ let drawer = SheetController::new(
         .side(SheetSide::Start)
         .size(Length::px(240.0)),
 )?;
+let trigger = element_ref();
+let open = drawer.clone();
 view! {
-    <Drawer
-        title="Navigation"
-        description="The page stays interactive beside the drawer."
-        controller={drawer.clone()}
-    >
-        <button label="Close" on:click={move || drawer.close()}>"Close"</button>
-    </Drawer>
+    <view>
+        <button ref={trigger} label="Menu" on:click={move || open.open()}>"Menu"</button>
+        <Drawer
+            title="Navigation"
+            description="The page stays interactive beside the drawer."
+            controller={drawer.clone()}
+            trigger={trigger}
+        >
+            <button label="Close" on:click={move || drawer.close()}>"Close"</button>
+        </Drawer>
+    </view>
 }
 ```
+
+`trigger` 是可选 prop：绑定到打开面板的那个控件的 `ElementRef`。给出它时面板按 dialog 语义工作，不给时是工具窗口。
 
 ## 贴边与尺寸
 
@@ -85,7 +93,7 @@ view! {
 - 生命周期原因（窗口隐藏/关闭）强制关闭受控项，记录旧打开期望已失效，并额外调用 `on_open_change(false)`。父级保持旧 `true`、等值写入与被动观察不会复活面板；重开需要交付过 `false` 后的新 `true` 或一次新的显式打开意图。
 - `on_close` 在每次提交关闭时调用一次，参数是唯一的关闭原因（`Explicit`、`Escape`、`OutsidePress` 或生命周期原因）。
 
-打开与关闭只经 `SheetController::open`/`close`、面板内的动作按钮或受控父级写入；`Sheet` 与 `Drawer` 没有 trigger 参数，关闭后的焦点恢复依赖 B07 保存的打开前焦点身份。
+打开与关闭只经 `SheetController::open`/`close`、面板内的动作按钮或受控父级写入。模态面板的关闭后焦点恢复依赖 B07 保存的打开前焦点身份；非模态面板的恢复目标是 `Drawer` 的 `trigger`。
 
 ## dismiss 矩阵
 
@@ -104,7 +112,7 @@ Escape 只作用于焦点路径上的框架子树。模态面板的焦点被 B07
 
 - 模态面板打开时 B07 保存当前焦点，关闭后按保存的身份恢复；触发元素在打开前被卸载时只记录 stale 诊断，不回退到相邻元素。
 - 模态面板的初始焦点是面板根（`tab-index=-1`）；Tab 进入正文中的第一个可聚焦控件。没有可聚焦内容时焦点仍停在面板上，Escape 仍有目标。
-- 非模态面板没有焦点陷阱、没有背景 inert，也不在打开时移动焦点。Tab 按整棵树的前序顺序经过页面与面板内容；关闭不恢复焦点。
+- 非模态面板没有焦点陷阱、没有背景 inert。给出 `trigger` 时，面板打开后焦点移到面板表面（`tab-index=-1`），Escape 或显式关闭后焦点回到 `trigger`；外点、焦点已移走与生命周期原因不恢复。不给 `trigger` 时面板是工具窗口：打开与关闭都不移动焦点，Tab 按整棵树的前序顺序经过页面与面板内容。
 - 背景元素对指针命中、键盘、程序化激活、UIA 动作与窗口级滚动的 inert 只由 topmost 模态作用域产生；非模态面板不建立作用域。
 
 ## 动效与外观
@@ -133,7 +141,7 @@ Escape 只作用于焦点路径上的框架子树。模态面板的焦点被 B07
 
 | 层 | 位置 | 覆盖 |
 | --- | --- | --- |
-| 组件单元 | `crates/ui/src/sheet/tests.rs` | 选项默认、打开/关闭、模态/非模态语义、贴边 inset、逻辑行、Escape、背板策略、受控收敛、关闭原因、Sheet 拒绝非模态 |
+| 组件单元 | `crates/ui/src/sheet/tests.rs` | 选项默认、打开/关闭、模态/非模态语义、贴边 inset、逻辑行、Escape、背板策略、受控收敛、关闭原因、Sheet 拒绝非模态、`trigger` 的焦点进入与恢复 |
 | 公共入口 | `crates/zenui/tests/ui/sheet.rs` | 只经 `zenui::ui` 与默认宏根挂载、打开与关闭 |
 | 公共测试宿主 | `crates/test/tests/test_host/sheet.rs` | 四边几何与 RTL 逻辑边、Tab 陷阱与焦点恢复、背景 inert、背板策略、嵌套 AlertDialog 的 Escape 顺序、非模态页面交互与无陷阱、显式外点层、进出场与 reduced motion、UIA Pane/IsDialog/HelpText 与隐藏内容 |
 | 场景 | `crates/render/tests/scene/motion.rs`、`crates/render/tests/scene/overlay.rs` | `slide-from` 的进入平移、逻辑边方向、reduced motion、`hit-transparent` 的穿透与子元素命中 |

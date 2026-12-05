@@ -126,8 +126,8 @@ fn high_contrast_maps_host_colors_to_roles() {
     assert_eq!(color(ColorToken::Input), HC.window);
     assert_eq!(color(ColorToken::Foreground), HC.window_text);
     assert_eq!(color(ColorToken::Muted), HC.button_face);
-    assert_eq!(color(ColorToken::MutedHover), HC.button_highlight);
-    assert_eq!(color(ColorToken::MutedPressed), HC.button_shadow);
+    assert_eq!(color(ColorToken::MutedHover), HC.button_face);
+    assert_eq!(color(ColorToken::MutedPressed), HC.button_face);
     assert_eq!(color(ColorToken::MutedForeground), HC.gray_text);
     assert_eq!(color(ColorToken::DisabledForeground), HC.gray_text);
     assert_eq!(color(ColorToken::Border), HC.window_frame);
@@ -413,6 +413,8 @@ const TEXT_PAIRS: &[(ColorToken, ColorToken)] = &[
     (ColorToken::CodeForeground, ColorToken::Code),
     (ColorToken::SelectionForeground, ColorToken::Selection),
     (ColorToken::MutedForeground, ColorToken::Background),
+    (ColorToken::Foreground, ColorToken::MutedHover),
+    (ColorToken::Foreground, ColorToken::MutedPressed),
 ];
 
 /// 相对亮度（WCAG 2.x）。

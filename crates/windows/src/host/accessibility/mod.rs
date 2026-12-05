@@ -66,16 +66,17 @@ use windows::Win32::UI::Accessibility::{
     UIA_GridItemColumnPropertyId, UIA_GridItemColumnSpanPropertyId, UIA_GridItemPatternId,
     UIA_GridItemRowPropertyId, UIA_GridItemRowSpanPropertyId, UIA_GridPatternId,
     UIA_GridRowCountPropertyId, UIA_GroupControlTypeId, UIA_HasKeyboardFocusPropertyId,
-    UIA_HeaderItemControlTypeId, UIA_HelpTextPropertyId, UIA_HyperlinkControlTypeId,
-    UIA_ImageControlTypeId, UIA_InvokePatternId, UIA_IsContentElementPropertyId,
-    UIA_IsControlElementPropertyId, UIA_IsDataValidForFormPropertyId, UIA_IsDialogPropertyId,
-    UIA_IsEnabledPropertyId, UIA_IsKeyboardFocusablePropertyId, UIA_IsOffscreenPropertyId,
-    UIA_IsPasswordPropertyId, UIA_IsRequiredForFormPropertyId, UIA_ItemStatusPropertyId,
-    UIA_LevelPropertyId, UIA_ListControlTypeId, UIA_ListItemControlTypeId,
-    UIA_LiveSettingPropertyId, UIA_MenuControlTypeId, UIA_MenuItemControlTypeId,
-    UIA_NamePropertyId, UIA_NativeWindowHandlePropertyId, UIA_OrientationPropertyId,
-    UIA_PaneControlTypeId, UIA_PositionInSetPropertyId, UIA_ProcessIdPropertyId,
-    UIA_ProgressBarControlTypeId, UIA_ProviderDescriptionPropertyId, UIA_RadioButtonControlTypeId,
+    UIA_HeaderItemControlTypeId, UIA_HeadingLevelPropertyId, UIA_HelpTextPropertyId,
+    UIA_HyperlinkControlTypeId, UIA_ImageControlTypeId, UIA_InvokePatternId,
+    UIA_IsContentElementPropertyId, UIA_IsControlElementPropertyId,
+    UIA_IsDataValidForFormPropertyId, UIA_IsDialogPropertyId, UIA_IsEnabledPropertyId,
+    UIA_IsKeyboardFocusablePropertyId, UIA_IsOffscreenPropertyId, UIA_IsPasswordPropertyId,
+    UIA_IsRequiredForFormPropertyId, UIA_ItemStatusPropertyId, UIA_LevelPropertyId,
+    UIA_ListControlTypeId, UIA_ListItemControlTypeId, UIA_LiveSettingPropertyId,
+    UIA_MenuControlTypeId, UIA_MenuItemControlTypeId, UIA_NamePropertyId,
+    UIA_NativeWindowHandlePropertyId, UIA_OrientationPropertyId, UIA_PaneControlTypeId,
+    UIA_PositionInSetPropertyId, UIA_ProcessIdPropertyId, UIA_ProgressBarControlTypeId,
+    UIA_ProviderDescriptionPropertyId, UIA_RadioButtonControlTypeId,
     UIA_RangeValueIsReadOnlyPropertyId, UIA_RangeValueLargeChangePropertyId,
     UIA_RangeValueMaximumPropertyId, UIA_RangeValueMinimumPropertyId, UIA_RangeValuePatternId,
     UIA_RangeValueSmallChangePropertyId, UIA_RangeValueValuePropertyId, UIA_ScrollItemPatternId,
@@ -1495,6 +1496,13 @@ impl IRawElementProviderSimple_Impl for ZenProvider_Impl {
             return Ok(i32_variant(RowOrColumnMajor_RowMajor.0));
         }
         if propertyid == UIA_LevelPropertyId
+            && let Some(level) = node.level
+        {
+            return Ok(i32_variant(i32::from(level)));
+        }
+        // UIA 的 Level 是树项层级；标题层级是另一个属性，只发布在 heading 上。
+        if propertyid == UIA_HeadingLevelPropertyId
+            && node.role() == Some(Role::Heading)
             && let Some(level) = node.level
         {
             return Ok(i32_variant(i32::from(level)));

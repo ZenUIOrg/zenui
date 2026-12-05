@@ -108,6 +108,7 @@ pub(super) fn mount_reorder(
         active,
         on_reorder,
         on_select,
+        options.get_typeahead_timeout(),
     )));
 
     let mut children = Vec::with_capacity(count * 2 + 1);

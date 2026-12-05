@@ -425,6 +425,92 @@ fn keyboard_moves_focus_reorders_and_skips_disabled_items() {
 }
 
 #[test]
+fn typeahead_accumulates_letters_cycles_repeats_and_never_selects() {
+    let mut runtime = Runtime::with_clock(FakeClock::new());
+    let selections: SelectionLog = Rc::new(RefCell::new(Vec::new()));
+    {
+        let selections = Rc::clone(&selections);
+        runtime
+            .mount(move || {
+                DragReorder::builder()
+                    .items(vec![
+                        ReorderItem::new("cat", "Cat"),
+                        ReorderItem::new("car", "Car"),
+                        ReorderItem::new("dog", "Dog"),
+                    ])
+                    .order(ReorderOrder::from(Vec::<String>::new()))
+                    .selected(ReorderSelection::from(Option::<String>::None))
+                    .label(LABEL)
+                    .on_reorder(|_next: Vec<String>| {})
+                    .on_select(move |key: Option<String>| selections.borrow_mut().push(key))
+                    .options(DragReorderOptions::default())
+                    .mount()
+            })
+            .expect("mount reorder");
+    }
+    let cat = label_id(&runtime, "Cat");
+    runtime.focus_node(cat).expect("focus cat");
+    let focused = |runtime: &Runtime| runtime.focused().and_then(|focus| focus.label);
+
+    for character in ['c', 'a'] {
+        runtime
+            .dispatch_intent(Intent::keydown(
+                cat,
+                Key::Character(character),
+                Modifiers::default(),
+            ))
+            .expect("type");
+    }
+    assert_eq!(focused(&runtime), Some(String::from("Cat")));
+
+    runtime
+        .dispatch_intent(Intent::keydown(
+            cat,
+            Key::Character('r'),
+            Modifiers::default(),
+        ))
+        .expect("type");
+    assert_eq!(
+        focused(&runtime),
+        Some(String::from("Car")),
+        "the accumulated query narrows to the row starting with it"
+    );
+
+    runtime
+        .fake_clock()
+        .expect("fake clock")
+        .advance(Duration::from_millis(600));
+    runtime
+        .dispatch_intent(Intent::keydown(
+            label_id(&runtime, "Car"),
+            Key::Character('c'),
+            Modifiers::default(),
+        ))
+        .expect("type");
+    assert_eq!(
+        focused(&runtime),
+        Some(String::from("Cat")),
+        "the query restarts after the timeout"
+    );
+    runtime
+        .dispatch_intent(Intent::keydown(
+            label_id(&runtime, "Cat"),
+            Key::Character('c'),
+            Modifiers::default(),
+        ))
+        .expect("type");
+    assert_eq!(
+        focused(&runtime),
+        Some(String::from("Car")),
+        "a repeated character cycles through the matching rows"
+    );
+    assert!(
+        selections.borrow().is_empty(),
+        "typeahead moves focus without selecting"
+    );
+}
+
+#[test]
 fn a_controlled_order_accepts_or_ignores_reorder_proposals() {
     #[component]
     fn ControlledReorder(converge: bool, orders: OrderLog) -> MountResult<MountPlan> {

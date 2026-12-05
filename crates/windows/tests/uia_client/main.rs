@@ -34,17 +34,18 @@ use windows::Win32::UI::Accessibility::{
     UIA_ExpandCollapseExpandCollapseStatePropertyId, UIA_GridColumnCountPropertyId,
     UIA_GridItemColumnPropertyId, UIA_GridItemColumnSpanPropertyId, UIA_GridItemRowPropertyId,
     UIA_GridItemRowSpanPropertyId, UIA_GridRowCountPropertyId, UIA_HeaderItemControlTypeId,
-    UIA_HelpTextPropertyId, UIA_InvokePatternId, UIA_IsDataValidForFormPropertyId,
-    UIA_IsDialogPropertyId, UIA_IsRequiredForFormPropertyId, UIA_ItemStatusPropertyId,
-    UIA_LevelPropertyId, UIA_LiveSettingPropertyId, UIA_MenuControlTypeId,
-    UIA_MenuItemControlTypeId, UIA_PaneControlTypeId, UIA_PositionInSetPropertyId,
-    UIA_ScrollItemPatternId, UIA_ScrollPatternId, UIA_ScrollPatternNoScroll,
-    UIA_SelectionItem_ElementSelectedEventId, UIA_SelectionItemIsSelectedPropertyId,
-    UIA_SelectionItemPatternId, UIA_SelectionPatternId, UIA_SizeOfSetPropertyId,
-    UIA_TableControlTypeId, UIA_TableRowOrColumnMajorPropertyId, UIA_TextPatternId,
-    UIA_TogglePatternId, UIA_ToggleToggleStatePropertyId, UIA_ToolTipControlTypeId,
-    UIA_TreeItemControlTypeId, UIA_ValuePatternId, UIA_ValueValuePropertyId,
-    UIA_WindowControlTypeId, UIA_WindowIsModalPropertyId, UIA_WindowIsTopmostPropertyId,
+    UIA_HeadingLevelPropertyId, UIA_HelpTextPropertyId, UIA_InvokePatternId,
+    UIA_IsDataValidForFormPropertyId, UIA_IsDialogPropertyId, UIA_IsRequiredForFormPropertyId,
+    UIA_ItemStatusPropertyId, UIA_LevelPropertyId, UIA_LiveSettingPropertyId,
+    UIA_MenuControlTypeId, UIA_MenuItemControlTypeId, UIA_PaneControlTypeId,
+    UIA_PositionInSetPropertyId, UIA_ScrollItemPatternId, UIA_ScrollPatternId,
+    UIA_ScrollPatternNoScroll, UIA_SelectionItem_ElementSelectedEventId,
+    UIA_SelectionItemIsSelectedPropertyId, UIA_SelectionItemPatternId, UIA_SelectionPatternId,
+    UIA_SizeOfSetPropertyId, UIA_TableControlTypeId, UIA_TableRowOrColumnMajorPropertyId,
+    UIA_TextControlTypeId, UIA_TextPatternId, UIA_TogglePatternId, UIA_ToggleToggleStatePropertyId,
+    UIA_ToolTipControlTypeId, UIA_TreeItemControlTypeId, UIA_ValuePatternId,
+    UIA_ValueValuePropertyId, UIA_WindowControlTypeId, UIA_WindowIsModalPropertyId,
+    UIA_WindowIsTopmostPropertyId,
 };
 use windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow;
 use windows::core::BSTR;
@@ -323,6 +324,7 @@ fn a_uia_client_reads_access_key_and_accelerator_key() {
 fn StructureClientProbe() -> MountResult<MountPlan> {
     view! {
         <view role="main">
+            <view role="heading" level="3" aria:label="Scores section" />
             <view role="table" aria:label="Scores table">
                 <view role="row" aria:label="Header row">
                     <view role="columnheader" aria:label="Player" />
@@ -402,6 +404,14 @@ fn a_uia_client_reads_grid_table_and_tree_structure_properties() {
     assert_eq!(i32_property(&cell, UIA_GridItemColumnPropertyId), 1);
     assert_eq!(i32_property(&cell, UIA_GridItemRowSpanPropertyId), 1);
     assert_eq!(i32_property(&cell, UIA_GridItemColumnSpanPropertyId), 1);
+
+    let heading = harness.find_named("Scores section");
+    assert_eq!(control_type(&heading), UIA_TextControlTypeId.0);
+    assert_eq!(
+        i32_property(&heading, UIA_HeadingLevelPropertyId),
+        3,
+        "a heading publishes its level as HeadingLevel"
+    );
 
     let src = harness.find_named("src");
     assert_eq!(control_type(&src), UIA_TreeItemControlTypeId.0);

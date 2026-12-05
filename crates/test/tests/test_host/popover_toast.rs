@@ -350,6 +350,25 @@ fn a_popconfirm_focuses_cancel_for_the_danger_variant_and_returns_focus() {
     );
 }
 
+#[test]
+fn a_popconfirm_points_its_alert_dialog_at_the_message() {
+    let mut app = TestApp::new();
+    app.declare_windows(|catalog| {
+        catalog.window(WindowSpec::new("main").primary(), confirm_window)?;
+        Ok(())
+    })
+    .expect("catalog");
+    let window = app.show("main").expect("show");
+    let mut win = app.window(window).expect("view");
+
+    win.click("Delete item").expect("open the confirm");
+    let a11y = win.a11y().expect("accessibility tree");
+    let dialog = a11y
+        .find_name("Delete confirmation")
+        .expect("the alert dialog");
+    assert_eq!(dialog.help_text(), Some("Delete this item?"));
+}
+
 fn hover_window(_: WindowCtx) -> MountResult<MountPlan> {
     let controller = PopoverController::new(
         PopoverOptions::default().triggers(PopoverTrigger::HOVER | PopoverTrigger::CLICK),
