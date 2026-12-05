@@ -15,6 +15,7 @@ serde_json.workspace = true
 zenui-macro.workspace = true
 zenui-render.workspace = true
 zenui-runtime.workspace = true
+zenui-ui.workspace = true
 
 [lints]
 workspace = true

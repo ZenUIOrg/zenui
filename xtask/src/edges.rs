@@ -80,7 +80,7 @@ const ALLOWED: &[(&str, &[&str])] = &[
     ("zenui-gallery", &["zenui", "zenui-render", "zenui-windows"]),
     (
         "zenui-perf",
-        &["zenui-macro", "zenui-render", "zenui-runtime"],
+        &["zenui-macro", "zenui-render", "zenui-runtime", "zenui-ui"],
     ),
     ("zenui-test", &["zenui", "zenui-render", "zenui-host"]),
     (

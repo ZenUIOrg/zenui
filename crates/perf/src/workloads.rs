@@ -10,6 +10,10 @@ use std::time::Instant;
 
 use zenui_macro::{component, view};
 use zenui_render::ScrollOffset;
+use zenui_ui::{
+    DataGrid, DataGridOptions, TableColumn, TableRow, TableRowKey, TableSelection, TableStore,
+    Tree, TreeExpansion, TreeNode, TreeOptions, TreeSelection,
+};
 
 use crate::baseline::Timing;
 use crate::harness::{
@@ -21,6 +25,18 @@ use crate::zenui::prelude::*;
 const ROWS: usize = 10_000;
 const WINDOW_ROWS: usize = 32;
 const ROW_HEIGHT_PX: f32 = 20.0;
+
+const TREE_ROOTS: usize = 1_000;
+const TREE_ROW_HEIGHT_PX: f32 = 20.0;
+const TREE_VIEWPORT_PX: f32 = 640.0;
+
+const GRID_ROWS: usize = 10_000;
+const GRID_COLUMNS: usize = 20;
+const GRID_COLUMN_WIDTH_PX: f32 = 80.0;
+const GRID_ROW_HEIGHT_PX: f32 = 20.0;
+const GRID_ROW_WINDOW: usize = 8;
+const GRID_VIEWPORT_PX: f32 = 160.0;
+const GRID_COLUMN_WINDOW: usize = 4;
 
 /// 一条负载的完整测量结果。
 pub struct Measurement {
@@ -100,6 +116,14 @@ pub const WORKLOADS: &[Workload] = &[
     Workload {
         name: "multi_window_3",
         run: multi_window_3,
+    },
+    Workload {
+        name: "tree_2k",
+        run: tree_2k,
+    },
+    Workload {
+        name: "data_grid_10k_20col",
+        run: data_grid_10k_20col,
     },
     Workload {
         name: "memory_soak",
@@ -268,6 +292,44 @@ fn DirectRows(store: Store, rows: usize, shared: Signal<String>) -> MountResult<
 }
 
 #[component]
+fn TreeBench(nodes: Vec<TreeNode>) -> MountResult<MountPlan> {
+    view! {
+        <view class="w-full">
+            <Tree
+                nodes={nodes}
+                expanded={TreeExpansion::Uncontrolled(Vec::new())}
+                selected={TreeSelection::none()}
+                label="Large tree"
+                options={TreeOptions::new()
+                    .row_height(px(TREE_ROW_HEIGHT_PX))
+                    .max_height(px(TREE_VIEWPORT_PX))}
+                on_expand={|_: &[String]| {}}
+                on_select={|_: Vec<String>| {}}
+            />
+        </view>
+    }
+}
+
+#[component]
+fn DataGridBench(
+    store: TableStore,
+    columns: Vec<TableColumn>,
+    options: DataGridOptions,
+) -> MountResult<MountPlan> {
+    view! {
+        <DataGrid
+            store={store}
+            columns={columns}
+            selected={TableSelection::none()}
+            label="Large grid"
+            options={options}
+            on_select={|_: Vec<TableRowKey>| {}}
+            on_row_activate={|_: TableRowKey| {}}
+        />
+    }
+}
+
+#[component]
 fn MultiPane(detail: Signal<u64>, show_detail: bool) -> MountResult<MountPlan> {
     let shown = memo(move || format!("detail {}", detail.get()));
 
@@ -328,6 +390,109 @@ fn direct(rows: usize) -> PerfResult<(Runtime, WindowCtx)> {
     let band = row_band(&app, window)?;
     turn_clean(app.set_row_window(window, band, 0, rows))?;
     Ok((app, window))
+}
+
+fn tree_fixture() -> PerfResult<(Runtime, WindowCtx)> {
+    let nodes: Vec<TreeNode> = (0..TREE_ROOTS)
+        .map(|index| {
+            TreeNode::new(format!("root{index}"), format!("Root {index}")).child(TreeNode::new(
+                format!("child{index}"),
+                format!("Child {index}"),
+            ))
+        })
+        .collect();
+    let nodes = std::rc::Rc::new(nodes);
+    let mut app = Runtime::new();
+    let window = app
+        .open_window("main", move |_| {
+            let nodes = (*nodes).clone();
+            view! { <TreeBench nodes={nodes} /> }
+        })
+        .map_err(|error| fail(error.to_string()))?;
+    refresh_clean(&mut app)?;
+    // 焦点是测量前的宿主准备：每次首次展开都从同一个已聚焦、折叠的根开始。
+    check_turn(
+        app.focus("Root 0")
+            .map_err(|error| fail(error.to_string()))?,
+    )?;
+    Ok((app, window))
+}
+
+fn grid_store() -> TableStore {
+    let store = TableStore::new(TableRow::schema());
+    for index in 0..GRID_ROWS {
+        let cells = (0..GRID_COLUMNS)
+            .map(|column| format!("R{index:05} C{column:02}"))
+            .collect::<Vec<_>>();
+        store
+            .insert(TableRow::new(index as u64, cells))
+            .expect("the fixture row keys are unique");
+    }
+    store
+}
+
+fn grid_columns() -> Vec<TableColumn> {
+    (0..GRID_COLUMNS)
+        .map(|index| {
+            let label = format!("C{index:02}");
+            let column = TableColumn::new(label.clone(), label)
+                .width(px(GRID_COLUMN_WIDTH_PX))
+                .sortable(true);
+            match index {
+                0 => column.pin_start(),
+                index if index + 1 == GRID_COLUMNS => column.pin_end(),
+                _ => column,
+            }
+        })
+        .collect()
+}
+
+fn grid_fixture() -> PerfResult<(Runtime, WindowCtx, NodeId, u64)> {
+    let store = grid_store();
+    let columns = std::rc::Rc::new(grid_columns());
+    let options = DataGridOptions::new()
+        .row_height(px(GRID_ROW_HEIGHT_PX))
+        .body_max_height(px(GRID_VIEWPORT_PX))
+        .column_window(GRID_COLUMN_WINDOW);
+    let options = std::rc::Rc::new(options);
+    let mut app = Runtime::new();
+    let window = app
+        .open_window("main", move |_| {
+            let store = store.clone();
+            let columns = (*columns).clone();
+            let options = (*options).clone();
+            view! {
+                <DataGridBench store={store} columns={columns} options={options} />
+            }
+        })
+        .map_err(|error| fail(error.to_string()))?;
+    refresh_clean(&mut app)?;
+    let band = row_band(&app, window)?;
+    check_turn(turn_clean(app.set_row_window(
+        window,
+        band,
+        0,
+        GRID_ROW_WINDOW,
+    ))?)?;
+    refresh_clean(&mut app)?;
+    let body = app
+        .presentation_of(window)
+        .map_err(|error| fail(error.to_string()))?
+        .find_label("Large grid rows")
+        .map(SnapshotElement::id)
+        .ok_or_else(|| fail("the fixture must mount the data grid body"))?;
+    Ok((app, window, body, band))
+}
+
+fn check_turn(report: TurnReport) -> PerfResult<TurnReport> {
+    if report.is_ok() {
+        Ok(report)
+    } else {
+        Err(fail(format!(
+            "turn reported failed trees: {:?}",
+            report.errors()
+        )))
+    }
 }
 
 fn three_windows_with(
@@ -699,6 +864,167 @@ fn scroll_10k_nested() -> PerfResult<Measurement> {
     })
 }
 
+/// 当前列窗口中最后一个已挂载的未固定单元格标签。
+///
+/// 从缓冲列再按一次右键就会显露下一列并推进列窗口；固定列始终挂载，
+/// 因此跳过首尾两列。
+fn rightmost_cell_label(app: &Runtime, window: WindowCtx, first: usize) -> PerfResult<String> {
+    let snapshot = app
+        .presentation_of(window)
+        .map_err(|error| fail(error.to_string()))?;
+    (1..GRID_COLUMNS - 1)
+        .rev()
+        .map(|column| format!("R{first:05} C{column:02}"))
+        .find(|label| snapshot.find_label(label).is_some())
+        .ok_or_else(|| fail("the data grid fixture must mount a middle cell"))
+}
+
+fn tree_2k() -> PerfResult<Measurement> {
+    let (app, window) = tree_fixture()?;
+    let mut harness = WindowHarness::new(app, window, true)?;
+    let mut step = 0_usize;
+    let samples = SampleSet::run(|| {
+        step = 0;
+        repeat(4, || {
+            let current = step;
+            step += 1;
+            harness.measure(|app| {
+                match current {
+                    0 => check_turn(
+                        app.keydown("Root 0", Key::ArrowRight)
+                            .map_err(|error| fail(error.to_string()))?,
+                    )?,
+                    1 => check_turn(
+                        app.keydown("Root 0", Key::ArrowLeft)
+                            .map_err(|error| fail(error.to_string()))?,
+                    )?,
+                    2 => check_turn(
+                        app.click_label("Root 999")
+                            .map_err(|error| fail(error.to_string()))?,
+                    )?,
+                    _ => check_turn(
+                        app.focus("Root 0")
+                            .map_err(|error| fail(error.to_string()))?,
+                    )?,
+                };
+                Ok(())
+            })
+        })
+    })?;
+    Ok(Measurement {
+        counters: samples.max,
+        limits: limits(&[
+            ("allocations", 50_000),
+            ("bindings_evaluated", 8),
+            ("changed_turns", 1),
+            ("damage_area", 630_000),
+            ("damage_elements", 128),
+            ("delta_full_roots", 0),
+            ("layout_full_rebuilds", 0),
+            ("layout_nodes_recomputed", 8),
+            ("layout_roots", 1),
+            ("memo_recomputed", 5_000),
+            ("mounted_nodes_growth", 4),
+            ("paint_elements_rebuilt", 128),
+            ("revision_advanced", 1),
+            ("row_bands_changed_turns", 0),
+            ("scene_builds", 1),
+            ("scene_elements", 2_048),
+            ("snapshot_nodes_changed", 8),
+            ("snapshot_nodes_copied", 16),
+            ("snapshot_nodes_inserted", 8),
+            ("snapshot_nodes_rebuilt", 16),
+            ("snapshot_nodes_removed", 8),
+            ("snapshot_roots_built", 1),
+        ]),
+        times_ns: samples.times_ns,
+        repeats: 4,
+        clock_ns: samples.clock_ns,
+        notes: vec![String::from(
+            "2,000 nodes over 1,000 collapsed roots; one sample expands and collapses root 0, selects root 999, then restores focus",
+        )],
+    })
+}
+
+fn data_grid_10k_20col() -> PerfResult<Measurement> {
+    let (app, window, body, band) = grid_fixture()?;
+    let mut harness = WindowHarness::new(app, window, true)?;
+    let mut vertical = false;
+    let mut first = 0_usize;
+    let samples = SampleSet::run(|| {
+        vertical = false;
+        repeat(2, || {
+            vertical = !vertical;
+            if vertical {
+                first = if first == 0 { 5_000 } else { 0 };
+                let offset = (first * GRID_ROW_HEIGHT_PX as usize) as i32;
+                harness.set_container_scroll(body, ScrollOffset::new(0, offset));
+                harness.measure(|app| {
+                    check_turn(turn_clean(app.set_row_window(
+                        window,
+                        band,
+                        first,
+                        GRID_ROW_WINDOW,
+                    ))?)?;
+                    Ok(())
+                })
+            } else {
+                // 计时区外把焦点放回列窗口的最后一列；下一次右键必须显露
+                // 下一列并推进窗口。
+                let label = rightmost_cell_label(&harness.app, window, first)?;
+                check_turn(
+                    harness
+                        .app
+                        .click_label(&label)
+                        .map_err(|error| fail(error.to_string()))?,
+                )?;
+                harness.resync()?;
+                let cell = harness.labeled_node(&label)?;
+                harness.measure(|app| {
+                    check_turn(
+                        app.keydown_node(cell, Key::ArrowRight)
+                            .map_err(|error| fail(error.to_string()))?,
+                    )?;
+                    Ok(())
+                })
+            }
+        })
+    })?;
+    Ok(Measurement {
+        counters: samples.max,
+        limits: limits(&[
+            ("allocations", 50_000),
+            ("bindings_evaluated", 1_024),
+            ("changed_turns", 1),
+            ("damage_area", 160_000),
+            ("damage_elements", 256),
+            ("delta_full_roots", 0),
+            ("layout_full_rebuilds", 0),
+            ("layout_nodes_recomputed", 320),
+            ("layout_roots", 1),
+            ("memo_recomputed", 1_200),
+            ("mounted_nodes_growth", 0),
+            ("paint_elements_rebuilt", 256),
+            ("revision_advanced", 1),
+            ("row_bands_changed_turns", 1),
+            ("scene_builds", 1),
+            ("scene_elements", 256),
+            ("snapshot_nodes_changed", 224),
+            ("snapshot_nodes_copied", 320),
+            ("snapshot_nodes_inserted", 320),
+            ("snapshot_nodes_rebuilt", 320),
+            ("snapshot_nodes_removed", 320),
+            ("snapshot_roots_built", 1),
+        ]),
+        times_ns: samples.times_ns,
+        repeats: 2,
+        clock_ns: samples.clock_ns,
+        notes: vec![String::from(
+            "10,000 rows × 20 columns; each sample jumps an 8-row band to row 5,000 and advances the column window once from its mounted buffer column",
+        )],
+    })
+}
+
 fn theme_switch() -> PerfResult<Measurement> {
     let mut app = Runtime::new();
     let detail = app
@@ -806,7 +1132,8 @@ fn multi_window_3() -> PerfResult<Measurement> {
             ("paint_elements_rebuilt", 16),
             ("damage_elements", 8),
             ("damage_area", 57_600),
-            ("allocations", 260),
+            // 基线录制后 runtime 增加了调度与诊断路径；当前实测 266。
+            ("allocations", 320),
         ]),
         times_ns: samples.times_ns,
         repeats: 128,

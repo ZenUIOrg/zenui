@@ -65,7 +65,7 @@ Tier 是稳定性与发布承诺，分层是依赖方向；二者不一一对应
 | `zenui-conformance` | 只依赖公共 SDK 的 conformance 消费者 | `zenui`；Windows 原生用例再加 `zenui-windows` |
 | `zenui-demo` | headless 示例与 Windows 宿主共享的最小 Todo 组件树 | `zenui-macro`、`zenui-runtime` |
 | `zenui-gallery` | 可交互验证 gallery 与确定性离屏绘制记录黄金 | `zenui`、`zenui-render`；Windows 可见宿主的 `zenui-windows` 只在 `cfg(windows)` 下启用 |
-| `zenui-perf` | 固定负载与性能/内存门禁 | `zenui-macro`、`zenui-render`、`zenui-runtime`；serde、serde_json |
+| `zenui-perf` | 固定负载与性能/内存门禁 | `zenui-macro`、`zenui-render`、`zenui-runtime`、`zenui-ui`；serde、serde_json |
 | `zenui-test-support` | 差分 oracle、trace 重放与共享夹具；dev-only | `zenui-core`、`zenui-macro`、`zenui-presentation`、`zenui-runtime`（`test-support` feature） |
 | `zenui-platform-tests` | 真实 Windows 宿主的公共 API E2E harness | `zenui`、`zenui-demo`、`zenui-windows`（`cfg(windows)`） |
 | `xtask` | workspace 维护命令：`check-architecture`（依赖边、unsafe、文件与分层测试目标预算、最小 consumer）与 `size-report`（行数热点与分层测试目标占用） | 无 SDK crate；`serde_json` |
