@@ -188,6 +188,27 @@ impl State {
         Ok(())
     }
 
+    /// 校验一组引用；任一失效、跨 runtime 或超限都返回固定消息。
+    pub(crate) fn element_refs_binding_check(
+        &self,
+        references: &[ElementRefId],
+    ) -> Result<(), &'static str> {
+        references
+            .iter()
+            .try_for_each(|reference| self.element_ref_binding_check(*reference))
+    }
+
+    /// 把一组引用绑定到同一个节点；部件与调用方的引用因此指向同一元素。
+    pub(crate) fn bind_element_refs(
+        &mut self,
+        references: &[ElementRefId],
+        node: NodeRef,
+    ) -> Result<(), &'static str> {
+        references
+            .iter()
+            .try_for_each(|reference| self.bind_element_ref(*reference, node))
+    }
+
     /// 把一个已挂载元素登记为引用的最新绑定。
     pub(crate) fn bind_element_ref(
         &mut self,

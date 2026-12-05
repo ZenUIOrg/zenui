@@ -1918,3 +1918,43 @@ where
         handler(event).into_handler_outcome()
     })))
 }
+
+macro_rules! chain_events {
+    ($first:expr, $second:expr; $($variant:ident),+ $(,)?) => {
+        match ($first, $second) {
+            $(
+                (Event::$variant(mut first), Event::$variant(mut second)) => {
+                    Ok(Event::$variant(Box::new(move |event| {
+                        let outcome = first(event);
+                        if outcome.is_err() {
+                            return outcome;
+                        }
+                        let later = second(event);
+                        if later.is_err() { later } else { outcome }
+                    })))
+                }
+            )+
+            (first, second) => Err((first, second)),
+        }
+    };
+}
+/// 把两个同种事件合并成一个处理器。
+///
+/// 合并后的处理器先运行 `first`：它返回错误时停止，否则再运行 `second`，
+/// 任一错误优先返回。两个处理器收到同一份载荷，`consume` 与
+/// `prevent_default` 的结果按最终 flow 结算。种类不同返回
+/// `Err((first, second))`，调用方据此判断两个事件是否冲突。
+pub fn chain_events(first: Event, second: Event) -> Result<Event, (Event, Event)> {
+    chain_events!(
+        first, second;
+        Click, ClickCapture, ClickBubble, DblClick, ContextMenu, ContextMenuCapture,
+        ContextMenuBubble, Input, Change, Submit, KeyDown, KeyDownCapture, KeyDownBubble, Focus,
+        Blur, CompositionStart, CompositionUpdate, CompositionEnd, CompositionCancel, PointerDown,
+        PointerDownCapture, PointerDownBubble, PointerMove, PointerMoveCapture, PointerMoveBubble,
+        PointerUp, PointerUpCapture, PointerUpBubble, PointerCancel, PointerCancelCapture,
+        PointerCancelBubble, PointerEnter, PointerLeave, GestureTap, GestureLongPress,
+        GesturePanStart, GesturePanMove, GesturePanEnd, GesturePanCancel, GesturePinchStart,
+        GesturePinchMove, GesturePinchEnd, GesturePinchCancel, Wheel, WheelCapture, WheelBubble,
+        AnchorVisibility, AnchorLost, WindowHidden, WindowClosed, EnterFinished, ExitFinished,
+    )
+}

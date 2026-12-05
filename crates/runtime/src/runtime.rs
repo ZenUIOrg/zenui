@@ -1262,8 +1262,8 @@ pub enum MountedNode {
 pub struct MountedElement {
     id: NodeId,
     children: Vec<MountedNode>,
-    /// 绑定到此元素的引用槽位与代际；卸载时据此移除自己的绑定。
-    element_ref: Option<(u32, u32)>,
+    /// 绑定到此元素的引用槽位与代际；卸载时据此逐个移除自己的绑定。
+    element_refs: Vec<(u32, u32)>,
     /// 属性里存在引用关系目标；快照构建因此不使用干净子树复用，关系目标
     /// 变化才能在引用元素不是祖先时进入语义。
     ref_relations: bool,

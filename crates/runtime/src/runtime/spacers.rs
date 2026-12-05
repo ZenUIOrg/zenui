@@ -69,7 +69,7 @@ pub(crate) fn ensure_spacers(
             MountedElement {
                 id,
                 children: Vec::new(),
-                element_ref: None,
+                element_refs: Vec::new(),
                 ref_relations: false,
                 active_descendant: None,
                 active_descendant_dynamic: false,

@@ -97,9 +97,12 @@ pub struct ElementPlan {
     pub tag: &'static str,
     #[doc(hidden)]
     pub intrinsic: Option<Intrinsic>,
-    /// 绑定到这个元素的引用来源；`None` 表示元素不暴露引用。
+    /// 绑定到这个元素的引用来源；空表示元素不暴露引用。
+    ///
+    /// 一个元素可以绑定多个引用：部件与调用方各自的能力句柄都指向同一个
+    /// 元素，卸载时逐个解除。
     #[doc(hidden)]
-    pub element_ref: Option<ElementRefId>,
+    pub element_refs: Vec<ElementRefId>,
     #[doc(hidden)]
     pub attrs: Vec<Attr>,
     #[doc(hidden)]
@@ -926,7 +929,14 @@ pub fn keyed_attr(name: &'static str, key: AttrKey, value: impl IntoAttr) -> Att
 /// `tag` 是 intrinsic 标签名；直接构造绕过宏的展开期校验，未登记名称的
 /// 类型化身份为 `None`。
 pub fn element(tag: &'static str, attrs: Vec<Attr>, children: Vec<PlanNode>) -> PlanNode {
-    element_at(tag, None, attrs, ClassList::empty(), Vec::new(), children)
+    element_at(
+        tag,
+        Vec::new(),
+        attrs,
+        ClassList::empty(),
+        Vec::new(),
+        children,
+    )
 }
 
 /// 构造带元素引用的 intrinsic 元素。
@@ -942,7 +952,7 @@ pub fn element_with_ref(
 ) -> PlanNode {
     element_at(
         tag,
-        Some(element_ref.into_element_ref()),
+        vec![element_ref.into_element_ref()],
         attrs,
         ClassList::empty(),
         Vec::new(),
@@ -960,7 +970,7 @@ pub fn styled_element(
 ) -> PlanNode {
     element_at(
         tag,
-        None,
+        Vec::new(),
         attrs,
         class_styles.into(),
         inline_styles,
@@ -979,7 +989,7 @@ pub fn styled_element_with_ref(
 ) -> PlanNode {
     element_at(
         tag,
-        Some(element_ref.into_element_ref()),
+        vec![element_ref.into_element_ref()],
         attrs,
         class_styles.into(),
         inline_styles,
@@ -989,7 +999,7 @@ pub fn styled_element_with_ref(
 
 fn element_at(
     tag: &'static str,
-    element_ref: Option<ElementRefId>,
+    element_refs: Vec<ElementRefId>,
     attrs: Vec<Attr>,
     class_styles: ClassList,
     inline_styles: Vec<InlineStyle>,
@@ -998,7 +1008,7 @@ fn element_at(
     PlanNode::Element(ElementPlan {
         tag,
         intrinsic: Intrinsic::from_name(tag).ok(),
-        element_ref,
+        element_refs,
         attrs,
         class_styles,
         inline_styles,
@@ -1015,7 +1025,7 @@ pub fn intrinsic_element(
 ) -> PlanNode {
     intrinsic_element_at(
         intrinsic,
-        None,
+        Vec::new(),
         attrs,
         ClassList::empty(),
         Vec::new(),
@@ -1033,7 +1043,7 @@ pub fn intrinsic_element_with_ref(
 ) -> PlanNode {
     intrinsic_element_at(
         intrinsic,
-        Some(element_ref.into_element_ref()),
+        vec![element_ref.into_element_ref()],
         attrs,
         ClassList::empty(),
         Vec::new(),
@@ -1052,7 +1062,7 @@ pub fn intrinsic_styled_element(
 ) -> PlanNode {
     intrinsic_element_at(
         intrinsic,
-        None,
+        Vec::new(),
         attrs,
         class_styles.into(),
         inline_styles,
@@ -1072,7 +1082,7 @@ pub fn intrinsic_styled_element_with_ref(
 ) -> PlanNode {
     intrinsic_element_at(
         intrinsic,
-        Some(element_ref.into_element_ref()),
+        vec![element_ref.into_element_ref()],
         attrs,
         class_styles.into(),
         inline_styles,
@@ -1082,7 +1092,7 @@ pub fn intrinsic_styled_element_with_ref(
 
 fn intrinsic_element_at(
     intrinsic: Intrinsic,
-    element_ref: Option<ElementRefId>,
+    element_refs: Vec<ElementRefId>,
     attrs: Vec<Attr>,
     class_styles: ClassList,
     inline_styles: Vec<InlineStyle>,
@@ -1091,7 +1101,7 @@ fn intrinsic_element_at(
     PlanNode::Element(ElementPlan {
         tag: intrinsic.name(),
         intrinsic: Some(intrinsic),
-        element_ref,
+        element_refs,
         attrs,
         class_styles,
         inline_styles,
