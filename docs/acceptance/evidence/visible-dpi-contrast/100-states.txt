@@ -1,0 +1,250 @@
+﻿[12:54:05.530] sysinfo: os=Microsoft Windows NT 6.2.9200.0 machine=DESKTOP-4VAQLS2
+[12:54:05.532] monitor[0] rect=(0,0)-(2560,1600) work=(0,0)-(2560,1528) primary=True dpi=144x144 rc=0
+[12:54:05.537] virtual screen: x=0 y=0 w=2560 h=1600
+[12:54:05.539] dpiget: path[0] adapter=72568:0 sourceId=0 targetId=4357 rc=0 min=-4 cur=-2 max=2
+[12:54:05.539] hcstate: ok=True flags=0xFE on=False scheme='高对比黑色'
+[12:54:05.540] syscolor: COLOR_WINDOW=(255,255,255) COLOR_WINDOWTEXT=(0,0,0) COLOR_WINDOWFRAME=(100,100,100) COLOR_BTNFACE=(240,240,240) COLOR_BTNTEXT=(0,0,0) COLOR_BTNHILIGHT=(255,255,255) COLOR_BTNSHADOW=(160,160,160) COLOR_GRAYTEXT=(109,109,109) COLOR_HIGHLIGHT=(0,120,212) COLOR_HIGHLIGHTTEXT=(255,255,255)
+[12:54:05.541] monitor[0] rect=(0,0)-(2560,1600) work=(0,0)-(2560,1528) primary=True dpi=144x144 rc=0
+[12:54:05.541] virtual screen: x=0 y=0 w=2560 h=1600
+[12:54:05.541] dpiget: path[0] adapter=72568:0 sourceId=0 targetId=4357 rc=0 min=-4 cur=-2 max=2
+[12:54:05.541] hcstate: ok=True flags=0xFE on=False scheme='高对比黑色'
+[12:54:05.541] syscolor: COLOR_WINDOW=(255,255,255) COLOR_WINDOWTEXT=(0,0,0) COLOR_WINDOWFRAME=(100,100,100) COLOR_BTNFACE=(240,240,240) COLOR_BTNTEXT=(0,0,0) COLOR_BTNHILIGHT=(255,255,255) COLOR_BTNSHADOW=(160,160,160) COLOR_GRAYTEXT=(109,109,109) COLOR_HIGHLIGHT=(0,120,212) COLOR_HIGHLIGHTTEXT=(255,255,255)
+[12:54:05.542] dpitarget: range min=-4 cur=-2 max=2 target=96
+[12:54:05.571] dpisetindex: sourceId=0 index=-3 rc=0
+[12:54:06.500] dpisetindex: sourceId=0 index=-4 rc=0
+[12:54:07.405] dpitarget: reached dpi=96 at index=-4
+[12:54:07.405] monitor[0] rect=(0,0)-(2560,1600) work=(0,0)-(2560,1552) primary=True dpi=96x96 rc=0
+[12:54:07.405] virtual screen: x=0 y=0 w=2560 h=1600
+[12:54:08.231] launch: pid=24516 exe=E:\code\mine\zenui\target\debug\zenui-gallery.exe args=
+[12:54:08.853] launch: candidate hwnd=0x62A0D9E class='ZenUIHostWindow' title='ZenUI Gallery'
+[12:54:08.853] launch: hwnd=0x62A0D9E title='ZenUI Gallery'
+[12:54:08.854] rect: window=(130,130)-(1266,949) size=1136x819 client=1120x780 clientOrigin=(138,161) dpi=96 scale=1
+[12:54:10.669] move: to (0,0) ok=True
+[12:54:10.871] rect: window=(0,0)-(1136,819) size=1136x819 client=1120x780 clientOrigin=(8,31) dpi=96 scale=1
+[12:54:10.871] rect: window=(0,0)-(1136,819) size=1136x819 client=1120x780 clientOrigin=(8,31) dpi=96 scale=1
+[12:54:10.956] dump: root type=Window name='ZenUI Gallery' id='' rect=(8,31,1120,780) enabled=True offscreen=False focus=False focusable=False
+[12:54:10.976]   type=TitleBar name='ZenUI Gallery' id='TitleBar' rect=(8,8,1120,23) enabled=True offscreen=False focus=False focusable=False patterns=[]
+[12:54:10.986]     type=MenuBar name='系统菜单栏' id='SystemMenuBar' rect=(8,8,22,22) enabled=True offscreen=False focus=True focusable=True patterns=[]
+[12:54:10.991]       type=MenuItem name='系统' id='Item 1' rect=(8,8,22,22) enabled=True offscreen=False focus=False focusable=True patterns=[ExpandCollapsePatternIdentifiers.Pattern]
+[12:54:10.995]     type=Button name='最小化' id='Minimize' rect=(989,1,47,30) enabled=True offscreen=False focus=False focusable=False patterns=[InvokePatternIdentifiers.Pattern]
+[12:54:10.995]     type=Button name='最大化' id='Maximize' rect=(1036,1,46,30) enabled=True offscreen=False focus=False focusable=False patterns=[InvokePatternIdentifiers.Pattern]
+[12:54:10.996]     type=Button name='关闭' id='Close' rect=(1082,1,47,30) enabled=True offscreen=False focus=False focusable=False patterns=[InvokePatternIdentifiers.Pattern]
+[12:54:10.998]   type=Group name='' id='' rect=(8,31,1120,780) enabled=True offscreen=False focus=False focusable=False patterns=[]
+[12:54:11.001]     type=Group name='' id='' rect=(24,47,176,748) enabled=True offscreen=False focus=False focusable=False patterns=[]
+[12:54:11.005]       type=Text name='ZenUI Gallery' id='' rect=(24,47,176,22) enabled=True offscreen=False focus=False focusable=False patterns=[]
+[12:54:11.007]       type=Text name='Validation pages' id='' rect=(24,77,176,14) enabled=True offscreen=False focus=False focusable=False patterns=[]
+[12:54:11.010]       type=Button name='Actions page' id='' rect=(24,99,176,37) enabled=True offscreen=False focus=False focusable=True patterns=[InvokePatternIdentifiers.Pattern]
+[12:54:11.012]       type=Button name='Forms page' id='' rect=(24,144,176,37) enabled=True offscreen=False focus=False focusable=True patterns=[InvokePatternIdentifiers.Pattern]
+[12:54:11.015]       type=Button name='Overlays page' id='' rect=(24,189,176,37) enabled=True offscreen=False focus=False focusable=True patterns=[InvokePatternIdentifiers.Pattern]
+[12:54:11.017]       type=Button name='Panels page' id='' rect=(24,234,176,37) enabled=True offscreen=False focus=False focusable=True patterns=[InvokePatternIdentifiers.Pattern]
+[12:54:11.020]       type=Button name='Navigation page' id='' rect=(24,279,176,37) enabled=True offscreen=False focus=False focusable=True patterns=[InvokePatternIdentifiers.Pattern]
+[12:54:11.022]       type=Button name='Feedback page' id='' rect=(24,324,176,37) enabled=True offscreen=False focus=False focusable=True patterns=[InvokePatternIdentifiers.Pattern]
+[12:54:11.024]       type=Button name='Display page' id='' rect=(24,369,176,37) enabled=True offscreen=False focus=False focusable=True patterns=[InvokePatternIdentifiers.Pattern]
+[12:54:11.028]       type=Button name='Data page' id='' rect=(24,414,176,37) enabled=True offscreen=False focus=False focusable=True patterns=[InvokePatternIdentifiers.Pattern]
+[12:54:11.029]       type=Button name='States page' id='' rect=(24,459,176,37) enabled=True offscreen=False focus=False focusable=True patterns=[InvokePatternIdentifiers.Pattern]
+[12:54:11.032]       type=Button name='Themes page' id='' rect=(24,504,176,36) enabled=True offscreen=False focus=False focusable=True patterns=[InvokePatternIdentifiers.Pattern]
+[12:54:11.033]       type=Button name='RTL page' id='' rect=(24,548,176,37) enabled=True offscreen=False focus=False focusable=True patterns=[InvokePatternIdentifiers.Pattern]
+[12:54:11.036]       type=Button name='Text scale page' id='' rect=(24,593,176,37) enabled=True offscreen=False focus=False focusable=True patterns=[InvokePatternIdentifiers.Pattern]
+[12:54:11.040]       type=Button name='High contrast page' id='' rect=(24,638,176,37) enabled=True offscreen=False focus=False focusable=True patterns=[InvokePatternIdentifiers.Pattern]
+[12:54:11.042]       type=Button name='Commands page' id='' rect=(24,683,176,37) enabled=True offscreen=False focus=False focusable=True patterns=[InvokePatternIdentifiers.Pattern]
+[12:54:11.044]     type=Group name='' id='' rect=(216,47,872,748) enabled=True offscreen=False focus=False focusable=False patterns=[]
+[12:54:11.047]       type=Group name='' id='' rect=(216,47,872,29) enabled=True offscreen=False focus=False focusable=False patterns=[]
+[12:54:11.049]         type=Text name='Actions' id='' rect=(216,53,38,17) enabled=True offscreen=False focus=False focusable=False patterns=[]
+[12:54:11.052]         type=Button name='Toggle theme' id='' rect=(981,47,107,29) enabled=True offscreen=False focus=False focusable=True patterns=[InvokePatternIdentifiers.Pattern]
+[12:54:11.053]       type=Pane name='Page content' id='' rect=(216,88,872,648) enabled=True offscreen=False focus=False focusable=True patterns=[]
+[12:54:11.056]         type=Group name='' id='' rect=(216,88,872,398) enabled=True offscreen=False focus=False focusable=False patterns=[]
+[12:54:11.061]           type=Group name='' id='' rect=(216,88,872,398) enabled=True offscreen=False focus=False focusable=False patterns=[]
+[12:54:11.094] shot[window]: E:\zenui-693\out\100\100-00-initial.png at (0,0) 1136x819
+[12:54:11.099] click: 'Actions page' at (112,118) rect=(24,99,176,37)
+[12:54:11.169] clickxy: (112,118)
+[12:54:12.104] find: 'Primary action' -> type=Button name='Primary action' id='' rect=(240,187,110,37) enabled=True offscreen=False focus=False focusable=True
+[12:54:12.108] findall: 'Last action: none' count=1
+[12:54:12.109] findall[0]: type=Text name='Last action: none' id='' rect=(240,447,824,15) enabled=True offscreen=False focus=False focusable=False
+[12:54:12.112] click: 'Primary action' at (295,206) rect=(240,187,110,37)
+[12:54:12.181] clickxy: (295,206)
+[12:54:13.009] findall: 'Last action: primary' count=1
+[12:54:13.010] findall[0]: type=Text name='Last action: primary' id='' rect=(240,447,824,15) enabled=True offscreen=False focus=False focusable=False
+[12:54:13.034] shot[window]: E:\zenui-693\out\100\100-01-click-action.png at (0,0) 1136x819
+[12:54:13.040] gettoggle: 'Selected action' state=On
+[12:54:13.042] click: 'Selected action' at (790,206) rect=(733,187,115,37)
+[12:54:13.114] clickxy: (790,206)
+[12:54:13.831] gettoggle: 'Selected action' state=Off
+[12:54:13.834] findall: 'Last action: selected' count=1
+[12:54:13.834] findall[0]: type=Text name='Last action: selected' id='' rect=(240,447,824,15) enabled=True offscreen=False focus=False focusable=False
+[12:54:13.854] shot[window]: E:\zenui-693\out\100\100-02-click-toggle.png at (0,0) 1136x819
+[12:54:13.856] click: 'Selected action' at (790,206) rect=(733,187,115,37)
+[12:54:13.921] clickxy: (790,206)
+[12:54:14.536] gettoggle: 'Selected action' state=On
+[12:54:14.540] click: 'Forms page' at (112,162) rect=(24,144,176,37)
+[12:54:14.610] clickxy: (112,162)
+[12:54:15.730] findall: 'Account name' count=2
+[12:54:15.731] findall[0]: type=Text name='Account name' id='' rect=(596,294,113,16) enabled=True offscreen=False focus=False focusable=False
+[12:54:15.732] findall[1]: type=Edit name='Account name' id='' rect=(596,334,113,34) enabled=True offscreen=False focus=False focusable=True
+[12:54:15.734] click: 'Account name#1' at (652,351) rect=(596,334,113,34)
+[12:54:15.805] clickxy: (652,351)
+[12:54:16.535] focused: type=Edit name='Account name' id='' rect=(596,334,113,34) enabled=True offscreen=False focus=True focusable=True
+[12:54:16.536] ime: thread=22608 hkl=0x4090409
+[12:54:16.538] ime: en-US hkl=0x4090409
+[12:54:16.941] ime: after request hkl=0x4090409 changed=False
+[12:54:16.946] key: ctrl+a
+[12:54:17.365] textsel: 'Account name#1' document='Ada Lovelace'
+[12:54:17.366] textsel: selection count=1
+[12:54:17.367] textsel[0]: text='Ada Lovelace' rects=(609,343,67,16) 
+[12:54:17.371] type(scan): 'zenui-693-dpi100'
+[12:54:18.141] getvalue: 'Account name#1' value='zenui-693-dpi100' readonly=False
+[12:54:18.144] textsel: 'Account name#1' document='zenui-693-dpi100'
+[12:54:18.144] textsel: selection count=1
+[12:54:18.144] textsel[0]: text='' rects=(697,343,1,16) 
+[12:54:18.165] shot[window]: E:\zenui-693\out\100\100-03-input.png at (0,0) 1136x819
+[12:54:18.182] extent: 'Page content' self=(216,88,872,648) descendants=99 visible=39 union=(216,88)-(1088,736) contentHeight=648 viewportHeight=648
+[12:54:18.185] find: 'Notes' -> type=Text name='Notes' id='' rect=(Infinity,Infinity,-Infinity,-Infinity) enabled=True offscreen=True focus=False focusable=False
+[12:54:18.187] find: 'Quantity' -> type=Text name='Quantity' id='' rect=(Infinity,Infinity,-Infinity,-Infinity) enabled=True offscreen=True focus=False focusable=False
+[12:54:18.191] wheel: 'Page content' at (652,412) notches=-2
+[12:54:18.260] wheelxy: (652,412) notches=-2
+[12:54:19.345] extent: 'Page content' self=(216,88,872,648) descendants=99 visible=77 union=(216,88)-(1088,736) contentHeight=648 viewportHeight=648
+[12:54:19.349] find: 'Notes' -> type=Text name='Notes' id='' rect=(315,488,280,16) enabled=True offscreen=False focus=False focusable=False
+[12:54:19.352] find: 'Quantity' -> type=Text name='Quantity' id='' rect=(632,666,160,17) enabled=True offscreen=False focus=False focusable=False
+[12:54:19.372] shot[window]: E:\zenui-693\out\100\100-04-wheel.png at (0,0) 1136x819
+[12:54:19.373] key: PageDown
+[12:54:20.313] extent: 'Page content' self=(216,88,872,648) descendants=99 visible=83 union=(216,88)-(1088,736) contentHeight=648 viewportHeight=648
+[12:54:20.316] find: 'Notes' -> type=Text name='Notes' id='' rect=(315,378,280,16) enabled=True offscreen=False focus=False focusable=False
+[12:54:20.319] find: 'Quantity' -> type=Text name='Quantity' id='' rect=(632,556,160,17) enabled=True offscreen=False focus=False focusable=False
+[12:54:20.340] shot[window]: E:\zenui-693\out\100\100-05-pagedown.png at (0,0) 1136x819
+[12:54:20.340] key: PageUp
+[12:54:21.265] extent: 'Page content' self=(216,88,872,648) descendants=99 visible=39 union=(216,88)-(1088,736) contentHeight=648 viewportHeight=648
+[12:54:21.270] find: 'Notes' -> type=Text name='Notes' id='' rect=(Infinity,Infinity,-Infinity,-Infinity) enabled=True offscreen=True focus=False focusable=False
+[12:54:21.273] find: 'Quantity' -> type=Text name='Quantity' id='' rect=(Infinity,Infinity,-Infinity,-Infinity) enabled=True offscreen=True focus=False focusable=False
+[12:54:21.298] shot[window]: E:\zenui-693\out\100\100-06-pageup.png at (0,0) 1136x819
+[12:54:21.304] clickright: 'Page content' fromRight=8 fy=0.9 -> (1080,671)
+[12:54:21.376] clickxy: (1080,671)
+[12:54:22.320] extent: 'Page content' self=(216,88,872,648) descendants=99 visible=83 union=(216,88)-(1088,736) contentHeight=648 viewportHeight=648
+[12:54:22.323] find: 'Notes' -> type=Text name='Notes' id='' rect=(315,378,280,16) enabled=True offscreen=False focus=False focusable=False
+[12:54:22.326] find: 'Quantity' -> type=Text name='Quantity' id='' rect=(632,556,160,17) enabled=True offscreen=False focus=False focusable=False
+[12:54:22.347] shot[window]: E:\zenui-693\out\100\100-07-track-page.png at (0,0) 1136x819
+[12:54:22.348] key: PageUp
+[12:54:22.964] key: PageUp
+[12:54:23.582] key: PageUp
+[12:54:24.187] key: PageUp
+[12:54:25.130] extent: 'Page content' self=(216,88,872,648) descendants=99 visible=39 union=(216,88)-(1088,736) contentHeight=648 viewportHeight=648
+[12:54:25.133] find: 'Notes' -> type=Text name='Notes' id='' rect=(Infinity,Infinity,-Infinity,-Infinity) enabled=True offscreen=True focus=False focusable=False
+[12:54:25.136] find: 'Quantity' -> type=Text name='Quantity' id='' rect=(Infinity,Infinity,-Infinity,-Infinity) enabled=True offscreen=True focus=False focusable=False
+[12:54:25.156] shot[window]: E:\zenui-693\out\100\100-08-scroll-top.png at (0,0) 1136x819
+[12:54:26.471] dragright: 'Page content' fromRight=8 from (1080,218) to (1080,380)
+[12:54:27.577] extent: 'Page content' self=(216,88,872,648) descendants=99 visible=79 union=(216,88)-(1088,736) contentHeight=648 viewportHeight=648
+[12:54:27.581] find: 'Notes' -> type=Text name='Notes' id='' rect=(315,511,280,16) enabled=True offscreen=False focus=False focusable=False
+[12:54:27.586] find: 'Quantity' -> type=Text name='Quantity' id='' rect=(632,689,160,17) enabled=True offscreen=False focus=False focusable=False
+[12:54:27.614] shot[window]: E:\zenui-693\out\100\100-09-thumb-drag.png at (0,0) 1136x819
+[12:54:27.619] find: 'Password#1' -> type=Edit name='Password' id='' rect=(512,730,108,6) enabled=True offscreen=False focus=False focusable=True
+[12:54:27.624] find: 'Account name#1' -> type=Edit name='Account name' id='' rect=(593,88,118,15) enabled=True offscreen=False focus=True focusable=True
+[12:54:27.629] click: 'Account name#1' at (652,96) rect=(593,88,118,15)
+[12:54:27.690] clickxy: (652,96)
+[12:54:28.412] focused: type=Edit name='Account name' id='' rect=(593,88,118,25) enabled=True offscreen=False focus=True focusable=True
+[12:54:28.416] find: 'Password#1' -> type=Edit name='Password' id='' rect=(Infinity,Infinity,-Infinity,-Infinity) enabled=True offscreen=True focus=False focusable=True
+[12:54:28.418] key: Tab
+[12:54:28.819] tabuntil[0]: focused=type=Edit name='Account bio' id='' rect=(573,146,159,50) enabled=True offscreen=False focus=True focusable=True
+[12:54:28.820] key: Tab
+[12:54:29.226] tabuntil[1]: focused=type=Button name='Save account' id='' rect=(480,208,104,37) enabled=True offscreen=False focus=True focusable=True
+[12:54:29.227] key: Tab
+[12:54:29.631] tabuntil[2]: focused=type=Button name='Reset account' id='' rect=(592,208,109,37) enabled=True offscreen=False focus=True focusable=True
+[12:54:29.632] key: Tab
+[12:54:30.040] tabuntil[3]: focused=type=Button name='Cancel account' id='' rect=(709,208,115,37) enabled=True offscreen=False focus=True focusable=True
+[12:54:30.041] key: Tab
+[12:54:30.432] tabuntil[4]: focused=type=Button name='Choose attachments' id='' rect=(240,297,146,36) enabled=True offscreen=False focus=True focusable=True
+[12:54:30.433] key: Tab
+[12:54:30.839] tabuntil[5]: focused=type=Edit name='Email' id='' rect=(592,393,120,29) enabled=True offscreen=False focus=True focusable=True
+[12:54:30.840] key: Tab
+[12:54:31.230] tabuntil[6]: focused=type=Edit name='Recovery email' id='' rect=(584,455,137,34) enabled=True offscreen=False focus=True focusable=True
+[12:54:31.232] key: Tab
+[12:54:31.633] tabuntil[7]: focused=type=Edit name='Notes' id='' rect=(315,561,280,67) enabled=True offscreen=False focus=True focusable=True
+[12:54:31.633] key: Tab
+[12:54:32.025] tabuntil[8]: focused=type=CheckBox name='Subscribe' id='' rect=(611,521,133,27) enabled=True offscreen=False focus=True focusable=True
+[12:54:32.026] key: Tab
+[12:54:32.412] tabuntil[9]: focused=type=CheckBox name='Indeterminate' id='' rect=(611,556,133,27) enabled=True offscreen=False focus=True focusable=True
+[12:54:32.412] key: Tab
+[12:54:32.800] tabuntil[10]: focused=type=Button name='Wi-Fi' id='' rect=(611,626,133,27) enabled=True offscreen=False focus=True focusable=True
+[12:54:32.801] key: Tab
+[12:54:33.203] tabuntil[11]: focused=type=Button name='Locked switch' id='' rect=(611,661,133,26) enabled=True offscreen=False focus=True focusable=True
+[12:54:33.204] key: Tab
+[12:54:33.607] tabuntil[12]: focused=type=RadioButton name='Medium' id='' rect=(835,568,78,27) enabled=True offscreen=False focus=True focusable=True
+[12:54:33.607] key: Tab
+[12:54:34.001] tabuntil[13]: focused=type=Edit name='Password' id='' rect=(512,702,108,34) enabled=True offscreen=False focus=True focusable=True
+[12:54:34.002] tabuntil: reached 'Password' after 14 tabs
+[12:54:34.515] focused: type=Edit name='Password' id='' rect=(512,702,108,34) enabled=True offscreen=False focus=True focusable=True
+[12:54:34.519] find: 'Password#1' -> type=Edit name='Password' id='' rect=(512,702,108,34) enabled=True offscreen=False focus=True focusable=True
+[12:54:34.548] extent: 'Page content' self=(216,88,872,648) descendants=99 visible=77 union=(216,88)-(1088,736) contentHeight=648 viewportHeight=648
+[12:54:34.574] shot[window]: E:\zenui-693\out\100\100-10-focus-reveal.png at (0,0) 1136x819
+[12:54:34.576] key: shift+Tab
+[12:54:35.093] focused: type=RadioButton name='Medium' id='' rect=(835,530,78,27) enabled=True offscreen=False focus=True focusable=True
+[12:54:35.097] click: 'Overlays page' at (112,208) rect=(24,189,176,37)
+[12:54:35.171] clickxy: (112,208)
+[12:54:36.577] find: 'Rename this file?' -> type=Pane name='Rename this file?' id='' rect=(8,31,1120,780) enabled=True offscreen=False focus=False focusable=False
+[12:54:36.580] windowprops: 'Rename this file?' isModal=True isTopmost=True interactionState=ReadyForUserInteraction visualState=Normal
+[12:54:36.587] findtype[1]: type=Pane name='Page content' id='' rect=(216,88,872,648) enabled=True offscreen=False focus=False focusable=True patterns=[]
+[12:54:36.589] findtype[2]: type=Pane name='Rename this file?' id='' rect=(8,31,1120,780) enabled=True offscreen=False focus=False focusable=False patterns=[WindowPatternIdentifiers.Pattern]
+[12:54:36.589] findtype: 'Pane' total=2
+[12:54:36.610] shot[window]: E:\zenui-693\out\100\100-11-dialog-open.png at (0,0) 1136x819
+[12:54:36.613] click: 'Open dialog' at (288,344) rect=(240,330,95,29)
+[12:54:36.685] clickxy: (288,344)
+[12:54:37.515] findtype[1]: type=Pane name='Page content' id='' rect=(216,88,872,648) enabled=True offscreen=False focus=False focusable=True patterns=[]
+[12:54:37.518] findtype[2]: type=Pane name='Rename this file?' id='' rect=(8,31,1120,780) enabled=True offscreen=False focus=False focusable=False patterns=[WindowPatternIdentifiers.Pattern]
+[12:54:37.519] findtype: 'Pane' total=2
+[12:54:37.523] invoke: 'Open dialog' ok
+[12:54:38.049] findtype[1]: type=Pane name='Page content' id='' rect=(216,88,872,648) enabled=True offscreen=False focus=False focusable=True patterns=[]
+[12:54:38.051] findtype[2]: type=Pane name='Rename this file?' id='' rect=(8,31,1120,780) enabled=True offscreen=False focus=False focusable=False patterns=[WindowPatternIdentifiers.Pattern]
+[12:54:38.052] findtype: 'Pane' total=2
+[12:54:38.073] shot[window]: E:\zenui-693\out\100\100-12-dialog-inert.png at (0,0) 1136x819
+[12:54:38.077] click: 'Cancel rename' at (462,474) rect=(430,460,65,29)
+[12:54:38.147] clickxy: (462,474)
+[12:54:39.174] find: 'Rename this file?' NOT FOUND
+[12:54:39.176] findall: 'Last overlay action: dialog cancelled' count=1
+[12:54:39.176] findall[0]: type=Text name='Last overlay action: dialog cancelled' id='' rect=(256,439,792,15) enabled=True offscreen=False focus=False focusable=False
+[12:54:39.177] focused: type=Button name='Open dialog' id='' rect=(240,330,95,29) enabled=True offscreen=False focus=True focusable=True
+[12:54:39.197] shot[window]: E:\zenui-693\out\100\100-13-dialog-closed.png at (0,0) 1136x819
+[12:54:39.200] click: 'Open dialog' at (288,344) rect=(240,330,95,29)
+[12:54:39.263] clickxy: (288,344)
+[12:54:40.287] find: 'Rename this file?' -> type=Pane name='Rename this file?' id='' rect=(8,31,1120,780) enabled=True offscreen=False focus=False focusable=False
+[12:54:40.290] windowprops: 'Rename this file?' isModal=True isTopmost=True interactionState=ReadyForUserInteraction visualState=Normal
+[12:54:40.292] click: 'Delete file' at (588,474) rect=(551,460,75,29)
+[12:54:40.361] clickxy: (588,474)
+[12:54:41.381] findtype[1]: type=Pane name='Page content' id='' rect=(216,88,872,648) enabled=True offscreen=False focus=False focusable=True patterns=[]
+[12:54:41.383] findtype[2]: type=Pane name='Rename this file?' id='' rect=(8,31,1120,780) enabled=True offscreen=False focus=False focusable=False patterns=[WindowPatternIdentifiers.Pattern]
+[12:54:41.384] findtype[3]: type=Pane name='Delete this file?' id='' rect=(8,31,1120,780) enabled=True offscreen=False focus=False focusable=False patterns=[WindowPatternIdentifiers.Pattern]
+[12:54:41.385] findtype: 'Pane' total=3
+[12:54:41.387] windowprops: 'Delete this file?' isModal=True isTopmost=True interactionState=ReadyForUserInteraction visualState=Normal
+[12:54:41.410] shot[window]: E:\zenui-693\out\100\100-14-alert-stacked.png at (0,0) 1136x819
+[12:54:41.413] click: 'Keep file' at (531,452) rect=(496,437,70,29)
+[12:54:41.484] clickxy: (531,452)
+[12:54:42.400] findtype[1]: type=Pane name='Page content' id='' rect=(216,88,872,648) enabled=True offscreen=False focus=False focusable=True patterns=[]
+[12:54:42.403] findtype[2]: type=Pane name='Rename this file?' id='' rect=(8,31,1120,780) enabled=True offscreen=False focus=False focusable=False patterns=[WindowPatternIdentifiers.Pattern]
+[12:54:42.403] findtype: 'Pane' total=2
+[12:54:42.406] click: 'Cancel rename' at (462,474) rect=(430,460,65,29)
+[12:54:42.471] clickxy: (462,474)
+[12:54:43.383] findtype[1]: type=Pane name='Page content' id='' rect=(216,88,872,648) enabled=True offscreen=False focus=False focusable=True patterns=[]
+[12:54:43.385] findtype: 'Pane' total=1
+[12:54:43.387] findall: 'Last overlay action: dialog cancelled' count=1
+[12:54:43.388] findall[0]: type=Text name='Last overlay action: dialog cancelled' id='' rect=(256,439,792,15) enabled=True offscreen=False focus=False focusable=False
+[12:54:43.410] shot[window]: E:\zenui-693\out\100\100-15-overlays-closed.png at (0,0) 1136x819
+[12:54:43.485] hover: 'Show help' at (283,118)
+[12:54:44.400] findall: 'Opens the help topic' count=1
+[12:54:44.400] findall[0]: type=ToolTip name='Opens the help topic' id='' rect=(240,137,288,81) enabled=True offscreen=False focus=False focusable=True
+[12:54:44.433] shot[window]: E:\zenui-693\out\100\100-16-tooltip-hover.png at (0,0) 1136x819
+[12:54:44.507] movecursor: (20,20)
+[12:54:45.211] findall: 'Opens the help topic' count=0
+[12:54:45.385] focus: 'Show help' ok; type=Button name='Show help' id='' rect=(240,104,86,29) enabled=True offscreen=False focus=True focusable=True
+[12:54:46.302] findall: 'Opens the help topic' count=1
+[12:54:46.302] findall[0]: type=ToolTip name='Opens the help topic' id='' rect=(240,137,288,81) enabled=True offscreen=False focus=False focusable=True
+[12:54:46.322] shot[window]: E:\zenui-693\out\100\100-17-tooltip-focus.png at (0,0) 1136x819
+[12:54:46.323] key: Escape
+[12:54:47.148] findall: 'Opens the help topic' count=0
+[12:54:47.175] shot[window]: E:\zenui-693\out\100\100-18-tooltip-closed.png at (0,0) 1136x819
+[12:54:47.399] close: process exited
+[12:54:47.911] monitor[0] rect=(0,0)-(2560,1600) work=(0,0)-(2560,1552) primary=True dpi=96x96 rc=0
+[12:54:47.911] virtual screen: x=0 y=0 w=2560 h=1600
+[12:54:47.912] dpiget: path[0] adapter=72568:0 sourceId=0 targetId=4357 rc=0 min=-4 cur=-4 max=2
+[12:54:47.912] dpitarget: range min=-4 cur=-4 max=2 target=144
+[12:54:47.946] dpisetindex: sourceId=0 index=-3 rc=0
+[12:54:48.876] dpisetindex: sourceId=0 index=-2 rc=0
+[12:54:49.791] dpitarget: reached dpi=144 at index=-2
+[12:54:49.791] monitor[0] rect=(0,0)-(2560,1600) work=(0,0)-(2560,1528) primary=True dpi=144x144 rc=0
+[12:54:49.791] virtual screen: x=0 y=0 w=2560 h=1600
+[12:54:49.791] driver end
