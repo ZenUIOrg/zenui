@@ -1259,12 +1259,12 @@ impl State {
     /// 元素绑定过引用时先移除自己的绑定：`ElementRef` 的当前目标因此
     /// 不会停留在已卸载节点上，之后的能力调用得到显式错误。
     pub(super) fn retire_element(&mut self, slot: usize) {
-        let Some(element) = self.elements.get(slot) else {
+        let Some(element) = self.elements.get_mut(slot) else {
             return;
         };
         let id = element.id;
-        let element_ref = element.element_ref;
-        if let Some((reference_slot, generation)) = element_ref {
+        let element_refs = std::mem::take(&mut element.element_refs);
+        for (reference_slot, generation) in element_refs {
             self.release_element_ref_binding(reference_slot, generation, id.node());
         }
         // 事实订阅随元素卸载退订；槽位复用后旧登记不会命中新元素。
@@ -1273,7 +1273,7 @@ impl State {
             *element = MountedElement {
                 id,
                 children: Vec::new(),
-                element_ref: None,
+                element_refs: Vec::new(),
                 ref_relations: false,
                 active_descendant: None,
                 active_descendant_dynamic: false,

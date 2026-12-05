@@ -1134,9 +1134,9 @@ impl Runtime {
                 }
                 // 引用在展开子节点前校验：失效、跨 runtime 或绑定数超限的
                 // 引用让整次挂载失败，而不是绑定到一个永远不会生效的槽。
-                if let Some(reference) = plan.element_ref
-                    && let Err(message) =
-                        with_state(|state| state.element_ref_binding_check(reference))
+                // 部件与调用方的引用都指向这个元素，逐个校验。
+                if let Err(message) =
+                    with_state(|state| state.element_refs_binding_check(&plan.element_refs))
                 {
                     with_state(|state| state.dispose_owner(owner));
                     return Err(MountError::ElementRef(message));
@@ -1152,7 +1152,7 @@ impl Runtime {
                     };
                 let tag = plan.tag;
                 let intrinsic = plan.intrinsic;
-                let element_ref = plan.element_ref;
+                let element_refs = plan.element_refs;
                 // 引用关系目标可以在元素之外变化（目标分支替换）；快照构建
                 // 对这些元素不做干净子树复用，关系始终按当前绑定解析。
                 let ref_relations = plan.attrs.iter().any(|attr| {
@@ -1407,8 +1407,10 @@ impl Runtime {
                         MountedElement {
                             id,
                             children,
-                            element_ref: element_ref
-                                .map(|reference| (reference.slot, reference.generation)),
+                            element_refs: element_refs
+                                .iter()
+                                .map(|reference| (reference.slot, reference.generation))
+                                .collect(),
                             ref_relations,
                             active_descendant: None,
                             active_descendant_dynamic: false,
@@ -1434,14 +1436,12 @@ impl Runtime {
                 });
                 // 元素槽与 payload 就位后才登记绑定；失败时释放整个元素
                 // owner（含刚挂载的子树），不会留下半绑定的元素。
-                if let Some(reference) = element_ref {
-                    let node = with_state(|state| state.elements[id].id.node());
-                    if let Err(message) =
-                        with_state(|state| state.bind_element_ref(reference, node))
-                    {
-                        with_state(|state| state.dispose_owner(owner));
-                        return Err(MountError::ElementRef(message));
-                    }
+                let node = with_state(|state| state.elements[id].id.node());
+                if let Err(message) =
+                    with_state(|state| state.bind_element_refs(&element_refs, node))
+                {
+                    with_state(|state| state.dispose_owner(owner));
+                    return Err(MountError::ElementRef(message));
                 }
                 Ok(MountedNode::Element(id))
             }

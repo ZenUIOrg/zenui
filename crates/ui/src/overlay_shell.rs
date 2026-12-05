@@ -443,7 +443,7 @@ mod tests {
                     ),
                 );
                 assert_eq!(root.tag, "overlay");
-                assert!(root.element_ref.is_some());
+                assert!(!root.element_refs.is_empty());
                 assert!(
                     root.attrs.iter().any(|attr| matches!(
                         attr,

@@ -106,6 +106,8 @@ pub enum MountError {
     CleanupPanicked(PanicInfo),
     /// 组件或挂载入口以固定标签拒绝；标签标识失败的组件或操作位置。
     Component(&'static str),
+    /// 部件上下文只能合并进元素节点；载荷是固定原因。
+    PartApply(&'static str),
     /// 应用 setup 的前置条件不满足；载荷是固定的开发者消息。
     Setup(&'static str),
     /// 用户闭包 panic 已被 contain；运行时状态已恢复，调用方可继续。
@@ -168,6 +170,7 @@ impl fmt::Display for MountError {
             Self::BudgetExceeded => f.write_str("turn budget exhausted"),
             Self::CleanupPanicked(panic) => write!(f, "cleanup panicked: {panic}"),
             Self::Component(label) => write!(f, "component {label} rejected its mount"),
+            Self::PartApply(reason) => write!(f, "part context rejected: {reason}"),
             Self::Setup(message) => f.write_str(message),
             Self::Panic(panic) => write!(f, "{panic}"),
         }
