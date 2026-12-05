@@ -1,0 +1,151 @@
+---
+status: draft
+date: 2026-12-05
+---
+
+# shadcn ui-sdk 对齐：无样式原语、部件模型与 nova 皮肤
+
+## 目标
+
+- `zenui-ui` 收敛为「无样式行为原语 + 部件」层，即我们自己的 UI SDK；`zenui-shadcn` 提供 shadcn `--base ui-sdk` 的 60 个组件与 nova 皮肤。
+- 行为、键盘、焦点、可访问性与 UI SDK 对齐；视觉与 shadcn nova 对齐。
+- `crates/gallery` 全部用 `zenui-shadcn` 重写，保留离屏黄金矩阵。
+
+## 非目标
+
+- 不做 chart（recharts 级图表引擎）与 code-block（语法高亮）；两者另立子系统票。
+- 不做通用 CSS/DOM/VDOM 引擎；只做有界的关系条件与封闭 data 键词表。
+- 不移植 UI SDK 的可选默认皮肤 `web.css`；不保留 v1 内建样式与兼容层。
+- 不做另外 7 套 style；皮肤是数据，后续换 style 不改组件代码。
+
+## 参考基线
+
+| 参考 | commit | 用途 |
+| --- | --- | --- |
+| `vercel-labs/ui`（`@ui-sdk/core` + adapters） | `ae79760a20968c829485f14c938ff1e5659af02f` | 行为、部件、kernel 语义、测试面 |
+| `shadcn-ui/ui`（`bases/ui-sdk/ui`、`styles/style-nova.css`、`app/globals.css`） | `f171c8ffcd10316e1133fc176d5c67cbe862c03c` | 组件集合、部件命名、变体、皮肤配方、主题变量 |
+
+两个仓库克隆在仓库外（`E:/code/mine/refs/`），不进 git。
+
+## 架构
+
+| 层 | crate | 职责 |
+| --- | --- | --- |
+| 行为 | `zenui-behavior` | kernel + UI SDK 的全部 foundation job |
+| 原语 | `zenui-ui` | 无样式原语、部件、data 属性、UIA；不含任何视觉样式 |
+| 皮肤 | `zenui-shadcn`（新） | 60 个组件 + nova 配方 |
+
+`zenui-ui` 就地重写，按组件原子迁移：一个 PR 同时交付「原语去样式化/部件化 + 它的 shadcn 皮肤 + gallery 页」，main 始终一致。不新建第二个原语 crate，不留 v1 兼容层。
+
+## 部件模型
+
+- root 部件创建显式类型化上下文（沿用现有 `DialogController` / `FieldControl` 模式）；部件组件把上下文作为参数接收。
+- 不引入隐式 context、泛型组件或属性 spread——`#[component]` 今天不支持泛型，参数必须是标识符。
+- 多态：部件把计算好的属性、状态、引用与处理函数交给调用方渲染闭包，并提供 `apply_to(plan_node)` 合并；不引入 React 的 `cloneElement` / `mergeProps`（`render` 只存在于 React adapter，不是 core 概念）。
+
+## 皮肤
+
+- 配方是 class 字面量（编译期校验）+ 类型化变体枚举（镜像 cva）。
+- 覆盖语义沿用现有规则：同属性同条件后来者胜。这比 tailwind-merge 更强——它无法去重 `cn-*` 配方类。
+- 需要 owned 样式声明：今天 `ElementPlan::class_styles` 是 `&'static [StyleDeclaration]`，无法在运行时合并配方与调用方 class。
+
+## 引擎能力批次
+
+| 批次 | 能力 | nova 计数 | 说明 |
+| --- | --- | --- | --- |
+| 1a | data 键词表与 self 条件、alpha 修饰、owned 样式声明、组件 `class` 属性、部件/上下文、`data-slot` | `data-[...]` 458、alpha 219 | 状态变体大半已有（`open`/`selected`/`checked`/`invalid`/`highlighted`/`focus-visible`/`placeholder`/`disabled`）；新增的是变体属性与 slot 身份 |
+| 1b | 祖先条件（group，含具名 group） | `group-data-` 121、`group-has-` 28、具名 20 | 场景已有 `InteractionPaths`（命中节点到根的路径）可复用 |
+| 1c | 后代与子条件、`not-last`、`not-data-`、`supports-backdrop-filter` | `has-[` 59、`*:` 106、`**:` 36、`&_x`/`&>x` 85、`not-last` 1、`not-data-` 13、`supports-` 6 | 匹配器取自封闭词表（intrinsic、slot、icon），不做任意选择器 |
+| 1d | keyframes 与 presence、backdrop blur、类型化任意值、CSS 变量简写、具名容器查询、`text-balance`/`text-pretty` | `animate-in/out` 60、fade 54、zoom 48、slide 92、`animate-accordion` 2、`animate-caret-blink` 1、`backdrop-blur` 7、任意值 82、变量简写 31、`text-balance/pretty` 4 | 与 ADR-0052 的 renderer-owned motion 对齐；宿主必须推进动效时钟 |
+| 主题 | 颜色角色、radius 档位、断点、字体 | light 41 / dark 40 个变量 | 值是 oklch，需要确定性转换；radius 0.625rem 与 0.6×–2.6× 档；3xl/4xl 断点 |
+| 图标 | lucide 覆盖 | 62 组件用到 17 个名字 | gallery 与 blocks 需要更多 |
+
+## 组件矩阵
+
+缺口类型：**新组件**（纯结构 + 皮肤）、**新原语**（行为 + 部件）、**部件化**（现有原语去样式化并拆部件）。
+
+| 组件 | UI SDK 原语 | 现状 | 缺口 |
+| --- | --- | --- | --- |
+| accordion | accordion | `Accordion` | 部件化 |
+| alert | — | `Alert` | 部件化 |
+| alert-dialog | alert-dialog | `AlertDialog` | 部件化 |
+| aspect-ratio | — | 布局支持 aspect-ratio | 新组件 |
+| attachment | 仅多态助手 | 无 | 新组件 |
+| avatar | avatar | `Avatar` | 部件化 |
+| badge | 仅多态助手 | `Badge` | 部件化 |
+| breadcrumb | 仅多态助手 | `Breadcrumb` | 部件化 |
+| bubble | 仅多态助手 | 无 | 新组件 |
+| button | button | `Button` / `IconButton` / `ToggleButton` / `Link` | 部件化 + 变体对齐 |
+| button-group | 仅多态助手 | 无 | 新组件 |
+| calendar | calendar | `Calendar` / `RangeCalendar` | 部件化 + data 属性 |
+| card | — | 无 | 新组件 |
+| carousel | carousel | 无 | 新原语 |
+| checkbox | checkbox | `Checkbox` | 部件化 |
+| collapsible | collapsible | `Collapsible` | 部件化 |
+| combobox | combobox | `Combobox` / `Autocomplete` | 部件化 |
+| command | command | `CommandPalette` | 部件化 |
+| context-menu | menu | 节点级上下文菜单（ADR-0043） | 部件化 |
+| dialog | dialog | `Dialog` | 部件化 |
+| drawer | drawer | `Sheet`（不同原语） | 新原语 |
+| dropdown-menu | menu | `Menu` / `DropdownMenu` | 部件化 |
+| empty | — | 无 | 新组件 |
+| field | — | `Field` | 部件化 |
+| hover-card | hover-card | `HoverCard` | 部件化 |
+| input | input | `TextField` | 部件化 |
+| input-group | — | 无 | 新组件 |
+| input-otp | otp-input | 无 | 新原语 |
+| item | 仅多态助手 | 无 | 新组件 |
+| kbd | — | `Kbd` | 部件化 |
+| label | — | `Label` | 部件化 |
+| marker | 仅多态助手 | 无 | 新组件 |
+| menubar | menu + menubar | 无 | 新原语 |
+| message | — | 无 | 新组件 |
+| message-scroller | `@shadcn/react` | 无 | 新组件 |
+| native-select | — | 无 | 新组件 |
+| navigation-menu | navigation-menu | 无 | 新原语 |
+| pagination | — | `Pagination` | 部件化 |
+| popover | popover | `Popover` / `Popconfirm` | 部件化 |
+| progress | progress | `Progress` | 部件化 |
+| questionnaire | `@shadcn/react` | 无 | 新组件 |
+| radio-group | radio | `RadioGroup` | 部件化 |
+| resizable | resizable | `ResizableSplit` | 部件化 |
+| scroll-area | scroll-area | `ScrollView` | 部件化 |
+| select | select | `Select` | 部件化 |
+| separator | separator | `Separator` | 部件化 |
+| sheet | dialog | `Sheet` | 部件化 |
+| sidebar | 仅多态助手 | 无 | 新组件 |
+| skeleton | — | `Skeleton` | 部件化 |
+| slider | slider | `Slider` / `RangeSlider` | 部件化 |
+| spinner | — | `Spinner` | 部件化 |
+| switch | switch | `Switch` | 部件化 |
+| table | — | `Table` / `DataGrid` | 部件化 |
+| tabs | tabs | `Tabs` | 部件化 |
+| textarea | — | `Textarea` | 部件化 |
+| toast | toast | `ToastHost` | 部件化 + swipe |
+| toggle | toggle | `ToggleButton` | 部件化 |
+| toggle-group | toggle | `SegmentedControl`（不同原语） | 新原语 |
+| tooltip | tooltip | `Tooltip` | 部件化 |
+| trace | — | 无 | 新组件 |
+
+新原语 6 个：carousel、drawer、menubar、navigation-menu、otp-input、toggle-group。新组件 15 个：aspect-ratio、attachment、bubble、button-group、card、empty、input-group、item、marker、message、message-scroller、native-select、questionnaire、sidebar、trace。
+
+## 迁移顺序
+
+1. 引擎批次 1a → 1b → 1c → 1d，每批带可执行检查。
+2. 纯结构组件先行（card、badge、alert、kbd、label、skeleton、spinner、table、textarea、empty、item、marker、aspect-ratio），验证皮肤通路。
+3. 叶子原语部件化（button、input、checkbox、switch、radio-group、toggle、separator、avatar、progress、slider）。
+4. 选择与浮层（select、combobox、command、menu 家族、dialog 家族、popover、tooltip、hover-card、toast、sheet、drawer）。
+5. 数据与复杂组件（calendar、table、data grid、resizable、scroll-area、carousel、navigation-menu、menubar、otp-input、toggle-group、sidebar、message 家族、questionnaire、trace、attachment）。
+
+## 验收
+
+- 离屏黄金矩阵（页面 × 主题 × 缩放 × 方向 × 文本缩放 × 交互瞬态）逐组件重建。
+- 行为验收对齐 UI SDK 的测试面：framework-free mount、浏览器级输入序列、`settled` / `announced`，以及 **APG pattern 校验**（当前仓库没有）。
+- 可见窗口验收用 `E:/zenui-693` 的 C# driver（UIA、SendInput、截图、DPI 与高对比度控制）。
+
+## 风险与可证伪点
+
+- 1c 的后代条件若无法在场景构建期保持有界 → 退回「部件拥有子节点 + 显式 icon 部件」，代价是 shadcn API 局部偏离，另记 ADR。
+- `apply_to(plan_node)` 的引用与处理函数合并若需要改 view 契约 → 多态退化为「部件自带元素，调用方只提供 class 与 children」。
+- keyframes 与 presence 若与 ADR-0052 冲突（历史上宿主不推进动效时钟，导致进出场 overlay 不可见）→ 先修宿主帧调度。
+- 主题 oklch 转换与高对比度主题的共存方式需要单独决策。
