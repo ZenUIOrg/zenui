@@ -1,0 +1,7 @@
+error: unbalanced brackets in class token `data-[size=sm:bg-accent` at 0-based character offset 0 in the class string
+         data-[size=sm:bg-accent
+         ^^^^^^^^^^^^^^^^^^^^^^^
+ --> tests/compile_fail/unbalanced_condition_brackets.rs:4:57
+  |
+4 |     let _: MountResult<MountPlan> = view! { <view class="data-[size=sm:bg-accent">"Bad"</view> };
+  |                                                         ^^^^^^^^^^^^^^^^^^^^^^^^^

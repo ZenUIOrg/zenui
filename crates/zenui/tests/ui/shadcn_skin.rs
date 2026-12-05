@@ -99,7 +99,7 @@ fn the_recipe_class_precedes_the_caller_class() {
         declarations
             .first()
             .map(|declaration| (declaration.property(), declaration.condition())),
-        Some((Property::FlexShrink, Condition::Base)),
+        Some((Property::FlexShrink, Condition::BASE)),
         "配方的基础声明在前"
     );
     assert_eq!(

@@ -41,7 +41,7 @@ mod tests {
         let styles = segment_styles();
         assert!(
             styles.iter().any(|declaration| {
-                declaration.condition() == Condition::Selected
+                declaration.condition() == Condition::SELECTED
                     && declaration.property() == Property::Background
                     && matches!(
                         declaration.value(),
@@ -52,14 +52,14 @@ mod tests {
         );
         assert!(
             styles.iter().any(|declaration| {
-                declaration.condition() == Condition::FocusVisible
+                declaration.condition() == Condition::FOCUS_VISIBLE
                     && declaration.property() == Property::OutlineWidth
             }),
             "keyboard focus keeps the ring"
         );
         assert!(
             styles.iter().any(|declaration| {
-                declaration.condition() == Condition::Disabled
+                declaration.condition() == Condition::DISABLED
                     && declaration.property() == Property::Opacity
             }),
             "disabled segments lower opacity without changing layout"

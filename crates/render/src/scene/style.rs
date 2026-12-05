@@ -17,8 +17,8 @@ use zenui_style::theme::Theme;
 use zenui_style::token::{CubicBezier, LineHeight, RadiusValue, TokenId, TokenValue};
 use zenui_style::{
     AlignSelf, BorderStyle, Breakpoint, Color, Condition, ContainerType, Cursor, Direction,
-    Display, GridAutoFlow, GridSpan, GridTemplate, GridTrack, ImageAlignX, ImageAlignY, Length,
-    LoopAnimation, ObjectFit, Overflow, OverflowWrap, PaintTransform, Position, Property,
+    Display, GridAutoFlow, GridSpan, GridTemplate, GridTrack, ImageAlignX, ImageAlignY, Layer,
+    Length, LoopAnimation, ObjectFit, Overflow, OverflowWrap, PaintTransform, Position, Property,
     StyleDeclaration, StyleOrigin, StyleValue, TextAlign, TextDecoration, TextOverflow,
     TextWrapMode, WordBreak,
 };
@@ -643,7 +643,8 @@ pub(super) struct ElementState {
 }
 
 impl ElementState {
-    /// 条件是否成立。尺寸条件读取主题里的断点阈值；缺失 token 是显式错误。
+    /// 条件是否成立。叠加条件要求每一层都成立，按书写顺序求值并在第一层不
+    /// 成立时短路；尺寸条件读取主题里的断点阈值，缺失 token 是显式错误。
     ///
     /// 数据属性条件读元素已提交的 `data-*` 属性：`data-[<键>]` 命中属性存在，
     /// `data-[<键>=<值>]` 命中属性文本相等。
@@ -665,44 +666,48 @@ impl ElementState {
             };
             Ok(value >= threshold)
         };
-        let active = match condition {
-            Condition::Base => true,
-            Condition::Dark => self.dark,
-            Condition::Hover => self.hovered,
-            Condition::Focus => self.focus,
-            Condition::FocusVisible => self.focus_visible,
-            Condition::Active => self.pressed,
-            Condition::DragOver => self.drag_over,
-            Condition::Disabled => self.disabled,
-            Condition::Checked => self.checked,
-            Condition::AriaPressed => self.aria_pressed,
-            Condition::Selected => self.selected,
-            Condition::Open => self.open,
-            Condition::Highlighted => self.highlighted,
-            Condition::Placeholder => self.placeholder,
-            Condition::ReadOnly => self.read_only,
-            Condition::Indeterminate => self.indeterminate,
-            Condition::Invalid => self.invalid,
-            Condition::ViewportWidth(breakpoint) => at_least(self.size.viewport_width, breakpoint)?,
-            Condition::ViewportHeight(breakpoint) => {
-                at_least(self.size.viewport_height, breakpoint)?
+        for layer in condition.layers() {
+            let active = match *layer {
+                Layer::Dark => self.dark,
+                Layer::Hover => self.hovered,
+                Layer::Focus => self.focus,
+                Layer::FocusVisible => self.focus_visible,
+                Layer::Active => self.pressed,
+                Layer::DragOver => self.drag_over,
+                Layer::Disabled => self.disabled,
+                Layer::Checked => self.checked,
+                Layer::AriaPressed => self.aria_pressed,
+                Layer::Selected => self.selected,
+                Layer::Open => self.open,
+                Layer::Highlighted => self.highlighted,
+                Layer::Placeholder => self.placeholder,
+                Layer::ReadOnly => self.read_only,
+                Layer::Indeterminate => self.indeterminate,
+                Layer::Invalid => self.invalid,
+                Layer::ViewportWidth(breakpoint) => at_least(self.size.viewport_width, breakpoint)?,
+                Layer::ViewportHeight(breakpoint) => {
+                    at_least(self.size.viewport_height, breakpoint)?
+                }
+                Layer::ContainerWidth(breakpoint) => match self.size.container_width {
+                    Some(width) => at_least(width, breakpoint)?,
+                    None => false,
+                },
+                Layer::ContainerHeight(breakpoint) => match self.size.container_height {
+                    Some(height) => at_least(height, breakpoint)?,
+                    None => false,
+                },
+                Layer::Attr { key, value } => attrs.iter().any(|attr| {
+                    attr.name() == key.name()
+                        && value.is_none_or(|expected| attr.as_text() == Some(expected))
+                }),
+                Layer::Closed => !self.open,
+                Layer::Unchecked => !self.checked && !self.indeterminate,
+            };
+            if !active {
+                return Ok(false);
             }
-            Condition::ContainerWidth(breakpoint) => match self.size.container_width {
-                Some(width) => at_least(width, breakpoint)?,
-                None => false,
-            },
-            Condition::ContainerHeight(breakpoint) => match self.size.container_height {
-                Some(height) => at_least(height, breakpoint)?,
-                None => false,
-            },
-            Condition::Attr { key, value } => attrs.iter().any(|attr| {
-                attr.name() == key.name()
-                    && value.is_none_or(|expected| attr.as_text() == Some(expected))
-            }),
-            Condition::Closed => !self.open,
-            Condition::Unchecked => !self.checked && !self.indeterminate,
-        };
-        Ok(active)
+        }
+        Ok(true)
     }
 }
 
@@ -744,7 +749,7 @@ pub(super) fn resolve_style(
                 value: declaration.value(),
             });
         }
-        if declaration.property() == Property::Container && condition != Condition::Base {
+        if declaration.property() == Property::Container && condition != Condition::BASE {
             return Err(SceneError::UnsupportedStyle {
                 node,
                 property: declaration.property(),

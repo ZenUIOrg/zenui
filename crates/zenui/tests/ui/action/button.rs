@@ -246,7 +246,7 @@ fn variants_select_tokenized_backgrounds_and_sizes_keep_their_own_classes() {
                 .iter()
                 .find(|declaration| {
                     declaration.property() == Property::Background
-                        && declaration.condition() == Condition::Base
+                        && declaration.condition() == Condition::BASE
                 })
                 .map(|declaration| declaration.value());
             assert_eq!(

@@ -50,10 +50,7 @@ fn a_component_publishes_its_data_attributes() {
             .styles()
             .iter()
             .any(|declaration| declaration.condition()
-                == zenui::style::Condition::Attr {
-                    key: DataKey::Variant,
-                    value: Some("outline"),
-                }),
+                == zenui::style::Condition::attr(DataKey::Variant, Some("outline"))),
         "class 的数据属性条件与属性同源"
     );
 }

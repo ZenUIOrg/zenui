@@ -117,7 +117,7 @@ mod tests {
     use zenui_style::{Condition, Property, StyleValue};
 
     fn declaration(property: Property) -> StyleDeclaration {
-        StyleDeclaration::new(property, StyleValue::Opacity(50), Condition::Base)
+        StyleDeclaration::new(property, StyleValue::Opacity(50), Condition::BASE)
     }
 
     #[test]
@@ -125,7 +125,7 @@ mod tests {
         static RECIPE: &[StyleDeclaration] = &[StyleDeclaration::new(
             Property::Opacity,
             StyleValue::Opacity(100),
-            Condition::Base,
+            Condition::BASE,
         )];
         let mut list = ClassList::from_static(RECIPE);
         assert_eq!(list.len(), 1);
@@ -139,7 +139,7 @@ mod tests {
         static RECIPE: &[StyleDeclaration] = &[StyleDeclaration::new(
             Property::Background,
             StyleValue::Opacity(100),
-            Condition::Base,
+            Condition::BASE,
         )];
         let caller = ClassList::from_vec(vec![declaration(Property::Background)]);
         let mut merged = ClassList::from_static(RECIPE);

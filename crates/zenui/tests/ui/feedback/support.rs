@@ -38,7 +38,7 @@ pub(super) fn style(element: &SnapshotElement, property: Property) -> Option<Sty
         .iter()
         .rev()
         .find(|declaration| {
-            declaration.property() == property && declaration.condition() == Condition::Base
+            declaration.property() == property && declaration.condition() == Condition::BASE
         })
         .map(|declaration| declaration.value())
 }

@@ -70,7 +70,7 @@ fn hover_background(token: ColorToken) -> StyleDeclaration {
     StyleDeclaration::new(
         Property::Background,
         StyleValue::Color(Color::Token(token)),
-        Condition::Hover,
+        Condition::HOVER,
     )
 }
 
@@ -78,7 +78,7 @@ fn focus_background(token: ColorToken) -> StyleDeclaration {
     StyleDeclaration::new(
         Property::Background,
         StyleValue::Color(Color::Token(token)),
-        Condition::Focus,
+        Condition::FOCUS,
     )
 }
 
@@ -86,7 +86,7 @@ fn active_background(token: ColorToken) -> StyleDeclaration {
     StyleDeclaration::new(
         Property::Background,
         StyleValue::Color(Color::Token(token)),
-        Condition::Active,
+        Condition::ACTIVE,
     )
 }
 
@@ -94,7 +94,7 @@ fn dark_background(token: ColorToken) -> StyleDeclaration {
     StyleDeclaration::new(
         Property::Background,
         StyleValue::Color(Color::Token(token)),
-        Condition::Dark,
+        Condition::DARK,
     )
 }
 

@@ -507,7 +507,7 @@ fn expansion_uses_motion_token_paint_and_a_real_chevron_name() {
         header
             .styles()
             .iter()
-            .any(|declaration| declaration.condition() == Condition::Open
+            .any(|declaration| declaration.condition() == Condition::OPEN
                 && declaration.property() == Property::Background),
         "the open state is a paint-only class variant"
     );

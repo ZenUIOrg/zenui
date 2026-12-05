@@ -9,8 +9,9 @@
 //! 解析；[`Color::Literal`] 是绕过主题的显式字面值。
 //!
 //! 尺寸条件把断点档位（[`Breakpoint`]）与查询来源（视口或声明容器）编成
-//! [`Condition`] 的变体；阈值是 `breakpoint.*` token，场景构建期按主题解析。
+//! [`Layer`] 的变体；阈值是 `breakpoint.*` token，场景构建期按主题解析。
 //! container 条件只查询 [`ContainerType`] 祖先的内容盒，本 crate 不执行布局。
+//! [`Condition`] 按书写顺序叠加这些层。
 //!
 //! [`vocabulary`] 登记 intrinsic 标签、语义角色、属性键与事件键，供宏、呈现、
 //! 场景与辅助技术共用；宏按它校验展开，呈现快照把语义键投影成类型化状态，
@@ -38,6 +39,9 @@ pub use class::{ClassError, MAX_GRID_TRACK_COUNT, MAX_LINE_CLAMP, parse_class_li
 pub use cursor::Cursor;
 pub use list::StyleList;
 pub use motion::{LoopAnimation, LoopFrame, PaintTransform, Transition};
+
+use std::fmt;
+use std::hash::{Hash, Hasher};
 
 use crate::token::{ColorToken, LineHeight, RadiusValue, ShadowValue, TokenId};
 use crate::vocabulary::DataKey;
@@ -734,15 +738,13 @@ pub enum ContainerType {
     Size,
 }
 
-/// 一条声明生效的条件。
+/// 一层条件：封闭词表里的一个匹配器。
 ///
-/// 条件分三类：状态变体（`hover:`、`dark:` 等）只允许绘制属性，避免交互或
+/// 层分三类：状态变体（`hover:`、`dark:` 等）只允许绘制属性，避免交互或
 /// 外观变化改变几何；尺寸条件（`sm:`、`@md:` 等）可以设置布局属性，在场景
-/// 构建期解析，不进入业务状态；`Base` 无条件参与。
+/// 构建期解析，不进入业务状态；数据属性条件读元素已提交的 `data-*` 属性。
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub enum Condition {
-    /// 无条件，按源码顺序参与。
-    Base,
+pub enum Layer {
     /// 应用处于深色外观。
     Dark,
     /// 命中测试的最上层元素就是该节点。
@@ -800,8 +802,8 @@ pub enum Condition {
     Unchecked,
 }
 
-impl Condition {
-    /// 同一属性被多条活动声明设置时的优先级；数值大者胜出，相同数值用更晚的源码顺序。
+impl Layer {
+    /// 这一层在条件链里的优先级；数值大者胜出。
     ///
     /// 顺序是：环境（`dark`）最低；尺寸条件其次，先按断点档位递增，同一档位
     /// 下 container 高于视口（容器比视口更接近组件）；数据属性条件再次，它
@@ -811,10 +813,9 @@ impl Condition {
     /// `closed`、`highlighted`）再次；输入状态（`placeholder`、`read-only`、
     /// `indeterminate`、`unchecked`、`invalid`）最高，其中 `invalid` 胜出，
     /// 保证错误样式不会被其它状态覆盖。`open` 与 `closed`、`indeterminate`
-    /// 与 `unchecked` 各自同 rank，冲突按源码顺序决胜。
+    /// 与 `unchecked` 各自同 rank。
     pub const fn rank(self) -> u8 {
         match self {
-            Self::Base => 0,
             Self::Dark => 1,
             Self::ViewportWidth(bp) | Self::ViewportHeight(bp) => 2 + 2 * bp.index(),
             Self::ContainerWidth(bp) | Self::ContainerHeight(bp) => 3 + 2 * bp.index(),
@@ -837,17 +838,15 @@ impl Condition {
         }
     }
 
-    /// 是否是状态变体；状态变体只允许设置绘制属性。
+    /// 这一层是否是状态变体；状态变体只允许设置绘制属性。
     ///
-    /// `Base`、尺寸条件与数据属性条件返回 `false`：前两者在场景构建期解析，
-    /// 数据属性条件描述组件变体（`data-[size=lg]:px-4` 改变几何是它的用途）。
-    /// `Dark` 是环境条件，但与状态一样只允许绘制属性，因为外观切换不应改变
-    /// 几何。
+    /// 尺寸条件与数据属性条件返回 `false`：前者在场景构建期解析，后者描述
+    /// 组件变体（`data-[size=lg]:px-4` 改变几何是它的用途）。`Dark` 是环境
+    /// 条件，但与状态一样只允许绘制属性，因为外观切换不应改变几何。
     pub const fn is_state_variant(self) -> bool {
         !matches!(
             self,
-            Self::Base
-                | Self::Attr { .. }
+            Self::Attr { .. }
                 | Self::ViewportWidth(_)
                 | Self::ViewportHeight(_)
                 | Self::ContainerWidth(_)
@@ -855,19 +854,231 @@ impl Condition {
         )
     }
 
-    /// 是否是视口尺寸条件。
+    /// 这一层是否是视口尺寸条件。
     pub const fn is_viewport_size(self) -> bool {
         matches!(self, Self::ViewportWidth(_) | Self::ViewportHeight(_))
     }
 
-    /// 是否是 container 尺寸条件；这类条件需要第二次布局。
+    /// 这一层是否是 container 尺寸条件；这类条件需要第二次布局。
     pub const fn is_container_size(self) -> bool {
         matches!(self, Self::ContainerWidth(_) | Self::ContainerHeight(_))
     }
 
-    /// 是否是尺寸条件（视口或 container）。
+    /// 这一层是否是尺寸条件（视口或 container）。
     pub const fn is_size(self) -> bool {
         self.is_viewport_size() || self.is_container_size()
+    }
+}
+
+/// 一条声明生效的条件：按书写顺序排列的层列表。
+///
+/// 叠加是合取：每一层都成立时条件才成立，求值按书写顺序短路。层数有界
+/// （[`MAX_LAYERS`]），因此条件保持 `Copy` 并能进入 `&'static` 配方表；
+/// 每一层都取自封闭词表 [`Layer`]，没有任意选择器入口。零层即无条件。
+#[derive(Clone, Copy)]
+pub struct Condition {
+    layers: [Layer; MAX_LAYERS],
+    len: u8,
+}
+
+/// 一个条件最多叠加的层数；超过上限是解析错误。
+pub const MAX_LAYERS: usize = 4;
+
+impl Condition {
+    /// 无条件，按源码顺序参与。
+    pub const BASE: Self = Self {
+        layers: [Layer::Dark; MAX_LAYERS],
+        len: 0,
+    };
+
+    /// 只有一层的条件。
+    pub const fn single(layer: Layer) -> Self {
+        let mut layers = [Layer::Dark; MAX_LAYERS];
+        layers[0] = layer;
+        Self { layers, len: 1 }
+    }
+
+    /// 按书写顺序叠加若干层。
+    ///
+    /// # Panics
+    ///
+    /// 层数超过 [`MAX_LAYERS`] 时 panic；在宏展开的 const 上下文里这是
+    /// 编译期错误。
+    pub const fn from_layers<const N: usize>(layers: [Layer; N]) -> Self {
+        assert!(
+            N <= MAX_LAYERS,
+            "a condition stacks at most MAX_LAYERS layers"
+        );
+        let mut stored = [Layer::Dark; MAX_LAYERS];
+        let mut index = 0;
+        while index < N {
+            stored[index] = layers[index];
+            index += 1;
+        }
+        Self {
+            layers: stored,
+            len: N as u8,
+        }
+    }
+
+    /// 按书写顺序叠加若干层；层数超过 [`MAX_LAYERS`] 时返回 `None`。
+    pub fn from_slice(layers: &[Layer]) -> Option<Self> {
+        if layers.len() > MAX_LAYERS {
+            return None;
+        }
+        let mut stored = [Layer::Dark; MAX_LAYERS];
+        stored[..layers.len()].copy_from_slice(layers);
+        Some(Self {
+            layers: stored,
+            len: layers.len() as u8,
+        })
+    }
+
+    /// 视口宽度至少达到断点。
+    pub const fn viewport_width(breakpoint: Breakpoint) -> Self {
+        Self::single(Layer::ViewportWidth(breakpoint))
+    }
+
+    /// 视口高度至少达到断点。
+    pub const fn viewport_height(breakpoint: Breakpoint) -> Self {
+        Self::single(Layer::ViewportHeight(breakpoint))
+    }
+
+    /// 最近的 inline-size 容器宽度至少达到断点。
+    pub const fn container_width(breakpoint: Breakpoint) -> Self {
+        Self::single(Layer::ContainerWidth(breakpoint))
+    }
+
+    /// 最近的 size 容器高度至少达到断点。
+    pub const fn container_height(breakpoint: Breakpoint) -> Self {
+        Self::single(Layer::ContainerHeight(breakpoint))
+    }
+
+    /// 元素自身的数据属性条件；`value` 为 `None` 时只要求属性存在。
+    pub const fn attr(key: DataKey, value: Option<&'static str>) -> Self {
+        Self::single(Layer::Attr { key, value })
+    }
+
+    /// 应用处于深色外观。
+    pub const DARK: Self = Self::single(Layer::Dark);
+    /// 命中测试的最上层元素就是该节点。
+    pub const HOVER: Self = Self::single(Layer::Hover);
+    /// 元素持有焦点。
+    pub const FOCUS: Self = Self::single(Layer::Focus);
+    /// 键盘输入方式下的焦点。
+    pub const FOCUS_VISIBLE: Self = Self::single(Layer::FocusVisible);
+    /// 指针正按在该节点上。
+    pub const ACTIVE: Self = Self::single(Layer::Active);
+    /// 元素处于禁用状态。
+    pub const DISABLED: Self = Self::single(Layer::Disabled);
+    /// checkbox 处于勾选状态。
+    pub const CHECKED: Self = Self::single(Layer::Checked);
+    /// 按钮的按下语义状态。
+    pub const ARIA_PRESSED: Self = Self::single(Layer::AriaPressed);
+    /// 指针正拖到该节点上。
+    pub const DRAG_OVER: Self = Self::single(Layer::DragOver);
+    /// 列表项或标签处于选中状态。
+    pub const SELECTED: Self = Self::single(Layer::Selected);
+    /// 元素处于展开状态。
+    pub const OPEN: Self = Self::single(Layer::Open);
+    /// 元素被键盘或指针高亮。
+    pub const HIGHLIGHTED: Self = Self::single(Layer::Highlighted);
+    /// 文本输入显示占位内容。
+    pub const PLACEHOLDER: Self = Self::single(Layer::Placeholder);
+    /// 元素只读。
+    pub const READ_ONLY: Self = Self::single(Layer::ReadOnly);
+    /// 复选框处于部分选中状态。
+    pub const INDETERMINATE: Self = Self::single(Layer::Indeterminate);
+    /// 输入值无效。
+    pub const INVALID: Self = Self::single(Layer::Invalid);
+    /// 元素未展开。
+    pub const CLOSED: Self = Self::single(Layer::Closed);
+    /// 复选框既未勾选也不是部分选中。
+    pub const UNCHECKED: Self = Self::single(Layer::Unchecked);
+
+    /// 按书写顺序排列的层；无条件时为空。
+    pub fn layers(&self) -> &[Layer] {
+        self.layers.get(..usize::from(self.len)).unwrap_or(&[])
+    }
+
+    /// 是否无条件。
+    pub const fn is_base(self) -> bool {
+        self.len == 0
+    }
+
+    /// 同一属性被多条活动声明设置时的优先级；数值大者胜出，相同数值用更晚的源码顺序。
+    ///
+    /// 叠加条件取各层 rank 的最大值，并按层数递增：叠加因此不弱于它的任何
+    /// 一层，同最大值时层数多的一方更具体；单层之间的相对顺序保持不变，
+    /// `invalid` 仍然最高。书写顺序不影响 rank，同一组层的不同顺序按源码
+    /// 顺序决胜。
+    pub const fn rank(self) -> u16 {
+        let mut max = 0;
+        let mut index = 0;
+        while index < self.len as usize {
+            let rank = self.layers[index].rank() as u16;
+            if rank > max {
+                max = rank;
+            }
+            index += 1;
+        }
+        max * MAX_LAYERS as u16 + self.len.saturating_sub(1) as u16
+    }
+
+    /// 是否是状态变体；状态变体只允许设置绘制属性。
+    ///
+    /// 叠加里只要有一层是状态变体，整个条件就按状态变体处理。
+    pub const fn is_state_variant(self) -> bool {
+        let mut index = 0;
+        while index < self.len as usize {
+            if self.layers[index].is_state_variant() {
+                return true;
+            }
+            index += 1;
+        }
+        false
+    }
+
+    /// 是否含视口尺寸条件。
+    pub fn is_viewport_size(self) -> bool {
+        self.layers().iter().any(|layer| layer.is_viewport_size())
+    }
+
+    /// 是否含 container 尺寸条件；这类条件需要第二次布局。
+    pub fn is_container_size(self) -> bool {
+        self.layers().iter().any(|layer| layer.is_container_size())
+    }
+
+    /// 是否含尺寸条件（视口或 container）。
+    pub fn is_size(self) -> bool {
+        self.layers().iter().any(|layer| layer.is_size())
+    }
+}
+
+/// 层列表按内容比较：未使用的槽位不参与。
+impl PartialEq for Condition {
+    fn eq(&self, other: &Self) -> bool {
+        self.layers() == other.layers()
+    }
+}
+
+impl Eq for Condition {}
+
+impl Hash for Condition {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.layers().hash(state);
+    }
+}
+
+impl fmt::Debug for Condition {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        if self.is_base() {
+            return formatter.write_str("Condition::BASE");
+        }
+        formatter
+            .debug_tuple("Condition")
+            .field(&self.layers())
+            .finish()
     }
 }
 
@@ -1130,7 +1341,7 @@ impl StyleDeclaration {
         Self {
             property,
             value,
-            condition: Condition::Base,
+            condition: Condition::BASE,
             origin: StyleOrigin::Inline,
         }
     }

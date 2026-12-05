@@ -3,7 +3,7 @@
 use proc_macro2::{Span, TokenStream};
 use quote::{format_ident, quote, quote_spanned};
 use syn::spanned::Spanned;
-use zenui_style::{Condition, Property, StyleDeclaration, StyleValue};
+use zenui_style::{Condition, Layer, Property, StyleDeclaration, StyleValue};
 
 use super::{expression, literal_string};
 
@@ -105,52 +105,54 @@ fn data_key_tokens(key: zenui_style::vocabulary::DataKey, root: &syn::Path) -> T
 }
 
 fn condition_tokens(condition: Condition, root: &syn::Path) -> TokenStream {
-    match condition {
-        Condition::Base => quote! { #root::style::Condition::Base },
-        Condition::Dark => quote! { #root::style::Condition::Dark },
-        Condition::Hover => quote! { #root::style::Condition::Hover },
-        Condition::Focus => quote! { #root::style::Condition::Focus },
-        Condition::FocusVisible => quote! { #root::style::Condition::FocusVisible },
-        Condition::Active => quote! { #root::style::Condition::Active },
-        Condition::Disabled => quote! { #root::style::Condition::Disabled },
-        Condition::Checked => quote! { #root::style::Condition::Checked },
-        Condition::AriaPressed => quote! { #root::style::Condition::AriaPressed },
-        Condition::DragOver => quote! { #root::style::Condition::DragOver },
-        Condition::Selected => quote! { #root::style::Condition::Selected },
-        Condition::Open => quote! { #root::style::Condition::Open },
-        Condition::Highlighted => quote! { #root::style::Condition::Highlighted },
-        Condition::Placeholder => quote! { #root::style::Condition::Placeholder },
-        Condition::ReadOnly => quote! { #root::style::Condition::ReadOnly },
-        Condition::Indeterminate => quote! { #root::style::Condition::Indeterminate },
-        Condition::Invalid => quote! { #root::style::Condition::Invalid },
-        Condition::Closed => quote! { #root::style::Condition::Closed },
-        Condition::Unchecked => quote! { #root::style::Condition::Unchecked },
-        Condition::Attr { key, value } => {
+    let layers = condition.layers();
+    match layers {
+        [] => quote! { #root::style::Condition::BASE },
+        [layer] => {
+            let layer = layer_tokens(*layer, root);
+            quote! { #root::style::Condition::single(#layer) }
+        }
+        layers => {
+            let layers = layers.iter().map(|layer| layer_tokens(*layer, root));
+            quote! { #root::style::Condition::from_layers([#(#layers),*]) }
+        }
+    }
+}
+
+fn layer_tokens(layer: Layer, root: &syn::Path) -> TokenStream {
+    match layer {
+        Layer::Attr { key, value } => {
             let key = data_key_tokens(key, root);
             match value {
                 Some(value) => quote! {
-                    #root::style::Condition::Attr { key: #key, value: Some(#value) }
+                    #root::style::Layer::Attr { key: #key, value: ::core::option::Option::Some(#value) }
                 },
                 None => quote! {
-                    #root::style::Condition::Attr { key: #key, value: None }
+                    #root::style::Layer::Attr { key: #key, value: ::core::option::Option::None }
                 },
             }
         }
-        Condition::ViewportWidth(bp) => {
-            let bp = breakpoint_tokens(bp);
-            quote! { #root::style::Condition::ViewportWidth(#root::style::Breakpoint::#bp) }
+        Layer::ViewportWidth(breakpoint) => {
+            let breakpoint = breakpoint_tokens(breakpoint);
+            quote! { #root::style::Layer::ViewportWidth(#root::style::Breakpoint::#breakpoint) }
         }
-        Condition::ViewportHeight(bp) => {
-            let bp = breakpoint_tokens(bp);
-            quote! { #root::style::Condition::ViewportHeight(#root::style::Breakpoint::#bp) }
+        Layer::ViewportHeight(breakpoint) => {
+            let breakpoint = breakpoint_tokens(breakpoint);
+            quote! { #root::style::Layer::ViewportHeight(#root::style::Breakpoint::#breakpoint) }
         }
-        Condition::ContainerWidth(bp) => {
-            let bp = breakpoint_tokens(bp);
-            quote! { #root::style::Condition::ContainerWidth(#root::style::Breakpoint::#bp) }
+        Layer::ContainerWidth(breakpoint) => {
+            let breakpoint = breakpoint_tokens(breakpoint);
+            quote! { #root::style::Layer::ContainerWidth(#root::style::Breakpoint::#breakpoint) }
         }
-        Condition::ContainerHeight(bp) => {
-            let bp = breakpoint_tokens(bp);
-            quote! { #root::style::Condition::ContainerHeight(#root::style::Breakpoint::#bp) }
+        Layer::ContainerHeight(breakpoint) => {
+            let breakpoint = breakpoint_tokens(breakpoint);
+            quote! { #root::style::Layer::ContainerHeight(#root::style::Breakpoint::#breakpoint) }
+        }
+        // 其余变体没有载荷；派发 Debug 名就是变体名，重命名会让生成的代码
+        // 引用不存在的变体而在编译期失败。
+        layer => {
+            let variant = format_ident!("{layer:?}");
+            quote! { #root::style::Layer::#variant }
         }
     }
 }

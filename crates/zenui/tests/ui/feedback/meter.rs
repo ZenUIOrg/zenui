@@ -26,7 +26,7 @@ fn background(element: &zenui::presentation::SnapshotElement) -> StyleValue {
         .rev()
         .find(|declaration| {
             declaration.property() == Property::Background
-                && declaration.condition() == Condition::Base
+                && declaration.condition() == Condition::BASE
         })
         .map(|declaration| declaration.value())
         .expect("a base background")

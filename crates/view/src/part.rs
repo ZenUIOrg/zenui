@@ -281,6 +281,6 @@ mod tests {
         let PlanNode::Element(element) = merged else {
             panic!("expected an element");
         };
-        assert_eq!(element.class_styles[0].condition(), Condition::Hover);
+        assert_eq!(element.class_styles[0].condition(), Condition::HOVER);
     }
 }

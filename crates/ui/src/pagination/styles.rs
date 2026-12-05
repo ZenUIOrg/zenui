@@ -63,7 +63,7 @@ mod tests {
     fn the_current_page_paints_from_the_accent_token() {
         assert!(
             page_styles().iter().any(|declaration| {
-                declaration.condition() == Condition::Selected
+                declaration.condition() == Condition::SELECTED
                     && declaration.property() == Property::Background
                     && matches!(
                         declaration.value(),
@@ -93,7 +93,7 @@ mod tests {
                         "pagination colors come from theme tokens"
                     );
                 }
-                if declaration.condition() == Condition::Selected {
+                if declaration.condition() == Condition::SELECTED {
                     assert!(
                         declaration.property().is_paint(),
                         "selection only sets paint properties"
@@ -107,7 +107,7 @@ mod tests {
     fn disabled_controls_lower_opacity_instead_of_collapsing() {
         assert!(
             control_styles().iter().any(|declaration| {
-                declaration.condition() == Condition::Disabled
+                declaration.condition() == Condition::DISABLED
                     && declaration.property() == Property::Opacity
             }),
             "bound controls stay in layout when disabled"

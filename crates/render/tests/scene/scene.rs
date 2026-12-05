@@ -1009,7 +1009,7 @@ fn literal_colors_bypass_the_palette() {
     const STYLE: &[StyleDeclaration] = &[StyleDeclaration::new(
         Property::Background,
         StyleValue::Color(Color::Literal([12, 34, 56, 255])),
-        Condition::Base,
+        Condition::BASE,
     )];
     let mut app = Runtime::new();
     app.open_window("main", |_| {
@@ -1120,6 +1120,182 @@ fn condition_rank_and_source_order_break_ties() {
         background_by_label(&snapshot, &scene, "tied"),
         Some(token_color(ColorToken::Destructive)),
         "equal conditions use the later source order"
+    );
+}
+
+#[test]
+fn stacked_conditions_need_every_layer_and_outrank_their_own_layers() {
+    let mut app = Runtime::new();
+    app.mount(|| {
+        view! {
+            <view>
+                <button
+                    aria:label="stacked"
+                    class="bg-control dark:hover:bg-accent hover:bg-danger"
+                >"Stacked"</button>
+            </view>
+        }
+    })
+    .expect("mount");
+    let snapshot = app.presentation().expect("snapshot");
+    let button = snapshot.find_label("stacked").expect("button").id();
+    let viewport = viewport(400.0);
+    let background = |scene: &Scene| {
+        scene
+            .node(button)
+            .expect("scene element")
+            .resolved_style()
+            .background()
+    };
+
+    let plain = Scene::build_with(
+        &snapshot,
+        viewport,
+        &SceneEnv::default(),
+        &InteractionPaths::default(),
+    )
+    .expect("scene");
+    assert_eq!(
+        background(&plain),
+        Some(token_color(ColorToken::Muted)),
+        "两层都不成立时只有基础声明"
+    );
+
+    let hovered = Scene::build_with(
+        &snapshot,
+        viewport,
+        &SceneEnv::default().with_hovered(Some(button)),
+        &InteractionPaths::default(),
+    )
+    .expect("scene");
+    assert_eq!(
+        background(&hovered),
+        Some(token_color(ColorToken::Destructive)),
+        "浅色下 dark 层不成立，叠加不生效"
+    );
+
+    app.set_appearance(Appearance::Dark).expect("switch theme");
+    let dark = app.presentation().expect("snapshot");
+    let dark_hovered = Scene::build_with(
+        &dark,
+        viewport,
+        &SceneEnv::default()
+            .with_theme(Theme::dark())
+            .with_hovered(Some(button)),
+        &InteractionPaths::default(),
+    )
+    .expect("scene");
+    assert_eq!(
+        background(&dark_hovered),
+        Some(dark_token_color(ColorToken::Primary)),
+        "两层都成立时叠加胜出，即使它在源码里更早"
+    );
+
+    let dark_plain = Scene::build_with(
+        &dark,
+        viewport,
+        &SceneEnv::default().with_theme(Theme::dark()),
+        &InteractionPaths::default(),
+    )
+    .expect("scene");
+    assert_eq!(
+        background(&dark_plain),
+        Some(dark_token_color(ColorToken::Muted)),
+        "只有 dark 成立时叠加仍然不生效"
+    );
+}
+
+#[test]
+fn stacks_with_the_same_layers_break_ties_by_source_order() {
+    let mut app = Runtime::new();
+    app.mount(|| {
+        view! {
+            <button
+                aria:label="permuted"
+                class="dark:hover:bg-accent hover:dark:bg-danger"
+            >"Permuted"</button>
+        }
+    })
+    .expect("mount");
+    app.set_appearance(Appearance::Dark).expect("switch theme");
+    let snapshot = app.presentation().expect("snapshot");
+    let button = snapshot.find_label("permuted").expect("button").id();
+    let scene = Scene::build_with(
+        &snapshot,
+        viewport(400.0),
+        &SceneEnv::default()
+            .with_theme(Theme::dark())
+            .with_hovered(Some(button)),
+        &InteractionPaths::default(),
+    )
+    .expect("scene");
+
+    assert_eq!(
+        scene
+            .node(button)
+            .expect("scene element")
+            .resolved_style()
+            .background(),
+        Some(dark_token_color(ColorToken::Destructive)),
+        "同一组层的不同书写顺序 rank 相同，按源码顺序决胜"
+    );
+}
+
+#[test]
+fn stacked_conditions_short_circuit_in_written_order() {
+    // 主题缺 `breakpoint.sm`：sm 层求值会报缺失 token，hover 层不会。
+    let light = Theme::light();
+    let mut theme = Theme::empty();
+    for descriptor in zenui::style::token::TOKENS {
+        let id = descriptor.id();
+        if id == TokenId::Breakpoint(zenui::style::Breakpoint::Small.token()) {
+            continue;
+        }
+        theme
+            .set(id, light.get(id).expect("the light theme is complete"))
+            .expect("value kind matches");
+    }
+    let build = |snapshot: &PresentationSnapshot, hovered: Option<NodeId>| {
+        let mut env = SceneEnv::default().with_theme(theme.clone());
+        if let Some(node) = hovered {
+            env = env.with_hovered(Some(node));
+        }
+        Scene::build_with(
+            snapshot,
+            viewport(400.0),
+            &env,
+            &InteractionPaths::default(),
+        )
+    };
+
+    let mut app = Runtime::new();
+    app.mount(|| view! { <view aria:label="hover-first" class="hover:sm:bg-accent" /> })
+        .expect("mount");
+    let snapshot = app.presentation().expect("snapshot");
+    let hover_first = snapshot.find_label("hover-first").expect("view").id();
+    assert!(
+        build(&snapshot, None).is_ok(),
+        "hover 层先求值并短路，未悬停时不触碰缺失的断点 token"
+    );
+    assert!(
+        matches!(
+            build(&snapshot, Some(hover_first)),
+            Err(SceneError::MissingStyleToken { node, .. }) if node == hover_first
+        ),
+        "hover 成立后才求值 sm 层"
+    );
+
+    let mut app = Runtime::new();
+    app.mount(|| view! { <view aria:label="size-first" class="sm:hover:bg-accent" /> })
+        .expect("mount");
+    let snapshot = app.presentation().expect("snapshot");
+    let size_first = snapshot.find_label("size-first").expect("view").id();
+    assert!(
+        matches!(
+            build(&snapshot, None),
+            Err(SceneError::MissingStyleToken { node, .. }) if node == size_first
+        ),
+        "sm 在前时先求值，缺失的断点 token 立即报错"
     );
 }
 
@@ -1483,7 +1659,7 @@ fn a_mismatched_style_declaration_is_an_explicit_error() {
     const STYLE: &[StyleDeclaration] = &[StyleDeclaration::new(
         Property::Gap,
         StyleValue::Row,
-        Condition::Base,
+        Condition::BASE,
     )];
     let mut app = Runtime::new();
     app.open_window("main", |_| {
@@ -1516,7 +1692,7 @@ fn a_state_variant_cannot_set_a_layout_property() {
     const STYLE: &[StyleDeclaration] = &[StyleDeclaration::new(
         Property::PaddingX,
         StyleValue::Points(8),
-        Condition::Focus,
+        Condition::FOCUS,
     )];
     let mut app = Runtime::new();
     app.open_window("main", |_| {
@@ -3241,7 +3417,7 @@ fn a_missing_style_token_is_an_explicit_scene_error() {
     const STYLE: &[StyleDeclaration] = &[StyleDeclaration::new(
         Property::Background,
         StyleValue::Token(TokenId::Color(ColorToken::Success)),
-        Condition::Base,
+        Condition::BASE,
     )];
     // 调色板需要的颜色 token 全部提供，只缺 class 引用的 success；场景因此
     // 能先派生调色板，再在样式解析处报告缺失的声明 token。

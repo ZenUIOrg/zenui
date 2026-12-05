@@ -8,7 +8,7 @@ use crate::token::{
 };
 
 fn declaration(property: Property, value: StyleValue) -> StyleDeclaration {
-    StyleDeclaration::new(property, value, Condition::Base)
+    StyleDeclaration::new(property, value, Condition::BASE)
 }
 
 fn token(property: Property, token: TokenId) -> StyleDeclaration {
@@ -424,10 +424,10 @@ fn outline_state_variants_are_paint_and_bad_steps_are_errors() {
             .map(|declaration| declaration.condition())
             .collect::<Vec<_>>(),
         vec![
-            Condition::FocusVisible,
-            Condition::FocusVisible,
-            Condition::FocusVisible,
-            Condition::Focus,
+            Condition::FOCUS_VISIBLE,
+            Condition::FOCUS_VISIBLE,
+            Condition::FOCUS_VISIBLE,
+            Condition::FOCUS,
         ],
         "ring expands to width and color declarations under the same condition"
     );
@@ -808,28 +808,28 @@ fn semantic_conditions_select_their_declarations() {
             StyleDeclaration::new(
                 Property::Background,
                 StyleValue::Token(TokenId::Color(ColorToken::MutedHover)),
-                Condition::Disabled
+                Condition::DISABLED
             ),
             StyleDeclaration::new(
                 Property::Background,
                 StyleValue::Token(TokenId::Color(ColorToken::Primary)),
-                Condition::Checked
+                Condition::CHECKED
             ),
             StyleDeclaration::new(
                 Property::Opacity,
                 StyleValue::Token(TokenId::Opacity(OpacityToken::ThreeQuarters)),
-                Condition::Focus,
+                Condition::FOCUS,
             ),
             StyleDeclaration::new(
                 Property::TextColor,
                 StyleValue::Token(TokenId::Color(ColorToken::PrimaryForeground)),
-                Condition::AriaPressed
+                Condition::ARIA_PRESSED
             ),
         ]
     );
-    assert!(Condition::Focus.rank() < Condition::Disabled.rank());
-    assert!(Condition::Disabled.rank() < Condition::Checked.rank());
-    assert!(Condition::Checked.rank() < Condition::AriaPressed.rank());
+    assert!(Condition::FOCUS.rank() < Condition::DISABLED.rank());
+    assert!(Condition::DISABLED.rank() < Condition::CHECKED.rank());
+    assert!(Condition::CHECKED.rank() < Condition::ARIA_PRESSED.rank());
 }
 
 #[test]
@@ -846,32 +846,32 @@ fn the_extended_state_conditions_parse_with_the_documented_rank() {
             .map(|declaration| declaration.condition())
             .collect::<Vec<_>>(),
         vec![
-            Condition::Selected,
-            Condition::Open,
-            Condition::Highlighted,
-            Condition::Placeholder,
-            Condition::ReadOnly,
-            Condition::Indeterminate,
-            Condition::Invalid,
-            Condition::DragOver,
+            Condition::SELECTED,
+            Condition::OPEN,
+            Condition::HIGHLIGHTED,
+            Condition::PLACEHOLDER,
+            Condition::READ_ONLY,
+            Condition::INDETERMINATE,
+            Condition::INVALID,
+            Condition::DRAG_OVER,
         ]
     );
-    assert!(Condition::Base.rank() < Condition::Dark.rank());
-    assert!(Condition::Dark.rank() < Condition::Hover.rank());
-    assert!(Condition::Hover.rank() < Condition::Focus.rank());
-    assert!(Condition::Focus.rank() < Condition::FocusVisible.rank());
-    assert!(Condition::FocusVisible.rank() < Condition::Active.rank());
-    assert!(Condition::Active.rank() < Condition::DragOver.rank());
-    assert!(Condition::DragOver.rank() < Condition::Disabled.rank());
-    assert!(Condition::Disabled.rank() < Condition::Checked.rank());
-    assert!(Condition::Checked.rank() < Condition::AriaPressed.rank());
-    assert!(Condition::AriaPressed.rank() < Condition::Selected.rank());
-    assert!(Condition::Selected.rank() < Condition::Open.rank());
-    assert!(Condition::Open.rank() < Condition::Highlighted.rank());
-    assert!(Condition::Highlighted.rank() < Condition::Placeholder.rank());
-    assert!(Condition::Placeholder.rank() < Condition::ReadOnly.rank());
-    assert!(Condition::ReadOnly.rank() < Condition::Indeterminate.rank());
-    assert!(Condition::Indeterminate.rank() < Condition::Invalid.rank());
+    assert!(Condition::BASE.rank() < Condition::DARK.rank());
+    assert!(Condition::DARK.rank() < Condition::HOVER.rank());
+    assert!(Condition::HOVER.rank() < Condition::FOCUS.rank());
+    assert!(Condition::FOCUS.rank() < Condition::FOCUS_VISIBLE.rank());
+    assert!(Condition::FOCUS_VISIBLE.rank() < Condition::ACTIVE.rank());
+    assert!(Condition::ACTIVE.rank() < Condition::DRAG_OVER.rank());
+    assert!(Condition::DRAG_OVER.rank() < Condition::DISABLED.rank());
+    assert!(Condition::DISABLED.rank() < Condition::CHECKED.rank());
+    assert!(Condition::CHECKED.rank() < Condition::ARIA_PRESSED.rank());
+    assert!(Condition::ARIA_PRESSED.rank() < Condition::SELECTED.rank());
+    assert!(Condition::SELECTED.rank() < Condition::OPEN.rank());
+    assert!(Condition::OPEN.rank() < Condition::HIGHLIGHTED.rank());
+    assert!(Condition::HIGHLIGHTED.rank() < Condition::PLACEHOLDER.rank());
+    assert!(Condition::PLACEHOLDER.rank() < Condition::READ_ONLY.rank());
+    assert!(Condition::READ_ONLY.rank() < Condition::INDETERMINATE.rank());
+    assert!(Condition::INDETERMINATE.rank() < Condition::INVALID.rank());
 }
 
 #[test]
@@ -919,23 +919,23 @@ fn transient_conditions_parse_with_the_documented_rank() {
             StyleDeclaration::new(
                 Property::Background,
                 StyleValue::Token(TokenId::Color(ColorToken::MutedHover)),
-                Condition::Hover
+                Condition::HOVER
             ),
             StyleDeclaration::new(
                 Property::Background,
                 StyleValue::Token(TokenId::Color(ColorToken::MutedPressed)),
-                Condition::Active
+                Condition::ACTIVE
             ),
             StyleDeclaration::new(
                 Property::BorderColor,
                 StyleValue::Token(TokenId::Color(ColorToken::Primary)),
-                Condition::FocusVisible
+                Condition::FOCUS_VISIBLE
             ),
         ]
     );
-    assert!(Condition::Hover.rank() < Condition::Focus.rank());
-    assert!(Condition::FocusVisible.rank() < Condition::Active.rank());
-    assert!(Condition::Active.rank() < Condition::Disabled.rank());
+    assert!(Condition::HOVER.rank() < Condition::FOCUS.rank());
+    assert!(Condition::FOCUS_VISIBLE.rank() < Condition::ACTIVE.rank());
+    assert!(Condition::ACTIVE.rank() < Condition::DISABLED.rank());
 }
 
 #[test]
@@ -947,27 +947,114 @@ fn the_dark_condition_has_the_lowest_rank() {
             StyleDeclaration::new(
                 Property::Background,
                 StyleValue::Token(TokenId::Color(ColorToken::Surface)),
-                Condition::Dark
+                Condition::DARK
             ),
             StyleDeclaration::new(
                 Property::Background,
                 StyleValue::Token(TokenId::Color(ColorToken::MutedHover)),
-                Condition::Hover
+                Condition::HOVER
             ),
         ]
     );
-    assert!(Condition::Dark.rank() < Condition::Hover.rank());
+    assert!(Condition::DARK.rank() < Condition::HOVER.rank());
 }
 
 #[test]
-fn unsupported_and_compound_conditions_are_errors() {
-    let compound = parse_class_literal("dark:hover:bg-accent").expect_err("compound");
+fn stacked_conditions_parse_and_unregistered_layers_are_errors() {
+    let stacked = parse_class_literal("dark:hover:bg-accent").expect("stacked conditions");
     assert_eq!(
-        compound[0].message(),
-        "compound class conditions are not supported"
+        stacked[0].condition(),
+        Condition::from_layers([Layer::Dark, Layer::Hover])
     );
     let unknown = parse_class_literal("pressed:bg-accent").expect_err("unknown");
     assert_eq!(unknown[0].message(), "unknown class condition");
+    let unknown_layer = parse_class_literal("dark:pressed:bg-accent").expect_err("unknown layer");
+    assert_eq!(unknown_layer[0].message(), "unknown class condition");
+    let too_many = parse_class_literal("dark:hover:focus:active:disabled:bg-accent")
+        .expect_err("more layers than the bound");
+    assert_eq!(too_many[0].message(), "too many stacked conditions");
+}
+
+#[test]
+fn condition_splitting_ignores_colons_inside_brackets() {
+    let errors = parse_class_literal("data-[size=sm]:[--card-spacing:--spacing(3)]")
+        .expect_err("arbitrary values are not in the vocabulary yet");
+    assert_eq!(
+        errors[0].message(),
+        "unknown class token",
+        "括号内的冒号不算叠加；条件只有 data-[size=sm] 一层"
+    );
+    let parens = parse_class_literal("hover:items-(a:b)").expect_err("unknown utility");
+    assert_eq!(
+        parens[0].message(),
+        "unknown class token",
+        "圆括号内的冒号同样不算叠加"
+    );
+    let unbalanced = parse_class_literal("data-[size=sm:bg-accent").expect_err("unbalanced");
+    assert_eq!(
+        unbalanced[0].message(),
+        "unbalanced brackets in class token"
+    );
+}
+
+#[test]
+fn stacked_conditions_keep_their_written_order() {
+    let dark_first = Condition::from_layers([Layer::Dark, Layer::Hover]);
+    let hover_first = Condition::from_layers([Layer::Hover, Layer::Dark]);
+    assert_ne!(dark_first, hover_first);
+    assert_eq!(dark_first.layers(), &[Layer::Dark, Layer::Hover]);
+    assert_eq!(hover_first.layers(), &[Layer::Hover, Layer::Dark]);
+    assert_eq!(
+        dark_first.rank(),
+        hover_first.rank(),
+        "书写顺序不改变 rank；同 rank 的冲突按源码顺序决胜"
+    );
+}
+
+#[test]
+fn a_stack_outranks_each_of_its_layers() {
+    let stacked = Condition::from_layers([Layer::Dark, Layer::Hover]);
+    assert!(stacked.rank() > Condition::HOVER.rank());
+    assert!(stacked.rank() > Condition::DARK.rank());
+    assert!(
+        stacked.rank() < Condition::DISABLED.rank(),
+        "叠加不越过条件链：disabled 仍然高于 hover"
+    );
+    let invalid = Condition::from_layers([Layer::Hover, Layer::Invalid]);
+    assert!(invalid.rank() > Condition::INVALID.rank());
+    assert!(invalid.rank() > stacked.rank());
+    let deeper = Condition::from_layers([Layer::Dark, Layer::Hover, Layer::Focus]);
+    assert!(
+        deeper.rank() > stacked.rank(),
+        "同最大值时层数多的一方更具体"
+    );
+}
+
+#[test]
+fn any_state_layer_makes_the_stack_a_state_variant() {
+    assert!(
+        Condition::from_layers([Layer::Dark]).is_state_variant(),
+        "dark 是环境条件，但与状态一样只允许绘制属性"
+    );
+    assert!(Condition::from_layers([Layer::Dark, Layer::Hover]).is_state_variant());
+    assert!(
+        !Condition::from_layers([Layer::Attr {
+            key: DataKey::Size,
+            value: None
+        }])
+        .is_state_variant()
+    );
+    assert!(
+        Condition::from_layers([
+            Layer::Attr {
+                key: DataKey::Size,
+                value: None
+            },
+            Layer::Hover
+        ])
+        .is_state_variant(),
+        "数据属性条件不限制属性，但叠加里的状态层仍然只允许绘制属性"
+    );
 }
 
 #[test]
@@ -1001,7 +1088,7 @@ fn inline_declarations_carry_the_inline_origin() {
     let color = StyleValue::Color(Color::Token(ColorToken::Primary));
     let inline = StyleDeclaration::inline(Property::Background, color);
     assert_eq!(inline.origin(), StyleOrigin::Inline);
-    assert_eq!(inline.condition(), Condition::Base);
+    assert_eq!(inline.condition(), Condition::BASE);
     assert_eq!(
         declaration(Property::Background, color).origin(),
         StyleOrigin::Class
@@ -1030,7 +1117,7 @@ fn shadow_utilities_map_to_shadow_tokens_and_allow_state_variants() {
         .chain([StyleDeclaration::new(
             Property::Shadow,
             StyleValue::Token(TokenId::Shadow(ShadowToken::Large)),
-            Condition::Hover,
+            Condition::HOVER,
         )])
         .collect::<Vec<_>>()
     );
@@ -1111,12 +1198,12 @@ fn transform_utilities_map_to_tokens_and_allow_state_variants() {
     assert_eq!(
         parsed,
         vec![
-            transform(TransformToken::TranslateX1, Condition::Base),
-            transform(TransformToken::TranslateY2, Condition::Base),
-            transform(TransformToken::Scale95, Condition::Base),
-            transform(TransformToken::Rotate90, Condition::Base),
-            transform(TransformToken::Scale105, Condition::Hover),
-            transform(TransformToken::Rotate180, Condition::Hover),
+            transform(TransformToken::TranslateX1, Condition::BASE),
+            transform(TransformToken::TranslateY2, Condition::BASE),
+            transform(TransformToken::Scale95, Condition::BASE),
+            transform(TransformToken::Rotate90, Condition::BASE),
+            transform(TransformToken::Scale105, Condition::HOVER),
+            transform(TransformToken::Rotate180, Condition::HOVER),
         ]
     );
     assert!(Property::Transform.is_paint());
@@ -1493,43 +1580,43 @@ fn viewport_and_container_conditions_parse_with_breakpoint_ranks() {
             .map(|declaration| declaration.condition())
             .collect::<Vec<_>>(),
         vec![
-            Condition::ViewportWidth(Breakpoint::Small),
-            Condition::ViewportWidth(Breakpoint::Medium),
-            Condition::ViewportWidth(Breakpoint::Large),
-            Condition::ViewportWidth(Breakpoint::XLarge),
-            Condition::ViewportHeight(Breakpoint::Small),
-            Condition::ViewportHeight(Breakpoint::Medium),
-            Condition::ContainerWidth(Breakpoint::Small),
-            Condition::ContainerHeight(Breakpoint::Medium),
+            Condition::viewport_width(Breakpoint::Small),
+            Condition::viewport_width(Breakpoint::Medium),
+            Condition::viewport_width(Breakpoint::Large),
+            Condition::viewport_width(Breakpoint::XLarge),
+            Condition::viewport_height(Breakpoint::Small),
+            Condition::viewport_height(Breakpoint::Medium),
+            Condition::container_width(Breakpoint::Small),
+            Condition::container_height(Breakpoint::Medium),
         ]
     );
-    assert!(Condition::ViewportWidth(Breakpoint::Small).is_size());
-    assert!(Condition::ViewportWidth(Breakpoint::Small).is_viewport_size());
-    assert!(!Condition::ViewportWidth(Breakpoint::Small).is_state_variant());
-    assert!(Condition::ContainerHeight(Breakpoint::Medium).is_container_size());
-    assert!(!Condition::ContainerHeight(Breakpoint::Medium).is_state_variant());
-    assert!(!Condition::Hover.is_size());
-    assert!(Condition::Hover.is_state_variant());
+    assert!(Condition::viewport_width(Breakpoint::Small).is_size());
+    assert!(Condition::viewport_width(Breakpoint::Small).is_viewport_size());
+    assert!(!Condition::viewport_width(Breakpoint::Small).is_state_variant());
+    assert!(Condition::container_height(Breakpoint::Medium).is_container_size());
+    assert!(!Condition::container_height(Breakpoint::Medium).is_state_variant());
+    assert!(!Condition::HOVER.is_size());
+    assert!(Condition::HOVER.is_state_variant());
     assert_eq!(
-        Condition::ViewportWidth(Breakpoint::Small).rank(),
+        Layer::ViewportWidth(Breakpoint::Small).rank(),
         2,
         "the smallest viewport breakpoint ranks above dark"
     );
-    assert!(Condition::Dark.rank() < Condition::ViewportWidth(Breakpoint::Small).rank());
-    assert!(Condition::ViewportWidth(Breakpoint::XLarge).rank() < Condition::Hover.rank());
+    assert!(Condition::DARK.rank() < Condition::viewport_width(Breakpoint::Small).rank());
+    assert!(Condition::viewport_width(Breakpoint::XLarge).rank() < Condition::HOVER.rank());
     assert!(
-        Condition::ViewportWidth(Breakpoint::Small).rank()
-            < Condition::ContainerWidth(Breakpoint::Small).rank(),
+        Condition::viewport_width(Breakpoint::Small).rank()
+            < Condition::container_width(Breakpoint::Small).rank(),
         "container conditions outrank viewport conditions at the same breakpoint"
     );
     assert!(
-        Condition::ContainerWidth(Breakpoint::Small).rank()
-            < Condition::ViewportWidth(Breakpoint::Medium).rank(),
+        Condition::container_width(Breakpoint::Small).rank()
+            < Condition::viewport_width(Breakpoint::Medium).rank(),
         "a larger breakpoint outranks a smaller one across query sources"
     );
     assert!(
-        Condition::ContainerWidth(Breakpoint::Small).rank()
-            < Condition::ContainerWidth(Breakpoint::Medium).rank(),
+        Condition::container_width(Breakpoint::Small).rank()
+            < Condition::container_width(Breakpoint::Medium).rank(),
         "larger breakpoints outrank smaller ones"
     );
 }
@@ -1560,10 +1647,10 @@ fn container_declarations_are_unconditional_and_size_conditions_are_closed() {
         conditional[0].message(),
         "the container class is declared unconditionally"
     );
-    let state = parse_class_literal("hover:@sm:flex-row").expect_err("compound condition");
+    let state = parse_class_literal("hover:@sm:flex-row").expect_err("state layer over layout");
     assert_eq!(
         state[0].message(),
-        "compound class conditions are not supported"
+        "state variants may only set paint properties"
     );
     for class in [
         "xxl:flex-row",
@@ -1606,18 +1693,18 @@ fn breakpoint_tokens_carry_the_min_size_policy() {
 fn data_state_conditions_map_to_typed_state_conditions() {
     let parsed = parse_class_literal("data-open:bg-accent data-closed:bg-surface")
         .expect("state data conditions parse");
-    assert_eq!(parsed[0].condition(), Condition::Open);
-    assert_eq!(parsed[1].condition(), Condition::Closed);
+    assert_eq!(parsed[0].condition(), Condition::OPEN);
+    assert_eq!(parsed[1].condition(), Condition::CLOSED);
 
     let parsed = parse_class_literal("data-checked:bg-accent data-unchecked:bg-surface")
         .expect("checkbox data conditions parse");
-    assert_eq!(parsed[0].condition(), Condition::Checked);
-    assert_eq!(parsed[1].condition(), Condition::Unchecked);
+    assert_eq!(parsed[0].condition(), Condition::CHECKED);
+    assert_eq!(parsed[1].condition(), Condition::UNCHECKED);
 
     let parsed = parse_class_literal("data-pressed:bg-accent data-expanded:bg-surface")
         .expect("pressed and expanded data conditions parse");
-    assert_eq!(parsed[0].condition(), Condition::AriaPressed);
-    assert_eq!(parsed[1].condition(), Condition::Open);
+    assert_eq!(parsed[0].condition(), Condition::ARIA_PRESSED);
+    assert_eq!(parsed[1].condition(), Condition::OPEN);
 }
 
 #[test]
@@ -1626,25 +1713,10 @@ fn data_attribute_conditions_carry_the_key_and_optional_value() {
         .expect("data attribute conditions parse");
     assert_eq!(
         parsed[0].condition(),
-        Condition::Attr {
-            key: DataKey::Size,
-            value: Some("lg"),
-        }
+        Condition::attr(DataKey::Size, Some("lg"))
     );
-    assert_eq!(
-        parsed[1].condition(),
-        Condition::Attr {
-            key: DataKey::Slot,
-            value: None,
-        }
-    );
-    assert_eq!(
-        parsed[2].condition(),
-        Condition::Attr {
-            key: DataKey::Inset,
-            value: None,
-        }
-    );
+    assert_eq!(parsed[1].condition(), Condition::attr(DataKey::Slot, None));
+    assert_eq!(parsed[2].condition(), Condition::attr(DataKey::Inset, None));
 }
 
 #[test]
@@ -1673,7 +1745,7 @@ fn data_attribute_conditions_may_set_layout_properties() {
         "属性条件描述组件变体，可以改变几何"
     );
     assert!(
-        parsed[0].condition().rank() < Condition::Hover.rank(),
+        parsed[0].condition().rank() < Condition::HOVER.rank(),
         "属性条件低于交互瞬态"
     );
 }
