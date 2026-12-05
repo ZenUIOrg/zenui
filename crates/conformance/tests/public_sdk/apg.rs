@@ -116,13 +116,8 @@ const CATALOG: &[Fixture] = &[
         name: "Accordion",
         root: accordion,
         prepare: None,
-        patterns: &[Pattern::Accordion],
-        pinned: &[Pin {
-            pattern: Pattern::Accordion,
-            element: "role=button",
-            rule: "sits in no heading",
-            issue: 822,
-        }],
+        patterns: &[],
+        pinned: &[],
     },
     Fixture {
         name: "Collapsible",
@@ -150,12 +145,7 @@ const CATALOG: &[Fixture] = &[
         root: drag_reorder,
         prepare: None,
         patterns: &[],
-        pinned: &[Pin {
-            pattern: Pattern::Listbox,
-            element: "role=listitem",
-            rule: "type-ahead",
-            issue: 819,
-        }],
+        pinned: &[],
     },
     Fixture {
         name: "Tree",
@@ -225,12 +215,7 @@ const CATALOG: &[Fixture] = &[
         root: drawer,
         prepare: Some(open_trigger),
         patterns: &[],
-        pinned: &[Pin {
-            pattern: Pattern::Dialog,
-            element: "\"Navigation\"",
-            rule: "opening a dialog moves focus into it",
-            issue: 820,
-        }],
+        pinned: &[],
     },
     Fixture {
         name: "Popover",
@@ -244,12 +229,7 @@ const CATALOG: &[Fixture] = &[
         root: popconfirm,
         prepare: Some(open_delete),
         patterns: &[],
-        pinned: &[Pin {
-            pattern: Pattern::AlertDialog,
-            element: "role=alertdialog",
-            rule: "has no described-by",
-            issue: 821,
-        }],
+        pinned: &[],
     },
     Fixture {
         name: "CommandPalette",
@@ -722,11 +702,17 @@ fn drawer() -> MountResult<MountPlan> {
             .side(SheetSide::Start)
             .size(Length::px(240.0)),
     )?;
+    let trigger = element_ref();
     let open = controller.clone();
     view! {
         <view>
-            <button aria:label="Open" on:click={move || open.open()}>"Open"</button>
-            <Drawer title="Navigation" description="Jump to a section." controller={controller}>
+            <button ref={trigger} aria:label="Open" on:click={move || open.open()}>"Open"</button>
+            <Drawer
+                title="Navigation"
+                description="Jump to a section."
+                controller={controller}
+                trigger={trigger}
+            >
                 <text>"Links"</text>
             </Drawer>
         </view>

@@ -328,7 +328,7 @@ decor kind=underline node=0/3/5 rect=2622,1082,496,7
 
 cell page=actions theme=high-contrast scale=100 direction=ltr text-scale=100 hover=- pressed=- focus=- click=-
 viewport width=960 height=720 scale=1000
-palette background=#000000ff surface=#000000ff control=#000000ff control-hover=#1e1e1eff control-pressed=#3c3c3cff text=#ffffffff text-muted=#a0a0a0ff text-inverse=#000000ff text-disabled=#a0a0a0ff border=#ffffffff accent=#ffff00ff accent-hover=#ffff00ff accent-pressed=#ffff00ff danger=#ffff00ff danger-hover=#ffff00ff ring=#ffff00ff ring-border=#ffff00ff selection=#ffff0050 caret=#ffffffff scrollbar-track=#000000ff scrollbar-thumb=#ffffffff
+palette background=#000000ff surface=#000000ff control=#000000ff control-hover=#000000ff control-pressed=#000000ff text=#ffffffff text-muted=#a0a0a0ff text-inverse=#000000ff text-disabled=#a0a0a0ff border=#ffffffff accent=#ffff00ff accent-hover=#ffff00ff accent-pressed=#ffff00ff danger=#ffff00ff danger-hover=#ffff00ff ring=#ffff00ff ring-border=#ffff00ff selection=#ffff0050 caret=#ffffffff scrollbar-track=#000000ff scrollbar-thumb=#ffffffff
 scroll offset=0 max=0 content=0,0,3840,2880 caret-visible=true
 container node=- layer=content border=0,0,3840,2880 padding=0,0,3840,2880 content=3840x2880 offset=0,0 max=0,0 overflow=hidden,auto scrollbar-width=32
 node path=0 tag=view visual=container layer=content rect=0,0,3840,2880 clip=0,0,3840,2880 content=0,0,3840,2880 paint=-4,-4,3848,2888 disabled=false focused=false hovered=false pressed=false role=main label=- name=- value=- text=- state=checked:-,pressed:-,selected:-,expanded:-,read-only:-,required:-,invalid:-,indeterminate:-
@@ -409,7 +409,7 @@ decor kind=underline node=0/3/5 rect=1748,722,331,4
 
 cell page=actions theme=high-contrast scale=150 direction=ltr text-scale=100 hover=- pressed=- focus=- click=-
 viewport width=960 height=720 scale=1500
-palette background=#000000ff surface=#000000ff control=#000000ff control-hover=#1e1e1eff control-pressed=#3c3c3cff text=#ffffffff text-muted=#a0a0a0ff text-inverse=#000000ff text-disabled=#a0a0a0ff border=#ffffffff accent=#ffff00ff accent-hover=#ffff00ff accent-pressed=#ffff00ff danger=#ffff00ff danger-hover=#ffff00ff ring=#ffff00ff ring-border=#ffff00ff selection=#ffff0050 caret=#ffffffff scrollbar-track=#000000ff scrollbar-thumb=#ffffffff
+palette background=#000000ff surface=#000000ff control=#000000ff control-hover=#000000ff control-pressed=#000000ff text=#ffffffff text-muted=#a0a0a0ff text-inverse=#000000ff text-disabled=#a0a0a0ff border=#ffffffff accent=#ffff00ff accent-hover=#ffff00ff accent-pressed=#ffff00ff danger=#ffff00ff danger-hover=#ffff00ff ring=#ffff00ff ring-border=#ffff00ff selection=#ffff0050 caret=#ffffffff scrollbar-track=#000000ff scrollbar-thumb=#ffffffff
 scroll offset=0 max=0 content=0,0,5760,4320 caret-visible=true
 container node=- layer=content border=0,0,5760,4320 padding=0,0,5760,4320 content=5760x4320 offset=0,0 max=0,0 overflow=hidden,auto scrollbar-width=48
 node path=0 tag=view visual=container layer=content rect=0,0,5760,4320 clip=0,0,5760,4320 content=0,0,5760,4320 paint=-6,-6,5772,4332 disabled=false focused=false hovered=false pressed=false role=main label=- name=- value=- text=- state=checked:-,pressed:-,selected:-,expanded:-,read-only:-,required:-,invalid:-,indeterminate:-

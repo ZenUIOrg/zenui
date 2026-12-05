@@ -2,8 +2,9 @@
 
 use std::fmt;
 use std::rc::Rc;
+use std::time::Duration;
 
-use zenui_runtime::{Memo, Signal};
+use zenui_runtime::{Memo, Signal, Typeahead};
 use zenui_style::Length;
 
 use crate::control::BoolProp;
@@ -232,6 +233,7 @@ pub struct DragReorderOptions {
     auto_scroll: bool,
     edge_zone: f32,
     max_scroll_step: f32,
+    typeahead_timeout: Duration,
 }
 
 impl Default for DragReorderOptions {
@@ -244,6 +246,7 @@ impl Default for DragReorderOptions {
             auto_scroll: true,
             edge_zone: 24.0,
             max_scroll_step: 24.0,
+            typeahead_timeout: Typeahead::DEFAULT_TIMEOUT,
         }
     }
 }
@@ -308,6 +311,13 @@ impl DragReorderOptions {
         self
     }
 
+    /// 替换 typeahead 累积的重置间隔；超过间隔后的下一个字符重新开始累积。
+    #[must_use]
+    pub const fn typeahead_timeout(mut self, timeout: Duration) -> Self {
+        self.typeahead_timeout = timeout;
+        self
+    }
+
     /// 禁用读源。
     pub(super) const fn get_disabled(&self) -> &BoolProp {
         &self.disabled
@@ -326,6 +336,11 @@ impl DragReorderOptions {
     /// 滚动视口最大高度。
     pub(super) const fn get_max_height(&self) -> Option<Length> {
         self.max_height
+    }
+
+    /// typeahead 累积的重置间隔。
+    pub(super) const fn get_typeahead_timeout(&self) -> Duration {
+        self.typeahead_timeout
     }
 
     /// 是否启用自动滚动。

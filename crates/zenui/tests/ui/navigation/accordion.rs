@@ -120,6 +120,36 @@ fn headers_publish_expand_collapse_and_only_open_panels_are_mounted() {
 }
 
 #[test]
+fn every_header_sits_in_a_heading_with_the_configured_level() {
+    for (options, level) in [
+        (AccordionOptions::default(), 3),
+        (AccordionOptions::default().heading_level(2), 2),
+        (AccordionOptions::default().heading_level(9), 6),
+    ] {
+        let runtime = mount_accordion(AccordionExpansion::default(), options, log());
+        let presenting = snapshot(&runtime);
+        let headings = by_role(&presenting, Role::Heading);
+        assert_eq!(headings.len(), 3, "every header is wrapped in a heading");
+        for heading in headings {
+            assert_eq!(heading.semantics().level(), Some(level));
+            let children: Vec<&SnapshotElement> = heading
+                .children()
+                .filter_map(|child| match child {
+                    SnapshotNode::Element(element) => Some(element),
+                    SnapshotNode::Text(_) => None,
+                })
+                .collect();
+            assert_eq!(
+                children.len(),
+                1,
+                "the heading holds only the header button"
+            );
+            assert_eq!(children[0].semantics().role(), Some(Role::Button));
+        }
+    }
+}
+
+#[test]
 fn multiple_policy_toggles_items_independently_with_one_change_per_gesture() {
     let log = log();
     let mut runtime = mount_accordion(

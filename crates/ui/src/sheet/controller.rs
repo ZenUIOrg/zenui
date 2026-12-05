@@ -9,11 +9,12 @@
 use std::cell::RefCell;
 use std::rc::Rc;
 
+use zenui_behavior::kernel::Command;
 use zenui_behavior::popup::{
     FocusRestore, PopupChange, PopupConfig, PopupEvent, PopupId, PopupOwnership, PopupStack,
     PopupUpdate,
 };
-use zenui_runtime::{MountResult, OpenObservation, Read, Signal, mount_cx};
+use zenui_runtime::{ElementRef, MountResult, OpenObservation, Read, Signal, mount_cx};
 use zenui_style::Length;
 
 use super::options::{SheetOpen, SheetOptions, SheetSide};
@@ -23,6 +24,8 @@ use super::options::{SheetOpen, SheetOptions, SheetSide};
 pub(crate) enum SheetTarget {
     /// 窗口框架；`Open`/`Close` 命令只用于诊断与顺序。
     Frame,
+    /// 打开面板的控件；非模态面板关闭时把焦点还给它。
+    Trigger,
 }
 
 /// 一个 Sheet/Drawer 实例的共享控制器。
@@ -44,6 +47,12 @@ struct SheetCore {
     /// 受控来源的原始读源。
     source_read: Read<bool>,
     observation: Option<OpenObservation>,
+    /// 打开面板的控件；组件挂载时交给控制器。
+    trigger: Option<ElementRef>,
+    /// 面板表面。
+    panel: Option<ElementRef>,
+    /// 最近一次挂载的令牌。
+    attachment: u64,
 }
 
 impl SheetController {
@@ -73,13 +82,15 @@ impl SheetController {
         };
         let modal = options.is_modal();
         let config = PopupConfig::new(SheetTarget::Frame)
+            .with_trigger(SheetTarget::Trigger)
             .with_ownership(ownership)
             .with_modal(modal)
-            // 模态面板的焦点由 B07 作用域保存与恢复；非模态面板不移动焦点。
+            // 模态面板的焦点由 B07 作用域保存与恢复；非模态面板在 Escape 与
+            // 显式关闭时把焦点还给 trigger，组件没有传 trigger 时无处可还。
             .with_focus_restore(if modal {
                 FocusRestore::Runtime
             } else {
-                FocusRestore::None
+                FocusRestore::Trigger
             })
             .with_enter_motion(options.has_enter_motion())
             .with_exit_motion(options.has_exit_motion())
@@ -102,6 +113,9 @@ impl SheetController {
             view_open,
             source_read,
             observation: None,
+            trigger: None,
+            panel: None,
+            attachment: 0,
         };
         core.commit_initial_open();
         core.sync_from_source();
@@ -163,6 +177,31 @@ impl SheetController {
             let id = core.id;
             core.dispatch(PopupEvent::RequestClose { id });
         });
+    }
+
+    /// 把组件本次挂载的触发器与面板交给控制器。
+    ///
+    /// 返回的令牌在卸载时交给 [`SheetController::detach`]；重挂载先 attach
+    /// 新令牌，旧卸载随后到达时不会清掉新实例的引用。
+    pub(crate) fn attach(&self, trigger: Option<ElementRef>, panel: ElementRef) -> u64 {
+        let mut token = 0;
+        if let Ok(mut core) = self.core.try_borrow_mut() {
+            core.attachment = core.attachment.wrapping_add(1).max(1);
+            token = core.attachment;
+            core.trigger = trigger;
+            core.panel = Some(panel);
+        }
+        token
+    }
+
+    /// 解除一次挂载；令牌过期时是无操作。
+    pub(crate) fn detach(&self, token: u64) {
+        if let Ok(mut core) = self.core.try_borrow_mut()
+            && core.attachment == token
+        {
+            core.trigger = None;
+            core.panel = None;
+        }
     }
 
     /// 请求重新观察受控来源；不直接用未提交读数覆写状态机。
@@ -329,14 +368,27 @@ impl SheetCore {
         if update.is_empty() {
             return;
         }
-        let (_, changes) = update.into_parts();
+        let (commands, changes) = update.into_parts();
         let open = self.stack.is_open(self.id);
         if self.view_open.get() != open {
             self.view_open.set(open);
         }
+        for command in commands {
+            if let Command::Focus(SheetTarget::Trigger) = command {
+                self.focus_trigger();
+            }
+        }
         let mut needs_sync = false;
         for change in changes {
             match change {
+                PopupChange::Opened { .. } => {
+                    // 有 trigger 的非模态面板是打开它的控件的延续：焦点移进
+                    // 面板，关闭时再还给 trigger。没有 trigger 时保持工具窗口
+                    // 语义，不移动焦点。
+                    if !self.options.is_modal() {
+                        self.focus_panel();
+                    }
+                }
                 PopupChange::Closed { reason, .. } => {
                     // 受控模式下用户原因已经由 DismissRequested 通知父级；
                     // 生命周期原因强制关闭，不回写提案，这里补一次回调让
@@ -378,6 +430,21 @@ impl SheetCore {
     fn notify_change(&mut self, open: bool) {
         if let Some(handler) = self.options.on_open_change.clone() {
             handler.call(open);
+        }
+    }
+
+    fn focus_panel(&self) {
+        if self.trigger.is_some()
+            && let Some(panel) = self.panel
+        {
+            // 焦点失败不升级成业务失败：面板仍保持已提交的打开状态。
+            let _ = panel.focus();
+        }
+    }
+
+    fn focus_trigger(&self) {
+        if let Some(trigger) = self.trigger {
+            let _ = trigger.focus();
         }
     }
 }

@@ -7,17 +7,18 @@
 
 use std::cell::RefCell;
 use std::rc::Rc;
+use std::time::Duration;
 
 use zenui_behavior::drag::{DragAxis, DragBehavior, DragEvent, DragState, ScrollViewport};
 use zenui_behavior::kernel::{BehaviorHost, BehaviorKey, Command, RuntimeClock};
 use zenui_runtime::{
     BlurEvent, ClickEvent, ElementRef, FocusEvent, Key, KeyEvent, Modifiers, MouseButton,
-    PointerEvent, PointerType, Signal,
+    PointerEvent, PointerType, Signal, Typeahead, TypeaheadItem,
 };
 use zenui_view::Rect;
 
 use super::model::{Preview, ReorderModel, move_key, with_preview};
-use super::props::{ReorderHandler, ReorderSelectionHandler};
+use super::props::{ReorderHandler, ReorderItem, ReorderSelectionHandler};
 use crate::control::BoolProp;
 
 /// 一次拖拽会话的上下文；按下之后到抬起/取消之前存在。
@@ -50,6 +51,7 @@ pub(super) struct ReorderAdapter {
     session: Option<DragSession>,
     on_reorder: ReorderHandler,
     on_select: ReorderSelectionHandler,
+    typeahead: Typeahead,
 }
 
 impl ReorderAdapter {
@@ -74,6 +76,7 @@ impl ReorderAdapter {
         active: Signal<Option<String>>,
         on_reorder: ReorderHandler,
         on_select: ReorderSelectionHandler,
+        typeahead_timeout: Duration,
     ) -> Self {
         Self {
             host,
@@ -92,6 +95,7 @@ impl ReorderAdapter {
             session: None,
             on_reorder,
             on_select,
+            typeahead: Typeahead::new(typeahead_timeout),
         }
     }
 
@@ -247,9 +251,49 @@ impl ReorderAdapter {
                     self.select(&key);
                 }
             }
+            Key::Character(character)
+                if !modifiers.control() && !modifiers.meta() && !modifiers.alt() =>
+            {
+                if character.is_control() {
+                    return false;
+                }
+                self.typeahead_to(slot, character);
+            }
             _ => return false,
         }
         true
+    }
+
+    /// 可打印字符：把 roving 焦点移到名称以累积查询开头的行，不改变选择。
+    fn typeahead_to(&mut self, slot: usize, character: char) {
+        let order = self.model.order();
+        if order.is_empty() {
+            return;
+        }
+        let current = self
+            .active
+            .get()
+            .and_then(|key| order.iter().position(|candidate| *candidate == key))
+            .unwrap_or(slot.min(order.len() - 1));
+        let enabled: Vec<bool> = (0..order.len())
+            .map(|index| self.enabled_at(&order, index))
+            .collect();
+        let candidates: Vec<TypeaheadItem<'_>> = order
+            .iter()
+            .zip(&enabled)
+            .map(|(key, enabled)| {
+                let label = self.model.item(key).map_or("", ReorderItem::label);
+                TypeaheadItem::new(label, *enabled)
+            })
+            .collect();
+        let now = self.host.now();
+        let target = self
+            .typeahead
+            .select(&character.to_string(), now, &candidates, Some(current));
+        drop(candidates);
+        if let Some(target) = target {
+            self.focus_slot(&order, target);
+        }
     }
 
     fn state(&self) -> Option<DragState> {

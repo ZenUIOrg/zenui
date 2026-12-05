@@ -175,18 +175,39 @@ impl fmt::Debug for AccordionHandler {
     }
 }
 
-/// accordion 的数量策略选项。
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+/// accordion 的数量策略与标题层级选项。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct AccordionOptions {
     policy: AccordionPolicy,
+    heading_level: u8,
+}
+
+impl Default for AccordionOptions {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl AccordionOptions {
-    /// 多开策略。
+    /// 多开策略，标题层级 3。
     pub const fn new() -> Self {
         Self {
             policy: AccordionPolicy::Multiple,
+            heading_level: 3,
         }
+    }
+
+    /// 替换标题的 heading 层级；取值夹到 1–6。
+    #[must_use]
+    pub const fn heading_level(mut self, level: u8) -> Self {
+        self.heading_level = if level < 1 {
+            1
+        } else if level > 6 {
+            6
+        } else {
+            level
+        };
+        self
     }
 
     /// 替换展开数量策略。
@@ -205,6 +226,10 @@ impl AccordionOptions {
 
     pub(crate) const fn policy_value(self) -> AccordionPolicy {
         self.policy
+    }
+
+    pub(crate) const fn heading_level_value(self) -> u8 {
+        self.heading_level
     }
 }
 
@@ -313,12 +338,13 @@ impl CollapsibleOptions {
 
 /// 一组可展开项：accordion。
 ///
-/// 标题是顺序聚焦的按钮；展开态发布为类型化 `expanded` 语义，因此 UIA
-/// 暴露 ExpandCollapse。标题与面板经 `controls`/`labelled-by` 互相引用；
-/// 收起的面板不挂载，辅助功能树只看到已展开内容。
+/// 标题是顺序聚焦的按钮，包在带层级的 heading 里；展开态发布为类型化
+/// `expanded` 语义，因此 UIA 暴露 ExpandCollapse。标题与面板经
+/// `controls`/`labelled-by` 互相引用；收起的面板不挂载，辅助功能树只看到
+/// 已展开内容。
 ///
-/// 单开模式见 [`AccordionOptions::single`]；受控展开值见
-/// [`AccordionExpansion`]。
+/// 单开模式见 [`AccordionOptions::single`]，标题层级见
+/// [`AccordionOptions::heading_level`]；受控展开值见 [`AccordionExpansion`]。
 #[component(root = ::zenui_runtime)]
 pub fn Accordion(
     items: Vec<AccordionItem>,
@@ -338,6 +364,7 @@ pub fn Accordion(
         options.policy_value(),
         callback,
         "Accordion",
+        Some(options.heading_level_value()),
     )
 }
 
@@ -369,5 +396,6 @@ pub fn Collapsible(
         AccordionPolicy::Single,
         callback,
         "Collapsible",
+        None,
     )
 }

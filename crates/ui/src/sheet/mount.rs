@@ -12,7 +12,8 @@
 use std::sync::LazyLock;
 
 use zenui_runtime::{
-    BlurEvent, FocusEvent, KeyEvent, MountPlan, MountResult, PointerEvent, Read, element_ref,
+    BlurEvent, ElementRef, FocusEvent, KeyEvent, MountPlan, MountResult, PointerEvent, Read,
+    element_ref, mount_cx,
 };
 use zenui_style::vocabulary::{AttrKey, Role};
 use zenui_style::{Color, Length, StyleDeclaration, parse_class_literal, token::ColorToken};
@@ -102,6 +103,8 @@ pub(crate) struct SheetSpec {
     pub(crate) modal: bool,
     /// 外点按下是否送入 `OutsidePress`。
     pub(crate) outside_dismiss: bool,
+    /// 打开面板的控件；存在时非模态面板打开后移入焦点、关闭后还回。
+    pub(crate) trigger: Option<ElementRef>,
     /// 面板内容；标题与描述之后按顺序挂载。
     pub(crate) body: Vec<PlanNode>,
 }
@@ -115,9 +118,15 @@ pub(crate) fn mount_sheet(controller: &SheetController, spec: SheetSpec) -> Moun
         size,
         modal,
         outside_dismiss,
+        trigger,
         body,
     } = spec;
     let options = controller.options();
+    let panel_ref = element_ref();
+    let token = controller.attach(trigger, panel_ref);
+    let cleanup = controller.clone();
+    let mut cx = mount_cx()?;
+    cx.on_cleanup(move || cleanup.detach(token))?;
     let animated = options.has_enter_motion() || options.has_exit_motion();
     let open = controller.open_read();
     let title_ref = element_ref();
@@ -161,9 +170,10 @@ pub(crate) fn mount_sheet(controller: &SheetController, spec: SheetSpec) -> Moun
     }
 
     let mut panel_attrs = vec![keyed_attr("slide-from", AttrKey::SlideFrom, side.name())];
-    if modal {
-        // 模态面板打开时先落在表面，Tab 再进入第一个控件；没有可聚焦内容
-        // 时焦点仍停在面板上，Escape 因此始终有目标。
+    if modal || trigger.is_some() {
+        // 模态面板与有 trigger 的非模态面板打开时先落在表面，Tab 再进入
+        // 第一个控件；没有可聚焦内容时焦点仍停在面板上，Escape 因此始终
+        // 有目标。
         panel_attrs.push(keyed_attr("tab-index", AttrKey::TabIndex, -1_i32));
         panel_attrs.push(on_focus(|_event: &mut FocusEvent| {}));
         panel_attrs.push(on_blur(|_event: &mut BlurEvent| {}));
@@ -201,8 +211,9 @@ pub(crate) fn mount_sheet(controller: &SheetController, spec: SheetSpec) -> Moun
     }
     panel_inline.shrink_to_fit();
 
-    let panel = styled_element(
+    let panel = styled_element_with_ref(
         "view",
+        panel_ref,
         panel_attrs,
         panel_styles(side),
         panel_inline,

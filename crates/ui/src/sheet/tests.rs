@@ -8,7 +8,7 @@ use std::rc::Rc;
 use zenui_behavior::popup::DismissReason;
 use zenui_macro::view;
 use zenui_presentation::{SnapshotAttr, SnapshotElement, SnapshotState};
-use zenui_runtime::{Intent, Key, Runtime, Signal, signal};
+use zenui_runtime::{Intent, Key, Runtime, Signal, element_ref, signal};
 use zenui_style::Property;
 use zenui_style::vocabulary::Role;
 
@@ -352,6 +352,73 @@ fn a_drawer_defaults_to_a_non_modal_hit_transparent_panel() {
     assert!(
         panel(&runtime).attr("tab-index").is_none(),
         "a non-modal panel is not an automatic focus surface"
+    );
+}
+
+#[test]
+fn a_drawer_with_a_trigger_takes_focus_and_returns_it_on_escape() {
+    let slot = Rc::new(RefCell::new(None));
+    let capture = Rc::clone(&slot);
+    let mut runtime = Runtime::new();
+    runtime
+        .mount(move || {
+            let controller = SheetController::new(SheetOptions::drawer())?;
+            *capture.borrow_mut() = Some(controller.clone());
+            let open = controller.clone();
+            let trigger = element_ref();
+            view! {
+                root = ::zenui_runtime;
+                <view>
+                    <button ref={trigger} aria:label="Open drawer" on:click={move |_| open.open()}>
+                        "Open drawer"
+                    </button>
+                    <Drawer
+                        title="Navigation"
+                        description=""
+                        controller={controller}
+                        trigger={trigger}
+                    >
+                        <text>"Links"</text>
+                    </Drawer>
+                </view>
+            }
+        })
+        .expect("mount drawer");
+    let trigger = runtime
+        .presentation()
+        .expect("snapshot")
+        .find_label("Open drawer")
+        .expect("the trigger")
+        .id();
+
+    runtime.click_label("Open drawer").expect("open");
+    let presenting = runtime.presentation().expect("snapshot");
+    assert_eq!(
+        presenting.focus(),
+        Some(panel(&runtime).id()),
+        "the panel takes focus when the trigger opens it"
+    );
+    assert_eq!(
+        panel(&runtime)
+            .attr("tab-index")
+            .and_then(SnapshotAttr::as_text),
+        Some("-1")
+    );
+
+    runtime
+        .dispatch_intent(Intent::keydown_with(
+            panel(&runtime).id(),
+            Key::Escape,
+            zenui_runtime::Code::Other(0),
+            zenui_runtime::Modifiers::new(false, false, false, false),
+            false,
+        ))
+        .expect("escape");
+    assert_eq!(overlay_open(&runtime), Some(false));
+    assert_eq!(
+        runtime.presentation().expect("snapshot").focus(),
+        Some(trigger),
+        "focus returns to the trigger"
     );
 }
 

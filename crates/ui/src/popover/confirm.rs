@@ -159,6 +159,7 @@ pub fn Popconfirm(
     }
     let confirm_ref = element_ref();
     let cancel_ref = element_ref();
+    let message_ref = element_ref();
     let initial_focus = if options.is_danger() {
         cancel_ref
     } else {
@@ -209,8 +210,9 @@ pub fn Popconfirm(
                 vec![PlanNode::Text(Read::Static(cancel_label.clone()))],
             );
             Ok(MountPlan::new(vec![
-                styled_element(
+                styled_element_with_ref(
                     "text",
+                    message_ref,
                     Vec::new(),
                     MESSAGE_STYLES.as_slice(),
                     Vec::new(),
@@ -235,6 +237,7 @@ pub fn Popconfirm(
             children,
             role: Some(Role::AlertDialog),
             initial_focus: Some(initial_focus),
+            description: Some(message_ref),
         },
     )
 }

@@ -1856,7 +1856,7 @@ text font=172324/0/86345fcae4a5bbae size=72 baseline=4194 coords=[] glyphs=36@28
 
 cell page=states theme=high-contrast scale=100 direction=ltr text-scale=100 hover=- pressed=- focus=- click=-
 viewport width=960 height=720 scale=1000
-palette background=#000000ff surface=#000000ff control=#000000ff control-hover=#1e1e1eff control-pressed=#3c3c3cff text=#ffffffff text-muted=#a0a0a0ff text-inverse=#000000ff text-disabled=#a0a0a0ff border=#ffffffff accent=#ffff00ff accent-hover=#ffff00ff accent-pressed=#ffff00ff danger=#ffff00ff danger-hover=#ffff00ff ring=#ffff00ff ring-border=#ffff00ff selection=#ffff0050 caret=#ffffffff scrollbar-track=#000000ff scrollbar-thumb=#ffffffff
+palette background=#000000ff surface=#000000ff control=#000000ff control-hover=#000000ff control-pressed=#000000ff text=#ffffffff text-muted=#a0a0a0ff text-inverse=#000000ff text-disabled=#a0a0a0ff border=#ffffffff accent=#ffff00ff accent-hover=#ffff00ff accent-pressed=#ffff00ff danger=#ffff00ff danger-hover=#ffff00ff ring=#ffff00ff ring-border=#ffff00ff selection=#ffff0050 caret=#ffffffff scrollbar-track=#000000ff scrollbar-thumb=#ffffffff
 scroll offset=0 max=1273 content=0,0,3840,7972 caret-visible=true
 container node=- layer=content border=0,0,3840,2880 padding=0,0,3840,2880 content=3840x7972 offset=0,0 max=0,1273 overflow=hidden,auto scrollbar-width=32
 container node=0/2/0/5/1 layer=content border=144,1160,1076,204 padding=148,1164,1068,196 content=1068x196 offset=0,0 max=0,0 overflow=auto,auto scrollbar-width=32
@@ -2319,7 +2319,7 @@ text font=172324/0/86345fcae4a5bbae size=48 baseline=2796 coords=[] glyphs=36@19
 
 cell page=states theme=high-contrast scale=150 direction=ltr text-scale=100 hover=- pressed=- focus=- click=-
 viewport width=960 height=720 scale=1500
-palette background=#000000ff surface=#000000ff control=#000000ff control-hover=#1e1e1eff control-pressed=#3c3c3cff text=#ffffffff text-muted=#a0a0a0ff text-inverse=#000000ff text-disabled=#a0a0a0ff border=#ffffffff accent=#ffff00ff accent-hover=#ffff00ff accent-pressed=#ffff00ff danger=#ffff00ff danger-hover=#ffff00ff ring=#ffff00ff ring-border=#ffff00ff selection=#ffff0050 caret=#ffffffff scrollbar-track=#000000ff scrollbar-thumb=#ffffffff
+palette background=#000000ff surface=#000000ff control=#000000ff control-hover=#000000ff control-pressed=#000000ff text=#ffffffff text-muted=#a0a0a0ff text-inverse=#000000ff text-disabled=#a0a0a0ff border=#ffffffff accent=#ffff00ff accent-hover=#ffff00ff accent-pressed=#ffff00ff danger=#ffff00ff danger-hover=#ffff00ff ring=#ffff00ff ring-border=#ffff00ff selection=#ffff0050 caret=#ffffffff scrollbar-track=#000000ff scrollbar-thumb=#ffffffff
 scroll offset=0 max=1273 content=0,0,5760,11958 caret-visible=true
 container node=- layer=content border=0,0,5760,4320 padding=0,0,5760,4320 content=5760x11958 offset=0,0 max=0,1273 overflow=hidden,auto scrollbar-width=48
 container node=0/2/0/5/1 layer=content border=216,1740,1614,306 padding=222,1746,1602,294 content=1602x294 offset=0,0 max=0,0 overflow=auto,auto scrollbar-width=48

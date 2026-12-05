@@ -5,7 +5,7 @@
 //! 贴边面板。框架发布 `dialog` 角色：模态面板同时发布 `modal={true}`，
 //! B07 因此接管 Tab 循环、背景 inert、窗口级滚动阻止与关闭后的焦点恢复；
 //! 非模态面板发布 `modal={false}`，页面在面板之外继续接收指针与键盘输入，
-//! 关闭不移动焦点。B09 按框架的 `transition-fast` 播放进出场，`slide-from`
+//! Tab 不会困在面板内。B09 按框架的 `transition-fast` 播放进出场，`slide-from`
 //! 让面板从贴边一侧滑入/滑出，reduced motion 直接呈现最终状态。
 //!
 //! 贴边方向来自 [`SheetSide`]：`Start`/`End` 是行内逻辑边，随环境方向翻转；
@@ -29,7 +29,7 @@ use zenui_macro::component;
     unused_imports,
     reason = "the component macro rewrites the signature to the configured macro root"
 )]
-use zenui_runtime::{Children, MountPlan, MountResult};
+use zenui_runtime::{Children, ElementRef, MountPlan, MountResult};
 use zenui_view::child;
 
 pub use controller::SheetController;
@@ -91,6 +91,7 @@ pub fn Sheet(
             size: options.size_value(),
             modal: true,
             outside_dismiss: options.dismisses_on_outside_press(),
+            trigger: None,
             body: vec![child(children.into())],
         },
     )
@@ -99,9 +100,13 @@ pub fn Sheet(
 /// 贴边抽屉：默认非模态的边缘面板，也支持模态变体。
 ///
 /// 用 [`SheetOptions::drawer`] 构造控制器得到非模态默认值：没有背板，
-/// 页面在面板之外保持指针与键盘可交互，Tab 不会被困在面板内，打开与关闭
-/// 都不移动焦点。`.modal(true)` 让它与 `Sheet` 一样成为 B07 模态作用域，
-/// 获得背板、焦点陷阱与焦点恢复。
+/// 页面在面板之外保持指针与键盘可交互，Tab 不会被困在面板内。`.modal(true)`
+/// 让它与 `Sheet` 一样成为 B07 模态作用域，获得背板、焦点陷阱与焦点恢复。
+///
+/// `trigger` 是打开面板的那个控件的 [`ElementRef`]。给出它时，面板打开后
+/// 焦点移到面板表面，Escape 或显式关闭后焦点回到 trigger；不给时面板是
+/// 工具窗口，打开与关闭都不移动焦点。模态变体由 B07 作用域自己保存与恢复
+/// 焦点，不读取 `trigger`。
 ///
 /// Escape 只在焦点位于面板子树内时关闭；非模态面板没有全局键盘监听。
 /// 外点关闭默认关闭；显式打开后渲染覆盖窗口的透明 dismiss 层，第一次外点
@@ -111,14 +116,20 @@ pub fn Sheet(
 /// let controller = SheetController::new(
 ///     SheetOptions::drawer().side(SheetSide::Start).size(Length::em(20.0)),
 /// )?;
+/// let trigger = element_ref();
+/// let open = controller.clone();
 /// view! {
-///     <Drawer
-///         title="Navigation"
-///         description="The page stays interactive beside the drawer."
-///         controller={controller.clone()}
-///     >
-///         <button label="Close" on:click={move || controller.close()}>"Close"</button>
-///     </Drawer>
+///     <view>
+///         <button ref={trigger} label="Menu" on:click={move || open.open()}>"Menu"</button>
+///         <Drawer
+///             title="Navigation"
+///             description="The page stays interactive beside the drawer."
+///             controller={controller.clone()}
+///             trigger={trigger}
+///         >
+///             <button label="Close" on:click={move || controller.close()}>"Close"</button>
+///         </Drawer>
+///     </view>
 /// }
 /// ```
 #[component(root = ::zenui_runtime)]
@@ -126,6 +137,7 @@ pub fn Drawer(
     title: impl Into<String>,
     description: impl Into<String>,
     controller: DrawerController,
+    #[optional] trigger: Option<ElementRef>,
     children: impl Into<Children>,
 ) -> MountResult<MountPlan> {
     let title = title.into();
@@ -144,6 +156,7 @@ pub fn Drawer(
             size: options.size_value(),
             modal: options.is_modal(),
             outside_dismiss: options.dismisses_on_outside_press(),
+            trigger,
             body: vec![child(children.into())],
         },
     )

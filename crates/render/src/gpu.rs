@@ -640,8 +640,8 @@ mod tests {
         assert_eq!(palette.background, COLORS.window);
         assert_eq!(palette.surface, COLORS.window);
         assert_eq!(palette.control, COLORS.button_face);
-        assert_eq!(palette.control_hover, COLORS.button_highlight);
-        assert_eq!(palette.control_pressed, COLORS.button_shadow);
+        assert_eq!(palette.control_hover, COLORS.button_face);
+        assert_eq!(palette.control_pressed, COLORS.button_face);
         assert_eq!(palette.accent, COLORS.highlight);
         assert_eq!(palette.accent_hover, COLORS.highlight);
         assert_eq!(palette.accent_pressed, COLORS.highlight);

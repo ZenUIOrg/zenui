@@ -78,6 +78,8 @@ pub(crate) struct PopoverSpec {
     pub role: Option<Role>,
     /// 打开时的初始焦点；`None` 时聚焦面板根。
     pub initial_focus: Option<ElementRef>,
+    /// 面板的描述目标；`None` 时面板没有 `described-by`。
+    pub description: Option<ElementRef>,
 }
 
 /// 锚定 popover：点击、悬停或聚焦触发器打开的浮层面板。
@@ -109,6 +111,7 @@ pub fn Popover(
             children: children.into(),
             role: None,
             initial_focus: None,
+            description: None,
         },
     )
 }
@@ -125,6 +128,7 @@ pub(crate) fn mount_popover(
         children,
         role,
         initial_focus,
+        description,
     } = spec;
     let options = controller.options();
     let open = controller.open_read();
@@ -166,6 +170,7 @@ pub(crate) fn mount_popover(
         panel_ref,
         open,
         role,
+        description,
         children,
     );
     let mut nodes = Vec::with_capacity(3);
@@ -290,6 +295,7 @@ fn build_panel(
     panel_ref: ElementRef,
     open: Read<bool>,
     role: Option<Role>,
+    description: Option<ElementRef>,
     children: Children,
 ) -> PlanNode {
     let mut panel_attrs = vec![
@@ -329,6 +335,9 @@ fn build_panel(
     ];
     if options.is_modal() {
         panel_attrs.push(semantic_state(AttrKey::Modal, Read::Static(true)));
+    }
+    if let Some(description) = description {
+        panel_attrs.push(semantic_relation(AttrKey::DescribedBy, description));
     }
     let side = options.side_value();
     let horizontal_arrow = options.has_arrow() && uses_absolute_placement(side);
