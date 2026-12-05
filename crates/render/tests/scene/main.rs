@@ -10,6 +10,7 @@ mod class_merge;
 mod color_glyphs;
 mod cursor;
 mod damage;
+mod data_conditions;
 mod feedback_semantics;
 mod grid;
 mod icons;

@@ -32,7 +32,7 @@ fn node(slot: u32) -> NodeId {
     NodeId::mint(1, NodeRef::new(slot, 1).expect("a nonzero generation"))
 }
 
-fn classes(text: &str) -> Vec<StyleDeclaration> {
+fn classes(text: &'static str) -> Vec<StyleDeclaration> {
     zenui::style::parse_class_literal(text).unwrap_or_else(|errors| panic!("{text:?}: {errors:?}"))
 }
 
@@ -52,7 +52,7 @@ fn element(
     slot: u32,
     tag: &'static str,
     label: &'static str,
-    class: &str,
+    class: &'static str,
     mut inline_styles: Vec<StyleDeclaration>,
     attrs: Vec<SnapshotAttr>,
     children: Vec<SnapshotNode>,
@@ -72,7 +72,7 @@ fn element(
 
 fn view(
     slot: u32,
-    class: &str,
+    class: &'static str,
     width: f32,
     height: f32,
     children: Vec<SnapshotNode>,

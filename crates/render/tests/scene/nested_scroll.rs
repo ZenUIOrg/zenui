@@ -29,7 +29,7 @@ fn semantics(label: &'static str) -> SnapshotSemantics {
     SnapshotSemantics::default().with_label(label)
 }
 
-fn classes(text: &str) -> Vec<StyleDeclaration> {
+fn classes(text: &'static str) -> Vec<StyleDeclaration> {
     parse_class_literal(text).unwrap_or_else(|errors| panic!("{text:?}: {errors:?}"))
 }
 
@@ -49,7 +49,7 @@ fn points(property: Property, value: i32) -> StyleDeclaration {
 fn element(
     slot: u32,
     label: &'static str,
-    class: &str,
+    class: &'static str,
     inline_styles: Vec<StyleDeclaration>,
     children: Vec<SnapshotNode>,
 ) -> SnapshotNode {
@@ -74,16 +74,18 @@ fn page(children: Vec<SnapshotNode>) -> SnapshotNode {
 /// 一个定位的滚动盒子；`relative` 使它成为绝对定位子节点的包含块。
 fn scroll_box(
     slot: u32,
-    class: &str,
+    class: &'static str,
     width_value: f32,
     height_value: f32,
     children: Vec<SnapshotNode>,
 ) -> SnapshotNode {
+    let mut inline = classes(class);
+    inline.extend([width(width_value), height(height_value)]);
     element(
         slot,
         "scroll box",
-        &format!("absolute left-0 top-0 {class}"),
-        vec![width(width_value), height(height_value)],
+        "absolute left-0 top-0",
+        inline,
         children,
     )
 }

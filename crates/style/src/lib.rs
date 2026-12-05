@@ -40,6 +40,7 @@ pub use list::StyleList;
 pub use motion::{LoopAnimation, LoopFrame, PaintTransform, Transition};
 
 use crate::token::{ColorToken, LineHeight, RadiusValue, ShadowValue, TokenId};
+use crate::vocabulary::DataKey;
 
 /// class 声明影响的属性。简写在解析时展开到这些长手属性。
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -782,50 +783,71 @@ pub enum Condition {
     ContainerWidth(Breakpoint),
     /// 最近的 size 容器高度至少达到断点。
     ContainerHeight(Breakpoint),
+    /// 元素自身的数据属性：`data-[<键>]` 命中属性存在，`data-[<键>=<值>]` 命中
+    /// 属性文本相等。
+    ///
+    /// 属性条件描述组件变体而不是交互瞬态：它在场景构建期按已提交属性求值，
+    /// 因此和尺寸条件一样可以设置布局属性。
+    Attr {
+        /// 数据属性键。
+        key: DataKey,
+        /// 期望的属性文本；`None` 只要求属性存在。
+        value: Option<&'static str>,
+    },
+    /// 元素未展开；`data-closed` 的类型化状态条件。
+    Closed,
+    /// 复选框既未勾选也不是部分选中；`data-unchecked` 的类型化状态条件。
+    Unchecked,
 }
 
 impl Condition {
     /// 同一属性被多条活动声明设置时的优先级；数值大者胜出，相同数值用更晚的源码顺序。
     ///
     /// 顺序是：环境（`dark`）最低；尺寸条件其次，先按断点档位递增，同一档位
-    /// 下 container 高于视口（容器比视口更接近组件）；指针与键盘瞬态
-    /// （`hover`、`focus`、`focus-visible`、`active`、`drag-over`）再次；
-    /// `disabled` 高于瞬态；切换与选择语义（`checked`、`aria-pressed`、
-    /// `selected`、`open`、`highlighted`）再次；输入状态（`placeholder`、
-    /// `read-only`、`indeterminate`、`invalid`）最高，其中 `invalid` 胜出，
-    /// 保证错误样式不会被其它状态覆盖。
+    /// 下 container 高于视口（容器比视口更接近组件）；数据属性条件再次，它
+    /// 描述组件变体而不是交互瞬态；指针与键盘瞬态（`hover`、`focus`、
+    /// `focus-visible`、`active`、`drag-over`）再次；`disabled` 高于瞬态；
+    /// 切换与选择语义（`checked`、`aria-pressed`、`selected`、`open`、
+    /// `closed`、`highlighted`）再次；输入状态（`placeholder`、`read-only`、
+    /// `indeterminate`、`unchecked`、`invalid`）最高，其中 `invalid` 胜出，
+    /// 保证错误样式不会被其它状态覆盖。`open` 与 `closed`、`indeterminate`
+    /// 与 `unchecked` 各自同 rank，冲突按源码顺序决胜。
     pub const fn rank(self) -> u8 {
         match self {
             Self::Base => 0,
             Self::Dark => 1,
             Self::ViewportWidth(bp) | Self::ViewportHeight(bp) => 2 + 2 * bp.index(),
             Self::ContainerWidth(bp) | Self::ContainerHeight(bp) => 3 + 2 * bp.index(),
-            Self::Hover => 10,
-            Self::Focus => 11,
-            Self::FocusVisible => 12,
-            Self::Active => 13,
-            Self::DragOver => 14,
-            Self::Disabled => 15,
-            Self::Checked => 16,
-            Self::AriaPressed => 17,
-            Self::Selected => 18,
-            Self::Open => 19,
-            Self::Highlighted => 20,
-            Self::Placeholder => 21,
-            Self::ReadOnly => 22,
-            Self::Indeterminate => 23,
-            Self::Invalid => 24,
+            Self::Attr { .. } => 10,
+            Self::Hover => 11,
+            Self::Focus => 12,
+            Self::FocusVisible => 13,
+            Self::Active => 14,
+            Self::DragOver => 15,
+            Self::Disabled => 16,
+            Self::Checked => 17,
+            Self::AriaPressed => 18,
+            Self::Selected => 19,
+            Self::Open | Self::Closed => 20,
+            Self::Highlighted => 21,
+            Self::Placeholder => 22,
+            Self::ReadOnly => 23,
+            Self::Indeterminate | Self::Unchecked => 24,
+            Self::Invalid => 25,
         }
     }
 
     /// 是否是状态变体；状态变体只允许设置绘制属性。
     ///
-    /// `Base` 与尺寸条件返回 `false`。`Dark` 是环境条件，但与状态一样只
-    /// 允许绘制属性，因为外观切换不应改变几何。
+    /// `Base`、尺寸条件与数据属性条件返回 `false`：前两者在场景构建期解析，
+    /// 数据属性条件描述组件变体（`data-[size=lg]:px-4` 改变几何是它的用途）。
+    /// `Dark` 是环境条件，但与状态一样只允许绘制属性，因为外观切换不应改变
+    /// 几何。
     pub const fn is_state_variant(self) -> bool {
         !matches!(
             self,
             Self::Base
+                | Self::Attr { .. }
                 | Self::ViewportWidth(_)
                 | Self::ViewportHeight(_)
                 | Self::ContainerWidth(_)
@@ -858,6 +880,11 @@ impl Condition {
 pub enum Color {
     /// 按当前主题解析的颜色 token。
     Token(ColorToken),
+    /// 按当前主题解析并按百分比缩放 alpha 的颜色 token。
+    ///
+    /// class 的 `bg-accent/50` 这类 alpha 修饰产生它：主题给出 RGBA，alpha
+    /// 通道再乘以百分比；百分比是 0–100 的整数，结果按四舍五入取整。
+    TokenAlpha(ColorToken, u8),
     /// 绕过主题的固定 RGBA 字节。
     Literal([u8; 4]),
 }

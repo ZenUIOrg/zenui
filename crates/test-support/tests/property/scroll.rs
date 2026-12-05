@@ -6,7 +6,7 @@
 
 use zenui_presentation::PresentationSnapshot;
 use zenui_render::{InteractionPaths, Scene, SceneEnv, ScrollAxis, ScrollOffset, Viewport};
-use zenui_style::Overflow;
+use zenui_style::{Condition, Overflow, StyleDeclaration, StyleValue};
 use zenui_test_support::fuzz::{Rng, corpus_lines};
 
 use crate::support::{
@@ -42,6 +42,11 @@ fn overflow_name(overflow: Overflow) -> &'static str {
         Overflow::Scroll => "scroll",
         Overflow::Auto => "auto",
     }
+}
+
+/// 一条溢出声明；用例直接按类型化取值构造，不经过 class 字面量。
+fn overflow_style(property: zenui_style::Property, overflow: Overflow) -> StyleDeclaration {
+    StyleDeclaration::new(property, StyleValue::Overflow(overflow), Condition::Base)
 }
 
 fn overflow_from_name(name: &str) -> Result<Overflow, String> {
@@ -97,11 +102,6 @@ impl Case {
 }
 
 fn build_snapshot(case: &Case) -> PresentationSnapshot {
-    let class = format!(
-        "absolute left-0 top-0 overflow-x-{} overflow-y-{}",
-        overflow_name(case.overflow_x),
-        overflow_name(case.overflow_y)
-    );
     let content = element(
         CONTENT_SLOT,
         "view",
@@ -118,8 +118,10 @@ fn build_snapshot(case: &Case) -> PresentationSnapshot {
     let container = element(
         CONTAINER_SLOT,
         "view",
-        &class,
+        "absolute left-0 top-0",
         vec![
+            overflow_style(zenui_style::Property::OverflowX, case.overflow_x),
+            overflow_style(zenui_style::Property::OverflowY, case.overflow_y),
             width_style(case.container.0 as f32),
             height_style(case.container.1 as f32),
         ],

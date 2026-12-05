@@ -21,7 +21,7 @@ fn node(slot: u32) -> NodeId {
     NodeId::mint(1, NodeRef::new(slot, 1).expect("a nonzero generation"))
 }
 
-fn classes(text: &str) -> Vec<StyleDeclaration> {
+fn classes(text: &'static str) -> Vec<StyleDeclaration> {
     zenui::style::parse_class_literal(text).expect("registered class tokens")
 }
 
@@ -51,7 +51,7 @@ fn make_snapshot(
 }
 
 /// 一个聚焦按钮放在带内边距的页面里；环带落在按钮外、页面内。
-fn focused_button_snapshot(class: &str) -> PresentationSnapshot {
+fn focused_button_snapshot(class: &'static str) -> PresentationSnapshot {
     let button = element(2, "button", classes(class), Vec::new());
     let page = element(1, "view", classes("p-8"), vec![button]);
     make_snapshot(1, Some(node(2)), vec![page])

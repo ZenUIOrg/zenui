@@ -7,7 +7,7 @@ use zenui_core::model::{
     CommitObserver, FieldId, FilterId, FilterSpec, Row, RowId, RowKey, RowSet, Rows,
     Store as ModelStore, StoreError, StoreId,
 };
-use zenui_style::vocabulary::{AttrKey, Intrinsic, Role};
+use zenui_style::vocabulary::{AttrKey, DataKey, Intrinsic, Role};
 use zenui_style::{Color, Length, Opacity, Property};
 
 use crate::{ClassList, Event, IntoAttr, IntoText, MountResult, Read};
@@ -893,6 +893,18 @@ pub fn attr(name: &'static str, value: impl IntoAttr) -> Attr {
     Attr::Value {
         name,
         key: AttrKey::from_name(name).ok(),
+        value: value.into_attr(),
+    }
+}
+
+/// 构造一条 `data-*` 属性；键来自封闭词表。
+///
+/// 部件用它发布变体与结构信息（slot、variant、size…），class 的
+/// `data-[<键>=<值>]` 条件读取同一份已提交属性。值接受文本或布尔读源。
+pub fn data_attr(key: DataKey, value: impl IntoAttr) -> Attr {
+    Attr::Value {
+        name: key.name(),
+        key: None,
         value: value.into_attr(),
     }
 }

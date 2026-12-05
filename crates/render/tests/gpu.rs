@@ -121,7 +121,7 @@ fn scene(snapshot: &PresentationSnapshot, width: f32, height: f32, scale: f32) -
     .expect("scene")
 }
 
-fn by_text(snapshot: &PresentationSnapshot, tag: &str, text: &str) -> NodeId {
+fn by_text(snapshot: &PresentationSnapshot, tag: &str, text: &'static str) -> NodeId {
     snapshot
         .elements()
         .find(|element| element.tag() == tag && element.text() == text)
@@ -322,7 +322,7 @@ impl From<zenui_render::Rect> for RectLike {
 }
 
 /// 一个顶层 `text` 元素；宽度固定为 90 逻辑点，内容是一段会溢出的拉丁文本。
-fn overflowing_text_snapshot(class: &str) -> (PresentationSnapshot, NodeId) {
+fn overflowing_text_snapshot(class: &'static str) -> (PresentationSnapshot, NodeId) {
     let id = NodeId::mint(1, NodeRef::new(1, 1).expect("a nonzero generation"));
     let mut styles = parse_class_literal(class).expect("registered class tokens");
     styles.push(StyleDeclaration::inline(
@@ -1336,7 +1336,7 @@ fn partial_record_repaints_match_full_repaints_for_scroll_and_caret() {
     }
 }
 
-fn icon_node(slot: u32, name: &str, classes: &str) -> SnapshotNode {
+fn icon_node(slot: u32, name: &str, classes: &'static str) -> SnapshotNode {
     SnapshotNode::Element(SnapshotElement::new(
         NodeId::mint(1, NodeRef::new(slot, 1).expect("a nonzero generation")),
         "icon",
@@ -1355,7 +1355,7 @@ fn icon_node(slot: u32, name: &str, classes: &str) -> SnapshotNode {
 
 fn icon_snapshot(
     children: Vec<SnapshotNode>,
-    classes: &str,
+    classes: &'static str,
     revision: u64,
 ) -> PresentationSnapshot {
     let root = SnapshotNode::Element(SnapshotElement::new(
@@ -2101,7 +2101,7 @@ fn color_theme() -> Theme {
     theme
 }
 
-fn color_text_snapshot(text: &str, size: i32) -> (PresentationSnapshot, NodeId) {
+fn color_text_snapshot(text: &'static str, size: i32) -> (PresentationSnapshot, NodeId) {
     let id = NodeId::mint(1, NodeRef::new(1, 1).expect("a nonzero generation"));
     let key = NodeId::mint(1, NodeRef::new(2, 1).expect("a nonzero generation")).presentation_key();
     let mut styles = parse_class_literal("").expect("registered classes");

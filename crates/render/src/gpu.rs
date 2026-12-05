@@ -610,6 +610,11 @@ pub(crate) fn resolve_color(color: Color) -> [u8; 4] {
         Color::Token(token) => {
             unreachable!("scene style resolution expands color tokens before paint: {token:?}")
         }
+        Color::TokenAlpha(token, percent) => {
+            unreachable!(
+                "scene style resolution expands alpha color tokens before paint: {token:?}/{percent}"
+            )
+        }
     }
 }
 

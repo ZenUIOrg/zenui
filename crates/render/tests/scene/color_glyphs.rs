@@ -33,7 +33,7 @@ fn viewport(width: f32, height: f32) -> Viewport {
     Viewport::new(width, height, 1.0).expect("viewport")
 }
 
-fn classes(text: &str) -> Vec<StyleDeclaration> {
+fn classes(text: &'static str) -> Vec<StyleDeclaration> {
     parse_class_literal(text).unwrap_or_else(|errors| panic!("{text:?}: {errors:?}"))
 }
 

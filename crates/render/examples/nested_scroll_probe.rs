@@ -13,14 +13,14 @@ fn node(slot: u32) -> NodeId {
     NodeId::mint(1, NodeRef::new(slot, 1).expect("a nonzero generation"))
 }
 
-fn styles(class: &str) -> Vec<StyleDeclaration> {
+fn styles(class: &'static str) -> Vec<StyleDeclaration> {
     parse_class_literal(class).unwrap_or_else(|errors| panic!("{class:?}: {errors:?}"))
 }
 
 fn element(
     slot: u32,
     label: &'static str,
-    class: &str,
+    class: &'static str,
     extra: Vec<StyleDeclaration>,
     children: Vec<SnapshotNode>,
 ) -> SnapshotNode {

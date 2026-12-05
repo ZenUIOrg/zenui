@@ -27,7 +27,7 @@ fn semantics(label: &'static str) -> SnapshotSemantics {
     SnapshotSemantics::default().with_label(label)
 }
 
-fn classes(text: &str) -> Vec<StyleDeclaration> {
+fn classes(text: &'static str) -> Vec<StyleDeclaration> {
     parse_class_literal(text).unwrap_or_else(|errors| panic!("{text:?}: {errors:?}"))
 }
 
@@ -51,7 +51,7 @@ fn element(
     slot: u32,
     tag: &'static str,
     label: &'static str,
-    class: &str,
+    class: &'static str,
     inline_styles: Vec<StyleDeclaration>,
     attrs: Vec<SnapshotAttr>,
     children: Vec<SnapshotNode>,

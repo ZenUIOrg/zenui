@@ -228,7 +228,7 @@ impl<'a> Fields<'a> {
 pub fn element(
     slot: u32,
     tag: &'static str,
-    class: &str,
+    class: &'static str,
     styles: Vec<StyleDeclaration>,
     attrs: Vec<SnapshotAttr>,
     children: Vec<SnapshotNode>,
@@ -250,7 +250,7 @@ pub fn element(
 /// 一个没有属性的 `view`。
 pub fn view(
     slot: u32,
-    class: &str,
+    class: &'static str,
     styles: Vec<StyleDeclaration>,
     children: Vec<SnapshotNode>,
 ) -> SnapshotNode {
@@ -260,7 +260,7 @@ pub fn view(
 /// 固定尺寸的 `view`。
 pub fn boxed(
     slot: u32,
-    class: &str,
+    class: &'static str,
     width: f32,
     height: f32,
     children: Vec<SnapshotNode>,

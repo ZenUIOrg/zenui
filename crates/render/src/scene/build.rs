@@ -15,7 +15,7 @@ use zenui_presentation::{
     SnapshotNode, SnapshotOrientation, SnapshotState,
 };
 use zenui_style::Cursor;
-use zenui_style::vocabulary::Role;
+use zenui_style::vocabulary::{DataKey, Role};
 
 use crate::SceneError;
 use crate::icon::IconShape;
@@ -120,6 +120,11 @@ pub(super) fn element_layout(
         if intrinsic == Intrinsic::Overlay && OVERLAY_ATTRS.contains(&attr.name()) {
             continue;
         }
+        // `data-*` 属性由部件按封闭词表写入，class 的数据属性条件读取它们；
+        // 未登记的键在场景侧同样被拒绝。
+        if DataKey::from_name(attr.name()).is_ok() {
+            continue;
+        }
         return Err(SceneError::UnsupportedAttribute {
             node: element.id(),
             name: attr.name(),
@@ -186,6 +191,7 @@ pub(super) fn element_layout(
         with_grow(base, top_level),
         element.id(),
         element.styles(),
+        element.attrs(),
         state,
         env.theme(),
         env.text_scale_percent(),

@@ -29,7 +29,7 @@ fn node(slot: u32) -> NodeId {
     NodeId::mint(1, NodeRef::new(slot, 1).expect("a nonzero generation"))
 }
 
-fn classes(text: &str) -> Vec<StyleDeclaration> {
+fn classes(text: &'static str) -> Vec<StyleDeclaration> {
     parse_class_literal(text).unwrap_or_else(|errors| panic!("{text:?}: {errors:?}"))
 }
 
@@ -40,7 +40,7 @@ fn width(value: f32) -> StyleDeclaration {
 fn element(
     slot: u32,
     tag: &'static str,
-    class: &str,
+    class: &'static str,
     mut inline: Vec<StyleDeclaration>,
     children: Vec<SnapshotNode>,
 ) -> SnapshotNode {
@@ -60,7 +60,7 @@ fn element(
 fn text_element(
     slot: u32,
     text_slot: u32,
-    class: &str,
+    class: &'static str,
     inline: Vec<StyleDeclaration>,
     value: &str,
 ) -> SnapshotNode {
@@ -78,7 +78,7 @@ fn text_element(
 
 fn input_element(
     slot: u32,
-    class: &str,
+    class: &'static str,
     inline: Vec<StyleDeclaration>,
     value: &str,
     caret: usize,
@@ -195,8 +195,15 @@ fn line_clamp_limits_visible_baselines_to_the_declared_count() {
         let node = text_element(
             1,
             2,
-            &format!("line-clamp-{lines}"),
-            vec![width(90.0)],
+            "",
+            vec![
+                StyleDeclaration::new(
+                    Property::LineClamp,
+                    StyleValue::LineClamp(lines),
+                    Condition::Base,
+                ),
+                width(90.0),
+            ],
             LONG_LATIN,
         );
         let scene = build(&snapshot(1, vec![node]), viewport(400.0, 300.0));

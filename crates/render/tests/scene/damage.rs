@@ -730,7 +730,7 @@ fn a_scale_change_falls_back_to_the_whole_client() {
     assert_eq!(stats.damage_area(), 600 * 400);
 }
 
-fn classes(text: &str) -> Vec<StyleDeclaration> {
+fn classes(text: &'static str) -> Vec<StyleDeclaration> {
     zenui::style::parse_class_literal(text).expect("registered class tokens")
 }
 

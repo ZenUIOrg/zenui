@@ -9,11 +9,12 @@ use crate::token::{
     LineHeightToken, MotionDurationToken, MotionEasingToken, OpacityToken, RadiusToken,
     ScrollbarWidthToken, ShadowToken, SpacingToken, TokenId, TransformToken, ZLayerToken,
 };
+use crate::vocabulary::DataKey;
 use crate::{
-    AlignSelf, AspectRatio, BorderStyle, Breakpoint, Condition, ContainerType, Cursor, Display,
-    GridAutoFlow, GridSpan, GridTemplate, GridTrack, ImageAlignX, ImageAlignY, LoopAnimation,
-    ObjectFit, Overflow, OverflowWrap, Position, Property, StyleDeclaration, StyleValue, TextAlign,
-    TextDecoration, TextOverflow, TextWrapMode, Transition, WordBreak,
+    AlignSelf, AspectRatio, BorderStyle, Breakpoint, Color, Condition, ContainerType, Cursor,
+    Display, GridAutoFlow, GridSpan, GridTemplate, GridTrack, ImageAlignX, ImageAlignY,
+    LoopAnimation, ObjectFit, Overflow, OverflowWrap, Position, Property, StyleDeclaration,
+    StyleValue, TextAlign, TextDecoration, TextOverflow, TextWrapMode, Transition, WordBreak,
 };
 
 /// 一个无法解析的 class token。`offset` 是 token 在字面量中的字符偏移。
@@ -43,11 +44,15 @@ impl ClassError {
 
 /// 把 class 字面量解析为有顺序的类型化声明。
 ///
+/// 字面量必须是 `'static`：数据属性条件的值直接借用字面量，使声明保持
+/// `Copy` 并能进入 `&'static` 配方表。需要动态拼接时解析已登记的片段，
+/// 再用 [`crate::StyleDeclaration`] 组合。
+///
 /// # Errors
 ///
 /// 返回字面量中的全部坏 token；顺序与它们在字面量中出现的顺序一致。
 /// 未登记或复合条件，以及状态变体里的非绘制属性都是错误。
-pub fn parse_class_literal(text: &str) -> Result<Vec<StyleDeclaration>, Vec<ClassError>> {
+pub fn parse_class_literal(text: &'static str) -> Result<Vec<StyleDeclaration>, Vec<ClassError>> {
     let mut declarations = Vec::new();
     let mut errors = Vec::new();
     for (token, offset) in tokens(text) {
@@ -87,7 +92,7 @@ pub fn parse_class_literal(text: &str) -> Result<Vec<StyleDeclaration>, Vec<Clas
 
 /// 按字符遍历，保留每个 token 的文本与字符偏移。class 字面量很小，
 /// 不需要更复杂的词法分析。
-fn tokens(text: &str) -> Vec<(&str, usize)> {
+fn tokens(text: &'static str) -> Vec<(&'static str, usize)> {
     let mut tokens = Vec::new();
     let mut start: Option<(usize, usize)> = None;
     for (char_offset, (byte, character)) in text.char_indices().enumerate() {
@@ -105,8 +110,9 @@ fn tokens(text: &str) -> Vec<(&str, usize)> {
     tokens
 }
 
-fn parse_token(token: &str) -> Result<Vec<StyleDeclaration>, &'static str> {
+fn parse_token(token: &'static str) -> Result<Vec<StyleDeclaration>, &'static str> {
     let (condition, token) = split_condition(token)?;
+    let (token, alpha) = split_alpha(token)?;
     let mut declarations = Vec::new();
     let mut push = |property, value| {
         declarations.push(StyleDeclaration::new(property, value, condition));
@@ -577,7 +583,47 @@ fn parse_token(token: &str) -> Result<Vec<StyleDeclaration>, &'static str> {
             }
         }
     }
+    if let Some(percent) = alpha {
+        apply_alpha(&mut declarations, percent)?;
+    }
     Ok(declarations)
+}
+
+/// 拆出 alpha 修饰：`bg-accent/50` 的 `/50` 是 0–100 的百分比。
+///
+/// 修饰只作用于颜色声明；没有颜色声明的 token 带修饰是错误。
+fn split_alpha(token: &'static str) -> Result<(&'static str, Option<u8>), &'static str> {
+    let Some((utility, alpha)) = token.rsplit_once('/') else {
+        return Ok((token, None));
+    };
+    let percent: u8 = alpha
+        .parse()
+        .map_err(|_| "alpha modifier expects a percentage")?;
+    if percent > 100 {
+        return Err("alpha modifier expects a percentage between 0 and 100");
+    }
+    Ok((utility, Some(percent)))
+}
+
+/// 把 token 产生的颜色声明换成按百分比缩放 alpha 的颜色 token。
+fn apply_alpha(declarations: &mut [StyleDeclaration], percent: u8) -> Result<(), &'static str> {
+    let mut applied = false;
+    for declaration in declarations.iter_mut() {
+        let StyleValue::Token(TokenId::Color(token)) = declaration.value() else {
+            continue;
+        };
+        *declaration = StyleDeclaration::new(
+            declaration.property(),
+            StyleValue::Color(Color::TokenAlpha(token, percent)),
+            declaration.condition(),
+        );
+        applied = true;
+    }
+    if applied {
+        Ok(())
+    } else {
+        Err("alpha modifiers apply to color utilities")
+    }
 }
 
 fn token_value(token: TokenId) -> StyleValue {
@@ -817,7 +863,7 @@ fn border_side(token: &str) -> Result<Option<(Property, BorderWidthToken)>, &'st
 /// 视口最小高度；`@sm:` 等是最近的 `container` 祖先宽度；`@h-sm:` 等是
 /// 最近的 `container-size` 祖先高度。前缀与 utility 之间只允许一个冒号，
 /// 复合条件（如 `hover:sm:`）是展开期错误。
-fn split_condition(token: &str) -> Result<(Condition, &str), &'static str> {
+fn split_condition(token: &'static str) -> Result<(Condition, &'static str), &'static str> {
     let Some((condition, utility)) = token.split_once(':') else {
         return Ok((Condition::Base, token));
     };
@@ -842,7 +888,9 @@ fn split_condition(token: &str) -> Result<(Condition, &str), &'static str> {
         "indeterminate" => Condition::Indeterminate,
         "invalid" => Condition::Invalid,
         _ => {
-            if let Some(condition) = size_condition(condition) {
+            if let Some(condition) = data_condition(condition)? {
+                condition
+            } else if let Some(condition) = size_condition(condition) {
                 condition
             } else {
                 return Err("unknown class condition");
@@ -850,6 +898,68 @@ fn split_condition(token: &str) -> Result<(Condition, &str), &'static str> {
         }
     };
     Ok((condition, utility))
+}
+
+/// 解析 `data-*` 条件前缀；不是 data 前缀时返回 `Ok(None)`。
+///
+/// 三种写法：`data-<键>`、`data-[<键>]` 与 `data-[<键>=<值>]`。类型化状态
+/// 键（open、checked、selected…）映射到状态条件，其余键查封闭的
+/// [`DataKey`] 词表。
+fn data_condition(name: &'static str) -> Result<Option<Condition>, &'static str> {
+    let Some(rest) = name.strip_prefix("data-") else {
+        return Ok(None);
+    };
+    let (key, value) = match rest
+        .strip_prefix('[')
+        .and_then(|inner| inner.strip_suffix(']'))
+    {
+        Some(inner) => match inner.split_once('=') {
+            Some((key, value)) => (key, Some(value)),
+            None => (inner, None),
+        },
+        None => (rest, None),
+    };
+    if key.is_empty() {
+        return Err("data conditions need a key");
+    }
+    if let Some(condition) = state_data_condition(key, value)? {
+        return Ok(Some(condition));
+    }
+    let attribute = format!("data-{key}");
+    let key = DataKey::from_name(&attribute).map_err(|_| "unknown data attribute key")?;
+    Ok(Some(Condition::Attr { key, value }))
+}
+
+/// 类型化状态键的条件映射；未登记的键返回 `Ok(None)`。
+///
+/// 状态条件读已提交的类型化语义，不读属性文本，因此不接受值。
+fn state_data_condition(key: &str, value: Option<&str>) -> Result<Option<Condition>, &'static str> {
+    if key == "state" {
+        return Err(
+            "state conditions read typed semantics; write data-open, data-checked or another typed state",
+        );
+    }
+    let condition = match key {
+        "open" | "expanded" => Some(Condition::Open),
+        "closed" => Some(Condition::Closed),
+        "checked" => Some(Condition::Checked),
+        "unchecked" => Some(Condition::Unchecked),
+        "indeterminate" => Some(Condition::Indeterminate),
+        "selected" => Some(Condition::Selected),
+        "highlighted" => Some(Condition::Highlighted),
+        "disabled" => Some(Condition::Disabled),
+        "invalid" => Some(Condition::Invalid),
+        "placeholder" => Some(Condition::Placeholder),
+        "read-only" => Some(Condition::ReadOnly),
+        "pressed" => Some(Condition::AriaPressed),
+        "focused" => Some(Condition::Focus),
+        "focus-visible" => Some(Condition::FocusVisible),
+        _ => None,
+    };
+    if condition.is_some() && value.is_some() {
+        return Err("state conditions read typed semantics and take no value");
+    }
+    Ok(condition)
 }
 
 /// 解析视口与 container 尺寸条件前缀；不是尺寸前缀时返回 `None`。
