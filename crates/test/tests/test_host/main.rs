@@ -1,5 +1,6 @@
 //! `zenui-test` 的公共面测试。
 
+mod apg;
 mod calendar;
 mod calendar_time;
 mod combobox_autocomplete;

@@ -9,7 +9,7 @@ use zenui::{
     CommandSource, Intent, Modifiers, RowWindow, TextKeyHint, TextPressHint, TurnReport, WindowCtx,
 };
 use zenui_host::{ClipboardProvider, multiline_text, single_line_text};
-use zenui_render::{CaretMotion, Point, Scene, ScrollOffset};
+use zenui_render::{CaretMotion, Direction, Point, Scene, ScrollOffset};
 
 use crate::scene_summary::SceneSummary;
 use crate::{LookupError, TestApp, TestError, TestNode, TestTree};
@@ -64,6 +64,7 @@ impl<'a> TestWindow<'a> {
 
     /// 驱动一次 runtime tick 并结算测试宿主请求。
     pub fn tick(&mut self) -> Result<TurnReport, TestError> {
+        self.app.note_input("tick");
         self.app.tick()
     }
 
@@ -152,6 +153,7 @@ impl<'a> TestWindow<'a> {
         y: f32,
         modifiers: Modifiers,
     ) -> Result<TurnReport, TestError> {
+        self.app.note_input(format!("click at ({x}, {y})"));
         let hit = {
             let scene = self.app.scene_for(self.window_ctx())?;
             let point = Point::new(x, y);
@@ -214,6 +216,7 @@ impl<'a> TestWindow<'a> {
         x: f32,
         y: f32,
     ) -> Result<TurnReport, TestError> {
+        self.app.note_input("pointer down");
         let primary = matches!(pointer_type, zenui::view::PointerType::Mouse);
         let path = self.hit_path(x, y)?;
         self.pointer_dispatch(
@@ -246,6 +249,7 @@ impl<'a> TestWindow<'a> {
         x: f32,
         y: f32,
     ) -> Result<TurnReport, TestError> {
+        self.app.note_input("pointer move");
         let path = self.hit_path(x, y)?;
         self.pointer_dispatch(
             zenui::view::PointerEventKind::Move,
@@ -273,6 +277,7 @@ impl<'a> TestWindow<'a> {
         x: f32,
         y: f32,
     ) -> Result<TurnReport, TestError> {
+        self.app.note_input("pointer up");
         let primary = matches!(pointer_type, zenui::view::PointerType::Mouse);
         let path = self.hit_path(x, y)?;
         self.pointer_dispatch(
@@ -290,6 +295,7 @@ impl<'a> TestWindow<'a> {
 
     /// 在逻辑坐标处派发一次 pointercancel；不合成 click。
     pub fn pointer_cancel(&mut self, x: f32, y: f32) -> Result<TurnReport, TestError> {
+        self.app.note_input("pointer cancel");
         let path = self.hit_path(x, y)?;
         self.pointer_dispatch(
             zenui::view::PointerEventKind::Cancel,
@@ -306,6 +312,7 @@ impl<'a> TestWindow<'a> {
 
     /// 派发一次指针离开窗口：清除 hover 并派发 leave；不合成 click。
     pub fn pointer_leave(&mut self, x: f32, y: f32) -> Result<TurnReport, TestError> {
+        self.app.note_input("pointer leave");
         self.pointer_dispatch(
             zenui::view::PointerEventKind::Leave,
             zenui::view::PointerType::Mouse,
@@ -336,6 +343,7 @@ impl<'a> TestWindow<'a> {
         delta_y: f32,
         modifiers: Modifiers,
     ) -> Result<TurnReport, TestError> {
+        self.app.note_input("wheel");
         let path = self.hit_path(x, y)?;
         let mut input = zenui::view::WheelInput::new(
             zenui::view::WheelDelta::new(delta_x, delta_y),
@@ -425,6 +433,7 @@ impl<'a> TestWindow<'a> {
 
     /// 设置窗口根滚动偏移并按新场景批量更新行窗口；返回结构 turn 的报告。
     pub fn scroll_to(&mut self, offset: i32) -> Result<TurnReport, TestError> {
+        self.app.note_input("scroll");
         let max = {
             let scene = self.app.scene_for(self.window_ctx())?;
             scene.max_scroll_offset()
@@ -519,6 +528,7 @@ impl<'a> TestWindow<'a> {
 
     /// 路由一次指针点击（closest-wins），然后结算窗口/会话请求。
     pub fn click(&mut self, label: &str) -> Result<TurnReport, TestError> {
+        self.app.note_input("click");
         let node = self.find_node(label)?;
         let report = self.app.runtime_mut().activate_node(node);
         self.finish(report)
@@ -526,6 +536,7 @@ impl<'a> TestWindow<'a> {
 
     /// 向文本输入插入一段文本；每次调用恰好一次 `on:input`。
     pub fn type_text(&mut self, label: &str, text: &str) -> Result<TurnReport, TestError> {
+        self.app.note_input("type text");
         let node = self.find_node(label)?;
         let report = self.app.runtime_mut().type_text_node(node, text);
         self.finish(report)
@@ -533,9 +544,38 @@ impl<'a> TestWindow<'a> {
 
     /// 聚焦一个元素。
     pub fn focus(&mut self, label: &str) -> Result<TurnReport, TestError> {
+        self.app.note_input("focus");
         let node = self.find_node(label)?;
         let report = self.app.runtime_mut().focus_node(node);
         self.finish(report)
+    }
+
+    /// 聚焦一个已提交节点；节点不可聚焦时由 runtime 拒绝。
+    pub fn focus_node(&mut self, node: NodeId) -> Result<TurnReport, TestError> {
+        self.app.note_input("focus");
+        let report = self.app.runtime_mut().focus_node(node);
+        self.finish(report)
+    }
+
+    /// 当前测试宿主使用的界面方向。
+    pub fn direction(&self) -> Direction {
+        self.app.host().direction()
+    }
+
+    /// 依次按下按键名，像浏览器里的按键序列：`Tab`、`Shift+Tab`、`Space`、
+    /// `Enter`、`Escape`、四个方向键、`Home`、`End`、`PageUp`、`PageDown`，
+    /// 或单个字符。
+    ///
+    /// # Errors
+    ///
+    /// 名称不是这些写法时返回 [`TestError::UnknownKey`]；按键派发失败按
+    /// [`TestWindow::key`] 的错误原样返回。
+    pub fn keys(&mut self, keys: &[&str]) -> Result<(), TestError> {
+        for name in keys {
+            let (key, modifiers) = parse_key(name)?;
+            self.key(key, modifiers)?;
+        }
+        Ok(())
     }
 
     /// 设置文本输入的 selection；偏移按字符夹取，不派发 `on:input`。
@@ -545,6 +585,7 @@ impl<'a> TestWindow<'a> {
         start: usize,
         end: usize,
     ) -> Result<TurnReport, TestError> {
+        self.app.note_input("select");
         let node = self.find_node(label)?;
         let report = self.app.runtime_mut().set_selection_node(node, start, end);
         self.finish(report)
@@ -563,6 +604,7 @@ impl<'a> TestWindow<'a> {
 
     /// 剪切已提交选区：只有剪贴板写入成功后才删除选区。
     pub fn cut(&mut self) -> Result<TurnReport, TestError> {
+        self.app.note_input("cut");
         let Some((node, text)) = self.selected_text_with_node()? else {
             return Ok(TurnReport::default());
         };
@@ -573,6 +615,7 @@ impl<'a> TestWindow<'a> {
 
     /// 粘贴内存剪贴板文本；单行输入丢弃控制字符，多行输入保留换行。
     pub fn paste(&mut self) -> Result<TurnReport, TestError> {
+        self.app.note_input("paste");
         let text = self
             .app
             .host_mut()
@@ -604,6 +647,7 @@ impl<'a> TestWindow<'a> {
         id: &'static str,
         source: CommandSource,
     ) -> Result<TurnReport, TestError> {
+        self.app.note_input("command");
         let window = self.require_window()?;
         let report = if source == CommandSource::Tray {
             self.app
@@ -619,6 +663,7 @@ impl<'a> TestWindow<'a> {
 
     /// 请求关闭当前窗口，并结算关闭确认与会话请求。
     pub fn request_close(&mut self) -> Result<(), TestError> {
+        self.app.note_input("request close");
         let window = self.require_window()?;
         self.app.runtime_mut().request_close(window)?;
         self.app.settle_checked()
@@ -626,6 +671,7 @@ impl<'a> TestWindow<'a> {
 
     /// 直接关闭当前窗口（不经过关闭确认），并结算窗口/会话请求。
     pub fn close_now(&mut self) -> Result<(), TestError> {
+        self.app.note_input("close");
         let window = self.require_window()?;
         self.app.runtime_mut().close_window(window)?;
         self.app.settle_checked()
@@ -638,6 +684,7 @@ impl<'a> TestWindow<'a> {
     /// `Ctrl+Left/Right` 与 `Ctrl+Backspace/Delete` 的词边界同样来自当前场景
     /// 的分词语料。
     pub fn key(&mut self, key: Key, modifiers: Modifiers) -> Result<TurnReport, TestError> {
+        self.app.note_input(format!("key {key:?}"));
         let snapshot = self.snapshot()?;
         if modifiers.control()
             && let Some(node) = snapshot.focus()
@@ -782,4 +829,38 @@ const fn caret_motion(key: Key) -> Option<CaretMotion> {
 /// 场景逻辑矩形换算成输入契约的矩形；两侧坐标系相同。
 fn view_rect(rect: zenui_render::Rect) -> zenui::view::Rect {
     zenui::view::Rect::new(rect.x, rect.y, rect.width, rect.height)
+}
+
+/// 按键名到逻辑键与修饰键；`Shift+` 前缀只作用于它后面的那个键。
+fn parse_key(name: &str) -> Result<(Key, Modifiers), TestError> {
+    let (shift, name) = match name.strip_prefix("Shift+") {
+        Some(rest) => (true, rest),
+        None => (false, name),
+    };
+    let modifiers = Modifiers::new(shift, false, false, false);
+    let key = match name {
+        "Escape" => Key::Escape,
+        "Enter" => Key::Enter,
+        "Tab" => Key::Tab,
+        "Space" => Key::Space,
+        "Backspace" => Key::Backspace,
+        "Delete" => Key::Delete,
+        "Insert" => Key::Insert,
+        "ArrowLeft" => Key::ArrowLeft,
+        "ArrowRight" => Key::ArrowRight,
+        "ArrowUp" => Key::ArrowUp,
+        "ArrowDown" => Key::ArrowDown,
+        "Home" => Key::Home,
+        "End" => Key::End,
+        "PageUp" => Key::PageUp,
+        "PageDown" => Key::PageDown,
+        other => {
+            let mut characters = other.chars();
+            match (characters.next(), characters.next()) {
+                (Some(character), None) => Key::Character(character),
+                _ => return Err(TestError::UnknownKey(other.to_owned())),
+            }
+        }
+    };
+    Ok((key, modifiers))
 }

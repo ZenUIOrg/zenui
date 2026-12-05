@@ -1,8 +1,10 @@
 //! 测试应用：唯一持有 `Runtime` 与宿主替身。
 
+use std::collections::{HashMap, HashSet};
 use std::time::Duration;
 
 use zenui::presentation::{Appearance, NodeId, PresentationSnapshot};
+use zenui::view::{PartContext, PartRenderer};
 use zenui::{
     CatalogError, DeliveryReport, FakeClock, FileDialogOutcome, FileDialogRequest, MountError,
     MountPlan, MountResult, Runtime, ScrollRequest, ScrollRequestKind, TurnError, TurnReport,
@@ -10,7 +12,8 @@ use zenui::{
 };
 use zenui_render::accessibility::{self, AccessibilitySnapshot};
 use zenui_render::{
-    FontAsset, InteractionPaths, Scene, SceneCache, SceneEnv, SceneKey, ScrollOffset, TextAssets,
+    FontAsset, InteractionPaths, LiveRegion, Scene, SceneCache, SceneEnv, SceneKey, ScrollOffset,
+    TextAssets,
 };
 
 use crate::host::TreeId;
@@ -19,6 +22,41 @@ use crate::{TestError, TestHost, TestWindow};
 /// 随 `zenui-test` 分发的固定字体；测试不依赖系统字体。
 fn bundled_assets() -> TextAssets {
     TextAssets::new("Tuffy").with_font(FontAsset::new(include_bytes!("../assets/Tuffy.ttf")))
+}
+
+/// 一次输入在结算后的记录。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Settled {
+    /// 输入名，例如 `key Tab`、`click`、`focus`。
+    pub input: String,
+    /// 输入自身或结算阶段是否推进了已提交帧。
+    pub changed: bool,
+    /// 结算的收敛轮数。
+    pub rounds: usize,
+    /// 结算后的已提交 revision。
+    pub revision: u64,
+}
+
+/// 一次实时区域播报：读屏在 `status` 与 `alert` 上读到的文本变化。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Announcement {
+    /// 播报优先级。
+    pub politeness: LiveRegion,
+    /// 播报文本。
+    pub text: String,
+}
+
+/// 交互记录：结算结果与播报，按输入顺序追加。
+#[derive(Default)]
+struct InteractionLog {
+    recording: bool,
+    pending: Option<String>,
+    settled: Vec<Settled>,
+    announced: Vec<Announcement>,
+    /// 每个实时区域上一次读到的文本。
+    live: HashMap<NodeId, String>,
+    /// 上一次结算后的 revision；输入自身的提交发生在结算之前。
+    last_revision: Option<u64>,
 }
 
 /// 一个单线程的测试应用。
@@ -31,6 +69,7 @@ pub struct TestApp {
     host: TestHost,
     /// 每个树惰性构造自己的 `SceneCache`；资产在这里校验后按树克隆。
     text_assets: TextAssets,
+    log: InteractionLog,
 }
 
 impl Default for TestApp {
@@ -117,6 +156,7 @@ impl TestApp {
             runtime: Runtime::with_clock(FakeClock::new()),
             host: TestHost::new(),
             text_assets: bundled_assets(),
+            log: InteractionLog::default(),
         }
     }
 
@@ -128,6 +168,7 @@ impl TestApp {
             runtime: Runtime::with_clock(FakeClock::new()),
             host: TestHost::new(),
             text_assets: assets,
+            log: InteractionLog::default(),
         })
     }
 
@@ -137,6 +178,7 @@ impl TestApp {
             runtime,
             host: TestHost::new(),
             text_assets: bundled_assets(),
+            log: InteractionLog::default(),
         }
     }
 
@@ -146,6 +188,7 @@ impl TestApp {
             runtime: Runtime::with_clock(FakeClock::new()),
             host,
             text_assets: bundled_assets(),
+            log: InteractionLog::default(),
         }
     }
 
@@ -155,6 +198,7 @@ impl TestApp {
             runtime,
             host,
             text_assets: bundled_assets(),
+            log: InteractionLog::default(),
         }
     }
 
@@ -169,6 +213,19 @@ impl TestApp {
         root: impl FnOnce() -> MountResult<MountPlan> + 'static,
     ) -> Result<(), MountError> {
         self.runtime.mount(root)
+    }
+
+    /// 挂载一个只交出 [`PartContext`]、自身不产出元素的部件组件。
+    ///
+    /// `part` 接收调用方的渲染入口并挂载部件组件（部件组件的 `render` 参数
+    /// 就是它）；`element` 用收到的上下文构建调用方自己的元素。合并后的
+    /// 最终元素进入 headless 根树，校验读到的就是它。
+    pub fn mount_part(
+        &mut self,
+        part: impl FnOnce(PartRenderer) -> MountResult<MountPlan> + 'static,
+        element: impl FnOnce(PartContext) -> MountResult<MountPlan> + 'static,
+    ) -> Result<(), MountError> {
+        self.mount_headless(move || part(PartRenderer::from(element)))
     }
 
     /// 注册一个应用级命令处理器；必须在首个窗口或根树启动前调用。
@@ -285,6 +342,27 @@ impl TestApp {
     /// 窗口/会话/滚动请求或场景构建失败；收敛超限返回
     /// [`TestError::FactFeedback`]。处理器错误在成功返回的报告里。
     pub fn settle(&mut self) -> Result<SettleReport, TestError> {
+        let outcome = self.settle_inner();
+        if self.log.recording {
+            let revision = self.committed_revision();
+            self.log.settled.push(Settled {
+                input: self
+                    .log
+                    .pending
+                    .take()
+                    .unwrap_or_else(|| "settle".to_owned()),
+                changed: self.log.last_revision != Some(revision)
+                    || outcome.as_ref().is_ok_and(SettleReport::changed),
+                rounds: outcome.as_ref().map_or(0, SettleReport::rounds),
+                revision,
+            });
+            self.log.last_revision = Some(revision);
+            self.record_announcements();
+        }
+        outcome
+    }
+
+    fn settle_inner(&mut self) -> Result<SettleReport, TestError> {
         let mut report = SettleReport {
             window_requests: self.runtime.apply_window_requests()?,
             session_requests: self.runtime.apply_session_requests()?,
@@ -507,6 +585,86 @@ impl TestApp {
     /// 宿主替身。
     pub fn host(&self) -> &TestHost {
         &self.host
+    }
+
+    /// 开始记录每次输入的结算结果与实时区域播报。
+    ///
+    /// 记录开启后每次结算都读一次辅助功能树；不开启时没有额外工作。
+    pub fn record_interactions(&mut self) {
+        self.log.recording = true;
+        self.log.last_revision = Some(self.committed_revision());
+    }
+
+    /// 自开始记录以来每次输入的结算结果。
+    pub fn settled(&self) -> &[Settled] {
+        &self.log.settled
+    }
+
+    /// 自开始记录以来读屏会读到的实时区域文本，按出现顺序。
+    pub fn announced(&self) -> &[Announcement] {
+        &self.log.announced
+    }
+
+    /// 标记下一次结算属于哪个输入；只在记录开启时保存。
+    pub(crate) fn note_input(&mut self, input: impl Into<String>) {
+        if self.log.recording {
+            self.log.pending = Some(input.into());
+        }
+    }
+
+    /// 全部可见树里最大的已提交 revision。
+    fn committed_revision(&self) -> u64 {
+        let mut revision = 0;
+        if self.runtime.root_mounted()
+            && let Ok(snapshot) = self.runtime.presentation()
+        {
+            revision = revision.max(snapshot.revision());
+        }
+        for info in self.runtime.windows() {
+            if self.runtime.window_visible(info.window)
+                && let Ok(snapshot) = self.runtime.presentation_of(info.window)
+            {
+                revision = revision.max(snapshot.revision());
+            }
+        }
+        revision
+    }
+
+    /// 读每个实时区域当前的文本；与上一次不同的非空文本是一次播报。
+    fn record_announcements(&mut self) {
+        let mut targets: Vec<Option<WindowCtx>> = Vec::new();
+        if self.runtime.root_mounted() {
+            targets.push(None);
+        }
+        for info in self.runtime.windows() {
+            if self.runtime.window_visible(info.window) {
+                targets.push(Some(info.window));
+            }
+        }
+        let mut live = Vec::new();
+        for target in targets {
+            let Ok(tree) = self.a11y_for(target) else {
+                continue;
+            };
+            for node in tree.iter() {
+                let (Some(id), Some(politeness)) = (node.node_id(), node.live_region()) else {
+                    continue;
+                };
+                live.push((
+                    id,
+                    politeness,
+                    node.live_text().unwrap_or_default().trim().to_owned(),
+                ));
+            }
+        }
+        let seen: HashSet<NodeId> = live.iter().map(|(id, _, _)| *id).collect();
+        self.log.live.retain(|id, _| seen.contains(id));
+        for (id, politeness, text) in live {
+            let previous = self.log.live.insert(id, text.clone());
+            if !text.is_empty() && previous.as_deref() != Some(text.as_str()) {
+                self.log.announced.push(Announcement { politeness, text });
+            }
+        }
     }
 
     /// 可变宿主替身。

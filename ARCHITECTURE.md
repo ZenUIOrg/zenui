@@ -67,7 +67,7 @@ Tier 是稳定性与发布承诺，分层是依赖方向；二者不一一对应
 | `zenui` | 薄 facade、prelude 与规范路径模块 | `zenui-core`、`zenui-style`、`zenui-presentation`、`zenui-view`、`zenui-runtime`、`zenui-macro`、`zenui-ui`、`zenui-shadcn` |
 | `zenui-test` | 公共 headless 测试宿主：输入注入、结构投影与宿主 fake；不依赖 Windows | `zenui`、`zenui-render`、`zenui-host` |
 | `zenui-app` | 确定性 headless Todo 场景与 reconcile 输入 | `zenui-core` |
-| `zenui-conformance` | 只依赖公共 SDK 的 conformance 消费者 | `zenui`；Windows 原生用例再加 `zenui-windows` |
+| `zenui-conformance` | 只依赖公共 SDK 的 conformance 消费者 | `zenui`；Windows 原生用例再加 `zenui-windows`；测试宿主上的用例再加 dev 依赖 `zenui-test` |
 | `zenui-demo` | headless 示例与 Windows 宿主共享的最小 Todo 组件树 | `zenui-macro`、`zenui-runtime` |
 | `zenui-gallery` | 可交互验证 gallery 与确定性离屏绘制记录黄金 | `zenui`、`zenui-render`；Windows 可见宿主的 `zenui-windows` 只在 `cfg(windows)` 下启用 |
 | `zenui-perf` | 固定负载与性能/内存门禁 | `zenui-macro`、`zenui-render`、`zenui-runtime`、`zenui-ui`；serde、serde_json |
