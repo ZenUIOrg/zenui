@@ -51,6 +51,8 @@ pub enum TestError {
     Closed(&'static str),
     /// headless 根树没有焦点节点，keydown 没有目标。
     NoFocus,
+    /// 按键序列里的名称不是已登记的写法。
+    UnknownKey(String),
     /// 当前没有可读取的已提交树。
     NoInterface,
     /// 受控观察与锚点事实反馈未在有界轮数内收敛。
@@ -88,6 +90,7 @@ impl fmt::Display for TestError {
             Self::NotAWindow => formatter.write_str("the operation requires a window target"),
             Self::Closed(key) => write!(formatter, "the window `{key}` is closed"),
             Self::NoFocus => formatter.write_str("the headless root has no focused node"),
+            Self::UnknownKey(name) => write!(formatter, "`{name}` is not a key name"),
             Self::NoInterface => formatter.write_str("no committed interface is available"),
             Self::FactFeedback => {
                 formatter.write_str("overlay observation/fact feedback did not converge")
@@ -126,6 +129,7 @@ impl std::error::Error for TestError {
             Self::NotAWindow
             | Self::Closed(_)
             | Self::NoFocus
+            | Self::UnknownKey(_)
             | Self::NoInterface
             | Self::FactFeedback
             | Self::Report { .. } => None,

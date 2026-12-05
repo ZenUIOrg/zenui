@@ -43,7 +43,7 @@
 - [窗口与任务](guide/窗口与任务.md)：窗口实例、关闭确认、对话框、任务归属、runtime 截止调度与延迟任务。
 - [样式与输入](guide/样式与输入.md)：静态 class、typed style、文本编辑和 IME。
 - [渲染场景](guide/渲染场景.md)：布局、文本、绘制、内容接入和 GPU 渲染层。
-- [用 zenui-test 测试应用](guide/用zenui-test测试应用.md)：公共测试宿主、输入注入、假时钟与 tick、隐藏/显示、结构/场景/无障碍断言与迁移。
+- [用 zenui-test 测试应用](guide/用zenui-test测试应用.md)：公共测试宿主、输入注入、假时钟与 tick、隐藏/显示、结构/场景/无障碍断言、framework-free 部件挂载、按键序列与结算观测、APG pattern 校验与迁移。
 
 ## 参考
 
@@ -113,7 +113,7 @@
 
 ## 决策与设计
 
-- [ADR 索引](adr/README.md)：67 篇决策记录，含状态、日期与取代关系。
+- [ADR 索引](adr/README.md)：68 篇决策记录，含状态、日期与取代关系。
 - [设计索引](design/README.md)：目标模型、设计草案与历史设计。
 
 ## 验收

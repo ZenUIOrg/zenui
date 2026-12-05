@@ -4,6 +4,9 @@
 //! 会话请求、读取已提交呈现的结构投影。它不创建原生窗口、不加载 COM，也不
 //! 初始化 GPU；真实平台 E2E 属于独立的验证 crate。
 //!
+//! 除结构投影外，它还提供 framework-free 的部件挂载、浏览器级按键序列、
+//! 输入结算与读屏播报观测，以及按 WAI-ARIA APG 的 pattern 校验（[`apg`]）。
+//!
 //! 正常依赖只有公共 facade、`zenui-render` 与 `zenui-host`。测试不应为了
 //! 断言而打开 runtime 的私有钩子；需要私有状态时使用仓库内的
 //! `zenui-test-support`，而不是本 crate。
@@ -28,14 +31,17 @@ mod scene_summary;
 mod tree;
 mod window;
 
-pub use app::{SettleReport, TestApp};
+pub mod apg;
+
+pub use app::{Announcement, SettleReport, Settled, TestApp};
 pub use error::{LookupError, TestError};
 pub use host::{MemoryClipboard, TestHost};
 pub use scene_summary::{SceneSummary, TestRect, TestSceneBand, TestSceneNode, TestSize};
 pub use tree::{TestBand, TestEdit, TestNode, TestTree};
 pub use window::TestWindow;
+pub use zenui::view::{PartContext, PartRenderer};
 pub use zenui_render::{
-    AccessibilitySnapshot, AccessibleNode, BuiltinIcon, ControlType, IconCommand, IconPath,
-    IconPoint, IconRegistry, IconShape, ImageAlphaMode, ImageAsset, ImageInfo, ImageRegistry,
-    ScrollOffset,
+    AccessibilitySnapshot, AccessibleNode, BuiltinIcon, ControlType, Direction, IconCommand,
+    IconPath, IconPoint, IconRegistry, IconShape, ImageAlphaMode, ImageAsset, ImageInfo,
+    ImageRegistry, LiveRegion, ScrollOffset,
 };

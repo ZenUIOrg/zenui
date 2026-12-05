@@ -72,6 +72,7 @@
 | [0068](0068-shadcn-skin-crate-and-second-public-path.md) | zenui-shadcn 皮肤 crate 与第二条公共路径 | accepted | 2026-12-06 | - |
 | [0069](0069-condition-stacking.md) | 条件叠加表示与叠加 rank | accepted | 2026-12-06 | supersedes [0067](0067-bounded-relation-conditions-and-skin-as-data.md) |
 | [0070](0070-shadcn-theme-roles-and-oklch.md) | shadcn 语义颜色角色、oklch 转换与对比度契约 | accepted | 2026-12-06 | - |
+| [0071](0071-apg-pattern-validation.md) | APG pattern 校验的归属与扫描方式 | accepted | 2026-12-06 | - |
 | 0023 | （未使用） | - | - | 编号保留，不复用 |
 | 0024 | （未使用） | - | - | 编号保留，不复用 |
 | 0025 | （未使用） | - | - | 编号保留，不复用 |

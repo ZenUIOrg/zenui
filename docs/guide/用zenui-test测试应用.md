@@ -1,6 +1,6 @@
 # 用 zenui-test 测试应用
 
-`zenui-test` 是公共测试宿主：它驱动应用使用的同一个 `Runtime`，注入输入、结算窗口与会话请求，并从已提交快照生成结构投影、场景摘要与辅助功能树。它不创建 HWND、不加载 COM，也不初始化 GPU，因此能在无桌面 CI 中运行。
+`zenui-test` 是公共测试宿主：它驱动应用使用的同一个 `Runtime`，注入输入、结算窗口与会话请求，并从已提交快照生成结构投影、场景摘要与辅助功能树。它不创建 HWND、不加载 COM，也不初始化 GPU，因此能在无桌面 CI 中运行。它还提供 framework-free 的部件挂载、浏览器级按键序列、输入结算与读屏播报观测，以及按 WAI-ARIA APG 的 pattern 校验。
 
 真实 Windows 宿主的行为由 `zenui-platform-tests` 验证；两者不互相替代。
 
@@ -61,6 +61,7 @@ fn a_click_updates_the_window() -> Result<(), zenui_test::TestError> {
 - `type_text(label, text)`：向文本输入插入一段文本，每次调用恰好一次 `on:input`。
 - `select(label, start, end)`：设置字符 selection，不派发事件。
 - `key(key, modifiers)`：发给当前焦点节点；窗口没有焦点时发给窗口根。
+- `keys(&["Tab", "Enter"])`：按名称依次发送按键序列，见[部件挂载、按键序列与结算观测](#部件挂载按键序列与结算观测)。
 - `focus(label)`、`copy()`、`cut()`、`paste()`、`command(id, source)`。
 - `advance_time(delta)` / `set_time(now)`：推进或设置 runtime 假时钟，不自动结算；随后调用 `tick()`。
 - `tick()`：调用 `Runtime::dispatch_tick` 并结算窗口/会话请求。`TestWindow` 与 `TestApp` 都提供同一入口；toast、长按与应用延迟任务都经它到期。
@@ -104,6 +105,56 @@ assert_eq!(root.tree()?.roots[0].text, "hello");
 
 headless 根树与窗口不能同时挂载；这是 runtime 的既有约束，测试宿主不绕过它。
 
+## 部件挂载、按键序列与结算观测
+
+部件组件只交出 `PartContext`、自身不产出元素时，用 `mount_part` 把部件和渲染它的元素一起挂到 headless 根树：
+
+```rust,ignore
+#[component]
+fn NamelessCheckbox(render: PartRenderer) -> MountResult<MountPlan> {
+    let part = PartContext::new()
+        .attr(data_attr(DataKey::Slot, "nameless-checkbox"))
+        .attr(semantic_role(Role::Checkbox));
+    render.render(part)
+}
+
+app.mount_part(
+    |render| NamelessCheckbox::builder().render(render).mount(),
+    |part: PartContext| {
+        let node = styled_element(
+            "view",
+            vec![on_focus(|_: &mut FocusEvent| {}), on_keydown(|_: &mut KeyEvent| {})],
+            ClassList::from_vec(Vec::new()),
+            Vec::new(),
+            Vec::new(),
+        );
+        Ok(MountPlan::new(vec![part.apply_to(node)?]))
+    },
+)?;
+```
+
+`keys` 按名称依次发送按键：`Tab`、`Shift+Tab`、`Space`、`Enter`、`Escape`、四个方向键、`Home`、`End`、`PageUp`、`PageDown`，或单个字符。名称不在其中时返回 `TestError::UnknownKey`，不发送任何输入。
+
+`record_interactions()` 之后的每次输入都会留下一条记录：`settled()` 按顺序给出每次输入的名称、它是否推进了已提交帧、收敛轮数与 revision；`announced()` 给出 `status` 与 `alert` 实时区域在这段时间里的文本变化与优先级。两者读的是测试宿主观察到的同一份已提交状态，不模拟读屏软件。
+
+## APG pattern 校验
+
+`zenui_test::apg` 按 WAI-ARIA APG 校验挂载结果：它读已提交呈现与辅助功能树——键盘与读屏用户实际遇到的那份最终元素——检查角色、可访问名称、状态、关系、tab stop 与键盘接口。校验不读部件内部结构；元素带 `data-slot` 时，失败信息按槽位指出是哪个部件缺了哪条契约。
+
+```rust,ignore
+use zenui_test::apg::{self, Pattern};
+
+apg::check_pattern(&mut win, Pattern::Listbox)?;   // 校验一个 pattern
+let roots = apg::check_patterns(&mut win)?;        // 扫描整棵树
+```
+
+- `Pattern`：checkbox、switch、slider、disclosure、accordion、listbox、tabs、radio group、toolbar、tree view、menu、dialog (modal)、alert dialog、combobox。
+- `check_patterns` 的 pattern 由元素角色决定，组件不登记自己属于哪个 pattern。弹层里的根先于弹层本身校验；轮到某个根时它已经不可见就跳过。组合框的弹层列表归组合框；手风琴由包含展开按钮的 heading 识别，否则显式调用 `check_pattern`。
+- 校验会按键并改变已提交状态，结束时把能恢复的焦点与状态放回去。弹层必须先打开：关闭的 overlay 不在辅助功能树里。
+- 违反契约时返回 `PatternError::Problems`，`Display` 逐条列出 `[pattern] 元素: 缺失的契约`；宿主入口失败返回 `PatternError::Harness`。
+
+公共组件面的目录在 `crates/conformance/tests/public_sdk/apg.rs`：每个带 pattern 角色的公共组件一个最小挂载，已知偏差按 issue 钉住。校验为什么这样归属见 [ADR-0071](../adr/0071-apg-pattern-validation.md)。
+
 ## 与真实宿主迁移
 
 `TestApp::with_runtime` 接收已有 `Runtime`，`into_runtime` 把它交回真实 `Host`。测试宿主不复制应用模型，也不要求测试改写组件树。
@@ -113,3 +164,4 @@ headless 根树与窗口不能同时挂载；这是 runtime 的既有约束，�
 - 没有真实 OS 定时器或帧调度：`TestApp` 默认用 runtime 假时钟，时间只在 `advance_time`/`set_time` 后前进；组件截止必须显式 `tick`。任务仍使用真实 worker，`settle_tasks` 阻塞到批次完成，且不会启动等待中的 `Scheduled` 任务。
 - 不模拟 device loss、COM、UIA provider、真实 IME 或像素帧；`hide()`/`show()` 只改运行时可见性，不创建或隐藏 HWND。
 - 可见窗口的 DPI、OLE 拖放与 Narrator 仍由 `zenui-platform-tests` 或人工验收覆盖。
+- APG 校验只证明测试宿主上最终元素的契约；真实读屏软件、UIA provider 与可见窗口不在其中。
