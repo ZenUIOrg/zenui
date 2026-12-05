@@ -4,10 +4,12 @@
 //! 通过 `--runner`（或 `ZENUI_PERF_RUNNER`）标识；基线文件在
 //! `bench/baselines/<bench>.json`。
 //!
-//! 依赖只有 `zenui-macro`、`zenui-render`、`zenui-runtime` 与 serde，不依赖
-//! facade；宏的 `::zenui::…` 绝对路径由 `extern crate zenui_runtime as zenui`
-//! 满足。计数分配器需要 `GlobalAlloc` 的 unsafe 实现，是本仓库除
-//! `zenui-windows` 外的唯一 unsafe 例外，只服务固定负载门禁。
+//! 依赖只有 `zenui-macro`、`zenui-render`、`zenui-runtime`、`zenui-ui` 与
+//! serde，不依赖 facade；宏的 `::zenui::…` 绝对路径由
+//! `extern crate zenui_runtime as zenui` 满足。组件负载直接使用内部组件层，
+//! 因此测量包含组件挂载与适配器成本。计数分配器需要 `GlobalAlloc` 的
+//! unsafe 实现，是本仓库除 `zenui-windows` 外的唯一 unsafe 例外，只服务
+//! 固定负载门禁。
 
 #![deny(unsafe_op_in_unsafe_fn)]
 

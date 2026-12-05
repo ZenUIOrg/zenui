@@ -2594,6 +2594,7 @@ dependencies = [
  "zenui-macro",
  "zenui-render",
  "zenui-runtime",
+ "zenui-ui",
 ]
 
 [[package]]

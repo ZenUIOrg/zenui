@@ -11,14 +11,14 @@
     "profile": "release",
     "fonts": "system-default"
   },
-  "git": "1911e606d8b0-dirty",
-  "recorded_unix_seconds": 1796113114,
+  "git": "1093b49b6e7f-dirty",
+  "recorded_unix_seconds": 1796444973,
   "noise": {
     "warn": 0.1,
     "fail": 0.15
   },
   "limits": {
-    "allocations": 260,
+    "allocations": 320,
     "bindings_evaluated": 4,
     "damage_area": 57600,
     "damage_elements": 8,
@@ -40,7 +40,7 @@
     "windows_unchanged": 2
   },
   "measured": {
-    "allocations": 209,
+    "allocations": 266,
     "appearance_changed_turns": 0,
     "bindings_evaluated": 1,
     "changed_turns": 1,
@@ -70,12 +70,12 @@
   },
   "timing_ns": {
     "samples": 51,
-    "median_ns": 4054000,
-    "p50_ns": 4054000,
-    "p95_ns": 6116800,
-    "min_ns": 3607100,
-    "fast_ns": 3719900,
+    "median_ns": 6186100,
+    "p50_ns": 6186100,
+    "p95_ns": 8522300,
+    "min_ns": 5379700,
+    "fast_ns": 5486740,
     "repeats": 128
   },
-  "clock_ns": 2065200
+  "clock_ns": 1722100
 }
