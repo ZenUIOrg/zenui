@@ -37,28 +37,44 @@ date: 2026-12-05
 
 `zenui-ui` 就地重写，按组件原子迁移：一个 PR 同时交付「原语去样式化/部件化 + 它的 shadcn 皮肤 + gallery 页」，main 始终一致。不新建第二个原语 crate，不留 v1 兼容层。
 
-## 部件模型
+## 部件模型（已交付）
 
-- root 部件创建显式类型化上下文（沿用现有 `DialogController` / `FieldControl` 模式）；部件组件把上下文作为参数接收。
-- 不引入隐式 context、泛型组件或属性 spread——`#[component]` 今天不支持泛型，参数必须是标识符。
-- 多态：部件把计算好的属性、状态、引用与处理函数交给调用方渲染闭包，并提供 `apply_to(plan_node)` 合并；不引入 React 的 `cloneElement` / `mergeProps`（`render` 只存在于 React adapter，不是 core 概念）。
+root 部件创建显式类型化上下文，部件组件把上下文作为参数接收；不引入隐式 context、泛型组件或属性 spread。
 
-## 皮肤
+- `PartContext` 收集部件的属性、class 与引用，`apply_to(plan_node)` 合并进调用方渲染的元素。
+- `PartRenderer` 是部件组件接收的渲染入口。
+- 合并规则：部件属性是默认值（调用方同名声明优先）；class 部件在前、调用方在后（同属性同条件后来者胜）；两侧引用绑定到同一个元素；同种事件经 `chain_events` 链式合并，调用方处理器先运行，失败时停止。
+- 元素可以绑定多个引用：`ElementPlan.element_refs` 是列表，挂载逐个校验与绑定，卸载逐个解除。
+- 存在性由 root 用 children 或 `Show` 表达；退出动画属于 renderer 的 presence，不在部件上下文里。
 
-- 配方是 class 字面量（编译期校验）+ 类型化变体枚举（镜像 cva）。
+## 皮肤（部分已交付）
+
+- 配方是 class 字面量（编译期校验）+ 类型化变体枚举（镜像 cva）；`ClassList` 让配方与调用方 class 在运行时组合，`StyleList` 在 arena 与快照之间共享同一份列表。
 - 覆盖语义沿用现有规则：同属性同条件后来者胜。这比 tailwind-merge 更强——它无法去重 `cn-*` 配方类。
-- 需要 owned 样式声明：今天 `ElementPlan::class_styles` 是 `&'static [StyleDeclaration]`，无法在运行时合并配方与调用方 class。
+- data 属性走独立的 `DataKey` 封闭词表（不进 `AttrKey`），部件经 `view::data_attr` 写入；条件用 `Condition::Attr` 或类型化状态。
+- `parse_class_literal` 要求 `&'static str`：条件值直接借用字面量，声明保持 `Copy`。
 
 ## 引擎能力批次
 
-| 批次 | 能力 | nova 计数 | 说明 |
+| 批次 | 能力 | 证据 | 状态 |
 | --- | --- | --- | --- |
-| 1a | data 键词表与 self 条件、alpha 修饰、owned 样式声明、组件 `class` 属性、部件/上下文、`data-slot` | `data-[...]` 458、alpha 219 | 状态变体大半已有（`open`/`selected`/`checked`/`invalid`/`highlighted`/`focus-visible`/`placeholder`/`disabled`）；新增的是变体属性与 slot 身份 |
-| 1b | 祖先条件（group，含具名 group） | `group-data-` 121、`group-has-` 28、具名 20 | 场景已有 `InteractionPaths`（命中节点到根的路径）可复用 |
-| 1c | 后代与子条件、`not-last`、`not-data-`、`supports-backdrop-filter` | `has-[` 59、`*:` 106、`**:` 36、`&_x`/`&>x` 85、`not-last` 1、`not-data-` 13、`supports-` 6 | 匹配器取自封闭词表（intrinsic、slot、icon），不做任意选择器 |
-| 1d | keyframes 与 presence、backdrop blur、类型化任意值、CSS 变量简写、具名容器查询、`text-balance`/`text-pretty` | `animate-in/out` 60、fade 54、zoom 48、slide 92、`animate-accordion` 2、`animate-caret-blink` 1、`backdrop-blur` 7、任意值 82、变量简写 31、`text-balance/pretty` 4 | 与 ADR-0052 的 renderer-owned motion 对齐；宿主必须推进动效时钟 |
-| 主题 | 颜色角色、radius 档位、断点、字体 | light 41 / dark 40 个变量 | 值是 oklch，需要确定性转换；radius 0.625rem 与 0.6×–2.6× 档；3xl/4xl 断点 |
-| 图标 | lucide 覆盖 | 62 组件用到 17 个名字 | gallery 与 blocks 需要更多 |
+| 1a | owned 样式声明、组件 `class` 属性、`#[optional]` 参数、data 键词表与 self 条件、alpha 修饰、部件/上下文、事件链式合并、多引用绑定 | A01 #725、A02 #726、A03 #727 | 已交付 |
+| 1b | 祖先与兄弟条件（`group-*`、具名 group、`in-*`、`peer-*`） | 35 个具名 group 名、`group-*` 218、`in-*` 17、`peer-*` 14 | A04 #728 |
+| 1c | 后代与子条件（`has-*`、`*:`/`**:`、`focus-within`、`not-*`、`supports-*`）与有界内部选择器语法 | `has-[` 59、`*:` 106、`**:` 36、`&_x`/`&>x` 85、`focus-within` 6、`not-*` 14 | A05 #729 |
+| 1d | keyframes、presence、backdrop blur、`motion-reduce:` | `animate-in/out` 60、fade 54、zoom 48、slide 92、`backdrop-blur` 7、`motion-reduce` 1 | A06 #730 |
+| 1e | 类型化任意值、CSS 变量简写、具名容器查询、`text-balance`/`text-pretty` | 任意值 82、变量简写 31、`text-balance/pretty` 4 | A07 #731 |
+| 1f | class 词表与刻度补齐（shadcn 命名、spacing/size/radius/border 刻度、分数、逻辑边距、负值、`!` 修饰） | 解析器审计：`unknown class token` 423、`unknown spacing step` 114、`unknown border width step` 2 | A12 #746 |
+| 1g | 伪元素与位置伪类（`after`、`before`、`selection`、`file`、`first`/`last`、`nth-*`） | `after` 62、`before` 15、`selection` 2、`file` 7、`first` 7、`last` 9、`nth-*` 1 | A13 #747 |
+| 1h | 语义属性条件与方向变体（`aria-*`、`rtl:`/`ltr:`） | `aria-*` 32 个 token、nova 配方 `aria-` 84 次；`rtl` 2、`ltr` 1 | A14 #748 |
+| 1i | data 键补齐与 `data-state` 策略（含 `^=`/`$=` 值匹配） | `unknown data attribute key` 22、类型化状态拒绝 12（11 + 1） | A15 #749 |
+| 1j | 状态变体的属性边界（`cursor`、presence 期间的 `overflow`） | `state variants may only set paint properties` 4 | A16 #750 |
+| 1k | 条件叠加与组合表示（多条件按顺序求值） | `compound class conditions` 332，其中真正叠加 251、括号内冒号误判 81 | A17 #751 |
+| 主题 | 颜色角色、radius 档位、断点、字体 | light 41 / dark 40 个变量 | A08 #732 |
+| 图标 | lucide 覆盖 | 62 组件用到 17 个名字 | A09 #733 |
+| 行为 | kernel 与 foundation job 对齐 | UI SDK 语义清单 | A10 #734 |
+| 验收 | APG pattern 校验与 framework-free mount | UI SDK `testing/` | A11 #735 |
+
+解析器审计方法：把 60 个组件的 `className`/`cn`/`cva` 字面量、它们引用的 `cn-*` 规则与自己的 nova `@apply` 全部抽出并去重（1559 个唯一 class token，排除 `cn-*` 配方名、图标名与 CSS 变量名），用真实 `parse_class_literal` 逐条解析，1352 个无法解析的 token 按诊断分类。
 
 ## 组件矩阵
 
@@ -131,7 +147,7 @@ date: 2026-12-05
 
 ## 迁移顺序
 
-1. 引擎批次 1a → 1b → 1c → 1d，每批带可执行检查。
+1. 引擎批次按 1k（条件叠加表示）→ 1b → 1c → 1d → 1e → 1f → 1g → 1h → 1i → 1j 推进，每批带可执行检查；主题、图标、行为与 APG 票可并行。
 2. 纯结构组件先行（card、badge、alert、kbd、label、skeleton、spinner、table、textarea、empty、item、marker、aspect-ratio），验证皮肤通路。
 3. 叶子原语部件化（button、input、checkbox、switch、radio-group、toggle、separator、avatar、progress、slider）。
 4. 选择与浮层（select、combobox、command、menu 家族、dialog 家族、popover、tooltip、hover-card、toast、sheet、drawer）。
@@ -145,7 +161,7 @@ date: 2026-12-05
 
 ## 风险与可证伪点
 
-- 1c 的后代条件若无法在场景构建期保持有界 → 退回「部件拥有子节点 + 显式 icon 部件」，代价是 shadcn API 局部偏离，另记 ADR。
-- `apply_to(plan_node)` 的引用与处理函数合并若需要改 view 契约 → 多态退化为「部件自带元素，调用方只提供 class 与 children」。
+- 1c 的后代与链式条件若无法在场景构建期保持有界 → 退回「部件拥有子节点 + 显式 icon 部件」，代价是 shadcn API 局部偏离，另记 ADR。
 - keyframes 与 presence 若与 ADR-0052 冲突（历史上宿主不推进动效时钟，导致进出场 overlay 不可见）→ 先修宿主帧调度。
 - 主题 oklch 转换与高对比度主题的共存方式需要单独决策。
+- 伪元素绘制盒若影响命中或辅助功能边界 → 退回「部件显式提供装饰元素」，并把差异记进 ADR。
