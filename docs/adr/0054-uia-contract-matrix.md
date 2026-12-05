@@ -1,5 +1,5 @@
 ---
-status: proposed
+status: accepted
 date: 2026-12-01
 ---
 
@@ -13,10 +13,10 @@ date: 2026-12-01
 
 - 每个出货控件都有一份 UIA 契约：ControlType、Patterns、Properties、Events、键盘与动作矩阵；契约随组件文档与测试一起维护。
 - Pattern 必须真实：不暴露做不到的 pattern；不支持的方法显式返回 `UIA_E_NOTSUPPORTED`，不静默成功或崩溃。
-- 补齐 Selection/SelectionItem、ExpandCollapse、RangeValue、Grid/GridItem、Table/TableItem、Tree/TreeItem、Scroll/ScrollItem、Window/模态、ToolTip、Menu、LiveRegion 相关 pattern、属性与事件。
+- 补齐 Selection/SelectionItem、ExpandCollapse、RangeValue、Grid/GridItem、Table/TableItem、Scroll/ScrollItem、Window/模态、ToolTip、Menu、LiveRegion 相关 pattern、属性与事件；Tree/TreeItem 角色通过 ExpandCollapse、Selection 与 ScrollItem 组合暴露，没有独立的 Tree pattern。
 - 写操作继续走每窗口动作队列，在 UI 线程按最新快照重验；provider 线程不修改界面。
-- 属性覆盖 Name、AutomationId、ControlType、BoundingRectangle、IsEnabled、IsKeyboardFocusable、HasKeyboardFocus、IsOffscreen、HelpText、AccessKey、AcceleratorKey、LabeledBy、DescribedBy、PositionInSet、SizeOfSet、Level、Orientation、IsRequiredForForm、ItemStatus、Value、ToggleState、SelectionItem.IsSelected、ExpandCollapseState 与 RangeValue。
-- 事件覆盖 StructureChanged、PropertyChanged、FocusChanged、Selection/Expand/Range/Text/Window/Menu/ToolTip/LiveRegion 事件；事件合并，后台窗口不投递焦点事件。
+- 属性覆盖 Name、AutomationId、ControlType、BoundingRectangle、IsEnabled、IsKeyboardFocusable、HasKeyboardFocus、IsOffscreen、HelpText、AccessKey、AcceleratorKey、PositionInSet、SizeOfSet、Level、Orientation、IsRequiredForForm、ItemStatus、Value、ToggleState、SelectionItem.IsSelected、ExpandCollapseState 与 RangeValue。`labeled-by`/`described-by` 语义在派生名称与 HelpText 中兑现，不额外暴露 UIA LabeledBy/DescribedBy 关系属性。
+- 事件覆盖 StructureChanged、PropertyChanged、FocusChanged、Selection/Expand/Range/Value/Window/Menu/ToolTip/LiveRegion 事件；文本变化经 Value/PropertyChanged 或结构事件发布；事件合并，后台窗口不投递焦点事件。
 - 验证分层：自动化 UIA client 在隐藏窗口上查找、读取与调用 pattern；Narrator、Inspect、Accessibility Insights 与真实 IME 做人工矩阵。headless 测试只证明树与动作队列，不冒充真实辅助技术。
 
 ## 后果
