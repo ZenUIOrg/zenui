@@ -5,9 +5,8 @@
 
 #![allow(unused_braces)]
 
-use std::borrow::Cow;
-
 use zenui::prelude::*;
+use zenui::style::StyleList;
 use zenui::style::parse_class_literal;
 use zenui_presentation::{
     Appearance, NodeRef, PresentationSnapshot, SnapshotAttr, SnapshotElement, SnapshotValue,
@@ -63,7 +62,7 @@ fn element(
         node(slot),
         tag,
         attrs,
-        Cow::Owned(styles),
+        StyleList::from_vec(styles),
         None,
         semantics(label),
         children,

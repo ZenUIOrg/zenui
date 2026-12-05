@@ -2,9 +2,8 @@
 
 #![allow(unused_braces)]
 
-use std::borrow::Cow;
-
 use zenui::prelude::*;
+use zenui::style::StyleList;
 use zenui::style::parse_class_literal;
 use zenui_presentation::{
     Appearance, NodeRef, PresentationSnapshot, SnapshotAttr, SnapshotElement, SnapshotNode,
@@ -102,7 +101,7 @@ impl Input {
             node(slot),
             "text-input",
             attrs,
-            Cow::Owned({
+            StyleList::from_vec({
                 let mut styles = classes("");
                 styles.extend(self.styles);
                 styles
@@ -139,7 +138,7 @@ fn page_with_height(child: SnapshotNode, height_value: Option<f32>) -> Vec<Snaps
         node(3),
         "view",
         Vec::new(),
-        Cow::Owned(box_styles),
+        StyleList::from_vec(box_styles),
         None,
         SnapshotSemantics::default(),
         vec![child],
@@ -150,7 +149,7 @@ fn page_with_height(child: SnapshotNode, height_value: Option<f32>) -> Vec<Snaps
         node(1),
         "view",
         Vec::new(),
-        Cow::Owned(page_styles),
+        StyleList::from_vec(page_styles),
         None,
         SnapshotSemantics::default(),
         vec![box_node],

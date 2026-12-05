@@ -1419,8 +1419,8 @@ fn intrinsic_control_type(tag: &str) -> ControlType {
 
 #[cfg(test)]
 mod tests {
-    use std::borrow::Cow;
     use std::collections::{HashMap, HashSet};
+    use zenui_style::StyleList;
 
     use zenui_presentation::{
         NodeId, NodeRef, PresentationKey, SnapshotAction, SnapshotActions, SnapshotAttr,
@@ -1450,7 +1450,7 @@ mod tests {
             NodeId::mint(1, NodeRef::new(0, 1).expect("test node")),
             tag,
             attrs,
-            Cow::Borrowed(&[]),
+            StyleList::empty(),
             None,
             semantics,
             Vec::new(),
@@ -1694,7 +1694,7 @@ mod tests {
             NodeId::mint(1, NodeRef::new(slot, 1).expect("test text element")),
             "text",
             Vec::new(),
-            Cow::Borrowed(&[]),
+            StyleList::empty(),
             None,
             SnapshotSemantics::default(),
             vec![text_node(slot + 1, text)],
@@ -1710,7 +1710,7 @@ mod tests {
             NodeId::mint(1, NodeRef::new(0, 1).expect("test node")),
             tag,
             Vec::new(),
-            Cow::Borrowed(&[]),
+            StyleList::empty(),
             None,
             semantics,
             children,

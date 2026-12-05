@@ -1,0 +1,171 @@
+//! class 声明列表：静态配方零拷贝，运行时组合按需拥有。
+
+use std::borrow::Cow;
+use std::ops::Deref;
+
+use zenui_style::{StyleDeclaration, StyleList};
+
+/// 一个元素的 class 声明列表。
+///
+/// 组件配方是 `&'static` 切片，直接借用；配方与调用方 class 合并时转为拥有。
+/// 列表顺序即声明顺序：同一属性在同一条件下的冲突由场景按“后来者胜”解决，
+/// 因此调用方 class 必须追加在配方之后才能覆盖配方。
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ClassList(Cow<'static, [StyleDeclaration]>);
+
+impl ClassList {
+    /// 空列表；等价于元素没有 class 声明。
+    pub const fn empty() -> Self {
+        Self(Cow::Borrowed(&[]))
+    }
+
+    /// 借用一份静态配方。
+    pub const fn from_static(declarations: &'static [StyleDeclaration]) -> Self {
+        Self(Cow::Borrowed(declarations))
+    }
+
+    /// 拥有一份已组合的列表。
+    pub fn from_vec(declarations: Vec<StyleDeclaration>) -> Self {
+        Self(Cow::Owned(declarations))
+    }
+
+    /// 列表内容。
+    pub fn as_slice(&self) -> &[StyleDeclaration] {
+        &self.0
+    }
+
+    /// 列表是否为空。
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    /// 声明条数。
+    pub fn len(&self) -> usize {
+        self.0.len()
+    }
+
+    /// 追加一条声明；追加后列表转为拥有。
+    pub fn push(&mut self, declaration: StyleDeclaration) {
+        self.0.to_mut().push(declaration);
+    }
+
+    /// 转成存储表示：静态配方继续借用，已组合的列表按 `Arc` 共享。
+    pub fn into_style_list(self) -> StyleList {
+        match self.0 {
+            Cow::Borrowed(declarations) => StyleList::Static(declarations),
+            Cow::Owned(declarations) => StyleList::from_vec(declarations),
+        }
+    }
+}
+
+impl Deref for ClassList {
+    type Target = [StyleDeclaration];
+
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+impl Extend<StyleDeclaration> for ClassList {
+    fn extend<I: IntoIterator<Item = StyleDeclaration>>(&mut self, declarations: I) {
+        self.0.to_mut().extend(declarations);
+    }
+}
+
+impl FromIterator<StyleDeclaration> for ClassList {
+    fn from_iter<I: IntoIterator<Item = StyleDeclaration>>(declarations: I) -> Self {
+        Self(Cow::Owned(declarations.into_iter().collect()))
+    }
+}
+
+impl IntoIterator for ClassList {
+    type Item = StyleDeclaration;
+    type IntoIter = std::vec::IntoIter<StyleDeclaration>;
+
+    fn into_iter(self) -> Self::IntoIter {
+        self.0.into_owned().into_iter()
+    }
+}
+
+impl From<&'static [StyleDeclaration]> for ClassList {
+    fn from(declarations: &'static [StyleDeclaration]) -> Self {
+        Self::from_static(declarations)
+    }
+}
+
+impl<const N: usize> From<&'static [StyleDeclaration; N]> for ClassList {
+    fn from(declarations: &'static [StyleDeclaration; N]) -> Self {
+        Self::from_static(declarations)
+    }
+}
+
+impl From<Vec<StyleDeclaration>> for ClassList {
+    fn from(declarations: Vec<StyleDeclaration>) -> Self {
+        Self::from_vec(declarations)
+    }
+}
+
+impl From<Cow<'static, [StyleDeclaration]>> for ClassList {
+    fn from(declarations: Cow<'static, [StyleDeclaration]>) -> Self {
+        Self(declarations)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use zenui_style::{Condition, Property, StyleValue};
+
+    fn declaration(property: Property) -> StyleDeclaration {
+        StyleDeclaration::new(property, StyleValue::Opacity(50), Condition::Base)
+    }
+
+    #[test]
+    fn a_static_recipe_stays_borrowed_until_declarations_are_appended() {
+        static RECIPE: &[StyleDeclaration] = &[StyleDeclaration::new(
+            Property::Opacity,
+            StyleValue::Opacity(100),
+            Condition::Base,
+        )];
+        let mut list = ClassList::from_static(RECIPE);
+        assert_eq!(list.len(), 1);
+        list.push(declaration(Property::Background));
+        assert_eq!(list.len(), 2);
+        assert_eq!(list.as_slice()[1].property(), Property::Background);
+    }
+
+    #[test]
+    fn appending_keeps_the_recipe_before_the_caller_declarations() {
+        static RECIPE: &[StyleDeclaration] = &[StyleDeclaration::new(
+            Property::Background,
+            StyleValue::Opacity(100),
+            Condition::Base,
+        )];
+        let caller = ClassList::from_vec(vec![declaration(Property::Background)]);
+        let mut merged = ClassList::from_static(RECIPE);
+        merged.extend(caller);
+        assert_eq!(merged.as_slice()[0].value(), StyleValue::Opacity(100));
+        assert_eq!(merged.as_slice()[1].value(), StyleValue::Opacity(50));
+    }
+
+    #[test]
+    fn an_empty_list_stays_borrowed() {
+        assert!(ClassList::empty().is_empty());
+        assert!(matches!(
+            ClassList::empty().into_style_list(),
+            StyleList::Static(_)
+        ));
+    }
+
+    #[test]
+    fn an_owned_list_shares_without_reordering() {
+        let list = ClassList::from_vec(vec![
+            declaration(Property::Background),
+            declaration(Property::TextColor),
+        ]);
+        let shared = list.into_style_list();
+        assert!(matches!(shared, StyleList::Shared(_)));
+        assert_eq!(shared[0].property(), Property::Background);
+        assert_eq!(shared[1].property(), Property::TextColor);
+    }
+}

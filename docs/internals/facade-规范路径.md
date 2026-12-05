@@ -30,14 +30,14 @@ facade 只有七类入口。除 `prelude` 是便利汇总外，每个公开类�
 
 `view!` 与 `component` 默认只生成 facade 路径：
 
-- `::zenui::view::*`：元素与属性构造函数、事件载荷、`MountPlan`、`MountError`。`ref={handle}` 降为 `intrinsic_element_with_ref`/`intrinsic_styled_element_with_ref`（直接构造用 `element_with_ref`），关系属性降为 `semantic_relation`；两者都不生成属性。
+- `::zenui::view::*`：元素与属性构造函数、事件载荷、`ClassList`、`MountPlan`、`MountError`；`class` 属性降为 `ClassList` 表达式（字面量展开成 `ClassList::from_static`）。`ref={handle}` 降为 `intrinsic_element_with_ref`/`intrinsic_styled_element_with_ref`（直接构造用 `element_with_ref`），关系属性降为 `semantic_relation`；两者都不生成属性。
 - `::zenui::style::*`：样式声明、属性、条件、颜色与长度。
 - 根函数 `::zenui::memo`、`::zenui::once`。
 - 根类型 `::zenui::MountError`、`::zenui::MountResult`、`::zenui::MountPlan`。
 
 默认配置下，前三组路径就是规范路径。`MountError`、`MountResult`、`MountPlan` 的规范路径在 `zenui::view`，根上的同名项是宏输出冻结的别名；宏仍同时生成 `::zenui::view::MountPlan`，两处指向同一类型。这三个根别名是当前唯一的重复路径，删除它们需要同时修改宏展开与全部编译失败快照。
 
-宏根可配置：`view!` 在模板前写 `root = <path>;`，`#[component]` 写 `#[component(root = <path>)]`。生成的 `view::*`、`style::*`、`memo`、`once`、`MountError`、`MountResult` 与 `MountPlan` 全部从该根出发；应用省略配置即可。内部 crate 不依赖 facade，使用 `root = ::zenui_runtime;`——runtime 的 crate 根 re-export 同一组契约类型（`view`、`style`、`memo`、`once` 与三个挂载类型），因此不需要 `extern crate … as zenui` 别名。根配置只接受路径；格式错误在展开期报错，快照在 `crates/zenui/tests/compile_fail/`。
+宏根可配置：`view!` 在模板前写 `root = <path>;`，`#[component]` 写 `#[component(root = <path>)]`。`#[component]` 的参数可以标注 `#[optional]`，省略时取 `Default::default()`；参数上的其它属性是展开期错误。生成的 `view::*`、`style::*`、`memo`、`once`、`MountError`、`MountResult` 与 `MountPlan` 全部从该根出发；应用省略配置即可。内部 crate 不依赖 facade，使用 `root = ::zenui_runtime;`——runtime 的 crate 根 re-export 同一组契约类型（`view`、`style`、`memo`、`once` 与三个挂载类型），因此不需要 `extern crate … as zenui` 别名。根配置只接受路径；格式错误在展开期报错，快照在 `crates/zenui/tests/compile_fail/`。
 
 ## prelude
 

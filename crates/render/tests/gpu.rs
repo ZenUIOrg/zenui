@@ -1,8 +1,7 @@
 #![allow(dead_code, unused_braces)]
 
-use std::borrow::Cow;
-
 use zenui::prelude::*;
+use zenui::style::StyleList;
 use zenui::style::theme::Theme;
 use zenui::style::token::{ColorToken, TokenId, TokenValue};
 use zenui::style::{parse_class_literal, px};
@@ -336,7 +335,7 @@ fn overflowing_text_snapshot(class: &str) -> (PresentationSnapshot, NodeId) {
         id,
         "text",
         Vec::new(),
-        Cow::Owned(styles),
+        StyleList::from_vec(styles),
         None,
         SnapshotSemantics::default(),
         vec![SnapshotNode::Text(SnapshotText::new(
@@ -1345,7 +1344,9 @@ fn icon_node(slot: u32, name: &str, classes: &str) -> SnapshotNode {
             "name",
             SnapshotValue::Text(name.to_owned()),
         )],
-        Cow::Owned(zenui::style::parse_class_literal(classes).expect("registered classes")),
+        StyleList::from_vec(
+            zenui::style::parse_class_literal(classes).expect("registered classes"),
+        ),
         None,
         SnapshotSemantics::default(),
         Vec::new(),
@@ -1361,7 +1362,9 @@ fn icon_snapshot(
         NodeId::mint(1, NodeRef::new(1, 1).expect("a nonzero generation")),
         "view",
         Vec::new(),
-        Cow::Owned(zenui::style::parse_class_literal(classes).expect("registered classes")),
+        StyleList::from_vec(
+            zenui::style::parse_class_literal(classes).expect("registered classes"),
+        ),
         None,
         SnapshotSemantics::default(),
         children,
@@ -2114,7 +2117,7 @@ fn color_text_snapshot(text: &str, size: i32) -> (PresentationSnapshot, NodeId) 
         id,
         "text",
         Vec::new(),
-        Cow::Owned(styles),
+        StyleList::from_vec(styles),
         None,
         SnapshotSemantics::default(),
         vec![SnapshotNode::Text(SnapshotText::new(key, text.to_owned()))],
@@ -2123,7 +2126,7 @@ fn color_text_snapshot(text: &str, size: i32) -> (PresentationSnapshot, NodeId) 
         NodeId::mint(1, NodeRef::new(9, 1).expect("a nonzero generation")),
         "view",
         Vec::new(),
-        Cow::Owned(parse_class_literal("").expect("registered classes")),
+        StyleList::from_vec(parse_class_literal("").expect("registered classes")),
         None,
         SnapshotSemantics::default(),
         vec![text_node],

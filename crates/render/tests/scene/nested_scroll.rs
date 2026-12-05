@@ -5,9 +5,8 @@
 
 #![allow(unused_braces)]
 
-use std::borrow::Cow;
-
 use zenui::prelude::*;
+use zenui::style::StyleList;
 use zenui::style::parse_class_literal;
 use zenui_presentation::{
     Appearance, NodeRef, PresentationSnapshot, SnapshotAttr, SnapshotText, SnapshotValue,
@@ -60,7 +59,7 @@ fn element(
         node(slot),
         "view",
         Vec::new(),
-        Cow::Owned(styles),
+        StyleList::from_vec(styles),
         None,
         semantics(label),
         children,
@@ -432,7 +431,7 @@ fn an_intrinsic_overlay_places_its_own_scroll_container_after_measurement() {
                 overlay,
                 "overlay",
                 attrs,
-                Cow::Owned(styles),
+                StyleList::from_vec(styles),
                 None,
                 semantics("overlay"),
                 vec![abs_child(71, 0, 0, 100.0, 400.0)],
@@ -524,7 +523,7 @@ fn an_icon_inside_a_container_shares_the_scrolled_scene_geometry() {
                         "name",
                         SnapshotValue::Text(String::from("check")),
                     )],
-                    Cow::Owned(styles),
+                    StyleList::from_vec(styles),
                     None,
                     semantics("check icon"),
                     Vec::new(),
@@ -796,7 +795,7 @@ fn text_input(
         {
             let mut all = classes("absolute");
             all.extend(styles);
-            Cow::Owned(all)
+            StyleList::from_vec(all)
         },
         Some(TextEditState::new(caret, caret, selection, None, None)),
         semantics(label),

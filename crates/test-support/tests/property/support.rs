@@ -3,8 +3,8 @@
 //! 每个输入面一个模块；本模块只提供它们共用的机械，避免场景构造与复现
 //! 命令在五个目标里各写一份。
 
-use std::borrow::Cow;
 use std::fmt::Display;
+use zenui_style::StyleList;
 
 use zenui_presentation::{
     Appearance, NodeId, NodeRef, PresentationSnapshot, SnapshotAttr, SnapshotElement, SnapshotNode,
@@ -240,7 +240,7 @@ pub fn element(
         node(slot),
         tag,
         attrs,
-        Cow::Owned(declarations),
+        StyleList::from_vec(declarations),
         None,
         SnapshotSemantics::default(),
         children,

@@ -12,13 +12,12 @@
 #![forbid(unsafe_code)]
 #![deny(missing_docs)]
 
-use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::sync::Arc;
 
 use zenui_style::vocabulary::{AttrKey, Role, access_key_character};
-use zenui_style::{Length, StyleDeclaration};
+use zenui_style::{Length, StyleDeclaration, StyleList};
 
 mod editor;
 mod identity;
@@ -879,7 +878,7 @@ pub struct SnapshotElement {
     pub(crate) actions: SnapshotActions,
     pub(crate) tag: &'static str,
     pub(crate) attrs: Box<[SnapshotAttr]>,
-    pub(crate) styles: Cow<'static, [StyleDeclaration]>,
+    pub(crate) styles: StyleList,
     pub(crate) edit: Option<Box<TextEditState>>,
     pub(crate) semantics: Option<Arc<SnapshotRichSemantics>>,
     pub(crate) children: SnapshotChildren,
@@ -908,7 +907,7 @@ pub struct SnapshotElementParts {
     runtime: u32,
     tag: &'static str,
     attrs: Box<[SnapshotAttr]>,
-    styles: Cow<'static, [StyleDeclaration]>,
+    styles: StyleList,
     edit: Option<Box<TextEditState>>,
     semantics: SnapshotSemantics,
 }
@@ -920,7 +919,7 @@ impl SnapshotElementParts {
         id: NodeId,
         tag: &'static str,
         attrs: Vec<SnapshotAttr>,
-        styles: Cow<'static, [StyleDeclaration]>,
+        styles: StyleList,
         edit: Option<TextEditState>,
         semantics: SnapshotSemantics,
     ) -> Self {
@@ -972,7 +971,7 @@ impl SnapshotElement {
         id: NodeId,
         tag: &'static str,
         attrs: Vec<SnapshotAttr>,
-        styles: Cow<'static, [StyleDeclaration]>,
+        styles: StyleList,
         edit: Option<TextEditState>,
         semantics: SnapshotSemantics,
         children: Vec<SnapshotNode>,
@@ -1041,7 +1040,7 @@ impl SnapshotElement {
     /// 类型化样式声明：class 声明保持源码顺序，inline 声明附加在其后，
     /// 由 `origin` 区分。原始 `class` 字符串不会出现在属性或这里。
     pub fn styles(&self) -> &[StyleDeclaration] {
-        &self.styles
+        self.styles.as_slice()
     }
 
     /// `value` 属性的文本值。

@@ -11,6 +11,7 @@
 #![forbid(unsafe_code)]
 #![deny(missing_docs)]
 
+mod class;
 mod error;
 mod event;
 mod gesture;
@@ -19,6 +20,7 @@ mod plan;
 mod pointer;
 mod read;
 
+pub use class::ClassList;
 pub use error::{CreationError, FieldError, MountError, MountResult, Phase, WriteError};
 // 兼容按值 payload 的旧适配器仍在公开路径上，展开它们的 re-export 不计为本
 // crate 内部使用；弃用提示只在调用点出现。

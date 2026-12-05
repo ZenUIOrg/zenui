@@ -6,9 +6,8 @@
 //! `focus-visible:` 条件选择，只在键盘模态下出现；颜色来自主题的
 //! `color.ring` / `color.ring-border`，高对比度因此使用宿主高亮色。
 
-use std::borrow::Cow;
-
 use zenui::prelude::*;
+use zenui::style::StyleList;
 use zenui::style::theme::{HighContrastColors, Theme};
 use zenui::style::token::ColorToken;
 use zenui_presentation::{NodeRef, PresentationSnapshot, SnapshotElement, SnapshotSemantics};
@@ -36,7 +35,7 @@ fn element(
         node(slot),
         tag,
         Vec::new(),
-        Cow::Owned(styles),
+        StyleList::from_vec(styles),
         None,
         SnapshotSemantics::default(),
         children,

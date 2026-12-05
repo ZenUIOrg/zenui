@@ -2,10 +2,9 @@
 
 //! 验收：`image` 叶节点的词汇、布局、fit/对齐、占位、damage 与 UIA。
 
-use std::borrow::Cow;
-
 use zenui::prelude::*;
 use zenui::style::ObjectFit;
+use zenui::style::StyleList;
 use zenui::style::vocabulary::Role;
 use zenui::ui::{Image, ImageOptions, ImageSource};
 use zenui_presentation::{
@@ -41,7 +40,7 @@ fn element(
         node(slot),
         tag,
         attrs,
-        Cow::Owned(styles),
+        StyleList::from_vec(styles),
         None,
         semantics,
         children,

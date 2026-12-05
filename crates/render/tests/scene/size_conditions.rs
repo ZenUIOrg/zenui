@@ -7,9 +7,8 @@
 
 #![allow(unused_braces)]
 
-use std::borrow::Cow;
-
 use zenui::prelude::*;
+use zenui::style::StyleList;
 use zenui::style::parse_class_literal;
 use zenui::style::theme::Theme;
 use zenui::style::token::{BreakpointToken, TokenId, TokenValue};
@@ -52,7 +51,7 @@ fn element(
         node(slot),
         "view",
         Vec::new(),
-        Cow::Owned(styles),
+        StyleList::from_vec(styles),
         None,
         SnapshotSemantics::default(),
         children,
@@ -738,7 +737,7 @@ fn container_conditions_inside_overlays_are_rejected() {
         node(1),
         "overlay",
         Vec::new(),
-        Cow::Owned(classes("container")),
+        StyleList::from_vec(classes("container")),
         None,
         SnapshotSemantics::default(),
         vec![element(2, "@sm:flex-row", Vec::new(), Vec::new())],

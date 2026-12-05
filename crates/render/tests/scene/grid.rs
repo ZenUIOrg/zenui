@@ -6,9 +6,8 @@
 
 #![allow(unused_braces)]
 
-use std::borrow::Cow;
-
 use zenui::prelude::*;
+use zenui::style::StyleList;
 use zenui::style::parse_class_literal;
 use zenui_presentation::{NodeRef, PresentationSnapshot, SnapshotText};
 use zenui_render::{
@@ -54,7 +53,7 @@ fn element(
         node(slot),
         "view",
         Vec::new(),
-        Cow::Owned(styles),
+        StyleList::from_vec(styles),
         None,
         semantics(label),
         children,
@@ -75,7 +74,7 @@ fn text_element(
         node(slot),
         "text",
         Vec::new(),
-        Cow::Owned(styles),
+        StyleList::from_vec(styles),
         None,
         semantics("text"),
         vec![SnapshotNode::Text(SnapshotText::new(

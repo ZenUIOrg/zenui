@@ -1,5 +1,5 @@
-use std::borrow::Cow;
 use std::sync::Arc;
+use zenui_style::StyleList;
 
 use super::{
     Appearance, NodeId, NodeRef, PresentationKey, PresentationSnapshot, SnapshotAction,
@@ -16,7 +16,7 @@ fn element_with_attrs(semantics: SnapshotSemantics, attrs: Vec<SnapshotAttr>) ->
         NodeId::mint(1, NodeRef::new(0, 1).expect("test node")),
         "view",
         attrs,
-        Cow::Borrowed(&[]),
+        StyleList::empty(),
         None,
         semantics,
         Vec::new(),
@@ -31,7 +31,7 @@ fn text_input(value: &str, selection: Option<(usize, usize)>) -> SnapshotElement
             name: "value",
             value: SnapshotValue::Text(value.to_owned()),
         }],
-        Cow::Borrowed(&[]),
+        StyleList::empty(),
         Some(super::TextEditState::new(0, 0, selection, None, None)),
         SnapshotSemantics::default(),
         Vec::new(),
@@ -199,7 +199,7 @@ fn child_sequences_iterate_in_order_and_count_every_node() {
             NodeId::mint(1, NodeRef::new(11, 1).expect("node")),
             "view",
             Vec::new(),
-            Cow::Borrowed(&[]),
+            StyleList::empty(),
             None,
             SnapshotSemantics::default(),
             vec![SnapshotNode::Text(SnapshotText::new(
@@ -212,7 +212,7 @@ fn child_sequences_iterate_in_order_and_count_every_node() {
         NodeId::mint(1, NodeRef::new(13, 1).expect("node")),
         "view",
         Vec::new(),
-        Cow::Borrowed(&[]),
+        StyleList::empty(),
         None,
         SnapshotSemantics::default(),
         children.clone(),
@@ -273,7 +273,7 @@ fn an_element_reuses_its_previous_node_when_payload_and_children_match() {
             name: "role",
             value: SnapshotValue::Text(String::from("main")),
         }],
-        Cow::Borrowed(&[]),
+        StyleList::empty(),
         None,
         SnapshotSemantics::default(),
         vec![text_node(2, "child")],
@@ -285,7 +285,7 @@ fn an_element_reuses_its_previous_node_when_payload_and_children_match() {
             name: "role",
             value: SnapshotValue::Text(String::from("main")),
         }],
-        Cow::Borrowed(&[]),
+        StyleList::empty(),
         None,
         SnapshotSemantics::default(),
     );
@@ -296,7 +296,7 @@ fn an_element_reuses_its_previous_node_when_payload_and_children_match() {
         old.id(),
         "view",
         Vec::new(),
-        Cow::Borrowed(&[]),
+        StyleList::empty(),
         None,
         SnapshotSemantics::default(),
     );

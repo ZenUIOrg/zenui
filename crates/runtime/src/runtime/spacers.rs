@@ -40,7 +40,7 @@ pub(crate) fn ensure_spacers(
                 binding: Some(role),
                 relation_ref: None,
             }],
-            class_styles: &[],
+            class_styles: zenui_view::ClassList::empty(),
             inline_styles: vec![MountedInlineStyle {
                 property: Property::Height,
                 binding: height,

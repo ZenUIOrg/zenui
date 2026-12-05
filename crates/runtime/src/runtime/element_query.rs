@@ -49,12 +49,19 @@ impl State {
         self.nodes.attrs_mut(aux.attrs)
     }
 
-    pub(crate) fn element_class_styles(
-        &self,
-        element: usize,
-    ) -> &'static [zenui_style::StyleDeclaration] {
+    pub(crate) fn element_class_styles(&self, element: usize) -> &[zenui_style::StyleDeclaration] {
         self.nodes
             .class_styles(self.element_aux(element).class_styles)
+    }
+
+    /// 元素 class 声明的存储句柄；快照与 arena 共享同一份列表，不复制内容。
+    pub(crate) fn element_class_styles_list(&self, element: usize) -> zenui_style::StyleList {
+        self.nodes
+            .aux
+            .class_styles
+            .get(self.element_aux(element).class_styles.raw())
+            .cloned()
+            .unwrap_or_default()
     }
 
     pub(crate) fn element_inline_styles(&self, element: usize) -> &[MountedInlineStyle] {

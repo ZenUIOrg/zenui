@@ -8,6 +8,7 @@
 
 mod action;
 mod calendar;
+mod class_merge;
 mod combobox_autocomplete;
 mod command_palette;
 mod data_grid;

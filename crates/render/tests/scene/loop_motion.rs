@@ -3,8 +3,8 @@
 
 #![allow(unused_braces)]
 
-use std::borrow::Cow;
 use std::time::Duration;
+use zenui::style::StyleList;
 
 use zenui::prelude::*;
 use zenui_presentation::{
@@ -43,7 +43,7 @@ fn view(
         node(slot),
         "view",
         Vec::new(),
-        Cow::Owned(styles),
+        StyleList::from_vec(styles),
         None,
         SnapshotSemantics::default(),
         children,
@@ -254,7 +254,7 @@ fn percent_widths_resolve_against_the_containing_block() {
         node(2),
         "view",
         Vec::new(),
-        Cow::Owned(vec![
+        StyleList::from_vec(vec![
             StyleDeclaration::inline(Property::Width, StyleValue::Length(Length::percent(25.0))),
             StyleDeclaration::inline(Property::Height, StyleValue::Length(px(8.0))),
         ]),
