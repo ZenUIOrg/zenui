@@ -1,5 +1,5 @@
 ---
-status: proposed
+status: accepted
 date: 2026-12-01
 ---
 
@@ -14,8 +14,8 @@ date: 2026-12-01
 - 受控/非受控一致：值类组件接受受控 `value` 与 `on_change`，或本地状态加默认值；不混用两套语义。
 - 变体与尺寸是类型化 props（`variant`、`size`、`tone`），映射到 token 化的静态样式组合；不接受运行时 class 字符串。
 - 组合优先：简单组件用 props + children；复合组件用具名 slot 或明确的子组件 API；不引入 VDOM 或隐式重建。
-- 状态 props 统一：`disabled`、`read_only`、`loading`、`invalid`、`required` 具有一致语义；禁用与只读都阻止编辑，但焦点/播报/UIA 行为明确区分。
-- 错误与异步：挂载错误走 `MountResult`；动作错误走 handler outcome；`loading` 不阻塞焦点与语义，长任务有显式取消/代际检查。
+- 状态 props 统一：`disabled`、`read_only`、`loading`、`invalid`、`required` 具有一致语义；禁用与只读都阻止编辑，但焦点/播报/UIA 行为明确区分；`loading` 采用禁用动作与进度/占位的组合，不新增独立的可聚焦 loading 状态。
+- 错误与异步：挂载错误走 `MountResult`；动作错误走 handler outcome；长任务有显式取消/代际检查。
 - 命名与默认值：组件名、事件名、slot 名与 DOM/ARIA 词汇对齐但不伪装成 DOM；默认外观由主题 token 决定，组件不自带不可覆盖的颜色常量。
 - 每个组件附带：键盘矩阵、pointer 行为、UIA 契约、gallery 场景、错误与禁用态示例、文档页。
 

@@ -46,7 +46,7 @@
 | [0042](0042-incremental-presentation-contract.md) | 增量呈现契约：快照结构共享、保留布局与 damage | accepted | 2026-12-01 | - |
 | [0043](0043-node-level-context-menu-runtime.md) | 节点级上下文菜单的运行时契约 | accepted | 2026-12-01 | supersedes [0013](0013-menu-and-tray-host-services.md) |
 | [0044](0044-typed-vocabulary-and-semantics.md) | 类型化词汇与语义：单一 registry、封闭 Role、快照 Semantics | accepted | 2026-12-01 | - |
-| [0045](0045-design-tokens-and-theming.md) | 设计 token、样式词表与主题 | proposed | 2026-12-01 | - |
+| [0045](0045-design-tokens-and-theming.md) | 设计 token、样式词表与主题 | accepted | 2026-12-01 | - |
 | [0046](0046-element-references-and-component-capabilities.md) | ElementRef 与组件能力 | superseded-in-part | 2026-12-01 | 计时能力由 [0063](0063-runtime-deadline-scheduling.md) 取代（已接受）；dismiss 与 set_timer 由 [0065](0065-element-ref-capability-surface.md) 移除（已接受）；dismiss 生命周期由 [0064](0064-overlay-facts-and-lifecycle.md) 取代（已接受） |
 | [0047](0047-unified-pointer-input.md) | 统一指针、悬停、滚轮与笔/触控输入 | accepted | 2026-12-01 | - |
 | [0048](0048-nested-scroll-containers.md) | 嵌套滚动容器与视口虚拟化 | accepted | 2026-12-01 | supersedes [0010](0010-scroll-is-presentation-state.md), [0011](0011-windowed-for-mounting.md) |
@@ -55,13 +55,13 @@
 | [0051](0051-text-editor-model.md) | 文本编辑器模型：多行、内部滚动与输入变体 | accepted | 2026-12-01 | - |
 | [0052](0052-renderer-owned-motion-and-paint-effects.md) | Renderer 拥有的动效、阴影与变换 | accepted | 2026-12-01 | - |
 | [0053](0053-behavior-kernel.md) | 行为内核：显式状态机与命令 | accepted | 2026-12-01 | - |
-| [0054](0054-uia-contract-matrix.md) | UIA 契约矩阵与真实性 | proposed | 2026-12-01 | - |
+| [0054](0054-uia-contract-matrix.md) | UIA 契约矩阵与真实性 | accepted | 2026-12-01 | - |
 | [0055](0055-ui-crate-and-facade.md) | UI crate、facade 与宏根路径 | accepted | 2026-12-01 | supersedes [0032](0032-public-api-tiers.md) |
-| [0056](0056-component-api-conventions.md) | 组件 API 约定 | proposed | 2026-12-01 | - |
+| [0056](0056-component-api-conventions.md) | 组件 API 约定 | accepted | 2026-12-01 | - |
 | [0057](0057-test-architecture-and-budgets.md) | 测试架构、预算与确定性验证 | accepted | 2026-12-01 | - |
-| [0058](0058-direction-rtl-and-locale.md) | 方向、RTL 与 locale 约定 | proposed | 2026-12-01 | - |
+| [0058](0058-direction-rtl-and-locale.md) | 方向、RTL 与 locale 约定 | accepted | 2026-12-01 | - |
 | [0059](0059-image-content-leaf.md) | 2D 图像内容叶与图像管线 | accepted | 2026-12-01 | - |
-| [0060](0060-grid-and-size-conditions.md) | Grid 布局模式与尺寸条件 | proposed | 2026-12-01 | - |
+| [0060](0060-grid-and-size-conditions.md) | Grid 布局模式与尺寸条件 | accepted | 2026-12-01 | - |
 | [0061](0061-color-glyphs-and-emoji-fallback.md) | 彩色字形与 Emoji 回退 | accepted | 2026-12-01 | - |
 | [0062](0062-window-framed-overlays.md) | 窗口框架 overlay 与模态层 | accepted | 2026-12-03 | - |
 | [0063](0063-runtime-deadline-scheduling.md) | 运行时截止调度与注入时钟 | accepted | 2026-12-04 | supersedes [0046](0046-element-references-and-component-capabilities.md) |

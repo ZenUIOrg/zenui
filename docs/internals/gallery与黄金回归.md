@@ -10,7 +10,7 @@
 | --- | --- |
 | actions | `Button` 的 primary/secondary/ghost/destructive 变体与三档尺寸、`IconButton`、`ToggleButton`、`Link`、access key、禁用/loading 与表单提交 |
 | forms | `SearchInput`、`TextField`、`PasswordInput`、`NumberInput`、`Field` 组合、required/invalid/禁用/只读、`Checkbox` 三态、`Switch`、`RadioGroup`、`Textarea` 与提交；`Form` 字段登记、`FilePicker` 静态度量（无宿主 presenter）与 `DropZone` 静态度量（未绑定窗口） |
-| overlays | 锚定 tooltip、打开的 `Dialog` 与从对话框内打开的 `AlertDialog`；模态背景 inert、Tab 陷阱与确认/取消在页面单元测试与组件测试中验证 |
+| overlays | 顶部翻转的无箭头 tooltip、四向带箭头的锚定 tooltip、交互 `HoverCard`、禁用触发器、初始打开的 `Dialog` 与从对话框内打开的 `AlertDialog`；tooltip 与 hover card 初始关闭，悬停或聚焦后按延迟打开；模态背景 inert、Tab 陷阱与确认/取消在页面单元测试与组件测试中验证 |
 | panels | 打开的模态 `Sheet`、左侧非模态 `Drawer` 与 sheet 内打开的 `Popconfirm`；边缘锚定、滑入起始帧、焦点与页面交互在组件与公共测试宿主中验证 |
 | navigation | `Breadcrumb` 的完整与折叠路径、`Tabs`、`Accordion`、`Collapsible`、`DropdownMenu` 与默认打开的 `Popover` |
 | feedback | status/alert 实时区域、四种 `Alert` 变体、`Meter` 阈值测量、`Kbd` 与 `VisuallyHidden`、`ToastHost` 队列（页内按钮入队成功与危险 toast）、确定/不确定 `Progress`、`Spinner`、`Separator`、`Badge`、`Avatar`、`Skeleton` 与空状态 |
@@ -23,7 +23,7 @@
 | high-contrast | 边框、焦点环与对比样本，以及 `Button`/`Checkbox`/`TextField` 的高对比度取值；高对比度单元使用固定样例系统配色 |
 | commands | 打开的命令面板、分组标签、快捷键列、禁用行与最近命令高亮 |
 
-可见 gallery 提供页面导航与 light/dark 外观切换；页面内的按钮、输入、复选框与浮层都可交互。长页面在可见外壳中放进一个 `ScrollView`，全部行都能滚动到达；离屏矩阵直接挂载页面组件，不受外壳滚动影响。可见窗口只用于人工检查，不进入自动门禁。
+可见 gallery 初始停在 `Actions` 页，并提供页面导航与 light/dark 外观切换；页面内的按钮、输入、复选框与浮层都可交互。长页面在可见外壳中放进一个 `ScrollView`，全部行都能滚动到达；离屏矩阵直接挂载页面组件，不受外壳滚动影响。可见窗口只用于人工检查，不进入自动门禁。
 
 ```sh,ignore
 cargo run -p zenui-gallery --locked --bin zenui-gallery

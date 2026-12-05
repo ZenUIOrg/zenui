@@ -1,5 +1,5 @@
 ---
-status: proposed
+status: accepted
 date: 2026-12-01
 ---
 
@@ -12,7 +12,7 @@ date: 2026-12-01
 ## 决策
 
 - `Direction`（LTR/RTL）进入布局环境：row 方向、start/end 对齐、anchor placement、滚动条侧、文本对齐与图标镜像使用同一份方向输入。
-- 方向是窗口/应用环境，不是每个组件的可选参数；组件通过语义与样式消费方向，不自行翻转布局。
+- 方向默认来自窗口/应用环境；组件通过语义与样式消费方向，不自行翻转布局。需要独立呈现或 roving/放置顺序的组件可以显式接受 `direction` 选项，调用方负责让它与环境一致；未声明时使用组件默认方向。
 - 文本 bidi 由 Parley 处理；UI 镜像由场景负责。`start`/`end` 是布局词汇，`left`/`right` 只用于需要物理方向的显式场景。
 - 日期、数字与相对时间使用 locale/format provider：DatePicker、Calendar、NumberInput 通过同一 provider 获取格式与解析；默认行为有明确回退，不静默使用错误区域格式。
 - 方向与 locale 都有 headless 断言：布局矩形、锚点 side、滚动条侧、文本对齐与格式化输出。

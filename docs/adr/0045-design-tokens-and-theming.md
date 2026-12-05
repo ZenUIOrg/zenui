@@ -1,5 +1,5 @@
 ---
-status: proposed
+status: accepted
 date: 2026-12-01
 ---
 
@@ -13,7 +13,7 @@ date: 2026-12-01
 
 - 定义 token 类别：颜色（background、foreground、muted、border、input、primary、destructive、ring、overlay、shadow、success、warning、info）、间距、圆角、字号/字重/行高、阴影、动效时长/曲线与 z 层级。
 - class 词表映射到 token，而不是写死数值；主题提供 token 值。light、dark、高对比度与自定义主题是同一套 token 的不同取值。
-- 扩展类型化样式属性：min/max 宽高、position/inset、align-self、flex-basis、outline、shadow、transform、text-align、line-height、per-side border。
+- 扩展类型化样式属性：min/max 宽高、position/inset、align-self、flex 增长/收缩（`flex-1` 使用零基期）、outline、shadow、transform、text-align、line-height、per-side border。
 - 文本与绘制词汇补齐 truncate/ellipsis、line-clamp、text-decoration、letter-spacing、word-break 与 border style；grid 与尺寸条件由 ADR-0060 固定。
 - 扩展状态条件：open、selected、highlighted、invalid、indeterminate、readonly、placeholder、drag-over。
 - 组件 variant 与 size 是 Rust props，映射到 token 化的静态 class 组合；不解析运行时 class 字符串，不引入 CSS 引擎、selector 或插件系统。
