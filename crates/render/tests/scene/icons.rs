@@ -2,9 +2,8 @@
 
 //! 验收：`icon` 叶节点的词汇、布局、绘制输入、方向、注册表与辅助功能语义。
 
-use std::borrow::Cow;
-
 use zenui::prelude::*;
+use zenui::style::StyleList;
 use zenui::style::theme::Theme;
 use zenui::style::token::ColorToken;
 use zenui::style::vocabulary::Role;
@@ -42,7 +41,7 @@ fn element(
         node(slot),
         tag,
         attrs,
-        Cow::Owned(styles),
+        StyleList::from_vec(styles),
         None,
         semantics,
         children,

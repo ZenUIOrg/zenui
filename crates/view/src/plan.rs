@@ -8,9 +8,9 @@ use zenui_core::model::{
     Store as ModelStore, StoreError, StoreId,
 };
 use zenui_style::vocabulary::{AttrKey, Intrinsic, Role};
-use zenui_style::{Color, Length, Opacity, Property, StyleDeclaration};
+use zenui_style::{Color, Length, Opacity, Property};
 
-use crate::{Event, IntoAttr, IntoText, MountResult, Read};
+use crate::{ClassList, Event, IntoAttr, IntoText, MountResult, Read};
 
 /// `ElementRef` 在视图计划中的来源身份：runtime、槽位与槽位代际。
 ///
@@ -103,7 +103,7 @@ pub struct ElementPlan {
     #[doc(hidden)]
     pub attrs: Vec<Attr>,
     #[doc(hidden)]
-    pub class_styles: &'static [StyleDeclaration],
+    pub class_styles: ClassList,
     #[doc(hidden)]
     pub inline_styles: Vec<InlineStyle>,
     #[doc(hidden)]
@@ -914,7 +914,7 @@ pub fn keyed_attr(name: &'static str, key: AttrKey, value: impl IntoAttr) -> Att
 /// `tag` 是 intrinsic 标签名；直接构造绕过宏的展开期校验，未登记名称的
 /// 类型化身份为 `None`。
 pub fn element(tag: &'static str, attrs: Vec<Attr>, children: Vec<PlanNode>) -> PlanNode {
-    element_at(tag, None, attrs, &[], Vec::new(), children)
+    element_at(tag, None, attrs, ClassList::empty(), Vec::new(), children)
 }
 
 /// 构造带元素引用的 intrinsic 元素。
@@ -932,7 +932,7 @@ pub fn element_with_ref(
         tag,
         Some(element_ref.into_element_ref()),
         attrs,
-        &[],
+        ClassList::empty(),
         Vec::new(),
         children,
     )
@@ -942,11 +942,18 @@ pub fn element_with_ref(
 pub fn styled_element(
     tag: &'static str,
     attrs: Vec<Attr>,
-    class_styles: &'static [StyleDeclaration],
+    class_styles: impl Into<ClassList>,
     inline_styles: Vec<InlineStyle>,
     children: Vec<PlanNode>,
 ) -> PlanNode {
-    element_at(tag, None, attrs, class_styles, inline_styles, children)
+    element_at(
+        tag,
+        None,
+        attrs,
+        class_styles.into(),
+        inline_styles,
+        children,
+    )
 }
 
 /// 带 type-safe 样式与元素引用的元素。
@@ -954,7 +961,7 @@ pub fn styled_element_with_ref(
     tag: &'static str,
     element_ref: impl IntoElementRef,
     attrs: Vec<Attr>,
-    class_styles: &'static [StyleDeclaration],
+    class_styles: impl Into<ClassList>,
     inline_styles: Vec<InlineStyle>,
     children: Vec<PlanNode>,
 ) -> PlanNode {
@@ -962,7 +969,7 @@ pub fn styled_element_with_ref(
         tag,
         Some(element_ref.into_element_ref()),
         attrs,
-        class_styles,
+        class_styles.into(),
         inline_styles,
         children,
     )
@@ -972,7 +979,7 @@ fn element_at(
     tag: &'static str,
     element_ref: Option<ElementRefId>,
     attrs: Vec<Attr>,
-    class_styles: &'static [StyleDeclaration],
+    class_styles: ClassList,
     inline_styles: Vec<InlineStyle>,
     children: Vec<PlanNode>,
 ) -> PlanNode {
@@ -994,7 +1001,14 @@ pub fn intrinsic_element(
     attrs: Vec<Attr>,
     children: Vec<PlanNode>,
 ) -> PlanNode {
-    intrinsic_element_at(intrinsic, None, attrs, &[], Vec::new(), children)
+    intrinsic_element_at(
+        intrinsic,
+        None,
+        attrs,
+        ClassList::empty(),
+        Vec::new(),
+        children,
+    )
 }
 
 /// 宏专用：带词汇登记身份与元素引用的 intrinsic 元素。
@@ -1009,7 +1023,7 @@ pub fn intrinsic_element_with_ref(
         intrinsic,
         Some(element_ref.into_element_ref()),
         attrs,
-        &[],
+        ClassList::empty(),
         Vec::new(),
         children,
     )
@@ -1020,7 +1034,7 @@ pub fn intrinsic_element_with_ref(
 pub fn intrinsic_styled_element(
     intrinsic: Intrinsic,
     attrs: Vec<Attr>,
-    class_styles: &'static [StyleDeclaration],
+    class_styles: impl Into<ClassList>,
     inline_styles: Vec<InlineStyle>,
     children: Vec<PlanNode>,
 ) -> PlanNode {
@@ -1028,7 +1042,7 @@ pub fn intrinsic_styled_element(
         intrinsic,
         None,
         attrs,
-        class_styles,
+        class_styles.into(),
         inline_styles,
         children,
     )
@@ -1040,7 +1054,7 @@ pub fn intrinsic_styled_element_with_ref(
     intrinsic: Intrinsic,
     element_ref: impl IntoElementRef,
     attrs: Vec<Attr>,
-    class_styles: &'static [StyleDeclaration],
+    class_styles: impl Into<ClassList>,
     inline_styles: Vec<InlineStyle>,
     children: Vec<PlanNode>,
 ) -> PlanNode {
@@ -1048,7 +1062,7 @@ pub fn intrinsic_styled_element_with_ref(
         intrinsic,
         Some(element_ref.into_element_ref()),
         attrs,
-        class_styles,
+        class_styles.into(),
         inline_styles,
         children,
     )
@@ -1058,7 +1072,7 @@ fn intrinsic_element_at(
     intrinsic: Intrinsic,
     element_ref: Option<ElementRefId>,
     attrs: Vec<Attr>,
-    class_styles: &'static [StyleDeclaration],
+    class_styles: ClassList,
     inline_styles: Vec<InlineStyle>,
     children: Vec<PlanNode>,
 ) -> PlanNode {

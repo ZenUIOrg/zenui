@@ -4,7 +4,7 @@
 //! `ResolvedPlacement` 与最终元素矩形，并按同样的安全边距公式独立重算可用
 //! 空间；浮层中心必须出现在命中链中，证明放置、裁剪与命中读取同一份矩形。
 
-use std::borrow::Cow;
+use zenui_style::StyleList;
 
 use zenui_presentation::{
     PresentationSnapshot, SnapshotAttr, SnapshotElement, SnapshotNode, SnapshotSemantics,
@@ -216,7 +216,7 @@ fn build_snapshot(case: &Case) -> PresentationSnapshot {
         node(OVERLAY_SLOT),
         "overlay",
         overlay_attrs(case),
-        Cow::Borrowed(&[]),
+        StyleList::empty(),
         None,
         overlay_semantics(case),
         vec![panel],
@@ -795,7 +795,7 @@ fn invalid_placement_attributes_are_explicit_errors() {
             node(OVERLAY_SLOT),
             "overlay",
             attrs,
-            Cow::Borrowed(&[]),
+            StyleList::empty(),
             None,
             SnapshotSemantics::default(),
             vec![boxed(PANEL_SLOT, "", 40.0, 40.0, Vec::new())],
@@ -888,7 +888,7 @@ fn duplicate_node_ids_never_panic() {
             text_attr("anchor-x", "10"),
             text_attr("anchor-y", "10"),
         ],
-        Cow::Borrowed(&[]),
+        StyleList::empty(),
         None,
         SnapshotSemantics::default(),
         vec![boxed(PANEL_SLOT, "", 40.0, 40.0, Vec::new())],
@@ -901,7 +901,7 @@ fn duplicate_node_ids_never_panic() {
             text_attr("anchor-x", "20"),
             text_attr("anchor-y", "20"),
         ],
-        Cow::Borrowed(&[]),
+        StyleList::empty(),
         None,
         SnapshotSemantics::default(),
         vec![boxed(PANEL_SLOT + 1, "", 30.0, 30.0, Vec::new())],

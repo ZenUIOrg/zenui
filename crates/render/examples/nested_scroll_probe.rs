@@ -3,9 +3,8 @@
 //! 运行：`cargo run -p zenui-render --example nested_scroll_probe`。
 //! 场景是手工快照，不需要窗口、GPU 或 runtime。
 
-use std::borrow::Cow;
-
 use zenui::prelude::*;
+use zenui::style::StyleList;
 use zenui::style::parse_class_literal;
 use zenui_presentation::{Appearance, NodeRef, PresentationSnapshot};
 use zenui_render::{Direction, InteractionPaths, Point, Scene, SceneEnv, ScrollOffset, Viewport};
@@ -31,7 +30,7 @@ fn element(
         node(slot),
         "view",
         Vec::new(),
-        Cow::Owned(declarations),
+        StyleList::from_vec(declarations),
         None,
         SnapshotSemantics::default().with_label(label),
         children,

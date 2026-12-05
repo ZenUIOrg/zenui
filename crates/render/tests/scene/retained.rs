@@ -6,7 +6,7 @@
 //! 视觉、解析样式、文本 run、装饰、行带、滚动条与命中测试必须一致。合成
 //! 快照覆盖 delta 边界；运行时夹具覆盖窗口化 `For` 与真实提交管线。
 
-use std::borrow::Cow;
+use zenui::style::StyleList;
 
 use zenui::prelude::*;
 use zenui::style::token::ColorToken;
@@ -29,8 +29,8 @@ fn semantics(label: Option<&str>) -> SnapshotSemantics {
     })
 }
 
-fn declarations(entries: Vec<StyleDeclaration>) -> Cow<'static, [StyleDeclaration]> {
-    Cow::Owned(entries)
+fn declarations(entries: Vec<StyleDeclaration>) -> StyleList {
+    StyleList::from_vec(entries)
 }
 
 fn text_node(slot: u32, value: &str) -> SnapshotNode {

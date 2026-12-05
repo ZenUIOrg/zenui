@@ -4,9 +4,8 @@
 //! 它只读取场景几何，不创建窗口或 GPU 资源；用于人工核对边、翻转、shift、
 //! clamp 与 `ResolvedPlacement` 字段。
 
-use std::borrow::Cow;
-
 use zenui::prelude::*;
+use zenui::style::StyleList;
 use zenui::style::vocabulary::AttrKey;
 use zenui::style::{Property, StyleValue};
 use zenui_presentation::NodeRef;
@@ -41,7 +40,7 @@ fn element(
         node(slot),
         tag,
         attrs,
-        Cow::Owned(styles),
+        StyleList::from_vec(styles),
         None,
         semantics,
         children,

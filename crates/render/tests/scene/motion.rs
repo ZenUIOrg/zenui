@@ -6,8 +6,8 @@
 
 #![allow(unused_braces)]
 
-use std::borrow::Cow;
 use std::time::Duration;
+use zenui::style::StyleList;
 
 use zenui::prelude::*;
 use zenui::style::theme::Theme;
@@ -63,7 +63,7 @@ fn element(
         node(slot),
         tag,
         attrs,
-        Cow::Owned(styles),
+        StyleList::from_vec(styles),
         None,
         semantics(label),
         children,

@@ -570,3 +570,71 @@ fn component_docs_are_moved_to_the_generated_struct() {
     let tokens = expanded.to_string();
     assert!(tokens.contains("A documented probe"), "{tokens}");
 }
+
+#[test]
+fn a_component_class_lowers_to_a_static_class_list() {
+    let expanded = expand(quote! { <Probe class="bg-accent p-2" /> })
+        .expect("a component class literal expands");
+    let tokens = expanded.to_string();
+    assert!(tokens.contains("ClassList :: from_static"), "{tokens}");
+    assert!(tokens.contains(". class ("), "{tokens}");
+}
+
+#[test]
+fn a_component_class_literal_is_validated_and_an_expression_passes_through() {
+    let error = expand(quote! { <Probe class="not-a-token" /> }).unwrap_err();
+    assert!(
+        error.to_string().contains("not-a-token"),
+        "the diagnostic names the bad token: {error}"
+    );
+    let expanded = expand(quote! { <Probe class={classes} /> })
+        .expect("an expression class expands; the type decides whether it is accepted");
+    let tokens = expanded.to_string();
+    assert!(tokens.contains(". class ("), "{tokens}");
+    assert!(tokens.contains("classes"), "{tokens}");
+    assert!(!tokens.contains("ClassList :: from_static"), "{tokens}");
+}
+
+#[test]
+fn a_component_rejects_a_duplicate_class() {
+    let error = expand(quote! { <Probe class="p-2" class="p-4" /> }).unwrap_err();
+    assert_eq!(error.to_string(), "duplicate class attribute");
+}
+
+#[test]
+fn optional_parameters_default_and_required_parameters_still_report_missing_props() {
+    let expanded = expand_component(
+        quote! {},
+        quote! {
+            pub fn Probe(
+                label: String,
+                #[optional] class: ClassList,
+            ) -> MountResult<MountPlan> {
+                view! { <text>{label}</text> }
+            }
+        },
+    )
+    .expect("an optional parameter expands");
+    let tokens = expanded.to_string();
+    assert!(tokens.contains("unwrap_or_default"), "{tokens}");
+    assert!(tokens.contains("missing_prop"), "{tokens}");
+    assert!(
+        !tokens.contains("optional"),
+        "the parameter attribute must not reach the generated signature: {tokens}"
+    );
+}
+
+#[test]
+fn unknown_parameter_attributes_are_rejected() {
+    let error = expand_component(
+        quote! {},
+        quote! {
+            fn Probe(#[bogus] label: String) -> MountResult<MountPlan> { view! {} }
+        },
+    )
+    .unwrap_err();
+    assert!(
+        error.to_string().contains("only the `optional` attribute"),
+        "{error}"
+    );
+}

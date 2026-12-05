@@ -274,8 +274,11 @@ impl NodeArena {
             .expect("element attr handles stay live until the element is retired")
     }
 
-    pub(super) fn class_styles(&self, id: StyleListId) -> &'static [zenui_style::StyleDeclaration] {
-        self.aux.class_styles.get(id.raw()).copied().unwrap_or(&[])
+    pub(super) fn class_styles(&self, id: StyleListId) -> &[zenui_style::StyleDeclaration] {
+        self.aux
+            .class_styles
+            .get(id.raw())
+            .map_or(&[], zenui_style::StyleList::as_slice)
     }
 
     pub(super) fn inline_styles(&self, id: StyleListId) -> &[MountedInlineStyle] {
@@ -341,7 +344,10 @@ impl AuxArenas {
     pub(super) fn reserve(&mut self, seed: AuxSeed) -> AuxHandles {
         AuxHandles {
             attrs: AttrListId::from_raw(self.attrs.reserve(seed.attrs)),
-            class_styles: StyleListId::from_raw(self.class_styles.reserve(seed.class_styles)),
+            class_styles: StyleListId::from_raw(
+                self.class_styles
+                    .reserve(seed.class_styles.into_style_list()),
+            ),
             inline_styles: StyleListId::from_raw(self.inline_styles.reserve(seed.inline_styles)),
             events: EventListId::from_raw(self.events.reserve(seed.events)),
             edit: EditStateId::from_raw(self.edits.reserve(seed.edit)),

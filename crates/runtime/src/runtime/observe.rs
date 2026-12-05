@@ -1196,23 +1196,19 @@ pub(super) fn snapshot_edit(local: &LocalState) -> Option<TextEditState> {
 }
 
 /// 只复制已提交的声明；inline 槽的当前值在刷新时已经算好。
-/// 没有 inline 声明时借用 class 切片，避免每个元素都分配。
-pub(super) fn snapshot_styles(
-    state: &State,
-    element: usize,
-) -> std::borrow::Cow<'static, [zenui_style::StyleDeclaration]> {
-    let class_styles = state.element_class_styles(element);
+/// 没有 inline 声明时与 arena 共享同一份 class 列表，不复制。
+pub(super) fn snapshot_styles(state: &State, element: usize) -> zenui_style::StyleList {
     let inline_styles = state.element_inline_styles(element);
     if inline_styles.is_empty() {
-        return std::borrow::Cow::Borrowed(class_styles);
+        return state.element_class_styles_list(element);
     }
     let table = state.element_binding_table(element);
-    let mut styles = class_styles.to_vec();
+    let mut styles = state.element_class_styles(element).to_vec();
     styles.extend(inline_styles.iter().filter_map(|style| {
         let value = table.and_then(|table| table.inline_style(style.binding))?;
         Some(zenui_style::StyleDeclaration::inline(style.property, value))
     }));
-    std::borrow::Cow::Owned(styles)
+    zenui_style::StyleList::from_vec(styles)
 }
 
 /// 快照元素载荷：数据属性与从同一份已提交值投影出的类型化语义。

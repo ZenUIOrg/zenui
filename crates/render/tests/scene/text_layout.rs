@@ -6,9 +6,8 @@
 
 #![allow(unused_braces)]
 
-use std::borrow::Cow;
-
 use zenui::prelude::*;
+use zenui::style::StyleList;
 use zenui::style::{parse_class_literal, px};
 use zenui_presentation::{
     NodeRef, PresentationSnapshot, SnapshotAttr, SnapshotElement, SnapshotSemantics, SnapshotText,
@@ -51,7 +50,7 @@ fn element(
         node(slot),
         tag,
         Vec::new(),
-        Cow::Owned(styles),
+        StyleList::from_vec(styles),
         None,
         SnapshotSemantics::default(),
         children,
@@ -92,7 +91,7 @@ fn input_element(
             "value",
             SnapshotValue::Text(value.to_owned()),
         )],
-        Cow::Owned({
+        StyleList::from_vec({
             let mut styles = classes(class);
             styles.extend(inline);
             styles
@@ -512,7 +511,7 @@ fn access_element(slot: u32, text_slot: u32, key: &str, value: &str) -> Snapshot
             "access-key",
             SnapshotValue::Text(key.to_owned()),
         )],
-        Cow::Owned(classes("")),
+        StyleList::from_vec(classes("")),
         None,
         SnapshotSemantics::default().with_label(value),
         vec![SnapshotNode::Text(SnapshotText::new(
@@ -615,7 +614,7 @@ fn access_key_underline_requires_a_visible_single_character() {
             "access-key",
             SnapshotValue::Text(String::from("l")),
         )],
-        Cow::Owned(classes("")),
+        StyleList::from_vec(classes("")),
         None,
         SnapshotSemantics::default().with_label("label without text"),
         Vec::new(),

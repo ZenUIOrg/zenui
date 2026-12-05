@@ -4,9 +4,8 @@
 //! 检入的合成夹具。像素结果在 `tests/gpu.rs` 的彩色字形用例中断言；这里
 //! 证明整形、caret/selection、辅助功能偏移与场景缓存完全不因彩色格式改变。
 
-use std::borrow::Cow;
-
 use zenui::prelude::*;
+use zenui::style::StyleList;
 use zenui::style::{parse_class_literal, px};
 use zenui_presentation::{
     NodeRef, PresentationSnapshot, SnapshotAttr, SnapshotElement, SnapshotSemantics, SnapshotText,
@@ -54,7 +53,7 @@ fn text_element(slot: u32, text_slot: u32, value: &str, size: Option<i32>) -> Sn
         node(slot),
         "text",
         Vec::new(),
-        Cow::Owned(styles),
+        StyleList::from_vec(styles),
         None,
         SnapshotSemantics::default(),
         vec![SnapshotNode::Text(SnapshotText::new(
@@ -77,7 +76,7 @@ fn input_element(
             "value",
             SnapshotValue::Text(value.to_owned()),
         )],
-        Cow::Owned(classes("")),
+        StyleList::from_vec(classes("")),
         Some(TextEditState::new(
             caret,
             selection.map_or(caret, |(start, _)| start),

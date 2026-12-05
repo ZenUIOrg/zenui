@@ -6,6 +6,7 @@
 #![allow(dead_code, unused_braces)]
 
 mod anchor_facts;
+mod class_merge;
 mod color_glyphs;
 mod cursor;
 mod damage;

@@ -7,9 +7,8 @@
 //! 顺序，子树保持连续；页面内容层之后是窗口 overlay 层。辅助功能树不读取
 //! 这份顺序，仍按快照先序发布并读取同一份几何。
 
-use std::borrow::Cow;
-
 use zenui::prelude::*;
+use zenui::style::StyleList;
 use zenui::style::theme::Theme;
 use zenui::style::token::{TokenId, TokenValue, ZLayerToken};
 use zenui::style::{Position, parse_class_literal};
@@ -61,7 +60,7 @@ fn element(
         node(slot),
         "view",
         Vec::new(),
-        Cow::Owned(styles),
+        StyleList::from_vec(styles),
         None,
         semantics(label),
         children,
@@ -208,7 +207,7 @@ fn a_state_variant_cannot_change_the_stacking_order() {
             node(2),
             "view",
             Vec::new(),
-            Cow::Owned(vec![
+            StyleList::from_vec(vec![
                 StyleDeclaration::new(
                     Property::Position,
                     StyleValue::Position(Position::Absolute),

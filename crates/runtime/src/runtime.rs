@@ -573,7 +573,7 @@ struct TextData {
 /// 元素挂载时一次性写入辅助 arena 的初始列表。
 struct AuxSeed {
     attrs: Vec<MountedAttr>,
-    class_styles: &'static [zenui_style::StyleDeclaration],
+    class_styles: zenui_view::ClassList,
     inline_styles: Vec<MountedInlineStyle>,
     events: Vec<usize>,
     edit: LocalState,
@@ -582,7 +582,7 @@ struct AuxSeed {
 
 struct AuxArenas {
     attrs: Pool<Vec<MountedAttr>>,
-    class_styles: Pool<&'static [zenui_style::StyleDeclaration]>,
+    class_styles: Pool<zenui_style::StyleList>,
     inline_styles: Pool<Vec<MountedInlineStyle>>,
     events: Pool<Vec<usize>>,
     edits: Pool<LocalState>,

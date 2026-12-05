@@ -6,9 +6,8 @@
 //! damage 必须是画面变化的保守超集，未变化的元素不重建记录，无法证明
 //! 局部差异完整时必须整客户区回退并计入计数。
 
-use std::borrow::Cow;
-
 use zenui::prelude::*;
+use zenui::style::StyleList;
 use zenui_presentation::{NodeRef, PresentationSnapshot};
 use zenui_render::{
     Damage, InteractionPaths, PaintCache, PaintStats, Rect, Scene, SceneCache, SceneEnv, Viewport,
@@ -39,7 +38,7 @@ fn element(
         node(slot),
         tag,
         Vec::new(),
-        Cow::Owned(styles),
+        StyleList::from_vec(styles),
         None,
         SnapshotSemantics::default(),
         children,
@@ -268,7 +267,7 @@ fn a_text_edit_damages_the_old_and_new_editor_box() {
                 "value",
                 SnapshotValue::Text(value.to_owned()),
             )],
-            Cow::Owned(vec![width(200.0)]),
+            StyleList::from_vec(vec![width(200.0)]),
             Some(TextEditState::new(chars, chars, None, None, None)),
             SnapshotSemantics::default().with_label("draft"),
             Vec::new(),
@@ -392,7 +391,7 @@ fn a_caret_blink_damages_only_the_caret() {
             "value",
             SnapshotValue::Text(String::from("hello")),
         )],
-        Cow::Owned(vec![width(200.0)]),
+        StyleList::from_vec(vec![width(200.0)]),
         Some(TextEditState::new(5, 5, None, None, None)),
         SnapshotSemantics::default(),
         Vec::new(),
@@ -452,7 +451,7 @@ fn focus_hover_and_press_damage_the_changed_control() {
         node(2),
         "button",
         Vec::new(),
-        Cow::Owned(vec![width(120.0)]),
+        StyleList::from_vec(vec![width(120.0)]),
         None,
         SnapshotSemantics::default().with_label("go"),
         Vec::new(),
@@ -634,7 +633,7 @@ fn a_checked_visual_change_damages_the_control() {
             node(2),
             "checkbox",
             vec![SnapshotAttr::new("checked", SnapshotValue::Bool(checked))],
-            Cow::Owned(Vec::new()),
+            StyleList::from_vec(Vec::new()),
             None,
             SnapshotSemantics::default().with_label("done"),
             Vec::new(),
@@ -677,7 +676,7 @@ fn selection_and_preedit_changes_damage_the_editor() {
                 "value",
                 SnapshotValue::Text(String::from("hello")),
             )],
-            Cow::Owned(vec![width(200.0)]),
+            StyleList::from_vec(vec![width(200.0)]),
             Some(edit),
             SnapshotSemantics::default(),
             Vec::new(),

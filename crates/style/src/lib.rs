@@ -28,6 +28,7 @@
 
 mod class;
 mod cursor;
+mod list;
 mod motion;
 pub mod theme;
 pub mod token;
@@ -35,6 +36,7 @@ pub mod vocabulary;
 
 pub use class::{ClassError, MAX_GRID_TRACK_COUNT, MAX_LINE_CLAMP, parse_class_literal};
 pub use cursor::Cursor;
+pub use list::StyleList;
 pub use motion::{LoopAnimation, LoopFrame, PaintTransform, Transition};
 
 use crate::token::{ColorToken, LineHeight, RadiusValue, ShadowValue, TokenId};

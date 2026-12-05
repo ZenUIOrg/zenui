@@ -7,7 +7,7 @@
 //! 字段、绘制/命中顺序、辅助功能边界与 damage。放置只读取逻辑几何；
 //! viewport scale 不改变任何断言。
 
-use std::borrow::Cow;
+use zenui::style::StyleList;
 
 use zenui::prelude::*;
 use zenui::style::vocabulary::{AttrKey, PlacementAlign, PlacementSide};
@@ -76,7 +76,7 @@ fn element(
         node(slot),
         tag,
         attrs,
-        Cow::Owned(styles),
+        StyleList::from_vec(styles),
         None,
         semantics(label),
         children,
@@ -124,7 +124,7 @@ fn overlay(
         node(slot),
         "overlay",
         attrs,
-        Cow::Borrowed(&[]),
+        StyleList::empty(),
         None,
         semantics,
         children,
@@ -677,7 +677,7 @@ fn a_window_frame_rejects_anchor_and_side_placement_keys() {
             node(3),
             "overlay",
             vec![text_attr("frame", "window")],
-            Cow::Owned(classes("items-center justify-center")),
+            StyleList::from_vec(classes("items-center justify-center")),
             None,
             semantics,
             vec![panel(4, 10.0, 10.0)],
