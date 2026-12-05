@@ -895,6 +895,8 @@ fn resolve_token(
             TokenValue::Color(color),
         ) => StyleValue::Color(Color::Literal(color)),
         (Property::Shadow, TokenValue::Shadow(shadow)) => StyleValue::Shadow(shadow),
+        (Property::Opacity, TokenValue::Opacity(percent)) => StyleValue::Opacity(percent),
+        (Property::Transform, TokenValue::Transform(transform)) => StyleValue::Transform(transform),
         _ => {
             return Err(SceneError::UnsupportedStyle {
                 node,

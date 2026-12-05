@@ -26,11 +26,12 @@
 use std::fmt;
 
 use crate::LetterSpacing;
+use crate::PaintTransform;
 use crate::token::{
     BorderWidthToken, BreakpointToken, ColorToken, CubicBezier, FontSizeToken, FontWeightToken,
     LetterSpacingToken, LineHeight, LineHeightToken, MotionDurationToken, MotionEasingToken,
-    RadiusToken, RadiusValue, ScrollbarWidthToken, ShadowToken, ShadowValue, SpacingToken,
-    TOKEN_COUNT, TOKENS, TokenId, TokenKind, TokenValue, ZLayerToken,
+    OpacityToken, RadiusToken, RadiusValue, ScrollbarWidthToken, ShadowToken, ShadowValue,
+    SpacingToken, TOKEN_COUNT, TOKENS, TokenId, TokenKind, TokenValue, TransformToken, ZLayerToken,
 };
 
 #[cfg(test)]
@@ -355,6 +356,30 @@ impl Theme {
     pub fn breakpoint(&self, token: BreakpointToken) -> Result<i32, MissingToken> {
         match self.get(TokenId::Breakpoint(token))? {
             TokenValue::Breakpoint(value) => Ok(value),
+            _ => unreachable!("theme values are kind-checked on insert"),
+        }
+    }
+
+    /// 不透明度 token 的百分比（0–100）。
+    ///
+    /// # Errors
+    ///
+    /// 主题没有该 token 的值时返回 [`MissingToken`]。
+    pub fn opacity(&self, token: OpacityToken) -> Result<u8, MissingToken> {
+        match self.get(TokenId::Opacity(token))? {
+            TokenValue::Opacity(value) => Ok(value),
+            _ => unreachable!("theme values are kind-checked on insert"),
+        }
+    }
+
+    /// 绘制变换 token 的定点分量。
+    ///
+    /// # Errors
+    ///
+    /// 主题没有该 token 的值时返回 [`MissingToken`]。
+    pub fn transform(&self, token: TransformToken) -> Result<PaintTransform, MissingToken> {
+        match self.get(TokenId::Transform(token))? {
+            TokenValue::Transform(value) => Ok(value),
             _ => unreachable!("theme values are kind-checked on insert"),
         }
     }

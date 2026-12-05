@@ -5,13 +5,14 @@
 //! [`ColorToken`]）提供同类别的类型化查找与迭代。查找区分大小写，未知名称返回
 //! [`UnknownToken`]，不回退到默认 token 或默认值。
 //!
-//! 登记项带一个基础值：间距、圆角、字体、边框、滚动条宽度、断点、阴影、动效与
-//! z 层级在 light/dark/高对比度之间相同，颜色的基础值是浅色外观。主题按模式
-//! 覆盖颜色，值由 [`Theme`](crate::theme::Theme) 解析；本模块不保存运行时状态。
+//! 登记项带一个基础值：间距、圆角、字体、边框、滚动条宽度、断点、阴影、动效、
+//! z 层级、不透明度与绘制变换在 light/dark/高对比度之间相同，颜色的基础值是
+//! 浅色外观。主题按模式覆盖颜色，值由 [`Theme`](crate::theme::Theme) 解析；
+//! 本模块不保存运行时状态。
 //!
-//! class 解析把间距、圆角、字体、行高、边框宽度与颜色 utility 发射为本模块的
-//! [`TokenId`] 引用，尺寸条件把断点名称发射为断点 token，场景按主题解析。
-//! 渲染调色板尚未读取登记。
+//! class 解析把间距、圆角、字体、行高、边框宽度、不透明度、绘制变换与颜色
+//! utility 发射为本模块的 [`TokenId`] 引用，尺寸条件把断点名称发射为断点
+//! token，场景按主题解析。渲染调色板尚未读取登记。
 //!
 //! ```
 //! use zenui_style::token::{ColorToken, SpacingToken, TokenId};
@@ -26,6 +27,7 @@
 
 mod color;
 mod effects;
+mod paint;
 mod scale;
 
 use std::fmt;
@@ -34,12 +36,13 @@ pub use color::ColorToken;
 pub use effects::{
     CubicBezier, MotionDurationToken, MotionEasingToken, ShadowToken, ShadowValue, ZLayerToken,
 };
+pub use paint::{OpacityToken, TransformToken};
 pub use scale::{
     BorderWidthToken, BreakpointToken, FontSizeToken, FontWeightToken, LetterSpacingToken,
     LineHeight, LineHeightToken, RadiusToken, RadiusValue, ScrollbarWidthToken, SpacingToken,
 };
 
-use crate::LetterSpacing;
+use crate::{LetterSpacing, PaintTransform};
 
 /// 一个 token 的类别；类别决定主题值的形状。
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -72,6 +75,10 @@ pub enum TokenKind {
     ScrollbarWidth,
     /// 尺寸条件断点。
     Breakpoint,
+    /// 元素自身绘制的不透明度。
+    Opacity,
+    /// 绘制变换。
+    Transform,
 }
 
 impl fmt::Display for TokenKind {
@@ -91,6 +98,8 @@ impl fmt::Display for TokenKind {
             Self::ZLayer => "z-layer",
             Self::ScrollbarWidth => "scrollbar-width",
             Self::Breakpoint => "breakpoint",
+            Self::Opacity => "opacity",
+            Self::Transform => "transform",
         };
         formatter.write_str(name)
     }
@@ -130,6 +139,10 @@ pub enum TokenId {
     ScrollbarWidth(ScrollbarWidthToken),
     /// 尺寸条件断点 token。
     Breakpoint(BreakpointToken),
+    /// 不透明度 token。
+    Opacity(OpacityToken),
+    /// 绘制变换 token。
+    Transform(TransformToken),
 }
 
 impl TokenId {
@@ -179,6 +192,8 @@ impl TokenId {
             Self::ZLayer(_) => TokenKind::ZLayer,
             Self::ScrollbarWidth(_) => TokenKind::ScrollbarWidth,
             Self::Breakpoint(_) => TokenKind::Breakpoint,
+            Self::Opacity(_) => TokenKind::Opacity,
+            Self::Transform(_) => TokenKind::Transform,
         }
     }
 
@@ -261,6 +276,10 @@ pub enum TokenValue {
     ScrollbarWidth(i32),
     /// 尺寸条件的断点阈值（逻辑点，最小尺寸）。
     Breakpoint(i32),
+    /// 元素自身绘制的不透明度百分比（0–100）。
+    Opacity(u8),
+    /// 绘制变换的定点分量。
+    Transform(PaintTransform),
 }
 
 impl TokenValue {
@@ -281,6 +300,8 @@ impl TokenValue {
             Self::ZLayer(_) => TokenKind::ZLayer,
             Self::ScrollbarWidth(_) => TokenKind::ScrollbarWidth,
             Self::Breakpoint(_) => TokenKind::Breakpoint,
+            Self::Opacity(_) => TokenKind::Opacity,
+            Self::Transform(_) => TokenKind::Transform,
         }
     }
 }
@@ -754,10 +775,80 @@ pub const TOKENS: &[TokenDescriptor] = &[
         "breakpoint.xl",
         TokenValue::Breakpoint(1280),
     ),
+    TokenDescriptor::new(
+        TokenId::Opacity(OpacityToken::Quarter),
+        "opacity.25",
+        TokenValue::Opacity(25),
+    ),
+    TokenDescriptor::new(
+        TokenId::Opacity(OpacityToken::Half),
+        "opacity.50",
+        TokenValue::Opacity(50),
+    ),
+    TokenDescriptor::new(
+        TokenId::Opacity(OpacityToken::ThreeQuarters),
+        "opacity.75",
+        TokenValue::Opacity(75),
+    ),
+    TokenDescriptor::new(
+        TokenId::Opacity(OpacityToken::Full),
+        "opacity.100",
+        TokenValue::Opacity(100),
+    ),
+    TokenDescriptor::new(
+        TokenId::Transform(TransformToken::TranslateX1),
+        "transform.translate-x.1",
+        TokenValue::Transform(PaintTransform::from_fixed(256, 0, 1_000, 1_000, 0)),
+    ),
+    TokenDescriptor::new(
+        TokenId::Transform(TransformToken::TranslateX2),
+        "transform.translate-x.2",
+        TokenValue::Transform(PaintTransform::from_fixed(512, 0, 1_000, 1_000, 0)),
+    ),
+    TokenDescriptor::new(
+        TokenId::Transform(TransformToken::TranslateY1),
+        "transform.translate-y.1",
+        TokenValue::Transform(PaintTransform::from_fixed(0, 256, 1_000, 1_000, 0)),
+    ),
+    TokenDescriptor::new(
+        TokenId::Transform(TransformToken::TranslateY2),
+        "transform.translate-y.2",
+        TokenValue::Transform(PaintTransform::from_fixed(0, 512, 1_000, 1_000, 0)),
+    ),
+    TokenDescriptor::new(
+        TokenId::Transform(TransformToken::Scale95),
+        "transform.scale.95",
+        TokenValue::Transform(PaintTransform::from_fixed(0, 0, 950, 950, 0)),
+    ),
+    TokenDescriptor::new(
+        TokenId::Transform(TransformToken::Scale100),
+        "transform.scale.100",
+        TokenValue::Transform(PaintTransform::from_fixed(0, 0, 1_000, 1_000, 0)),
+    ),
+    TokenDescriptor::new(
+        TokenId::Transform(TransformToken::Scale105),
+        "transform.scale.105",
+        TokenValue::Transform(PaintTransform::from_fixed(0, 0, 1_050, 1_050, 0)),
+    ),
+    TokenDescriptor::new(
+        TokenId::Transform(TransformToken::Rotate90),
+        "transform.rotate.90",
+        TokenValue::Transform(PaintTransform::from_fixed(0, 0, 1_000, 1_000, 5_760)),
+    ),
+    TokenDescriptor::new(
+        TokenId::Transform(TransformToken::Rotate180),
+        "transform.rotate.180",
+        TokenValue::Transform(PaintTransform::from_fixed(0, 0, 1_000, 1_000, 11_520)),
+    ),
+    TokenDescriptor::new(
+        TokenId::Transform(TransformToken::Rotate270),
+        "transform.rotate.270",
+        TokenValue::Transform(PaintTransform::from_fixed(0, 0, 1_000, 1_000, 17_280)),
+    ),
 ];
 
 /// 登记中的 token 总数；`Theme` 用它确定固定容量。
-pub const TOKEN_COUNT: usize = 87;
+pub const TOKEN_COUNT: usize = 101;
 
 /// 迭代某一类别的登记项；类别枚举的 `tokens` 使用它。
 pub(crate) fn category_tokens(kind: TokenKind) -> impl Iterator<Item = &'static TokenDescriptor> {

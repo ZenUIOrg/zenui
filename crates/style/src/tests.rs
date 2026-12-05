@@ -2,8 +2,9 @@ use super::*;
 use crate::theme::Theme;
 use crate::token::{
     BorderWidthToken, BreakpointToken, FontSizeToken, FontWeightToken, LetterSpacingToken,
-    LineHeightToken, MotionDurationToken, MotionEasingToken, RadiusToken, ScrollbarWidthToken,
-    ShadowToken, SpacingToken, TokenId, TokenKind, TokenValue, ZLayerToken,
+    LineHeightToken, MotionDurationToken, MotionEasingToken, OpacityToken, RadiusToken,
+    ScrollbarWidthToken, ShadowToken, SpacingToken, TokenId, TokenKind, TokenValue, TransformToken,
+    ZLayerToken,
 };
 
 fn declaration(property: Property, value: StyleValue) -> StyleDeclaration {
@@ -29,6 +30,8 @@ fn resolve(value: StyleValue, theme: &Theme) -> StyleValue {
         TokenValue::LetterSpacing(spacing) => StyleValue::LetterSpacing(spacing),
         TokenValue::BorderWidth(points) => StyleValue::Points(points),
         TokenValue::ZLayer(layer) => StyleValue::ZIndex(layer),
+        TokenValue::Opacity(percent) => StyleValue::Opacity(percent),
+        TokenValue::Transform(transform) => StyleValue::Transform(transform),
         other => panic!("class tokens never resolve to {other:?}"),
     }
 }
@@ -107,7 +110,7 @@ fn paint_utilities_map_to_tokens() {
             declaration(Property::BorderLeft, thin),
             token(Property::BorderColor, TokenId::Color(ColorToken::Primary)),
             token(Property::Radius, TokenId::Radius(RadiusToken::Medium)),
-            declaration(Property::Opacity, StyleValue::Opacity(50)),
+            token(Property::Opacity, TokenId::Opacity(OpacityToken::Half)),
         ]
     );
 }
@@ -812,7 +815,11 @@ fn semantic_conditions_select_their_declarations() {
                 StyleValue::Token(TokenId::Color(ColorToken::Primary)),
                 Condition::Checked
             ),
-            StyleDeclaration::new(Property::Opacity, StyleValue::Opacity(75), Condition::Focus),
+            StyleDeclaration::new(
+                Property::Opacity,
+                StyleValue::Token(TokenId::Opacity(OpacityToken::ThreeQuarters)),
+                Condition::Focus,
+            ),
             StyleDeclaration::new(
                 Property::TextColor,
                 StyleValue::Token(TokenId::Color(ColorToken::PrimaryForeground)),
@@ -1089,32 +1096,86 @@ fn loop_animation_utilities_are_base_only_closed_classes() {
 }
 
 #[test]
-fn transform_utilities_map_to_literal_transforms_and_allow_state_variants() {
+fn transform_utilities_map_to_tokens_and_allow_state_variants() {
     let parsed = parse_class_literal(
         "translate-x-1 translate-y-2 scale-95 rotate-90 hover:scale-105 hover:rotate-180",
     )
     .expect("parse");
-    let transform = |transform: PaintTransform, condition: Condition| {
+    let transform = |token: TransformToken, condition: Condition| {
         StyleDeclaration::new(
             Property::Transform,
-            StyleValue::Transform(transform),
+            StyleValue::Token(TokenId::Transform(token)),
             condition,
         )
     };
     assert_eq!(
         parsed,
         vec![
-            transform(PaintTransform::translate(4.0, 0.0), Condition::Base),
-            transform(PaintTransform::translate(0.0, 8.0), Condition::Base),
-            transform(PaintTransform::scale(0.95), Condition::Base),
-            transform(PaintTransform::rotate(90.0), Condition::Base),
-            transform(PaintTransform::scale(1.05), Condition::Hover),
-            transform(PaintTransform::rotate(180.0), Condition::Hover),
+            transform(TransformToken::TranslateX1, Condition::Base),
+            transform(TransformToken::TranslateY2, Condition::Base),
+            transform(TransformToken::Scale95, Condition::Base),
+            transform(TransformToken::Rotate90, Condition::Base),
+            transform(TransformToken::Scale105, Condition::Hover),
+            transform(TransformToken::Rotate180, Condition::Hover),
         ]
     );
     assert!(Property::Transform.is_paint());
+    for (class, expected) in [
+        ("translate-x-1", PaintTransform::translate(4.0, 0.0)),
+        ("translate-y-2", PaintTransform::translate(0.0, 8.0)),
+        ("scale-95", PaintTransform::scale(0.95)),
+        ("rotate-90", PaintTransform::rotate(90.0)),
+    ] {
+        let declaration = parse_class_literal(class).expect("parse").remove(0);
+        assert_eq!(
+            resolve(declaration.value(), &Theme::light()),
+            StyleValue::Transform(expected),
+            "{class} resolves through its transform token"
+        );
+    }
     let unknown = parse_class_literal("translate-z-1").expect_err("unknown transform");
     assert_eq!(unknown[0].message(), "unknown class token");
+}
+
+#[test]
+fn opacity_and_transform_utilities_never_embed_literal_values() {
+    // 守卫封闭档位本身也必须走 token；只拒绝 `[..]` 任意字面量覆盖不到
+    // 这些数值已经写进词表的情况。
+    for (class, expected) in [
+        ("opacity-25", TokenId::Opacity(OpacityToken::Quarter)),
+        ("opacity-50", TokenId::Opacity(OpacityToken::Half)),
+        ("opacity-75", TokenId::Opacity(OpacityToken::ThreeQuarters)),
+        ("opacity-100", TokenId::Opacity(OpacityToken::Full)),
+        (
+            "translate-x-1",
+            TokenId::Transform(TransformToken::TranslateX1),
+        ),
+        (
+            "translate-x-2",
+            TokenId::Transform(TransformToken::TranslateX2),
+        ),
+        (
+            "translate-y-1",
+            TokenId::Transform(TransformToken::TranslateY1),
+        ),
+        (
+            "translate-y-2",
+            TokenId::Transform(TransformToken::TranslateY2),
+        ),
+        ("scale-95", TokenId::Transform(TransformToken::Scale95)),
+        ("scale-100", TokenId::Transform(TransformToken::Scale100)),
+        ("scale-105", TokenId::Transform(TransformToken::Scale105)),
+        ("rotate-90", TokenId::Transform(TransformToken::Rotate90)),
+        ("rotate-180", TokenId::Transform(TransformToken::Rotate180)),
+        ("rotate-270", TokenId::Transform(TransformToken::Rotate270)),
+    ] {
+        let declaration = parse_class_literal(class).expect("parse").remove(0);
+        assert_eq!(
+            declaration.value(),
+            StyleValue::Token(expected),
+            "{class} must reference its token instead of a literal value"
+        );
+    }
 }
 
 #[test]

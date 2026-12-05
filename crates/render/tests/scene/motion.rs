@@ -11,8 +11,10 @@ use std::time::Duration;
 
 use zenui::prelude::*;
 use zenui::style::theme::Theme;
-use zenui::style::token::{ColorToken, CubicBezier, MotionEasingToken, ShadowToken};
-use zenui::style::{Color, Property, StyleDeclaration, StyleValue};
+use zenui::style::token::{
+    ColorToken, CubicBezier, MotionEasingToken, ShadowToken, TokenId, TokenValue, TransformToken,
+};
+use zenui::style::{Color, PaintTransform, Property, StyleDeclaration, StyleValue};
 use zenui_presentation::{
     NodeRef, PresentationSnapshot, SnapshotAttr, SnapshotElement, SnapshotNode, SnapshotSemantics,
     SnapshotValue,
@@ -702,6 +704,44 @@ fn paint_transforms_move_pixels_but_not_geometry_or_hit() {
     );
     let tree = accessibility::build(&translated, &scene, "window", true);
     assert_eq!(tree.node(node(2)).expect("accessible").rect(), baseline);
+}
+
+#[test]
+fn transform_classes_follow_theme_transform_tokens() {
+    let snapshot = snapshot(
+        1,
+        vec![page(vec![view(
+            2,
+            "translate-y-2 bg-accent",
+            100.0,
+            40.0,
+            Vec::new(),
+        )])],
+    );
+    let mut theme = Theme::light();
+    theme
+        .set(
+            TokenId::Transform(TransformToken::TranslateY2),
+            TokenValue::Transform(PaintTransform::translate(0.0, 20.0)),
+        )
+        .expect("a transform value fits a transform token");
+    let scene = Scene::build_with(
+        &snapshot,
+        viewport(),
+        &SceneEnv::default().with_theme(theme),
+        &InteractionPaths::default(),
+    )
+    .expect("themed transform scene");
+    let element = scene.node(node(2)).expect("element");
+    assert!(
+        (element.resolved_style().transform().translate_y() - 20.0).abs() < 0.01,
+        "the class reads the overridden transform token"
+    );
+    assert_eq!(
+        element.rect().height,
+        40.0,
+        "a transform token never changes layout"
+    );
 }
 
 #[test]

@@ -6,14 +6,14 @@
 
 use crate::token::{
     BorderWidthToken, ColorToken, FontSizeToken, FontWeightToken, LetterSpacingToken,
-    LineHeightToken, MotionDurationToken, MotionEasingToken, RadiusToken, ScrollbarWidthToken,
-    ShadowToken, SpacingToken, TokenId, ZLayerToken,
+    LineHeightToken, MotionDurationToken, MotionEasingToken, OpacityToken, RadiusToken,
+    ScrollbarWidthToken, ShadowToken, SpacingToken, TokenId, TransformToken, ZLayerToken,
 };
 use crate::{
     AlignSelf, AspectRatio, BorderStyle, Breakpoint, Condition, ContainerType, Cursor, Display,
     GridAutoFlow, GridSpan, GridTemplate, GridTrack, ImageAlignX, ImageAlignY, LoopAnimation,
-    ObjectFit, Overflow, OverflowWrap, PaintTransform, Position, Property, StyleDeclaration,
-    StyleValue, TextAlign, TextDecoration, TextOverflow, TextWrapMode, Transition, WordBreak,
+    ObjectFit, Overflow, OverflowWrap, Position, Property, StyleDeclaration, StyleValue, TextAlign,
+    TextDecoration, TextOverflow, TextWrapMode, Transition, WordBreak,
 };
 
 /// 一个无法解析的 class token。`offset` 是 token 在字面量中的字符偏移。
@@ -414,10 +414,26 @@ fn parse_token(token: &str) -> Result<Vec<StyleDeclaration>, &'static str> {
         "tracking-tight" => push_tracking(&mut push, LetterSpacingToken::Tight),
         "tracking-normal" => push_tracking(&mut push, LetterSpacingToken::Normal),
         "tracking-wide" => push_tracking(&mut push, LetterSpacingToken::Wide),
-        "opacity-25" => push(Property::Opacity, StyleValue::Opacity(25)),
-        "opacity-50" => push(Property::Opacity, StyleValue::Opacity(50)),
-        "opacity-75" => push(Property::Opacity, StyleValue::Opacity(75)),
-        "opacity-100" => push(Property::Opacity, StyleValue::Opacity(100)),
+        "opacity-25" => push_token(
+            &mut push,
+            Property::Opacity,
+            TokenId::Opacity(OpacityToken::Quarter),
+        ),
+        "opacity-50" => push_token(
+            &mut push,
+            Property::Opacity,
+            TokenId::Opacity(OpacityToken::Half),
+        ),
+        "opacity-75" => push_token(
+            &mut push,
+            Property::Opacity,
+            TokenId::Opacity(OpacityToken::ThreeQuarters),
+        ),
+        "opacity-100" => push_token(
+            &mut push,
+            Property::Opacity,
+            TokenId::Opacity(OpacityToken::Full),
+        ),
         "shadow-none" => push_shadow(&mut push, ShadowToken::None),
         "shadow-sm" => push_shadow(&mut push, ShadowToken::Small),
         "shadow-md" => push_shadow(&mut push, ShadowToken::Medium),
@@ -455,16 +471,16 @@ fn parse_token(token: &str) -> Result<Vec<StyleDeclaration>, &'static str> {
             Property::Animation,
             StyleValue::Animation(LoopAnimation::Pulse),
         ),
-        "translate-x-1" => push(Property::Transform, transform_translate(4.0, 0.0)),
-        "translate-x-2" => push(Property::Transform, transform_translate(8.0, 0.0)),
-        "translate-y-1" => push(Property::Transform, transform_translate(0.0, 4.0)),
-        "translate-y-2" => push(Property::Transform, transform_translate(0.0, 8.0)),
-        "scale-95" => push(Property::Transform, transform_scale(0.95)),
-        "scale-100" => push(Property::Transform, transform_scale(1.0)),
-        "scale-105" => push(Property::Transform, transform_scale(1.05)),
-        "rotate-90" => push(Property::Transform, transform_rotate(90.0)),
-        "rotate-180" => push(Property::Transform, transform_rotate(180.0)),
-        "rotate-270" => push(Property::Transform, transform_rotate(270.0)),
+        "translate-x-1" => push_transform(&mut push, TransformToken::TranslateX1),
+        "translate-x-2" => push_transform(&mut push, TransformToken::TranslateX2),
+        "translate-y-1" => push_transform(&mut push, TransformToken::TranslateY1),
+        "translate-y-2" => push_transform(&mut push, TransformToken::TranslateY2),
+        "scale-95" => push_transform(&mut push, TransformToken::Scale95),
+        "scale-100" => push_transform(&mut push, TransformToken::Scale100),
+        "scale-105" => push_transform(&mut push, TransformToken::Scale105),
+        "rotate-90" => push_transform(&mut push, TransformToken::Rotate90),
+        "rotate-180" => push_transform(&mut push, TransformToken::Rotate180),
+        "rotate-270" => push_transform(&mut push, TransformToken::Rotate270),
         _ => {
             if let Some(cursor) = Cursor::from_class_token(token) {
                 push(Property::Cursor, StyleValue::Cursor(cursor));
@@ -635,16 +651,8 @@ fn push_shadow(push: &mut impl FnMut(Property, StyleValue), token: ShadowToken) 
     push_token(push, Property::Shadow, TokenId::Shadow(token));
 }
 
-fn transform_translate(x: f32, y: f32) -> StyleValue {
-    StyleValue::Transform(PaintTransform::translate(x, y))
-}
-
-fn transform_scale(factor: f32) -> StyleValue {
-    StyleValue::Transform(PaintTransform::scale(factor))
-}
-
-fn transform_rotate(degrees: f32) -> StyleValue {
-    StyleValue::Transform(PaintTransform::rotate(degrees))
+fn push_transform(push: &mut impl FnMut(Property, StyleValue), token: TransformToken) {
+    push_token(push, Property::Transform, TokenId::Transform(token));
 }
 
 fn push_leading(push: &mut impl FnMut(Property, StyleValue), token: LineHeightToken) {

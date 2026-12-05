@@ -1,8 +1,9 @@
 use super::*;
+use crate::PaintTransform;
 use crate::token::{
     ColorToken, CubicBezier, FontSizeToken, FontWeightToken, LineHeightToken, MotionDurationToken,
-    MotionEasingToken, RadiusToken, RadiusValue, ShadowToken, ShadowValue, SpacingToken, TOKENS,
-    TokenId, TokenKind, TokenValue, ZLayerToken,
+    MotionEasingToken, OpacityToken, RadiusToken, RadiusValue, ShadowToken, ShadowValue,
+    SpacingToken, TOKENS, TokenId, TokenKind, TokenValue, TransformToken, ZLayerToken,
 };
 
 /// 一组可区分的系统颜色样本。
@@ -248,6 +249,11 @@ fn typed_accessors_return_the_theme_values() {
         Ok(CubicBezier::new(400, 0, 200, 1000))
     );
     assert_eq!(theme.z_layer(ZLayerToken::Modal), Ok(40));
+    assert_eq!(theme.opacity(OpacityToken::Half), Ok(50));
+    assert_eq!(
+        theme.transform(TransformToken::TranslateY2),
+        Ok(PaintTransform::translate(0.0, 8.0))
+    );
 
     let custom = Theme::high_contrast(HC);
     assert_eq!(
