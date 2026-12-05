@@ -1,0 +1,124 @@
+﻿[12:55:36.327] sysinfo: os=Microsoft Windows NT 6.2.9200.0 machine=DESKTOP-4VAQLS2
+[12:55:36.329] monitor[0] rect=(0,0)-(2560,1600) work=(0,0)-(2560,1528) primary=True dpi=144x144 rc=0
+[12:55:36.332] virtual screen: x=0 y=0 w=2560 h=1600
+[12:55:36.333] dpiget: path[0] adapter=72568:0 sourceId=0 targetId=4357 rc=0 min=-4 cur=-2 max=2
+[12:55:36.334] hcstate: ok=True flags=0xFE on=False scheme='高对比黑色'
+[12:55:36.335] syscolor: COLOR_WINDOW=(255,255,255) COLOR_WINDOWTEXT=(0,0,0) COLOR_WINDOWFRAME=(100,100,100) COLOR_BTNFACE=(240,240,240) COLOR_BTNTEXT=(0,0,0) COLOR_BTNHILIGHT=(255,255,255) COLOR_BTNSHADOW=(160,160,160) COLOR_GRAYTEXT=(109,109,109) COLOR_HIGHLIGHT=(0,120,212) COLOR_HIGHLIGHTTEXT=(255,255,255)
+[12:55:36.336] monitor[0] rect=(0,0)-(2560,1600) work=(0,0)-(2560,1528) primary=True dpi=144x144 rc=0
+[12:55:36.336] virtual screen: x=0 y=0 w=2560 h=1600
+[12:55:36.336] dpiget: path[0] adapter=72568:0 sourceId=0 targetId=4357 rc=0 min=-4 cur=-2 max=2
+[12:55:36.336] hcstate: ok=True flags=0xFE on=False scheme='高对比黑色'
+[12:55:36.336] syscolor: COLOR_WINDOW=(255,255,255) COLOR_WINDOWTEXT=(0,0,0) COLOR_WINDOWFRAME=(100,100,100) COLOR_BTNFACE=(240,240,240) COLOR_BTNTEXT=(0,0,0) COLOR_BTNHILIGHT=(255,255,255) COLOR_BTNSHADOW=(160,160,160) COLOR_GRAYTEXT=(109,109,109) COLOR_HIGHLIGHT=(0,120,212) COLOR_HIGHLIGHTTEXT=(255,255,255)
+[12:55:36.353] launch: pid=34876 exe=E:\code\mine\zenui\target\debug\zenui-gallery.exe args=
+[12:55:36.976] launch: candidate hwnd=0xF60308 class='ZenUIHostWindow' title='ZenUI Gallery'
+[12:55:36.976] launch: hwnd=0xF60308 title='ZenUI Gallery'
+[12:55:36.977] rect: window=(228,228)-(1930,1454) size=1702x1226 client=1680x1170 clientOrigin=(239,273) dpi=144 scale=1.5
+[12:55:38.784] move: to (0,0) ok=True
+[12:55:38.986] rect: window=(0,0)-(1702,1226) size=1702x1226 client=1680x1170 clientOrigin=(11,45) dpi=144 scale=1.5
+[12:55:38.986] rect: window=(0,0)-(1702,1226) size=1702x1226 client=1680x1170 clientOrigin=(11,45) dpi=144 scale=1.5
+[12:55:39.055] click: 'Themes page' at (167,781) rect=(35,754,264,54)
+[12:55:39.130] clickxy: (167,781)
+[12:55:40.310] shot[window]: E:\zenui-693\out\hc\hc-01-themes-light.png at (0,0) 1702x1226
+[12:55:40.330] pixel[themes-background-light]: (365,319) = (244,244,245,255)
+[12:55:40.338] pixel[themes-surface-light]: (572,319) = (255,255,255,255)
+[12:55:40.346] pixel[themes-foreground-light]: (779,319) = (24,24,27,255)
+[12:55:40.355] pixel[themes-muted-light]: (986,319) = (228,228,231,255)
+[12:55:40.366] pixel[themes-border-light]: (779,361) = (161,161,170,255)
+[12:55:40.372] pixel[themes-primary-light]: (1193,361) = (37,99,235,255)
+[12:55:40.376] pixel[themes-destructive-light]: (779,403) = (220,38,38,255)
+[12:55:40.380] pixel[themes-ring-light]: (1400,403) = (37,99,235,255)
+[12:55:40.387] pixel[themes-success-light]: (986,445) = (22,163,74,255)
+[12:55:40.390] click: 'High contrast page' at (167,982) rect=(35,955,264,55)
+[12:55:40.455] clickxy: (167,982)
+[12:55:41.611] shot[window]: E:\zenui-693\out\hc\hc-02-controls-light.png at (0,0) 1702x1226
+[12:55:41.618] pixel[control-primary-light]: (1211,339) = (37,99,235,255)
+[12:55:41.622] pixel[control-secondary-light]: (1397,339) = (228,228,231,255)
+[12:55:41.626] pixel[control-checkbox-light]: (1211,427) = (255,255,255,255)
+[12:55:41.633] pixel[control-input-light]: (1424,406) = (255,255,255,255)
+[12:55:42.051] hcon: scheme='C:\Windows\Resources\Ease of Access Themes\hcblack.theme' ok=True
+[12:55:43.255] hcstate: ok=True flags=0xFF on=True scheme='高对比黑色'
+[12:55:43.255] syscolor: COLOR_WINDOW=(32,32,32) COLOR_WINDOWTEXT=(255,255,255) COLOR_WINDOWFRAME=(255,255,255) COLOR_BTNFACE=(32,32,32) COLOR_BTNTEXT=(255,255,255) COLOR_BTNHILIGHT=(192,192,192) COLOR_BTNSHADOW=(128,128,128) COLOR_GRAYTEXT=(166,166,166) COLOR_HIGHLIGHT=(142,227,240) COLOR_HIGHLIGHTTEXT=(38,59,80)
+[12:55:44.766] hcstate: ok=True flags=0xFF on=True scheme='高对比黑色'
+[12:55:44.766] syscolor: COLOR_WINDOW=(32,32,32) COLOR_WINDOWTEXT=(255,255,255) COLOR_WINDOWFRAME=(255,255,255) COLOR_BTNFACE=(32,32,32) COLOR_BTNTEXT=(255,255,255) COLOR_BTNHILIGHT=(192,192,192) COLOR_BTNSHADOW=(128,128,128) COLOR_GRAYTEXT=(166,166,166) COLOR_HIGHLIGHT=(142,227,240) COLOR_HIGHLIGHTTEXT=(38,59,80)
+[12:55:44.816] shot[window]: E:\zenui-693\out\hc\hc-03-controls-hc.png at (0,0) 1702x1226
+[12:55:44.821] pixel[control-primary-hc]: (1211,339) = (142,227,240,255)
+[12:55:44.825] pixel[control-secondary-hc]: (1397,339) = (32,32,32,255)
+[12:55:44.830] pixel[control-checkbox-hc]: (1211,427) = (32,32,32,255)
+[12:55:44.834] pixel[control-input-hc]: (1424,406) = (32,32,32,255)
+[12:55:44.836] click: 'Themes page' at (167,781) rect=(35,754,264,54)
+[12:55:44.909] clickxy: (167,781)
+[12:55:46.070] shot[window]: E:\zenui-693\out\hc\hc-04-themes-hc.png at (0,0) 1702x1226
+[12:55:46.076] pixel[themes-background-hc]: (365,319) = (32,32,32,255)
+[12:55:46.080] pixel[themes-surface-hc]: (572,319) = (32,32,32,255)
+[12:55:46.084] pixel[themes-foreground-hc]: (779,319) = (255,255,255,255)
+[12:55:46.088] pixel[themes-muted-hc]: (986,319) = (32,32,32,255)
+[12:55:46.092] pixel[themes-border-hc]: (779,361) = (255,255,255,255)
+[12:55:46.097] pixel[themes-primary-hc]: (1193,361) = (142,227,240,255)
+[12:55:46.101] pixel[themes-destructive-hc]: (779,403) = (142,227,240,255)
+[12:55:46.106] pixel[themes-ring-hc]: (1400,403) = (142,227,240,255)
+[12:55:46.110] pixel[themes-success-hc]: (986,445) = (142,227,240,255)
+[12:55:46.804] hcoff: ok=True
+[12:55:48.009] hcstate: ok=True flags=0xFE on=False scheme='高对比黑色'
+[12:55:48.009] syscolor: COLOR_WINDOW=(255,255,255) COLOR_WINDOWTEXT=(0,0,0) COLOR_WINDOWFRAME=(100,100,100) COLOR_BTNFACE=(240,240,240) COLOR_BTNTEXT=(0,0,0) COLOR_BTNHILIGHT=(255,255,255) COLOR_BTNSHADOW=(160,160,160) COLOR_GRAYTEXT=(109,109,109) COLOR_HIGHLIGHT=(0,120,212) COLOR_HIGHLIGHTTEXT=(255,255,255)
+[12:55:49.517] hcstate: ok=True flags=0xFE on=False scheme='高对比黑色'
+[12:55:49.517] syscolor: COLOR_WINDOW=(255,255,255) COLOR_WINDOWTEXT=(0,0,0) COLOR_WINDOWFRAME=(100,100,100) COLOR_BTNFACE=(240,240,240) COLOR_BTNTEXT=(0,0,0) COLOR_BTNHILIGHT=(255,255,255) COLOR_BTNSHADOW=(160,160,160) COLOR_GRAYTEXT=(109,109,109) COLOR_HIGHLIGHT=(0,120,212) COLOR_HIGHLIGHTTEXT=(255,255,255)
+[12:55:49.572] shot[window]: E:\zenui-693\out\hc\hc-05-themes-restored.png at (0,0) 1702x1226
+[12:55:49.580] pixel[themes-background-restored]: (365,319) = (244,244,245,255)
+[12:55:49.588] pixel[themes-surface-restored]: (572,319) = (255,255,255,255)
+[12:55:49.597] pixel[themes-foreground-restored]: (779,319) = (24,24,27,255)
+[12:55:49.605] pixel[themes-primary-restored]: (1193,361) = (37,99,235,255)
+[12:55:49.609] click: 'High contrast page' at (167,982) rect=(35,955,264,55)
+[12:55:49.675] clickxy: (167,982)
+[12:55:50.843] shot[window]: E:\zenui-693\out\hc\hc-06-controls-restored.png at (0,0) 1702x1226
+[12:55:50.851] pixel[control-primary-restored]: (1211,339) = (37,99,235,255)
+[12:55:50.855] pixel[control-secondary-restored]: (1397,339) = (228,228,231,255)
+[12:55:50.970] close: process exited
+[12:55:51.611] launch: pid=17856 exe=E:\code\mine\zenui\target\debug\examples\acceptance_literal_probe.exe args=
+[12:55:52.387] launch: candidate hwnd=0x38807B6 class='ZenUIHostWindow' title='ZenUI Literal Probe'
+[12:55:52.387] launch: hwnd=0x38807B6 title='ZenUI Literal Probe'
+[12:55:52.389] rect: window=(342,342)-(1444,1088) size=1102x746 client=1080x690 clientOrigin=(353,387) dpi=144 scale=1.5
+[12:55:54.198] move: to (0,0) ok=True
+[12:55:54.401] rect: window=(0,0)-(1102,746) size=1102x746 client=1080x690 clientOrigin=(11,45) dpi=144 scale=1.5
+[12:55:54.403] rect: window=(0,0)-(1102,746) size=1102x746 client=1080x690 clientOrigin=(11,45) dpi=144 scale=1.5
+[12:55:54.428] shot[window]: E:\zenui-693\out\hc\hc-07-probe-light.png at (0,0) 1102x746
+[12:55:54.447] pixel[probe-token-light]: (53,151) = (255,255,255,255)
+[12:55:54.450] pixel[probe-literal-blue-light]: (221,151) = (37,99,235,255)
+[12:55:54.455] pixel[probe-literal-amber-light]: (365,151) = (245,158,11,255)
+[12:55:54.458] pixel[probe-accent-light]: (53,421) = (37,99,235,255)
+[12:55:54.468] pixel[probe-control-light]: (53,505) = (228,228,231,255)
+[12:55:54.476] pixel[probe-button-primary-light]: (55,237) = (37,99,235,255)
+[12:55:54.484] pixel[probe-button-secondary-light]: (235,237) = (228,228,231,255)
+[12:55:54.999] hcon: scheme='C:\Windows\Resources\Ease of Access Themes\hcblack.theme' ok=True
+[12:55:56.210] hcstate: ok=True flags=0xFF on=True scheme='高对比黑色'
+[12:55:56.210] syscolor: COLOR_WINDOW=(32,32,32) COLOR_WINDOWTEXT=(255,255,255) COLOR_WINDOWFRAME=(255,255,255) COLOR_BTNFACE=(32,32,32) COLOR_BTNTEXT=(255,255,255) COLOR_BTNHILIGHT=(192,192,192) COLOR_BTNSHADOW=(128,128,128) COLOR_GRAYTEXT=(166,166,166) COLOR_HIGHLIGHT=(142,227,240) COLOR_HIGHLIGHTTEXT=(38,59,80)
+[12:55:57.713] hcstate: ok=True flags=0xFF on=True scheme='高对比黑色'
+[12:55:57.714] syscolor: COLOR_WINDOW=(32,32,32) COLOR_WINDOWTEXT=(255,255,255) COLOR_WINDOWFRAME=(255,255,255) COLOR_BTNFACE=(32,32,32) COLOR_BTNTEXT=(255,255,255) COLOR_BTNHILIGHT=(192,192,192) COLOR_BTNSHADOW=(128,128,128) COLOR_GRAYTEXT=(166,166,166) COLOR_HIGHLIGHT=(142,227,240) COLOR_HIGHLIGHTTEXT=(38,59,80)
+[12:55:57.730] shot[window]: E:\zenui-693\out\hc\hc-08-probe-hc.png at (0,0) 1102x746
+[12:55:57.734] pixel[probe-token-hc]: (53,151) = (32,32,32,255)
+[12:55:57.739] pixel[probe-literal-blue-hc]: (221,151) = (37,99,235,255)
+[12:55:57.743] pixel[probe-literal-amber-hc]: (365,151) = (245,158,11,255)
+[12:55:57.747] pixel[probe-accent-hc]: (53,421) = (142,227,240,255)
+[12:55:57.751] pixel[probe-control-hc]: (53,505) = (32,32,32,255)
+[12:55:57.755] pixel[probe-button-primary-hc]: (55,237) = (142,227,240,255)
+[12:55:57.759] pixel[probe-button-secondary-hc]: (235,237) = (32,32,32,255)
+[12:55:58.459] hcoff: ok=True
+[12:55:59.661] hcstate: ok=True flags=0xFE on=False scheme='高对比黑色'
+[12:55:59.661] syscolor: COLOR_WINDOW=(255,255,255) COLOR_WINDOWTEXT=(0,0,0) COLOR_WINDOWFRAME=(100,100,100) COLOR_BTNFACE=(240,240,240) COLOR_BTNTEXT=(0,0,0) COLOR_BTNHILIGHT=(255,255,255) COLOR_BTNSHADOW=(160,160,160) COLOR_GRAYTEXT=(109,109,109) COLOR_HIGHLIGHT=(0,120,212) COLOR_HIGHLIGHTTEXT=(255,255,255)
+[12:56:01.166] hcstate: ok=True flags=0xFE on=False scheme='高对比黑色'
+[12:56:01.166] syscolor: COLOR_WINDOW=(255,255,255) COLOR_WINDOWTEXT=(0,0,0) COLOR_WINDOWFRAME=(100,100,100) COLOR_BTNFACE=(240,240,240) COLOR_BTNTEXT=(0,0,0) COLOR_BTNHILIGHT=(255,255,255) COLOR_BTNSHADOW=(160,160,160) COLOR_GRAYTEXT=(109,109,109) COLOR_HIGHLIGHT=(0,120,212) COLOR_HIGHLIGHTTEXT=(255,255,255)
+[12:56:01.185] shot[window]: E:\zenui-693\out\hc\hc-09-probe-restored.png at (0,0) 1102x746
+[12:56:01.192] pixel[probe-token-restored]: (53,151) = (255,255,255,255)
+[12:56:01.196] pixel[probe-literal-blue-restored]: (221,151) = (37,99,235,255)
+[12:56:01.200] pixel[probe-literal-amber-restored]: (365,151) = (245,158,11,255)
+[12:56:01.205] pixel[probe-accent-restored]: (53,421) = (37,99,235,255)
+[12:56:01.209] pixel[probe-control-restored]: (53,505) = (228,228,231,255)
+[12:56:01.320] close: process exited
+[12:56:01.999] hcraw: flags=0x0 scheme='' ok=True
+[12:56:03.208] hcstate: ok=True flags=0x0 on=False scheme='高对比黑色'
+[12:56:03.208] syscolor: COLOR_WINDOW=(255,255,255) COLOR_WINDOWTEXT=(0,0,0) COLOR_WINDOWFRAME=(100,100,100) COLOR_BTNFACE=(240,240,240) COLOR_BTNTEXT=(0,0,0) COLOR_BTNHILIGHT=(255,255,255) COLOR_BTNSHADOW=(160,160,160) COLOR_GRAYTEXT=(109,109,109) COLOR_HIGHLIGHT=(0,120,212) COLOR_HIGHLIGHTTEXT=(255,255,255)
+[12:56:03.208] hcstate: ok=True flags=0x0 on=False scheme='高对比黑色'
+[12:56:03.209] syscolor: COLOR_WINDOW=(255,255,255) COLOR_WINDOWTEXT=(0,0,0) COLOR_WINDOWFRAME=(100,100,100) COLOR_BTNFACE=(240,240,240) COLOR_BTNTEXT=(0,0,0) COLOR_BTNHILIGHT=(255,255,255) COLOR_BTNSHADOW=(160,160,160) COLOR_GRAYTEXT=(109,109,109) COLOR_HIGHLIGHT=(0,120,212) COLOR_HIGHLIGHTTEXT=(255,255,255)
+[12:56:03.209] monitor[0] rect=(0,0)-(2560,1600) work=(0,0)-(2560,1528) primary=True dpi=144x144 rc=0
+[12:56:03.210] virtual screen: x=0 y=0 w=2560 h=1600
+[12:56:03.210] dpiget: path[0] adapter=72568:0 sourceId=0 targetId=4357 rc=0 min=-4 cur=-2 max=2
+[12:56:03.212] driver end

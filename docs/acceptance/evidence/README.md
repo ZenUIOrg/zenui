@@ -12,6 +12,7 @@
 
 | 目录 | 文件数 | 大小 |
 |---|---:|---:|
+| [color-glyphs](color-glyphs/) | 1 | 0.0 MiB |
 | [device-loss](device-loss/) | 5 | 0.1 MiB |
 | [empty-directory](empty-directory/) | 3 | 0.0 MiB |
 | [file-picker](file-picker/) | 16 | 0.8 MiB |
@@ -48,5 +49,6 @@
 | [template-text-assets](template-text-assets/) | 4 | 0.0 MiB |
 | [text-scale](text-scale/) | 3 | 0.2 MiB |
 | [toolbar-wrap](toolbar-wrap/) | 4 | 0.1 MiB |
+| [visible-dpi-contrast](visible-dpi-contrast/) | 45 | 5.1 MiB |
 
-合计：499 个文件，19.6 MiB。
+合计：545 个文件，24.8 MiB。
