@@ -330,6 +330,7 @@ impl State {
         let ids: Vec<u32> = self.tasks.keys().copied().collect();
         let mut continuations: Vec<Option<Continuation>> = Vec::new();
         let mut jobs: Vec<Option<ScheduledJob>> = Vec::new();
+        let mut cancelled = false;
         for id in ids {
             let cancel = self.tasks.get(&id).is_some_and(|record| {
                 matches!(
@@ -340,6 +341,7 @@ impl State {
                     .is_some_and(|origin| self.owner_is_within(origin, ancestor))
             });
             if cancel {
+                cancelled = true;
                 let record = self.tasks.get_mut(&id).expect("task is registered");
                 record.status = TaskStatus::Cancelled;
                 record.token.store(true, Ordering::SeqCst);
@@ -364,11 +366,15 @@ impl State {
                     .is_some_and(|record| record.status == TaskStatus::Running)
             })
             .collect();
+        if cancelled {
+            self.bump_deadline_revision();
+        }
     }
 
     pub(crate) fn cancel_window_tasks(&mut self, key: &'static str, activation: u32) {
         let mut continuations: Vec<Option<Continuation>> = Vec::new();
         let mut jobs: Vec<Option<ScheduledJob>> = Vec::new();
+        let mut cancelled = false;
         for record in self.tasks.values_mut() {
             if !matches!(
                 record.status,
@@ -380,6 +386,7 @@ impl State {
                 && window.key == key
                 && window.activation == activation
             {
+                cancelled = true;
                 record.status = TaskStatus::Cancelled;
                 record.token.store(true, Ordering::SeqCst);
                 record.deadline = None;
@@ -406,6 +413,9 @@ impl State {
             }
         }
         self.pending_file_dialogs = kept;
+        if cancelled {
+            self.bump_deadline_revision();
+        }
     }
 
     pub(crate) fn task_target_live(&self, owner: TaskOwner) -> bool {

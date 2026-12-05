@@ -250,6 +250,9 @@ pub(super) fn dispatch_msg_in(
         }
     }
     host.sync_windows().expect("sync windows");
+    if let Err(error) = host.sync_deadline_timer() {
+        return Some(error);
+    }
     if std::mem::take(&mut host.focus_after_sync) {
         host.focus_native_focused_window()
             .expect("focus the active window");

@@ -482,6 +482,25 @@ fn the_tick_budget_bounds_a_large_source_batch() {
 }
 
 #[test]
+fn an_oversized_due_count_saturates_instead_of_overflowing() {
+    let (mut app, _clock) = app();
+    let log = Rc::new(RefCell::new(Vec::new()));
+    // 公开来源可以声明任意 due 计数；跨来源求和不能因此溢出。
+    let _small = register(&mut app, Probe::new("small", Rc::clone(&log), 1, 1));
+    let _huge = register(
+        &mut app,
+        Probe::new("huge", Rc::clone(&log), u32::MAX, u32::MAX),
+    );
+
+    let report = app.dispatch_tick().expect("tick with saturated work");
+    assert!(
+        matches!(report.errors(), [TurnError::BudgetExceeded(_)]),
+        "the saturated batch still stops at the handler budget: {:?}",
+        report.errors()
+    );
+}
+
+#[test]
 fn a_source_can_register_another_source_during_execute() {
     let (mut app, _clock) = app();
     let log = Rc::new(RefCell::new(Vec::new()));
