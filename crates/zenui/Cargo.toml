@@ -15,6 +15,7 @@ zenui-view.workspace = true
 zenui-macro.workspace = true
 zenui-presentation.workspace = true
 zenui-runtime.workspace = true
+zenui-shadcn.workspace = true
 zenui-style.workspace = true
 zenui-ui.workspace = true
 

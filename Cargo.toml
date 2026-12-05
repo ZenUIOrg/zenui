@@ -2,6 +2,7 @@
 members = [
     "crates/zenui",
     "crates/ui",
+    "crates/shadcn",
     "crates/behavior",
     "crates/core",
     "crates/app",
@@ -50,6 +51,7 @@ zenui-host = { path = "crates/host" }
 zenui-presentation = { path = "crates/presentation" }
 zenui-render = { path = "crates/render" }
 zenui-runtime = { path = "crates/runtime" }
+zenui-shadcn = { path = "crates/shadcn" }
 zenui-style = { path = "crates/style" }
 zenui-test = { path = "crates/test" }
 zenui-test-support = { path = "crates/test-support" }

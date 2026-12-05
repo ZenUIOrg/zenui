@@ -1,10 +1,11 @@
 //! ZenUI 的公共入口（Tier 1）：只包含 re-export、prelude 与规范路径模块。
 //!
 //! normal dependencies 只有 `zenui-core`、`zenui-style`、`zenui-presentation`、
-//! `zenui-view`、`zenui-runtime`、`zenui-macro` 与 `zenui-ui`；本 crate 不链接
-//! `zenui-render`、`zenui-host` 或 `zenui-windows`，也不包含实现逻辑。
+//! `zenui-view`、`zenui-runtime`、`zenui-macro`、`zenui-ui` 与 `zenui-shadcn`；
+//! 本 crate 不链接 `zenui-render`、`zenui-host` 或 `zenui-windows`，也不包含
+//! 实现逻辑。
 //!
-//! 规范路径只有七类入口：
+//! 规范路径只有八类入口：
 //!
 //! - 根：runtime 发布的常用类型（[`Runtime`]、[`Signal`]、[`WindowSpec`] 等），
 //!   以及它与契约共享的词汇（[`MountCx`]、[`CreationError`]、[`EventTarget`]）。
@@ -15,6 +16,8 @@
 //! - [`presentation`]：呈现输出契约，定义于 `zenui-presentation`。
 //! - [`ui`]：组件与行为层，定义于内部 crate `zenui-ui` 与 `zenui-behavior`；
 //!   行为经 `zenui::ui::behavior` 暴露。
+//! - [`shadcn`]：shadcn 皮肤层，定义于内部 crate `zenui-shadcn`；配方与部件
+//!   皮肤只在这里导出。
 //! - [`prelude`]：高频类型与宏的稳定子集，不承诺完整导出。
 //!
 //! 一个类型只有一个规范路径；实现 crate 的内部模块不在这里重新导出。
@@ -35,6 +38,9 @@ pub use zenui_style as style;
 // `zenui::ui::behavior` 暴露。
 #[doc(inline)]
 pub use zenui_ui as ui;
+// 皮肤层同样是内部实现 crate；配方与部件皮肤的规范路径只有 facade 这一处。
+#[doc(inline)]
+pub use zenui_shadcn as shadcn;
 
 pub use zenui_core::{Filter, PanicInfo};
 pub use zenui_macro::{component, view};
