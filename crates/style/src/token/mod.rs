@@ -343,97 +343,97 @@ pub const TOKENS: &[TokenDescriptor] = &[
     TokenDescriptor::new(
         TokenId::Color(ColorToken::Background),
         "color.background",
-        TokenValue::Color([244, 244, 245, 255]),
+        TokenValue::Color([255, 255, 255, 255]),
     ),
     TokenDescriptor::new(
         TokenId::Color(ColorToken::Surface),
         "color.surface",
-        TokenValue::Color([255, 255, 255, 255]),
+        TokenValue::Color([248, 248, 248, 255]),
     ),
     TokenDescriptor::new(
         TokenId::Color(ColorToken::Foreground),
         "color.foreground",
-        TokenValue::Color([24, 24, 27, 255]),
+        TokenValue::Color([0, 0, 0, 255]),
     ),
     TokenDescriptor::new(
         TokenId::Color(ColorToken::Muted),
         "color.muted",
-        TokenValue::Color([228, 228, 231, 255]),
+        TokenValue::Color([245, 245, 245, 255]),
     ),
     TokenDescriptor::new(
         TokenId::Color(ColorToken::MutedHover),
         "color.muted-hover",
-        TokenValue::Color([212, 212, 216, 255]),
+        TokenValue::Color([235, 235, 235, 255]),
     ),
     TokenDescriptor::new(
         TokenId::Color(ColorToken::MutedPressed),
         "color.muted-pressed",
-        TokenValue::Color([161, 161, 170, 255]),
+        TokenValue::Color([222, 222, 222, 255]),
     ),
     TokenDescriptor::new(
         TokenId::Color(ColorToken::MutedForeground),
         "color.muted-foreground",
-        TokenValue::Color([82, 82, 91, 255]),
+        TokenValue::Color([115, 115, 115, 255]),
     ),
     TokenDescriptor::new(
         TokenId::Color(ColorToken::DisabledForeground),
         "color.disabled-foreground",
-        TokenValue::Color([161, 161, 170, 255]),
+        TokenValue::Color([185, 185, 185, 255]),
     ),
     TokenDescriptor::new(
         TokenId::Color(ColorToken::Border),
         "color.border",
-        TokenValue::Color([161, 161, 170, 255]),
+        TokenValue::Color([229, 229, 229, 255]),
     ),
     TokenDescriptor::new(
         TokenId::Color(ColorToken::Input),
         "color.input",
-        TokenValue::Color([255, 255, 255, 255]),
+        TokenValue::Color([229, 229, 229, 255]),
     ),
     TokenDescriptor::new(
         TokenId::Color(ColorToken::Primary),
         "color.primary",
-        TokenValue::Color([37, 99, 235, 255]),
+        TokenValue::Color([0, 0, 0, 255]),
     ),
     TokenDescriptor::new(
         TokenId::Color(ColorToken::PrimaryHover),
         "color.primary-hover",
-        TokenValue::Color([29, 78, 216, 255]),
+        TokenValue::Color([51, 51, 51, 255]),
     ),
     TokenDescriptor::new(
         TokenId::Color(ColorToken::PrimaryPressed),
         "color.primary-pressed",
-        TokenValue::Color([30, 64, 175, 255]),
+        TokenValue::Color([77, 77, 77, 255]),
     ),
     TokenDescriptor::new(
         TokenId::Color(ColorToken::PrimaryForeground),
         "color.primary-foreground",
-        TokenValue::Color([255, 255, 255, 255]),
+        TokenValue::Color([250, 250, 250, 255]),
     ),
     TokenDescriptor::new(
         TokenId::Color(ColorToken::Destructive),
         "color.destructive",
-        TokenValue::Color([220, 38, 38, 255]),
+        TokenValue::Color([228, 0, 22, 255]),
     ),
     TokenDescriptor::new(
         TokenId::Color(ColorToken::DestructiveHover),
         "color.destructive-hover",
-        TokenValue::Color([185, 28, 28, 255]),
+        TokenValue::Color([233, 51, 69, 255]),
     ),
     TokenDescriptor::new(
         TokenId::Color(ColorToken::DestructiveForeground),
         "color.destructive-foreground",
-        TokenValue::Color([255, 255, 255, 255]),
+        TokenValue::Color([252, 243, 243, 255]),
     ),
     TokenDescriptor::new(
         TokenId::Color(ColorToken::Ring),
         "color.ring",
-        TokenValue::Color([37, 99, 235, 255]),
+        TokenValue::Color([161, 161, 161, 255]),
     ),
     TokenDescriptor::new(
         TokenId::Color(ColorToken::RingBorder),
         "color.ring-border",
-        TokenValue::Color([147, 197, 253, 255]),
+        TokenValue::Color([208, 208, 208, 255]),
     ),
     TokenDescriptor::new(
         TokenId::Color(ColorToken::Overlay),
@@ -459,6 +459,146 @@ pub const TOKENS: &[TokenDescriptor] = &[
         TokenId::Color(ColorToken::Info),
         "color.info",
         TokenValue::Color([8, 145, 178, 255]),
+    ),
+    TokenDescriptor::new(
+        TokenId::Color(ColorToken::Card),
+        "color.card",
+        TokenValue::Color([255, 255, 255, 255]),
+    ),
+    TokenDescriptor::new(
+        TokenId::Color(ColorToken::CardForeground),
+        "color.card-foreground",
+        TokenValue::Color([0, 0, 0, 255]),
+    ),
+    TokenDescriptor::new(
+        TokenId::Color(ColorToken::Popover),
+        "color.popover",
+        TokenValue::Color([255, 255, 255, 255]),
+    ),
+    TokenDescriptor::new(
+        TokenId::Color(ColorToken::PopoverForeground),
+        "color.popover-foreground",
+        TokenValue::Color([0, 0, 0, 255]),
+    ),
+    TokenDescriptor::new(
+        TokenId::Color(ColorToken::Secondary),
+        "color.secondary",
+        TokenValue::Color([245, 245, 245, 255]),
+    ),
+    TokenDescriptor::new(
+        TokenId::Color(ColorToken::SecondaryForeground),
+        "color.secondary-foreground",
+        TokenValue::Color([23, 23, 23, 255]),
+    ),
+    TokenDescriptor::new(
+        TokenId::Color(ColorToken::Accent),
+        "color.accent",
+        TokenValue::Color([245, 245, 245, 255]),
+    ),
+    TokenDescriptor::new(
+        TokenId::Color(ColorToken::AccentForeground),
+        "color.accent-foreground",
+        TokenValue::Color([23, 23, 23, 255]),
+    ),
+    TokenDescriptor::new(
+        TokenId::Color(ColorToken::Chart1),
+        "color.chart-1",
+        TokenValue::Color([145, 197, 255, 255]),
+    ),
+    TokenDescriptor::new(
+        TokenId::Color(ColorToken::Chart2),
+        "color.chart-2",
+        TokenValue::Color([50, 128, 255, 255]),
+    ),
+    TokenDescriptor::new(
+        TokenId::Color(ColorToken::Chart3),
+        "color.chart-3",
+        TokenValue::Color([21, 93, 252, 255]),
+    ),
+    TokenDescriptor::new(
+        TokenId::Color(ColorToken::Chart4),
+        "color.chart-4",
+        TokenValue::Color([20, 71, 230, 255]),
+    ),
+    TokenDescriptor::new(
+        TokenId::Color(ColorToken::Chart5),
+        "color.chart-5",
+        TokenValue::Color([25, 60, 184, 255]),
+    ),
+    TokenDescriptor::new(
+        TokenId::Color(ColorToken::Sidebar),
+        "color.sidebar",
+        TokenValue::Color([250, 250, 250, 255]),
+    ),
+    TokenDescriptor::new(
+        TokenId::Color(ColorToken::SidebarForeground),
+        "color.sidebar-foreground",
+        TokenValue::Color([0, 0, 0, 255]),
+    ),
+    TokenDescriptor::new(
+        TokenId::Color(ColorToken::SidebarPrimary),
+        "color.sidebar-primary",
+        TokenValue::Color([23, 23, 23, 255]),
+    ),
+    TokenDescriptor::new(
+        TokenId::Color(ColorToken::SidebarPrimaryForeground),
+        "color.sidebar-primary-foreground",
+        TokenValue::Color([250, 250, 250, 255]),
+    ),
+    TokenDescriptor::new(
+        TokenId::Color(ColorToken::SidebarAccent),
+        "color.sidebar-accent",
+        TokenValue::Color([245, 245, 245, 255]),
+    ),
+    TokenDescriptor::new(
+        TokenId::Color(ColorToken::SidebarAccentForeground),
+        "color.sidebar-accent-foreground",
+        TokenValue::Color([23, 23, 23, 255]),
+    ),
+    TokenDescriptor::new(
+        TokenId::Color(ColorToken::SidebarBorder),
+        "color.sidebar-border",
+        TokenValue::Color([229, 229, 229, 255]),
+    ),
+    TokenDescriptor::new(
+        TokenId::Color(ColorToken::SidebarRing),
+        "color.sidebar-ring",
+        TokenValue::Color([161, 161, 161, 255]),
+    ),
+    TokenDescriptor::new(
+        TokenId::Color(ColorToken::SurfaceForeground),
+        "color.surface-foreground",
+        TokenValue::Color([0, 0, 0, 255]),
+    ),
+    TokenDescriptor::new(
+        TokenId::Color(ColorToken::Code),
+        "color.code",
+        TokenValue::Color([248, 248, 248, 255]),
+    ),
+    TokenDescriptor::new(
+        TokenId::Color(ColorToken::CodeForeground),
+        "color.code-foreground",
+        TokenValue::Color([0, 0, 0, 255]),
+    ),
+    TokenDescriptor::new(
+        TokenId::Color(ColorToken::CodeHighlight),
+        "color.code-highlight",
+        TokenValue::Color([242, 242, 242, 255]),
+    ),
+    TokenDescriptor::new(
+        TokenId::Color(ColorToken::CodeNumber),
+        "color.code-number",
+        TokenValue::Color([116, 116, 116, 255]),
+    ),
+    TokenDescriptor::new(
+        TokenId::Color(ColorToken::Selection),
+        "color.selection",
+        TokenValue::Color([0, 0, 0, 255]),
+    ),
+    TokenDescriptor::new(
+        TokenId::Color(ColorToken::SelectionForeground),
+        "color.selection-foreground",
+        TokenValue::Color([255, 255, 255, 255]),
     ),
     TokenDescriptor::new(
         TokenId::Spacing(SpacingToken::Step0),
@@ -528,12 +668,12 @@ pub const TOKENS: &[TokenDescriptor] = &[
     TokenDescriptor::new(
         TokenId::Radius(RadiusToken::Small),
         "radius.sm",
-        TokenValue::Radius(RadiusValue::Points(4)),
+        TokenValue::Radius(RadiusValue::Points(6)),
     ),
     TokenDescriptor::new(
         TokenId::Radius(RadiusToken::Medium),
         "radius.md",
-        TokenValue::Radius(RadiusValue::Points(6)),
+        TokenValue::Radius(RadiusValue::Points(8)),
     ),
     TokenDescriptor::new(
         TokenId::Radius(RadiusToken::Large),
@@ -544,6 +684,21 @@ pub const TOKENS: &[TokenDescriptor] = &[
         TokenId::Radius(RadiusToken::XLarge),
         "radius.xl",
         TokenValue::Radius(RadiusValue::Points(14)),
+    ),
+    TokenDescriptor::new(
+        TokenId::Radius(RadiusToken::TwoXLarge),
+        "radius.2xl",
+        TokenValue::Radius(RadiusValue::Points(18)),
+    ),
+    TokenDescriptor::new(
+        TokenId::Radius(RadiusToken::ThreeXLarge),
+        "radius.3xl",
+        TokenValue::Radius(RadiusValue::Points(22)),
+    ),
+    TokenDescriptor::new(
+        TokenId::Radius(RadiusToken::FourXLarge),
+        "radius.4xl",
+        TokenValue::Radius(RadiusValue::Points(26)),
     ),
     TokenDescriptor::new(
         TokenId::Radius(RadiusToken::Full),
@@ -776,6 +931,16 @@ pub const TOKENS: &[TokenDescriptor] = &[
         TokenValue::Breakpoint(1280),
     ),
     TokenDescriptor::new(
+        TokenId::Breakpoint(BreakpointToken::ThreeXLarge),
+        "breakpoint.3xl",
+        TokenValue::Breakpoint(1600),
+    ),
+    TokenDescriptor::new(
+        TokenId::Breakpoint(BreakpointToken::FourXLarge),
+        "breakpoint.4xl",
+        TokenValue::Breakpoint(2000),
+    ),
+    TokenDescriptor::new(
         TokenId::Opacity(OpacityToken::Quarter),
         "opacity.25",
         TokenValue::Opacity(25),
@@ -848,7 +1013,7 @@ pub const TOKENS: &[TokenDescriptor] = &[
 ];
 
 /// 登记中的 token 总数；`Theme` 用它确定固定容量。
-pub const TOKEN_COUNT: usize = 101;
+pub const TOKEN_COUNT: usize = 134;
 
 /// 迭代某一类别的登记项；类别枚举的 `tokens` 使用它。
 pub(crate) fn category_tokens(kind: TokenKind) -> impl Iterator<Item = &'static TokenDescriptor> {

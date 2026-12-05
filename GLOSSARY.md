@@ -482,7 +482,7 @@ _Avoid_: css class, utility string
 _Avoid_: pseudo-class, selector, media query
 
 **Size condition**:
-class 中的视口或 container 尺寸条件：`sm:`…`xl:` 与 `h-sm:`…`h-xl:` 查询视口逻辑宽高，`@sm:`…`@xl:` 与 `@h-sm:`…`@h-xl:` 查询最近声明容器的内容盒；阈值来自 `breakpoint.*` token，按最小尺寸比较。container 条件需要显式 `container`/`container-size` 祖先，在场景构建期做一次有界第二次布局；第二次布局后仍不稳定是显式循环错误。尺寸条件只改变样式与几何，不改变 Node ID、快照、焦点或业务状态。
+class 中的视口或 container 尺寸条件：`sm:`…`4xl:` 与 `h-sm:`…`h-4xl:` 查询视口逻辑宽高，`@sm:`…`@4xl:` 与 `@h-sm:`…`@h-4xl:` 查询最近声明容器的内容盒；阈值来自 `breakpoint.*` token，按最小尺寸比较。container 条件需要显式 `container`/`container-size` 祖先，在场景构建期做一次有界第二次布局；第二次布局后仍不稳定是显式循环错误。尺寸条件只改变样式与几何，不改变 Node ID、快照、焦点或业务状态。
 _Avoid_: media query, breakpoint listener, resize signal
 
 **Focus ring**:

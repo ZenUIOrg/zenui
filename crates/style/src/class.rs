@@ -364,6 +364,9 @@ fn parse_token(token: &'static str) -> Result<Vec<StyleDeclaration>, &'static st
         "rounded-md" => push_radius(&mut push, RadiusToken::Medium),
         "rounded-lg" => push_radius(&mut push, RadiusToken::Large),
         "rounded-xl" => push_radius(&mut push, RadiusToken::XLarge),
+        "rounded-2xl" => push_radius(&mut push, RadiusToken::TwoXLarge),
+        "rounded-3xl" => push_radius(&mut push, RadiusToken::ThreeXLarge),
+        "rounded-4xl" => push_radius(&mut push, RadiusToken::FourXLarge),
         "rounded-full" => push_radius(&mut push, RadiusToken::Full),
         "text-xs" => push_token(
             &mut push,
@@ -685,6 +688,9 @@ fn outline_radius(token: &str) -> Result<Option<RadiusToken>, &'static str> {
         "md" => RadiusToken::Medium,
         "lg" => RadiusToken::Large,
         "xl" => RadiusToken::XLarge,
+        "2xl" => RadiusToken::TwoXLarge,
+        "3xl" => RadiusToken::ThreeXLarge,
+        "4xl" => RadiusToken::FourXLarge,
         "full" => RadiusToken::Full,
         _ => return Err("unknown outline radius step"),
     };

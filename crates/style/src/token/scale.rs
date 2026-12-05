@@ -70,14 +70,20 @@ impl SpacingToken {
 pub enum RadiusToken {
     /// `radius.none`：直角。
     None,
-    /// `radius.sm`：4 点。
+    /// `radius.sm`：6 点。
     Small,
-    /// `radius.md`：6 点。
+    /// `radius.md`：8 点。
     Medium,
     /// `radius.lg`：10 点。
     Large,
     /// `radius.xl`：14 点。
     XLarge,
+    /// `radius.2xl`：18 点。
+    TwoXLarge,
+    /// `radius.3xl`：22 点。
+    ThreeXLarge,
+    /// `radius.4xl`：26 点。
+    FourXLarge,
     /// `radius.full`：胶囊圆角，由渲染取较短边的一半。
     Full,
 }
@@ -394,6 +400,10 @@ pub enum BreakpointToken {
     Large,
     /// `breakpoint.xl`：1280 点。
     XLarge,
+    /// `breakpoint.3xl`：1600 点。
+    ThreeXLarge,
+    /// `breakpoint.4xl`：2000 点。
+    FourXLarge,
 }
 
 impl BreakpointToken {

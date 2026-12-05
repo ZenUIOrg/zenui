@@ -55,6 +55,20 @@ fn build(
     .expect("scene")
 }
 
+fn build_in(styles: Vec<StyleDeclaration>, appearance: Appearance, env: &SceneEnv) -> Scene {
+    let element = SnapshotNode::Element(SnapshotElement::new(
+        node(1),
+        "view",
+        Vec::new(),
+        StyleList::from_vec(styles),
+        None,
+        SnapshotSemantics::default(),
+        Vec::new(),
+    ));
+    let snapshot = PresentationSnapshot::new(vec![element], None, appearance, Vec::new(), 1);
+    Scene::build_with(&snapshot, viewport(), env, &InteractionPaths::default()).expect("scene")
+}
+
 fn background(scene: &Scene) -> Option<Color> {
     scene
         .node(node(1))
@@ -128,6 +142,32 @@ fn alpha_modifiers_scale_the_theme_alpha_channel() {
         background(&scene),
         Some(Color::Literal(expected)),
         "alpha 修饰按百分比缩放主题 alpha"
+    );
+}
+
+#[test]
+fn new_roles_resolve_through_the_theme_before_alpha_scaling() {
+    let styles = vec![StyleDeclaration::inline(
+        Property::Background,
+        StyleValue::Color(Color::TokenAlpha(ColorToken::SidebarBorder, 50)),
+    )];
+
+    let light = build_in(styles.clone(), Appearance::Light, &SceneEnv::default());
+    assert_eq!(
+        background(&light),
+        Some(Color::Literal([229, 229, 229, 128])),
+        "浅色主题的 sidebar-border 不透明，缩放后 alpha 是 128"
+    );
+
+    let dark = build_in(
+        styles,
+        Appearance::Dark,
+        &SceneEnv::default().with_theme(Theme::dark()),
+    );
+    assert_eq!(
+        background(&dark),
+        Some(Color::Literal([255, 255, 255, 13])),
+        "深色主题的 sidebar-border 自带 26 的 alpha，缩放后是 13"
     );
 }
 

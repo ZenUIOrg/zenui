@@ -264,7 +264,7 @@ fn nested_rounded_elements_keep_their_own_outline_radius() {
         ))
     );
     assert_eq!(inner_style.outline_radius(), None, "follows rounded-md");
-    assert_eq!(inner_style.radius(), 6.0);
+    assert_eq!(inner_style.radius(), 8.0);
 }
 
 fn scene_button(snapshot: &PresentationSnapshot) -> NodeId {

@@ -532,8 +532,8 @@ fn a_hidden_window_configures_a_surface_and_reads_back_a_frame() {
     );
     assert_eq!(
         frame.pixel(4, 4),
-        Some([255, 255, 255, 255]),
-        "the root surface paints opaque white in the default palette"
+        Some([248, 248, 248, 255]),
+        "the root surface paints the light surface role"
     );
     let distinct: BTreeSet<[u8; 4]> = frame.pixels().as_chunks::<4>().0.iter().copied().collect();
     assert!(
@@ -636,7 +636,7 @@ fn resizing_relayouts_and_reads_back_a_matching_frame() {
     );
     assert_eq!(
         frame.pixel(4, 4),
-        Some([255, 255, 255, 255]),
+        Some([248, 248, 248, 255]),
         "the resized frame paints the root surface"
     );
 
@@ -1767,7 +1767,7 @@ fn focus_visible_follows_keyboard_not_pointer_modality() {
             .expect("input")
             .resolved_style()
             .border_color(),
-        Some(Color::Literal([37, 99, 235, 255])),
+        Some(Color::Literal([0, 0, 0, 255])),
         "keyboard focus selects focus-visible"
     );
 
@@ -2372,7 +2372,7 @@ fn focus_visible_modality_stays_with_each_window() {
             .expect("primary input")
             .resolved_style()
             .border_color(),
-        Some(Color::Literal([37, 99, 235, 255])),
+        Some(Color::Literal([0, 0, 0, 255])),
         "keyboard focus selects focus-visible in the primary"
     );
 
@@ -2387,7 +2387,7 @@ fn focus_visible_modality_stays_with_each_window() {
             .expect("secondary input")
             .resolved_style()
             .border_color(),
-        Some(Color::Literal([37, 99, 235, 255])),
+        Some(Color::Literal([0, 0, 0, 255])),
         "the secondary has its own keyboard modality"
     );
     assert_eq!(
@@ -2397,7 +2397,7 @@ fn focus_visible_modality_stays_with_each_window() {
             .expect("primary input")
             .resolved_style()
             .border_color(),
-        Some(Color::Literal([37, 99, 235, 255])),
+        Some(Color::Literal([0, 0, 0, 255])),
         "pointer input in another window does not clear the primary modality"
     );
 
@@ -2420,7 +2420,7 @@ fn focus_visible_modality_stays_with_each_window() {
             .expect("secondary input")
             .resolved_style()
             .border_color(),
-        Some(Color::Literal([37, 99, 235, 255])),
+        Some(Color::Literal([0, 0, 0, 255])),
         "the secondary keeps its keyboard modality"
     );
 

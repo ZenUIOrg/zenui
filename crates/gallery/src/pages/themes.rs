@@ -37,7 +37,7 @@ pub(crate) fn ThemesPage() -> MountResult<MountPlan> {
                 "Every cell is rendered under light, dark and the fixed high-contrast sample theme."
             </text>
             <view class="flex-col gap-2">
-                <text class="text-xs text-muted">"All 24 color roles (names follow the strip order)"</text>
+                <text class="text-xs text-muted">"24 color roles (names follow the strip order)"</text>
                 <view class="flex-col gap-1">
                     <view class="flex-row gap-1">
                         <view class="flex-1 h-6 rounded-sm border" label="Background" style:background={once(background)} />

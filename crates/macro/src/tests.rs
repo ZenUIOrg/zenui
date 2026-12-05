@@ -428,6 +428,19 @@ fn stacked_classes_lower_to_an_ordered_layer_list() {
 }
 
 #[test]
+fn wide_breakpoint_conditions_lower_to_their_variants() {
+    let expanded = expand(quote! { <view class="3xl:flex-row @h-4xl:flex-col" /> })
+        .expect("wide breakpoint conditions lower");
+    let tokens = expanded.to_string();
+    for expected in [
+        "Layer :: ViewportWidth (:: zenui :: style :: Breakpoint :: ThreeXLarge)",
+        "Layer :: ContainerHeight (:: zenui :: style :: Breakpoint :: FourXLarge)",
+    ] {
+        assert!(tokens.contains(expected), "missing {expected}: {tokens}");
+    }
+}
+
+#[test]
 fn data_attribute_conditions_lower_to_typed_keys() {
     let expanded = expand(quote! { <view class="data-[size=lg]:w-4" /> })
         .expect("data attribute conditions lower");

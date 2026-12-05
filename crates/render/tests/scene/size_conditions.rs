@@ -124,6 +124,18 @@ fn viewport_height_breakpoints_select_layout() {
     assert_row(&tall);
 }
 
+/// `3xl` 与 `4xl` 按登记的阈值解析：1599 不成立，1600 与 2000 成立。
+#[test]
+fn the_wide_breakpoint_tiers_resolve_through_the_theme() {
+    let three = snapshot(1, vec![two_boxes(1, "flex-col 3xl:flex-row", Vec::new())]);
+    assert_column(&build(&three, viewport(1599.0, 400.0)));
+    assert_row(&build(&three, viewport(1600.0, 400.0)));
+
+    let four = snapshot(1, vec![two_boxes(1, "flex-col 4xl:flex-row", Vec::new())]);
+    assert_column(&build(&four, viewport(1999.0, 400.0)));
+    assert_row(&build(&four, viewport(2000.0, 400.0)));
+}
+
 /// container 条件查询声明容器的内容盒，而不是视口。
 #[test]
 fn container_width_breakpoints_use_the_declared_container() {

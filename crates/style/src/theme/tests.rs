@@ -58,55 +58,54 @@ fn light_and_dark_carry_their_own_colors() {
     let light = Theme::light();
     assert_eq!(
         light.color(ColorToken::Background),
-        Ok([244, 244, 245, 255])
+        Ok([255, 255, 255, 255])
     );
-    assert_eq!(light.color(ColorToken::Surface), Ok([255, 255, 255, 255]));
-    assert_eq!(light.color(ColorToken::Foreground), Ok([24, 24, 27, 255]));
+    assert_eq!(light.color(ColorToken::Surface), Ok([248, 248, 248, 255]));
+    assert_eq!(light.color(ColorToken::Foreground), Ok([0, 0, 0, 255]));
     assert_eq!(
         light.color(ColorToken::MutedHover),
-        Ok([212, 212, 216, 255])
+        Ok([235, 235, 235, 255])
     );
     assert_eq!(
         light.color(ColorToken::DisabledForeground),
-        Ok([161, 161, 170, 255])
+        Ok([185, 185, 185, 255])
     );
-    assert_eq!(light.color(ColorToken::Primary), Ok([37, 99, 235, 255]));
-    assert_eq!(
-        light.color(ColorToken::PrimaryHover),
-        Ok([29, 78, 216, 255])
-    );
+    assert_eq!(light.color(ColorToken::Primary), Ok([0, 0, 0, 255]));
+    assert_eq!(light.color(ColorToken::PrimaryHover), Ok([51, 51, 51, 255]));
     assert_eq!(
         light.color(ColorToken::PrimaryPressed),
-        Ok([30, 64, 175, 255])
+        Ok([77, 77, 77, 255])
     );
     assert_eq!(
         light.color(ColorToken::DestructiveHover),
-        Ok([185, 28, 28, 255])
+        Ok([233, 51, 69, 255])
     );
+    assert_eq!(light.color(ColorToken::Chart2), Ok([50, 128, 255, 255]));
 
     let dark = Theme::dark();
-    assert_eq!(dark.color(ColorToken::Background), Ok([9, 9, 11, 255]));
-    assert_eq!(dark.color(ColorToken::Surface), Ok([24, 24, 27, 255]));
+    assert_eq!(dark.color(ColorToken::Background), Ok([10, 10, 10, 255]));
+    assert_eq!(dark.color(ColorToken::Surface), Ok([22, 22, 22, 255]));
     assert_eq!(dark.color(ColorToken::Foreground), Ok([250, 250, 250, 255]));
-    assert_eq!(dark.color(ColorToken::MutedHover), Ok([63, 63, 70, 255]));
-    assert_eq!(dark.color(ColorToken::MutedPressed), Ok([82, 82, 91, 255]));
+    assert_eq!(dark.color(ColorToken::MutedHover), Ok([64, 64, 64, 255]));
+    assert_eq!(dark.color(ColorToken::MutedPressed), Ok([77, 77, 77, 255]));
     assert_eq!(
         dark.color(ColorToken::DisabledForeground),
-        Ok([82, 82, 91, 255])
+        Ok([86, 86, 86, 255])
     );
-    assert_eq!(dark.color(ColorToken::Primary), Ok([96, 165, 250, 255]));
+    assert_eq!(dark.color(ColorToken::Primary), Ok([229, 229, 229, 255]));
     assert_eq!(
         dark.color(ColorToken::PrimaryHover),
-        Ok([59, 130, 246, 255])
+        Ok([185, 185, 185, 255])
     );
     assert_eq!(
         dark.color(ColorToken::PrimaryPressed),
-        Ok([37, 99, 235, 255])
+        Ok([163, 163, 163, 255])
     );
     assert_eq!(
         dark.color(ColorToken::DestructiveHover),
-        Ok([239, 68, 68, 255])
+        Ok([206, 83, 85, 255])
     );
+    assert_eq!(dark.color(ColorToken::Border), Ok([255, 255, 255, 26]));
     assert_ne!(
         light.color(ColorToken::Background),
         dark.color(ColorToken::Background)
@@ -146,10 +145,484 @@ fn high_contrast_maps_host_colors_to_roles() {
     assert_eq!(color(ColorToken::Success), HC.highlight);
     assert_eq!(color(ColorToken::Warning), HC.highlight);
     assert_eq!(color(ColorToken::Info), HC.highlight);
+    assert_eq!(color(ColorToken::Card), HC.window);
+    assert_eq!(color(ColorToken::CardForeground), HC.window_text);
+    assert_eq!(color(ColorToken::Popover), HC.window);
+    assert_eq!(color(ColorToken::Secondary), HC.button_face);
+    assert_eq!(color(ColorToken::SecondaryForeground), HC.window_text);
+    assert_eq!(color(ColorToken::Accent), HC.highlight);
+    assert_eq!(color(ColorToken::AccentForeground), HC.highlight_text);
+    assert_eq!(color(ColorToken::Chart3), HC.highlight);
+    assert_eq!(color(ColorToken::Sidebar), HC.window);
+    assert_eq!(color(ColorToken::SidebarPrimary), HC.highlight);
+    assert_eq!(
+        color(ColorToken::SidebarPrimaryForeground),
+        HC.highlight_text
+    );
+    assert_eq!(color(ColorToken::SidebarAccent), HC.button_face);
+    assert_eq!(color(ColorToken::SidebarBorder), HC.window_frame);
+    assert_eq!(color(ColorToken::SidebarRing), HC.highlight);
+    assert_eq!(color(ColorToken::SurfaceForeground), HC.window_text);
+    assert_eq!(color(ColorToken::Code), HC.window);
+    assert_eq!(color(ColorToken::CodeHighlight), HC.button_face);
+    assert_eq!(color(ColorToken::CodeNumber), HC.gray_text);
+    assert_eq!(color(ColorToken::Selection), HC.highlight);
+    assert_eq!(color(ColorToken::SelectionForeground), HC.highlight_text);
     assert_eq!(
         theme.spacing(SpacingToken::Step8),
         Theme::light().spacing(SpacingToken::Step8)
     );
+}
+
+/// shadcn `:root` 与 `.dark` 的 oklch 源值，按变量顺序；`var(--x)` 引用
+/// 取目标角色的源值。
+const SHADCN_SOURCES: &[(ColorToken, Oklch, Oklch)] = &[
+    (
+        ColorToken::Background,
+        Oklch::new(1.0, 0.0, 0.0),
+        Oklch::new(0.145, 0.0, 0.0),
+    ),
+    (
+        ColorToken::Foreground,
+        Oklch::new(0.0, 0.0, 0.0),
+        Oklch::new(0.985, 0.0, 0.0),
+    ),
+    (
+        ColorToken::Card,
+        Oklch::new(1.0, 0.0, 0.0),
+        Oklch::new(0.205, 0.0, 0.0),
+    ),
+    (
+        ColorToken::CardForeground,
+        Oklch::new(0.0, 0.0, 0.0),
+        Oklch::new(0.985, 0.0, 0.0),
+    ),
+    (
+        ColorToken::Popover,
+        Oklch::new(1.0, 0.0, 0.0),
+        Oklch::new(0.205, 0.0, 0.0),
+    ),
+    (
+        ColorToken::PopoverForeground,
+        Oklch::new(0.0, 0.0, 0.0),
+        Oklch::new(0.985, 0.0, 0.0),
+    ),
+    (
+        ColorToken::Primary,
+        Oklch::new(0.0, 0.0, 0.0),
+        Oklch::new(0.922, 0.0, 0.0),
+    ),
+    (
+        ColorToken::PrimaryForeground,
+        Oklch::new(0.985, 0.0, 0.0),
+        Oklch::new(0.205, 0.0, 0.0),
+    ),
+    (
+        ColorToken::Secondary,
+        Oklch::new(0.97, 0.0, 0.0),
+        Oklch::new(0.269, 0.0, 0.0),
+    ),
+    (
+        ColorToken::SecondaryForeground,
+        Oklch::new(0.205, 0.0, 0.0),
+        Oklch::new(0.985, 0.0, 0.0),
+    ),
+    (
+        ColorToken::Muted,
+        Oklch::new(0.97, 0.0, 0.0),
+        Oklch::new(0.269, 0.0, 0.0),
+    ),
+    (
+        ColorToken::MutedForeground,
+        Oklch::new(0.556, 0.0, 0.0),
+        Oklch::new(0.708, 0.0, 0.0),
+    ),
+    (
+        ColorToken::Accent,
+        Oklch::new(0.97, 0.0, 0.0),
+        Oklch::new(0.371, 0.0, 0.0),
+    ),
+    (
+        ColorToken::AccentForeground,
+        Oklch::new(0.205, 0.0, 0.0),
+        Oklch::new(0.985, 0.0, 0.0),
+    ),
+    (
+        ColorToken::Destructive,
+        Oklch::new(0.577, 0.245, 27.325),
+        Oklch::new(0.704, 0.191, 22.216),
+    ),
+    (
+        ColorToken::DestructiveForeground,
+        Oklch::new(0.97, 0.01, 17.0),
+        Oklch::new(0.58, 0.22, 27.0),
+    ),
+    (
+        ColorToken::Border,
+        Oklch::new(0.922, 0.0, 0.0),
+        Oklch::with_alpha(1.0, 0.0, 0.0, 0.1),
+    ),
+    (
+        ColorToken::Input,
+        Oklch::new(0.922, 0.0, 0.0),
+        Oklch::with_alpha(1.0, 0.0, 0.0, 0.15),
+    ),
+    (
+        ColorToken::Ring,
+        Oklch::new(0.708, 0.0, 0.0),
+        Oklch::new(0.556, 0.0, 0.0),
+    ),
+    (
+        ColorToken::Chart1,
+        Oklch::new(0.809, 0.105, 251.813),
+        Oklch::new(0.809, 0.105, 251.813),
+    ),
+    (
+        ColorToken::Chart2,
+        Oklch::new(0.623, 0.214, 259.815),
+        Oklch::new(0.623, 0.214, 259.815),
+    ),
+    (
+        ColorToken::Chart3,
+        Oklch::new(0.546, 0.245, 262.881),
+        Oklch::new(0.546, 0.245, 262.881),
+    ),
+    (
+        ColorToken::Chart4,
+        Oklch::new(0.488, 0.243, 264.376),
+        Oklch::new(0.488, 0.243, 264.376),
+    ),
+    (
+        ColorToken::Chart5,
+        Oklch::new(0.424, 0.199, 265.638),
+        Oklch::new(0.424, 0.199, 265.638),
+    ),
+    (
+        ColorToken::Sidebar,
+        Oklch::new(0.985, 0.0, 0.0),
+        Oklch::new(0.205, 0.0, 0.0),
+    ),
+    (
+        ColorToken::SidebarForeground,
+        Oklch::new(0.0, 0.0, 0.0),
+        Oklch::new(0.985, 0.0, 0.0),
+    ),
+    (
+        ColorToken::SidebarPrimary,
+        Oklch::new(0.205, 0.0, 0.0),
+        Oklch::new(0.488, 0.243, 264.376),
+    ),
+    (
+        ColorToken::SidebarPrimaryForeground,
+        Oklch::new(0.985, 0.0, 0.0),
+        Oklch::new(0.985, 0.0, 0.0),
+    ),
+    (
+        ColorToken::SidebarAccent,
+        Oklch::new(0.97, 0.0, 0.0),
+        Oklch::new(0.269, 0.0, 0.0),
+    ),
+    (
+        ColorToken::SidebarAccentForeground,
+        Oklch::new(0.205, 0.0, 0.0),
+        Oklch::new(0.985, 0.0, 0.0),
+    ),
+    (
+        ColorToken::SidebarBorder,
+        Oklch::new(0.922, 0.0, 0.0),
+        Oklch::with_alpha(1.0, 0.0, 0.0, 0.1),
+    ),
+    (
+        ColorToken::SidebarRing,
+        Oklch::new(0.708, 0.0, 0.0),
+        Oklch::new(0.439, 0.0, 0.0),
+    ),
+    (
+        ColorToken::Surface,
+        Oklch::new(0.98, 0.0, 0.0),
+        Oklch::new(0.2, 0.0, 0.0),
+    ),
+    (
+        ColorToken::SurfaceForeground,
+        Oklch::new(0.0, 0.0, 0.0),
+        Oklch::new(0.708, 0.0, 0.0),
+    ),
+    (
+        ColorToken::Code,
+        Oklch::new(0.98, 0.0, 0.0),
+        Oklch::new(0.2, 0.0, 0.0),
+    ),
+    (
+        ColorToken::CodeForeground,
+        Oklch::new(0.0, 0.0, 0.0),
+        Oklch::new(0.708, 0.0, 0.0),
+    ),
+    (
+        ColorToken::CodeHighlight,
+        Oklch::new(0.96, 0.0, 0.0),
+        Oklch::new(0.27, 0.0, 0.0),
+    ),
+    (
+        ColorToken::CodeNumber,
+        Oklch::new(0.56, 0.0, 0.0),
+        Oklch::new(0.72, 0.0, 0.0),
+    ),
+    (
+        ColorToken::Selection,
+        Oklch::new(0.0, 0.0, 0.0),
+        Oklch::new(0.922, 0.0, 0.0),
+    ),
+    (
+        ColorToken::SelectionForeground,
+        Oklch::new(1.0, 0.0, 0.0),
+        Oklch::new(0.205, 0.0, 0.0),
+    ),
+];
+
+/// 一组真实比例的系统高对比度样本：黑底白字、黄色高亮。
+const HC_SAMPLE: HighContrastColors = HighContrastColors {
+    window: [0, 0, 0, 255],
+    window_text: [255, 255, 255, 255],
+    button_face: [0, 0, 0, 255],
+    button_highlight: [255, 255, 255, 255],
+    button_shadow: [128, 128, 128, 255],
+    gray_text: [128, 128, 128, 255],
+    highlight: [255, 255, 0, 255],
+    highlight_text: [0, 0, 0, 255],
+    window_frame: [255, 255, 255, 255],
+};
+
+/// 正文角色与它所在的表面；主题承诺这些组合达到 WCAG AA。
+const TEXT_PAIRS: &[(ColorToken, ColorToken)] = &[
+    (ColorToken::Foreground, ColorToken::Background),
+    (ColorToken::CardForeground, ColorToken::Card),
+    (ColorToken::PopoverForeground, ColorToken::Popover),
+    (ColorToken::PrimaryForeground, ColorToken::Primary),
+    (ColorToken::SecondaryForeground, ColorToken::Secondary),
+    (ColorToken::AccentForeground, ColorToken::Accent),
+    (ColorToken::SidebarForeground, ColorToken::Sidebar),
+    (
+        ColorToken::SidebarPrimaryForeground,
+        ColorToken::SidebarPrimary,
+    ),
+    (
+        ColorToken::SidebarAccentForeground,
+        ColorToken::SidebarAccent,
+    ),
+    (ColorToken::SurfaceForeground, ColorToken::Surface),
+    (ColorToken::CodeForeground, ColorToken::Code),
+    (ColorToken::SelectionForeground, ColorToken::Selection),
+    (ColorToken::MutedForeground, ColorToken::Background),
+];
+
+/// 相对亮度（WCAG 2.x）。
+fn relative_luminance(rgb: [u8; 3]) -> f64 {
+    let channel = |value: u8| {
+        let value = f64::from(value) / 255.0;
+        if value <= 0.04045 {
+            value / 12.92
+        } else {
+            ((value + 0.055) / 1.055).powf(2.4)
+        }
+    };
+    0.2126 * channel(rgb[0]) + 0.7152 * channel(rgb[1]) + 0.0722 * channel(rgb[2])
+}
+
+/// 两个颜色之间的对比度；半透明前景先与表面合成。
+fn contrast(foreground: [u8; 4], surface: [u8; 4]) -> f64 {
+    let alpha = f64::from(foreground[3]) / 255.0;
+    let composited = [0, 1, 2].map(|index| {
+        let value =
+            f64::from(foreground[index]) * alpha + f64::from(surface[index]) * (1.0 - alpha);
+        value.round() as u8
+    });
+    let first = relative_luminance(composited);
+    let second = relative_luminance([surface[0], surface[1], surface[2]]);
+    let (lighter, darker) = if first > second {
+        (first, second)
+    } else {
+        (second, first)
+    };
+    (lighter + 0.05) / (darker + 0.05)
+}
+
+/// 前景按百分比与背景合成；ZenUI 专有角色的派生规则用它。
+fn composite(foreground: [u8; 4], background: [u8; 4], percent: u8) -> [u8; 4] {
+    let mix = |index: usize| {
+        let value = u32::from(foreground[index]) * u32::from(percent)
+            + u32::from(background[index]) * u32::from(100 - percent)
+            + 50;
+        (value / 100) as u8
+    };
+    [mix(0), mix(1), mix(2), 255]
+}
+
+#[test]
+fn shadcn_sources_convert_to_the_registered_light_and_dark_values() {
+    let light = Theme::light();
+    let dark = Theme::dark();
+    assert_eq!(SHADCN_SOURCES.len(), 40, "shadcn 的 40 个颜色变量");
+    for &(token, light_source, dark_source) in SHADCN_SOURCES {
+        assert_eq!(
+            light.color(token),
+            Ok(light_source.to_rgba()),
+            "light {}",
+            token.name()
+        );
+        assert_eq!(
+            dark.color(token),
+            Ok(dark_source.to_rgba()),
+            "dark {}",
+            token.name()
+        );
+    }
+}
+
+#[test]
+fn derived_roles_follow_their_documented_rules() {
+    for theme in [Theme::light(), Theme::dark()] {
+        let color = |token| theme.color(token).expect("built-in themes are complete");
+        let background = color(ColorToken::Background);
+        assert_eq!(
+            color(ColorToken::PrimaryHover),
+            composite(color(ColorToken::Primary), background, 80),
+            "{} primary-hover",
+            theme.mode()
+        );
+        assert_eq!(
+            color(ColorToken::PrimaryPressed),
+            composite(color(ColorToken::Primary), background, 70),
+            "{} primary-pressed",
+            theme.mode()
+        );
+        assert_eq!(
+            color(ColorToken::DestructiveHover),
+            composite(color(ColorToken::Destructive), background, 80),
+            "{} destructive-hover",
+            theme.mode()
+        );
+        assert_eq!(
+            color(ColorToken::DisabledForeground),
+            composite(color(ColorToken::MutedForeground), background, 50),
+            "{} disabled-foreground",
+            theme.mode()
+        );
+        assert_eq!(
+            color(ColorToken::RingBorder),
+            composite(color(ColorToken::Ring), background, 50),
+            "{} ring-border",
+            theme.mode()
+        );
+    }
+    let light = Theme::light();
+    assert_eq!(
+        light.color(ColorToken::MutedHover),
+        Ok(Oklch::new(0.94, 0.0, 0.0).to_rgba())
+    );
+    assert_eq!(
+        light.color(ColorToken::MutedPressed),
+        Ok(Oklch::new(0.90, 0.0, 0.0).to_rgba())
+    );
+    let dark = Theme::dark();
+    assert_eq!(
+        dark.color(ColorToken::MutedHover),
+        dark.color(ColorToken::Accent),
+        "深色下控件悬停表面就是 accent"
+    );
+    assert_eq!(
+        dark.color(ColorToken::MutedPressed),
+        Ok(Oklch::new(0.42, 0.0, 0.0).to_rgba())
+    );
+}
+
+#[test]
+fn roles_without_a_shadcn_variable_keep_their_own_values() {
+    let light = Theme::light();
+    let dark = Theme::dark();
+    for (token, light_value, dark_value) in [
+        (ColorToken::Overlay, [0, 0, 0, 128], [0, 0, 0, 128]),
+        (ColorToken::Shadow, [0, 0, 0, 64], [0, 0, 0, 128]),
+        (ColorToken::Success, [22, 163, 74, 255], [74, 222, 128, 255]),
+        (ColorToken::Warning, [217, 119, 6, 255], [250, 204, 21, 255]),
+        (ColorToken::Info, [8, 145, 178, 255], [34, 211, 238, 255]),
+    ] {
+        assert_eq!(
+            light.color(token),
+            Ok(light_value),
+            "light {}",
+            token.name()
+        );
+        assert_eq!(dark.color(token), Ok(dark_value), "dark {}", token.name());
+    }
+}
+
+#[test]
+fn text_roles_meet_aa_contrast_on_their_surfaces() {
+    for theme in [
+        Theme::light(),
+        Theme::dark(),
+        Theme::high_contrast(HC_SAMPLE),
+    ] {
+        for &(foreground, surface) in TEXT_PAIRS {
+            let ratio = contrast(
+                theme.color(foreground).expect("theme color"),
+                theme.color(surface).expect("theme color"),
+            );
+            assert!(
+                ratio >= 4.5,
+                "{} {} on {} is {ratio:.2}",
+                theme.mode(),
+                foreground.name(),
+                surface.name()
+            );
+        }
+    }
+}
+
+#[test]
+fn recorded_contrast_readings_stay_pinned() {
+    // 这三组在 shadcn 的取值下低于 AA；皮肤不应依赖它们，读数固定在这里，
+    // 改动取值时必须同步更新记录。
+    for (theme, readings) in [
+        (
+            Theme::light(),
+            [
+                (ColorToken::MutedForeground, ColorToken::Muted, 4.3492),
+                (
+                    ColorToken::DestructiveForeground,
+                    ColorToken::Destructive,
+                    4.4668,
+                ),
+                (ColorToken::CodeNumber, ColorToken::Code, 4.4011),
+            ],
+        ),
+        (
+            Theme::dark(),
+            [
+                (ColorToken::MutedForeground, ColorToken::Muted, 5.8574),
+                (
+                    ColorToken::DestructiveForeground,
+                    ColorToken::Destructive,
+                    1.6647,
+                ),
+                (ColorToken::CodeNumber, ColorToken::Code, 7.2598),
+            ],
+        ),
+    ] {
+        for (foreground, surface, expected) in readings {
+            let ratio = contrast(
+                theme.color(foreground).expect("theme color"),
+                theme.color(surface).expect("theme color"),
+            );
+            assert!(
+                (ratio - expected).abs() < 0.001,
+                "{} {} on {} is {ratio:.4}, recorded {expected}",
+                theme.mode(),
+                foreground.name(),
+                surface.name()
+            );
+        }
+    }
 }
 
 #[test]
@@ -182,7 +655,7 @@ fn set_rejects_a_value_of_the_wrong_kind() {
     );
     assert_eq!(
         theme.color(ColorToken::Primary),
-        Ok([37, 99, 235, 255]),
+        Ok([0, 0, 0, 255]),
         "a rejected write leaves the theme unchanged"
     );
 }
@@ -198,7 +671,7 @@ fn app_overrides_keep_the_mode_and_other_tokens() {
         .expect("color value for a color token");
     assert_eq!(theme.mode(), ThemeMode::Light);
     assert_eq!(theme.color(ColorToken::Primary), Ok([10, 20, 30, 255]));
-    assert_eq!(theme.color(ColorToken::Foreground), Ok([24, 24, 27, 255]));
+    assert_eq!(theme.color(ColorToken::Foreground), Ok([0, 0, 0, 255]));
 }
 
 #[test]
@@ -228,7 +701,11 @@ fn typed_accessors_return_the_theme_values() {
     assert_eq!(theme.radius(RadiusToken::Full), Ok(RadiusValue::Full));
     assert_eq!(
         theme.radius(RadiusToken::Medium),
-        Ok(RadiusValue::Points(6))
+        Ok(RadiusValue::Points(8))
+    );
+    assert_eq!(
+        theme.radius(RadiusToken::FourXLarge),
+        Ok(RadiusValue::Points(26))
     );
     assert_eq!(theme.font_size(FontSizeToken::Base), Ok(14));
     assert_eq!(theme.font_weight(FontWeightToken::Semibold), Ok(600));

@@ -57,7 +57,7 @@ pub enum Page {
     Data,
     /// disabled、read-only、invalid 与选中状态的静态矩阵。
     States,
-    /// 全部 24 个颜色角色与 light/dark/高对比度取值。
+    /// 24 个既有颜色角色与 light/dark/高对比度取值。
     Themes,
     /// 逻辑对齐、行序、方向性图标与 Tabs；矩阵同时渲染 LTR 与 RTL。
     Rtl,

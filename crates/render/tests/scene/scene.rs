@@ -945,7 +945,7 @@ fn paint_classes_resolve_colors_radius_and_opacity() {
         Some(token_color(ColorToken::Primary))
     );
     assert_eq!(button.border_width(), Some(1.0), "border is one point");
-    assert_eq!(button.radius(), 6.0, "rounded-md is a 6-point radius");
+    assert_eq!(button.radius(), 8.0, "rounded-md is an 8-point radius");
     assert_eq!(button.opacity(), 0.5, "opacity-50 halves the element paint");
 
     let text = scene
@@ -3161,8 +3161,8 @@ fn class_tokens_resolve_through_the_scene_theme() {
         Some(dark_token_color(ColorToken::Primary)),
         "the same class resolves through the dark theme"
     );
-    assert_eq!(light_style.radius(), 6.0);
-    assert_eq!(dark_style.radius(), 6.0, "non-color tokens stay identical");
+    assert_eq!(light_style.radius(), 8.0);
+    assert_eq!(dark_style.radius(), 8.0, "non-color tokens stay identical");
     assert_eq!(
         light.node(id).expect("light").rect(),
         dark.node(id).expect("dark").rect(),
