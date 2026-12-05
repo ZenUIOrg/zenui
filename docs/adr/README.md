@@ -46,7 +46,7 @@
 | [0042](0042-incremental-presentation-contract.md) | 增量呈现契约：快照结构共享、保留布局与 damage | accepted | 2026-12-01 | - |
 | [0043](0043-node-level-context-menu-runtime.md) | 节点级上下文菜单的运行时契约 | accepted | 2026-12-01 | supersedes [0013](0013-menu-and-tray-host-services.md) |
 | [0044](0044-typed-vocabulary-and-semantics.md) | 类型化词汇与语义：单一 registry、封闭 Role、快照 Semantics | accepted | 2026-12-01 | - |
-| [0045](0045-design-tokens-and-theming.md) | 设计 token、样式词表与主题 | accepted | 2026-12-01 | - |
+| [0045](0045-design-tokens-and-theming.md) | 设计 token、样式词表与主题 | superseded-in-part | 2026-12-01 | superseded by [0067](0067-bounded-relation-conditions-and-skin-as-data.md) |
 | [0046](0046-element-references-and-component-capabilities.md) | ElementRef 与组件能力 | superseded-in-part | 2026-12-01 | 计时能力由 [0063](0063-runtime-deadline-scheduling.md) 取代（已接受）；dismiss 与 set_timer 由 [0065](0065-element-ref-capability-surface.md) 移除（已接受）；dismiss 生命周期由 [0064](0064-overlay-facts-and-lifecycle.md) 取代（已接受） |
 | [0047](0047-unified-pointer-input.md) | 统一指针、悬停、滚轮与笔/触控输入 | accepted | 2026-12-01 | - |
 | [0048](0048-nested-scroll-containers.md) | 嵌套滚动容器与视口虚拟化 | accepted | 2026-12-01 | supersedes [0010](0010-scroll-is-presentation-state.md), [0011](0011-windowed-for-mounting.md) |
@@ -68,6 +68,7 @@
 | [0064](0064-overlay-facts-and-lifecycle.md) | Overlay 事实交付与生命周期关闭 | accepted | 2026-12-04 | supersedes [0046](0046-element-references-and-component-capabilities.md) |
 | [0065](0065-element-ref-capability-surface.md) | ElementRef 能力面收口：移除 dismiss 与 set_timer | accepted | 2026-12-04 | supersedes [0046](0046-element-references-and-component-capabilities.md) |
 | [0066](0066-unstyled-primitives-and-part-model.md) | 原语去样式化与部件模型 | accepted | 2026-12-06 | supersedes [0056](0056-component-api-conventions.md) |
+| [0067](0067-bounded-relation-conditions-and-skin-as-data.md) | 有界关系条件与皮肤即数据 | accepted | 2026-12-06 | supersedes [0045](0045-design-tokens-and-theming.md) |
 | 0023 | （未使用） | - | - | 编号保留，不复用 |
 | 0024 | （未使用） | - | - | 编号保留，不复用 |
 | 0025 | （未使用） | - | - | 编号保留，不复用 |

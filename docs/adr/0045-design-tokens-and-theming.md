@@ -1,6 +1,7 @@
 ---
-status: accepted
+status: superseded-in-part
 date: 2026-12-01
+superseded_by: [0067]
 ---
 
 # 设计 token、样式词表与主题
