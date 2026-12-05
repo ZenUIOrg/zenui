@@ -783,6 +783,34 @@ fn long_press_deadline_changes_advance_the_schedule_revision() {
 }
 
 #[test]
+fn releasing_root_pointer_capture_works_outside_a_turn() {
+    let mut app = Runtime::with_clock(FakeClock::new());
+    app.mount(|| {
+        view! { <view aria:label="surface" style:height={once(px(40.0))}>"Surface"</view> }
+    })
+    .expect("mount");
+    let surface = node(&app, "surface");
+    down(
+        &mut app,
+        surface,
+        PointerType::Touch,
+        4,
+        Point::new(0.0, 0.0),
+        0,
+    );
+    let armed = app.schedule_revision();
+    assert!(
+        app.release_pointer_capture(),
+        "a touch down leaves root pointer capture or sequence state"
+    );
+    assert!(
+        app.schedule_revision() > armed,
+        "releasing the root capture drops the pending deadline"
+    );
+    assert_eq!(deadline(&mut app), None);
+}
+
+#[test]
 fn releasing_pointer_capture_advances_the_schedule_revision() {
     let mut app = Runtime::with_clock(FakeClock::new());
     app.declare_windows(|catalog| {

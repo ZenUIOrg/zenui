@@ -431,14 +431,14 @@ impl Runtime {
     }
 
     /// 清除 headless 根树的指针捕获、hover 与按压序列；返回是否清除了状态。
+    ///
+    /// 可以直接在 turn 外调用；不要求调用方先安装 runtime 上下文。
     pub fn release_pointer_capture(&mut self) -> bool {
-        let mut released = false;
-        with_state(|state| {
-            released = state.pointer.capture.is_some()
-                || state.pointer.sequence.is_some()
-                || state.pointer.hover.contains_key(&TreeSlot::Root);
-            state.release_pointer_tree(TreeSlot::Root);
-        });
+        let mut state = self.state.borrow_mut();
+        let released = state.pointer.capture.is_some()
+            || state.pointer.sequence.is_some()
+            || state.pointer.hover.contains_key(&TreeSlot::Root);
+        state.release_pointer_tree(TreeSlot::Root);
         released
     }
 

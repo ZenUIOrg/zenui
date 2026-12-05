@@ -367,8 +367,11 @@ impl DeadlineRegistration {
     /// 标记该来源的下一截止、取消状态或可执行性已经变化。
     ///
     /// 这不是可见变化证据：只推进调度修订号，让宿主重新查询唯一截止唤醒。
-    /// 暂停/恢复、替换计时器等没有可见帧变化的入口也必须调用它。返回登记
-    /// 是否仍存活。
+    /// 暂停/恢复、替换计时器等没有可见帧变化的入口也必须调用它。
+    ///
+    /// 返回 `false` 表示唤醒没有布置：runtime 已释放、登记已注销或
+    /// Faulted，或者 State 正被借用（例如在状态借用内调用）。调用方不能
+    /// 把 `false` 当作“截止没有变化”。
     pub fn note_schedule_changed(&self) -> bool {
         let Some(state) = self.state.upgrade() else {
             return false;
@@ -916,7 +919,12 @@ impl Runtime {
         }
         prepared.sort_by_key(|work| work.order());
 
-        let work: u32 = prepared.iter().map(PreparedWork::due).sum();
+        // 来源的 due 计数来自公开 trait；饱和求和保证极端计数只在预算处
+        // 被截断，不会在 debug 构建里溢出 panic 或回绕成空批次。
+        let work = prepared
+            .iter()
+            .map(PreparedWork::due)
+            .fold(0_u32, u32::saturating_add);
         if work == 0 {
             let mut report = TurnReport::default();
             for fault in faults {

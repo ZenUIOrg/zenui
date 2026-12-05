@@ -81,8 +81,7 @@ fn a_touch_long_press_fires_from_the_timer_and_suppresses_click() {
         "the runtime publishes the long-press remainder"
     );
     assert_eq!(PRESSES.with(Cell::get), 0);
-    host.sync_deadline_timer()
-        .expect("arm the unique deadline timer");
+    // 测试 helper 与生产 `after_dispatch` 一样在消息派发后同步唯一唤醒。
     assert_eq!(
         host.deadline_target,
         host.hwnd(MAIN),
