@@ -699,6 +699,120 @@ fn releasing_capture_drops_the_gesture_and_the_click() {
 }
 
 #[test]
+fn long_press_deadline_changes_advance_the_schedule_revision() {
+    let mut app = Runtime::with_clock(FakeClock::new());
+    app.mount(|| {
+        view! { <view aria:label="surface" style:height={once(px(40.0))}>"Surface"</view> }
+    })
+    .expect("mount");
+    let surface = node(&app, "surface");
+
+    let before = app.schedule_revision();
+    down(
+        &mut app,
+        surface,
+        PointerType::Touch,
+        4,
+        Point::new(0.0, 0.0),
+        0,
+    );
+    assert!(
+        app.schedule_revision() > before,
+        "touch down arms a long-press deadline"
+    );
+    assert_eq!(deadline(&mut app), Some(Duration::from_millis(500)));
+
+    let armed = app.schedule_revision();
+    moved(
+        &mut app,
+        surface,
+        PointerType::Touch,
+        4,
+        Point::new(50.0, 0.0),
+        100,
+    );
+    assert!(
+        app.schedule_revision() > armed,
+        "moving past the slop cancels the deadline"
+    );
+    assert_eq!(deadline(&mut app), None);
+
+    down(
+        &mut app,
+        surface,
+        PointerType::Touch,
+        4,
+        Point::new(0.0, 0.0),
+        200,
+    );
+    let armed = app.schedule_revision();
+    up(
+        &mut app,
+        surface,
+        PointerType::Touch,
+        4,
+        Point::new(0.0, 0.0),
+        300,
+    );
+    assert!(
+        app.schedule_revision() > armed,
+        "releasing before the deadline removes it"
+    );
+    assert_eq!(deadline(&mut app), None);
+
+    down(
+        &mut app,
+        surface,
+        PointerType::Touch,
+        4,
+        Point::new(0.0, 0.0),
+        400,
+    );
+    let armed = app.schedule_revision();
+    app.set_gesture_settings(GestureSettings::new(
+        Duration::from_millis(100),
+        4.0,
+        8.0,
+        8.0,
+    ));
+    assert!(
+        app.schedule_revision() > armed,
+        "changing the long-press duration moves the deadline"
+    );
+    assert_eq!(deadline(&mut app), Some(Duration::from_millis(100)));
+}
+
+#[test]
+fn releasing_pointer_capture_advances_the_schedule_revision() {
+    let mut app = Runtime::with_clock(FakeClock::new());
+    app.declare_windows(|catalog| {
+        catalog.window(WindowSpec::new("main").primary(), |_| {
+            view! { <view aria:label="surface" style:height={once(px(40.0))}>"Surface"</view> }
+        })?;
+        Ok(())
+    })
+    .expect("declare the window");
+    let main = app.show("main").expect("show the window");
+    let surface = node_of(&app, main, "surface");
+    down(
+        &mut app,
+        surface,
+        PointerType::Touch,
+        4,
+        Point::new(0.0, 0.0),
+        0,
+    );
+    let armed = app.schedule_revision();
+    app.release_pointer_capture_of(main)
+        .expect("release the window capture");
+    assert!(
+        app.schedule_revision() > armed,
+        "releasing the capture drops the pending deadline"
+    );
+    assert_eq!(deadline(&mut app), None);
+}
+
+#[test]
 fn hiding_the_window_cancels_a_pending_long_press() {
     thread_local! {
         static PRESSES: Cell<u32> = const { Cell::new(0) };

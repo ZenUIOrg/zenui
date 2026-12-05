@@ -258,13 +258,16 @@ impl State {
         }
         // 手势随捕获与按压序列取消：End 不再派发，之后的抬起也不能命中
         // 已经结束的交互。文本拖选提示与按压序列共享生命周期。
-        self.pointer.gesture.clear_tree(tree);
+        let deadline_changed = self.pointer.gesture.clear_tree(tree);
         self.clear_text_press_in_tree(tree);
+        if deadline_changed {
+            self.bump_deadline_revision();
+        }
     }
 
     /// 一棵树关闭或隐藏时清理它的指针状态；捕获目标不再接收后续事件。
     pub(crate) fn release_pointer_tree(&mut self, tree: TreeSlot) {
-        self.pointer.gesture.clear_tree(tree);
+        let deadline_changed = self.pointer.gesture.clear_tree(tree);
         self.pointer.hover.remove(&tree);
         if self
             .pointer
@@ -291,6 +294,9 @@ impl State {
             self.pointer.last_click = None;
         }
         self.clear_text_press_in_tree(tree);
+        if deadline_changed {
+            self.bump_deadline_revision();
+        }
     }
 
     /// 树失焦、隐藏或关闭时丢弃它的文本拖选/多击提示。

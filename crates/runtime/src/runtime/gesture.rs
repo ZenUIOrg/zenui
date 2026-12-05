@@ -207,6 +207,16 @@ pub(crate) struct GestureState {
     frozen: VecDeque<(TreeSlot, GestureEmit)>,
 }
 
+/// 手势截止状态的只读签名。
+///
+/// 指针移动常发生在同一个 pending 会话内；只有最早长按截止或冻结队列
+/// 变化才需要让宿主重新布置唯一唤醒，签名因此不包含指针位置与时间。
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) struct DeadlineSignature {
+    earliest: Option<Duration>,
+    frozen: usize,
+}
+
 fn distance(left: Point, right: Point) -> f32 {
     let dx = left.x() - right.x();
     let dy = left.y() - right.y();
@@ -310,12 +320,39 @@ impl GestureState {
         self.settings = settings;
     }
 
-    /// 丢弃一棵树的会话与待取菜单；不派发 End。
-    pub(crate) fn clear_tree(&mut self, tree: TreeSlot) {
+    /// 影响 [`Self::next_timeout`] 的最小签名。
+    pub(crate) fn deadline_signature(&self) -> DeadlineSignature {
+        DeadlineSignature {
+            earliest: self
+                .sessions
+                .values()
+                .filter(|session| session.long_press_pending)
+                .map(|session| {
+                    session
+                        .first()
+                        .down_time
+                        .saturating_add(self.settings.long_press_time)
+                })
+                .min(),
+            frozen: self.frozen.len(),
+        }
+    }
+
+    /// 丢弃一棵树的会话、冻结事件与待取菜单；不派发 End。
+    ///
+    /// 返回是否改变了截止状态；调用方据此推进调度修订号。
+    pub(crate) fn clear_tree(&mut self, tree: TreeSlot) -> bool {
+        let pending = self
+            .sessions
+            .get(&tree)
+            .is_some_and(|session| session.long_press_pending);
         self.sessions.remove(&tree);
         if let TreeSlot::Window(key) = tree {
             self.menus.remove(key);
         }
+        let frozen = self.frozen.len();
+        self.frozen.retain(|(slot, _)| *slot != tree);
+        pending || self.frozen.len() != frozen
     }
 
     pub(crate) fn record_menu(&mut self, key: &'static str, target: NodeId, position: Point) {
@@ -786,13 +823,16 @@ impl State {
 }
 
 impl Runtime {
-    /// 设置手势阈值；宿主在启动时一次写入。
+    /// 设置手势阈值；宿主通常在启动时一次写入。
+    ///
+    /// 修改 pending 长按的最早截止时推进调度修订号，让宿主重新布置唤醒。
     pub fn set_gesture_settings(&mut self, settings: GestureSettings) {
-        self.state
-            .borrow_mut()
-            .pointer
-            .gesture
-            .set_settings(settings);
+        let mut state = self.state.borrow_mut();
+        let before = state.pointer.gesture.deadline_signature();
+        state.pointer.gesture.set_settings(settings);
+        if state.pointer.gesture.deadline_signature() != before {
+            state.bump_deadline_revision();
+        }
     }
 
     /// 当前手势阈值。
@@ -844,7 +884,13 @@ impl Runtime {
             node,
             hit_path,
         };
+        let before = with_state(|state| state.pointer.gesture.deadline_signature());
         let mut outcome = with_state(|state| state.pointer.gesture.observe(tree, &sample));
+        // 识别结果可能在派发前就改变最早长按截止；先推进修订号，派发失败
+        // 也不能让宿主停在旧的唤醒计划上。
+        if with_state(|state| state.pointer.gesture.deadline_signature()) != before {
+            with_state(|state| state.bump_deadline_revision());
+        }
         if outcome.suppress_click {
             // 第二根手指加入时发起抑制的是会话的第一根指针，而不是本次
             // 采样；按树抑制当前按压序列，跨窗口的序列不受影响。
@@ -873,7 +919,11 @@ impl Runtime {
             })
         });
         let Some(element) = element else {
-            with_state(|state| state.pointer.gesture.clear_tree(tree));
+            with_state(|state| {
+                if state.pointer.gesture.clear_tree(tree) {
+                    state.bump_deadline_revision();
+                }
+            });
             return Ok(false);
         };
         let kind = gesture_event_kind(emit.kind);
@@ -1269,12 +1319,33 @@ mod tests {
         let mut harness = Harness::new();
         harness.down(1, PointerType::Touch, point(0.0, 0.0), 0);
         assert!(harness.state.next_deadline().is_some());
-        harness.state.clear_tree(TreeSlot::Root);
+        assert!(harness.state.clear_tree(TreeSlot::Root));
         assert!(harness.state.next_deadline().is_none());
         assert!(harness.due(600).is_empty());
         let outcome = harness.up(1, PointerType::Touch, point(0.0, 0.0), 700);
         assert!(outcome.tap.is_none());
         assert!(!outcome.suppress_click);
+    }
+
+    #[test]
+    fn clearing_a_tree_drops_its_frozen_long_presses() {
+        let mut harness = Harness::new();
+        harness.down(1, PointerType::Touch, point(0.0, 0.0), 0);
+        let allowed = BTreeSet::from([TreeSlot::Root]);
+        assert_eq!(
+            harness
+                .state
+                .prepare_due(Duration::from_millis(600), &allowed),
+            1
+        );
+        assert!(harness.state.clear_tree(TreeSlot::Root));
+        assert!(harness.state.execute_next().is_none());
+        assert!(
+            harness
+                .state
+                .next_timeout(Duration::from_millis(600), &allowed)
+                .is_none()
+        );
     }
 
     #[test]

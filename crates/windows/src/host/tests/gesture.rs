@@ -69,7 +69,12 @@ fn a_touch_long_press_fires_from_the_timer_and_suppresses_click() {
     set_test_pointer(&mut host, PointerType::Touch, physical);
     clock.set(Duration::from_millis(1_000));
 
+    let revision = host.runtime.schedule_revision();
     pointer_message(&mut host, WM_POINTERDOWN, 9);
+    assert!(
+        host.runtime.schedule_revision() > revision,
+        "touch down must advance the schedule revision so the host re-arms"
+    );
     assert_eq!(
         host.runtime.next_timeout().next_timeout(),
         Some(Duration::from_millis(500)),
