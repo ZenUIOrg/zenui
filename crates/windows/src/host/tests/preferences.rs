@@ -1394,7 +1394,7 @@ fn a_hover_path_styles_the_ancestor_without_a_snapshot_change() {
             .expect("row geometry")
             .resolved_style()
             .background(),
-        Some(Color::Literal([37, 99, 235, 255])),
+        Some(Color::Literal([0, 0, 0, 255])),
         "hover: applies to the ancestor in the path"
     );
     assert!(

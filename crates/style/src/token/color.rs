@@ -56,6 +56,62 @@ pub enum ColorToken {
     Warning,
     /// `color.info`：信息状态的强调色。
     Info,
+    /// `color.card`：卡片表面底色。
+    Card,
+    /// `color.card-foreground`：卡片表面上的正文。
+    CardForeground,
+    /// `color.popover`：浮层表面底色。
+    Popover,
+    /// `color.popover-foreground`：浮层表面上的正文。
+    PopoverForeground,
+    /// `color.secondary`：次要操作底色。
+    Secondary,
+    /// `color.secondary-foreground`：次要操作底色上的正文。
+    SecondaryForeground,
+    /// `color.accent`：悬停与高亮表面底色。
+    Accent,
+    /// `color.accent-foreground`：悬停与高亮表面上的正文。
+    AccentForeground,
+    /// `color.chart-1`：图表系列一。
+    Chart1,
+    /// `color.chart-2`：图表系列二。
+    Chart2,
+    /// `color.chart-3`：图表系列三。
+    Chart3,
+    /// `color.chart-4`：图表系列四。
+    Chart4,
+    /// `color.chart-5`：图表系列五。
+    Chart5,
+    /// `color.sidebar`：侧栏表面底色。
+    Sidebar,
+    /// `color.sidebar-foreground`：侧栏表面上的正文。
+    SidebarForeground,
+    /// `color.sidebar-primary`：侧栏主操作底色。
+    SidebarPrimary,
+    /// `color.sidebar-primary-foreground`：侧栏主操作底色上的正文。
+    SidebarPrimaryForeground,
+    /// `color.sidebar-accent`：侧栏悬停与高亮表面底色。
+    SidebarAccent,
+    /// `color.sidebar-accent-foreground`：侧栏悬停与高亮表面上的正文。
+    SidebarAccentForeground,
+    /// `color.sidebar-border`：侧栏边框。
+    SidebarBorder,
+    /// `color.sidebar-ring`：侧栏焦点环。
+    SidebarRing,
+    /// `color.surface-foreground`：表面上的正文。
+    SurfaceForeground,
+    /// `color.code`：代码块表面底色。
+    Code,
+    /// `color.code-foreground`：代码块表面上的正文。
+    CodeForeground,
+    /// `color.code-highlight`：代码块高亮行底色。
+    CodeHighlight,
+    /// `color.code-number`：代码块行号。
+    CodeNumber,
+    /// `color.selection`：文本选区底色。
+    Selection,
+    /// `color.selection-foreground`：文本选区上的正文。
+    SelectionForeground,
 }
 
 impl ColorToken {

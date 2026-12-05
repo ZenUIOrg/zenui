@@ -1,6 +1,6 @@
 # 设计 token 与主题
 
-`zenui-style` 的 `token` 模块登记设计 token，`theme` 模块定义平台中立的 `Theme` 契约。class 词表把间距、圆角、字号、字重、行高、字距、边框宽度、滚动条宽度、不透明度、绘制变换与颜色声明发射为 token 引用，尺寸条件把断点档位发射为断点 token；场景构建时按 `SceneEnv` 携带的 `Theme` 解析成具体值。绘制调色板不再是独立的视觉权威：`RenderPalette::from_theme` 把颜色 token 映射成 intrinsic 视觉使用的颜色，场景构建时从同一主题派生并随场景交给绘制。迁移顺序见 [ADR-0045](../adr/0045-design-tokens-and-theming.md)。
+`zenui-style` 的 `token` 模块登记设计 token，`theme` 模块定义平台中立的 `Theme` 契约。class 词表把间距、圆角、字号、字重、行高、字距、边框宽度、滚动条宽度、不透明度、绘制变换与颜色声明发射为 token 引用，尺寸条件把断点档位发射为断点 token；场景构建时按 `SceneEnv` 携带的 `Theme` 解析成具体值。绘制调色板不再是独立的视觉权威：`RenderPalette::from_theme` 把颜色 token 映射成 intrinsic 视觉使用的颜色，场景构建时从同一主题派生并随场景交给绘制。决策见 [ADR-0045](../adr/0045-design-tokens-and-theming.md)、[ADR-0067](../adr/0067-bounded-relation-conditions-and-skin-as-data.md) 与 [ADR-0070](../adr/0070-shadcn-theme-roles-and-oklch.md)。
 
 ## Token 登记
 
@@ -8,9 +8,9 @@
 
 | 类别 | 枚举 | 名称前缀 | 数量 | 值表示 |
 | --- | --- | --- | --- | --- |
-| 颜色 | `ColorToken` | `color.` | 24 | RGBA 字节 |
+| 颜色 | `ColorToken` | `color.` | 52 | RGBA 字节 |
 | 间距 | `SpacingToken` | `space.` | 12 | 逻辑点，步长 × 4 |
-| 圆角 | `RadiusToken` | `radius.` | 6 | 固定逻辑点或胶囊 |
+| 圆角 | `RadiusToken` | `radius.` | 9 | 固定逻辑点或胶囊 |
 | 字号 | `FontSizeToken` | `font.size.` | 6 | 逻辑点 |
 | 字重 | `FontWeightToken` | `font.weight.` | 4 | 整数 |
 | 行高 | `LineHeightToken` | `font.line-height.` | 4 | 1/64 定点倍数 |
@@ -21,7 +21,7 @@
 | 动效曲线 | `MotionEasingToken` | `motion.easing.` | 3 | 千分比三次贝塞尔控制点 |
 | z 层级 | `ZLayerToken` | `z.` | 7 | 相对层级整数 |
 | 滚动条宽度 | `ScrollbarWidthToken` | `scrollbar.width.` | 3 | 逻辑点；`0` 隐藏滚动条 |
-| 尺寸断点 | `BreakpointToken` | `breakpoint.` | 4 | 逻辑点；最小尺寸阈值 |
+| 尺寸断点 | `BreakpointToken` | `breakpoint.` | 6 | 逻辑点；最小尺寸阈值 |
 | 不透明度 | `OpacityToken` | `opacity.` | 4 | 百分比整数（0–100） |
 | 绘制变换 | `TransformToken` | `transform.` | 10 | 平移 1/64 逻辑点、缩放千分比、旋转 1/64 度 |
 
@@ -30,7 +30,7 @@
 ### 刻度
 
 - 间距：`space.0`、`space.1`、`space.2`、`space.3`、`space.4`、`space.6`、`space.8`、`space.10`、`space.12`、`space.16`、`space.20`、`space.24`，对应 0、4、8、12、16、24、32、40、48、64、80、96 逻辑点。
-- 圆角：`radius.none`、`radius.sm`、`radius.md`、`radius.lg`、`radius.xl`、`radius.full`，对应 0、4、6、10、14 逻辑点与胶囊。
+- 圆角：`radius.none`、`radius.sm`、`radius.md`、`radius.lg`、`radius.xl`、`radius.2xl`、`radius.3xl`、`radius.4xl`、`radius.full`，对应 0、6、8、10、14、18、22、26 逻辑点与胶囊。
 - 字号：`font.size.xs`、`font.size.sm`、`font.size.base`、`font.size.lg`、`font.size.xl`、`font.size.2xl`，对应 11、12、14、16、20、24 逻辑点。
 - 字重：`font.weight.normal`、`font.weight.medium`、`font.weight.semibold`、`font.weight.bold`，对应 400、500、600、700。
 - 行高：`font.line-height.tight`、`font.line-height.normal`、`font.line-height.relaxed`、`font.line-height.loose`，对应 1.25、1.5、1.75、2.0。
@@ -40,7 +40,7 @@
 - 动效：`motion.duration.instant`、`fast`、`normal`、`slow` 对应 0、100、200、300 毫秒；`motion.easing.standard`、`decelerate`、`accelerate` 是三条内建曲线。
 - z 层级：`z.base`、`z.raised`、`z.sticky`、`z.overlay`、`z.modal`、`z.toast`、`z.tooltip` 对应 0、10、20、30、40、50、60。
 - 滚动条宽度：`scrollbar.width.none`、`scrollbar.width.thin`、`scrollbar.width.default` 对应 0、4、8 逻辑点；`none` 只隐藏覆盖层，滚动仍可用。`scrollbar-none`、`scrollbar-thin`、`scrollbar-auto` 分别引用这三项。
-- 尺寸断点：`breakpoint.sm`、`breakpoint.md`、`breakpoint.lg`、`breakpoint.xl` 对应 640、768、1024、1280 逻辑点。class 的 `sm:`…`xl:`、`h-sm:`…`h-xl:`、`@sm:`…`@xl:` 与 `@h-sm:`…`@h-xl:` 按这些阈值做最小尺寸比较；主题覆盖阈值后，视口与 container 条件同时使用新值。
+- 尺寸断点：`breakpoint.sm`、`breakpoint.md`、`breakpoint.lg`、`breakpoint.xl`、`breakpoint.3xl`、`breakpoint.4xl` 对应 640、768、1024、1280、1600、2000 逻辑点。class 的 `sm:`…`4xl:`、`h-sm:`…`h-4xl:`、`@sm:`…`@4xl:` 与 `@h-sm:`…`@h-4xl:` 按这些阈值做最小尺寸比较；主题覆盖阈值后，视口与 container 条件同时使用新值。
 - 不透明度：`opacity.25`、`opacity.50`、`opacity.75`、`opacity.100` 对应 25、50、75、100 百分比；`opacity-25/50/75/100` 分别引用这四项。
 - 绘制变换：`transform.translate-x.1/2`、`transform.translate-y.1/2`、`transform.scale.95/100/105`、`transform.rotate.90/180/270` 以定点分量存储对应的平移、缩放与旋转；class 的 `translate-*`、`scale-*`、`rotate-*` 分别引用这些 token。
 
@@ -72,19 +72,87 @@
 | `color.success` | 成功状态 | 高亮 |
 | `color.warning` | 警告状态 | 高亮 |
 | `color.info` | 信息状态 | 高亮 |
+| `color.card` | 卡片表面 | 窗口 |
+| `color.card-foreground` | 卡片上的正文 | 窗口文本 |
+| `color.popover` | 浮层表面 | 窗口 |
+| `color.popover-foreground` | 浮层上的正文 | 窗口文本 |
+| `color.secondary` | 次要操作底色 | 按钮底色 |
+| `color.secondary-foreground` | 次要操作上的正文 | 窗口文本 |
+| `color.accent` | 菜单项与选项的悬停、选中底色 | 高亮 |
+| `color.accent-foreground` | 强调底色上的正文 | 高亮文本 |
+| `color.chart-1` … `color.chart-5` | 图表系列色 | 高亮 |
+| `color.sidebar` | 侧栏底色 | 窗口 |
+| `color.sidebar-foreground` | 侧栏正文 | 窗口文本 |
+| `color.sidebar-primary` | 侧栏主强调底色 | 高亮 |
+| `color.sidebar-primary-foreground` | 侧栏主强调上的正文 | 高亮文本 |
+| `color.sidebar-accent` | 侧栏悬停、选中底色 | 按钮底色 |
+| `color.sidebar-accent-foreground` | 侧栏强调底色上的正文 | 窗口文本 |
+| `color.sidebar-border` | 侧栏边框 | 窗口边框 |
+| `color.sidebar-ring` | 侧栏焦点环 | 高亮 |
+| `color.surface-foreground` | 表面上的次要正文 | 窗口文本 |
+| `color.code` | 代码块底色 | 窗口 |
+| `color.code-foreground` | 代码块正文 | 窗口文本 |
+| `color.code-highlight` | 代码块高亮行底色 | 按钮底色 |
+| `color.code-number` | 代码块行号 | 次要文本 |
+| `color.selection` | 文本选区底色 | 高亮 |
+| `color.selection-foreground` | 文本选区上的正文 | 高亮文本 |
 
-系统高对比度没有独立的破坏性、成功、警告与信息颜色，因此这些角色及其 hover 变体与 `primary` 共用高亮色；`overlay` 保留半透明合成。
+系统高对比度没有独立的破坏性、成功、警告、信息与图表颜色，因此这些角色及其 hover 变体与 `primary`、`accent`、`selection`、`sidebar-primary` 共用高亮色，写在它们上面的正文取高亮文本；`overlay` 保留半透明合成。
+
+### shadcn 变量映射
+
+shadcn 的 `:root` 给出 40 个颜色变量与 `--radius`，`.dark` 给出同名的 40 个颜色变量，`@theme inline` 给出 radius 档位、`3xl`/`4xl` 断点与三个字体变量。每个变量对应一个 token，或在这里显式记为不适用：
+
+| shadcn 变量 | token |
+| --- | --- |
+| `--background`、`--foreground` | `color.background`、`color.foreground` |
+| `--card`、`--card-foreground` | `color.card`、`color.card-foreground` |
+| `--popover`、`--popover-foreground` | `color.popover`、`color.popover-foreground` |
+| `--primary`、`--primary-foreground` | `color.primary`、`color.primary-foreground` |
+| `--secondary`、`--secondary-foreground` | `color.secondary`、`color.secondary-foreground` |
+| `--muted`、`--muted-foreground` | `color.muted`、`color.muted-foreground` |
+| `--accent`、`--accent-foreground` | `color.accent`、`color.accent-foreground` |
+| `--destructive`、`--destructive-foreground` | `color.destructive`、`color.destructive-foreground` |
+| `--border`、`--input`、`--ring` | `color.border`、`color.input`、`color.ring` |
+| `--chart-1` … `--chart-5` | `color.chart-1` … `color.chart-5` |
+| `--sidebar`、`--sidebar-foreground`、`--sidebar-primary`、`--sidebar-primary-foreground`、`--sidebar-accent`、`--sidebar-accent-foreground`、`--sidebar-border`、`--sidebar-ring` | 同名的 `color.sidebar*` |
+| `--surface`、`--surface-foreground` | `color.surface`、`color.surface-foreground` |
+| `--code`、`--code-foreground`、`--code-highlight`、`--code-number` | `color.code`、`color.code-foreground`、`color.code-highlight`、`color.code-number` |
+| `--selection`、`--selection-foreground` | `color.selection`、`color.selection-foreground` |
+| `--radius` | `radius.lg` |
+| `--radius-sm`、`--radius-md`、`--radius-lg`、`--radius-xl`、`--radius-2xl`、`--radius-3xl`、`--radius-4xl` | `radius.sm`、`radius.md`、`radius.lg`、`radius.xl`、`radius.2xl`、`radius.3xl`、`radius.4xl` |
+| `--breakpoint-3xl`、`--breakpoint-4xl` | `breakpoint.3xl`、`breakpoint.4xl` |
+| `--font-sans`、`--font-heading`、`--font-mono` | 不适用 |
+
+- **取值**：浅色主题的颜色是 `:root` 的 oklch 源值，深色主题的颜色是 `.dark` 的 oklch 源值，都经 [`Oklch::to_rgba`](#oklch-转换) 转换成 RGBA 字节。`var(--x)` 引用取目标角色的源值；`--chart-1`…`--chart-5` 引用 Tailwind 蓝色档位，按那五个档位的 oklch 源值转换。
+- **圆角**：`--radius: 0.625rem` 按 1rem = 16 逻辑点换算是 10 逻辑点；`sm`/`md`/`lg`/`xl`/`2xl`/`3xl`/`4xl` 是它的 0.6、0.8、1、1.4、1.8、2.2、2.6 倍。
+- **字体**：`--font-sans`、`--font-heading`、`--font-mono` 在参考应用里由字体加载器给出家族名（Geist 与 Geist Mono），不是主题取值。ZenUI 的字体由 `TextAssets` 按家族名登记字体字节，token 登记里没有字体家族类别，因此这三个变量记为不适用。
+- **专有角色**：`primary-hover`、`primary-pressed`、`destructive-hover`、`disabled-foreground`、`ring-border`、`muted-hover`、`muted-pressed` 没有 shadcn 变量，按规则派生：hover 是主色与背景按 80% 合成，pressed 是 70%；`disabled-foreground` 与 `ring-border` 是各自来源与背景按 50% 合成；`muted-hover` 与 `muted-pressed` 在浅色下是 oklch(0.94 0 0) 与 oklch(0.90 0 0)，在深色下是 `accent` 与 oklch(0.42 0 0)。`overlay`、`shadow`、`success`、`warning`、`info` 保持原有取值。
+
+### 对比度
+
+主题承诺 13 组正文角色与所在表面在浅色、深色与高对比度下达到 WCAG AA（4.5:1）：每个 `*-foreground` 角色与它的表面，加上 `foreground` on `background` 与 `muted-foreground` on `background`。
+
+shadcn 自身的取值有三组低于 AA，读数固定在测试里：
+
+| 组合 | 浅色 | 深色 |
+| --- | --- | --- |
+| `muted-foreground` on `muted` | 4.35 | 5.86 |
+| `destructive-foreground` on `destructive` | 4.47 | 1.66 |
+| `code-number` on `code` | 4.40 | 7.26 |
+
+这三组取值没有被调整；皮肤不应把它们用于正文。
 
 ## 主题
 
 `Theme` 把每个 `TokenId` 映射到 `TokenValue`：
 
-- `Theme::light()` 使用登记的基础值，颜色是浅色外观。
+- `Theme::light()` 使用登记的基础值，颜色是 shadcn `:root` 的取值。
 - `Theme::dark()` 复用非颜色 token，替换全部颜色。
 - `Theme::high_contrast(HighContrastColors)` 用宿主采样的系统颜色替换全部颜色。
 - `Theme::empty()` 返回没有任何值的自定义主题。
 
-前三种主题覆盖全部 87 个 token；`empty` 需要应用逐项填入。`get` 与类型化访问器在缺失时返回 `MissingToken`，不会回退默认值；`set` 校验值形状，类别不匹配返回 `TokenValueMismatch` 且不改写主题。应用覆盖从内建主题出发改写个别 token，`mode` 保持不变；从 `empty` 开始填满则得到 `ThemeMode::Custom`。
+前三种主题覆盖全部 134 个 token；`empty` 需要应用逐项填入。`get` 与类型化访问器在缺失时返回 `MissingToken`，不会回退默认值；`set` 校验值形状，类别不匹配返回 `TokenValueMismatch` 且不改写主题。应用覆盖从内建主题出发改写个别 token，`mode` 保持不变；从 `empty` 开始填满则得到 `ThemeMode::Custom`。
 
 ```rust,ignore
 let mut theme = Theme::light();
@@ -96,6 +164,12 @@ let accent = theme.color(ColorToken::Primary)?;
 ```
 
 高对比度是宿主偏好，不是本 crate 的状态。宿主按 `HighContrastColors` 的九个字段采样系统窗口、文本、按钮底色、按钮悬停底纹、按钮按下底纹、次要文本、高亮、高亮文本与窗口边框颜色，再交给 `Theme::high_contrast`；`zenui-style` 不包含平台类型或 OS 调用。`HighContrastColors` 只有这一个定义，渲染层 re-export 它，宿主不必维护第二份形状。
+
+### oklch 转换
+
+`zenui_style::theme::Oklch` 把 shadcn 主题里的 oklch 颜色转换成 sRGB 的 RGBA 字节。转换按 CSS Color 4 的 OKLab → 线性 sRGB 矩阵进行；超出 sRGB 色域时保持亮度与色相，把色度二分 16 次收敛到色域内；通道裁剪到 `[0, 1]`，按 sRGB 传递函数编码，乘以 255 后四舍五入，alpha 同样取整。转换是纯函数，不读环境、主题或平台状态，同样的输入得到同样的字节。
+
+固定读数：`oklch(0.922 0 0)` 是 `[229, 229, 229, 255]`，`oklch(0.577 0.245 27.325)` 是 `[228, 0, 22, 255]`（超出 sRGB 色域），`oklch(0.623 0.214 259.815)` 是 `[50, 128, 255, 255]`，`oklch(1 0 0 / 10%)` 是 `[255, 255, 255, 26]`。
 
 ## 主题到绘制调色板
 
@@ -114,12 +188,12 @@ let accent = theme.color(ColorToken::Primary)?;
 | `accent`、`accent_hover`、`accent_pressed` | `color.primary`、`color.primary-hover`、`color.primary-pressed` |
 | `danger`、`danger_hover` | `color.destructive`、`color.destructive-hover` |
 | `ring`、`ring_border` | `color.ring`、`color.ring-border` |
-| `selection` | `color.primary` 的 RGB，alpha 80 |
+| `selection` | `color.primary` 的 RGB，alpha 80；内建主题下与 `color.selection` 取值相同 |
 | `caret` | `color.foreground` |
 | `scrollbar_track` | light 与自定义主题用 `color.foreground` 的 RGB、alpha 28；dark 用 alpha 32；高对比度用不透明的 `color.muted` |
 | `scrollbar_thumb` | light、dark 与自定义主题用 `color.muted-foreground` 的 RGB、alpha 190；高对比度用不透明的 `color.border` |
 
-内建 light、dark 与高对比度主题因此逐字段复现迁移前的调色板；没有独立 token 的 selection、caret 与滚动条只由上表的 RGB 与 alpha 派生。主题缺少任一被映射的颜色 token 时，场景构建返回 `MissingThemeToken`，不回退默认值。
+调色板逐字段来自上表的 token；没有独立 token 的 selection、caret 与滚动条只由上表的 RGB 与 alpha 派生。主题缺少任一被映射的颜色 token 时，场景构建返回 `MissingThemeToken`，不回退默认值。
 
 调色板在场景构建时从 `SceneEnv` 的主题派生一次，存入 `Scene`：`Scene::palette()` 是绘制记录缓存、GPU 编码与清屏色共用的唯一来源。`PaintCache::prepare` 与 `GpuRenderer` 不再接受独立调色板参数；主题变化经场景进入绘制，调色板变化仍会触发整客户区回退。`RenderPalette` 没有内建构造器或 `Default`：`from_theme` 是唯一入口，调色板始终从主题派生，不落回内建调色板。
 
@@ -139,8 +213,8 @@ class 词表是封闭的 token 名表，不是数值表：每条声明携带 `St
 | `outline`、`outline-0`、`outline-2`、`ring`、`ring-0`、`ring-2` | `border-width.*` | 外轮廓/焦点环宽度；`ring` 同时设置环色 |
 | `outline-default`、`outline-accent`、`outline-ring`、`outline-ring-border`、`ring-border` | `color.border`、`color.primary`、`color.ring`、`color.ring-border` | 外轮廓颜色；未声明时绘制回落到调色板 `ring` |
 | `outline-offset-*`、`ring-offset-*` | `space.*` | 外轮廓与边框盒之间的间隙 |
-| `outline-radius-none/sm/md/lg/xl/full` | `radius.*` | 外轮廓圆角；未声明时跟随元素圆角外扩 |
-| `rounded-none/sm/md/lg/xl/full` | `radius.*` | 圆角；`full` 取较短边的一半 |
+| `outline-radius-none/sm/md/lg/xl/2xl/3xl/4xl/full` | `radius.*` | 外轮廓圆角；未声明时跟随元素圆角外扩 |
+| `rounded-none/sm/md/lg/xl/2xl/3xl/4xl/full` | `radius.*` | 圆角；`full` 取较短边的一半 |
 | `text-xs/sm/base/lg/xl/2xl` | `font.size.*` | 字号 |
 | `font-normal/medium/semibold/bold` | `font.weight.*` | 字重 |
 | `leading-tight/normal/relaxed/loose` | `font.line-height.*` | 行高倍数 |
@@ -165,6 +239,7 @@ class 词表是封闭的 token 名表，不是数值表：每条声明携带 `St
 - 颜色 token 解析成 `Color::Literal` 字节，几何与排版 token 解析成逻辑点、字重或倍数；`ResolvedStyle` 因此已经包含主题取值。`shadow.*` 解析成偏移、模糊、扩散与 `color.shadow` 的具体字节；`transition-*` 把时长与曲线 token 解析成毫秒与 `CubicBezier`。
 - 主题缺少被引用的 token 时场景返回 `MissingStyleToken`，不回退默认值。调色板派生先于样式解析：缺少调色板颜色 token 的主题会先得到 `MissingThemeToken`。
 - inline `style:*` 的颜色用 `Color::Token(ColorToken)` 引用同一套颜色 token，场景构建时解析成 `Color::Literal`；class 颜色与 inline token 走同一条主题解析，缺失值同样返回 `MissingStyleToken`。
+- inline `Color::TokenAlpha(token, percent)` 先按主题解析成 RGBA，再把 alpha 通道乘以百分比并四舍五入；主题自带的 alpha 也参与缩放（深色主题的 `sidebar-border` 是 26，缩放 50% 后是 13）。
 
 ## 主题的来源
 
@@ -186,7 +261,7 @@ class 词表是封闭的 token 名表，不是数值表：每条声明携带 `St
 | 反馈与展示（`Progress`/`Spinner`/`Separator`/`Badge`/`Avatar`/`Skeleton`） | 颜色、间距、圆角、字号、尺寸 | 色调只选择 accent/destructive/中性或状态 token；循环动画只声明 `animate-*` |
 | 表格、树与滑块 | 颜色、间距、圆角、字号、z 层级、动效 | 行状态（选中/禁用/斑马纹）来自 token；滑块轨道与 thumb 只使用控件/强调色 token |
 
-gallery 的 themes 页渲染全部 24 个颜色角色，数据表页、高对比度页与 RTL 页各自覆盖组件在不同主题与方向下的替换值；离屏黄金矩阵对每个页面渲染 light/dark/高对比度 × 100%/150% 组合。高对比度把每个颜色角色映射到宿主采样的系统颜色，组件不需要单独分支。
+gallery 的 themes 页渲染 24 个既有颜色角色，数据表页、高对比度页与 RTL 页各自覆盖组件在不同主题与方向下的替换值；离屏黄金矩阵对每个页面渲染 light/dark/高对比度 × 100%/150% 组合。高对比度把每个颜色角色映射到宿主采样的系统颜色，组件不需要单独分支。
 
 ## 迁移边界
 
@@ -204,9 +279,11 @@ class 词表是封闭的 token 名表：`bg-[#ff0000]`、`p-[7px]`、`rounded-[3
 
 单元测试固定了以下事实：每个 token 恰有一条登记并完成名称往返；登记名称唯一且按类别分组；未知、空与大小写不符的名称返回错误；各数值刻度单调递增，字距刻度关于 `normal` 对称；内建主题为每个 token 提供同类别值；缺失 token 与类别不匹配是显式错误；高对比度按上表映射系统颜色；每个既有 class utility 在浅色主题下解析成迁移前的默认值，深色主题只改变颜色 token；`inset-*`、`inset-x-*`、`inset-y-*` 与单边 inset 共用间距刻度，`static`、`relative`、`absolute`、`h-full`、`aspect-square`、`aspect-video` 是字面值，非法步长与未知比例在展开期报错；`z-*` 映射到 `z.*` token、状态变体被拒绝、主题覆盖值（含负值）进入场景顺序；`bg-[#ff0000]`、`p-[7px]`、`rounded-[3px]` 等硬编码值不是 class utility；内建 light/dark 主题派生的调色板逐字段等于迁移前的调色板，自定义主题按文档化的 alpha 派生 selection、caret 与滚动条；空主题缺少调色板颜色 token 是显式错误。
 
-场景与像素测试固定了主题的消费行为：`shadow-*` 解析成 token 几何与 `color.shadow` 颜色且只扩大绘制范围，`transition-*` 解析成毫秒与曲线并只在目标变化时产生中间帧，`opacity-*` 与绘制变换按主题 token 进入 `ResolvedStyle` 且不改变稳定几何；同一快照在浅色与深色主题下得到不同的颜色但相同几何；自定义主题覆盖间距 token 会改变布局；调色板完整但不含 class 引用 token 的主题是 `MissingStyleToken`；inline `Color::Token` 与 class 颜色一样按环境主题解析，缺失时是 `MissingStyleToken`；场景报告从环境主题派生的调色板，主题切换改变调色板与像素但保留几何；空主题缺少调色板颜色 token 是 `MissingThemeToken`；高对比度主题把清屏色与内建视觉改为系统颜色，且不修改环境主题。尺寸断点同样由主题提供：场景测试用覆盖后的 `breakpoint.*` 验证视口与 container 条件同时使用新阈值；缺失断点 token 是 `MissingStyleToken`。外轮廓与焦点环走同一条 token 路径：`outline-*`/`ring-*` 的宽度、间隙、颜色与圆角进入 `ResolvedStyle`，像素测试覆盖带宽、间隙、圆角与窗口 scale 以及 light/dark/高对比度取值；`focus-visible:ring` 只在键盘模态绘制，场景测试固定矩形、命中与 UIA 边界不变。
+主题测试另外固定：oklch 转换的读数（白、黑、无彩色、四个调色板读数、alpha 取整与超色域收敛）；shadcn 的 40 个颜色源值在浅色与深色主题下逐个转换成登记值；专有角色按派生规则复算；没有 shadcn 变量的角色保持原值；13 组正文角色与表面在浅色、深色与高对比度样本下达到 AA，三组低于 AA 的读数保持不变。
 
-gallery 的 themes 页渲染全部 24 个颜色角色并列出名称；13 个页面的离屏矩阵在 light/dark/高对比度 × 100%/150% 下解析同一套 token。组件样式表的颜色、间距、圆角、阴影与动效声明都来自 token 或 intrinsic 调色板，组件代码不包含 RGBA 字面值；`cargo test -p zenui-ui --locked` 与各组件入口测试固定变体到 token 的映射。
+场景与像素测试固定了主题的消费行为：`shadow-*` 解析成 token 几何与 `color.shadow` 颜色且只扩大绘制范围，`transition-*` 解析成毫秒与曲线并只在目标变化时产生中间帧，`opacity-*` 与绘制变换按主题 token 进入 `ResolvedStyle` 且不改变稳定几何；同一快照在浅色与深色主题下得到不同的颜色但相同几何；自定义主题覆盖间距 token 会改变布局；调色板完整但不含 class 引用 token 的主题是 `MissingStyleToken`；inline `Color::Token` 与 class 颜色一样按环境主题解析，缺失时是 `MissingStyleToken`；新角色经 inline `Color::TokenAlpha` 先按主题解析再缩放 alpha；场景报告从环境主题派生的调色板，主题切换改变调色板与像素但保留几何；空主题缺少调色板颜色 token 是 `MissingThemeToken`；高对比度主题把清屏色与内建视觉改为系统颜色，且不修改环境主题。尺寸断点同样由主题提供：场景测试用覆盖后的 `breakpoint.*` 验证视口与 container 条件同时使用新阈值；缺失断点 token 是 `MissingStyleToken`。外轮廓与焦点环走同一条 token 路径：`outline-*`/`ring-*` 的宽度、间隙、颜色与圆角进入 `ResolvedStyle`，像素测试覆盖带宽、间隙、圆角与窗口 scale 以及 light/dark/高对比度取值；`focus-visible:ring` 只在键盘模态绘制，场景测试固定矩形、命中与 UIA 边界不变。
+
+gallery 的 themes 页渲染 24 个既有颜色角色并列出名称；13 个页面的离屏矩阵在 light/dark/高对比度 × 100%/150% 下解析同一套 token。组件样式表的颜色、间距、圆角、阴影与动效声明都来自 token 或 intrinsic 调色板，组件代码不包含 RGBA 字面值；`cargo test -p zenui-ui --locked` 与各组件入口测试固定变体到 token 的映射。
 
 ```sh,ignore
 cargo test -p zenui-style --locked
@@ -218,4 +295,7 @@ cargo test -p zenui-gallery --locked
 - [样式与输入](../guide/样式与输入.md)：当前 class、条件与 typed inline style 的实际行为。
 - [类型化词汇登记](词汇登记.md)：intrinsic、Role、属性键与事件键的登记；token 是独立的样式词表。
 - [架构总览](../../ARCHITECTURE.md)：分层、依赖图与模块地图。
-- [ADR-0045](../adr/0045-design-tokens-and-theming.md)：设计 token、样式词表与主题的目标决策（当前状态 proposed）。
+- [ADR-0045](../adr/0045-design-tokens-and-theming.md)：设计 token、样式词表与主题的最初决策；条件面与组件内置 class 组合已被取代。
+- [ADR-0067](../adr/0067-bounded-relation-conditions-and-skin-as-data.md)：有界关系条件与皮肤即数据。
+- [ADR-0069](../adr/0069-condition-stacking.md)：条件叠加表示与叠加 rank。
+- [ADR-0070](../adr/0070-shadcn-theme-roles-and-oklch.md)：shadcn 语义颜色角色、oklch 转换与对比度契约。

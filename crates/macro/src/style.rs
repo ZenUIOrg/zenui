@@ -163,6 +163,8 @@ fn breakpoint_tokens(breakpoint: zenui_style::Breakpoint) -> TokenStream {
         zenui_style::Breakpoint::Medium => quote! { Medium },
         zenui_style::Breakpoint::Large => quote! { Large },
         zenui_style::Breakpoint::XLarge => quote! { XLarge },
+        zenui_style::Breakpoint::ThreeXLarge => quote! { ThreeXLarge },
+        zenui_style::Breakpoint::FourXLarge => quote! { FourXLarge },
     }
 }
 

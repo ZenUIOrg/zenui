@@ -1,0 +1,190 @@
+//! oklch 到 sRGB 的确定性转换。
+//!
+//! shadcn 的主题变量以 oklch 书写，ZenUI 的主题值是 RGBA 字节。本模块按 CSS
+//! Color 4 的 OKLab → 线性 sRGB 矩阵转换；超出 sRGB 色域时按色度二分收敛到
+//! 色域内再裁剪；按 sRGB 传递函数编码后四舍五入到字节。转换是纯函数：同样
+//! 的输入得到同样的字节，不读环境、主题或平台状态。
+
+/// 一个 oklch 颜色。
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Oklch {
+    /// 感知亮度；0 是黑，1 是白。
+    pub lightness: f64,
+    /// 色度；0 是无彩色。
+    pub chroma: f64,
+    /// 色相角，单位是度。
+    pub hue: f64,
+    /// 不透明度，0–1。
+    pub alpha: f64,
+}
+
+/// 判定通道在色域内的容差；CSS 的 sRGB 边界按 `[0, 1]` 比较，这里留出浮点余量。
+const GAMUT_EPSILON: f64 = 1e-6;
+
+/// 色度二分的迭代次数；固定次数让收敛结果与平台无关。
+const GAMUT_ITERATIONS: usize = 16;
+
+impl Oklch {
+    /// 不透明的 oklch 颜色。
+    pub const fn new(lightness: f64, chroma: f64, hue: f64) -> Self {
+        Self {
+            lightness,
+            chroma,
+            hue,
+            alpha: 1.0,
+        }
+    }
+
+    /// 带 alpha 的 oklch 颜色。
+    pub const fn with_alpha(lightness: f64, chroma: f64, hue: f64, alpha: f64) -> Self {
+        Self {
+            lightness,
+            chroma,
+            hue,
+            alpha,
+        }
+    }
+
+    /// 转换成 sRGB 的 RGBA 字节。
+    ///
+    /// 步骤是：OKLab → 线性 sRGB；超出 sRGB 色域时保持亮度与色相，把色度
+    /// 二分 16 次收敛到色域内；通道裁剪到 `[0, 1]`；按 sRGB 传递函数编码；
+    /// 乘以 255 后四舍五入。alpha 同样乘以 255 后四舍五入。
+    pub fn to_rgba(self) -> [u8; 4] {
+        let (red, green, blue) = linear_srgb(self.lightness, self.chroma, self.hue);
+        [
+            to_byte(encode(red)),
+            to_byte(encode(green)),
+            to_byte(encode(blue)),
+            to_byte(self.alpha),
+        ]
+    }
+}
+
+fn linear_srgb(lightness: f64, chroma: f64, hue: f64) -> (f64, f64, f64) {
+    let radians = hue.to_radians();
+    let (sin, cos) = (radians.sin(), radians.cos());
+    let direct = oklab_to_linear(lightness, chroma * cos, chroma * sin);
+    if in_gamut(direct) {
+        return clamp(direct);
+    }
+    let (mut low, mut high) = (0.0, chroma);
+    for _ in 0..GAMUT_ITERATIONS {
+        let middle = (low + high) / 2.0;
+        if in_gamut(oklab_to_linear(lightness, middle * cos, middle * sin)) {
+            low = middle;
+        } else {
+            high = middle;
+        }
+    }
+    clamp(oklab_to_linear(lightness, low * cos, low * sin))
+}
+
+fn oklab_to_linear(lightness: f64, a: f64, b: f64) -> (f64, f64, f64) {
+    let l = (lightness + 0.3963377774 * a + 0.2158037573 * b).powi(3);
+    let m = (lightness - 0.1055613458 * a - 0.0638541728 * b).powi(3);
+    let s = (lightness - 0.0894841775 * a - 1.2914855480 * b).powi(3);
+    (
+        4.0767416621 * l - 3.3077115913 * m + 0.2309699292 * s,
+        -1.2684380046 * l + 2.6097574011 * m - 0.3413193965 * s,
+        -0.0041960863 * l - 0.7034186147 * m + 1.7076147010 * s,
+    )
+}
+
+fn in_gamut(channels: (f64, f64, f64)) -> bool {
+    let (red, green, blue) = channels;
+    [red, green, blue]
+        .into_iter()
+        .all(|channel| (-GAMUT_EPSILON..=1.0 + GAMUT_EPSILON).contains(&channel))
+}
+
+fn clamp(channels: (f64, f64, f64)) -> (f64, f64, f64) {
+    let (red, green, blue) = channels;
+    (
+        red.clamp(0.0, 1.0),
+        green.clamp(0.0, 1.0),
+        blue.clamp(0.0, 1.0),
+    )
+}
+
+fn encode(channel: f64) -> f64 {
+    if channel <= 0.0031308 {
+        12.92 * channel
+    } else {
+        1.055 * channel.powf(1.0 / 2.4) - 0.055
+    }
+}
+
+fn to_byte(value: f64) -> u8 {
+    let scaled = (value.clamp(0.0, 1.0) * 255.0 + 0.5).floor();
+    u8::try_from(scaled as i64).unwrap_or(u8::MAX)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Oklch;
+
+    #[test]
+    fn white_and_black_are_exact() {
+        assert_eq!(Oklch::new(1.0, 0.0, 0.0).to_rgba(), [255, 255, 255, 255]);
+        assert_eq!(Oklch::new(0.0, 0.0, 0.0).to_rgba(), [0, 0, 0, 255]);
+    }
+
+    #[test]
+    fn neutral_colors_stay_achromatic() {
+        let (red, green, blue, alpha) = {
+            let [red, green, blue, alpha] = Oklch::new(0.5, 0.0, 137.0).to_rgba();
+            (red, green, blue, alpha)
+        };
+        assert_eq!(red, green);
+        assert_eq!(green, blue);
+        assert_eq!(alpha, 255);
+    }
+
+    #[test]
+    fn palette_readings_are_fixed() {
+        assert_eq!(
+            Oklch::new(0.922, 0.0, 0.0).to_rgba(),
+            [229, 229, 229, 255],
+            "light border"
+        );
+        assert_eq!(
+            Oklch::new(0.577, 0.245, 27.325).to_rgba(),
+            [228, 0, 22, 255],
+            "light destructive：超出 sRGB 色域，色度收敛后的读数"
+        );
+        assert_eq!(
+            Oklch::new(0.623, 0.214, 259.815).to_rgba(),
+            [50, 128, 255, 255],
+            "chart-2"
+        );
+        assert_eq!(
+            Oklch::new(0.704, 0.191, 22.216).to_rgba(),
+            [255, 101, 104, 255],
+            "dark destructive"
+        );
+    }
+
+    #[test]
+    fn alpha_scales_to_the_nearest_byte() {
+        assert_eq!(
+            Oklch::with_alpha(1.0, 0.0, 0.0, 0.10).to_rgba(),
+            [255, 255, 255, 26]
+        );
+        assert_eq!(
+            Oklch::with_alpha(1.0, 0.0, 0.0, 0.15).to_rgba(),
+            [255, 255, 255, 38]
+        );
+        assert_eq!(Oklch::with_alpha(1.0, 0.0, 0.0, 0.0).to_rgba()[3], 0);
+    }
+
+    #[test]
+    fn out_of_gamut_colors_come_back_inside_the_gamut() {
+        let saturated = Oklch::new(0.7, 0.4, 150.0).to_rgba();
+        let repeated = Oklch::new(0.7, 0.4, 150.0).to_rgba();
+        assert_eq!(saturated, repeated, "转换没有隐藏状态");
+        let [red, green, blue, alpha] = saturated;
+        assert!(red < 255 && green < 255 && blue < 255, "{saturated:?}");
+        assert_eq!(alpha, 255);
+    }
+}

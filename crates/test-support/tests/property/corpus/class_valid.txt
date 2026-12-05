@@ -15,14 +15,14 @@ text-default text-muted text-inverse text-disabled
 border border-0 border-2 border-solid border-none border-default border-accent
 outline outline-0 outline-2 outline-default outline-accent outline-ring outline-ring-border
 ring ring-0 ring-2 ring-border
-rounded-none rounded-sm rounded-md rounded-lg rounded-xl rounded-full
+rounded-none rounded-sm rounded-md rounded-lg rounded-xl rounded-2xl rounded-3xl rounded-4xl rounded-full
 opacity-25 opacity-50 opacity-75 opacity-100
 stroke stroke-0 stroke-2 scrollbar-auto scrollbar-none
 border-t border-r-0 border-b-2 border-l-2
 px-2 py-3 pt-4 pr-6 pb-8 pl-10 p-0 gap-6
 w-4 h-6 min-w-4 min-h-6 max-w-8 max-h-12
 inset-x-2 inset-y-4 inset-0 top-1 right-2 bottom-3 left-4
-outline-offset-2 ring-offset-1 outline-radius-md outline-radius-full
+outline-offset-2 ring-offset-1 outline-radius-md outline-radius-2xl outline-radius-3xl outline-radius-4xl outline-radius-full
 cursor-default cursor-text cursor-pointer cursor-grab cursor-grabbing
 cursor-col-resize cursor-row-resize cursor-not-allowed
 hover:bg-accent active:bg-control-pressed focus-visible:ring checked:bg-accent
@@ -36,3 +36,5 @@ flex-row　items-center　gap-2
 grid flex grid-cols-3 grid-rows-2 grid-cols-auto grid-cols-min grid-cols-max grid-cols-none grid-cols-fixed-4
 auto-cols-auto auto-cols-min auto-cols-max auto-cols-fr auto-cols-8 auto-rows-auto auto-rows-fr auto-rows-4
 col-span-2 row-span-3 col-span-full row-span-full grid-flow-row grid-flow-col grid-flow-row-dense grid-flow-col-dense gap-x-2 gap-y-6
+sm:flex-row md:flex-col lg:flex-row xl:flex-col 3xl:flex-row 4xl:flex-col
+h-sm:flex-row h-3xl:flex-col h-4xl:flex-row @sm:flex-col @4xl:flex-row @h-sm:flex-row @h-4xl:flex-col

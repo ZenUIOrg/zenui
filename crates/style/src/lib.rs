@@ -686,11 +686,22 @@ pub enum Breakpoint {
     Large,
     /// `xl` 档。
     XLarge,
+    /// `3xl` 档。
+    ThreeXLarge,
+    /// `4xl` 档。
+    FourXLarge,
 }
 
 impl Breakpoint {
     /// 全部档位，按从小到大排列。
-    pub const ALL: [Self; 4] = [Self::Small, Self::Medium, Self::Large, Self::XLarge];
+    pub const ALL: [Self; 6] = [
+        Self::Small,
+        Self::Medium,
+        Self::Large,
+        Self::XLarge,
+        Self::ThreeXLarge,
+        Self::FourXLarge,
+    ];
 
     /// 档位在 `ALL` 中的下标；0 是最小档。
     pub const fn index(self) -> u8 {
@@ -699,6 +710,8 @@ impl Breakpoint {
             Self::Medium => 1,
             Self::Large => 2,
             Self::XLarge => 3,
+            Self::ThreeXLarge => 4,
+            Self::FourXLarge => 5,
         }
     }
 
@@ -710,16 +723,20 @@ impl Breakpoint {
             Self::Medium => BreakpointToken::Medium,
             Self::Large => BreakpointToken::Large,
             Self::XLarge => BreakpointToken::XLarge,
+            Self::ThreeXLarge => BreakpointToken::ThreeXLarge,
+            Self::FourXLarge => BreakpointToken::FourXLarge,
         }
     }
 
-    /// 按 class 词表里的档位名查找；`sm`、`md`、`lg`、`xl`。
+    /// 按 class 词表里的档位名查找；`sm`、`md`、`lg`、`xl`、`3xl`、`4xl`。
     pub fn from_name(name: &str) -> Option<Self> {
         match name {
             "sm" => Some(Self::Small),
             "md" => Some(Self::Medium),
             "lg" => Some(Self::Large),
             "xl" => Some(Self::XLarge),
+            "3xl" => Some(Self::ThreeXLarge),
+            "4xl" => Some(Self::FourXLarge),
             _ => None,
         }
     }
@@ -819,22 +836,22 @@ impl Layer {
             Self::Dark => 1,
             Self::ViewportWidth(bp) | Self::ViewportHeight(bp) => 2 + 2 * bp.index(),
             Self::ContainerWidth(bp) | Self::ContainerHeight(bp) => 3 + 2 * bp.index(),
-            Self::Attr { .. } => 10,
-            Self::Hover => 11,
-            Self::Focus => 12,
-            Self::FocusVisible => 13,
-            Self::Active => 14,
-            Self::DragOver => 15,
-            Self::Disabled => 16,
-            Self::Checked => 17,
-            Self::AriaPressed => 18,
-            Self::Selected => 19,
-            Self::Open | Self::Closed => 20,
-            Self::Highlighted => 21,
-            Self::Placeholder => 22,
-            Self::ReadOnly => 23,
-            Self::Indeterminate | Self::Unchecked => 24,
-            Self::Invalid => 25,
+            Self::Attr { .. } => 20,
+            Self::Hover => 21,
+            Self::Focus => 22,
+            Self::FocusVisible => 23,
+            Self::Active => 24,
+            Self::DragOver => 25,
+            Self::Disabled => 26,
+            Self::Checked => 27,
+            Self::AriaPressed => 28,
+            Self::Selected => 29,
+            Self::Open | Self::Closed => 30,
+            Self::Highlighted => 31,
+            Self::Placeholder => 32,
+            Self::ReadOnly => 33,
+            Self::Indeterminate | Self::Unchecked => 34,
+            Self::Invalid => 35,
         }
     }
 

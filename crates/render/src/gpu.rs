@@ -112,15 +112,14 @@ impl RenderPalette {
     ///
     /// 没有独立 token 的字段由基础 token 按文档化的 alpha 派生：
     ///
-    /// - `selection` 是 `color.primary` 的 RGB 加 80 alpha；
+    /// - `selection` 是 `color.primary` 的 RGB 加 80 alpha；内建主题下
+    ///   `color.selection` 与 `color.primary` 取值相同；
     /// - `caret` 是 `color.foreground`；
     /// - light 与自定义主题的 `scrollbar_track` 是 `color.foreground` 的 RGB 加
     ///   28 alpha，dark 用 32 alpha；高对比度用不透明的 `color.muted`；
     /// - light、dark 与自定义主题的 `scrollbar_thumb` 是
     ///   `color.muted-foreground` 的 RGB 加 190 alpha；高对比度用不透明的
     ///   `color.border`。
-    ///
-    /// 内建主题因此逐字段复现迁移前的 light/dark/高对比度调色板。
     ///
     /// # Errors
     ///
@@ -668,31 +667,31 @@ mod tests {
     }
 
     #[test]
-    fn the_light_theme_reproduces_the_previous_light_palette() {
+    fn the_light_theme_palette_follows_the_theme_roles() {
         let palette =
             RenderPalette::from_theme(&Theme::light()).expect("the light theme is complete");
-        assert_eq!(palette.background, [244, 244, 245, 255]);
-        assert_eq!(palette.surface, [255, 255, 255, 255]);
-        assert_eq!(palette.control, [228, 228, 231, 255]);
-        assert_eq!(palette.text, [24, 24, 27, 255]);
-        assert_eq!(palette.accent, [37, 99, 235, 255]);
-        assert_eq!(palette.selection, [37, 99, 235, 80]);
-        assert_eq!(palette.caret, [24, 24, 27, 255]);
-        assert_eq!(palette.scrollbar_track, [24, 24, 27, 28]);
-        assert_eq!(palette.scrollbar_thumb, [82, 82, 91, 190]);
+        assert_eq!(palette.background, [255, 255, 255, 255]);
+        assert_eq!(palette.surface, [248, 248, 248, 255]);
+        assert_eq!(palette.control, [245, 245, 245, 255]);
+        assert_eq!(palette.text, [0, 0, 0, 255]);
+        assert_eq!(palette.accent, [0, 0, 0, 255]);
+        assert_eq!(palette.selection, [0, 0, 0, 80]);
+        assert_eq!(palette.caret, [0, 0, 0, 255]);
+        assert_eq!(palette.scrollbar_track, [0, 0, 0, 28]);
+        assert_eq!(palette.scrollbar_thumb, [115, 115, 115, 190]);
     }
 
     #[test]
-    fn the_dark_theme_reproduces_the_previous_dark_palette() {
+    fn the_dark_theme_palette_follows_the_theme_roles() {
         let palette =
             RenderPalette::from_theme(&Theme::dark()).expect("the dark theme is complete");
-        assert_eq!(palette.background, [9, 9, 11, 255]);
-        assert_eq!(palette.surface, [24, 24, 27, 255]);
+        assert_eq!(palette.background, [10, 10, 10, 255]);
+        assert_eq!(palette.surface, [22, 22, 22, 255]);
         assert_eq!(palette.text, [250, 250, 250, 255]);
-        assert_eq!(palette.accent, [96, 165, 250, 255]);
-        assert_eq!(palette.selection, [96, 165, 250, 80]);
+        assert_eq!(palette.accent, [229, 229, 229, 255]);
+        assert_eq!(palette.selection, [229, 229, 229, 80]);
         assert_eq!(palette.scrollbar_track, [250, 250, 250, 32]);
-        assert_eq!(palette.scrollbar_thumb, [161, 161, 170, 190]);
+        assert_eq!(palette.scrollbar_thumb, [161, 161, 161, 190]);
     }
 
     #[test]

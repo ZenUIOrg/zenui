@@ -34,8 +34,12 @@ use crate::token::{
     SpacingToken, TOKEN_COUNT, TOKENS, TokenId, TokenKind, TokenValue, TransformToken, ZLayerToken,
 };
 
+mod oklch;
+
 #[cfg(test)]
 mod tests;
+
+pub use oklch::Oklch;
 
 /// 主题的来源与外观。
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -387,51 +391,109 @@ impl Theme {
 
 fn dark_color(token: ColorToken) -> [u8; 4] {
     match token {
-        ColorToken::Background => [9, 9, 11, 255],
-        ColorToken::Surface => [24, 24, 27, 255],
+        ColorToken::Background => [10, 10, 10, 255],
+        ColorToken::Surface => [22, 22, 22, 255],
         ColorToken::Foreground => [250, 250, 250, 255],
-        ColorToken::Muted => [39, 39, 42, 255],
-        ColorToken::MutedHover => [63, 63, 70, 255],
-        ColorToken::MutedPressed => [82, 82, 91, 255],
-        ColorToken::MutedForeground => [161, 161, 170, 255],
-        ColorToken::DisabledForeground => [82, 82, 91, 255],
-        ColorToken::Border => [63, 63, 70, 255],
-        ColorToken::Input => [39, 39, 42, 255],
-        ColorToken::Primary => [96, 165, 250, 255],
-        ColorToken::PrimaryHover => [59, 130, 246, 255],
-        ColorToken::PrimaryPressed => [37, 99, 235, 255],
-        ColorToken::PrimaryForeground => [24, 24, 27, 255],
-        ColorToken::Destructive => [248, 113, 113, 255],
-        ColorToken::DestructiveHover => [239, 68, 68, 255],
-        ColorToken::DestructiveForeground => [24, 24, 27, 255],
-        ColorToken::Ring => [96, 165, 250, 255],
-        ColorToken::RingBorder => [30, 64, 175, 255],
+        ColorToken::Muted => [38, 38, 38, 255],
+        ColorToken::MutedHover => [64, 64, 64, 255],
+        ColorToken::MutedPressed => [77, 77, 77, 255],
+        ColorToken::MutedForeground => [161, 161, 161, 255],
+        ColorToken::DisabledForeground => [86, 86, 86, 255],
+        ColorToken::Border => [255, 255, 255, 26],
+        ColorToken::Input => [255, 255, 255, 38],
+        ColorToken::Primary => [229, 229, 229, 255],
+        ColorToken::PrimaryHover => [185, 185, 185, 255],
+        ColorToken::PrimaryPressed => [163, 163, 163, 255],
+        ColorToken::PrimaryForeground => [23, 23, 23, 255],
+        ColorToken::Destructive => [255, 101, 104, 255],
+        ColorToken::DestructiveHover => [206, 83, 85, 255],
+        ColorToken::DestructiveForeground => [223, 34, 37, 255],
+        ColorToken::Ring => [115, 115, 115, 255],
+        ColorToken::RingBorder => [63, 63, 63, 255],
         ColorToken::Overlay => [0, 0, 0, 128],
         ColorToken::Shadow => [0, 0, 0, 128],
         ColorToken::Success => [74, 222, 128, 255],
         ColorToken::Warning => [250, 204, 21, 255],
         ColorToken::Info => [34, 211, 238, 255],
+        ColorToken::Card => [23, 23, 23, 255],
+        ColorToken::CardForeground => [250, 250, 250, 255],
+        ColorToken::Popover => [23, 23, 23, 255],
+        ColorToken::PopoverForeground => [250, 250, 250, 255],
+        ColorToken::Secondary => [38, 38, 38, 255],
+        ColorToken::SecondaryForeground => [250, 250, 250, 255],
+        ColorToken::Accent => [64, 64, 64, 255],
+        ColorToken::AccentForeground => [250, 250, 250, 255],
+        ColorToken::Chart1 => [145, 197, 255, 255],
+        ColorToken::Chart2 => [50, 128, 255, 255],
+        ColorToken::Chart3 => [21, 93, 252, 255],
+        ColorToken::Chart4 => [20, 71, 230, 255],
+        ColorToken::Chart5 => [25, 60, 184, 255],
+        ColorToken::Sidebar => [23, 23, 23, 255],
+        ColorToken::SidebarForeground => [250, 250, 250, 255],
+        ColorToken::SidebarPrimary => [20, 71, 230, 255],
+        ColorToken::SidebarPrimaryForeground => [250, 250, 250, 255],
+        ColorToken::SidebarAccent => [38, 38, 38, 255],
+        ColorToken::SidebarAccentForeground => [250, 250, 250, 255],
+        ColorToken::SidebarBorder => [255, 255, 255, 26],
+        ColorToken::SidebarRing => [82, 82, 82, 255],
+        ColorToken::SurfaceForeground => [161, 161, 161, 255],
+        ColorToken::Code => [22, 22, 22, 255],
+        ColorToken::CodeForeground => [161, 161, 161, 255],
+        ColorToken::CodeHighlight => [38, 38, 38, 255],
+        ColorToken::CodeNumber => [164, 164, 164, 255],
+        ColorToken::Selection => [229, 229, 229, 255],
+        ColorToken::SelectionForeground => [23, 23, 23, 255],
     }
 }
 
 const fn high_contrast_color(colors: HighContrastColors, token: ColorToken) -> [u8; 4] {
     match token {
-        ColorToken::Background | ColorToken::Input | ColorToken::Surface => colors.window,
-        ColorToken::Foreground => colors.window_text,
-        ColorToken::Muted => colors.button_face,
+        ColorToken::Background
+        | ColorToken::Input
+        | ColorToken::Surface
+        | ColorToken::Card
+        | ColorToken::Popover
+        | ColorToken::Code
+        | ColorToken::Sidebar => colors.window,
+        ColorToken::Foreground
+        | ColorToken::CardForeground
+        | ColorToken::PopoverForeground
+        | ColorToken::SurfaceForeground
+        | ColorToken::CodeForeground
+        | ColorToken::SidebarForeground
+        | ColorToken::SecondaryForeground
+        | ColorToken::SidebarAccentForeground => colors.window_text,
+        ColorToken::Muted
+        | ColorToken::Secondary
+        | ColorToken::CodeHighlight
+        | ColorToken::SidebarAccent => colors.button_face,
         ColorToken::MutedHover => colors.button_highlight,
         ColorToken::MutedPressed => colors.button_shadow,
-        ColorToken::MutedForeground | ColorToken::DisabledForeground => colors.gray_text,
-        ColorToken::Border | ColorToken::Shadow => colors.window_frame,
-        ColorToken::Primary | ColorToken::PrimaryHover | ColorToken::PrimaryPressed => {
-            colors.highlight
+        ColorToken::MutedForeground | ColorToken::DisabledForeground | ColorToken::CodeNumber => {
+            colors.gray_text
         }
-        ColorToken::PrimaryForeground => colors.highlight_text,
+        ColorToken::Border | ColorToken::Shadow | ColorToken::SidebarBorder => colors.window_frame,
+        ColorToken::Primary
+        | ColorToken::PrimaryHover
+        | ColorToken::PrimaryPressed
+        | ColorToken::SidebarPrimary => colors.highlight,
+        ColorToken::PrimaryForeground
+        | ColorToken::DestructiveForeground
+        | ColorToken::SidebarPrimaryForeground
+        | ColorToken::AccentForeground
+        | ColorToken::SelectionForeground => colors.highlight_text,
         ColorToken::Destructive | ColorToken::DestructiveHover => colors.highlight,
-        ColorToken::DestructiveForeground => colors.highlight_text,
-        ColorToken::Ring | ColorToken::RingBorder => colors.highlight,
+        ColorToken::Ring | ColorToken::RingBorder | ColorToken::SidebarRing => colors.highlight,
         ColorToken::Overlay => with_alpha(colors.window_text, 80),
-        ColorToken::Success | ColorToken::Warning | ColorToken::Info => colors.highlight,
+        ColorToken::Accent | ColorToken::Selection => colors.highlight,
+        ColorToken::Success
+        | ColorToken::Warning
+        | ColorToken::Info
+        | ColorToken::Chart1
+        | ColorToken::Chart2
+        | ColorToken::Chart3
+        | ColorToken::Chart4
+        | ColorToken::Chart5 => colors.highlight,
     }
 }
 

@@ -407,7 +407,7 @@ fn outline_and_ring_utilities_map_to_tokens() {
     );
     assert_eq!(
         resolve(parsed[5].value(), &theme),
-        StyleValue::Color(Color::Literal([37, 99, 235, 255])),
+        StyleValue::Color(Color::Literal([161, 161, 161, 255])),
         "outline-ring resolves the ring token through the theme"
     );
 }
@@ -607,63 +607,63 @@ fn migrated_utilities_resolve_to_the_previous_defaults() {
     let color = |rgba| StyleValue::Color(Color::Literal(rgba));
     assert_eq!(
         resolved("bg-surface"),
-        vec![(Property::Background, color([255, 255, 255, 255]))]
+        vec![(Property::Background, color([248, 248, 248, 255]))]
     );
     assert_eq!(
         resolved("bg-control"),
-        vec![(Property::Background, color([228, 228, 231, 255]))]
+        vec![(Property::Background, color([245, 245, 245, 255]))]
     );
     assert_eq!(
         resolved("bg-control-hover"),
-        vec![(Property::Background, color([212, 212, 216, 255]))]
+        vec![(Property::Background, color([235, 235, 235, 255]))]
     );
     assert_eq!(
         resolved("bg-control-pressed"),
-        vec![(Property::Background, color([161, 161, 170, 255]))]
+        vec![(Property::Background, color([222, 222, 222, 255]))]
     );
     assert_eq!(
         resolved("bg-accent"),
-        vec![(Property::Background, color([37, 99, 235, 255]))]
+        vec![(Property::Background, color([0, 0, 0, 255]))]
     );
     assert_eq!(
         resolved("bg-accent-hover"),
-        vec![(Property::Background, color([29, 78, 216, 255]))]
+        vec![(Property::Background, color([51, 51, 51, 255]))]
     );
     assert_eq!(
         resolved("bg-accent-pressed"),
-        vec![(Property::Background, color([30, 64, 175, 255]))]
+        vec![(Property::Background, color([77, 77, 77, 255]))]
     );
     assert_eq!(
         resolved("bg-danger"),
-        vec![(Property::Background, color([220, 38, 38, 255]))]
+        vec![(Property::Background, color([228, 0, 22, 255]))]
     );
     assert_eq!(
         resolved("bg-danger-hover"),
-        vec![(Property::Background, color([185, 28, 28, 255]))]
+        vec![(Property::Background, color([233, 51, 69, 255]))]
     );
     assert_eq!(
         resolved("text-default"),
-        vec![(Property::TextColor, color([24, 24, 27, 255]))]
+        vec![(Property::TextColor, color([0, 0, 0, 255]))]
     );
     assert_eq!(
         resolved("text-muted"),
-        vec![(Property::TextColor, color([82, 82, 91, 255]))]
+        vec![(Property::TextColor, color([115, 115, 115, 255]))]
     );
     assert_eq!(
         resolved("text-inverse"),
-        vec![(Property::TextColor, color([255, 255, 255, 255]))]
+        vec![(Property::TextColor, color([250, 250, 250, 255]))]
     );
     assert_eq!(
         resolved("text-disabled"),
-        vec![(Property::TextColor, color([161, 161, 170, 255]))]
+        vec![(Property::TextColor, color([185, 185, 185, 255]))]
     );
     assert_eq!(
         resolved("border-default"),
-        vec![(Property::BorderColor, color([161, 161, 170, 255]))]
+        vec![(Property::BorderColor, color([229, 229, 229, 255]))]
     );
     assert_eq!(
         resolved("border-accent"),
-        vec![(Property::BorderColor, color([37, 99, 235, 255]))]
+        vec![(Property::BorderColor, color([0, 0, 0, 255]))]
     );
     assert_eq!(
         resolved("p-2"),
@@ -692,7 +692,14 @@ fn migrated_utilities_resolve_to_the_previous_defaults() {
         resolved("gap-4"),
         vec![(Property::Gap, StyleValue::Points(16))]
     );
-    for (utility, points) in [("rounded-sm", 4), ("rounded-md", 6), ("rounded-lg", 10)] {
+    for (utility, points) in [
+        ("rounded-sm", 6),
+        ("rounded-md", 8),
+        ("rounded-lg", 10),
+        ("rounded-2xl", 18),
+        ("rounded-3xl", 22),
+        ("rounded-4xl", 26),
+    ] {
         assert_eq!(
             resolved(utility),
             vec![(
@@ -741,11 +748,11 @@ fn the_dark_theme_changes_only_color_tokens() {
     };
     assert_eq!(
         resolve_color("bg-accent", &dark),
-        StyleValue::Color(Color::Literal([96, 165, 250, 255]))
+        StyleValue::Color(Color::Literal([229, 229, 229, 255]))
     );
     assert_eq!(
         resolve_color("text-muted", &dark),
-        StyleValue::Color(Color::Literal([161, 161, 170, 255]))
+        StyleValue::Color(Color::Literal([161, 161, 161, 255]))
     );
     for utility in ["p-2", "rounded-md", "text-sm", "font-semibold", "border"] {
         assert_eq!(
@@ -1571,7 +1578,7 @@ fn grid_templates_and_spans_are_bounded_and_layout_only() {
 #[test]
 fn viewport_and_container_conditions_parse_with_breakpoint_ranks() {
     let parsed = parse_class_literal(
-        "sm:flex-row md:flex-row lg:flex-row xl:flex-row h-sm:h-full h-md:h-full @sm:flex-col @h-md:flex-col",
+        "sm:flex-row md:flex-row lg:flex-row xl:flex-row 3xl:flex-row 4xl:flex-row h-sm:h-full h-md:h-full @sm:flex-col @h-md:flex-col",
     )
     .expect("size conditions may set layout properties");
     assert_eq!(
@@ -1584,6 +1591,8 @@ fn viewport_and_container_conditions_parse_with_breakpoint_ranks() {
             Condition::viewport_width(Breakpoint::Medium),
             Condition::viewport_width(Breakpoint::Large),
             Condition::viewport_width(Breakpoint::XLarge),
+            Condition::viewport_width(Breakpoint::ThreeXLarge),
+            Condition::viewport_width(Breakpoint::FourXLarge),
             Condition::viewport_height(Breakpoint::Small),
             Condition::viewport_height(Breakpoint::Medium),
             Condition::container_width(Breakpoint::Small),
@@ -1604,6 +1613,10 @@ fn viewport_and_container_conditions_parse_with_breakpoint_ranks() {
     );
     assert!(Condition::DARK.rank() < Condition::viewport_width(Breakpoint::Small).rank());
     assert!(Condition::viewport_width(Breakpoint::XLarge).rank() < Condition::HOVER.rank());
+    assert!(
+        Condition::container_width(Breakpoint::FourXLarge).rank() < Condition::HOVER.rank(),
+        "the widest container breakpoint still ranks below transient states"
+    );
     assert!(
         Condition::viewport_width(Breakpoint::Small).rank()
             < Condition::container_width(Breakpoint::Small).rank(),
@@ -1654,6 +1667,7 @@ fn container_declarations_are_unconditional_and_size_conditions_are_closed() {
     );
     for class in [
         "xxl:flex-row",
+        "2xl:flex-row",
         "h-xxl:flex-row",
         "@xxl:flex-row",
         "@h-xxl:flex-row",
@@ -1663,7 +1677,10 @@ fn container_declarations_are_unconditional_and_size_conditions_are_closed() {
     }
     assert_eq!(Breakpoint::from_name("sm"), Some(Breakpoint::Small));
     assert_eq!(Breakpoint::from_name("xl"), Some(Breakpoint::XLarge));
+    assert_eq!(Breakpoint::from_name("3xl"), Some(Breakpoint::ThreeXLarge));
+    assert_eq!(Breakpoint::from_name("4xl"), Some(Breakpoint::FourXLarge));
     assert_eq!(Breakpoint::from_name("xxl"), None);
+    assert_eq!(Breakpoint::from_name("2xl"), None);
 }
 
 #[test]
@@ -1673,8 +1690,10 @@ fn breakpoint_tokens_carry_the_min_size_policy() {
     assert_eq!(theme.breakpoint(BreakpointToken::Medium), Ok(768));
     assert_eq!(theme.breakpoint(BreakpointToken::Large), Ok(1024));
     assert_eq!(theme.breakpoint(BreakpointToken::XLarge), Ok(1280));
+    assert_eq!(theme.breakpoint(BreakpointToken::ThreeXLarge), Ok(1600));
+    assert_eq!(theme.breakpoint(BreakpointToken::FourXLarge), Ok(2000));
     assert_eq!(Breakpoint::Small.token(), BreakpointToken::Small);
-    assert_eq!(Breakpoint::ALL.len(), 4);
+    assert_eq!(Breakpoint::ALL.len(), 6);
     assert_eq!(
         TokenId::from_name("breakpoint.md"),
         Ok(TokenId::Breakpoint(BreakpointToken::Medium))

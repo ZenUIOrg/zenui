@@ -17,7 +17,7 @@
 | display | 排版阶梯、阴影/圆角卡片、9 个内建图标、`Image` 的 fit/圆角/加载/失败行与 `Avatar` 的首字母/图像/加载/失败行、边框/焦点环、绘制变换与组件层 `Label` |
 | data | 基础表格（吸顶表头、窗口化正文行、斑马纹、选中与禁用行）、table/row/cell 角色、数据列表、截断、组件层 `Badge`；`ScrollView` 固定高度视口、覆盖式滚动条与裁剪 |
 | states | disabled、read-only、loading、invalid 与选中/按下状态的静态矩阵；`DataGrid` 的禁用/只读/加载行、Select 与单选/多选/禁用 listbox、`SegmentedControl`、`Toolbar`、`Pagination`、`Slider`/`RangeSlider`、Calendar/DatePicker、单选与可勾选多选 `Tree`、`RangeCalendar`、`DateRangePicker`/`TimePicker`、组合框与建议列表、`Textarea` 的无效/只读行，以及 `ResizableSplit`/`DragReorder` 的静态行；loading 是禁用动作与进度的组合，SDK 没有独立 loading 语义 |
-| themes | 全部 24 个颜色角色的色带与名称清单、文本角色 |
+| themes | 24 个既有颜色角色的色带与名称清单、文本角色 |
 | rtl | 逻辑对齐、行序、`mirror-rtl` 方向性图标、`Button` 图标位置与 `Tabs` 标签条；矩阵同时渲染 LTR 与 RTL |
 | text-scale | `px` 与 `em` 的差异、`TextField` 与 `Checkbox`；矩阵同时渲染 100% 与 150% 文本缩放 |
 | high-contrast | 边框、焦点环与对比样本，以及 `Button`/`Checkbox`/`TextField` 的高对比度取值；高对比度单元使用固定样例系统配色 |

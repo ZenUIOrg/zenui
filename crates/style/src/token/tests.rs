@@ -31,6 +31,46 @@ const COLOR_TOKENS: &[(&str, ColorToken)] = &[
     ("color.success", ColorToken::Success),
     ("color.warning", ColorToken::Warning),
     ("color.info", ColorToken::Info),
+    ("color.card", ColorToken::Card),
+    ("color.card-foreground", ColorToken::CardForeground),
+    ("color.popover", ColorToken::Popover),
+    ("color.popover-foreground", ColorToken::PopoverForeground),
+    ("color.secondary", ColorToken::Secondary),
+    (
+        "color.secondary-foreground",
+        ColorToken::SecondaryForeground,
+    ),
+    ("color.accent", ColorToken::Accent),
+    ("color.accent-foreground", ColorToken::AccentForeground),
+    ("color.chart-1", ColorToken::Chart1),
+    ("color.chart-2", ColorToken::Chart2),
+    ("color.chart-3", ColorToken::Chart3),
+    ("color.chart-4", ColorToken::Chart4),
+    ("color.chart-5", ColorToken::Chart5),
+    ("color.sidebar", ColorToken::Sidebar),
+    ("color.sidebar-foreground", ColorToken::SidebarForeground),
+    ("color.sidebar-primary", ColorToken::SidebarPrimary),
+    (
+        "color.sidebar-primary-foreground",
+        ColorToken::SidebarPrimaryForeground,
+    ),
+    ("color.sidebar-accent", ColorToken::SidebarAccent),
+    (
+        "color.sidebar-accent-foreground",
+        ColorToken::SidebarAccentForeground,
+    ),
+    ("color.sidebar-border", ColorToken::SidebarBorder),
+    ("color.sidebar-ring", ColorToken::SidebarRing),
+    ("color.surface-foreground", ColorToken::SurfaceForeground),
+    ("color.code", ColorToken::Code),
+    ("color.code-foreground", ColorToken::CodeForeground),
+    ("color.code-highlight", ColorToken::CodeHighlight),
+    ("color.code-number", ColorToken::CodeNumber),
+    ("color.selection", ColorToken::Selection),
+    (
+        "color.selection-foreground",
+        ColorToken::SelectionForeground,
+    ),
 ];
 
 /// 间距 token，按登记顺序。
@@ -56,6 +96,9 @@ const RADIUS_TOKENS: &[(&str, RadiusToken)] = &[
     ("radius.md", RadiusToken::Medium),
     ("radius.lg", RadiusToken::Large),
     ("radius.xl", RadiusToken::XLarge),
+    ("radius.2xl", RadiusToken::TwoXLarge),
+    ("radius.3xl", RadiusToken::ThreeXLarge),
+    ("radius.4xl", RadiusToken::FourXLarge),
     ("radius.full", RadiusToken::Full),
 ];
 
@@ -127,6 +170,8 @@ const BREAKPOINT_TOKENS: &[(&str, BreakpointToken)] = &[
     ("breakpoint.md", BreakpointToken::Medium),
     ("breakpoint.lg", BreakpointToken::Large),
     ("breakpoint.xl", BreakpointToken::XLarge),
+    ("breakpoint.3xl", BreakpointToken::ThreeXLarge),
+    ("breakpoint.4xl", BreakpointToken::FourXLarge),
 ];
 
 /// 边框宽度 token，按登记顺序。
@@ -516,17 +561,20 @@ fn radius_scale_grows_to_the_pill() {
         })
         .collect::<Vec<_>>();
     assert_eq!(
-        values[..5],
+        values[..8],
         [
             RadiusValue::Points(0),
-            RadiusValue::Points(4),
             RadiusValue::Points(6),
+            RadiusValue::Points(8),
             RadiusValue::Points(10),
             RadiusValue::Points(14),
+            RadiusValue::Points(18),
+            RadiusValue::Points(22),
+            RadiusValue::Points(26),
         ]
     );
-    assert_eq!(values[5], RadiusValue::Full);
-    let points = values[..5]
+    assert_eq!(values[8], RadiusValue::Full);
+    let points = values[..8]
         .iter()
         .map(|value| match value {
             RadiusValue::Points(points) => *points,
