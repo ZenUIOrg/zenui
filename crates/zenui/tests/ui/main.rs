@@ -27,6 +27,7 @@ mod scroll;
 mod search_input;
 mod select_listbox;
 mod selection_controls;
+mod shadcn_skin;
 mod sheet;
 mod slider;
 mod table;

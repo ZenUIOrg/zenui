@@ -23,6 +23,9 @@ crate 边以 `cargo metadata --format-version 1 --no-deps --locked` 的输出为
 UI 实现层（内部 Tier 3，经 facade 导出）
   zenui-ui   zenui-behavior
 
+皮肤层（内部 Tier 3，经 facade 导出）
+  zenui-shadcn
+
 引擎
   zenui-runtime   zenui-render   zenui-host
 
@@ -37,7 +40,8 @@ UI 实现层（内部 Tier 3，经 facade 导出）
 - 契约层 `zenui-presentation`、`zenui-view`、`zenui-macro` 描述跨越实现边界的形状：呈现输出、挂载输入与宏展开路径。三者都不执行挂载或呈现。
 - 引擎层 `zenui-runtime`、`zenui-render`、`zenui-host` 分别负责执行与状态、布局与绘制、宿主能力 seam；三者互不包含对方的职责。
 - UI 实现层 `zenui-ui`、`zenui-behavior`：组件与行为是内部实现 crate，只依赖引擎与契约 crate，不链接 renderer、host 或平台 crate；它们的公共规范路径只有 facade 的 `zenui::ui`。
-- 入口与平台层 `zenui`、`zenui-windows`：facade 只做 re-export、prelude 与规范路径模块，不链接 renderer、host 或平台 crate；它把组件层 re-export 为 `zenui::ui`。windows 实现 Win32/DX12 宿主，是唯一包含平台 unsafe 的 SDK crate。
+- 皮肤层 `zenui-shadcn`：shadcn 皮肤与组合是内部实现 crate，只依赖 `zenui-ui`、`zenui-style`、`zenui-view` 与 `zenui-macro`；它不放行为，公共规范路径只有 facade 的 `zenui::shadcn`。
+- 入口与平台层 `zenui`、`zenui-windows`：facade 只做 re-export、prelude 与规范路径模块，不链接 renderer、host 或平台 crate；它把组件层 re-export 为 `zenui::ui`，把皮肤层 re-export 为 `zenui::shadcn`。windows 实现 Win32/DX12 宿主，是唯一包含平台 unsafe 的 SDK crate。
 - 验证层 crate 不属于公共 SDK 面：`zenui-app`、`zenui-conformance`、`zenui-demo`、`zenui-gallery`、`zenui-perf`、`zenui-test-support`、`zenui-platform-tests` 只服务仓库内测试、示例与门禁。`zenui-gallery` 的离屏矩阵只依赖公共 facade 与 `zenui-render` 的场景输出，不初始化 GPU。
 
 Tier 是稳定性与发布承诺，分层是依赖方向；二者不一一对应（例如 `zenui-style` 属于词汇层，同时是 Tier 1）。
@@ -59,7 +63,8 @@ Tier 是稳定性与发布承诺，分层是依赖方向；二者不一一对应
 | `zenui-windows` | Win32/DX12 宿主；唯一平台 unsafe crate | `zenui-runtime`、`zenui-render`、`zenui-host`、`zenui-presentation`、`zenui-style`；`windows`、`windows-core`、`wgpu`、`pollster` |
 | `zenui-behavior` | 行为层：状态机、类型化命令、注入时钟与 locale/格式化契约 | `zenui-core`、`zenui-style`、`zenui-presentation`、`zenui-view`、`zenui-runtime` |
 | `zenui-ui` | 组件层：平台无关的挂载单元与组件 API | `zenui-behavior`、`zenui-core`、`zenui-style`、`zenui-presentation`、`zenui-view`、`zenui-runtime`、`zenui-macro` |
-| `zenui` | 薄 facade、prelude 与规范路径模块 | `zenui-core`、`zenui-style`、`zenui-presentation`、`zenui-view`、`zenui-runtime`、`zenui-macro`、`zenui-ui` |
+| `zenui-shadcn` | 皮肤层：shadcn 配方数据与部件皮肤组合；不含行为 | `zenui-macro`、`zenui-style`、`zenui-ui`、`zenui-view` |
+| `zenui` | 薄 facade、prelude 与规范路径模块 | `zenui-core`、`zenui-style`、`zenui-presentation`、`zenui-view`、`zenui-runtime`、`zenui-macro`、`zenui-ui`、`zenui-shadcn` |
 | `zenui-test` | 公共 headless 测试宿主：输入注入、结构投影与宿主 fake；不依赖 Windows | `zenui`、`zenui-render`、`zenui-host` |
 | `zenui-app` | 确定性 headless Todo 场景与 reconcile 输入 | `zenui-core` |
 | `zenui-conformance` | 只依赖公共 SDK 的 conformance 消费者 | `zenui`；Windows 原生用例再加 `zenui-windows` |
@@ -76,6 +81,7 @@ Tier 是稳定性与发布承诺，分层是依赖方向；二者不一一对应
 - dev-dependencies 不定义分层：`zenui-render` dev-depend `zenui` 与 `zenui-demo`，`zenui-runtime` 与 `zenui-behavior` dev-depend `zenui-macro`，`zenui-windows` dev-depend `zenui-behavior`/`zenui-demo`/`zenui-macro`，facade dev-depend `zenui-demo`。这些边只服务测试与示例。
 - `zenui-test-support` 只允许出现在 dev-dependencies；生产 crate 不依赖它。
 - `zenui-ui` 与 `zenui-behavior` 是 Tier 3 内部实现 crate：`publish = false`、crate 级 `doc(hidden)`，不直接定义公共规范路径；facade 只 re-export `zenui::ui`，组件与行为实现留在内部 crate。
+- `zenui-shadcn` 同样是 Tier 3 内部实现 crate：配方与部件皮肤留在内部 crate，facade 只 re-export `zenui::shadcn`（[ADR-0068](docs/adr/0068-shadcn-skin-crate-and-second-public-path.md)）。
 - 验证 crate 的边不属于公共 SDK 分层，但同受 `check-architecture` 的允许表约束；`zenui-demo`、`zenui-perf`、`zenui-test-support` 对 `zenui-macro` 的依赖与 `zenui-demo` 对 `zenui-runtime` 的直接依赖都登记在该表中。
 
 ## 模块地图
@@ -91,7 +97,8 @@ Tier 是稳定性与发布承诺，分层是依赖方向；二者不一一对应
 - `zenui-render`：私有模块 `assets`、`icon`、`image`、`layout`、`paint`、`scene`（`build`/`caret`/`conditions`/`damage`/`error`/`interaction`/`layout`/`motion`/`overlay`/`placement`/`retained`/`scroll`/`stacking`/`style`/`view`）、`text`；`accessibility` 与 `gpu` 是公开子模块，其余公共类型在 crate 根 re-export；`accessibility::structure` 是私有子模块，从已提交树形与行带派生表格行列、表头与树层级。`icon` 提供 24 单位设计坐标的内建/注册字形、注册表与已放置几何。`image` 提供规范化像素资产、Copy 内容 handle、`ImageRegistry` 与已放置几何：像素固定为 RGBA8、sRGB、预乘 alpha，注册表是 `SceneEnv` 输入；`image` 元素按 `name` 或 Copy 内容身份 `handle` 选择已登记资产，两者互斥；GPU 纹理按内容身份与设备代际缓存，同一代际内共享一次上传。`text` 的彩色字形识别只读字体表目录，为每个 run 报告 `ColorGlyphFormat`（COLR/CPAL、CBDT/CBLC 或 sbix、单色）；`paint` 按 glifo 的 COLR > 位图 > 轮廓级联绘制，PNG 位图经当前设备代际的字形图集，无法绘制或超出图集上限的字形画替换标记并在 `PaintStats::glyph_fallbacks` 计数，整形、caret、selection 与 UIA 偏移不变。`scene::motion` 持有确定性 `Ticker`、paint 过渡、循环绘制动画与 overlay 进出场：宿主经 `SceneCache::advance` 推进时钟，从 `Scene::is_animating`/`Scene::frame_delay` 调度帧，空闲停帧；循环动画只有封闭的旋转与脉冲，只替换绘制变换与不透明度；动画只替换绘制值，元素矩形、裁剪、命中、滚动与 UIA 读取稳定几何，退出中的 overlay 只有绘制载荷。`scene::layout` 把 Taffy 的 flex、grid 与绝对定位几何发射成同一份场景矩形：grid 显示模式、显式/隐式轨道、跨度与自动放置都是 Taffy 输入，命中、damage、滚动与 UIA 不区分容器使用哪种布局算法。`scene::conditions` 在发射前测量声明容器并对受影响的子树做有界第二次布局，固定点校验失败是显式错误；尺寸条件不改变 Node ID、快照或业务状态。`Scene::hit_chain` 从同一份已提交场景派生指针命中路径（`HitChain`），逐级携带实际裁剪与累计滚动偏移；`Scene::cursor_at`/`Scene::cursor_for` 在同一命中路径上解析 `Cursor` 语义（声明、角色默认、祖先继承与禁用覆盖），宿主只做平台映射。`Scene::scroll_container(s)`、`scroll_chain_at` 与 `scrollbars` 发布嵌套滚动度量，`Scene::scroll_offsets_to_reveal_within` 在同一份场景上按 caret/selection/边框盒目标逐层计算显露偏移。`Scene::caret_motion` 把多行输入的 Home/End、Up/Down 与 PageUp/PageDown 映射到同一份 caret stops 的视觉行目标；`SceneEnv` 的 Alt 瞬态让带 `access-key` 的元素在自身文本上发射助记符下划线，几何不参与布局、命中或 UIA。`Scene::word_range`/`word_before`/`word_after` 从整形分词语料给出词区间，`Scene::line_range` 按同一份 caret stops 给出视觉行区间，供词级导航、双击/三击与拖选提示使用。`Scene::row_bands` 把每个窗口化 `For` 的行带解析到最近垂直裁剪祖先的视口几何（容器身份、已应用偏移与 padding box 高度），窗口根行为 `None`。场景从 `SceneEnv` 的主题解析 class token 并派生绘制调色板，`paint` 与 `gpu` 只使用场景携带的调色板；场景元素按同级 `z-index` 与窗口 overlay 层排序，命中反向使用同一顺序，辅助功能树保持快照逻辑顺序。`overlay` intrinsic 的子树由 `overlay` 模块独立测量和锚点放置，输出 `ResolvedPlacement`；窗口框架（`frame="window"`）改为铺满视口的独立布局根，供背板铺满窗口的模态层使用；最终矩形与页面几何一起供绘制、命中、damage 与 UIA 使用；`Scene::overlay_arrow` 从最终矩形与锚点派生只用于绘制的箭头几何。场景把 `SceneEnv` 的整页偏移与每容器偏移夹到内容范围，逐层裁剪到 padding box；偏移不进入快照，滚动容器与滚动条不新增 Node ID。
 - `zenui-host`：私有模块 `clipboard`、`context_menu`、`dialog`、`error`、`icon`、`preferences`、`tray`、`window`；根 re-export 只包含 trait 与宿主中立数据。
 - `zenui-windows`：根级 `drag_drop`、`file_dialog`、`host_id`、`ole`、`shortcuts`、`startup`；`host` 下按系统分 `accessibility`（`bridge`/`events`（含 `planner`）/`grid`/`overlays`/`patterns`/`scroll`/`text`；`grid` 实现 Grid/GridItem 与 Table/TableItem provider）、`clipboard`、`cursor`（语义光标到系统标准光标映射与刷新）、`dialog`、`gpu`、`ime`、`input`（统一指针核心与 `WM_POINTER*`/鼠标回退、手势截止定时器、键盘与快捷键）、`menu_tray`（`context_menu`/`menus`/`tray`）、`preferences`、`scroll`、`window`（`class`/`proc`），并在 crate 根 re-export `accessibility`、`clipboard`、`menus` 与 `menu_tray` 的 presenter 类型；宿主测试在 `host/tests/` 按 lifecycle、input、IME、GPU、菜单/托盘/对话框、accessibility、preferences、光标与 soak 分组。
-- `zenui`：`presentation`、`view` 与 `ui` 是转发模块；根路径只承载 runtime 发布的类型、宏与冻结的挂载计划别名；其余类型经 `model`、`style`、`view`、`presentation`、`ui` 模块导出；`prelude` 是便利子集；测试在 `crates/zenui/tests/app_flow/`、`crates/zenui/tests/sdk.rs` 与 `crates/zenui/tests/compile_fail.rs`。
+- `zenui-shadcn`：皮肤层；`recipe` 把配方保持为数据（类型化变体枚举加 class 字面量，字面量按封闭词表解析），`separator` 提供部件皮肤 `Separator`（经 `PartRenderer` 把 slot、变体 data 属性与配方 class 交给调用方渲染的元素）；配方在前、调用方 class 在后；不含行为、键盘、焦点或可访问性语义。
+- `zenui`：`presentation`、`view`、`ui` 与 `shadcn` 是转发模块；根路径只承载 runtime 发布的类型、宏与冻结的挂载计划别名；其余类型经 `model`、`style`、`view`、`presentation`、`ui`、`shadcn` 模块导出；`prelude` 是便利子集；测试在 `crates/zenui/tests/app_flow/`、`crates/zenui/tests/sdk.rs` 与 `crates/zenui/tests/compile_fail.rs`。
 - `zenui-test`：`app`、`error`、`host`、`tree`、`window`；`TestApp` 拥有 `Runtime`，`TestWindow` 是借用视图，`TestTree` 是去身份的结构投影；测试在 `tests/test_host/`。
 - `zenui-app`：`TodoApp`、`UiState`、`Snapshot` 与确定性场景；只依赖 `zenui-core`。
 - `zenui-conformance`：只承载 `tests/public_sdk/main.rs` 一个领域 harness，不实现库逻辑；全工作区唯一的 trybuild harness 在 `crates/zenui/tests/compile_fail.rs`。
@@ -111,9 +118,9 @@ Tier 是稳定性与发布承诺，分层是依赖方向；二者不一一对应
 5. **UIA 派生**（[ADR-0012](docs/adr/0012-uia-derived-tree-and-action-queue.md)）：每个 HWND 的 UIA 树从当前 snapshot 与 scene 派生；写操作进入该窗口唯一的 typed action queue，由 UI 线程重验；没有进程级 UIA 树，也没有 provider 线程的 runtime 写入。
 6. **响应式生命周期**（[ADR-0027](docs/adr/0027-reactive-slot-recycling-and-cleanup.md)）：槽位复用推进 generation，旧句柄不会命中新节点；owner cleanup 决定资源释放顺序；没有全局注册表或跨 runtime 的槽位复用。
 7. **契约方向**（[ADR-0028](docs/adr/0028-virtual-workspace-and-facade.md)、[ADR-0029](docs/adr/0029-presentation-contract.md)、[ADR-0030](docs/adr/0030-view-contract.md)、[ADR-0031](docs/adr/0031-host-contract.md)）：presentation 是纯数据，不含几何、闭包、句柄或运行时状态；view 不依赖 runtime，也不携带 runtime 句柄；host 不含 Win32 类型、不调用 OS；facade 不依赖 render、host 或 windows；runtime 不依赖 renderer、host 或平台 crate。
-8. **唯一公共路径**（[ADR-0032](docs/adr/0032-public-api-tiers.md)、[ADR-0055](docs/adr/0055-ui-crate-and-facade.md)、[facade 规范路径](docs/internals/facade-规范路径.md)）：每个公共类型只有一个 canonical path；`zenui::model`、`zenui::style`、`zenui::view`、`zenui::presentation`、`zenui::ui`、`zenui::prelude` 是模块入口；宏默认生成 `::zenui::view::*`、`::zenui::style::*` 与 facade 根类型/函数，内部 crate 用显式宏根把同一组路径指向 `::zenui_runtime`；`zenui::ui` 是内部组件/行为 crate 的唯一公共路径。根上的 `MountPlan`/`MountError`/`MountResult` 是宏输出冻结的别名，不对应第二个规范路径。
+8. **唯一公共路径**（[ADR-0032](docs/adr/0032-public-api-tiers.md)、[ADR-0055](docs/adr/0055-ui-crate-and-facade.md)、[ADR-0068](docs/adr/0068-shadcn-skin-crate-and-second-public-path.md)、[facade 规范路径](docs/internals/facade-规范路径.md)）：每个公共类型只有一个 canonical path；`zenui::model`、`zenui::style`、`zenui::view`、`zenui::presentation`、`zenui::ui`、`zenui::shadcn`、`zenui::prelude` 是模块入口；宏默认生成 `::zenui::view::*`、`::zenui::style::*` 与 facade 根类型/函数，内部 crate 用显式宏根把同一组路径指向 `::zenui_runtime`；`zenui::ui` 是内部组件/行为 crate 的唯一公共路径，`zenui::shadcn` 是内部皮肤 crate 的唯一公共路径。根上的 `MountPlan`/`MountError`/`MountResult` 是宏输出冻结的别名，不对应第二个规范路径。
 9. **稳定性与发布**（[ADR-0032](docs/adr/0032-public-api-tiers.md)）：Tier 1/2/3 按 crate 划分；公共报告/诊断类型优先 `#[non_exhaustive]`；sealed trait 只用于明确不允许下游实现的内部扩展点；`doc(hidden)` 不是可见性或 semver 边界；1.0 前全部 crate `publish = false`。
-10. **测试与尺寸预算**：生产文件目标区间 500–1,500 行；SDK 生产文件硬上限 2,000 行，D13 引擎例外上限 3,000 行（当前 3 个：`crates/runtime/src/runtime/mount.rs` 2,975、`crates/runtime/src/runtime/state.rs` 2,967、`crates/core/src/txn.rs` 2,621）。顶层集成测试目标按层分配：behavior 11、scene 5、property 1、ui 4、sdk 6、uia 2、windows 5、gallery 3、perf 2、engine 10，合计上限 49（当前 37 个）；每个目标必须在 `xtask` 的 `TEST_TARGETS` 登记所属层，未登记目标、失效登记项与超过层上限都让 `check-architecture` 失败。GPU、UIA 与 hidden smoke 在同一串行批次执行（`--test-threads=1`，不并行共享显示与合成资源）；`zenui-test-support` 只允许出现在 dev-dependencies。`size-report` 报告行数热点、每层目标占用与上限；`check-architecture` 同时编译只依赖公共 facade 的最小 consumer。当前 SDK 生产文件 439 个、178,677 行，21 个超过 1,500 行。
+10. **测试与尺寸预算**：生产文件目标区间 500–1,500 行；SDK 生产文件硬上限 2,000 行，D13 引擎例外上限 3,000 行（当前 3 个：`crates/runtime/src/runtime/mount.rs` 2,975、`crates/runtime/src/runtime/state.rs` 2,967、`crates/core/src/txn.rs` 2,621）。顶层集成测试目标按层分配：behavior 11、scene 5、property 1、ui 4、sdk 6、uia 2、windows 5、gallery 3、perf 2、engine 10，合计上限 49（当前 37 个）；每个目标必须在 `xtask` 的 `TEST_TARGETS` 登记所属层，未登记目标、失效登记项与超过层上限都让 `check-architecture` 失败。GPU、UIA 与 hidden smoke 在同一串行批次执行（`--test-threads=1`，不并行共享显示与合成资源）；`zenui-test-support` 只允许出现在 dev-dependencies。`size-report` 报告行数热点、每层目标占用与上限；`check-architecture` 同时编译只依赖公共 facade 的最小 consumer。当前 SDK 生产文件 456 个、186,587 行，21 个超过 1,500 行。
 
 ## 刻意不存在
 
@@ -131,7 +138,7 @@ Tier 是稳定性与发布承诺，分层是依赖方向；二者不一一对应
 |---|---|---|
 | 1（稳定） | `zenui`、`zenui-windows`、`zenui-macro`、`zenui-style` | SDK 公共面：semver、文档、prelude 与规范路径 |
 | 2（进阶契约） | `zenui-render`、`zenui-host`、`zenui-presentation`、`zenui-test` | 自定义渲染器、宿主与测试宿主的契约：semver，但演进快于 Tier 1；公开类型优先 `#[non_exhaustive]` |
-| 3（实现细节） | `zenui-core`、`zenui-view`、`zenui-runtime`、`zenui-behavior`、`zenui-ui` | 通过 facade 使用；直接依赖不承诺路径或模块稳定 |
+| 3（实现细节） | `zenui-core`、`zenui-view`、`zenui-runtime`、`zenui-behavior`、`zenui-ui`、`zenui-shadcn` | 通过 facade 使用；直接依赖不承诺路径或模块稳定 |
 
 验证 crate（`zenui-app`、`zenui-conformance`、`zenui-demo`、`zenui-gallery`、`zenui-perf`、`zenui-test-support`、`zenui-platform-tests`）与 `xtask` 不属于 Tier 1–3，也不发布；它们的依赖只服务仓库内验证。
 
@@ -145,6 +152,7 @@ Tier 是稳定性与发布承诺，分层是依赖方向；二者不一一对应
 | `zenui::view` | 输入契约：挂载计划、事件载荷、`Read`、handler 与挂载错误 | `zenui-view` |
 | `zenui::presentation` | 呈现输出契约：节点身份、快照、增量与文本编辑状态 | `zenui-presentation` |
 | `zenui::ui` | 组件与行为层：组件入口，行为经 `zenui::ui::behavior` 暴露 | `zenui-ui`、`zenui-behavior` |
+| `zenui::shadcn` | 皮肤层：配方数据与部件皮肤 | `zenui-shadcn` |
 | `zenui::prelude` | 高频稳定类型与宏的便利子集 | facade 汇总 |
 
 `prelude` 不定义规范路径，也不承诺完整导出；新类型先进入规范路径，稳定且高频后才加入。完整路径表、宏契约与已移除的转发见 [facade 规范路径](docs/internals/facade-规范路径.md)。
@@ -155,7 +163,7 @@ Tier 是稳定性与发布承诺，分层是依赖方向；二者不一一对应
 
 ```sh,ignore
 cargo metadata --format-version 1 --no-deps --locked   # crate 列表与 normal 边
-cargo tree -p zenui --edges normal                     # facade 只出现八个 workspace 依赖
+cargo tree -p zenui --edges normal                     # facade 只出现九个 workspace 依赖
 RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps --locked
 cargo test --workspace --doc --locked
 cargo test -p zenui-gallery --locked                     # 确定性离屏绘制记录矩阵
@@ -163,7 +171,7 @@ cargo run -p xtask --locked -- check-architecture        # 边、unsafe、分层
 cargo run -p xtask --locked -- size-report               # 行数热点与分层测试目标占用
 ```
 
-`cargo tree -p zenui --edges normal` 的 workspace crate 只应出现 `zenui-core`、`zenui-style`、`zenui-presentation`、`zenui-view`、`zenui-runtime`、`zenui-macro`、`zenui-behavior` 与 `zenui-ui` 八个；`zenui-render`、`zenui-host` 与 `zenui-windows` 不应出现（第三方依赖照常出现在树中）。`check-architecture` 执行同一核对，并额外检查 unsafe 边界、文件与分层测试目标预算、最小公共 consumer。
+`cargo tree -p zenui --edges normal` 的 workspace crate 只应出现 `zenui-core`、`zenui-style`、`zenui-presentation`、`zenui-view`、`zenui-runtime`、`zenui-macro`、`zenui-behavior`、`zenui-ui` 与 `zenui-shadcn` 九个；`zenui-render`、`zenui-host` 与 `zenui-windows` 不应出现（第三方依赖照常出现在树中）。`check-architecture` 执行同一核对，并额外检查 unsafe 边界、文件与分层测试目标预算、最小公共 consumer。
 
 集成测试按行为所有者组织，共有 37 个顶层目标，按层登记在 `xtask/src/budgets.rs`。engine 的 10 个在 `crates/runtime/tests/<harness>/`（events、text、models、windows、turns、owners、schedule）、`crates/core/tests/model/`、`crates/app/tests/app/` 与 `crates/demo/tests/demo/`；sdk 的 5 个在 `crates/zenui/tests/app_flow/`、`crates/zenui/tests/sdk.rs`、`crates/zenui/tests/compile_fail.rs`、`crates/test/tests/test_host/` 与 `crates/conformance/tests/public_sdk/`；scene 的 3 个在 `crates/render/tests/{gpu.rs,renderer_probes.rs,scene/}`；windows 的 3 个在 `crates/windows/tests/{file_dialog,hidden_smoke}` 与 `crates/platform-tests/tests/windows_e2e/`；property 的 1 个在 `crates/zenui-test-support/tests/property/`；ui、uia 与 perf 各 1 个，分别在 `crates/zenui/tests/ui/`、`crates/windows/tests/uia_client/` 与 `crates/perf/tests/workloads/`；behavior 的 11 个在 `crates/behavior/tests/{kernel,locale,popup,roving,selection,drag,disclosure,tabs,menu,toast,tooltip}/`；gallery 层的 1 个目标在 `crates/gallery/tests/goldens.rs`，覆盖确定性离屏绘制记录矩阵，其余额度为可见验收保留。全工作区只有 `crates/zenui/tests/compile_fail.rs` 一个 trybuild harness。金字塔层级、命令与证据边界见[测试架构](docs/internals/测试架构.md)，gallery 的页面、黄金策略与证据边界见 [gallery 与黄金回归](docs/internals/gallery与黄金回归.md)。
 

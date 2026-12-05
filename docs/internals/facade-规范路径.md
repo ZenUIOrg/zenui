@@ -4,7 +4,7 @@
 
 ## 模块入口
 
-facade 只有七类入口。除 `prelude` 是便利汇总外，每个公开类型只属于其中一个入口。
+facade 只有八类入口。除 `prelude` 是便利汇总外，每个公开类型只属于其中一个入口。
 
 | 入口 | 内容 | 定义 crate |
 |---|---|---|
@@ -14,9 +14,12 @@ facade 只有七类入口。除 `prelude` 是便利汇总外，每个公开类�
 | `zenui::view` | 输入契约：挂载计划、事件载荷、`Read`、handler 与挂载错误 | `zenui-view` |
 | `zenui::presentation` | 呈现输出契约：节点身份、快照、增量、文本编辑状态与语义关系 | `zenui-presentation` |
 | `zenui::ui` | 组件层；行为层经 `zenui::ui::behavior` 暴露 | `zenui-ui`、`zenui-behavior` |
+| `zenui::shadcn` | 皮肤层：配方数据与部件皮肤 | `zenui-shadcn` |
 | `zenui::prelude` | 高频稳定类型与宏的便利子集 | facade 汇总 |
 
 `zenui::ui` 转发内部 crate `zenui-ui` 的 crate 根；组件与行为 crate 自身是 `publish = false`、crate 级 `doc(hidden)` 的实现细节，不直接定义公共路径。`zenui::ui::behavior` 转发 `zenui-behavior`。
+
+`zenui::shadcn` 转发内部 crate `zenui-shadcn` 的 crate 根（[ADR-0068](../adr/0068-shadcn-skin-crate-and-second-public-path.md)）。它是 facade 的第二条公共路径：组件与行为经 `zenui::ui`，皮肤经 `zenui::shadcn`。皮肤部件是组件，`view!` 的组件标签直接解析到 `zenui::shadcn` 的部件；皮肤类型不进入 `prelude`。
 
 根路径按用途分三组：
 
@@ -55,7 +58,7 @@ facade 不再转发 `zenui-runtime` 的实现模块：`dispatch`、`file_dialog`
 |---|---|---|
 | 1（稳定） | `zenui`、`zenui-windows`、`zenui-macro`、`zenui-style` | SDK 公共面；提供 semver、文档与 prelude |
 | 2（进阶入口） | `zenui-render`、`zenui-host`、`zenui-presentation`、`zenui-test` | 自定义渲染器、宿主与公共测试宿主的契约；semver，但演进更快 |
-| 3（实现细节） | `zenui-core`、`zenui-view`、`zenui-runtime`、`zenui-behavior`、`zenui-ui` | 通过 facade 使用；直接依赖不承诺路径稳定 |
+| 3（实现细节） | `zenui-core`、`zenui-view`、`zenui-runtime`、`zenui-behavior`、`zenui-ui`、`zenui-shadcn` | 通过 facade 使用；直接依赖不承诺路径稳定 |
 
 Tier 2/3 的 crate 是 facade 的实现来源，不是 facade 的文档入口；`zenui-test` 是独立测试宿主，经 `zenui` facade 驱动同一个 `Runtime`，不加入 facade。1.0 之前全部 crate 保持 `publish = false`。
 
@@ -64,7 +67,7 @@ Tier 2/3 的 crate 是 facade 的实现来源，不是 facade 的文档入口；
 facade 的依赖方向与规范路径由以下命令检查：
 
 ```text
-cargo tree -p zenui --edges normal   # 只有 core/style/presentation/view/runtime/macro/ui/behavior
+cargo tree -p zenui --edges normal   # 只有 core/style/presentation/view/runtime/macro/ui/behavior/shadcn
 cargo doc -p zenui --no-deps         # 规范路径即文档入口
 cargo test -p zenui --test compile_fail
 cargo test -p zenui-conformance
