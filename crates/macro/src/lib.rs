@@ -45,18 +45,21 @@ pub fn view(input: TokenStream1) -> TokenStream1 {
 /// 已经在作用域里还手写 `scope = …` 前缀的 `view!` 是编译错误。嵌套 item（`fn`、
 /// `impl`、`const`、`static`、`mod` …）与 `macro_rules!` 定义体里的 `view!` 不在
 /// 函数体的语句与表达式里，拿不到组件的作用域表，等同于写在组件之外；嵌在其它宏
-/// token 树里、能交给 syn 的 item 解析器识别成 item 的 token 段也是这样。`css!` 语句上带属性、或被带
-/// 属性的语句或表达式包住，都是编译错误：属性宏先于 `cfg` 生效，属性不会被应用。
+/// token 树里、能交给 syn 的 item 解析器识别成 item 的 token 段也是这样。`css!` 语句
+/// 上带属性、或被带属性的语句或表达式包住，都是编译错误：属性宏先于 `cfg` 生效，
+/// 属性不会被应用。
 ///
 /// 注入是文本级的：`#[component]` 只看 token，不看别的宏展开成什么。item 位置的
 /// 宏调用（`item! { … }`）在 token 层看不出它展开成语句、表达式还是 item，它捕获的
 /// token 里的 `view!` 一律按函数体里的 `view!` 处理；把捕获的 token 展开成嵌套
-/// item 的宏，因此会让其中的 `view!` 带着组件的作用域表。
+/// item 的宏，因此会让其中的 `view!` 带着组件的作用域表。`r#view!` 与 `view!` 是
+/// 同一个宏。
 ///
 /// 校验与注入分开：函数体里每个宏调用的 token 树都扫一遍，藏在任何深度的 `css!`
 /// （`view!` 模板、其它宏的 token 树、token 树里的 item）都是编译错误——作用域表
-/// 收集不到它。看不到的只有 `#[component]` 展开之后才由别的宏拼出来的 `css!` 语句；
-/// 它展开时由 `css!` 自己报编译错误。
+/// 收集不到它。`r#css!` 与 `css!` 是同一个宏；带属性的外层报属性诊断，token 树里
+/// `#[…]` 之后的第一个括号组（到 `;` 为止）也算。看不到的只有 `#[component]` 展开
+/// 之后才由别的宏拼出来的 `css!` 语句；它展开时由 `css!` 自己报编译错误。
 ///
 /// `#[component]` 只重写它看得见的 token：包裹宏要把 `view!` 调用本身留在输入
 /// token 里（`$($tokens:tt)*`）；自己拼出 `view!` 调用的包裹宏展开出来的 `view!`
@@ -74,10 +77,12 @@ pub fn component(attribute: TokenStream1, item: TokenStream1) -> TokenStream1 {
 /// 这些块、校验块结构并把它们声明的 class hook 合成组件的作用域表，再从
 /// 函数体里移除。出现在其它位置的 `css!` 展开成编译错误；藏在函数体里任何宏
 /// 调用 token 树里的 `css!` 在 `#[component]` 展开期报错；语句上带属性、或被
-/// 带属性的语句或表达式包住，也是编译错误。
+/// 带属性的语句或表达式包住，也是编译错误。`r#css!` 是同一个宏，按同样的规则处理。
 ///
-/// 作用域表只给函数体语句与表达式里的 `view!`；嵌套 item（`fn`、`impl`、
-/// `const`、`static`、`mod` …）与 `macro_rules!` 定义体里的 `view!` 拿不到它。
+/// 作用域表只给函数体语句与表达式里的 `view!`，包括嵌在其它宏 token 树里的
+/// `view!`；item 位置的宏调用（`item! { … }`）在 token 层看不出它展开成什么，它
+/// 捕获的 token 里的 `view!` 也拿到这张表。嵌套 item（`fn`、`impl`、`const`、
+/// `static`、`mod` …）与 `macro_rules!` 定义体里的 `view!` 拿不到它。
 #[proc_macro]
 pub fn css(input: TokenStream1) -> TokenStream1 {
     css_outside_component(input.into()).into()

@@ -1263,6 +1263,128 @@ fn a_view_in_an_item_macro_wrapper_receives_the_component_scope() {
 }
 
 #[test]
+fn a_raw_css_block_hidden_in_another_macro_is_rejected() {
+    // `r#css!` 与 `css!` 是同一个宏。
+    let error = expand_component(
+        quote! {},
+        quote! {
+            fn Probe() -> MountResult<MountPlan> {
+                discard! { r#css! { .hidden { color: red; } } }
+                view! { <view class="flex" /> }
+            }
+        },
+    )
+    .unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("`css!` must be a statement in a `#[component]` function"),
+        "{error}"
+    );
+}
+
+#[test]
+fn an_attributed_raw_css_statement_is_rejected() {
+    let error = expand_component(
+        quote! {},
+        quote! {
+            fn Probe() -> MountResult<MountPlan> {
+                #[cfg(any())]
+                r#css! { .ghost { color: red; } }
+                view! { <view class="flex" /> }
+            }
+        },
+    )
+    .unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("`css!` does not accept attributes"),
+        "{error}"
+    );
+}
+
+#[test]
+fn a_raw_css_statement_is_collected_and_a_raw_view_gets_the_scope() {
+    // 语句位置与 token 层（嵌在其它宏的 token 树里）都认 `r#view!`。
+    for template in [
+        quote! { r#view! { <view class="card" /> } },
+        quote! { plan! { r#view! { <view class="card" /> } } },
+    ] {
+        let expanded = expand_component(
+            quote! {},
+            quote! {
+                fn Probe() -> MountResult<MountPlan> {
+                    r#css! { .card { color: red; } }
+                    #template
+                }
+            },
+        )
+        .expect("a raw-spelled component expands");
+        let tokens = expanded.to_string();
+        assert_eq!(
+            tokens.matches("scope = __ZENUI_SCOPE ;").count(),
+            1,
+            "{tokens}"
+        );
+        assert!(tokens.contains("\"card\""), "{tokens}");
+    }
+}
+
+#[test]
+fn a_css_block_under_an_attribute_in_tokens_gets_the_attribute_diagnostic() {
+    for hidden in [
+        quote! { discard_expr! { css! { .ghost { color: red; } } } },
+        quote! { discard_expr! { r#css! { .ghost { color: red; } } } },
+        quote! { { css! { .ghost { color: red; } } } },
+        quote! { let _ = discard_expr! { css! { .ghost { color: red; } } }; },
+    ] {
+        let error = expand_component(
+            quote! {},
+            quote! {
+                fn Probe() -> MountResult<MountPlan> {
+                    view! { <view>{|| { #[cfg(any())] #hidden }}</view> }
+                }
+            },
+        )
+        .unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("`css!` does not accept attributes"),
+            "{error}"
+        );
+    }
+}
+
+#[test]
+fn a_css_block_after_an_attributed_statement_in_tokens_gets_the_placement_diagnostic() {
+    // 属性只到 `;` 为止：后面那条语句里的 `css!` 不带属性。
+    for attributed in [quote! { other!(); }, quote! { let _flag = true; }] {
+        let error = expand_component(
+            quote! {},
+            quote! {
+                fn Probe() -> MountResult<MountPlan> {
+                    discard! {
+                        #[cfg(any())]
+                        #attributed
+                        discard! { css! { .hidden { color: red; } } }
+                    }
+                    view! { <view class="flex" /> }
+                }
+            },
+        )
+        .unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("`css!` must be a statement in a `#[component]` function"),
+            "{error}"
+        );
+    }
+}
+
+#[test]
 fn items_in_another_macros_tokens_do_not_receive_the_scope() {
     let expanded = expand_component(
         quote! {},

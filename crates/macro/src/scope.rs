@@ -10,10 +10,12 @@
 //! 交给 syn 的 item 解析器识别。注入是文本级的：item 位置的宏调用在 token 层
 //! 看不出它展开成什么，它捕获的 token 里的 `view!` 照样拿到这张表。校验与注入
 //! 分开：函数体里每个宏调用的 token 树都扫一遍，藏在任何深度的 `css!` 都报错。
+//! 名字比较不看原始标识符的写法：`r#css!` 与 `css!`、`r#view!` 与 `view!` 各是
+//! 同一个宏。带属性的外层报属性诊断，token 树里 `#[…]` 之后的第一个括号组也算。
 
 use proc_macro2::{Delimiter, Group, Spacing, TokenStream, TokenTree};
 use quote::{format_ident, quote};
-use syn::parse::{Parse, ParseStream};
+use syn::parse::{Parse, ParseStream, Parser};
 use syn::visit_mut::{self, VisitMut};
 use syn::{Attribute, Block, Expr, Stmt, spanned::Spanned};
 use zenui_css::syntax::{
@@ -23,12 +25,18 @@ use zenui_css::syntax::{
 /// 作用域表 `static` 的名字；`#[component]` 声明它，`view!` 的展开引用它。
 pub(crate) const SCOPE_CONST: &str = "__ZENUI_SCOPE";
 
+/// 标识符拼成的名字是否是给定的名字；`r#css` 与 `css` 是同一个名字。
+fn is_ident(ident: &proc_macro2::Ident, name: &str) -> bool {
+    let text = ident.to_string();
+    text.strip_prefix("r#").unwrap_or(&text) == name
+}
+
 /// 宏路径的最后一段是否是给定的名字。
 pub(crate) fn is_macro(mac: &syn::Macro, name: &str) -> bool {
     mac.path
         .segments
         .last()
-        .is_some_and(|segment| segment.ident == name)
+        .is_some_and(|segment| is_ident(&segment.ident, name))
 }
 
 /// 收集函数体里的 `css!` 语句并把它们移除。
@@ -132,7 +140,9 @@ fn push_attribute(stack: &mut Vec<Attribute>, attrs: &[Attribute]) {
 /// 校验与注入是两件事：注入按 item 边界跳过，校验不看边界。`view!` 模板、其它
 /// 宏的 token 树、以及 token 树里的 item 里出现的 `css !` 都不是函数体的语句，
 /// 作用域表收集不到，一律报错。看不到的只有 `#[component]` 展开之后才由别的宏
-/// 拼出来的 `css!` 语句；它展开时由 `css!` 自己报编译错误。
+/// 拼出来的 `css!` 语句；它展开时由 `css!` 自己报编译错误。`r#css!` 同样算
+/// `css!`；带属性的外层报属性诊断，token 树里 `#[…]` 之后的第一个括号组（到
+/// `;` 为止）也算。
 struct HiddenCssValidator {
     errors: Vec<syn::Error>,
     /// 包围当前节点、自身带属性的语句、表达式与 match 分支。
@@ -194,31 +204,59 @@ impl VisitMut for HiddenCssValidator {
 }
 
 /// token 流里任何深度的 `css !` 调用；`attributed` 是包围它的带属性祖先。
+///
+/// token 层看不到语句边界，属性只能按 token 读：`#` 加一个方括号组是一条
+/// 属性，它作用于本层接下来的第一个括号组（宏调用的实参、块、参数列表……），
+/// 到 `;` 为止；再往后的语句不带这条属性。
 fn scan_hidden_css(
     stream: &TokenStream,
     attributed: Option<&Attribute>,
     errors: &mut Vec<syn::Error>,
 ) {
     let trees: Vec<TokenTree> = stream.clone().into_iter().collect();
+    let mut pending: Option<Attribute> = None;
     let mut index = 0;
     while index < trees.len() {
+        if let TokenTree::Punct(pound) = &trees[index]
+            && pound.as_char() == '#'
+            && let Some(TokenTree::Group(attribute)) = trees.get(index + 1)
+            && attribute.delimiter() == Delimiter::Bracket
+        {
+            let tokens: TokenStream = trees[index..index + 2].iter().cloned().collect();
+            if let Some(attribute) = Attribute::parse_outer
+                .parse2(tokens)
+                .ok()
+                .and_then(|mut parsed| parsed.pop())
+            {
+                pending.get_or_insert(attribute);
+            }
+            index += 2;
+            continue;
+        }
+        if matches!(&trees[index], TokenTree::Punct(punct) if punct.as_char() == ';') {
+            pending = None;
+            index += 1;
+            continue;
+        }
         if let TokenTree::Ident(name) = &trees[index]
-            && name == "css"
+            && is_ident(name, "css")
             && matches!(trees.get(index + 1), Some(TokenTree::Punct(punct)) if punct.as_char() == '!')
             && matches!(trees.get(index + 2), Some(TokenTree::Group(_)))
         {
-            errors.push(match attributed {
+            errors.push(match pending.as_ref().or(attributed) {
                 Some(attribute) => attribute_error(attribute),
                 None => syn::Error::new(
                     name.span(),
                     "`css!` must be a statement in a `#[component]` function",
                 ),
             });
+            pending = None;
             index += 3;
             continue;
         }
         if let TokenTree::Group(group) = &trees[index] {
-            scan_hidden_css(&group.stream(), attributed, errors);
+            scan_hidden_css(&group.stream(), pending.as_ref().or(attributed), errors);
+            pending = None;
         }
         index += 1;
     }
@@ -395,7 +433,10 @@ pub(crate) fn rewrite_tokens(
             TokenTree::Ident(name) if invoked => Some(name.to_string()),
             _ => None,
         };
-        match name.as_deref() {
+        match name
+            .as_deref()
+            .map(|name| name.strip_prefix("r#").unwrap_or(name))
+        {
             Some("view") => {
                 let Some(TokenTree::Group(group)) = trees.get(index + 2) else {
                     unreachable!("a macro invocation ends in a group");
