@@ -1,6 +1,7 @@
 //! 同键去重：Ignore、Replace 的身份保留、计时重置与排队项匹配。
 
 use std::time::Duration;
+use zenui_behavior::kernel::ChangeReason;
 
 use zenui_behavior::toast::{
     ToastConfig, ToastDedupe, ToastPoliteness, ToastPriority, ToastQueueConfig,
@@ -39,7 +40,10 @@ fn replacement_refreshes_the_existing_entry_in_place() {
     );
     toast.advance(1);
     let expired = toast.poll();
-    assert_eq!(expired.commands(), &[close_command("first")]);
+    assert_eq!(
+        expired.commands(),
+        &[close_command("first", ChangeReason::Timeout)]
+    );
 }
 
 #[test]
@@ -128,7 +132,10 @@ fn replacement_matches_pending_entries_too() {
     let promoted = toast.close(visible);
     assert_eq!(
         promoted.commands(),
-        &[close_command("visible"), open("queued")]
+        &[
+            close_command("visible", ChangeReason::Imperative),
+            open("queued", ChangeReason::Imperative)
+        ]
     );
     toast.advance(99);
     assert_eq!(

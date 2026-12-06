@@ -1,7 +1,7 @@
 //! 展开/折叠的基础转移矩阵：多开/单开、禁用、幂等与成员变化。
 
 use zenui_behavior::disclosure::{DisclosureConfig, DisclosureEvent};
-use zenui_behavior::kernel::Command;
+use zenui_behavior::kernel::{ChangeReason, Command};
 
 use super::support::{apply, blocked, items, start};
 
@@ -13,12 +13,24 @@ fn toggle_opens_and_closes_a_single_item() {
     assert!(out.changed);
     assert!(out.state.is_open(0));
     assert!(!out.state.is_open(1));
-    assert_eq!(out.commands, vec![Command::Open("a")]);
+    assert_eq!(
+        out.commands,
+        vec![Command::Open {
+            target: "a",
+            reason: ChangeReason::TriggerPress
+        }]
+    );
 
     let out = apply(&behavior, &out.state, DisclosureEvent::Toggle(0));
     assert!(out.changed);
     assert!(!out.state.is_open(0));
-    assert_eq!(out.commands, vec![Command::Close("a")]);
+    assert_eq!(
+        out.commands,
+        vec![Command::Close {
+            target: "a",
+            reason: ChangeReason::TriggerPress
+        }]
+    );
 }
 
 #[test]
@@ -31,12 +43,24 @@ fn multiple_policy_keeps_siblings_open() {
     assert!(!out.state.is_open(1));
     assert!(out.state.is_open(2));
     assert_eq!(out.state.open_count(), 2);
-    assert_eq!(out.commands, vec![Command::Open("c")]);
+    assert_eq!(
+        out.commands,
+        vec![Command::Open {
+            target: "c",
+            reason: ChangeReason::TriggerPress
+        }]
+    );
 
     let out = apply(&behavior, &out.state, DisclosureEvent::Collapse(0));
     assert!(!out.state.is_open(0));
     assert!(out.state.is_open(2));
-    assert_eq!(out.commands, vec![Command::Close("a")]);
+    assert_eq!(
+        out.commands,
+        vec![Command::Close {
+            target: "a",
+            reason: ChangeReason::TriggerPress
+        }]
+    );
 }
 
 #[test]
@@ -44,18 +68,42 @@ fn single_policy_closes_the_previous_item_before_opening() {
     let (behavior, state) = start(DisclosureConfig::single(), items(&["a", "b"]));
 
     let out = apply(&behavior, &state, DisclosureEvent::Expand(0));
-    assert_eq!(out.commands, vec![Command::Open("a")]);
+    assert_eq!(
+        out.commands,
+        vec![Command::Open {
+            target: "a",
+            reason: ChangeReason::TriggerPress
+        }]
+    );
 
     let out = apply(&behavior, &out.state, DisclosureEvent::Expand(1));
     assert!(out.changed);
     assert!(!out.state.is_open(0));
     assert!(out.state.is_open(1));
     assert_eq!(out.state.open_count(), 1);
-    assert_eq!(out.commands, vec![Command::Close("a"), Command::Open("b")]);
+    assert_eq!(
+        out.commands,
+        vec![
+            Command::Close {
+                target: "a",
+                reason: ChangeReason::TriggerPress
+            },
+            Command::Open {
+                target: "b",
+                reason: ChangeReason::TriggerPress
+            }
+        ]
+    );
 
     let out = apply(&behavior, &out.state, DisclosureEvent::Toggle(1));
     assert!(!out.state.is_open(1));
-    assert_eq!(out.commands, vec![Command::Close("b")]);
+    assert_eq!(
+        out.commands,
+        vec![Command::Close {
+            target: "b",
+            reason: ChangeReason::TriggerPress
+        }]
+    );
 }
 
 #[test]
@@ -93,7 +141,13 @@ fn disabled_items_reject_user_intents() {
 
     let out = apply(&behavior, &state, DisclosureEvent::Expand(1));
     assert!(out.changed);
-    assert_eq!(out.commands, vec![Command::Open("b")]);
+    assert_eq!(
+        out.commands,
+        vec![Command::Open {
+            target: "b",
+            reason: ChangeReason::TriggerPress
+        }]
+    );
 }
 
 #[test]
@@ -142,7 +196,13 @@ fn set_expanded_is_authoritative_and_programmatic() {
         },
     );
     assert!(out.state.is_open(1));
-    assert_eq!(out.commands, vec![Command::Open("b")]);
+    assert_eq!(
+        out.commands,
+        vec![Command::Open {
+            target: "b",
+            reason: ChangeReason::Imperative
+        }]
+    );
 
     let out = apply(
         &behavior,
@@ -153,7 +213,13 @@ fn set_expanded_is_authoritative_and_programmatic() {
         },
     );
     assert!(!out.state.is_open(1));
-    assert_eq!(out.commands, vec![Command::Close("b")]);
+    assert_eq!(
+        out.commands,
+        vec![Command::Close {
+            target: "b",
+            reason: ChangeReason::Imperative
+        }]
+    );
 
     let out = apply(
         &behavior,
@@ -188,7 +254,19 @@ fn set_expanded_enforces_single_policy() {
     );
     assert!(!out.state.is_open(0));
     assert!(out.state.is_open(1));
-    assert_eq!(out.commands, vec![Command::Close("a"), Command::Open("b")]);
+    assert_eq!(
+        out.commands,
+        vec![
+            Command::Close {
+                target: "a",
+                reason: ChangeReason::Imperative
+            },
+            Command::Open {
+                target: "b",
+                reason: ChangeReason::Imperative
+            }
+        ]
+    );
 }
 
 #[test]
@@ -214,7 +292,13 @@ fn items_changed_keeps_open_values_by_index_and_closes_removed_targets() {
         DisclosureEvent::ItemsChanged(items(&["a"])),
     );
     assert!(!out.state.is_open(0));
-    assert_eq!(out.commands, vec![Command::Close("b")]);
+    assert_eq!(
+        out.commands,
+        vec![Command::Close {
+            target: "b",
+            reason: ChangeReason::Imperative
+        }]
+    );
 
     // 增长列表：原有展开值保持，新项默认收起。
     let out = apply(
@@ -231,5 +315,11 @@ fn items_changed_keeps_open_values_by_index_and_closes_removed_targets() {
 fn commands_use_targets_not_indices() {
     let (behavior, state) = start(DisclosureConfig::multiple(), items(&["first", "second"]));
     let out = apply(&behavior, &state, DisclosureEvent::Toggle(1));
-    assert_eq!(out.commands, vec![Command::Open("second")]);
+    assert_eq!(
+        out.commands,
+        vec![Command::Open {
+            target: "second",
+            reason: ChangeReason::TriggerPress
+        }]
+    );
 }

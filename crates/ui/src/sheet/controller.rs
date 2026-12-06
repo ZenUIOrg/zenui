@@ -9,7 +9,7 @@
 use std::cell::RefCell;
 use std::rc::Rc;
 
-use zenui_behavior::kernel::Command;
+use zenui_behavior::kernel::{ChangeReason, Command};
 use zenui_behavior::popup::{
     FocusRestore, PopupChange, PopupConfig, PopupEvent, PopupId, PopupOwnership, PopupStack,
     PopupUpdate,
@@ -146,7 +146,10 @@ impl SheetController {
         self.with_core(|core| {
             if core.open_signal.is_none() {
                 let id = core.id;
-                core.dispatch(PopupEvent::RequestOpen { id });
+                core.dispatch(PopupEvent::RequestOpen {
+                    id,
+                    reason: ChangeReason::Imperative,
+                });
                 core.request_observation();
                 return;
             }
@@ -155,7 +158,10 @@ impl SheetController {
                 return;
             }
             let id = core.id;
-            core.dispatch(PopupEvent::RequestOpen { id });
+            core.dispatch(PopupEvent::RequestOpen {
+                id,
+                reason: ChangeReason::Imperative,
+            });
         });
     }
 
@@ -165,7 +171,10 @@ impl SheetController {
             if core.open_signal.is_none() {
                 if core.stack.is_open(core.id) {
                     let id = core.id;
-                    core.dispatch(PopupEvent::RequestClose { id });
+                    core.dispatch(PopupEvent::RequestClose {
+                        id,
+                        reason: ChangeReason::Imperative,
+                    });
                 }
                 core.request_observation();
                 return;
@@ -175,7 +184,10 @@ impl SheetController {
                 return;
             }
             let id = core.id;
-            core.dispatch(PopupEvent::RequestClose { id });
+            core.dispatch(PopupEvent::RequestClose {
+                id,
+                reason: ChangeReason::Imperative,
+            });
         });
     }
 

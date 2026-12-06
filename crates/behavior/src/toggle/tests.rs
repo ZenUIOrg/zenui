@@ -1,5 +1,6 @@
 //! 勾选行为的状态矩阵。
 
+use crate::kernel::ChangeReason;
 use crate::kernel::{Behavior, Command};
 
 use super::{
@@ -28,11 +29,23 @@ fn activation_flips_the_value_with_exactly_one_command() {
 
     let (on, commands) = step(&behavior, &initial, ToggleEvent::Activate);
     assert_eq!(on.value(), ToggleValue::On);
-    assert_eq!(commands, [Command::Activate("control")]);
+    assert_eq!(
+        commands,
+        [Command::Activate {
+            target: "control",
+            reason: ChangeReason::Press,
+        }]
+    );
 
     let (off, commands) = step(&behavior, &on, ToggleEvent::Activate);
     assert_eq!(off.value(), ToggleValue::Off);
-    assert_eq!(commands, [Command::Activate("control")]);
+    assert_eq!(
+        commands,
+        [Command::Activate {
+            target: "control",
+            reason: ChangeReason::Press,
+        }]
+    );
 
     let (again, commands) = step(&behavior, &off, ToggleEvent::Activate);
     assert_eq!(again.value(), ToggleValue::On);
@@ -136,7 +149,13 @@ fn a_controlled_activation_emits_one_pending_proposal_until_synced() {
         "the committed value does not move before the parent syncs"
     );
     assert_eq!(pending.pending(), Some(ToggleValue::On));
-    assert_eq!(commands, [Command::Activate("control")]);
+    assert_eq!(
+        commands,
+        [Command::Activate {
+            target: "control",
+            reason: ChangeReason::Press,
+        }]
+    );
 
     let (repeated, commands) = step(&behavior, &pending, ToggleEvent::Activate);
     assert_eq!(repeated, pending);

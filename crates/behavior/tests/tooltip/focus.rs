@@ -1,5 +1,6 @@
 //! 锚点与交互内容的焦点生命周期。
 
+use zenui_behavior::kernel::ChangeReason;
 use zenui_behavior::popup::DismissReason;
 use zenui_behavior::tooltip::TooltipConfig;
 
@@ -18,7 +19,7 @@ fn focus_opens_after_the_delay_without_stealing_focus() {
     assert_eq!(opened.fired(), 1);
     assert_eq!(
         opened.commands(),
-        &[open(CONTENT)],
+        &[open(CONTENT, ChangeReason::TriggerHover)],
         "opening emits only the popup open command, never Focus"
     );
     assert!(tooltip.state().is_open());
@@ -62,7 +63,10 @@ fn focus_loss_without_another_source_closes_with_focus_lost() {
     assert!(tooltip.state().is_open(), "focus keeps it open");
 
     let blurred = tooltip.blur_anchor();
-    assert_eq!(blurred.commands(), &[close_command(CONTENT)]);
+    assert_eq!(
+        blurred.commands(),
+        &[close_command(CONTENT, ChangeReason::FocusOut)]
+    );
     assert_eq!(tooltip.last_close(), Some(DismissReason::FocusLost));
     assert_eq!(
         tooltip.state().phase(),
@@ -114,7 +118,10 @@ fn content_focus_keeps_a_hover_card_open_and_blur_closes_it() {
     );
     tooltip.advance(150);
     let closed = tooltip.poll();
-    assert_eq!(closed.commands(), &[close_command(CONTENT)]);
+    assert_eq!(
+        closed.commands(),
+        &[close_command(CONTENT, ChangeReason::FocusOut)]
+    );
     assert_eq!(tooltip.last_close(), Some(DismissReason::FocusLost));
 }
 

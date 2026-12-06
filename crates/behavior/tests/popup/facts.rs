@@ -1,5 +1,6 @@
 //! 生命周期事实与受控 open 投影：失效记忆、被动同步与锚点前置条件。
 
+use zenui_behavior::kernel::ChangeReason;
 use zenui_behavior::popup::{
     DismissReason, PopupConfig, PopupEvent, PopupId, PopupOwnership, PopupPhase, PopupStack,
 };
@@ -28,7 +29,10 @@ fn a_passive_true_after_a_lifecycle_close_does_not_revive_the_old_expectation() 
     set_open(&mut stack, id, true);
 
     let forced = stack.apply(PopupEvent::WindowHidden);
-    assert_eq!(forced.commands(), &[close_command("panel")]);
+    assert_eq!(
+        forced.commands(),
+        &[close_command("panel", ChangeReason::WindowHidden)]
+    );
     assert_eq!(forced.changes(), &[closed(id, DismissReason::WindowHidden)]);
     assert_phase(&stack, id, PopupPhase::Closed);
 
@@ -44,7 +48,7 @@ fn a_passive_true_after_a_lifecycle_close_does_not_revive_the_old_expectation() 
     let fresh_true = sync_open(&mut stack, id, true);
     assert_eq!(
         fresh_true.commands(),
-        &[open_command("panel")],
+        &[open_command("panel", ChangeReason::Imperative)],
         "a delivered false followed by true reopens exactly once"
     );
     assert_eq!(fresh_true.changes(), &[opened(id)]);
@@ -85,7 +89,10 @@ fn an_explicit_intent_after_a_lifecycle_close_requests_once_then_commits_once() 
     assert_phase(&stack, id, PopupPhase::Closed);
 
     let committed = sync_open(&mut stack, id, true);
-    assert_eq!(committed.commands(), &[open_command("panel")]);
+    assert_eq!(
+        committed.commands(),
+        &[open_command("panel", ChangeReason::Imperative)]
+    );
     assert_eq!(committed.changes(), &[opened(id)]);
 
     let equal = request_open(&mut stack, id);
@@ -124,7 +131,10 @@ fn an_invisible_anchor_refuses_passive_and_explicit_open_until_a_visible_fact() 
     let request = request_open(&mut stack, id);
     assert_eq!(request.changes(), &[open_requested(id)]);
     let committed = sync_open(&mut stack, id, true);
-    assert_eq!(committed.commands(), &[open_command("panel")]);
+    assert_eq!(
+        committed.commands(),
+        &[open_command("panel", ChangeReason::Imperative)]
+    );
     assert_phase(&stack, id, PopupPhase::Open);
 }
 
@@ -144,7 +154,10 @@ fn an_anchor_lost_relation_blocks_reopen_until_a_new_visible_fact() {
     let request = request_open(&mut stack, id);
     assert_eq!(request.changes(), &[open_requested(id)]);
     let committed = sync_open(&mut stack, id, true);
-    assert_eq!(committed.commands(), &[open_command("panel")]);
+    assert_eq!(
+        committed.commands(),
+        &[open_command("panel", ChangeReason::Imperative)]
+    );
 }
 
 #[test]

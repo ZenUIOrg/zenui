@@ -1,6 +1,7 @@
 //! 进入/退出动画窗口与 popup 阶段的组合。
 
 use std::time::Duration;
+use zenui_behavior::kernel::ChangeReason;
 
 use zenui_behavior::popup::PopupPhase;
 use zenui_behavior::tooltip::TooltipConfig;
@@ -22,7 +23,10 @@ fn enter_motion_opens_into_opening_and_finishes_on_the_scene_report() {
     tooltip.enter_anchor();
     let opened = tooltip.poll();
     assert_eq!(opened.fired(), 1);
-    assert_eq!(opened.commands(), &[open(CONTENT)]);
+    assert_eq!(
+        opened.commands(),
+        &[open(CONTENT, ChangeReason::TriggerHover)]
+    );
     assert_eq!(tooltip.state().phase(), PopupPhase::Opening);
     assert!(tooltip.state().is_open(), "Opening is logically open");
 
@@ -39,7 +43,10 @@ fn exit_motion_closes_through_closing_before_unmount() {
     tooltip.enter_finished();
 
     let escaped = tooltip.escape();
-    assert_eq!(escaped.commands(), &[close_command(CONTENT)]);
+    assert_eq!(
+        escaped.commands(),
+        &[close_command(CONTENT, ChangeReason::EscapeKey)]
+    );
     assert_eq!(tooltip.state().phase(), PopupPhase::Closing);
     assert!(!tooltip.state().is_open());
     assert_eq!(
@@ -65,7 +72,10 @@ fn reopening_during_the_exit_plays_enter_again() {
     tooltip.enter_anchor();
     let reopened = tooltip.poll();
     assert_eq!(reopened.fired(), 1);
-    assert_eq!(reopened.commands(), &[open(CONTENT)]);
+    assert_eq!(
+        reopened.commands(),
+        &[open(CONTENT, ChangeReason::TriggerHover)]
+    );
     assert_eq!(tooltip.state().phase(), PopupPhase::Opening);
     assert!(tooltip.enter_finished().state_changed());
     assert_eq!(tooltip.state().phase(), PopupPhase::Open);
@@ -93,7 +103,10 @@ fn hover_leave_closes_through_the_exit_window_with_pointer_leave() {
     tooltip.enter_finished();
 
     let left = tooltip.leave_anchor();
-    assert_eq!(left.commands(), &[close_command(CONTENT)]);
+    assert_eq!(
+        left.commands(),
+        &[close_command(CONTENT, ChangeReason::TriggerHover)]
+    );
     assert_eq!(tooltip.state().phase(), PopupPhase::Closing);
     assert_eq!(
         tooltip.last_close(),

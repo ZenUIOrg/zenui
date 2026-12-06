@@ -8,6 +8,7 @@
 use std::cell::RefCell;
 use std::rc::Rc;
 
+use zenui_behavior::kernel::ChangeReason;
 use zenui_behavior::popup::{
     FocusRestore, PopupChange, PopupConfig, PopupEvent, PopupId, PopupOwnership, PopupStack,
     PopupUpdate,
@@ -126,7 +127,10 @@ impl DialogController {
         self.with_core(|core| {
             if core.open_signal.is_none() {
                 let id = core.id;
-                core.dispatch(PopupEvent::RequestOpen { id });
+                core.dispatch(PopupEvent::RequestOpen {
+                    id,
+                    reason: ChangeReason::Imperative,
+                });
                 core.request_observation();
                 return;
             }
@@ -135,7 +139,10 @@ impl DialogController {
                 return;
             }
             let id = core.id;
-            core.dispatch(PopupEvent::RequestOpen { id });
+            core.dispatch(PopupEvent::RequestOpen {
+                id,
+                reason: ChangeReason::Imperative,
+            });
         });
     }
 
@@ -145,7 +152,10 @@ impl DialogController {
             if core.open_signal.is_none() {
                 if core.stack.is_open(core.id) {
                     let id = core.id;
-                    core.dispatch(PopupEvent::RequestClose { id });
+                    core.dispatch(PopupEvent::RequestClose {
+                        id,
+                        reason: ChangeReason::Imperative,
+                    });
                 }
                 core.request_observation();
                 return;
@@ -155,7 +165,10 @@ impl DialogController {
                 return;
             }
             let id = core.id;
-            core.dispatch(PopupEvent::RequestClose { id });
+            core.dispatch(PopupEvent::RequestClose {
+                id,
+                reason: ChangeReason::Imperative,
+            });
         });
     }
 

@@ -1,5 +1,6 @@
 //! 受控 open：提案、同步、最强原因与强制生命周期关闭。
 
+use zenui_behavior::kernel::ChangeReason;
 use zenui_behavior::popup::{
     DismissReason, FocusRestore, PopupConfig, PopupEvent, PopupId, PopupOwnership, PopupPhase,
     PopupStack, PopupUpdate,
@@ -25,7 +26,10 @@ fn a_user_request_only_proposes_until_the_parent_syncs() {
     assert_phase(&stack, id, PopupPhase::Closed);
 
     let committed = set_open(&mut stack, id, true);
-    assert_eq!(committed.commands(), &[open_command("panel")]);
+    assert_eq!(
+        committed.commands(),
+        &[open_command("panel", ChangeReason::Imperative)]
+    );
     assert_eq!(committed.changes(), &[opened(id)]);
     assert_phase(&stack, id, PopupPhase::Open);
 }
@@ -55,7 +59,10 @@ fn a_user_dismissal_proposes_and_keeps_the_entry_open() {
     let committed = set_open(&mut stack, id, false);
     assert_eq!(
         committed.commands(),
-        &[close_command("panel"), focus_command("trigger")]
+        &[
+            close_command("panel", ChangeReason::EscapeKey),
+            focus_command("trigger")
+        ]
     );
     assert_eq!(committed.changes(), &[closed(id, DismissReason::Escape)]);
     assert_phase(&stack, id, PopupPhase::Closed);
@@ -152,7 +159,7 @@ fn assert_forced(
     let update = apply(&mut stack, id);
     assert_eq!(
         update.commands(),
-        &[close_command("panel")],
+        &[close_command("panel", ChangeReason::from(reason))],
         "{reason:?} must close a controlled entry"
     );
     assert_eq!(update.changes(), &[closed(id, reason)]);

@@ -6,7 +6,7 @@
 use std::time::Duration;
 
 use zenui_behavior::kernel::{
-    BehaviorHost, BehaviorKey, Command, DispatchReport, FakeClock, TimerReport,
+    BehaviorHost, BehaviorKey, ChangeReason, Command, DispatchReport, FakeClock, TimerReport,
 };
 use zenui_behavior::popup::DismissReason;
 use zenui_behavior::tooltip::{TooltipBehavior, TooltipConfig, TooltipEvent, TooltipState};
@@ -217,11 +217,11 @@ impl Harness {
 }
 
 /// 打开命令。
-pub fn open(target: TestTarget) -> TestCommand {
-    Command::Open(target)
+pub fn open(target: TestTarget, reason: ChangeReason) -> TestCommand {
+    Command::Open { target, reason }
 }
 
 /// 关闭命令。
-pub fn close_command(target: TestTarget) -> TestCommand {
-    Command::Close(target)
+pub fn close_command(target: TestTarget, reason: ChangeReason) -> TestCommand {
+    Command::Close { target, reason }
 }

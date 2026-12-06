@@ -2,7 +2,7 @@
 
 use std::time::Duration;
 
-use crate::kernel::{Behavior, Command, TimerCommand, TimerId, Transition};
+use crate::kernel::{Behavior, ChangeReason, Command, TimerCommand, TimerId, Transition};
 use crate::popup::{
     DismissReason, FocusRestore, PopupChange, PopupConfig, PopupEvent, PopupId, PopupPhase,
     PopupStack,
@@ -566,7 +566,14 @@ impl<T: Clone> TooltipBehavior<T> {
             return finish(state, next, emit);
         }
         let id = next.id;
-        apply_popup(&mut next, PopupEvent::RequestOpen { id }, &mut emit);
+        apply_popup(
+            &mut next,
+            PopupEvent::RequestOpen {
+                id,
+                reason: ChangeReason::TriggerHover,
+            },
+            &mut emit,
+        );
         finish(state, next, emit)
     }
 

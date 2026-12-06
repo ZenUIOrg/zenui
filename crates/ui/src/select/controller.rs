@@ -8,7 +8,7 @@
 use std::cell::{Cell, RefCell};
 use std::rc::{Rc, Weak};
 
-use zenui_behavior::kernel::Command;
+use zenui_behavior::kernel::{ChangeReason, Command};
 use zenui_behavior::popup::{
     DismissReason, FocusRestore, PopupChange, PopupConfig, PopupEvent, PopupId, PopupOwnership,
     PopupStack, PopupUpdate,
@@ -77,12 +77,12 @@ impl SelectHandle {
 
     /// 程序化打开；受控打开值仍以父级 signal 为准。
     pub fn open(&self) {
-        self.with(|inner| inner.request_open(true));
+        self.with(|inner| inner.request_open(true, ChangeReason::Imperative));
     }
 
     /// 程序化关闭；受控打开值仍以父级 signal 为准。
     pub fn close(&self) {
-        self.with(|inner| inner.request_open(false));
+        self.with(|inner| inner.request_open(false, ChangeReason::Imperative));
     }
 
     /// 弹层是否已提交为打开。
@@ -257,7 +257,7 @@ impl SelectInner {
             if let Some(inner) = weak.upgrade()
                 && inner.close_on_select
             {
-                inner.request_open(false);
+                inner.request_open(false, ChangeReason::ItemPress);
             }
         }) as Rc<dyn Fn()>;
         inner.list.set_hooks(Hooks {
@@ -385,16 +385,16 @@ impl SelectInner {
         self.dispatch(PopupEvent::SyncOpen { id, open: desired }, false);
     }
 
-    pub(crate) fn request_open(&self, open: bool) {
+    pub(crate) fn request_open(&self, open: bool, reason: ChangeReason) {
         let controlled = self.open_source.controlled().is_some();
         if controlled {
             // 显式意图先进入状态机（记录失效后的重开资格），再请求观察
             // 最终受控值；等值意图也会让父级收到一次提案回调。
             let id = self.id;
             if open {
-                self.dispatch(PopupEvent::RequestOpen { id }, false);
+                self.dispatch(PopupEvent::RequestOpen { id, reason }, false);
             } else if self.is_open() {
-                self.dispatch(PopupEvent::RequestClose { id }, false);
+                self.dispatch(PopupEvent::RequestClose { id, reason }, false);
             }
             self.request_observation();
             return;
@@ -404,14 +404,14 @@ impl SelectInner {
         }
         let id = self.id;
         if open {
-            self.dispatch(PopupEvent::RequestOpen { id }, true);
+            self.dispatch(PopupEvent::RequestOpen { id, reason }, true);
         } else {
-            self.dispatch(PopupEvent::RequestClose { id }, true);
+            self.dispatch(PopupEvent::RequestClose { id, reason }, true);
         }
     }
 
     fn toggle(&self) {
-        self.request_open(!self.is_open());
+        self.request_open(!self.is_open(), ChangeReason::TriggerPress);
     }
 
     pub(crate) fn clear_selection(&self) {
@@ -432,7 +432,7 @@ impl SelectInner {
         self.sync_open();
         let proposed = event.proposed();
         if proposed != self.is_open() {
-            self.request_open(proposed);
+            self.request_open(proposed, ChangeReason::TriggerPress);
         }
     }
 
@@ -475,14 +475,14 @@ impl SelectInner {
                 if event.repeat() || self.list.is_disabled() {
                     return;
                 }
-                self.request_open(true);
+                self.request_open(true, ChangeReason::TriggerPress);
             }
             Key::ArrowUp => {
                 event.consume();
                 if event.repeat() || self.list.is_disabled() {
                     return;
                 }
-                self.request_open(true);
+                self.request_open(true, ChangeReason::TriggerPress);
                 if self.is_open() {
                     self.list.move_active(
                         zenui_behavior::selection::SelectionMove::Last,

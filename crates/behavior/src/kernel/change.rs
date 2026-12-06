@@ -1,0 +1,701 @@
+//! change 的原因与来源词表，以及把两者合成一次变化详情的纯函数。
+//!
+//! 行为只知道**为什么**变化（[`ChangeReason`]）；**怎么引起的**（[`ChangeSource`]）
+//! 由 [`resolve_source`] 从三样事实推出：原因本身、解释这次变化的输入事件来源、
+//! 以及引起它的那次变化的来源。适配器不猜测来源，只提供它确实握着的事实。
+//!
+//! 词表对齐 `vercel-labs/ui` 的 `foundation/kernel/details.ts`；每个变体的文档
+//! 写出对应的 UI SDK reason 名称，没有对应项的写明是 ZenUI 独有。
+
+use std::cell::Cell;
+use std::rc::Rc;
+
+use zenui_view::{EventSource, PointerType};
+
+/// 一次变化是怎么被引起的。
+///
+/// 来源只用于分析与焦点选择，不参与行为判定。`Virtual` 是没有指针也没有按键
+/// 在后面的激活，可能是辅助技术；`Programmatic` 是没有输入解释的变化；
+/// `Agent` 只由显式的来源作用域产生。
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub enum ChangeSource {
+    /// 鼠标或触控板。
+    Mouse,
+    /// 手指。
+    Touch,
+    /// 手写笔。
+    Pen,
+    /// 键盘。
+    Keyboard,
+    /// 没有指针也没有按键在后面的激活：辅助技术、菜单命令、托盘动作。
+    Virtual,
+    /// 没有输入解释的变化：控制器调用、计时器到期、组件卸载等。
+    Programmatic,
+    /// 代理（AI agent）的调用，以及它引起的变化。
+    Agent,
+}
+
+impl ChangeSource {
+    /// 从路由输入事实读出来源。
+    ///
+    /// 指针来源的点击由宿主声明指针种类；没有声明时按鼠标处理，与 UI SDK
+    /// 的 `lastPointer` 初值一致。键盘与辅助技术不经过指针，所以不需要种类。
+    pub const fn of_input(source: EventSource, pointer: Option<PointerType>) -> Self {
+        match source {
+            EventSource::Keyboard => Self::Keyboard,
+            EventSource::Pointer => match pointer {
+                Some(PointerType::Touch) => Self::Touch,
+                Some(PointerType::Pen) => Self::Pen,
+                Some(PointerType::Mouse) | None => Self::Mouse,
+            },
+            EventSource::Accessibility
+            | EventSource::Menu
+            | EventSource::Tray
+            | EventSource::Window => Self::Virtual,
+        }
+    }
+
+    /// 稳定的小写名称；用于日志与断言。
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Mouse => "mouse",
+            Self::Touch => "touch",
+            Self::Pen => "pen",
+            Self::Keyboard => "keyboard",
+            Self::Virtual => "virtual",
+            Self::Programmatic => "programmatic",
+            Self::Agent => "agent",
+        }
+    }
+}
+
+/// 一次变化的原因。
+///
+/// 词表是封闭的：新增变体是一次显式的 API 变更，因此匹配可以穷尽，测试矩阵
+/// 不会因为新变体落到通配分支而静默失真。行为只报告自己确实能产生的子集。
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub enum ChangeReason {
+    /// 打开、关闭或切换的 trigger 被按下：click、tap、Enter、Space，以及打开
+    /// 菜单或子菜单的方向键。UI SDK `trigger-press`。
+    TriggerPress,
+    /// 指针停在 trigger 上或离开它，hover 打开或关闭。UI SDK `trigger-hover`。
+    TriggerHover,
+    /// 键盘焦点到达 trigger，focus 打开。UI SDK `trigger-focus`。
+    TriggerFocus,
+    /// 集合成员被选中：菜单项、选项卡、单选项、复选项。UI SDK `item-press`。
+    ItemPress,
+    /// 指针移到项上，项被高亮。UI SDK `item-hover`。
+    ItemHover,
+    /// Close 部件被按下。UI SDK `close-press`。
+    ClosePress,
+    /// 单元素控件被按下：复选框、开关、切换按钮。UI SDK `press`。
+    Press,
+    /// 方向键、Home 或 End 移动了选择，typeahead 选中一项，或带修饰键的全选。
+    /// UI SDK `list-navigation`。
+    ListNavigation,
+    /// 按在层之外。UI SDK `outside-press`。
+    OutsidePress,
+    /// Escape，或子菜单的关闭键。UI SDK `escape-key`。
+    EscapeKey,
+    /// 焦点离开了层，或 Tab 把它移了出去。UI SDK `focus-out`。
+    FocusOut,
+    /// 键盘焦点移入组件。UI SDK `focus-in`。
+    FocusIn,
+    /// 窗口失去焦点。UI SDK `window-blur`。
+    WindowBlur,
+    /// 同一菜单的另一个子菜单，或同一菜单栏的另一个菜单接管。UI SDK
+    /// `submenu-switch`。
+    SubmenuSwitch,
+    /// 父层关闭。UI SDK `parent-close`。
+    ParentClose,
+    /// 浮层所靠的元素停止渲染。UI SDK `anchor-hidden`。
+    AnchorHidden,
+    /// 返回：系统返回手势或返回键。UI SDK `back`。
+    Back,
+    /// 滑动手势。UI SDK `swipe`。
+    Swipe,
+    /// 控制器或 `api` 调用。UI SDK `imperative`。
+    Imperative,
+    /// 键盘快捷键。UI SDK `shortcut`。
+    Shortcut,
+    /// 时长耗尽。UI SDK `timeout`。
+    Timeout,
+    /// Close 部件的 action 完成。UI SDK `action`。
+    Action,
+    /// 组件在打开状态离开页面。UI SDK `unmount`。
+    Unmount,
+    /// 表单重置。UI SDK `reset`。
+    Reset,
+    /// 滑块滑柄、resize 手柄或列表项被拖拽。UI SDK `drag`。
+    Drag,
+    /// 按在滑块轨道或区域表面上。UI SDK `track-press`。
+    TrackPress,
+    /// 方向键、Page Up/Down、Home 或 End 步进。UI SDK `step-key`。
+    StepKey,
+    /// Space 或 Enter 放下被键盘移动的项。UI SDK `move-key`。
+    MoveKey,
+    /// 输入、粘贴或拖放改变了文本值。UI SDK `input-change`。
+    InputChange,
+    /// Enter 或离开输入框时提交了已输入的内容。UI SDK `input-commit`。
+    InputCommit,
+    /// 表单被提交。UI SDK `form-submit`。
+    FormSubmit,
+    /// 屏幕阅读器的调整手势。UI SDK `accessibility-adjust`。
+    AccessibilityAdjust,
+    /// 页面被隐藏。UI SDK `page-hide`。
+    PageHide,
+    /// 锚点身份失效：关系不再发布或目标元素已卸载。ZenUI 独有。
+    AnchorLost,
+    /// 窗口被隐藏。ZenUI 独有。
+    WindowHidden,
+    /// 窗口被关闭。ZenUI 独有。
+    WindowClosed,
+    /// trigger 卸载。ZenUI 独有。
+    TriggerUnmounted,
+    /// 可见名额驱逐：更强的条目替换了最弱的可见项。ZenUI 独有。
+    Overflow,
+}
+
+impl ChangeReason {
+    /// 词表的全部变体；供矩阵测试与诊断枚举使用。
+    ///
+    /// 新增变体时本表与 `label` 的穷尽匹配必须同时更新，否则
+    /// `the_all_table_covers_every_variant` 编译失败。
+    pub const ALL: [Self; 38] = [
+        Self::TriggerPress,
+        Self::TriggerHover,
+        Self::TriggerFocus,
+        Self::ItemPress,
+        Self::ItemHover,
+        Self::ClosePress,
+        Self::Press,
+        Self::ListNavigation,
+        Self::OutsidePress,
+        Self::EscapeKey,
+        Self::FocusOut,
+        Self::FocusIn,
+        Self::WindowBlur,
+        Self::SubmenuSwitch,
+        Self::ParentClose,
+        Self::AnchorHidden,
+        Self::Back,
+        Self::Swipe,
+        Self::Imperative,
+        Self::Shortcut,
+        Self::Timeout,
+        Self::Action,
+        Self::Unmount,
+        Self::Reset,
+        Self::Drag,
+        Self::TrackPress,
+        Self::StepKey,
+        Self::MoveKey,
+        Self::InputChange,
+        Self::InputCommit,
+        Self::FormSubmit,
+        Self::AccessibilityAdjust,
+        Self::PageHide,
+        Self::AnchorLost,
+        Self::WindowHidden,
+        Self::WindowClosed,
+        Self::TriggerUnmounted,
+        Self::Overflow,
+    ];
+
+    /// UI SDK 的 reason 名称；ZenUI 独有的变体给出自己的 kebab 名称。
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::TriggerPress => "trigger-press",
+            Self::TriggerHover => "trigger-hover",
+            Self::TriggerFocus => "trigger-focus",
+            Self::ItemPress => "item-press",
+            Self::ItemHover => "item-hover",
+            Self::ClosePress => "close-press",
+            Self::Press => "press",
+            Self::ListNavigation => "list-navigation",
+            Self::OutsidePress => "outside-press",
+            Self::EscapeKey => "escape-key",
+            Self::FocusOut => "focus-out",
+            Self::FocusIn => "focus-in",
+            Self::WindowBlur => "window-blur",
+            Self::SubmenuSwitch => "submenu-switch",
+            Self::ParentClose => "parent-close",
+            Self::AnchorHidden => "anchor-hidden",
+            Self::Back => "back",
+            Self::Swipe => "swipe",
+            Self::Imperative => "imperative",
+            Self::Shortcut => "shortcut",
+            Self::Timeout => "timeout",
+            Self::Action => "action",
+            Self::Unmount => "unmount",
+            Self::Reset => "reset",
+            Self::Drag => "drag",
+            Self::TrackPress => "track-press",
+            Self::StepKey => "step-key",
+            Self::MoveKey => "move-key",
+            Self::InputChange => "input-change",
+            Self::InputCommit => "input-commit",
+            Self::FormSubmit => "form-submit",
+            Self::AccessibilityAdjust => "accessibility-adjust",
+            Self::PageHide => "page-hide",
+            Self::AnchorLost => "anchor-lost",
+            Self::WindowHidden => "window-hidden",
+            Self::WindowClosed => "window-closed",
+            Self::TriggerUnmounted => "trigger-unmounted",
+            Self::Overflow => "overflow",
+        }
+    }
+
+    /// 原因本身是否已经说明没有输入在后面。
+    ///
+    /// 这类原因不读事件来源：即使有人传了输入来源，结果也是 `Programmatic`。
+    /// 用户动作（Escape、外点、拖拽、按键）都不在其中，它们仍要读事件。
+    pub const fn is_programmatic(self) -> bool {
+        matches!(
+            self,
+            Self::Imperative
+                | Self::Unmount
+                | Self::Reset
+                | Self::Timeout
+                | Self::PageHide
+                | Self::Overflow
+                | Self::AnchorLost
+                | Self::TriggerUnmounted
+                | Self::WindowHidden
+                | Self::WindowClosed
+        )
+    }
+
+    /// 原因是否表示用户关掉了这一层，而不是在其中选了什么。
+    pub const fn is_dismissal(self) -> bool {
+        matches!(
+            self,
+            Self::EscapeKey
+                | Self::OutsidePress
+                | Self::FocusOut
+                | Self::WindowBlur
+                | Self::Back
+                | Self::Swipe
+        )
+    }
+
+    /// 原因是否是用户有意做出的关闭尝试。
+    ///
+    /// 焦点离开与窗口失焦不是有意的尝试：`dismissible` 拒绝它们时不通知。
+    pub const fn is_dismiss_attempt(self) -> bool {
+        matches!(
+            self,
+            Self::EscapeKey | Self::OutsidePress | Self::Back | Self::Swipe
+        )
+    }
+}
+
+/// 推出一次变化的来源。
+///
+/// 规则按 UI SDK 的 `resolveSource`：代理引起的变化一律报告代理；原因本身
+/// 已经说明没有输入时报告 `Programmatic`；否则读解释这次变化的事件来源，
+/// 事件来源是 `Programmatic` 且存在引起它的变化时沿用那次变化的来源；都没有
+/// 时报告 `Programmatic`。
+pub const fn resolve_source(
+    reason: ChangeReason,
+    event: Option<ChangeSource>,
+    cause: Option<ChangeSource>,
+) -> ChangeSource {
+    if let Some(ChangeSource::Agent) = cause {
+        return ChangeSource::Agent;
+    }
+    if reason.is_programmatic() {
+        return ChangeSource::Programmatic;
+    }
+    if let Some(source) = event {
+        return match (source, cause) {
+            (ChangeSource::Programmatic, Some(cause)) => cause,
+            _ => source,
+        };
+    }
+    match cause {
+        Some(cause) => cause,
+        None => ChangeSource::Programmatic,
+    }
+}
+
+/// 一次变化的详情：原因、来源与取消。
+///
+/// `cancel()` 让这次变化不生效：非受控组件不提交新值；受控组件撤回提案，
+/// 下一次相同请求可以再次提出。取消状态由所有克隆共享，适配器在回调返回后
+/// 读取 [`is_canceled`](Self::is_canceled)。
+#[derive(Clone, Debug)]
+pub struct ChangeDetails {
+    reason: ChangeReason,
+    source: ChangeSource,
+    canceled: Rc<Cell<bool>>,
+}
+
+impl ChangeDetails {
+    /// 以原因与已解析的来源构造详情。
+    pub fn new(reason: ChangeReason, source: ChangeSource) -> Self {
+        Self {
+            reason,
+            source,
+            canceled: Rc::new(Cell::new(false)),
+        }
+    }
+
+    /// 变化的原因。
+    pub const fn reason(&self) -> ChangeReason {
+        self.reason
+    }
+
+    /// 变化的来源。
+    pub const fn source(&self) -> ChangeSource {
+        self.source
+    }
+
+    /// 取消这次变化。
+    pub fn cancel(&self) {
+        self.canceled.set(true);
+    }
+
+    /// 是否已被取消。
+    pub fn is_canceled(&self) -> bool {
+        self.canceled.get()
+    }
+}
+
+impl PartialEq for ChangeDetails {
+    fn eq(&self, other: &Self) -> bool {
+        self.reason == other.reason
+            && self.source == other.source
+            && self.is_canceled() == other.is_canceled()
+    }
+}
+
+/// 一次提交的详情：原因与来源。提交不能取消。
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct CommitDetails {
+    reason: ChangeReason,
+    source: ChangeSource,
+}
+
+impl CommitDetails {
+    /// 以原因与已解析的来源构造提交详情。
+    pub const fn new(reason: ChangeReason, source: ChangeSource) -> Self {
+        Self { reason, source }
+    }
+
+    /// 提交的原因。
+    pub const fn reason(self) -> ChangeReason {
+        self.reason
+    }
+
+    /// 提交的来源。
+    pub const fn source(self) -> ChangeSource {
+        self.source
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const SOURCES: [ChangeSource; 7] = [
+        ChangeSource::Mouse,
+        ChangeSource::Touch,
+        ChangeSource::Pen,
+        ChangeSource::Keyboard,
+        ChangeSource::Virtual,
+        ChangeSource::Programmatic,
+        ChangeSource::Agent,
+    ];
+
+    // 穷尽匹配：新增变体时这里编译失败，强制同时更新 `ChangeReason::ALL`。
+    fn variant_index(reason: ChangeReason) -> usize {
+        match reason {
+            ChangeReason::TriggerPress => 0,
+            ChangeReason::TriggerHover => 1,
+            ChangeReason::TriggerFocus => 2,
+            ChangeReason::ItemPress => 3,
+            ChangeReason::ItemHover => 4,
+            ChangeReason::ClosePress => 5,
+            ChangeReason::Press => 6,
+            ChangeReason::ListNavigation => 7,
+            ChangeReason::OutsidePress => 8,
+            ChangeReason::EscapeKey => 9,
+            ChangeReason::FocusOut => 10,
+            ChangeReason::FocusIn => 11,
+            ChangeReason::WindowBlur => 12,
+            ChangeReason::SubmenuSwitch => 13,
+            ChangeReason::ParentClose => 14,
+            ChangeReason::AnchorHidden => 15,
+            ChangeReason::Back => 16,
+            ChangeReason::Swipe => 17,
+            ChangeReason::Imperative => 18,
+            ChangeReason::Shortcut => 19,
+            ChangeReason::Timeout => 20,
+            ChangeReason::Action => 21,
+            ChangeReason::Unmount => 22,
+            ChangeReason::Reset => 23,
+            ChangeReason::Drag => 24,
+            ChangeReason::TrackPress => 25,
+            ChangeReason::StepKey => 26,
+            ChangeReason::MoveKey => 27,
+            ChangeReason::InputChange => 28,
+            ChangeReason::InputCommit => 29,
+            ChangeReason::FormSubmit => 30,
+            ChangeReason::AccessibilityAdjust => 31,
+            ChangeReason::PageHide => 32,
+            ChangeReason::AnchorLost => 33,
+            ChangeReason::WindowHidden => 34,
+            ChangeReason::WindowClosed => 35,
+            ChangeReason::TriggerUnmounted => 36,
+            ChangeReason::Overflow => 37,
+        }
+    }
+
+    #[test]
+    fn the_all_table_covers_every_variant_exactly_once() {
+        let mut seen = std::collections::BTreeSet::new();
+        for reason in ChangeReason::ALL {
+            assert!(
+                seen.insert(variant_index(reason)),
+                "{} is listed twice",
+                reason.label()
+            );
+        }
+        assert_eq!(seen.len(), 38);
+        assert_eq!(ChangeReason::ALL.len(), 38);
+    }
+
+    #[test]
+    fn every_reason_has_a_distinct_label() {
+        let mut labels: Vec<&str> = ChangeReason::ALL
+            .iter()
+            .map(|reason| reason.label())
+            .collect();
+        labels.sort_unstable();
+        let count = labels.len();
+        labels.dedup();
+        assert_eq!(labels.len(), count, "reason labels must be unique");
+    }
+
+    #[test]
+    fn every_source_has_a_distinct_label() {
+        let mut labels: Vec<&str> = SOURCES.iter().map(|source| source.label()).collect();
+        labels.sort_unstable();
+        let count = labels.len();
+        labels.dedup();
+        assert_eq!(labels.len(), count, "source labels must be unique");
+    }
+
+    #[test]
+    fn an_agent_cause_wins_over_every_other_fact() {
+        for reason in ChangeReason::ALL {
+            for event in [
+                None,
+                Some(ChangeSource::Mouse),
+                Some(ChangeSource::Keyboard),
+            ] {
+                assert_eq!(
+                    resolve_source(reason, event, Some(ChangeSource::Agent)),
+                    ChangeSource::Agent,
+                    "{} must report the agent",
+                    reason.label()
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_programmatic_reason_never_reads_the_event() {
+        for reason in ChangeReason::ALL
+            .iter()
+            .copied()
+            .filter(|r| r.is_programmatic())
+        {
+            for event in [
+                None,
+                Some(ChangeSource::Mouse),
+                Some(ChangeSource::Keyboard),
+            ] {
+                for cause in [None, Some(ChangeSource::Mouse), Some(ChangeSource::Virtual)] {
+                    assert_eq!(
+                        resolve_source(reason, event, cause),
+                        ChangeSource::Programmatic,
+                        "{} must report programmatic",
+                        reason.label()
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_user_reason_reads_the_event_when_there_is_one() {
+        for reason in ChangeReason::ALL
+            .iter()
+            .copied()
+            .filter(|r| !r.is_programmatic())
+        {
+            for source in SOURCES {
+                assert_eq!(
+                    resolve_source(reason, Some(source), None),
+                    source,
+                    "{} with {}",
+                    reason.label(),
+                    source.label()
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_programmatic_event_source_falls_back_to_the_cause() {
+        for reason in ChangeReason::ALL
+            .iter()
+            .copied()
+            .filter(|r| !r.is_programmatic())
+        {
+            assert_eq!(
+                resolve_source(
+                    reason,
+                    Some(ChangeSource::Programmatic),
+                    Some(ChangeSource::Touch)
+                ),
+                ChangeSource::Touch
+            );
+            assert_eq!(
+                resolve_source(reason, Some(ChangeSource::Programmatic), None),
+                ChangeSource::Programmatic
+            );
+        }
+    }
+
+    #[test]
+    fn without_an_event_the_cause_decides_and_otherwise_it_is_programmatic() {
+        for reason in ChangeReason::ALL
+            .iter()
+            .copied()
+            .filter(|r| !r.is_programmatic())
+        {
+            assert_eq!(
+                resolve_source(reason, None, Some(ChangeSource::Pen)),
+                ChangeSource::Pen
+            );
+            assert_eq!(
+                resolve_source(reason, None, None),
+                ChangeSource::Programmatic
+            );
+        }
+    }
+
+    #[test]
+    fn dismissals_are_a_strict_subset_of_attempts_plus_focus_and_window() {
+        for reason in ChangeReason::ALL {
+            if reason.is_dismiss_attempt() {
+                assert!(reason.is_dismissal(), "{}", reason.label());
+            }
+        }
+        assert!(ChangeReason::FocusOut.is_dismissal());
+        assert!(ChangeReason::WindowBlur.is_dismissal());
+        assert!(!ChangeReason::FocusOut.is_dismiss_attempt());
+        assert!(!ChangeReason::WindowBlur.is_dismiss_attempt());
+        assert!(!ChangeReason::Press.is_dismissal());
+    }
+
+    #[test]
+    fn no_dismissal_is_a_programmatic_reason() {
+        for reason in ChangeReason::ALL
+            .iter()
+            .copied()
+            .filter(|r| r.is_dismissal())
+        {
+            assert!(!reason.is_programmatic(), "{}", reason.label());
+        }
+    }
+
+    #[test]
+    fn routed_input_maps_to_exactly_one_source() {
+        assert_eq!(
+            ChangeSource::of_input(EventSource::Keyboard, None),
+            ChangeSource::Keyboard
+        );
+        assert_eq!(
+            ChangeSource::of_input(EventSource::Pointer, Some(PointerType::Mouse)),
+            ChangeSource::Mouse
+        );
+        assert_eq!(
+            ChangeSource::of_input(EventSource::Pointer, Some(PointerType::Touch)),
+            ChangeSource::Touch
+        );
+        assert_eq!(
+            ChangeSource::of_input(EventSource::Pointer, Some(PointerType::Pen)),
+            ChangeSource::Pen
+        );
+        assert_eq!(
+            ChangeSource::of_input(EventSource::Pointer, None),
+            ChangeSource::Mouse
+        );
+        for source in [
+            EventSource::Accessibility,
+            EventSource::Menu,
+            EventSource::Tray,
+            EventSource::Window,
+        ] {
+            assert_eq!(
+                ChangeSource::of_input(source, None),
+                ChangeSource::Virtual,
+                "{source:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_keyboard_source_ignores_a_declared_pointer_kind() {
+        assert_eq!(
+            ChangeSource::of_input(EventSource::Keyboard, Some(PointerType::Touch)),
+            ChangeSource::Keyboard
+        );
+    }
+
+    #[test]
+    fn cancellation_is_shared_by_every_clone() {
+        let details = ChangeDetails::new(ChangeReason::Press, ChangeSource::Mouse);
+        let clone = details.clone();
+        assert!(!details.is_canceled());
+        clone.cancel();
+        assert!(details.is_canceled());
+        assert!(clone.is_canceled());
+    }
+
+    #[test]
+    fn cancelling_twice_is_idempotent() {
+        let details = ChangeDetails::new(ChangeReason::Press, ChangeSource::Mouse);
+        details.cancel();
+        details.cancel();
+        assert!(details.is_canceled());
+    }
+
+    #[test]
+    fn details_compare_by_reason_source_and_cancellation() {
+        let a = ChangeDetails::new(ChangeReason::Press, ChangeSource::Mouse);
+        let b = ChangeDetails::new(ChangeReason::Press, ChangeSource::Mouse);
+        assert_eq!(a, b);
+        b.cancel();
+        assert_ne!(a, b);
+        assert_ne!(
+            a,
+            ChangeDetails::new(ChangeReason::Press, ChangeSource::Touch)
+        );
+        assert_ne!(
+            a,
+            ChangeDetails::new(ChangeReason::ItemPress, ChangeSource::Mouse)
+        );
+    }
+
+    #[test]
+    fn commit_details_carry_reason_and_source_and_cannot_cancel() {
+        let commit = CommitDetails::new(ChangeReason::Drag, ChangeSource::Pen);
+        assert_eq!(commit.reason(), ChangeReason::Drag);
+        assert_eq!(commit.source(), ChangeSource::Pen);
+    }
+}

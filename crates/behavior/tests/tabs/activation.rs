@@ -1,5 +1,6 @@
 //! 自动/手动激活、指针激活与 typeahead 的选择矩阵。
 
+use zenui_behavior::kernel::ChangeReason;
 use zenui_behavior::kernel::Command;
 use zenui_behavior::tabs::{TabsConfig, TabsEvent};
 
@@ -12,7 +13,7 @@ fn pointer_activation_moves_the_tab_stop_and_selects() {
     assert_eq!(out.state.active(), Some(2));
     assert_eq!(out.state.selected(), Some(2));
     assert_eq!(out.state.tab_stop(), Some(2));
-    assert_eq!(out.commands, vec![select("c", 2)]);
+    assert_eq!(out.commands, vec![select("c", 2, ChangeReason::ItemPress)]);
 }
 
 #[test]
@@ -38,7 +39,13 @@ fn typeahead_moves_and_selects_in_automatic_mode() {
     let out = apply(&behavior, &out.state, text("b", 0));
     assert_eq!(out.state.active(), Some(1));
     assert_eq!(out.state.selected(), Some(1));
-    assert_eq!(out.commands, vec![Command::Focus("b"), select("b", 1)]);
+    assert_eq!(
+        out.commands,
+        vec![
+            Command::Focus("b"),
+            select("b", 1, ChangeReason::ListNavigation)
+        ]
+    );
     assert_eq!(out.state.typeahead_buffer(), "b");
 }
 

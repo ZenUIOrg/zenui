@@ -1,5 +1,7 @@
 //! popup 事件、关闭原因与观察到的状态变化。
 
+use crate::kernel::ChangeReason;
+
 use super::config::PopupId;
 
 /// 一次关闭的原因。
@@ -43,6 +45,29 @@ pub enum DismissReason {
     ///
     /// 弹层栈自身不会产生该原因；它不参与受控模式的提案收敛。
     Overflow,
+}
+
+impl From<DismissReason> for ChangeReason {
+    /// 弹层关闭原因到共享 change 词表的全映射。
+    ///
+    /// `Explicit` 是没有更强提案时的默认关闭，对应程序化请求；
+    /// 指针离开锚点对应 hover 生命周期；其余一一对应。
+    fn from(reason: DismissReason) -> Self {
+        match reason {
+            DismissReason::OutsidePress => Self::OutsidePress,
+            DismissReason::Escape => Self::EscapeKey,
+            DismissReason::FocusLost => Self::FocusOut,
+            DismissReason::PointerLeave => Self::TriggerHover,
+            DismissReason::AnchorHidden => Self::AnchorHidden,
+            DismissReason::AnchorLost => Self::AnchorLost,
+            DismissReason::WindowHidden => Self::WindowHidden,
+            DismissReason::WindowClosed => Self::WindowClosed,
+            DismissReason::TriggerUnmounted => Self::TriggerUnmounted,
+            DismissReason::Explicit => Self::Imperative,
+            DismissReason::Timeout => Self::Timeout,
+            DismissReason::Overflow => Self::Overflow,
+        }
+    }
 }
 
 impl DismissReason {
@@ -89,11 +114,15 @@ pub enum PopupEvent {
     RequestOpen {
         /// 目标项。
         id: PopupId,
+        /// 这次打开的原因；行为不知道是 trigger 按下、悬停还是焦点到达。
+        reason: ChangeReason,
     },
-    /// 显式关闭请求；原因记为 [`DismissReason::Explicit`]。
+    /// 显式关闭请求；弹层原因记为 [`DismissReason::Explicit`]。
     RequestClose {
         /// 目标项。
         id: PopupId,
+        /// 这次关闭的原因：Close 部件按下、程序化请求或控制器调用。
+        reason: ChangeReason,
     },
     /// 行为拥有的关闭请求，携带明确的关闭原因。
     ///

@@ -3,6 +3,7 @@
 use std::cell::RefCell;
 use std::rc::Rc;
 use std::time::Duration;
+use zenui_behavior::kernel::ChangeReason;
 
 use zenui_behavior::kernel::{BehaviorHost, BehaviorKey, FakeClock, HostError};
 use zenui_behavior::popup::DismissReason;
@@ -25,7 +26,10 @@ fn window_hidden_closes_visible_newest_first_and_drops_pending() {
     let hidden = toast.window_hidden();
     assert_eq!(
         hidden.commands(),
-        &[close_command("b"), close_command("a")],
+        &[
+            close_command("b", ChangeReason::WindowHidden),
+            close_command("a", ChangeReason::WindowHidden)
+        ],
         "the newest visible toast closes first"
     );
     assert_eq!(toast.closed().len(), 2);
@@ -50,7 +54,10 @@ fn window_closed_uses_its_own_reason() {
     let id = toast.last_id();
 
     let closed = toast.window_closed();
-    assert_eq!(closed.commands(), &[close_command("closing")]);
+    assert_eq!(
+        closed.commands(),
+        &[close_command("closing", ChangeReason::WindowClosed)]
+    );
     assert_eq!(toast.closed().len(), 1);
     assert_eq!(toast.closed()[0].id(), id);
     assert_eq!(toast.closed()[0].reason(), DismissReason::WindowClosed);
@@ -186,7 +193,7 @@ fn a_window_close_then_a_new_enqueue_starts_a_clean_queue() {
     assert!(toast.state().is_empty());
 
     let opened = toast.enqueue("new");
-    assert_eq!(opened.commands(), &[open("new")]);
+    assert_eq!(opened.commands(), &[open("new", ChangeReason::Imperative)]);
     assert_eq!(toast.state().visible_len(), 1);
     assert_eq!(toast.timer_count(), 1);
 

@@ -1,6 +1,6 @@
 //! popup 集成测试共用的小工具与词汇。
 
-use zenui_behavior::kernel::Command;
+use zenui_behavior::kernel::{ChangeReason, Command};
 use zenui_behavior::popup::{
     DismissReason, PopupChange, PopupConfig, PopupEvent, PopupId, PopupPhase, PopupStack,
     PopupUpdate,
@@ -28,12 +28,18 @@ pub fn panel(target: TestTarget) -> PopupConfig<TestTarget> {
 
 /// 打开意图。
 pub fn request_open(stack: &mut PopupStack<TestTarget>, id: PopupId) -> TestUpdate {
-    stack.apply(PopupEvent::RequestOpen { id })
+    stack.apply(PopupEvent::RequestOpen {
+        id,
+        reason: ChangeReason::TriggerPress,
+    })
 }
 
 /// 显式关闭意图。
 pub fn request_close(stack: &mut PopupStack<TestTarget>, id: PopupId) -> TestUpdate {
-    stack.apply(PopupEvent::RequestClose { id })
+    stack.apply(PopupEvent::RequestClose {
+        id,
+        reason: ChangeReason::Imperative,
+    })
 }
 
 /// 受控同步。
@@ -47,13 +53,13 @@ pub fn assert_phase(stack: &PopupStack<TestTarget>, id: PopupId, phase: PopupPha
 }
 
 /// 打开命令。
-pub fn open_command(target: TestTarget) -> Command<TestTarget> {
-    Command::Open(target)
+pub fn open_command(target: TestTarget, reason: ChangeReason) -> Command<TestTarget> {
+    Command::Open { target, reason }
 }
 
 /// 关闭命令。
-pub fn close_command(target: TestTarget) -> Command<TestTarget> {
-    Command::Close(target)
+pub fn close_command(target: TestTarget, reason: ChangeReason) -> Command<TestTarget> {
+    Command::Close { target, reason }
 }
 
 /// 焦点命令。

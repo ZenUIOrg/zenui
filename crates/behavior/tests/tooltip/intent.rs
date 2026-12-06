@@ -1,5 +1,6 @@
 //! hover card 的悬停意图：跨间隙宽限、内容保持与无抖动取消。
 
+use zenui_behavior::kernel::ChangeReason;
 use zenui_behavior::popup::DismissReason;
 use zenui_behavior::tooltip::TooltipConfig;
 
@@ -57,7 +58,10 @@ fn leaving_the_content_starts_a_fresh_close_grace() {
     tooltip.advance(1);
     let closed = tooltip.poll();
     assert_eq!(closed.fired(), 1);
-    assert_eq!(closed.commands(), &[close_command(CONTENT)]);
+    assert_eq!(
+        closed.commands(),
+        &[close_command(CONTENT, ChangeReason::TriggerHover)]
+    );
     assert_eq!(tooltip.last_close(), Some(DismissReason::PointerLeave));
 }
 
@@ -117,7 +121,10 @@ fn non_interactive_content_events_are_ignored() {
 
     tooltip.advance(200);
     let closed = tooltip.poll();
-    assert_eq!(closed.commands(), &[close_command(CONTENT)]);
+    assert_eq!(
+        closed.commands(),
+        &[close_command(CONTENT, ChangeReason::TriggerHover)]
+    );
     assert_eq!(tooltip.last_close(), Some(DismissReason::PointerLeave));
 }
 

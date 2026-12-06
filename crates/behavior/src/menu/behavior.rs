@@ -3,7 +3,7 @@
 use zenui_runtime::RovingMemory;
 use zenui_view::Key;
 
-use crate::kernel::{Behavior, Command, Transition};
+use crate::kernel::{Behavior, ChangeReason, Command, Transition};
 use crate::roving::{
     RovingAxis, RovingBehavior, RovingConfig, RovingEvent, RovingItem, RovingState,
 };
@@ -185,12 +185,15 @@ impl<T: Clone + 'static> MenuBehavior<T> {
             }
     }
 
-    fn open_menu(&self, state: &MenuState<T>) -> MenuTransition<T> {
+    fn open_menu(&self, state: &MenuState<T>, reason: ChangeReason) -> MenuTransition<T> {
         if state.open {
             if self.controlled() && state.pending_open == Some(false) {
                 let mut next = state.clone();
                 next.pending_open = Some(true);
-                return Transition::to(next).with_command(Command::Open(state.root.clone()));
+                return Transition::to(next).with_command(Command::Open {
+                    target: state.root.clone(),
+                    reason,
+                });
             }
             return Transition::stay();
         }
@@ -200,7 +203,10 @@ impl<T: Clone + 'static> MenuBehavior<T> {
             }
             let mut next = state.clone();
             next.pending_open = Some(true);
-            return Transition::to(next).with_command(Command::Open(state.root.clone()));
+            return Transition::to(next).with_command(Command::Open {
+                target: state.root.clone(),
+                reason,
+            });
         }
         let (level, focus_commands) = self.fresh_level(&state.items);
         let mut next = state.clone();
@@ -208,17 +214,23 @@ impl<T: Clone + 'static> MenuBehavior<T> {
         next.pending_open = None;
         next.path.clear();
         next.levels = vec![level];
-        let mut commands = vec![Command::Open(state.root.clone())];
+        let mut commands = vec![Command::Open {
+            target: state.root.clone(),
+            reason,
+        }];
         commands.extend(focus_commands);
         Transition::to(next).with_commands(commands)
     }
 
-    fn close_menu(&self, state: &MenuState<T>) -> MenuTransition<T> {
+    fn close_menu(&self, state: &MenuState<T>, reason: ChangeReason) -> MenuTransition<T> {
         if !state.open {
             if self.controlled() && state.pending_open == Some(true) {
                 let mut next = state.clone();
                 next.pending_open = None;
-                return Transition::to(next).with_command(Command::Close(state.root.clone()));
+                return Transition::to(next).with_command(Command::Close {
+                    target: state.root.clone(),
+                    reason,
+                });
             }
             return Transition::stay();
         }
@@ -228,18 +240,24 @@ impl<T: Clone + 'static> MenuBehavior<T> {
             }
             let mut next = state.clone();
             next.pending_open = Some(false);
-            return Transition::to(next).with_command(Command::Close(state.root.clone()));
+            return Transition::to(next).with_command(Command::Close {
+                target: state.root.clone(),
+                reason,
+            });
         }
-        self.commit_close(state)
+        self.commit_close(state, reason)
     }
 
-    fn commit_close(&self, state: &MenuState<T>) -> MenuTransition<T> {
+    fn commit_close(&self, state: &MenuState<T>, reason: ChangeReason) -> MenuTransition<T> {
         let mut commands: Vec<Command<T>> = self
             .submenu_targets(state)
             .into_iter()
-            .map(Command::Close)
+            .map(|target| Command::Close { target, reason })
             .collect();
-        commands.push(Command::Close(state.root.clone()));
+        commands.push(Command::Close {
+            target: state.root.clone(),
+            reason,
+        });
         if self.config.focus_return
             && let Some(trigger) = state.trigger.clone()
         {
@@ -277,9 +295,9 @@ impl<T: Clone + 'static> MenuBehavior<T> {
     fn toggle(&self, state: &MenuState<T>) -> MenuTransition<T> {
         let desired = state.pending_open.unwrap_or(state.open);
         if desired {
-            self.close_menu(state)
+            self.close_menu(state, ChangeReason::TriggerPress)
         } else {
-            self.open_menu(state)
+            self.open_menu(state, ChangeReason::TriggerPress)
         }
     }
 
@@ -302,7 +320,7 @@ impl<T: Clone + 'static> MenuBehavior<T> {
                 next.levels = vec![level];
                 return Transition::to(next).with_commands(focus_commands);
             }
-            return self.open_menu(state);
+            return self.open_menu(state, ChangeReason::Imperative);
         }
         if !state.open {
             if state.pending_open.is_some() {
@@ -326,7 +344,7 @@ impl<T: Clone + 'static> MenuBehavior<T> {
             }
             return Transition::to(next).with_commands(commands);
         }
-        self.commit_close(state)
+        self.commit_close(state, ChangeReason::Imperative)
     }
 
     fn key(&self, state: &MenuState<T>, key: Key) -> MenuTransition<T> {
@@ -338,16 +356,16 @@ impl<T: Clone + 'static> MenuBehavior<T> {
             Key::Escape => self.escape(state),
             Key::ArrowRight => {
                 if self.config.opens_with_right() {
-                    self.open_submenu(state)
+                    self.open_submenu(state, ChangeReason::TriggerPress)
                 } else {
-                    self.close_submenu(state)
+                    self.close_submenu(state, ChangeReason::EscapeKey)
                 }
             }
             Key::ArrowLeft => {
                 if self.config.opens_with_right() {
-                    self.close_submenu(state)
+                    self.close_submenu(state, ChangeReason::EscapeKey)
                 } else {
-                    self.open_submenu(state)
+                    self.open_submenu(state, ChangeReason::TriggerPress)
                 }
             }
             _ => {
@@ -359,24 +377,29 @@ impl<T: Clone + 'static> MenuBehavior<T> {
 
     fn escape(&self, state: &MenuState<T>) -> MenuTransition<T> {
         if state.path.is_empty() {
-            self.close_menu(state)
+            self.close_menu(state, ChangeReason::EscapeKey)
         } else {
-            self.close_submenu(state)
+            self.close_submenu(state, ChangeReason::EscapeKey)
         }
     }
 
-    fn open_submenu(&self, state: &MenuState<T>) -> MenuTransition<T> {
+    fn open_submenu(&self, state: &MenuState<T>, reason: ChangeReason) -> MenuTransition<T> {
         let Some(level) = state.levels.last() else {
             return Transition::stay();
         };
         let Some(index) = level.active() else {
             return Transition::stay();
         };
-        self.open_submenu_at(state, index)
+        self.open_submenu_at(state, index, reason)
     }
 
     /// 打开当前层第 `index` 项的子菜单并聚焦第一个可聚焦子项。
-    fn open_submenu_at(&self, state: &MenuState<T>, index: usize) -> MenuTransition<T> {
+    fn open_submenu_at(
+        &self,
+        state: &MenuState<T>,
+        index: usize,
+        reason: ChangeReason,
+    ) -> MenuTransition<T> {
         let Some(current) = items_at_level(&state.items, &state.path) else {
             return Transition::stay();
         };
@@ -398,7 +421,10 @@ impl<T: Clone + 'static> MenuBehavior<T> {
         next.path.push(index);
         let (child_level, child_commands) = self.fresh_level(&children);
         next.levels.push(child_level);
-        let mut commands = vec![Command::Open(submenu)];
+        let mut commands = vec![Command::Open {
+            target: submenu,
+            reason,
+        }];
         commands.extend(child_commands);
         Transition::to(next).with_commands(commands)
     }
@@ -407,7 +433,12 @@ impl<T: Clone + 'static> MenuBehavior<T> {
     ///
     /// 活动项在每层关闭后回到对应的父项；这里只写导航状态，不产生每层的
     /// 还焦点命令——调用方随后只聚焦它真正要聚焦的项。
-    fn close_to_depth(&self, state: &MenuState<T>, keep: usize) -> (MenuState<T>, Vec<Command<T>>) {
+    fn close_to_depth(
+        &self,
+        state: &MenuState<T>,
+        keep: usize,
+        reason: ChangeReason,
+    ) -> (MenuState<T>, Vec<Command<T>>) {
         let mut next = state.clone();
         let mut commands = Vec::new();
         while next.path.len() > keep {
@@ -422,7 +453,7 @@ impl<T: Clone + 'static> MenuBehavior<T> {
             next.path.pop();
             next.levels.pop();
             if let Some(target) = target {
-                commands.push(Command::Close(target));
+                commands.push(Command::Close { target, reason });
             }
             self.focus_level_item(&mut next, parent_index);
         }
@@ -459,7 +490,8 @@ impl<T: Clone + 'static> MenuBehavior<T> {
             } else {
                 item_level
             };
-            let (truncated, mut closes) = self.close_to_depth(&next, keep);
+            let (truncated, mut closes) =
+                self.close_to_depth(&next, keep, ChangeReason::SubmenuSwitch);
             next = truncated;
             commands.append(&mut closes);
             if parent_of_open_chain {
@@ -473,7 +505,7 @@ impl<T: Clone + 'static> MenuBehavior<T> {
         }
         self.reset_level_typeahead(&mut next);
         if is_submenu {
-            let opened = self.open_submenu_at(&next, index);
+            let opened = self.open_submenu_at(&next, index, ChangeReason::TriggerHover);
             let (state, mut open_commands, _timers) = opened.into_parts();
             commands.append(&mut open_commands);
             let next = state.unwrap_or(next);
@@ -508,12 +540,13 @@ impl<T: Clone + 'static> MenuBehavior<T> {
         let target = item.target().clone();
         if state.path.get(item_level) == Some(&index) {
             // 父项自身：关闭更深层，聚焦父项，不重复展开已打开的子菜单。
-            let (mut next, mut commands) = self.close_to_depth(state, item_level + 1);
+            let (mut next, mut commands) =
+                self.close_to_depth(state, item_level + 1, ChangeReason::ItemPress);
             self.focus_level_item(&mut next, index);
             commands.push(Command::Focus(target));
             return Transition::to(next).with_commands(commands);
         }
-        let (next, mut closes) = self.close_to_depth(state, item_level);
+        let (next, mut closes) = self.close_to_depth(state, item_level, ChangeReason::ItemPress);
         let activated = self.activate_at(&next, index);
         let (state, mut commands, _timers) = activated.into_parts();
         closes.append(&mut commands);
@@ -523,7 +556,12 @@ impl<T: Clone + 'static> MenuBehavior<T> {
     /// 关闭一个仍打开的子菜单层及其后代，保持它的父层。
     ///
     /// 只接受当前打开路径的前缀；内容代际变化后旧下标路径不再命中新项。
-    fn close_submenu_path(&self, state: &MenuState<T>, path: &[usize]) -> MenuTransition<T> {
+    fn close_submenu_path(
+        &self,
+        state: &MenuState<T>,
+        path: &[usize],
+        reason: ChangeReason,
+    ) -> MenuTransition<T> {
         if state.path.len() < path.len()
             || !state.path.starts_with(path)
             || !self.interactive(state)
@@ -532,7 +570,7 @@ impl<T: Clone + 'static> MenuBehavior<T> {
             return Transition::stay();
         }
         let keep = path.len().saturating_sub(1);
-        let (next, commands) = self.close_to_depth(state, keep);
+        let (next, commands) = self.close_to_depth(state, keep, reason);
         if commands.is_empty() {
             Transition::stay()
         } else {
@@ -540,7 +578,7 @@ impl<T: Clone + 'static> MenuBehavior<T> {
         }
     }
 
-    fn close_submenu(&self, state: &MenuState<T>) -> MenuTransition<T> {
+    fn close_submenu(&self, state: &MenuState<T>, reason: ChangeReason) -> MenuTransition<T> {
         let Some(&parent_index) = state.path.last() else {
             return Transition::stay();
         };
@@ -561,7 +599,10 @@ impl<T: Clone + 'static> MenuBehavior<T> {
         self.focus_level_item(&mut next, parent_index);
         // 还焦点命令可以交给 popup 的 `FocusRestore::Trigger`；关闭子菜单的
         // 导航记忆仍会回到父项，因此关掉命令不改变之后的键盘位置。
-        let mut commands = vec![Command::Close(submenu)];
+        let mut commands = vec![Command::Close {
+            target: submenu,
+            reason,
+        }];
         if self.config.focus_return {
             commands.push(Command::Focus(parent_target));
         }
@@ -597,11 +638,14 @@ impl<T: Clone + 'static> MenuBehavior<T> {
         if item.submenu_target().is_some() {
             let mut next = state.clone();
             self.focus_level_item(&mut next, index);
-            return self.open_submenu(&next);
+            return self.open_submenu(&next, ChangeReason::TriggerPress);
         }
         let mut next = state.clone();
         self.focus_level_item(&mut next, index);
-        let mut commands = vec![Command::Activate(target)];
+        let mut commands = vec![Command::Activate {
+            target,
+            reason: ChangeReason::ItemPress,
+        }];
         if !self.controlled() {
             if checkbox {
                 toggle_checked_item(&mut next.items, &state.path, index);
@@ -613,10 +657,13 @@ impl<T: Clone + 'static> MenuBehavior<T> {
             if self.controlled() {
                 if next.pending_open != Some(false) {
                     next.pending_open = Some(false);
-                    commands.push(Command::Close(next.root.clone()));
+                    commands.push(Command::Close {
+                        target: next.root.clone(),
+                        reason: ChangeReason::ItemPress,
+                    });
                 }
             } else {
-                let closed = self.commit_close(&next);
+                let closed = self.commit_close(&next, ChangeReason::ItemPress);
                 let (closed_state, mut close_commands, _timers) = closed.into_parts();
                 commands.append(&mut close_commands);
                 return Transition::to(closed_state.expect("close produces a state"))
@@ -711,7 +758,10 @@ impl<T: Clone + 'static> MenuBehavior<T> {
             if let Some(item) = item_at(&old_items, &old_path[..=depth])
                 && let Some(target) = item.submenu_target()
             {
-                commands.push(Command::Close(target.clone()));
+                commands.push(Command::Close {
+                    target: target.clone(),
+                    reason: ChangeReason::Imperative,
+                });
             }
         }
         if state.open {
@@ -758,8 +808,8 @@ impl<T: Clone + 'static> Behavior for MenuBehavior<T> {
 
     fn transition(&self, state: &Self::State, event: Self::Event) -> MenuTransition<T> {
         match event {
-            MenuEvent::Open => self.open_menu(state),
-            MenuEvent::Close => self.close_menu(state),
+            MenuEvent::Open => self.open_menu(state, ChangeReason::TriggerPress),
+            MenuEvent::Close { reason } => self.close_menu(state, reason),
             MenuEvent::Toggle => self.toggle(state),
             MenuEvent::Key(key) => self.key(state, key),
             MenuEvent::Text { text, now } => self.text(state, text, now),
@@ -767,7 +817,9 @@ impl<T: Clone + 'static> Behavior for MenuBehavior<T> {
             MenuEvent::Hover { path } => self.hover(state, path),
             MenuEvent::ActivatePath { path } => self.activate_path(state, path),
             MenuEvent::FocusLost => self.focus_lost(state),
-            MenuEvent::CloseSubmenuPath { path } => self.close_submenu_path(state, &path),
+            MenuEvent::CloseSubmenuPath { path, reason } => {
+                self.close_submenu_path(state, &path, reason)
+            }
             MenuEvent::SetOpen(open) => self.set_open(state, open),
             MenuEvent::SetChecked { path, checked } => self.set_checked(state, path, checked),
             MenuEvent::ItemsChanged(items) => self.items_changed(state, items),

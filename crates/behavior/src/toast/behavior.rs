@@ -3,7 +3,7 @@
 use std::marker::PhantomData;
 use std::time::Duration;
 
-use crate::kernel::{Behavior, Command, TimerCommand, TimerId, Transition};
+use crate::kernel::{Behavior, ChangeReason, Command, TimerCommand, TimerId, Transition};
 use crate::popup::DismissReason;
 
 use super::config::{ToastConfig, ToastDedupe, ToastId, ToastPriority, ToastQueueConfig};
@@ -347,7 +347,10 @@ impl<T: Clone> ToastBehavior<T> {
             }
         }
         let after = toast.timeout;
-        commands.push(Command::Open(toast.target.clone()));
+        commands.push(Command::Open {
+            target: toast.target.clone(),
+            reason: ChangeReason::Imperative,
+        });
         next.entries.push(Entry::visible(id, toast, now));
         if let Some(after) = after {
             timers.push(TimerCommand::Set {
@@ -531,7 +534,10 @@ impl<T: Clone> ToastBehavior<T> {
         timers: &mut Vec<TimerCommand<ToastEvent<T>>>,
     ) {
         let removed = next.entries.remove(index);
-        commands.push(Command::Close(removed.config.target));
+        commands.push(Command::Close {
+            target: removed.config.target,
+            reason: reason.into(),
+        });
         timers.push(TimerCommand::Cancel {
             id: timer_id(removed.id),
         });
@@ -590,7 +596,10 @@ impl<T: Clone> ToastBehavior<T> {
         entry.remaining = entry.config.timeout;
         let id = entry.id;
         let after = entry.remaining;
-        commands.push(Command::Open(entry.config.target.clone()));
+        commands.push(Command::Open {
+            target: entry.config.target.clone(),
+            reason: ChangeReason::Imperative,
+        });
         if let Some(after) = after {
             timers.push(TimerCommand::Set {
                 id: timer_id(id),

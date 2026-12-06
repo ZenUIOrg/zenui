@@ -527,7 +527,7 @@ impl PressableAdapter {
         let commands = self.host.dispatch(&self.key, event).into_commands();
         for command in commands {
             match command {
-                Command::Activate(_) => (self.activate)(),
+                Command::Activate { .. } => (self.activate)(),
                 other => {
                     // 焦点与指针捕获落到元素能力；其余命令当前没有平台
                     // 中立能力，显式忽略而不是静默改变业务状态。

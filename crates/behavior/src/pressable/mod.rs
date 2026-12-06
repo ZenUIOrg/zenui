@@ -23,7 +23,7 @@
 
 use zenui_view::Key;
 
-use crate::kernel::{Behavior, Command, Transition};
+use crate::kernel::{Behavior, ChangeReason, Command, Transition};
 
 /// 按压瞬态。
 ///
@@ -293,7 +293,10 @@ impl<T: Clone> Pressable<T> {
             transition = transition.with_command(Command::ReleasePointer(self.target.clone()));
         }
         if activate {
-            transition = transition.with_command(Command::Activate(self.target.clone()));
+            transition = transition.with_command(Command::Activate {
+                target: self.target.clone(),
+                reason: ChangeReason::Press,
+            });
         }
         transition
     }

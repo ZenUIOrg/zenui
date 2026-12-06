@@ -13,7 +13,7 @@
 use std::cell::RefCell;
 use std::rc::{Rc, Weak};
 
-use zenui_behavior::kernel::Command;
+use zenui_behavior::kernel::{ChangeReason, Command};
 use zenui_behavior::popup::{
     FocusRestore, PopupChange, PopupConfig, PopupEvent, PopupId, PopupOwnership, PopupStack,
     PopupUpdate,
@@ -34,10 +34,23 @@ pub(crate) enum PopoverZone {
 /// 一次打开请求的来源；只影响焦点是否移动。
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum OpenCause {
-    /// 点击、键盘或程序化请求：打开后把焦点移入面板。
+    /// 点击或键盘激活 trigger：打开后把焦点移入面板。
     User,
     /// 指针悬停：不移动焦点。
     Hover,
+    /// 控制器调用：打开后把焦点移入面板。
+    Programmatic,
+}
+
+impl OpenCause {
+    /// 这次打开在共享 change 词表里的原因。
+    const fn reason(self) -> ChangeReason {
+        match self {
+            Self::User => ChangeReason::TriggerPress,
+            Self::Hover => ChangeReason::TriggerHover,
+            Self::Programmatic => ChangeReason::Imperative,
+        }
+    }
 }
 
 /// 一个 popover 实例的共享控制器。
@@ -188,13 +201,13 @@ impl PopoverController {
 
     /// 打开；受控模式只产生提案。
     pub fn open(&self) {
-        self.with_core(|core| core.request_open(OpenCause::User));
+        self.with_core(|core| core.request_open(OpenCause::Programmatic));
     }
 
     /// 关闭；受控模式只产生提案。关闭原因记为 `Explicit`，非模态时焦点
     /// 回到触发器。
     pub fn close(&self) {
-        self.with_core(|core| core.request_close());
+        self.with_core(|core| core.request_close(ChangeReason::Imperative));
     }
 
     /// 切换；只有声明 click 或 focus 触发器时生效。
@@ -470,7 +483,7 @@ impl PopoverCore {
             }
             if self.stack.is_open(self.id) || self.is_open() {
                 self.hover_open = false;
-                self.request_close();
+                self.request_close(ChangeReason::TriggerPress);
             } else {
                 self.request_open(OpenCause::User);
             }
@@ -491,23 +504,29 @@ impl PopoverCore {
         if self.open_signal.is_none() {
             // 受控模式：记录一次新的显式意图，即使当前已经打开也让父级
             // 收到一次提案回调；最终值由随后的观察决定。
-            self.dispatch(PopupEvent::RequestOpen { id });
+            self.dispatch(PopupEvent::RequestOpen {
+                id,
+                reason: cause.reason(),
+            });
             self.request_observation();
             return;
         }
         if self.stack.is_open(id) {
             return;
         }
-        self.dispatch(PopupEvent::RequestOpen { id });
+        self.dispatch(PopupEvent::RequestOpen {
+            id,
+            reason: cause.reason(),
+        });
     }
 
-    fn request_close(&mut self) {
+    fn request_close(&mut self, reason: ChangeReason) {
         self.sync_from_source();
         if !self.stack.is_open(self.id) {
             return;
         }
         let id = self.id;
-        self.dispatch(PopupEvent::RequestClose { id });
+        self.dispatch(PopupEvent::RequestClose { id, reason });
         if self.open_signal.is_none() {
             self.request_observation();
         }

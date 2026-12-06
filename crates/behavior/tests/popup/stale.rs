@@ -3,7 +3,7 @@
 use std::cell::Cell;
 use std::rc::Rc;
 
-use zenui_behavior::kernel::{Command, CommandError, CommandTarget};
+use zenui_behavior::kernel::{ChangeReason, Command, CommandError, CommandTarget};
 use zenui_behavior::popup::{
     FocusRestore, PopupConfig, PopupError, PopupEvent, PopupId, PopupStack,
 };
@@ -48,8 +48,22 @@ fn unknown_and_unregistered_ids_are_stale_for_every_id_event() {
     let id = stale_id();
     let phantom = PopupEvent::AnchorLost { id };
     assert!(stack.apply(phantom).is_empty());
-    assert!(stack.apply(PopupEvent::RequestOpen { id }).is_empty());
-    assert!(stack.apply(PopupEvent::RequestClose { id }).is_empty());
+    assert!(
+        stack
+            .apply(PopupEvent::RequestOpen {
+                id,
+                reason: ChangeReason::TriggerPress,
+            })
+            .is_empty()
+    );
+    assert!(
+        stack
+            .apply(PopupEvent::RequestClose {
+                id,
+                reason: ChangeReason::Imperative,
+            })
+            .is_empty()
+    );
     assert!(
         stack
             .apply(PopupEvent::SetOpen { id, open: true })
@@ -93,7 +107,10 @@ fn ids_are_never_reused_after_unregister() {
     assert_ne!(first, second);
     assert!(first < second, "ids are monotonic");
 
-    let update = stack.apply(PopupEvent::RequestOpen { id: first });
+    let update = stack.apply(PopupEvent::RequestOpen {
+        id: first,
+        reason: ChangeReason::TriggerPress,
+    });
     assert!(update.is_empty());
     assert_eq!(
         stack.state(second),
@@ -123,7 +140,10 @@ fn a_stale_restore_target_reports_an_explicit_error() {
                 .with_focus_restore(FocusRestore::Trigger),
         )
         .expect("register");
-    stack.apply(PopupEvent::RequestOpen { id });
+    stack.apply(PopupEvent::RequestOpen {
+        id,
+        reason: ChangeReason::TriggerPress,
+    });
     let update = stack.apply(PopupEvent::Escape);
     let focus = update
         .into_commands()
@@ -151,11 +171,17 @@ fn an_unmounted_trigger_produces_no_restore_command() {
                 .with_focus_restore(FocusRestore::Trigger),
         )
         .expect("register");
-    stack.apply(PopupEvent::RequestOpen { id });
+    stack.apply(PopupEvent::RequestOpen {
+        id,
+        reason: ChangeReason::TriggerPress,
+    });
     stack.apply(PopupEvent::TriggerUnmounted { id });
     assert!(stack.trigger(id).is_none());
 
-    stack.apply(PopupEvent::RequestOpen { id });
+    stack.apply(PopupEvent::RequestOpen {
+        id,
+        reason: ChangeReason::TriggerPress,
+    });
     let update = stack.apply(PopupEvent::Escape);
     let commands = update.commands();
     assert!(

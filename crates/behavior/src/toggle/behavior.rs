@@ -1,6 +1,6 @@
 //! 勾选行为定义：把激活、请求与同步映射成状态和命令。
 
-use crate::kernel::{Behavior, Command, Transition};
+use crate::kernel::{Behavior, ChangeReason, Command, Transition};
 
 use super::{ToggleConfig, ToggleEvent, ToggleOwnership, ToggleState, ToggleValue};
 
@@ -136,6 +136,9 @@ impl<T: Clone> ToggleBehavior<T> {
             }
             next = next.commit(value);
         }
-        Transition::to(next).with_command(Command::Activate(self.target.clone()))
+        Transition::to(next).with_command(Command::Activate {
+            target: self.target.clone(),
+            reason: ChangeReason::Press,
+        })
     }
 }

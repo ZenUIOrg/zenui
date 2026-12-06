@@ -2,6 +2,7 @@
 
 use std::cell::RefCell;
 use std::rc::Rc;
+use zenui_behavior::kernel::ChangeReason;
 use zenui_behavior::kernel::{BehaviorHost, BehaviorKey, FakeClock, HostError};
 use zenui_behavior::popup::DismissReason;
 use zenui_behavior::tooltip::{TooltipBehavior, TooltipConfig, TooltipEvent};
@@ -35,7 +36,10 @@ fn window_hidden_closes_an_open_tooltip_and_cancels_the_close_grace() {
     assert_eq!(tooltip.timer_count(), 1);
 
     let hidden = tooltip.window_hidden();
-    assert_eq!(hidden.commands(), &[close_command(CONTENT)]);
+    assert_eq!(
+        hidden.commands(),
+        &[close_command(CONTENT, ChangeReason::WindowHidden)]
+    );
     assert_eq!(tooltip.last_close(), Some(DismissReason::WindowHidden));
     assert_eq!(tooltip.timer_count(), 0);
     assert_eq!(tooltip.state().pending_close_reason(), None);
@@ -171,5 +175,8 @@ fn a_window_close_then_a_new_hover_starts_a_clean_instance() {
     );
     assert_eq!(tooltip.last_close(), None);
     let escaped = tooltip.escape();
-    assert_eq!(escaped.commands(), &[close_command(CONTENT)]);
+    assert_eq!(
+        escaped.commands(),
+        &[close_command(CONTENT, ChangeReason::EscapeKey)]
+    );
 }

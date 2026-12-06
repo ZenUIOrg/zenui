@@ -2,6 +2,7 @@
 
 use std::time::Duration;
 
+use zenui_behavior::kernel::ChangeReason;
 use zenui_behavior::kernel::{Behavior, Command};
 use zenui_behavior::roving::RovingItem;
 use zenui_behavior::tabs::{TabsBehavior, TabsConfig, TabsEvent, TabsState};
@@ -54,8 +55,12 @@ pub fn text(text: &str, at_ms: u64) -> TabsEvent<&'static str> {
 }
 
 /// 选择命令的简写。
-pub fn select(target: &'static str, index: usize) -> TestCommand {
-    Command::Select { target, index }
+pub fn select(target: &'static str, index: usize, reason: ChangeReason) -> TestCommand {
+    Command::Select {
+        target,
+        index,
+        reason,
+    }
 }
 
 /// 一步过渡后的状态、命令与是否替换了状态。

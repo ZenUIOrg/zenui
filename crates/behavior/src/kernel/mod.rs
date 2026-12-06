@@ -14,12 +14,14 @@
 //! 之后的派发按 stale 忽略、计时器不再轮询。没有全局单例或进程级注册表。
 
 mod behavior;
+mod change;
 mod clock;
 mod command;
 mod context;
 mod host;
 
 pub use behavior::{Behavior, TimerCommand, TimerId, Transition};
+pub use change::{ChangeDetails, ChangeReason, ChangeSource, CommitDetails, resolve_source};
 // 组件适配器从运行时取得只读时钟句柄；行为层只把它适配成 `Clock`。
 pub use clock::{Clock, FakeClock, HostClock};
 pub use command::{Command, CommandError, CommandKind, CommandTarget};

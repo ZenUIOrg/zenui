@@ -9,7 +9,7 @@ use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::rc::{Rc, Weak};
 
-use zenui_behavior::kernel::{BehaviorHost, BehaviorKey, Command, RuntimeClock};
+use zenui_behavior::kernel::{BehaviorHost, BehaviorKey, ChangeReason, Command, RuntimeClock};
 use zenui_behavior::menu::{
     MenuBehavior, MenuConfig, MenuEvent, MenuItem as BehaviorMenuItem, MenuOwnership, MenuState,
     RadioGroup,
@@ -738,11 +738,11 @@ impl MenuInner {
                         let _ = slot.element.focus();
                     }
                 }
-                Command::Activate(target) => self.activated(target),
-                Command::Close(target) if target == ROOT => self.request_open(false),
+                Command::Activate { target, .. } => self.activated(target),
+                Command::Close { target, .. } if target == ROOT => self.request_open(false),
                 // 子菜单 overlay 的开关由已提交的路径驱动；根 Open 意图由
                 // request_open 直接提交，二者都不需要第二套命令处理。
-                Command::Open(_) | Command::Close(_) => {}
+                Command::Open { .. } | Command::Close { .. } => {}
                 _ => {}
             }
         }
@@ -864,7 +864,10 @@ impl MenuInner {
 
     fn collapse_submenus(&self) {
         if !self.snapshot.borrow().path.is_empty() {
-            self.dispatch_raw(MenuEvent::CloseSubmenuPath { path: Vec::new() });
+            self.dispatch_raw(MenuEvent::CloseSubmenuPath {
+                path: Vec::new(),
+                reason: ChangeReason::WindowHidden,
+            });
         }
     }
 
@@ -889,14 +892,20 @@ impl MenuInner {
         }
         let path = self.slots.get(id).map(|slot| slot.path.clone());
         if let Some(path) = path {
-            self.dispatch_raw(MenuEvent::CloseSubmenuPath { path });
+            self.dispatch_raw(MenuEvent::CloseSubmenuPath {
+                path,
+                reason: ChangeReason::AnchorHidden,
+            });
         }
     }
 
     pub(crate) fn submenu_anchor_lost(&self, id: MenuId) {
         let path = self.slots.get(id).map(|slot| slot.path.clone());
         if let Some(path) = path {
-            self.dispatch_raw(MenuEvent::CloseSubmenuPath { path });
+            self.dispatch_raw(MenuEvent::CloseSubmenuPath {
+                path,
+                reason: ChangeReason::AnchorLost,
+            });
         }
     }
 

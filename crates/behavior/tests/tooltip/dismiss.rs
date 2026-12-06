@@ -1,5 +1,6 @@
 //! dismiss 矩阵：指针离开、Escape、锚点、trigger 与窗口生命周期。
 
+use zenui_behavior::kernel::ChangeReason;
 use zenui_behavior::kernel::{Command, DispatchReport};
 use zenui_behavior::popup::DismissReason;
 use zenui_behavior::tooltip::TooltipConfig;
@@ -18,7 +19,10 @@ fn pointer_leave_closes_a_plain_tooltip_with_pointer_leave() {
     let mut tooltip = Harness::tooltip();
     tooltip.open_after_delay();
     let left = tooltip.leave_anchor();
-    assert_eq!(left.commands(), &[close_command(CONTENT)]);
+    assert_eq!(
+        left.commands(),
+        &[close_command(CONTENT, ChangeReason::TriggerHover)]
+    );
     assert_eq!(tooltip.last_close(), Some(DismissReason::PointerLeave));
     assert!(!tooltip.state().is_open());
     assert!(!has_focus_command(&left));
@@ -29,7 +33,10 @@ fn escape_closes_with_escape_and_restores_no_focus() {
     let mut tooltip = Harness::tooltip();
     tooltip.open_after_delay();
     let escaped = tooltip.escape();
-    assert_eq!(escaped.commands(), &[close_command(CONTENT)]);
+    assert_eq!(
+        escaped.commands(),
+        &[close_command(CONTENT, ChangeReason::EscapeKey)]
+    );
     assert_eq!(tooltip.last_close(), Some(DismissReason::Escape));
     assert!(!tooltip.state().is_open());
     assert!(
@@ -58,7 +65,10 @@ fn anchor_hidden_closes_and_visibility_does_not_reopen() {
     let mut tooltip = Harness::tooltip();
     tooltip.open_after_delay();
     let hidden = tooltip.anchor_visible(false);
-    assert_eq!(hidden.commands(), &[close_command(CONTENT)]);
+    assert_eq!(
+        hidden.commands(),
+        &[close_command(CONTENT, ChangeReason::AnchorHidden)]
+    );
     assert_eq!(tooltip.last_close(), Some(DismissReason::AnchorHidden));
     assert!(
         !tooltip.state().pointer_on_anchor(),
@@ -93,7 +103,10 @@ fn visibility_restored_after_an_anchor_hidden_close_allows_the_next_hover() {
     tooltip.enter_anchor();
     tooltip.advance(500);
     let polled = tooltip.poll();
-    assert_eq!(polled.commands(), &[open(CONTENT)]);
+    assert_eq!(
+        polled.commands(),
+        &[open(CONTENT, ChangeReason::TriggerHover)]
+    );
     assert!(tooltip.state().is_open());
 }
 
@@ -112,7 +125,10 @@ fn anchor_loss_then_a_new_visible_fact_allows_reopen() {
     tooltip.enter_anchor();
     tooltip.advance(500);
     let polled = tooltip.poll();
-    assert_eq!(polled.commands(), &[open(CONTENT)]);
+    assert_eq!(
+        polled.commands(),
+        &[open(CONTENT, ChangeReason::TriggerHover)]
+    );
     assert!(tooltip.state().is_open());
 }
 
@@ -146,7 +162,10 @@ fn anchor_loss_closes_with_anchor_lost() {
     let mut tooltip = Harness::tooltip();
     tooltip.open_after_delay();
     let lost = tooltip.anchor_lost();
-    assert_eq!(lost.commands(), &[close_command(CONTENT)]);
+    assert_eq!(
+        lost.commands(),
+        &[close_command(CONTENT, ChangeReason::AnchorLost)]
+    );
     assert_eq!(tooltip.last_close(), Some(DismissReason::AnchorLost));
 }
 
@@ -155,7 +174,10 @@ fn trigger_unmount_closes_without_a_focus_restore_target() {
     let mut tooltip = Harness::tooltip();
     tooltip.open_after_delay();
     let unmounted = tooltip.trigger_unmounted();
-    assert_eq!(unmounted.commands(), &[close_command(CONTENT)]);
+    assert_eq!(
+        unmounted.commands(),
+        &[close_command(CONTENT, ChangeReason::TriggerUnmounted)]
+    );
     assert_eq!(tooltip.last_close(), Some(DismissReason::TriggerUnmounted));
     assert!(!has_focus_command(&unmounted));
 }
@@ -165,13 +187,19 @@ fn window_hidden_and_window_closed_use_their_reasons() {
     let mut tooltip = Harness::tooltip();
     tooltip.open_after_delay();
     let hidden = tooltip.window_hidden();
-    assert_eq!(hidden.commands(), &[close_command(CONTENT)]);
+    assert_eq!(
+        hidden.commands(),
+        &[close_command(CONTENT, ChangeReason::WindowHidden)]
+    );
     assert_eq!(tooltip.last_close(), Some(DismissReason::WindowHidden));
 
     let mut tooltip = Harness::tooltip();
     tooltip.open_after_delay();
     let closed = tooltip.window_closed();
-    assert_eq!(closed.commands(), &[close_command(CONTENT)]);
+    assert_eq!(
+        closed.commands(),
+        &[close_command(CONTENT, ChangeReason::WindowClosed)]
+    );
     assert_eq!(tooltip.last_close(), Some(DismissReason::WindowClosed));
 }
 
@@ -180,7 +208,10 @@ fn disabling_closes_an_open_tooltip_and_blocks_new_hover() {
     let mut tooltip = Harness::with_config(TooltipConfig::new(CONTENT, ANCHOR));
     tooltip.open_after_delay();
     let disabled = tooltip.set_disabled(true);
-    assert_eq!(disabled.commands(), &[close_command(CONTENT)]);
+    assert_eq!(
+        disabled.commands(),
+        &[close_command(CONTENT, ChangeReason::Imperative)]
+    );
     assert_eq!(tooltip.last_close(), Some(DismissReason::Explicit));
     assert!(tooltip.state().is_disabled());
     assert!(!tooltip.state().is_open());
@@ -219,7 +250,10 @@ fn re_enabling_does_not_reopen_an_already_hovered_anchor() {
 fn repeated_dismiss_events_do_not_emit_a_second_close() {
     let mut tooltip = Harness::tooltip();
     tooltip.open_after_delay();
-    assert_eq!(tooltip.escape().commands(), &[close_command(CONTENT)]);
+    assert_eq!(
+        tooltip.escape().commands(),
+        &[close_command(CONTENT, ChangeReason::EscapeKey)]
+    );
     let repeated = tooltip.escape();
     assert!(repeated.commands().is_empty());
     assert!(!repeated.state_changed());
@@ -235,7 +269,10 @@ fn a_hover_card_pointer_leave_is_also_recorded_as_pointer_leave() {
     tooltip.leave_anchor();
     tooltip.advance(150);
     let closed = tooltip.poll();
-    assert_eq!(closed.commands(), &[close_command(CONTENT)]);
+    assert_eq!(
+        closed.commands(),
+        &[close_command(CONTENT, ChangeReason::TriggerHover)]
+    );
     assert_eq!(tooltip.last_close(), Some(DismissReason::PointerLeave));
 }
 
@@ -273,11 +310,18 @@ fn the_behavior_only_targets_its_content() {
     // 打开与关闭都只携带内容目标，不把锚点误当作 overlay 目标。
     let mut tooltip = Harness::tooltip();
     let opened = tooltip.open_after_delay();
-    assert_eq!(opened, vec![open(CONTENT)]);
-    assert!(!opened.contains(&open(ANCHOR)));
+    assert_eq!(opened, vec![open(CONTENT, ChangeReason::TriggerHover)]);
+    assert!(!opened.contains(&open(ANCHOR, ChangeReason::Press)));
     let closed = tooltip.escape();
-    assert_eq!(closed.commands(), &[close_command(CONTENT)]);
-    assert!(!closed.commands().contains(&close_command(ANCHOR)));
+    assert_eq!(
+        closed.commands(),
+        &[close_command(CONTENT, ChangeReason::EscapeKey)]
+    );
+    assert!(
+        !closed
+            .commands()
+            .contains(&close_command(ANCHOR, ChangeReason::Press))
+    );
 }
 
 #[test]
@@ -285,7 +329,10 @@ fn outside_press_on_the_page_closes_with_outside_press() {
     let mut tooltip = Harness::tooltip();
     tooltip.open_after_delay();
     let pressed = tooltip.outside_press(false);
-    assert_eq!(pressed.commands(), &[close_command(CONTENT)]);
+    assert_eq!(
+        pressed.commands(),
+        &[close_command(CONTENT, ChangeReason::OutsidePress)]
+    );
     assert_eq!(tooltip.last_close(), Some(DismissReason::OutsidePress));
     assert!(!tooltip.state().is_open());
 }

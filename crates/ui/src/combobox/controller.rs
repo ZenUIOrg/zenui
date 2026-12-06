@@ -10,7 +10,7 @@ use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::rc::{Rc, Weak};
 
-use zenui_behavior::kernel::{BehaviorHost, BehaviorKey, Command, RuntimeClock};
+use zenui_behavior::kernel::{BehaviorHost, BehaviorKey, ChangeReason, Command, RuntimeClock};
 use zenui_behavior::popup::{
     DismissReason, FocusRestore, PopupChange, PopupConfig, PopupEvent, PopupId, PopupOwnership,
     PopupStack, PopupUpdate,
@@ -769,16 +769,16 @@ impl ComboboxInner {
         self.dispatch(PopupEvent::SyncOpen { id, open }, false);
     }
 
-    pub(crate) fn request_open(&self, open: bool) {
+    pub(crate) fn request_open(&self, open: bool, reason: ChangeReason) {
         if self.is_disabled() {
             return;
         }
         if self.open_source.controlled().is_some() {
             let id = self.id;
             if open {
-                self.dispatch(PopupEvent::RequestOpen { id }, false);
+                self.dispatch(PopupEvent::RequestOpen { id, reason }, false);
             } else if self.is_open() {
-                self.dispatch(PopupEvent::RequestClose { id }, false);
+                self.dispatch(PopupEvent::RequestClose { id, reason }, false);
             }
             self.request_observation();
             return;
@@ -788,9 +788,9 @@ impl ComboboxInner {
         }
         let id = self.id;
         if open {
-            self.dispatch(PopupEvent::RequestOpen { id }, true);
+            self.dispatch(PopupEvent::RequestOpen { id, reason }, true);
         } else {
-            self.dispatch(PopupEvent::RequestClose { id }, true);
+            self.dispatch(PopupEvent::RequestClose { id, reason }, true);
         }
     }
 
@@ -798,7 +798,7 @@ impl ComboboxInner {
         if self.is_open() {
             self.cancel_pending();
         }
-        self.request_open(!self.is_open());
+        self.request_open(!self.is_open(), ChangeReason::TriggerPress);
     }
 
     fn sync_controlled_selection(&self) {
@@ -869,7 +869,7 @@ impl ComboboxInner {
             return;
         }
         if !self.is_open() {
-            self.request_open(true);
+            self.request_open(true, ChangeReason::InputChange);
         }
     }
 
@@ -880,7 +880,7 @@ impl ComboboxInner {
         }
         self.sync_open();
         if !self.is_open() {
-            self.request_open(true);
+            self.request_open(true, ChangeReason::TriggerPress);
         }
     }
 
@@ -898,7 +898,7 @@ impl ComboboxInner {
             if !proposed {
                 self.cancel_pending();
             }
-            self.request_open(proposed);
+            self.request_open(proposed, ChangeReason::TriggerPress);
         }
     }
 
@@ -916,14 +916,14 @@ impl ComboboxInner {
                 Key::ArrowDown => {
                     event.consume();
                     if !self.is_open() {
-                        self.request_open(true);
+                        self.request_open(true, ChangeReason::TriggerPress);
                     }
                 }
                 Key::ArrowUp => {
                     event.consume();
                     if self.is_open() {
                         self.cancel_pending();
-                        self.request_open(false);
+                        self.request_open(false, ChangeReason::TriggerPress);
                     }
                 }
                 _ => {}
@@ -936,7 +936,7 @@ impl ComboboxInner {
                 if self.is_open() {
                     self.move_active(SelectionMove::Next, 1);
                 } else {
-                    self.request_open(true);
+                    self.request_open(true, ChangeReason::TriggerPress);
                 }
             }
             Key::ArrowUp => {
@@ -945,7 +945,7 @@ impl ComboboxInner {
                     self.move_active(SelectionMove::Previous, 1);
                 } else {
                     let had_selection = !self.model.borrow().selected().is_empty();
-                    self.request_open(true);
+                    self.request_open(true, ChangeReason::TriggerPress);
                     if self.is_open() {
                         // 关闭状态下 ArrowUp 打开弹层：有已提交选择时停在它
                         // 前面，否则从末尾开始浏览。
@@ -1108,13 +1108,13 @@ impl ComboboxInner {
                 let label = self.selected_label().unwrap_or_else(|| slot.label.clone());
                 self.query.set(String::new());
                 self.propose_text_if_changed(label);
-                self.request_open(false);
+                self.request_open(false, ChangeReason::ItemPress);
             }
             CommitPolicy::Text => {
                 self.query.set(String::new());
                 self.propose_text_if_changed(slot.label.clone());
                 self.on_select.call(Some(slot.key.clone()));
-                self.request_open(false);
+                self.request_open(false, ChangeReason::ItemPress);
             }
         }
     }
@@ -1131,14 +1131,14 @@ impl ComboboxInner {
         match self.policy {
             CommitPolicy::Selection if self.allow_custom => {
                 self.clear_selection(true);
-                self.request_open(false);
+                self.request_open(false, ChangeReason::InputCommit);
             }
             CommitPolicy::Selection => {
                 self.cancel_pending();
-                self.request_open(false);
+                self.request_open(false, ChangeReason::InputCommit);
             }
             CommitPolicy::Text => {
-                self.request_open(false);
+                self.request_open(false, ChangeReason::InputCommit);
             }
         }
     }
@@ -1205,12 +1205,16 @@ impl ComboboxHandle {
 
     /// 程序化打开；受控打开值仍以父级 signal 为准。
     pub fn open(&self) {
-        with_inner(&self.slot, |inner| inner.request_open(true));
+        with_inner(&self.slot, |inner| {
+            inner.request_open(true, ChangeReason::Imperative)
+        });
     }
 
     /// 程序化关闭；受控打开值仍以父级 signal 为准。
     pub fn close(&self) {
-        with_inner(&self.slot, |inner| inner.request_open(false));
+        with_inner(&self.slot, |inner| {
+            inner.request_open(false, ChangeReason::Imperative)
+        });
     }
 
     /// 弹层是否已提交为打开。

@@ -1,6 +1,7 @@
 //! 入队、显示顺序、可见上限、晋升与显式关闭。
 
 use std::time::Duration;
+use zenui_behavior::kernel::ChangeReason;
 
 use zenui_behavior::popup::DismissReason;
 use zenui_behavior::toast::{ToastConfig, ToastPhase, ToastQueueConfig};
@@ -14,9 +15,12 @@ fn enqueue_shows_toasts_in_order_with_one_open_each() {
     let second = toast.enqueue("second");
     let third = toast.enqueue("third");
 
-    assert_eq!(first.commands(), &[open("first")]);
-    assert_eq!(second.commands(), &[open("second")]);
-    assert_eq!(third.commands(), &[open("third")]);
+    assert_eq!(first.commands(), &[open("first", ChangeReason::Imperative)]);
+    assert_eq!(
+        second.commands(),
+        &[open("second", ChangeReason::Imperative)]
+    );
+    assert_eq!(third.commands(), &[open("third", ChangeReason::Imperative)]);
 
     let ids = toast.visible();
     assert_eq!(ids.len(), 3);
@@ -71,7 +75,10 @@ fn closing_a_visible_toast_promotes_the_oldest_pending() {
     let closed = toast.close(a);
     assert_eq!(
         closed.commands(),
-        &[close_command("a"), open("c")],
+        &[
+            close_command("a", ChangeReason::Imperative),
+            open("c", ChangeReason::Imperative)
+        ],
         "the close precedes the promotion"
     );
     assert_eq!(toast.closed().len(), 1);
@@ -98,7 +105,10 @@ fn expiry_promotes_the_next_pending_toast() {
     assert_eq!(expired.fired(), 1);
     assert_eq!(
         expired.commands(),
-        &[close_command("a"), open("b")],
+        &[
+            close_command("a", ChangeReason::Timeout),
+            open("b", ChangeReason::Imperative)
+        ],
         "expiry closes and promotes in one escalation"
     );
     assert_eq!(toast.closed()[0].reason(), DismissReason::Timeout);
@@ -149,7 +159,10 @@ fn explicit_close_cancels_the_timer_and_records_the_reason() {
     assert_eq!(toast.timer_count(), 1);
 
     let closed = toast.close(id);
-    assert_eq!(closed.commands(), &[close_command("close")]);
+    assert_eq!(
+        closed.commands(),
+        &[close_command("close", ChangeReason::Imperative)]
+    );
     assert_eq!(toast.closed()[0].reason(), DismissReason::Explicit);
     assert_eq!(toast.timer_count(), 0);
     assert!(toast.state().is_empty());
@@ -202,6 +215,12 @@ fn enqueueing_during_a_promotion_sees_the_new_visible_set() {
             .with_priority(zenui_behavior::toast::ToastPriority::High)
             .with_timeout(Duration::from_millis(10)),
     );
-    assert_eq!(third.commands(), &[close_command("b"), open("c")]);
+    assert_eq!(
+        third.commands(),
+        &[
+            close_command("b", ChangeReason::Overflow),
+            open("c", ChangeReason::Imperative)
+        ]
+    );
     assert_eq!(toast.state().target(toast.visible()[0]), Some(&"c"));
 }

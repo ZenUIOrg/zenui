@@ -1,7 +1,7 @@
 //! 实例与 owner 作用域：多实例独立与 stale key。
 
 use zenui_behavior::disclosure::{DisclosureBehavior, DisclosureConfig, DisclosureEvent};
-use zenui_behavior::kernel::{BehaviorHost, Command, FakeClock};
+use zenui_behavior::kernel::{BehaviorHost, ChangeReason, Command, FakeClock};
 
 use super::support::items;
 
@@ -22,7 +22,13 @@ fn instances_do_not_share_open_state() {
         .expect("start");
 
     let report = host.dispatch(&first, DisclosureEvent::Toggle(0));
-    assert_eq!(report.commands(), &[Command::Open("a")]);
+    assert_eq!(
+        report.commands(),
+        &[Command::Open {
+            target: "a",
+            reason: ChangeReason::TriggerPress
+        }]
+    );
     assert!(host.state(&first).expect("first").is_open(0));
     assert!(!host.state(&second).expect("second").is_open(0));
 }
