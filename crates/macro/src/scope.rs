@@ -145,8 +145,9 @@ pub(crate) fn rewrite_component_body(
     let name = format_ident!("{SCOPE_CONST}");
     Ok(quote! {
         // 只有函数体里的 `view!` 引用这张表；没有 `view!` 的组件不因此报警告。
+        // 表是组件级的 static：函数体里每个 `view!` 根引用的是同一张表。
         #[allow(dead_code)]
-        const #name: #root::style::cascade::Sheet =
+        static #name: #root::style::cascade::Sheet =
             #root::style::cascade::Sheet::scope(&[#(#hooks),*]);
     })
 }

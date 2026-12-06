@@ -723,7 +723,7 @@
     },
     {
       "id": "specificity-where-adds-nothing",
-      "note": "in-hover 的 :where(*:hover) 不加特异性；hover:p-4 与 in-hover:p-6 同为 (0,2,0)，hover 的变体位置靠后",
+      "note": "in-hover 的 :where(*:hover) 不加特异性：in-hover:p-6 是 (0,1,0)，输给 (0,2,0) 的 hover:p-4",
       "classes": [
         "in-hover:p-6",
         "hover:p-4"
@@ -801,6 +801,164 @@
           "matched": [
             "hover:p-4",
             "in-hover:p-6"
+          ],
+          "affects": []
+        }
+      },
+      "extra_candidates": []
+    },
+    {
+      "id": "specificity-nth-beats-supports",
+      "note": "nth-[2] 的 :nth-child(2) 让它成为 (0,2,0)，supports-[display:flex] 是 (0,1,0)：特异性先于变体位置，nth 胜",
+      "classes": [
+        "nth-[2]:p-2",
+        "supports-[display:flex]:p-4"
+      ],
+      "fixture": "<div><i></i><div data-probe></div><i></i><i></i></div>",
+      "state": {
+        "mode": "computed",
+        "dir": "ltr",
+        "width": 1024,
+        "media_type": "screen",
+        "media": {
+          "prefers-color-scheme": "light",
+          "prefers-reduced-motion": "no-preference",
+          "prefers-contrast": "no-preference",
+          "forced-colors": "none",
+          "inverted-colors": "none"
+        },
+        "pseudo": {},
+        "pseudo_element": null
+      },
+      "class_order": {
+        "nth-[2]:p-2": 0,
+        "supports-[display:flex]:p-4": 1
+      },
+      "preamble": "@layer theme, base, components, utilities;\n",
+      "theme": "@layer theme {\n  :root, :host {\n    --font-sans: -apple-system, BlinkMacSystemFont, \"Segoe UI\", Roboto, \"Helvetica Neue\",\n      \"Noto Sans\", Arial, sans-serif, \"Apple Color Emoji\", \"Segoe UI Emoji\",\n      \"Segoe UI Symbol\", \"Noto Color Emoji\";\n    --font-mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, \"Liberation Mono\",\n      \"Courier New\", monospace;\n    --spacing: 0.25rem;\n    --default-font-family: var(--font-sans);\n    --default-mono-font-family: var(--font-mono);\n  }\n}\n",
+      "css": "@layer utilities {\n  .nth-\\[2\\]\\:p-2:nth-child(2) {\n    padding: calc(var(--spacing) * 2);\n  }\n  @supports (display:flex) {\n    .supports-\\[display\\:flex\\]\\:p-4 {\n      padding: calc(var(--spacing) * 4);\n    }\n  }\n}\n",
+      "properties": [],
+      "winners": {
+        "padding-bottom": {
+          "value": "8px",
+          "winner": [
+            "nth-[2]:p-2"
+          ],
+          "matched": [
+            "nth-[2]:p-2",
+            "supports-[display:flex]:p-4"
+          ],
+          "affects": []
+        },
+        "padding-left": {
+          "value": "8px",
+          "winner": [
+            "nth-[2]:p-2"
+          ],
+          "matched": [
+            "nth-[2]:p-2",
+            "supports-[display:flex]:p-4"
+          ],
+          "affects": []
+        },
+        "padding-right": {
+          "value": "8px",
+          "winner": [
+            "nth-[2]:p-2"
+          ],
+          "matched": [
+            "nth-[2]:p-2",
+            "supports-[display:flex]:p-4"
+          ],
+          "affects": []
+        },
+        "padding-top": {
+          "value": "8px",
+          "winner": [
+            "nth-[2]:p-2"
+          ],
+          "matched": [
+            "nth-[2]:p-2",
+            "supports-[display:flex]:p-4"
+          ],
+          "affects": []
+        }
+      },
+      "extra_candidates": []
+    },
+    {
+      "id": "specificity-beats-source-order-at-equal-value",
+      "note": "值相同时去掉任何一个都不改变最终值，胜者仍按级联顺序取：has-[:checked] 的 (0,2,0) 胜过源码顺序靠后的 md (0,1,0)",
+      "classes": [
+        "md:p-4",
+        "has-[:checked]:p-4"
+      ],
+      "fixture": "<div data-probe><input type=\"checkbox\" checked></div>",
+      "state": {
+        "mode": "computed",
+        "dir": "ltr",
+        "width": 1024,
+        "media_type": "screen",
+        "media": {
+          "prefers-color-scheme": "light",
+          "prefers-reduced-motion": "no-preference",
+          "prefers-contrast": "no-preference",
+          "forced-colors": "none",
+          "inverted-colors": "none"
+        },
+        "pseudo": {},
+        "pseudo_element": null
+      },
+      "class_order": {
+        "md:p-4": 1,
+        "has-[:checked]:p-4": 0
+      },
+      "preamble": "@layer theme, base, components, utilities;\n",
+      "theme": "@layer theme {\n  :root, :host {\n    --font-sans: -apple-system, BlinkMacSystemFont, \"Segoe UI\", Roboto, \"Helvetica Neue\",\n      \"Noto Sans\", Arial, sans-serif, \"Apple Color Emoji\", \"Segoe UI Emoji\",\n      \"Segoe UI Symbol\", \"Noto Color Emoji\";\n    --font-mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, \"Liberation Mono\",\n      \"Courier New\", monospace;\n    --spacing: 0.25rem;\n    --default-font-family: var(--font-sans);\n    --default-mono-font-family: var(--font-mono);\n  }\n}\n",
+      "css": "@layer utilities {\n  .has-\\[\\:checked\\]\\:p-4:has(:is(:checked)) {\n    padding: calc(var(--spacing) * 4);\n  }\n  @media (width >= 48rem) {\n    .md\\:p-4 {\n      padding: calc(var(--spacing) * 4);\n    }\n  }\n}\n",
+      "properties": [],
+      "winners": {
+        "padding-bottom": {
+          "value": "16px",
+          "winner": [
+            "has-[:checked]:p-4"
+          ],
+          "matched": [
+            "has-[:checked]:p-4",
+            "md:p-4"
+          ],
+          "affects": []
+        },
+        "padding-left": {
+          "value": "16px",
+          "winner": [
+            "has-[:checked]:p-4"
+          ],
+          "matched": [
+            "has-[:checked]:p-4",
+            "md:p-4"
+          ],
+          "affects": []
+        },
+        "padding-right": {
+          "value": "16px",
+          "winner": [
+            "has-[:checked]:p-4"
+          ],
+          "matched": [
+            "has-[:checked]:p-4",
+            "md:p-4"
+          ],
+          "affects": []
+        },
+        "padding-top": {
+          "value": "16px",
+          "winner": [
+            "has-[:checked]:p-4"
+          ],
+          "matched": [
+            "has-[:checked]:p-4",
+            "md:p-4"
           ],
           "affects": []
         }
@@ -1120,8 +1278,6 @@
         "padding-left": {
           "value": "4px",
           "winner": [
-            "p-1",
-            "px-1",
             "pl-1"
           ],
           "matched": [
@@ -1134,7 +1290,6 @@
         "padding-right": {
           "value": "4px",
           "winner": [
-            "p-1",
             "px-1"
           ],
           "matched": [
@@ -1642,7 +1797,6 @@
         "border-bottom-style": {
           "value": "solid",
           "winner": [
-            "border",
             "border-2"
           ],
           "matched": [
@@ -1665,7 +1819,6 @@
         "border-left-style": {
           "value": "solid",
           "winner": [
-            "border",
             "border-2"
           ],
           "matched": [
@@ -1688,7 +1841,6 @@
         "border-right-style": {
           "value": "solid",
           "winner": [
-            "border",
             "border-2"
           ],
           "matched": [
@@ -1711,7 +1863,6 @@
         "border-top-style": {
           "value": "solid",
           "winner": [
-            "border",
             "border-2"
           ],
           "matched": [
@@ -1776,7 +1927,6 @@
         "border-bottom-style": {
           "value": "solid",
           "winner": [
-            "border",
             "border-2"
           ],
           "matched": [
@@ -1799,7 +1949,6 @@
         "border-left-style": {
           "value": "solid",
           "winner": [
-            "border",
             "border-2"
           ],
           "matched": [
@@ -1822,7 +1971,6 @@
         "border-right-style": {
           "value": "solid",
           "winner": [
-            "border",
             "border-2"
           ],
           "matched": [
@@ -1845,7 +1993,6 @@
         "border-top-style": {
           "value": "solid",
           "winner": [
-            "border",
             "border-2"
           ],
           "matched": [
@@ -2234,7 +2381,6 @@
         "border-left-style": {
           "value": "solid",
           "winner": [
-            "border-x-2",
             "border-l-4"
           ],
           "matched": [
@@ -2744,7 +2890,6 @@
         "transition-duration": {
           "value": "0.15s",
           "winner": [
-            "transition",
             "transition-colors"
           ],
           "matched": [
@@ -2767,7 +2912,6 @@
         "transition-timing-function": {
           "value": "cubic-bezier(0.4, 0, 0.2, 1)",
           "winner": [
-            "transition",
             "transition-colors"
           ],
           "matched": [
@@ -2907,7 +3051,6 @@
         "flex-grow": {
           "value": "1",
           "winner": [
-            "flex-1",
             "grow"
           ],
           "matched": [
@@ -5735,10 +5878,10 @@
     },
     {
       "id": "variant-has-after-in",
-      "note": "has 在 in 之后",
+      "note": "has 在 in 之后（has-[:where(:checked)] 与 in-hover 同为 (0,1,0)）",
       "classes": [
         "in-hover:p-2",
-        "has-[:checked]:p-4"
+        "has-[:where(:checked)]:p-4"
       ],
       "fixture": "<div id=\"ancestor\"><div data-probe><input type=\"checkbox\" checked></div></div>",
       "state": {
@@ -5762,20 +5905,20 @@
       },
       "class_order": {
         "in-hover:p-2": 0,
-        "has-[:checked]:p-4": 1
+        "has-[:where(:checked)]:p-4": 1
       },
       "preamble": "@layer theme, base, components, utilities;\n",
       "theme": "@layer theme {\n  :root, :host {\n    --font-sans: -apple-system, BlinkMacSystemFont, \"Segoe UI\", Roboto, \"Helvetica Neue\",\n      \"Noto Sans\", Arial, sans-serif, \"Apple Color Emoji\", \"Segoe UI Emoji\",\n      \"Segoe UI Symbol\", \"Noto Color Emoji\";\n    --font-mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, \"Liberation Mono\",\n      \"Courier New\", monospace;\n    --spacing: 0.25rem;\n    --default-font-family: var(--font-sans);\n    --default-mono-font-family: var(--font-mono);\n  }\n}\n",
-      "css": "@layer utilities {\n  @media (hover: hover) {\n    :where(:hover) .in-hover\\:p-2 {\n      padding: calc(var(--spacing) * 2);\n    }\n  }\n  .has-\\[\\:checked\\]\\:p-4:has(:is(:checked)) {\n    padding: calc(var(--spacing) * 4);\n  }\n}\n",
+      "css": "@layer utilities {\n  @media (hover: hover) {\n    :where(:hover) .in-hover\\:p-2 {\n      padding: calc(var(--spacing) * 2);\n    }\n  }\n  .has-\\[\\:where\\(\\:checked\\)\\]\\:p-4:has(:is(:where(:checked))) {\n    padding: calc(var(--spacing) * 4);\n  }\n}\n",
       "properties": [],
       "winners": {
         "padding-bottom": {
           "value": "16px",
           "winner": [
-            "has-[:checked]:p-4"
+            "has-[:where(:checked)]:p-4"
           ],
           "matched": [
-            "has-[:checked]:p-4",
+            "has-[:where(:checked)]:p-4",
             "in-hover:p-2"
           ],
           "affects": []
@@ -5783,10 +5926,10 @@
         "padding-left": {
           "value": "16px",
           "winner": [
-            "has-[:checked]:p-4"
+            "has-[:where(:checked)]:p-4"
           ],
           "matched": [
-            "has-[:checked]:p-4",
+            "has-[:where(:checked)]:p-4",
             "in-hover:p-2"
           ],
           "affects": []
@@ -5794,10 +5937,10 @@
         "padding-right": {
           "value": "16px",
           "winner": [
-            "has-[:checked]:p-4"
+            "has-[:where(:checked)]:p-4"
           ],
           "matched": [
-            "has-[:checked]:p-4",
+            "has-[:where(:checked)]:p-4",
             "in-hover:p-2"
           ],
           "affects": []
@@ -5805,10 +5948,10 @@
         "padding-top": {
           "value": "16px",
           "winner": [
-            "has-[:checked]:p-4"
+            "has-[:where(:checked)]:p-4"
           ],
           "matched": [
-            "has-[:checked]:p-4",
+            "has-[:where(:checked)]:p-4",
             "in-hover:p-2"
           ],
           "affects": []
@@ -5968,85 +6111,6 @@
           "matched": [
             "data-[x]:p-2",
             "nth-[2]:p-4"
-          ],
-          "affects": []
-        }
-      },
-      "extra_candidates": []
-    },
-    {
-      "id": "variant-supports-after-nth",
-      "note": "supports 在 nth 之后",
-      "classes": [
-        "nth-[2]:p-2",
-        "supports-[display:flex]:p-4"
-      ],
-      "fixture": "<div><i></i><div data-probe></div><i></i><i></i></div>",
-      "state": {
-        "mode": "computed",
-        "dir": "ltr",
-        "width": 1024,
-        "media_type": "screen",
-        "media": {
-          "prefers-color-scheme": "light",
-          "prefers-reduced-motion": "no-preference",
-          "prefers-contrast": "no-preference",
-          "forced-colors": "none",
-          "inverted-colors": "none"
-        },
-        "pseudo": {},
-        "pseudo_element": null
-      },
-      "class_order": {
-        "nth-[2]:p-2": 0,
-        "supports-[display:flex]:p-4": 1
-      },
-      "preamble": "@layer theme, base, components, utilities;\n",
-      "theme": "@layer theme {\n  :root, :host {\n    --font-sans: -apple-system, BlinkMacSystemFont, \"Segoe UI\", Roboto, \"Helvetica Neue\",\n      \"Noto Sans\", Arial, sans-serif, \"Apple Color Emoji\", \"Segoe UI Emoji\",\n      \"Segoe UI Symbol\", \"Noto Color Emoji\";\n    --font-mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, \"Liberation Mono\",\n      \"Courier New\", monospace;\n    --spacing: 0.25rem;\n    --default-font-family: var(--font-sans);\n    --default-mono-font-family: var(--font-mono);\n  }\n}\n",
-      "css": "@layer utilities {\n  .nth-\\[2\\]\\:p-2:nth-child(2) {\n    padding: calc(var(--spacing) * 2);\n  }\n  @supports (display:flex) {\n    .supports-\\[display\\:flex\\]\\:p-4 {\n      padding: calc(var(--spacing) * 4);\n    }\n  }\n}\n",
-      "properties": [],
-      "winners": {
-        "padding-bottom": {
-          "value": "8px",
-          "winner": [
-            "nth-[2]:p-2"
-          ],
-          "matched": [
-            "nth-[2]:p-2",
-            "supports-[display:flex]:p-4"
-          ],
-          "affects": []
-        },
-        "padding-left": {
-          "value": "8px",
-          "winner": [
-            "nth-[2]:p-2"
-          ],
-          "matched": [
-            "nth-[2]:p-2",
-            "supports-[display:flex]:p-4"
-          ],
-          "affects": []
-        },
-        "padding-right": {
-          "value": "8px",
-          "winner": [
-            "nth-[2]:p-2"
-          ],
-          "matched": [
-            "nth-[2]:p-2",
-            "supports-[display:flex]:p-4"
-          ],
-          "affects": []
-        },
-        "padding-top": {
-          "value": "8px",
-          "winner": [
-            "nth-[2]:p-2"
-          ],
-          "matched": [
-            "nth-[2]:p-2",
-            "supports-[display:flex]:p-4"
           ],
           "affects": []
         }
@@ -6525,7 +6589,7 @@
     },
     {
       "id": "variant-print-after-dark",
-      "note": "print 在 dark 之后",
+      "note": "print 媒体且深色：dark 与 print 都命中，print 胜",
       "classes": [
         "dark:p-2",
         "print:p-4"
@@ -6537,7 +6601,7 @@
         "width": 1024,
         "media_type": "print",
         "media": {
-          "prefers-color-scheme": "light",
+          "prefers-color-scheme": "dark",
           "prefers-reduced-motion": "no-preference",
           "prefers-contrast": "no-preference",
           "forced-colors": "none",
@@ -6561,6 +6625,7 @@
             "print:p-4"
           ],
           "matched": [
+            "dark:p-2",
             "print:p-4"
           ],
           "affects": []
@@ -6571,6 +6636,7 @@
             "print:p-4"
           ],
           "matched": [
+            "dark:p-2",
             "print:p-4"
           ],
           "affects": []
@@ -6581,6 +6647,7 @@
             "print:p-4"
           ],
           "matched": [
+            "dark:p-2",
             "print:p-4"
           ],
           "affects": []
@@ -6591,6 +6658,7 @@
             "print:p-4"
           ],
           "matched": [
+            "dark:p-2",
             "print:p-4"
           ],
           "affects": []
@@ -6914,7 +6982,7 @@
     },
     {
       "id": "breakpoint-sm-md-lg-at-800",
-      "note": "800px：md 与 lg 命中，md 胜",
+      "note": "800px：sm 与 md 命中，md 胜",
       "classes": [
         "sm:p-2",
         "md:p-4",
@@ -7457,7 +7525,7 @@
     },
     {
       "id": "breakpoint-max-descending-arbitrary",
-      "note": "max-* 降序：500px 在 600px 之后",
+      "note": "max-* 降序：450px 下两个都命中，500px 在 600px 之后",
       "classes": [
         "max-[600px]:p-2",
         "max-[500px]:p-4"
@@ -7466,7 +7534,7 @@
       "state": {
         "mode": "computed",
         "dir": "ltr",
-        "width": 550,
+        "width": 450,
         "media_type": "screen",
         "media": {
           "prefers-color-scheme": "light",
@@ -7488,41 +7556,45 @@
       "properties": [],
       "winners": {
         "padding-bottom": {
-          "value": "8px",
+          "value": "16px",
           "winner": [
-            "max-[600px]:p-2"
+            "max-[500px]:p-4"
           ],
           "matched": [
+            "max-[500px]:p-4",
             "max-[600px]:p-2"
           ],
           "affects": []
         },
         "padding-left": {
-          "value": "8px",
+          "value": "16px",
           "winner": [
-            "max-[600px]:p-2"
+            "max-[500px]:p-4"
           ],
           "matched": [
+            "max-[500px]:p-4",
             "max-[600px]:p-2"
           ],
           "affects": []
         },
         "padding-right": {
-          "value": "8px",
+          "value": "16px",
           "winner": [
-            "max-[600px]:p-2"
+            "max-[500px]:p-4"
           ],
           "matched": [
+            "max-[500px]:p-4",
             "max-[600px]:p-2"
           ],
           "affects": []
         },
         "padding-top": {
-          "value": "8px",
+          "value": "16px",
           "winner": [
-            "max-[600px]:p-2"
+            "max-[500px]:p-4"
           ],
           "matched": [
+            "max-[500px]:p-4",
             "max-[600px]:p-2"
           ],
           "affects": []
@@ -8211,12 +8283,12 @@
     },
     {
       "id": "container-max-descending",
-      "note": "容器 550px：@max-[500px] 在 @max-[600px] 之后",
+      "note": "容器 450px：两个都命中，@max-[500px] 在 @max-[600px] 之后",
       "classes": [
         "@max-[600px]:p-2",
         "@max-[500px]:p-4"
       ],
-      "fixture": "<div style=\"container-type:inline-size;width:550px\"><div data-probe></div></div>",
+      "fixture": "<div style=\"container-type:inline-size;width:450px\"><div data-probe></div></div>",
       "state": {
         "mode": "rendered",
         "dir": "ltr",
@@ -8242,41 +8314,45 @@
       "properties": [],
       "winners": {
         "padding-bottom": {
-          "value": "8px",
+          "value": "16px",
           "winner": [
-            "@max-[600px]:p-2"
+            "@max-[500px]:p-4"
           ],
           "matched": [
+            "@max-[500px]:p-4",
             "@max-[600px]:p-2"
           ],
           "affects": []
         },
         "padding-left": {
-          "value": "8px",
+          "value": "16px",
           "winner": [
-            "@max-[600px]:p-2"
+            "@max-[500px]:p-4"
           ],
           "matched": [
+            "@max-[500px]:p-4",
             "@max-[600px]:p-2"
           ],
           "affects": []
         },
         "padding-right": {
-          "value": "8px",
+          "value": "16px",
           "winner": [
-            "@max-[600px]:p-2"
+            "@max-[500px]:p-4"
           ],
           "matched": [
+            "@max-[500px]:p-4",
             "@max-[600px]:p-2"
           ],
           "affects": []
         },
         "padding-top": {
-          "value": "8px",
+          "value": "16px",
           "winner": [
-            "@max-[600px]:p-2"
+            "@max-[500px]:p-4"
           ],
           "matched": [
+            "@max-[500px]:p-4",
             "@max-[600px]:p-2"
           ],
           "affects": []
@@ -11245,43 +11321,27 @@
       "properties": [],
       "winners": {
         "padding-bottom": {
-          "value": "16px",
-          "winner": [
-            "not-[.foo]:p-4"
-          ],
-          "matched": [
-            "not-[.foo]:p-4"
-          ],
+          "value": "0px",
+          "winner": [],
+          "matched": [],
           "affects": []
         },
         "padding-left": {
-          "value": "16px",
-          "winner": [
-            "not-[.foo]:p-4"
-          ],
-          "matched": [
-            "not-[.foo]:p-4"
-          ],
+          "value": "0px",
+          "winner": [],
+          "matched": [],
           "affects": []
         },
         "padding-right": {
-          "value": "16px",
-          "winner": [
-            "not-[.foo]:p-4"
-          ],
-          "matched": [
-            "not-[.foo]:p-4"
-          ],
+          "value": "0px",
+          "winner": [],
+          "matched": [],
           "affects": []
         },
         "padding-top": {
-          "value": "16px",
-          "winner": [
-            "not-[.foo]:p-4"
-          ],
-          "matched": [
-            "not-[.foo]:p-4"
-          ],
+          "value": "0px",
+          "winner": [],
+          "matched": [],
           "affects": []
         }
       },
@@ -38797,9 +38857,6 @@
         "content": {
           "value": "\"\"",
           "winner": [
-            "before:block",
-            "before:h-4",
-            "before:w-4",
             "before:bg-red-500"
           ],
           "matched": [
@@ -38907,8 +38964,6 @@
         "content": {
           "value": "\"\"",
           "winner": [
-            "after:absolute",
-            "after:inset-0",
             "after:content-['']"
           ],
           "matched": [

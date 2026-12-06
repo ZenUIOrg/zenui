@@ -503,11 +503,12 @@ async function main() {
 
   const header = [
     '# table: reference-vectors',
-    '# source: packages/tailwindcss/dist/lib.mjs',
+    '# source: npm:tailwindcss@4.3.5/dist/lib.mjs',
     `# commit: ${TAILWIND_COMMIT}`,
     `# version: ${TAILWIND_VERSION}`,
     `# sha256: ${tailwind.bundleSha256}`,
     '# note: 每行是安装的 tailwindcss 运行时对 (a, z) 的一次求值，指向判定表的一行；输入与 expected 的编码见 data/README.md。',
+    '# note: source 是 npm 包的构建产物，sha256 是它的摘要；它不在钉住的 commit 里，不是 git blob 的出处。',
     `# note: npm integrity ${tailwind.integrity}`,
     '# columns: scope\tkey\tarm\ta\tz\texpected',
   ]

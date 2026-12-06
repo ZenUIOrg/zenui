@@ -730,7 +730,7 @@ fn css_blocks_are_hoisted_into_a_scope_sheet_and_injected_into_every_view() {
         "两个块合成一张表，hook 按首次出现去重：{tokens}"
     );
     assert!(
-        tokens.contains("const __ZENUI_SCOPE : :: zenui :: style :: cascade :: Sheet"),
+        tokens.contains("static __ZENUI_SCOPE : :: zenui :: style :: cascade :: Sheet"),
         "{tokens}"
     );
     assert!(
@@ -872,10 +872,12 @@ fn hooks_get_const_assertions_and_markers_stay_out_of_them() {
     .expect("a scoped view with a hook and markers expands");
     let tokens = expanded.to_string();
     assert!(
-        tokens.contains(
-            "static __ZENUI_SCOPE_SHEET : :: zenui :: style :: cascade :: Sheet = SHEET ;"
-        ),
-        "{tokens}"
+        tokens.contains("& SHEET"),
+        "作用域表直接引用组件级 static：{tokens}"
+    );
+    assert!(
+        !tokens.contains("__ZENUI_SCOPE_SHEET"),
+        "节点块里不再声明 static：{tokens}"
     );
     assert!(
         tokens.contains(
@@ -891,7 +893,7 @@ fn hooks_get_const_assertions_and_markers_stay_out_of_them() {
     );
     assert!(
         tokens.contains(
-            "Sheet :: class_tokens (& [\"card\" , \"group\" , \"peer/sidebar\" , \"flex\"])"
+            "Sheet :: interned_class_tokens (& [\"card\" , \"group\" , \"peer/sidebar\" , \"flex\"])"
         ),
         "{tokens}"
     );
@@ -916,12 +918,36 @@ fn an_unscoped_view_keeps_the_vocabulary_diagnostic_and_accepts_markers() {
         .expect("markers are built in, not vocabulary tokens");
     let tokens = expanded.to_string();
     assert!(
-        tokens.contains("Sheet :: class_tokens (& [\"group\" , \"peer/named\" , \"flex\"])"),
+        tokens
+            .contains("Sheet :: interned_class_tokens (& [\"group\" , \"peer/named\" , \"flex\"])"),
         "{tokens}"
     );
     assert!(
         !tokens.contains("StyleDeclaration :: new (Property ::"),
         "标记不产生声明：{tokens}"
+    );
+}
+
+#[test]
+fn roots_of_one_template_reference_the_same_scope_and_interned_token_sheets() {
+    let expanded = expand(quote! {
+        scope = SHEET;
+        <view class="card" />
+        <view class="card" />
+    })
+    .expect("two roots expand");
+    let tokens = expanded.to_string();
+    assert!(
+        !tokens.contains("static __ZENUI"),
+        "节点块里不再声明 static：{tokens}"
+    );
+    assert_eq!(tokens.matches("& SHEET").count(), 2, "{tokens}");
+    assert_eq!(
+        tokens
+            .matches("Sheet :: interned_class_tokens (& [\"card\"])")
+            .count(),
+        2,
+        "{tokens}"
     );
 }
 

@@ -619,6 +619,9 @@ mod tests {
     use crate::digest::sha256_hex;
 
     /// 全部表：文件名、入库内容、来源文件、来源文件的 sha256、入库内容的 sha256。
+    ///
+    /// 来源是 `packages/tailwindcss/…` 时指钉住 commit 里的 git blob；
+    /// `reference-vectors.tsv` 的来源是 npm 包的构建产物，它的摘要是产物文件的摘要。
     const TABLES: [(&str, &str, &str, &str, &str); 12] = [
         (
             "property-order.tsv",
@@ -686,9 +689,9 @@ mod tests {
         (
             "reference-vectors.tsv",
             REFERENCE_VECTORS,
-            "packages/tailwindcss/dist/lib.mjs",
+            "npm:tailwindcss@4.3.5/dist/lib.mjs",
             "9a0dc742f5553543b0af49e300f789334822f94c80ddd314d5e691f601969be9",
-            "e2abfb0aa739d0e555fdf2dc4b99450a6191b0fbf4e0561706d62a514bc72f04",
+            "3dda02eb4e9835922110d029bd8f33c5ea51744808b731e29f5e00b8c2bbdf4f",
         ),
         (
             "theme.tsv",
@@ -752,6 +755,10 @@ mod tests {
             assert_eq!(header(name, source, "source"), file, "{name}");
             assert_eq!(header(name, source, "sha256"), source_digest, "{name}");
             assert!(is_hex_sha256(source_digest), "{name}");
+            assert!(
+                file.starts_with("packages/tailwindcss/") || file.starts_with("npm:tailwindcss@"),
+                "{name}: 来源既不是钉住 commit 的文件，也不是 npm 包的构建产物",
+            );
             assert_eq!(sha256_hex(source.as_bytes()), digest, "{name} 的内容变了");
             assert!(!table(name).rows().is_empty(), "{name}");
         }

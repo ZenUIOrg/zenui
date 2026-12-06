@@ -199,10 +199,13 @@ async function openBrowser(browser, work) {
         document.body.innerHTML = html
         const element = document.querySelector(classOn)
         if (!element) throw new Error('找不到挂 class 的元素 ' + classOn)
-        element.setAttribute('class', classes.join(' '))
+        // 夹具写在挂 class 的元素上的 class 保留，候选类名追加在后面；后续每次换
+        // class 都从同一份夹具 class 出发。
+        window.__zenui.fixtureClasses = [...element.classList]
+        element.setAttribute('class', [...window.__zenui.fixtureClasses, ...classes].join(' '))
       },
       setClasses(classOn, classes) {
-        document.querySelector(classOn).setAttribute('class', classes.join(' '))
+        document.querySelector(classOn).setAttribute('class', [...window.__zenui.fixtureClasses, ...classes].join(' '))
       },
       mutate(code) {
         const element = document.querySelector('[data-probe]')
@@ -427,15 +430,65 @@ async function runEntry(browser, prepared, entry) {
 
   const matchedSelectors = async () => {
     const matched = await browser.send('CSS.getMatchedStylesForNode', { nodeId: targetNode })
-    const selectors = new Set((matched.matchedCSSRules ?? []).map((match) => match.rule.selectorList.text))
+    // 命中规则的选择器与浏览器给出的特异性（选择器列表取其中最高的）。
+    const selectors = new Set()
+    const specificity = new Map()
+    const add = (rule) => {
+      selectors.add(rule.selectorList.text)
+      let best = null
+      for (const selector of rule.selectorList.selectors) {
+        const value = selector.specificity
+        if (best === null || value.a > best.a || (value.a === best.a && (value.b > best.b || (value.b === best.b && value.c > best.c)))) {
+          best = { a: value.a, b: value.b, c: value.c }
+        }
+      }
+      if (best !== null) specificity.set(rule.selectorList.text, best)
+    }
+    for (const match of matched.matchedCSSRules ?? []) add(match.rule)
     let listed = !pseudoElement
     if (pseudoElement) {
       const type = pseudoElement.replace(/^::/, '')
       const pseudo = (matched.pseudoElements ?? []).find((element) => element.pseudoType === type)
       listed = pseudo !== undefined
-      for (const match of pseudo?.matches ?? []) selectors.add(match.rule.selectorList.text)
+      for (const match of pseudo?.matches ?? []) add(match.rule)
     }
-    return { selectors, listed }
+    return { selectors, specificity, listed }
+  }
+
+  // key 在级联顺序上是否排在 other 之后：逐位比较，第一个不同的位置决定先后。
+  const laterKey = (key, other) => {
+    for (let position = 0; position < key.length; position += 1) {
+      if (key[position] !== other[position]) return key[position] > other[position]
+    }
+    return false
+  }
+
+  // 命中当前状态、声明了这个 longhand 的写入者规则里，按级联顺序（重要性、特异性、
+  // 源码顺序）排在最后的那个类名。特异性取自浏览器的 CSS.getMatchedStylesForNode，
+  // 源码顺序取自 CSSOM 的枚举顺序（语料里的规则都在同一个 utilities 层里）。用于
+  // 观测分不出胜者的等值并列。
+  const cascadeWinner = (name, matching) => {
+    let best = null
+    let bestKey = null
+    for (const rule of owned) {
+      if (!matching.includes(rule.owner) || !fullMatched.has(rule.selector)) continue
+      const declaration = rule.declarations.find(([declared]) => declared === name)
+      if (declaration === undefined) continue
+      const spec = specificity.get(rule.selector)
+      if (spec === undefined) throw new Error(`${id}: ${name} 的规则 ${rule.selector} 没有浏览器给出的特异性`)
+      const key = [declaration[2] === 'important' ? 1 : 0, spec.a, spec.b, spec.c, rule.index]
+      // 逐位比较：第一个不同的位置决定先后（重要性 → 特异性 → 源码顺序），
+      // 后面的位置不再看。
+      const better = bestKey === null || laterKey(key, bestKey)
+      if (better) {
+        bestKey = key
+        best = rule.owner
+      }
+    }
+    if (best === null) {
+      throw new Error(`${id}: ${name} 的写入者 ${matching.join(',')} 里找不到命中当前状态且声明了它的规则`)
+    }
+    return best
   }
   const read = (names) =>
     browser.evaluate(
@@ -518,7 +571,7 @@ async function runEntry(browser, prepared, entry) {
   }
   names.sort()
 
-  const { selectors: fullMatched, listed } = await matchedSelectors()
+  const { selectors: fullMatched, specificity, listed } = await matchedSelectors()
   const full = await read(names)
   // 没有任何 class 时的读数；CDP 不列出 ::placeholder 之类的伪元素规则，
   // 这类条目只能按「单独的值是否不同于控制组」判断规则是否命中。
@@ -599,19 +652,10 @@ async function runEntry(browser, prepared, entry) {
       if (pivotal.length === 1) winner = pivotal
       else if (pivotal.length > 1) winner = pivotal.slice().sort()
       else {
-        // 去掉一个写入者不改变最终值：要么并列，要么最终值被别的属性改写
+        // 去掉任何一个写入者都不改变最终值：等值并列，或最终值被别的属性改写
         // （border-style: none 把宽度归零、currentColor 取别的类写的 color）。
-        // 只带全部写入者再读一次，级联胜者就是单独的值等于这个读数的那些类。
-        await browser.evaluate(
-          `window.__zenui.setClasses(${JSON.stringify(classOn)}, ${JSON.stringify(matching)})`,
-        )
-        const [writersOnly] = await read([name])
-        winner = matching.filter((owner) => only[owner][index] === writersOnly)
-        if (winner.length === 0) {
-          throw new Error(
-            `${id}: ${name}=${value} 无法归因；匹配 ${matching.join(',')}，只带写入者时 ${writersOnly}，各自单独的值 ${matching.map((owner) => only[owner][index]).join(' / ')}`,
-          )
-        }
+        // 观测分不出谁胜出，按级联顺序取语法上的胜者。
+        winner = [cascadeWinner(name, matching)]
       }
     }
     winners[name] = { value, winner, matched, affects }

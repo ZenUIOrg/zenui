@@ -22,7 +22,7 @@
 | `theme.tsv` | 主题变量：块、名字、值、源码行 | `theme.css` |
 | `preflight.tsv` | preflight 声明与是否被采用为 base 原点 | `preflight.css` |
 
-每张表的表头记录 `table`、`source`、`commit`、`version`、`sha256`（来源文件的摘要）、可选的 `note` 与 `columns`；行按制表符分隔，单元格里的换行写成 `\n`。`tables.rs` 的测试钉住每张表的来源文件、来源摘要与内容摘要。
+每张表的表头记录 `table`、`source`、`commit`、`version`、`sha256`（来源文件的摘要）、可选的 `note` 与 `columns`；行按制表符分隔，单元格里的换行写成 `\n`。`tables.rs` 的测试钉住每张表的来源文件、来源摘要与内容摘要。来源是 `packages/tailwindcss/…` 时指钉住 commit 里的 git blob；`reference-vectors.tsv` 的来源是 npm 包的构建产物 `npm:tailwindcss@4.3.5/dist/lib.mjs`，它的 `sha256` 是产物文件的摘要，不是 git blob 的出处。
 
 ## 判定表怎么读
 

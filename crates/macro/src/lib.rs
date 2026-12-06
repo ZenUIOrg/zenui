@@ -24,7 +24,6 @@ use zenui_style::vocabulary::{AttrKey, EventKey, Intrinsic, Role};
 mod scope;
 mod style;
 
-use scope::SCOPE_CONST;
 use style::{ClassLowering, lower_class};
 
 /// 把 `view!` 输入展开为挂载计划构造代码。
@@ -36,6 +35,13 @@ pub fn view(input: TokenStream1) -> TokenStream1 {
 }
 
 /// 把带 `#[component]` 的函数展开为挂载入口。
+///
+/// 函数体里的 `css!` 语句被收集成组件的作用域表（一张组件级的 `static`），函数体里
+/// 的 `view!` 拿到这张表。作用域规则按 token 套用到函数体里每个宏调用的 token 树：
+/// 文本上出现在函数体里的 `view!`（包括嵌在其它宏 token 树里的）都拿到这张表，
+/// 已经在作用域里还手写 `scope = …` 前缀的 `view!` 与藏在 token 树里的 `css!` 是
+/// 编译错误。由 `macro_rules!` 定义体展开出来的 `view!` 不在函数体的 token 里，
+/// 拿不到组件的作用域表。
 #[proc_macro_attribute]
 pub fn component(attribute: TokenStream1, item: TokenStream1) -> TokenStream1 {
     expand_component(attribute.into(), item.into())
@@ -48,6 +54,9 @@ pub fn component(attribute: TokenStream1, item: TokenStream1) -> TokenStream1 {
 /// 它只允许作为 `#[component]` 函数体里的语句：`#[component]` 在展开期收集
 /// 这些块、校验块结构并把它们声明的 class hook 合成组件的作用域表，再从
 /// 函数体里移除。出现在其它位置的 `css!` 展开成编译错误。
+///
+/// 作用域表只给文本上出现在函数体里的 `view!`；由 `macro_rules!` 定义体展开出来的
+/// `view!` 拿不到它。
 #[proc_macro]
 pub fn css(input: TokenStream1) -> TokenStream1 {
     css_outside_component(input.into()).into()
@@ -376,9 +385,10 @@ fn lower_intrinsic(
 
 /// 把节点包进作用域块。
 ///
-/// 块里声明作用域表与 class token 表的 `static`、非工具类 token 的 const
-/// 断言，并给节点挂上这两张表。作用域表落在 components 原点，class token
-/// 表落在 utilities 原点；组件与结构节点把两张表传给它们产出的顶层节点。
+/// 块里生成非工具类 token 的 const 断言，并给节点挂上作用域表与 class token
+/// 表：作用域表引用 `#[component]` 声明的组件级 `static`，class token 表按内容
+/// 驻留，节点块里不再声明任何 `static`。作用域表落在 components 原点，class
+/// token 表落在 utilities 原点；组件与结构节点把两张表传给它们产出的顶层节点。
 fn scoped(
     node: &TokenStream,
     root: &syn::Path,
@@ -386,18 +396,8 @@ fn scoped(
     class: &ClassLowering,
 ) -> TokenStream {
     let sheet = quote! { #root::style::cascade::Sheet };
-    // static 不能与被引用的常量同名：块内的 static 会遮蔽外层的常量。
-    let scope_static = scope.map(|path| {
-        let name = format_ident!("{SCOPE_CONST}_SHEET");
-        quote! { static #name: #sheet = #path; }
-    });
-    let tokens_static = (!class.tokens.is_empty()).then(|| {
-        let tokens = &class.tokens;
-        quote! {
-            static __ZENUI_CLASS_TOKENS: #sheet = #sheet::class_tokens(&[#(#tokens),*]);
-        }
-    });
-    // const 断言读的是 `#[component]` 声明的常量；static 不能出现在 const 里。
+    // 作用域表是 `#[component]` 声明的组件级 static，函数体里每个 `view!` 根都引用
+    // 同一张表；class token 表按内容驻留，token 相同的节点拿到同一张表。
     let hook_sheet = match scope {
         Some(path) => quote! { #path },
         None => quote! { #sheet::EMPTY },
@@ -414,19 +414,22 @@ fn scoped(
     let node = if class.tokens.is_empty() {
         node.clone()
     } else {
-        quote! { #root::view::PlanNode::with_caller_sheet(#node, &__ZENUI_CLASS_TOKENS) }
+        let tokens = &class.tokens;
+        quote! {
+            #root::view::PlanNode::with_caller_sheet(
+                #node,
+                #sheet::interned_class_tokens(&[#(#tokens),*]),
+            )
+        }
     };
     let node = match scope {
-        Some(_) => {
-            let name = format_ident!("{SCOPE_CONST}_SHEET");
-            quote! { #root::view::PlanNode::in_scope(#node, &#name) }
-        }
+        Some(path) => quote! { #root::view::PlanNode::in_scope(#node, &#path) },
         None => node,
     };
     if scope.is_none() && class.tokens.is_empty() && class.hooks.is_empty() {
         return node;
     }
-    quote! { { #scope_static #tokens_static #(#assertions)* #node } }
+    quote! { { #(#assertions)* #node } }
 }
 
 /// intrinsic 枚举值到宏根路径的 token；展开只引用根下的路径。

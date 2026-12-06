@@ -146,6 +146,18 @@ fn sheet_refs_compare_by_identity_not_by_hook_list() {
 }
 
 #[test]
+fn class_token_sheets_intern_by_content() {
+    let first = Sheet::interned_class_tokens(&["flex", "gap-3"]);
+    let second = Sheet::interned_class_tokens(&["flex", "gap-3"]);
+    let other = Sheet::interned_class_tokens(&["flex"]);
+    assert!(std::ptr::eq(first, second));
+    assert!(!std::ptr::eq(first, other));
+    assert_eq!(first.tokens(), Some(&["flex", "gap-3"][..]));
+    assert_eq!(SheetRef::new(first), SheetRef::new(second));
+    assert_ne!(SheetRef::new(first), SheetRef::new(other));
+}
+
+#[test]
 fn distinct_scope_sheets_with_the_same_hooks_stay_two_component_sheets() {
     static COPY: Sheet = Sheet::scope(&["card", "row"]);
     let set = StyleSet::intern(

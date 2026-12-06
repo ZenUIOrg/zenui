@@ -47,6 +47,16 @@ fn Gate() -> MountResult<MountPlan> {
     }
 }
 
+/// 一个组件、两个根：作用域表只有一张，class token 表按内容驻留。
+#[component]
+fn Twin() -> MountResult<MountPlan> {
+    css! { .card { color: red; } }
+    view! {
+        <view class="card" label="left" />
+        <view class="card" label="right" />
+    }
+}
+
 fn element(runtime: &Runtime, label: &str) -> SnapshotElement {
     runtime
         .presentation()
@@ -143,6 +153,26 @@ fn equal_style_sets_share_one_handle() {
         .collect();
     assert_eq!(panels.len(), 2);
     assert_eq!(panels[0], panels[1]);
+}
+
+#[test]
+fn two_roots_of_one_component_share_one_handle() {
+    let mut runtime = Runtime::with_clock(FakeClock::new());
+    runtime.mount(|| view! { <Twin /> }).expect("mount");
+
+    let left = element(&runtime, "left");
+    let right = element(&runtime, "right");
+    assert_eq!(left.style_set(), right.style_set());
+    assert_eq!(
+        left.style_set().parts().components(),
+        right.style_set().parts().components(),
+    );
+    assert_eq!(
+        left.style_set().parts().utilities(),
+        right.style_set().parts().utilities(),
+    );
+    assert_eq!(hooks(&left), [["card"]]);
+    assert_eq!(tokens(&left), [["card"]]);
 }
 
 #[test]

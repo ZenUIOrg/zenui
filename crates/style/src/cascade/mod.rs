@@ -198,6 +198,26 @@ impl Sheet {
         }
     }
 
+    /// 按内容驻留的 class token 表：token 列表相同的表得到同一张 `&'static Sheet`。
+    ///
+    /// `view!` 用它给带 class 的节点取表：同一个字面量列表在不同节点、不同组件
+    /// 实例里是同一张表，[`SheetRef`] 按地址比较时才会相等。作用域表不走这里，
+    /// 它们的身份是各自的 `static`。
+    pub fn interned_class_tokens(tokens: &'static [&'static str]) -> &'static Sheet {
+        static SHEETS: OnceLock<Mutex<HashMap<Vec<&'static str>, &'static Sheet>>> =
+            OnceLock::new();
+        let mut sheets = SHEETS
+            .get_or_init(|| Mutex::new(HashMap::new()))
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if let Some(sheet) = sheets.get(tokens) {
+            return sheet;
+        }
+        let sheet: &'static Sheet = Box::leak(Box::new(Self::class_tokens(tokens)));
+        sheets.insert(tokens.to_vec(), sheet);
+        sheet
+    }
+
     /// 表是否声明了这个 class hook。
     ///
     /// `view!` 在 const 上下文里调用它，为非工具类 token 生成展开期断言。

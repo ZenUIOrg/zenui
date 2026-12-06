@@ -331,6 +331,41 @@ fn specificity_counterexamples_hold_in_the_reference_cascade() {
         ),
         ["has-[h1]:bg-red-500"],
     );
+    // nth 的 :nth-child(2) 让它多一个伪类：特异性先于变体位置。
+    assert_eq!(
+        winner_value("specificity-nth-beats-supports", "padding-top"),
+        "8px"
+    );
+    assert_eq!(
+        winner_classes("specificity-nth-beats-supports", "padding-top"),
+        ["nth-[2]:p-2"],
+    );
+    assert_eq!(
+        winner_classes("specificity-where-adds-nothing", "padding-top"),
+        ["hover:p-4"],
+    );
+    // 值相同时胜者仍按级联顺序取：特异性高的 has-[:checked] 胜过源码顺序靠后的 md。
+    assert_eq!(
+        winner_value(
+            "specificity-beats-source-order-at-equal-value",
+            "padding-top"
+        ),
+        "16px"
+    );
+    assert_eq!(
+        matched_classes(
+            "specificity-beats-source-order-at-equal-value",
+            "padding-top"
+        ),
+        ["has-[:checked]:p-4", "md:p-4"],
+    );
+    assert_eq!(
+        winner_classes(
+            "specificity-beats-source-order-at-equal-value",
+            "padding-top"
+        ),
+        ["has-[:checked]:p-4"],
+    );
 }
 
 #[test]
@@ -520,6 +555,11 @@ fn hand_written_notes_agree_with_the_reference_winners() {
     ] {
         assert_eq!(winner_classes(id, property), [class], "{id}.{property}");
     }
+    // in-hover 的 :where() 不加特异性：(0,1,0) 输给 (0,2,0)。
+    assert_eq!(
+        winner_classes("specificity-where-adds-nothing", "padding-top"),
+        ["hover:p-4"],
+    );
     // max-* 组内按宽度降序：都命中时最窄的排在最后。
     assert_eq!(
         winner_classes("breakpoint-max-descending-at-700", "padding-top"),
@@ -623,6 +663,126 @@ fn forced_states_and_unmasked_properties_have_exact_winners() {
 }
 
 #[test]
+fn equal_valued_writers_resolve_to_the_cascade_winner() {
+    // 多个写入者声明同一个值时，胜者是级联顺序上最后的那一个，不是并列。
+    for (id, property, class) in [
+        ("order-p1-px1-pl1", "padding-left", "pl-1"),
+        ("order-p1-px1-pl1", "padding-right", "px-1"),
+        ("order-p1-px1-pl1", "padding-top", "p-1"),
+        ("order-p1-px1-pl1", "padding-bottom", "p-1"),
+        ("order-border-then-border-2", "border-top-style", "border-2"),
+        ("order-border-2-then-border", "border-top-style", "border-2"),
+        (
+            "order-border-x-2-then-border-l-4",
+            "border-left-style",
+            "border-l-4",
+        ),
+        (
+            "order-transition-then-transition-colors",
+            "transition-duration",
+            "transition-colors",
+        ),
+        (
+            "order-transition-then-transition-colors",
+            "transition-timing-function",
+            "transition-colors",
+        ),
+        ("order-flex-1-then-grow", "flex-grow", "grow"),
+        ("pseudo-before-box", "content", "before:bg-red-500"),
+        (
+            "pseudo-after-empty-content",
+            "content",
+            "after:content-['']",
+        ),
+    ] {
+        assert_eq!(winner_classes(id, property), [class], "{id}.{property}");
+    }
+    // 这些属性有多个命中的写入者，去掉任何一个都不改变最终值。
+    for (id, property) in [
+        ("order-p1-px1-pl1", "padding-left"),
+        ("order-p1-px1-pl1", "padding-right"),
+        ("order-border-then-border-2", "border-top-style"),
+        ("order-border-2-then-border", "border-top-style"),
+        ("order-border-x-2-then-border-l-4", "border-left-style"),
+        (
+            "order-transition-then-transition-colors",
+            "transition-duration",
+        ),
+        (
+            "order-transition-then-transition-colors",
+            "transition-timing-function",
+        ),
+        ("order-flex-1-then-grow", "flex-grow"),
+        ("pseudo-before-box", "content"),
+        ("pseudo-after-empty-content", "content"),
+    ] {
+        assert!(
+            matched_classes(id, property).len() > 1,
+            "{id}.{property}: 应有多个命中的写入者",
+        );
+    }
+    // 多个类名共同组成一个值时（去掉任何一个都会改变最终值）才是并列胜出。
+    for (id, property, classes) in [
+        (
+            "compose-filter-chain",
+            "filter",
+            ["blur-sm", "brightness-50"],
+        ),
+        (
+            "compose-inset-shadow-and-shadow",
+            "box-shadow",
+            ["inset-shadow-sm", "shadow-md"],
+        ),
+        (
+            "compose-gradient-stops",
+            "--tw-gradient-stops",
+            ["from-red-500", "to-blue-500"],
+        ),
+    ] {
+        assert_eq!(winner_classes(id, property), classes, "{id}.{property}");
+    }
+}
+
+#[test]
+fn a_fixture_class_on_the_probe_keeps_the_state_it_declares() {
+    // 夹具写在探针上的 .foo 保留：not-[.foo] 不命中。
+    for property in [
+        "padding-top",
+        "padding-right",
+        "padding-bottom",
+        "padding-left",
+    ] {
+        assert_eq!(
+            winner_value("not-class-miss", property),
+            "0px",
+            "{property}"
+        );
+        assert!(
+            winner_classes("not-class-miss", property).is_empty(),
+            "{property}"
+        );
+        assert!(
+            matched_classes("not-class-miss", property).is_empty(),
+            "{property}"
+        );
+    }
+    // 对照：没有 .foo 的探针上同一个类名命中。
+    for property in [
+        "padding-top",
+        "padding-right",
+        "padding-bottom",
+        "padding-left",
+    ] {
+        assert_eq!(winner_value("not-class", property), "16px", "{property}");
+        assert_eq!(
+            winner_classes("not-class", property),
+            ["not-[.foo]:p-4"],
+            "{property}"
+        );
+    }
+}
+
+#[test]
 fn variant_order_entries_isolate_what_they_claim() {
     // 两个竞争者都命中。
     for (id, matched, class) in [
@@ -641,14 +801,37 @@ fn variant_order_entries_isolate_what_they_claim() {
             ["checked:p-2", "peer-checked:p-4"],
             "checked:p-2",
         ),
+        (
+            "variant-print-after-dark",
+            ["dark:p-2", "print:p-4"],
+            "print:p-4",
+        ),
+        (
+            "variant-has-after-in",
+            ["has-[:where(:checked)]:p-4", "in-hover:p-2"],
+            "has-[:where(:checked)]:p-4",
+        ),
+        (
+            "breakpoint-max-descending-arbitrary",
+            ["max-[500px]:p-4", "max-[600px]:p-2"],
+            "max-[500px]:p-4",
+        ),
+        (
+            "container-max-descending",
+            ["@max-[500px]:p-4", "@max-[600px]:p-2"],
+            "@max-[500px]:p-4",
+        ),
+        ("breakpoint-sm-md-lg-at-800", ["md:p-4", "sm:p-2"], "md:p-4"),
     ] {
         assert_eq!(matched_classes(id, "padding-top"), matched, "{id}");
         assert_eq!(winner_classes(id, "padding-top"), [class], "{id}");
     }
-    assert_eq!(
-        entry("variant-forced-colors-after-print")["state"]["media_type"],
-        "print"
-    );
+    for id in [
+        "variant-forced-colors-after-print",
+        "variant-print-after-dark",
+    ] {
+        assert_eq!(entry(id)["state"]["media_type"], "print", "{id}");
+    }
     // 互斥的媒体特性与方向：只有后一个命中，先后由 class_order 给出。
     for (id, earlier, later) in [
         (
@@ -716,14 +899,14 @@ fn entries_cover_every_falsification_target() {
         ("pseudo", 12),
         ("size", 18),
         ("spacing", 9),
-        ("specificity", 11),
+        ("specificity", 13),
         ("stack", 2),
         ("star", 3),
         ("state", 23),
         ("structural", 13),
         ("type", 46),
         ("value", 76),
-        ("variant", 30),
+        ("variant", 29),
     ] {
         let found = counts.get(group).copied().unwrap_or(0);
         assert_eq!(found, expected, "分组 {group} 的条数变了");

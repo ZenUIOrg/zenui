@@ -1,9 +1,10 @@
 # table: reference-vectors
-# source: packages/tailwindcss/dist/lib.mjs
+# source: npm:tailwindcss@4.3.5/dist/lib.mjs
 # commit: 30cfc528020405fb69c28d3904758c3cb0e4fd96
 # version: 4.3.5
 # sha256: 9a0dc742f5553543b0af49e300f789334822f94c80ddd314d5e691f601969be9
 # note: 每行是安装的 tailwindcss 运行时对 (a, z) 的一次求值，指向判定表的一行；输入与 expected 的编码见 data/README.md。
+# note: source 是 npm 包的构建产物，sha256 是它的摘要；它不在钉住的 commit 里，不是 git blob 的出处。
 # note: npm integrity sha512-FcQk9BuffmEHJP2G0XmB2SplU1aLTI7j07Kunk+U74Ny+XiWOtzXz9aujFZ/avntw1e2cOv/3PkgzflQ7gX2vQ==
 # columns: scope	key	arm	a	z	expected
 compare	identity	1	hover	@same	0
