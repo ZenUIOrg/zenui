@@ -3,7 +3,7 @@
 use std::cell::Cell;
 use std::rc::Rc;
 
-use zenui_behavior::kernel::Behavior;
+use zenui_behavior::kernel::{Behavior, ChangeDetails, ChangeReason, ChangeSource, resolve_source};
 use zenui_behavior::toggle::{
     ToggleBehavior, ToggleConfig as BehaviorToggleConfig, ToggleEvent, ToggleOwnership,
     ToggleState, ToggleValue,
@@ -150,20 +150,22 @@ pub fn Switch(
             access-key={access_key}
             on:click={move |event: &mut ClickEvent| {
                 event.consume();
-                click_control.activate(None);
+                let source = ChangeSource::of_input(event.source(), event.pointer_type());
+                click_control.activate(None, Some(source));
                 let _ = click_control.root.focus();
             }}
             on:keydown={move |event: &mut KeyEvent| {
                 if event.key() == Key::Space {
                     event.consume();
                     if !event.repeat() {
-                        key_control.activate(None);
+                        key_control.activate(None, Some(ChangeSource::Keyboard));
                     }
                 }
             }}
             on:change={move |event: &mut ChangeEvent| {
                 event.consume();
-                change_control.activate(Some(event.proposed()));
+                let source = ChangeSource::of_input(event.source(), None);
+                change_control.activate(Some(event.proposed()), Some(source));
             }}
             on:focus={move |_: &mut FocusEvent| {}}
         >
@@ -237,22 +239,38 @@ impl ToggleControl {
         next
     }
 
-    fn activate(&self, requested: Option<bool>) {
+    /// 一次激活；`requested` 是辅助技术提出的目标布尔值，`source` 是解释
+    /// 这次激活的输入来源。
+    ///
+    /// 回调先于状态提交运行：`details.cancel()` 让这次变化不生效，非受控
+    /// 不提交新值，受控不登记提案，因此下一次相同请求可以再次提出。
+    fn activate(&self, requested: Option<bool>, source: Option<ChangeSource>) {
         let current = self.sync(self.state.get());
         let event = requested.map_or(ToggleEvent::Activate, |value| {
             ToggleEvent::Request(ToggleValue::from_checked(value))
         });
-        let Some(next) = self.apply(current, event) else {
+        let (next, commands, _) = self.behavior.transition(&current, event).into_parts();
+        let Some(next) = next else {
             return;
         };
-        self.state.set(next.clone());
         let value = if self.controlled_value.is_some() {
             next.pending().map(ToggleValue::is_on)
         } else {
             Some(next.value().is_on())
         };
-        if let Some(value) = value {
-            self.on_change.emit(value);
+        let Some(value) = value else {
+            self.state.set(next);
+            return;
+        };
+        let reason = commands
+            .iter()
+            .find_map(zenui_behavior::kernel::Command::reason)
+            .unwrap_or(ChangeReason::Press);
+        let details = ChangeDetails::new(reason, resolve_source(reason, source, None));
+        self.on_change.emit(value, details.clone());
+        if details.is_canceled() {
+            return;
         }
+        self.state.set(next);
     }
 }

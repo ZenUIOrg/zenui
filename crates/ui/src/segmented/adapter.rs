@@ -9,6 +9,7 @@
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
+use zenui_behavior::kernel::ChangeSource;
 
 use zenui_behavior::kernel::{BehaviorHost, BehaviorKey, Command, RuntimeClock};
 use zenui_behavior::roving::{RovingAxis, RovingBehavior, RovingConfig, RovingItem};
@@ -365,7 +366,7 @@ pub(crate) fn mount_segmented(
     for (index, segment) in segments.iter().enumerate() {
         let activate = {
             let slot = Rc::clone(&adapter);
-            Rc::new(move || {
+            Rc::new(move |_source: Option<ChangeSource>| {
                 if let Ok(mut adapter) = slot.try_borrow_mut() {
                     adapter.activate(index);
                 }

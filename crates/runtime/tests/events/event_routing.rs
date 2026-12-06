@@ -856,6 +856,7 @@ fn a_double_click_runs_the_nearest_dblclick_handler_after_the_click_handler() {
         None,
         None,
         2,
+        Some(PointerType::Mouse),
         Modifiers::default(),
     ))
     .expect("the double-click intent");
@@ -1098,6 +1099,7 @@ fn a_double_click_does_not_cross_a_nested_interactive_control() {
         None,
         None,
         2,
+        Some(PointerType::Mouse),
         Modifiers::default(),
     ))
     .expect("double-click the nested button");
@@ -1117,6 +1119,7 @@ fn a_double_click_does_not_cross_a_nested_interactive_control() {
         None,
         None,
         2,
+        Some(PointerType::Mouse),
         Modifiers::default(),
     ))
     .expect("double-click the text input");
@@ -1131,6 +1134,7 @@ fn a_double_click_does_not_cross_a_nested_interactive_control() {
         None,
         None,
         2,
+        Some(PointerType::Mouse),
         Modifiers::default(),
     ))
     .expect("double-click the inner button");
@@ -1813,6 +1817,7 @@ fn zero_argument_event_handlers_run_on_every_public_slot() {
         None,
         None,
         2,
+        Some(PointerType::Mouse),
         Modifiers::default(),
     ))
     .expect("the zero-argument double-click");

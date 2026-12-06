@@ -1,0 +1,35 @@
+---
+status: accepted
+date: 2026-12-06
+---
+
+# change 的原因与来源词表
+
+## 背景
+
+行为内核（ADR-0053）把交互表达成「状态 + 事件 → 下一状态 + 类型化命令」。命令告诉适配器**做什么**，但没有告诉它**为什么**：一次 `Close` 可能是 Escape、外点、锚点失效、计时器到期或控制器调用。组件回调因此只能收到一个值，调用方无法区分「用户关掉了它」和「它自己消失了」，也无法区分鼠标、触摸、笔、键盘、辅助技术与代理。
+
+`vercel-labs/ui` 的 `foundation/kernel/details.ts` 用两个封闭词表解决这件事：`ReasonVocabulary` 说明为什么，`ChangeSource` 说明怎么引起的；`resolveSource` 把原因、事件来源与引起它的那次变化合成一个来源。ZenUI 需要同一套语义，但不能用模块级全局保存「当前来源」——行为内核的约定是一个组件一次挂载拥有一个 host，没有进程级注册表。
+
+## 决策
+
+- 内核新增 `kernel::change`：`ChangeReason`（封闭词表）、`ChangeSource`（`Mouse`/`Touch`/`Pen`/`Keyboard`/`Virtual`/`Programmatic`/`Agent`）、`ChangeDetails`（原因 + 来源 + 可取消）与 `CommitDetails`（不可取消）。
+- 表示一次变化的命令（`Activate`、`Open`、`Close`、`Select`、`Dismiss`）携带 `reason: ChangeReason`；焦点、滚动与指针捕获是效果而不是变化，不带原因。
+- 行为只报告它确实知道的原因。行为无法区分的原因由事件携带：`PopupEvent::RequestOpen`/`RequestClose`、`MenuEvent::Close`/`CloseSubmenuPath` 都带 `reason`，因为行为不知道这次打开是按下、悬停、焦点到达还是控制器调用。
+- 来源只由 `resolve_source(reason, event_source, cause)` 产生。`event_source` 来自路由输入事实（`EventSource` + 指针种类），`cause` 来自引起它的那次变化。适配器提供它确实握着的事实，不猜测，也没有默认回退。
+- 指针种类进入路由点击：`IntentPayload::Click` 与 `ClickEvent` 携带 `pointer_type`，由 `Runtime::dispatch_pointer` 从指针序列填入。指针来源但没有指针序列在后面的点击按 `Virtual` 处理，与辅助技术、菜单命令和托盘动作一致。
+- 组件回调按组件家族分批接收 `ChangeDetails`；A10-1 交付 toggle 家族（`Checkbox`、`Switch`、`ToggleButton`）。回调先于状态提交运行，`cancel()` 让这次变化不生效。
+
+## 后果
+
+- 弹层自己的 `DismissReason` 保留：它带优先级与焦点恢复规则，是组件级的关闭分类；`From<DismissReason> for ChangeReason` 是到共享词表的全映射，不再是第二套证据来源。
+- `ChangeReason` 是封闭枚举：新增变体是一次显式 API 变更，匹配必须穷尽，矩阵测试不会因为新变体落到通配分支而静默失真。
+- 来源只用于分析与焦点选择，不参与行为判定；行为不因为来源不同而走不同分支。
+- 组件回调签名变化是破坏性的（`on_change` 多一个 `ChangeDetails` 形参），按家族分批迁移。
+
+## 考虑过的选项
+
+- **在适配器里猜来源**：实现快，但每个适配器各猜各的，同一行为在不同组件里报告不同来源。
+- **模块级「当前来源」全局**：与 UI SDK 一致，但违反「没有全局单例或进程级注册表」的内核约定。
+- **给命令加默认原因**：等于把猜测搬进内核；命令的 reason 必须来自行为或事件，不来自默认值。
+- **不区分指针种类**：与 UI SDK 的七值来源词表不符，且触摸与笔的焦点选择会与鼠标混同。

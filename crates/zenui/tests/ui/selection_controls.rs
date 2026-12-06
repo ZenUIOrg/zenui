@@ -7,6 +7,7 @@
 
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
+use zenui::ui::behavior::kernel::{ChangeDetails, ChangeReason, ChangeSource};
 
 use zenui::prelude::*;
 use zenui::ui::{
@@ -53,7 +54,7 @@ fn CheckboxProbe(
                 checked={checked}
                 label="Remember"
                 config={config}
-                on_change={move |value: bool| {
+                on_change={move |value: bool, _: ChangeDetails| {
                     log.borrow_mut().push(value);
                     if apply {
                         checked.set(value);
@@ -133,7 +134,7 @@ fn MixedCheckboxProbe(log: Rc<RefCell<Vec<bool>>>) -> MountResult<MountPlan> {
                 checked={CheckboxValue::controlled_mixed(checked, indeterminate)}
                 label="Select all"
                 config={ToggleControlConfig::default()}
-                on_change={move |value: bool| {
+                on_change={move |value: bool, _: ChangeDetails| {
                     log.borrow_mut().push(value);
                     checked.set(value);
                     indeterminate.set(false);
@@ -220,7 +221,7 @@ fn ControlledCheckboxProbe(
                 checked={checked}
                 label="Controlled"
                 config={ToggleControlConfig::default()}
-                on_change={move |value: bool| {
+                on_change={move |value: bool, _: ChangeDetails| {
                     log.borrow_mut().push(value);
                     pending.set(Some(value));
                 }}
@@ -245,7 +246,7 @@ fn UncontrolledCheckboxProbe(log: Rc<RefCell<Vec<bool>>>) -> MountResult<MountPl
                 checked={false}
                 label="Local"
                 config={ToggleControlConfig::default()}
-                on_change={move |value: bool| log.borrow_mut().push(value)}
+                on_change={move |value: bool, _: ChangeDetails| log.borrow_mut().push(value)}
             />
         </view>
     }
@@ -259,7 +260,7 @@ fn UncontrolledMixedCheckboxProbe(log: Rc<RefCell<Vec<bool>>>) -> MountResult<Mo
                 checked={CheckboxValue::mixed()}
                 label="Local"
                 config={ToggleControlConfig::default()}
-                on_change={move |value: bool| log.borrow_mut().push(value)}
+                on_change={move |value: bool, _: ChangeDetails| log.borrow_mut().push(value)}
             />
         </view>
     }
@@ -323,7 +324,7 @@ fn UncontrolledSwitchProbe(log: Rc<RefCell<Vec<bool>>>) -> MountResult<MountPlan
                 checked={false}
                 label="Local switch"
                 config={ToggleControlConfig::default()}
-                on_change={move |value: bool| log.borrow_mut().push(value)}
+                on_change={move |value: bool, _: ChangeDetails| log.borrow_mut().push(value)}
             />
         </view>
     }
@@ -423,7 +424,7 @@ fn SwitchProbe(log: Rc<RefCell<Vec<bool>>>) -> MountResult<MountPlan> {
                 checked={on}
                 label="Wi-Fi"
                 config={ToggleControlConfig::default()}
-                on_change={move |value: bool| {
+                on_change={move |value: bool, _: ChangeDetails| {
                     log.borrow_mut().push(value);
                     on.set(value);
                 }}
@@ -690,6 +691,129 @@ fn a_disabled_group_rejects_pointer_and_keyboard_selection() {
         .expect("key is a no-op");
     assert!(log.borrow().is_empty());
     assert_eq!(selected(&runtime, "Small"), Some(true));
+}
+
+#[component]
+fn DetailsProbe(seen: Seen, cancel: bool) -> MountResult<MountPlan> {
+    view! {
+        <view>
+            <Checkbox
+                checked={false}
+                label="Detail"
+                config={ToggleControlConfig::default()}
+                on_change={move |value: bool, details: ChangeDetails| {
+                    seen.borrow_mut().push((value, details.reason(), details.source()));
+                    if cancel {
+                        details.cancel();
+                    }
+                }}
+            />
+        </view>
+    }
+}
+
+/// 一次回调收到的目标值、原因与来源。
+type Seen = Rc<RefCell<Vec<(bool, ChangeReason, ChangeSource)>>>;
+
+fn mount_details(cancel: bool) -> (Runtime, Seen) {
+    let seen = Rc::new(RefCell::new(Vec::new()));
+    let mut runtime = Runtime::with_clock(FakeClock::new());
+    runtime
+        .mount({
+            let seen = seen.clone();
+            move || view! { <DetailsProbe seen={seen} cancel={cancel} /> }
+        })
+        .expect("mount");
+    (runtime, seen)
+}
+
+#[test]
+fn a_pointer_click_reports_press_from_the_pointer_kind_that_produced_it() {
+    for (kind, expected) in [
+        (PointerType::Mouse, ChangeSource::Mouse),
+        (PointerType::Touch, ChangeSource::Touch),
+        (PointerType::Pen, ChangeSource::Pen),
+    ] {
+        let (mut runtime, seen) = mount_details(false);
+        let node = labeled(&runtime.presentation().expect("snapshot"), "Detail").id();
+        let rect = Rect::new(0.0, 0.0, 40.0, 20.0);
+        for event_kind in [PointerEventKind::Down, PointerEventKind::Up] {
+            runtime
+                .dispatch_pointer(
+                    PointerInput::new(event_kind, 1, kind, Point::new(4.0, 4.0))
+                        .with_button(Some(MouseButton::Primary))
+                        .with_hit_path(Some(HitPath::new(vec![HitLevel::new(node, rect)]))),
+                )
+                .expect("pointer turn");
+        }
+        assert_eq!(
+            *seen.borrow(),
+            [(true, ChangeReason::Press, expected)],
+            "{kind:?}"
+        );
+    }
+}
+
+#[test]
+fn a_keyboard_activation_reports_press_from_the_keyboard() {
+    let (mut runtime, seen) = mount_details(false);
+    let node = labeled(&runtime.presentation().expect("snapshot"), "Detail").id();
+    runtime.focus("Detail").expect("focus the checkbox");
+    runtime
+        .dispatch_intent(Intent::keydown(node, Key::Space, Modifiers::default()))
+        .expect("space activates");
+    assert_eq!(
+        *seen.borrow(),
+        [(true, ChangeReason::Press, ChangeSource::Keyboard)]
+    );
+}
+
+#[test]
+fn an_accessibility_toggle_reports_press_from_a_virtual_source() {
+    let (mut runtime, seen) = mount_details(false);
+    runtime
+        .change_node(
+            labeled(&runtime.presentation().expect("snapshot"), "Detail").id(),
+            true,
+        )
+        .expect("an accessibility toggle");
+    assert_eq!(
+        *seen.borrow(),
+        [(true, ChangeReason::Press, ChangeSource::Virtual)]
+    );
+}
+
+#[test]
+fn cancelling_leaves_an_uncontrolled_checkbox_unchecked() {
+    let (mut runtime, seen) = mount_details(true);
+    let node = labeled(&runtime.presentation().expect("snapshot"), "Detail").id();
+    runtime.focus("Detail").expect("focus the checkbox");
+    runtime
+        .dispatch_intent(Intent::keydown(node, Key::Space, Modifiers::default()))
+        .expect("space activates");
+    assert_eq!(seen.borrow().len(), 1, "the callback still runs once");
+    assert_eq!(
+        checked(&runtime, "Detail"),
+        Some(false),
+        "a cancelled change does not commit"
+    );
+}
+
+#[test]
+fn a_cancelled_change_can_be_asked_for_again() {
+    let (mut runtime, seen) = mount_details(true);
+    let node = labeled(&runtime.presentation().expect("snapshot"), "Detail").id();
+    runtime.focus("Detail").expect("focus the checkbox");
+    for _ in 0..2 {
+        runtime
+            .dispatch_intent(Intent::keydown(node, Key::Space, Modifiers::default()))
+            .expect("space activates");
+    }
+    assert_eq!(
+        seen.borrow().len(),
+        2,
+        "a cancelled proposal is withdrawn, so the same request is asked again"
+    );
 }
 
 #[test]

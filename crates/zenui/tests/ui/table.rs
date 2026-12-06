@@ -180,6 +180,7 @@ fn a_pointer_click_replaces_or_toggles_rows_and_reports_the_new_value() {
             None,
             None,
             1,
+            Some(PointerType::Mouse),
             Modifiers::new(false, true, false, false),
         ))
         .expect("control-click the second row");
@@ -515,6 +516,7 @@ fn shift_click_extends_a_range_and_control_all_selects_every_enabled_row() {
             None,
             None,
             1,
+            Some(PointerType::Mouse),
             Modifiers::new(true, false, false, false),
         ))
         .expect("shift-click the fourth row");

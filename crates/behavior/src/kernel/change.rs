@@ -38,15 +38,18 @@ pub enum ChangeSource {
 impl ChangeSource {
     /// 从路由输入事实读出来源。
     ///
-    /// 指针来源的点击由宿主声明指针种类；没有声明时按鼠标处理，与 UI SDK
-    /// 的 `lastPointer` 初值一致。键盘与辅助技术不经过指针，所以不需要种类。
+    /// 指针来源的点击由宿主声明指针种类。指针来源但没有声明种类的点击没有
+    /// 指针序列也没有按键在后面，按 `Virtual` 处理；键盘与辅助技术不经过
+    /// 指针，所以不需要种类。
     pub const fn of_input(source: EventSource, pointer: Option<PointerType>) -> Self {
         match source {
             EventSource::Keyboard => Self::Keyboard,
             EventSource::Pointer => match pointer {
+                Some(PointerType::Mouse) => Self::Mouse,
                 Some(PointerType::Touch) => Self::Touch,
                 Some(PointerType::Pen) => Self::Pen,
-                Some(PointerType::Mouse) | None => Self::Mouse,
+                // 指针来源但没有声明种类：没有指针序列也没有按键在后面。
+                None => Self::Virtual,
             },
             EventSource::Accessibility
             | EventSource::Menu
@@ -633,7 +636,8 @@ mod tests {
         );
         assert_eq!(
             ChangeSource::of_input(EventSource::Pointer, None),
-            ChangeSource::Mouse
+            ChangeSource::Virtual,
+            "a pointer-sourced click with no declared kind has no pointer sequence behind it"
         );
         for source in [
             EventSource::Accessibility,

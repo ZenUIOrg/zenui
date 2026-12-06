@@ -1,6 +1,7 @@
 //! 文本缩放页面：px 与 em 在 100%/150% 辅助功能缩放下的差异。
 
 use zenui::prelude::*;
+use zenui::ui::behavior::kernel::ChangeDetails;
 use zenui::ui::{Checkbox, TextField, TextFieldOptions, TextFieldValue, ToggleControlConfig};
 
 /// px 与 em 的缩放差异。
@@ -41,7 +42,7 @@ pub(crate) fn TextScalePage() -> MountResult<MountPlan> {
                     checked={true}
                     label="Scaled checkbox"
                     config={ToggleControlConfig::default()}
-                    on_change={|_next: bool| {}}
+                    on_change={|_next: bool, _: ChangeDetails| {}}
                 />
             </view>
         </view>

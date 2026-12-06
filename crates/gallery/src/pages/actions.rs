@@ -1,6 +1,7 @@
 //! 动作页面：组件层的按钮变体、尺寸、图标、切换、链接与表单提交。
 
 use zenui::prelude::*;
+use zenui::ui::behavior::kernel::ChangeDetails;
 use zenui::ui::{
     Button, ButtonOptions, ButtonSize, ButtonVariant, IconButton, IconButtonOptions, Link,
     LinkOptions, TextField, TextFieldOptions, TextFieldValue, ToggleButton,
@@ -44,7 +45,7 @@ pub(crate) fn ActionsPage() -> MountResult<MountPlan> {
                 <ToggleButton
                     label="Selected action"
                     pressed={pinned}
-                    on_change={move |next: bool| {
+                    on_change={move |next: bool, _: ChangeDetails| {
                         pinned.set(next);
                         last.set(String::from("selected"));
                     }}

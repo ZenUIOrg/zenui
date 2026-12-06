@@ -226,7 +226,7 @@ fn popup_behavior_is_reachable_through_the_component_path() {
         opened.commands(),
         &[Command::Open {
             target: "panel",
-            reason: ChangeReason::Press,
+            reason: ChangeReason::TriggerPress,
         }]
     );
 
@@ -236,7 +236,7 @@ fn popup_behavior_is_reachable_through_the_component_path() {
         &[
             Command::Close {
                 target: "panel",
-                reason: ChangeReason::Press,
+                reason: ChangeReason::EscapeKey,
             },
             Command::Focus("trigger")
         ]
@@ -317,7 +317,7 @@ fn toast_behavior_is_reachable_through_the_component_path() {
         shown.commands(),
         &[Command::Open {
             target: "saved",
-            reason: ChangeReason::Press,
+            reason: ChangeReason::Imperative,
         }]
     );
 
@@ -327,7 +327,7 @@ fn toast_behavior_is_reachable_through_the_component_path() {
         expired.commands(),
         &[Command::Close {
             target: "saved",
-            reason: ChangeReason::Press,
+            reason: ChangeReason::Timeout,
         }]
     );
     assert_eq!(
@@ -409,7 +409,7 @@ fn disclosure_behavior_is_reachable_through_the_component_path() {
         report.commands(),
         &[Command::Open {
             target: "panel",
-            reason: ChangeReason::Press,
+            reason: ChangeReason::TriggerPress,
         }]
     );
     assert!(host.state(&key).expect("state").is_open(0));
@@ -438,7 +438,7 @@ fn tabs_behavior_is_reachable_through_the_component_path() {
             Command::Select {
                 target: "b",
                 index: 1,
-                reason: ChangeReason::ItemPress,
+                reason: ChangeReason::ListNavigation,
             },
         ]
     );
@@ -460,7 +460,7 @@ fn menu_behavior_is_reachable_through_the_component_path() {
         &[
             Command::Open {
                 target: "menu",
-                reason: ChangeReason::Press,
+                reason: ChangeReason::TriggerPress,
             },
             Command::Focus("a")
         ]
@@ -476,7 +476,7 @@ fn menu_behavior_is_reachable_through_the_component_path() {
         &[
             Command::Close {
                 target: "menu",
-                reason: ChangeReason::Press,
+                reason: ChangeReason::EscapeKey,
             },
             Command::Focus("trigger")
         ]
@@ -505,7 +505,7 @@ fn tooltip_and_hover_card_behaviors_are_reachable_through_the_component_path() {
         opened.commands(),
         &[Command::Open {
             target: "tip",
-            reason: ChangeReason::Press,
+            reason: ChangeReason::TriggerHover,
         }]
     );
     assert!(
@@ -521,7 +521,7 @@ fn tooltip_and_hover_card_behaviors_are_reachable_through_the_component_path() {
         escaped.commands(),
         &[Command::Close {
             target: "tip",
-            reason: ChangeReason::Press,
+            reason: ChangeReason::EscapeKey,
         }]
     );
     assert_eq!(

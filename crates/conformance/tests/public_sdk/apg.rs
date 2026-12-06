@@ -10,6 +10,7 @@
 #![allow(unused_braces)]
 
 use std::collections::BTreeSet;
+use zenui::ui::behavior::kernel::ChangeDetails;
 
 use zenui::prelude::*;
 use zenui::ui::{
@@ -374,7 +375,7 @@ fn checkbox() -> MountResult<MountPlan> {
             checked={false}
             label="Select all"
             config={ToggleControlConfig::default()}
-            on_change={|_: bool| {}}
+            on_change={|_: bool, _: ChangeDetails| {}}
         />
     }
 }
@@ -385,7 +386,7 @@ fn checkbox_mixed() -> MountResult<MountPlan> {
             checked={CheckboxValue::mixed()}
             label="Select all"
             config={ToggleControlConfig::default()}
-            on_change={|_: bool| {}}
+            on_change={|_: bool, _: ChangeDetails| {}}
         />
     }
 }
@@ -396,7 +397,7 @@ fn switch() -> MountResult<MountPlan> {
             checked={false}
             label="Wi-Fi"
             config={ToggleControlConfig::default()}
-            on_change={|_: bool| {}}
+            on_change={|_: bool, _: ChangeDetails| {}}
         />
     }
 }

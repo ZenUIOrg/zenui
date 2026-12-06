@@ -2,6 +2,7 @@
 
 use std::rc::Rc;
 
+use zenui_behavior::kernel::ChangeSource;
 use zenui_macro::component;
 #[allow(
     unused_imports,
@@ -61,7 +62,7 @@ pub(crate) fn button_node(
     }
     require_access_key(options.access_key, "Button")?;
     let children = button_children(label.clone(), options.icon, options.icon_position);
-    let activate = Rc::new(move || on_click.call());
+    let activate = Rc::new(move |_source: Option<ChangeSource>| on_click.call());
     let mut attrs = extra_attrs;
     attrs.push(named(&label));
     mount_action_element(
@@ -113,7 +114,7 @@ pub(crate) fn icon_button_node(
     require_label(&label, "IconButton")?;
     require_icon(icon, "IconButton")?;
     require_access_key(options.access_key, "IconButton")?;
-    let activate = Rc::new(move || on_click.call());
+    let activate = Rc::new(move |_source: Option<ChangeSource>| on_click.call());
     let mut attrs = extra_attrs;
     attrs.push(named(&label));
     mount_action_element(

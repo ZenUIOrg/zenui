@@ -317,7 +317,14 @@ fn shift_click_adds_a_secondary_sort_key_and_a_plain_click_replaces_the_set() {
         let id = harness.element_id(label);
         harness
             .runtime
-            .dispatch_intent(Intent::click_detailed(id, None, None, 1, modifiers))
+            .dispatch_intent(Intent::click_detailed(
+                id,
+                None,
+                None,
+                1,
+                Some(PointerType::Mouse),
+                modifiers,
+            ))
             .expect("click the header");
     }
     click(&mut harness, "Rank", Modifiers::default());

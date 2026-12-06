@@ -56,7 +56,14 @@ fn key(runtime: &mut Runtime, node: NodeId, key: Key) {
 
 fn click_with(runtime: &mut Runtime, node: NodeId, modifiers: Modifiers) {
     runtime
-        .dispatch_intent(Intent::click_detailed(node, None, None, 1, modifiers))
+        .dispatch_intent(Intent::click_detailed(
+            node,
+            None,
+            None,
+            1,
+            Some(PointerType::Mouse),
+            modifiers,
+        ))
         .expect("modified click turn");
 }
 

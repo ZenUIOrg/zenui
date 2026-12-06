@@ -6,6 +6,7 @@
 //! 因此导航后不需要重建整棵分页。
 
 use std::rc::Rc;
+use zenui_behavior::kernel::ChangeSource;
 
 use zenui_runtime::{
     ElementRef, Memo, MountError, MountPlan, MountResult, Read, Signal, element_ref, memo, signal,
@@ -39,7 +40,7 @@ fn control_button(
     label: &'static str,
     children: Vec<PlanNode>,
     disabled: BoolProp,
-    activate: Rc<dyn Fn()>,
+    activate: Rc<dyn Fn(Option<ChangeSource>)>,
 ) -> MountResult<PlanNode> {
     mount_action_element(
         element_ref(),
@@ -110,7 +111,7 @@ pub(crate) fn mount_pagination(
         first_disabled.clone(),
         {
             let request = Rc::clone(&request);
-            Rc::new(move || request(1))
+            Rc::new(move |_source: Option<ChangeSource>| request(1))
         },
     )?;
     let previous = control_button(
@@ -119,7 +120,9 @@ pub(crate) fn mount_pagination(
         first_disabled,
         {
             let request = Rc::clone(&request);
-            Rc::new(move || request(current.get().saturating_sub(1).max(1)))
+            Rc::new(move |_source: Option<ChangeSource>| {
+                request(current.get().saturating_sub(1).max(1))
+            })
         },
     )?;
     let next = control_button(
@@ -128,7 +131,7 @@ pub(crate) fn mount_pagination(
         last_disabled.clone(),
         {
             let request = Rc::clone(&request);
-            Rc::new(move || request((current.get() + 1).min(total)))
+            Rc::new(move |_source: Option<ChangeSource>| request((current.get() + 1).min(total)))
         },
     )?;
     let last = control_button(
@@ -137,7 +140,7 @@ pub(crate) fn mount_pagination(
         last_disabled,
         {
             let request = Rc::clone(&request);
-            Rc::new(move || request(total))
+            Rc::new(move |_source: Option<ChangeSource>| request(total))
         },
     )?;
 
@@ -210,7 +213,7 @@ fn page_slot(
             let request = Rc::clone(&request);
             let activate = {
                 let request = Rc::clone(&request);
-                Rc::new(move || {
+                Rc::new(move |_source: Option<ChangeSource>| {
                     if let PageSlot::Page(page) = slot.get() {
                         request(page);
                     }

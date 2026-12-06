@@ -2,6 +2,7 @@ use std::fmt;
 
 use zenui_presentation::NodeId;
 
+use crate::pointer::PointerType;
 use crate::{Attr, HandlerOutcome, IntoHandlerOutcome};
 
 /// runtime 全局唯一的窗口激活令牌；可跨线程传递。
@@ -556,6 +557,7 @@ pub struct ClickEvent {
     position: Option<Point>,
     button: Option<MouseButton>,
     click_count: u8,
+    pointer_type: Option<PointerType>,
     modifiers: Modifiers,
     flow: EventFlow,
 }
@@ -568,6 +570,7 @@ impl ClickEvent {
         position: Option<Point>,
         button: Option<MouseButton>,
         click_count: u8,
+        pointer_type: Option<PointerType>,
         modifiers: Modifiers,
     ) -> Self {
         Self {
@@ -577,6 +580,7 @@ impl ClickEvent {
             position,
             button,
             click_count,
+            pointer_type,
             modifiers,
             flow: EventFlow::NONE,
         }
@@ -606,6 +610,14 @@ impl ClickEvent {
     /// 触发的鼠标键；没有具体按键时为 `None`。
     pub const fn button(&self) -> Option<MouseButton> {
         self.button
+    }
+
+    /// 产生这次点击的指针种类。
+    ///
+    /// 指针序列合成的点击由宿主声明种类；键盘激活、辅助技术动作与没有指针
+    /// 序列在后面的合成点击是 `None`。
+    pub const fn pointer_type(&self) -> Option<PointerType> {
+        self.pointer_type
     }
 
     /// 宿主给出的点击计数：1 是普通单击；2 及以上让路由在常规 click 之后
