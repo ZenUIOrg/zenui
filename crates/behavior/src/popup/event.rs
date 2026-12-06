@@ -366,7 +366,7 @@ pub enum PopupChange {
     DismissRequested {
         /// 目标项。
         id: PopupId,
-        /// 当前最强提案的公开原因；后续更强提案会再发一条。
+        /// 当前最强提案的原因；后续更强提案会再发一条。
         reason: ChangeReason,
     },
 }

@@ -652,6 +652,8 @@ impl PaletteCore {
     }
 
     fn dispatch(&mut self, event: PopupEvent) {
+        #[cfg(test)]
+        crate::test_seam::record_dispatch(event);
         let update = self.stack.apply(event);
         self.after_update(update);
     }

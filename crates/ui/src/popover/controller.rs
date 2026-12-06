@@ -32,7 +32,7 @@ pub(crate) enum PopoverZone {
     Panel,
 }
 
-/// 一次打开请求的来源；决定公开原因与焦点是否移动。
+/// 一次打开请求的来源；决定栈记录的原因与焦点是否移动。
 ///
 /// 焦点规则只有一条：只有 `Hover` 不把焦点移入面板。原因由
 /// [`OpenCause::reason`] 给出，四者各不相同，控制器不把它们合并。
@@ -658,6 +658,8 @@ impl PopoverCore {
     }
 
     fn dispatch(&mut self, event: PopupEvent) {
+        #[cfg(test)]
+        crate::test_seam::record_dispatch(event);
         let update = self.stack.apply(event);
         self.after_update(update);
     }

@@ -277,7 +277,7 @@ fn the_close_handler_reports_the_committed_reason() {
         vec![ChangeReason::Imperative, ChangeReason::EscapeKey]
     );
 
-    // Close 部件按下不是程序化关闭：公开原因必须是 `ClosePress`。
+    // Close 部件按下不是程序化关闭：回调收到的原因必须是 `ClosePress`。
     runtime.click_label("Open").expect("reopen");
     runtime.click_label("Close part").expect("close part");
     assert_eq!(
@@ -398,7 +398,7 @@ fn a_refused_close_proposal_is_cleared_by_the_next_entry() {
 
 #[test]
 fn the_alert_confirm_button_closes_with_a_close_press_reason() {
-    // 确认按钮是 Close 部件：公开原因必须是 `ClosePress`，不是程序化关闭。
+    // 确认按钮是 Close 部件：栈记录的原因必须是 `ClosePress`，不是程序化关闭。
     crate::test_seam::take();
     let (mut runtime, controller, confirms) = mount_alert(AlertDialogOptions::default());
     runtime.click_label("Open").expect("open");

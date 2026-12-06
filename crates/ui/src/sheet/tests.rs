@@ -327,7 +327,7 @@ fn the_close_handler_reports_the_committed_reason() {
         vec![ChangeReason::Imperative, ChangeReason::EscapeKey]
     );
 
-    // Close 部件按下不是程序化关闭：公开原因必须是 `ClosePress`。
+    // Close 部件按下不是程序化关闭：回调收到的原因必须是 `ClosePress`。
     runtime.click_label("Open").expect("reopen");
     runtime.click_label("Close part").expect("close part");
     assert_eq!(

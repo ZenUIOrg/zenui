@@ -83,7 +83,7 @@ fn closing_a_parent_cascades_to_children_before_the_parent() {
     assert_eq!(
         update.changes(),
         &[
-            // 子项的公开原因与它的 Close 命令一致：父层关闭，不是父项那次输入。
+            // 子项的原因与它的 Close 命令一致：父层关闭，不是父项那次输入。
             closed(child, ChangeReason::ParentClose),
             closed(parent, ChangeReason::Imperative),
         ]

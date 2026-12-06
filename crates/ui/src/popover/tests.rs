@@ -507,8 +507,8 @@ fn a_parent_close_cascades_to_nested_controllers() {
 
 #[test]
 fn focus_reaching_the_trigger_opens_with_a_trigger_focus_reason() {
-    // 焦点到达不是按下：公开原因必须是 `TriggerFocus`。控制器没有携带原因的
-    // 公开回调，所以经 `test_seam` 观察弹层栈实际发出的 `Command::Open`。
+    // 焦点到达不是按下：栈记录的原因必须是 `TriggerFocus`。控制器没有携带
+    // 原因的公开回调，所以经 `test_seam` 观察弹层栈实际发出的 `Command::Open`。
     crate::test_seam::take();
     let (mut runtime, controller) =
         mount_popover(PopoverOptions::default().triggers(PopoverTrigger::FOCUS));
@@ -631,9 +631,46 @@ fn hover_pointer(
 }
 
 #[test]
-fn a_hover_close_records_a_trigger_hover_reason() {
-    // 悬停关闭是 hover 生命周期的一部分：适配器必须把 `TriggerHover` 交给
-    // 弹层栈，而不是程序化原因。经 `test_seam` 观察栈实际发出的结果。
+fn the_adapter_submits_a_trigger_hover_reason_for_a_hover_close() {
+    // 适配器与弹层栈的边界：悬停离开时适配器自己提交的 `RequestDismiss`
+    // 必须带 `TriggerHover`。栈之后如何收敛是另一条缝，见下一个用例。
+    crate::test_seam::take_dispatched();
+    let (mut runtime, controller) =
+        mount_popover(PopoverOptions::default().triggers(PopoverTrigger::HOVER));
+    let trigger = runtime
+        .presentation()
+        .expect("snapshot")
+        .find_label("Open settings")
+        .expect("the trigger")
+        .id();
+
+    runtime
+        .dispatch_pointer(hover_pointer(
+            zenui_runtime::PointerEventKind::Enter,
+            trigger,
+        ))
+        .expect("hover the trigger");
+    assert!(controller.is_open(), "hover opens the panel");
+
+    crate::test_seam::take_dispatched();
+    runtime
+        .dispatch_pointer(hover_pointer(
+            zenui_runtime::PointerEventKind::Leave,
+            trigger,
+        ))
+        .expect("leave the trigger");
+
+    assert!(
+        crate::test_seam::saw_dispatch(ChangeReason::TriggerHover),
+        "the adapter must submit `trigger-hover`, not a programmatic reason"
+    );
+}
+
+#[test]
+fn the_stack_records_a_trigger_hover_reason_for_a_hover_close() {
+    // 栈层：适配器提交的原因经弹层栈收敛后，栈实际发出的 `Closed` 仍是
+    // `TriggerHover`。与上一个用例互补——一个看适配器提交了什么，一个看
+    // 消费者最终看到什么。
     crate::test_seam::take();
     let (mut runtime, controller) =
         mount_popover(PopoverOptions::default().triggers(PopoverTrigger::HOVER));

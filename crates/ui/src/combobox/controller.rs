@@ -667,6 +667,8 @@ impl ComboboxInner {
     }
 
     fn dispatch(&self, event: PopupEvent, notify: bool) {
+        #[cfg(test)]
+        crate::test_seam::record_dispatch(event);
         let update = self.stack.borrow_mut().apply(event);
         self.apply(update, notify);
     }

@@ -12,7 +12,7 @@
 use std::cell::RefCell;
 
 use zenui_behavior::kernel::{ChangeReason, Command};
-use zenui_behavior::popup::{PopupChange, PopupUpdate};
+use zenui_behavior::popup::{PopupChange, PopupEvent, PopupUpdate};
 
 /// 弹层栈一次结算里带原因的结果。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -30,6 +30,36 @@ pub(crate) enum Emitted {
 thread_local! {
     static EMITTED: RefCell<Vec<Emitted>> = const { RefCell::new(Vec::new()) };
     static ACTIVATIONS: RefCell<Vec<ChangeReason>> = const { RefCell::new(Vec::new()) };
+    static DISPATCHED: RefCell<Vec<ChangeReason>> = const { RefCell::new(Vec::new()) };
+}
+
+/// 记录控制器交给弹层栈的 `PopupEvent` 携带的原因。
+///
+/// 这条缝在**适配器与弹层栈的边界**上：它观察适配器自己提交了什么，
+/// 与栈之后如何收敛无关。栈可能改写或丢弃这个原因，所以两条缝要分开
+/// 断言。
+pub(crate) fn record_dispatch(event: PopupEvent) {
+    let reason = match event {
+        PopupEvent::RequestOpen { reason, .. }
+        | PopupEvent::RequestClose { reason, .. }
+        | PopupEvent::RequestDismiss { reason, .. }
+        | PopupEvent::SetOpen { reason, .. }
+        | PopupEvent::SyncOpen { reason, .. } => Some(reason),
+        _ => None,
+    };
+    if let Some(reason) = reason {
+        DISPATCHED.with(|recorded| recorded.borrow_mut().push(reason));
+    }
+}
+
+/// 清空并返回自上次清空以来适配器提交给弹层栈的原因。
+pub(crate) fn take_dispatched() -> Vec<ChangeReason> {
+    DISPATCHED.with(|recorded| std::mem::take(&mut *recorded.borrow_mut()))
+}
+
+/// 适配器是否向弹层栈提交过带该原因的事件。
+pub(crate) fn saw_dispatch(reason: ChangeReason) -> bool {
+    take_dispatched().contains(&reason)
 }
 
 /// 记录可按下适配器落地的一条激活命令携带的原因。
