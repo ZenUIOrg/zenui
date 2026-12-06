@@ -15,8 +15,8 @@ use std::rc::{Rc, Weak};
 
 use zenui_behavior::kernel::{ChangeReason, Command};
 use zenui_behavior::popup::{
-    FocusRestore, PopupChange, PopupConfig, PopupEvent, PopupId, PopupOwnership, PopupStack,
-    PopupUpdate,
+    DismissReason, FocusRestore, PopupChange, PopupConfig, PopupEvent, PopupId, PopupOwnership,
+    PopupStack, PopupUpdate,
 };
 use zenui_runtime::{ElementRef, MountResult, OpenObservation, Read, Signal, mount_cx};
 
@@ -204,15 +204,25 @@ impl PopoverController {
         self.with_core(|core| core.request_open(OpenCause::Programmatic));
     }
 
-    /// 关闭；受控模式只产生提案。关闭原因记为 `Explicit`，非模态时焦点
-    /// 回到触发器。
+    /// 程序化关闭；受控模式只产生提案，非模态时焦点回到触发器。
     pub fn close(&self) {
         self.with_core(|core| core.request_close(ChangeReason::Imperative));
     }
 
-    /// 切换；只有声明 click 或 focus 触发器时生效。
+    /// Close 部件按下时关闭；受控模式只产生提案。
+    pub fn close_pressed(&self) {
+        self.with_core(|core| core.request_close(ChangeReason::ClosePress));
+    }
+
+    /// 程序化切换；只有声明 click 或 focus 触发器时生效。
     pub fn toggle(&self) {
-        self.with_core(PopoverCore::toggle_from_click);
+        self.with_core(|core| {
+            if core.stack.is_open(core.id) || core.is_open() {
+                core.request_close(ChangeReason::Imperative);
+            } else {
+                core.request_open(OpenCause::Programmatic);
+            }
+        });
     }
 
     /// 请求重新观察受控来源；不直接用未提交读数覆写状态机。
@@ -468,7 +478,11 @@ impl PopoverCore {
     /// 交付一次观察到的受控来源值；等值显式意图也由栈决定是否交付。
     fn observed_source(&mut self, open: bool) {
         let id = self.id;
-        self.dispatch(PopupEvent::SyncOpen { id, open });
+        self.dispatch(PopupEvent::SyncOpen {
+            id,
+            open,
+            reason: ChangeReason::Imperative,
+        });
     }
 
     fn toggle_from_click(&mut self) {
@@ -537,7 +551,12 @@ impl PopoverCore {
         self.hover_open = false;
         // C05 在当前基线上没有指针离开原因；外点关闭不恢复焦点，与悬停
         // 关闭的焦点预期一致，且仍由弹层栈拥有唯一的关闭顺序。
-        self.dispatch(PopupEvent::OutsidePress { hit: None });
+        // 指针离开不是外点：外点会移动焦点并可能关闭更深的层。悬停关闭走
+        // 与 tooltip 相同的 `PointerLeave` 路径。
+        self.dispatch(PopupEvent::RequestDismiss {
+            id: self.id,
+            reason: DismissReason::PointerLeave,
+        });
     }
 
     fn pointer_enter_trigger(&mut self) {
@@ -595,7 +614,11 @@ impl PopoverCore {
             return;
         }
         let id = self.id;
-        self.dispatch(PopupEvent::SetOpen { id, open: true });
+        self.dispatch(PopupEvent::SetOpen {
+            id,
+            open: true,
+            reason: ChangeReason::Imperative,
+        });
     }
 
     fn sync_from_source(&mut self) {
@@ -608,7 +631,11 @@ impl PopoverCore {
         };
         let id = self.id;
         self.cause = OpenCause::User;
-        self.dispatch(PopupEvent::SyncOpen { id, open: desired });
+        self.dispatch(PopupEvent::SyncOpen {
+            id,
+            open: desired,
+            reason: ChangeReason::Imperative,
+        });
     }
 
     fn dispatch(&mut self, event: PopupEvent) {

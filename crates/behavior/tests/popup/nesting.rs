@@ -74,7 +74,7 @@ fn closing_a_parent_cascades_to_children_before_the_parent() {
     assert_eq!(
         update.commands(),
         &[
-            close_command("child", ChangeReason::Imperative),
+            close_command("child", ChangeReason::ParentClose),
             close_command("parent", ChangeReason::Imperative),
             focus_command("parent-trigger"),
         ],

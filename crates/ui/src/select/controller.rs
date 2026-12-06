@@ -316,7 +316,14 @@ impl SelectInner {
 
     fn observed_source(&self, open: bool) {
         let id = self.id;
-        self.dispatch(PopupEvent::SyncOpen { id, open }, false);
+        self.dispatch(
+            PopupEvent::SyncOpen {
+                id,
+                open,
+                reason: ChangeReason::Imperative,
+            },
+            false,
+        );
     }
 
     pub(crate) fn dispatch(&self, event: PopupEvent, notify: bool) {
@@ -326,7 +333,14 @@ impl SelectInner {
 
     fn dispatch_set_open(&self, open: bool) {
         let id = self.id;
-        self.dispatch(PopupEvent::SetOpen { id, open }, false);
+        self.dispatch(
+            PopupEvent::SetOpen {
+                id,
+                open,
+                reason: ChangeReason::Imperative,
+            },
+            false,
+        );
     }
 
     fn apply(&self, update: PopupUpdate<SelectZone>, notify: bool) {
@@ -382,7 +396,14 @@ impl SelectInner {
         };
         let desired = signal.get();
         let id = self.id;
-        self.dispatch(PopupEvent::SyncOpen { id, open: desired }, false);
+        self.dispatch(
+            PopupEvent::SyncOpen {
+                id,
+                open: desired,
+                reason: ChangeReason::Imperative,
+            },
+            false,
+        );
     }
 
     pub(crate) fn request_open(&self, open: bool, reason: ChangeReason) {

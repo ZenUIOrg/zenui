@@ -109,7 +109,11 @@ impl DialogController {
                     && let Ok(mut core) = core.try_borrow_mut()
                 {
                     let id = core.id;
-                    core.dispatch(PopupEvent::SyncOpen { id, open });
+                    core.dispatch(PopupEvent::SyncOpen {
+                        id,
+                        open,
+                        reason: ChangeReason::Imperative,
+                    });
                 }
             })?;
             core.borrow_mut().observation = Some(observation);
@@ -146,16 +150,22 @@ impl DialogController {
         });
     }
 
-    /// 关闭；受控模式只产生提案。关闭原因记为 `Explicit`。
+    /// 程序化关闭；受控模式只产生提案。
     pub fn close(&self) {
+        self.close_with(ChangeReason::Imperative);
+    }
+
+    /// Close 部件按下时关闭；受控模式只产生提案。
+    pub fn close_pressed(&self) {
+        self.close_with(ChangeReason::ClosePress);
+    }
+
+    fn close_with(&self, reason: ChangeReason) {
         self.with_core(|core| {
             if core.open_signal.is_none() {
                 if core.stack.is_open(core.id) {
                     let id = core.id;
-                    core.dispatch(PopupEvent::RequestClose {
-                        id,
-                        reason: ChangeReason::Imperative,
-                    });
+                    core.dispatch(PopupEvent::RequestClose { id, reason });
                 }
                 core.request_observation();
                 return;
@@ -165,10 +175,7 @@ impl DialogController {
                 return;
             }
             let id = core.id;
-            core.dispatch(PopupEvent::RequestClose {
-                id,
-                reason: ChangeReason::Imperative,
-            });
+            core.dispatch(PopupEvent::RequestClose { id, reason });
         });
     }
 
@@ -289,7 +296,11 @@ impl DialogCore {
             return;
         }
         let id = self.id;
-        self.dispatch(PopupEvent::SetOpen { id, open: true });
+        self.dispatch(PopupEvent::SetOpen {
+            id,
+            open: true,
+            reason: ChangeReason::Imperative,
+        });
     }
 
     fn sync_from_source(&mut self) {
@@ -301,7 +312,11 @@ impl DialogCore {
             return;
         };
         let id = self.id;
-        self.dispatch(PopupEvent::SyncOpen { id, open: desired });
+        self.dispatch(PopupEvent::SyncOpen {
+            id,
+            open: desired,
+            reason: ChangeReason::Imperative,
+        });
     }
 
     fn dispatch(&mut self, event: PopupEvent) {

@@ -281,7 +281,7 @@ impl<T: Clone + 'static> Behavior for ToastBehavior<T> {
     fn transition(&self, state: &Self::State, event: Self::Event) -> ToastTransition<T> {
         match event {
             ToastEvent::Enqueue { toast, now } => self.enqueue(state, toast, now),
-            ToastEvent::Close { id, now } => Self::close(state, id, now),
+            ToastEvent::Close { id, reason, now } => Self::close(state, id, reason, now),
             ToastEvent::PointerEnter { id, now } => {
                 Self::pause(state, id, now, PauseSource::Pointer)
             }
@@ -337,6 +337,7 @@ impl<T: Clone> ToastBehavior<T> {
                     &mut next,
                     index,
                     DismissReason::Overflow,
+                    ChangeReason::Overflow,
                     &mut commands,
                     &mut timers,
                 );
@@ -484,8 +485,13 @@ impl<T: Clone> ToastBehavior<T> {
         )
     }
 
-    fn close(state: &ToastState<T>, id: ToastId, now: Duration) -> ToastTransition<T> {
-        Self::dismiss(state, id, DismissReason::Explicit, now)
+    fn close(
+        state: &ToastState<T>,
+        id: ToastId,
+        reason: ChangeReason,
+        now: Duration,
+    ) -> ToastTransition<T> {
+        Self::dismiss(state, id, DismissReason::Explicit, reason, now)
     }
 
     fn expire(state: &ToastState<T>, id: ToastId, now: Duration) -> ToastTransition<T> {
@@ -495,7 +501,13 @@ impl<T: Clone> ToastBehavior<T> {
         if !expired {
             return Transition::stay();
         }
-        Self::dismiss(state, id, DismissReason::Timeout, now)
+        Self::dismiss(
+            state,
+            id,
+            DismissReason::Timeout,
+            ChangeReason::Timeout,
+            now,
+        )
     }
 
     /// 显式关闭与到期的关闭路径。
@@ -507,6 +519,7 @@ impl<T: Clone> ToastBehavior<T> {
         state: &ToastState<T>,
         id: ToastId,
         reason: DismissReason,
+        change: ChangeReason,
         now: Duration,
     ) -> ToastTransition<T> {
         let Some(index) = state.entries.iter().position(|entry| entry.id == id) else {
@@ -520,7 +533,7 @@ impl<T: Clone> ToastBehavior<T> {
         }
         let mut commands = Vec::new();
         let mut timers = Vec::new();
-        Self::remove_visible(&mut next, index, reason, &mut commands, &mut timers);
+        Self::remove_visible(&mut next, index, reason, change, &mut commands, &mut timers);
         Self::promote(&mut next, now, &mut commands, &mut timers);
         Self::finish(next, commands, timers)
     }
@@ -530,13 +543,14 @@ impl<T: Clone> ToastBehavior<T> {
         next: &mut ToastState<T>,
         index: usize,
         reason: DismissReason,
+        change: ChangeReason,
         commands: &mut Vec<Command<T>>,
         timers: &mut Vec<TimerCommand<ToastEvent<T>>>,
     ) {
         let removed = next.entries.remove(index);
         commands.push(Command::Close {
             target: removed.config.target,
-            reason: reason.into(),
+            reason: change,
         });
         timers.push(TimerCommand::Cancel {
             id: timer_id(removed.id),
@@ -561,7 +575,14 @@ impl<T: Clone> ToastBehavior<T> {
             .collect();
         indices.reverse();
         for index in indices {
-            Self::remove_visible(&mut next, index, reason, &mut commands, &mut timers);
+            Self::remove_visible(
+                &mut next,
+                index,
+                reason,
+                reason.into(),
+                &mut commands,
+                &mut timers,
+            );
         }
         next.entries.clear();
         Self::finish(next, commands, timers)

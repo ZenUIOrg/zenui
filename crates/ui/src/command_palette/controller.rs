@@ -374,7 +374,11 @@ impl CommandPaletteController {
                     && let Ok(mut core) = core.try_borrow_mut()
                 {
                     let id = core.id;
-                    core.dispatch(PopupEvent::SyncOpen { id, open });
+                    core.dispatch(PopupEvent::SyncOpen {
+                        id,
+                        open,
+                        reason: ChangeReason::Imperative,
+                    });
                 }
             })?;
             core.borrow_mut().observation = Some(observation);
@@ -590,7 +594,11 @@ impl PaletteCore {
             return;
         }
         let id = self.id;
-        self.dispatch(PopupEvent::SetOpen { id, open: true });
+        self.dispatch(PopupEvent::SetOpen {
+            id,
+            open: true,
+            reason: ChangeReason::Imperative,
+        });
     }
 
     fn sync_from_source(&mut self) {
@@ -602,7 +610,11 @@ impl PaletteCore {
             return;
         };
         let id = self.id;
-        self.dispatch(PopupEvent::SyncOpen { id, open: desired });
+        self.dispatch(PopupEvent::SyncOpen {
+            id,
+            open: desired,
+            reason: ChangeReason::Imperative,
+        });
     }
 
     /// 打开提交后重置查询：非受控写本地 signal，受控只提议空文本。

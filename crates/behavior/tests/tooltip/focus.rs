@@ -19,7 +19,7 @@ fn focus_opens_after_the_delay_without_stealing_focus() {
     assert_eq!(opened.fired(), 1);
     assert_eq!(
         opened.commands(),
-        &[open(CONTENT, ChangeReason::TriggerHover)],
+        &[open(CONTENT, ChangeReason::TriggerFocus)],
         "opening emits only the popup open command, never Focus"
     );
     assert!(tooltip.state().is_open());

@@ -249,10 +249,14 @@ impl<T: Clone + 'static> MenuBehavior<T> {
     }
 
     fn commit_close(&self, state: &MenuState<T>, reason: ChangeReason) -> MenuTransition<T> {
+        // 子菜单不是被这次输入关掉的：它们的父层关了。
         let mut commands: Vec<Command<T>> = self
             .submenu_targets(state)
             .into_iter()
-            .map(|target| Command::Close { target, reason })
+            .map(|target| Command::Close {
+                target,
+                reason: ChangeReason::ParentClose,
+            })
             .collect();
         commands.push(Command::Close {
             target: state.root.clone(),

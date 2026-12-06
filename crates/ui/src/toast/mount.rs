@@ -326,7 +326,7 @@ fn close_button(queue: ToastQueue, lane: Signal<Option<ToastSlot>>) -> PlanNode 
             let queue = queue.clone();
             move || {
                 if let Some(slot) = lane.get() {
-                    queue.dismiss(slot.id());
+                    queue.dismiss_pressed(slot.id());
                 }
             }
         }),

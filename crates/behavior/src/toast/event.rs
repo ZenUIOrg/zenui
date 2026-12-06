@@ -32,6 +32,9 @@ pub enum ToastEvent<T> {
     /// 可见条目发一次 `Close` 并记录 [`DismissReason::Explicit`]；排队中的
     /// 条目从未显示过，直接移除且不产生命令。
     Close {
+        /// 这次关闭的原因；内置关闭按钮是 `ClosePress`，程序化 dismiss 是
+        /// `Imperative`。
+        reason: crate::kernel::ChangeReason,
         /// 目标条目。
         id: ToastId,
         /// 事件发生时的注入时钟读数，用于晋升下一条待显示 toast。

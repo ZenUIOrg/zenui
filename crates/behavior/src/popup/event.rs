@@ -147,6 +147,8 @@ pub enum PopupEvent {
         id: PopupId,
         /// 最终的打开值。
         open: bool,
+        /// 这次同步的原因；没有先前的提案时它就是这次变化的原因。
+        reason: ChangeReason,
     },
     /// 记录一次新的显式打开意图，不立即打开。
     ///
@@ -168,6 +170,8 @@ pub enum PopupEvent {
         id: PopupId,
         /// 观察到的期望值。
         open: bool,
+        /// 这次同步的原因；没有先前的提案时它就是这次变化的原因。
+        reason: ChangeReason,
     },
     /// 同步禁用状态；只影响之后的 `RequestOpen`，不关闭已经打开的项。
     SetDisabled {

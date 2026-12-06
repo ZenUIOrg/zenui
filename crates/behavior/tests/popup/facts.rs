@@ -19,7 +19,11 @@ fn sync_open(
     id: PopupId,
     open: bool,
 ) -> crate::support::TestUpdate {
-    stack.apply(PopupEvent::SyncOpen { id, open })
+    stack.apply(PopupEvent::SyncOpen {
+        id,
+        open,
+        reason: ChangeReason::Imperative,
+    })
 }
 
 #[test]
@@ -91,7 +95,7 @@ fn an_explicit_intent_after_a_lifecycle_close_requests_once_then_commits_once() 
     let committed = sync_open(&mut stack, id, true);
     assert_eq!(
         committed.commands(),
-        &[open_command("panel", ChangeReason::Imperative)]
+        &[open_command("panel", ChangeReason::TriggerPress)]
     );
     assert_eq!(committed.changes(), &[opened(id)]);
 
@@ -133,7 +137,7 @@ fn an_invisible_anchor_refuses_passive_and_explicit_open_until_a_visible_fact() 
     let committed = sync_open(&mut stack, id, true);
     assert_eq!(
         committed.commands(),
-        &[open_command("panel", ChangeReason::Imperative)]
+        &[open_command("panel", ChangeReason::TriggerPress)]
     );
     assert_phase(&stack, id, PopupPhase::Open);
 }
@@ -156,7 +160,7 @@ fn an_anchor_lost_relation_blocks_reopen_until_a_new_visible_fact() {
     let committed = sync_open(&mut stack, id, true);
     assert_eq!(
         committed.commands(),
-        &[open_command("panel", ChangeReason::Imperative)]
+        &[open_command("panel", ChangeReason::TriggerPress)]
     );
 }
 

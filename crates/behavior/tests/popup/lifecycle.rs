@@ -274,7 +274,7 @@ fn controlled_open_requests_do_not_commit_without_the_parent() {
     let committed = set_open(&mut stack, id, true);
     assert_eq!(
         committed.commands(),
-        &[open_command("panel", ChangeReason::Imperative)]
+        &[open_command("panel", ChangeReason::TriggerPress)]
     );
     assert_eq!(committed.changes(), &[opened(id)]);
     assert_phase(&stack, id, PopupPhase::Open);

@@ -816,6 +816,96 @@ fn a_cancelled_change_can_be_asked_for_again() {
     );
 }
 
+#[component]
+fn SwitchDetailsProbe(seen: Seen) -> MountResult<MountPlan> {
+    view! {
+        <view>
+            <Switch
+                checked={false}
+                label="SwitchDetail"
+                config={ToggleControlConfig::default()}
+                on_change={move |value: bool, details: ChangeDetails| {
+                    seen.borrow_mut().push((value, details.reason(), details.source()));
+                }}
+            />
+        </view>
+    }
+}
+
+#[test]
+fn a_switch_keyboard_activation_reports_press_from_the_keyboard() {
+    let seen: Seen = Rc::new(RefCell::new(Vec::new()));
+    let mut runtime = Runtime::with_clock(FakeClock::new());
+    runtime
+        .mount({
+            let seen = seen.clone();
+            move || view! { <SwitchDetailsProbe seen={seen} /> }
+        })
+        .expect("mount");
+    let node = labeled(&runtime.presentation().expect("snapshot"), "SwitchDetail").id();
+    runtime.focus("SwitchDetail").expect("focus the switch");
+    runtime
+        .dispatch_intent(Intent::keydown(node, Key::Space, Modifiers::default()))
+        .expect("space activates");
+    assert_eq!(
+        *seen.borrow(),
+        [(true, ChangeReason::Press, ChangeSource::Keyboard)]
+    );
+}
+
+#[component]
+fn ControlledCancelProbe(seen: Seen) -> MountResult<MountPlan> {
+    let value = signal(false);
+    view! {
+        <view>
+            <Checkbox
+                checked={CheckboxValue::controlled(value)}
+                label="ControlledDetail"
+                config={ToggleControlConfig::default()}
+                on_change={move |next: bool, details: ChangeDetails| {
+                    seen.borrow_mut().push((next, details.reason(), details.source()));
+                    details.cancel();
+                }}
+            />
+        </view>
+    }
+}
+
+#[test]
+fn cancelling_a_controlled_proposal_withdraws_it_and_the_request_can_repeat() {
+    let seen: Seen = Rc::new(RefCell::new(Vec::new()));
+    let mut runtime = Runtime::with_clock(FakeClock::new());
+    runtime
+        .mount({
+            let seen = seen.clone();
+            move || view! { <ControlledCancelProbe seen={seen} /> }
+        })
+        .expect("mount");
+    let node = labeled(
+        &runtime.presentation().expect("snapshot"),
+        "ControlledDetail",
+    )
+    .id();
+    runtime
+        .focus("ControlledDetail")
+        .expect("focus the checkbox");
+    for _ in 0..2 {
+        runtime
+            .dispatch_intent(Intent::keydown(node, Key::Space, Modifiers::default()))
+            .expect("space activates");
+    }
+    assert_eq!(
+        seen.borrow().len(),
+        2,
+        "a cancelled controlled proposal is withdrawn, so the same request is asked again"
+    );
+    assert_eq!(
+        checked(&runtime, "ControlledDetail"),
+        Some(false),
+        "the parent never wrote the value, so the controlled checkbox stays off"
+    );
+}
+
 #[test]
 fn the_group_exposes_its_label_and_description() {
     let (runtime, _log) = mount_radio(RadioGroupConfig::horizontal());

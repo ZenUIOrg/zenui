@@ -3,7 +3,7 @@
 use std::cell::Cell;
 use std::rc::Rc;
 
-use zenui_behavior::kernel::{Behavior, ChangeDetails, ChangeReason, ChangeSource, resolve_source};
+use zenui_behavior::kernel::{Behavior, ChangeDetails, ChangeSource, resolve_source};
 use zenui_behavior::toggle::{
     ToggleBehavior, ToggleConfig as BehaviorToggleConfig, ToggleEvent, ToggleOwnership,
     ToggleState, ToggleValue,
@@ -262,10 +262,15 @@ impl ToggleControl {
             self.state.set(next);
             return;
         };
-        let reason = commands
+        // 没有变化命令就没有可报告的变化：状态照常提交，但不合成一条
+        // 原因不明的回调。
+        let Some(reason) = commands
             .iter()
             .find_map(zenui_behavior::kernel::Command::reason)
-            .unwrap_or(ChangeReason::Press);
+        else {
+            self.state.set(next);
+            return;
+        };
         let details = ChangeDetails::new(reason, resolve_source(reason, source, None));
         self.on_change.emit(value, details.clone());
         if details.is_canceled() {

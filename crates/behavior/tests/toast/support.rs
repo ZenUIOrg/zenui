@@ -91,7 +91,11 @@ impl Harness {
     /// 以当前时钟读数显式关闭。
     pub fn close(&mut self, id: ToastId) -> TestReport {
         let now = self.now();
-        self.dispatch(TestEvent::Close { id, now })
+        self.dispatch(TestEvent::Close {
+            id,
+            reason: ChangeReason::Imperative,
+            now,
+        })
     }
 
     /// 以当前时钟读数派发指针进入。

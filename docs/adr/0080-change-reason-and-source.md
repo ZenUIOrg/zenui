@@ -17,13 +17,14 @@ date: 2026-12-06
 - 表示一次变化的命令（`Activate`、`Open`、`Close`、`Select`、`Dismiss`）携带 `reason: ChangeReason`；焦点、滚动与指针捕获是效果而不是变化，不带原因。
 - 行为只报告它确实知道的原因。行为无法区分的原因由事件携带：`PopupEvent::RequestOpen`/`RequestClose`、`MenuEvent::Close`/`CloseSubmenuPath` 都带 `reason`，因为行为不知道这次打开是按下、悬停、焦点到达还是控制器调用。
 - 来源只由 `resolve_source(reason, event_source, cause)` 产生。`event_source` 来自路由输入事实（`EventSource` + 指针种类），`cause` 来自引起它的那次变化。适配器提供它确实握着的事实，不猜测，也没有默认回退。
+- `ChangeSource::Agent` 与 `cause` 目前**没有生产产生者**：三个 `resolve_source` 调用点都传 `cause: None`，也没有来源作用域 API。它们是内核里已实现、留待后续批次接线的机制，本 ADR 不声称它们今天可用。
 - 指针种类进入路由点击：`IntentPayload::Click` 与 `ClickEvent` 携带 `pointer_type`，由 `Runtime::dispatch_pointer` 从指针序列填入。指针来源但没有指针序列在后面的点击按 `Virtual` 处理，与辅助技术、菜单命令和托盘动作一致。
 - 组件回调按组件家族分批接收 `ChangeDetails`；A10-1 交付 toggle 家族（`Checkbox`、`Switch`、`ToggleButton`）。回调先于状态提交运行，`cancel()` 让这次变化不生效。
 
 ## 后果
 
 - 弹层自己的 `DismissReason` 保留：它带优先级与焦点恢复规则，是组件级的关闭分类；`From<DismissReason> for ChangeReason` 是到共享词表的全映射，不再是第二套证据来源。
-- `ChangeReason` 是封闭枚举：新增变体是一次显式 API 变更，匹配必须穷尽，矩阵测试不会因为新变体落到通配分支而静默失真。
+- `ChangeReason` 是封闭枚举：新增变体是一次显式 API 变更，`label` 与 `variant_index` 的穷尽匹配会编译失败。`ChangeReason::ALL` 仍需手工同步；矩阵测试遍历 `ALL`，因此漏掉一个新变体会让它静默失真，测试只检查 `ALL` 与 `variant_index` 一一对应。
 - 来源只用于分析与焦点选择，不参与行为判定；行为不因为来源不同而走不同分支。
 - 组件回调签名变化是破坏性的（`on_change` 多一个 `ChangeDetails` 形参），按家族分批迁移。
 

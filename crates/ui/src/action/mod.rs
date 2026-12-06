@@ -78,7 +78,7 @@ impl fmt::Debug for ActivateHandler {
 /// 切换按钮的变化回调：接收这次激活之后的目标按下状态。
 ///
 /// 受控模式下组件不写外部值，只把目标值交给回调；外部值是否跟随由应用
-/// 决定。非受控模式下组件先写入自己的 signal，再调用回调。
+/// 决定。非受控模式下回调先运行，`details.cancel()` 之后不写入本地 signal。
 #[derive(Clone)]
 pub struct ToggleHandler(Rc<dyn Fn(bool, ChangeDetails)>);
 

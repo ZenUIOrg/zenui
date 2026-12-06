@@ -28,7 +28,7 @@ fn a_user_request_only_proposes_until_the_parent_syncs() {
     let committed = set_open(&mut stack, id, true);
     assert_eq!(
         committed.commands(),
-        &[open_command("panel", ChangeReason::Imperative)]
+        &[open_command("panel", ChangeReason::TriggerPress)]
     );
     assert_eq!(committed.changes(), &[opened(id)]);
     assert_phase(&stack, id, PopupPhase::Open);

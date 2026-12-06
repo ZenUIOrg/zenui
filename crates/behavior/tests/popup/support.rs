@@ -44,7 +44,11 @@ pub fn request_close(stack: &mut PopupStack<TestTarget>, id: PopupId) -> TestUpd
 
 /// 受控同步。
 pub fn set_open(stack: &mut PopupStack<TestTarget>, id: PopupId, open: bool) -> TestUpdate {
-    stack.apply(PopupEvent::SetOpen { id, open })
+    stack.apply(PopupEvent::SetOpen {
+        id,
+        open,
+        reason: ChangeReason::Imperative,
+    })
 }
 
 /// 断言阶段。

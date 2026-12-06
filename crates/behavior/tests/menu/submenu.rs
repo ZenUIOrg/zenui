@@ -237,11 +237,11 @@ fn closing_the_root_with_nested_submenus_closes_deepest_first() {
         vec![
             Command::Close {
                 target: "export-sub",
-                reason: ChangeReason::EscapeKey
+                reason: ChangeReason::ParentClose
             },
             Command::Close {
                 target: "file-sub",
-                reason: ChangeReason::EscapeKey
+                reason: ChangeReason::ParentClose
             },
             Command::Close {
                 target: "menu",
@@ -447,11 +447,11 @@ fn activating_inside_a_nested_submenu_closes_deepest_first() {
             },
             Command::Close {
                 target: "export-sub",
-                reason: ChangeReason::ItemPress
+                reason: ChangeReason::ParentClose
             },
             Command::Close {
                 target: "file-sub",
-                reason: ChangeReason::ItemPress
+                reason: ChangeReason::ParentClose
             },
             Command::Close {
                 target: "menu",

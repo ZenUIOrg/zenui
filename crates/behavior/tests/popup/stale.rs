@@ -66,7 +66,11 @@ fn unknown_and_unregistered_ids_are_stale_for_every_id_event() {
     );
     assert!(
         stack
-            .apply(PopupEvent::SetOpen { id, open: true })
+            .apply(PopupEvent::SetOpen {
+                id,
+                open: true,
+                reason: ChangeReason::Imperative,
+            })
             .is_empty()
     );
     assert!(

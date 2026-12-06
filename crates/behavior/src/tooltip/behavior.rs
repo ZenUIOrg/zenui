@@ -565,15 +565,15 @@ impl<T: Clone> TooltipBehavior<T> {
             emit.cancel_open();
             return finish(state, next, emit);
         }
+        // 悬停与焦点共用打开延迟；原因是此刻仍在保持它的那一侧。指针
+        // 在锚点或内容里就是悬停打开，否则是焦点打开。
+        let reason = if next.pointer_on_anchor || next.pointer_in_content {
+            ChangeReason::TriggerHover
+        } else {
+            ChangeReason::TriggerFocus
+        };
         let id = next.id;
-        apply_popup(
-            &mut next,
-            PopupEvent::RequestOpen {
-                id,
-                reason: ChangeReason::TriggerHover,
-            },
-            &mut emit,
-        );
+        apply_popup(&mut next, PopupEvent::RequestOpen { id, reason }, &mut emit);
         finish(state, next, emit)
     }
 

@@ -162,8 +162,10 @@ pub enum ChangeReason {
 impl ChangeReason {
     /// 词表的全部变体；供矩阵测试与诊断枚举使用。
     ///
-    /// 新增变体时本表与 `label` 的穷尽匹配必须同时更新，否则
-    /// `the_all_table_covers_every_variant` 编译失败。
+    /// 新增变体时 `label` 与 `variant_index` 的穷尽匹配会编译失败，强制
+    /// 同时更新它们；本表必须手工同步，
+    /// `the_all_table_covers_every_variant` 只检查它的条目互不相同且与
+    /// `variant_index` 一一对应，不检查它是否漏掉新变体。
     pub const ALL: [Self; 38] = [
         Self::TriggerPress,
         Self::TriggerHover,
@@ -411,7 +413,8 @@ mod tests {
         ChangeSource::Agent,
     ];
 
-    // 穷尽匹配：新增变体时这里编译失败，强制同时更新 `ChangeReason::ALL`。
+    // 穷尽匹配：新增变体时这里编译失败，强制更新本函数与 `label`。
+    // `ChangeReason::ALL` 仍需手工同步；本测试只验证它与本函数一一对应。
     fn variant_index(reason: ChangeReason) -> usize {
         match reason {
             ChangeReason::TriggerPress => 0,

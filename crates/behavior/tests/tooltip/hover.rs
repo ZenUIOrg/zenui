@@ -166,7 +166,7 @@ fn a_pointer_leave_while_focus_remains_keeps_the_pending_open() {
     assert_eq!(opened.fired(), 1);
     assert_eq!(
         opened.commands(),
-        &[open(CONTENT, ChangeReason::TriggerHover)]
+        &[open(CONTENT, ChangeReason::TriggerFocus)]
     );
 }
 
