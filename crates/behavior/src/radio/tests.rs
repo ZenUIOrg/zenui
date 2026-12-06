@@ -1,5 +1,6 @@
 //! 单选组行为的状态矩阵：导航、禁用跳过、RTL、受控提案与选择不变量。
 
+use crate::kernel::ChangeReason;
 use crate::kernel::{Behavior, Command};
 use crate::roving::{RovingAxis, RovingDirection};
 use crate::selection::SelectionOwnership;
@@ -48,7 +49,8 @@ fn arrow_navigation_moves_focus_and_selects_in_one_step() {
             Command::Focus("one"),
             Command::Select {
                 target: "one",
-                index: 1
+                index: 1,
+                reason: ChangeReason::ListNavigation,
             }
         ]
     );
@@ -123,7 +125,8 @@ fn space_or_enter_selects_the_active_item_without_moving_focus() {
         commands,
         [Command::Select {
             target: "one",
-            index: 1
+            index: 1,
+            reason: ChangeReason::ItemPress,
         }]
     );
 
@@ -237,7 +240,8 @@ fn controlled_selection_emits_one_proposal_until_the_parent_syncs() {
         commands,
         [Command::Select {
             target: "one",
-            index: 1
+            index: 1,
+            reason: ChangeReason::ItemPress,
         }]
     );
 

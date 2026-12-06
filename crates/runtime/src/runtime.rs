@@ -126,6 +126,9 @@ pub enum IntentPayload {
         button: Option<zenui_view::MouseButton>,
         /// 连续点击次数；`1` 是普通 click，`>= 2` 可触发 dblclick 默认。
         click_count: u8,
+        /// 指针序列合成的点击由宿主声明种类；没有指针序列在后面的点击是
+        /// `None`。
+        pointer_type: Option<zenui_view::PointerType>,
     },
     /// 激活一个窗口目标或应用自身；runtime 只校验目标仍然可用，原生激活
     /// 由宿主执行。

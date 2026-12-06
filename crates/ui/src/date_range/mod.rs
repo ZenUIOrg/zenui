@@ -26,6 +26,9 @@
 mod mount;
 mod options;
 
+#[cfg(test)]
+mod tests;
+
 pub use options::DateRangePickerOptions;
 
 use zenui_macro::component;

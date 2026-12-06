@@ -2,7 +2,9 @@
 
 use std::time::Duration;
 
-use zenui_behavior::kernel::{BehaviorHost, BehaviorKey, Command, FakeClock, HostClock, TimerId};
+use zenui_behavior::kernel::{
+    BehaviorHost, BehaviorKey, ChangeReason, Command, FakeClock, HostClock, TimerId,
+};
 
 use crate::support::{TestCommand, TickEvent, Ticker};
 
@@ -44,6 +46,7 @@ fn timers_fire_once_when_the_clock_reaches_the_deadline() {
         &[Command::Select {
             target: "first",
             index: 0,
+            reason: ChangeReason::Press,
         }]
     );
     assert_eq!(host.state(&key), Some(&vec!["first"]));

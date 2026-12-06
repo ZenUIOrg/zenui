@@ -202,14 +202,14 @@ impl DisclosureAdapter {
         let mut proposed = before.to_vec();
         for command in commands {
             match command {
-                Command::Open(target) => {
+                Command::Open { target, .. } => {
                     if let Some(index) = self.index_of(target)
                         && !proposed.contains(&index)
                     {
                         proposed.push(index);
                     }
                 }
-                Command::Close(target) => {
+                Command::Close { target, .. } => {
                     if let Some(index) = self.index_of(target) {
                         proposed.retain(|candidate| *candidate != index);
                     }

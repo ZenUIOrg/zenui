@@ -72,11 +72,12 @@
 
 ## 关闭路径
 
-所有关闭经过同一条路径：每次关闭只发一条 `Close`，再追加一条关闭记录。关闭原因与弹层共享 `DismissReason` 词表：
+所有关闭经过同一条路径：每次关闭只发一条 `Close`，再追加一条关闭记录。关闭原因与弹层共享同一套 `ChangeReason` 词表：
 
 | 原因 | 来源 | 命令 | 记录 |
 | --- | --- | --- | --- |
-| `Explicit` | 显式关闭（关闭按钮、程序化关闭） | `Close` | 是 |
+| `ClosePress` | 内置关闭按钮按下 | `Close` | 是 |
+| `Imperative` | 程序化关闭（`ToastQueue::dismiss`） | `Close` | 是 |
 | `Timeout` | 计时器到期 | `Close` | 是 |
 | `Overflow` | 可见名额被更强的新条目驱逐 | `Close` | 是 |
 | `WindowHidden` | 窗口隐藏 | `Close` | 是 |

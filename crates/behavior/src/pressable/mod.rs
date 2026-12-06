@@ -23,7 +23,7 @@
 
 use zenui_view::Key;
 
-use crate::kernel::{Behavior, Command, Transition};
+use crate::kernel::{Behavior, ChangeReason, Command, Transition};
 
 /// 按压瞬态。
 ///
@@ -188,6 +188,7 @@ impl PressableState {
 pub struct Pressable<T> {
     target: T,
     activation: ActivationMode,
+    activation_reason: ChangeReason,
     toggle: Option<bool>,
     focus_on_press: bool,
     capture_pointer: bool,
@@ -200,6 +201,7 @@ impl<T> Pressable<T> {
         Self {
             target,
             activation: ActivationMode::Owned,
+            activation_reason: ChangeReason::Press,
             toggle: None,
             focus_on_press: true,
             capture_pointer: true,
@@ -211,6 +213,16 @@ impl<T> Pressable<T> {
     #[must_use]
     pub fn activation(mut self, activation: ActivationMode) -> Self {
         self.activation = activation;
+        self
+    }
+
+    /// 激活命令携带的原因；默认 [`ChangeReason::Press`]。
+    ///
+    /// 单元素控件是 `Press`；集合成员与分页部件有自己的原因，由适配器
+    /// 按控件角色声明，行为不猜测。
+    #[must_use]
+    pub fn activation_reason(mut self, reason: ChangeReason) -> Self {
+        self.activation_reason = reason;
         self
     }
 
@@ -293,7 +305,10 @@ impl<T: Clone> Pressable<T> {
             transition = transition.with_command(Command::ReleasePointer(self.target.clone()));
         }
         if activate {
-            transition = transition.with_command(Command::Activate(self.target.clone()));
+            transition = transition.with_command(Command::Activate {
+                target: self.target.clone(),
+                reason: self.activation_reason,
+            });
         }
         transition
     }

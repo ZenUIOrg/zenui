@@ -1,7 +1,7 @@
 //! 受控展开值：请求/同步边界、去重与单开提案。
 
 use zenui_behavior::disclosure::{DisclosureConfig, DisclosureEvent, DisclosureOwnership};
-use zenui_behavior::kernel::Command;
+use zenui_behavior::kernel::{ChangeReason, Command};
 
 use super::support::{apply, blocked, items, start};
 
@@ -17,7 +17,13 @@ fn expand_request_waits_for_the_parent_sync() {
     assert!(out.changed);
     assert!(!out.state.is_open(0), "a request is not a committed value");
     assert_eq!(out.state.pending(0), Some(true));
-    assert_eq!(out.commands, vec![Command::Open("a")]);
+    assert_eq!(
+        out.commands,
+        vec![Command::Open {
+            target: "a",
+            reason: ChangeReason::TriggerPress
+        }]
+    );
 
     let out = apply(
         &behavior,
@@ -78,7 +84,13 @@ fn close_request_produces_one_command_and_the_sync_is_silent() {
         "the committed value waits for the parent"
     );
     assert_eq!(out.state.pending(0), Some(false));
-    assert_eq!(out.commands, vec![Command::Close("a")]);
+    assert_eq!(
+        out.commands,
+        vec![Command::Close {
+            target: "a",
+            reason: ChangeReason::TriggerPress
+        }]
+    );
 
     let out = apply(
         &behavior,
@@ -154,7 +166,19 @@ fn single_policy_requests_closing_the_other_committed_item() {
     assert!(!out.state.is_open(1));
     assert_eq!(out.state.pending(0), Some(false));
     assert_eq!(out.state.pending(1), Some(true));
-    assert_eq!(out.commands, vec![Command::Close("a"), Command::Open("b")]);
+    assert_eq!(
+        out.commands,
+        vec![
+            Command::Close {
+                target: "a",
+                reason: ChangeReason::TriggerPress
+            },
+            Command::Open {
+                target: "b",
+                reason: ChangeReason::TriggerPress
+            }
+        ]
+    );
 
     let out = apply(
         &behavior,
@@ -201,7 +225,10 @@ fn single_policy_sync_closes_the_other_item_and_reports_it() {
     assert!(out.state.is_open(1));
     assert_eq!(
         out.commands,
-        vec![Command::Close("a")],
+        vec![Command::Close {
+            target: "a",
+            reason: ChangeReason::Imperative
+        }],
         "only the sibling closed by policy needs a command"
     );
 }
@@ -245,7 +272,13 @@ fn items_changed_reports_removed_open_and_pending_targets() {
         &out.state,
         DisclosureEvent::ItemsChanged(items(&["a"])),
     );
-    assert_eq!(out.commands, vec![Command::Close("b")]);
+    assert_eq!(
+        out.commands,
+        vec![Command::Close {
+            target: "b",
+            reason: ChangeReason::Imperative
+        }]
+    );
     assert_eq!(out.state.len(), 1);
     assert!(!out.state.is_open(0));
 
@@ -256,7 +289,13 @@ fn items_changed_reports_removed_open_and_pending_targets() {
         &out.state,
         DisclosureEvent::ItemsChanged(items(&["a"])),
     );
-    assert_eq!(out.commands, vec![Command::Close("b")]);
+    assert_eq!(
+        out.commands,
+        vec![Command::Close {
+            target: "b",
+            reason: ChangeReason::Imperative
+        }]
+    );
     assert_eq!(out.state.len(), 1);
     assert_eq!(out.state.pending(0), None);
 }

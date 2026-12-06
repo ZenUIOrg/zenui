@@ -1,6 +1,7 @@
 //! 嵌套 overlay 栈：打开顺序、父子约束、级联关闭与模态查询。
 
-use zenui_behavior::popup::{DismissReason, FocusRestore, PopupEvent, PopupPhase};
+use zenui_behavior::kernel::ChangeReason;
+use zenui_behavior::popup::{FocusRestore, PopupEvent, PopupPhase};
 
 use crate::support::{
     assert_phase, close_command, closed, focus_command, open_command, opened, panel, register,
@@ -42,7 +43,10 @@ fn children_open_only_while_the_parent_is_open() {
 
     request_open(&mut stack, parent);
     let opened_child = request_open(&mut stack, child);
-    assert_eq!(opened_child.commands(), &[open_command("child")]);
+    assert_eq!(
+        opened_child.commands(),
+        &[open_command("child", ChangeReason::TriggerPress)]
+    );
     assert_phase(&stack, child, PopupPhase::Open);
 
     request_close(&mut stack, parent);
@@ -70,8 +74,8 @@ fn closing_a_parent_cascades_to_children_before_the_parent() {
     assert_eq!(
         update.commands(),
         &[
-            close_command("child"),
-            close_command("parent"),
+            close_command("child", ChangeReason::ParentClose),
+            close_command("parent", ChangeReason::Imperative),
             focus_command("parent-trigger"),
         ],
         "children close first; only the parent restores focus"
@@ -79,15 +83,16 @@ fn closing_a_parent_cascades_to_children_before_the_parent() {
     assert_eq!(
         update.changes(),
         &[
-            closed(child, DismissReason::Explicit),
-            closed(parent, DismissReason::Explicit),
+            // 子项的原因与它的 Close 命令一致：父层关闭，不是父项那次输入。
+            closed(child, ChangeReason::ParentClose),
+            closed(parent, ChangeReason::Imperative),
         ]
     );
     assert_eq!(stack.open_ids().count(), 0);
 }
 
 #[test]
-fn a_cascade_reason_propagates_to_children() {
+fn a_cascaded_child_reports_parent_close_not_the_parent_input() {
     let mut stack = stack();
     let parent = register(&mut stack, panel("parent"));
     let child = register(&mut stack, panel("child").with_parent(parent));
@@ -98,8 +103,8 @@ fn a_cascade_reason_propagates_to_children() {
     assert_eq!(
         update.changes(),
         &[
-            closed(child, DismissReason::AnchorLost),
-            closed(parent, DismissReason::AnchorLost),
+            closed(child, ChangeReason::ParentClose),
+            closed(parent, ChangeReason::AnchorLost),
         ]
     );
 }
@@ -116,15 +121,24 @@ fn nested_escape_closes_one_layer_at_a_time() {
 
     assert_eq!(stack.topmost(), Some(submenu));
     let update = stack.apply(PopupEvent::Escape);
-    assert_eq!(update.commands(), &[close_command("submenu")]);
+    assert_eq!(
+        update.commands(),
+        &[close_command("submenu", ChangeReason::EscapeKey)]
+    );
     assert_phase(&stack, menu, PopupPhase::Open);
 
     let update = stack.apply(PopupEvent::Escape);
-    assert_eq!(update.commands(), &[close_command("menu")]);
+    assert_eq!(
+        update.commands(),
+        &[close_command("menu", ChangeReason::EscapeKey)]
+    );
     assert_phase(&stack, root, PopupPhase::Open);
 
     let update = stack.apply(PopupEvent::Escape);
-    assert_eq!(update.commands(), &[close_command("root")]);
+    assert_eq!(
+        update.commands(),
+        &[close_command("root", ChangeReason::EscapeKey)]
+    );
     assert_eq!(stack.open_ids().count(), 0);
 }
 
@@ -189,7 +203,7 @@ fn unregistering_a_parent_reparents_children_without_commands() {
     assert!(!stack.unregister(parent));
     assert_eq!(
         stack.apply(PopupEvent::Escape).commands(),
-        &[close_command("child")],
+        &[close_command("child", ChangeReason::EscapeKey)],
         "the detached child remains a root entry"
     );
 }
@@ -220,7 +234,10 @@ fn a_reopened_parent_starts_a_fresh_child_stack() {
     request_open(&mut stack, parent);
 
     let update = request_open(&mut stack, child);
-    assert_eq!(update.commands(), &[open_command("child")]);
+    assert_eq!(
+        update.commands(),
+        &[open_command("child", ChangeReason::TriggerPress)]
+    );
     assert_eq!(update.changes(), &[opened(child)]);
     assert_eq!(stack.open_ids().collect::<Vec<_>>(), vec![parent, child]);
 }

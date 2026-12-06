@@ -3,6 +3,7 @@
 use std::cell::RefCell;
 use std::rc::Rc;
 use std::time::Duration;
+use zenui::ui::behavior::kernel::ChangeDetails;
 
 use zenui::prelude::*;
 use zenui::presentation::{PresentationSnapshot, SnapshotElement, SnapshotOrientation};
@@ -52,7 +53,9 @@ fn mount(options: ToolbarOptions, log: Log) -> Runtime {
             };
             let pin = {
                 let log = Rc::clone(&log);
-                move |pressed: bool| log.borrow_mut().push(format!("pin:{pressed}"))
+                move |pressed: bool, _: ChangeDetails| {
+                    log.borrow_mut().push(format!("pin:{pressed}"));
+                }
             };
             view! {
                 <Toolbar

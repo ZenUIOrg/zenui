@@ -1,6 +1,6 @@
 //! RTL 交换左右开合语义，上下与 Home/End 保持不变。
 
-use zenui_behavior::kernel::Command;
+use zenui_behavior::kernel::{ChangeReason, Command};
 use zenui_behavior::menu::{MenuConfig, MenuEvent};
 use zenui_behavior::roving::RovingDirection;
 use zenui_view::Key;
@@ -21,14 +21,26 @@ fn rtl_left_opens_the_submenu_and_right_closes_it() {
     assert_eq!(out.state.path(), &[0]);
     assert_eq!(
         out.commands,
-        vec![Command::Open("file-sub"), Command::Focus("new")]
+        vec![
+            Command::Open {
+                target: "file-sub",
+                reason: ChangeReason::TriggerPress
+            },
+            Command::Focus("new")
+        ]
     );
 
     let out = apply(&behavior, &out.state, MenuEvent::Key(Key::ArrowRight));
     assert!(out.state.path().is_empty());
     assert_eq!(
         out.commands,
-        vec![Command::Close("file-sub"), Command::Focus("file")]
+        vec![
+            Command::Close {
+                target: "file-sub",
+                reason: ChangeReason::EscapeKey
+            },
+            Command::Focus("file")
+        ]
     );
 }
 

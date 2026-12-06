@@ -3,7 +3,7 @@
 use zenui_runtime::RovingMemory;
 use zenui_view::Key;
 
-use crate::kernel::{Behavior, Command, Transition};
+use crate::kernel::{Behavior, ChangeReason, Command, Transition};
 use crate::roving::{
     RovingAxis, RovingBehavior, RovingConfig, RovingEvent, RovingItem, RovingState,
 };
@@ -84,6 +84,7 @@ impl<T: Clone + 'static> TabsBehavior<T> {
         next: &mut TabsState<T>,
         index: usize,
         commands: &mut Vec<Command<T>>,
+        reason: ChangeReason,
     ) -> bool
     where
         T: Clone,
@@ -91,7 +92,11 @@ impl<T: Clone + 'static> TabsBehavior<T> {
         let update = next.selection.apply(SelectionEvent::Replace(index));
         if update.selection_changed() {
             let target = next.roving.items()[index].target().clone();
-            commands.push(Command::Select { target, index });
+            commands.push(Command::Select {
+                target,
+                index,
+                reason,
+            });
         }
         !self.controlled() && update.changed()
     }
@@ -127,7 +132,12 @@ impl<T: Clone + 'static> TabsBehavior<T> {
             && let Some(index) = active
             && index < next.roving.len()
         {
-            changed |= self.select_index(&mut next, index, &mut commands);
+            changed |= self.select_index(
+                &mut next,
+                index,
+                &mut commands,
+                ChangeReason::ListNavigation,
+            );
         }
         finish(next, changed, commands)
     }
@@ -145,7 +155,7 @@ impl<T: Clone + 'static> TabsBehavior<T> {
         };
         let mut next = state.clone();
         let mut commands = Vec::new();
-        let changed = self.select_index(&mut next, index, &mut commands);
+        let changed = self.select_index(&mut next, index, &mut commands, ChangeReason::ItemPress);
         finish(next, changed, commands)
     }
 }
@@ -202,7 +212,8 @@ impl<T: Clone + 'static> Behavior for TabsBehavior<T> {
                 if self.automatic() && index < next.roving.len() {
                     // 外部焦点是事实：即使 roving 已记住同一下标，也补一次
                     // 选择，修复受控父级同步后焦点与选择短暂不一致的情况。
-                    changed |= self.select_index(&mut next, index, &mut commands);
+                    changed |=
+                        self.select_index(&mut next, index, &mut commands, ChangeReason::FocusIn);
                 }
                 finish(next, changed, commands)
             }
@@ -254,7 +265,8 @@ impl<T: Clone + 'static> Behavior for TabsBehavior<T> {
                     changed = true;
                 }
                 let mut commands = Vec::new();
-                changed |= self.select_index(&mut next, index, &mut commands);
+                changed |=
+                    self.select_index(&mut next, index, &mut commands, ChangeReason::ItemPress);
                 finish(next, changed, commands)
             }
             TabsEvent::ItemsChanged(items) => {

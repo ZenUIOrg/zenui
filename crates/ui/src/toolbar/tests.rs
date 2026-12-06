@@ -1,5 +1,6 @@
 //! 工具栏选项的默认值与成员构造契约；输入矩阵经 facade 的 ui harness 覆盖。
 
+use zenui_behavior::kernel::ChangeDetails;
 use zenui_behavior::roving::RovingDirection;
 use zenui_runtime::Typeahead;
 
@@ -23,7 +24,8 @@ fn options_default_to_roving_with_behavior_timeout() {
 fn item_builders_keep_their_labels_and_disabled_flags() {
     let button: ToolbarItem = ToolbarButton::new("Bold", || {}).disabled(true).into();
     let icon: ToolbarItem = ToolbarIconButton::new("Close", "x", || {}).into();
-    let toggle: ToolbarItem = ToolbarToggleButton::new("Pin", false, |_: bool| {}).into();
+    let toggle: ToolbarItem =
+        ToolbarToggleButton::new("Pin", false, |_: bool, _: ChangeDetails| {}).into();
     match button {
         ToolbarItem::Button(item) => {
             assert_eq!(item.label, "Bold");

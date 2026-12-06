@@ -6,6 +6,7 @@
 //! 因此导航后不需要重建整棵分页。
 
 use std::rc::Rc;
+use zenui_behavior::kernel::{ChangeReason, ChangeSource};
 
 use zenui_runtime::{
     ElementRef, Memo, MountError, MountPlan, MountResult, Read, Signal, element_ref, memo, signal,
@@ -39,12 +40,14 @@ fn control_button(
     label: &'static str,
     children: Vec<PlanNode>,
     disabled: BoolProp,
-    activate: Rc<dyn Fn()>,
+    reason: ChangeReason,
+    activate: Rc<dyn Fn(Option<ChangeSource>, ChangeReason)>,
 ) -> MountResult<PlanNode> {
     mount_action_element(
         element_ref(),
         &stats_base(disabled),
         activate,
+        reason,
         "button",
         control_styles(),
         Vec::new(),
@@ -108,36 +111,48 @@ pub(crate) fn mount_pagination(
         "First page",
         vec![icon_node("chevron-left"), icon_node("chevron-left")],
         first_disabled.clone(),
+        ChangeReason::FirstPress,
         {
             let request = Rc::clone(&request);
-            Rc::new(move || request(1))
+            Rc::new(move |_source: Option<ChangeSource>, _reason: ChangeReason| request(1))
         },
     )?;
     let previous = control_button(
         "Previous page",
         vec![icon_node("chevron-left")],
         first_disabled,
+        ChangeReason::PreviousPress,
         {
             let request = Rc::clone(&request);
-            Rc::new(move || request(current.get().saturating_sub(1).max(1)))
+            Rc::new(
+                move |_source: Option<ChangeSource>, _reason: ChangeReason| {
+                    request(current.get().saturating_sub(1).max(1))
+                },
+            )
         },
     )?;
     let next = control_button(
         "Next page",
         vec![icon_node("chevron-right")],
         last_disabled.clone(),
+        ChangeReason::NextPress,
         {
             let request = Rc::clone(&request);
-            Rc::new(move || request((current.get() + 1).min(total)))
+            Rc::new(
+                move |_source: Option<ChangeSource>, _reason: ChangeReason| {
+                    request((current.get() + 1).min(total))
+                },
+            )
         },
     )?;
     let last = control_button(
         "Last page",
         vec![icon_node("chevron-right"), icon_node("chevron-right")],
         last_disabled,
+        ChangeReason::LastPress,
         {
             let request = Rc::clone(&request);
-            Rc::new(move || request(total))
+            Rc::new(move |_source: Option<ChangeSource>, _reason: ChangeReason| request(total))
         },
     )?;
 
@@ -210,11 +225,13 @@ fn page_slot(
             let request = Rc::clone(&request);
             let activate = {
                 let request = Rc::clone(&request);
-                Rc::new(move || {
-                    if let PageSlot::Page(page) = slot.get() {
-                        request(page);
-                    }
-                })
+                Rc::new(
+                    move |_source: Option<ChangeSource>, _reason: ChangeReason| {
+                        if let PageSlot::Page(page) = slot.get() {
+                            request(page);
+                        }
+                    },
+                )
             };
             let change = {
                 let request = Rc::clone(&request);
@@ -231,6 +248,7 @@ fn page_slot(
                 page_ref,
                 &stats_base(disabled.clone()),
                 activate,
+                ChangeReason::ItemPress,
                 "button",
                 page_styles(),
                 Vec::new(),

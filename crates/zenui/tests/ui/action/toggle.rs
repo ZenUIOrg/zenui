@@ -2,6 +2,7 @@
 
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
+use zenui::ui::behavior::kernel::ChangeDetails;
 
 use zenui::prelude::*;
 use zenui::ui::{ButtonOptions, ButtonVariant, ToggleButton, TogglePressed};
@@ -20,7 +21,7 @@ fn uncontrolled_toggle_flips_once_per_activation_and_exposes_toggle_semantics() 
                     <ToggleButton
                         label="Pin"
                         pressed={false}
-                        on_change={move |next: bool| log.borrow_mut().push(next)}
+                        on_change={move |next: bool, _: ChangeDetails| log.borrow_mut().push(next)}
                         options={ButtonOptions::default().access_key('p')}
                     />
                 }
@@ -75,7 +76,7 @@ fn ControlledToggle(proposals: Rc<RefCell<Vec<bool>>>, converge: bool) -> MountR
         <ToggleButton
             label="Pin"
             pressed={pressed}
-            on_change={move |next: bool| {
+            on_change={move |next: bool, _: ChangeDetails| {
                 proposals.borrow_mut().push(next);
                 if converge {
                     pressed.set(next);
@@ -149,7 +150,7 @@ fn a_disabled_toggle_rejects_every_activation_path() {
                     <ToggleButton
                         label="Pin"
                         pressed={true}
-                        on_change={move |_next: bool| calls.set(calls.get() + 1)}
+                        on_change={move |_next: bool, _: ChangeDetails| calls.set(calls.get() + 1)}
                         options={ButtonOptions::default()
                             .disabled(true)
                             .access_key('p')}
@@ -186,7 +187,7 @@ fn toggle_pressed_state_works_for_ghost_and_destructive_variants() {
                     <ToggleButton
                         label="Mode"
                         pressed={TogglePressed::Uncontrolled(false)}
-                        on_change={|_next: bool| {}}
+                        on_change={|_next: bool, _: ChangeDetails| {}}
                         options={ButtonOptions::default().variant(variant)}
                     />
                 }

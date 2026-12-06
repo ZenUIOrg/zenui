@@ -212,13 +212,13 @@ pub(crate) fn alert_actions(
 
     let cancel_click = {
         let controller = controller.clone();
-        move || controller.close()
+        move || controller.close_pressed()
     };
     let confirm_click = {
         let controller = controller.clone();
         move || {
             on_confirm.call();
-            controller.close();
+            controller.close_pressed();
         }
     };
 

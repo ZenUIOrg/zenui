@@ -1,6 +1,6 @@
 //! 指针悬停与完整路径激活：祖先层、已打开父项与更深子菜单的收起顺序。
 
-use zenui_behavior::kernel::Command;
+use zenui_behavior::kernel::{ChangeReason, Command};
 use zenui_behavior::menu::{MenuConfig, MenuEvent, MenuItem};
 use zenui_view::Key;
 
@@ -27,7 +27,13 @@ fn hover_over_a_submenu_item_opens_it_and_focuses_the_first_child() {
     assert_eq!(out.state.path(), &[0]);
     assert_eq!(
         out.commands,
-        vec![Command::Open("file-sub"), Command::Focus("new")]
+        vec![
+            Command::Open {
+                target: "file-sub",
+                reason: ChangeReason::TriggerHover
+            },
+            Command::Focus("new")
+        ]
     );
 }
 
@@ -42,7 +48,13 @@ fn hover_over_a_sibling_closes_the_open_submenu() {
     assert_eq!(out.state.depth(), 0);
     assert_eq!(
         out.commands,
-        vec![Command::Close("file-sub"), Command::Focus("help")]
+        vec![
+            Command::Close {
+                target: "file-sub",
+                reason: ChangeReason::SubmenuSwitch
+            },
+            Command::Focus("help")
+        ]
     );
 }
 
@@ -74,8 +86,14 @@ fn hover_over_an_ancestor_sibling_closes_nested_levels_deepest_first() {
     assert_eq!(
         out.commands,
         vec![
-            Command::Close("export-sub"),
-            Command::Close("file-sub"),
+            Command::Close {
+                target: "export-sub",
+                reason: ChangeReason::SubmenuSwitch
+            },
+            Command::Close {
+                target: "file-sub",
+                reason: ChangeReason::SubmenuSwitch
+            },
             Command::Focus("help"),
         ]
     );
@@ -118,10 +136,22 @@ fn activate_path_on_an_action_closes_deeper_levels_then_activates() {
     assert_eq!(
         out.commands,
         vec![
-            Command::Close("export-sub"),
-            Command::Close("file-sub"),
-            Command::Activate("help"),
-            Command::Close("menu"),
+            Command::Close {
+                target: "export-sub",
+                reason: ChangeReason::ItemPress
+            },
+            Command::Close {
+                target: "file-sub",
+                reason: ChangeReason::ItemPress
+            },
+            Command::Activate {
+                target: "help",
+                reason: ChangeReason::ItemPress
+            },
+            Command::Close {
+                target: "menu",
+                reason: ChangeReason::ItemPress
+            },
             Command::Focus("trigger"),
         ]
     );

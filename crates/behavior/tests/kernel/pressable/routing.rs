@@ -26,7 +26,7 @@ impl Adapter {
         let commands = self.host.dispatch(&self.key, event).into_commands();
         for command in commands {
             match command {
-                Command::Activate(_) => self.activations.set(self.activations.get() + 1),
+                Command::Activate { .. } => self.activations.set(self.activations.get() + 1),
                 other => {
                     if other.apply().is_err() {
                         self.failures.set(self.failures.get() + 1);

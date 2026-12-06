@@ -5,7 +5,7 @@
 
 use std::time::Duration;
 
-use zenui_behavior::kernel::{Behavior, Command, TimerId, Transition};
+use zenui_behavior::kernel::{Behavior, ChangeReason, Command, TimerId, Transition};
 
 /// 测试共享的命令词表；目标用可比较的静态标签代替 `ElementRef`。
 pub type TestCommand = Command<&'static str>;
@@ -47,10 +47,16 @@ impl Behavior for Panel {
     ) -> Transition<Self::State, Self::Command, Self::Event> {
         match (state, event) {
             (PanelState::Closed, PanelEvent::Toggle | PanelEvent::Open) => {
-                Transition::to(PanelState::Open).with_command(Command::Open(self.target))
+                Transition::to(PanelState::Open).with_command(Command::Open {
+                    target: self.target,
+                    reason: ChangeReason::Press,
+                })
             }
             (PanelState::Open, PanelEvent::Toggle | PanelEvent::Close) => {
-                Transition::to(PanelState::Closed).with_command(Command::Close(self.target))
+                Transition::to(PanelState::Closed).with_command(Command::Close {
+                    target: self.target,
+                    reason: ChangeReason::Press,
+                })
             }
             (PanelState::Open, PanelEvent::Open) | (PanelState::Closed, PanelEvent::Close) => {
                 Transition::stay()
@@ -96,6 +102,7 @@ impl Behavior for Pulse {
                 .with_command(Command::Select {
                     target: "pulse",
                     index: 0,
+                    reason: ChangeReason::Press,
                 }),
             (_, PulseEvent::Reset) => Transition::to(PulseState::Idle),
             (PulseState::Activated, PulseEvent::Press) => Transition::stay(),
@@ -157,6 +164,7 @@ impl Behavior for Ticker {
                 Transition::to(next).with_command(Command::Select {
                     target: label,
                     index,
+                    reason: ChangeReason::Press,
                 })
             }
         }

@@ -1,6 +1,6 @@
 //! hover card 的悬停意图：跨间隙宽限、内容保持与无抖动取消。
 
-use zenui_behavior::popup::DismissReason;
+use zenui_behavior::kernel::ChangeReason;
 use zenui_behavior::tooltip::TooltipConfig;
 
 use crate::support::{ANCHOR, CONTENT, Harness, close_command};
@@ -14,7 +14,7 @@ fn crossing_the_gap_into_content_cancels_the_close() {
     assert!(left.commands().is_empty());
     assert_eq!(
         tooltip.state().pending_close_reason(),
-        Some(DismissReason::PointerLeave)
+        Some(ChangeReason::TriggerHover)
     );
     assert_eq!(tooltip.timer_count(), 1);
 
@@ -48,7 +48,7 @@ fn leaving_the_content_starts_a_fresh_close_grace() {
     assert!(left.commands().is_empty());
     assert_eq!(
         tooltip.state().pending_close_reason(),
-        Some(DismissReason::PointerLeave)
+        Some(ChangeReason::TriggerHover)
     );
 
     tooltip.advance(149);
@@ -57,8 +57,11 @@ fn leaving_the_content_starts_a_fresh_close_grace() {
     tooltip.advance(1);
     let closed = tooltip.poll();
     assert_eq!(closed.fired(), 1);
-    assert_eq!(closed.commands(), &[close_command(CONTENT)]);
-    assert_eq!(tooltip.last_close(), Some(DismissReason::PointerLeave));
+    assert_eq!(
+        closed.commands(),
+        &[close_command(CONTENT, ChangeReason::TriggerHover)]
+    );
+    assert_eq!(tooltip.last_close(), Some(ChangeReason::TriggerHover));
 }
 
 #[test]
@@ -107,7 +110,7 @@ fn non_interactive_content_events_are_ignored() {
     tooltip.leave_anchor();
     assert_eq!(
         tooltip.state().pending_close_reason(),
-        Some(DismissReason::PointerLeave)
+        Some(ChangeReason::TriggerHover)
     );
     let entered = tooltip.enter_content();
     assert!(
@@ -117,8 +120,11 @@ fn non_interactive_content_events_are_ignored() {
 
     tooltip.advance(200);
     let closed = tooltip.poll();
-    assert_eq!(closed.commands(), &[close_command(CONTENT)]);
-    assert_eq!(tooltip.last_close(), Some(DismissReason::PointerLeave));
+    assert_eq!(
+        closed.commands(),
+        &[close_command(CONTENT, ChangeReason::TriggerHover)]
+    );
+    assert_eq!(tooltip.last_close(), Some(ChangeReason::TriggerHover));
 }
 
 #[test]
@@ -154,7 +160,7 @@ fn the_close_grace_is_idempotent_for_repeated_leaves() {
     assert!(!repeated.state_changed());
     assert_eq!(
         tooltip.state().pending_close_reason(),
-        Some(DismissReason::PointerLeave)
+        Some(ChangeReason::TriggerHover)
     );
     assert_eq!(tooltip.timer_count(), 1);
 

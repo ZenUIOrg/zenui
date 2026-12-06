@@ -9,14 +9,13 @@ use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::rc::{Rc, Weak};
 
-use zenui_behavior::kernel::{BehaviorHost, BehaviorKey, Command, RuntimeClock};
+use zenui_behavior::kernel::{BehaviorHost, BehaviorKey, ChangeReason, Command, RuntimeClock};
 use zenui_behavior::menu::{
     MenuBehavior, MenuConfig, MenuEvent, MenuItem as BehaviorMenuItem, MenuOwnership, MenuState,
     RadioGroup,
 };
 use zenui_behavior::popup::{
-    DismissReason, FocusRestore, PopupChange, PopupConfig, PopupEvent, PopupId, PopupStack,
-    PopupUpdate,
+    FocusRestore, PopupChange, PopupConfig, PopupEvent, PopupId, PopupStack, PopupUpdate,
 };
 use zenui_behavior::roving::RovingDirection;
 use zenui_runtime::{
@@ -415,12 +414,12 @@ impl MenuHandle {
 
     /// 程序化打开；受控打开值仍以父级 signal 为准。
     pub fn open(&self) {
-        self.with(|inner| inner.request_open(true));
+        self.with(|inner| inner.request_open(true, ChangeReason::Imperative));
     }
 
     /// 程序化关闭；受控打开值仍以父级 signal 为准。
     pub fn close(&self) {
-        self.with(|inner| inner.request_open(false));
+        self.with(|inner| inner.request_open(false, ChangeReason::Imperative));
     }
 
     /// 根菜单是否已提交为打开。
@@ -631,7 +630,7 @@ pub(crate) fn mount_dropdown(
     if initial_open {
         // 初始打开是挂载声明而不是用户意图；受控弹层在初始状态没有失效
         // 记忆，一次同步即可建立根层。
-        inner.sync_menu_open(true);
+        inner.sync_menu_open(true, ChangeReason::Imperative);
     }
     if let Some(signal) = inner.open.controlled() {
         let weak = Rc::downgrade(&inner);
@@ -738,11 +737,15 @@ impl MenuInner {
                         let _ = slot.element.focus();
                     }
                 }
-                Command::Activate(target) => self.activated(target),
-                Command::Close(target) if target == ROOT => self.request_open(false),
+                Command::Activate { target, .. } => self.activated(target),
+                // 根关闭命令带着引起它的那次输入的原因（项激活、Escape、
+                // 父层关闭）；这里不能把它换成程序化原因。
+                Command::Close { target, reason } if target == ROOT => {
+                    self.request_open(false, reason)
+                }
                 // 子菜单 overlay 的开关由已提交的路径驱动；根 Open 意图由
                 // request_open 直接提交，二者都不需要第二套命令处理。
-                Command::Open(_) | Command::Close(_) => {}
+                Command::Open { .. } | Command::Close { .. } => {}
                 _ => {}
             }
         }
@@ -753,11 +756,11 @@ impl MenuInner {
             return;
         };
         let desired = signal.get();
-        self.sync_menu_open(desired);
+        self.sync_menu_open(desired, ChangeReason::Imperative);
     }
 
     fn observed_source(&self, open: bool) {
-        self.sync_menu_open(open);
+        self.sync_menu_open(open, ChangeReason::Imperative);
     }
 
     fn request_observation(&self) {
@@ -769,8 +772,8 @@ impl MenuInner {
     }
 
     /// 用根弹层的有效状态收敛菜单行为；返回最终打开值。
-    fn sync_menu_open(&self, desired: bool) -> bool {
-        let effective = self.sync_popup(desired);
+    fn sync_menu_open(&self, desired: bool, reason: ChangeReason) -> bool {
+        let effective = self.sync_popup(desired, reason);
         if effective != self.is_open() {
             self.apply_menu_open(effective);
         }
@@ -789,7 +792,7 @@ impl MenuInner {
     }
 
     /// 提交或提案一次打开值；受控模式先通知父级再按 signal 收敛。
-    pub(crate) fn request_open(&self, open: bool) {
+    pub(crate) fn request_open(&self, open: bool, reason: ChangeReason) {
         if let Some(handler) = &self.on_open_change {
             handler.call(open);
         }
@@ -806,7 +809,7 @@ impl MenuInner {
             Some(signal) => signal.get(),
             None => open,
         };
-        self.sync_menu_open(desired);
+        self.sync_menu_open(desired, reason);
         if controlled {
             self.request_observation();
         }
@@ -824,14 +827,15 @@ impl MenuInner {
 
     /// 同步根弹层并返回它的有效打开值；窗口框架/裸菜单没有弹层时直接取
     /// 期望值。
-    fn sync_popup(&self, open: bool) -> bool {
+    fn sync_popup(&self, open: bool, reason: ChangeReason) -> bool {
         let Some(popup) = &self.popup else {
             return open;
         };
-        let update = popup
-            .stack
-            .borrow_mut()
-            .apply(PopupEvent::SyncOpen { id: popup.id, open });
+        let update = popup.stack.borrow_mut().apply(PopupEvent::SyncOpen {
+            id: popup.id,
+            open,
+            reason,
+        });
         self.apply_popup(update, false);
         popup.stack.borrow().is_open(popup.id)
     }
@@ -850,7 +854,7 @@ impl MenuInner {
         if self.popup.is_some() {
             self.dismiss(PopupEvent::WindowHidden);
         } else {
-            self.collapse_submenus();
+            self.collapse_submenus(ChangeReason::WindowHidden);
         }
     }
 
@@ -858,13 +862,16 @@ impl MenuInner {
         if self.popup.is_some() {
             self.dismiss(PopupEvent::WindowClosed);
         } else {
-            self.collapse_submenus();
+            self.collapse_submenus(ChangeReason::WindowClosed);
         }
     }
 
-    fn collapse_submenus(&self) {
+    fn collapse_submenus(&self, reason: ChangeReason) {
         if !self.snapshot.borrow().path.is_empty() {
-            self.dispatch_raw(MenuEvent::CloseSubmenuPath { path: Vec::new() });
+            self.dispatch_raw(MenuEvent::CloseSubmenuPath {
+                path: Vec::new(),
+                reason,
+            });
         }
     }
 
@@ -889,14 +896,20 @@ impl MenuInner {
         }
         let path = self.slots.get(id).map(|slot| slot.path.clone());
         if let Some(path) = path {
-            self.dispatch_raw(MenuEvent::CloseSubmenuPath { path });
+            self.dispatch_raw(MenuEvent::CloseSubmenuPath {
+                path,
+                reason: ChangeReason::AnchorHidden,
+            });
         }
     }
 
     pub(crate) fn submenu_anchor_lost(&self, id: MenuId) {
         let path = self.slots.get(id).map(|slot| slot.path.clone());
         if let Some(path) = path {
-            self.dispatch_raw(MenuEvent::CloseSubmenuPath { path });
+            self.dispatch_raw(MenuEvent::CloseSubmenuPath {
+                path,
+                reason: ChangeReason::AnchorLost,
+            });
         }
     }
 
@@ -915,6 +928,8 @@ impl MenuInner {
     }
 
     fn apply_popup(&self, update: PopupUpdate<ElementRef>, dismissals: bool) {
+        #[cfg(test)]
+        crate::test_seam::record(&update);
         let (commands, changes) = update.into_parts();
         for command in commands {
             if let Command::Focus(target) = command {
@@ -932,18 +947,18 @@ impl MenuInner {
     }
 
     /// 弹层栈提交了一次我们没有主动发起的关闭。
-    fn popup_closed(&self, reason: DismissReason) {
-        if reason == DismissReason::Explicit {
-            // request_open 已经同步菜单状态与回调。
+    fn popup_closed(&self, reason: ChangeReason) {
+        if reason == ChangeReason::Imperative {
+            // 程序化关闭由 request_open 发起，它已经同步菜单状态与回调。
             return;
         }
         let lifecycle = matches!(
             reason,
-            DismissReason::TriggerUnmounted
-                | DismissReason::WindowClosed
-                | DismissReason::WindowHidden
-                | DismissReason::AnchorLost
-                | DismissReason::AnchorHidden
+            ChangeReason::TriggerUnmounted
+                | ChangeReason::WindowClosed
+                | ChangeReason::WindowHidden
+                | ChangeReason::AnchorLost
+                | ChangeReason::AnchorHidden
         );
         if let Some(handler) = &self.on_open_change {
             handler.call(false);
@@ -957,7 +972,7 @@ impl MenuInner {
         } else {
             // 受控父级拒绝关闭：同一 gesture 内重新提交打开，并把焦点带回
             // 活动项；弹层的 Escape 还焦点命令已经执行。
-            self.sync_popup(true);
+            self.sync_popup(true, ChangeReason::Imperative);
             self.apply_menu_open(true);
             self.focus_active();
         }
@@ -975,8 +990,8 @@ impl MenuInner {
         }
     }
 
-    pub(crate) fn toggle(&self) {
-        self.request_open(!self.is_open());
+    pub(crate) fn toggle(&self, reason: ChangeReason) {
+        self.request_open(!self.is_open(), reason);
     }
 
     fn escape_root(&self) {
@@ -1057,7 +1072,7 @@ impl MenuInner {
                     return;
                 }
                 let arrow_up = event.key() == Key::ArrowUp;
-                self.request_open(true);
+                self.request_open(true, ChangeReason::TriggerPress);
                 if arrow_up {
                     self.dispatch_raw(MenuEvent::Key(Key::End));
                 }
@@ -1252,7 +1267,7 @@ impl MenuInner {
 
     pub(crate) fn on_trigger_click(&self, event: &mut ClickEvent) {
         event.consume();
-        self.toggle();
+        self.toggle(ChangeReason::TriggerPress);
     }
 }
 

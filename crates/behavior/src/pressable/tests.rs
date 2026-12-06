@@ -1,6 +1,7 @@
 //! 可按下行为的状态 × 事件矩阵；行为层集成用例在
 //! `tests/kernel/pressable/`（随 kernel harness 编译）。
 
+use crate::kernel::ChangeReason;
 use zenui_view::Key;
 
 use super::{ActivationKey, ActivationMode, PressPhase, Pressable, PressableEvent, PressableState};
@@ -150,9 +151,58 @@ fn click_and_tap_activate_exactly_once() {
     let behavior = behavior();
     for event in [PressableEvent::Click, PressableEvent::Tap] {
         let transition = behavior.transition(&behavior.initial(), event);
-        assert_eq!(transition.commands(), &[Command::Activate(TARGET)]);
+        assert_eq!(
+            transition.commands(),
+            &[Command::Activate {
+                target: TARGET,
+                reason: ChangeReason::Press,
+            }]
+        );
         // 激活不改变普通动作按钮的持久状态。
         assert!(transition.next_state().is_none());
+    }
+}
+
+#[test]
+fn a_configured_activation_reason_reaches_both_activation_paths() {
+    // 适配器按控件角色声明激活原因（分页的方向控件、集合成员等）；行为不
+    // 猜测，也不把它换回默认的 `Press`。
+    for reason in [
+        ChangeReason::PreviousPress,
+        ChangeReason::NextPress,
+        ChangeReason::FirstPress,
+        ChangeReason::LastPress,
+        ChangeReason::ItemPress,
+    ] {
+        let behavior = behavior().activation_reason(reason);
+        let expected = [Command::Activate {
+            target: TARGET,
+            reason,
+        }];
+        for event in [
+            PressableEvent::Click,
+            PressableEvent::Tap,
+            key(ActivationKey::Enter, false),
+            key(ActivationKey::Space, false),
+        ] {
+            let transition = behavior.transition(&behavior.initial(), event);
+            assert_eq!(transition.commands(), &expected, "{reason:?} via {event:?}");
+        }
+    }
+}
+
+#[test]
+fn the_default_activation_reason_is_press() {
+    let behavior = behavior();
+    for event in [PressableEvent::Click, key(ActivationKey::Enter, false)] {
+        let transition = behavior.transition(&behavior.initial(), event);
+        assert_eq!(
+            transition.commands(),
+            &[Command::Activate {
+                target: TARGET,
+                reason: ChangeReason::Press,
+            }]
+        );
     }
 }
 
@@ -177,7 +227,13 @@ fn a_click_after_a_lost_up_still_activates_once() {
     let transition = behavior.transition(&pressed(9), PressableEvent::Click);
     assert_eq!(
         transition.commands(),
-        &[Command::ReleasePointer(TARGET), Command::Activate(TARGET),]
+        &[
+            Command::ReleasePointer(TARGET),
+            Command::Activate {
+                target: TARGET,
+                reason: ChangeReason::Press,
+            },
+        ]
     );
     assert!(
         transition
@@ -190,7 +246,13 @@ fn a_click_after_a_lost_up_still_activates_once() {
 fn keyboard_activation_ignores_repeats() {
     let behavior = behavior();
     let first = behavior.transition(&behavior.initial(), key(ActivationKey::Enter, false));
-    assert_eq!(first.commands(), &[Command::Activate(TARGET)]);
+    assert_eq!(
+        first.commands(),
+        &[Command::Activate {
+            target: TARGET,
+            reason: ChangeReason::Press,
+        }]
+    );
 
     for activation in [ActivationKey::Enter, ActivationKey::Space] {
         let repeat = behavior.transition(&behavior.initial(), key(activation, true));
@@ -237,7 +299,10 @@ fn disabling_mid_press_ends_the_press_and_releases_capture() {
         behavior
             .transition(&enabled, PressableEvent::Click)
             .commands(),
-        &[Command::Activate(TARGET)]
+        &[Command::Activate {
+            target: TARGET,
+            reason: ChangeReason::Press,
+        }]
     );
 }
 
@@ -266,7 +331,13 @@ fn toggle_semantics_flip_the_pressed_value() {
             .next_state()
             .is_some_and(|state| !state.aria_pressed())
     );
-    assert_eq!(toggled.commands(), &[Command::Activate(TARGET)]);
+    assert_eq!(
+        toggled.commands(),
+        &[Command::Activate {
+            target: TARGET,
+            reason: ChangeReason::Press,
+        }]
+    );
 }
 
 #[test]

@@ -24,7 +24,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 use zenui_behavior::drag::{
     DragAxis, DragEvent, SliderBehavior, SliderEvent, TrackGeometry, ValueRange,
 };
-use zenui_behavior::kernel::{BehaviorHost, BehaviorKey, Command, HostClock};
+use zenui_behavior::kernel::{BehaviorHost, BehaviorKey, ChangeReason, Command, HostClock};
 use zenui_behavior::popup::{FocusRestore, PopupConfig, PopupEvent, PopupStack, PopupUpdate};
 use zenui_macro::{component, view};
 use zenui_runtime::prelude::*;
@@ -119,8 +119,12 @@ fn apply_popup(
 ) {
     for command in update.into_commands() {
         match command {
-            Command::Open("panel") => open.set(true),
-            Command::Close("panel") => open.set(false),
+            Command::Open {
+                target: "panel", ..
+            } => open.set(true),
+            Command::Close {
+                target: "panel", ..
+            } => open.set(false),
             Command::Focus("panel") => {
                 let _ = panel.focus();
             }
@@ -165,9 +169,15 @@ fn PopupProbe() -> MountResult<MountPlan> {
                 aria:label="Open popup"
                 on:click={move || {
                     let update = if open.get() {
-                        click_behavior.borrow_mut().apply(PopupEvent::RequestClose { id })
+                        click_behavior.borrow_mut().apply(PopupEvent::RequestClose {
+                            id,
+                            reason: ChangeReason::TriggerPress,
+                        })
                     } else {
-                        click_behavior.borrow_mut().apply(PopupEvent::RequestOpen { id })
+                        click_behavior.borrow_mut().apply(PopupEvent::RequestOpen {
+                            id,
+                            reason: ChangeReason::TriggerPress,
+                        })
                     };
                     apply_popup(update, open, panel, trigger);
                 }}

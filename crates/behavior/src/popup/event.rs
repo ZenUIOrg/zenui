@@ -1,80 +1,178 @@
 //! popup 事件、关闭原因与观察到的状态变化。
 
+use crate::kernel::ChangeReason;
+
 use super::config::PopupId;
 
-/// 一次关闭的原因。
+/// 关闭原因的收敛优先级；数值越大越强。
 ///
-/// 原因互斥：一次关闭只记录一个值。受控模式下多个关闭提案按
-/// [`DismissReason::priority`] 收敛，最终同步关闭时报告最强的一个；非受控
-/// 模式下先到的事件提交关闭，之后的关闭原因不再改写已经记录的值。
-#[non_exhaustive]
-#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
-pub enum DismissReason {
-    /// 指针按在 overlay 之外（backdrop、dismiss layer 或页面）。
-    OutsidePress,
-    /// Escape。
-    Escape,
-    /// 焦点移出了该项的 overlay 子树。
-    FocusLost,
-    /// 指针离开了悬停锚点。
-    ///
-    /// 弹层栈自身不会产生该原因；tooltip 与 hover card 的悬停生命周期经
-    /// [`PopupEvent::RequestDismiss`] 提交它。指针离开是用户输入，但弱于
-    /// 外点：外点同时移动焦点，关闭原因仍应记录外点。
-    PointerLeave,
-    /// 锚点滚出 viewport；来自已提交场景的 `anchor_visible() == false`。
-    AnchorHidden,
-    /// 锚点身份失效：关系不再发布或目标元素已卸载。
-    AnchorLost,
-    /// 窗口隐藏。
-    WindowHidden,
-    /// 窗口关闭。
-    WindowClosed,
-    /// trigger 卸载。
-    TriggerUnmounted,
-    /// 显式关闭：程序化请求或受控 `open` 提交为 `false` 且没有更强的提案。
-    Explicit,
-    /// 自动消失：toast 队列的计时器到期。
-    ///
-    /// 弹层栈自身不会产生该原因；它与 toast 共享同一关闭词表与单次 `Close`
-    /// 语义，但不参与弹层受控模式的提案收敛。
-    Timeout,
-    /// 可见名额驱逐：toast 队列用更强的新条目替换最弱的可见项。
-    ///
-    /// 弹层栈自身不会产生该原因；它不参与受控模式的提案收敛。
-    Overflow,
+/// 受控模式下同一项可能收到多个关闭提案，栈保留最强的一个并在最终关闭时
+/// 报告它。结构性与几何原因强于用户输入，用户输入强于焦点离开这类副产物：
+/// 外点会移动焦点，关闭原因仍应是外点。指针离开锚点弱于外点但强于焦点
+/// 离开。数值不承诺跨版本稳定。
+///
+/// 没有单独列出的原因按显式关闭处理：它们要么是控制器调用，要么这次输入
+/// 本身就是关闭的决定。
+pub(crate) const fn close_priority(reason: ChangeReason) -> u8 {
+    match reason {
+        ChangeReason::ClosePress | ChangeReason::Imperative => 10,
+        ChangeReason::TriggerUnmounted => 9,
+        ChangeReason::ParentClose | ChangeReason::WindowClosed => 8,
+        ChangeReason::WindowHidden => 7,
+        ChangeReason::AnchorLost => 6,
+        ChangeReason::AnchorHidden => 5,
+        ChangeReason::EscapeKey | ChangeReason::Back | ChangeReason::Swipe => 4,
+        ChangeReason::OutsidePress => 3,
+        ChangeReason::TriggerHover => 2,
+        ChangeReason::FocusOut | ChangeReason::WindowBlur => 1,
+        ChangeReason::Timeout | ChangeReason::Overflow => 0,
+        _ => 10,
+    }
 }
 
-impl DismissReason {
-    /// 原因优先级；数值越大越强。
-    ///
-    /// 受控模式下同一项可能收到多个提案，模型保留最强的一个并在最终关闭时
-    /// 报告它。结构性与几何原因强于用户输入，用户输入强于焦点离开这类副
-    /// 产物：外点会移动焦点，关闭原因仍应是外点。指针离开锚点弱于外点但强于
-    /// 焦点离开。`Timeout`/`Overflow` 只由 toast 队列产生，在弹层受控收敛中
-    /// 没有提案可竞争，取值 0。数值不承诺跨版本稳定。
-    pub const fn priority(self) -> u8 {
-        match self {
-            Self::Explicit => 10,
-            Self::TriggerUnmounted => 9,
-            Self::WindowClosed => 8,
-            Self::WindowHidden => 7,
-            Self::AnchorLost => 6,
-            Self::AnchorHidden => 5,
-            Self::Escape => 4,
-            Self::OutsidePress => 3,
-            Self::PointerLeave => 2,
-            Self::FocusLost => 1,
-            Self::Timeout | Self::Overflow => 0,
+/// 关闭原因是否触发 `FocusRestore::Trigger`。
+///
+/// 焦点已经有新归属的原因不恢复：外点、指针离开、焦点离开与窗口失焦已经
+/// 移动了焦点，锚点、窗口与 trigger 原因下恢复目标不可达或已被清除，级联
+/// 关闭由父层接管焦点，自动消失与驱逐没有可恢复的交互。`Back` 与 `Swipe`
+/// 与 Escape 同级：它们是用户有意做出的关闭，焦点还给 trigger。
+pub(crate) const fn close_restores_focus(reason: ChangeReason) -> bool {
+    !matches!(
+        reason,
+        ChangeReason::OutsidePress
+            | ChangeReason::TriggerHover
+            | ChangeReason::FocusOut
+            | ChangeReason::WindowBlur
+            | ChangeReason::AnchorHidden
+            | ChangeReason::AnchorLost
+            | ChangeReason::WindowHidden
+            | ChangeReason::WindowClosed
+            | ChangeReason::TriggerUnmounted
+            | ChangeReason::ParentClose
+            | ChangeReason::Timeout
+            | ChangeReason::Overflow
+    )
+}
+
+/// 强制关闭的支撑性原因；受控项因此记录旧期望失效。
+pub(crate) const fn close_is_lifecycle(reason: ChangeReason) -> bool {
+    matches!(
+        reason,
+        ChangeReason::TriggerUnmounted
+            | ChangeReason::WindowClosed
+            | ChangeReason::WindowHidden
+            | ChangeReason::AnchorLost
+            | ChangeReason::AnchorHidden
+            | ChangeReason::ParentClose
+    )
+}
+
+#[cfg(test)]
+mod policy_tests {
+    use super::*;
+
+    /// 文档承诺的强弱顺序；相邻两项必须严格递增。`ParentClose` 与
+    /// `WindowClosed` 同级，不在这条严格序列里。
+    const ORDERED: [ChangeReason; 10] = [
+        ChangeReason::FocusOut,
+        ChangeReason::TriggerHover,
+        ChangeReason::OutsidePress,
+        ChangeReason::EscapeKey,
+        ChangeReason::AnchorHidden,
+        ChangeReason::AnchorLost,
+        ChangeReason::WindowHidden,
+        ChangeReason::WindowClosed,
+        ChangeReason::TriggerUnmounted,
+        ChangeReason::ClosePress,
+    ];
+
+    /// 同级的原因；它们在收敛时互不覆盖。
+    #[test]
+    fn the_documented_ties_hold() {
+        assert_eq!(
+            close_priority(ChangeReason::WindowBlur),
+            close_priority(ChangeReason::FocusOut),
+            "window blur is a focus side effect"
+        );
+        for reason in [ChangeReason::Back, ChangeReason::Swipe] {
+            assert_eq!(
+                close_priority(reason),
+                close_priority(ChangeReason::EscapeKey),
+                "{reason:?} is a purposeful dismissal"
+            );
+        }
+        assert_eq!(
+            close_priority(ChangeReason::ParentClose),
+            close_priority(ChangeReason::WindowClosed)
+        );
+    }
+
+    #[test]
+    fn the_documented_priority_order_is_strictly_increasing() {
+        for pair in ORDERED.windows(2) {
+            assert!(
+                close_priority(pair[1]) > close_priority(pair[0]),
+                "{:?} must outrank {:?}",
+                pair[1],
+                pair[0]
+            );
         }
     }
 
-    /// 关闭原因是否触发 `FocusRestore::Trigger`。
-    ///
-    /// 只有 Escape 与显式关闭恢复：外点、指针离开与焦点离开已经让焦点有了
-    /// 新的归属，锚点、窗口与 trigger 原因下恢复目标不可达或已被清除。
-    pub(crate) const fn restores_focus(self) -> bool {
-        matches!(self, Self::Explicit | Self::Escape)
+    #[test]
+    fn only_reasons_with_a_new_focus_owner_skip_the_restore() {
+        assert!(close_restores_focus(ChangeReason::ClosePress));
+        assert!(close_restores_focus(ChangeReason::Imperative));
+        assert!(close_restores_focus(ChangeReason::EscapeKey));
+        assert!(close_restores_focus(ChangeReason::Back));
+        assert!(close_restores_focus(ChangeReason::Swipe));
+        assert!(!close_restores_focus(ChangeReason::OutsidePress));
+        assert!(!close_restores_focus(ChangeReason::WindowBlur));
+        assert!(!close_restores_focus(ChangeReason::ParentClose));
+        assert!(!close_restores_focus(ChangeReason::Timeout));
+    }
+
+    /// 参考实现的 dismissal 集合是 `escape-key`、`outside-press`、`focus-out`、
+    /// `window-blur`、`back`、`swipe`；它们都不是显式关闭，也不该把焦点还给
+    /// trigger——`back` 与 `swipe` 除外，它们是用户有意做出的关闭。
+    #[test]
+    fn no_dismissal_reason_falls_into_the_explicit_catch_all() {
+        for reason in ChangeReason::ALL {
+            if !reason.is_dismissal() {
+                continue;
+            }
+            assert!(
+                close_priority(reason) < 10,
+                "{reason:?} is a dismissal and must not take explicit priority"
+            );
+            assert_eq!(
+                close_restores_focus(reason),
+                matches!(
+                    reason,
+                    ChangeReason::EscapeKey | ChangeReason::Back | ChangeReason::Swipe
+                ),
+                "{reason:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn lifecycle_reasons_are_exactly_the_forced_ones() {
+        for reason in ORDERED {
+            assert_eq!(
+                close_is_lifecycle(reason),
+                matches!(
+                    reason,
+                    ChangeReason::AnchorHidden
+                        | ChangeReason::AnchorLost
+                        | ChangeReason::WindowHidden
+                        | ChangeReason::WindowClosed
+                        | ChangeReason::ParentClose
+                        | ChangeReason::TriggerUnmounted
+                ),
+                "{reason:?}"
+            );
+        }
     }
 }
 
@@ -89,24 +187,28 @@ pub enum PopupEvent {
     RequestOpen {
         /// 目标项。
         id: PopupId,
+        /// 这次打开的原因；行为不知道是 trigger 按下、悬停还是焦点到达。
+        reason: ChangeReason,
     },
-    /// 显式关闭请求；原因记为 [`DismissReason::Explicit`]。
+    /// 关闭请求；收敛按提交的原因进行，没有更强的提案时由它自己决定。
     RequestClose {
         /// 目标项。
         id: PopupId,
+        /// 这次关闭的原因：Close 部件按下、程序化请求或控制器调用。
+        reason: ChangeReason,
     },
     /// 行为拥有的关闭请求，携带明确的关闭原因。
     ///
-    /// tooltip 的指针离开用 [`DismissReason::PointerLeave`] 走这条路径；它
+    /// tooltip 的指针离开用 [`ChangeReason::TriggerHover`] 走这条路径；它
     /// 与 [`PopupEvent::RequestClose`] 共享阶段、ownership 与单次 `Close`
-    /// 语义，只是不改写原因。受控模式下它与其他用户原因一样只提案，并按
-    /// [`DismissReason::priority`] 收敛。`Timeout`/`Overflow` 只属于 toast
-    /// 队列，弹层栈不产生它们，但不会拒绝携带它们的请求。
+    /// 语义。受控模式下它与其他用户原因一样只提案，并按收敛优先级裁决。
+    /// `Timeout`/`Overflow` 只属于 toast 队列，弹层栈不产生它们，但不会
+    /// 拒绝携带它们的请求。
     RequestDismiss {
         /// 目标项。
         id: PopupId,
-        /// 关闭原因。
-        reason: DismissReason,
+        /// 关闭原因；与公开的关闭原因同一套词表。
+        reason: ChangeReason,
     },
     /// 父级同步最终的打开值。
     ///
@@ -118,6 +220,8 @@ pub enum PopupEvent {
         id: PopupId,
         /// 最终的打开值。
         open: bool,
+        /// 这次同步的原因；没有先前的提案时它就是这次变化的原因。
+        reason: ChangeReason,
     },
     /// 记录一次新的显式打开意图，不立即打开。
     ///
@@ -139,6 +243,8 @@ pub enum PopupEvent {
         id: PopupId,
         /// 观察到的期望值。
         open: bool,
+        /// 这次同步的原因；没有先前的提案时它就是这次变化的原因。
+        reason: ChangeReason,
     },
     /// 同步禁用状态；只影响之后的 `RequestOpen`，不关闭已经打开的项。
     SetDisabled {
@@ -201,6 +307,14 @@ pub enum PopupEvent {
         /// 目标项。
         id: PopupId,
     },
+    /// 父层关闭；无条件关闭目标项（包括受控项），不恢复焦点。
+    ///
+    /// 父项消失后子项不再有可用的父层；子项的原因是「父层关闭」，不是
+    /// 父项那次输入的原因。
+    ParentClose {
+        /// 目标项。
+        id: PopupId,
+    },
     /// 进入动画完成；`Opening` → `Open`。其他阶段忽略。
     EnterFinished {
         /// 目标项。
@@ -222,6 +336,9 @@ pub enum PopupEvent {
 /// 变化按发生顺序排列；关闭子项时子项的变化先于父项。适配器用
 /// `Closed { reason }` 驱动 `on_close` 回调、`DismissRequested` 请求父级
 /// 关闭受控项、`OpenRequested` 请求父级打开受控项。
+///
+/// 两个关闭变化的原因都是 [`ChangeReason`]：公开的关闭原因只有一套词表，
+/// 关闭的收敛策略由 `close_priority` 从原因派生，栈内没有第二套词表。
 #[non_exhaustive]
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum PopupChange {
@@ -237,8 +354,8 @@ pub enum PopupChange {
     Closed {
         /// 目标项。
         id: PopupId,
-        /// 唯一关闭原因。
-        reason: DismissReason,
+        /// 唯一关闭原因；与同一次 `Close` 命令携带的原因相同。
+        reason: ChangeReason,
     },
     /// 受控项请求打开；父级应把 `open` 置为 `true` 并调用 `SetOpen`。
     OpenRequested {
@@ -249,7 +366,7 @@ pub enum PopupChange {
     DismissRequested {
         /// 目标项。
         id: PopupId,
-        /// 当前最强提案原因；后续更强提案会再发一条。
-        reason: DismissReason,
+        /// 当前最强提案的原因；后续更强提案会再发一条。
+        reason: ChangeReason,
     },
 }

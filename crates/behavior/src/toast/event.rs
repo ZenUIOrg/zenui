@@ -2,7 +2,7 @@
 
 use std::time::Duration;
 
-use crate::popup::DismissReason;
+use crate::kernel::ChangeReason;
 
 use super::config::{ToastConfig, ToastId};
 
@@ -29,9 +29,12 @@ pub enum ToastEvent<T> {
     },
     /// 显式关闭。
     ///
-    /// 可见条目发一次 `Close` 并记录 [`DismissReason::Explicit`]；排队中的
-    /// 条目从未显示过，直接移除且不产生命令。
+    /// 可见条目发一次 `Close` 并记录这次关闭的原因；排队中的条目从未显示过，
+    /// 直接移除且不产生命令。
     Close {
+        /// 这次关闭的原因；内置关闭按钮是 `ClosePress`，程序化 dismiss 是
+        /// `Imperative`。
+        reason: crate::kernel::ChangeReason,
         /// 目标条目。
         id: ToastId,
         /// 事件发生时的注入时钟读数，用于晋升下一条待显示 toast。
@@ -74,7 +77,7 @@ pub enum ToastEvent<T> {
     },
     /// 窗口隐藏：关闭全部可见 toast，丢弃排队项并取消计时器。
     WindowHidden,
-    /// 窗口关闭：与隐藏相同，但关闭原因是 [`DismissReason::WindowClosed`]。
+    /// 窗口关闭：与隐藏相同，但关闭原因是 [`ChangeReason::WindowClosed`]。
     WindowClosed,
 }
 
@@ -85,11 +88,11 @@ pub enum ToastEvent<T> {
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct ToastClose {
     id: ToastId,
-    reason: DismissReason,
+    reason: ChangeReason,
 }
 
 impl ToastClose {
-    pub(crate) const fn new(id: ToastId, reason: DismissReason) -> Self {
+    pub(crate) const fn new(id: ToastId, reason: ChangeReason) -> Self {
         Self { id, reason }
     }
 
@@ -98,8 +101,8 @@ impl ToastClose {
         self.id
     }
 
-    /// 关闭原因。
-    pub const fn reason(self) -> DismissReason {
+    /// 关闭原因；与同一次 `Close` 命令携带的原因相同。
+    pub const fn reason(self) -> ChangeReason {
         self.reason
     }
 }

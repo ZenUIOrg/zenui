@@ -1,6 +1,6 @@
 //! 锚点与交互内容的焦点生命周期。
 
-use zenui_behavior::popup::DismissReason;
+use zenui_behavior::kernel::ChangeReason;
 use zenui_behavior::tooltip::TooltipConfig;
 
 use crate::support::{ANCHOR, CONTENT, Harness, close_command, open};
@@ -18,7 +18,7 @@ fn focus_opens_after_the_delay_without_stealing_focus() {
     assert_eq!(opened.fired(), 1);
     assert_eq!(
         opened.commands(),
-        &[open(CONTENT)],
+        &[open(CONTENT, ChangeReason::TriggerFocus)],
         "opening emits only the popup open command, never Focus"
     );
     assert!(tooltip.state().is_open());
@@ -62,8 +62,11 @@ fn focus_loss_without_another_source_closes_with_focus_lost() {
     assert!(tooltip.state().is_open(), "focus keeps it open");
 
     let blurred = tooltip.blur_anchor();
-    assert_eq!(blurred.commands(), &[close_command(CONTENT)]);
-    assert_eq!(tooltip.last_close(), Some(DismissReason::FocusLost));
+    assert_eq!(
+        blurred.commands(),
+        &[close_command(CONTENT, ChangeReason::FocusOut)]
+    );
+    assert_eq!(tooltip.last_close(), Some(ChangeReason::FocusOut));
     assert_eq!(
         tooltip.state().phase(),
         zenui_behavior::popup::PopupPhase::Closed
@@ -110,12 +113,15 @@ fn content_focus_keeps_a_hover_card_open_and_blur_closes_it() {
     assert!(blurred.commands().is_empty());
     assert_eq!(
         tooltip.state().pending_close_reason(),
-        Some(DismissReason::FocusLost)
+        Some(ChangeReason::FocusOut)
     );
     tooltip.advance(150);
     let closed = tooltip.poll();
-    assert_eq!(closed.commands(), &[close_command(CONTENT)]);
-    assert_eq!(tooltip.last_close(), Some(DismissReason::FocusLost));
+    assert_eq!(
+        closed.commands(),
+        &[close_command(CONTENT, ChangeReason::FocusOut)]
+    );
+    assert_eq!(tooltip.last_close(), Some(ChangeReason::FocusOut));
 }
 
 #[test]
@@ -129,7 +135,7 @@ fn focus_transfer_into_the_card_cancels_the_focus_loss_grace() {
     assert!(blurred.commands().is_empty());
     assert_eq!(
         tooltip.state().pending_close_reason(),
-        Some(DismissReason::FocusLost)
+        Some(ChangeReason::FocusOut)
     );
 
     tooltip.advance(100);

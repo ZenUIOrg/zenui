@@ -8,6 +8,7 @@
 use std::cell::RefCell;
 use std::rc::Rc;
 
+use zenui_behavior::kernel::ChangeDetails;
 use zenui_runtime::{Read, Signal};
 
 /// 布尔 prop：静态字面量或受控 `Signal<bool>`。
@@ -51,22 +52,23 @@ impl From<Signal<bool>> for BoolProp {
     }
 }
 
-/// 勾选变化的回调：每次被接受的激活收到一个最终布尔值。
+/// 勾选变化的回调：每次被接受的激活收到目标布尔值与这次变化的详情。
 ///
 /// 三态复选框的部分选中会作为 `true` 通知，因为用户激活后的目标状态是
-/// 开启。受控组件只在父级尚未确认相同提案时通知一次。
+/// 开启。受控组件只在父级尚未确认相同提案时通知一次。`details` 给出
+/// 原因与来源；调用 `details.cancel()` 让这次变化不生效。
 #[derive(Clone)]
-pub struct BoolChange(Rc<RefCell<dyn FnMut(bool)>>);
+pub struct BoolChange(Rc<RefCell<dyn FnMut(bool, ChangeDetails)>>);
 
 impl BoolChange {
-    pub(crate) fn emit(&self, value: bool) {
-        (self.0.borrow_mut())(value);
+    pub(crate) fn emit(&self, value: bool, details: ChangeDetails) {
+        (self.0.borrow_mut())(value, details);
     }
 }
 
-impl<F: FnMut(bool) + 'static> From<F> for BoolChange {
+impl<F: FnMut(bool, ChangeDetails) + 'static> From<F> for BoolChange {
     fn from(handler: F) -> Self {
-        let handler: Box<dyn FnMut(bool)> = Box::new(handler);
+        let handler: Box<dyn FnMut(bool, ChangeDetails)> = Box::new(handler);
         Self(Rc::new(RefCell::new(handler)))
     }
 }

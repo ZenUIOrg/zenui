@@ -14,6 +14,8 @@ use std::fmt;
 
 use zenui_runtime::{ElementRef, ElementRefError};
 
+use super::change::ChangeReason;
+
 /// 命令类别；用于诊断、测试断言与“不支持”错误载荷。
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 #[non_exhaustive]
@@ -65,23 +67,45 @@ impl fmt::Display for CommandKind {
 ///
 /// `T` 是命令目标；行为在构造时拿到目标并在过渡里原样放进命令。选择等带
 /// 参数的命令把参数与目标分开，适配器不需要解析状态。
+///
+/// 表示一次变化的命令（激活、打开、关闭、选择、dismiss）携带
+/// [`ChangeReason`]：行为知道为什么，适配器据此与输入来源合成
+/// [`ChangeDetails`](super::ChangeDetails)。焦点、滚动与指针捕获是效果而不是
+/// 变化，不带原因。
 #[derive(Clone, Debug, PartialEq)]
 #[non_exhaustive]
 pub enum Command<T> {
     /// 激活目标：指针 click/tap 或键盘 Enter/Space 的语义动作。
-    Activate(T),
+    Activate {
+        /// 被激活的目标。
+        target: T,
+        /// 这次激活的原因。
+        reason: ChangeReason,
+    },
     /// 把焦点移到目标。
     Focus(T),
     /// 打开目标。
-    Open(T),
+    Open {
+        /// 被打开的目标。
+        target: T,
+        /// 这次打开的原因。
+        reason: ChangeReason,
+    },
     /// 关闭目标。
-    Close(T),
+    Close {
+        /// 被关闭的目标。
+        target: T,
+        /// 这次关闭的原因。
+        reason: ChangeReason,
+    },
     /// 选择目标中的第 `index` 项。
     Select {
         /// 选择发生在其上的容器或控件。
         target: T,
         /// 从零开始的项下标。
         index: usize,
+        /// 这次选择的原因。
+        reason: ChangeReason,
     },
     /// 把目标滚动到视口内。
     ScrollIntoView(T),
@@ -90,37 +114,57 @@ pub enum Command<T> {
     /// 释放目标的指针捕获。
     ReleasePointer(T),
     /// 关闭目标所在的 overlay。
-    Dismiss(T),
+    Dismiss {
+        /// 被关闭的 overlay 目标。
+        target: T,
+        /// 这次关闭的原因。
+        reason: ChangeReason,
+    },
 }
 
 impl<T> Command<T> {
     /// 命令类别。
     pub fn kind(&self) -> CommandKind {
         match self {
-            Self::Activate(_) => CommandKind::Activate,
+            Self::Activate { .. } => CommandKind::Activate,
             Self::Focus(_) => CommandKind::Focus,
-            Self::Open(_) => CommandKind::Open,
-            Self::Close(_) => CommandKind::Close,
+            Self::Open { .. } => CommandKind::Open,
+            Self::Close { .. } => CommandKind::Close,
             Self::Select { .. } => CommandKind::Select,
             Self::ScrollIntoView(_) => CommandKind::ScrollIntoView,
             Self::CapturePointer(_) => CommandKind::CapturePointer,
             Self::ReleasePointer(_) => CommandKind::ReleasePointer,
-            Self::Dismiss(_) => CommandKind::Dismiss,
+            Self::Dismiss { .. } => CommandKind::Dismiss,
         }
     }
 
     /// 命令目标。
     pub fn target(&self) -> &T {
         match self {
-            Self::Activate(target)
-            | Self::Focus(target)
-            | Self::Open(target)
-            | Self::Close(target)
+            Self::Activate { target, .. }
+            | Self::Open { target, .. }
+            | Self::Close { target, .. }
+            | Self::Dismiss { target, .. }
+            | Self::Select { target, .. } => target,
+            Self::Focus(target)
             | Self::ScrollIntoView(target)
             | Self::CapturePointer(target)
-            | Self::ReleasePointer(target)
-            | Self::Dismiss(target)
-            | Self::Select { target, .. } => target,
+            | Self::ReleasePointer(target) => target,
+        }
+    }
+
+    /// 这条命令表示的变化的原因；效果类命令没有原因。
+    pub const fn reason(&self) -> Option<ChangeReason> {
+        match self {
+            Self::Activate { reason, .. }
+            | Self::Open { reason, .. }
+            | Self::Close { reason, .. }
+            | Self::Select { reason, .. }
+            | Self::Dismiss { reason, .. } => Some(*reason),
+            Self::Focus(_)
+            | Self::ScrollIntoView(_)
+            | Self::CapturePointer(_)
+            | Self::ReleasePointer(_) => None,
         }
     }
 
@@ -137,15 +181,15 @@ impl<T> Command<T> {
         T: CommandTarget,
     {
         match self {
-            Self::Activate(target) => target.activate(),
+            Self::Activate { target, .. } => target.activate(),
             Self::Focus(target) => target.focus(),
-            Self::Open(target) => target.open(),
-            Self::Close(target) => target.close(),
-            Self::Select { target, index } => target.select(index),
+            Self::Open { target, .. } => target.open(),
+            Self::Close { target, .. } => target.close(),
+            Self::Select { target, index, .. } => target.select(index),
             Self::ScrollIntoView(target) => target.scroll_into_view(),
             Self::CapturePointer(target) => target.capture_pointer(),
             Self::ReleasePointer(target) => target.release_pointer(),
-            Self::Dismiss(target) => target.dismiss(),
+            Self::Dismiss { target, .. } => target.dismiss(),
         }
     }
 }
@@ -300,11 +344,17 @@ mod tests {
     #[test]
     fn supported_commands_reach_the_target_in_order() {
         let target = RecordingTarget::new();
-        Command::Activate(target.clone()).apply().expect("activate");
+        Command::Activate {
+            target: target.clone(),
+            reason: ChangeReason::Press,
+        }
+        .apply()
+        .expect("activate");
         Command::Focus(target.clone()).apply().expect("focus");
         Command::Select {
             target: target.clone(),
             index: 2,
+            reason: ChangeReason::ItemPress,
         }
         .apply()
         .expect("select");
@@ -314,10 +364,19 @@ mod tests {
     #[test]
     fn unsupported_commands_are_explicit() {
         let target = RecordingTarget::new();
-        let error = Command::Open(target.clone()).apply().expect_err("open");
+        let error = Command::Open {
+            target: target.clone(),
+            reason: ChangeReason::TriggerPress,
+        }
+        .apply()
+        .expect_err("open");
         assert_eq!(error, CommandError::Unsupported(CommandKind::Open));
         assert_eq!(
-            Command::Dismiss(target.clone()).apply(),
+            Command::Dismiss {
+                target: target.clone(),
+                reason: ChangeReason::EscapeKey,
+            }
+            .apply(),
             Err(CommandError::Unsupported(CommandKind::Dismiss))
         );
         assert!(target.seen.borrow().is_empty());
@@ -331,7 +390,11 @@ mod tests {
         struct Bare;
         impl CommandTarget for Bare {}
         assert_eq!(
-            Command::Activate(Bare).apply(),
+            Command::Activate {
+                target: Bare,
+                reason: ChangeReason::Press,
+            }
+            .apply(),
             Err(CommandError::Unsupported(CommandKind::Activate))
         );
         assert_eq!(CommandKind::Activate.label(), "activate");
@@ -347,9 +410,27 @@ mod tests {
         let command = Command::Select {
             target: 9_u8,
             index: 4,
+            reason: ChangeReason::ListNavigation,
         };
         assert_eq!(command.kind(), CommandKind::Select);
         assert_eq!(*command.target(), 9);
+    }
+
+    #[test]
+    fn only_change_commands_carry_a_reason() {
+        let change = Command::Close {
+            target: 1_u8,
+            reason: ChangeReason::EscapeKey,
+        };
+        assert_eq!(change.reason(), Some(ChangeReason::EscapeKey));
+        for effect in [
+            Command::Focus(1_u8),
+            Command::ScrollIntoView(1_u8),
+            Command::CapturePointer(1_u8),
+            Command::ReleasePointer(1_u8),
+        ] {
+            assert_eq!(effect.reason(), None, "{:?}", effect.kind());
+        }
     }
 
     #[test]

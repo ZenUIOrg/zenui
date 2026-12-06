@@ -1,8 +1,8 @@
 //! 假时钟到期、零/溢出超时、暂停/恢复与来源重叠。
 
 use std::time::Duration;
+use zenui_behavior::kernel::ChangeReason;
 
-use zenui_behavior::popup::DismissReason;
 use zenui_behavior::toast::{ToastConfig, ToastPhase};
 
 use crate::support::{Harness, close_command, open};
@@ -12,7 +12,7 @@ fn auto_dismiss_fires_once_at_the_configured_deadline() {
     let mut toast = Harness::new();
     let shown =
         toast.enqueue_config(ToastConfig::new("hello").with_timeout(Duration::from_millis(100)));
-    assert_eq!(shown.commands(), &[open("hello")]);
+    assert_eq!(shown.commands(), &[open("hello", ChangeReason::Imperative)]);
     let id = toast.last_id();
     assert_eq!(toast.state().phase(id), Some(ToastPhase::Visible));
     assert_eq!(toast.timer_count(), 1);
@@ -23,10 +23,13 @@ fn auto_dismiss_fires_once_at_the_configured_deadline() {
     toast.advance(1);
     let expired = toast.poll();
     assert_eq!(expired.fired(), 1);
-    assert_eq!(expired.commands(), &[close_command("hello")]);
+    assert_eq!(
+        expired.commands(),
+        &[close_command("hello", ChangeReason::Timeout)]
+    );
     assert_eq!(toast.closed().len(), 1);
     assert_eq!(toast.closed()[0].id(), id);
-    assert_eq!(toast.closed()[0].reason(), DismissReason::Timeout);
+    assert_eq!(toast.closed()[0].reason(), ChangeReason::Timeout);
     assert!(toast.state().is_empty());
     assert_eq!(toast.timer_count(), 0);
 
@@ -43,8 +46,11 @@ fn a_zero_timeout_expires_on_the_next_poll() {
 
     let expired = toast.poll();
     assert_eq!(expired.fired(), 1);
-    assert_eq!(expired.commands(), &[close_command("now")]);
-    assert_eq!(toast.closed()[0].reason(), DismissReason::Timeout);
+    assert_eq!(
+        expired.commands(),
+        &[close_command("now", ChangeReason::Timeout)]
+    );
+    assert_eq!(toast.closed()[0].reason(), ChangeReason::Timeout);
 }
 
 #[test]
@@ -71,8 +77,11 @@ fn a_saturated_timeout_fires_when_the_clock_reaches_the_cap() {
     toast.set_now(Duration::MAX);
     let expired = toast.poll();
     assert_eq!(expired.fired(), 1);
-    assert_eq!(expired.commands(), &[close_command("forever")]);
-    assert_eq!(toast.closed()[0].reason(), DismissReason::Timeout);
+    assert_eq!(
+        expired.commands(),
+        &[close_command("forever", ChangeReason::Timeout)]
+    );
+    assert_eq!(toast.closed()[0].reason(), ChangeReason::Timeout);
 }
 
 #[test]
@@ -192,7 +201,7 @@ fn pausing_at_the_deadline_does_not_extend_life() {
 
     let expired = toast.poll();
     assert_eq!(expired.fired(), 1);
-    assert_eq!(toast.closed()[0].reason(), DismissReason::Timeout);
+    assert_eq!(toast.closed()[0].reason(), ChangeReason::Timeout);
 }
 
 #[test]

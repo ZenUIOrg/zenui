@@ -1,6 +1,7 @@
 //! 悬停打开延迟、取消与重置。
 
 use std::time::Duration;
+use zenui_behavior::kernel::ChangeReason;
 
 use zenui_behavior::popup::PopupPhase;
 use zenui_behavior::tooltip::TooltipConfig;
@@ -28,7 +29,10 @@ fn hover_opens_exactly_at_the_open_delay() {
     tooltip.advance(1);
     let opened = tooltip.poll();
     assert_eq!(opened.fired(), 1);
-    assert_eq!(opened.commands(), &[open(CONTENT)]);
+    assert_eq!(
+        opened.commands(),
+        &[open(CONTENT, ChangeReason::TriggerHover)]
+    );
     assert!(tooltip.state().is_open());
     assert_eq!(tooltip.state().phase(), PopupPhase::Open);
     assert!(!tooltip.state().is_pending_open());
@@ -68,7 +72,10 @@ fn repeated_enters_while_pending_do_not_restart_the_delay() {
     tooltip.advance(250);
     let opened = tooltip.poll();
     assert_eq!(opened.fired(), 1);
-    assert_eq!(opened.commands(), &[open(CONTENT)]);
+    assert_eq!(
+        opened.commands(),
+        &[open(CONTENT, ChangeReason::TriggerHover)]
+    );
 }
 
 #[test]
@@ -84,7 +91,10 @@ fn reentering_after_a_leave_starts_a_full_new_delay() {
     tooltip.advance(1);
     let opened = tooltip.poll();
     assert_eq!(opened.fired(), 1);
-    assert_eq!(opened.commands(), &[open(CONTENT)]);
+    assert_eq!(
+        opened.commands(),
+        &[open(CONTENT, ChangeReason::TriggerHover)]
+    );
 }
 
 #[test]
@@ -97,7 +107,10 @@ fn a_zero_delay_opens_on_the_next_poll() {
 
     let opened = tooltip.poll();
     assert_eq!(opened.fired(), 1);
-    assert_eq!(opened.commands(), &[open(CONTENT)]);
+    assert_eq!(
+        opened.commands(),
+        &[open(CONTENT, ChangeReason::TriggerHover)]
+    );
 }
 
 #[test]
@@ -130,7 +143,10 @@ fn hover_and_focus_share_one_pending_delay() {
     tooltip.advance(100);
     let opened = tooltip.poll();
     assert_eq!(opened.fired(), 1);
-    assert_eq!(opened.commands(), &[open(CONTENT)]);
+    assert_eq!(
+        opened.commands(),
+        &[open(CONTENT, ChangeReason::TriggerHover)]
+    );
 }
 
 #[test]
@@ -148,7 +164,10 @@ fn a_pointer_leave_while_focus_remains_keeps_the_pending_open() {
     tooltip.advance(500);
     let opened = tooltip.poll();
     assert_eq!(opened.fired(), 1);
-    assert_eq!(opened.commands(), &[open(CONTENT)]);
+    assert_eq!(
+        opened.commands(),
+        &[open(CONTENT, ChangeReason::TriggerFocus)]
+    );
 }
 
 #[test]

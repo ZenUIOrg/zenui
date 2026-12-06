@@ -312,6 +312,50 @@ fn release_in_the_same_target_synthesizes_click_and_double_click() {
 }
 
 #[test]
+fn a_synthesized_click_carries_the_pointer_kind_of_its_sequence() {
+    let kinds = Rc::new(RefCell::new(Vec::new()));
+    let mut app = Runtime::with_clock(FakeClock::new());
+    app.mount({
+        let kinds = Rc::clone(&kinds);
+        move || {
+            let kinds = Rc::clone(&kinds);
+            view! {
+                <view
+                    aria:label="target"
+                    on:click={move |event: &mut ClickEvent| {
+                        kinds.borrow_mut().push(event.pointer_type());
+                    }}
+                >"Target"</view>
+            }
+        }
+    })
+    .expect("mount");
+    let node = labelled(&app, "target");
+    let rect = Rect::new(0.0, 0.0, 100.0, 40.0);
+
+    for (id, kind) in [
+        (1, PointerType::Mouse),
+        (2, PointerType::Touch),
+        (3, PointerType::Pen),
+    ] {
+        down(&mut app, node, rect, kind, id);
+        up(&mut app, node, rect, kind, id);
+    }
+    app.dispatch_intent(Intent::click(node))
+        .expect("a click with no pointer sequence behind it");
+
+    assert_eq!(
+        kinds.borrow().as_slice(),
+        [
+            Some(PointerType::Mouse),
+            Some(PointerType::Touch),
+            Some(PointerType::Pen),
+            None,
+        ]
+    );
+}
+
+#[test]
 fn consuming_pointer_down_suppresses_click_synthesis() {
     let clicks = Rc::new(Cell::new(0));
     let mut app = Runtime::with_clock(FakeClock::new());

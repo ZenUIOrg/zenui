@@ -5,6 +5,7 @@ use zenui::prelude::*;
 use zenui::style::TextAlign;
 use zenui::ui::ListSelection;
 use zenui::ui::autocomplete::{Autocomplete, AutocompleteHandle, AutocompleteOptions};
+use zenui::ui::behavior::kernel::ChangeDetails;
 use zenui::ui::behavior::locale::calendar::DateRange;
 use zenui::ui::behavior::locale::{CivilDate, TimeOfDay};
 use zenui::ui::combobox::{Combobox, ComboboxHandle, ComboboxOptions, ComboboxText};
@@ -212,7 +213,7 @@ pub(crate) fn StatesPage() -> MountResult<MountPlan> {
                                     ToolbarButton::new("Underline", || {}).disabled(true),
                                 ]),
                                 ToolbarGroup::new(vec![
-                                    ToolbarToggleButton::new("Pin", true, |_pressed: bool| {}),
+                                    ToolbarToggleButton::new("Pin", true, |_pressed: bool, _: ChangeDetails| {}),
                                 ]),
                             ]}
                             label="Editor"

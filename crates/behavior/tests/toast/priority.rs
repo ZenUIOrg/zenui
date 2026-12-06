@@ -1,6 +1,6 @@
 //! 优先级准入、驱逐顺序与待显示晋升顺序。
 
-use zenui_behavior::popup::DismissReason;
+use zenui_behavior::kernel::ChangeReason;
 use zenui_behavior::toast::{ToastConfig, ToastPriority};
 
 use crate::support::{Harness, close_command, open};
@@ -19,12 +19,15 @@ fn a_stronger_toast_evicts_the_weakest_visible_one() {
     let admitted = toast.enqueue_config(priority("high", ToastPriority::High));
     assert_eq!(
         admitted.commands(),
-        &[close_command("low"), open("high")],
+        &[
+            close_command("low", ChangeReason::Overflow),
+            open("high", ChangeReason::Imperative)
+        ],
         "the eviction close precedes the new open"
     );
     assert_eq!(toast.closed().len(), 1);
     assert_eq!(toast.closed()[0].id(), low);
-    assert_eq!(toast.closed()[0].reason(), DismissReason::Overflow);
+    assert_eq!(toast.closed()[0].reason(), ChangeReason::Overflow);
 
     let targets: Vec<_> = toast
         .visible()
@@ -59,10 +62,13 @@ fn eviction_chooses_the_oldest_of_the_weakest() {
     let admitted = toast.enqueue_config(priority("high", ToastPriority::High));
     assert_eq!(
         admitted.commands(),
-        &[close_command("low-first"), open("high")]
+        &[
+            close_command("low-first", ChangeReason::Overflow),
+            open("high", ChangeReason::Imperative)
+        ]
     );
     assert_eq!(toast.closed()[0].id(), oldest_low);
-    assert_eq!(toast.closed()[0].reason(), DismissReason::Overflow);
+    assert_eq!(toast.closed()[0].reason(), ChangeReason::Overflow);
 }
 
 #[test]
@@ -74,7 +80,10 @@ fn a_weaker_visible_toast_is_evicted_even_when_it_is_newer() {
     let admitted = toast.enqueue_config(priority("high", ToastPriority::High));
     assert_eq!(
         admitted.commands(),
-        &[close_command("low"), open("high")],
+        &[
+            close_command("low", ChangeReason::Overflow),
+            open("high", ChangeReason::Imperative)
+        ],
         "priority outranks insertion order"
     );
     let targets: Vec<_> = toast
@@ -102,18 +111,27 @@ fn pending_promotion_prefers_priority_then_age() {
     let first = toast.close(visible);
     assert_eq!(
         first.commands(),
-        &[close_command("visible"), open("high-first")]
+        &[
+            close_command("visible", ChangeReason::Imperative),
+            open("high-first", ChangeReason::Imperative)
+        ]
     );
     let second = toast.close(high_first);
     assert_eq!(
         second.commands(),
-        &[close_command("high-first"), open("high-second")],
+        &[
+            close_command("high-first", ChangeReason::Imperative),
+            open("high-second", ChangeReason::Imperative)
+        ],
         "an older high-priority toast outranks a newer low-priority one"
     );
     let third = toast.close(high_second);
     assert_eq!(
         third.commands(),
-        &[close_command("high-second"), open("low")]
+        &[
+            close_command("high-second", ChangeReason::Imperative),
+            open("low", ChangeReason::Imperative)
+        ]
     );
 }
 

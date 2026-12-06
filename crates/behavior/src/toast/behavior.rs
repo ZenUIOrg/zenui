@@ -3,8 +3,7 @@
 use std::marker::PhantomData;
 use std::time::Duration;
 
-use crate::kernel::{Behavior, Command, TimerCommand, TimerId, Transition};
-use crate::popup::DismissReason;
+use crate::kernel::{Behavior, ChangeReason, Command, TimerCommand, TimerId, Transition};
 
 use super::config::{ToastConfig, ToastDedupe, ToastId, ToastPriority, ToastQueueConfig};
 use super::event::{ToastClose, ToastEvent};
@@ -281,7 +280,7 @@ impl<T: Clone + 'static> Behavior for ToastBehavior<T> {
     fn transition(&self, state: &Self::State, event: Self::Event) -> ToastTransition<T> {
         match event {
             ToastEvent::Enqueue { toast, now } => self.enqueue(state, toast, now),
-            ToastEvent::Close { id, now } => Self::close(state, id, now),
+            ToastEvent::Close { id, reason, now } => Self::close(state, id, reason, now),
             ToastEvent::PointerEnter { id, now } => {
                 Self::pause(state, id, now, PauseSource::Pointer)
             }
@@ -291,8 +290,8 @@ impl<T: Clone + 'static> Behavior for ToastBehavior<T> {
             ToastEvent::FocusIn { id, now } => Self::pause(state, id, now, PauseSource::Focus),
             ToastEvent::FocusOut { id, now } => Self::resume(state, id, now, PauseSource::Focus),
             ToastEvent::Expire { id, now } => Self::expire(state, id, now),
-            ToastEvent::WindowHidden => Self::close_all(state, DismissReason::WindowHidden),
-            ToastEvent::WindowClosed => Self::close_all(state, DismissReason::WindowClosed),
+            ToastEvent::WindowHidden => Self::close_all(state, ChangeReason::WindowHidden),
+            ToastEvent::WindowClosed => Self::close_all(state, ChangeReason::WindowClosed),
         }
     }
 }
@@ -336,7 +335,7 @@ impl<T: Clone> ToastBehavior<T> {
                 Self::remove_visible(
                     &mut next,
                     index,
-                    DismissReason::Overflow,
+                    ChangeReason::Overflow,
                     &mut commands,
                     &mut timers,
                 );
@@ -347,7 +346,10 @@ impl<T: Clone> ToastBehavior<T> {
             }
         }
         let after = toast.timeout;
-        commands.push(Command::Open(toast.target.clone()));
+        commands.push(Command::Open {
+            target: toast.target.clone(),
+            reason: ChangeReason::Imperative,
+        });
         next.entries.push(Entry::visible(id, toast, now));
         if let Some(after) = after {
             timers.push(TimerCommand::Set {
@@ -481,8 +483,13 @@ impl<T: Clone> ToastBehavior<T> {
         )
     }
 
-    fn close(state: &ToastState<T>, id: ToastId, now: Duration) -> ToastTransition<T> {
-        Self::dismiss(state, id, DismissReason::Explicit, now)
+    fn close(
+        state: &ToastState<T>,
+        id: ToastId,
+        reason: ChangeReason,
+        now: Duration,
+    ) -> ToastTransition<T> {
+        Self::dismiss(state, id, reason, now)
     }
 
     fn expire(state: &ToastState<T>, id: ToastId, now: Duration) -> ToastTransition<T> {
@@ -492,7 +499,7 @@ impl<T: Clone> ToastBehavior<T> {
         if !expired {
             return Transition::stay();
         }
-        Self::dismiss(state, id, DismissReason::Timeout, now)
+        Self::dismiss(state, id, ChangeReason::Timeout, now)
     }
 
     /// 显式关闭与到期的关闭路径。
@@ -503,7 +510,7 @@ impl<T: Clone> ToastBehavior<T> {
     fn dismiss(
         state: &ToastState<T>,
         id: ToastId,
-        reason: DismissReason,
+        change: ChangeReason,
         now: Duration,
     ) -> ToastTransition<T> {
         let Some(index) = state.entries.iter().position(|entry| entry.id == id) else {
@@ -517,7 +524,7 @@ impl<T: Clone> ToastBehavior<T> {
         }
         let mut commands = Vec::new();
         let mut timers = Vec::new();
-        Self::remove_visible(&mut next, index, reason, &mut commands, &mut timers);
+        Self::remove_visible(&mut next, index, change, &mut commands, &mut timers);
         Self::promote(&mut next, now, &mut commands, &mut timers);
         Self::finish(next, commands, timers)
     }
@@ -526,20 +533,23 @@ impl<T: Clone> ToastBehavior<T> {
     fn remove_visible(
         next: &mut ToastState<T>,
         index: usize,
-        reason: DismissReason,
+        change: ChangeReason,
         commands: &mut Vec<Command<T>>,
         timers: &mut Vec<TimerCommand<ToastEvent<T>>>,
     ) {
         let removed = next.entries.remove(index);
-        commands.push(Command::Close(removed.config.target));
+        commands.push(Command::Close {
+            target: removed.config.target,
+            reason: change,
+        });
         timers.push(TimerCommand::Cancel {
             id: timer_id(removed.id),
         });
-        next.last_closed.push(ToastClose::new(removed.id, reason));
+        next.last_closed.push(ToastClose::new(removed.id, change));
     }
 
     /// 窗口生命周期：可见项按显示顺序逆序关闭（最新在前），排队项静默丢弃。
-    fn close_all(state: &ToastState<T>, reason: DismissReason) -> ToastTransition<T> {
+    fn close_all(state: &ToastState<T>, reason: ChangeReason) -> ToastTransition<T> {
         if state.entries.is_empty() {
             return Transition::stay();
         }
@@ -590,7 +600,10 @@ impl<T: Clone> ToastBehavior<T> {
         entry.remaining = entry.config.timeout;
         let id = entry.id;
         let after = entry.remaining;
-        commands.push(Command::Open(entry.config.target.clone()));
+        commands.push(Command::Open {
+            target: entry.config.target.clone(),
+            reason: ChangeReason::Imperative,
+        });
         if let Some(after) = after {
             timers.push(TimerCommand::Set {
                 id: timer_id(id),

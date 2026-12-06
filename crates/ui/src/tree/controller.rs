@@ -845,12 +845,12 @@ impl TreeInner {
             let mut proposal = (*before).clone();
             for command in commands {
                 match command {
-                    Command::Open(target) => {
+                    Command::Open { target, .. } => {
                         if let Some(slot) = self.slots.get(target) {
                             proposal.insert(slot.key.clone());
                         }
                     }
-                    Command::Close(target) => {
+                    Command::Close { target, .. } => {
                         if let Some(slot) = self.slots.get(target) {
                             proposal.remove(&slot.key);
                         }

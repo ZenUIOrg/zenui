@@ -5,6 +5,7 @@
 use std::cell::RefCell;
 use std::rc::Rc;
 
+use zenui_behavior::kernel::ChangeReason;
 use zenui_macro::view;
 use zenui_presentation::{SnapshotAttr, SnapshotState};
 use zenui_runtime::{Intent, Key, MountPlan, MountResult, Runtime, Signal, signal};
@@ -502,4 +503,203 @@ fn a_parent_close_cascades_to_nested_controllers() {
     runtime.click_label("Close parent").expect("close parent");
     assert!(!parent.is_open());
     assert!(!child.is_open(), "the parent close cascades");
+}
+
+#[test]
+fn focus_reaching_the_trigger_opens_with_a_trigger_focus_reason() {
+    // 焦点到达不是按下：栈记录的原因必须是 `TriggerFocus`。控制器没有携带
+    // 原因的公开回调，所以经 `test_seam` 观察弹层栈实际发出的 `Command::Open`。
+    crate::test_seam::take();
+    let (mut runtime, controller) =
+        mount_popover(PopoverOptions::default().triggers(PopoverTrigger::FOCUS));
+    let trigger = runtime
+        .presentation()
+        .expect("snapshot")
+        .find_label("Open settings")
+        .expect("the trigger")
+        .id();
+    runtime.focus_node(trigger).expect("focus the trigger");
+    assert!(
+        crate::test_seam::saw_open(ChangeReason::TriggerFocus),
+        "focus on the trigger must open with `trigger-focus`"
+    );
+    assert!(controller.is_open());
+}
+
+#[test]
+fn a_controlled_child_is_notified_when_the_parent_closes() {
+    // 受控子项的外部 open 信号不会自己变 false；父层关闭必须补一次
+    // `on_open_change(false)`，否则父级无从收敛。
+    let opens: Rc<RefCell<Vec<bool>>> = Rc::new(RefCell::new(Vec::new()));
+    let record = Rc::clone(&opens);
+    let slot = Rc::new(RefCell::new(None::<(PopoverController, PopoverController)>));
+    let capture = Rc::clone(&slot);
+    let mut runtime = Runtime::new();
+    runtime
+        .mount(move || {
+            let parent = PopoverController::new(PopoverOptions::default())?;
+            let open_signal = signal(true);
+            let child = PopoverController::child_of(
+                &parent,
+                PopoverOptions::default()
+                    .open(PopoverOpen::Controlled(open_signal))
+                    .on_open_change(move |open: bool| record.borrow_mut().push(open)),
+            )?;
+            *capture.borrow_mut() = Some((parent.clone(), child.clone()));
+            let open_parent = parent.clone();
+            let open_child = child.clone();
+            let close_parent = parent.clone();
+            let write = open_signal;
+            let sync_child = child.clone();
+            view! {
+                root = ::zenui_runtime;
+                <view>
+                    <button aria:label="Open parent" on:click={move |_| open_parent.open()}>
+                        "Open parent"
+                    </button>
+                    <button aria:label="Open child" on:click={move |_| open_child.open()}>
+                        "Open child"
+                    </button>
+                    <button aria:label="Accept child" on:click={move |_| write.set(true)}>
+                        "Accept child"
+                    </button>
+                    <button aria:label="Sync child" on:click={move |_| sync_child.sync()}>
+                        "Sync child"
+                    </button>
+                    <button aria:label="Close parent" on:click={move |_| close_parent.close()}>
+                        "Close parent"
+                    </button>
+                    <Popover
+                        label="Outer"
+                        trigger_label="Outer trigger"
+                        controller={parent}
+                        trigger={trigger_plan("Outer trigger")}
+                    >
+                        <Popover
+                            label="Inner"
+                            trigger_label="Inner trigger"
+                            controller={child}
+                            trigger={trigger_plan("Inner trigger")}
+                        >
+                            <text>"Inner body"</text>
+                        </Popover>
+                    </Popover>
+                </view>
+            }
+        })
+        .expect("mount nested popovers");
+    let (parent, child) = slot.borrow().clone().expect("controllers");
+
+    runtime.click_label("Open parent").expect("open parent");
+    runtime
+        .click_label("Open child")
+        .expect("propose the child");
+    runtime
+        .click_label("Sync child")
+        .expect("deliver the parent value");
+    assert!(
+        child.is_open(),
+        "the child opens once the parent writes true"
+    );
+
+    opens.borrow_mut().clear();
+    runtime.click_label("Close parent").expect("close parent");
+    assert!(!parent.is_open());
+    assert!(!child.is_open(), "the parent close cascades");
+    assert_eq!(
+        *opens.borrow(),
+        [false],
+        "the controlled child must be told the parent closed"
+    );
+}
+
+/// 悬停进入/离开触发器的指针输入；几何不是这个用例的证据。
+fn hover_pointer(
+    kind: zenui_runtime::PointerEventKind,
+    node: zenui_runtime::NodeId,
+) -> zenui_runtime::PointerInput {
+    let rect = zenui_runtime::Rect::new(0.0, 0.0, 40.0, 20.0);
+    zenui_runtime::PointerInput::new(
+        kind,
+        1,
+        zenui_runtime::PointerType::Mouse,
+        zenui_runtime::Point::new(4.0, 4.0),
+    )
+    .with_hit_path(Some(zenui_runtime::HitPath::new(vec![
+        zenui_runtime::HitLevel::new(node, rect),
+    ])))
+}
+
+#[test]
+fn the_adapter_submits_a_trigger_hover_reason_for_a_hover_close() {
+    // 适配器与弹层栈的边界：悬停离开时适配器自己提交的 `RequestDismiss`
+    // 必须带 `TriggerHover`。栈之后如何收敛是另一条缝，见下一个用例。
+    crate::test_seam::take_dispatched();
+    let (mut runtime, controller) =
+        mount_popover(PopoverOptions::default().triggers(PopoverTrigger::HOVER));
+    let trigger = runtime
+        .presentation()
+        .expect("snapshot")
+        .find_label("Open settings")
+        .expect("the trigger")
+        .id();
+
+    runtime
+        .dispatch_pointer(hover_pointer(
+            zenui_runtime::PointerEventKind::Enter,
+            trigger,
+        ))
+        .expect("hover the trigger");
+    assert!(controller.is_open(), "hover opens the panel");
+
+    crate::test_seam::take_dispatched();
+    runtime
+        .dispatch_pointer(hover_pointer(
+            zenui_runtime::PointerEventKind::Leave,
+            trigger,
+        ))
+        .expect("leave the trigger");
+
+    assert!(
+        crate::test_seam::saw_dispatch(ChangeReason::TriggerHover),
+        "the adapter must submit `trigger-hover`, not a programmatic reason"
+    );
+}
+
+#[test]
+fn the_stack_records_a_trigger_hover_reason_for_a_hover_close() {
+    // 栈层：适配器提交的原因经弹层栈收敛后，栈实际发出的 `Closed` 仍是
+    // `TriggerHover`。与上一个用例互补——一个看适配器提交了什么，一个看
+    // 消费者最终看到什么。
+    crate::test_seam::take();
+    let (mut runtime, controller) =
+        mount_popover(PopoverOptions::default().triggers(PopoverTrigger::HOVER));
+    let trigger = runtime
+        .presentation()
+        .expect("snapshot")
+        .find_label("Open settings")
+        .expect("the trigger")
+        .id();
+
+    runtime
+        .dispatch_pointer(hover_pointer(
+            zenui_runtime::PointerEventKind::Enter,
+            trigger,
+        ))
+        .expect("hover the trigger");
+    assert!(controller.is_open(), "hover opens the panel");
+
+    crate::test_seam::take();
+    runtime
+        .dispatch_pointer(hover_pointer(
+            zenui_runtime::PointerEventKind::Leave,
+            trigger,
+        ))
+        .expect("leave the trigger");
+
+    assert!(
+        crate::test_seam::saw_closed(ChangeReason::TriggerHover),
+        "a hover-away close must record `trigger-hover`"
+    );
+    assert!(!controller.is_open());
 }

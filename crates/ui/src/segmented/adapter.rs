@@ -9,6 +9,7 @@
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
+use zenui_behavior::kernel::{ChangeReason, ChangeSource};
 
 use zenui_behavior::kernel::{BehaviorHost, BehaviorKey, Command, RuntimeClock};
 use zenui_behavior::roving::{RovingAxis, RovingBehavior, RovingConfig, RovingItem};
@@ -365,11 +366,13 @@ pub(crate) fn mount_segmented(
     for (index, segment) in segments.iter().enumerate() {
         let activate = {
             let slot = Rc::clone(&adapter);
-            Rc::new(move || {
-                if let Ok(mut adapter) = slot.try_borrow_mut() {
-                    adapter.activate(index);
-                }
-            })
+            Rc::new(
+                move |_source: Option<ChangeSource>, _reason: ChangeReason| {
+                    if let Ok(mut adapter) = slot.try_borrow_mut() {
+                        adapter.activate(index);
+                    }
+                },
+            )
         };
         let attrs = vec![
             semantic_label(Read::Static(segment.label.clone())),
@@ -385,6 +388,7 @@ pub(crate) fn mount_segmented(
             refs[index],
             &base,
             activate,
+            ChangeReason::ItemPress,
             "button",
             segment_styles(),
             Vec::new(),

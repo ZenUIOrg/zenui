@@ -1,5 +1,6 @@
 //! 受控选择：提案/提交边界、stale 值与父级权威。
 
+use zenui_behavior::kernel::ChangeReason;
 use zenui_behavior::selection::SelectionOwnership;
 use zenui_behavior::tabs::{TabsConfig, TabsEvent};
 use zenui_view::Key;
@@ -18,14 +19,17 @@ fn automatic_moves_propose_selection_without_committing() {
     assert_eq!(out.state.active(), Some(0));
     assert_eq!(out.state.selected(), None);
     assert!(!out.state.is_selected(0));
-    assert_eq!(out.commands, vec![select("a", 0)]);
+    assert_eq!(out.commands, vec![select("a", 0, ChangeReason::FocusIn)]);
 
     let out = apply(&behavior, &out.state, TabsEvent::Key(Key::ArrowRight));
     assert_eq!(out.state.active(), Some(1));
     assert_eq!(out.state.selected(), None);
     assert_eq!(
         out.commands,
-        vec![zenui_behavior::kernel::Command::Focus("b"), select("b", 1)]
+        vec![
+            zenui_behavior::kernel::Command::Focus("b"),
+            select("b", 1, ChangeReason::ListNavigation)
+        ]
     );
 
     let out = apply(&behavior, &out.state, TabsEvent::SetSelected(Some(1)));
@@ -80,7 +84,7 @@ fn controlled_manual_moves_never_propose_selection() {
     assert_eq!(out.state.selected(), None);
 
     let out = apply(&behavior, &out.state, TabsEvent::Key(Key::Enter));
-    assert_eq!(out.commands, vec![select("b", 1)]);
+    assert_eq!(out.commands, vec![select("b", 1, ChangeReason::ItemPress)]);
     assert_eq!(out.state.selected(), None);
 }
 
@@ -94,12 +98,18 @@ fn rejected_proposals_leave_the_committed_selection_alone() {
         Some(0),
         "the parent did not sync the move"
     );
-    assert_eq!(out.commands[1], select("b", 1));
+    assert_eq!(
+        out.commands[1],
+        select("b", 1, ChangeReason::ListNavigation)
+    );
 
     // 父级拒绝后继续移动：新提案仍然针对新焦点。
     let out = apply(&behavior, &out.state, TabsEvent::Key(Key::ArrowRight));
     assert_eq!(out.state.selected(), Some(0));
-    assert_eq!(out.commands[1], select("c", 2));
+    assert_eq!(
+        out.commands[1],
+        select("c", 2, ChangeReason::ListNavigation)
+    );
 }
 
 #[test]

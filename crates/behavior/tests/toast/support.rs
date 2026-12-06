@@ -3,7 +3,7 @@
 use std::time::Duration;
 
 use zenui_behavior::kernel::{
-    BehaviorHost, BehaviorKey, Command, DispatchReport, FakeClock, TimerReport,
+    BehaviorHost, BehaviorKey, ChangeReason, Command, DispatchReport, FakeClock, TimerReport,
 };
 use zenui_behavior::toast::{
     ToastBehavior, ToastClose, ToastEvent, ToastId, ToastQueueConfig, ToastState,
@@ -91,7 +91,11 @@ impl Harness {
     /// 以当前时钟读数显式关闭。
     pub fn close(&mut self, id: ToastId) -> TestReport {
         let now = self.now();
-        self.dispatch(TestEvent::Close { id, now })
+        self.dispatch(TestEvent::Close {
+            id,
+            reason: ChangeReason::Imperative,
+            now,
+        })
     }
 
     /// 以当前时钟读数派发指针进入。
@@ -186,11 +190,11 @@ impl Harness {
 }
 
 /// 打开命令。
-pub fn open(target: TestTarget) -> TestCommand {
-    Command::Open(target)
+pub fn open(target: TestTarget, reason: ChangeReason) -> TestCommand {
+    Command::Open { target, reason }
 }
 
 /// 关闭命令。
-pub fn close_command(target: TestTarget) -> TestCommand {
-    Command::Close(target)
+pub fn close_command(target: TestTarget, reason: ChangeReason) -> TestCommand {
+    Command::Close { target, reason }
 }
