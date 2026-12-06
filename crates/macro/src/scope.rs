@@ -7,7 +7,9 @@
 //! `scope = <表>;` 前缀。`view!` 为非工具类 token 生成的 const 断言读的正是
 //! 这张表。嵌套 item（`fn`、`impl`、`const`、`static`、`mod` …）自带作用域，
 //! 里面的 `view!` 不注入；语法树与 token 流里都是这样，token 流里的 item
-//! 交给 syn 的 item 解析器识别。
+//! 交给 syn 的 item 解析器识别。注入是文本级的：item 位置的宏调用在 token 层
+//! 看不出它展开成什么，它捕获的 token 里的 `view!` 照样拿到这张表。校验与注入
+//! 分开：函数体里每个宏调用的 token 树都扫一遍，藏在任何深度的 `css!` 都报错。
 
 use proc_macro2::{Delimiter, Group, Spacing, TokenStream, TokenTree};
 use quote::{format_ident, quote};
@@ -79,8 +81,8 @@ impl VisitMut for ScopeCollector {
                 *stmt = Stmt::Expr(Expr::Verbatim(TokenStream::new()), None);
                 return;
             }
-            Stmt::Macro(stmt_macro) => self.push_attribute(&stmt_macro.attrs),
-            Stmt::Local(local) => self.push_attribute(&local.attrs),
+            Stmt::Macro(stmt_macro) => push_attribute(&mut self.attributed, &stmt_macro.attrs),
+            Stmt::Local(local) => push_attribute(&mut self.attributed, &local.attrs),
             // item 的属性由 item 自己应用：嵌套 item 不被重写。
             Stmt::Item(_) | Stmt::Expr(_, _) => {}
         }
@@ -90,14 +92,14 @@ impl VisitMut for ScopeCollector {
 
     fn visit_expr_mut(&mut self, expr: &mut Expr) {
         let depth = self.attributed.len();
-        self.push_attribute(expr_attrs(expr));
+        push_attribute(&mut self.attributed, expr_attrs(expr));
         visit_mut::visit_expr_mut(self, expr);
         self.attributed.truncate(depth);
     }
 
     fn visit_arm_mut(&mut self, arm: &mut syn::Arm) {
         let depth = self.attributed.len();
-        self.push_attribute(&arm.attrs);
+        push_attribute(&mut self.attributed, &arm.attrs);
         visit_mut::visit_arm_mut(self, arm);
         self.attributed.truncate(depth);
     }
@@ -118,12 +120,107 @@ impl VisitMut for ScopeCollector {
     }
 }
 
-impl ScopeCollector {
-    /// 记下包围当前节点的那条属性。
-    fn push_attribute(&mut self, attrs: &[Attribute]) {
-        if let Some(attribute) = attrs.first() {
-            self.attributed.push(attribute.clone());
+/// 记下包围当前节点的那条属性。
+fn push_attribute(stack: &mut Vec<Attribute>, attrs: &[Attribute]) {
+    if let Some(attribute) = attrs.first() {
+        stack.push(attribute.clone());
+    }
+}
+
+/// 函数体里每个宏调用的 token 树都扫一遍，找出藏在里面的 `css!`。
+///
+/// 校验与注入是两件事：注入按 item 边界跳过，校验不看边界。`view!` 模板、其它
+/// 宏的 token 树、以及 token 树里的 item 里出现的 `css !` 都不是函数体的语句，
+/// 作用域表收集不到，一律报错。看不到的只有 `#[component]` 展开之后才由别的宏
+/// 拼出来的 `css!` 语句；它展开时由 `css!` 自己报编译错误。
+struct HiddenCssValidator {
+    errors: Vec<syn::Error>,
+    /// 包围当前节点、自身带属性的语句、表达式与 match 分支。
+    attributed: Vec<Attribute>,
+}
+
+impl HiddenCssValidator {
+    /// 空校验器。
+    fn new() -> Self {
+        Self {
+            errors: Vec::new(),
+            attributed: Vec::new(),
         }
+    }
+
+    /// 校验期间遇到的错误。
+    fn finish(self) -> syn::Result<()> {
+        match combine(self.errors) {
+            Some(error) => Err(error),
+            None => Ok(()),
+        }
+    }
+}
+
+impl VisitMut for HiddenCssValidator {
+    fn visit_item_mut(&mut self, _item: &mut syn::Item) {
+        // 嵌套 item 不属于这个组件：它有没有 `#[component]`、里面的 `css!` 怎么
+        // 算，由它自己的 `#[component]` 或 `css!` 自己的编译错误负责。
+    }
+
+    fn visit_stmt_mut(&mut self, stmt: &mut Stmt) {
+        let depth = self.attributed.len();
+        match stmt {
+            Stmt::Macro(stmt_macro) => push_attribute(&mut self.attributed, &stmt_macro.attrs),
+            Stmt::Local(local) => push_attribute(&mut self.attributed, &local.attrs),
+            Stmt::Item(_) | Stmt::Expr(_, _) => {}
+        }
+        visit_mut::visit_stmt_mut(self, stmt);
+        self.attributed.truncate(depth);
+    }
+
+    fn visit_expr_mut(&mut self, expr: &mut Expr) {
+        let depth = self.attributed.len();
+        push_attribute(&mut self.attributed, expr_attrs(expr));
+        visit_mut::visit_expr_mut(self, expr);
+        self.attributed.truncate(depth);
+    }
+
+    fn visit_arm_mut(&mut self, arm: &mut syn::Arm) {
+        let depth = self.attributed.len();
+        push_attribute(&mut self.attributed, &arm.attrs);
+        visit_mut::visit_arm_mut(self, arm);
+        self.attributed.truncate(depth);
+    }
+
+    fn visit_macro_mut(&mut self, mac: &mut syn::Macro) {
+        scan_hidden_css(&mac.tokens, self.attributed.last(), &mut self.errors);
+    }
+}
+
+/// token 流里任何深度的 `css !` 调用；`attributed` 是包围它的带属性祖先。
+fn scan_hidden_css(
+    stream: &TokenStream,
+    attributed: Option<&Attribute>,
+    errors: &mut Vec<syn::Error>,
+) {
+    let trees: Vec<TokenTree> = stream.clone().into_iter().collect();
+    let mut index = 0;
+    while index < trees.len() {
+        if let TokenTree::Ident(name) = &trees[index]
+            && name == "css"
+            && matches!(trees.get(index + 1), Some(TokenTree::Punct(punct)) if punct.as_char() == '!')
+            && matches!(trees.get(index + 2), Some(TokenTree::Group(_)))
+        {
+            errors.push(match attributed {
+                Some(attribute) => attribute_error(attribute),
+                None => syn::Error::new(
+                    name.span(),
+                    "`css!` must be a statement in a `#[component]` function",
+                ),
+            });
+            index += 3;
+            continue;
+        }
+        if let TokenTree::Group(group) = &trees[index] {
+            scan_hidden_css(&group.stream(), attributed, errors);
+        }
+        index += 1;
     }
 }
 
@@ -223,11 +320,6 @@ impl VisitMut for ScopeInjector<'_> {
                 Some(scope) => rewrite_view(mac.tokens.clone(), scope, mac.path.span()),
                 None => Ok(mac.tokens.clone()),
             }
-        } else if is_macro(mac, "css") {
-            Err(syn::Error::new_spanned(
-                &*mac,
-                "`css!` must be a statement in a `#[component]` function",
-            ))
         } else {
             rewrite_tokens(mac.tokens.clone(), self.scope)
         };
@@ -249,6 +341,11 @@ pub(crate) fn rewrite_component_body(
     let mut collector = ScopeCollector::new();
     collector.visit_block_mut(block);
     let blocks = collector.finish()?;
+    // 校验只读 token：在一份克隆上走，不改动函数体。
+    let mut probe = block.clone();
+    let mut validator = HiddenCssValidator::new();
+    validator.visit_block_mut(&mut probe);
+    validator.finish()?;
     let hooks = hooks_of(&blocks)?;
     let scope: syn::Path = syn::parse_str(SCOPE_CONST).expect("a plain identifier is a path");
     let mut injector = ScopeInjector::new((!blocks.is_empty()).then_some(&scope));
@@ -270,13 +367,12 @@ pub(crate) fn rewrite_component_body(
 
 /// 给 token 流里的宏调用套上作用域规则。
 ///
-/// 语法树看不到宏的 token 内部，模板里嵌套的 `view!`、其它宏 token 里的
-/// `view!` 与 `css!` 只能在 token 层识别：`名字` `!` 加一个括号组。
+/// 语法树看不到宏的 token 内部，模板里嵌套的 `view!` 与其它宏 token 里的
+/// `view!` 只能在 token 层识别：`名字` `!` 加一个括号组。藏在 token 里的
+/// `css!` 由 [`scan_hidden_css`] 单独校验，这里不重复报告。
 ///
 /// - item（`fn`、`impl`、`const`、`static`、`mod`、`macro_rules!` …）整段原样
 ///   跳过：它自带作用域，等同于写在组件之外。
-/// - `css ! { … }` 藏在 token 里时报错：它不是函数体的语句，作用域表收集不到
-///   它。
 /// - `view ! { … }` 补上 `scope = <表>;` 前缀；已经自带前缀时报错。补完不再
 ///   往里递归，那一层由这次 `view!` 展开时自己处理。没有作用域表时不补。
 /// - 其它括号组继续递归。
@@ -300,12 +396,6 @@ pub(crate) fn rewrite_tokens(
             _ => None,
         };
         match name.as_deref() {
-            Some("css") => {
-                return Err(syn::Error::new(
-                    trees[index].span(),
-                    "`css!` must be a statement in a `#[component]` function",
-                ));
-            }
             Some("view") => {
                 let Some(TokenTree::Group(group)) = trees.get(index + 2) else {
                     unreachable!("a macro invocation ends in a group");
@@ -412,14 +502,21 @@ fn rewrite_view(
 }
 
 /// 模板 token 流里嵌套的宏调用套上外层作用域；没有作用域时原样返回。
+///
+/// 带作用域的模板先扫一遍藏在任何深度的 `css!`，再注入作用域。
 pub(crate) fn inject_into_tokens(
     stream: TokenStream,
     scope: Option<&syn::Path>,
 ) -> syn::Result<TokenStream> {
-    match scope {
-        Some(scope) => rewrite_tokens(stream, Some(scope)),
-        None => Ok(stream),
+    let Some(scope) = scope else {
+        return Ok(stream);
+    };
+    let mut errors = Vec::new();
+    scan_hidden_css(&stream, None, &mut errors);
+    if let Some(error) = combine(errors) {
+        return Err(error);
     }
+    rewrite_tokens(stream, Some(scope))
 }
 
 /// 全部 `css!` 块声明的 class hook，按首次出现的顺序去重。

@@ -1,0 +1,13 @@
+error: `css!` does not accept attributes: `#[cfg(…)]` and other attributes on a `css!` statement, or on a statement or expression around it, are not applied, because `#[component]` removes the `css!` statement before `cfg` runs; put the condition on the whole component, or keep the condition inside the block with `@media`, `@container` or `@supports`
+ --> tests/compile_fail/css_in_attributed_macro.rs:9:5
+  |
+9 |     #[cfg(any())]
+  |     ^^^^^^^^^^^^^
+
+warning: unused macro definition: `discard`
+ --> tests/compile_fail/css_in_attributed_macro.rs:3:14
+  |
+3 | macro_rules! discard {
+  |              ^^^^^^^
+  |
+  = note: `#[warn(unused_macros)]` (part of `#[warn(unused)]`) on by default

@@ -1,0 +1,10 @@
+error: `css!` is only allowed as a statement inside a `#[component]` function; `#[component]` hoists it into the component's scope sheet
+  --> tests/compile_fail/css_from_macro_expansion.rs:5:16
+   |
+ 5 |         css! { .ghost { color: red; } }
+   |                ^
+...
+11 |     emit!();
+   |     ------- in this macro invocation
+   |
+   = note: this error originates in the macro `emit` (in Nightly builds, run with -Z macro-backtrace for more info)

@@ -1152,6 +1152,117 @@ fn a_css_block_hidden_in_another_macro_is_rejected_without_a_direct_block() {
 }
 
 #[test]
+fn a_css_block_hidden_in_an_unscoped_template_is_rejected() {
+    let error = expand_component(
+        quote! {},
+        quote! {
+            fn Probe() -> MountResult<MountPlan> {
+                view! { <view on:click={|| discard_expr! { css! { .hidden { color: red; } } }} /> }
+            }
+        },
+    )
+    .unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("`css!` must be a statement in a `#[component]` function"),
+        "{error}"
+    );
+}
+
+#[test]
+fn a_css_block_hidden_in_a_discarded_scoped_view_is_rejected() {
+    let error = expand_component(
+        quote! {},
+        quote! {
+            fn Probe() -> MountResult<MountPlan> {
+                css! { .card { color: red; } }
+                discard! {
+                    view! { <view class="card" on:click={|| discard_expr! { css! { .hidden { color: red; } } }} /> }
+                }
+            }
+        },
+    )
+    .unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("`css!` must be a statement in a `#[component]` function"),
+        "{error}"
+    );
+}
+
+#[test]
+fn a_css_block_hidden_in_an_item_in_tokens_is_rejected() {
+    for hidden in [
+        quote! { fn helper() { css! { .hidden { color: red; } } } },
+        quote! { macro_rules! m { () => { css! { .hidden { color: red; } } }; } },
+    ] {
+        let error = expand_component(
+            quote! {},
+            quote! {
+                fn Probe() -> MountResult<MountPlan> {
+                    discard! { #hidden }
+                    view! { <view class="flex" /> }
+                }
+            },
+        )
+        .unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("`css!` must be a statement in a `#[component]` function"),
+            "{error}"
+        );
+    }
+}
+
+#[test]
+fn a_css_block_hidden_in_an_attributed_macro_is_rejected_with_the_attribute_diagnostic() {
+    let error = expand_component(
+        quote! {},
+        quote! {
+            fn Probe() -> MountResult<MountPlan> {
+                #[cfg(any())]
+                discard! { css! { .ghost { color: red; } } }
+                view! { <view class="flex" /> }
+            }
+        },
+    )
+    .unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("`css!` does not accept attributes"),
+        "{error}"
+    );
+}
+
+#[test]
+fn a_view_in_an_item_macro_wrapper_receives_the_component_scope() {
+    // 注入是文本级的：`item!` 在 token 层看不出它展开成嵌套 `fn`，它捕获的
+    // token 里的 `view!` 照样拿到组件的作用域表。
+    let expanded = expand_component(
+        quote! {},
+        quote! {
+            fn Probe() -> MountResult<MountPlan> {
+                css! { .card { color: red; } }
+                identity! { item! { view! { <view class="card" /> } } }
+            }
+        },
+    )
+    .expect("a view inside an item-position macro invocation expands");
+    assert_eq!(
+        expanded
+            .to_string()
+            .matches("scope = __ZENUI_SCOPE ;")
+            .count(),
+        1,
+        "{expanded}"
+    );
+}
+
+#[test]
 fn items_in_another_macros_tokens_do_not_receive_the_scope() {
     let expanded = expand_component(
         quote! {},
