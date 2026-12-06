@@ -149,7 +149,7 @@ root 部件创建显式类型化上下文，部件组件把上下文作为参数
 
 ## 迁移顺序
 
-1. 引擎批次按 1k（条件叠加表示）→ 1b → 1c → 1d → 1e → 1f → 1g → 1h → 1i → 1j 推进，每批带可执行检查；主题、图标、行为与 APG 票可并行。
+1. 引擎能力由 [样式引擎-方案](样式引擎-方案.md) 的落地顺序交付：步骤 0–3 首先落地（语料与顺序表、引擎核心、布局词表与默认值、绘制原语与伪元素盒），步骤 4–10 按落地顺序继续；批次 1b–1j 的 ticket 已按落地步骤关闭，1k 的 rank 规则在步骤 1 退役。主题与 APG 票已交付；图标与行为票可并行。
 2. 纯结构组件先行（card、badge、alert、kbd、label、skeleton、spinner、table、textarea、empty、item、marker、aspect-ratio），验证皮肤通路。
 3. 叶子原语部件化（button、input、checkbox、switch、radio-group、toggle、separator、avatar、progress、slider）。
 4. 选择与浮层（select、combobox、command、menu 家族、dialog 家族、popover、tooltip、hover-card、toast、sheet、drawer）。
@@ -163,7 +163,7 @@ root 部件创建显式类型化上下文，部件组件把上下文作为参数
 
 ## 风险与可证伪点
 
-- 1c 的后代与链式条件若无法在场景构建期保持有界 → 退回「部件拥有子节点 + 显式 icon 部件」，代价是 shadcn API 局部偏离，另记 ADR。
-- keyframes 与 presence 若与 ADR-0052 冲突（历史上宿主不推进动效时钟，导致进出场 overlay 不可见）→ 先修宿主帧调度。
-- 主题 oklch 转换与高对比度主题的共存方式需要单独决策。
-- 伪元素绘制盒若影响命中或辅助功能边界 → 退回「部件显式提供装饰元素」，并把差异记进 ADR。
+- 后代与链式条件由样式引擎步骤 1 的位事实与结构匹配器交付，按 [样式引擎-方案](样式引擎-方案.md) 的风险表用 1000 节点基准表面的悬停计数器证伪；关系事实无法保持有界时退回「部件拥有子节点 + 显式 icon 部件」，代价是 shadcn API 局部偏离，另记 ADR。
+- keyframes 与 presence 在样式引擎步骤 6 落地，ADR 0079 已取代 0052 的 paint-only 范围；宿主帧调度（历史上不推进动效时钟，导致进出场 overlay 不可见）仍是前置条件。
+- 主题 oklch 转换沿用 ADR 0070；高对比度由 ADR 0073 决定为 forced-colors 的 used-value 规则，不再维护第三套高对比度主题表。
+- 伪元素绘制盒在样式引擎步骤 3 落地，ADR 0077 已定 `::before`/`::after` 不参与命中与 UIA；若实现中影响命中或辅助功能边界，退回「部件显式提供装饰元素」，并把差异记进 ADR。
