@@ -1,0 +1,14 @@
+# table: class-order-vectors
+# source: packages/tailwindcss/src/sort.test.ts
+# commit: 30cfc528020405fb69c28d3904758c3cb0e4fd96
+# version: 4.3.5
+# sha256: bb6e83d7d1646f83d67a2e0bc8c69557105b887f39c2ae77fb6db8e767239eb0
+# note: getClassOrder 的期望顺序；设计系统用 sort.test.ts 第 6–14 行的自定义主题，只声明
+# note: --spacing-1/3/4 与 --color-red-500/--color-blue-500。
+# columns: input	expected	line
+py-3 p-1 px-3	p-1 px-3 py-3	19
+px-3 focus:hover:p-3 hover:p-1 py-3	px-3 py-3 hover:p-1 focus:hover:p-3	22
+px-3 py-4! p-1	p-1 px-3 py-4!	25
+py-4! px-3 p-1	p-1 px-3 py-4!	26
+b p-1 a	b a p-1	29
+hover:b focus:p-1 a	hover:b a focus:p-1	30

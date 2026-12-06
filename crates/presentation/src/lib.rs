@@ -16,6 +16,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::sync::Arc;
 
+use zenui_style::cascade::StyleSet;
 use zenui_style::vocabulary::{AttrKey, Role, access_key_character};
 use zenui_style::{Length, StyleDeclaration, StyleList};
 
@@ -579,7 +580,7 @@ type NodeChunk = Arc<[NodeHandle]>;
 /// 子节点序列的块数组。
 ///
 /// 外层句柄是薄的 `Arc<ChunkList>`（单指针）：`Arc<[T]>` 的胖指针会占
-/// 16 B，把元素槽头的 64–96 B 预算挤出；共享仍按块数组的内层 `Arc`
+/// 16 B，把元素槽头的 64–104 B 预算挤出；共享仍按块数组的内层 `Arc`
 /// 完成，不复制块。
 #[derive(Clone)]
 struct ChunkList {
@@ -793,13 +794,15 @@ pub enum SnapshotNode {
 }
 
 /// 快照节点的头预算：`SnapshotNode`（元素槽头与文本槽头的联合）必须
-/// 落在 64–96 B，元素变体决定实际大小。
+/// 落在 64–104 B，元素变体决定实际大小。
 ///
 /// 元素槽头把 `NodeId` 拆成 `NodeRef` 与 runtime 以省下一次对齐填充，
 /// attrs/edit/children 全部外置；内联 `TextEditState`（88 B）会立刻
-/// 破坏预算，因此编辑状态装箱。
+/// 破坏预算，因此编辑状态装箱。类型化声明列表与样式集句柄并存期间，句柄
+/// 占用的 4 B 连同对齐填充让预算比声明列表单独存在时多 8 B；声明列表退役
+/// 后预算回到 96 B。
 const _: () = assert!(std::mem::size_of::<SnapshotNode>() >= 64);
-const _: () = assert!(std::mem::size_of::<SnapshotNode>() <= 96);
+const _: () = assert!(std::mem::size_of::<SnapshotNode>() <= 104);
 
 impl SnapshotNode {
     /// 若当前节点是元素，返回其元素数据。
@@ -864,7 +867,7 @@ impl SnapshotText {
 
 /// 一个已提交元素：稳定身份、tag、呈现属性和已提交子节点顺序。
 ///
-/// 槽头落在 64–96 B 预算内，见 [`SnapshotNode`] 的断言。`NodeId` 由 `NodeRef`
+/// 槽头落在 64–104 B 预算内，见 [`SnapshotNode`] 的断言。`NodeId` 由 `NodeRef`
 /// 与 runtime 重建；attrs 以 boxed slice 持有，edit 只在文本输入上分配；
 /// children 是不可变持久序列，未变化的子序列跨 revision 共享。可聚焦性与
 /// 已挂载动作内联保存；类型化语义（角色、状态、方向、层级、值范围与关系）
@@ -879,6 +882,7 @@ pub struct SnapshotElement {
     pub(crate) tag: &'static str,
     pub(crate) attrs: Box<[SnapshotAttr]>,
     pub(crate) styles: StyleList,
+    pub(crate) style_set: StyleSet,
     pub(crate) edit: Option<Box<TextEditState>>,
     pub(crate) semantics: Option<Arc<SnapshotRichSemantics>>,
     pub(crate) children: SnapshotChildren,
@@ -892,6 +896,7 @@ impl fmt::Debug for SnapshotElement {
             .field("tag", &self.tag)
             .field("attrs", &self.attrs)
             .field("styles", &self.styles)
+            .field("style_set", &self.style_set)
             .field("edit", &self.edit)
             .field("semantics", &self.semantics())
             .field("children", &self.children)
@@ -908,6 +913,7 @@ pub struct SnapshotElementParts {
     tag: &'static str,
     attrs: Box<[SnapshotAttr]>,
     styles: StyleList,
+    style_set: StyleSet,
     edit: Option<Box<TextEditState>>,
     semantics: SnapshotSemantics,
 }
@@ -929,9 +935,18 @@ impl SnapshotElementParts {
             tag,
             attrs: attrs.into_boxed_slice(),
             styles,
+            style_set: StyleSet::EMPTY,
             edit: edit.map(Box::new),
             semantics,
         }
+    }
+
+    /// runtime 专用：登记元素挂载时合成的样式集句柄。
+    #[doc(hidden)]
+    #[must_use]
+    pub fn with_style_set(mut self, style_set: StyleSet) -> Self {
+        self.style_set = style_set;
+        self
     }
 
     /// 载荷内容是否与该元素相同；语义投影的任意字段变化都计为不同。
@@ -942,6 +957,7 @@ impl SnapshotElementParts {
             && self.tag == element.tag
             && self.attrs == element.attrs
             && self.styles == element.styles
+            && self.style_set == element.style_set
             && self.edit == element.edit
             && self.semantics == element.semantics()
     }
@@ -957,6 +973,7 @@ impl SnapshotElementParts {
             tag: self.tag,
             attrs: self.attrs,
             styles: self.styles,
+            style_set: self.style_set,
             edit: self.edit,
             semantics: self.semantics.rich,
             children,
@@ -984,10 +1001,19 @@ impl SnapshotElement {
             tag,
             attrs: attrs.into_boxed_slice(),
             styles,
+            style_set: StyleSet::EMPTY,
             edit: edit.map(Box::new),
             semantics: semantics.rich,
             children: SnapshotChildren::from_nodes(children),
         }
+    }
+
+    /// runtime 专用：登记元素挂载时合成的样式集句柄。
+    #[doc(hidden)]
+    #[must_use]
+    pub fn with_style_set(mut self, style_set: StyleSet) -> Self {
+        self.style_set = style_set;
+        self
     }
 
     /// runtime 专用：路径复制装配元素。
@@ -1041,6 +1067,14 @@ impl SnapshotElement {
     /// 由 `origin` 区分。原始 `class` 字符串不会出现在属性或这里。
     pub fn styles(&self) -> &[StyleDeclaration] {
         self.styles.as_slice()
+    }
+
+    /// 元素挂载时合成的样式集句柄：按原点分层的 sheet 列表。
+    ///
+    /// 句柄在挂载时驻留一次，快照只携带它，不携带解析后的样式与主题。inline
+    /// 声明随快照集成一并进入句柄。
+    pub const fn style_set(&self) -> StyleSet {
+        self.style_set
     }
 
     /// `value` 属性的文本值。

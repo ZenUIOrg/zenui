@@ -17,6 +17,7 @@ proc-macro2.workspace = true
 quote.workspace = true
 rstml.workspace = true
 syn.workspace = true
+zenui-css.workspace = true
 zenui-style.workspace = true
 
 [lints]

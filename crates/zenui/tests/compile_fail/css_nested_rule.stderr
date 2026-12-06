@@ -1,0 +1,5 @@
+error: invalid `css!` block: nested rules are not supported inside a declaration block
+ --> tests/compile_fail/css_nested_rule.rs:5:32
+  |
+5 |     css! { .card { color: red; &:hover { color: blue; } } }
+  |                                ^

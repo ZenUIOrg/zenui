@@ -14,6 +14,7 @@ use std::sync::Arc;
 
 use zenui_core::model::RowSet;
 use zenui_presentation::NodeRef;
+use zenui_style::cascade::StyleSet;
 use zenui_style::vocabulary::Role;
 use zenui_style::{Color, Length, Opacity, Property, StyleValue};
 
@@ -470,6 +471,7 @@ pub(crate) struct AuxHandles {
     pub(crate) attrs: AttrListId,
     pub(crate) class_styles: StyleListId,
     pub(crate) inline_styles: StyleListId,
+    pub(crate) style_set: StyleSet,
     pub(crate) events: EventListId,
     pub(crate) edit: EditStateId,
     pub(crate) bindings: BindingListId,

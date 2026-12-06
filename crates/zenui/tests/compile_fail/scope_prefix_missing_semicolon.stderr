@@ -1,0 +1,5 @@
+error: `scope = <path>;` must end with `;` before the view body
+ --> tests/compile_fail/scope_prefix_missing_semicolon.rs:6:15
+  |
+6 |         <text>"x"</text>
+  |               ^^^

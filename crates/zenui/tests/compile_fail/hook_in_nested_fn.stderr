@@ -1,0 +1,7 @@
+error: unknown class token `card` at 0-based character offset 0 in the class string
+         card
+         ^^^^
+ --> tests/compile_fail/hook_in_nested_fn.rs:7:29
+  |
+7 |         view! { <view class="card" /> }
+  |                             ^^^^^^

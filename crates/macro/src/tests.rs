@@ -550,11 +550,36 @@ fn an_explicit_view_root_rewrites_generated_paths() {
 fn a_malformed_view_root_is_reported_at_its_tokens() {
     let error = expand(quote! { root = 42; <view /> }).unwrap_err();
     assert!(
-        error.to_string().contains("`root` expects a path"),
+        error
+            .to_string()
+            .contains("`root` expects a path, e.g. `root = ::zenui;`"),
         "{error}"
     );
     let error = expand(quote! { root = ::zenui }).unwrap_err();
-    assert!(error.to_string().contains("must end with `;`"), "{error}");
+    assert!(
+        error
+            .to_string()
+            .contains("`root = <path>;` must end with `;` before the view body"),
+        "{error}"
+    );
+}
+
+#[test]
+fn a_malformed_scope_prefix_names_a_sheet_path() {
+    let error = expand(quote! { scope = 42; <view /> }).unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("`scope` expects a path, e.g. `scope = MY_SHEET;`"),
+        "{error}"
+    );
+    let error = expand(quote! { scope = SHEET }).unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("`scope = <path>;` must end with `;` before the view body"),
+        "{error}"
+    );
 }
 
 #[test]
@@ -704,4 +729,429 @@ fn unknown_data_conditions_are_rejected_at_expansion() {
         error.to_string().contains("unknown data attribute key"),
         "{error}"
     );
+}
+
+#[test]
+fn css_blocks_are_hoisted_into_a_scope_sheet_and_injected_into_every_view() {
+    let expanded = expand_component(
+        quote! {},
+        quote! {
+            pub fn Card() -> MountResult<MountPlan> {
+                css! {
+                    .card { --sheen: oklch(1 0 0 / 0.35); }
+                    [data-slot="row"]:has(:checked) [data-slot="label"] { color: var(--color-brand); }
+                }
+                css! { .card:hover { color: red; } .footer { color: blue; } }
+                let open = signal(false);
+                view! { <view class="card flex"><Probe /></view> }
+                view! { <view class="footer" /> }
+            }
+        },
+    )
+    .expect("a component with `css!` blocks expands");
+    let tokens = expanded.to_string();
+    assert!(
+        tokens.contains("Sheet :: scope (& [\"card\" , \"footer\"])"),
+        "两个块合成一张表，hook 按首次出现去重：{tokens}"
+    );
+    assert!(
+        tokens.contains("static __ZENUI_SCOPE : :: zenui :: style :: cascade :: Sheet"),
+        "{tokens}"
+    );
+    assert!(
+        !tokens.contains("css !"),
+        "`css!` 语句已从函数体移除：{tokens}"
+    );
+    assert_eq!(
+        tokens.matches("scope = __ZENUI_SCOPE ;").count(),
+        2,
+        "函数体里每个 `view!` 都拿到作用域表：{tokens}"
+    );
+    assert!(tokens.contains("let open = signal (false) ;"), "{tokens}");
+}
+
+#[test]
+fn a_component_without_css_keeps_its_body_and_its_views_unscoped() {
+    let expanded = expand_component(
+        quote! {},
+        quote! {
+            fn Probe() -> MountResult<MountPlan> {
+                view! { <view class="flex" /> }
+            }
+        },
+    )
+    .expect("a component without `css!` expands");
+    let tokens = expanded.to_string();
+    assert!(!tokens.contains("__ZENUI_SCOPE"), "{tokens}");
+    assert!(!tokens.contains("in_scope"), "{tokens}");
+}
+
+#[test]
+fn css_outside_a_statement_position_is_rejected() {
+    let error = expand_component(
+        quote! {},
+        quote! {
+            fn Probe() -> MountResult<MountPlan> {
+                let sheet = css! { .card { color: red; } };
+                view! { <view /> }
+            }
+        },
+    )
+    .unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("`css!` must be a statement in a `#[component]` function"),
+        "{error}"
+    );
+}
+
+#[test]
+fn css_inside_a_nested_item_is_left_to_the_css_macro() {
+    let expanded = expand_component(
+        quote! {},
+        quote! {
+            fn Probe() -> MountResult<MountPlan> {
+                fn helper() {
+                    css! { .card { color: red; } }
+                }
+                view! { <view /> }
+            }
+        },
+    )
+    .expect("a nested item is not rewritten");
+    let tokens = expanded.to_string();
+    assert!(tokens.contains("css !"), "嵌套 item 自带作用域：{tokens}");
+    assert!(!tokens.contains("__ZENUI_SCOPE"), "{tokens}");
+}
+
+#[test]
+fn an_attributed_css_statement_is_rejected() {
+    for block in [
+        quote! { .ghost { color: red; } },
+        quote! { .ghost { color: red; &:hover { color: blue; } } },
+    ] {
+        let error = expand_component(
+            quote! {},
+            quote! {
+                fn Probe() -> MountResult<MountPlan> {
+                    #[cfg(any())]
+                    css! { #block }
+                    view! { <view /> }
+                }
+            },
+        )
+        .unwrap_err();
+        let message = error.to_string();
+        assert!(
+            message.contains("`css!` does not accept attributes"),
+            "{message}"
+        );
+        assert!(
+            !message.contains("invalid `css!` block"),
+            "属性先于块结构被拒绝：{message}"
+        );
+    }
+}
+
+#[test]
+fn a_view_inside_a_nested_item_gets_no_scope() {
+    let expanded = expand_component(
+        quote! {},
+        quote! {
+            fn Probe() -> MountResult<MountPlan> {
+                css! { .card { color: red; } }
+                fn helper() -> MountResult<MountPlan> {
+                    view! { <view class="card" /> }
+                }
+                view! { <view>{helper}</view> }
+            }
+        },
+    )
+    .expect("a nested item is not rewritten");
+    let tokens = expanded.to_string();
+    assert_eq!(tokens.matches("view !").count(), 2, "{tokens}");
+    assert_eq!(
+        tokens.matches("scope = __ZENUI_SCOPE ;").count(),
+        1,
+        "只有函数体里的 `view!` 拿到作用域表，嵌套 `fn` 里的拿不到：{tokens}"
+    );
+}
+
+#[test]
+fn a_view_with_its_own_scope_prefix_is_rejected_inside_a_scoped_component() {
+    let error = expand_component(
+        quote! {},
+        quote! {
+            fn Probe() -> MountResult<MountPlan> {
+                css! { .card { color: red; } }
+                view! { scope = OTHER; <view /> }
+            }
+        },
+    )
+    .unwrap_err();
+    assert!(
+        error.to_string().contains("remove the `scope = …` prefix"),
+        "{error}"
+    );
+}
+
+#[test]
+fn invalid_css_blocks_are_rejected_with_the_scanner_diagnostic() {
+    let error = expand_component(
+        quote! {},
+        quote! {
+            fn Probe() -> MountResult<MountPlan> {
+                css! { .card { color: red; &:hover { color: blue; } } }
+                view! { <view /> }
+            }
+        },
+    )
+    .unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("nested rules are not supported inside a declaration block"),
+        "{error}"
+    );
+    let error = expand_component(
+        quote! {},
+        quote! {
+            fn Probe() -> MountResult<MountPlan> {
+                css! { @layer components { .card { color: red; } } }
+                view! { <view /> }
+            }
+        },
+    )
+    .unwrap_err();
+    assert!(
+        error.to_string().contains("unsupported at-rule `@layer`"),
+        "{error}"
+    );
+}
+
+#[test]
+fn the_css_macro_outside_a_component_expands_to_a_compile_error() {
+    let expanded = css_outside_component(quote! { .card { color: red; } });
+    let tokens = expanded.to_string();
+    assert!(tokens.contains("compile_error"), "{tokens}");
+    assert!(
+        tokens.contains("only allowed as a statement inside a `#[component]` function"),
+        "{tokens}"
+    );
+}
+
+#[test]
+fn hooks_get_const_assertions_and_markers_stay_out_of_them() {
+    let expanded = expand(quote! {
+        scope = SHEET;
+        <view class="card group peer/sidebar flex" />
+    })
+    .expect("a scoped view with a hook and markers expands");
+    let tokens = expanded.to_string();
+    assert!(
+        tokens.contains("& SHEET"),
+        "作用域表直接引用组件级 static：{tokens}"
+    );
+    assert!(
+        !tokens.contains("__ZENUI_SCOPE_SHEET"),
+        "节点块里不再声明 static：{tokens}"
+    );
+    assert!(
+        tokens.contains(
+            "const _ : () = assert ! (SHEET . declares_hook (\"card\") , \
+             \"class hook `card` is not declared"
+        ),
+        "{tokens}"
+    );
+    assert!(
+        !tokens.contains("declares_hook (\"group\")")
+            && !tokens.contains("declares_hook (\"peer/sidebar\")"),
+        "标记不是 hook：{tokens}"
+    );
+    assert!(
+        tokens.contains(
+            "Sheet :: interned_class_tokens (& [\"card\" , \"group\" , \"peer/sidebar\" , \"flex\"])"
+        ),
+        "{tokens}"
+    );
+    assert!(
+        tokens.contains(
+            ":: zenui :: view :: PlanNode :: in_scope (:: zenui :: view :: PlanNode :: \
+             with_caller_sheet ("
+        ),
+        "{tokens}"
+    );
+}
+
+#[test]
+fn an_unscoped_view_keeps_the_vocabulary_diagnostic_and_accepts_markers() {
+    let error = expand(quote! { <view class="group flex p-44" /> }).unwrap_err();
+    let message = error.to_string();
+    assert!(
+        message.contains("`p-44` at 0-based character offset 11"),
+        "{message}"
+    );
+    let expanded = expand(quote! { <view class="group peer/named flex" /> })
+        .expect("markers are built in, not vocabulary tokens");
+    let tokens = expanded.to_string();
+    assert!(
+        tokens
+            .contains("Sheet :: interned_class_tokens (& [\"group\" , \"peer/named\" , \"flex\"])"),
+        "{tokens}"
+    );
+    assert!(
+        !tokens.contains("StyleDeclaration :: new (Property ::"),
+        "标记不产生声明：{tokens}"
+    );
+}
+
+#[test]
+fn roots_of_one_template_reference_the_same_scope_and_interned_token_sheets() {
+    let expanded = expand(quote! {
+        scope = SHEET;
+        <view class="card" />
+        <view class="card" />
+    })
+    .expect("two roots expand");
+    let tokens = expanded.to_string();
+    assert!(
+        !tokens.contains("static __ZENUI"),
+        "节点块里不再声明 static：{tokens}"
+    );
+    assert_eq!(tokens.matches("& SHEET").count(), 2, "{tokens}");
+    assert_eq!(
+        tokens
+            .matches("Sheet :: interned_class_tokens (& [\"card\"])")
+            .count(),
+        2,
+        "{tokens}"
+    );
+}
+
+#[test]
+fn nested_views_inherit_the_scope_of_the_enclosing_template() {
+    let expanded = expand(quote! {
+        scope = SHEET;
+        <view>
+            <Probe content={|| view! { <text /> }} />
+            <For each={rows} key={|row| row.id}>{ |row| view! { <text /> } }</For>
+            <Show when={open} fallback={|| view! { <text /> }} />
+        </view>
+    })
+    .expect("nested views expand");
+    let tokens = expanded.to_string();
+    assert_eq!(
+        tokens.matches("scope = SHEET ;").count(),
+        3,
+        "外层前缀之外，三个嵌套 `view!` 各自拿到同一个作用域：{tokens}"
+    );
+}
+
+#[test]
+fn a_nested_view_with_its_own_scope_is_rejected() {
+    let error = expand(quote! {
+        scope = SHEET;
+        <view>{|| view! { scope = OTHER; <text /> }}</view>
+    })
+    .unwrap_err();
+    assert!(
+        error.to_string().contains("remove the `scope = …` prefix"),
+        "{error}"
+    );
+}
+
+#[test]
+fn a_view_hidden_in_another_macro_receives_the_enclosing_scope() {
+    let expanded = expand(quote! {
+        scope = SHEET;
+        <view>{|| plan! { view! { <text /> } }}</view>
+    })
+    .expect("a nested view hidden in another macro expands");
+    assert_eq!(
+        expanded.to_string().matches("scope = SHEET ;").count(),
+        1,
+        "{expanded}"
+    );
+}
+
+#[test]
+fn a_css_block_hidden_in_a_template_is_rejected() {
+    let error = expand(quote! {
+        scope = SHEET;
+        <view>{|| plan! { css! { .card { color: red; } } }}</view>
+    })
+    .unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("`css!` must be a statement in a `#[component]` function"),
+        "{error}"
+    );
+}
+
+#[test]
+fn a_view_hidden_in_another_macro_receives_the_component_scope() {
+    let expanded = expand_component(
+        quote! {},
+        quote! {
+            fn Probe() -> MountResult<MountPlan> {
+                css! { .card { color: red; } }
+                plan! { view! { <view class="card" /> } }
+            }
+        },
+    )
+    .expect("a view hidden in another macro expands");
+    let tokens = expanded.to_string();
+    assert_eq!(
+        tokens.matches("scope = __ZENUI_SCOPE ;").count(),
+        1,
+        "{tokens}"
+    );
+}
+
+#[test]
+fn a_css_block_hidden_in_another_macro_is_rejected() {
+    let error = expand_component(
+        quote! {},
+        quote! {
+            fn Probe() -> MountResult<MountPlan> {
+                css! { .card { color: red; } }
+                discard! { css! { .hidden { color: red; } } }
+                view! { <view class="card" /> }
+            }
+        },
+    )
+    .unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("`css!` must be a statement in a `#[component]` function"),
+        "{error}"
+    );
+}
+
+#[test]
+fn an_unscoped_template_leaves_nested_views_untouched() {
+    let expanded = expand(quote! { <view>{|| view! { <text /> }}</view> })
+        .expect("an unscoped template expands");
+    assert!(!expanded.to_string().contains("scope ="), "{expanded}");
+}
+
+#[test]
+fn a_scoped_component_node_carries_the_caller_sheet_to_its_root() {
+    let expanded = expand(quote! {
+        scope = SHEET;
+        <Probe class="card group" />
+    })
+    .expect("a scoped component node expands");
+    let tokens = expanded.to_string();
+    assert!(
+        tokens.contains(
+            ":: zenui :: view :: PlanNode :: in_scope (:: zenui :: view :: PlanNode :: \
+             with_caller_sheet (:: zenui :: view :: component ("
+        ),
+        "{tokens}"
+    );
+    assert!(tokens.contains(". class ("), "{tokens}");
 }

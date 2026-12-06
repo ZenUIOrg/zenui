@@ -1,0 +1,5 @@
+error: `css!` must be a statement in a `#[component]` function
+ --> tests/compile_fail/css_in_expression.rs:5:18
+  |
+5 |     let _sheet = css! { .card { color: red; } };
+  |                  ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^

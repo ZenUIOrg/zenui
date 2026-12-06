@@ -2421,6 +2421,10 @@ name = "zenui-core"
 version = "0.1.0"
 
 [[package]]
+name = "zenui-css"
+version = "0.1.0"
+
+[[package]]
 name = "zenui-host"
 version = "0.1.0"
 dependencies = [
@@ -2435,6 +2439,7 @@ dependencies = [
  "quote",
  "rstml",
  "syn 3.0.10",
+ "zenui-css",
  "zenui-style",
 ]
 
