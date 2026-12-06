@@ -7,9 +7,10 @@ use zenui::prelude::*;
 use zenui::presentation::{PresentationSnapshot, SnapshotElement, SnapshotOrientation};
 use zenui::style::Property;
 use zenui::style::vocabulary::Role;
+use zenui::ui::behavior::kernel::{ChangeDetails, ChangeReason, ChangeSource};
 use zenui::ui::{Pagination, PaginationCurrent, PaginationOptions};
 
-use super::support::{click_pointer, label_id, only_role, snapshot, state, texts};
+use super::support::{click_pointer, hit, label_id, only_role, snapshot, state, texts};
 
 type Log = Rc<RefCell<Vec<usize>>>;
 
@@ -35,7 +36,7 @@ fn mount(
         .mount(move || {
             let on_change = {
                 let log = Rc::clone(&log);
-                move |page: usize| log.borrow_mut().push(page)
+                move |page: usize, _details: ChangeDetails| log.borrow_mut().push(page)
             };
             view! {
                 <Pagination
@@ -185,7 +186,7 @@ fn controlled_values_wait_for_the_parent_and_clamp_on_read() {
                 *holder.borrow_mut() = Some(page);
                 let on_change = {
                     let log = Rc::clone(&log);
-                    move |next: usize| log.borrow_mut().push(next)
+                    move |next: usize, _details: ChangeDetails| log.borrow_mut().push(next)
                 };
                 view! {
                     <view>
@@ -389,7 +390,7 @@ fn an_unnamed_pagination_is_rejected_at_mount() {
                     current={1_usize}
                     total_pages={5usize}
                     label="  "
-                    on_change={|_page: usize| {}}
+                    on_change={|_page: usize, _details: ChangeDetails| {}}
                     options={PaginationOptions::default()}
                 />
             }
@@ -398,5 +399,210 @@ fn an_unnamed_pagination_is_rejected_at_mount() {
     assert!(
         matches!(error, MountError::Component("Pagination")),
         "{error:?}"
+    );
+}
+
+/// 一次公开回调收到的目标页、原因与来源。
+type Seen = Rc<RefCell<Vec<(usize, ChangeReason, ChangeSource)>>>;
+
+/// 挂载一张从第 3 页起步的非受控分页；回调记录详情，并按 `cancel` 决定
+/// 是否取消这次变化。
+fn mount_details(cancel: bool) -> (Runtime, Seen) {
+    let seen: Seen = Rc::new(RefCell::new(Vec::new()));
+    let mut runtime = Runtime::with_clock(FakeClock::new());
+    runtime
+        .mount({
+            let seen = Rc::clone(&seen);
+            move || {
+                view! {
+                    <Pagination
+                        current={3_usize}
+                        total_pages={5usize}
+                        label="Results"
+                        on_change={move |page: usize, details: ChangeDetails| {
+                            seen.borrow_mut().push((page, details.reason(), details.source()));
+                            if cancel {
+                                details.cancel();
+                            }
+                        }}
+                        options={PaginationOptions::default()}
+                    />
+                }
+            }
+        })
+        .expect("mount");
+    (runtime, seen)
+}
+
+/// 五个可按下部件各自的目标页与原因。每张分页都从第 3 页起步；点击当前页
+/// 是无操作，所以页码按钮用第 2 页。
+fn parts() -> [(&'static str, usize, ChangeReason); 5] {
+    [
+        ("Next page", 4, ChangeReason::NextPress),
+        ("Previous page", 2, ChangeReason::PreviousPress),
+        ("First page", 1, ChangeReason::FirstPress),
+        ("Last page", 5, ChangeReason::LastPress),
+        ("2", 2, ChangeReason::ItemPress),
+    ]
+}
+
+/// 用指定指针种类完成一次按下与抬起。
+fn press_with(runtime: &mut Runtime, node: NodeId, pointer_type: PointerType) {
+    for kind in [PointerEventKind::Down, PointerEventKind::Up] {
+        runtime
+            .dispatch_pointer(
+                PointerInput::new(kind, 1, pointer_type, Point::new(10.0, 10.0))
+                    .with_button(Some(MouseButton::Primary))
+                    .with_hit_path(Some(hit(node))),
+            )
+            .expect("pointer turn");
+    }
+}
+
+#[test]
+fn a_pointer_press_reports_the_part_s_reason_and_the_pointer_kind_that_produced_it() {
+    for (pointer_type, source) in [
+        (PointerType::Mouse, ChangeSource::Mouse),
+        (PointerType::Touch, ChangeSource::Touch),
+        (PointerType::Pen, ChangeSource::Pen),
+    ] {
+        for (label, page, reason) in parts() {
+            let (mut runtime, seen) = mount_details(false);
+            let node = label_id(&runtime, label);
+            press_with(&mut runtime, node, pointer_type);
+            assert_eq!(
+                *seen.borrow(),
+                [(page, reason, source)],
+                "part `{label}` with {pointer_type:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn a_keyboard_activation_reports_the_part_s_reason_from_the_keyboard() {
+    for (label, page, reason) in parts() {
+        let (mut runtime, seen) = mount_details(false);
+        let node = label_id(&runtime, label);
+        runtime.focus_node(node).expect("focus the part");
+        runtime.keydown_node(node, Key::Enter).expect("enter");
+        assert_eq!(
+            *seen.borrow(),
+            [(page, reason, ChangeSource::Keyboard)],
+            "part `{label}`"
+        );
+    }
+}
+
+#[test]
+fn a_click_without_a_pointer_sequence_reports_the_part_s_reason_from_a_virtual_source() {
+    for (label, page, reason) in parts() {
+        let (mut runtime, seen) = mount_details(false);
+        let node = label_id(&runtime, label);
+        runtime
+            .dispatch_intent(Intent::click(node))
+            .expect("click turn");
+        assert_eq!(
+            *seen.borrow(),
+            [(page, reason, ChangeSource::Virtual)],
+            "part `{label}`"
+        );
+    }
+}
+
+#[test]
+fn a_uia_selection_reports_item_press_from_a_virtual_source() {
+    let (mut runtime, seen) = mount_details(false);
+    let four = label_id(&runtime, "4");
+    runtime
+        .change_node_with_subject(four, true, ChangeSubject::Selected)
+        .expect("UIA select page 4");
+    assert_eq!(
+        *seen.borrow(),
+        [(4, ChangeReason::ItemPress, ChangeSource::Virtual)]
+    );
+}
+
+#[test]
+fn cancelling_leaves_the_uncontrolled_page_where_it_was() {
+    let (mut runtime, seen) = mount_details(true);
+    let four = label_id(&runtime, "4");
+    click_pointer(&mut runtime, four, 0);
+    assert_eq!(seen.borrow().len(), 1, "the callback still runs once");
+    assert_eq!(
+        selected(&snapshot(&runtime), "3"),
+        Some(true),
+        "a cancelled change does not commit"
+    );
+    assert_eq!(selected(&snapshot(&runtime), "4"), Some(false));
+    // 取消后当前页仍是 3：下一页提案的是 4，而不是 5。
+    let next = label_id(&runtime, "Next page");
+    click_pointer(&mut runtime, next, 200);
+    assert_eq!(
+        *seen.borrow(),
+        [
+            (4, ChangeReason::ItemPress, ChangeSource::Mouse),
+            (4, ChangeReason::NextPress, ChangeSource::Mouse),
+        ]
+    );
+}
+
+#[test]
+fn cancelling_a_controlled_proposal_withdraws_only_that_proposal() {
+    let seen: Seen = Rc::new(RefCell::new(Vec::new()));
+    let mut runtime = Runtime::with_clock(FakeClock::new());
+    runtime
+        .mount({
+            let seen = Rc::clone(&seen);
+            move || {
+                let page = signal(3_usize);
+                view! {
+                    <view>
+                        <Pagination
+                            current={page}
+                            total_pages={5usize}
+                            label="Results"
+                            on_change={move |next: usize, details: ChangeDetails| {
+                                seen.borrow_mut().push((next, details.reason(), details.source()));
+                                details.cancel();
+                            }}
+                            options={PaginationOptions::default()}
+                        />
+                        <button
+                            aria:label="sync-four"
+                            on:click={move || page.set(4)}
+                        >"sync"</button>
+                    </view>
+                }
+            }
+        })
+        .expect("mount");
+    let four = label_id(&runtime, "4");
+    click_pointer(&mut runtime, four, 0);
+    click_pointer(&mut runtime, four, 200);
+    assert_eq!(
+        *seen.borrow(),
+        [
+            (4, ChangeReason::ItemPress, ChangeSource::Mouse),
+            (4, ChangeReason::ItemPress, ChangeSource::Mouse),
+        ],
+        "a cancelled proposal is withdrawn, so the same request is asked again"
+    );
+    assert_eq!(
+        selected(&snapshot(&runtime), "3"),
+        Some(true),
+        "the parent never wrote the page, so the controlled page stays"
+    );
+    let sync = label_id(&runtime, "sync-four");
+    runtime.click_node(sync).expect("parent writes");
+    assert_eq!(
+        selected(&snapshot(&runtime), "4"),
+        Some(true),
+        "cancel withdraws the proposal without taking the parent's authority"
+    );
+    assert_eq!(
+        seen.borrow().len(),
+        2,
+        "the parent's own write is not a proposal"
     );
 }

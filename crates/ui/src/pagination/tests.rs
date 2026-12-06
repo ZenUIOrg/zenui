@@ -1,6 +1,6 @@
 //! 分页选项与值来源的单元契约；交互矩阵经 facade 的 ui harness 覆盖。
 
-use zenui_behavior::kernel::ChangeReason;
+use zenui_behavior::kernel::{ChangeDetails, ChangeReason};
 use zenui_macro::view;
 use zenui_runtime::{Intent, Runtime};
 
@@ -27,7 +27,7 @@ fn current_normalizes_an_uncontrolled_page() {
 }
 
 /// 适配器给每个分页部件配置的激活原因；经 `test_seam` 观察落地的
-/// `Command::Activate`，不涉及公开回调（分页回调不携带原因）。
+/// `Command::Activate`，不涉及公开回调。
 fn mount_pager() -> Runtime {
     let mut runtime = Runtime::new();
     runtime
@@ -38,7 +38,7 @@ fn mount_pager() -> Runtime {
                     current={3_usize}
                     total_pages={5_usize}
                     label="Results"
-                    on_change={|_page: usize| {}}
+                    on_change={|_page: usize, _details: ChangeDetails| {}}
                     options={PaginationOptions::new()}
                 />
             }
