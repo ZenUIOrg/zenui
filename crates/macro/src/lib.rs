@@ -38,10 +38,11 @@ pub fn view(input: TokenStream1) -> TokenStream1 {
 ///
 /// 函数体里的 `css!` 语句被收集成组件的作用域表（一张组件级的 `static`），函数体里
 /// 的 `view!` 拿到这张表。作用域规则按 token 套用到函数体里每个宏调用的 token 树：
-/// 文本上出现在函数体里的 `view!`（包括嵌在其它宏 token 树里的）都拿到这张表，
+/// 函数体语句与表达式里的 `view!`（包括嵌在其它宏 token 树里的）都拿到这张表，
 /// 已经在作用域里还手写 `scope = …` 前缀的 `view!` 与藏在 token 树里的 `css!` 是
-/// 编译错误。由 `macro_rules!` 定义体展开出来的 `view!` 不在函数体的 token 里，
-/// 拿不到组件的作用域表。
+/// 编译错误。嵌套 item（`fn`、`impl`、`const`、`static`、`mod` …）里的 `view!` 不在
+/// 函数体的语句与表达式里，拿不到组件的作用域表，等同于写在组件之外。`css!` 语句
+/// 上带属性是编译错误：属性宏先于 `cfg` 生效，属性不会被应用。
 #[proc_macro_attribute]
 pub fn component(attribute: TokenStream1, item: TokenStream1) -> TokenStream1 {
     expand_component(attribute.into(), item.into())
@@ -53,10 +54,11 @@ pub fn component(attribute: TokenStream1, item: TokenStream1) -> TokenStream1 {
 ///
 /// 它只允许作为 `#[component]` 函数体里的语句：`#[component]` 在展开期收集
 /// 这些块、校验块结构并把它们声明的 class hook 合成组件的作用域表，再从
-/// 函数体里移除。出现在其它位置的 `css!` 展开成编译错误。
+/// 函数体里移除。出现在其它位置的 `css!` 展开成编译错误，语句上带属性也是
+/// 编译错误。
 ///
-/// 作用域表只给文本上出现在函数体里的 `view!`；由 `macro_rules!` 定义体展开出来的
-/// `view!` 拿不到它。
+/// 作用域表只给函数体语句与表达式里的 `view!`；嵌套 item（`fn`、`impl`、
+/// `const`、`static`、`mod` …）与 `macro_rules!` 定义体里的 `view!` 拿不到它。
 #[proc_macro]
 pub fn css(input: TokenStream1) -> TokenStream1 {
     css_outside_component(input.into()).into()
@@ -127,16 +129,22 @@ fn parse_view_prefix(input: ParseStream<'_>) -> syn::Result<Option<(String, syn:
     }
     let _: syn::Ident = input.parse()?;
     let _: syn::Token![=] = input.parse()?;
+    // `root` 是宏根（crate 路径），`scope` 是一张 `Sheet` static 的路径。
+    let example = if name == "root" {
+        "::zenui"
+    } else {
+        "MY_SHEET"
+    };
     let path = input.parse::<syn::Path>().map_err(|error| {
         syn::Error::new(
             error.span(),
-            format!("`{name}` expects a path, e.g. `{name} = ::zenui;`"),
+            format!("`{name}` expects a path, e.g. `{name} = {example};`"),
         )
     })?;
     if !input.peek(syn::Token![;]) {
         return Err(syn::Error::new(
             input.span(),
-            "macro root configuration must end with `;` before the view body",
+            format!("`{name} = <path>;` must end with `;` before the view body"),
         ));
     }
     input.parse::<syn::Token![;]>()?;

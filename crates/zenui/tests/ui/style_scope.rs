@@ -1,7 +1,9 @@
 //! `css!` 作用域表在快照里的落点：元素只带 `StyleSet` 句柄。
 //!
 //! 作用域由 `#[component]` 重写函数体注入：组件自己创建的元素带本组件的表，
-//! 子组件的根元素同时带父组件的表，子组件内部的元素不带父组件的表。
+//! 子组件的根元素同时带父组件的表，子组件内部的元素不带父组件的表。子组件根上
+//! 两张表都在 components 原点，子组件自己的在前、父组件的在后：级联键的其余
+//! 部分相同时父作用域胜出。
 
 #![allow(unused_braces)]
 
@@ -54,6 +56,20 @@ fn Twin() -> MountResult<MountPlan> {
     view! {
         <view class="card" label="left" />
         <view class="card" label="right" />
+    }
+}
+
+/// 嵌套 item 里的 `view!` 不属于组件：它等同于写在组件之外的 `view!`。
+#[component]
+fn Host() -> MountResult<MountPlan> {
+    css! { .host { color: red; } }
+    fn helper() -> MountResult<MountPlan> {
+        view! { <view class="flex" label="helper" /> }
+    }
+    view! {
+        <view class="host" label="host">
+            {Children::from(helper)}
+        </view>
     }
 }
 
@@ -114,6 +130,8 @@ fn a_child_root_belongs_to_the_parent_scope_and_its_interior_does_not() {
     runtime.mount(|| view! { <Panel /> }).expect("mount");
 
     let leaf = element(&runtime, "leaf");
+    // 子组件根上两张作用域表都在 components 原点：子组件自己的在前，父组件的在后。
+    // 级联键的其余部分相同时后写者胜，所以父作用域胜过子组件自己的作用域。
     assert_eq!(hooks(&leaf), [["leaf", "leaf-text"], ["panel", "label"]]);
     assert_eq!(tokens(&leaf), [["leaf"]]);
 
@@ -173,6 +191,20 @@ fn two_roots_of_one_component_share_one_handle() {
     );
     assert_eq!(hooks(&left), [["card"]]);
     assert_eq!(tokens(&left), [["card"]]);
+}
+
+#[test]
+fn a_view_inside_a_nested_fn_is_outside_the_component_scope() {
+    let mut runtime = Runtime::with_clock(FakeClock::new());
+    runtime.mount(|| view! { <Host /> }).expect("mount");
+
+    let host = element(&runtime, "host");
+    assert_eq!(hooks(&host), [["host"]]);
+
+    // 嵌套 `fn` 里的 `view!` 拿不到组件的作用域表，等同于组件之外的 `view!`。
+    let helper = element(&runtime, "helper");
+    assert!(hooks(&helper).is_empty());
+    assert_eq!(tokens(&helper), [["flex"]]);
 }
 
 #[test]

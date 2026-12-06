@@ -50,7 +50,54 @@ fn origin_precedence_is_a_total_order_with_important_reversed() {
         .collect();
     assert_eq!(ranks, (0..8).collect::<Vec<_>>());
 
+    // 八个组合一个不漏：四个原点乘两种重要性，名次恰好是 0..8。
+    let origins = [
+        Origin::Base,
+        Origin::Components,
+        Origin::Utilities,
+        Origin::Inline,
+    ];
+    let mut all: Vec<u8> = origins
+        .iter()
+        .flat_map(|origin| {
+            [Importance::Normal, Importance::Important]
+                .into_iter()
+                .map(|importance| origin.precedence(importance))
+        })
+        .collect();
+    all.sort_unstable();
+    assert_eq!(all, (0..8).collect::<Vec<_>>());
+
+    // normal 的层序：base < components < utilities < inline。
+    let normal = [
+        Origin::Base,
+        Origin::Components,
+        Origin::Utilities,
+        Origin::Inline,
+    ];
+    for pair in normal.windows(2) {
+        assert!(
+            pair[0].precedence(Importance::Normal) < pair[1].precedence(Importance::Normal),
+            "{:?} < {:?}",
+            pair[0],
+            pair[1],
+        );
+    }
     // important 的层序是 normal 的反转，inline 留在最上层。
+    let important = [
+        Origin::Utilities,
+        Origin::Components,
+        Origin::Base,
+        Origin::Inline,
+    ];
+    for pair in important.windows(2) {
+        assert!(
+            pair[0].precedence(Importance::Important) < pair[1].precedence(Importance::Important),
+            "{:?} < {:?}",
+            pair[0],
+            pair[1],
+        );
+    }
     for origin in [Origin::Base, Origin::Components, Origin::Utilities] {
         assert_eq!(
             origin.layer_rank(Importance::Important),
@@ -61,6 +108,13 @@ fn origin_precedence_is_a_total_order_with_important_reversed() {
     assert_eq!(Origin::Inline.layer_rank(Importance::Normal), 3);
     assert_eq!(Origin::Inline.layer_rank(Importance::Important), 3);
     assert_eq!(Origin::Inline.precedence(Importance::Important), 7);
+    // 全部 normal 声明低于全部 important 声明。
+    for origin in origins {
+        assert!(
+            origin.precedence(Importance::Normal) < 4,
+            "{origin:?} 的 normal 声明应在 important 之下",
+        );
+    }
 }
 
 #[test]
@@ -155,6 +209,10 @@ fn class_token_sheets_intern_by_content() {
     assert_eq!(first.tokens(), Some(&["flex", "gap-3"][..]));
     assert_eq!(SheetRef::new(first), SheetRef::new(second));
     assert_ne!(SheetRef::new(first), SheetRef::new(other));
+    // 当前的限制：驻留按书写顺序比较，顺序不同就是两张表；步骤 1 的规范化
+    // 会消除这个差别。
+    let reordered = Sheet::interned_class_tokens(&["gap-3", "flex"]);
+    assert!(!std::ptr::eq(first, reordered));
 }
 
 #[test]

@@ -1294,7 +1294,10 @@ mod scope_tests {
 
     static OUTER: Sheet = Sheet::scope(&["outer"]);
     static INNER: Sheet = Sheet::scope(&["inner"]);
-    static TOKENS: Sheet = Sheet::class_tokens(&["flex"]);
+
+    fn tokens() -> &'static Sheet {
+        Sheet::interned_class_tokens(&["flex"])
+    }
 
     fn element(tag: &'static str) -> PlanNode {
         super::element(tag, Vec::new(), Vec::new())
@@ -1330,7 +1333,7 @@ mod scope_tests {
 
     #[test]
     fn an_element_takes_the_scope_and_the_caller_sheet_into_its_compose_input() {
-        let node = element("view").in_scope(&OUTER).with_caller_sheet(&TOKENS);
+        let node = element("view").in_scope(&OUTER).with_caller_sheet(tokens());
         assert_eq!(scopes(&node), vec![&["outer"][..]]);
         assert_eq!(callers(&node), vec![&["flex"][..]]);
     }
@@ -1348,6 +1351,9 @@ mod scope_tests {
         };
         let mut nodes = roots((child.mount)().expect("child mounts"));
 
+        // 子组件的根上两张作用域表都在 components 原点：子组件自己的在前，父组件
+        // 的在后。级联键的其余部分相同时后写者胜，所以父作用域胜过子组件自己的
+        // 作用域——调用方覆盖被调用方的默认值，与 utilities 覆盖 components 同理。
         assert_eq!(scopes(&nodes[0]), vec![&["inner"][..], &["outer"][..]]);
         let PlanNode::Element(root) = &nodes[0] else {
             panic!("expected an element");
@@ -1453,7 +1459,7 @@ mod scope_tests {
     #[test]
     fn a_caller_sheet_on_a_component_reaches_its_root() {
         let child = component("Child", move || Ok(MountPlan::new(vec![element("view")])));
-        let PlanNode::Component(child) = child.with_caller_sheet(&TOKENS) else {
+        let PlanNode::Component(child) = child.with_caller_sheet(tokens()) else {
             panic!("expected a component");
         };
         let nodes = roots((child.mount)().expect("child mounts"));

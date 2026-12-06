@@ -40,7 +40,7 @@ facade 只有八类入口。除 `prelude` 是便利汇总外，每个公开类�
 
 默认配置下，前三组路径就是规范路径。`MountError`、`MountResult`、`MountPlan` 的规范路径在 `zenui::view`，根上的同名项是宏输出冻结的别名；宏仍同时生成 `::zenui::view::MountPlan`，两处指向同一类型。这三个根别名是当前唯一的重复路径，删除它们需要同时修改宏展开与全部编译失败快照。
 
-`css!` 只允许作为 `#[component]` 函数体里的语句：`#[component]` 收集函数体里的 `css!` 块，合成 `::zenui::style::cascade::Sheet::scope(&[hook…])` 的组件级 `static`，并给函数体里每个 `view!` 注入 `scope = <static>;` 前缀（文本上出现在函数体里的 `view!`，`macro_rules!` 定义体展开出来的 `view!` 拿不到）；`css!` 出现在其它位置时展开成编译错误。作用域表只作用于本组件创建的元素与子组件的根元素。
+`css!` 只允许作为 `#[component]` 函数体里的语句：`#[component]` 收集函数体里的 `css!` 块，合成 `::zenui::style::cascade::Sheet::scope(&[hook…])` 的组件级 `static`，并给函数体语句与表达式里的每个 `view!` 注入 `scope = <static>;` 前缀（嵌在其它宏 token 树里的也算）；`css!` 出现在其它位置时展开成编译错误，语句上带属性也是编译错误。嵌套 item（`fn`、`impl`、`const`、`static`、`mod` …）与 `macro_rules!` 定义体里的 `view!` 拿不到组件的作用域表，等同于写在组件之外的 `view!`。作用域表只作用于本组件创建的元素与子组件的根元素；子组件根元素上两张作用域表都在 components 原点，子组件自己的在前、父组件的在后，级联键的其余部分相同时父作用域胜出。
 
 宏根可配置：`view!` 在模板前写 `root = <path>;`，`#[component]` 写 `#[component(root = <path>)]`。`#[component]` 的参数可以标注 `#[optional]`，省略时取 `Default::default()`；参数上的其它属性是展开期错误。生成的 `view::*`、`style::*`、`memo`、`once`、`MountError`、`MountResult` 与 `MountPlan` 全部从该根出发；应用省略配置即可。内部 crate 不依赖 facade，使用 `root = ::zenui_runtime;`——runtime 的 crate 根 re-export 同一组契约类型（`view`、`style`、`memo`、`once` 与三个挂载类型），因此不需要 `extern crate … as zenui` 别名。根配置只接受路径；格式错误在展开期报错，快照在 `crates/zenui/tests/compile_fail/`。
 

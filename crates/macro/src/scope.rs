@@ -3,8 +3,10 @@
 //! 函数式过程宏只看到自己的 token，无法影响后面的 `view!`；作用域由
 //! `#[component]` 重写函数体实现：收集函数体里的 `css!` 语句，用
 //! `zenui-css` 的扫描器校验块结构并取出选择器声明的 class hook，合成一个
-//! 常量作用域表，再给函数体里每个 `view!` 注入 `scope = <表>;` 前缀。
-//! `view!` 为非工具类 token 生成的 const 断言读的正是这张表。
+//! 组件级的 `static` 作用域表，再给函数体语句与表达式里的每个 `view!` 注入
+//! `scope = <表>;` 前缀。`view!` 为非工具类 token 生成的 const 断言读的正是
+//! 这张表。嵌套 item（`fn`、`impl`、`const`、`static`、`mod` …）自带作用域，
+//! 里面的 `view!` 不注入。
 
 use proc_macro2::{Delimiter, Group, Spacing, TokenStream, TokenTree};
 use quote::{format_ident, quote};
@@ -14,7 +16,7 @@ use zenui_css::syntax::{
     Delimiter as CssDelimiter, Spacing as CssSpacing, SyntaxError, Token as CssToken,
 };
 
-/// 作用域表常量的名字；`#[component]` 声明它，`view!` 的展开引用它。
+/// 作用域表 `static` 的名字；`#[component]` 声明它，`view!` 的展开引用它。
 pub(crate) const SCOPE_CONST: &str = "__ZENUI_SCOPE";
 
 /// 宏路径的最后一段是否是给定的名字。
@@ -60,6 +62,19 @@ impl VisitMut for ScopeCollector {
         if let Stmt::Macro(stmt_macro) = stmt
             && is_macro(&stmt_macro.mac, "css")
         {
+            if let Some(attribute) = stmt_macro.attrs.first() {
+                // 属性宏先于 `cfg` 生效：语句被移除，属性永远不会被应用。带
+                // `#[cfg]` 的块照样声明 hook、照样在展开期校验，所以拒绝。
+                self.errors.push(syn::Error::new_spanned(
+                    attribute,
+                    "`css!` does not accept attributes: `#[cfg(…)]` and other attributes on a \
+                     `css!` statement are not applied, because `#[component]` removes the \
+                     statement before `cfg` runs; put the condition on the whole component, or \
+                     keep the condition inside the block with `@media`, `@container` or \
+                     `@supports`",
+                ));
+                return;
+            }
             self.blocks.push(stmt_macro.mac.clone());
             *stmt = Stmt::Expr(Expr::Verbatim(TokenStream::new()), None);
             return;
@@ -104,6 +119,7 @@ impl<'a> ScopeInjector<'a> {
 }
 
 impl VisitMut for ScopeInjector<'_> {
+    // 嵌套 item 里的 `view!` 不属于组件：它等同于写在组件之外的 `view!`。
     fn visit_item_mut(&mut self, _item: &mut syn::Item) {}
 
     fn visit_macro_mut(&mut self, mac: &mut syn::Macro) {
@@ -144,9 +160,10 @@ pub(crate) fn rewrite_component_body(
     injector.finish()?;
     let name = format_ident!("{SCOPE_CONST}");
     Ok(quote! {
-        // 只有函数体里的 `view!` 引用这张表；没有 `view!` 的组件不因此报警告。
-        // 表是组件级的 static：函数体里每个 `view!` 根引用的是同一张表。
-        #[allow(dead_code)]
+        // 只有函数体里的 `view!` 引用这张表；表是组件级的 static：函数体里每个
+        // `view!` 根引用的是同一张表。宏生成的 static 不触发 dead_code，
+        // `pass/css_without_view.rs` 在 `#![deny(dead_code)]` 下钉住这一点。
+        #[doc(hidden)]
         static #name: #root::style::cascade::Sheet =
             #root::style::cascade::Sheet::scope(&[#(#hooks),*]);
     })

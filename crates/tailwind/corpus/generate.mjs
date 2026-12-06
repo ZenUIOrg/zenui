@@ -25,14 +25,18 @@ const TAILWIND_VERSION = '4.3.5'
 const TAILWIND_COMMIT = '30cfc528020405fb69c28d3904758c3cb0e4fd96'
 const INPUT_CSS = '@import "tailwindcss" source(none);\n@source inline("%s");\n'
 const BANNER = '/*! tailwindcss v4.3.5 | MIT License | https://tailwindcss.com */\n'
+// 默认媒体特性。Chrome 158 不支持 inverted-colors（两个取值都是 false），所以
+// 不声明它：状态里只放浏览器能求值的特性。
 const BASE_MEDIA = {
   'prefers-color-scheme': 'light',
   'prefers-reduced-motion': 'no-preference',
   'prefers-contrast': 'no-preference',
   'forced-colors': 'none',
-  'inverted-colors': 'none',
 }
 const DEFAULT_VIEWPORT = { width: 1024, height: 768 }
+// pointer / any-pointer / hover / any-hover 不受 Emulation.setEmulatedMedia 影响，
+// 由触摸仿真驱动。
+const POINTER_FEATURES = ['pointer', 'any-pointer', 'hover', 'any-hover']
 const DEFAULT_FIXTURE = '<div data-probe></div>'
 
 // Tailwind 的 utils/escape.ts 是 CSSOM 的「序列化标识符」算法，与浏览器的
@@ -214,25 +218,45 @@ async function openBrowser(browser, work) {
       rules() {
         const styles = []
         const properties = []
-        const walk = (rules, context) => {
+        const declarationsOf = (style) => {
+          const declarations = []
+          for (let index = 0; index < style.length; index += 1) {
+            const name = style[index]
+            declarations.push([name, style.getPropertyValue(name), style.getPropertyPriority(name)])
+          }
+          return declarations
+        }
+        // owner 是最近一层样式规则的选择器：CSSNestedDeclarations 没有自己的
+        // 选择器，它的声明属于外层样式规则（嵌套 at-rule 里的也一样）。声明按
+        // 源码顺序入列：样式规则自己的声明在前，嵌套节点里的在后。conditions 是
+        // 到这条规则为止的 @media 与 @supports 条件；嵌套在样式规则里的条件规则
+        // 与外层规则同名，只有条件生效时才算命中。
+        const walk = (rules, context, owner, conditions) => {
           for (const rule of rules) {
             if (rule instanceof CSSStyleRule) {
-              const declarations = []
-              for (let index = 0; index < rule.style.length; index += 1) {
-                const name = rule.style[index]
-                declarations.push([name, rule.style.getPropertyValue(name), rule.style.getPropertyPriority(name)])
-              }
-              styles.push({ selector: rule.selectorText, context, declarations })
+              styles.push({ selector: rule.selectorText, context, conditions, declarations: declarationsOf(rule.style) })
+              walk(rule.cssRules, context, rule.selectorText, conditions)
+            } else if (rule instanceof CSSNestedDeclarations) {
+              if (owner === null) throw new Error('CSSNestedDeclarations 没有外层样式规则')
+              styles.push({ selector: owner, context, conditions, declarations: declarationsOf(rule.style) })
             } else if (rule instanceof CSSPropertyRule) {
               properties.push({ name: rule.name, syntax: rule.syntax, inherits: rule.inherits, initial_value: rule.initialValue })
             } else if (rule.cssRules) {
               const label = rule.conditionText ?? rule.media?.mediaText ?? rule.name ?? ''
-              walk(rule.cssRules, context ? context + ' ' + label : label)
+              let next = conditions
+              if (rule instanceof CSSMediaRule) next = [...conditions, { type: 'media', text: rule.media.mediaText }]
+              else if (rule instanceof CSSSupportsRule) next = [...conditions, { type: 'supports', text: rule.conditionText }]
+              walk(rule.cssRules, context ? context + ' ' + label : label, owner, next)
             }
           }
         }
-        walk(document.getElementById('sheet').sheet.cssRules, '')
+        walk(document.getElementById('sheet').sheet.cssRules, '', null, [])
         return { styles, properties }
+      },
+      conditionsActive(conditions) {
+        return conditions.every((condition) =>
+          condition.type === 'media' ? matchMedia(condition.text).matches : CSS.supports(condition.text),
+        )
       },
       read(target, pseudo, names) {
         const element = document.querySelector(target)
@@ -376,10 +400,34 @@ async function runEntry(browser, prepared, entry) {
     deviceScaleFactor: 1,
     mobile: false,
   })
+  const touch =
+    media.pointer === 'coarse' ||
+    media['any-pointer'] === 'coarse' ||
+    media.hover === 'none' ||
+    media['any-hover'] === 'none'
+  await browser.send(
+    'Emulation.setTouchEmulationEnabled',
+    touch ? { enabled: true, maxTouchPoints: 1 } : { enabled: false },
+  )
   await browser.send('Emulation.setEmulatedMedia', {
     media: entry.mediaType ?? 'screen',
-    features: Object.entries(media).map(([name, value]) => ({ name, value })),
+    features: Object.entries(media)
+      .filter(([name]) => !POINTER_FEATURES.includes(name))
+      .map(([name, value]) => ({ name, value })),
   })
+  // 声明的每个媒体特性与媒体类型都必须真的生效，否则条目记录的是一个浏览器没有
+  // 求值过的状态。
+  const queries = [
+    ...Object.entries(media).map(([name, value]) => `(${name}: ${value})`),
+    entry.mediaType ?? 'screen',
+  ]
+  const active = await browser.evaluate(
+    `[${queries.map((query) => JSON.stringify(query)).join(',')}].map((query) => matchMedia(query).matches)`,
+  )
+  const inactive = queries.filter((_, index) => !active[index])
+  if (inactive.length) {
+    throw new Error(`${id}: 媒体查询 ${inactive.join('、')} 没有生效，Chrome 无法仿真这个状态`)
+  }
   await browser.evaluate(`document.getElementById('sheet').textContent = ${JSON.stringify(css)}`)
   await browser.evaluate(
     `window.__zenui.setup(${JSON.stringify(host + fixture + '</div>')}, ${JSON.stringify(classOn)}, ${JSON.stringify(classes)}, ${JSON.stringify(dir)})`,
@@ -433,6 +481,8 @@ async function runEntry(browser, prepared, entry) {
     // 命中规则的选择器与浏览器给出的特异性（选择器列表取其中最高的）。
     const selectors = new Set()
     const specificity = new Map()
+    // 命中规则声明的 CSS 文本；完整性检查用它，不经过下面的 CSSOM 遍历。
+    const declared = []
     const add = (rule) => {
       selectors.add(rule.selectorList.text)
       let best = null
@@ -443,6 +493,9 @@ async function runEntry(browser, prepared, entry) {
         }
       }
       if (best !== null) specificity.set(rule.selectorList.text, best)
+      if (rule.origin === 'regular') {
+        declared.push({ selector: rule.selectorList.text, cssText: rule.style.cssText })
+      }
     }
     for (const match of matched.matchedCSSRules ?? []) add(match.rule)
     let listed = !pseudoElement
@@ -452,7 +505,7 @@ async function runEntry(browser, prepared, entry) {
       listed = pseudo !== undefined
       for (const match of pseudo?.matches ?? []) add(match.rule)
     }
-    return { selectors, specificity, listed }
+    return { selectors, specificity, listed, declared }
   }
 
   // key 在级联顺序上是否排在 other 之后：逐位比较，第一个不同的位置决定先后。
@@ -470,8 +523,11 @@ async function runEntry(browser, prepared, entry) {
   const cascadeWinner = (name, matching) => {
     let best = null
     let bestKey = null
+    let bestDeclared = null
+    let bestPriority = null
+    let bestSelector = null
     for (const rule of owned) {
-      if (!matching.includes(rule.owner) || !fullMatched.has(rule.selector)) continue
+      if (!matching.includes(rule.owner) || !rule.active || !fullMatched.has(rule.selector)) continue
       const declaration = rule.declarations.find(([declared]) => declared === name)
       if (declaration === undefined) continue
       const spec = specificity.get(rule.selector)
@@ -483,12 +539,31 @@ async function runEntry(browser, prepared, entry) {
       if (better) {
         bestKey = key
         best = rule.owner
+        bestDeclared = declaration[1]
+        bestPriority = declaration[2]
+        bestSelector = rule.selector
       }
     }
     if (best === null) {
       throw new Error(`${id}: ${name} 的写入者 ${matching.join(',')} 里找不到命中当前状态且声明了它的规则`)
     }
-    return best
+    return { owner: best, declared: bestDeclared, priority: bestPriority, selector: bestSelector }
+  }
+  // 声明的指定值里引用、且没有回退的自定义属性。
+  const referencedCustomProperties = (value) => {
+    const found = []
+    for (const match of value.matchAll(/var\(\s*(--[A-Za-z0-9_-]+)\s*(,?)/g)) {
+      if (match[2] === '') found.push(match[1])
+    }
+    return found
+  }
+  const customValues = new Map()
+  const customValue = async (property) => {
+    if (!customValues.has(property)) {
+      const [value] = await read([property])
+      customValues.set(property, value)
+    }
+    return customValues.get(property)
   }
   const read = (names) =>
     browser.evaluate(
@@ -517,7 +592,15 @@ async function runEntry(browser, prepared, entry) {
       if (value !== '') logical.set(`${name}|${value}`, { name, value, physical })
       for (const mapped of physical) declarations.push([mapped, value, priority])
     }
-    owned.push({ index, owner, selector: rule.selector, declarations })
+    owned.push({ index, owner, selector: rule.selector, conditions: rule.conditions, declarations })
+  }
+  const conditionLists = [...new Set(owned.map((rule) => JSON.stringify(rule.conditions)))]
+  if (conditionLists.length) {
+    const active = await browser.evaluate(
+      `[${conditionLists.join(',')}].map((conditions) => window.__zenui.conditionsActive(conditions))`,
+    )
+    const byList = new Map(conditionLists.map((key, index) => [key, active[index]]))
+    for (const rule of owned) rule.active = byList.get(JSON.stringify(rule.conditions))
   }
   for (const { name, value, physical } of logical.values()) {
     const probe = await browser.evaluate(`(() => {
@@ -562,7 +645,7 @@ async function runEntry(browser, prepared, entry) {
       if (!writers.has(name)) writers.set(name, new Map())
       const byOwner = writers.get(name)
       if (!byOwner.has(rule.owner)) byOwner.set(rule.owner, new Set())
-      byOwner.get(rule.owner).add(rule.selector)
+      byOwner.get(rule.owner).add(rule)
     }
   }
   const names = [...writers.keys()].sort()
@@ -571,7 +654,48 @@ async function runEntry(browser, prepared, entry) {
   }
   names.sort()
 
-  const { selectors: fullMatched, specificity, listed } = await matchedSelectors()
+  const { selectors: fullMatched, specificity, listed, declared } = await matchedSelectors()
+  // 完整性：候选类名命中的每条规则声明的每个 longhand 都必须有记录。命中的规则与
+  // 它们的声明文本取自浏览器的 CDP 响应，不经过 CSSOM 遍历，所以遍历漏掉的节点
+  // （例如 CSSNestedDeclarations）会让生成失败，而不是静默少记一个属性。
+  const recorded = new Set(names)
+  const expanded = new Map()
+  const longhandsOf = async (cssText) => {
+    if (!expanded.has(cssText)) {
+      expanded.set(
+        cssText,
+        await browser.evaluate(`(() => {
+          const style = document.createElement('div').style
+          style.cssText = ${JSON.stringify(cssText)}
+          return [...style]
+        })()`),
+      )
+    }
+    return expanded.get(cssText)
+  }
+  const unrecorded = []
+  for (const rule of declared) {
+    const owner = ownerOf(rule.selector, needles)
+    if (owner === null || !classes.includes(owner)) continue
+    for (const declaredName of await longhandsOf(rule.cssText)) {
+      for (const name of physicalNames(declaredName, direction) ?? [declaredName]) {
+        if (!recorded.has(name)) unrecorded.push(`${name}（${owner}）`)
+      }
+    }
+  }
+  if (unrecorded.length) {
+    throw new Error(`${id}: 命中的规则声明了没有记录的属性：${[...new Set(unrecorded)].join('、')}`)
+  }
+  // 命中的规则里，每个类名最高的特异性；注释里的 (a,b,c) 断言对着它核对。
+  const matchedSpecificity = {}
+  for (const selector of fullMatched) {
+    const owner = ownerOf(selector, needles)
+    if (owner === null || !classes.includes(owner)) continue
+    const spec = specificity.get(selector)
+    const key = [spec.a, spec.b, spec.c]
+    const previous = matchedSpecificity[owner]
+    if (previous === undefined || laterKey(key, previous)) matchedSpecificity[owner] = key
+  }
   const full = await read(names)
   // 没有任何 class 时的读数；CDP 不列出 ::placeholder 之类的伪元素规则，
   // 这类条目只能按「单独的值是否不同于控制组」判断规则是否命中。
@@ -625,8 +749,8 @@ async function runEntry(browser, prepared, entry) {
     }
     // 写入者是声明了这个 longhand 的类；其中在当前状态下规则命中的才参与级联。
     const matching = [...byOwner.entries()]
-      .filter(([owner, selectors]) => {
-        if ([...selectors].some((selector) => fullMatched.has(selector))) return true
+      .filter(([owner, rules]) => {
+        if ([...rules].some((rule) => rule.active && fullMatched.has(rule.selector))) return true
         if (listed) return false
         return only[owner][index] !== control[index] || without[owner][index] !== value
       })
@@ -655,10 +779,59 @@ async function runEntry(browser, prepared, entry) {
         // 去掉任何一个写入者都不改变最终值：等值并列，或最终值被别的属性改写
         // （border-style: none 把宽度归零、currentColor 取别的类写的 color）。
         // 观测分不出谁胜出，按级联顺序取语法上的胜者。
-        winner = [cascadeWinner(name, matching)]
+        winner = [cascadeWinner(name, matching).owner]
+      }
+    }
+    // 胜者守卫：记录为胜者的写入者必须改变探针上这个 longhand 的计算值，或者它的
+    // 声明与基线等值（声明的值就是无类时的值）。后者用「把胜出的声明内联到探针上」
+    // 证明：内联声明不受 :visited 的隐私限制，也不经过级联，如果内联后计算值不同于
+    // 级联下的值，说明 Chrome 在级联里忽略了这个声明，胜者不可信。
+    let invalidAtComputedValueTime = false
+    for (const owner of winner) {
+      if (only[owner][index] !== control[index] || without[owner][index] !== value) continue
+      // 胜者不改变探针的计算值。胜出规则的声明取自浏览器的 CDP 响应（CSSOM 会把
+      // :visited 规则里受隐私限制的属性值藏成空串），内联到探针上：内联声明不经过
+      // 级联，也不受 :visited 的隐私限制。计算值必须与级联下的一致，否则 Chrome 在
+      // 级联里忽略了这个声明，胜者不可信。
+      const effective = cascadeWinner(name, matching)
+      let cssText = null
+      for (const rule of declared) {
+        if (rule.selector !== effective.selector) continue
+        const names = await longhandsOf(rule.cssText)
+        if (names.some((found) => (physicalNames(found, direction) ?? [found]).includes(name))) {
+          cssText = rule.cssText
+        }
+      }
+      if (cssText === null) {
+        throw new Error(`${id}: ${name} 的胜出规则 ${effective.selector} 在浏览器的命中规则里没有声明它`)
+      }
+      if (!pseudoElement) {
+        const inline = await browser.evaluate(`(() => {
+          const element = document.querySelector(${JSON.stringify(target)})
+          const previous = element.getAttribute('style')
+          element.style.cssText = previous === null ? ${JSON.stringify(cssText)} : previous + ';' + ${JSON.stringify(cssText)}
+          const reading = getComputedStyle(element).getPropertyValue(${JSON.stringify(name)})
+          if (previous === null) element.removeAttribute('style')
+          else element.setAttribute('style', previous)
+          return reading
+        })()`)
+        if (inline !== value) {
+          throw new Error(
+            `${id}: ${name} 的胜者 ${owner} 在级联里不改变探针的计算值（${value}，无类时 ${control[index]}），` +
+              `把胜出规则的声明内联到探针上却得到 ${inline}：Chrome 在级联里忽略了这个声明`,
+          )
+        }
+      }
+      // 与基线等值。胜出的声明引用了探针上没有计算值、也没有回退的自定义属性时，
+      // 它在计算值阶段无效，参考值是回退值。
+      // CSSOM 把含 var() 的简写展开成空串的 longhand，这种情形看整条规则的声明文本。
+      const declaredText = effective.declared === '' ? cssText : effective.declared
+      for (const property of referencedCustomProperties(declaredText)) {
+        if ((await customValue(property)) === '') invalidAtComputedValueTime = true
       }
     }
     winners[name] = { value, winner, matched, affects }
+    if (invalidAtComputedValueTime) winners[name].invalid_at_computed_value_time = true
   }
   await browser.evaluate(`window.__zenui.setClasses(${JSON.stringify(classOn)}, ${JSON.stringify(classes)})`)
 
@@ -679,6 +852,7 @@ async function runEntry(browser, prepared, entry) {
       ...(entry.target ? { target } : {}),
     },
     class_order: classOrder,
+    specificity: Object.fromEntries(Object.keys(matchedSpecificity).sort().map((owner) => [owner, matchedSpecificity[owner]])),
     preamble: layers.preamble,
     theme: layers.theme,
     css: layers.utilities,

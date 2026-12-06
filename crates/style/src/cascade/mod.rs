@@ -191,7 +191,10 @@ impl Sheet {
     }
 
     /// 一个 class 属性的 token 表。
-    pub const fn class_tokens(tokens: &'static [&'static str]) -> Self {
+    ///
+    /// 只给 crate 内部用：公开的入口是 [`Sheet::interned_class_tokens`]。内容相同
+    /// 的 token 表必须驻留成同一张，[`SheetRef`] 按地址比较时才会相等。
+    pub(crate) const fn class_tokens(tokens: &'static [&'static str]) -> Self {
         Self {
             source: SheetSource::ClassTokens(tokens),
             hooks: &[],
@@ -203,6 +206,9 @@ impl Sheet {
     /// `view!` 用它给带 class 的节点取表：同一个字面量列表在不同节点、不同组件
     /// 实例里是同一张表，[`SheetRef`] 按地址比较时才会相等。作用域表不走这里，
     /// 它们的身份是各自的 `static`。
+    ///
+    /// 两个当前的限制：驻留按书写顺序比较，`flex p-4` 与 `p-4 flex` 是两张不同的
+    /// 表，步骤 1 的规范化会消除这个差别；驻留表在进程内一直存活，不回收。
     pub fn interned_class_tokens(tokens: &'static [&'static str]) -> &'static Sheet {
         static SHEETS: OnceLock<Mutex<HashMap<Vec<&'static str>, &'static Sheet>>> =
             OnceLock::new();
@@ -512,6 +518,9 @@ impl StyleSet {
     pub const EMPTY: Self = Self(0);
 
     /// 规范化并驻留一份内容，返回它的句柄。
+    ///
+    /// 驻留表在进程内一直存活，不回收；`u32` 的 id 空间耗尽时 panic。步骤 1 把
+    /// 驻留换成有界或可失败的入口，公开 API 不再 panic。
     pub fn intern(parts: StyleSetParts) -> Self {
         let parts = parts.normalized();
         let mut registry = registry();

@@ -677,14 +677,14 @@ mod tests {
             NATURAL_COMPARE_VECTORS,
             "packages/tailwindcss/src/utils/compare.test.ts",
             "9e871715545809993d86efdb4870e0102db51738937850dfefd2e28212fba380",
-            "28920af7fc9ed5cc1b7ad25aabbef809f8e44e47c03b97f861a5c41745706865",
+            "43fd622968d1d73d85666db880a05331579c7733f3f5c02f80f5d3476ed5fb5d",
         ),
         (
             "class-order-vectors.tsv",
             CLASS_ORDER_VECTORS,
             "packages/tailwindcss/src/sort.test.ts",
             "bb6e83d7d1646f83d67a2e0bc8c69557105b887f39c2ae77fb6db8e767239eb0",
-            "1286f5354a1656467f1385a4489e106378b4d8d3d92b1f8695adace6b56f107a",
+            "5513759b1a2cbd392582e447f67e990447c0b7500b2c89f672fbe6d66839590f",
         ),
         (
             "reference-vectors.tsv",

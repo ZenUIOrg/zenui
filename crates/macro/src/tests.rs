@@ -550,11 +550,36 @@ fn an_explicit_view_root_rewrites_generated_paths() {
 fn a_malformed_view_root_is_reported_at_its_tokens() {
     let error = expand(quote! { root = 42; <view /> }).unwrap_err();
     assert!(
-        error.to_string().contains("`root` expects a path"),
+        error
+            .to_string()
+            .contains("`root` expects a path, e.g. `root = ::zenui;`"),
         "{error}"
     );
     let error = expand(quote! { root = ::zenui }).unwrap_err();
-    assert!(error.to_string().contains("must end with `;`"), "{error}");
+    assert!(
+        error
+            .to_string()
+            .contains("`root = <path>;` must end with `;` before the view body"),
+        "{error}"
+    );
+}
+
+#[test]
+fn a_malformed_scope_prefix_names_a_sheet_path() {
+    let error = expand(quote! { scope = 42; <view /> }).unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("`scope` expects a path, e.g. `scope = MY_SHEET;`"),
+        "{error}"
+    );
+    let error = expand(quote! { scope = SHEET }).unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("`scope = <path>;` must end with `;` before the view body"),
+        "{error}"
+    );
 }
 
 #[test]
@@ -798,6 +823,59 @@ fn css_inside_a_nested_item_is_left_to_the_css_macro() {
     let tokens = expanded.to_string();
     assert!(tokens.contains("css !"), "嵌套 item 自带作用域：{tokens}");
     assert!(!tokens.contains("__ZENUI_SCOPE"), "{tokens}");
+}
+
+#[test]
+fn an_attributed_css_statement_is_rejected() {
+    for block in [
+        quote! { .ghost { color: red; } },
+        quote! { .ghost { color: red; &:hover { color: blue; } } },
+    ] {
+        let error = expand_component(
+            quote! {},
+            quote! {
+                fn Probe() -> MountResult<MountPlan> {
+                    #[cfg(any())]
+                    css! { #block }
+                    view! { <view /> }
+                }
+            },
+        )
+        .unwrap_err();
+        let message = error.to_string();
+        assert!(
+            message.contains("`css!` does not accept attributes"),
+            "{message}"
+        );
+        assert!(
+            !message.contains("invalid `css!` block"),
+            "属性先于块结构被拒绝：{message}"
+        );
+    }
+}
+
+#[test]
+fn a_view_inside_a_nested_item_gets_no_scope() {
+    let expanded = expand_component(
+        quote! {},
+        quote! {
+            fn Probe() -> MountResult<MountPlan> {
+                css! { .card { color: red; } }
+                fn helper() -> MountResult<MountPlan> {
+                    view! { <view class="card" /> }
+                }
+                view! { <view>{helper}</view> }
+            }
+        },
+    )
+    .expect("a nested item is not rewritten");
+    let tokens = expanded.to_string();
+    assert_eq!(tokens.matches("view !").count(), 2, "{tokens}");
+    assert_eq!(
+        tokens.matches("scope = __ZENUI_SCOPE ;").count(),
+        1,
+        "只有函数体里的 `view!` 拿到作用域表，嵌套 `fn` 里的拿不到：{tokens}"
+    );
 }
 
 #[test]

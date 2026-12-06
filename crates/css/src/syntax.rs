@@ -125,9 +125,9 @@ impl std::error::Error for SyntaxError {}
 ///
 /// 接受的形状是「规则列表」：样式规则是「选择器 + 声明块」，声明块里只有声明；
 /// 条件 at-rule（`@media`、`@container`、`@supports`、`@starting-style`）包含
-/// 规则，`@keyframes` 包含关键帧块，`@property`、`@font-face`、`@page` 包含
-/// 声明。其它 at-rule 与声明块里的嵌套规则都被拒绝。注释在进入宏之前已被
-/// Rust 的词法器丢弃，不会出现在 token 流里。
+/// 规则，`@keyframes` 包含关键帧块，`@property` 包含声明。其余 at-rule 与声明块里
+/// 的嵌套规则都被拒绝。注释在进入宏之前已被 Rust 的词法器丢弃，不会出现在
+/// token 流里。
 ///
 /// # Errors
 ///
@@ -186,7 +186,7 @@ impl Scanner {
                                 self.sheet(block, &path)?
                             }
                             "keyframes" => self.keyframes(block, &path)?,
-                            "property" | "font-face" | "page" => self.declarations(block, &path)?,
+                            "property" => self.declarations(block, &path)?,
                             other => {
                                 return Err(SyntaxError::new(
                                     format!("unsupported at-rule `@{other}`"),
@@ -581,6 +581,18 @@ mod tests {
         let error = error("@layer components { .card { color: red; } }");
         assert_eq!(error.message(), "unsupported at-rule `@layer`");
         assert_eq!(error.path(), [0]);
+    }
+
+    /// 支持的 at-rule 只有 `@media`、`@container`、`@supports`、
+    /// `@starting-style`、`@keyframes` 与 `@property`。
+    #[test]
+    fn font_face_and_page_are_rejected() {
+        let font_face = error("@font-face { font-family: Zen; }");
+        assert_eq!(font_face.message(), "unsupported at-rule `@font-face`");
+        assert_eq!(font_face.path(), [0]);
+        let page = error("@page { margin: 1cm; }");
+        assert_eq!(page.message(), "unsupported at-rule `@page`");
+        assert_eq!(page.path(), [0]);
     }
 
     #[test]

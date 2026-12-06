@@ -28,7 +28,7 @@
   "input_css": "@import \"tailwindcss\" source(none);\n@source inline(\"%s\");\n",
   "banner": "/*! tailwindcss v4.3.5 | MIT License | https://tailwindcss.com */",
   "generate": "node generate.mjs --tools <tools> --work <work> --browser <chrome.exe> --out <corpus> [--check]",
-  "entry_count": 615,
+  "entry_count": 614,
   "base_css_sha256": "755ab5c824833808662ba47832eea4c8e7cac644d4d04ca3e97563a390a7758c",
-  "corpus_sha256": "b072ee620731761473fb2574e75f74b9b8a64ed39f0f3ceba32dca9a4b6df6da"
+  "corpus_sha256": "bc1f5079756e62f2a141cb254810687ee28d22ce0943fcd4fe26171425ab7f79"
 }

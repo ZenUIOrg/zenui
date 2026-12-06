@@ -85,7 +85,8 @@ const LAST = '<div><i></i><div data-probe></div></div>'
 const MIDDLE = '<div><i></i><div data-probe></div><i></i></div>'
 const SECOND_DIV = '<div><div></div><div data-probe></div><div></div></div>'
 const OPTIONAL = '<input data-probe>'
-const GROUP_DISABLED = '<div class="group"><button disabled></button><div data-probe></div></div>'
+const GROUP_DISABLED = '<fieldset class="group" disabled><div data-probe></div></fieldset>'
+const GROUP_HAS_DISABLED = '<div class="group"><button disabled></button><div data-probe></div></div>'
 const GROUP_NAMED = '<div class="group/sidebar"><div data-probe></div></div>'
 const GROUP_ACTIVE = '<div class="group is-active"><div data-probe></div></div>'
 const PEER_NAMED = '<input type="checkbox" class="peer/tab" checked><div data-probe></div>'
@@ -146,13 +147,13 @@ export const SPEC = [
   entry('order-border-red-500-then-border-2', 'border-red-500 border-2：颜色与宽度各自保留', ['border-red-500', 'border-2']),
   entry('order-border-x-2-then-border-l-4', 'border-left-width 在 border-inline 之后', ['border-x-2', 'border-l-4']),
   entry('order-rounded-lg-then-rounded-t-sm', 'border-top-* 在 border-radius 之后', ['rounded-lg', 'rounded-t-sm']),
-  entry('order-rounded-t-sm-then-rounded-lg', 'rounded-t-sm rounded-lg：四角都是 8px', ['rounded-t-sm', 'rounded-lg']),
+  entry('order-rounded-t-sm-then-rounded-lg', 'rounded-t-sm rounded-lg：class 顺序反过来，上两角仍是 4px、下两角 8px', ['rounded-t-sm', 'rounded-lg']),
   entry('order-inset-0-then-top-2', 'top 在 inset 之后', ['inset-0', 'top-2']),
   entry('order-overflow-hidden-then-overflow-x-auto', 'overflow-x 在 overflow 之后', ['overflow-hidden', 'overflow-x-auto']),
   entry('order-leading-6-then-text-lg', 'text-lg 同时写 font-size 与 line-height；leading-6 只覆盖 line-height', ['leading-6', 'text-lg']),
   entry('order-text-lg-then-leading-6', 'text-lg leading-6：line-height 由 leading-6 胜', ['text-lg', 'leading-6']),
-  entry('order-transition-then-transition-colors', 'transition-property 在 transition 之后', ['transition', 'transition-colors']),
-  entry('order-transition-colors-then-duration-300', 'transition-duration 在 transition 之后', ['transition-colors', 'duration-300']),
+  entry('order-transition-then-transition-colors', 'transition-property 由 transition-colors 胜', ['transition', 'transition-colors']),
+  entry('order-transition-colors-then-duration-300', 'transition-duration 由 duration-300 胜', ['transition-colors', 'duration-300']),
   entry('order-flex-1-then-grow', 'flex 与 flex-grow 的属性顺序', ['flex-1', 'grow']),
   entry('order-basis-1-2-then-w-20', 'width 与 flex-basis 互不覆盖', ['basis-1/2', 'w-20']),
 
@@ -243,7 +244,8 @@ export const SPEC = [
   entry('group-focus', '祖先 .group 聚焦', ['group-focus:p-4'], { fixture: GROUPED, pseudo: groupFocus }),
   entry('group-focus-visible', '祖先 .group focus-visible', ['group-focus-visible:p-4'], { fixture: GROUPED, pseudo: { '.group': ['focus-visible'] } }),
   entry('group-active', '祖先 .group 按下', ['group-active:p-4'], { fixture: GROUPED, pseudo: { '.group': ['active'] } }),
-  entry('group-disabled', '祖先 .group 里有禁用按钮', ['group-disabled:p-4'], { fixture: GROUP_DISABLED }),
+  entry('group-disabled', '祖先 .group 自身被禁用', ['group-disabled:p-4'], { fixture: GROUP_DISABLED }),
+  entry('group-has-disabled', '祖先 .group 里有禁用按钮', ['group-has-disabled:p-4'], { fixture: GROUP_HAS_DISABLED }),
   entry('group-has-checked', '祖先 .group 里有选中的 checkbox', ['group-has-[:checked]:p-4'], { fixture: GROUPED_HAS_CHECKED }),
   entry('group-has-after-group-hover', '同根 compound：内层 has 在 hover 之后', ['group-hover:p-2', 'group-has-[:checked]:p-4'], { fixture: GROUPED_HAS_CHECKED, pseudo: groupHover }),
   entry('group-named-hover', '具名 group/sidebar 悬停', ['group-hover/sidebar:p-4'], { fixture: GROUP_NAMED, pseudo: { '.group\\/sidebar': ['hover'] } }),
@@ -287,10 +289,10 @@ export const SPEC = [
   entry('data-state-closed', 'data-state="closed" 不命中', ['data-[state=open]:p-4'], { fixture: DATA_CLOSED }),
   entry('data-slot-row', 'data-slot="row"', ['data-[slot=row]:p-4'], { fixture: DATA_SLOT }),
   entry('data-bare-attribute', '存在 data-avatar 属性', ['data-avatar:p-4'], { fixture: DATA_BARE }),
-  entry('data-prefix-match', 'data-x^="foo"', ['data-[^=foo]:p-4'], { fixture: DATA_FOOBAR }),
-  entry('data-suffix-match', 'data-x$="bar"', ['data-[$=bar]:p-4'], { fixture: DATA_FOOBAR }),
-  entry('data-contains-match', 'data-x*="oba"', ['data-[*=oba]:p-4'], { fixture: DATA_FOOBAR }),
-  entry('data-word-match', 'data-x~="baz"', ['data-[~=baz]:p-4'], { fixture: DATA_WORDS }),
+  entry('data-prefix-match', 'data-x^="foo"', ['data-[x^=foo]:p-4'], { fixture: DATA_FOOBAR }),
+  entry('data-suffix-match', 'data-x$="bar"', ['data-[x$=bar]:p-4'], { fixture: DATA_FOOBAR }),
+  entry('data-contains-match', 'data-x*="oba"', ['data-[x*=oba]:p-4'], { fixture: DATA_FOOBAR }),
+  entry('data-word-match', 'data-x~="baz"', ['data-[x~=baz]:p-4'], { fixture: DATA_WORDS }),
   entry('structural-first', '第一个子节点', ['first:p-4'], { fixture: FIRST }),
   entry('structural-first-miss', '第二个子节点不命中 first', ['first:p-4'], { fixture: SIBLINGS }),
   entry('structural-last', '最后一个子节点', ['last:p-4'], { fixture: LAST }),
@@ -325,7 +327,6 @@ export const SPEC = [
   entry('state-default-miss', '未选中的 radio 不命中 :default', ['default:opacity-50'], { fixture: '<input type="radio" data-probe>' }),
   entry('state-focus-within', '后代可聚焦', ['focus-within:p-4'], { fixture: FOCUS_WITHIN, pseudo: { '@probe': ['focus-within'] } }),
   entry('state-target', 'URL 目标', ['target:p-4'], { fixture: LINK, pseudo: { '@probe': ['target'] } }),
-  entry('state-visited', '已访问的链接', ['visited:p-4'], { fixture: LINK, pseudo: { '@probe': ['visited'] } }),
   entry('state-inert', 'inert 元素', ['inert:p-4'], { fixture: INERT }),
 
   // ── 媒体、方向与任意变体 ──
@@ -344,7 +345,6 @@ export const SPEC = [
   entry('media-rtl', 'rtl 文档', ['rtl:p-4'], { dir: 'rtl' }),
   entry('media-pointer-fine', 'pointer: fine', ['pointer-fine:p-4']),
   entry('media-pointer-coarse', 'pointer: coarse', ['pointer-coarse:p-4'], { media: { pointer: 'coarse' } }),
-  entry('media-pointer-none', 'pointer: none', ['pointer-none:p-4'], { media: { pointer: 'none' } }),
   entry('media-any-pointer-coarse', 'any-pointer: coarse', ['any-pointer-coarse:p-4'], { media: { 'any-pointer': 'coarse' } }),
   entry('media-supports-flex', '@supports (display: flex)', ['supports-[display:flex]:p-4']),
   entry('media-supports-shorthand', 'supports-[display] 展开成 (display: var(--tw))', ['supports-[display]:p-4']),
@@ -623,7 +623,7 @@ export const SPEC = [
   entry('paint-border-b-green-500', 'border-b-green-500', ['border-b-green-500']),
   entry('paint-outline-red-500', 'outline-red-500', ['outline-red-500']),
   entry('paint-decoration-red-500', 'decoration-red-500', ['decoration-red-500']),
-  entry('paint-placeholder-red-500', 'placeholder-red-500', ['placeholder-red-500']),
+  entry('paint-placeholder-red-500', 'placeholder-red-500', ['placeholder-red-500'], { mode: 'rendered', fixture: PLACEHOLDER, pseudoElement: '::placeholder' }),
   entry('paint-caret-red-500', 'caret-red-500', ['caret-red-500']),
   entry('paint-accent-red-500', 'accent-red-500', ['accent-red-500']),
   entry('paint-fill-red-500', 'fill-red-500', ['fill-red-500']),

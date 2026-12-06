@@ -5,7 +5,7 @@
 # sha256: 9e871715545809993d86efdb4870e0102db51738937850dfefd2e28212fba380
 # note: pair：expected 是 Math.sign(compare(a, b))；sort：a 是输入、b 是排序后的结果，逗号分隔。
 # columns: kind	a	b	expected	line
-pair	abc	abc	0	9
+pair	abc	abc	0	10
 pair	abc	abcd	-1	13
 pair	abcd	abc	1	16
 pair	1	1	0	19

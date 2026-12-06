@@ -14,6 +14,8 @@ use serde_json::Value;
 use crate::digest::sha256_hex;
 use crate::tables::{TAILWIND_COMMIT, TAILWIND_VERSION};
 
+mod claims;
+
 const CORPUS: &str = include_str!("../corpus/corpus.json");
 const BASE_CSS: &str = include_str!("../corpus/base.css");
 const MANIFEST: &str = include_str!("../corpus/manifest.json");
@@ -36,18 +38,18 @@ fn manifest() -> &'static Value {
         .get_or_init(|| serde_json::from_str(MANIFEST).expect("manifest.json 是合法 JSON"))
 }
 
-fn entries() -> &'static Vec<Value> {
+pub(super) fn entries() -> &'static Vec<Value> {
     corpus()["entries"].as_array().expect("entries 是数组")
 }
 
-fn entry(id: &str) -> &'static Value {
+pub(super) fn entry(id: &str) -> &'static Value {
     entries()
         .iter()
         .find(|entry| entry["id"] == id)
         .unwrap_or_else(|| panic!("语料缺少条目 {id}"))
 }
 
-fn strings(value: &Value) -> Vec<&str> {
+pub(super) fn strings(value: &Value) -> Vec<&str> {
     value
         .as_array()
         .unwrap_or_else(|| panic!("期望数组：{value}"))
@@ -59,15 +61,15 @@ fn strings(value: &Value) -> Vec<&str> {
         .collect()
 }
 
-fn winner(id: &str, property: &str) -> &'static Value {
+pub(super) fn winner(id: &str, property: &str) -> &'static Value {
     &entry(id)["winners"][property]
 }
 
-fn winner_classes(id: &str, property: &str) -> Vec<&'static str> {
+pub(super) fn winner_classes(id: &str, property: &str) -> Vec<&'static str> {
     strings(&winner(id, property)["winner"])
 }
 
-fn winner_value(id: &str, property: &str) -> &'static str {
+pub(super) fn winner_value(id: &str, property: &str) -> &'static str {
     winner(id, property)["value"]
         .as_str()
         .unwrap_or_else(|| panic!("{id}.{property} 的值不是字符串"))
@@ -77,7 +79,7 @@ fn matched_classes(id: &str, property: &str) -> Vec<&'static str> {
     strings(&winner(id, property)["matched"])
 }
 
-fn class_order(id: &str, class: &str) -> Option<u64> {
+pub(super) fn class_order(id: &str, class: &str) -> Option<u64> {
     entry(id)["class_order"][class].as_u64()
 }
 
@@ -275,6 +277,30 @@ fn every_entry_is_well_formed() {
                     "{id}.{property}: affects {class} 同时是写入者"
                 );
             }
+            // 胜出的声明在计算值阶段无效时才有这个标记。
+            if let Some(flag) = record.get("invalid_at_computed_value_time") {
+                assert_eq!(flag, &Value::Bool(true), "{id}.{property}");
+                assert!(
+                    !strings(&record["winner"]).is_empty(),
+                    "{id}.{property}: 标记为计算值阶段无效的记录必须有胜者"
+                );
+            }
+        }
+
+        let specificity = entry["specificity"]
+            .as_object()
+            .expect("specificity 是对象");
+        for (class, spec) in specificity {
+            assert!(
+                classes.contains(&class.as_str()),
+                "{id}: specificity 的键 {class} 不在条目里"
+            );
+            let spec = spec.as_array().expect("specificity 的值是数组");
+            assert_eq!(spec.len(), 3, "{id}.{class}");
+            assert!(
+                spec.iter().all(|part| part.as_u64().is_some()),
+                "{id}.{class}: 特异性不是三个数字"
+            );
         }
     }
     assert_eq!(
@@ -882,14 +908,14 @@ fn entries_cover_every_falsification_target() {
         ("display", 10),
         ("flex", 10),
         ("grid", 10),
-        ("group", 9),
+        ("group", 10),
         ("has", 8),
         ("important", 9),
         ("in", 2),
         ("inherit", 13),
         ("interaction", 13),
         ("layout", 9),
-        ("media", 24),
+        ("media", 23),
         ("not", 5),
         ("order", 51),
         ("overflow", 11),
@@ -902,7 +928,7 @@ fn entries_cover_every_falsification_target() {
         ("specificity", 13),
         ("stack", 2),
         ("star", 3),
-        ("state", 23),
+        ("state", 22),
         ("structural", 13),
         ("type", 46),
         ("value", 76),
@@ -910,6 +936,77 @@ fn entries_cover_every_falsification_target() {
     ] {
         let found = counts.get(group).copied().unwrap_or(0);
         assert_eq!(found, expected, "分组 {group} 的条数变了");
+    }
+}
+
+#[test]
+fn corrected_entries_hit_in_the_reference_cascade() {
+    // 属性选择器、group-disabled、指针媒体：修正后命中。
+    for (id, class) in [
+        ("data-prefix-match", "data-[x^=foo]:p-4"),
+        ("data-suffix-match", "data-[x$=bar]:p-4"),
+        ("data-contains-match", "data-[x*=oba]:p-4"),
+        ("data-word-match", "data-[x~=baz]:p-4"),
+        ("group-disabled", "group-disabled:p-4"),
+        ("group-has-disabled", "group-has-disabled:p-4"),
+        ("media-pointer-coarse", "pointer-coarse:p-4"),
+        ("media-any-pointer-coarse", "any-pointer-coarse:p-4"),
+    ] {
+        assert_eq!(winner_value(id, "padding-top"), "16px", "{id}");
+        assert_eq!(winner_classes(id, "padding-top"), [class], "{id}");
+    }
+    // 容器：嵌套 @media 里的 max-width。
+    assert_eq!(winner_value("value-theme-container", "max-width"), "1024px");
+    assert_eq!(
+        winner_classes("value-theme-container", "max-width"),
+        ["container"]
+    );
+    // 渐变：没有色标时 background-image 在计算值阶段无效；有色标时是渐变。
+    for id in ["compose-gradient-to-r", "compose-gradient-and-color"] {
+        assert_eq!(winner_value(id, "background-image"), "none", "{id}");
+        assert_eq!(
+            winner_classes(id, "background-image"),
+            ["bg-linear-to-r"],
+            "{id}"
+        );
+        assert_eq!(
+            winner(id, "background-image")["invalid_at_computed_value_time"],
+            true,
+            "{id}"
+        );
+    }
+    assert_eq!(
+        winner_value("compose-gradient-stops", "background-image"),
+        "linear-gradient(to right, oklch(0.637 0.237 25.331) 0%, oklch(0.623 0.214 259.815) 100%)",
+    );
+    assert_eq!(
+        winner_classes("compose-gradient-stops", "background-image"),
+        ["bg-linear-to-r"]
+    );
+    assert!(
+        winner("compose-gradient-stops", "background-image")
+            .get("invalid_at_computed_value_time")
+            .is_none()
+    );
+    // 占位符：读 ::placeholder。
+    assert_eq!(
+        entry("paint-placeholder-red-500")["state"]["pseudo_element"],
+        "::placeholder"
+    );
+    assert_eq!(
+        winner_value("paint-placeholder-red-500", "color"),
+        "oklch(0.637 0.237 25.331)"
+    );
+    assert_eq!(
+        winner_classes("paint-placeholder-red-500", "color"),
+        ["placeholder-red-500"]
+    );
+    // Chrome 忽略 :visited 的非颜色声明，也无法仿真 pointer: none：两条已删除。
+    for removed in ["state-visited", "media-pointer-none"] {
+        assert!(
+            entries().iter().all(|entry| entry["id"] != removed),
+            "{removed} 应已删除"
+        );
     }
 }
 
