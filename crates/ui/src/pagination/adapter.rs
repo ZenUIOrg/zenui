@@ -6,7 +6,7 @@
 //! 因此导航后不需要重建整棵分页。
 
 use std::rc::Rc;
-use zenui_behavior::kernel::{ChangeReason, ChangeSource};
+use zenui_behavior::kernel::{ChangeDetails, ChangeReason, ChangeSource, resolve_source};
 
 use zenui_runtime::{
     ElementRef, Memo, MountError, MountPlan, MountResult, Read, Signal, element_ref, memo, signal,
@@ -83,11 +83,11 @@ pub(crate) fn mount_pagination(
     };
     let current: Memo<usize> = memo(move || clamp_page(source_signal.get(), total));
 
-    let request: Rc<dyn Fn(usize)> = {
+    let request: Rc<dyn Fn(usize, ChangeDetails)> = {
         let disabled = disabled.clone();
         let handler = on_change;
         let source = source_signal;
-        Rc::new(move |page: usize| {
+        Rc::new(move |page: usize, details: ChangeDetails| {
             if disabled.get() {
                 return;
             }
@@ -95,10 +95,14 @@ pub(crate) fn mount_pagination(
             if current.get() == target {
                 return;
             }
+            // 回调先于提交：cancel() 保留当前页。
+            handler.call(target, details.clone());
+            if details.is_canceled() {
+                return;
+            }
             if !controlled {
                 source.set(target);
             }
-            handler.call(target);
         })
     };
 
@@ -114,7 +118,12 @@ pub(crate) fn mount_pagination(
         ChangeReason::FirstPress,
         {
             let request = Rc::clone(&request);
-            Rc::new(move |_source: Option<ChangeSource>, _reason: ChangeReason| request(1))
+            Rc::new(move |source: Option<ChangeSource>, reason: ChangeReason| {
+                request(
+                    1,
+                    ChangeDetails::new(reason, resolve_source(reason, source, None)),
+                );
+            })
         },
     )?;
     let previous = control_button(
@@ -124,11 +133,13 @@ pub(crate) fn mount_pagination(
         ChangeReason::PreviousPress,
         {
             let request = Rc::clone(&request);
-            Rc::new(
-                move |_source: Option<ChangeSource>, _reason: ChangeReason| {
-                    request(current.get().saturating_sub(1).max(1))
-                },
-            )
+            Rc::new(move |source: Option<ChangeSource>, reason: ChangeReason| {
+                let page = current.get().saturating_sub(1).max(1);
+                request(
+                    page,
+                    ChangeDetails::new(reason, resolve_source(reason, source, None)),
+                );
+            })
         },
     )?;
     let next = control_button(
@@ -138,11 +149,13 @@ pub(crate) fn mount_pagination(
         ChangeReason::NextPress,
         {
             let request = Rc::clone(&request);
-            Rc::new(
-                move |_source: Option<ChangeSource>, _reason: ChangeReason| {
-                    request((current.get() + 1).min(total))
-                },
-            )
+            Rc::new(move |source: Option<ChangeSource>, reason: ChangeReason| {
+                let page = (current.get() + 1).min(total);
+                request(
+                    page,
+                    ChangeDetails::new(reason, resolve_source(reason, source, None)),
+                );
+            })
         },
     )?;
     let last = control_button(
@@ -152,7 +165,12 @@ pub(crate) fn mount_pagination(
         ChangeReason::LastPress,
         {
             let request = Rc::clone(&request);
-            Rc::new(move |_source: Option<ChangeSource>, _reason: ChangeReason| request(total))
+            Rc::new(move |source: Option<ChangeSource>, reason: ChangeReason| {
+                request(
+                    total,
+                    ChangeDetails::new(reason, resolve_source(reason, source, None)),
+                );
+            })
         },
     )?;
 
@@ -203,7 +221,7 @@ fn page_slot(
     window: Memo<Vec<PageSlot>>,
     current: Memo<usize>,
     disabled: BoolProp,
-    request: Rc<dyn Fn(usize)>,
+    request: Rc<dyn Fn(usize, ChangeDetails)>,
 ) -> PlanNode {
     let slot: Memo<PageSlot> = memo(move || window.get()[slot_index]);
     let shown = Read::from(memo(move || matches!(slot.get(), PageSlot::Page(_))));
@@ -225,13 +243,13 @@ fn page_slot(
             let request = Rc::clone(&request);
             let activate = {
                 let request = Rc::clone(&request);
-                Rc::new(
-                    move |_source: Option<ChangeSource>, _reason: ChangeReason| {
-                        if let PageSlot::Page(page) = slot.get() {
-                            request(page);
-                        }
-                    },
-                )
+                Rc::new(move |source: Option<ChangeSource>, reason: ChangeReason| {
+                    if let PageSlot::Page(page) = slot.get() {
+                        let details =
+                            ChangeDetails::new(reason, resolve_source(reason, source, None));
+                        request(page, details);
+                    }
+                })
             };
             let change = {
                 let request = Rc::clone(&request);
@@ -240,7 +258,13 @@ fn page_slot(
                         && event.proposed()
                         && let PageSlot::Page(page) = slot.get()
                     {
-                        request(page);
+                        // 辅助技术的选择提案没有可按下命令：原因仍是这一页
+                        // 被选中，来源取事件自带的输入来源。
+                        let reason = ChangeReason::ItemPress;
+                        let source = ChangeSource::of_input(event.source(), None);
+                        let details =
+                            ChangeDetails::new(reason, resolve_source(reason, Some(source), None));
+                        request(page, details);
                     }
                 }
             };
