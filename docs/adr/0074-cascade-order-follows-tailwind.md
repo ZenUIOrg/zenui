@@ -1,6 +1,7 @@
 ---
-status: proposed
+status: accepted
 date: 2026-12-06
+supersedes: [0066, 0068]
 ---
 
 # 级联顺序取自 Tailwind v4.3.5
@@ -27,7 +28,7 @@ date: 2026-12-06
 ## 后果
 
 - `rank`、`MAX_LAYERS` 与"同级后者胜"退役。`dark:p-2` 输给 `hover:p-4`（特异性），`dark:p-2` 胜 `p-4`（源码顺序），`dark:hover:p-4` 胜 `focus:p-4`，`hover:bg-b` 胜 `group-focus:bg-a`，`text-lg text-sm` 与 `text-sm text-lg` 都是 `text-sm` 胜。
-- 配方覆盖靠原点而不是顺序；接受后取代 0066 与 0068 的"配方在前、调用方在后，同属性同条件后来者胜"。
+- 配方覆盖靠原点而不是顺序；取代 0066 与 0068 的"配方在前、调用方在后，同属性同条件后来者胜"。
 - 属性顺序表、变体顺序与自然比较随 Tailwind 版本钉住；升级 Tailwind 时重新生成并跑语料。
 
 ## 考虑过的选项

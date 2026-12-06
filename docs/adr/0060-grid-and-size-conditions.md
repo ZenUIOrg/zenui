@@ -1,6 +1,7 @@
 ---
-status: accepted
+status: superseded-in-part
 date: 2026-12-01
+superseded_by: [0073]
 ---
 
 # Grid 布局模式与尺寸条件

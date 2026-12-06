@@ -1,6 +1,7 @@
 ---
-status: proposed
+status: accepted
 date: 2026-12-06
+supersedes: [0067]
 ---
 
 # 作者面：运行时 class、开放属性、CSS 文本与作用域样式表
@@ -25,7 +26,7 @@ date: 2026-12-06
 - 宏展开期的 class 校验要能读到同一组件的 `css!` hook；跨组件传入的 sheet 退到挂载期校验。
 - `docs/reference/视图语法参考.md` 的 class 与 `style:*` 规则、词汇登记的属性边界要重写。
 - 样式表引入结构匹配器与依赖列表；复合选择器的驻留 id 有上限。
-- 接受后取代 0067 的 `DataKey` 封闭词表条款。
+- 取代 0067 的 `DataKey` 封闭词表条款。
 
 ## 考虑过的选项
 

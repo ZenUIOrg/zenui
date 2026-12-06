@@ -1,6 +1,7 @@
 ---
-status: accepted
+status: superseded-in-part
 date: 2026-12-01
+superseded_by: [0077, 0079]
 ---
 
 # Renderer 拥有的动效、阴影与变换

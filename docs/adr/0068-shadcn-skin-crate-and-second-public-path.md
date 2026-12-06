@@ -1,6 +1,7 @@
 ---
-status: accepted
+status: superseded-in-part
 date: 2026-12-06
+superseded_by: [0074]
 ---
 
 # zenui-shadcn 皮肤 crate 与第二条公共路径

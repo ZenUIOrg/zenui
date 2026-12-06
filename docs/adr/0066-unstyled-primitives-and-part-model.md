@@ -1,7 +1,8 @@
 ---
-status: accepted
+status: superseded-in-part
 date: 2026-12-06
 supersedes: [0056]
+superseded_by: [0074]
 ---
 
 # 原语去样式化与部件模型

@@ -1,6 +1,7 @@
 ---
-status: proposed
+status: accepted
 date: 2026-12-06
+supersedes: [0052]
 ---
 
 # 绘制组、变换后的几何消费者与层叠上下文
@@ -22,7 +23,7 @@ date: 2026-12-06
 
 ## 后果
 
-- 接受后取代 0052 的"transform 只作用于绘制：布局、hit test、焦点显露与 UIA bounds 使用稳定几何"；几何由布局、变换、裁剪共同决定。
+- 取代 0052 的"transform 只作用于绘制：布局、hit test、焦点显露与 UIA bounds 使用稳定几何"；几何由布局、变换、裁剪共同决定。
 - 组需要连续的绘制区间与 damage 合并，绘制发射要随之改造。
 - vello 0.4.0 的 mask 图层与多原语滤镜图是 `unimplemented!`，运行期不得触达。
 
