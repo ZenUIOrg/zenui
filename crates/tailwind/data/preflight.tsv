@@ -1,0 +1,76 @@
+# table: preflight
+# source: packages/tailwindcss/preflight.css
+# commit: 30cfc528020405fb69c28d3904758c3cb0e4fd96
+# version: 4.3.5
+# sha256: ace8310eed6dc5568a56fc16e1d695cf58da7528d81d66d81649e93cce644df6
+# note: adopted 为 1 的声明是 ADR 0075 的 base 原点子集；其余保留以便核对未采用的部分。
+# columns: selector	property	value	line	adopted
+*, ::after, ::before, ::backdrop, ::file-selector-button	box-sizing	border-box	12	1
+*, ::after, ::before, ::backdrop, ::file-selector-button	margin	0	13	1
+*, ::after, ::before, ::backdrop, ::file-selector-button	padding	0	14	1
+*, ::after, ::before, ::backdrop, ::file-selector-button	border	0 solid	15	1
+html, :host	line-height	1.5	30	1
+html, :host	-webkit-text-size-adjust	100%	31	0
+html, :host	tab-size	4	32	1
+html, :host	font-family	--theme( --default-font-family, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, 'Helvetica Neue', 'Noto Sans', Arial, sans-serif, 'Apple Color Emoji', 'Segoe UI Emoji', 'Segoe UI Symbol', 'Noto Color Emoji' )	33	0
+html, :host	font-feature-settings	--theme(--default-font-feature-settings, normal)	48	0
+html, :host	font-variation-settings	--theme(--default-font-variation-settings, normal)	49	0
+html, :host	-webkit-tap-highlight-color	transparent	50	0
+hr	height	0	60	0
+hr	color	inherit	61	0
+hr	border-top-width	1px	62	0
+abbr:where([title])	-webkit-text-decoration	underline dotted	70	0
+abbr:where([title])	text-decoration	underline dotted	71	0
+h1, h2, h3, h4, h5, h6	font-size	inherit	84	0
+h1, h2, h3, h4, h5, h6	font-weight	inherit	85	0
+a	color	inherit	93	1
+a	-webkit-text-decoration	inherit	94	0
+a	text-decoration	inherit	95	1
+b, strong	font-weight	bolder	104	0
+code, kbd, samp, pre	font-family	--theme( --default-mono-font-family, ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, 'Liberation Mono', 'Courier New', monospace )	118	0
+code, kbd, samp, pre	font-feature-settings	--theme(--default-mono-font-feature-settings, normal)	129	0
+code, kbd, samp, pre	font-variation-settings	--theme(--default-mono-font-variation-settings, normal)	130	0
+code, kbd, samp, pre	font-size	1em	131	0
+small	font-size	80%	139	0
+sub, sup	font-size	75%	148	0
+sub, sup	line-height	0	149	0
+sub, sup	position	relative	150	0
+sub, sup	vertical-align	baseline	151	0
+sub	bottom	-0.25em	155	0
+sup	top	-0.5em	159	0
+table	text-indent	0	169	0
+table	border-color	inherit	170	0
+table	border-collapse	collapse	171	1
+:-moz-focusring:where(:not(iframe))	outline	auto	179	0
+progress	vertical-align	baseline	187	0
+summary	display	list-item	195	0
+ol, ul, menu	list-style	none	205	1
+img, svg, video, canvas, audio, iframe, embed, object	display	block	222	1
+img, svg, video, canvas, audio, iframe, embed, object	vertical-align	middle	223	0
+img, video	max-width	100%	232	1
+img, video	height	auto	233	0
+button, input, select, optgroup, textarea, ::file-selector-button	font	inherit	249	1
+button, input, select, optgroup, textarea, ::file-selector-button	font-feature-settings	inherit	250	0
+button, input, select, optgroup, textarea, ::file-selector-button	font-variation-settings	inherit	251	0
+button, input, select, optgroup, textarea, ::file-selector-button	letter-spacing	inherit	252	0
+button, input, select, optgroup, textarea, ::file-selector-button	color	inherit	253	1
+button, input, select, optgroup, textarea, ::file-selector-button	border-radius	0	254	1
+button, input, select, optgroup, textarea, ::file-selector-button	background-color	transparent	255	1
+button, input, select, optgroup, textarea, ::file-selector-button	opacity	1	256	0
+:where(select:is([multiple], [size])) optgroup	font-weight	bolder	264	0
+:where(select:is([multiple], [size])) optgroup option	padding-inline-start	20px	272	0
+::file-selector-button	margin-inline-end	4px	280	0
+::placeholder	opacity	1	288	0
+@supports (not (-webkit-appearance: -apple-pay-button)) or (contain-intrinsic-size: 1px) ::placeholder	color	color-mix(in oklab, currentcolor 50%, transparent)	299	0
+textarea	resize	vertical	308	0
+::-webkit-search-decoration	-webkit-appearance	none	316	0
+::-webkit-date-and-time-value	min-height	1lh	325	0
+::-webkit-date-and-time-value	text-align	inherit	326	0
+::-webkit-datetime-edit	display	inline-flex	334	0
+::-webkit-datetime-edit-fields-wrapper	padding	0	342	0
+::-webkit-datetime-edit, ::-webkit-datetime-edit-year-field, ::-webkit-datetime-edit-month-field, ::-webkit-datetime-edit-day-field, ::-webkit-datetime-edit-hour-field, ::-webkit-datetime-edit-minute-field, ::-webkit-datetime-edit-second-field, ::-webkit-datetime-edit-millisecond-field, ::-webkit-datetime-edit-meridiem-field	padding-block	0	354	0
+::-webkit-calendar-picker-indicator	line-height	1	362	0
+:-moz-ui-invalid	box-shadow	none	370	0
+button, input:where([type='button'], [type='reset'], [type='submit']), ::file-selector-button	appearance	button	380	0
+::-webkit-inner-spin-button, ::-webkit-outer-spin-button	height	auto	389	0
+[hidden]:where(:not([hidden='until-found']))	display	none !important	397	0

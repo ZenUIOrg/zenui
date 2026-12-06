@@ -391,7 +391,8 @@ impl SnapshotBuilder<'_> {
             snapshot_styles(state, id),
             snapshot_edit(state.element_local(id)),
             attrs.semantics,
-        );
+        )
+        .with_style_set(state.element_style_set(id));
         let payload_changed = previous
             .as_deref()
             .and_then(SnapshotNode::as_element)

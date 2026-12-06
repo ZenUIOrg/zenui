@@ -100,7 +100,7 @@ pub use zenui_view::{
 };
 
 #[cfg(test)]
-pub use zenui_macro::{component, view};
+pub use zenui_macro::{component, css, view};
 
 pub mod prelude {
     //! 高频公共类型的便利导入入口。

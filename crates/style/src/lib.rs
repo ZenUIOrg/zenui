@@ -27,6 +27,7 @@
 #![forbid(unsafe_code)]
 #![deny(missing_docs)]
 
+pub mod cascade;
 mod class;
 mod cursor;
 mod list;

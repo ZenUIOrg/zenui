@@ -1,0 +1,16 @@
+# table: rule-sort
+# source: packages/tailwindcss/src/compile.ts
+# commit: 30cfc528020405fb69c28d3904758c3cb0e4fd96
+# version: 4.3.5
+# sha256: 4c9ec493238c2d521765b17d6abaa6062db9385c8609fc2ab1d5a5600e6a17bd
+# note: step 在每个 scope 内从 1 递增，表示该 scope 的判定顺序；anchor 是源码里唯一出现的片段，换行写成 `\n`。
+# columns: step	scope	key	file	line	anchor
+1	variant-mask	bit-per-variant-rank	src/compile.ts	82	variantOrder |= 1n << BigInt(variantOrderMap.get(variant)!)
+1	rule-sort	variant-mask-numeric	src/compile.ts	109	if (aSorting.variants - zSorting.variants !== 0n) {
+2	rule-sort	property-first-difference-asc	src/compile.ts	125	(aSorting.properties.order[offset] ?? Infinity) -
+3	rule-sort	declaration-count-desc	src/compile.ts	128	zSorting.properties.count - aSorting.properties.count ||
+4	rule-sort	candidate-natural-compare	src/compile.ts	130	compare(aSorting.candidate, zSorting.candidate)
+1	property-sort	count-declarations	src/compile.ts	487	count++
+2	property-sort	tw-sort-single-index	src/compile.ts	491	if (node.property === '--tw-sort') {
+3	property-sort	declared-property-index	src/compile.ts	500	let idx = GLOBAL_PROPERTY_ORDER.indexOf(node.property)
+4	property-sort	indices-sorted-asc	src/compile.ts	510	order: Array.from(order).sort((a, z) => a - z),

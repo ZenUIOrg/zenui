@@ -1,0 +1,23 @@
+# table: natural-compare-vectors
+# source: packages/tailwindcss/src/utils/compare.test.ts
+# commit: 30cfc528020405fb69c28d3904758c3cb0e4fd96
+# version: 4.3.5
+# sha256: 9e871715545809993d86efdb4870e0102db51738937850dfefd2e28212fba380
+# note: pair：expected 是 Math.sign(compare(a, b))；sort：a 是输入、b 是排序后的结果，逗号分隔。
+# columns: kind	a	b	expected	line
+pair	abc	abc	0	9
+pair	abc	abcd	-1	13
+pair	abcd	abc	1	16
+pair	1	1	0	19
+pair	1	2	-1	20
+pair	2	1	1	21
+pair	1	10	-1	22
+pair	10	1	1	23
+pair	75	700	-1	26
+pair	700	75	1	27
+pair	75	770	-1	28
+pair	770	75	1	29
+sort	p-0,p-0.5,p-1,p-1.5,p-10,p-12,p-2,p-20,p-21	p-0,p-0.5,p-1,p-1.5,p-2,p-10,p-12,p-20,p-21		36
+sort	text-5xl,text-6xl,text-6xl/loose,text-6xl/wide,bg-red-500,bg-red-500/50,bg-red-500/70,bg-red-500/60,bg-red-50,bg-red-50/50,bg-red-50/70,bg-red-50/60	bg-red-50,bg-red-50/50,bg-red-50/60,bg-red-50/70,bg-red-500,bg-red-500/50,bg-red-500/60,bg-red-500/70,text-5xl,text-6xl,text-6xl/loose,text-6xl/wide		56
+sort	foo-123-bar-456-baz-789,foo-123-bar-456-baz-788,foo-123-bar-456-baz-790,foo-123-bar-455-baz-789,foo-123-bar-456-baz-789,foo-123-bar-457-baz-789,foo-123-bar-456-baz-789,foo-124-bar-456-baz-788,foo-125-bar-456-baz-790,foo-126-bar-455-baz-789,foo-127-bar-456-baz-789,foo-128-bar-457-baz-789,foo-1-bar-2-baz-3,foo-12-bar-34-baz-45,foo-12-bar-34-baz-4,foo-12-bar-34-baz-456	foo-1-bar-2-baz-3,foo-12-bar-34-baz-4,foo-12-bar-34-baz-45,foo-12-bar-34-baz-456,foo-123-bar-455-baz-789,foo-123-bar-456-baz-788,foo-123-bar-456-baz-789,foo-123-bar-456-baz-789,foo-123-bar-456-baz-789,foo-123-bar-456-baz-790,foo-123-bar-457-baz-789,foo-124-bar-456-baz-788,foo-125-bar-456-baz-790,foo-126-bar-455-baz-789,foo-127-bar-456-baz-789,foo-128-bar-457-baz-789		92
+sort	duration-initial,duration-75,duration-150,duration-700,duration-1000	duration-75,duration-150,duration-700,duration-1000,duration-initial		156

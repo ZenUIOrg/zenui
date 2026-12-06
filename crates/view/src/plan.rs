@@ -7,6 +7,7 @@ use zenui_core::model::{
     CommitObserver, FieldId, FilterId, FilterSpec, Row, RowId, RowKey, RowSet, Rows,
     Store as ModelStore, StoreError, StoreId,
 };
+use zenui_style::cascade::{ComposeInput, Sheet, SheetRef};
 use zenui_style::vocabulary::{AttrKey, DataKey, Intrinsic, Role};
 use zenui_style::{Color, Length, Opacity, Property};
 
@@ -65,6 +66,17 @@ impl MountPlan {
     pub fn into_nodes(self) -> Vec<PlanNode> {
         self.nodes
     }
+
+    /// 给顶层节点加上一张表。
+    fn with_sheet(self, sheet: SheetRef, push: fn(&mut ComposeInput, SheetRef)) -> Self {
+        Self {
+            nodes: self
+                .nodes
+                .into_iter()
+                .map(|node| node.with_sheet(sheet, push))
+                .collect(),
+        }
+    }
 }
 
 /// 计划中的单个节点槽。
@@ -86,8 +98,56 @@ pub enum PlanNode {
     For(ForPlan),
 }
 
-/// 一个 intrinsic 元素的展开结果：标签、属性、class 声明、inline 样式与
-/// 子节点。
+impl PlanNode {
+    /// 宏专用：给节点加上 `css!` 作用域表；它落在 components 原点。
+    #[doc(hidden)]
+    pub fn in_scope(self, scope: &'static Sheet) -> Self {
+        self.with_sheet(SheetRef::new(scope), ComposeInput::push_scope)
+    }
+
+    /// 宏专用：给节点加上调用方 class 表；它落在 utilities 原点。
+    #[doc(hidden)]
+    pub fn with_caller_sheet(self, sheet: &'static Sheet) -> Self {
+        self.with_sheet(SheetRef::new(sheet), ComposeInput::push_caller)
+    }
+
+    /// 元素节点把表追加到自己的 compose 输入。组件、`Show`、`For` 与 factory
+    /// 节点把它传给它们产出的顶层节点：子组件的根元素属于父作用域，子组件
+    /// 内部的元素不属于。文本与 children 槽的内容由创建它们的 `view!` 负责，
+    /// 这里不再追加。
+    fn with_sheet(self, sheet: SheetRef, push: fn(&mut ComposeInput, SheetRef)) -> Self {
+        match self {
+            Self::Element(mut element) => {
+                push(&mut element.compose, sheet);
+                Self::Element(element)
+            }
+            Self::Component(plan) => Self::Component(ComponentPlan {
+                label: plan.label,
+                mount: Box::new(move || (plan.mount)().map(|plan| plan.with_sheet(sheet, push))),
+            }),
+            Self::Show(plan) => Self::Show(ShowPlan {
+                when: plan.when,
+                then: plan.then.with_sheet(sheet, push),
+                fallback: plan.fallback.map(|factory| factory.with_sheet(sheet, push)),
+            }),
+            Self::For(plan) => Self::For(ForPlan {
+                store: plan.store,
+                rows: plan.rows,
+                driver: Rc::new(ScopedForDriver {
+                    inner: plan.driver,
+                    sheet,
+                    push,
+                }),
+                row_height: plan.row_height,
+            }),
+            Self::Factory(factory) => Self::Factory(factory.with_sheet(sheet, push)),
+            other => other,
+        }
+    }
+}
+
+/// 一个 intrinsic 元素的展开结果：标签、属性、class 声明、inline 样式、
+/// compose 输入与子节点。
 ///
 /// `intrinsic` 是宏按词汇登记解析出的类型化身份；直接构造时按名称解析，
 /// 未登记的名称保留字符串标签但不产生类型化身份。属性同理：`AttrKey`
@@ -109,6 +169,9 @@ pub struct ElementPlan {
     pub class_styles: ClassList,
     #[doc(hidden)]
     pub inline_styles: Vec<InlineStyle>,
+    /// compose 阶段的输入：作用域表与调用方 class 表。
+    #[doc(hidden)]
+    pub compose: ComposeInput,
     #[doc(hidden)]
     pub children: Vec<PlanNode>,
 }
@@ -463,6 +526,49 @@ pub trait ForDriver {
     fn mount_row(&self, view: ErasedRowView) -> MountResult<MountPlan>;
 }
 
+/// 给行 factory 产出的顶层节点加上一张表的驱动包装。
+struct ScopedForDriver {
+    inner: Rc<dyn ForDriver>,
+    sheet: SheetRef,
+    push: fn(&mut ComposeInput, SheetRef),
+}
+
+impl ForDriver for ScopedForDriver {
+    fn row_snapshot(&self, id: RowId) -> Option<Rc<dyn Any>> {
+        self.inner.row_snapshot(id)
+    }
+
+    fn row_live(&self, id: RowId) -> bool {
+        self.inner.row_live(id)
+    }
+
+    fn key_hash(&self, id: RowId) -> Option<u64> {
+        self.inner.key_hash(id)
+    }
+
+    fn key_eq(&self, a: RowId, b: RowId) -> bool {
+        self.inner.key_eq(a, b)
+    }
+
+    fn projection_rowset(&self, filter: FilterId) -> Result<RowSet, StoreError> {
+        self.inner.projection_rowset(filter)
+    }
+
+    fn store_reader(&self) -> StoreReader {
+        self.inner.store_reader()
+    }
+
+    fn commit_hook(&self) -> Rc<dyn StoreCommitHook> {
+        self.inner.commit_hook()
+    }
+
+    fn mount_row(&self, view: ErasedRowView) -> MountResult<MountPlan> {
+        self.inner
+            .mount_row(view)
+            .map(|plan| plan.with_sheet(self.sheet, self.push))
+    }
+}
+
 /// 提交观察者的安装 seam：view 拥有 `ModelStore` 句柄，runtime 提供回调。
 #[doc(hidden)]
 pub trait StoreCommitHook {
@@ -618,6 +724,14 @@ impl ChildrenFactory {
     #[doc(hidden)]
     pub fn mount(&self) -> MountResult<MountPlan> {
         (self.mount)()
+    }
+
+    /// 给 factory 产出的顶层节点加上一张表。
+    fn with_sheet(self, sheet: SheetRef, push: fn(&mut ComposeInput, SheetRef)) -> Self {
+        let mount = self.mount;
+        Self {
+            mount: Box::new(move || mount().map(|plan| plan.with_sheet(sheet, push))),
+        }
     }
 }
 
@@ -1012,6 +1126,7 @@ fn element_at(
         attrs,
         class_styles,
         inline_styles,
+        compose: ComposeInput::new(),
         children,
     })
 }
@@ -1105,6 +1220,7 @@ fn intrinsic_element_at(
         attrs,
         class_styles,
         inline_styles,
+        compose: ComposeInput::new(),
         children,
     })
 }
@@ -1169,4 +1285,178 @@ pub fn for_each_windowed<R: Row, K: RowKey>(
     For::new(source, key, item)
         .row_height(row_height)
         .into_node()
+}
+
+#[cfg(test)]
+mod scope_tests {
+    use super::*;
+    use zenui_core::model::SchemaBuilder;
+
+    static OUTER: Sheet = Sheet::scope(&["outer"]);
+    static INNER: Sheet = Sheet::scope(&["inner"]);
+    static TOKENS: Sheet = Sheet::class_tokens(&["flex"]);
+
+    fn element(tag: &'static str) -> PlanNode {
+        super::element(tag, Vec::new(), Vec::new())
+    }
+
+    fn scopes(node: &PlanNode) -> Vec<&'static [&'static str]> {
+        let PlanNode::Element(element) = node else {
+            panic!("expected an element");
+        };
+        element
+            .compose
+            .scopes()
+            .iter()
+            .map(|sheet| sheet.sheet().hooks())
+            .collect()
+    }
+
+    fn callers(node: &PlanNode) -> Vec<&'static [&'static str]> {
+        let PlanNode::Element(element) = node else {
+            panic!("expected an element");
+        };
+        element
+            .compose
+            .callers()
+            .iter()
+            .filter_map(|sheet| sheet.sheet().tokens())
+            .collect()
+    }
+
+    fn roots(plan: MountPlan) -> Vec<PlanNode> {
+        plan.into_nodes()
+    }
+
+    #[test]
+    fn an_element_takes_the_scope_and_the_caller_sheet_into_its_compose_input() {
+        let node = element("view").in_scope(&OUTER).with_caller_sheet(&TOKENS);
+        assert_eq!(scopes(&node), vec![&["outer"][..]]);
+        assert_eq!(callers(&node), vec![&["flex"][..]]);
+    }
+
+    #[test]
+    fn a_component_root_belongs_to_the_parent_scope_and_its_interior_does_not() {
+        let child = component("Child", move || {
+            Ok(MountPlan::new(vec![
+                super::element("view", Vec::new(), vec![element("text")]).in_scope(&INNER),
+                component("Grand", move || Ok(MountPlan::new(vec![element("text")]))),
+            ]))
+        });
+        let PlanNode::Component(child) = child.in_scope(&OUTER) else {
+            panic!("expected a component");
+        };
+        let mut nodes = roots((child.mount)().expect("child mounts"));
+
+        assert_eq!(scopes(&nodes[0]), vec![&["inner"][..], &["outer"][..]]);
+        let PlanNode::Element(root) = &nodes[0] else {
+            panic!("expected an element");
+        };
+        let PlanNode::Element(interior) = &root.children[0] else {
+            panic!("expected an element");
+        };
+        assert!(
+            interior.compose.scopes().is_empty(),
+            "子组件内部的元素不属于父作用域"
+        );
+
+        // 根本身是组件节点时，外层作用域沿根继续传给孙组件的根。
+        let PlanNode::Component(grand) = nodes.remove(1) else {
+            panic!("expected a component");
+        };
+        let grand = roots((grand.mount)().expect("grandchild mounts"));
+        assert_eq!(scopes(&grand[0]), vec![&["outer"][..]]);
+    }
+
+    #[test]
+    fn a_structural_root_carries_the_outer_scope_into_its_branch() {
+        let branch = || Ok(MountPlan::new(vec![element("view")]));
+        let node = show(Read::Static(true), branch, None);
+        let PlanNode::Show(plan) = node.in_scope(&OUTER) else {
+            panic!("expected a Show");
+        };
+        let then = roots(plan.then.mount().expect("branch"));
+        assert_eq!(scopes(&then[0]), vec![&["outer"][..]]);
+
+        let fallback = ChildrenFactory::from(branch);
+        let node = show(
+            Read::Static(true),
+            || Ok(MountPlan::new(Vec::new())),
+            Some(fallback),
+        );
+        let PlanNode::Show(plan) = node.in_scope(&OUTER) else {
+            panic!("expected a Show");
+        };
+        let fallback = roots(plan.fallback.expect("fallback").mount().expect("fallback"));
+        assert_eq!(scopes(&fallback[0]), vec![&["outer"][..]]);
+
+        let factory = PlanNode::Factory(ChildrenFactory::from(branch));
+        let PlanNode::Factory(factory) = factory.in_scope(&OUTER) else {
+            panic!("expected a factory");
+        };
+        let produced = roots(factory.mount().expect("factory"));
+        assert_eq!(scopes(&produced[0]), vec![&["outer"][..]]);
+    }
+
+    #[derive(Clone)]
+    struct Item(u32);
+
+    impl Row for Item {
+        type Key = u32;
+
+        fn key(&self) -> Self::Key {
+            self.0
+        }
+    }
+
+    #[test]
+    fn a_for_row_root_takes_the_outer_scope() {
+        let store = ModelStore::new(SchemaBuilder::new().build().expect("empty schema"));
+        let (id, _changes) = store.insert(Item(1)).expect("insert");
+        let source = ForSource::new(store.clone(), store.rowset([id]));
+        let node = for_each(
+            source,
+            |row: &Item| row.key(),
+            |_row| Ok(MountPlan::new(vec![element("view")])),
+        );
+        let PlanNode::For(plan) = node.in_scope(&OUTER) else {
+            panic!("expected a For");
+        };
+        let row = plan
+            .driver
+            .mount_row(ErasedRowView {
+                id,
+                store: ErasedStore { store: store.id() },
+                row: Rc::new(Item(1)),
+            })
+            .expect("row mounts");
+        let nodes = roots(row);
+        assert_eq!(scopes(&nodes[0]), vec![&["outer"][..]]);
+        assert!(plan.driver.row_live(id));
+    }
+
+    #[test]
+    fn text_and_children_slots_are_left_to_the_view_that_created_them() {
+        let text = PlanNode::Text(Read::Static(String::from("text"))).in_scope(&OUTER);
+        assert!(matches!(text, PlanNode::Text(_)));
+
+        let children =
+            PlanNode::Children(Children::from(|| Ok(MountPlan::new(vec![element("view")]))))
+                .in_scope(&OUTER);
+        let PlanNode::Children(children) = children else {
+            panic!("expected a children slot");
+        };
+        let nodes = roots(children.mount().expect("children"));
+        assert!(scopes(&nodes[0]).is_empty());
+    }
+
+    #[test]
+    fn a_caller_sheet_on_a_component_reaches_its_root() {
+        let child = component("Child", move || Ok(MountPlan::new(vec![element("view")])));
+        let PlanNode::Component(child) = child.with_caller_sheet(&TOKENS) else {
+            panic!("expected a component");
+        };
+        let nodes = roots((child.mount)().expect("child mounts"));
+        assert_eq!(callers(&nodes[0]), vec![&["flex"][..]]);
+    }
 }

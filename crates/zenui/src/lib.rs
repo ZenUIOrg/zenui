@@ -43,7 +43,7 @@ pub use zenui_ui as ui;
 pub use zenui_shadcn as shadcn;
 
 pub use zenui_core::{Filter, PanicInfo};
-pub use zenui_macro::{component, view};
+pub use zenui_macro::{component, css, view};
 
 // 根路径只承载 runtime 发布的类型和它与输入/呈现契约共享的词汇。契约模块
 // 自身的类型（挂载计划、事件、快照、样式、行模型）只经规范路径模块导出。
@@ -122,7 +122,7 @@ pub mod prelude {
         Store, Submenu, Task, TaskError, TaskScope, TaskStatus, TaskToken, TextKeyHint,
         TextMenuCommand, TextPressHint, TodoId, TodoRow, Transaction, TrayError, TraySpec,
         TurnBudget, TurnError, TurnOutcome, TurnReport, WindowCatalog, WindowCtx, WindowError,
-        WindowInfo, WindowRole, WindowSpec, WindowTarget, WriteError, WriteOp, component,
+        WindowInfo, WindowRole, WindowSpec, WindowTarget, WriteError, WriteOp, component, css,
         element_ref, element_ref_in, memo, memo_in, mount_cx, on_cleanup, once, signal, signal_in,
         view,
     };

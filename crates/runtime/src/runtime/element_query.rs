@@ -64,6 +64,11 @@ impl State {
             .unwrap_or_default()
     }
 
+    /// 元素挂载时合成的样式集句柄；快照构建直接复制它。
+    pub(crate) fn element_style_set(&self, element: usize) -> zenui_style::cascade::StyleSet {
+        self.element_aux(element).style_set
+    }
+
     pub(crate) fn element_inline_styles(&self, element: usize) -> &[MountedInlineStyle] {
         self.nodes
             .inline_styles(self.element_aux(element).inline_styles)

@@ -1,0 +1,5 @@
+error: `css!` is only allowed as a statement inside a `#[component]` function; `#[component]` hoists it into the component's scope sheet
+ --> tests/compile_fail/css_outside_component.rs:4:20
+  |
+4 |     let _ = css! { .card { color: red; } };
+  |                    ^

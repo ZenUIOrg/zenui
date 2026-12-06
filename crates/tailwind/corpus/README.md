@@ -1,0 +1,45 @@
+# 样式引擎参考语料
+
+本目录是样式引擎的语义契约：每条语料是「一组类名 + 变体状态 → Tailwind 4.3.5 把它们一起编译生成的 CSS → `getClassOrder` 顺序 → 参考级联算出的每个 longhand 的胜者」。ZenUI 的计算样式必须与语料等价。
+
+参考级联是独立的真实 CSS 引擎：无头 Chrome 的 `getComputedStyle`，命中判定用 DevTools 协议的 `CSS.getMatchedStylesForNode`。语料不经过 ZenUI 的任何代码，也没有第二套手写级联。
+
+## 文件
+
+| 文件 | 内容 |
+|---|---|
+| `spec.mjs` | 语料条目：id、说明、类名、夹具与状态（模式、方向、视口、媒体、伪类、伪元素） |
+| `generate.mjs` | 生成器：执行 Tailwind、驱动浏览器、归因胜者、写出三个入库文件 |
+| `corpus.json` | 全部条目 |
+| `base.css` | preflight 层；各条目共享 |
+| `manifest.json` | 工具链与入库文件的摘要：Tailwind 版本、commit、包的 integrity、浏览器与 Node 版本、命令模板、条目数与 sha256 |
+
+每条记录带 `id`、`note`、`classes`、`fixture`、`state`、`class_order`（`getClassOrder` 的名次，hook 为 `null`）、`preamble`、`theme`、`css`（utilities 层）、`properties`（`@property` 登记）与 `winners`；`winners` 的每个属性记录 `value`、`winner`（胜出的类）与 `affects`。
+
+## 归因方法
+
+- **写入者**：规则声明了这个 longhand 的类。简写按浏览器 CSSOM 展开后的 longhand 判断，逻辑属性按浏览器报告的方向映射到物理槽位。
+- **胜者**：命中当前状态的写入者里，去掉它会改变最终值的那一个；多个都改变时并列胜出。去掉任何一个都不改变最终值时（并列，或最终值被别的属性改写），只带全部写入者再读一次，取单独的值等于这个读数的那些类。
+- **`affects`**：不写这个 longhand、但去掉后会改变最终值的类，例如 `border-style: none` 把边框宽度归零。
+- **置换不变性**：类名反序与按种子打乱后重算，所有属性值必须不变。
+- **伪元素**：DevTools 协议不列出 `::placeholder` 之类的伪元素规则，这些条目用 rendered 模式并按值判断规则是否生效。
+
+## 重新生成
+
+需要仓库之外的工具目录（安装 `tailwindcss@4.3.5` 与 `@tailwindcss/cli@4.3.5`）与本机 Chrome：
+
+```sh
+cd <tools>
+node <repo>/crates/tailwind/corpus/generate.mjs --tools <tools> --work <tools>/work/corpus \
+     --browser <chrome.exe> --out <repo>/crates/tailwind/corpus
+node <repo>/crates/tailwind/corpus/generate.mjs --tools <tools> --work <tools>/work/corpus \
+     --browser <chrome.exe> --out <repo>/crates/tailwind/corpus> --check
+```
+
+`--work` 必须在 `--tools` 之内：CLI 按输入文件位置解析 `tailwindcss`。`--check` 重新执行 Tailwind 与浏览器并逐字节比对入库文件，任何差异以非零状态退出。
+
+可重现性测试 `corpus_reproduces_under_the_pinned_toolchain` 默认忽略；设置 `ZENUI_TAILWIND_TOOLS`、`ZENUI_TAILWIND_WORK`、`ZENUI_TAILWIND_BROWSER` 后运行。其余测试只检查入库文件的形状、内部一致性与证伪用例（特异性反例、源码顺序键、盒模型与继承、设计示例），不需要工具目录。
+
+## 许可
+
+语料里的 CSS 由 Tailwind CSS 生成（MIT），每段 CSS 保留 Tailwind 的许可声明；许可全文见 `../LICENSE-tailwindcss`。

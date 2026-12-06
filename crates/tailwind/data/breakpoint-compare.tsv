@@ -1,0 +1,13 @@
+# table: breakpoint-compare
+# source: packages/tailwindcss/src/utils/compare-breakpoints.ts
+# commit: 30cfc528020405fb69c28d3904758c3cb0e4fd96
+# version: 4.3.5
+# sha256: 4419e9084f2338202238bc6ac1adb75754c3c160c4b57c9f58907ba5bbfd5ad6
+# note: step 在每个 scope 内从 1 递增，表示该 scope 的判定顺序；anchor 是源码里唯一出现的片段，换行写成 `\n`。
+# columns: step	scope	key	file	line	anchor
+1	breakpoint-compare	identity	src/utils/compare-breakpoints.ts	2	if (a === z) return 0
+2	breakpoint-compare	function-name-bucket	src/utils/compare-breakpoints.ts	15	a.slice(0, aIsCssFunction)
+3	breakpoint-compare	unit-bucket	src/utils/compare-breakpoints.ts	13	a.replace(/[\d.]+/g, '')
+4	breakpoint-compare	bucket-name-asc	src/utils/compare-breakpoints.ts	26	(aBucket === zBucket ? 0 : aBucket < zBucket ? -1 : 1) ||
+5	breakpoint-compare	value-asc-or-desc	src/utils/compare-breakpoints.ts	28	(direction === 'asc' ? parseFloat(a) - parseFloat(z) : parseFloat(z) - parseFloat(a))
+6	breakpoint-compare	nan-lexical-fallback	src/utils/compare-breakpoints.ts	43	if (Number.isNaN(order)) {

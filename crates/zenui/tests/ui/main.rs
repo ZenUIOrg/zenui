@@ -30,6 +30,7 @@ mod selection_controls;
 mod shadcn_skin;
 mod sheet;
 mod slider;
+mod style_scope;
 mod table;
 mod text_fields;
 mod textarea;

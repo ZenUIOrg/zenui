@@ -1,0 +1,11 @@
+# table: natural-compare
+# source: packages/tailwindcss/src/utils/compare.ts
+# commit: 30cfc528020405fb69c28d3904758c3cb0e4fd96
+# version: 4.3.5
+# sha256: c25ec26694d1cd793fad466aaaf515aab682c61b5ec47aa76bbeb415ae7a6c52
+# note: step 在每个 scope 内从 1 递增，表示该 scope 的判定顺序；anchor 是源码里唯一出现的片段，换行写成 `\n`。
+# columns: step	scope	key	file	line	anchor
+1	natural-compare	digit-run-as-number	src/utils/compare.ts	18	if (aCode >= ZERO && aCode <= NINE && zCode >= ZERO && zCode <= NINE) {
+2	natural-compare	equal-number-lexical-fallback	src/utils/compare.ts	40	if (aNumber < zNumber) return -1
+3	natural-compare	char-code-difference	src/utils/compare.ts	54	return aCode - zCode
+4	natural-compare	shorter-first	src/utils/compare.ts	60	return a.length - z.length

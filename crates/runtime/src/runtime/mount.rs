@@ -1346,6 +1346,7 @@ impl Runtime {
                         attrs,
                         class_styles: plan.class_styles,
                         inline_styles,
+                        style_set: zenui_style::cascade::Compose::run(plan.compose),
                         events,
                         edit: local,
                         semantics,

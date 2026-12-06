@@ -1,0 +1,22 @@
+# table: variant-compare
+# source: packages/tailwindcss/src/variants.ts
+# commit: 30cfc528020405fb69c28d3904758c3cb0e4fd96
+# version: 4.3.5
+# sha256: a4a3ff66b58fc0fd19b1b350a6de05afb498d81286d7c76e2a818b6bc52778d5
+# note: step 在每个 scope 内从 1 递增，表示该 scope 的判定顺序；anchor 是源码里唯一出现的片段，换行写成 `\n`。
+# columns: step	scope	key	file	line	anchor
+1	compare	identity	src/variants.ts	221	if (a === z) return 0\n    if (a === null) return -1
+2	compare	null-first	src/variants.ts	222	if (a === null) return -1
+3	compare	both-arbitrary-by-selector	src/variants.ts	225	if (a.kind === 'arbitrary' && z.kind === 'arbitrary') {
+4	compare	arbitrary-last	src/variants.ts	229	} else if (a.kind === 'arbitrary') {
+5	compare	root-order	src/variants.ts	238	let orderedByVariant = aOrder - zOrder
+6	compare	compound-inner-compare	src/variants.ts	242	let order = this.compare(a.variant, z.variant)
+7	compare	compound-modifier	src/variants.ts	245	if (a.modifier && z.modifier) {
+8	compare	group-compare-fn	src/variants.ts	258	let compareFn = this.compareFns.get(aOrder)
+9	compare	root-name	src/variants.ts	261	if (a.root !== z.root) return a.root < z.root ? -1 : 1
+10	compare	functional-null-value-first	src/variants.ts	273	if (aValue === null) return -1
+11	compare	functional-arbitrary-value-last	src/variants.ts	277	if (aValue.kind === 'arbitrary' && zValue.kind !== 'arbitrary') return 1
+12	compare	functional-value	src/variants.ts	286	return aValue.value < zValue.value ? -1 : 1
+1	variant-rank	sort-parsed-variants-by-compare	src/design-system.ts	199	variants.sort((a, z) => this.variants.compare(a, z))
+2	variant-rank	skip-null	src/design-system.ts	206	if (variant === null) {
+3	variant-rank	new-index-when-compare-nonzero	src/design-system.ts	211	if (prevVariant !== undefined && this.variants.compare(prevVariant, variant) !== 0) {
