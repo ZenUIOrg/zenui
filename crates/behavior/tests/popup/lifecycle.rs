@@ -1,6 +1,7 @@
 //! 打开/关闭阶段、进出场完成事件、幂等与初始/恢复焦点。
 
-use zenui_behavior::popup::{DismissReason, FocusRestore, PopupEvent, PopupOwnership, PopupPhase};
+use zenui_behavior::kernel::ChangeReason;
+use zenui_behavior::popup::{FocusRestore, PopupEvent, PopupOwnership, PopupPhase};
 
 use crate::support::{
     assert_phase, close_command, closed, focus_command, open_command, opened, panel, register,
@@ -20,7 +21,10 @@ fn an_uncontrolled_open_and_close_emit_exactly_one_command_each() {
     assert_eq!(stack.open_ids().count(), 0);
 
     let update = request_open(&mut stack, id);
-    assert_eq!(update.commands(), &[open_command("panel")]);
+    assert_eq!(
+        update.commands(),
+        &[open_command("panel", ChangeReason::TriggerPress)]
+    );
     assert_eq!(update.changes(), &[opened(id)]);
     assert_phase(&stack, id, PopupPhase::Open);
     assert_eq!(stack.topmost(), Some(id));
@@ -35,9 +39,12 @@ fn an_uncontrolled_open_and_close_emit_exactly_one_command_each() {
     let update = request_close(&mut stack, id);
     assert_eq!(
         update.commands(),
-        &[close_command("panel"), focus_command("trigger")]
+        &[
+            close_command("panel", ChangeReason::Imperative),
+            focus_command("trigger")
+        ]
     );
-    assert_eq!(update.changes(), &[closed(id, DismissReason::Explicit)]);
+    assert_eq!(update.changes(), &[closed(id, ChangeReason::Imperative)]);
     assert_phase(&stack, id, PopupPhase::Closed);
     assert_eq!(stack.open_ids().count(), 0);
 
@@ -59,7 +66,10 @@ fn animated_entries_walk_through_opening_and_closing() {
     );
 
     let update = request_open(&mut stack, id);
-    assert_eq!(update.commands(), &[open_command("panel")]);
+    assert_eq!(
+        update.commands(),
+        &[open_command("panel", ChangeReason::TriggerPress)]
+    );
     assert_phase(&stack, id, PopupPhase::Opening);
     assert!(stack.is_open(id), "opening is logically open");
     assert!(stack.state(id).expect("state").is_animating());
@@ -78,8 +88,11 @@ fn animated_entries_walk_through_opening_and_closing() {
     assert!(stale_enter.is_empty());
 
     let update = request_close(&mut stack, id);
-    assert_eq!(update.commands(), &[close_command("panel")]);
-    assert_eq!(update.changes(), &[closed(id, DismissReason::Explicit)]);
+    assert_eq!(
+        update.commands(),
+        &[close_command("panel", ChangeReason::Imperative)]
+    );
+    assert_eq!(update.changes(), &[closed(id, ChangeReason::Imperative)]);
     assert_phase(&stack, id, PopupPhase::Closing);
     assert!(!stack.is_open(id), "closing is logically closed");
 
@@ -109,10 +122,16 @@ fn reopening_during_exit_emits_one_open_after_the_close() {
     request_open(&mut stack, id);
     stack.apply(PopupEvent::EnterFinished { id });
     let closing = request_close(&mut stack, id);
-    assert_eq!(closing.commands(), &[close_command("panel")]);
+    assert_eq!(
+        closing.commands(),
+        &[close_command("panel", ChangeReason::Imperative)]
+    );
 
     let reopening = request_open(&mut stack, id);
-    assert_eq!(reopening.commands(), &[open_command("panel")]);
+    assert_eq!(
+        reopening.commands(),
+        &[open_command("panel", ChangeReason::TriggerPress)]
+    );
     assert_eq!(reopening.changes(), &[opened(id)]);
     assert_phase(&stack, id, PopupPhase::Opening);
 
@@ -131,13 +150,19 @@ fn set_open_is_idempotent_and_authoritative() {
     let id = register(&mut stack, panel("panel"));
 
     let update = set_open(&mut stack, id, true);
-    assert_eq!(update.commands(), &[open_command("panel")]);
+    assert_eq!(
+        update.commands(),
+        &[open_command("panel", ChangeReason::Imperative)]
+    );
     let repeated = set_open(&mut stack, id, true);
     assert!(repeated.is_empty());
 
     let update = set_open(&mut stack, id, false);
-    assert_eq!(update.commands(), &[close_command("panel")]);
-    assert_eq!(update.changes(), &[closed(id, DismissReason::Explicit)]);
+    assert_eq!(
+        update.commands(),
+        &[close_command("panel", ChangeReason::Imperative)]
+    );
+    assert_eq!(update.changes(), &[closed(id, ChangeReason::Imperative)]);
     let repeated = set_open(&mut stack, id, false);
     assert!(repeated.is_empty());
 }
@@ -152,7 +177,10 @@ fn disabled_requests_are_ignored_but_set_open_is_honored() {
     assert_phase(&stack, id, PopupPhase::Closed);
 
     let opened_update = set_open(&mut stack, id, true);
-    assert_eq!(opened_update.commands(), &[open_command("panel")]);
+    assert_eq!(
+        opened_update.commands(),
+        &[open_command("panel", ChangeReason::Imperative)]
+    );
     assert_phase(&stack, id, PopupPhase::Open);
 
     // 禁用状态只拦之后的打开意图，不关闭已经打开的项。
@@ -165,7 +193,10 @@ fn disabled_requests_are_ignored_but_set_open_is_honored() {
     });
     request_close(&mut stack, id);
     let opened_update = request_open(&mut stack, id);
-    assert_eq!(opened_update.commands(), &[open_command("panel")]);
+    assert_eq!(
+        opened_update.commands(),
+        &[open_command("panel", ChangeReason::TriggerPress)]
+    );
 }
 
 #[test]
@@ -197,7 +228,10 @@ fn initial_focus_is_emitted_after_open() {
     let update = request_open(&mut stack, id);
     assert_eq!(
         update.commands(),
-        &[open_command("panel"), focus_command("first-item")]
+        &[
+            open_command("panel", ChangeReason::TriggerPress),
+            focus_command("first-item")
+        ]
     );
 }
 
@@ -213,8 +247,11 @@ fn runtime_and_none_restore_emit_no_focus_command() {
         );
         request_open(&mut stack, id);
         let update = stack.apply(PopupEvent::Escape);
-        assert_eq!(update.commands(), &[close_command("panel")]);
-        assert_eq!(update.changes(), &[closed(id, DismissReason::Escape)]);
+        assert_eq!(
+            update.commands(),
+            &[close_command("panel", ChangeReason::EscapeKey)]
+        );
+        assert_eq!(update.changes(), &[closed(id, ChangeReason::EscapeKey)]);
     }
 }
 
@@ -235,7 +272,10 @@ fn controlled_open_requests_do_not_commit_without_the_parent() {
     assert!(repeated.is_empty(), "the request is already pending");
 
     let committed = set_open(&mut stack, id, true);
-    assert_eq!(committed.commands(), &[open_command("panel")]);
+    assert_eq!(
+        committed.commands(),
+        &[open_command("panel", ChangeReason::TriggerPress)]
+    );
     assert_eq!(committed.changes(), &[opened(id)]);
     assert_phase(&stack, id, PopupPhase::Open);
 }

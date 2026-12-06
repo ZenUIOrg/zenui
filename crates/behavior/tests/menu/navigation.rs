@@ -1,6 +1,6 @@
 //! 根开合、层内方向键、Home/End、循环、禁用、typeahead 与激活。
 
-use zenui_behavior::kernel::{Behavior, Command};
+use zenui_behavior::kernel::{Behavior, ChangeReason, Command};
 use zenui_behavior::menu::{MenuConfig, MenuEvent, MenuItem};
 use zenui_view::Key;
 
@@ -30,7 +30,13 @@ fn open_focuses_the_first_item() {
     assert_eq!(out.state.active(), Some(0));
     assert_eq!(
         out.commands,
-        vec![Command::Open("menu"), Command::Focus("a")]
+        vec![
+            Command::Open {
+                target: "menu",
+                reason: ChangeReason::TriggerPress
+            },
+            Command::Focus("a")
+        ]
     );
 }
 
@@ -45,7 +51,13 @@ fn open_skips_a_disabled_first_item() {
     assert_eq!(out.state.active(), Some(1));
     assert_eq!(
         out.commands,
-        vec![Command::Open("menu"), Command::Focus("b")]
+        vec![
+            Command::Open {
+                target: "menu",
+                reason: ChangeReason::TriggerPress
+            },
+            Command::Focus("b")
+        ]
     );
 }
 
@@ -56,7 +68,13 @@ fn open_without_enabled_items_does_not_focus() {
     let out = apply(&behavior, &state, MenuEvent::Open);
     assert!(out.state.is_open());
     assert_eq!(out.state.active(), None);
-    assert_eq!(out.commands, vec![Command::Open("menu")]);
+    assert_eq!(
+        out.commands,
+        vec![Command::Open {
+            target: "menu",
+            reason: ChangeReason::TriggerPress
+        }]
+    );
 
     let out = apply(&behavior, &out.state, MenuEvent::Key(Key::ArrowDown));
     assert!(!out.changed);
@@ -142,9 +160,21 @@ fn open_and_close_are_idempotent() {
     assert!(!out.changed);
     assert!(out.commands.is_empty());
 
-    let out = apply(&behavior, &out.state, MenuEvent::Close);
+    let out = apply(
+        &behavior,
+        &out.state,
+        MenuEvent::Close {
+            reason: ChangeReason::EscapeKey,
+        },
+    );
     assert!(!out.state.is_open());
-    let out = apply(&behavior, &out.state, MenuEvent::Close);
+    let out = apply(
+        &behavior,
+        &out.state,
+        MenuEvent::Close {
+            reason: ChangeReason::EscapeKey,
+        },
+    );
     assert!(!out.changed);
     assert!(out.commands.is_empty());
 }
@@ -153,11 +183,23 @@ fn open_and_close_are_idempotent() {
 fn close_returns_focus_to_the_trigger() {
     let (behavior, state) = start(MenuConfig::new(), actions());
     let out = opened(&behavior, &state);
-    let out = apply(&behavior, &out.state, MenuEvent::Close);
+    let out = apply(
+        &behavior,
+        &out.state,
+        MenuEvent::Close {
+            reason: ChangeReason::EscapeKey,
+        },
+    );
     assert!(!out.state.is_open());
     assert_eq!(
         out.commands,
-        vec![Command::Close("menu"), Command::Focus("trigger")]
+        vec![
+            Command::Close {
+                target: "menu",
+                reason: ChangeReason::EscapeKey
+            },
+            Command::Focus("trigger")
+        ]
     );
 }
 
@@ -165,8 +207,20 @@ fn close_returns_focus_to_the_trigger() {
 fn close_without_trigger_omits_the_focus_command() {
     let (behavior, state) = start_without_trigger(MenuConfig::new(), actions());
     let out = opened(&behavior, &state);
-    let out = apply(&behavior, &out.state, MenuEvent::Close);
-    assert_eq!(out.commands, vec![Command::Close("menu")]);
+    let out = apply(
+        &behavior,
+        &out.state,
+        MenuEvent::Close {
+            reason: ChangeReason::EscapeKey,
+        },
+    );
+    assert_eq!(
+        out.commands,
+        vec![Command::Close {
+            target: "menu",
+            reason: ChangeReason::EscapeKey
+        }]
+    );
 }
 
 #[test]
@@ -174,8 +228,20 @@ fn focus_return_can_be_disabled() {
     let config = MenuConfig::new().focus_return(false);
     let (behavior, state) = start(config, actions());
     let out = opened(&behavior, &state);
-    let out = apply(&behavior, &out.state, MenuEvent::Close);
-    assert_eq!(out.commands, vec![Command::Close("menu")]);
+    let out = apply(
+        &behavior,
+        &out.state,
+        MenuEvent::Close {
+            reason: ChangeReason::EscapeKey,
+        },
+    );
+    assert_eq!(
+        out.commands,
+        vec![Command::Close {
+            target: "menu",
+            reason: ChangeReason::EscapeKey
+        }]
+    );
 }
 
 #[test]
@@ -187,7 +253,13 @@ fn toggle_opens_and_closes() {
     assert!(!out.state.is_open());
     assert_eq!(
         out.commands,
-        vec![Command::Close("menu"), Command::Focus("trigger")]
+        vec![
+            Command::Close {
+                target: "menu",
+                reason: ChangeReason::TriggerPress
+            },
+            Command::Focus("trigger")
+        ]
     );
 }
 
@@ -254,8 +326,14 @@ fn pointer_activation_activates_and_closes_by_default() {
     assert_eq!(
         out.commands,
         vec![
-            Command::Activate("c"),
-            Command::Close("menu"),
+            Command::Activate {
+                target: "c",
+                reason: ChangeReason::ItemPress
+            },
+            Command::Close {
+                target: "menu",
+                reason: ChangeReason::ItemPress
+            },
             Command::Focus("trigger"),
         ]
     );
@@ -269,7 +347,13 @@ fn activation_can_keep_the_menu_open() {
     let out = apply(&behavior, &out.state, MenuEvent::Activate(2));
     assert!(out.state.is_open());
     assert_eq!(out.state.active(), Some(2));
-    assert_eq!(out.commands, vec![Command::Activate("c")]);
+    assert_eq!(
+        out.commands,
+        vec![Command::Activate {
+            target: "c",
+            reason: ChangeReason::ItemPress
+        }]
+    );
 }
 
 #[test]
@@ -284,10 +368,22 @@ fn an_initially_open_menu_builds_its_root_level_without_commands() {
     assert!(!out.changed, "the existing open state is not re-opened");
     assert!(out.commands.is_empty());
 
-    let out = apply(&behavior, &state, MenuEvent::Close);
+    let out = apply(
+        &behavior,
+        &state,
+        MenuEvent::Close {
+            reason: ChangeReason::EscapeKey,
+        },
+    );
     assert!(!out.state.is_open());
     assert_eq!(
         out.commands,
-        vec![Command::Close("menu"), Command::Focus("trigger")]
+        vec![
+            Command::Close {
+                target: "menu",
+                reason: ChangeReason::EscapeKey
+            },
+            Command::Focus("trigger")
+        ]
     );
 }

@@ -2,6 +2,7 @@
 //! `Form`、`FilePicker` 与 `DropZone` 的静态组合行。
 
 use zenui::prelude::*;
+use zenui::ui::behavior::kernel::ChangeDetails;
 use zenui::ui::{
     Checkbox, CheckboxValue, DropZone, DropZoneController, DropZoneOptions, Field, FieldContext,
     FieldOptions, FilePicker, FilePickerController, FilePickerOptions, Form, FormController,
@@ -141,31 +142,31 @@ pub(crate) fn FormsPage() -> MountResult<MountPlan> {
                             checked={subscribe}
                             label="Subscribe"
                             config={ToggleControlConfig::default()}
-                            on_change={move |next: bool| subscribe.set(next)}
+                            on_change={move |next: bool, _: ChangeDetails| subscribe.set(next)}
                         />
                         <Checkbox
                             checked={CheckboxValue::mixed()}
                             label="Indeterminate"
                             config={ToggleControlConfig::default()}
-                            on_change={|_next: bool| {}}
+                            on_change={|_next: bool, _: ChangeDetails| {}}
                         />
                         <Checkbox
                             checked={true}
                             label="Disabled checked"
                             config={ToggleControlConfig::default().disabled(true)}
-                            on_change={|_next: bool| {}}
+                            on_change={|_next: bool, _: ChangeDetails| {}}
                         />
                         <Switch
                             checked={wifi}
                             label="Wi-Fi"
                             config={ToggleControlConfig::default().access_key('w')}
-                            on_change={move |next: bool| wifi.set(next)}
+                            on_change={move |next: bool, _: ChangeDetails| wifi.set(next)}
                         />
                         <Switch
                             checked={false}
                             label="Locked switch"
                             config={ToggleControlConfig::default().read_only(true)}
-                            on_change={|_next: bool| {}}
+                            on_change={|_next: bool, _: ChangeDetails| {}}
                         />
                     </view>
                     <view class="flex-col gap-2">

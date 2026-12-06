@@ -54,7 +54,7 @@ pub use options::{
 ///         controller={controller.clone()}
 ///     >
 ///         <view class="flex-row justify-end gap-2">
-///             <button label="Cancel" on:click={move || controller.close()}>"Cancel"</button>
+///             <button label="Cancel" on:click={move || controller.close_pressed()}>"Cancel"</button>
 ///         </view>
 ///     </Dialog>
 /// }

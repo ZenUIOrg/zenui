@@ -180,12 +180,12 @@ pub fn Popconfirm(
                 let on_confirm = on_confirm.clone();
                 move || {
                     on_confirm.call();
-                    controller.close();
+                    controller.close_pressed();
                 }
             };
             let cancel_click = {
                 let controller = close;
-                move || controller.close()
+                move || controller.close_pressed()
             };
             let confirm = styled_element_with_ref(
                 "button",

@@ -90,8 +90,8 @@ view! {
 
 - `Uncontrolled(initial)`：控制器持有本地 signal；首帧打开状态与弹层栈在构造时对齐，Escape、背板与程序化关闭都从第一帧起可用。
 - `Controlled(Signal<bool>)` / `Computed(Memo<bool>)`：外部值是权威。用户意图只产生提案并经 `on_open_change` 回调通知；父级写入 signal 后，runtime 在下一次宿主结算的独立观察 turn 把已提交值交给控制器，控制器再把弹层栈收敛到最终值。`controller.sync()` 只请求一次重新观察。
-- 生命周期原因（窗口隐藏/关闭）强制关闭受控项，记录旧打开期望已失效，并额外调用 `on_open_change(false)`。父级保持旧 `true`、等值写入与被动观察不会复活面板；重开需要交付过 `false` 后的新 `true` 或一次新的显式打开意图。
-- `on_close` 在每次提交关闭时调用一次，参数是唯一的关闭原因（`Explicit`、`Escape`、`OutsidePress` 或生命周期原因）。
+- 生命周期原因（窗口隐藏/关闭、锚点失效、父层关闭）强制关闭受控项，记录旧打开期望已失效，并额外调用 `on_open_change(false)`。父级保持旧 `true`、等值写入与被动观察不会复活面板；重开需要交付过 `false` 后的新 `true` 或一次新的显式打开意图。
+- `on_close` 在每次提交关闭时调用一次，参数是唯一的关闭原因（`ChangeReason`：`Imperative`、`ClosePress`、`EscapeKey`、`OutsidePress` 或生命周期原因）。
 
 打开与关闭只经 `SheetController::open`/`close`、面板内的动作按钮或受控父级写入。模态面板的关闭后焦点恢复依赖 B07 保存的打开前焦点身份；非模态面板的恢复目标是 `Drawer` 的 `trigger`。
 
@@ -99,9 +99,10 @@ view! {
 
 | 原因 | 组件来源 | Sheet | Drawer（非模态） | Drawer（模态） |
 | --- | --- | --- | --- | --- |
-| `Escape` | 框架子树内的 keydown | 关闭 | 焦点在面板内时关闭 | 关闭 |
+| `EscapeKey` | 框架子树内的 keydown | 关闭 | 焦点在面板内时关闭 | 关闭 |
 | `OutsidePress` | 背板或 dismiss 层的 `pointerdown` | 按 `outside_press_dismiss` 关闭，默认开 | 默认不渲染外点层；显式开启后关闭 | 关闭，默认开 |
-| `Explicit` | `controller.close()`、动作按钮、受控父级写入 `false` | 关闭 | 关闭 | 关闭 |
+| `ClosePress` | Close 部件与动作按钮按下 | 关闭 | 关闭 | 关闭 |
+| `Imperative` | `controller.close()`、受控父级写入 `false` | 关闭 | 关闭 | 关闭 |
 | `WindowHidden` / `WindowClosed` | runtime 生命周期事实经组件挂载的稳定窗口槽交付 | 关闭 | 关闭 | 关闭 |
 
 `SheetOptions::outside_press_dismiss` 未显式设置时跟随模态：模态默认开，非模态默认关。非模态面板默认不渲染 dismiss 层，面板之外的页面继续接收指针输入；显式打开后渲染一个覆盖窗口的透明层，第一次外点按下被它消费并关闭面板，页面交互在打开期间被阻断（与 `Popover` 的 dismiss 层一致）。
@@ -112,7 +113,7 @@ Escape 只作用于焦点路径上的框架子树。模态面板的焦点被 B07
 
 - 模态面板打开时 B07 保存当前焦点，关闭后按保存的身份恢复；触发元素在打开前被卸载时只记录 stale 诊断，不回退到相邻元素。
 - 模态面板的初始焦点是面板根（`tab-index=-1`）；Tab 进入正文中的第一个可聚焦控件。没有可聚焦内容时焦点仍停在面板上，Escape 仍有目标。
-- 非模态面板没有焦点陷阱、没有背景 inert。给出 `trigger` 时，面板打开后焦点移到面板表面（`tab-index=-1`），Escape 或显式关闭后焦点回到 `trigger`；外点、焦点已移走与生命周期原因不恢复。不给 `trigger` 时面板是工具窗口：打开与关闭都不移动焦点，Tab 按整棵树的前序顺序经过页面与面板内容。
+- 非模态面板没有焦点陷阱、没有背景 inert。给出 `trigger` 时，面板打开后焦点移到面板表面（`tab-index=-1`），Escape、返回、滑动、Close 部件按下与显式关闭后焦点回到 `trigger`；外点、指针离开、焦点离开、窗口失焦、锚点失效、父层关闭与窗口生命周期原因不恢复（判据见 `popup::event::close_restores_focus`）。不给 `trigger` 时面板是工具窗口：打开与关闭都不移动焦点，Tab 按整棵树的前序顺序经过页面与面板内容。
 - 背景元素对指针命中、键盘、程序化激活、UIA 动作与窗口级滚动的 inert 只由 topmost 模态作用域产生；非模态面板不建立作用域。
 
 ## 动效与外观

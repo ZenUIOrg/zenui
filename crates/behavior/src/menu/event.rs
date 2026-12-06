@@ -4,6 +4,8 @@ use std::time::Duration;
 
 use zenui_view::Key;
 
+use crate::kernel::ChangeReason;
+
 use super::MenuItem;
 
 /// 菜单行为的一次输入意图。
@@ -23,7 +25,12 @@ pub enum MenuEvent<T> {
     ///
     /// 非受控模式关闭所有打开的子菜单与根菜单，并按配置还原焦点；
     /// 受控模式只产生 `Close` 意图，状态在 `SetOpen(false)` 后改变。
-    Close,
+    /// `reason` 由适配器给出：行为不知道这次关闭是 Escape、外点还是
+    /// 程序化请求。
+    Close {
+        /// 这次关闭的原因。
+        reason: ChangeReason,
+    },
     /// 在打开与关闭之间切换；受控模式下等待同步的请求也算当前方向。
     Toggle,
     /// 一个逻辑键。
@@ -74,6 +81,8 @@ pub enum MenuEvent<T> {
     CloseSubmenuPath {
         /// 指向子菜单父项的项下标路径。
         path: Vec<usize>,
+        /// 这次关闭的原因：锚点不可见、锚点失效或窗口生命周期。
+        reason: ChangeReason,
     },
     /// 菜单失去焦点；清空当前层 typeahead 累积，保留打开与活动状态。
     FocusLost,

@@ -12,6 +12,8 @@ use zenui_runtime::{
 };
 use zenui_view::{Attr, PlanNode};
 
+use zenui_behavior::kernel::{ChangeDetails, ChangeReason, ChangeSource, resolve_source};
+
 use super::{
     ActionKeyHook, ButtonOptions, ToggleHandler, button_children, button_styles, change_attr,
     mount_action_element, named, pressed_attr, require_access_key, require_icon, require_label,
@@ -83,12 +85,22 @@ impl ToggleMode {
     }
 }
 
-/// 非受控模式先写本地值；受控模式只把提案交给回调。
-fn apply_toggle(mode: &ToggleMode, next: bool, handler: &ToggleHandler) {
+/// 回调先于本地提交运行：取消的变化既不写非受控值，也不留给父级。
+fn apply_toggle(
+    mode: &ToggleMode,
+    next: bool,
+    handler: &ToggleHandler,
+    source: Option<ChangeSource>,
+    reason: ChangeReason,
+) {
+    let details = ChangeDetails::new(reason, resolve_source(reason, source, None));
+    handler.call(next, details.clone());
+    if details.is_canceled() {
+        return;
+    }
     if let ToggleMode::Uncontrolled(signal) = mode {
         signal.set(next);
     }
-    handler.call(next);
 }
 
 /// 持久按下状态的动作按钮。
@@ -141,14 +153,17 @@ pub(crate) fn toggle_button_node(
     let change = {
         let mode = mode.clone();
         let handler = on_change.clone();
-        move |proposed: bool| apply_toggle(&mode, proposed, &handler)
+        move |proposed: bool, source: Option<ChangeSource>| {
+            // 辅助技术动作没有可按下命令，原因就是控件被按下。
+            apply_toggle(&mode, proposed, &handler, source, ChangeReason::Press)
+        }
     };
     let activate = {
         let mode = mode.clone();
         let handler = on_change;
-        Rc::new(move || {
+        Rc::new(move |source: Option<ChangeSource>, reason: ChangeReason| {
             let next = !mode.current();
-            apply_toggle(&mode, next, &handler);
+            apply_toggle(&mode, next, &handler, source, reason);
         })
     };
 
@@ -161,6 +176,7 @@ pub(crate) fn toggle_button_node(
         target,
         &options.base(),
         activate,
+        ChangeReason::Press,
         "button",
         button_styles(options.variant, options.size),
         Vec::new(),

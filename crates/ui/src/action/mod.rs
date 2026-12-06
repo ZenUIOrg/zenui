@@ -15,7 +15,9 @@ use std::fmt;
 use std::rc::Rc;
 use std::sync::LazyLock;
 
-use zenui_behavior::kernel::{BehaviorHost, BehaviorKey, Command, RuntimeClock};
+use zenui_behavior::kernel::{
+    BehaviorHost, BehaviorKey, ChangeDetails, ChangeReason, ChangeSource, Command, RuntimeClock,
+};
 use zenui_behavior::pressable::{ActivationKey, Pressable, PressableEvent};
 use zenui_runtime::{
     ElementRef, KeyEvent, Memo, MountError, MountResult, MouseButton, Once, PointerEvent,
@@ -24,10 +26,11 @@ use zenui_runtime::{
 use zenui_style::vocabulary::{AttrKey, Role};
 use zenui_style::{Color, StyleDeclaration, parse_class_literal, token::ColorToken};
 use zenui_view::{
-    Attr, InlineStyle, PlanNode, attr, keyed_attr, on_blur, on_change_bool, on_click0, on_focus,
-    on_keydown, on_pointer_cancel, on_pointer_down, on_pointer_up, semantic_label, semantic_role,
+    Attr, InlineStyle, PlanNode, attr, keyed_attr, on_blur, on_focus, on_keydown,
+    on_pointer_cancel, on_pointer_down, on_pointer_up, semantic_label, semantic_role,
     semantic_state, style_color, styled_element, styled_element_with_ref,
 };
+use zenui_view::{ChangeEvent, ClickEvent, EventSource, on_change, on_click};
 
 mod button;
 mod link;
@@ -75,23 +78,23 @@ impl fmt::Debug for ActivateHandler {
 /// 切换按钮的变化回调：接收这次激活之后的目标按下状态。
 ///
 /// 受控模式下组件不写外部值，只把目标值交给回调；外部值是否跟随由应用
-/// 决定。非受控模式下组件先写入自己的 signal，再调用回调。
+/// 决定。非受控模式下回调先运行，`details.cancel()` 之后不写入本地 signal。
 #[derive(Clone)]
-pub struct ToggleHandler(Rc<dyn Fn(bool)>);
+pub struct ToggleHandler(Rc<dyn Fn(bool, ChangeDetails)>);
 
 impl ToggleHandler {
-    /// 从接收目标状态的闭包构造。
-    pub fn new(handler: impl Fn(bool) + 'static) -> Self {
+    /// 从接收目标状态与变化详情的闭包构造。
+    pub fn new(handler: impl Fn(bool, ChangeDetails) + 'static) -> Self {
         Self(Rc::new(handler))
     }
 
     /// 调用一次变化回调。
-    pub fn call(&self, pressed: bool) {
-        (self.0)(pressed);
+    pub fn call(&self, pressed: bool, details: ChangeDetails) {
+        (self.0)(pressed, details);
     }
 }
 
-impl<F: Fn(bool) + 'static> From<F> for ToggleHandler {
+impl<F: Fn(bool, ChangeDetails) + 'static> From<F> for ToggleHandler {
     fn from(handler: F) -> Self {
         Self::new(handler)
     }
@@ -424,11 +427,13 @@ pub(crate) fn link_node(
     let mut attrs = focusable_attrs();
     attrs.push(named(&label));
     attrs.push(link_role());
-    let activate = Rc::new(move || on_click.call());
+    let activate =
+        Rc::new(move |_source: Option<ChangeSource>, _reason: ChangeReason| on_click.call());
     mount_action_element(
         target,
         &options.base(),
         activate,
+        ChangeReason::Press,
         "text",
         link_styles(),
         vec![link_text_style(color)],
@@ -508,26 +513,34 @@ type ActionSlot = Rc<RefCell<PressableAdapter>>;
 struct PressableAdapter {
     host: BehaviorHost<Command<ElementRef>, RuntimeClock>,
     key: BehaviorKey<Pressable<ElementRef>>,
-    activate: Rc<dyn Fn()>,
+    activate: Rc<dyn Fn(Option<ChangeSource>, ChangeReason)>,
     disabled: Memo<bool>,
 }
 
 impl PressableAdapter {
     /// 以当前禁用状态同步行为门，再派发一个事件。
-    fn dispatch(&mut self, event: PressableEvent) {
+    ///
+    /// `source` 是解释这次事件的输入来源；它随这次派发产生的激活命令一起
+    /// 交给回调，因此激活报告的来源与产生它的那次输入一致。
+    fn dispatch(&mut self, event: PressableEvent, source: Option<ChangeSource>) {
         let enabled = !self.disabled.get();
-        self.apply(PressableEvent::SetEnabled(enabled));
+        self.apply(PressableEvent::SetEnabled(enabled), None);
         if !enabled {
             return;
         }
-        self.apply(event);
+        self.apply(event, source);
     }
 
-    fn apply(&mut self, event: PressableEvent) {
+    fn apply(&mut self, event: PressableEvent, source: Option<ChangeSource>) {
         let commands = self.host.dispatch(&self.key, event).into_commands();
         for command in commands {
             match command {
-                Command::Activate(_) => (self.activate)(),
+                // 激活的原因来自行为命令，不在适配器里重新合成。
+                Command::Activate { reason, .. } => {
+                    #[cfg(test)]
+                    crate::test_seam::record_activation(reason);
+                    (self.activate)(source, reason);
+                }
                 other => {
                     // 焦点与指针捕获落到元素能力；其余命令当前没有平台
                     // 中立能力，显式忽略而不是静默改变业务状态。
@@ -540,6 +553,7 @@ impl PressableAdapter {
 
 fn pointer_handler(slot: ActionSlot) -> impl FnMut(&mut PointerEvent) + 'static {
     move |event: &mut PointerEvent| {
+        let source = ChangeSource::of_input(EventSource::Pointer, Some(event.pointer_type()));
         let press = match event.kind() {
             PointerEventKind::Down => PressableEvent::PointerDown {
                 pointer_id: event.pointer_id(),
@@ -554,7 +568,7 @@ fn pointer_handler(slot: ActionSlot) -> impl FnMut(&mut PointerEvent) + 'static 
             PointerEventKind::Move | PointerEventKind::Enter | PointerEventKind::Leave => return,
         };
         if let Ok(mut adapter) = slot.try_borrow_mut() {
-            adapter.dispatch(press);
+            adapter.dispatch(press, Some(source));
         }
     }
 }
@@ -593,7 +607,10 @@ fn key_handler(
         };
         let repeat = event.repeat();
         if let Ok(mut adapter) = slot.try_borrow_mut() {
-            adapter.dispatch(PressableEvent::KeyDown { key, repeat });
+            adapter.dispatch(
+                PressableEvent::KeyDown { key, repeat },
+                Some(ChangeSource::Keyboard),
+            );
         }
         // 行为拥有键盘激活：消费激活键，运行时原生按钮默认不再激活一次；
         // 按住重复同样消费但不激活。
@@ -601,10 +618,11 @@ fn key_handler(
     }
 }
 
-fn click_handler(slot: ActionSlot) -> impl FnMut() + 'static {
-    move || {
+fn click_handler(slot: ActionSlot) -> impl FnMut(&mut ClickEvent) + 'static {
+    move |event: &mut ClickEvent| {
+        let source = ChangeSource::of_input(event.source(), event.pointer_type());
         if let Ok(mut adapter) = slot.try_borrow_mut() {
-            adapter.dispatch(PressableEvent::Click);
+            adapter.dispatch(PressableEvent::Click, Some(source));
         }
     }
 }
@@ -612,7 +630,7 @@ fn click_handler(slot: ActionSlot) -> impl FnMut() + 'static {
 fn blur_handler(slot: ActionSlot) -> impl FnMut(&mut zenui_view::BlurEvent) + 'static {
     move |_event: &mut zenui_view::BlurEvent| {
         if let Ok(mut adapter) = slot.try_borrow_mut() {
-            adapter.dispatch(PressableEvent::Blur);
+            adapter.dispatch(PressableEvent::Blur, None);
         }
     }
 }
@@ -623,14 +641,15 @@ fn blur_handler(slot: ActionSlot) -> impl FnMut(&mut zenui_view::BlurEvent) + 's
 /// 属性读同一份值，加载因此自然复用禁用语义。
 fn mount_adapter(
     base: &BaseOptions,
-    activate: Rc<dyn Fn()>,
+    activate: Rc<dyn Fn(Option<ChangeSource>, ChangeReason)>,
+    reason: ChangeReason,
     target: ElementRef,
 ) -> MountResult<(ElementRef, ActionSlot, Memo<bool>)> {
     let mut cx = mount_cx()?;
     let clock = cx.clock()?;
     let mut host = BehaviorHost::mount(&mut cx, clock)?;
     let key = host
-        .start(Pressable::new(target))
+        .start(Pressable::new(target).activation_reason(reason))
         .map_err(|_| MountError::Setup("pressable behavior host is stopped or exhausted"))?;
     let disabled = {
         let disabled = base.disabled.clone();
@@ -659,7 +678,8 @@ fn mount_adapter(
 pub(crate) fn mount_action_element(
     target: ElementRef,
     base: &BaseOptions,
-    activate: Rc<dyn Fn()>,
+    activate: Rc<dyn Fn(Option<ChangeSource>, ChangeReason)>,
+    reason: ChangeReason,
     tag: &'static str,
     class_styles: &'static [StyleDeclaration],
     inline_styles: Vec<InlineStyle>,
@@ -667,7 +687,7 @@ pub(crate) fn mount_action_element(
     children: Vec<PlanNode>,
     key_hook: Option<ActionKeyHook>,
 ) -> MountResult<PlanNode> {
-    let (target, slot, disabled) = mount_adapter(base, activate, target)?;
+    let (target, slot, disabled) = mount_adapter(base, activate, reason, target)?;
     let mut attrs = extra_attrs;
     attrs.push(keyed_attr(
         "disabled",
@@ -685,7 +705,7 @@ pub(crate) fn mount_action_element(
     attrs.push(on_pointer_up(pointer_handler(Rc::clone(&slot))));
     attrs.push(on_pointer_cancel(pointer_handler(Rc::clone(&slot))));
     attrs.push(on_keydown(key_handler(Rc::clone(&slot), key_hook)));
-    attrs.push(on_click0(click_handler(Rc::clone(&slot))));
+    attrs.push(on_click(click_handler(Rc::clone(&slot))));
     attrs.push(on_blur(blur_handler(Rc::clone(&slot))));
     Ok(styled_element_with_ref(
         tag,
@@ -928,8 +948,12 @@ pub(crate) fn pressed_attr(pressed: Read<bool>) -> Attr {
     semantic_state(AttrKey::Pressed, pressed)
 }
 
-pub(crate) fn change_attr(handler: impl FnMut(bool) + 'static) -> Attr {
-    on_change_bool(handler)
+/// 声明一个布尔 change 处理器；辅助技术动作走这条路径。
+pub(crate) fn change_attr(mut handler: impl FnMut(bool, Option<ChangeSource>) + 'static) -> Attr {
+    on_change(move |event: &mut ChangeEvent| {
+        let source = ChangeSource::of_input(event.source(), None);
+        handler(event.proposed(), Some(source));
+    })
 }
 
 #[cfg(test)]

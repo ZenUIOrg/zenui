@@ -1,6 +1,6 @@
 //! 展开/折叠行为定义。
 
-use crate::kernel::{Behavior, Command, Transition};
+use crate::kernel::{Behavior, ChangeReason, Command, Transition};
 
 use super::{DisclosureConfig, DisclosureEvent, DisclosureItem, DisclosurePolicy, DisclosureState};
 
@@ -117,13 +117,19 @@ impl<T: Clone> DisclosureBehavior<T> {
                 self.request_close_others(&mut next, index, &mut commands);
             }
             next.pending[index] = Some(true);
-            commands.push(Command::Open(next.items[index].target().clone()));
+            commands.push(Command::Open {
+                target: next.items[index].target().clone(),
+                reason: ChangeReason::TriggerPress,
+            });
         } else {
             if self.single() {
-                self.close_others(&mut next, index, &mut commands);
+                self.close_others(&mut next, index, &mut commands, ChangeReason::TriggerPress);
             }
             next.open[index] = true;
-            commands.push(Command::Open(next.items[index].target().clone()));
+            commands.push(Command::Open {
+                target: next.items[index].target().clone(),
+                reason: ChangeReason::TriggerPress,
+            });
         }
         Transition::to(next).with_commands(commands)
     }
@@ -147,13 +153,19 @@ impl<T: Clone> DisclosureBehavior<T> {
             let mut next = state.clone();
             next.pending[index] = Some(false);
             let target = next.items[index].target().clone();
-            return Transition::to(next).with_command(Command::Close(target));
+            return Transition::to(next).with_command(Command::Close {
+                target,
+                reason: ChangeReason::TriggerPress,
+            });
         }
         let mut next = state.clone();
         next.open[index] = false;
         next.pending[index] = None;
         let target = next.items[index].target().clone();
-        Transition::to(next).with_command(Command::Close(target))
+        Transition::to(next).with_command(Command::Close {
+            target,
+            reason: ChangeReason::TriggerPress,
+        })
     }
 
     /// 权威同步一项的展开值。
@@ -176,17 +188,23 @@ impl<T: Clone> DisclosureBehavior<T> {
                 // 权威同步同样维持单开不变量；被顺带关闭的其他项需要命令
                 // 让适配器与父级跟上，目标项本身是这次同步的结果，不再重复
                 // 发命令。
-                self.close_others(&mut next, index, &mut commands);
+                self.close_others(&mut next, index, &mut commands, ChangeReason::Imperative);
             }
             next.open[index] = true;
             if !self.controlled() {
-                commands.push(Command::Open(next.items[index].target().clone()));
+                commands.push(Command::Open {
+                    target: next.items[index].target().clone(),
+                    reason: ChangeReason::Imperative,
+                });
             }
             changed = true;
         } else if !expanded && was_open {
             next.open[index] = false;
             if !self.controlled() {
-                commands.push(Command::Close(next.items[index].target().clone()));
+                commands.push(Command::Close {
+                    target: next.items[index].target().clone(),
+                    reason: ChangeReason::Imperative,
+                });
             }
             changed = true;
         }
@@ -197,11 +215,15 @@ impl<T: Clone> DisclosureBehavior<T> {
     }
 
     /// 关闭除 `keep` 外的已展开项（非受控提交路径）。
+    ///
+    /// `reason` 是引起这次连带关闭的变化的原因：用户展开另一项时是
+    /// `TriggerPress`，父级权威同步时是 `Imperative`。
     fn close_others(
         &self,
         next: &mut DisclosureState<T>,
         keep: usize,
         commands: &mut Vec<Command<T>>,
+        reason: ChangeReason,
     ) {
         for other in 0..next.open.len() {
             if other == keep || !next.open[other] {
@@ -214,7 +236,10 @@ impl<T: Clone> DisclosureBehavior<T> {
             // 已经请求过收起的项不再重复发命令；行为只对实际状态边沿
             // 产生一条命令。
             if pending != Some(false) {
-                commands.push(Command::Close(next.items[other].target().clone()));
+                commands.push(Command::Close {
+                    target: next.items[other].target().clone(),
+                    reason,
+                });
             }
         }
         for pending in &mut next.pending {
@@ -241,7 +266,10 @@ impl<T: Clone> DisclosureBehavior<T> {
             if next.open[other] {
                 if next.pending[other] != Some(false) {
                     next.pending[other] = Some(false);
-                    commands.push(Command::Close(next.items[other].target().clone()));
+                    commands.push(Command::Close {
+                        target: next.items[other].target().clone(),
+                        reason: ChangeReason::TriggerPress,
+                    });
                 }
             } else if next.pending[other] == Some(true) {
                 next.pending[other] = None;
@@ -265,7 +293,10 @@ impl<T: Clone> DisclosureBehavior<T> {
             let open = state.open.get(index).copied().unwrap_or(false);
             let requested_open = state.pending.get(index).copied().flatten() == Some(true);
             if (open && !requested_close) || requested_open {
-                commands.push(Command::Close(state.items[index].target().clone()));
+                commands.push(Command::Close {
+                    target: state.items[index].target().clone(),
+                    reason: ChangeReason::Imperative,
+                });
             }
         }
         next.open = (0..new_len)
@@ -288,7 +319,10 @@ impl<T: Clone> DisclosureBehavior<T> {
                 } else {
                     next.open[index] = false;
                     next.pending[index] = None;
-                    commands.push(Command::Close(next.items[index].target().clone()));
+                    commands.push(Command::Close {
+                        target: next.items[index].target().clone(),
+                        reason: ChangeReason::Imperative,
+                    });
                 }
             }
             if keep.is_none() {

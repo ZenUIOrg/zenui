@@ -1,6 +1,6 @@
 //! 复选项、单选组、激活后关闭与受控勾选同步。
 
-use zenui_behavior::kernel::Command;
+use zenui_behavior::kernel::{ChangeReason, Command};
 use zenui_behavior::menu::{MenuConfig, MenuEvent, MenuItem, MenuOwnership, RadioGroup};
 
 use super::support::{apply, checkable, opened, start};
@@ -21,11 +21,23 @@ fn a_checkbox_toggles_and_emits_activate() {
 
     let out = apply(&behavior, &out.state, MenuEvent::Activate(0));
     assert!(out.state.is_checked(&[0]));
-    assert_eq!(out.commands, vec![Command::Activate("dark")]);
+    assert_eq!(
+        out.commands,
+        vec![Command::Activate {
+            target: "dark",
+            reason: ChangeReason::ItemPress
+        }]
+    );
 
     let out = apply(&behavior, &out.state, MenuEvent::Activate(0));
     assert!(!out.state.is_checked(&[0]));
-    assert_eq!(out.commands, vec![Command::Activate("dark")]);
+    assert_eq!(
+        out.commands,
+        vec![Command::Activate {
+            target: "dark",
+            reason: ChangeReason::ItemPress
+        }]
+    );
 }
 
 #[test]
@@ -90,8 +102,14 @@ fn activation_closes_the_menu_by_default() {
     assert_eq!(
         out.commands,
         vec![
-            Command::Activate("dark"),
-            Command::Close("menu"),
+            Command::Activate {
+                target: "dark",
+                reason: ChangeReason::ItemPress
+            },
+            Command::Close {
+                target: "menu",
+                reason: ChangeReason::ItemPress
+            },
             Command::Focus("trigger"),
         ]
     );
@@ -168,7 +186,16 @@ fn controlled_activation_leaves_values_to_the_parent_and_requests_close() {
     assert_eq!(out.state.pending_open(), Some(false));
     assert_eq!(
         out.commands,
-        vec![Command::Activate("dark"), Command::Close("menu")]
+        vec![
+            Command::Activate {
+                target: "dark",
+                reason: ChangeReason::ItemPress
+            },
+            Command::Close {
+                target: "menu",
+                reason: ChangeReason::ItemPress
+            }
+        ]
     );
 
     let out = apply(&behavior, &out.state, MenuEvent::SetOpen(false));

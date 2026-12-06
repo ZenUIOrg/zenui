@@ -35,6 +35,7 @@ impl Intent {
                 position: None,
                 button: None,
                 click_count: 1,
+                pointer_type: None,
             },
             Modifiers::new(false, false, false, false),
         )
@@ -67,11 +68,15 @@ impl Intent {
     }
 
     /// 带指针细节的点击；宿主在松开时构造，UIA 与测试使用默认细节。
+    ///
+    /// `pointer_type` 是产生这次点击的指针种类；宿主从指针序列读出它，
+    /// 没有指针序列在后面的合成点击传 `None`。
     pub const fn click_detailed(
         target: NodeId,
         position: Option<zenui_view::Point>,
         button: Option<zenui_view::MouseButton>,
         click_count: u8,
+        pointer_type: Option<zenui_view::PointerType>,
         modifiers: Modifiers,
     ) -> Self {
         Self::new(
@@ -81,6 +86,7 @@ impl Intent {
                 position,
                 button,
                 click_count,
+                pointer_type,
             },
             modifiers,
         )
@@ -573,6 +579,7 @@ impl Runtime {
                 None,
                 None,
                 1,
+                None,
                 Modifiers::default(),
             );
             let _phase = self.enter_event_phase();
@@ -632,7 +639,7 @@ impl Runtime {
             return Ok((TurnReport::default(), false));
         }
         let node = with_state(|state| state.elements[element].id);
-        self.route_click(node, source, None, None, 1, Modifiers::default())
+        self.route_click(node, source, None, None, 1, None, Modifiers::default())
     }
 
     /// 完整 click 路由；`hit` 是原始命中节点，普通处理器按 closest-wins 选择。
@@ -640,6 +647,9 @@ impl Runtime {
     /// 返回的报告附带本 turn 是否已经收尾：嵌套的 change/submit 默认在
     /// 自己的 turn 里运行刷新，route_click 因而跳过第二次收尾（失败 factory
     /// 不会被重跑）；没有嵌套默认时由 route_click 自己收尾。
+    // 目标、来源、位置、按键、点击计数、指针种类与修饰键都是同一次路由的
+    // 独立事实；分组只会增加调用噪音。
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn route_click(
         &mut self,
         hit: NodeId,
@@ -647,6 +657,7 @@ impl Runtime {
         position: Option<zenui_view::Point>,
         button: Option<zenui_view::MouseButton>,
         click_count: u8,
+        pointer_type: Option<zenui_view::PointerType>,
         modifiers: Modifiers,
     ) -> Result<(TurnReport, bool), DispatchError> {
         let state = self.state.clone();
@@ -669,7 +680,15 @@ impl Runtime {
             let frames = CommittedFrameBaseline::capture();
             let path = with_state(|state| state.element_path(hit_element));
             let normal = with_state(|state| state.closest_click_target(hit))?;
-            let mut click = ClickEvent::new(source, hit, position, button, click_count, modifiers);
+            let mut click = ClickEvent::new(
+                source,
+                hit,
+                position,
+                button,
+                click_count,
+                pointer_type,
+                modifiers,
+            );
             let _phase = self.enter_event_phase();
             let mut report = TurnReport::default();
             let mut stopped = false;
@@ -877,6 +896,7 @@ impl Runtime {
                 position,
                 button,
                 click_count,
+                pointer_type,
             } => {
                 return match intent.target() {
                     EventTarget::Node(node) => {
@@ -889,6 +909,7 @@ impl Runtime {
                                 position,
                                 button,
                                 click_count,
+                                pointer_type,
                                 intent.modifiers(),
                             )
                             .map(|(report, _)| report)

@@ -39,6 +39,9 @@ pub(crate) mod controller;
 mod options;
 pub(crate) mod render;
 
+#[cfg(test)]
+mod tests;
+
 pub use controller::ComboboxHandle;
 pub use options::{
     ComboboxExternal, ComboboxFilter, ComboboxInputHandler, ComboboxMatches, ComboboxMatchesSource,

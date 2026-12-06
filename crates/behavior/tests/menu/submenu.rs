@@ -1,6 +1,6 @@
 //! 子菜单：左右开合、嵌套、Escape 顺序、关闭命令顺序与成员变化。
 
-use zenui_behavior::kernel::Command;
+use zenui_behavior::kernel::{ChangeReason, Command};
 use zenui_behavior::menu::{MenuConfig, MenuEvent, MenuItem};
 use zenui_view::Key;
 
@@ -31,7 +31,13 @@ fn right_opens_the_submenu_and_focuses_its_first_item() {
     assert_eq!(out.state.active(), Some(0));
     assert_eq!(
         out.commands,
-        vec![Command::Open("file-sub"), Command::Focus("new")]
+        vec![
+            Command::Open {
+                target: "file-sub",
+                reason: ChangeReason::TriggerPress
+            },
+            Command::Focus("new")
+        ]
     );
 }
 
@@ -42,7 +48,13 @@ fn nested_submenus_stack_and_close_one_level_at_a_time() {
     assert_eq!(out.state.active(), Some(0), "PDF is the first export item");
     assert_eq!(
         out.commands,
-        vec![Command::Open("export-sub"), Command::Focus("pdf")]
+        vec![
+            Command::Open {
+                target: "export-sub",
+                reason: ChangeReason::TriggerPress
+            },
+            Command::Focus("pdf")
+        ]
     );
 
     let out = apply(&behavior, &out.state, MenuEvent::Key(Key::ArrowLeft));
@@ -50,7 +62,13 @@ fn nested_submenus_stack_and_close_one_level_at_a_time() {
     assert_eq!(out.state.active(), Some(2), "focus returns to Export");
     assert_eq!(
         out.commands,
-        vec![Command::Close("export-sub"), Command::Focus("export")]
+        vec![
+            Command::Close {
+                target: "export-sub",
+                reason: ChangeReason::EscapeKey
+            },
+            Command::Focus("export")
+        ]
     );
 
     let out = apply(&behavior, &out.state, MenuEvent::Key(Key::ArrowLeft));
@@ -58,7 +76,13 @@ fn nested_submenus_stack_and_close_one_level_at_a_time() {
     assert_eq!(out.state.active(), Some(0), "focus returns to File");
     assert_eq!(
         out.commands,
-        vec![Command::Close("file-sub"), Command::Focus("file")]
+        vec![
+            Command::Close {
+                target: "file-sub",
+                reason: ChangeReason::EscapeKey
+            },
+            Command::Focus("file")
+        ]
     );
 }
 
@@ -72,21 +96,39 @@ fn escape_closes_from_the_deepest_level_to_the_root() {
     assert!(out.state.is_open());
     assert_eq!(
         out.commands,
-        vec![Command::Close("export-sub"), Command::Focus("export")]
+        vec![
+            Command::Close {
+                target: "export-sub",
+                reason: ChangeReason::EscapeKey
+            },
+            Command::Focus("export")
+        ]
     );
 
     let out = apply(&behavior, &out.state, MenuEvent::Key(Key::Escape));
     assert!(out.state.path().is_empty());
     assert_eq!(
         out.commands,
-        vec![Command::Close("file-sub"), Command::Focus("file")]
+        vec![
+            Command::Close {
+                target: "file-sub",
+                reason: ChangeReason::EscapeKey
+            },
+            Command::Focus("file")
+        ]
     );
 
     let out = apply(&behavior, &out.state, MenuEvent::Key(Key::Escape));
     assert!(!out.state.is_open());
     assert_eq!(
         out.commands,
-        vec![Command::Close("menu"), Command::Focus("trigger")]
+        vec![
+            Command::Close {
+                target: "menu",
+                reason: ChangeReason::EscapeKey
+            },
+            Command::Focus("trigger")
+        ]
     );
 
     let out = apply(&behavior, &out.state, MenuEvent::Key(Key::Escape));
@@ -102,16 +144,28 @@ fn an_anchor_fact_closes_only_the_submenus_at_or_below_the_reported_path() {
     let out = apply(
         &behavior,
         &out.state,
-        MenuEvent::CloseSubmenuPath { path: vec![0, 2] },
+        MenuEvent::CloseSubmenuPath {
+            path: vec![0, 2],
+            reason: ChangeReason::Imperative,
+        },
     );
     assert_eq!(out.state.path(), &[0], "only Export closes");
     assert!(out.state.is_open(), "the root menu stays open");
-    assert_eq!(out.commands, vec![Command::Close("export-sub")]);
+    assert_eq!(
+        out.commands,
+        vec![Command::Close {
+            target: "export-sub",
+            reason: ChangeReason::Imperative
+        }]
+    );
 
     let mut out = apply(
         &behavior,
         &out.state,
-        MenuEvent::CloseSubmenuPath { path: vec![0, 2] },
+        MenuEvent::CloseSubmenuPath {
+            path: vec![0, 2],
+            reason: ChangeReason::Imperative,
+        },
     );
     assert!(!out.changed, "a path that is no longer open is stale");
     assert!(out.commands.is_empty());
@@ -119,11 +173,20 @@ fn an_anchor_fact_closes_only_the_submenus_at_or_below_the_reported_path() {
     out = apply(
         &behavior,
         &out.state,
-        MenuEvent::CloseSubmenuPath { path: vec![] },
+        MenuEvent::CloseSubmenuPath {
+            path: vec![],
+            reason: ChangeReason::Imperative,
+        },
     );
     assert_eq!(out.state.path(), &[]);
     assert!(out.state.is_open(), "closing all submenus keeps the root");
-    assert_eq!(out.commands, vec![Command::Close("file-sub")]);
+    assert_eq!(
+        out.commands,
+        vec![Command::Close {
+            target: "file-sub",
+            reason: ChangeReason::Imperative
+        }]
+    );
 }
 
 #[test]
@@ -133,13 +196,25 @@ fn an_empty_submenu_path_keeps_the_root_menu_and_closes_deepest_first() {
     let out = apply(
         &behavior,
         &out.state,
-        MenuEvent::CloseSubmenuPath { path: vec![] },
+        MenuEvent::CloseSubmenuPath {
+            path: vec![],
+            reason: ChangeReason::Imperative,
+        },
     );
     assert!(out.state.is_open());
     assert!(out.state.path().is_empty());
     assert_eq!(
         out.commands,
-        vec![Command::Close("export-sub"), Command::Close("file-sub")],
+        vec![
+            Command::Close {
+                target: "export-sub",
+                reason: ChangeReason::Imperative
+            },
+            Command::Close {
+                target: "file-sub",
+                reason: ChangeReason::Imperative
+            }
+        ],
         "the root menu is not a submenu and is not closed by this fact"
     );
 }
@@ -148,15 +223,30 @@ fn an_empty_submenu_path_keeps_the_root_menu_and_closes_deepest_first() {
 fn closing_the_root_with_nested_submenus_closes_deepest_first() {
     let (behavior, state) = start(MenuConfig::new(), nested());
     let out = open_export(&behavior, &state);
-    let out = apply(&behavior, &out.state, MenuEvent::Close);
+    let out = apply(
+        &behavior,
+        &out.state,
+        MenuEvent::Close {
+            reason: ChangeReason::EscapeKey,
+        },
+    );
     assert!(!out.state.is_open());
     assert!(out.state.path().is_empty());
     assert_eq!(
         out.commands,
         vec![
-            Command::Close("export-sub"),
-            Command::Close("file-sub"),
-            Command::Close("menu"),
+            Command::Close {
+                target: "export-sub",
+                reason: ChangeReason::ParentClose
+            },
+            Command::Close {
+                target: "file-sub",
+                reason: ChangeReason::ParentClose
+            },
+            Command::Close {
+                target: "menu",
+                reason: ChangeReason::EscapeKey
+            },
             Command::Focus("trigger"),
         ]
     );
@@ -245,7 +335,13 @@ fn an_empty_submenu_opens_without_a_focus_command() {
     let out = apply(&behavior, &out.state, MenuEvent::Key(Key::ArrowRight));
     assert_eq!(out.state.path(), &[0]);
     assert_eq!(out.state.active(), None);
-    assert_eq!(out.commands, vec![Command::Open("file-sub")]);
+    assert_eq!(
+        out.commands,
+        vec![Command::Open {
+            target: "file-sub",
+            reason: ChangeReason::TriggerPress
+        }]
+    );
 
     let out = apply(&behavior, &out.state, MenuEvent::Key(Key::ArrowDown));
     assert!(!out.changed);
@@ -293,7 +389,16 @@ fn items_changed_truncates_an_invalid_open_path_and_closes_its_overlays() {
     assert_eq!(out.state.active(), Some(0));
     assert_eq!(
         out.commands,
-        vec![Command::Close("export-sub"), Command::Close("file-sub")]
+        vec![
+            Command::Close {
+                target: "export-sub",
+                reason: ChangeReason::Imperative
+            },
+            Command::Close {
+                target: "file-sub",
+                reason: ChangeReason::Imperative
+            }
+        ]
     );
 }
 
@@ -336,10 +441,22 @@ fn activating_inside_a_nested_submenu_closes_deepest_first() {
     assert_eq!(
         out.commands,
         vec![
-            Command::Activate("pdf"),
-            Command::Close("export-sub"),
-            Command::Close("file-sub"),
-            Command::Close("menu"),
+            Command::Activate {
+                target: "pdf",
+                reason: ChangeReason::ItemPress
+            },
+            Command::Close {
+                target: "export-sub",
+                reason: ChangeReason::ParentClose
+            },
+            Command::Close {
+                target: "file-sub",
+                reason: ChangeReason::ParentClose
+            },
+            Command::Close {
+                target: "menu",
+                reason: ChangeReason::ItemPress
+            },
             Command::Focus("trigger"),
         ]
     );
@@ -365,7 +482,13 @@ fn focus_return_can_be_left_to_the_popup_stack() {
     let out = apply(&behavior, &out.state, MenuEvent::Key(Key::ArrowRight));
 
     let out = apply(&behavior, &out.state, MenuEvent::Key(Key::ArrowLeft));
-    assert_eq!(out.commands, vec![Command::Close("file-sub")]);
+    assert_eq!(
+        out.commands,
+        vec![Command::Close {
+            target: "file-sub",
+            reason: ChangeReason::EscapeKey
+        }]
+    );
     assert_eq!(
         out.state.active(),
         Some(0),
@@ -384,7 +507,10 @@ fn popup_focus_restore_can_own_the_submenu_restore() {
     let out = apply(&behavior, &out.state, MenuEvent::Key(Key::ArrowLeft));
     assert_eq!(
         out.commands,
-        vec![Command::Close("file-sub")],
+        vec![Command::Close {
+            target: "file-sub",
+            reason: ChangeReason::EscapeKey
+        }],
         "the menu leaves focus return to its popup"
     );
 
@@ -396,11 +522,23 @@ fn popup_focus_restore_can_own_the_submenu_restore() {
                 .with_focus_restore(FocusRestore::Trigger),
         )
         .expect("register");
-    popups.apply(PopupEvent::RequestOpen { id });
-    let update = popups.apply(PopupEvent::RequestClose { id });
+    popups.apply(PopupEvent::RequestOpen {
+        id,
+        reason: ChangeReason::TriggerPress,
+    });
+    let update = popups.apply(PopupEvent::RequestClose {
+        id,
+        reason: ChangeReason::Imperative,
+    });
     assert_eq!(
         update.commands(),
-        &[Command::Close("file-sub"), Command::Focus("file")],
+        &[
+            Command::Close {
+                target: "file-sub",
+                reason: ChangeReason::Imperative
+            },
+            Command::Focus("file")
+        ],
         "the popup is the single owner of the restore edge"
     );
 }

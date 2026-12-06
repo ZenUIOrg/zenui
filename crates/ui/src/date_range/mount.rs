@@ -14,6 +14,7 @@ use std::cell::Cell;
 use std::rc::Rc;
 use std::sync::LazyLock;
 
+use zenui_behavior::kernel::ChangeReason;
 use zenui_behavior::locale::calendar::{DateRange, YearMonth};
 use zenui_runtime::{
     BlurEvent, InputEvent, Key, KeyEvent, MountError, MountPlan, MountResult, Read, Signal,
@@ -268,7 +269,8 @@ pub(crate) fn mount_date_range_picker(
     let open_picker: Rc<dyn Fn()> = {
         let controller = controller.clone();
         Rc::new(move || {
-            controller.open();
+            // 触发按钮与 Alt+ArrowDown 都是 trigger 激活，不是控制器调用。
+            controller.open_pressed();
             if controller.is_open()
                 && let Some(start) = range.get().map(|range| range.start()).or(today)
             {
@@ -351,7 +353,8 @@ pub(crate) fn mount_date_range_picker(
             Key::Enter => {
                 commit(field, true);
                 if controller.is_open() {
-                    controller.close();
+                    // Enter 提交了已输入的内容：关闭原因不是程序化调用。
+                    controller.close_with(ChangeReason::InputCommit);
                 }
             }
             Key::ArrowDown
@@ -394,7 +397,7 @@ pub(crate) fn mount_date_range_picker(
             }
             commit(EditField::Both, false);
             if controller.is_open() {
-                controller.close();
+                controller.close_with(ChangeReason::TriggerPress);
             } else {
                 open_picker();
             }

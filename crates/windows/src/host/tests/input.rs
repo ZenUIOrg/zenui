@@ -3428,6 +3428,9 @@ fn an_open_overlay_settles_while_the_pointer_rests_on_its_trigger() {
     host.render().expect("render the first frame");
 
     click_label_in(&mut host, MAIN, "Trigger");
+    // 进入动画在点击被处理时的那一帧开始计时，宿主按真实经过时间推进动画时钟；
+    // 慢机器上这一帧可能已越过 100ms 的进入过渡，断言要观察的是过渡已经开始。
+    host.windows.get_mut(MAIN).expect("window").motion_clock = None;
     host.render().expect("render the opened overlay");
     assert!(
         host.scene(MAIN).expect("scene").is_animating(),

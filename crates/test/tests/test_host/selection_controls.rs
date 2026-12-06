@@ -5,6 +5,7 @@
 #![allow(unused_braces)]
 
 use zenui::prelude::*;
+use zenui::ui::behavior::kernel::ChangeDetails;
 use zenui::ui::{
     Checkbox, CheckboxValue, RadioGroup, RadioGroupConfig, RadioItem, Switch, ToggleControlConfig,
 };
@@ -22,7 +23,7 @@ fn SelectionControlsProbe() -> MountResult<MountPlan> {
                 checked={CheckboxValue::controlled_mixed(checked, indeterminate)}
                 label="Select all"
                 config={ToggleControlConfig::default().access_key('a')}
-                on_change={move |value: bool| {
+                on_change={move |value: bool, _: ChangeDetails| {
                     checked.set(value);
                     indeterminate.set(false);
                 }}
@@ -31,7 +32,7 @@ fn SelectionControlsProbe() -> MountResult<MountPlan> {
                 checked={on}
                 label="Wi-Fi"
                 config={ToggleControlConfig::default()}
-                on_change={move |value: bool| on.set(value)}
+                on_change={move |value: bool, _: ChangeDetails| on.set(value)}
             />
             <RadioGroup
                 items={vec![

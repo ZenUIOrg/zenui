@@ -3,7 +3,7 @@
 use zenui_runtime::{RovingMemory, Typeahead};
 use zenui_view::Key;
 
-use crate::kernel::{Behavior, Command, Transition};
+use crate::kernel::{Behavior, ChangeReason, Command, Transition};
 use crate::roving::{RovingBehavior, RovingConfig, RovingEvent, RovingItem, RovingState};
 use crate::selection::{SelectionEvent, SelectionItem, SelectionMode, SelectionModel};
 
@@ -155,7 +155,7 @@ impl<T: Clone + PartialEq + 'static> RadioBehavior<T> {
             if let Some(roving) = roving {
                 next.roving = roving;
             }
-            self.select_index(&mut next, index, &mut commands);
+            self.select_index(&mut next, index, &mut commands, ChangeReason::ItemPress);
             return finish(state, next, commands);
         }
         let previous = state.active();
@@ -169,7 +169,12 @@ impl<T: Clone + PartialEq + 'static> RadioBehavior<T> {
             && let Some(index) = next.active()
             && next.selectable(index)
         {
-            self.select_index(&mut next, index, &mut commands);
+            self.select_index(
+                &mut next,
+                index,
+                &mut commands,
+                ChangeReason::ListNavigation,
+            );
         }
         finish(state, next, commands)
     }
@@ -193,7 +198,7 @@ impl<T: Clone + PartialEq + 'static> RadioBehavior<T> {
         if let Some(roving) = roving {
             next.roving = roving;
         }
-        self.select_index(&mut next, index, &mut commands);
+        self.select_index(&mut next, index, &mut commands, ChangeReason::ItemPress);
         finish(state, next, commands)
     }
 
@@ -242,7 +247,13 @@ impl<T: Clone + PartialEq + 'static> RadioBehavior<T> {
     /// 非受控模式直接提交；受控模式只在提案与已提交值不同且不同于已登记
     /// 提案时产生一条 `Select`。提案回到父级已提交值时清除待同步标记，
     /// 不产生命令。
-    fn select_index(&self, next: &mut RadioState<T>, index: usize, commands: &mut Vec<Command<T>>) {
+    fn select_index(
+        &self,
+        next: &mut RadioState<T>,
+        index: usize,
+        commands: &mut Vec<Command<T>>,
+        reason: ChangeReason,
+    ) {
         let committed = next.selection.selected().first().copied();
         let update = next.selection.apply(SelectionEvent::Replace(index));
         let proposed = update.selection().first().copied();
@@ -257,13 +268,18 @@ impl<T: Clone + PartialEq + 'static> RadioBehavior<T> {
                     commands.push(Command::Select {
                         target,
                         index: proposed,
+                        reason,
                     });
                 }
                 _ => {}
             }
         } else if update.selection_changed() {
             let target = next.roving.items()[index].target().clone();
-            commands.push(Command::Select { target, index });
+            commands.push(Command::Select {
+                target,
+                index,
+                reason,
+            });
         }
     }
 }

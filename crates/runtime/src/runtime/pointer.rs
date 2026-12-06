@@ -1129,6 +1129,7 @@ impl Runtime {
             Some(input.position()),
             Some(MouseButton::Primary),
             count,
+            Some(input.pointer_type()),
             input.modifiers(),
         );
         match self.dispatch_intent(intent) {

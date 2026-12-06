@@ -5,7 +5,7 @@
 use std::cell::RefCell;
 use std::rc::Rc;
 
-use zenui_behavior::popup::DismissReason;
+use zenui_behavior::kernel::ChangeReason;
 use zenui_macro::view;
 use zenui_presentation::{SnapshotAttr, SnapshotElement, SnapshotState};
 use zenui_runtime::{Intent, Key, Runtime, Signal, element_ref, signal};
@@ -73,6 +73,7 @@ fn mount_sheet(options: SheetOptions) -> (Runtime, SheetController) {
             let open = controller.clone();
             let outside = controller.clone();
             let cancel = controller.clone();
+            let close_part = controller.clone();
             view! {
                 root = ::zenui_runtime;
                 <view>
@@ -83,6 +84,9 @@ fn mount_sheet(options: SheetOptions) -> (Runtime, SheetController) {
                         controller={controller}
                     >
                         <button aria:label="Cancel" on:click={move |_| cancel.close()}>"Cancel"</button>
+                        <button aria:label="Close part" on:click={move |_| close_part.close_pressed()}>
+                            "X"
+                        </button>
                         <button aria:label="Press outside" on:click={move |_| outside.outside_press()}>
                             "Press outside"
                         </button>
@@ -301,7 +305,7 @@ fn the_close_handler_reports_the_committed_reason() {
     }));
     runtime.click_label("Open").expect("open");
     runtime.click_label("Cancel").expect("close");
-    assert_eq!(*reasons.borrow(), vec![DismissReason::Explicit]);
+    assert_eq!(*reasons.borrow(), vec![ChangeReason::Imperative]);
 
     runtime.click_label("Open").expect("reopen");
     let focused = runtime
@@ -320,7 +324,19 @@ fn the_close_handler_reports_the_committed_reason() {
         .expect("escape");
     assert_eq!(
         *reasons.borrow(),
-        vec![DismissReason::Explicit, DismissReason::Escape]
+        vec![ChangeReason::Imperative, ChangeReason::EscapeKey]
+    );
+
+    // Close 部件按下不是程序化关闭：回调收到的原因必须是 `ClosePress`。
+    runtime.click_label("Open").expect("reopen");
+    runtime.click_label("Close part").expect("close part");
+    assert_eq!(
+        *reasons.borrow(),
+        vec![
+            ChangeReason::Imperative,
+            ChangeReason::EscapeKey,
+            ChangeReason::ClosePress,
+        ]
     );
 }
 

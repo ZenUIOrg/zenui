@@ -7,7 +7,7 @@
 use std::fmt;
 use std::rc::Rc;
 
-use zenui_behavior::popup::DismissReason;
+use zenui_behavior::kernel::ChangeReason;
 use zenui_runtime::{Memo, Signal};
 
 /// Dialog 打开状态的来源。
@@ -69,21 +69,21 @@ impl fmt::Debug for DialogChangeHandler {
 /// 非受控模式在每次提交关闭时调用；受控模式在父级同步 `open=false`、弹层栈
 /// 提交关闭后调用。确认与取消按钮、Escape 与背板按下因此共享同一条出口。
 #[derive(Clone)]
-pub struct DialogCloseHandler(Rc<dyn Fn(DismissReason)>);
+pub struct DialogCloseHandler(Rc<dyn Fn(ChangeReason)>);
 
 impl DialogCloseHandler {
     /// 从可重复调用的闭包构造。
-    pub fn new(handler: impl Fn(DismissReason) + 'static) -> Self {
+    pub fn new(handler: impl Fn(ChangeReason) + 'static) -> Self {
         Self(Rc::new(handler))
     }
 
     /// 调用一次。
-    pub fn call(&self, reason: DismissReason) {
+    pub fn call(&self, reason: ChangeReason) {
         (self.0)(reason);
     }
 }
 
-impl<F: Fn(DismissReason) + 'static> From<F> for DialogCloseHandler {
+impl<F: Fn(ChangeReason) + 'static> From<F> for DialogCloseHandler {
     fn from(handler: F) -> Self {
         Self::new(handler)
     }

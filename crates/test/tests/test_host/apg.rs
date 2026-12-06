@@ -8,6 +8,7 @@
 
 use zenui::prelude::*;
 use zenui::style::vocabulary::{DataKey, Role};
+use zenui::ui::behavior::kernel::ChangeDetails;
 use zenui::ui::{
     Checkbox, ListEntry, ListOption, ListSelection, Listbox, ListboxOptions, TabEntry, Tabs,
     TabsOptions, TabsSelection, ToggleControlConfig,
@@ -193,7 +194,7 @@ fn the_public_checkbox_listbox_and_tabs_satisfy_their_patterns() {
                         checked={false}
                         label="Select all"
                         config={ToggleControlConfig::default()}
-                        on_change={|_: bool| {}}
+                        on_change={|_: bool, _: ChangeDetails| {}}
                     />
                     <Listbox
                         items={vec![

@@ -1,6 +1,6 @@
 //! 组合、key 生命周期与 stale 事件。
 
-use zenui_behavior::kernel::{BehaviorHost, Command, CommandKind, FakeClock};
+use zenui_behavior::kernel::{BehaviorHost, ChangeReason, Command, CommandKind, FakeClock};
 
 use crate::support::{
     Panel, PanelEvent, PanelState, Pulse, PulseEvent, PulseState, TestCommand, TickEvent, Ticker,
@@ -21,7 +21,13 @@ fn start_exposes_initial_state_and_dispatch_updates_it() {
     let report = host.dispatch(&key, PanelEvent::Toggle);
     assert!(!report.is_stale());
     assert!(report.state_changed());
-    assert_eq!(report.commands(), &[Command::Open("panel")]);
+    assert_eq!(
+        report.commands(),
+        &[Command::Open {
+            target: "panel",
+            reason: ChangeReason::Press
+        }]
+    );
     assert_eq!(host.state(&key), Some(&PanelState::Open));
 
     let idle = host.dispatch(&key, PanelEvent::Open);
@@ -47,6 +53,7 @@ fn multiple_instances_are_independent_and_compose_through_public_state() {
         &[Command::Select {
             target: "pulse",
             index: 0,
+            reason: ChangeReason::Press,
         }]
     );
 
@@ -58,7 +65,13 @@ fn multiple_instances_are_independent_and_compose_through_public_state() {
     }
     assert_eq!(host.state(&panel), Some(&PanelState::Open));
     assert_eq!(host.state(&other), Some(&PanelState::Closed));
-    assert_eq!(forwarded, vec![Command::Open("panel")]);
+    assert_eq!(
+        forwarded,
+        vec![Command::Open {
+            target: "panel",
+            reason: ChangeReason::Press
+        }]
+    );
 
     // 再次激活按钮（先 Reset 再 Press）可以驱动第二个面板；两个实例互不共享状态。
     host.dispatch(&pulse, PulseEvent::Reset);
@@ -87,7 +100,16 @@ fn command_driven_composition_toggles_through_kind() {
     }
     assert_eq!(
         applied,
-        vec![Command::Open("panel"), Command::Close("panel")],
+        vec![
+            Command::Open {
+                target: "panel",
+                reason: ChangeReason::Press
+            },
+            Command::Close {
+                target: "panel",
+                reason: ChangeReason::Press
+            }
+        ],
         "每次激活切换面板一次，命令按产生顺序落地"
     );
     assert_eq!(host.state(&panel), Some(&PanelState::Closed));
@@ -171,7 +193,13 @@ fn stopping_one_instance_keeps_siblings_running() {
     assert!(host.stop(&left));
     assert!(host.is_running(&right));
     let report = host.dispatch(&right, PanelEvent::Toggle);
-    assert_eq!(report.commands(), &[Command::Open("right")]);
+    assert_eq!(
+        report.commands(),
+        &[Command::Open {
+            target: "right",
+            reason: ChangeReason::Press
+        }]
+    );
 }
 
 #[test]

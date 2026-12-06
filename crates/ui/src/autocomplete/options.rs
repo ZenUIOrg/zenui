@@ -4,6 +4,7 @@ use std::fmt;
 use std::rc::Rc;
 
 use zenui_behavior::field::FieldPoliteness;
+use zenui_behavior::kernel::ChangeReason;
 use zenui_behavior::roving::RovingDirection;
 use zenui_runtime::Read;
 use zenui_style::Length;
@@ -239,12 +240,16 @@ impl AutocompleteHandle {
 
     /// 程序化打开；受控打开值仍以父级 signal 为准。
     pub fn open(&self) {
-        crate::combobox::controller::with_inner(&self.slot, |inner| inner.request_open(true));
+        crate::combobox::controller::with_inner(&self.slot, |inner| {
+            inner.request_open(true, ChangeReason::Imperative)
+        });
     }
 
     /// 程序化关闭；受控打开值仍以父级 signal 为准。
     pub fn close(&self) {
-        crate::combobox::controller::with_inner(&self.slot, |inner| inner.request_open(false));
+        crate::combobox::controller::with_inner(&self.slot, |inner| {
+            inner.request_open(false, ChangeReason::Imperative)
+        });
     }
 
     /// 弹层是否已提交为打开。

@@ -1,5 +1,6 @@
 //! 方向键、Home/End、循环、禁用跳过与激活键矩阵。
 
+use zenui_behavior::kernel::ChangeReason;
 use zenui_behavior::kernel::Command;
 use zenui_behavior::tabs::{TabsConfig, TabsEvent};
 use zenui_view::Key;
@@ -12,21 +13,30 @@ fn automatic_arrows_move_focus_and_selection() {
     let out = apply(&behavior, &state, TabsEvent::Focus(0));
     assert_eq!(out.state.active(), Some(0));
     assert_eq!(out.state.selected(), Some(0));
-    assert_eq!(out.commands, vec![select("a", 0)]);
+    assert_eq!(out.commands, vec![select("a", 0, ChangeReason::FocusIn)]);
 
     let out = apply(&behavior, &out.state, TabsEvent::Key(Key::ArrowRight));
     assert_eq!(out.state.active(), Some(1));
     assert_eq!(out.state.selected(), Some(1));
     assert_eq!(
         out.commands,
-        vec![Command::Focus("b"), select("b", 1)],
+        vec![
+            Command::Focus("b"),
+            select("b", 1, ChangeReason::ListNavigation)
+        ],
         "focus moves before the automatic selection"
     );
 
     let out = apply(&behavior, &out.state, TabsEvent::Key(Key::ArrowLeft));
     assert_eq!(out.state.active(), Some(0));
     assert_eq!(out.state.selected(), Some(0));
-    assert_eq!(out.commands, vec![Command::Focus("a"), select("a", 0)]);
+    assert_eq!(
+        out.commands,
+        vec![
+            Command::Focus("a"),
+            select("a", 0, ChangeReason::ListNavigation)
+        ]
+    );
 }
 
 #[test]
@@ -37,12 +47,24 @@ fn home_and_end_select_the_logical_edges() {
     let out = apply(&behavior, &out.state, TabsEvent::Key(Key::End));
     assert_eq!(out.state.active(), Some(2));
     assert_eq!(out.state.selected(), Some(2));
-    assert_eq!(out.commands, vec![Command::Focus("c"), select("c", 2)]);
+    assert_eq!(
+        out.commands,
+        vec![
+            Command::Focus("c"),
+            select("c", 2, ChangeReason::ListNavigation)
+        ]
+    );
 
     let out = apply(&behavior, &out.state, TabsEvent::Key(Key::Home));
     assert_eq!(out.state.active(), Some(0));
     assert_eq!(out.state.selected(), Some(0));
-    assert_eq!(out.commands, vec![Command::Focus("a"), select("a", 0)]);
+    assert_eq!(
+        out.commands,
+        vec![
+            Command::Focus("a"),
+            select("a", 0, ChangeReason::ListNavigation)
+        ]
+    );
 }
 
 #[test]
@@ -56,7 +78,13 @@ fn arrows_wrap_and_skip_disabled_tabs() {
     let out = apply(&behavior, &out.state, TabsEvent::Key(Key::ArrowRight));
     assert_eq!(out.state.active(), Some(2), "the disabled tab is skipped");
     assert_eq!(out.state.selected(), Some(2));
-    assert_eq!(out.commands, vec![Command::Focus("c"), select("c", 2)]);
+    assert_eq!(
+        out.commands,
+        vec![
+            Command::Focus("c"),
+            select("c", 2, ChangeReason::ListNavigation)
+        ]
+    );
 
     let out = apply(&behavior, &out.state, TabsEvent::Key(Key::ArrowRight));
     assert_eq!(
@@ -122,7 +150,7 @@ fn manual_activation_arrows_move_focus_only() {
 
     let out = apply(&behavior, &out.state, TabsEvent::Key(Key::Enter));
     assert_eq!(out.state.selected(), Some(1));
-    assert_eq!(out.commands, vec![select("b", 1)]);
+    assert_eq!(out.commands, vec![select("b", 1, ChangeReason::ItemPress)]);
 }
 
 #[test]
@@ -132,7 +160,7 @@ fn enter_without_a_focused_tab_uses_the_tab_stop() {
 
     let out = apply(&behavior, &state, TabsEvent::Key(Key::Enter));
     assert_eq!(out.state.selected(), Some(0));
-    assert_eq!(out.commands, vec![select("a", 0)]);
+    assert_eq!(out.commands, vec![select("a", 0, ChangeReason::ItemPress)]);
 }
 
 #[test]
@@ -141,7 +169,7 @@ fn activating_an_already_selected_tab_is_idempotent() {
     let out = apply(&behavior, &state, TabsEvent::Focus(0));
     let out = apply(&behavior, &out.state, TabsEvent::Key(Key::Space));
     assert_eq!(out.state.selected(), Some(0));
-    assert_eq!(out.commands, vec![select("a", 0)]);
+    assert_eq!(out.commands, vec![select("a", 0, ChangeReason::ItemPress)]);
 
     let out = apply(&behavior, &out.state, TabsEvent::Key(Key::Space));
     assert!(!out.changed);

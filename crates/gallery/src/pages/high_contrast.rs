@@ -3,6 +3,7 @@
 //! 页面不读取系统偏好；高对比度单元由矩阵的固定主题与 `SceneEnv` 标志提供。
 
 use zenui::prelude::*;
+use zenui::ui::behavior::kernel::ChangeDetails;
 use zenui::ui::{
     Button, ButtonOptions, ButtonVariant, Checkbox, TextField, TextFieldOptions, TextFieldValue,
     ToggleControlConfig,
@@ -61,7 +62,7 @@ pub(crate) fn HighContrastPage() -> MountResult<MountPlan> {
                             checked={true}
                             label="Contrast checked"
                             config={ToggleControlConfig::default()}
-                            on_change={|_next: bool| {}}
+                            on_change={|_next: bool, _: ChangeDetails| {}}
                         />
                         <TextField
                             label="Contrast input"

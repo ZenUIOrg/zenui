@@ -1,6 +1,6 @@
 //! 实例宿主：多实例独立、stale key 与成员更新后的层级状态。
 
-use zenui_behavior::kernel::{BehaviorHost, Command, FakeClock};
+use zenui_behavior::kernel::{BehaviorHost, ChangeReason, Command, FakeClock};
 use zenui_behavior::menu::{MenuBehavior, MenuConfig, MenuEvent};
 use zenui_view::Key;
 
@@ -51,13 +51,30 @@ fn host_dispatch_reports_the_same_commands_as_the_transition() {
     let report = host.dispatch(&key, MenuEvent::Open);
     assert_eq!(
         report.commands(),
-        &[Command::Open("menu"), Command::Focus("file")]
+        &[
+            Command::Open {
+                target: "menu",
+                reason: ChangeReason::TriggerPress
+            },
+            Command::Focus("file")
+        ]
     );
 
-    let report = host.dispatch(&key, MenuEvent::Close);
+    let report = host.dispatch(
+        &key,
+        MenuEvent::Close {
+            reason: ChangeReason::EscapeKey,
+        },
+    );
     assert_eq!(
         report.commands(),
-        &[Command::Close("menu"), Command::Focus("trigger")]
+        &[
+            Command::Close {
+                target: "menu",
+                reason: ChangeReason::EscapeKey
+            },
+            Command::Focus("trigger")
+        ]
     );
     assert!(!host.state(&key).expect("state").is_open());
 }

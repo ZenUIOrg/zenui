@@ -41,6 +41,7 @@ mod tree_advanced;
 
 use zenui::prelude::*;
 use zenui::ui::Label;
+use zenui::ui::behavior::kernel::ChangeReason;
 
 #[test]
 fn label_mounts_through_the_public_component_path() {
@@ -151,7 +152,13 @@ fn pressable_behavior_is_reachable_through_the_component_path() {
             repeat: false,
         },
     );
-    assert_eq!(report.commands(), &[Command::Activate("button")]);
+    assert_eq!(
+        report.commands(),
+        &[Command::Activate {
+            target: "button",
+            reason: ChangeReason::Press,
+        }]
+    );
 
     let toggle = host
         .start(Pressable::new("toggle").toggle(false))
@@ -201,7 +208,7 @@ fn roving_behavior_is_reachable_through_the_component_path() {
 fn popup_behavior_is_reachable_through_the_component_path() {
     use zenui::ui::behavior::kernel::Command;
     use zenui::ui::behavior::popup::{
-        DismissReason, FocusRestore, PopupChange, PopupConfig, PopupEvent, PopupStack,
+        FocusRestore, PopupChange, PopupConfig, PopupEvent, PopupStack,
     };
 
     let mut stack = PopupStack::<&'static str>::new();
@@ -212,19 +219,34 @@ fn popup_behavior_is_reachable_through_the_component_path() {
                 .with_focus_restore(FocusRestore::Trigger),
         )
         .expect("register");
-    let opened = stack.apply(PopupEvent::RequestOpen { id: panel });
-    assert_eq!(opened.commands(), &[Command::Open("panel")]);
+    let opened = stack.apply(PopupEvent::RequestOpen {
+        id: panel,
+        reason: ChangeReason::TriggerPress,
+    });
+    assert_eq!(
+        opened.commands(),
+        &[Command::Open {
+            target: "panel",
+            reason: ChangeReason::TriggerPress,
+        }]
+    );
 
     let closed = stack.apply(PopupEvent::Escape);
     assert_eq!(
         closed.commands(),
-        &[Command::Close("panel"), Command::Focus("trigger")]
+        &[
+            Command::Close {
+                target: "panel",
+                reason: ChangeReason::EscapeKey,
+            },
+            Command::Focus("trigger")
+        ]
     );
     assert_eq!(
         closed.changes(),
         &[PopupChange::Closed {
             id: panel,
-            reason: DismissReason::Escape,
+            reason: ChangeReason::EscapeKey,
         }]
     );
 }
@@ -277,7 +299,6 @@ fn toast_behavior_is_reachable_through_the_component_path() {
     use std::time::Duration;
 
     use zenui::ui::behavior::kernel::{BehaviorHost, Command, FakeClock};
-    use zenui::ui::behavior::popup::DismissReason;
     use zenui::ui::behavior::toast::{ToastBehavior, ToastConfig, ToastEvent, ToastQueueConfig};
 
     let clock = FakeClock::new();
@@ -292,14 +313,26 @@ fn toast_behavior_is_reachable_through_the_component_path() {
             now: clock.now(),
         },
     );
-    assert_eq!(shown.commands(), &[Command::Open("saved")]);
+    assert_eq!(
+        shown.commands(),
+        &[Command::Open {
+            target: "saved",
+            reason: ChangeReason::Imperative,
+        }]
+    );
 
     clock.advance(Duration::from_secs(5));
     let expired = host.poll_timers().expect("poll");
-    assert_eq!(expired.commands(), &[Command::Close("saved")]);
+    assert_eq!(
+        expired.commands(),
+        &[Command::Close {
+            target: "saved",
+            reason: ChangeReason::Timeout,
+        }]
+    );
     assert_eq!(
         host.state(&key).map(|state| state.closed()[0].reason()),
-        Some(DismissReason::Timeout)
+        Some(ChangeReason::Timeout)
     );
 }
 
@@ -372,7 +405,13 @@ fn disclosure_behavior_is_reachable_through_the_component_path() {
         ))
         .expect("start");
     let report = host.dispatch(&key, DisclosureEvent::Toggle(0));
-    assert_eq!(report.commands(), &[Command::Open("panel")]);
+    assert_eq!(
+        report.commands(),
+        &[Command::Open {
+            target: "panel",
+            reason: ChangeReason::TriggerPress,
+        }]
+    );
     assert!(host.state(&key).expect("state").is_open(0));
 }
 
@@ -399,6 +438,7 @@ fn tabs_behavior_is_reachable_through_the_component_path() {
             Command::Select {
                 target: "b",
                 index: 1,
+                reason: ChangeReason::ListNavigation,
             },
         ]
     );
@@ -417,12 +457,29 @@ fn menu_behavior_is_reachable_through_the_component_path() {
     let report = host.dispatch(&key, MenuEvent::Open);
     assert_eq!(
         report.commands(),
-        &[Command::Open("menu"), Command::Focus("a")]
+        &[
+            Command::Open {
+                target: "menu",
+                reason: ChangeReason::TriggerPress,
+            },
+            Command::Focus("a")
+        ]
     );
-    let report = host.dispatch(&key, MenuEvent::Close);
+    let report = host.dispatch(
+        &key,
+        MenuEvent::Close {
+            reason: ChangeReason::EscapeKey,
+        },
+    );
     assert_eq!(
         report.commands(),
-        &[Command::Close("menu"), Command::Focus("trigger")]
+        &[
+            Command::Close {
+                target: "menu",
+                reason: ChangeReason::EscapeKey,
+            },
+            Command::Focus("trigger")
+        ]
     );
 }
 
@@ -431,7 +488,6 @@ fn tooltip_and_hover_card_behaviors_are_reachable_through_the_component_path() {
     use std::time::Duration;
 
     use zenui::ui::behavior::kernel::{BehaviorHost, Command, FakeClock};
-    use zenui::ui::behavior::popup::DismissReason;
     use zenui::ui::behavior::tooltip::{
         HoverCardBehavior, TooltipBehavior, TooltipEvent, TooltipState,
     };
@@ -444,7 +500,13 @@ fn tooltip_and_hover_card_behaviors_are_reachable_through_the_component_path() {
     host.dispatch(&key, TooltipEvent::PointerEnterAnchor { now: clock.now() });
     clock.advance(Duration::from_millis(500));
     let opened = host.poll_timers().expect("poll the tooltip delay");
-    assert_eq!(opened.commands(), &[Command::Open("tip")]);
+    assert_eq!(
+        opened.commands(),
+        &[Command::Open {
+            target: "tip",
+            reason: ChangeReason::TriggerHover,
+        }]
+    );
     assert!(
         !opened
             .commands()
@@ -454,10 +516,16 @@ fn tooltip_and_hover_card_behaviors_are_reachable_through_the_component_path() {
     );
 
     let escaped = host.dispatch(&key, TooltipEvent::Escape);
-    assert_eq!(escaped.commands(), &[Command::Close("tip")]);
+    assert_eq!(
+        escaped.commands(),
+        &[Command::Close {
+            target: "tip",
+            reason: ChangeReason::EscapeKey,
+        }]
+    );
     assert_eq!(
         host.state(&key).and_then(|state| state.last_close()),
-        Some(DismissReason::Escape)
+        Some(ChangeReason::EscapeKey)
     );
 
     // hover card 与 tooltip 是同一个行为：交互内容预设只改变关闭宽限与

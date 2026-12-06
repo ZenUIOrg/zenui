@@ -1,6 +1,6 @@
 //! 状态 × 事件转移表：状态、命令与计时器命令的显式矩阵。
 
-use zenui_behavior::kernel::{Behavior, Command, TimerId, Transition};
+use zenui_behavior::kernel::{Behavior, ChangeReason, Command, TimerId, Transition};
 
 use crate::support::{
     Panel, PanelEvent, PanelState, Pulse, PulseEvent, PulseState, TickEvent, Ticker,
@@ -14,26 +14,38 @@ fn panel_transition_table_matches_the_declared_matrix() {
             PanelState::Closed,
             PanelEvent::Toggle,
             Some(PanelState::Open),
-            Some(Command::Open("panel")),
+            Some(Command::Open {
+                target: "panel",
+                reason: ChangeReason::Press,
+            }),
         ),
         (
             PanelState::Closed,
             PanelEvent::Open,
             Some(PanelState::Open),
-            Some(Command::Open("panel")),
+            Some(Command::Open {
+                target: "panel",
+                reason: ChangeReason::Press,
+            }),
         ),
         (PanelState::Closed, PanelEvent::Close, None, None),
         (
             PanelState::Open,
             PanelEvent::Toggle,
             Some(PanelState::Closed),
-            Some(Command::Close("panel")),
+            Some(Command::Close {
+                target: "panel",
+                reason: ChangeReason::Press,
+            }),
         ),
         (
             PanelState::Open,
             PanelEvent::Close,
             Some(PanelState::Closed),
-            Some(Command::Close("panel")),
+            Some(Command::Close {
+                target: "panel",
+                reason: ChangeReason::Press,
+            }),
         ),
         (PanelState::Open, PanelEvent::Open, None, None),
     ];
@@ -65,6 +77,7 @@ fn pulse_transition_table_only_activates_from_idle() {
         &[Command::Select {
             target: "pulse",
             index: 0,
+            reason: ChangeReason::Press,
         }]
     );
 
@@ -131,6 +144,7 @@ fn fire_transitions_append_the_label_and_command() {
         &[Command::Select {
             target: "second",
             index: 1,
+            reason: ChangeReason::Press,
         }]
     );
     assert!(transition.timers().is_empty());

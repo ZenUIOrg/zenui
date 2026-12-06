@@ -8,7 +8,7 @@
 //!   延迟未到时取消。
 //! - 关闭使用 `close_delay` 宽限；交互内容（hover card）上的指针或焦点进入
 //!   会取消待关闭。纯 tooltip 关闭延迟默认为零，离开锚点立即关闭。
-//! - 指针离开以 [`crate::popup::DismissReason::PointerLeave`] 经
+//! - 指针离开以 [`crate::kernel::ChangeReason::TriggerHover`] 经
 //!   [`PopupEvent::RequestDismiss`](crate::popup::PopupEvent::RequestDismiss)
 //!   提交；Escape、焦点离开、锚点隐藏/丢失、trigger 卸载与窗口生命周期沿用
 //!   popup 的既有原因与策略。

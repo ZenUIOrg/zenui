@@ -1,9 +1,11 @@
 //! overlay 栈：注册、阶段转换、dismiss 顺序与命令输出。
 
-use crate::kernel::Command;
+use crate::kernel::{ChangeReason, Command};
 
 use super::config::{FocusRestore, PopupConfig, PopupId, PopupOwnership};
-use super::event::{DismissReason, PopupChange, PopupEvent};
+use super::event::{
+    PopupChange, PopupEvent, close_is_lifecycle, close_priority, close_restores_focus,
+};
 
 /// 一个 popup 项的打开阶段。
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
@@ -102,7 +104,13 @@ struct Entry<T> {
     phase: PopupPhase,
     trigger: Option<T>,
     pending_open: bool,
-    pending_dismiss: Option<DismissReason>,
+    /// 受控打开提案的原因；父级同步最终值时沿用它。
+    ///
+    /// 父级回写不是一次新的变化，因此同步提交时的原因仍然是提出这次
+    /// 打开的那次输入；没有提案时才是父级自己的写入。
+    pending_open_reason: Option<ChangeReason>,
+    /// 受控关闭提案的原因；父级同步最终值时沿用它。
+    pending_close_reason: Option<ChangeReason>,
     /// 最新交付的锚点可见性；`None` 表示还没有事实。
     ///
     /// `Some(false)` 阻止新的打开意图，直到取得可见事实与新的显式意图。
@@ -134,7 +142,10 @@ struct Entry<T> {
 ///         .with_trigger(trigger_ref)
 ///         .with_focus_restore(FocusRestore::Trigger),
 /// )?;
-/// let update = stack.apply(PopupEvent::RequestOpen { id: panel });
+/// let update = stack.apply(PopupEvent::RequestOpen {
+///     id: panel,
+///     reason: ChangeReason::TriggerPress,
+/// });
 /// for command in update.commands() {
 ///     // 适配器把 Open/Close 落到 overlay 的 open 信号，把 Focus 交给元素引用。
 /// }
@@ -182,7 +193,8 @@ impl<T: Clone> PopupStack<T> {
             phase: PopupPhase::Closed,
             trigger,
             pending_open: false,
-            pending_dismiss: None,
+            pending_open_reason: None,
+            pending_close_reason: None,
             anchor_visible: None,
             invalidated: false,
             observed_false: false,
@@ -301,24 +313,19 @@ impl<T: Clone> PopupStack<T> {
     pub fn apply(&mut self, event: PopupEvent) -> PopupUpdate<T> {
         let mut update = UpdateBuilder::new();
         match event {
-            PopupEvent::RequestOpen { id } => {
+            PopupEvent::RequestOpen { id, reason } => {
                 if let Some(index) = self.index_of(id) {
-                    self.request_intent_at(index, &mut update);
+                    self.request_intent_at(index, reason, &mut update);
                 }
             }
-            PopupEvent::RequestClose { id } => {
-                if let Some(index) = self.index_of(id) {
-                    self.dismiss_at(index, DismissReason::Explicit, false, &mut update);
-                }
-            }
-            PopupEvent::RequestDismiss { id, reason } => {
+            PopupEvent::RequestClose { id, reason } | PopupEvent::RequestDismiss { id, reason } => {
                 if let Some(index) = self.index_of(id) {
                     self.dismiss_at(index, reason, false, &mut update);
                 }
             }
-            PopupEvent::SetOpen { id, open } => {
+            PopupEvent::SetOpen { id, open, reason } => {
                 if let Some(index) = self.index_of(id) {
-                    self.sync_open_at(index, open, true, &mut update);
+                    self.sync_open_at(index, open, true, reason, &mut update);
                 }
             }
             PopupEvent::NoteOpenIntent { id } => {
@@ -326,9 +333,9 @@ impl<T: Clone> PopupStack<T> {
                     self.entries[index].reopen_intent = true;
                 }
             }
-            PopupEvent::SyncOpen { id, open } => {
+            PopupEvent::SyncOpen { id, open, reason } => {
                 if let Some(index) = self.index_of(id) {
-                    self.sync_open_at(index, open, false, &mut update);
+                    self.sync_open_at(index, open, false, reason, &mut update);
                 }
             }
             PopupEvent::SetDisabled { id, disabled } => {
@@ -347,7 +354,7 @@ impl<T: Clone> PopupStack<T> {
                     && self.entries[index].config.dismiss_on_escape
                 {
                     // 只有最上层响应；策略关闭时事件被消费，不向下穿透。
-                    self.dismiss_at(index, DismissReason::Escape, false, &mut update);
+                    self.dismiss_at(index, ChangeReason::EscapeKey, false, &mut update);
                 }
             }
             PopupEvent::OutsidePress { hit } => self.outside_press(hit, &mut update),
@@ -360,8 +367,13 @@ impl<T: Clone> PopupStack<T> {
                         && self.entries[index].phase.is_open()
                         && self.entries[index].config.dismiss_on_anchor_hidden
                     {
-                        self.dismiss_at(index, DismissReason::AnchorHidden, true, &mut update);
+                        self.dismiss_at(index, ChangeReason::AnchorHidden, true, &mut update);
                     }
+                }
+            }
+            PopupEvent::ParentClose { id } => {
+                if let Some(index) = self.index_of(id) {
+                    self.dismiss_at(index, ChangeReason::ParentClose, true, &mut update);
                 }
             }
             PopupEvent::AnchorLost { id } => {
@@ -369,14 +381,14 @@ impl<T: Clone> PopupStack<T> {
                     // 关系失效不是“几何不可见”，但同样不能作为重开依据；
                     // 新关系必须重新交付可见性事实。
                     self.entries[index].anchor_visible = Some(false);
-                    self.dismiss_at(index, DismissReason::AnchorLost, true, &mut update);
+                    self.dismiss_at(index, ChangeReason::AnchorLost, true, &mut update);
                 }
             }
             PopupEvent::TriggerUnmounted { id } => {
                 if let Some(index) = self.index_of(id) {
                     self.entries[index].trigger = None;
                     if self.entries[index].config.close_on_trigger_unmount {
-                        self.dismiss_at(index, DismissReason::TriggerUnmounted, true, &mut update);
+                        self.dismiss_at(index, ChangeReason::TriggerUnmounted, true, &mut update);
                     }
                 }
             }
@@ -403,7 +415,7 @@ impl<T: Clone> PopupStack<T> {
                     .filter(|index| self.entries[*index].config.close_on_window_hide)
                     .collect();
                 for index in targets {
-                    self.dismiss_at(index, DismissReason::WindowHidden, true, &mut update);
+                    self.dismiss_at(index, ChangeReason::WindowHidden, true, &mut update);
                 }
                 // 隐藏窗口不再调度帧，退出动画没有完成事件；逻辑关闭已经
                 // 提交，阶段直接收尾，避免重新显示后停留在 Closing。
@@ -423,7 +435,12 @@ impl<T: Clone> PopupStack<T> {
     /// 锚点已被最新事实判为不可见、父项未打开或项被禁用时拒绝，不产生
     /// 提案。受控项即使已经打开也会为这次显式意图发出一次 `OpenRequested`，
     /// 父级据此重新观察最终值。
-    fn request_intent_at(&mut self, index: usize, update: &mut UpdateBuilder<T>) {
+    fn request_intent_at(
+        &mut self,
+        index: usize,
+        reason: ChangeReason,
+        update: &mut UpdateBuilder<T>,
+    ) {
         let id = self.entries[index].id;
         if self.entries[index].anchor_visible == Some(false) {
             return;
@@ -438,6 +455,7 @@ impl<T: Clone> PopupStack<T> {
                 return;
             }
             self.entries[index].reopen_intent = true;
+            self.entries[index].pending_open_reason = Some(reason);
             if self.entries[index].phase.is_open() {
                 update.changes.push(PopupChange::OpenRequested { id });
             } else if !self.entries[index].pending_open {
@@ -451,7 +469,7 @@ impl<T: Clone> PopupStack<T> {
         }
         self.entries[index].invalidated = false;
         self.entries[index].observed_false = false;
-        self.request_open_at(index, false, update);
+        self.request_open_at(index, false, reason, update);
     }
 
     /// 同步受控来源的观察值或显式权威值。
@@ -464,6 +482,7 @@ impl<T: Clone> PopupStack<T> {
         index: usize,
         open: bool,
         explicit: bool,
+        reason: ChangeReason,
         update: &mut UpdateBuilder<T>,
     ) {
         if open {
@@ -480,11 +499,18 @@ impl<T: Clone> PopupStack<T> {
             self.entries[index].observed_false = false;
             self.entries[index].reopen_intent = false;
             if self.entries[index].phase.is_open() {
-                self.entries[index].pending_dismiss = None;
+                self.entries[index].pending_close_reason = None;
                 self.entries[index].pending_open = false;
+                self.entries[index].pending_open_reason = None;
                 return;
             }
-            self.request_open_at(index, true, update);
+            // 父级回写不是一次新的变化：有提案时沿用提出它的那次输入的
+            // 原因，没有提案时才是父级自己的写入。
+            let reason = self.entries[index]
+                .pending_open_reason
+                .take()
+                .unwrap_or(reason);
+            self.request_open_at(index, true, reason, update);
             return;
         }
         self.entries[index].reopen_intent = false;
@@ -493,19 +519,28 @@ impl<T: Clone> PopupStack<T> {
             // 之后的 `true` 只是父级仍持有旧值。
             self.entries[index].observed_false = true;
         }
-        let reason = self.entries[index]
-            .pending_dismiss
+        // 有受控关闭提案时沿用提出它的那次输入的原因；没有提案时这次关闭
+        // 来自父级自己的写入，用同步事件带来的原因。
+        let change = self.entries[index]
+            .pending_close_reason
             .take()
-            .unwrap_or(DismissReason::Explicit);
+            .unwrap_or(reason);
         if self.entries[index].phase.is_open() {
-            self.commit_close_at(index, reason, true, update);
+            self.commit_close_at(index, change, true, update);
         } else {
             self.entries[index].pending_open = false;
+            self.entries[index].pending_open_reason = None;
         }
     }
 
     /// 打开或幂等保持：`commit` 为真表示权威提交。
-    fn request_open_at(&mut self, index: usize, commit: bool, update: &mut UpdateBuilder<T>) {
+    fn request_open_at(
+        &mut self,
+        index: usize,
+        commit: bool,
+        reason: ChangeReason,
+        update: &mut UpdateBuilder<T>,
+    ) {
         let id = self.entries[index].id;
         // 锚点最新事实为不可见时，显式意图也不能打开；窗口框架没有锚点
         // 事实（`None`），因此不受这条前置条件影响。
@@ -515,7 +550,7 @@ impl<T: Clone> PopupStack<T> {
         if self.entries[index].phase.is_open() {
             if commit {
                 // 父级明确要求保持打开时撤销尚未同步的关闭提案。
-                self.entries[index].pending_dismiss = None;
+                self.entries[index].pending_close_reason = None;
                 self.entries[index].pending_open = false;
             }
             return;
@@ -546,9 +581,8 @@ impl<T: Clone> PopupStack<T> {
         let initial_focus = self.entries[index].config.initial_focus.clone();
         self.entries[index].phase = phase;
         self.entries[index].pending_open = false;
-        self.entries[index].pending_dismiss = None;
         self.order.push(id);
-        update.commands.push(Command::Open(target));
+        update.commands.push(Command::Open { target, reason });
         if let Some(focus) = initial_focus {
             update.commands.push(Command::Focus(focus));
         }
@@ -559,7 +593,7 @@ impl<T: Clone> PopupStack<T> {
     fn dismiss_at(
         &mut self,
         index: usize,
-        reason: DismissReason,
+        change: ChangeReason,
         force: bool,
         update: &mut UpdateBuilder<T>,
     ) {
@@ -567,31 +601,31 @@ impl<T: Clone> PopupStack<T> {
             return;
         }
         if !force && self.entries[index].config.ownership == PopupOwnership::Controlled {
-            self.propose_at(index, reason, update);
+            self.propose_at(index, change, update);
             return;
         }
-        self.commit_close_at(index, reason, true, update);
+        self.commit_close_at(index, change, true, update);
     }
 
     /// 记录受控关闭提案；只保留最强原因，避免重复回调。
-    fn propose_at(&mut self, index: usize, reason: DismissReason, update: &mut UpdateBuilder<T>) {
-        if let Some(previous) = self.entries[index].pending_dismiss
-            && previous.priority() >= reason.priority()
+    fn propose_at(&mut self, index: usize, change: ChangeReason, update: &mut UpdateBuilder<T>) {
+        if let Some(previous) = self.entries[index].pending_close_reason
+            && close_priority(previous) >= close_priority(change)
         {
             return;
         }
         let id = self.entries[index].id;
-        self.entries[index].pending_dismiss = Some(reason);
+        self.entries[index].pending_close_reason = Some(change);
         update
             .changes
-            .push(PopupChange::DismissRequested { id, reason });
+            .push(PopupChange::DismissRequested { id, reason: change });
     }
 
     /// 提交关闭：先关闭仍在打开的子项，再关闭自身。
     fn commit_close_at(
         &mut self,
         index: usize,
-        reason: DismissReason,
+        change: ChangeReason,
         restore: bool,
         update: &mut UpdateBuilder<T>,
     ) {
@@ -608,8 +642,9 @@ impl<T: Clone> PopupStack<T> {
             .collect();
         for descendant in descendants {
             if let Some(index) = self.index_of(descendant) {
-                // 级联关闭不恢复子项焦点：父项关闭会接管最终焦点。
-                self.commit_close_at(index, reason, false, update);
+                // 级联关闭不恢复子项焦点：父项关闭会接管最终焦点。子项
+                // 的原因是「父层关闭」，不是父项那次输入的原因。
+                self.commit_close_at(index, ChangeReason::ParentClose, false, update);
             }
         }
         if !self.entries[index].phase.is_open() {
@@ -619,11 +654,11 @@ impl<T: Clone> PopupStack<T> {
         let exit_motion = self.entries[index].config.exit_motion;
         let restores = restore
             && self.entries[index].config.focus_restore == FocusRestore::Trigger
-            && reason.restores_focus();
+            && close_restores_focus(change);
         let trigger = self.entries[index].trigger.clone();
         // 生命周期强制关闭让旧打开期望失效；受控父级保持旧 `true` 也不会
         // 在下一次被动同步时复活面板。显式关闭不是失效原因。
-        if lifecycle_reason(reason) {
+        if close_is_lifecycle(change) {
             // 两种所有权都记录失效：受控父级的旧 `true` 与适配器的本地
             // signal 都不能把被生命周期关闭的项直接复活；下一次显式意图
             // 或交付过的 false→true 才是重开依据。
@@ -637,13 +672,19 @@ impl<T: Clone> PopupStack<T> {
             PopupPhase::Closed
         };
         self.entries[index].pending_open = false;
-        self.entries[index].pending_dismiss = None;
+        self.entries[index].pending_open_reason = None;
+        self.entries[index].pending_close_reason = None;
         self.order.retain(|open| *open != id);
-        update.commands.push(Command::Close(target));
+        update.commands.push(Command::Close {
+            target,
+            reason: change,
+        });
         if restores && let Some(trigger) = trigger {
             update.commands.push(Command::Focus(trigger));
         }
-        update.changes.push(PopupChange::Closed { id, reason });
+        update
+            .changes
+            .push(PopupChange::Closed { id, reason: change });
     }
 
     /// 外点：最上层向下关闭，命中项之上全部处理，模态项形成屏障。
@@ -667,7 +708,7 @@ impl<T: Clone> PopupStack<T> {
             }
         }
         for index in targets {
-            self.dismiss_at(index, DismissReason::OutsidePress, false, update);
+            self.dismiss_at(index, ChangeReason::OutsidePress, false, update);
         }
     }
 
@@ -688,7 +729,7 @@ impl<T: Clone> PopupStack<T> {
             }
         }
         for index in targets {
-            self.dismiss_at(index, DismissReason::FocusLost, false, update);
+            self.dismiss_at(index, ChangeReason::FocusOut, false, update);
         }
     }
 
@@ -701,14 +742,14 @@ impl<T: Clone> PopupStack<T> {
             .filter_map(|id| self.index_of(*id))
             .collect();
         for index in targets {
-            self.dismiss_at(index, DismissReason::WindowClosed, true, update);
+            self.dismiss_at(index, ChangeReason::WindowClosed, true, update);
         }
         for entry in &mut self.entries {
             if entry.phase == PopupPhase::Closing {
                 entry.phase = PopupPhase::Closed;
             }
             entry.pending_open = false;
-            entry.pending_dismiss = None;
+            entry.pending_close_reason = None;
         }
     }
 
@@ -723,18 +764,6 @@ impl<T: Clone> PopupStack<T> {
     fn index_of(&self, id: PopupId) -> Option<usize> {
         self.entries.iter().position(|entry| entry.id == id)
     }
-}
-
-/// 强制关闭的支撑性原因；受控项因此记录旧期望失效。
-fn lifecycle_reason(reason: DismissReason) -> bool {
-    matches!(
-        reason,
-        DismissReason::TriggerUnmounted
-            | DismissReason::WindowClosed
-            | DismissReason::WindowHidden
-            | DismissReason::AnchorLost
-            | DismissReason::AnchorHidden
-    )
 }
 
 impl<T: Clone> Default for PopupStack<T> {
