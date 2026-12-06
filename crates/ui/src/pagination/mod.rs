@@ -18,6 +18,7 @@ use std::cell::RefCell;
 use std::fmt;
 use std::rc::Rc;
 
+use zenui_behavior::kernel::ChangeDetails;
 use zenui_macro::component;
 #[allow(
     unused_imports,
@@ -65,25 +66,32 @@ impl From<Signal<usize>> for PaginationCurrent {
     }
 }
 
-/// 页码变化回调：每次边界内导航收到一次目标页码（1 基）。
+/// 页码变化回调：每次边界内导航收到一次目标页码（1 基）与这次变化的详情。
 ///
-/// 非受控模式先提交本地值再回调；受控模式只回调提案，由父级决定是否写入
-/// signal。点击当前页、在边界继续前进或后退都不产生回调。
+/// 回调先于非受控值的提交：`details.cancel()` 保留当前页。受控模式只回调
+/// 提案，由父级决定是否写入 signal；取消只撤回这一次提案，同一请求可以
+/// 再次提出。点击当前页、在边界继续前进或后退都不产生回调。
+///
+/// `details.reason()` 是 UI SDK `PaginationPageChangeReason` 的子集：页码按钮
+/// 是 `ItemPress`，首/上/下/末控件分别是 `FirstPress`、`PreviousPress`、
+/// `NextPress`、`LastPress`。参考实现的 `imperative` 只由控制器产生；ZenUI
+/// 分页没有控制器，因此没有产生者。`details.source()` 由内核的
+/// `resolve_source` 从路由输入事实推出。
 #[derive(Clone)]
-pub struct PaginationHandler(Rc<RefCell<dyn FnMut(usize)>>);
+pub struct PaginationHandler(Rc<RefCell<dyn FnMut(usize, ChangeDetails)>>);
 
 impl PaginationHandler {
     /// 从可重复调用的闭包构造。
-    pub fn new(handler: impl FnMut(usize) + 'static) -> Self {
+    pub fn new(handler: impl FnMut(usize, ChangeDetails) + 'static) -> Self {
         Self(Rc::new(RefCell::new(handler)))
     }
 
-    pub(crate) fn call(&self, page: usize) {
-        (self.0.borrow_mut())(page);
+    pub(crate) fn call(&self, page: usize, details: ChangeDetails) {
+        (self.0.borrow_mut())(page, details);
     }
 }
 
-impl<F: FnMut(usize) + 'static> From<F> for PaginationHandler {
+impl<F: FnMut(usize, ChangeDetails) + 'static> From<F> for PaginationHandler {
     fn from(handler: F) -> Self {
         Self::new(handler)
     }
@@ -159,7 +167,8 @@ impl Default for PaginationOptions {
 ///
 /// `total_pages` 为零时按一页空页处理；当前页越界按边界夹取。首/上/下/末
 /// 控件在边界处禁用且不可聚焦。当前页按钮声明 `selected` 并提供 UIA
-/// SelectionItem；分页根是 `role=group`，名称来自 `label`。
+/// SelectionItem；分页根是 `role=group`，名称来自 `label`。`on_change`
+/// 接收目标页与 [`ChangeDetails`]，先于非受控值的提交运行。
 ///
 /// ```rust,ignore
 /// let page = signal(1_usize);
@@ -168,7 +177,7 @@ impl Default for PaginationOptions {
 ///         current={page}
 ///         total-pages={12}
 ///         label="Results"
-///         on_change={move |next: usize| page.set(next)}
+///         on_change={move |next: usize, _details: ChangeDetails| page.set(next)}
 ///         options={PaginationOptions::new()}
 ///     />
 /// }
