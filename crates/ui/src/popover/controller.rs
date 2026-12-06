@@ -658,6 +658,8 @@ impl PopoverCore {
     }
 
     fn dispatch(&mut self, event: PopupEvent) {
+        #[cfg(test)]
+        crate::test_seam::record(event);
         let update = self.stack.apply(event);
         self.after_update(update);
     }

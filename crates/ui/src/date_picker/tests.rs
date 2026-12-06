@@ -5,6 +5,7 @@
 use std::cell::RefCell;
 use std::rc::Rc;
 
+use zenui_behavior::kernel::ChangeReason;
 use zenui_behavior::locale::CivilDate;
 use zenui_presentation::{SnapshotAttr, SnapshotState};
 use zenui_runtime::{Code, Intent, Key, Modifiers, MountError, MountPlan, Runtime, Signal, signal};
@@ -503,5 +504,38 @@ fn a_controlled_date_converges_on_a_synchronous_parent_write() {
             .expect("snapshot")
             .find_label("March 2026")
             .is_some()
+    );
+}
+
+#[test]
+fn the_trigger_opens_with_a_trigger_press_and_enter_commits_with_input_commit() {
+    crate::test_seam::take();
+    let (mut runtime, _) = mount(Some(date(2026, 3, 14)).into(), DatePickerOptions::new());
+
+    // 触发按钮是 trigger 激活：不是控制器调用。
+    let trigger = node_id(&runtime, "Open calendar");
+    runtime
+        .dispatch_intent(Intent::click(trigger))
+        .expect("open the calendar");
+    assert!(
+        crate::test_seam::saw_reason(ChangeReason::TriggerPress),
+        "the DatePicker trigger must open with `trigger-press`"
+    );
+
+    // Enter 提交了已输入的内容：关闭原因不是程序化调用。
+    crate::test_seam::take();
+    let input = input_id(&runtime);
+    runtime
+        .dispatch_intent(Intent::keydown_with(
+            input,
+            Key::Enter,
+            Code::Other(0),
+            mods(),
+            false,
+        ))
+        .expect("enter commits");
+    assert!(
+        crate::test_seam::saw_reason(ChangeReason::InputCommit),
+        "Enter in the DatePicker input must close with `input-commit`"
     );
 }

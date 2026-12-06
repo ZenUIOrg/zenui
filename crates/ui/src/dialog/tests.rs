@@ -395,3 +395,19 @@ fn a_refused_close_proposal_is_cleared_by_the_next_entry() {
         .expect("second proposal");
     assert_eq!(*proposals.borrow(), vec![false, false]);
 }
+
+#[test]
+fn the_alert_confirm_button_closes_with_a_close_press_reason() {
+    // 确认按钮是 Close 部件：公开原因必须是 `ClosePress`，不是程序化关闭。
+    crate::test_seam::take();
+    let (mut runtime, controller, confirms) = mount_alert(AlertDialogOptions::default());
+    runtime.click_label("Open").expect("open");
+    crate::test_seam::take();
+    runtime.click_label("Confirm").expect("confirm");
+    assert_eq!(confirms.get(), 1);
+    assert!(
+        crate::test_seam::saw_reason(ChangeReason::ClosePress),
+        "the AlertDialog confirm button must report `close-press`"
+    );
+    assert!(!controller.is_open());
+}

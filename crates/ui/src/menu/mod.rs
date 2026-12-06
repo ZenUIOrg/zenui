@@ -20,6 +20,9 @@ mod entry;
 mod options;
 mod render;
 
+#[cfg(test)]
+mod tests;
+
 pub use controller::MenuHandle;
 pub use entry::{MenuCheckboxItem, MenuEntry, MenuGroup, MenuItem, MenuRadioItem, MenuSubmenu};
 pub use options::{

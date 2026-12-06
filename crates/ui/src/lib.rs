@@ -61,6 +61,9 @@ mod toolbar;
 mod tree;
 mod visually_hidden;
 
+#[cfg(test)]
+mod test_seam;
+
 use zenui_macro::{component, view};
 use zenui_runtime::once;
 // 组件签名在展开期被宏改写成配置根下的同名类型；这里的导入只服务源码

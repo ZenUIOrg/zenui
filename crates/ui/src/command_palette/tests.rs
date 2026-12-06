@@ -5,6 +5,7 @@
 use std::cell::RefCell;
 use std::rc::Rc;
 
+use zenui_behavior::kernel::ChangeReason;
 use zenui_macro::{component, view};
 use zenui_presentation::SnapshotState;
 use zenui_runtime::{Intent, Key, Runtime, signal};
@@ -936,4 +937,28 @@ fn a_controlled_open_converges_only_after_the_parent_writes_the_signal() {
             "the palette opens only after the parent accepts the proposal"
         );
     }
+}
+
+#[test]
+fn executing_an_item_closes_with_an_item_press_reason() {
+    // 执行一项之后关闭：原因是被选中的那一项，不是程序化调用。
+    crate::test_seam::take();
+    let (mut runtime, _controller) = mount_palette(CommandPaletteOptions::default());
+    runtime.click_label("Open palette").expect("open");
+    crate::test_seam::take();
+    let input = input_id(&runtime);
+    runtime
+        .dispatch_intent(Intent::keydown_with(
+            input,
+            Key::Enter,
+            zenui_runtime::Code::Other(0),
+            zenui_runtime::Modifiers::new(false, false, false, false),
+            false,
+        ))
+        .expect("enter executes the active command");
+    assert_eq!(selects(), vec![String::from("open-file")]);
+    assert!(
+        crate::test_seam::saw_reason(ChangeReason::ItemPress),
+        "closing after executing an item must report `item-press`"
+    );
 }

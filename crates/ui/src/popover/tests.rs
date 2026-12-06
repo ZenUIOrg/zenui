@@ -5,6 +5,7 @@
 use std::cell::RefCell;
 use std::rc::Rc;
 
+use zenui_behavior::kernel::ChangeReason;
 use zenui_macro::view;
 use zenui_presentation::{SnapshotAttr, SnapshotState};
 use zenui_runtime::{Intent, Key, MountPlan, MountResult, Runtime, Signal, signal};
@@ -502,4 +503,25 @@ fn a_parent_close_cascades_to_nested_controllers() {
     runtime.click_label("Close parent").expect("close parent");
     assert!(!parent.is_open());
     assert!(!child.is_open(), "the parent close cascades");
+}
+
+#[test]
+fn focus_reaching_the_trigger_opens_with_a_trigger_focus_reason() {
+    // 焦点到达不是按下：公开原因必须是 `TriggerFocus`。控制器没有携带原因的
+    // 公开回调，所以经 `test_seam` 观察它实际派发的 `PopupEvent`。
+    crate::test_seam::take();
+    let (mut runtime, controller) =
+        mount_popover(PopoverOptions::default().triggers(PopoverTrigger::FOCUS));
+    let trigger = runtime
+        .presentation()
+        .expect("snapshot")
+        .find_label("Open settings")
+        .expect("the trigger")
+        .id();
+    runtime.focus_node(trigger).expect("focus the trigger");
+    assert!(
+        crate::test_seam::saw_reason(ChangeReason::TriggerFocus),
+        "focus on the trigger must open with `trigger-focus`"
+    );
+    assert!(controller.is_open());
 }
