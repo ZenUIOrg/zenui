@@ -773,7 +773,7 @@ def extract_variant_order(text: str, breakpoint_keys: list[str]) -> list[list[st
 def extract_natural_compare_vectors(text: str) -> list[list[str]]:
     clean = blank_comments(text)
     rows: list[list[str]] = []
-    pair = re.compile(r"(?m)^[ 	]*\['([^']*)', '([^']*)', (LESS|EQUAL|GREATER)\],\s*$")
+    pair = re.compile(r"(?m)^[ \t]*\['([^']*)', '([^']*)', (LESS|EQUAL|GREATER)\],\s*$")
     sign = {"LESS": "-1", "EQUAL": "0", "GREATER": "1"}
     for match in pair.finditer(clean):
         rows.append(["pair", match.group(1), match.group(2), sign[match.group(3)], str(line_of(clean, match.start()))])
@@ -811,7 +811,7 @@ def extract_class_order_vectors(text: str) -> list[list[str]]:
     clean = blank_comments(text)
     start = clean.index("const table = [")
     end = clean.index("] as const", start)
-    row = re.compile(r"(?m)^[ 	]*\['([^']+)', '([^']+)'\],\s*$")
+    row = re.compile(r"(?m)^[ \t]*\['([^']+)', '([^']+)'\],\s*$")
     rows = [
         [match.group(1), match.group(2), str(line_of(clean, match.start()))]
         for match in row.finditer(clean, start, end)

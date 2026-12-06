@@ -9,7 +9,7 @@ ZenUI 是一个 Rust 原生桌面界面框架；这个上下文覆盖 target SDK
 _Avoid_: root crate, wrapper crate
 
 **Presentation contract**:
-runtime 发布、renderer 与宿主消费的纯数据类型，定义于 `zenui-presentation`，包含节点身份、快照、增量/更新、文本编辑状态、外观、语义与行带，不含几何、闭包或运行时状态（[ADR-0029](docs/adr/0029-presentation-contract.md)）。
+runtime 发布、renderer 与宿主消费的纯数据类型，定义于 `zenui-presentation`，包含节点身份、快照、增量/更新、文本编辑状态、外观、语义与行带，不含几何、闭包或运行时状态；元素携带的 `StyleSet` 是 `zenui-style` 驻留表里的句柄（[ADR-0029](docs/adr/0029-presentation-contract.md)、[ADR-0081](docs/adr/0081-presentation-carries-the-interned-style-set-handle.md)）。
 _Avoid_: snapshot structs, render types
 
 **View contract**:
@@ -378,7 +378,7 @@ _Avoid_: flush result, frame report
 _Avoid_: close result, confirm result
 
 **PresentationSnapshot**（presentation snapshot）:
-从已提交界面状态生成的不可变、结构共享的派生描述，含稳定 node ID、tag、渲染所需属性、文本与本地编辑状态；不含几何、闭包或句柄，也不是第二棵保留树。对外唯一发布的单位是 `PresentationSnapshot`，它包裹内部的 `Arc<SnapshotRoot>`：同一树 revision 的读取共享同一个根，`Clone` 只增加引用计数，旧根在最后一个引用释放后回收；相等性先比较 revision 与指针身份，再退化到内容比较。元素与文本节点都携带跨快照稳定的 `PresentationKey`。
+从已提交界面状态生成的不可变、结构共享的派生描述，含稳定 node ID、tag、渲染所需属性、文本与本地编辑状态；不含几何或闭包，样式只带 `StyleSet` 句柄（[ADR-0081](docs/adr/0081-presentation-carries-the-interned-style-set-handle.md)），也不是第二棵保留树。对外唯一发布的单位是 `PresentationSnapshot`，它包裹内部的 `Arc<SnapshotRoot>`：同一树 revision 的读取共享同一个根，`Clone` 只增加引用计数，旧根在最后一个引用释放后回收；相等性先比较 revision 与指针身份，再退化到内容比较。元素与文本节点都携带跨快照稳定的 `PresentationKey`。
 _Avoid_: render tree, view tree, frame
 
 **Interaction paths**:

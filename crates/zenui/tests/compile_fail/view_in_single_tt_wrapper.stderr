@@ -1,0 +1,7 @@
+error: unknown class token `card` at 0-based character offset 0 in the class string
+         card
+         ^^^^
+  --> tests/compile_fail/view_in_single_tt_wrapper.rs:10:27
+   |
+10 |     wrap! { { <view class="card" /> } }
+   |                           ^^^^^^

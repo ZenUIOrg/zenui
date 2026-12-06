@@ -12,24 +12,19 @@ const _: () = assert!(!SCOPE.declares_hook("flex"));
 const _: () = assert!(!CALLER.declares_hook("card"));
 const _: () = assert!(!Sheet::EMPTY.declares_hook("card"));
 
-/// 阶段契约的编译期断言：输入、输出与读取的外部状态。
-fn assert_contract<S, I, O>()
+/// 阶段契约的编译期断言：输入、输出与读取的外部状态都是关联类型。
+fn assert_contract<S, I, O, R>()
 where
-    S: Stage<Input<'static> = I, Output = O>,
+    S: Stage<Input<'static> = I, Output = O, Reads = R>,
 {
 }
 
 #[test]
 fn stages_read_only_what_the_contract_allows() {
-    assert_contract::<Parse, ParseInput<'static>, Sheet>();
-    assert_contract::<Compose, ComposeInput, StyleSet>();
-    assert_contract::<Resolve, ResolveInput<'static>, ComputedStyle>();
-    assert_contract::<Animate, AnimateInput<'static>, ComputedStyle>();
-
-    assert_eq!(Parse::READS, Reads::Nothing);
-    assert_eq!(Compose::READS, Reads::Nothing);
-    assert_eq!(Resolve::READS, Reads::ThemeAndEnvironment);
-    assert_eq!(Animate::READS, Reads::Clock);
+    assert_contract::<Parse, ParseInput<'static>, Sheet, ReadsNothing>();
+    assert_contract::<Compose, ComposeInput, StyleSet, ReadsNothing>();
+    assert_contract::<Resolve, ResolveInput<'static>, ComputedStyle, ReadsThemeAndEnvironment>();
+    assert_contract::<Animate, AnimateInput<'static>, ComputedStyle, ReadsClock>();
 }
 
 #[test]

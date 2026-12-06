@@ -1,12 +1,15 @@
 //! `view!` 与 `component` 的过程宏实现（Tier 1）。
 //!
-//! 宏只依赖 `zenui-style` 的编译期词表，生成宏根下的 `view::*`、`style::*`
-//! 与根类型/函数（`MountPlan`、`MountError`、`MountResult`、`memo`、`once`）
-//! 的绝对路径。默认宏根是 `::zenui` facade；内部 crate 用 `view! { root =
-//! ::zenui_runtime; … }` 或 `#[component(root = ::zenui_runtime)]` 显式指定
-//! 自己的根，不需要 `extern crate … as zenui` 别名。宏不依赖 runtime、view、
-//! render、host 或 facade，也不在展开期执行用户代码；语法错误经 `syn::Error`
-//! 变成编译错误，不产生运行时常量或全局状态。
+//! 宏依赖 `zenui-style` 的编译期词表与 `zenui-css` 的 `css!` 块扫描器，生成
+//! 宏根下的 `view::*`、`style::*` 与根类型/函数（`MountPlan`、`MountError`、
+//! `MountResult`、`memo`、`once`）的绝对路径。默认宏根是 `::zenui` facade；
+//! 内部 crate 用 `view! { root = ::zenui_runtime; … }` 或
+//! `#[component(root = ::zenui_runtime)]` 显式指定自己的根，不需要
+//! `extern crate … as zenui` 别名。宏不依赖 runtime、view、render、host 或
+//! facade，也不在展开期执行用户代码；语法错误经 `syn::Error` 变成编译错误。
+//! 展开产物里与运行有关的东西只有两样：`#[component]` 声明的组件级作用域表
+//! `static`，以及 `view!` 对 `zenui-style` 进程级驻留表的调用
+//! （`Sheet::interned_class_tokens`）。
 
 #![forbid(unsafe_code)]
 #![deny(missing_docs)]
@@ -40,9 +43,14 @@ pub fn view(input: TokenStream1) -> TokenStream1 {
 /// 的 `view!` 拿到这张表。作用域规则按 token 套用到函数体里每个宏调用的 token 树：
 /// 函数体语句与表达式里的 `view!`（包括嵌在其它宏 token 树里的）都拿到这张表，
 /// 已经在作用域里还手写 `scope = …` 前缀的 `view!` 与藏在 token 树里的 `css!` 是
-/// 编译错误。嵌套 item（`fn`、`impl`、`const`、`static`、`mod` …）里的 `view!` 不在
-/// 函数体的语句与表达式里，拿不到组件的作用域表，等同于写在组件之外。`css!` 语句
-/// 上带属性是编译错误：属性宏先于 `cfg` 生效，属性不会被应用。
+/// 编译错误。嵌套 item（`fn`、`impl`、`const`、`static`、`mod` …）与 `macro_rules!`
+/// 定义体里的 `view!` 不在函数体的语句与表达式里，拿不到组件的作用域表，等同于写在
+/// 组件之外；嵌在其它宏 token 树里的 item 也是这样。`css!` 语句上带属性、或被带
+/// 属性的语句或表达式包住，都是编译错误：属性宏先于 `cfg` 生效，属性不会被应用。
+///
+/// `#[component]` 只重写它看得见的 token：包裹宏要把 `view!` 调用本身留在输入
+/// token 里（`$($tokens:tt)*`）；自己拼出 `view!` 调用的包裹宏展开出来的 `view!`
+/// 拿不到作用域表。
 #[proc_macro_attribute]
 pub fn component(attribute: TokenStream1, item: TokenStream1) -> TokenStream1 {
     expand_component(attribute.into(), item.into())
@@ -54,8 +62,8 @@ pub fn component(attribute: TokenStream1, item: TokenStream1) -> TokenStream1 {
 ///
 /// 它只允许作为 `#[component]` 函数体里的语句：`#[component]` 在展开期收集
 /// 这些块、校验块结构并把它们声明的 class hook 合成组件的作用域表，再从
-/// 函数体里移除。出现在其它位置的 `css!` 展开成编译错误，语句上带属性也是
-/// 编译错误。
+/// 函数体里移除。出现在其它位置的 `css!` 展开成编译错误；语句上带属性、或被
+/// 带属性的语句或表达式包住，也是编译错误。
 ///
 /// 作用域表只给函数体语句与表达式里的 `view!`；嵌套 item（`fn`、`impl`、
 /// `const`、`static`、`mod` …）与 `macro_rules!` 定义体里的 `view!` 拿不到它。

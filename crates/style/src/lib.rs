@@ -22,7 +22,8 @@
 //!
 //! 本 crate 是 Tier 1 公共面，不依赖任何 workspace crate；`zenui-macro` 与
 //! facade 都转发它的类型与构造函数。公开面包含属性、条件、长度、值与词汇、
-//! token 与主题登记，不含布局、绘制或运行时状态。
+//! token 与主题登记，以及 [`cascade`] 的阶段与原点契约（sheet、驻留句柄与
+//! 四个阶段的输入输出）；不含布局与绘制，样式计算不在本 crate 执行。
 
 #![forbid(unsafe_code)]
 #![deny(missing_docs)]

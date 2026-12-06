@@ -4,10 +4,10 @@
 //!
 //! | 阶段 | 输入 | 输出 | 读取的外部状态 |
 //! | --- | --- | --- | --- |
-//! | [`Parse`] | [`ParseInput`] | [`Sheet`] | 无 |
-//! | [`Compose`] | [`ComposeInput`] | [`StyleSet`] | 无 |
-//! | [`Resolve`] | [`ResolveInput`] | [`ComputedStyle`] | 主题与环境 |
-//! | [`Animate`] | [`AnimateInput`] | [`ComputedStyle`] | 时钟 |
+//! | [`Parse`] | [`ParseInput`] | [`Sheet`] | [`ReadsNothing`] |
+//! | [`Compose`] | [`ComposeInput`] | [`StyleSet`] | [`ReadsNothing`] |
+//! | [`Resolve`] | [`ResolveInput`] | [`ComputedStyle`] | [`ReadsThemeAndEnvironment`] |
+//! | [`Animate`] | [`AnimateInput`] | [`ComputedStyle`] | [`ReadsClock`] |
 //!
 //! 级联键的第一项是原点与重要性：[`Origin::precedence`] 给出全部（原点，
 //! 重要性）组合从低到高的名次。compose 不合并声明：部件配方与作用域表留在
@@ -79,16 +79,14 @@ impl Origin {
     }
 }
 
-/// 阶段读取的外部状态。
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Reads {
-    /// 不读主题与环境。
-    Nothing,
-    /// 读主题与环境。
-    ThemeAndEnvironment,
-    /// 只读时钟。
-    Clock,
-}
+/// 阶段不读取任何外部状态。
+pub struct ReadsNothing;
+
+/// 阶段读取主题与环境。
+pub struct ReadsThemeAndEnvironment;
+
+/// 阶段只读取时钟。
+pub struct ReadsClock;
 
 mod sealed {
     /// 阶段trait 的封闭标记；阶段集合固定为四个。
@@ -97,15 +95,17 @@ mod sealed {
 
 /// 样式引擎的四个阶段之一。
 ///
-/// trait 把每个阶段的输入、输出与读取的外部状态绑在一起；阶段集合封闭，
-/// 下游不能新增阶段。
+/// trait 把每个阶段的输入、输出与读取的外部状态绑在一起；读取的外部状态是
+/// 关联类型 [`Stage::Reads`]，只取三个标记类型之一。阶段集合封闭，下游不能
+/// 新增阶段。
 pub trait Stage: sealed::Sealed {
     /// 阶段的输入。
     type Input<'a>;
     /// 阶段的输出。
     type Output;
-    /// 阶段读取的外部状态。
-    const READS: Reads;
+    /// 阶段读取的外部状态：[`ReadsNothing`]、[`ReadsThemeAndEnvironment`] 或
+    /// [`ReadsClock`]。
+    type Reads;
 }
 
 /// parse 阶段：把 class 字符串、`style` 文本与 `css!` 块解析成 sheet。
@@ -128,25 +128,25 @@ impl sealed::Sealed for Animate {}
 impl Stage for Parse {
     type Input<'a> = ParseInput<'a>;
     type Output = Sheet;
-    const READS: Reads = Reads::Nothing;
+    type Reads = ReadsNothing;
 }
 
 impl Stage for Compose {
     type Input<'a> = ComposeInput;
     type Output = StyleSet;
-    const READS: Reads = Reads::Nothing;
+    type Reads = ReadsNothing;
 }
 
 impl Stage for Resolve {
     type Input<'a> = ResolveInput<'a>;
     type Output = ComputedStyle;
-    const READS: Reads = Reads::ThemeAndEnvironment;
+    type Reads = ReadsThemeAndEnvironment;
 }
 
 impl Stage for Animate {
     type Input<'a> = AnimateInput<'a>;
     type Output = ComputedStyle;
-    const READS: Reads = Reads::Clock;
+    type Reads = ReadsClock;
 }
 
 /// parse 阶段的输入：class 字符串、`style` 文本或 `css!` 块。

@@ -1,4 +1,4 @@
-error: `css!` does not accept attributes: `#[cfg(…)]` and other attributes on a `css!` statement are not applied, because `#[component]` removes the statement before `cfg` runs; put the condition on the whole component, or keep the condition inside the block with `@media`, `@container` or `@supports`
+error: `css!` does not accept attributes: `#[cfg(…)]` and other attributes on a `css!` statement, or on a statement or expression around it, are not applied, because `#[component]` removes the `css!` statement before `cfg` runs; put the condition on the whole component, or keep the condition inside the block with `@media`, `@container` or `@supports`
  --> tests/compile_fail/css_with_attribute_invalid_block.rs:5:5
   |
 5 |     #[cfg(any())]

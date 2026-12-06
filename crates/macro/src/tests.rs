@@ -1132,6 +1132,180 @@ fn a_css_block_hidden_in_another_macro_is_rejected() {
 }
 
 #[test]
+fn a_css_block_hidden_in_another_macro_is_rejected_without_a_direct_block() {
+    let error = expand_component(
+        quote! {},
+        quote! {
+            fn Probe() -> MountResult<MountPlan> {
+                discard! { css! { .hidden { color: red; } } }
+                view! { <view class="flex" /> }
+            }
+        },
+    )
+    .unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("`css!` must be a statement in a `#[component]` function"),
+        "{error}"
+    );
+}
+
+#[test]
+fn items_in_another_macros_tokens_do_not_receive_the_scope() {
+    let expanded = expand_component(
+        quote! {},
+        quote! {
+            fn Probe() -> MountResult<MountPlan> {
+                css! { .card { color: red; } }
+                plan! {
+                    fn helper() -> MountResult<MountPlan> {
+                        view! { <view class="card" /> }
+                    }
+                    impl Probe {
+                        fn method(&self) -> MountResult<MountPlan> {
+                            view! { <view class="card" /> }
+                        }
+                    }
+                    const PLAN: MountPlan = view! { <view class="card" /> };
+                    static SHEET: u8 = { view! { <view class="card" /> }; 1 };
+                    mod inner {
+                        pub fn f() -> MountResult<MountPlan> {
+                            view! { <view class="card" /> }
+                        }
+                    }
+                    macro_rules! nested {
+                        () => { view! { <view class="card" /> } };
+                    }
+                    async fn raw() -> MountResult<MountPlan> {
+                        view! { <view class="card" /> }
+                    }
+                }
+                nested!();
+                view! { <view class="card" /> }
+            }
+        },
+    )
+    .expect("items hidden in another macro's tokens are not rewritten");
+    let tokens = expanded.to_string();
+    assert_eq!(tokens.matches("view !").count(), 8, "{tokens}");
+    assert_eq!(
+        tokens.matches("scope = __ZENUI_SCOPE ;").count(),
+        1,
+        "只有函数体里的 `view!` 拿到作用域表：{tokens}"
+    );
+}
+
+#[test]
+fn block_expressions_and_type_positions_in_tokens_are_not_items() {
+    let expanded = expand_component(
+        quote! {},
+        quote! {
+            fn Probe() -> MountResult<MountPlan> {
+                css! { .card { color: red; } }
+                plan! {
+                    const { view! { <view class="card" /> } };
+                    async { view! { <view class="card" /> } };
+                    let _f: fn() -> MountResult<MountPlan> = helper;
+                    let _g: Box<dyn Fn() -> MountResult<MountPlan>> = boxed;
+                    let _h: Box<impl Fn() -> MountResult<MountPlan>> = boxed;
+                }
+                view! { <view class="card" /> }
+            }
+        },
+    )
+    .expect("block expressions hidden in another macro's tokens expand");
+    let tokens = expanded.to_string();
+    assert_eq!(
+        tokens.matches("scope = __ZENUI_SCOPE ;").count(),
+        3,
+        "块表达式里的 `view!` 属于函数体的表达式：{tokens}"
+    );
+}
+
+#[test]
+fn a_view_hidden_in_a_nested_item_of_a_template_gets_no_scope() {
+    let expanded = expand(quote! {
+        scope = SHEET;
+        <view>{|| {
+            fn helper() -> MountResult<MountPlan> {
+                view! { <view class="card" /> }
+            }
+            view! { <view class="card" /> }
+        }}</view>
+    })
+    .expect("a nested item inside a template is not rewritten");
+    let tokens = expanded.to_string();
+    assert_eq!(
+        tokens.matches("scope = SHEET ;").count(),
+        1,
+        "闭包体里的 `view!` 拿到作用域，嵌套 `fn` 里的没有：{tokens}"
+    );
+}
+
+#[test]
+fn a_css_below_an_attributed_statement_or_expression_is_rejected() {
+    for block in [
+        quote! { .ghost { color: red; } },
+        quote! { .ghost { color: red; &:hover { color: blue; } } },
+    ] {
+        for wrapper in [
+            quote! { #[cfg(any())] { css! { #block } } },
+            quote! { #[cfg(any())] let _ = css! { #block }; },
+            quote! { #[cfg(any())] (css! { #block }); },
+            quote! { if ready { #[cfg(any())] { css! { #block } } } else { view! { <view /> } } },
+            quote! { let _ = #[cfg(any())] css! { #block }; },
+            quote! { match ready { #[cfg(any())] _ => { css! { #block } } } },
+        ] {
+            let error = expand_component(
+                quote! {},
+                quote! {
+                    fn Probe() -> MountResult<MountPlan> {
+                        #wrapper
+                        view! { <view class="flex" /> }
+                    }
+                },
+            )
+            .unwrap_err();
+            let message = error.to_string();
+            assert!(
+                message.contains("`css!` does not accept attributes"),
+                "{message}"
+            );
+            assert!(
+                !message.contains("invalid `css!` block"),
+                "属性先于块结构被拒绝：{message}"
+            );
+        }
+    }
+}
+
+#[test]
+fn a_view_below_an_attributed_block_still_receives_the_scope() {
+    let expanded = expand_component(
+        quote! {},
+        quote! {
+            fn Probe() -> MountResult<MountPlan> {
+                css! { .card { color: red; } }
+                #[cfg(any())]
+                {
+                    view! { <view class="card" /> }
+                }
+                view! { <view class="card" /> }
+            }
+        },
+    )
+    .expect("attributes around a `view!` do not change its scope");
+    assert_eq!(
+        expanded
+            .to_string()
+            .matches("scope = __ZENUI_SCOPE ;")
+            .count(),
+        2
+    );
+}
+
+#[test]
 fn an_unscoped_template_leaves_nested_views_untouched() {
     let expanded = expand(quote! { <view>{|| view! { <text /> }}</view> })
         .expect("an unscoped template expands");

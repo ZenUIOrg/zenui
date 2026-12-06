@@ -3,7 +3,8 @@
 //! 这里定义 runtime 发布、renderer 与宿主消费的全部数据类型：快照、增量、
 //! 更新、节点身份、语义投影与行带元数据。本 crate 只依赖 `zenui-style` 的
 //! 类型化声明，不依赖 runtime、view、render 或 facade，也不携带几何、闭包与
-//! 运行时状态。`zenui` facade 与 `zenui-render` 共享同一份定义，快照→场景→
+//! 运行时状态；快照里的 `StyleSet` 是 `zenui-style` 驻留表里的句柄，本 crate
+//! 不持有注册表。`zenui` facade 与 `zenui-render` 共享同一份定义，快照→场景→
 //! 表面的单向管线因此只有一个权威数据结构。
 //!
 //! 不变量：`NodeRef` 是唯一身份编码，`PresentationKey` 是它的公开投影；字段
