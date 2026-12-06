@@ -15,8 +15,8 @@ use std::rc::{Rc, Weak};
 
 use zenui_behavior::kernel::{ChangeReason, Command};
 use zenui_behavior::popup::{
-    DismissReason, FocusRestore, PopupChange, PopupConfig, PopupEvent, PopupId, PopupOwnership,
-    PopupStack, PopupUpdate,
+    FocusRestore, PopupChange, PopupConfig, PopupEvent, PopupId, PopupOwnership, PopupStack,
+    PopupUpdate,
 };
 use zenui_runtime::{ElementRef, MountResult, OpenObservation, Read, Signal, mount_cx};
 
@@ -574,7 +574,7 @@ impl PopoverCore {
         // 与 tooltip 相同的 `PointerLeave` 路径。
         self.dispatch(PopupEvent::RequestDismiss {
             id: self.id,
-            reason: DismissReason::PointerLeave,
+            reason: ChangeReason::TriggerHover,
         });
     }
 
@@ -658,13 +658,13 @@ impl PopoverCore {
     }
 
     fn dispatch(&mut self, event: PopupEvent) {
-        #[cfg(test)]
-        crate::test_seam::record(event);
         let update = self.stack.apply(event);
         self.after_update(update);
     }
 
     fn after_update(&mut self, update: PopupUpdate<PopoverZone>) {
+        #[cfg(test)]
+        crate::test_seam::record(&update);
         if update.is_empty() {
             return;
         }
@@ -692,8 +692,10 @@ impl PopoverCore {
                 PopupChange::Closed { reason, .. } => {
                     self.hover_open = false;
                     // 受控模式下用户原因已经由 DismissRequested 通知父级；
-                    // 生命周期原因（锚点、窗口）强制关闭，不回写提案，这里
-                    // 补一次回调让父级可以同步自己的 open 值。
+                    // 生命周期原因（锚点、窗口、父层关闭）强制关闭，不回写
+                    // 提案，这里补一次回调让父级可以同步自己的 open 值。
+                    // 父层关闭同样要通知：受控子项的外部 open 信号不会自己
+                    // 变 false，父级没有这次回调就无从收敛。
                     if self.open_signal.is_none()
                         && matches!(
                             reason,
@@ -702,6 +704,7 @@ impl PopoverCore {
                                 | ChangeReason::WindowHidden
                                 | ChangeReason::WindowClosed
                                 | ChangeReason::TriggerUnmounted
+                                | ChangeReason::ParentClose
                         )
                     {
                         self.notify_change(false);

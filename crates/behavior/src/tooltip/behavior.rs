@@ -4,8 +4,7 @@ use std::time::Duration;
 
 use crate::kernel::{Behavior, ChangeReason, Command, TimerCommand, TimerId, Transition};
 use crate::popup::{
-    DismissReason, FocusRestore, PopupChange, PopupConfig, PopupEvent, PopupId, PopupPhase,
-    PopupStack,
+    FocusRestore, PopupChange, PopupConfig, PopupEvent, PopupId, PopupPhase, PopupStack,
 };
 
 use super::config::TooltipConfig;
@@ -71,7 +70,7 @@ pub struct TooltipState<T> {
     id: PopupId,
     config: TooltipConfig<T>,
     pending_open: bool,
-    pending_close: Option<DismissReason>,
+    pending_close: Option<ChangeReason>,
     pointer_on_anchor: bool,
     pointer_in_content: bool,
     focus_on_anchor: bool,
@@ -109,10 +108,9 @@ impl<T: Clone> TooltipState<T> {
 
     /// 待关闭宽限的原因；没有待关闭时为 `None`。
     ///
-    /// 公开的原因与提交关闭时报告的原因同源：内部按 [`DismissReason`] 记录
-    /// 关闭分类，这里映射到共享词表。
-    pub fn pending_close_reason(&self) -> Option<ChangeReason> {
-        self.pending_close.map(ChangeReason::from)
+    /// 待关闭宽限的原因；与提交关闭时报告的原因同一个值。
+    pub const fn pending_close_reason(&self) -> Option<ChangeReason> {
+        self.pending_close
     }
 
     /// 指针是否停在锚点上。
@@ -190,8 +188,8 @@ impl<T: Clone> TooltipState<T> {
 ///
 /// 不变量：
 ///
-/// - 打开与关闭命令由 popup 栈发出，`DismissReason` 与优先级规则由栈拥有；
-///   指针离开使用 [`DismissReason::PointerLeave`] 并经
+/// - 打开与关闭命令由 popup 栈发出，关闭原因与优先级规则由栈拥有；
+///   指针离开使用 [`ChangeReason::TriggerHover`] 并经
 ///   [`PopupEvent::RequestDismiss`] 提交。
 /// - 行为从不发出 `Focus` 命令，也不声明初始焦点：tooltip 只附着于锚点，
 ///   永远不夺取或困住焦点。focus-only 浮层由组件自己声明焦点作用域。
@@ -326,7 +324,7 @@ impl<T: Clone> TooltipBehavior<T> {
             if next.keeps_open() {
                 cancel_close(&mut next, &mut emit);
             } else {
-                schedule_close(&mut next, &mut emit, DismissReason::PointerLeave);
+                schedule_close(&mut next, &mut emit, ChangeReason::TriggerHover);
             }
         }
         finish(state, next, emit)
@@ -359,7 +357,7 @@ impl<T: Clone> TooltipBehavior<T> {
             if next.keeps_open() {
                 cancel_close(&mut next, &mut emit);
             } else {
-                schedule_close(&mut next, &mut emit, DismissReason::FocusLost);
+                schedule_close(&mut next, &mut emit, ChangeReason::FocusOut);
             }
         }
         finish(state, next, emit)
@@ -387,7 +385,7 @@ impl<T: Clone> TooltipBehavior<T> {
             if next.keeps_open() {
                 cancel_close(&mut next, &mut emit);
             } else {
-                schedule_close(&mut next, &mut emit, DismissReason::PointerLeave);
+                schedule_close(&mut next, &mut emit, ChangeReason::TriggerHover);
             }
         }
         finish(state, next, emit)
@@ -415,7 +413,7 @@ impl<T: Clone> TooltipBehavior<T> {
             if next.keeps_open() {
                 cancel_close(&mut next, &mut emit);
             } else {
-                schedule_close(&mut next, &mut emit, DismissReason::FocusLost);
+                schedule_close(&mut next, &mut emit, ChangeReason::FocusOut);
             }
         }
         finish(state, next, emit)
@@ -514,7 +512,7 @@ impl<T: Clone> TooltipBehavior<T> {
                     &mut next,
                     PopupEvent::RequestDismiss {
                         id,
-                        reason: DismissReason::Explicit,
+                        reason: ChangeReason::Imperative,
                     },
                     &mut emit,
                 );
@@ -640,7 +638,7 @@ fn cancel_pending<T>(next: &mut TooltipState<T>, emit: &mut Emit<T>) {
 ///
 /// 已经有一个待关闭原因时保持第一个：关闭原因互斥，后到的状态变化只取消
 /// 或保持，不叠加第二套计时器。
-fn schedule_close<T: Clone>(next: &mut TooltipState<T>, emit: &mut Emit<T>, reason: DismissReason) {
+fn schedule_close<T: Clone>(next: &mut TooltipState<T>, emit: &mut Emit<T>, reason: ChangeReason) {
     if !next.is_popup_open() || next.pending_close.is_some() {
         return;
     }
@@ -654,8 +652,8 @@ fn schedule_close<T: Clone>(next: &mut TooltipState<T>, emit: &mut Emit<T>, reas
 
 /// 提交一次关闭；焦点离开走 popup 的 `FocusChanged`，其余原因走
 /// `RequestDismiss`，因此栈仍拥有策略与原因收敛。
-fn dismiss_now<T: Clone>(next: &mut TooltipState<T>, reason: DismissReason, emit: &mut Emit<T>) {
-    let event = if reason == DismissReason::FocusLost {
+fn dismiss_now<T: Clone>(next: &mut TooltipState<T>, reason: ChangeReason, emit: &mut Emit<T>) {
+    let event = if reason == ChangeReason::FocusOut {
         PopupEvent::FocusChanged { to: None }
     } else {
         PopupEvent::RequestDismiss {
@@ -698,7 +696,7 @@ struct Signature {
     last_close: Option<ChangeReason>,
     trigger_present: bool,
     pending_open: bool,
-    pending_close: Option<DismissReason>,
+    pending_close: Option<ChangeReason>,
     pointer_on_anchor: bool,
     pointer_in_content: bool,
     focus_on_anchor: bool,

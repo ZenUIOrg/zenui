@@ -508,7 +508,7 @@ fn a_parent_close_cascades_to_nested_controllers() {
 #[test]
 fn focus_reaching_the_trigger_opens_with_a_trigger_focus_reason() {
     // 焦点到达不是按下：公开原因必须是 `TriggerFocus`。控制器没有携带原因的
-    // 公开回调，所以经 `test_seam` 观察它实际派发的 `PopupEvent`。
+    // 公开回调，所以经 `test_seam` 观察弹层栈实际发出的 `Command::Open`。
     crate::test_seam::take();
     let (mut runtime, controller) =
         mount_popover(PopoverOptions::default().triggers(PopoverTrigger::FOCUS));
@@ -520,8 +520,95 @@ fn focus_reaching_the_trigger_opens_with_a_trigger_focus_reason() {
         .id();
     runtime.focus_node(trigger).expect("focus the trigger");
     assert!(
-        crate::test_seam::saw_reason(ChangeReason::TriggerFocus),
+        crate::test_seam::saw_open(ChangeReason::TriggerFocus),
         "focus on the trigger must open with `trigger-focus`"
     );
     assert!(controller.is_open());
+}
+
+#[test]
+fn a_controlled_child_is_notified_when_the_parent_closes() {
+    // 受控子项的外部 open 信号不会自己变 false；父层关闭必须补一次
+    // `on_open_change(false)`，否则父级无从收敛。
+    let opens: Rc<RefCell<Vec<bool>>> = Rc::new(RefCell::new(Vec::new()));
+    let record = Rc::clone(&opens);
+    let slot = Rc::new(RefCell::new(None::<(PopoverController, PopoverController)>));
+    let capture = Rc::clone(&slot);
+    let mut runtime = Runtime::new();
+    runtime
+        .mount(move || {
+            let parent = PopoverController::new(PopoverOptions::default())?;
+            let open_signal = signal(true);
+            let child = PopoverController::child_of(
+                &parent,
+                PopoverOptions::default()
+                    .open(PopoverOpen::Controlled(open_signal))
+                    .on_open_change(move |open: bool| record.borrow_mut().push(open)),
+            )?;
+            *capture.borrow_mut() = Some((parent.clone(), child.clone()));
+            let open_parent = parent.clone();
+            let open_child = child.clone();
+            let close_parent = parent.clone();
+            let write = open_signal;
+            let sync_child = child.clone();
+            view! {
+                root = ::zenui_runtime;
+                <view>
+                    <button aria:label="Open parent" on:click={move |_| open_parent.open()}>
+                        "Open parent"
+                    </button>
+                    <button aria:label="Open child" on:click={move |_| open_child.open()}>
+                        "Open child"
+                    </button>
+                    <button aria:label="Accept child" on:click={move |_| write.set(true)}>
+                        "Accept child"
+                    </button>
+                    <button aria:label="Sync child" on:click={move |_| sync_child.sync()}>
+                        "Sync child"
+                    </button>
+                    <button aria:label="Close parent" on:click={move |_| close_parent.close()}>
+                        "Close parent"
+                    </button>
+                    <Popover
+                        label="Outer"
+                        trigger_label="Outer trigger"
+                        controller={parent}
+                        trigger={trigger_plan("Outer trigger")}
+                    >
+                        <Popover
+                            label="Inner"
+                            trigger_label="Inner trigger"
+                            controller={child}
+                            trigger={trigger_plan("Inner trigger")}
+                        >
+                            <text>"Inner body"</text>
+                        </Popover>
+                    </Popover>
+                </view>
+            }
+        })
+        .expect("mount nested popovers");
+    let (parent, child) = slot.borrow().clone().expect("controllers");
+
+    runtime.click_label("Open parent").expect("open parent");
+    runtime
+        .click_label("Open child")
+        .expect("propose the child");
+    runtime
+        .click_label("Sync child")
+        .expect("deliver the parent value");
+    assert!(
+        child.is_open(),
+        "the child opens once the parent writes true"
+    );
+
+    opens.borrow_mut().clear();
+    runtime.click_label("Close parent").expect("close parent");
+    assert!(!parent.is_open());
+    assert!(!child.is_open(), "the parent close cascades");
+    assert_eq!(
+        *opens.borrow(),
+        [false],
+        "the controlled child must be told the parent closed"
+    );
 }

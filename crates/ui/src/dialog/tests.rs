@@ -406,7 +406,7 @@ fn the_alert_confirm_button_closes_with_a_close_press_reason() {
     runtime.click_label("Confirm").expect("confirm");
     assert_eq!(confirms.get(), 1);
     assert!(
-        crate::test_seam::saw_reason(ChangeReason::ClosePress),
+        crate::test_seam::saw_closed(ChangeReason::ClosePress),
         "the AlertDialog confirm button must report `close-press`"
     );
     assert!(!controller.is_open());

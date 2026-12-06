@@ -16,12 +16,12 @@
 //! - 进出场动画由 renderer 拥有；模型用 `Opening`/`Closing` 表示动画窗口，
 //!   适配器在场景报告进入/退出完成时送入 `EnterFinished`/`ExitFinished`。
 //! - dismiss 原因互斥：一次关闭只记录一个原因；受控模式下多个提案按
-//!   [`DismissReason::priority`] 收敛为最强的一个。
+//!   关闭原因的优先级收敛为最强的一个。
 
 mod config;
 mod event;
 mod stack;
 
 pub use config::{FocusRestore, PopupConfig, PopupId, PopupOwnership};
-pub use event::{DismissReason, PopupChange, PopupEvent};
+pub use event::{PopupChange, PopupEvent};
 pub use stack::{PopupError, PopupPhase, PopupStack, PopupUpdate};

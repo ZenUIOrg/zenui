@@ -232,7 +232,8 @@ pub(crate) fn mount_date_picker(
             if let Some(selected) = selected {
                 month.set(YearMonth::from_date(selected));
             }
-            close.close();
+            // 在日历里选一天就是选中一个集合成员：关闭原因不是程序化调用。
+            close.close_with(ChangeReason::ItemPress);
         });
         let plan = crate::calendar::mount_calendar(
             CalendarValue::Controlled(date),

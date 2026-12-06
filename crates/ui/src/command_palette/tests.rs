@@ -958,7 +958,7 @@ fn executing_an_item_closes_with_an_item_press_reason() {
         .expect("enter executes the active command");
     assert_eq!(selects(), vec![String::from("open-file")]);
     assert!(
-        crate::test_seam::saw_reason(ChangeReason::ItemPress),
+        crate::test_seam::saw_closed(ChangeReason::ItemPress),
         "closing after executing an item must report `item-press`"
     );
 }

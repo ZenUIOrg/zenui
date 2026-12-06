@@ -44,7 +44,7 @@ fn the_trigger_opens_with_a_trigger_press_and_enter_commits_with_input_commit() 
         .dispatch_intent(Intent::click(trigger))
         .expect("open the calendar");
     assert!(
-        crate::test_seam::saw_reason(ChangeReason::TriggerPress),
+        crate::test_seam::saw_open(ChangeReason::TriggerPress),
         "the DateRangePicker trigger must open with `trigger-press`"
     );
 
@@ -66,7 +66,7 @@ fn the_trigger_opens_with_a_trigger_press_and_enter_commits_with_input_commit() 
         ))
         .expect("enter commits");
     assert!(
-        crate::test_seam::saw_reason(ChangeReason::InputCommit),
+        crate::test_seam::saw_closed(ChangeReason::InputCommit),
         "Enter in the DateRangePicker input must close with `input-commit`"
     );
 }

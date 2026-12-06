@@ -55,7 +55,7 @@ fn activating_an_item_closes_the_root_with_an_item_press_reason() {
 
     assert_eq!(*selected.borrow(), ["new"]);
     assert!(
-        crate::test_seam::saw_reason(ChangeReason::ItemPress),
+        crate::test_seam::saw_closed(ChangeReason::ItemPress),
         "the root close after an item activation must keep the item's reason"
     );
     assert!(!handle.is_open());

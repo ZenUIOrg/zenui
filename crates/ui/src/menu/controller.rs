@@ -831,14 +831,11 @@ impl MenuInner {
         let Some(popup) = &self.popup else {
             return open;
         };
-        let event = PopupEvent::SyncOpen {
+        let update = popup.stack.borrow_mut().apply(PopupEvent::SyncOpen {
             id: popup.id,
             open,
             reason,
-        };
-        #[cfg(test)]
-        crate::test_seam::record(event);
-        let update = popup.stack.borrow_mut().apply(event);
+        });
         self.apply_popup(update, false);
         popup.stack.borrow().is_open(popup.id)
     }
@@ -847,8 +844,6 @@ impl MenuInner {
         let Some(popup) = &self.popup else {
             return;
         };
-        #[cfg(test)]
-        crate::test_seam::record(event);
         let update = popup.stack.borrow_mut().apply(event);
         self.apply_popup(update, true);
     }
@@ -933,6 +928,8 @@ impl MenuInner {
     }
 
     fn apply_popup(&self, update: PopupUpdate<ElementRef>, dismissals: bool) {
+        #[cfg(test)]
+        crate::test_seam::record(&update);
         let (commands, changes) = update.into_parts();
         for command in commands {
             if let Command::Focus(target) = command {

@@ -90,8 +90,8 @@ view! {
 
 - `Uncontrolled(initial)`：控制器持有本地 signal；首帧打开状态与弹层栈在构造时对齐，Escape、背板与程序化关闭都从第一帧起可用。
 - `Controlled(Signal<bool>)` / `Computed(Memo<bool>)`：外部值是权威。用户意图只产生提案并经 `on_open_change` 回调通知；父级写入 signal 后，runtime 在下一次宿主结算的独立观察 turn 把已提交值交给控制器，控制器再把弹层栈收敛到最终值。`controller.sync()` 只请求一次重新观察。
-- 生命周期原因（窗口隐藏/关闭）强制关闭受控项，记录旧打开期望已失效，并额外调用 `on_open_change(false)`。父级保持旧 `true`、等值写入与被动观察不会复活面板；重开需要交付过 `false` 后的新 `true` 或一次新的显式打开意图。
-- `on_close` 在每次提交关闭时调用一次，参数是唯一的关闭原因（`Explicit`、`Escape`、`OutsidePress` 或生命周期原因）。
+- 生命周期原因（窗口隐藏/关闭、锚点失效、父层关闭）强制关闭受控项，记录旧打开期望已失效，并额外调用 `on_open_change(false)`。父级保持旧 `true`、等值写入与被动观察不会复活面板；重开需要交付过 `false` 后的新 `true` 或一次新的显式打开意图。
+- `on_close` 在每次提交关闭时调用一次，参数是唯一的关闭原因（`ChangeReason`：`Imperative`、`ClosePress`、`EscapeKey`、`OutsidePress` 或生命周期原因）。
 
 打开与关闭只经 `SheetController::open`/`close`、面板内的动作按钮或受控父级写入。模态面板的关闭后焦点恢复依赖 B07 保存的打开前焦点身份；非模态面板的恢复目标是 `Drawer` 的 `trigger`。
 

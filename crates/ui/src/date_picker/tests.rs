@@ -518,7 +518,7 @@ fn the_trigger_opens_with_a_trigger_press_and_enter_commits_with_input_commit() 
         .dispatch_intent(Intent::click(trigger))
         .expect("open the calendar");
     assert!(
-        crate::test_seam::saw_reason(ChangeReason::TriggerPress),
+        crate::test_seam::saw_open(ChangeReason::TriggerPress),
         "the DatePicker trigger must open with `trigger-press`"
     );
 
@@ -535,7 +535,33 @@ fn the_trigger_opens_with_a_trigger_press_and_enter_commits_with_input_commit() 
         ))
         .expect("enter commits");
     assert!(
-        crate::test_seam::saw_reason(ChangeReason::InputCommit),
+        crate::test_seam::saw_closed(ChangeReason::InputCommit),
         "Enter in the DatePicker input must close with `input-commit`"
+    );
+}
+
+#[test]
+fn picking_a_day_in_the_calendar_closes_with_an_item_press_reason() {
+    crate::test_seam::take();
+    let (mut runtime, _) = mount(Some(date(2026, 3, 14)).into(), DatePickerOptions::new());
+    let trigger = node_id(&runtime, "Open calendar");
+    runtime
+        .dispatch_intent(Intent::click(trigger))
+        .expect("open the calendar");
+    crate::test_seam::take();
+
+    let day = runtime
+        .presentation()
+        .expect("snapshot")
+        .find_label("Saturday, 3/21/2026")
+        .expect("a day cell")
+        .id();
+    runtime
+        .dispatch_intent(Intent::click(day))
+        .expect("pick a day");
+
+    assert!(
+        crate::test_seam::saw_closed(ChangeReason::ItemPress),
+        "picking a date in the calendar must close with `item-press`"
     );
 }

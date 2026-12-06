@@ -12,7 +12,7 @@
 //! 命令沿用弹层语义：[`Command::Open`](crate::kernel::Command::Open) 表示一条
 //! toast 变为可见，[`Command::Close`](crate::kernel::Command::Close) 表示它
 //! 离开可见。关闭原因与弹层共享
-//! [`DismissReason`](crate::popup::DismissReason) 词表，单次关闭路径保证一条
+//! [`ChangeReason`](crate::kernel::ChangeReason) 词表，单次关闭路径保证一条
 //! toast 只发一次 `Close`。
 //!
 //! 行为不写辅助功能树：适配器按 [`ToastPoliteness::role`] 把 toast 内容投射

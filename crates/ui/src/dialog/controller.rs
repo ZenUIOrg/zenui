@@ -320,13 +320,13 @@ impl DialogCore {
     }
 
     fn dispatch(&mut self, event: PopupEvent) {
-        #[cfg(test)]
-        crate::test_seam::record(event);
         let update = self.stack.apply(event);
         self.after_update(update);
     }
 
     fn after_update(&mut self, update: PopupUpdate<DialogTarget>) {
+        #[cfg(test)]
+        crate::test_seam::record(&update);
         if update.is_empty() {
             return;
         }

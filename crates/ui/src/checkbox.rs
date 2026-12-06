@@ -350,7 +350,6 @@ impl ToggleControl {
         next
     }
 
-    /// 一次激活；`requested` 是辅助技术提出的目标布尔值。
     /// 一次激活；`requested` 是辅助技术提出的目标布尔值，`source` 是解释
     /// 这次激活的输入来源。
     ///

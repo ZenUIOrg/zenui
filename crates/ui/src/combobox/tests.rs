@@ -63,7 +63,7 @@ fn alt_arrow_up_closes_with_an_escape_key_reason() {
         .expect("alt+arrow up");
 
     assert!(
-        crate::test_seam::saw_reason(ChangeReason::EscapeKey),
+        crate::test_seam::saw_closed(ChangeReason::EscapeKey),
         "Alt+ArrowUp is the combobox close key and must report `escape-key`"
     );
     assert!(!handle.is_open());

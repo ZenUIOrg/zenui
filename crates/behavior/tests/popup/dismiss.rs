@@ -1,7 +1,7 @@
 //! dismiss 原因矩阵：外点、Escape、焦点离开、锚点、trigger 与窗口生命周期。
 
 use zenui_behavior::kernel::ChangeReason;
-use zenui_behavior::popup::{DismissReason, FocusRestore, PopupEvent, PopupOwnership, PopupPhase};
+use zenui_behavior::popup::{FocusRestore, PopupEvent, PopupOwnership, PopupPhase};
 
 use crate::support::{
     assert_phase, close_command, closed, dismiss_requested, panel, register, request_close,
@@ -492,7 +492,7 @@ fn request_dismiss_commits_the_behavior_supplied_reason() {
 
     let update = stack.apply(PopupEvent::RequestDismiss {
         id,
-        reason: DismissReason::PointerLeave,
+        reason: ChangeReason::TriggerHover,
     });
     assert_eq!(
         update.commands(),
@@ -513,7 +513,7 @@ fn request_dismiss_is_a_controlled_proposal_like_other_user_causes() {
 
     let proposed = stack.apply(PopupEvent::RequestDismiss {
         id,
-        reason: DismissReason::PointerLeave,
+        reason: ChangeReason::TriggerHover,
     });
     assert_eq!(
         proposed.changes(),
@@ -529,7 +529,7 @@ fn request_dismiss_is_a_controlled_proposal_like_other_user_causes() {
     );
     let weaker = stack.apply(PopupEvent::RequestDismiss {
         id,
-        reason: DismissReason::PointerLeave,
+        reason: ChangeReason::TriggerHover,
     });
     assert!(weaker.is_empty(), "a weaker cause never downgrades");
 
@@ -550,32 +550,53 @@ fn request_dismiss_on_an_unopened_entry_is_stale() {
     let id = register(&mut stack, panel("tip"));
     let update = stack.apply(PopupEvent::RequestDismiss {
         id,
-        reason: DismissReason::PointerLeave,
+        reason: ChangeReason::TriggerHover,
     });
     assert!(update.is_empty());
     assert_phase(&stack, id, PopupPhase::Closed);
 }
 
 #[test]
-fn reason_priority_is_documented_and_ordered() {
+fn a_weaker_proposal_never_downgrades_a_stronger_one() {
+    // 断言的是行为而不是常量：先强后弱不再提案，先弱后强会被更强的替换。
+    // `ParentClose` 与 `WindowClosed` 同级，不在这条严格序列里。
     let ordered = [
-        DismissReason::FocusLost,
-        DismissReason::PointerLeave,
-        DismissReason::OutsidePress,
-        DismissReason::Escape,
-        DismissReason::AnchorHidden,
-        DismissReason::AnchorLost,
-        DismissReason::WindowHidden,
-        DismissReason::WindowClosed,
-        DismissReason::TriggerUnmounted,
-        DismissReason::Explicit,
+        ChangeReason::FocusOut,
+        ChangeReason::TriggerHover,
+        ChangeReason::OutsidePress,
+        ChangeReason::EscapeKey,
+        ChangeReason::AnchorHidden,
+        ChangeReason::AnchorLost,
+        ChangeReason::WindowHidden,
+        ChangeReason::WindowClosed,
+        ChangeReason::TriggerUnmounted,
+        ChangeReason::ClosePress,
     ];
     for pair in ordered.windows(2) {
-        assert!(
-            pair[1].priority() > pair[0].priority(),
-            "{:?} must outrank {:?}",
-            pair[1],
-            pair[0]
-        );
+        let (weaker, stronger) = (pair[0], pair[1]);
+        for (first, second, replaces) in [(weaker, stronger, true), (stronger, weaker, false)] {
+            let mut stack = stack();
+            let id = register(
+                &mut stack,
+                panel("panel").with_ownership(PopupOwnership::Controlled),
+            );
+            set_open(&mut stack, id, true);
+
+            let proposed = stack.apply(PopupEvent::RequestDismiss { id, reason: first });
+            assert_eq!(proposed.changes(), &[dismiss_requested(id, first)]);
+            let again = stack.apply(PopupEvent::RequestDismiss { id, reason: second });
+            if replaces {
+                assert_eq!(
+                    again.changes(),
+                    &[dismiss_requested(id, second)],
+                    "{stronger:?} must outrank {weaker:?}"
+                );
+            } else {
+                assert!(
+                    again.is_empty(),
+                    "{weaker:?} must not downgrade {stronger:?}"
+                );
+            }
+        }
     }
 }

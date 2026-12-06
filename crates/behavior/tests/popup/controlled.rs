@@ -212,3 +212,26 @@ fn lifecycle_causes_force_a_controlled_close() {
         stack.apply(PopupEvent::WindowClosed)
     });
 }
+
+#[test]
+fn a_parent_sync_close_without_a_proposal_keeps_the_supplied_reason() {
+    let mut stack = stack();
+    let id = register(&mut stack, controlled("panel"));
+    set_open(&mut stack, id, true);
+
+    // 没有先前的关闭提案：这次关闭来自父级自己的写入，栈必须沿用它带来的
+    // 原因，而不是把它换成程序化原因。
+    let closed_update = stack.apply(PopupEvent::SyncOpen {
+        id,
+        open: false,
+        reason: ChangeReason::ItemPress,
+    });
+    assert_eq!(
+        closed_update.commands(),
+        &[close_command("panel", ChangeReason::ItemPress)]
+    );
+    assert_eq!(
+        closed_update.changes(),
+        &[closed(id, ChangeReason::ItemPress)]
+    );
+}
