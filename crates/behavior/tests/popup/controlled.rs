@@ -172,8 +172,8 @@ fn a_controlled_proposal_reports_the_submitted_reason_not_the_internal_class() {
     let id = register(&mut stack, controlled("panel"));
     set_open(&mut stack, id, true);
 
-    // 内部类别是 `Explicit`（没有更强的提案），但公开原因必须是提交进来的
-    // `ClosePress`：收敛机制不能改写公开的关闭原因。
+    // 提交进来的 `ClosePress` 就是最强提案：收敛只保留最强的 `ChangeReason`，
+    // 不会把它换成另一个原因。
     let proposed = stack.apply(PopupEvent::RequestClose {
         id,
         reason: ChangeReason::ClosePress,

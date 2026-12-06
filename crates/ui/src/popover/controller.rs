@@ -7,8 +7,9 @@
 //! [`PopoverController::sync`] 时把栈收敛到最终值。
 //!
 //! 嵌套 popover 由父控制器级联关闭：子控制器注册在父控制器上，父项提交
-//! 关闭后子项以锚点失效路径强制关闭，受控子项也随父项消失。每个控制器
-//! 仍持有自己的弹层栈；跨控制器的模态屏障不在本层模拟。
+//! 关闭后子项以 `ParentClose` 强制关闭，受控子项也随父项消失并补一次
+//! `on_open_change(false)`。每个控制器仍持有自己的弹层栈；跨控制器的模态
+//! 屏障不在本层模拟。
 
 use std::cell::RefCell;
 use std::rc::{Rc, Weak};
@@ -568,10 +569,9 @@ impl PopoverCore {
     fn hover_close(&mut self) {
         self.sync_from_source();
         self.hover_open = false;
-        // C05 在当前基线上没有指针离开原因；外点关闭不恢复焦点，与悬停
-        // 关闭的焦点预期一致，且仍由弹层栈拥有唯一的关闭顺序。
         // 指针离开不是外点：外点会移动焦点并可能关闭更深的层。悬停关闭走
-        // 与 tooltip 相同的 `RequestDismiss(TriggerHover)` 路径。
+        // 与 tooltip 相同的 `RequestDismiss { reason: TriggerHover }` 路径，
+        // 不恢复焦点，仍由弹层栈拥有唯一的关闭顺序。
         self.dispatch(PopupEvent::RequestDismiss {
             id: self.id,
             reason: ChangeReason::TriggerHover,

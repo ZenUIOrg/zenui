@@ -612,3 +612,57 @@ fn a_controlled_child_is_notified_when_the_parent_closes() {
         "the controlled child must be told the parent closed"
     );
 }
+
+/// 悬停进入/离开触发器的指针输入；几何不是这个用例的证据。
+fn hover_pointer(
+    kind: zenui_runtime::PointerEventKind,
+    node: zenui_runtime::NodeId,
+) -> zenui_runtime::PointerInput {
+    let rect = zenui_runtime::Rect::new(0.0, 0.0, 40.0, 20.0);
+    zenui_runtime::PointerInput::new(
+        kind,
+        1,
+        zenui_runtime::PointerType::Mouse,
+        zenui_runtime::Point::new(4.0, 4.0),
+    )
+    .with_hit_path(Some(zenui_runtime::HitPath::new(vec![
+        zenui_runtime::HitLevel::new(node, rect),
+    ])))
+}
+
+#[test]
+fn a_hover_close_records_a_trigger_hover_reason() {
+    // 悬停关闭是 hover 生命周期的一部分：适配器必须把 `TriggerHover` 交给
+    // 弹层栈，而不是程序化原因。经 `test_seam` 观察栈实际发出的结果。
+    crate::test_seam::take();
+    let (mut runtime, controller) =
+        mount_popover(PopoverOptions::default().triggers(PopoverTrigger::HOVER));
+    let trigger = runtime
+        .presentation()
+        .expect("snapshot")
+        .find_label("Open settings")
+        .expect("the trigger")
+        .id();
+
+    runtime
+        .dispatch_pointer(hover_pointer(
+            zenui_runtime::PointerEventKind::Enter,
+            trigger,
+        ))
+        .expect("hover the trigger");
+    assert!(controller.is_open(), "hover opens the panel");
+
+    crate::test_seam::take();
+    runtime
+        .dispatch_pointer(hover_pointer(
+            zenui_runtime::PointerEventKind::Leave,
+            trigger,
+        ))
+        .expect("leave the trigger");
+
+    assert!(
+        crate::test_seam::saw_closed(ChangeReason::TriggerHover),
+        "a hover-away close must record `trigger-hover`"
+    );
+    assert!(!controller.is_open());
+}

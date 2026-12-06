@@ -536,7 +536,11 @@ impl PressableAdapter {
         for command in commands {
             match command {
                 // 激活的原因来自行为命令，不在适配器里重新合成。
-                Command::Activate { reason, .. } => (self.activate)(source, reason),
+                Command::Activate { reason, .. } => {
+                    #[cfg(test)]
+                    crate::test_seam::record_activation(reason);
+                    (self.activate)(source, reason);
+                }
                 other => {
                     // 焦点与指针捕获落到元素能力；其余命令当前没有平台
                     // 中立能力，显式忽略而不是静默改变业务状态。
