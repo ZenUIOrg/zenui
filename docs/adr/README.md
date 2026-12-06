@@ -74,6 +74,13 @@
 | [0070](0070-shadcn-theme-roles-and-oklch.md) | shadcn 语义颜色角色、oklch 转换与对比度契约 | superseded-in-part | 2026-12-06 | superseded by [0072](0072-high-contrast-state-fills.md) |
 | [0071](0071-apg-pattern-validation.md) | APG pattern 校验的归属与扫描方式 | accepted | 2026-12-06 | - |
 | [0072](0072-high-contrast-state-fills.md) | 高对比度下悬停与按下底色不反色 | accepted | 2026-12-06 | supersedes [0070](0070-shadcn-theme-roles-and-oklch.md) |
+| [0073](0073-style-engine-is-a-css-cascade.md) | 样式引擎按 CSS 级联建模，Tailwind 是前端 | proposed | 2026-12-06 | 接受后取代 [0045](0045-design-tokens-and-theming.md)、[0060](0060-grid-and-size-conditions.md)、[0067](0067-bounded-relation-conditions-and-skin-as-data.md)、[0069](0069-condition-stacking.md)、[0022](0022-system-preferences.md)、[0070](0070-shadcn-theme-roles-and-oklch.md) 的相关条款 |
+| [0074](0074-cascade-order-follows-tailwind.md) | 级联顺序取自 Tailwind v4.3.5 | proposed | 2026-12-06 | 接受后取代 [0066](0066-unstyled-primitives-and-part-model.md)、[0068](0068-shadcn-skin-crate-and-second-public-path.md) 的 class 合并规则 |
+| [0075](0075-box-model-and-css-defaults.md) | 盒模型与 CSS 默认值 | proposed | 2026-12-06 | - |
+| [0076](0076-authoring-surfaces-and-css-text.md) | 作者面：运行时 class、开放属性、CSS 文本与作用域样式表 | proposed | 2026-12-06 | 接受后取代 [0067](0067-bounded-relation-conditions-and-skin-as-data.md) 的 `DataKey` 封闭词表 |
+| [0077](0077-paint-groups-and-transform-aware-hit-testing.md) | 绘制组、变换后的几何消费者与层叠上下文 | proposed | 2026-12-06 | 接受后取代 [0052](0052-renderer-owned-motion-and-paint-effects.md) 的"transform 只作用于绘制" |
+| [0078](0078-incremental-emit-and-damage-closed-encode.md) | 增量发射与损伤闭合编码 | proposed | 2026-12-06 | 接受后取代 [0042](0042-incremental-presentation-contract.md) 的"不做局部 GPU 呈现"与"UIA 不做增量" |
+| [0079](0079-motion-on-computed-values.md) | 计算值上的动效与布局过渡 | proposed | 2026-12-06 | 接受后取代 [0052](0052-renderer-owned-motion-and-paint-effects.md) 的"动画布局本身" |
 | 0023 | （未使用） | - | - | 编号保留，不复用 |
 | 0024 | （未使用） | - | - | 编号保留，不复用 |
 | 0025 | （未使用） | - | - | 编号保留，不复用 |
