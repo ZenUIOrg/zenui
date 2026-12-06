@@ -178,7 +178,7 @@ fn expand(input: TokenStream) -> syn::Result<TokenStream> {
     let ViewInput { root, scope, nodes } = syn::parse2(input)?;
     // 模板 token 流里嵌套的 `view!`（属性闭包、行 factory、子节点块）与外层
     // 模板属于同一个组件作用域；它们在 token 层拿到同一张表。
-    let nodes = scope::inject_into_tokens(nodes, scope.as_ref());
+    let nodes = scope::inject_into_tokens(nodes, scope.as_ref())?;
     let nodes = rstml::parse2(nodes)?;
     let nodes = nodes
         .iter()

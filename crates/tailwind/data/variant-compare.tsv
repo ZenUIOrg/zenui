@@ -3,20 +3,44 @@
 # commit: 30cfc528020405fb69c28d3904758c3cb0e4fd96
 # version: 4.3.5
 # sha256: a4a3ff66b58fc0fd19b1b350a6de05afb498d81286d7c76e2a818b6bc52778d5
-# note: step 在每个 scope 内从 1 递增，表示该 scope 的判定顺序；anchor 是源码里唯一出现的片段，换行写成 `\n`。
-# columns: step	scope	key	file	line	anchor
-1	compare	identity	src/variants.ts	221	if (a === z) return 0\n    if (a === null) return -1
-2	compare	null-first	src/variants.ts	222	if (a === null) return -1
-3	compare	both-arbitrary-by-selector	src/variants.ts	225	if (a.kind === 'arbitrary' && z.kind === 'arbitrary') {
-4	compare	arbitrary-last	src/variants.ts	229	} else if (a.kind === 'arbitrary') {
-5	compare	root-order	src/variants.ts	238	let orderedByVariant = aOrder - zOrder
-6	compare	compound-inner-compare	src/variants.ts	242	let order = this.compare(a.variant, z.variant)
-7	compare	compound-modifier	src/variants.ts	245	if (a.modifier && z.modifier) {
-8	compare	group-compare-fn	src/variants.ts	258	let compareFn = this.compareFns.get(aOrder)
-9	compare	root-name	src/variants.ts	261	if (a.root !== z.root) return a.root < z.root ? -1 : 1
-10	compare	functional-null-value-first	src/variants.ts	273	if (aValue === null) return -1
-11	compare	functional-arbitrary-value-last	src/variants.ts	277	if (aValue.kind === 'arbitrary' && zValue.kind !== 'arbitrary') return 1
-12	compare	functional-value	src/variants.ts	286	return aValue.value < zValue.value ? -1 : 1
-1	variant-rank	sort-parsed-variants-by-compare	src/design-system.ts	199	variants.sort((a, z) => this.variants.compare(a, z))
-2	variant-rank	skip-null	src/design-system.ts	206	if (variant === null) {
-3	variant-rank	new-index-when-compare-nonzero	src/design-system.ts	211	if (prevVariant !== undefined && this.variants.compare(prevVariant, variant) !== 0) {
+# note: 行按 (step, arm) 升序求值；arm 为 0 的行没有 guard；kind 与 exit 的含义见 data/README.md；
+# note: source 是源码里唯一出现的片段，换行写成 `\n`。
+# columns: step	arm	scope	key	kind	guard	result	exit	source	file	line
+1	1	compare	identity	return	a === z	0	2	compare(a: Variant | null, z: Variant | null): number {\n    if (a === z) return 0	src/variants.ts	220
+2	1	compare	a-null	return	a === null	-1	3	if (a === null) return -1	src/variants.ts	222
+3	1	compare	z-null	return	z === null	1	4	if (z === null) return 1	src/variants.ts	223
+4	1	compare	both-arbitrary	next	a.kind === 'arbitrary' && z.kind === 'arbitrary'	-	5	if (a.kind === 'arbitrary' && z.kind === 'arbitrary') {	src/variants.ts	225
+4	2	compare	a-arbitrary	return	a.kind === 'arbitrary'	1	6	} else if (a.kind === 'arbitrary') {\n      return 1	src/variants.ts	229
+4	3	compare	z-arbitrary	return	z.kind === 'arbitrary'	-1	6	} else if (z.kind === 'arbitrary') {\n      return -1	src/variants.ts	231
+4	4	compare	neither-arbitrary	next	else	-	6	} else if (z.kind === 'arbitrary') {\n      return -1\n    }	src/variants.ts	231
+5	1	compare	arbitrary-selector-less	return	a.selector < z.selector	-1	6	return a.selector < z.selector ? -1 : 1	src/variants.ts	228
+5	2	compare	arbitrary-selector-greater	return	else	1	6	return a.selector < z.selector ? -1 : 1	src/variants.ts	228
+6	0	compare	root-orders	set	-	let aOrder = this.variants.get(a.root)!.order\nlet zOrder = this.variants.get(z.root)!.order\nlet orderedByVariant = aOrder - zOrder	7	let aOrder = this.variants.get(a.root)!.order\n    let zOrder = this.variants.get(z.root)!.order\n\n    let orderedByVariant = aOrder - zOrder	src/variants.ts	235
+7	1	compare	root-order	return	orderedByVariant !== 0	orderedByVariant	8	if (orderedByVariant !== 0) return orderedByVariant	src/variants.ts	239
+8	1	compare	both-compound	next	a.kind === 'compound' && z.kind === 'compound'	-	9	if (a.kind === 'compound' && z.kind === 'compound') {	src/variants.ts	241
+8	2	compare	not-both-compound	next	else	-	14	if (a.kind === 'compound' && z.kind === 'compound') {	src/variants.ts	241
+9	0	compare	compound-inner-compare	set	-	let order = this.compare(a.variant, z.variant)	10	let order = this.compare(a.variant, z.variant)	src/variants.ts	242
+10	1	compare	compound-inner-order	return	order !== 0	order	11	if (order !== 0) return order	src/variants.ts	243
+11	1	compare	both-modifiers	next	a.modifier && z.modifier	-	12	if (a.modifier && z.modifier) {	src/variants.ts	245
+11	2	compare	a-modifier	return	a.modifier	1	13	} else if (a.modifier) {\n        return 1	src/variants.ts	249
+11	3	compare	z-modifier	return	z.modifier	-1	13	} else if (z.modifier) {\n        return -1	src/variants.ts	251
+11	4	compare	no-modifier	return	else	0	13	} else {\n        return 0\n      }	src/variants.ts	253
+12	1	compare	modifier-less	return	a.modifier.value < z.modifier.value	-1	13	return a.modifier.value < z.modifier.value ? -1 : 1	src/variants.ts	248
+12	2	compare	modifier-greater	return	else	1	13	return a.modifier.value < z.modifier.value ? -1 : 1	src/variants.ts	248
+13	0	compare	group-compare-fn-lookup	set	-	let compareFn = this.compareFns.get(aOrder)	14	let compareFn = this.compareFns.get(aOrder)	src/variants.ts	258
+14	1	compare	group-compare-fn	return	compareFn !== undefined	compareFn(a, z)	15	if (compareFn !== undefined) return compareFn(a, z)	src/variants.ts	259
+15	1	compare	root-name-differs	next	a.root !== z.root	-	16	if (a.root !== z.root) return a.root < z.root ? -1 : 1	src/variants.ts	261
+15	2	compare	root-name-equal	next	else	-	17	if (a.root !== z.root) return a.root < z.root ? -1 : 1	src/variants.ts	261
+16	1	compare	root-name-less	return	a.root < z.root	-1	17	if (a.root !== z.root) return a.root < z.root ? -1 : 1	src/variants.ts	261
+16	2	compare	root-name-greater	return	else	1	17	if (a.root !== z.root) return a.root < z.root ? -1 : 1	src/variants.ts	261
+17	0	compare	functional-values	set	-	let aValue = (a as Extract<Variant, { kind: 'functional' }>).value\nlet zValue = (z as Extract<Variant, { kind: 'functional' }>).value	18	let aValue = (a as Extract<Variant, { kind: 'functional' }>).value\n    let zValue = (z as Extract<Variant, { kind: 'functional' }>).value	src/variants.ts	265
+18	1	compare	a-value-null	return	aValue === null	-1	19	if (aValue === null) return -1	src/variants.ts	273
+19	1	compare	z-value-null	return	zValue === null	1	20	if (zValue === null) return 1	src/variants.ts	274
+20	1	compare	a-arbitrary-value	return	aValue.kind === 'arbitrary' && zValue.kind !== 'arbitrary'	1	21	if (aValue.kind === 'arbitrary' && zValue.kind !== 'arbitrary') return 1	src/variants.ts	277
+21	1	compare	z-arbitrary-value	return	aValue.kind !== 'arbitrary' && zValue.kind === 'arbitrary'	-1	22	if (aValue.kind !== 'arbitrary' && zValue.kind === 'arbitrary') return -1	src/variants.ts	278
+22	1	compare	value-less	return	aValue.value < zValue.value	-1	-	return aValue.value < zValue.value ? -1 : 1	src/variants.ts	286
+22	2	compare	value-greater	return	else	1	-	return aValue.value < zValue.value ? -1 : 1	src/variants.ts	286
+1	1	breakpoint-variants	identity	return	a === z	0	2	function compareBreakpointVariants(\n      a: Variant,\n      z: Variant,\n      direction: 'asc' | 'desc',\n      lookup: { get(v: Variant): string | null },\n    ) {\n      if (a === z) return 0	src/variants.ts	1013
+2	1	breakpoint-variants	a-value-null	return	aValue === null	direction === 'asc' ? -1 : 1	3	if (aValue === null) return direction === 'asc' ? -1 : 1	src/variants.ts	1021
+3	1	breakpoint-variants	z-value-null	return	zValue === null	direction === 'asc' ? 1 : -1	4	if (zValue === null) return direction === 'asc' ? 1 : -1	src/variants.ts	1024
+4	0	breakpoint-variants	breakpoint-compare	return	-	compareBreakpoints(aValue, zValue, direction)	-	return compareBreakpoints(aValue, zValue, direction)	src/variants.ts	1026

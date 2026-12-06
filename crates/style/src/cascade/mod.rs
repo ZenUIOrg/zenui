@@ -19,6 +19,7 @@
 
 use std::collections::HashMap;
 use std::fmt;
+use std::hash::{Hash, Hasher};
 use std::sync::{Mutex, OnceLock, PoisonError};
 
 use crate::{Property, StyleValue};
@@ -163,13 +164,13 @@ pub enum ParseInput<'a> {
 ///
 /// 引擎核心落地前，sheet 只携带来源与 `css!` 选择器声明的 class hook，规则
 /// 本身尚未解析。
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug)]
 pub struct Sheet {
     source: SheetSource,
     hooks: &'static [&'static str],
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug)]
 enum SheetSource {
     /// `css!` 作用域表。
     Scope,
@@ -246,7 +247,10 @@ const fn same_text(left: &str, right: &str) -> bool {
 }
 
 /// 指向一个 `static` sheet 的句柄。
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+///
+/// 句柄按被引用表的地址比较与哈希：两张 hook 列表相同的表仍是两张表，
+/// compose 不合并它们。规则解析落地后，表的身份来自解析后的内容。
+#[derive(Clone, Copy)]
 pub struct SheetRef(&'static Sheet);
 
 impl SheetRef {
@@ -258,6 +262,29 @@ impl SheetRef {
     /// 被引用的 sheet。
     pub const fn sheet(self) -> &'static Sheet {
         self.0
+    }
+}
+
+impl PartialEq for SheetRef {
+    fn eq(&self, other: &Self) -> bool {
+        std::ptr::eq(self.0, other.0)
+    }
+}
+
+impl Eq for SheetRef {}
+
+impl Hash for SheetRef {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        (self.0 as *const Sheet).hash(state);
+    }
+}
+
+impl fmt::Debug for SheetRef {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_tuple("SheetRef")
+            .field(&(self.0 as *const Sheet))
+            .finish()
     }
 }
 
@@ -454,7 +481,9 @@ impl StyleSetParts {
 
 /// 规范化驻留的样式集句柄：呈现快照只携带它，不携带解析后的样式。
 ///
-/// 内容相同的 [`StyleSetParts`] 得到同一个句柄，`Eq` 按句柄比较。
+/// 内容相同的 [`StyleSetParts`] 得到同一个句柄，`Eq` 按句柄比较。运行时合成
+/// 的句柄目前只携带按原点分层的 sheet 列表；inline 声明随快照集成一并进入
+/// 句柄。
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 pub struct StyleSet(u32);
 

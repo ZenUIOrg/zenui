@@ -15,4 +15,7 @@
 pub mod tables;
 
 #[cfg(test)]
+pub(crate) mod digest;
+
+#[cfg(test)]
 mod corpus;

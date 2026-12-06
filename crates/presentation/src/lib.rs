@@ -1069,9 +1069,10 @@ impl SnapshotElement {
         self.styles.as_slice()
     }
 
-    /// 元素挂载时合成的样式集句柄：按原点分层的 sheet 列表加 inline 声明。
+    /// 元素挂载时合成的样式集句柄：按原点分层的 sheet 列表。
     ///
-    /// 句柄在挂载时驻留一次，快照只携带它，不携带解析后的样式与主题。
+    /// 句柄在挂载时驻留一次，快照只携带它，不携带解析后的样式与主题。inline
+    /// 声明随快照集成一并进入句柄。
     pub const fn style_set(&self) -> StyleSet {
         self.style_set
     }

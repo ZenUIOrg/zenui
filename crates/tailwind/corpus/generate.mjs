@@ -337,16 +337,16 @@ async function prepareEntry(tailwind, tools, work, entry, baseCss) {
   const order = design.getClassOrder(candidates)
   const classOrder = {}
   for (const [name, value] of order) classOrder[name] = value === null ? null : Number(value)
-  for (const name of classes) {
-    if (classOrder[name] === null) {
-      if (!(entry.hooks ?? []).includes(name)) {
+  const ranked = new Map()
+  for (const [name, rank] of Object.entries(classOrder)) {
+    if (rank === null) {
+      if (classes.includes(name) && !(entry.hooks ?? []).includes(name)) {
         throw new Error(`${id}: ${name} 不是 Tailwind 候选，也没有登记在 hooks 里`)
       }
       continue
     }
-    if (classes.filter((other) => classOrder[other] === classOrder[name]).length > 1) {
-      throw new Error(`${id}: getClassOrder 给 ${name} 的名次重复`)
-    }
+    if (ranked.has(rank)) throw new Error(`${id}: getClassOrder 给 ${ranked.get(rank)} 与 ${name} 的名次重复`)
+    ranked.set(rank, name)
   }
   return { css, layers, classOrder, candidates }
 }
@@ -383,6 +383,25 @@ async function runEntry(browser, prepared, entry) {
   )
   if (entry.mutate) await browser.evaluate(`window.__zenui.mutate(${JSON.stringify(entry.mutate)})`)
 
+  // 对照元素：探针的浅克隆（同样的标签与属性）放进独立的隐藏宿主，并关掉原生外观。
+  // 表单控件的原生外观会屏蔽作者声明的 padding 等属性，关掉之后同一组类名才能看出
+  // 是否改变这个属性。只在读探针自身的计算值时需要；伪元素、rendered 模式与读其它
+  // 元素的条目不建。
+  const neutral = mode === 'computed' && target === classOn && !pseudoElement
+  if (neutral) {
+    await browser.evaluate(`(() => {
+      const clone = document.querySelector(${JSON.stringify(classOn)}).cloneNode(false)
+      clone.removeAttribute('id')
+      clone.setAttribute('data-neutral', '')
+      clone.style.appearance = 'none'
+      const host = document.createElement('div')
+      host.id = 'neutral-host'
+      host.style.display = 'none'
+      host.appendChild(clone)
+      document.body.appendChild(host)
+    })()`)
+  }
+
   const { root } = await browser.send('DOM.getDocument', { depth: -1 })
   const nodeIdOf = async (selector) => {
     const { nodeId } = await browser.send('DOM.querySelector', { nodeId: root.nodeId, selector })
@@ -392,6 +411,17 @@ async function runEntry(browser, prepared, entry) {
   for (const [selector, forced] of Object.entries(entry.pseudo ?? {})) {
     const resolved = selector === '@probe' ? classOn : selector === '@target' ? target : selector
     await browser.send('CSS.forcePseudoState', { nodeId: await nodeIdOf(resolved), forcedPseudoClasses: forced })
+  }
+  if (neutral) {
+    const forced = Object.entries(entry.pseudo ?? {})
+      .filter(([selector]) => selector === '@probe' || selector === classOn)
+      .flatMap(([, states]) => states)
+    if (forced.length) {
+      await browser.send('CSS.forcePseudoState', {
+        nodeId: await nodeIdOf('[data-neutral]'),
+        forcedPseudoClasses: forced,
+      })
+    }
   }
   const targetNode = await nodeIdOf(target)
 
@@ -494,6 +524,16 @@ async function runEntry(browser, prepared, entry) {
   // 这类条目只能按「单独的值是否不同于控制组」判断规则是否命中。
   await browser.evaluate(`window.__zenui.setClasses(${JSON.stringify(classOn)}, [])`)
   const control = await read(names)
+  let neutralFull = null
+  let neutralControl = null
+  if (neutral) {
+    const setNeutral = (value) =>
+      browser.evaluate(`document.querySelector('[data-neutral]').setAttribute('class', ${JSON.stringify(value)})`)
+    await setNeutral(classes.join(' '))
+    neutralFull = await browser.evaluate(`window.__zenui.read('[data-neutral]', null, ${JSON.stringify(names)})`)
+    await setNeutral('')
+    neutralControl = await browser.evaluate(`window.__zenui.read('[data-neutral]', null, ${JSON.stringify(names)})`)
+  }
   const only = {}
   const without = {}
   for (const name of classes) {
@@ -522,8 +562,12 @@ async function runEntry(browser, prepared, entry) {
   for (const [index, name] of names.entries()) {
     const value = full[index]
     const byOwner = writers.get(name)
+    // affects：不写这个 longhand、但去掉后会改变最终值的类。没有直接写入者时也要算。
+    const affects = classes.filter(
+      (owner) => !byOwner?.has(owner) && without[owner][index] !== value,
+    )
     if (!byOwner) {
-      winners[name] = { value, winner: [], affects: [] }
+      winners[name] = { value, winner: [], matched: [], affects }
       continue
     }
     // 写入者是声明了这个 longhand 的类；其中在当前状态下规则命中的才参与级联。
@@ -534,9 +578,19 @@ async function runEntry(browser, prepared, entry) {
         return only[owner][index] !== control[index] || without[owner][index] !== value
       })
       .map(([owner]) => owner)
-    const affects = classes.filter(
-      (owner) => !byOwner.has(owner) && without[owner][index] !== value,
-    )
+    const matched = matching.slice().sort()
+    // 命中的写入者在探针上不改变这个属性的值，在对照元素上却会改变：探针的 UA
+    // 屏蔽了这个属性（例如 checkbox 的 padding），谁胜出不可观测。
+    if (
+      neutralFull !== null &&
+      matching.length > 0 &&
+      value === control[index] &&
+      neutralFull[index] !== neutralControl[index]
+    ) {
+      throw new Error(
+        `${id}: ${name} 被 UA 屏蔽：探针上 ${matching.join(',')} 不改变 ${value}，对照元素上是 ${neutralFull[index]}（无类时 ${neutralControl[index]}）`,
+      )
+    }
     let winner
     if (matching.length === 0) winner = []
     else if (matching.length === 1) winner = matching
@@ -560,7 +614,7 @@ async function runEntry(browser, prepared, entry) {
         }
       }
     }
-    winners[name] = { value, winner, affects }
+    winners[name] = { value, winner, matched, affects }
   }
   await browser.evaluate(`window.__zenui.setClasses(${JSON.stringify(classOn)}, ${JSON.stringify(classes)})`)
 
@@ -573,6 +627,7 @@ async function runEntry(browser, prepared, entry) {
       mode,
       dir,
       width,
+      media_type: entry.mediaType ?? 'screen',
       media,
       pseudo: entry.pseudo ?? {},
       pseudo_element: pseudoElement,

@@ -155,5 +155,4 @@ fn an_element_outside_any_scope_carries_only_its_class_tokens() {
     let plain = element(&runtime, "plain");
     assert!(hooks(&plain).is_empty());
     assert_eq!(tokens(&plain), [["flex"]]);
-    assert!(plain.style_set().parts().inline().is_empty());
 }

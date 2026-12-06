@@ -4,7 +4,7 @@
 # version: 4.3.5
 # sha256: a4a3ff66b58fc0fd19b1b350a6de05afb498d81286d7c76e2a818b6bc52778d5
 # note: order 与 Variants.set/group/nextOrder 的注册顺序一致；group 列是断点与容器组的首个功能变体名；
-# note: theme 列是组内比较函数读取的主题命名空间；@theme(--breakpoint) 表示名字来自主题键。
+# note: theme 列是组内比较函数读取的主题命名空间；名字来自主题键的断点变体按 theme.css 的 --breakpoint-* 顺序列出。
 # columns: order	kind	name	line	group	theme
 1	static	*	391	-	-
 2	static	**	392	-	-
@@ -69,7 +69,11 @@
 61	static	contrast-more	1006	-	-
 62	static	contrast-less	1007	-	-
 63	functional	max	1063	max	--breakpoint
-64	static	@theme(--breakpoint)	1089	min	--breakpoint
+64	static	sm	1089	min	--breakpoint
+64	static	md	1089	min	--breakpoint
+64	static	lg	1089	min	--breakpoint
+64	static	xl	1089	min	--breakpoint
+64	static	2xl	1089	min	--breakpoint
 64	functional	min	1098	min	--breakpoint
 65	functional	@max	1150	@max	--container
 66	functional	@	1179	@	--container

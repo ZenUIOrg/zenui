@@ -79,7 +79,7 @@ impl VisitMut for ScopeCollector {
     }
 }
 
-/// 给函数体里的 `view!` 注入 `scope = <表>;` 前缀。
+/// 给函数体里每个宏调用的 token 套上作用域规则。
 pub(crate) struct ScopeInjector<'a> {
     scope: &'a syn::Path,
     errors: Vec<syn::Error>,
@@ -94,7 +94,7 @@ impl<'a> ScopeInjector<'a> {
         }
     }
 
-    /// 注入期间遇到的错误。
+    /// 重写期间遇到的错误。
     pub(crate) fn finish(self) -> syn::Result<()> {
         match combine(self.errors) {
             Some(error) => Err(error),
@@ -107,20 +107,20 @@ impl VisitMut for ScopeInjector<'_> {
     fn visit_item_mut(&mut self, _item: &mut syn::Item) {}
 
     fn visit_macro_mut(&mut self, mac: &mut syn::Macro) {
-        if is_macro(mac, "view") {
-            if starts_with_scope(&mac.tokens) {
-                self.errors.push(syn::Error::new_spanned(
-                    &*mac,
-                    "a `view!` inside `#[component]` takes its scope from the component's \
-                     `css!` blocks; remove the `scope = …` prefix",
-                ));
-            } else {
-                let scope = self.scope;
-                let tokens = &mac.tokens;
-                mac.tokens = quote! { scope = #scope; #tokens };
-            }
+        let result = if is_macro(mac, "view") {
+            rewrite_view(mac.tokens.clone(), self.scope, mac.path.span())
+        } else if is_macro(mac, "css") {
+            Err(syn::Error::new_spanned(
+                &*mac,
+                "`css!` must be a statement in a `#[component]` function",
+            ))
+        } else {
+            rewrite_tokens(mac.tokens.clone(), self.scope)
+        };
+        match result {
+            Ok(tokens) => mac.tokens = tokens,
+            Err(error) => self.errors.push(error),
         }
-        visit_mut::visit_macro_mut(self, mac);
     }
 }
 
@@ -151,47 +151,88 @@ pub(crate) fn rewrite_component_body(
     })
 }
 
-/// 给模板 token 流里嵌套的每个 `view!` 注入 `scope = <表>;` 前缀。
+/// 给 token 流里的宏调用套上作用域规则。
 ///
-/// 嵌套的 `view!` 出现在外层模板的 token 内部，语法树上看不到，只能在 token
-/// 层识别：`view` `!` 加一个括号组。已经自带 `scope =` 前缀的保持原样。
-pub(crate) fn inject_into_tokens(stream: TokenStream, scope: Option<&syn::Path>) -> TokenStream {
-    let Some(scope) = scope else {
-        return stream;
-    };
+/// 语法树看不到宏的 token 内部，模板里嵌套的 `view!`、其它宏 token 里的
+/// `view!` 与 `css!` 只能在 token 层识别：`名字` `!` 加一个括号组。
+///
+/// - `css ! { … }` 藏在 token 里时报错：它不是函数体的语句，作用域表收集不到
+///   它。
+/// - `view ! { … }` 补上 `scope = <表>;` 前缀；已经自带前缀时报错。补完不再
+///   往里递归，那一层由这次 `view!` 展开时自己处理。
+/// - 其它括号组继续递归。
+pub(crate) fn rewrite_tokens(stream: TokenStream, scope: &syn::Path) -> syn::Result<TokenStream> {
     let trees: Vec<TokenTree> = stream.into_iter().collect();
     let mut output = Vec::with_capacity(trees.len());
     let mut index = 0;
     while index < trees.len() {
-        let is_view = matches!(&trees[index], TokenTree::Ident(name) if name == "view")
-            && matches!(trees.get(index + 1), Some(TokenTree::Punct(punct)) if punct.as_char() == '!')
+        let invoked = matches!(trees.get(index + 1), Some(TokenTree::Punct(punct)) if punct.as_char() == '!')
             && matches!(trees.get(index + 2), Some(TokenTree::Group(_)));
-        if is_view {
-            output.push(trees[index].clone());
-            output.push(trees[index + 1].clone());
-            let Some(TokenTree::Group(group)) = trees.get(index + 2) else {
-                unreachable!("the pattern above matched a group");
-            };
-            let inner = inject_into_tokens(group.stream(), Some(scope));
-            let inner = if starts_with_scope(&inner) {
-                inner
-            } else {
-                quote! { scope = #scope; #inner }
-            };
-            output.push(TokenTree::Group(Group::new(group.delimiter(), inner)));
-            index += 3;
-        } else {
-            match &trees[index] {
-                TokenTree::Group(group) => {
-                    let inner = inject_into_tokens(group.stream(), Some(scope));
-                    output.push(TokenTree::Group(Group::new(group.delimiter(), inner)));
-                }
-                other => output.push(other.clone()),
+        let name = match &trees[index] {
+            TokenTree::Ident(name) if invoked => Some(name.to_string()),
+            _ => None,
+        };
+        match name.as_deref() {
+            Some("css") => {
+                return Err(syn::Error::new(
+                    trees[index].span(),
+                    "`css!` must be a statement in a `#[component]` function",
+                ));
             }
-            index += 1;
+            Some("view") => {
+                let Some(TokenTree::Group(group)) = trees.get(index + 2) else {
+                    unreachable!("a macro invocation ends in a group");
+                };
+                let inner = rewrite_view(group.stream(), scope, trees[index].span())?;
+                output.push(trees[index].clone());
+                output.push(trees[index + 1].clone());
+                output.push(TokenTree::Group(Group::new(group.delimiter(), inner)));
+                index += 3;
+            }
+            _ => {
+                match &trees[index] {
+                    TokenTree::Group(group) => {
+                        let inner = rewrite_tokens(group.stream(), scope)?;
+                        output.push(TokenTree::Group(Group::new(group.delimiter(), inner)));
+                    }
+                    other => output.push(other.clone()),
+                }
+                index += 1;
+            }
         }
     }
-    output.into_iter().collect()
+    Ok(output.into_iter().collect())
+}
+
+/// 给一次 `view!` 调用的模板补上 `scope = <表>;` 前缀。
+///
+/// 已经有前缀说明调用方想自己指定作用域，而外层已经有作用域，两者冲突。
+/// 补完不再往模板里递归：模板内部嵌套的宏由这次 `view!` 展开时自己处理。
+fn rewrite_view(
+    template: TokenStream,
+    scope: &syn::Path,
+    span: proc_macro2::Span,
+) -> syn::Result<TokenStream> {
+    if starts_with_scope(&template) {
+        return Err(syn::Error::new(
+            span,
+            "a `view!` with an enclosing scope takes it from there: a component's `view!` gets \
+             the component's `css!` scope and a nested `view!` inherits the enclosing one; \
+             remove the `scope = …` prefix",
+        ));
+    }
+    Ok(quote! { scope = #scope; #template })
+}
+
+/// 模板 token 流里嵌套的宏调用套上外层作用域；没有作用域时原样返回。
+pub(crate) fn inject_into_tokens(
+    stream: TokenStream,
+    scope: Option<&syn::Path>,
+) -> syn::Result<TokenStream> {
+    match scope {
+        Some(scope) => rewrite_tokens(stream, scope),
+        None => Ok(stream),
+    }
 }
 
 /// 全部 `css!` 块声明的 class hook，按首次出现的顺序去重。

@@ -11,6 +11,7 @@ use std::sync::OnceLock;
 
 use serde_json::Value;
 
+use crate::digest::sha256_hex;
 use crate::tables::{TAILWIND_COMMIT, TAILWIND_VERSION};
 
 const CORPUS: &str = include_str!("../corpus/corpus.json");
@@ -72,90 +73,12 @@ fn winner_value(id: &str, property: &str) -> &'static str {
         .unwrap_or_else(|| panic!("{id}.{property} 的值不是字符串"))
 }
 
+fn matched_classes(id: &str, property: &str) -> Vec<&'static str> {
+    strings(&winner(id, property)["matched"])
+}
+
 fn class_order(id: &str, class: &str) -> Option<u64> {
     entry(id)["class_order"][class].as_u64()
-}
-
-/// SHA-256（FIPS 180-4），只用于核对 manifest 里的摘要。
-fn sha256_hex(data: &[u8]) -> String {
-    const K: [u32; 64] = [
-        0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4,
-        0xab1c5ed5, 0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe,
-        0x9bdc06a7, 0xc19bf174, 0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f,
-        0x4a7484aa, 0x5cb0a9dc, 0x76f988da, 0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7,
-        0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967, 0x27b70a85, 0x2e1b2138, 0x4d2c6dfc,
-        0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85, 0xa2bfe8a1, 0xa81a664b,
-        0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070, 0x19a4c116,
-        0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
-        0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7,
-        0xc67178f2,
-    ];
-    let mut state: [u32; 8] = [
-        0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab,
-        0x5be0cd19,
-    ];
-    let mut message = data.to_vec();
-    let bit_length = (data.len() as u64) * 8;
-    message.push(0x80);
-    while message.len() % 64 != 56 {
-        message.push(0);
-    }
-    message.extend_from_slice(&bit_length.to_be_bytes());
-    for chunk in message.as_chunks::<64>().0 {
-        let mut words = [0u32; 64];
-        for (index, word) in chunk.as_chunks::<4>().0.iter().enumerate() {
-            words[index] = u32::from_be_bytes(*word);
-        }
-        for index in 16..64 {
-            let s0 = words[index - 15].rotate_right(7)
-                ^ words[index - 15].rotate_right(18)
-                ^ (words[index - 15] >> 3);
-            let s1 = words[index - 2].rotate_right(17)
-                ^ words[index - 2].rotate_right(19)
-                ^ (words[index - 2] >> 10);
-            words[index] = words[index - 16]
-                .wrapping_add(s0)
-                .wrapping_add(words[index - 7])
-                .wrapping_add(s1);
-        }
-        let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut h] = state;
-        for index in 0..64 {
-            let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
-            let choice = (e & f) ^ (!e & g);
-            let t1 = h
-                .wrapping_add(s1)
-                .wrapping_add(choice)
-                .wrapping_add(K[index])
-                .wrapping_add(words[index]);
-            let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
-            let majority = (a & b) ^ (a & c) ^ (b & c);
-            let t2 = s0.wrapping_add(majority);
-            h = g;
-            g = f;
-            f = e;
-            e = d.wrapping_add(t1);
-            d = c;
-            c = b;
-            b = a;
-            a = t1.wrapping_add(t2);
-        }
-        for (slot, value) in state.iter_mut().zip([a, b, c, d, e, f, g, h]) {
-            *slot = slot.wrapping_add(value);
-        }
-    }
-    state.iter().map(|word| format!("{word:08x}")).collect()
-}
-
-#[test]
-fn sha256_matches_the_published_test_vectors() {
-    assert_eq!(
-        sha256_hex(b""),
-        "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
-    );
-    assert_eq!(
-        sha256_hex(b"abc"),
-        "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad",
-    );
 }
 
 #[test]
@@ -164,26 +87,35 @@ fn manifest_pins_the_reference_toolchain_and_the_checked_in_files() {
     assert_eq!(manifest["schema"], 1);
     assert_eq!(manifest["tailwind"]["version"], TAILWIND_VERSION);
     assert_eq!(manifest["tailwind"]["commit"], TAILWIND_COMMIT);
-    for package in ["tailwindcss", "@tailwindcss/cli", "@tailwindcss/oxide"] {
+    for (package, integrity) in [
+        (
+            "tailwindcss",
+            "sha512-FcQk9BuffmEHJP2G0XmB2SplU1aLTI7j07Kunk+U74Ny+XiWOtzXz9aujFZ/avntw1e2cOv/3PkgzflQ7gX2vQ==",
+        ),
+        (
+            "@tailwindcss/cli",
+            "sha512-+evrrLZEgNPDXgdIxD6Zfc23WhSYZQeGwniO5u9M4zC92kbEtIjKd8l2QWeO7du8kl4gF8z7YArnUGHG4y2Jzg==",
+        ),
+        (
+            "@tailwindcss/oxide",
+            "sha512-PynqGLZsZvwM9tqD/CUxkOIfyd6K5elZ2MooauzJryP/UqXYgi3yYbtt3N0Xe+MHV/eFKPFQCEfIKAqlAS1CBg==",
+        ),
+        (
+            "@tailwindcss/oxide-win32-x64-msvc",
+            "sha512-XiKFfIy1RWe7qK4WqByxNW7Oz1/nkOy8o/BWhHminyV1PmpUd8Eedj5v2A8h2kpqeVlz6xRnwk9Fr/ZXNLcZfg==",
+        ),
+    ] {
         assert_eq!(
-            manifest["tailwind"]["packages"][package]["version"],
-            TAILWIND_VERSION
+            manifest["tailwind"]["packages"][package]["version"], TAILWIND_VERSION,
+            "{package}",
         );
-        let integrity = manifest["tailwind"]["packages"][package]["integrity"]
-            .as_str()
-            .expect("integrity 是字符串");
-        assert!(integrity.starts_with("sha512-"), "{package}: {integrity}");
+        assert_eq!(
+            manifest["tailwind"]["packages"][package]["integrity"], integrity,
+            "{package}",
+        );
     }
-    assert!(
-        manifest["browser"]
-            .as_str()
-            .is_some_and(|browser| browser.starts_with("Chrome/")),
-    );
-    assert!(
-        manifest["node"]
-            .as_str()
-            .is_some_and(|node| node.starts_with('v')),
-    );
+    assert_eq!(manifest["browser"], "Chrome/158.0.8127.107");
+    assert_eq!(manifest["node"], "v26.12.1");
     assert_eq!(
         manifest["banner"],
         "/*! tailwindcss v4.3.5 | MIT License | https://tailwindcss.com */",
@@ -238,11 +170,14 @@ fn every_entry_is_well_formed() {
             }
         }
         positions.sort_unstable();
-        positions.dedup();
+        assert!(
+            positions.windows(2).all(|pair| pair[0] < pair[1]),
+            "{id}: getClassOrder 名次重复",
+        );
         assert_eq!(
             positions,
             (0..positions.len() as u64).collect::<Vec<_>>(),
-            "{id}: getClassOrder 名次应从 0 起连续且不重复",
+            "{id}: getClassOrder 名次应从 0 起连续",
         );
 
         let state = &entry["state"];
@@ -253,6 +188,10 @@ fn every_entry_is_well_formed() {
         assert!(matches!(state["dir"].as_str(), Some("ltr" | "rtl")), "{id}");
         assert!(
             state["width"].as_u64().is_some_and(|width| width > 0),
+            "{id}"
+        );
+        assert!(
+            matches!(state["media_type"].as_str(), Some("screen" | "print")),
             "{id}"
         );
         assert!(state["media"].is_object(), "{id}");
@@ -302,16 +241,38 @@ fn every_entry_is_well_formed() {
                 record["value"].is_string(),
                 "{id}.{property} 的值不是字符串"
             );
+            let matched = strings(&record["matched"]);
+            for class in &matched {
+                assert!(
+                    classes.contains(class),
+                    "{id}.{property}: matched {class} 不在条目里"
+                );
+            }
+            let mut sorted = matched.clone();
+            sorted.sort_unstable();
+            sorted.dedup();
+            assert_eq!(
+                matched, sorted,
+                "{id}.{property}: matched 应按类名排序且不重复"
+            );
             for class in strings(&record["winner"]) {
                 assert!(
                     classes.contains(&class),
                     "{id}.{property}: 胜者 {class} 不在条目里"
+                );
+                assert!(
+                    matched.contains(&class),
+                    "{id}.{property}: 胜者 {class} 的规则没有命中当前状态"
                 );
             }
             for class in strings(&record["affects"]) {
                 assert!(
                     classes.contains(&class),
                     "{id}.{property}: affects {class} 不在条目里"
+                );
+                assert!(
+                    !matched.contains(&class),
+                    "{id}.{property}: affects {class} 同时是写入者"
                 );
             }
         }
@@ -447,6 +408,28 @@ fn box_model_and_inheritance_reference_values_hold() {
     );
     assert_eq!(winner_value("box-hidden", "display"), "none");
     assert_eq!(winner_value("box-invisible", "visibility"), "hidden");
+    // 同一元素上 text-red-500 与 border：边框色没有直接写入者，去掉 text-red-500 会改变它。
+    for property in [
+        "border-top-color",
+        "border-right-color",
+        "border-bottom-color",
+        "border-left-color",
+    ] {
+        assert_eq!(
+            winner_value("inherit-text-red-and-border", property),
+            "oklch(0.637 0.237 25.331)",
+            "{property}",
+        );
+        assert!(
+            winner_classes("inherit-text-red-and-border", property).is_empty(),
+            "{property}",
+        );
+        assert_eq!(
+            strings(&winner("inherit-text-red-and-border", property)["affects"]),
+            ["text-red-500"],
+            "{property}",
+        );
+    }
     // 父级 text-red-500 时子级裸 border 的边框色是 currentColor。
     assert_eq!(
         winner_value("inherit-parent-red-child-border", "border-top-color"),
@@ -500,6 +483,201 @@ fn box_model_and_inheritance_reference_values_hold() {
 }
 
 #[test]
+fn hand_written_notes_agree_with_the_reference_winners() {
+    // size 的 --tw-sort: size 不在属性顺序表里：w-20 与 h-20 各自胜出。
+    assert_eq!(
+        winner_classes("order-w20-h20-then-size-10", "width"),
+        ["w-20"]
+    );
+    assert_eq!(
+        winner_classes("order-w20-h20-then-size-10", "height"),
+        ["h-20"]
+    );
+    assert_eq!(winner_value("order-w20-h20-then-size-10", "width"), "80px");
+    // 同属性同条数：类名自然序靠后的胜。
+    for (id, property, class) in [
+        (
+            "order-bg-red-500-then-bg-blue-500",
+            "background-color",
+            "bg-red-500",
+        ),
+        (
+            "order-text-red-500-then-text-blue-500",
+            "color",
+            "text-red-500",
+        ),
+        ("order-shadow-sm-then-shadow-lg", "box-shadow", "shadow-sm"),
+        (
+            "order-underline-then-line-through",
+            "text-decoration-line",
+            "underline",
+        ),
+        (
+            "order-text-left-then-text-center",
+            "text-align",
+            "text-left",
+        ),
+    ] {
+        assert_eq!(winner_classes(id, property), [class], "{id}.{property}");
+    }
+    // max-* 组内按宽度降序：都命中时最窄的排在最后。
+    assert_eq!(
+        winner_classes("breakpoint-max-descending-at-700", "padding-top"),
+        ["max-md:p-4"],
+    );
+    assert_eq!(
+        winner_value("breakpoint-max-descending-at-700", "padding-top"),
+        "16px"
+    );
+    assert_eq!(
+        winner_classes("breakpoint-max-descending-at-500", "padding-top"),
+        ["max-sm:p-2"],
+    );
+    // has 的注册顺序在 hover 之后。
+    assert_eq!(
+        winner_classes("has-checked-and-hover", "padding-top"),
+        ["has-[:checked]:p-2"],
+    );
+    // important 先于非重要的声明，与类名顺序无关。
+    assert_eq!(
+        winner_classes("important-does-not-change-order", "padding-top"),
+        ["p-6!"]
+    );
+    // RTL：逻辑属性与物理属性映射到相反的一侧；text-align 保持逻辑值。
+    assert_eq!(
+        winner_classes("value-logical-ps2-pl4-rtl", "padding-right"),
+        ["ps-2"]
+    );
+    assert_eq!(
+        winner_classes("value-logical-ps2-pl4-rtl", "padding-left"),
+        ["pl-4"]
+    );
+    assert_eq!(
+        winner_classes("value-logical-ms4-ml2-rtl", "margin-right"),
+        ["ms-4"]
+    );
+    assert_eq!(
+        winner_classes("value-logical-ms4-ml2-rtl", "margin-left"),
+        ["ml-2"]
+    );
+    assert_eq!(
+        winner_classes("value-logical-text-start-text-left-rtl", "text-align"),
+        ["text-start"],
+    );
+    assert_eq!(
+        winner_value("value-logical-text-start-text-left-rtl", "text-align"),
+        "start"
+    );
+    // style 为 none 时 border-width 的计算值归零。
+    assert_eq!(
+        winner_value("box-border-none-with-border-4", "border-top-width"),
+        "0px"
+    );
+}
+
+#[test]
+fn forced_states_and_unmasked_properties_have_exact_winners() {
+    for (id, class, pseudo) in [
+        ("state-checked", "checked:p-4", "checked"),
+        ("state-indeterminate", "indeterminate:p-4", "indeterminate"),
+    ] {
+        assert_eq!(entry(id)["fixture"], "<div data-probe></div>", "{id}");
+        assert_eq!(
+            entry(id)["state"]["pseudo"]["@probe"],
+            serde_json::json!([pseudo])
+        );
+        for property in [
+            "padding-top",
+            "padding-right",
+            "padding-bottom",
+            "padding-left",
+        ] {
+            assert_eq!(winner_value(id, property), "16px", "{id}.{property}");
+            assert_eq!(winner_classes(id, property), [class], "{id}.{property}");
+        }
+    }
+    for property in [
+        "padding-top",
+        "padding-right",
+        "padding-bottom",
+        "padding-left",
+    ] {
+        assert_eq!(
+            winner_value("state-checked-miss", property),
+            "0px",
+            "{property}"
+        );
+        assert!(
+            winner_classes("state-checked-miss", property).is_empty(),
+            "{property}"
+        );
+    }
+    // :default 只能用真实 radio；opacity 不被 UA 屏蔽。
+    assert_eq!(winner_value("state-default", "opacity"), "0.5");
+    assert_eq!(
+        winner_classes("state-default", "opacity"),
+        ["default:opacity-50"]
+    );
+    assert_eq!(winner_value("state-default-miss", "opacity"), "1");
+    assert!(winner_classes("state-default-miss", "opacity").is_empty());
+}
+
+#[test]
+fn variant_order_entries_isolate_what_they_claim() {
+    // 两个竞争者都命中。
+    for (id, matched, class) in [
+        (
+            "variant-nth-after-data",
+            ["data-[x]:p-2", "nth-[2]:p-4"],
+            "nth-[2]:p-4",
+        ),
+        (
+            "variant-forced-colors-after-print",
+            ["forced-colors:p-4", "print:p-2"],
+            "forced-colors:p-4",
+        ),
+        (
+            "variant-checked-after-peer-checked",
+            ["checked:p-2", "peer-checked:p-4"],
+            "checked:p-2",
+        ),
+    ] {
+        assert_eq!(matched_classes(id, "padding-top"), matched, "{id}");
+        assert_eq!(winner_classes(id, "padding-top"), [class], "{id}");
+    }
+    assert_eq!(
+        entry("variant-forced-colors-after-print")["state"]["media_type"],
+        "print"
+    );
+    // 互斥的媒体特性与方向：只有后一个命中，先后由 class_order 给出。
+    for (id, earlier, later) in [
+        (
+            "variant-pointer-fine-single-state",
+            "pointer-coarse:p-2",
+            "pointer-fine:p-4",
+        ),
+        (
+            "variant-any-pointer-fine-single-state",
+            "any-pointer-coarse:p-2",
+            "any-pointer-fine:p-4",
+        ),
+        ("variant-rtl-single-state", "ltr:p-2", "rtl:p-4"),
+        (
+            "media-motion-reduce-single-state",
+            "motion-safe:p-2",
+            "motion-reduce:p-4",
+        ),
+    ] {
+        assert_eq!(matched_classes(id, "padding-top"), [later], "{id}");
+        assert_eq!(winner_classes(id, "padding-top"), [later], "{id}");
+        assert!(
+            class_order(id, later) > class_order(id, earlier),
+            "{id}: {later} 应排在 {earlier} 之后",
+        );
+    }
+}
+
+#[test]
 fn entries_cover_every_falsification_target() {
     let mut counts: HashMap<&str, usize> = HashMap::new();
     for entry in entries() {
@@ -541,7 +719,7 @@ fn entries_cover_every_falsification_target() {
         ("specificity", 11),
         ("stack", 2),
         ("star", 3),
-        ("state", 22),
+        ("state", 23),
         ("structural", 13),
         ("type", 46),
         ("value", 76),

@@ -3,14 +3,41 @@
 # commit: 30cfc528020405fb69c28d3904758c3cb0e4fd96
 # version: 4.3.5
 # sha256: 4c9ec493238c2d521765b17d6abaa6062db9385c8609fc2ab1d5a5600e6a17bd
-# note: step 在每个 scope 内从 1 递增，表示该 scope 的判定顺序；anchor 是源码里唯一出现的片段，换行写成 `\n`。
-# columns: step	scope	key	file	line	anchor
-1	variant-mask	bit-per-variant-rank	src/compile.ts	82	variantOrder |= 1n << BigInt(variantOrderMap.get(variant)!)
-1	rule-sort	variant-mask-numeric	src/compile.ts	109	if (aSorting.variants - zSorting.variants !== 0n) {
-2	rule-sort	property-first-difference-asc	src/compile.ts	125	(aSorting.properties.order[offset] ?? Infinity) -
-3	rule-sort	declaration-count-desc	src/compile.ts	128	zSorting.properties.count - aSorting.properties.count ||
-4	rule-sort	candidate-natural-compare	src/compile.ts	130	compare(aSorting.candidate, zSorting.candidate)
-1	property-sort	count-declarations	src/compile.ts	487	count++
-2	property-sort	tw-sort-single-index	src/compile.ts	491	if (node.property === '--tw-sort') {
-3	property-sort	declared-property-index	src/compile.ts	500	let idx = GLOBAL_PROPERTY_ORDER.indexOf(node.property)
-4	property-sort	indices-sorted-asc	src/compile.ts	510	order: Array.from(order).sort((a, z) => a - z),
+# note: 行按 (step, arm) 升序求值；arm 为 0 的行没有 guard；kind 与 exit 的含义见 data/README.md；
+# note: source 是源码里唯一出现的片段，换行写成 `\n`。
+# columns: step	arm	scope	key	kind	guard	result	exit	source	file	line
+1	0	rule-sort	sorting-entries	set	-	let aSorting = nodeSorting.get(a)!\nlet zSorting = nodeSorting.get(z)!	2	let aSorting = nodeSorting.get(a)!\n    let zSorting = nodeSorting.get(z)!	src/compile.ts	105
+2	1	rule-sort	variant-mask-differs	return	aSorting.variants - zSorting.variants !== 0n	Number(aSorting.variants - zSorting.variants)	3	if (aSorting.variants - zSorting.variants !== 0n) {\n      return Number(aSorting.variants - zSorting.variants)\n    }	src/compile.ts	109
+3	0	rule-sort	offset-init	set	-	let offset = 0	4	let offset = 0	src/compile.ts	114
+4	1	rule-sort	offset-loop	loop	offset < aSorting.properties.order.length && offset < zSorting.properties.order.length && aSorting.properties.order[offset] === zSorting.properties.order[offset]	offset += 1	5	while (\n      offset < aSorting.properties.order.length &&\n      offset < zSorting.properties.order.length &&\n      aSorting.properties.order[offset] === zSorting.properties.order[offset]\n    ) {\n      offset += 1\n    }	src/compile.ts	115
+5	0	rule-sort	property-difference	yield	-	(aSorting.properties.order[offset] ?? Infinity) - (zSorting.properties.order[offset] ?? Infinity)	7	return (\n      // Sort by lowest property index first\n      (aSorting.properties.order[offset] ?? Infinity) -\n        (zSorting.properties.order[offset] ?? Infinity) ||	src/compile.ts	123
+6	0	rule-sort	declaration-count	yield	-	zSorting.properties.count - aSorting.properties.count	7	zSorting.properties.count - aSorting.properties.count ||	src/compile.ts	128
+7	0	rule-sort	candidate-compare	yield	-	compare(aSorting.candidate, zSorting.candidate)	-	compare(aSorting.candidate, zSorting.candidate)	src/compile.ts	130
+1	1	property-sort	queue-loop	loop	q.length > 0	let node = q.shift()!	12	while (q.length > 0) {\n    // SAFETY: At this point it is safe to use TypeScript's non-null assertion\n    // operator because we guarded against `q.length > 0` above.\n    let node = q.shift()!	src/compile.ts	479
+2	1	property-sort	declaration	next	node.kind === 'declaration'	-	3	if (node.kind === 'declaration') {\n      // Empty strings should still be counted, e.g.: `--tw-foo:;` is valid\n      if (node.value === undefined) continue	src/compile.ts	483
+2	2	property-sort	not-declaration	next	else	-	11	if (node.kind === 'declaration') {\n      // Empty strings should still be counted, e.g.: `--tw-foo:;` is valid\n      if (node.value === undefined) continue	src/compile.ts	483
+3	1	property-sort	empty-value	continue	node.value === undefined	-	back	if (node.value === undefined) continue	src/compile.ts	485
+4	0	property-sort	count	set	-	count++	5	count++	src/compile.ts	487
+5	1	property-sort	seen-tw-sort	continue	seenTwSort	-	back	if (seenTwSort) continue	src/compile.ts	489
+6	1	property-sort	tw-sort-property	next	node.property === '--tw-sort'	-	7	if (node.property === '--tw-sort') {	src/compile.ts	491
+6	2	property-sort	not-tw-sort-property	next	else	-	9	if (node.property === '--tw-sort') {	src/compile.ts	491
+7	0	property-sort	tw-sort-index	set	-	let idx = GLOBAL_PROPERTY_ORDER.indexOf(node.value ?? '')	8	let idx = GLOBAL_PROPERTY_ORDER.indexOf(node.value ?? '')	src/compile.ts	492
+8	1	property-sort	tw-sort-valid	continue	idx !== -1	order.add(idx)\nseenTwSort = true	back	if (idx !== -1) {\n          order.add(idx)\n          seenTwSort = true\n          continue\n        }	src/compile.ts	493
+8	2	property-sort	tw-sort-invalid	next	else	-	9	if (idx !== -1) {\n          order.add(idx)\n          seenTwSort = true\n          continue\n        }	src/compile.ts	493
+9	0	property-sort	declared-index	set	-	let idx = GLOBAL_PROPERTY_ORDER.indexOf(node.property)	10	let idx = GLOBAL_PROPERTY_ORDER.indexOf(node.property)	src/compile.ts	500
+10	1	property-sort	declared-valid	set	idx !== -1	order.add(idx)	back	if (idx !== -1) order.add(idx)	src/compile.ts	501
+10	2	property-sort	declared-unknown	next	else	-	back	if (idx !== -1) order.add(idx)	src/compile.ts	501
+11	1	property-sort	nested-nodes	set	node.kind === 'rule' || node.kind === 'at-rule'	for (let child of node.nodes) {\nq.push(child)\n}	back	} else if (node.kind === 'rule' || node.kind === 'at-rule') {\n      for (let child of node.nodes) {\n        q.push(child)\n      }\n    }	src/compile.ts	502
+11	2	property-sort	other-node-kind	next	else	-	back	} else if (node.kind === 'rule' || node.kind === 'at-rule') {\n      for (let child of node.nodes) {\n        q.push(child)\n      }\n    }	src/compile.ts	502
+12	0	property-sort	sorted-result	return	-	order: Array.from(order).sort((a, z) => a - z),\ncount	-	return {\n    order: Array.from(order).sort((a, z) => a - z),\n    count,\n  }	src/compile.ts	509
+1	1	variant-mask	variant-order-map	set	matches.size > 1	designSystem.getVariantOrder()	2	let variantOrderMap = matches.size > 1 ? designSystem.getVariantOrder() : null	src/compile.ts	63
+1	2	variant-mask	no-variant-order-map	set	else	null	2	let variantOrderMap = matches.size > 1 ? designSystem.getVariantOrder() : null	src/compile.ts	63
+2	1	variant-mask	matches-loop	loop	for (let [rawCandidate, candidates] of matches)	-	8	for (let [rawCandidate, candidates] of matches) {	src/compile.ts	66
+3	1	variant-mask	candidates-loop	loop	for (let candidate of candidates)	-	2	for (let candidate of candidates) {	src/compile.ts	69
+4	1	variant-mask	skip-empty-rules	continue	rules.length === 0	-	back	if (rules.length === 0) continue	src/compile.ts	71
+5	1	variant-mask	rules-loop	loop	for (let { node, propertySort } of rules)	-	3	for (let { node, propertySort } of rules) {	src/compile.ts	75
+6	0	variant-mask	variant-order-init	set	-	let variantOrder = 0n	7	let variantOrder = 0n	src/compile.ts	79
+7	1	variant-mask	map-present	next	variantOrderMap !== null	-	8	if (variantOrderMap !== null) {	src/compile.ts	80
+7	2	variant-mask	map-absent	next	else	-	9	if (variantOrderMap !== null) {	src/compile.ts	80
+8	1	variant-mask	variants-loop	loop	for (let variant of candidate.variants)	variantOrder |= 1n << BigInt(variantOrderMap.get(variant)!)	9	for (let variant of candidate.variants) {\n            variantOrder |= 1n << BigInt(variantOrderMap.get(variant)!)\n          }	src/compile.ts	81
+9	0	variant-mask	node-sorting	set	-	nodeSorting.set(node, { properties: propertySort, variants: variantOrder, candidate: rawCandidate, })	5	nodeSorting.set(node, {\n          properties: propertySort,\n          variants: variantOrder,\n          candidate: rawCandidate,\n        })	src/compile.ts	86

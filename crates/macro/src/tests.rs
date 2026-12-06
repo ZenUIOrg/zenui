@@ -813,9 +813,7 @@ fn a_view_with_its_own_scope_prefix_is_rejected_inside_a_scoped_component() {
     )
     .unwrap_err();
     assert!(
-        error
-            .to_string()
-            .contains("takes its scope from the component"),
+        error.to_string().contains("remove the `scope = …` prefix"),
         "{error}"
     );
 }
@@ -947,15 +945,86 @@ fn nested_views_inherit_the_scope_of_the_enclosing_template() {
 }
 
 #[test]
-fn a_nested_view_keeps_an_explicit_scope() {
-    let expanded = expand(quote! {
+fn a_nested_view_with_its_own_scope_is_rejected() {
+    let error = expand(quote! {
         scope = SHEET;
         <view>{|| view! { scope = OTHER; <text /> }}</view>
     })
-    .expect("nested views expand");
+    .unwrap_err();
+    assert!(
+        error.to_string().contains("remove the `scope = …` prefix"),
+        "{error}"
+    );
+}
+
+#[test]
+fn a_view_hidden_in_another_macro_receives_the_enclosing_scope() {
+    let expanded = expand(quote! {
+        scope = SHEET;
+        <view>{|| plan! { view! { <text /> } }}</view>
+    })
+    .expect("a nested view hidden in another macro expands");
+    assert_eq!(
+        expanded.to_string().matches("scope = SHEET ;").count(),
+        1,
+        "{expanded}"
+    );
+}
+
+#[test]
+fn a_css_block_hidden_in_a_template_is_rejected() {
+    let error = expand(quote! {
+        scope = SHEET;
+        <view>{|| plan! { css! { .card { color: red; } } }}</view>
+    })
+    .unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("`css!` must be a statement in a `#[component]` function"),
+        "{error}"
+    );
+}
+
+#[test]
+fn a_view_hidden_in_another_macro_receives_the_component_scope() {
+    let expanded = expand_component(
+        quote! {},
+        quote! {
+            fn Probe() -> MountResult<MountPlan> {
+                css! { .card { color: red; } }
+                plan! { view! { <view class="card" /> } }
+            }
+        },
+    )
+    .expect("a view hidden in another macro expands");
     let tokens = expanded.to_string();
-    assert!(!tokens.contains("scope = SHEET"), "{tokens}");
-    assert_eq!(tokens.matches("scope = OTHER ;").count(), 1, "{tokens}");
+    assert_eq!(
+        tokens.matches("scope = __ZENUI_SCOPE ;").count(),
+        1,
+        "{tokens}"
+    );
+}
+
+#[test]
+fn a_css_block_hidden_in_another_macro_is_rejected() {
+    let error = expand_component(
+        quote! {},
+        quote! {
+            fn Probe() -> MountResult<MountPlan> {
+                css! { .card { color: red; } }
+                discard! { css! { .hidden { color: red; } } }
+                view! { <view class="card" /> }
+            }
+        },
+    )
+    .unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("`css!` must be a statement in a `#[component]` function"),
+        "{error}"
+    );
 }
 
 #[test]

@@ -32,8 +32,6 @@ const HAS_IMAGE = '<div data-probe><img></div>'
 const HAS_NEXT = '<div data-probe></div><p></p>'
 const HAS_SIBLING = '<div data-probe></div><p></p><p></p>'
 const FOCUS_WITHIN = '<div data-probe><button></button></div>'
-const CHECKED = '<input type="checkbox" checked data-probe>'
-const INDETERMINATE = '<input type="checkbox" data-probe>'
 const DISABLED = '<button disabled data-probe></button>'
 const ENABLED = '<button data-probe></button>'
 const READ_ONLY = '<input readonly data-probe>'
@@ -87,7 +85,6 @@ const LAST = '<div><i></i><div data-probe></div></div>'
 const MIDDLE = '<div><i></i><div data-probe></div><i></i></div>'
 const SECOND_DIV = '<div><div></div><div data-probe></div><div></div></div>'
 const OPTIONAL = '<input data-probe>'
-const UNCHECKED = '<input type="checkbox" data-probe>'
 const GROUP_DISABLED = '<div class="group"><button disabled></button><div data-probe></div></div>'
 const GROUP_NAMED = '<div class="group/sidebar"><div data-probe></div></div>'
 const GROUP_ACTIVE = '<div class="group is-active"><div data-probe></div></div>'
@@ -108,7 +105,6 @@ const DATA_BARE = '<div data-avatar data-probe></div>'
 const DATA_FOOBAR = '<div data-x="foobar" data-probe></div>'
 const DATA_WORDS = '<div data-x="foo baz" data-probe></div>'
 const DATA_OPEN_CHECKED = '<button aria-checked="true" data-state="open" data-probe></button>'
-const DATA_X_SECOND = '<div data-x><i></i><div data-probe></div></div>'
 const HAS_FOO_CLASS = '<div data-probe><i class="foo"></i></div>'
 const NOT_FOO = '<div class="foo" data-probe></div>'
 const DESCENDANT_P = '<div data-class><p data-probe></p></div>'
@@ -140,7 +136,7 @@ export const SPEC = [
   entry('order-m4-mx2-mt6', 'm-4 → mx-2 → mt-6', ['mt-6', 'mx-2', 'm-4']),
   entry('order-gap4-then-gap-x-2', 'gap 在 column-gap 之前：gap-x-2 覆盖列间距', ['gap-4', 'gap-x-2']),
   entry('order-gap-x-2-gap-y-4-gap-6', 'gap-x-2 gap-y-4 gap-6：列 8、行 16', ['gap-x-2', 'gap-y-4', 'gap-6']),
-  entry('order-w20-h20-then-size-10', 'width/height 在 size 之后：size-10 覆盖两者', ['w-20', 'h-20', 'size-10']),
+  entry('order-w20-h20-then-size-10', 'size 的 --tw-sort: size 不在全局属性顺序表里，按声明的 width/height 排序：size-10 排在 w-20 与 h-20 之前，两者各自胜出', ['w-20', 'h-20', 'size-10']),
   entry('order-size-10-then-w20', 'size-10 w-20：width 由 w-20 胜', ['size-10', 'w-20']),
   entry('order-border-then-border-2', 'border-width 同属性：border-2 按类名自然序靠后', ['border', 'border-2']),
   entry('order-border-2-then-border', 'border-2 border：仍是 border-2 胜', ['border-2', 'border']),
@@ -161,9 +157,9 @@ export const SPEC = [
   // ── 源码顺序键：声明条数与类名自然序 ──
   entry('order-text-lg-then-text-sm', '同属性同条数，类名自然序：text-sm 胜', ['text-lg', 'text-sm']),
   entry('order-text-sm-then-text-lg', 'text-sm text-lg 仍是 text-sm 胜', ['text-sm', 'text-lg']),
-  entry('order-bg-red-500-then-bg-blue-500', '自然序 bg-blue-500 < bg-red-500：blue 胜', ['bg-red-500', 'bg-blue-500']),
+  entry('order-bg-red-500-then-bg-blue-500', '自然序 bg-blue-500 < bg-red-500：red 排在后面胜', ['bg-red-500', 'bg-blue-500']),
   entry('order-bg-blue-500-then-bg-red-500', 'bg-blue-500 bg-red-500：red 胜', ['bg-blue-500', 'bg-red-500']),
-  entry('order-text-red-500-then-text-blue-500', 'color 同属性：blue 胜', ['text-red-500', 'text-blue-500']),
+  entry('order-text-red-500-then-text-blue-500', 'color 同属性：自然序 text-blue-500 < text-red-500，red 胜', ['text-red-500', 'text-blue-500']),
   entry('order-bg-red-500-then-bg-red-500-50', '带修饰符的类名更长，排在后面：bg-red-500/50 胜', ['bg-red-500', 'bg-red-500/50']),
   entry('order-font-bold-then-font-medium', 'font-weight：medium 胜', ['font-bold', 'font-medium']),
   entry('order-z-10-then-z-20', 'z-index 数字按数值比较：z-20 胜', ['z-10', 'z-20']),
@@ -172,7 +168,7 @@ export const SPEC = [
   entry('order-duration-150-then-duration-75', 'duration-150 duration-75：仍是 150 胜', ['duration-150', 'duration-75']),
   entry('order-p-2-then-p-10', 'p-2 p-10：p-10 胜', ['p-2', 'p-10']),
   entry('order-opacity-50-then-opacity-75', 'opacity：75 胜', ['opacity-50', 'opacity-75']),
-  entry('order-shadow-sm-then-shadow-lg', 'box-shadow 同属性：lg 胜', ['shadow-sm', 'shadow-lg']),
+  entry('order-shadow-sm-then-shadow-lg', 'box-shadow 同属性同条数：自然序 shadow-lg < shadow-sm，sm 胜', ['shadow-sm', 'shadow-lg']),
   entry('order-ring-2-then-ring-4', 'ring-2 ring-4：4 胜', ['ring-2', 'ring-4']),
   entry('order-cursor-pointer-then-cursor-not-allowed', 'cursor-not-allowed < cursor-pointer：pointer 胜', ['cursor-pointer', 'cursor-not-allowed']),
   entry('order-block-then-hidden', 'display 同属性：hidden 的类名靠后，display 为 none', ['block', 'hidden']),
@@ -180,8 +176,8 @@ export const SPEC = [
   entry('order-flex-then-inline-flex', 'flex < inline-flex：inline-flex 胜', ['flex', 'inline-flex']),
   entry('order-grid-then-flex', 'flex < grid：grid 胜', ['grid', 'flex']),
   entry('order-flex-then-grid', 'flex grid：grid 胜', ['flex', 'grid']),
-  entry('order-underline-then-line-through', 'text-decoration-line：line-through 胜', ['underline', 'line-through']),
-  entry('order-text-left-then-text-center', 'text-align：center 胜', ['text-left', 'text-center']),
+  entry('order-underline-then-line-through', 'text-decoration-line 同属性：自然序 line-through < underline，underline 胜', ['underline', 'line-through']),
+  entry('order-text-left-then-text-center', 'text-align 同属性：自然序 text-center < text-left，left 胜', ['text-left', 'text-center']),
   entry('order-bg-red-500-then-bg-transparent', 'background-color：transparent 胜', ['bg-red-500', 'bg-transparent']),
   // ── 变体顺序：状态变体与叠加 ──
   entry('variant-focus-after-hover', '同特异性：focus 的变体位置在 hover 之后', ['hover:p-4', 'focus:p-6'], { fixture: ENABLED, pseudo: { '@probe': ['hover', 'focus'] } }),
@@ -197,31 +193,31 @@ export const SPEC = [
   entry('variant-stacked-dark-focus-beats-hover', '{focus, dark} 胜 {hover}', ['hover:p-2', 'dark:focus:p-4'], { fixture: ENABLED, pseudo: { '@probe': ['hover', 'focus'] }, media: dark }),
   entry('variant-stacked-dark-hover-beats-focus', '{hover, dark} 胜 {focus}', ['focus:p-2', 'dark:hover:p-4'], { fixture: ENABLED, pseudo: { '@probe': ['hover', 'focus'] }, media: dark }),
   entry('variant-hover-after-group-hover', 'group 的注册顺序在 hover 之前：hover 胜', ['group-hover:p-4', 'hover:p-2'], { fixture: GROUPED, pseudo: { '.group': ['hover'], '@probe': ['hover'] } }),
-  entry('variant-checked-after-peer-checked', 'peer 的注册顺序在 checked 之前：checked 胜', ['peer-checked:p-4', 'checked:p-2'], { fixture: '<input type="checkbox" class="peer" checked><input type="checkbox" checked data-probe>' }),
+  entry('variant-checked-after-peer-checked', 'peer 的注册顺序在 checked 之前：checked 胜（在中性 div 上强制 :checked）', ['peer-checked:p-4', 'checked:p-2'], { fixture: '<input type="checkbox" class="peer" checked><div data-probe></div>', pseudo: { '@probe': ['checked'] } }),
   entry('variant-peer-after-group', 'peer 在 group 之后', ['group-hover:p-4', 'peer-checked:p-2'], { fixture: '<div class="group"><input type="checkbox" class="peer" checked><div data-probe></div></div>', pseudo: groupHover }),
   entry('variant-group-after-not', 'not 在 group 之前：group 胜', ['not-hover:p-4', 'group-hover:p-2'], { fixture: GROUPED, pseudo: groupHover }),
   entry('variant-has-after-in', 'has 在 in 之后', ['in-hover:p-2', 'has-[:checked]:p-4'], { fixture: ANCESTOR_HAS_CHECKED, pseudo: { '#ancestor': ['hover'] } }),
   entry('variant-data-after-aria', 'data 在 aria 之后', ['aria-checked:p-2', 'data-[state=open]:p-4'], { fixture: DATA_OPEN_CHECKED }),
-  entry('variant-nth-after-data', 'nth 在 data 之后', ['data-[x]:p-2', 'nth-[2]:p-4'], { fixture: DATA_X_SECOND }),
+  entry('variant-nth-after-data', 'nth 在 data 之后', ['data-[x]:p-2', 'nth-[2]:p-4'], { fixture: '<div><i></i><div data-x data-probe></div></div>' }),
   entry('variant-supports-after-nth', 'supports 在 nth 之后', ['nth-[2]:p-2', 'supports-[display:flex]:p-4'], { fixture: SIBLINGS }),
   entry('variant-motion-safe-after-supports', 'motion-safe 在 supports 之后', ['supports-[display:flex]:p-2', 'motion-safe:p-4']),
   entry('variant-contrast-more-after-motion-safe', 'contrast-more 在 motion-safe 之后', ['motion-safe:p-2', 'contrast-more:p-4'], { media: { 'prefers-contrast': 'more' } }),
   entry('variant-breakpoint-after-contrast-more', '断点组在 contrast-more 之后', ['contrast-more:p-2', 'md:p-4'], { media: { 'prefers-contrast': 'more' } }),
   entry('variant-dark-after-breakpoint', 'dark 在断点组之后：dark:p-2 胜 md:p-4', ['md:p-4', 'dark:p-2'], { media: dark }),
   entry('variant-dark-after-landscape', 'dark 在 landscape 之后', ['landscape:p-4', 'dark:p-2'], { media: dark }),
-  entry('variant-rtl-after-ltr', 'rtl 在 ltr 之后', ['ltr:p-2', 'rtl:p-4'], { dir: 'rtl' }),
+  entry('variant-rtl-single-state', 'rtl 文档里只有 rtl 命中；ltr 与 rtl 互斥，先后由注册顺序给出', ['ltr:p-2', 'rtl:p-4'], { dir: 'rtl' }),
   entry('variant-print-after-dark', 'print 在 dark 之后', ['dark:p-2', 'print:p-4'], { mediaType: 'print' }),
-  entry('variant-forced-colors-after-print', 'forced-colors 在 print 之后', ['print:p-2', 'forced-colors:p-4'], { media: { 'forced-colors': 'active' } }),
-  entry('variant-pointer-fine-after-coarse', 'pointer-fine 在 pointer-coarse 之后', ['pointer-coarse:p-2', 'pointer-fine:p-4']),
-  entry('variant-any-pointer-fine-after-coarse', 'any-pointer-fine 在 any-pointer-coarse 之后', ['any-pointer-coarse:p-2', 'any-pointer-fine:p-4']),
+  entry('variant-forced-colors-after-print', 'forced-colors 在 print 之后', ['print:p-2', 'forced-colors:p-4'], { mediaType: 'print', media: { 'forced-colors': 'active' } }),
+  entry('variant-pointer-fine-single-state', 'pointer: fine 时只有 pointer-fine 命中；两个媒体特性互斥，先后由注册顺序给出', ['pointer-coarse:p-2', 'pointer-fine:p-4']),
+  entry('variant-any-pointer-fine-single-state', 'any-pointer: fine 时只有 any-pointer-fine 命中；两个媒体特性互斥，先后由注册顺序给出', ['any-pointer-coarse:p-2', 'any-pointer-fine:p-4']),
 
   // ── 变体顺序：断点与容器 ──
   entry('breakpoint-sm-md-lg-at-1024', '断点组内按宽度升序：lg 胜', ['sm:p-2', 'md:p-4', 'lg:p-6']),
   entry('breakpoint-sm-md-lg-at-800', '800px：md 与 lg 命中，md 胜', ['sm:p-2', 'md:p-4', 'lg:p-6'], { width: 800 }),
   entry('breakpoint-sm-md-lg-at-700', '700px：只有 sm 命中', ['sm:p-2', 'md:p-4', 'lg:p-6'], { width: 700 }),
   entry('breakpoint-sm-md-lg-at-500', '500px：都不命中', ['sm:p-2', 'md:p-4', 'lg:p-6'], { width: 500 }),
-  entry('breakpoint-max-descending-at-700', 'max-* 组内按宽度降序：max-lg 胜', ['max-sm:p-2', 'max-md:p-4', 'max-lg:p-6'], { width: 700 }),
-  entry('breakpoint-max-descending-at-500', '500px：三个都命中，max-lg 胜', ['max-sm:p-2', 'max-md:p-4', 'max-lg:p-6'], { width: 500 }),
+  entry('breakpoint-max-descending-at-700', '700px：max-md 与 max-lg 命中，按宽度降序 max-lg 在前，max-md 胜', ['max-sm:p-2', 'max-md:p-4', 'max-lg:p-6'], { width: 700 }),
+  entry('breakpoint-max-descending-at-500', '500px：三个都命中，按宽度降序 max-lg → max-md → max-sm，max-sm 胜', ['max-sm:p-2', 'max-md:p-4', 'max-lg:p-6'], { width: 500 }),
   entry('breakpoint-max-group-before-min-group', 'max 组在 min 组之前：min-sm 胜', ['max-lg:p-2', 'min-sm:p-4'], { width: 800 }),
   entry('breakpoint-min-ascending', 'min-* 组内升序：600px 胜', ['min-[500px]:p-2', 'min-[600px]:p-4'], { width: 700 }),
   entry('breakpoint-max-descending-arbitrary', 'max-* 降序：500px 在 600px 之后', ['max-[600px]:p-2', 'max-[500px]:p-4'], { width: 550 }),
@@ -268,7 +264,7 @@ export const SPEC = [
   entry('has-general-sibling', '后序兄弟里有 p', ['has-[~p]:p-4'], { fixture: HAS_SIBLING }),
   entry('has-class', '后代里有 .foo', ['has-[.foo]:p-4'], { fixture: HAS_CLASS }),
   entry('has-not-checked', '后代里的 checkbox 未选中', ['has-[:not(:checked)]:p-4'], { fixture: HAS_UNCHECKED }),
-  entry('has-checked-and-hover', 'has-[:checked]:p-2 与 hover:p-4 都命中，hover 胜', ['has-[:checked]:p-2', 'hover:p-4'], { fixture: HAS_CHECKED, pseudo: hover }),
+  entry('has-checked-and-hover', 'has-[:checked]:p-2 与 hover:p-4 都命中、特异性相同；has 的注册顺序在 hover 之后，has-[:checked] 胜', ['has-[:checked]:p-2', 'hover:p-4'], { fixture: HAS_CHECKED, pseudo: hover }),
   entry('in-hover', '任意祖先悬停', ['in-hover:p-4'], { fixture: ANCESTOR, pseudo: { '#ancestor': ['hover'] } }),
   entry('in-focus', '任意祖先聚焦', ['in-focus:p-4'], { fixture: ANCESTOR, pseudo: { '#ancestor': ['focus'] } }),
   entry('star-child', '*: 作用于直接子节点', ['*:p-4'], CHILD),
@@ -307,9 +303,9 @@ export const SPEC = [
   entry('structural-last-of-type', '最后一个 div', ['last-of-type:p-4'], { fixture: SIBLINGS }),
   entry('structural-nth-of-type-2', '第二个 div', ['nth-of-type-[2]:p-4'], { fixture: SECOND_DIV }),
   entry('structural-nth-last-of-type-2', '倒数第二个 div', ['nth-last-of-type-[2]:p-4'], { fixture: SECOND_DIV }),
-  entry('state-checked', '选中的 checkbox', ['checked:p-4'], { fixture: CHECKED }),
-  entry('state-checked-miss', '未选中的 checkbox', ['checked:p-4'], { fixture: UNCHECKED }),
-  entry('state-indeterminate', 'indeterminate 的 checkbox', ['indeterminate:p-4'], { fixture: INDETERMINATE, mutate: 'element.indeterminate = true' }),
+  entry('state-checked', '在中性 div 上强制 :checked', ['checked:p-4'], { pseudo: { '@probe': ['checked'] } }),
+  entry('state-checked-miss', '未强制 :checked 的中性 div 不命中', ['checked:p-4']),
+  entry('state-indeterminate', '在中性 div 上强制 :indeterminate', ['indeterminate:p-4'], { pseudo: { '@probe': ['indeterminate'] } }),
   entry('state-disabled', '禁用的 button', ['disabled:p-4'], { fixture: DISABLED }),
   entry('state-enabled', '未禁用的 button', ['enabled:p-4'], { fixture: ENABLED }),
   entry('state-read-only', '只读的 input', ['read-only:p-4'], { fixture: READ_ONLY }),
@@ -324,7 +320,8 @@ export const SPEC = [
   entry('state-empty-miss', '含空白文本的元素不是 empty', ['empty:p-4'], { fixture: NOT_EMPTY }),
   entry('state-open', '打开的 details', ['open:p-4'], { fixture: OPEN }),
   entry('state-open-miss', '关闭的 details', ['open:p-4'], { fixture: CLOSED }),
-  entry('state-default', '默认选中的 radio', ['default:p-4'], { fixture: DEFAULT_RADIO }),
+  entry('state-default', '默认选中的 radio；padding 被 UA 屏蔽，改读 opacity', ['default:opacity-50'], { fixture: DEFAULT_RADIO }),
+  entry('state-default-miss', '未选中的 radio 不命中 :default', ['default:opacity-50'], { fixture: '<input type="radio" data-probe>' }),
   entry('state-focus-within', '后代可聚焦', ['focus-within:p-4'], { fixture: FOCUS_WITHIN, pseudo: { '@probe': ['focus-within'] } }),
   entry('state-target', 'URL 目标', ['target:p-4'], { fixture: LINK, pseudo: { '@probe': ['target'] } }),
   entry('state-visited', '已访问的链接', ['visited:p-4'], { fixture: LINK, pseudo: { '@probe': ['visited'] } }),
@@ -333,7 +330,7 @@ export const SPEC = [
   // ── 媒体、方向与任意变体 ──
   entry('media-motion-safe', '默认不减少动效', ['motion-safe:p-4']),
   entry('media-motion-reduce', '减少动效', ['motion-reduce:p-4'], { media: { 'prefers-reduced-motion': 'reduce' } }),
-  entry('media-motion-reduce-after-safe', '减少动效时 motion-reduce 胜', ['motion-safe:p-2', 'motion-reduce:p-4'], { media: { 'prefers-reduced-motion': 'reduce' } }),
+  entry('media-motion-reduce-single-state', '减少动效时只有 motion-reduce 命中；两个媒体特性互斥，先后由注册顺序给出', ['motion-safe:p-2', 'motion-reduce:p-4'], { media: { 'prefers-reduced-motion': 'reduce' } }),
   entry('media-contrast-more', 'prefers-contrast: more', ['contrast-more:p-4'], { media: { 'prefers-contrast': 'more' } }),
   entry('media-contrast-less', 'prefers-contrast: less', ['contrast-less:p-4'], { media: { 'prefers-contrast': 'less' } }),
   entry('media-forced-colors', 'forced-colors: active', ['forced-colors:p-4'], { media: { 'forced-colors': 'active' } }),
@@ -367,7 +364,7 @@ export const SPEC = [
   entry('important-prefix', '!p-4 旧写法同样接受', ['!p-4', 'p-6']),
   entry('important-beats-variant-specificity', 'p-4! 胜 hover:p-6（重要性先于特异性）', ['hover:p-6', 'p-4!'], { pseudo: hover }),
   entry('important-both-natural-order', '两条 important：仍按自然序 p-6! 胜', ['p-4!', 'p-6!']),
-  entry('important-does-not-change-order', 'p-6! p-4：p-4! 胜', ['p-6!', 'p-4']),
+  entry('important-does-not-change-order', 'p-6! p-4：p-6 带 !important，胜非重要的 p-4', ['p-6!', 'p-4']),
   entry('important-variant', 'hover:p-4! 胜 p-6', ['hover:p-4!', 'p-6'], { pseudo: hover }),
   entry('important-shadow', 'shadow-sm! 胜 shadow-lg', ['shadow-sm!', 'shadow-lg']),
   entry('important-shorthand-vs-longhand', 'px-2! 胜 p-4', ['p-4', 'px-2!']),
@@ -413,11 +410,11 @@ export const SPEC = [
   entry('value-logical-rounded-start', 'rounded-s-lg', ['rounded-s-lg']),
   entry('value-logical-border-start', 'border-s-2', ['border-s-2']),
   entry('value-logical-ps2-pl4-ltr', 'ps-2 pl-4：ltr 下 padding-left 由 pl-4 胜', ['ps-2', 'pl-4']),
-  entry('value-logical-ps2-pl4-rtl', 'ps-2 pl-4：rtl 下两者都映射到 padding-right，pl-4 胜', ['ps-2', 'pl-4'], { dir: 'rtl' }),
-  entry('value-logical-ms4-ml2-rtl', 'ms-4 ml-2：rtl 下 margin-right 由 ml-2 胜', ['ms-4', 'ml-2'], { dir: 'rtl' }),
+  entry('value-logical-ps2-pl4-rtl', 'ps-2 pl-4：rtl 下 ps-2 映射到 padding-right、pl-4 映射到 padding-left，互不覆盖', ['ps-2', 'pl-4'], { dir: 'rtl' }),
+  entry('value-logical-ms4-ml2-rtl', 'ms-4 ml-2：rtl 下 ms-4 映射到 margin-right、ml-2 映射到 margin-left，互不覆盖', ['ms-4', 'ml-2'], { dir: 'rtl' }),
   entry('value-logical-start-left-ltr', 'start-0 left-2：ltr 下 left 由 left-2 胜', ['start-0', 'left-2']),
   entry('value-logical-start-left-rtl', 'start-0 left-2：rtl 下 start 映射到 right', ['start-0', 'left-2'], { dir: 'rtl' }),
-  entry('value-logical-text-start-text-left-rtl', 'text-start text-left：rtl 下两个声明映射到不同的物理对齐', ['text-start', 'text-left'], { dir: 'rtl' }),
+  entry('value-logical-text-start-text-left-rtl', 'text-start text-left：rtl 下 text-start 胜 text-left，计算值保持逻辑值 start', ['text-start', 'text-left'], { dir: 'rtl' }),
   entry('value-opacity-modifier-50', 'bg-red-500/50', ['bg-red-500/50']),
   entry('value-opacity-modifier-arbitrary', 'bg-red-500/[0.31]', ['bg-red-500/[0.31]']),
   entry('value-opacity-modifier-text', 'text-blue-500/75', ['text-blue-500/75']),
@@ -514,7 +511,7 @@ export const SPEC = [
   entry('box-border-box', 'box-border', ['box-border']),
   entry('box-border-none', 'border-none：border-style 为 none', ['border-none']),
   entry('box-border-hidden', 'border-hidden', ['border-hidden']),
-  entry('box-border-none-with-border-4', 'border-none border-4：style 为 none，width 的计算值仍是 4px', ['border-none', 'border-4']),
+  entry('box-border-none-with-border-4', 'border-none border-4：style 为 none，border-width 的计算值按规范归零', ['border-none', 'border-4']),
   entry('box-border-hidden-with-border-4', 'border-hidden border-4', ['border-hidden', 'border-4']),
   entry('box-border-0', 'border-0', ['border-0']),
   entry('box-border-then-none', 'border border-none', ['border', 'border-none']),

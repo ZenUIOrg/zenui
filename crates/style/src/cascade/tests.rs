@@ -138,11 +138,26 @@ fn sheets_carry_their_source_and_hooks() {
 }
 
 #[test]
-fn sheet_refs_compare_by_sheet_content() {
+fn sheet_refs_compare_by_identity_not_by_hook_list() {
     static COPY: Sheet = Sheet::scope(&["card", "row"]);
-    assert_eq!(SheetRef::new(&SCOPE), SheetRef::new(&COPY));
-    assert_ne!(SheetRef::new(&SCOPE), SheetRef::new(&RECIPE));
-    assert_eq!(SheetRef::new(&SCOPE).sheet(), &SCOPE);
+    assert_ne!(SheetRef::new(&SCOPE), SheetRef::new(&COPY));
+    assert_eq!(SheetRef::new(&SCOPE), SheetRef::new(&SCOPE));
+    assert!(std::ptr::eq(SheetRef::new(&SCOPE).sheet(), &SCOPE));
+}
+
+#[test]
+fn distinct_scope_sheets_with_the_same_hooks_stay_two_component_sheets() {
+    static COPY: Sheet = Sheet::scope(&["card", "row"]);
+    let set = StyleSet::intern(
+        ComposeInput::new()
+            .with_scope(&COPY)
+            .with_scope(&SCOPE)
+            .into_parts(),
+    );
+    assert_eq!(
+        set.parts().components(),
+        [SheetRef::new(&COPY), SheetRef::new(&SCOPE)],
+    );
 }
 
 #[test]

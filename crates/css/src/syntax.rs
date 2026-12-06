@@ -126,7 +126,8 @@ impl std::error::Error for SyntaxError {}
 /// 接受的形状是「规则列表」：样式规则是「选择器 + 声明块」，声明块里只有声明；
 /// 条件 at-rule（`@media`、`@container`、`@supports`、`@starting-style`）包含
 /// 规则，`@keyframes` 包含关键帧块，`@property`、`@font-face`、`@page` 包含
-/// 声明。其它 at-rule、声明块里的嵌套规则与注释都被拒绝。
+/// 声明。其它 at-rule 与声明块里的嵌套规则都被拒绝。注释在进入宏之前已被
+/// Rust 的词法器丢弃，不会出现在 token 流里。
 ///
 /// # Errors
 ///
@@ -201,10 +202,7 @@ impl Scanner {
                             at(base, index),
                         ));
                     }
-                    Some(_) => {
-                        reject_comment(tokens, index, base)?;
-                        index += 1;
-                    }
+                    Some(_) => index += 1,
                 }
             }
         }
@@ -238,10 +236,7 @@ impl Scanner {
                         at(base, index),
                     ));
                 }
-                Some(_) => {
-                    reject_comment(tokens, index, base)?;
-                    index += 1;
-                }
+                Some(_) => index += 1,
             }
         }
     }
@@ -278,10 +273,7 @@ impl Scanner {
                             at(base, index),
                         ));
                     }
-                    Some(_) => {
-                        reject_comment(tokens, index, base)?;
-                        index += 1;
-                    }
+                    Some(_) => index += 1,
                 }
             }
         }
@@ -291,7 +283,6 @@ impl Scanner {
     fn declarations(&mut self, tokens: &[Token], base: &[usize]) -> Result<(), SyntaxError> {
         let mut index = 0;
         while index < tokens.len() {
-            reject_comment(tokens, index, base)?;
             if starts_nested_rule(tokens, index) {
                 return Err(SyntaxError::new(
                     "nested rules are not supported inside a declaration block",
@@ -315,10 +306,7 @@ impl Scanner {
                             at(base, index),
                         ));
                     }
-                    _ => {
-                        reject_comment(tokens, index, base)?;
-                        index += 1;
-                    }
+                    _ => index += 1,
                 }
             }
         }
@@ -426,16 +414,6 @@ fn at(base: &[usize], index: usize) -> Vec<usize> {
     let mut path = base.to_vec();
     path.push(index);
     path
-}
-
-fn reject_comment(tokens: &[Token], index: usize, base: &[usize]) -> Result<(), SyntaxError> {
-    if is_punct(tokens, index, '/') && is_punct(tokens, index + 1, '*') {
-        return Err(SyntaxError::new(
-            "comments are not supported in `css!` blocks",
-            at(base, index),
-        ));
-    }
-    Ok(())
 }
 
 #[cfg(test)]
@@ -636,16 +614,6 @@ mod tests {
             "expected a `{ … }` block after the selector"
         );
         assert_eq!(error.path(), [0]);
-    }
-
-    #[test]
-    fn comments_are_rejected() {
-        let error = error(".card { /* note */ color: red; }");
-        assert_eq!(
-            error.message(),
-            "comments are not supported in `css!` blocks"
-        );
-        assert_eq!(error.path(), [2, 0]);
     }
 
     #[test]

@@ -6,8 +6,9 @@
     python -I extract_tables.py --ref <tailwindcss 克隆根> --out <本目录>           # 重新生成
     python -I extract_tables.py --ref <tailwindcss 克隆根> --out <本目录> --check   # 只比对
 
-克隆的 HEAD 必须是钉住的 commit；版本、commit 与源文件 sha256 写进每张表的
-表头。`--check` 在任何字节差异时以非零状态退出，并打印第一处差异所在行。
+源文件通过 `git show <commit>:<path>` 读取钉住 commit 的 blob，工作区的改动不影响
+结果；版本、commit 与源文件 sha256 写进每张表的表头。`--check` 在任何字节差异时
+以非零状态退出，并打印第一处差异所在行。
 """
 
 from __future__ import annotations
@@ -23,64 +24,473 @@ PINNED_COMMIT = "30cfc528020405fb69c28d3904758c3cb0e4fd96"
 VERSION = "4.3.5"
 PKG = "packages/tailwindcss"
 
-# `Variants.compare`、`getVariantOrder`、`getPropertySort` 与两个 compare 工具的
-# 判定键。键名是本仓库给每条规则起的名字；行号由脚本在源码里定位锚点得到，
-# 锚点必须唯一出现，否则提取失败。
-# (scope, key, file, anchor)
-SORT_KEYS: list[tuple[str, str, str, str]] = [
-    ("compare", "identity", "src/variants.ts", "if (a === z) return 0\n    if (a === null) return -1"),
-    ("compare", "null-first", "src/variants.ts", "if (a === null) return -1"),
-    ("compare", "both-arbitrary-by-selector", "src/variants.ts",
-     "if (a.kind === 'arbitrary' && z.kind === 'arbitrary') {"),
-    ("compare", "arbitrary-last", "src/variants.ts", "} else if (a.kind === 'arbitrary') {"),
-    ("compare", "root-order", "src/variants.ts", "let orderedByVariant = aOrder - zOrder"),
-    ("compare", "compound-inner-compare", "src/variants.ts",
-     "let order = this.compare(a.variant, z.variant)"),
-    ("compare", "compound-modifier", "src/variants.ts", "if (a.modifier && z.modifier) {"),
-    ("compare", "group-compare-fn", "src/variants.ts", "let compareFn = this.compareFns.get(aOrder)"),
-    ("compare", "root-name", "src/variants.ts", "if (a.root !== z.root) return a.root < z.root ? -1 : 1"),
-    ("compare", "functional-null-value-first", "src/variants.ts", "if (aValue === null) return -1"),
-    ("compare", "functional-arbitrary-value-last", "src/variants.ts",
-     "if (aValue.kind === 'arbitrary' && zValue.kind !== 'arbitrary') return 1"),
-    ("compare", "functional-value", "src/variants.ts", "return aValue.value < zValue.value ? -1 : 1"),
-    ("variant-rank", "sort-parsed-variants-by-compare", "src/design-system.ts",
-     "variants.sort((a, z) => this.variants.compare(a, z))"),
-    ("variant-rank", "skip-null", "src/design-system.ts", "if (variant === null) {"),
-    ("variant-rank", "new-index-when-compare-nonzero", "src/design-system.ts",
-     "if (prevVariant !== undefined && this.variants.compare(prevVariant, variant) !== 0) {"),
-    ("variant-mask", "bit-per-variant-rank", "src/compile.ts",
-     "variantOrder |= 1n << BigInt(variantOrderMap.get(variant)!)"),
-    ("rule-sort", "variant-mask-numeric", "src/compile.ts",
-     "if (aSorting.variants - zSorting.variants !== 0n) {"),
-    ("rule-sort", "property-first-difference-asc", "src/compile.ts",
-     "(aSorting.properties.order[offset] ?? Infinity) -"),
-    ("rule-sort", "declaration-count-desc", "src/compile.ts",
-     "zSorting.properties.count - aSorting.properties.count ||"),
-    ("rule-sort", "candidate-natural-compare", "src/compile.ts",
-     "compare(aSorting.candidate, zSorting.candidate)"),
-    ("property-sort", "count-declarations", "src/compile.ts", "count++"),
-    ("property-sort", "tw-sort-single-index", "src/compile.ts", "if (node.property === '--tw-sort') {"),
-    ("property-sort", "declared-property-index", "src/compile.ts",
-     "let idx = GLOBAL_PROPERTY_ORDER.indexOf(node.property)"),
-    ("property-sort", "indices-sorted-asc", "src/compile.ts",
-     "order: Array.from(order).sort((a, z) => a - z),"),
-    ("natural-compare", "digit-run-as-number", "src/utils/compare.ts",
-     "if (aCode >= ZERO && aCode <= NINE && zCode >= ZERO && zCode <= NINE) {"),
-    ("natural-compare", "equal-number-lexical-fallback", "src/utils/compare.ts",
-     "if (aNumber < zNumber) return -1"),
-    ("natural-compare", "char-code-difference", "src/utils/compare.ts", "return aCode - zCode"),
-    ("natural-compare", "shorter-first", "src/utils/compare.ts", "return a.length - z.length"),
-    ("breakpoint-compare", "identity", "src/utils/compare-breakpoints.ts", "if (a === z) return 0"),
-    ("breakpoint-compare", "function-name-bucket", "src/utils/compare-breakpoints.ts",
-     "a.slice(0, aIsCssFunction)"),
-    ("breakpoint-compare", "unit-bucket", "src/utils/compare-breakpoints.ts", "a.replace(/[\\d.]+/g, '')"),
-    ("breakpoint-compare", "bucket-name-asc", "src/utils/compare-breakpoints.ts",
-     "(aBucket === zBucket ? 0 : aBucket < zBucket ? -1 : 1) ||"),
-    ("breakpoint-compare", "value-asc-or-desc", "src/utils/compare-breakpoints.ts",
-     "(direction === 'asc' ? parseFloat(a) - parseFloat(z) : parseFloat(z) - parseFloat(a))"),
-    ("breakpoint-compare", "nan-lexical-fallback", "src/utils/compare-breakpoints.ts",
-     "if (Number.isNaN(order)) {"),
-]
+# ── 判定表 ──────────────────────────────────────────────────────────────
+# 每个 scope 是一个完整的判定过程：行按 (step, arm) 升序求值，从第一行开始。
+#
+#   kind    return  函数返回 result
+#           next    不改状态，继续到 exit
+#           set     执行 result（赋值或调用），继续到 exit
+#           continue 执行 result（没有则 `-`），回到最近的前面 loop 行
+#           loop    循环头：guard 是循环条件（for…of 没有条件，记整个循环头），
+#                   result 是循环体或推进表达式；guard 成立就进入下一步（循环体），
+#                   循环体结束后回到本行；不成立就继续到 exit
+#           value   `||` 链的一个操作数，链值被赋值：result 为真时链结束，继续到 exit；
+#                   为假时继续到下一步（链的下一个操作数）
+#           yield   同 value，但链值是函数的返回值
+#   guard   源码里的条件原文；`-` 表示恒成立（此时 arm 为 0，且这一步只有这一行）；
+#           `else` 表示同一步里前面的行都没有命中
+#   result  源码里的表达式原文，多条语句用 `\n` 分隔；`-` 表示没有
+#   exit    这一行不返回时继续的 step；每一步最后一行的 exit 同时是「这一步没有任何
+#           行命中」时继续的 step；`back` 回到最近的前面 loop 行；`-` 表示函数结束
+#   anchor  这一行对应的源码片段，必须在钉住的源码里唯一出现；匹配时空白按连续空白处理
+#
+# 条件里的 && / || 与结果里的 ?? 属于表达式本身，按原文保留；三元表达式拆成两行。
+# 提取器核对每一行的 anchor、guard 与 result，并核对 scope 的区域内每一行含控制流
+# 关键字（if / else / return / continue / while / for / ? / || / &&）的源码行都被
+# 某一行覆盖，所以表不可能漏掉分支。
+
+KINDS = ("return", "next", "set", "continue", "loop", "value", "yield")
+KEYWORDS = re.compile(r"(?<![\w$])(?:if|else|return|continue|while|for)(?![\w$])|[?]|\|\||&&")
+
+
+class DecisionRow:
+    __slots__ = ("scope", "step", "arm", "key", "kind", "guard", "result", "exit", "anchor")
+
+    def __init__(self, scope, step, arm, key, kind, guard, result, exit, anchor):
+        self.scope = scope
+        self.step = step
+        self.arm = arm
+        self.key = key
+        self.kind = kind
+        self.guard = guard
+        self.result = result
+        self.exit = exit
+        self.anchor = anchor
+
+
+class Scope:
+    def __init__(self, name, file, region):
+        self.name = name
+        self.file = file
+        self.region = region
+        self.rows: list[DecisionRow] = []
+        self._step = 0
+        self._arm = 0
+
+    def step(self, key, kind, guard, result, exit, anchor):
+        self._step += 1
+        self._arm = 0 if guard == "-" else 1
+        self.rows.append(DecisionRow(self.name, self._step, self._arm, key, kind, guard, result, str(exit), anchor))
+        return self
+
+    def arm(self, key, kind, guard, result, exit, anchor):
+        if self._arm == 0:
+            raise ExtractError(f"{self.name}: 无条件行 {self.rows[-1].key} 之后不能再加 arm")
+        self._arm += 1
+        self.rows.append(DecisionRow(self.name, self._step, self._arm, key, kind, guard, result, str(exit), anchor))
+        return self
+
+
+def scope_compare() -> Scope:
+    head = "compare(a: Variant | null, z: Variant | null): number {"
+    s = Scope("compare", "src/variants.ts", (head, None))
+    s.step("identity", "return", "a === z", "0", 2, head + " if (a === z) return 0")
+    s.step("a-null", "return", "a === null", "-1", 3, "if (a === null) return -1")
+    s.step("z-null", "return", "z === null", "1", 4, "if (z === null) return 1")
+    s.step("both-arbitrary", "next", "a.kind === 'arbitrary' && z.kind === 'arbitrary'", "-", 5,
+           "if (a.kind === 'arbitrary' && z.kind === 'arbitrary') {")
+    s.arm("a-arbitrary", "return", "a.kind === 'arbitrary'", "1", 6,
+          "} else if (a.kind === 'arbitrary') { return 1")
+    s.arm("z-arbitrary", "return", "z.kind === 'arbitrary'", "-1", 6,
+          "} else if (z.kind === 'arbitrary') { return -1")
+    s.arm("neither-arbitrary", "next", "else", "-", 6,
+          "} else if (z.kind === 'arbitrary') { return -1 }")
+    s.step("arbitrary-selector-less", "return", "a.selector < z.selector", "-1", 6,
+           "return a.selector < z.selector ? -1 : 1")
+    s.arm("arbitrary-selector-greater", "return", "else", "1", 6,
+          "return a.selector < z.selector ? -1 : 1")
+    s.step("root-orders", "set", "-",
+           "let aOrder = this.variants.get(a.root)!.order\n"
+           "let zOrder = this.variants.get(z.root)!.order\n"
+           "let orderedByVariant = aOrder - zOrder", 7,
+           "let aOrder = this.variants.get(a.root)!.order\n"
+           "let zOrder = this.variants.get(z.root)!.order\n"
+           "let orderedByVariant = aOrder - zOrder")
+    s.step("root-order", "return", "orderedByVariant !== 0", "orderedByVariant", 8,
+           "if (orderedByVariant !== 0) return orderedByVariant")
+    s.step("both-compound", "next", "a.kind === 'compound' && z.kind === 'compound'", "-", 9,
+           "if (a.kind === 'compound' && z.kind === 'compound') {")
+    s.arm("not-both-compound", "next", "else", "-", 14,
+          "if (a.kind === 'compound' && z.kind === 'compound') {")
+    s.step("compound-inner-compare", "set", "-", "let order = this.compare(a.variant, z.variant)", 10,
+           "let order = this.compare(a.variant, z.variant)")
+    s.step("compound-inner-order", "return", "order !== 0", "order", 11,
+           "if (order !== 0) return order")
+    s.step("both-modifiers", "next", "a.modifier && z.modifier", "-", 12,
+           "if (a.modifier && z.modifier) {")
+    s.arm("a-modifier", "return", "a.modifier", "1", 13,
+          "} else if (a.modifier) { return 1")
+    s.arm("z-modifier", "return", "z.modifier", "-1", 13,
+          "} else if (z.modifier) { return -1")
+    s.arm("no-modifier", "return", "else", "0", 13,
+          "} else { return 0 }")
+    s.step("modifier-less", "return", "a.modifier.value < z.modifier.value", "-1", 13,
+           "return a.modifier.value < z.modifier.value ? -1 : 1")
+    s.arm("modifier-greater", "return", "else", "1", 13,
+          "return a.modifier.value < z.modifier.value ? -1 : 1")
+    s.step("group-compare-fn-lookup", "set", "-", "let compareFn = this.compareFns.get(aOrder)", 14,
+           "let compareFn = this.compareFns.get(aOrder)")
+    s.step("group-compare-fn", "return", "compareFn !== undefined", "compareFn(a, z)", 15,
+           "if (compareFn !== undefined) return compareFn(a, z)")
+    s.step("root-name-differs", "next", "a.root !== z.root", "-", 16,
+           "if (a.root !== z.root) return a.root < z.root ? -1 : 1")
+    s.arm("root-name-equal", "next", "else", "-", 17,
+          "if (a.root !== z.root) return a.root < z.root ? -1 : 1")
+    s.step("root-name-less", "return", "a.root < z.root", "-1", 17,
+           "if (a.root !== z.root) return a.root < z.root ? -1 : 1")
+    s.arm("root-name-greater", "return", "else", "1", 17,
+          "if (a.root !== z.root) return a.root < z.root ? -1 : 1")
+    s.step("functional-values", "set", "-",
+           "let aValue = (a as Extract<Variant, { kind: 'functional' }>).value\n"
+           "let zValue = (z as Extract<Variant, { kind: 'functional' }>).value", 18,
+           "let aValue = (a as Extract<Variant, { kind: 'functional' }>).value\n"
+           "let zValue = (z as Extract<Variant, { kind: 'functional' }>).value")
+    s.step("a-value-null", "return", "aValue === null", "-1", 19, "if (aValue === null) return -1")
+    s.step("z-value-null", "return", "zValue === null", "1", 20, "if (zValue === null) return 1")
+    s.step("a-arbitrary-value", "return", "aValue.kind === 'arbitrary' && zValue.kind !== 'arbitrary'", "1", 21,
+           "if (aValue.kind === 'arbitrary' && zValue.kind !== 'arbitrary') return 1")
+    s.step("z-arbitrary-value", "return", "aValue.kind !== 'arbitrary' && zValue.kind === 'arbitrary'", "-1", 22,
+           "if (aValue.kind !== 'arbitrary' && zValue.kind === 'arbitrary') return -1")
+    s.step("value-less", "return", "aValue.value < zValue.value", "-1", "-",
+           "return aValue.value < zValue.value ? -1 : 1")
+    s.arm("value-greater", "return", "else", "1", "-",
+          "return aValue.value < zValue.value ? -1 : 1")
+    return s
+
+
+def scope_breakpoint_variants() -> Scope:
+    head = (
+        "function compareBreakpointVariants(\n"
+        "a: Variant,\n"
+        "z: Variant,\n"
+        "direction: 'asc' | 'desc',\n"
+        "lookup: { get(v: Variant): string | null },\n"
+        ") {"
+    )
+    s = Scope("breakpoint-variants", "src/variants.ts", (head, None))
+    s.step("identity", "return", "a === z", "0", 2, head + " if (a === z) return 0")
+    s.step("a-value-null", "return", "aValue === null", "direction === 'asc' ? -1 : 1", 3,
+           "if (aValue === null) return direction === 'asc' ? -1 : 1")
+    s.step("z-value-null", "return", "zValue === null", "direction === 'asc' ? 1 : -1", 4,
+           "if (zValue === null) return direction === 'asc' ? 1 : -1")
+    s.step("breakpoint-compare", "return", "-", "compareBreakpoints(aValue, zValue, direction)", "-",
+           "return compareBreakpoints(aValue, zValue, direction)")
+    return s
+
+
+def scope_breakpoint_compare() -> Scope:
+    s = Scope("breakpoint-compare", "src/utils/compare-breakpoints.ts", ("export function compareBreakpoints(", None))
+    s.step("identity", "return", "a === z", "0", 2, "if (a === z) return 0")
+    s.step("a-bucket-unit", "set", "aIsCssFunction === -1", "a.replace(/[\\d.]+/g, '')", 3,
+           "aIsCssFunction === -1 ? a.replace(/[\\d.]+/g, '') : a.slice(0, aIsCssFunction)")
+    s.arm("a-bucket-function", "set", "else", "a.slice(0, aIsCssFunction)", 3,
+          "aIsCssFunction === -1 ? a.replace(/[\\d.]+/g, '') : a.slice(0, aIsCssFunction)")
+    s.step("z-bucket-unit", "set", "zIsCssFunction === -1", "z.replace(/[\\d.]+/g, '')", 4,
+           "zIsCssFunction === -1 ? z.replace(/[\\d.]+/g, '') : z.slice(0, zIsCssFunction)")
+    s.arm("z-bucket-function", "set", "else", "z.slice(0, zIsCssFunction)", 4,
+          "zIsCssFunction === -1 ? z.replace(/[\\d.]+/g, '') : z.slice(0, zIsCssFunction)")
+    s.step("bucket-equal", "value", "aBucket === zBucket", "0", 6,
+           "(aBucket === zBucket ? 0 : aBucket < zBucket ? -1 : 1) ||")
+    s.arm("bucket-less", "value", "aBucket < zBucket", "-1", 6,
+          "(aBucket === zBucket ? 0 : aBucket < zBucket ? -1 : 1) ||")
+    s.arm("bucket-greater", "value", "else", "1", 6,
+          "(aBucket === zBucket ? 0 : aBucket < zBucket ? -1 : 1) ||")
+    s.step("value-asc", "value", "direction === 'asc'", "parseFloat(a) - parseFloat(z)", 6,
+           "(direction === 'asc' ? parseFloat(a) - parseFloat(z) : parseFloat(z) - parseFloat(a))")
+    s.arm("value-desc", "value", "else", "parseFloat(z) - parseFloat(a)", 6,
+          "(direction === 'asc' ? parseFloat(a) - parseFloat(z) : parseFloat(z) - parseFloat(a))")
+    s.step("nan-order", "next", "Number.isNaN(order)", "-", 7, "if (Number.isNaN(order)) {")
+    s.arm("not-nan", "next", "else", "-", 8, "if (Number.isNaN(order)) {")
+    s.step("nan-lexical-less", "return", "a < z", "-1", 8, "return a < z ? -1 : 1")
+    s.arm("nan-lexical-greater", "return", "else", "1", 8, "return a < z ? -1 : 1")
+    s.step("order", "return", "-", "order", "-", "return order")
+    return s
+
+
+def scope_natural_compare() -> Scope:
+    s = Scope("natural-compare", "src/utils/compare.ts", ("export function compare(a: string, z: string) {", None))
+    s.step("lengths", "set", "-", "let aLen = a.length\nlet zLen = z.length", 2,
+           "let aLen = a.length\nlet zLen = z.length")
+    s.step("min-length-shorter", "set", "aLen < zLen", "aLen", 3, "let minLen = aLen < zLen ? aLen : zLen")
+    s.arm("min-length-longer", "set", "else", "zLen", 3, "let minLen = aLen < zLen ? aLen : zLen")
+    s.step("index-loop", "loop", "i < minLen", "i++", 16, "for (let i = 0; i < minLen; i++) {")
+    s.step("char-codes", "set", "-", "let aCode = a.charCodeAt(i)\nlet zCode = z.charCodeAt(i)", 4,
+           "let aCode = a.charCodeAt(i)\nlet zCode = z.charCodeAt(i)")
+    s.step("both-digit-runs", "next", "aCode >= ZERO && aCode <= NINE && zCode >= ZERO && zCode <= NINE", "-", 5,
+           "if (aCode >= ZERO && aCode <= NINE && zCode >= ZERO && zCode <= NINE) {")
+    s.arm("not-both-digit-runs", "next", "else", "-", 14,
+          "if (aCode >= ZERO && aCode <= NINE && zCode >= ZERO && zCode <= NINE) {")
+    s.step("digit-run-start", "set", "-",
+           "let aStart = i\nlet aEnd = i + 1\nlet zStart = i\nlet zEnd = i + 1\naCode = a.charCodeAt(aEnd)", 6,
+           "let aStart = i\nlet aEnd = i + 1\nlet zStart = i\nlet zEnd = i + 1\naCode = a.charCodeAt(aEnd)")
+    s.step("consume-a", "loop", "aCode >= ZERO && aCode <= NINE", "aCode = a.charCodeAt(++aEnd)", 7,
+           "while (aCode >= ZERO && aCode <= NINE) aCode = a.charCodeAt(++aEnd)")
+    s.step("consume-z-start", "set", "-", "zCode = z.charCodeAt(zEnd)", 8, "zCode = z.charCodeAt(zEnd)")
+    s.step("consume-z", "loop", "zCode >= ZERO && zCode <= NINE", "zCode = z.charCodeAt(++zEnd)", 9,
+           "while (zCode >= ZERO && zCode <= NINE) zCode = z.charCodeAt(++zEnd)")
+    s.step("digit-numbers", "set", "-",
+           "let aNumber = a.slice(aStart, aEnd)\n"
+           "let zNumber = z.slice(zStart, zEnd)\n"
+           "let diff = Number(aNumber) - Number(zNumber)", 10,
+           "let aNumber = a.slice(aStart, aEnd)\n"
+           "let zNumber = z.slice(zStart, zEnd)\n"
+           "let diff = Number(aNumber) - Number(zNumber)")
+    s.step("digit-diff", "return", "diff", "diff", 11, "if (diff) return diff")
+    s.step("equal-number-less", "return", "aNumber < zNumber", "-1", 12, "if (aNumber < zNumber) return -1")
+    s.step("equal-number-greater", "return", "aNumber > zNumber", "1", 13, "if (aNumber > zNumber) return 1")
+    s.step("digit-run-continue", "continue", "-", "-", "back", "continue } if (aCode === zCode) continue")
+    s.step("same-char", "continue", "aCode === zCode", "-", "back", "if (aCode === zCode) continue")
+    s.step("char-code-diff", "return", "-", "aCode - zCode", "-", "return aCode - zCode")
+    s.step("shorter-first", "return", "-", "a.length - z.length", "-", "return a.length - z.length")
+    return s
+
+
+def scope_rule_sort() -> Scope:
+    s = Scope("rule-sort", "src/compile.ts", ("astNodes.sort((a, z) => {", None))
+    s.step("sorting-entries", "set", "-",
+           "let aSorting = nodeSorting.get(a)!\nlet zSorting = nodeSorting.get(z)!", 2,
+           "let aSorting = nodeSorting.get(a)!\nlet zSorting = nodeSorting.get(z)!")
+    s.step("variant-mask-differs", "return", "aSorting.variants - zSorting.variants !== 0n",
+           "Number(aSorting.variants - zSorting.variants)", 3,
+           "if (aSorting.variants - zSorting.variants !== 0n) { return Number(aSorting.variants - zSorting.variants) }")
+    s.step("offset-init", "set", "-", "let offset = 0", 4, "let offset = 0")
+    s.step("offset-loop", "loop",
+           "offset < aSorting.properties.order.length && "
+           "offset < zSorting.properties.order.length && "
+           "aSorting.properties.order[offset] === zSorting.properties.order[offset]",
+           "offset += 1", 5,
+           "while (offset < aSorting.properties.order.length && "
+           "offset < zSorting.properties.order.length && "
+           "aSorting.properties.order[offset] === zSorting.properties.order[offset] ) { offset += 1 }")
+    s.step("property-difference", "yield", "-",
+           "(aSorting.properties.order[offset] ?? Infinity) - (zSorting.properties.order[offset] ?? Infinity)", 7,
+           "return ( (aSorting.properties.order[offset] ?? Infinity) - "
+           "(zSorting.properties.order[offset] ?? Infinity) ||")
+    s.step("declaration-count", "yield", "-", "zSorting.properties.count - aSorting.properties.count", 7,
+           "zSorting.properties.count - aSorting.properties.count ||")
+    s.step("candidate-compare", "yield", "-", "compare(aSorting.candidate, zSorting.candidate)", "-",
+           "compare(aSorting.candidate, zSorting.candidate)")
+    return s
+
+
+def scope_property_sort() -> Scope:
+    s = Scope("property-sort", "src/compile.ts", ("function getPropertySort(nodes: AstNode[]) {", None))
+    s.step("queue-loop", "loop", "q.length > 0", "let node = q.shift()!", 12,
+           "while (q.length > 0) { let node = q.shift()!")
+    s.step("declaration", "next", "node.kind === 'declaration'", "-", 3,
+           "if (node.kind === 'declaration') { if (node.value === undefined) continue")
+    s.arm("not-declaration", "next", "else", "-", 11,
+          "if (node.kind === 'declaration') { if (node.value === undefined) continue")
+    s.step("empty-value", "continue", "node.value === undefined", "-", "back",
+           "if (node.value === undefined) continue")
+    s.step("count", "set", "-", "count++", 5, "count++")
+    s.step("seen-tw-sort", "continue", "seenTwSort", "-", "back", "if (seenTwSort) continue")
+    s.step("tw-sort-property", "next", "node.property === '--tw-sort'", "-", 7, "if (node.property === '--tw-sort') {")
+    s.arm("not-tw-sort-property", "next", "else", "-", 9, "if (node.property === '--tw-sort') {")
+    s.step("tw-sort-index", "set", "-", "let idx = GLOBAL_PROPERTY_ORDER.indexOf(node.value ?? '')", 8,
+           "let idx = GLOBAL_PROPERTY_ORDER.indexOf(node.value ?? '')")
+    s.step("tw-sort-valid", "continue", "idx !== -1", "order.add(idx)\nseenTwSort = true", "back",
+           "if (idx !== -1) { order.add(idx) seenTwSort = true continue }")
+    s.arm("tw-sort-invalid", "next", "else", "-", 9, "if (idx !== -1) { order.add(idx) seenTwSort = true continue }")
+    s.step("declared-index", "set", "-", "let idx = GLOBAL_PROPERTY_ORDER.indexOf(node.property)", 10,
+           "let idx = GLOBAL_PROPERTY_ORDER.indexOf(node.property)")
+    s.step("declared-valid", "set", "idx !== -1", "order.add(idx)", "back", "if (idx !== -1) order.add(idx)")
+    s.arm("declared-unknown", "next", "else", "-", "back", "if (idx !== -1) order.add(idx)")
+    s.step("nested-nodes", "set", "node.kind === 'rule' || node.kind === 'at-rule'",
+           "for (let child of node.nodes) {\nq.push(child)\n}", "back",
+           "} else if (node.kind === 'rule' || node.kind === 'at-rule') { for (let child of node.nodes) { q.push(child) } }")
+    s.arm("other-node-kind", "next", "else", "-", "back",
+          "} else if (node.kind === 'rule' || node.kind === 'at-rule') { for (let child of node.nodes) { q.push(child) } }")
+    s.step("sorted-result", "return", "-", "order: Array.from(order).sort((a, z) => a - z),\ncount", "-",
+           "return { order: Array.from(order).sort((a, z) => a - z), count, }")
+    return s
+
+
+def scope_variant_rank() -> Scope:
+    s = Scope("variant-rank", "src/design-system.ts", ("getVariantOrder() {", None))
+    s.step("cache-hit", "return",
+           "cachedVariantOrder !== null && cachedVariantOrderSize === parsedVariants.size",
+           "cachedVariantOrder", 2,
+           "if (cachedVariantOrder !== null && cachedVariantOrderSize === parsedVariants.size) { return cachedVariantOrder }")
+    s.step("parsed-variants", "set", "-", "let variants = Array.from(parsedVariants.values())", 3,
+           "let variants = Array.from(parsedVariants.values())")
+    s.step("sort-by-compare", "set", "-", "variants.sort((a, z) => this.variants.compare(a, z))", 4,
+           "variants.sort((a, z) => this.variants.compare(a, z))")
+    s.step("order-map", "set", "-", "let order = new Map<Variant, number>()", 5,
+           "let order = new Map<Variant, number>()")
+    s.step("prev-variant-init", "set", "-", "let prevVariant: Variant | undefined = undefined", 6,
+           "let prevVariant: Variant | undefined = undefined")
+    s.step("index-init", "set", "-", "let index: number = 0", 7, "let index: number = 0")
+    s.step("variants-loop", "loop", "for (let variant of variants)", "-", 12, "for (let variant of variants) {")
+    s.step("skip-null", "continue", "variant === null", "-", "back", "if (variant === null) { continue }")
+    s.step("new-index", "set",
+           "prevVariant !== undefined && this.variants.compare(prevVariant, variant) !== 0", "index++", 10,
+           "if (prevVariant !== undefined && this.variants.compare(prevVariant, variant) !== 0) { index++ }")
+    s.step("set-order", "set", "-", "order.set(variant, index)", 11, "order.set(variant, index)")
+    s.step("prev-variant-advance", "set", "-", "prevVariant = variant", "back", "prevVariant = variant")
+    s.step("cache-store", "set", "-",
+           "cachedVariantOrder = order\ncachedVariantOrderSize = parsedVariants.size", 13,
+           "cachedVariantOrder = order\ncachedVariantOrderSize = parsedVariants.size")
+    s.step("return-order", "return", "-", "order", "-", "return order")
+    return s
+
+
+def scope_variant_mask() -> Scope:
+    s = Scope("variant-mask", "src/compile.ts",
+              ("let variantOrderMap = matches.size > 1", "astNodes.push(node)"))
+    s.step("variant-order-map", "set", "matches.size > 1", "designSystem.getVariantOrder()", 2,
+           "let variantOrderMap = matches.size > 1 ? designSystem.getVariantOrder() : null")
+    s.arm("no-variant-order-map", "set", "else", "null", 2,
+          "let variantOrderMap = matches.size > 1 ? designSystem.getVariantOrder() : null")
+    s.step("matches-loop", "loop", "for (let [rawCandidate, candidates] of matches)", "-", 8,
+           "for (let [rawCandidate, candidates] of matches) {")
+    s.step("candidates-loop", "loop", "for (let candidate of candidates)", "-", 2,
+           "for (let candidate of candidates) {")
+    s.step("skip-empty-rules", "continue", "rules.length === 0", "-", "back", "if (rules.length === 0) continue")
+    s.step("rules-loop", "loop", "for (let { node, propertySort } of rules)", "-", 3,
+           "for (let { node, propertySort } of rules) {")
+    s.step("variant-order-init", "set", "-", "let variantOrder = 0n", 7, "let variantOrder = 0n")
+    s.step("map-present", "next", "variantOrderMap !== null", "-", 8, "if (variantOrderMap !== null) {")
+    s.arm("map-absent", "next", "else", "-", 9, "if (variantOrderMap !== null) {")
+    s.step("variants-loop", "loop", "for (let variant of candidate.variants)",
+           "variantOrder |= 1n << BigInt(variantOrderMap.get(variant)!)", 9,
+           "for (let variant of candidate.variants) { variantOrder |= 1n << BigInt(variantOrderMap.get(variant)!) }")
+    s.step("node-sorting", "set", "-",
+           "nodeSorting.set(node, { properties: propertySort, variants: variantOrder, "
+           "candidate: rawCandidate, })", 5,
+           "nodeSorting.set(node, { properties: propertySort, variants: variantOrder, "
+           "candidate: rawCandidate, })")
+    return s
+
+
+def all_scopes() -> list[Scope]:
+    return [
+        scope_compare(),
+        scope_breakpoint_variants(),
+        scope_breakpoint_compare(),
+        scope_natural_compare(),
+        scope_rule_sort(),
+        scope_property_sort(),
+        scope_variant_rank(),
+        scope_variant_mask(),
+    ]
+
+
+def anchor_pattern(anchor: str) -> re.Pattern[str]:
+    """把 anchor 拆成标识符与单个标点拼成正则：之间允许任意空白（含被清空的注释），但不嵌在更长的标识符里。"""
+    parts = []
+    for token in re.findall(r"[\w$]+|[^\w$\s]", anchor):
+        escaped = re.escape(token)
+        if re.match(r"[\w$]", token):
+            escaped = r"(?<![\w$])" + escaped
+        if re.search(r"[\w$]$", token):
+            escaped = escaped + r"(?![\w$])"
+        parts.append(escaped)
+    return re.compile(r"\s*".join(parts))
+
+
+def find_anchor(clean: str, anchor: str, label: str, after: int = 0) -> tuple[int, int]:
+    pattern = anchor_pattern(anchor)
+    matches = list(pattern.finditer(clean, after))
+    if len(matches) != 1:
+        raise ExtractError(f"{label}: 锚点 {anchor!r} 在源码里出现 {len(matches)} 次，应恰好一次")
+    return matches[0].start(), matches[0].end()
+
+
+def region_lines(clean: str, code: str, scope: Scope) -> tuple[int, int]:
+    start_anchor, end_anchor = scope.region
+    start, _ = find_anchor(clean, start_anchor, scope.name)
+    if end_anchor is not None:
+        end, _ = find_anchor(clean, end_anchor, scope.name, start)
+        return line_of(clean, start), line_of(clean, end)
+    opening = re.compile(r"\)\s*(?:=>)?\s*\{").search(code, start)
+    if opening is None:
+        raise ExtractError(f"{scope.name}: 找不到函数体的起始花括号")
+    close = match_bracket(code, opening.end() - 1, "{", "}")
+    return line_of(clean, start), line_of(clean, close)
+
+
+def validate_scope(scope: Scope) -> None:
+    steps: dict[int, list[DecisionRow]] = {}
+    for row in scope.rows:
+        steps.setdefault(row.step, []).append(row)
+    if sorted(steps) != list(range(1, len(steps) + 1)):
+        raise ExtractError(f"{scope.name}: step 必须从 1 起连续")
+    for number, rows in steps.items():
+        arms = [row.arm for row in rows]
+        if arms == [0]:
+            continue
+        if arms != list(range(1, len(rows) + 1)):
+            raise ExtractError(f"{scope.name} 第 {number} 步：arm 必须从 1 起连续")
+        if len(rows) > 1 and rows[-1].guard != "else":
+            raise ExtractError(f"{scope.name} 第 {number} 步：多行的一步必须以 else 结尾")
+        for row in rows[:-1]:
+            if row.guard in ("-", "else"):
+                raise ExtractError(f"{scope.name} 第 {number} 步：只有最后一行可以是 else 或无条件")
+    seen_loop = False
+    keys: set[str] = set()
+    for row in scope.rows:
+        if row.kind not in KINDS:
+            raise ExtractError(f"{scope.name}.{row.key}: 未知的 kind {row.kind!r}")
+        if row.key in keys:
+            raise ExtractError(f"{scope.name}: key {row.key!r} 重复")
+        keys.add(row.key)
+        if row.exit not in ("-", "back") and not 1 <= int(row.exit) <= len(steps):
+            raise ExtractError(f"{scope.name}.{row.key}: exit {row.exit} 不是本 scope 的 step")
+        if row.exit == "back" and not seen_loop:
+            raise ExtractError(f"{scope.name}.{row.key}: back 之前没有 loop 行")
+        if row.kind == "loop":
+            seen_loop = True
+        if row.kind in ("return", "set", "value", "yield") and row.result == "-":
+            raise ExtractError(f"{scope.name}.{row.key}: kind {row.kind} 需要 result")
+        if row.kind == "loop" and row.guard in ("-", "else"):
+            raise ExtractError(f"{scope.name}.{row.key}: loop 需要循环条件")
+
+
+def extract_decisions(sources: dict[str, str]) -> list[list[str]]:
+    rows: list[list[str]] = []
+    for scope in all_scopes():
+        validate_scope(scope)
+        text = sources[scope.file]
+        clean = blank_comments(text)
+        code = blank_strings(clean)
+        claimed: set[int] = set()
+        for row in scope.rows:
+            label = f"{scope.name}.{row.key}"
+            start, end = find_anchor(clean, row.anchor, label)
+            source = text[start:end]
+            normalized = normalize(source)
+            if row.guard not in ("-", "else") and normalize(row.guard) not in normalized:
+                raise ExtractError(f"{label}: guard {row.guard!r} 不在 anchor 里")
+            if row.result != "-":
+                for statement in row.result.split("\n"):
+                    if normalize(statement) not in normalized:
+                        raise ExtractError(f"{label}: result {statement!r} 不在 anchor 里")
+            first = line_of(clean, start)
+            claimed.update(range(first, line_of(clean, end) + 1))
+            rows.append([
+                str(row.step), str(row.arm), scope.name, row.key, row.kind,
+                row.guard, row.result, row.exit, source, scope.file, str(first),
+            ])
+        first_line, last_line = region_lines(clean, code, scope)
+        lines = clean.split("\n")
+        for number in range(first_line, last_line + 1):
+            if KEYWORDS.search(lines[number - 1]) and number not in claimed:
+                raise ExtractError(
+                    f"{scope.name}: 第 {number} 行含控制流关键字却没有任何行覆盖：{lines[number - 1].strip()!r}"
+                )
+    return rows
+
 
 # preflight 里被 ZenUI 采用为 base 原点的声明。依据是 ADR 0075 的 base 原点条款：
 # 每个元素种类 display: block；box-sizing: border-box; margin: 0; padding: 0;
@@ -243,7 +653,7 @@ def extract_property_order(text: str) -> list[list[str]]:
     return rows
 
 
-def extract_variant_order(text: str) -> list[list[str]]:
+def extract_variant_order(text: str, breakpoint_keys: list[str]) -> list[list[str]]:
     clean = blank_comments(text)
     code = blank_strings(clean)
 
@@ -280,29 +690,34 @@ def extract_variant_order(text: str) -> list[list[str]]:
         kind = match.group("kind") or "static"
         theme = "-"
         if head.group(1) is not None:
-            name = head.group(1)
+            names = [head.group(1)]
         else:
             before = clean[: match.start()]
             namespace = re.findall(r"theme\.namespace\('(--[a-z-]+)'\)", before)
             if not namespace:
                 raise ExtractError(f"第 {line_of(clean, match.start())} 行的注册名来自主题但找不到命名空间")
             theme = namespace[-1]
-            name = f"@theme({theme})"
+            # 名字来自主题键的注册按 theme.css 里的键顺序逐个列出。
+            if theme == "--breakpoint":
+                names = breakpoint_keys
+            else:
+                names = [f"@theme({theme})"]
         if inside is not None:
             order = int(inside["order"])
         else:
             order = last_order + 1
         last_order = order
-        rows.append(
-            [
-                str(order),
-                kind,
-                name,
-                str(line_of(clean, match.start())),
-                str(inside["label"]) if inside is not None else "-",
-                theme if inside is None else str(inside["theme"]),
-            ]
-        )
+        for name in names:
+            rows.append(
+                [
+                    str(order),
+                    kind,
+                    name,
+                    str(line_of(clean, match.start())),
+                    str(inside["label"]) if inside is not None else "-",
+                    theme if inside is None else str(inside["theme"]),
+                ]
+            )
 
     for position, kind, match in events:
         if kind == "group":
@@ -352,19 +767,6 @@ def extract_variant_order(text: str) -> list[list[str]]:
             last_order = int(group["order"])
             group = None
         register(match, group)
-    return rows
-
-
-def extract_sort_keys(sources: dict[str, str]) -> list[list[str]]:
-    rows: list[list[str]] = []
-    steps: dict[str, int] = {}
-    for scope, key, file, anchor in SORT_KEYS:
-        text = sources[file]
-        occurrences = [index for index in range(len(text)) if text.startswith(anchor, index)]
-        if len(occurrences) != 1:
-            raise ExtractError(f"{file} 里锚点 {anchor!r} 出现 {len(occurrences)} 次，应恰好一次")
-        steps[scope] = steps.get(scope, 0) + 1
-        rows.append([str(steps[scope]), scope, key, file, str(line_of(text, occurrences[0])), anchor])
     return rows
 
 
@@ -536,10 +938,16 @@ def extract_preflight(text: str) -> list[list[str]]:
 
 def build_tables(ref: Path) -> dict[str, str]:
     def read(relative: str) -> tuple[str, str]:
-        path = ref / PKG / relative
-        if not path.is_file():
-            raise ExtractError(f"缺少源文件 {path}")
-        return path.read_text(encoding="utf-8"), sha256_file(path)
+        # 只读钉住 commit 的 blob：工作区的改动不影响提取结果。
+        spec = f"{PINNED_COMMIT}:{PKG}/{relative}"
+        try:
+            blob = subprocess.run(
+                ["git", "-C", str(ref), "show", spec],
+                check=True, capture_output=True,
+            ).stdout
+        except (OSError, subprocess.CalledProcessError) as error:
+            raise ExtractError(f"无法从克隆读取 {spec}：{error}") from error
+        return blob.decode("utf-8"), hashlib.sha256(blob).hexdigest()
 
     sources: dict[str, str] = {}
     digests: dict[str, str] = {}
@@ -557,6 +965,15 @@ def build_tables(ref: Path) -> dict[str, str]:
     ]:
         sources[relative], digests[relative] = read(relative)
 
+    theme_rows = extract_theme(sources["theme.css"])
+    breakpoint_keys = [
+        row[1][len("--breakpoint-"):]
+        for row in theme_rows
+        if row[0] == "default" and row[1].startswith("--breakpoint-")
+    ]
+    if not breakpoint_keys:
+        raise ExtractError("theme.css 里没有 --breakpoint-* 键")
+
     tables: dict[str, str] = {}
     tables["property-order.tsv"] = render(
         header("property-order", f"{PKG}/src/property-order.ts", digests["src/property-order.ts"],
@@ -567,22 +984,24 @@ def build_tables(ref: Path) -> dict[str, str]:
         header("variant-order", f"{PKG}/src/variants.ts", digests["src/variants.ts"],
                ["order", "kind", "name", "line", "group", "theme"],
                ["order 与 Variants.set/group/nextOrder 的注册顺序一致；group 列是断点与容器组的首个功能变体名；",
-                "theme 列是组内比较函数读取的主题命名空间；@theme(--breakpoint) 表示名字来自主题键。"]),
-        extract_variant_order(sources["src/variants.ts"]),
+                "theme 列是组内比较函数读取的主题命名空间；名字来自主题键的断点变体按 theme.css 的 --breakpoint-* 顺序列出。"]),
+        extract_variant_order(sources["src/variants.ts"], breakpoint_keys),
     )
-    sort_key_tables = {
-        "variant-compare.tsv": ("src/variants.ts", ("compare", "variant-rank")),
+    decision_tables = {
+        "variant-compare.tsv": ("src/variants.ts", ("compare", "breakpoint-variants")),
         "rule-sort.tsv": ("src/compile.ts", ("variant-mask", "rule-sort", "property-sort")),
         "natural-compare.tsv": ("src/utils/compare.ts", ("natural-compare",)),
         "breakpoint-compare.tsv": ("src/utils/compare-breakpoints.ts", ("breakpoint-compare",)),
+        "variant-rank.tsv": ("src/design-system.ts", ("variant-rank",)),
     }
-    sort_rows = extract_sort_keys(sources)
-    for name, (relative, scopes) in sort_key_tables.items():
-        rows = [row for row in sort_rows if row[1] in scopes]
+    decision_rows = extract_decisions(sources)
+    for name, (relative, scopes) in decision_tables.items():
+        rows = [row for row in decision_rows if row[2] in scopes]
         tables[name] = render(
             header(name[:-4], f"{PKG}/{relative}", digests[relative],
-                   ["step", "scope", "key", "file", "line", "anchor"],
-                   ["step 在每个 scope 内从 1 递增，表示该 scope 的判定顺序；anchor 是源码里唯一出现的片段，换行写成 `\\n`。"]),
+                   ["step", "arm", "scope", "key", "kind", "guard", "result", "exit", "source", "file", "line"],
+                   ["行按 (step, arm) 升序求值；arm 为 0 的行没有 guard；kind 与 exit 的含义见 data/README.md；",
+                    "source 是源码里唯一出现的片段，换行写成 `\\n`。"]),
             rows,
         )
     tables["natural-compare-vectors.tsv"] = render(
@@ -601,7 +1020,7 @@ def build_tables(ref: Path) -> dict[str, str]:
     tables["theme.tsv"] = render(
         header("theme", f"{PKG}/theme.css", digests["theme.css"], ["block", "name", "value", "line"],
                ["block 是 @theme 的参数；@keyframes 块不是主题变量，不在表内。"]),
-        extract_theme(sources["theme.css"]),
+        theme_rows,
     )
     tables["preflight.tsv"] = render(
         header("preflight", f"{PKG}/preflight.css", digests["preflight.css"],
@@ -629,18 +1048,6 @@ def main() -> int:
     parser.add_argument("--out", required=True, type=Path, help="表所在目录")
     parser.add_argument("--check", action="store_true", help="只比对，不写文件")
     args = parser.parse_args()
-
-    try:
-        head = subprocess.run(
-            ["git", "-C", str(args.ref), "rev-parse", "HEAD"],
-            check=True, capture_output=True, text=True,
-        ).stdout.strip()
-    except (OSError, subprocess.CalledProcessError) as error:
-        print(f"无法读取克隆的 HEAD：{error}", file=sys.stderr)
-        return 2
-    if head != PINNED_COMMIT:
-        print(f"克隆 HEAD 是 {head}，应为钉住的 {PINNED_COMMIT}", file=sys.stderr)
-        return 2
 
     try:
         tables = build_tables(args.ref)

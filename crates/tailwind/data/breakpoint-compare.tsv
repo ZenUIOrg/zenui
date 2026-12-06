@@ -3,11 +3,21 @@
 # commit: 30cfc528020405fb69c28d3904758c3cb0e4fd96
 # version: 4.3.5
 # sha256: 4419e9084f2338202238bc6ac1adb75754c3c160c4b57c9f58907ba5bbfd5ad6
-# note: step 在每个 scope 内从 1 递增，表示该 scope 的判定顺序；anchor 是源码里唯一出现的片段，换行写成 `\n`。
-# columns: step	scope	key	file	line	anchor
-1	breakpoint-compare	identity	src/utils/compare-breakpoints.ts	2	if (a === z) return 0
-2	breakpoint-compare	function-name-bucket	src/utils/compare-breakpoints.ts	15	a.slice(0, aIsCssFunction)
-3	breakpoint-compare	unit-bucket	src/utils/compare-breakpoints.ts	13	a.replace(/[\d.]+/g, '')
-4	breakpoint-compare	bucket-name-asc	src/utils/compare-breakpoints.ts	26	(aBucket === zBucket ? 0 : aBucket < zBucket ? -1 : 1) ||
-5	breakpoint-compare	value-asc-or-desc	src/utils/compare-breakpoints.ts	28	(direction === 'asc' ? parseFloat(a) - parseFloat(z) : parseFloat(z) - parseFloat(a))
-6	breakpoint-compare	nan-lexical-fallback	src/utils/compare-breakpoints.ts	43	if (Number.isNaN(order)) {
+# note: 行按 (step, arm) 升序求值；arm 为 0 的行没有 guard；kind 与 exit 的含义见 data/README.md；
+# note: source 是源码里唯一出现的片段，换行写成 `\n`。
+# columns: step	arm	scope	key	kind	guard	result	exit	source	file	line
+1	1	breakpoint-compare	identity	return	a === z	0	2	if (a === z) return 0	src/utils/compare-breakpoints.ts	2
+2	1	breakpoint-compare	a-bucket-unit	set	aIsCssFunction === -1	a.replace(/[\d.]+/g, '')	3	aIsCssFunction === -1\n      ? // No CSS function found, bucket by unit instead\n        a.replace(/[\d.]+/g, '')\n      : // CSS function found, bucket by function name\n        a.slice(0, aIsCssFunction)	src/utils/compare-breakpoints.ts	11
+2	2	breakpoint-compare	a-bucket-function	set	else	a.slice(0, aIsCssFunction)	3	aIsCssFunction === -1\n      ? // No CSS function found, bucket by unit instead\n        a.replace(/[\d.]+/g, '')\n      : // CSS function found, bucket by function name\n        a.slice(0, aIsCssFunction)	src/utils/compare-breakpoints.ts	11
+3	1	breakpoint-compare	z-bucket-unit	set	zIsCssFunction === -1	z.replace(/[\d.]+/g, '')	4	zIsCssFunction === -1\n      ? // No CSS function found, bucket by unit\n        z.replace(/[\d.]+/g, '')\n      : // CSS function found, bucket by function name\n        z.slice(0, zIsCssFunction)	src/utils/compare-breakpoints.ts	18
+3	2	breakpoint-compare	z-bucket-function	set	else	z.slice(0, zIsCssFunction)	4	zIsCssFunction === -1\n      ? // No CSS function found, bucket by unit\n        z.replace(/[\d.]+/g, '')\n      : // CSS function found, bucket by function name\n        z.slice(0, zIsCssFunction)	src/utils/compare-breakpoints.ts	18
+4	1	breakpoint-compare	bucket-equal	value	aBucket === zBucket	0	6	(aBucket === zBucket ? 0 : aBucket < zBucket ? -1 : 1) ||	src/utils/compare-breakpoints.ts	26
+4	2	breakpoint-compare	bucket-less	value	aBucket < zBucket	-1	6	(aBucket === zBucket ? 0 : aBucket < zBucket ? -1 : 1) ||	src/utils/compare-breakpoints.ts	26
+4	3	breakpoint-compare	bucket-greater	value	else	1	6	(aBucket === zBucket ? 0 : aBucket < zBucket ? -1 : 1) ||	src/utils/compare-breakpoints.ts	26
+5	1	breakpoint-compare	value-asc	value	direction === 'asc'	parseFloat(a) - parseFloat(z)	6	(direction === 'asc' ? parseFloat(a) - parseFloat(z) : parseFloat(z) - parseFloat(a))	src/utils/compare-breakpoints.ts	28
+5	2	breakpoint-compare	value-desc	value	else	parseFloat(z) - parseFloat(a)	6	(direction === 'asc' ? parseFloat(a) - parseFloat(z) : parseFloat(z) - parseFloat(a))	src/utils/compare-breakpoints.ts	28
+6	1	breakpoint-compare	nan-order	next	Number.isNaN(order)	-	7	if (Number.isNaN(order)) {	src/utils/compare-breakpoints.ts	43
+6	2	breakpoint-compare	not-nan	next	else	-	8	if (Number.isNaN(order)) {	src/utils/compare-breakpoints.ts	43
+7	1	breakpoint-compare	nan-lexical-less	return	a < z	-1	8	return a < z ? -1 : 1	src/utils/compare-breakpoints.ts	44
+7	2	breakpoint-compare	nan-lexical-greater	return	else	1	8	return a < z ? -1 : 1	src/utils/compare-breakpoints.ts	44
+8	0	breakpoint-compare	order	return	-	order	-	return order	src/utils/compare-breakpoints.ts	47
