@@ -5,6 +5,8 @@ date: 2026-12-05
 
 # shadcn ui-sdk 对齐：无样式原语、部件模型与 nova 皮肤
 
+> 样式方案以 [样式引擎-方案](样式引擎-方案.md) 与 ADR [0073](../adr/0073-style-engine-is-a-css-cascade.md)–[0079](../adr/0079-motion-on-computed-values.md) 为准；本页的样式相关描述已按其更新。
+
 ## 目标
 
 - `zenui-ui` 收敛为「无样式行为原语 + 部件」层，即我们自己的 UI SDK；`zenui-shadcn` 提供 shadcn `--base ui-sdk` 的 60 个组件与 nova 皮肤。
@@ -14,7 +16,7 @@ date: 2026-12-05
 ## 非目标
 
 - 不做 chart（recharts 级图表引擎）与 code-block（语法高亮）；两者另立子系统票。
-- 不做通用 CSS/DOM/VDOM 引擎；只做有界的关系条件与封闭 data 键词表。
+- 不做 DOM/VDOM 引擎与浏览器级完整 CSS；样式层是 [样式引擎-方案](样式引擎-方案.md) 描述的 CSS 级联引擎加 Tailwind 前端。
 - 不移植 UI SDK 的可选默认皮肤 `web.css`；不保留 v1 内建样式与兼容层。
 - 不做另外 7 套 style；皮肤是数据，后续换 style 不改组件代码。
 
@@ -43,38 +45,38 @@ root 部件创建显式类型化上下文，部件组件把上下文作为参数
 
 - `PartContext` 收集部件的属性、class 与引用，`apply_to(plan_node)` 合并进调用方渲染的元素。
 - `PartRenderer` 是部件组件接收的渲染入口。
-- 合并规则：部件属性是默认值（调用方同名声明优先）；class 部件在前、调用方在后（同属性同条件后来者胜）；两侧引用绑定到同一个元素；同种事件经 `chain_events` 链式合并，调用方处理器先运行，失败时停止。
+- 合并规则：部件属性是默认值（调用方同名声明优先）；class 部件配方在 components 原点、调用方 class 在 utilities 原点，按原点覆盖（ADR 0074）；两侧引用绑定到同一个元素；同种事件经 `chain_events` 链式合并，调用方处理器先运行，失败时停止。
 - 元素可以绑定多个引用：`ElementPlan.element_refs` 是列表，挂载逐个校验与绑定，卸载逐个解除。
 - 存在性由 root 用 children 或 `Show` 表达；退出动画属于 renderer 的 presence，不在部件上下文里。
 
 ## 皮肤（部分已交付）
 
-- 配方是 class 字面量（编译期校验）+ 类型化变体枚举（镜像 cva）；`ClassList` 让配方与调用方 class 在运行时组合，`StyleList` 在 arena 与快照之间共享同一份列表。
-- 覆盖语义沿用现有规则：同属性同条件后来者胜。这比 tailwind-merge 更强——它无法去重 `cn-*` 配方类。
-- data 属性走独立的 `DataKey` 封闭词表（不进 `AttrKey`），部件经 `view::data_attr` 写入；条件用 `Condition::Attr` 或类型化状态。
-- `parse_class_literal` 要求 `&'static str`：条件值直接借用字面量，声明保持 `Copy`。
+- 配方是 Tailwind 4.3.5 工具类与任意值写成的 components 原点 sheet（`recipe!` 在展开期解析、校验、整体排序）+ 类型化变体枚举（镜像 cva）；`ClassList` 让配方与调用方 class 在运行时组合。
+- 覆盖语义按原点：调用方 class 在 utilities 原点，覆盖配方里同 longhand 的声明；不做"后来者胜"合并（ADR 0074 取代 0066 与 0068 的 class 合并规则）。
+- data 属性是开放命名空间（`data:*`），`DataKey` 封闭词表退役；类型化状态投影成伪类事实与 `data-state` 属性事实，部件不写状态属性（ADR 0076）。
+- 样式条件用 Tailwind 变体或 `css!` 选择器；`Condition` 的 `Layer` 列表、`rank` 与 `parse_class_literal` 的封闭词表退役（ADR 0073）。
 
 ## 引擎能力批次
 
 | 批次 | 能力 | 证据 | 状态 |
 | --- | --- | --- | --- |
 | 1a | owned 样式声明、组件 `class` 属性、`#[optional]` 参数、data 键词表与 self 条件、alpha 修饰、部件/上下文、事件链式合并、多引用绑定 | A01 #725、A02 #726、A03 #727 | 已交付 |
-| 1b | 祖先与兄弟条件（`group-*`、具名 group、`in-*`、`peer-*`） | 35 个具名 group 名、`group-*` 218、`in-*` 17、`peer-*` 14 | A04 #728 |
-| 1c | 后代与子条件（`has-*`、`*:`/`**:`、`focus-within`、`not-*`、`supports-*`）与有界内部选择器语法 | `has-[` 59、`*:` 106、`**:` 36、`&_x`/`&>x` 85、`focus-within` 6、`not-*` 14 | A05 #729 |
-| 1d | keyframes、presence、backdrop blur、`motion-reduce:` | `animate-in/out` 60、fade 54、zoom 48、slide 92、`backdrop-blur` 7、`motion-reduce` 1 | A06 #730 |
-| 1e | 类型化任意值、CSS 变量简写、具名容器查询、`text-balance`/`text-pretty` | 任意值 82、变量简写 31、`text-balance/pretty` 4 | A07 #731 |
-| 1f | class 词表与刻度补齐（shadcn 命名、spacing/size/radius/border 刻度、分数、逻辑边距、负值、`!` 修饰） | 解析器审计：`unknown class token` 423、`unknown spacing step` 114、`unknown border width step` 2 | A12 #746 |
-| 1g | 伪元素与位置伪类（`after`、`before`、`selection`、`file`、`first`/`last`、`nth-*`） | `after` 62、`before` 15、`selection` 2、`file` 7、`first` 7、`last` 9、`nth-*` 1 | A13 #747 |
-| 1h | 语义属性条件与方向变体（`aria-*`、`rtl:`/`ltr:`） | `aria-*` 32 个 token、nova 配方 `aria-` 84 次；`rtl` 2、`ltr` 1 | A14 #748 |
-| 1i | data 键补齐与 `data-state` 策略（含 `^=`/`$=` 值匹配） | `unknown data attribute key` 22、类型化状态拒绝 12（11 + 1） | A15 #749 |
-| 1j | 状态变体的属性边界（`cursor`、presence 期间的 `overflow`） | `state variants may only set paint properties` 4 | A16 #750 |
-| 1k | 条件叠加与组合表示（多条件按顺序求值） | `compound class conditions` 332，其中真正叠加 251、括号内冒号误判 81 | A17 #751 |
-| 主题 | 颜色角色、radius 档位、断点、字体 | light 41 / dark 40 个变量 | A08 #732 |
+| 1b | 祖先与兄弟条件（`group-*`、具名 group、`in-*`、`peer-*`） | 35 个具名 group 名、`group-*` 218、`in-*` 17、`peer-*` 14 | A04 #728（已关闭）→ 样式引擎步骤 1 |
+| 1c | 后代与子条件（`has-*`、`*:`/`**:`、`focus-within`、`not-*`、`supports-*`）与有界内部选择器语法 | `has-[` 59、`*:` 106、`**:` 36、`&_x`/`&>x` 85、`focus-within` 6、`not-*` 14 | A05 #729（已关闭）→ 样式引擎步骤 1 |
+| 1d | keyframes、presence、backdrop blur、`motion-reduce:` | `animate-in/out` 60、fade 54、zoom 48、slide 92、`backdrop-blur` 7、`motion-reduce` 1 | A06 #730（已关闭）→ 步骤 6（keyframes、presence、`motion-reduce:`）与步骤 9（backdrop blur） |
+| 1e | 类型化任意值、CSS 变量简写、具名容器查询、`text-balance`/`text-pretty` | 任意值 82、变量简写 31、`text-balance/pretty` 4 | A07 #731（已关闭）→ 步骤 1（任意值、变量简写、容器查询）与步骤 8（`text-balance`/`text-pretty`） |
+| 1f | class 词表与刻度补齐（shadcn 命名、spacing/size/radius/border 刻度、分数、逻辑边距、负值、`!` 修饰） | 解析器审计：`unknown class token` 423、`unknown spacing step` 114、`unknown border width step` 2 | A12 #746（已关闭）→ 步骤 0 与 1（Tailwind 生成表 + 语料） |
+| 1g | 伪元素与位置伪类（`after`、`before`、`selection`、`file`、`first`/`last`、`nth-*`） | `after` 62、`before` 15、`selection` 2、`file` 7、`first` 7、`last` 9、`nth-*` 1 | A13 #747（已关闭）→ 步骤 2（位置伪类）与步骤 3（伪元素盒） |
+| 1h | 语义属性条件与方向变体（`aria-*`、`rtl:`/`ltr:`） | `aria-*` 32 个 token、nova 配方 `aria-` 84 次；`rtl` 2、`ltr` 1 | A14 #748（已关闭）→ 步骤 1（`aria-*`）与步骤 2（逻辑属性） |
+| 1i | data 键补齐与 `data-state` 策略（含 `^=`/`$=` 值匹配） | `unknown data attribute key` 22、类型化状态拒绝 12（11 + 1） | A15 #749（已关闭）→ 步骤 1（开放 data 命名空间与 `data-state` 投影） |
+| 1j | 状态变体的属性边界（`cursor`、presence 期间的 `overflow`） | `state variants may only set paint properties` 4 | A16 #750（已关闭）→ 步骤 2（任何条件可设任何属性） |
+| 1k | 条件叠加与组合表示（多条件按顺序求值） | `compound class conditions` 332，其中真正叠加 251、括号内冒号误判 81 | A17 #751（已交付；rank 规则在步骤 1 退役） |
+| 主题 | 颜色角色、radius 档位、断点、字体 | light 41 / dark 40 个变量 | A08 #732（已交付；高对比度取值表由 ADR 0073 的 forced-colors 取代） |
 | 图标 | lucide 覆盖 | 62 组件用到 17 个名字 | A09 #733 |
 | 行为 | kernel 与 foundation job 对齐 | UI SDK 语义清单 | A10 #734 |
 | 验收 | APG pattern 校验与 framework-free mount | UI SDK `testing/` | A11 #735 |
 
-解析器审计方法：把 60 个组件的 `className`/`cn`/`cva` 字面量、它们引用的 `cn-*` 规则与自己的 nova `@apply` 全部抽出并去重（1559 个唯一 class token，排除 `cn-*` 配方名、图标名与 CSS 变量名），用真实 `parse_class_literal` 逐条解析，1352 个无法解析的 token 按诊断分类。
+解析器审计方法（历史）：把 60 个组件的 `className`/`cn`/`cva` 字面量、它们引用的 `cn-*` 规则与自己的 nova `@apply` 全部抽出并去重（1559 个唯一 class token，排除 `cn-*` 配方名、图标名与 CSS 变量名），用真实 `parse_class_literal` 逐条解析，1352 个无法解析的 token 按诊断分类。这些 token 现在是样式引擎的 Tailwind 特性需求，由 [样式引擎-方案](样式引擎-方案.md) 的落地步骤吸收。
 
 ## 组件矩阵
 
