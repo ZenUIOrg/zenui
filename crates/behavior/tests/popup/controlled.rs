@@ -2,8 +2,8 @@
 
 use zenui_behavior::kernel::ChangeReason;
 use zenui_behavior::popup::{
-    DismissReason, FocusRestore, PopupConfig, PopupEvent, PopupId, PopupOwnership, PopupPhase,
-    PopupStack, PopupUpdate,
+    FocusRestore, PopupConfig, PopupEvent, PopupId, PopupOwnership, PopupPhase, PopupStack,
+    PopupUpdate,
 };
 
 use crate::support::{
@@ -49,7 +49,7 @@ fn a_user_dismissal_proposes_and_keeps_the_entry_open() {
     assert!(escape.commands().is_empty());
     assert_eq!(
         escape.changes(),
-        &[dismiss_requested(id, DismissReason::Escape)]
+        &[dismiss_requested(id, ChangeReason::EscapeKey)]
     );
     assert_phase(&stack, id, PopupPhase::Open);
 
@@ -64,7 +64,7 @@ fn a_user_dismissal_proposes_and_keeps_the_entry_open() {
             focus_command("trigger")
         ]
     );
-    assert_eq!(committed.changes(), &[closed(id, DismissReason::Escape)]);
+    assert_eq!(committed.changes(), &[closed(id, ChangeReason::EscapeKey)]);
     assert_phase(&stack, id, PopupPhase::Closed);
 }
 
@@ -81,8 +81,8 @@ fn outside_press_proposes_each_entry_and_the_parent_closes_them() {
     assert_eq!(
         proposal.changes(),
         &[
-            dismiss_requested(upper, DismissReason::OutsidePress),
-            dismiss_requested(lower, DismissReason::OutsidePress),
+            dismiss_requested(upper, ChangeReason::OutsidePress),
+            dismiss_requested(lower, ChangeReason::OutsidePress),
         ]
     );
     assert_phase(&stack, upper, PopupPhase::Open);
@@ -90,12 +90,12 @@ fn outside_press_proposes_each_entry_and_the_parent_closes_them() {
     let upper_closed = set_open(&mut stack, upper, false);
     assert_eq!(
         upper_closed.changes(),
-        &[closed(upper, DismissReason::OutsidePress)]
+        &[closed(upper, ChangeReason::OutsidePress)]
     );
     let lower_closed = set_open(&mut stack, lower, false);
     assert_eq!(
         lower_closed.changes(),
-        &[closed(lower, DismissReason::OutsidePress)]
+        &[closed(lower, ChangeReason::OutsidePress)]
     );
     assert_eq!(stack.open_ids().count(), 0);
 }
@@ -106,7 +106,7 @@ fn set_open_false_without_a_proposal_reports_explicit() {
     let id = register(&mut stack, controlled("panel"));
     set_open(&mut stack, id, true);
     let update = set_open(&mut stack, id, false);
-    assert_eq!(update.changes(), &[closed(id, DismissReason::Explicit)]);
+    assert_eq!(update.changes(), &[closed(id, ChangeReason::Imperative)]);
 }
 
 #[test]
@@ -121,7 +121,7 @@ fn set_open_true_cancels_a_pending_proposal() {
     let close = set_open(&mut stack, id, false);
     assert_eq!(
         close.changes(),
-        &[closed(id, DismissReason::Explicit)],
+        &[closed(id, ChangeReason::Imperative)],
         "the cancelled proposal cannot become the close reason"
     );
 }
@@ -135,22 +135,22 @@ fn a_stronger_proposal_upgrades_and_a_weaker_one_is_ignored() {
     let outside = stack.apply(PopupEvent::OutsidePress { hit: None });
     assert_eq!(
         outside.changes(),
-        &[dismiss_requested(id, DismissReason::OutsidePress)]
+        &[dismiss_requested(id, ChangeReason::OutsidePress)]
     );
     let escape = stack.apply(PopupEvent::Escape);
     assert_eq!(
         escape.changes(),
-        &[dismiss_requested(id, DismissReason::Escape)]
+        &[dismiss_requested(id, ChangeReason::EscapeKey)]
     );
     let focus = stack.apply(PopupEvent::FocusChanged { to: None });
     assert!(focus.is_empty());
 
     let close = set_open(&mut stack, id, false);
-    assert_eq!(close.changes(), &[closed(id, DismissReason::Escape)]);
+    assert_eq!(close.changes(), &[closed(id, ChangeReason::EscapeKey)]);
 }
 
 fn assert_forced(
-    reason: DismissReason,
+    reason: ChangeReason,
     apply: impl FnOnce(&mut PopupStack<TestTarget>, PopupId) -> PopupUpdate<TestTarget>,
 ) {
     let mut stack = stack();
@@ -159,7 +159,7 @@ fn assert_forced(
     let update = apply(&mut stack, id);
     assert_eq!(
         update.commands(),
-        &[close_command("panel", ChangeReason::from(reason))],
+        &[close_command("panel", reason)],
         "{reason:?} must close a controlled entry"
     );
     assert_eq!(update.changes(), &[closed(id, reason)]);
@@ -167,20 +167,48 @@ fn assert_forced(
 }
 
 #[test]
+fn a_controlled_proposal_reports_the_submitted_reason_not_the_internal_class() {
+    let mut stack = stack();
+    let id = register(&mut stack, controlled("panel"));
+    set_open(&mut stack, id, true);
+
+    // 内部类别是 `Explicit`（没有更强的提案），但公开原因必须是提交进来的
+    // `ClosePress`：收敛机制不能改写公开的关闭原因。
+    let proposed = stack.apply(PopupEvent::RequestClose {
+        id,
+        reason: ChangeReason::ClosePress,
+    });
+    assert!(proposed.commands().is_empty());
+    assert_eq!(
+        proposed.changes(),
+        &[dismiss_requested(id, ChangeReason::ClosePress)]
+    );
+    assert_phase(&stack, id, PopupPhase::Open);
+
+    // 父级同步最终值时沿用提出它的那次输入的原因。
+    let committed = set_open(&mut stack, id, false);
+    assert_eq!(
+        committed.commands(),
+        &[close_command("panel", ChangeReason::ClosePress)]
+    );
+    assert_eq!(committed.changes(), &[closed(id, ChangeReason::ClosePress)]);
+}
+
+#[test]
 fn lifecycle_causes_force_a_controlled_close() {
-    assert_forced(DismissReason::AnchorHidden, |stack, id| {
+    assert_forced(ChangeReason::AnchorHidden, |stack, id| {
         stack.apply(PopupEvent::AnchorVisibility { id, visible: false })
     });
-    assert_forced(DismissReason::AnchorLost, |stack, id| {
+    assert_forced(ChangeReason::AnchorLost, |stack, id| {
         stack.apply(PopupEvent::AnchorLost { id })
     });
-    assert_forced(DismissReason::TriggerUnmounted, |stack, id| {
+    assert_forced(ChangeReason::TriggerUnmounted, |stack, id| {
         stack.apply(PopupEvent::TriggerUnmounted { id })
     });
-    assert_forced(DismissReason::WindowHidden, |stack, _id| {
+    assert_forced(ChangeReason::WindowHidden, |stack, _id| {
         stack.apply(PopupEvent::WindowHidden)
     });
-    assert_forced(DismissReason::WindowClosed, |stack, _id| {
+    assert_forced(ChangeReason::WindowClosed, |stack, _id| {
         stack.apply(PopupEvent::WindowClosed)
     });
 }

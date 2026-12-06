@@ -3,7 +3,6 @@
 use std::time::Duration;
 use zenui_behavior::kernel::ChangeReason;
 
-use zenui_behavior::popup::DismissReason;
 use zenui_behavior::toast::{ToastConfig, ToastPhase, ToastQueueConfig};
 
 use crate::support::{Harness, close_command, open};
@@ -83,7 +82,7 @@ fn closing_a_visible_toast_promotes_the_oldest_pending() {
     );
     assert_eq!(toast.closed().len(), 1);
     assert_eq!(toast.closed()[0].id(), a);
-    assert_eq!(toast.closed()[0].reason(), DismissReason::Explicit);
+    assert_eq!(toast.closed()[0].reason(), ChangeReason::Imperative);
 
     let visible = toast.visible();
     assert_eq!(visible.len(), 2, "the promoted toast refills the slot");
@@ -111,7 +110,7 @@ fn expiry_promotes_the_next_pending_toast() {
         ],
         "expiry closes and promotes in one escalation"
     );
-    assert_eq!(toast.closed()[0].reason(), DismissReason::Timeout);
+    assert_eq!(toast.closed()[0].reason(), ChangeReason::Timeout);
     assert_eq!(toast.state().visible_len(), 1);
     assert_eq!(
         toast.state().target(toast.visible()[0]),
@@ -163,7 +162,7 @@ fn explicit_close_cancels_the_timer_and_records_the_reason() {
         closed.commands(),
         &[close_command("close", ChangeReason::Imperative)]
     );
-    assert_eq!(toast.closed()[0].reason(), DismissReason::Explicit);
+    assert_eq!(toast.closed()[0].reason(), ChangeReason::Imperative);
     assert_eq!(toast.timer_count(), 0);
     assert!(toast.state().is_empty());
 
@@ -197,7 +196,7 @@ fn a_new_toast_after_a_close_starts_a_fresh_timer() {
     assert_eq!(toast.poll().fired(), 0);
     toast.advance(1);
     assert_eq!(toast.poll().fired(), 1);
-    assert_eq!(toast.closed()[0].reason(), DismissReason::Timeout);
+    assert_eq!(toast.closed()[0].reason(), ChangeReason::Timeout);
 }
 
 #[test]

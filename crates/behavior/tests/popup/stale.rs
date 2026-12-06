@@ -209,9 +209,6 @@ fn stale_hits_are_treated_as_page_presses() {
     });
     assert_eq!(
         outside.changes(),
-        &[crate::support::closed(
-            live,
-            zenui_behavior::popup::DismissReason::OutsidePress
-        )]
+        &[crate::support::closed(live, ChangeReason::OutsidePress)]
     );
 }

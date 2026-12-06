@@ -1,7 +1,7 @@
 //! 嵌套 overlay 栈：打开顺序、父子约束、级联关闭与模态查询。
 
 use zenui_behavior::kernel::ChangeReason;
-use zenui_behavior::popup::{DismissReason, FocusRestore, PopupEvent, PopupPhase};
+use zenui_behavior::popup::{FocusRestore, PopupEvent, PopupPhase};
 
 use crate::support::{
     assert_phase, close_command, closed, focus_command, open_command, opened, panel, register,
@@ -83,15 +83,16 @@ fn closing_a_parent_cascades_to_children_before_the_parent() {
     assert_eq!(
         update.changes(),
         &[
-            closed(child, DismissReason::Explicit),
-            closed(parent, DismissReason::Explicit),
+            // 子项的公开原因与它的 Close 命令一致：父层关闭，不是父项那次输入。
+            closed(child, ChangeReason::ParentClose),
+            closed(parent, ChangeReason::Imperative),
         ]
     );
     assert_eq!(stack.open_ids().count(), 0);
 }
 
 #[test]
-fn a_cascade_reason_propagates_to_children() {
+fn a_cascaded_child_reports_parent_close_not_the_parent_input() {
     let mut stack = stack();
     let parent = register(&mut stack, panel("parent"));
     let child = register(&mut stack, panel("child").with_parent(parent));
@@ -102,8 +103,8 @@ fn a_cascade_reason_propagates_to_children() {
     assert_eq!(
         update.changes(),
         &[
-            closed(child, DismissReason::AnchorLost),
-            closed(parent, DismissReason::AnchorLost),
+            closed(child, ChangeReason::ParentClose),
+            closed(parent, ChangeReason::AnchorLost),
         ]
     );
 }

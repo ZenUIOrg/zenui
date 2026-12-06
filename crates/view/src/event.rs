@@ -376,7 +376,7 @@ impl ExitFinishedEvent {
 /// 路由型输入的来源；指针、键盘、菜单等共享同一套目标校验与错误通道。
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum EventSource {
-    /// 指针输入：鼠标或触摸命中元素后进入事件路由的点击。
+    /// 指针输入：鼠标、触摸或手写笔命中元素后进入事件路由的点击。
     Pointer,
     /// 键盘输入：Enter/Space 节点激活、表单提交与文本编辑派发都以此标记
     /// 来源。

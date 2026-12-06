@@ -16,7 +16,7 @@ use std::rc::Rc;
 use std::sync::LazyLock;
 
 use zenui_behavior::kernel::{
-    BehaviorHost, BehaviorKey, ChangeDetails, ChangeSource, Command, RuntimeClock,
+    BehaviorHost, BehaviorKey, ChangeDetails, ChangeReason, ChangeSource, Command, RuntimeClock,
 };
 use zenui_behavior::pressable::{ActivationKey, Pressable, PressableEvent};
 use zenui_runtime::{
@@ -427,11 +427,13 @@ pub(crate) fn link_node(
     let mut attrs = focusable_attrs();
     attrs.push(named(&label));
     attrs.push(link_role());
-    let activate = Rc::new(move |_source: Option<ChangeSource>| on_click.call());
+    let activate =
+        Rc::new(move |_source: Option<ChangeSource>, _reason: ChangeReason| on_click.call());
     mount_action_element(
         target,
         &options.base(),
         activate,
+        ChangeReason::Press,
         "text",
         link_styles(),
         vec![link_text_style(color)],
@@ -511,7 +513,7 @@ type ActionSlot = Rc<RefCell<PressableAdapter>>;
 struct PressableAdapter {
     host: BehaviorHost<Command<ElementRef>, RuntimeClock>,
     key: BehaviorKey<Pressable<ElementRef>>,
-    activate: Rc<dyn Fn(Option<ChangeSource>)>,
+    activate: Rc<dyn Fn(Option<ChangeSource>, ChangeReason)>,
     disabled: Memo<bool>,
 }
 
@@ -533,7 +535,8 @@ impl PressableAdapter {
         let commands = self.host.dispatch(&self.key, event).into_commands();
         for command in commands {
             match command {
-                Command::Activate { .. } => (self.activate)(source),
+                // 激活的原因来自行为命令，不在适配器里重新合成。
+                Command::Activate { reason, .. } => (self.activate)(source, reason),
                 other => {
                     // 焦点与指针捕获落到元素能力；其余命令当前没有平台
                     // 中立能力，显式忽略而不是静默改变业务状态。
@@ -634,14 +637,15 @@ fn blur_handler(slot: ActionSlot) -> impl FnMut(&mut zenui_view::BlurEvent) + 's
 /// 属性读同一份值，加载因此自然复用禁用语义。
 fn mount_adapter(
     base: &BaseOptions,
-    activate: Rc<dyn Fn(Option<ChangeSource>)>,
+    activate: Rc<dyn Fn(Option<ChangeSource>, ChangeReason)>,
+    reason: ChangeReason,
     target: ElementRef,
 ) -> MountResult<(ElementRef, ActionSlot, Memo<bool>)> {
     let mut cx = mount_cx()?;
     let clock = cx.clock()?;
     let mut host = BehaviorHost::mount(&mut cx, clock)?;
     let key = host
-        .start(Pressable::new(target))
+        .start(Pressable::new(target).activation_reason(reason))
         .map_err(|_| MountError::Setup("pressable behavior host is stopped or exhausted"))?;
     let disabled = {
         let disabled = base.disabled.clone();
@@ -670,7 +674,8 @@ fn mount_adapter(
 pub(crate) fn mount_action_element(
     target: ElementRef,
     base: &BaseOptions,
-    activate: Rc<dyn Fn(Option<ChangeSource>)>,
+    activate: Rc<dyn Fn(Option<ChangeSource>, ChangeReason)>,
+    reason: ChangeReason,
     tag: &'static str,
     class_styles: &'static [StyleDeclaration],
     inline_styles: Vec<InlineStyle>,
@@ -678,7 +683,7 @@ pub(crate) fn mount_action_element(
     children: Vec<PlanNode>,
     key_hook: Option<ActionKeyHook>,
 ) -> MountResult<PlanNode> {
-    let (target, slot, disabled) = mount_adapter(base, activate, target)?;
+    let (target, slot, disabled) = mount_adapter(base, activate, reason, target)?;
     let mut attrs = extra_attrs;
     attrs.push(keyed_attr(
         "disabled",

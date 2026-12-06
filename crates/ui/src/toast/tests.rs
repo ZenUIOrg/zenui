@@ -6,7 +6,7 @@ use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 use std::time::Duration;
 
-use zenui_behavior::popup::DismissReason;
+use zenui_behavior::kernel::ChangeReason;
 use zenui_behavior::toast::{ToastId, ToastPriority};
 use zenui_macro::view;
 use zenui_presentation::SnapshotAttr;
@@ -238,7 +238,7 @@ fn a_timeout_closes_the_toast_at_the_injected_deadline() {
     assert_eq!(overlay_open(&fixture.runtime), Some(false));
     let closed = fixture.queue.take_closed();
     assert_eq!(closed.len(), 1);
-    assert_eq!(closed[0].reason(), DismissReason::Timeout);
+    assert_eq!(closed[0].reason(), ChangeReason::Timeout);
 }
 
 #[test]
@@ -291,7 +291,7 @@ fn a_stronger_toast_evicts_the_weakest_visible_one() {
     assert!(!presenting.contains(&String::from("Low")));
     let closed = fixture.queue.take_closed();
     assert_eq!(closed.len(), 1);
-    assert_eq!(closed[0].reason(), DismissReason::Overflow);
+    assert_eq!(closed[0].reason(), ChangeReason::Overflow);
 }
 
 #[test]
@@ -301,10 +301,45 @@ fn a_closed_toast_ignores_its_stale_timer() {
     fixture.runtime.click_label("Close first").expect("close");
     let closed = fixture.queue.take_closed();
     assert_eq!(closed.len(), 1);
-    assert_eq!(closed[0].reason(), DismissReason::Explicit);
+    assert_eq!(closed[0].reason(), ChangeReason::Imperative);
     tick(&mut fixture, 20_000);
     assert!(fixture.queue.take_closed().is_empty());
     assert!(fixture.queue.is_empty());
+}
+
+#[test]
+fn a_close_press_and_a_programmatic_dismiss_report_different_reasons() {
+    let mut fixture = mount(3, ToastPlacement::BottomRight);
+    fixture.runtime.click_label("Push saved").expect("push");
+    // 内置关闭按钮就是 Close 部件：按下它关闭，原因不是程序化调用。
+    fixture
+        .runtime
+        .click_label("Dismiss notification")
+        .expect("close press");
+    assert_eq!(
+        fixture
+            .queue
+            .take_closed()
+            .iter()
+            .map(|closed| closed.reason())
+            .collect::<Vec<_>>(),
+        [ChangeReason::ClosePress]
+    );
+
+    fixture.runtime.click_label("Push normal").expect("push");
+    fixture
+        .runtime
+        .click_label("Close first")
+        .expect("programmatic dismiss");
+    assert_eq!(
+        fixture
+            .queue
+            .take_closed()
+            .iter()
+            .map(|closed| closed.reason())
+            .collect::<Vec<_>>(),
+        [ChangeReason::Imperative]
+    );
 }
 
 #[test]

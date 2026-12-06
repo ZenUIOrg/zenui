@@ -32,6 +32,9 @@ pub enum ChangeSource {
     /// 没有输入解释的变化：控制器调用、计时器到期、组件卸载等。
     Programmatic,
     /// 代理（AI agent）的调用，以及它引起的变化。
+    ///
+    /// 今天没有生产产生者：所有 `resolve_source` 调用点都传 `cause: None`，
+    /// 也没有来源作用域 API。内核规则已实现，接线留给后续批次。
     Agent,
 }
 
@@ -93,6 +96,14 @@ pub enum ChangeReason {
     ClosePress,
     /// 单元素控件被按下：复选框、开关、切换按钮。UI SDK `press`。
     Press,
+    /// 分页或轮播的 Previous 部件被按下。UI SDK `previous-press`。
+    PreviousPress,
+    /// 分页或轮播的 Next 部件被按下。UI SDK `next-press`。
+    NextPress,
+    /// 分页的 First 部件被按下。UI SDK `first-press`。
+    FirstPress,
+    /// 分页的 Last 部件被按下。UI SDK `last-press`。
+    LastPress,
     /// 方向键、Home 或 End 移动了选择，typeahead 选中一项，或带修饰键的全选。
     /// UI SDK `list-navigation`。
     ListNavigation,
@@ -164,9 +175,10 @@ impl ChangeReason {
     ///
     /// 新增变体时 `label` 与 `variant_index` 的穷尽匹配会编译失败，强制
     /// 同时更新它们；本表必须手工同步，
-    /// `the_all_table_covers_every_variant` 只检查它的条目互不相同且与
-    /// `variant_index` 一一对应，不检查它是否漏掉新变体。
-    pub const ALL: [Self; 38] = [
+    /// `the_all_table_entries_are_distinct_and_match_the_exhaustive_index`
+    /// 只检查它的条目互不相同且与 `variant_index` 一一对应，不检查它是否
+    /// 漏掉新变体。
+    pub const ALL: [Self; 42] = [
         Self::TriggerPress,
         Self::TriggerHover,
         Self::TriggerFocus,
@@ -174,6 +186,10 @@ impl ChangeReason {
         Self::ItemHover,
         Self::ClosePress,
         Self::Press,
+        Self::PreviousPress,
+        Self::NextPress,
+        Self::FirstPress,
+        Self::LastPress,
         Self::ListNavigation,
         Self::OutsidePress,
         Self::EscapeKey,
@@ -217,6 +233,10 @@ impl ChangeReason {
             Self::ItemHover => "item-hover",
             Self::ClosePress => "close-press",
             Self::Press => "press",
+            Self::PreviousPress => "previous-press",
+            Self::NextPress => "next-press",
+            Self::FirstPress => "first-press",
+            Self::LastPress => "last-press",
             Self::ListNavigation => "list-navigation",
             Self::OutsidePress => "outside-press",
             Self::EscapeKey => "escape-key",
@@ -293,6 +313,21 @@ impl ChangeReason {
             Self::EscapeKey | Self::OutsidePress | Self::Back | Self::Swipe
         )
     }
+}
+
+/// 原因是否表示用户关掉了这一层。
+///
+/// 与 [`ChangeReason::is_dismissal`] 相同，作为自由函数供只导入词表的
+/// 调用方使用。
+pub const fn is_dismissal(reason: ChangeReason) -> bool {
+    reason.is_dismissal()
+}
+
+/// 原因是否是用户有意做出的关闭尝试。
+///
+/// 与 [`ChangeReason::is_dismiss_attempt`] 相同。
+pub const fn is_dismiss_attempt(reason: ChangeReason) -> bool {
+    reason.is_dismiss_attempt()
 }
 
 /// 推出一次变化的来源。
@@ -424,42 +459,46 @@ mod tests {
             ChangeReason::ItemHover => 4,
             ChangeReason::ClosePress => 5,
             ChangeReason::Press => 6,
-            ChangeReason::ListNavigation => 7,
-            ChangeReason::OutsidePress => 8,
-            ChangeReason::EscapeKey => 9,
-            ChangeReason::FocusOut => 10,
-            ChangeReason::FocusIn => 11,
-            ChangeReason::WindowBlur => 12,
-            ChangeReason::SubmenuSwitch => 13,
-            ChangeReason::ParentClose => 14,
-            ChangeReason::AnchorHidden => 15,
-            ChangeReason::Back => 16,
-            ChangeReason::Swipe => 17,
-            ChangeReason::Imperative => 18,
-            ChangeReason::Shortcut => 19,
-            ChangeReason::Timeout => 20,
-            ChangeReason::Action => 21,
-            ChangeReason::Unmount => 22,
-            ChangeReason::Reset => 23,
-            ChangeReason::Drag => 24,
-            ChangeReason::TrackPress => 25,
-            ChangeReason::StepKey => 26,
-            ChangeReason::MoveKey => 27,
-            ChangeReason::InputChange => 28,
-            ChangeReason::InputCommit => 29,
-            ChangeReason::FormSubmit => 30,
-            ChangeReason::AccessibilityAdjust => 31,
-            ChangeReason::PageHide => 32,
-            ChangeReason::AnchorLost => 33,
-            ChangeReason::WindowHidden => 34,
-            ChangeReason::WindowClosed => 35,
-            ChangeReason::TriggerUnmounted => 36,
-            ChangeReason::Overflow => 37,
+            ChangeReason::PreviousPress => 7,
+            ChangeReason::NextPress => 8,
+            ChangeReason::FirstPress => 9,
+            ChangeReason::LastPress => 10,
+            ChangeReason::ListNavigation => 11,
+            ChangeReason::OutsidePress => 12,
+            ChangeReason::EscapeKey => 13,
+            ChangeReason::FocusOut => 14,
+            ChangeReason::FocusIn => 15,
+            ChangeReason::WindowBlur => 16,
+            ChangeReason::SubmenuSwitch => 17,
+            ChangeReason::ParentClose => 18,
+            ChangeReason::AnchorHidden => 19,
+            ChangeReason::Back => 20,
+            ChangeReason::Swipe => 21,
+            ChangeReason::Imperative => 22,
+            ChangeReason::Shortcut => 23,
+            ChangeReason::Timeout => 24,
+            ChangeReason::Action => 25,
+            ChangeReason::Unmount => 26,
+            ChangeReason::Reset => 27,
+            ChangeReason::Drag => 28,
+            ChangeReason::TrackPress => 29,
+            ChangeReason::StepKey => 30,
+            ChangeReason::MoveKey => 31,
+            ChangeReason::InputChange => 32,
+            ChangeReason::InputCommit => 33,
+            ChangeReason::FormSubmit => 34,
+            ChangeReason::AccessibilityAdjust => 35,
+            ChangeReason::PageHide => 36,
+            ChangeReason::AnchorLost => 37,
+            ChangeReason::WindowHidden => 38,
+            ChangeReason::WindowClosed => 39,
+            ChangeReason::TriggerUnmounted => 40,
+            ChangeReason::Overflow => 41,
         }
     }
 
     #[test]
-    fn the_all_table_covers_every_variant_exactly_once() {
+    fn the_all_table_entries_are_distinct_and_match_the_exhaustive_index() {
         let mut seen = std::collections::BTreeSet::new();
         for reason in ChangeReason::ALL {
             assert!(
@@ -468,8 +507,8 @@ mod tests {
                 reason.label()
             );
         }
-        assert_eq!(seen.len(), 38);
-        assert_eq!(ChangeReason::ALL.len(), 38);
+        assert_eq!(seen.len(), 42);
+        assert_eq!(ChangeReason::ALL.len(), 42);
     }
 
     #[test]

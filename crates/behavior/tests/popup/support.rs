@@ -2,8 +2,7 @@
 
 use zenui_behavior::kernel::{ChangeReason, Command};
 use zenui_behavior::popup::{
-    DismissReason, PopupChange, PopupConfig, PopupEvent, PopupId, PopupPhase, PopupStack,
-    PopupUpdate,
+    PopupChange, PopupConfig, PopupEvent, PopupId, PopupPhase, PopupStack, PopupUpdate,
 };
 
 /// 测试命令目标；生产行为使用 `ElementRef`。
@@ -72,7 +71,7 @@ pub fn focus_command(target: TestTarget) -> Command<TestTarget> {
 }
 
 /// 关闭变化。
-pub fn closed(id: PopupId, reason: DismissReason) -> PopupChange {
+pub fn closed(id: PopupId, reason: ChangeReason) -> PopupChange {
     PopupChange::Closed { id, reason }
 }
 
@@ -87,6 +86,6 @@ pub fn open_requested(id: PopupId) -> PopupChange {
 }
 
 /// 关闭提案。
-pub fn dismiss_requested(id: PopupId, reason: DismissReason) -> PopupChange {
+pub fn dismiss_requested(id: PopupId, reason: ChangeReason) -> PopupChange {
     PopupChange::DismissRequested { id, reason }
 }

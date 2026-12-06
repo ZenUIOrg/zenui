@@ -91,8 +91,8 @@ fn apply_toggle(
     next: bool,
     handler: &ToggleHandler,
     source: Option<ChangeSource>,
+    reason: ChangeReason,
 ) {
-    let reason = ChangeReason::Press;
     let details = ChangeDetails::new(reason, resolve_source(reason, source, None));
     handler.call(next, details.clone());
     if details.is_canceled() {
@@ -154,15 +154,16 @@ pub(crate) fn toggle_button_node(
         let mode = mode.clone();
         let handler = on_change.clone();
         move |proposed: bool, source: Option<ChangeSource>| {
-            apply_toggle(&mode, proposed, &handler, source)
+            // 辅助技术动作没有可按下命令，原因就是控件被按下。
+            apply_toggle(&mode, proposed, &handler, source, ChangeReason::Press)
         }
     };
     let activate = {
         let mode = mode.clone();
         let handler = on_change;
-        Rc::new(move |source: Option<ChangeSource>| {
+        Rc::new(move |source: Option<ChangeSource>, reason: ChangeReason| {
             let next = !mode.current();
-            apply_toggle(&mode, next, &handler, source);
+            apply_toggle(&mode, next, &handler, source, reason);
         })
     };
 
@@ -175,6 +176,7 @@ pub(crate) fn toggle_button_node(
         target,
         &options.base(),
         activate,
+        ChangeReason::Press,
         "button",
         button_styles(options.variant, options.size),
         Vec::new(),

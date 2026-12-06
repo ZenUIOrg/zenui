@@ -31,11 +31,16 @@ pub(crate) enum PopoverZone {
     Panel,
 }
 
-/// 一次打开请求的来源；只影响焦点是否移动。
+/// 一次打开请求的来源；决定公开原因与焦点是否移动。
+///
+/// 焦点规则只有一条：只有 `Hover` 不把焦点移入面板。原因由
+/// [`OpenCause::reason`] 给出，四者各不相同，控制器不把它们合并。
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum OpenCause {
     /// 点击或键盘激活 trigger：打开后把焦点移入面板。
     User,
+    /// 键盘焦点到达 trigger：打开后把焦点移入面板。
+    Focus,
     /// 指针悬停：不移动焦点。
     Hover,
     /// 控制器调用：打开后把焦点移入面板。
@@ -47,6 +52,7 @@ impl OpenCause {
     const fn reason(self) -> ChangeReason {
         match self {
             Self::User => ChangeReason::TriggerPress,
+            Self::Focus => ChangeReason::TriggerFocus,
             Self::Hover => ChangeReason::TriggerHover,
             Self::Programmatic => ChangeReason::Imperative,
         }
@@ -199,14 +205,27 @@ impl PopoverController {
         self.core.try_borrow().is_ok_and(|core| core.is_open())
     }
 
-    /// 打开；受控模式只产生提案。
+    /// 程序化打开；受控模式只产生提案。
     pub fn open(&self) {
         self.with_core(|core| core.request_open(OpenCause::Programmatic));
     }
 
+    /// trigger 被按下（click、tap 或键盘）时打开；受控模式只产生提案。
+    ///
+    /// 组合控件自己拥有 trigger：它们把触发按钮的激活接到这里，原因记为
+    /// `TriggerPress` 而不是控制器调用。
+    pub fn open_pressed(&self) {
+        self.with_core(|core| core.request_open(OpenCause::User));
+    }
+
     /// 程序化关闭；受控模式只产生提案，非模态时焦点回到触发器。
     pub fn close(&self) {
-        self.with_core(|core| core.request_close(ChangeReason::Imperative));
+        self.close_with(ChangeReason::Imperative);
+    }
+
+    /// 以指定原因关闭；受控模式只产生提案。
+    pub fn close_with(&self, reason: ChangeReason) {
+        self.with_core(|core| core.request_close(reason));
     }
 
     /// Close 部件按下时关闭；受控模式只产生提案。
@@ -425,7 +444,7 @@ impl PopoverController {
             {
                 return;
             }
-            core.request_open(OpenCause::User);
+            core.request_open(OpenCause::Focus);
         });
     }
 
@@ -676,11 +695,11 @@ impl PopoverCore {
                     if self.open_signal.is_none()
                         && matches!(
                             reason,
-                            zenui_behavior::popup::DismissReason::AnchorLost
-                                | zenui_behavior::popup::DismissReason::AnchorHidden
-                                | zenui_behavior::popup::DismissReason::WindowHidden
-                                | zenui_behavior::popup::DismissReason::WindowClosed
-                                | zenui_behavior::popup::DismissReason::TriggerUnmounted
+                            ChangeReason::AnchorLost
+                                | ChangeReason::AnchorHidden
+                                | ChangeReason::WindowHidden
+                                | ChangeReason::WindowClosed
+                                | ChangeReason::TriggerUnmounted
                         )
                     {
                         self.notify_change(false);
@@ -738,10 +757,10 @@ impl PopoverCore {
             if let Ok(mut child) = child.try_borrow_mut()
                 && child.stack.is_open(child.id)
             {
-                // 父项消失后子项的锚点子树已不可见；锚点失效路径强制
-                // 关闭（包括受控子项），且不恢复焦点。
+                // 父项关闭时子项随之关闭（包括受控子项），不恢复焦点；子项的
+                // 原因是「父层关闭」，不是锚点失效。
                 let id = child.id;
-                child.dispatch(PopupEvent::AnchorLost { id });
+                child.dispatch(PopupEvent::ParentClose { id });
             }
         }
     }

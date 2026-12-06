@@ -6,7 +6,6 @@ use std::time::Duration;
 use zenui_behavior::kernel::ChangeReason;
 
 use zenui_behavior::kernel::{BehaviorHost, BehaviorKey, FakeClock, HostError};
-use zenui_behavior::popup::DismissReason;
 use zenui_behavior::toast::{ToastBehavior, ToastConfig, ToastEvent, ToastQueueConfig};
 use zenui_macro::view;
 use zenui_runtime::{MountError, Runtime, mount_cx};
@@ -34,9 +33,9 @@ fn window_hidden_closes_visible_newest_first_and_drops_pending() {
     );
     assert_eq!(toast.closed().len(), 2);
     assert_eq!(toast.closed()[0].id(), visible[1]);
-    assert_eq!(toast.closed()[0].reason(), DismissReason::WindowHidden);
+    assert_eq!(toast.closed()[0].reason(), ChangeReason::WindowHidden);
     assert_eq!(toast.closed()[1].id(), visible[0]);
-    assert_eq!(toast.closed()[1].reason(), DismissReason::WindowHidden);
+    assert_eq!(toast.closed()[1].reason(), ChangeReason::WindowHidden);
 
     assert!(toast.state().is_empty());
     assert!(toast.state().phase(pending).is_none());
@@ -60,7 +59,7 @@ fn window_closed_uses_its_own_reason() {
     );
     assert_eq!(toast.closed().len(), 1);
     assert_eq!(toast.closed()[0].id(), id);
-    assert_eq!(toast.closed()[0].reason(), DismissReason::WindowClosed);
+    assert_eq!(toast.closed()[0].reason(), ChangeReason::WindowClosed);
     assert_eq!(toast.timer_count(), 0);
     assert!(toast.state().is_empty());
 }

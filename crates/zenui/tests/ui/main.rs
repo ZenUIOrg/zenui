@@ -207,7 +207,7 @@ fn roving_behavior_is_reachable_through_the_component_path() {
 fn popup_behavior_is_reachable_through_the_component_path() {
     use zenui::ui::behavior::kernel::Command;
     use zenui::ui::behavior::popup::{
-        DismissReason, FocusRestore, PopupChange, PopupConfig, PopupEvent, PopupStack,
+        FocusRestore, PopupChange, PopupConfig, PopupEvent, PopupStack,
     };
 
     let mut stack = PopupStack::<&'static str>::new();
@@ -245,7 +245,7 @@ fn popup_behavior_is_reachable_through_the_component_path() {
         closed.changes(),
         &[PopupChange::Closed {
             id: panel,
-            reason: DismissReason::Escape,
+            reason: ChangeReason::EscapeKey,
         }]
     );
 }
@@ -298,7 +298,6 @@ fn toast_behavior_is_reachable_through_the_component_path() {
     use std::time::Duration;
 
     use zenui::ui::behavior::kernel::{BehaviorHost, Command, FakeClock};
-    use zenui::ui::behavior::popup::DismissReason;
     use zenui::ui::behavior::toast::{ToastBehavior, ToastConfig, ToastEvent, ToastQueueConfig};
 
     let clock = FakeClock::new();
@@ -332,7 +331,7 @@ fn toast_behavior_is_reachable_through_the_component_path() {
     );
     assert_eq!(
         host.state(&key).map(|state| state.closed()[0].reason()),
-        Some(DismissReason::Timeout)
+        Some(ChangeReason::Timeout)
     );
 }
 
@@ -488,7 +487,6 @@ fn tooltip_and_hover_card_behaviors_are_reachable_through_the_component_path() {
     use std::time::Duration;
 
     use zenui::ui::behavior::kernel::{BehaviorHost, Command, FakeClock};
-    use zenui::ui::behavior::popup::DismissReason;
     use zenui::ui::behavior::tooltip::{
         HoverCardBehavior, TooltipBehavior, TooltipEvent, TooltipState,
     };
@@ -526,7 +524,7 @@ fn tooltip_and_hover_card_behaviors_are_reachable_through_the_component_path() {
     );
     assert_eq!(
         host.state(&key).and_then(|state| state.last_close()),
-        Some(DismissReason::Escape)
+        Some(ChangeReason::EscapeKey)
     );
 
     // hover card 与 tooltip 是同一个行为：交互内容预设只改变关闭宽限与

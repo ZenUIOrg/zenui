@@ -15,8 +15,8 @@ use std::collections::VecDeque;
 use std::rc::{Rc, Weak};
 use std::time::Duration;
 
+use zenui_behavior::kernel::ChangeReason;
 use zenui_behavior::kernel::{BehaviorHost, BehaviorKey, Command, RuntimeClock, TimerTicket};
-use zenui_behavior::popup::DismissReason;
 use zenui_behavior::tooltip::{TooltipBehavior, TooltipConfig, TooltipEvent, TooltipState};
 use zenui_runtime::{
     DeadlineRegistration, DeadlineSource, DeadlineSourceError, Key, MountResult, PreparedDeadlines,
@@ -175,7 +175,7 @@ impl TooltipController {
     }
 
     /// 待关闭宽限的原因；没有待关闭时为 `None`。
-    pub fn pending_close_reason(&self) -> Option<DismissReason> {
+    pub fn pending_close_reason(&self) -> Option<ChangeReason> {
         self.core
             .try_borrow()
             .ok()
@@ -183,7 +183,7 @@ impl TooltipController {
     }
 
     /// 最近一次关闭的原因；下一次打开时清空。
-    pub fn last_close(&self) -> Option<DismissReason> {
+    pub fn last_close(&self) -> Option<ChangeReason> {
         self.core
             .try_borrow()
             .ok()

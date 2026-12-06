@@ -7,6 +7,7 @@ use zenui::prelude::*;
 use zenui::presentation::{PresentationSnapshot, SnapshotElement, SnapshotOrientation};
 use zenui::style::Property;
 use zenui::style::vocabulary::Role;
+use zenui::ui::behavior::kernel::{ChangeDetails, ChangeReason, ChangeSource};
 use zenui::ui::{Pagination, PaginationCurrent, PaginationOptions};
 
 use super::support::{click_pointer, label_id, only_role, snapshot, state, texts};
@@ -35,7 +36,7 @@ fn mount(
         .mount(move || {
             let on_change = {
                 let log = Rc::clone(&log);
-                move |page: usize| log.borrow_mut().push(page)
+                move |page: usize, _details: ChangeDetails| log.borrow_mut().push(page)
             };
             view! {
                 <Pagination
@@ -49,6 +50,96 @@ fn mount(
         })
         .expect("mount");
     runtime
+}
+
+/// 记录每次导航的目标页、原因与来源。
+type Seen = Rc<RefCell<Vec<(usize, ChangeReason, ChangeSource)>>>;
+
+fn mount_details(
+    current: impl Into<PaginationCurrent>,
+    total_pages: usize,
+    options: PaginationOptions,
+    seen: Seen,
+    cancel: bool,
+) -> Runtime {
+    let current = current.into();
+    let mut runtime = Runtime::with_clock(FakeClock::new());
+    runtime
+        .mount(move || {
+            let on_change = {
+                let seen = Rc::clone(&seen);
+                move |page: usize, details: ChangeDetails| {
+                    seen.borrow_mut()
+                        .push((page, details.reason(), details.source()));
+                    if cancel {
+                        details.cancel();
+                    }
+                }
+            };
+            view! {
+                <Pagination
+                    current={current}
+                    total_pages={total_pages}
+                    label="Results"
+                    on_change={on_change}
+                    options={options}
+                />
+            }
+        })
+        .expect("mount");
+    runtime
+}
+
+#[test]
+fn every_pagination_part_reports_its_own_reason() {
+    let seen: Seen = Rc::new(RefCell::new(Vec::new()));
+    let mut runtime = mount_details(
+        3_usize,
+        5,
+        PaginationOptions::default(),
+        Rc::clone(&seen),
+        false,
+    );
+    for (label, page, reason) in [
+        ("Next page", 4_usize, ChangeReason::NextPress),
+        ("Previous page", 3, ChangeReason::PreviousPress),
+        ("First page", 1, ChangeReason::FirstPress),
+        ("Last page", 5, ChangeReason::LastPress),
+        ("3", 3, ChangeReason::ItemPress),
+    ] {
+        let node = label_id(&runtime, label);
+        click_pointer(&mut runtime, node, 0);
+        assert_eq!(
+            seen.borrow().last().copied(),
+            Some((page, reason, ChangeSource::Mouse)),
+            "part `{label}`"
+        );
+    }
+    assert_eq!(seen.borrow().len(), 5);
+}
+
+#[test]
+fn a_cancelled_navigation_does_not_commit_the_uncontrolled_page() {
+    let seen: Seen = Rc::new(RefCell::new(Vec::new()));
+    let mut runtime = mount_details(
+        3_usize,
+        5,
+        PaginationOptions::default(),
+        Rc::clone(&seen),
+        true,
+    );
+    let four = label_id(&runtime, "4");
+    click_pointer(&mut runtime, four, 0);
+    // 取消后当前页仍是 3：下一页是 4，而不是 5。
+    let next = label_id(&runtime, "Next page");
+    click_pointer(&mut runtime, next, 200);
+    assert_eq!(
+        *seen.borrow(),
+        [
+            (4, ChangeReason::ItemPress, ChangeSource::Mouse),
+            (4, ChangeReason::NextPress, ChangeSource::Mouse),
+        ]
+    );
 }
 
 fn selected(snapshot: &PresentationSnapshot, label: &str) -> Option<bool> {
@@ -185,7 +276,7 @@ fn controlled_values_wait_for_the_parent_and_clamp_on_read() {
                 *holder.borrow_mut() = Some(page);
                 let on_change = {
                     let log = Rc::clone(&log);
-                    move |next: usize| log.borrow_mut().push(next)
+                    move |next: usize, _details: ChangeDetails| log.borrow_mut().push(next)
                 };
                 view! {
                     <view>
@@ -389,7 +480,7 @@ fn an_unnamed_pagination_is_rejected_at_mount() {
                     current={1_usize}
                     total_pages={5usize}
                     label="  "
-                    on_change={|_page: usize| {}}
+                    on_change={|_page: usize, _details: ChangeDetails| {}}
                     options={PaginationOptions::default()}
                 />
             }

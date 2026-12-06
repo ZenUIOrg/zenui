@@ -3,7 +3,6 @@
 use std::time::Duration;
 use zenui_behavior::kernel::ChangeReason;
 
-use zenui_behavior::popup::DismissReason;
 use zenui_behavior::toast::{ToastConfig, ToastPhase};
 
 use crate::support::{Harness, close_command, open};
@@ -30,7 +29,7 @@ fn auto_dismiss_fires_once_at_the_configured_deadline() {
     );
     assert_eq!(toast.closed().len(), 1);
     assert_eq!(toast.closed()[0].id(), id);
-    assert_eq!(toast.closed()[0].reason(), DismissReason::Timeout);
+    assert_eq!(toast.closed()[0].reason(), ChangeReason::Timeout);
     assert!(toast.state().is_empty());
     assert_eq!(toast.timer_count(), 0);
 
@@ -51,7 +50,7 @@ fn a_zero_timeout_expires_on_the_next_poll() {
         expired.commands(),
         &[close_command("now", ChangeReason::Timeout)]
     );
-    assert_eq!(toast.closed()[0].reason(), DismissReason::Timeout);
+    assert_eq!(toast.closed()[0].reason(), ChangeReason::Timeout);
 }
 
 #[test]
@@ -82,7 +81,7 @@ fn a_saturated_timeout_fires_when_the_clock_reaches_the_cap() {
         expired.commands(),
         &[close_command("forever", ChangeReason::Timeout)]
     );
-    assert_eq!(toast.closed()[0].reason(), DismissReason::Timeout);
+    assert_eq!(toast.closed()[0].reason(), ChangeReason::Timeout);
 }
 
 #[test]
@@ -202,7 +201,7 @@ fn pausing_at_the_deadline_does_not_extend_life() {
 
     let expired = toast.poll();
     assert_eq!(expired.fired(), 1);
-    assert_eq!(toast.closed()[0].reason(), DismissReason::Timeout);
+    assert_eq!(toast.closed()[0].reason(), ChangeReason::Timeout);
 }
 
 #[test]

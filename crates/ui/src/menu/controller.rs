@@ -15,8 +15,7 @@ use zenui_behavior::menu::{
     RadioGroup,
 };
 use zenui_behavior::popup::{
-    DismissReason, FocusRestore, PopupChange, PopupConfig, PopupEvent, PopupId, PopupStack,
-    PopupUpdate,
+    FocusRestore, PopupChange, PopupConfig, PopupEvent, PopupId, PopupStack, PopupUpdate,
 };
 use zenui_behavior::roving::RovingDirection;
 use zenui_runtime::{
@@ -739,8 +738,10 @@ impl MenuInner {
                     }
                 }
                 Command::Activate { target, .. } => self.activated(target),
-                Command::Close { target, .. } if target == ROOT => {
-                    self.request_open(false, ChangeReason::Imperative)
+                // 根关闭命令带着引起它的那次输入的原因（项激活、Escape、
+                // 父层关闭）；这里不能把它换成程序化原因。
+                Command::Close { target, reason } if target == ROOT => {
+                    self.request_open(false, reason)
                 }
                 // 子菜单 overlay 的开关由已提交的路径驱动；根 Open 意图由
                 // request_open 直接提交，二者都不需要第二套命令处理。
@@ -944,18 +945,18 @@ impl MenuInner {
     }
 
     /// 弹层栈提交了一次我们没有主动发起的关闭。
-    fn popup_closed(&self, reason: DismissReason) {
-        if reason == DismissReason::Explicit {
-            // request_open 已经同步菜单状态与回调。
+    fn popup_closed(&self, reason: ChangeReason) {
+        if reason == ChangeReason::Imperative {
+            // 程序化关闭由 request_open 发起，它已经同步菜单状态与回调。
             return;
         }
         let lifecycle = matches!(
             reason,
-            DismissReason::TriggerUnmounted
-                | DismissReason::WindowClosed
-                | DismissReason::WindowHidden
-                | DismissReason::AnchorLost
-                | DismissReason::AnchorHidden
+            ChangeReason::TriggerUnmounted
+                | ChangeReason::WindowClosed
+                | ChangeReason::WindowHidden
+                | ChangeReason::AnchorLost
+                | ChangeReason::AnchorHidden
         );
         if let Some(handler) = &self.on_open_change {
             handler.call(false);

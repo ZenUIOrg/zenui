@@ -388,6 +388,17 @@ impl<T: Clone> PopupStack<T> {
                     }
                 }
             }
+            PopupEvent::ParentClose { id } => {
+                if let Some(index) = self.index_of(id) {
+                    self.dismiss_at(
+                        index,
+                        DismissReason::ParentClose,
+                        ChangeReason::ParentClose,
+                        true,
+                        &mut update,
+                    );
+                }
+            }
             PopupEvent::AnchorLost { id } => {
                 if let Some(index) = self.index_of(id) {
                     // 关系失效不是“几何不可见”，但同样不能作为重开依据；
@@ -662,7 +673,7 @@ impl<T: Clone> PopupStack<T> {
         self.entries[index].pending_close_reason = Some(change);
         update
             .changes
-            .push(PopupChange::DismissRequested { id, reason });
+            .push(PopupChange::DismissRequested { id, reason: change });
     }
 
     /// 提交关闭：先关闭仍在打开的子项，再关闭自身。
@@ -728,7 +739,9 @@ impl<T: Clone> PopupStack<T> {
         if restores && let Some(trigger) = trigger {
             update.commands.push(Command::Focus(trigger));
         }
-        update.changes.push(PopupChange::Closed { id, reason });
+        update
+            .changes
+            .push(PopupChange::Closed { id, reason: change });
     }
 
     /// 外点：最上层向下关闭，命中项之上全部处理，模态项形成屏障。
@@ -837,6 +850,7 @@ fn lifecycle_reason(reason: DismissReason) -> bool {
             | DismissReason::WindowHidden
             | DismissReason::AnchorLost
             | DismissReason::AnchorHidden
+            | DismissReason::ParentClose
     )
 }
 

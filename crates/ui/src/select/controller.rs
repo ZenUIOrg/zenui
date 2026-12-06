@@ -10,8 +10,8 @@ use std::rc::{Rc, Weak};
 
 use zenui_behavior::kernel::{ChangeReason, Command};
 use zenui_behavior::popup::{
-    DismissReason, FocusRestore, PopupChange, PopupConfig, PopupEvent, PopupId, PopupOwnership,
-    PopupStack, PopupUpdate,
+    FocusRestore, PopupChange, PopupConfig, PopupEvent, PopupId, PopupOwnership, PopupStack,
+    PopupUpdate,
 };
 use zenui_runtime::{
     ChangeEvent, ClickEvent, ElementRef, Key, KeyEvent, MountError, OpenObservation, Read, Signal,
@@ -223,14 +223,14 @@ fn options_controlled_read(inner: &SelectInner) -> Option<Read<bool>> {
 }
 
 /// 支撑身份或几何已经失效的关闭原因；它们强制关闭且不等待父级同步。
-fn lifecycle_close(reason: DismissReason) -> bool {
+fn lifecycle_close(reason: ChangeReason) -> bool {
     matches!(
         reason,
-        DismissReason::TriggerUnmounted
-            | DismissReason::WindowClosed
-            | DismissReason::WindowHidden
-            | DismissReason::AnchorLost
-            | DismissReason::AnchorHidden
+        ChangeReason::TriggerUnmounted
+            | ChangeReason::WindowClosed
+            | ChangeReason::WindowHidden
+            | ChangeReason::AnchorLost
+            | ChangeReason::AnchorHidden
     )
 }
 

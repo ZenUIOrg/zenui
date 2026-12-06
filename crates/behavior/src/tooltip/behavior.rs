@@ -76,7 +76,7 @@ pub struct TooltipState<T> {
     pointer_in_content: bool,
     focus_on_anchor: bool,
     focus_in_content: bool,
-    last_close: Option<DismissReason>,
+    last_close: Option<ChangeReason>,
     /// 最新锚点可见性事实；与 popup 内部的重新打开前置条件保持同步。
     anchor_visible: Option<bool>,
 }
@@ -108,8 +108,11 @@ impl<T: Clone> TooltipState<T> {
     }
 
     /// 待关闭宽限的原因；没有待关闭时为 `None`。
-    pub const fn pending_close_reason(&self) -> Option<DismissReason> {
-        self.pending_close
+    ///
+    /// 公开的原因与提交关闭时报告的原因同源：内部按 [`DismissReason`] 记录
+    /// 关闭分类，这里映射到共享词表。
+    pub fn pending_close_reason(&self) -> Option<ChangeReason> {
+        self.pending_close.map(ChangeReason::from)
     }
 
     /// 指针是否停在锚点上。
@@ -133,7 +136,7 @@ impl<T: Clone> TooltipState<T> {
     }
 
     /// 最近一次关闭的原因；打开时清空。
-    pub const fn last_close(&self) -> Option<DismissReason> {
+    pub const fn last_close(&self) -> Option<ChangeReason> {
         self.last_close
     }
 
@@ -692,7 +695,7 @@ fn apply_popup<T: Clone>(next: &mut TooltipState<T>, event: PopupEvent, emit: &m
 #[derive(Clone, Copy, PartialEq)]
 struct Signature {
     phase: PopupPhase,
-    last_close: Option<DismissReason>,
+    last_close: Option<ChangeReason>,
     trigger_present: bool,
     pending_open: bool,
     pending_close: Option<DismissReason>,

@@ -2,7 +2,7 @@
 
 use zenui_behavior::kernel::ChangeReason;
 use zenui_behavior::popup::{
-    DismissReason, PopupConfig, PopupEvent, PopupId, PopupOwnership, PopupPhase, PopupStack,
+    PopupConfig, PopupEvent, PopupId, PopupOwnership, PopupPhase, PopupStack,
 };
 
 use crate::support::{
@@ -37,7 +37,7 @@ fn a_passive_true_after_a_lifecycle_close_does_not_revive_the_old_expectation() 
         forced.commands(),
         &[close_command("panel", ChangeReason::WindowHidden)]
     );
-    assert_eq!(forced.changes(), &[closed(id, DismissReason::WindowHidden)]);
+    assert_eq!(forced.changes(), &[closed(id, ChangeReason::WindowHidden)]);
     assert_phase(&stack, id, PopupPhase::Closed);
 
     let stale_true = sync_open(&mut stack, id, true);
@@ -175,7 +175,7 @@ fn a_window_hidden_finalizes_an_exit_animation_to_closed() {
     );
     set_open(&mut stack, id, true);
     let dismissed = set_open(&mut stack, id, false);
-    assert_eq!(dismissed.changes(), &[closed(id, DismissReason::Explicit)]);
+    assert_eq!(dismissed.changes(), &[closed(id, ChangeReason::Imperative)]);
     assert_phase(&stack, id, PopupPhase::Closing);
 
     let hidden = stack.apply(PopupEvent::WindowHidden);

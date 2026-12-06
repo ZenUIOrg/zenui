@@ -49,10 +49,7 @@ fn exit_motion_closes_through_closing_before_unmount() {
     );
     assert_eq!(tooltip.state().phase(), PopupPhase::Closing);
     assert!(!tooltip.state().is_open());
-    assert_eq!(
-        tooltip.last_close(),
-        Some(zenui_behavior::popup::DismissReason::Escape)
-    );
+    assert_eq!(tooltip.last_close(), Some(ChangeReason::EscapeKey));
 
     let finished = tooltip.exit_finished();
     assert!(finished.commands().is_empty());
@@ -108,8 +105,5 @@ fn hover_leave_closes_through_the_exit_window_with_pointer_leave() {
         &[close_command(CONTENT, ChangeReason::TriggerHover)]
     );
     assert_eq!(tooltip.state().phase(), PopupPhase::Closing);
-    assert_eq!(
-        tooltip.last_close(),
-        Some(zenui_behavior::popup::DismissReason::PointerLeave)
-    );
+    assert_eq!(tooltip.last_close(), Some(ChangeReason::TriggerHover));
 }

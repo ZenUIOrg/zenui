@@ -17,7 +17,6 @@ use std::time::Duration;
 use zenui_behavior::kernel::{
     BehaviorHost, BehaviorKey, ChangeReason, Command, RuntimeClock, TimerTicket,
 };
-use zenui_behavior::popup::DismissReason;
 use zenui_behavior::toast::{
     ToastBehavior, ToastConfig, ToastEvent, ToastId, ToastPhase, ToastPoliteness, ToastState,
 };
@@ -82,7 +81,7 @@ impl ToastSlot {
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct ToastClosed {
     id: ToastId,
-    reason: DismissReason,
+    reason: ChangeReason,
 }
 
 impl ToastClosed {
@@ -91,8 +90,9 @@ impl ToastClosed {
         self.id
     }
 
-    /// 关闭原因；`Timeout`、`Overflow`、`Explicit` 或窗口生命周期原因。
-    pub const fn reason(self) -> DismissReason {
+    /// 关闭原因；`Timeout`、`Overflow`、`Imperative`、`ClosePress` 或窗口
+    /// 生命周期原因。
+    pub const fn reason(self) -> ChangeReason {
         self.reason
     }
 }
@@ -242,8 +242,7 @@ impl ToastQueue {
         core.push(request)
     }
 
-    /// 显式关闭一条 toast；排队中的条目直接丢弃。
-    /// 程序化关闭一条 toast。
+    /// 程序化关闭一条 toast；排队中的条目直接丢弃。
     pub fn dismiss(&self, id: ToastId) {
         self.with_core(|core| core.dismiss(id, ChangeReason::Imperative));
     }

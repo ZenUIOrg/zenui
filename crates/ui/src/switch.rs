@@ -77,7 +77,7 @@ impl From<Signal<bool>> for SwitchValue {
 ///         checked={wifi}
 ///         label="Wi-Fi"
 ///         config={ToggleControlConfig::default()}
-///         on_change={move |value: bool| wifi.set(value)}
+///         on_change={move |value: bool, _details: ChangeDetails| wifi.set(value)}
 ///     />
 /// }
 /// ```

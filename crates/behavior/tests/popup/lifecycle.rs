@@ -1,7 +1,7 @@
 //! 打开/关闭阶段、进出场完成事件、幂等与初始/恢复焦点。
 
 use zenui_behavior::kernel::ChangeReason;
-use zenui_behavior::popup::{DismissReason, FocusRestore, PopupEvent, PopupOwnership, PopupPhase};
+use zenui_behavior::popup::{FocusRestore, PopupEvent, PopupOwnership, PopupPhase};
 
 use crate::support::{
     assert_phase, close_command, closed, focus_command, open_command, opened, panel, register,
@@ -44,7 +44,7 @@ fn an_uncontrolled_open_and_close_emit_exactly_one_command_each() {
             focus_command("trigger")
         ]
     );
-    assert_eq!(update.changes(), &[closed(id, DismissReason::Explicit)]);
+    assert_eq!(update.changes(), &[closed(id, ChangeReason::Imperative)]);
     assert_phase(&stack, id, PopupPhase::Closed);
     assert_eq!(stack.open_ids().count(), 0);
 
@@ -92,7 +92,7 @@ fn animated_entries_walk_through_opening_and_closing() {
         update.commands(),
         &[close_command("panel", ChangeReason::Imperative)]
     );
-    assert_eq!(update.changes(), &[closed(id, DismissReason::Explicit)]);
+    assert_eq!(update.changes(), &[closed(id, ChangeReason::Imperative)]);
     assert_phase(&stack, id, PopupPhase::Closing);
     assert!(!stack.is_open(id), "closing is logically closed");
 
@@ -162,7 +162,7 @@ fn set_open_is_idempotent_and_authoritative() {
         update.commands(),
         &[close_command("panel", ChangeReason::Imperative)]
     );
-    assert_eq!(update.changes(), &[closed(id, DismissReason::Explicit)]);
+    assert_eq!(update.changes(), &[closed(id, ChangeReason::Imperative)]);
     let repeated = set_open(&mut stack, id, false);
     assert!(repeated.is_empty());
 }
@@ -251,7 +251,7 @@ fn runtime_and_none_restore_emit_no_focus_command() {
             update.commands(),
             &[close_command("panel", ChangeReason::EscapeKey)]
         );
-        assert_eq!(update.changes(), &[closed(id, DismissReason::Escape)]);
+        assert_eq!(update.changes(), &[closed(id, ChangeReason::EscapeKey)]);
     }
 }
 

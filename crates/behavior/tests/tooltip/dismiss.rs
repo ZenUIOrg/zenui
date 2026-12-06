@@ -2,7 +2,6 @@
 
 use zenui_behavior::kernel::ChangeReason;
 use zenui_behavior::kernel::{Command, DispatchReport};
-use zenui_behavior::popup::DismissReason;
 use zenui_behavior::tooltip::TooltipConfig;
 
 use crate::support::{ANCHOR, CONTENT, Harness, TestCommand, close_command, open};
@@ -23,7 +22,7 @@ fn pointer_leave_closes_a_plain_tooltip_with_pointer_leave() {
         left.commands(),
         &[close_command(CONTENT, ChangeReason::TriggerHover)]
     );
-    assert_eq!(tooltip.last_close(), Some(DismissReason::PointerLeave));
+    assert_eq!(tooltip.last_close(), Some(ChangeReason::TriggerHover));
     assert!(!tooltip.state().is_open());
     assert!(!has_focus_command(&left));
 }
@@ -37,7 +36,7 @@ fn escape_closes_with_escape_and_restores_no_focus() {
         escaped.commands(),
         &[close_command(CONTENT, ChangeReason::EscapeKey)]
     );
-    assert_eq!(tooltip.last_close(), Some(DismissReason::Escape));
+    assert_eq!(tooltip.last_close(), Some(ChangeReason::EscapeKey));
     assert!(!tooltip.state().is_open());
     assert!(
         !has_focus_command(&escaped),
@@ -69,7 +68,7 @@ fn anchor_hidden_closes_and_visibility_does_not_reopen() {
         hidden.commands(),
         &[close_command(CONTENT, ChangeReason::AnchorHidden)]
     );
-    assert_eq!(tooltip.last_close(), Some(DismissReason::AnchorHidden));
+    assert_eq!(tooltip.last_close(), Some(ChangeReason::AnchorHidden));
     assert!(
         !tooltip.state().pointer_on_anchor(),
         "an offscreen anchor clears the stale hover source"
@@ -116,7 +115,7 @@ fn anchor_loss_then_a_new_visible_fact_allows_reopen() {
     tooltip.open_after_delay();
     tooltip.anchor_lost();
     assert!(!tooltip.state().is_open());
-    assert_eq!(tooltip.last_close(), Some(DismissReason::AnchorLost));
+    assert_eq!(tooltip.last_close(), Some(ChangeReason::AnchorLost));
 
     // 新关系交付一个与丢失前相同的可见事实；它必须解除 AnchorLost 留下的
     // “不可见”前提，否则之后的悬停永远无法重开。
@@ -166,7 +165,7 @@ fn anchor_loss_closes_with_anchor_lost() {
         lost.commands(),
         &[close_command(CONTENT, ChangeReason::AnchorLost)]
     );
-    assert_eq!(tooltip.last_close(), Some(DismissReason::AnchorLost));
+    assert_eq!(tooltip.last_close(), Some(ChangeReason::AnchorLost));
 }
 
 #[test]
@@ -178,7 +177,7 @@ fn trigger_unmount_closes_without_a_focus_restore_target() {
         unmounted.commands(),
         &[close_command(CONTENT, ChangeReason::TriggerUnmounted)]
     );
-    assert_eq!(tooltip.last_close(), Some(DismissReason::TriggerUnmounted));
+    assert_eq!(tooltip.last_close(), Some(ChangeReason::TriggerUnmounted));
     assert!(!has_focus_command(&unmounted));
 }
 
@@ -191,7 +190,7 @@ fn window_hidden_and_window_closed_use_their_reasons() {
         hidden.commands(),
         &[close_command(CONTENT, ChangeReason::WindowHidden)]
     );
-    assert_eq!(tooltip.last_close(), Some(DismissReason::WindowHidden));
+    assert_eq!(tooltip.last_close(), Some(ChangeReason::WindowHidden));
 
     let mut tooltip = Harness::tooltip();
     tooltip.open_after_delay();
@@ -200,7 +199,7 @@ fn window_hidden_and_window_closed_use_their_reasons() {
         closed.commands(),
         &[close_command(CONTENT, ChangeReason::WindowClosed)]
     );
-    assert_eq!(tooltip.last_close(), Some(DismissReason::WindowClosed));
+    assert_eq!(tooltip.last_close(), Some(ChangeReason::WindowClosed));
 }
 
 #[test]
@@ -212,7 +211,7 @@ fn disabling_closes_an_open_tooltip_and_blocks_new_hover() {
         disabled.commands(),
         &[close_command(CONTENT, ChangeReason::Imperative)]
     );
-    assert_eq!(tooltip.last_close(), Some(DismissReason::Explicit));
+    assert_eq!(tooltip.last_close(), Some(ChangeReason::Imperative));
     assert!(tooltip.state().is_disabled());
     assert!(!tooltip.state().is_open());
 
@@ -259,7 +258,7 @@ fn repeated_dismiss_events_do_not_emit_a_second_close() {
     assert!(!repeated.state_changed());
     let left = tooltip.leave_anchor();
     assert!(left.commands().is_empty());
-    assert_eq!(tooltip.last_close(), Some(DismissReason::Escape));
+    assert_eq!(tooltip.last_close(), Some(ChangeReason::EscapeKey));
 }
 
 #[test]
@@ -273,7 +272,7 @@ fn a_hover_card_pointer_leave_is_also_recorded_as_pointer_leave() {
         closed.commands(),
         &[close_command(CONTENT, ChangeReason::TriggerHover)]
     );
-    assert_eq!(tooltip.last_close(), Some(DismissReason::PointerLeave));
+    assert_eq!(tooltip.last_close(), Some(ChangeReason::TriggerHover));
 }
 
 #[test]
@@ -281,7 +280,7 @@ fn opening_again_clears_the_previous_close_reason() {
     let mut tooltip = Harness::tooltip();
     tooltip.open_after_delay();
     tooltip.leave_anchor();
-    assert_eq!(tooltip.last_close(), Some(DismissReason::PointerLeave));
+    assert_eq!(tooltip.last_close(), Some(ChangeReason::TriggerHover));
 
     tooltip.open_after_delay();
     assert_eq!(tooltip.last_close(), None);
@@ -333,7 +332,7 @@ fn outside_press_on_the_page_closes_with_outside_press() {
         pressed.commands(),
         &[close_command(CONTENT, ChangeReason::OutsidePress)]
     );
-    assert_eq!(tooltip.last_close(), Some(DismissReason::OutsidePress));
+    assert_eq!(tooltip.last_close(), Some(ChangeReason::OutsidePress));
     assert!(!tooltip.state().is_open());
 }
 

@@ -10,6 +10,7 @@ use std::cell::Cell;
 use std::rc::Rc;
 use std::sync::LazyLock;
 
+use zenui_behavior::kernel::ChangeReason;
 use zenui_behavior::locale::CivilDate;
 use zenui_behavior::locale::calendar::YearMonth;
 use zenui_runtime::{
@@ -186,7 +187,8 @@ pub(crate) fn mount_date_picker(
     let open_picker: Rc<dyn Fn()> = {
         let controller = controller.clone();
         Rc::new(move || {
-            controller.open();
+            // 触发按钮与 Alt+ArrowDown 都是 trigger 激活，不是控制器调用。
+            controller.open_pressed();
             if controller.is_open()
                 && let Some(target) = date.get().or(today)
             {
@@ -264,7 +266,8 @@ pub(crate) fn mount_date_picker(
             Key::Enter => {
                 commit();
                 if controller.is_open() {
-                    controller.close();
+                    // Enter 提交了已输入的内容：关闭原因不是程序化调用。
+                    controller.close_with(ChangeReason::InputCommit);
                 }
             }
             Key::ArrowDown
@@ -304,7 +307,7 @@ pub(crate) fn mount_date_picker(
             }
             commit();
             if controller.is_open() {
-                controller.close();
+                controller.close_with(ChangeReason::TriggerPress);
             } else {
                 open_picker();
             }

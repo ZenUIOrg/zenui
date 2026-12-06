@@ -12,8 +12,8 @@ use std::rc::{Rc, Weak};
 
 use zenui_behavior::kernel::{BehaviorHost, BehaviorKey, ChangeReason, Command, RuntimeClock};
 use zenui_behavior::popup::{
-    DismissReason, FocusRestore, PopupChange, PopupConfig, PopupEvent, PopupId, PopupOwnership,
-    PopupStack, PopupUpdate,
+    FocusRestore, PopupChange, PopupConfig, PopupEvent, PopupId, PopupOwnership, PopupStack,
+    PopupUpdate,
 };
 use zenui_behavior::roving::{
     RovingAxis, RovingBehavior, RovingConfig, RovingDirection, RovingEvent, RovingItem,
@@ -527,22 +527,22 @@ pub(crate) fn mount(
 }
 
 /// 支撑身份或几何已经失效的关闭原因；它们强制关闭且不等待父级同步。
-fn lifecycle_close(reason: DismissReason) -> bool {
+fn lifecycle_close(reason: ChangeReason) -> bool {
     matches!(
         reason,
-        DismissReason::TriggerUnmounted
-            | DismissReason::WindowClosed
-            | DismissReason::WindowHidden
-            | DismissReason::AnchorLost
-            | DismissReason::AnchorHidden
+        ChangeReason::TriggerUnmounted
+            | ChangeReason::WindowClosed
+            | ChangeReason::WindowHidden
+            | ChangeReason::AnchorLost
+            | ChangeReason::AnchorHidden
     )
 }
 
 /// 用户取消语义的关闭来源；组合框据此恢复未提交文本。
-fn cancels_text(reason: DismissReason) -> bool {
+fn cancels_text(reason: ChangeReason) -> bool {
     matches!(
         reason,
-        DismissReason::Escape | DismissReason::OutsidePress | DismissReason::FocusLost
+        ChangeReason::EscapeKey | ChangeReason::OutsidePress | ChangeReason::FocusOut
     )
 }
 
@@ -940,11 +940,12 @@ impl ComboboxInner {
                         self.request_open(true, ChangeReason::TriggerPress);
                     }
                 }
+                // Alt+ArrowUp 是组合框的关闭键，与 Escape 同义。
                 Key::ArrowUp => {
                     event.consume();
                     if self.is_open() {
                         self.cancel_pending();
-                        self.request_open(false, ChangeReason::TriggerPress);
+                        self.request_open(false, ChangeReason::EscapeKey);
                     }
                 }
                 _ => {}

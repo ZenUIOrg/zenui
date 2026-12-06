@@ -63,10 +63,7 @@ fn ignore_drops_the_duplicate_without_touching_the_queue() {
 
     toast.advance(50);
     assert_eq!(toast.poll().fired(), 1, "the original deadline stands");
-    assert_eq!(
-        toast.closed()[0].reason(),
-        zenui_behavior::popup::DismissReason::Timeout
-    );
+    assert_eq!(toast.closed()[0].reason(), ChangeReason::Timeout);
 }
 
 #[test]
@@ -145,10 +142,7 @@ fn replacement_matches_pending_entries_too() {
     );
     toast.advance(1);
     assert_eq!(toast.poll().fired(), 1);
-    assert_eq!(
-        toast.closed()[0].reason(),
-        zenui_behavior::popup::DismissReason::Timeout
-    );
+    assert_eq!(toast.closed()[0].reason(), ChangeReason::Timeout);
 }
 
 #[test]

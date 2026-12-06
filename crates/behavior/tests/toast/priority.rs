@@ -1,7 +1,6 @@
 //! 优先级准入、驱逐顺序与待显示晋升顺序。
 
 use zenui_behavior::kernel::ChangeReason;
-use zenui_behavior::popup::DismissReason;
 use zenui_behavior::toast::{ToastConfig, ToastPriority};
 
 use crate::support::{Harness, close_command, open};
@@ -28,7 +27,7 @@ fn a_stronger_toast_evicts_the_weakest_visible_one() {
     );
     assert_eq!(toast.closed().len(), 1);
     assert_eq!(toast.closed()[0].id(), low);
-    assert_eq!(toast.closed()[0].reason(), DismissReason::Overflow);
+    assert_eq!(toast.closed()[0].reason(), ChangeReason::Overflow);
 
     let targets: Vec<_> = toast
         .visible()
@@ -69,7 +68,7 @@ fn eviction_chooses_the_oldest_of_the_weakest() {
         ]
     );
     assert_eq!(toast.closed()[0].id(), oldest_low);
-    assert_eq!(toast.closed()[0].reason(), DismissReason::Overflow);
+    assert_eq!(toast.closed()[0].reason(), ChangeReason::Overflow);
 }
 
 #[test]

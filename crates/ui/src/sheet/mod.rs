@@ -59,7 +59,7 @@ pub type DrawerController = SheetController;
 ///     >
 ///         <view class="flex-col gap-2">
 ///             <text>"Panel content"</text>
-///             <button label="Apply" on:click={move || controller.close()}>"Apply"</button>
+///             <button label="Apply" on:click={move || controller.close_pressed()}>"Apply"</button>
 ///         </view>
 ///     </Sheet>
 /// }
@@ -127,7 +127,7 @@ pub fn Sheet(
 ///             controller={controller.clone()}
 ///             trigger={trigger}
 ///         >
-///             <button label="Close" on:click={move || controller.close()}>"Close"</button>
+///             <button label="Close" on:click={move || controller.close_pressed()}>"Close"</button>
 ///         </Drawer>
 ///     </view>
 /// }

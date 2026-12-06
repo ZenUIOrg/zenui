@@ -11,6 +11,7 @@ use std::cell::RefCell;
 use std::rc::Rc;
 use std::time::Duration;
 
+use zenui_behavior::kernel::ChangeReason;
 use zenui_macro::view;
 use zenui_presentation::SnapshotAttr;
 use zenui_runtime::{FakeClock, Intent, Key, Modifiers, MountPlan, Runtime, signal};
@@ -290,7 +291,7 @@ fn escape_closes_an_open_tooltip() {
     assert_eq!(overlay_open(&fixture.runtime), Some(false));
     assert_eq!(
         fixture.controller.last_close(),
-        Some(zenui_behavior::popup::DismissReason::Escape)
+        Some(ChangeReason::EscapeKey)
     );
 }
 
@@ -306,7 +307,7 @@ fn pointer_leave_closes_a_plain_tooltip_immediately() {
     assert_eq!(overlay_open(&fixture.runtime), Some(false));
     assert_eq!(
         fixture.controller.last_close(),
-        Some(zenui_behavior::popup::DismissReason::PointerLeave)
+        Some(ChangeReason::TriggerHover)
     );
 }
 
@@ -320,7 +321,7 @@ fn hover_card_content_intent_cancels_the_close_grace() {
     fixture.runtime.click_label("Leave anchor").expect("leave");
     assert_eq!(
         fixture.controller.pending_close_reason(),
-        Some(zenui_behavior::popup::DismissReason::PointerLeave)
+        Some(ChangeReason::TriggerHover)
     );
 
     // 宽限未到期前进入内容：取消待关闭，浮层保持打开。
@@ -381,7 +382,7 @@ fn hover_card_content_focus_keeps_it_open_across_the_anchor_blur() {
     assert!(!fixture.controller.is_open());
     assert_eq!(
         fixture.controller.last_close(),
-        Some(zenui_behavior::popup::DismissReason::FocusLost)
+        Some(ChangeReason::FocusOut)
     );
 }
 
@@ -405,7 +406,7 @@ fn focus_opens_after_the_delay_and_blur_closes() {
     assert!(!fixture.controller.is_open());
     assert_eq!(
         fixture.controller.last_close(),
-        Some(zenui_behavior::popup::DismissReason::FocusLost)
+        Some(ChangeReason::FocusOut)
     );
 }
 
@@ -469,7 +470,7 @@ fn disabling_an_open_tooltip_closes_it_explicitly() {
     assert_eq!(overlay_open(&fixture.runtime), Some(false));
     assert_eq!(
         fixture.controller.last_close(),
-        Some(zenui_behavior::popup::DismissReason::Explicit)
+        Some(ChangeReason::Imperative)
     );
     assert!(
         fixture
@@ -765,7 +766,7 @@ fn window_hidden_closes_and_cancels_pending_timers() {
     assert_eq!(overlay_open(&fixture.runtime), Some(false));
     assert_eq!(
         fixture.controller.last_close(),
-        Some(zenui_behavior::popup::DismissReason::WindowHidden)
+        Some(ChangeReason::WindowHidden)
     );
 }
 

@@ -8,7 +8,6 @@ use std::time::Duration;
 use zenui_behavior::kernel::{
     BehaviorHost, BehaviorKey, ChangeReason, Command, DispatchReport, FakeClock, TimerReport,
 };
-use zenui_behavior::popup::DismissReason;
 use zenui_behavior::tooltip::{TooltipBehavior, TooltipConfig, TooltipEvent, TooltipState};
 
 /// 测试命令目标；生产行为使用 `ElementRef`。
@@ -211,7 +210,7 @@ impl Harness {
     }
 
     /// 最近一次关闭原因。
-    pub fn last_close(&self) -> Option<DismissReason> {
+    pub fn last_close(&self) -> Option<ChangeReason> {
         self.state().last_close()
     }
 }

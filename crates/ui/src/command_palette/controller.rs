@@ -12,8 +12,8 @@ use std::rc::Rc;
 
 use zenui_behavior::kernel::{BehaviorHost, BehaviorKey, ChangeReason, Command, RuntimeClock};
 use zenui_behavior::popup::{
-    DismissReason, FocusRestore, PopupChange, PopupConfig, PopupEvent, PopupId, PopupOwnership,
-    PopupStack, PopupUpdate,
+    FocusRestore, PopupChange, PopupConfig, PopupEvent, PopupId, PopupOwnership, PopupStack,
+    PopupUpdate,
 };
 use zenui_behavior::roving::{RovingAxis, RovingBehavior, RovingConfig, RovingEvent, RovingItem};
 use zenui_behavior::selection::{SelectionItem, SelectionMode, SelectionModel};
@@ -261,14 +261,14 @@ pub(crate) fn resolve_active(
 }
 
 /// 生命周期原因；模拟关闭不等待受控父级同步。
-fn lifecycle_close(reason: DismissReason) -> bool {
+fn lifecycle_close(reason: ChangeReason) -> bool {
     matches!(
         reason,
-        DismissReason::TriggerUnmounted
-            | DismissReason::WindowClosed
-            | DismissReason::WindowHidden
-            | DismissReason::AnchorLost
-            | DismissReason::AnchorHidden
+        ChangeReason::TriggerUnmounted
+            | ChangeReason::WindowClosed
+            | ChangeReason::WindowHidden
+            | ChangeReason::AnchorLost
+            | ChangeReason::AnchorHidden
     )
 }
 
@@ -415,16 +415,22 @@ impl CommandPaletteController {
         });
     }
 
-    /// 关闭；受控模式只产生提案。关闭原因记为 `Explicit`。
+    /// 程序化关闭；受控模式只产生提案。
     pub fn close(&self) {
+        self.close_with(ChangeReason::Imperative);
+    }
+
+    /// 命令项被执行后关闭；受控模式只产生提案。
+    pub fn close_item(&self) {
+        self.close_with(ChangeReason::ItemPress);
+    }
+
+    fn close_with(&self, reason: ChangeReason) {
         self.with_core(|core| {
             if core.open_signal.is_none() {
                 if core.stack.is_open(core.id) {
                     let id = core.id;
-                    core.dispatch(PopupEvent::RequestClose {
-                        id,
-                        reason: ChangeReason::Imperative,
-                    });
+                    core.dispatch(PopupEvent::RequestClose { id, reason });
                 }
                 core.request_observation();
                 return;
@@ -434,10 +440,7 @@ impl CommandPaletteController {
                 return;
             }
             let id = core.id;
-            core.dispatch(PopupEvent::RequestClose {
-                id,
-                reason: ChangeReason::Imperative,
-            });
+            core.dispatch(PopupEvent::RequestClose { id, reason });
         });
     }
 
@@ -1070,7 +1073,8 @@ impl PaletteInner {
             self.sync_selected();
         }
         self.controller.notify_select(key);
-        self.controller.close();
+        // 执行一个命令项之后关闭：原因是被选中的那一项，不是程序化调用。
+        self.controller.close_item();
     }
 
     fn sync_selected(&self) {

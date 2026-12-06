@@ -11,7 +11,8 @@ use zenui::ui::behavior::kernel::{ChangeDetails, ChangeReason, ChangeSource};
 
 use zenui::prelude::*;
 use zenui::ui::{
-    Checkbox, CheckboxValue, RadioGroup, RadioGroupConfig, RadioItem, Switch, ToggleControlConfig,
+    ButtonOptions, Checkbox, CheckboxValue, RadioGroup, RadioGroupConfig, RadioItem, Switch,
+    SwitchValue, ToggleButton, ToggleControlConfig, TogglePressed,
 };
 
 fn labeled<'a>(snapshot: &'a PresentationSnapshot, label: &str) -> &'a SnapshotElement {
@@ -904,6 +905,238 @@ fn cancelling_a_controlled_proposal_withdraws_it_and_the_request_can_repeat() {
         Some(false),
         "the parent never wrote the value, so the controlled checkbox stays off"
     );
+}
+
+/// 取消矩阵里的组件。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Part {
+    Checkbox,
+    Switch,
+    ToggleButton,
+}
+
+/// 取消矩阵里的所有权。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Owner {
+    Uncontrolled,
+    Controlled,
+}
+
+/// 取消矩阵里的输入通道。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Input {
+    Pointer,
+    Keyboard,
+    Accessibility,
+}
+
+impl Input {
+    /// 这个通道在共享词表里的来源。
+    const fn source(self) -> ChangeSource {
+        match self {
+            Self::Pointer => ChangeSource::Mouse,
+            Self::Keyboard => ChangeSource::Keyboard,
+            Self::Accessibility => ChangeSource::Virtual,
+        }
+    }
+}
+
+/// 一次回调收到的目标值、原因、来源，以及回调返回时是否已取消。
+type Matrix = Rc<RefCell<Vec<(bool, ChangeReason, ChangeSource, bool)>>>;
+
+fn record(seen: &Matrix, cancel: bool) -> impl Fn(bool, ChangeDetails) + 'static {
+    let seen = Rc::clone(seen);
+    move |value: bool, details: ChangeDetails| {
+        if cancel {
+            details.cancel();
+        }
+        seen.borrow_mut().push((
+            value,
+            details.reason(),
+            details.source(),
+            details.is_canceled(),
+        ));
+    }
+}
+
+#[component]
+fn MatrixCheckbox(
+    owner: Owner,
+    initial: bool,
+    cancel: bool,
+    seen: Matrix,
+) -> MountResult<MountPlan> {
+    let value = signal(initial);
+    let checked = match owner {
+        Owner::Uncontrolled => CheckboxValue::from(initial),
+        Owner::Controlled => CheckboxValue::controlled(value),
+    };
+    view! {
+        <view>
+            <Checkbox
+                checked={checked}
+                label="Cell"
+                config={ToggleControlConfig::default()}
+                on_change={record(&seen, cancel)}
+            />
+        </view>
+    }
+}
+
+#[component]
+fn MatrixSwitch(owner: Owner, initial: bool, cancel: bool, seen: Matrix) -> MountResult<MountPlan> {
+    let value = signal(initial);
+    let checked = match owner {
+        Owner::Uncontrolled => SwitchValue::from(initial),
+        Owner::Controlled => SwitchValue::from(value),
+    };
+    view! {
+        <view>
+            <Switch
+                checked={checked}
+                label="Cell"
+                config={ToggleControlConfig::default()}
+                on_change={record(&seen, cancel)}
+            />
+        </view>
+    }
+}
+
+#[component]
+fn MatrixToggle(owner: Owner, initial: bool, cancel: bool, seen: Matrix) -> MountResult<MountPlan> {
+    let value = signal(initial);
+    let pressed = match owner {
+        Owner::Uncontrolled => TogglePressed::from(initial),
+        Owner::Controlled => TogglePressed::from(value),
+    };
+    view! {
+        <view>
+            <ToggleButton
+                label="Cell"
+                pressed={pressed}
+                on_change={record(&seen, cancel)}
+                options={ButtonOptions::default()}
+            />
+        </view>
+    }
+}
+
+fn mount_matrix(part: Part, owner: Owner, initial: bool, cancel: bool) -> (Runtime, Matrix) {
+    let seen: Matrix = Rc::new(RefCell::new(Vec::new()));
+    let probe = Rc::clone(&seen);
+    let mut runtime = Runtime::with_clock(FakeClock::new());
+    runtime
+        .mount(move || match part {
+            Part::Checkbox => view! {
+                <MatrixCheckbox owner={owner} initial={initial} cancel={cancel} seen={Rc::clone(&probe)} />
+            },
+            Part::Switch => view! {
+                <MatrixSwitch owner={owner} initial={initial} cancel={cancel} seen={Rc::clone(&probe)} />
+            },
+            Part::ToggleButton => view! {
+                <MatrixToggle owner={owner} initial={initial} cancel={cancel} seen={Rc::clone(&probe)} />
+            },
+        })
+        .expect("mount");
+    (runtime, seen)
+}
+
+/// 已提交的值；切换按钮发布 `pressed`，复选框与开关发布 `checked`。
+fn committed(runtime: &Runtime, part: Part) -> Option<bool> {
+    let snapshot = runtime.presentation().expect("snapshot");
+    let element = labeled(&snapshot, "Cell");
+    match part {
+        Part::Checkbox | Part::Switch => element.checked(),
+        Part::ToggleButton => Some(element.pressed()),
+    }
+}
+
+/// 经指定通道激活一次；辅助技术通道显式提出 `proposed`。
+fn activate(runtime: &mut Runtime, input: Input, proposed: bool) {
+    let node = labeled(&runtime.presentation().expect("snapshot"), "Cell").id();
+    match input {
+        Input::Pointer => {
+            let rect = Rect::new(0.0, 0.0, 40.0, 20.0);
+            for kind in [PointerEventKind::Down, PointerEventKind::Up] {
+                runtime
+                    .dispatch_pointer(
+                        PointerInput::new(kind, 1, PointerType::Mouse, Point::new(4.0, 4.0))
+                            .with_button(Some(MouseButton::Primary))
+                            .with_hit_path(Some(HitPath::new(vec![HitLevel::new(node, rect)]))),
+                    )
+                    .expect("pointer turn");
+            }
+        }
+        Input::Keyboard => {
+            runtime.focus("Cell").expect("focus the control");
+            runtime
+                .dispatch_intent(Intent::keydown(node, Key::Space, Modifiers::default()))
+                .expect("space activates");
+        }
+        Input::Accessibility => {
+            runtime
+                .change_node(node, proposed)
+                .expect("accessibility toggle");
+        }
+    }
+}
+
+#[test]
+fn every_component_reports_one_reason_and_source_per_activation_in_both_directions() {
+    for part in [Part::Checkbox, Part::Switch, Part::ToggleButton] {
+        for owner in [Owner::Uncontrolled, Owner::Controlled] {
+            for initial in [false, true] {
+                for input in [Input::Pointer, Input::Keyboard, Input::Accessibility] {
+                    for cancel in [false, true] {
+                        let (mut runtime, seen) = mount_matrix(part, owner, initial, cancel);
+                        activate(&mut runtime, input, !initial);
+                        assert_eq!(
+                            *seen.borrow(),
+                            [(!initial, ChangeReason::Press, input.source(), cancel)],
+                            "{part:?} {owner:?} initial={initial} {input:?} cancel={cancel}"
+                        );
+                        // 未取消的非受控变化提交；取消或受控都不提交本地值。
+                        let expected = if owner == Owner::Uncontrolled && !cancel {
+                            !initial
+                        } else {
+                            initial
+                        };
+                        assert_eq!(
+                            committed(&runtime, part),
+                            Some(expected),
+                            "{part:?} {owner:?} initial={initial} {input:?} cancel={cancel}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn a_cancelled_change_is_withdrawn_so_the_same_request_is_asked_again() {
+    for part in [Part::Checkbox, Part::Switch, Part::ToggleButton] {
+        for owner in [Owner::Uncontrolled, Owner::Controlled] {
+            for initial in [false, true] {
+                let (mut runtime, seen) = mount_matrix(part, owner, initial, true);
+                for _ in 0..2 {
+                    activate(&mut runtime, Input::Keyboard, !initial);
+                }
+                assert_eq!(
+                    seen.borrow().len(),
+                    2,
+                    "{part:?} {owner:?} initial={initial}"
+                );
+                assert!(
+                    seen.borrow()
+                        .iter()
+                        .all(|entry| entry.0 == !initial && entry.3),
+                    "{part:?} {owner:?} initial={initial}"
+                );
+                assert_eq!(committed(&runtime, part), Some(initial));
+            }
+        }
+    }
 }
 
 #[test]

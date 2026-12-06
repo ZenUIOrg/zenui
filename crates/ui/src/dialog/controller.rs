@@ -343,11 +343,11 @@ impl DialogCore {
                     if self.open_signal.is_none()
                         && matches!(
                             reason,
-                            zenui_behavior::popup::DismissReason::AnchorLost
-                                | zenui_behavior::popup::DismissReason::AnchorHidden
-                                | zenui_behavior::popup::DismissReason::WindowHidden
-                                | zenui_behavior::popup::DismissReason::WindowClosed
-                                | zenui_behavior::popup::DismissReason::TriggerUnmounted
+                            ChangeReason::AnchorLost
+                                | ChangeReason::AnchorHidden
+                                | ChangeReason::WindowHidden
+                                | ChangeReason::WindowClosed
+                                | ChangeReason::TriggerUnmounted
                         )
                     {
                         self.notify_change(false);

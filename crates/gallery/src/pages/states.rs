@@ -223,7 +223,7 @@ pub(crate) fn StatesPage() -> MountResult<MountPlan> {
                             current={2_usize}
                             total_pages={6usize}
                             label="Results"
-                            on_change={|_page: usize| {}}
+                            on_change={|_page: usize, _details: ChangeDetails| {}}
                             options={PaginationOptions::default()}
                         />
                     </view>

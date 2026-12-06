@@ -4,7 +4,12 @@ use crate::kernel::ChangeReason;
 
 use super::config::PopupId;
 
-/// 一次关闭的原因。
+/// 弹层栈内部的关闭分类。
+///
+/// 这是输入侧与收敛机制的类型：它决定提案优先级、焦点恢复与生命周期
+/// 失效记忆，并作为 [`PopupEvent::RequestDismiss`] 的载荷。**它不是公开的
+/// 关闭原因**——公开的关闭原因一律是 [`ChangeReason`]，见
+/// [`PopupChange::Closed`] 与 [`PopupChange::DismissRequested`]。
 ///
 /// 原因互斥：一次关闭只记录一个值。受控模式下多个关闭提案按
 /// [`DismissReason::priority`] 收敛，最终同步关闭时报告最强的一个；非受控
@@ -34,6 +39,8 @@ pub enum DismissReason {
     WindowClosed,
     /// trigger 卸载。
     TriggerUnmounted,
+    /// 父层关闭：子项随父项一起关闭，不是被这次输入直接关掉的。
+    ParentClose,
     /// 显式关闭：程序化请求或受控 `open` 提交为 `false` 且没有更强的提案。
     Explicit,
     /// 自动消失：toast 队列的计时器到期。
@@ -48,10 +55,14 @@ pub enum DismissReason {
 }
 
 impl From<DismissReason> for ChangeReason {
-    /// 弹层关闭原因到共享 change 词表的全映射。
+    /// 弹层内部分类到共享 change 词表的全映射。
     ///
     /// `Explicit` 是没有更强提案时的默认关闭，对应程序化请求；
     /// 指针离开锚点对应 hover 生命周期；其余一一对应。
+    ///
+    /// 栈在有更具体的原因时直接使用它（例如
+    /// [`PopupEvent::RequestClose`] 携带的 `ClosePress`），本映射只服务于
+    /// [`PopupEvent::RequestDismiss`] 与没有提案时的回退。
     fn from(reason: DismissReason) -> Self {
         match reason {
             DismissReason::OutsidePress => Self::OutsidePress,
@@ -63,6 +74,7 @@ impl From<DismissReason> for ChangeReason {
             DismissReason::WindowHidden => Self::WindowHidden,
             DismissReason::WindowClosed => Self::WindowClosed,
             DismissReason::TriggerUnmounted => Self::TriggerUnmounted,
+            DismissReason::ParentClose => Self::ParentClose,
             DismissReason::Explicit => Self::Imperative,
             DismissReason::Timeout => Self::Timeout,
             DismissReason::Overflow => Self::Overflow,
@@ -82,6 +94,7 @@ impl DismissReason {
         match self {
             Self::Explicit => 10,
             Self::TriggerUnmounted => 9,
+            Self::ParentClose => 8,
             Self::WindowClosed => 8,
             Self::WindowHidden => 7,
             Self::AnchorLost => 6,
@@ -234,6 +247,14 @@ pub enum PopupEvent {
         /// 目标项。
         id: PopupId,
     },
+    /// 父层关闭；无条件关闭目标项（包括受控项），不恢复焦点。
+    ///
+    /// 父项消失后子项不再有可用的父层；子项的原因是「父层关闭」，不是
+    /// 父项那次输入的原因。
+    ParentClose {
+        /// 目标项。
+        id: PopupId,
+    },
     /// 进入动画完成；`Opening` → `Open`。其他阶段忽略。
     EnterFinished {
         /// 目标项。
@@ -255,6 +276,9 @@ pub enum PopupEvent {
 /// 变化按发生顺序排列；关闭子项时子项的变化先于父项。适配器用
 /// `Closed { reason }` 驱动 `on_close` 回调、`DismissRequested` 请求父级
 /// 关闭受控项、`OpenRequested` 请求父级打开受控项。
+///
+/// 两个关闭变化的原因都是 [`ChangeReason`]：公开的关闭原因只有一套词表，
+/// [`DismissReason`] 只在栈内部用于提案收敛。
 #[non_exhaustive]
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum PopupChange {
@@ -270,8 +294,8 @@ pub enum PopupChange {
     Closed {
         /// 目标项。
         id: PopupId,
-        /// 唯一关闭原因。
-        reason: DismissReason,
+        /// 唯一关闭原因；与同一次 `Close` 命令携带的原因相同。
+        reason: ChangeReason,
     },
     /// 受控项请求打开；父级应把 `open` 置为 `true` 并调用 `SetOpen`。
     OpenRequested {
@@ -282,7 +306,7 @@ pub enum PopupChange {
     DismissRequested {
         /// 目标项。
         id: PopupId,
-        /// 当前最强提案原因；后续更强提案会再发一条。
-        reason: DismissReason,
+        /// 当前最强提案的公开原因；后续更强提案会再发一条。
+        reason: ChangeReason,
     },
 }

@@ -218,7 +218,7 @@ pub(crate) fn alert_actions(
         let controller = controller.clone();
         move || {
             on_confirm.call();
-            controller.close();
+            controller.close_pressed();
         }
     };
 

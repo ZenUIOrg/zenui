@@ -27,7 +27,7 @@ fn escape_targets_only_the_topmost_and_never_falls_through() {
         update.commands(),
         &[close_command("lower", ChangeReason::EscapeKey)]
     );
-    assert_eq!(update.changes(), &[closed(lower, DismissReason::Escape)]);
+    assert_eq!(update.changes(), &[closed(lower, ChangeReason::EscapeKey)]);
 }
 
 #[test]
@@ -43,7 +43,7 @@ fn escape_closes_nested_children_before_their_parent() {
         update.commands(),
         &[close_command("child", ChangeReason::EscapeKey)]
     );
-    assert_eq!(update.changes(), &[closed(child, DismissReason::Escape)]);
+    assert_eq!(update.changes(), &[closed(child, ChangeReason::EscapeKey)]);
     assert_phase(&stack, child, PopupPhase::Closed);
     assert_phase(&stack, parent, PopupPhase::Open);
 
@@ -52,7 +52,7 @@ fn escape_closes_nested_children_before_their_parent() {
         update.commands(),
         &[close_command("parent", ChangeReason::EscapeKey)]
     );
-    assert_eq!(update.changes(), &[closed(parent, DismissReason::Escape)]);
+    assert_eq!(update.changes(), &[closed(parent, ChangeReason::EscapeKey)]);
 }
 
 #[test]
@@ -74,8 +74,8 @@ fn an_outside_press_on_the_page_closes_every_dismissible_entry_top_down() {
     assert_eq!(
         update.changes(),
         &[
-            closed(upper, DismissReason::OutsidePress),
-            closed(lower, DismissReason::OutsidePress),
+            closed(upper, ChangeReason::OutsidePress),
+            closed(lower, ChangeReason::OutsidePress),
         ]
     );
 }
@@ -100,7 +100,7 @@ fn an_outside_press_inside_the_parent_closes_only_its_children() {
     );
     assert_eq!(
         update.changes(),
-        &[closed(child, DismissReason::OutsidePress)]
+        &[closed(child, ChangeReason::OutsidePress)]
     );
     assert_phase(&stack, child, PopupPhase::Closed);
     assert_phase(&stack, parent, PopupPhase::Open);
@@ -150,7 +150,7 @@ fn nested_modals_dismiss_one_barrier_at_a_time() {
     );
     assert_eq!(
         update.changes(),
-        &[closed(inner, DismissReason::OutsidePress)]
+        &[closed(inner, ChangeReason::OutsidePress)]
     );
     assert_phase(&stack, outer, PopupPhase::Open);
     assert_eq!(stack.topmost_modal(), Some(outer));
@@ -227,7 +227,7 @@ fn focus_loss_keeps_an_entry_whose_subtree_received_focus() {
     );
     assert_eq!(
         inside_parent.changes(),
-        &[closed(child, DismissReason::FocusLost)]
+        &[closed(child, ChangeReason::FocusOut)]
     );
     assert_phase(&stack, parent, PopupPhase::Open);
 
@@ -236,10 +236,7 @@ fn focus_loss_keeps_an_entry_whose_subtree_received_focus() {
         outside.commands(),
         &[close_command("parent", ChangeReason::FocusOut)]
     );
-    assert_eq!(
-        outside.changes(),
-        &[closed(parent, DismissReason::FocusLost)]
-    );
+    assert_eq!(outside.changes(), &[closed(parent, ChangeReason::FocusOut)]);
 }
 
 #[test]
@@ -282,7 +279,7 @@ fn anchor_visibility_and_anchor_loss_close_with_distinct_reasons() {
     );
     assert_eq!(
         hidden.changes(),
-        &[closed(anchored, DismissReason::AnchorHidden)]
+        &[closed(anchored, ChangeReason::AnchorHidden)]
     );
 
     // 重新打开要求最新事实可见；`true` 本身不重开，但解除不可见前置条件。
@@ -298,7 +295,7 @@ fn anchor_visibility_and_anchor_loss_close_with_distinct_reasons() {
     );
     assert_eq!(
         lost.changes(),
-        &[closed(anchored, DismissReason::AnchorLost)]
+        &[closed(anchored, ChangeReason::AnchorLost)]
     );
 }
 
@@ -320,7 +317,7 @@ fn anchor_hidden_policy_does_not_disable_anchor_loss() {
     let lost = stack.apply(PopupEvent::AnchorLost { id: anchored });
     assert_eq!(
         lost.changes(),
-        &[closed(anchored, DismissReason::AnchorLost)]
+        &[closed(anchored, ChangeReason::AnchorLost)]
     );
 }
 
@@ -343,7 +340,7 @@ fn trigger_unmount_closes_and_clears_the_restore_target() {
     );
     assert_eq!(
         update.changes(),
-        &[closed(id, DismissReason::TriggerUnmounted)]
+        &[closed(id, ChangeReason::TriggerUnmounted)]
     );
     assert_eq!(stack.trigger(id), None);
     assert_eq!(
@@ -386,7 +383,7 @@ fn window_hidden_respects_the_policy_and_window_closed_closes_everything() {
     );
     assert_eq!(
         hidden.changes(),
-        &[closed(regular, DismissReason::WindowHidden)]
+        &[closed(regular, ChangeReason::WindowHidden)]
     );
     assert_phase(&stack, persistent, PopupPhase::Open);
 
@@ -397,7 +394,7 @@ fn window_hidden_respects_the_policy_and_window_closed_closes_everything() {
     );
     assert_eq!(
         closed_window.changes(),
-        &[closed(persistent, DismissReason::WindowClosed)]
+        &[closed(persistent, ChangeReason::WindowClosed)]
     );
     assert_eq!(stack.open_ids().count(), 0);
 }
@@ -435,7 +432,7 @@ fn a_dismiss_reason_is_exclusive_and_stable_while_closing() {
     request_open(&mut stack, id);
 
     let escaped = stack.apply(PopupEvent::Escape);
-    assert_eq!(escaped.changes(), &[closed(id, DismissReason::Escape)]);
+    assert_eq!(escaped.changes(), &[closed(id, ChangeReason::EscapeKey)]);
     assert_phase(&stack, id, PopupPhase::Closing);
 
     let outside = stack.apply(PopupEvent::OutsidePress { hit: None });
@@ -461,7 +458,7 @@ fn controlled_proposals_keep_the_strongest_reason() {
     let outside = stack.apply(PopupEvent::OutsidePress { hit: None });
     assert_eq!(
         outside.changes(),
-        &[dismiss_requested(id, DismissReason::OutsidePress)]
+        &[dismiss_requested(id, ChangeReason::OutsidePress)]
     );
     // 焦点离开是外点的副产物：优先级更低，不升级提案。
     let focus = stack.apply(PopupEvent::FocusChanged { to: None });
@@ -473,7 +470,7 @@ fn controlled_proposals_keep_the_strongest_reason() {
     let escape = stack.apply(PopupEvent::Escape);
     assert_eq!(
         escape.changes(),
-        &[dismiss_requested(id, DismissReason::Escape)]
+        &[dismiss_requested(id, ChangeReason::EscapeKey)]
     );
 
     let closed_update = set_open(&mut stack, id, false);
@@ -483,7 +480,7 @@ fn controlled_proposals_keep_the_strongest_reason() {
     );
     assert_eq!(
         closed_update.changes(),
-        &[closed(id, DismissReason::Escape)]
+        &[closed(id, ChangeReason::EscapeKey)]
     );
 }
 
@@ -501,7 +498,7 @@ fn request_dismiss_commits_the_behavior_supplied_reason() {
         update.commands(),
         &[close_command("tip", ChangeReason::TriggerHover)]
     );
-    assert_eq!(update.changes(), &[closed(id, DismissReason::PointerLeave)]);
+    assert_eq!(update.changes(), &[closed(id, ChangeReason::TriggerHover)]);
     assert_phase(&stack, id, PopupPhase::Closed);
 }
 
@@ -520,14 +517,14 @@ fn request_dismiss_is_a_controlled_proposal_like_other_user_causes() {
     });
     assert_eq!(
         proposed.changes(),
-        &[dismiss_requested(id, DismissReason::PointerLeave)]
+        &[dismiss_requested(id, ChangeReason::TriggerHover)]
     );
     assert_phase(&stack, id, PopupPhase::Open);
 
     let escaped = stack.apply(PopupEvent::Escape);
     assert_eq!(
         escaped.changes(),
-        &[dismiss_requested(id, DismissReason::Escape)],
+        &[dismiss_requested(id, ChangeReason::EscapeKey)],
         "escape outranks pointer leave"
     );
     let weaker = stack.apply(PopupEvent::RequestDismiss {
@@ -543,7 +540,7 @@ fn request_dismiss_is_a_controlled_proposal_like_other_user_causes() {
     );
     assert_eq!(
         closed_update.changes(),
-        &[closed(id, DismissReason::Escape)]
+        &[closed(id, ChangeReason::EscapeKey)]
     );
 }
 

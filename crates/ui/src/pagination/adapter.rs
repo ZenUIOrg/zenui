@@ -6,7 +6,7 @@
 //! 因此导航后不需要重建整棵分页。
 
 use std::rc::Rc;
-use zenui_behavior::kernel::ChangeSource;
+use zenui_behavior::kernel::{ChangeDetails, ChangeReason, ChangeSource, resolve_source};
 
 use zenui_runtime::{
     ElementRef, Memo, MountError, MountPlan, MountResult, Read, Signal, element_ref, memo, signal,
@@ -40,12 +40,14 @@ fn control_button(
     label: &'static str,
     children: Vec<PlanNode>,
     disabled: BoolProp,
-    activate: Rc<dyn Fn(Option<ChangeSource>)>,
+    reason: ChangeReason,
+    activate: Rc<dyn Fn(Option<ChangeSource>, ChangeReason)>,
 ) -> MountResult<PlanNode> {
     mount_action_element(
         element_ref(),
         &stats_base(disabled),
         activate,
+        reason,
         "button",
         control_styles(),
         Vec::new(),
@@ -81,11 +83,11 @@ pub(crate) fn mount_pagination(
     };
     let current: Memo<usize> = memo(move || clamp_page(source_signal.get(), total));
 
-    let request: Rc<dyn Fn(usize)> = {
+    let request: Rc<dyn Fn(usize, ChangeDetails)> = {
         let disabled = disabled.clone();
         let handler = on_change;
         let source = source_signal;
-        Rc::new(move |page: usize| {
+        Rc::new(move |page: usize, details: ChangeDetails| {
             if disabled.get() {
                 return;
             }
@@ -93,10 +95,15 @@ pub(crate) fn mount_pagination(
             if current.get() == target {
                 return;
             }
+            // 回调先于提交：cancel() 阻止非受控值写入，受控模式本来
+            // 就不写。
+            handler.call(target, details.clone());
+            if details.is_canceled() {
+                return;
+            }
             if !controlled {
                 source.set(target);
             }
-            handler.call(target);
         })
     };
 
@@ -109,19 +116,30 @@ pub(crate) fn mount_pagination(
         "First page",
         vec![icon_node("chevron-left"), icon_node("chevron-left")],
         first_disabled.clone(),
+        ChangeReason::FirstPress,
         {
             let request = Rc::clone(&request);
-            Rc::new(move |_source: Option<ChangeSource>| request(1))
+            Rc::new(move |source: Option<ChangeSource>, reason: ChangeReason| {
+                request(
+                    1,
+                    ChangeDetails::new(reason, resolve_source(reason, source, None)),
+                );
+            })
         },
     )?;
     let previous = control_button(
         "Previous page",
         vec![icon_node("chevron-left")],
         first_disabled,
+        ChangeReason::PreviousPress,
         {
             let request = Rc::clone(&request);
-            Rc::new(move |_source: Option<ChangeSource>| {
-                request(current.get().saturating_sub(1).max(1))
+            Rc::new(move |source: Option<ChangeSource>, reason: ChangeReason| {
+                let page = current.get().saturating_sub(1).max(1);
+                request(
+                    page,
+                    ChangeDetails::new(reason, resolve_source(reason, source, None)),
+                );
             })
         },
     )?;
@@ -129,18 +147,31 @@ pub(crate) fn mount_pagination(
         "Next page",
         vec![icon_node("chevron-right")],
         last_disabled.clone(),
+        ChangeReason::NextPress,
         {
             let request = Rc::clone(&request);
-            Rc::new(move |_source: Option<ChangeSource>| request((current.get() + 1).min(total)))
+            Rc::new(move |source: Option<ChangeSource>, reason: ChangeReason| {
+                let page = (current.get() + 1).min(total);
+                request(
+                    page,
+                    ChangeDetails::new(reason, resolve_source(reason, source, None)),
+                );
+            })
         },
     )?;
     let last = control_button(
         "Last page",
         vec![icon_node("chevron-right"), icon_node("chevron-right")],
         last_disabled,
+        ChangeReason::LastPress,
         {
             let request = Rc::clone(&request);
-            Rc::new(move |_source: Option<ChangeSource>| request(total))
+            Rc::new(move |source: Option<ChangeSource>, reason: ChangeReason| {
+                request(
+                    total,
+                    ChangeDetails::new(reason, resolve_source(reason, source, None)),
+                );
+            })
         },
     )?;
 
@@ -191,7 +222,7 @@ fn page_slot(
     window: Memo<Vec<PageSlot>>,
     current: Memo<usize>,
     disabled: BoolProp,
-    request: Rc<dyn Fn(usize)>,
+    request: Rc<dyn Fn(usize, ChangeDetails)>,
 ) -> PlanNode {
     let slot: Memo<PageSlot> = memo(move || window.get()[slot_index]);
     let shown = Read::from(memo(move || matches!(slot.get(), PageSlot::Page(_))));
@@ -213,9 +244,11 @@ fn page_slot(
             let request = Rc::clone(&request);
             let activate = {
                 let request = Rc::clone(&request);
-                Rc::new(move |_source: Option<ChangeSource>| {
+                Rc::new(move |source: Option<ChangeSource>, reason: ChangeReason| {
                     if let PageSlot::Page(page) = slot.get() {
-                        request(page);
+                        let details =
+                            ChangeDetails::new(reason, resolve_source(reason, source, None));
+                        request(page, details);
                     }
                 })
             };
@@ -226,7 +259,13 @@ fn page_slot(
                         && event.proposed()
                         && let PageSlot::Page(page) = slot.get()
                     {
-                        request(page);
+                        // 辅助技术的选择提案没有可按下命令：原因仍是
+                        // 这一页被选中，来源取事件自带的输入来源。
+                        let reason = ChangeReason::ItemPress;
+                        let source = ChangeSource::of_input(event.source(), None);
+                        let details =
+                            ChangeDetails::new(reason, resolve_source(reason, Some(source), None));
+                        request(page, details);
                     }
                 }
             };
@@ -234,6 +273,7 @@ fn page_slot(
                 page_ref,
                 &stats_base(disabled.clone()),
                 activate,
+                ChangeReason::ItemPress,
                 "button",
                 page_styles(),
                 Vec::new(),
