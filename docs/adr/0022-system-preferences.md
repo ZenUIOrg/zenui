@@ -1,6 +1,7 @@
 ---
-status: accepted
+status: superseded-in-part
 date: 2026-11-26
+superseded_by: [0073]
 ---
 
 # System preferences are host inputs for high contrast and text scale

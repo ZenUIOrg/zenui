@@ -1,7 +1,8 @@
 ---
-status: accepted
+status: superseded-in-part
 date: 2026-12-06
 supersedes: [0070]
+superseded_by: [0073]
 ---
 
 # 高对比度下悬停与按下底色不反色

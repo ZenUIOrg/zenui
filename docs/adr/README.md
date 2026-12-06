@@ -26,7 +26,7 @@
 | [0019](0019-text-edit-origin-and-revision.md) | Text edit lineage classifies settlements, stale values and external resets | accepted | 2026-11-26 | supersedes [0014](0014-text-edit-history.md) |
 | [0020](0020-application-segmentation-data.md) | Application segmentation data enters Parley through its dictionary provider | accepted | 2026-11-26 | - |
 | [0021](0021-text-assets-contract.md) | Text assets are validated at cache construction and default to no system fallback | accepted | 2026-11-26 | - |
-| [0022](0022-system-preferences.md) | System preferences are host inputs for high contrast and text scale | accepted | 2026-11-26 | - |
+| [0022](0022-system-preferences.md) | System preferences are host inputs for high contrast and text scale | superseded-in-part | 2026-11-26 | superseded by [0073](0073-style-engine-is-a-css-cascade.md) |
 | [0026](0026-published-presentation-updates-and-deltas.md) | ADR-0026: Published presentation updates and renderer-side delta application | accepted | 2026-11-27 | - |
 | [0027](0027-reactive-slot-recycling-and-cleanup.md) | Signal/Memo 槽位回收、消费者索引与 owner cleanup 边界 | accepted | 2026-11-28 | - |
 | [0028](0028-virtual-workspace-and-facade.md) | 虚拟 workspace 与 `crates/zenui` facade | superseded-in-part | 2026-12-01 | superseded by [0033](0033-external-renderer-composition.md) |
@@ -43,17 +43,17 @@
 | [0039](0039-generic-row-identity-and-for-data-entry.md) | 通用行身份与 `For` 数据入口 | accepted | 2026-12-01 | - |
 | [0040](0040-unified-ui-node-arena-and-presentation-identity.md) | 统一 UI 节点 arena 与呈现身份 | accepted | 2026-12-01 | - |
 | [0041](0041-public-test-host.md) | 公共测试宿主 `zenui-test` | accepted | 2026-12-01 | - |
-| [0042](0042-incremental-presentation-contract.md) | 增量呈现契约：快照结构共享、保留布局与 damage | accepted | 2026-12-01 | - |
+| [0042](0042-incremental-presentation-contract.md) | 增量呈现契约：快照结构共享、保留布局与 damage | superseded-in-part | 2026-12-01 | superseded by [0078](0078-incremental-emit-and-damage-closed-encode.md) |
 | [0043](0043-node-level-context-menu-runtime.md) | 节点级上下文菜单的运行时契约 | accepted | 2026-12-01 | supersedes [0013](0013-menu-and-tray-host-services.md) |
 | [0044](0044-typed-vocabulary-and-semantics.md) | 类型化词汇与语义：单一 registry、封闭 Role、快照 Semantics | accepted | 2026-12-01 | - |
-| [0045](0045-design-tokens-and-theming.md) | 设计 token、样式词表与主题 | superseded-in-part | 2026-12-01 | superseded by [0067](0067-bounded-relation-conditions-and-skin-as-data.md) |
+| [0045](0045-design-tokens-and-theming.md) | 设计 token、样式词表与主题 | superseded-in-part | 2026-12-01 | superseded by [0067](0067-bounded-relation-conditions-and-skin-as-data.md), [0073](0073-style-engine-is-a-css-cascade.md) |
 | [0046](0046-element-references-and-component-capabilities.md) | ElementRef 与组件能力 | superseded-in-part | 2026-12-01 | 计时能力由 [0063](0063-runtime-deadline-scheduling.md) 取代（已接受）；dismiss 与 set_timer 由 [0065](0065-element-ref-capability-surface.md) 移除（已接受）；dismiss 生命周期由 [0064](0064-overlay-facts-and-lifecycle.md) 取代（已接受） |
 | [0047](0047-unified-pointer-input.md) | 统一指针、悬停、滚轮与笔/触控输入 | accepted | 2026-12-01 | - |
 | [0048](0048-nested-scroll-containers.md) | 嵌套滚动容器与视口虚拟化 | accepted | 2026-12-01 | supersedes [0010](0010-scroll-is-presentation-state.md), [0011](0011-windowed-for-mounting.md) |
 | [0049](0049-overlay-stacking-and-anchored-placement.md) | Overlay 层、层叠与锚点放置 | accepted | 2026-12-01 | - |
 | [0050](0050-focus-scopes-and-roving-focus.md) | 焦点作用域、模态语义与 roving focus | accepted | 2026-12-01 | - |
 | [0051](0051-text-editor-model.md) | 文本编辑器模型：多行、内部滚动与输入变体 | accepted | 2026-12-01 | - |
-| [0052](0052-renderer-owned-motion-and-paint-effects.md) | Renderer 拥有的动效、阴影与变换 | accepted | 2026-12-01 | - |
+| [0052](0052-renderer-owned-motion-and-paint-effects.md) | Renderer 拥有的动效、阴影与变换 | superseded-in-part | 2026-12-01 | superseded by [0077](0077-paint-groups-and-transform-aware-hit-testing.md), [0079](0079-motion-on-computed-values.md) |
 | [0053](0053-behavior-kernel.md) | 行为内核：显式状态机与命令 | accepted | 2026-12-01 | - |
 | [0054](0054-uia-contract-matrix.md) | UIA 契约矩阵与真实性 | accepted | 2026-12-01 | - |
 | [0055](0055-ui-crate-and-facade.md) | UI crate、facade 与宏根路径 | accepted | 2026-12-01 | supersedes [0032](0032-public-api-tiers.md) |
@@ -61,26 +61,26 @@
 | [0057](0057-test-architecture-and-budgets.md) | 测试架构、预算与确定性验证 | accepted | 2026-12-01 | - |
 | [0058](0058-direction-rtl-and-locale.md) | 方向、RTL 与 locale 约定 | accepted | 2026-12-01 | - |
 | [0059](0059-image-content-leaf.md) | 2D 图像内容叶与图像管线 | accepted | 2026-12-01 | - |
-| [0060](0060-grid-and-size-conditions.md) | Grid 布局模式与尺寸条件 | accepted | 2026-12-01 | - |
+| [0060](0060-grid-and-size-conditions.md) | Grid 布局模式与尺寸条件 | superseded-in-part | 2026-12-01 | superseded by [0073](0073-style-engine-is-a-css-cascade.md) |
 | [0061](0061-color-glyphs-and-emoji-fallback.md) | 彩色字形与 Emoji 回退 | accepted | 2026-12-01 | - |
 | [0062](0062-window-framed-overlays.md) | 窗口框架 overlay 与模态层 | accepted | 2026-12-03 | - |
 | [0063](0063-runtime-deadline-scheduling.md) | 运行时截止调度与注入时钟 | accepted | 2026-12-04 | supersedes [0046](0046-element-references-and-component-capabilities.md) |
 | [0064](0064-overlay-facts-and-lifecycle.md) | Overlay 事实交付与生命周期关闭 | accepted | 2026-12-04 | supersedes [0046](0046-element-references-and-component-capabilities.md) |
 | [0065](0065-element-ref-capability-surface.md) | ElementRef 能力面收口：移除 dismiss 与 set_timer | accepted | 2026-12-04 | supersedes [0046](0046-element-references-and-component-capabilities.md) |
-| [0066](0066-unstyled-primitives-and-part-model.md) | 原语去样式化与部件模型 | accepted | 2026-12-06 | supersedes [0056](0056-component-api-conventions.md) |
-| [0067](0067-bounded-relation-conditions-and-skin-as-data.md) | 有界关系条件与皮肤即数据 | superseded-in-part | 2026-12-06 | supersedes [0045](0045-design-tokens-and-theming.md); superseded by [0069](0069-condition-stacking.md) |
-| [0068](0068-shadcn-skin-crate-and-second-public-path.md) | zenui-shadcn 皮肤 crate 与第二条公共路径 | accepted | 2026-12-06 | - |
-| [0069](0069-condition-stacking.md) | 条件叠加表示与叠加 rank | accepted | 2026-12-06 | supersedes [0067](0067-bounded-relation-conditions-and-skin-as-data.md) |
-| [0070](0070-shadcn-theme-roles-and-oklch.md) | shadcn 语义颜色角色、oklch 转换与对比度契约 | superseded-in-part | 2026-12-06 | superseded by [0072](0072-high-contrast-state-fills.md) |
+| [0066](0066-unstyled-primitives-and-part-model.md) | 原语去样式化与部件模型 | superseded-in-part | 2026-12-06 | supersedes [0056](0056-component-api-conventions.md); superseded by [0074](0074-cascade-order-follows-tailwind.md) |
+| [0067](0067-bounded-relation-conditions-and-skin-as-data.md) | 有界关系条件与皮肤即数据 | superseded-in-part | 2026-12-06 | supersedes [0045](0045-design-tokens-and-theming.md); superseded by [0069](0069-condition-stacking.md), [0073](0073-style-engine-is-a-css-cascade.md), [0076](0076-authoring-surfaces-and-css-text.md) |
+| [0068](0068-shadcn-skin-crate-and-second-public-path.md) | zenui-shadcn 皮肤 crate 与第二条公共路径 | superseded-in-part | 2026-12-06 | superseded by [0074](0074-cascade-order-follows-tailwind.md) |
+| [0069](0069-condition-stacking.md) | 条件叠加表示与叠加 rank | superseded | 2026-12-06 | supersedes [0067](0067-bounded-relation-conditions-and-skin-as-data.md); superseded by [0073](0073-style-engine-is-a-css-cascade.md) |
+| [0070](0070-shadcn-theme-roles-and-oklch.md) | shadcn 语义颜色角色、oklch 转换与对比度契约 | superseded-in-part | 2026-12-06 | superseded by [0072](0072-high-contrast-state-fills.md), [0073](0073-style-engine-is-a-css-cascade.md) |
 | [0071](0071-apg-pattern-validation.md) | APG pattern 校验的归属与扫描方式 | accepted | 2026-12-06 | - |
-| [0072](0072-high-contrast-state-fills.md) | 高对比度下悬停与按下底色不反色 | accepted | 2026-12-06 | supersedes [0070](0070-shadcn-theme-roles-and-oklch.md) |
-| [0073](0073-style-engine-is-a-css-cascade.md) | 样式引擎按 CSS 级联建模，Tailwind 是前端 | proposed | 2026-12-06 | 接受后取代 [0045](0045-design-tokens-and-theming.md)、[0060](0060-grid-and-size-conditions.md)、[0067](0067-bounded-relation-conditions-and-skin-as-data.md)、[0069](0069-condition-stacking.md)、[0022](0022-system-preferences.md)、[0070](0070-shadcn-theme-roles-and-oklch.md) 的相关条款 |
-| [0074](0074-cascade-order-follows-tailwind.md) | 级联顺序取自 Tailwind v4.3.5 | proposed | 2026-12-06 | 接受后取代 [0066](0066-unstyled-primitives-and-part-model.md)、[0068](0068-shadcn-skin-crate-and-second-public-path.md) 的 class 合并规则 |
-| [0075](0075-box-model-and-css-defaults.md) | 盒模型与 CSS 默认值 | proposed | 2026-12-06 | - |
-| [0076](0076-authoring-surfaces-and-css-text.md) | 作者面：运行时 class、开放属性、CSS 文本与作用域样式表 | proposed | 2026-12-06 | 接受后取代 [0067](0067-bounded-relation-conditions-and-skin-as-data.md) 的 `DataKey` 封闭词表 |
-| [0077](0077-paint-groups-and-transform-aware-hit-testing.md) | 绘制组、变换后的几何消费者与层叠上下文 | proposed | 2026-12-06 | 接受后取代 [0052](0052-renderer-owned-motion-and-paint-effects.md) 的"transform 只作用于绘制" |
-| [0078](0078-incremental-emit-and-damage-closed-encode.md) | 增量发射与损伤闭合编码 | proposed | 2026-12-06 | 接受后取代 [0042](0042-incremental-presentation-contract.md) 的"不做局部 GPU 呈现"与"UIA 不做增量" |
-| [0079](0079-motion-on-computed-values.md) | 计算值上的动效与布局过渡 | proposed | 2026-12-06 | 接受后取代 [0052](0052-renderer-owned-motion-and-paint-effects.md) 的"动画布局本身" |
+| [0072](0072-high-contrast-state-fills.md) | 高对比度下悬停与按下底色不反色 | superseded-in-part | 2026-12-06 | supersedes [0070](0070-shadcn-theme-roles-and-oklch.md); superseded by [0073](0073-style-engine-is-a-css-cascade.md) |
+| [0073](0073-style-engine-is-a-css-cascade.md) | 样式引擎按 CSS 级联建模，Tailwind 是前端 | accepted | 2026-12-06 | supersedes [0022](0022-system-preferences.md), [0045](0045-design-tokens-and-theming.md), [0060](0060-grid-and-size-conditions.md), [0067](0067-bounded-relation-conditions-and-skin-as-data.md), [0069](0069-condition-stacking.md), [0070](0070-shadcn-theme-roles-and-oklch.md), [0072](0072-high-contrast-state-fills.md) |
+| [0074](0074-cascade-order-follows-tailwind.md) | 级联顺序取自 Tailwind v4.3.5 | accepted | 2026-12-06 | supersedes [0066](0066-unstyled-primitives-and-part-model.md), [0068](0068-shadcn-skin-crate-and-second-public-path.md) |
+| [0075](0075-box-model-and-css-defaults.md) | 盒模型与 CSS 默认值 | accepted | 2026-12-06 | - |
+| [0076](0076-authoring-surfaces-and-css-text.md) | 作者面：运行时 class、开放属性、CSS 文本与作用域样式表 | accepted | 2026-12-06 | supersedes [0067](0067-bounded-relation-conditions-and-skin-as-data.md) |
+| [0077](0077-paint-groups-and-transform-aware-hit-testing.md) | 绘制组、变换后的几何消费者与层叠上下文 | accepted | 2026-12-06 | supersedes [0052](0052-renderer-owned-motion-and-paint-effects.md) |
+| [0078](0078-incremental-emit-and-damage-closed-encode.md) | 增量发射与损伤闭合编码 | accepted | 2026-12-06 | supersedes [0042](0042-incremental-presentation-contract.md) |
+| [0079](0079-motion-on-computed-values.md) | 计算值上的动效与布局过渡 | accepted | 2026-12-06 | supersedes [0052](0052-renderer-owned-motion-and-paint-effects.md) |
 | 0023 | （未使用） | - | - | 编号保留，不复用 |
 | 0024 | （未使用） | - | - | 编号保留，不复用 |
 | 0025 | （未使用） | - | - | 编号保留，不复用 |

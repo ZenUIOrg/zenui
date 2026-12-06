@@ -1,7 +1,8 @@
 ---
-status: accepted
+status: superseded
 date: 2026-12-06
 supersedes: [0067]
+superseded_by: [0073]
 ---
 
 # 条件叠加表示与叠加 rank

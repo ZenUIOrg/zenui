@@ -1,7 +1,7 @@
 ---
 status: superseded-in-part
 date: 2026-12-06
-superseded_by: [0072]
+superseded_by: [0072, 0073]
 ---
 
 # shadcn 语义颜色角色、oklch 转换与对比度契约

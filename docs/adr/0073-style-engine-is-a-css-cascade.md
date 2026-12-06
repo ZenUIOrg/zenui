@@ -1,6 +1,7 @@
 ---
-status: proposed
+status: accepted
 date: 2026-12-06
+supersedes: [0022, 0045, 0060, 0067, 0069, 0070, 0072]
 ---
 
 # 样式引擎按 CSS 级联建模，Tailwind 是前端
@@ -24,7 +25,7 @@ date: 2026-12-06
 ## 后果
 
 - `Property` 的封闭变体、`Condition` 的 `Layer` 列表、`rank` 与 `MAX_LAYERS` 退役；`PropertyId` 改为长写与简写的属性登记表。退役按 crate 迁移，不一次切换。
-- 接受后取代 0045 的词表部分、0060 的"不引入 CSS selector、任意字符串、媒体查询解析器或运行时样式解释器"与 rank 顺序条款、0067、0069、0022 的字面色条款、0070 的高对比度取值表；届时两边登记 `supersedes` 与 `superseded_by`。
+- 取代 0045 的词表部分、0060 的"不引入 CSS selector、任意字符串、媒体查询解析器或运行时样式解释器"与 rank 顺序条款、0067、0069、0022 的字面色条款、0070 的高对比度取值表与 0072 的高对比度取值机制；两边已登记 `supersedes` 与 `superseded_by`。
 - 新增 crate 要同时更新 `ARCHITECTURE.md` 的 crate 表与 `xtask` 的依赖规则表。
 - 设计见 [样式引擎-方案](../design/样式引擎-方案.md)。
 
