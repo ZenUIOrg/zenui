@@ -164,6 +164,49 @@ fn click_and_tap_activate_exactly_once() {
 }
 
 #[test]
+fn a_configured_activation_reason_reaches_both_activation_paths() {
+    // 适配器按控件角色声明激活原因（分页的方向控件、集合成员等）；行为不
+    // 猜测，也不把它换回默认的 `Press`。
+    for reason in [
+        ChangeReason::PreviousPress,
+        ChangeReason::NextPress,
+        ChangeReason::FirstPress,
+        ChangeReason::LastPress,
+        ChangeReason::ItemPress,
+    ] {
+        let behavior = behavior().activation_reason(reason);
+        let expected = [Command::Activate {
+            target: TARGET,
+            reason,
+        }];
+        for event in [
+            PressableEvent::Click,
+            PressableEvent::Tap,
+            key(ActivationKey::Enter, false),
+            key(ActivationKey::Space, false),
+        ] {
+            let transition = behavior.transition(&behavior.initial(), event);
+            assert_eq!(transition.commands(), &expected, "{reason:?} via {event:?}");
+        }
+    }
+}
+
+#[test]
+fn the_default_activation_reason_is_press() {
+    let behavior = behavior();
+    for event in [PressableEvent::Click, key(ActivationKey::Enter, false)] {
+        let transition = behavior.transition(&behavior.initial(), event);
+        assert_eq!(
+            transition.commands(),
+            &[Command::Activate {
+                target: TARGET,
+                reason: ChangeReason::Press,
+            }]
+        );
+    }
+}
+
+#[test]
 fn pointer_down_and_up_never_activate_by_themselves() {
     let behavior = behavior();
     let started = behavior.transition(&behavior.initial(), down(1));

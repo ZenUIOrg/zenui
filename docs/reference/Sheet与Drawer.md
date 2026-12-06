@@ -99,9 +99,10 @@ view! {
 
 | 原因 | 组件来源 | Sheet | Drawer（非模态） | Drawer（模态） |
 | --- | --- | --- | --- | --- |
-| `Escape` | 框架子树内的 keydown | 关闭 | 焦点在面板内时关闭 | 关闭 |
+| `EscapeKey` | 框架子树内的 keydown | 关闭 | 焦点在面板内时关闭 | 关闭 |
 | `OutsidePress` | 背板或 dismiss 层的 `pointerdown` | 按 `outside_press_dismiss` 关闭，默认开 | 默认不渲染外点层；显式开启后关闭 | 关闭，默认开 |
-| `Explicit` | `controller.close()`、动作按钮、受控父级写入 `false` | 关闭 | 关闭 | 关闭 |
+| `ClosePress` | Close 部件与动作按钮按下 | 关闭 | 关闭 | 关闭 |
+| `Imperative` | `controller.close()`、受控父级写入 `false` | 关闭 | 关闭 | 关闭 |
 | `WindowHidden` / `WindowClosed` | runtime 生命周期事实经组件挂载的稳定窗口槽交付 | 关闭 | 关闭 | 关闭 |
 
 `SheetOptions::outside_press_dismiss` 未显式设置时跟随模态：模态默认开，非模态默认关。非模态面板默认不渲染 dismiss 层，面板之外的页面继续接收指针输入；显式打开后渲染一个覆盖窗口的透明层，第一次外点按下被它消费并关闭面板，页面交互在打开期间被阻断（与 `Popover` 的 dismiss 层一致）。

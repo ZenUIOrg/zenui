@@ -21,10 +21,10 @@ pub(crate) const fn close_priority(reason: ChangeReason) -> u8 {
         ChangeReason::WindowHidden => 7,
         ChangeReason::AnchorLost => 6,
         ChangeReason::AnchorHidden => 5,
-        ChangeReason::EscapeKey => 4,
+        ChangeReason::EscapeKey | ChangeReason::Back | ChangeReason::Swipe => 4,
         ChangeReason::OutsidePress => 3,
         ChangeReason::TriggerHover => 2,
-        ChangeReason::FocusOut => 1,
+        ChangeReason::FocusOut | ChangeReason::WindowBlur => 1,
         ChangeReason::Timeout | ChangeReason::Overflow => 0,
         _ => 10,
     }
@@ -32,15 +32,17 @@ pub(crate) const fn close_priority(reason: ChangeReason) -> u8 {
 
 /// 关闭原因是否触发 `FocusRestore::Trigger`。
 ///
-/// 焦点已经有新归属的原因不恢复：外点、指针离开与焦点离开已经移动了焦点，
-/// 锚点、窗口与 trigger 原因下恢复目标不可达或已被清除，级联关闭由父层接管
-/// 焦点，自动消失与驱逐没有可恢复的交互。
+/// 焦点已经有新归属的原因不恢复：外点、指针离开、焦点离开与窗口失焦已经
+/// 移动了焦点，锚点、窗口与 trigger 原因下恢复目标不可达或已被清除，级联
+/// 关闭由父层接管焦点，自动消失与驱逐没有可恢复的交互。`Back` 与 `Swipe`
+/// 与 Escape 同级：它们是用户有意做出的关闭，焦点还给 trigger。
 pub(crate) const fn close_restores_focus(reason: ChangeReason) -> bool {
     !matches!(
         reason,
         ChangeReason::OutsidePress
             | ChangeReason::TriggerHover
             | ChangeReason::FocusOut
+            | ChangeReason::WindowBlur
             | ChangeReason::AnchorHidden
             | ChangeReason::AnchorLost
             | ChangeReason::WindowHidden
@@ -84,8 +86,21 @@ mod policy_tests {
         ChangeReason::ClosePress,
     ];
 
+    /// 同级的原因；它们在收敛时互不覆盖。
     #[test]
-    fn parent_close_ties_with_window_closed() {
+    fn the_documented_ties_hold() {
+        assert_eq!(
+            close_priority(ChangeReason::WindowBlur),
+            close_priority(ChangeReason::FocusOut),
+            "window blur is a focus side effect"
+        );
+        for reason in [ChangeReason::Back, ChangeReason::Swipe] {
+            assert_eq!(
+                close_priority(reason),
+                close_priority(ChangeReason::EscapeKey),
+                "{reason:?} is a purposeful dismissal"
+            );
+        }
         assert_eq!(
             close_priority(ChangeReason::ParentClose),
             close_priority(ChangeReason::WindowClosed)
@@ -109,9 +124,36 @@ mod policy_tests {
         assert!(close_restores_focus(ChangeReason::ClosePress));
         assert!(close_restores_focus(ChangeReason::Imperative));
         assert!(close_restores_focus(ChangeReason::EscapeKey));
+        assert!(close_restores_focus(ChangeReason::Back));
+        assert!(close_restores_focus(ChangeReason::Swipe));
         assert!(!close_restores_focus(ChangeReason::OutsidePress));
+        assert!(!close_restores_focus(ChangeReason::WindowBlur));
         assert!(!close_restores_focus(ChangeReason::ParentClose));
         assert!(!close_restores_focus(ChangeReason::Timeout));
+    }
+
+    /// 参考实现的 dismissal 集合是 `escape-key`、`outside-press`、`focus-out`、
+    /// `window-blur`、`back`、`swipe`；它们都不是显式关闭，也不该把焦点还给
+    /// trigger——`back` 与 `swipe` 除外，它们是用户有意做出的关闭。
+    #[test]
+    fn no_dismissal_reason_falls_into_the_explicit_catch_all() {
+        for reason in ChangeReason::ALL {
+            if !reason.is_dismissal() {
+                continue;
+            }
+            assert!(
+                close_priority(reason) < 10,
+                "{reason:?} is a dismissal and must not take explicit priority"
+            );
+            assert_eq!(
+                close_restores_focus(reason),
+                matches!(
+                    reason,
+                    ChangeReason::EscapeKey | ChangeReason::Back | ChangeReason::Swipe
+                ),
+                "{reason:?}"
+            );
+        }
     }
 
     #[test]
@@ -148,7 +190,7 @@ pub enum PopupEvent {
         /// 这次打开的原因；行为不知道是 trigger 按下、悬停还是焦点到达。
         reason: ChangeReason,
     },
-    /// 显式关闭请求；没有更强的提案时按显式关闭收敛。
+    /// 关闭请求；收敛按提交的原因进行，没有更强的提案时由它自己决定。
     RequestClose {
         /// 目标项。
         id: PopupId,

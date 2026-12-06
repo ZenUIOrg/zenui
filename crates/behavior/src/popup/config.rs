@@ -37,11 +37,14 @@ pub enum PopupOwnership {
 pub enum FocusRestore {
     /// 不移动焦点。tooltip 与不移动焦点的浮层使用。
     None,
-    /// 关闭原因为 Escape 或显式关闭时，把焦点还给 trigger。
+    /// 焦点已有新归属的关闭不恢复；其余关闭把焦点还给 trigger。
     ///
-    /// 指针外点、焦点已经移走、锚点失效、trigger 卸载与窗口关闭不恢复：
-    /// 这些原因下焦点已有新的归属或目标已不可达。trigger 卸载后模型清空
-    /// 保存的身份，因此不会把焦点交给复用槽位上的新元素。
+    /// 不恢复的原因：指针外点、指针离开锚点、焦点离开、窗口失焦、锚点失效、
+    /// trigger 卸载、窗口隐藏/关闭、父层关闭，以及自动消失与驱逐——这些原因下
+    /// 焦点已有新的归属、目标已不可达，或根本没有可恢复的交互。Escape、返回、
+    /// 滑动、Close 部件按下与显式关闭恢复。trigger 卸载后模型清空保存的身份，
+    /// 因此不会把焦点交给复用槽位上的新元素。完整判据见
+    /// `popup::event::close_restores_focus`。
     Trigger,
     /// 焦点恢复由 B07 模态作用域负责；模型不产生 `Focus` 命令。
     ///
@@ -71,8 +74,8 @@ pub enum FocusRestore {
 /// - 模态 dialog：`with_modal(true)`、`FocusRestore::Runtime`，通常关闭
 ///   `dismiss_on_focus_loss`，由 B07 把焦点锁在作用域内；
 /// - tooltip：`FocusRestore::None`；指针离开经 `RequestDismiss` 报告
-///   `PointerLeave`，外点与焦点离开仍按各自的策略关闭，由适配器按 hover
-///   生命周期驱动。
+///   `ChangeReason::TriggerHover`，外点与焦点离开仍按各自的策略关闭，由
+///   适配器按 hover 生命周期驱动。
 #[derive(Clone, Debug, PartialEq)]
 pub struct PopupConfig<T> {
     pub(crate) target: T,

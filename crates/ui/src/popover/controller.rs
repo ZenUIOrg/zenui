@@ -571,7 +571,7 @@ impl PopoverCore {
         // C05 在当前基线上没有指针离开原因；外点关闭不恢复焦点，与悬停
         // 关闭的焦点预期一致，且仍由弹层栈拥有唯一的关闭顺序。
         // 指针离开不是外点：外点会移动焦点并可能关闭更深的层。悬停关闭走
-        // 与 tooltip 相同的 `PointerLeave` 路径。
+        // 与 tooltip 相同的 `RequestDismiss(TriggerHover)` 路径。
         self.dispatch(PopupEvent::RequestDismiss {
             id: self.id,
             reason: ChangeReason::TriggerHover,

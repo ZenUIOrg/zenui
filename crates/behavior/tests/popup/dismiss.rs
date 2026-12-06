@@ -1,7 +1,7 @@
 //! dismiss 原因矩阵：外点、Escape、焦点离开、锚点、trigger 与窗口生命周期。
 
 use zenui_behavior::kernel::ChangeReason;
-use zenui_behavior::popup::{FocusRestore, PopupEvent, PopupOwnership, PopupPhase};
+use zenui_behavior::popup::{FocusRestore, PopupConfig, PopupEvent, PopupOwnership, PopupPhase};
 
 use crate::support::{
     assert_phase, close_command, closed, dismiss_requested, panel, register, request_close,
@@ -599,4 +599,78 @@ fn a_weaker_proposal_never_downgrades_a_stronger_one() {
             }
         }
     }
+}
+
+/// 窗口失焦是焦点副作用：它不能压过 Escape 或外点，关闭时也不把焦点还给
+/// trigger。
+fn blur_panel() -> PopupConfig<&'static str> {
+    panel("panel")
+        .with_trigger("trigger")
+        .with_focus_restore(FocusRestore::Trigger)
+}
+
+#[test]
+fn a_window_blur_proposal_never_outranks_a_stronger_one() {
+    for stronger in [ChangeReason::OutsidePress, ChangeReason::EscapeKey] {
+        // 先弱后强：更强的提案替换窗口失焦。
+        let mut upgrade_stack = stack();
+        let upgrade_id = register(
+            &mut upgrade_stack,
+            blur_panel().with_ownership(PopupOwnership::Controlled),
+        );
+        set_open(&mut upgrade_stack, upgrade_id, true);
+        let blurred = upgrade_stack.apply(PopupEvent::RequestDismiss {
+            id: upgrade_id,
+            reason: ChangeReason::WindowBlur,
+        });
+        assert_eq!(
+            blurred.changes(),
+            &[dismiss_requested(upgrade_id, ChangeReason::WindowBlur)]
+        );
+        let upgrade = upgrade_stack.apply(PopupEvent::RequestDismiss {
+            id: upgrade_id,
+            reason: stronger,
+        });
+        assert_eq!(
+            upgrade.changes(),
+            &[dismiss_requested(upgrade_id, stronger)],
+            "{stronger:?} must outrank a window blur"
+        );
+
+        // 先强后弱：窗口失焦不能再降级它。
+        let mut downgrade_stack = stack();
+        let downgrade_id = register(
+            &mut downgrade_stack,
+            blur_panel().with_ownership(PopupOwnership::Controlled),
+        );
+        set_open(&mut downgrade_stack, downgrade_id, true);
+        downgrade_stack.apply(PopupEvent::RequestDismiss {
+            id: downgrade_id,
+            reason: stronger,
+        });
+        let downgrade = downgrade_stack.apply(PopupEvent::RequestDismiss {
+            id: downgrade_id,
+            reason: ChangeReason::WindowBlur,
+        });
+        assert!(
+            downgrade.is_empty(),
+            "a window blur must not downgrade {stronger:?}"
+        );
+    }
+}
+
+#[test]
+fn a_window_blur_close_does_not_restore_focus_to_the_trigger() {
+    let mut stack = stack();
+    let id = register(&mut stack, blur_panel());
+    request_open(&mut stack, id);
+    let closed_update = stack.apply(PopupEvent::RequestDismiss {
+        id,
+        reason: ChangeReason::WindowBlur,
+    });
+    assert_eq!(
+        closed_update.commands(),
+        &[close_command("panel", ChangeReason::WindowBlur)],
+        "a window blur must not restore focus to the trigger"
+    );
 }

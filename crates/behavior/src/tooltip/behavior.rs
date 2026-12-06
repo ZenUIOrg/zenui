@@ -507,7 +507,7 @@ impl<T: Clone> TooltipBehavior<T> {
             cancel_pending(&mut next, &mut emit);
             if next.is_popup_open() {
                 // 禁用的锚点不应继续显示提示；这是程序化关闭，不是用户
-                // 悬停原因，因此记录 Explicit。
+                // 悬停原因，因此报告 `Imperative`。
                 apply_popup(
                     &mut next,
                     PopupEvent::RequestDismiss {

@@ -18,7 +18,6 @@ use std::cell::RefCell;
 use std::fmt;
 use std::rc::Rc;
 
-use zenui_behavior::kernel::ChangeDetails;
 use zenui_macro::component;
 #[allow(
     unused_imports,
@@ -66,27 +65,25 @@ impl From<Signal<usize>> for PaginationCurrent {
     }
 }
 
-/// 页码变化回调：每次边界内导航收到一次目标页码（1 基）与变化详情。
+/// 页码变化回调：每次边界内导航收到一次目标页码（1 基）。
 ///
-/// 详情携带这次导航的原因（页码是 `ItemPress`，首/上/下/末是各自的
-/// `*Press`）与输入来源。回调先于非受控值的提交：`cancel()` 阻止这次
-/// 导航。受控模式只回调提案，由父级决定是否写入 signal。点击当前页、
-/// 在边界继续前进或后退都不产生回调。
+/// 非受控模式先提交本地值再回调；受控模式只回调提案，由父级决定是否写入
+/// signal。点击当前页、在边界继续前进或后退都不产生回调。
 #[derive(Clone)]
-pub struct PaginationHandler(Rc<RefCell<dyn FnMut(usize, ChangeDetails)>>);
+pub struct PaginationHandler(Rc<RefCell<dyn FnMut(usize)>>);
 
 impl PaginationHandler {
     /// 从可重复调用的闭包构造。
-    pub fn new(handler: impl FnMut(usize, ChangeDetails) + 'static) -> Self {
+    pub fn new(handler: impl FnMut(usize) + 'static) -> Self {
         Self(Rc::new(RefCell::new(handler)))
     }
 
-    pub(crate) fn call(&self, page: usize, details: ChangeDetails) {
-        (self.0.borrow_mut())(page, details);
+    pub(crate) fn call(&self, page: usize) {
+        (self.0.borrow_mut())(page);
     }
 }
 
-impl<F: FnMut(usize, ChangeDetails) + 'static> From<F> for PaginationHandler {
+impl<F: FnMut(usize) + 'static> From<F> for PaginationHandler {
     fn from(handler: F) -> Self {
         Self::new(handler)
     }
@@ -171,7 +168,7 @@ impl Default for PaginationOptions {
 ///         current={page}
 ///         total-pages={12}
 ///         label="Results"
-///         on_change={move |next: usize, _details: ChangeDetails| page.set(next)}
+///         on_change={move |next: usize| page.set(next)}
 ///         options={PaginationOptions::new()}
 ///     />
 /// }
