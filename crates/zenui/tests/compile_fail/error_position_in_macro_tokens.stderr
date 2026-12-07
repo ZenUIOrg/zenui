@@ -1,0 +1,11 @@
+error: expected one of `.`, `;`, `?`, `else`, or an operator, found `}`
+  --> tests/compile_fail/error_position_in_macro_tokens.rs:13:17
+   |
+13 |     identity! { { let _flag = true } }
+   |                 ^^^^^^^^^^^^^^^^^^^^ expected one of `.`, `;`, `?`, `else`, or an operator
+
+error: expected one of `.`, `;`, `?`, `else`, or an operator, found `}`
+  --> tests/compile_fail/error_position_in_macro_tokens.rs:19:17
+   |
+19 |     identity! { { let _flag = true } }
+   |                 ^^^^^^^^^^^^^^^^^^^^ expected one of `.`, `;`, `?`, `else`, or an operator

@@ -8,10 +8,12 @@
 //! 这张表。嵌套 item（`fn`、`impl`、`const`、`static`、`mod` …）自带作用域，
 //! 里面的 `view!` 不注入；语法树与 token 流里都是这样，token 流里的 item
 //! 交给 syn 的 item 解析器识别。注入是文本级的：item 位置的宏调用在 token 层
-//! 看不出它展开成什么，它捕获的 token 里的 `view!` 照样拿到这张表。校验与注入
-//! 分开：函数体里每个宏调用的 token 树都扫一遍，藏在任何深度的 `css!` 都报错。
-//! 名字比较不看原始标识符的写法：`r#css!` 与 `css!`、`r#view!` 与 `view!` 各是
-//! 同一个宏。带属性的外层报属性诊断，token 树里 `#[…]` 之后的第一个括号组也算。
+//! 看不出它展开成什么，它捕获的 token 里的 `view!` 照样拿到这张表；属性的 token
+//! 树同样只看 token。校验与注入分开：函数体里每个宏调用与每条属性的 token 树都
+//! 扫一遍，藏在任何深度的 `css!` 都报错；语法树上的嵌套 item 不扫，它自带作用域，
+//! token 树里的 item 不跳过——token 层看不出它展开成函数体的语句还是自带作用域的
+//! item。名字比较不看原始标识符的写法：`r#css!` 与 `css!`、`r#view!` 与 `view!`
+//! 各是同一个宏。带属性的外层报属性诊断，token 树里 `#[…]` 之后的第一个括号组也算。
 
 use proc_macro2::{Delimiter, Group, Spacing, TokenStream, TokenTree};
 use quote::{format_ident, quote};
@@ -135,14 +137,17 @@ fn push_attribute(stack: &mut Vec<Attribute>, attrs: &[Attribute]) {
     }
 }
 
-/// 函数体里每个宏调用的 token 树都扫一遍，找出藏在里面的 `css!`。
+/// 函数体里每个宏调用与每条属性的 token 树都扫一遍，找出藏在里面的 `css!`。
 ///
 /// 校验与注入是两件事：注入按 item 边界跳过，校验不看边界。`view!` 模板、其它
-/// 宏的 token 树、以及 token 树里的 item 里出现的 `css !` 都不是函数体的语句，
-/// 作用域表收集不到，一律报错。看不到的只有 `#[component]` 展开之后才由别的宏
-/// 拼出来的 `css!` 语句；它展开时由 `css!` 自己报编译错误。`r#css!` 同样算
-/// `css!`；带属性的外层报属性诊断，token 树里 `#[…]` 之后的第一个括号组（到
-/// `;` 为止）也算。
+/// 宏的 token 树、token 树里的 item、以及属性自己的 token 树里出现的 `css !` 都不是
+/// 函数体的语句，作用域表收集不到，一律报错。语法树上的嵌套 item 不扫：它自带
+/// 作用域，嵌套的 `#[component]` 各自收集自己的块。token 树里的 item 不跳过：token
+/// 层看不出它展开成函数体的语句还是自带作用域的 item，由宏在函数体里拼出带 `css!`
+/// 的嵌套 `#[component]` 因此也被拒绝。看不到的还有 `#[component]` 展开之后才由
+/// 别的宏拼出来的 `css!` 语句；它展开时由 `css!` 自己报编译错误。`r#css!` 同样算
+/// `css!`；带属性的外层报属性诊断，token 树里 `#[…]` 之后的第一个括号组（到 `;`
+/// 为止）也算。
 struct HiddenCssValidator {
     errors: Vec<syn::Error>,
     /// 包围当前节点、自身带属性的语句、表达式与 match 分支。
@@ -201,13 +206,20 @@ impl VisitMut for HiddenCssValidator {
     fn visit_macro_mut(&mut self, mac: &mut syn::Macro) {
         scan_hidden_css(&mac.tokens, self.attributed.last(), &mut self.errors);
     }
+
+    fn visit_attribute_mut(&mut self, attribute: &mut Attribute) {
+        // 属性宏拿到的是它后面的语句或表达式；属性自己的 token 树里藏着的 `css!`
+        // 永远不是函数体的语句，位置诊断不借用包围它的属性。
+        scan_hidden_css(&quote!(#attribute), None, &mut self.errors);
+    }
 }
 
 /// token 流里任何深度的 `css !` 调用；`attributed` 是包围它的带属性祖先。
 ///
 /// token 层看不到语句边界，属性只能按 token 读：`#` 加一个方括号组是一条
 /// 属性，它作用于本层接下来的第一个括号组（宏调用的实参、块、参数列表……），
-/// 到 `;` 为止；再往后的语句不带这条属性。
+/// 到 `;` 为止；再往后的语句不带这条属性。属性自己的 token 树同样要扫，里面
+/// 藏着的 `css!` 不是语句，报位置诊断。
 fn scan_hidden_css(
     stream: &TokenStream,
     attributed: Option<&Attribute>,
@@ -222,6 +234,9 @@ fn scan_hidden_css(
             && let Some(TokenTree::Group(attribute)) = trees.get(index + 1)
             && attribute.delimiter() == Delimiter::Bracket
         {
+            // 属性自己的 token 树里藏着的 `css!` 不是语句；它后面那个括号组才归
+            // 这条属性管。
+            scan_hidden_css(&attribute.stream(), None, errors);
             let tokens: TokenStream = trees[index..index + 2].iter().cloned().collect();
             if let Some(attribute) = Attribute::parse_outer
                 .parse2(tokens)
@@ -366,6 +381,15 @@ impl VisitMut for ScopeInjector<'_> {
             Err(error) => self.errors.push(error),
         }
     }
+
+    fn visit_meta_list_mut(&mut self, meta: &mut syn::MetaList) {
+        // 属性宏在 `#[component]` 之后才展开：它捕获的 token 里的 `view!` 同样按
+        // 函数体里的 `view!` 处理。
+        match rewrite_tokens(meta.tokens.clone(), self.scope) {
+            Ok(tokens) => meta.tokens = tokens,
+            Err(error) => self.errors.push(error),
+        }
+    }
 }
 
 /// 重写 `#[component]` 的函数体：移除 `css!` 语句并返回作用域表常量的声明。
@@ -413,7 +437,8 @@ pub(crate) fn rewrite_component_body(
 ///   跳过：它自带作用域，等同于写在组件之外。
 /// - `view ! { … }` 补上 `scope = <表>;` 前缀；已经自带前缀时报错。补完不再
 ///   往里递归，那一层由这次 `view!` 展开时自己处理。没有作用域表时不补。
-/// - 其它括号组继续递归。
+/// - 其它括号组继续递归。重建的括号组保留原来的 span，组内的编译错误仍然指向
+///   源码里的位置。
 pub(crate) fn rewrite_tokens(
     stream: TokenStream,
     scope: Option<&syn::Path>,
@@ -447,14 +472,14 @@ pub(crate) fn rewrite_tokens(
                 };
                 output.push(trees[index].clone());
                 output.push(trees[index + 1].clone());
-                output.push(TokenTree::Group(Group::new(group.delimiter(), inner)));
+                output.push(TokenTree::Group(regroup(group, inner)));
                 index += 3;
             }
             _ => {
                 match &trees[index] {
                     TokenTree::Group(group) => {
                         let inner = rewrite_tokens(group.stream(), scope)?;
-                        output.push(TokenTree::Group(Group::new(group.delimiter(), inner)));
+                        output.push(TokenTree::Group(regroup(group, inner)));
                     }
                     other => output.push(other.clone()),
                 }
@@ -463,6 +488,13 @@ pub(crate) fn rewrite_tokens(
         }
     }
     Ok(output.into_iter().collect())
+}
+
+/// 用新的内容重建一个括号组，span 与分隔符沿用原来的。
+fn regroup(group: &Group, stream: TokenStream) -> Group {
+    let mut rebuilt = Group::new(group.delimiter(), stream);
+    rebuilt.set_span(group.span());
+    rebuilt
 }
 
 /// item 的起始关键字；只有这些 token 才尝试按 item 解析。
@@ -631,13 +663,13 @@ fn token_span(stream: TokenStream, path: &[usize]) -> Option<proc_macro2::Span> 
     None
 }
 
-/// token 流是否以 `scope =` 开头。
+/// token 流是否以 `scope =` 开头；`r#scope` 是同一个名字。
 fn starts_with_scope(tokens: &TokenStream) -> bool {
     let mut trees = tokens.clone().into_iter();
     matches!(
         (trees.next(), trees.next()),
         (Some(TokenTree::Ident(name)), Some(TokenTree::Punct(punct)))
-            if name == "scope" && punct.as_char() == '='
+            if is_ident(&name, "scope") && punct.as_char() == '='
     )
 }
 
