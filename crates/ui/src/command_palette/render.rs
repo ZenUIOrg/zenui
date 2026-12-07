@@ -10,7 +10,8 @@
 use std::rc::Rc;
 use std::sync::LazyLock;
 
-use zenui_runtime::Read;
+use zenui_behavior::kernel::ChangeSource;
+use zenui_runtime::{EventSource, Read};
 use zenui_style::vocabulary::{AttrKey, Role};
 use zenui_style::{Color, StyleDeclaration, em, parse_class_literal, token::ColorToken};
 use zenui_view::{
@@ -43,7 +44,11 @@ fn frame(inner: &Rc<PaletteInner>, label: &str, placeholder: &str) -> PlanNode {
     .attr(on_keydown({
         let inner = Rc::clone(inner);
         move |event: &mut KeyEvent| {
-            if event.key() == zenui_runtime::Key::Escape && inner.controller.escape() {
+            if event.key() == zenui_runtime::Key::Escape
+                && inner
+                    .controller
+                    .escape_with_source(Some(ChangeSource::Keyboard))
+            {
                 event.consume();
             }
         }
@@ -51,7 +56,11 @@ fn frame(inner: &Rc<PaletteInner>, label: &str, placeholder: &str) -> PlanNode {
     .attr(on_keydown_bubble({
         let inner = Rc::clone(inner);
         move |event: &mut KeyEvent| {
-            if event.key() == zenui_runtime::Key::Escape && inner.controller.escape() {
+            if event.key() == zenui_runtime::Key::Escape
+                && inner
+                    .controller
+                    .escape_with_source(Some(ChangeSource::Keyboard))
+            {
                 event.consume();
             }
         }
@@ -68,7 +77,9 @@ fn backdrop(inner: &Rc<PaletteInner>) -> PlanNode {
             on_pointer_down({
                 let inner = Rc::clone(inner);
                 move |event: &mut zenui_runtime::PointerEvent| {
-                    inner.controller.outside_press();
+                    let source =
+                        ChangeSource::of_input(EventSource::Pointer, Some(event.pointer_type()));
+                    inner.controller.outside_press_with_source(Some(source));
                     event.consume();
                 }
             }),

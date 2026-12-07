@@ -421,26 +421,28 @@ impl From<Signal<Vec<String>>> for CommandRecents {
     }
 }
 
-/// 打开值变化回调：接收这次请求或提交之后的打开值。
+/// 打开值变化回调：先于提交或记录提案调用，接收 `(open, details)`。
 ///
-/// 受控模式下每次用户意图产生一次调用，参数是提案值；生命周期原因
-/// （窗口隐藏/关闭）强制关闭时也调用一次 `false`。回调可以同步写入 signal。
+/// 无论非受控还是受控，每次打开/关闭请求都在提交前调用一次；回调调用
+/// [`ChangeDetails::cancel`] 在非受控模式下阻止本次提交，在受控模式下撤回本次
+/// 提案（不影响父级直接写入外部 signal）。生命周期原因（窗口隐藏/关闭）强制
+/// 关闭时以不可取消的 `(false, details)` 通知一次。回调可以同步写入 signal。
 #[derive(Clone)]
-pub struct CommandPaletteOpenChange(Rc<dyn Fn(bool)>);
+pub struct CommandPaletteOpenChange(Rc<dyn Fn(bool, ChangeDetails)>);
 
 impl CommandPaletteOpenChange {
     /// 从可重复调用的闭包构造。
-    pub fn new(handler: impl Fn(bool) + 'static) -> Self {
+    pub fn new(handler: impl Fn(bool, ChangeDetails) + 'static) -> Self {
         Self(Rc::new(handler))
     }
 
     /// 调用一次。
-    pub fn call(&self, open: bool) {
-        (self.0)(open);
+    pub fn call(&self, open: bool, details: ChangeDetails) {
+        (self.0)(open, details);
     }
 }
 
-impl<F: Fn(bool) + 'static> From<F> for CommandPaletteOpenChange {
+impl<F: Fn(bool, ChangeDetails) + 'static> From<F> for CommandPaletteOpenChange {
     fn from(handler: F) -> Self {
         Self::new(handler)
     }

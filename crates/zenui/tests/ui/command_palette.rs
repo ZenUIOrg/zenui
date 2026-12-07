@@ -408,3 +408,160 @@ fn command_palette_select_change_details_and_cancel() {
         ]
     );
 }
+
+#[test]
+fn command_palette_open_change_details_item_execute_sources_and_cancel() {
+    use std::cell::Cell;
+    use std::rc::Rc;
+    use zenui::ui::behavior::kernel::{ChangeDetails, ChangeReason, ChangeSource};
+
+    type OpenSeen = Rc<RefCell<Vec<(bool, ChangeReason, ChangeSource)>>>;
+    let open_seen: OpenSeen = Rc::new(RefCell::new(Vec::new()));
+    let cancel_close = Rc::new(Cell::new(false));
+    let mut runtime = Runtime::with_clock(FakeClock::new());
+    runtime
+        .mount({
+            let open_seen = Rc::clone(&open_seen);
+            let cancel_close = Rc::clone(&cancel_close);
+            move || {
+                let controller = CommandPaletteController::new(
+                    CommandPaletteOptions::default().on_open_change(
+                        move |open: bool, details: ChangeDetails| {
+                            open_seen
+                                .borrow_mut()
+                                .push((open, details.reason(), details.source()));
+                            if !open && cancel_close.get() {
+                                details.cancel();
+                            }
+                        },
+                    ),
+                )?;
+                let open_handle = controller.clone();
+                view! {
+                    <view>
+                        <button aria:label="Open palette" on:click={move || open_handle.open()}>"Open"</button>
+                        <CommandPalette label="Commands" commands={commands()} controller={controller} />
+                    </view>
+                }
+            }
+        })
+        .expect("mount palette");
+
+    // 1. 程序化打开 -> (true, Imperative, Programmatic)；Enter 执行项关闭 -> (false, ItemPress, Keyboard)。
+    open(&mut runtime);
+    let input = input_id(&runtime);
+    runtime.focus_node(input).expect("focus input");
+    runtime
+        .keydown_node(input, Key::Enter)
+        .expect("enter execute");
+    assert_eq!(overlay_open(&runtime), Some(false));
+
+    // 2. 触控点击命令项关闭 -> (false, ItemPress, Touch)。
+    open(&mut runtime);
+    let close = runtime
+        .presentation()
+        .expect("snapshot")
+        .find_label("Close file")
+        .expect("Close file")
+        .id();
+    let rect = Rect::new(0.0, 0.0, 120.0, 40.0);
+    let path = HitPath::new(vec![HitLevel::new(close, rect)]);
+    for kind in [PointerEventKind::Down, PointerEventKind::Up] {
+        runtime
+            .dispatch_pointer(
+                PointerInput::new(kind, 1, PointerType::Touch, Point::new(10.0, 10.0))
+                    .with_button(Some(MouseButton::Primary))
+                    .with_buttons(if kind == PointerEventKind::Down {
+                        PointerButtons::new(true, false, false)
+                    } else {
+                        PointerButtons::NONE
+                    })
+                    .with_hit_path(Some(path.clone())),
+            )
+            .expect("touch execute");
+    }
+    assert_eq!(overlay_open(&runtime), Some(false));
+
+    // 3. 非受控 cancel() 阻止 Escape 关闭；放开后 UIA 折叠关闭 -> (false, ClosePress, Virtual)。
+    open(&mut runtime);
+    cancel_close.set(true);
+    let dialog = runtime
+        .presentation()
+        .expect("snapshot")
+        .elements()
+        .find(|el| el.tag() == "overlay")
+        .expect("dialog")
+        .id();
+    runtime
+        .keydown_node(dialog, Key::Escape)
+        .expect("canceled escape");
+    assert_eq!(
+        overlay_open(&runtime),
+        Some(true),
+        "canceled close keeps palette open"
+    );
+
+    cancel_close.set(false);
+    let input = input_id(&runtime);
+    runtime
+        .change_node_with_subject(input, false, ChangeSubject::Expanded)
+        .expect("uia collapse");
+    assert_eq!(overlay_open(&runtime), Some(false));
+
+    assert_eq!(
+        *open_seen.borrow(),
+        vec![
+            (true, ChangeReason::Imperative, ChangeSource::Programmatic),
+            (false, ChangeReason::ItemPress, ChangeSource::Keyboard),
+            (true, ChangeReason::Imperative, ChangeSource::Programmatic),
+            (false, ChangeReason::ItemPress, ChangeSource::Touch),
+            (true, ChangeReason::Imperative, ChangeSource::Programmatic),
+            (false, ChangeReason::EscapeKey, ChangeSource::Keyboard),
+            (false, ChangeReason::ClosePress, ChangeSource::Virtual),
+        ]
+    );
+
+    // 受控模式：cancel() 撤回打开提案，外部 signal 写入 + settle_observations 仍收敛。
+    let controlled_seen: OpenSeen = Rc::new(RefCell::new(Vec::new()));
+    let mut controlled_rt = Runtime::with_clock(FakeClock::new());
+    controlled_rt
+        .mount({
+            let seen = Rc::clone(&controlled_seen);
+            move || {
+                let open_sig = signal(false);
+                let write = open_sig;
+                let controller = CommandPaletteController::new(
+                    CommandPaletteOptions::default()
+                        .open(open_sig)
+                        .on_open_change(move |next: bool, details: ChangeDetails| {
+                            seen.borrow_mut().push((
+                                next,
+                                details.reason(),
+                                details.source(),
+                            ));
+                            details.cancel();
+                        }),
+                )?;
+                let req = controller.clone();
+                view! {
+                    <view>
+                        <button aria:label="Open palette" on:click={move || req.open()}>"Open"</button>
+                        <button aria:label="Force open" on:click={move || write.set(true)}>"Force"</button>
+                        <CommandPalette label="Commands" commands={commands()} controller={controller} />
+                    </view>
+                }
+            }
+        })
+        .expect("mount controlled palette");
+    open(&mut controlled_rt);
+    assert_eq!(overlay_open(&controlled_rt), Some(false));
+    controlled_rt.click_label("Force open").expect("force open");
+    controlled_rt
+        .settle_observations()
+        .expect("settle controlled open");
+    assert_eq!(overlay_open(&controlled_rt), Some(true));
+    assert_eq!(
+        *controlled_seen.borrow(),
+        vec![(true, ChangeReason::Imperative, ChangeSource::Programmatic)]
+    );
+}
