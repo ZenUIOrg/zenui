@@ -8,7 +8,7 @@
 use std::cell::RefCell;
 use std::rc::Rc;
 
-use zenui_behavior::kernel::ChangeReason;
+use zenui_behavior::kernel::{ChangeDetails, ChangeReason, ChangeSource, resolve_source};
 use zenui_behavior::popup::{
     FocusRestore, PopupChange, PopupConfig, PopupEvent, PopupId, PopupOwnership, PopupStack,
     PopupUpdate,
@@ -99,21 +99,36 @@ impl DialogController {
             observation: None,
         };
         core.commit_initial_open();
-        core.sync_from_source();
+        let mut initial_closes = Vec::new();
+        core.sync_from_source(&mut initial_closes);
         let core = Rc::new(RefCell::new(core));
         if controlled {
             let weak = Rc::downgrade(&core);
             let read = core.borrow().source_read.clone();
             let observation = cx.observe_open(read, move |open| {
-                if let Some(core) = weak.upgrade()
-                    && let Ok(mut core) = core.try_borrow_mut()
-                {
+                let Some(core_rc) = weak.upgrade() else {
+                    return;
+                };
+                let (on_close, closes) = {
+                    let Ok(mut core) = core_rc.try_borrow_mut() else {
+                        return;
+                    };
                     let id = core.id;
-                    core.dispatch(PopupEvent::SyncOpen {
-                        id,
-                        open,
-                        reason: ChangeReason::Imperative,
-                    });
+                    let mut closes = Vec::new();
+                    core.apply_event(
+                        PopupEvent::SyncOpen {
+                            id,
+                            open,
+                            reason: ChangeReason::Imperative,
+                        },
+                        &mut closes,
+                    );
+                    (core.options.on_close.clone(), closes)
+                };
+                if let Some(handler) = on_close {
+                    for reason in closes {
+                        handler.call(reason);
+                    }
                 }
             })?;
             core.borrow_mut().observation = Some(observation);
@@ -128,55 +143,46 @@ impl DialogController {
 
     /// 打开；受控模式只产生提案。
     pub fn open(&self) {
-        self.with_core(|core| {
-            if core.open_signal.is_none() {
-                let id = core.id;
-                core.dispatch(PopupEvent::RequestOpen {
-                    id,
-                    reason: ChangeReason::Imperative,
-                });
-                core.request_observation();
-                return;
-            }
-            core.sync_from_source();
-            if core.stack.is_open(core.id) {
-                return;
-            }
-            let id = core.id;
-            core.dispatch(PopupEvent::RequestOpen {
-                id,
-                reason: ChangeReason::Imperative,
-            });
-        });
+        self.request_open_with(ChangeReason::Imperative, None);
     }
 
     /// 程序化关闭；受控模式只产生提案。
     pub fn close(&self) {
-        self.close_with(ChangeReason::Imperative);
+        self.close_with(ChangeReason::Imperative, None);
     }
 
     /// Close 部件按下时关闭；受控模式只产生提案。
     pub fn close_pressed(&self) {
-        self.close_with(ChangeReason::ClosePress);
+        self.close_with(ChangeReason::ClosePress, None);
     }
 
-    fn close_with(&self, reason: ChangeReason) {
-        self.with_core(|core| {
-            if core.open_signal.is_none() {
-                if core.stack.is_open(core.id) {
-                    let id = core.id;
-                    core.dispatch(PopupEvent::RequestClose { id, reason });
-                }
-                core.request_observation();
-                return;
-            }
-            core.sync_from_source();
-            if !core.stack.is_open(core.id) {
-                return;
-            }
-            let id = core.id;
-            core.dispatch(PopupEvent::RequestClose { id, reason });
-        });
+    /// Close 部件按下时关闭并携带路由输入来源。
+    pub(crate) fn close_pressed_with_source(&self, source: Option<ChangeSource>) {
+        self.close_with(ChangeReason::ClosePress, source);
+    }
+
+    fn request_open_with(&self, reason: ChangeReason, source: Option<ChangeSource>) {
+        let Some(id) = self.core.try_borrow().ok().map(|core| core.id) else {
+            return;
+        };
+        let sync_before = self
+            .core
+            .try_borrow()
+            .ok()
+            .is_some_and(|core| core.open_signal.is_some());
+        self.dispatch_change(PopupEvent::RequestOpen { id, reason }, source, sync_before);
+    }
+
+    fn close_with(&self, reason: ChangeReason, source: Option<ChangeSource>) {
+        let Some(id) = self.core.try_borrow().ok().map(|core| core.id) else {
+            return;
+        };
+        let sync_before = self
+            .core
+            .try_borrow()
+            .ok()
+            .is_some_and(|core| core.open_signal.is_some());
+        self.dispatch_change(PopupEvent::RequestClose { id, reason }, source, sync_before);
     }
 
     /// 请求重新观察受控来源；不直接用未提交读数覆写状态机。
@@ -186,53 +192,194 @@ impl DialogController {
 
     /// 背板按下；`outside_press_dismiss(false)` 时是静默无操作。
     pub fn outside_press(&self) {
-        self.with_core(|core| {
-            if !core.options.dismisses_on_outside_press() {
-                return;
-            }
-            core.sync_from_source();
-            core.dispatch(PopupEvent::OutsidePress { hit: None });
-        });
+        self.outside_press_with_source(None);
+    }
+
+    /// 背板按下并携带指针来源；`outside_press_dismiss(false)` 时是静默无操作。
+    pub(crate) fn outside_press_with_source(&self, source: Option<ChangeSource>) {
+        let allowed = self
+            .core
+            .try_borrow()
+            .ok()
+            .is_some_and(|core| core.options.dismisses_on_outside_press());
+        if !allowed {
+            return;
+        }
+        self.dispatch_change(PopupEvent::OutsidePress { hit: None }, source, true);
     }
 
     /// Escape；只有逻辑打开时消费。返回是否消费这次按键。
     pub fn escape(&self) -> bool {
-        self.with_core(|core| {
-            core.sync_from_source();
-            if !core.stack.is_open(core.id) {
+        self.escape_with_source(None)
+    }
+
+    /// Escape 并携带键盘输入来源；只有逻辑打开时消费。返回是否消费这次按键。
+    pub(crate) fn escape_with_source(&self, source: Option<ChangeSource>) -> bool {
+        let (is_open, pre_closes, on_close) = {
+            let Ok(mut core) = self.core.try_borrow_mut() else {
                 return false;
+            };
+            let mut pre_closes = Vec::new();
+            core.sync_from_source(&mut pre_closes);
+            (
+                core.stack.is_open(core.id),
+                pre_closes,
+                core.options.on_close.clone(),
+            )
+        };
+        if let Some(handler) = on_close {
+            for reason in pre_closes {
+                handler.call(reason);
             }
-            core.dispatch(PopupEvent::Escape);
-            true
-        })
+        }
+        if !is_open {
+            return false;
+        }
+        self.dispatch_change(PopupEvent::Escape, source, false);
+        true
     }
 
     /// 窗口隐藏；宿主在窗口失去可见性时调用。
     pub fn window_hidden(&self) {
-        self.with_core(|core| core.dispatch(PopupEvent::WindowHidden));
+        self.dispatch_lifecycle(PopupEvent::WindowHidden);
     }
 
     /// 已提交场景完成 overlay 进入动画；适配器从 `on:enterfinished` 送入。
     pub fn enter_finished(&self) {
-        self.with_core(|core| {
-            core.sync_from_source();
+        self.dispatch_plain(|core| {
             let id = core.id;
-            core.dispatch(PopupEvent::EnterFinished { id });
+            PopupEvent::EnterFinished { id }
         });
     }
 
     /// 已提交场景完成 overlay 退出动画；适配器从 `on:exitfinished` 送入。
     pub fn exit_finished(&self) {
-        self.with_core(|core| {
-            core.sync_from_source();
+        self.dispatch_plain(|core| {
             let id = core.id;
-            core.dispatch(PopupEvent::ExitFinished { id });
+            PopupEvent::ExitFinished { id }
         });
     }
 
     /// 窗口关闭；宿主在窗口关闭时调用，关闭打开项。
     pub fn window_closed(&self) {
-        self.with_core(|core| core.dispatch(PopupEvent::WindowClosed));
+        self.dispatch_lifecycle(PopupEvent::WindowClosed);
+    }
+
+    fn dispatch_plain(&self, make_event: impl FnOnce(&DialogCore) -> PopupEvent) {
+        let (on_close, closes) = {
+            let Ok(mut core) = self.core.try_borrow_mut() else {
+                return;
+            };
+            let mut closes = Vec::new();
+            core.sync_from_source(&mut closes);
+            let event = make_event(&core);
+            core.apply_event(event, &mut closes);
+            (core.options.on_close.clone(), closes)
+        };
+        if let Some(handler) = on_close {
+            for reason in closes {
+                handler.call(reason);
+            }
+        }
+    }
+
+    /// 在提交或记录提案之前调用 `on_open_change`；`details.cancel()` 阻止提交
+    /// 或撤回本次提案，同时不持有核心借用。
+    fn dispatch_change(&self, event: PopupEvent, source: Option<ChangeSource>, sync_before: bool) {
+        let (preview, controlled, on_open_change, on_close, pre_closes) = {
+            let Ok(mut core) = self.core.try_borrow_mut() else {
+                return;
+            };
+            let mut pre_closes = Vec::new();
+            if sync_before {
+                core.sync_from_source(&mut pre_closes);
+            }
+            let preview = core.preview_change(event);
+            let controlled = core.open_signal.is_none();
+            if preview.is_none() && controlled {
+                core.request_observation();
+            }
+            (
+                preview,
+                controlled,
+                core.options.on_open_change.clone(),
+                core.options.on_close.clone(),
+                pre_closes,
+            )
+        };
+        if let Some(handler) = &on_close {
+            for reason in pre_closes {
+                handler.call(reason);
+            }
+        }
+        let Some((target_open, reason)) = preview else {
+            return;
+        };
+        let details = ChangeDetails::new(reason, resolve_source(reason, source, None));
+        if let Some(handler) = on_open_change {
+            handler.call(target_open, details.clone());
+        }
+        if details.is_canceled() {
+            if controlled {
+                let (on_close, closes) = {
+                    let Ok(mut core) = self.core.try_borrow_mut() else {
+                        return;
+                    };
+                    let mut closes = Vec::new();
+                    core.sync_from_source(&mut closes);
+                    core.request_observation();
+                    (core.options.on_close.clone(), closes)
+                };
+                if let Some(handler) = on_close {
+                    for reason in closes {
+                        handler.call(reason);
+                    }
+                }
+            }
+            return;
+        }
+        let (on_close, closes) = {
+            let Ok(mut core) = self.core.try_borrow_mut() else {
+                return;
+            };
+            let mut closes = Vec::new();
+            core.apply_event(event, &mut closes);
+            if controlled {
+                core.sync_from_source(&mut closes);
+                core.request_observation();
+            }
+            (core.options.on_close.clone(), closes)
+        };
+        if let Some(handler) = on_close {
+            for reason in closes {
+                handler.call(reason);
+            }
+        }
+    }
+
+    /// 生命周期强制关闭：先提交关闭，再通知 `on_open_change` 与 `on_close`。
+    fn dispatch_lifecycle(&self, event: PopupEvent) {
+        let (on_open_change, on_close, closes) = {
+            let Ok(mut core) = self.core.try_borrow_mut() else {
+                return;
+            };
+            let mut closes = Vec::new();
+            core.apply_event(event, &mut closes);
+            (
+                core.options.on_open_change.clone(),
+                core.options.on_close.clone(),
+                closes,
+            )
+        };
+        for reason in closes {
+            if let Some(handler) = &on_open_change {
+                let details = ChangeDetails::new(reason, resolve_source(reason, None, None));
+                handler.call(false, details);
+            }
+            if let Some(handler) = &on_close {
+                handler.call(reason);
+            }
+        }
     }
 
     /// 组件与适配器共享的选项。
@@ -296,14 +443,18 @@ impl DialogCore {
             return;
         }
         let id = self.id;
-        self.dispatch(PopupEvent::SetOpen {
-            id,
-            open: true,
-            reason: ChangeReason::Imperative,
-        });
+        let mut ignored = Vec::new();
+        self.apply_event(
+            PopupEvent::SetOpen {
+                id,
+                open: true,
+                reason: ChangeReason::Imperative,
+            },
+            &mut ignored,
+        );
     }
 
-    fn sync_from_source(&mut self) {
+    fn sync_from_source(&mut self, closes: &mut Vec<ChangeReason>) {
         if self.open_signal.is_some() {
             return;
         }
@@ -312,21 +463,47 @@ impl DialogCore {
             return;
         };
         let id = self.id;
-        self.dispatch(PopupEvent::SyncOpen {
-            id,
-            open: desired,
-            reason: ChangeReason::Imperative,
-        });
+        self.apply_event(
+            PopupEvent::SyncOpen {
+                id,
+                open: desired,
+                reason: ChangeReason::Imperative,
+            },
+            closes,
+        );
     }
 
-    fn dispatch(&mut self, event: PopupEvent) {
+    /// 在克隆栈上试跑一次事件，确认它是否会产生一次可取消的打开/关闭变化。
+    fn preview_change(&self, event: PopupEvent) -> Option<(bool, ChangeReason)> {
+        let mut preview = self.stack.clone();
+        let update = preview.apply(event);
+        for change in update.changes() {
+            match change {
+                PopupChange::Opened { .. } | PopupChange::OpenRequested { .. } => {
+                    let reason = match event {
+                        PopupEvent::RequestOpen { reason, .. } => reason,
+                        _ => ChangeReason::Imperative,
+                    };
+                    return Some((true, reason));
+                }
+                PopupChange::Closed { reason, .. }
+                | PopupChange::DismissRequested { reason, .. } => {
+                    return Some((false, *reason));
+                }
+                _ => {}
+            }
+        }
+        None
+    }
+
+    fn apply_event(&mut self, event: PopupEvent, closes: &mut Vec<ChangeReason>) {
         #[cfg(test)]
         crate::test_seam::record_dispatch(event);
         let update = self.stack.apply(event);
-        self.after_update(update);
+        self.after_update(update, closes);
     }
 
-    fn after_update(&mut self, update: PopupUpdate<DialogTarget>) {
+    fn after_update(&mut self, update: PopupUpdate<DialogTarget>, closes: &mut Vec<ChangeReason>) {
         #[cfg(test)]
         crate::test_seam::record(&update);
         if update.is_empty() {
@@ -337,50 +514,10 @@ impl DialogCore {
         if self.view_open.get() != open {
             self.view_open.set(open);
         }
-        let mut needs_sync = false;
         for change in changes {
-            match change {
-                PopupChange::Closed { reason, .. } => {
-                    // 受控模式下用户原因已经由 DismissRequested 通知父级；
-                    // 生命周期原因强制关闭，不回写提案，这里补一次回调让
-                    // 父级可以同步自己的 open 值。
-                    if self.open_signal.is_none()
-                        && matches!(
-                            reason,
-                            ChangeReason::AnchorLost
-                                | ChangeReason::AnchorHidden
-                                | ChangeReason::WindowHidden
-                                | ChangeReason::WindowClosed
-                                | ChangeReason::TriggerUnmounted
-                        )
-                    {
-                        self.notify_change(false);
-                    }
-                    if let Some(handler) = self.options.on_close.clone() {
-                        handler.call(reason);
-                    }
-                }
-                PopupChange::OpenRequested { .. } => {
-                    self.notify_change(true);
-                    needs_sync = true;
-                    self.request_observation();
-                }
-                PopupChange::DismissRequested { .. } => {
-                    self.notify_change(false);
-                    needs_sync = true;
-                    self.request_observation();
-                }
-                _ => {}
+            if let PopupChange::Closed { reason, .. } = change {
+                closes.push(reason);
             }
-        }
-        if needs_sync {
-            self.sync_from_source();
-        }
-    }
-
-    fn notify_change(&mut self, open: bool) {
-        if let Some(handler) = self.options.on_open_change.clone() {
-            handler.call(open);
         }
     }
 }

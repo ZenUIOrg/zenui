@@ -4,6 +4,7 @@ use std::cell::RefCell;
 use std::rc::Rc;
 use std::time::Duration;
 
+use zenui_behavior::kernel::ChangeDetails;
 use zenui_runtime::{Read, Signal, Typeahead};
 
 use crate::control::BoolProp;
@@ -83,25 +84,28 @@ impl From<Signal<Vec<String>>> for ListSelection {
     }
 }
 
-/// 选择变化回调：每次被接受的用户手势收到这次变化之后的选择值。
+type SelectionCallback = dyn FnMut(Vec<String>, ChangeDetails);
+
+/// 选择变化回调：每次被接受的用户手势收到这次变化之后的选择值与详情。
 ///
-/// 非受控模式在组件提交后调用；受控模式在用户请求变化时调用，组件不写入
-/// 父级 signal，由父级决定是否同步。纯 active 移动不调用回调。
+/// 回调在状态提交之前运行：`details.cancel()` 在非受控模式下阻止提交并保留
+/// 原值，在受控模式下撤回本次提案（父级自己写入 signal 仍然生效）。纯 active
+/// 移动不调用回调。
 #[derive(Clone)]
-pub struct ListSelectionChange(Rc<RefCell<dyn FnMut(Vec<String>)>>);
+pub struct ListSelectionChange(Rc<RefCell<SelectionCallback>>);
 
 impl ListSelectionChange {
     /// 从可重复调用的闭包构造。
-    pub fn new(handler: impl FnMut(Vec<String>) + 'static) -> Self {
+    pub fn new(handler: impl FnMut(Vec<String>, ChangeDetails) + 'static) -> Self {
         Self(Rc::new(RefCell::new(handler)))
     }
 
-    pub(crate) fn call(&self, keys: Vec<String>) {
-        (self.0.borrow_mut())(keys);
+    pub(crate) fn call(&self, keys: Vec<String>, details: ChangeDetails) {
+        (self.0.borrow_mut())(keys, details);
     }
 }
 
-impl<F: FnMut(Vec<String>) + 'static> From<F> for ListSelectionChange {
+impl<F: FnMut(Vec<String>, ChangeDetails) + 'static> From<F> for ListSelectionChange {
     fn from(handler: F) -> Self {
         Self::new(handler)
     }

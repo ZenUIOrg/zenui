@@ -219,7 +219,7 @@ fn a_controlled_source_only_opens_after_the_parent_writes_the_signal() {
             let controller = DialogController::new(
                 DialogOptions::default()
                     .open(DialogOpen::Controlled(open))
-                    .on_open_change(move |value| {
+                    .on_open_change(move |value, _details| {
                         recorded.borrow_mut().push(value);
                         write.set(value);
                     }),
@@ -361,7 +361,7 @@ fn a_refused_close_proposal_is_cleared_by_the_next_entry() {
             let controller = DialogController::new(
                 DialogOptions::default()
                     .open(DialogOpen::Controlled(open))
-                    .on_open_change(move |value| cancel.borrow_mut().push(value)),
+                    .on_open_change(move |value, _details| cancel.borrow_mut().push(value)),
             )?;
             let close = controller.clone();
             view! {

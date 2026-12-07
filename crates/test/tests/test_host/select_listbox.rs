@@ -9,6 +9,7 @@ use std::cell::RefCell;
 use std::time::Duration;
 
 use zenui::prelude::*;
+use zenui::ui::behavior::kernel::ChangeDetails;
 use zenui::ui::listbox::{ListEntry, ListGroup, ListOption, Listbox, ListboxOptions};
 use zenui::ui::select::{Select, SelectHandle, SelectOptions};
 use zenui_test::{AccessibilitySnapshot, AccessibleNode, ControlType, TestApp, TestWindow};
@@ -36,11 +37,11 @@ fn open_changes() -> Vec<bool> {
     OPEN_CHANGES.with(|log| log.borrow().clone())
 }
 
-fn record_change(keys: Vec<String>) {
+fn record_change(keys: Vec<String>, _details: ChangeDetails) {
     CHANGES.with(|log| log.borrow_mut().push(keys));
 }
 
-fn record_open(open: bool) {
+fn record_open(open: bool, _details: ChangeDetails) {
     OPEN_CHANGES.with(|log| log.borrow_mut().push(open));
 }
 
@@ -436,8 +437,8 @@ fn ControlledListboxProbe(accept: bool) -> MountResult<MountPlan> {
                 selected={selected}
                 label="Items"
                 options={ListboxOptions::new().multiple(true)}
-                on_change={move |keys: Vec<String>| {
-                    record_change(keys.clone());
+                on_change={move |keys: Vec<String>, details: ChangeDetails| {
+                    record_change(keys.clone(), details);
                     if accept {
                         selected.set(keys);
                     }
@@ -1283,8 +1284,8 @@ fn ControlledOpenProbe(accept: bool) -> MountResult<MountPlan> {
             on_change={record_change}
             options={SelectOptions::new()
                 .open(open)
-                .on_open_change(move |value: bool| {
-                    record_open(value);
+                .on_open_change(move |value: bool, details: ChangeDetails| {
+                    record_open(value, details);
                     if accept {
                         open.set(value);
                     }
@@ -1349,8 +1350,8 @@ fn RefuseDismissProbe() -> MountResult<MountPlan> {
                 on_change={record_change}
                 options={SelectOptions::new()
                     .open(open)
-                    .on_open_change(move |value: bool| {
-                        record_open(value);
+                    .on_open_change(move |value: bool, details: ChangeDetails| {
+                        record_open(value, details);
                         if value {
                             open.set(true);
                         }
@@ -1492,8 +1493,8 @@ fn ControlledValueProbe(accept: bool) -> MountResult<MountPlan> {
             items={entries()}
             selected={selected}
             label="Choice"
-            on_change={move |keys: Vec<String>| {
-                record_change(keys.clone());
+            on_change={move |keys: Vec<String>, details: ChangeDetails| {
+                record_change(keys.clone(), details);
                 if accept {
                     selected.set(keys);
                 }

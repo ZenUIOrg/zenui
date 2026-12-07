@@ -7,6 +7,7 @@
 use std::rc::Rc;
 use std::sync::LazyLock;
 
+use zenui_behavior::kernel::ChangeSource;
 use zenui_runtime::{MountPlan, Read, memo};
 use zenui_style::vocabulary::{AttrKey, PlacementAlign, PlacementSide, Role};
 use zenui_style::{StyleDeclaration, parse_class_literal};
@@ -156,7 +157,8 @@ fn clear_button(inner: &Rc<SelectInner>) -> PlanNode {
             keyed_attr("tab-index", AttrKey::TabIndex, Read::Static(false)),
             on_click(move |event: &mut zenui_view::ClickEvent| {
                 event.consume();
-                click.clear_selection();
+                let source = ChangeSource::of_input(event.source(), event.pointer_type());
+                click.clear_selection(Some(source));
             }),
         ],
         CLEAR_STYLES.as_slice(),

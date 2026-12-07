@@ -89,8 +89,9 @@ view! {
 `SheetOpen` 决定打开状态来源：
 
 - `Uncontrolled(initial)`：控制器持有本地 signal；首帧打开状态与弹层栈在构造时对齐，Escape、背板与程序化关闭都从第一帧起可用。
-- `Controlled(Signal<bool>)` / `Computed(Memo<bool>)`：外部值是权威。用户意图只产生提案并经 `on_open_change` 回调通知；父级写入 signal 后，runtime 在下一次宿主结算的独立观察 turn 把已提交值交给控制器，控制器再把弹层栈收敛到最终值。`controller.sync()` 只请求一次重新观察。
-- 生命周期原因（窗口隐藏/关闭、锚点失效、父层关闭）强制关闭受控项，记录旧打开期望已失效，并额外调用 `on_open_change(false)`。父级保持旧 `true`、等值写入与被动观察不会复活面板；重开需要交付过 `false` 后的新 `true` 或一次新的显式打开意图。
+- `Controlled(Signal<bool>)` / `Computed(Memo<bool>)`：外部值是权威。用户意图先经 `on_open_change` 通知；父级写入 signal 后，runtime 在下一次宿主结算的独立观察 turn 把已提交值交给控制器，控制器再把弹层栈收敛到最终值。`controller.sync()` 只请求一次重新观察。
+- `on_open_change`（`SheetChangeHandler`）接收 `(open: bool, details: ChangeDetails)`，在非受控提交与受控记录提案之前运行。非受控模式下 `details.cancel()` 阻止提交；受控模式下 `details.cancel()` 撤回本次提案（同一请求可以再次提出，父级直接写入 signal 仍然生效）。`details.reason()` 是 UI SDK `DrawerOpenChangeReason` 的子集（`Imperative`、`ClosePress`、`OutsidePress`、`EscapeKey` 与强制生命周期原因 `WindowHidden`/`WindowClosed`）；`details.source()` 经 `resolve_source` 从路由输入事实解析（背板与 dismiss 层按指针种类报告 `Mouse`/`Touch`/`Pen`，Escape 报告 `Keyboard`，控制器调用报告 `Programmatic`）。
+- 生命周期原因（窗口隐藏/关闭、锚点失效、父层关闭）强制关闭受控项，记录旧打开期望已失效，并额外调用 `on_open_change(false, details)`；强制生命周期关闭不能被取消。父级保持旧 `true`、等值写入与被动观察不会复活面板；重开需要交付过 `false` 后的新 `true` 或一次新的显式打开意图。
 - `on_close` 在每次提交关闭时调用一次，参数是唯一的关闭原因（`ChangeReason`：`Imperative`、`ClosePress`、`EscapeKey`、`OutsidePress` 或生命周期原因）。
 
 打开与关闭只经 `SheetController::open`/`close`、面板内的动作按钮或受控父级写入。模态面板的关闭后焦点恢复依赖 B07 保存的打开前焦点身份；非模态面板的恢复目标是 `Drawer` 的 `trigger`。

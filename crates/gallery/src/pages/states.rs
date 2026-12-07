@@ -255,7 +255,7 @@ pub(crate) fn StatesPage() -> MountResult<MountPlan> {
                         items={plan_items()}
                         selected={ListSelection::single("pro")}
                         label="Plan"
-                        on_change={|_keys: Vec<String>| {}}
+                        on_change={|_keys: Vec<String>, _details: ChangeDetails| {}}
                         options={SelectOptions::new().placeholder("Choose a plan")}
                         handle={SelectHandle::new()}
                     />
@@ -264,14 +264,14 @@ pub(crate) fn StatesPage() -> MountResult<MountPlan> {
                         selected={vec!["rust".to_owned(), "go".to_owned()]}
                         label="Languages"
                         options={ListboxOptions::new().multiple(true)}
-                        on_change={|_keys: Vec<String>| {}}
+                        on_change={|_keys: Vec<String>, _details: ChangeDetails| {}}
                     />
                     <Listbox
                         items={language_items()}
                         selected={vec![] as Vec<String>}
                         label="Disabled languages"
                         options={ListboxOptions::new().multiple(true).disabled(true)}
-                        on_change={|_keys: Vec<String>| {}}
+                        on_change={|_keys: Vec<String>, _details: ChangeDetails| {}}
                     />
                 </view>
                 <view class="flex-col gap-2 p-3 bg-surface border rounded-md">

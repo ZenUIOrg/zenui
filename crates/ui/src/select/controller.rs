@@ -8,7 +8,7 @@
 use std::cell::{Cell, RefCell};
 use std::rc::{Rc, Weak};
 
-use zenui_behavior::kernel::{ChangeReason, Command};
+use zenui_behavior::kernel::{ChangeDetails, ChangeReason, ChangeSource, Command, resolve_source};
 use zenui_behavior::popup::{
     FocusRestore, PopupChange, PopupConfig, PopupEvent, PopupId, PopupOwnership, PopupStack,
     PopupUpdate,
@@ -77,12 +77,12 @@ impl SelectHandle {
 
     /// 程序化打开；受控打开值仍以父级 signal 为准。
     pub fn open(&self) {
-        self.with(|inner| inner.request_open(true, ChangeReason::Imperative));
+        self.with(|inner| inner.request_open(true, ChangeReason::Imperative, None));
     }
 
     /// 程序化关闭；受控打开值仍以父级 signal 为准。
     pub fn close(&self) {
-        self.with(|inner| inner.request_open(false, ChangeReason::Imperative));
+        self.with(|inner| inner.request_open(false, ChangeReason::Imperative, None));
     }
 
     /// 弹层是否已提交为打开。
@@ -92,37 +92,37 @@ impl SelectHandle {
 
     /// 指针按下落在 trigger 与弹层之外。
     pub fn outside_press(&self) {
-        self.with(|inner| inner.dispatch(PopupEvent::OutsidePress { hit: None }, true));
+        self.with(|inner| inner.dispatch_change(PopupEvent::OutsidePress { hit: None }, None));
     }
 
     /// 焦点移动到 trigger 与弹层之外。
     pub fn focus_left(&self) {
-        self.with(|inner| inner.dispatch(PopupEvent::FocusChanged { to: None }, true));
+        self.with(|inner| inner.dispatch_change(PopupEvent::FocusChanged { to: None }, None));
     }
 
     /// 锚点在已提交场景里的可见性；`false` 按锚点隐藏关闭。
     pub fn anchor_visibility(&self, visible: bool) {
         self.with(|inner| {
             let id = inner.id;
-            inner.dispatch(PopupEvent::AnchorVisibility { id, visible }, true);
+            inner.dispatch_lifecycle(PopupEvent::AnchorVisibility { id, visible });
         });
     }
 
     /// 窗口隐藏：生命周期原因强制关闭，受控值不会把它重新打开。
     pub fn window_hidden(&self) {
-        self.with(|inner| inner.dispatch(PopupEvent::WindowHidden, true));
+        self.with(|inner| inner.dispatch_lifecycle(PopupEvent::WindowHidden));
     }
 
     /// 窗口关闭：生命周期原因强制关闭。
     pub fn window_closed(&self) {
-        self.with(|inner| inner.dispatch(PopupEvent::WindowClosed, true));
+        self.with(|inner| inner.dispatch_lifecycle(PopupEvent::WindowClosed));
     }
 
     /// 已绑定锚点关系失效；由 runtime 事实交付。
     pub fn anchor_lost(&self) {
         self.with(|inner| {
             let id = inner.id;
-            inner.dispatch(PopupEvent::AnchorLost { id }, true);
+            inner.dispatch_lifecycle(PopupEvent::AnchorLost { id });
         });
     }
 
@@ -239,27 +239,27 @@ impl SelectInner {
         let weak = Rc::downgrade(inner);
         let escape = {
             let weak = weak.clone();
-            Rc::new(move || {
+            Rc::new(move |source: Option<ChangeSource>| {
                 if let Some(inner) = weak.upgrade() {
-                    inner.dispatch(PopupEvent::Escape, true);
+                    inner.dispatch_change(PopupEvent::Escape, source);
                 }
-            }) as Rc<dyn Fn()>
+            }) as Rc<dyn Fn(Option<ChangeSource>)>
         };
         let focus_move = {
             let weak = weak.clone();
-            Rc::new(move || {
+            Rc::new(move |source: Option<ChangeSource>| {
                 if let Some(inner) = weak.upgrade() {
-                    inner.dispatch(PopupEvent::FocusChanged { to: None }, true);
+                    inner.dispatch_change(PopupEvent::FocusChanged { to: None }, source);
                 }
-            }) as Rc<dyn Fn()>
+            }) as Rc<dyn Fn(Option<ChangeSource>)>
         };
-        let activate = Rc::new(move || {
+        let activate = Rc::new(move |source: Option<ChangeSource>| {
             if let Some(inner) = weak.upgrade()
                 && inner.close_on_select
             {
-                inner.request_open(false, ChangeReason::ItemPress);
+                inner.request_open(false, ChangeReason::ItemPress, source);
             }
-        }) as Rc<dyn Fn()>;
+        }) as Rc<dyn Fn(Option<ChangeSource>)>;
         inner.list.set_hooks(Hooks {
             activate: Some(activate),
             escape: Some(escape),
@@ -272,30 +272,30 @@ impl SelectInner {
     }
 
     pub(crate) fn window_hidden(&self) {
-        self.dispatch(PopupEvent::WindowHidden, true);
+        self.dispatch_lifecycle(PopupEvent::WindowHidden);
     }
 
     pub(crate) fn window_closed(&self) {
-        self.dispatch(PopupEvent::WindowClosed, true);
+        self.dispatch_lifecycle(PopupEvent::WindowClosed);
     }
 
     pub(crate) fn handle_anchor_visibility(&self, visible: bool) {
         let id = self.id;
-        self.dispatch(PopupEvent::AnchorVisibility { id, visible }, true);
+        self.dispatch_lifecycle(PopupEvent::AnchorVisibility { id, visible });
     }
 
     pub(crate) fn handle_anchor_lost(&self) {
         let id = self.id;
-        self.dispatch(PopupEvent::AnchorLost { id }, true);
+        self.dispatch_lifecycle(PopupEvent::AnchorLost { id });
     }
 
     pub(crate) fn is_open(&self) -> bool {
         self.open_snapshot.get()
     }
 
-    fn notify_change(&self, open: bool) {
+    fn notify_change(&self, open: bool, details: ChangeDetails) {
         if let Some(handler) = &self.on_open_change {
-            handler.call(open);
+            handler.call(open, details);
         }
     }
 
@@ -316,7 +316,7 @@ impl SelectInner {
 
     fn observed_source(&self, open: bool) {
         let id = self.id;
-        self.dispatch(
+        self.dispatch_raw(
             PopupEvent::SyncOpen {
                 id,
                 open,
@@ -326,14 +326,67 @@ impl SelectInner {
         );
     }
 
-    pub(crate) fn dispatch(&self, event: PopupEvent, notify: bool) {
+    /// 在克隆栈上试跑事件，判断它是否会产生一次可取消的打开/关闭变化。
+    fn preview_change(&self, event: PopupEvent) -> Option<(bool, ChangeReason)> {
+        let mut preview = self.stack.borrow().clone();
+        let update = preview.apply(event);
+        for change in update.changes() {
+            match change {
+                PopupChange::Opened { .. } | PopupChange::OpenRequested { .. } => {
+                    let reason = match event {
+                        PopupEvent::RequestOpen { reason, .. } => reason,
+                        _ => ChangeReason::Imperative,
+                    };
+                    return Some((true, reason));
+                }
+                PopupChange::Closed { reason, .. }
+                | PopupChange::DismissRequested { reason, .. } => {
+                    return Some((false, *reason));
+                }
+                _ => {}
+            }
+        }
+        None
+    }
+
+    /// 可取消的打开/关闭事件：在提交或记录提案之前调用 `on_open_change`。
+    pub(crate) fn dispatch_change(&self, event: PopupEvent, source: Option<ChangeSource>) {
+        let controlled = self.open_source.controlled().is_some();
+        let Some((target_open, reason)) = self.preview_change(event) else {
+            if controlled {
+                self.request_observation();
+            }
+            return;
+        };
+        let details = ChangeDetails::new(reason, resolve_source(reason, source, None));
+        self.notify_change(target_open, details.clone());
+        if details.is_canceled() {
+            if controlled {
+                self.sync_open();
+                self.request_observation();
+            }
+            return;
+        }
+        self.dispatch_raw(event, false);
+        if controlled {
+            self.sync_open();
+            self.request_observation();
+        }
+    }
+
+    /// 生命周期事件（窗口隐藏/关闭、锚点可见性/失效）：强制关闭并通知 `on_open_change`。
+    fn dispatch_lifecycle(&self, event: PopupEvent) {
+        self.dispatch_raw(event, true);
+    }
+
+    fn dispatch_raw(&self, event: PopupEvent, notify_lifecycle: bool) {
         let update = self.stack.borrow_mut().apply(event);
-        self.apply(update, notify);
+        self.apply(update, notify_lifecycle);
     }
 
     fn dispatch_set_open(&self, open: bool) {
         let id = self.id;
-        self.dispatch(
+        self.dispatch_raw(
             PopupEvent::SetOpen {
                 id,
                 open,
@@ -343,7 +396,7 @@ impl SelectInner {
         );
     }
 
-    fn apply(&self, update: PopupUpdate<SelectZone>, notify: bool) {
+    fn apply(&self, update: PopupUpdate<SelectZone>, notify_lifecycle: bool) {
         if update.is_empty() {
             return;
         }
@@ -360,26 +413,13 @@ impl SelectInner {
         for change in changes {
             match change {
                 PopupChange::Opened { .. } => {
-                    if notify && self.open_source.controlled().is_none() {
-                        self.notify_change(true);
-                    }
                     self.list.focus_active();
                 }
-                PopupChange::Closed { reason, .. } => {
-                    let lifecycle = lifecycle_close(reason);
-                    if notify && (self.open_source.controlled().is_none() || lifecycle) {
-                        self.notify_change(false);
-                    }
-                }
-                PopupChange::OpenRequested { .. } => {
-                    self.notify_change(true);
-                    self.sync_open();
-                    self.request_observation();
-                }
-                PopupChange::DismissRequested { .. } => {
-                    self.notify_change(false);
-                    self.sync_open();
-                    self.request_observation();
+                PopupChange::Closed { reason, .. }
+                    if notify_lifecycle && lifecycle_close(reason) =>
+                {
+                    let details = ChangeDetails::new(reason, resolve_source(reason, None, None));
+                    self.notify_change(false, details);
                 }
                 _ => {}
             }
@@ -396,7 +436,7 @@ impl SelectInner {
         };
         let desired = signal.get();
         let id = self.id;
-        self.dispatch(
+        self.dispatch_raw(
             PopupEvent::SyncOpen {
                 id,
                 open: desired,
@@ -406,37 +446,42 @@ impl SelectInner {
         );
     }
 
-    pub(crate) fn request_open(&self, open: bool, reason: ChangeReason) {
+    pub(crate) fn request_open(
+        &self,
+        open: bool,
+        reason: ChangeReason,
+        source: Option<ChangeSource>,
+    ) {
         let controlled = self.open_source.controlled().is_some();
+        let id = self.id;
         if controlled {
-            // 显式意图先进入状态机（记录失效后的重开资格），再请求观察
-            // 最终受控值；等值意图也会让父级收到一次提案回调。
-            let id = self.id;
+            // 显式意图先经 `on_open_change` 校验是否取消，再进入状态机记录
+            // 失效后的重开资格并同步最终受控值。
             if open {
-                self.dispatch(PopupEvent::RequestOpen { id, reason }, false);
+                self.dispatch_change(PopupEvent::RequestOpen { id, reason }, source);
             } else if self.is_open() {
-                self.dispatch(PopupEvent::RequestClose { id, reason }, false);
+                self.dispatch_change(PopupEvent::RequestClose { id, reason }, source);
+            } else {
+                self.request_observation();
             }
-            self.request_observation();
             return;
         }
         if open == self.is_open() {
             return;
         }
-        let id = self.id;
         if open {
-            self.dispatch(PopupEvent::RequestOpen { id, reason }, true);
+            self.dispatch_change(PopupEvent::RequestOpen { id, reason }, source);
         } else {
-            self.dispatch(PopupEvent::RequestClose { id, reason }, true);
+            self.dispatch_change(PopupEvent::RequestClose { id, reason }, source);
         }
     }
 
-    fn toggle(&self) {
-        self.request_open(!self.is_open(), ChangeReason::TriggerPress);
+    fn toggle(&self, source: Option<ChangeSource>) {
+        self.request_open(!self.is_open(), ChangeReason::TriggerPress, source);
     }
 
-    pub(crate) fn clear_selection(&self) {
-        self.list.clear();
+    pub(crate) fn clear_selection(&self, source: Option<ChangeSource>) {
+        self.list.clear(source);
     }
 
     pub(crate) fn trigger_click(&self, event: &mut ClickEvent) {
@@ -445,7 +490,8 @@ impl SelectInner {
         if self.list.is_disabled() {
             return;
         }
-        self.toggle();
+        let source = Some(ChangeSource::of_input(event.source(), event.pointer_type()));
+        self.toggle(source);
     }
 
     pub(crate) fn trigger_change(&self, event: &mut ChangeEvent) {
@@ -453,7 +499,8 @@ impl SelectInner {
         self.sync_open();
         let proposed = event.proposed();
         if proposed != self.is_open() {
-            self.request_open(proposed, ChangeReason::TriggerPress);
+            let source = Some(ChangeSource::of_input(event.source(), None));
+            self.request_open(proposed, ChangeReason::TriggerPress, source);
         }
     }
 
@@ -465,14 +512,15 @@ impl SelectInner {
             return;
         }
         self.sync_open();
+        let source = Some(ChangeSource::Keyboard);
         if self.is_open() {
             match event.key() {
                 Key::Escape => {
                     event.consume();
-                    self.dispatch(PopupEvent::Escape, true);
+                    self.dispatch_change(PopupEvent::Escape, source);
                 }
                 Key::Tab => {
-                    self.dispatch(PopupEvent::FocusChanged { to: None }, true);
+                    self.dispatch_change(PopupEvent::FocusChanged { to: None }, source);
                 }
                 Key::ArrowUp
                 | Key::ArrowDown
@@ -496,25 +544,26 @@ impl SelectInner {
                 if event.repeat() || self.list.is_disabled() {
                     return;
                 }
-                self.request_open(true, ChangeReason::TriggerPress);
+                self.request_open(true, ChangeReason::TriggerPress, source);
             }
             Key::ArrowUp => {
                 event.consume();
                 if event.repeat() || self.list.is_disabled() {
                     return;
                 }
-                self.request_open(true, ChangeReason::TriggerPress);
+                self.request_open(true, ChangeReason::TriggerPress, source);
                 if self.is_open() {
                     self.list.move_active(
                         zenui_behavior::selection::SelectionMove::Last,
                         Modifiers::new(false, false, false, false),
                         1,
+                        source,
                     );
                 }
             }
             Key::Delete | Key::Backspace if self.clearable => {
                 event.consume();
-                self.clear_selection();
+                self.clear_selection(source);
             }
             _ => {}
         }

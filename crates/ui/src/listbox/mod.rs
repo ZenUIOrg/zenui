@@ -23,7 +23,7 @@
 //!         selected={tags}
 //!         label="Languages"
 //!         options={ListboxOptions::new().multiple(true)}
-//!         on_change={move |keys: Vec<String>| tags.set(keys)}
+//!         on_change={move |keys: Vec<String>, _details: ChangeDetails| tags.set(keys)}
 //!     />
 //! }
 //! ```

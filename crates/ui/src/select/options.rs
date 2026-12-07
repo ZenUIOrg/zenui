@@ -4,6 +4,7 @@ use std::cell::RefCell;
 use std::rc::Rc;
 use std::time::Duration;
 
+use zenui_behavior::kernel::ChangeDetails;
 use zenui_behavior::roving::RovingDirection;
 use zenui_runtime::{Read, Signal, Typeahead};
 use zenui_style::{Length, px};
@@ -63,22 +64,27 @@ impl std::fmt::Debug for SelectOpen {
     }
 }
 
-/// 打开值变化回调：接收这次请求或提交之后的打开值。
+/// 打开值变化回调：接收这次请求或提交之后的打开值与变化详情。
+///
+/// 回调在状态提交或记录提案之前运行：`details.cancel()` 在非受控模式下阻止
+/// 提交并保留原状态，在受控模式下撤回本次提案（父级自己写入 signal 仍然生
+/// 效）。生命周期强制关闭（锚点失效/隐藏、窗口隐藏/关闭）也会通知 `false`，
+/// 强制生命周期关闭不能被取消。
 #[derive(Clone)]
-pub struct SelectOpenChange(Rc<RefCell<dyn FnMut(bool)>>);
+pub struct SelectOpenChange(Rc<RefCell<dyn FnMut(bool, ChangeDetails)>>);
 
 impl SelectOpenChange {
     /// 从可重复调用的闭包构造。
-    pub fn new(handler: impl FnMut(bool) + 'static) -> Self {
+    pub fn new(handler: impl FnMut(bool, ChangeDetails) + 'static) -> Self {
         Self(Rc::new(RefCell::new(handler)))
     }
 
-    pub(crate) fn call(&self, open: bool) {
-        (self.0.borrow_mut())(open);
+    pub(crate) fn call(&self, open: bool, details: ChangeDetails) {
+        (self.0.borrow_mut())(open, details);
     }
 }
 
-impl<F: FnMut(bool) + 'static> From<F> for SelectOpenChange {
+impl<F: FnMut(bool, ChangeDetails) + 'static> From<F> for SelectOpenChange {
     fn from(handler: F) -> Self {
         Self::new(handler)
     }

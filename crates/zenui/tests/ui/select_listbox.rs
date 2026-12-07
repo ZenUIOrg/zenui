@@ -1,10 +1,14 @@
 //! listbox 与 select 组件经 facade 公共路径挂载的结构与语义。
 
+use std::cell::RefCell;
+use std::rc::Rc;
+
 use zenui::prelude::*;
+use zenui::ui::behavior::kernel::{ChangeDetails, ChangeReason, ChangeSource};
 use zenui::ui::listbox::{
     ListEntry, ListGroup, ListOption, ListSelection, ListSelectionChange, Listbox, ListboxOptions,
 };
-use zenui::ui::select::{Select, SelectHandle, SelectOptions};
+use zenui::ui::select::{Select, SelectHandle, SelectOpen, SelectOptions};
 
 fn entries() -> Vec<ListEntry> {
     vec![
@@ -34,7 +38,7 @@ fn a_listbox_mounts_through_the_public_component_path() {
                     selected={ListSelection::single("gamma")}
                     label="Items"
                     options={ListboxOptions::new().multiple(true)}
-                    on_change={|_keys: Vec<String>| {}}
+                    on_change={|_keys: Vec<String>, _details: ChangeDetails| {}}
                 />
             }
         })
@@ -88,7 +92,7 @@ fn a_select_mounts_with_combobox_list_and_value_semantics() {
                     items={entries()}
                     selected={ListSelection::single("gamma")}
                     label="Choice"
-                    on_change={|_keys: Vec<String>| {}}
+                    on_change={|_keys: Vec<String>, _details: ChangeDetails| {}}
                     options={SelectOptions::new()}
                     handle={SelectHandle::new()}
                 />
@@ -158,4 +162,292 @@ fn the_component_types_are_reachable_from_the_facade_root() {
     assert_root_aliases(None::<ListSelection>);
     let _: Option<ListSelectionChange> = None;
     let _: Option<zenui::ui::SelectOptions> = None;
+}
+
+type SeenOpen = Rc<RefCell<Vec<(bool, ChangeReason, ChangeSource)>>>;
+type SeenValues = Rc<RefCell<Vec<(Vec<String>, ChangeReason, ChangeSource)>>>;
+
+fn label_id(runtime: &Runtime, label: &str) -> NodeId {
+    runtime
+        .presentation()
+        .expect("snapshot")
+        .find_label(label)
+        .unwrap_or_else(|| panic!("labelled element `{label}`"))
+        .id()
+}
+
+fn press_pointer(runtime: &mut Runtime, node: NodeId, pointer_type: PointerType) {
+    let rect = Rect::new(0.0, 0.0, 120.0, 40.0);
+    let path = HitPath::new(vec![HitLevel::new(node, rect)]);
+    for kind in [PointerEventKind::Down, PointerEventKind::Up] {
+        runtime
+            .dispatch_pointer(
+                PointerInput::new(kind, 1, pointer_type, Point::new(10.0, 10.0))
+                    .with_button(Some(MouseButton::Primary))
+                    .with_buttons(if kind == PointerEventKind::Down {
+                        PointerButtons::new(true, false, false)
+                    } else {
+                        PointerButtons::NONE
+                    })
+                    .with_hit_path(Some(path.clone())),
+            )
+            .expect("pointer turn");
+    }
+}
+
+#[test]
+fn select_open_and_value_callbacks_report_reason_and_source() {
+    let open_log: SeenOpen = Rc::new(RefCell::new(Vec::new()));
+    let value_log: SeenValues = Rc::new(RefCell::new(Vec::new()));
+    let mut runtime = Runtime::with_clock(FakeClock::new());
+    runtime
+        .mount({
+            let open_log = Rc::clone(&open_log);
+            let value_log = Rc::clone(&value_log);
+            move || {
+                let handle = SelectHandle::new();
+                let outside = handle.clone();
+                view! {
+                    <view>
+                        <Select
+                            items={entries()}
+                            selected={ListSelection::single("alpha")}
+                            label="Choice"
+                            on_change={move |keys: Vec<String>, details: ChangeDetails| {
+                                value_log
+                                    .borrow_mut()
+                                    .push((keys, details.reason(), details.source()));
+                            }}
+                            options={SelectOptions::new().on_open_change(move |open: bool, details: ChangeDetails| {
+                                open_log
+                                    .borrow_mut()
+                                    .push((open, details.reason(), details.source()));
+                            })}
+                            handle={handle}
+                        />
+                        <button aria:label="Outside" on:click={move || outside.outside_press()}>"Outside"</button>
+                    </view>
+                }
+            }
+        })
+        .expect("mount select");
+
+    // 鼠标点击 trigger 打开，触控点击选项提交并关闭。
+    let trigger = label_id(&runtime, "Choice");
+    press_pointer(&mut runtime, trigger, PointerType::Mouse);
+    let gamma = label_id(&runtime, "Gamma");
+    press_pointer(&mut runtime, gamma, PointerType::Touch);
+
+    // 键盘打开 + Escape 关闭。
+    let trigger = label_id(&runtime, "Choice");
+    runtime.focus_node(trigger).expect("focus trigger");
+    runtime
+        .keydown_node(trigger, Key::ArrowDown)
+        .expect("open via arrow");
+    let focused = runtime
+        .presentation()
+        .expect("snapshot")
+        .focus()
+        .expect("focused row");
+    runtime.keydown_node(focused, Key::Escape).expect("escape");
+
+    // UIA ExpandCollapse 打开 + 控制器外部关闭。
+    let trigger = label_id(&runtime, "Choice");
+    runtime
+        .change_node_with_subject(trigger, true, ChangeSubject::Expanded)
+        .expect("UIA expand");
+    runtime.click_label("Outside").expect("outside press");
+
+    // 键盘 Delete 清空已选项（`clear-press` 暂映射到 `Press`，保留键盘来源）。
+    let trigger = label_id(&runtime, "Choice");
+    runtime.focus_node(trigger).expect("focus trigger");
+    runtime
+        .keydown_node(trigger, Key::Delete)
+        .expect("clear via delete");
+
+    assert_eq!(
+        *open_log.borrow(),
+        vec![
+            (true, ChangeReason::TriggerPress, ChangeSource::Mouse),
+            (false, ChangeReason::ItemPress, ChangeSource::Touch),
+            (true, ChangeReason::TriggerPress, ChangeSource::Keyboard),
+            (false, ChangeReason::EscapeKey, ChangeSource::Keyboard),
+            (true, ChangeReason::TriggerPress, ChangeSource::Virtual),
+            (
+                false,
+                ChangeReason::OutsidePress,
+                ChangeSource::Programmatic
+            ),
+        ]
+    );
+    assert_eq!(
+        *value_log.borrow(),
+        vec![
+            (
+                vec!["gamma".to_owned()],
+                ChangeReason::ItemPress,
+                ChangeSource::Touch
+            ),
+            (Vec::new(), ChangeReason::Press, ChangeSource::Keyboard),
+        ]
+    );
+}
+
+#[test]
+fn select_cancel_blocks_uncontrolled_commit_and_withdraws_controlled_proposal() {
+    // 非受控下取消打开与取消值变化都不提交状态。
+    let mut runtime = Runtime::with_clock(FakeClock::new());
+    runtime
+        .mount(|| {
+            view! {
+                <Select
+                    items={entries()}
+                    selected={ListSelection::single("alpha")}
+                    label="Choice"
+                    on_change={|_keys: Vec<String>, details: ChangeDetails| details.cancel()}
+                    options={SelectOptions::new().on_open_change(|open: bool, details: ChangeDetails| {
+                        if !open {
+                            details.cancel();
+                        }
+                    })}
+                    handle={SelectHandle::new()}
+                />
+            }
+        })
+        .expect("mount select");
+
+    let trigger = label_id(&runtime, "Choice");
+    press_pointer(&mut runtime, trigger, PointerType::Mouse);
+    let gamma = label_id(&runtime, "Gamma");
+    press_pointer(&mut runtime, gamma, PointerType::Mouse);
+    let snapshot = runtime.presentation().expect("snapshot");
+    let trigger_el = snapshot.find_label("Choice").expect("trigger");
+    assert_eq!(
+        trigger_el.attr("value").and_then(|v| v.as_text()),
+        Some("Alpha"),
+        "canceling the value callback keeps the previous selection"
+    );
+    assert_eq!(
+        trigger_el.semantics().state(SnapshotState::Expanded),
+        Some(true),
+        "canceling the value change also avoids closing the popup"
+    );
+    let focused = snapshot.focus().expect("focus");
+    runtime
+        .keydown_node(focused, Key::Escape)
+        .expect("canceled escape");
+    assert_eq!(
+        runtime
+            .presentation()
+            .expect("snapshot")
+            .find_label("Choice")
+            .expect("trigger")
+            .semantics()
+            .state(SnapshotState::Expanded),
+        Some(true),
+        "canceling on_open_change keeps the uncontrolled popup open"
+    );
+
+    // 受控下取消只撤回本次提案，重复请求仍可提出，父级直接写入仍然生效。
+    let open_log: SeenOpen = Rc::new(RefCell::new(Vec::new()));
+    let value_log: SeenValues = Rc::new(RefCell::new(Vec::new()));
+    let mut runtime = Runtime::with_clock(FakeClock::new());
+    runtime
+        .mount({
+            let open_log = Rc::clone(&open_log);
+            let value_log = Rc::clone(&value_log);
+            move || {
+                let open = signal(false);
+                let selected = signal(vec!["alpha".to_owned()]);
+                view! {
+                    <view>
+                        <Select
+                            items={entries()}
+                            selected={selected}
+                            label="Choice"
+                            on_change={move |keys: Vec<String>, details: ChangeDetails| {
+                                value_log
+                                    .borrow_mut()
+                                    .push((keys, details.reason(), details.source()));
+                                details.cancel();
+                            }}
+                            options={SelectOptions::new()
+                                .open(SelectOpen::Controlled(open))
+                                .on_open_change(move |value: bool, details: ChangeDetails| {
+                                    open_log
+                                        .borrow_mut()
+                                        .push((value, details.reason(), details.source()));
+                                    details.cancel();
+                                })}
+                            handle={SelectHandle::new()}
+                        />
+                        <button aria:label="Force open" on:click={move || open.set(true)}>"Force open"</button>
+                        <button aria:label="Force gamma" on:click={move || selected.set(vec!["gamma".to_owned()])}>"Force gamma"</button>
+                    </view>
+                }
+            }
+        })
+        .expect("mount controlled select");
+
+    let trigger = label_id(&runtime, "Choice");
+    press_pointer(&mut runtime, trigger, PointerType::Mouse);
+    press_pointer(&mut runtime, trigger, PointerType::Mouse);
+    assert_eq!(open_log.borrow().len(), 2);
+    assert_eq!(
+        runtime
+            .presentation()
+            .expect("snapshot")
+            .find_label("Choice")
+            .expect("trigger")
+            .semantics()
+            .state(SnapshotState::Expanded),
+        Some(false)
+    );
+
+    runtime.click_label("Force open").expect("parent opens");
+    runtime.settle_observations().expect("settle observations");
+    assert_eq!(
+        runtime
+            .presentation()
+            .expect("snapshot")
+            .find_label("Choice")
+            .expect("trigger")
+            .semantics()
+            .state(SnapshotState::Expanded),
+        Some(true)
+    );
+
+    let gamma = label_id(&runtime, "Gamma");
+    press_pointer(&mut runtime, gamma, PointerType::Pen);
+    press_pointer(&mut runtime, gamma, PointerType::Pen);
+    assert_eq!(
+        *value_log.borrow(),
+        vec![
+            (
+                vec!["gamma".to_owned()],
+                ChangeReason::ItemPress,
+                ChangeSource::Pen
+            ),
+            (
+                vec!["gamma".to_owned()],
+                ChangeReason::ItemPress,
+                ChangeSource::Pen
+            ),
+        ]
+    );
+    runtime
+        .click_label("Force gamma")
+        .expect("parent sets gamma");
+    runtime.focus("Force gamma").expect("leave option focus");
+    runtime.focus("Alpha").expect("converge controlled write");
+    assert_eq!(
+        runtime
+            .presentation()
+            .expect("snapshot")
+            .find_label("Choice")
+            .expect("trigger")
+            .attr("value")
+            .and_then(|v| v.as_text()),
+        Some("Gamma")
+    );
 }

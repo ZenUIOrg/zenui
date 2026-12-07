@@ -521,7 +521,7 @@ fn listbox() -> MountResult<MountPlan> {
             selected={ListSelection::single("alpha")}
             label="Items"
             options={ListboxOptions::new()}
-            on_change={|_: Vec<String>| {}}
+            on_change={|_: Vec<String>, _| {}}
         />
     }
 }
@@ -533,7 +533,7 @@ fn listbox_multiple() -> MountResult<MountPlan> {
             selected={ListSelection::single("alpha")}
             label="Items"
             options={ListboxOptions::new().multiple(true)}
-            on_change={|_: Vec<String>| {}}
+            on_change={|_: Vec<String>, _| {}}
         />
     }
 }
@@ -582,7 +582,7 @@ fn select() -> MountResult<MountPlan> {
             items={items()}
             selected={ListSelection::single("alpha")}
             label="Choice"
-            on_change={|_: Vec<String>| {}}
+            on_change={|_: Vec<String>, _| {}}
             options={SelectOptions::new()}
             handle={SelectHandle::new()}
         />

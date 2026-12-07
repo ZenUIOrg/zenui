@@ -204,7 +204,7 @@ fn the_public_checkbox_listbox_and_tabs_satisfy_their_patterns() {
                         selected={ListSelection::single("alpha")}
                         label="Items"
                         options={ListboxOptions::new()}
-                        on_change={|_: Vec<String>| {}}
+                        on_change={|_: Vec<String>, _: ChangeDetails| {}}
                     />
                     <Tabs
                         tabs={vec![
