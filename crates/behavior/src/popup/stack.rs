@@ -2,10 +2,13 @@
 
 use crate::kernel::{ChangeReason, Command};
 
-use super::config::{FocusRestore, PopupConfig, PopupId, PopupOwnership};
+use super::config::{
+    DismissPolicy, DismissRefusal, FocusRestore, LayerOrder, PopupConfig, PopupId, PopupOwnership,
+};
 use super::event::{
     PopupChange, PopupEvent, close_is_lifecycle, close_priority, close_restores_focus,
 };
+use super::layer::{LayerBinding, LayerOptions, PersistentLayerBinding};
 
 /// 一个 popup 项的打开阶段。
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
@@ -84,6 +87,8 @@ pub enum PopupError {
     Exhausted,
     /// 配置的父项没有注册；子项必须先注册父项。
     UnknownParent(PopupId),
+    /// `bind_layer` 指定的父层尚未打开。
+    ParentClosed(PopupId),
 }
 
 impl std::fmt::Display for PopupError {
@@ -91,6 +96,7 @@ impl std::fmt::Display for PopupError {
         match self {
             Self::Exhausted => f.write_str("the popup id space is exhausted"),
             Self::UnknownParent(id) => write!(f, "popup parent {} is not registered", id.value()),
+            Self::ParentClosed(id) => write!(f, "popup parent {} is not open", id.value()),
         }
     }
 }
@@ -125,6 +131,8 @@ struct Entry<T> {
     observed_false: bool,
     /// 失效之后收到过显式打开意图；父级同步的最终值据此被接受。
     reopen_intent: bool,
+    /// 本次打开分得的单调层序；未打开或持久层为 `None`。
+    open_order: Option<u64>,
 }
 
 /// 一个组件拥有的 overlay 栈。
@@ -153,9 +161,10 @@ struct Entry<T> {
 #[derive(Clone, Debug, PartialEq)]
 pub struct PopupStack<T> {
     entries: Vec<Entry<T>>,
-    /// 逻辑打开的项，自底向上；只含 `Opening` 与 `Open`。
+    /// 逻辑打开的非持久项，自底向上；只含 `Opening` 与 `Open`。
     order: Vec<PopupId>,
     next_id: u64,
+    next_order: u64,
 }
 
 impl<T: Clone> PopupStack<T> {
@@ -165,6 +174,7 @@ impl<T: Clone> PopupStack<T> {
             entries: Vec::new(),
             order: Vec::new(),
             next_id: 1,
+            next_order: 1,
         }
     }
 
@@ -199,8 +209,68 @@ impl<T: Clone> PopupStack<T> {
             invalidated: false,
             observed_false: false,
             reopen_intent: false,
+            open_order: None,
         });
         Ok(id)
+    }
+
+    /// 让任意元素作为一层立即加入共享弹层栈。
+    ///
+    /// 返回的 [`LayerBinding`] 携带该层的稳定标识与层序；元素离开时调用
+    /// [`unbind_layer`](Self::unbind_layer) 将其移除。
+    ///
+    /// # Errors
+    ///
+    /// 父层未注册返回 [`PopupError::UnknownParent`]；父层未打开返回
+    /// [`PopupError::ParentClosed`]；标识空间耗尽返回 [`PopupError::Exhausted`]。
+    pub fn bind_layer(&mut self, options: LayerOptions<T>) -> Result<LayerBinding, PopupError> {
+        let config = options.into_popup_config();
+        if let Some(parent) = config.parent {
+            if self.index_of(parent).is_none() {
+                return Err(PopupError::UnknownParent(parent));
+            }
+            if !self.is_open(parent) {
+                return Err(PopupError::ParentClosed(parent));
+            }
+        }
+        let id = self.register(config)?;
+        let order = self.allocate_order();
+        if let Some(index) = self.index_of(id) {
+            self.entries[index].phase = PopupPhase::Open;
+            self.entries[index].open_order = Some(order);
+        }
+        self.order.push(id);
+        Ok(LayerBinding::new(id, LayerOrder::Layer(order)))
+    }
+
+    /// 解除经 [`bind_layer`](Self::bind_layer) 绑定的层；重复调用幂等返回 `false`。
+    pub fn unbind_layer(&mut self, binding: LayerBinding) -> bool {
+        self.unregister(binding.id())
+    }
+
+    /// 登记一个持久层（如 toast 区域），立即生效直到解除绑定。
+    ///
+    /// 持久层不进入可关闭的层叠顺序，始终位于所有模态与阻塞层之上；其中的
+    /// 外点按压不会关闭任何层。
+    ///
+    /// # Errors
+    ///
+    /// 标识空间耗尽返回 [`PopupError::Exhausted`]。
+    pub fn bind_persistent_layer(
+        &mut self,
+        target: T,
+    ) -> Result<PersistentLayerBinding, PopupError> {
+        let id = self.register(PopupConfig::new(target).with_persistent(true))?;
+        if let Some(index) = self.index_of(id) {
+            self.entries[index].phase = PopupPhase::Open;
+        }
+        Ok(PersistentLayerBinding::new(id))
+    }
+
+    /// 解除经 [`bind_persistent_layer`](Self::bind_persistent_layer) 绑定的持久层；
+    /// 重复调用幂等返回 `false`。
+    pub fn unbind_persistent_layer(&mut self, binding: PersistentLayerBinding) -> bool {
+        self.unregister(binding.id())
     }
 
     /// 注销一个 popup。
@@ -261,6 +331,87 @@ impl<T: Clone> PopupStack<T> {
         self.topmost_modal().is_some()
     }
 
+    /// 最上层打开的阻塞层；阻塞层暂停层序低于它的快捷键。
+    pub fn topmost_blocking(&self) -> Option<PopupId> {
+        self.order.iter().rev().copied().find(|id| {
+            self.entry(*id)
+                .is_some_and(|entry| entry.config.is_blocking())
+        })
+    }
+
+    /// 最上层阻塞层的层序；没有阻塞层打开时返回 `None`。
+    pub fn topmost_blocking_order(&self) -> Option<LayerOrder> {
+        self.topmost_blocking().and_then(|id| self.layer_order(id))
+    }
+
+    /// 给定项当前的层序位置；已关闭或未注册返回 `None`。
+    ///
+    /// 持久层返回 [`LayerOrder::Persistent`]；打开的普通层返回单调递增的
+    /// [`LayerOrder::Layer`]。
+    pub fn layer_order(&self, id: PopupId) -> Option<LayerOrder> {
+        let entry = self.entry(id)?;
+        if !entry.phase.is_open() {
+            return None;
+        }
+        if entry.config.persistent {
+            return Some(LayerOrder::Persistent);
+        }
+        entry.open_order.map(LayerOrder::Layer)
+    }
+
+    /// 处于 `order` 位置的快捷键在当前阻塞状态下是否允许运行。
+    ///
+    /// 阻塞层自身、它之上打开的层以及持久层都允许运行；页面根层与阻塞层之下的
+    /// 层被暂停。
+    pub fn is_layer_allowed(&self, order: LayerOrder) -> bool {
+        self.topmost_blocking_order()
+            .is_none_or(|blocking| order >= blocking)
+    }
+
+    /// 是否有打开的层在 `order` 之后压入栈。
+    pub fn opened_since(&self, order: LayerOrder) -> bool {
+        self.order
+            .iter()
+            .copied()
+            .filter_map(|id| self.layer_order(id))
+            .any(|layer| layer > order)
+    }
+
+    /// `order` 之上是否存在会接管 Escape 的最上层打开项。
+    ///
+    /// 快捷键注册表用它让 Escape 优先交由更高层处理。
+    pub fn topmost_takes_escape_above(&self, order: LayerOrder) -> bool {
+        self.topmost()
+            .and_then(|top| self.layer_order(top))
+            .is_some_and(|top_order| top_order > order)
+    }
+
+    /// 项是否是当前生效的持久层。
+    pub fn is_persistent(&self, id: PopupId) -> bool {
+        self.entry(id)
+            .is_some_and(|entry| entry.config.persistent && entry.phase.is_open())
+    }
+
+    /// 项本身或它的任一祖先是否是当前生效的持久层。
+    pub fn is_in_persistent_layer(&self, id: PopupId) -> bool {
+        let mut current = Some(id);
+        while let Some(cursor) = current {
+            if self.is_persistent(cursor) {
+                return true;
+            }
+            current = self.parent(cursor);
+        }
+        false
+    }
+
+    /// 当前生效的持久层标识，按注册顺序。
+    pub fn persistent_ids(&self) -> impl Iterator<Item = PopupId> + '_ {
+        self.entries
+            .iter()
+            .filter(|entry| entry.config.persistent && entry.phase.is_open())
+            .map(|entry| entry.id)
+    }
+
     /// `ancestor` 是否是 `id` 本身或 `id` 的祖先。
     ///
     /// 适配器用它把已提交场景的命中或焦点目标映射到最内层打开项之后判断
@@ -318,9 +469,23 @@ impl<T: Clone> PopupStack<T> {
                     self.request_intent_at(index, reason, &mut update);
                 }
             }
-            PopupEvent::RequestClose { id, reason } | PopupEvent::RequestDismiss { id, reason } => {
-                if let Some(index) = self.index_of(id) {
+            PopupEvent::RequestClose { id, reason } => {
+                if let Some(index) = self.index_of(id)
+                    && !self.entries[index].config.persistent
+                {
                     self.dismiss_at(index, reason, false, &mut update);
+                }
+            }
+            PopupEvent::RequestDismiss { id, reason } => {
+                if let Some(index) = self.index_of(id)
+                    && !self.entries[index].config.persistent
+                    && self.entries[index].phase.is_open()
+                {
+                    if reason.is_dismissal() && !self.entries[index].config.dismissible {
+                        self.emit_dismiss_refusal(id, reason, DismissRefusal::Attempt, &mut update);
+                    } else {
+                        self.dismiss_at(index, reason, false, &mut update);
+                    }
                 }
             }
             PopupEvent::SetOpen { id, open, reason } => {
@@ -348,17 +513,42 @@ impl<T: Clone> PopupStack<T> {
                     entry.config.modal = modal;
                 }
             }
+            PopupEvent::SetDismissible { id, dismissible } => {
+                if let Some(entry) = self.entry_mut(id) {
+                    entry.config.dismissible = dismissible;
+                }
+            }
+            PopupEvent::SetBlocking { id, blocking } => {
+                if let Some(entry) = self.entry_mut(id) {
+                    entry.config.blocking = blocking;
+                }
+            }
             PopupEvent::Escape => {
                 if let Some(top) = self.topmost()
                     && let Some(index) = self.index_of(top)
-                    && self.entries[index].config.dismiss_on_escape
                 {
-                    // 只有最上层响应；策略关闭时事件被消费，不向下穿透。
-                    self.dismiss_at(index, ChangeReason::EscapeKey, false, &mut update);
+                    // 只有最上层响应；策略拒绝时事件被消费，不向下穿透。
+                    self.attempt_dismiss_at(index, ChangeReason::EscapeKey, &mut update);
+                }
+            }
+            PopupEvent::Back => {
+                if let Some(top) = self.topmost()
+                    && let Some(index) = self.index_of(top)
+                {
+                    self.attempt_dismiss_at(index, ChangeReason::Back, &mut update);
+                }
+            }
+            PopupEvent::Swipe { id } => {
+                if let Some(index) = self.index_of(id)
+                    && !self.entries[index].config.persistent
+                    && self.entries[index].phase.is_open()
+                {
+                    self.attempt_dismiss_at(index, ChangeReason::Swipe, &mut update);
                 }
             }
             PopupEvent::OutsidePress { hit } => self.outside_press(hit, &mut update),
             PopupEvent::FocusChanged { to } => self.focus_changed(to, &mut update),
+            PopupEvent::WindowBlur => self.window_blur(&mut update),
             PopupEvent::AnchorVisibility { id, visible } => {
                 if let Some(index) = self.index_of(id) {
                     // 最新事实同时是重新打开的前置条件；`true` 本身不重开。
@@ -579,9 +769,14 @@ impl<T: Clone> PopupStack<T> {
         };
         let target = self.entries[index].config.target.clone();
         let initial_focus = self.entries[index].config.initial_focus.clone();
+        let persistent = self.entries[index].config.persistent;
         self.entries[index].phase = phase;
         self.entries[index].pending_open = false;
-        self.order.push(id);
+        if !persistent {
+            let order = self.allocate_order();
+            self.entries[index].open_order = Some(order);
+            self.order.push(id);
+        }
         update.commands.push(Command::Open { target, reason });
         if let Some(focus) = initial_focus {
             update.commands.push(Command::Focus(focus));
@@ -674,6 +869,7 @@ impl<T: Clone> PopupStack<T> {
         self.entries[index].pending_open = false;
         self.entries[index].pending_open_reason = None;
         self.entries[index].pending_close_reason = None;
+        self.entries[index].open_order = None;
         self.order.retain(|open| *open != id);
         update.commands.push(Command::Close {
             target,
@@ -687,32 +883,107 @@ impl<T: Clone> PopupStack<T> {
             .push(PopupChange::Closed { id, reason: change });
     }
 
-    /// 外点：最上层向下关闭，命中项之上全部处理，模态项形成屏障。
+    /// 按逐项策略与 `dismissible` 总门评估关闭意图；返回 `None` 表示允许。
+    fn decide_dismissal(&self, index: usize, reason: ChangeReason) -> Option<DismissRefusal> {
+        let config = &self.entries[index].config;
+        let policy = match reason {
+            ChangeReason::EscapeKey => config.dismiss_on_escape,
+            ChangeReason::OutsidePress => config.dismiss_on_outside_press,
+            ChangeReason::Back => config.dismiss_on_back,
+            ChangeReason::Swipe => config.dismiss_on_swipe,
+            ChangeReason::FocusOut => {
+                return (!config.dismiss_on_focus_loss || !config.dismissible)
+                    .then_some(DismissRefusal::Silent);
+            }
+            ChangeReason::WindowBlur => {
+                return (!config.dismiss_on_window_blur || !config.dismissible)
+                    .then_some(DismissRefusal::Silent);
+            }
+            _ => DismissPolicy::Allow,
+        };
+        if let Some(refusal) = policy.refusal() {
+            return Some(refusal);
+        }
+        if reason.is_dismissal() && !config.dismissible {
+            return Some(DismissRefusal::Attempt);
+        }
+        None
+    }
+
+    fn emit_dismiss_refusal(
+        &self,
+        id: PopupId,
+        reason: ChangeReason,
+        refusal: DismissRefusal,
+        update: &mut UpdateBuilder<T>,
+    ) {
+        if refusal == DismissRefusal::Attempt && reason.is_dismiss_attempt() {
+            update
+                .changes
+                .push(PopupChange::DismissAttempted { id, reason });
+        }
+    }
+
+    fn attempt_dismiss_at(
+        &mut self,
+        index: usize,
+        reason: ChangeReason,
+        update: &mut UpdateBuilder<T>,
+    ) {
+        let id = self.entries[index].id;
+        match self.decide_dismissal(index, reason) {
+            None => self.dismiss_at(index, reason, false, update),
+            Some(refusal) => self.emit_dismiss_refusal(id, reason, refusal, update),
+        }
+    }
+
+    /// 外点：持久层内按压不关闭任何层；否则最上层向下处理，命中子树停止，
+    /// 模态项形成屏障。
     fn outside_press(&mut self, hit: Option<PopupId>, update: &mut UpdateBuilder<T>) {
+        if hit.is_some_and(|id| self.is_in_persistent_layer(id)) {
+            return;
+        }
         let hit = hit.filter(|id| self.is_open(*id));
-        let mut targets = Vec::new();
+        enum OutsideAction {
+            Dismiss(usize),
+            Attempt(PopupId),
+        }
+        let mut actions = Vec::new();
         for id in self.order.iter().rev().copied() {
-            if Some(id) == hit {
+            if hit.is_some_and(|target| self.contains(id, target)) {
                 break;
             }
             let Some(index) = self.index_of(id) else {
                 continue;
             };
-            let entry = &self.entries[index];
-            if entry.config.dismiss_on_outside_press {
-                targets.push(index);
+            match self.decide_dismissal(index, ChangeReason::OutsidePress) {
+                None => actions.push(OutsideAction::Dismiss(index)),
+                Some(DismissRefusal::Attempt) => actions.push(OutsideAction::Attempt(id)),
+                Some(DismissRefusal::Silent) => {}
             }
-            if entry.config.modal {
-                // 模态项即使不允许 backdrop 关闭也是屏障。
+            if self.entries[index].config.modal {
+                // 模态项无论是否允许外点关闭都是屏障。
                 break;
             }
         }
-        for index in targets {
-            self.dismiss_at(index, ChangeReason::OutsidePress, false, update);
+        for action in actions {
+            match action {
+                OutsideAction::Dismiss(index) => {
+                    self.dismiss_at(index, ChangeReason::OutsidePress, false, update);
+                }
+                OutsideAction::Attempt(id) => {
+                    self.emit_dismiss_refusal(
+                        id,
+                        ChangeReason::OutsidePress,
+                        DismissRefusal::Attempt,
+                        update,
+                    );
+                }
+            }
         }
     }
 
-    /// 焦点移动：不在项子树内的打开项按策略关闭。
+    /// 焦点移动：不在项子树内的打开项按策略关闭；被拒绝时始终静默。
     fn focus_changed(&mut self, to: Option<PopupId>, update: &mut UpdateBuilder<T>) {
         let to = to.filter(|id| self.is_open(*id));
         let mut targets = Vec::new();
@@ -724,13 +995,41 @@ impl<T: Clone> PopupStack<T> {
             let Some(index) = self.index_of(id) else {
                 continue;
             };
-            if self.entries[index].config.dismiss_on_focus_loss {
+            if self
+                .decide_dismissal(index, ChangeReason::FocusOut)
+                .is_none()
+            {
                 targets.push(index);
             }
         }
         for index in targets {
             self.dismiss_at(index, ChangeReason::FocusOut, false, update);
         }
+    }
+
+    /// 窗口失焦：自顶向下按逐项策略关闭；被拒绝时始终静默。
+    fn window_blur(&mut self, update: &mut UpdateBuilder<T>) {
+        let mut targets = Vec::new();
+        for id in self.order.iter().rev().copied() {
+            let Some(index) = self.index_of(id) else {
+                continue;
+            };
+            if self
+                .decide_dismissal(index, ChangeReason::WindowBlur)
+                .is_none()
+            {
+                targets.push(index);
+            }
+        }
+        for index in targets {
+            self.dismiss_at(index, ChangeReason::WindowBlur, false, update);
+        }
+    }
+
+    fn allocate_order(&mut self) -> u64 {
+        let order = self.next_order;
+        self.next_order = order.saturating_add(1);
+        order
     }
 
     /// 窗口关闭：关闭全部，结束仍在退出的阶段。
