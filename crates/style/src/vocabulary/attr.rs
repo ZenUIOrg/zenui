@@ -116,14 +116,21 @@ pub enum AttrKey {
     Modal,
     /// overlay 是否打开；关闭时子树不进入场景。
     Open,
-    /// overlay 放置边；`top`、`bottom`、`left` 或 `right`。
+    /// overlay 放置边；物理边 `top`/`bottom`/`left`/`right` 或逻辑边
+    /// `start`/`end`/`inline-start`/`inline-end`。
     Side,
     /// overlay 交叉轴对齐；`start`、`center` 或 `end`。
     Align,
     /// overlay 与锚点之间的主轴间距（逻辑点）。
     Offset,
+    /// overlay 沿交叉轴对齐的额外偏移（逻辑点，默认 0）。
+    AlignOffset,
     /// 空间不足时的碰撞策略；`flip`、`clamp` 或 `none`。
     Collision,
+    /// overlay 与视口边缘之间的碰撞留白（逻辑点，非负，默认 8）。
+    CollisionPadding,
+    /// 箭头基部中心距 overlay 两端的安全留白（逻辑点，非负，默认 0）。
+    ArrowPadding,
     /// 虚拟锚点的窗口逻辑 x 坐标。
     AnchorX,
     /// 虚拟锚点的窗口逻辑 y 坐标。
@@ -208,7 +215,10 @@ pub const ATTR_KEYS: &[VocabularyEntry<AttrKey>] = &[
     VocabularyEntry::new(AttrKey::Side, "side"),
     VocabularyEntry::new(AttrKey::Align, "align"),
     VocabularyEntry::new(AttrKey::Offset, "offset"),
+    VocabularyEntry::new(AttrKey::AlignOffset, "align-offset"),
     VocabularyEntry::new(AttrKey::Collision, "collision"),
+    VocabularyEntry::new(AttrKey::CollisionPadding, "collision-padding"),
+    VocabularyEntry::new(AttrKey::ArrowPadding, "arrow-padding"),
     VocabularyEntry::new(AttrKey::AnchorX, "anchor-x"),
     VocabularyEntry::new(AttrKey::AnchorY, "anchor-y"),
     VocabularyEntry::new(AttrKey::Frame, "frame"),
@@ -256,7 +266,10 @@ impl AttrKey {
                 | Self::Side
                 | Self::Align
                 | Self::Offset
+                | Self::AlignOffset
                 | Self::Collision
+                | Self::CollisionPadding
+                | Self::ArrowPadding
                 | Self::AnchorX
                 | Self::AnchorY
                 | Self::Frame

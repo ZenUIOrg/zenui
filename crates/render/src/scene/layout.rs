@@ -1139,31 +1139,38 @@ impl Emitter<'_> {
                     ResolvedPlacement::window_frame(viewport),
                 )
             } else {
-                place(spec, anchor, viewport, |cap_width, cap_height| {
-                    let mut style = base.clone();
-                    if let Some(cap) = cap_width {
-                        style.max_size.width = cap_max_size(style.max_size.width, cap);
-                    }
-                    if let Some(cap) = cap_height {
-                        style.max_size.height = cap_max_size(style.max_size.height, cap);
-                    }
-                    if tree.style(root).map_err(layout_error)? != &style {
-                        tree.set_style(root, style).map_err(layout_error)?;
-                    }
-                    tree.compute_layout_with_measure(
-                        root,
-                        TaffySize {
-                            width: AvailableSpace::MaxContent,
-                            height: AvailableSpace::MaxContent,
-                        },
-                        |inputs, _node, context, style| {
-                            measure_leaf(shaper, inputs, context, style)
-                        },
-                    )
-                    .map_err(layout_error)?;
-                    let size = tree.layout(root).map_err(layout_error)?.size;
-                    Ok((size.width, size.height))
-                })?
+                let direction = self.env.direction();
+                place(
+                    spec,
+                    anchor,
+                    viewport,
+                    direction,
+                    |cap_width, cap_height| {
+                        let mut style = base.clone();
+                        if let Some(cap) = cap_width {
+                            style.max_size.width = cap_max_size(style.max_size.width, cap);
+                        }
+                        if let Some(cap) = cap_height {
+                            style.max_size.height = cap_max_size(style.max_size.height, cap);
+                        }
+                        if tree.style(root).map_err(layout_error)? != &style {
+                            tree.set_style(root, style).map_err(layout_error)?;
+                        }
+                        tree.compute_layout_with_measure(
+                            root,
+                            TaffySize {
+                                width: AvailableSpace::MaxContent,
+                                height: AvailableSpace::MaxContent,
+                            },
+                            |inputs, _node, context, style| {
+                                measure_leaf(shaper, inputs, context, style)
+                            },
+                        )
+                        .map_err(layout_error)?;
+                        let size = tree.layout(root).map_err(layout_error)?.size;
+                        Ok((size.width, size.height))
+                    },
+                )?
             }
         };
         let nodes = count_nodes(&self.layout.tree, root);

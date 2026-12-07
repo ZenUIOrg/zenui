@@ -266,8 +266,12 @@ fn main_space(side: PlacementSide, anchor: Rect, viewport: Viewport, offset: f32
     match side {
         PlacementSide::Bottom => viewport.height() - SAFE_MARGIN - (anchor.bottom() + offset),
         PlacementSide::Top => anchor.y - offset - SAFE_MARGIN,
-        PlacementSide::Right => viewport.width() - SAFE_MARGIN - (anchor.right() + offset),
-        PlacementSide::Left => anchor.x - offset - SAFE_MARGIN,
+        PlacementSide::Right | PlacementSide::End | PlacementSide::InlineEnd => {
+            viewport.width() - SAFE_MARGIN - (anchor.right() + offset)
+        }
+        PlacementSide::Left | PlacementSide::Start | PlacementSide::InlineStart => {
+            anchor.x - offset - SAFE_MARGIN
+        }
     }
 }
 
@@ -322,6 +326,7 @@ fn verify(case: &Case, scene: &Scene) -> Result<(), String> {
             case.align
         ));
     }
+    let resolved_side = case.side.resolve(case.direction);
     let expected_side = if placement.flipped() {
         if case.collision != CollisionPolicy::Flip {
             return Err(format!(
@@ -330,9 +335,9 @@ fn verify(case: &Case, scene: &Scene) -> Result<(), String> {
                 placement.side()
             ));
         }
-        case.side.opposite()
+        resolved_side.opposite()
     } else {
-        case.side
+        resolved_side
     };
     if placement.side() != expected_side {
         return Err(format!(
@@ -357,7 +362,9 @@ fn verify(case: &Case, scene: &Scene) -> Result<(), String> {
     let max_width = (viewport_rect.width - SAFE_MARGIN * 2.0).max(0.0);
     let max_height = (viewport_rect.height - SAFE_MARGIN * 2.0).max(0.0);
     let space = main_space(placement.side(), anchor_rect, scene.viewport(), offset).max(0.0);
-    let (expected_width, expected_height) = if placement.side().is_vertical() {
+    let (expected_width, expected_height) = if placement.inside() {
+        (max_width, max_height)
+    } else if placement.side().is_vertical() {
         (max_width, space)
     } else {
         (space, max_height)
@@ -378,30 +385,70 @@ fn verify(case: &Case, scene: &Scene) -> Result<(), String> {
         return Err("available extents are not finite".to_owned());
     }
 
-    // 夹取后左上角不低于安全边距；浮层宽度不超过可用宽度时右/下边也不越过
-    // 对侧安全边距。宽度本身可能因内容测量而超过可用空间，此时只检查起点。
+    // 碰撞处理后：
+    // - 主轴（非 inside-anchor 时）夹在 `[SAFE_MARGIN, max_main]`；inside-anchor 时夹在锚点内；
+    // - 交叉轴朝向 `[SAFE_MARGIN, max_cross]` shift，但不越过锚点远端（锚点滚出视口时跟随锚点）。
     if case.collision != CollisionPolicy::Ignore {
-        if rect.x < SAFE_MARGIN - 0.01 || rect.y < SAFE_MARGIN - 0.01 {
-            return Err(format!("{rect:?} starts before the safe margin"));
-        }
         let max_x = (viewport_rect.width - SAFE_MARGIN - rect.width).max(SAFE_MARGIN);
         let max_y = (viewport_rect.height - SAFE_MARGIN - rect.height).max(SAFE_MARGIN);
-        if rect.x > max_x + 0.01 || rect.y > max_y + 0.01 {
-            return Err(format!(
-                "{rect:?} exceeds the clamped origin ({max_x}, {max_y})"
-            ));
-        }
-        if viewport_rect.width >= SAFE_MARGIN * 2.0
-            && rect.width <= max_width + 0.01
-            && rect.right() > viewport_rect.width - SAFE_MARGIN + 0.01
-        {
-            return Err(format!("{rect:?} crosses the right safe margin"));
-        }
-        if viewport_rect.height >= SAFE_MARGIN * 2.0
-            && rect.height <= max_height + 0.01
-            && rect.bottom() > viewport_rect.height - SAFE_MARGIN + 0.01
-        {
-            return Err(format!("{rect:?} crosses the bottom safe margin"));
+        if placement.side().is_vertical() {
+            if placement.inside() {
+                let min_inside = anchor_rect.y;
+                let max_inside = (anchor_rect.bottom() - rect.height).max(min_inside);
+                if rect.y < min_inside - 0.01 || rect.y > max_inside + 0.01 {
+                    return Err(format!(
+                        "{rect:?} escaped inside-anchor y range [{min_inside}, {max_inside}]"
+                    ));
+                }
+            } else if rect.y < SAFE_MARGIN - 0.01 || rect.y > max_y + 0.01 {
+                return Err(format!(
+                    "{rect:?} exceeded main-axis y bounds [{SAFE_MARGIN}, {max_y}]"
+                ));
+            }
+            let cross_min = SAFE_MARGIN.min(anchor_rect.x - rect.width);
+            let cross_max = max_x.max(anchor_rect.right());
+            if rect.x < cross_min - 0.01 || rect.x > cross_max + 0.01 {
+                return Err(format!(
+                    "{rect:?} escaped cross-axis x bounds [{cross_min}, {cross_max}]"
+                ));
+            }
+            if anchor_rect.right() >= SAFE_MARGIN - 0.01
+                && anchor_rect.x - rect.width <= max_x + 0.01
+                && (rect.x < SAFE_MARGIN - 0.01 || rect.x > max_x + 0.01)
+            {
+                return Err(format!(
+                    "{rect:?} did not stay inside safe x margin [{SAFE_MARGIN}, {max_x}] for on-screen anchor"
+                ));
+            }
+        } else {
+            if placement.inside() {
+                let min_inside = anchor_rect.x;
+                let max_inside = (anchor_rect.right() - rect.width).max(min_inside);
+                if rect.x < min_inside - 0.01 || rect.x > max_inside + 0.01 {
+                    return Err(format!(
+                        "{rect:?} escaped inside-anchor x range [{min_inside}, {max_inside}]"
+                    ));
+                }
+            } else if rect.x < SAFE_MARGIN - 0.01 || rect.x > max_x + 0.01 {
+                return Err(format!(
+                    "{rect:?} exceeded main-axis x bounds [{SAFE_MARGIN}, {max_x}]"
+                ));
+            }
+            let cross_min = SAFE_MARGIN.min(anchor_rect.y - rect.height);
+            let cross_max = max_y.max(anchor_rect.bottom());
+            if rect.y < cross_min - 0.01 || rect.y > cross_max + 0.01 {
+                return Err(format!(
+                    "{rect:?} escaped cross-axis y bounds [{cross_min}, {cross_max}]"
+                ));
+            }
+            if anchor_rect.bottom() >= SAFE_MARGIN - 0.01
+                && anchor_rect.y - rect.height <= max_y + 0.01
+                && (rect.y < SAFE_MARGIN - 0.01 || rect.y > max_y + 0.01)
+            {
+                return Err(format!(
+                    "{rect:?} did not stay inside safe y margin [{SAFE_MARGIN}, {max_y}] for on-screen anchor"
+                ));
+            }
         }
     }
 
@@ -471,6 +518,10 @@ fn generated(rng: &mut Rng) -> Case {
         PlacementSide::Bottom,
         PlacementSide::Left,
         PlacementSide::Right,
+        PlacementSide::Start,
+        PlacementSide::End,
+        PlacementSide::InlineStart,
+        PlacementSide::InlineEnd,
     ];
     let aligns = [
         PlacementAlign::Start,
@@ -827,22 +878,26 @@ fn invalid_placement_attributes_are_explicit_errors() {
 }
 
 #[test]
-fn rtl_and_ltr_use_the_same_physical_placement() {
+fn rtl_mirrors_logical_sides_and_vertical_alignment_while_keeping_physical_sides() {
     let seed = seed_from_env(SEED);
     for side in [
         PlacementSide::Top,
         PlacementSide::Bottom,
         PlacementSide::Left,
         PlacementSide::Right,
+        PlacementSide::Start,
+        PlacementSide::End,
+        PlacementSide::InlineStart,
+        PlacementSide::InlineEnd,
     ] {
         for align in [
             PlacementAlign::Start,
             PlacementAlign::Center,
             PlacementAlign::End,
         ] {
-            let mut case = Case {
+            let ltr_case = Case {
                 viewport: (400, 300),
-                anchor: Anchor::Point { x: 200, y: 100 },
+                anchor: Anchor::Point { x: 200, y: 150 },
                 popup: (120, 80),
                 side,
                 align,
@@ -850,23 +905,43 @@ fn rtl_and_ltr_use_the_same_physical_placement() {
                 offset: 4,
                 direction: Direction::Ltr,
             };
-            let encoded = format!("rtl {}", case.encode());
+            let rtl_case = Case {
+                direction: Direction::Rtl,
+                ..ltr_case
+            };
+            let mirrored_ltr = Case {
+                side: if side.is_logical() {
+                    side.opposite()
+                } else {
+                    side
+                },
+                align: if side.is_vertical() {
+                    match align {
+                        PlacementAlign::Start => PlacementAlign::End,
+                        PlacementAlign::End => PlacementAlign::Start,
+                        PlacementAlign::Center => PlacementAlign::Center,
+                    }
+                } else {
+                    align
+                },
+                ..ltr_case
+            };
+            let encoded = format!("rtl {}", ltr_case.encode());
             let result = (|| {
-                let ltr = build(&case)?;
-                case.direction = Direction::Rtl;
-                let rtl = build(&case)?;
-                let ltr_rect = ltr.node(node(OVERLAY_SLOT)).map(|element| element.rect());
+                let rtl = build(&rtl_case)?;
+                let expected = build(&mirrored_ltr)?;
                 let rtl_rect = rtl.node(node(OVERLAY_SLOT)).map(|element| element.rect());
-                if ltr_rect != rtl_rect {
-                    return Err(format!("LTR {ltr_rect:?} != RTL {rtl_rect:?}"));
+                let expected_rect = expected
+                    .node(node(OVERLAY_SLOT))
+                    .map(|element| element.rect());
+                if rtl_rect != expected_rect {
+                    return Err(format!("RTL {rtl_rect:?} != expected {expected_rect:?}"));
                 }
-                let ltr_placement = ltr.placement(node(OVERLAY_SLOT));
-                let rtl_placement = rtl.placement(node(OVERLAY_SLOT));
-                if ltr_placement.map(|p| p.side()) != rtl_placement.map(|p| p.side()) {
+                let rtl_side = rtl.placement(node(OVERLAY_SLOT)).map(|p| p.side());
+                let expected_side = expected.placement(node(OVERLAY_SLOT)).map(|p| p.side());
+                if rtl_side != expected_side {
                     return Err(format!(
-                        "LTR side {:?} != RTL side {:?}",
-                        ltr_placement.map(|p| p.side()),
-                        rtl_placement.map(|p| p.side())
+                        "RTL side {rtl_side:?} != expected {expected_side:?}"
                     ));
                 }
                 Ok(())

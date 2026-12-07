@@ -1433,7 +1433,10 @@ impl SnapshotSemantics {
             | AttrKey::Side
             | AttrKey::Align
             | AttrKey::Offset
+            | AttrKey::AlignOffset
             | AttrKey::Collision
+            | AttrKey::CollisionPadding
+            | AttrKey::ArrowPadding
             | AttrKey::AnchorX
             | AttrKey::AnchorY
             | AttrKey::Frame

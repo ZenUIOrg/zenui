@@ -411,6 +411,10 @@ fn four_sides_flip_at_the_viewport_edges_and_the_arrow_follows_the_resolved_side
             PlacementSide::Top => assert_eq!(arrow.center().y, rect.bottom()),
             PlacementSide::Right => assert_eq!(arrow.center().x, rect.x),
             PlacementSide::Left => assert_eq!(arrow.center().x, rect.right()),
+            PlacementSide::Start
+            | PlacementSide::End
+            | PlacementSide::InlineStart
+            | PlacementSide::InlineEnd => unreachable!("resolved placement side is physical"),
         }
     }
 }
@@ -588,6 +592,10 @@ fn arrowed_tooltips_keep_the_requested_side_under_clamp_and_paint_on_the_anchor_
                     "the vertical chevron sits in the panel's leading edge"
                 );
             }
+            PlacementSide::Start
+            | PlacementSide::End
+            | PlacementSide::InlineStart
+            | PlacementSide::InlineEnd => unreachable!("test iterates physical sides"),
         }
 
         let snapshot = win.snapshot().expect("snapshot");

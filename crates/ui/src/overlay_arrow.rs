@@ -29,9 +29,9 @@ fn parsed(classes: &'static str) -> Vec<StyleDeclaration> {
     })
 }
 
-/// 左右放置的箭头绝对定位，面板必须建立包含块并预留顶部内边距。
+/// 左右或逻辑行内放置的箭头绝对定位，面板必须建立包含块并预留顶部内边距。
 pub(crate) const fn uses_absolute_placement(side: PlacementSide) -> bool {
-    matches!(side, PlacementSide::Left | PlacementSide::Right)
+    !side.is_vertical()
 }
 
 /// 面板内的方向指示箭头；放在内容之前。
@@ -39,8 +39,12 @@ pub(crate) fn arrow_node(side: PlacementSide) -> PlanNode {
     let (name, styles) = match side {
         PlacementSide::Bottom => ("chevron-up", ARROW_VERTICAL_STYLES.as_slice()),
         PlacementSide::Top => ("chevron-down", ARROW_VERTICAL_STYLES.as_slice()),
-        PlacementSide::Right => ("chevron-left", ARROW_LEFT_STYLES.as_slice()),
-        PlacementSide::Left => ("chevron-right", ARROW_RIGHT_STYLES.as_slice()),
+        PlacementSide::Right | PlacementSide::End | PlacementSide::InlineEnd => {
+            ("chevron-left", ARROW_LEFT_STYLES.as_slice())
+        }
+        PlacementSide::Left | PlacementSide::Start | PlacementSide::InlineStart => {
+            ("chevron-right", ARROW_RIGHT_STYLES.as_slice())
+        }
     };
     styled_element(
         "icon",
