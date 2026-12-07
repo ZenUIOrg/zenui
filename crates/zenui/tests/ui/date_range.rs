@@ -664,4 +664,38 @@ fn controlled_date_range_picker_presyncs_before_trigger_escape_and_enter_branche
             (false, ChangeReason::InputCommit),
         ]
     );
+
+    // 取消 `on_change` 提交时，已打开的 DateRangePicker 弹层在按 Enter 后必须保持打开。
+    let mut rt_cancel = Runtime::with_clock(FakeClock::new());
+    rt_cancel
+        .mount(|| {
+            view! {
+                <DateRangePicker
+                    label="CancelEnterRange"
+                    range={DateRangeValue::Uncontrolled(Some(DateRange::new(
+                        date(2026, 3, 10),
+                        date(2026, 3, 14),
+                    )))}
+                    on_change={|_next: Option<DateRange>, details: ChangeDetails| {
+                        details.cancel();
+                    }}
+                    options={bounded().open(true)}
+                />
+            }
+        })
+        .expect("mount cancel enter range picker");
+    let cancel_start = node_id(&rt_cancel, "Start date");
+    rt_cancel.focus_node(cancel_start).expect("focus start");
+    rt_cancel.select_all_node(cancel_start).expect("select all");
+    rt_cancel
+        .insert_text_node(cancel_start, "3/11/2026")
+        .expect("type draft");
+    rt_cancel
+        .keydown_node(cancel_start, Key::Enter)
+        .expect("enter canceled");
+    assert_eq!(
+        overlay_open(&rt_cancel),
+        Some(true),
+        "DateRangePicker Enter must keep popup open when on_change cancels commit"
+    );
 }

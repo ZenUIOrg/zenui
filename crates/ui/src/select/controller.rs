@@ -171,8 +171,7 @@ impl SelectHandle {
     /// 锚点在已提交场景里的可见性；`false` 按锚点隐藏关闭。
     pub fn anchor_visibility(&self, visible: bool) {
         self.controller.write("anchor_visibility", |inner| {
-            let id = inner.id;
-            inner.dispatch_lifecycle(PopupEvent::AnchorVisibility { id, visible });
+            inner.handle_anchor_visibility(visible);
         });
     }
 
@@ -359,7 +358,12 @@ impl SelectInner {
 
     pub(crate) fn handle_anchor_visibility(&self, visible: bool) {
         let id = self.id;
-        self.dispatch_lifecycle(PopupEvent::AnchorVisibility { id, visible });
+        if visible {
+            // `visible == true` 不触发关闭，直接送入弹层栈以保留在途的异步受控开合提案。
+            self.dispatch_raw(PopupEvent::AnchorVisibility { id, visible: true }, false);
+        } else {
+            self.dispatch_lifecycle(PopupEvent::AnchorVisibility { id, visible: false });
+        }
     }
 
     pub(crate) fn handle_anchor_lost(&self) {
@@ -589,11 +593,11 @@ impl SelectInner {
             return true;
         }
         self.pending_async_close.set(false);
+        let gate_before = self.open_gate.generation();
+        self.sync_open();
         if !self.is_open() {
             self.pending_open_last.set(false);
         }
-        let gate_before = self.open_gate.generation();
-        self.sync_open();
         self.open_gate.generation() == gate_before
     }
 

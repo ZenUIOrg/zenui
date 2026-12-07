@@ -928,11 +928,11 @@ impl MenuInner {
             return true;
         }
         self.pending_async_close.set(false);
+        let gate_before = self.open_gate.generation();
+        self.sync_open();
         if !self.is_open() {
             self.pending_open_end.set(false);
         }
-        let gate_before = self.open_gate.generation();
-        self.sync_open();
         self.open_gate.generation() == gate_before
     }
 

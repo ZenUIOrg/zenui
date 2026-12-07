@@ -168,8 +168,7 @@ pub(crate) fn handle_focus_left(slot: &HandleSlot, source: Option<ChangeSource>)
 /// 锚点可见性同步。
 pub(crate) fn handle_anchor_visibility(slot: &HandleSlot, visible: bool) {
     slot.write("anchor_visibility", |inner| {
-        let id = inner.id;
-        inner.dispatch_lifecycle(PopupEvent::AnchorVisibility { id, visible });
+        inner.handle_anchor_visibility(visible);
     });
 }
 
@@ -893,7 +892,12 @@ impl ComboboxInner {
 
     pub(crate) fn handle_anchor_visibility(&self, visible: bool) {
         let id = self.id;
-        self.dispatch_lifecycle(PopupEvent::AnchorVisibility { id, visible });
+        if visible {
+            // `visible == true` 不触发关闭，直接送入弹层栈以保留在途的异步受控开合与项提交状态。
+            let _ = self.dispatch_raw(PopupEvent::AnchorVisibility { id, visible: true }, false);
+        } else {
+            self.dispatch_lifecycle(PopupEvent::AnchorVisibility { id, visible: false });
+        }
     }
 
     pub(crate) fn handle_anchor_lost(&self) {
@@ -933,11 +937,11 @@ impl ComboboxInner {
             return true;
         }
         self.pending_async_close.set(false);
+        let gate_before = self.open_gate.generation();
+        self.sync_open();
         if !self.is_open() {
             self.pending_open_arrow_up.set(false);
         }
-        let gate_before = self.open_gate.generation();
-        self.sync_open();
         self.open_gate.generation() == gate_before
     }
 

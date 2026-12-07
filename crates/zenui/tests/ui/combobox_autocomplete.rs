@@ -1830,4 +1830,143 @@ fn controlled_combobox_refused_arrow_up_deferred_item_label_and_handle_input_pre
         open_events3.borrow().is_empty(),
         "synchronously setting controlled open=true inside on_input must not trigger a spurious on_open_change(true, InputChange)"
     );
+
+    // 4. 在途异步 `ItemPress` 关闭期间到达 `anchor_visibility(true)`：
+    //    不得清掉 `pending_item_commit` / `pending_async_close`，延迟关闭后保持提交文本不回退。
+    let handle4 = ComboboxHandle::new();
+    let open4_slot: Rc<RefCell<Option<Signal<bool>>>> = Rc::new(RefCell::new(None));
+    let mut rt4 = Runtime::with_clock(FakeClock::new());
+    rt4.mount({
+        let handle = handle4.clone();
+        let open_slot = Rc::clone(&open4_slot);
+        move || {
+            let sel_sig = signal(Vec::<String>::new());
+            let open_sig = signal(true);
+            *open_slot.borrow_mut() = Some(open_sig);
+            view! {
+                <Combobox
+                    label="AnchorVisCombo"
+                    value={ComboboxText::Uncontrolled(String::new())}
+                    selected={sel_sig}
+                    items={items()}
+                    on_input={|_text: String| {}}
+                    on_select={|_key: Option<String>, _| {}}
+                    options={ComboboxOptions::new().open(open_sig).on_open_change(
+                        |_open: bool, _details: ChangeDetails| {},
+                    )}
+                    handle={handle}
+                />
+            }
+        }
+    })
+    .expect("mount anchor vis combobox");
+
+    let open_sig4 = open4_slot.borrow().expect("open_sig4");
+    let input4 = rt4
+        .presentation()
+        .expect("snapshot")
+        .find_label("AnchorVisCombo")
+        .expect("input4")
+        .id();
+    let apple4 = rt4
+        .presentation()
+        .expect("snapshot")
+        .find_label("Apple")
+        .expect("Apple 4")
+        .id();
+    rt4.click_node(apple4).expect("click Apple 4");
+    assert_eq!(
+        rt4.presentation()
+            .expect("snapshot")
+            .node(input4)
+            .expect("input4")
+            .text_value(),
+        Some("Apple")
+    );
+    let scope4 = rt4.task_scope();
+    let t_vis4 = rt4.spawn_task(scope4, |_| ()).expect("spawn vis4");
+    rt4.task_done(t_vis4, {
+        let h = handle4.clone();
+        move |_| {
+            h.anchor_visibility(true);
+            Ok(())
+        }
+    })
+    .expect("task vis4");
+    rt4.settle_tasks().expect("settle vis4");
+    rt4.settle_observations().expect("obs while pending vis4");
+    let t_wb4 = rt4.spawn_task(scope4, |_| ()).expect("spawn wb4");
+    rt4.task_done(t_wb4, move |_| {
+        open_sig4.set(false);
+        Ok(())
+    })
+    .expect("task wb4");
+    rt4.settle_tasks().expect("settle wb4");
+    rt4.settle_observations().expect("obs wb4");
+    assert!(!handle4.is_open());
+    assert_eq!(
+        rt4.presentation()
+            .expect("snapshot")
+            .node(input4)
+            .expect("input4")
+            .text_value(),
+        Some("Apple"),
+        "anchor_visibility(true) during pending async ItemPress close must not revert committed text"
+    );
+
+    // 5. 关闭态 ArrowUp 后父级异步写回 `open_sig = true`（未 settle_observations）立即按 Enter：
+    //    `sync_open_unless_preempted` 必须先同步打开并消费 `pending_open_arrow_up`，提交末项 `"你好"`。
+    let handle5 = ComboboxHandle::new();
+    let open5_slot: Rc<RefCell<Option<Signal<bool>>>> = Rc::new(RefCell::new(None));
+    let selected5: Rc<RefCell<Vec<Option<String>>>> = Rc::new(RefCell::new(Vec::new()));
+    let mut rt5 = Runtime::with_clock(FakeClock::new());
+    rt5.mount({
+        let handle = handle5.clone();
+        let open_slot = Rc::clone(&open5_slot);
+        let selected = Rc::clone(&selected5);
+        move || {
+            let open_sig = signal(false);
+            *open_slot.borrow_mut() = Some(open_sig);
+            let sel_cb = Rc::clone(&selected);
+            view! {
+                <Combobox
+                    label="PresyncArrowUpCombo"
+                    value={ComboboxText::Uncontrolled(String::new())}
+                    selected={Vec::<String>::new()}
+                    items={items()}
+                    on_input={|_text: String| {}}
+                    on_select={move |key: Option<String>, _| sel_cb.borrow_mut().push(key)}
+                    options={ComboboxOptions::new().open(open_sig).on_open_change(
+                        |_open: bool, _details: ChangeDetails| {},
+                    )}
+                    handle={handle}
+                />
+            }
+        }
+    })
+    .expect("mount presync arrow-up combobox");
+
+    let open_sig5 = open5_slot.borrow().expect("open_sig5");
+    let input5 = rt5
+        .presentation()
+        .expect("snapshot")
+        .find_label("PresyncArrowUpCombo")
+        .expect("input5")
+        .id();
+    rt5.focus_node(input5).expect("focus input5");
+    rt5.keydown_node(input5, Key::ArrowUp).expect("arrow up 5");
+    let scope5 = rt5.task_scope();
+    let t_open5 = rt5.spawn_task(scope5, |_| ()).expect("spawn open 5");
+    rt5.task_done(t_open5, move |_| {
+        open_sig5.set(true);
+        Ok(())
+    })
+    .expect("task open 5");
+    rt5.settle_tasks().expect("settle open 5");
+    rt5.keydown_node(input5, Key::Enter).expect("enter 5");
+    assert_eq!(
+        *selected5.borrow(),
+        vec![Some(String::from("你好"))],
+        "sync_open_unless_preempted must run sync_open() before clearing pending_open_arrow_up"
+    );
 }

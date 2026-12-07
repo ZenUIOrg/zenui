@@ -434,16 +434,24 @@ impl PopoverController {
     /// 把已提交场景的锚点可见性送入模型。
     pub fn anchor_visible(&self, visible: bool) {
         self.controller.write("anchor_visible", |core_rc| {
+            if visible {
+                // `visible == true` 只记录锚点重新可见，绝不关闭弹层，也不能抹掉待异步写回的开合提案。
+                self.dispatch_plain(|core| PopupEvent::AnchorVisibility {
+                    id: core.id,
+                    visible: true,
+                });
+                return;
+            }
             let event = {
                 let Ok(core) = core_rc.try_borrow() else {
                     return;
                 };
                 PopupEvent::AnchorVisibility {
                     id: core.id,
-                    visible,
+                    visible: false,
                 }
             };
-            self.dispatch_lifecycle(event, None, true);
+            self.dispatch_lifecycle(event, None, false);
         });
     }
 
@@ -456,7 +464,7 @@ impl PopoverController {
                 };
                 PopupEvent::AnchorLost { id: core.id }
             };
-            self.dispatch_lifecycle(event, None, true);
+            self.dispatch_lifecycle(event, None, false);
         });
     }
 

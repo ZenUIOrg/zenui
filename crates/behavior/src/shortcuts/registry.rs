@@ -509,34 +509,24 @@ impl ShortcutRegistry {
             };
             let mut out = Vec::new();
             let mut signature = Vec::new();
-            let mut seen_sensitive = false;
             let mut needs_verify = false;
             for entry in &entries {
                 if !self.is_registered(entry.id) {
                     continue;
                 }
-                let is_dynamic = entry.keys.is_dynamic();
-                let has_when = entry.options.when.is_some();
-                if seen_sensitive && is_dynamic {
+                if entry.keys.is_dynamic() {
                     needs_verify = true;
                 }
                 let Some(spec) = entry.keys.resolve() else {
-                    if is_dynamic {
-                        seen_sensitive = true;
-                    }
                     continue;
                 };
-                if seen_sensitive && has_when {
+                if entry.options.when.is_some()
+                    && self.is_registered(entry.id)
+                    && self.is_scope_allowed(&entry.options.scope)
+                {
                     needs_verify = true;
                 }
-                if is_dynamic && has_when {
-                    needs_verify = true;
-                }
-                let runnable = self.runnable_order(entry, stack).is_some();
-                if is_dynamic || has_when {
-                    seen_sensitive = true;
-                }
-                if !runnable {
+                if self.runnable_order(entry, stack).is_none() {
                     continue;
                 }
                 signature.push((entry.id, spec.raw().to_owned()));
@@ -614,40 +604,27 @@ impl ShortcutRegistry {
                 (inner.platform, inner.entries.clone(), inner.version)
             };
             let mut best: Option<(Entry, LayerOrder)> = None;
-            let mut seen_sensitive = false;
             let mut needs_verify = false;
             for entry in entries {
                 if !self.is_registered(entry.id) {
                     continue;
                 }
-                let is_dynamic = entry.keys.is_dynamic();
-                let has_when = entry.options.when.is_some();
-                if seen_sensitive && is_dynamic {
+                if entry.keys.is_dynamic() {
                     needs_verify = true;
                 }
                 let Some(spec) = entry.keys.resolve() else {
-                    if is_dynamic {
-                        seen_sensitive = true;
-                    }
                     continue;
                 };
                 if !Self::spec_matches_input(&spec, input, platform, entry.options.allow_in_input) {
-                    if is_dynamic {
-                        seen_sensitive = true;
-                    }
                     continue;
                 }
-                if seen_sensitive && has_when {
+                if entry.options.when.is_some()
+                    && self.is_registered(entry.id)
+                    && self.is_scope_allowed(&entry.options.scope)
+                {
                     needs_verify = true;
                 }
-                if is_dynamic && has_when {
-                    needs_verify = true;
-                }
-                let order = self.runnable_order(&entry, stack);
-                if is_dynamic || has_when {
-                    seen_sensitive = true;
-                }
-                let Some(order) = order else {
+                let Some(order) = self.runnable_order(&entry, stack) else {
                     continue;
                 };
                 let beats = match &best {

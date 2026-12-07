@@ -184,7 +184,7 @@ pub(crate) fn mount_date_range_picker(
     };
     let controller = PopoverController::new(popover_options)?;
 
-    let commit: Rc<dyn Fn(EditField, bool, Option<ChangeSource>)> = {
+    let commit: Rc<dyn Fn(EditField, bool, Option<ChangeSource>) -> bool> = {
         let provider = locale.clone();
         let handler = on_change.clone();
         let disabled_dates = disabled_dates.clone();
@@ -192,8 +192,8 @@ pub(crate) fn mount_date_range_picker(
         let app_disabled = app_disabled.clone();
         Rc::new(
             move |field: EditField, explicit: bool, source: Option<ChangeSource>| {
-                if app_read_only.value_or(false) || app_disabled.value_or(false) {
-                    return;
+                if app_read_only.value_or(true) || app_disabled.value_or(true) {
+                    return false;
                 }
                 let start = parse_typed(&provider, &start_display.get());
                 let end = parse_typed(&provider, &end_display.get());
@@ -208,7 +208,7 @@ pub(crate) fn mount_date_range_picker(
                                 ChangeDetails::new(reason, resolve_source(reason, source, None));
                             handler.call(None, details.clone());
                             if details.is_canceled() {
-                                return;
+                                return false;
                             }
                             if !controlled {
                                 range.set(None);
@@ -231,13 +231,13 @@ pub(crate) fn mount_date_range_picker(
                     }
                     (ParsedDate::Date(first), ParsedDate::Date(second)) => {
                         if !start_drafting && !end_drafting {
-                            return;
+                            return true;
                         }
                         if !date_enabled(first, min, max, &disabled_dates)
                             || !date_enabled(second, min, max, &disabled_dates)
                         {
                             parse_failed.set(true);
-                            return;
+                            return true;
                         }
                         // 只有一侧是新草稿时，另一侧沿用已提交端点，并按编辑
                         // 角色夹取：起点越过终点就把终点抬到起点，终点越过起点
@@ -256,7 +256,7 @@ pub(crate) fn mount_date_range_picker(
                             (EditField::End, Some(current)) => {
                                 DateRange::new(current.start().min(second), second)
                             }
-                            (_, None) => return,
+                            (_, None) => return true,
                         };
                         if current != Some(next) {
                             let reason = ChangeReason::InputCommit;
@@ -264,7 +264,7 @@ pub(crate) fn mount_date_range_picker(
                                 ChangeDetails::new(reason, resolve_source(reason, source, None));
                             handler.call(Some(next), details.clone());
                             if details.is_canceled() {
-                                return;
+                                return false;
                             }
                             if !controlled {
                                 range.set(Some(next));
@@ -276,6 +276,7 @@ pub(crate) fn mount_date_range_picker(
                         month.set(YearMonth::from_date(next.start()));
                     }
                 }
+                true
             },
         )
     };
@@ -374,8 +375,9 @@ pub(crate) fn mount_date_range_picker(
                 Some(false) | None => {}
             },
             Key::Enter => {
-                commit(field, true, Some(ChangeSource::Keyboard));
-                if controller.sync_and_is_open() == Some(true) {
+                if commit(field, true, Some(ChangeSource::Keyboard))
+                    && controller.sync_and_is_open() == Some(true)
+                {
                     // Enter 提交了已输入的内容：关闭原因不是程序化调用。
                     controller
                         .close_with_source(ChangeReason::InputCommit, Some(ChangeSource::Keyboard));

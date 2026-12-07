@@ -1079,4 +1079,61 @@ fn controlled_select_arrow_up_async_open_activates_last_item() {
         changes3.borrow().is_empty(),
         "passive open after refused ArrowUp must not mutate selection or emit on_change"
     );
+
+    // 4. 关闭态 ArrowUp 后父级异步写回 `open_sig = true`（尚未 settle_observations），
+    //    在焦点仍在 trigger 时用户立即按 Enter（走 `sync_open_unless_preempted`）：
+    //    `sync_open()` 必须先消费 `pending_open_last` 选中并提交末项 `"delta"`，而不是首项 `"alpha"`。
+    let handle4 = SelectHandle::new();
+    let sig4_slot: Rc<RefCell<Option<Signal<bool>>>> = Rc::new(RefCell::new(None));
+    let changes4: Rc<RefCell<Vec<Vec<String>>>> = Rc::new(RefCell::new(Vec::new()));
+    let mut rt4 = Runtime::with_clock(FakeClock::new());
+    rt4.mount({
+        let handle = handle4.clone();
+        let sig_slot = Rc::clone(&sig4_slot);
+        let changes = Rc::clone(&changes4);
+        move || {
+            let open_sig = signal(false);
+            *sig_slot.borrow_mut() = Some(open_sig);
+            let changes_cb = Rc::clone(&changes);
+            view! {
+                <Select
+                    items={entries()}
+                    selected={ListSelection::single("alpha")}
+                    label="PresyncArrowUpSelect"
+                    on_change={move |keys: Vec<String>, _| changes_cb.borrow_mut().push(keys)}
+                    options={SelectOptions::new()
+                        .open(SelectOpen::Controlled(open_sig))
+                        .on_open_change(|_open: bool, _details: ChangeDetails| {})}
+                    handle={handle}
+                />
+            }
+        }
+    })
+    .expect("mount presync arrow-up select");
+
+    let open_sig4 = sig4_slot.borrow().expect("open_sig4");
+    let trigger4 = rt4
+        .presentation()
+        .expect("snapshot")
+        .find_label("PresyncArrowUpSelect")
+        .expect("trigger4")
+        .id();
+    rt4.focus_node(trigger4).expect("focus trigger4");
+    rt4.keydown_node(trigger4, Key::ArrowUp)
+        .expect("arrow up 4");
+    let scope4 = rt4.task_scope();
+    let t_open4 = rt4.spawn_task(scope4, |_| ()).expect("spawn open 4");
+    rt4.task_done(t_open4, move |_| {
+        open_sig4.set(true);
+        Ok(())
+    })
+    .expect("task open 4");
+    rt4.settle_tasks().expect("settle open 4");
+    // 不调用 settle_observations：直接向 trigger 发送 Enter（经 sync_open_unless_preempted 同步打开）。
+    rt4.keydown_node(trigger4, Key::Enter).expect("enter 4");
+    assert_eq!(
+        handle4.selected_keys(),
+        vec![String::from("delta")],
+        "sync_open_unless_preempted must run sync_open() before clearing pending_open_last"
+    );
 }

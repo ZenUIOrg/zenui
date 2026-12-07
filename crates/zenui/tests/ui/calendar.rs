@@ -728,4 +728,52 @@ fn read_only_date_picker_does_not_commit_draft_on_enter() {
         committed.borrow().is_empty(),
         "read-only DatePicker must not commit drafts or fire on_change on Enter"
     );
+
+    // 取消 `on_change` 提交时，已打开的 DatePicker 弹层在按 Enter 后必须保持打开。
+    use zenui::presentation::SnapshotAttr;
+    use zenui::ui::behavior::kernel::ChangeDetails;
+    let mut rt_cancel = Runtime::with_clock(FakeClock::new());
+    rt_cancel
+        .mount(|| {
+            view! {
+                <DatePicker
+                    label="CancelEnterDate"
+                    date={Some(date(2026, 3, 14))}
+                    on_change={|_next: Option<CivilDate>, details: ChangeDetails| {
+                        details.cancel();
+                    }}
+                    options={DatePickerOptions::new()
+                        .today(date(2026, 3, 14))
+                        .open(true)}
+                />
+            }
+        })
+        .expect("mount cancel enter date picker");
+    let cancel_input = rt_cancel
+        .presentation()
+        .expect("snapshot")
+        .elements()
+        .find(|el| el.tag() == "text-input")
+        .expect("cancel input")
+        .id();
+    rt_cancel.focus_node(cancel_input).expect("focus");
+    rt_cancel.select_all_node(cancel_input).expect("select all");
+    rt_cancel
+        .insert_text_node(cancel_input, "3/25/2026")
+        .expect("type draft");
+    rt_cancel
+        .keydown_node(cancel_input, Key::Enter)
+        .expect("enter canceled");
+    let is_open = rt_cancel
+        .presentation()
+        .expect("snapshot")
+        .elements()
+        .find(|el| el.tag() == "overlay")
+        .and_then(|el| el.attr("open"))
+        .and_then(SnapshotAttr::as_bool);
+    assert_eq!(
+        is_open,
+        Some(true),
+        "DatePicker Enter must keep popup open when on_change cancels commit"
+    );
 }

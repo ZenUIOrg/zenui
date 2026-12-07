@@ -148,7 +148,7 @@ pub(crate) fn mount_date_picker(
     };
     let controller = PopoverController::new(popover_options)?;
 
-    let commit: Rc<dyn Fn(Option<ChangeSource>)> = {
+    let commit: Rc<dyn Fn(Option<ChangeSource>) -> bool> = {
         let provider = locale.clone();
         let handler = on_change.clone();
         let disabled_dates = disabled_dates.clone();
@@ -156,7 +156,7 @@ pub(crate) fn mount_date_picker(
         let disabled = disabled.clone();
         Rc::new(move |source: Option<ChangeSource>| {
             if read_only.value_or(true) || disabled.value_or(true) {
-                return;
+                return false;
             }
             let text = display.get();
             let current = date.get();
@@ -168,7 +168,7 @@ pub(crate) fn mount_date_picker(
                             ChangeDetails::new(reason, resolve_source(reason, source, None));
                         handler.call(None, details.clone());
                         if details.is_canceled() {
-                            return;
+                            return false;
                         }
                         if !controlled {
                             date.set(None);
@@ -176,6 +176,7 @@ pub(crate) fn mount_date_picker(
                     }
                     draft.set(None);
                     parse_failed.set(false);
+                    true
                 }
                 ParsedDate::Date(parsed) if date_enabled(parsed, min, max, &disabled_dates) => {
                     if current != Some(parsed) {
@@ -184,7 +185,7 @@ pub(crate) fn mount_date_picker(
                             ChangeDetails::new(reason, resolve_source(reason, source, None));
                         handler.call(Some(parsed), details.clone());
                         if details.is_canceled() {
-                            return;
+                            return false;
                         }
                         if !controlled {
                             date.set(Some(parsed));
@@ -193,9 +194,11 @@ pub(crate) fn mount_date_picker(
                     draft.set(None);
                     parse_failed.set(false);
                     month.set(YearMonth::from_date(parsed));
+                    true
                 }
                 ParsedDate::Date(_) | ParsedDate::Invalid => {
                     parse_failed.set(true);
+                    true
                 }
             }
         })
@@ -290,8 +293,9 @@ pub(crate) fn mount_date_picker(
                 Some(false) | None => {}
             },
             Key::Enter => {
-                commit(Some(ChangeSource::Keyboard));
-                if controller.sync_and_is_open() == Some(true) {
+                if commit(Some(ChangeSource::Keyboard))
+                    && controller.sync_and_is_open() == Some(true)
+                {
                     // Enter 提交了已输入的内容：关闭原因不是程序化调用。
                     controller
                         .close_with_source(ChangeReason::InputCommit, Some(ChangeSource::Keyboard));

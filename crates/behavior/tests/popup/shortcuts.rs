@@ -1000,4 +1000,28 @@ fn shortcut_resolution_and_list_reconsider_external_state_enables_and_disables()
     let listed4: Vec<_> = reg4.list(&stack).into_iter().map(|info| info.id).collect();
     assert_eq!(listed4, vec![id_b4]);
     assert!(!listed4.contains(&id_a4));
+
+    // 5. 单条静态快捷键自身的 `when` 守卫在返回 `true` 的同时把外部条件置为 `false`：
+    //    `resolve()`、`dispatch()` 与 `list()` 都必须经稳定校验识别其已失效，不执行也不列出。
+    let reg5 = ShortcutRegistry::new();
+    let enabled5 = Rc::new(Cell::new(true));
+    let log5: Rc<RefCell<Vec<&'static str>>> = Rc::new(RefCell::new(Vec::new()));
+    reg5.register(
+        "mod+k",
+        ShortcutOptions::new().with_when({
+            let enabled = Rc::clone(&enabled5);
+            move || enabled.replace(false)
+        }),
+        {
+            let log = Rc::clone(&log5);
+            move |_| log.borrow_mut().push("Lone")
+        },
+    )
+    .expect("register lone");
+    assert_eq!(reg5.resolve(&input, &stack), None);
+    enabled5.set(true);
+    assert_eq!(reg5.dispatch(&input, &stack), None);
+    assert!(log5.borrow().is_empty());
+    enabled5.set(true);
+    assert!(reg5.list(&stack).is_empty());
 }

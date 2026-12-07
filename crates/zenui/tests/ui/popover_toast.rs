@@ -1881,4 +1881,97 @@ fn controlled_popover_async_hover_open_child_cascade_source_and_passive_hover_pr
         Some(passive_trigger),
         "passive pointer hover during pending async OutsidePress must not clear reason or restore focus to trigger"
     );
+
+    // 4. 在途异步关闭（含子级联来源）与在途异步悬停打开期间收到 `anchor_visible(true)`：
+    //    均不得抹掉 `pending_async_close` / `pending_async_open` 或弹层栈的待消费原因。
+    let vis_close_parent: Rc<RefCell<Option<PopoverController>>> = Rc::new(RefCell::new(None));
+    let vis_close_sig: Rc<RefCell<Option<Signal<bool>>>> = Rc::new(RefCell::new(None));
+    let vis_child_events: Rc<RefCell<Vec<(bool, ChangeReason, ChangeSource)>>> =
+        Rc::new(RefCell::new(Vec::new()));
+    let mut rt4 = Runtime::with_clock(FakeClock::new());
+    rt4.mount({
+        let vis_close_parent = Rc::clone(&vis_close_parent);
+        let vis_close_sig = Rc::clone(&vis_close_sig);
+        let vis_child_events = Rc::clone(&vis_child_events);
+        move || {
+            let open_sig = signal(true);
+            *vis_close_sig.borrow_mut() = Some(open_sig);
+            let parent = PopoverController::new(
+                PopoverOptions::default()
+                    .open(PopoverOpen::Controlled(open_sig))
+                    .on_open_change(|_open: bool, _details: ChangeDetails| {}),
+            )?;
+            let child_cb = Rc::clone(&vis_child_events);
+            let child = PopoverController::child_of(
+                &parent,
+                PopoverOptions::default()
+                    .open(PopoverOpen::Uncontrolled(true))
+                    .on_open_change(move |open: bool, details: ChangeDetails| {
+                        child_cb
+                            .borrow_mut()
+                            .push((open, details.reason(), details.source()));
+                    }),
+            )?;
+            *vis_close_parent.borrow_mut() = Some(parent.clone());
+            view! {
+                <view>
+                    <button aria:label="VisOutside">"Outside"</button>
+                    <Popover
+                        label="VisParent"
+                        trigger_label="VisParent trigger"
+                        controller={parent}
+                        trigger={trigger("VisParent")}
+                    >
+                        <Popover
+                            label="VisChild"
+                            trigger_label="VisChild trigger"
+                            controller={child}
+                            trigger={trigger("VisChild")}
+                        >
+                            <text>"Child"</text>
+                        </Popover>
+                    </Popover>
+                </view>
+            }
+        }
+    })
+    .expect("mount anchor_visible async close popover");
+
+    let p4 = vis_close_parent.borrow().clone().expect("p4");
+    let sig4 = vis_close_sig.borrow().expect("sig4");
+    let vis_outside = label_id(&rt4, "VisOutside");
+    let vis_trigger = label_id(&rt4, "VisParent trigger");
+    rt4.focus_node(vis_outside).expect("focus vis outside");
+    let scope4 = rt4.task_scope();
+    let t_out4 = rt4.spawn_task(scope4, |_| ()).expect("spawn out4");
+    rt4.task_done(t_out4, {
+        let p = p4.clone();
+        move |_| {
+            p.outside_press_with_source(Some(ChangeSource::Mouse));
+            // 异步关闭待写回期间到达 `anchor_visible(true)`：必须保持 OutsidePress 与 Mouse 来源。
+            p.anchor_visible(true);
+            Ok(())
+        }
+    })
+    .expect("task out4");
+    rt4.settle_tasks().expect("settle out4");
+    let t_wb4 = rt4.spawn_task(scope4, |_| ()).expect("spawn wb4");
+    rt4.task_done(t_wb4, move |_| {
+        sig4.set(false);
+        Ok(())
+    })
+    .expect("task wb4");
+    rt4.settle_tasks().expect("settle wb4");
+    rt4.settle_observations().expect("obs wb4");
+    assert!(!p4.is_open());
+    assert_ne!(
+        rt4.presentation().expect("snapshot").focus(),
+        Some(vis_trigger),
+        "anchor_visible(true) during pending async OutsidePress must not restore focus to trigger"
+    );
+    assert_eq!(
+        *vis_child_events.borrow(),
+        vec![(false, ChangeReason::ParentClose, ChangeSource::Mouse)],
+        "anchor_visible(true) during pending async close must preserve child cascade source"
+    );
 }
