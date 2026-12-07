@@ -23,7 +23,8 @@ use super::registry::{HostSlots, OverlayHostDeadlineSource, OverlayRegistry};
 ///
 /// 在应用或窗口根挂载一次；卸载时自动解除宿主附着，未完成的 `confirm` 立即以
 /// `confirmed: false, reason: ChangeReason::Unmount` 结算并记录诊断。
-/// `ToastHost` 在首次调用 [`OverlayRegistry::toast`] 时懒挂载。
+/// `ToastHost` 在首次调用 [`OverlayRegistry::toast`] 时懒挂载；共享同一 [`OverlayRegistry`]
+/// 的多宿主交接须位于同一 `Runtime` 内，跨 `Runtime` 并发挂载会在挂载期返回错误。
 #[component(root = ::zenui_runtime)]
 pub fn OverlayHost(registry: OverlayRegistry) -> MountResult<MountPlan> {
     let mut cx = mount_cx()?;

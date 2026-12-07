@@ -1021,3 +1021,87 @@ fn data_grid_editor_blur_commit_reports_keyboard_and_mouse_origin() {
         ]
     );
 }
+
+#[test]
+fn data_grid_canceled_cell_click_preserves_previous_active_column() {
+    use std::cell::Cell;
+    use zenui::ui::behavior::kernel::ChangeDetails;
+
+    let store = sorted_store();
+    let cancel_selection = Rc::new(Cell::new(false));
+    let mut rt = Runtime::with_clock(FakeClock::new());
+    rt.declare_windows({
+        let store = store.clone();
+        let cancel_selection = Rc::clone(&cancel_selection);
+        move |catalog| {
+            catalog.window(WindowSpec::new("main").primary(), move |_| {
+                let store = store.clone();
+                let cancel_selection = Rc::clone(&cancel_selection);
+                view! {
+                    <DataGrid
+                        store={store}
+                        columns={columns()}
+                        selected={TableSelection::none()}
+                        label="CancelColumnGrid"
+                        options={DataGridOptions::new()}
+                        on_select={move |_keys: Vec<TableRowKey>, details: ChangeDetails| {
+                            if cancel_selection.get() {
+                                details.cancel();
+                            }
+                        }}
+                        on_row_activate={move |_key: TableRowKey| {}}
+                    />
+                }
+            })?;
+            Ok(())
+        }
+    })
+    .expect("declare cancel column grid window");
+    let window = rt.show("main").expect("show grid window");
+
+    let cell_id = |rt: &Runtime, label: &str| {
+        rt.presentation_of(window)
+            .expect("snapshot")
+            .elements()
+            .find(|el| {
+                matches!(el.semantics().role(), Some(Role::Cell | Role::RowHeader))
+                    && el.label() == Some(label)
+            })
+            .unwrap_or_else(|| panic!("cell `{label}`"))
+            .id()
+    };
+
+    // 1. 先点击第一行第 1 列（"B" / Name 列）建立活动列 `name`。
+    let name_b_cell = cell_id(&rt, "B");
+    rt.click_node(name_b_cell).expect("click B cell");
+    assert_eq!(
+        rt.presentation_of(window).expect("snapshot").focus(),
+        Some(name_b_cell)
+    );
+
+    // 2. 开启选择取消并点击第二行第 2 列（"x" / Team 列）：取消后活动列必须保持在 `name`，
+    //    随后按 ArrowDown 聚焦的应仍是 Name 列（"C"）而非被污染的 Team 列（"x"）。
+    cancel_selection.set(true);
+    let team_x_cell = cell_id(&rt, "x");
+    rt.click_node(team_x_cell)
+        .expect("canceled click on Team cell");
+
+    cancel_selection.set(false);
+    rt.keydown_node(name_b_cell, Key::ArrowDown)
+        .expect("arrow down after canceled click");
+    let focused_label = rt
+        .presentation_of(window)
+        .expect("snapshot")
+        .focus()
+        .and_then(|id| {
+            rt.presentation_of(window)
+                .expect("snapshot")
+                .node(id)
+                .and_then(|node| node.label().map(str::to_owned))
+        });
+    assert_eq!(
+        focused_label.as_deref(),
+        Some("C"),
+        "canceled cell click must restore previous active_column instead of keeping the clicked column"
+    );
+}

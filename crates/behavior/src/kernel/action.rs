@@ -196,7 +196,6 @@ type CancelHook = Box<dyn FnOnce()>;
 
 struct ActionInner<E, Clk> {
     runner_id: u64,
-    clock: Clk,
     config: ActionConfig,
     announcer: Option<Announcer<Clk>>,
     next_generation: u64,
@@ -205,7 +204,7 @@ struct ActionInner<E, Clk> {
     announce_deadline: Option<Duration>,
     announced: bool,
     cancel_hook: Option<CancelHook>,
-    error: Option<E>,
+    error: Option<Rc<E>>,
     disposed: bool,
 }
 
@@ -215,12 +214,14 @@ struct ActionInner<E, Clk> {
 /// 可直接配合纯令牌（[`start`](Self::start) / [`complete`](Self::complete)）做确定性测试，
 /// 也可经 [`run_task`](Self::run_task) 接入 runtime 的 [`TaskScope`] 与卸载取消。
 pub struct ActionRunner<E, Clk> {
+    clock: Rc<Clk>,
     inner: Rc<RefCell<ActionInner<E, Clk>>>,
 }
 
 impl<E, Clk> Clone for ActionRunner<E, Clk> {
     fn clone(&self) -> Self {
         Self {
+            clock: Rc::clone(&self.clock),
             inner: Rc::clone(&self.inner),
         }
     }
@@ -249,9 +250,9 @@ impl<E: 'static, Clk: Clock + 'static> ActionRunner<E, Clk> {
     pub fn with_config(clock: Clk, config: ActionConfig) -> Self {
         let runner_id = NEXT_RUNNER_ID.fetch_add(1, Ordering::Relaxed);
         Self {
+            clock: Rc::new(clock),
             inner: Rc::new(RefCell::new(ActionInner {
                 runner_id,
-                clock,
                 config,
                 announcer: None,
                 next_generation: 1,
@@ -304,13 +305,14 @@ impl<E: 'static, Clk: Clock + 'static> ActionRunner<E, Clk> {
 
     /// 借用当前捕获的错误状态（失败进入部件 error 状态，不逃逸）。
     pub fn with_error<R>(&self, f: impl FnOnce(Option<&E>) -> R) -> R {
-        let inner = self.inner.borrow();
-        f(inner.error.as_ref())
+        let error = self.inner.borrow().error.clone();
+        f(error.as_deref())
     }
 
     /// 清除上一次动作留下的错误状态。
     pub fn clear_error(&self) {
-        let _old = self.inner.borrow_mut().error.take();
+        let old = self.inner.borrow_mut().error.take();
+        drop(old);
     }
 
     /// 运行一次同步动作：不进入 `pending`；返回 `Ok(true)` 时以原 `source` 调用 `on_done`，
@@ -348,16 +350,21 @@ impl<E: 'static, Clk: Clock + 'static> ActionRunner<E, Clk> {
             }
             Ok(false) => SyncActionOutcome::Canceled,
             Err(err) => {
-                let _old_error = {
+                let err = Rc::new(err);
+                let (disposed, old_error) = {
                     let mut inner = self.inner.borrow_mut();
                     if !inner.disposed {
-                        inner.error.replace(err)
+                        (false, inner.error.replace(err))
                     } else {
-                        Some(err)
+                        (true, Some(err))
                     }
                 };
-                drop(_old_error);
-                SyncActionOutcome::Failed
+                drop(old_error);
+                if disposed {
+                    SyncActionOutcome::Rejected
+                } else {
+                    SyncActionOutcome::Failed
+                }
             }
         }
     }
@@ -378,6 +385,8 @@ impl<E: 'static, Clk: Clock + 'static> ActionRunner<E, Clk> {
         };
         drop(old_hook);
         drop(old_error);
+        // 在内部借用外读取注入时钟，防止自定义 `Clock::now` 重入 `ActionRunner` 引发借用冲突。
+        let now = self.clock.now();
 
         let mut inner = self.inner.borrow_mut();
         if inner.disposed || inner.active_generation.is_some() {
@@ -386,7 +395,6 @@ impl<E: 'static, Clk: Clock + 'static> ActionRunner<E, Clk> {
         let runner_id = inner.runner_id;
         let generation = inner.next_generation;
         inner.next_generation = inner.next_generation.saturating_add(1);
-        let now = inner.clock.now();
         let delay = inner.config.announce_delay;
         inner.active_generation = Some(generation);
         inner.active_source = Some(source);
@@ -425,7 +433,7 @@ impl<E: 'static, Clk: Clock + 'static> ActionRunner<E, Clk> {
         result: Result<(), E>,
         on_done: impl FnOnce(ActionDetails),
     ) -> bool {
-        let (details, _old_hook, _old_error) = {
+        let (expected_next_generation, details, old_hook, old_error) = {
             let mut inner = self.inner.borrow_mut();
             if inner.disposed
                 || inner.runner_id != token.runner_id
@@ -437,20 +445,32 @@ impl<E: 'static, Clk: Clock + 'static> ActionRunner<E, Clk> {
             inner.active_source = None;
             inner.announce_deadline = None;
             inner.announced = false;
+            let expected_next_generation = inner.next_generation;
             let old_hook = inner.cancel_hook.take();
             let mut old_error = None;
             let details = match result {
                 Ok(()) => Some(ActionDetails::new(token.source)),
                 Err(err) => {
-                    old_error = inner.error.replace(err);
+                    old_error = inner.error.replace(Rc::new(err));
                     None
                 }
             };
-            (details, old_hook, old_error)
+            (expected_next_generation, details, old_hook, old_error)
         };
-        drop(_old_hook);
-        drop(_old_error);
+        drop(old_hook);
+        drop(old_error);
         if let Some(details) = details {
+            // 释放旧取消钩子或旧错误期间可能重入 `dispose()` 或启动新一轮 `start()`；
+            // 仅当运行器仍存活且未被新一轮动作取代时才执行完成副作用。
+            let stale = {
+                let inner = self.inner.borrow();
+                inner.disposed
+                    || inner.next_generation != expected_next_generation
+                    || inner.active_generation.is_some()
+            };
+            if stale {
+                return false;
+            }
             on_done(details);
         }
         true
@@ -596,22 +616,23 @@ impl<E: 'static, Clk: Clock + 'static> ActionRunner<E, Clk> {
     /// 共享 [`Announcer`] 的写入定时由播报器自身的 `next_timeout`/`poll` 驱动，
     /// 不混入本方法，避免宿主调度器对 `ActionRunner::poll()` 产生 0 ms 空转。
     pub fn next_timeout(&self) -> Option<Duration> {
-        let inner = self.inner.borrow();
-        if inner.disposed
-            || inner.announcer.is_none()
-            || inner.announced
-            || inner.active_generation.is_none()
-        {
-            return None;
-        }
-        let now = inner.clock.now();
-        inner
-            .announce_deadline
-            .map(|deadline| deadline.saturating_sub(now))
+        let deadline = {
+            let inner = self.inner.borrow();
+            if inner.disposed
+                || inner.announcer.is_none()
+                || inner.announced
+                || inner.active_generation.is_none()
+            {
+                return None;
+            }
+            inner.announce_deadline?
+        };
+        Some(deadline.saturating_sub(self.clock.now()))
     }
 
     /// 按注入时钟轮询等待播报阈值；达到阈值时经由所接 [`Announcer`] 发出礼貌播报并返回 `true`。
     pub fn poll(&self) -> bool {
+        let now = self.clock.now();
         let to_announce = {
             let mut inner = self.inner.borrow_mut();
             if inner.disposed || inner.announced || inner.active_generation.is_none() {
@@ -624,7 +645,7 @@ impl<E: 'static, Clk: Clock + 'static> ActionRunner<E, Clk> {
                 // 尚未接入播报器时不消费阈值，以便后续调用 `set_announcer(Some(..))` 后仍可补发等待播报。
                 return false;
             };
-            if inner.clock.now() < deadline {
+            if now < deadline {
                 return false;
             }
             inner.announced = true;
@@ -638,6 +659,7 @@ impl<E: 'static, Clk: Clock + 'static> ActionRunner<E, Clk> {
 impl<E: Clone + 'static, Clk: Clock + 'static> ActionRunner<E, Clk> {
     /// 读取当前捕获的错误克隆。
     pub fn error(&self) -> Option<E> {
-        self.inner.borrow().error.clone()
+        let error = self.inner.borrow().error.clone();
+        error.map(|err| (*err).clone())
     }
 }

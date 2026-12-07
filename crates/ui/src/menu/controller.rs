@@ -911,6 +911,24 @@ impl MenuInner {
             self.open_gate.note_noop_target(open);
             return;
         }
+        // 与其余锚定弹层保持一致：锚点不可见等前置条件阻止打开时不提前触发 `on_open_change(true)`。
+        if open && let Some(popup) = &self.popup {
+            let mut dry = popup.stack.borrow().clone();
+            let id = popup.id;
+            dry.apply(PopupEvent::NoteOpenIntent { id });
+            dry.apply(PopupEvent::SyncOpen {
+                id,
+                open: true,
+                reason,
+            });
+            if !dry.is_open(id) {
+                self.open_gate.note_noop_target(true);
+                if controlled {
+                    self.request_observation();
+                }
+                return;
+            }
+        }
         let Some(scope) = self.open_gate.enter(open) else {
             return;
         };

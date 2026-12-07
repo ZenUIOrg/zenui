@@ -164,8 +164,8 @@ impl<T: 'static> LiveProp<T> {
 
     /// 按需借用当前值，不建立任何响应式依赖。
     pub fn with<R>(&self, f: impl FnOnce(&T) -> R) -> R {
-        let inner = self.inner.borrow();
-        f(&inner.value)
+        let value = Rc::clone(&self.inner.borrow().value);
+        f(&value)
     }
 
     /// 无条件替换当前值并通知所有活动绑定；通道已释放时静默返回 `false`。
@@ -402,10 +402,31 @@ impl<T: Clone + 'static> LiveProp<T> {
 impl<T: PartialEq + 'static> LiveProp<T> {
     /// 写入新值；与当前值相等或通道已释放时静默返回 `false`，不通知绑定也不递增版本。
     pub fn set(&self, value: T) -> bool {
-        let (_old_value, version, value_snapshot, bindings_snapshot) = {
+        // 在借用外执行 `PartialEq` 比较，防止自定义比较重入 `LiveProp` 引发借用冲突；
+        // 若比较期间版本推进，按最新已提交值重试。
+        let (old_value, version, value_snapshot, bindings_snapshot) = loop {
+            let (before_version, current) = {
+                let inner = self.inner.borrow();
+                if !inner.alive {
+                    return false;
+                }
+                (inner.version, Rc::clone(&inner.value))
+            };
+            let unchanged = *current == value;
+            drop(current);
+            if unchanged {
+                let inner = self.inner.borrow();
+                if !inner.alive || inner.version == before_version {
+                    return false;
+                }
+                continue;
+            }
             let mut inner = self.inner.borrow_mut();
-            if !inner.alive || *inner.value == value {
+            if !inner.alive {
                 return false;
+            }
+            if inner.version != before_version {
+                continue;
             }
             let next = Rc::new(value);
             let old_value = std::mem::replace(&mut inner.value, Rc::clone(&next));
@@ -417,11 +438,11 @@ impl<T: PartialEq + 'static> LiveProp<T> {
                 .filter(|entry| entry.active.get())
                 .map(|entry| (entry.id, Rc::clone(&entry.write)))
                 .collect::<Vec<_>>();
-            (old_value, version, next, bindings)
+            break (old_value, version, next, bindings);
         };
         // 先完成扇出交付，再释放旧值：即使旧值 `T::Drop` 发生 panic，全部活动绑定也已同步到新值。
         self.deliver_to_bindings(version, &value_snapshot, bindings_snapshot);
-        drop(_old_value);
+        drop(old_value);
         true
     }
 }

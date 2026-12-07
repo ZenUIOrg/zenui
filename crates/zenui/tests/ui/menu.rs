@@ -768,4 +768,102 @@ fn controlled_menu_noop_close_and_lifecycle_callback_ordering() {
         "MenuHandle::is_open() must already be false inside lifecycle on_open_change(false)"
     );
     assert!(!handle2.is_open());
+
+    // 3. 受控 `open=true` 时关闭回调内反向调用 `handle.open()`：必须交付内层回调且无 RefCell panic。
+    let handle3 = MenuHandle::new();
+    let seen3: Rc<RefCell<Vec<(bool, ChangeReason)>>> = Rc::new(RefCell::new(Vec::new()));
+    let mut rt3 = Runtime::with_clock(FakeClock::new());
+    rt3.mount({
+        let handle = handle3.clone();
+        let seen = Rc::clone(&seen3);
+        move || {
+            let open_sig = signal(true);
+            let re_handle = handle.clone();
+            let log = Rc::clone(&seen);
+            view! {
+                <DropdownMenu
+                    trigger="OppositeMenu"
+                    items={entries()}
+                    on_select={move |_selection: MenuSelection| {}}
+                    options={DropdownMenuOptions::new()
+                        .label("OppositeMenu")
+                        .open(open_sig)
+                        .on_open_change(move |open: bool, details: ChangeDetails| {
+                            log.borrow_mut().push((open, details.reason()));
+                            if !open {
+                                re_handle.open();
+                            }
+                        })}
+                    handle={handle}
+                />
+            }
+        }
+    })
+    .expect("mount opposite menu");
+
+    let scope3 = rt3.task_scope();
+    let t3 = rt3.spawn_task(scope3, |_| ()).expect("spawn close");
+    rt3.task_done(t3, {
+        let handle = handle3.clone();
+        move |_| {
+            handle.close();
+            Ok(())
+        }
+    })
+    .expect("task close");
+    rt3.settle_tasks().expect("settle close");
+    assert_eq!(
+        *seen3.borrow(),
+        vec![
+            (false, ChangeReason::Imperative),
+            (true, ChangeReason::Imperative),
+        ],
+        "opposite-target controlled re-entry in Menu must deliver nested callback without RefCell panic"
+    );
+
+    // 4. 锚点不可见时调用 `handle.open()` 不得触发 `on_open_change(true)`。
+    let handle4 = MenuHandle::new();
+    let seen4: Rc<RefCell<Vec<(bool, ChangeReason)>>> = Rc::new(RefCell::new(Vec::new()));
+    let mut rt4 = Runtime::with_clock(FakeClock::new());
+    rt4.mount({
+        let handle = handle4.clone();
+        let seen = Rc::clone(&seen4);
+        move || {
+            let log = Rc::clone(&seen);
+            view! {
+                <DropdownMenu
+                    trigger="HiddenAnchorMenu"
+                    items={entries()}
+                    on_select={move |_selection: MenuSelection| {}}
+                    options={DropdownMenuOptions::new()
+                        .label("HiddenAnchorMenu")
+                        .open(false)
+                        .on_open_change(move |open: bool, details: ChangeDetails| {
+                            log.borrow_mut().push((open, details.reason()));
+                        })}
+                    handle={handle}
+                />
+            }
+        }
+    })
+    .expect("mount hidden anchor menu");
+
+    let scope4 = rt4.task_scope();
+    let t4 = rt4.spawn_task(scope4, |_| ()).expect("spawn hide anchor");
+    rt4.task_done(t4, {
+        let handle = handle4.clone();
+        move |_| {
+            handle.anchor_visibility(false);
+            handle.open();
+            Ok(())
+        }
+    })
+    .expect("task hide anchor");
+    rt4.settle_tasks().expect("settle hide anchor");
+    assert!(!handle4.is_open());
+    assert!(
+        seen4.borrow().is_empty(),
+        "opening a menu while its anchor is hidden must not fire on_open_change(true): {:?}",
+        seen4.borrow()
+    );
 }

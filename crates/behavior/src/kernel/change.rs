@@ -117,7 +117,8 @@ pub enum ChangeReason {
     FirstPress,
     /// 分页的 Last 部件被按下。UI SDK `last-press`。
     LastPress,
-    /// 方向键、Home 或 End 移动了选择，typeahead 选中一项，或带修饰键的全选。
+    /// 方向键、Home 或 End 移动了选择，typeahead 选中一项，或列表/下拉控件中带修饰键的全选
+    ///（表格/树/数据网格的 `Ctrl+A` 与行选中沿用 [`Self::ItemPress`]）。
     /// UI SDK `list-navigation`。
     ListNavigation,
     /// 按在层之外。UI SDK `outside-press`。

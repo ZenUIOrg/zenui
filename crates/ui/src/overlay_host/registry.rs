@@ -435,6 +435,8 @@ struct RegistryState {
     diagnostics: VecDeque<OverlayDiagnostic>,
     toast_options: ToastOptions,
     shared_toast: Option<SharedToastCore>,
+    /// 当前存活的内建 `<OverlayHost>` 绑定的 `Runtime` 标识；同一注册表的多宿主交接仅支持同一 `Runtime`。
+    shared_toast_runtime_id: Option<u32>,
     toaster_entry: Option<OverlayEntryId>,
     active_confirm: Option<ActiveConfirm>,
     next_confirm_slot_even: bool,
@@ -492,6 +494,7 @@ impl OverlayRegistry {
                 diagnostics: VecDeque::new(),
                 toast_options,
                 shared_toast: None,
+                shared_toast_runtime_id: None,
                 toaster_entry: None,
                 active_confirm: None,
                 next_confirm_slot_even: false,
@@ -923,6 +926,14 @@ impl OverlayRegistry {
         deadline: DeadlineRegistration,
     ) -> MountResult<(SharedToastCore, ListenerSnapshot)> {
         let mut state = self.state.borrow_mut();
+        let runtime_id = clock.runtime_id();
+        if let Some(bound_runtime_id) = state.shared_toast_runtime_id
+            && bound_runtime_id != runtime_id
+        {
+            return Err(zenui_runtime::MountError::Component(
+                "OverlayHost: shared OverlayRegistry cannot mount across different runtimes",
+            ));
+        }
         let shared = match &state.shared_toast {
             Some(existing) => existing.clone(),
             None => {
@@ -933,6 +944,7 @@ impl OverlayRegistry {
                     Rc::clone(&state.deferred_toast_dirty),
                 )?;
                 state.shared_toast = Some(created.clone());
+                state.shared_toast_runtime_id = Some(runtime_id);
                 created
             }
         };
@@ -1021,6 +1033,7 @@ impl OverlayRegistry {
                         state.entries.retain(|entry| entry.id != toaster_id);
                     }
                     stopped_toast = state.shared_toast.take();
+                    state.shared_toast_runtime_id = None;
                     None
                 }
             } else {
@@ -1176,6 +1189,7 @@ impl OverlayRegistry {
             state.entries.retain(|entry| entry.id != toaster_id);
         }
         let stopped_toast = state.shared_toast.take();
+        state.shared_toast_runtime_id = None;
         (callbacks, stopped_toast)
     }
 

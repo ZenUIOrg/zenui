@@ -1319,15 +1319,18 @@ impl GridInner {
             key: row,
             modifiers: event.modifiers(),
         });
+        let previous_column = self.active_column.borrow().clone();
         *self.active_column.borrow_mut() = Some(column);
-        self.settle(
+        if !self.settle(
             next_model,
             update,
             before,
             Some(row),
             ChangeReason::ItemPress,
             source,
-        );
+        ) {
+            *self.active_column.borrow_mut() = previous_column;
+        }
     }
 
     pub(crate) fn on_row_click(&self, row: TableRowKey, event: &mut ClickEvent) {

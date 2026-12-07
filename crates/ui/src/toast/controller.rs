@@ -465,20 +465,30 @@ impl ToastQueue {
 
     /// 指针进入/离开一条可见 toast。
     pub fn hover(&self, id: ToastId, entered: bool) {
-        self.controller.write("hover", |core| {
-            if let Ok(mut core) = core.try_borrow_mut() {
-                core.pause(id, entered, Pause::Pointer);
-            }
-        });
+        let changed = self
+            .controller
+            .write("hover", |core| {
+                core.try_borrow_mut()
+                    .is_ok_and(|mut core| core.pause(id, entered, Pause::Pointer))
+            })
+            .unwrap_or(false);
+        if changed {
+            self.controller.notify();
+        }
     }
 
     /// 焦点进入/离开一条可见 toast。
     pub fn focus(&self, id: ToastId, entered: bool) {
-        self.controller.write("focus", |core| {
-            if let Ok(mut core) = core.try_borrow_mut() {
-                core.pause(id, entered, Pause::Focus);
-            }
-        });
+        let changed = self
+            .controller
+            .write("focus", |core| {
+                core.try_borrow_mut()
+                    .is_ok_and(|mut core| core.pause(id, entered, Pause::Focus))
+            })
+            .unwrap_or(false);
+        if changed {
+            self.controller.notify();
+        }
     }
 
     /// 窗口隐藏：关闭全部可见 toast、丢弃排队项并取消计时器。
@@ -780,7 +790,7 @@ impl ToastCore {
         report.state_changed()
     }
 
-    fn pause(&mut self, id: ToastId, entered: bool, source: Pause) {
+    fn pause(&mut self, id: ToastId, entered: bool, source: Pause) -> bool {
         let now = self.host.now();
         let event = match (source, entered) {
             (Pause::Pointer, true) => ToastEvent::PointerEnter { id, now },
@@ -791,6 +801,7 @@ impl ToastCore {
         let report = self.host.dispatch(&self.key, event);
         // 暂停/恢复可能没有可见帧变化，但确实改变了下一次截止。
         self.schedule_tracked(report.timers_changed());
+        report.state_changed()
     }
 
     /// 按冻结身份派发一条到期计时器；返回该 ticket 是否被消费。

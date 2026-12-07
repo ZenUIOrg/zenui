@@ -520,3 +520,133 @@ fn action_runner_error_drop_reentry_and_panic_do_not_corrupt_state() {
         .expect("can still start cleanly");
     assert!(r3.complete(tok, Ok(()), |_| {}));
 }
+
+#[test]
+fn action_runner_complete_revalidates_after_hook_drop_and_clock_reentry_is_safe() {
+    use zenui_behavior::kernel::Clock;
+
+    struct HookGuard {
+        on_drop: Option<Box<dyn FnOnce()>>,
+    }
+    impl Drop for HookGuard {
+        fn drop(&mut self) {
+            if let Some(f) = self.on_drop.take() {
+                f();
+            }
+        }
+    }
+
+    let clock = FakeClock::new();
+
+    // 1. `complete(Ok(()))` 释放旧取消钩子时重入 `dispose()`：`on_done` 绝不能运行且返回 `false`。
+    let r1: ActionRunner<&'static str, FakeClock> = ActionRunner::new(clock.clone());
+    let tok1 = r1.start(ChangeSource::Mouse).expect("start r1");
+    let guard1 = HookGuard {
+        on_drop: Some(Box::new({
+            let r = r1.clone();
+            move || r.dispose()
+        })),
+    };
+    r1.set_cancel_hook(tok1, move || {
+        let _keep = guard1;
+    });
+    let done1 = Rc::new(Cell::new(false));
+    assert!(
+        !r1.complete(tok1, Ok(()), {
+            let done = Rc::clone(&done1);
+            move |_| done.set(true)
+        }),
+        "complete must return false when cancel hook drop disposes the runner"
+    );
+    assert!(r1.is_disposed());
+    assert!(!done1.get());
+
+    // 2. `complete(Ok(()))` 释放旧取消钩子时重入 `start()`：旧 `on_done` 不得运行，新动作保持 pending。
+    let r2: ActionRunner<&'static str, FakeClock> = ActionRunner::new(clock.clone());
+    let tok2 = r2.start(ChangeSource::Mouse).expect("start r2");
+    let next_tok: Rc<RefCell<Option<zenui_behavior::kernel::ActionToken>>> =
+        Rc::new(RefCell::new(None));
+    let guard2 = HookGuard {
+        on_drop: Some(Box::new({
+            let r = r2.clone();
+            let slot = Rc::clone(&next_tok);
+            move || {
+                *slot.borrow_mut() = r.start(ChangeSource::Keyboard);
+            }
+        })),
+    };
+    r2.set_cancel_hook(tok2, move || {
+        let _keep = guard2;
+    });
+    let done2 = Rc::new(Cell::new(false));
+    assert!(
+        !r2.complete(tok2, Ok(()), {
+            let done = Rc::clone(&done2);
+            move |_| done.set(true)
+        }),
+        "complete must suppress old on_done when cancel hook drop starts a newer action"
+    );
+    assert!(!done2.get());
+    assert!(r2.is_pending());
+    let tok2_new = next_tok
+        .borrow_mut()
+        .take()
+        .expect("re-entrant start token");
+    assert!(r2.complete(tok2_new, Ok(()), |_| {}));
+    assert!(!r2.is_pending());
+
+    // 3. `run_sync` 内部调用 `dispose()` 并返回 `Err`：必须返回 `Rejected` 且不写入错误。
+    let r3: ActionRunner<&'static str, FakeClock> = ActionRunner::new(clock);
+    let out3 = r3.run_sync(
+        ChangeSource::Mouse,
+        |_| {
+            r3.dispose();
+            Err("ignored after dispose")
+        },
+        |_| unreachable!("on_done must not run on Err"),
+    );
+    assert_eq!(out3, SyncActionOutcome::Rejected);
+    assert_eq!(r3.error(), None);
+
+    // 4. 注入时钟 `Clock::now()` 重入读取 `ActionRunner` 状态不得触发 `RefCell` 借用冲突。
+    #[derive(Clone)]
+    struct ReentrantClock {
+        inner: FakeClock,
+        runner: Rc<RefCell<Option<ActionRunner<&'static str, ReentrantClock>>>>,
+        reads: Rc<Cell<usize>>,
+    }
+    impl Clock for ReentrantClock {
+        fn now(&self) -> Duration {
+            if let Some(runner) = self.runner.borrow().as_ref() {
+                let _ = runner.is_pending();
+                let _ = runner.error();
+                self.reads.set(self.reads.get() + 1);
+            }
+            self.inner.now()
+        }
+    }
+
+    let inner_clock = FakeClock::new();
+    let reads = Rc::new(Cell::new(0usize));
+    let runner_slot: Rc<RefCell<Option<ActionRunner<&'static str, ReentrantClock>>>> =
+        Rc::new(RefCell::new(None));
+    let rclock = ReentrantClock {
+        inner: inner_clock.clone(),
+        runner: Rc::clone(&runner_slot),
+        reads: Rc::clone(&reads),
+    };
+    let announcer = Announcer::new(rclock.clone());
+    let r4: ActionRunner<&'static str, ReentrantClock> =
+        ActionRunner::new(rclock).with_announcer(announcer);
+    *runner_slot.borrow_mut() = Some(r4.clone());
+
+    let tok4 = r4
+        .start(ChangeSource::Mouse)
+        .expect("start with reentrant clock");
+    let _ = r4.next_timeout();
+    inner_clock.advance(Duration::from_millis(1200));
+    assert!(r4.poll());
+    assert!(reads.get() >= 3);
+    assert!(r4.complete(tok4, Ok(()), |_| {}));
+    *runner_slot.borrow_mut() = None;
+}

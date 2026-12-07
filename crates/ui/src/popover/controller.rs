@@ -986,7 +986,6 @@ impl PopoverController {
             };
             if let Some(open_cause) = open_cause {
                 core.cause = open_cause;
-                core.hover_open = open_cause == OpenCause::Hover;
             }
             let mut ignored = Vec::new();
             let (mut changed, mut children) = core.apply_event(event, &mut ignored);
@@ -1202,6 +1201,7 @@ impl PopoverCore {
         #[cfg(test)]
         crate::test_seam::record(&update);
         if update.is_empty() {
+            self.cause = OpenCause::User;
             return (false, Vec::new());
         }
         let (commands, changes) = update.into_parts();
@@ -1211,9 +1211,12 @@ impl PopoverCore {
             self.view_open.set(open);
             changed = true;
         }
+        let mut open_reason = None;
         for command in commands {
-            if let Command::Focus(zone) = command {
-                self.focus_zone(zone);
+            match command {
+                Command::Focus(zone) => self.focus_zone(zone),
+                Command::Open { reason, .. } => open_reason = Some(reason),
+                _ => {}
             }
         }
         let mut cascade = Vec::new();
@@ -1221,13 +1224,17 @@ impl PopoverCore {
             match change {
                 PopupChange::Opened { .. } => {
                     changed = true;
+                    let is_hover_open = open_reason == Some(ChangeReason::TriggerHover)
+                        || self.cause == OpenCause::Hover;
+                    // 仅在真正提交打开时写入 `hover_open`，防止受控拒绝 hover 打开后污染后续程序化打开。
+                    self.hover_open = is_hover_open;
                     self.suppress_next_trigger_focus = false;
                     self.opened_from_trigger_focus =
                         self.trigger_focused || self.cause == OpenCause::Focus;
                     // 模态作用域在提交时自己保存当前焦点并选择初始焦点；
                     // 组件先移入面板会让 B07 认为焦点原本就在作用域内，
                     // 关闭时没有可恢复的触发者。
-                    if self.cause != OpenCause::Hover && !self.options.is_modal() {
+                    if !is_hover_open && !self.options.is_modal() {
                         self.focus_panel();
                     }
                 }

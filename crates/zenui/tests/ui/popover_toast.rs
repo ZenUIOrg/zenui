@@ -1126,3 +1126,175 @@ fn controlled_hover_popover_retains_hover_close_when_parent_ignores_close_propos
         "ignored close proposal must not clear hover_open before close commits"
     );
 }
+
+#[test]
+fn controlled_popover_ignored_hover_open_does_not_poison_programmatic_open_and_toast_pause_notifies()
+ {
+    // 1. 受控 Popover（HOVER | CLICK）：父级忽略 hover 打开提案后，`hover_open` 不得残留 `true`；
+    //    随后父级程序化打开（`open_sig.set(true)`），移出指针不得关闭，点击触发器必须提出关闭而非被误当作 hover pin。
+    let ctrl_slot: Rc<RefCell<Option<PopoverController>>> = Rc::new(RefCell::new(None));
+    let sig_slot: Rc<RefCell<Option<Signal<bool>>>> = Rc::new(RefCell::new(None));
+    let log: Rc<RefCell<Vec<(bool, ChangeReason)>>> = Rc::new(RefCell::new(Vec::new()));
+    let mut rt = Runtime::with_clock(FakeClock::new());
+    rt.mount({
+        let ctrl_slot = Rc::clone(&ctrl_slot);
+        let sig_slot = Rc::clone(&sig_slot);
+        let log = Rc::clone(&log);
+        move || {
+            let open_sig = signal(false);
+            *sig_slot.borrow_mut() = Some(open_sig);
+            let ctrl = PopoverController::new(
+                PopoverOptions::default()
+                    .triggers(PopoverTrigger::HOVER | PopoverTrigger::CLICK)
+                    .open(PopoverOpen::Controlled(open_sig))
+                    .on_open_change(move |open: bool, details: ChangeDetails| {
+                        log.borrow_mut().push((open, details.reason()));
+                        // 忽略 hover 打开，仅响应后续点击关闭。
+                        if !open {
+                            open_sig.set(false);
+                        }
+                    }),
+            )?;
+            *ctrl_slot.borrow_mut() = Some(ctrl.clone());
+            view! {
+                <view>
+                    <button aria:label="Outside hover">"Outside"</button>
+                    <Popover
+                        label="Hybrid panel"
+                        trigger_label="Hybrid trigger"
+                        controller={ctrl}
+                        trigger={trigger("Hybrid")}
+                    >
+                        <text>"Hybrid body"</text>
+                    </Popover>
+                </view>
+            }
+        }
+    })
+    .expect("mount hybrid controlled popover");
+
+    let ctrl = ctrl_slot.borrow().clone().expect("controller");
+    let open_sig = sig_slot.borrow().expect("open_sig");
+    let trigger_id = label_id(&rt, "Hybrid trigger");
+    let outside = label_id(&rt, "Outside hover");
+
+    // 悬停进入触发器 -> 父级忽略 hover 打开；随后移出触发器。
+    send_pointer(
+        &mut rt,
+        PointerEventKind::Move,
+        PointerType::Mouse,
+        Some(trigger_id),
+    );
+    assert!(!ctrl.is_open());
+    send_pointer(
+        &mut rt,
+        PointerEventKind::Move,
+        PointerType::Mouse,
+        Some(outside),
+    );
+    assert!(!ctrl.is_open());
+
+    // 父级程序化打开。
+    let scope = rt.task_scope();
+    let t = rt.spawn_task(scope, |_| ()).expect("spawn open");
+    rt.task_done(t, move |_| {
+        open_sig.set(true);
+        Ok(())
+    })
+    .expect("task open");
+    rt.settle_tasks().expect("settle open");
+    rt.settle_observations().expect("settle obs");
+    assert!(ctrl.is_open());
+
+    // 指针移入再移出触发器：程序化打开的面板不应因残留 `hover_open` 被移出关闭。
+    send_pointer(
+        &mut rt,
+        PointerEventKind::Move,
+        PointerType::Mouse,
+        Some(trigger_id),
+    );
+    send_pointer(
+        &mut rt,
+        PointerEventKind::Move,
+        PointerType::Mouse,
+        Some(outside),
+    );
+    assert!(
+        ctrl.is_open(),
+        "programmatically opened popover must not dismiss on hover leave after an earlier rejected hover open"
+    );
+
+    // 点击触发器必须正常关闭（不能被残留 `hover_open` 当成 pin 分支吞掉）。
+    rt.click_node(trigger_id).expect("click hybrid trigger");
+    assert!(
+        !ctrl.is_open(),
+        "clicking trigger on programmatically opened popover must close it"
+    );
+    assert_eq!(
+        *log.borrow(),
+        vec![
+            (true, ChangeReason::TriggerHover),
+            (false, ChangeReason::TriggerPress),
+        ]
+    );
+
+    // 2. `ToastQueue::hover()` 与 `ToastQueue::focus()` 改变暂停状态时必须通知订阅者。
+    let queue_slot: Rc<RefCell<Option<ToastQueue>>> = Rc::new(RefCell::new(None));
+    let mut toast_rt = Runtime::with_clock(FakeClock::new());
+    toast_rt
+        .mount({
+            let queue_slot = Rc::clone(&queue_slot);
+            move || {
+                let queue = ToastQueue::new(ToastOptions::default())?;
+                *queue_slot.borrow_mut() = Some(queue.clone());
+                view! { <ToastHost controller={queue} /> }
+            }
+        })
+        .expect("mount toast host");
+    let queue = queue_slot.borrow().clone().expect("toast queue");
+    let notifications = Rc::new(Cell::new(0usize));
+    let _sub = queue.subscribe({
+        let n = Rc::clone(&notifications);
+        move || n.set(n.get() + 1)
+    });
+    let tscope = toast_rt.task_scope();
+    let tid = Rc::new(Cell::new(None));
+    let tp = toast_rt.spawn_task(tscope, |_| ()).expect("spawn toast");
+    toast_rt
+        .task_done(tp, {
+            let queue = queue.clone();
+            let tid = Rc::clone(&tid);
+            move |_| {
+                tid.set(queue.push(ToastRequest::new("Pause notify")));
+                Ok(())
+            }
+        })
+        .expect("task toast");
+    toast_rt.settle_tasks().expect("settle toast");
+    let id = tid.get().expect("toast id");
+    notifications.set(0);
+
+    let th = toast_rt.spawn_task(tscope, |_| ()).expect("spawn hover");
+    toast_rt
+        .task_done(th, {
+            let queue = queue.clone();
+            move |_| {
+                queue.hover(id, true);
+                assert_eq!(queue.is_paused(id), Some(true));
+                queue.hover(id, false);
+                assert_eq!(queue.is_paused(id), Some(false));
+                queue.focus(id, true);
+                assert_eq!(queue.is_paused(id), Some(true));
+                queue.focus(id, false);
+                assert_eq!(queue.is_paused(id), Some(false));
+                Ok(())
+            }
+        })
+        .expect("task hover");
+    toast_rt.settle_tasks().expect("settle hover");
+    assert_eq!(
+        notifications.get(),
+        4,
+        "hover and focus pause/resume transitions must notify ToastQueue subscribers"
+    );
+}

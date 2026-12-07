@@ -631,19 +631,13 @@ fn controlled_value_clone_panic_and_replaced_pending_drop_stay_consistent() {
         reenter_dispose_on_drop: Rc::clone(&reenter_dispose),
     };
 
-    // 1. `T::clone` 发生 panic 时不得残留 `changing` 或脏 `pending`；随后相同值的请求必须正常运行。
+    // 1. `request` 使用 `Rc<T>` 不调用用户 `T::clone`；`value()` 在借用外调用 `T::clone`，
+    //    即使发生 panic 也不会破坏 `ControlledValue` 状态。
     let cv = ControlledValue::controlled("Input", "value", mk(1));
     *owner.borrow_mut() = Some(cv.clone());
     panic_on_clone.set(true);
     let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        let _ = cv.request(
-            mk(2),
-            ChangeReason::InputChange,
-            Some(ChangeSource::Keyboard),
-            None,
-            clock.now(),
-            |_, _| unreachable!("callback must not run if clone panics"),
-        );
+        let _ = cv.value();
     }));
     assert!(panicked.is_err());
     panic_on_clone.set(false);
@@ -686,4 +680,79 @@ fn controlled_value_clone_panic_and_replaced_pending_drop_stay_consistent() {
     );
     assert!(second_ran.get());
     *owner.borrow_mut() = None;
+
+    // 3. 用户 `PartialEq` 与 `Clone` 在 `request`/`sync`/`poll_writeback`/`value`/`with_value`
+    //    期间重入读取或修改 `ControlledValue`（`mode`/`dispose`/`has_pending_writeback`）均不得触发借用冲突。
+    #[derive(Debug)]
+    struct ReentrantEqClone {
+        id: u32,
+        owner: Rc<RefCell<Option<ControlledValue<ReentrantEqClone>>>>,
+        eq_calls: Rc<Cell<usize>>,
+        clone_calls: Rc<Cell<usize>>,
+    }
+    impl PartialEq for ReentrantEqClone {
+        fn eq(&self, other: &Self) -> bool {
+            if let Some(cv) = self.owner.borrow().as_ref() {
+                let _ = cv.mode();
+                let _ = cv.has_pending_writeback();
+                self.eq_calls.set(self.eq_calls.get() + 1);
+            }
+            self.id == other.id
+        }
+    }
+    impl Clone for ReentrantEqClone {
+        fn clone(&self) -> Self {
+            if let Some(cv) = self.owner.borrow().as_ref() {
+                let _ = cv.mode();
+                self.clone_calls.set(self.clone_calls.get() + 1);
+            }
+            Self {
+                id: self.id,
+                owner: Rc::clone(&self.owner),
+                eq_calls: Rc::clone(&self.eq_calls),
+                clone_calls: Rc::clone(&self.clone_calls),
+            }
+        }
+    }
+
+    let r_owner: Rc<RefCell<Option<ControlledValue<ReentrantEqClone>>>> =
+        Rc::new(RefCell::new(None));
+    let eq_calls = Rc::new(Cell::new(0usize));
+    let clone_calls = Rc::new(Cell::new(0usize));
+    let mk_re = |id: u32| ReentrantEqClone {
+        id,
+        owner: Rc::clone(&r_owner),
+        eq_calls: Rc::clone(&eq_calls),
+        clone_calls: Rc::clone(&clone_calls),
+    };
+    let rcv = ControlledValue::controlled("Select", "value", mk_re(10));
+    *r_owner.borrow_mut() = Some(rcv.clone());
+
+    assert_eq!(rcv.value().id, 10);
+    assert!(clone_calls.get() >= 1);
+    assert_eq!(
+        rcv.request(
+            mk_re(20),
+            ChangeReason::ItemPress,
+            Some(ChangeSource::Mouse),
+            None,
+            clock.now(),
+            |_, _| {}
+        ),
+        ControlledOutcome::Requested {
+            source: ChangeSource::Mouse,
+        }
+    );
+    clock.advance(DEFAULT_WRITEBACK_GRACE * 2);
+    assert!(rcv.poll_writeback(clock.now()).is_some());
+    assert!(rcv.sync(mk_re(20)).changed);
+    assert_eq!(
+        rcv.with_value(|v| {
+            let _ = rcv.mode();
+            v.id
+        }),
+        20
+    );
+    assert!(eq_calls.get() >= 4);
+    *r_owner.borrow_mut() = None;
 }

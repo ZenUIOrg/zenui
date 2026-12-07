@@ -1,6 +1,5 @@
 //! select 的打开值、回调与组件配置。
 
-use std::cell::RefCell;
 use std::rc::Rc;
 use std::time::Duration;
 
@@ -71,20 +70,20 @@ impl std::fmt::Debug for SelectOpen {
 /// 效）。生命周期强制关闭（锚点失效/隐藏、窗口隐藏/关闭）也会通知 `false`，
 /// 强制生命周期关闭不能被取消。
 #[derive(Clone)]
-pub struct SelectOpenChange(Rc<RefCell<dyn FnMut(bool, ChangeDetails)>>);
+pub struct SelectOpenChange(Rc<dyn Fn(bool, ChangeDetails)>);
 
 impl SelectOpenChange {
     /// 从可重复调用的闭包构造。
-    pub fn new(handler: impl FnMut(bool, ChangeDetails) + 'static) -> Self {
-        Self(Rc::new(RefCell::new(handler)))
+    pub fn new(handler: impl Fn(bool, ChangeDetails) + 'static) -> Self {
+        Self(Rc::new(handler))
     }
 
     pub(crate) fn call(&self, open: bool, details: ChangeDetails) {
-        (self.0.borrow_mut())(open, details);
+        (self.0)(open, details);
     }
 }
 
-impl<F: FnMut(bool, ChangeDetails) + 'static> From<F> for SelectOpenChange {
+impl<F: Fn(bool, ChangeDetails) + 'static> From<F> for SelectOpenChange {
     fn from(handler: F) -> Self {
         Self::new(handler)
     }

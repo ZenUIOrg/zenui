@@ -127,6 +127,8 @@ pub(crate) struct ComboboxInner {
     observation: RefCell<Option<OpenObservation>>,
     on_open_change: Option<ComboboxOpenChange>,
     open_gate: crate::overlay_shell::OpenChangeGate,
+    /// 最近一次项提交发起的关闭意图：跨受控延迟回写保留，防止回写关闭误触发 `cancel_pending()`。
+    pending_item_commit: Cell<bool>,
     disabled_read: Read<bool>,
     read_only_read: Read<bool>,
 }
@@ -511,6 +513,7 @@ pub(crate) fn mount(
         observation: RefCell::new(None),
         on_open_change: options.on_open_change,
         open_gate: crate::overlay_shell::OpenChangeGate::new(),
+        pending_item_commit: Cell::new(false),
         disabled_read: context.disabled(),
         read_only_read: context.read_only(),
     });
@@ -718,6 +721,9 @@ impl ComboboxInner {
             }
             return false;
         }
+        if !target_open && reason != ChangeReason::ItemPress {
+            self.pending_item_commit.set(false);
+        }
         self.dispatch_raw(event, false);
         if controlled {
             self.sync_open();
@@ -728,6 +734,7 @@ impl ComboboxInner {
 
     /// 生命周期强制关闭事件：先提交关闭，再向 `on_open_change` 交付不可取消通知。
     fn dispatch_lifecycle(&self, event: PopupEvent) {
+        self.pending_item_commit.set(false);
         let closes = self.dispatch_raw(event, true);
         for reason in closes {
             let details = ChangeDetails::new(reason, resolve_source(reason, None, None));
@@ -777,6 +784,7 @@ impl ComboboxInner {
             match change {
                 PopupChange::Opened { .. } => {
                     state_changed = true;
+                    self.pending_item_commit.set(false);
                     if !self.initializing.get() {
                         // 初始查询在挂载期已由文本与选择派生；Setup 阶段不写
                         // 信号。
@@ -791,9 +799,13 @@ impl ComboboxInner {
                         closes.push(reason);
                     }
                     let _ = self.input.clear_active_descendant();
+                    let from_item_commit = self.pending_item_commit.replace(false);
                     // 在已提交关闭的唯一出口还原未提交草稿（含受控延迟写回关闭）；
-                    // 仅项提交关闭保留刚选中的文案。
-                    if !self.initializing.get() && reason != ChangeReason::ItemPress {
+                    // 仅项提交关闭（含受控延迟 `ItemPress` 回写）保留刚选中的文案。
+                    if !self.initializing.get()
+                        && reason != ChangeReason::ItemPress
+                        && !from_item_commit
+                    {
                         self.cancel_pending();
                     }
                 }
@@ -928,6 +940,7 @@ impl ComboboxInner {
 
     /// 打开时把程序化写入的自由文本当作查询；已提交标签仍从空查询开始。
     fn adopt_text_query(&self) {
+        self.sync_controlled_selection();
         let text = self.text.get();
         if text.is_empty() {
             return;
@@ -943,6 +956,7 @@ impl ComboboxInner {
         if self.policy != CommitPolicy::Selection || self.allow_custom || self.is_read_only() {
             return;
         }
+        self.sync_controlled_selection();
         let label = self.selected_label().unwrap_or_default();
         self.query.set(String::new());
         self.propose_text_if_changed(label);
@@ -950,6 +964,7 @@ impl ComboboxInner {
 
     /// 输入框上的本地编辑；过滤与自动打开都发生在编辑提交之后。
     pub(crate) fn handle_input(&self, event: &mut InputEvent) {
+        self.pending_item_commit.set(false);
         let next = event.value().to_owned();
         if !self.text_controlled {
             self.text.set(next.clone());
@@ -1260,7 +1275,10 @@ impl ComboboxInner {
                 let label = self.selected_label().unwrap_or_else(|| slot.label.clone());
                 self.query.set(String::new());
                 self.propose_text_if_changed(label);
-                let _ = self.request_open(false, ChangeReason::ItemPress, source);
+                self.pending_item_commit.set(true);
+                if !self.request_open(false, ChangeReason::ItemPress, source) {
+                    self.pending_item_commit.set(false);
+                }
             }
             CommitPolicy::Text => {
                 let cause = (source == Some(ChangeSource::Agent)).then_some(ChangeSource::Agent);
@@ -1271,7 +1289,10 @@ impl ComboboxInner {
                 }
                 self.query.set(String::new());
                 self.propose_text_if_changed(slot.label.clone());
-                let _ = self.request_open(false, ChangeReason::ItemPress, source);
+                self.pending_item_commit.set(true);
+                if !self.request_open(false, ChangeReason::ItemPress, source) {
+                    self.pending_item_commit.set(false);
+                }
             }
         }
     }
@@ -1344,6 +1365,7 @@ impl ComboboxInner {
         if !self.clear_selection(true, ChangeReason::Press, source) {
             return;
         }
+        self.pending_item_commit.set(false);
         self.query.set(String::new());
         self.propose_text_if_changed(String::new());
         let _ = self.input.focus();

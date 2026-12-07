@@ -143,8 +143,7 @@ struct PendingWrite {
 
 type OverrideFn = Rc<dyn Fn(&str, AnnouncePriority)>;
 
-struct AnnouncerInner<Clk> {
-    clock: Clk,
+struct AnnouncerInner {
     delay: Duration,
     next_sequence: u64,
     sink_version: u64,
@@ -154,7 +153,7 @@ struct AnnouncerInner<Clk> {
     override_fn: Option<OverrideFn>,
 }
 
-impl<Clk> AnnouncerInner<Clk> {
+impl AnnouncerInner {
     fn ensure_prepared(&mut self, priority: AnnouncePriority) -> Option<AnnouncementEvent> {
         let slot = &mut self.slots[priority.index()];
         let sink_needs_prepare =
@@ -178,12 +177,14 @@ impl<Clk> AnnouncerInner<Clk> {
 ///
 /// `Clone` 共享同一份播报器实例；没有进程级全局状态。
 pub struct Announcer<Clk> {
-    inner: Rc<RefCell<AnnouncerInner<Clk>>>,
+    clock: Rc<Clk>,
+    inner: Rc<RefCell<AnnouncerInner>>,
 }
 
 impl<Clk> Clone for Announcer<Clk> {
     fn clone(&self) -> Self {
         Self {
+            clock: Rc::clone(&self.clock),
             inner: Rc::clone(&self.inner),
         }
     }
@@ -214,8 +215,8 @@ impl<Clk: Clock + 'static> Announcer<Clk> {
     /// 以显式清空后写入延迟创建播报器。
     pub fn with_delay(clock: Clk, delay: Duration) -> Self {
         Self {
+            clock: Rc::new(clock),
             inner: Rc::new(RefCell::new(AnnouncerInner {
-                clock,
                 delay,
                 next_sequence: 1,
                 sink_version: 0,
@@ -382,6 +383,8 @@ impl<Clk: Clock + 'static> Announcer<Clk> {
         if let Some((event, sink)) = prepare_delivery {
             sink.on_event(event);
         }
+        // 在内部借用外读取注入时钟，防止自定义 `Clock::now` 重入 `Announcer` 触发借用冲突。
+        let now = self.clock.now();
 
         let clear_sink = {
             let mut inner = self.inner.borrow_mut();
@@ -397,7 +400,6 @@ impl<Clk: Clock + 'static> Announcer<Clk> {
                 // `Prepare` 回调期间已有更新的播报、覆盖或卸载取代了本次请求，放弃过期写入与 `Clear`。
                 return false;
             }
-            let now = inner.clock.now();
             let deadline = now.saturating_add(inner.delay);
             let seq = inner.next_sequence;
             inner.next_sequence = inner.next_sequence.saturating_add(1);
@@ -430,17 +432,18 @@ impl<Clk: Clock + 'static> Announcer<Clk> {
 
     /// 距下一条待写入播报到期的剩余时间；无待写入或已停止时返回 `None`，已到期返回零。
     pub fn next_timeout(&self) -> Option<Duration> {
-        let inner = self.inner.borrow();
-        if inner.disposed {
-            return None;
-        }
-        let now = inner.clock.now();
-        inner
-            .slots
-            .iter()
-            .filter_map(|slot| slot.pending.as_ref().map(|p| p.deadline))
-            .min()
-            .map(|deadline| deadline.saturating_sub(now))
+        let min_deadline = {
+            let inner = self.inner.borrow();
+            if inner.disposed {
+                return None;
+            }
+            inner
+                .slots
+                .iter()
+                .filter_map(|slot| slot.pending.as_ref().map(|p| p.deadline))
+                .min()?
+        };
+        Some(min_deadline.saturating_sub(self.clock.now()))
     }
 
     /// 按注入时钟当前读数逐条结算所有已到期的待写入播报，并按 `(deadline, sequence)` 顺序投递。
@@ -448,12 +451,13 @@ impl<Clk: Clock + 'static> Announcer<Clk> {
     /// 每条写入前重验最新槽状态与 `cutoff_seq`：若前一条 sink 回调重入发起了新的播报（清空或
     /// 覆盖了另一优先级的待写入项），后续已过时的旧写入不会在新的 `Clear` 之后回放。
     pub fn poll(&self) -> Vec<(AnnouncePriority, String)> {
-        let (now, cutoff_seq) = {
+        let now = self.clock.now();
+        let cutoff_seq = {
             let inner = self.inner.borrow();
             if inner.disposed {
                 return Vec::new();
             }
-            (inner.clock.now(), inner.next_sequence)
+            inner.next_sequence
         };
         let mut delivered = Vec::new();
         loop {

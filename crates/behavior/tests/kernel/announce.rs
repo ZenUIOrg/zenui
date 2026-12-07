@@ -488,3 +488,47 @@ fn announcer_sink_replacement_replays_prepare_and_reentrant_announce_during_prep
         AnnouncementEvent::Prepare { .. }
     ));
 }
+
+#[test]
+fn announcer_reentrant_clock_does_not_borrow_conflict() {
+    use std::cell::Cell;
+    use zenui_behavior::kernel::Clock;
+
+    #[derive(Clone)]
+    struct ReentrantAnnounceClock {
+        inner: FakeClock,
+        announcer: Rc<RefCell<Option<Announcer<ReentrantAnnounceClock>>>>,
+        reads: Rc<Cell<usize>>,
+    }
+    impl Clock for ReentrantAnnounceClock {
+        fn now(&self) -> Duration {
+            if let Some(announcer) = self.announcer.borrow().as_ref() {
+                let _ = announcer.text(AnnouncePriority::Polite);
+                let _ = announcer.is_prepared(AnnouncePriority::Polite);
+                self.reads.set(self.reads.get() + 1);
+            }
+            self.inner.now()
+        }
+    }
+
+    let inner = FakeClock::new();
+    let reads = Rc::new(Cell::new(0usize));
+    let slot: Rc<RefCell<Option<Announcer<ReentrantAnnounceClock>>>> = Rc::new(RefCell::new(None));
+    let clock = ReentrantAnnounceClock {
+        inner: inner.clone(),
+        announcer: Rc::clone(&slot),
+        reads: Rc::clone(&reads),
+    };
+    let announcer = Announcer::new(clock);
+    *slot.borrow_mut() = Some(announcer.clone());
+
+    assert!(announcer.announce_polite("Clock reentry safe"));
+    assert_eq!(announcer.next_timeout(), Some(DEFAULT_ANNOUNCE_DELAY));
+    inner.advance(DEFAULT_ANNOUNCE_DELAY);
+    assert_eq!(
+        announcer.poll(),
+        vec![(AnnouncePriority::Polite, "Clock reentry safe".to_owned())]
+    );
+    assert!(reads.get() >= 3);
+    *slot.borrow_mut() = None;
+}

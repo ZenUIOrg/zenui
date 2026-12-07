@@ -758,4 +758,56 @@ fn select_reentrant_opposite_open_change_supersedes_outer_in_both_modes() {
     rt3.settle_tasks().expect("settle ctrl open");
     assert_eq!(ctrl_calls.get(), 1);
     assert!(!handle_ctrl.is_open());
+
+    // 4. 受控 `open=true` 时在关闭回调内反向调用 `handle.open()`：必须交付内层回调且无 RefCell 借用 panic。
+    let handle_opp = SelectHandle::new();
+    let opp_events: Rc<RefCell<Vec<(bool, ChangeReason)>>> = Rc::new(RefCell::new(Vec::new()));
+    let mut rt4 = Runtime::with_clock(FakeClock::new());
+    rt4.mount({
+        let handle = handle_opp.clone();
+        let opp_events = Rc::clone(&opp_events);
+        move || {
+            let open_sig = signal(true);
+            let re_handle = handle.clone();
+            let log = Rc::clone(&opp_events);
+            view! {
+                <Select
+                    items={entries()}
+                    selected={ListSelection::single("alpha")}
+                    label="ChoiceOppositeReentry"
+                    on_change={|_keys: Vec<String>, _| {}}
+                    options={SelectOptions::new()
+                        .open(SelectOpen::Controlled(open_sig))
+                        .on_open_change(move |open: bool, details: ChangeDetails| {
+                            log.borrow_mut().push((open, details.reason()));
+                            if !open {
+                                re_handle.open();
+                            }
+                        })}
+                    handle={handle}
+                />
+            }
+        }
+    })
+    .expect("mount controlled opposite reentry select");
+
+    let scope4 = rt4.task_scope();
+    let t4 = rt4.spawn_task(scope4, |_| ()).expect("spawn opp close");
+    rt4.task_done(t4, {
+        let handle = handle_opp.clone();
+        move |_| {
+            handle.close();
+            Ok(())
+        }
+    })
+    .expect("task opp close");
+    rt4.settle_tasks().expect("settle opp close");
+    assert_eq!(
+        *opp_events.borrow(),
+        vec![
+            (false, ChangeReason::Imperative),
+            (true, ChangeReason::Imperative),
+        ],
+        "opposite-target controlled re-entry in Select must deliver nested callback without RefCell panic"
+    );
 }

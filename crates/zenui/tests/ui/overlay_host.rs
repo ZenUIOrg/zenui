@@ -1381,3 +1381,85 @@ fn hosted_confirm_settles_with_window_hidden_when_host_window_hides() {
         "confirm entry must be removed after WindowHidden settlement"
     );
 }
+
+#[test]
+fn overlay_host_rejects_concurrent_cross_runtime_mount_and_allows_reuse_after_unmount() {
+    let reg = OverlayRegistry::new();
+    let clock_a = FakeClock::new();
+    let mut rt_a = Runtime::with_clock(clock_a);
+    let show_a_slot: Rc<RefCell<Option<Signal<bool>>>> = Rc::new(RefCell::new(None));
+    rt_a.mount({
+        let reg = reg.clone();
+        let slot = Rc::clone(&show_a_slot);
+        move || {
+            let show_a = signal(true);
+            *slot.borrow_mut() = Some(show_a);
+            let make = {
+                let reg = reg.clone();
+                move || {
+                    let reg = reg.clone();
+                    zenui::view::ChildrenFactory::from(move || {
+                        let reg = reg.clone();
+                        view! { <OverlayHost registry={reg} /> }
+                    })
+                }
+            };
+            view! {
+                <Show when={show_a}>{make()}</Show>
+            }
+        }
+    })
+    .expect("mount primary OverlayHost on Runtime A");
+
+    // 1. 跨不同 Runtime 并发挂载同一 OverlayRegistry 必须显式返回挂载错误，防止备用宿主误用旧时钟。
+    let clock_b = FakeClock::new();
+    let mut rt_b = Runtime::with_clock(clock_b.clone());
+    let cross_mount = rt_b.mount({
+        let reg = reg.clone();
+        move || view! { <OverlayHost registry={reg} /> }
+    });
+    assert!(
+        cross_mount.is_err(),
+        "concurrent mount of shared OverlayRegistry across two Runtimes must be rejected"
+    );
+
+    // 2. Runtime A 的宿主卸载后，同一注册表可在 Runtime B 上干净挂载并使用 Runtime B 的时钟驱动 toast 到期。
+    let show_a = show_a_slot.borrow().expect("show_a");
+    let scope_a = rt_a.task_scope();
+    let t_unmount = rt_a.spawn_task(scope_a, |_| ()).expect("spawn unmount A");
+    rt_a.task_done(t_unmount, move |_| {
+        show_a.set(false);
+        Ok(())
+    })
+    .expect("task unmount A");
+    rt_a.settle_tasks().expect("settle unmount A");
+    assert!(!reg.has_host());
+
+    rt_b.mount({
+        let reg = reg.clone();
+        move || view! { <OverlayHost registry={reg} /> }
+    })
+    .expect("mount OverlayHost on Runtime B after Runtime A unmounted");
+    let scope_b = rt_b.task_scope();
+    let t_toast = rt_b.spawn_task(scope_b, |_| ()).expect("spawn toast B");
+    rt_b.task_done(t_toast, {
+        let reg = reg.clone();
+        move |_| {
+            assert!(
+                reg.toast(ToastRequest::new("Runtime B Toast").timeout(Duration::from_secs(5)))
+                    .is_some()
+            );
+            Ok(())
+        }
+    })
+    .expect("task toast B");
+    rt_b.settle_tasks().expect("settle toast B");
+    assert!(rt_b.texts().iter().any(|t| t == "Runtime B Toast"));
+
+    clock_b.advance(Duration::from_secs(5));
+    rt_b.dispatch_tick().expect("tick Runtime B");
+    assert!(
+        !rt_b.texts().iter().any(|t| t == "Runtime B Toast"),
+        "toast on Runtime B must expire using Runtime B's own clock"
+    );
+}

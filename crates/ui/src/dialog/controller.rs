@@ -218,33 +218,25 @@ impl DialogController {
     }
 
     fn request_open_with(&self, reason: ChangeReason, source: Option<ChangeSource>) {
-        let Some((id, sync_before)) = self
+        let Some(id) = self
             .controller
-            .read(|core| {
-                core.try_borrow()
-                    .ok()
-                    .map(|core| (core.id, core.open_signal.is_some()))
-            })
+            .read(|core| core.try_borrow().ok().map(|core| core.id))
             .flatten()
         else {
             return;
         };
-        self.dispatch_change(PopupEvent::RequestOpen { id, reason }, source, sync_before);
+        self.dispatch_change(PopupEvent::RequestOpen { id, reason }, source, false);
     }
 
     fn close_with(&self, reason: ChangeReason, source: Option<ChangeSource>) {
-        let Some((id, sync_before)) = self
+        let Some(id) = self
             .controller
-            .read(|core| {
-                core.try_borrow()
-                    .ok()
-                    .map(|core| (core.id, core.open_signal.is_some()))
-            })
+            .read(|core| core.try_borrow().ok().map(|core| core.id))
             .flatten()
         else {
             return;
         };
-        self.dispatch_change(PopupEvent::RequestClose { id, reason }, source, sync_before);
+        self.dispatch_change(PopupEvent::RequestClose { id, reason }, source, false);
     }
 
     /// 请求重新观察受控来源；不直接用未提交读数覆写状态机。

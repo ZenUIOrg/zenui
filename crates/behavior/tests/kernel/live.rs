@@ -459,3 +459,59 @@ fn live_prop_update_panic_and_old_value_drop_panic_keep_bindings_consistent() {
         "fanout to bindings must complete before dropping the old value"
     );
 }
+
+#[test]
+fn live_prop_set_partial_eq_and_with_reentry_do_not_borrow_conflict() {
+    #[derive(Clone, Debug)]
+    struct ReentrantEqVal {
+        id: u32,
+        prop: Rc<RefCell<Option<LiveProp<ReentrantEqVal>>>>,
+        eq_reads: Rc<Cell<usize>>,
+        reenter_set_once: Rc<Cell<bool>>,
+    }
+    impl PartialEq for ReentrantEqVal {
+        fn eq(&self, other: &Self) -> bool {
+            if let Some(prop) = self.prop.borrow().as_ref() {
+                let _ = prop.version();
+                self.eq_reads.set(self.eq_reads.get() + 1);
+                if self.reenter_set_once.replace(false) {
+                    let _ = prop.set(ReentrantEqVal {
+                        id: 99,
+                        prop: Rc::clone(&self.prop),
+                        eq_reads: Rc::clone(&self.eq_reads),
+                        reenter_set_once: Rc::clone(&self.reenter_set_once),
+                    });
+                }
+            }
+            self.id == other.id
+        }
+    }
+
+    let prop_slot: Rc<RefCell<Option<LiveProp<ReentrantEqVal>>>> = Rc::new(RefCell::new(None));
+    let eq_reads = Rc::new(Cell::new(0usize));
+    let reenter_set_once = Rc::new(Cell::new(false));
+    let mk = |id: u32| ReentrantEqVal {
+        id,
+        prop: Rc::clone(&prop_slot),
+        eq_reads: Rc::clone(&eq_reads),
+        reenter_set_once: Rc::clone(&reenter_set_once),
+    };
+
+    let prop = LiveProp::new(mk(1));
+    *prop_slot.borrow_mut() = Some(prop.clone());
+
+    // 1. `PartialEq` 内重入读取 `version()` 并触发嵌套 `set(99)`：外层重试后仍正常收敛到 `2`。
+    reenter_set_once.set(true);
+    assert!(prop.set(mk(2)));
+    assert_eq!(prop.get().id, 2);
+    assert!(eq_reads.get() >= 2);
+
+    // 2. `with()` 回调内重入 `set()` 不得触发 `BorrowMutError`。
+    let seen_in_with = prop.with(|v| {
+        assert!(prop.set(mk(3)));
+        v.id
+    });
+    assert_eq!(seen_in_with, 2);
+    assert_eq!(prop.get().id, 3);
+    *prop_slot.borrow_mut() = None;
+}
