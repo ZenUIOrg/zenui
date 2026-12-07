@@ -1174,17 +1174,143 @@ fn attach_host_without_overlay_host_reports_no_host_for_toast_and_rolls_back_on_
     guard.detach();
     assert!(!reg.has_host());
 
-    // 2. `attach_host()` 的订阅回调发生 panic 时，必须回滚宿主计数（不得泄漏 `has_host() == true`）。
+    // 2. 内建 `<OverlayHost>` 与无头 `attach_host()` 并存，卸载最后一个 `<OverlayHost>` 后仅剩无头守卫：
+    //    `SharedToastCore` 必须立即停止/解绑、`"Toaster"` 条目被清理，且后续 `toast()` 报告 `NoHostMounted`。
+    let transition_reg = OverlayRegistry::new();
+    let headless_guard = transition_reg.attach_host();
+    let show_host_slot: Rc<RefCell<Option<Signal<bool>>>> = Rc::new(RefCell::new(None));
+    let mut rt = Runtime::with_clock(FakeClock::new());
+    rt.mount({
+        let reg = transition_reg.clone();
+        let slot = Rc::clone(&show_host_slot);
+        move || {
+            let show_host = signal(true);
+            *slot.borrow_mut() = Some(show_host);
+            let make = {
+                let reg = reg.clone();
+                move || {
+                    let reg = reg.clone();
+                    zenui::view::ChildrenFactory::from(move || {
+                        let reg = reg.clone();
+                        view! { <OverlayHost registry={reg} /> }
+                    })
+                }
+            };
+            view! {
+                <Show when={show_host}>{make()}</Show>
+            }
+        }
+    })
+    .expect("mount overlay host with headless guard");
+
+    let scope = rt.task_scope();
+    let t_push = rt.spawn_task(scope, |_| ()).expect("spawn push");
+    rt.task_done(t_push, {
+        let reg = transition_reg.clone();
+        move |_| {
+            assert!(
+                reg.toast(ToastRequest::new("Before unmount").persistent())
+                    .is_some()
+            );
+            Ok(())
+        }
+    })
+    .expect("task push");
+    rt.settle_tasks().expect("settle push");
+    let queue_before = transition_reg.toast_queue().expect("queue attached");
+    assert!(queue_before.is_attached());
+
+    let show_host = show_host_slot.borrow().expect("show_host");
+    let t_unmount = rt.spawn_task(scope, |_| ()).expect("spawn unmount");
+    rt.task_done(t_unmount, move |_| {
+        show_host.set(false);
+        Ok(())
+    })
+    .expect("task unmount");
+    rt.settle_tasks().expect("settle unmount");
+
+    assert!(transition_reg.has_host(), "headless guard still active");
+    assert!(
+        !queue_before.is_attached(),
+        "SharedToastCore must be stopped and detached once the last built-in OverlayHost unmounts"
+    );
+    assert!(
+        !transition_reg
+            .entries()
+            .iter()
+            .any(|e| e.kind == OverlayEntryKind::Toaster),
+        "Toaster entry must be cleaned up when the last built-in OverlayHost unmounts"
+    );
+    assert!(
+        transition_reg
+            .toast(ToastRequest::new("After unmount"))
+            .is_none()
+    );
+    assert_eq!(
+        transition_reg.take_diagnostics(),
+        vec![OverlayDiagnostic {
+            kind: OverlayDiagnosticKind::NoHostMounted,
+            entry_kind: "toaster",
+        }]
+    );
+    headless_guard.detach();
+
+    // 3. `attach_host()` 的订阅回调先发起带 `on_settled` 的 `confirm()` 再 panic：
+    //    回滚时必须记录 `HostUnmountedDuringConfirm`、结算答案并执行 `on_settled`。
+    use std::cell::Cell;
     let panic_reg = OverlayRegistry::new();
-    let _sub = panic_reg.subscribe(|| {
-        panic!("attach_host listener panic");
+    let rollback_settled = Rc::new(Cell::new(false));
+    let sub = panic_reg.subscribe({
+        let reg = panic_reg.clone();
+        let rollback_settled = Rc::clone(&rollback_settled);
+        move || {
+            let flag = Rc::clone(&rollback_settled);
+            let _ = reg.confirm(
+                ConfirmRequest::new("In attach?", "Rollback settles").on_settled(move |o| {
+                    assert!(!o.confirmed);
+                    assert_eq!(o.reason, ChangeReason::Unmount);
+                    flag.set(true);
+                }),
+            );
+            panic!("attach_host listener panic");
+        }
     });
     let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         let _guard = panic_reg.attach_host();
     }));
     assert!(panicked.is_err());
+    sub.unsubscribe();
+    assert!(!panic_reg.has_host());
+    assert!(rollback_settled.get());
+    assert_eq!(
+        panic_reg.take_diagnostics(),
+        vec![OverlayDiagnostic {
+            kind: OverlayDiagnosticKind::HostUnmountedDuringConfirm,
+            entry_kind: "confirm",
+        }]
+    );
+
+    // 4. 两条待确认项在最后一个宿主卸载时，第一条 `on_settled` panic 也不得跳过第二条 `on_settled`。
+    let iso_reg = OverlayRegistry::new();
+    let iso_guard = iso_reg.attach_host();
+    let second_ran = Rc::new(Cell::new(false));
+    let _c1 = iso_reg.confirm(
+        ConfirmRequest::new("First?", "Panics").on_settled(|_| panic!("first confirm cb panic")),
+    );
+    let _c2 = iso_reg.confirm(ConfirmRequest::new("Second?", "Must run").on_settled({
+        let second_ran = Rc::clone(&second_ran);
+        move |o| {
+            assert!(!o.confirmed);
+            assert_eq!(o.reason, ChangeReason::Unmount);
+            second_ran.set(true);
+        }
+    }));
+    let detach_panic = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        iso_guard.detach();
+    }));
+    assert!(detach_panic.is_err());
     assert!(
-        !panic_reg.has_host(),
-        "panicking attach_host listener must roll back host count"
+        second_ran.get(),
+        "second confirm on_settled callback must still run when first panics"
     );
 }

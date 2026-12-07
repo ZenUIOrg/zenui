@@ -366,4 +366,32 @@ fn live_prop_on_release_dropping_binding_does_not_reenter_refcell() {
     prop.dispose();
     assert_eq!(releases.get(), 1);
     assert_eq!(second_releases.get(), 1);
+
+    // 2. 第一条 `on_release` 发生 panic 时，剩余绑定的 `on_release` 仍须全部执行，再向上恢复 panic。
+    let prop2 = LiveProp::new(1_i32);
+    let second_hook_ran = Rc::new(Cell::new(false));
+    let _p1 = prop2.bind_with_release(|_| {}, || panic!("first release hook panic"));
+    let _p2 = prop2.bind_with_release(|_| {}, {
+        let ran = Rc::clone(&second_hook_ran);
+        move || ran.set(true)
+    });
+    let dispose_panic = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        prop2.dispose();
+    }));
+    assert!(dispose_panic.is_err());
+    assert!(
+        second_hook_ran.get(),
+        "remaining release hooks must still run when an earlier release hook panics"
+    );
+
+    // 3. 在已 `dispose()` 的 `LiveProp` 上调用 `bind_with_release`：`on_release` 立即执行恰好一次。
+    let disposed_release = Rc::new(Cell::new(0usize));
+    let inactive = prop2.bind_with_release(|_| {}, {
+        let count = Rc::clone(&disposed_release);
+        move || count.set(count.get() + 1)
+    });
+    assert!(!inactive.is_active());
+    assert_eq!(disposed_release.get(), 1);
+    inactive.unbind();
+    assert_eq!(disposed_release.get(), 1);
 }

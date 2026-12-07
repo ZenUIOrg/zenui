@@ -259,10 +259,26 @@ fn pending_past_threshold_announces_politely_while_fast_or_canceled_stays_silent
     );
     assert!(runner.complete(slow, Ok(()), |_| {}));
 
-    // 3. 未挂载播报器时 `next_timeout()` 始终为 `None`，防止宿主白白唤醒。
-    let silent_runner: ActionRunner<&'static str, FakeClock> = ActionRunner::new(clock.clone());
+    // 3. 未挂载播报器时 `next_timeout()` 始终为 `None`，且超过阈值调用 `poll()` 不得消费等待播报；
+    //    之后补装 `set_announcer(Some(..))` 再 `poll()` 仍可发出等待播报。
+    let silent_runner: ActionRunner<&'static str, FakeClock> = ActionRunner::with_config(
+        clock.clone(),
+        ActionConfig::default().pending_announcement("Late announcer"),
+    );
     let silent_token = silent_runner.start(ChangeSource::Mouse).expect("start");
     assert_eq!(silent_runner.next_timeout(), None);
+    clock.advance(DEFAULT_PENDING_ANNOUNCE_DELAY * 2);
+    assert!(!silent_runner.poll());
+
+    let late_announcer = Announcer::new(clock.clone());
+    silent_runner.set_announcer(Some(late_announcer.clone()));
+    assert_eq!(silent_runner.next_timeout(), Some(Duration::ZERO));
+    assert!(silent_runner.poll());
+    clock.advance(DEFAULT_ANNOUNCE_DELAY);
+    assert_eq!(
+        late_announcer.poll(),
+        vec![(AnnouncePriority::Polite, "Late announcer".to_owned())]
+    );
     assert!(silent_runner.complete(silent_token, Ok(()), |_| {}));
 }
 

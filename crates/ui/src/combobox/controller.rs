@@ -1007,7 +1007,7 @@ impl ComboboxInner {
         self.sync_open();
         if proposed != self.is_open() {
             let proceeded = self.request_open(proposed, ChangeReason::TriggerPress, source);
-            if proceeded && !proposed {
+            if proceeded && !proposed && !self.is_open() {
                 self.cancel_pending();
             }
         }
@@ -1043,6 +1043,7 @@ impl ComboboxInner {
                             ChangeReason::EscapeKey,
                             Some(ChangeSource::Keyboard),
                         )
+                        && !self.is_open()
                     {
                         self.cancel_pending();
                     }
@@ -1287,7 +1288,7 @@ impl ComboboxInner {
                 }
             }
             CommitPolicy::Selection => {
-                if self.request_open(false, ChangeReason::InputCommit, source) {
+                if self.request_open(false, ChangeReason::InputCommit, source) && !self.is_open() {
                     self.cancel_pending();
                 }
             }

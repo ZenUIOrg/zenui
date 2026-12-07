@@ -611,20 +611,18 @@ impl<E: 'static, Clk: Clock + 'static> ActionRunner<E, Clk> {
             let Some(deadline) = inner.announce_deadline else {
                 return false;
             };
+            let Some(announcer) = inner.announcer.clone() else {
+                // 尚未接入播报器时不消费阈值，以便后续调用 `set_announcer(Some(..))` 后仍可补发等待播报。
+                return false;
+            };
             if inner.clock.now() < deadline {
                 return false;
             }
             inner.announced = true;
             inner.announce_deadline = None;
-            inner
-                .announcer
-                .clone()
-                .map(|announcer| (announcer, inner.config.pending_announcement.clone()))
+            (announcer, inner.config.pending_announcement.clone())
         };
-        if let Some((announcer, text)) = to_announce {
-            return announcer.announce_polite(text);
-        }
-        false
+        to_announce.0.announce_polite(to_announce.1)
     }
 }
 

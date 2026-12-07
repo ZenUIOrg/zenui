@@ -239,6 +239,14 @@ impl<T: 'static> LiveProp<T> {
         let (id, initial_value) = {
             let mut inner = self.inner.borrow_mut();
             if !inner.alive {
+                drop(inner);
+                // 通道已停止：在借用外立即执行一次释放钩子，遵守“恰好执行一次”的清理契约。
+                if let Some(slot) = release {
+                    let callback = slot.borrow_mut().take();
+                    if let Some(callback) = callback {
+                        callback();
+                    }
+                }
                 return LiveBinding::inactive();
             }
             let id = inner.next_binding_id;
@@ -280,24 +288,18 @@ impl<T: 'static> LiveProp<T> {
                 } else {
                     Vec::new()
                 };
+                let mut slots = Vec::with_capacity(removed.len() + 1);
                 for entry in &removed {
                     if let Some(slot) = &entry.release {
-                        // 先取出回调并释放 `RefMut`，防止 `on_release` 重入 drop 同一 `LiveBinding`
-                        // 触发 `RefCell` 二次借用 panic。
-                        let callback = slot.borrow_mut().take();
-                        if let Some(callback) = callback {
-                            callback();
-                        }
+                        slots.push(Rc::clone(slot));
                     }
                 }
                 // 即使在通道被外层只读/可变借用期间释放 `LiveBinding`（`try_borrow_mut` 返回 Err），
                 // 仍保证本绑定的 `on_release` 恰好执行一次（由 `Option::take` 保证不重复）。
                 if let Some(slot) = fallback_release {
-                    let callback = slot.borrow_mut().take();
-                    if let Some(callback) = callback {
-                        callback();
-                    }
+                    slots.push(slot);
                 }
+                run_release_slots(slots);
                 drop(removed);
             })),
         };
@@ -319,16 +321,33 @@ impl<T: 'static> LiveProp<T> {
             }
             drained
         };
-        for entry in &drained {
-            if let Some(slot) = &entry.release {
-                // 先取出回调并释放 `RefMut`，防止 `on_release` 释放对应 `LiveBinding` 时二次借用同一槽。
-                let callback = slot.borrow_mut().take();
-                if let Some(callback) = callback {
-                    callback();
-                }
-            }
-        }
+        let slots: Vec<ReleaseFn> = drained
+            .iter()
+            .filter_map(|entry| entry.release.as_ref().map(Rc::clone))
+            .collect();
+        run_release_slots(slots);
         drop(drained);
+    }
+}
+
+/// 逐一取出并执行释放钩子，隔离单条 panic 以确保剩余清理钩子全部运行，
+/// 非栈展开上下文下在收尾后恢复首个 panic。
+fn run_release_slots(slots: impl IntoIterator<Item = ReleaseFn>) {
+    let mut first_panic = None;
+    for slot in slots {
+        // 先取出回调并释放 `RefMut`，防止 `on_release` 重入 drop 同一 `LiveBinding` 触发借用冲突。
+        let callback = slot.borrow_mut().take();
+        if let Some(callback) = callback
+            && let Err(payload) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(callback))
+            && first_panic.is_none()
+        {
+            first_panic = Some(payload);
+        }
+    }
+    if let Some(payload) = first_panic
+        && !std::thread::panicking()
+    {
+        std::panic::resume_unwind(payload);
     }
 }
 

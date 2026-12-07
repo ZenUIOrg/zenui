@@ -668,7 +668,8 @@ impl OverlayRegistry {
             state.hosts += 1;
             Self::snapshot_listeners(&state)
         };
-        // 若监听器 panic，守卫不会返回给调用方；栈展开时静默回滚计数并结算遗留确认，避免宿主计数泄漏。
+        // 若监听器 panic，守卫不会返回给调用方；栈展开时复用最后一个宿主卸载语义：
+        // 记录 `HostUnmountedDuringConfirm`、结算全部待确认项并在借用外逐一运行回调（隔离二次 panic）。
         struct AttachHostRollback {
             registry: OverlayRegistry,
             armed: bool,
@@ -678,34 +679,23 @@ impl OverlayRegistry {
                 if !self.armed {
                     return;
                 }
-                let stopped = if let Ok(mut state) = self.registry.state.try_borrow_mut() {
-                    state.hosts = state.hosts.saturating_sub(1);
-                    if state.hosts == 0 {
-                        let outcome = ConfirmOutcome {
-                            confirmed: false,
-                            reason: ChangeReason::Unmount,
-                            source: ChangeSource::Programmatic,
-                        };
-                        if let Some(active) = state.active_confirm.take() {
-                            state.entries.retain(|entry| entry.id != active.entry_id);
-                            let _ = active.answer.settle(outcome);
+                let (settled_callbacks, stopped) =
+                    if let Ok(mut state) = self.registry.state.try_borrow_mut() {
+                        state.hosts = state.hosts.saturating_sub(1);
+                        if state.hosts == 0 {
+                            let (callbacks, stopped) =
+                                OverlayRegistry::teardown_last_host_state(&mut state);
+                            (callbacks, stopped)
+                        } else {
+                            (Vec::new(), None)
                         }
-                        while let Some(queued) = state.confirm_queue.pop_front() {
-                            let _ = queued.answer.settle(outcome);
-                        }
-                        if let Some(toaster_id) = state.toaster_entry.take() {
-                            state.entries.retain(|entry| entry.id != toaster_id);
-                        }
-                        state.shared_toast.take()
                     } else {
-                        None
-                    }
-                } else {
-                    None
-                };
+                        (Vec::new(), None)
+                    };
                 if let Some(shared) = stopped {
                     shared.stop_and_detach();
                 }
+                OverlayRegistry::invoke_confirm_callbacks(settled_callbacks);
             }
         }
         let mut rollback = AttachHostRollback {
@@ -807,7 +797,9 @@ impl OverlayRegistry {
     pub fn toast(&self, request: ToastRequest) -> Option<ToastId> {
         let (shared, mounted_now, toaster_id, pre_deferred_reg, listeners) = {
             let mut state = self.state.borrow_mut();
-            let Some(shared) = (state.hosts > 0)
+            // 仅当存在至少一个存活的内建 `<OverlayHost>` 绑定时才接受 toast；
+            // 即使仍持有无头 `attach_host()` 守卫，只要已无 `<OverlayHost>` 就必须报告 `NoHostMounted`。
+            let Some(shared) = (!state.host_bindings.is_empty())
                 .then(|| state.shared_toast.clone())
                 .flatten()
             else {
@@ -1002,7 +994,7 @@ impl OverlayRegistry {
     /// `<OverlayHost>` 卸载清理入口（按 `token` 幂等）：不在 `on_cleanup`（`disposing > 0`）中
     /// 调用 `Signal::set`，而是解绑旧主宿主 signal 并标记交接待同步，唤醒备用宿主的零延迟截止来源。
     pub(crate) fn unmount_host(&self, token: u64) {
-        let (removed_binding, handoff_reg) = {
+        let (removed_binding, handoff_reg, stopped_toast) = {
             let mut state = self.state.borrow_mut();
             let Some(index) = state.host_bindings.iter().position(|(id, _)| *id == token) else {
                 // 同一令牌已卸载过：保持严格幂等，绝不二次扣减其它存活宿主的计数。
@@ -1010,6 +1002,7 @@ impl OverlayRegistry {
             };
             let was_primary = index == 0;
             let removed = state.host_bindings.remove(index);
+            let mut stopped_toast = None;
             let reg = if was_primary {
                 if let Some(shared) = &state.shared_toast {
                     shared.detach_signals();
@@ -1022,14 +1015,23 @@ impl OverlayRegistry {
                         .and_then(|(_, binding)| binding.deadline.clone())
                 } else {
                     state.handoff_pending = false;
+                    // 最后一个内建 `<OverlayHost>` 已卸载：即使仍持有无头 `attach_host()` 守卫，
+                    // 也立即清理 `"Toaster"` 条目并停止/解绑 `SharedToastCore`，避免残留僵尸队列或跨 Runtime 复用旧时钟。
+                    if let Some(toaster_id) = state.toaster_entry.take() {
+                        state.entries.retain(|entry| entry.id != toaster_id);
+                    }
+                    stopped_toast = state.shared_toast.take();
                     None
                 }
             } else {
                 None
             };
-            (removed, reg)
+            (removed, reg, stopped_toast)
         };
         drop(removed_binding);
+        if let Some(shared) = stopped_toast {
+            shared.stop_and_detach();
+        }
         if let Some(reg) = handoff_reg {
             reg.note_schedule_changed();
         }
@@ -1133,56 +1135,86 @@ impl OverlayRegistry {
         self.invoke_listeners(listeners);
     }
 
+    fn teardown_last_host_state(
+        state: &mut RegistryState,
+    ) -> (
+        Vec<(ConfirmSettledCallback, ConfirmOutcome)>,
+        Option<SharedToastCore>,
+    ) {
+        let mut callbacks = Vec::new();
+        let mut had_pending = false;
+        let outcome = ConfirmOutcome {
+            confirmed: false,
+            reason: ChangeReason::Unmount,
+            source: ChangeSource::Programmatic,
+        };
+        if let Some(active) = state.active_confirm.take() {
+            had_pending = true;
+            state.entries.retain(|entry| entry.id != active.entry_id);
+            if active.answer.settle(outcome)
+                && let Some(cb) = active.request.take_callback()
+            {
+                callbacks.push((cb, outcome));
+            }
+        }
+        while let Some(queued) = state.confirm_queue.pop_front() {
+            had_pending = true;
+            if queued.answer.settle(outcome)
+                && let Some(cb) = queued.request.take_callback()
+            {
+                callbacks.push((cb, outcome));
+            }
+        }
+        if had_pending {
+            Self::push_diagnostic(
+                state,
+                OverlayDiagnosticKind::HostUnmountedDuringConfirm,
+                OverlayEntryKind::Confirm.as_str(),
+            );
+        }
+        if let Some(toaster_id) = state.toaster_entry.take() {
+            state.entries.retain(|entry| entry.id != toaster_id);
+        }
+        let stopped_toast = state.shared_toast.take();
+        (callbacks, stopped_toast)
+    }
+
+    /// 逐一执行已收集的确认结算回调并隔离单条 panic，确保其余回调不会丢失；
+    /// 非栈展开上下文下在全部执行完毕后恢复首个 panic。
+    fn invoke_confirm_callbacks(callbacks: Vec<(ConfirmSettledCallback, ConfirmOutcome)>) {
+        let mut first_panic = None;
+        for (cb, outcome) in callbacks {
+            if let Err(payload) =
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+                    cb(outcome);
+                }))
+                && first_panic.is_none()
+            {
+                first_panic = Some(payload);
+            }
+        }
+        if let Some(payload) = first_panic
+            && !std::thread::panicking()
+        {
+            std::panic::resume_unwind(payload);
+        }
+    }
+
     fn detach_host_one(&self) {
         let (settled_callbacks, stopped_toast, listeners) = {
             let mut state = self.state.borrow_mut();
             state.hosts = state.hosts.saturating_sub(1);
-            let mut callbacks = Vec::new();
-            let mut stopped_toast = None;
-            if state.hosts == 0 {
-                let mut had_pending = false;
-                let outcome = ConfirmOutcome {
-                    confirmed: false,
-                    reason: ChangeReason::Unmount,
-                    source: ChangeSource::Programmatic,
-                };
-                if let Some(active) = state.active_confirm.take() {
-                    had_pending = true;
-                    state.entries.retain(|entry| entry.id != active.entry_id);
-                    if active.answer.settle(outcome)
-                        && let Some(cb) = active.request.take_callback()
-                    {
-                        callbacks.push((cb, outcome));
-                    }
-                }
-                while let Some(queued) = state.confirm_queue.pop_front() {
-                    had_pending = true;
-                    if queued.answer.settle(outcome)
-                        && let Some(cb) = queued.request.take_callback()
-                    {
-                        callbacks.push((cb, outcome));
-                    }
-                }
-                if had_pending {
-                    Self::push_diagnostic(
-                        &mut state,
-                        OverlayDiagnosticKind::HostUnmountedDuringConfirm,
-                        OverlayEntryKind::Confirm.as_str(),
-                    );
-                }
-                if let Some(toaster_id) = state.toaster_entry.take() {
-                    state.entries.retain(|entry| entry.id != toaster_id);
-                }
-                stopped_toast = state.shared_toast.take();
-            }
+            let (callbacks, stopped_toast) = if state.hosts == 0 {
+                Self::teardown_last_host_state(&mut state)
+            } else {
+                (Vec::new(), None)
+            };
             (callbacks, stopped_toast, Self::snapshot_listeners(&state))
         };
         if let Some(shared) = stopped_toast {
             shared.stop_and_detach();
         }
-        for (cb, outcome) in settled_callbacks {
-            cb(outcome);
-        }
+        Self::invoke_confirm_callbacks(settled_callbacks);
         self.invoke_listeners(listeners);
     }
 

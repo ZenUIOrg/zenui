@@ -347,3 +347,144 @@ fn announcer_prepare_reentrant_sink_does_not_duplicate_prepare() {
         events.borrow()
     );
 }
+
+#[test]
+fn announcer_sink_replacement_replays_prepare_and_reentrant_announce_during_prepare_stays_ordered()
+{
+    use std::cell::Cell;
+    use zenui_behavior::announce::{AnnouncementEvent, AnnouncementSink};
+
+    // 1. 先 `prepare()` 再安装第一个 sink，以及替换已有 sink：新 sink 必须收到 `Prepare`，
+    //    且后续 `announce()` 不重复发 `Prepare`。
+    let clock = FakeClock::new();
+    let announcer = Announcer::new(clock.clone());
+    announcer.prepare();
+
+    let sink_a = RecordingAnnouncementSink::new();
+    announcer.set_sink(sink_a.clone());
+    let events_a = sink_a.take_events();
+    assert_eq!(events_a.len(), 2);
+    assert!(matches!(
+        events_a[0],
+        AnnouncementEvent::Prepare {
+            priority: AnnouncePriority::Polite,
+            ..
+        }
+    ));
+    assert!(matches!(
+        events_a[1],
+        AnnouncementEvent::Prepare {
+            priority: AnnouncePriority::Assertive,
+            ..
+        }
+    ));
+
+    let sink_b = RecordingAnnouncementSink::new();
+    announcer.set_sink(sink_b.clone());
+    let events_b = sink_b.take_events();
+    assert_eq!(events_b.len(), 2);
+    assert!(matches!(
+        events_b[0],
+        AnnouncementEvent::Prepare {
+            priority: AnnouncePriority::Polite,
+            ..
+        }
+    ));
+    assert!(matches!(
+        events_b[1],
+        AnnouncementEvent::Prepare {
+            priority: AnnouncePriority::Assertive,
+            ..
+        }
+    ));
+
+    assert!(announcer.announce_polite("After replace"));
+    assert_eq!(
+        sink_b.take_events(),
+        vec![AnnouncementEvent::Clear(AnnouncePriority::Polite)],
+        "announce after replayed Prepare must emit Clear directly without duplicate Prepare"
+    );
+
+    // 2. `announce()` 的 `Prepare` 回调内重入 `announce("New")` + 推进时钟 + `poll()`：
+    //    必须保持 `Prepare -> Clear -> Write("New")`，外层不得在 Write 之后补发过期 `Clear`。
+    struct PrepareReenterAnnounce {
+        announcer: Announcer<FakeClock>,
+        clock: FakeClock,
+        events: Rc<RefCell<Vec<AnnouncementEvent>>>,
+        triggered: Cell<bool>,
+    }
+    impl AnnouncementSink for PrepareReenterAnnounce {
+        fn on_event(&self, event: AnnouncementEvent) {
+            let is_prepare = matches!(
+                event,
+                AnnouncementEvent::Prepare {
+                    priority: AnnouncePriority::Polite,
+                    ..
+                }
+            );
+            self.events.borrow_mut().push(event);
+            if is_prepare && !self.triggered.replace(true) {
+                assert!(self.announcer.announce_polite("Inner New"));
+                self.clock.advance(DEFAULT_ANNOUNCE_DELAY);
+                let _ = self.announcer.poll();
+            }
+        }
+    }
+
+    let clock2 = FakeClock::new();
+    let announcer2 = Announcer::new(clock2.clone());
+    let events2 = Rc::new(RefCell::new(Vec::<AnnouncementEvent>::new()));
+    announcer2.set_sink(PrepareReenterAnnounce {
+        announcer: announcer2.clone(),
+        clock: clock2.clone(),
+        events: Rc::clone(&events2),
+        triggered: Cell::new(false),
+    });
+
+    let _ = announcer2.announce_polite("Outer Old");
+    assert_eq!(announcer2.text(AnnouncePriority::Polite), "Inner New");
+    assert_eq!(
+        *events2.borrow(),
+        vec![
+            AnnouncementEvent::Prepare {
+                priority: AnnouncePriority::Polite,
+                role: zenui_style::vocabulary::Role::Status,
+                atomic: true,
+            },
+            AnnouncementEvent::Clear(AnnouncePriority::Polite),
+            AnnouncementEvent::Write {
+                priority: AnnouncePriority::Polite,
+                text: "Inner New".to_owned(),
+            },
+        ],
+        "outer announce must not emit stale Clear after inner Prepare->Clear->Write"
+    );
+
+    // 3. `Prepare` 回调内 `dispose()`：外层不得发出任何过期 `Clear`。
+    struct PrepareDisposeSink {
+        announcer: Announcer<FakeClock>,
+        events: Rc<RefCell<Vec<AnnouncementEvent>>>,
+    }
+    impl AnnouncementSink for PrepareDisposeSink {
+        fn on_event(&self, event: AnnouncementEvent) {
+            let is_prepare = matches!(event, AnnouncementEvent::Prepare { .. });
+            self.events.borrow_mut().push(event);
+            if is_prepare {
+                self.announcer.dispose();
+            }
+        }
+    }
+
+    let announcer3 = Announcer::new(FakeClock::new());
+    let events3 = Rc::new(RefCell::new(Vec::<AnnouncementEvent>::new()));
+    announcer3.set_sink(PrepareDisposeSink {
+        announcer: announcer3.clone(),
+        events: Rc::clone(&events3),
+    });
+    assert!(!announcer3.announce_polite("Disposed during prepare"));
+    assert_eq!(events3.borrow().len(), 1);
+    assert!(matches!(
+        events3.borrow()[0],
+        AnnouncementEvent::Prepare { .. }
+    ));
+}

@@ -19,8 +19,8 @@
 //!         order={order}
 //!         selected={selected}
 //!         label="Workflow steps"
-//!         on_reorder={move |next: Vec<String>| order.set(next)}
-//!         on_select={move |key: Option<String>| selected.set(key)}
+//!         on_reorder={move |next: Vec<String>, _details| order.set(next)}
+//!         on_select={move |key: Option<String>, _details| selected.set(key)}
 //!         options={DragReorderOptions::new().max_height(px(240.0))}
 //!     />
 //! }

@@ -24,7 +24,7 @@
 //!
 //! ```rust,ignore
 //! let expanded = signal(vec!["src".to_owned()]);
-//! let selected = signal(Some("main".to_owned()));
+//! let selected = signal(vec!["main".to_owned()]);
 //! view! {
 //!     <Tree
 //!         nodes={vec![
@@ -37,8 +37,8 @@
 //!         selected={selected}
 //!         label="Files"
 //!         options={TreeOptions::default()}
-//!         on_expand={move |keys: &[String]| expanded.set(keys.to_vec())}
-//!         on_select={move |key: Option<String>| selected.set(key)}
+//!         on_expand={move |keys: &[String], _details| expanded.set(keys.to_vec())}
+//!         on_select={move |keys: Vec<String>, _details| selected.set(keys)}
 //!     />
 //! }
 //! ```

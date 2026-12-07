@@ -37,7 +37,7 @@
 //!         selected={TableSelection::none()}
 //!         label="Invoices"
 //!         options={TableOptions::new()}
-//!         on_select={move |keys: Vec<TableRowKey>| { let _ = keys; }}
+//!         on_select={move |keys: Vec<TableRowKey>, _details| { let _ = keys; }}
 //!         on_row_activate={move |key: TableRowKey| { let _ = key; }}
 //!     />
 //! }

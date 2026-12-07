@@ -127,6 +127,10 @@ impl AnnouncementSink for RecordingAnnouncementSink {
 #[derive(Default)]
 struct RegionSlot {
     prepared: bool,
+    /// 最近一次已交付 `Prepare` 的接收器代际，替换接收器或先 `prepare()` 后安装接收器时自动补发。
+    sink_prepared_version: Option<u64>,
+    /// 本槽位被新播报/覆盖/卸载推进的代际，防止 `Prepare` 重入后外层发射过期 `Clear`。
+    generation: u64,
     text: String,
     pending: Option<PendingWrite>,
 }
@@ -143,6 +147,7 @@ struct AnnouncerInner<Clk> {
     clock: Clk,
     delay: Duration,
     next_sequence: u64,
+    sink_version: u64,
     disposed: bool,
     slots: [RegionSlot; 2],
     sink: Option<Rc<dyn AnnouncementSink>>,
@@ -152,10 +157,15 @@ struct AnnouncerInner<Clk> {
 impl<Clk> AnnouncerInner<Clk> {
     fn ensure_prepared(&mut self, priority: AnnouncePriority) -> Option<AnnouncementEvent> {
         let slot = &mut self.slots[priority.index()];
-        if slot.prepared {
+        let sink_needs_prepare =
+            self.sink.is_some() && slot.sink_prepared_version != Some(self.sink_version);
+        if slot.prepared && !sink_needs_prepare {
             return None;
         }
         slot.prepared = true;
+        if self.sink.is_some() {
+            slot.sink_prepared_version = Some(self.sink_version);
+        }
         Some(AnnouncementEvent::Prepare {
             priority,
             role: priority.role(),
@@ -208,6 +218,7 @@ impl<Clk: Clock + 'static> Announcer<Clk> {
                 clock,
                 delay,
                 next_sequence: 1,
+                sink_version: 0,
                 disposed: false,
                 slots: [RegionSlot::default(), RegionSlot::default()],
                 sink: None,
@@ -231,18 +242,64 @@ impl<Clk: Clock + 'static> Announcer<Clk> {
         inner.disposed = true;
         for slot in &mut inner.slots {
             slot.pending = None;
+            slot.generation = slot.generation.wrapping_add(1);
         }
     }
 
     /// 安装或替换底层实时区域事件接收器。
+    ///
+    /// 若此前已有槽位完成准备（例如先调用 `prepare()` 再安装接收器，或替换已有接收器），
+    /// 且当前未停止、未安装直接投递覆盖，会向新接收器逐一补发对应槽位的 `Prepare` 事件。
     pub fn set_sink(&self, sink: impl AnnouncementSink + 'static) {
         // 先把旧接收器移出借用再释放，防止其 `Drop` 重入同一 `RefCell`。
-        let _old = self.inner.borrow_mut().sink.replace(Rc::new(sink));
+        let (sink_version, old_sink) = {
+            let mut inner = self.inner.borrow_mut();
+            inner.sink_version = inner.sink_version.wrapping_add(1).max(1);
+            let old = inner.sink.replace(Rc::new(sink));
+            (inner.sink_version, old)
+        };
+        drop(old_sink);
+
+        for priority in [AnnouncePriority::Polite, AnnouncePriority::Assertive] {
+            let delivery = {
+                let mut inner = self.inner.borrow_mut();
+                if inner.disposed
+                    || inner.override_fn.is_some()
+                    || inner.sink_version != sink_version
+                {
+                    return;
+                }
+                let slot = &mut inner.slots[priority.index()];
+                if slot.prepared && slot.sink_prepared_version != Some(sink_version) {
+                    slot.sink_prepared_version = Some(sink_version);
+                    inner.sink.clone().map(|s| {
+                        (
+                            AnnouncementEvent::Prepare {
+                                priority,
+                                role: priority.role(),
+                                atomic: true,
+                            },
+                            s,
+                        )
+                    })
+                } else {
+                    None
+                }
+            };
+            if let Some((event, sink)) = delivery {
+                sink.on_event(event);
+            }
+        }
     }
 
     /// 移除自定义区域事件接收器。
     pub fn clear_sink(&self) {
-        let _old = self.inner.borrow_mut().sink.take();
+        let old_sink = {
+            let mut inner = self.inner.borrow_mut();
+            inner.sink_version = inner.sink_version.wrapping_add(1).max(1);
+            inner.sink.take()
+        };
+        drop(old_sink);
     }
 
     /// 安装直接投递覆盖（对应 UI SDK `setAnnouncer(fn)`）；安装后播报直接交给
@@ -252,6 +309,7 @@ impl<Clk: Clock + 'static> Announcer<Clk> {
             let mut inner = self.inner.borrow_mut();
             for slot in &mut inner.slots {
                 slot.pending = None;
+                slot.generation = slot.generation.wrapping_add(1);
             }
             inner.override_fn.replace(Rc::new(handler))
         };
@@ -302,43 +360,60 @@ impl<Clk: Clock + 'static> Announcer<Clk> {
         if text.is_empty() {
             return false;
         }
-        let direct_override = {
-            let inner = self.inner.borrow();
+        // 先单独交付 `Prepare`（若本槽位或当前接收器尚未准备），再重新借用检查停止/覆盖/重入代际
+        // 并写入待投递队列与发出 `Clear`，避免 `Prepare` 回调重入 `announce`/`poll`/`dispose`/`set_override`
+        // 后外层补发过期 `Clear` 清空已写入的新文本。
+        let (before_gen, prepare_delivery) = {
+            let mut inner = self.inner.borrow_mut();
             if inner.disposed {
                 return false;
             }
-            inner.override_fn.clone()
+            if let Some(handler) = inner.override_fn.clone() {
+                drop(inner);
+                handler(&text, priority);
+                return true;
+            }
+            let before_gen = inner.slots[priority.index()].generation;
+            let prepare = inner
+                .ensure_prepared(priority)
+                .and_then(|event| inner.sink.clone().map(|sink| (event, sink)));
+            (before_gen, prepare)
         };
-        if let Some(handler) = direct_override {
-            handler(&text, priority);
-            return true;
+        if let Some((event, sink)) = prepare_delivery {
+            sink.on_event(event);
         }
 
-        let (events, sink) = {
+        let clear_sink = {
             let mut inner = self.inner.borrow_mut();
+            if inner.disposed {
+                return false;
+            }
+            if let Some(handler) = inner.override_fn.clone() {
+                drop(inner);
+                handler(&text, priority);
+                return true;
+            }
+            if inner.slots[priority.index()].generation != before_gen {
+                // `Prepare` 回调期间已有更新的播报、覆盖或卸载取代了本次请求，放弃过期写入与 `Clear`。
+                return false;
+            }
             let now = inner.clock.now();
             let deadline = now.saturating_add(inner.delay);
             let seq = inner.next_sequence;
             inner.next_sequence = inner.next_sequence.saturating_add(1);
 
-            let mut events = Vec::with_capacity(2);
-            if let Some(prepare) = inner.ensure_prepared(priority) {
-                events.push(prepare);
-            }
             let slot = &mut inner.slots[priority.index()];
+            slot.generation = slot.generation.wrapping_add(1);
             slot.text.clear();
             slot.pending = Some(PendingWrite {
                 deadline,
                 sequence: seq,
                 text,
             });
-            events.push(AnnouncementEvent::Clear(priority));
-            (events, inner.sink.clone())
+            inner.sink.clone()
         };
-        if let Some(sink) = sink {
-            for event in events {
-                sink.on_event(event);
-            }
+        if let Some(sink) = clear_sink {
+            sink.on_event(AnnouncementEvent::Clear(priority));
         }
         true
     }

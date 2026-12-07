@@ -870,7 +870,7 @@ fn controlled_combobox_toggle_keeps_draft_when_parent_ignores_close() {
     runtime.focus_node(input).expect("focus");
     runtime.insert_text_node(input, "ban").expect("type draft");
 
-    // 点击展开/收起按钮：父级忽略关闭，弹层保持打开，草稿文本不得被清掉。
+    // 1. 点击展开/收起按钮：父级忽略关闭，弹层保持打开，草稿文本不得被清掉。
     let chevron = runtime
         .presentation()
         .expect("snapshot")
@@ -888,5 +888,63 @@ fn controlled_combobox_toggle_keeps_draft_when_parent_ignores_close() {
             .text_value(),
         Some("ban"),
         "controlled combobox toggle must not revert pending draft when parent keeps popup open"
+    );
+
+    // 2. Alt+ArrowUp：父级忽略关闭，草稿保留。
+    let alt = Modifiers::new(false, false, true, false);
+    runtime
+        .dispatch_intent(Intent::keydown_with(
+            input,
+            Key::ArrowUp,
+            Code::Other(0),
+            alt,
+            false,
+        ))
+        .expect("alt+up ignored by parent");
+    assert!(handle.is_open());
+    assert_eq!(
+        runtime
+            .presentation()
+            .expect("snapshot")
+            .node(input)
+            .expect("input")
+            .text_value(),
+        Some("ban"),
+        "controlled combobox Alt+ArrowUp must not revert draft when parent keeps popup open"
+    );
+
+    // 3. UIA ExpandCollapse(false)：父级忽略关闭，草稿保留。
+    runtime
+        .change_node_with_subject(input, false, ChangeSubject::Expanded)
+        .expect("uia collapse ignored by parent");
+    assert!(handle.is_open());
+    assert_eq!(
+        runtime
+            .presentation()
+            .expect("snapshot")
+            .node(input)
+            .expect("input")
+            .text_value(),
+        Some("ban"),
+        "controlled combobox UIA collapse must not revert draft when parent keeps popup open"
+    );
+
+    // 4. 输入无匹配草稿后按 Enter（allow_custom = false）：父级忽略关闭，无匹配草稿保留。
+    runtime
+        .insert_text_node(input, "zzz")
+        .expect("unmatched draft");
+    runtime
+        .keydown_node(input, Key::Enter)
+        .expect("enter with no match ignored by parent");
+    assert!(handle.is_open());
+    assert_eq!(
+        runtime
+            .presentation()
+            .expect("snapshot")
+            .node(input)
+            .expect("input")
+            .text_value(),
+        Some("banzzz"),
+        "controlled combobox Enter with no match must not revert draft when parent keeps popup open"
     );
 }
